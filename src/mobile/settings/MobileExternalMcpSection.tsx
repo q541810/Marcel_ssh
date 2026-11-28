@@ -1,5 +1,5 @@
-import { useEffect, useState } from 'react';
-import { Plus, RefreshCw } from 'lucide-react';
+import { useEffect, useId, useRef, useState } from 'react';
+import { ChevronRight, Plus, RefreshCw, Search } from 'lucide-react';
 import Toggle from '@/components/ui/Toggle';
 import { getErrorMessage } from '@/lib/errors';
 import { headersToText, parseMcpJson, textToHeaders } from '@/lib/mcpClientForm';
@@ -32,6 +32,51 @@ const EMPTY_FORM: FormState = {
 
 const inputClass = 'w-full rounded-lg field px-3 py-2.5 text-body text-fg';
 
+function McpToolDescription({ description }: { description: string }) {
+  const [expanded, setExpanded] = useState(false);
+  const [overflowing, setOverflowing] = useState(false);
+  const textRef = useRef<HTMLParagraphElement>(null);
+  const descriptionId = useId();
+
+  useEffect(() => {
+    if (expanded) return;
+    const text = textRef.current;
+    if (!text) return;
+    const updateOverflow = () => setOverflowing(text.scrollHeight > text.clientHeight + 1);
+    updateOverflow();
+    const observer = new ResizeObserver(updateOverflow);
+    observer.observe(text);
+    return () => observer.disconnect();
+  }, [description, expanded]);
+
+  return (
+    <div className="mt-0.5">
+      <p
+        id={descriptionId}
+        ref={textRef}
+        className={`whitespace-pre-wrap break-words text-meta leading-relaxed text-fg-tertiary ${
+          expanded
+            ? 'max-h-40 overflow-y-auto overscroll-contain rounded-lg bg-surface-sunken/60 px-2.5 py-2'
+            : 'line-clamp-3'
+        }`}
+      >
+        {description}
+      </p>
+      {overflowing && (
+        <button
+          type="button"
+          aria-expanded={expanded}
+          aria-controls={descriptionId}
+          onClick={() => setExpanded((value) => !value)}
+          className="hit-area mt-1 rounded px-1 py-0.5 text-meta text-fg-secondary pressable active:text-fg"
+        >
+          {expanded ? '收起' : '展开全文'}
+        </button>
+      )}
+    </div>
+  );
+}
+
 function formForServer(server: McpServer): FormState {
   return {
     id: server.id,
@@ -62,7 +107,8 @@ export function MobileExternalMcpSection() {
   );
 
   const [form, setForm] = useState<FormState | null>(null);
-  const [expandedId, setExpandedId] = useState<string | null>(null);
+  const [toolsTarget, setToolsTarget] = useState<McpServer | null>(null);
+  const [toolQuery, setToolQuery] = useState('');
   const [deleteTarget, setDeleteTarget] = useState<McpServer | null>(null);
   const [jsonText, setJsonText] = useState('');
   const [formError, setFormError] = useState<string | null>(null);
@@ -137,11 +183,18 @@ export function MobileExternalMcpSection() {
     try {
       await deleteServer(id);
       setDeleteTarget(null);
-      setExpandedId((current) => (current === id ? null : current));
     } finally {
       setDeleting(false);
     }
   };
+
+  const targetStatus = toolsTarget ? statuses[toolsTarget.id] : undefined;
+  const targetTools = targetStatus?.tools ?? [];
+  const normalizedToolQuery = toolQuery.trim().toLocaleLowerCase();
+  const visibleTools = targetTools.filter((tool) => {
+    if (!normalizedToolQuery) return true;
+    return `${tool.name} ${tool.description ?? ''}`.toLocaleLowerCase().includes(normalizedToolQuery);
+  });
 
   return (
     <div className="flex flex-col gap-2">
@@ -177,20 +230,25 @@ export function MobileExternalMcpSection() {
         const tools = status?.tools ?? [];
         const discovered = status?.discovered === true;
         const refreshing = !!refreshingIds[server.id];
-        const expanded = expandedId === server.id;
         return (
           <div key={server.id} className="rounded-xl bg-surface-raised px-4 py-3">
             <div className="flex items-center gap-3">
               <button
                 type="button"
-                aria-expanded={expanded}
-                onClick={() => setExpandedId(expanded ? null : server.id)}
-                className="min-w-0 flex-1 py-0.5 text-left pressable"
+                aria-haspopup="dialog"
+                onClick={() => {
+                  setToolQuery('');
+                  setToolsTarget(server);
+                }}
+                className="flex min-w-0 flex-1 items-center gap-2 py-0.5 text-left pressable"
               >
-                <span className={`block truncate text-body font-medium ${server.enabled ? 'text-fg' : 'text-fg-secondary'}`}>
-                  {server.name}
+                <span className="min-w-0 flex-1">
+                  <span className={`block truncate text-body font-medium ${server.enabled ? 'text-fg' : 'text-fg-secondary'}`}>
+                    {server.name}
+                  </span>
+                  <span className="mt-0.5 block truncate text-meta text-fg-tertiary">{server.url}</span>
                 </span>
-                <span className="mt-0.5 block truncate text-meta text-fg-tertiary">{server.url}</span>
+                <ChevronRight className="h-4 w-4 flex-shrink-0 text-fg-tertiary" />
               </button>
               <button
                 type="button"
@@ -219,49 +277,95 @@ export function MobileExternalMcpSection() {
                       : '连接成功，未发现工具'
                     : '尚未发现工具，点右侧刷新'}
             </div>
-            {expanded && (
-              <div className="mt-3 space-y-3 border-t border-edge-subtle pt-3">
-                {tools.length > 0 && (
-                  <div className="space-y-2">
-                    {tools.map((tool) => (
-                      <div key={tool.name}>
-                        <div className="break-words font-mono text-meta text-fg-secondary">{tool.name}</div>
-                        {tool.description && (
-                          <div className="mt-0.5 text-meta leading-relaxed text-fg-tertiary">{tool.description}</div>
-                        )}
-                      </div>
-                    ))}
-                  </div>
-                )}
-                {!discovered && !refreshing && !status?.error && (
-                  <p className="text-meta text-fg-tertiary">刷新后会在这里列出 Agent 可以使用的工具。</p>
-                )}
-                {server.trusted && confirmEachCommand && (
-                  <p className="text-meta leading-relaxed text-amber-300">
-                    当前是「每条都确认」，信任后仍需手动审批。
-                  </p>
-                )}
-                <div className="flex gap-2">
-                  <button
-                    type="button"
-                    onClick={() => openForm(formForServer(server))}
-                    className="flex-1 rounded-lg bg-fill px-3 py-2.5 text-body text-fg-secondary pressable active:bg-state-mid"
-                  >
-                    编辑
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setDeleteTarget(server)}
-                    className="flex-1 rounded-lg bg-fill px-3 py-2.5 text-body text-red-300 pressable active:bg-state-mid"
-                  >
-                    删除
-                  </button>
-                </div>
-              </div>
-            )}
+
           </div>
         );
       })}
+
+      <MobileSheet
+        open={toolsTarget !== null}
+        onClose={() => setToolsTarget(null)}
+        title={toolsTarget ? `${toolsTarget.name} · 工具` : undefined}
+        footer={
+          toolsTarget ? (
+            <div className="flex gap-2">
+              <button
+                type="button"
+                onClick={() => {
+                  const target = toolsTarget;
+                  setToolsTarget(null);
+                  openForm(formForServer(target));
+                }}
+                className="flex-1 rounded-xl bg-fill px-4 py-3 text-body text-fg-secondary pressable active:bg-state-mid"
+              >
+                编辑
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setToolsTarget(null);
+                  setDeleteTarget(toolsTarget);
+                }}
+                className="flex-1 rounded-xl bg-fill px-4 py-3 text-body text-red-300 pressable active:bg-state-mid"
+              >
+                删除
+              </button>
+            </div>
+          ) : undefined
+        }
+      >
+        {toolsTarget && (
+          <div className="space-y-3 px-4 pb-4">
+            <p className="truncate text-meta text-fg-tertiary">{toolsTarget.url}</p>
+            {targetTools.length > 0 && (
+              <div className="relative">
+                <Search className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-fg-tertiary" />
+                <input
+                  id="mobile-mcp-tool-search"
+                  value={toolQuery}
+                  onChange={(event) => setToolQuery(event.target.value)}
+                  placeholder="搜索工具名称或说明"
+                  autoCapitalize="none"
+                  autoCorrect="off"
+                  spellCheck={false}
+                  className={`${inputClass} pl-9`}
+                />
+              </div>
+            )}
+            {targetStatus?.error && (
+              <p className="break-words rounded-lg bg-red-950/40 px-3 py-2 text-meta text-red-300">
+                {targetStatus.error}
+              </p>
+            )}
+            {!targetStatus?.discovered && !targetStatus?.error && (
+              <p className="py-6 text-center text-meta text-fg-tertiary">
+                尚未发现工具，刷新服务器后再回来查看。
+              </p>
+            )}
+            {targetStatus?.discovered && targetTools.length === 0 && !targetStatus.error && (
+              <p className="py-6 text-center text-meta text-fg-tertiary">连接成功，未发现工具。</p>
+            )}
+            {normalizedToolQuery && visibleTools.length === 0 && (
+              <p className="py-6 text-center text-meta text-fg-tertiary">没有匹配的工具。</p>
+            )}
+            <div className="space-y-2">
+              {visibleTools.map((tool) => (
+                <div key={tool.name} className="rounded-xl bg-surface-raised px-3 py-2.5">
+                  <div className="break-words font-mono text-meta text-fg-secondary">{tool.name}</div>
+                  {tool.description && (
+                    <McpToolDescription description={tool.description} />
+                  )}
+                </div>
+              ))}
+            </div>
+            {toolsTarget.trusted && confirmEachCommand && (
+              <p className="text-meta leading-relaxed text-amber-300">
+                当前是「每条都确认」，信任后仍需手动审批。
+              </p>
+            )}
+          </div>
+        )}
+      </MobileSheet>
 
       <MobileSheet
         open={form !== null}

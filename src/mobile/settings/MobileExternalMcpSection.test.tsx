@@ -31,6 +31,8 @@ const SERVER: McpServer = {
   updatedAt: '2026-01-01T00:00:00Z',
 };
 
+const LONG_DESCRIPTION = '这是一段用于验证工具说明折叠行为的长文本。'.repeat(12);
+
 let container: HTMLDivElement;
 let root: Root;
 
@@ -79,6 +81,7 @@ afterEach(() => {
   act(() => root.unmount());
   container.remove();
   document.body.querySelectorAll('[role="dialog"]').forEach((el) => el.remove());
+  vi.restoreAllMocks();
 });
 
 async function settle() {
@@ -129,15 +132,26 @@ function dialog(): HTMLElement {
   return el;
 }
 
+function dialogContaining(text: string): HTMLElement {
+  const el = Array.from(document.body.querySelectorAll<HTMLElement>('[role="dialog"]')).find(
+    (candidate) => candidate.textContent?.includes(text),
+  );
+  if (!el) throw new Error(`没有包含「${text}」的弹层`);
+  return el;
+}
+
 describe('手机外部 MCP 管理', () => {
   it('显示已发现工具，支持刷新、启停和编辑', async () => {
     tauriMock.mcpListServers.mockResolvedValue(serverList([SERVER]));
     await renderSection();
 
     expect(container.textContent).toContain('已发现 1 个工具');
+    expect(container.textContent).not.toContain('read_file');
     await click(button('文件服务', false));
-    expect(container.textContent).toContain('read_file');
-    expect(container.textContent).toContain('读取文件');
+    const toolsDialog = dialog();
+    expect(toolsDialog.textContent).toContain('read_file');
+    expect(toolsDialog.textContent).toContain('读取文件');
+    expect(toolsDialog.textContent).not.toContain('展开全文');
 
     await click(button('编辑', true));
     expect(document.getElementById('mobile-mcp-name')).toHaveProperty('value', '文件服务');
@@ -152,6 +166,68 @@ describe('手机外部 MCP 管理', () => {
     expect(tauriMock.mcpRefreshTools).toHaveBeenCalledWith('server-1');
     await click(document.querySelector('[aria-label="停用 文件服务"]')!);
     expect(tauriMock.mcpToggleServer).toHaveBeenCalledWith('server-1');
+  });
+
+  it('长工具说明默认三行，展开进入限高滚动区并可收起', async () => {
+    vi.spyOn(Element.prototype, 'scrollHeight', 'get').mockImplementation(function (this: Element) {
+      return this.tagName === 'P' && this.textContent === LONG_DESCRIPTION ? 180 : 0;
+    });
+    vi.spyOn(Element.prototype, 'clientHeight', 'get').mockImplementation(function (this: Element) {
+      return this.tagName === 'P' && this.textContent === LONG_DESCRIPTION ? 60 : 0;
+    });
+    const list = serverList([SERVER]);
+    list.statuses[0].tools = [{
+      name: 'long_tool',
+      description: LONG_DESCRIPTION,
+      inputSchema: { type: 'object' },
+    }];
+    tauriMock.mcpListServers.mockResolvedValue(list);
+    await renderSection();
+    await click(button('文件服务', false));
+
+    const description = Array.from(dialog().querySelectorAll('p')).find(
+      (el) => el.textContent === LONG_DESCRIPTION,
+    );
+    if (!description) throw new Error('没有渲染长工具说明');
+    expect(description.classList.contains('line-clamp-3')).toBe(true);
+    expect(button('展开全文').getAttribute('aria-expanded')).toBe('false');
+
+    await click(button('展开全文'));
+    expect(description.classList.contains('line-clamp-3')).toBe(false);
+    expect(description.classList.contains('max-h-40')).toBe(true);
+    expect(description.classList.contains('overflow-y-auto')).toBe(true);
+    expect(description.classList.contains('overscroll-contain')).toBe(true);
+    expect(button('收起').getAttribute('aria-expanded')).toBe('true');
+
+    await click(button('收起'));
+    expect(description.classList.contains('line-clamp-3')).toBe(true);
+    expect(button('展开全文').getAttribute('aria-expanded')).toBe('false');
+  });
+
+  it('36 个工具收进独立面板，并支持按名称或说明搜索', async () => {
+    const list = serverList([SERVER]);
+    list.statuses[0].tools = Array.from({ length: 36 }, (_, index) => ({
+      name: `tool-${index}`,
+      description: index === 35 ? '唯一的目标工具说明' : `第 ${index} 个工具说明`,
+      inputSchema: { type: 'object' },
+    }));
+    tauriMock.mcpListServers.mockResolvedValue(list);
+    await renderSection();
+
+    expect(container.textContent).toContain('已发现 36 个工具');
+    expect(container.textContent).not.toContain('tool-0');
+    await click(button('文件服务', false));
+    const toolsDialog = dialog();
+    expect(toolsDialog.textContent).toContain('tool-0');
+    expect(toolsDialog.textContent).toContain('tool-35');
+
+    await setField('mobile-mcp-tool-search', 'tool-35');
+    expect(toolsDialog.textContent).toContain('tool-35');
+    expect(toolsDialog.textContent).not.toContain('tool-0');
+
+    await setField('mobile-mcp-tool-search', '目标工具说明');
+    expect(toolsDialog.textContent).toContain('tool-35');
+    expect(toolsDialog.textContent).not.toContain('tool-34');
   });
 
   it('从 JSON 导入地址和鉴权头，再通过现有 store 添加', async () => {
@@ -203,11 +279,11 @@ describe('手机外部 MCP 管理', () => {
     await renderSection();
     await click(button('文件服务', false));
     await click(button('删除', true));
-    expect(dialog().textContent).toContain('Agent 将不再获得');
+    const confirmDialog = dialogContaining('Agent 将不再获得');
     expect(tauriMock.mcpDeleteServer).not.toHaveBeenCalled();
 
     tauriMock.mcpListServers.mockResolvedValue(serverList());
-    const confirmButton = Array.from(dialog().querySelectorAll('button')).find(
+    const confirmButton = Array.from(confirmDialog.querySelectorAll('button')).find(
       (el) => el.textContent?.trim() === '删除',
     );
     if (!confirmButton) throw new Error('找不到删除确认按钮');
