@@ -203,6 +203,8 @@ const earlierLoadsInFlight: Set<string> = new Set();
  */
 let activeSelectionGeneration = 0;
 
+const conversationModelVersions = new Map<string, number>();
+
 /**
  * 用户中断时卡片追加的说明，按**工具声称的收尾语义**分三套
  * （`toolCatalog.interruptNoticeKind`）。选了哪一套由工具呈现表声明，这里只管
@@ -764,6 +766,10 @@ export const useConversationStore = create<ConversationState>((set, get) => ({
     set((state) => {
       const conv = state.conversations[conversationId];
       if (!conv) return state;
+      conversationModelVersions.set(
+        conversationId,
+        (conversationModelVersions.get(conversationId) ?? 0) + 1,
+      );
       return {
         conversations: {
           ...state.conversations,
@@ -869,6 +875,7 @@ export const useConversationStore = create<ConversationState>((set, get) => ({
       }
 
       for (const id of ids) {
+        conversationModelVersions.delete(id);
         const removed = conversations[id];
         delete conversations[id];
         delete messages[id];
@@ -1047,6 +1054,7 @@ export const useConversationStore = create<ConversationState>((set, get) => ({
       const conversations = { ...state.conversations };
       const messages = { ...state.messages };
       for (const id of toRemove) {
+        conversationModelVersions.delete(id);
         delete conversations[id];
         delete messages[id];
       }
@@ -1065,6 +1073,7 @@ export const useConversationStore = create<ConversationState>((set, get) => ({
   },
 
   loadConnectionConversations: async (connectionId: string) => {
+    const modelVersionsAtRequest = new Map(conversationModelVersions);
     const convs = await tauri.agentListConversationsByConnection(connectionId);
     let activeConversationId: string | null = null;
 
@@ -1086,6 +1095,7 @@ export const useConversationStore = create<ConversationState>((set, get) => ({
       const byConnection = { ...state.activeConversationByConnection };
 
       for (const id of toRemove) {
+        conversationModelVersions.delete(id);
         delete newConversations[id];
         delete newMessages[id];
         if (byConnection[connectionId] === id) {
@@ -1094,7 +1104,17 @@ export const useConversationStore = create<ConversationState>((set, get) => ({
       }
 
       for (const conv of convs) {
-        newConversations[conv.id] = conv;
+        const local = newConversations[conv.id];
+        const modelChangedWhileLoading = local
+          && conversationModelVersions.get(conv.id) !== modelVersionsAtRequest.get(conv.id);
+        newConversations[conv.id] = modelChangedWhileLoading
+          ? {
+            ...conv,
+            modelId: local.modelId,
+            reasoningEffort: local.reasoningEffort,
+            contextWindow: local.contextWindow,
+          }
+          : conv;
         newMessages[conv.id] = state.messages[conv.id] ?? [];
       }
 
