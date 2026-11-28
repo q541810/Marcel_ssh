@@ -35,4 +35,11 @@ describe('contextWindowToText / textToContextWindow', () => {
     expect(textToContextWindow('   ')).toBe(0);
     expect(textToContextWindow('128000')).toBe(128000);
   });
+
+  it('超长数字钳到 JS 安全整数，避免 JSON 写成浮点串让 Rust u64 反序列化失败', () => {
+    expect(textToContextWindow('999999999999999999999999')).toBe(Number.MAX_SAFE_INTEGER);
+    expect(textToContextWindow('9007199254740992')).toBe(Number.MAX_SAFE_INTEGER);
+    expect(textToContextWindow(String(Number.MAX_SAFE_INTEGER))).toBe(Number.MAX_SAFE_INTEGER);
+    expect(textToContextWindow('9007199254740990')).toBe(9007199254740990);
+  });
 });

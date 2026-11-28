@@ -75,9 +75,11 @@ export function contextWindowToText(value: number | undefined): string {
   return value && value > 0 ? String(value) : '';
 }
 
-/** 输入框文本 → 上下文窗口数字。空串按 0（跟随全局）处理。 */
+/** 输入框文本 → 上下文窗口数字。空串按 0（跟随全局）处理。
+ *  超过 JS 安全整数的值经 JSON 序列化会写成 `1e+21` 这类浮点串，Rust 侧 u64
+ *  反序列化直接报错、整次保存失败，所以钳到安全整数上限（失焦时输入框会显示钳后的值）。 */
 export function textToContextWindow(text: string): number {
-  return Math.max(0, Math.trunc(Number(text) || 0));
+  return Math.min(Math.max(0, Math.trunc(Number(text) || 0)), Number.MAX_SAFE_INTEGER);
 }
 
 /** 思考强度档位列表 ↔ 每行一个的文本表示（'low\nhigh\nmax'）。 */

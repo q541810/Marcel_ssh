@@ -1003,7 +1003,7 @@ export function MobileModelSection() {
             step={1000}
             value={settings.agentModeSettings?.contextWindow ?? 0}
             onChange={(e) => {
-              const v = Math.max(0, Math.trunc(Number(e.target.value) || 0));
+              const v = textToContextWindow(e.target.value);
               update({
                 agentModeSettings: {
                   ...(settings.agentModeSettings ?? {}),

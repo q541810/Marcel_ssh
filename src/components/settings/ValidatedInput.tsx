@@ -64,9 +64,12 @@ export function ValidatedInput(props: ValidatedInputProps) {
       // Number.isInteger 校验）。这里只负责把字符串转成数字传出去。
       const v = raw === '' ? 0 : Number(raw);
       if (!Number.isFinite(v)) return; // type=number 浏览器已拦截非数字,兜底
-      (props as NumberProps).onChange(v);
+      // 钳到 JS 安全整数上限：再大的值 JSON 序列化会写成 1e+21 这类浮点串，
+      // Rust 侧 usize/u64 反序列化失败会让整次保存报错。语义边界仍由 validate 管。
+      const clamped = Math.min(v, Number.MAX_SAFE_INTEGER);
+      (props as NumberProps).onChange(clamped);
       setError(null);
-      if (validate(String(v)) === null) {
+      if (validate(String(clamped)) === null) {
         clearValidationErrors();
       }
     } else {

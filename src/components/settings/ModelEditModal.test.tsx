@@ -83,6 +83,24 @@ describe('新增模型自动填充', () => {
     expect(document.querySelector<HTMLTextAreaElement>('textarea')!.value).toBe('low\nhigh\nmax');
   });
 
+  it('粘贴超长数字保存时钳到安全整数，不让整次保存报错', async () => {
+    const saved: ModelDraft[] = [];
+    await act(async () => root.render(
+      <ModelEditModal
+        open
+        onClose={() => {}}
+        onSave={(d) => saved.push(d)}
+        initial={{ id: 'm1', channelId: 'c1', modelName: 'kimi-k3', contextWindow: 1048576 }}
+      />,
+    ));
+    await act(async () => {});
+    const context = fields().find((el) => el.inputMode === 'numeric')!;
+    input(context, '999999999999999999999999');
+    const save = [...document.body.querySelectorAll('button')].find((el) => el.textContent === '保存')!;
+    await act(async () => save.click());
+    expect(saved[0].contextWindow).toBe(Number.MAX_SAFE_INTEGER);
+  });
+
   it('上下文窗口可以清空，保存按 0（跟随全局）', async () => {
     const saved: ModelDraft[] = [];
     await act(async () => root.render(
