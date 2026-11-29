@@ -6,6 +6,53 @@ import { createRequire } from "node:module";
 
 const require = createRequire(import.meta.url);
 
+/** 取模块所属包名；pnpm 的路径里有 `.pnpm/<包>@<版本>/node_modules/` 前缀，从后往前找。 */
+function packageName(id: string): string | null {
+  const marker = "node_modules/";
+  const file = id.replace(/\\/g, "/");
+  const at = file.lastIndexOf(marker);
+  if (at === -1) return null;
+  const rest = file.slice(at + marker.length);
+  if (rest.startsWith("@")) {
+    const [scope, name] = rest.split("/");
+    return name ? `${scope}/${name}` : null;
+  }
+  return rest.split("/")[0] || null;
+}
+
+/**
+ * 把体积大的依赖按能力拆成独立 chunk：它们几乎每个页面都用，留在自动分块里会跟
+ * 各平台的 App 代码挤成一块，一处改动让整块失效，启动时还要一次解析上兆脚本。
+ *
+ * 两条边界：
+ * - 只收「大 + 到处都在用」的库。懒加载才用得上的包（如 `@codemirror/lang-*` 语言包、
+ *   `@xterm/addon-canvas`、`@xterm/addon-serialize`）故意不列，并进启动包是无谓开销。
+ * - 按包名前缀归组，以后加同族依赖自动落位；顺序有意义——math / highlight 要先于下面的
+ *   remark-* / rehype-* 前缀规则，否则会把 katex、highlight.js 拆进 markdown。
+ */
+const VENDOR_CHUNKS: Array<[RegExp, string]> = [
+  [/^(react|react-dom|scheduler)$/, "react"],
+  [/^@xterm\/(xterm|addon-fit|addon-web-links|addon-webgl)$/, "xterm"],
+  [/^(katex|rehype-katex|remark-math)$/, "math"],
+  [/^(highlight\.js|lowlight|rehype-highlight)$/, "highlight"],
+  [/^@codemirror\/(view|state|commands|language|search|theme-one-dark|legacy-modes)$/, "codemirror"],
+  [/^@lezer\/(common|highlight|lr)$/, "codemirror"],
+  [/^(react-markdown|unified|trough|bail|devlop|zwitch|is-plain-obj|github-slugger)$/, "markdown"],
+  [
+    /^(remark|rehype|micromark|mdast|hast|unist|vfile|character-entities|parse-entities|decode-named-character-reference|property-information|space-separated-tokens|comma-separated-tokens|markdown-table|html-url-attributes|style-to-object|inline-style-parser|trim-lines|longest-streak|ccount|escape-string-regexp)([-/].*)?$/,
+    "markdown",
+  ],
+];
+
+function manualChunks(id: string): string | undefined {
+  const pkg = packageName(id);
+  if (!pkg) return undefined;
+  for (const [pattern, chunk] of VENDOR_CHUNKS) {
+    if (pattern.test(pkg)) return chunk;
+  }
+  return undefined;
+}
+
 // https://v2.tauri.app/start/frontend/vite/
 export default defineConfig({
   plugins: [react(), tailwindcss()],
@@ -50,18 +97,16 @@ export default defineConfig({
     sourcemap: !!process.env.TAURI_DEBUG,
     // Minify for production
     minify: !process.env.TAURI_DEBUG ? "esbuild" : false,
+    // 唯一注定超 500 kB 的是 markdown worker（约 820 kB）：它要在 worker 里自带
+    // unified + KaTeX + highlight.js 整条解析链，而且必须打成 iife —— module worker
+    // 在旧 WKWebView（Safari 14）不能跑，降级成主线程同步解析会卡对话列表。
+    // 它按需加载、不占主线程，这里只把上限抬到刚好容下它；主线程的 chunk 仍由
+    // 下面的 manualChunks 控制在 500 kB 以内。
+    chunkSizeWarningLimit: 900,
     rollupOptions: {
       output: {
-        manualChunks: {
-          // Split vendor chunks for caching
-          react: ["react", "react-dom"],
-          xterm: [
-            "@xterm/xterm",
-            "@xterm/addon-fit",
-            "@xterm/addon-web-links",
-            "@xterm/addon-webgl",
-          ],
-        },
+        // 按依赖拆包，别退回「一个大 vendor 块」：规则见文件顶部的 VENDOR_CHUNKS
+        manualChunks,
       },
     },
   },
