@@ -1,23 +1,23 @@
 {
-    "version": "1.15.0",
-    "release_url": "https://github.com/q541810/Marcel_ssh/releases/tag/v1.15.0",
-    "installer_url": "https://github.com/q541810/Marcel_ssh/releases/download/v1.15.0/Marcel.SSH_1.15.0_x64-setup.exe",
+    "version": "1.16.0",
+    "release_url": "https://github.com/q541810/Marcel_ssh/releases/tag/v1.16.0",
+    "installer_url": "https://github.com/q541810/Marcel_ssh/releases/download/v1.16.0/Marcel.SSH_1.16.0_x64-setup.exe",
     "installer_mirrors": [
-        "https://ghfast.top/https://github.com/q541810/Marcel_ssh/releases/download/v1.15.0/Marcel.SSH_1.15.0_x64-setup.exe",
-        "https://gh-proxy.com/https://github.com/q541810/Marcel_ssh/releases/download/v1.15.0/Marcel.SSH_1.15.0_x64-setup.exe"
+        "https://ghfast.top/https://github.com/q541810/Marcel_ssh/releases/download/v1.16.0/Marcel.SSH_1.16.0_x64-setup.exe",
+        "https://gh-proxy.com/https://github.com/q541810/Marcel_ssh/releases/download/v1.16.0/Marcel.SSH_1.16.0_x64-setup.exe"
     ],
-    "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVRZWg2MTZZZFhKRVhlbEphcGhNTWMydTBORHBmYXFCUnY5aSs2RWJOZEhNaU1lZy9EWWw3eXhRVzk1N3E0L0w4Uy9DNWd2akdIQ0xCM1k0dWlobmhnSkxZYWU0ZE9ZZ1FjPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk1MzI2MTgzCWZpbGU6TWFyY2VsIFNTSF8xLjE1LjBfeDY0LXNldHVwLmV4ZQoxMHJhSGNEY2NIaUREV3dnRVJXdWhqQTY1WFp4RkJQdEZqdXhIUTN6cWpFc3h4aHpuQTdnS1RPRmpjLzZFM0I4OGJOaHlpdEFoTmsyc21VSjl5d29DZz09Cg==",
-    "sha256": "67bd5d1dc764dcd7d7652f197cb76033df3f8ce5d89b52148ec9968890b5de87",
-    "size": 14759528,
+    "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVRZWg2MTZZZFhKRVNHOFQyWWE0bnNZaG5DaHdqWEdsUzBRc3RJSEdzMnBjV0krRnJ4TW9JeDVGSUgxNVk0OW0yaE5rSGNPSWlJNFN5cG94bGthNGF3RUJpK0E2bXJJbFFZPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk1OTQwNjc3CWZpbGU6TWFyY2VsIFNTSF8xLjE2LjBfeDY0LXNldHVwLmV4ZQo5dGdGVVhJQjFweXNYamw3bUpYVHJYSzBnbmVJWE1xMHNML2VIdE1qcGJLNFVmS0NiUFUyMVVJdTJKTGtiaHFBV1d2djlkUVdUMVpBNEJYOTRUYjJBUT09Cg==",
+    "sha256": "19c299276d37db61c92b6f860fb4f48269a3ce96450716ac9de411e7a32e114f",
+    "size": 15063982,
     "android": {
-        "version": "1.15.0",
-        "release_url": "https://github.com/q541810/Marcel_ssh/releases/tag/v1.15.0",
-        "installer_url": "https://github.com/q541810/Marcel_ssh/releases/download/v1.15.0/Marcel-SSH_1.15.0_arm64.apk",
+        "version": "1.16.0",
+        "release_url": "https://github.com/q541810/Marcel_ssh/releases/tag/v1.16.0",
+        "installer_url": "https://github.com/q541810/Marcel_ssh/releases/download/v1.16.0/Marcel-SSH_1.16.0_arm64.apk",
         "installer_mirrors": [
-            "https://ghfast.top/https://github.com/q541810/Marcel_ssh/releases/download/v1.15.0/Marcel-SSH_1.15.0_arm64.apk",
-            "https://gh-proxy.com/https://github.com/q541810/Marcel_ssh/releases/download/v1.15.0/Marcel-SSH_1.15.0_arm64.apk"
+            "https://ghfast.top/https://github.com/q541810/Marcel_ssh/releases/download/v1.16.0/Marcel-SSH_1.16.0_arm64.apk",
+            "https://gh-proxy.com/https://github.com/q541810/Marcel_ssh/releases/download/v1.16.0/Marcel-SSH_1.16.0_arm64.apk"
         ],
-        "sha256": "7d65da232f01cd19c3100c055555a9759495822fd9ba057b1f716dda012721aa",
-        "size": 35591875
+        "sha256": "aac1ad1cca98838b7e285e447cd711bc4311552018772086dc83fdcff06a503e",
+        "size": 35946391
     }
 }
