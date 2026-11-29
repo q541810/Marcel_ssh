@@ -50,6 +50,10 @@ pub async fn run_mcp_server() -> Result<(), Box<dyn std::error::Error>> {
     // 加载配置目录
     let config_dir = get_config_dir();
     crate::ssh::key_store::init(&config_dir);
+    // 无头进程没有同步 actor，但同一连接上的 SQLite 触发器会把改动记进 changelog；
+    // GUI 下次启动照常捕获、去抖并上传，不需要为了 MCP 另起一条同步链路。
+    let data_changes = crate::data::DataChangeBus::new();
+    crate::sync::rows::install_change_bus(data_changes);
     eprintln!("[Marcel SSH] Config directory: {}", config_dir.display());
 
     // 加载连接配置
@@ -137,6 +141,10 @@ pub async fn run_mcp_server() -> Result<(), Box<dyn std::error::Error>> {
     server.command_exec = Some(command_exec);
     // 注入配置目录：无头 agent 任务要读它来解析模型与 API Key（`remote_subagent` 工具）
     server.config_dir = Some(config_dir.clone());
+    // 与 GUI 同一个 memory.db；此连接也安装同步触发器，本机改动照常进入变更账本。
+    server.memory = Some(crate::mcp_server::memory_tools::SharedMemory::open(
+        &config_dir,
+    ));
 
     eprintln!(
         "[Marcel SSH] MCP Server ready: {} v{}",

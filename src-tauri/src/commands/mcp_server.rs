@@ -71,7 +71,7 @@ pub async fn mcp_server_start_http(
         Arc::new(state.ssh_manager.clone()),
         state.connection_store.clone(),
         Arc::new(state.command_exec.clone()),
-        state.config_dir.clone(),
+        state.inner(),
     );
 
     runtime::start(&server, HttpConfig { bind, port, token }).await

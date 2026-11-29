@@ -22,6 +22,7 @@ import { useConnectionStore } from '@/stores/connectionStore';
 import MobileSheet from '../ui/MobileSheet';
 import { MobileSettingRow } from './MobileSettingRow';
 import { MobileModelPickerSheet } from './MobileModelSection';
+import { MemoryAccessControl } from '@/components/settings/MemoryAccessControl';
 
 /** 手机端「记忆」：开关与记忆模型、整理助手、记忆管理（与桌面 `MemorySection` 同一套逻辑）。 */
 export function MobileMemorySection() {
@@ -57,6 +58,32 @@ export function MobileMemorySection() {
           <span className="truncate">{memoryModelId ? modelFullLabel(registry, memoryModelId) : '跟随会话模型'}</span>
           <ChevronDown className="h-4 w-4 flex-shrink-0 text-fg-tertiary" />
         </button>
+      </MobileSettingRow>
+
+      <MobileSettingRow
+        label="外部 MCP 客户端"
+        description="外部 Agent 可查询这台设备上的相关记忆。默认只读；开放写入后，改动可在下方记忆管理中撤销。仅对本设备生效"
+      >
+        <MemoryAccessControl
+          mobile
+          value={ms.mcpAccess}
+          disabled={!ms.enabled}
+          onChange={(mcpAccess) => setMs({ mcpAccess })}
+          ariaLabel="外部 MCP 客户端的记忆权限"
+        />
+      </MobileSettingRow>
+
+      <MobileSettingRow
+        label="MCP 远程子 Agent"
+        description="remote_subagent 自动带上目标机器的重点记忆；默认可读写，把验证过的新经验记回同一个记忆库"
+      >
+        <MemoryAccessControl
+          mobile
+          value={ms.mcpSubagentAccess}
+          disabled={!ms.enabled}
+          onChange={(mcpSubagentAccess) => setMs({ mcpSubagentAccess })}
+          ariaLabel="MCP 远程子 Agent 的记忆权限"
+        />
       </MobileSettingRow>
 
       <SectionTitle title="整理助手" />
@@ -97,6 +124,7 @@ function MobileManage({ manager }: { manager: MemoryManager }) {
 
   const chips: { key: string; label: string; count: number; fresh: boolean; filter: MemoryFilter }[] = [
     { key: 'all', label: '全部', count: directory.total, fresh: directory.totalNew > 0, filter: { kind: 'all' } },
+    ...(manager.mcpCount > 0 ? [{ key: 'mcp', label: 'MCP Agent', count: manager.mcpCount, fresh: manager.mcpNewCount > 0, filter: { kind: 'mcp' } as MemoryFilter }] : []),
     { key: 'user', label: '全局', count: directory.global.count, fresh: directory.global.newCount > 0, filter: { kind: 'scope', ref: directory.global.ref } },
     ...directory.groups.map((e) => chipFor(e, `分组 ${e.ref.key}`)),
     ...directory.hosts.map((e) => chipFor(e, e.label)),

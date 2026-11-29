@@ -1172,6 +1172,10 @@ pub fn run() {
             {
                 let state = app.state::<AppState>();
                 state.memory.attach_app(app.handle().clone());
+                // stdio MCP 在另一进程中写同一 memory.db：监听磁盘版本并刷新热快照。
+                crate::mcp_server::memory_tools::start_external_change_watcher(
+                    state.inner().clone(),
+                );
                 let st: AppState = state.inner().clone();
                 tauri::async_runtime::spawn(async move {
                     crate::memory::reflect::spawn_catch_up(st);

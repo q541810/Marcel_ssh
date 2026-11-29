@@ -121,14 +121,23 @@ pub struct ChangedEvent {
 
 pub(crate) fn emit_changed(state: &AppState, source: Source, conversation_id: Option<&str>) {
     if let Some(app) = state.memory.app() {
-        let _ = app.emit(
-            EVENT_CHANGED,
-            ChangedEvent {
-                source,
-                conversation_id: conversation_id.map(String::from),
-            },
-        );
+        emit_changed_to(app, source, conversation_id);
     }
+}
+
+/// MCP 无头适配层在 GUI 进程内可复用同一事件；stdio 进程没有 AppHandle，只写磁盘版本。
+pub(crate) fn emit_changed_to(
+    app: &tauri::AppHandle,
+    source: Source,
+    conversation_id: Option<&str>,
+) {
+    let _ = app.emit(
+        EVENT_CHANGED,
+        ChangedEvent {
+            source,
+            conversation_id: conversation_id.map(String::from),
+        },
+    );
 }
 
 impl Reflector {

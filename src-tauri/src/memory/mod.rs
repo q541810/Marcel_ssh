@@ -16,8 +16,9 @@
 //!   （`commands::connections`）、会话删除（`commands::agent_conversation`）、
 //!   会话断开（`lib.rs` 的断连观察者）、设置页与管理页（`commands::memory`）。
 //!
-//! 不做的事（刻意）：不跨设备同步（手机、电脑各记各的）；不扫描机密（由提示词约束：
-//! 只记「放在哪」）；agent 写入不弹审批（对话里有可撤销的卡片）。
+//! 不做的事（刻意）：不扫描机密（由提示词约束：只记「放在哪」）；内置 agent 写入不弹
+//! 审批（对话里有可撤销的卡片）。跨设备同步走 `sync/streams/memory.rs` 的「对话与记忆」流；
+//! MCP 外部写入标为 `Source::Mcp`，无 GUI 对话但管理页仍可撤销。
 
 pub mod assistant;
 pub mod inject;

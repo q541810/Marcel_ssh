@@ -13,7 +13,7 @@ import type { ConversationUsage, SavedConnection } from './types';
 
 export type MemoryScope = 'user' | 'group' | 'host';
 export type MemoryKind = 'preference' | 'fact' | 'lesson' | 'change';
-export type MemorySource = 'user' | 'agent' | 'reflection' | 'assistant';
+export type MemorySource = 'user' | 'agent' | 'reflection' | 'assistant' | 'mcp';
 
 /** 标题 / 正文上限：与后端 `TITLE_MAX_CHARS` / `CONTENT_MAX_CHARS` 一致（超长后端拒绝，不截断）。 */
 export const MEMORY_TITLE_MAX = 60;
@@ -203,6 +203,7 @@ export const SOURCE_LABELS: Record<MemorySource, string> = {
   agent: 'Agent',
   reflection: '后台复盘',
   assistant: '整理助手',
+  mcp: 'MCP Agent',
 };
 
 export const GLOBAL_SCOPE: ScopeRef = { scope: 'user', key: '' };
@@ -246,6 +247,8 @@ export function scopesForConnection(connection: SavedConnection | undefined): Sc
 export type MemoryFilter =
   | { kind: 'all' }
   | { kind: 'scope'; ref: ScopeRef }
+  /** 外部 MCP 客户端 / remote_subagent 写入的经验。 */
+  | { kind: 'mcp' }
   /** 连接已删除的机器记忆（逐个作用域列在里面）。 */
   | { kind: 'orphan-hosts' }
   /** 分组已不存在（改名没被认出 / 整组拆散）的分组记忆。 */
@@ -317,6 +320,8 @@ export function filterMatches(
   switch (filter.kind) {
     case 'all':
       return true;
+    case 'mcp':
+      return item.source === 'mcp';
     case 'scope':
       return sameScope(ref, filter.ref);
     case 'orphan-hosts':

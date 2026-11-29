@@ -12,6 +12,7 @@ pub mod agent_task;
 pub mod cli;
 pub mod external_executor;
 pub mod http_transport;
+pub mod memory_tools;
 pub mod protocol;
 pub(crate) mod request;
 pub mod runtime;
@@ -69,6 +70,11 @@ pub struct McpServer {
     /// 配置目录：无头 agent 任务要从这里读 `settings.json` 并解析模型
     /// （见 [`agent_task::build_headless_llm`]）。缺了它就没有 `agent_task` 能力。
     pub config_dir: Option<PathBuf>,
+    /// 与 GUI 或当前无头进程共享的长期记忆。`None` 只用于纯 SSH 单测。
+    memory: Option<memory_tools::SharedMemory>,
+    /// GUI 内启动时带上完整状态：记忆设置热更新、写入后的界面事件都用它。
+    /// stdio 没有 AppState，权限从同一配置目录读取。
+    app_state: Option<crate::AppState>,
 }
 
 impl McpServer {
@@ -83,6 +89,8 @@ impl McpServer {
             connection_store,
             command_exec: None,
             config_dir: None,
+            memory: None,
+            app_state: None,
         }
     }
 
@@ -97,14 +105,16 @@ impl McpServer {
         ssh_manager: Arc<SshManager>,
         connection_store: JsonStore<ConnectionStore>,
         command_exec: Arc<CommandExecutionManager>,
-        config_dir: std::path::PathBuf,
+        state: &crate::AppState,
     ) -> Self {
         Self {
             config: McpServerConfig::default(),
             ssh_manager,
             connection_store,
             command_exec: Some(command_exec),
-            config_dir: Some(config_dir),
+            config_dir: Some(state.config_dir.clone()),
+            memory: Some(memory_tools::SharedMemory::from_app_state(state)),
+            app_state: Some(state.clone()),
         }
     }
 
@@ -149,7 +159,12 @@ impl McpServer {
         ));
 
         Ok(match &self.config_dir {
-            Some(dir) => tools::ToolRegistry::new_with_agent_tasks(executor, dir.clone()),
+            Some(dir) => tools::ToolRegistry::new_with_agent_tasks(
+                executor,
+                dir.clone(),
+                self.memory.clone(),
+                self.app_state.clone(),
+            ),
             None => Arc::new(tools::ToolRegistry::new(executor)),
         })
     }
@@ -206,7 +221,7 @@ impl McpServer {
 
             "tools/list" => McpResponse::success(
                 req.id,
-                serde_json::json!({ "tools": registry.list_tools() }),
+                serde_json::json!({ "tools": registry.list_tools_for_external().await }),
             ),
 
             "tools/call" => {

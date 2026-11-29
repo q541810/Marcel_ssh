@@ -624,6 +624,31 @@ impl MemoryStore {
         self.conn.lock().unwrap_or_else(|e| e.into_inner())
     }
 
+    /// 这条连接看到的其它连接提交次数。自己刚写的内容不变，所以 GUI 不会把
+    /// 自己的每次记忆操作再认成一次 MCP 外部改动。另一进程写入时版本必变。
+    pub fn content_revision(&self) -> StoreResult<i64> {
+        Ok(self
+            .lock()
+            .query_row("PRAGMA data_version", [], |row| row.get(0))?)
+    }
+
+    /// 另一进程的写入已经完成、但热快照还停留在旧版本时，用作用域序号的统一
+    /// 变更点推进它。仅推进序号，不改记忆正文，也不制造一份假的操作日志。
+    pub fn refresh_external_change(&self) -> StoreResult<()> {
+        let refs: Vec<ScopeRef> = {
+            let conn = self.lock();
+            let mut stmt = conn.prepare("SELECT DISTINCT scope, scope_key FROM memories")?;
+            let rows = stmt.query_map([], |row| {
+                let scope: String = row.get(0)?;
+                let key: String = row.get(1)?;
+                Ok(Scope::parse(&scope).map(|scope| ScopeRef { scope, key }))
+            })?;
+            rows.filter_map(|row| row.ok().flatten()).collect()
+        };
+        let conn = self.lock();
+        bump_scope_versions(&conn, &refs.into_iter().collect()).map_err(StoreError::Db)
+    }
+
     // ───────────────────────── 读 ─────────────────────────
 
     pub fn get(&self, id: &str) -> StoreResult<Option<MemoryItem>> {

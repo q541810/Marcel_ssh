@@ -113,6 +113,8 @@ settings	llmRegistry / channels / * / name	shared
 settings	llmRegistry / version	shared
 settings	memorySettings / autoReflect	shared
 settings	memorySettings / enabled	shared
+settings	memorySettings / mcpAccess	local
+settings	memorySettings / mcpSubagentAccess	local
 settings	mobileBackgroundSettings / keepAlive	local
 settings	mobileBackgroundSettings / keepAliveMinutes	local
 settings	mobileNotificationSettings / agentError	platform

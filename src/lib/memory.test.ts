@@ -1,8 +1,10 @@
 import { describe, it, expect } from 'vitest';
 import {
   buildScopeDirectory,
+  filterMatches,
   placeReflectionNotes,
   summarizeOps,
+  type MemoryItem,
   type MemoryOpRecord,
   type ScopeSummary,
 } from './memory';
@@ -43,6 +45,20 @@ describe('buildScopeDirectory', () => {
     const dir = buildScopeDirectory(summaries, connections);
     expect(dir.orphanHosts.map((e) => e.ref.key)).toEqual(['gone']);
     expect(dir.orphanGroups.map((e) => e.ref.key)).toEqual(['old']);
+  });
+});
+
+describe('memory source filter', () => {
+  it('shows external MCP writes in every scope without mixing in built-in agent writes', () => {
+    const item = (source: MemoryItem['source']): MemoryItem => ({
+      id: source, scope: 'user', scopeKey: '', kind: 'lesson', title: source, content: '',
+      pinned: false, source, sourceConversationId: null, sourceMessageId: null,
+      createdAt: '', updatedAt: '', version: 1, isNew: source === 'mcp',
+    });
+    const dir = buildScopeDirectory([], []);
+    expect(filterMatches(item('mcp'), { kind: 'mcp' }, dir)).toBe(true);
+    expect(filterMatches(item('agent'), { kind: 'mcp' }, dir)).toBe(false);
+    expect(filterMatches(item('mcp'), { kind: 'all' }, dir)).toBe(true);
   });
 });
 

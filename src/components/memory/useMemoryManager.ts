@@ -142,6 +142,15 @@ export function useMemoryManager() {
     return all.find((e) => sameScope(e.ref, filter.ref)) ?? null;
   }, [filter, directory]);
 
+  const mcpCount = useMemo(
+    () => (overview?.items ?? []).filter((item) => item.source === 'mcp').length,
+    [overview],
+  );
+  const mcpNewCount = useMemo(
+    () => (overview?.items ?? []).filter((item) => item.source === 'mcp' && item.isNew).length,
+    [overview],
+  );
+
   return {
     loaded: overview !== null,
     loadError,
@@ -153,6 +162,8 @@ export function useMemoryManager() {
     items,
     focus,
     selectedEntry,
+    mcpCount,
+    mcpNewCount,
     remove,
     togglePin,
     clearScope,

@@ -55,6 +55,9 @@ pub static SETTINGS_RULES: ScopeRules = ScopeRules {
         ("llmConfig", Scope::Local),
         ("mobileBackgroundSettings", Scope::Local),
         ("showMascot", Scope::Local),
+        // 「这个设备允许谁读 / 改记忆」是本机安全授权，不能跟着云同步扩散到其它设备。
+        ("memorySettings/mcpAccess", Scope::Local),
+        ("memorySettings/mcpSubagentAccess", Scope::Local),
         ("notificationSettings", Scope::Platform),
         ("mobileNotificationSettings", Scope::Platform),
         ("fontSize", Scope::Platform),

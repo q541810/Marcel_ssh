@@ -139,8 +139,67 @@ stdio 的安全前提是「客户端必须能启动这个进程」，而那已�
 
 ## 工具清单
 
-桌面端共 13 个基础工具（Android 没有本机文件上传/下载，因此是 11 个），外加 1 个
-**可选**的 `remote_subagent`（需要 Marcel SSH 里配好 LLM 模型才会出现在清单里）。
+桌面端共 13 个 SSH / SFTP / 任务基础工具（Android 没有本机文件上传/下载，因此是 11 个），
+外加 `remote_subagent` 与按权限提供的 `memory_recall` / `memory` 两个共享记忆工具。
+`remote_subagent` 没配模型时会返回说明清楚的失败结果，而不是从清单里消失。
+
+## 共享长期记忆
+
+外部 Agent 与 Marcel SSH 内置 Agent 可以共用同一份长期经验：在一侧查清的机器环境、
+踩坑后的有效解法、用户偏好，另一侧可以直接查到。记忆按「全局 + 目标机器所在分组 + 目标机器」
+返回，不会把其它机器的记忆混进来；**不提供历史会话读取**。
+
+在 **设置 → 长期记忆** 分别设置两类调用方的权限：
+
+| 设置 | 默认 | 说明 |
+|------|------|------|
+| 外部 MCP 客户端 | 只读 | Claude Code、ZCode 等可查询相关记忆；改为「可读写」才允许新增、修改和删除 |
+| MCP 远程子 Agent | 可读写 | `remote_subagent` 自动带上目标机器的重点记忆，并能把验证过的新经验写回 |
+
+两档都有「关闭」，且受「启用长期记忆」总开关约束。权限是**每台设备各自的本机授权**，
+不会随跨设备同步扩散。外部写入统一标为「MCP Agent」，可在记忆管理页筛选、查看与撤销。
+修改 / 删除必须携带刚查到的 `version` 作为 `expected_version`，冲突时重新查询再改。
+
+### `memory_recall`
+
+搜索目标机器可见的长期记忆。
+
+| 参数 | 必填 | 说明 |
+|------|------|------|
+| `connection_id` | ✅ | 目标机器连接 ID，从 `list_connections` 获取 |
+| `query` | | 空格分隔关键词；留空列出范围内最近更新的记忆，最多 50 条 |
+
+```jsonc
+// 参数
+{ "connection_id": "conn-1", "query": "nginx 配置" }
+// 返回（节选）：memories 中包含 id、title、content、scope、kind、version 等字段
+{ "connectionId": "conn-1", "count": 1, "writable": false,
+  "memories": [{ "id": "m1ab23", "title": "nginx 配置位置",
+    "content": "实际位于 /opt/nginx，重载前先验证", "scope": "host",
+    "scopeKey": "conn-1", "kind": "lesson", "version": 2 }] }
+```
+
+### `memory`
+
+写入或更新共享记忆。外部客户端在只读模式下不会提供可写入的工具语义，直接调用也会被拒绝。
+
+| 参数 | 说明 |
+|------|------|
+| `action` | `add` / `update` / `delete` |
+| `connection_id` | 目标机器连接 ID |
+| `scope` | `host`（新增时默认）/ `group` / `user`；分组名由目标机器真实配置解析，不接受客户端自造 |
+| `kind` | `preference` / `fact` / `lesson` / `change` |
+| `title`, `content` | 新增必填；标题最多 60 字，正文最多 600 字 |
+| `id`, `expected_version` | 修改和删除必填，从刚才的查询结果取得 |
+
+```jsonc
+{ "action": "add", "connection_id": "conn-1", "scope": "host", "kind": "lesson",
+  "title": "nginx 配置位置", "content": "实际位于 /opt/nginx，重载前先执行 nginx -t 验证" }
+```
+
+**不要写入密码、私钥、API Key、token 或含机密的连接串。** 记忆会进入后续模型请求；
+机密只需记存放位置，不记值本身。外部进程写入的改动会进入现有「对话与记忆」同步账本，
+不需要另开同步机制。
 
 长操作不再依赖客户端的单次等待预算：上传、下载默认立即返回任务 ID；`ssh_execute`
 10 秒内完成就直接返回，否则自动转成后台任务。所有任务统一用
@@ -366,9 +425,13 @@ stdio 的安全前提是「客户端必须能启动这个进程」，而那已�
 把一个**自然语言的复杂任务**交给远程服务器上的子 agent 去跑：它会自己规划步骤、
 调用上面那些工具、根据中间结果决定下一步，最后交回结论。
 
-**注意**：只要以 `--mcp-server` 启动，这个工具就会出现在 `tools/list` 里，不会因为
-「没配模型」而隐藏。没配模型时调用它，会返回一个 `status: "failed"` 且 `error` 说明
+**注意**：只要以 `--mcp-server` 启动，这个工具就会出现在 `tools/list` 里，不会
+因为「没配模型」而隐藏。没配模型时调用它，会返回一个 `status: "failed"` 且 `error` 说明
 「尚未配置模型渠道与 API Key」的结果——按提示配好即可。
+
+**共享记忆**：它启动时会自动带上目标机器的重点记忆，不需要先花一轮工具调用才看到历史经验；
+细节可再用 `memory_recall` 搜索。默认可读写，可在 **设置 → 长期记忆 → MCP 远程子 Agent**
+改为只读或关闭。无头任务没有对应 GUI 对话，写入统一进入记忆管理页并标为「MCP Agent」。
 
 之所以不做「没配就不列出」的门控：API Key 存在系统密钥链里，启动时无法廉价地
 判断某个渠道是否真的可用；与其给一个可能误判的清单，不如让它在真正用不了时
@@ -524,6 +587,7 @@ stdio 的安全前提是「客户端必须能启动这个进程」，而那已�
 | stdio 并发分发 / 请求取消 | `src-tauri/src/mcp_server/stdio_transport.rs`、`request.rs` |
 | HTTP 传输（认证 / 限流） | `src-tauri/src/mcp_server/http_transport.rs` |
 | 工具 schema 与分发 | `src-tauri/src/mcp_server/tools.rs` |
+| 共享记忆 / 作用域与权限 / 跨进程刷新 | `src-tauri/src/mcp_server/memory_tools.rs` |
 | 统一任务台账 / 进度 / 终态 | `src-tauri/src/mcp_server/tasks.rs` |
 | 会话解析 / 命令执行 | `src-tauri/src/mcp_server/external_executor.rs` |
 | SFTP 动作 | `src-tauri/src/mcp_server/sftp_ops.rs` |

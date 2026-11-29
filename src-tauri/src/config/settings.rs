@@ -658,6 +658,29 @@ impl Default for WorkspaceLayoutSettings {
     }
 }
 
+/// MCP 调用方能怎样使用长期记忆。
+///
+/// 外部客户端与 `remote_subagent` 各持有一份：前者由外部模型决定何时调用，
+/// 后者是 Marcel 自己的无头任务，可以默认读写同一份经验。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum McpMemoryAccess {
+    Off,
+    #[default]
+    ReadOnly,
+    ReadWrite,
+}
+
+impl McpMemoryAccess {
+    pub fn can_read(self) -> bool {
+        self != Self::Off
+    }
+
+    pub fn can_write(self) -> bool {
+        self == Self::ReadWrite
+    }
+}
+
 /// 长期记忆设置（`memory/` 模块）。
 ///
 /// 记忆模型不在这里：它是 `llm_registry.slots.memory_model_id`，与其它场景模型
@@ -674,6 +697,10 @@ pub struct MemorySettings {
     /// 默认关：每次复盘都是一次额外的模型调用，主 agent 平时已经会在对话里自己记；
     /// 用户在设置里打开后，第一次复盘时会在对话里出一张说明卡。
     pub auto_reflect: bool,
+    /// 外部 MCP 客户端的权限，默认只读。记忆总开关关闭时，无论此项为何都不可用。
+    pub mcp_access: McpMemoryAccess,
+    /// Marcel 自己的无头 `remote_subagent` 默认读写，并自动带上目标机器的相关记忆。
+    pub mcp_subagent_access: McpMemoryAccess,
 }
 
 impl Default for MemorySettings {
@@ -681,6 +708,8 @@ impl Default for MemorySettings {
         Self {
             enabled: true,
             auto_reflect: false,
+            mcp_access: McpMemoryAccess::ReadOnly,
+            mcp_subagent_access: McpMemoryAccess::ReadWrite,
         }
     }
 }
@@ -1178,6 +1207,22 @@ impl AppSettings {
 mod tests {
     use super::*;
     use std::collections::BTreeMap;
+
+    #[test]
+    fn mcp_memory_access_defaults_are_compatible_with_existing_settings() {
+        let parsed: AppSettings =
+            serde_json::from_str(r#"{"memorySettings":{"enabled":true}}"#).unwrap();
+        assert!(parsed.memory_settings.enabled);
+        assert_eq!(parsed.memory_settings.mcp_access, McpMemoryAccess::ReadOnly);
+        assert_eq!(
+            parsed.memory_settings.mcp_subagent_access,
+            McpMemoryAccess::ReadWrite
+        );
+        assert!(McpMemoryAccess::ReadOnly.can_read());
+        assert!(!McpMemoryAccess::ReadOnly.can_write());
+        assert!(!McpMemoryAccess::Off.can_read());
+        assert!(McpMemoryAccess::ReadWrite.can_write());
+    }
 
     #[test]
     fn app_settings_default_roundtrip_json() {

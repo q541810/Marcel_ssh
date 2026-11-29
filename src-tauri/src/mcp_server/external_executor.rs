@@ -193,6 +193,17 @@ impl ExternalExecutor {
             .is_some()
     }
 
+    /// 记忆工具也接受本进程创建的临时连接；其它连接仍沿用原有的已保存连接语义。
+    pub async fn any_connection_exists(&self, connection_id: &str) -> bool {
+        self.connection_exists(connection_id).await
+            || self.temp_auth.read().contains_key(connection_id)
+    }
+
+    /// 共享连接表：作用域从目标机器的真实分组解析，不在调用处另抄一份配置。
+    pub fn connection_store(&self) -> &JsonStore<ConnectionStore> {
+        &self.connection_store
+    }
+
     /// 取已保存的连接（克隆一份，避免持锁跨 await）。
     async fn saved_connection(&self, connection_id: &str) -> Result<SavedConnection, AppError> {
         let store = self.connection_store.read().await;
@@ -362,8 +373,7 @@ impl ExternalExecutor {
         match op(session_id.clone()).await {
             Ok(out) => Ok(out),
             Err(e)
-                if is_dead_session_error(&e)
-                    && !cancel.as_ref().is_some_and(|rx| *rx.borrow()) =>
+                if is_dead_session_error(&e) && !cancel.as_ref().is_some_and(|rx| *rx.borrow()) =>
             {
                 // 会话可能在两次调用之间死掉（网络抖动、服务端超时踢人）。
                 // 缓存里的那一代此时已经没用了：丢掉、重建、重试一次。
@@ -996,8 +1006,9 @@ mod tests {
         }
 
         let ssh = crate::SshManager::new();
-        let (_conn, _channels, _commands) =
-            ssh.register_exec_loopback_session("sess-timeout", None).await;
+        let (_conn, _channels, _commands) = ssh
+            .register_exec_loopback_session("sess-timeout", None)
+            .await;
         let dir = std::env::temp_dir().join(format!("marcel-exec-to-{}", uuid::Uuid::new_v4()));
         let transport = Arc::new(HangUntilCancel {
             seen_timeouts: AsyncMutex::new(Vec::new()),
@@ -1008,7 +1019,9 @@ mod tests {
         ));
         let store = JsonStore::new(&dir, ConnectionStore::new(), None);
         let executor = ExternalExecutor::new(store, exec_mgr.clone(), Arc::new(ssh));
-        executor.register_test_session("conn-1", "sess-timeout").await;
+        executor
+            .register_test_session("conn-1", "sess-timeout")
+            .await;
 
         let started = std::time::Instant::now();
         let outcome = executor
@@ -1046,7 +1059,10 @@ mod tests {
             .await
             .unwrap();
         let seen = transport.seen_timeouts.lock().await;
-        assert_eq!(seen.last().copied(), Some(crate::command_exec::BACKGROUND_JOB_TIMEOUT));
+        assert_eq!(
+            seen.last().copied(),
+            Some(crate::command_exec::BACKGROUND_JOB_TIMEOUT)
+        );
     }
 
     #[tokio::test]
@@ -1087,7 +1103,9 @@ mod tests {
         ));
         let store = JsonStore::new(&dir, ConnectionStore::new(), None);
         let executor = ExternalExecutor::new(store, exec_mgr, Arc::new(ssh));
-        executor.register_test_session("conn-missing", "sess-dead").await;
+        executor
+            .register_test_session("conn-missing", "sess-dead")
+            .await;
 
         let err = executor
             .execute_command_task(

@@ -1021,12 +1021,19 @@ export interface WorkspaceLayoutSettings {
   agentPrimary: boolean;
 }
 
+/** MCP 记忆访问档位（后端 `McpMemoryAccess`）。 */
+export type McpMemoryAccess = 'off' | 'readOnly' | 'readWrite';
+
 /** 长期记忆设置（后端 `MemorySettings`）。 */
 export interface MemorySettings {
   /** 总开关：关掉后不注入、不注册记忆工具、不复盘；已有记忆保留。 */
   enabled: boolean;
-  /** 后台复盘：一段对话告一段落后用记忆模型整理值得记住的。默认开。 */
+  /** 后台复盘：一段对话告一段落后用记忆模型整理值得记住的。默认关。 */
   autoReflect: boolean;
+  /** 外部 MCP 客户端权限，默认只读；本机设置，不随同步覆盖其它设备。 */
+  mcpAccess: McpMemoryAccess;
+  /** Marcel 的 remote_subagent 权限，默认可读写并自动带相关记忆。 */
+  mcpSubagentAccess: McpMemoryAccess;
 }
 
 /** 更新方式三态（与后端 `UpdateMode` 的线上取值一一对应）。 */

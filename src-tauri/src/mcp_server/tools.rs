@@ -10,6 +10,7 @@ use tokio::sync::watch;
 
 use super::agent_task::AgentTaskRunner;
 use super::external_executor::{ExternalExecutor, CONNECTION_NOT_FOUND_PREFIX};
+use super::memory_tools::{Caller, SharedMemory, MEMORY_RECALL_TOOL, MEMORY_TOOL};
 use super::protocol::{McpError, ToolCallResult};
 use super::tasks::{TaskKind, TaskSnapshot};
 use crate::error::AppError;
@@ -35,6 +36,8 @@ pub struct ToolRegistry {
     /// （单测、以及不接 LLM 的场景）没有这个能力，此时列出 `remote_subagent`
     /// 等于给客户端一个必然失败的入口，所以列出的清单与是否具备保持一致。
     agent_task: Option<Arc<AgentTaskRunner>>,
+    memory: Option<SharedMemory>,
+    app_state: Option<crate::AppState>,
 }
 
 impl ToolRegistry {
@@ -43,6 +46,8 @@ impl ToolRegistry {
         Self {
             executor,
             agent_task: None,
+            memory: None,
+            app_state: None,
         }
     }
 
@@ -51,16 +56,25 @@ impl ToolRegistry {
     /// 用 `Arc::new_cyclic` 建立双向关系：注册表持有执行器，执行器需要回调
     /// 注册表来分发基础工具。回调那一侧用 `Weak` 断掉引用环，`new_cyclic`
     /// 让这个环在构造期就能建起来。
-    pub fn new_with_agent_tasks(executor: Arc<ExternalExecutor>, config_dir: PathBuf) -> Arc<Self> {
+    pub fn new_with_agent_tasks(
+        executor: Arc<ExternalExecutor>,
+        config_dir: PathBuf,
+        memory: Option<SharedMemory>,
+        app_state: Option<crate::AppState>,
+    ) -> Arc<Self> {
         Arc::new_cyclic(|weak| {
             let runner = Arc::new(AgentTaskRunner::new(
                 executor.clone(),
                 config_dir,
                 weak.clone(),
+                memory.clone(),
+                app_state.clone(),
             ));
             Self {
                 executor,
                 agent_task: Some(runner),
+                memory,
+                app_state,
             }
         })
     }
@@ -81,13 +95,36 @@ impl ToolRegistry {
         self.agent_task.as_ref()
     }
 
-    /// 获取所有工具的 schema 列表
+    /// 获取所有工具的 schema 列表。无记忆依赖的基础工具由它构造，生产入口再按
+    /// 当前权限补记忆工具；每次 tools/list 都取最新设置，不锁死启动时的权限。
     pub fn list_tools(&self) -> Vec<serde_json::Value> {
-        let mut tools = Self::base_schemas(LOCAL_FILE_TOOLS);
+        let tools = Self::base_schemas(LOCAL_FILE_TOOLS);
         if self.agent_task.is_some() {
-            tools.push(Self::agent_task_schema());
+            return tools
+                .into_iter()
+                .chain([Self::agent_task_schema()])
+                .collect();
         }
         tools
+    }
+
+    pub async fn list_tools_for_external(&self) -> Vec<serde_json::Value> {
+        let mut tools = self.list_tools();
+        self.push_memory_tools(
+            &mut tools,
+            Caller::External(self.executor.clone(), self.app_state.clone()),
+        )
+        .await;
+        tools
+    }
+
+    async fn push_memory_tools(&self, tools: &mut Vec<serde_json::Value>, caller: Caller) {
+        let Some(memory) = &self.memory else { return };
+        let access = memory.policy(caller).await;
+        if access.can_read() {
+            tools.push(memory.recall_schema());
+            tools.push(memory.schema(access.can_write()));
+        }
     }
 
     /// 调用工具
@@ -187,6 +224,31 @@ impl ToolRegistry {
             .await
     }
 
+    /// 无头子 Agent 的调用来源：与外部调用走同一套 schema、作用域和版本校验，
+    /// 只是采用独立的记忆权限档位。
+    pub(crate) async fn dispatch_subagent(
+        &self,
+        name: &str,
+        arguments: serde_json::Value,
+        cancel: Option<watch::Receiver<bool>>,
+        state: Option<crate::AppState>,
+    ) -> Result<ToolCallResult, McpError> {
+        let Some(memory) = &self.memory else {
+            return self
+                .dispatch_base_with_cancel(name, arguments, cancel)
+                .await;
+        };
+        let caller = Caller::RemoteSubagent(self.executor.clone(), state);
+        match name {
+            MEMORY_TOOL => memory.write(caller, &arguments).await,
+            MEMORY_RECALL_TOOL => memory.recall(caller, &arguments).await,
+            _ => {
+                self.dispatch_base_with_cancel(name, arguments, cancel)
+                    .await
+            }
+        }
+    }
+
     /// 分发 SSH/SFTP 基础工具与统一任务工具。
     ///
     /// `pub(crate)`：无头 agent 任务循环也走这里（`agent_task.rs`）——
@@ -211,6 +273,17 @@ impl ToolRegistry {
             "task_list" => self.call_task_list(arguments).await,
             "task_output" => self.call_task_output(arguments).await,
             "task_cancel" => self.call_task_cancel(arguments).await,
+            MEMORY_TOOL | MEMORY_RECALL_TOOL => {
+                let Some(memory) = &self.memory else {
+                    return Err(McpError::method_not_found(name));
+                };
+                let caller = Caller::External(self.executor.clone(), self.app_state.clone());
+                if name == MEMORY_TOOL {
+                    memory.write(caller, &arguments).await
+                } else {
+                    memory.recall(caller, &arguments).await
+                }
+            }
             #[cfg(test)]
             "__test_sleep" => self.call_test_sleep(arguments, cancel).await,
             _ => Err(McpError::method_not_found(name)),
@@ -573,6 +646,8 @@ impl ToolRegistry {
             "name": AGENT_TASK_TOOL,
             "description": "在远程服务器上运行一个子 agent，把一个复杂的多步骤 SSH 任务交给它执行。\
         它会自己规划步骤、调用 ssh_execute / sftp_* 等工具把活干完，最后返回一段汇报。\
+        启动时自动带上这台机器已有的相关长期记忆，也可用 memory_recall 搜索细节；\
+        是否能把新经验写回由「设置 → 长期记忆 → MCP 远程子 Agent」决定（默认可读写）。\
         适合：需要多步探查再动手的任务（部署、排障、批量操作）；单条命令请直接用 ssh_execute。\
         注意：任务执行期间无法向用户提问，所以任务描述要把目标和约束说清楚。\
         sudo 同样不会弹密码框：只能用已保存的 sudo 密码或当前连接的 SSH 登录密码，\
@@ -1560,6 +1635,60 @@ mod tests {
     }
 
     /// 构造一个**带 remote_subagent** 的注册表（config_dir 指向临时目录）。
+    async fn test_registry_with_agent_tasks_and_memory(
+        access: crate::config::settings::McpMemoryAccess,
+    ) -> Arc<ToolRegistry> {
+        let ssh = SshManager::new();
+        let dir = std::env::temp_dir().join(format!("marcel-mcp-memory-{}", uuid::Uuid::new_v4()));
+        let exec = Arc::new(
+            CommandExecutionManager::new(
+                ssh.clone(),
+                dir.join("jobs_temp"),
+                dir.join("ledger.jsonl"),
+            )
+            .await,
+        );
+        let store = crate::data::JsonStore::new(&dir, ConnectionStore::new(), None);
+        let executor = Arc::new(ExternalExecutor::new(store, exec, Arc::new(ssh)));
+        let settings = crate::config::settings::AppSettings {
+            memory_settings: crate::config::settings::MemorySettings {
+                mcp_access: access,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        crate::data::json_store::write_fixture(&dir, &settings).unwrap();
+        let memory = crate::mcp_server::memory_tools::SharedMemory::open(&dir);
+        ToolRegistry::new_with_agent_tasks(executor, dir, Some(memory), None)
+    }
+
+    #[tokio::test]
+    async fn external_memory_tools_follow_current_access() {
+        let read = test_registry_with_agent_tasks_and_memory(
+            crate::config::settings::McpMemoryAccess::ReadOnly,
+        )
+        .await;
+        let tools = read.list_tools_for_external().await;
+        assert_eq!(tools.len(), 16);
+        assert!(tool_names(&tools).contains(&"memory_recall".into()));
+        assert!(tool_names(&tools).contains(&"memory".into()));
+        let memory = tools.iter().find(|tool| tool["name"] == "memory").unwrap();
+        assert!(memory["description"].as_str().unwrap().contains("只读模式"));
+
+        let off = test_registry_with_agent_tasks_and_memory(
+            crate::config::settings::McpMemoryAccess::Off,
+        )
+        .await;
+        let tools = off.list_tools_for_external().await;
+        assert_eq!(tools.len(), 14);
+        assert!(!tool_names(&tools).contains(&"memory_recall".into()));
+        let err = off
+            .call_tool("memory_recall", json!({"connection_id": "web"}))
+            .await
+            .unwrap_err();
+        assert!(err.message.contains("未对"));
+    }
+
     async fn test_registry_with_agent_tasks() -> Arc<ToolRegistry> {
         let ssh = SshManager::new();
         let dir = std::env::temp_dir().join(format!("marcel-mcp-agent-{}", uuid::Uuid::new_v4()));
@@ -1573,7 +1702,7 @@ mod tests {
         );
         let store = crate::data::JsonStore::new(&dir, ConnectionStore::new(), None);
         let executor = Arc::new(ExternalExecutor::new(store, exec, Arc::new(ssh)));
-        ToolRegistry::new_with_agent_tasks(executor, dir)
+        ToolRegistry::new_with_agent_tasks(executor, dir, None, None)
     }
 
     fn tool_names(tools: &[serde_json::Value]) -> Vec<String> {

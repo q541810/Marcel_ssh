@@ -20,6 +20,7 @@ import type { LlmRegistry, MemorySettings } from '@/lib/types';
 import { DEFAULT_MEMORY_SETTINGS } from '@/stores/settingsStore';
 import { useConnectionStore } from '@/stores/connectionStore';
 import { Card, SettingItem, useSearchRegistry } from './helpers';
+import { MemoryAccessControl } from './MemoryAccessControl';
 import { useSettingsActions } from './SettingsActionsContext';
 
 const SECTION = 'settings-memory';
@@ -75,6 +76,34 @@ export function MemorySection() {
           className="w-72"
         />
       </SettingItem>
+      <SettingItem
+        id="memory-mcp-access"
+        label="外部 MCP 客户端"
+        description="Claude Code、ZCode 等通过 MCP 查询这台设备上的相关记忆。默认只读；可读写时，外部改动会标为「MCP Agent」，可在记忆管理页撤销。仅对本设备生效"
+        sectionId={SECTION}
+        keywords={['MCP', '共享记忆', '外部 Agent', '只读', '读写', 'Claude Code', 'ZCode']}
+      >
+        <MemoryAccessControl
+          value={ms.mcpAccess}
+          disabled={!ms.enabled}
+          onChange={(mcpAccess) => setMs({ mcpAccess })}
+          ariaLabel="外部 MCP 客户端的记忆权限"
+        />
+      </SettingItem>
+      <SettingItem
+        id="memory-mcp-subagent-access"
+        label="MCP 远程子 Agent"
+        description="remote_subagent 执行任务时自动带上目标机器的重点记忆，并可按需搜索。默认可读写，把验证过的新经验记回同一个记忆库"
+        sectionId={SECTION}
+        keywords={['MCP', 'remote_subagent', '子 Agent', '自动注入', '共享经验']}
+      >
+        <MemoryAccessControl
+          value={ms.mcpSubagentAccess}
+          disabled={!ms.enabled}
+          onChange={(mcpSubagentAccess) => setMs({ mcpSubagentAccess })}
+          ariaLabel="MCP 远程子 Agent 的记忆权限"
+        />
+      </SettingItem>
     </Card>
   );
 }
@@ -123,6 +152,16 @@ function ManageBody({ manager }: { manager: MemoryManager }) {
           active={filter.kind === 'all'}
           onClick={() => setFilter({ kind: 'all' })}
         />
+        {manager.mcpCount > 0 && (
+          <ScopeButton
+            label="MCP Agent"
+            hint="外部共享"
+            count={manager.mcpCount}
+            newCount={manager.mcpNewCount}
+            active={filter.kind === 'mcp'}
+            onClick={() => setFilter({ kind: 'mcp' })}
+          />
+        )}
         <ScopeButton
           label="全局"
           hint="关于你本人"

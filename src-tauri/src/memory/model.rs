@@ -140,6 +140,9 @@ pub enum Source {
     Reflection,
     /// 记忆管理页的整理助手写的（用户一句话发起）。
     Assistant,
+    /// 外部 MCP 客户端或 `remote_subagent` 写入。没有对应的 GUI 对话，
+    /// 但像用户改动一样立即刷新热快照：外部删除的东西下一轮不能继续出现。
+    Mcp,
 }
 
 impl Source {
@@ -149,6 +152,7 @@ impl Source {
             Source::Agent => "agent",
             Source::Reflection => "reflection",
             Source::Assistant => "assistant",
+            Source::Mcp => "mcp",
         }
     }
 
@@ -158,6 +162,7 @@ impl Source {
             "agent" => Some(Source::Agent),
             "reflection" => Some(Source::Reflection),
             "assistant" => Some(Source::Assistant),
+            "mcp" => Some(Source::Mcp),
             _ => None,
         }
     }
@@ -169,7 +174,7 @@ impl Source {
     /// 上下文里；复盘的结果留给下一次会话），这样一段对话的系统提示词保持稳定，
     /// 前缀缓存不会因为「记了一条」就整段失效。
     pub fn user_initiated(self) -> bool {
-        matches!(self, Source::User | Source::Assistant)
+        matches!(self, Source::User | Source::Assistant | Source::Mcp)
     }
 }
 
@@ -488,7 +493,14 @@ mod tests {
     fn only_user_and_assistant_are_user_initiated() {
         assert!(Source::User.user_initiated());
         assert!(Source::Assistant.user_initiated());
+        assert!(Source::Mcp.user_initiated(), "外部删改必须立即刷新热快照");
         assert!(!Source::Agent.user_initiated());
         assert!(!Source::Reflection.user_initiated());
+    }
+
+    #[test]
+    fn mcp_source_roundtrip_is_not_misattributed() {
+        assert_eq!(Source::Mcp.as_str(), "mcp");
+        assert_eq!(Source::parse("mcp"), Some(Source::Mcp));
     }
 }

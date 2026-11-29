@@ -14,7 +14,7 @@ import {
 } from '@/lib/memory';
 import { useConnectionStore } from '@/stores/connectionStore';
 import { useMemoryStore } from '@/stores/memoryStore';
-import { useSettingsStore } from '@/stores/settingsStore';
+import { DEFAULT_MEMORY_SETTINGS, useSettingsStore } from '@/stores/settingsStore';
 import { ToolCardFrame } from './toolCardChrome';
 
 const INTRO_DISMISSED_KEY = 'marcel.memory.reflectionIntroDismissed';
@@ -180,7 +180,7 @@ function IntroCard({ mobile, onDone }: { mobile: boolean; onDone: () => void }) 
     try {
       const current = useSettingsStore.getState().settings.memorySettings;
       await useSettingsStore.getState().update({
-        memorySettings: { enabled: current?.enabled ?? true, autoReflect: false },
+        memorySettings: { ...DEFAULT_MEMORY_SETTINGS, ...current, autoReflect: false },
       });
     } catch (e) {
       setError(getErrorMessage(e));
