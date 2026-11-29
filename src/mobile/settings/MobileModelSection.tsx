@@ -744,7 +744,7 @@ function MobileChannelEditorSheet({
         open={modelEditor.open}
         onClose={() => setModelEditor({ open: false })}
         title={modelEditor.initial ? '编辑模型' : '添加模型'}
-        registry={registry}
+        registry={{ ...registry, models: localModels }}
         channelId={draftChannelId}
         initial={modelEditor.initial}
         presetModelName={modelEditor.preset}

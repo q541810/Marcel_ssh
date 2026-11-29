@@ -179,7 +179,7 @@ export default function ChannelEditModal({
 
   const handleSaveModel = (m: ModelDraft) => {
     const dup = duplicateModelName(
-      registry,
+      { ...registry, models: localModels },
       draftChannelId,
       m.modelName,
       modelEditor.initial?.id,

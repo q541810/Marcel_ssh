@@ -2,8 +2,8 @@
 import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import type { ChannelConfig, LlmRegistry } from '@/lib/types';
-import { emptyRegistry } from '@/lib/llmRegistry';
+import type { ChannelConfig, LlmRegistry, ModelEntry } from '@/lib/types';
+import { createModel, emptyRegistry } from '@/lib/llmRegistry';
 import ChannelEditModal from './ChannelEditModal';
 
 const tauriMocks = vi.hoisted(() => ({
@@ -35,6 +35,14 @@ afterEach(() => {
 
 function button(label: string): HTMLButtonElement {
   return [...document.body.querySelectorAll('button')].find((el) => el.textContent === label) as HTMLButtonElement;
+}
+
+const nativeInputValue = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!;
+function setInputValue(input: HTMLInputElement, value: string) {
+  act(() => {
+    nativeInputValue.call(input, value);
+    input.dispatchEvent(new Event('input', { bubbles: true }));
+  });
 }
 
 describe('渠道 API Key 清除', () => {
@@ -89,5 +97,76 @@ describe('渠道 API Key 清除', () => {
     await act(async () => button('清除').click());
     await act(async () => button('取消').click());
     expect(tauriMocks.deleteLlmChannelApiKey).not.toHaveBeenCalled();
+  });
+});
+
+describe('渠道模型草稿重名校验', () => {
+  const channel: ChannelConfig = {
+    id: 'c1',
+    name: 'DeepSeek',
+    baseUrl: 'https://api.deepseek.com/v1',
+    enabled: true,
+  };
+  const modelName = 'deepseek-v4.1-flash';
+
+  async function addModel() {
+    await act(async () => button('+ 添加模型').click());
+    const dialogs = document.body.querySelectorAll<HTMLElement>('[role="dialog"]');
+    const dialog = dialogs[dialogs.length - 1];
+    setInputValue(dialog.querySelector<HTMLInputElement>('input[type="text"]')!, modelName);
+    await act(async () => button('保存').click());
+  }
+
+  it('删除草稿模型后可立即添加同名模型并保存', async () => {
+    const original = createModel(channel.id, modelName);
+    const registry: LlmRegistry = {
+      ...emptyRegistry(),
+      channels: [channel],
+      models: [original],
+    };
+    const saved: ModelEntry[][] = [];
+    await act(async () => root.render(
+      <ChannelEditModal
+        open
+        onClose={() => {}}
+        channel={channel}
+        registry={registry}
+        channelHasKey={false}
+        onSave={(_, models) => saved.push(models)}
+        onDelete={() => {}}
+      />,
+    ));
+    await act(async () => { await Promise.resolve(); });
+
+    await act(async () => button('删除').click());
+    await addModel();
+    expect(document.body.textContent).not.toContain(`该渠道下模型「${modelName}」已存在`);
+    await act(async () => button('保存渠道').click());
+    expect(saved[0]).toHaveLength(1);
+    expect(saved[0][0]).toMatchObject({ channelId: channel.id, modelName });
+    expect(saved[0][0].id).not.toBe(original.id);
+  });
+
+  it('尚未保存渠道的同名模型草稿也不能重复添加', async () => {
+    const registry: LlmRegistry = { ...emptyRegistry(), channels: [channel] };
+    const saved: ModelEntry[][] = [];
+    await act(async () => root.render(
+      <ChannelEditModal
+        open
+        onClose={() => {}}
+        channel={channel}
+        registry={registry}
+        channelHasKey={false}
+        onSave={(_, models) => saved.push(models)}
+        onDelete={() => {}}
+      />,
+    ));
+    await act(async () => { await Promise.resolve(); });
+
+    await addModel();
+    await addModel();
+    expect(document.body.textContent).toContain(`该渠道下模型「${modelName}」已存在`);
+    await act(async () => button('保存渠道').click());
+    expect(saved[0]).toHaveLength(1);
   });
 });
