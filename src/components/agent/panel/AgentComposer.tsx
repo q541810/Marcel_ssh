@@ -1,8 +1,10 @@
+import { useRef } from 'react';
 import { Plus } from 'lucide-react';
 import { useDebugStore, DEBUG_REASONING_EFFORTS } from "@/stores/debugStore";
 import { effectiveModel, modelLabel, modelReasoningEfforts } from "@/lib/llmRegistry";
 import type { AgentConversation, AgentMode, LlmRegistry, SessionStatus, Skill } from "@/lib/types";
 import { AgentDraft, AgentTextarea } from "../AgentDraft";
+import { useAgentInputMaxHeight } from "@/hooks/useViewportSize";
 import AgentCommandMenu, {
   type AgentCommandMenuHandle,
 } from "../AgentCommandMenu";
@@ -87,6 +89,8 @@ export function AgentComposer({
     handlePaste,
   } = attachments;
   const selectedSkillIds = attachments.skills.map((skill) => skill.skillId);
+  const composerRef = useRef<HTMLDivElement>(null);
+  const inputMaxHeight = useAgentInputMaxHeight(composerRef);
   const forceReasoningEffortPicker = useDebugStore(
     (s) => s.forceReasoningEffortPicker,
   );
@@ -97,6 +101,7 @@ export function AgentComposer({
       !!input.trim() || attachments.items.length > 0 || attachments.skills.length > 0;
     return (
     <div
+      ref={composerRef}
       className="flex-shrink-0 p-3 border-t border-edge-subtle [container-type:inline-size]"
       onDragOver={handleDragOver}
       onDragLeave={handleDragLeave}
@@ -142,7 +147,7 @@ export function AgentComposer({
           draftKey={attachments.draftKey}
           ref={inputRef}
           rows={1}
-          maxHeight={96}
+          maxHeight={inputMaxHeight}
           onTyping={notifyInputTyping}
           onKeyDown={onKeyDown}
           onPaste={handlePaste}
@@ -156,7 +161,7 @@ export function AgentComposer({
                 : "请先连接到服务器..."
           }
           disabled={!canInteract}
-          className="w-full px-4 pt-3 pb-1.5 text-read text-fg placeholder:text-fg-tertiary bg-transparent outline-none disabled:opacity-50 resize-none max-h-[6rem] overflow-y-auto leading-relaxed"
+          className="w-full px-4 pt-3 pb-1.5 text-read text-fg placeholder:text-fg-tertiary bg-transparent outline-none disabled:opacity-50 resize-none overflow-y-auto leading-relaxed"
         />
 
         {/* Toolbar：+ 附件 / 模式 / 模型 —— 发送按钮右对齐 */}

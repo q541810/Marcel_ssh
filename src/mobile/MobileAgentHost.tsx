@@ -40,6 +40,7 @@ import type { AgentMessage, AgentMode, Skill } from "@/lib/types";
 import { expandSkillForInput } from "@/lib/skillInvocation";
 import AgentTranscript from "@/components/agent/AgentTranscript";
 import { AgentDraft, AgentTextarea } from "@/components/agent/AgentDraft";
+import { useAgentInputMaxHeight } from "@/hooks/useViewportSize";
 import { isCommandDraft } from "@/components/agent/agentCommandEntries";
 import PlanList from "@/components/agent/PlanList";
 import AgentCommandMenu from "@/components/agent/AgentCommandMenu";
@@ -189,6 +190,8 @@ export default function MobileAgentHost({
   const [deleteTargetId, setDeleteTargetId] = useState<string | null>(null);
   const [rollbackHint, setRollbackHint] = useState<string | null>(null);
   const inputRef = useRef<HTMLTextAreaElement>(null);
+  const composerRef = useRef<HTMLDivElement>(null);
+  const inputMaxHeight = useAgentInputMaxHeight(composerRef, !isSubConversation);
   const rollbackHintTimerRef = useRef<ReturnType<typeof setTimeout> | null>(
     null,
   );
@@ -1026,7 +1029,7 @@ export default function MobileAgentHost({
           </div>
         </div>
       ) : (
-        <div className="relative flex-shrink-0 border-t border-edge-subtle p-3">
+        <div ref={composerRef} className="relative flex-shrink-0 border-t border-edge-subtle p-3">
           {/* `/` 命令面板：锚定输入框上方，触摸点选执行；遮罩点击/返回键关闭。
               草稿文本只在这一小块被消费（菜单 query）——其余 composer 子树不进
               AgentDraft 作用域，每击键不再整段重渲染（发送键自订阅，见下）。 */}
@@ -1071,7 +1074,7 @@ export default function MobileAgentHost({
               draftKey={draftKey}
               ref={inputRef}
               rows={1}
-              maxHeight={120}
+              maxHeight={inputMaxHeight}
               onPaste={attachments.handlePaste}
               placeholder={
                 !canInteract
@@ -1083,7 +1086,7 @@ export default function MobileAgentHost({
                       : "描述您想要做的事情，输入 / 可查看命令…"
               }
               disabled={!canInteract || !ids}
-              className="w-full min-h-[2.5rem] max-h-[7.5rem] resize-none bg-transparent px-3.5 pt-3 pb-1 text-body text-fg placeholder:text-fg-tertiary outline-none focus:outline-none focus-visible:outline-none disabled:opacity-50"
+              className="w-full min-h-[2.5rem] resize-none overflow-y-auto bg-transparent px-3.5 pt-3 pb-1 text-body text-fg placeholder:text-fg-tertiary outline-none focus:outline-none focus-visible:outline-none disabled:opacity-50"
             />
             <div className="flex items-center px-1.5 pb-1.5">
               {/* 附件按钮：图片/文本文件导入 */}
