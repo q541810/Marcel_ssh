@@ -6,7 +6,6 @@ import {
   CUSTOM_KEY_DESCRIPTION,
   DEEPSEEK_FETCH_DESCRIPTION,
   DEEPSEEK_KEY_DESCRIPTION,
-  KEENABLE_DATA_NOTE,
   FETCH_API_PROTOCOLS,
   SEARCH_API_PROTOCOLS,
   TAVILY_FETCH_DESCRIPTION,
@@ -40,14 +39,6 @@ describe('searchKeyDescription', () => {
     for (const provider of ['brave', 'tavily', 'keenable'] as const) {
       expect(searchKeyDescription(provider)).toContain('切换后请重新填写');
     }
-  });
-
-  it('tells Keenable users where the query goes and how it is logged', () => {
-    const text = searchKeyDescription('keenable');
-    expect(text).toContain(KEENABLE_DATA_NOTE);
-    expect(text).toContain('无论是否带 Key 都会记录');
-    expect(text).toContain('零数据保留');
-    expect(searchKeyDescription('brave')).not.toContain(KEENABLE_DATA_NOTE);
   });
 
   it('tells DeepSeek users which key to use, that it is shared with fetch, and that it is billed', () => {

@@ -39,13 +39,6 @@ export const SEARCH_API_PROTOCOLS: readonly {
   },
 ];
 
-/**
- * Keenable 的数据说明（https://docs.keenable.ai/data-privacy）：默认数据政策下，
- * 带不带 Key 搜索请求都会被记录，只有企业版零数据保留（ZDR）协议例外。
- */
-export const KEENABLE_DATA_NOTE =
-  '搜索词会发送给 Keenable；按其默认数据政策，无论是否带 Key 都会记录搜索请求，只有企业版零数据保留（ZDR）协议例外。';
-
 /** 自定义搜索 API 的 Key 说明：可留空，且与其它提供商的 Key 完全隔离。 */
 export const CUSTOM_KEY_DESCRIPTION =
   '可留空（自建服务常常不鉴权）。加密保存在本设备，只会发给你填的这个地址，不会与 Brave / Tavily / DeepSeek 的 Key 混用。';
@@ -165,7 +158,5 @@ export const DEEPSEEK_KEY_SHARED_NOTE = '与「搜索 API = DeepSeek 搜索」�
 export function searchKeyDescription(provider: WebSearchApiProvider): string {
   if (provider === 'deepseek') return DEEPSEEK_KEY_DESCRIPTION;
   if (provider === 'custom') return CUSTOM_KEY_DESCRIPTION;
-  const shared = '加密保存在本设备，不会写入配置文件；Brave、Tavily 与 Keenable 共用这一份，切换后请重新填写。';
-  if (provider === 'keenable') return shared + KEENABLE_DATA_NOTE;
-  return shared;
+  return '加密保存在本设备，不会写入配置文件；Brave、Tavily 与 Keenable 共用这一份，切换后请重新填写。';
 }
