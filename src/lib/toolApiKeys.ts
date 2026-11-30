@@ -5,7 +5,7 @@ import type { WebSearchApiProvider } from './types';
 /**
  * 联网工具的 API Key 槽位——桌面与移动端设置页共用这一份，后端 keychain 的槽位与之一一对应。
  *
- * - `search`：Brave / Tavily 的搜索 Key（后端 `web_search_api_key`）。
+ * - `search`：Brave / Tavily / Keenable 的搜索 Key（后端 `web_search_api_key`）。
  * - `deepseek`：DeepSeek 的网页搜索与网页获取共用的 Key（后端 `deepseek_tools_api_key`）。
  * - `custom`：用户自备搜索服务的 Key（后端 `custom_search_api_key`），**可以不填**。
  * - `customFetch`：用户自备网页获取服务的 Key（后端 `custom_fetch_api_key`），**可以不填**；

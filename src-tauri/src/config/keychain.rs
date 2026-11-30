@@ -124,7 +124,7 @@ pub enum SecretSlot {
     /// 理由和 `McpHeaders` 一样——这些头里经常就是令牌（`x-opencode-session` 之类），
     /// 不能明文躺在 `settings.json` 里跟着同步上云。
     LlmChannelHeaders(String),
-    /// Brave / Tavily 网页搜索共用的 Key（账号 `web_search_api_key`）。
+    /// Brave / Tavily / Keenable 网页搜索共用的 Key（账号 `web_search_api_key`）。
     ///
     /// 由用户当前选的搜索提供商轮流占用，所以**不能**借给 DeepSeek / 自定义地址 / Tavily 抓取。
     WebSearchApiKey,

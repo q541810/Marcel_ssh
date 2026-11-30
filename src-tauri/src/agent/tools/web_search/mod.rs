@@ -295,16 +295,17 @@ async fn run_search(
 /// layer turns that into a "not configured" error).
 ///
 /// DeepSeek has its own slot, shared with its `http_get` fetch; the custom endpoint
-/// has its own too, because it is an address we know nothing about. Brave and Tavily
-/// share the legacy one. So a key is only ever sent to the vendor the user currently
-/// has selected — never Brave's or DeepSeek's key to a custom host, or the reverse.
+/// has its own too, because it is an address we know nothing about. Brave, Tavily and
+/// Keenable share the legacy one. So a key is only ever sent to the vendor the user
+/// currently has selected — never Brave's or DeepSeek's key to a custom host, or the
+/// reverse.
 fn search_api_key(provider: WebSearchApiProvider) -> Result<String, AppError> {
     let stored = match provider {
         WebSearchApiProvider::Deepseek => keychain::get(&SecretSlot::DeepseekToolsApiKey)?,
         WebSearchApiProvider::Custom => keychain::get(&SecretSlot::CustomSearchApiKey)?,
-        WebSearchApiProvider::Brave | WebSearchApiProvider::Tavily => {
-            keychain::get(&SecretSlot::WebSearchApiKey)?
-        }
+        WebSearchApiProvider::Brave
+        | WebSearchApiProvider::Tavily
+        | WebSearchApiProvider::Keenable => keychain::get(&SecretSlot::WebSearchApiKey)?,
     };
     Ok(stored.unwrap_or_default())
 }
