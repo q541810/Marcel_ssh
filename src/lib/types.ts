@@ -927,7 +927,7 @@ export interface TerminalColors {
 
 export type WebSearchMode = 'browser' | 'api' | 'html';
 export type HttpFetchMode = 'browser' | 'html' | 'deepseek' | 'tavily' | 'custom';
-export type WebSearchApiProvider = 'brave' | 'tavily' | 'deepseek' | 'custom';
+export type WebSearchApiProvider = 'brave' | 'tavily' | 'deepseek' | 'keenable' | 'custom';
 /** 「自定义」搜索提供商按哪家的请求/响应格式收发（后端 `SearchApiProtocol`，线上取值须一致）。 */
 export type SearchApiProtocol = 'brave' | 'tavily' | 'deepseek';
 /** 用户自备的搜索服务：地址 + 兼容的协议。Key 不在这里，走独立密钥链槽位。 */

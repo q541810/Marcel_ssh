@@ -9,6 +9,7 @@ export const WEB_SEARCH_API_PROVIDERS: readonly { value: WebSearchApiProvider; l
   { value: 'brave', label: 'Brave Search' },
   { value: 'tavily', label: 'Tavily' },
   { value: 'deepseek', label: 'DeepSeek 搜索' },
+  { value: 'keenable', label: 'Keenable' },
   { value: 'custom', label: '自定义' },
 ];
 
@@ -37,6 +38,13 @@ export const SEARCH_API_PROTOCOLS: readonly {
     hint: 'POST JSON：query、count；Key 以 Bearer 方式放在 Authorization 头；结果在 results[]（带发布日期）。',
   },
 ];
+
+/**
+ * Keenable 的数据说明（https://docs.keenable.ai/data-privacy）：默认数据政策下，
+ * 带不带 Key 搜索请求都会被记录，只有企业版零数据保留（ZDR）协议例外。
+ */
+export const KEENABLE_DATA_NOTE =
+  '搜索词会发送给 Keenable；按其默认数据政策，无论是否带 Key 都会记录搜索请求，只有企业版零数据保留（ZDR）协议例外。';
 
 /** 自定义搜索 API 的 Key 说明：可留空，且与其它提供商的 Key 完全隔离。 */
 export const CUSTOM_KEY_DESCRIPTION =
@@ -151,11 +159,13 @@ export const DEEPSEEK_KEY_SHARED_NOTE = '与「搜索 API = DeepSeek 搜索」�
 /**
  * 搜索 API Key 的说明文案。
  *
- * Brave 与 Tavily 共用本机的同一份 Key，所以切换后旧 Key 仍显示「已保存」却会被新提供商
+ * Brave、Tavily 与 Keenable 共用本机的同一份 Key，所以切换后旧 Key 仍显示「已保存」却会被新提供商
  * 拒绝——这里明说，免得用户对着 401 发懵。DeepSeek 有独立槽位，不受此限。
  */
 export function searchKeyDescription(provider: WebSearchApiProvider): string {
   if (provider === 'deepseek') return DEEPSEEK_KEY_DESCRIPTION;
   if (provider === 'custom') return CUSTOM_KEY_DESCRIPTION;
-  return '加密保存在本设备，不会写入配置文件；Brave 与 Tavily 共用这一份，切换后请重新填写。';
+  const shared = '加密保存在本设备，不会写入配置文件；Brave、Tavily 与 Keenable 共用这一份，切换后请重新填写。';
+  if (provider === 'keenable') return shared + KEENABLE_DATA_NOTE;
+  return shared;
 }

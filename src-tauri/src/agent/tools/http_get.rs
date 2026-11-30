@@ -2656,10 +2656,10 @@ mod tests {
     #[test]
     fn tavily_fetch_key_never_borrows_a_brave_key() {
         let key = |s: &str| Some(s.to_string());
-        use WebSearchApiProvider::{Brave, Custom, Deepseek, Tavily};
+        use WebSearchApiProvider::{Brave, Custom, Deepseek, Keenable, Tavily};
 
         // Its own slot always wins.
-        for provider in [Brave, Tavily, Deepseek, Custom] {
+        for provider in [Brave, Tavily, Deepseek, Keenable, Custom] {
             assert_eq!(
                 pick_tavily_fetch_key(key(" own "), key("shared"), provider),
                 key("own"),
@@ -2671,7 +2671,7 @@ mod tests {
             pick_tavily_fetch_key(None, key("shared"), Tavily),
             key("shared")
         );
-        for provider in [Brave, Deepseek, Custom] {
+        for provider in [Brave, Deepseek, Keenable, Custom] {
             assert_eq!(
                 pick_tavily_fetch_key(None, key("shared"), provider),
                 None,

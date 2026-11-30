@@ -384,6 +384,9 @@ pub enum WebSearchApiProvider {
     Tavily,
     /// DeepSeek 官方搜索（`POST /v1/tools/search`），Key 即 DeepSeek API Key。
     Deepseek,
+    /// Keenable 搜索（`POST https://api.keenable.ai/v1/search`），Key 放 `X-API-Key` 头，
+    /// 与 Brave / Tavily 共用搜索槽位。
+    Keenable,
     /// 用户自备的服务：地址与所用协议见 [`CustomSearchApi`]，Key 有独立槽位。
     Custom,
 }
@@ -1579,6 +1582,25 @@ mod tests {
         assert_eq!(parsed.web_search_mode, WebSearchMode::Api);
         assert_eq!(parsed.web_search_api_provider, WebSearchApiProvider::Tavily);
         assert_eq!(parsed.http_fetch_mode, HttpFetchMode::Html);
+    }
+
+    /// The frontend's `WebSearchApiProvider` union spells this `'keenable'`.
+    #[test]
+    fn experimental_settings_keenable_search_provider_wire_name() {
+        let s = ExperimentalSettings {
+            web_search_api_provider: WebSearchApiProvider::Keenable,
+            ..Default::default()
+        };
+        let json = serde_json::to_string(&s).expect("serialize");
+        assert!(
+            json.contains("\"webSearchApiProvider\":\"keenable\""),
+            "{json}"
+        );
+        let parsed: ExperimentalSettings = serde_json::from_str(&json).expect("deserialize");
+        assert_eq!(
+            parsed.web_search_api_provider,
+            WebSearchApiProvider::Keenable
+        );
     }
 
     /// The frontend's `WebSearchApiProvider` union spells this `'deepseek'`;

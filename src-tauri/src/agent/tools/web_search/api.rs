@@ -15,6 +15,7 @@ const TIMEOUT_SECS: u64 = 20;
 
 const BRAVE_URL: &str = "https://api.search.brave.com/res/v1/web/search";
 const TAVILY_URL: &str = "https://api.tavily.com/search";
+const KEENABLE_URL: &str = "https://api.keenable.ai/v1/search";
 
 /// Which search API to call: a built-in vendor, or the user's own endpoint.
 #[derive(Debug, Clone, Default)]
@@ -63,6 +64,9 @@ pub async fn search(
         }
         WebSearchApiProvider::Deepseek => {
             search_deepseek(None, "api:deepseek", api_key, query, max_results).await
+        }
+        WebSearchApiProvider::Keenable => {
+            search_keenable(KEENABLE_URL, api_key, query, max_results).await
         }
         WebSearchApiProvider::Custom => {
             let url = validate_custom_url(&target.custom.url)?;
@@ -244,6 +248,77 @@ async fn search_tavily(
 
     Ok(SearchOutcome {
         provider,
+        results,
+        interception: None,
+    })
+}
+
+/// Keenable protocol: `POST <url>` with the key in `X-API-Key`, hits under
+/// `results[]` with the page text in `snippet`.
+async fn search_keenable(
+    url: &str,
+    api_key: &str,
+    query: &str,
+    max_results: usize,
+) -> Result<SearchOutcome, AppError> {
+    #[derive(Debug, Deserialize)]
+    struct KeenableResponse {
+        #[serde(default)]
+        results: Vec<KeenableItem>,
+    }
+    #[derive(Debug, Deserialize)]
+    struct KeenableItem {
+        title: Option<String>,
+        url: Option<String>,
+        snippet: Option<String>,
+    }
+
+    let who = "Keenable search";
+    let client = http_client()?;
+    let payload = serde_json::json!({
+        "query": query,
+        "max_results": max_results.clamp(1, 20),
+    });
+    let resp = client
+        .post(url)
+        .header("Content-Type", "application/json")
+        .header("X-API-Key", api_key.trim())
+        // Only the app name, so Keenable can tell which client sent the request.
+        .header("X-Keenable-Title", "Marcel_ssh")
+        .json(&payload)
+        .send()
+        .await
+        .map_err(|e| AppError::Agent(format!("{} request failed: {}", who, e)))?;
+
+    let status = resp.status();
+    let body = resp
+        .text()
+        .await
+        .map_err(|e| AppError::Agent(format!("failed to read {} response: {}", who, e)))?;
+
+    if !status.is_success() {
+        return Err(AppError::Agent(format!(
+            "{} HTTP {}: {}",
+            who,
+            status,
+            truncate_err(&body)
+        )));
+    }
+
+    let parsed: KeenableResponse = serde_json::from_str(&body)
+        .map_err(|e| AppError::Agent(format!("invalid {} response: {}", who, e)))?;
+
+    // Same (title, url, text) shape as Tavily's results.
+    let results = map_tavily_items(
+        parsed
+            .results
+            .into_iter()
+            .map(|item| (item.title, item.url, item.snippet)),
+        max_results,
+    );
+
+    Ok(SearchOutcome {
+        provider: "api:keenable",
         results,
         interception: None,
     })
@@ -489,6 +564,49 @@ Connection: close
             msg.to_ascii_lowercase().contains("key"),
             "expected key error, got {msg}"
         );
+    }
+
+    #[tokio::test]
+    async fn api_keenable_mode_requires_key() {
+        let err = search(&builtin(WebSearchApiProvider::Keenable), " ", "q", 5)
+            .await
+            .expect_err("empty key");
+        let msg = err.to_string();
+        assert!(
+            msg.to_ascii_lowercase().contains("key"),
+            "expected key error, got {msg}"
+        );
+    }
+
+    #[tokio::test]
+    async fn keenable_sends_the_key_header_and_maps_snippets() {
+        let body = r#"{"query":"q","results":[{"title":"K","url":"https://k.example","description":"","snippet":"page text"},{"title":"","url":"https://skip.example","snippet":"x"}]}"#;
+        let (url, seen) = serve_once(200, body);
+        let outcome = search_keenable(&url, " kn-key ", "rust ssh", 30)
+            .await
+            .expect("keenable answer");
+        assert_eq!(outcome.provider, "api:keenable");
+        assert_eq!(outcome.results.len(), 1);
+        assert_eq!(outcome.results[0].url, "https://k.example");
+        assert_eq!(outcome.results[0].snippet, "page text");
+        let request = seen.lock().unwrap().clone();
+        assert!(request.starts_with("POST /search "), "{request}");
+        let lower = request.to_ascii_lowercase();
+        assert!(lower.contains("x-api-key: kn-key\r\n"), "{request}");
+        assert!(
+            lower.contains("x-keenable-title: marcel_ssh\r\n"),
+            "{request}"
+        );
+        assert!(request.contains(r#""query":"rust ssh""#), "{request}");
+        assert!(request.contains(r#""max_results":20"#), "{request}");
+    }
+
+    #[tokio::test]
+    async fn keenable_http_errors_name_keenable() {
+        let (url, _) = serve_once(401, r#"{"detail":"invalid key"}"#);
+        let err = search_keenable(&url, "bad", "q", 5).await.expect_err("401");
+        let msg = err.to_string();
+        assert!(msg.contains("Keenable search HTTP 401"), "{msg}");
     }
 
     #[tokio::test]
