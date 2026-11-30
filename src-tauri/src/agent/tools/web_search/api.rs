@@ -278,6 +278,9 @@ async fn search_keenable(
     let payload = serde_json::json!({
         "query": query,
         "max_results": max_results.clamp(1, 20),
+        // Default snippets can run to thousands of chars; the tool caps its own
+        // output at 16 KB, so bound each snippet instead of truncating mid-list.
+        "snippet_max_length": 400,
     });
     let resp = client
         .post(url)
@@ -599,6 +602,7 @@ Connection: close
         );
         assert!(request.contains(r#""query":"rust ssh""#), "{request}");
         assert!(request.contains(r#""max_results":20"#), "{request}");
+        assert!(request.contains(r#""snippet_max_length":400"#), "{request}");
     }
 
     #[tokio::test]
