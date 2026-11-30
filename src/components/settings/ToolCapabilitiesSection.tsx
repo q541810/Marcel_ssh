@@ -302,11 +302,15 @@ export function ToolCapabilitiesSection() {
                     ? 'DeepSeek API Key'
                     : apiProvider === 'custom'
                       ? 'API Key（可选）'
-                      : '搜索 API Key'
+                      : apiProvider === 'tavily'
+                        ? 'Tavily API Key（可选）'
+                        : apiProvider === 'keenable'
+                          ? 'Keenable API Key'
+                          : 'Brave API Key'
                 }
                 description={searchKeyDescription(apiProvider)}
                 sectionId="settings-experimental"
-                keywords={['key', '密钥', 'brave', 'tavily', 'deepseek', '自定义']}
+                keywords={['key', '密钥', 'brave', 'tavily', 'keenable', 'deepseek', '自定义']}
               >
                 {/* key = 槽位：切换提供商时各用各的草稿，不把上一个提供商的输入带过去 */}
                 <ToolApiKeyInput
@@ -317,7 +321,11 @@ export function ToolCapabilitiesSection() {
                       ? '输入 DeepSeek API Key'
                       : apiProvider === 'custom'
                         ? '可留空（自建服务无需 Key）'
-                        : '输入搜索 API Key'
+                        : apiProvider === 'tavily'
+                          ? '留空走免 Key 额度；有私有 Key 请在此填写'
+                          : apiProvider === 'keenable'
+                            ? '输入 Keenable API Key'
+                            : '输入 Brave API Key'
                   }
                 />
               </SettingItem>

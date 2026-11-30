@@ -17,6 +17,8 @@ export async function hydrateBootstrapData(): Promise<void> {
       settings: data.settings,
       hasApiKey: data.hasApiKey,
       hasWebSearchApiKey: data.hasWebSearchApiKey,
+      hasTavilySearchApiKey: data.hasTavilySearchApiKey,
+      hasKeenableSearchApiKey: data.hasKeenableSearchApiKey,
       hasDeepseekToolsApiKey: data.hasDeepseekToolsApiKey,
       hasCustomSearchApiKey: data.hasCustomSearchApiKey,
       hasCustomFetchApiKey: data.hasCustomFetchApiKey,

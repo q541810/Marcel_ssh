@@ -35,10 +35,18 @@ describe('SEARCH_API_PROTOCOLS', () => {
 });
 
 describe('searchKeyDescription', () => {
-  it('warns Brave/Tavily users that the key is shared, so a stale key after switching is not a mystery', () => {
+  it('tells each provider its key is stored independently', () => {
     for (const provider of ['brave', 'tavily', 'keenable'] as const) {
-      expect(searchKeyDescription(provider)).toContain('切换后请重新填写');
+      const text = searchKeyDescription(provider);
+      expect(text).toContain('独立存放');
+      expect(text).not.toContain('切换后请重新填写');
     }
+  });
+
+  it('tells Tavily users about the keyless fallback', () => {
+    const text = searchKeyDescription('tavily');
+    expect(text).toContain('免 Key');
+    expect(text).toContain('限速');
   });
 
   it('tells DeepSeek users which key to use, that it is shared with fetch, and that it is billed', () => {

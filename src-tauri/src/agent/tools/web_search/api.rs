@@ -25,15 +25,19 @@ pub struct ApiSearchTarget {
     pub custom: CustomSearchApi,
 }
 
+/// Whether this target must carry a key. A self-hosted endpoint may be open, and
+/// Tavily without a key falls back to the official keyless access mode.
+fn requires_api_key(provider: WebSearchApiProvider) -> bool {
+    provider != WebSearchApiProvider::Custom && provider != WebSearchApiProvider::Tavily
+}
+
 pub async fn search(
     target: &ApiSearchTarget,
     api_key: &str,
     query: &str,
     max_results: usize,
 ) -> Result<SearchOutcome, AppError> {
-    // Built-in vendors always authenticate; a self-hosted endpoint often does not,
-    // so a custom one may run without a key.
-    if target.provider != WebSearchApiProvider::Custom && api_key.trim().is_empty() {
+    if requires_api_key(target.provider) && api_key.trim().is_empty() {
         return Err(AppError::Agent(
             "search API key is not configured; set it in Settings → Agent tools".into(),
         ));
@@ -178,7 +182,9 @@ async fn search_brave(
 }
 
 /// Tavily protocol: `POST <url>` with the key in the body's `api_key`, hits under
-/// `results[]` with `content` as the snippet.
+/// `results[]` with `content` as the snippet. Without a key the official endpoint
+/// accepts `X-Tavily-Access-Mode: keyless` (free, rate-limited). Self-hosted
+/// endpoints never get that header.
 async fn search_tavily(
     url: &str,
     provider: &'static str,
@@ -200,6 +206,7 @@ async fn search_tavily(
     }
 
     let client = http_client()?;
+    let keyless = api_key.trim().is_empty();
 
     let mut payload = serde_json::json!({
         "query": query,
@@ -207,14 +214,20 @@ async fn search_tavily(
         "include_answer": false,
         "search_depth": "basic",
     });
-    // A keyless self-hosted endpoint must not be sent an empty credential field.
-    if !api_key.trim().is_empty() {
+    // Only include the key field when there actually is one; a self-hosted
+    // endpoint must not receive an empty credential field either.
+    if !keyless {
         payload["api_key"] = serde_json::Value::String(api_key.trim().to_string());
     }
 
-    let resp = client
+    let mut request = client
         .post(url)
-        .header("Content-Type", "application/json")
+        .header("Content-Type", "application/json");
+    // Keyless mode: only the official endpoint supports it.
+    if keyless && provider == "api:tavily" {
+        request = request.header("X-Tavily-Access-Mode", "keyless");
+    }
+    let resp = request
         .json(&payload)
         .send()
         .await
@@ -558,15 +571,67 @@ Connection: close
     }
 
     #[tokio::test]
-    async fn api_tavily_mode_requires_key() {
-        let err = search(&builtin(WebSearchApiProvider::Tavily), "", "q", 5)
+    async fn api_tavily_mode_without_key_uses_keyless() {
+        let body = r#"{"results":[]}"#;
+        let (url, seen) = serve_once(200, body);
+        let outcome = search_tavily(&url, "api:tavily", "Tavily search", "", "q", 5)
             .await
-            .expect_err("empty key");
-        let msg = err.to_string();
+            .expect("keyless answer");
+        assert_eq!(outcome.provider, "api:tavily");
+        let request = seen.lock().unwrap().clone();
         assert!(
-            msg.to_ascii_lowercase().contains("key"),
-            "expected key error, got {msg}"
+            request.to_ascii_lowercase().contains("x-tavily-access-mode: keyless"),
+            "{request}"
         );
+    }
+
+    #[test]
+    fn key_requirement_by_provider() {
+        use WebSearchApiProvider::{Brave, Custom, Deepseek, Keenable, Tavily};
+
+        // Brave / DeepSeek / Keenable always need a key.
+        for provider in [Brave, Deepseek, Keenable] {
+            assert!(requires_api_key(provider), "{provider:?}");
+        }
+        // Tavily without a key falls back to keyless; Custom may be open.
+        assert!(!requires_api_key(Tavily));
+        assert!(!requires_api_key(Custom));
+    }
+
+    #[tokio::test]
+    async fn tavily_without_key_sends_keyless_header() {
+        let body = r#"{"results":[{"title":"T","url":"https://t.example","content":"page text"}]}"#;
+        let (url, seen) = serve_once(200, body);
+        let outcome = search_tavily(&url, "api:tavily", "Tavily search", "", "q", 5)
+            .await
+            .expect("keyless answer");
+        assert_eq!(outcome.provider, "api:tavily");
+        assert_eq!(outcome.results.len(), 1);
+        assert_eq!(outcome.results[0].snippet, "page text");
+        let request = seen.lock().unwrap().clone();
+        let lower = request.to_ascii_lowercase();
+        assert!(
+            lower.contains("x-tavily-access-mode: keyless\r\n"),
+            "{request}"
+        );
+        assert!(!request.contains("api_key"), "{request}");
+        assert!(!lower.contains("authorization:"), "{request}");
+    }
+
+    #[tokio::test]
+    async fn tavily_with_a_key_does_not_use_keyless_mode() {
+        let body = r#"{"results":[]}"#;
+        let (url, seen) = serve_once(200, body);
+        let _ = search_tavily(&url, "api:tavily", "Tavily search", " tv-key ", "q", 5)
+            .await
+            .expect("keyed answer");
+        let request = seen.lock().unwrap().clone();
+        let lower = request.to_ascii_lowercase();
+        assert!(
+            !lower.contains("x-tavily-access-mode"),
+            "keyed call must not opt into keyless: {request}"
+        );
+        assert!(request.contains(r#""api_key":"tv-key""#), "{request}");
     }
 
     #[tokio::test]

@@ -196,6 +196,36 @@ pub async fn config_delete_web_search_api_key() -> Result<(), AppError> {
     Ok(())
 }
 
+/// Save the Tavily search API key to the system keychain.
+/// 留空 = 走官方 keyless 免 Key 额度。原始 Key 永不回传 WebView。
+#[tauri::command]
+pub async fn config_save_tavily_search_api_key(api_key: String) -> Result<(), AppError> {
+    keychain::set(&SecretSlot::TavilySearchApiKey, &api_key)?;
+    Ok(())
+}
+
+/// Remove the Tavily search API key from the system keychain.
+#[tauri::command]
+pub async fn config_delete_tavily_search_api_key() -> Result<(), AppError> {
+    keychain::delete(&SecretSlot::TavilySearchApiKey)?;
+    Ok(())
+}
+
+/// Save the Keenable search API key to the system keychain.
+/// 原始 Key 永不回传 WebView。
+#[tauri::command]
+pub async fn config_save_keenable_search_api_key(api_key: String) -> Result<(), AppError> {
+    keychain::set(&SecretSlot::KeenableSearchApiKey, &api_key)?;
+    Ok(())
+}
+
+/// Remove the Keenable search API key from the system keychain.
+#[tauri::command]
+pub async fn config_delete_keenable_search_api_key() -> Result<(), AppError> {
+    keychain::delete(&SecretSlot::KeenableSearchApiKey)?;
+    Ok(())
+}
+
 /// Save the custom search API key to the system keychain. 原始 Key 永不回传 WebView。
 #[tauri::command]
 pub async fn config_save_custom_search_api_key(api_key: String) -> Result<(), AppError> {

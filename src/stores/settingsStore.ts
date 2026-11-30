@@ -164,6 +164,10 @@ interface SettingsState {
   hasApiKey: boolean;
   /** True if a web search API key is stored in the system keychain. */
   hasWebSearchApiKey: boolean;
+  /** True if the Tavily search API key is stored in the system keychain (empty = keyless). */
+  hasTavilySearchApiKey: boolean;
+  /** True if the Keenable search API key is stored in the system keychain. */
+  hasKeenableSearchApiKey: boolean;
   /** True if the DeepSeek tools API key (web search + web fetch) is stored in the system keychain. */
   hasDeepseekToolsApiKey: boolean;
   /** True if the custom search API key is stored in the system keychain (it is optional to have one). */
@@ -186,6 +190,10 @@ interface SettingsState {
     settings: AppSettings;
     hasApiKey: boolean;
     hasWebSearchApiKey: boolean;
+    /** 必填：Tavily 搜索 Key 是否存在（空 = keyless）。 */
+    hasTavilySearchApiKey: boolean;
+    /** 必填：Keenable 搜索 Key 是否存在。 */
+    hasKeenableSearchApiKey: boolean;
     /** 必填，理由同 `hasJevApiKey`：漏发会让设置页把已配的 DeepSeek Key 显示成没配。 */
     hasDeepseekToolsApiKey: boolean;
     /** 必填，理由同上：启动快照是唯一读取路径。 */
@@ -326,6 +334,8 @@ export const useSettingsStore = create<SettingsState>((set, get) => ({
   loaded: false,
   hasApiKey: false,
   hasWebSearchApiKey: false,
+  hasTavilySearchApiKey: false,
+  hasKeenableSearchApiKey: false,
   hasDeepseekToolsApiKey: false,
   hasCustomSearchApiKey: false,
   hasCustomFetchApiKey: false,
@@ -342,6 +352,8 @@ export const useSettingsStore = create<SettingsState>((set, get) => ({
       loaded: true,
       hasApiKey: data.hasApiKey,
       hasWebSearchApiKey: data.hasWebSearchApiKey ?? false,
+      hasTavilySearchApiKey: data.hasTavilySearchApiKey ?? false,
+      hasKeenableSearchApiKey: data.hasKeenableSearchApiKey ?? false,
       hasDeepseekToolsApiKey: data.hasDeepseekToolsApiKey ?? false,
       hasCustomSearchApiKey: data.hasCustomSearchApiKey ?? false,
       hasCustomFetchApiKey: data.hasCustomFetchApiKey ?? false,
@@ -363,6 +375,8 @@ export const useSettingsStore = create<SettingsState>((set, get) => ({
         loaded: true,
         hasApiKey: resp.hasApiKey,
         hasWebSearchApiKey: resp.hasWebSearchApiKey ?? false,
+        hasTavilySearchApiKey: resp.hasTavilySearchApiKey ?? false,
+        hasKeenableSearchApiKey: resp.hasKeenableSearchApiKey ?? false,
         hasDeepseekToolsApiKey: resp.hasDeepseekToolsApiKey ?? false,
         hasCustomSearchApiKey: resp.hasCustomSearchApiKey ?? false,
         hasCustomFetchApiKey: resp.hasCustomFetchApiKey ?? false,
@@ -417,6 +431,8 @@ export const useSettingsStore = create<SettingsState>((set, get) => ({
         const flags = {
           hasApiKey: resp.hasApiKey,
           hasWebSearchApiKey: resp.hasWebSearchApiKey ?? false,
+          hasTavilySearchApiKey: resp.hasTavilySearchApiKey ?? false,
+          hasKeenableSearchApiKey: resp.hasKeenableSearchApiKey ?? false,
           hasDeepseekToolsApiKey: resp.hasDeepseekToolsApiKey ?? false,
           hasCustomSearchApiKey: resp.hasCustomSearchApiKey ?? false,
           hasCustomFetchApiKey: resp.hasCustomFetchApiKey ?? false,

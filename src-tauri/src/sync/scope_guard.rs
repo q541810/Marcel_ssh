@@ -80,14 +80,16 @@ fn settings_sample() -> Value {
             "systemPromptAppend": "",
         }),
     );
-    obj.insert(
-        "experimentalSettings".into(),
-        serde_json::json!({
-            "multiHostConnectionIds": ["c-1"],
-            "enabledTools": ["shell"],
-            "disabledTools": [],
-        }),
-    );
+    // 只补默认序列化里省略的集合字段，不整体覆盖 experimentalSettings——
+    // 否则 tavilyKeyless / webSearchMode / webSearchApiProvider 这些标量字段
+    // 会从这个快照里消失，新增字段就无法被守护。
+    let exp = obj
+        .entry("experimentalSettings".to_string())
+        .or_insert_with(|| serde_json::json!({}));
+    let exp_obj = exp.as_object_mut().expect("experimentalSettings 是对象");
+    exp_obj.insert("multiHostConnectionIds".into(), serde_json::json!(["c-1"]));
+    exp_obj.insert("enabledTools".into(), serde_json::json!(["shell"]));
+    exp_obj.insert("disabledTools".into(), serde_json::json!([]));
     obj.insert("customProtectedPaths".into(), serde_json::json!(["/etc"]));
     obj.insert("disabledPlugins".into(), serde_json::json!(["p1"]));
     obj.insert(

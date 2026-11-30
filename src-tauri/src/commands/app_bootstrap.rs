@@ -18,6 +18,10 @@ pub struct AppBootstrapData {
     pub has_api_key: bool,
     /// 密钥链中是否已存储 Web Search API Key
     pub has_web_search_api_key: bool,
+    /// 密钥链中是否已存储 Tavily 搜索 API Key（空 = keyless）
+    pub has_tavily_search_api_key: bool,
+    /// 密钥链中是否已存储 Keenable 搜索 API Key
+    pub has_keenable_search_api_key: bool,
     /// 密钥链中是否已存储 DeepSeek 工具类 API Key（搜索 + 网页获取共用）
     ///
     /// 与 `has_jev_api_key` 同理：启动快照是前端读到真值的唯一路径，漏发会让设置页
@@ -72,6 +76,8 @@ pub async fn app_get_bootstrap(state: State<'_, AppState>) -> Result<AppBootstra
     };
     let (has_api_key, flags) = key_flags;
     let has_web_search_api_key = flags.web_search_api_key;
+    let has_tavily_search_api_key = flags.tavily_search_api_key;
+    let has_keenable_search_api_key = flags.keenable_search_api_key;
     let has_deepseek_tools_api_key = flags.deepseek_tools_api_key;
     let has_custom_search_api_key = flags.custom_search_api_key;
     let has_custom_fetch_api_key = flags.custom_fetch_api_key;
@@ -86,6 +92,8 @@ pub async fn app_get_bootstrap(state: State<'_, AppState>) -> Result<AppBootstra
         settings,
         has_api_key,
         has_web_search_api_key,
+        has_tavily_search_api_key,
+        has_keenable_search_api_key,
         has_deepseek_tools_api_key,
         has_custom_search_api_key,
         has_custom_fetch_api_key,

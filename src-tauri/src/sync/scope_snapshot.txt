@@ -74,8 +74,21 @@ settings	defaultAgentMode	shared
 settings	disableAllInjections	local
 settings	disabledPlugins	local
 settings	experimentalSettings / disabledTools	shared
+settings	experimentalSettings / enableCloudPage	shared
+settings	experimentalSettings / enableHtmlRender	shared
+settings	experimentalSettings / enableHttpFetch	shared
+settings	experimentalSettings / enableWebSearch	shared
 settings	experimentalSettings / enabledTools	shared
+settings	experimentalSettings / httpFetchCustom / protocol	shared
+settings	experimentalSettings / httpFetchCustom / sendPrivate	shared
+settings	experimentalSettings / httpFetchCustom / url	shared
+settings	experimentalSettings / httpFetchMode	shared
 settings	experimentalSettings / multiHostConnectionIds	shared
+settings	experimentalSettings / webSearchApiProvider	shared
+settings	experimentalSettings / webSearchCustom / protocol	shared
+settings	experimentalSettings / webSearchCustom / url	shared
+settings	experimentalSettings / webSearchEndpoint	shared
+settings	experimentalSettings / webSearchMode	shared
 settings	fileManagerPath	local
 settings	fileManagerPaths	local
 settings	fileManagerShowHidden	shared

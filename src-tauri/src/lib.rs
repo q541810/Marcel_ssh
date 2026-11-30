@@ -416,11 +416,30 @@ impl AppState {
         // 自愈：归一化思考强度档位（trim + 丢空 + 去重）。旧数据可能携带首尾
         // 空格档位，会令任务注入（原始值全等比较）匹配失败而被静默忽略；
         // 启动时修一次并落盘，与「展示、持久化、注入」语义对齐。
+        // 搜索 Key 槽位迁移：旧版 Brave/Tavily/Keenable 共用 `web_search_api_key`，
+        // 现在拆成独立槽位。按当前选中的提供商把旧值复制过去（用户选了谁，
+        // 旧槽位里就是谁的 Key）。Brave 继续用旧槽位不动；Tavily/Keenable
+        // 复制到新槽位。不删旧槽位——用户可能切回 Brave。幂等：新槽位已有值则跳过。
         {
-            let changed = settings.llm_registry.normalize_reasoning_efforts();
-            if changed {
-                log::warn!("检测到思考强度档位含空格/重复/空项，已自动归一化并落盘修复");
-                settings_needs_save = true;
+            use crate::config::keychain::{self, SecretSlot};
+            use crate::config::settings::WebSearchApiProvider;
+            let old = keychain::get(&SecretSlot::WebSearchApiKey).unwrap_or(None);
+            if let Some(key) = old {
+                let target = match settings.experimental_settings.web_search_api_provider {
+                    WebSearchApiProvider::Tavily => Some(SecretSlot::TavilySearchApiKey),
+                    WebSearchApiProvider::Keenable => Some(SecretSlot::KeenableSearchApiKey),
+                    _ => None,
+                };
+                if let Some(slot) = target {
+                    let existing = keychain::get(&slot).unwrap_or(None);
+                    if existing.is_none() {
+                        if let Err(e) = keychain::set(&slot, &key) {
+                            log::warn!("搜索 Key 槽位迁移失败: {e}");
+                        } else {
+                            log::info!("已将旧搜索 Key 迁移到独立槽位（{:?}）", slot);
+                        }
+                    }
+                }
             }
         }
 
@@ -1327,6 +1346,10 @@ pub fn run() {
             commands::keychain::config_save_llm_channel_headers,
             commands::keychain::config_save_web_search_api_key,
             commands::keychain::config_delete_web_search_api_key,
+            commands::keychain::config_save_tavily_search_api_key,
+            commands::keychain::config_delete_tavily_search_api_key,
+            commands::keychain::config_save_keenable_search_api_key,
+            commands::keychain::config_delete_keenable_search_api_key,
             commands::keychain::config_save_custom_search_api_key,
             commands::keychain::config_delete_custom_search_api_key,
             commands::keychain::config_save_custom_fetch_api_key,

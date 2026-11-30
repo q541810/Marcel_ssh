@@ -124,10 +124,14 @@ pub enum SecretSlot {
     /// 理由和 `McpHeaders` 一样——这些头里经常就是令牌（`x-opencode-session` 之类），
     /// 不能明文躺在 `settings.json` 里跟着同步上云。
     LlmChannelHeaders(String),
-    /// Brave / Tavily / Keenable 网页搜索共用的 Key（账号 `web_search_api_key`）。
+    /// Brave 网页搜索的 Key（账号 `web_search_api_key`，历史账号名不变）。
     ///
-    /// 由用户当前选的搜索提供商轮流占用，所以**不能**借给 DeepSeek / 自定义地址 / Tavily 抓取。
+    /// 独立槽位，不借给 Tavily / Keenable / DeepSeek / 自定义地址。
     WebSearchApiKey,
+    /// Tavily 搜索的 Key（账号 `tavily_search_api_key`）。留空 = 走官方 keyless 免 Key 额度。
+    TavilySearchApiKey,
+    /// Keenable 搜索的 Key（账号 `keenable_search_api_key`）。
+    KeenableSearchApiKey,
     /// DeepSeek 工具类 Key，搜索与网页获取共用（账号 `deepseek_tools_api_key`）。
     ///
     /// 独立槽位，不并进 `WebSearchApiKey`（会把 Brave 的 Key 发给 DeepSeek），也不复用渠道
@@ -204,6 +208,8 @@ impl SecretSlot {
             SecretSlot::LlmChannel(id) => Cow::Owned(format!("llm_channel_{}", id)),
             SecretSlot::LlmChannelHeaders(id) => Cow::Owned(format!("llm_channel_headers_{}", id)),
             SecretSlot::WebSearchApiKey => Cow::Borrowed("web_search_api_key"),
+            SecretSlot::TavilySearchApiKey => Cow::Borrowed("tavily_search_api_key"),
+            SecretSlot::KeenableSearchApiKey => Cow::Borrowed("keenable_search_api_key"),
             SecretSlot::DeepseekToolsApiKey => Cow::Borrowed("deepseek_tools_api_key"),
             SecretSlot::CustomSearchApiKey => Cow::Borrowed("custom_search_api_key"),
             SecretSlot::CustomFetchApiKey => Cow::Borrowed("custom_fetch_api_key"),
@@ -234,6 +240,8 @@ impl SecretSlot {
             | SecretSlot::LlmChannel(_)
             | SecretSlot::LlmChannelHeaders(_)
             | SecretSlot::WebSearchApiKey
+            | SecretSlot::TavilySearchApiKey
+            | SecretSlot::KeenableSearchApiKey
             | SecretSlot::DeepseekToolsApiKey
             | SecretSlot::CustomSearchApiKey
             | SecretSlot::CustomFetchApiKey
@@ -264,7 +272,9 @@ impl SecretSlot {
             SecretSlot::LegacyLlmApiKey => "旧版 LLM API Key",
             SecretSlot::LlmChannel(_) => "渠道 API Key",
             SecretSlot::LlmChannelHeaders(_) => "渠道自定义请求头",
-            SecretSlot::WebSearchApiKey => "搜索 API Key",
+            SecretSlot::WebSearchApiKey => "Brave 搜索 API Key",
+            SecretSlot::TavilySearchApiKey => "Tavily 搜索 API Key",
+            SecretSlot::KeenableSearchApiKey => "Keenable 搜索 API Key",
             SecretSlot::DeepseekToolsApiKey => "DeepSeek API Key",
             SecretSlot::CustomSearchApiKey => "自定义搜索 API Key",
             SecretSlot::CustomFetchApiKey => "自定义抓取 API Key",
@@ -316,6 +326,8 @@ impl SecretSlot {
         vec![
             SecretSlot::LegacyLlmApiKey,
             SecretSlot::WebSearchApiKey,
+            SecretSlot::TavilySearchApiKey,
+            SecretSlot::KeenableSearchApiKey,
             SecretSlot::DeepseekToolsApiKey,
             SecretSlot::CustomSearchApiKey,
             SecretSlot::CustomFetchApiKey,
@@ -710,6 +722,8 @@ pub struct FeatureKeyFlags {
     /// 旧版单配置 Key 是否还在（`SecretSlot::LegacyLlmApiKey`）。
     pub legacy_llm_api_key: bool,
     pub web_search_api_key: bool,
+    pub tavily_search_api_key: bool,
+    pub keenable_search_api_key: bool,
     pub deepseek_tools_api_key: bool,
     pub custom_search_api_key: bool,
     pub custom_fetch_api_key: bool,
@@ -723,6 +737,8 @@ impl FeatureKeyFlags {
         FeatureKeyFlags {
             legacy_llm_api_key: present(SecretSlot::LegacyLlmApiKey),
             web_search_api_key: present(SecretSlot::WebSearchApiKey),
+            tavily_search_api_key: present(SecretSlot::TavilySearchApiKey),
+            keenable_search_api_key: present(SecretSlot::KeenableSearchApiKey),
             deepseek_tools_api_key: present(SecretSlot::DeepseekToolsApiKey),
             custom_search_api_key: present(SecretSlot::CustomSearchApiKey),
             custom_fetch_api_key: present(SecretSlot::CustomFetchApiKey),
@@ -768,6 +784,8 @@ mod tests {
                 "llm_channel_headers_c1",
             ),
             (SecretSlot::WebSearchApiKey, "web_search_api_key"),
+            (SecretSlot::TavilySearchApiKey, "tavily_search_api_key"),
+            (SecretSlot::KeenableSearchApiKey, "keenable_search_api_key"),
             (SecretSlot::DeepseekToolsApiKey, "deepseek_tools_api_key"),
             (SecretSlot::CustomSearchApiKey, "custom_search_api_key"),
             (SecretSlot::CustomFetchApiKey, "custom_fetch_api_key"),
@@ -983,6 +1001,8 @@ mod tests {
             let is_unit = match &slot {
                 SecretSlot::LegacyLlmApiKey
                 | SecretSlot::WebSearchApiKey
+                | SecretSlot::TavilySearchApiKey
+                | SecretSlot::KeenableSearchApiKey
                 | SecretSlot::DeepseekToolsApiKey
                 | SecretSlot::CustomSearchApiKey
                 | SecretSlot::CustomFetchApiKey

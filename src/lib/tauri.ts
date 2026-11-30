@@ -846,6 +846,10 @@ export async function getSettings(): Promise<{
   settings: AppSettings;
   hasApiKey: boolean;
   hasWebSearchApiKey?: boolean;
+  /** Tavily 搜索 Key 是否存在。留空 = 走官方 keyless。原始 Key 永不回传前端。 */
+  hasTavilySearchApiKey?: boolean;
+  /** Keenable 搜索 Key 是否存在。原始 Key 永不回传前端。 */
+  hasKeenableSearchApiKey?: boolean;
   /** DeepSeek 工具类（搜索 + 网页获取）API Key 是否存在。原始 Key 永不回传前端。 */
   hasDeepseekToolsApiKey?: boolean;
   /** 自定义搜索 API 的 Key 是否存在（Key 可选）。原始 Key 永不回传前端。 */
@@ -1179,6 +1183,24 @@ export async function saveWebSearchApiKey(apiKey: string): Promise<void> {
 
 export async function deleteWebSearchApiKey(): Promise<void> {
   return invoke("config_delete_web_search_api_key");
+}
+
+/** 保存 Tavily 搜索 API Key（独立槽位；留空 = 走官方 keyless）。 */
+export async function saveTavilySearchApiKey(apiKey: string): Promise<void> {
+  return invoke("config_save_tavily_search_api_key", { apiKey });
+}
+
+export async function deleteTavilySearchApiKey(): Promise<void> {
+  return invoke("config_delete_tavily_search_api_key");
+}
+
+/** 保存 Keenable 搜索 API Key（独立槽位）。 */
+export async function saveKeenableSearchApiKey(apiKey: string): Promise<void> {
+  return invoke("config_save_keenable_search_api_key", { apiKey });
+}
+
+export async function deleteKeenableSearchApiKey(): Promise<void> {
+  return invoke("config_delete_keenable_search_api_key");
 }
 
 /** 保存 DeepSeek 工具类 API Key（网页搜索 + 网页获取共用，独立于搜索 Key 槽位）。 */

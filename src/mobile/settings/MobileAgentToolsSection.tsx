@@ -319,7 +319,11 @@ export function MobileAgentToolsSection() {
                 ? 'DeepSeek API Key'
                 : apiProvider === 'custom'
                   ? 'API Key（可选）'
-                  : '搜索 API Key'
+                  : apiProvider === 'tavily'
+                    ? 'Tavily API Key（可选）'
+                    : apiProvider === 'keenable'
+                      ? 'Keenable API Key'
+                      : 'Brave API Key'
             }
             description={searchKeyDescription(apiProvider)}
           >
@@ -332,7 +336,11 @@ export function MobileAgentToolsSection() {
                   ? '输入 DeepSeek API Key'
                   : apiProvider === 'custom'
                     ? '可留空（自建服务无需 Key）'
-                    : '输入搜索 API Key'
+                    : apiProvider === 'tavily'
+                      ? '留空走免 Key 额度；有私有 Key 请在此填写'
+                      : apiProvider === 'keenable'
+                        ? '输入 Keenable API Key'
+                        : '输入 Brave API Key'
               }
             />
           </MobileSettingRow>

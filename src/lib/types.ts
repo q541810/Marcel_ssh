@@ -1842,6 +1842,10 @@ export interface AppBootstrapData {
   settings: AppSettings;
   hasApiKey: boolean;
   hasWebSearchApiKey: boolean;
+  /** 密钥链里是否已有 Tavily 搜索 Key（留空 = 走官方 keyless）。必填。 */
+  hasTavilySearchApiKey: boolean;
+  /** 密钥链里是否已有 Keenable 搜索 Key。必填。 */
+  hasKeenableSearchApiKey: boolean;
   /**
    * 密钥链里是否已有 DeepSeek 工具类 API Key（网页搜索 + 网页获取共用）。
    * 与 `hasJevApiKey` 同理必填：启动快照是本会话读到真值的唯一路径。

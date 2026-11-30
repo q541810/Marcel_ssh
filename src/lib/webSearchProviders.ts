@@ -152,11 +152,14 @@ export const DEEPSEEK_KEY_SHARED_NOTE = '与「搜索 API = DeepSeek 搜索」�
 /**
  * 搜索 API Key 的说明文案。
  *
- * Brave、Tavily 与 Keenable 共用本机的同一份 Key，所以切换后旧 Key 仍显示「已保存」却会被新提供商
- * 拒绝——这里明说，免得用户对着 401 发懵。DeepSeek 有独立槽位，不受此限。
+ * 每家提供商独立存放，切换不需要重新填。Tavily 留空走官方 keyless 免 Key 额度。
  */
 export function searchKeyDescription(provider: WebSearchApiProvider): string {
   if (provider === 'deepseek') return DEEPSEEK_KEY_DESCRIPTION;
   if (provider === 'custom') return CUSTOM_KEY_DESCRIPTION;
-  return '加密保存在本设备，不会写入配置文件；Brave、Tavily 与 Keenable 共用这一份，切换后请重新填写。';
+  if (provider === 'tavily')
+    return '加密保存在本设备，不会写入配置文件。独立存放，不与其它提供商混用。留空走官方免 Key 额度（免费但按 fair-use 限速，适合轻量使用）；填了则使用私有 Key。';
+  if (provider === 'keenable')
+    return '加密保存在本设备，不会写入配置文件。独立存放，不与其它提供商混用。';
+  return '加密保存在本设备，不会写入配置文件。独立存放，不与其它提供商混用。';
 }

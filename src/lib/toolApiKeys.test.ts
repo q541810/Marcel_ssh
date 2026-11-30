@@ -3,6 +3,10 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 const tauriMock = vi.hoisted(() => ({
   saveWebSearchApiKey: vi.fn(),
   deleteWebSearchApiKey: vi.fn(),
+  saveTavilySearchApiKey: vi.fn(),
+  deleteTavilySearchApiKey: vi.fn(),
+  saveKeenableSearchApiKey: vi.fn(),
+  deleteKeenableSearchApiKey: vi.fn(),
   saveDeepseekToolsApiKey: vi.fn(),
   deleteDeepseekToolsApiKey: vi.fn(),
   saveCustomSearchApiKey: vi.fn(),
@@ -21,6 +25,8 @@ beforeEach(() => {
   for (const fn of Object.values(tauriMock)) fn.mockReset().mockResolvedValue(undefined);
   useSettingsStore.setState({
     hasWebSearchApiKey: false,
+    hasTavilySearchApiKey: false,
+    hasKeenableSearchApiKey: false,
     hasDeepseekToolsApiKey: false,
     hasCustomSearchApiKey: false,
     hasCustomFetchApiKey: false,
@@ -30,10 +36,12 @@ beforeEach(() => {
 });
 
 describe('searchProviderKeySlot', () => {
-  it('gives DeepSeek its own slot and keeps Brave/Tavily on the legacy one', () => {
-    expect(searchProviderKeySlot('deepseek')).toBe('deepseek');
+  it('gives each provider its own slot', () => {
     expect(searchProviderKeySlot('brave')).toBe('search');
-    expect(searchProviderKeySlot('tavily')).toBe('search');
+    expect(searchProviderKeySlot('tavily')).toBe('tavily');
+    expect(searchProviderKeySlot('keenable')).toBe('keenable');
+    expect(searchProviderKeySlot('deepseek')).toBe('deepseek');
+    expect(searchProviderKeySlot('custom')).toBe('custom');
   });
 
   it('keeps a custom endpoint off every vendor slot so an official key can never be sent to it', () => {
@@ -51,13 +59,34 @@ describe('saveToolApiKey', () => {
     expect(useSettingsStore.getState().hasWebSearchApiKey).toBe(false);
   });
 
-  it('stores a Brave/Tavily key in the legacy slot only', async () => {
+  it('stores a Brave key in the legacy slot only', async () => {
     expect(await saveToolApiKey('search', 'brave-key')).toBe(true);
 
     expect(tauriMock.saveWebSearchApiKey).toHaveBeenCalledWith('brave-key');
+    expect(tauriMock.saveTavilySearchApiKey).not.toHaveBeenCalled();
+    expect(tauriMock.saveKeenableSearchApiKey).not.toHaveBeenCalled();
     expect(tauriMock.saveDeepseekToolsApiKey).not.toHaveBeenCalled();
     expect(useSettingsStore.getState().hasWebSearchApiKey).toBe(true);
     expect(useSettingsStore.getState().hasDeepseekToolsApiKey).toBe(false);
+  });
+
+  it('stores a Tavily key in its own slot, not the Brave one', async () => {
+    expect(await saveToolApiKey('tavily', ' tv-key ')).toBe(true);
+
+    expect(tauriMock.saveTavilySearchApiKey).toHaveBeenCalledWith('tv-key');
+    expect(tauriMock.saveWebSearchApiKey).not.toHaveBeenCalled();
+    expect(tauriMock.saveKeenableSearchApiKey).not.toHaveBeenCalled();
+    expect(useSettingsStore.getState().hasTavilySearchApiKey).toBe(true);
+    expect(useSettingsStore.getState().hasWebSearchApiKey).toBe(false);
+  });
+
+  it('stores a Keenable key in its own slot', async () => {
+    expect(await saveToolApiKey('keenable', ' kn-key ')).toBe(true);
+
+    expect(tauriMock.saveKeenableSearchApiKey).toHaveBeenCalledWith('kn-key');
+    expect(tauriMock.saveWebSearchApiKey).not.toHaveBeenCalled();
+    expect(tauriMock.saveTavilySearchApiKey).not.toHaveBeenCalled();
+    expect(useSettingsStore.getState().hasKeenableSearchApiKey).toBe(true);
   });
 
   it('stores a custom-endpoint key in the custom slot only', async () => {
@@ -130,6 +159,8 @@ describe('clearToolApiKey', () => {
   it('clears the custom slot without touching the vendor ones', async () => {
     useSettingsStore.setState({
       hasWebSearchApiKey: true,
+      hasTavilySearchApiKey: true,
+      hasKeenableSearchApiKey: true,
       hasDeepseekToolsApiKey: true,
       hasCustomSearchApiKey: true,
     });
@@ -138,10 +169,29 @@ describe('clearToolApiKey', () => {
 
     expect(tauriMock.deleteCustomSearchApiKey).toHaveBeenCalledTimes(1);
     expect(tauriMock.deleteWebSearchApiKey).not.toHaveBeenCalled();
+    expect(tauriMock.deleteTavilySearchApiKey).not.toHaveBeenCalled();
+    expect(tauriMock.deleteKeenableSearchApiKey).not.toHaveBeenCalled();
     expect(tauriMock.deleteDeepseekToolsApiKey).not.toHaveBeenCalled();
     expect(useSettingsStore.getState().hasCustomSearchApiKey).toBe(false);
     expect(useSettingsStore.getState().hasWebSearchApiKey).toBe(true);
     expect(useSettingsStore.getState().hasDeepseekToolsApiKey).toBe(true);
+  });
+
+  it('clears the Tavily slot without touching Brave or Keenable', async () => {
+    useSettingsStore.setState({
+      hasWebSearchApiKey: true,
+      hasTavilySearchApiKey: true,
+      hasKeenableSearchApiKey: true,
+    });
+
+    expect(await clearToolApiKey('tavily')).toBe(true);
+
+    expect(tauriMock.deleteTavilySearchApiKey).toHaveBeenCalledTimes(1);
+    expect(tauriMock.deleteWebSearchApiKey).not.toHaveBeenCalled();
+    expect(tauriMock.deleteKeenableSearchApiKey).not.toHaveBeenCalled();
+    expect(useSettingsStore.getState().hasTavilySearchApiKey).toBe(false);
+    expect(useSettingsStore.getState().hasWebSearchApiKey).toBe(true);
+    expect(useSettingsStore.getState().hasKeenableSearchApiKey).toBe(true);
   });
 
   it('clears the custom fetch slot without touching the search ones', async () => {
