@@ -16,6 +16,8 @@ const TIMEOUT_SECS: u64 = 20;
 const BRAVE_URL: &str = "https://api.search.brave.com/res/v1/web/search";
 const TAVILY_URL: &str = "https://api.tavily.com/search";
 const KEENABLE_URL: &str = "https://api.keenable.ai/v1/search";
+/// Keenable 的免 Key 入口：另一条路径，靠 `X-Keenable-Title` 认应用（不需要 Key）。
+const KEENABLE_PUBLIC_URL: &str = "https://api.keenable.ai/v1/search/public";
 
 /// Which search API to call: a built-in vendor, or the user's own endpoint.
 #[derive(Debug, Clone, Default)]
@@ -25,10 +27,16 @@ pub struct ApiSearchTarget {
     pub custom: CustomSearchApi,
 }
 
-/// Whether this target must carry a key. A self-hosted endpoint may be open, and
-/// Tavily without a key falls back to the official keyless access mode.
+/// Whether this target must carry a key.
+///
+/// Three ways to run without one: a self-hosted endpoint that never authenticates,
+/// Tavily's keyless access mode (same URL, extra header), and Keenable's public
+/// route (a different path). Brave and DeepSeek always need their key.
 fn requires_api_key(provider: WebSearchApiProvider) -> bool {
-    provider != WebSearchApiProvider::Custom && provider != WebSearchApiProvider::Tavily
+    matches!(
+        provider,
+        WebSearchApiProvider::Brave | WebSearchApiProvider::Deepseek
+    )
 }
 
 pub async fn search(
@@ -70,7 +78,14 @@ pub async fn search(
             search_deepseek(None, "api:deepseek", api_key, query, max_results).await
         }
         WebSearchApiProvider::Keenable => {
-            search_keenable(KEENABLE_URL, api_key, query, max_results).await
+            search_keenable(
+                KEENABLE_URL,
+                KEENABLE_PUBLIC_URL,
+                api_key,
+                query,
+                max_results,
+            )
+            .await
         }
         WebSearchApiProvider::Custom => {
             let url = validate_custom_url(&target.custom.url)?;
@@ -220,9 +235,7 @@ async fn search_tavily(
         payload["api_key"] = serde_json::Value::String(api_key.trim().to_string());
     }
 
-    let mut request = client
-        .post(url)
-        .header("Content-Type", "application/json");
+    let mut request = client.post(url).header("Content-Type", "application/json");
     // Keyless mode: only the official endpoint supports it.
     if keyless && provider == "api:tavily" {
         request = request.header("X-Tavily-Access-Mode", "keyless");
@@ -268,8 +281,12 @@ async fn search_tavily(
 
 /// Keenable protocol: `POST <url>` with the key in `X-API-Key`, hits under
 /// `results[]` with the page text in `snippet`.
+///
+/// Without a key it switches to the public route (a different path) and identifies
+/// the app with `X-Keenable-Title` instead — free, but rate-limited per IP.
 async fn search_keenable(
     url: &str,
+    public_url: &str,
     api_key: &str,
     query: &str,
     max_results: usize,
@@ -288,6 +305,7 @@ async fn search_keenable(
 
     let who = "Keenable search";
     let client = http_client()?;
+    let keyless = api_key.trim().is_empty();
     let payload = serde_json::json!({
         "query": query,
         "max_results": max_results.clamp(1, 20),
@@ -295,12 +313,16 @@ async fn search_keenable(
         // output at 16 KB, so bound each snippet instead of truncating mid-list.
         "snippet_max_length": 400,
     });
-    let resp = client
-        .post(url)
+    let mut request = client
+        .post(if keyless { public_url } else { url })
         .header("Content-Type", "application/json")
-        .header("X-API-Key", api_key.trim())
-        // Only the app name, so Keenable can tell which client sent the request.
-        .header("X-Keenable-Title", "Marcel_ssh")
+        // The app name is what identifies a keyless caller; harmless on the keyed
+        // route too, where it only tells Keenable which client sent the request.
+        .header("X-Keenable-Title", "Marcel_ssh");
+    if !keyless {
+        request = request.header("X-API-Key", api_key.trim());
+    }
+    let resp = request
         .json(&payload)
         .send()
         .await
@@ -531,6 +553,12 @@ mod tests {
 
     /// Answers one request with `status`/`body` and records the raw request.
     fn serve_once(status: u16, body: &'static str) -> (String, Arc<Mutex<String>>) {
+        serve_once_at("/search", status, body)
+    }
+
+    /// Same, but the recorded request must arrive on `path` — lets a test tell the
+    /// keyed route and the public route apart (they differ only by path).
+    fn serve_once_at(path: &str, status: u16, body: &'static str) -> (String, Arc<Mutex<String>>) {
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
         let addr = listener.local_addr().expect("addr");
         let seen = Arc::new(Mutex::new(String::new()));
@@ -555,7 +583,7 @@ Connection: close
             );
             let _ = stream.write_all(reply.as_bytes());
         });
-        (format!("http://{}/search", addr), seen)
+        (format!("http://{}{}", addr, path), seen)
     }
 
     #[tokio::test]
@@ -580,22 +608,24 @@ Connection: close
         assert_eq!(outcome.provider, "api:tavily");
         let request = seen.lock().unwrap().clone();
         assert!(
-            request.to_ascii_lowercase().contains("x-tavily-access-mode: keyless"),
+            request
+                .to_ascii_lowercase()
+                .contains("x-tavily-access-mode: keyless"),
             "{request}"
         );
     }
 
     #[test]
     fn key_requirement_by_provider() {
-        use WebSearchApiProvider::{Brave, Custom, Deepseek, Keenable, Tavily};
+        use WebSearchApiProvider::{Brave, Deepseek, Keenable, Tavily};
 
-        // Brave / DeepSeek / Keenable always need a key.
-        for provider in [Brave, Deepseek, Keenable] {
-            assert!(requires_api_key(provider), "{provider:?}");
-        }
-        // Tavily without a key falls back to keyless; Custom may be open.
+        // Only Brave and DeepSeek have no keyless route.
+        assert!(requires_api_key(Brave));
+        assert!(requires_api_key(Deepseek));
+        // Tavily: same URL + keyless header. Keenable: public path. Custom: may be open.
         assert!(!requires_api_key(Tavily));
-        assert!(!requires_api_key(Custom));
+        assert!(!requires_api_key(Keenable));
+        assert!(!requires_api_key(WebSearchApiProvider::Custom));
     }
 
     #[tokio::test]
@@ -635,30 +665,45 @@ Connection: close
     }
 
     #[tokio::test]
-    async fn api_keenable_mode_requires_key() {
-        let err = search(&builtin(WebSearchApiProvider::Keenable), " ", "q", 5)
+    async fn api_keenable_without_key_uses_the_public_route() {
+        let body = r#"{"results":[{"title":"K","url":"https://k.example","snippet":"page text"}]}"#;
+        let (public_url, seen) = serve_once_at("/v1/search/public", 200, body);
+        // The keyed URL is a dead port: if the code took that branch the call would
+        // fail instead of answering, so the outcome proves which route was used.
+        let outcome = search_keenable("http://127.0.0.1:1/v1/search", &public_url, "", "q", 5)
             .await
-            .expect_err("empty key");
-        let msg = err.to_string();
+            .expect("keyless answer");
+        assert_eq!(outcome.provider, "api:keenable");
+        assert_eq!(outcome.results.len(), 1);
+        let request = seen.lock().unwrap().clone();
+        assert!(request.starts_with("POST /v1/search/public "), "{request}");
+        let lower = request.to_ascii_lowercase();
         assert!(
-            msg.to_ascii_lowercase().contains("key"),
-            "expected key error, got {msg}"
+            lower.contains("x-keenable-title: marcel_ssh\r\n"),
+            "{request}"
         );
+        assert!(!lower.contains("x-api-key"), "{request}");
     }
 
     #[tokio::test]
     async fn keenable_sends_the_key_header_and_maps_snippets() {
         let body = r#"{"query":"q","results":[{"title":"K","url":"https://k.example","description":"","snippet":"page text"},{"title":"","url":"https://skip.example","snippet":"x"}]}"#;
-        let (url, seen) = serve_once(200, body);
-        let outcome = search_keenable(&url, " kn-key ", "rust ssh", 30)
-            .await
-            .expect("keenable answer");
+        let (url, seen) = serve_once_at("/v1/search", 200, body);
+        let outcome = search_keenable(
+            &url,
+            "http://127.0.0.1:1/v1/search/public",
+            " kn-key ",
+            "rust ssh",
+            30,
+        )
+        .await
+        .expect("keenable answer");
         assert_eq!(outcome.provider, "api:keenable");
         assert_eq!(outcome.results.len(), 1);
         assert_eq!(outcome.results[0].url, "https://k.example");
         assert_eq!(outcome.results[0].snippet, "page text");
         let request = seen.lock().unwrap().clone();
-        assert!(request.starts_with("POST /search "), "{request}");
+        assert!(request.starts_with("POST /v1/search "), "{request}");
         let lower = request.to_ascii_lowercase();
         assert!(lower.contains("x-api-key: kn-key\r\n"), "{request}");
         assert!(
@@ -673,7 +718,9 @@ Connection: close
     #[tokio::test]
     async fn keenable_http_errors_name_keenable() {
         let (url, _) = serve_once(401, r#"{"detail":"invalid key"}"#);
-        let err = search_keenable(&url, "bad", "q", 5).await.expect_err("401");
+        let err = search_keenable(&url, "http://127.0.0.1:1/v1/search/public", "bad", "q", 5)
+            .await
+            .expect_err("401");
         let msg = err.to_string();
         assert!(msg.contains("Keenable search HTTP 401"), "{msg}");
     }

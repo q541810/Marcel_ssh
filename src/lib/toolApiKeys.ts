@@ -7,7 +7,7 @@ import type { WebSearchApiProvider } from './types';
  *
  * - `search`：Brave 搜索的 Key（后端 `web_search_api_key`，历史账号名不变）。
  * - `tavily`：Tavily 搜索的 Key（后端 `tavily_search_api_key`）。**留空** = 走官方 keyless 免 Key 额度。
- * - `keenable`：Keenable 搜索的 Key（后端 `keenable_search_api_key`）。
+ * - `keenable`：Keenable 搜索的 Key（后端 `keenable_search_api_key`）。**留空** = 走官方公开接口（按 IP 限速）。
  * - `deepseek`：DeepSeek 的网页搜索与网页获取共用的 Key（后端 `deepseek_tools_api_key`）。
  * - `custom`：用户自备搜索服务的 Key（后端 `custom_search_api_key`），**可以不填**。
  * - `customFetch`：用户自备网页获取服务的 Key（后端 `custom_fetch_api_key`），**可以不填**；

@@ -130,7 +130,7 @@ pub enum SecretSlot {
     WebSearchApiKey,
     /// Tavily 搜索的 Key（账号 `tavily_search_api_key`）。留空 = 走官方 keyless 免 Key 额度。
     TavilySearchApiKey,
-    /// Keenable 搜索的 Key（账号 `keenable_search_api_key`）。
+    /// Keenable 搜索的 Key（账号 `keenable_search_api_key`）。留空 = 走官方公开接口（按 IP 限速）。
     KeenableSearchApiKey,
     /// DeepSeek 工具类 Key，搜索与网页获取共用（账号 `deepseek_tools_api_key`）。
     ///
