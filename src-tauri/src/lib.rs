@@ -321,11 +321,7 @@ impl AppState {
             Ok(kh) => kh,
             Err(e) => {
                 log::error!("无法加载 known_hosts.json，尝试 fallback: {}", e);
-                match KnownHostsStore::load(
-                    std::env::temp_dir().join("marcel-ssh-known-hosts-fallback.json"),
-                )
-                .await
-                {
+                match KnownHostsStore::load(KnownHostsStore::fallback_path()).await {
                     Ok(store) => {
                         log::warn!("known_hosts 使用临时目录 fallback");
                         store

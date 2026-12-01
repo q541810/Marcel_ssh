@@ -212,6 +212,29 @@ const BASE_DIR_NAMES: &[&str] = &[
     "app_cache",
 ];
 
+/// 临时目录下的**固定名字**位置：`temp_dir().join("…")`，字面量紧跟着括号。
+///
+/// 带 `format!` 的唯一名（压缩暂存、拖拽中转、插件解压）每次运行都是新目录、用完即弃，
+/// 不算落盘位置；固定名字会跨次运行留存，和配置目录里的一份数据没有区别，同样要有人认领。
+const TEMP_DIR_FIXED_NAME_PATTERNS: &[&str] = &["temp_dir().join(\"", "temp_dir.join(\""];
+
+/// 允许在临时目录下使用固定名字位置的地方。每条都要写明它是什么、为什么不进登记表；
+/// 条目所在的文件必须至少还有一处命中，否则说明那处已经不在了，要把条目删掉。
+const TEMP_DIR_FIXED_NAME_ALLOWLIST: &[(&str, &str)] = &[
+    (
+        "ssh/known_hosts.rs",
+        "known_hosts 正式文件读不出来时的 fallback，唯一出处（`KnownHostsStore::fallback_path`）",
+    ),
+    (
+        "mcp_server/cli.rs",
+        "无头模式的作业台账目录：独立进程不能和 GUI 抢同一份 jobs.json",
+    ),
+    (
+        "commands/sftp_folder_upload.rs",
+        "文件夹上传的 zip 暂存目录：目录名固定，里面的 zip 是唯一名",
+    ),
+];
+
 fn forbidden_patterns() -> Vec<String> {
     let mut out = Vec::new();
     for name in BASE_DIR_NAMES {
@@ -221,8 +244,20 @@ fn forbidden_patterns() -> Vec<String> {
     out
 }
 
+fn temp_dir_fixed_name_patterns() -> Vec<String> {
+    TEMP_DIR_FIXED_NAME_PATTERNS
+        .iter()
+        .map(|p| p.to_string())
+        .collect()
+}
+
 /// 返回 `source` 里所有违规写法所在的行号（从 1 起，已去重排序）。
 fn find_violations(source: &str) -> Vec<usize> {
+    find_matches(source, &forbidden_patterns())
+}
+
+/// 返回 `source` 里任一 `patterns` 出现的行号（从 1 起，已去重排序）。
+fn find_matches(source: &str, patterns: &[String]) -> Vec<usize> {
     // 去掉全部 ASCII 空白后再找：`config_dir\n    .join(` 这种被 rustfmt 拆开的链式调用
     // 也要抓到。同时记下每个保留字节原来在第几行，用来把命中位置映射回行号。
     let mut stripped: Vec<u8> = Vec::with_capacity(source.len());
@@ -239,8 +274,8 @@ fn find_violations(source: &str) -> Vec<usize> {
     let stripped = String::from_utf8(stripped).expect("去掉 ASCII 空白后仍是合法 UTF-8");
 
     let mut hits: Vec<usize> = Vec::new();
-    for pattern in forbidden_patterns() {
-        for (offset, _) in stripped.match_indices(&pattern) {
+    for pattern in patterns {
+        for (offset, _) in stripped.match_indices(pattern.as_str()) {
             hits.push(line_of[offset]);
         }
     }
@@ -249,21 +284,138 @@ fn find_violations(source: &str) -> Vec<usize> {
     hits
 }
 
+/// 收集全部源文件，跳过测试文件（`tests.rs`、`x_tests.rs`）：测试里的落盘不算数。
 fn collect_rs_files(dir: &Path, out: &mut Vec<PathBuf>) {
     for entry in std::fs::read_dir(dir).expect("读取源码目录") {
         let path = entry.expect("读取目录项").path();
         if path.is_dir() {
             collect_rs_files(&path, out);
         } else if path.extension().is_some_and(|e| e == "rs") {
+            let name = path
+                .file_name()
+                .map(|n| n.to_string_lossy().to_string())
+                .unwrap_or_default();
+            if name == "tests.rs"
+                || name == "test.rs"
+                || name.ends_with("_tests.rs")
+                || name.ends_with("_test.rs")
+            {
+                continue;
+            }
             out.push(path);
         }
     }
 }
 
+/// 把内联的 `#[cfg(test)] mod x { … }` 整块换成空格（换行保留），行号不变。
+///
+/// 花括号配平时跳过字符串、原始字符串（`r#"…"#`，测试里常放 JSON 夹具）、字符字面量
+/// 与两种注释；生命周期（`'a`）不是字符字面量。
+fn blank_inline_test_modules(source: &str) -> String {
+    let bytes = source.as_bytes();
+    let mut out = source.to_string().into_bytes();
+    let mut i = 0;
+    while let Some(off) = source[i..].find("#[cfg(test)]") {
+        let start = i + off;
+        let rest = &source[start + "#[cfg(test)]".len()..];
+        let header = rest.trim_start();
+        let header = header.strip_prefix("pub(crate)").unwrap_or(header);
+        let header = header.strip_prefix("pub").unwrap_or(header);
+        let header = header.trim_start();
+        let Some(after_mod) = header.strip_prefix("mod ") else {
+            i = start + "#[cfg(test)]".len();
+            continue;
+        };
+        let Some(brace_rel) = after_mod.find('{') else {
+            i = start + "#[cfg(test)]".len();
+            continue;
+        };
+        let open = start + "#[cfg(test)]".len() + (rest.len() - after_mod.len()) + brace_rel;
+        // 从 open 的 `{` 开始配平
+        let mut depth = 0usize;
+        let mut j = open;
+        let mut end = None;
+        while j < bytes.len() {
+            let c = bytes[j];
+            if c == b'/' && bytes.get(j + 1) == Some(&b'/') {
+                while j < bytes.len() && bytes[j] != b'\n' {
+                    j += 1;
+                }
+            } else if c == b'/' && bytes.get(j + 1) == Some(&b'*') {
+                j += 2;
+                while j + 1 < bytes.len() && !(bytes[j] == b'*' && bytes[j + 1] == b'/') {
+                    j += 1;
+                }
+                j += 2;
+            } else if c == b'"' {
+                j += 1;
+                while j < bytes.len() && bytes[j] != b'"' {
+                    j += if bytes[j] == b'\\' { 2 } else { 1 };
+                }
+                j += 1;
+            } else if c == b'r'
+                && !bytes[j.saturating_sub(1)].is_ascii_alphanumeric()
+                && (bytes.get(j + 1) == Some(&b'"') || bytes.get(j + 1) == Some(&b'#'))
+            {
+                let mut k = j + 1;
+                while bytes.get(k) == Some(&b'#') {
+                    k += 1;
+                }
+                if bytes.get(k) == Some(&b'"') {
+                    let hashes = k - j - 1;
+                    let mut m = k + 1;
+                    while m < bytes.len() {
+                        if bytes[m] == b'"'
+                            && bytes[m + 1..m + 1 + hashes].iter().all(|&b| b == b'#')
+                        {
+                            break;
+                        }
+                        m += 1;
+                    }
+                    j = (m + 1 + hashes).min(bytes.len());
+                } else {
+                    j += 1;
+                }
+            } else if c == b'\''
+                && !(bytes.get(j + 1) == Some(&b'\\') || bytes.get(j + 2) == Some(&b'\''))
+            {
+                j += 1; // 生命周期
+            } else if c == b'\'' {
+                j += 1;
+                while j < bytes.len() && bytes[j] != b'\'' {
+                    j += if bytes[j] == b'\\' { 2 } else { 1 };
+                }
+                j += 1;
+            } else if c == b'{' {
+                depth += 1;
+                j += 1;
+            } else if c == b'}' {
+                depth -= 1;
+                j += 1;
+                if depth == 0 {
+                    end = Some(j);
+                    break;
+                }
+            } else {
+                j += 1;
+            }
+        }
+        let end = end.unwrap_or(bytes.len());
+        for b in out.iter_mut().take(end).skip(start) {
+            if *b != b'\n' {
+                *b = b' ';
+            }
+        }
+        i = end;
+    }
+    String::from_utf8(out).expect("抹掉测试模块不改变编码")
+}
+
 /// 落盘位置普查：`src/data/` 之外不得出现自己拼落盘路径的写法。
 ///
 /// 不查这条，新功能很容易又在某处 `config_dir.join("xxx.json")` 悄悄落一份数据——
-/// 登记表不知道它，同步引擎也就永远同步不到它。
+/// 登记表不知道它，同步引擎也就永远同步不到它。临时目录下固定名字的位置同理
+/// （见 [`TEMP_DIR_FIXED_NAME_PATTERNS`]），只有白名单里的几处可以。
 #[test]
 fn no_disk_location_is_assembled_outside_the_registry() {
     let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
@@ -277,23 +429,57 @@ fn no_disk_location_is_assembled_outside_the_registry() {
         src.display()
     );
 
+    let temp_patterns = temp_dir_fixed_name_patterns();
     let mut violations = Vec::new();
+    let mut unowned_temp = Vec::new();
+    let mut allowlist_seen: Vec<String> = Vec::new();
     for file in &files {
         if file.starts_with(&data_dir) {
             continue;
         }
-        let text = std::fs::read_to_string(file).expect("读取源文件");
+        let raw = std::fs::read_to_string(file).expect("读取源文件");
+        // 内联测试模块里的落盘不算数；抹掉时保留换行，报出来的行号仍对得上原文件
+        let text = blank_inline_test_modules(&raw);
+        let rel = file.strip_prefix(&src).unwrap_or(file);
+        let rel = rel.to_string_lossy().replace('\\', "/");
         for line in find_violations(&text) {
-            let rel = file.strip_prefix(&src).unwrap_or(file);
-            violations.push(format!("{}:{}", rel.display(), line));
+            violations.push(format!("{}:{}", rel, line));
+        }
+        let temp_hits = find_matches(&text, &temp_patterns);
+        if temp_hits.is_empty() {
+            continue;
+        }
+        if TEMP_DIR_FIXED_NAME_ALLOWLIST
+            .iter()
+            .any(|(allowed, _)| *allowed == rel)
+        {
+            allowlist_seen.push(rel.clone());
+        } else {
+            unowned_temp.extend(temp_hits.iter().map(|line| format!("{}:{}", rel, line)));
         }
     }
+    let stale: Vec<&str> = TEMP_DIR_FIXED_NAME_ALLOWLIST
+        .iter()
+        .map(|(allowed, _)| *allowed)
+        .filter(|allowed| !allowlist_seen.iter().any(|seen| seen == allowed))
+        .collect();
 
     assert!(
         violations.is_empty(),
         "新的落盘位置必须先在 `data::DataSourceId` 登记（选好同步分档），\
          再用 `DataSourceId::X.path(config_dir)` 取路径。违规位置：\n  {}",
         violations.join("\n  ")
+    );
+    assert!(
+        unowned_temp.is_empty(),
+        "临时目录下的固定名字位置会跨次运行留存，等于一个落盘位置：要么登记进 `data::DataSourceId`，\
+         要么在 `data/tests.rs` 的 TEMP_DIR_FIXED_NAME_ALLOWLIST 里写明原因。违规位置：\n  {}",
+        unowned_temp.join("\n  ")
+    );
+    assert!(
+        stale.is_empty(),
+        "TEMP_DIR_FIXED_NAME_ALLOWLIST 里这些文件已经没有固定名字的临时目录位置了，请把条目删掉：\n  {}",
+        stale.join("\n  ")
     );
 }
 
@@ -338,9 +524,62 @@ fn census_detector_catches_the_usual_forms() {
         vec![1]
     );
 
-    // 正常写法不误报：走登记表、临时目录、与落盘位置无关的 join
+    // 正常写法不误报：走登记表、与落盘位置无关的 join
     assert!(find_violations("DataSourceId::Settings.path(&config_dir)").is_empty());
-    assert!(find_violations("std::env::temp_dir().join(\"x\")").is_empty());
     assert!(find_violations("parts.join(\"\\n\")").is_empty());
     assert!(find_violations("let dir = config_dir.clone();").is_empty());
+
+    // 临时目录：固定名字算（跨次运行留存），带 format! 的唯一名不算
+    assert_eq!(
+        find_matches(
+            "let p = std::env::temp_dir().join(\"x\");",
+            &temp_dir_fixed_name_patterns()
+        ),
+        vec![1]
+    );
+    // rustfmt 把链式调用拆开也抓得到
+    assert_eq!(
+        find_matches(
+            "let p = std::env::temp_dir()\n    .join(\"x\");",
+            &temp_dir_fixed_name_patterns()
+        ),
+        vec![1]
+    );
+    assert!(find_matches(
+        "let p = std::env::temp_dir().join(format!(\"x-{}\", id));",
+        &temp_dir_fixed_name_patterns()
+    )
+    .is_empty());
+}
+
+/// 抹掉内联测试模块：只抹 `mod`，行号不变，原始字符串里的花括号不干扰配平。
+#[test]
+fn inline_test_modules_are_blanked_but_line_numbers_survive() {
+    let source = [
+        "fn a() {",
+        "    let p = config_dir.join(\"x.json\");",
+        "}",
+        "#[cfg(test)]",
+        "mod tests {",
+        "    fn t() {",
+        "        let j = r#\"{\"k\": 1}\"#;",
+        "        let p = config_dir.join(\"in-test.json\");",
+        "    }",
+        "}",
+        "fn b() {",
+        "    let q = temp_dir().join(\"q.json\");",
+        "}",
+    ]
+    .join("\n");
+    let blanked = blank_inline_test_modules(&source);
+    // 第 2 行（生产代码）与第 12 行（测试模块之后）保留，第 8 行（测试模块里）被抹掉
+    assert_eq!(find_violations(&blanked), vec![2]);
+    assert_eq!(
+        find_matches(&blanked, &temp_dir_fixed_name_patterns()),
+        vec![12]
+    );
+    assert_eq!(blanked.lines().count(), source.lines().count());
+    // 非 mod 的 #[cfg(test)]（单个测试辅助项）不抹
+    let single = "#[cfg(test)]\npub fn helper() {}\nfn b() {}\n";
+    assert_eq!(blank_inline_test_modules(single), single);
 }

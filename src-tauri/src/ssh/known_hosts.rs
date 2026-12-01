@@ -79,6 +79,17 @@ impl KnownHostsStore {
         })
     }
 
+    /// 正式文件读不出来时的 fallback 位置：系统临时目录下一个**固定名字**的文件。
+    ///
+    /// 放在临时目录而不是配置目录下，是因为走到这里时配置目录本身多半已经读不了；
+    /// 用固定名字是为了同一台机器上多次运行之间一致、且会留下痕迹。
+    /// GUI 与无头模式都必须经这里取路径——此前两边各拼一次字面量。
+    /// 它是登记表之外唯一一份跨次运行留存的 known_hosts 副本，与正式文件不共享、
+    /// 不进同步，所以不登记进 `DataSourceId`，由 `data` 落盘普查的白名单放行（唯一出处）。
+    pub fn fallback_path() -> PathBuf {
+        std::env::temp_dir().join("marcel-ssh-known-hosts-fallback.json")
+    }
+
     /// 从配置目录里登记表指定的位置（`DataSourceId::KnownHosts`）加载。
     ///
     /// GUI 与无头 `--mcp-server` **必须读同一份**（否则无头模式把每台主机都当首次见到，

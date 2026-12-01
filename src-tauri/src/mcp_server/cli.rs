@@ -101,7 +101,7 @@ pub async fn run_mcp_server() -> Result<(), Box<dyn std::error::Error>> {
                 // 读不出来时**不能**退化成「临时空表」——那等于把校验关掉。
                 // 退到固定路径的 fallback（GUI 也是这么做的），至少同一台
                 // 机器上多次运行之间是一致的，且会留下痕迹。
-                let fallback = std::env::temp_dir().join("marcel-ssh-known-hosts-fallback.json");
+                let fallback = crate::ssh::known_hosts::KnownHostsStore::fallback_path();
                 eprintln!(
                     "[Marcel SSH] 警告：读取 {} 失败（{}），本次改用 {}。\
                      主机密钥校验仍然生效，但这份记录与 GUI 的不共享。",
