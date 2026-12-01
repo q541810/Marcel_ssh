@@ -311,10 +311,13 @@ impl Default for AgentModeSettings {
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
 #[serde(rename_all = "camelCase")]
 pub enum WebSearchMode {
-    /// Local headless Chrome/Edge via CDP (best quality, default).
+    /// Local headless Chrome/Edge via CDP.
+    ///
+    /// 这是 **V1 字段的默认值**（老客户端的语义）；新安装的默认在
+    /// [`WebSearchV2::default`] 里，是 [`WebSearchMode::Api`]。
     #[default]
     Browser,
-    /// Independent search-engine HTTP API (Brave / Tavily / DeepSeek).
+    /// Independent search-engine HTTP API (Keenable / Brave / Tavily / DeepSeek).
     Api,
     /// Bare Bing HTML scrape (zero config, lower quality).
     Html,
@@ -376,6 +379,10 @@ pub enum WebSearchEndpoint {
     Www,
 }
 
+/// 老版本唯一认识的搜索提供商取值（V1 字段 `webSearchApiProvider` 用的就是它）。
+///
+/// **不要再往这里加新变体给 V1 用**：老客户端反序列化时遇到不认识的变体会让整份
+/// `settings.json` 解析失败。新取值一律加进 [`WebSearchV2`]，走新字段。
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
 #[serde(rename_all = "camelCase")]
 pub enum WebSearchApiProvider {
@@ -384,11 +391,34 @@ pub enum WebSearchApiProvider {
     Tavily,
     /// DeepSeek 官方搜索（`POST /v1/tools/search`），Key 即 DeepSeek API Key。
     Deepseek,
-    /// Keenable 搜索（`POST https://api.keenable.ai/v1/search`），Key 放 `X-API-Key` 头，
-    /// 与 Brave / Tavily 共用搜索槽位。
+    /// Keenable 搜索（`POST https://api.keenable.ai/v1/search`，Key 放 `X-API-Key` 头；
+    /// 没有 Key 时走 `/v1/search/public`）。
     Keenable,
     /// 用户自备的服务：地址与所用协议见 [`CustomSearchApi`]，Key 有独立槽位。
     Custom,
+}
+
+/// 新版搜索设置：模式 + 提供商。
+///
+/// 与 V1 的 `webSearchMode` / `webSearchApiProvider` 分开存放，是为了让老客户端
+/// **完全看不见**新取值（Keenable）：serde 忽略未知字段，它们继续用自己的 V1 值，
+/// 既不解析失败，也不会把新取值写回去。代价是这个设置不跨大版本同步——这是有意的。
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase", default)]
+pub struct WebSearchV2 {
+    pub mode: WebSearchMode,
+    /// Only consulted when `mode` is [`WebSearchMode::Api`].
+    pub provider: WebSearchApiProvider,
+}
+
+impl Default for WebSearchV2 {
+    /// 开箱默认：搜索 API + Keenable（不填 Key 走公开接口）。
+    fn default() -> Self {
+        Self {
+            mode: WebSearchMode::Api,
+            provider: WebSearchApiProvider::Keenable,
+        }
+    }
 }
 
 /// 「自定义」搜索 API 所兼容的请求/响应协议——决定怎么发请求、怎么认证、怎么读结果。
@@ -428,11 +458,22 @@ pub struct ExperimentalSettings {
     #[serde(default = "default_true")]
     pub enable_html_render: bool,
     /// Which backend `web_search` uses. Defaults to browser for quality.
+    ///
+    /// **V1：只为老客户端保留**——新版本只读它做一次迁移，之后一律写
+    /// [`Self::web_search_v2`]。老字段不要写通：新取值（Keenable）老客户端解析不了。
     #[serde(default)]
     pub web_search_mode: WebSearchMode,
     /// Which search API vendor to use when `web_search_mode == Api`.
+    ///
+    /// **V1：同 `web_search_mode`，只读 + 迁移用。**
     #[serde(default)]
     pub web_search_api_provider: WebSearchApiProvider,
+    /// 新版搜索设置（模式 + 提供商）。
+    ///
+    /// 单独一个字段是为了跨版本安全：老客户端不认识它，会整段忽略，既不解析失败，
+    /// 也不会把新取值写回去。只有**没有**这个字段的旧配置才从 V1 搬一次。
+    #[serde(default)]
+    pub web_search_v2: WebSearchV2,
     /// 提供商为「自定义」时使用的地址与协议。
     #[serde(default)]
     pub web_search_custom: CustomSearchApi,
@@ -463,7 +504,9 @@ impl Default for ExperimentalSettings {
             enable_cloud_page: false,
             enable_html_render: default_true(),
             web_search_mode: WebSearchMode::Browser,
+            // V1 保持老默认（Brave）：它只给老客户端读，新代码一律用 `web_search_v2`。
             web_search_api_provider: WebSearchApiProvider::Brave,
+            web_search_v2: WebSearchV2::default(),
             web_search_custom: CustomSearchApi::default(),
             web_search_endpoint: WebSearchEndpoint::Cn,
             http_fetch_mode: HttpFetchMode::Browser,
@@ -1095,6 +1138,38 @@ impl AppSettings {
 }
 
 impl AppSettings {
+    /// 搜索设置 V1 → V2 迁移（幂等）。
+    ///
+    /// 只有配置里**没有** `webSearchV2` 键才是旧文件（新版每次保存都会写出它）。
+    ///
+    /// - V1 恰好是老默认（`browser` + `brave`）= 用户一直用的就是默认选项 →
+    ///   升级后拿到新默认（搜索 API + Keenable）。这类用户本来就没有偏好可言，
+    ///   默认值换了他就跟着换。
+    /// - 其它组合 = 用户显式改过某一项 → 原样搬进 V2，不覆盖他的选择。
+    ///
+    /// 全新安装没有配置文件，直接落 `WebSearchV2::default()`。
+    pub fn migrate_web_search_v2_from_legacy(&mut self, raw: &str) {
+        let has_v2 = serde_json::from_str::<serde_json::Value>(raw)
+            .ok()
+            .and_then(|v| v.get("experimentalSettings").cloned())
+            .and_then(|e| e.get("webSearchV2").map(|_| ()))
+            .is_some();
+        if has_v2 {
+            return;
+        }
+        let exp = &mut self.experimental_settings;
+        let used_old_defaults = exp.web_search_mode == WebSearchMode::Browser
+            && exp.web_search_api_provider == WebSearchApiProvider::Brave;
+        exp.web_search_v2 = if used_old_defaults {
+            WebSearchV2::default()
+        } else {
+            WebSearchV2 {
+                mode: exp.web_search_mode,
+                provider: exp.web_search_api_provider,
+            }
+        };
+    }
+
     /// 旧的共用名单 `commandList` → 白名单名单 / 自定义规则。
     ///
     /// 只有配置里**没有** `allowCommands` 键才是旧文件（新版每次保存都会写出它）：
@@ -1197,6 +1272,7 @@ impl AppSettings {
         parsed.migrate_update_mode_from_legacy(raw);
         parsed.migrate_tool_approval_from_legacy(raw);
         parsed.migrate_command_list_from_legacy(raw);
+        parsed.migrate_web_search_v2_from_legacy(raw);
         Ok(parsed)
     }
 
@@ -1538,10 +1614,75 @@ mod tests {
         assert!(s.enable_web_search);
         assert!(s.enable_http_fetch);
         assert!(!s.enable_cloud_page);
+        // V1 保持老默认（只给老客户端读）；新版默认在 V2。
         assert_eq!(s.web_search_mode, WebSearchMode::Browser);
         assert_eq!(s.web_search_api_provider, WebSearchApiProvider::Brave);
+        assert_eq!(
+            s.web_search_v2,
+            WebSearchV2 {
+                mode: WebSearchMode::Api,
+                provider: WebSearchApiProvider::Keenable,
+            }
+        );
         assert_eq!(s.web_search_endpoint, WebSearchEndpoint::Cn);
         assert_eq!(s.http_fetch_mode, HttpFetchMode::Browser);
+    }
+
+    /// 旧配置没有 `webSearchV2` 时的两条路：
+    /// - V1 就是老默认（browser + brave）→ 用新默认（api + keepenable）；
+    /// - 改过任何一项 → 原样搬进 V2，不覆盖他的选择。
+    #[test]
+    fn web_search_v2_switches_only_users_who_kept_the_old_defaults() {
+        // 一直用默认：升级后拿到新默认。
+        let raw = r#"{"experimentalSettings":{"webSearchMode":"browser","webSearchApiProvider":"brave"}}"#;
+        let parsed = AppSettings::parse_with_migrations(raw).expect("default config should load");
+        assert_eq!(
+            parsed.experimental_settings.web_search_v2,
+            WebSearchV2 {
+                mode: WebSearchMode::Api,
+                provider: WebSearchApiProvider::Keenable,
+            }
+        );
+
+        // 只改了模式：保留。
+        let raw =
+            r#"{"experimentalSettings":{"webSearchMode":"html","webSearchApiProvider":"brave"}}"#;
+        let parsed = AppSettings::parse_with_migrations(raw).expect("html config should load");
+        assert_eq!(
+            parsed.experimental_settings.web_search_v2,
+            WebSearchV2 {
+                mode: WebSearchMode::Html,
+                provider: WebSearchApiProvider::Brave,
+            }
+        );
+
+        // 改了提供商：保留（哪怕模式还是 browser）。
+        let raw = r#"{"experimentalSettings":{"webSearchMode":"browser","webSearchApiProvider":"tavily"}}"#;
+        let parsed = AppSettings::parse_with_migrations(raw).expect("tavily config should load");
+        assert_eq!(
+            parsed.experimental_settings.web_search_v2,
+            WebSearchV2 {
+                mode: WebSearchMode::Browser,
+                provider: WebSearchApiProvider::Tavily,
+            }
+        );
+
+        // 已经有 V2 就不动它——哪怕 V1 是老默认。
+        let raw = r#"{
+            "experimentalSettings": {
+                "webSearchMode": "browser",
+                "webSearchApiProvider": "brave",
+                "webSearchV2": {"mode": "browser", "provider": "brave"}
+            }
+        }"#;
+        let parsed = AppSettings::parse_with_migrations(raw).expect("v2 config should load");
+        assert_eq!(
+            parsed.experimental_settings.web_search_v2,
+            WebSearchV2 {
+                mode: WebSearchMode::Browser,
+                provider: WebSearchApiProvider::Brave,
+            }
+        );
     }
 
     #[test]
@@ -1552,6 +1693,8 @@ mod tests {
         assert!(parsed.enable_web_search);
         assert_eq!(parsed.web_search_mode, WebSearchMode::Browser);
         assert_eq!(parsed.web_search_api_provider, WebSearchApiProvider::Brave);
+        // 直接反序列化不走迁移，V2 就是默认值。
+        assert_eq!(parsed.web_search_v2, WebSearchV2::default());
         assert_eq!(parsed.web_search_endpoint, WebSearchEndpoint::Cn);
         assert_eq!(parsed.http_fetch_mode, HttpFetchMode::Browser);
         // 多机操控：旧数据无集合字段 → 空集合（不报错、不改写）。

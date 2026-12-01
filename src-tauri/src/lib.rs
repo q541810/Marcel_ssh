@@ -425,7 +425,7 @@ impl AppState {
             use crate::config::settings::WebSearchApiProvider;
             let old = keychain::get(&SecretSlot::WebSearchApiKey).unwrap_or(None);
             if let Some(key) = old {
-                let target = match settings.experimental_settings.web_search_api_provider {
+                let target = match settings.experimental_settings.web_search_v2.provider {
                     WebSearchApiProvider::Tavily => Some(SecretSlot::TavilySearchApiKey),
                     WebSearchApiProvider::Keenable => Some(SecretSlot::KeenableSearchApiKey),
                     _ => None,

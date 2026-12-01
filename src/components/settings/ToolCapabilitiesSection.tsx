@@ -31,6 +31,7 @@ import {
   TAVILY_FETCH_DESCRIPTION,
   TAVILY_FETCH_KEY_DESCRIPTION,
   WEB_SEARCH_API_PROVIDERS,
+  resolveWebSearchV2,
   searchKeyDescription,
 } from '@/lib/webSearchProviders';
 import { useCustomSearchApi } from '@/hooks/useCustomSearchApi';
@@ -160,8 +161,10 @@ export function ToolCapabilitiesSection() {
     update({ experimentalSettings: { ...experimental, ...patch } });
   };
 
-  const searchMode = experimental.webSearchMode ?? 'browser';
-  const apiProvider = experimental.webSearchApiProvider ?? 'brave';
+  // 搜索设置只读写新版字段（V2）；V1 只为老客户端保留，新代码不再写它。
+  const webSearch = resolveWebSearchV2(experimental);
+  const searchMode = webSearch.mode;
+  const apiProvider = webSearch.provider;
   const searchEndpoint = experimental.webSearchEndpoint ?? 'cn';
   const httpFetchMode = experimental.httpFetchMode ?? 'browser';
 
@@ -199,16 +202,18 @@ export function ToolCapabilitiesSection() {
           <SettingItem
             id="exp-websearch-mode"
             label="搜索方式"
-            description="本机浏览器效果最好；搜索 API 需自备 Key；裸抓零配置但质量一般。本机浏览器失败时会自动重试一次，仍失败则降级为裸抓，并在结果中标注「已降级」"
+            description="搜索 API 为默认方式，开箱即用（默认 Keenable，不填 Key 也能搜）；本机浏览器用本机 Chrome/Edge，手机不可用；裸抓零配置但质量一般"
             sectionId="settings-experimental"
             keywords={['web', 'search', 'browser', 'api', 'bing', '搜索方式', '浏览器', '降级']}
           >
             <Select
               value={searchMode}
-              onChange={(v) => updateExperimental({ webSearchMode: v as WebSearchMode })}
+              onChange={(v) =>
+                updateExperimental({ webSearchV2: { ...webSearch, mode: v as WebSearchMode } })
+              }
               options={[
-                { value: 'browser', label: '本机浏览器（推荐）' },
-                { value: 'api', label: '搜索 API' },
+                { value: 'api', label: '搜索 API（默认）' },
+                { value: 'browser', label: '本机浏览器' },
                 { value: 'html', label: '裸抓 Bing HTML' },
               ]}
               className="w-52"
@@ -246,7 +251,11 @@ export function ToolCapabilitiesSection() {
               >
                 <Select
                   value={apiProvider}
-                  onChange={(v) => updateExperimental({ webSearchApiProvider: v as WebSearchApiProvider })}
+                  onChange={(v) =>
+                    updateExperimental({
+                      webSearchV2: { ...webSearch, provider: v as WebSearchApiProvider },
+                    })
+                  }
                   options={[...WEB_SEARCH_API_PROVIDERS]}
                   className="w-52"
                 />
@@ -305,7 +314,7 @@ export function ToolCapabilitiesSection() {
                       : apiProvider === 'tavily'
                         ? 'Tavily API Key（可选）'
                         : apiProvider === 'keenable'
-                          ? 'Keenable API Key'
+                          ? 'Keenable API Key（可选）'
                           : 'Brave API Key'
                 }
                 description={searchKeyDescription(apiProvider)}
@@ -324,7 +333,7 @@ export function ToolCapabilitiesSection() {
                         : apiProvider === 'tavily'
                           ? '留空走免 Key 额度；有私有 Key 请在此填写'
                           : apiProvider === 'keenable'
-                            ? '输入 Keenable API Key'
+                            ? '留空走免 Key 公开接口；有私有 Key 请在此填写'
                             : '输入 Brave API Key'
                   }
                 />

@@ -89,6 +89,8 @@ settings	experimentalSettings / webSearchCustom / protocol	shared
 settings	experimentalSettings / webSearchCustom / url	shared
 settings	experimentalSettings / webSearchEndpoint	shared
 settings	experimentalSettings / webSearchMode	shared
+settings	experimentalSettings / webSearchV2 / mode	shared
+settings	experimentalSettings / webSearchV2 / provider	shared
 settings	fileManagerPath	local
 settings	fileManagerPaths	local
 settings	fileManagerShowHidden	shared

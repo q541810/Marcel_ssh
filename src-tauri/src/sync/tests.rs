@@ -1452,6 +1452,50 @@ async fn upgrade_does_not_report_fields_the_new_version_dropped() {
     assert!(!a.settings.read().await.ui_theme.zones.contains_key("bg"));
 }
 
+/// 老客户端不认识 `webSearchV2`：它的基线与文档里都没有这个字段，所以保存别的
+/// 设置时**不会**向云端发 Remove —— 新客户端写进去的值因此不会被抹掉。
+///
+/// 这正是「新版本用新字段、老版本原样保留老字段」能跨版本共存的原因：捕获只比
+/// 自己的基线，老版本从来没有过这个键，就无从删除它。
+#[test]
+fn older_client_cannot_delete_settings_fields_it_does_not_know() {
+    use crate::sync::core::{OpKind, Seg};
+    use crate::sync::scopes::SETTINGS_RULES;
+
+    let mut ledger = super::ledger::Ledger::fresh();
+    ledger.set_identity("legacy-client");
+
+    // 旧版看到的文档：没有 webSearchV2，基线同样没有。
+    let mut legacy_doc = serde_json::to_value(AppSettings::default()).unwrap();
+    legacy_doc["experimentalSettings"]
+        .as_object_mut()
+        .unwrap()
+        .remove("webSearchV2");
+    ledger.set_baseline("settings", legacy_doc.clone());
+
+    // 用户改了一个无关设置。
+    legacy_doc["hideThinkingDisplay"] = json!(true);
+    let stats = ledger
+        .capture_into(
+            "settings",
+            &SETTINGS_RULES,
+            Platform::Desktop,
+            1,
+            &legacy_doc,
+        )
+        .unwrap();
+    assert!(stats.captured > 0, "无关设置应当作为 Set 上报");
+
+    let v2 = vec![Seg::key("experimentalSettings"), Seg::key("webSearchV2")];
+    assert!(
+        ledger
+            .outbox
+            .iter()
+            .all(|op| !(op.path.starts_with(&v2) && matches!(op.kind, OpKind::Remove))),
+        "旧版不得删除它不认识的字段"
+    );
+}
+
 // ═══════════════════════════════════════════════════════════════════════
 // known_hosts
 // ═══════════════════════════════════════════════════════════════════════

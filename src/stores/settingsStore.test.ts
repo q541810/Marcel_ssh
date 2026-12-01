@@ -214,8 +214,10 @@ describe('settingsStore', () => {
     expect(es?.enableWebSearch).toBe(true);
     expect(es?.enableHttpFetch).toBe(true);
     expect(es?.enableCloudPage).toBe(false);
+    // V1 保持老默认（只给老客户端读）；新版默认在 V2。
     expect(es?.webSearchMode).toBe('browser');
     expect(es?.webSearchApiProvider).toBe('brave');
+    expect(es?.webSearchV2).toEqual({ mode: 'api', provider: 'keenable' });
     expect(es?.webSearchEndpoint).toBe('cn');
     expect(es?.httpFetchMode).toBe('browser');
   });

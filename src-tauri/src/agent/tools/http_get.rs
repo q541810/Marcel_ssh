@@ -1105,7 +1105,8 @@ async fn resolve_search_provider(ctx: &ToolContext) -> WebSearchApiProvider {
                 .read()
                 .await
                 .experimental_settings
-                .web_search_api_provider
+                .web_search_v2
+                .provider
         }
         None => WebSearchApiProvider::default(),
     }

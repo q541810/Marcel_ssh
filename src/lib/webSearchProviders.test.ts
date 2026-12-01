@@ -49,6 +49,13 @@ describe('searchKeyDescription', () => {
     expect(text).toContain('限速');
   });
 
+  it('tells Keenable users the key is optional and the public route is rate-limited', () => {
+    const text = searchKeyDescription('keenable');
+    expect(text).toContain('免 Key');
+    expect(text).toContain('公开接口');
+    expect(text).toContain('每秒 10 次');
+  });
+
   it('tells DeepSeek users which key to use, that it is shared with fetch, and that it is billed', () => {
     const text = searchKeyDescription('deepseek');
     expect(text).toBe(DEEPSEEK_KEY_DESCRIPTION);

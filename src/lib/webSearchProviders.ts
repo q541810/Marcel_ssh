@@ -1,4 +1,22 @@
-import type { FetchApiProtocol, SearchApiProtocol, WebSearchApiProvider } from './types';
+import type {
+  FetchApiProtocol,
+  SearchApiProtocol,
+  WebSearchApiProvider,
+  WebSearchV2,
+} from './types';
+
+/**
+ * 新版搜索设置的默认值：搜索 API + Keenable（不填 Key 走官方公开接口）。
+ *
+ * 后端 `WebSearchV2::default()` 必须与此一致；老数据没有 `webSearchV2` 时后端会
+ * 先从 V1 迁移，所以这里只是兜底。
+ */
+export const DEFAULT_WEB_SEARCH_V2: WebSearchV2 = { mode: 'api', provider: 'keenable' };
+
+/** 读新版搜索设置；缺失时用默认值。 */
+export function resolveWebSearchV2(exp: { webSearchV2?: WebSearchV2 }): WebSearchV2 {
+  return exp.webSearchV2 ?? DEFAULT_WEB_SEARCH_V2;
+}
 
 /**
  * 「搜索 API」模式可选的提供商——桌面设置页与移动端设置页共用这一份，
@@ -152,7 +170,8 @@ export const DEEPSEEK_KEY_SHARED_NOTE = '与「搜索 API = DeepSeek 搜索」�
 /**
  * 搜索 API Key 的说明文案。
  *
- * 每家提供商独立存放，切换不需要重新填。Tavily 留空走官方 keyless 免 Key 额度。
+ * 每家提供商独立存放，切换不需要重新填。Tavily 与 Keenable 留空都能免 Key：
+ * 前者用同一个端点加 keyless 头，后者走另一条公开路径，均按限速免费使用。
  */
 export function searchKeyDescription(provider: WebSearchApiProvider): string {
   if (provider === 'deepseek') return DEEPSEEK_KEY_DESCRIPTION;
@@ -160,6 +179,6 @@ export function searchKeyDescription(provider: WebSearchApiProvider): string {
   if (provider === 'tavily')
     return '加密保存在本设备，不会写入配置文件。独立存放，不与其它提供商混用。留空走官方免 Key 额度（免费但按 fair-use 限速，适合轻量使用）；填了则使用私有 Key。';
   if (provider === 'keenable')
-    return '加密保存在本设备，不会写入配置文件。独立存放，不与其它提供商混用。';
+    return '加密保存在本设备，不会写入配置文件。独立存放，不与其它提供商混用。留空走官方免 Key 公开接口（按 IP 限速：每秒 10 次、每小时 1000 次）；填了则使用私有 Key。';
   return '加密保存在本设备，不会写入配置文件。独立存放，不与其它提供商混用。';
 }

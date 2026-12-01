@@ -8,6 +8,7 @@ import { emptyRegistry, emptySlots, defaultNetPolicy, dedupeModelEntries } from 
 import { normalizeUpdateMode } from '@/lib/updateMode';
 import { normalizeUiTheme } from '@/lib/uiTheme';
 import { defaultCustomRiskRules } from '@/lib/riskRules';
+import { DEFAULT_WEB_SEARCH_V2 } from '@/lib/webSearchProviders';
 import { deepEqual, threeWayMerge } from '@/lib/settingsMerge';
 import { getErrorMessage } from '@/lib/errors';
 
@@ -77,7 +78,9 @@ export const DEFAULT_EXPERIMENTAL_SETTINGS: ExperimentalSettings = {
   enableHttpFetch: true,
   enableCloudPage: false,
   webSearchMode: 'browser',
+  // V1：只给老客户端读，新代码用 webSearchV2。
   webSearchApiProvider: 'brave',
+  webSearchV2: DEFAULT_WEB_SEARCH_V2,
   webSearchCustom: { url: '', protocol: 'brave' },
   webSearchEndpoint: 'cn',
   httpFetchMode: 'browser',

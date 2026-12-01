@@ -228,7 +228,7 @@ async fn resolve_search_config(
         if let Some(state) = ctx.app_handle.try_state::<crate::AppState>() {
             let settings = state.settings.read().await;
             let exp = &settings.experimental_settings;
-            let mode = match exp.web_search_mode {
+            let mode = match exp.web_search_v2.mode {
                 WebSearchMode::Browser => WebSearchMode::Html,
                 mode => mode,
             };
@@ -248,7 +248,7 @@ async fn resolve_search_config(
             let settings = state.settings.read().await;
             let exp = &settings.experimental_settings;
             return (
-                exp.web_search_mode,
+                exp.web_search_v2.mode,
                 api_target(exp),
                 exp.web_search_endpoint,
             );
@@ -263,7 +263,7 @@ async fn resolve_search_config(
 
 fn api_target(exp: &crate::config::settings::ExperimentalSettings) -> ApiSearchTarget {
     ApiSearchTarget {
-        provider: exp.web_search_api_provider,
+        provider: exp.web_search_v2.provider,
         custom: exp.web_search_custom.clone(),
     }
 }

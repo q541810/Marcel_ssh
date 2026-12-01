@@ -7,6 +7,7 @@ import type {
   WebSearchApiProvider,
   WebSearchEndpoint,
   WebSearchMode,
+  WebSearchV2,
 } from '@/lib/types';
 import Toggle from '@/components/ui/Toggle';
 import { useSettingsActions } from '@/components/settings/SettingsActionsContext';
@@ -27,6 +28,7 @@ import {
   TAVILY_FETCH_DESCRIPTION,
   TAVILY_FETCH_KEY_DESCRIPTION,
   WEB_SEARCH_API_PROVIDERS,
+  resolveWebSearchV2,
   searchKeyDescription,
 } from '@/lib/webSearchProviders';
 import { useCustomSearchApi } from '@/hooks/useCustomSearchApi';
@@ -47,7 +49,7 @@ const SEARCH_MODE_OPTIONS: readonly {
   desc: string;
 }[] = [
   { value: 'html', label: '裸抓 Bing HTML', desc: '零配置，质量一般' },
-  { value: 'api', label: '搜索 API', desc: '需自备 Key，质量好' },
+  { value: 'api', label: '搜索 API', desc: '默认方式，不填 Key 也能搜（Keenable）' },
 ];
 
 const ENDPOINT_OPTIONS: readonly { value: WebSearchEndpoint; label: string; desc?: string }[] = [
@@ -68,17 +70,17 @@ export function isSyncedBrowserMode(stored: WebSearchMode | undefined): boolean 
 }
 
 /**
- * 计算选择搜索方式后应写入的配置 patch：
+ * 计算选择搜索方式后应写入的配置 patch（写新版字段 `webSearchV2`）：
  * - 选择「搜索 API」→ 直接写 api
  * - 选择「裸抓」→ 仅当原值是 api 时才写 html；
  *   原值是 browser（桌面端遗留，手机不可用）时保持原样，避免覆盖
  */
 export function selectMobileSearchMode(
-  stored: WebSearchMode | undefined,
+  current: WebSearchV2,
   next: 'html' | 'api',
 ): Partial<ExperimentalSettings> {
-  if (next === 'api') return { webSearchMode: 'api' };
-  if (stored === 'api') return { webSearchMode: 'html' };
+  if (next === 'api') return { webSearchV2: { ...current, mode: 'api' } };
+  if (current.mode === 'api') return { webSearchV2: { ...current, mode: 'html' } };
   return {};
 }
 
@@ -176,13 +178,14 @@ export function MobileAgentToolsSection() {
 
   // 手机端无本机浏览器（CDP）能力：设置值 browser（桌面端遗留）
   // 在 UI 上归并为「裸抓」展示，但保持已保存的配置值不变，避免覆盖。
-  const storedMode: WebSearchMode = experimental.webSearchMode ?? 'browser';
+  const webSearch = resolveWebSearchV2(experimental);
+  const storedMode: WebSearchMode = webSearch.mode;
   const isApiMode = resolveMobileSearchMode(storedMode) === 'api';
-  const apiProvider: WebSearchApiProvider = experimental.webSearchApiProvider ?? 'brave';
+  const apiProvider: WebSearchApiProvider = webSearch.provider;
   const syncedBrowser = isSyncedBrowserMode(storedMode);
 
   const selectSearchMode = (mode: 'html' | 'api') => {
-    const patch = selectMobileSearchMode(storedMode, mode);
+    const patch = selectMobileSearchMode(webSearch, mode);
     if (Object.keys(patch).length > 0) updateExperimental(patch);
   };
 
@@ -266,7 +269,9 @@ export function MobileAgentToolsSection() {
               options={WEB_SEARCH_API_PROVIDERS}
               value={apiProvider}
               onChange={(v) =>
-                updateExperimental({ webSearchApiProvider: v as WebSearchApiProvider })
+                updateExperimental({
+                  webSearchV2: { ...webSearch, provider: v as WebSearchApiProvider },
+                })
               }
             />
           </MobileSettingRow>
@@ -322,7 +327,7 @@ export function MobileAgentToolsSection() {
                   : apiProvider === 'tavily'
                     ? 'Tavily API Key（可选）'
                     : apiProvider === 'keenable'
-                      ? 'Keenable API Key'
+                      ? 'Keenable API Key（可选）'
                       : 'Brave API Key'
             }
             description={searchKeyDescription(apiProvider)}
@@ -339,7 +344,7 @@ export function MobileAgentToolsSection() {
                     : apiProvider === 'tavily'
                       ? '留空走免 Key 额度；有私有 Key 请在此填写'
                       : apiProvider === 'keenable'
-                        ? '输入 Keenable API Key'
+                        ? '留空走免 Key 公开接口；有私有 Key 请在此填写'
                         : '输入 Brave API Key'
               }
             />

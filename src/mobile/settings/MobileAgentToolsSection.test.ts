@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest';
+import type { WebSearchV2 } from '@/lib/types';
 import {
   isSyncedBrowserMode,
   resolveMobileFetchMode,
@@ -29,20 +30,29 @@ describe('isSyncedBrowserMode', () => {
 });
 
 describe('selectMobileSearchMode', () => {
-  it('selecting api always writes api', () => {
-    expect(selectMobileSearchMode('browser', 'api')).toEqual({ webSearchMode: 'api' });
-    expect(selectMobileSearchMode('html', 'api')).toEqual({ webSearchMode: 'api' });
-    expect(selectMobileSearchMode('api', 'api')).toEqual({ webSearchMode: 'api' });
+  const v2 = (mode: 'browser' | 'api' | 'html'): WebSearchV2 => ({ mode, provider: 'keenable' });
+
+  it('selecting api writes api into the v2 field', () => {
+    expect(selectMobileSearchMode(v2('browser'), 'api')).toEqual({
+      webSearchV2: { mode: 'api', provider: 'keenable' },
+    });
+    expect(selectMobileSearchMode(v2('html'), 'api')).toEqual({
+      webSearchV2: { mode: 'api', provider: 'keenable' },
+    });
+    expect(selectMobileSearchMode(v2('api'), 'api')).toEqual({
+      webSearchV2: { mode: 'api', provider: 'keenable' },
+    });
   });
 
   it('selecting html only rewrites when stored is api', () => {
-    expect(selectMobileSearchMode('api', 'html')).toEqual({ webSearchMode: 'html' });
+    expect(selectMobileSearchMode(v2('api'), 'html')).toEqual({
+      webSearchV2: { mode: 'html', provider: 'keenable' },
+    });
   });
 
   it('selecting html keeps synced browser value untouched (no cloud overwrite)', () => {
-    expect(selectMobileSearchMode('browser', 'html')).toEqual({});
-    expect(selectMobileSearchMode('html', 'html')).toEqual({});
-    expect(selectMobileSearchMode(undefined, 'html')).toEqual({});
+    expect(selectMobileSearchMode(v2('browser'), 'html')).toEqual({});
+    expect(selectMobileSearchMode(v2('html'), 'html')).toEqual({});
   });
 });
 

@@ -947,6 +947,15 @@ export interface CustomFetchApi {
 /** Bing host used by web_search browser/html modes; default cn */
 export type WebSearchEndpoint = 'cn' | 'www';
 
+/**
+ * 新版搜索设置（后端 `webSearchV2`）。老版本客户端不认识这个字段、会整段忽略，
+ * 所以新取值（Keenable）放这里不会让老客户端的配置解析失败。
+ */
+export interface WebSearchV2 {
+  mode: WebSearchMode;
+  provider: WebSearchApiProvider;
+}
+
 export interface ExperimentalSettings {
   enableWebSearch: boolean;
   enableHttpFetch: boolean;
@@ -955,6 +964,13 @@ export interface ExperimentalSettings {
   webSearchMode?: WebSearchMode;
   /** used when webSearchMode === 'api' */
   webSearchApiProvider?: WebSearchApiProvider;
+  /**
+   * 新版搜索设置（模式 + 提供商）。**新代码只读写这个**。
+   *
+   * 上面两个 V1 字段只为老客户端保留：新版本加载时把 V1 搬进 V2，之后不再写回 V1，
+   * 这样 Keenable（老客户端不认识）永远不会出现在老字段里。
+   */
+  webSearchV2?: WebSearchV2;
   /** used when webSearchApiProvider === 'custom' */
   webSearchCustom?: CustomSearchApi;
   /** Bing host for browser/html modes; default cn */

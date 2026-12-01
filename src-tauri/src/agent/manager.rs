@@ -789,7 +789,7 @@ impl AgentManager {
             audience_of(&spec.role),
             &prompt_extra,
             // 手机端的 Browser 会在搜索时降级成 Html，同样属于噪音档，所以只认「不是 Api」。
-            experimental_settings.web_search_mode != crate::config::settings::WebSearchMode::Api,
+            experimental_settings.web_search_v2.mode != crate::config::settings::WebSearchMode::Api,
             &memory_section,
         )?;
 
