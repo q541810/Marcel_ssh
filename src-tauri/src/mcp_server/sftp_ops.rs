@@ -313,7 +313,10 @@ impl SftpExecutor {
         let sftp = self.ssh_manager.open_sftp(session_id).await?;
 
         if recursive {
-            Self::remove_recursive(&sftp, remote_path).await
+            // 与 SFTP 面板共用同一份实现：符号链接只删链接本身，不进链接目标递归。
+            // 这里不再自己写一遍——此前那份抄本顶层不问 LSTAT，`recursive=true`
+            // 打到指向目录的链接上会跟着链接进去删光目标。
+            crate::commands::sftp::sftp_remove_tree(&sftp, remote_path, true).await
         } else {
             match sftp.remove_file(remote_path).await {
                 Ok(()) => Ok(()),
@@ -325,38 +328,5 @@ impl SftpExecutor {
                 }),
             }
         }
-    }
-
-    /// 递归删除（显式装箱：async fn 递归需要已知大小的 Future）
-    fn remove_recursive<'a>(
-        sftp: &'a SftpSession,
-        path: &'a str,
-    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), AppError>> + Send + 'a>>
-    {
-        Box::pin(async move {
-            let mut dir = sftp
-                .read_dir(path)
-                .await
-                .map_err(|e| AppError::Ssh(format!("读取远端目录失败: {}", e)))?;
-
-            while let Some(entry) = dir.next() {
-                let name = entry.file_name();
-                if name == "." || name == ".." {
-                    continue;
-                }
-                let child = format!("{}/{}", path.trim_end_matches('/'), name);
-                if entry.metadata().is_dir() {
-                    Self::remove_recursive(sftp, &child).await?;
-                } else {
-                    sftp.remove_file(child.as_str())
-                        .await
-                        .map_err(|e| AppError::Ssh(format!("删除文件 {} 失败: {}", child, e)))?;
-                }
-            }
-
-            sftp.remove_dir(path)
-                .await
-                .map_err(|e| AppError::Ssh(format!("删除目录 {} 失败: {}", path, e)))
-        })
     }
 }

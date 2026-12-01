@@ -122,10 +122,18 @@ async fn sftp_remove_recursive(
             }
             let child = format!("{}/{}", path.trim_end_matches('/'), name);
             let child_meta = entry.metadata();
-            // 目录项自身是符号链接时按文件删（删链接本身），绝不进链接目标递归：
-            // 服务端若在 READDIR 里回跟随后的属性，is_dir() 会为 true，跟着删就会
-            // 把链接目标目录里的内容一并删掉。
-            let child_is_dir = child_meta.is_dir() && !child_meta.is_symlink();
+            // 目录项自身是符号链接时按文件删（删链接本身），绝不进链接目标递归。
+            let mut child_is_dir = child_meta.is_dir() && !child_meta.is_symlink();
+            // READDIR 给的属性不保证是 lstat 的：有的服务端按跟随链接后的样子报，
+            // 指向目录的链接看着就是个目录。真要递归进去之前再用 LSTAT 问一次
+            // （STAT 会跟随链接，LSTAT 不会）——这一步才是「绝不进链接目标」的保证。
+            if child_is_dir {
+                match sftp.symlink_metadata(&child).await {
+                    Ok(meta) => child_is_dir = meta.is_dir() && !meta.is_symlink(),
+                    // 问不到就保留原判断，让后面的 OPENDIR 报出真实原因
+                    Err(_) => {}
+                }
+            }
             Box::pin(sftp_remove_recursive(sftp, &child, child_is_dir)).await?;
         }
         sftp.remove_dir(path)
@@ -139,6 +147,31 @@ async fn sftp_remove_recursive(
     Ok(())
 }
 
+/// 删除远端文件或目录——SFTP 面板与 MCP server 共用的唯一实现。
+///
+/// 调用方说它是目录时，先用 LSTAT 问服务端（STAT 会跟随链接）再决定怎么删：
+/// - 是符号链接：降级成「删链接本身」，绝不走进链接目标递归；
+/// - 其实是普通文件：按文件删（调用方的 `is_dir` 只是列表给的标注，可能不准）；
+/// - LSTAT 失败：保留调用方的判断，让后面的操作报出真实原因。
+///
+/// 两个入口都必须走这里。MCP 那边曾自己另抄一份递归删除：顶层不问 LSTAT，
+/// `sftp_delete(recursive=true)` 打到指向目录的链接上，会跟着链接进去删光目标。
+pub(crate) async fn sftp_remove_tree(
+    sftp: &russh_sftp::client::SftpSession,
+    path: &str,
+    is_dir: bool,
+) -> Result<(), AppError> {
+    let is_dir = if is_dir {
+        match sftp.symlink_metadata(path).await {
+            Ok(meta) => meta.is_dir() && !meta.is_symlink(),
+            Err(_) => true,
+        }
+    } else {
+        false
+    };
+    sftp_remove_recursive(sftp, path, is_dir).await
+}
+
 #[tauri::command]
 pub async fn sftp_remove(
     state: State<'_, AppState>,
@@ -148,17 +181,7 @@ pub async fn sftp_remove(
 ) -> Result<(), AppError> {
     let path = validate_sftp_remote_path(&path)?;
     let sftp = state.ssh_manager.open_sftp(&session_id).await?;
-    // 顶层 is_dir 来自前端双击/多选，不受本后端控制：符号链接目录必须先降级成
-    // 「删链接本身」，否则递归会走进链接目标。用 LSTAT 判链接（STAT 会跟随）。
-    let is_dir = if is_dir {
-        match sftp.symlink_metadata(&path).await {
-            Ok(meta) if meta.is_symlink() => false,
-            _ => true,
-        }
-    } else {
-        false
-    };
-    sftp_remove_recursive(&sftp, &path, is_dir).await
+    sftp_remove_tree(&sftp, &path, is_dir).await
 }
 
 #[tauri::command]
@@ -2067,13 +2090,13 @@ pub async fn sftp_cancel_sysopen(
 mod tests {
     use super::{
         cleanup_stale_download_temp_files, encode_file_content, error_text,
-        extract_failure_message, has_utf8_bom, is_system_path, progress_due, upload_open_error,
-        AppError, Duration, Path, MAX_PREVIEW_IMAGE_BYTES, PROGRESS_MIN_BYTES,
+        extract_failure_message, has_utf8_bom, is_system_path, progress_due, sftp_remove_tree,
+        upload_open_error, AppError, Duration, Path, MAX_PREVIEW_IMAGE_BYTES, PROGRESS_MIN_BYTES,
         PROGRESS_MIN_INTERVAL,
     };
     use russh_sftp::client::error::Error as SftpError;
     use russh_sftp::client::SftpSession;
-    use russh_sftp::protocol::{Attrs, FileAttributes, StatusCode};
+    use russh_sftp::protocol::{Attrs, File, FileAttributes, Handle, Name, Status, StatusCode};
     use russh_sftp::server;
 
     struct DirectoryState {
@@ -2138,6 +2161,238 @@ mod tests {
             .to_string();
         assert!(message.contains("目标目录 /readonly 存在"), "{message}");
         assert!(message.contains("请检查目录写权限和磁盘空间"), "{message}");
+    }
+
+    /// 只记账、不碰真实文件系统的最小 SFTP 服务端，用来钉住递归删除的语义。
+    ///
+    /// 虚拟布局：
+    /// - `/tree/`：`file.txt`、`realdir/`（内含 `inside.txt`）、`link`（指向 `/elsewhere` 的
+    ///   符号链接，目标里有一个 `victim.txt`）
+    /// - `/tree-link`：本身是指向目录的符号链接
+    ///
+    /// `follow_symlinks_in_readdir` 模拟「READDIR 按跟随链接后的样子报属性」的服务端：
+    /// `link` 被报成目录，对它 OPENDIR 会成功并列出目标里的 `victim.txt`。
+    ///
+    /// 每条 OPENDIR / REMOVE / RMDIR 按发生顺序记进 `ops`，测试断言的就是这份账。
+    #[derive(Default)]
+    struct DeleteTreeState {
+        next_handle: u32,
+        /// 句柄 → 它打开的是哪个目录
+        open_dirs: Vec<(String, String)>,
+        drained: std::collections::HashSet<String>,
+        follow_symlinks_in_readdir: bool,
+        ops: Vec<String>,
+    }
+
+    /// `std::sync::Mutex` 而非 tokio 锁：服务端被 `server::run` 搬进 spawned 任务，
+    /// 测试这边留一份克隆来读账；锁只在同步代码段里持有，不跨 await。
+    #[derive(Clone, Default)]
+    struct DeleteTreeFs(std::sync::Arc<std::sync::Mutex<DeleteTreeState>>);
+
+    impl DeleteTreeFs {
+        /// READDIR 按跟随链接后的样子报属性的服务端
+        fn following_symlinks() -> Self {
+            Self(std::sync::Arc::new(std::sync::Mutex::new(
+                DeleteTreeState {
+                    follow_symlinks_in_readdir: true,
+                    ..DeleteTreeState::default()
+                },
+            )))
+        }
+    }
+
+    const S_IFLNK: u32 = 0o120000;
+
+    fn entry(name: &str, permissions: u32) -> File {
+        File {
+            filename: name.to_string(),
+            longname: String::new(),
+            attrs: FileAttributes {
+                permissions: Some(permissions),
+                ..FileAttributes::default()
+            },
+        }
+    }
+
+    fn ok_status(id: u32) -> Status {
+        Status {
+            id,
+            status_code: StatusCode::Ok,
+            error_message: "Ok".into(),
+            language_tag: "en-US".into(),
+        }
+    }
+
+    impl server::Handler for DeleteTreeFs {
+        type Error = StatusCode;
+
+        fn unimplemented(&self) -> Self::Error {
+            StatusCode::OpUnsupported
+        }
+
+        async fn opendir(&mut self, id: u32, path: String) -> Result<Handle, Self::Error> {
+            let mut state = self.0.lock().unwrap();
+            let listing = match path.as_str() {
+                "/tree" => Some(path.clone()),
+                "/tree/realdir" => Some(path.clone()),
+                // 跟随链接的服务端：对链接 OPENDIR 会成功，列出的是目标目录
+                "/tree/link" if state.follow_symlinks_in_readdir => Some(path.clone()),
+                _ => None,
+            };
+            let Some(path) = listing else {
+                return Err(StatusCode::NoSuchFile);
+            };
+            state.ops.push(format!("opendir {path}"));
+            state.next_handle += 1;
+            let handle = format!("dir-{}", state.next_handle);
+            state.open_dirs.push((handle.clone(), path));
+            Ok(Handle { id, handle })
+        }
+
+        async fn readdir(&mut self, id: u32, handle: String) -> Result<Name, Self::Error> {
+            let mut state = self.0.lock().unwrap();
+            if !state.drained.insert(handle.clone()) {
+                return Err(StatusCode::Eof);
+            }
+            let files = match state.open_dirs.iter().find(|(h, _)| h == &handle) {
+                Some((_, path)) if path == "/tree" => vec![
+                    entry("file.txt", 0o100644),
+                    if state.follow_symlinks_in_readdir {
+                        entry("link", 0o040755)
+                    } else {
+                        entry("link", S_IFLNK | 0o777)
+                    },
+                    entry("realdir", 0o040755),
+                ],
+                Some((_, path)) if path == "/tree/link" => vec![entry("victim.txt", 0o100644)],
+                Some(_) => vec![entry("inside.txt", 0o100644)],
+                None => return Err(StatusCode::Failure),
+            };
+            Ok(Name { id, files })
+        }
+
+        async fn close(&mut self, id: u32, _handle: String) -> Result<Status, Self::Error> {
+            Ok(ok_status(id))
+        }
+
+        async fn lstat(&mut self, id: u32, path: String) -> Result<Attrs, Self::Error> {
+            let permissions = match path.as_str() {
+                "/tree" | "/tree/realdir" => 0o040755,
+                "/tree-link" | "/tree/link" => S_IFLNK | 0o777,
+                p if p.ends_with(".txt") => 0o100644,
+                _ => return Err(StatusCode::NoSuchFile),
+            };
+            Ok(Attrs {
+                id,
+                attrs: FileAttributes {
+                    permissions: Some(permissions),
+                    ..FileAttributes::default()
+                },
+            })
+        }
+
+        async fn remove(&mut self, id: u32, filename: String) -> Result<Status, Self::Error> {
+            self.0
+                .lock()
+                .unwrap()
+                .ops
+                .push(format!("remove {filename}"));
+            Ok(ok_status(id))
+        }
+
+        async fn rmdir(&mut self, id: u32, path: String) -> Result<Status, Self::Error> {
+            self.0.lock().unwrap().ops.push(format!("rmdir {path}"));
+            Ok(ok_status(id))
+        }
+    }
+
+    async fn delete_tree_session(fs: DeleteTreeFs) -> SftpSession {
+        let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+        server::run(server_io, fs).await;
+        SftpSession::new(client_io).await.expect("SFTP 握手")
+    }
+
+    fn ops(fs: &DeleteTreeFs) -> Vec<String> {
+        fs.0.lock().unwrap().ops.clone()
+    }
+
+    /// READDIR 如实报出链接的服务端（OpenSSH 这类）：完整的一次递归删除长什么样。
+    /// 链接走 remove（删链接本身），从不 OPENDIR；先删孩子再删目录。
+    #[tokio::test]
+    async fn recursive_delete_treats_symlinked_children_as_files() {
+        let fs = DeleteTreeFs::default();
+        let sftp = delete_tree_session(fs.clone()).await;
+
+        sftp_remove_tree(&sftp, "/tree", true)
+            .await
+            .expect("删除成功");
+
+        assert_eq!(
+            ops(&fs),
+            vec![
+                "opendir /tree",
+                "remove /tree/file.txt",
+                "remove /tree/link",
+                "opendir /tree/realdir",
+                "remove /tree/realdir/inside.txt",
+                "rmdir /tree/realdir",
+                "rmdir /tree",
+            ]
+        );
+    }
+
+    /// READDIR 按跟随后的样子报属性的服务端：`link` 看着就是个目录，只看目录列表
+    /// 一定会钻进去把目标里的 `victim.txt` 删掉。递归前那次 LSTAT 是唯一的防线。
+    #[tokio::test]
+    async fn recursive_delete_does_not_follow_symlinks_hidden_by_followed_attributes() {
+        let fs = DeleteTreeFs::following_symlinks();
+        let sftp = delete_tree_session(fs.clone()).await;
+
+        sftp_remove_tree(&sftp, "/tree", true)
+            .await
+            .expect("删除成功");
+
+        let ops = ops(&fs);
+        assert!(
+            !ops.iter().any(|op| op.starts_with("opendir /tree/link")),
+            "钻进了链接目标：{ops:?}"
+        );
+        assert!(
+            !ops.iter().any(|op| op.contains("victim.txt")),
+            "链接目标里的文件被删了：{ops:?}"
+        );
+        assert_eq!(
+            ops.last().map(String::as_str),
+            Some("rmdir /tree"),
+            "{ops:?}"
+        );
+    }
+
+    /// 顶层路径本身是符号链接：降级成删链接本身，一次 OPENDIR 都不该有。
+    #[tokio::test]
+    async fn recursive_delete_downgrades_a_symlinked_top_level_path() {
+        let fs = DeleteTreeFs::default();
+        let sftp = delete_tree_session(fs.clone()).await;
+
+        sftp_remove_tree(&sftp, "/tree-link", true)
+            .await
+            .expect("删除成功");
+
+        assert_eq!(ops(&fs), vec!["remove /tree-link"]);
+    }
+
+    /// 调用方说是目录、其实是普通文件：按文件删，不去 OPENDIR 一个文件。
+    /// MCP 的 `sftp_delete(recursive=true)` 打到单个文件上走的就是这条路。
+    #[tokio::test]
+    async fn recursive_delete_of_a_plain_file_removes_the_file() {
+        let fs = DeleteTreeFs::default();
+        let sftp = delete_tree_session(fs.clone()).await;
+
+        sftp_remove_tree(&sftp, "/tree/file.txt", true)
+            .await
+            .expect("删除成功");
+
+        assert_eq!(ops(&fs), vec!["remove /tree/file.txt"]);
     }
 
     #[test]
