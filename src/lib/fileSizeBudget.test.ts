@@ -18,7 +18,6 @@ const LIMIT = 800;
 
 /** 采用预算时（2026-12-01）已超限的存量文件，根路径相对，与 vite glob 的键一致。 */
 const BASELINE: readonly string[] = [
-  '/src-tauri/src/agent/conversation/messages.rs',
   '/src-tauri/src/agent/manager.rs',
   '/src-tauri/src/agent/tool_dispatcher.rs',
   '/src-tauri/src/agent/tools/browser_cdp.rs',
