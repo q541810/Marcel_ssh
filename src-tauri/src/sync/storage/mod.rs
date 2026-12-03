@@ -35,6 +35,13 @@ pub use webdav::WebDavStorage;
 /// 同步根目录的默认名字（在用户选的位置下面再建一层，免得和别的文件混在一起）。
 pub const DEFAULT_ROOT: &str = "marcel-sync";
 
+/// 拉取增量段时「同时读几个文件」的保守默认值。
+///
+/// 增量段很小（一个几 KB），拉取耗时 = 文件数 × 往返延迟，和字节数几乎无关，所以要多开几个
+/// 一起读。默认值按会按请求频率限流的 HTTP 服务取（坚果云免费版短时间内请求太多会被拒）；
+/// 一条连接里能同时挂很多请求的适配器（SFTP）自己放宽。
+pub(crate) const DEFAULT_PARALLEL_READS: usize = 4;
+
 fn default_root() -> String {
     DEFAULT_ROOT.to_string()
 }
@@ -117,6 +124,11 @@ pub trait SyncStorage: Send + Sync {
     async fn delete(&self, path: &str) -> Result<(), StorageError>;
     /// 连通性 + 权限自检：确保 root 存在，并写入 / 读回一个探针文件（删除是尽力清理，删不掉不算失败）。
     async fn probe(&self) -> Result<(), StorageError>;
+    /// 引擎拉取增量段时同时读几个文件。见 [`DEFAULT_PARALLEL_READS`]：适配器按自己背后那个
+    /// 服务器的承受能力给，引擎只照它开，不在引擎里写死。
+    fn parallel_reads(&self) -> usize {
+        DEFAULT_PARALLEL_READS
+    }
 }
 
 /// 把相对路径拆成段，并做越界检查。三个适配器共用，所以「什么路径合法」只有这一份定义。

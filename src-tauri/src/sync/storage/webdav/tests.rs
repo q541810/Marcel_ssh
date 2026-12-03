@@ -792,6 +792,17 @@ async fn unreachable_server_is_a_network_error_without_url_or_password() {
     assert!(text.contains(&format!("127.0.0.1:{port}")), "{text}");
 }
 
+#[test]
+fn reads_stay_conservatively_parallel_because_dav_services_rate_limit() {
+    // 固定 4：坚果云免费版按请求频率限流，这里不许跟着 SFTP 一起往上调
+    assert_eq!(
+        storage("https://dav.example.com/dav/", "marcel-sync")
+            .unwrap()
+            .parallel_reads(),
+        4
+    );
+}
+
 #[tokio::test]
 async fn paths_are_checked_before_any_request_is_sent() {
     let (state, url) = spawn(Dav::new(Flavor::Nextcloud)).await;

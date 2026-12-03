@@ -870,3 +870,9 @@ async fn a_file_where_a_directory_is_needed_gets_a_clear_error() {
         "{err}"
     );
 }
+
+/// 增量段一个几 KB、一个要三个往返，耗时全在文件数 × 延迟上：一条连接里同时挂 16 个读。
+#[test]
+fn reads_are_pipelined_wide_on_one_connection() {
+    assert_eq!(rig("marcel-sync").storage.parallel_reads(), 16);
+}

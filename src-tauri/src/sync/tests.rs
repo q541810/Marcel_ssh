@@ -26,7 +26,8 @@ use super::core::format::{self, DEVICES_DIR, META_FILE};
 use super::core::Platform;
 use super::engine::{JoinSpec, RoundKind, SharedView, SyncDeps, SyncEngine, SyncEvents};
 use super::history::HistoryStore;
-use super::manager::{SyncManager, Timing};
+use super::manager::SyncManager;
+use super::scheduler::Timing;
 use super::secrets::{MemorySecrets, SyncSecretStore};
 use super::sources::{build_adapters, SourceStores};
 use super::storage::{MemoryStorage, StorageConfig, SyncStorage};
@@ -1896,6 +1897,7 @@ async fn actor_uploads_local_changes_after_the_debounce_and_syncs_on_demand() {
         periodic: Duration::from_millis(250),
         backoff_min: Duration::from_millis(50),
         backoff_max: Duration::from_millis(200),
+        follow_up: Duration::from_millis(50),
     };
     let mgr_a = SyncManager::with_deps(a.deps("1.12.0", Vec::new()), a.bus.clone(), None);
     let mgr_b = SyncManager::with_deps(b.deps("1.12.0", Vec::new()), b.bus.clone(), None);
@@ -1977,6 +1979,7 @@ async fn actor_gate_waits_for_the_frontend_then_a_fallback_runs_the_first_round(
         periodic: Duration::from_millis(100),
         backoff_min: Duration::from_millis(50),
         backoff_max: Duration::from_millis(100),
+        follow_up: Duration::from_millis(50),
     };
     let mgr = SyncManager::with_deps(b.deps("1.12.0", Vec::new()), b.bus.clone(), None);
     tokio::spawn(mgr.take_actor(timing).unwrap());
@@ -3226,6 +3229,324 @@ async fn repeated_rounds_do_not_reupload_conversation_segments() {
         .filter(|p| p.contains("/conv/seg-"))
         .count();
     assert_eq!(segs_after, segs_before + 1, "一次改动只该多一个增量段");
+}
+
+// ═══════════════════════════════════════════════════════════════════════
+// 落后很多段时怎么追
+//
+// 增量段很小（几 KB 一个），拉取耗时 = 文件数 × 往返延迟。这里钉住三件事：一轮读多少
+// （切片）、读不完时下一轮紧接着来（连发）、同时开几路读由存储适配器决定（并发）。
+// ═══════════════════════════════════════════════════════════════════════
+
+/// 默认后端一轮最多读多少段（并发数 × 每路段数）。
+fn default_slice() -> usize {
+    MemoryStorage::new().parallel_reads() * super::engine::SEGMENTS_PER_READ_SLOT
+}
+
+fn conv_cursor(dev: &Dev, peer: &str) -> super::store::Cursor {
+    dev.engine
+        .ledger
+        .st
+        .stream(super::store::StreamName::Conv)
+        .cursors
+        .get(peer)
+        .cloned()
+        .expect("这台设备读过对端的对话流")
+}
+
+/// 往假云端里替 A 的对话流直接写一段：第 `i` 次把标题改成「补齐 {i}」。
+fn seed_conv_segment(a: &Dev, cloud: &MemoryStorage, conv_id: &str, seq: u64, i: u64) {
+    let device = a.status().device_id.unwrap();
+    let dk = crypto::DataKey::from_b64(&a.secrets.get(&SecretSlot::SyncDataKey).unwrap().unwrap())
+        .unwrap();
+    let plain = crate::sync::rows::encode_segment(
+        crate::sync::rows::SegmentMeta::new("conv").with_db("conversations"),
+        &device,
+        &[crate::sync::rows::RowOp {
+            table: "conversations".into(),
+            id: conv_id.to_string(),
+            // 比测试假时钟走得远得多的时间：这些改动一定比真实同步过去的那一版新
+            hlc: crate::sync::core::hlc::Hlc {
+                ms: 1_770_000_000_000 + i,
+                counter: 0,
+                device: device.clone(),
+            },
+            cols: Some(
+                [("title".to_string(), Value::from(seeded_title(i)))]
+                    .into_iter()
+                    .collect(),
+            ),
+            extra: None,
+            del: false,
+        }],
+    )
+    .unwrap();
+    let sealed = super::streams::seal_stream_file(
+        &dk,
+        super::store::StreamName::Conv,
+        super::streams::StreamFileKind::Segment,
+        &device,
+        seq,
+        None,
+        &plain,
+    )
+    .unwrap();
+    let path = format::stream_segment_path(&device, format::RemoteStream::Conv, seq);
+    cloud.insert(&path, &sealed);
+}
+
+/// 「补齐 {i}」这个标题，和 [`seed_conv_segment`] 写进去的对得上。
+fn seeded_title(i: u64) -> String {
+    format!("补齐 {i}")
+}
+
+/// 给 A 的对话流补 `count` 段，序号接在它当前序号之后。真跑几百上千轮同步太慢，所以按引擎
+/// 上传时的格式现封。返回首尾序号。
+fn seed_conv_segments(a: &Dev, cloud: &MemoryStorage, conv_id: &str, count: u64) -> (u64, u64) {
+    let first = a
+        .engine
+        .ledger
+        .st
+        .stream(super::store::StreamName::Conv)
+        .seq
+        + 1;
+    for i in 0..count {
+        seed_conv_segment(a, cloud, conv_id, first + i, i);
+    }
+    (first, first + count - 1)
+}
+
+/// 记录「同时有几个读在飞」的后端：包着内存后端，只为看引擎到底开了几路并发；还能把指定的
+/// 一个路径做成「列目录时还在、读的时候没了」（对方正好在删 / 重写它）。
+struct ProbingBackend {
+    inner: MemoryStorage,
+    parallel: usize,
+    inflight: std::sync::atomic::AtomicUsize,
+    max_inflight: std::sync::atomic::AtomicUsize,
+    /// 读它一律当不存在。
+    swallowed: Mutex<Option<String>>,
+}
+
+impl ProbingBackend {
+    fn new(inner: MemoryStorage, parallel: usize) -> Self {
+        Self {
+            inner,
+            parallel,
+            inflight: std::sync::atomic::AtomicUsize::new(0),
+            max_inflight: std::sync::atomic::AtomicUsize::new(0),
+            swallowed: Mutex::new(None),
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl SyncStorage for ProbingBackend {
+    async fn list(
+        &self,
+        dir: &str,
+    ) -> Result<Vec<super::storage::RemoteEntry>, super::storage::StorageError> {
+        self.inner.list(dir).await
+    }
+    async fn get(&self, path: &str) -> Result<Option<Vec<u8>>, super::storage::StorageError> {
+        if self.swallowed.lock().as_deref() == Some(path) {
+            return Ok(None);
+        }
+        let n = self.inflight.fetch_add(1, Ordering::SeqCst) + 1;
+        self.max_inflight.fetch_max(n, Ordering::SeqCst);
+        // 让出一次：同一批并发的读都被轮询到、各自进了这里，第一个才会真正读完
+        tokio::task::yield_now().await;
+        let got = self.inner.get(path).await;
+        self.inflight.fetch_sub(1, Ordering::SeqCst);
+        got
+    }
+    async fn put(&self, path: &str, bytes: &[u8]) -> Result<(), super::storage::StorageError> {
+        self.inner.put(path, bytes).await
+    }
+    async fn delete(&self, path: &str) -> Result<(), super::storage::StorageError> {
+        self.inner.delete(path).await
+    }
+    async fn probe(&self) -> Result<(), super::storage::StorageError> {
+        self.inner.probe().await
+    }
+    fn parallel_reads(&self) -> usize {
+        self.parallel
+    }
+}
+
+#[async_trait::async_trait]
+impl super::backends::Backend for ProbingBackend {}
+
+#[test]
+fn a_round_reads_one_slice_in_order_and_the_byte_cap_stops_where_it_no_longer_fits() {
+    use super::engine::select_round;
+    let pending: Vec<u64> = (1..=3000).collect();
+    // 段数切片：切满为止，顺序不变
+    let picked = select_round(&pending, |_| 100, 1024);
+    assert_eq!(picked.len(), 1024);
+    assert_eq!(picked.first(), Some(&1));
+    assert_eq!(picked.last(), Some(&1024));
+    // 切片用不完就全读
+    assert_eq!(select_round(&[7u64, 9, 12], |_| 100, 1024), vec![7, 9, 12]);
+    // 字节封顶：每段 1 MiB，64 MiB 装满就停，后面的留给下一轮
+    let mib: u64 = 1024 * 1024;
+    assert_eq!(select_round(&pending, |_| mib, 1024).len(), 64);
+    // 第一段无条件收：超大文件不会让游标永远卡在它前面
+    let huge_first = |seq: u64| if seq == 5 { 999 * mib } else { 1 };
+    assert_eq!(select_round(&[5u64, 6, 7], huge_first, 1024), vec![5]);
+}
+
+/// 对端的段比一片多：第一轮读满就收工并挂「还有剩余」，游标不跳段；第二轮接着读完。
+#[tokio::test(flavor = "multi_thread")]
+async fn a_full_slice_flags_a_follow_up_and_the_next_round_reads_the_rest() {
+    let (mut a, mut b, cloud) = paired_and_synced().await;
+    let conv_id = a.new_chat("追平", 1);
+    a.enable_conv_tier().await;
+    b.enable_conv_tier().await;
+    b.sync().await;
+    let device = a.status().device_id.unwrap();
+
+    let slice = default_slice() as u64;
+    let (first, last) = seed_conv_segments(&a, &cloud, &conv_id, slice + 37);
+
+    b.sync().await;
+    assert!(
+        b.engine.take_follow_up(),
+        "读满一片、对端还有剩余：下一轮要紧接着来"
+    );
+    assert_eq!(
+        conv_cursor(&b, &device).seg,
+        first + slice - 1,
+        "一片读完就停"
+    );
+    assert_eq!(
+        b.conv_title(&conv_id),
+        Some(seeded_title(slice - 1)),
+        "这一片确实落地了"
+    );
+
+    b.sync().await;
+    assert!(!b.engine.take_follow_up(), "追平之后不再要求连发");
+    assert_eq!(conv_cursor(&b, &device).seg, last);
+    assert_eq!(
+        b.conv_title(&conv_id),
+        Some(seeded_title(slice + 36)),
+        "剩下的一段不落"
+    );
+}
+
+/// 中途断了（列目录时还在、读的时候没了）不算追平，也不连发——否则会对着同一个读不到的文件
+/// 每秒空转。等它读得到了，下一轮从断的地方接着读。
+#[tokio::test(flavor = "multi_thread")]
+async fn a_broken_slice_never_asks_for_a_follow_up() {
+    let cloud = MemoryStorage::new();
+    let clock = new_clock();
+    let mut a = Dev::new("A", &cloud, &clock, Platform::Desktop).await;
+    let probing = Arc::new(ProbingBackend::new(cloud.clone(), 4));
+    let mut b = Dev::new_with_backend("B", probing.clone(), &clock, Platform::Desktop).await;
+    a.add_conn("c1", "生产服务器", "1.1.1.1", "root").await;
+    a.add_conn("c2", "测试机", "2.2.2.2", "deploy").await;
+    let (_rk, code) = a.create().await;
+    b.join_code(&code).await.unwrap();
+    a.sync().await;
+    let conv_id = a.new_chat("断片", 1);
+    a.enable_conv_tier().await;
+    b.enable_conv_tier().await;
+    b.sync().await;
+    let device = a.status().device_id.unwrap();
+
+    let slice = default_slice() as u64;
+    let (first, last) = seed_conv_segments(&a, &cloud, &conv_id, slice);
+    let gap = format::stream_segment_path(&device, format::RemoteStream::Conv, first + 5);
+    *probing.swallowed.lock() = Some(gap);
+
+    b.sync().await;
+    assert!(!b.engine.take_follow_up(), "中途断了不连发");
+    assert_eq!(
+        conv_cursor(&b, &device).seg,
+        first + 4,
+        "停在断的那一段之前"
+    );
+
+    *probing.swallowed.lock() = None;
+    b.sync().await;
+    assert!(!b.engine.take_follow_up(), "剩下的不到一片，一遍读完");
+    assert_eq!(conv_cursor(&b, &device).seg, last);
+    assert_eq!(b.conv_title(&conv_id), Some(seeded_title(slice - 1)));
+}
+
+/// actor 自己会把剩下的追完：周期计时故意设得比整个用例还长，能追平只可能是连发排出来的。
+#[tokio::test(flavor = "multi_thread")]
+async fn the_actor_keeps_catching_up_without_waiting_for_the_periodic_timer() {
+    let cloud = MemoryStorage::new();
+    let shared = Arc::new(cloud.clone());
+    let clock = new_clock();
+    let mut a = Dev::new("A", &shared, &clock, Platform::Desktop).await;
+    let mut b = Dev::new("B", &shared, &clock, Platform::Desktop).await;
+    a.add_conn("c1", "生产服务器", "1.1.1.1", "root").await;
+    let (_rk, code) = a.create().await;
+    b.join_code(&code).await.unwrap();
+    let conv_id = a.new_chat("自动追平", 1);
+    a.enable_conv_tier().await;
+    b.enable_conv_tier().await;
+    b.sync().await;
+
+    let slice = default_slice() as u64;
+    seed_conv_segments(&a, &cloud, &conv_id, slice + 37);
+
+    let timing = Timing {
+        gate: Duration::from_millis(100),
+        debounce: Duration::from_millis(60),
+        debounce_max: Duration::from_millis(400),
+        periodic: Duration::from_secs(600),
+        backoff_min: Duration::from_millis(50),
+        backoff_max: Duration::from_millis(200),
+        follow_up: Duration::from_millis(20),
+    };
+    let mgr = SyncManager::with_deps(b.deps("1.12.0", Vec::new()), b.bus.clone(), None);
+    tokio::spawn(mgr.take_actor(timing).unwrap());
+
+    // 第一轮：读满一片
+    mgr.sync_now().await.unwrap();
+    assert_eq!(b.conv_title(&conv_id), Some(seeded_title(slice - 1)));
+    // 没有人再调 sync_now：剩下的由连发接着读完
+    wait_until("落后的一段自动追平", || {
+        b.conv_title(&conv_id) == Some(seeded_title(slice + 36))
+    })
+    .await;
+}
+
+/// 同时开几路读由存储适配器说了算：同一个引擎，适配器报 16 就开 16、报 4 就开 4。
+#[tokio::test(flavor = "multi_thread")]
+async fn segment_pulls_open_as_many_reads_in_parallel_as_the_backend_allows() {
+    let cloud = MemoryStorage::new();
+    let clock = new_clock();
+    let mut a = Dev::new("A", &cloud, &clock, Platform::Desktop).await;
+    a.add_conn("c1", "生产服务器", "1.1.1.1", "root").await;
+    let (_rk, code) = a.create().await;
+    let mut devices = Vec::new();
+    for parallel in [16usize, 4] {
+        let probing = Arc::new(ProbingBackend::new(cloud.clone(), parallel));
+        let mut b = Dev::new_with_backend("B", probing.clone(), &clock, Platform::Desktop).await;
+        b.join_code(&code).await.unwrap();
+        devices.push((b, probing));
+    }
+    let conv_id = a.new_chat("并发", 1);
+    a.enable_conv_tier().await;
+    for (b, _) in &mut devices {
+        b.enable_conv_tier().await;
+        b.sync().await;
+    }
+
+    seed_conv_segments(&a, &cloud, &conv_id, 40);
+    for (b, probing) in &mut devices {
+        b.sync().await;
+        assert_eq!(
+            probing.max_inflight.load(Ordering::SeqCst),
+            probing.parallel,
+            "适配器报几路就开几路"
+        );
+        assert_eq!(b.conv_title(&conv_id).as_deref(), Some("补齐 39"));
+    }
 }
 
 /// 关掉对话档 = 完全不上传、不拉取（引擎保证；这里钉住真实行为）。

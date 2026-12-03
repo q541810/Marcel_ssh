@@ -130,6 +130,13 @@ pub(crate) async fn run(s: &dyn SyncStorage) {
         Err(StorageError::Other(_))
     ));
 
+    // 并发读的建议数必须是个正数：引擎拿它直接往 `buffered` 里传，0 会让拉取流永远不吐东西。
+    assert!(
+        (1..=64).contains(&s.parallel_reads()),
+        "{}",
+        s.parallel_reads()
+    );
+
     // 收尾：把自己建的都删干净，root 回到空。
     s.delete("devices").await.unwrap();
     s.delete("empty.bin").await.unwrap();

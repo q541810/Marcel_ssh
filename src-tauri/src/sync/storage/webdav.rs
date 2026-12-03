@@ -35,7 +35,9 @@ use reqwest::{Method, RequestBuilder, Response};
 use url::Url;
 use zeroize::Zeroizing;
 
-use super::{is_hidden_name, rel_segments, RemoteEntry, StorageError, SyncStorage};
+use super::{
+    is_hidden_name, rel_segments, RemoteEntry, StorageError, SyncStorage, DEFAULT_PARALLEL_READS,
+};
 
 /// 建连超时。
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -340,6 +342,12 @@ impl WebDavStorage {
 
 #[async_trait]
 impl SyncStorage for WebDavStorage {
+    /// 固定取保守值：坚果云这类服务按请求频率限流，模块文档里「请求要省着用」在这里同样成立。
+    /// 4 个并发已经把往返等待摊掉大半，再往上只是在赌服务器拒不拒。
+    fn parallel_reads(&self) -> usize {
+        DEFAULT_PARALLEL_READS
+    }
+
     async fn list(&self, dir: &str) -> Result<Vec<RemoteEntry>, StorageError> {
         let rel = rel_segments(dir)?;
         let url = self.url_for(&rel, true);

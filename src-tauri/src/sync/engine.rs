@@ -60,11 +60,17 @@ use crate::ssh::known_hosts::KnownHostsStore;
 
 /// 本机增量段攒到这么多就压缩成快照。
 pub const COMPACT_AFTER_SEGS: u32 = 50;
-/// 每轮每台对端最多吸收的增量段 / 网络字节。剩余尾部下一轮继续，游标绝不跳段。
-const MAX_SEGMENTS_PER_PEER_ROUND: usize = 256;
+/// 一轮里每路并发读最多带多少段：一轮吸收的增量段数 = 并发数 × 这个值（SFTP 开 16 路 = 1024 段）。
+///
+/// 为什么要留「段数」这道切片，而不是只按字节封顶：一轮跑到一半不能被打断，用户这边的命令
+/// （比如「把对话档关掉」）要等这一轮结束才被处理，所以一轮必须有界。按「每路 64 段」折算，
+/// 无论后端开几路，一轮都有 64 个「并发读」轮次，墙钟时间不超过旧实现（256 段、2 路）的一半。
+/// 拉满这一片之后对端还有剩余时，下一轮紧接着来，不等周期计时（[`SyncEngine::take_follow_up`]）。
+pub(super) const SEGMENTS_PER_READ_SLOT: usize = 64;
+/// 一轮每台对端吸收的密文字节上限。
 const MAX_SEGMENT_BYTES_PER_PEER_ROUND: u64 = 64 * 1024 * 1024;
-/// 下载下一段与当前段落地重叠；处理顺序仍由 buffered 保证。
-const SEGMENT_PREFETCH: usize = 2;
+/// 拉增量段的进度至多发这么多次（最后一段必发）。
+const PROGRESS_REPORTS_PER_PEER: usize = 100;
 
 /// 前端事件的出口。
 pub trait SyncEvents: Send + Sync {
@@ -160,6 +166,9 @@ pub enum JoinSpec {
 pub struct PullReport {
     pub needs_upgrade: bool,
     pub soft_errors: Vec<String>,
+    /// 这一轮把选中的增量段**全部**读完之后，对端目录里还有更新的段：下一轮要紧接着来。
+    /// 只在完整读完一片时为真——中途断了（对方正在写 / 坏段）不算，否则会对着同一个坏文件空转。
+    pub follow_up: bool,
 }
 
 /// 给人看的错误文案（不带 `Config error:` 之类的英文前缀）。
@@ -205,6 +214,45 @@ fn remote_stream_of(name: StreamName) -> format::RemoteStream {
     }
 }
 
+/// 这一轮要读的段：按序号升序、最多 `max_segments` 段，密文合计不超过
+/// [`MAX_SEGMENT_BYTES_PER_PEER_ROUND`]。第一段无条件算进来（否则一个超大文件会让游标永远
+/// 卡在它前面），之后遇到装不下的就停，它和后面的都留给下一轮。纯函数，单测直接钉。
+pub(super) fn select_round(
+    pending: &[u64],
+    sealed_len: impl Fn(u64) -> u64,
+    max_segments: usize,
+) -> Vec<u64> {
+    let mut budget = 0u64;
+    pending
+        .iter()
+        .copied()
+        .take(max_segments)
+        .take_while(|seq| {
+            let size = sealed_len(*seq);
+            let fits = budget == 0 || budget + size <= MAX_SEGMENT_BYTES_PER_PEER_ROUND;
+            if fits {
+                budget += size;
+            }
+            fits
+        })
+        .collect()
+}
+
+/// 拉增量段的进度：「正在补齐 …」，以及已接收 / 全部待接收的密文字节。
+fn segment_progress(
+    name: StreamName,
+    done: usize,
+    total: usize,
+    bytes: (u64, u64),
+) -> StreamProgress {
+    let label = match name {
+        StreamName::Conv => "正在补齐对话与记忆",
+        StreamName::Sec => "正在补齐机密",
+        StreamName::Config => "正在补齐配置",
+    };
+    StreamProgress::parts(done, total, label, Some(bytes))
+}
+
 pub struct SyncEngine {
     deps: Arc<SyncDeps>,
     view: Arc<SharedView>,
@@ -227,6 +275,8 @@ pub struct SyncEngine {
     drivers: BTreeMap<StreamName, Box<dyn StreamDriver>>,
     /// 本轮捕获出来、还没上传的明文段（conv / sec 用；配置流走账本里的 outbox）。
     pending_segments: BTreeMap<StreamName, Vec<Vec<u8>>>,
+    /// 刚跑完的这一轮拉满了、对端还有剩余（见 [`SyncEngine::take_follow_up`]）。
+    follow_up: bool,
 }
 
 impl SyncEngine {
@@ -270,6 +320,7 @@ impl SyncEngine {
             stream_progress: BTreeMap::new(),
             drivers: BTreeMap::new(),
             pending_segments: BTreeMap::new(),
+            follow_up: false,
         };
         engine.refresh_view();
         engine
@@ -277,6 +328,12 @@ impl SyncEngine {
 
     pub fn enabled(&self) -> bool {
         self.ledger.enabled()
+    }
+
+    /// 上一轮是否「把这一片增量段读满了、对端还有剩余」。取走即清零：actor 据此决定下一轮
+    /// 要不要紧接着排，不等周期计时。只有成功的一轮才该问它（失败走退避重试）。
+    pub fn take_follow_up(&mut self) -> bool {
+        std::mem::take(&mut self.follow_up)
     }
 
     fn now_ms(&self) -> u64 {
@@ -532,6 +589,7 @@ impl SyncEngine {
         // 每一轮重新算每条流的错误：上一轮的错误不该跟着下一轮。
         self.stream_errors.clear();
         self.pending_segments.clear();
+        self.follow_up = false;
         self.build_drivers();
 
         let enabled: Vec<StreamName> = StreamName::ALL
@@ -599,6 +657,7 @@ impl SyncEngine {
             match self.pull_stream(*name, &backend, &dk).await {
                 Ok(report) => {
                     needs_upgrade |= report.needs_upgrade;
+                    self.follow_up |= report.follow_up;
                     if !report.soft_errors.is_empty() {
                         // 软错误（某个对端文件坏了 / 读不懂）只影响那台设备，不拖累别的流；
                         // 但要记进这条流的 lastError，界面上才看得见。
@@ -915,9 +974,11 @@ impl SyncEngine {
         if name == StreamName::Config {
             let mut driver = self.config_driver(Some(dk.clone()));
             let report = driver.pull(backend).await?;
+            // 配置流的段不多，一轮全读完，没有「读满还剩」这回事。
             return Ok(PullReport {
                 needs_upgrade: report.needs_upgrade,
                 soft_errors: report.soft_errors,
+                follow_up: false,
             });
         }
         self.pull_generic_stream(name, backend, dk).await
@@ -1048,47 +1109,32 @@ impl SyncEngine {
                 .filter(|seq| *seq > cursor.seg)
                 .collect::<Vec<_>>();
             let total = pending.len();
+            // 列目录时已经拿到每个段的密文大小：查表，别再对每一段把整个目录线性扫一遍
+            // （对端攒了几千段时那是「几千 × 几千」次字符串比较）。
+            let sealed_len: BTreeMap<u64, u64> = files
+                .iter()
+                .filter(|f| !f.is_dir)
+                .filter_map(
+                    |f| match parse_device_rel_path(&format!("{dir}/{}", f.name)) {
+                        Some(p) if p.kind == RemoteFileKind::Segment => Some((p.seq, f.size)),
+                        _ => None,
+                    },
+                )
+                .collect();
+            // 读多少路由存储适配器说了算；一片 = 每路 SEGMENTS_PER_READ_SLOT 段。
+            let parallel = backend.parallel_reads().max(1);
+            let selected = select_round(
+                &pending,
+                |seq| sealed_len.get(&seq).copied().unwrap_or(0),
+                parallel * SEGMENTS_PER_READ_SLOT,
+            );
+            let selected_len = selected.len();
             let total_bytes = pending
                 .iter()
-                .filter_map(|seq| files.iter().find(|f| f.name == format!("seg-{seq:012}.msync")))
-                .map(|f| f.size)
+                .map(|seq| sealed_len.get(seq).copied().unwrap_or(0))
                 .sum::<u64>();
-            let mut budget_bytes = 0u64;
-            let selected = pending
-                .iter()
-                .copied()
-                .take(MAX_SEGMENTS_PER_PEER_ROUND)
-                .take_while(|seq| {
-                    let size = files
-                        .iter()
-                        .find(|f| {
-                            !f.is_dir
-                                && f.name == format!("seg-{seq:012}.msync")
-                        })
-                        .map(|f| f.size)
-                        .unwrap_or(0);
-                    let fits = budget_bytes == 0
-                        || budget_bytes + size <= MAX_SEGMENT_BYTES_PER_PEER_ROUND;
-                    if fits {
-                        budget_bytes += size;
-                    }
-                    fits
-                })
-                .collect::<Vec<_>>();
-            if !selected.is_empty() {
-                self.report_progress(
-                    name,
-                    StreamProgress::parts(
-                        0,
-                        total,
-                        match name {
-                            StreamName::Conv => "正在补齐对话与记忆",
-                            StreamName::Sec => "正在补齐机密",
-                            StreamName::Config => "正在补齐配置",
-                        },
-                        Some((0, total_bytes)),
-                    ),
-                );
+            if selected_len > 0 {
+                self.report_progress(name, segment_progress(name, 0, total, (0, total_bytes)));
             }
             let downloads = futures::stream::iter(selected.into_iter().map(|seq| {
                 let backend = backend.clone();
@@ -1110,10 +1156,14 @@ impl SyncEngine {
                     Ok(Some((seq, bytes.len() as u64, plain)))
                 }
             }))
-            .buffered(SEGMENT_PREFETCH);
+            .buffered(parallel);
             futures::pin_mut!(downloads);
             let mut processed = 0usize;
             let mut received_bytes = 0u64;
+            // 进度不必每段都发：并发一上来，一段一个事件只是让界面排着队重绘。至多发约
+            // `PROGRESS_REPORTS_PER_PEER` 次，最后一段必发。
+            let stride = (selected_len / PROGRESS_REPORTS_PER_PEER).max(1);
+            let mut last_reported = 0usize;
             while let Some(item) = downloads.try_next().await? {
                 let Some((seq, bytes, plain)) = item else {
                     break; // 列出来又读不到（对方正在写）：下一轮重新列
@@ -1146,19 +1196,24 @@ impl SyncEngine {
                 processed += 1;
                 received_bytes += bytes;
                 self.set_stream_cursor(name, &device, cursor.clone());
+                if processed % stride == 0 || processed == selected_len {
+                    self.report_progress(
+                        name,
+                        segment_progress(name, processed, total, (received_bytes, total_bytes)),
+                    );
+                    last_reported = processed;
+                }
+            }
+            // 中途断了（对方正在写 / 坏段）：把最后的真实进度补上，别让界面停在旧数字。
+            if last_reported != processed {
                 self.report_progress(
                     name,
-                    StreamProgress::parts(
-                        processed,
-                        total,
-                        match name {
-                            StreamName::Conv => "正在补齐对话与记忆",
-                            StreamName::Sec => "正在补齐机密",
-                            StreamName::Config => "正在补齐配置",
-                        },
-                        Some((received_bytes, total_bytes)),
-                    ),
+                    segment_progress(name, processed, total, (received_bytes, total_bytes)),
                 );
+            }
+            // 这一片全部读完、对方目录里还有更新的段：告诉 actor 下一轮紧接着来，不等周期计时。
+            if processed > 0 && processed == selected_len && selected_len < total {
+                report.follow_up = true;
             }
             if files.iter().all(|f| f.is_dir || parse_device_rel_path(&format!("{dir}/{}", f.name)).is_none()) {
                 // 对端尚无内容也算追平：等它第一段出现时走增量，不必等待快照。

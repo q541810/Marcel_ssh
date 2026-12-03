@@ -60,6 +60,13 @@ pub const IDLE_DISCONNECT: Duration = Duration::from_secs(120);
 /// 建立 SSH 连接（含握手、认证）的总时限。`connect_headless` 本身没有连接超时，不套这一层，
 /// 连一台关机的服务器要等操作系统的 TCP 超时（Linux 上两分钟），同步引擎就卡在这一轮里。
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
+/// 引擎拉增量段时同时读几个文件。
+///
+/// 同步的增量段很小（几 KB 一个），一个文件要「打开、读、读到结束」三个往返，耗时完全由
+/// 文件数 × 延迟决定。一条 SFTP 连接里可以同时挂很多请求，服务器逐个处理、客户端不用干等
+/// 上一个的往返，所以开得比 HTTP 的默认值大得多。主流 sftp-server 对单个会话同时打开的
+/// 句柄数都远高于这个值，不会撞上限。
+const PARALLEL_READS: usize = 16;
 
 // ── 连接来源 ─────────────────────────────────────────────────────────────
 
@@ -709,6 +716,10 @@ impl SftpStorage {
 
 #[async_trait]
 impl SyncStorage for SftpStorage {
+    fn parallel_reads(&self) -> usize {
+        PARALLEL_READS
+    }
+
     async fn list(&self, dir: &str) -> Result<Vec<RemoteEntry>, StorageError> {
         let rel = rel_segments(dir)?.join("/");
         let inner = self.inner.clone();
