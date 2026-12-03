@@ -161,6 +161,8 @@ struct FsState {
     fail_rename_number: Option<usize>,
     /// 打开 / 列出不存在的路径时回笼统的 `Failure` 而不是 `NoSuchFile`（个别服务器的做法）。
     missing_as_failure: bool,
+    /// 一共收到过几次读请求（含「读到末尾」那次）。测试清零后数。
+    read_calls: usize,
 }
 
 type SharedFs = Arc<PlMutex<FsState>>;
@@ -176,6 +178,7 @@ fn new_fs() -> SharedFs {
         rename_calls: 0,
         fail_rename_number: None,
         missing_as_failure: false,
+        read_calls: 0,
     }))
 }
 
@@ -370,6 +373,7 @@ impl russh_sftp::server::Handler for MemFs {
         offset: u64,
         len: u32,
     ) -> Result<Data, Self::Error> {
+        self.fs.lock().read_calls += 1;
         let Some(OpenHandle::File { path }) = self.handles.get(&handle) else {
             return Err(StatusCode::Failure);
         };
@@ -869,6 +873,44 @@ async fn a_file_where_a_directory_is_needed_gets_a_clear_error() {
         err.to_string().contains("不是文件夹") || err.to_string().contains("失败"),
         "{err}"
     );
+}
+
+/// 取文件必须「一次读完」。读库的「读到末尾」只按缓冲还剩多少发请求，空缓冲从 32 字节起翻倍：
+/// 一个几 KB 的文件要读好多次，每个文件十来个往返，追平的耗时大半耗在这上面。读缓冲一开始就
+/// 留出 [`READ_CHUNK`] 之后，不超过它的文件 = 读一次数据 + 读一次确认到末尾。
+#[tokio::test]
+async fn get_reads_a_small_file_in_two_requests() {
+    let r = rig("marcel-sync");
+    // 2268 字节：真实同步目录里增量段的中位大小。
+    let median = vec![7u8; 2268];
+    let exactly_full = vec![7u8; READ_CHUNK];
+    let a_bit_over = vec![7u8; READ_CHUNK + 1000];
+    for (name, body) in [
+        ("a.msync", &median),
+        ("b.msync", &exactly_full),
+        ("c.msync", &a_bit_over),
+    ] {
+        r.storage
+            .put(&format!("devices/d1/{name}"), body)
+            .await
+            .unwrap();
+    }
+    // 不超过缓冲大小：数据一次读完，再一次确认到末尾。刚超出一丁点也只多读一两次。
+    for (name, body, at_most) in [
+        ("a.msync", &median, 2),
+        ("b.msync", &exactly_full, 2),
+        ("c.msync", &a_bit_over, 4),
+    ] {
+        r.fs.lock().read_calls = 0;
+        let got = r.storage.get(&format!("devices/d1/{name}")).await.unwrap();
+        assert_eq!(got.as_deref(), Some(body.as_slice()), "{name} 内容不对");
+        let reads = r.fs.lock().read_calls;
+        assert!(
+            reads <= at_most,
+            "{name}（{} 字节）用了 {reads} 次读请求，应当不超过 {at_most} 次",
+            body.len()
+        );
+    }
 }
 
 /// 增量段一个几 KB、一个要三个往返，耗时全在文件数 × 延迟上：一条连接里同时挂 16 个读。

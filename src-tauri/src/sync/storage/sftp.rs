@@ -62,11 +62,18 @@ pub const IDLE_DISCONNECT: Duration = Duration::from_secs(120);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 /// 引擎拉增量段时同时读几个文件。
 ///
-/// 同步的增量段很小（几 KB 一个），一个文件要「打开、读、读到结束」三个往返，耗时完全由
-/// 文件数 × 延迟决定。一条 SFTP 连接里可以同时挂很多请求，服务器逐个处理、客户端不用干等
-/// 上一个的往返，所以开得比 HTTP 的默认值大得多。主流 sftp-server 对单个会话同时打开的
-/// 句柄数都远高于这个值，不会撞上限。
+/// 同步的增量段很小（几 KB 一个），一个文件要「打开、读、读到结束」三个往返（读缓冲预先分配，
+/// 见 [`READ_CHUNK`]），耗时完全由文件数 × 延迟决定。一条 SFTP 连接里可以同时挂很多请求，
+/// 服务器逐个处理、客户端不用干等上一个的往返，所以开得比 HTTP 的默认值大得多。主流
+/// sftp-server 对单个会话同时打开的句柄数都远高于这个值，不会撞上限。
 const PARALLEL_READS: usize = 16;
+/// 取文件时读缓冲一开始就留出的大小。
+///
+/// `read_to_end` 每次只按「缓冲还剩多少」发一个读请求，而空缓冲是从 32 字节起、读满再翻倍：
+/// 一个 2268 字节的文件（真实同步目录里增量段的中位大小）要读 9 次才读到末尾，加上打开是十个
+/// 往返，追平的耗时大半耗在这上面。一开始就留出 32 KB，不超过它的文件（那个目录里九成以上的
+/// 增量段）就是「读一次数据 + 读一次确认到末尾」。实际请求长度仍受读库的单次上限约束。
+const READ_CHUNK: usize = 32 * 1024;
 
 // ── 连接来源 ─────────────────────────────────────────────────────────────
 
@@ -786,7 +793,7 @@ impl SyncStorage for SftpStorage {
                         Err(e) if confirmed_missing(&sftp, &abs, &e).await => return Ok(None),
                         Err(e) => return Err(sftp_fail(e, "读取文件")),
                     };
-                    let mut buf = Vec::new();
+                    let mut buf = Vec::with_capacity(READ_CHUNK);
                     file.read_to_end(&mut buf)
                         .await
                         .map_err(|e| io_fail(e, "读取文件"))?;
