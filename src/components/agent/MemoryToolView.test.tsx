@@ -15,20 +15,28 @@ import MemoryToolView from './MemoryToolView';
 vi.mock('@/components/terminal/TerminalInstanceManager', () => ({ terminalInstanceManager: { get: () => undefined } }));
 
 const item = {
-  id: 'm1', title: '重启前先停 nginx', content: '部署脚本会自己拉起，手动重启会冲突', version: 1,
-} as never;
+  id: 'm1', title: '重启前先停 nginx', content: '部署脚本会自己拉起，手动重启会冲突', version: 1, inject: 'full',
+};
 
-const message = {
-  id: 'msg1',
-  role: 'tool',
-  content: '',
-  toolResult: {
-    toolName: 'memory',
-    success: true,
-    result: 'ok',
-    metadata: { memory: { op: 'add', opId: 7, batchId: 'b1', memoryId: 'm1', scopeLabel: '机器「web-01」', before: null, after: item } },
-  },
-} as unknown as AgentMessage;
+const messageOf = (after: object, before: object | null = null): AgentMessage =>
+  ({
+    id: 'msg1',
+    role: 'tool',
+    content: '',
+    toolResult: {
+      toolName: 'memory',
+      success: true,
+      result: 'ok',
+      metadata: {
+        memory: {
+          op: before ? 'update' : 'add', opId: 7, batchId: 'b1', memoryId: 'm1',
+          scopeLabel: '机器「web-01」', before, after,
+        },
+      },
+    },
+  }) as unknown as AgentMessage;
+
+const message = messageOf(item);
 
 describe('MemoryToolView', () => {
   it('用工具卡的骨架显示：已记住 + 标题 + 作用域；收起时不带正文和撤销/编辑', () => {
@@ -39,6 +47,16 @@ describe('MemoryToolView', () => {
     expect(html).toContain('aria-expanded="false"');
     expect(html).not.toContain('部署脚本会自己拉起');
     expect(html).not.toContain('撤销');
+  });
+
+  it('Agent 把这条记成「仅标题」时在卡片上标出来：用户要一眼知道细节没进提示词', () => {
+    const html = renderToStaticMarkup(<MemoryToolView message={messageOf({ ...item, inject: 'title' })} />);
+    expect(html).toContain('仅标题');
+    // 全文带入的不标；功能上线前的旧卡片（没有 inject 字段）按全文处理，也不标。
+    expect(renderToStaticMarkup(<MemoryToolView message={message} />)).not.toContain('仅标题');
+    expect(
+      renderToStaticMarkup(<MemoryToolView message={messageOf({ ...item, inject: 'full' })} />),
+    ).not.toContain('仅标题');
   });
 
   it('在展开的分组里与通用工具卡一样缩进', () => {

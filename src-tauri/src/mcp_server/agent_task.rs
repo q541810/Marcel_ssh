@@ -937,7 +937,9 @@ mod tests {
         crate::data::json_store::write_fixture(&dir, &settings).unwrap();
         let memory = SharedMemory::open(&dir);
         if add_lesson {
-            use crate::memory::model::{BatchContext, Kind, NewMemory, Scope, Source, WriteOp};
+            use crate::memory::model::{
+                BatchContext, Inject, Kind, NewMemory, Scope, Source, WriteOp,
+            };
             memory
                 .seed_for_test(
                     BatchContext::new(Source::Agent, None),
@@ -949,6 +951,7 @@ mod tests {
                             title: "上次验证过的路径".into(),
                             content: "真实配置在 /opt/marcel/nginx.conf".into(),
                             pinned: false,
+                            inject: Inject::Full,
                             source_conversation_id: None,
                             source_message_id: None,
                         },

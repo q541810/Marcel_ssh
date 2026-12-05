@@ -12,11 +12,12 @@
 - 每条记到它真正所属的作用域：用户本人的偏好 → user；一批机器共有的 → group（只有下面给出了分组时才能用）；某台机器的事实 → host，并在 host 字段里写机器名（必须原样取自「涉及的机器」列表）。
 - 对话里出现过的密码、私钥、API Key、token 等机密的值，一个字符都不能出现在输出里。
 - 变更记录（kind=change）在内容开头写日期（YYYY-MM-DD）。
+- 每条新记忆按准则里的规则选 inject（full / title）；update 时给了 inject 才改它的档位，不给就不动。偏好（preference）和置顶的记忆只能 full。
 
 只输出一个 JSON 对象，不要任何解释，也不要代码块标记：
 {"ops":[
-  {"op":"add","scope":"user|group|host","host":"机器名（scope=host 时必填）","kind":"preference|fact|lesson|change","title":"短标题","content":"结论"},
-  {"op":"update","id":"已有记忆的 id","title":"新标题（可省）","content":"新内容（可省）","kind":"新种类（可省）"},
+  {"op":"add","scope":"user|group|host","host":"机器名（scope=host 时必填）","kind":"preference|fact|lesson|change","title":"短标题","content":"结论","inject":"full|title（不给 = full）"},
+  {"op":"update","id":"已有记忆的 id","title":"新标题（可省）","content":"新内容（可省）","kind":"新种类（可省）","inject":"full|title（可省）"},
   {"op":"delete","id":"已有记忆的 id","reason":"为什么删"}
 ]}
 没有要改的就输出 {"ops":[]}。

@@ -16,31 +16,36 @@
 //!
 //! agent 自己写的、后台复盘写的都不触发重渲染（缓存还热的时候）：前者本来就在它的
 //! 上下文里，后者留给缓存冷下来之后的下一轮。
+//!
+//! # 带多少只看档位，没有字数预算
+//!
+//! 每条记忆进提示词时带多少（全文 / 仅标题）**只**由它自己的档位决定
+//! （[`MemoryItem::carried`]，写它的人选的）。这里刻意**没有**「总量超过多少字就降级」的
+//! 预算：预算会和选档互相推翻——模型选了全文、预算不够照样被降成标题；选了仅标题
+//! 省下的名额又被别的条目吃掉，两边都不算数，最后哪边都不可信。要控制这一段的体积，
+//! 去改条目的档位（仅标题的不占正文）或删掉它，这一段如实照办。
 
 use std::collections::HashMap;
 
 use chrono::{DateTime, Utc};
-use serde::Serialize;
 use serde_json::json;
 
 use crate::agent::templates::TemplateManager;
 use crate::AppState;
 
-use super::model::{Kind, MemoryItem, Scope};
+use super::model::{Inject, Kind, MemoryItem, Scope};
 use super::scope::ScopeContext;
 use super::store::{now_rfc3339, Snapshot};
 
-/// 完整展示的条目总字数预算。超出的只列标题 + id，细节让模型用 `memory_recall` 查。
-pub const FULL_ENTRY_BUDGET_CHARS: usize = 8000;
-/// 只列标题的条目上限；再多的只报个数。
-const INDEX_LINES_MAX: usize = 100;
-/// 「只列标题」区块的小标题：渲染与事后判断某条是完整带入还是只带了标题共用这一处。
-const INDEX_HEADER: &str = "### 其余记忆（只列标题，细节用 memory_recall 搜）";
+/// 「只带标题」区块的小标题：渲染与事后判断某条是全文带入还是只带了标题共用这一处。
+const INDEX_HEADER: &str =
+    "### 只带标题的记忆（正文不在提示词里：用之前先按 id 取全文，别凭标题猜）";
 /// 快照多久没被用过就算缓存冷了。各家提示词缓存的存活时间从几分钟到 1 小时不等，
 /// 取最长的：超过它，任何一家的缓存都已经失效，重渲染不会多花一分钱。
 pub const CACHE_WARM: chrono::Duration = chrono::Duration::hours(1);
-/// 排版或模板变了就改这里：旧快照的指纹随之失效、自动重渲染。
-const FORMAT_VERSION: &str = "mem-v2";
+/// 排版、分档规则或模板变了就改这里：旧快照的指纹随之失效、自动重渲染。
+/// （v3：去掉字数预算，改按条目档位分全文区 / 标题区。）
+const FORMAT_VERSION: &str = "mem-v3";
 
 /// 渲染结果：整段文本 + 这段里出现过的条目 id（Agent 面板「本会话带了哪些记忆」用）。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -103,6 +108,16 @@ fn full_line(m: &MemoryItem, now: DateTime<Utc>) -> String {
     )
 }
 
+/// 只带标题的那一行：标题 + 作用域 + 种类 + 时间，足够判断「要不要为它取一次全文」。
+fn title_line(m: &MemoryItem, now: DateTime<Utc>) -> String {
+    let mut tags = vec![scope_short(m.scope), m.kind.label()];
+    let when = relative_time(&m.updated_at, now);
+    if !when.is_empty() {
+        tags.push(when.as_str());
+    }
+    format!("- [{}] {}（{}）", m.id, m.title, tags.join(" · "))
+}
+
 fn scope_header(scope: Scope, ctx: &ScopeContext) -> String {
     match scope {
         Scope::User => "### 全局（关于用户本人，每台机器都适用）".to_string(),
@@ -114,7 +129,23 @@ fn scope_header(scope: Scope, ctx: &ScopeContext) -> String {
     }
 }
 
+/// 按什么顺序排：置顶 → 作用域（全局 → 分组 → 机器）→ 种类 → 新→旧。
+/// 全文区和标题区共用，管理页弹层里的次序也和这里一致。
+pub fn sort_for_injection(items: &mut [&MemoryItem]) {
+    items.sort_by(|a, b| {
+        b.pinned
+            .cmp(&a.pinned)
+            .then_with(|| scope_rank(a.scope).cmp(&scope_rank(b.scope)))
+            .then_with(|| kind_rank(a.kind).cmp(&kind_rank(b.kind)))
+            .then_with(|| b.updated_at.cmp(&a.updated_at))
+    });
+}
+
 /// 只渲染条目区块（纯函数，可单测）。返回区块文本与出现过的 id。
+///
+/// 全文区按作用域分组、正文原样带入；标题区一行一条，正文一个字都不进提示词。谁进哪个区
+/// 只看 [`MemoryItem::carried`]。两个区都没有上限：标题是模型知道「有这么一条」的唯一途径，
+/// 藏起第 N 条之后的标题等于让它永远想不起来去取。
 pub fn render_block(
     ctx: &ScopeContext,
     items: &[MemoryItem],
@@ -123,76 +154,45 @@ pub fn render_block(
     if items.is_empty() {
         return (String::new(), Vec::new());
     }
-    // 全局优先级：置顶 → 作用域（全局 → 分组 → 机器）→ 种类 → 新→旧。
     let mut ordered: Vec<&MemoryItem> = items.iter().collect();
-    ordered.sort_by(|a, b| {
-        b.pinned
-            .cmp(&a.pinned)
-            .then_with(|| scope_rank(a.scope).cmp(&scope_rank(b.scope)))
-            .then_with(|| kind_rank(a.kind).cmp(&kind_rank(b.kind)))
-            .then_with(|| b.updated_at.cmp(&a.updated_at))
-    });
-    let mut budget = FULL_ENTRY_BUDGET_CHARS;
-    let mut full: Vec<(&MemoryItem, String)> = Vec::new();
-    let mut index: Vec<&MemoryItem> = Vec::new();
-    for m in ordered {
-        let line = full_line(m, now);
-        let n = line.chars().count();
-        if n <= budget {
-            budget -= n;
-            full.push((m, line));
-        } else {
-            // 这条放不下只降它自己；后面更短的仍按剩余预算继续装，
-            // 免得一条长条目连累它身后所有记忆都只剩标题。
-            index.push(m);
-        }
-    }
+    sort_for_injection(&mut ordered);
 
     let mut ids = Vec::new();
     let mut out: Vec<String> = Vec::new();
     for scope in [Scope::User, Scope::Group, Scope::Host] {
-        let lines: Vec<&String> = full
+        let lines: Vec<String> = ordered
             .iter()
-            .filter(|(m, _)| m.scope == scope)
-            .map(|(m, line)| {
+            .filter(|m| m.scope == scope && m.carried() == Inject::Full)
+            .map(|m| {
                 ids.push(m.id.clone());
-                line
+                full_line(m, now)
             })
             .collect();
         if lines.is_empty() {
             continue;
         }
         out.push(scope_header(scope, ctx));
-        out.extend(lines.into_iter().cloned());
+        out.extend(lines);
         out.push(String::new());
     }
+    let index: Vec<&MemoryItem> = ordered
+        .iter()
+        .copied()
+        .filter(|m| m.carried() == Inject::Title)
+        .collect();
     if !index.is_empty() {
         out.push(INDEX_HEADER.into());
-        for m in index.iter().take(INDEX_LINES_MAX) {
+        for m in &index {
             ids.push(m.id.clone());
-            out.push(format!(
-                "- [{}] {}（{}）",
-                m.id,
-                m.title,
-                scope_short(m.scope)
-            ));
-        }
-        if index.len() > INDEX_LINES_MAX {
-            out.push(format!("……另有 {} 条", index.len() - INDEX_LINES_MAX));
+            out.push(title_line(m, now));
         }
     }
     (out.join("\n").trim_end().to_string(), ids)
 }
 
-/// 一条记忆这一轮实际让模型看到多少。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "lowercase")]
-pub enum Carried {
-    /// 正文都在提示词里。
-    Full,
-    /// 只有标题，要细节得靠 `memory_recall`。
-    Title,
-}
+/// 一条记忆这一轮实际让模型看到多少。与条目上选的档位（[`Inject`]）是同一个形状：
+/// 冻结快照里的档位可能已经落后于条目现在的设置，所以弹层说的是「这一轮实际看到的」。
+pub type Carried = Inject;
 
 /// 从渲染好的记忆段落里反推每条的带入程度（不在其中的 id 不进表 = 没带）。
 /// 快照只存了文本和 id，这样不必改快照格式，也保证「弹层说的」就是「模型收到的」。
@@ -234,6 +234,8 @@ pub fn render_section(
             "memory_block": block,
             "readonly": readonly,
             "has_history_tool": true,
+            // 只在真有「只带标题」的条目时才解释怎么取全文（没有时这句话是噪音）。
+            "has_title_only": items.iter().any(|m| m.carried() == Inject::Title),
         }),
     );
     Rendered {
@@ -362,6 +364,7 @@ mod tests {
             title: title.into(),
             content: content.into(),
             pinned: false,
+            inject: Inject::Full,
             source: super::super::model::Source::Agent,
             source_conversation_id: None,
             source_message_id: None,
@@ -370,6 +373,12 @@ mod tests {
             version: 1,
             is_new: false,
         }
+    }
+
+    /// 把一条测试记忆标成「仅标题」。
+    fn title_only(mut m: MemoryItem) -> MemoryItem {
+        m.inject = Inject::Title;
+        m
     }
 
     fn ctx() -> ScopeContext {
@@ -436,100 +445,166 @@ mod tests {
     }
 
     #[test]
-    fn over_budget_items_become_title_only() {
-        let long = "x".repeat(500);
-        let items: Vec<MemoryItem> = (0..30)
-            .map(|i| {
-                item(
-                    &format!("m{i}"),
-                    Scope::Host,
-                    Kind::Fact,
-                    &format!("t{i}"),
-                    &long,
-                    "2026-10-19T00:00:00Z",
-                )
-            })
-            .collect();
-        let (block, ids) = render_block(&ctx(), &items, now());
-        assert!(block.contains("### 其余记忆"));
-        assert_eq!(ids.len(), 30, "放不下的也以标题出现");
-        let full_count = block.matches(&long).count();
-        assert!((1..30).contains(&full_count));
-    }
-
-    #[test]
-    fn oversized_item_does_not_demote_shorter_ones_behind_it() {
-        // 排在前面的一条大到装不下，它后面的短条目仍应带全文。
-        let big = "b".repeat(FULL_ENTRY_BUDGET_CHARS + 1);
+    fn title_only_entries_render_as_one_line_each_and_never_leak_content() {
         let items = vec![
             item(
-                "big",
-                Scope::User,
-                Kind::Preference,
-                "大条目",
-                &big,
-                "2026-10-19T00:00:00Z",
-            ),
-            item(
-                "small",
+                "full",
                 Scope::Host,
                 Kind::Fact,
-                "短条目",
-                "在 /opt/app",
+                "常用路径",
+                "正文甲",
                 "2026-10-19T00:00:00Z",
             ),
+            title_only(item(
+                "t1",
+                Scope::Host,
+                Kind::Change,
+                "2026-10-19 上线 IP 池",
+                "备份目录 /data/backup/wbm-jinye，回滚 = compose 改回旧 tag",
+                "2026-10-19T00:00:00Z",
+            )),
+            title_only(item(
+                "t2",
+                Scope::User,
+                Kind::Lesson,
+                "跨设备同步的坑",
+                "正文丙",
+                "2026-10-19T00:00:00Z",
+            )),
         ];
         let (block, ids) = render_block(&ctx(), &items, now());
-        assert_eq!(ids.len(), 2);
-        assert!(
-            block.contains("- [small] 短条目：在 /opt/app"),
-            "短条目带全文"
-        );
-        assert!(!block.contains(&big), "大条目只剩标题");
-        assert!(block.contains("- [big] 大条目（全局）"));
+        // 全文区照常带正文。
+        assert!(block.contains("- [full] 常用路径：正文甲"));
+        // 标题区：一行一条，带作用域 / 种类 / 时间（足够判断要不要取全文），正文一个字都不进。
+        assert!(block.contains("- [t1] 2026-10-19 上线 IP 池（这台机器 · 变更 · 昨天）"));
+        assert!(block.contains("- [t2] 跨设备同步的坑（全局 · 经验 · 昨天）"));
+        assert!(!block.contains("备份目录"), "仅标题的正文不能进提示词");
+        assert!(!block.contains("正文丙"));
+        // 标题区在全文区之后；排序同一条规则（作用域 → 种类 → 新→旧）。
+        let idx = block.find(INDEX_HEADER).unwrap();
+        assert!(idx > block.find("常用路径").unwrap());
+        assert!(block.find("- [t2]").unwrap() < block.find("- [t1]").unwrap());
+        assert_eq!(ids, ["full", "t2", "t1"]);
     }
 
     #[test]
-    fn title_only_section_caps_at_index_lines_max() {
-        let big = "x".repeat(FULL_ENTRY_BUDGET_CHARS + 1);
-        let items: Vec<MemoryItem> = (0..INDEX_LINES_MAX + 5)
+    fn pinned_and_preference_are_full_no_matter_what_is_stored() {
+        // 行同步直接写列、不经过写入归整，库里理论上可能出现「置顶 + 仅标题」：渲染仍以生效档位为准。
+        let mut pinned = title_only(item(
+            "p",
+            Scope::Host,
+            Kind::Fact,
+            "置顶的",
+            "置顶正文",
+            "2026-10-19T00:00:00Z",
+        ));
+        pinned.pinned = true;
+        let pref = title_only(item(
+            "r",
+            Scope::User,
+            Kind::Preference,
+            "规矩",
+            "规矩正文",
+            "2026-10-19T00:00:00Z",
+        ));
+        let (block, ids) = render_block(&ctx(), &[pref, pinned], now());
+        assert!(block.contains("置顶正文"));
+        assert!(block.contains("规矩正文"));
+        assert!(!block.contains(INDEX_HEADER));
+        assert!(carried_tiers(&block, &ids)
+            .values()
+            .all(|t| *t == Carried::Full));
+    }
+
+    #[test]
+    fn there_is_no_budget_and_no_cap() {
+        // 以前：全文总量超 8000 字就降级、标题区超 100 条就只报个数。现在档位说了算，
+        // 全文的再多也整条带入、仅标题的再多也一行不少——否则模型根本不知道有那条可取。
+        let fulls: Vec<MemoryItem> = (0..200)
             .map(|i| {
                 item(
-                    &format!("m{i}"),
+                    &format!("f{i}"),
                     Scope::Host,
                     Kind::Fact,
-                    &format!("t{i}"),
-                    &big,
+                    "标题",
+                    &format!("正文{i}号"),
                     "2026-10-19T00:00:00Z",
                 )
             })
             .collect();
-        let (block, ids) = render_block(&ctx(), &items, now());
-        assert_eq!(ids.len(), INDEX_LINES_MAX);
-        assert!(block.contains("……另有 5 条"));
+        let (block, ids) = render_block(&ctx(), &fulls, now());
+        assert_eq!(ids.len(), 200);
+        for i in 0..200 {
+            assert!(
+                block.contains(&format!("正文{i}号")),
+                "第 {i} 条全文必须整条在"
+            );
+        }
+        assert!(!block.contains(INDEX_HEADER), "没人标仅标题就没有标题区");
+
+        let titles: Vec<MemoryItem> = (0..150)
+            .map(|i| {
+                title_only(item(
+                    &format!("t{i}"),
+                    Scope::Host,
+                    Kind::Fact,
+                    &format!("标题{i}"),
+                    "x",
+                    "2026-10-19T00:00:00Z",
+                ))
+            })
+            .collect();
+        let (block, ids) = render_block(&ctx(), &titles, now());
+        assert_eq!(ids.len(), 150, "标题区没有条数上限");
+        assert!(block.contains("- [t149] 标题149"));
+        assert!(!block.contains("另有"), "不静默藏起任何一条");
     }
 
     #[test]
     fn carried_tiers_tell_full_from_title_only() {
-        let long = "x".repeat(500);
-        let items: Vec<MemoryItem> = (0..30)
-            .map(|i| {
-                item(
-                    &format!("m{i}"),
-                    Scope::Host,
-                    Kind::Fact,
-                    &format!("t{i}"),
-                    &long,
-                    "2026-10-19T00:00:00Z",
-                )
-            })
-            .collect();
+        let items = vec![
+            item(
+                "f1",
+                Scope::Host,
+                Kind::Fact,
+                "全文一",
+                "正文",
+                "2026-10-19T00:00:00Z",
+            ),
+            item(
+                "f2",
+                Scope::User,
+                Kind::Preference,
+                "全文二",
+                "正文",
+                "2026-10-19T00:00:00Z",
+            ),
+            title_only(item(
+                "t1",
+                Scope::Host,
+                Kind::Fact,
+                "标题一",
+                "正文",
+                "2026-10-19T00:00:00Z",
+            )),
+            title_only(item(
+                "t2",
+                Scope::Group,
+                Kind::Lesson,
+                "标题二",
+                "正文",
+                "2026-10-19T00:00:00Z",
+            )),
+        ];
         let (block, ids) = render_block(&ctx(), &items, now());
         let tiers = carried_tiers(&block, &ids);
-        assert_eq!(tiers.len(), 30);
-        let full = tiers.values().filter(|t| **t == Carried::Full).count();
-        assert_eq!(full, block.matches(&long).count());
-        assert!(tiers.values().any(|t| *t == Carried::Title));
+        assert_eq!(tiers["f1"], Carried::Full);
+        assert_eq!(tiers["f2"], Carried::Full);
+        assert_eq!(tiers["t1"], Carried::Title);
+        assert_eq!(tiers["t2"], Carried::Title);
+        // 序列化形状没变（前端弹层按 'full' / 'title' 认）。
+        assert_eq!(serde_json::to_string(&Carried::Title).unwrap(), "\"title\"");
+        assert_eq!(serde_json::to_string(&Carried::Full).unwrap(), "\"full\"");
         // 不在段落里的 id 不进表。
         assert!(carried_tiers(&block, &["nope".to_string()]).is_empty());
     }
@@ -574,6 +649,42 @@ mod tests {
     }
 
     #[test]
+    fn section_explains_fetching_only_when_there_is_something_to_fetch() {
+        let full = vec![item(
+            "f",
+            Scope::Host,
+            Kind::Fact,
+            "全文",
+            "正文",
+            "2026-10-19T00:00:00Z",
+        )];
+        assert!(
+            !render_section(&ctx(), &full, false, now())
+                .section
+                .contains("按 id 用 memory_recall 取全文"),
+            "没有只带标题的条目时，这句解释是噪音"
+        );
+        let mixed = vec![
+            full[0].clone(),
+            title_only(item(
+                "t",
+                Scope::Host,
+                Kind::Fact,
+                "标题",
+                "藏起来的正文",
+                "2026-10-19T00:00:00Z",
+            )),
+        ];
+        let section = render_section(&ctx(), &mixed, false, now()).section;
+        assert!(section.contains("按 id 用 memory_recall 取全文"));
+        assert!(
+            !section.contains("藏起来的正文"),
+            "只带标题的正文不进提示词"
+        );
+        assert!(section.contains("- [t] 标题（"));
+    }
+
+    #[test]
     fn empty_section_still_teaches_main_agent() {
         let r = render_section(&ctx(), &[], false, now());
         assert!(r.section.contains("目前还没有记忆"));
@@ -597,6 +708,7 @@ mod tests {
                             title: title.into(),
                             content: "内容".into(),
                             pinned: false,
+                            inject: Inject::Full,
                             source_conversation_id: None,
                             source_message_id: None,
                         },

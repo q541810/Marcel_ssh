@@ -20,6 +20,7 @@ function mem(id: string, over: Partial<MemoryItem> = {}): MemoryItem {
     title: `标题${id}`,
     content: `正文${id}`,
     pinned: false,
+    inject: 'full',
     source: 'user',
     sourceConversationId: null,
     sourceMessageId: null,
@@ -39,7 +40,7 @@ function data(items: MemoryItem[], over: Partial<Injected> = {}): Injected {
     pending: 0,
     elsewhere: 0,
     carried: {},
-    leftOut: 0,
+    sectionChars: 1200,
     enabled: true,
     ...over,
   };
@@ -70,19 +71,22 @@ describe('InjectedMemoryList', () => {
     expect(html).toContain('还有 4 条');
   });
 
-  it('只有标题的条目打「仅标题」，并说明含义；放不下的另起一行说清', () => {
+  it('只有标题的条目打「仅标题」，并说明含义；顶上报体积：共几条多少字、全文几条、仅标题几条', () => {
     const items = [mem('a'), mem('b')];
     const html = renderToStaticMarkup(
-      <InjectedMemoryList data={data(items, { carried: { a: 'full', b: 'title' }, leftOut: 3 })} error={null} />,
+      <InjectedMemoryList data={data(items, { carried: { a: 'full', b: 'title' }, sectionChars: 3456 })} error={null} />,
     );
     expect(html).toContain('仅标题');
-    expect(html).toContain('要细节得自己去查');
-    expect(html).toContain('另有 3 条太多放不进提示词');
+    expect(html).toContain('细节 Agent 需要时再取');
+    expect(html).toContain('共 2 条 · 3456 字');
+    expect(html).toContain('全文 1 条');
+    expect(html).toContain('仅标题 1 条');
   });
 
   it('全是完整带入时不出现「仅标题」的说明', () => {
     const html = renderToStaticMarkup(<InjectedMemoryList data={data([mem('a')], { carried: { a: 'full' } })} error={null} />);
     expect(html).not.toContain('仅标题');
+    expect(html).toContain('共 1 条 · 1200 字（全文 1 条）');
   });
 
   it('「管理记忆」在滚动区外面：列表再长它也在', () => {

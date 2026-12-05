@@ -10,15 +10,22 @@ import { collectPlatformHints, isMobilePlatform } from '@/platform';
 import { getErrorMessage } from '@/lib/errors';
 import {
   GLOBAL_SCOPE,
+  INJECT_HINTS,
+  INJECT_LABELS,
   KIND_HINTS,
   KIND_LABELS,
   KIND_ORDER,
   MEMORY_CONTENT_MAX,
   MEMORY_TITLE_MAX,
+  MEMORY_TITLE_ONLY_CONTENT_MAX,
+  contentMaxFor,
+  effectiveInject,
+  injectLocked,
   sameScope,
   scopeId,
   scopeLabel,
   scopeOf,
+  type MemoryInject,
   type MemoryItem,
   type MemoryKind,
   type MemoryWriteOp,
@@ -66,6 +73,7 @@ export default function MemoryEditDialog({ open, onClose, item, defaultScope, on
   const [kind, setKind] = useState<MemoryKind>('fact');
   const [scope, setScope] = useState<ScopeRef>(GLOBAL_SCOPE);
   const [pinned, setPinned] = useState(false);
+  const [inject, setInject] = useState<MemoryInject>('full');
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const titleRef = useRef<HTMLInputElement>(null);
@@ -77,6 +85,7 @@ export default function MemoryEditDialog({ open, onClose, item, defaultScope, on
     setKind(item?.kind ?? 'fact');
     setScope(item ? scopeOf(item) : (defaultScope ?? GLOBAL_SCOPE));
     setPinned(item?.pinned ?? false);
+    setInject(item?.inject ?? 'full');
     setError(null);
     setSaving(false);
     // 桌面打开即可输入；手机不抢焦点（会弹键盘挡住表单）。
@@ -86,11 +95,20 @@ export default function MemoryEditDialog({ open, onClose, item, defaultScope, on
   const scopeOptions = useScopeOptions(scope);
   const titleLen = [...title.trim()].length;
   const contentLen = [...content.trim()].length;
+  // 置顶的和偏好（规矩）锁死为全文：开关置灰，保存时也按全文提交（与后端归整结果一致）。
+  const locked = injectLocked({ pinned, kind });
+  const effective = effectiveInject({ pinned, kind, inject });
+  const contentMax = contentMaxFor(effective);
   const invalid =
     titleLen === 0 ? '标题不能为空'
     : titleLen > MEMORY_TITLE_MAX ? `标题最多 ${MEMORY_TITLE_MAX} 字`
     : contentLen === 0 ? '内容不能为空'
-    : contentLen > MEMORY_CONTENT_MAX ? `内容最多 ${MEMORY_CONTENT_MAX} 字`
+    : contentLen > contentMax
+      ? locked
+        ? `${pinned ? '置顶的' : '偏好'}记忆总是全文带给 Agent（最多 ${MEMORY_CONTENT_MAX} 字）：先精简正文${pinned ? '，或者不置顶' : ''}`
+        : effective === 'full'
+          ? `全文带入最多 ${MEMORY_CONTENT_MAX} 字：精简成结论，或者改成「仅标题」（最多 ${MEMORY_TITLE_ONLY_CONTENT_MAX} 字）`
+          : `仅标题最多 ${MEMORY_TITLE_ONLY_CONTENT_MAX} 字`
     : null;
 
   const save = async () => {
@@ -107,10 +125,20 @@ export default function MemoryEditDialog({ open, onClose, item, defaultScope, on
         content: content.trim(),
         kind,
         pinned,
+        inject: effective,
         ...(sameScope(scope, scopeOf(item)) ? {} : { scope }),
       };
     } else {
-      op = { op: 'add', scope: scope.scope, scopeKey: scope.key, kind, title: title.trim(), content: content.trim(), pinned };
+      op = {
+        op: 'add',
+        scope: scope.scope,
+        scopeKey: scope.key,
+        kind,
+        title: title.trim(),
+        content: content.trim(),
+        pinned,
+        inject: effective,
+      };
     }
     try {
       const [rec] = await useMemoryStore.getState().apply([op]);
@@ -140,14 +168,14 @@ export default function MemoryEditDialog({ open, onClose, item, defaultScope, on
           ref={titleRef}
           value={title}
           onChange={(e) => setTitle(e.target.value)}
-          placeholder="一眼能认出它的短语，如「nginx 配置位置」"
+          placeholder="如「面板保存 500 是目录属主问题」"
           className={fieldClass}
         />
       </label>
       <label className="flex flex-col gap-2">
         <span className="flex items-baseline justify-between text-meta text-fg-secondary">
           <span>内容</span>
-          {counter(contentLen, MEMORY_CONTENT_MAX)}
+          {counter(contentLen, contentMax)}
         </span>
         <textarea
           value={content}
@@ -204,10 +232,48 @@ export default function MemoryEditDialog({ open, onClose, item, defaultScope, on
           />
         )}
       </div>
+      <div className="flex flex-col gap-2">
+        <span className="text-meta text-fg-secondary">带给 Agent 的内容</span>
+        {mobile ? (
+          // 锁死时整组置灰：`fieldset[disabled]` 让里面的按钮点不动，视觉上也要看得出来。
+          <fieldset disabled={locked} className={`mt-2 ${locked ? 'opacity-60' : ''}`}>
+            <MobileChoiceGroup
+              ariaLabel="带给 Agent 的内容"
+              value={effective}
+              onChange={setInject}
+              columns={1}
+              options={(Object.keys(INJECT_LABELS) as MemoryInject[]).map((v) => ({
+                value: v,
+                label: INJECT_LABELS[v],
+                desc: INJECT_HINTS[v],
+              }))}
+            />
+          </fieldset>
+        ) : (
+          <SegmentedControl
+            ariaLabel="带给 Agent 的内容"
+            value={effective}
+            onChange={setInject}
+            disabled={locked}
+            options={(Object.keys(INJECT_LABELS) as MemoryInject[]).map((v) => ({
+              value: v,
+              label: INJECT_LABELS[v],
+              title: INJECT_HINTS[v],
+            }))}
+          />
+        )}
+        {locked ? (
+          <span className="text-meta text-fg-tertiary">
+            {`${pinned ? '置顶的' : '偏好'}记忆总是全文带给 Agent，不能设成仅标题`}
+          </span>
+        ) : (
+          !mobile && <span className="text-meta text-fg-tertiary">{INJECT_HINTS[effective]}</span>
+        )}
+      </div>
       <div className="flex items-center justify-between">
         <div className="flex flex-col">
           <span className="text-body text-fg">置顶</span>
-          <span className="text-meta text-fg-tertiary">记忆很多时，置顶的总会完整带给 Agent</span>
+          <span className="text-meta text-fg-tertiary">置顶的总是全文带给 Agent，排在最前面</span>
         </div>
         <Toggle checked={pinned} onChange={setPinned} />
       </div>

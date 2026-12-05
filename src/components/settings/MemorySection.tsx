@@ -9,6 +9,8 @@ import { emptyRegistry, modelOptionsByChannel } from '@/lib/llmRegistry';
 import {
   KIND_LABELS,
   SOURCE_LABELS,
+  effectiveInject,
+  injectLocked,
   relativeTime,
   scopeLabel,
   scopeOf,
@@ -116,8 +118,8 @@ export function MemoryManageSection() {
     register({
       id: 'memory-manage',
       label: '记忆管理',
-      description: '查看、编辑、置顶、删除记忆；整理助手一句话批量整理',
-      keywords: ['记忆', 'memory', '整理', '助手', '删除', '编辑'],
+      description: '查看、编辑、置顶、删除记忆；每条可以选整条带给 Agent 还是只带标题；整理助手一句话批量整理',
+      keywords: ['记忆', 'memory', '整理', '助手', '删除', '编辑', '仅标题', '全文'],
       sectionId: MANAGE_SECTION,
     });
     return () => unregister('memory-manage');
@@ -359,6 +361,7 @@ function EmptyList({ manager }: { manager: MemoryManager }) {
 function ItemRow({ item, manager, onEdit }: { item: MemoryItem; manager: MemoryManager; onEdit: () => void }) {
   const connections = useConnectionStore((s) => s.connections);
   const showScope = manager.filter.kind !== 'scope';
+  const titleOnly = effectiveInject(item) === 'title';
   return (
     <li className="group flex min-w-0 gap-3 py-3">
       <div className="min-w-0 flex-1">
@@ -366,6 +369,14 @@ function ItemRow({ item, manager, onEdit }: { item: MemoryItem; manager: MemoryM
           {item.pinned && <Pin className="h-3 w-3 shrink-0 text-indigo-400" aria-label="置顶" />}
           <span className="min-w-0 truncate text-body font-medium text-fg" title={item.title}>{item.title}</span>
           <span className="shrink-0 rounded bg-surface-raised px-2 py-px text-caption text-fg-secondary">{KIND_LABELS[item.kind]}</span>
+          {titleOnly && (
+            <span
+              className="shrink-0 rounded bg-surface-raised px-2 py-px text-caption text-fg-tertiary"
+              title="提示词里只带这一行标题，细节由 Agent 需要时再取"
+            >
+              仅标题
+            </span>
+          )}
           {item.isNew && <span className="shrink-0 rounded bg-indigo-500/20 px-2 py-px text-caption text-indigo-300">新</span>}
         </div>
         <p className="mt-1 line-clamp-3 whitespace-pre-wrap break-words text-meta leading-relaxed text-fg-secondary">{item.content}</p>
@@ -376,6 +387,9 @@ function ItemRow({ item, manager, onEdit }: { item: MemoryItem; manager: MemoryM
       </div>
       <div className="flex shrink-0 items-start gap-1 opacity-0 transition-opacity group-hover:opacity-100 group-focus-within:opacity-100">
         <RowAction onClick={() => void manager.togglePin(item)}>{item.pinned ? '取消置顶' : '置顶'}</RowAction>
+        {!injectLocked(item) && (
+          <RowAction onClick={() => void manager.toggleInject(item)}>{titleOnly ? '改成全文' : '改成仅标题'}</RowAction>
+        )}
         <RowAction onClick={onEdit}>编辑</RowAction>
         <RowAction danger onClick={() => void manager.remove(item)}>删除</RowAction>
       </div>

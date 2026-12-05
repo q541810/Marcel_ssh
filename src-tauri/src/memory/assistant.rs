@@ -23,8 +23,8 @@ use crate::AppState;
 
 use super::inject::relative_time;
 use super::model::{
-    BatchContext, Kind, MemoryItem, MemoryOpRecord, MemoryPatch, NewMemory, Scope, ScopeRef,
-    Source, WriteOp,
+    preview_content, BatchContext, Inject, Kind, MemoryItem, MemoryOpRecord, MemoryPatch,
+    NewMemory, Scope, ScopeRef, Source, WriteOp,
 };
 use super::reflect::{build_transcript, emit_changed};
 
@@ -179,10 +179,12 @@ fn tool_defs() -> Vec<ToolDefinition> {
     vec![
         ToolDefinition {
             name: "memory_list".into(),
-            description: "列出记忆（带 id 与版本号 v）。不给筛选条件时列出全部。".into(),
+            description: "列出记忆（带 id 与版本号 v）。不给筛选条件时列出全部。正文超过 600 字的只给头尾各 200 字\
+                          并标「已截断」——要改写这类记忆，先传 ids 读到完整正文，别凭头尾改写。".into(),
             parameters: json!({
                 "type": "object",
                 "properties": {
+                    "ids": {"type": "array", "items": {"type": "string"}, "description": "给了就不筛选，按 id 返回这几条的完整正文（不截断）"},
                     "scope": {"type": "string", "enum": ["all", "user", "group", "host"], "description": "作用域，默认 all"},
                     "host": {"type": "string", "description": "scope=host 时只看这台机器（机器名原样取自系统提示里的列表）"},
                     "group": {"type": "string", "description": "scope=group 时只看这个分组"},
@@ -212,7 +214,8 @@ fn tool_defs() -> Vec<ToolDefinition> {
                                 "kind": {"type": "string", "enum": ["preference", "fact", "lesson", "change"]},
                                 "title": {"type": "string"},
                                 "content": {"type": "string"},
-                                "pinned": {"type": "boolean"}
+                                "pinned": {"type": "boolean"},
+                                "inject": {"type": "string", "enum": ["full", "title"], "description": "进系统提示词的方式：full（默认）= 整条进每次请求；title = 只带标题，细节由 Agent 按需取。偏好和置顶的只能是 full；正文上限 full 600 字、title 2000 字"}
                             },
                             "required": ["op"]
                         }
@@ -276,7 +279,9 @@ fn usize_arg(args: &Value, key: &str, default: usize, max: usize) -> usize {
         .unwrap_or(default)
 }
 
-fn render_items(items: &[MemoryItem], machines: &Machines) -> String {
+/// 一份给整理助手看的记忆清单。`truncate_long`：正文超过全文上限的只给头尾
+/// （与 `memory_recall` 的搜索结果同一条规则），并提示先按 id 读全文再改写。
+fn render_items(items: &[MemoryItem], machines: &Machines, truncate_long: bool) -> String {
     if items.is_empty() {
         return "（没有符合条件的记忆）".into();
     }
@@ -284,20 +289,49 @@ fn render_items(items: &[MemoryItem], machines: &Machines) -> String {
     items
         .iter()
         .map(|m| {
+            let mut content = m.content.replace('\n', " ");
+            if truncate_long {
+                let (preview, cut) = preview_content(&content);
+                if cut {
+                    content = format!(
+                        "{preview}（共 {} 字，已截断；改写前先传 ids 读全文）",
+                        m.content.chars().count()
+                    );
+                }
+            }
             format!(
-                "- id={} v={} [{}·{}{}] {}：{}（{}更新）",
+                "- id={} v={} [{}·{}{}{}] {}：{}（{}更新）",
                 m.id,
                 m.version,
                 machines.scope_text(m),
                 m.kind.as_str(),
                 if m.pinned { "·置顶" } else { "" },
+                if m.carried() == Inject::Title {
+                    "·仅标题"
+                } else {
+                    ""
+                },
                 m.title,
-                m.content.replace('\n', " "),
+                content,
                 relative_time(&m.updated_at, now)
             )
         })
         .collect::<Vec<_>>()
         .join("\n")
+}
+
+/// `memory_list` 的 `ids` 参数：给了就按 id 读全文，不筛选。
+fn read_ids(args: &Value) -> Option<Vec<String>> {
+    let ids: Vec<String> = args
+        .get("ids")?
+        .as_array()?
+        .iter()
+        .filter_map(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from)
+        .collect();
+    (!ids.is_empty()).then_some(ids)
 }
 
 fn resolve_scope(scope: Scope, args: &Value, machines: &Machines) -> Result<ScopeRef, String> {
@@ -335,6 +369,9 @@ fn to_write_op(raw: &Value, machines: &Machines) -> Result<WriteOp, String> {
                     title: str_arg(raw, "title").unwrap_or_default().to_string(),
                     content: str_arg(raw, "content").unwrap_or_default().to_string(),
                     pinned: raw.get("pinned").and_then(|v| v.as_bool()).unwrap_or(false),
+                    inject: str_arg(raw, "inject")
+                        .and_then(Inject::parse)
+                        .unwrap_or(Inject::Full),
                     source_conversation_id: None,
                     source_message_id: None,
                 },
@@ -356,6 +393,7 @@ fn to_write_op(raw: &Value, machines: &Machines) -> Result<WriteOp, String> {
                     kind,
                     scope,
                     pinned: raw.get("pinned").and_then(|v| v.as_bool()),
+                    inject: str_arg(raw, "inject").and_then(Inject::parse),
                 },
             })
         }
@@ -380,6 +418,27 @@ impl Ctx<'_> {
         let store = &self.state.memory.store;
         match call.name.as_str() {
             "memory_list" => {
+                // 按 id 读完整正文：列表里标了「已截断」的，改写之前先在这里读到全文。
+                if let Some(ids) = read_ids(args) {
+                    let mut items = Vec::new();
+                    let mut missing = Vec::new();
+                    for id in ids {
+                        match store.get(&id) {
+                            Ok(Some(m)) => items.push(m),
+                            Ok(None) => missing.push(id),
+                            Err(e) => return format!("读取失败：{e}"),
+                        }
+                    }
+                    let mut out = if items.is_empty() {
+                        "（没有找到这些 id 对应的记忆）".to_string()
+                    } else {
+                        render_items(&items, &self.machines, false)
+                    };
+                    if !missing.is_empty() {
+                        out.push_str(&format!("\n找不到：{}", missing.join("、")));
+                    }
+                    return out;
+                }
                 let scope = str_arg(args, "scope").and_then(Scope::parse);
                 let limit = usize_arg(args, "limit", LIST_DEFAULT, LIST_MAX);
                 let mut items = match store.list_all() {
@@ -421,7 +480,7 @@ impl Ctx<'_> {
                 }
                 let total = items.len();
                 items.truncate(limit);
-                let mut out = render_items(&items, &self.machines);
+                let mut out = render_items(&items, &self.machines, true);
                 if total > items.len() {
                     out.push_str(&format!("\n……共 {total} 条，只列出前 {}", items.len()));
                 }
@@ -567,6 +626,9 @@ fn describe_call(call: &ToolCall, state: &AppState) -> String {
     let a = &call.arguments;
     match call.name.as_str() {
         "memory_list" => {
+            if let Some(ids) = read_ids(a) {
+                return format!("读 {} 条全文", ids.len());
+            }
             let mut parts = vec![scope_phrase(a)];
             if let Some(q) = str_arg(a, "query") {
                 parts.push(format!("关键词「{q}」"));
@@ -654,7 +716,7 @@ fn summarize_outcome(name: &str, output: &str) -> (String, bool) {
     let lines_with = |prefix: &str| output.lines().filter(|l| l.starts_with(prefix)).count();
     let outcome = match name {
         "memory_list" => {
-            if output.starts_with("（没有符合") {
+            if output.starts_with("（没有") {
                 "没有符合条件的记忆".to_string()
             } else {
                 let shown = lines_with("- id=");
@@ -966,6 +1028,7 @@ mod tests {
             title: "t".into(),
             content: "c".into(),
             pinned: false,
+            inject: Inject::Full,
             source: Source::User,
             source_conversation_id: None,
             source_message_id: None,

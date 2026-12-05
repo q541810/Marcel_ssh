@@ -2,7 +2,7 @@ import { memo, useEffect, useMemo, useState } from 'react';
 import type { AgentMessage } from '@/lib/types';
 import { getErrorMessage } from '@/lib/errors';
 import { collectPlatformHints, isMobilePlatform } from '@/platform';
-import type { MemoryItem, MemoryOpKind } from '@/lib/memory';
+import { INJECT_LABELS, type MemoryItem, type MemoryOpKind } from '@/lib/memory';
 import { useMemoryStore } from '@/stores/memoryStore';
 import MemoryEditDialog from '@/components/memory/MemoryEditDialog';
 import ToolCallCard from './ToolCallCard';
@@ -78,8 +78,17 @@ function MemoryCard({ meta }: { meta: MemoryToolMeta }) {
 
   const rec = batch?.find((o) => o.id === meta.opId);
   const reverted = localReverted || rec?.reverted === true;
+  // 功能上线前落库的卡片，before / after 里没有 inject 字段：那时每条都是全文带入。
+  const injectOf = (m: MemoryItem | null | undefined) => m?.inject ?? 'full';
   const item = meta.after ?? meta.before;
   const title = item?.title ?? meta.memoryId;
+  // Agent 把这条记成了「只带标题」：用户要在卡片上一眼看得到，不然不知道细节没进提示词。
+  const titleOnly = meta.op !== 'delete' && injectOf(item) === 'title';
+  // 只改了带入方式的一次更新：正文看不出变化，单独写一行。
+  const injectChange =
+    meta.op === 'update' && meta.before && item && injectOf(meta.before) !== injectOf(item)
+      ? `${INJECT_LABELS[injectOf(meta.before)]} → ${INJECT_LABELS[injectOf(item)]}`
+      : null;
 
   const undo = async () => {
     if (busy) return;
@@ -114,15 +123,21 @@ function MemoryCard({ meta }: { meta: MemoryToolMeta }) {
         label={reverted ? '已撤销' : HEADLINE[meta.op]}
         preview={reverted ? <span className="line-through opacity-60">{title}</span> : title}
         chips={
-          <ToolChip title={`作用域：${meta.scopeLabel}`} shrinkable className="truncate">
-            {meta.scopeLabel}
-          </ToolChip>
+          <>
+            <ToolChip title={`作用域：${meta.scopeLabel}`} shrinkable className="truncate">
+              {meta.scopeLabel}
+            </ToolChip>
+            {titleOnly && <ToolChip title="提示词里只带标题，细节 Agent 需要时再取">仅标题</ToolChip>}
+          </>
         }
         expanded={expanded}
         onToggle={() => setExpanded((v) => !v)}
       >
         {expanded && item && (
           <div className="min-w-0 ml-3 border-l border-edge/50 pl-3 pr-1.5 py-1.5">
+            {injectChange && (
+              <div className="mb-1 text-meta text-fg-tertiary">带给 Agent 的内容：{injectChange}</div>
+            )}
             <div className="whitespace-pre-wrap break-words text-meta leading-relaxed text-fg-secondary">
               {meta.op === 'update' && meta.before && meta.before.content !== item.content ? (
                 <>

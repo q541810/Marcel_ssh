@@ -162,21 +162,28 @@ stdio 的安全前提是「客户端必须能启动这个进程」，而那已�
 
 ### `memory_recall`
 
-搜索目标机器可见的长期记忆。
+搜索目标机器可见的长期记忆，或按 id 取回完整正文。
 
 | 参数 | 必填 | 说明 |
 |------|------|------|
 | `connection_id` | ✅ | 目标机器连接 ID，从 `list_connections` 获取 |
-| `query` | | 空格分隔关键词；留空列出范围内最近更新的记忆，最多 50 条 |
+| `query` | | 空格分隔关键词；留空列出范围内最近更新的记忆，最多 50 条（给了 `ids` 时忽略） |
+| `ids` | | 记忆 ID 数组，一次最多 5 个；给了就不搜索，直接返回这几条的完整正文 |
+
+搜索结果里，正文不超过 600 字的整条返回；更长的只给头尾各 200 字，并多带
+`contentTruncated: true` 与 `contentChars`（原文字数）。要改写这类记忆，先传 `ids` 读到全文，
+不要只凭头尾改。
 
 ```jsonc
 // 参数
 { "connection_id": "conn-1", "query": "nginx 配置" }
-// 返回（节选）：memories 中包含 id、title、content、scope、kind、version 等字段
+// 返回（节选）：memories 中包含 id、title、content、scope、kind、inject、version 等字段
 { "connectionId": "conn-1", "count": 1, "writable": false,
   "memories": [{ "id": "m1ab23", "title": "nginx 配置位置",
     "content": "实际位于 /opt/nginx，重载前先验证", "scope": "host",
-    "scopeKey": "conn-1", "kind": "lesson", "version": 2 }] }
+    "scopeKey": "conn-1", "kind": "lesson", "inject": "full", "version": 2 }] }
+// 按 id 取全文
+{ "connection_id": "conn-1", "ids": ["m1ab23"] }
 ```
 
 ### `memory`
@@ -189,7 +196,8 @@ stdio 的安全前提是「客户端必须能启动这个进程」，而那已�
 | `connection_id` | 目标机器连接 ID |
 | `scope` | `host`（新增时默认）/ `group` / `user`；分组名由目标机器真实配置解析，不接受客户端自造 |
 | `kind` | `preference` / `fact` / `lesson` / `change` |
-| `title`, `content` | 新增必填；标题最多 60 字，正文最多 600 字 |
+| `title`, `content` | 新增必填；标题最多 60 字；正文的上限看 `inject`：`full` 最多 600 字，`title` 最多 2000 字 |
+| `inject` | 这条记忆进内置 Agent 系统提示词的方式：`full`（默认）整条进每次请求；`title` 只带标题，细节由 Agent 按需取回。偏好（preference）和置顶的记忆只能是 `full` |
 | `id`, `expected_version` | 修改和删除必填，从刚才的查询结果取得 |
 
 ```jsonc

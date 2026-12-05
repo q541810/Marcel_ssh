@@ -35,8 +35,8 @@ use crate::llm::streaming::StreamEvent;
 use crate::AppState;
 
 use super::model::{
-    BatchContext, Kind, MemoryItem, MemoryPatch, NewMemory, ReflectionNote, Scope, ScopeRef,
-    Source, WriteOp,
+    BatchContext, Inject, Kind, MemoryItem, MemoryPatch, NewMemory, ReflectionNote, Scope,
+    ScopeRef, Source, WriteOp,
 };
 use super::scope::{self, ScopeContext};
 use super::store::{ReflectionProgress, Rejection};
@@ -568,10 +568,15 @@ fn render_existing(items: &[MemoryItem], machines: &[Machine]) -> String {
                 }
             };
             format!(
-                "- id={} [{}·{}] {}：{}",
+                "- id={} [{}·{}{}] {}：{}",
                 m.id,
                 scope,
                 m.kind.as_str(),
+                if m.carried() == Inject::Title {
+                    "·仅标题"
+                } else {
+                    ""
+                },
                 m.title,
                 m.content.replace('\n', " ")
             )
@@ -637,6 +642,9 @@ struct RawOp {
     content: Option<String>,
     #[serde(default)]
     id: Option<String>,
+    /// 进系统提示词的方式（full / title）；不给 = 不改（新增时默认全文）。
+    #[serde(default)]
+    inject: Option<String>,
 }
 
 /// 从模型回复里抠出 JSON（容忍代码块与前后废话）。
@@ -690,6 +698,12 @@ pub(crate) fn parse_ops(
                             title,
                             content,
                             pinned: false,
+                            // 认不出的值按全文：宁可多带，不让一次手滑把细节藏起来。
+                            inject: r
+                                .inject
+                                .as_deref()
+                                .and_then(Inject::parse)
+                                .unwrap_or(Inject::Full),
                             source_conversation_id: Some(conversation_id.to_string()),
                             source_message_id: Some(anchor_message_id.to_string()),
                         },
@@ -703,6 +717,8 @@ pub(crate) fn parse_ops(
                         title: r.title,
                         content: r.content,
                         kind: r.kind.as_deref().and_then(Kind::parse),
+                        // 认不出 / 没给 = 不动档位。
+                        inject: r.inject.as_deref().and_then(Inject::parse),
                         ..Default::default()
                     };
                     (!patch.is_empty()).then_some(WriteOp::Update {
@@ -1026,6 +1042,7 @@ mod tests {
             title: "nginx".into(),
             content: "在 /opt".into(),
             pinned: false,
+            inject: Inject::Full,
             source: Source::Agent,
             source_conversation_id: None,
             source_message_id: None,
@@ -1082,6 +1099,49 @@ mod tests {
             0
         );
         assert!(parse_ops("我觉得没什么好记的", &machines(), &[], "c", "m").is_err());
+    }
+
+    #[test]
+    fn parse_ops_reads_the_inject_field_and_tolerates_junk_values() {
+        let reply = r#"{"ops":[
+         {"op":"add","scope":"user","kind":"fact","title":"操作手册","content":"步骤很多","inject":"title"},
+         {"op":"add","scope":"user","kind":"fact","title":"没写档位","content":"x"},
+         {"op":"add","scope":"user","kind":"fact","title":"乱写的","content":"y","inject":"whatever"},
+         {"op":"update","id":"m1","inject":"title"},
+         {"op":"update","id":"m1","title":"只改标题"}
+        ]}"#;
+        let (ops, _) = parse_ops(reply, &machines(), &existing(), "c", "m").unwrap();
+        let inject_of = |i: usize| match &ops[i] {
+            WriteOp::Add { memory } => memory.inject,
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(inject_of(0), Inject::Title);
+        assert_eq!(inject_of(1), Inject::Full, "没写 = 全文");
+        assert_eq!(
+            inject_of(2),
+            Inject::Full,
+            "认不出的值按全文，不让一次手滑把细节藏起来"
+        );
+        match &ops[3] {
+            WriteOp::Update { patch, .. } => assert_eq!(patch.inject, Some(Inject::Title)),
+            other => panic!("{other:?}"),
+        }
+        match &ops[4] {
+            // 只改标题的那条：不碰档位。
+            WriteOp::Update { patch, .. } => assert_eq!(patch.inject, None),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn existing_memory_listing_marks_title_only_entries() {
+        let mut items = existing();
+        items[0].inject = Inject::Title;
+        let msg = build_user_message("x", &machines(), &items, &[], "2026-10-20");
+        assert!(
+            msg.contains("[host「web-01」·fact·仅标题] nginx：在 /opt"),
+            "{msg}"
+        );
     }
 
     #[test]

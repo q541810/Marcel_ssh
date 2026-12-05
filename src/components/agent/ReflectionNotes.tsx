@@ -157,6 +157,11 @@ function OpRow({
       >
         {item.title}
       </span>
+      {item.inject === 'title' && (
+        <span className="shrink-0 text-fg-disabled" title="提示词里只带标题，细节 Agent 需要时再取">
+          · 仅标题
+        </span>
+      )}
       {!op.reverted && (
         <button type="button" className={`${btn} shrink-0`} disabled={disabled} onClick={onUndo}>
           {busy ? '撤销中…' : '撤销'}

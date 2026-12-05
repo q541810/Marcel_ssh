@@ -1,9 +1,16 @@
 import { describe, it, expect } from 'vitest';
 import {
+  MEMORY_CONTENT_MAX,
+  MEMORY_TITLE_MAX,
+  MEMORY_TITLE_ONLY_CONTENT_MAX,
   buildScopeDirectory,
+  contentMaxFor,
+  effectiveInject,
   filterMatches,
+  injectLocked,
   placeReflectionNotes,
   summarizeOps,
+  type MemoryInject,
   type MemoryItem,
   type MemoryOpRecord,
   type ScopeSummary,
@@ -12,6 +19,13 @@ import type { SavedConnection } from './types';
 
 const conn = (id: string, name: string, group?: string): SavedConnection =>
   ({ id, name, host: `${name}.example`, port: 22, username: 'root', authMethod: 'password', group }) as SavedConnection;
+
+const item = (over: Partial<MemoryItem> = {}): MemoryItem => ({
+  id: 'm', scope: 'user', scopeKey: '', kind: 'fact', title: 't', content: '',
+  pinned: false, inject: 'full', source: 'user', sourceConversationId: null, sourceMessageId: null,
+  createdAt: '', updatedAt: '', version: 1, isNew: false,
+  ...over,
+});
 
 describe('buildScopeDirectory', () => {
   const connections = [conn('a', 'web-01', 'prod'), conn('b', 'db-01', 'prod'), conn('c', 'lab')];
@@ -50,15 +64,77 @@ describe('buildScopeDirectory', () => {
 
 describe('memory source filter', () => {
   it('shows external MCP writes in every scope without mixing in built-in agent writes', () => {
-    const item = (source: MemoryItem['source']): MemoryItem => ({
-      id: source, scope: 'user', scopeKey: '', kind: 'lesson', title: source, content: '',
-      pinned: false, source, sourceConversationId: null, sourceMessageId: null,
-      createdAt: '', updatedAt: '', version: 1, isNew: source === 'mcp',
-    });
+    const external = item({ id: 'mcp', kind: 'lesson', source: 'mcp', isNew: true });
     const dir = buildScopeDirectory([], []);
-    expect(filterMatches(item('mcp'), { kind: 'mcp' }, dir)).toBe(true);
-    expect(filterMatches(item('agent'), { kind: 'mcp' }, dir)).toBe(false);
-    expect(filterMatches(item('mcp'), { kind: 'all' }, dir)).toBe(true);
+    expect(filterMatches(external, { kind: 'mcp' }, dir)).toBe(true);
+    expect(filterMatches(item({ source: 'agent' }), { kind: 'mcp' }, dir)).toBe(false);
+    expect(filterMatches(external, { kind: 'all' }, dir)).toBe(true);
+  });
+});
+
+describe('注入方式（全文 / 仅标题）', () => {
+  const cases: [Partial<MemoryItem>, boolean, MemoryInject][] = [
+    [{ kind: 'fact', inject: 'title' }, false, 'title'],
+    [{ kind: 'lesson', inject: 'title' }, false, 'title'],
+    // 置顶的和偏好（规矩）锁死为全文：开关置灰，实际生效的也是全文。
+    [{ kind: 'fact', inject: 'title', pinned: true }, true, 'full'],
+    [{ kind: 'preference', inject: 'title' }, true, 'full'],
+    [{ kind: 'preference', inject: 'title', pinned: true }, true, 'full'],
+    [{ kind: 'fact', inject: 'full', pinned: true }, true, 'full'],
+  ];
+  it.each(cases)('%j → 锁死=%s，生效=%s', (patch, locked, effective) => {
+    expect(injectLocked(item(patch))).toBe(locked);
+    expect(effectiveInject(item(patch))).toBe(effective);
+  });
+
+  it('正文上限跟着档位走', () => {
+    expect(contentMaxFor('full')).toBe(MEMORY_CONTENT_MAX);
+    expect(contentMaxFor('title')).toBe(MEMORY_TITLE_ONLY_CONTENT_MAX);
+    expect(MEMORY_CONTENT_MAX).toBeLessThan(MEMORY_TITLE_ONLY_CONTENT_MAX);
+  });
+});
+
+/**
+ * 与后端 `src-tauri/src/memory/model.rs` 的契约（手法同 `turnState.test.ts`：读 Rust 原文做
+ * 文本比对）。前端的三个上限、两个取值、锁死规则都是手写镜像，后端一改这边必须红。
+ */
+const RUST = import.meta.glob(['/src-tauri/src/memory/model.rs'], {
+  query: '?raw',
+  import: 'default',
+  eager: true,
+}) as Record<string, string>;
+
+describe('注入方式与后端 memory/model.rs 的对齐', () => {
+  const source = RUST['/src-tauri/src/memory/model.rs'] ?? '';
+  const constValue = (name: string): number => {
+    const m = source.match(new RegExp(`pub const ${name}: usize = ([0-9_]+);`));
+    return m ? Number(m[1].replaceAll('_', '')) : Number.NaN;
+  };
+
+  it('后端源码能被读到（glob 路径写错时整组测试会变成空转）', () => {
+    expect(source.length).toBeGreaterThan(0);
+  });
+
+  it('三个上限逐一对应', () => {
+    expect(constValue('TITLE_MAX_CHARS')).toBe(MEMORY_TITLE_MAX);
+    expect(constValue('CONTENT_MAX_CHARS')).toBe(MEMORY_CONTENT_MAX);
+    expect(constValue('TITLE_ONLY_CONTENT_MAX_CHARS')).toBe(MEMORY_TITLE_ONLY_CONTENT_MAX);
+  });
+
+  it('Inject 序列化成 full / title，与前端取值一致', () => {
+    const start = source.indexOf('pub enum Inject {');
+    expect(start, '找不到 `pub enum Inject`').toBeGreaterThan(-1);
+    const body = source.slice(start, source.indexOf('\n}', start));
+    const variants = [...body.matchAll(/^\s{4}([A-Z][A-Za-z0-9]*),?\s*$/gm)].map((m) => m[1].toLowerCase());
+    expect(variants).toEqual(['full', 'title']);
+    expect(source.slice(Math.max(0, start - 200), start)).toContain('serde(rename_all = "lowercase")');
+    // 默认（老数据、没写 inject 的调用方）是全文。
+    expect(body).toMatch(/#\[default\]\s+Full,/);
+  });
+
+  it('锁死规则与后端 effective_inject 是同一条：置顶的、偏好', () => {
+    expect(source).toMatch(/pub fn effective_inject\(inject: Inject, pinned: bool, kind: Kind\) -> Inject/);
+    expect(source).toMatch(/if pinned \|\| kind == Kind::Preference \{\s*Inject::Full/);
   });
 });
 

@@ -3612,10 +3612,64 @@ fn new_memory(title: &str, content: &str) -> crate::memory::model::WriteOp {
             title: title.into(),
             content: content.into(),
             pinned: false,
+            inject: crate::memory::model::Inject::Full,
             source_conversation_id: None,
             source_message_id: None,
         },
     }
+}
+
+/// 注入方式（全文 / 仅标题）跟着条目同步：在哪台设备上定的，另一台也按它渲染。
+#[tokio::test(flavor = "multi_thread")]
+async fn inject_tier_replicates_to_the_other_device() {
+    use crate::memory::model::{Inject, MemoryPatch, WriteOp};
+    let (mut a, mut b, _cloud) = paired_and_synced().await;
+    a.enable_conv_tier().await;
+    b.enable_conv_tier().await;
+    let user = || crate::memory::model::BatchContext::new(crate::memory::model::Source::User, None);
+
+    let WriteOp::Add { mut memory } = new_memory("部署步骤", "细节很多") else {
+        unreachable!()
+    };
+    memory.inject = Inject::Title;
+    let rec = a
+        .memory_store
+        .apply(&user(), &[WriteOp::Add { memory }])
+        .expect("写记忆")
+        .remove(0);
+    a.sync().await;
+    b.sync().await;
+    let on_b = b
+        .memory_store
+        .get(&rec.memory_id)
+        .expect("读 B")
+        .expect("B 收到");
+    assert_eq!(on_b.inject, Inject::Title);
+
+    // 在 B 上改回全文，A 跟着变。
+    b.memory_store
+        .apply(
+            &user(),
+            &[WriteOp::Update {
+                id: rec.memory_id.clone(),
+                expected_version: None,
+                patch: MemoryPatch {
+                    inject: Some(Inject::Full),
+                    ..Default::default()
+                },
+            }],
+        )
+        .expect("B 改档");
+    b.sync().await;
+    a.sync().await;
+    assert_eq!(
+        a.memory_store
+            .get(&rec.memory_id)
+            .expect("读 A")
+            .expect("A 上还在")
+            .inject,
+        Inject::Full
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]

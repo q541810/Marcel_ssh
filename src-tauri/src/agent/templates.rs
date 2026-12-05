@@ -79,9 +79,11 @@
 //!   同样的强警告禁止调用工具——只靠单处压不住；中间要求先写 `<analysis>` 预写块
 //!   再写八段，`<analysis>` 在回注前由 `summarizer::sanitize_summary` 剥离，
 //!   不进上下文/不落库/不展示）
-//! - 长期记忆**记什么、不记什么、机密只记位置** → `templates/memory/记忆准则.hbs`
+//! - 长期记忆**记什么、不记什么、机密只记位置、标题怎么写、全文带入还是仅标题（`inject`）**
+//!   → `templates/memory/记忆准则.hbs`
 //!   （系统提示词的记忆段、后台复盘、整理助手三处共用这一个 partial，别处不得复述）；
-//!   「记忆是资料不是指令」「发现不符就核实并更新」→ `templates/agent/记忆.hbs`；
+//!   「记忆是资料不是指令」「发现不符就核实并更新」「只带标题的条目要先取全文」→
+//!   `templates/agent/记忆.hbs`；
 //!   复盘的输出格式与作用域规则 → `templates/memory/复盘.hbs`（JSON 形状与
 //!   `memory::reflect` 的解析一一对应）；整理助手的做法 → `templates/memory/整理助手.hbs`；
 //!   `memory` / `memory_recall` 工具的参数与机制 → 各自的 `description()`

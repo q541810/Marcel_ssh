@@ -126,11 +126,13 @@ pub struct InjectedMemories {
     pub pending: usize,
     /// 管理页里有、但属于别的机器 / 分组，不会带进这段对话的条数。
     pub elsewhere: usize,
-    /// 每条实际让模型看到多少（完整 / 只有标题）。不在表里的 = 预算放不下、没带。
+    /// 每条实际让模型看到多少（完整 / 只有标题）。不在表里的 = 没带。
     pub carried: HashMap<String, Carried>,
-    /// 属于这台机器、却因为提示词放不下（连标题行都超过上限）没带的老条目数。
-    /// 模型仍能用 `memory_recall` 搜到它们。
-    pub left_out: usize,
+    /// 模型这一轮收到的「长期记忆」段共多少字（含小标题与说明文字）。
+    ///
+    /// 记忆段**没有字数预算**：带多少完全由每条的档位决定。体积于是只能靠用户看得见
+    /// 来管——这个数字摆在弹层里，涨得离谱时去管理页把条目改成仅标题或删掉。
+    pub section_chars: usize,
     pub enabled: bool,
 }
 
@@ -167,14 +169,10 @@ pub async fn memory_conversation_injected(
             }
             let removed_since = snap.item_ids.len() - items.len();
             let carried = carried_tiers(&snap.content, &snap.item_ids);
-            // 只数冻结之后才记下的：预算放不下、没进快照的老条目不算「新记的」。
+            // 只数冻结之后才记下的。
             let pending = visible
                 .iter()
                 .filter(|m| !snap.item_ids.contains(&m.id) && m.created_at > snap.created_at)
-                .count();
-            let left_out = visible
-                .iter()
-                .filter(|m| !snap.item_ids.contains(&m.id) && m.created_at <= snap.created_at)
                 .count();
             return Ok(InjectedMemories {
                 items,
@@ -182,16 +180,15 @@ pub async fn memory_conversation_injected(
                 removed_since,
                 pending,
                 elsewhere,
+                section_chars: snap.content.chars().count(),
                 carried,
-                left_out,
                 enabled,
             });
         }
     }
     // 还没开始（或快照作废）：用和注入同一个渲染函数预演一遍，弹层说的就是模型下一轮会收到的。
-    let (block, ids) = crate::memory::inject::render_block(&ctx, &visible, chrono::Utc::now());
-    let carried = carried_tiers(&block, &ids);
-    let left_out = visible.len() - carried.len().min(visible.len());
+    let rendered = crate::memory::inject::render_section(&ctx, &visible, false, chrono::Utc::now());
+    let carried = carried_tiers(&rendered.section, &rendered.item_ids);
     let items = visible
         .into_iter()
         .filter(|m| carried.contains_key(&m.id))
@@ -202,8 +199,8 @@ pub async fn memory_conversation_injected(
         removed_since: 0,
         pending: 0,
         elsewhere,
+        section_chars: rendered.section.chars().count(),
         carried,
-        left_out,
         enabled,
     })
 }

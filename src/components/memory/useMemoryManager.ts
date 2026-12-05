@@ -3,6 +3,7 @@ import * as memoryApi from '@/lib/memoryApi';
 import { getErrorMessage } from '@/lib/errors';
 import {
   buildScopeDirectory,
+  effectiveInject,
   filterMatches,
   queryMatches,
   sameScope,
@@ -24,7 +25,7 @@ export interface UndoOffer {
 
 /**
  * 记忆管理页的共享逻辑（桌面 `MemorySection` 与手机 `MobileMemorySection` 共用）：
- * 作用域目录、筛选 + 搜索、删除 / 置顶 / 清空作用域，以及删除后的「撤销」。
+ * 作用域目录、筛选 + 搜索、删除 / 置顶 / 全文↔仅标题 / 清空作用域，以及删除后的「撤销」。
  *
  * 删除不弹确认框：所有写入都有操作日志，误删了点「撤销」就回来 —— 比每次都问
  * 「确定吗」更不打断，也更不会被习惯性点掉。
@@ -113,6 +114,21 @@ export function useMemoryManager() {
     [run],
   );
 
+  /**
+   * 全文 ↔ 仅标题：整条进每次请求，还是只带标题、细节由 Agent 按需取。
+   * 置顶的和偏好锁死为全文，调用方不要给它们出入口（`injectLocked`）。
+   */
+  const toggleInject = useCallback(
+    (item: MemoryItem) =>
+      run(async () => {
+        const next = effectiveInject(item) === 'title' ? 'full' : 'title';
+        await useMemoryStore
+          .getState()
+          .apply([{ op: 'update', id: item.id, expectedVersion: item.version, inject: next }]);
+      }),
+    [run],
+  );
+
   const clearScope = useCallback(
     (entry: ScopeEntry) =>
       run(async () => {
@@ -166,6 +182,7 @@ export function useMemoryManager() {
     mcpNewCount,
     remove,
     togglePin,
+    toggleInject,
     clearScope,
     undo,
     undoLast,

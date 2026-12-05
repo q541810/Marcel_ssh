@@ -24,8 +24,9 @@ use rusqlite::{params, Connection, OptionalExtension, Transaction};
 use serde::{Deserialize, Serialize};
 
 use super::model::{
-    dedup_key, normalize_text, validate_scope, BatchContext, Kind, MemoryItem, MemoryOpRecord,
-    MemoryPatch, NewMemory, OpKind, ReflectionNote, Scope, ScopeRef, Source, WriteOp,
+    dedup_key, demotion_withheld, effective_inject, normalize_text, validate_scope, BatchContext,
+    Inject, Kind, MemoryItem, MemoryOpRecord, MemoryPatch, NewMemory, OpKind, ReflectionNote,
+    Scope, ScopeRef, Source, WriteOp, CONTENT_MAX_CHARS, DEMOTION_WITHHELD_REASON,
 };
 
 /// 每个作用域保留的「用户撤销过」条数上限（只留最近的；复盘提示词带它们，不能无限长）。
@@ -117,13 +118,14 @@ fn new_memory_id() -> String {
     id
 }
 
-const MEMORY_COLUMNS: &str = "id, scope, scope_key, kind, title, content, pinned, source, \
+const MEMORY_COLUMNS: &str = "id, scope, scope_key, kind, title, content, pinned, inject, source, \
      source_conversation_id, source_message_id, created_at, updated_at, version, is_new";
 
 fn row_to_item(row: &rusqlite::Row<'_>) -> rusqlite::Result<MemoryItem> {
     let scope: String = row.get(1)?;
     let kind: String = row.get(3)?;
-    let source: String = row.get(7)?;
+    let inject: String = row.get(7)?;
+    let source: String = row.get(8)?;
     Ok(MemoryItem {
         id: row.get(0)?,
         scope: Scope::parse(&scope).unwrap_or(Scope::User),
@@ -132,13 +134,15 @@ fn row_to_item(row: &rusqlite::Row<'_>) -> rusqlite::Result<MemoryItem> {
         title: row.get(4)?,
         content: row.get(5)?,
         pinned: row.get::<_, i64>(6)? != 0,
+        // 老库的列是迁移补的、默认 full；认不出的值同样按全文（宁可多带，不可丢信息）。
+        inject: Inject::parse(&inject).unwrap_or(Inject::Full),
         source: Source::parse(&source).unwrap_or(Source::User),
-        source_conversation_id: row.get(8)?,
-        source_message_id: row.get(9)?,
-        created_at: row.get(10)?,
-        updated_at: row.get(11)?,
-        version: row.get(12)?,
-        is_new: row.get::<_, i64>(13)? != 0,
+        source_conversation_id: row.get(9)?,
+        source_message_id: row.get(10)?,
+        created_at: row.get(11)?,
+        updated_at: row.get(12)?,
+        version: row.get(13)?,
+        is_new: row.get::<_, i64>(14)? != 0,
     })
 }
 
@@ -161,7 +165,7 @@ fn items_in_scope(conn: &Connection, scope: &ScopeRef) -> rusqlite::Result<Vec<M
 
 fn insert_item(conn: &Connection, item: &MemoryItem) -> rusqlite::Result<()> {
     conn.execute(
-        &format!("INSERT INTO memories ({MEMORY_COLUMNS}) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14)"),
+        &format!("INSERT INTO memories ({MEMORY_COLUMNS}) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15)"),
         params![
             item.id,
             item.scope.as_str(),
@@ -170,6 +174,7 @@ fn insert_item(conn: &Connection, item: &MemoryItem) -> rusqlite::Result<()> {
             item.title,
             item.content,
             item.pinned as i64,
+            item.inject.as_str(),
             item.source.as_str(),
             item.source_conversation_id,
             item.source_message_id,
@@ -185,7 +190,7 @@ fn insert_item(conn: &Connection, item: &MemoryItem) -> rusqlite::Result<()> {
 fn write_item(conn: &Connection, item: &MemoryItem) -> rusqlite::Result<()> {
     conn.execute(
         "UPDATE memories SET scope=?2, scope_key=?3, kind=?4, title=?5, content=?6, pinned=?7, \
-         source=?8, updated_at=?9, version=?10, is_new=?11 WHERE id=?1",
+         inject=?8, source=?9, updated_at=?10, version=?11, is_new=?12 WHERE id=?1",
         params![
             item.id,
             item.scope.as_str(),
@@ -194,6 +199,7 @@ fn write_item(conn: &Connection, item: &MemoryItem) -> rusqlite::Result<()> {
             item.title,
             item.content,
             item.pinned as i64,
+            item.inject.as_str(),
             item.source.as_str(),
             item.updated_at,
             item.version,
@@ -332,11 +338,15 @@ fn apply_one(
                 title,
                 content,
                 pinned,
+                inject,
                 source_conversation_id,
                 source_message_id,
             } = memory;
             validate_scope(*scope, scope_key).map_err(StoreError::Invalid)?;
-            let (title, content) = normalize_text(title, content).map_err(StoreError::Invalid)?;
+            // 归整成实际生效的档位再校验：正文上限跟着档位走，库里存的也恒等于生效的。
+            let inject = effective_inject(*inject, *pinned, *kind);
+            let (title, content) =
+                normalize_text(title, content, inject).map_err(StoreError::Invalid)?;
             let scope_ref = ScopeRef {
                 scope: *scope,
                 key: scope_key.clone(),
@@ -358,6 +368,7 @@ fn apply_one(
                 title,
                 content,
                 pinned: *pinned,
+                inject,
                 source: ctx.source,
                 source_conversation_id: source_conversation_id
                     .clone()
@@ -392,7 +403,15 @@ fn apply_one(
                     "对 {id} 的修改没有给出任何字段"
                 )));
             }
-            let mut after = apply_patch(&before, patch)?;
+            // 用户亲手记的条目，agent 与复盘不替他降成仅标题（判定在 `demotion_withheld`）：
+            // 改档不生效，其余字段照改；只想改档的就没什么可做的，直接说明原因。
+            let tier_locked = demotion_withheld(&before, patch, ctx.source);
+            if tier_locked && patch.is_tier_only() {
+                return Err(StoreError::Invalid(format!(
+                    "{id}：{DEMOTION_WITHHELD_REASON}"
+                )));
+            }
+            let mut after = apply_patch(&before, patch, tier_locked)?;
             if after.scope_ref() != before.scope_ref()
                 || dedup_key(&after.title) != dedup_key(&before.title)
             {
@@ -450,7 +469,12 @@ fn apply_one(
     }
 }
 
-fn apply_patch(before: &MemoryItem, patch: &MemoryPatch) -> StoreResult<MemoryItem> {
+/// `tier_locked`：这次改动里的改档被拦下了（见 [`demotion_withheld`]），`inject` 当没给。
+fn apply_patch(
+    before: &MemoryItem,
+    patch: &MemoryPatch,
+    tier_locked: bool,
+) -> StoreResult<MemoryItem> {
     let mut after = before.clone();
     if let Some(scope) = &patch.scope {
         validate_scope(scope.scope, &scope.key).map_err(StoreError::Invalid)?;
@@ -463,9 +487,32 @@ fn apply_patch(before: &MemoryItem, patch: &MemoryPatch) -> StoreResult<MemoryIt
     if let Some(pinned) = patch.pinned {
         after.pinned = pinned;
     }
+    if let (Some(inject), false) = (patch.inject, tier_locked) {
+        after.inject = inject;
+    }
+    // 置顶 / 改成偏好之后，原本的「仅标题」不再生效：存成实际生效的，管理页看到的不会是假的。
+    after.inject = effective_inject(after.inject, after.pinned, after.kind);
     let title = patch.title.as_deref().unwrap_or(&before.title);
     let content = patch.content.as_deref().unwrap_or(&before.content);
-    let (title, content) = normalize_text(title, content).map_err(StoreError::Invalid)?;
+    // 这一步不是主动改档，而是因为置顶 / 改成偏好被顶成全文的：正文若超过全文上限，
+    // 报错要点明原因，别让「点了一下置顶」得到一句没头没尾的「内容太长」。
+    let forced_full = before.carried() == Inject::Title
+        && after.inject == Inject::Full
+        && patch.inject != Some(Inject::Full);
+    let cc = content.chars().count();
+    if forced_full && cc > CONTENT_MAX_CHARS {
+        let (forced_by, undo) = if after.kind == Kind::Preference {
+            ("偏好", "改回原来的种类")
+        } else {
+            ("置顶的", "不置顶")
+        };
+        return Err(StoreError::Invalid(format!(
+            "{forced_by}记忆总是全文带给模型，而这条正文有 {cc} 字（全文上限 {CONTENT_MAX_CHARS} 字）：\
+             先精简正文，或者{undo}"
+        )));
+    }
+    let (title, content) =
+        normalize_text(title, content, after.inject).map_err(StoreError::Invalid)?;
     after.title = title;
     after.content = content;
     Ok(after)
@@ -502,6 +549,7 @@ impl MemoryStore {
                 title TEXT NOT NULL,
                 content TEXT NOT NULL,
                 pinned INTEGER NOT NULL DEFAULT 0,
+                inject TEXT NOT NULL DEFAULT 'full',
                 source TEXT NOT NULL,
                 source_conversation_id TEXT,
                 source_message_id TEXT,
@@ -584,6 +632,13 @@ impl MemoryStore {
         // 旧库的快照表没有 touched_at：补列（已有则忽略报错）。
         let _ = conn.execute(
             "ALTER TABLE memory_snapshots ADD COLUMN touched_at TEXT",
+            [],
+        );
+        // `memories.inject`：进系统提示词的方式（全文 / 仅标题）。老库补列，已有的条目
+        // 一律是 full——功能上线之前每条都是全文带入的，存量怎么重新分档交给用户发起的
+        // 整理助手，不在迁移里替他改数据。
+        let _ = conn.execute(
+            "ALTER TABLE memories ADD COLUMN inject TEXT NOT NULL DEFAULT 'full'",
             [],
         );
         // `memory_rejections.uid`：跨设备同步的稳定主键（自增 id 跨设备没意义）。
@@ -1304,10 +1359,380 @@ mod tests {
                 title: title.into(),
                 content: content.into(),
                 pinned: false,
+                inject: Inject::Full,
                 source_conversation_id: None,
                 source_message_id: None,
             },
         }
+    }
+
+    /// 可指定种类 / 置顶 / 注入方式的新增。
+    fn add_op_as(
+        scope: ScopeRef,
+        title: &str,
+        content: &str,
+        kind: Kind,
+        pinned: bool,
+        inject: Inject,
+    ) -> WriteOp {
+        WriteOp::Add {
+            memory: NewMemory {
+                scope: scope.scope,
+                scope_key: scope.key,
+                kind,
+                title: title.into(),
+                content: content.into(),
+                pinned,
+                inject,
+                source_conversation_id: None,
+                source_message_id: None,
+            },
+        }
+    }
+
+    fn set_inject(id: &str, inject: Inject) -> WriteOp {
+        WriteOp::Update {
+            id: id.into(),
+            expected_version: None,
+            patch: MemoryPatch {
+                inject: Some(inject),
+                ..Default::default()
+            },
+        }
+    }
+
+    #[test]
+    fn inject_round_trips_and_is_stored_as_what_actually_takes_effect() {
+        let s = MemoryStore::in_memory();
+        let host = ScopeRef::host("c1");
+        let rec = s
+            .apply(
+                &agent_ctx(),
+                &[add_op_as(
+                    host.clone(),
+                    "部署步骤",
+                    "长正文",
+                    Kind::Lesson,
+                    false,
+                    Inject::Title,
+                )],
+            )
+            .unwrap()
+            .remove(0);
+        let item = s.get(&rec.memory_id).unwrap().unwrap();
+        assert_eq!(item.inject, Inject::Title);
+        assert_eq!(item.carried(), Inject::Title);
+
+        // 置顶的、偏好的：即使写了 title 也存成 full，库里不留一个「看起来是仅标题、其实是全文」的假状态。
+        let pinned = s
+            .apply(
+                &agent_ctx(),
+                &[add_op_as(
+                    host.clone(),
+                    "置顶的",
+                    "x",
+                    Kind::Fact,
+                    true,
+                    Inject::Title,
+                )],
+            )
+            .unwrap()
+            .remove(0);
+        assert_eq!(
+            s.get(&pinned.memory_id).unwrap().unwrap().inject,
+            Inject::Full
+        );
+        let pref = s
+            .apply(
+                &agent_ctx(),
+                &[add_op_as(
+                    ScopeRef::user(),
+                    "回复语言",
+                    "x",
+                    Kind::Preference,
+                    false,
+                    Inject::Title,
+                )],
+            )
+            .unwrap()
+            .remove(0);
+        assert_eq!(
+            s.get(&pref.memory_id).unwrap().unwrap().inject,
+            Inject::Full
+        );
+
+        // 不写 inject 的老调用方 = full。
+        let plain = s
+            .apply(&agent_ctx(), &[add_op(host.clone(), "普通", "x")])
+            .unwrap()
+            .remove(0);
+        assert_eq!(
+            s.get(&plain.memory_id).unwrap().unwrap().inject,
+            Inject::Full
+        );
+
+        // 改档与撤销：撤销一次「改成仅标题」要把档位一起还原。
+        let user = BatchContext::new(Source::User, None);
+        let tier_change = s
+            .apply(&user, &[set_inject(&plain.memory_id, Inject::Title)])
+            .unwrap()
+            .remove(0);
+        assert_eq!(
+            s.get(&plain.memory_id).unwrap().unwrap().inject,
+            Inject::Title
+        );
+        s.revert_op(tier_change.id).unwrap();
+        assert_eq!(
+            s.get(&plain.memory_id).unwrap().unwrap().inject,
+            Inject::Full
+        );
+
+        // 偏好不能被降成仅标题（哪怕只改档位、不改种类）。
+        s.apply(&user, &[set_inject(&pref.memory_id, Inject::Title)])
+            .unwrap();
+        assert_eq!(
+            s.get(&pref.memory_id).unwrap().unwrap().inject,
+            Inject::Full
+        );
+        // 撤销置顶之后，之前存的「仅标题」不会自己冒回来：存的就是生效的。
+        s.apply(
+            &user,
+            &[WriteOp::Update {
+                id: pinned.memory_id.clone(),
+                expected_version: None,
+                patch: MemoryPatch {
+                    pinned: Some(false),
+                    ..Default::default()
+                },
+            }],
+        )
+        .unwrap();
+        assert_eq!(
+            s.get(&pinned.memory_id).unwrap().unwrap().inject,
+            Inject::Full
+        );
+    }
+
+    #[test]
+    fn the_agent_and_reflection_cannot_demote_what_the_user_wrote_himself() {
+        let s = MemoryStore::in_memory();
+        let user = BatchContext::new(Source::User, None);
+        let host = ScopeRef::host("c1");
+        let hand = s
+            .apply(&user, &[add_op(host.clone(), "我亲手记的", "原文")])
+            .unwrap()
+            .remove(0)
+            .memory_id;
+        let own = s
+            .apply(&agent_ctx(), &[add_op(host.clone(), "agent 记的", "原文")])
+            .unwrap()
+            .remove(0)
+            .memory_id;
+
+        // 只想改档：整条被拒，原因说给模型听；库里一个字没动——尤其不能把「用户亲手记的」
+        // 改写成 agent 记的（那之后它就不再受保护了）。
+        let err = s
+            .apply(&agent_ctx(), &[set_inject(&hand, Inject::Title)])
+            .unwrap_err();
+        assert!(err.to_string().contains(DEMOTION_WITHHELD_REASON), "{err}");
+        let item = s.get(&hand).unwrap().unwrap();
+        assert_eq!(item.carried(), Inject::Full);
+        assert_eq!(item.source, Source::User);
+        assert_eq!(item.version, 1);
+
+        // 后台复盘不经过 memory 工具、直接进库：必须在存储层就拦住。
+        let reflection = BatchContext::new(Source::Reflection, Some("c1".into()));
+        assert!(s
+            .apply(&reflection, &[set_inject(&hand, Inject::Title)])
+            .is_err());
+        let (_, failures) = s
+            .apply_lenient(&reflection, &[set_inject(&hand, Inject::Title)])
+            .unwrap();
+        assert_eq!(failures.len(), 1);
+        assert!(
+            failures[0].contains(DEMOTION_WITHHELD_REASON),
+            "{failures:?}"
+        );
+
+        // 用户点头的三类写入都放行：管理页、整理助手、外部 MCP 客户端。
+        for (i, ctx) in [
+            BatchContext::new(Source::User, None),
+            BatchContext::new(Source::Assistant, None),
+            BatchContext::new(Source::Mcp, None),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let id = s
+                .apply(&user, &[add_op(host.clone(), &format!("手记{i}"), "原文")])
+                .unwrap()
+                .remove(0)
+                .memory_id;
+            s.apply(&ctx, &[set_inject(&id, Inject::Title)]).unwrap();
+            assert_eq!(
+                s.get(&id).unwrap().unwrap().carried(),
+                Inject::Title,
+                "第 {i} 类写入应当能降档"
+            );
+        }
+
+        // 顺手带着降档一起来的：其余字段照改，只有档位不动。
+        let rec = s
+            .apply(
+                &reflection,
+                &[WriteOp::Update {
+                    id: hand.clone(),
+                    expected_version: None,
+                    patch: MemoryPatch {
+                        content: Some("复盘改写的结论".into()),
+                        inject: Some(Inject::Title),
+                        ..Default::default()
+                    },
+                }],
+            )
+            .unwrap()
+            .remove(0);
+        let item = s.get(&hand).unwrap().unwrap();
+        assert_eq!(item.content, "复盘改写的结论");
+        assert_eq!(item.carried(), Inject::Full);
+        assert_eq!(rec.before.as_ref().unwrap().version, 1);
+
+        // agent 自己记的条目，agent 能改档。
+        s.apply(&agent_ctx(), &[set_inject(&own, Inject::Title)])
+            .unwrap();
+        assert_eq!(s.get(&own).unwrap().unwrap().carried(), Inject::Title);
+    }
+
+    #[test]
+    fn long_content_is_only_allowed_for_title_only_entries() {
+        let s = MemoryStore::in_memory();
+        let host = ScopeRef::host("c1");
+        let long: String = "字".repeat(CONTENT_MAX_CHARS + 900);
+        // 全文带入放不下：错误里写明另一条出路。
+        let err = s
+            .apply(
+                &agent_ctx(),
+                &[add_op_as(
+                    host.clone(),
+                    "操作手册",
+                    &long,
+                    Kind::Fact,
+                    false,
+                    Inject::Full,
+                )],
+            )
+            .unwrap_err();
+        assert!(matches!(err, StoreError::Invalid(_)));
+        assert!(err.to_string().contains("inject=title"), "{}", err);
+        // 同一段正文改成仅标题就能存。
+        let rec = s
+            .apply(
+                &agent_ctx(),
+                &[add_op_as(
+                    host.clone(),
+                    "操作手册",
+                    &long,
+                    Kind::Fact,
+                    false,
+                    Inject::Title,
+                )],
+            )
+            .unwrap()
+            .remove(0);
+        // 之后想升成全文：先缩写。
+        let err = s
+            .apply(&agent_ctx(), &[set_inject(&rec.memory_id, Inject::Full)])
+            .unwrap_err();
+        assert!(err.to_string().contains("全文带入的上限"), "{}", err);
+        // 置顶会把仅标题顶成全文：报错要点明是因为置顶，而不是一句干巴巴的「内容太长」。
+        let err = s
+            .apply(
+                &agent_ctx(),
+                &[WriteOp::Update {
+                    id: rec.memory_id.clone(),
+                    expected_version: None,
+                    patch: MemoryPatch {
+                        pinned: Some(true),
+                        ..Default::default()
+                    },
+                }],
+            )
+            .unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("置顶的记忆总是全文带给模型"), "{msg}");
+        assert!(msg.contains("不置顶"), "{msg}");
+        // 同一次里把正文缩到上限内再置顶：可以，档位随之变成全文。
+        s.apply(
+            &agent_ctx(),
+            &[WriteOp::Update {
+                id: rec.memory_id.clone(),
+                expected_version: None,
+                patch: MemoryPatch {
+                    pinned: Some(true),
+                    content: Some("短正文".into()),
+                    ..Default::default()
+                },
+            }],
+        )
+        .unwrap();
+        let item = s.get(&rec.memory_id).unwrap().unwrap();
+        assert!(item.pinned);
+        assert_eq!(item.inject, Inject::Full);
+        // 仅标题自己也有上限。
+        let too_long = "字".repeat(super::super::model::TITLE_ONLY_CONTENT_MAX_CHARS + 1);
+        let err = s
+            .apply(
+                &agent_ctx(),
+                &[add_op_as(
+                    host,
+                    "超长",
+                    &too_long,
+                    Kind::Fact,
+                    false,
+                    Inject::Title,
+                )],
+            )
+            .unwrap_err();
+        assert!(err.to_string().contains("仅标题的上限"), "{}", err);
+    }
+
+    #[test]
+    fn old_database_without_the_inject_column_migrates_to_full() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("memory.db");
+        {
+            // 功能上线之前的表结构（没有 inject 列）+ 一条老记忆。
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE memories (
+                    id TEXT PRIMARY KEY, scope TEXT NOT NULL, scope_key TEXT NOT NULL,
+                    kind TEXT NOT NULL, title TEXT NOT NULL, content TEXT NOT NULL,
+                    pinned INTEGER NOT NULL DEFAULT 0, source TEXT NOT NULL,
+                    source_conversation_id TEXT, source_message_id TEXT,
+                    created_at TEXT NOT NULL, updated_at TEXT NOT NULL,
+                    version INTEGER NOT NULL DEFAULT 1, is_new INTEGER NOT NULL DEFAULT 0
+                );
+                INSERT INTO memories VALUES ('mold','host','c1','fact','老记忆','老正文',0,'agent',
+                    NULL,NULL,'2026-01-01T00:00:00Z','2026-01-01T00:00:00Z',3,0);",
+            )
+            .unwrap();
+        }
+        let s = MemoryStore::open(&path).unwrap();
+        let item = s.get("mold").unwrap().unwrap();
+        assert_eq!(item.inject, Inject::Full, "存量一律全文，迁移不替用户改档");
+        assert_eq!(item.version, 3);
+        // 新列可写可读。
+        s.apply(&agent_ctx(), &[set_inject("mold", Inject::Title)])
+            .unwrap();
+        assert_eq!(
+            MemoryStore::open(&path)
+                .unwrap()
+                .get("mold")
+                .unwrap()
+                .unwrap()
+                .inject,
+            Inject::Title
+        );
     }
 
     fn agent_ctx() -> BatchContext {

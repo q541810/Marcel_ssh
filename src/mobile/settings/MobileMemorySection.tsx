@@ -9,6 +9,8 @@ import { emptyRegistry, modelFullLabel } from '@/lib/llmRegistry';
 import {
   KIND_LABELS,
   SOURCE_LABELS,
+  effectiveInject,
+  injectLocked,
   relativeTime,
   scopeLabel,
   scopeOf,
@@ -221,6 +223,11 @@ function MobileManage({ manager }: { manager: MemoryManager }) {
             <SheetAction onClick={() => { const m = actionsFor; setActionsFor(null); void manager.togglePin(m); }}>
               {actionsFor.pinned ? '取消置顶' : '置顶'}
             </SheetAction>
+            {!injectLocked(actionsFor) && (
+              <SheetAction onClick={() => { const m = actionsFor; setActionsFor(null); void manager.toggleInject(m); }}>
+                {effectiveInject(actionsFor) === 'title' ? '改成全文带给 Agent' : '改成只带标题'}
+              </SheetAction>
+            )}
             <SheetAction danger onClick={() => { const m = actionsFor; setActionsFor(null); void manager.remove(m); }}>
               删除
             </SheetAction>
@@ -284,6 +291,14 @@ function MobileItem({ item, showScope, onOpen }: { item: MemoryItem; showScope: 
           {item.pinned && <Pin className="h-3 w-3 shrink-0 text-indigo-400" aria-label="置顶" />}
           <span className="min-w-0 flex-1 truncate text-body font-medium text-fg">{item.title}</span>
           {item.isNew && <span className="shrink-0 rounded bg-indigo-500/20 px-1.5 py-px text-caption text-indigo-300">新</span>}
+          {effectiveInject(item) === 'title' && (
+            <span
+              className="shrink-0 rounded bg-surface-raised px-1.5 py-px text-caption text-fg-tertiary"
+              aria-label="只带标题：提示词里只带这一行，细节由 Agent 需要时再取"
+            >
+              仅标题
+            </span>
+          )}
           <span className="shrink-0 rounded bg-surface-raised px-1.5 py-px text-caption text-fg-secondary">{KIND_LABELS[item.kind]}</span>
         </div>
         <p className="mt-1 line-clamp-2 break-words text-meta leading-relaxed text-fg-secondary">{item.content}</p>

@@ -9,7 +9,7 @@
 //!
 //! | 表 | 同步 | 说明 |
 //! |---|---|---|
-//! | `memories` | 是 | `is_new` / `version` 是每台设备自己的（Local） |
+//! | `memories` | 是 | `inject`（全文 / 仅标题）跟着条目走；`is_new` / `version` 是每台设备自己的（Local） |
 //! | `memory_rejections` | 是 | 用户拒绝过的记忆，别的设备也别再提 |
 //! | `reflection_progress` | 是，**特殊合并** | 取 `anchor_created_at` 更晚的，不是后写者赢 |
 //! | `reflection_notes` | 是 | 跟着会话走 |
@@ -62,6 +62,9 @@ pub static MEMORY_TABLES: &[RowTable] = &[
             shared("title"),
             shared("content"),
             shared("pinned"),
+            // 进系统提示词的方式（全文 / 仅标题）：在哪台设备上定的，每台设备都按它渲染。
+            // 老版本设备不认识这一列，会原样留在 `extra_json` 里跟着行走，不会把它弄丢。
+            shared("inject"),
             shared("source"),
             shared("source_conversation_id"),
             shared("source_message_id"),

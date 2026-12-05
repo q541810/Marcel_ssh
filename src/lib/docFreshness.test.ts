@@ -31,6 +31,11 @@ const STALE_PHRASES: { pattern: RegExp; current: string }[] = [
     current:
       '浮层建在 MobileSheet / MobileFullscreenPage / MobileStackPage 上会自动登记返回键，不要再手动登记；只有手搓浮层才要自己 registerBackHandler。',
   },
+  {
+    // 2026-12-05：正文上限跟着注入方式走，不再是一刀切的 600 字。
+    pattern: /正文最多 600 字/,
+    current: '正文上限看档位：全文带入（inject=full）最多 600 字，仅标题（inject=title）最多 2000 字。',
+  },
 ];
 
 describe('文档不过时：已知过期措辞不得再出现在描述当前事实的文档里', () => {

@@ -15,9 +15,44 @@ export type MemoryScope = 'user' | 'group' | 'host';
 export type MemoryKind = 'preference' | 'fact' | 'lesson' | 'change';
 export type MemorySource = 'user' | 'agent' | 'reflection' | 'assistant' | 'mcp';
 
-/** 标题 / 正文上限：与后端 `TITLE_MAX_CHARS` / `CONTENT_MAX_CHARS` 一致（超长后端拒绝，不截断）。 */
+/**
+ * 注入方式：这条记忆进系统提示词时带多少（后端 `memory/model.rs` 的 `Inject`）。
+ * - `full`  整条进每一次请求；
+ * - `title` 只带一行标题，细节由 Agent 用回忆工具按需取。
+ *
+ * 这是「带多少」的唯一权威——记忆段没有字数预算，不会因为总量大就把全文降成标题。
+ */
+export type MemoryInject = 'full' | 'title';
+
+/** 标题 / 正文上限：与后端 `TITLE_MAX_CHARS` / `CONTENT_MAX_CHARS` / `TITLE_ONLY_CONTENT_MAX_CHARS` 一致（超长后端拒绝，不截断）。 */
 export const MEMORY_TITLE_MAX = 60;
 export const MEMORY_CONTENT_MAX = 600;
+/** 仅标题档的正文上限：不进提示词，长一点没关系。 */
+export const MEMORY_TITLE_ONLY_CONTENT_MAX = 2000;
+
+export const INJECT_LABELS: Record<MemoryInject, string> = {
+  full: '全文带入',
+  title: '仅标题',
+};
+
+/** 这一档的正文上限。 */
+export function contentMaxFor(inject: MemoryInject): number {
+  return inject === 'title' ? MEMORY_TITLE_ONLY_CONTENT_MAX : MEMORY_CONTENT_MAX;
+}
+
+/**
+ * 这条记忆的注入方式是不是锁死的。权威在后端 `memory/model.rs` 的 `effective_inject`：
+ * 置顶的和偏好（规矩）永远是全文——前者是用户亲手要它每次都被看到，后者漏掉半句就是违反
+ * 用户的规矩。这里只为把开关置灰并说明原因，判定必须和后端保持一致。
+ */
+export function injectLocked(item: Pick<MemoryItem, 'pinned' | 'kind'>): boolean {
+  return item.pinned || item.kind === 'preference';
+}
+
+/** 实际生效的注入方式（锁死的那两类恒为全文）。 */
+export function effectiveInject(item: Pick<MemoryItem, 'pinned' | 'kind' | 'inject'>): MemoryInject {
+  return injectLocked(item) ? 'full' : item.inject;
+}
 
 export interface ScopeRef {
   scope: MemoryScope;
@@ -32,6 +67,8 @@ export interface MemoryItem {
   title: string;
   content: string;
   pinned: boolean;
+  /** 进系统提示词的方式；后端存的就是实际生效的（置顶 / 偏好恒为 full）。 */
+  inject: MemoryInject;
   source: MemorySource;
   sourceConversationId: string | null;
   sourceMessageId: string | null;
@@ -82,6 +119,7 @@ export interface MemoryPatch {
   kind?: MemoryKind;
   scope?: ScopeRef;
   pinned?: boolean;
+  inject?: MemoryInject;
 }
 
 export type MemoryWriteOp =
@@ -93,6 +131,7 @@ export type MemoryWriteOp =
       title: string;
       content: string;
       pinned?: boolean;
+      inject?: MemoryInject;
     }
   | ({ op: 'update'; id: string; expectedVersion?: number } & MemoryPatch)
   | { op: 'delete'; id: string; expectedVersion?: number };
@@ -102,8 +141,8 @@ export interface MemoryOverview {
   summaries: ScopeSummary[];
 }
 
-/** 一条记忆实际让模型看到多少：正文都在提示词里 / 只有标题（细节靠 memory_recall 查）。 */
-export type Carried = 'full' | 'title';
+/** 一条记忆实际让模型看到多少：正文都在提示词里 / 只有标题（细节靠 memory_recall 取）。与档位同一个形状。 */
+export type Carried = MemoryInject;
 
 export interface InjectedMemories {
   items: MemoryItem[];
@@ -117,8 +156,11 @@ export interface InjectedMemories {
   elsewhere: number;
   /** 每条实际带入的程度。不在表里 = 没带。 */
   carried: Record<string, Carried>;
-  /** 属于这台机器、但提示词放不下没带的老条目数（模型仍能用 memory_recall 搜到）。 */
-  leftOut: number;
+  /**
+   * 模型这一轮收到的「长期记忆」段共多少字。记忆段没有字数预算、带多少全看各条的档位，
+   * 体积只能靠看得见来管：涨得离谱就去管理页把条目改成仅标题或删掉。
+   */
+  sectionChars: number;
   enabled: boolean;
 }
 
@@ -197,6 +239,12 @@ export const KIND_HINTS: Record<MemoryKind, string> = {
 };
 
 export const KIND_ORDER: readonly MemoryKind[] = ['preference', 'fact', 'lesson', 'change'];
+
+/** 两档各适合什么：与提示词 `templates/memory/记忆准则.hbs` 里的选档判据同一口径。 */
+export const INJECT_HINTS: Record<MemoryInject, string> = {
+  full: '整条放进每次请求。几乎每次在这台机器上干活都用得上的细节选这个，最多 600 字',
+  title: '只放标题，细节 Agent 需要时再取。只有重做某件具体的事时才用得上的细节选这个，最多 2000 字',
+};
 
 export const SOURCE_LABELS: Record<MemorySource, string> = {
   user: '你',

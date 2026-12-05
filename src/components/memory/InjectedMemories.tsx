@@ -18,6 +18,9 @@ interface ListProps {
  *
  * 列表区自己滚动，「管理记忆」钉在底部——记忆多了入口也不会被挤到几屏之外。
  * 桌面弹层的高度由外层限定（本组件填满剩余空间）；手机底部面板没有固定高度，所以这里自己限高。
+ *
+ * 顶上一行报体积（共几条、多少字、全文几条、仅标题几条）：记忆段没有字数预算、带多少全看
+ * 各条的档位，体积只能靠看得见来管——涨得离谱时去管理页把条目改成仅标题或删掉。
  */
 export function InjectedMemoryList({ data, error, focus, mobile = false, onNavigate }: ListProps) {
   const connections = useConnectionStore((s) => s.connections);
@@ -34,7 +37,9 @@ export function InjectedMemoryList({ data, error, focus, mobile = false, onNavig
     );
   }
 
-  const titleOnly = groups.some((g) => g.items.some((e) => e.carried === 'title'));
+  const titleCount = groups.reduce((n, g) => n + g.items.filter((e) => e.carried === 'title').length, 0);
+  const fullCount = groups.reduce((n, g) => n + g.items.filter((e) => e.carried !== 'title').length, 0);
+  const titleOnly = titleCount > 0;
 
   return (
     <div className="flex min-h-0 flex-1 flex-col gap-2">
@@ -47,8 +52,14 @@ export function InjectedMemoryList({ data, error, focus, mobile = false, onNavig
           {data.frozen
             ? '这段对话开始时带给 Agent 的记忆。之后新记的从下一段对话起生效；你手动改的下一轮就生效。'
             : '下一轮（或新对话）起会带给 Agent 的记忆。'}
-          {titleOnly && '标「仅标题」的，Agent 只看到标题，要细节得自己去查。'}
+          {titleOnly && '标「仅标题」的，提示词里只放标题，细节 Agent 需要时再取。'}
         </p>
+        {groups.length > 0 && (
+          <p className="text-meta text-fg-tertiary">
+            共 {data.items.length} 条 · {data.sectionChars} 字（全文 {fullCount} 条
+            {titleCount > 0 ? `，仅标题 ${titleCount} 条` : ''}）
+          </p>
+        )}
         {groups.length === 0 ? (
           <p className="leading-relaxed text-fg-secondary">
             {data.frozen && data.pending > 0
@@ -65,11 +76,6 @@ export function InjectedMemoryList({ data, error, focus, mobile = false, onNavig
         {data.pending > 0 && (
           <p className="leading-relaxed text-fg-tertiary">
             另有 {data.pending} 条是这段对话开始后才记下的，下一段对话起会带上（压缩上下文后也会刷新）。
-          </p>
-        )}
-        {data.leftOut > 0 && (
-          <p className="leading-relaxed text-fg-tertiary">
-            另有 {data.leftOut} 条太多放不进提示词，没有带入；Agent 需要时能搜到。
           </p>
         )}
         {data.elsewhere > 0 && (
