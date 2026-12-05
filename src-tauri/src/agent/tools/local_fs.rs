@@ -19,7 +19,7 @@
 //!    `data::atomic_write` 与 `commands::sftp::stream_download_single_file`）。
 //!    覆盖已存在文件还要**还原原权限位**：tmp 是新建文件（umask 默认权限），
 //!    rename 之后目标会继承它——0600 的密钥/凭据文件被悄悄放宽成 0644 是安全
-//!    回归。远端同类路径也专门保了这件事（`commands::sftp::commit_remote_temp_file`
+//!    回归。远端同类路径也专门保了这件事（`ssh::sftp_atomic::commit_remote_temp_file`
 //!    → `restore_remote_permissions`）。
 //! 3. 读只接受**普通文件**（`is_file`）：目录、设备、FIFO、套接字一律拒绝。
 //!    设备/FIFO 的 `len()` 恒为 0，只挡 `is_dir` 会让 `/dev/zero` 或用户目录里的
@@ -34,7 +34,7 @@ use crate::agent::tools::sftp_transfer::{
     blacklisted, ensure_parent_creatable, reject_non_disk_prefix, resolve_against_ancestors,
     validate_file_name, LocalPathPolicy,
 };
-use crate::commands::sftp::has_utf8_bom;
+use crate::ssh::sftp_atomic::has_utf8_bom;
 use crate::error::AppError;
 
 // ────────────────────────────── 错误文案 ──────────────────────────────

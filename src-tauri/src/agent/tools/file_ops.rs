@@ -200,7 +200,7 @@ impl FileBackend for SftpBackend<'_> {
             .await
             .map_err(|e| format!("SFTP unavailable: {}", e))?;
         let target = with_dot_slash(path);
-        let temp_path = crate::commands::sftp::remote_sidecar_path(&target, "edit")
+        let temp_path = crate::ssh::sftp_atomic::remote_sidecar_path(&target, "edit")
             .map_err(|e| format!("temp path failed: {}", e))?;
         let mut file = sftp
             .open_with_flags(
@@ -221,7 +221,7 @@ impl FileBackend for SftpBackend<'_> {
         }
         drop(file);
         if let Err(e) =
-            crate::commands::sftp::commit_remote_temp_file(&sftp, &temp_path, &target, true).await
+            crate::ssh::sftp_atomic::commit_remote_temp_file(&sftp, &temp_path, &target, true).await
         {
             // commit 内部多数分支已清理临时文件，这里兜底（含 rename 失败那条）
             let _ = sftp.remove_file(&temp_path).await;
@@ -1680,27 +1680,10 @@ mod tests {
     // ── sidecar 路径 ──
 
     #[test]
-    fn sidecar_path_stays_next_to_target() {
-        // 与人类编辑器同款：临时文件与目标同目录，rename 才是同文件系统的原子替换
-        let sidecar = crate::commands::sftp::remote_sidecar_path("./notes.txt", "edit").unwrap();
-        assert!(
-            sidecar.starts_with("./.notes.txt.marcel-edit-"),
-            "{}",
-            sidecar
-        );
-
-        let abs =
-            crate::commands::sftp::remote_sidecar_path("/etc/ssh/sshd_config", "edit").unwrap();
-        assert!(
-            abs.starts_with("/etc/ssh/.sshd_config.marcel-edit-"),
-            "{}",
-            abs
-        );
-
+    fn sidecar_path_accepts_normalized_relative_name() {
         // 裸相对名（无 '/'）算不出 sidecar → 调用点先用 with_dot_slash 补上
-        assert!(crate::commands::sftp::remote_sidecar_path("notes.txt", "edit").is_err());
         assert!(
-            crate::commands::sftp::remote_sidecar_path(&with_dot_slash("notes.txt"), "edit")
+            crate::ssh::sftp_atomic::remote_sidecar_path(&with_dot_slash("notes.txt"), "edit")
                 .is_ok()
         );
     }

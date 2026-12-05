@@ -3,6 +3,7 @@ pub(crate) mod connect_config;
 pub mod key_material;
 pub mod key_store;
 pub mod known_hosts;
+pub(crate) mod sftp_atomic;
 pub(crate) mod sftp_extract;
 
 mod client;

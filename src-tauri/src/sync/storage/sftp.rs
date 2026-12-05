@@ -309,7 +309,7 @@ fn join_abs(root: &str, rel: &str) -> String {
 
 /// 同目录下的隐藏 sidecar 路径（临时文件 / 被挪开的旧文件），沿用应用里其它 SFTP 写入的命名。
 fn sidecar(path: &str, label: &str) -> Result<String, Fail> {
-    crate::commands::sftp::remote_sidecar_path(path, label)
+    crate::ssh::sftp_atomic::remote_sidecar_path(path, label)
         .map_err(|e| Fail::Err(StorageError::Other(format!("无法生成临时文件名：{e}"))))
 }
 

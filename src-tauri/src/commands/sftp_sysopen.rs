@@ -29,7 +29,7 @@ use crate::emit_event;
 use crate::error::AppError;
 use crate::util::validate_sftp_remote_path;
 
-use super::{commit_remote_temp_file, remote_sidecar_path};
+use crate::ssh::sftp_atomic::{commit_remote_temp_file, remote_sidecar_path};
 
 const SYSOPEN_MAX_BYTES: u64 = 512 * 1024 * 1024;
 /// 单个 SSH 会话同时「用系统方式打开」的文件数上限。超过则拒绝，
