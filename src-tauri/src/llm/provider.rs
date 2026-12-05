@@ -127,6 +127,20 @@ pub struct LlmMessage {
     /// 不会打断提示词缓存。
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub sent_at: Option<chrono::DateTime<chrono::Utc>>,
+    /// Responses 协议的「回程票」：这一轮模型返回的**原始输出条目**（JSON 文本，
+    /// 形态见 `llm::responses_replay::ProviderOutput`），里面带加密的思考条目与
+    /// 条目 id。下一轮请求由 Responses 适配器按规则决定回传哪些；chat/completions
+    /// 不读它。
+    ///
+    /// 跟着助手消息落库（`messages.provider_output_json`），**永不序列化**：不进
+    /// 请求体（由适配器逐条翻译）、不进前端、不进任何快照。
+    #[serde(skip, default)]
+    pub provider_output: Option<String>,
+    /// 这次请求做过「回程票被拒 → 丢票重发」的修复：列的是**被作废的回程票所在的
+    /// 库行 id**（`messages.id`）。只有 Responses 适配器会填，常态是空。agent loop
+    /// 据此把这些行上的票清掉（内存 + 库），否则之后每个请求都要先被拒一次再修。
+    #[serde(skip, default)]
+    pub invalidated_provider_outputs: Vec<String>,
 }
 
 /// 时间标记里的星期。
@@ -195,6 +209,8 @@ impl LlmMessage {
             db_id_known: false,
             estimate_cache: Default::default(),
             sent_at: None,
+            provider_output: None,
+            invalidated_provider_outputs: Vec::new(),
         }
     }
 
@@ -211,6 +227,8 @@ impl LlmMessage {
             db_id_known: false,
             estimate_cache: Default::default(),
             sent_at: None,
+            provider_output: None,
+            invalidated_provider_outputs: Vec::new(),
         }
     }
 
@@ -227,11 +245,13 @@ impl LlmMessage {
             db_id_known: false,
             estimate_cache: Default::default(),
             sent_at: None,
+            provider_output: None,
+            invalidated_provider_outputs: Vec::new(),
         }
     }
 
     /// 发给模型的文本：`sent_at` 有值的用户消息在正文前补一行时间标记，其余原样。
-    /// 请求体构建（`stream_common::build_request_content`）是唯一调用方——标记不进内存
+    /// 请求体构建（`stream_common::build_request_content`，两种协议共用）是唯一调用方——标记不进内存
     /// 里的 `content`，也就不会被落库或显示。
     pub fn request_text(&self) -> std::borrow::Cow<'_, str> {
         match (self.role == LlmRole::User, self.sent_at) {
@@ -400,7 +420,11 @@ impl Default for LlmConfig {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "lowercase")]
 pub enum ProviderType {
+    /// OpenAI Chat Completions（`{base}/chat/completions`），所有「OpenAI 兼容」渠道。
     OpenAI,
+    /// OpenAI Responses 接口（`{base}/responses`）。
+    #[serde(rename = "openai-responses")]
+    OpenAiResponses,
 }
 
 /// Tool definition passed to the LLM for function calling.

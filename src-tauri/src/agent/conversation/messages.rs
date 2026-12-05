@@ -36,6 +36,9 @@ pub(super) const MESSAGES_COLUMNS: &[&str] = &[
     // 跨设备同步来的图片引用（blob 名 / 来源设备，T3 写入）。必须留在末尾：新列只能
     // 往后加，插在中间会让 `map_stored_message` 的位置下标整体错位。
     "synced_images_json",
+    // Responses 协议的「回程票」：模型这一轮返回的原始输出条目（加密思考条目等），
+    // 下一轮请求带回接口。同样只能往后加。
+    "provider_output_json",
 ];
 
 /// `SELECT <全部列> FROM messages` 用的列清单（拼一次复用，别每处各写一遍）。
@@ -100,6 +103,10 @@ pub struct StoredMessage {
     /// 前端验证版本、结构和重组一致性，缺失或损坏时仍按 content 展示。
     #[serde(default)]
     pub user_input_json: Option<String>,
+    /// Responses 协议的「回程票」（`LlmMessage::provider_output` 的落库形态）。
+    /// **永不序列化**：只给请求投影读，不进前端、不进任何快照。
+    #[serde(skip)]
+    pub provider_output_json: Option<String>,
 }
 
 /// 活跃消息段加载结果（用于首次加载会话时从最新 Compaction Checkpoint 开始切片）。
@@ -426,6 +433,7 @@ impl ConversationDb {
                 .flatten()
                 .filter(|raw| TurnState::from_db_str(raw).is_some()),
             user_input_json: row.get(10).ok(),
+            provider_output_json: row.get(12).ok(),
         })
     }
 
@@ -543,7 +551,9 @@ impl ConversationDb {
                 // `begin_turn_state` / `set_message_turn_state` 事后 UPDATE。
                 None::<&str>,
                 user_input_json,
-                // 同步来的图片引用由 T3 落库；本机新建的消息没有。
+                // 同步来的图片引用由 T3 落地；本机新建的消息没有。
+                None::<&str>,
+                // 回程票由 agent loop 在这一行落库后单独写（见 `set_message_provider_output`）。
                 None::<&str>,
             ),
         )?;
@@ -563,7 +573,42 @@ impl ConversationDb {
             image_paths_json: image_paths_json.map(String::from),
             turn_state: None,
             user_input_json: user_input_json.map(String::from),
+            provider_output_json: None,
         })
+    }
+
+    /// 把 Responses 协议的「回程票」写到一条已落库的助手消息上。
+    ///
+    /// 与插行分开两步是刻意的：插行走的是 `MESSAGES_COLUMNS` 拼出的统一语句、被很多
+    /// 调用方共用，而回程票只有 agent loop 的两个助手落库点需要。中间崩溃顶多丢一张
+    /// 票（下一轮照常请求，只是模型接不上那一步的思考），不会留下坏数据。
+    pub fn set_message_provider_output(
+        &self,
+        message_id: &str,
+        provider_output_json: &str,
+    ) -> RusqliteResult<usize> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "UPDATE messages SET provider_output_json = ?1 WHERE id = ?2",
+            rusqlite::params![provider_output_json, message_id],
+        )
+    }
+
+    /// 作废回程票：把这些行上的票清掉（密文被服务端拒绝后调用，票留着只会让之后
+    /// 每个请求都先被拒一次）。行不存在、本来就没有票都是无操作。
+    pub fn clear_provider_outputs(&self, message_ids: &[String]) -> RusqliteResult<usize> {
+        if message_ids.is_empty() {
+            return Ok(0);
+        }
+        let placeholders = std::iter::repeat("?")
+            .take(message_ids.len())
+            .collect::<Vec<_>>()
+            .join(", ");
+        let sql =
+            format!("UPDATE messages SET provider_output_json = NULL WHERE id IN ({placeholders})");
+        let params: Vec<&str> = message_ids.iter().map(String::as_str).collect();
+        let conn = self.conn.lock().unwrap();
+        conn.execute(&sql, rusqlite::params_from_iter(params))
     }
 
     /// 回合开始：把锚点行（回合首条 user 消息）标成 `running`。
@@ -834,21 +879,38 @@ impl ConversationDb {
     ) -> RusqliteResult<()> {
         let mut conn = self.conn.lock().unwrap();
         let tx = conn.transaction()?;
-        // 旧客户端快照不认识新字段。整体替换前先保留同 id 的附件快照，
+        // 旧客户端快照不认识新字段。整体替换前先保留同 id 的附件快照与回程票，
         // 避免「缺失」被 DELETE + INSERT 解释成清空；正文仍以传入快照为准。
-        let existing_inputs: std::collections::HashMap<String, String> =
-            if messages.iter().any(|m| m.user_input_json.is_none()) {
-                let mut stmt = tx.prepare(
-                    "SELECT id, user_input_json FROM messages
-                     WHERE conversation_id = ?1 AND user_input_json IS NOT NULL",
-                )?;
-                let rows = stmt.query_map([conversation_id], |row| {
-                    Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
-                })?;
-                rows.collect::<RusqliteResult<_>>()?
-            } else {
-                std::collections::HashMap::new()
-            };
+        let mut existing_inputs: std::collections::HashMap<String, String> =
+            std::collections::HashMap::new();
+        let mut existing_outputs: std::collections::HashMap<String, String> =
+            std::collections::HashMap::new();
+        if messages
+            .iter()
+            .any(|m| m.user_input_json.is_none() || m.provider_output_json.is_none())
+        {
+            let mut stmt = tx.prepare(
+                "SELECT id, user_input_json, provider_output_json FROM messages
+                 WHERE conversation_id = ?1
+                   AND (user_input_json IS NOT NULL OR provider_output_json IS NOT NULL)",
+            )?;
+            let rows = stmt.query_map([conversation_id], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, Option<String>>(1)?,
+                    row.get::<_, Option<String>>(2)?,
+                ))
+            })?;
+            for row in rows {
+                let (id, user_input, provider_output) = row?;
+                if let Some(value) = user_input {
+                    existing_inputs.insert(id.clone(), value);
+                }
+                if let Some(value) = provider_output {
+                    existing_outputs.insert(id, value);
+                }
+            }
+        }
         tx.execute(
             "DELETE FROM messages WHERE conversation_id = ?1",
             [conversation_id],
@@ -880,6 +942,10 @@ impl ConversationDb {
                     // （`StoredMessage` 未暴露），保留本机已有的值——与 user_input_json
                     // 同口径：旧客户端的快照不能把新字段清空。
                     Option::<String>::None,
+                    // 回程票同口径：快照里有就照搬，没有就保留本机已有的值。
+                    m.provider_output_json
+                        .clone()
+                        .or_else(|| existing_outputs.get(&m.id).cloned()),
                 ),
             )?;
         }
@@ -1587,6 +1653,53 @@ mod tests {
         );
     }
 
+    /// 回程票（Responses 协议）：`StoredMessage` **永不把它序列化出去**（这个结构会被
+    /// 命令直接回给前端）；旧客户端的整体替换快照里没有票时保留本机已有的值；作废
+    /// 就是清成 NULL，对不存在的行是无操作。
+    #[test]
+    fn provider_output_stays_backend_only_and_survives_snapshot_replace() {
+        let db = create_test_db();
+        let conv = db.create_conversation("conn_1", "ticket").expect("conv");
+        let saved = db
+            .save_message(
+                &conv.id,
+                "assistant",
+                "好",
+                "2026-01-01T00:00:00Z",
+                None,
+                None,
+            )
+            .expect("save");
+        assert!(saved.provider_output_json.is_none(), "普通保存不带票");
+
+        let ticket = r#"{"model":"m","base_url":"https://x/v1","items":[]}"#;
+        db.set_message_provider_output(&saved.id, ticket)
+            .expect("set");
+        let row = db.load_messages(&conv.id).expect("load").remove(0);
+        assert_eq!(row.provider_output_json.as_deref(), Some(ticket));
+        let json = serde_json::to_string(&row).unwrap();
+        assert!(
+            !json.contains("providerOutput") && !json.contains("base_url"),
+            "回程票不进序列化: {json}"
+        );
+
+        // 旧客户端的整体替换快照：同一行、没有票 → 本机已有的票不能被清空
+        let mut stale = row.clone();
+        stale.provider_output_json = None;
+        db.replace_messages(&conv.id, &[stale]).expect("replace");
+        let kept = db.load_messages(&conv.id).expect("load").remove(0);
+        assert_eq!(kept.provider_output_json.as_deref(), Some(ticket));
+
+        // 作废：清成 NULL；不存在的 id 是无操作
+        let cleared = db
+            .clear_provider_outputs(&[saved.id.clone(), "missing".into()])
+            .expect("clear");
+        assert_eq!(cleared, 1);
+        let gone = db.load_messages(&conv.id).expect("load").remove(0);
+        assert!(gone.provider_output_json.is_none());
+        assert_eq!(db.clear_provider_outputs(&[]).expect("noop"), 0);
+    }
+
     /// `MESSAGES_COLUMNS` 必须与**实际 schema**（建表 + 迁移跑完后的表）逐列一致、且顺序相同。
     ///
     /// 这条守的是「加了列却忘了更新列清单」：`MESSAGES_COLUMNS` 是 SELECT/INSERT 的
@@ -1673,7 +1786,19 @@ mod tests {
             )
             .expect("late");
 
+        // 回程票：落库后单独写（agent loop 的做法）
+        let ticket = r#"{"model":"m","base_url":"https://x/v1","items":[]}"#;
+        db.set_message_provider_output(&early.id, ticket)
+            .expect("set early ticket");
+        db.set_message_provider_output(&late.id, ticket)
+            .expect("set late ticket");
+
         let assert_rich = |m: &StoredMessage, what: &str| {
+            assert_eq!(
+                m.provider_output_json.as_deref(),
+                Some(ticket),
+                "{what}: provider output"
+            );
             assert_eq!(
                 m.tool_calls_json.as_deref(),
                 Some(tools),
@@ -1742,17 +1867,20 @@ mod tests {
             let plain = db
                 .create_conversation("conn_2", "no-checkpoint")
                 .expect("conv2");
-            db.save_message_with_user_input(
-                &plain.id,
-                "assistant",
-                "唯一一条",
-                "2026-01-01T00:00:00Z",
-                Some(tools),
-                Some(reasoning),
-                Some(images),
-                Some(user_input),
-            )
-            .expect("plain msg");
+            let plain_msg = db
+                .save_message_with_user_input(
+                    &plain.id,
+                    "assistant",
+                    "唯一一条",
+                    "2026-01-01T00:00:00Z",
+                    Some(tools),
+                    Some(reasoning),
+                    Some(images),
+                    Some(user_input),
+                )
+                .expect("plain msg");
+            db.set_message_provider_output(&plain_msg.id, ticket)
+                .expect("set plain ticket");
             let active = db.load_active_messages(&plain.id).expect("active plain");
             assert_eq!(active.messages.len(), 1);
             assert_rich(&active.messages[0], "load_active_messages(无卡片)");

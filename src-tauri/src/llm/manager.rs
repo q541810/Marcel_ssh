@@ -7,6 +7,7 @@ use crate::error::AppError;
 use crate::llm::error::{parse_retry_conditions, RequestPhase, RetryCondition};
 use crate::llm::openai::OpenAiProvider;
 use crate::llm::provider::{LlmConfig, LlmMessage, LlmProvider, ProviderType, ToolDefinition};
+use crate::llm::responses::OpenAiResponsesProvider;
 use crate::llm::stream_common::TextSink;
 use crate::llm::streaming::StreamEvent;
 use crate::llm::transport::ModelInfo;
@@ -43,6 +44,9 @@ pub struct LlmManager {
 fn build_provider(config: &LlmConfig) -> Result<Box<dyn LlmProvider>, AppError> {
     match config.provider_type {
         ProviderType::OpenAI => Ok(Box::new(OpenAiProvider::new(config.clone())?)),
+        ProviderType::OpenAiResponses => {
+            Ok(Box::new(OpenAiResponsesProvider::new(config.clone())?))
+        }
     }
 }
 

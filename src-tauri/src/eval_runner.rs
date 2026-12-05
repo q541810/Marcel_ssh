@@ -300,6 +300,7 @@ fn build_settings(job: &EvalJob) -> Result<AppSettings, String> {
         base_url: job.model_base_url.clone(),
         api_key: job.model_token.clone(),
         enabled: true,
+        ..Default::default()
     }];
     registry.models = vec![model];
     registry.slots = ModelSlots {

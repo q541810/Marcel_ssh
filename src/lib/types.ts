@@ -782,7 +782,13 @@ export interface NetPolicy {
   retryOnTimeout: boolean;
 }
 
-/** 一个 OpenAI 兼容的服务接入点（渠道）：OpenRouter / DeepSeek / 硅基流动 / Ollama / OpenAI 官方等。 */
+/**
+ * 渠道的接口协议（与后端 `llm::registry::ApiProtocol` 同值）。
+ * `chat-completions` = OpenAI 兼容接口（默认）；`responses` = OpenAI 的新接口。
+ */
+export type ApiProtocol = 'chat-completions' | 'responses';
+
+/** 一个模型服务的接入点（渠道）：OpenRouter / DeepSeek / 硅基流动 / Ollama / OpenAI 官方等。 */
 export interface ChannelConfig {
   /** 稳定唯一 ID（uuid）。 */
   id: string;
@@ -794,6 +800,12 @@ export interface ChannelConfig {
   apiKey?: string;
   /** 是否启用。禁用的渠道不可被解析使用。 */
   enabled: boolean;
+  /**
+   * 接口协议（`ApiProtocol` 的取值）。缺失或不认识的值 = 默认的 Chat Completions
+   * ——读取一律经 `lib/llmRegistry` 的 `channelApiProtocol`，别在别处比较字面量。
+   * 类型写成 string 是刻意的：别的设备可能用更新的版本写来新的取值。
+   */
+  apiProtocol?: string;
 }
 
 /** 渠道下的一个具体模型条目。 */

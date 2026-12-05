@@ -61,6 +61,7 @@ fn settings_sample() -> Value {
                 "name": "渠道",
                 "kind": "openai",
                 "baseUrl": "https://example.com",
+                "apiProtocol": "chat-completions",
                 "models": [{
                     "id": "m-1",
                     "name": "模型",

@@ -30,6 +30,7 @@ messages	image_paths_json	local
 messages	turn_state	shared
 messages	user_input_json	shared
 messages	synced_images_json	shared
+messages	provider_output_json	shared
 #	messages	pk=id alias=None mass_delete=0 parent=conversation_id → conversations
 plans	task_id	shared
 plans	conversation_id	shared

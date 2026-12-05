@@ -14,8 +14,13 @@ import {
   dedupeModelEntries,
   mergeChannelModels,
   shiftChannel,
+  API_PROTOCOL_CHAT,
+  API_PROTOCOL_OPTIONS,
+  API_PROTOCOL_RESPONSES,
+  apiProtocolEndpoint,
+  channelApiProtocol,
 } from './llmRegistry';
-import type { LlmRegistry, ModelEntry } from './types';
+import type { ChannelConfig, LlmRegistry, ModelEntry } from './types';
 
 function regWithTwoModels(): LlmRegistry {
   const r = emptyRegistry();
@@ -321,5 +326,53 @@ describe('shiftChannel — 渠道手动排序', () => {
     expect(next.slots.summarizerModelId).toBe(m.id);
     expect(next.models).toEqual(r.models);
     expect(next.subagentModels).toEqual(r.subagentModels);
+  });
+});
+
+describe('渠道接口协议', () => {
+  const channelWith = (apiProtocol?: string): ChannelConfig => ({
+    id: 'c',
+    name: 'n',
+    baseUrl: 'https://x/v1',
+    enabled: true,
+    ...(apiProtocol === undefined ? {} : { apiProtocol }),
+  });
+
+  it('缺失、空串、不认识的取值都当 Chat Completions（与后端 from_config_value 同口径）', () => {
+    expect(channelApiProtocol(undefined)).toBe(API_PROTOCOL_CHAT);
+    expect(channelApiProtocol(channelWith())).toBe(API_PROTOCOL_CHAT);
+    expect(channelApiProtocol(channelWith(''))).toBe(API_PROTOCOL_CHAT);
+    // 别的设备用更新的版本写来的取值：不炸，当默认
+    expect(channelApiProtocol(channelWith('anthropic-messages'))).toBe(API_PROTOCOL_CHAT);
+    expect(channelApiProtocol(channelWith('chat-completions'))).toBe(API_PROTOCOL_CHAT);
+    expect(channelApiProtocol(channelWith('responses'))).toBe(API_PROTOCOL_RESPONSES);
+  });
+
+  it('新建渠道默认 Chat Completions', () => {
+    expect(createChannel('DeepSeek', 'https://api.deepseek.com/v1').apiProtocol).toBe(
+      API_PROTOCOL_CHAT,
+    );
+  });
+
+  it('下拉两个协议各一项、取值与后端同值、都带一句「选了会怎样」', () => {
+    expect(API_PROTOCOL_OPTIONS.map((o) => o.value)).toEqual([
+      'chat-completions',
+      'responses',
+    ]);
+    for (const option of API_PROTOCOL_OPTIONS) {
+      expect(option.label).toBeTruthy();
+      expect(option.hint).toBeTruthy();
+    }
+  });
+
+  it('给人看的请求地址 = Base URL 去尾斜杠 + 协议路径', () => {
+    expect(apiProtocolEndpoint('https://api.openai.com/v1/', 'responses')).toBe(
+      'https://api.openai.com/v1/responses',
+    );
+    expect(apiProtocolEndpoint(' https://api.deepseek.com/v1// ', 'chat-completions')).toBe(
+      'https://api.deepseek.com/v1/chat/completions',
+    );
+    // Base URL 还没填：只显示路径，不凭空拼出主机名
+    expect(apiProtocolEndpoint('', 'responses')).toBe('/responses');
   });
 });

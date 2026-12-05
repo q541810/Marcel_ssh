@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeAll, afterAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { ChannelConfig, LlmRegistry, ModelEntry } from '@/lib/types';
 import { createModel, emptyRegistry } from '@/lib/llmRegistry';
 import ChannelEditModal from './ChannelEditModal';
@@ -168,5 +168,68 @@ describe('渠道模型草稿重名校验', () => {
     expect(document.body.textContent).toContain(`该渠道下模型「${modelName}」已存在`);
     await act(async () => button('保存渠道').click());
     expect(saved[0]).toHaveLength(1);
+  });
+});
+
+describe('渠道接口协议', () => {
+  // `ui/Select` 展开后会把当前项滚进视野；jsdom 没有这个方法，补一个空实现。
+  beforeAll(() => {
+    Object.defineProperty(HTMLElement.prototype, 'scrollIntoView', {
+      configurable: true,
+      value: vi.fn(),
+    });
+  });
+  afterAll(() => {
+    delete (HTMLElement.prototype as Partial<HTMLElement>).scrollIntoView;
+  });
+
+  // 老渠道：没有 apiProtocol 字段
+  const channel: ChannelConfig = {
+    id: 'c1',
+    name: 'OpenAI',
+    baseUrl: 'https://api.openai.com/v1/',
+    enabled: true,
+  };
+  const registry = (): LlmRegistry => ({ ...emptyRegistry(), channels: [channel] });
+
+  async function openEditor(saved: ChannelConfig[]) {
+    await act(async () => root.render(
+      <ChannelEditModal
+        open
+        onClose={() => {}}
+        channel={channel}
+        registry={registry()}
+        channelHasKey={false}
+        onSave={(ch) => saved.push(ch)}
+        onDelete={() => {}}
+      />,
+    ));
+    await act(async () => { await Promise.resolve(); });
+  }
+
+  const protocolTrigger = () =>
+    document.body.querySelector<HTMLButtonElement>('button[aria-label="接口协议"]')!;
+
+  it('老渠道显示默认的 Chat Completions，并让人看到请求会发到哪；保存时写上默认值', async () => {
+    const saved: ChannelConfig[] = [];
+    await openEditor(saved);
+    expect(protocolTrigger().textContent).toContain('Chat Completions');
+    expect(document.body.textContent).toContain('https://api.openai.com/v1/chat/completions');
+    await act(async () => { button('保存渠道').click(); });
+    expect(saved[0].apiProtocol).toBe('chat-completions');
+  });
+
+  it('切到 Responses：请求地址跟着变，保存的是 responses', async () => {
+    const saved: ChannelConfig[] = [];
+    await openEditor(saved);
+    await act(async () => { protocolTrigger().click(); });
+    const options = [...document.body.querySelectorAll<HTMLElement>('[role="option"]')];
+    expect(options.map((el) => el.getAttribute('aria-selected'))).toEqual(['true', 'false']);
+    // `ui/Select` 的选项在 pointerdown 时选中（和 `QuickCommandPanel` 的测试同一个手法）
+    await act(async () => { options[1].dispatchEvent(new PointerEvent('pointerdown', { bubbles: true })); });
+    expect(protocolTrigger().textContent).toContain('Responses');
+    expect(document.body.textContent).toContain('https://api.openai.com/v1/responses');
+    await act(async () => { button('保存渠道').click(); });
+    expect(saved[0].apiProtocol).toBe('responses');
   });
 });

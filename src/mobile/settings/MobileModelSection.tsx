@@ -3,7 +3,7 @@ import { useModelRecommendation } from '@/lib/useModelRecommendation';
 import { RECOMMENDED_FIELD_LABELS, type RecommendedField } from '@/lib/modelCatalog';
 import { ChevronDown, ChevronUp, Loader2 } from 'lucide-react';
 import { useSettingsStore } from '@/stores/settingsStore';
-import type { AgentModeSettings, ChannelConfig, LlmRegistry, ModelEntry, ModelInfo, NetPolicy, SubagentModelChoice } from '@/lib/types';
+import type { AgentModeSettings, ApiProtocol, ChannelConfig, LlmRegistry, ModelEntry, ModelInfo, NetPolicy, SubagentModelChoice } from '@/lib/types';
 import { llmListModels, getLlmChannelHeaders, saveLlmChannelHeaders, deleteLlmChannelApiKey } from '@/lib/tauri';
 import HeaderPairEditor from '@/components/settings/HeaderPairEditor';
 import { type HeaderPair, headersToPairs, pairsToHeaders } from '@/lib/channelHeaders';
@@ -27,8 +27,13 @@ import {
   shiftChannel,
   findModel,
   modelReasoningEfforts,
+  API_PROTOCOL_OPTIONS,
+  API_PROTOCOL_RESPONSES,
+  apiProtocolEndpoint,
+  channelApiProtocol,
 } from '@/lib/llmRegistry';
 import MobileSheet from '../ui/MobileSheet';
+import MobileSelect from '../ui/MobileSelect';
 import { MobileSettingRow } from './MobileSettingRow';
 
 const inputClass =
@@ -450,6 +455,8 @@ function MobileChannelEditorSheet({
   const [name, setName] = useState(channel?.name ?? '');
   const [baseUrl, setBaseUrl] = useState(channel?.baseUrl ?? '');
   const [enabled, setEnabled] = useState(channel?.enabled ?? true);
+  // 这个接入点说哪种协议（缺失 / 不认识的值 = 默认的 Chat Completions）
+  const [apiProtocol, setApiProtocol] = useState<ApiProtocol>(channelApiProtocol(channel));
   const [apiKeyInput, setApiKeyInput] = useState('');
   // 用户点了「清除」：保存渠道时才真正删掉已存密钥，取消不生效。
   const [clearKey, setClearKey] = useState(false);
@@ -510,6 +517,7 @@ function MobileChannelEditorSheet({
       name: trimmed,
       baseUrl: trimmedUrl,
       enabled,
+      apiProtocol,
     };
     const newKey = apiKeyInput.trim();
     if (newKey) {
@@ -597,6 +605,20 @@ function MobileChannelEditorSheet({
             spellCheck={false}
             className={inputClass}
           />
+        </div>
+        <div>
+          <label className="mb-1 block text-meta text-fg-secondary">接口协议</label>
+          <MobileSelect
+            ariaLabel="接口协议"
+            title="选择接口协议"
+            value={apiProtocol}
+            onChange={setApiProtocol}
+            options={API_PROTOCOL_OPTIONS}
+            className={inputClass}
+          />
+          <p className="mt-1 text-caption text-fg-tertiary">
+            请求发到 <span className="font-mono">{apiProtocolEndpoint(baseUrl, apiProtocol)}</span>
+          </p>
         </div>
         <div>
           <label className="mb-1 block text-meta text-fg-secondary">API Key</label>
@@ -1154,6 +1176,12 @@ export function MobileModelSection() {
                         {!ch.enabled && (
                           <span className="rounded bg-zinc-700 px-1.5 py-0.5 text-caption text-fg-secondary">
                             已禁用
+                          </span>
+                        )}
+                        {/* 默认协议（Chat Completions）不打标，免得每行都挂着同样的标签 */}
+                        {channelApiProtocol(ch) === API_PROTOCOL_RESPONSES && (
+                          <span className="rounded bg-fill-soft px-1.5 py-0.5 text-caption text-fg-secondary">
+                            Responses
                           </span>
                         )}
                       </div>

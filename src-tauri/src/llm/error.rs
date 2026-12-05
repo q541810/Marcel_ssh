@@ -30,6 +30,16 @@ pub enum LlmError {
     #[error("LLM 流式响应解析失败: {0}")]
     ParseError(String),
 
+    /// 模型服务在**流式响应途中**自己报的错（Responses 的 `response.failed` /
+    /// `error` 事件：首包已到、HTTP 200，错在事件里）。`transient` = 限流 / 过载 /
+    /// 服务端内部错误——重发同一个请求有机会成功；参数错、鉴权错不是。
+    #[error("模型服务在响应途中报错{}: {message}", optional_code(code))]
+    StreamFailed {
+        code: Option<String>,
+        message: String,
+        transient: bool,
+    },
+
     /// 用户取消
     #[error("LLM 请求已取消")]
     Cancelled,
@@ -63,6 +73,11 @@ impl LlmError {
             return match self {
                 LlmError::Network(_) => true,
                 LlmError::Timeout { .. } => retry_on_timeout,
+                // 中途的限流 / 过载 / 服务端错误与断线同一类：请求无状态，整轮重发安全，
+                // 已上屏的半截内容由 `Retrying { discard_partial: true }` 撤掉。
+                LlmError::StreamFailed {
+                    transient: true, ..
+                } => true,
                 _ => false,
             };
         }
@@ -72,10 +87,16 @@ impl LlmError {
             LlmError::Timeout { .. } => retry_on_timeout,
             LlmError::Network(_) => true,
             LlmError::ParseError(_) => false,
+            LlmError::StreamFailed { transient, .. } => *transient,
             LlmError::Cancelled => false,
             LlmError::Config(_) => false,
         }
     }
+}
+
+/// 错误码的展示形态：` [code]`，没有码就空串。
+fn optional_code(code: &Option<String>) -> String {
+    code.as_ref().map(|c| format!(" [{c}]")).unwrap_or_default()
 }
 
 impl From<LlmError> for AppError {

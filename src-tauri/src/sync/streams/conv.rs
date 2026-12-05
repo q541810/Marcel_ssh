@@ -200,6 +200,13 @@ pub static CONV_TABLES: &[RowTable] = &[
                 name: "synced_images_json",
                 scope: ColumnScope::Shared,
             },
+            // Responses 协议的「回程票」（加密思考条目）。同步：换一台设备接着同一个
+            // 会话干活时，模型仍能接上之前的思考；密文绑定模型与服务，对端不同源时
+            // 请求投影会丢掉它，不会被拒。
+            RowColumn {
+                name: "provider_output_json",
+                scope: ColumnScope::Shared,
+            },
         ],
         parent: Some(("conversation_id", "conversations")),
         alias: rows::AliasColumn::None,

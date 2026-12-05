@@ -325,6 +325,7 @@ fn isolated_state_with(
                 base_url: model_url.into(),
                 api_key: "scripted-test-token".into(),
                 enabled: true,
+                ..Default::default()
             }],
             models: vec![ModelEntry {
                 id: MODEL_ID.into(),

@@ -114,6 +114,7 @@ settings	llmConfig / retryHttpStatuses	local
 settings	llmConfig / retryOnTimeout	local
 settings	llmConfig / vision	local
 settings	llmRegistry / channels / (顺序)	shared
+settings	llmRegistry / channels / * / apiProtocol	shared
 settings	llmRegistry / channels / * / baseUrl	shared
 settings	llmRegistry / channels / * / enabled	shared
 settings	llmRegistry / channels / * / id	shared

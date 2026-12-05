@@ -1162,6 +1162,7 @@ mod tests {
             image_paths_json: None,
             turn_state: None,
             user_input_json: None,
+            provider_output_json: None,
         }
     }
 

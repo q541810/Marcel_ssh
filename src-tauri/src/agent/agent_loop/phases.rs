@@ -476,6 +476,11 @@ pub(super) async fn request_round_reply(
 
     match result {
         Ok(msg) => {
+            // Responses 协议做过「回程票被拒 → 丢票重发」：把这批作废的票从内存与库里
+            // 清掉，后续请求不再带着它们先被拒一次（见 `llm::responses_replay`）。
+            if !msg.invalidated_provider_outputs.is_empty() {
+                persister.invalidate_provider_outputs(messages, &msg.invalidated_provider_outputs);
+            }
             // 一轮成功响应重置溢出恢复预算（对齐 DSH：assistant/message 重置）
             *overflow_retries = 0;
             RoundOutcome::Reply(msg)
@@ -682,6 +687,8 @@ pub(super) async fn finish_text_reply(
         cleaned_msg.db_id = Some(db_id.clone());
         // 落库 id 已广播（下方 emit）→ 对前端可见，pressure 压缩可用作锚点。
         cleaned_msg.db_id_known = true;
+        // Responses 的回程票（没有票时是空操作）
+        persister.attach_provider_output(&cleaned_msg);
         // 广播库内 id：前端 live 消息（临时 UUID）据此对上库内身份，
         // 分叉等「拿 live 消息定位」的功能不再依赖会话重载。
         super::emit_message_saved(
@@ -866,6 +873,8 @@ pub(super) fn persist_assistant_tool_calls(
         // 调用方（agent loop）落库后立刻广播 messageSaved → 前端可见。
         assistant_msg.db_id_known = true;
     }
+    // Responses 的回程票（没有票时是空操作）
+    persister.attach_provider_output(&assistant_msg);
     messages.push(assistant_msg);
     db_id
 }

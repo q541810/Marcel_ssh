@@ -82,7 +82,60 @@ impl Default for NetPolicy {
     }
 }
 
-/// 一个 OpenAI 兼容的服务接入点（渠道）。
+/// 渠道说哪种「协议」：一个接入点（Base URL）一种，**不按模型名猜、不自动切换**。
+///
+/// 落盘与同步用的是字符串（见 [`ChannelConfig::api_protocol`]），这里只在解析后用。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ApiProtocol {
+    /// OpenAI Chat Completions（`/chat/completions`）：所有「OpenAI 兼容」渠道，默认。
+    ChatCompletions,
+    /// OpenAI Responses（`/responses`）：OpenAI 的新接口；GPT-5.4 起的推理模型带
+    /// 思考强度调工具、GPT-6 Astra / 6.1 Sol 调工具，只有它支持。
+    Responses,
+}
+
+impl ApiProtocol {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::ChatCompletions => "chat-completions",
+            Self::Responses => "responses",
+        }
+    }
+
+    fn parse(raw: &str) -> Option<Self> {
+        match raw {
+            "chat-completions" => Some(Self::ChatCompletions),
+            "responses" => Some(Self::Responses),
+            _ => None,
+        }
+    }
+
+    /// 从落盘值解析。空 = 默认；**不认识的值当默认处理并记一条 warn**——渠道配置
+    /// 跨设备同步，新版本写入的新取值不能让这台设备的整份设置解析失败。
+    pub fn from_config_value(raw: &str) -> Self {
+        let raw = raw.trim();
+        if raw.is_empty() {
+            return Self::ChatCompletions;
+        }
+        Self::parse(raw).unwrap_or_else(|| {
+            log::warn!(
+                "渠道的接口协议 \"{}\" 不认识，按 Chat Completions 处理",
+                raw
+            );
+            Self::ChatCompletions
+        })
+    }
+
+    /// 这次请求该用哪个协议适配器。
+    pub fn provider_type(self) -> ProviderType {
+        match self {
+            Self::ChatCompletions => ProviderType::OpenAI,
+            Self::Responses => ProviderType::OpenAiResponses,
+        }
+    }
+}
+
+/// 一个模型服务的接入点（渠道）：OpenAI 兼容的 Chat Completions，或 OpenAI 的 Responses。
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase", default)]
 pub struct ChannelConfig {
@@ -99,6 +152,13 @@ pub struct ChannelConfig {
     /// 是否启用。禁用的渠道不可被任何槽位解析到。
     #[serde(default = "default_true")]
     pub enabled: bool,
+    /// 接口协议（[`ApiProtocol::as_str`] 的取值；空 = 默认的 Chat Completions）。
+    ///
+    /// **刻意存字符串而不是枚举**：渠道配置跨设备同步，老版本不认识这个键会直接
+    /// 忽略（不会解析失败）；这台设备读到更新的版本写来的、自己不认识的取值时，
+    /// 也只当默认处理（见 [`ApiProtocol::from_config_value`]），不炸。
+    #[serde(default)]
+    pub api_protocol: String,
 }
 
 impl Default for ChannelConfig {
@@ -109,6 +169,7 @@ impl Default for ChannelConfig {
             base_url: String::new(),
             api_key: String::new(),
             enabled: true,
+            api_protocol: String::new(),
         }
     }
 }
@@ -145,7 +206,7 @@ pub struct ModelEntry {
     pub reasoning_efforts: Vec<String>,
     /// 「非首位系统消息转为普通消息」：开启后，构建请求体时把消息列表里
     /// **不在第一位**的 system 消息以 user 角色发送并加声明前缀（见
-    /// `openai::DEMOTED_SYSTEM_NOTICE`），供「系统消息必须位于开头」的严格
+    /// `stream_common::DEMOTED_SYSTEM_NOTICE`），供「系统消息必须位于开头」的严格
     /// chat template 后端（如按 Qwen 模板渲染的服务）使用。只改发出去的
     /// 形状，内存消息/落库/前端展示不受影响。默认关。
     #[serde(default)]
@@ -364,10 +425,12 @@ impl LlmRegistry {
         }
         if channel.base_url.trim().is_empty() {
             return Err(AppError::Llm(format!(
-                "渠道 \"{}\" 未配置 Base URL，请前往设置填写 OpenAI 兼容端点",
+                "渠道 \"{}\" 未配置 Base URL，请前往设置填写接口地址",
                 channel.name
             )));
         }
+        // 接口协议：按渠道配置选适配器；不认识的值在 from_config_value 里回落默认。
+        let api_protocol = ApiProtocol::from_config_value(&channel.api_protocol);
         // API Key：内存（预热/迁移回填）优先，缺失时兜底读 keychain。
         let api_key = if !channel.api_key.is_empty() {
             channel.api_key.clone()
@@ -409,7 +472,7 @@ impl LlmRegistry {
                 }
             };
         let config = LlmConfig {
-            provider_type: ProviderType::OpenAI,
+            provider_type: api_protocol.provider_type(),
             api_key,
             model: model.model_name.clone(),
             base_url: Some(channel.base_url.trim().to_string()),
@@ -744,6 +807,7 @@ pub fn migrate_legacy_settings(settings: &mut AppSettings) -> bool {
                 base_url,
                 api_key: legacy.api_key.clone(),
                 enabled: true,
+                api_protocol: String::new(),
             };
             let model = ModelEntry {
                 id: model_id.clone(),
@@ -848,6 +912,7 @@ mod tests {
             base_url: "https://api.deepseek.com/v1".into(),
             api_key: "sk-test".into(),
             enabled: true,
+            ..Default::default()
         });
         r.models.push(ModelEntry {
             id: "m-1".into(),
@@ -1145,6 +1210,7 @@ mod tests {
             base_url: "https://api.deepseek.com/v1".into(),
             api_key: "sk".into(),
             enabled: true,
+            ..Default::default()
         });
         settings.llm_registry.models.push(ModelEntry {
             id: model_id.clone(),
@@ -1218,6 +1284,50 @@ mod tests {
         assert!(json.contains("demoteNonLeadingSystem\":true"));
         let parsed: LlmRegistry = serde_json::from_str(&json).unwrap();
         assert!(parsed.models[0].demote_non_leading_system);
+    }
+
+    /// 渠道的接口协议：缺省（老配置没有这个键）= Chat Completions；写 `responses`
+    /// 就走 Responses 适配器；**不认识的取值照常解析、当默认处理**——渠道配置跨设备
+    /// 同步，别的设备写了新取值不能让这台设备的设置解析失败。
+    #[test]
+    fn channel_api_protocol_defaults_and_picks_the_adapter() {
+        let mut r = sample_registry();
+        assert_eq!(r.channels[0].api_protocol, "");
+        // 老版本写的 JSON：没有 apiProtocol 键
+        let parsed: LlmRegistry = serde_json::from_str(
+            r#"{"channels":[{"id":"c","name":"n","baseUrl":"https://x/v1"}],"models":[],"slots":{},"netPolicy":{}}"#,
+        )
+        .unwrap();
+        assert_eq!(parsed.channels[0].api_protocol, "");
+
+        // 缺省 → Chat Completions
+        assert_eq!(
+            r.resolve_default().unwrap().config.provider_type,
+            ProviderType::OpenAI
+        );
+        // Responses：落盘写 apiProtocol: "responses"，读回来仍选 Responses 适配器
+        r.channels[0].api_protocol = "responses".into();
+        let json = serde_json::to_string(&r).unwrap();
+        assert!(json.contains("\"apiProtocol\":\"responses\""), "{json}");
+        assert_eq!(
+            r.resolve_default().unwrap().config.provider_type,
+            ProviderType::OpenAiResponses
+        );
+        let parsed: LlmRegistry = serde_json::from_str(&json).unwrap();
+        assert_eq!(parsed.channels[0].api_protocol, "responses");
+        // 显式写默认值
+        r.channels[0].api_protocol = "chat-completions".into();
+        assert_eq!(
+            r.resolve_default().unwrap().config.provider_type,
+            ProviderType::OpenAI
+        );
+        // 未来版本写来的新取值：不炸，当默认
+        let future = r#"{"channels":[{"id":"c","name":"n","baseUrl":"https://x/v1","apiProtocol":"anthropic-messages"}],"models":[],"slots":{},"netPolicy":{}}"#;
+        let parsed: LlmRegistry = serde_json::from_str(future).unwrap();
+        assert_eq!(
+            ApiProtocol::from_config_value(&parsed.channels[0].api_protocol),
+            ApiProtocol::ChatCompletions
+        );
     }
 
     #[test]

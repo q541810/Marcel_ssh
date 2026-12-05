@@ -113,6 +113,8 @@ impl ConversationDb {
                 None::<&str>,
                 // synced_images_json：压缩卡不带图片
                 None::<&str>,
+                // provider_output_json：压缩卡不是模型的输出，没有回程票
+                None::<&str>,
             ),
         )?;
         // 插卡与顶会话同事务（见 `touch_at`）。

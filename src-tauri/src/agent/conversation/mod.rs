@@ -227,6 +227,17 @@ impl ConversationDb {
             log::info!("Migration complete: synced_images_json column added");
         }
 
+        // Responses 协议的「回程票」：推理模型调工具后返回的加密思考条目（JSON 文本），
+        // 下一轮请求原样带回接口（规则见 `llm::responses_replay`）。只有 Responses 渠道
+        // 会写，chat/completions 恒 NULL。必须加在 `MESSAGES_COLUMNS` 末尾（按位读）。
+        if !column_exists(&conn, "messages", "provider_output_json") {
+            conn.execute(
+                "ALTER TABLE messages ADD COLUMN provider_output_json TEXT",
+                [],
+            )
+            .map_err(|e| ConversationError::SchemaError { source: e })?;
+        }
+
         // Migration: add parent_conversation_id for subagent (subagent tool) conversations.
         // 旧库先 ALTER 加列，再无条件建索引（新库建表已带列，这里补索引）。
         if !column_exists(&conn, "conversations", "parent_conversation_id") {

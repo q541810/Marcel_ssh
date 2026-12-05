@@ -1,6 +1,7 @@
 import { useState, useEffect } from 'react';
 import Modal from '@/components/ui/Modal';
 import Button from '@/components/ui/Button';
+import Select from '@/components/ui/Select';
 import Toggle from '@/components/ui/Toggle';
 import ModelListModal from './ModelListModal';
 import ModelEditModal, { type ModelDraft } from './ModelEditModal';
@@ -9,13 +10,16 @@ import { type HeaderPair, headersToPairs, pairsToHeaders } from '@/lib/channelHe
 import { useSettingsStore } from '@/stores/settingsStore';
 import { getLlmChannelHeaders, saveLlmChannelHeaders, deleteLlmChannelApiKey } from '@/lib/tauri';
 import { getErrorMessage } from '@/lib/errors';
-import type { ChannelConfig, LlmRegistry, ModelEntry } from '@/lib/types';
+import type { ApiProtocol, ChannelConfig, LlmRegistry, ModelEntry } from '@/lib/types';
 import {
   modelsOfChannel,
   modelLabel,
   createModel,
   duplicateChannelName,
   duplicateModelName,
+  API_PROTOCOL_OPTIONS,
+  apiProtocolEndpoint,
+  channelApiProtocol,
 } from '@/lib/llmRegistry';
 
 interface Props {
@@ -37,6 +41,8 @@ export interface ChannelDraft {
   name: string;
   baseUrl: string;
   enabled: boolean;
+  /** 这个接入点说哪种协议（默认 Chat Completions；读取经 `channelApiProtocol`）。 */
+  apiProtocol: ApiProtocol;
 }
 
 const inputClass =
@@ -83,11 +89,13 @@ export default function ChannelEditModal({
               name: channel.name,
               baseUrl: channel.baseUrl ?? '',
               enabled: channel.enabled,
+              apiProtocol: channelApiProtocol(channel),
             }
           : {
               name: '',
               baseUrl: '',
               enabled: true,
+              apiProtocol: channelApiProtocol(undefined),
             },
       );
       // 编辑已有渠道：载入其现有模型；新建：空列表
@@ -148,6 +156,7 @@ export default function ChannelEditModal({
       name,
       baseUrl,
       enabled: draft.enabled,
+      apiProtocol: draft.apiProtocol,
     };
     const newKey = apiKeyInput.trim();
     if (newKey) {
@@ -261,6 +270,21 @@ export default function ChannelEditModal({
               placeholder="https://api.deepseek.com/v1（必填）"
               className={inputClass}
             />
+          </div>
+          <div>
+            <label className="block text-meta text-fg-secondary mb-1">接口协议</label>
+            <Select
+              ariaLabel="接口协议"
+              value={draft.apiProtocol}
+              onChange={(v) => setDraft({ ...draft, apiProtocol: v })}
+              options={API_PROTOCOL_OPTIONS}
+            />
+            <p className="mt-1 text-caption text-fg-tertiary">
+              请求发到{' '}
+              <span className="font-mono">
+                {apiProtocolEndpoint(draft.baseUrl, draft.apiProtocol)}
+              </span>
+            </p>
           </div>
           <div>
             <label className="block text-meta text-fg-secondary mb-1">API Key</label>

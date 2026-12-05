@@ -1,0 +1,1092 @@
+//! OpenAI Responses 接口的适配器（`{base}/responses`）。
+//!
+//! # 它做什么
+//!
+//! 把 Marcel 的消息与工具清单翻成 Responses 的请求体，把流式事件翻成通用的
+//! [`StreamEvent`]。请求体与 chat/completions 的对应关系：
+//!
+//! | chat/completions | Responses |
+//! |---|---|
+//! | `messages[]`（system/user/assistant/tool） | `input[]` 条目（`{role, content}` / `function_call` / `function_call_output`） |
+//! | `tools[].function{name,…}` | 扁平的 `{type:"function", name, …}` |
+//! | `tool_calls[].id` | `call_id`（同一个值，工具结果靠它回指） |
+//! | `max_tokens` | `max_output_tokens` |
+//! | 顶层 `reasoning_effort` | `reasoning.effort` |
+//! | （无） | `store: false`（恒发）、`include`（仅推理请求） |
+//!
+//! # 三条协议级规矩
+//!
+//! - **无状态**：永远发 `store:false`，不发 `previous_response_id`。对话由 Marcel 自己
+//!   管理与回放，服务商那边不留任何东西。
+//! - **回程票**：推理模型调工具后返回的加密思考条目，随助手消息落库、下一轮回传
+//!   （规则见 [`crate::llm::responses_replay`]）。被拒时丢票重发**一次**并把作废
+//!   的票报给上层清掉。
+//! - **系统消息角色**：推理请求用 `developer`，其余用 `system`（与 `@ai-sdk/openai`
+//!   的做法一致；OpenAI 的推理模型以 `developer` 为规范写法）。
+//!
+//! `extra_body` 仍然原样并入顶层（用户显式写的东西不替他改），唯一翻译的是 Marcel
+//! 自己注入的 `reasoning_effort`。
+use futures::StreamExt;
+use serde_json::{json, Value};
+use tokio::sync::mpsc;
+
+use crate::llm::error::{format_reqwest_error, LlmError, RequestPhase};
+use crate::llm::provider::{LlmConfig, LlmMessage, LlmProvider, LlmRole, ToolDefinition};
+use crate::llm::responses_replay::{
+    assistant_replay, is_encrypted_rejection, is_reasoning_request, normalize_base_url,
+    AssistantReplay, DEFAULT_BASE_URL, ENCRYPTED_REASONING_INCLUDE,
+};
+use crate::llm::responses_stream::ResponsesStream;
+use crate::llm::stream_common::{
+    build_request_content, prefix_demoted_system_notice, RequestContent, TextSink,
+};
+use crate::llm::streaming::StreamEvent;
+use crate::llm::transport::{take_sse_lines, LlmHttp, ModelInfo};
+
+/// 历史里的空工具名在协议上不合法：发出时用固定占位（ZCode 的
+/// `docs/model-tool-call-validation.md` 里 openai 一栏的做法）。它不是保留名，
+/// 只是让请求能发出去，模型看到的仍是「没有这个工具」。
+const EMPTY_TOOL_NAME_PLACEHOLDER: &str = "empty_tool_name";
+/// 空正文的用户消息在序列化边界补的固定占位（附件拆走后可能留下空 user）。
+const NO_USER_CONTENT: &str = "(no content)";
+
+pub struct OpenAiResponsesProvider {
+    http: LlmHttp,
+}
+
+impl OpenAiResponsesProvider {
+    pub fn new(config: LlmConfig) -> Result<Self, LlmError> {
+        Ok(Self {
+            http: LlmHttp::new(config)?,
+        })
+    }
+
+    pub fn config(&self) -> &LlmConfig {
+        self.http.config()
+    }
+
+    pub async fn list_models(&self) -> Result<Vec<ModelInfo>, LlmError> {
+        self.http.list_models().await
+    }
+
+    /// 一次请求（含「回程票被拒 → 丢票重发一次」的自修复，不占 manager 的重试预算）。
+    pub async fn execute_stream(
+        &self,
+        messages: &[LlmMessage],
+        tools: &[ToolDefinition],
+        event_tx: &mpsc::UnboundedSender<StreamEvent>,
+        sink: Option<TextSink<'_>>,
+        max_tokens: Option<u32>,
+    ) -> (Result<LlmMessage, LlmError>, RequestPhase) {
+        let url = self.http.url("/responses");
+        let config = self.config();
+        let (body, tickets) = match build_request_body(config, messages, tools, max_tokens, false) {
+            Ok(plan) => plan,
+            Err(e) => {
+                return (
+                    Err(LlmError::ParseError(format!("序列化请求体失败: {}", e))),
+                    RequestPhase::Probing,
+                )
+            }
+        };
+
+        let (result, phase) = self
+            .stream_once(&url, body, event_tx, sink, messages.len())
+            .await;
+
+        // 规则 4：带着回程票被拒，丢票重发一次。
+        if !tickets.db_ids.is_empty() {
+            if let Err(LlmError::HttpStatus { status: 400, body }) = &result {
+                if is_encrypted_rejection(400, body) {
+                    log::warn!(
+                        "Responses 回程票被服务端拒绝，丢票重发一次（作废 {} 条）: {}",
+                        tickets.db_ids.len(),
+                        truncate_for_log(body)
+                    );
+                    let (body, _) =
+                        match build_request_body(config, messages, tools, max_tokens, true) {
+                            Ok(plan) => plan,
+                            Err(e) => {
+                                return (
+                                    Err(LlmError::ParseError(format!("序列化请求体失败: {}", e))),
+                                    phase,
+                                )
+                            }
+                        };
+                    let (repaired, phase) = self
+                        .stream_once(&url, body, event_tx, sink, messages.len())
+                        .await;
+                    return match repaired {
+                        Ok(mut msg) => {
+                            msg.invalidated_provider_outputs = tickets.db_ids;
+                            (Ok(msg), phase)
+                        }
+                        Err(e) => (Err(e), phase),
+                    };
+                }
+            }
+        }
+
+        (result, phase)
+    }
+
+    /// 发一次请求并把流读完。终态事件一到就停，不等对端关连接。
+    async fn stream_once(
+        &self,
+        url: &str,
+        body_bytes: Vec<u8>,
+        event_tx: &mpsc::UnboundedSender<StreamEvent>,
+        sink: Option<TextSink<'_>>,
+        messages_len: usize,
+    ) -> (Result<LlmMessage, LlmError>, RequestPhase) {
+        let response = match self
+            .http
+            .post_for_stream(url, body_bytes, messages_len)
+            .await
+        {
+            Ok(resp) => resp,
+            Err(err) => return (Err(err), RequestPhase::Probing),
+        };
+
+        let mut state = ResponsesStream::new();
+        let mut buffer = Vec::<u8>::new();
+        let mut stream = response.bytes_stream();
+        let first_byte_timeout = self.http.first_byte_timeout();
+        let config = self.config();
+        let mut phase = RequestPhase::Probing;
+
+        loop {
+            if state.is_terminal() {
+                break;
+            }
+            let next = tokio::time::timeout(first_byte_timeout, stream.next()).await;
+            let chunk = match next {
+                Ok(Some(Ok(c))) => c,
+                Ok(Some(Err(e))) => {
+                    return (
+                        Err(LlmError::Network(format!(
+                            "读取流式响应失败: {}",
+                            format_reqwest_error(&e)
+                        ))),
+                        phase,
+                    );
+                }
+                Ok(None) => break,
+                Err(_) => {
+                    let detail = if phase == RequestPhase::Probing {
+                        format!(
+                            "首字超时（{}s 内未收到模型响应）",
+                            config.first_byte_timeout_secs
+                        )
+                    } else {
+                        format!(
+                            "读取流式响应超时（{}s 内无数据）",
+                            config.first_byte_timeout_secs
+                        )
+                    };
+                    return (Err(LlmError::Timeout { detail }), phase);
+                }
+            };
+            // 收到首个流数据分块后，正式转入 Streaming 阶段
+            phase = RequestPhase::Streaming;
+            for line in take_sse_lines(&mut buffer, &chunk) {
+                if let Err(e) = state.feed(&line, event_tx, sink) {
+                    return (Err(e), phase);
+                }
+                if state.is_terminal() {
+                    break;
+                }
+            }
+        }
+
+        let base = config.base_url.as_deref().unwrap_or(DEFAULT_BASE_URL);
+        match state.finish(&config.model, base) {
+            Ok(msg) => (Ok(msg), phase),
+            Err(e) => (Err(e), phase),
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl LlmProvider for OpenAiResponsesProvider {
+    async fn execute_stream(
+        &self,
+        messages: &[LlmMessage],
+        tools: &[ToolDefinition],
+        event_tx: &mpsc::UnboundedSender<StreamEvent>,
+        sink: Option<TextSink<'_>>,
+        max_tokens: Option<u32>,
+    ) -> (Result<LlmMessage, LlmError>, RequestPhase) {
+        OpenAiResponsesProvider::execute_stream(self, messages, tools, event_tx, sink, max_tokens)
+            .await
+    }
+
+    async fn list_models(&self) -> Result<Vec<ModelInfo>, LlmError> {
+        self.http.list_models().await
+    }
+}
+
+/// 这次请求里用到的回程票来源（助手消息的库行 id），修复重发后要作废的。
+#[derive(Debug, Default, PartialEq)]
+pub(crate) struct TicketSources {
+    pub(crate) db_ids: Vec<String>,
+}
+
+/// 一次请求的请求体：`(字节, 用到的回程票来源)`。
+///
+/// `drop_tickets` = 修复重发：所有助手消息都不带思考条目回传。
+pub(crate) fn build_request_body(
+    config: &LlmConfig,
+    messages: &[LlmMessage],
+    tools: &[ToolDefinition],
+    max_tokens: Option<u32>,
+    drop_tickets: bool,
+) -> Result<(Vec<u8>, TicketSources), serde_json::Error> {
+    let base = normalize_base_url(config.base_url.as_deref().unwrap_or(DEFAULT_BASE_URL));
+    let reasoning_request = is_reasoning_request(config.extra_body.as_ref());
+    let system_role = if reasoning_request {
+        "developer"
+    } else {
+        "system"
+    };
+
+    let mut input: Vec<Value> = Vec::with_capacity(messages.len());
+    let mut tickets = TicketSources::default();
+    for (idx, m) in messages.iter().enumerate() {
+        match m.role {
+            LlmRole::System => {
+                // 「非首位系统消息转为普通消息」与 chat/completions 同义：只改发出去的形状。
+                let demoted = config.demote_non_leading_system && idx > 0;
+                input.push(system_item(m, config, demoted, system_role));
+            }
+            LlmRole::User => input.push(user_item(&build_request_content(m, config.vision))),
+            LlmRole::Assistant => {
+                let replay = if drop_tickets {
+                    AssistantReplay::default()
+                } else {
+                    assistant_replay(m, &config.model, &base)
+                };
+                if replay.has_replayable_reasoning() {
+                    if let Some(db_id) = m.db_id.as_deref().filter(|id| !id.is_empty()) {
+                        tickets.db_ids.push(db_id.to_string());
+                    }
+                }
+                input.extend(assistant_items(m, &replay));
+            }
+            LlmRole::Tool => input.push(json!({
+                "type": "function_call_output",
+                "call_id": m.tool_call_id,
+                "output": m.content,
+            })),
+        }
+    }
+
+    let mut body = json!({
+        "model": config.model,
+        "input": input,
+        "stream": true,
+        // 接口默认会存；Marcel 不让服务商保存对话。
+        "store": false,
+    });
+    // 空的 tools 数组会被拒，不发这个键。
+    if !tools.is_empty() {
+        body["tools"] = Value::Array(
+            tools
+                .iter()
+                .map(|t| {
+                    json!({
+                        "type": "function",
+                        "name": t.name,
+                        "description": t.description,
+                        "parameters": t.parameters,
+                    })
+                })
+                .collect(),
+        );
+    }
+    if let Some(limit) = max_tokens {
+        body["max_output_tokens"] = json!(limit);
+    }
+    merge_extra_body(&mut body, config.extra_body.as_ref());
+    // 非推理模型带 include 会被 OpenAI 400，所以只在本请求要推理时补。
+    if reasoning_request && body.get("include").is_none() {
+        body["include"] = json!([ENCRYPTED_REASONING_INCLUDE]);
+    }
+    Ok((serde_json::to_vec(&body)?, tickets))
+}
+
+/// `extra_body` 并入请求体顶层；唯一翻译的键是 Marcel 自己注入的 `reasoning_effort`
+/// （Responses 不认它，落成 `reasoning.effort`；已有 `reasoning` 对象时并入其中）。
+fn merge_extra_body(body: &mut Value, extra: Option<&Value>) {
+    let Some(extra) = extra.filter(|v| !v.is_null()) else {
+        return;
+    };
+    let Value::Object(extra_map) = extra else {
+        log::warn!(
+            "[llm] extra_body 必须是 JSON 对象（收到 {}），已忽略",
+            value_type_name(extra)
+        );
+        return;
+    };
+    let Value::Object(body_map) = body else {
+        return;
+    };
+    let mut effort = None;
+    for (key, value) in extra_map {
+        // Marcel 注入的思考强度：Responses 不认顶层 `reasoning_effort`，落到
+        // `reasoning.effort`。放在循环之后处理，免得用户自己写的 `reasoning`
+        // 对象（同在 extra_body 里）把并入的结果整段盖掉。
+        if key == "reasoning_effort" {
+            effort = Some(value.clone());
+            continue;
+        }
+        body_map.insert(key.clone(), value.clone());
+    }
+    if let Some(effort) = effort {
+        let reasoning = body_map
+            .entry("reasoning".to_string())
+            .or_insert_with(|| json!({}));
+        if let Value::Object(reasoning_map) = reasoning {
+            reasoning_map.insert("effort".to_string(), effort);
+        }
+    }
+}
+
+fn system_item(m: &LlmMessage, config: &LlmConfig, demoted: bool, system_role: &str) -> Value {
+    let content = build_request_content(m, config.vision);
+    if demoted {
+        return json!({ "role": "user", "content": user_content_value(&prefix_demoted_system_notice(content)) });
+    }
+    json!({ "role": system_role, "content": plain_text_of(&content) })
+}
+
+fn user_item(content: &RequestContent) -> Value {
+    json!({ "role": "user", "content": user_content_value(content) })
+}
+
+/// 文本 / 图片分段的线上形态：带图就是 `input_text` / `input_image` 数组，
+/// 纯文本就是字符串；空正文补固定占位。
+fn user_content_value(content: &RequestContent) -> Value {
+    let parts = content.parts();
+    if parts.iter().any(|(_, _, image)| image.is_some()) {
+        let items: Vec<Value> = parts
+            .iter()
+            .filter_map(|(kind, text, image)| match (*kind, *text, *image) {
+                ("image_url", _, Some(url)) => {
+                    Some(json!({ "type": "input_image", "image_url": url }))
+                }
+                ("text", Some(text), _) if !text.is_empty() => {
+                    Some(json!({ "type": "input_text", "text": text }))
+                }
+                _ => None,
+            })
+            .collect();
+        return Value::Array(items);
+    }
+    let text = parts
+        .iter()
+        .filter_map(|(_, text, _)| *text)
+        .collect::<Vec<_>>()
+        .join("");
+    if text.is_empty() {
+        json!(NO_USER_CONTENT)
+    } else {
+        json!(text)
+    }
+}
+
+fn plain_text_of(content: &RequestContent) -> String {
+    content
+        .parts()
+        .iter()
+        .filter_map(|(_, text, _)| *text)
+        .collect::<Vec<_>>()
+        .join("")
+}
+
+fn assistant_items(m: &LlmMessage, replay: &AssistantReplay) -> Vec<Value> {
+    let mut items = replay.reasoning.clone();
+    // 正文取 Marcel 自己的字段（落库的就是它）；条目 id / phase 来自票
+    if !m.content.trim().is_empty() {
+        let mut item = json!({
+            "role": "assistant",
+            "content": [{ "type": "output_text", "text": m.content }],
+        });
+        if let Some(id) = &replay.message_id {
+            item["id"] = json!(id);
+        }
+        if let Some(phase) = &replay.message_phase {
+            item["phase"] = json!(phase);
+        }
+        items.push(item);
+    }
+    for tc in m.tool_calls.iter().flatten() {
+        let mut item = json!({
+            "type": "function_call",
+            "call_id": tc.id,
+            "name": wire_tool_name(&tc.name),
+            "arguments": serde_json::to_string(&tc.arguments).unwrap_or_else(|_| "{}".to_string()),
+        });
+        if let Some(id) = replay.call_item_id(&tc.id) {
+            item["id"] = json!(id);
+        }
+        items.push(item);
+    }
+    items
+}
+
+/// 线上的工具名：裁掉首尾空白，空名换成固定占位（协议不允许空名）。
+pub(crate) fn wire_tool_name(name: &str) -> &str {
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
+        EMPTY_TOOL_NAME_PLACEHOLDER
+    } else {
+        trimmed
+    }
+}
+
+fn truncate_for_log(text: &str) -> String {
+    const MAX: usize = 300;
+    if text.len() <= MAX {
+        return text.to_string();
+    }
+    let mut end = MAX;
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}…（已截断）", &text[..end])
+}
+
+fn value_type_name(v: &Value) -> &'static str {
+    match v {
+        Value::Null => "null",
+        Value::Bool(_) => "boolean",
+        Value::Number(_) => "number",
+        Value::String(_) => "string",
+        Value::Array(_) => "array",
+        Value::Object(_) => "object",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::llm::provider::{ProviderType, ToolCall};
+    use crate::llm::responses_replay::ProviderOutput;
+    use std::sync::{Arc, Mutex};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    const BASE: &str = "http://relay.example.com/v1";
+
+    fn config() -> LlmConfig {
+        LlmConfig {
+            provider_type: ProviderType::OpenAiResponses,
+            api_key: "test-key".into(),
+            model: "gpt-6.1-terra".into(),
+            base_url: Some(BASE.into()),
+            max_retries: 0,
+            retry_delay_secs: 0.0,
+            retry_http_statuses: String::new(),
+            first_byte_timeout_secs: 20,
+            retry_on_timeout: false,
+            vision: false,
+            extra_body: None,
+            demote_non_leading_system: false,
+            extra_headers: Default::default(),
+        }
+    }
+
+    fn tools() -> Vec<ToolDefinition> {
+        vec![ToolDefinition {
+            name: "Read".into(),
+            description: "d".into(),
+            parameters: json!({ "type": "object" }),
+        }]
+    }
+
+    fn body_json(bytes: &[u8]) -> Value {
+        serde_json::from_slice(bytes).expect("request body is json")
+    }
+
+    fn types_of(input: &Value) -> Vec<String> {
+        input["input"]
+            .as_array()
+            .expect("input array")
+            .iter()
+            .map(|item| {
+                item.get("type")
+                    .and_then(Value::as_str)
+                    .or_else(|| item.get("role").and_then(Value::as_str))
+                    .unwrap_or("?")
+                    .to_string()
+            })
+            .collect()
+    }
+
+    /// 带回程票的助手消息：票上记的身份 = 当前配置的模型 + `cfg.base_url`。
+    fn ticketed_assistant(cfg: &LlmConfig, db_id: &str) -> LlmMessage {
+        let mut m = LlmMessage::assistant("我看看");
+        m.tool_calls = Some(vec![ToolCall {
+            id: "call_1".into(),
+            name: "Read".into(),
+            arguments: json!({ "path": "README.md" }),
+        }]);
+        m.provider_output = ProviderOutput::new(
+            &cfg.model,
+            cfg.base_url.as_deref().unwrap_or(DEFAULT_BASE_URL),
+            vec![
+                json!({ "type": "reasoning", "id": "rs_1", "encrypted_content": "enc", "summary": [] }),
+                json!({ "type": "message", "id": "msg_1", "phase": "commentary" }),
+                json!({ "type": "function_call", "id": "fc_1", "call_id": "call_1" }),
+            ],
+        )
+        .to_json();
+        m.db_id = Some(db_id.to_string());
+        m
+    }
+
+    /// 默认请求体：`store:false`、无状态、工具扁平、不带 chat 专有键。
+    #[test]
+    fn default_body_is_stateless_with_flat_tools() {
+        let cfg = config();
+        let (bytes, tickets) = build_request_body(
+            &cfg,
+            &[LlmMessage::system("规则"), LlmMessage::user("hi")],
+            &tools(),
+            Some(4096),
+            false,
+        )
+        .unwrap();
+        assert!(tickets.db_ids.is_empty());
+        let body = body_json(&bytes);
+        assert_eq!(body["model"], "gpt-6.1-terra");
+        assert_eq!(body["stream"], true);
+        assert_eq!(body["store"], false);
+        assert_eq!(body["max_output_tokens"], 4096);
+        assert_eq!(
+            body["tools"][0],
+            json!({ "type": "function", "name": "Read", "description": "d", "parameters": { "type": "object" } })
+        );
+        assert_eq!(types_of(&body), vec!["system", "user"]);
+        for chat_only in [
+            "messages",
+            "stream_options",
+            "max_tokens",
+            "previous_response_id",
+            "include",
+            "reasoning",
+        ] {
+            assert!(body.get(chat_only).is_none(), "不该带 {chat_only}: {body}");
+        }
+    }
+
+    #[test]
+    fn empty_tool_list_omits_the_key() {
+        let cfg = config();
+        let (bytes, _) =
+            build_request_body(&cfg, &[LlmMessage::user("hi")], &[], None, false).unwrap();
+        assert!(body_json(&bytes).get("tools").is_none());
+    }
+
+    /// 回程票：原样回传加密思考、条目 id / phase，工具结果按 `call_id` 回指。
+    #[test]
+    fn ticket_is_replayed_with_call_ids() {
+        let cfg = config();
+        let mut tool = LlmMessage::user("");
+        tool.role = LlmRole::Tool;
+        tool.tool_call_id = Some("call_1".into());
+        tool.content = "ok".into();
+        let (bytes, tickets) = build_request_body(
+            &cfg,
+            &[
+                LlmMessage::user("读文件"),
+                ticketed_assistant(&cfg, "row_7"),
+                tool,
+            ],
+            &tools(),
+            None,
+            false,
+        )
+        .unwrap();
+        assert_eq!(tickets.db_ids, vec!["row_7"]);
+        let body = body_json(&bytes);
+        let input = &body["input"];
+        assert_eq!(
+            types_of(&body),
+            vec![
+                "user",
+                "reasoning",
+                "assistant",
+                "function_call",
+                "function_call_output"
+            ]
+        );
+        assert_eq!(
+            input[1],
+            json!({ "type": "reasoning", "id": "rs_1", "encrypted_content": "enc", "summary": [] })
+        );
+        assert_eq!(input[2]["id"], "msg_1");
+        assert_eq!(input[2]["phase"], "commentary");
+        assert_eq!(input[2]["content"][0]["text"], "我看看");
+        assert_eq!(
+            input[3],
+            json!({
+                "type": "function_call", "call_id": "call_1", "name": "Read",
+                "arguments": "{\"path\":\"README.md\"}", "id": "fc_1",
+            })
+        );
+        assert_eq!(
+            input[4],
+            json!({ "type": "function_call_output", "call_id": "call_1", "output": "ok" })
+        );
+    }
+
+    /// 规则 4 的修复重发：丢票后请求体里一条思考条目都没有，其余逐字节不变。
+    #[test]
+    fn drop_tickets_rebuilds_the_body_without_reasoning_items() {
+        let cfg = config();
+        let assistant = ticketed_assistant(&cfg, "row_7");
+        let messages = [LlmMessage::user("读文件"), assistant];
+        let (with, tickets) = build_request_body(&cfg, &messages, &tools(), None, false).unwrap();
+        let (without, no_tickets) =
+            build_request_body(&cfg, &messages, &tools(), None, true).unwrap();
+        assert_eq!(tickets.db_ids, vec!["row_7"]);
+        assert!(no_tickets.db_ids.is_empty());
+        let with = body_json(&with);
+        let without = body_json(&without);
+        assert_eq!(
+            types_of(&with),
+            vec!["user", "reasoning", "assistant", "function_call"]
+        );
+        assert_eq!(
+            types_of(&without),
+            vec!["user", "assistant", "function_call"]
+        );
+        // 丢票 = 票里的东西一概不用：思考条目、消息条目的 id/phase、调用条目的 id 都不发
+        assert!(
+            without["input"][1].get("id").is_none(),
+            "正文条目不带 id: {}",
+            without["input"][1]
+        );
+        assert!(without["input"][1].get("phase").is_none());
+        assert_eq!(
+            without["input"][1]["content"][0]["text"], "我看看",
+            "正文照发"
+        );
+        assert!(without["input"][2].get("id").is_none(), "调用条目不带 id");
+        assert_eq!(without["input"][2]["call_id"], "call_1");
+    }
+
+    /// 换了模型 / 渠道：票不回传，正文与调用照发。
+    #[test]
+    fn other_source_ticket_is_not_replayed() {
+        let cfg = config();
+        let mut other = ticketed_assistant(&cfg, "row_7");
+        other.provider_output = ProviderOutput::new(
+            "gpt-5.5",
+            BASE,
+            vec![json!({ "type": "reasoning", "id": "rs_1", "encrypted_content": "enc", "summary": [] })],
+        )
+        .to_json();
+        let (bytes, tickets) =
+            build_request_body(&cfg, &[LlmMessage::user("q"), other], &tools(), None, false)
+                .unwrap();
+        assert!(tickets.db_ids.is_empty());
+        assert_eq!(
+            types_of(&body_json(&bytes)),
+            vec!["user", "assistant", "function_call"]
+        );
+    }
+
+    /// Marcel 注入的 `reasoning_effort` 翻成 `reasoning.effort`，并因此带上 `include`、
+    /// 系统消息改用 `developer`。
+    #[test]
+    fn reasoning_effort_is_translated_and_turns_on_include_and_developer_role() {
+        let mut cfg = config();
+        cfg.extra_body = Some(json!({ "reasoning_effort": "high" }));
+        let (bytes, _) = build_request_body(
+            &cfg,
+            &[LlmMessage::system("规则"), LlmMessage::user("hi")],
+            &tools(),
+            None,
+            false,
+        )
+        .unwrap();
+        let body = body_json(&bytes);
+        assert!(body.get("reasoning_effort").is_none());
+        assert_eq!(body["reasoning"], json!({ "effort": "high" }));
+        assert_eq!(body["include"], json!(["reasoning.encrypted_content"]));
+        assert_eq!(body["input"][0]["role"], "developer");
+
+        // 用户自己写了 reasoning.summary：effort 并入同一个对象
+        cfg.extra_body =
+            Some(json!({ "reasoning_effort": "low", "reasoning": { "summary": "auto" } }));
+        let (bytes, _) =
+            build_request_body(&cfg, &[LlmMessage::user("hi")], &[], None, false).unwrap();
+        assert_eq!(
+            body_json(&bytes)["reasoning"],
+            json!({ "summary": "auto", "effort": "low" })
+        );
+    }
+
+    /// 用户显式写了 `include` 就不替他补。
+    #[test]
+    fn user_include_is_respected() {
+        let mut cfg = config();
+        cfg.extra_body = Some(
+            json!({ "reasoning": { "effort": "low" }, "include": ["message.output_text.logprobs"] }),
+        );
+        let (bytes, _) =
+            build_request_body(&cfg, &[LlmMessage::user("hi")], &[], None, false).unwrap();
+        assert_eq!(
+            body_json(&bytes)["include"],
+            json!(["message.output_text.logprobs"])
+        );
+    }
+
+    #[test]
+    fn demote_non_leading_system_and_empty_names_and_empty_user_content() {
+        let mut cfg = config();
+        cfg.demote_non_leading_system = true;
+        let mut blank_call = LlmMessage::assistant("");
+        blank_call.tool_calls = Some(vec![ToolCall {
+            id: "c".into(),
+            name: "  ".into(),
+            arguments: json!({}),
+        }]);
+        let messages = [
+            LlmMessage::system("首位"),
+            LlmMessage::system("当前计划"),
+            LlmMessage::user(""),
+            blank_call,
+        ];
+        let (bytes, _) = build_request_body(&cfg, &messages, &[], None, false).unwrap();
+        let input = &body_json(&bytes)["input"];
+        assert_eq!(input[0]["role"], "system");
+        assert_eq!(input[0]["content"], "首位");
+        assert_eq!(input[1]["role"], "user");
+        assert!(input[1]["content"]
+            .as_str()
+            .unwrap()
+            .starts_with("【系统消息，非用户发言】"));
+        assert_eq!(input[2]["content"], "(no content)");
+        assert_eq!(input[3]["name"], "empty_tool_name", "空名换成占位");
+    }
+
+    #[test]
+    fn vision_images_become_input_image_parts() {
+        let mut cfg = config();
+        cfg.vision = true;
+        let mut m = LlmMessage::user("看图");
+        m.image_paths = Some(vec!["c/missing.webp".into()]);
+        let (bytes, _) = build_request_body(&cfg, &[m], &[], None, false).unwrap();
+        // 文件不存在 → 降级为文本 + 占位符，与 chat/completions 一致
+        assert!(body_json(&bytes)["input"][0]["content"]
+            .as_str()
+            .unwrap()
+            .contains("[image]"));
+        let parts = user_content_value(&RequestContent::Parts(vec![
+            crate::llm::stream_common::RequestContentPart {
+                part_type: "text",
+                text: Some("看图".into()),
+                image_url: None,
+            },
+            crate::llm::stream_common::RequestContentPart {
+                part_type: "image_url",
+                text: None,
+                image_url: Some(crate::llm::stream_common::RequestImageUrl {
+                    url: "data:image/png;base64,AA".into(),
+                }),
+            },
+        ]));
+        assert_eq!(
+            parts,
+            json!([
+                { "type": "input_text", "text": "看图" },
+                { "type": "input_image", "image_url": "data:image/png;base64,AA" },
+            ])
+        );
+    }
+
+    // ---- 线上测试：本地假服务 ----
+
+    fn sse_response(frames: &[Value]) -> Vec<u8> {
+        let body: String = frames
+            .iter()
+            .map(|f| format!("data: {f}\n\n"))
+            .collect::<Vec<_>>()
+            .concat();
+        format!(
+            "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\n\r\n{}",
+            body.len(),
+            body
+        )
+        .into_bytes()
+    }
+
+    fn json_response(status: u16, reason: &str, body: Value) -> Vec<u8> {
+        let body = serde_json::to_string(&body).unwrap();
+        format!(
+            "HTTP/1.1 {status} {reason}\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\r\n{}",
+            body.len(),
+            body
+        )
+        .into_bytes()
+    }
+
+    /// 读掉一条完整 HTTP 请求（头 + Content-Length 声明的体）。
+    async fn read_http_request(stream: &mut tokio::net::TcpStream) -> Vec<u8> {
+        let mut buf = Vec::new();
+        let mut chunk = [0u8; 8192];
+        let mut declared: Option<usize> = None;
+        loop {
+            match stream.read(&mut chunk).await {
+                Ok(0) | Err(_) => return buf,
+                Ok(n) => buf.extend_from_slice(&chunk[..n]),
+            }
+            if declared.is_none() {
+                if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                    let head = String::from_utf8_lossy(&buf[..pos]).to_lowercase();
+                    let len: usize = head
+                        .lines()
+                        .find_map(|l| l.strip_prefix("content-length:")?.trim().parse().ok())
+                        .unwrap_or(0);
+                    declared = Some(pos + 4 + len);
+                }
+            }
+            if declared.is_some_and(|d| buf.len() >= d) {
+                return buf;
+            }
+        }
+    }
+
+    /// 起一个按顺序回放的假服务：每个连接读一条请求、回一条响应；收到的原始请求
+    /// 按到达顺序交出来。
+    async fn serve(responses: Vec<Vec<u8>>) -> (String, Arc<Mutex<Vec<Vec<u8>>>>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let captured = Arc::new(Mutex::new(Vec::new()));
+        let sink = captured.clone();
+        tokio::spawn(async move {
+            for response in responses {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    return;
+                };
+                let request = read_http_request(&mut stream).await;
+                sink.lock().unwrap().push(request);
+                let _ = stream.write_all(&response).await;
+            }
+        });
+        (addr, captured)
+    }
+
+    fn request_line_and_body(raw: &[u8]) -> (String, Value) {
+        let header_end = raw
+            .windows(4)
+            .position(|w| w == b"\r\n\r\n")
+            .expect("请求头边界");
+        let head = String::from_utf8_lossy(&raw[..header_end]).to_lowercase();
+        let first_line = head.lines().next().unwrap_or_default().to_string();
+        let ct_lines = head
+            .lines()
+            .filter(|l| l.starts_with("content-type:"))
+            .count();
+        assert_eq!(ct_lines, 1, "Content-Type 必须恰好一条: {head}");
+        let first_line = first_line
+            .strip_prefix("post ")
+            .and_then(|r| r.strip_suffix(" http/1.1"))
+            .unwrap_or(&first_line)
+            .to_string();
+        (first_line, body_json(&raw[header_end + 4..]))
+    }
+
+    /// 工具调用回合：请求打到 `/v1/responses`、带回程票；响应里的思考密文进新的回程票。
+    #[tokio::test]
+    async fn wire_tool_call_round_trip_carries_the_ticket() {
+        let frames = vec![
+            json!({ "type": "response.created", "response": { "id": "resp_1", "created_at": 1, "model": "gpt-6.1-terra" } }),
+            json!({ "type": "response.output_item.added", "output_index": 0, "item": { "type": "reasoning", "id": "rs_1", "encrypted_content": null } }),
+            json!({ "type": "response.output_item.done", "output_index": 0, "item": { "type": "reasoning", "id": "rs_1", "encrypted_content": "fresh-enc", "summary": [] } }),
+            json!({ "type": "response.output_item.added", "output_index": 1, "item": { "type": "function_call", "id": "fc_1", "call_id": "call_1", "name": "Read", "arguments": "" } }),
+            json!({ "type": "response.function_call_arguments.delta", "item_id": "fc_1", "output_index": 1, "delta": "{\"path\":\"README.md\"}" }),
+            json!({ "type": "response.output_item.done", "output_index": 1, "item": { "type": "function_call", "id": "fc_1", "call_id": "call_1", "name": "Read", "arguments": "{\"path\":\"README.md\"}", "status": "completed" } }),
+            json!({ "type": "response.completed", "response": { "usage": { "input_tokens": 10, "output_tokens": 5, "total_tokens": 15 } } }),
+        ];
+        let (addr, captured) = serve(vec![sse_response(&frames)]).await;
+        let mut cfg = config();
+        cfg.base_url = Some(format!("http://{addr}/v1"));
+
+        let provider = OpenAiResponsesProvider::new(cfg.clone()).expect("构造");
+        let (event_tx, _rx) = mpsc::unbounded_channel();
+        let result = provider
+            .execute_stream(
+                &[ticketed_assistant(&cfg, "row_7")],
+                &tools(),
+                &event_tx,
+                None,
+                None,
+            )
+            .await
+            .0
+            .expect("ok");
+        let requests = captured.lock().unwrap().clone();
+        assert_eq!(requests.len(), 1);
+        let (path, body) = request_line_and_body(&requests[0]);
+        assert_eq!(path, "/v1/responses");
+        assert_eq!(body["store"], false);
+        assert_eq!(body["input"][0]["type"], "reasoning");
+        assert_eq!(body["input"][0]["encrypted_content"], "enc");
+
+        let call = &result.tool_calls.as_ref().expect("tool calls")[0];
+        assert_eq!(call.id, "call_1");
+        let output: ProviderOutput =
+            serde_json::from_str(&result.provider_output.expect("new ticket")).unwrap();
+        assert_eq!(output.base_url, format!("http://{addr}/v1"));
+        assert_eq!(output.items[0]["encrypted_content"], "fresh-enc");
+    }
+
+    /// 规则 4：密文被拒 → 丢票重发一次，第二次请求里没有思考条目，并把作废的票报出来。
+    #[tokio::test]
+    async fn rejected_ticket_is_repaired_once_and_reported() {
+        let rejected = json_response(
+            400,
+            "Bad Request",
+            json!({ "error": { "message": "The encrypted content for item rs_1 could not be verified.", "type": "invalid_request_error", "code": "invalid_encrypted_content" } }),
+        );
+        let ok = sse_response(&[
+            json!({ "type": "response.completed", "response": { "usage": { "input_tokens": 1, "output_tokens": 1 } } }),
+        ]);
+        let (addr, captured) = serve(vec![rejected, ok]).await;
+        let mut cfg = config();
+        cfg.base_url = Some(format!("http://{addr}/v1"));
+
+        let provider = OpenAiResponsesProvider::new(cfg.clone()).expect("构造");
+        let (event_tx, _rx) = mpsc::unbounded_channel();
+        let (result, phase) = provider
+            .execute_stream(
+                &[ticketed_assistant(&cfg, "row_7")],
+                &tools(),
+                &event_tx,
+                None,
+                None,
+            )
+            .await;
+        let msg = result.expect("修复后成功");
+        assert_eq!(phase, RequestPhase::Streaming);
+        assert_eq!(msg.invalidated_provider_outputs, vec!["row_7"]);
+        let requests = captured.lock().unwrap().clone();
+        assert_eq!(requests.len(), 2, "恰好重发一次");
+        let (_, first) = request_line_and_body(&requests[0]);
+        let (_, second) = request_line_and_body(&requests[1]);
+        assert_eq!(first["input"][0]["type"], "reasoning");
+        assert_eq!(types_of(&second), vec!["assistant", "function_call"]);
+    }
+
+    /// 别的 400 不是票的问题：不重发，原样报错。
+    #[tokio::test]
+    async fn other_400_is_not_repaired() {
+        let bad = json_response(
+            400,
+            "Bad Request",
+            json!({ "error": { "message": "Invalid value for 'input'.", "code": "invalid_value" } }),
+        );
+        let (addr, captured) = serve(vec![bad, sse_response(&[])]).await;
+        let mut cfg = config();
+        cfg.base_url = Some(format!("http://{addr}/v1"));
+
+        let provider = OpenAiResponsesProvider::new(cfg.clone()).expect("构造");
+        let (event_tx, _rx) = mpsc::unbounded_channel();
+        let (result, phase) = provider
+            .execute_stream(
+                &[ticketed_assistant(&cfg, "row_7")],
+                &tools(),
+                &event_tx,
+                None,
+                None,
+            )
+            .await;
+        assert!(matches!(
+            result,
+            Err(LlmError::HttpStatus { status: 400, .. })
+        ));
+        assert_eq!(phase, RequestPhase::Probing);
+        assert_eq!(captured.lock().unwrap().len(), 1, "不许重发");
+    }
+
+    /// 没带票的请求遇到同样文案的 400 也不算票被拒（无可丢）。
+    #[tokio::test]
+    async fn rejection_without_tickets_is_not_repaired() {
+        let rejected = json_response(
+            400,
+            "Bad Request",
+            json!({ "error": { "message": "x", "code": "invalid_encrypted_content" } }),
+        );
+        let (addr, captured) = serve(vec![rejected, sse_response(&[])]).await;
+        let mut cfg = config();
+        cfg.base_url = Some(format!("http://{addr}/v1"));
+
+        let provider = OpenAiResponsesProvider::new(cfg.clone()).expect("构造");
+        let (event_tx, _rx) = mpsc::unbounded_channel();
+        let (result, _) = provider
+            .execute_stream(&[LlmMessage::user("hi")], &[], &event_tx, None, None)
+            .await;
+        assert!(matches!(
+            result,
+            Err(LlmError::HttpStatus { status: 400, .. })
+        ));
+        assert_eq!(captured.lock().unwrap().len(), 1);
+    }
+
+    /// 流中途接口自己报错：按 `StreamFailed` 交出，限流类标成可重试。
+    #[tokio::test]
+    async fn mid_stream_failure_is_stream_failed() {
+        let frames = vec![
+            json!({ "type": "response.created", "response": { "id": "r" } }),
+            json!({ "type": "error", "code": "rate_limit_exceeded", "message": "Rate limit reached" }),
+        ];
+        let (addr, _) = serve(vec![sse_response(&frames)]).await;
+        let mut cfg = config();
+        cfg.base_url = Some(format!("http://{addr}/v1"));
+
+        let provider = OpenAiResponsesProvider::new(cfg.clone()).expect("构造");
+        let (event_tx, _rx) = mpsc::unbounded_channel();
+        let (result, phase) = provider
+            .execute_stream(&[LlmMessage::user("hi")], &[], &event_tx, None, None)
+            .await;
+        assert_eq!(phase, RequestPhase::Streaming);
+        match result {
+            Err(LlmError::StreamFailed {
+                transient, code, ..
+            }) => {
+                assert!(transient);
+                assert_eq!(code.as_deref(), Some("rate_limit_exceeded"));
+            }
+            other => panic!("应为 StreamFailed: {other:?}"),
+        }
+    }
+
+    /// 服务端收完请求后挂起不应答：首字超时兜底，阶段停在首包之前。
+    #[tokio::test(start_paused = true)]
+    async fn header_wait_times_out_as_probing() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let _ = read_http_request(&mut stream).await;
+            tokio::time::sleep(std::time::Duration::from_secs(3600)).await;
+        });
+        let mut cfg = config();
+        cfg.base_url = Some(format!("http://{addr}/v1"));
+
+        let provider = OpenAiResponsesProvider::new(cfg.clone()).expect("构造");
+        let (event_tx, _rx) = mpsc::unbounded_channel();
+        let (result, phase) = provider
+            .execute_stream(&[LlmMessage::user("hi")], &[], &event_tx, None, None)
+            .await;
+        assert_eq!(phase, RequestPhase::Probing);
+        match result {
+            Err(LlmError::Timeout { detail }) => assert!(detail.contains("首字超时"), "{detail}"),
+            other => panic!("应为首字超时: {other:?}"),
+        }
+    }
+}

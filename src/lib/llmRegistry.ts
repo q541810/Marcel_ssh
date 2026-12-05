@@ -5,12 +5,61 @@
 // 逻辑。所有函数都是不可变的（返回新对象），配合 settingsStore.update 使用。
 
 import type {
+  ApiProtocol,
   ChannelConfig,
   LlmRegistry,
   ModelEntry,
   ModelSlots,
   NetPolicy,
 } from '@/lib/types';
+
+/** 接口协议的取值（与后端 `llm::registry::ApiProtocol::as_str` 同值）。 */
+export const API_PROTOCOL_CHAT: ApiProtocol = 'chat-completions';
+export const API_PROTOCOL_RESPONSES: ApiProtocol = 'responses';
+
+/**
+ * 渠道实际使用的协议：**缺失或不认识的值一律当 Chat Completions**（与后端
+ * `ApiProtocol::from_config_value` 同口径——渠道配置跨设备同步，别的设备可能用更新的
+ * 版本写来新的取值）。界面与提交都走这里，别在别处比较字面量。
+ */
+export function channelApiProtocol(channel: ChannelConfig | undefined): ApiProtocol {
+  return channel?.apiProtocol === API_PROTOCOL_RESPONSES
+    ? API_PROTOCOL_RESPONSES
+    : API_PROTOCOL_CHAT;
+}
+
+/** 「接口协议」下拉的一项（桌面 `ui/Select` 与手机 `MobileSelect` 都接受这个形状）。 */
+export interface ApiProtocolOption {
+  value: ApiProtocol;
+  label: string;
+  /** 选项下方的一行小字：选了会怎样。 */
+  hint?: string;
+}
+
+/** 「接口协议」下拉的选项（桌面 / 手机共用一份文案）。 */
+export const API_PROTOCOL_OPTIONS: ApiProtocolOption[] = [
+  {
+    value: API_PROTOCOL_CHAT,
+    label: 'Chat Completions',
+    hint: 'OpenAI 兼容接口，绝大多数渠道用这个',
+  },
+  {
+    value: API_PROTOCOL_RESPONSES,
+    label: 'Responses',
+    hint: 'OpenAI 新接口；GPT-5.4 起的推理模型带思考强度调工具需要它',
+  },
+];
+
+/** 该协议接在 Base URL 后面的路径（后端 `LlmHttp::url` 拼的是同一段）。 */
+export function apiProtocolPath(protocol: ApiProtocol): string {
+  return protocol === API_PROTOCOL_RESPONSES ? '/responses' : '/chat/completions';
+}
+
+/** 给人看的完整请求地址：Base URL 去掉末尾斜杠 + 协议路径。
+ *  「协议」这个词太抽象，界面上直接让人看到请求会发到哪。 */
+export function apiProtocolEndpoint(baseUrl: string, protocol: ApiProtocol): string {
+  return baseUrl.trim().replace(/\/+$/, '') + apiProtocolPath(protocol);
+}
 
 /** 生成稳定唯一 ID（uuid v4）。 */
 export function newId(): string {
@@ -187,6 +236,7 @@ export function createChannel(name: string, baseUrl: string): ChannelConfig {
     baseUrl,
     apiKey: '',
     enabled: true,
+    apiProtocol: API_PROTOCOL_CHAT,
   };
 }
 

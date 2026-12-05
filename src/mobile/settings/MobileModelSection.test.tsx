@@ -61,3 +61,45 @@ describe('Android 新增模型自动填充', () => {
     expect(model).toMatchObject({ modelName: 'kimi-k3', contextWindow: 1048576, vision: true, reasoningEfforts: ['low', 'high', 'max'] });
   });
 });
+
+describe('渠道接口协议', () => {
+  it('手机端可把渠道切到 Responses，保存后写进设置；默认协议在渠道列表里不打标', async () => {
+    const updates: Partial<AppSettings>[] = [];
+    const registry = emptyRegistry();
+    registry.channels.push({ id: 'channel', name: 'OpenAI', baseUrl: 'https://api.openai.com/v1', enabled: true });
+    await act(async () => root.render(
+      <SettingsActionsProvider value={{
+        settings: { llmRegistry: registry } as AppSettings,
+        update: (patch) => updates.push(patch),
+        setPreview: () => {}, saving: false, saveError: null, validationErrors: [],
+        registerValidator: () => () => {}, clearValidationErrors: () => {},
+      }}>
+        <MobileModelSection />
+      </SettingsActionsProvider>,
+    ));
+    // 渠道列表：默认的 Chat Completions 不打标，界面上不出现「Responses」字样
+    expect(document.body.textContent).not.toContain('Responses');
+
+    await act(async () => [...document.body.querySelectorAll('button')].find((el) => el.textContent?.includes('OpenAI'))!.click());
+    await act(async () => { vi.advanceTimersByTime(450); });
+
+    const trigger = () =>
+      document.body.querySelector<HTMLButtonElement>('button[aria-haspopup="dialog"][aria-label^="接口协议"]')!;
+    expect(trigger().textContent).toContain('Chat Completions');
+    expect(document.body.textContent).toContain('https://api.openai.com/v1/chat/completions');
+
+    await act(async () => { trigger().click(); });
+    await act(async () => { vi.advanceTimersByTime(450); });
+    const radios = [...document.body.querySelectorAll<HTMLButtonElement>('[role="radio"]')];
+    expect(radios).toHaveLength(2);
+    const responses = radios.find((el) => el.textContent?.startsWith('Responses'))!;
+    await act(async () => { responses.click(); });
+    expect(trigger().textContent).toContain('Responses');
+    expect(document.body.textContent).toContain('https://api.openai.com/v1/responses');
+
+    await act(async () => { vi.advanceTimersByTime(450); });
+    await act(async () => [...document.body.querySelectorAll('button')].find((el) => el.textContent === '保存渠道')!.click());
+    const savedChannel = updates[updates.length - 1]?.llmRegistry?.channels[0];
+    expect(savedChannel).toMatchObject({ id: 'channel', apiProtocol: 'responses' });
+  });
+});

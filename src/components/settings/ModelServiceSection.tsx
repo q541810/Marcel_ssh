@@ -21,6 +21,8 @@ import {
   shiftChannel,
   findModel,
   modelReasoningEfforts,
+  API_PROTOCOL_RESPONSES,
+  channelApiProtocol,
 } from '@/lib/llmRegistry';
 
 /** 从注册表生成槽位选择器的选项（按渠道分组）。 */
@@ -398,6 +400,12 @@ export function ModelServiceSection() {
                       {!ch.enabled && (
                         <span className="text-caption px-2 py-0.5 rounded bg-zinc-700 text-fg-secondary">
                           已禁用
+                        </span>
+                      )}
+                      {/* 默认协议（Chat Completions）不打标，免得每行都挂着同样的标签 */}
+                      {channelApiProtocol(ch) === API_PROTOCOL_RESPONSES && (
+                        <span className="text-caption px-2 py-0.5 rounded bg-fill-soft text-fg-secondary">
+                          Responses
                         </span>
                       )}
                     </div>

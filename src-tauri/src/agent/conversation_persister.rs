@@ -250,6 +250,35 @@ impl ConversationPersister {
         Some(saved.id)
     }
 
+    /// 把 Responses 协议的「回程票」挂到刚落库的助手消息上（没有票就什么都不做）。
+    /// 写失败只记日志：丢一张票只是让模型接不上那一步的思考，不该改变任务走向。
+    pub fn attach_provider_output(&self, message: &LlmMessage) {
+        let (Some(db_id), Some(output)) =
+            (message.db_id.as_deref(), message.provider_output.as_deref())
+        else {
+            return;
+        };
+        if let Err(e) = self.conv_db.set_message_provider_output(db_id, output) {
+            log::warn!("写入回程票失败（消息 {}）: {}", db_id, e);
+        }
+    }
+
+    /// 作废回程票（密文被服务端拒绝后）：内存里的与库里的都清掉。不清的话，之后
+    /// 每个请求都会把同一批被拒的票再发一遍、再被拒一次。
+    pub fn invalidate_provider_outputs(&self, messages: &mut [LlmMessage], db_ids: &[String]) {
+        if db_ids.is_empty() {
+            return;
+        }
+        for message in messages.iter_mut() {
+            if message.db_id.as_ref().is_some_and(|id| db_ids.contains(id)) {
+                message.provider_output = None;
+            }
+        }
+        if let Err(e) = self.conv_db.clear_provider_outputs(db_ids) {
+            log::warn!("作废回程票失败: {}", e);
+        }
+    }
+
     /// 提交一次上下文压缩到会话库（压缩由 LLM 完成后、splice 之外的结构化落库）。
     ///
     /// 算法（统一 id 指针 / 手动队尾，取代位置数数与指纹验证）：
@@ -339,6 +368,37 @@ mod tests {
             })
             .to_string(),
         )
+    }
+
+    /// Responses 的回程票：落库后挂上去、再读回来还在；被拒作废后内存与库里都没了。
+    /// 没落库（没有 `db_id`）的消息挂不上去，是空操作。
+    #[test]
+    fn provider_output_attaches_after_save_and_is_invalidated_on_demand() {
+        let db = std::sync::Arc::new(ConversationDb::in_memory().expect("db"));
+        let conv = db.create_conversation("conn_1", "Ticket").expect("create");
+        let persister = ConversationPersister::new(db.clone(), conv.id.clone());
+
+        let mut msg = LlmMessage::assistant("我看看");
+        msg.provider_output = Some(r#"{"model":"m","items":[]}"#.into());
+        persister.attach_provider_output(&msg);
+        {
+            let rows = db.load_messages(&conv.id).expect("load");
+            assert!(rows.is_empty(), "没落库就没有行可写");
+        }
+
+        msg.db_id = persister.save_msg("assistant", &msg.content, None, None);
+        persister.attach_provider_output(&msg);
+        let row = db.load_messages(&conv.id).expect("load").remove(0);
+        assert_eq!(row.provider_output_json, msg.provider_output);
+
+        // 作废：内存里的票清掉，库里的也清掉
+        let mut messages = vec![msg];
+        persister.invalidate_provider_outputs(&mut messages, std::slice::from_ref(&row.id));
+        assert!(messages[0].provider_output.is_none());
+        let row = db.load_messages(&conv.id).expect("load").remove(0);
+        assert!(row.provider_output_json.is_none());
+        // 没有票的消息：空操作，不报错
+        persister.attach_provider_output(&messages[0]);
     }
 
     /// 回合开始/收尾这一对：落库 user 消息 → 锚点标 running → 收尾写终态。

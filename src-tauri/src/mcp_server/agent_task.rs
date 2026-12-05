@@ -538,6 +538,8 @@ fn tool_message(tool_call_id: &str, content: String) -> LlmMessage {
     LlmMessage {
         estimate_cache: Default::default(),
         sent_at: None,
+        provider_output: None,
+        invalidated_provider_outputs: Vec::new(),
         role: LlmRole::Tool,
         content,
         tool_calls: None,

@@ -74,6 +74,10 @@ pub struct HistoryMessage {
     pub compaction: Option<HistoryCompaction>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub is_loading: bool,
+    /// Responses 协议的「回程票」（库里读出来的助手行才有；前端 transient 记录不带）。
+    /// 原样投影到 `LlmMessage::provider_output`，不进前端。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider_output: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -128,6 +132,7 @@ impl HistoryMessage {
                 .filter(|paths| !paths.is_empty()),
             db_id: Some(message.id.clone()),
             created_at: Some(message.created_at),
+            provider_output: nonempty(&message.provider_output_json),
             ..Self::default()
         };
 
@@ -367,6 +372,7 @@ pub(crate) fn project_llm_history(messages: &[HistoryMessage]) -> Vec<LlmMessage
                 let mut item = LlmMessage::assistant(message.content.clone());
                 item.db_id = nonempty(&message.db_id);
                 item.reasoning_content = nonempty(&message.reasoning_content);
+                item.provider_output = nonempty(&message.provider_output);
                 match calls {
                     Some(calls) => {
                         // Some([]) 在这里仍表示“原始记录有调用组，但项都缺少协议字段”。
@@ -607,6 +613,41 @@ mod tests {
             None,
         )
         .expect("save message")
+    }
+
+    /// Responses 的回程票：库里的助手行带票，投影出来的请求消息就带票（下一轮回传
+    /// 用）；没票的行、前端 transient 记录都不带。
+    #[test]
+    fn provider_output_is_projected_from_stored_assistant_rows() {
+        let db = create_test_db();
+        let conversation = db.create_conversation("connection", "ticket").unwrap();
+        let plain = save(&db, &conversation.id, "assistant", "没票");
+        let ticketed = save(&db, &conversation.id, "assistant", "有票");
+        let ticket = r#"{"model":"m","baseUrl":"https://x/v1","items":[]}"#;
+        db.set_message_provider_output(&ticketed.id, ticket)
+            .unwrap();
+
+        let rows = db.load_messages(&conversation.id).unwrap();
+        assert_eq!(rows.len(), 2);
+        let history: Vec<HistoryMessage> = rows.iter().map(HistoryMessage::from_stored).collect();
+        assert!(history[0].provider_output.is_none());
+        assert_eq!(history[1].provider_output.as_deref(), Some(ticket));
+
+        let projected = project_llm_history(&history);
+        assert_eq!(projected.len(), 2);
+        assert!(projected[0].provider_output.is_none());
+        assert_eq!(projected[0].db_id.as_deref(), Some(plain.id.as_str()));
+        assert_eq!(projected[1].provider_output.as_deref(), Some(ticket));
+        assert_eq!(projected[1].db_id.as_deref(), Some(ticketed.id.as_str()));
+        // 前端 transient 记录（没走过库）不带票
+        let transient = HistoryMessage {
+            role: "assistant".into(),
+            content: "临时".into(),
+            ..HistoryMessage::default()
+        };
+        assert!(project_llm_history(&[transient])[0]
+            .provider_output
+            .is_none());
     }
 
     #[test]
