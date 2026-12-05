@@ -15,7 +15,7 @@ import {
   customRuleDomId,
   scrollAndFlash,
   type CustomRuleRevealDetail,
-} from '@/lib/riskRuleNav';
+} from '@/stores/riskRuleNav';
 import Toggle from '@/components/ui/Toggle';
 import { LevelSelect } from './RiskLevelSelect';
 import { DenyMessageField } from './DenyMessageField';

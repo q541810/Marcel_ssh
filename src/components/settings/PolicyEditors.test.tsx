@@ -6,7 +6,7 @@ import { createRoot, type Root } from 'react-dom/client';
 import type { CustomRiskRule, RiskRuleInfo } from '@/lib/types';
 import type { RiskRuleOverrides } from '@/lib/riskRules';
 import type { ToolApprovalLevels } from '@/lib/toolApproval';
-import { flashCustomRule } from '@/lib/riskRuleNav';
+import { flashCustomRule } from '@/stores/riskRuleNav';
 import { CustomRiskRulesEditor } from './CustomRiskRulesEditor';
 import {
   ProtectedPathsEditor,

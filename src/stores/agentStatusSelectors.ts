@@ -1,7 +1,9 @@
 import type { AgentTask, JobInfo } from '@/lib/types';
 import { useConversationStore } from '@/stores/conversationStore';
-import { isTaskActive, isTaskAlive, isTaskBusy, type AgentVisualStatus } from '@/lib/agentStatus';
+import { isTaskActive, isTaskAlive, getActiveRunningTasks, type AgentVisualStatus } from '@/lib/agentStatus';
 import type { ReadInterruptedJobs } from '@/lib/jobReadState';
+
+export { getActiveRunningTasks } from '@/lib/agentStatus';
 
 /**
  * 计算单个 Agent Task 的视觉状态
@@ -143,16 +145,6 @@ export function getSessionAgentStatus(
   }
 
   return 'idle';
-}
-
-/**
- * 获取全局所有运行中的任务（用于多 Agent 抽屉与计数胶囊）
- *
- * 同样按「sessionId 非空」排除重启恢复的占位 task：本机子任务的哨兵值算真任务，
- * 它会进抽屉；抽屉那边按 `isLocalSessionId` 显示「本机」、跳转时不切终端标签。
- */
-export function getActiveRunningTasks(tasks: Record<string, AgentTask>): AgentTask[] {
-  return Object.values(tasks).filter((t) => !!t.sessionId && isTaskBusy(t.status));
 }
 
 /**

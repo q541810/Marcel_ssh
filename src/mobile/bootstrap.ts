@@ -4,7 +4,7 @@ import { useSettingsStore } from '@/stores/settingsStore';
 import { useTaskStore } from '@/stores/taskStore';
 import { useSkillStore } from '@/stores/skillStore';
 import { attachTransferListeners } from '@/stores/sftpTransferManager';
-import { hydrateBootstrapData } from '@/lib/bootstrap';
+import { hydrateBootstrapData } from '@/stores/bootstrap';
 import {
   bindSystemChromeToTheme,
   isAndroidBridgeAvailable,

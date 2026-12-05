@@ -13,19 +13,11 @@
  * - `thread`：某个子对话在主对话里的时间线卡（子对话的「回到主对话」）。
  */
 import { create } from 'zustand';
+import type { MessageJumpRequest } from '@/lib/messageJump';
+
+export type { MessageJumpKind, MessageJumpRequest } from '@/lib/messageJump';
 
 export const JUMP_TTL_MS = 5000;
-
-export type MessageJumpKind = 'tool' | 'thread';
-
-export interface MessageJumpRequest {
-  readonly seq: number;
-  readonly conversationId: string;
-  readonly kind: MessageJumpKind;
-  /** tool：要对准的那次调用 id；thread：子对话 id。 */
-  readonly toolCallId: string;
-  readonly requestedAt: number;
-}
 
 interface MessageJumpState {
   readonly request: MessageJumpRequest | null;

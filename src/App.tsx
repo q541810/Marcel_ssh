@@ -61,7 +61,7 @@ import PluginWebviewSlot from '@/plugins/PluginWebviewSlot';
 import { initPluginIpc } from '@/plugins/pluginIpc';
 import { ensurePluginRegistryListener } from '@/stores/pluginStore';
 import { initRegionBridge, notifyNavChange } from '@/plugins/injection';
-import { hydrateBootstrapData } from '@/lib/bootstrap';
+import { hydrateBootstrapData } from '@/stores/bootstrap';
 
 const lazyCache = new Map<string, LazyExoticComponent<ComponentType>>();
 

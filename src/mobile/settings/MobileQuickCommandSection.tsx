@@ -9,7 +9,7 @@ import * as tauri from '@/lib/tauri';
 import { useConnectionStore } from '@/stores/connectionStore';
 import { getErrorMessage } from '@/lib/errors';
 import { usePrivacyMode } from '@/hooks/usePrivacyMode';
-import { useSyncDataApplied } from '@/lib/syncRefresh';
+import { useSyncDataApplied } from '@/stores/syncRefresh';
 import { formatConnLabel } from '@/lib/privacy';
 import MobileSheet from '../ui/MobileSheet';
 import MobileSelect from '../ui/MobileSelect';

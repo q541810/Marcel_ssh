@@ -2,7 +2,7 @@ import { collectPlatformHints, isMobilePlatform } from '@/platform';
 import { useMemoryStore } from '@/stores/memoryStore';
 import { useSettingsNavStore } from '@/stores/settingsNavStore';
 import { useViewStore } from '@/stores/viewStore';
-import type { ScopeRef } from './memory';
+import type { ScopeRef } from '@/lib/memory';
 
 /** 设置里「记忆」分类的 id（桌面 `settingsNavigation`、手机 `mobileSettingsModel` 同名）。 */
 export const MEMORY_SETTINGS_CATEGORY = 'memory';

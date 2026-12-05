@@ -15,7 +15,7 @@ const nav = vi.hoisted(() => ({
   copyWithNotice: vi.fn(async () => {}),
 }));
 
-vi.mock('@/lib/fileNav', () => ({
+vi.mock('@/stores/fileNav', () => ({
   ...nav,
   isMobileShell: () => false,
   canShowFileManager: () => true,

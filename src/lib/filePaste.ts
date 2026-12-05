@@ -1,7 +1,7 @@
 import { sftpPasteEntry } from '@/lib/tauri';
 import { getErrorMessage } from '@/lib/errors';
 import { joinRemotePath } from '@/lib/sftpFileOpen';
-import type { FileClipboard } from '@/stores/fileClipboardStore';
+import type { FileClipboard } from '@/lib/fileClipboard';
 
 /** 剪贴板的一句话描述：「已复制「a.txt」」「已剪切 3 项」。 */
 export function clipboardLabel(clip: FileClipboard): string {

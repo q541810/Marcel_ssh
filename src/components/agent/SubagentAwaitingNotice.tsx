@@ -1,6 +1,6 @@
 import { useMemo } from 'react';
 import { useConversationStore } from '@/stores/conversationStore';
-import { backToParentThread } from '@/lib/subagentNav';
+import { backToParentThread } from '@/stores/subagentNav';
 import { pendingAskParent } from '@/lib/subagentThread';
 import type { AgentMessage } from '@/lib/types';
 

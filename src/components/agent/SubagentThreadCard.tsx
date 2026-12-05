@@ -3,7 +3,7 @@ import { Eye } from 'lucide-react';
 import type { AgentMessage } from '@/lib/types';
 import { isAskParentTool, toolDisplayName } from '@/lib/toolCatalog';
 import type { SubagentThread, ThreadItem } from '@/lib/subagentThread';
-import { openSubConversation } from '@/lib/subagentNav';
+import { openSubConversation } from '@/stores/subagentNav';
 import { useConversationStore } from '@/stores/conversationStore';
 import { ToolCardFrame, ToolChip } from './toolCardChrome';
 import { useMessageViewState } from '@/hooks/messageViewState';

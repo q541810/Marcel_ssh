@@ -4,7 +4,7 @@ import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 const celebrateTyping = vi.fn();
-vi.mock("@/lib/typingConfetti", () => ({
+vi.mock("@/stores/typingConfetti", () => ({
   celebrateTyping: (...args: unknown[]) => celebrateTyping(...args),
 }));
 

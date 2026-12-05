@@ -30,7 +30,7 @@
  * 这个模块**不 import 任何 store**，是纯叶子。
  */
 
-import type { AgentStatus } from '@/lib/types';
+import type { AgentStatus, AgentTask } from '@/lib/types';
 
 export type AgentVisualStatus =
   | 'running'
@@ -89,4 +89,14 @@ export function isTaskBusy(status: AgentStatus): boolean {
  */
 export function isTaskAlive(status: AgentStatus): boolean {
   return isTaskBusy(status) || status === 'awaiting_parent';
+}
+
+/**
+ * 获取全局所有运行中的任务（用于多 Agent 抽屉与计数胶囊）
+ *
+ * 同样按「sessionId 非空」排除重启恢复的占位 task：本机子任务的哨兵值算真任务，
+ * 它会进抽屉；抽屉那边按 `isLocalSessionId` 显示「本机」、跳转时不切终端标签。
+ */
+export function getActiveRunningTasks(tasks: Record<string, AgentTask>): AgentTask[] {
+  return Object.values(tasks).filter((t) => !!t.sessionId && isTaskBusy(t.status));
 }

@@ -11,7 +11,7 @@ import {
 import { segmentTurns, turnStopVetoed } from '@/lib/agentTurnFold';
 import { summarizeToolCalls } from '@/lib/toolCallSummary';
 import { resolveJumpRequest } from '@/lib/jumpResolve';
-import { completeQuestionSource, readSourceSubagentId, subagentDisplayTitle } from '@/lib/subagentNav';
+import { completeQuestionSource, readSourceSubagentId, subagentDisplayTitle } from '@/stores/subagentNav';
 
 const ts = '2026-11-01T00:00:00Z';
 const SUB = 'sub-conv-1';

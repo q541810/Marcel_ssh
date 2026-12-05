@@ -13,7 +13,7 @@ import { ApprovalOverview } from '@/components/settings/ApprovalOverview';
 import { CommandCheckResultCard } from '@/components/settings/CommandCheckResultCard';
 import { CustomRiskRulesEditor } from '@/components/settings/CustomRiskRulesEditor';
 import { ProtectedPathsEditor } from '@/components/settings/ProtectedPathsEditor';
-import { flashCustomRule, scrollToCustomRules } from '@/lib/riskRuleNav';
+import { flashCustomRule, scrollToCustomRules } from '@/stores/riskRuleNav';
 import { ToolApprovalEditor } from '@/components/settings/ToolApprovalEditor';
 import Toggle from '@/components/ui/Toggle';
 import { useSettingsActions } from '@/hooks/SettingsActionsContext';

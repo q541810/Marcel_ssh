@@ -1,5 +1,5 @@
-import { getCaretViewportPoint } from './caretPosition';
-import { fireConfetti } from './confetti';
+import { getCaretViewportPoint } from '@/lib/caretPosition';
+import { fireConfetti } from '@/lib/confetti';
 import { isSupremeTypingActive } from '@/stores/supremeEffectsStore';
 
 /** 两发礼炮的最小间隔：连发再快也不超过这个频率，粒子数才压得住。 */

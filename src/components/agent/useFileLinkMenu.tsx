@@ -16,7 +16,7 @@ import {
   isMobileShell,
   runDefaultFileAction,
   runFileAction,
-} from '@/lib/fileNav';
+} from '@/stores/fileNav';
 import { useFileNavStore } from '@/stores/fileNavStore';
 import { MessageJumpContext } from './messageJumpContext';
 

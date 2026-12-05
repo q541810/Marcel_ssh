@@ -7,8 +7,8 @@
  *
  * 绑定管理器连着终端 / 会话一大串依赖，消息卡片的渲染路径不该静态背上它，所以动态 import。
  */
-import type { AgentMessage, SubagentQuestionSource } from './types';
-import { isAskParentTool } from './toolCatalog';
+import type { AgentMessage, SubagentQuestionSource } from '@/lib/types';
+import { isAskParentTool } from '@/lib/toolCatalog';
 import { requestSubagentThreadJump, requestToolCallJump } from '@/stores/messageJumpStore';
 
 async function openConversation(conversationId: string): Promise<void> {

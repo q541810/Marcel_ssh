@@ -2,7 +2,7 @@ import { memo, useState } from 'react';
 import { Sparkles } from 'lucide-react';
 import { getErrorMessage } from '@/lib/errors';
 import { findModel, modelLabel } from '@/lib/llmRegistry';
-import { openMemorySettings } from '@/lib/memoryNav';
+import { openMemorySettings } from '@/stores/memoryNav';
 import {
   OP_VERBS,
   opItem,

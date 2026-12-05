@@ -40,7 +40,7 @@ import {
 } from '@/lib/sftp-helpers';
 import { decideOpen, type OpenIntent } from '@/lib/sftpFileOpen';
 import { flashElement } from '@/lib/flashElement';
-import { cdInTerminal } from '@/lib/fileNav';
+import { cdInTerminal } from '@/stores/fileNav';
 import { useFileNavStore } from '@/stores/fileNavStore';
 import { useConnectionStore } from '@/stores/connectionStore';
 import { isDebugSession } from '@/lib/debugServer';

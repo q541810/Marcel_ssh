@@ -42,7 +42,7 @@ import {
   searchProviderKeySlot,
   useHasToolApiKey,
   type ToolApiKeySlot,
-} from '@/lib/toolApiKeys';
+} from '@/stores/toolApiKeys';
 
 /** 多机操控的机器集合复选。数据源 = 已保存连接；勾选结果直接进
  *  `experimentalSettings.multiHostConnectionIds`（与后端白名单同一份）。 */

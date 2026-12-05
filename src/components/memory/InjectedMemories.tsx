@@ -1,6 +1,6 @@
 import { useMemo, useState } from 'react';
 import { KIND_LABELS, scopeId, scopeLabel, type InjectedMemories, type ScopeRef } from '@/lib/memory';
-import { openMemorySettings } from '@/lib/memoryNav';
+import { openMemorySettings } from '@/stores/memoryNav';
 import { useConnectionStore } from '@/stores/connectionStore';
 import { GROUP_PREVIEW, groupInjected, type InjectedGroup } from './injectedGroups';
 

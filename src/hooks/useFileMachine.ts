@@ -8,7 +8,7 @@ import {
   type RelativeBase,
   type RelativeCandidate,
 } from '@/lib/fileLink';
-import { boundSessionOf, findProjectRoot, getRemoteHome, isMobileShell } from '@/lib/fileNav';
+import { boundSessionOf, findProjectRoot, getRemoteHome, isMobileShell } from '@/stores/fileNav';
 import { useFileNavStore } from '@/stores/fileNavStore';
 import { useConnectionStore } from '@/stores/connectionStore';
 import { useConversationStore } from '@/stores/conversationStore';

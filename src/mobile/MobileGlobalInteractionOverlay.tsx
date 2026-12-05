@@ -10,7 +10,7 @@ import MobileApprovalSheet from '@/mobile/MobileApprovalSheet';
 import MobileQuestionPanel from '@/mobile/MobileQuestionPanel';
 import SudoPasswordDialog from '@/components/agent/SudoPasswordDialog';
 import { InteractionFloatingCapsule } from '@/components/agent/InteractionFloatingCapsule';
-import { openRiskRule } from '@/lib/riskRuleNav';
+import { openRiskRule } from '@/stores/riskRuleNav';
 import { usePrivacyMode } from '@/hooks/usePrivacyMode';
 import { formatInteractionSessionLabel } from '@/lib/privacy';
 

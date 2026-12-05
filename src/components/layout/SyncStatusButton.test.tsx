@@ -9,7 +9,7 @@ import SyncStatusButton from './SyncStatusButton';
 (globalThis as Record<string, unknown>).IS_REACT_ACT_ENVIRONMENT = true;
 
 const openSyncSettings = vi.hoisted(() => vi.fn());
-vi.mock('@/lib/syncNav', () => ({ openSyncSettings }));
+vi.mock('@/stores/syncNav', () => ({ openSyncSettings }));
 vi.mock('@/lib/tauri', () => ({}));
 
 function status(state: SyncStatus['state'], enabled = true): SyncStatus {

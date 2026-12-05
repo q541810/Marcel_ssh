@@ -7,7 +7,7 @@
  * 解析不到返回 null（消息可能还在载入；调用方会等到请求过期）。
  */
 import type { AgentMessage } from './types';
-import type { MessageJumpRequest } from '@/stores/messageJumpStore';
+import type { MessageJumpRequest } from '@/lib/messageJump';
 import { resolveSubagentThreadMessageId, resolveToolCallMessageId } from './subagentThread';
 
 export interface JumpTarget {

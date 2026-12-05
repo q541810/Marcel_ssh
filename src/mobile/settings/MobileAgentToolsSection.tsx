@@ -39,7 +39,7 @@ import {
   searchProviderKeySlot,
   useHasToolApiKey,
   type ToolApiKeySlot,
-} from '@/lib/toolApiKeys';
+} from '@/stores/toolApiKeys';
 import { MobileChoiceGroup as ChoiceGroup } from '@/mobile/ui/MobileChoiceGroup';
 import { MobileSettingRow } from './MobileSettingRow';
 

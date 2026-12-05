@@ -1,6 +1,6 @@
 import { GitBranch } from 'lucide-react';
 import type { SubagentQuestionSource } from '@/lib/types';
-import { openSubagentQuestionContext, subagentDisplayTitle } from '@/lib/subagentNav';
+import { openSubagentQuestionContext, subagentDisplayTitle } from '@/stores/subagentNav';
 
 /**
  * 「这个问题是子 Agent 想问的」来源行：主 agent 转述子 agent 的 ask_parent 时，提问卡片 /

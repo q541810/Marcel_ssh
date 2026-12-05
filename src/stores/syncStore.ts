@@ -2,7 +2,7 @@ import { create } from 'zustand';
 import * as tauri from '@/lib/tauri';
 import { subscribeTauriEvent } from '@/lib/tauriEvent';
 import { getErrorMessage } from '@/lib/errors';
-import { handleSyncDataApplied } from '@/lib/syncRefresh';
+import { handleSyncDataApplied } from '@/stores/syncRefresh';
 import type {
   JoinStrategy,
   SyncCreateResult,

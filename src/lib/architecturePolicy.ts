@@ -319,9 +319,7 @@ export const ARCHITECTURE: Record<Side, SidePolicy> = {
         layer: 'shared',
       },
     ],
-    upward: [
-      { from: 'lib', to: 'stores', note: '引导、文件导航、各类跳转等 lib 模块直接读 store' },
-    ],
+    upward: [],
     deepAccess: [],
   },
 };

@@ -11,7 +11,7 @@ import QuestionPanel from '@/components/agent/QuestionPanel';
 import SudoPasswordDialog from '@/components/agent/SudoPasswordDialog';
 import { InteractionFloatingCapsule } from './InteractionFloatingCapsule';
 import { flyToInteractionCapsule } from '@/stores/capsuleFlyAnimation';
-import { openRiskRule } from '@/lib/riskRuleNav';
+import { openRiskRule } from '@/stores/riskRuleNav';
 import { usePrivacyMode } from '@/hooks/usePrivacyMode';
 import { formatInteractionSessionLabel } from '@/lib/privacy';
 

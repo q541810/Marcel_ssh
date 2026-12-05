@@ -30,7 +30,7 @@ vi.mock('@/lib/tauri', () => ({
 }));
 
 const handleApplied = vi.hoisted(() => vi.fn());
-vi.mock('@/lib/syncRefresh', () => ({ handleSyncDataApplied: handleApplied }));
+vi.mock('@/stores/syncRefresh', () => ({ handleSyncDataApplied: handleApplied }));
 
 /** 假的事件总线：listen 把回调记下来，测试里手动 emit。 */
 const bus = vi.hoisted(() => ({ handlers: new Map<string, Array<(e: { payload: unknown }) => void>>() }));

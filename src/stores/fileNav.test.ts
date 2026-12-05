@@ -27,17 +27,17 @@ vi.mock('@/stores/sessionConversationBindingManager', () => ({
   sessionConversationBindingManager: { findOccupyingSession: () => null },
 }));
 
-import { canShowFileManager, cdInTerminal, runFileAction } from './fileNav';
-import { sendCdToTerminal } from './fileShellActions';
-import { registerTerminalSessionView } from './terminalSessionView';
-import { registerBottomPanelHost, OPEN_BOTTOM_TAB_EVENT } from './bottomPanelNav';
-import { OPEN_AGENT_PANEL_EVENT } from './agentPanelNav';
-import { reportMobileTab, MOBILE_SWITCH_TAB_EVENT, type MobileTabId } from './mobileTabs';
+import { canShowFileManager, cdInTerminal, runFileAction } from '@/stores/fileNav';
+import { sendCdToTerminal } from '@/lib/fileShellActions';
+import { registerTerminalSessionView } from '@/lib/terminalSessionView';
+import { registerBottomPanelHost, OPEN_BOTTOM_TAB_EVENT } from '@/lib/bottomPanelNav';
+import { OPEN_AGENT_PANEL_EVENT } from '@/lib/agentPanelNav';
+import { reportMobileTab, MOBILE_SWITCH_TAB_EVENT, type MobileTabId } from '@/lib/mobileTabs';
 import { useSettingsStore } from '@/stores/settingsStore';
 import { useSessionStore } from '@/stores/sessionStore';
 import { useConnectionStore } from '@/stores/connectionStore';
 import { useFileNavStore } from '@/stores/fileNavStore';
-import type { FileRef } from './fileLink';
+import type { FileRef } from '@/lib/fileLink';
 
 const REF: FileRef = { side: 'remote', host: 'web', path: '/srv/app/a.md' };
 

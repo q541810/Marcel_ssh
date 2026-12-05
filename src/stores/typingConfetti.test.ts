@@ -2,11 +2,11 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 const fireConfetti = vi.fn();
-vi.mock("./confetti", () => ({ fireConfetti: (b: unknown) => fireConfetti(b) }));
-vi.mock("./caretPosition", () => ({ getCaretViewportPoint: () => ({ x: 120, y: 340 }) }));
+vi.mock("@/lib/confetti", () => ({ fireConfetti: (b: unknown) => fireConfetti(b) }));
+vi.mock("@/lib/caretPosition", () => ({ getCaretViewportPoint: () => ({ x: 120, y: 340 }) }));
 
-let celebrateTyping: typeof import("./typingConfetti").celebrateTyping;
-let confettiCountFor: typeof import("./typingConfetti").confettiCountFor;
+let celebrateTyping: typeof import("@/stores/typingConfetti").celebrateTyping;
+let confettiCountFor: typeof import("@/stores/typingConfetti").confettiCountFor;
 let store: typeof import("@/stores/supremeEffectsStore").useSupremeEffectsStore;
 
 const textarea = () => document.createElement("textarea");
@@ -19,7 +19,7 @@ beforeEach(async () => {
   // 每个用例把时钟推到新的一秒，避开 35ms 节流
   clock += 1000;
   vi.spyOn(performance, "now").mockImplementation(() => clock);
-  ({ celebrateTyping, confettiCountFor } = await import("./typingConfetti"));
+  ({ celebrateTyping, confettiCountFor } = await import("@/stores/typingConfetti"));
   ({ useSupremeEffectsStore: store } = await import("@/stores/supremeEffectsStore"));
 });
 

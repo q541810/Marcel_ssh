@@ -15,8 +15,8 @@
  */
 
 import type { AgentTask, JobInfo } from '@/lib/types';
-import { getActiveRunningTasks } from '@/stores/agentStatusSelectors';
-import { isFinished, type StoredTransferItem } from '@/stores/transferStore';
+import { getActiveRunningTasks } from '@/lib/agentStatus';
+import { isFinished, type StoredTransferItem } from '@/lib/transferStatus';
 
 export interface BusyWork {
   /** 运行中（含等待审批）的 Agent 任务。 */

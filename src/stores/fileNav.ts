@@ -13,7 +13,7 @@
 
 import { exists, stat } from '@tauri-apps/plugin-fs';
 import { collectPlatformHints, isMobilePlatform } from '@/platform';
-import { currentMobileTab, requestMobileTab, type MobileTabId } from './mobileTabs';
+import { currentMobileTab, requestMobileTab, type MobileTabId } from '@/lib/mobileTabs';
 import { isBottomPanelMounted, requestBottomTab } from '@/lib/bottomPanelNav';
 import { requestOpenAgentPanel } from '@/lib/agentPanelNav';
 import { DEFAULT_WORKSPACE_LAYOUT, dockPanelOf } from '@/lib/workspaceLayout';

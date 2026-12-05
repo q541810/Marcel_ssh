@@ -8,7 +8,7 @@ import { PROTECTED_PATHS_RULE, modifiedRuleCount } from '@/lib/riskRules';
 import { useRiskRuleCatalog } from '@/hooks/useRiskRuleCatalog';
 import { useApprovableTools } from '@/hooks/useApprovableTools';
 import { useCommandCheck } from '@/hooks/useCommandCheck';
-import { flashCustomRule, scrollToCustomRules } from '@/lib/riskRuleNav';
+import { flashCustomRule, scrollToCustomRules } from '@/stores/riskRuleNav';
 import { useRiskRuleFocusStore } from '@/stores/riskRuleFocusStore';
 import { ApprovalOverview } from './ApprovalOverview';
 import { ModelApprovalPanel } from './ModelApprovalPanel';

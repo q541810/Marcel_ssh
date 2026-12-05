@@ -8,9 +8,9 @@ import {
 } from './settingsCatalog';
 import { SETTINGS_CATEGORIES } from '@/components/settings/settingsNavigation';
 import { MOBILE_SETTINGS_CATEGORIES } from '@/mobile/mobileSettingsModel';
-import { MEMORY_SETTINGS_CATEGORY } from './memoryNav';
-import { SYNC_SETTINGS_CATEGORY } from './syncNav';
-import { RISK_RULES_DESKTOP_CATEGORY, RISK_RULES_MOBILE_CATEGORY } from './riskRuleNav';
+import { MEMORY_SETTINGS_CATEGORY } from '@/stores/memoryNav';
+import { SYNC_SETTINGS_CATEGORY } from '@/stores/syncNav';
+import { RISK_RULES_DESKTOP_CATEGORY, RISK_RULES_MOBILE_CATEGORY } from '@/stores/riskRuleNav';
 
 describe('settingsCatalog', () => {
   it('页 id 不重复，且每页都属于一个已声明的组', () => {

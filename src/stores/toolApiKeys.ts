@@ -1,6 +1,6 @@
 import * as tauri from '@/lib/tauri';
 import { useSettingsStore } from '@/stores/settingsStore';
-import type { WebSearchApiProvider } from './types';
+import type { WebSearchApiProvider } from '@/lib/types';
 
 /**
  * 联网工具的 API Key 槽位——桌面与移动端设置页共用这一份，后端 keychain 的槽位与之一一对应。

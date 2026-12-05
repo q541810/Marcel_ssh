@@ -19,7 +19,7 @@ const tauriMock = vi.hoisted(() => ({
 vi.mock('@/lib/tauri', () => tauriMock);
 
 import { useSettingsStore } from '@/stores/settingsStore';
-import { clearToolApiKey, saveToolApiKey, searchProviderKeySlot } from './toolApiKeys';
+import { clearToolApiKey, saveToolApiKey, searchProviderKeySlot } from '@/stores/toolApiKeys';
 
 beforeEach(() => {
   for (const fn of Object.values(tauriMock)) fn.mockReset().mockResolvedValue(undefined);

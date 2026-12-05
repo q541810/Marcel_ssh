@@ -28,7 +28,7 @@ import { isDebugConnection } from '@/lib/debugServer';
 import { formatConnLabel } from '@/lib/privacy';
 import RemotePlatformBadge from '@/components/connection/RemotePlatformBadge';
 import type { SavedConnection } from '@/lib/types';
-import { openMemorySettings } from '@/lib/memoryNav';
+import { openMemorySettings } from '@/stores/memoryNav';
 import { useMemoryStore } from '@/stores/memoryStore';
 import { useHostMemoryCount } from '@/components/memory/useHostMemoryCount';
 import { useConnectionConversationCount } from '@/hooks/useConnectionConversationCount';

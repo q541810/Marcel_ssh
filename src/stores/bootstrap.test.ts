@@ -1,5 +1,5 @@
 import { beforeEach, describe, it, expect, vi } from 'vitest';
-import { hydrateBootstrapData } from '@/lib/bootstrap';
+import { hydrateBootstrapData } from '@/stores/bootstrap';
 import { useSettingsStore } from '@/stores/settingsStore';
 import { useConnectionStore } from '@/stores/connectionStore';
 import { useSkillStore } from '@/stores/skillStore';

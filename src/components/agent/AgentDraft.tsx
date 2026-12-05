@@ -1,6 +1,6 @@
 import { forwardRef, useCallback, useEffect, useLayoutEffect, useRef, type ReactNode, type TextareaHTMLAttributes } from 'react';
 import { EMPTY_DRAFT, useAgentDraftStore } from '@/stores/agentDraftStore';
-import { celebrateTyping } from '@/lib/typingConfetti';
+import { celebrateTyping } from '@/stores/typingConfetti';
 
 /** Draft updates belong to the composer, not the transcript or its host. */
 export function AgentDraft({ draftKey, children }: { draftKey: string; children: (draft: string) => ReactNode }) {

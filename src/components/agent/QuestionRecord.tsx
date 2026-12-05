@@ -3,7 +3,7 @@ import { collectPlatformHints, isMobilePlatform } from '@/platform';
 import { Check, CircleHelp, MinusCircle } from 'lucide-react';
 
 import { summarizeAnswers } from '@/lib/questionAnswerSummary';
-import { completeQuestionSource, readSourceSubagentId } from '@/lib/subagentNav';
+import { completeQuestionSource, readSourceSubagentId } from '@/stores/subagentNav';
 import { useConversationStore } from '@/stores/conversationStore';
 import { QuestionSourceLine } from './QuestionSourceLine';
 import type { ToolViewProps } from './toolViews';

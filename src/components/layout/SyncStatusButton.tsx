@@ -1,7 +1,7 @@
 import { CloudAlert } from 'lucide-react';
 import { useSyncStore } from '@/stores/syncStore';
 import { describeSyncStatus, needsAttention } from '@/lib/syncModel';
-import { openSyncSettings } from '@/lib/syncNav';
+import { openSyncSettings } from '@/stores/syncNav';
 
 /**
  * 标题栏的同步状态图标：**只在需要用户处理时出现**（出错 / 等待确认 / 需要升级）。

@@ -14,7 +14,7 @@ import {
   SYNC_SOURCES,
   handleSyncDataApplied,
   onSyncDataApplied,
-} from './syncRefresh';
+} from '@/stores/syncRefresh';
 
 vi.mock('@/lib/tauri', () => ({
   getSettings: vi.fn(),

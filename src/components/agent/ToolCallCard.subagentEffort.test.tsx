@@ -26,7 +26,7 @@ vi.mock('@/stores/conversationStore', () => ({
     return selector?.(state) ?? state;
   },
 }));
-vi.mock('@/lib/fileNav', () => ({
+vi.mock('@/stores/fileNav', () => ({
   runFileAction: vi.fn(async () => {}),
   runDefaultFileAction: vi.fn(async () => {}),
   copyWithNotice: vi.fn(async () => {}),

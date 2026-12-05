@@ -10,7 +10,7 @@ import { formatSize, modeToString, getErrorMessage, isDialogCancelled, isPreview
 import { decideOpen, joinRemotePath, sortFileEntries, type OpenIntent } from '@/lib/sftpFileOpen';
 import { flashElement } from '@/lib/flashElement';
 import { useMenuViewportFit } from '@/hooks/useMenuViewportFit';
-import { cdInTerminal } from '@/lib/fileNav';
+import { cdInTerminal } from '@/stores/fileNav';
 import { useFileNavStore } from '@/stores/fileNavStore';
 import { loadRememberedPath, rememberPath } from '@/lib/fileManagerPathMemory';
 import { isArchiveFile, archiveStem } from '@/lib/constants';

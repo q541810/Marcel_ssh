@@ -33,7 +33,7 @@ import RemotePlatformBadge from './RemotePlatformBadge';
 import StatusDot from './StatusDot';
 import type { SessionStatus } from '@/lib/types';
 import DeleteConnectionDialog from './DeleteConnectionDialog';
-import { openMemorySettings } from '@/lib/memoryNav';
+import { openMemorySettings } from '@/stores/memoryNav';
 
 /** 拖拽中的落点：落进哪个分组、插在哪条连接之前（null = 该分组末尾）。 */
 interface DropTarget {
