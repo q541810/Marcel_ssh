@@ -131,7 +131,7 @@ impl SyncDoc for AppSettings {
             }
         }
         // 与「保存设置」同一个函数：迁移、去重、归一化、校验。
-        crate::commands::settings::normalize_settings_for_save(&mut next)?;
+        crate::config::normalize_settings_for_save(&mut next)?;
         Ok(next)
     }
 }

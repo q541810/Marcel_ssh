@@ -276,7 +276,6 @@ export const ARCHITECTURE: Record<Side, SidePolicy> = {
       { from: 'multi_host', to: 'agent', note: 'multi_host/mod.rs 用 agent 的提示词模板渲染多机约束段' },
       { from: 'multi_host', to: 'commands', note: 'multi_host/mod.rs 用 commands/ssh 的连接参数与跳板配置构造' },
       { from: 'sync', to: 'agent.conversation', note: '同步运行时持有会话库句柄，并读会话库文件名' },
-      { from: 'sync', to: 'commands', note: 'sources.rs 落盘前调 commands/settings 的保存前规范化' },
       { from: 'sync.storage', to: 'commands', note: 'SFTP 存储适配器用 commands/ssh 的连接构造与 commands/sftp 的临时文件名' },
       { from: 'sync.streams', to: 'agent', note: '对话流用 agent 的图片缓存来搬运图片' },
       { from: 'sync.streams', to: 'agent.conversation', note: '对话流包着会话库句柄' },
