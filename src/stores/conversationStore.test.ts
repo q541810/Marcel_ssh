@@ -16,6 +16,7 @@ const {
   agentListConversationsByConnection,
   agentLoadConversation,
   agentLoadActiveMessages,
+  agentLoadFullActiveMessages,
   agentLoadEarlierMessages,
   agentTruncateConversation,
   agentLoadPlansByConversation,
@@ -33,6 +34,7 @@ const {
   agentListConversationsByConnection: vi.fn(),
   agentLoadConversation: vi.fn(),
   agentLoadActiveMessages: vi.fn(),
+  agentLoadFullActiveMessages: vi.fn(),
   agentLoadEarlierMessages: vi.fn(),
   agentTruncateConversation: vi.fn(),
   agentLoadPlansByConversation: vi.fn(),
@@ -52,6 +54,7 @@ vi.mock('@/lib/tauri', () => ({
   agentListConversationsByConnection,
   agentLoadConversation,
   agentLoadActiveMessages,
+  agentLoadFullActiveMessages,
   agentLoadEarlierMessages,
   agentTruncateConversation,
   agentLoadPlansByConversation,
@@ -87,6 +90,7 @@ describe('conversationStore', () => {
       conversations: {},
       messages: {},
       hasEarlierMessages: {},
+      historyCoverage: {},
       activeConversationId: null,
       activeConversationByConnection: {},
     });
@@ -775,6 +779,7 @@ describe('conversationStore', () => {
           },
         },
         messages: { [convId]: msgs },
+        historyCoverage: { [convId]: 'complete' as const },
         activeConversationId: convId,
         activeConversationByConnection: { 'conn-1': convId },
       });
@@ -1276,6 +1281,7 @@ describe('conversationStore', () => {
           },
         },
         messages: { [convId]: msgs },
+        historyCoverage: { [convId]: 'complete' as const },
         activeConversationId: convId,
         activeConversationByConnection: { 'conn-1': convId },
       });
@@ -1634,8 +1640,9 @@ describe('conversationStore', () => {
         conversations: {
           'conv-1': { id: 'conv-1', title: 'T', connectionId: 'c1', createdAt: '', updatedAt: '' } as AgentConversation,
         },
-        messages: { 'conv-1': [makeMessage({ id: 'anchor' })] },
+        messages: { 'conv-1': [makeMessage({ id: 'anchor', dbId: 'anchor' })] },
         hasEarlierMessages: { 'conv-1': true },
+        historyCoverage: { 'conv-1': 'complete' },
       });
     }
 
@@ -1894,6 +1901,132 @@ describe('conversationStore', () => {
       state = useConversationStore.getState();
       expect(state.archivedConversations['conn-1']).toHaveLength(1);
       errSpy.mockRestore();
+    });
+  });
+
+  describe('显示分页与模型历史完整性', () => {
+    const stored = (id: string, content: string, role = 'user'): StoredMessage => ({
+      id,
+      conversationId: 'conv-1',
+      role,
+      content,
+      timestamp: '2026-01-01T00:00:00Z',
+      createdAt: '2026-01-01T00:00:00Z',
+    });
+
+    it('部分窗口发任务前读取完整活跃段，并保留尚未落库的实时尾部', async () => {
+      useConversationStore.setState({
+        conversations: {
+          'conv-1': { id: 'conv-1', connectionId: 'conn-1', title: '长会话', createdAt: '', updatedAt: '' },
+        },
+        messages: {
+          'conv-1': [makeMessage({ id: 'db-50', dbId: 'db-50' }), makeMessage({ id: 'live-tail' })],
+        },
+        historyCoverage: { 'conv-1': 'partial' },
+        hasEarlierMessages: { 'conv-1': true },
+        activeConversationId: 'conv-1',
+      });
+      agentLoadFullActiveMessages.mockResolvedValue({
+        messages: [stored('db-1', '早期'), stored('db-50', '末尾已落库')],
+        hasEarlier: false,
+        activeTruncated: false,
+      });
+
+      const snapshot = await useConversationStore.getState().prepareHistorySnapshot('conv-1');
+
+      expect(agentLoadFullActiveMessages).toHaveBeenCalledWith('conv-1');
+      expect(snapshot.entries).toHaveLength(3);
+      expect(snapshot.entries[0]).toMatchObject({ kind: 'stored', id: 'db-1' });
+      expect(snapshot.entries[1]).toMatchObject({ kind: 'stored', id: 'db-50' });
+      expect(snapshot.entries[2]).toMatchObject({ kind: 'transient' });
+      expect(useConversationStore.getState().historyCoverage['conv-1']).toBe('complete');
+      expect(useConversationStore.getState().hasEarlierMessages['conv-1']).toBe(false);
+    });
+
+    it('会话已 busy 但历史仍是部分窗口时必须补齐，不能按 busy 短路', async () => {
+      // startTask 的顺序：append 用户消息 → 登记 task（会话变 busy）→ prepareHistorySnapshot。
+      // 若此时按 busy 直接用当前快照，就会把「刚加载的那一页」当完整历史发给模型。
+      const now = new Date().toISOString();
+      useConversationStore.setState({
+        conversations: {
+          'conv-1': { id: 'conv-1', connectionId: 'conn-1', title: '长会话', createdAt: '', updatedAt: '' },
+        },
+        messages: {
+          'conv-1': [
+            makeMessage({ id: 'db-50', dbId: 'db-50' }),
+            makeMessage({ id: 'user-new', role: 'user', content: '刚发出的消息' }),
+          ],
+        },
+        historyCoverage: { 'conv-1': 'partial' },
+        activeConversationId: 'conv-1',
+      });
+      useTaskStore.setState({
+        tasks: {
+          'task-running': {
+            id: 'task-running', sessionId: 's1', conversationId: 'conv-1', prompt: 'p',
+            mode: 'agent', status: 'planning', createdAt: now,
+          },
+        },
+        activeTaskId: 'task-running',
+      });
+      expect(conversationIsBusy('conv-1')).toBe(true);
+      agentLoadFullActiveMessages.mockResolvedValue({
+        messages: [stored('db-1', '早期', 'user'), stored('db-50', '末尾已落库')],
+        hasEarlier: false,
+        activeTruncated: false,
+      });
+
+      const snapshot = await useConversationStore.getState().prepareHistorySnapshot('conv-1');
+
+      expect(agentLoadFullActiveMessages).toHaveBeenCalledWith('conv-1');
+      expect(snapshot.entries.map((e) => (e.kind === 'stored' ? e.id : `live:${e.message.role}`)))
+        .toEqual(['db-1', 'db-50', 'live:user']);
+    });
+
+    it('补齐失败不会把部分窗口伪装成完整历史', async () => {
+      useConversationStore.setState({
+        messages: { 'conv-1': [makeMessage({ dbId: 'db-50' })] },
+        historyCoverage: { 'conv-1': 'partial' },
+      });
+      agentLoadFullActiveMessages.mockRejectedValue({ kind: 'Database', message: '读取失败' });
+      await expect(useConversationStore.getState().prepareHistorySnapshot('conv-1'))
+        .rejects.toMatchObject({ kind: 'Database' });
+      expect(useConversationStore.getState().historyCoverage['conv-1']).toBe('partial');
+    });
+
+    it('完整缓存不再重复读库，未登记的冷缓存也不冒充完整', async () => {
+      useConversationStore.setState({
+        messages: { 'conv-1': [makeMessage({ dbId: 'db-1' })] },
+        historyCoverage: { 'conv-1': 'complete' },
+      });
+      await useConversationStore.getState().prepareHistorySnapshot('conv-1');
+      expect(agentLoadFullActiveMessages).not.toHaveBeenCalled();
+
+      useConversationStore.setState({ historyCoverage: {} });
+      agentLoadFullActiveMessages.mockResolvedValue({ messages: [], hasEarlier: false });
+      await useConversationStore.getState().prepareHistorySnapshot('conv-1');
+      expect(agentLoadFullActiveMessages).toHaveBeenCalledTimes(1);
+    });
+
+    it('部分活跃段翻到起点后标为完整，归档仍有后续时发送不再补读', async () => {
+      useConversationStore.setState({
+        conversations: {
+          'conv-1': { id: 'conv-1', connectionId: 'conn-1', title: '长会话', createdAt: '', updatedAt: '' },
+        },
+        messages: { 'conv-1': [makeMessage({ id: 'db-50', dbId: 'db-50' })] },
+        historyCoverage: { 'conv-1': 'partial' },
+        hasEarlierMessages: { 'conv-1': true },
+        activeConversationId: 'conv-1',
+      });
+      agentLoadEarlierMessages.mockResolvedValue({
+        messages: [stored('db-1', '活跃段开头')],
+        hasMore: true,
+      });
+      await useConversationStore.getState().loadEarlierHistory('conv-1');
+      expect(useConversationStore.getState().historyCoverage['conv-1']).toBe('complete');
+
+      await useConversationStore.getState().prepareHistorySnapshot('conv-1');
+      expect(agentLoadFullActiveMessages).not.toHaveBeenCalled();
     });
   });
 });

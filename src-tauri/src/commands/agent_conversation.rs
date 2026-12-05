@@ -316,16 +316,22 @@ pub async fn agent_load_conversation(
     Ok(messages)
 }
 
-/// 从最新 Compaction Checkpoint 开始加载活跃消息段。
+/// 加载活跃消息段。新版界面传 tail_limit 做首次显示分页；缺省 / null 保留完整
+/// 活跃段语义，供模型历史与补齐流程使用，也兼容旧客户端的调用形状。
 #[tauri::command]
 pub async fn agent_load_active_messages(
     state: State<'_, AppState>,
     conversation_id: String,
+    tail_limit: Option<usize>,
 ) -> Result<crate::agent::conversation::ActiveMessagesResult, AppError> {
-    let result = state
-        .conversation_db
-        .load_active_messages(&conversation_id)
-        .map_err(|e| AppError::Agent(format!("Failed to load active messages: {}", e)))?;
+    let result = match tail_limit {
+        Some(limit) => state.conversation_db.load_active_display_messages(
+            &conversation_id,
+            limit.clamp(1, 500),
+        ),
+        None => state.conversation_db.load_active_messages(&conversation_id),
+    }
+    .map_err(|e| AppError::Agent(format!("Failed to load active messages: {}", e)))?;
     Ok(result)
 }
 
@@ -344,6 +350,44 @@ pub async fn agent_load_earlier_messages(
         .load_earlier_messages(&conversation_id, &before_message_id, limit)
         .map_err(|e| AppError::Agent(format!("Failed to load earlier messages: {}", e)))?;
     Ok(crate::agent::conversation::EarlierMessagesResult { messages, has_more })
+}
+
+/// 只读历史的双向翻页：向前复用归档游标，向后以当前末条为游标。
+#[tauri::command]
+pub async fn agent_load_later_messages(
+    state: State<'_, AppState>,
+    conversation_id: String,
+    after_message_id: String,
+    limit: Option<usize>,
+) -> Result<crate::agent::conversation::MessageWindowResult, AppError> {
+    state
+        .conversation_db
+        .load_messages_after(
+            &conversation_id,
+            &after_message_id,
+            limit.unwrap_or(50).clamp(1, 500),
+        )
+        .map_err(|e| AppError::Agent(format!("Failed to load later messages: {}", e)))
+}
+
+/// 搜索命中附近的一页，命中行一定包含在结果里。
+#[tauri::command]
+pub async fn agent_load_message_window(
+    state: State<'_, AppState>,
+    conversation_id: String,
+    anchor_message_id: String,
+    before_limit: Option<usize>,
+    after_limit: Option<usize>,
+) -> Result<crate::agent::conversation::MessageWindowResult, AppError> {
+    state
+        .conversation_db
+        .load_message_window_around(
+            &conversation_id,
+            &anchor_message_id,
+            before_limit.unwrap_or(50).clamp(1, 500),
+            after_limit.unwrap_or(50).clamp(1, 500),
+        )
+        .map_err(|e| AppError::Agent(format!("Failed to load message window: {}", e)))
 }
 
 /// Rename a conversation.

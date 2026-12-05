@@ -112,6 +112,19 @@ pub struct ActiveMessagesResult {
     pub has_earlier: bool,
     /// 截断锚点的 Checkpoint 消息 ID（若无压缩卡片则为 None）
     pub checkpoint_id: Option<String>,
+    /// 仅为界面显示截尾时成立：活跃段自身仍有未返回的前缀。
+    /// 与 has_earlier 分开；后者也可能只表示压缩卡之前存在归档。
+    #[serde(default)]
+    pub active_truncated: bool,
+}
+
+/// 历史浏览与搜索定位共用的双向消息窗口。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MessageWindowResult {
+    pub messages: Vec<StoredMessage>,
+    pub has_earlier: bool,
+    pub has_later: bool,
 }
 
 /// 归档翻页一页的加载结果。
@@ -130,50 +143,47 @@ impl ConversationDb {
         Self::query_stored_messages(&conn, conversation_id, None)
     }
 
-    /// 从最新的 Compaction Checkpoint（若存在）开始加载活跃消息段。
-    /// - 若存在压缩卡片：返回该卡片及之后的所有消息，且 `has_earlier = true`（卡片前有更早消息）；
-    /// - 若不存在压缩卡片：返回全量消息，`has_earlier = false`。
+    /// 定位最新压缩卡。这里只认与写卡处共享的前缀；`history.rs::boundary_card`
+    /// 是回读侧的同一规则，改判定必须同步，不能让模型历史与界面归档分叉。
+    pub(super) fn latest_checkpoint(
+        conn: &Connection,
+        conversation_id: &str,
+    ) -> RusqliteResult<Option<(String, String, i64)>> {
+        conn.prepare(
+            "SELECT id, created_at, rowid FROM messages
+             WHERE conversation_id = ?1
+               AND role = 'system'
+               AND content LIKE ?2 ESCAPE '\\'
+             ORDER BY created_at DESC, rowid DESC
+             LIMIT 1",
+        )?
+        .query_row(
+            rusqlite::params![conversation_id, format!("{COMPACTION_CARD_PREFIX}%")],
+            |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, i64>(2)?,
+                ))
+            },
+        )
+        .optional()
+    }
+
+    /// 从最新的 Compaction Checkpoint（若存在）开始加载完整活跃消息段。
+    /// 这是模型历史与「发任务 / 压缩前补齐」的权威来源，不做显示分页。
     pub fn load_active_messages(
         &self,
         conversation_id: &str,
     ) -> RusqliteResult<ActiveMessagesResult> {
         let conn = self.conn.lock().unwrap();
-
-        // 1. 查询最新的 Compaction Checkpoint 消息 (role = 'system' 且以压缩卡前缀开头)。
-        //    前缀从 COMPACTION_CARD_PREFIX 来：写卡的地方与认卡的地方只能有一份字面量，
-        //    否则改一处会静默失去归档边界（卡片被当成普通 system 消息）。
-        //
-        // ⚠️ 这段"定位边界卡"的 SQL 在 `history.rs` 里还有一份等价实现：`boundary_card`
-        // （回读用）。**改这里必须同时改那一处**，否则前端翻页与 agent 回读会对
-        // 归档边界产生两种看法。前端另有一份等价判定，见 history.rs 文件头"归档边界"段落。
-        let mut check_stmt = conn.prepare(
-            "SELECT id, created_at, rowid FROM messages 
-             WHERE conversation_id = ?1 
-               AND role = 'system' 
-               AND content LIKE ?2 ESCAPE '\\'
-             ORDER BY created_at DESC, rowid DESC 
-             LIMIT 1",
-        )?;
-
-        let checkpoint = check_stmt
-            .query_row(
-                rusqlite::params![conversation_id, format!("{COMPACTION_CARD_PREFIX}%")],
-                |row| {
-                    Ok((
-                        row.get::<_, String>(0)?,
-                        row.get::<_, String>(1)?,
-                        row.get::<_, i64>(2)?,
-                    ))
-                },
-            )
-            .optional()?;
+        let checkpoint = Self::latest_checkpoint(&conn, conversation_id)?;
 
         match checkpoint {
             Some((cp_id, cp_created_at, cp_rowid)) => {
-                // 检查卡片前是否还有更早消息
                 let mut count_stmt = conn.prepare(
-                    "SELECT COUNT(*) FROM messages 
-                     WHERE conversation_id = ?1 
+                    "SELECT COUNT(*) FROM messages
+                     WHERE conversation_id = ?1
                        AND (created_at < ?2 OR (created_at = ?2 AND rowid < ?3))",
                 )?;
                 let earlier_count: i64 = count_stmt.query_row(
@@ -181,11 +191,10 @@ impl ConversationDb {
                     |r| r.get(0),
                 )?;
 
-                // 查询从 Checkpoint 开始（含 Checkpoint 本身）到末尾的所有活跃消息
                 let mut msg_stmt = conn.prepare(&format!(
                     "SELECT {}
                         FROM messages
-                        WHERE conversation_id = ?1 
+                        WHERE conversation_id = ?1
                         AND (created_at > ?2 OR (created_at = ?2 AND rowid >= ?3))
                         ORDER BY created_at ASC, rowid ASC",
                     messages_select_columns()
@@ -201,15 +210,16 @@ impl ConversationDb {
                     messages,
                     has_earlier: earlier_count > 0,
                     checkpoint_id: Some(cp_id),
+                    active_truncated: false,
                 })
             }
             None => {
-                // 没有压缩卡片，直接加载全量
                 let messages = Self::query_stored_messages(&conn, conversation_id, None)?;
                 Ok(ActiveMessagesResult {
                     messages,
                     has_earlier: false,
                     checkpoint_id: None,
+                    active_truncated: false,
                 })
             }
         }
@@ -230,14 +240,11 @@ impl ConversationDb {
     /// 返回 `(升序消息, 是否还有更早的)`；锚点不存在返回空且 `has_more=false`
     ///（调用方按「没有更早历史」处理，与旧行为一致）。
     ///
-    /// **页缝必须落在「安全缝」上**（[`Self::is_turn_start_role`]）：页首若是
-    /// assistant/tool，说明有个回合被从中间切开——前端对「没有 user 开头的
-    /// 半截回合」按设计展开渲染（无折叠控制行），下一页把回合头补进来后
-    /// 回合变完整、满足折叠条件，而 `turnFoldStore` 缺省收起，用户正看着的
-    /// 过程当场折叠。因此页首不安全时把页面向前扩到最近一条安全缝（含），
-    /// 宁可单页超过 `limit`：一个回合本来就必须原子地进来才能正确渲染。
-    /// 归档里根本没有回合开头（纯 assistant/tool 残段）就整段返回、
-    /// `has_more=false`。
+    /// 普通回合优先落在「安全缝」上（[`Self::is_turn_start_role`]），避免回合头
+    /// 到达时默认折叠正在阅读的过程。判据是**回合自身长度**：超过 `4 * limit`
+    /// 的回合每一页都严格限量（直到真正抵达回合头那一页），由前端继承半截回合的
+    /// 展开状态；不能用「剩余长度」判断，否则翻到接近回合头时会突变。
+    /// 归档里没有任何回合头时同样严格分页，不再一次读出整段残片。
     pub fn load_earlier_messages(
         &self,
         conversation_id: &str,
@@ -311,17 +318,47 @@ impl ConversationDb {
             )
             .optional()?;
         let Some((seam_created_at, seam_rowid)) = seam else {
-            // 没有任何安全缝（归档里没有 user/notice/system）：整段返回。
-            let messages =
-                Self::fetch_message_range(&conn, conversation_id, None, &(created_at, rowid))?;
-            return Ok((messages, false));
+            // 纯 assistant/tool 残段没有回合头可补，严格分页不会引入折叠跳变。
+            let mut messages: Vec<StoredMessage> = desc.drain(..).map(|(_, _, msg)| msg).collect();
+            messages.reverse();
+            return Ok((messages, has_more_beyond_limit));
         };
+
+        // 判据是**这个回合自身有多长**，而不是「还剩多少没对齐」。同一个巨大回合
+        // 必须每一页都严格限量：若按剩余长度判断，翻到接近回合头时会突然扩成
+        // 一大段并拼齐回合头——用户正看着的过程当场折叠/跳变（见 turnFoldStore）。
+        let aligned_cap = limit.saturating_mul(4);
+        let turn_len: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM messages
+             WHERE conversation_id = ?1
+               AND (created_at > ?2 OR (created_at = ?2 AND rowid >= ?3))
+               AND (created_at < ?4 OR (created_at = ?4 AND rowid < ?5))",
+            rusqlite::params![
+                conversation_id, seam_created_at, seam_rowid, created_at, rowid
+            ],
+            |r| r.get(0),
+        )?;
+        // 回合头到当前锚点之前恰好装下：说明这一页能原子到达回合头，对齐是安全的
+        // （页首就是回合头，不存在「拼齐」突变）。
+        if turn_len > aligned_cap as i64 {
+            // 巨大回合：严格页。前端把这种半截回合保持展开，拼齐时继承展开状态。
+            let mut strict: Vec<StoredMessage> = desc.drain(..).map(|(_, _, msg)| msg).collect();
+            strict.reverse();
+            return Ok((strict, has_more_beyond_limit));
+        }
+
         let messages = Self::fetch_message_range(
             &conn,
             conversation_id,
-            Some(&(seam_created_at.clone(), seam_rowid)),
+            &(seam_created_at.clone(), seam_rowid),
             &(created_at, rowid),
+            aligned_cap.saturating_add(1),
         )?;
+        debug_assert!(
+            messages.len() <= aligned_cap,
+            "turn_len 已确认装得下，对齐页不得超预算"
+        );
+
         // 扩页后「还有没有更早」以缝为界重新判定——探针多出的行已经在页里了。
         let has_more: bool = conn.query_row(
             "SELECT EXISTS(SELECT 1 FROM messages
@@ -333,45 +370,34 @@ impl ConversationDb {
         Ok((messages, has_more))
     }
 
-    /// 取 `(start, end)` 升序区间：start 含（`None` = 会话开头），end 不含。
-    /// 比较语义与 `load_earlier_messages` 的锚点切分完全同款
-    ///（(created_at, rowid) 元组，见 history.rs 模块头「归档边界」段）。
+    /// 取 `[start, end)` 的升序区间，最多读取 `limit` 行。调用方用多出来的一行
+    /// 判断回合对齐是否超过预算；任何分支都不会因一个超长回合而无界读取。
     fn fetch_message_range(
         conn: &Connection,
         conversation_id: &str,
-        start: Option<&(String, i64)>,
+        start: &(String, i64),
         end: &(String, i64),
+        limit: usize,
     ) -> RusqliteResult<Vec<StoredMessage>> {
-        let sql = match start {
-            Some(_) => format!(
-                "SELECT {}
-                    FROM messages
-                    WHERE conversation_id = ?1
-                    AND (created_at > ?2 OR (created_at = ?2 AND rowid >= ?3))
-                    AND (created_at < ?4 OR (created_at = ?4 AND rowid < ?5))
-                    ORDER BY created_at ASC, rowid ASC",
-                messages_select_columns()
-            ),
-            None => format!(
-                "SELECT {}
-                    FROM messages
-                    WHERE conversation_id = ?1
-                    AND (created_at < ?2 OR (created_at = ?2 AND rowid < ?3))
-                    ORDER BY created_at ASC, rowid ASC",
-                messages_select_columns()
-            ),
-        };
+        let sql = format!(
+            "SELECT {}
+                FROM messages
+                WHERE conversation_id = ?1
+                AND (created_at > ?2 OR (created_at = ?2 AND rowid >= ?3))
+                AND (created_at < ?4 OR (created_at = ?4 AND rowid < ?5))
+                ORDER BY created_at ASC, rowid ASC
+                LIMIT ?6",
+            messages_select_columns()
+        );
         let mut stmt = conn.prepare(&sql)?;
-        let mut rows = match start {
-            Some((s_created_at, s_rowid)) => stmt.query(rusqlite::params![
-                conversation_id,
-                s_created_at,
-                s_rowid,
-                end.0,
-                end.1
-            ])?,
-            None => stmt.query(rusqlite::params![conversation_id, end.0, end.1])?,
-        };
+        let mut rows = stmt.query(rusqlite::params![
+            conversation_id,
+            start.0,
+            start.1,
+            end.0,
+            end.1,
+            limit as i64
+        ])?;
         let mut out = Vec::new();
         while let Some(row) = rows.next()? {
             out.push(Self::map_stored_message(row)?);
@@ -869,6 +895,252 @@ impl ConversationDb {
 mod tests {
     use super::*;
     use crate::agent::conversation::test_support::create_test_db;
+
+    #[test]
+    fn display_active_page_is_bounded_and_can_page_back_without_loss() {
+        let db = create_test_db();
+        let conv = db.create_conversation("conn_1", "display").expect("create");
+        for index in 0..120 {
+            let role = if index % 2 == 0 { "user" } else { "assistant" };
+            db.save_message(
+                &conv.id,
+                role,
+                &format!("m{index}"),
+                &format!("2026-01-01T00:00:{index:03}Z"),
+                None,
+                None,
+            )
+            .expect("message");
+        }
+        let first = db
+            .load_active_display_messages(&conv.id, 50)
+            .expect("display page");
+        assert_eq!(first.messages.len(), 50);
+        assert_eq!(first.messages.first().unwrap().content, "m70");
+        assert!(first.active_truncated);
+        assert!(first.has_earlier);
+
+        let (earlier, has_more) = db
+            .load_earlier_messages(&conv.id, &first.messages[0].id, 50)
+            .expect("earlier");
+        assert!(earlier.len() <= 50);
+        assert!(has_more);
+        assert_eq!(earlier.last().unwrap().content, "m69");
+        assert_eq!(
+            db.load_active_messages(&conv.id).unwrap().messages.len(),
+            120,
+            "完整模型历史不受显示分页影响"
+        );
+    }
+
+    /// 单个回合自身超过 `4 * limit`：向前对齐回合头会读出无界数据，必须退回严格页。
+    /// 同时钉住同 created_at 的行靠 rowid 决胜，严格分页不丢不重。
+    #[test]
+    fn giant_turn_falls_back_to_strict_pages_instead_of_unbounded_alignment() {
+        let db = create_test_db();
+        let conv = db.create_conversation("conn_1", "giant").expect("create");
+        // 30 行只有一个回合头（row-0）；其余全是过程行，全部同 created_at。
+        for index in 0..30 {
+            db.save_message(
+                &conv.id,
+                if index == 0 { "user" } else { "assistant" },
+                &format!("row-{index}"),
+                "2026-01-01T00:00:00Z",
+                None,
+                None,
+            )
+            .expect("message");
+        }
+        let page = db.load_active_display_messages(&conv.id, 4).unwrap();
+        assert_eq!(page.messages.len(), 4);
+        assert_eq!(page.messages.last().unwrap().content, "row-29");
+        assert!(page.active_truncated);
+        assert!(page.has_earlier);
+
+        // 首屏最旧一条是 row-26（assistant）→ 页缝切在巨大回合中间。
+        // 对齐到 row-0 需要 26 行 > 4*4=16 ⇒ 必须退回严格页，而不是整段读出。
+        let (strict, has_more) = db
+            .load_earlier_messages(&conv.id, &page.messages[0].id, 4)
+            .expect("strict page");
+        assert_eq!(
+            strict.len(),
+            4,
+            "巨大回合对齐超过 4*limit 时必须退回严格页，实际返回 {} 条",
+            strict.len()
+        );
+        assert_eq!(strict.first().unwrap().content, "row-22");
+        assert_eq!(strict.last().unwrap().content, "row-25");
+        assert!(has_more, "严格页之前仍有 row-0..row-21");
+
+        // 严格页一路翻到底：不丢不重。巨大回合里除「真正抵达回合头」那一页外，
+        // 每页都严格不超过 limit（不会翻到接近回合头时突然扩成一大段）。
+        let mut collected: Vec<StoredMessage> = Vec::new();
+        let mut anchor = page.messages[0].id.clone();
+        let mut pages = 0;
+        let mut page_sizes: Vec<usize> = Vec::new();
+        loop {
+            let (before, more) = db.load_earlier_messages(&conv.id, &anchor, 4).unwrap();
+            assert!(!before.is_empty(), "还有更早却返回空页，游标没有前进");
+            page_sizes.push(before.len());
+            let reaches_turn_head = before[0].content == "row-0";
+            if !reaches_turn_head {
+                assert!(
+                    before.len() <= 4,
+                    "巨大回合未抵达回合头的页必须严格 ≤limit，实际 {} 条（各页：{:?}）",
+                    before.len(),
+                    page_sizes
+                );
+            }
+            let mut merged = before;
+            merged.extend(collected);
+            collected = merged;
+            pages += 1;
+            assert!(pages < 10, "翻页没有收敛");
+            anchor = collected[0].id.clone();
+            if !more {
+                break;
+            }
+        }
+        assert_eq!(
+            collected[0].content, "row-0",
+            "最后一页应原子抵达回合头"
+        );
+        let mut all = collected;
+        all.extend(page.messages);
+        let contents: Vec<&str> = all.iter().map(|m| m.content.as_str()).collect();
+        assert_eq!(
+            contents,
+            (0..30).map(|i| format!("row-{i}")).collect::<Vec<_>>(),
+            "跨严格页拼接必须与原始顺序完全一致"
+        );
+    }
+
+    /// 普通小回合不受「严格页」影响：页缝切在回合中间时仍向前对齐到回合头，
+    /// 整回合原子进入（原有契约，防止上面那条优化的上限误伤正常回合）。
+    #[test]
+    fn small_turn_still_arrives_atomically_when_the_seam_splits_it() {
+        let db = create_test_db();
+        let conv = db.create_conversation("conn_1", "small").expect("create");
+        // 两个回合各 5 行：user + 3 过程 + 答案。
+        let rows: Vec<(&str, &str)> = vec![
+            ("user", "u1"),
+            ("assistant", "a1"),
+            ("tool", "t1"),
+            ("tool", "t2"),
+            ("assistant", "a2"),
+            ("user", "u2"),
+            ("assistant", "a3"),
+            ("tool", "t3"),
+            ("tool", "t4"),
+            ("assistant", "a4"),
+        ];
+        for (role, content) in &rows {
+            db.save_message(&conv.id, role, content, "2026-01-01T00:00:00Z", None, None)
+                .expect("row");
+        }
+        let all = db.load_messages(&conv.id).unwrap();
+        let anchor = all[4].id.clone(); // a2：它之前是 t1/t2/a1 → 切在回合 1 中间
+        let (page, has_more) = db
+            .load_earlier_messages(&conv.id, &anchor, 2)
+            .expect("page");
+        assert_eq!(
+            page.iter().map(|m| m.content.as_str()).collect::<Vec<_>>(),
+            vec!["u1", "a1", "t1", "t2"],
+            "小回合应向前对齐到 u1，整段进入（可超过 limit）"
+        );
+        assert!(!has_more);
+    }
+
+    #[test]
+    fn search_window_pages_in_both_directions_without_full_read() {
+        let db = create_test_db();
+        let conv = db.create_conversation("conn_1", "window").expect("create");
+        for index in 0..12 {
+            db.save_message(
+                &conv.id,
+                "assistant",
+                &format!("row-{index}"),
+                "2026-01-01T00:00:00Z",
+                None,
+                None,
+            )
+            .expect("message");
+        }
+        let all = db.load_messages(&conv.id).unwrap();
+        let window = db
+            .load_message_window_around(&conv.id, &all[5].id, 2, 2)
+            .unwrap();
+        assert_eq!(window.messages.len(), 5);
+        assert_eq!(window.messages[2].content, "row-5");
+        assert!(window.has_earlier);
+        assert!(window.has_later);
+
+        let before = db
+            .load_earlier_messages(&conv.id, &window.messages[0].id, 2)
+            .unwrap();
+        assert_eq!(before.0.len(), 2);
+        assert_eq!(before.0[0].content, "row-1");
+        let after = db
+            .load_messages_after(&conv.id, &window.messages[4].id, 2)
+            .unwrap();
+        assert_eq!(after.messages.len(), 2);
+        assert_eq!(after.messages[0].content, "row-8");
+        assert!(after.has_later);
+    }
+
+    /// 性能探针（默认 `#[ignore]`，不进常规 CI）：同一份一万条消息的会话，
+    /// 对比「旧的整条活跃段读取」与「新的显示分页首屏」的耗时与传输量。
+    /// 运行：`cargo test --lib message_paging_benchmark -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn message_paging_benchmark() {
+        use std::time::Instant;
+        let db = create_test_db();
+        let conv = db.create_conversation("conn_1", "bench").expect("create");
+        // 每条带一段接近真实工具输出的正文，让传输量对比有意义（不是空串）。
+        let body = "x".repeat(400);
+        for index in 0..10_000 {
+            db.save_message(
+                &conv.id,
+                if index % 6 == 0 { "user" } else { "assistant" },
+                &format!("m{index} {body}"),
+                &format!("2026-01-01T{:02}:{:02}:{:02}Z", index / 3600 % 24, index / 60 % 60, index % 60),
+                None,
+                None,
+            )
+            .expect("message");
+        }
+
+        let started = Instant::now();
+        let full = db.load_active_messages(&conv.id).expect("full");
+        let full_elapsed = started.elapsed();
+        let full_bytes: usize = full.messages.iter().map(|m| m.content.len()).sum();
+
+        let started = Instant::now();
+        let paged = db
+            .load_active_display_messages(&conv.id, 50)
+            .expect("paged");
+        let paged_elapsed = started.elapsed();
+        let paged_bytes: usize = paged.messages.iter().map(|m| m.content.len()).sum();
+
+        assert_eq!(full.messages.len(), 10_000, "模型历史的完整读取必须仍是全量");
+        assert!(paged.messages.len() <= 50, "显示分页首屏不得超过一页");
+        assert!(paged.active_truncated);
+        println!(
+            "message paging benchmark (10_000 rows, ~400B each)\n  \
+             full active read : {:>9.3?} | {:>9} rows | {:>10} bytes\n  \
+             display first page: {:>9.3?} | {:>9} rows | {:>10} bytes\n  \
+             ratio            : {:.1}x faster, {:.0}x fewer bytes",
+            full_elapsed,
+            full.messages.len(),
+            full_bytes,
+            paged_elapsed,
+            paged.messages.len(),
+            paged_bytes,
+            full_elapsed.as_secs_f64() / paged_elapsed.as_secs_f64().max(1e-9),
+            full_bytes as f64 / paged_bytes.max(1) as f64,
+        );
+    }
 
     #[test]
     fn test_save_and_load_messages() {

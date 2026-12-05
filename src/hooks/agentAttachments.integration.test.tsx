@@ -35,6 +35,7 @@ const native = vi.hoisted(() => ({
   deleteImage: vi.fn(),
   saveImages: vi.fn(),
   startTask: vi.fn(),
+  loadFullActiveMessages: vi.fn(),
   truncate: vi.fn(),
   getConnections: vi.fn(),
   listen: vi.fn(),
@@ -50,6 +51,8 @@ vi.mock("@/lib/tauri", () => ({
   agentDeleteMessageImage: native.deleteImage,
   agentSaveMessageImages: native.saveImages,
   agentStartTask: native.startTask,
+  // 发任务前补齐完整活跃段；这些用例的会话没有落库历史。
+  agentLoadFullActiveMessages: native.loadFullActiveMessages,
   agentTruncateConversation: native.truncate,
   getConnections: native.getConnections,
 }));
@@ -380,6 +383,11 @@ beforeEach(() => {
   native.deleteImage.mockResolvedValue(undefined);
   native.saveImages.mockResolvedValue([`${CONVERSATION}/sent/image.webp`]);
   native.startTask.mockResolvedValue("started");
+  native.loadFullActiveMessages.mockResolvedValue({
+    messages: [],
+    hasEarlier: false,
+    activeTruncated: false,
+  });
   native.truncate.mockResolvedValue({
     deletedMessages: 2,
     planAdjusted: false,

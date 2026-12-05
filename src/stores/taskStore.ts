@@ -511,7 +511,7 @@ export const useTaskStore = create<TaskState>((set, get) => ({
         attachStreamListener(taskId, conversationId, loadingAssistantId),
         attachPlanListener(taskId),
       ]);
-      const historySnapshot = conversationStore.snapshotHistory(conversationId);
+      const historySnapshot = await conversationStore.prepareHistorySnapshot(conversationId);
       // 会话级模型选择：当前 conversation 的 modelId（无 = 跟随全局默认）
       const convModelId =
         useConversationStore.getState().conversations[conversationId]?.modelId ?? null;

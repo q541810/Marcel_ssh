@@ -10,7 +10,15 @@ const { listenMock, agentStartTask, jobPendingNotice, jobAckNotice } = vi.hoiste
 }));
 
 vi.mock('@tauri-apps/api/event', () => ({ listen: listenMock }));
-vi.mock('@/lib/tauri', () => ({ agentStartTask, jobPendingNotice, jobAckNotice }));
+vi.mock('@/lib/tauri', () => ({
+  agentStartTask,
+  jobPendingNotice,
+  jobAckNotice,
+  // 发任务前补齐完整活跃段；这些用例的会话没有落库历史。
+  agentLoadFullActiveMessages: vi
+    .fn()
+    .mockResolvedValue({ messages: [], hasEarlier: false, activeTruncated: false }),
+}));
 
 import { initJobWake, maybeContinueForConversation, onTurnFinished } from '@/stores/jobWake';
 import { useConversationStore } from '@/stores/conversationStore';

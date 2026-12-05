@@ -14,6 +14,10 @@ vi.mock('@/lib/tauri', () => ({
   agentStartTask,
   agentStopTask,
   agentDeleteMessageImage,
+  // 发任务前补齐完整活跃段；这些用例的会话没有落库历史。
+  agentLoadFullActiveMessages: vi
+    .fn()
+    .mockResolvedValue({ messages: [], hasEarlier: false, activeTruncated: false }),
   agentSaveUserMessage: vi.fn().mockResolvedValue(undefined),
   agentSaveMessageImages: vi.fn().mockResolvedValue(['/saved/new.webp']),
   agentReadMessageImage: vi.fn(),

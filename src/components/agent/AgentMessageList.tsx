@@ -12,6 +12,7 @@ import { retainRecent } from '@/lib/retainedViews';
 import { turnFooters, type TurnFooter } from '@/lib/turnTranscript';
 import { getErrorMessage } from '@/lib/errors';
 import { useConversationStore } from '@/stores/conversationStore';
+import { useConversationHistoryStore } from '@/stores/conversationHistoryManager';
 import { useSettingsStore } from '@/stores/settingsStore';
 import { useTaskStore } from '@/stores/taskStore';
 import { useTurnFoldStore } from '@/stores/turnFoldStore';
@@ -169,6 +170,12 @@ function MessageList({
   }, [messages, start]);
   const sliced = useMemo(() => start ? messages.slice(start) : messages, [messages, start]);
   const settingsFold = useSettingsStore((s) => s.settings.foldCompletedTurns ?? true);
+  const readOnlySelected = useConversationHistoryStore((s) => s.selectedConvId === conversationId);
+  const readOnlyEarlier = useConversationHistoryStore((s) => readOnlySelected && s.hasEarlierMessages);
+  const readOnlyLater = useConversationHistoryStore((s) => readOnlySelected && s.hasLaterMessages);
+  const readOnlyLoading = useConversationHistoryStore((s) => readOnlySelected && !!s.pagingDirection);
+  const loadReadOnlyEarlier = useConversationHistoryStore((s) => s.loadEarlier);
+  const loadReadOnlyLater = useConversationHistoryStore((s) => s.loadLater);
   const hideThinkingDisplay = useSettingsStore((s) => s.settings.hideThinkingDisplay ?? false);
   const expandedTurns = useTurnFoldStore((s) => s.expanded[conversationId] ?? EMPTY_EXPANDED);
   // 已结束的任务在「模型说的最后一段话」下面挂收尾条（复制 + 用时）。只依赖消息与
@@ -231,10 +238,9 @@ function MessageList({
   useIsomorphicLayoutEffect(() => { previousRows.current = slots; }, [slots]);
   const snapshot = useRef<{ top: number; height: number } | null>(null);
   const hasArchive = useConversationStore((s) =>
-    // Read-only history owns its own data; never load an unrelated active conversation.
     s.messages[conversationId] === sourceMessages && (s.hasEarlierMessages[conversationId] ?? false),
   );
-  const canLoad = start > 0 || hasArchive;
+  const canLoad = start > 0 || hasArchive || readOnlyEarlier;
   const loading = useRef(false);
   const [loadError, setLoadError] = useState<string | null>(null);
   const loadErrorRef = useRef<string | null>(null);
@@ -244,6 +250,14 @@ function MessageList({
       const node = scrollRef.current;
       if (!virtual && node) snapshot.current = { top: node.scrollTop, height: node.scrollHeight };
       setVisibleCount((n) => n + PAGE_SIZE);
+      return;
+    }
+    if (readOnlySelected) {
+      if (readOnlyLoading || !readOnlyEarlier) return;
+      const node = scrollRef.current;
+      if (node) snapshot.current = { top: node.scrollTop, height: node.scrollHeight };
+      loading.current = true;
+      void loadReadOnlyEarlier().finally(() => { loading.current = false; });
       return;
     }
     loading.current = true;
@@ -259,7 +273,10 @@ function MessageList({
       loadErrorRef.current = getErrorMessage(error);
       setLoadError(loadErrorRef.current);
     } finally { loading.current = false; }
-  }, [visible, canLoad, start, virtual, conversationId]);
+  }, [
+    visible, canLoad, start, virtual, conversationId, readOnlySelected, readOnlyLoading,
+    readOnlyEarlier, loadReadOnlyEarlier,
+  ]);
   const latestLoad = useRef(loadEarlier);
   latestLoad.current = loadEarlier;
 
@@ -594,7 +611,7 @@ function MessageList({
           void loadEarlier();
         }}>
           {loadError} · 重试
-        </button> : '加载更早消息...'}
+        </button> : readOnlyLoading ? '正在加载…' : '加载更早消息...'}
       </div>}
       <div ref={listStart}>
         {virtual ? <Virtualizer ref={virtualizer} scrollRef={scrollRef} startMargin={margin}
@@ -603,6 +620,17 @@ function MessageList({
         </Virtualizer> : rows.map(rowElement)}
       </div>
       {messagesEndRef && <div ref={messagesEndRef} />}
+      {readOnlyLater && <div className="flex items-center justify-center py-2 text-meta text-fg-tertiary">
+        <button type="button" className="hover:text-fg disabled:opacity-40"
+          disabled={readOnlyLoading}
+          onClick={() => {
+            pinned.current = false;
+            userScrolling.current = false;
+            void loadReadOnlyLater();
+          }}>
+          {readOnlyLoading ? '正在加载…' : '加载更新消息...'}
+        </button>
+      </div>}
     </div>
   </MessageViewCacheContext.Provider>;
 }

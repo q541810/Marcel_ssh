@@ -1276,6 +1276,8 @@ pub fn run() {
             commands::agent_conversation::agent_load_conversation,
             commands::agent_conversation::agent_load_active_messages,
             commands::agent_conversation::agent_load_earlier_messages,
+            commands::agent_conversation::agent_load_later_messages,
+            commands::agent_conversation::agent_load_message_window,
             commands::agent_conversation::agent_archive_conversation,
             commands::agent_conversation::agent_unarchive_conversation,
             commands::agent_conversation::agent_list_archived_conversations,

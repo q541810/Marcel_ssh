@@ -3,6 +3,8 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 vi.mock('@/lib/tauri', () => ({
   agentListConversationsByConnection: vi.fn(),
   agentLoadConversation: vi.fn(),
+  agentLoadMessageWindow: vi.fn(),
+  agentLoadLaterMessages: vi.fn(),
   agentSearchConversations: vi.fn(),
   agentRenameConversation: vi.fn(),
   agentSetConversationPinned: vi.fn(),
@@ -83,7 +85,11 @@ describe('ConversationHistoryManager', () => {
         createdAt: '2026-01-01',
       },
     ];
-    (tauri.agentLoadConversation as any).mockResolvedValue(mockStored);
+    (tauri.agentLoadActiveMessages as any).mockResolvedValue({
+      messages: mockStored,
+      hasEarlier: false,
+      activeTruncated: false,
+    });
 
     await useConversationHistoryStore.getState().selectConversation({
       id: 'c1',
@@ -149,10 +155,14 @@ describe('ConversationHistoryManager', () => {
       updatedAt: '2026-01-01',
     };
 
-    (tauri.agentLoadConversation as any).mockResolvedValue([
-      { id: 'm1', conversationId: 'c1', role: 'user', content: 'match 1', timestamp: '', createdAt: '' },
-      { id: 'm2', conversationId: 'c1', role: 'user', content: 'match 2', timestamp: '', createdAt: '' },
-    ]);
+    (tauri.agentLoadMessageWindow as any).mockResolvedValue({
+      messages: [
+        { id: 'm1', conversationId: 'c1', role: 'user', content: 'match 1', timestamp: '', createdAt: '' },
+        { id: 'm2', conversationId: 'c1', role: 'user', content: 'match 2', timestamp: '', createdAt: '' },
+      ],
+      hasEarlier: false,
+      hasLater: false,
+    });
 
     await useConversationHistoryStore.getState().openSearchResult(mockResult);
 
@@ -163,21 +173,64 @@ describe('ConversationHistoryManager', () => {
     expect(state.highlightMessageId).toBe('m1');
 
     // 下一条匹配
-    useConversationHistoryStore.getState().goMatch(1);
+    await useConversationHistoryStore.getState().goMatch(1);
     state = useConversationHistoryStore.getState();
     expect(state.matchIndex).toBe(1);
     expect(state.highlightMessageId).toBe('m2');
 
     // 超出上限不越界
-    useConversationHistoryStore.getState().goMatch(1);
+    await useConversationHistoryStore.getState().goMatch(1);
     state = useConversationHistoryStore.getState();
     expect(state.matchIndex).toBe(1);
 
     // 上一条匹配
-    useConversationHistoryStore.getState().goMatch(-1);
+    await useConversationHistoryStore.getState().goMatch(-1);
     state = useConversationHistoryStore.getState();
     expect(state.matchIndex).toBe(0);
     expect(state.highlightMessageId).toBe('m1');
+  });
+
+  it('搜索命中不在当前窗口时重新定位，前后翻页只补未加载的边界', async () => {
+    const row = (id: string): StoredMessage => ({
+      id,
+      conversationId: 'c1',
+      role: 'assistant',
+      content: id,
+      timestamp: '',
+      createdAt: '',
+    });
+    (tauri.agentLoadMessageWindow as any).mockResolvedValue({
+      messages: [row('m1')],
+      hasEarlier: true,
+      hasLater: true,
+    });
+    await useConversationHistoryStore.getState().openSearchResult({
+      conversationId: 'c1', connectionId: 'conn-1', title: '长会话', matchedSnippet: '',
+      matchCount: 3, matchedMessageIds: ['m1', 'm2', 'm3'], updatedAt: '',
+    });
+    expect(useConversationHistoryStore.getState().hasEarlierMessages).toBe(true);
+    expect(useConversationHistoryStore.getState().hasLaterMessages).toBe(true);
+
+    await useConversationHistoryStore.getState().setMatchIndex(1);
+    expect(tauri.agentLoadMessageWindow).toHaveBeenLastCalledWith('c1', 'm2');
+    expect(useConversationHistoryStore.getState().loadingMsgs).toBe(false);
+
+    // 向后翻页按 dbId 去重后追加到当前窗口末尾。
+    (tauri.agentLoadLaterMessages as any).mockResolvedValue({
+      messages: [row('m2'), row('next')], hasEarlier: true, hasLater: false,
+    });
+    await useConversationHistoryStore.getState().loadLater();
+    expect(useConversationHistoryStore.getState().messages.map((m) => m.dbId))
+      .toEqual(['m1', 'm2', 'next']);
+    expect(useConversationHistoryStore.getState().hasLaterMessages).toBe(false);
+
+    (tauri.agentLoadEarlierMessages as any).mockResolvedValue({
+      messages: [row('m0')], hasMore: false,
+    });
+    await useConversationHistoryStore.getState().loadEarlier();
+    expect(useConversationHistoryStore.getState().messages.map((m) => m.dbId))
+      .toEqual(['m0', 'm1', 'm2', 'next']);
+    expect(useConversationHistoryStore.getState().hasEarlierMessages).toBe(false);
   });
 
   it('confirms rename and syncs conversationsByConn, searchResults and conversationStore', async () => {

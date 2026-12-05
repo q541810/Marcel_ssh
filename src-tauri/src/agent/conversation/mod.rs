@@ -5,7 +5,8 @@
 //
 // - `model.rs`         数据形状（Conversation / 错误 / 跨设备同步快照等）
 // - `conversations.rs` 会话表 CRUD（列表、改名、置顶、模型与档位记忆、级联删除、全文搜索）
-// - `messages.rs`      消息行存取（列清单唯一来源、归档翻页、回合收尾状态）
+// - `messages.rs`      消息行存取（列清单唯一来源、活跃段与归档翻页、回合收尾状态）
+// - `paging.rs`        分页游标（界面首屏尾页、只读历史前后翻页、搜索命中附近窗口）
 // - `history.rs`       历史回读（agent 只读入口：窗口、概览、检索、锚点）
 // - `llm_history.rs`   请求历史投影（实时快照 / 落库引用、压缩边界、工具协议闭合）
 // - `compaction.rs`    压缩落库（插卡、吸收旧卡、定位）
@@ -25,6 +26,7 @@ mod llm_history;
 mod messages;
 mod model;
 mod orphans;
+mod paging;
 mod plans;
 mod recall;
 mod usage;
@@ -36,7 +38,7 @@ pub use history::{
     WindowStart,
 };
 pub use llm_history::HistorySnapshot;
-pub use messages::{ActiveMessagesResult, EarlierMessagesResult, StoredMessage};
+pub use messages::{ActiveMessagesResult, EarlierMessagesResult, MessageWindowResult, StoredMessage};
 pub use model::{
     Conversation, ConversationError, ConversationSearchResult, ConversationWithMessages,
     SubConversationInfo,

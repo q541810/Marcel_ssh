@@ -14,6 +14,12 @@ import {
 import { useTaskStore } from './taskStore';
 import { useConversationStore } from './conversationStore';
 import { getErrorMessage } from '@/lib/errors';
+import {
+  MESSAGE_PAGE_SIZE,
+  appendStoredPage,
+  prependStoredPage,
+} from '@/lib/messagePaging';
+import { useTurnFoldStore } from './turnFoldStore';
 
 export interface GroupedSearchResults {
   connectionId: string;
@@ -32,6 +38,11 @@ export interface ConversationHistoryState {
   selectedConv: AgentConversation | null;
   messages: AgentMessage[];
   loadingMsgs: boolean;
+  /** 当前只读窗口前后是否仍有未读消息；普通打开与搜索定位共用。 */
+  hasEarlierMessages: boolean;
+  hasLaterMessages: boolean;
+  /** 同一窗口内的分页不整份重载；切换命中 / 会话才显示 loadingMsgs。 */
+  pagingDirection: 'earlier' | 'later' | null;
 
   // 3. 全文检索状态
   searchInput: string;
@@ -66,6 +77,8 @@ export interface ConversationHistoryActions {
   setSelectedConnId: (connId: string | null) => void;
   selectConversation: (conv: AgentConversation | string | null, connId?: string | null) => Promise<void>;
   openSearchResult: (result: ConversationSearchResult) => Promise<void>;
+  loadEarlier: () => Promise<void>;
+  loadLater: () => Promise<void>;
   clearSelectedConversation: () => void;
 
   // 搜索相关
@@ -74,8 +87,8 @@ export interface ConversationHistoryActions {
   clearSearch: () => void;
 
   // 搜索匹配定位与导航
-  goMatch: (delta: number) => void;
-  setMatchIndex: (index: number) => void;
+  goMatch: (delta: number) => Promise<void>;
+  setMatchIndex: (index: number) => Promise<void>;
 
   // 重命名与删除（保持四层一致性）
   startRename: (conv: AgentConversation) => void;
@@ -113,6 +126,7 @@ let searchTimer: ReturnType<typeof setTimeout> | null = null;
 let searchSeq = 0;
 let loadMsgsSeq = 0;
 let loadConvsSeq = 0;
+let pageInFlight: Promise<void> | null = null;
 
 export const useConversationHistoryStore = create<ConversationHistoryStore>((set, get) => ({
   conversationsByConn: {},
@@ -123,6 +137,9 @@ export const useConversationHistoryStore = create<ConversationHistoryStore>((set
   selectedConv: null,
   messages: [],
   loadingMsgs: false,
+  hasEarlierMessages: false,
+  hasLaterMessages: false,
+  pagingDirection: null,
 
   searchInput: '',
   debouncedQuery: '',
@@ -247,10 +264,16 @@ export const useConversationHistoryStore = create<ConversationHistoryStore>((set
 
     const seq = ++loadMsgsSeq;
     try {
-      const stored = await tauri.agentLoadConversation(convId);
+      const window = await tauri.agentLoadActiveMessages(convId);
       if (seq === loadMsgsSeq) {
-        const msgs = clearIntermediateReasoning(stored.map(storedMessageToAgentMessage));
-        set({ messages: msgs, loadingMsgs: false });
+        const msgs = clearIntermediateReasoning(window.messages.map(storedMessageToAgentMessage));
+        set({
+          messages: msgs,
+          loadingMsgs: false,
+          hasEarlierMessages: window.hasEarlier,
+          hasLaterMessages: false,
+          pagingDirection: null,
+        });
       }
     } catch {
       if (seq === loadMsgsSeq) {
@@ -282,13 +305,22 @@ export const useConversationHistoryStore = create<ConversationHistoryStore>((set
 
     const seq = ++loadMsgsSeq;
     try {
-      const stored = await tauri.agentLoadConversation(result.conversationId);
+      const firstMatch = result.matchedMessageIds[0];
+      const window = firstMatch
+        ? await tauri.agentLoadMessageWindow(result.conversationId, firstMatch)
+        : await tauri.agentLoadActiveMessages(result.conversationId).then((result) => ({
+            messages: result.messages,
+            hasEarlier: result.hasEarlier,
+            hasLater: false,
+          }));
       if (seq === loadMsgsSeq) {
-        const msgs = clearIntermediateReasoning(stored.map(storedMessageToAgentMessage));
+        const msgs = clearIntermediateReasoning(window.messages.map(storedMessageToAgentMessage));
         set({
           messages: msgs,
           loadingMsgs: false,
-          highlightMessageId: result.matchedMessageIds.length > 0 ? result.matchedMessageIds[0] : null,
+          hasEarlierMessages: window.hasEarlier,
+          hasLaterMessages: window.hasLater,
+          highlightMessageId: firstMatch ?? null,
         });
       }
     } catch {
@@ -298,12 +330,92 @@ export const useConversationHistoryStore = create<ConversationHistoryStore>((set
     }
   },
 
+  loadEarlier: async () => {
+    const state = get();
+    const conversationId = state.selectedConvId;
+    const anchor = state.messages[0]?.dbId;
+    if (!conversationId || !anchor || !state.hasEarlierMessages || state.loadingMsgs) return;
+    if (pageInFlight) return pageInFlight;
+    const seq = loadMsgsSeq;
+    set({ pagingDirection: 'earlier' });
+    pageInFlight = (async () => {
+      try {
+        const result = await tauri.agentLoadEarlierMessages(
+          conversationId,
+          anchor,
+          MESSAGE_PAGE_SIZE,
+        );
+        if (seq !== loadMsgsSeq || get().selectedConvId !== conversationId) return;
+        const current = get().messages;
+        const page = prependStoredPage(result.messages, current, storedMessageToAgentMessage);
+        if (!page.added) {
+          set({ hasEarlierMessages: false });
+          return;
+        }
+        if (page.expandedTurn) {
+          useTurnFoldStore.getState().expandTurn(conversationId, page.expandedTurn);
+        }
+        set({
+          messages: clearIntermediateReasoning(page.messages),
+          hasEarlierMessages: result.hasMore,
+        });
+      } finally {
+        if (seq === loadMsgsSeq) set({ pagingDirection: null });
+      }
+    })();
+    try {
+      await pageInFlight;
+    } finally {
+      pageInFlight = null;
+    }
+  },
+
+  loadLater: async () => {
+    const state = get();
+    const conversationId = state.selectedConvId;
+    const anchor = state.messages[state.messages.length - 1]?.dbId;
+    if (!conversationId || !anchor || !state.hasLaterMessages || state.loadingMsgs) return;
+    if (pageInFlight) return pageInFlight;
+    const seq = loadMsgsSeq;
+    set({ pagingDirection: 'later' });
+    pageInFlight = (async () => {
+      try {
+        const result = await tauri.agentLoadLaterMessages(
+          conversationId,
+          anchor,
+          MESSAGE_PAGE_SIZE,
+        );
+        if (seq !== loadMsgsSeq || get().selectedConvId !== conversationId) return;
+        const current = get().messages;
+        const merged = appendStoredPage(result.messages, current, storedMessageToAgentMessage);
+        if (merged.length === current.length) {
+          set({ hasLaterMessages: false });
+          return;
+        }
+        set({
+          messages: clearIntermediateReasoning(merged),
+          hasLaterMessages: result.hasLater,
+        });
+      } finally {
+        if (seq === loadMsgsSeq) set({ pagingDirection: null });
+      }
+    })();
+    try {
+      await pageInFlight;
+    } finally {
+      pageInFlight = null;
+    }
+  },
+
   clearSelectedConversation: () => {
     set({
       selectedConvId: null,
       selectedConv: null,
       messages: [],
       loadingMsgs: false,
+      hasEarlierMessages: false,
+      hasLaterMessages: false,
+      pagingDirection: null,
       activeMatchIds: [],
       matchIndex: 0,
       highlightMessageId: null,
@@ -387,24 +499,36 @@ export const useConversationHistoryStore = create<ConversationHistoryStore>((set
     });
   },
 
-  goMatch: (delta: number) => {
+  goMatch: async (delta: number) => {
     const { activeMatchIds, matchIndex } = get();
     if (activeMatchIds.length === 0) return;
     const next = matchIndex + delta;
     if (next < 0 || next >= activeMatchIds.length) return;
-    set({
-      matchIndex: next,
-      highlightMessageId: activeMatchIds[next],
-    });
+    await get().setMatchIndex(next);
   },
 
-  setMatchIndex: (index: number) => {
-    const { activeMatchIds } = get();
-    if (index < 0 || index >= activeMatchIds.length) return;
-    set({
-      matchIndex: index,
-      highlightMessageId: activeMatchIds[index],
-    });
+  setMatchIndex: async (index: number) => {
+    const state = get();
+    const { activeMatchIds, selectedConvId } = state;
+    if (index < 0 || index >= activeMatchIds.length || !selectedConvId) return;
+    const targetId = activeMatchIds[index];
+    set({ matchIndex: index, highlightMessageId: targetId });
+    if (state.messages.some((message) => message.dbId === targetId)) return;
+
+    const seq = ++loadMsgsSeq;
+    set({ loadingMsgs: true, pagingDirection: null });
+    try {
+      const window = await tauri.agentLoadMessageWindow(selectedConvId, targetId);
+      if (seq !== loadMsgsSeq) return;
+      set({
+        messages: clearIntermediateReasoning(window.messages.map(storedMessageToAgentMessage)),
+        hasEarlierMessages: window.hasEarlier,
+        hasLaterMessages: window.hasLater,
+        loadingMsgs: false,
+      });
+    } catch {
+      if (seq === loadMsgsSeq) set({ loadingMsgs: false });
+    }
   },
 
   startRename: (conv: AgentConversation) => {
@@ -701,6 +825,9 @@ export const useConversationHistoryStore = create<ConversationHistoryStore>((set
       selectedConv: null,
       messages: [],
       loadingMsgs: false,
+      hasEarlierMessages: false,
+      hasLaterMessages: false,
+      pagingDirection: null,
 
       searchInput: '',
       debouncedQuery: '',

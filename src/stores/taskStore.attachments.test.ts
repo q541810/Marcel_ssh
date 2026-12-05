@@ -9,6 +9,7 @@ import { useTaskStore } from '@/stores/taskStore';
 
 const {
   agentStartTask,
+  agentLoadFullActiveMessages,
   agentSaveMessageImages,
   agentSaveUserMessage,
   agentDeleteMessageImage,
@@ -17,6 +18,8 @@ const {
   cleanupTaskListeners,
 } = vi.hoisted(() => ({
   agentStartTask: vi.fn<typeof import('@/lib/tauri').agentStartTask>(),
+  // 发任务前补齐完整活跃段；返回值在 beforeEach 里设（那里会 resetAllMocks）。
+  agentLoadFullActiveMessages: vi.fn<typeof import('@/lib/tauri').agentLoadFullActiveMessages>(),
   agentSaveMessageImages: vi.fn<typeof import('@/lib/tauri').agentSaveMessageImages>(),
   agentSaveUserMessage: vi.fn<typeof import('@/lib/tauri').agentSaveUserMessage>(),
   agentDeleteMessageImage: vi.fn<typeof import('@/lib/tauri').agentDeleteMessageImage>(),
@@ -27,6 +30,7 @@ const {
 
 vi.mock('@/lib/tauri', () => ({
   agentStartTask,
+  agentLoadFullActiveMessages,
   agentSaveMessageImages,
   agentSaveUserMessage,
   agentDeleteMessageImage,
@@ -83,6 +87,10 @@ describe('taskStore 附件发送', () => {
   beforeEach(() => {
     vi.resetAllMocks();
     agentStartTask.mockResolvedValue('backend-task');
+    // 发任务前补齐完整活跃段；这些用例的会话没有落库历史，空活跃段即正确值。
+    agentLoadFullActiveMessages.mockResolvedValue({
+      messages: [], hasEarlier: false, activeTruncated: false,
+    });
     agentSaveMessageImages.mockResolvedValue(savedImagePaths);
     agentSaveUserMessage.mockResolvedValue(undefined);
     agentDeleteMessageImage.mockResolvedValue(undefined);

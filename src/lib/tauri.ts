@@ -27,8 +27,10 @@ import {
 } from "./remoteSystem";
 import { getErrorMessage } from "./errors";
 import type { HistorySnapshot } from "./historySnapshot";
+import { MESSAGE_PAGE_SIZE } from "./messagePaging";
 import type {
   ActiveMessagesResult,
+  MessageWindowResult,
   AppBootstrapData,
   ConnectionConfig,
   SavedConnection,
@@ -625,10 +627,24 @@ export async function agentLoadConversation(
   return invoke<StoredMessage[]>("agent_load_conversation", { conversationId });
 }
 
+/** 界面首次展示：只读取活跃段末尾一页。 */
 export async function agentLoadActiveMessages(
   conversationId: string,
 ): Promise<ActiveMessagesResult> {
-  return invoke<ActiveMessagesResult>("agent_load_active_messages", { conversationId });
+  return invoke<ActiveMessagesResult>("agent_load_active_messages", {
+    conversationId,
+    tailLimit: MESSAGE_PAGE_SIZE,
+  });
+}
+
+/** 发任务 / 压缩前补齐：读取完整活跃段，不经过显示分页。 */
+export async function agentLoadFullActiveMessages(
+  conversationId: string,
+): Promise<ActiveMessagesResult> {
+  return invoke<ActiveMessagesResult>("agent_load_active_messages", {
+    conversationId,
+    tailLimit: null,
+  });
 }
 
 export async function agentLoadEarlierMessages(
@@ -640,6 +656,32 @@ export async function agentLoadEarlierMessages(
     "agent_load_earlier_messages",
     { conversationId, beforeMessageId, limit },
   );
+}
+
+export async function agentLoadLaterMessages(
+  conversationId: string,
+  afterMessageId: string,
+  limit: number,
+): Promise<MessageWindowResult> {
+  return invoke<MessageWindowResult>("agent_load_later_messages", {
+    conversationId,
+    afterMessageId,
+    limit,
+  });
+}
+
+export async function agentLoadMessageWindow(
+  conversationId: string,
+  anchorMessageId: string,
+  beforeLimit = MESSAGE_PAGE_SIZE,
+  afterLimit = MESSAGE_PAGE_SIZE,
+): Promise<MessageWindowResult> {
+  return invoke<MessageWindowResult>("agent_load_message_window", {
+    conversationId,
+    anchorMessageId,
+    beforeLimit,
+    afterLimit,
+  });
 }
 
 export async function agentLoadPlansByConversation(

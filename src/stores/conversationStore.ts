@@ -23,14 +23,23 @@ import { effectiveModelId } from '@/lib/llmRegistry';
 import { interruptNoticeKind, type InterruptNoticeKind } from '@/lib/toolCatalog';
 import { isTaskBusy } from '@/lib/agentStatus';
 import { withTailTurnState } from '@/lib/agentTurnFold';
+import {
+  coverageForDisplayResult,
+  mergeCompleteActiveWithCurrent,
+  prependStoredPage,
+  MESSAGE_PAGE_SIZE,
+  type HistoryCoverage,
+} from '@/lib/messagePaging';
 import { attachStreamListener, cleanupTaskListeners } from './agentStreamManager';
 import { getStreamState, setStreamState } from './agentStreamHandlers';
 
 export interface ConversationState {
   conversations: Record<string, AgentConversation>;
   messages: Record<string, AgentMessage[]>;
-  /** 记录当前会话在活跃切片之前是否还有更早的历史消息可供加载 */
+  /** 记录当前会话在已加载窗口之前是否还有更早的历史消息可供加载 */
   hasEarlierMessages: Record<string, boolean>;
+  /** 消息桶对模型活跃历史的覆盖程度；显示分页与模型补齐的唯一状态来源。 */
+  historyCoverage: Record<string, HistoryCoverage>;
   activeConversationId: string | null;
   /** 每个 connection 上次选中的对话，兼容跨机器恢复 */
   activeConversationByConnection: Record<string, string>;
@@ -146,8 +155,10 @@ export interface ConversationState {
   /** 把回合收尾状态写到该对话尾回合的锚点（最后一条 user 消息）上。
    *  与后端 `messages.turn_state` 同一落点；仅 completed 允许折叠回合。 */
   markTailTurnState: (conversationId: string, state: TurnState) => void;
-  /** 冻结当前消息事实；LLM 请求历史由后端统一构建。 */
+  /** 冻结当前消息事实；仅当 historyCoverage=complete 时才可直接作为完整活跃历史。 */
   snapshotHistory: (conversationId: string) => HistorySnapshot;
+  /** 发任务 / 压缩前调用：部分窗口先补齐完整活跃段，并合并未落盘的实时尾部。 */
+  prepareHistorySnapshot: (conversationId: string) => Promise<HistorySnapshot>;
 }
 
 function rememberActiveForConnection(
@@ -183,7 +194,7 @@ let syncActiveGeneration = 0;
 
 /** 归档翻页每页条数。与 UI 的展示分页（AgentMessageList PAGE_SIZE）是两个
  *  恰好同值的概念：这里管一次 IPC 取多少条，那边管一次多展示多少条。 */
-const EARLIER_PAGE_SIZE = 50;
+const EARLIER_PAGE_SIZE = MESSAGE_PAGE_SIZE;
 
 /** 归档翻页的在飞标记：同一会话滚动连触发时同一锚点只发一次请求。 */
 const earlierLoadsInFlight: Set<string> = new Set();
@@ -304,6 +315,7 @@ export const useConversationStore = create<ConversationState>((set, get) => ({
   conversations: {},
   messages: {},
   hasEarlierMessages: {},
+  historyCoverage: {},
   activeConversationId: null,
   activeConversationByConnection: {},
   activeConversationBySession: {},
@@ -349,6 +361,7 @@ export const useConversationStore = create<ConversationState>((set, get) => ({
     if (!convId) return;
     set((state) => ({
       messages: { ...state.messages, [convId]: [] },
+      historyCoverage: { ...state.historyCoverage, [convId]: 'unloaded' },
     }));
   },
 
@@ -367,6 +380,7 @@ export const useConversationStore = create<ConversationState>((set, get) => ({
         },
       },
       messages: { ...state.messages, [id]: [] },
+      historyCoverage: { ...state.historyCoverage, [id]: 'complete' },
       activeConversationId: id,
       activeConversationBySession: {
         ...state.activeConversationBySession,
@@ -419,6 +433,12 @@ export const useConversationStore = create<ConversationState>((set, get) => ({
           ...state.hasEarlierMessages,
           [conversationId]: activeRes?.hasEarlier ?? false,
         },
+        historyCoverage: activeRes
+          ? {
+              ...state.historyCoverage,
+              [conversationId]: coverageForDisplayResult(activeRes.activeTruncated),
+            }
+          : state.historyCoverage,
         activeConversationId: conversationId,
         activeConversationBySession: bySession,
         activeConversationByConnection: connectionId
@@ -467,6 +487,12 @@ export const useConversationStore = create<ConversationState>((set, get) => ({
           ...state.hasEarlierMessages,
           [conversationId]: activeRes?.hasEarlier ?? false,
         },
+        historyCoverage: activeRes
+          ? {
+              ...state.historyCoverage,
+              [conversationId]: coverageForDisplayResult(activeRes.activeTruncated),
+            }
+          : state.historyCoverage,
         activeConversationId: conversationId,
         activeConversationBySession: bySession,
         activeConversationByConnection: connectionId
@@ -484,10 +510,12 @@ export const useConversationStore = create<ConversationState>((set, get) => ({
   loadEarlierHistory: async (conversationId: string) => {
     const current = get().messages[conversationId] || [];
     if (current.length === 0) return;
+    const oldest = current[0];
+    if (!oldest.dbId) return; // 只有实时骨架时由续派补历史，不能把临时 id 当数据库游标。
     // 在飞防抖：滚动连触发时同一锚点只发一次请求，避免并发拉出重复页
     if (earlierLoadsInFlight.has(conversationId)) return;
     earlierLoadsInFlight.add(conversationId);
-    const oldestMessageId = current[0].id;
+    const oldestMessageId = oldest.dbId;
 
     try {
       const { messages: earlierStored, hasMore } = await tauri.agentLoadEarlierMessages(
@@ -498,24 +526,39 @@ export const useConversationStore = create<ConversationState>((set, get) => ({
       if (earlierStored.length === 0) {
         set((state) => ({
           hasEarlierMessages: { ...state.hasEarlierMessages, [conversationId]: false },
+          historyCoverage: state.historyCoverage[conversationId] === 'partial'
+            ? { ...state.historyCoverage, [conversationId]: 'complete' as const }
+            : state.historyCoverage,
         }));
         return;
       }
       const earlierMsgs = clearIntermediateReasoning(earlierStored.map(storedMessageToAgentMessage));
+      const existing = get().messages[conversationId] || [];
+      const page = prependStoredPage(earlierStored, existing, storedMessageToAgentMessage);
+      if (!page.added) {
+        set({ hasEarlierMessages: { ...get().hasEarlierMessages, [conversationId]: false } });
+        return;
+      }
+      const merged = clearIntermediateReasoning(page.messages);
+      if (page.expandedTurn) {
+        useTurnFoldStore.getState().expandTurn(conversationId, page.expandedTurn);
+      }
       set((state) => {
-        const existing = state.messages[conversationId] || [];
+        const wasPartial = state.historyCoverage[conversationId] === 'partial';
+        const completedActive = wasPartial && !earlierMsgs.some((m) => m.compaction?.status === 'done');
         return {
           messages: {
             ...state.messages,
-            [conversationId]: [...earlierMsgs, ...existing],
+            [conversationId]: merged,
           },
           hasEarlierMessages: {
             ...state.hasEarlierMessages,
-            // 后端说还有就还有；翻页契约不再「一次补齐」。页缝由后端对齐到
-            // 回合边界（页首必是 user/notice/system），前插不会产生半截回合
-            // —— 半截展开、补全即折叠的突变靠这条保证压死。
+            // 后端说还有就还有；超大回合可能以严格页到达，前端负责继承展开状态。
             [conversationId]: hasMore,
           },
+          historyCoverage: completedActive
+            ? { ...state.historyCoverage, [conversationId]: 'complete' as const }
+            : state.historyCoverage,
         };
       });
     } catch (err) {
@@ -651,9 +694,11 @@ export const useConversationStore = create<ConversationState>((set, get) => ({
     set((state) => {
       const conversations = { ...state.conversations };
       const messages = { ...state.messages };
+      const historyCoverage = { ...state.historyCoverage };
       for (const id of ids) {
         delete conversations[id];
         delete messages[id];
+        delete historyCoverage[id];
       }
       const bySession = { ...state.activeConversationBySession };
       for (const [sid, cid] of Object.entries(bySession)) {
@@ -697,6 +742,7 @@ export const useConversationStore = create<ConversationState>((set, get) => ({
       return {
         conversations,
         messages,
+        historyCoverage,
         activeConversationId,
         activeConversationBySession: bySession,
         activeConversationByConnection: byConnection,
@@ -865,6 +911,7 @@ export const useConversationStore = create<ConversationState>((set, get) => ({
     set((state) => {
       const conversations = { ...state.conversations };
       const messages = { ...state.messages };
+      const historyCoverage = { ...state.historyCoverage };
       const byConnection = { ...state.activeConversationByConnection };
       const bySession = { ...state.activeConversationBySession };
 
@@ -879,6 +926,7 @@ export const useConversationStore = create<ConversationState>((set, get) => ({
         const removed = conversations[id];
         delete conversations[id];
         delete messages[id];
+        delete historyCoverage[id];
         if (removed && byConnection[removed.connectionId] === id) {
           delete byConnection[removed.connectionId];
         }
@@ -896,6 +944,7 @@ export const useConversationStore = create<ConversationState>((set, get) => ({
       return {
         conversations,
         messages,
+        historyCoverage,
         activeConversationId: nextActive,
         activeConversationBySession: bySession,
         activeConversationByConnection: byConnection,
@@ -960,6 +1009,14 @@ export const useConversationStore = create<ConversationState>((set, get) => ({
           hasEarlierMessages: activeRes && !preserveLive
             ? { ...state.hasEarlierMessages, [id]: activeRes.hasEarlier }
             : state.hasEarlierMessages,
+          historyCoverage: activeRes && !preserveLive
+            ? {
+                ...state.historyCoverage,
+                [id]: coverageForDisplayResult(activeRes.activeTruncated),
+              }
+            : created && !state.messages[id]
+              ? { ...state.historyCoverage, [id]: 'complete' as const }
+              : state.historyCoverage,
           activeConversationId: id,
           activeConversationBySession: { ...state.activeConversationBySession, [recovery.sessionId]: id },
           activeConversationByConnection: rememberActiveForConnection(
@@ -1053,16 +1110,19 @@ export const useConversationStore = create<ConversationState>((set, get) => ({
     set((state) => {
       const conversations = { ...state.conversations };
       const messages = { ...state.messages };
+      const historyCoverage = { ...state.historyCoverage };
       for (const id of toRemove) {
         conversationModelVersions.delete(id);
         delete conversations[id];
         delete messages[id];
+        delete historyCoverage[id];
       }
       const byConnection = { ...state.activeConversationByConnection };
       delete byConnection[connectionId];
       return {
         conversations,
         messages,
+        historyCoverage,
         activeConversationId:
           state.activeConversationId && toRemove.includes(state.activeConversationId)
             ? Object.keys(conversations)[0] || null
@@ -1171,7 +1231,12 @@ export const useConversationStore = create<ConversationState>((set, get) => ({
       restoreRunningTaskForConversation(conversationId);
     };
 
-    const applyActive = (conversationId: string, msgs?: AgentMessage[], hasEarlier?: boolean) => {
+    const applyActive = (
+      conversationId: string,
+      msgs?: AgentMessage[],
+      hasEarlier?: boolean,
+      coverage?: HistoryCoverage,
+    ) => {
       if (!stillTarget()) return false;
       set((s) => ({
         ...(msgs
@@ -1180,6 +1245,9 @@ export const useConversationStore = create<ConversationState>((set, get) => ({
         ...(hasEarlier === undefined
           ? {}
           : { hasEarlierMessages: { ...s.hasEarlierMessages, [conversationId]: hasEarlier } }),
+        ...(coverage
+          ? { historyCoverage: { ...s.historyCoverage, [conversationId]: coverage } }
+          : {}),
         activeConversationId: conversationId,
         activeConversationBySession: {
           ...s.activeConversationBySession,
@@ -1217,7 +1285,7 @@ export const useConversationStore = create<ConversationState>((set, get) => ({
       ]);
       if (!stillTarget()) return;
       const msgs: AgentMessage[] = clearIntermediateReasoning(activeRes.messages.map(storedMessageToAgentMessage));
-      if (!applyActive(boundConvId, msgs, activeRes.hasEarlier)) return;
+      if (!applyActive(boundConvId, msgs, activeRes.hasEarlier, coverageForDisplayResult(activeRes.activeTruncated))) return;
       useTaskStore.getState().loadPersistedPlans(boundConvId, storedPlans);
       restoreActiveTaskForConversation(boundConvId);
       return;
@@ -1259,7 +1327,7 @@ export const useConversationStore = create<ConversationState>((set, get) => ({
     ]);
     if (!stillTarget()) return;
     const msgs: AgentMessage[] = clearIntermediateReasoning(activeRes.messages.map(storedMessageToAgentMessage));
-    if (!applyActive(preferred, msgs, activeRes.hasEarlier)) return;
+    if (!applyActive(preferred, msgs, activeRes.hasEarlier, coverageForDisplayResult(activeRes.activeTruncated))) return;
     useTaskStore.getState().loadPersistedPlans(preferred, storedPlans);
     restoreActiveTaskForConversation(preferred);
   },
@@ -1276,7 +1344,12 @@ export const useConversationStore = create<ConversationState>((set, get) => ({
       restoreRunningTaskForConversation(conversationId);
     };
 
-    const applyActive = (conversationId: string, msgs?: AgentMessage[], hasEarlier?: boolean) => {
+    const applyActive = (
+      conversationId: string,
+      msgs?: AgentMessage[],
+      hasEarlier?: boolean,
+      coverage?: HistoryCoverage,
+    ) => {
       if (!stillTarget()) return false;
       set((s) => ({
         ...(msgs
@@ -1285,6 +1358,9 @@ export const useConversationStore = create<ConversationState>((set, get) => ({
         ...(hasEarlier === undefined
           ? {}
           : { hasEarlierMessages: { ...s.hasEarlierMessages, [conversationId]: hasEarlier } }),
+        ...(coverage
+          ? { historyCoverage: { ...s.historyCoverage, [conversationId]: coverage } }
+          : {}),
         activeConversationId: conversationId,
         activeConversationByConnection: rememberActiveForConnection(
           s.activeConversationByConnection,
@@ -1350,7 +1426,7 @@ export const useConversationStore = create<ConversationState>((set, get) => ({
     ]);
     if (!stillTarget()) return;
     const msgs: AgentMessage[] = clearIntermediateReasoning(activeRes.messages.map(storedMessageToAgentMessage));
-    if (!applyActive(preferred, msgs, activeRes.hasEarlier)) return;
+    if (!applyActive(preferred, msgs, activeRes.hasEarlier, coverageForDisplayResult(activeRes.activeTruncated))) return;
     useTaskStore.getState().loadPersistedPlans(preferred, storedPlans);
     restoreActiveTaskForConversation(preferred);
   },
@@ -1409,6 +1485,10 @@ export const useConversationStore = create<ConversationState>((set, get) => ({
                 ...state.hasEarlierMessages,
                 [preferred]: activeRes.hasEarlier,
               },
+              historyCoverage: {
+                ...state.historyCoverage,
+                [preferred]: coverageForDisplayResult(activeRes.activeTruncated),
+              },
             }));
           }
         }
@@ -1428,6 +1508,7 @@ export const useConversationStore = create<ConversationState>((set, get) => ({
             },
           }),
           messages: { ...state.messages, [newId]: [] },
+          historyCoverage: { ...state.historyCoverage, [newId]: 'complete' },
           activeConversationId: newId,
           activeConversationBySession: {
             ...state.activeConversationBySession,
@@ -1514,18 +1595,15 @@ export const useConversationStore = create<ConversationState>((set, get) => ({
     // 占位：从这里开始到 `finally` 解锁为止，本会话对外表现为「忙」——
     // 发送、`/` 菜单、撤回、后台作业自动继续全部让路。
     //
-    // 快照必须先于上锁，且两者之间**没有任何 await**（都是同步代码，别的写入
-    // 插不进来）：先上锁再算快照的话，取样万一抛错锁就泄留了。
-    // 压缩的卡片按「提交那一刻的队尾」落位（后端 `persist_compaction`、前端
-    // `applyCompactionSplice` 的 manual 分支），从这份快照到提交之间隔着一次完整
-    // 的摘要调用——这期间写进来的消息会被卡片盖到后面，再被归档边界（最新一张卡
-    // 之前的行）从后续请求里抹掉，占位就是为了让这个窗口一次都不出现。
+    // 先同步占位，再异步补齐历史，防止读取期间另一个任务写入。try/finally 覆盖
+    // 补齐失败与摘要失败，保证锁一定释放。压缩卡按提交时的队尾落位；从补齐到提交
+    // 期间的写入都已被占位拦住，不会有一笔消息落到卡前、另一笔落到卡后。
     const taskId = crypto.randomUUID();
-    // 与 agent_start_task 同源的原始消息快照；压缩边界和 tool 协议闭合由
-    // 后端统一投影，不在前端另造一份模型历史。
-    const historySnapshot = get().snapshotHistory(conversationId);
     useTaskStore.getState().beginCompaction(conversationId);
     try {
+      // 与 agent_start_task 同源的原始消息快照；显示分页时先补齐完整活跃段，
+      // 压缩边界和 tool 协议闭合仍由后端统一投影。
+      const historySnapshot = await get().prepareHistorySnapshot(conversationId);
       // 完整复用现有 stream 监听：后端把压缩事件实时转发到
       // `agent://stream/{taskId}`，经 attachStreamListener 分发到
       // handleCompactionStart/Progress/Done/Skipped —— 进行中卡片、原位替换、
@@ -1790,4 +1868,38 @@ export const useConversationStore = create<ConversationState>((set, get) => ({
 
   snapshotHistory: (conversationId: string) =>
     createHistorySnapshot(get().messages[conversationId] ?? []),
+
+  prepareHistorySnapshot: async (conversationId: string) => {
+    const before = get();
+    const coverage = before.historyCoverage[conversationId];
+    // 未登记覆盖状态的冷缓存一律先读库确认，不能凭“数组非空”冒充完整历史。
+    if (coverage === 'complete') return before.snapshotHistory(conversationId);
+
+    // 注意：这里**不能**因 conversationIsBusy 就跳过补齐。startTask 的顺序是
+    // 「append 用户消息 → 登记 task（会话变 busy）→ 本函数」，若在此按 busy 短路，
+    // 就会拿刚加载的那一页当完整历史发给模型。合并以下面的实时尾部为锚、保留所有
+    // 未落库行，所以对刚变 busy 的本次发送补齐是安全且必需的。
+    const activeRes = await tauri.agentLoadFullActiveMessages(conversationId);
+    const latest = get();
+    const full = clearIntermediateReasoning(
+      activeRes.messages.map(storedMessageToAgentMessage),
+    );
+    const current = latest.messages[conversationId] ?? [];
+    const merged = mergeCompleteActiveWithCurrent(
+      full,
+      current,
+      activeRes.hasEarlier,
+      latest.hasEarlierMessages[conversationId] ?? false,
+    );
+    set((state) => ({
+      messages: { ...state.messages, [conversationId]: merged.messages },
+      hasEarlierMessages: {
+        ...state.hasEarlierMessages,
+        [conversationId]: merged.hasEarlier,
+      },
+      historyCoverage: { ...state.historyCoverage, [conversationId]: 'complete' },
+    }));
+    // 与 set 之间没有 await；直接冻结刚合并的数组，不让订阅者插入另一条消息。
+    return createHistorySnapshot(merged.messages);
+  },
 }));

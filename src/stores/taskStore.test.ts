@@ -14,6 +14,10 @@ const { agentStartTask, agentStopTask, cleanupTaskListenersMock } = vi.hoisted((
 vi.mock('@/lib/tauri', () => ({
   agentStartTask,
   agentStopTask,
+  // 发任务前补齐完整活跃段；这些用例的会话没有落库历史。
+  agentLoadFullActiveMessages: vi
+    .fn()
+    .mockResolvedValue({ messages: [], hasEarlier: false, activeTruncated: false }),
 }));
 vi.mock('@/stores/agentStreamManager', () => ({
   attachStreamListener: vi.fn(),

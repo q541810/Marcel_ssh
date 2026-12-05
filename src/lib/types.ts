@@ -1526,6 +1526,15 @@ export interface ActiveMessagesResult {
   messages: StoredMessage[];
   hasEarlier: boolean;
   checkpointId?: string | null;
+  /** 活跃段自身是否因显示分页被截尾；压缩卡之前的归档不计入。 */
+  activeTruncated?: boolean;
+}
+
+/** 只读历史的前后双向消息窗口。 */
+export interface MessageWindowResult {
+  messages: StoredMessage[];
+  hasEarlier: boolean;
+  hasLater: boolean;
 }
 
 /** 聊天历史全文搜索的单条会话聚合结果 */
