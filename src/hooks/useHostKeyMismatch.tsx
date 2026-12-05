@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import HostKeyMismatchModal from '@/components/connection/HostKeyMismatchModal';
 import type { HostKeyMismatchData } from '@/lib/types';
-import { registerBackHandler } from '@/mobile/backHandler';
+import { registerBackHandler } from '@/lib/backHandler';
 
 interface PromptConfig {
   data: HostKeyMismatchData;

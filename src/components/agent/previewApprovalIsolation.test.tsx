@@ -4,7 +4,7 @@ import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { ToolCallInfo } from "@/lib/types";
 import type { AttachmentItem } from "@/stores/agentDraftStore";
-import { resetBackHandlers } from "@/mobile/backHandler";
+import { resetBackHandlers } from "@/lib/backHandler";
 import ApprovalDialog from "./ApprovalDialog";
 import AttachmentPreview from "./AttachmentPreview";
 

@@ -18,7 +18,7 @@ import { useSettingsStore } from "@/stores/settingsStore";
 import { useJobStore } from "@/stores/jobStore";
 import { useDebugStore } from "@/stores/debugStore";
 import { cleanupTaskListeners } from "@/stores/agentStreamManager";
-import { resetBackHandlers } from "@/mobile/backHandler";
+import { resetBackHandlers } from "@/lib/backHandler";
 import { createModel } from "@/lib/llmRegistry";
 import type {
   AgentMessage,

@@ -13,7 +13,7 @@ const mocks = vi.hoisted(() => ({
   revoke: vi.fn(),
 }));
 vi.mock("@tauri-apps/plugin-dialog", () => ({ open: mocks.open }));
-vi.mock("@/mobile/mobileBridge", () => ({
+vi.mock("@/lib/mobileBridge", () => ({
   withForegroundKeepAlive: mocks.keepAlive,
 }));
 vi.mock("@/stores/settingsStore", () => ({

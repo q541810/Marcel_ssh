@@ -789,7 +789,7 @@ const THEME_CHROME_CACHE_KEY = "marcel.uiTheme.chrome";
 /* ── 系统外框同步 ──
    窗口之外的东西（Android 状态栏/导航栏图标明暗、窗口与 WebView 的底色）也要跟主题走，
    否则浅色主题下系统栏图标是白的、压在白底上看不见。这里只负责「主题落定后把外框信息
-   广播出去」，具体怎么设由各平台订阅者决定（手机见 mobile/mobileBridge.ts）。 */
+   广播出去」，具体怎么设由各平台订阅者决定（手机见 lib/mobileBridge.ts）。 */
 export interface UiThemeChrome {
   /** 外框底色（手机页底、顶栏的颜色，系统栏透明后透出来的就是它）。 */
   background: string;

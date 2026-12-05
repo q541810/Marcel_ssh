@@ -53,7 +53,7 @@ vi.mock('@/hooks/useSftpDownload', () => ({
   useSftpDownload: () => ({ startDownload: vi.fn() }),
 }));
 vi.mock('@/stores/transferScheduler', () => ({ cancelTransfer: vi.fn() }));
-vi.mock('./mobileBridge', () => ({
+vi.mock('@/lib/mobileBridge', () => ({
   withForegroundKeepAlive: (_enabled: boolean, run: () => unknown) => run(),
 }));
 // 压缩面板换成一行可见的标记，用来断言「拿到的是哪个目录」
@@ -120,7 +120,7 @@ import MobileApp from './App';
 import { useSessionStore } from '@/stores/sessionStore';
 import { useSettingsStore } from '@/stores/settingsStore';
 import { useTransferStore } from '@/stores/transferStore';
-import { resetBackHandlers } from './backHandler';
+import { resetBackHandlers } from '@/lib/backHandler';
 import { useFileClipboardStore } from '@/stores/fileClipboardStore';
 import { useFileNavStore } from '@/stores/fileNavStore';
 import { requestMobileTab } from '@/lib/mobileTabs';

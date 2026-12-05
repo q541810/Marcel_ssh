@@ -17,7 +17,7 @@ import { useConnectWithPassword } from '@/hooks/useConnectWithPassword';
 import { useHostKeyMismatch } from '@/hooks/useHostKeyMismatch';
 import { usePrivacyMode } from '@/hooks/usePrivacyMode';
 import { useCardReveal } from '@/hooks/useCardReveal';
-import { isAndroidBridgeAvailable } from './mobileBridge';
+import { isAndroidBridgeAvailable } from '@/lib/mobileBridge';
 import {
   dismissKeepAliveTipPermanently,
   isKeepAliveTipDismissed,

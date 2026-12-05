@@ -2,7 +2,7 @@ import { useCallback } from 'react';
 import { open } from '@tauri-apps/plugin-dialog';
 import { enqueueTransfer, createTransferId } from '@/stores/transferScheduler';
 import { useSettingsStore } from '@/stores/settingsStore';
-import { withForegroundKeepAlive } from '@/mobile/mobileBridge';
+import { withForegroundKeepAlive } from '@/lib/mobileBridge';
 
 export type FolderUploadMode = 'folder' | 'flat';
 

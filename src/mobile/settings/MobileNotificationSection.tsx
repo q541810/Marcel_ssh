@@ -6,7 +6,7 @@ import {
   isAndroidBridgeAvailable,
   isNotificationPermissionGranted,
   openLiveActivitySettings,
-} from '../mobileBridge';
+} from '@/lib/mobileBridge';
 import { MobileSettingRow } from './MobileSettingRow';
 
 /**

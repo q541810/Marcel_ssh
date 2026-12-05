@@ -32,7 +32,7 @@
  * layer root would restyle its whole subtree each frame.
  */
 
-import type { BackEdge, BackGestureFrame, BackPreview } from './backHandler';
+import type { BackEdge, BackGestureFrame, BackPreview } from '@/lib/backHandler';
 import { getBackFeel, type BackFeel } from './backFeel';
 import {
   clamp,
@@ -48,7 +48,7 @@ import {
   springPath,
   type Channels,
   type Trajectory as TrajectoryOf,
-} from './motion';
+} from '@/lib/motion';
 
 /** Depth of the 3D effect: larger = flatter. */
 export const PERSPECTIVE_PX = 800;

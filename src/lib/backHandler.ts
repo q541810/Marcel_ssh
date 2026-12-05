@@ -24,8 +24,8 @@
  * stack is mirrored to native via `setBackInterceptEnabled`.
  */
 
-import { afterFrame } from './motion';
-import { noteGesture } from './motionLog';
+import { afterFrame } from '@/lib/motion';
+import { noteGesture } from '@/lib/motionLog';
 
 type BackCloseFn = () => void;
 

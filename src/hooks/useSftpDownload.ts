@@ -3,7 +3,7 @@ import { save } from '@tauri-apps/plugin-dialog';
 import type { SftpFileEntry } from '@/lib/types';
 import { enqueueTransfer, createTransferId } from '@/stores/transferScheduler';
 import { useSettingsStore } from '@/stores/settingsStore';
-import { withForegroundKeepAlive } from '@/mobile/mobileBridge';
+import { withForegroundKeepAlive } from '@/lib/mobileBridge';
 
 export function useSftpDownload(sessionId: string) {
   const keepAliveEnabled = useSettingsStore(

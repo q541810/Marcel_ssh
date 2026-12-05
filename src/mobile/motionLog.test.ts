@@ -8,7 +8,7 @@ import {
   noteGesture,
   noteOpen,
   type OpenRecord,
-} from './motionLog';
+} from '@/lib/motionLog';
 
 let now = 1000;
 let frames: FrameRequestCallback[] = [];

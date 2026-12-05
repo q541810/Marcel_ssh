@@ -3,7 +3,7 @@ import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { EditorView } from '@codemirror/view';
-import { resetBackHandlers } from './backHandler';
+import { resetBackHandlers } from '@/lib/backHandler';
 
 const mocks = vi.hoisted(() => ({
   sftpReadFile: vi.fn(),

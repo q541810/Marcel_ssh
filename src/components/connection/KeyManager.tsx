@@ -3,7 +3,7 @@ import { open } from '@tauri-apps/plugin-dialog';
 import * as tauri from '@/lib/tauri';
 import { getErrorMessage } from '@/lib/errors';
 import { describeAlgorithm, keyAuthCode, shortFingerprint } from '@/lib/privateKey';
-import { withForegroundKeepAlive } from '@/mobile/mobileBridge';
+import { withForegroundKeepAlive } from '@/lib/mobileBridge';
 import { useSettingsStore } from '@/stores/settingsStore';
 import type { KeyOriginStatus, StoredKeyMeta } from '@/lib/types';
 import Button from '@/components/ui/Button';

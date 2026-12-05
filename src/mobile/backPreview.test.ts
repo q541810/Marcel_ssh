@@ -2,7 +2,7 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { DEFAULT_BACK_FEEL } from './backFeel';
 import { __backPreviewMath as M } from './backPreview';
-import type { BackGestureFrame } from './backHandler';
+import type { BackGestureFrame } from '@/lib/backHandler';
 
 const W = 400;
 const H = 860;

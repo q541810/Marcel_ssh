@@ -1,7 +1,7 @@
 import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from 'react';
 import { createPortal } from 'react-dom';
 import { useAnimatedPresence } from '@/hooks/useAnimatedPresence';
-import { registerBackHandler } from '../backHandler';
+import { registerBackHandler } from '@/lib/backHandler';
 import { createPageMotion } from '../pageMotion';
 import { useShellFirst } from './useShellFirst';
 

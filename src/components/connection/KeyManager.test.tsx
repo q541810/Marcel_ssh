@@ -40,7 +40,7 @@ vi.mock('@/lib/tauri', () => ({
 vi.mock('@tauri-apps/plugin-dialog', () => ({ open: dialogOpen }));
 
 // 保活封装在非 Android 环境整体 no-op；这里直接透传，避免拖进移动端桥
-vi.mock('@/mobile/mobileBridge', () => ({
+vi.mock('@/lib/mobileBridge', () => ({
   withForegroundKeepAlive: (_keep: boolean, action: () => unknown) => action(),
 }));
 

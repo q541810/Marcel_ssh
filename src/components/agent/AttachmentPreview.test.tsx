@@ -3,7 +3,7 @@ import { act, useState } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { AttachmentItem } from "@/stores/agentDraftStore";
-import { resetBackHandlers } from "@/mobile/backHandler";
+import { resetBackHandlers } from "@/lib/backHandler";
 import AttachmentPreview from "./AttachmentPreview";
 
 let host: HTMLDivElement;

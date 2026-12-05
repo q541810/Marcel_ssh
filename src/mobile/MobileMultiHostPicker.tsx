@@ -6,7 +6,7 @@ import { useSessionStore } from '@/stores/sessionStore';
 import { usePrivacyMode } from '@/hooks/usePrivacyMode';
 import { formatConnLabel } from '@/lib/privacy';
 import MobileSheet from './ui/MobileSheet';
-import { registerBackHandler } from './backHandler';
+import { registerBackHandler } from '@/lib/backHandler';
 
 /**
  * 多机操控「目标机器」选择器（移动端 Agent 顶栏）。

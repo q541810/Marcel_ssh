@@ -6,7 +6,7 @@ import {
   resetBackHandlers,
   type BackGestureFrame,
   type BackPreview,
-} from "./backHandler";
+} from "@/lib/backHandler";
 
 function makePreview() {
   const calls: string[] = [];

@@ -21,7 +21,7 @@ import {
   isNotificationPermissionGranted,
   releaseForeground,
   requestNotificationPermission,
-} from '../mobileBridge';
+} from '@/lib/mobileBridge';
 import { MobileSettingRow } from './MobileSettingRow';
 
 /** 前台保活登记用的 key：同一个服务只占一份。 */

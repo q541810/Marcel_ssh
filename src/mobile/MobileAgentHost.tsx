@@ -53,7 +53,7 @@ import {
   useDebugStore,
 } from "@/stores/debugStore";
 import { effectiveModel, modelLabel, modelReasoningEfforts } from "@/lib/llmRegistry";
-import { registerBackHandler } from "./backHandler";
+import { registerBackHandler } from "@/lib/backHandler";
 import MobileApprovalSheet from "./MobileApprovalSheet";
 import MobileChatHistorySheet from "./MobileChatHistorySheet";
 import MobileMultiHostPicker from "./MobileMultiHostPicker";

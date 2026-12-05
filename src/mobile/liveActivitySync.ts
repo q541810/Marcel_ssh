@@ -21,7 +21,7 @@ import {
   clearLiveActivity,
   isAndroidBridgeAvailable,
   setLiveActivity,
-} from './mobileBridge';
+} from '@/lib/mobileBridge';
 
 /** 两次推送的最短间隔。 */
 export const MIN_INTERVAL_MS = 600;

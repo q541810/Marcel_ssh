@@ -28,7 +28,7 @@ import MobileConnectionList from './MobileConnectionList';
 import MobileQuickCommandBar from './MobileQuickCommandBar';
 import MobileSessionHeader from './MobileSessionHeader';
 import MobilePasteConfirmSheet from './ui/MobilePasteConfirmSheet';
-import { registerBackHandler } from './backHandler';
+import { registerBackHandler } from '@/lib/backHandler';
 import { peekBackPreview } from './backPreview';
 import {
   applyCtrlToggle,

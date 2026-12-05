@@ -4,7 +4,7 @@ import {
   holdForeground,
   releaseForeground,
   stopForegroundService,
-} from './mobileBridge';
+} from '@/lib/mobileBridge';
 
 const start = vi.fn();
 const stop = vi.fn();

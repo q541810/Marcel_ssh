@@ -4,7 +4,7 @@ import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { AgentMessage } from '@/lib/types';
 import type { TurnFooter } from '@/lib/turnTranscript';
-import { resetBackHandlers } from '@/mobile/backHandler';
+import { resetBackHandlers } from '@/lib/backHandler';
 import TurnActions from './TurnActions';
 
 (globalThis as Record<string, unknown>).IS_REACT_ACT_ENVIRONMENT = true;

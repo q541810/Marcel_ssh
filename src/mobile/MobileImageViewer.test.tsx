@@ -3,7 +3,7 @@ import { act, useState } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { ImagePreviewProps } from '@/lib/imagePreview';
-import { resetBackHandlers } from './backHandler';
+import { resetBackHandlers } from '@/lib/backHandler';
 import MobileImageViewer from './MobileImageViewer';
 
 const native = vi.hoisted(() => ({

@@ -10,7 +10,7 @@ import type { ActiveInteractionPayload } from "@/lib/types";
 const mocks = vi.hoisted(() => ({ respond: vi.fn(), back: vi.fn() }));
 vi.mock("@/lib/tauri", () => ({ sshRespondCredential: mocks.respond }));
 vi.mock("@/hooks/usePrivacyMode", () => ({ usePrivacyMode: () => true }));
-vi.mock("@/mobile/backHandler", () => ({ registerBackHandler: mocks.back }));
+vi.mock("@/lib/backHandler", () => ({ registerBackHandler: mocks.back }));
 vi.mock("@/components/ui/Modal", () => ({
   default: ({ children }: { children: React.ReactNode }) => (
     <div>{children}</div>

@@ -6,7 +6,7 @@ import {
 } from "@/lib/attachmentAttach";
 import { getErrorMessage } from "@/lib/errors";
 import type { UserSkillRef } from "@/lib/types";
-import { withForegroundKeepAlive } from "@/mobile/mobileBridge";
+import { withForegroundKeepAlive } from "@/lib/mobileBridge";
 import { useSettingsStore } from "@/stores/settingsStore";
 import {
   EMPTY_DRAFT,

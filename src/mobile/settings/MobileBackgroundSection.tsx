@@ -9,7 +9,7 @@ import {
   requestNotificationPermission,
   startForegroundService,
   stopForegroundService,
-} from '../mobileBridge';
+} from '@/lib/mobileBridge';
 import { MobileSettingRow } from './MobileSettingRow';
 
 /**

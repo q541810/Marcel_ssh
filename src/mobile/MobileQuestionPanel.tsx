@@ -2,7 +2,7 @@ import { useEffect } from 'react';
 import type { QuestionItem, QuestionAnswer, SubagentQuestionSource } from '@/lib/types';
 import { useQuestionForm } from '@/components/agent/useQuestionForm';
 import { QuestionSourceLine } from '@/components/agent/QuestionSourceLine';
-import { registerBackHandler } from './backHandler';
+import { registerBackHandler } from '@/lib/backHandler';
 import { MobileQuestionBody, MobileQuestionFooter } from './MobileQuestionParts';
 
 interface MobileQuestionPanelProps {

@@ -66,7 +66,7 @@ vi.mock('@/stores/taskStore', () => ({
 }));
 
 import MobileGlobalInteractionOverlay from './MobileGlobalInteractionOverlay';
-import './backHandler';
+import '@/lib/backHandler';
 import { useMessageJumpStore } from '@/stores/messageJumpStore';
 
 const TS = '2026-09-28T10:00:00.000Z';

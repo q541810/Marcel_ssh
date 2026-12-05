@@ -6,8 +6,8 @@ import ErrorScreen from "@/components/layout/ErrorScreen";
 import { useConnectionStore } from "@/stores/connectionStore";
 import { useViewStore } from "@/stores/viewStore";
 import { useDebugStore } from "@/stores/debugStore";
-import { getBackDiagnostics, subscribeBackDiagnostics } from "@/mobile/backHandler";
-import { clearMotionLog, getMotionLog, subscribeMotionLog, type MotionRecord } from "@/mobile/motionLog";
+import { getBackDiagnostics, subscribeBackDiagnostics } from "@/lib/backHandler";
+import { clearMotionLog, getMotionLog, subscribeMotionLog, type MotionRecord } from "@/lib/motionLog";
 import {
   BACK_FEEL_RANGES,
   DEFAULT_BACK_FEEL,

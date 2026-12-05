@@ -12,7 +12,7 @@ import {
   rememberVizHeight,
   resetVizHeightMemoryForTest,
 } from "@/lib/vizHeightMemory";
-import { resetBackHandlers } from "@/mobile/backHandler";
+import { resetBackHandlers } from "@/lib/backHandler";
 import MobileHtmlVisualization from "./MobileHtmlVisualization";
 import {
   MessageViewCacheContext,

@@ -14,7 +14,7 @@ vi.mock("@/components/ui/Modal", () => ({
     children: React.ReactNode;
   }) => (open ? <div>{children}</div> : null),
 }));
-vi.mock("@/mobile/backHandler", () => ({
+vi.mock("@/lib/backHandler", () => ({
   registerBackHandler: () => () => {},
 }));
 let api: ReturnType<typeof useConnectWithPassword>;

@@ -11,7 +11,7 @@ import {
   isNotificationPermissionGranted,
   startForegroundService,
   syncSystemInsets,
-} from './mobileBridge';
+} from '@/lib/mobileBridge';
 import { initLiveActivitySync } from './liveActivitySync';
 
 const VALID_AGENT_MODES: readonly AgentMode[] = ['plan', 'agent', 'auto'];

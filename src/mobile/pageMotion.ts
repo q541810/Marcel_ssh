@@ -47,7 +47,7 @@
  */
 
 import { holdExitFallback } from '@/hooks/useAnimatedPresence';
-import type { BackPreview } from './backHandler';
+import type { BackPreview } from '@/lib/backHandler';
 import { getBackFeel, type BackFeel } from './backFeel';
 import {
   cardPose,
@@ -57,7 +57,7 @@ import {
   viewportWidth,
   type Pose,
 } from './backPreview';
-import { noteOpen } from './motionLog';
+import { noteOpen } from '@/lib/motionLog';
 import {
   absorbable,
   Blend,
@@ -73,7 +73,7 @@ import {
   zeroLike,
   type Channels,
   type Trajectory,
-} from './motion';
+} from '@/lib/motion';
 import { claimOrigin } from './pageOrigin';
 
 /** Corner radius of the lifted page, in the page's own (unscaled) px. */

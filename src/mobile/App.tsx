@@ -23,7 +23,7 @@ import { useJobStore } from '@/stores/jobStore';
 import { useUpdateStore } from '@/stores/updateStore';
 import { agentPurgeExpiredArchived, mobileSetAppForeground } from '@/lib/tauri';
 import { bootstrapMobileApp } from './bootstrap';
-import { registerBackHandler } from './backHandler';
+import { registerBackHandler } from '@/lib/backHandler';
 import { peekBackPreview } from './backPreview';
 import { panelVisibilityClass } from './sessionUi';
 import {

@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { applyUiTheme, getUiThemePreset } from "@/lib/uiTheme";
-import { bindSystemChromeToTheme, setSystemChrome } from "./mobileBridge";
+import { bindSystemChromeToTheme, setSystemChrome } from "@/lib/mobileBridge";
 
 beforeEach(() => {
   vi.useFakeTimers();

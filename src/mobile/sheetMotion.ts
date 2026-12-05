@@ -25,7 +25,7 @@
  * sheet mounted until it has left.
  */
 
-import type { BackGestureFrame, BackPreview } from './backHandler';
+import type { BackGestureFrame, BackPreview } from '@/lib/backHandler';
 import { getBackFeel, type BackFeel } from './backFeel';
 import { viewportHeight, viewportWidth } from './backPreview';
 import {
@@ -42,7 +42,7 @@ import {
   springPath,
   type Channels,
   type Trajectory,
-} from './motion';
+} from '@/lib/motion';
 import { holdExitFallback } from '@/hooks/useAnimatedPresence';
 
 /** How far a full-width sheet drop reaches while held, share of the sheet's height (capped). */

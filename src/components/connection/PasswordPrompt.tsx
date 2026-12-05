@@ -1,7 +1,7 @@
 import { useState, useEffect, useRef } from 'react';
 import Modal from '@/components/ui/Modal';
 import Button from '@/components/ui/Button';
-import { registerBackHandler } from '@/mobile/backHandler';
+import { registerBackHandler } from '@/lib/backHandler';
 
 interface Props {
   open: boolean;

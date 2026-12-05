@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import { afterEach, describe, expect, it } from 'vitest';
-import { syncSystemInsets } from './mobileBridge';
+import { syncSystemInsets } from '@/lib/mobileBridge';
 
 afterEach(() => {
   delete window.AndroidBridge;

@@ -1,6 +1,6 @@
 import { useEffect, useLayoutEffect, useRef, useState, type RefObject } from 'react';
-import { afterFrame, prefersReducedMotion } from '../motion';
-import { noteContent } from '../motionLog';
+import { afterFrame, prefersReducedMotion } from '@/lib/motion';
+import { noteContent } from '@/lib/motionLog';
 
 /**
  * Content that lands later than this after the page started to grow is

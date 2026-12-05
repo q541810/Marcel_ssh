@@ -7,7 +7,7 @@ import { sshRespondCredential } from "@/lib/tauri";
 import { getErrorMessage } from "@/lib/errors";
 import { formatInteractionSessionLabel } from "@/lib/privacy";
 import { usePrivacyMode } from "@/hooks/usePrivacyMode";
-import { registerBackHandler } from "@/mobile/backHandler";
+import { registerBackHandler } from "@/lib/backHandler";
 
 export default function SudoPasswordDialog({
   interaction,

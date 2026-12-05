@@ -49,7 +49,7 @@ import { resolveHomeFallback } from '@/lib/sftpHomeFallback';
 import { requestMobileTab, type MobileTabId } from '@/lib/mobileTabs';
 import { useSessionStore } from '@/stores/sessionStore';
 import { useSettingsStore } from '@/stores/settingsStore';
-import { withForegroundKeepAlive } from './mobileBridge';
+import { withForegroundKeepAlive } from '@/lib/mobileBridge';
 import {
   batchDeleteProgressText,
   canOpenEntry,
@@ -76,7 +76,7 @@ import {
   type FilesEmptyStateReason,
   type TransferCompletionInfo,
 } from './filesUi';
-import { registerBackHandler } from './backHandler';
+import { registerBackHandler } from '@/lib/backHandler';
 import { peekBackPreview } from './backPreview';
 import { resolveSessionDisplayName, sessionStatusLabel } from './sessionUi';
 
