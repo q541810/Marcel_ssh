@@ -143,7 +143,7 @@ fn copy_rows(
             .and_then(|j| serde_json::from_str::<Vec<String>>(j).ok())
         {
             for path in paths {
-                match crate::agent::image_store::copy_image(
+                match crate::image_store::copy_image(
                     &path,
                     new_conversation_id,
                     &new_id,
@@ -367,7 +367,7 @@ impl ConversationDb {
             Err(e) => {
                 drop(conn);
                 for dir in image_dirs {
-                    crate::agent::image_store::delete_conversation_images(&dir);
+                    crate::image_store::delete_conversation_images(&dir);
                 }
                 return Err(e);
             }
@@ -616,13 +616,13 @@ mod tests {
 
     #[test]
     fn images_are_copied_so_deleting_the_source_keeps_the_fork_intact() {
-        let _guard = crate::agent::image_store::test_lock();
+        let _guard = crate::image_store::test_lock();
         let dir = tempfile::tempdir().unwrap();
-        crate::agent::image_store::init(dir.path());
+        crate::image_store::init(dir.path());
         let db = create_test_db();
         let conv = db.create_conversation("conn_1", "带图").unwrap();
         let rel =
-            crate::agent::image_store::save_image_bytes(&conv.id, "m1", 0, b"fake-webp").unwrap();
+            crate::image_store::save_image_bytes(&conv.id, "m1", 0, b"fake-webp").unwrap();
         db.save_message_with_images(
             &conv.id,
             "user",
@@ -652,8 +652,8 @@ mod tests {
         assert!(paths[0].starts_with(&out.conversation.id));
 
         db.delete_conversation_cascade(&conv.id).unwrap();
-        assert!(crate::agent::image_store::read_image_data_url(&paths[0]).is_ok());
-        assert!(crate::agent::image_store::read_image_data_url(&rel).is_err());
+        assert!(crate::image_store::read_image_data_url(&paths[0]).is_ok());
+        assert!(crate::image_store::read_image_data_url(&rel).is_err());
     }
 
     #[test]

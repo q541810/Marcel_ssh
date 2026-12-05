@@ -113,11 +113,19 @@ export const ARCHITECTURE: Record<Side, SidePolicy> = {
         requires: ['agent.risk', 'core', 'data', 'llm'],
       },
       {
+        id: 'image_store',
+        about: '对话图片的落盘路径与数据 URL 缓存',
+        roots: [`${B}/image_store.rs`],
+        layer: 1,
+        facade: true,
+        requires: ['data'],
+      },
+      {
         id: 'llm',
         about: '模型渠道与流式请求',
         roots: [`${B}/llm`],
         layer: 1,
-        requires: ['config', 'core'],
+        requires: ['config', 'core', 'image_store'],
       },
       {
         id: 'ssh',
@@ -268,12 +276,10 @@ export const ARCHITECTURE: Record<Side, SidePolicy> = {
     upward: [
       { from: 'agent.tools', to: 'commands', note: 'sftp_transfer.rs 用 commands/sftp 的单文件流式上传与下载' },
       { from: 'command_exec', to: 'agent', note: 'sudo.rs 用 agent/interaction 的凭据类型来回填 sudo 密码' },
-      { from: 'llm', to: 'agent', note: 'openai.rs 调 agent 的图片缓存来内联图片' },
       { from: 'memory', to: 'agent', note: 'assistant / inject / reflect 用 agent 的提示词模板；reflect 读会话落盘的压缩卡前缀' },
       { from: 'memory', to: 'agent.conversation', note: 'reflect.rs 读会话库的用量与已存消息' },
       { from: 'multi_host', to: 'agent', note: 'multi_host/mod.rs 用 agent 的提示词模板渲染多机约束段' },
       { from: 'sync', to: 'agent.conversation', note: '同步运行时持有会话库句柄，并读会话库文件名' },
-      { from: 'sync.streams', to: 'agent', note: '对话流用 agent 的图片缓存来搬运图片' },
       { from: 'sync.streams', to: 'agent.conversation', note: '对话流包着会话库句柄' },
     ],
     deepAccess: [

@@ -2697,10 +2697,10 @@ async fn deleting_a_conversation_replicates_one_tombstone_and_clears_the_image_b
     static INIT: std::sync::Once = std::sync::Once::new();
     INIT.call_once(|| {
         let dir = std::env::temp_dir().join("marcel-test-images-sync");
-        crate::agent::image_store::init(&dir);
+        crate::image_store::init(&dir);
     });
-    let _guard = crate::agent::image_store::test_lock();
-    let rel = crate::agent::image_store::save_image_bytes(&conv_id, "msg-a", 0, b"fake-webp")
+    let _guard = crate::image_store::test_lock();
+    let rel = crate::image_store::save_image_bytes(&conv_id, "msg-a", 0, b"fake-webp")
         .expect("写假图片");
 
     a.conv()
@@ -2709,7 +2709,7 @@ async fn deleting_a_conversation_replicates_one_tombstone_and_clears_the_image_b
     // 本机删会话要清掉自己的图片桶。`IMAGES_ROOT` 是进程级 `OnceLock`，别的测试可能先
     // 把它指到别处，所以这里不断言「某个具体路径不存在」，只用 `absolute_path` 解析同一根
     // 再比对——解析不出来（根没初始化）也算通过。
-    if let Ok(abs) = crate::agent::image_store::absolute_path(&rel) {
+    if let Ok(abs) = crate::image_store::absolute_path(&rel) {
         assert!(!abs.exists(), "本机删会话要清掉自己的图片桶");
     }
     // 本机只应有一条待上传的会话墓碑（消息 / 计划 / 快照的 DELETE 都被抑制了）。
@@ -2720,7 +2720,7 @@ async fn deleting_a_conversation_replicates_one_tombstone_and_clears_the_image_b
     );
 
     // 模拟「B 那边还有这个会话的图片」：在同一个桶里再造一张。
-    crate::agent::image_store::save_image_bytes(&conv_id, "msg-b", 0, b"fake-webp")
+    crate::image_store::save_image_bytes(&conv_id, "msg-b", 0, b"fake-webp")
         .expect("写假图片");
 
     a.sync().await;
@@ -2728,7 +2728,7 @@ async fn deleting_a_conversation_replicates_one_tombstone_and_clears_the_image_b
 
     assert!(!b.conv_exists(&conv_id), "B 应该也删掉");
     assert_eq!(b.conv_message_count(&conv_id), 0, "消息一起清掉");
-    if let Ok(abs) = crate::agent::image_store::absolute_path(&rel) {
+    if let Ok(abs) = crate::image_store::absolute_path(&rel) {
         assert!(!abs.exists(), "接收侧落地会话墓碑时也要清图片桶");
     }
 }

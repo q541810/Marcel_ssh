@@ -328,7 +328,7 @@ impl ConversationDb {
         if let Some(parent) = parent_id.as_deref() {
             self.invalidate_readable_history(parent);
         }
-        crate::agent::image_store::delete_conversation_images(conversation_id);
+        crate::image_store::delete_conversation_images(conversation_id);
         Ok(())
     }
 
@@ -374,7 +374,7 @@ impl ConversationDb {
         for id in &to_delete {
             self.invalidate_readable_history(id);
             // 图片目录在库外（image_store 分桶），逐个删、保持原清理语义。
-            crate::agent::image_store::delete_conversation_images(id);
+            crate::image_store::delete_conversation_images(id);
         }
         for parent in &parent_ids {
             self.invalidate_readable_history(parent);

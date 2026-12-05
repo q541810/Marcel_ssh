@@ -89,7 +89,7 @@ pub(crate) fn prefix_demoted_system_notice(content: RequestContent) -> RequestCo
 
 /// 读本机图片缓存，转成 `data:` 地址。协议无关的唯一取图入口。
 fn image_data_url(rel: &str) -> Result<String, String> {
-    crate::agent::image_store::read_image_data_url_cached(rel).map_err(|e| e.to_string())
+    crate::image_store::read_image_data_url_cached(rel).map_err(|e| e.to_string())
 }
 
 /// `send_images`: true when vision is enabled (all image-bearing user turns keep images).
