@@ -2,7 +2,7 @@ use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
-use crate::agent::Disposition;
+use super::disposition::Disposition;
 
 use super::checker::{
     contains_top_level_pipe, hard_verdict, is_bare_shell, is_fork_bomb, is_read_only_command,
