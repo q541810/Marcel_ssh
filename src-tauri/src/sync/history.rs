@@ -19,7 +19,7 @@ use super::core::{flatten_scoped, IdMapRegistry, Mirror, Path, Platform, ScopeRu
 use super::docedit;
 use super::store::DeviceRecord;
 use super::types::{HistoryKind, SyncHistoryEntry};
-use crate::config::persist::atomic_write;
+use crate::data::atomic_write;
 
 /// 最多保留多少条。
 pub const HISTORY_CAP: usize = 500;

@@ -1,7 +1,6 @@
 pub mod connections;
 pub mod keychain;
 mod normalize;
-pub mod persist;
 pub mod quick_commands;
 pub mod settings;
 

@@ -59,7 +59,7 @@ use super::{
     StreamProgress, StreamRemote, StreamSnapshot, StreamSnapshotLayout,
 };
 use crate::agent::image_store;
-use crate::config::persist::{atomic_write, atomic_write_bytes};
+use crate::data::{atomic_write, atomic_write_bytes};
 use crate::data::DataSourceId;
 use crate::error::AppError;
 

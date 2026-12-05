@@ -35,7 +35,7 @@ use super::store::LedgerFiles;
 use super::types::{HistoryKind, JoinStrategy, SyncState, SyncStatus};
 use crate::config::connections::{ConnectionStore, SavedConnection};
 use crate::config::keychain::SecretSlot;
-use crate::config::persist::JsonPersistable;
+use crate::data::JsonPersistable;
 use crate::config::quick_commands::{QuickCommandInput, QuickCommandScope, QuickCommandStore};
 use crate::config::settings::AppSettings;
 use crate::data::{DataChangeBus, DataSourceId, JsonStore};

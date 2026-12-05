@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
 
-use super::persist::JsonPersistable;
+use crate::data::JsonPersistable;
 use crate::agent::risk::{
     default_custom_risk_rules, CustomRiskRule, Disposition, RiskRuleOverride,
 };

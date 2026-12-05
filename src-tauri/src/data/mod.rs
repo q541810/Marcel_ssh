@@ -14,10 +14,12 @@
 //! 子模块：
 //! - [`bus`]：数据变更广播（以后同步引擎订阅它）；
 //! - [`json_store`]：5 份 JSON 配置的**唯一写盘出口** `JsonStore`。
+//! - [`persist`]：JSON 配置读取与原子写工具。
 
 pub mod bus;
 pub mod json_store;
 pub mod legacy;
+mod persist;
 
 #[cfg(test)]
 mod tests;
@@ -26,6 +28,7 @@ use std::path::{Path, PathBuf};
 
 pub use bus::{DataChange, DataChangeBus};
 pub use json_store::{JsonStore, UpdateGuard};
+pub(crate) use persist::{atomic_write, atomic_write_bytes, JsonPersistable};
 
 /// 同步分档：每份数据属于哪一档，决定以后同步时怎么处理。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]

@@ -23,7 +23,7 @@ use super::scopes;
 use super::secrets::SyncSecretStore;
 use crate::config::connections::ConnectionStore;
 use crate::config::keychain::SecretSlot;
-use crate::config::persist::JsonPersistable;
+use crate::data::JsonPersistable;
 use crate::config::quick_commands::QuickCommandStore;
 use crate::config::settings::AppSettings;
 use crate::data::{DataSourceId, JsonStore};

@@ -29,7 +29,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio::sync::Mutex as TokioMutex;
 
-use crate::config::persist::JsonPersistable;
+use crate::data::JsonPersistable;
 use crate::config::settings::AppSettings;
 use crate::error::AppError;
 use crate::llm::manager::LlmManager;

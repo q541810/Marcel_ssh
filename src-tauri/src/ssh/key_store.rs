@@ -309,7 +309,7 @@ impl KeyStore {
     fn save_index(&self, index: &KeyIndex) -> Result<(), AppError> {
         let json = serde_json::to_string_pretty(index)
             .map_err(|e| AppError::Config(format!("序列化密钥库索引失败：{}", e)))?;
-        crate::config::persist::atomic_write(&self.index_path(), &json)
+        crate::data::atomic_write(&self.index_path(), &json)
             .map_err(|e| AppError::Config(format!("写入密钥库索引失败：{}", e)))
     }
 

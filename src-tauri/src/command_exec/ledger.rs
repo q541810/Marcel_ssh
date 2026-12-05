@@ -37,7 +37,7 @@ use parking_lot::Mutex as PlMutex;
 use serde::de::Error as DeError;
 use serde::{Deserialize, Serialize};
 
-use crate::config::persist::atomic_write;
+use crate::data::atomic_write;
 use crate::data::DataSourceId;
 
 use super::job::JobStatus;

@@ -27,7 +27,7 @@ use serde::{Deserialize, Serialize};
 use sha2::Sha256;
 use zeroize::Zeroizing;
 
-use crate::config::persist::atomic_write;
+use crate::data::atomic_write;
 use crate::data::DataSourceId;
 use crate::error::AppError;
 

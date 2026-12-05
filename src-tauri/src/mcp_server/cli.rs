@@ -16,7 +16,7 @@ use std::sync::Arc;
 
 use crate::command_exec::CommandExecutionManager;
 use crate::config::connections::ConnectionStore;
-use crate::config::persist::JsonPersistable;
+use crate::data::JsonPersistable;
 use crate::data::JsonStore;
 use crate::mcp_server::stdio_transport;
 use crate::mcp_server::{McpServer, McpServerConfig};

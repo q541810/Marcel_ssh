@@ -4,7 +4,7 @@ use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use crate::config::persist::JsonPersistable;
+use crate::data::JsonPersistable;
 use crate::error::AppError;
 
 fn default_true() -> bool {

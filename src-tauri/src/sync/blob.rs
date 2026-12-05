@@ -19,7 +19,7 @@ use sha2::Sha256;
 use super::backends::Backend;
 use super::core::crypto::DataKey;
 use super::core::format;
-use crate::config::persist::atomic_write;
+use crate::data::atomic_write;
 use crate::data::DataSourceId;
 use crate::error::AppError;
 

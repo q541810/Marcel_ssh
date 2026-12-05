@@ -320,7 +320,7 @@ impl KnownHostsStore {
         }
         let json = serde_json::to_string_pretty(file)
             .map_err(|e| AppError::Config(format!("serialize known_hosts: {}", e)))?;
-        crate::config::persist::atomic_write(path, &json)
+        crate::data::atomic_write(path, &json)
             .map_err(|e| AppError::Config(format!("write known_hosts: {}", e)))
     }
 }

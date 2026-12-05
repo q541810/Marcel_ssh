@@ -2,7 +2,7 @@ use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use crate::config::persist::JsonPersistable;
+use crate::data::JsonPersistable;
 
 fn default_true() -> bool {
     true

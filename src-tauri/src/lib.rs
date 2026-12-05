@@ -48,7 +48,7 @@ use crate::agent::conversation::ConversationDb;
 use crate::agent::task::AgentTask;
 use crate::agent::task::AgentTaskPlan;
 use crate::config::connections::ConnectionStore;
-use crate::config::persist::JsonPersistable;
+use crate::data::JsonPersistable;
 use crate::config::quick_commands::QuickCommandStore;
 use crate::config::settings::AppSettings;
 use crate::data::{DataChangeBus, DataSourceId, JsonStore};

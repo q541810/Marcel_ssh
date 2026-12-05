@@ -21,7 +21,7 @@ use serde_json::Value;
 
 use super::core::{Hlc, IdMapRegistry, Mirror, Op};
 use super::storage::StorageConfig;
-use crate::config::persist::atomic_write;
+use crate::data::atomic_write;
 use crate::data::{DataSourceId, SyncTier};
 use crate::error::AppError;
 

@@ -380,7 +380,7 @@ fn every_config_field_declares_its_sync_scope() {
     let expected = render();
     let path = snapshot_path();
     if std::env::var("UPDATE_SYNC_SNAPSHOT").is_ok() {
-        crate::config::persist::atomic_write(&path, &expected).expect("写快照");
+        crate::data::atomic_write(&path, &expected).expect("写快照");
         return;
     }
     // 快照是 LF 文本；Windows 上 core.autocrlf 签出时可能变成 CRLF，统一成 LF 再比，

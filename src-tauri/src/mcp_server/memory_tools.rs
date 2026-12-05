@@ -12,7 +12,7 @@ use serde_json::Value;
 
 use super::external_executor::ExternalExecutor;
 use super::protocol::{McpError, ToolCallResult};
-use crate::config::persist::JsonPersistable;
+use crate::data::JsonPersistable;
 use crate::config::settings::{AppSettings, McpMemoryAccess};
 use crate::data::DataSourceId;
 use crate::memory::model::{

@@ -225,7 +225,7 @@ fn save_clock(config_dir: &std::path::Path, last: &Hlc) -> Result<(), AppError> 
         .join(CLOCK_FILE);
     let text = serde_json::to_string(&Saved { last })
         .map_err(|e| AppError::Config(format!("序列化机密流时钟失败：{e}")))?;
-    crate::config::persist::atomic_write(&path, &text)
+    crate::data::atomic_write(&path, &text)
         .map_err(|e| AppError::Config(format!("写入机密流时钟失败：{e}")))
 }
 
@@ -308,7 +308,7 @@ impl SecretMirror {
             std::fs::create_dir_all(parent)
                 .map_err(|e| AppError::Config(format!("创建同步镜像目录失败：{e}")))?;
         }
-        crate::config::persist::atomic_write_bytes(&self.path, &bytes)
+        crate::data::atomic_write_bytes(&self.path, &bytes)
             .map_err(|e| AppError::Config(format!("写入机密镜像失败：{e}")))
     }
 

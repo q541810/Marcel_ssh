@@ -5,7 +5,7 @@ use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 use super::{BaseDir, DataSourceId, SourceKind, SyncTier};
-use crate::config::persist::JsonPersistable;
+use crate::data::JsonPersistable;
 
 // ── 1. 登记表自检 ─────────────────────────────────────────────────────────
 

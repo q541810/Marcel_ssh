@@ -27,7 +27,7 @@ use serde::Serialize;
 use tokio::sync::{Mutex, OwnedMutexGuard, RwLock, RwLockReadGuard, TryLockError};
 
 use super::DataChangeBus;
-use crate::config::persist::{atomic_write, JsonPersistable};
+use crate::data::{atomic_write, JsonPersistable};
 use crate::error::AppError;
 
 /// `T` 的统一约束：能序列化落盘、能 clone 出候选值、能跨线程。
