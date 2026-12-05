@@ -52,3 +52,19 @@ pub use ticket::{
     truncate_display, CancelReason, CommandSource, CommandTicket, ExecutionSnapshot,
     ExecutionStatus, StreamTarget,
 };
+
+use serde::Serialize;
+
+/// sudo 凭据弹窗的内容：谁在问、为哪条命令、上次是不是被拒。
+///
+/// 定义在命令执行层（`sudo.rs` 是唯一的产出方），agent 的交互详情只是原样透传，
+/// 所以它住在 `command_exec`，而不是反过来让命令层认识 agent。
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CredentialDetail {
+    pub username: String,
+    pub command: String,
+    pub rejected: bool,
+    /// 这条会话是不是已保存连接——决定前端该说「会加密保存在本设备」还是「仅本次连接」。
+    pub persist: bool,
+}

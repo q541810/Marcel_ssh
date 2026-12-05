@@ -118,6 +118,7 @@ fn conv_tables_declare_every_column_scope() {
 
 /// 清单必须覆盖**真实 schema 的每一列**（少一列 = 那一列永远不参与同步；落地时插入新行
 /// 还会因为缺列（NOT NULL 无默认值）整批回滚）。
+#[cfg(test)]
 #[test]
 fn conv_table_columns_match_the_live_schema() {
     let db = crate::agent::conversation::ConversationDb::in_memory().expect("内存对话库");

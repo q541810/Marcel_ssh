@@ -6,6 +6,7 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use super::ConversationDb;
+pub use crate::conversation_rows::StoredMessage;
 use crate::agent::conversation_persister::COMPACTION_CARD_PREFIX;
 use crate::agent::task::TurnState;
 use crate::agent::tools::ask_parent::{parse_ask_arguments, PendingParentAsk, ASK_PARENT_TOOL};
@@ -74,39 +75,6 @@ pub(super) fn messages_upsert_set_clause() -> &'static str {
             .collect::<Vec<_>>()
             .join(", ")
     })
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct StoredMessage {
-    pub id: String,
-    pub conversation_id: String,
-    pub role: String,
-    pub content: String,
-    pub timestamp: String,
-    pub created_at: chrono::DateTime<Utc>,
-    /// JSON-serialized tool_calls metadata (for assistant messages with tool invocations).
-    pub tool_calls_json: Option<String>,
-    /// Reasoning/thinking content from the model (DeepSeek thinking mode).
-    /// Must be passed back to the API unchanged in subsequent requests.
-    pub reasoning_content: Option<String>,
-    /// JSON array of relative image paths under `images/` (user messages).
-    pub image_paths_json: Option<String>,
-    /// 回合收尾状态（`agent::task::TurnState` 的落库字符串）。
-    ///
-    /// **只写在回合首条 user 消息行上**（其余行恒为 NULL）：一行代表整个回合。
-    /// `None` = 没有记录 —— 旧数据、或本回合没锚定到 user 行；前端据此回落
-    /// 「按消息形态判定」的既有行为（不清空、不重置任何东西）。
-    /// 读到不认识的字符串同样回落 `None`（见 `TurnState::from_db_str`）。
-    pub turn_state: Option<String>,
-    /// 用户输入与文本附件的展示快照；content 始终是完整模型输入。
-    /// 前端验证版本、结构和重组一致性，缺失或损坏时仍按 content 展示。
-    #[serde(default)]
-    pub user_input_json: Option<String>,
-    /// Responses 协议的「回程票」（`LlmMessage::provider_output` 的落库形态）。
-    /// **永不序列化**：只给请求投影读，不进前端、不进任何快照。
-    #[serde(skip)]
-    pub provider_output_json: Option<String>,
 }
 
 /// 活跃消息段加载结果（用于首次加载会话时从最新 Compaction Checkpoint 开始切片）。

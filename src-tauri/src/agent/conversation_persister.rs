@@ -5,8 +5,7 @@ use crate::agent::conversation::ConversationDb;
 use crate::agent::task::TurnState;
 use crate::llm::provider::{LlmMessage, LlmRole};
 
-/// 压缩卡片内容前缀（与前端 `parseCompactionSummary` 同源；改任一侧需同步）。
-pub const COMPACTION_CARD_PREFIX: &str = "【上下文已压缩】";
+pub use crate::conversation_rows::COMPACTION_CARD_PREFIX;
 
 /// 会话库里「后台作业结算告知」的 role（`messages.role`）。
 ///

@@ -349,7 +349,7 @@ pub fn optional_host(params: &serde_json::Value) -> Option<String> {
 
 /// 生成注入主任务 system prompt 的「多机操控」段（桌面恒注入）。
 /// 数据收集在此完成；**文案模板外置**于 templates/agent/多机.hbs
-/// （经 TemplateManager::render_multi_host 渲染），本模块不硬编码提示词文本。
+/// （经 `prompts::render_multi_host` 渲染），本模块不硬编码提示词文本。
 /// 可 host 引用的机器 = 勾选集合 ∪ 当前会话所在机器（若为已保存连接）。
 /// 两者皆无可引用机器（空集合 + 当前机为临时连接）→ None（零变化）。
 pub async fn build_prompt_section(state: &AppState, session_id: &str) -> Option<String> {
@@ -431,7 +431,7 @@ pub async fn build_prompt_section(state: &AppState, session_id: &str) -> Option<
         })
         .collect();
 
-    let rendered = crate::agent::templates::TemplateManager.render_multi_host(
+    let rendered = crate::prompts::render_multi_host(
         &current,
         &machines,
         // upload/download 仅桌面注册（本机文件系统语义）；移动端提示词

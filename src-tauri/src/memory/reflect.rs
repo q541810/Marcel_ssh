@@ -26,9 +26,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use tauri::Emitter;
 
-use crate::agent::conversation::{ConversationUsage, StoredMessage};
-use crate::agent::conversation_persister::COMPACTION_CARD_PREFIX;
-use crate::agent::templates::TemplateManager;
+use crate::conversation_rows::{ConversationUsage, StoredMessage};
+use crate::conversation_rows::COMPACTION_CARD_PREFIX;
 use crate::config::connections::SavedConnection;
 use crate::llm::provider::{LlmMessage, TokenUsage};
 use crate::llm::streaming::StreamEvent;
@@ -820,7 +819,7 @@ async fn reflect_inner(
     let manager = super::resolve_memory_model(state, Some(conversation_id))
         .await
         .map_err(|e| format!("记忆模型不可用：{e}"))?;
-    let system = TemplateManager.render_fragment("复盘", &json!({}));
+    let system = crate::prompts::render_fragment("复盘", &json!({}));
     let today = chrono::Local::now().format("%Y-%m-%d").to_string();
     let user = build_user_message(&transcript, &machines, &existing, &rejections, &today);
     let (reply, usage) = call_model(

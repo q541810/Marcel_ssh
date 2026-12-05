@@ -28,10 +28,12 @@ mod model;
 mod orphans;
 mod paging;
 mod plans;
+mod sync_bridge;
 mod recall;
 mod usage;
 
 pub use conversations::SubDispatch;
+pub use sync_bridge::ConversationHandle;
 pub use fork::{AnchorRef, ForkError, ForkOutcome};
 pub use history::{
     CardBrief, HistoryError, HistoryHit, HistoryOverview, HistoryRead, HistoryWindow, MsgBrief,

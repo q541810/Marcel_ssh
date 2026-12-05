@@ -164,7 +164,7 @@ impl Dev {
             vec![crate::sync::streams::ConvDatabase {
                 name: crate::agent::conversation::CONV_DB_NAME,
                 tables: crate::sync::streams::CONV_TABLES,
-                handle: Arc::new(crate::sync::streams::ConversationHandle::new(
+                handle: Arc::new(crate::agent::conversation::ConversationHandle::new(
                     conversation_db.clone(),
                 )),
             }],

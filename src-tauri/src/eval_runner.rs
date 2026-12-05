@@ -368,7 +368,14 @@ async fn eval_state(
         data_changes: data_changes.clone(),
         load_failures: Vec::new(),
         secret_catalog: None,
-        conversation_db: conversation_db.clone(),
+        conv_handle: Arc::new(crate::agent::conversation::ConversationHandle::new(
+            conversation_db.clone(),
+        )),
+        conv_db_name: crate::agent::conversation::CONV_DB_NAME,
+        conv_estimate: {
+            let db = conversation_db.clone();
+            Arc::new(move || db.sync_estimate())
+        },
         memory_store: Arc::new(crate::memory::MemoryStore::in_memory()),
         running_conversations: Arc::new(|_| false),
     });

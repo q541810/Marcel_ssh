@@ -1,23 +1,12 @@
 // 会话级 token 用量：累计口径、最近一次请求的上下文快照、与「本会话 + 直接子对话」
 // 的界面读数口径。落库在 `conversations.usage_json`（见 `ConversationUsage`）。
 use rusqlite::{Connection, OptionalExtension, Result as RusqliteResult};
-use serde::{Deserialize, Serialize};
 
 /// 最近一次 LLM 请求的上下文快照（`ConversationUsage.last_context`）。
 ///
 /// 与占用环一一对应：`used_tokens` 是那次请求的 prompt 总量，
 /// `estimated = true` 表示 provider 没返回用量、这三个数是本地估算（chars/4），
 /// 前端据此加 `~` 前缀。
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", default)]
-pub struct LastContext {
-    pub used_tokens: u64,
-    pub estimated: bool,
-    pub system_tokens: u64,
-    pub tools_tokens: u64,
-    pub message_tokens: u64,
-}
-
 /// 界面读数：**本会话那一行 + 各直接子对话的累计**（「含子 agent」口径）。
 ///
 /// 为什么求和放在后端：会话列表**过滤掉**子对话（`filter_sub_conversations`），
@@ -74,44 +63,10 @@ fn sum_with_sub_conversations(
     Ok(total)
 }
 
-/// 会话级 token 用量（落库在 `conversations.usage_json`）。
-///
-/// 两套口径各占一半，别混着读：
-/// - 前五项是**累计**：本会话每一次 LLM 请求之和（所有任务、所有工具轮次）。
-///   子 agent 有它自己那一行，父会话**不重复计入**——前端的「含子 agent」
-///   是把父行与各子行相加得到的。
-/// - `last_context` 是**最近一次请求**的上下文快照，供占用环使用。
-///
-/// **窗口不在这里**：窗口由配置派生（模型级 → 全局），存进库会在用户改设置后
-/// 说谎。窗口由会话读时 overlay（`commands::agent_conversation`）实时给出。
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", default)]
-pub struct ConversationUsage {
-    pub prompt_tokens: u64,
-    pub completion_tokens: u64,
-    pub total_tokens: u64,
-    /// `None` = 该渠道从未报过这个字段（与 0 区分：0 是「报了，是 0」）。
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub reasoning_tokens: Option<u64>,
-    /// 同上（OpenAI 兼容协议的 `prompt_tokens_details.cached_tokens`）。
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub cached_read_tokens: Option<u64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub last_context: Option<LastContext>,
-}
+use super::ConversationDb;
+pub use crate::conversation_rows::{ConversationUsage, LastContext};
 
 impl ConversationUsage {
-    /// 整块为空（从未记过任何用量）：老会话、还没跑过请求的会话。
-    /// 返回 `true` 时不给前端发这个字段，让「没数据」与「0 token」在界面上区分开。
-    pub fn is_empty(&self) -> bool {
-        self.prompt_tokens == 0
-            && self.completion_tokens == 0
-            && self.total_tokens == 0
-            && self.reasoning_tokens.is_none()
-            && self.cached_read_tokens.is_none()
-            && self.last_context.is_none()
-    }
-
     /// 累加一轮请求的用量。可选字段保持「从未有值则仍是 None」语义：
     /// 一半的渠道报了缓存读取、另一半没报，混在一起显示会让人以为后者是 0。
     pub fn add_round(&mut self, round: &crate::llm::provider::TokenUsage) {
@@ -125,21 +80,7 @@ impl ConversationUsage {
             *self.cached_read_tokens.get_or_insert(0) += v as u64;
         }
     }
-
-    /// 把 `usage_json` 列读成结构。**缺失 / 空串 / 损坏 / 形状不符**一律回落
-    /// 到「整块为空」——老数据与脏数据都不该让会话打不开，也不该伪造出一个 0。
-    pub fn from_json_column(raw: Option<String>) -> Self {
-        let Some(raw) = raw else {
-            return Self::default();
-        };
-        if raw.trim().is_empty() {
-            return Self::default();
-        }
-        serde_json::from_str(&raw).unwrap_or_default()
-    }
 }
-
-use super::ConversationDb;
 
 impl ConversationDb {
     /// 界面读数：本会话 + 各子对话的累计用量（见

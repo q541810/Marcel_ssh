@@ -23,6 +23,8 @@ pub mod multi_host;
 pub mod notification;
 pub mod plugins;
 pub mod port_forward;
+mod prompts;
+pub(crate) mod conversation_rows;
 pub mod skills;
 pub mod ssh;
 // 跨设备同步：核心库（HLC / 镜像 / 差异 / 落地 / 加密与远端格式，纯逻辑无 IO）
@@ -45,7 +47,7 @@ use std::path::PathBuf;
 use parking_lot::RwLock as PlRwLock;
 use tauri::{AppHandle, Emitter, Manager};
 
-use crate::agent::conversation::ConversationDb;
+use crate::agent::conversation::{ConversationDb, ConversationHandle, CONV_DB_NAME};
 use crate::agent::task::AgentTask;
 use crate::agent::task::AgentTaskPlan;
 use crate::config::connections::ConnectionStore;
@@ -770,7 +772,14 @@ impl AppState {
                 }
                 std::sync::Arc::new(move || cache.lock().clone())
             }),
-            conversation_db: conversation_db_arc.clone(),
+            conv_handle: std::sync::Arc::new(ConversationHandle::new(
+                conversation_db_arc.clone(),
+            )),
+            conv_db_name: CONV_DB_NAME,
+            conv_estimate: {
+                let db = conversation_db_arc.clone();
+                std::sync::Arc::new(move || db.sync_estimate())
+            },
             memory_store: memory.store.clone(),
             running_conversations,
         });

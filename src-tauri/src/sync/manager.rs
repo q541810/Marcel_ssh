@@ -151,8 +151,11 @@ pub struct SyncWiring {
     /// `blocking_read` 的快照缓存，或由调用方每次刷新）。
     pub secret_catalog:
         Option<Arc<dyn Fn() -> crate::config::keychain::SecretSlotCatalog + Send + Sync>>,
-    /// 对话库（T2）：对话流的行同步必须走它自己的连接与锁。
-    pub conversation_db: Arc<crate::agent::conversation::ConversationDb>,
+    /// 对话库（T2）：对话流的行同步必须走它自己的连接与锁。接线在 `lib.rs`，
+    /// 这里只收已经包好的句柄、库名与体量估算，不认识会话库的具体类型。
+    pub conv_handle: Arc<dyn crate::sync::streams::ConvDbHandle>,
+    pub conv_db_name: &'static str,
+    pub conv_estimate: Arc<dyn Fn() -> Result<(usize, usize, u64), crate::error::AppError> + Send + Sync>,
     /// 记忆库（T4）：与对话同一条流，按 `db` 字段分流。
     pub memory_store: Arc<crate::memory::MemoryStore>,
     /// 「这段对话有任务在跑或在压缩吗」：对话流延迟落地用。由 `lib.rs` 捕获
@@ -187,11 +190,9 @@ impl SyncManager {
         let conv_factory = {
             let mut f = crate::sync::streams::ConvStreamFactory::new(
                 vec![crate::sync::streams::ConvDatabase {
-                    name: crate::agent::conversation::CONV_DB_NAME,
+                    name: wiring.conv_db_name,
                     tables: crate::sync::streams::CONV_TABLES,
-                    handle: Arc::new(crate::sync::streams::ConversationHandle::new(
-                        wiring.conversation_db.clone(),
-                    )),
+                    handle: wiring.conv_handle.clone(),
                 }],
                 wiring.config_dir.clone(),
             );
@@ -222,10 +223,7 @@ impl SyncManager {
             load_failures: wiring.load_failures,
             stream_drivers,
             running_conversations: wiring.running_conversations,
-            conv_estimate: {
-                let db = wiring.conversation_db.clone();
-                Arc::new(move || db.sync_estimate())
-            },
+            conv_estimate: wiring.conv_estimate.clone(),
         });
         Self::with_deps(deps, wiring.data_changes, Some(events))
     }

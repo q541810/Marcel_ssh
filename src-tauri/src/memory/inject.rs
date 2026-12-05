@@ -30,7 +30,6 @@ use std::collections::HashMap;
 use chrono::{DateTime, Utc};
 use serde_json::json;
 
-use crate::agent::templates::TemplateManager;
 use crate::AppState;
 
 use super::model::{Inject, Kind, MemoryItem, Scope};
@@ -228,7 +227,7 @@ pub fn render_section(
     now: DateTime<Utc>,
 ) -> Rendered {
     let (block, item_ids) = render_block(ctx, items, now);
-    let section = TemplateManager.render_fragment(
+    let section = crate::prompts::render_fragment(
         "记忆",
         &json!({
             "memory_block": block,

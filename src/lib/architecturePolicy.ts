@@ -113,6 +113,20 @@ export const ARCHITECTURE: Record<Side, SidePolicy> = {
         requires: ['agent.risk', 'core', 'data', 'llm'],
       },
       {
+        id: 'prompts',
+        about: '提示词模板注册表与渲染：整份 agent 提示词、审批、片段与多机段',
+        roots: [`${B}/prompts.rs`],
+        layer: 0,
+        facade: true,
+      },
+      {
+        id: 'conversation_rows',
+        about: '会话行的共享形状：消息行、token 用量、压缩卡片前缀',
+        roots: [`${B}/conversation_rows.rs`],
+        layer: 0,
+        facade: true,
+      },
+      {
         id: 'image_store',
         about: '对话图片的落盘路径与数据 URL 缓存',
         roots: [`${B}/image_store.rs`],
@@ -273,14 +287,7 @@ export const ARCHITECTURE: Record<Side, SidePolicy> = {
         layer: 'shared',
       },
     ],
-    upward: [
-      { from: 'command_exec', to: 'agent', note: 'sudo.rs 用 agent/interaction 的凭据类型来回填 sudo 密码' },
-      { from: 'memory', to: 'agent', note: 'assistant / inject / reflect 用 agent 的提示词模板；reflect 读会话落盘的压缩卡前缀' },
-      { from: 'memory', to: 'agent.conversation', note: 'reflect.rs 读会话库的用量与已存消息' },
-      { from: 'multi_host', to: 'agent', note: 'multi_host/mod.rs 用 agent 的提示词模板渲染多机约束段' },
-      { from: 'sync', to: 'agent.conversation', note: '同步运行时持有会话库句柄，并读会话库文件名' },
-      { from: 'sync.streams', to: 'agent.conversation', note: '对话流包着会话库句柄' },
-    ],
+    upward: [],
     deepAccess: [
       { module: 'sync', file: `${B}/data/legacy.rs`, note: '同步启动时调 `cleanup_legacy_sync_files` 清理旧版同步文件' },
       { module: 'agent.tools', file: `${B}/command_exec/executor.rs`, note: '工具声明表用 `timeout_preview`' },

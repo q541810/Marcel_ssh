@@ -14,7 +14,6 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tauri::Emitter;
 
-use crate::agent::templates::TemplateManager;
 use crate::config::connections::SavedConnection;
 use crate::error::AppError;
 use crate::llm::provider::{LlmMessage, LlmRole, ToolCall, ToolDefinition};
@@ -805,7 +804,7 @@ pub async fn run(
         .iter()
         .map(|(label, c)| json!({"label": label, "group": c.group.clone().unwrap_or_default()}))
         .collect();
-    let system = TemplateManager.render_fragment(
+    let system = crate::prompts::render_fragment(
         "整理助手",
         &json!({
             "machines": machine_list,

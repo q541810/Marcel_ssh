@@ -32,6 +32,10 @@
 //! `memory::inject` 渲染、冻结，再原样拼入）；其余各自在调用点用 `render_fragment`
 //! 渲染（它们不是同一个 LLM 调用，或不属于 system prompt）。
 //!
+//! **注册表与「片段 / 审批 / 多机段」渲染的实现在根层 `src/prompts.rs`**（记忆、多机
+//! 这些同层领域模块直接用，不必反向依赖 agent）；这里只保留与 agent 类型相关的整份
+//! 系统提示词组装，并把上面几个函数转出。新增模板文件仍要登记在 `prompts.rs`。
+//!
 //! 用户消息前的发送时间标记（`[2026-11-12 周四 14:03 UTC+8]`）不是提示词段：它在发请求时
 //! 由 `LlmMessage::request_text` 加到主 agent 的用户 / 告知消息正文前（`sent_at` 有值才加，
 //! 取落库时刻，逐字节稳定、不破缓存），解释它的那句话在 `沟通.hbs`。**别把「当前时间」写进
@@ -106,7 +110,6 @@
 //! 段落之间的分隔由本文件统一生成（见 `render_agent_prompt` 的 join），
 //! 模板文件首尾的空行没有语义，不必维护。
 
-use handlebars::Handlebars;
 use serde_json::json;
 
 use crate::agent::task::AgentMode;
@@ -127,143 +130,36 @@ pub(crate) struct AgentPromptVars {
 /// `include_str!`; no runtime file I/O.
 pub(crate) struct TemplateManager;
 
-/// 模板注册表的进程级缓存。两个构建函数的全部输入都是 `include_str!` 编译期
-/// 常量、无任何运行时入参；此前 `render_agent_prompt`（每回合）与
-/// `render_fragment` / 审批渲染（每条 Jev 审批）每次调用都重建并重新编译
-/// 整套模板，纯白付。Handlebars 渲染只走 `&self`，缓存后并发共享安全；
-/// 构建器本身保持纯函数，测试照旧直测（见 `every_template_file_is_registered`）。
-static AGENT_TEMPLATES: std::sync::OnceLock<Handlebars<'static>> = std::sync::OnceLock::new();
-static APPROVAL_TEMPLATES: std::sync::OnceLock<Handlebars<'static>> = std::sync::OnceLock::new();
+impl TemplateManager {
+    /// 片段与审批渲染的唯一实现在 `crate::prompts`（根层，记忆 / 多机也直接用）。
+    /// 这里保留同名转出，省得 agent 内部每个调用点都换路径。
+    pub fn render_fragment(&self, name: &str, ctx: &serde_json::Value) -> String {
+        crate::prompts::render_fragment(name, ctx)
+    }
+
+    pub fn render_approval_base(&self) -> String {
+        crate::prompts::render_approval_base()
+    }
+
+    pub fn render_approval_plan(&self) -> String {
+        crate::prompts::render_approval_plan()
+    }
+
+    pub fn render_approval_jev(&self) -> String {
+        crate::prompts::render_approval_jev()
+    }
+
+    pub fn render_multi_host(
+        &self,
+        current_host: &str,
+        machines: &[serde_json::Value],
+        can_transfer: bool,
+    ) -> String {
+        crate::prompts::render_multi_host(current_host, machines, can_transfer)
+    }
+}
 
 impl TemplateManager {
-    /// 全项目唯一的 Handlebars 实例创建点（agent / 审批两个 registry 都从这里来）。
-    ///
-    /// 提示词不是 HTML，所以关掉默认的 HTML 转义：否则 `{{user_prompt}}`、
-    fn agent_registry() -> &'static Handlebars<'static> {
-        AGENT_TEMPLATES.get_or_init(Self::build_agent_registry)
-    }
-
-    fn approval_registry() -> &'static Handlebars<'static> {
-        APPROVAL_TEMPLATES.get_or_init(Self::build_approval_registry)
-    }
-
-    /// `{{this.label}}` 里的 `< > & " ' ` =` 会变成 `&lt;` 等实体，模型看到的是
-    /// 被污染的文本。新建 registry 一律走这里，别再直接 `Handlebars::new()`。
-    fn new_registry() -> Handlebars<'static> {
-        let mut reg = Handlebars::new();
-        reg.set_strict_mode(false);
-        reg.register_escape_fn(handlebars::no_escape);
-        reg
-    }
-
-    fn build_agent_registry() -> Handlebars<'static> {
-        let mut reg = Self::new_registry();
-        let _ =
-            reg.register_template_string("角色", include_str!("../../templates/agent/角色.hbs"));
-        let _ =
-            reg.register_template_string("沟通", include_str!("../../templates/agent/沟通.hbs"));
-        let _ =
-            reg.register_template_string("会话", include_str!("../../templates/agent/会话.hbs"));
-        let _ = reg.register_template_string(
-            "联网搜索",
-            include_str!("../../templates/agent/联网搜索.hbs"),
-        );
-        let _ = reg.register_template_string(
-            "网页访问",
-            include_str!("../../templates/agent/网页访问.hbs"),
-        );
-        let _ =
-            reg.register_template_string("技能", include_str!("../../templates/agent/技能.hbs"));
-        let _ = reg.register_template_string(
-            "规划模式",
-            include_str!("../../templates/agent/规划模式.hbs"),
-        );
-        let _ = reg
-            .register_template_string("子agent", include_str!("../../templates/agent/子agent.hbs"));
-        let _ = reg.register_template_string(
-            "用户指令",
-            include_str!("../../templates/agent/用户指令.hbs"),
-        );
-        let _ = reg.register_template_string(
-            "插件指令",
-            include_str!("../../templates/agent/插件指令.hbs"),
-        );
-        let _ =
-            reg.register_template_string("多机", include_str!("../../templates/agent/多机.hbs"));
-        // 系统指令类片段：不经 render_agent_prompt 组装，由各自的调用点用
-        // `render_fragment` 渲染（子 agent 约束、压缩指令与前言、技能平台说明、
-        // 可视化手机端规则）。
-        let _ = reg.register_template_string(
-            "子agent_只读",
-            include_str!("../../templates/agent/子agent_只读.hbs"),
-        );
-        let _ = reg.register_template_string(
-            "子agent_执行",
-            include_str!("../../templates/agent/子agent_执行.hbs"),
-        );
-        // 子 agent 向主 agent 提问的行为规则（什么时候问、先自己查什么）：partial，
-        // 由 `子agent_只读` / `子agent_执行` 引用（本机子 agent 也走这两份）——规则只在这个
-        // 文件里写一遍，`ask_parent` 的工具描述只说它做什么。
-        let _ = reg.register_template_string(
-            "子agent_提问",
-            include_str!("../../templates/agent/子agent_提问.hbs"),
-        );
-        // 本机子 agent 的环境交代（目标机器 / shell 事实 / 残余进程收尾），与子
-        // agent 约束段同路：`AgentSpec.prompt_extra` 注入，不走工具提示词段。
-        let _ = reg.register_template_string(
-            "本机子agent",
-            include_str!("../../templates/agent/本机子agent.hbs"),
-        );
-        let _ = reg.register_template_string(
-            "压缩指令",
-            include_str!("../../templates/context/压缩指令.hbs"),
-        );
-        let _ = reg.register_template_string(
-            "压缩前言",
-            include_str!("../../templates/context/压缩前言.hbs"),
-        );
-        let _ = reg.register_template_string(
-            "平台说明",
-            include_str!("../../templates/skill/平台说明.hbs"),
-        );
-        let _ = reg.register_template_string(
-            "可视化_移动端",
-            include_str!("../../templates/skill/可视化_移动端.hbs"),
-        );
-        // 长期记忆：「记忆」是 system prompt 段（由 `memory::inject` 渲染并冻结成
-        // 会话快照，经 `AgentPromptVars.memory_section` 原样拼进来）；「复盘」「整理
-        // 助手」是各自专用 LLM 调用的系统指令；「记忆准则」是三者共用的 partial
-        // （记什么、不记什么、机密只记位置）—— 这条规则只在那一个文件里写。
-        let _ = reg.register_template_string(
-            "记忆准则",
-            include_str!("../../templates/memory/记忆准则.hbs"),
-        );
-        let _ =
-            reg.register_template_string("记忆", include_str!("../../templates/agent/记忆.hbs"));
-        let _ =
-            reg.register_template_string("复盘", include_str!("../../templates/memory/复盘.hbs"));
-        let _ = reg.register_template_string(
-            "整理助手",
-            include_str!("../../templates/memory/整理助手.hbs"),
-        );
-        reg
-    }
-
-    fn build_approval_registry() -> Handlebars<'static> {
-        let mut reg = Self::new_registry();
-        let _ =
-            reg.register_template_string("审批", include_str!("../../templates/approval/审批.hbs"));
-        let _ = reg.register_template_string(
-            "审批规划",
-            include_str!("../../templates/approval/审批规划.hbs"),
-        );
-        let _ = reg.register_template_string(
-            "审批Jev",
-            include_str!("../../templates/approval/审批Jev.hbs"),
-        );
-        reg
-    }
-
     /// Render the full agent system prompt by composing applicable template
     /// fragments in order. Conditions (`has_skills`, …) are evaluated by the
     /// caller — only applicable fragments are included.
@@ -288,7 +184,7 @@ impl TemplateManager {
         audience: ToolAudience,
         extra_sections: &[String],
     ) -> Result<String, AppError> {
-        let reg = Self::agent_registry();
+        let reg = crate::prompts::agent_registry();
         let plugin_joined = vars.plugin_sections.join("\n\n");
         let plan_mode = *mode == AgentMode::Plan;
         let ctx = json!({
@@ -371,75 +267,6 @@ impl TemplateManager {
             .join("\n\n"))
     }
 
-    /// 渲染任意已注册的提示词片段。给不经 `render_agent_prompt` 组装的那几段
-    /// 系统指令用（子 agent 约束、压缩指令与前言、技能平台说明），让它们的文本
-    /// 也留在 `templates/` 里，而不是散在 Rust 字符串常量中。
-    ///
-    /// 与 `render_multi_host` 同款兜底：渲染失败只记日志并返回空串——
-    /// 一段提示词坏掉不该让整个任务起不来。
-    pub fn render_fragment(&self, name: &str, ctx: &serde_json::Value) -> String {
-        Self::agent_registry()
-            .render(name, ctx)
-            .unwrap_or_else(|e| {
-                log::warn!("模板 [{}] 渲染失败: {}", name, e);
-                String::new()
-            })
-    }
-
-    /// Render the base approval system prompt.
-    pub fn render_approval_base(&self) -> String {
-        Self::approval_registry()
-            .render("审批", &json!({}))
-            .unwrap_or_default()
-    }
-
-    /// Render the plan-mode addition for the approval prompt.
-    ///
-    /// 两个审批引擎共用这一份：它是纯约束描述、不含任何输出格式，所以既适合
-    /// 追加在 chat 引擎的 system prompt 后，也适合作为 Jev 的 `instructions` 追加段。
-    /// **不要再写第二份**——同一条「Plan 模式不得改系统」的规则只能有一个来源。
-    pub fn render_approval_plan(&self) -> String {
-        Self::build_approval_registry()
-            .render("审批规划", &json!({}))
-            .unwrap_or_default()
-    }
-
-    /// Render the built-in `instructions` for the Jev approval engine.
-    ///
-    /// Jev 不是 chat 模型：它没有 system prompt、不生成文本，判定的可选值由
-    /// Choice 的 `criteria` 定义，这里渲染的是「要判断什么」的问题本身。
-    /// 因此这份模板里**不得出现 JSON 输出格式说明**（那是 chat 引擎的事，
-    /// 对 Jev 只会变成噪音指令）。护栏测试 `approval_jev_template_has_no_json_format`。
-    pub fn render_approval_jev(&self) -> String {
-        Self::build_approval_registry()
-            .render("审批Jev", &json!({}))
-            .unwrap_or_default()
-    }
-
-    /// Render the multi-host control section（动态机器清单 + 操作策略）。
-    /// `machines` = [{label: 展示名(含消歧后缀), status: "在线"|"离线，将自动连接"|"当前会话"}]
-    /// 由调用方（multi_host）收集数据；模板文本外置于 templates/agent/多机.hbs。
-    /// `can_transfer`：是否注入跨机文件中转说明（upload/download 桌面专属）。
-    pub fn render_multi_host(
-        &self,
-        current_host: &str,
-        machines: &[serde_json::Value],
-        can_transfer: bool,
-    ) -> String {
-        let reg = Self::agent_registry();
-        reg.render(
-            "多机",
-            &json!({
-                "current_host": current_host,
-                "machines": machines,
-                "can_transfer": can_transfer,
-            }),
-        )
-        .unwrap_or_else(|e| {
-            log::warn!("模板 [多机] 渲染失败: {}", e);
-            String::new()
-        })
-    }
 }
 
 #[cfg(test)]
@@ -795,17 +622,17 @@ mod tests {
     /// 静默返回空串，等于子 agent 一条约束都没有。这里钉住两条分支的实际内容。
     #[test]
     fn subagent_instruction_fragments_render_both_platform_branches() {
-        let read_only = TemplateManager.render_fragment("子agent_只读", &json!({}));
+        let read_only = crate::prompts::render_fragment("子agent_只读", &json!({}));
         assert!(read_only.contains("只读调研"));
         assert!(read_only.contains("job_output"));
 
         let desktop =
-            TemplateManager.render_fragment("子agent_执行", &json!({ "can_transfer": true }));
+            crate::prompts::render_fragment("子agent_执行", &json!({ "can_transfer": true }));
         assert!(desktop.contains("bash / upload_file / download_file / web_search"));
         assert!(!desktop.contains("不要调用 upload_file"));
 
         let mobile =
-            TemplateManager.render_fragment("子agent_执行", &json!({ "can_transfer": false }));
+            crate::prompts::render_fragment("子agent_执行", &json!({ "can_transfer": false }));
         assert!(mobile.contains("bash / web_search"));
         assert!(mobile.contains("不要调用 upload_file / download_file"));
         assert!(!mobile.contains("upload_file / download_file / web_search"));
@@ -819,9 +646,9 @@ mod tests {
     /// 这里钉住：要给出唯一正确的等法（`wait=true` 一次等够），并明说别轮询、别指望被叫醒。
     #[test]
     fn subagent_fragments_teach_wait_instead_of_polling() {
-        let read_only = TemplateManager.render_fragment("子agent_只读", &json!({}));
+        let read_only = crate::prompts::render_fragment("子agent_只读", &json!({}));
         let execute =
-            TemplateManager.render_fragment("子agent_执行", &json!({ "can_transfer": true }));
+            crate::prompts::render_fragment("子agent_执行", &json!({ "can_transfer": true }));
         for (name, text) in [("只读", read_only), ("执行", execute)] {
             assert!(
                 text.contains("wait=true"),
@@ -852,7 +679,7 @@ mod tests {
     /// （`local_bash` 中断/超时只停止等待，见 `command_exec::local_transport`）。
     #[test]
     fn local_subagent_fragment_states_machine_shell_and_cleanup() {
-        let text = TemplateManager.render_fragment("本机子agent", &json!({}));
+        let text = crate::prompts::render_fragment("本机子agent", &json!({}));
         assert!(
             text.contains("这台电脑") && text.contains("PowerShell"),
             "本机子 agent 段必须交代目标机器与 Windows 的 shell：{text}"
@@ -874,9 +701,9 @@ mod tests {
 
     #[test]
     fn platform_note_renders_both_branches() {
-        let desktop = TemplateManager.render_fragment("平台说明", &json!({ "is_mobile": false }));
+        let desktop = crate::prompts::render_fragment("平台说明", &json!({ "is_mobile": false }));
         assert!(desktop.contains("**桌面版**"));
-        let mobile = TemplateManager.render_fragment("平台说明", &json!({ "is_mobile": true }));
+        let mobile = crate::prompts::render_fragment("平台说明", &json!({ "is_mobile": true }));
         assert!(mobile.contains("**移动版（Android）**"));
         assert!(!mobile.contains("**桌面版**"));
     }
@@ -884,7 +711,7 @@ mod tests {
     #[test]
     fn visualize_mobile_rules_cover_the_touch_contract() {
         // 模板只在手机端追加，没有 is_mobile 分支；桌面构建里直接渲染即可钉住内容。
-        let text = TemplateManager.render_fragment("可视化_移动端", &json!({}));
+        let text = crate::prompts::render_fragment("可视化_移动端", &json!({}));
         for required in [
             "500px",
             "`wide`",
@@ -908,8 +735,8 @@ mod tests {
 
     #[test]
     fn every_template_file_is_registered() {
-        let agent_reg = TemplateManager::build_agent_registry();
-        let approval_reg = TemplateManager::build_approval_registry();
+        let agent_reg = crate::prompts::build_agent_registry();
+        let approval_reg = crate::prompts::build_approval_registry();
         let mut count = 0;
         let mut dirs = vec![std::path::PathBuf::from("templates")];
         while let Some(dir) = dirs.pop() {
@@ -1080,11 +907,11 @@ mod tests {
 
     #[test]
     fn render_approval_prompts() {
-        let base = TemplateManager.render_approval_base();
+        let base = crate::prompts::render_approval_base();
         assert!(base.contains("命令执行审批助手"));
         assert!(base.contains("approve"));
 
-        let plan = TemplateManager.render_approval_plan();
+        let plan = crate::prompts::render_approval_plan();
         assert!(plan.contains("Plan 模式"));
     }
 
@@ -1094,8 +921,8 @@ mod tests {
     /// 会在某个引擎上悄悄消失。
     #[test]
     fn approval_invariants_shared_by_both_engines() {
-        let chat = TemplateManager.render_approval_base();
-        let jev = TemplateManager.render_approval_jev();
+        let chat = crate::prompts::render_approval_base();
+        let jev = crate::prompts::render_approval_jev();
 
         assert!(
             jev.contains("命令"),
@@ -1123,7 +950,7 @@ mod tests {
     /// 于是本该由用户拍板的命令被直接拦下。措辞只堵了一个方向，模型就从另一个方向漏了。
     #[test]
     fn approval_jev_unsure_directive_covers_both_directions() {
-        let jev = TemplateManager.render_approval_jev();
+        let jev = crate::prompts::render_approval_jev();
         let unsure = jev
             .lines()
             .find(|line| line.contains("没有把握"))
@@ -1144,7 +971,7 @@ mod tests {
     /// （这是把两份模板分开的直接原因，用测试钉住，防止以后有人"顺手统一"。）
     #[test]
     fn approval_jev_template_has_no_json_format() {
-        let jev = TemplateManager.render_approval_jev();
+        let jev = crate::prompts::render_approval_jev();
         assert!(
             !jev.contains("{\"decision\""),
             "Jev 判据模板不得包含 JSON 输出格式"
@@ -1159,7 +986,7 @@ mod tests {
     /// 否则它就只能给其中一个引擎用，共用前提被破坏。
     #[test]
     fn approval_plan_fragment_is_engine_agnostic() {
-        let plan = TemplateManager.render_approval_plan();
+        let plan = crate::prompts::render_approval_plan();
         assert!(!plan.contains("JSON"), "Plan 追加段不得包含输出格式说明");
         assert!(plan.contains("Plan 模式"));
     }
@@ -1170,7 +997,7 @@ mod tests {
             { "label": "web:0", "status": "在线" },
             { "label": "db", "status": "离线，将自动连接" },
         ]);
-        let out = TemplateManager.render_multi_host("web", machines.as_array().unwrap(), true);
+        let out = crate::prompts::render_multi_host("web", machines.as_array().unwrap(), true);
         assert!(out.contains("当前机器：web"));
         assert!(out.contains("- web:0（在线）"));
         assert!(out.contains("- db（离线，将自动连接）"));
@@ -1183,7 +1010,7 @@ mod tests {
     #[test]
     fn render_multi_host_without_transfer_omits_upload_download() {
         let machines = serde_json::json!([{ "label": "web", "status": "在线" }]);
-        let out = TemplateManager.render_multi_host("web", machines.as_array().unwrap(), false);
+        let out = crate::prompts::render_multi_host("web", machines.as_array().unwrap(), false);
         assert!(out.contains("当前机器：web"));
         assert!(out.contains("跨机 bash / subagent"));
         // 不注入本机中转说明；给出明确禁用指引（文案中可出现工具名）。
@@ -1195,7 +1022,7 @@ mod tests {
 
     #[test]
     fn render_multi_host_empty_machines_produces_header_only() {
-        let out = TemplateManager.render_multi_host("web", &[], true);
+        let out = crate::prompts::render_multi_host("web", &[], true);
         assert!(out.contains("当前机器：web"));
         assert!(!out.contains("可操作机器"));
     }
@@ -1225,7 +1052,7 @@ mod tests {
     #[test]
     fn multi_host_labels_keep_special_chars_verbatim() {
         let machines = serde_json::json!([{ "label": "web<1>&\"'", "status": "在线" }]);
-        let out = TemplateManager.render_multi_host("cur<h>&'", machines.as_array().unwrap(), true);
+        let out = crate::prompts::render_multi_host("cur<h>&'", machines.as_array().unwrap(), true);
         assert!(out.contains("当前机器：cur<h>&'"));
         assert!(out.contains("- web<1>&\"'（在线）"));
         assert!(!out.contains("&lt;") && !out.contains("&amp;") && !out.contains("&quot;"));
@@ -1235,13 +1062,13 @@ mod tests {
     /// 构建的渲染产物逐字节一致。
     #[test]
     fn registry_cache_is_single_instance_and_renders_identically() {
-        let a = TemplateManager::agent_registry() as *const _;
-        let b = TemplateManager::agent_registry() as *const _;
+        let a = crate::prompts::agent_registry() as *const _;
+        let b = crate::prompts::agent_registry() as *const _;
         assert_eq!(a, b, "注册表必须是进程级单例");
-        let fresh = TemplateManager::build_agent_registry();
+        let fresh = crate::prompts::build_agent_registry();
         let ctx = json!({ "session_id": "s", "user_prompt": "p", "plugin_sections": "" });
         for name in ["角色", "沟通", "多机"] {
-            let from_cache = TemplateManager::agent_registry()
+            let from_cache = crate::prompts::agent_registry()
                 .render(name, &ctx)
                 .unwrap();
             let from_fresh = fresh.render(name, &ctx).unwrap();
@@ -1253,8 +1080,8 @@ mod tests {
     fn every_registry_disables_html_escaping() {
         let ctx = json!({ "x": SPECIAL });
         for reg in [
-            TemplateManager::build_agent_registry(),
-            TemplateManager::build_approval_registry(),
+            crate::prompts::build_agent_registry(),
+            crate::prompts::build_approval_registry(),
         ] {
             assert_eq!(
                 reg.render_template("{{x}}|{{{x}}}", &ctx).unwrap(),
@@ -1267,9 +1094,9 @@ mod tests {
     /// 规则（先自己查、问主 agent）只来自 `子agent_提问` 这一个 partial。
     #[test]
     fn subagent_fragments_use_ask_parent_not_ask_user() {
-        let read_only = TemplateManager.render_fragment("子agent_只读", &json!({}));
+        let read_only = crate::prompts::render_fragment("子agent_只读", &json!({}));
         let execute =
-            TemplateManager.render_fragment("子agent_执行", &json!({ "can_transfer": true }));
+            crate::prompts::render_fragment("子agent_执行", &json!({ "can_transfer": true }));
         for (name, text) in [("只读", read_only), ("执行", execute)] {
             assert!(text.contains("ask_parent"), "{name}: 要点名 ask_parent");
             assert!(!text.contains("ask_user"), "{name}: 子 agent 没有 ask_user");
@@ -1279,14 +1106,14 @@ mod tests {
             );
             assert!(!text.contains("{{"), "{name}: partial 没渲染出来：{text}");
         }
-        let rule = TemplateManager.render_fragment("子agent_提问", &json!({}));
+        let rule = crate::prompts::render_fragment("子agent_提问", &json!({}));
         assert!(rule.contains("先自己查"));
     }
 
     /// 主 agent 的沟通段要教它怎么接子 agent 的提问（含 source_subagent 转问用户）。
     #[test]
     fn main_prompt_teaches_relaying_subagent_questions() {
-        let text = TemplateManager.render_fragment("沟通", &json!({}));
+        let text = crate::prompts::render_fragment("沟通", &json!({}));
         assert!(text.contains("source_subagent"));
         assert!(text.contains("continue_id"));
     }
@@ -1295,7 +1122,7 @@ mod tests {
     /// （结论分段 + anchor 也属于后者）；文件交付只剩链接约定，不再有 `present_file`。
     #[test]
     fn communication_teaches_ask_user_suggest_next_and_links_only() {
-        let text = TemplateManager.render_fragment("沟通", &json!({}));
+        let text = crate::prompts::render_fragment("沟通", &json!({}));
         assert!(text.contains("suggest_next"));
         // 劝用而不是劝退：明确的下一步就该放卡片，结论末尾的问句改成卡片；
         // Plan 规划完靠选项的 mode 让用户一键切到执行模式
@@ -1319,7 +1146,7 @@ mod tests {
             "复制类条目不该再把路径列进去"
         );
         for name in ["沟通", "多机", "本机子agent"] {
-            let t = TemplateManager.render_fragment(name, &json!({}));
+            let t = crate::prompts::render_fragment(name, &json!({}));
             assert!(!t.contains("present_file"), "{name}: present_file 已移除");
         }
     }

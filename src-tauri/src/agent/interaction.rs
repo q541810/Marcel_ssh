@@ -11,6 +11,7 @@
 //!    - 队头项完成后，自动顺延激活队列中的下一项并通知前端。
 
 use std::collections::{HashMap, VecDeque};
+use crate::command_exec::CredentialDetail;
 use std::sync::Arc;
 
 use parking_lot::RwLock;
@@ -34,16 +35,6 @@ pub enum InteractionKind {
     Approval,
     Question,
     Credential,
-}
-
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct CredentialDetail {
-    pub username: String,
-    pub command: String,
-    pub rejected: bool,
-    /// 这条会话是不是已保存连接——决定前端该说「会加密保存在本设备」还是「仅本次连接」。
-    pub persist: bool,
 }
 
 /// 审批请求详情

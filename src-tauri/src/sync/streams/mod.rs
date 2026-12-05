@@ -41,7 +41,7 @@ pub mod sec;
 pub use super::store::{StreamName, TierSwitches};
 pub use config::ConfigStreamDriver;
 pub use conv::{
-    ConvDatabase, ConvDbHandle, ConvStreamDriver, ConvStreamFactory, ConversationHandle,
+    ConvDatabase, ConvDbHandle, ConvStreamDriver, ConvStreamFactory,
     CONV_TABLES,
 };
 

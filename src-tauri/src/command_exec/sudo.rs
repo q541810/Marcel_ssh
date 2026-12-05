@@ -10,10 +10,10 @@ use zeroize::Zeroizing;
 
 use super::{
     executor::{self, ExecOutcome, OutputSink},
+    CredentialDetail,
     ticket::{CancelReason, CommandSource, CommandTicket},
 };
 use crate::{
-    agent::interaction::CredentialDetail,
     config::keychain::{self, SecretSlot},
     error::AppError,
     ssh::connection::{SshConnection, SshManager},
