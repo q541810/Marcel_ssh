@@ -147,6 +147,7 @@ impl ConversationDb {
             &format!(
                 "SELECT {CONVERSATION_COLUMNS} FROM conversations
                  WHERE connection_id = ?1 AND archived_at IS NULL
+                   AND parent_conversation_id IS NULL
                  ORDER BY pinned DESC, updated_at DESC"
             ),
             [connection_id],
@@ -989,6 +990,20 @@ mod tests {
             .unwrap()
             .archived_at
             .is_none());
+    }
+
+    #[test]
+    fn active_list_excludes_sub_conversations_in_sql() {
+        let db = create_test_db();
+        let parent = db.create_conversation("conn_1", "parent").unwrap();
+        let sub = db
+            .create_sub_conversation("conn_1", "sub", &parent.id)
+            .unwrap();
+        let listed = db.list_active_conversations("conn_1").unwrap();
+        assert_eq!(listed.iter().map(|c| c.id.as_str()).collect::<Vec<_>>(), [parent.id]);
+        assert!(db.get_conversation(&sub.id).unwrap().is_some());
+        // 内部全量列表仍含子对话，删除、同步、归档级联的口径不变。
+        assert_eq!(db.list_conversations("conn_1").unwrap().len(), 2);
     }
 
     /// 子agent对话随父会话一起归档/恢复（与删除同一条 BFS）。
