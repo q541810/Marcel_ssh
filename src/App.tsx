@@ -56,7 +56,7 @@ import {
   type ResolvedWorkspaceLayout,
 } from '@/lib/workspaceLayout';
 import SplitHandle from '@/components/layout/SplitHandle';
-import { registerBuiltinViews } from '@/plugins/builtinViews';
+import { registerBuiltinViews } from '@/components/layout/builtinViews';
 import PluginWebviewSlot from '@/plugins/PluginWebviewSlot';
 import { initPluginIpc } from '@/plugins/pluginIpc';
 import { ensurePluginRegistryListener } from '@/stores/pluginStore';

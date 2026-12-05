@@ -9,7 +9,7 @@ import HeaderPairEditor from '@/components/settings/HeaderPairEditor';
 import { type HeaderPair, headersToPairs, pairsToHeaders } from '@/lib/channelHeaders';
 import { getErrorMessage } from '@/lib/errors';
 import Toggle from '@/components/ui/Toggle';
-import { useSettingsActions } from '@/components/settings/SettingsActionsContext';
+import { useSettingsActions } from '@/hooks/SettingsActionsContext';
 import { contextWindowHint } from '@/lib/contextWindowHints';
 import { validateRetryHttpStatuses, validateExtraBodyJson, extraBodyToText, textToExtraBody, contextWindowToText, textToContextWindow, textToEfforts } from '@/lib/llmParams';
 import {

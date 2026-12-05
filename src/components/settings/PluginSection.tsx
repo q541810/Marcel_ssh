@@ -17,7 +17,7 @@ import Toggle from '@/components/ui/Toggle';
 import Button from '@/components/ui/Button';
 import Modal from '@/components/ui/Modal';
 import InstallOverlay, { type InstallOverlayStatus, type InstallOverlayProgress } from '@/components/market/InstallOverlay';
-import { useSettingsActions } from './SettingsActionsContext';
+import { useSettingsActions } from '@/hooks/SettingsActionsContext';
 import { Card, SettingItem } from './helpers';
 import PluginConfigModal from './PluginConfigModal';
 import { usePluginUpdates } from '@/hooks/usePluginUpdates';

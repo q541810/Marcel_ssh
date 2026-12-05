@@ -2,8 +2,8 @@ import { useState, useEffect, useCallback, useMemo, useRef, Fragment } from 'rea
 import { useConnectionStore } from '@/stores/connectionStore';
 import { useSessionStore } from '@/stores/sessionStore';
 import { useSessionLifecycle } from '@/hooks/useSessionLifecycle';
-import { useConnectWithPassword } from '@/hooks/useConnectWithPassword';
-import { useHostKeyMismatch } from '@/hooks/useHostKeyMismatch';
+import { useConnectWithPassword } from '@/components/connection/useConnectWithPassword';
+import { useHostKeyMismatch } from '@/components/connection/useHostKeyMismatch';
 import { usePrivacyMode } from '@/hooks/usePrivacyMode';
 import { useCardReveal } from '@/hooks/useCardReveal';
 import { formatConnLabel } from '@/lib/privacy';

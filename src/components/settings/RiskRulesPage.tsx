@@ -3,7 +3,7 @@ import { ChevronLeft } from 'lucide-react';
 import { modifiedRuleCount } from '@/lib/riskRules';
 import { useRiskRuleFocusStore } from '@/stores/riskRuleFocusStore';
 import { RiskRulesEditor } from './RiskRulesEditor';
-import { useSettingsActions } from './SettingsActionsContext';
+import { useSettingsActions } from '@/hooks/SettingsActionsContext';
 
 /**
  * 「内置风险规则」二级页（桌面与手机共用）。

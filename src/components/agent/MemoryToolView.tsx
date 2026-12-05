@@ -7,7 +7,7 @@ import { useMemoryStore } from '@/stores/memoryStore';
 import MemoryEditDialog from '@/components/memory/MemoryEditDialog';
 import ToolCallCard from './ToolCallCard';
 import { ToolCardFrame, ToolChip } from './toolCardChrome';
-import { useMessageViewState } from './messageViewState';
+import { useMessageViewState } from '@/hooks/messageViewState';
 import type { ToolViewProps } from './toolViews';
 
 /** 后端 `memory` 工具结果里的 `metadata.memory`（`agent/tools/memory.rs::op_metadata`）。 */

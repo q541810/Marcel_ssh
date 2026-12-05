@@ -1,6 +1,6 @@
 import Select from '@/components/ui/Select';
 import { Card, SettingItem } from './helpers';
-import { useSettingsActions } from './SettingsActionsContext';
+import { useSettingsActions } from '@/hooks/SettingsActionsContext';
 
 const COMPRESSION_LEVELS = [
   { value: 0, label: '0 - 最快，文件最大' },

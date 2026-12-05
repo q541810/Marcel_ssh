@@ -3,7 +3,7 @@ import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { ValidatedInput } from './ValidatedInput';
-import { SettingsActionsProvider } from './SettingsActionsContext';
+import { SettingsActionsProvider } from '@/hooks/SettingsActionsContext';
 import type { AppSettings } from '@/lib/types';
 
 let root: Root;

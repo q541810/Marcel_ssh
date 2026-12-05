@@ -7,7 +7,7 @@ import { useSettingsStore } from '@/stores/settingsStore';
 import {
   SettingsActionsProvider,
   useValidators,
-} from '@/components/settings/SettingsActionsContext';
+} from '@/hooks/SettingsActionsContext';
 import { MobileModelSection } from './settings/MobileModelSection';
 import MobileFullscreenPage from './ui/MobileFullscreenPage';
 

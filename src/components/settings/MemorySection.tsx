@@ -23,7 +23,7 @@ import { DEFAULT_MEMORY_SETTINGS } from '@/stores/settingsStore';
 import { useConnectionStore } from '@/stores/connectionStore';
 import { Card, SettingItem, useSearchRegistry } from './helpers';
 import { MemoryAccessControl } from './MemoryAccessControl';
-import { useSettingsActions } from './SettingsActionsContext';
+import { useSettingsActions } from '@/hooks/SettingsActionsContext';
 
 const SECTION = 'settings-memory';
 const MANAGE_SECTION = 'settings-memory-manage';

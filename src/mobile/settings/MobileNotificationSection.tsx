@@ -1,6 +1,6 @@
 import { AlertCircle } from 'lucide-react';
 import Toggle from '@/components/ui/Toggle';
-import { useSettingsActions } from '@/components/settings/SettingsActionsContext';
+import { useSettingsActions } from '@/hooks/SettingsActionsContext';
 import {
   getLiveActivitySupport,
   isAndroidBridgeAvailable,

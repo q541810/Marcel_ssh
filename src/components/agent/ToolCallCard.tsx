@@ -18,7 +18,7 @@ import {
 // 卡片骨架（容器 + 标题行）与图标/小标记是共用的：「系统告知」卡用的是同一副
 // 壳（见 `jobNoticeCard`），样式只留这一份。
 import { ToolCardFrame, ToolChip } from './toolCardChrome';
-import { useMessageViewState } from './messageViewState';
+import { useMessageViewState } from '@/hooks/messageViewState';
 
 interface Props {
   message: AgentMessage;

@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import { useSettingsActions } from '@/components/settings/SettingsActionsContext';
+import { useSettingsActions } from '@/hooks/SettingsActionsContext';
 import { MobileSettingRow } from './MobileSettingRow';
 
 /** 保留天数的上限：十年。与桌面设置项同一上限（后端还会再夹一次）。 */

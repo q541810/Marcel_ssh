@@ -1,5 +1,5 @@
 import { Card, SettingItem } from './helpers';
-import { useSettingsActions } from './SettingsActionsContext';
+import { useSettingsActions } from '@/hooks/SettingsActionsContext';
 
 export function AgentSystemPromptSection() {
   const { settings, update } = useSettingsActions();

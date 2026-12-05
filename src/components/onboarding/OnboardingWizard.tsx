@@ -5,7 +5,7 @@ import { useSettingsStore } from '@/stores/settingsStore';
 import { APP_NAME, APP_LOGO } from '@/lib/constants';
 import { ModelServiceSection } from '@/components/settings/ModelServiceSection';
 import { AgentPolicySection } from '@/components/settings/AgentPolicySection';
-import { SettingsActionsProvider, useValidators } from '@/components/settings/SettingsActionsContext';
+import { SettingsActionsProvider, useValidators } from '@/hooks/SettingsActionsContext';
 import { SearchRegistryProvider } from '@/components/settings/helpers';
 
 /** 被 OnboardingWizard 复用自有完整功能的设置页组件，修改 Section 时注意两侧同步 */

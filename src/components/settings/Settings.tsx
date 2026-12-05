@@ -9,8 +9,8 @@ import type { AppSettings } from '@/lib/types';
 import { resolveSettingsLayout } from '@/lib/settingsLayout';
 import { deepEqual, threeWayMerge } from '@/lib/settingsMerge';
 import { SearchRegistryProvider, SettingsLayoutProvider } from './helpers';
-import { SettingsActionsProvider } from './SettingsActionsContext';
-import { useValidators } from './SettingsActionsContext';
+import { SettingsActionsProvider } from '@/hooks/SettingsActionsContext';
+import { useValidators } from '@/hooks/SettingsActionsContext';
 import { SettingsContent } from './SettingsContent';
 import { SettingsSidebar } from './SettingsSidebar';
 

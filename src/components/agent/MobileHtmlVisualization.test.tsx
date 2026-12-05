@@ -18,7 +18,7 @@ import {
   MessageViewCacheContext,
   MessageViewIdContext,
   type MessageViewCache,
-} from "./messageViewState";
+} from "@/hooks/messageViewState";
 
 const NO_SCROLL_RULE = "html, body { overflow: hidden; }";
 

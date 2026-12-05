@@ -17,7 +17,7 @@ import {
   pathDepth,
   seedCacheFromListing,
   type TreeCache,
-} from './fileTreeModel';
+} from '@/lib/fileTreeModel';
 
 describe('fileTreeModel', () => {
   it('normalizes remote paths', () => {

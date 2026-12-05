@@ -24,7 +24,7 @@ import {
   FILE_TREE_MAX_WIDTH,
   FILE_TREE_MIN_WIDTH,
   FILE_TREE_SHOW_THRESHOLD,
-} from './fileTreeModel';
+} from '@/lib/fileTreeModel';
 import { useSftpUpload } from '@/hooks/useSftpUpload';
 import { useSftpDownload } from '@/hooks/useSftpDownload';
 import { useTransferStore, type TransferItem } from '@/stores/transferStore';

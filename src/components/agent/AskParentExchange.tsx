@@ -1,7 +1,7 @@
 import { memo } from 'react';
 import { toolDisplayName } from '@/lib/toolCatalog';
 import { ToolCardFrame } from './toolCardChrome';
-import { useMessageViewState } from './messageViewState';
+import { useMessageViewState } from '@/hooks/messageViewState';
 import type { ToolViewProps } from './toolViews';
 
 function str(v: unknown): string {

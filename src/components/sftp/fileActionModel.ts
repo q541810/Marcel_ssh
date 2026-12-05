@@ -6,7 +6,7 @@
  * 只放纯函数，方便单测。
  */
 
-import { joinRemotePath, normalizeRemotePath } from './fileTreeModel';
+import { joinRemotePath, normalizeRemotePath } from '@/lib/fileTreeModel';
 import type { SftpFileEntry } from '@/lib/types';
 
 export interface FileTarget {

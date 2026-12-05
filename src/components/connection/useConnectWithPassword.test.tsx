@@ -2,7 +2,7 @@
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
-import { useConnectWithPassword } from "./useConnectWithPassword";
+import { useConnectWithPassword } from "@/components/connection/useConnectWithPassword";
 
 (globalThis as Record<string, unknown>).IS_REACT_ACT_ENVIRONMENT = true;
 vi.mock("@/components/ui/Modal", () => ({

@@ -2,7 +2,7 @@
 import { describe, expect, it, vi, beforeEach, afterEach } from 'vitest';
 import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
-import { SettingsActionsProvider } from '@/components/settings/SettingsActionsContext';
+import { SettingsActionsProvider } from '@/hooks/SettingsActionsContext';
 import type { AppSettings } from '@/lib/types';
 import { MobileArchiveSection } from './MobileArchiveSection';
 

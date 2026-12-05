@@ -39,7 +39,7 @@ import { useFoldScrollAnchor } from '@/hooks/useFoldScrollAnchor';
 import { useMessageJump } from './useMessageJump';
 import {
   MessageViewCacheContext, MessageViewIdContext, type MessageViewCache, useMessageViewState,
-} from './messageViewState';
+} from '@/hooks/messageViewState';
 
 export interface AgentMessageListHandle {
   scrollToBottom: (behavior?: ScrollBehavior) => void;

@@ -55,11 +55,11 @@ vi.mock('@/hooks/useSessionLifecycle', () => ({
   useSessionLifecycle: () => ({ onDisconnected: vi.fn() }),
 }));
 
-vi.mock('@/hooks/useHostKeyMismatch', () => ({
+vi.mock('@/components/connection/useHostKeyMismatch', () => ({
   useHostKeyMismatch: () => ({ prompt: vi.fn(), Modal: null }),
 }));
 
-vi.mock('@/hooks/useConnectWithPassword', () => ({
+vi.mock('@/components/connection/useConnectWithPassword', () => ({
   useConnectWithPassword: () => ({ prompt: mocks.prompt, dismiss: vi.fn(), Prompt: null }),
 }));
 

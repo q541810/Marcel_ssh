@@ -7,7 +7,7 @@ import {
   useState,
 } from "react";
 import type { AgentMessage } from "@/lib/types";
-import { useMessageViewState } from "@/components/agent/messageViewState";
+import { useMessageViewState } from "@/hooks/messageViewState";
 import {
   buildSettledVisualizationDoc,
   buildStreamingVisualizationDoc,

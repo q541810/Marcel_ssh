@@ -5,7 +5,7 @@ import UserMessageAttachments from './UserMessageAttachments';
 import SkillChips from './SkillChips';
 import { validateUserInput } from '@/lib/userInput';
 import MarkdownBody from './MarkdownBody';
-import { useMessageViewState } from './messageViewState';
+import { useMessageViewState } from '@/hooks/messageViewState';
 import { useSettingsStore } from '@/stores/settingsStore';
 import {
   useIsomorphicLayoutEffect,

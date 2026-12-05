@@ -1,7 +1,7 @@
 import { useState } from 'react';
 import { AlertCircle, Battery, Loader2 } from 'lucide-react';
 import Toggle from '@/components/ui/Toggle';
-import { useSettingsActions } from '@/components/settings/SettingsActionsContext';
+import { useSettingsActions } from '@/hooks/SettingsActionsContext';
 import { getErrorMessage } from '@/lib/errors';
 import {
   isAndroidBridgeAvailable,

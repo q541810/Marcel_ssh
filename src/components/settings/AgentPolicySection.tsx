@@ -20,7 +20,7 @@ import { ToolApprovalEditor } from './ToolApprovalEditor';
 import Toggle from '@/components/ui/Toggle';
 import Select from '@/components/ui/Select';
 import { Card, SettingItem, useSearchRegistry } from './helpers';
-import { useSettingsActions } from './SettingsActionsContext';
+import { useSettingsActions } from '@/hooks/SettingsActionsContext';
 import { ValidatedInput } from './ValidatedInput';
 import { emptyRegistry, modelOptionsByChannel } from '@/lib/llmRegistry';
 

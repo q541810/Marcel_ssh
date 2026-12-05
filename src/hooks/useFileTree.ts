@@ -12,7 +12,7 @@ import {
   seedCacheFromListing,
   type TreeCache,
   type TreeCacheEntry,
-} from '@/components/sftp/fileTreeModel';
+} from '@/lib/fileTreeModel';
 
 interface UseFileTreeOptions {
   sessionId: string;

@@ -28,7 +28,7 @@ const probe = vi.hoisted(() => ({
 // 设置页的两块子界面各换成最小替身：一个把草稿的 settings / update 暴露出来，
 // 一个暴露「保存」按钮与 dirty 标记。要测的是 Settings.tsx 本身的草稿 ↔ store 对齐逻辑。
 vi.mock('./SettingsContent', async () => {
-  const { useSettingsActions } = await import('./SettingsActionsContext');
+  const { useSettingsActions } = await import('@/hooks/SettingsActionsContext');
   return {
     SettingsContent: () => {
       probe.actions = useSettingsActions();

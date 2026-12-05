@@ -32,7 +32,7 @@ vi.mock('@/stores/settingsStore', () => ({
 }));
 
 import { MobileAgentToolsSection } from './MobileAgentToolsSection';
-import { SettingsActionsProvider } from '@/components/settings/SettingsActionsContext';
+import { SettingsActionsProvider } from '@/hooks/SettingsActionsContext';
 
 const CURRENT: SavedConnection = {
   id: 'c1',

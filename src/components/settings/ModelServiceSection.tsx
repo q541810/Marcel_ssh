@@ -7,7 +7,7 @@ import Button from '@/components/ui/Button';
 import Toggle from '@/components/ui/Toggle';
 import { Card, SettingItem } from './helpers';
 import { ValidatedInput } from './ValidatedInput';
-import { useSettingsActions } from './SettingsActionsContext';
+import { useSettingsActions } from '@/hooks/SettingsActionsContext';
 import { contextWindowHint } from '@/lib/contextWindowHints';
 import ChannelEditModal from './ChannelEditModal';
 import { validateRetryHttpStatuses } from '@/lib/llmParams';

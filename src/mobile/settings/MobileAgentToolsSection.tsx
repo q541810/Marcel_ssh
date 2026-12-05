@@ -10,7 +10,7 @@ import type {
   WebSearchV2,
 } from '@/lib/types';
 import Toggle from '@/components/ui/Toggle';
-import { useSettingsActions } from '@/components/settings/SettingsActionsContext';
+import { useSettingsActions } from '@/hooks/SettingsActionsContext';
 import { DEFAULT_EXPERIMENTAL_SETTINGS } from '@/stores/settingsStore';
 import { useConnectionStore } from '@/stores/connectionStore';
 import { usePrivacyMode } from '@/hooks/usePrivacyMode';

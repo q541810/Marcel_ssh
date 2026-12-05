@@ -1,6 +1,6 @@
 import { useState, useEffect } from 'react';
 import type { AppSettings } from '@/lib/types';
-import { useSettingsActions } from './SettingsActionsContext';
+import { useSettingsActions } from '@/hooks/SettingsActionsContext';
 
 // ─── 类型 ───
 

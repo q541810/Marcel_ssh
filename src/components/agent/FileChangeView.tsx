@@ -1,5 +1,5 @@
 import { memo, useRef, useEffect, useMemo, useCallback } from 'react';
-import { useMessageViewState } from './messageViewState';
+import { useMessageViewState } from '@/hooks/messageViewState';
 import { diffLines } from 'diff';
 
 interface Props {

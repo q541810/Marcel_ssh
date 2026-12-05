@@ -2,7 +2,7 @@ import { useEffect, useState } from 'react';
 import Button from '@/components/ui/Button';
 import { Card, SettingItem } from './helpers';
 import ChatHistoryModal from './ChatHistoryModal';
-import { useSettingsActions } from './SettingsActionsContext';
+import { useSettingsActions } from '@/hooks/SettingsActionsContext';
 
 /** 保留天数的上限：十年。再大没有意义，也给输入框一个防呆边界。 */
 const MAX_RETENTION_DAYS = 3650;

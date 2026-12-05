@@ -16,7 +16,7 @@ import { ProtectedPathsEditor } from '@/components/settings/ProtectedPathsEditor
 import { flashCustomRule, scrollToCustomRules } from '@/lib/riskRuleNav';
 import { ToolApprovalEditor } from '@/components/settings/ToolApprovalEditor';
 import Toggle from '@/components/ui/Toggle';
-import { useSettingsActions } from '@/components/settings/SettingsActionsContext';
+import { useSettingsActions } from '@/hooks/SettingsActionsContext';
 import { ModelApprovalPanel } from '@/components/settings/ModelApprovalPanel';
 import Reveal from '@/components/ui/Reveal';
 import { emptyRegistry, modelFullLabel, modelLabel } from '@/lib/llmRegistry';

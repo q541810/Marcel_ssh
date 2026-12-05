@@ -4,7 +4,7 @@ import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import {
   MessageViewCacheContext, MessageViewIdContext, useMessageViewState, type MessageViewCache,
-} from './messageViewState';
+} from '@/hooks/messageViewState';
 
 function Row() {
   const [open, setOpen] = useMessageViewState('expanded', false);

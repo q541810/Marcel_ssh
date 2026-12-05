@@ -12,7 +12,7 @@ import { getErrorMessage } from '@/lib/errors';
 import {
   SettingsActionsProvider,
   useValidators,
-} from '@/components/settings/SettingsActionsContext';
+} from '@/hooks/SettingsActionsContext';
 import {
   MOBILE_SETTINGS_CATEGORIES,
   type MobileSettingsCategoryId,

@@ -6,7 +6,7 @@ import type { SubagentThread, ThreadItem } from '@/lib/subagentThread';
 import { openSubConversation } from '@/lib/subagentNav';
 import { useConversationStore } from '@/stores/conversationStore';
 import { ToolCardFrame, ToolChip } from './toolCardChrome';
-import { useMessageViewState } from './messageViewState';
+import { useMessageViewState } from '@/hooks/messageViewState';
 
 /** 子对话里已经执行的步骤数（工具调用条数，不含 ask_parent）。对话没加载时是 0。 */
 function useSubStepCount(subConversationId: string): number {

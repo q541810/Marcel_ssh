@@ -1,11 +1,11 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
-import type { TreeCache, FlatRow, TreeNavKey } from './fileTreeModel';
+import type { TreeCache, FlatRow, TreeNavKey } from '@/lib/fileTreeModel';
 import {
   buildVisibleRows,
   canExpandPath,
   navigateTreeKey,
   normalizeRemotePath,
-} from './fileTreeModel';
+} from '@/lib/fileTreeModel';
 import { TREE_PATH_ATTR } from './fileTreeDrop';
 
 interface FileTreeSidebarProps {

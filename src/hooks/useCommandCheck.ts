@@ -3,7 +3,7 @@ import * as tauri from '@/lib/tauri';
 import { getErrorMessage } from '@/lib/errors';
 import { CHECK_MODES, type CheckMode } from '@/lib/riskRules';
 import type { CommandCheckResult } from '@/lib/types';
-import { useSettingsActions } from '@/components/settings/SettingsActionsContext';
+import { useSettingsActions } from '@/hooks/SettingsActionsContext';
 import { useRiskRuleFocusStore } from '@/stores/riskRuleFocusStore';
 
 export interface CommandCheck {

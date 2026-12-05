@@ -4,7 +4,7 @@ import Toggle from '@/components/ui/Toggle';
 import MemoryEditDialog from '@/components/memory/MemoryEditDialog';
 import MemoryAssistantLauncher from '@/components/memory/MemoryAssistantLauncher';
 import { filterKey, useMemoryManager, type MemoryManager } from '@/components/memory/useMemoryManager';
-import { useSettingsActions } from '@/components/settings/SettingsActionsContext';
+import { useSettingsActions } from '@/hooks/SettingsActionsContext';
 import { emptyRegistry, modelFullLabel } from '@/lib/llmRegistry';
 import {
   KIND_LABELS,

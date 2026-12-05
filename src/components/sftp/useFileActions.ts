@@ -20,7 +20,7 @@ import {
 } from '@/lib/filePaste';
 import type { FolderUploadMode } from '@/hooks/useSftpUpload';
 import { isSameOrUnder, parentDir, type FileTarget } from './fileActionModel';
-import { normalizeRemotePath } from './fileTreeModel';
+import { normalizeRemotePath } from '@/lib/fileTreeModel';
 
 /**
  * 文件管理器的「改动类」动作：右侧列表与左侧目录树**共用同一份**。

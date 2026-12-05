@@ -1,7 +1,7 @@
 import Toggle from '@/components/ui/Toggle';
 import { mergeWorkspaceLayout } from '@/lib/workspaceLayout';
 import { Card, SettingItem } from './helpers';
-import { useSettingsActions } from './SettingsActionsContext';
+import { useSettingsActions } from '@/hooks/SettingsActionsContext';
 
 export function WorkspaceLayoutSection() {
   const { settings, update } = useSettingsActions();

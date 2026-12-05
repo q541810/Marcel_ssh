@@ -3,7 +3,7 @@ import { AlertCircle, Globe, RefreshCw, ShieldAlert, Smartphone } from 'lucide-r
 
 import Button from '@/components/ui/Button';
 import Toggle from '@/components/ui/Toggle';
-import { useSettingsActions } from '@/components/settings/SettingsActionsContext';
+import { useSettingsActions } from '@/hooks/SettingsActionsContext';
 import { CodeBlock, CopyButton, StatusPill } from '@/components/settings/mcpServerParts';
 import { getErrorMessage } from '@/lib/errors';
 import { isExposedBind, isValidPort, sanitizePortInput } from '@/lib/mcpServerUi';

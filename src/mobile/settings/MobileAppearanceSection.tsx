@@ -2,7 +2,7 @@ import {
   TERMINAL_FONT_SIZE_MAX,
   TERMINAL_FONT_SIZE_MIN,
 } from "@/lib/terminalFont";
-import { useSettingsActions } from "@/components/settings/SettingsActionsContext";
+import { useSettingsActions } from "@/hooks/SettingsActionsContext";
 import { useLiveSettingsPatch } from "@/components/settings/useLiveSettingsPatch";
 import Toggle from "@/components/ui/Toggle";
 import { MobileSettingRow } from "./MobileSettingRow";

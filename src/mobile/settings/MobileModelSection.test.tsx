@@ -4,7 +4,7 @@ import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { AppSettings } from '@/lib/types';
 import { emptyRegistry } from '@/lib/llmRegistry';
-import { SettingsActionsProvider } from '@/components/settings/SettingsActionsContext';
+import { SettingsActionsProvider } from '@/hooks/SettingsActionsContext';
 import { MobileModelSection } from './MobileModelSection';
 
 vi.mock('@/lib/tauri', () => ({
