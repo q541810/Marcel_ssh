@@ -16,7 +16,7 @@
 //!    正确顺序）；`ensure_parent_creatable` 内部先 resolve 再建目录，顺序不能反。
 //! 2. 写一律**原子替换**：同目录唯一 tmp（pid + 进程内序号）+ fsync + rename；
 //!    目标已存在时先把原文件挪成 `.backup`，替换失败要能滚回来（形状照
-//!    `data::atomic_write` 与 `commands::sftp::stream_download_single_file`）。
+//!    `data::atomic_write` 与 `ssh::sftp_transfer::stream_download_single_file`）。
 //!    覆盖已存在文件还要**还原原权限位**：tmp 是新建文件（umask 默认权限），
 //!    rename 之后目标会继承它——0600 的密钥/凭据文件被悄悄放宽成 0644 是安全
 //!    回归。远端同类路径也专门保了这件事（`ssh::sftp_atomic::commit_remote_temp_file`
@@ -406,7 +406,7 @@ async fn rename_tmp_into_place(tmp: &Path, path: &Path) -> std::io::Result<()> {
 
 /// 原子替换：tmp（唯一名 + fsync）→ rename；目标已存在时先挪成 `.backup`，
 /// 替换失败滚回来。形状照 `data::atomic_write`（写 tmp、失败清 tmp、
-/// Unix 顺带 sync 父目录）+ `commands::sftp::stream_download_single_file` 的
+/// Unix 顺带 sync 父目录）+ `ssh::sftp_transfer::stream_download_single_file` 的
 /// `.backup` 回滚段。
 ///
 /// `caller_path` 只用于文案（调用方给的原始路径，见 [`display_path`] 的说明）。

@@ -2,7 +2,7 @@
 //!
 //! Uses the SFTP subsystem protocol for binary-safe file transfers.
 //! 传输实现与用户 SFTP 面板**共用同一流式核心**
-//! （commands::sftp::{stream_upload_single_file, stream_download_single_file}），
+//! （ssh::sftp_transfer::{stream_upload_single_file, stream_download_single_file}），
 //! 不在此重复字节拷贝逻辑；本文件只做参数解析 / 本地路径校验（绝对路径 +
 //! 系统/敏感路径黑名单；download 省略 local_path 时落系统 Downloads，
 //! user_pick=true 时弹系统对话框让用户亲自选本机一侧）/ 传输中心接入
@@ -1114,7 +1114,7 @@ async fn upload_execute(
     );
 
     // 共享流式核心：sidecar 临时文件 + 进度事件 + 取消 + 完整性校验 + 原子提交。
-    let result = crate::commands::sftp::stream_upload_single_file(
+    let result = crate::ssh::sftp_transfer::stream_upload_single_file(
         Some(&ctx.app_handle),
         &sftp,
         &mut local_file,
@@ -1526,7 +1526,7 @@ async fn download_execute(
     );
 
     // 共享流式核心：.part 临时文件 + 进度事件 + 取消 + 完整性校验 + 原子替换。
-    let result = crate::commands::sftp::stream_download_single_file(
+    let result = crate::ssh::sftp_transfer::stream_download_single_file(
         Some(&ctx.app_handle),
         raw,
         &remote_handle,

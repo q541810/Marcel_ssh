@@ -16,7 +16,7 @@
 //!   sftp_cancel_upload/download 即生效。
 //!
 //! 复用原则：本模块**不**实现传输字节拷贝——流式核心在
-//! `commands::sftp::{stream_upload_single_file, stream_download_single_file}`，
+//! `ssh::sftp_transfer::{stream_upload_single_file, stream_download_single_file}`，
 //! 用户面板与 Agent 共用同一套。
 
 use tauri::{AppHandle, Emitter};

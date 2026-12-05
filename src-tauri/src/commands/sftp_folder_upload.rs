@@ -15,12 +15,10 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use crate::command_exec::CommandSource;
 use crate::emit_event;
 use crate::error::AppError;
+use crate::ssh::sftp_transfer::{check_cancelled, ProgressThrottle};
 use crate::util::{shell_escape, validate_local_path, validate_sftp_remote_path};
 
-use super::{
-    check_cancelled, command_reported_ok, extract_failure_message, ProgressThrottle,
-    REMOTE_TASK_TIMEOUT,
-};
+use super::{command_reported_ok, extract_failure_message, REMOTE_TASK_TIMEOUT};
 
 fn folder_upload_percent(phase: &str, written: u64, total: u64) -> u8 {
     let ratio = if total > 0 {

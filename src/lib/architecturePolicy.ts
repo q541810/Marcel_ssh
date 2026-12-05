@@ -274,7 +274,6 @@ export const ARCHITECTURE: Record<Side, SidePolicy> = {
       },
     ],
     upward: [
-      { from: 'agent.tools', to: 'commands', note: 'sftp_transfer.rs 用 commands/sftp 的单文件流式上传与下载' },
       { from: 'command_exec', to: 'agent', note: 'sudo.rs 用 agent/interaction 的凭据类型来回填 sudo 密码' },
       { from: 'memory', to: 'agent', note: 'assistant / inject / reflect 用 agent 的提示词模板；reflect 读会话落盘的压缩卡前缀' },
       { from: 'memory', to: 'agent.conversation', note: 'reflect.rs 读会话库的用量与已存消息' },

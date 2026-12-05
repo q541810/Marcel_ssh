@@ -5,6 +5,7 @@ pub mod key_store;
 pub mod known_hosts;
 pub(crate) mod sftp_atomic;
 pub(crate) mod sftp_extract;
+pub(crate) mod sftp_transfer;
 
 mod client;
 mod manager;

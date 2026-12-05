@@ -72,7 +72,7 @@ impl SftpExecutor {
     /// 上传本地文件到远端。
     ///
     /// 字节传送复用应用内的共享流式内核
-    /// [`crate::commands::sftp::stream_upload_single_file`]——与 SFTP 面板、
+    /// [`crate::ssh::sftp_transfer::stream_upload_single_file`]——与 SFTP 面板、
     /// Agent 传输工具走同一条道：分块读写、sidecar 临时文件 + 原子提交、
     /// 完整性校验、可取消。`app` 传 `None`：无头调用方没有前端可通知，
     /// 内核会跳过进度/完成事件。
@@ -139,7 +139,7 @@ impl SftpExecutor {
 
         let start = Instant::now();
         let upload_id = format!("mcp-upload-{}", uuid::Uuid::new_v4());
-        crate::commands::sftp::stream_upload_single_file(
+        crate::ssh::sftp_transfer::stream_upload_single_file(
             None,
             &sftp,
             &mut local_file,
@@ -162,7 +162,7 @@ impl SftpExecutor {
     /// 从远端下载文件到本地。
     ///
     /// 字节传送复用应用内的共享流式内核
-    /// [`crate::commands::sftp::stream_download_single_file`]——与 SFTP 面板、
+    /// [`crate::ssh::sftp_transfer::stream_download_single_file`]——与 SFTP 面板、
     /// Agent 传输工具走同一条道：独占裸会话并发预取 READ、`.part` 临时文件 +
     /// 原子替换（含已有文件备份与失败回滚）、完整性校验、可取消。
     /// `app` 传 `None`：无头调用方没有前端可通知，内核会跳过事件。
@@ -237,7 +237,7 @@ impl SftpExecutor {
         let mut cancel_rx = cancel.unwrap_or(never_cancel_rx);
         let download_id = format!("mcp-download-{}", uuid::Uuid::new_v4());
 
-        crate::commands::sftp::stream_download_single_file(
+        crate::ssh::sftp_transfer::stream_download_single_file(
             None,
             raw,
             &remote_handle,
