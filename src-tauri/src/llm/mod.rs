@@ -4,4 +4,6 @@ pub mod manager;
 pub mod openai;
 pub mod provider;
 pub mod registry;
+pub mod stream_common;
 pub mod streaming;
+pub mod transport;

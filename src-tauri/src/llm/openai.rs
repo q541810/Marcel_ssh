@@ -1,65 +1,33 @@
-use std::time::Duration;
-
 use futures::StreamExt;
-use reqwest::header::{HeaderMap, HeaderValue, AUTHORIZATION, CONTENT_TYPE};
 use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc;
 
 use crate::llm::error::{format_reqwest_error, LlmError, RequestPhase};
-use crate::llm::provider::{
-    LlmConfig, LlmMessage, LlmRole, TokenUsage, ToolCall, ToolDefinition, IMAGE_PLACEHOLDER,
-};
+use crate::llm::provider::{LlmConfig, LlmMessage, LlmRole, TokenUsage, ToolDefinition};
 use crate::llm::streaming::StreamEvent;
+// 共用零件的正式住处在 stream_common / transport；在这里转出一份，老路径
+// （`crate::llm::openai::TextSink` / `ModelInfo`）继续可用。
+pub(crate) use crate::llm::stream_common::{
+    assemble_final_message, build_request_content, prefix_demoted_system_notice,
+    DeltaToolCallParts, PartialToolCall, RequestContent, TextSink,
+};
+pub(crate) use crate::llm::transport::ModelInfo;
+use crate::llm::transport::{take_sse_lines, LlmHttp};
 
 /// OpenAI / OpenAI-compatible LLM provider with streaming support (Single-request transport layer).
 pub struct OpenAiProvider {
-    config: LlmConfig,
-    client: reqwest::Client,
-}
-
-/// 流式文本回调（用于压缩摘要等内嵌 LLM 调用）。
-/// - `reset`：新一轮流开始前调用（重试会重新发起请求），调用方应清空已展示的进度文本。
-/// - `delta`：每次收到内容增量时调用。
-#[derive(Clone, Copy)]
-pub struct TextSink<'a> {
-    pub reset: &'a (dyn Fn() + Send + Sync),
-    pub delta: &'a (dyn Fn(&str) + Send + Sync),
+    http: LlmHttp,
 }
 
 impl OpenAiProvider {
     pub fn new(config: LlmConfig) -> Result<Self, LlmError> {
-        let client = reqwest::Client::builder()
-            // 客户端与请求上都不设 reqwest 总超时——它从建连覆盖到 body 读完，
-            // 会把超过时限的流式生成中途掐死（表现为「读取流式响应失败: …
-            // operation timed out」）。等待响应头由 send_llm_request 用首字超时兜底，
-            // 流式数据由 execute_stream 的逐块看门狗兜底。
-            .pool_idle_timeout(Duration::from_secs(60))
-            .build()
-            .map_err(|e| LlmError::Config(format!("HTTP 客户端初始化失败: {}", e)))?;
-
-        Ok(Self { config, client })
+        Ok(Self {
+            http: LlmHttp::new(config)?,
+        })
     }
 
     pub fn config(&self) -> &LlmConfig {
-        &self.config
-    }
-
-    fn base_url(&self) -> &str {
-        self.config
-            .base_url
-            .as_deref()
-            .unwrap_or("https://api.openai.com/v1")
-    }
-
-    fn build_headers(&self) -> Result<HeaderMap, LlmError> {
-        let mut headers = HeaderMap::new();
-        headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
-        let auth = format!("Bearer {}", self.config.api_key);
-        let auth_header = HeaderValue::from_str(&auth)
-            .map_err(|e| LlmError::Config(format!("API key 含非法字符: {}", e)))?;
-        headers.insert(AUTHORIZATION, auth_header);
-        apply_extra_headers(&mut headers, &self.config.extra_headers);
-        Ok(headers)
+        self.http.config()
     }
 
     /// 执行单次流式聊天补全请求（无内部重试循环，阶段错误结构化返回）。
@@ -72,11 +40,11 @@ impl OpenAiProvider {
         sink: Option<TextSink<'_>>,
         max_tokens: Option<u32>,
     ) -> (Result<LlmMessage, LlmError>, RequestPhase) {
-        let url = format!("{}/chat/completions", self.base_url().trim_end_matches('/'));
+        let url = self.http.url("/chat/completions");
         // 请求体一次序列化为字节直接发送（extra_body 缺省时连中间 Value 树都
         // 不建；旧路径 to_value + reqwest `.json()` 再序列化是双份的）。
         let body_bytes = match build_request_body_bytes_with_max_tokens(
-            &self.config,
+            self.config(),
             messages,
             tools,
             true,
@@ -91,11 +59,9 @@ impl OpenAiProvider {
             }
         };
 
-        let first_byte_timeout =
-            Duration::from_secs(self.config.first_byte_timeout_secs.clamp(20, 250));
-
         let response = match self
-            .send_llm_request(&url, body_bytes, messages.len(), first_byte_timeout)
+            .http
+            .post_for_stream(&url, body_bytes, messages.len())
             .await
         {
             Ok(resp) => resp,
@@ -111,6 +77,7 @@ impl OpenAiProvider {
         let mut stream = response.bytes_stream();
         let mut phase = RequestPhase::Probing;
         let mut saw_done = false;
+        let first_byte_timeout = self.http.first_byte_timeout();
 
         loop {
             let next = tokio::time::timeout(first_byte_timeout, stream.next()).await;
@@ -120,12 +87,12 @@ impl OpenAiProvider {
                     let detail = if phase == RequestPhase::Probing {
                         format!(
                             "首字超时（{}s 内未收到模型响应）",
-                            self.config.first_byte_timeout_secs
+                            self.config().first_byte_timeout_secs
                         )
                     } else {
                         format!(
                             "读取流式响应超时（{}s 内无数据）",
-                            self.config.first_byte_timeout_secs
+                            self.config().first_byte_timeout_secs
                         )
                     };
                     return (Err(LlmError::Timeout { detail }), phase);
@@ -214,237 +181,38 @@ impl OpenAiProvider {
             Ok(assemble_final_message(
                 accumulated_text,
                 accumulated_reasoning,
-                tool_calls,
+                tool_calls
+                    .into_iter()
+                    .filter_map(|tc| tc.into_tool_call())
+                    .collect(),
                 finish_reason,
             )),
             phase,
         )
     }
 
-    async fn send_llm_request(
-        &self,
-        url: &str,
-        body_bytes: Vec<u8>,
-        messages_len: usize,
-        first_byte_timeout: Duration,
-    ) -> Result<reqwest::Response, LlmError> {
-        // Content-Type 只由 build_headers() 放一次。**不要**在这里再 .header() 一次：
-        // reqwest 的 .header() 是 append 语义，叠加后会真的发出两条
-        // `content-type: application/json`。宽松的服务端（OpenAI 官方）忍了，
-        // 严格解析的（DeepSeek 官方）直接回 415
-        // `Expected request with Content-Type: application/json`。
-        log::info!(
-            "LLM 请求: {} model={} messages={}",
-            url,
-            self.config.model,
-            messages_len
-        );
-
-        // 只包「等响应头」这一段——reqwest 的逐请求 .timeout() 会连 body 一起覆盖，
-        // 这里必须用 tokio timeout 把 .send() 单独圈住，流式 body 不受限。
-        let sent = tokio::time::timeout(
-            first_byte_timeout,
-            self.client
-                .post(url)
-                .headers(self.build_headers()?)
-                .body(body_bytes)
-                .send(),
-        )
-        .await;
-
-        let response = match sent {
-            Ok(r) => r.map_err(|e| {
-                let detail = format_reqwest_error(&e);
-                log::error!("LLM 请求发送失败: {}", detail);
-                LlmError::Network(detail)
-            })?,
-            Err(_) => {
-                return Err(LlmError::Timeout {
-                    detail: format!(
-                        "首字超时（{}s 内未收到模型响应）",
-                        self.config.first_byte_timeout_secs
-                    ),
-                });
-            }
-        };
-
-        let status = response.status();
-        if !status.is_success() {
-            let body = read_error_body(response).await;
-            return Err(LlmError::HttpStatus {
-                status: status.as_u16(),
-                body,
-            });
-        }
-
-        Ok(response)
-    }
-
     /// Fetch the list of available models from the provider's `/models` endpoint.
+    /// 与协议无关（`/models` 两种接口在同一个地址），实现在 `transport`。
     pub async fn list_models(&self) -> Result<Vec<ModelInfo>, LlmError> {
-        let url = format!("{}/models", self.base_url().trim_end_matches('/'));
-        log::info!("LLM 列出模型请求: {}", url);
-
-        let response = self
-            .client
-            .get(&url)
-            // 非流式短请求：逐请求设总超时（覆盖 body 读取），口径同 JEV。
-            .timeout(Duration::from_secs(
-                self.config.first_byte_timeout_secs.clamp(20, 250),
-            ))
-            .headers(self.build_headers()?)
-            .send()
-            .await
-            .map_err(|e| {
-                let detail = format_reqwest_error(&e);
-                log::error!("LLM 列出模型请求失败: {}", detail);
-                LlmError::Network(detail)
-            })?;
-
-        let status = response.status();
-        if !status.is_success() {
-            let body = read_error_body(response).await;
-            return Err(LlmError::HttpStatus {
-                status: status.as_u16(),
-                body,
-            });
-        }
-
-        let resp: ModelsResponse = response
-            .json()
-            .await
-            .map_err(|e| LlmError::ParseError(format!("解析模型列表响应失败: {}", e)))?;
-
-        let models: Vec<ModelInfo> = resp
-            .data
-            .into_iter()
-            .map(|entry| ModelInfo {
-                id: entry.id,
-                owned_by: entry.owned_by,
-                created: entry.created,
-            })
-            .collect();
-
-        log::info!("LLM 列出模型: 获取到 {} 个模型", models.len());
-        Ok(models)
+        self.http.list_models().await
     }
 }
 
-fn apply_extra_headers(
-    headers: &mut HeaderMap,
-    extra: &std::collections::BTreeMap<String, String>,
-) {
-    use reqwest::header::HeaderName;
-
-    /// 不允许用户自定义覆盖的头（小写，HeaderName 已规范化）。
-    const RESERVED: &[&str] = &["content-type", "content-length", "authorization"];
-
-    for (raw_name, raw_value) in extra {
-        let name = raw_name.trim();
-        if name.is_empty() {
-            continue;
-        }
-        let name = match HeaderName::from_bytes(name.to_ascii_lowercase().as_bytes()) {
-            Ok(n) => n,
-            Err(e) => {
-                log::warn!("自定义请求头名非法，已跳过: {:?} ({})", raw_name, e);
-                continue;
-            }
-        };
-        if RESERVED.contains(&name.as_str()) {
-            log::warn!(
-                "自定义请求头 {:?} 会破坏请求协议，已跳过（该头由程序管理）",
-                raw_name
-            );
-            continue;
-        }
-        match HeaderValue::from_str(raw_value) {
-            Ok(value) => {
-                // insert：同名覆盖上一次的值，不会多出一条。
-                headers.insert(name, value);
-            }
-            Err(e) => {
-                log::warn!("自定义请求头 {:?} 的值非法，已跳过: {}", raw_name, e);
-            }
-        }
-    }
-}
-
-/// 读取错误响应体，最多取前 128KB，并保留读取失败的原始错误信息。
-async fn read_error_body(response: reqwest::Response) -> String {
-    let max_bytes = 128 * 1024;
-    match response.text().await {
-        Ok(body) => {
-            if body.len() > max_bytes {
-                format!(
-                    "{}...（已截断，原始大小 {} 字节）",
-                    &body[..max_bytes],
-                    body.len()
-                )
-            } else {
-                body
-            }
-        }
-        Err(e) => format!("<无法读取响应体: {}>", e),
-    }
-}
-
-/// 把流式原始字节追加进缓冲，取出所有**完整** SSE 行（不含行尾 `\r?\n`）。
-///
-/// chunk 边界可能落在多字节 UTF-8 字符中间；这里按字节找 `\n`
-/// （UTF-8 多字节序列的续字节均 ≥ 0x80，不可能含 `0x0A`），
-/// 只对完整行做解码，尾部半截字符留到下一 chunk。
-fn take_sse_lines(buffer: &mut Vec<u8>, chunk: &[u8]) -> Vec<String> {
-    buffer.extend_from_slice(chunk);
-    let mut lines = Vec::new();
-    while let Some(idx) = buffer.iter().position(|&b| b == b'\n') {
-        let mut line_bytes: Vec<u8> = buffer.drain(..=idx).collect();
-        line_bytes.pop(); // 去掉 \n
-        if line_bytes.last() == Some(&b'\r') {
-            line_bytes.pop();
-        }
-        // 完整行在 `\n` 处闭合，不可能切开多字节字符；lossy 仅作异常兜底
-        lines.push(String::from_utf8_lossy(&line_bytes).into_owned());
-    }
-    lines
-}
-
-#[cfg(test)]
-mod sse_line_buffer_tests {
-    use super::take_sse_lines;
-
-    #[test]
-    fn holds_partial_utf8_until_next_chunk() {
-        // 「帮」= E5 B8 AE；在 0xB8 后切开
-        let full = "data: {\"content\":\"我来帮你处理\"}\n".as_bytes();
-        let split_at = full.iter().position(|&b| b == 0xB8).unwrap() + 1;
-        let (a, b) = full.split_at(split_at);
-
-        let mut buf = Vec::new();
-        let lines1 = take_sse_lines(&mut buf, a);
-        assert!(lines1.is_empty(), "半截 UTF-8 不得产出半截行");
-        assert!(!buf.is_empty(), "半截字节应留在缓冲");
-
-        let lines2 = take_sse_lines(&mut buf, b);
-        assert_eq!(lines2.len(), 1);
-        assert_eq!(lines2[0], "data: {\"content\":\"我来帮你处理\"}");
-        assert!(buf.is_empty());
+#[async_trait::async_trait]
+impl crate::llm::provider::LlmProvider for OpenAiProvider {
+    async fn execute_stream(
+        &self,
+        messages: &[LlmMessage],
+        tools: &[ToolDefinition],
+        event_tx: &mpsc::UnboundedSender<StreamEvent>,
+        sink: Option<TextSink<'_>>,
+        max_tokens: Option<u32>,
+    ) -> (Result<LlmMessage, LlmError>, RequestPhase) {
+        OpenAiProvider::execute_stream(self, messages, tools, event_tx, sink, max_tokens).await
     }
 
-    #[test]
-    fn strips_crlf_and_yields_multiple_lines() {
-        let mut buf = Vec::new();
-        let lines = take_sse_lines(&mut buf, b"data: a\r\ndata: b\n");
-        assert_eq!(lines, vec!["data: a".to_string(), "data: b".to_string()]);
-        assert!(buf.is_empty());
-    }
-
-    #[test]
-    fn keeps_incomplete_line_without_newline() {
-        let mut buf = Vec::new();
-        let lines = take_sse_lines(&mut buf, b"data: partial");
-        assert!(lines.is_empty());
-        assert_eq!(buf, b"data: partial");
+    async fn list_models(&self) -> Result<Vec<ModelInfo>, LlmError> {
+        OpenAiProvider::list_models(self).await
     }
 }
 
@@ -489,102 +257,20 @@ fn process_chunk(
                     while tool_calls.len() <= idx {
                         tool_calls.push(PartialToolCall::default());
                     }
-                    tool_calls[idx].apply_delta(delta_tc, event_tx);
+                    tool_calls[idx].apply_delta(
+                        DeltaToolCallParts {
+                            id: delta_tc.id.as_deref(),
+                            name: delta_tc.function.as_ref().and_then(|f| f.name.as_deref()),
+                            arguments: delta_tc
+                                .function
+                                .as_ref()
+                                .and_then(|f| f.arguments.as_deref()),
+                        },
+                        event_tx,
+                    );
                 }
             }
         }
-    }
-}
-
-fn assemble_final_message(
-    content: String,
-    reasoning: String,
-    tool_calls: Vec<PartialToolCall>,
-    finish_reason: Option<String>,
-) -> LlmMessage {
-    let finalized_tools: Vec<ToolCall> = tool_calls
-        .into_iter()
-        .filter_map(|tc| tc.into_tool_call())
-        .collect();
-
-    let mut msg = LlmMessage::assistant(content);
-    if !reasoning.is_empty() {
-        msg.reasoning_content = Some(reasoning);
-    }
-    if !finalized_tools.is_empty() {
-        msg.tool_calls = Some(finalized_tools);
-    }
-    msg.finish_reason = finish_reason;
-    msg
-}
-
-#[derive(Default)]
-struct PartialToolCall {
-    id: String,
-    name: String,
-    arguments: String,
-    announced: bool,
-}
-
-impl PartialToolCall {
-    fn apply_delta(
-        &mut self,
-        delta: &DeltaToolCall,
-        event_tx: &mpsc::UnboundedSender<StreamEvent>,
-    ) {
-        // id / name 均取首次到达值（first-write-wins），防异常 provider 重发覆盖。
-        if let Some(ref id) = delta.id {
-            if self.id.is_empty() {
-                self.id = id.clone();
-            }
-        }
-        if let Some(ref func) = delta.function {
-            if let Some(ref name) = func.name {
-                if self.name.is_empty() {
-                    self.name = name.clone();
-                }
-            }
-        }
-        // start 必须先于本 delta 的 ToolCallDelta 发出（前端靠 start 按 id 注册路由）。
-        // 广播要求 id 与 name 均已到达：主流 provider 首个 delta 同时携带两者；
-        // name 先到、id 后到的异常分片在 id 到达的那次 delta 上补广播。
-        self.maybe_emit_start(event_tx);
-        if let Some(ref func) = delta.function {
-            if let Some(ref args) = func.arguments {
-                self.arguments.push_str(args);
-                if !self.id.is_empty() {
-                    let _ = event_tx.send(StreamEvent::ToolCallDelta {
-                        id: self.id.clone(),
-                        arguments_delta: args.clone(),
-                    });
-                }
-            }
-        }
-    }
-
-    fn maybe_emit_start(&mut self, event_tx: &mpsc::UnboundedSender<StreamEvent>) {
-        if !self.announced && !self.id.is_empty() && !self.name.is_empty() {
-            self.announced = true;
-            let _ = event_tx.send(StreamEvent::ToolCallStart {
-                id: self.id.clone(),
-                name: self.name.clone(),
-            });
-        }
-    }
-
-    fn into_tool_call(self) -> Option<ToolCall> {
-        // 空 id 的调用没有可靠的回执路由（tool result 以 id 关联），丢弃；
-        // 空 name 保留，交给 dispatcher 以 unknown-tool 错误反馈给模型。
-        if self.id.is_empty() {
-            return None;
-        }
-        let arguments = serde_json::from_str(&self.arguments)
-            .unwrap_or_else(|_| serde_json::Value::String(self.arguments.clone()));
-        Some(ToolCall {
-            id: self.id,
-            name: self.name,
-            arguments,
-        })
     }
 }
 
@@ -607,28 +293,6 @@ struct ChatCompletionRequest {
 #[derive(Serialize)]
 struct StreamOptions {
     include_usage: bool,
-}
-
-#[derive(Serialize)]
-#[serde(untagged)]
-enum RequestContent {
-    Text(String),
-    Parts(Vec<RequestContentPart>),
-}
-
-#[derive(Serialize)]
-struct RequestContentPart {
-    #[serde(rename = "type")]
-    part_type: &'static str,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    text: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    image_url: Option<RequestImageUrl>,
-}
-
-#[derive(Serialize)]
-struct RequestImageUrl {
-    url: String,
 }
 
 #[derive(Serialize)]
@@ -678,31 +342,6 @@ fn build_request_body(
     stream: bool,
 ) -> serde_json::Value {
     build_request_body_with_max_tokens(config, messages, tools, stream, None)
-}
-
-/// 降格的非首位系统消息在内容前加的声明：这条文本虽以 user 身份到达，
-/// 但来自系统，不是用户发言（见 `LlmConfig.demote_non_leading_system`）。
-pub(crate) const DEMOTED_SYSTEM_NOTICE: &str = "【系统消息，非用户发言】\n";
-
-/// 给降格系统消息的内容加声明前缀。系统消息不携带图片（正常只会是纯文本）；
-/// 异常形态（数组内容）时把声明插为首段文本。
-fn prefix_demoted_system_notice(content: RequestContent) -> RequestContent {
-    match content {
-        RequestContent::Text(text) => {
-            RequestContent::Text(format!("{DEMOTED_SYSTEM_NOTICE}{text}"))
-        }
-        RequestContent::Parts(mut parts) => {
-            parts.insert(
-                0,
-                RequestContentPart {
-                    part_type: "text",
-                    text: Some(DEMOTED_SYSTEM_NOTICE.to_string()),
-                    image_url: None,
-                },
-            );
-            RequestContent::Parts(parts)
-        }
-    }
 }
 
 /// `build_request_body` 的内嵌调用变体：可显式设 `max_tokens`（摘要截断保护）。
@@ -876,77 +515,6 @@ fn value_type_name(v: &serde_json::Value) -> &'static str {
     }
 }
 
-/// `send_images`: true when vision is enabled (all image-bearing user turns keep images).
-fn build_request_content(m: &LlmMessage, send_images: bool) -> RequestContent {
-    // 带发送时刻的用户消息在这里补时间标记（只改发出去的文本，见 `request_text`）。
-    let content = m.request_text();
-    let paths = m.image_paths.as_ref().filter(|p| !p.is_empty());
-    let Some(paths) = paths else {
-        return RequestContent::Text(content.into_owned());
-    };
-
-    if !send_images || m.role != LlmRole::User {
-        let mut text = content.to_string();
-        append_image_placeholders(&mut text, paths.len());
-        return RequestContent::Text(text);
-    }
-
-    let mut parts: Vec<RequestContentPart> = Vec::new();
-    if !content.is_empty() {
-        parts.push(RequestContentPart {
-            part_type: "text",
-            text: Some(content.to_string()),
-            image_url: None,
-        });
-    }
-
-    let mut loaded = 0usize;
-    for rel in paths {
-        match crate::agent::image_store::read_image_data_url_cached(rel) {
-            Ok(url) => {
-                loaded += 1;
-                parts.push(RequestContentPart {
-                    part_type: "image_url",
-                    text: None,
-                    image_url: Some(RequestImageUrl { url }),
-                });
-            }
-            Err(e) => {
-                log::warn!("Failed to load image for LLM request ({}): {}", rel, e);
-            }
-        }
-    }
-
-    if loaded == 0 {
-        // Missing files: degrade to placeholder text
-        let mut text = content.to_string();
-        append_image_placeholders(&mut text, paths.len());
-        return RequestContent::Text(text);
-    }
-
-    if parts.len() == 1 && parts[0].part_type == "text" {
-        RequestContent::Text(content.into_owned())
-    } else {
-        RequestContent::Parts(parts)
-    }
-}
-
-fn append_image_placeholders(content: &mut String, count: usize) {
-    if count == 0 {
-        return;
-    }
-    let block = std::iter::repeat(IMAGE_PLACEHOLDER)
-        .take(count)
-        .collect::<Vec<_>>()
-        .join(" ");
-    if content.is_empty() {
-        *content = block;
-    } else if !content.contains(IMAGE_PLACEHOLDER) {
-        content.push('\n');
-        content.push_str(&block);
-    }
-}
-
 #[derive(Debug, Deserialize)]
 struct ChatChunk {
     choices: Vec<ChunkChoice>,
@@ -1096,34 +664,11 @@ struct DeltaFunction {
     arguments: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ModelInfo {
-    pub id: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub owned_by: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub created: Option<i64>,
-}
-
-#[derive(Debug, Deserialize)]
-struct ModelsResponse {
-    data: Vec<ModelEntry>,
-}
-
-#[derive(Debug, Deserialize)]
-struct ModelEntry {
-    id: String,
-    #[serde(default)]
-    owned_by: Option<String>,
-    #[serde(default)]
-    created: Option<i64>,
-}
-
 #[cfg(test)]
 mod build_request_body_tests {
     use super::*;
-    use crate::llm::provider::{LlmConfig, LlmMessage, ProviderType};
+    use crate::llm::provider::{LlmConfig, LlmMessage, ProviderType, ToolCall};
+    use crate::llm::stream_common::DEMOTED_SYSTEM_NOTICE;
 
     fn base_config() -> LlmConfig {
         LlmConfig {
@@ -1655,25 +1200,27 @@ mod vision_request_tests {
 #[cfg(test)]
 mod partial_tool_call_tests {
     use super::*;
+    use crate::llm::provider::ToolCall;
     use crate::llm::streaming::StreamEvent;
 
-    fn delta(id: Option<&str>, name: Option<&str>, args: Option<&str>) -> DeltaToolCall {
-        DeltaToolCall {
-            index: Some(0),
-            id: id.map(|s| s.to_string()),
-            function: (name.is_some() || args.is_some()).then(|| DeltaFunction {
-                name: name.map(|s| s.to_string()),
-                arguments: args.map(|s| s.to_string()),
-            }),
+    fn delta<'a>(
+        id: Option<&'a str>,
+        name: Option<&'a str>,
+        args: Option<&'a str>,
+    ) -> DeltaToolCallParts<'a> {
+        DeltaToolCallParts {
+            id,
+            name,
+            arguments: args,
         }
     }
 
     /// 依次 apply 一组 delta，收完事件后返回 (events, 最终 into_tool_call)。
-    fn run(deltas: &[DeltaToolCall]) -> (Vec<StreamEvent>, Option<ToolCall>) {
+    fn run(deltas: &[DeltaToolCallParts<'static>]) -> (Vec<StreamEvent>, Option<ToolCall>) {
         let mut tc = PartialToolCall::default();
         let (tx, mut rx) = mpsc::unbounded_channel();
         for d in deltas {
-            tc.apply_delta(d, &tx);
+            tc.apply_delta(*d, &tx);
         }
         drop(tx);
         let mut events = Vec::new();
@@ -1755,7 +1302,7 @@ mod partial_tool_call_tests {
     fn into_tool_call_keeps_empty_name_for_unknown_tool_feedback() {
         let mut tc = PartialToolCall::default();
         tc.apply_delta(
-            &delta(Some("c1"), None, Some("{}")),
+            delta(Some("c1"), None, Some("{}")),
             &mpsc::unbounded_channel().0,
         );
         let call = tc.into_tool_call().expect("empty name must be kept");
@@ -1795,107 +1342,59 @@ mod partial_tool_call_tests {
             serde_json::json!({ "path": "x", "content": "hi" })
         );
     }
-}
 
-#[cfg(test)]
-mod extra_headers_tests {
-    use super::*;
-    use std::collections::BTreeMap;
-
-    fn map(pairs: &[(&str, &str)]) -> BTreeMap<String, String> {
-        pairs
-            .iter()
-            .map(|(k, v)| (k.to_string(), v.to_string()))
-            .collect()
-    }
-
-    fn base() -> HeaderMap {
-        let mut h = HeaderMap::new();
-        h.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
-        h.insert(AUTHORIZATION, HeaderValue::from_static("Bearer k"));
-        h
-    }
-
+    /// chat/completions 的真实分片（`delta.tool_calls[]`）经 `process_chunk` 落到
+    /// `PartialToolCall`：start 先于参数增量、参数按到达顺序累加、`finish_reason` 落位。
+    /// 钉的是「协议形状 → `DeltaToolCallParts`」这一步映射（零件本体搬去了
+    /// `stream_common`，这里的取值路径仍只有 chat/completions 这一条）。
     #[test]
-    fn adds_custom_headers() {
-        let mut h = base();
-        apply_extra_headers(
-            &mut h,
-            &map(&[("user-agent", "Marcel/1.0"), ("x-opencode-session", "abc")]),
+    fn process_chunk_feeds_real_tool_call_deltas_into_partial_calls() {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let payloads = [
+            r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c1","function":{"name":"read_file","arguments":"{\"path\":"}}]}}]}"#,
+            r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"\"/a\"}"}}]},"finish_reason":"tool_calls"}]}"#,
+        ];
+        let mut text = String::new();
+        let mut reasoning = String::new();
+        let mut tool_calls: Vec<PartialToolCall> = Vec::new();
+        let mut finish: Option<String> = None;
+        for payload in payloads {
+            let chunk: ChatChunk = serde_json::from_str(payload).expect("parse chunk");
+            process_chunk(
+                &chunk,
+                &mut text,
+                &mut reasoning,
+                &mut tool_calls,
+                &mut finish,
+                &tx,
+            );
+        }
+        drop(tx);
+        let mut events = Vec::new();
+        while let Ok(ev) = rx.try_recv() {
+            events.push(ev);
+        }
+        assert!(
+            matches!(
+                events.first(),
+                Some(StreamEvent::ToolCallStart { id, name }) if id == "c1" && name == "read_file"
+            ),
+            "start 必须最先到且带 id 与名字: {events:?}"
         );
-        assert_eq!(h.get("user-agent").unwrap(), "Marcel/1.0");
-        assert_eq!(h.get("x-opencode-session").unwrap(), "abc");
-        // 头名大小写不敏感
-        assert_eq!(h.get("User-Agent").unwrap(), "Marcel/1.0");
-    }
-
-    /// **回归护栏**：千万不能用 append。同一个头出现两次会让严格解析的服务端
-    /// （DeepSeek 官方）回 415 —— 这正是 v1.11.0 里 Content-Type 踩过的坑。
-    #[test]
-    fn never_duplicates_a_header_name() {
-        let mut h = base();
-        apply_extra_headers(&mut h, &map(&[("x-a", "1")]));
-        apply_extra_headers(&mut h, &map(&[("x-a", "2")]));
-        let all: Vec<_> = h.get_all("x-a").iter().collect();
-        assert_eq!(all.len(), 1, "同名头必须只有一个值: {all:?}");
-        assert_eq!(all[0], "2", "后写的覆盖先写的");
-    }
-
-    /// 受保护的协议头与鉴权头一律不许用户覆盖，程序自己管。
-    #[test]
-    fn skips_reserved_headers() {
-        let mut h = base();
-        apply_extra_headers(
-            &mut h,
-            &map(&[
-                ("content-type", "text/plain"),
-                ("content-length", "999"),
-                ("authorization", "Bearer stolen"),
-                ("x-keep", "yes"),
-            ]),
+        assert!(
+            matches!(
+                events.get(1),
+                Some(StreamEvent::ToolCallDelta { id, .. }) if id == "c1"
+            ),
+            "参数增量必须排在 start 之后: {events:?}"
         );
-        assert_eq!(
-            h.get(CONTENT_TYPE).unwrap(),
-            "application/json",
-            "content-type 不许被改"
-        );
-        assert!(h.get("content-length").is_none(), "content-length 不许被设");
-        assert_eq!(
-            h.get(AUTHORIZATION).unwrap(),
-            "Bearer k",
-            "authorization 不许被改"
-        );
-        assert_eq!(h.get("x-keep").unwrap(), "yes", "普通头照常生效");
-    }
-
-    /// 值里带换行等控制字符 → 跳过该头，但不能炸掉整个请求。
-    #[test]
-    fn skips_invalid_values_without_failing() {
-        let mut h = base();
-        apply_extra_headers(
-            &mut h,
-            &map(&[("x-bad", "a\r\nInjected: 1"), ("x-good", "ok")]),
-        );
-        assert!(h.get("x-bad").is_none(), "非法值必须被跳过");
-        assert_eq!(h.get("x-good").unwrap(), "ok", "其余头不受影响");
-    }
-
-    /// 空名字跳过；名字两端空白被裁掉。
-    #[test]
-    fn handles_blank_and_padded_names() {
-        let mut h = base();
-        apply_extra_headers(&mut h, &map(&[("", "v"), ("  x-pad  ", "ok")]));
-        assert_eq!(h.get("x-pad").unwrap(), "ok");
-        assert_eq!(h.len(), 3, "只有 content-type/authorization/x-pad: {h:?}");
-    }
-
-    /// 没有自定义头时，发出的头与修复前逐字节相同（不许凭空多出东西）。
-    #[test]
-    fn empty_extra_headers_changes_nothing() {
-        let mut h = base();
-        let before = h.clone();
-        apply_extra_headers(&mut h, &Default::default());
-        assert_eq!(h, before);
+        let call = tool_calls
+            .into_iter()
+            .next()
+            .and_then(PartialToolCall::into_tool_call)
+            .expect("call");
+        assert_eq!(call.arguments, serde_json::json!({ "path": "/a" }));
+        assert_eq!(finish.as_deref(), Some("tool_calls"));
     }
 }
 

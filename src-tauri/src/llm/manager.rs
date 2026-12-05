@@ -5,9 +5,11 @@ use tokio::sync::{mpsc, watch};
 
 use crate::error::AppError;
 use crate::llm::error::{parse_retry_conditions, RequestPhase, RetryCondition};
-use crate::llm::openai::{ModelInfo, OpenAiProvider, TextSink};
-use crate::llm::provider::{LlmConfig, LlmMessage, ToolDefinition};
+use crate::llm::openai::OpenAiProvider;
+use crate::llm::provider::{LlmConfig, LlmMessage, LlmProvider, ProviderType, ToolDefinition};
+use crate::llm::stream_common::TextSink;
 use crate::llm::streaming::StreamEvent;
+use crate::llm::transport::ModelInfo;
 
 /// 判断一次 LLM 响应是否「有效正文为空」——即模型"哑火"：
 /// 没有输出可见正文（content 为空或纯空白），也没有调用任何工具。
@@ -27,18 +29,28 @@ pub fn is_effectively_empty_response(msg: &LlmMessage) -> bool {
 }
 
 /// LLM Manager — 负责整个应用的 LLM 请求生命周期、连接池复用、统一取消信号控制、流状态管理与错误重试调度。
+///
+/// 它只认 [`LlmProvider`] 这个插槽，不知道请求最终走的是哪种协议：重试、取消、
+/// 哑火判定对 chat/completions 与 responses 一视同仁，协议差异全在适配器里。
 #[derive(Clone)]
 pub struct LlmManager {
     config: LlmConfig,
-    provider: Arc<OpenAiProvider>,
+    provider: Arc<dyn LlmProvider>,
     retry_conditions: Vec<RetryCondition>,
+}
+
+/// 按配置里的协议选适配器——**协议差异唯一的分叉点**，加新协议在这里接一行。
+fn build_provider(config: &LlmConfig) -> Result<Box<dyn LlmProvider>, AppError> {
+    match config.provider_type {
+        ProviderType::OpenAI => Ok(Box::new(OpenAiProvider::new(config.clone())?)),
+    }
 }
 
 impl LlmManager {
     /// 基于给定的 `LlmConfig` 构造 Manager 实例
     pub fn new(config: LlmConfig) -> Result<Self, AppError> {
         let retry_conditions = parse_retry_conditions(&config.retry_http_statuses);
-        let provider = Arc::new(OpenAiProvider::new(config.clone())?);
+        let provider: Arc<dyn LlmProvider> = Arc::from(build_provider(&config)?);
         Ok(Self {
             config,
             provider,
@@ -48,10 +60,6 @@ impl LlmManager {
 
     pub fn config(&self) -> &LlmConfig {
         &self.config
-    }
-
-    pub fn provider(&self) -> Arc<OpenAiProvider> {
-        self.provider.clone()
     }
 
     /// 执行流式调用，并在请求首包前发生可重试瞬态错误时按配置固定秒数重试。
@@ -98,10 +106,7 @@ impl LlmManager {
 
     /// 拉取模型列表（单次交互，不走自动重试）
     pub async fn list_models(&self) -> Result<Vec<ModelInfo>, AppError> {
-        self.provider
-            .list_models()
-            .await
-            .map_err(|e| AppError::from(e))
+        self.provider.list_models().await.map_err(AppError::from)
     }
 
     /// 内部核心请求生命周期与重试调度状态机

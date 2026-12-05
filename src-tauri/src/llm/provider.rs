@@ -231,7 +231,7 @@ impl LlmMessage {
     }
 
     /// 发给模型的文本：`sent_at` 有值的用户消息在正文前补一行时间标记，其余原样。
-    /// 请求体构建（`openai::build_request_content`）是唯一调用方——标记不进内存
+    /// 请求体构建（`stream_common::build_request_content`）是唯一调用方——标记不进内存
     /// 里的 `content`，也就不会被落库或显示。
     pub fn request_text(&self) -> std::borrow::Cow<'_, str> {
         match (self.role == LlmRole::User, self.sent_at) {
@@ -333,7 +333,7 @@ pub struct LlmConfig {
     pub extra_body: Option<serde_json::Value>,
     /// 「非首位系统消息转为普通消息」：开启后，构建请求体时把消息列表里
     /// **不在第一位**的 system 消息以 user 角色发送，并在内容前加一行声明
-    /// （见 `openai::DEMOTED_SYSTEM_NOTICE`），供「系统消息必须位于开头」的
+    /// （见 `stream_common::DEMOTED_SYSTEM_NOTICE`），供「系统消息必须位于开头」的
     /// 严格 chat template 后端（如按 Qwen 模板渲染的服务）使用。
     /// 只改发出去的形状；内存消息、落库、前端展示均不受影响。默认关。
     #[serde(default)]
@@ -441,14 +441,33 @@ impl TokenUsage {
 }
 
 /// Trait for LLM provider implementations.
+///
+/// 「一次请求」的统一形状：各协议适配器把同一份消息与工具清单翻成自己的请求体、
+/// 把流式响应翻成同一组 [`StreamEvent`]，并拼出最终 [`LlmMessage`]。**不含重试、
+/// 取消、哑火判定**——那些是 `LlmManager` 的事，所有协议共用，别在适配器里再做一遍。
+///
+/// 适配器**只做一次尝试**（Responses 的「回程票被拒 → 丢票重发一次」是例外：它是
+/// 请求自身的一次性修复，不消费 manager 的重试预算）。返回的 `RequestPhase` 表明
+/// 请求停在哪个阶段，manager 据此决定这次失败能不能重试。
 #[async_trait::async_trait]
 pub trait LlmProvider: Send + Sync {
-    /// Send messages to the LLM and get a complete response.
-    async fn send_message(
+    /// 发起一次流式请求并把结果拼成最终消息。`sink` 收正文增量（压缩摘要进度用）。
+    async fn execute_stream(
         &self,
         messages: &[LlmMessage],
         tools: &[ToolDefinition],
-    ) -> Result<LlmMessage, crate::error::AppError>;
+        event_tx: &tokio::sync::mpsc::UnboundedSender<crate::llm::streaming::StreamEvent>,
+        sink: Option<crate::llm::stream_common::TextSink<'_>>,
+        max_tokens: Option<u32>,
+    ) -> (
+        Result<LlmMessage, crate::llm::error::LlmError>,
+        crate::llm::error::RequestPhase,
+    );
+
+    /// 拉取渠道的模型列表（`/models`，与协议无关，实现在 `llm::transport`）。
+    async fn list_models(
+        &self,
+    ) -> Result<Vec<crate::llm::transport::ModelInfo>, crate::llm::error::LlmError>;
 }
 
 #[cfg(test)]

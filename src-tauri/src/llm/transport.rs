@@ -1,0 +1,443 @@
+//! LLM 请求的 HTTP 传输层：所有协议（chat/completions、responses）共用的
+//! HTTP 客户端、鉴权与自定义请求头、首字超时、按行切 SSE、`/models` 列表。
+//!
+//! 协议适配器只管「请求体长什么样、流式事件怎么翻译」，发请求这件事只在这里。
+use std::time::Duration;
+
+use reqwest::header::{HeaderMap, HeaderName, HeaderValue, AUTHORIZATION, CONTENT_TYPE};
+use serde::{Deserialize, Serialize};
+
+use crate::llm::error::{format_reqwest_error, LlmError};
+use crate::llm::provider::LlmConfig;
+
+/// 一个模型可用的服务接入点：持有配置与连接池。两种协议各建一个，互不共享状态。
+pub(crate) struct LlmHttp {
+    config: LlmConfig,
+    client: reqwest::Client,
+}
+
+impl LlmHttp {
+    pub(crate) fn new(config: LlmConfig) -> Result<Self, LlmError> {
+        let client = reqwest::Client::builder()
+            // 客户端与请求上都不设 reqwest 总超时——它从建连覆盖到 body 读完，
+            // 会把超过时限的流式生成中途掐死（表现为「读取流式响应失败: …
+            // operation timed out」）。等待响应头由 post_for_stream 用首字超时兜底，
+            // 流式数据由各协议适配器的逐块看门狗兜底。
+            .pool_idle_timeout(Duration::from_secs(60))
+            .build()
+            .map_err(|e| LlmError::Config(format!("HTTP 客户端初始化失败: {}", e)))?;
+
+        Ok(Self { config, client })
+    }
+
+    pub(crate) fn config(&self) -> &LlmConfig {
+        &self.config
+    }
+
+    /// API 根地址：配置了 `base_url` 就用它，否则回落 OpenAI 官方端点。
+    pub(crate) fn base_url(&self) -> &str {
+        self.config
+            .base_url
+            .as_deref()
+            .unwrap_or("https://api.openai.com/v1")
+    }
+
+    /// 拼出 `{base}/{path}`（`path` 以 `/` 开头），不吃掉 base 里可能带的版本段。
+    pub(crate) fn url(&self, path: &str) -> String {
+        format!("{}{path}", self.base_url().trim_end_matches('/'))
+    }
+
+    /// 首字超时（秒，20–250 夹取）。
+    pub(crate) fn first_byte_timeout(&self) -> Duration {
+        Duration::from_secs(self.config.first_byte_timeout_secs.clamp(20, 250))
+    }
+
+    fn build_headers(&self) -> Result<HeaderMap, LlmError> {
+        let mut headers = HeaderMap::new();
+        headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+        let auth = format!("Bearer {}", self.config.api_key);
+        let auth_header = HeaderValue::from_str(&auth)
+            .map_err(|e| LlmError::Config(format!("API key 含非法字符: {}", e)))?;
+        headers.insert(AUTHORIZATION, auth_header);
+        apply_extra_headers(&mut headers, &self.config.extra_headers);
+        Ok(headers)
+    }
+
+    /// POST 请求体并等到响应头返回。**不覆盖 body**：流式响应体不受这里的时间限制。
+    ///
+    /// 失败分类与旧 `OpenAiProvider::send_llm_request` 逐条一致：
+    /// - 等响应头超过首字超时 → `Timeout`（文案「首字超时」）；
+    /// - 连接/发送失败 → `Network`（带 reqwest 原因链与中文类别）；
+    /// - 非 2xx → `HttpStatus { status, body }`（错误体最多 128KB）。
+    pub(crate) async fn post_for_stream(
+        &self,
+        url: &str,
+        body_bytes: Vec<u8>,
+        messages_len: usize,
+    ) -> Result<reqwest::Response, LlmError> {
+        // Content-Type 只由 build_headers() 放一次。**不要**在这里再 .header() 一次：
+        // reqwest 的 .header() 是 append 语义，叠加后会真的发出两条
+        // `content-type: application/json`。宽松的服务端（OpenAI 官方）忍了，
+        // 严格解析的（DeepSeek 官方）直接回 415
+        // `Expected request with Content-Type: application/json`。
+        log::info!(
+            "LLM 请求: {} model={} messages={}",
+            url,
+            self.config.model,
+            messages_len
+        );
+
+        let first_byte_timeout = self.first_byte_timeout();
+
+        // 只包「等响应头」这一段——reqwest 的逐请求 .timeout() 会连 body 一起覆盖，
+        // 这里必须用 tokio timeout 把 .send() 单独圈住，流式 body 不受限。
+        let sent = tokio::time::timeout(
+            first_byte_timeout,
+            self.client
+                .post(url)
+                .headers(self.build_headers()?)
+                .body(body_bytes)
+                .send(),
+        )
+        .await;
+
+        let response = match sent {
+            Ok(r) => r.map_err(|e| {
+                let detail = format_reqwest_error(&e);
+                log::error!("LLM 请求发送失败: {}", detail);
+                LlmError::Network(detail)
+            })?,
+            Err(_) => {
+                return Err(LlmError::Timeout {
+                    detail: format!(
+                        "首字超时（{}s 内未收到模型响应）",
+                        self.config.first_byte_timeout_secs
+                    ),
+                });
+            }
+        };
+
+        let status = response.status();
+        if !status.is_success() {
+            let body = read_error_body(response).await;
+            return Err(LlmError::HttpStatus {
+                status: status.as_u16(),
+                body,
+            });
+        }
+
+        Ok(response)
+    }
+
+    /// Fetch the list of available models from the provider's `/models` endpoint.
+    /// 与协议无关（两种接口的模型列表在同一个地址）。
+    pub(crate) async fn list_models(&self) -> Result<Vec<ModelInfo>, LlmError> {
+        let url = self.url("/models");
+        log::info!("LLM 列出模型请求: {}", url);
+
+        let response = self
+            .client
+            .get(&url)
+            // 非流式短请求：逐请求设总超时（覆盖 body 读取），口径同 JEV。
+            .timeout(self.first_byte_timeout())
+            .headers(self.build_headers()?)
+            .send()
+            .await
+            .map_err(|e| {
+                let detail = format_reqwest_error(&e);
+                log::error!("LLM 列出模型请求失败: {}", detail);
+                LlmError::Network(detail)
+            })?;
+
+        let status = response.status();
+        if !status.is_success() {
+            let body = read_error_body(response).await;
+            return Err(LlmError::HttpStatus {
+                status: status.as_u16(),
+                body,
+            });
+        }
+
+        let resp: ModelsResponse = response
+            .json()
+            .await
+            .map_err(|e| LlmError::ParseError(format!("解析模型列表响应失败: {}", e)))?;
+
+        let models: Vec<ModelInfo> = resp
+            .data
+            .into_iter()
+            .map(|entry| ModelInfo {
+                id: entry.id,
+                owned_by: entry.owned_by,
+                created: entry.created,
+            })
+            .collect();
+
+        log::info!("LLM 列出模型: 获取到 {} 个模型", models.len());
+        Ok(models)
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ModelInfo {
+    pub id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub owned_by: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub created: Option<i64>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ModelsResponse {
+    data: Vec<ModelEntry>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ModelEntry {
+    id: String,
+    #[serde(default)]
+    owned_by: Option<String>,
+    #[serde(default)]
+    created: Option<i64>,
+}
+
+/// 渠道自定义请求头并入请求。`insert` 语义：同名覆盖上一次的值，不会多出一条。
+///
+/// 不允许用户自定义覆盖协议头与鉴权头（小写比较，`HeaderName` 已规范化）。
+fn apply_extra_headers(
+    headers: &mut HeaderMap,
+    extra: &std::collections::BTreeMap<String, String>,
+) {
+    /// 不允许用户自定义覆盖的头（小写，HeaderName 已规范化）。
+    const RESERVED: &[&str] = &["content-type", "content-length", "authorization"];
+
+    for (raw_name, raw_value) in extra {
+        let name = raw_name.trim();
+        if name.is_empty() {
+            continue;
+        }
+        let name = match HeaderName::from_bytes(name.to_ascii_lowercase().as_bytes()) {
+            Ok(n) => n,
+            Err(e) => {
+                log::warn!("自定义请求头名非法，已跳过: {:?} ({})", raw_name, e);
+                continue;
+            }
+        };
+        if RESERVED.contains(&name.as_str()) {
+            log::warn!(
+                "自定义请求头 {:?} 会破坏请求协议，已跳过（该头由程序管理）",
+                raw_name
+            );
+            continue;
+        }
+        match HeaderValue::from_str(raw_value) {
+            Ok(value) => {
+                // insert：同名覆盖上一次的值，不会多出一条。
+                headers.insert(name, value);
+            }
+            Err(e) => {
+                log::warn!("自定义请求头 {:?} 的值非法，已跳过: {}", raw_name, e);
+            }
+        }
+    }
+}
+
+/// 读取错误响应体，最多取前 128KB，并保留读取失败的原始错误信息。
+async fn read_error_body(response: reqwest::Response) -> String {
+    let max_bytes = 128 * 1024;
+    match response.text().await {
+        Ok(body) => {
+            if body.len() > max_bytes {
+                format!(
+                    "{}...（已截断，原始大小 {} 字节）",
+                    &body[..max_bytes],
+                    body.len()
+                )
+            } else {
+                body
+            }
+        }
+        Err(e) => format!("<无法读取响应体: {}>", e),
+    }
+}
+
+/// 把流式原始字节追加进缓冲，取出所有**完整** SSE 行（不含行尾 `\r?\n`）。
+///
+/// chunk 边界可能落在多字节 UTF-8 字符中间；这里按字节找 `\n`
+/// （UTF-8 多字节序列的续字节均 ≥ 0x80，不可能含 `0x0A`），
+/// 只对完整行做解码，尾部半截字符留到下一 chunk。
+pub(crate) fn take_sse_lines(buffer: &mut Vec<u8>, chunk: &[u8]) -> Vec<String> {
+    buffer.extend_from_slice(chunk);
+    let mut lines = Vec::new();
+    while let Some(idx) = buffer.iter().position(|&b| b == b'\n') {
+        let mut line_bytes: Vec<u8> = buffer.drain(..=idx).collect();
+        line_bytes.pop(); // 去掉 \n
+        if line_bytes.last() == Some(&b'\r') {
+            line_bytes.pop();
+        }
+        // 完整行在 `\n` 处闭合，不可能切开多字节字符；lossy 仅作异常兜底
+        lines.push(String::from_utf8_lossy(&line_bytes).into_owned());
+    }
+    lines
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use reqwest::header::{AUTHORIZATION, CONTENT_TYPE};
+
+    fn map(pairs: &[(&str, &str)]) -> std::collections::BTreeMap<String, String> {
+        pairs
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect()
+    }
+
+    fn base() -> HeaderMap {
+        let mut h = HeaderMap::new();
+        h.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+        h.insert(AUTHORIZATION, HeaderValue::from_static("Bearer k"));
+        h
+    }
+
+    #[test]
+    fn adds_custom_headers() {
+        let mut h = base();
+        apply_extra_headers(
+            &mut h,
+            &map(&[("user-agent", "Marcel/1.0"), ("x-opencode-session", "abc")]),
+        );
+        assert_eq!(h.get("user-agent").unwrap(), "Marcel/1.0");
+        assert_eq!(h.get("x-opencode-session").unwrap(), "abc");
+        // 头名大小写不敏感
+        assert_eq!(h.get("User-Agent").unwrap(), "Marcel/1.0");
+    }
+
+    /// **回归护栏**：千万不能用 append。同一个头出现两次会让严格解析的服务端
+    /// （DeepSeek 官方）回 415 —— 这正是 v1.11.0 里 Content-Type 踩过的坑。
+    #[test]
+    fn never_duplicates_a_header_name() {
+        let mut h = base();
+        apply_extra_headers(&mut h, &map(&[("x-a", "1")]));
+        apply_extra_headers(&mut h, &map(&[("x-a", "2")]));
+        let all: Vec<_> = h.get_all("x-a").iter().collect();
+        assert_eq!(all.len(), 1, "同名头必须只有一个值: {all:?}");
+        assert_eq!(all[0], "2", "后写的覆盖先写的");
+    }
+
+    /// 受保护的协议头与鉴权头一律不许用户覆盖，程序自己管。
+    #[test]
+    fn skips_reserved_headers() {
+        let mut h = base();
+        apply_extra_headers(
+            &mut h,
+            &map(&[
+                ("content-type", "text/plain"),
+                ("content-length", "999"),
+                ("authorization", "Bearer stolen"),
+                ("x-keep", "yes"),
+            ]),
+        );
+        assert_eq!(
+            h.get(CONTENT_TYPE).unwrap(),
+            "application/json",
+            "content-type 不许被改"
+        );
+        assert!(h.get("content-length").is_none(), "content-length 不许被设");
+        assert_eq!(
+            h.get(AUTHORIZATION).unwrap(),
+            "Bearer k",
+            "authorization 不许被改"
+        );
+        assert_eq!(h.get("x-keep").unwrap(), "yes", "普通头照常生效");
+    }
+
+    /// 值里带换行等控制字符 → 跳过该头，但不能炸掉整个请求。
+    #[test]
+    fn skips_invalid_values_without_failing() {
+        let mut h = base();
+        apply_extra_headers(
+            &mut h,
+            &map(&[("x-bad", "a\r\nInjected: 1"), ("x-good", "ok")]),
+        );
+        assert!(h.get("x-bad").is_none(), "非法值必须被跳过");
+        assert_eq!(h.get("x-good").unwrap(), "ok", "其余头不受影响");
+    }
+
+    /// 空名字跳过；名字两端空白被裁掉。
+    #[test]
+    fn handles_blank_and_padded_names() {
+        let mut h = base();
+        apply_extra_headers(&mut h, &map(&[("", "v"), ("  x-pad  ", "ok")]));
+        assert_eq!(h.get("x-pad").unwrap(), "ok");
+        assert_eq!(h.len(), 3, "只有 content-type/authorization/x-pad: {h:?}");
+    }
+
+    /// 没有自定义头时，发出的头与修复前逐字节相同（不许凭空多出东西）。
+    #[test]
+    fn empty_extra_headers_changes_nothing() {
+        let mut h = base();
+        let before = h.clone();
+        apply_extra_headers(&mut h, &Default::default());
+        assert_eq!(h, before);
+    }
+
+    #[test]
+    fn holds_partial_utf8_until_next_chunk() {
+        // 「帮」= E5 B8 AE；在 0xB8 后切开
+        let full = "data: {\"content\":\"我来帮你处理\"}\n".as_bytes();
+        let split_at = full.iter().position(|&b| b == 0xB8).unwrap() + 1;
+        let (a, b) = full.split_at(split_at);
+
+        let mut buf = Vec::new();
+        let lines1 = take_sse_lines(&mut buf, a);
+        assert!(lines1.is_empty(), "半截 UTF-8 不得产出半截行");
+        assert!(!buf.is_empty(), "半截字节应留在缓冲");
+
+        let lines2 = take_sse_lines(&mut buf, b);
+        assert_eq!(lines2.len(), 1);
+        assert_eq!(lines2[0], "data: {\"content\":\"我来帮你处理\"}");
+        assert!(buf.is_empty());
+    }
+
+    #[test]
+    fn strips_crlf_and_yields_multiple_lines() {
+        let mut buf = Vec::new();
+        let lines = take_sse_lines(&mut buf, b"data: a\r\ndata: b\n");
+        assert_eq!(lines, vec!["data: a".to_string(), "data: b".to_string()]);
+        assert!(buf.is_empty());
+    }
+
+    #[test]
+    fn keeps_incomplete_line_without_newline() {
+        let mut buf = Vec::new();
+        let lines = take_sse_lines(&mut buf, b"data: partial");
+        assert!(lines.is_empty());
+        assert_eq!(buf, b"data: partial");
+    }
+
+    #[test]
+    fn url_joins_base_and_path_without_doubling_slashes() {
+        let cfg = LlmConfig {
+            base_url: Some("https://api.openai.com/v1/".into()),
+            ..LlmConfig::default()
+        };
+        let http = LlmHttp::new(cfg).unwrap();
+        assert_eq!(
+            http.url("/responses"),
+            "https://api.openai.com/v1/responses"
+        );
+        assert_eq!(
+            http.url("/chat/completions"),
+            "https://api.openai.com/v1/chat/completions"
+        );
+
+        let cfg = LlmConfig {
+            base_url: None,
+            ..LlmConfig::default()
+        };
+        let http = LlmHttp::new(cfg).unwrap();
+        assert_eq!(http.url("/models"), "https://api.openai.com/v1/models");
+    }
+}

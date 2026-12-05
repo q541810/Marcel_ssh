@@ -33,7 +33,6 @@ const BASELINE: readonly string[] = [
   '/src-tauri/src/commands/sftp_sysopen.rs',
   '/src-tauri/src/config/settings.rs',
   '/src-tauri/src/lib.rs',
-  '/src-tauri/src/llm/openai.rs',
   '/src-tauri/src/mcp_server/tools.rs',
   '/src-tauri/src/memory/assistant.rs',
   '/src-tauri/src/memory/store.rs',
