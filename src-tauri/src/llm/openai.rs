@@ -902,7 +902,7 @@ fn build_request_content(m: &LlmMessage, send_images: bool) -> RequestContent {
 
     let mut loaded = 0usize;
     for rel in paths {
-        match crate::agent::image_store::read_image_data_url_cached(rel) {
+        match crate::image_store::read_image_data_url_cached(rel) {
             Ok(url) => {
                 loaded += 1;
                 parts.push(RequestContentPart {
@@ -1514,10 +1514,10 @@ mod vision_request_tests {
     fn save_real_image(conversation: &str, message: &str, index: usize) -> String {
         let dir =
             std::env::temp_dir().join(format!("marcel_openai_vision_test_{}", std::process::id()));
-        crate::agent::image_store::init(&dir);
+        crate::image_store::init(&dir);
         // 最小 GIF 头（6 字节），guess_mime 按扩展名兜底为 webp 也能解析
         let bytes: &[u8] = b"GIF89a";
-        crate::agent::image_store::save_image_bytes(conversation, message, index, bytes)
+        crate::image_store::save_image_bytes(conversation, message, index, bytes)
             .expect("save test image")
     }
 

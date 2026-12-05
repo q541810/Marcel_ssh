@@ -14,6 +14,7 @@ pub mod data;
 // 靠把一条流拆成多条连接才能跑满带宽（见模块内实测数据）。
 pub mod download;
 pub mod error;
+pub(crate) mod image_store;
 pub mod llm;
 pub mod mcp;
 pub mod mcp_server;
@@ -226,7 +227,7 @@ impl AppState {
     /// runtime is never stalled. Settings-dependent work (keychain, llm_config
     /// backfill) runs sequentially after settings are loaded.
     pub async fn new(config_dir: PathBuf) -> Self {
-        crate::agent::image_store::init(&config_dir);
+        crate::image_store::init(&config_dir);
         // 私钥库：导入的私钥加密存放在 {config_dir}/keys，与其它配置同目录
         crate::ssh::key_store::init(&config_dir);
 

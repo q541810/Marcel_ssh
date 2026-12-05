@@ -824,12 +824,12 @@ pub async fn agent_save_message_images(
     }
     let mut paths = Vec::with_capacity(images_base64.len());
     for (i, data) in images_base64.iter().enumerate() {
-        match crate::agent::image_store::save_image_base64(&conversation_id, &message_id, i, data) {
+        match crate::image_store::save_image_base64(&conversation_id, &message_id, i, data) {
             Ok(rel) => paths.push(rel),
             Err(e) => {
                 // 中途失败：回滚已写入的文件，避免半成功孤儿图
                 for written in &paths {
-                    let _ = crate::agent::image_store::delete_image(written);
+                    let _ = crate::image_store::delete_image(written);
                 }
                 return Err(AppError::Agent(format!("保存图片失败: {}", e)));
             }
@@ -879,7 +879,7 @@ pub async fn agent_save_user_message(
 #[tauri::command]
 pub async fn agent_resolve_image_path(relative_path: String) -> Result<String, AppError> {
     let abs =
-        crate::agent::image_store::absolute_path(&relative_path).map_err(|e| AppError::Agent(e))?;
+        crate::image_store::absolute_path(&relative_path).map_err(|e| AppError::Agent(e))?;
     Ok(abs.to_string_lossy().to_string())
 }
 
@@ -892,7 +892,7 @@ pub async fn agent_read_message_image(
     state: State<'_, AppState>,
     relative_path: String,
 ) -> Result<String, AppError> {
-    if let Ok(url) = crate::agent::image_store::read_image_data_url(&relative_path) {
+    if let Ok(url) = crate::image_store::read_image_data_url(&relative_path) {
         return Ok(url);
     }
     // 本机没有：查这条图片是不是同步来的。
@@ -910,16 +910,16 @@ pub async fn agent_read_message_image(
             "图片在另一台设备上，暂时取不到（那台设备可能已关闭同步或删掉了它）。".into(),
         ));
     };
-    crate::agent::image_store::save_bytes_from_sync(&relative_path, &bytes)
+    crate::image_store::save_bytes_from_sync(&relative_path, &bytes)
         .map_err(|e| AppError::Agent(format!("保存同步来的图片失败: {e}")))?;
-    crate::agent::image_store::read_image_data_url(&relative_path)
+    crate::image_store::read_image_data_url(&relative_path)
         .map_err(|e| AppError::Agent(format!("读取图片失败: {e}")))
 }
 
 /// Delete a single persisted message image by relative path (idempotent).
 #[tauri::command]
 pub async fn agent_delete_message_image(relative_path: String) -> Result<(), AppError> {
-    crate::agent::image_store::delete_image(&relative_path)
+    crate::image_store::delete_image(&relative_path)
         .map_err(|e| AppError::Agent(format!("删除图片失败: {}", e)))
 }
 

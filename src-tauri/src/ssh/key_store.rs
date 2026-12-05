@@ -42,7 +42,7 @@ const ENVELOPE_VERSION: u32 = 1;
 static KEYS_ROOT: OnceLock<PathBuf> = OnceLock::new();
 
 /// 记录应用配置目录下的密钥库位置（`DataSourceId::KeyStore`，即 `{config_dir}/keys`）。
-/// 可重复调用，只有第一次生效——与 `agent::image_store` 同一套惯例。
+/// 可重复调用，只有第一次生效——与 `image_store` 同一套惯例。
 pub fn init(config_dir: &Path) {
     let root = DataSourceId::KeyStore.path(config_dir);
     if let Err(e) = std::fs::create_dir_all(&root) {

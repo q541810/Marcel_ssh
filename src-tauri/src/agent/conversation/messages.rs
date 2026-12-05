@@ -819,7 +819,7 @@ impl ConversationDb {
         // 目标在卡后（保留尾部）→ 卡片幸存 = 压缩保留。无额外逻辑。
 
         for path in paths_to_delete {
-            let _ = crate::agent::image_store::delete_image(&path);
+            let _ = crate::image_store::delete_image(&path);
         }
 
         Ok(deleted)
@@ -1231,7 +1231,7 @@ mod tests {
 
     #[test]
     fn truncate_deletes_later_images_keeps_rollback_target() {
-        use crate::agent::image_store;
+        use crate::image_store;
         use tempfile::tempdir;
 
         // image_store 的 IMAGES_ROOT 是进程级全局（OnceLock），必须与其它

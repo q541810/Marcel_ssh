@@ -58,7 +58,7 @@ use super::{
     StreamDriver, StreamDriverContext, StreamDriverFactory, StreamFileKind, StreamName,
     StreamProgress, StreamRemote, StreamSnapshot, StreamSnapshotLayout,
 };
-use crate::agent::image_store;
+use crate::image_store;
 use crate::data::{atomic_write, atomic_write_bytes};
 use crate::data::DataSourceId;
 use crate::error::AppError;
@@ -1737,7 +1737,7 @@ impl ConvStreamDriver {
         backend: &Arc<dyn crate::sync::backends::Backend>,
         dk: &DataKey,
     ) -> Result<(), AppError> {
-        use crate::agent::image_store;
+        use crate::image_store;
         use crate::sync::blob::{upload_blob, BlobLedger};
 
         // 只有带消息表的那个库有图片。
