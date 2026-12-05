@@ -1,4 +1,5 @@
 pub mod auth;
+pub(crate) mod connect_config;
 pub mod key_material;
 pub mod key_store;
 pub mod known_hosts;
@@ -13,6 +14,11 @@ pub(crate) mod sftp_shared;
 pub(crate) mod sudo_test_support;
 #[cfg(test)]
 pub(crate) mod test_support;
+
+pub(crate) use connect_config::{
+    build_connect_auth_method, build_jump_config, build_private_key_auth,
+    build_saved_connection_config,
+};
 
 pub mod connection {
     pub use super::manager::{ConnectionConfig, SessionInfo, SshManager, SshStatus};

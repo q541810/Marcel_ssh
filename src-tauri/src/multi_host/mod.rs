@@ -276,7 +276,7 @@ pub(crate) fn disambiguated_labels(names: &[String]) -> Vec<String> {
     out
 }
 
-/// 静默拉起一条到该 SavedConnection 的会话（复用 commands/ssh.rs 同源逻辑：
+/// 静默拉起一条到该 SavedConnection 的会话（复用 SSH 模块的连接装配逻辑：
 /// keychain 读凭证、jump 构建）。密码/passphrase 绝不入 WebView。
 async fn spawn_connection(
     state: &AppState,
@@ -284,8 +284,8 @@ async fn spawn_connection(
     app: &tauri::AppHandle,
 ) -> Result<String, AppError> {
     let saved = conn.clone();
-    let auth_method = crate::commands::ssh::build_connect_auth_method(&saved)?;
-    let jump = crate::commands::ssh::build_jump_config(&saved, &saved.id, &auth_method)?;
+    let auth_method = crate::ssh::build_connect_auth_method(&saved)?;
+    let jump = crate::ssh::build_jump_config(&saved, &saved.id, &auth_method)?;
 
     let config = ConnectionConfig {
         host: saved.host.clone(),

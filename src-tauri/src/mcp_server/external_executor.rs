@@ -288,7 +288,7 @@ impl ExternalExecutor {
 
     /// 装配连接配置：临时连接用内存里的凭据，已保存的连接走共享的
     /// 「密钥链 → 配置」装配（与 `ssh_reconnect` 同一处，见
-    /// [`crate::commands::ssh::build_saved_connection_config`]）。
+    /// [`crate::ssh::build_saved_connection_config`]）。
     async fn build_connection_config(
         &self,
         connection_id: &str,
@@ -297,7 +297,7 @@ impl ExternalExecutor {
 
         let temp = self.temp_auth.read().get(connection_id).cloned();
         let Some(auth_method) = temp else {
-            return crate::commands::ssh::build_saved_connection_config(
+            return crate::ssh::build_saved_connection_config(
                 &saved,
                 connection_id,
                 false,

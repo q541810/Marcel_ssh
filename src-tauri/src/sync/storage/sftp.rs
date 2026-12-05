@@ -2,7 +2,7 @@
 //!
 //! ## 连接与安全边界
 //!
-//! - 连接配置复用 `commands::ssh::build_saved_connection_config`（`ssh_reconnect` 与 MCP 无头
+//! - 连接配置复用 `ssh::build_saved_connection_config`（`ssh_reconnect` 与 MCP 无头
 //!   连接也走它）：密码 / 私钥口令只经 `keychain::get(&SecretSlot::…)` 取，私钥走私钥库，
 //!   不经前端、不进日志；跳板机配置一并带上。
 //! - 用 GUI 那份 `SshManager` 的 `connect_headless`，**主机密钥照常校验**：与已记录的指纹不一致
@@ -114,7 +114,7 @@ impl SftpConnector for SavedConnectionConnector {
             )
         })?;
         let mut config =
-            crate::commands::ssh::build_saved_connection_config(&saved, connection_id, false)?;
+            crate::ssh::build_saved_connection_config(&saved, connection_id, false)?;
         // 同步用的无头会话**不带** connection_id：它不是用户打开的会话，不该被「按连接找会话」
         // 的逻辑（多机操控的目标解析、Agent 的会话选择）当成这台服务器的终端会话挑中。凭据早在
         // 上面按 connection_id 装配完了，这里清掉不影响认证。
