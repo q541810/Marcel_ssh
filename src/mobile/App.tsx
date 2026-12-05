@@ -32,7 +32,7 @@ import {
   isMobileTab,
   reportMobileTab,
   type MobileTabId,
-} from './tabs';
+} from '@/lib/mobileTabs';
 import type { MobileSettingsCategoryId } from './mobileSettingsModel';
 import { isMobileSettingsCategoryId } from './mobileSettingsModel';
 

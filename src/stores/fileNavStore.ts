@@ -1,6 +1,6 @@
 import { create } from 'zustand';
 import type { OpenIntent } from '@/lib/sftpFileOpen';
-import type { MobileTabId } from '@/mobile/tabs';
+import type { MobileTabId } from '@/lib/mobileTabs';
 
 /**
  * 「带我去那个文件」的待办信箱 + 一条轻提示。

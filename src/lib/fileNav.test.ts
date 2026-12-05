@@ -30,7 +30,7 @@ vi.mock('@/stores/sessionConversationBindingManager', () => ({
 import { canShowFileManager, runFileAction } from './fileNav';
 import { registerBottomPanelHost, OPEN_BOTTOM_TAB_EVENT } from './bottomPanelNav';
 import { OPEN_AGENT_PANEL_EVENT } from './agentPanelNav';
-import { reportMobileTab, MOBILE_SWITCH_TAB_EVENT, type MobileTabId } from '@/mobile/tabs';
+import { reportMobileTab, MOBILE_SWITCH_TAB_EVENT, type MobileTabId } from './mobileTabs';
 import { useSettingsStore } from '@/stores/settingsStore';
 import { useSessionStore } from '@/stores/sessionStore';
 import { useConnectionStore } from '@/stores/connectionStore';

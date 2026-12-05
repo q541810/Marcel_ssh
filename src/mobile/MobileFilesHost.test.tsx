@@ -123,7 +123,7 @@ import { useTransferStore } from '@/stores/transferStore';
 import { resetBackHandlers } from './backHandler';
 import { useFileClipboardStore } from '@/stores/fileClipboardStore';
 import { useFileNavStore } from '@/stores/fileNavStore';
-import { requestMobileTab } from './tabs';
+import { requestMobileTab } from '@/lib/mobileTabs';
 import { FILE_MANAGER_PATH_MEMORY_STORAGE_KEY } from '@/lib/fileManagerPathMemory';
 
 const SESSION = {

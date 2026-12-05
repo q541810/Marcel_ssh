@@ -46,7 +46,7 @@ import { useConnectionStore } from '@/stores/connectionStore';
 import { isDebugSession } from '@/lib/debugServer';
 import { loadRememberedPath, rememberPath } from '@/lib/fileManagerPathMemory';
 import { resolveHomeFallback } from '@/lib/sftpHomeFallback';
-import { requestMobileTab, type MobileTabId } from './tabs';
+import { requestMobileTab, type MobileTabId } from '@/lib/mobileTabs';
 import { useSessionStore } from '@/stores/sessionStore';
 import { useSettingsStore } from '@/stores/settingsStore';
 import { withForegroundKeepAlive } from './mobileBridge';

@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest';
-import { DEFAULT_MOBILE_TAB, MOBILE_TABS, isMobileTab } from './tabs';
+import { DEFAULT_MOBILE_TAB, MOBILE_TABS, isMobileTab } from './mobileTabs';
 
 describe('mobile tabs', () => {
   it('defaults to terminal tab', () => {

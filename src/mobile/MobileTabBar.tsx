@@ -1,5 +1,5 @@
 import { Bot, Folder, Settings, Terminal } from 'lucide-react';
-import { MOBILE_TABS, type MobileTabId } from './tabs';
+import { MOBILE_TABS, type MobileTabId } from '@/lib/mobileTabs';
 import { useTaskStore } from '@/stores/taskStore';
 import { useSyncStore } from '@/stores/syncStore';
 import { needsAttention } from '@/lib/syncModel';
