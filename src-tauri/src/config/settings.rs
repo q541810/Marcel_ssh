@@ -532,6 +532,17 @@ pub struct NotificationSettings {
     pub notification_volume: u8,
 }
 
+impl NotificationSettings {
+    pub(crate) fn flags(&self) -> crate::notification::NotificationFlags {
+        crate::notification::NotificationFlags {
+            agent_approval: self.agent_approval,
+            agent_question: self.agent_question,
+            agent_task_done: self.agent_task_done,
+            agent_task_failed: self.agent_task_failed,
+        }
+    }
+}
+
 fn default_volume() -> u8 {
     70
 }

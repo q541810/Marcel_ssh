@@ -342,7 +342,7 @@ impl AgentInteractionManager {
             let (ns, privacy_mode) = {
                 let settings = state.settings.read().await;
                 (
-                    settings.notification_settings.clone(),
+                    settings.notification_settings.flags(),
                     settings.privacy_mode,
                 )
             };
@@ -427,7 +427,7 @@ impl AgentInteractionManager {
             let (ns, privacy_mode) = {
                 let settings = state.settings.read().await;
                 (
-                    settings.notification_settings.clone(),
+                    settings.notification_settings.flags(),
                     settings.privacy_mode,
                 )
             };
@@ -503,7 +503,7 @@ impl AgentInteractionManager {
             send_notification(
                 app,
                 NotificationKind::AgentQuestion,
-                &settings.notification_settings,
+                &settings.notification_settings.flags(),
                 "需要 sudo 密码",
                 &body,
             );

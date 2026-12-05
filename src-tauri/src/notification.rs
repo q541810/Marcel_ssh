@@ -3,9 +3,6 @@ use tauri::AppHandle;
 #[cfg(any(mobile, all(desktop, not(windows))))]
 use tauri_plugin_notification::NotificationExt;
 
-#[cfg(mobile)]
-use crate::config::settings::MobileNotificationSettings;
-use crate::config::settings::NotificationSettings;
 #[cfg(desktop)]
 use crate::emit_event;
 
@@ -34,24 +31,21 @@ pub enum NotificationKind {
     AgentTaskFailed,
 }
 
-impl NotificationKind {
-    #[cfg(desktop)]
-    fn enabled(&self, ns: &NotificationSettings) -> bool {
-        match self {
-            Self::AgentApproval => ns.agent_approval,
-            Self::AgentQuestion => ns.agent_question,
-            Self::AgentTaskDone => ns.agent_task_done,
-            Self::AgentTaskFailed => ns.agent_task_failed,
-        }
-    }
+/// 当前平台的 Agent 通知开关。
+pub struct NotificationFlags {
+    pub agent_approval: bool,
+    pub agent_question: bool,
+    pub agent_task_done: bool,
+    pub agent_task_failed: bool,
+}
 
-    #[cfg(mobile)]
-    fn enabled_mobile(&self, ns: &MobileNotificationSettings) -> bool {
+impl NotificationKind {
+    fn enabled(&self, flags: &NotificationFlags) -> bool {
         match self {
-            Self::AgentApproval => ns.agent_approval,
-            Self::AgentQuestion => ns.agent_question,
-            Self::AgentTaskDone => ns.agent_task_done,
-            Self::AgentTaskFailed => ns.agent_task_failed,
+            Self::AgentApproval => flags.agent_approval,
+            Self::AgentQuestion => flags.agent_question,
+            Self::AgentTaskDone => flags.agent_task_done,
+            Self::AgentTaskFailed => flags.agent_task_failed,
         }
     }
 
@@ -131,18 +125,18 @@ pub(crate) fn show_toast<R: tauri::Runtime>(app: &tauri::AppHandle<R>, title: &s
 pub fn send_notification(
     app: &AppHandle,
     kind: NotificationKind,
-    ns: &NotificationSettings,
+    desktop_flags: &NotificationFlags,
     title: &str,
     body: &str,
 ) {
     #[cfg(mobile)]
     {
         send_notification_mobile(app, kind, title, body);
-        let _ = ns; // 桌面端专用参数，移动端忽略
+        let _ = desktop_flags;
     }
     #[cfg(desktop)]
     {
-        if !kind.enabled(ns) {
+        if !kind.enabled(desktop_flags) {
             return;
         }
         #[cfg(windows)]
@@ -169,14 +163,22 @@ fn send_notification_mobile(app: &AppHandle, kind: NotificationKind, title: &str
     // 注意：send_notification 被 agent_loop 等异步上下文调用，不能用 blocking_read()，
     // 否则 tokio worker 线程阻塞会 panic（"Cannot block the current thread from within a runtime"）。
     // try_read() 非阻塞，拿不到锁（极少数情况）就跳过本次通知，避免 panic。
-    let mobile_ns = match app.state::<crate::AppState>().settings.try_read() {
-        Ok(guard) => guard.mobile_notification_settings.clone(),
+    let flags = match app.state::<crate::AppState>().settings.try_read() {
+        Ok(guard) => {
+            let settings = &guard.mobile_notification_settings;
+            NotificationFlags {
+                agent_approval: settings.agent_approval,
+                agent_question: settings.agent_question,
+                agent_task_done: settings.agent_task_done,
+                agent_task_failed: settings.agent_task_failed,
+            }
+        }
         Err(_) => {
             log::warn!("[notification] 设置锁被占用，跳过本次通知: kind={:?}", kind);
             return;
         }
     };
-    if !kind.enabled_mobile(&mobile_ns) {
+    if !kind.enabled(&flags) {
         log::debug!("[notification] 事件 {:?} 被移动端设置关闭，跳过", kind);
         return;
     }

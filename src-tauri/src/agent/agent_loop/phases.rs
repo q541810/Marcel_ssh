@@ -559,7 +559,7 @@ pub(super) async fn request_round_reply(
                 },
             );
             if !is_subtask {
-                let ns = state.settings.read().await.notification_settings.clone();
+                let ns = state.settings.read().await.notification_settings.flags();
                 let body = format!("错误信息: {}", err_msg.lines().next().unwrap_or(&err_msg));
                 send_notification(
                     app,
@@ -642,7 +642,7 @@ pub(super) async fn finish_text_reply(
                 },
             );
             if !is_subtask {
-                let ns = state.settings.read().await.notification_settings.clone();
+                let ns = state.settings.read().await.notification_settings.flags();
                 send_notification(
                     app,
                     NotificationKind::AgentTaskFailed,
@@ -812,7 +812,7 @@ pub(super) async fn finish_turn(
     emit_final_plan_normalized(app, state, task_id);
     emit_event(app, event_name, StreamEvent::Done);
     if !is_subtask {
-        let ns = state.settings.read().await.notification_settings.clone();
+        let ns = state.settings.read().await.notification_settings.flags();
         send_notification(
             app,
             NotificationKind::AgentTaskDone,
@@ -901,7 +901,7 @@ pub(super) async fn report_max_rounds_exceeded(
         },
     );
     if !is_subtask {
-        let ns = state.settings.read().await.notification_settings.clone();
+        let ns = state.settings.read().await.notification_settings.flags();
         send_notification(
             app,
             NotificationKind::AgentTaskFailed,
