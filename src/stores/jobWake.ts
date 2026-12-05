@@ -54,11 +54,7 @@ function isSettled(job: JobInfo): boolean {
 /**
  * 取某条会话的 SSH 会话状态（是否需要给它开轮）。
  *
- * **惰性 import**：`sessionStore` 静态引入了终端单例（`TerminalInstanceManager`），
- * 而 xterm 在 import 阶段就取 `self` —— 本模块被 `agentStreamManager` 静态引用，
- * 静态引 sessionStore 会把 xterm 拖进每一个 import 它们的测试文件的 import 图，
- * 在 node 环境下直接 `self is not defined`（实测：11 个测试文件加载失败）。
- * 这里用动态 import 把这条边留在运行时，代价是一次已缓存的模块解析。
+ * 只在处理作业唤醒时加载会话仓。
  */
 async function sessionIsConnected(sessionId: string): Promise<{
   connected: boolean;

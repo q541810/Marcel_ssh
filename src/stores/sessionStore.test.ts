@@ -1,16 +1,7 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
-vi.mock('@/components/terminal/TerminalInstanceManager', () => ({
-  terminalInstanceManager: {
-    prepareReconnect: vi.fn(),
-    onReconnected: vi.fn(),
-    showDisconnectBanner: vi.fn(),
-    setStdinEnabled: vi.fn(),
-  },
-}));
-
 import { useSessionStore } from '@/stores/sessionStore';
-import { terminalInstanceManager } from '@/components/terminal/TerminalInstanceManager';
+import { registerTerminalSessionView } from '@/lib/terminalSessionView';
 import * as tauri from '@/lib/tauri';
 import type { ConnectionConfig } from '@/lib/types';
 
@@ -128,17 +119,29 @@ describe('sessionStore', () => {
     });
 
     it('复用失败槽位时清掉"横幅已显示"标记（否则第二次失败在终端里什么都不显示）', async () => {
-      sshConnect.mockRejectedValue('失败');
-      const config = { ...makeConfig(), connectionId: 'conn-1' };
+      const prepareReconnect = vi.fn();
+      const unregister = registerTerminalSessionView({
+        prepareReconnect,
+        onReconnected: vi.fn(),
+        showDisconnectBanner: vi.fn(),
+        setStdinEnabled: vi.fn(),
+        isAlternateScreen: () => false,
+        focus: vi.fn(),
+      });
+      try {
+        sshConnect.mockRejectedValue('失败');
+        const config = { ...makeConfig(), connectionId: 'conn-1' };
 
-      await expect(useSessionStore.getState().connect(config)).rejects.toBe('失败');
-      const firstId = useSessionStore.getState().activeSessionId;
-      await expect(useSessionStore.getState().connect(config)).rejects.toBe('失败');
+        await expect(useSessionStore.getState().connect(config)).rejects.toBe('失败');
+        const firstId = useSessionStore.getState().activeSessionId;
+        await expect(useSessionStore.getState().connect(config)).rejects.toBe('失败');
 
-      // 第一次是新建槽位，第二次才是复用；复用必须触发一次 prepareReconnect
-      expect(vi.mocked(terminalInstanceManager.prepareReconnect)).toHaveBeenCalledWith(
-        firstId,
-      );
+        // 第一次是新建槽位，第二次才是复用；复用必须触发一次 prepareReconnect
+        expect(prepareReconnect).toHaveBeenCalledTimes(1);
+        expect(prepareReconnect).toHaveBeenCalledWith(firstId);
+      } finally {
+        unregister();
+      }
     });
 
     it('不同连接的失败各自留一个标签，不会互相顶掉', async () => {

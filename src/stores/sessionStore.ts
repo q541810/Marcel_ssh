@@ -5,9 +5,9 @@ import * as tauri from "@/lib/tauri";
 import { getErrorMessage } from "@/lib/errors";
 import { formatConnLabel } from "@/lib/privacy";
 import { DEBUG_SERVER_ID, isDebugConnection, isDebugSession } from "@/lib/debugServer";
+import { getTerminalSessionView } from "@/lib/terminalSessionView";
 import { useSettingsStore } from "./settingsStore";
 import { useConnectionStore } from "./connectionStore";
-import { terminalInstanceManager } from "@/components/terminal/TerminalInstanceManager";
 
 interface SessionState {
   sessions: Record<string, Session>;
@@ -65,7 +65,7 @@ function allocateSessionSlot(
 ): string {
   const reused = failedSessionIdFor(sessions, connectionId);
   if (!reused) return crypto.randomUUID();
-  terminalInstanceManager.prepareReconnect(reused);
+  getTerminalSessionView()?.prepareReconnect(reused);
   return reused;
 }
 
@@ -301,7 +301,7 @@ export const useSessionStore = create<SessionState>((set, get) => ({
       throw new Error(`会话不存在: ${sessionId}`);
     }
     if (isDebugSession(sessionId)) {
-      terminalInstanceManager.onReconnected(sessionId);
+      getTerminalSessionView()?.onReconnected(sessionId);
       set((state) => ({
         sessions: {
           ...state.sessions,
@@ -327,7 +327,7 @@ export const useSessionStore = create<SessionState>((set, get) => ({
       },
     }));
     // Allow a new failure banner if reconnect fails; keep stdin disabled
-    terminalInstanceManager.prepareReconnect(sessionId);
+    getTerminalSessionView()?.prepareReconnect(sessionId);
     tauri.forgetRemoteOs(sessionId);
 
     try {
@@ -335,7 +335,7 @@ export const useSessionStore = create<SessionState>((set, get) => ({
       await attachSessionStatusListener(sessionId);
       await reconcileSessionSnapshot(sessionId);
       identifyRemotePlatform(sessionId, connectionId);
-      terminalInstanceManager.onReconnected(sessionId);
+      getTerminalSessionView()?.onReconnected(sessionId);
       set((state) => {
         const existing = state.sessions[sessionId];
         if (!existing) return state;
@@ -363,7 +363,7 @@ export const useSessionStore = create<SessionState>((set, get) => ({
         };
       });
       // Connect failed before a live session — still show banner + disable stdin
-      terminalInstanceManager.showDisconnectBanner(
+      getTerminalSessionView()?.showDisconnectBanner(
         sessionId,
         "error",
         errorMessage,
@@ -415,17 +415,17 @@ export const useSessionStore = create<SessionState>((set, get) => ({
     if (status === "disconnected" && prev !== "disconnected") {
       const reason = errorMessage?.trim() || "连接已关闭";
       const kind = reason === "已主动断开连接" ? "manual" : "disconnected";
-      terminalInstanceManager.showDisconnectBanner(sessionId, kind, reason);
+      getTerminalSessionView()?.showDisconnectBanner(sessionId, kind, reason);
     } else if (status === "error" && prev !== "error") {
-      terminalInstanceManager.showDisconnectBanner(
+      getTerminalSessionView()?.showDisconnectBanner(
         sessionId,
         "error",
         errorMessage?.trim() || "未知错误",
       );
     } else if (status === "connected" && prev !== "connected") {
-      terminalInstanceManager.onReconnected(sessionId);
+      getTerminalSessionView()?.onReconnected(sessionId);
     } else if (status === "connecting") {
-      terminalInstanceManager.setStdinEnabled(sessionId, false);
+      getTerminalSessionView()?.setStdinEnabled(sessionId, false);
     }
 
     set((state) => {

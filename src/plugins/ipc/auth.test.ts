@@ -9,18 +9,6 @@ vi.mock('@/lib/tauri', () => ({
   pluginList: vi.fn(),
 }));
 
-// sessionStore → TerminalInstanceManager → @xterm/* 在 node 环境会因 `self`
-// 未定义而崩溃。commandRegistry 间接依赖 sessionStore，这里 mock 掉以让
-// 测试可在 node 下运行。
-vi.mock('@/stores/sessionStore', () => ({
-  useSessionStore: {
-    getState: () => ({ sessions: {}, activeSessionId: null }),
-  },
-}));
-vi.mock('@/components/terminal/TerminalInstanceManager', () => ({
-  terminalInstanceManager: { getTerminal: vi.fn(), onTerminalCreated: vi.fn() },
-}));
-
 const helloManifest: PluginManifest = {
   id: 'hello',
   version: '0.1.0',

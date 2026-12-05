@@ -322,10 +322,8 @@ export const ARCHITECTURE: Record<Side, SidePolicy> = {
     upward: [
       { from: 'hooks', to: 'components', note: '5 个 hook 直接用界面组件：设置动作上下文、密码弹窗、主机指纹冲突弹窗、文件树模型、消息视图状态' },
       { from: 'hooks', to: 'mobile', note: 'hook 用移动端的保活桥与返回键登记' },
-      { from: 'lib', to: 'components', note: 'fileNav 用终端实例管理器' },
       { from: 'lib', to: 'stores', note: '引导、文件导航、各类跳转等 lib 模块直接读 store' },
       { from: 'plugins', to: 'components', note: '内置视图表把插件入口直接挂到桌面组件上' },
-      { from: 'stores', to: 'components', note: '会话仓用终端实例管理器' },
     ],
     deepAccess: [],
   },

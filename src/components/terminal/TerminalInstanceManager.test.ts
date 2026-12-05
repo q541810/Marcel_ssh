@@ -123,6 +123,7 @@ vi.mock('@/stores/settingsStore', () => ({
 }));
 
 import { PENDING_WAKE_CHARS } from '@/lib/terminalHibernation';
+import { getTerminalSessionView } from '@/lib/terminalSessionView';
 import { terminalInstanceManager as mgr } from './TerminalInstanceManager';
 
 const { FakeTerminal } = h;
@@ -356,8 +357,9 @@ describe('休眠期间的状态与事件', () => {
   it('休眠中的断开横幅排进队列，唤醒后出现在历史末尾，且只出一次', async () => {
     await backgroundSession('s1', 'prompt$ ');
     await mgr.hibernate('s1');
-    mgr.showDisconnectBanner('s1', 'disconnected', '网络连接已中断');
-    mgr.showDisconnectBanner('s1', 'disconnected', '网络连接已中断');
+    const view = getTerminalSessionView()!;
+    view.showDisconnectBanner('s1', 'disconnected', '网络连接已中断');
+    view.showDisconnectBanner('s1', 'disconnected', '网络连接已中断');
     await mgr.wake('s1');
     await settle();
     const text = lastTerm().content;

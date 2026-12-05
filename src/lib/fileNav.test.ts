@@ -27,7 +27,9 @@ vi.mock('@/stores/sessionConversationBindingManager', () => ({
   sessionConversationBindingManager: { findOccupyingSession: () => null },
 }));
 
-import { canShowFileManager, runFileAction } from './fileNav';
+import { canShowFileManager, cdInTerminal, runFileAction } from './fileNav';
+import { sendCdToTerminal } from './fileShellActions';
+import { registerTerminalSessionView } from './terminalSessionView';
 import { registerBottomPanelHost, OPEN_BOTTOM_TAB_EVENT } from './bottomPanelNav';
 import { OPEN_AGENT_PANEL_EVENT } from './agentPanelNav';
 import { reportMobileTab, MOBILE_SWITCH_TAB_EVENT, type MobileTabId } from './mobileTabs';
@@ -74,6 +76,31 @@ beforeEach(() => {
 afterEach(() => {
   for (const [name, fn] of listeners.splice(0)) window.removeEventListener(name, fn);
   reportMobileTab('terminal');
+});
+
+it('终端在全屏程序里时不发送 cd，退出全屏后发送并聚焦对应会话', async () => {
+  const focus = vi.fn();
+  const isAlternateScreen = vi.fn((id: string) => id === 's1');
+  const unregister = registerTerminalSessionView({
+    prepareReconnect: vi.fn(),
+    onReconnected: vi.fn(),
+    showDisconnectBanner: vi.fn(),
+    setStdinEnabled: vi.fn(),
+    isAlternateScreen,
+    focus,
+  });
+  try {
+    expect(await cdInTerminal('s1', '/srv/app')).toContain('终端正在运行全屏程序');
+    expect(sendCdToTerminal).not.toHaveBeenCalled();
+    expect(focus).not.toHaveBeenCalled();
+
+    isAlternateScreen.mockReturnValue(false);
+    expect(await cdInTerminal('s1', '/srv/app')).toBeNull();
+    expect(sendCdToTerminal).toHaveBeenCalledWith('s1', '/srv/app');
+    expect(focus).toHaveBeenCalledWith('s1');
+  } finally {
+    unregister();
+  }
 });
 
 describe('canShowFileManager（桌面）', () => {

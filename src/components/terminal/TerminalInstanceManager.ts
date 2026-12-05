@@ -24,6 +24,7 @@ import {
   type PackedSnapshot,
 } from '@/lib/terminalHibernation';
 import { isUsableFitSize } from '@/lib/terminalFitGuard';
+import { registerTerminalSessionView, type TerminalDisconnectKind } from '@/lib/terminalSessionView';
 import { useSettingsStore } from '@/stores/settingsStore';
 import { attachClickLocate } from './terminalClickLocate';
 import { DEBUG_SERVER_PROMPT, isDebugSession } from '@/lib/debugServer';
@@ -724,7 +725,7 @@ class TerminalInstanceManager {
    */
   showDisconnectBanner(
     sessionId: string,
-    kind: 'disconnected' | 'error' | 'manual',
+    kind: TerminalDisconnectKind,
     detail: string,
   ) {
     const instance = this.instances.get(sessionId);
@@ -776,3 +777,13 @@ class TerminalInstanceManager {
 }
 
 export const terminalInstanceManager = new TerminalInstanceManager();
+
+// 终端实例可以比 React 视图活得久，登记跟随管理器而不跟随组件挂载。
+registerTerminalSessionView({
+  prepareReconnect: (id) => terminalInstanceManager.prepareReconnect(id),
+  onReconnected: (id) => terminalInstanceManager.onReconnected(id),
+  showDisconnectBanner: (id, kind, detail) => terminalInstanceManager.showDisconnectBanner(id, kind, detail),
+  setStdinEnabled: (id, enabled) => terminalInstanceManager.setStdinEnabled(id, enabled),
+  isAlternateScreen: (id) => terminalInstanceManager.get(id)?.terminal?.buffer.active.type === 'alternate',
+  focus: (id) => terminalInstanceManager.get(id)?.terminal?.focus(),
+});

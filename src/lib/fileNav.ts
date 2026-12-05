@@ -21,6 +21,7 @@ import { copyText } from '@/lib/copyText';
 import { getErrorMessage } from '@/lib/errors';
 import { sftpHomeDir, sftpListDir, revealLocalPath } from '@/lib/tauri';
 import { sendCdToTerminal } from '@/lib/fileShellActions';
+import { getTerminalSessionView } from '@/lib/terminalSessionView';
 import {
   defaultFileAction,
   fileBaseName,
@@ -166,15 +167,12 @@ export function findProjectRoot(
 
 /** 往会话终端敲 `cd`。返回错误文案（null = 成功）。全屏程序占着终端时拒绝，免得把命令敲进 vim。 */
 export async function cdInTerminal(sessionId: string, dir: string): Promise<string | null> {
-  // 动态引入：xterm 只在真要敲命令时才需要，别让每个会渲染路径芯片的模块都背上它
-  const { terminalInstanceManager } = await import('@/components/terminal/TerminalInstanceManager');
-  const terminal = terminalInstanceManager.get(sessionId)?.terminal;
-  if (terminal?.buffer.active.type === 'alternate') {
+  if (getTerminalSessionView()?.isAlternateScreen(sessionId)) {
     return '终端正在运行全屏程序（vim、less、tmux 等），暂不能切换目录，请先退出再试';
   }
   try {
     await sendCdToTerminal(sessionId, dir);
-    terminalInstanceManager.get(sessionId)?.terminal?.focus();
+    getTerminalSessionView()?.focus(sessionId);
     return null;
   } catch (err) {
     return `在终端中打开失败：${getErrorMessage(err)}`;

@@ -1,0 +1,24 @@
+/** 终端宿主向会话状态和文件导航提供的操作。没有宿主时，视图操作可以略过。 */
+export interface TerminalSessionView {
+  prepareReconnect(sessionId: string): void;
+  onReconnected(sessionId: string): void;
+  showDisconnectBanner(sessionId: string, kind: TerminalDisconnectKind, detail: string): void;
+  setStdinEnabled(sessionId: string, enabled: boolean): void;
+  isAlternateScreen(sessionId: string): boolean;
+  focus(sessionId: string): void;
+}
+
+export type TerminalDisconnectKind = 'disconnected' | 'error' | 'manual';
+
+let current: TerminalSessionView | undefined;
+
+export function registerTerminalSessionView(view: TerminalSessionView): () => void {
+  current = view;
+  return () => {
+    if (current === view) current = undefined;
+  };
+}
+
+export function getTerminalSessionView(): TerminalSessionView | undefined {
+  return current;
+}
