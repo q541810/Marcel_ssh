@@ -1,7 +1,6 @@
 import type { AgentTask, JobInfo } from '@/lib/types';
-import type { AgentVisualStatus } from '@/components/agent/AgentStatusIndicator';
 import { useConversationStore } from '@/stores/conversationStore';
-import { isTaskActive, isTaskAlive, isTaskBusy } from '@/lib/agentStatus';
+import { isTaskActive, isTaskAlive, isTaskBusy, type AgentVisualStatus } from '@/lib/agentStatus';
 import type { ReadInterruptedJobs } from '@/lib/jobReadState';
 
 /**

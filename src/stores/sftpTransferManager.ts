@@ -3,7 +3,7 @@ import { formatSize } from "@/lib/sftp-helpers";
 import {
   formatFolderUploadStatus,
   type FolderStatusPayload,
-} from "@/hooks/sftpUploadStatus";
+} from "@/lib/sftpUploadStatus";
 import { useTransferStore } from "./transferStore";
 import { initTransferScheduler } from "./transferScheduler";
 import { flyToTransferCenter } from "./transferFlyAnimation";

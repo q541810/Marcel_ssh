@@ -1,5 +1,5 @@
 import { create } from 'zustand';
-import type { FolderUploadPhase } from '@/hooks/sftpUploadStatus';
+import type { FolderUploadPhase } from '@/lib/sftpUploadStatus';
 
 export type TransferKind = 'upload' | 'folder-upload' | 'download';
 

@@ -1,12 +1,5 @@
 import React from 'react';
-
-export type AgentVisualStatus =
-  | 'running'
-  | 'waiting_approval'
-  /** 子 agent 在向主 agent 提问、等回答（只用于单个任务的卡片，不参与对话 / 会话级聚合）。 */
-  | 'asking_parent'
-  | 'unread_completed'
-  | 'idle';
+import type { AgentVisualStatus } from '@/lib/agentStatus';
 
 interface AgentStatusIndicatorProps {
   status: AgentVisualStatus;

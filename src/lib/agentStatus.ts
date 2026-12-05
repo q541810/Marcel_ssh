@@ -32,6 +32,14 @@
 
 import type { AgentStatus } from '@/lib/types';
 
+export type AgentVisualStatus =
+  | 'running'
+  | 'waiting_approval'
+  /** 子 agent 在向主 agent 提问、等回答（只用于单个任务的卡片，不参与对话 / 会话级聚合）。 */
+  | 'asking_parent'
+  | 'unread_completed'
+  | 'idle';
+
 /**
  * 任务正在消耗算力（planning / executing）。
  *
