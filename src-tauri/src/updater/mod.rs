@@ -79,6 +79,9 @@ pub enum UpdateState {
     Available {
         version: String,
         release_url: String,
+        /// 最新一版的更新说明（Markdown 原文）。旧 latest.json 没有说明时为
+        /// `None`，前端照旧只提示版本号。只用于显示，不参与任何决策。
+        notes: Option<String>,
     },
     Downloading {
         version: String,
@@ -86,8 +89,11 @@ pub enum UpdateState {
         total: u64,
     },
     /// 校验通过待装：退出后自动静默安装。
+    /// `notes` 是「已下载的这一版」的更新说明——用户正是在这里决定装不装，
+    /// 说明要跟着包一起走（下载时写进 `pending.json`，重启后随包一起恢复）。
     Ready {
         version: String,
+        notes: Option<String>,
     },
     /// 自动更新失败：药丸一次性提示后可关闭，行为降级为手动下载。
     Failed {
@@ -100,6 +106,8 @@ pub enum UpdateState {
 struct PendingInstall {
     version: String,
     installer_path: PathBuf,
+    /// 下载这一版时拿到的更新说明，供重启后恢复 `Ready` 时继续展示。
+    notes: Option<String>,
 }
 
 /// `pending.json`：下载成功后写入，供下次启动恢复未装上的安装包。
@@ -110,6 +118,10 @@ struct PendingUpdateMeta {
     sha256: String,
     #[serde(default)]
     signature: String,
+    /// 旧版客户端写出的 `pending.json` 没有这个字段：缺省为 `None`（照旧只显示
+    /// 版本号），不能因为少一个只用于显示的字段就丢弃一个已经校验过的安装包。
+    #[serde(default)]
+    notes: Option<String>,
 }
 
 struct UpdaterInner {
@@ -229,6 +241,7 @@ pub fn init(app: &AppHandle) {
         Some(p) => (
             UpdateState::Ready {
                 version: p.version.clone(),
+                notes: p.notes.clone(),
             },
             Some(p.clone()),
         ),
@@ -405,6 +418,7 @@ async fn tick(app: &AppHandle) {
             Some(UpdateState::Available {
                 version: rel.version.clone(),
                 release_url: rel.release_url.clone(),
+                notes: rel.notes.clone(),
             })
         }),
         TickAction::StartDownload(rel) => {
@@ -445,7 +459,7 @@ fn decide_tick(
     has_update: bool,
     auto_download: bool,
 ) -> TickAction {
-    if let UpdateState::Ready { version } = current {
+    if let UpdateState::Ready { version, .. } = current {
         if !has_update {
             return TickAction::KeepCurrent;
         }
@@ -658,7 +672,7 @@ pub async fn start_update_download_impl(app: &AppHandle) -> Result<(), AppError>
             return Ok(()); // 幂等：已在下载
         }
         match &inner.state {
-            UpdateState::Ready { version } => Some(version.clone()),
+            UpdateState::Ready { version, .. } => Some(version.clone()),
             _ => None,
         }
     };
@@ -819,15 +833,17 @@ async fn run_download_task(app: &AppHandle, offer: &LatestRelease) {
         Ok(DownloadOutcome::Done(path)) => {
             log::info!("更新包就绪: {}", path.display());
             let version = version_for_state;
+            let notes = offer.notes.clone();
             apply_state(app, |inner| {
                 inner.pending = Some(PendingInstall {
                     version: version.clone(),
                     installer_path: path.clone(),
+                    notes: notes.clone(),
                 });
                 // 清掉可能刚落下的取消请求：包已经完整下好并校验通过，
                 // 留着会把下一次下载掐死在第一个 chunk。
                 inner.cancel_requested = false;
-                Some(UpdateState::Ready { version })
+                Some(UpdateState::Ready { version, notes })
             });
         }
         Ok(DownloadOutcome::Cancelled) => {
@@ -989,6 +1005,7 @@ async fn run_download_in(
         file_name: file_name.clone(),
         sha256: expected_hash,
         signature: offer.assets.signature.clone().unwrap_or_default(),
+        notes: offer.notes.clone(),
     };
     let meta_json =
         serde_json::to_string(&meta).map_err(|e| format!("无法序列化更新元数据: {}", e))?;
@@ -1238,6 +1255,7 @@ fn cleanup_update_dir_with(
         Some(PendingInstall {
             version: meta.version,
             installer_path,
+            notes: meta.notes,
         })
     } else {
         let _ = std::fs::remove_file(&installer_path);
@@ -1316,6 +1334,7 @@ mod tests {
         LatestRelease {
             version: v.into(),
             release_url: "https://example.com/tag".into(),
+            notes: None,
             assets: if ready {
                 release_assets("sig")
             } else {
@@ -1335,6 +1354,7 @@ mod tests {
         let available = serde_json::to_string(&UpdateState::Available {
             version: "1.5.0".into(),
             release_url: "https://example.com/tag/v1.5.0".into(),
+            notes: Some("## 更新内容".into()),
         })
         .expect("serialize");
         assert!(
@@ -1344,6 +1364,12 @@ mod tests {
         );
         assert!(available.contains("\"releaseUrl\""), "{}", available);
         assert!(!available.contains("release_url"), "{}", available);
+        // 更新说明同样走驼峰：前端读的是 `notes`，写成别的名字界面就不显示说明
+        assert!(
+            available.contains("\"notes\":\"## 更新内容\""),
+            "{}",
+            available
+        );
 
         assert_eq!(
             serde_json::to_string(&UpdateState::Idle).unwrap(),
@@ -1362,6 +1388,7 @@ mod tests {
         );
         let ready = serde_json::to_string(&UpdateState::Ready {
             version: "1.5.0".into(),
+            notes: None,
         })
         .unwrap();
         assert!(ready.contains("\"status\":\"ready\""), "{}", ready);
@@ -1453,6 +1480,7 @@ mod tests {
             file_name: file_name.into(),
             sha256: hash,
             signature: String::new(), // 没有签名
+            notes: None,
         };
         write_file(
             &dir.join(PENDING_FILE_NAME),
@@ -1501,6 +1529,7 @@ mod tests {
         let current = UpdateState::Available {
             version: "1.5.0".into(),
             release_url: "https://example.com".into(),
+            notes: None,
         };
         assert!(matches!(
             decide_tick(&current, &offer("1.4.0", true), false, true),
@@ -1512,6 +1541,7 @@ mod tests {
     fn decide_ready_kept_unless_newer_version() {
         let current = UpdateState::Ready {
             version: "1.5.0".into(),
+            notes: None,
         };
         // 相同/更低版本 → 保持
         assert!(matches!(
@@ -1588,6 +1618,7 @@ mod tests {
             file_name: file_name.clone(),
             sha256: hash,
             signature: String::new(),
+            notes: None,
         };
         write_file(
             &dir.join(PENDING_FILE_NAME),
@@ -1618,6 +1649,7 @@ mod tests {
             file_name: file_name.clone(),
             sha256: hash,
             signature: String::new(),
+            notes: None,
         };
         write_file(
             &dir.join(PENDING_FILE_NAME),
@@ -1647,6 +1679,7 @@ mod tests {
             file_name: file_name.clone(),
             sha256: "deadbeef".into(),
             signature: String::new(),
+            notes: None,
         };
         write_file(
             &dir.join(PENDING_FILE_NAME),
@@ -1675,6 +1708,7 @@ mod tests {
             file_name: file_name.clone(),
             sha256: hash,
             signature: String::new(),
+            notes: None,
         };
         write_file(
             &dir.join(PENDING_FILE_NAME),
@@ -1683,6 +1717,66 @@ mod tests {
 
         let restored = cleanup_update_dir(dir, &semver::Version::from_str("1.4.0").unwrap());
         assert!(restored.is_some());
+    }
+
+    /// 旧版客户端写出的 `pending.json`（没有 `notes` 字段）仍要照常恢复：
+    /// 更新说明只用于显示，缺了它不能连一个已经校验过的安装包也一起丢掉。
+    #[test]
+    fn cleanup_restores_pending_written_by_older_client() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let payload = b"installer-bytes";
+        let hash = format!("{:x}", Sha256::digest(payload));
+        let file_name = installer_file_name("1.5.0");
+        write_file(&dir.join(&file_name), payload);
+        // 逐字模拟旧格式：没有 notes 键。不能拿结构体序列化来造这份文件 ——
+        // 那样总会带上新字段，测不到「读旧文件」这条路径。
+        write_file(
+            &dir.join(PENDING_FILE_NAME),
+            format!(
+                r#"{{"version":"1.5.0","file_name":"{file_name}","sha256":"{hash}","signature":""}}"#
+            )
+            .as_bytes(),
+        );
+
+        let restored = cleanup_update_dir_with(
+            dir,
+            &semver::Version::from_str("1.4.0").unwrap(),
+            &|_, _| true,
+        )
+        .expect("旧格式的 pending.json 必须仍能恢复");
+        assert_eq!(restored.version, "1.5.0");
+        assert!(restored.notes.is_none());
+        assert!(restored.installer_path.is_file());
+    }
+
+    /// 下载时记下的更新说明随 `pending.json` 走：写出去再读回来必须一字不差，
+    /// 重启后「已就绪」才还能显示这一版的更新内容。
+    #[test]
+    fn pending_meta_round_trips_notes() {
+        let notes = "## 桌面端\n\n### 新功能\n- 示例";
+        let meta = PendingUpdateMeta {
+            version: "1.5.0".into(),
+            file_name: installer_file_name("1.5.0"),
+            sha256: "abc".into(),
+            signature: String::new(),
+            notes: Some(notes.into()),
+        };
+        let bytes = serde_json::to_vec(&meta).unwrap();
+        let back: PendingUpdateMeta = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(back.notes.as_deref(), Some(notes));
+
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        write_file(&dir.join(&meta.file_name), b"installer-bytes");
+        write_file(&dir.join(PENDING_FILE_NAME), &bytes);
+        let restored = cleanup_update_dir_with(
+            dir,
+            &semver::Version::from_str("1.4.0").unwrap(),
+            &|_, _| true,
+        )
+        .expect("带更新说明的 pending.json 必须恢复");
+        assert_eq!(restored.notes.as_deref(), Some(notes));
     }
 
     /// 安装包文件名必须由版本号按平台推导（两处硬编码会漂移）。
@@ -1752,6 +1846,7 @@ mod tests {
             file_name: "../outside.bin".into(),
             sha256: format!("{:x}", Sha256::digest(b"do-not-delete")),
             signature: String::new(),
+            notes: None,
         };
         write_file(
             &dir.join(PENDING_FILE_NAME),
@@ -1900,10 +1995,12 @@ mod tests {
         let path = tmp.path().join("Marcel-SSH_1.5.0_x64-setup.exe");
         let ready = UpdateState::Ready {
             version: "1.5.0".into(),
+            notes: None,
         };
         let install = PendingInstall {
             version: "1.5.0".into(),
             installer_path: path.clone(),
+            notes: None,
         };
 
         // 文件不在 → 就绪态过期
@@ -1922,6 +2019,7 @@ mod tests {
         let install = PendingInstall {
             version: "1.5.0".into(),
             installer_path: path,
+            notes: None,
         };
         assert!(!ready_is_stale(&UpdateState::Idle, None));
         assert!(!ready_is_stale(&UpdateState::Idle, Some(&install)));
@@ -1929,6 +2027,7 @@ mod tests {
             &UpdateState::Available {
                 version: "1.5.0".into(),
                 release_url: "https://example.com".into(),
+                notes: None,
             },
             Some(&install),
         ));
@@ -2007,6 +2106,7 @@ mod update_gate {
         LatestRelease {
             version: VERSION.to_string(),
             release_url: "https://example.com/tag/v9.9.9".to_string(),
+            notes: None,
             assets: ReleaseAssets {
                 installer_url: Some(url.to_string()),
                 installer_mirrors: Vec::new(),
@@ -2136,18 +2236,16 @@ mod update_gate {
         let (base, hits) = spawn_server(200, TEST_PAYLOAD.len(), TEST_PAYLOAD.to_vec()).await;
         let tmp = tempfile::tempdir().unwrap();
         let dir = tmp.path();
-        let result = run_offer(
-            dir,
-            &offer(
-                &format!("{base}/pkg"),
-                Some(&sha_of(TEST_PAYLOAD)),
-                Some(TEST_PAYLOAD.len() as u64),
-                Some(TEST_SIG_WRAP_B64),
-            ),
-            Some(&test_pubkey_line()),
-        )
-        .await
-        .expect("签名正确的包必须就绪");
+        let mut release = offer(
+            &format!("{base}/pkg"),
+            Some(&sha_of(TEST_PAYLOAD)),
+            Some(TEST_PAYLOAD.len() as u64),
+            Some(TEST_SIG_WRAP_B64),
+        );
+        release.notes = Some("## 更新内容\n- 示例".into());
+        let result = run_offer(dir, &release, Some(&test_pubkey_line()))
+            .await
+            .expect("签名正确的包必须就绪");
 
         assert_eq!(
             std::fs::read(&result).unwrap(),
@@ -2165,6 +2263,11 @@ mod update_gate {
         assert_eq!(
             meta.signature, TEST_SIG_WRAP_B64,
             "pending 要留签名供启动时复验"
+        );
+        assert_eq!(
+            meta.notes.as_deref(),
+            Some("## 更新内容\n- 示例"),
+            "这一版的更新说明要随包落库，重启后「已就绪」才能继续显示"
         );
         assert_eq!(
             dir_entries(dir),
@@ -2426,6 +2529,7 @@ mod update_gate {
             file_name: file_name.clone(),
             sha256: sha_of(TEST_PAYLOAD),
             signature: TEST_SIG_WRAP_B64.to_string(),
+            notes: None,
         };
         std::fs::write(
             dir.join(PENDING_FILE_NAME),

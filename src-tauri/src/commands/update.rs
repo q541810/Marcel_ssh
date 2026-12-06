@@ -22,6 +22,9 @@ pub struct UpdateCheckResult {
     pub sha256: Option<String>,
     /// 安装包字节数。
     pub size: Option<u64>,
+    /// 最新一版的更新说明（latest.json 的 `notes`，Markdown 原文）。旧 latest.json
+    /// 没有这个字段 → `None`，前端照旧只提示版本号。
+    pub notes: Option<String>,
 }
 
 /// 运行平台的安装包类型。
@@ -84,6 +87,9 @@ pub struct ReleaseAssets {
 pub struct LatestRelease {
     pub version: String,
     pub release_url: String,
+    /// 最新一版的更新说明（Markdown 原文），与 `version` 取自同一个对象。
+    /// **只用于显示，不参与任何决策**：它不在安装包签名的保护范围内。
+    pub notes: Option<String>,
     pub assets: ReleaseAssets,
 }
 
@@ -110,6 +116,21 @@ impl LatestRelease {
     }
 }
 
+/// 版本号与更新说明的来源对象：桌面 = 顶层；Android = `android` 对象，缺失或不是
+/// 对象时回退顶层（旧 latest.json 没有平台分离，回退后等价）。
+///
+/// 两样必须取自**同一个对象**：说明写的是哪一版的改动，取决于它和哪个版本号放在一起。
+fn version_target(latest: &serde_json::Value, is_android: bool) -> &serde_json::Value {
+    if is_android {
+        latest
+            .get("android")
+            .filter(|v| v.is_object())
+            .unwrap_or(latest)
+    } else {
+        latest
+    }
+}
+
 /// Pick the latest version info for the running platform from `latest.json`.
 ///
 /// Desktop reads the top-level `version` / `release_url`. Android reads the
@@ -124,19 +145,30 @@ fn pick_latest(latest: &serde_json::Value, is_android: bool) -> (String, String)
             .to_string()
     };
 
-    let target = if is_android {
-        latest
-            .get("android")
-            .filter(|v| v.is_object())
-            .unwrap_or(latest)
-    } else {
-        latest
-    };
+    let target = version_target(latest, is_android);
 
     (
         read(target, "version", ""),
         read(target, "release_url", DEFAULT_RELEASE_URL),
     )
+}
+
+/// 更新说明的长度上限（UTF-8 字节）。一份说明通常只有几 KB；上限只为挡住被篡改的
+/// 镜像塞进来的一段超大文本——它会原样进入状态事件、`pending.json` 和界面。
+const MAX_NOTES_BYTES: usize = 64 * 1024;
+
+/// 读取更新说明（Markdown 原文）。缺失、空白或超长一律当作「没有说明」：
+/// 说明只是给人看的附加内容，它有问题不该影响「有没有更新、能不能装」。
+fn pick_notes(target: &serde_json::Value) -> Option<String> {
+    let notes = target.get("notes").and_then(|x| x.as_str())?.trim();
+    if notes.is_empty() {
+        return None;
+    }
+    if notes.len() > MAX_NOTES_BYTES {
+        log::warn!("latest.json 的 notes 超过 {} 字节，已忽略", MAX_NOTES_BYTES);
+        return None;
+    }
+    Some(notes.to_string())
 }
 
 /// 资产字段的来源对象：**严格按平台**。
@@ -196,6 +228,7 @@ fn release_from(latest: &serde_json::Value, is_android: bool) -> LatestRelease {
     LatestRelease {
         version,
         release_url,
+        notes: pick_notes(version_target(latest, is_android)),
         assets,
     }
 }
@@ -339,7 +372,17 @@ fn select_freshest(
             Ok(release) => {
                 let parsed = semver::Version::parse(&release.version).ok();
                 let take = match (&best_version, &parsed) {
-                    (Some(cur), Some(new)) => new > cur,
+                    (Some(cur), Some(new)) => {
+                        new > cur
+                            // 同一版本时，带更新说明的那份优先。说明可能比版本号晚一步
+                            // 进 latest.json：各镜像缓存的版本相同，内容却一份有说明、
+                            // 一份没有，先到的那份不该把说明锁在外面。
+                            || (new == cur
+                                && release.notes.is_some()
+                                && best
+                                    .as_ref()
+                                    .map_or(true, |b| b.notes.is_none()))
+                    }
                     (None, Some(_)) => true,
                     (_, None) => best.is_none(),
                 };
@@ -375,6 +418,7 @@ pub async fn check_update(app: tauri::AppHandle) -> Result<UpdateCheckResult, Ap
         signature: latest.assets.signature,
         sha256: latest.assets.sha256,
         size: latest.assets.size,
+        notes: latest.notes,
     })
 }
 
@@ -867,5 +911,146 @@ mod tests {
         assert_eq!(best.unwrap().version, "1.7.5");
         let (best, _) = select_freshest(vec![Ok(release_from(&doc, false))]);
         assert_eq!(best.unwrap().version, "1.8.0");
+    }
+
+    /// 同一版本、说明有先有后（说明比版本号晚一步进 latest.json，各镜像缓存不一致）：
+    /// 必须取带说明的那份，与到达顺序无关。
+    #[test]
+    fn freshest_prefers_candidate_with_notes_on_version_tie() {
+        let bare = release_from(&json!({ "version": "1.8.0" }), false);
+        let with_notes = release_from(&json!({ "version": "1.8.0", "notes": "说明" }), false);
+
+        let (best, _) = select_freshest(vec![Ok(bare.clone()), Ok(with_notes.clone())]);
+        assert_eq!(best.unwrap().notes.as_deref(), Some("说明"));
+
+        let (best, _) = select_freshest(vec![Ok(with_notes), Ok(bare)]);
+        assert_eq!(best.unwrap().notes.as_deref(), Some("说明"));
+    }
+
+    // ── 更新说明（`notes`）──
+
+    /// 桌面读顶层 `notes`；多出这个字段不影响原有字段（新 latest.json 对只认
+    /// 老字段的解析完全无害）。
+    #[test]
+    fn desktop_reads_top_level_notes() {
+        let latest = json!({
+            "version": "1.8.0",
+            "release_url": "https://example.com/tag/v1.8.0",
+            "installer_url": "https://example.com/x.exe",
+            "notes": "## 桌面端\n\n### 新功能\n- 示例"
+        });
+        let release = release_from(&latest, false);
+        assert_eq!(
+            release.notes.as_deref(),
+            Some("## 桌面端\n\n### 新功能\n- 示例")
+        );
+        assert_eq!(release.version, "1.8.0");
+        assert_eq!(release.release_url, "https://example.com/tag/v1.8.0");
+        assert_eq!(
+            release.assets.installer_url.as_deref(),
+            Some("https://example.com/x.exe")
+        );
+    }
+
+    /// 安卓只读 `android` 对象里的 `notes`，**不继承顶层**：两端版本可以不同，
+    /// 顶层说明写的是桌面那一版，拿到安卓上就张冠李戴了。
+    #[test]
+    fn android_reads_nested_notes_and_never_inherits_desktop_notes() {
+        let latest = json!({
+            "version": "1.8.0",
+            "notes": "桌面 1.8.0 的说明",
+            "android": { "version": "1.7.5", "notes": "安卓 1.7.5 的说明" }
+        });
+        assert_eq!(
+            release_from(&latest, true).notes.as_deref(),
+            Some("安卓 1.7.5 的说明")
+        );
+        assert_eq!(
+            release_from(&latest, false).notes.as_deref(),
+            Some("桌面 1.8.0 的说明")
+        );
+
+        let android_without_notes = json!({
+            "version": "1.8.0",
+            "notes": "桌面 1.8.0 的说明",
+            "android": { "version": "1.7.5" }
+        });
+        assert!(release_from(&android_without_notes, true).notes.is_none());
+    }
+
+    /// 旧格式（没有 `android` 对象，两端同发）：说明与版本号一样回退顶层。
+    #[test]
+    fn android_notes_fall_back_to_top_level_in_old_format() {
+        let latest = json!({ "version": "1.8.0", "notes": "两端同发的说明" });
+        assert_eq!(
+            release_from(&latest, true).notes.as_deref(),
+            Some("两端同发的说明")
+        );
+    }
+
+    /// 旧 latest.json（没有 `notes`）→ `None`，其余字段照常解析：老格式完全兼容，
+    /// 界面退回「只提示版本号」。
+    #[test]
+    fn notes_missing_in_old_format_is_none() {
+        let latest = json!({
+            "version": "1.5.0",
+            "release_url": "https://example.com/tag/v1.5.0",
+            "android": { "version": "1.5.0" }
+        });
+        for is_android in [false, true] {
+            let release = release_from(&latest, is_android);
+            assert!(release.notes.is_none());
+            assert_eq!(release.version, "1.5.0");
+        }
+    }
+
+    /// 空白说明等于没有；类型不对（数字 / 数组 / null）也按没有处理，不 panic。
+    #[test]
+    fn notes_blank_or_wrong_type_is_none() {
+        for bad in [
+            json!(""),
+            json!("  \n"),
+            json!(42),
+            json!(["a"]),
+            json!(null),
+        ] {
+            let latest = json!({ "version": "1.8.0", "notes": bad.clone() });
+            assert!(release_from(&latest, false).notes.is_none(), "notes={bad}");
+        }
+    }
+
+    /// 超长说明整体丢弃（被篡改的镜像不该能用一段巨量文本撑爆界面），
+    /// 且不影响版本号等其余字段。
+    #[test]
+    fn oversized_notes_are_dropped() {
+        let exact = "x".repeat(MAX_NOTES_BYTES);
+        let latest = json!({ "version": "1.8.0", "notes": exact });
+        assert!(release_from(&latest, false).notes.is_some());
+
+        let over = "x".repeat(MAX_NOTES_BYTES + 1);
+        let release = release_from(&json!({ "version": "1.8.0", "notes": over }), false);
+        assert!(release.notes.is_none());
+        assert_eq!(release.version, "1.8.0");
+    }
+
+    /// 仓库里的 `latest.json` 就是应用真正读取的那份：两个平台都必须带更新说明。
+    /// 漏写的发版会让用户只看到「有新版本」、看不到内容，而其余检查全部照常通过。
+    #[test]
+    fn repository_manifest_carries_notes_for_both_platforms() {
+        let latest: serde_json::Value = serde_json::from_str(include_str!("../../../latest.json"))
+            .expect("latest.json 必须是合法 JSON");
+        for is_android in [false, true] {
+            let release = release_from(&latest, is_android);
+            let platform = if is_android { "安卓" } else { "桌面" };
+            assert!(
+                semver::Version::parse(&release.version).is_ok(),
+                "latest.json 的{platform}版本号无效: {}",
+                release.version
+            );
+            assert!(
+                release.notes.is_some(),
+                "latest.json 缺少{platform}的 notes（发版时用 scripts/set-release-notes.mjs 写入）"
+            );
+        }
     }
 }

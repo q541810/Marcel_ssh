@@ -33,6 +33,7 @@ description: Marcel SSH 发布与发布工作流。更新版本号、构建、�
   ```
 - 可以保留技术细节，但必须服务于用户问题。例如 `DOM selector 解析 li.b_algo` 可以解释搜索串栏修复；debug、临时诊断和实现过程不要写。
 - 文风可以有作者口吻、吐槽和情绪，但事实必须准确。优先“具体问题 + 具体效果”，不要 AI 模板化堆条目。
+- 应用内的更新提示（标题栏药丸、手机更新浮层、设置页「检查更新」）显示的是**最新一版**的说明，跨多个版本升级的用户看不到中间几版。仍然需要用户手动处理的事项（例如修复后要重新导入私钥），要在之后的每一版说明里继续写，直到不再适用。
 
 ## 从 commit 提炼描述（禁止复述）
 
@@ -131,12 +132,14 @@ gh release list
   "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkuLi4=",
   "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
   "size": 15467892,
+  "notes": "## 桌面端 + 移动端\n\n### 新功能\n- …",
   "android": {
     "version": "1.5.0",
     "release_url": "https://github.com/q541810/Marcel_ssh/releases/tag/v1.5.0",
     "installer_url": "https://github.com/q541810/Marcel_ssh/releases/download/v1.5.0/Marcel-SSH_1.5.0_arm64.apk",
     "sha256": "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08",
-    "size": 45678901
+    "size": 45678901,
+    "notes": "## 桌面端 + 移动端\n\n### 新功能\n- …"
   }
 }
 ```
@@ -160,6 +163,7 @@ gh release list
   - **安卓不需要 `signature`**：系统安装器强制校验「新 APK 签名 == 已装版本签名」，签名不符根本装不上，比自校验更硬；`sha256` 只负责下载完整性
   - 三个字段（`installer_url`/`sha256`/`size`）齐全时才走「后台下载 → 一键安装」；缺任一自动降级为「提示跳浏览器」
   - 客户端只在**非计量网络**（Wi-Fi/以太网）下自动后台下载；移动数据下不自动下载（用户可在提示里点「后台下载」主动走流量）
+- **更新说明 `notes`**（Markdown 原文，与本版 GitHub Release 描述一致）：顶层 `notes` 属于桌面那一版，`android.notes` 属于安卓那一版——和版本号放在同一个对象里，哪个平台发版就写哪个。客户端在「发现新版本 / 已下载就绪 / 设置页检查更新」里显示它，缺失时只提示版本号（旧版清单完全兼容）。**不要手改 JSON**（多行文字的转义极易写错），用第 7 步的脚本写入；漏写会被 `cargo test --lib commands::update` 里读仓库 `latest.json` 的那条测试拦下
 - **检查源**：客户端依次尝试 GitHub raw 和 jsDelivr（`cdn.jsdelivr.net/gh/q541810/Marcel_ssh@main/latest.json`），raw 不通时 jsDelivr 兜底。jsDelivr 对 main 分支有数小时缓存，发布 latest.json 后可主动刷新缓存：`curl https://purge.jsdelivr.net/gh/q541810/Marcel_ssh@main/latest.json`
 
 #### 版本号规则（语义化版本）
@@ -258,6 +262,13 @@ $apk = "src-tauri\gen\android\app\build\outputs\apk\universal\release\app-univer
 
 在用户确认6中你告知他的release描述后，提交并打 tag。
 
+提交前，把定稿的发布说明写进 `latest.json`——应用内的更新提示显示的就是这份。先把说明存成仓库根目录的 `release-notes.md`（UTF-8，写法见第 8 步；创建 GitHub Release 时还要用它），再执行：
+
+```bash
+# 本版发布桌面 → 写顶层 notes；发布安卓 → 写 android.notes；两端都发就两个参数一起给
+node scripts/set-release-notes.mjs --desktop release-notes.md --android release-notes.md
+```
+
 ```bash
 git add -A
 git commit -m "chore: bump version to {version}"
@@ -312,6 +323,7 @@ gh release upload v{version} "src-tauri\gen\android\app\build\outputs\apk\univer
 - [ ] `gh release view v{version}`：资产清单只包含本版实际发布的平台产物
 - [ ] `gh release list`：最新 release 的 tag 与 `latest.json` 各字段对应
 - [ ] `latest.json` 已 push 到 main 且内容正确：发布桌面的版本顶层字段 = 新版本；发布安卓的 `android.version` = 新版本；**未发布平台的字段保持原值，未被顺手改动**
+- [ ] `latest.json` 带上了本版的更新说明：发布桌面 → 顶层 `notes`；发布安卓 → `android.notes`；内容与 GitHub Release 描述一致，未发布平台的 `notes` 未被改动（`node scripts/update-test-source.mjs` 起本地假更新源，可在开发版里看一眼应用内的显示效果）
 - [ ] 发布桌面时：`installer_url` 可直接下载（HTTP 200），`sha256` 与实际 exe 的 `Get-FileHash` 一致，`size` 与 exe 字节数一致
 - [ ] 发布安卓时：`android.installer_url` 可直接下载（HTTP 200），`android.sha256` / `android.size` 与 APK 一致；**不是**写到了顶层
 - [ ] 发布桌面时：真机验证无感链路——上一个版本客户端等检查（或设置页手动「检查更新」→「后台下载」）→ 标题栏药丸出现并显示进度 → 下载完成后正常退出应用 → 安装器静默运行（**自然退出不自动重启应用**，手动打开后版本号 = 新版本）；再验证药丸气泡「立即安装」→ 退出安装后**自动重启**到新版本；顺带确认药丸「稍后」文案说明了「退出时仍会自动安装」

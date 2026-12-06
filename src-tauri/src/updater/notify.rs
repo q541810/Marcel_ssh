@@ -68,7 +68,7 @@ fn desired(state: &UpdateState, in_foreground: bool) -> Option<NotifyCmd> {
             percent: percent_of(*downloaded, *total),
             indeterminate: *total == 0,
         }),
-        UpdateState::Ready { version } if !in_foreground => Some(NotifyCmd::Ready {
+        UpdateState::Ready { version, .. } if !in_foreground => Some(NotifyCmd::Ready {
             version: version.clone(),
         }),
         UpdateState::Ready { .. }
@@ -178,6 +178,7 @@ mod tests {
     fn ready() -> UpdateState {
         UpdateState::Ready {
             version: "1.7.3".into(),
+            notes: None,
         }
     }
 
@@ -270,6 +271,7 @@ mod tests {
             UpdateState::Available {
                 version: "1.7.3".into(),
                 release_url: "https://example.com".into(),
+                notes: None,
             },
             UpdateState::Failed {
                 message: "磁盘空间不足".into(),

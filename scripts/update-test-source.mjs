@@ -12,6 +12,8 @@
  *   node scripts/update-test-source.mjs --break-hash       # 故意写错 sha256：测校验失败提示
  *   node scripts/update-test-source.mjs --payload "src-tauri\target\release\bundle\nsis\Marcel SSH_1.4.1_x64-setup.exe"
  *   node scripts/update-test-source.mjs --host 0.0.0.0 --android <apk>   # 安卓真机联调
+ *   node scripts/update-test-source.mjs --no-notes        # 不带更新说明：测「只提示版本号」的旧清单
+ *   node scripts/update-test-source.mjs --notes <md文件>  # 换一份更新说明看排版
  *
  * 客户端跑法（另开一个终端，脚本会把这一行直接打出来）：
  *   $env:MARCEL_LATEST_JSON_URL="http://127.0.0.1:8765/latest.json"; pnpm tauri dev
@@ -59,6 +61,8 @@ function parseArgs(argv) {
     slowMbps: 0,
     keyPath: path.join(os.homedir(), '.tauri', 'marcel-update.key'),
     out: path.join(os.tmpdir(), 'marcel-update-test'),
+    notes: null,
+    noNotes: false,
   };
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i];
@@ -83,6 +87,8 @@ function parseArgs(argv) {
       case '--no-assets': opts.assets = false; break;
       case '--break-hash': opts.breakHash = true; break;
       case '--no-sign': opts.sign = false; break;
+      case '--notes': opts.notes = path.resolve(next()); break;
+      case '--no-notes': opts.noNotes = true; break;
       case '--help':
       case '-h': opts.help = true; break;
       default: throw new Error(`未知参数: ${arg}`);
@@ -106,6 +112,8 @@ const HELP = `无感更新本地测试源
   --no-sign           跳过签名（安卓可跳过；Windows 会退化为「仅提示」）
   --key <file>        签名私钥（默认 ~/.tauri/marcel-update.key）
   --out <dir>         工作目录（默认 <tmp>/marcel-update-test）
+  --notes <md>        指定更新说明（默认沿用仓库 latest.json 里的 notes）
+  --no-notes          不带更新说明（测旧版清单：界面只提示版本号）
 `;
 
 // ── 小工具 ───────────────────────────────────────────────────────
@@ -238,6 +246,17 @@ function main() {
     delete latest.size;
   }
 
+  // 更新说明：默认沿用仓库 latest.json 里的 notes（和真实更新一样带说明）。
+  const notesOverride = opts.notes
+    ? fs.readFileSync(opts.notes, 'utf8').replace(/\r\n?/g, '\n').trim()
+    : null;
+  const applyNotes = (target) => {
+    if (opts.noNotes) delete target.notes;
+    else if (notesOverride) target.notes = notesOverride;
+    return target;
+  };
+  applyNotes(latest);
+
   if (opts.android) {
     if (!fs.existsSync(opts.android)) {
       throw new Error(`--android 文件不存在: ${opts.android}`);
@@ -245,19 +264,21 @@ function main() {
     const apkName = path.basename(opts.android);
     fs.copyFileSync(opts.android, path.join(opts.out, apkName));
     const apk = sha256AndSize(path.join(opts.out, apkName));
-    latest.android = {
+    latest.android = applyNotes({
       ...(sourceLatest.android ?? {}),
       version,
       release_url: latest.release_url,
       installer_url: `http://${opts.host === '0.0.0.0' ? lanAddress() ?? opts.host : opts.host}:${opts.port}/${apkName}`,
       sha256: apk.sha256,
       size: apk.size,
-    };
+    });
   }
 
   fs.writeFileSync(latestPath, `${JSON.stringify(latest, null, 2)}\n`, 'utf8');
   log(`  ${latestPath}`);
-  log(`  顶层 version=${version}${opts.assets ? ` sha256=${latest.sha256.slice(0, 12)}… size=${size}` : ' （无资产字段 → 客户端应降级为「仅提示」）'}`);
+  log(
+    `  顶层 version=${version}${opts.assets ? ` sha256=${latest.sha256.slice(0, 12)}… size=${size}` : ' （无资产字段 → 客户端应降级为「仅提示」）'}${latest.notes ? '（带更新说明）' : '（无更新说明 → 界面只提示版本号）'}`,
+  );
   if (latest.android) {
     log(`  android.version=${latest.android.version}（资产字段在 android 对象内）`);
   }
