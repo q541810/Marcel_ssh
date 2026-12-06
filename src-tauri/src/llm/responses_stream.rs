@@ -12,7 +12,7 @@
 //!   `function_call_arguments.delta` 给参数增量，`output_item.done` 给完整参数。
 //! - 加密思考（回程票的密文）只在 `output_item.done` / 终态事件的 `response.output`
 //!   里才有，所以回程票从**完整的条目**里取，不从增量里攒。
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 
 use serde_json::Value;
 use tokio::sync::mpsc;
@@ -51,6 +51,11 @@ pub(crate) struct ResponsesStream {
     calls: BTreeMap<u64, PartialCall>,
     /// `output_index` → 已完成的原始条目。
     items: BTreeMap<u64, Value>,
+    /// 已经实时收到过的文本 / 拒答分段，完成帧只补缺失，不重复追加。
+    text_parts_seen: HashSet<String>,
+    refusal_parts_seen: HashSet<String>,
+    /// 终态 `response.output` 重建出的完整正文；存在时以它为准，纠正残缺增量。
+    final_content: Option<String>,
     terminal: Option<Terminal>,
     consecutive_parse_errors: u32,
 }
@@ -79,6 +84,9 @@ impl ResponsesStream {
             reasoning: String::new(),
             calls: BTreeMap::new(),
             items: BTreeMap::new(),
+            text_parts_seen: HashSet::new(),
+            refusal_parts_seen: HashSet::new(),
+            final_content: None,
             terminal: None,
             consecutive_parse_errors: 0,
         }
@@ -125,7 +133,23 @@ impl ResponsesStream {
             "response.output_item.added" => self.on_item_added(&event, event_tx),
             "response.output_text.delta" => {
                 if let Some(delta) = event.get("delta").and_then(Value::as_str) {
+                    self.text_parts_seen.insert(part_key(&event));
                     self.push_text(delta, event_tx, sink);
+                }
+            }
+            // 拒答是确定性结果，必须作为可见正文交给上层；不能落成空响应反复重试。
+            "response.refusal.delta" => {
+                if let Some(delta) = event.get("delta").and_then(Value::as_str) {
+                    self.refusal_parts_seen.insert(part_key(&event));
+                    self.push_text(delta, event_tx, sink);
+                }
+            }
+            "response.refusal.done" => {
+                let key = part_key(&event);
+                if self.refusal_parts_seen.insert(key) {
+                    if let Some(refusal) = event.get("refusal").and_then(Value::as_str) {
+                        self.push_text(refusal, event_tx, sink);
+                    }
                 }
             }
             // 思考摘要与原始思考文本都算思维链（要不要摘要由 extra_body 的
@@ -136,8 +160,11 @@ impl ResponsesStream {
                 }
             }
             "response.function_call_arguments.delta" => self.on_arguments_delta(&event, event_tx),
-            "response.output_item.done" => self.on_item_done(&event),
-            "response.completed" | "response.incomplete" => self.on_finished(&event, event_tx),
+            "response.function_call_arguments.done" => self.on_arguments_done(&event),
+            "response.output_item.done" => self.on_item_done(&event, event_tx, sink),
+            "response.completed" | "response.incomplete" => {
+                self.on_finished(&event, event_tx, sink)
+            }
             "response.failed" => {
                 let response = event.get("response");
                 self.terminal = Some(Terminal::Failed {
@@ -196,8 +223,9 @@ impl ResponsesStream {
             None => "stop".to_string(),
         };
 
+        let content = self.final_content.take().unwrap_or(self.text);
         let mut msg =
-            assemble_final_message(self.text, self.reasoning, tool_calls, Some(finish_reason));
+            assemble_final_message(content, self.reasoning, tool_calls, Some(finish_reason));
         if let Some(output) = output {
             msg.provider_output = output.to_json();
         }
@@ -266,30 +294,45 @@ impl ResponsesStream {
         }
     }
 
-    fn on_item_done(&mut self, event: &Value) {
+    fn on_arguments_done(&mut self, event: &Value) {
+        let (Some(index), Some(arguments)) = (
+            event.get("output_index").and_then(Value::as_u64),
+            event.get("arguments").and_then(Value::as_str),
+        ) else {
+            return;
+        };
+        if !arguments.is_empty() {
+            if let Some(call) = self.calls.get_mut(&index) {
+                // done 帧是完整参数，必须覆盖途中可能残缺的增量。
+                call.arguments = arguments.to_string();
+            }
+        }
+    }
+
+    fn on_item_done(
+        &mut self,
+        event: &Value,
+        event_tx: &mpsc::UnboundedSender<StreamEvent>,
+        sink: Option<TextSink<'_>>,
+    ) {
         let Some(item) = event.get("item") else {
             return;
         };
         let index = output_index_of(event, self.items.len());
-        if item.get("type").and_then(Value::as_str) == Some("function_call") {
-            // 以完成帧为准补全：没收到过参数增量（一次给全的端点）或名字后到。
-            if let Some(call) = self.calls.get_mut(&index) {
-                let arguments = str_field(item, "arguments");
-                if call.arguments.is_empty() && !arguments.is_empty() {
-                    call.arguments = arguments;
-                }
-                if call.call_id.is_empty() {
-                    call.call_id = str_field(item, "call_id");
-                }
-                if call.name.is_empty() {
-                    call.name = str_field(item, "name");
-                }
-            }
+        match item.get("type").and_then(Value::as_str) {
+            Some("function_call") => self.upsert_call(index, item, event_tx, true),
+            Some("message") => self.recover_message_content(item, index, event_tx, sink),
+            _ => {}
         }
         self.items.insert(index, item.clone());
     }
 
-    fn on_finished(&mut self, event: &Value, event_tx: &mpsc::UnboundedSender<StreamEvent>) {
+    fn on_finished(
+        &mut self,
+        event: &Value,
+        event_tx: &mpsc::UnboundedSender<StreamEvent>,
+        sink: Option<TextSink<'_>>,
+    ) {
         let response = event.get("response");
         // 终态事件带完整 output：以它为准（比途中攒的 done 帧更权威）。
         if let Some(output) = response
@@ -302,6 +345,20 @@ impl ResponsesStream {
                 .enumerate()
                 .map(|(i, item)| (i as u64, item))
                 .collect();
+            for (index, item) in output.iter().enumerate() {
+                if item.get("type").and_then(Value::as_str) == Some("function_call") {
+                    self.upsert_call(index as u64, item, event_tx, true);
+                }
+            }
+            self.final_content = content_from_output(output);
+            if let Some(content) = self.final_content.clone() {
+                // 增量已经完整就不要再广播；只补终态比实时文本多出来的后缀。
+                if self.text.is_empty() {
+                    self.push_text(&content, event_tx, sink);
+                } else if content.len() > self.text.len() && content.starts_with(&self.text) {
+                    self.push_text(&content[self.text.len()..], event_tx, sink);
+                }
+            }
         }
         if let Some(usage) = response.and_then(|r| r.get("usage")).and_then(usage_from) {
             let _ = event_tx.send(StreamEvent::Usage { usage });
@@ -312,6 +369,72 @@ impl ResponsesStream {
                 .and_then(Value::as_str)
                 .map(str::to_owned),
         });
+    }
+
+    /// 用完成帧补齐一次工具调用；`replace_arguments` 为真时完整参数覆盖残缺增量。
+    fn upsert_call(
+        &mut self,
+        index: u64,
+        item: &Value,
+        event_tx: &mpsc::UnboundedSender<StreamEvent>,
+        replace_arguments: bool,
+    ) {
+        let call = self.calls.entry(index).or_insert_with(|| PartialCall {
+            call_id: String::new(),
+            name: String::new(),
+            arguments: String::new(),
+            announced: false,
+        });
+        if call.call_id.is_empty() {
+            call.call_id = str_field(item, "call_id");
+        }
+        if call.name.is_empty() {
+            call.name = str_field(item, "name");
+        }
+        let arguments = str_field(item, "arguments");
+        if !arguments.is_empty() && (replace_arguments || call.arguments.is_empty()) {
+            call.arguments = arguments;
+        }
+        if !call.announced && !call.call_id.is_empty() && !call.name.is_empty() {
+            call.announced = true;
+            let _ = event_tx.send(StreamEvent::ToolCallStart {
+                id: call.call_id.clone(),
+                name: call.name.clone(),
+            });
+        }
+    }
+
+    /// 完成帧里的message content 补救缺失的文本/拒答增量；已收到的分段不重复追加。
+    fn recover_message_content(
+        &mut self,
+        item: &Value,
+        output_index: u64,
+        event_tx: &mpsc::UnboundedSender<StreamEvent>,
+        sink: Option<TextSink<'_>>,
+    ) {
+        let Some(content) = item.get("content").and_then(Value::as_array) else {
+            return;
+        };
+        for (content_index, part) in content.iter().enumerate() {
+            let key = item_part_key(item, output_index, content_index);
+            match part.get("type").and_then(Value::as_str) {
+                Some("output_text") => {
+                    if self.text_parts_seen.insert(key) {
+                        if let Some(text) = part.get("text").and_then(Value::as_str) {
+                            self.push_text(text, event_tx, sink);
+                        }
+                    }
+                }
+                Some("refusal") => {
+                    if self.refusal_parts_seen.insert(key) {
+                        if let Some(text) = part.get("refusal").and_then(Value::as_str) {
+                            self.push_text(text, event_tx, sink);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
     }
 
     fn push_text(
@@ -349,6 +472,57 @@ fn output_index_of(event: &Value, fallback_len: usize) -> u64 {
         .get("output_index")
         .and_then(Value::as_u64)
         .unwrap_or(fallback_len as u64)
+}
+
+/// 流式事件里一个内容分段的稳定键；兼容端点缺 item_id 时退回 output_index。
+fn part_key(event: &Value) -> String {
+    let content_index = event
+        .get("content_index")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    if let Some(item_id) = event.get("item_id").and_then(Value::as_str) {
+        return format!("{item_id}:{content_index}");
+    }
+    format!(
+        "{}:{content_index}",
+        event
+            .get("output_index")
+            .and_then(Value::as_u64)
+            .unwrap_or(0)
+    )
+}
+
+fn item_part_key(item: &Value, output_index: u64, content_index: usize) -> String {
+    if let Some(item_id) = item.get("id").and_then(Value::as_str) {
+        return format!("{item_id}:{content_index}");
+    }
+    format!("{output_index}:{content_index}")
+}
+
+/// 终态 output 的完整可见正文；没有 message 文本/拒答时返回 None，保留增量兜底。
+fn content_from_output(output: &[Value]) -> Option<String> {
+    let mut content = String::new();
+    let mut has_content = false;
+    for item in output {
+        if item.get("type").and_then(Value::as_str) != Some("message") {
+            continue;
+        }
+        let Some(parts) = item.get("content").and_then(Value::as_array) else {
+            continue;
+        };
+        for part in parts {
+            let text = match part.get("type").and_then(Value::as_str) {
+                Some("output_text") => part.get("text").and_then(Value::as_str),
+                Some("refusal") => part.get("refusal").and_then(Value::as_str),
+                _ => None,
+            };
+            if let Some(text) = text.filter(|text| !text.is_empty()) {
+                content.push_str(text);
+                has_content = true;
+            }
+        }
+    }
+    has_content.then_some(content)
 }
 
 fn str_field(value: &Value, key: &str) -> String {
@@ -480,6 +654,7 @@ fn trim_item_for_replay(item: &Value) -> Option<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
 
     const MODEL: &str = "gpt-6.1-terra";
     const BASE: &str = "https://gateway.example.com/v1";
@@ -547,6 +722,135 @@ mod tests {
         assert_eq!(msg.content, "done");
         assert_eq!(msg.finish_reason.as_deref(), Some("stop"));
         assert!(msg.provider_output.is_none(), "没有密文的回复不存回程票");
+    }
+
+    #[test]
+    fn refusal_delta_and_terminal_content_are_visible_once() {
+        let mut state = ResponsesStream::new();
+        let events = events_of(feed_all(
+            &mut state,
+            &[
+                json!({ "type": "response.refusal.delta", "item_id": "msg_r", "output_index": 0, "content_index": 0, "delta": "不能" }),
+                json!({ "type": "response.refusal.done", "item_id": "msg_r", "output_index": 0, "content_index": 0, "refusal": "不能帮你" }),
+                json!({ "type": "response.completed", "response": { "output": [{
+                    "type": "message", "id": "msg_r", "role": "assistant",
+                    "content": [{ "type": "refusal", "refusal": "不能帮你" }]
+                }] } }),
+            ],
+        ));
+        let streamed: String = events
+            .iter()
+            .filter_map(|event| match event {
+                StreamEvent::TextDelta { text } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(streamed, "不能帮你", "拒答只广播一次完整文本");
+        let msg = state.finish(MODEL, BASE).unwrap();
+        assert_eq!(msg.content, "不能帮你");
+        assert_eq!(msg.finish_reason.as_deref(), Some("stop"));
+    }
+
+    #[test]
+    fn terminal_only_refusal_and_text_are_recovered() {
+        let mut state = ResponsesStream::new();
+        let _events = feed_all(
+            &mut state,
+            &[
+                json!({ "type": "response.completed", "response": { "output": [{
+                "type": "message", "id": "msg_r", "role": "assistant",
+                "content": [
+                    { "type": "output_text", "text": "先说明：" },
+                    { "type": "refusal", "refusal": "不能执行。" }
+                ]
+            }] } }),
+            ],
+        );
+        assert_eq!(
+            state.finish(MODEL, BASE).unwrap().content,
+            "先说明：不能执行。"
+        );
+    }
+
+    #[test]
+    fn done_and_terminal_frames_repair_partial_tool_arguments() {
+        for final_frame in [
+            json!({ "type": "response.output_item.done", "output_index": 0, "item": {
+                "type": "function_call", "id": "fc_1", "call_id": "call_1", "name": "Read",
+                "arguments": "{\"path\":\"README.md\"}"
+            } }),
+            json!({ "type": "response.function_call_arguments.done", "output_index": 0, "item_id": "fc_1", "arguments": "{\"path\":\"README.md\"}" }),
+            json!({ "type": "response.completed", "response": { "output": [{
+                "type": "function_call", "id": "fc_1", "call_id": "call_1", "name": "Read",
+                "arguments": "{\"path\":\"README.md\"}"
+            }] } }),
+        ] {
+            let mut state = ResponsesStream::new();
+            let (tx, _rx) = mpsc::unbounded_channel();
+            for frame in [
+                json!({ "type": "response.output_item.added", "output_index": 0, "item": {
+                    "type": "function_call", "id": "fc_1", "call_id": "call_1", "name": "Read", "arguments": ""
+                } }),
+                json!({ "type": "response.function_call_arguments.delta", "output_index": 0, "item_id": "fc_1", "delta": "{\"path\":" }),
+                final_frame,
+            ] {
+                state.feed(&format!("data: {frame}"), &tx, None).unwrap();
+            }
+            let call = state
+                .finish(MODEL, BASE)
+                .unwrap()
+                .tool_calls
+                .expect("tool call");
+            assert_eq!(call[0].arguments, json!({ "path": "README.md" }));
+        }
+    }
+
+    #[test]
+    fn terminal_only_function_call_is_not_dropped() {
+        let mut state = ResponsesStream::new();
+        let events = events_of(feed_all(
+            &mut state,
+            &[
+                json!({ "type": "response.completed", "response": { "output": [{
+                "type": "function_call", "id": "fc_1", "call_id": "call_1", "name": "Read",
+                "arguments": "{\"path\":\"README.md\"}"
+            }] } }),
+            ],
+        ));
+        assert!(events.iter().any(|event| matches!(
+            event,
+            StreamEvent::ToolCallStart { id, name } if id == "call_1" && name == "Read"
+        )));
+        let call = state
+            .finish(MODEL, BASE)
+            .unwrap()
+            .tool_calls
+            .expect("tool call");
+        assert_eq!(call[0].arguments, json!({ "path": "README.md" }));
+    }
+
+    #[test]
+    fn terminal_text_completes_partial_delta_without_duplication() {
+        let mut state = ResponsesStream::new();
+        let events = events_of(feed_all(
+            &mut state,
+            &[
+                json!({ "type": "response.output_text.delta", "item_id": "msg_1", "output_index": 0, "content_index": 0, "delta": "hel" }),
+                json!({ "type": "response.completed", "response": { "output": [{
+                    "type": "message", "id": "msg_1", "role": "assistant",
+                    "content": [{ "type": "output_text", "text": "hello" }]
+                }] } }),
+            ],
+        ));
+        let streamed: String = events
+            .iter()
+            .filter_map(|event| match event {
+                StreamEvent::TextDelta { text } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(streamed, "hello");
+        assert_eq!(state.finish(MODEL, BASE).unwrap().content, "hello");
     }
 
     #[test]
