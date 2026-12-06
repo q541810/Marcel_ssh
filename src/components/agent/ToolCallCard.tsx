@@ -3,6 +3,7 @@ import { memo, useState, useEffect, useRef, useCallback } from 'react';
 import type { AgentMessage } from '@/lib/types';
 import FileChangeView from './FileChangeView';
 import LiveOutputPanel from './LiveOutputPanel';
+import Reveal from '@/components/ui/Reveal';
 import TransientReveal from './TransientReveal';
 import ToolFileChips from './ToolFileChips';
 import { useSettingsStore } from '@/stores/settingsStore';
@@ -299,9 +300,9 @@ function ToolCallCard({ message, autoExpand, messageId, onExpandChange }: Props)
       >
         {/* 文件类工具的路径芯片：只在卡片展开后给——过程信息保持安静，每张卡下面都挂一排芯片
             会让对话变吵；要找文件时用户本来就会展开它（成品文件由正文里的路径链接承载） */}
-        {!isExecuting && tr.success && !tr.blocked && expanded && (
+        <Reveal show={!isExecuting && tr.success && !tr.blocked && expanded}>
           <ToolFileChips toolName={tr.toolName} args={tr.arguments as Record<string, unknown> | undefined} />
-        )}
+        </Reveal>
         {/* 运行中的 subagent 卡片：提供"查看"入口跳转子对话（实时调研过程） */}
         {isSubagentTool(tr.toolName) && isExecuting && (
           (() => {
@@ -396,7 +397,7 @@ function ToolCallCard({ message, autoExpand, messageId, onExpandChange }: Props)
             </div>
           </div>
         )}
-        {expanded && !isExecuting && webDetails.length > 0 && (
+        <Reveal show={expanded && !isExecuting && webDetails.length > 0}>
           <details className="ml-3 border-l border-edge/50 pl-3 pr-1.5 text-meta text-fg-secondary">
             <summary className="min-h-11 py-3 cursor-pointer rounded-sm hover:text-fg-secondary active:text-fg focus-visible:outline focus-visible:outline-2 focus-visible:outline-indigo-400 touch-manipulation">
               获取详情
@@ -405,15 +406,15 @@ function ToolCallCard({ message, autoExpand, messageId, onExpandChange }: Props)
               {webDetails.map((line, i) => <p key={i} className="break-words [overflow-wrap:anywhere]">{line}</p>)}
             </div>
           </details>
-        )}
+        </Reveal>
         {/* 执行中的实时输出：连续有输出满 400ms 才露出，高度长出来；命令结束后收回去
             再卸载。不能条件渲染——那样第一行输出一到整块瞬间顶出来、结束又瞬间消失，
             快命令就是「弹起来又突然没了」。 */}
         <TransientReveal show={!!isExecuting && hasOutput}>
           <LiveOutputPanel text={tr.result || ''} executing={!!isExecuting} />
         </TransientReveal>
-        {expanded && !isExecuting && (
-          tr.success && fileChangeTool ? (
+        <Reveal show={expanded && !isExecuting}>
+          {tr.success && fileChangeTool ? (
             <FileChangeView toolName={fileChangeTool} arguments={tr.arguments || {}} metadata={tr.metadata} />
           ) : (
             <div className="min-w-0 ml-3 border-l border-edge/50 pl-3 pr-1.5 py-1.5">
@@ -433,8 +434,8 @@ function ToolCallCard({ message, autoExpand, messageId, onExpandChange }: Props)
                 {tr.result || 'no output'}
               </pre>
             </div>
-          )
-        )}
+          )}
+        </Reveal>
       </ToolCardFrame>
     );
   }

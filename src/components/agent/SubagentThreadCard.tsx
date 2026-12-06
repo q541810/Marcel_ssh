@@ -5,6 +5,7 @@ import { isAskParentTool, toolDisplayName } from '@/lib/toolCatalog';
 import type { SubagentThread, ThreadItem } from '@/lib/subagentThread';
 import { openSubConversation } from '@/stores/subagentNav';
 import { useConversationStore } from '@/stores/conversationStore';
+import Reveal from '@/components/ui/Reveal';
 import { ToolCardFrame, ToolChip } from './toolCardChrome';
 import { useMessageViewState } from '@/hooks/messageViewState';
 
@@ -149,7 +150,7 @@ function SubagentThreadCard({ message, thread, grouped }: Props) {
               <WatchProcessButton subConversationId={thread.subConversationId} running />
             </div>
           )}
-          {expanded && (
+          <Reveal show={expanded}>
             <div className="ml-3 min-w-0 space-y-1 border-l border-edge/50 py-1.5 pl-3 pr-1.5">
               {thread.items.map((item, i) => {
                 switch (item.kind) {
@@ -162,7 +163,7 @@ function SubagentThreadCard({ message, thread, grouped }: Props) {
               })}
               <WatchProcessButton subConversationId={thread.subConversationId} running={running} />
             </div>
-          )}
+          </Reveal>
         </ToolCardFrame>
       </div>
     </div>

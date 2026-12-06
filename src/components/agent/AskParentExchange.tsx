@@ -1,5 +1,6 @@
 import { memo } from 'react';
 import { toolDisplayName } from '@/lib/toolCatalog';
+import Reveal from '@/components/ui/Reveal';
 import { ToolCardFrame } from './toolCardChrome';
 import { useMessageViewState } from '@/hooks/messageViewState';
 import type { ToolViewProps } from './toolViews';
@@ -40,7 +41,7 @@ function AskParentExchange({ message, grouped }: ToolViewProps) {
         onToggle={() => !waiting && setExpanded((v) => !v)}
         trailing={failed ? <span className="flex-shrink-0 text-meta text-fg-tertiary">未回答</span> : undefined}
       >
-        {(expanded || waiting) && (
+        <Reveal show={expanded || waiting}>
           <div className="ml-3 min-w-0 space-y-1 border-l border-edge/50 py-1.5 pl-3 pr-1.5 text-body leading-5">
             <div className="min-w-0">
               <span className="text-fg-tertiary">问：</span>
@@ -72,7 +73,7 @@ function AskParentExchange({ message, grouped }: ToolViewProps) {
               </div>
             ) : null}
           </div>
-        )}
+        </Reveal>
       </ToolCardFrame>
     </div>
   );

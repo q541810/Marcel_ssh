@@ -15,6 +15,7 @@ import { INNER_FOLLOW_THRESHOLD_PX } from '@/lib/agentScroll';
 import { parseJobNotice } from '@/lib/jobNotice';
 import { useJobStore } from '@/stores/jobStore';
 import { ToolCardFrame, type ToolCardTone } from './toolCardChrome';
+import Reveal from '@/components/ui/Reveal';
 import ReasoningCard from './ReasoningCard';
 import { reasoningText } from './agentMessageRows';
 import 'katex/dist/katex.min.css';
@@ -426,7 +427,7 @@ function JobNoticeCard({
           expanded={expanded}
           onToggle={() => setExpanded((v) => !v)}
         >
-          {expanded && (
+          <Reveal show={expanded}>
             <div className="min-w-0 border-t border-edge/50 px-3 py-1.5">
               <ul className="mb-1 space-y-0.5">
                 {jobs.map((job) => {
@@ -451,7 +452,7 @@ function JobNoticeCard({
                 </div>
               )}
             </div>
-          )}
+          </Reveal>
         </ToolCardFrame>
       </div>
     </div>

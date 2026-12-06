@@ -13,6 +13,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
+import { Simulate } from 'react-dom/test-utils';
 import type { AgentMessage } from '@/lib/types';
 import ToolCallCard from '@/components/agent/ToolCallCard';
 
@@ -192,6 +193,9 @@ describe('ToolCallCard 联网工具状态标记', () => {
     expect(details.open).toBe(true);
     expect(el.querySelector('[class*="bg-amber"]')).toBeNull();
     expand(el);
+    // 收起走退场动画：正文先留着（不再当场拔掉），动画播完才卸载
+    expect(el.querySelector('details')).not.toBeNull();
+    act(() => { Simulate.animationEnd(el.querySelector('details')!.closest('.transient-reveal')!); });
     expect(el.querySelector('details')).toBeNull();
   });
 

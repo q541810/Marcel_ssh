@@ -6,6 +6,7 @@ import { INJECT_LABELS, type MemoryItem, type MemoryOpKind } from '@/lib/memory'
 import { useMemoryStore } from '@/stores/memoryStore';
 import MemoryEditDialog from '@/components/memory/MemoryEditDialog';
 import ToolCallCard from './ToolCallCard';
+import Reveal from '@/components/ui/Reveal';
 import { ToolCardFrame, ToolChip } from './toolCardChrome';
 import { useMessageViewState } from '@/hooks/messageViewState';
 import type { ToolViewProps } from './toolViews';
@@ -133,7 +134,8 @@ function MemoryCard({ meta }: { meta: MemoryToolMeta }) {
         expanded={expanded}
         onToggle={() => setExpanded((v) => !v)}
       >
-        {expanded && item && (
+        <Reveal show={expanded}>
+        {item && (
           <div className="min-w-0 ml-3 border-l border-edge/50 pl-3 pr-1.5 py-1.5">
             {injectChange && (
               <div className="mb-1 text-meta text-fg-tertiary">带给 Agent 的内容：{injectChange}</div>
@@ -164,7 +166,8 @@ function MemoryCard({ meta }: { meta: MemoryToolMeta }) {
             {error && <p className="mt-1 text-meta text-red-400">{error}</p>}
           </div>
         )}
-        {expanded && !item && error && <p className="ml-3 pl-3 text-meta text-red-400">{error}</p>}
+        {!item && error && <p className="ml-3 pl-3 text-meta text-red-400">{error}</p>}
+        </Reveal>
       </ToolCardFrame>
       <MemoryEditDialog open={!!editing} item={editing} onClose={() => setEditing(null)} />
     </>

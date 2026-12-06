@@ -15,6 +15,7 @@ import {
 import { useConnectionStore } from '@/stores/connectionStore';
 import { useMemoryStore } from '@/stores/memoryStore';
 import { DEFAULT_MEMORY_SETTINGS, useSettingsStore } from '@/stores/settingsStore';
+import Reveal from '@/components/ui/Reveal';
 import { ToolCardFrame } from './toolCardChrome';
 
 const INTRO_DISMISSED_KEY = 'marcel.memory.reflectionIntroDismissed';
@@ -94,7 +95,7 @@ function NoteLine({ note, mobile }: { note: ReflectionNote; mobile: boolean }) {
           expanded={open}
           onToggle={() => setOpen((v) => !v)}
         >
-          {open && (
+          <Reveal show={open}>
             <div className="min-w-0 ml-3 border-l border-edge/50 pl-3 pr-1.5 py-1.5">
               <ul className="flex flex-col gap-1">
                 {note.ops.map((op) => (
@@ -125,7 +126,7 @@ function NoteLine({ note, mobile }: { note: ReflectionNote; mobile: boolean }) {
               </div>
               {error && <p className="mt-1 text-meta text-red-400">{error}</p>}
             </div>
-          )}
+          </Reveal>
         </ToolCardFrame>
         </div>
       )}
