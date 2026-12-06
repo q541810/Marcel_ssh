@@ -97,6 +97,22 @@ function makeLoadingSkeleton(): AgentMessage {
   };
 }
 
+/**
+ * 工具轮收尾：把这条 assistant 的推理正文从协议字段搬到展示副本。
+ *
+ * `reasoningContent` 必须清空 —— 历史快照会把它作为显式 `null` 发给后端，后端据此
+ * 不把这段思维链塞进下一个请求（这是既有协议行为，不动）。但界面要继续能看，所以
+ * 正文留在 `reasoningDisplay` 里，推理卡读的是 `reasoningDisplay ?? reasoningContent`。
+ */
+function retireReasoning(message: AgentMessage): AgentMessage {
+  return {
+    ...message,
+    reasoningDisplay: message.reasoningDisplay ?? message.reasoningContent,
+    reasoningContent: undefined,
+    isThinking: false,
+  };
+}
+
 // ---------------------------------------------------------------------------
 // Tool call start handler — creates an in-progress tool message immediately
 // ---------------------------------------------------------------------------
@@ -127,12 +143,7 @@ export function handleToolCallStart(
     },
   };
 
-  // Tool call starts: flush any not-yet-rendered TEXT delta into the message
-  // list BEFORE discarding the ephemeral thinking buffer.
-  //
-  // Reasoning text before a tool call is ephemeral — the agent_loop does not
-  // persist it, and handleToolCallStart clears reasoningContent from the last
-  // assistant message below, so the thinking buffer can be dropped safely.
+  // Tool call starts: flush any not-yet-rendered delta into the message list.
   //
   // The content (text) delta is REAL assistant output and must NOT be dropped:
   // providers emit the final content chunk and the first tool-call chunk inside
@@ -141,11 +152,11 @@ export function handleToolCallStart(
   // scheduled rAF flush runs.  Clearing pendingTextDelta here permanently
   // discarded the sentence tail — the UI showed messages cut off mid-sentence
   // right before the tool call card while the DB (and reload) kept the full
-  // text.  Flush text first (synchronous, also cancels the rAF handle), then
-  // only the thinking buffer is dropped.
+  // text.  The thinking buffer gets the same treatment: it used to be zeroed
+  // before the flush, so the tail of the reasoning never reached the screen.
+  // Both are committed first (synchronous, also cancels the rAF handle).
   const state = getStreamState(taskId);
-  state.pendingThinkingDelta = '';
-  if (state.pendingTextDelta || state.flushRafId != null) {
+  if (state.pendingTextDelta || state.pendingThinkingDelta || state.flushRafId != null) {
     flushPendingDeltas(handler, taskId, conversationId, loadingAssistantId);
   }
 
@@ -159,8 +170,8 @@ export function handleToolCallStart(
 
     for (let i = newMsgs.length - 1; i >= 0; i--) {
       const m = newMsgs[i];
-      if (m.role === 'assistant' && m.reasoningContent) {
-        newMsgs[i] = { ...m, reasoningContent: undefined, isThinking: false };
+      if (m.role === 'assistant' && (m.reasoningContent || m.reasoningDisplay)) {
+        newMsgs[i] = retireReasoning(m);
         break;
       }
     }
@@ -379,7 +390,7 @@ interface TaskStreamState {
 
 type RoundMark =
   | { id: string; created: true }
-  | { id: string; created: false; contentLen: number; reasoningLen: number };
+  | { id: string; created: false; contentLen: number; reasoningLen: number; reasoningDisplayLen: number };
 
 const taskStreamState: Map<string, TaskStreamState> = new Map();
 
@@ -497,10 +508,10 @@ export function handleToolResult(
 
     streamState.toolResultCount++;
 
-    // Clear reasoningContent from the assistant message that triggered this tool call
+    // Retire reasoning from the assistant message that triggered this tool call
     for (let i = newMsgs.length - 1; i >= 0; i--) {
-      if (newMsgs[i].role === 'assistant' && newMsgs[i].reasoningContent) {
-        newMsgs[i] = { ...newMsgs[i], reasoningContent: undefined, isThinking: false };
+      if (newMsgs[i].role === 'assistant' && (newMsgs[i].reasoningContent || newMsgs[i].reasoningDisplay)) {
+        newMsgs[i] = retireReasoning(newMsgs[i]);
         break;
       }
     }
@@ -654,6 +665,7 @@ function flushPendingDeltas(
         role: 'assistant',
         content: pendingTextDelta,
         reasoningContent: pendingThinkingDelta || undefined,
+        reasoningDisplay: pendingThinkingDelta || undefined,
         isThinking: !!pendingThinkingDelta && !pendingTextDelta,
         timestamp: new Date().toISOString(),
       };
@@ -669,6 +681,7 @@ function flushPendingDeltas(
           created: false,
           contentLen: msg.content.length,
           reasoningLen: msg.reasoningContent?.length ?? 0,
+          reasoningDisplayLen: msg.reasoningDisplay?.length ?? 0,
         };
       }
       newMsgs[idx] = {
@@ -677,6 +690,11 @@ function flushPendingDeltas(
         reasoningContent: pendingThinkingDelta
           ? (msg.reasoningContent || '') + pendingThinkingDelta
           : msg.reasoningContent,
+        // 展示副本与协议字段同步累积：清空只发生在工具轮（见 handleToolCallStart /
+        // handleToolResult），此后本轮不再有思考增量，所以两者不会分叉。
+        reasoningDisplay: pendingThinkingDelta
+          ? (msg.reasoningDisplay || '') + pendingThinkingDelta
+          : msg.reasoningDisplay,
         isThinking: pendingThinkingDelta && !msg.content ? true : false,
       };
     }
@@ -766,7 +784,8 @@ export function handleDone(
       // (工具后的骨架同样在此清理，防止终态后残留转圈)
       if (m.role === 'assistant' && m.isLoading) return false;
       // Remove empty assistant messages without content, tool calls, or reasoning
-      if (m.role === 'assistant' && m.content === '' && !m.toolCall && !m.toolCalls?.length && !m.reasoningContent) return false;
+      if (m.role === 'assistant' && m.content === '' && !m.toolCall && !m.toolCalls?.length
+        && !m.reasoningContent && !m.reasoningDisplay) return false;
       // Remove tool messages that are still executing (tool call never completed)
       if (m.role === 'tool' && m.isExecuting) return false;
       // Remove retrying indicator (stale if we got a final response)
@@ -820,7 +839,8 @@ export function handleCancelled(
       // 等待首字/等待下一轮的骨架：取消后不会再有内容填进来
       if (m.role === 'assistant' && m.isLoading) return false;
       // 空 assistant（骨架被清掉标志后的残留）
-      if (m.role === 'assistant' && m.content === '' && !m.toolCall && !m.toolCalls?.length && !m.reasoningContent) return false;
+      if (m.role === 'assistant' && m.content === '' && !m.toolCall && !m.toolCalls?.length
+        && !m.reasoningContent && !m.reasoningDisplay) return false;
       // 注意：**不**删 `m.role === 'tool' && m.isExecuting` 的卡片（见函数头 1.）
       if (m.role === 'system' && m.isRetrying) return false;
       return true;
@@ -863,7 +883,8 @@ export function handleAwaitingParent(
     convMsgs
       .filter((m) => {
         if (m.role === 'assistant' && m.isLoading) return false;
-        if (m.role === 'assistant' && m.content === '' && !m.toolCall && !m.toolCalls?.length && !m.reasoningContent) return false;
+        if (m.role === 'assistant' && m.content === '' && !m.toolCall && !m.toolCalls?.length
+        && !m.reasoningContent && !m.reasoningDisplay) return false;
         if (m.role === 'system' && m.isRetrying) return false;
         return true;
       })
@@ -1019,6 +1040,9 @@ function dropRoundPartial(taskId: string, msgs: AgentMessage[]): AgentMessage[] 
               reasoningContent: m.reasoningContent
                 ? m.reasoningContent.slice(0, mark.reasoningLen) || undefined
                 : m.reasoningContent,
+              reasoningDisplay: m.reasoningDisplay
+                ? m.reasoningDisplay.slice(0, mark.reasoningDisplayLen) || undefined
+                : m.reasoningDisplay,
               isThinking: false,
             }
           : m,

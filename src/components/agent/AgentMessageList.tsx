@@ -119,7 +119,7 @@ function MessageBody({ message, grouped, ...props }: {
       </div>
     </div>;
   }
-  return <AgentMessageItem message={message} autoExpand={!!message.isThinking} {...props} />;
+  return <AgentMessageItem message={message} grouped={grouped} {...props} />;
 }
 const MemoMessageBody = memo(MessageBody);
 
@@ -199,7 +199,7 @@ function MessageList({
   const { rows, exiting, entering, entryGroups, exitGroups, onExitComplete, onEnterComplete } = useToolFoldTransition(model.rows, mountedRows.current);
   const reveal = useMemo(() => new ToolGroupReveal(), []);
   useEffect(() => () => reveal.dispose(), [reveal]);
-  const slots = useMemo(() => virtualMessageSlots(sliced, rows), [sliced, rows]);
+  const slots = useMemo(() => virtualMessageSlots(sliced, rows, { hideThinkingDisplay }), [sliced, rows, hideThinkingDisplay]);
   // 后台复盘的提示行：挂在被复盘那段最后一条消息（或折叠了它的那一行）后面。
   const reflectionNotes = useMemoryStore((s) => (conversationId ? s.notes[conversationId] : undefined) ?? NO_NOTES);
   useEffect(() => {
@@ -582,7 +582,7 @@ function MessageList({
       && isRetainedToolView(row.message.toolResult.toolName);
     return <ToolFoldRow key={row.key} rowKey={row.key} exiting={exiting.has(row.key)}
       entering={entering.has(row.key)} onExitComplete={onExitComplete} onEnterComplete={onEnterComplete}
-      reveal={reveal} revealGroup={exiting.has(row.key) ? exitGroups.get(row.key) : entryGroups.get(row.key)} compact={row.kind === 'group' || (row.kind === 'message' && row.message.role === 'tool')}
+      reveal={reveal} revealGroup={exiting.has(row.key) ? exitGroups.get(row.key) : entryGroups.get(row.key)} compact={row.kind === 'group' || (row.kind === 'message' && (row.message.role === 'tool' || !!row.grouped))}
       onMountChange={onRowMountChange}>
       {dedicated && <DedicatedViewRetention rowKey={row.key} onVisit={retainDedicatedView} />}
       {renderRow(row)}

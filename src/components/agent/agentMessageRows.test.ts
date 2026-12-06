@@ -144,24 +144,58 @@ describe('virtual message row model', () => {
     const completed = buildMessageRows(history, options).rows;
     expect(completed).toHaveLength(1);
     expect(completed[0]).toMatchObject({ kind: 'group', key: 'group:tools:tool0' });
-    if (completed[0].kind === 'group') expect(completed[0].messages).toHaveLength(count);
+    // 派发行带着推理正文 → 它们也是组内成员（一张推理卡），所以成员数是工具 + 派发各 count
+    if (completed[0].kind === 'group') expect(completed[0].messages).toHaveLength(count * 2);
 
     const live = history.map((m) => m.id === `tool${count - 1}` ? { ...m, isExecuting: true } : m);
     const running = buildMessageRows(live, options).rows;
     expect(running).toHaveLength(2);
     expect(running[0]).toMatchObject({ kind: 'group', key: completed[0].key });
-    if (running[0].kind === 'group') expect(running[0].messages).toHaveLength(count - 1);
+    if (running[0].kind === 'group') expect(running[0].messages).toHaveLength(count * 2 - 1);
     expect(ids(running)).toEqual([`tool${count - 1}`]);
   });
 
-  it('keeps visible assistant output and active thinking as boundaries, including tool dispatch messages', () => {
+  it('folds a reasoning row into the surrounding tool group instead of splitting it', () => {
+    const thought = { ...message('thought'), content: '', reasoningDisplay: '搬走的思考' };
+    const rows = buildMessageRows([tool('a'), thought, tool('b')], { ...defaults, foldTurns: false }).rows;
+    expect(rows).toHaveLength(1);
+    expect(rows[0]).toMatchObject({ kind: 'group', key: 'group:tools:a' });
+    if (rows[0].kind === 'group') expect(rows[0].messages).toEqual([expect.objectContaining({ id: 'a' }), thought, expect.objectContaining({ id: 'b' })]);
+    // 展开后推理行按时间顺序出现在组内
+    const open = buildMessageRows([tool('a'), thought, tool('b')], {
+      ...defaults, foldTurns: false, expandedGroups: new Set(['group:tools:a']),
+    }).rows;
+    expect(ids(open)).toEqual(['a', 'thought', 'b']);
+  });
+
+  it('never wraps a single tool call just because a reasoning row sits next to it', () => {
+    const thought = { ...message('thought'), content: '', reasoningDisplay: '搬走的思考' };
+    for (const messages of [[thought, tool('a')], [tool('a'), thought]]) {
+      const rows = buildMessageRows(messages, { ...defaults, foldTurns: false }).rows;
+      expect(rows.map((row) => row.kind)).toEqual(['message', 'message']);
+      expect(ids(rows)).toEqual(['thought', 'a'].sort((x, y) => messages.findIndex((m) => m.id === x) - messages.findIndex((m) => m.id === y)));
+    }
+  });
+
+  it('never forms a group out of reasoning rows alone', () => {
+    const thought = { ...message('thought'), content: '', reasoningContent: '只有思考' };
+    const rows = buildMessageRows([thought, { ...thought, id: 'thought2' }], { ...defaults, foldTurns: false }).rows;
+    expect(rows.map((row) => row.kind)).toEqual(['message', 'message']);
+  });
+
+  it('keeps visible assistant output and loading skeletons as boundaries, including tool dispatch messages', () => {
     const dispatch = { ...message('dispatch'), toolCalls: [{ id: 'call', name: 'bash', arguments: {}, disposition: 'Allow' as const }] };
-    for (const boundary of [dispatch, { ...dispatch, content: '', isThinking: true, reasoningContent: 'thinking' },
-      { ...dispatch, content: '', isLoading: true }]) {
+    for (const boundary of [dispatch, { ...dispatch, content: '', isLoading: true }]) {
       expect(ids(buildMessageRows([tool('a'), boundary, tool('b')], defaults).rows)).toEqual(['a', 'dispatch', 'b']);
     }
-    const hiddenThinking = { ...dispatch, content: '', isThinking: true, reasoningContent: 'thinking' };
-    expect(buildMessageRows([tool('a'), hiddenThinking, tool('b')], {
+    // 正在流的思考是「此刻在发生什么」：保持独立一行，不被收进组里
+    const thinking = { ...dispatch, content: '', isThinking: true, reasoningContent: 'thinking' };
+    expect(ids(buildMessageRows([tool('a'), thinking, tool('b')], defaults).rows)).toEqual(['a', 'dispatch', 'b']);
+    // 思考结束后它才并进工具组（见上一条），不再把连续工具卡劈成两组
+    const settled = { ...thinking, isThinking: false };
+    expect(buildMessageRows([tool('a'), settled, tool('b')], defaults).rows).toHaveLength(1);
+    // 「隐藏思考过程」打开时它不参与分组，与历史行为一致
+    expect(buildMessageRows([tool('a'), thinking, tool('b')], {
       ...defaults, hideThinkingDisplay: true,
     }).rows).toHaveLength(1);
   });

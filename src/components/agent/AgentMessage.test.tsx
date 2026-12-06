@@ -143,22 +143,9 @@ describe('AgentMessage thinking display', () => {
     };
   }
 
-  it('shows thinking while streaming (isThinking + reasoningContent)', () => {
+  it('shows the reasoning card expanded while streaming (isThinking)', () => {
     const html = renderToStaticMarkup(
       <AgentMessage
-        message={makeAssistantMessage({ isThinking: true, reasoningContent: '正在思考...' })}
-      />,
-    );
-
-    expect(html).toContain('思考中');
-    // 未传 autoExpand：默认收起，思考内容不直接展开
-    expect(html).not.toContain('正在思考...');
-  });
-
-  it('expands thinking content when autoExpand is true (live stream)', () => {
-    const html = renderToStaticMarkup(
-      <AgentMessage
-        autoExpand
         message={makeAssistantMessage({ isThinking: true, reasoningContent: '正在思考...' })}
       />,
     );
@@ -170,8 +157,8 @@ describe('AgentMessage thinking display', () => {
     expect(html).toContain('overflow-y-auto');
   });
 
-  it('hides thinking once the reply completes (isThinking cleared, reasoning kept)', () => {
-    // 完成即删：isThinking=false 时即使 reasoningContent 保留也不显示
+  it('keeps the reasoning card (collapsed) once the reply completes', () => {
+    // 思考结束不再「完成即删」：收成一行「已思考」，点开可回看
     const html = renderToStaticMarkup(
       <AgentMessage
         message={makeAssistantMessage({ isThinking: false, reasoningContent: '思考内容' })}
@@ -179,13 +166,34 @@ describe('AgentMessage thinking display', () => {
     );
 
     expect(html).not.toContain('思考中');
-    expect(html).not.toContain('已思考');
-    expect(html).not.toContain('思考内容');
+    expect(html).toContain('已思考');
+    expect(html).not.toContain('思考内容'); // 标题行不放摘要，正文区也收起
+    expect(html).not.toContain('max-h-[40vh]'); // 正文区收起
     // 正文照常显示
     expect(html).toContain('answer');
   });
 
-  it('hides thinking for tool_calls messages even with reasoningContent', () => {
+  it('gives the reasoning card a definite-width ancestor', () => {
+    // 实测（无头 Edge）：这层只写 max-w 时是「按内容撑宽」，与推理卡自己那层叠成两层按内容
+    // 定宽，中间 flex-1（基准 0）的行内容器会把整张卡压塌 ——「已思考」被截成「已」。
+    const html = renderToStaticMarkup(
+      <AgentMessage message={makeAssistantMessage({ reasoningContent: '思考内容' })} />,
+    );
+
+    expect(html).toContain('min-w-0 w-full max-w-[90%]');
+  });
+
+  it('shows the reasoning card for live rows whose protocol field was retired', () => {
+    // live 侧工具轮会把 reasoningContent 清掉（协议需要），展示副本仍要出卡片
+    const html = renderToStaticMarkup(
+      <AgentMessage message={makeAssistantMessage({ reasoningDisplay: '搬走的思考' })} />,
+    );
+
+    expect(html).toContain('已思考');
+    expect(html).not.toContain('搬走的思考'); // 收起态只有标题行
+  });
+
+  it('shows the reasoning card for tool_calls messages too', () => {
     const html = renderToStaticMarkup(
       <AgentMessage
         message={makeAssistantMessage({
@@ -204,7 +212,7 @@ describe('AgentMessage thinking display', () => {
     );
 
     expect(html).not.toContain('思考中');
-    expect(html).not.toContain('已思考');
+    expect(html).toContain('已思考');
   });
 
   it('renders LaTeX math in assistant messages', () => {

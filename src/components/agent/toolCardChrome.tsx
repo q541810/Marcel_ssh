@@ -17,11 +17,14 @@ import { toolIconPaths } from '@/lib/toolCatalog';
  * 工具标题图标。路径表在 `@/lib/toolCatalog`（一个工具一行），这里只负责用
  * 统一的描边 svg 包起来 —— 13 个图标原本各抄一遍 `<svg className="w-3.5 h-3.5"
  * fill="none" stroke="currentColor" viewBox="0 0 24 24">`，改尺寸要改 13 处。
+ *
+ * `paths` 显式给路径：给「不是工具、但要长成工具卡」的东西用（推理卡），不必往
+ * 工具目录里塞一个假工具 —— 那张表会被导出到设置页的工具清单里。
  */
-export function ToolIcon({ toolName }: { toolName: string }) {
+export function ToolIcon({ toolName, paths }: { toolName: string; paths?: readonly string[] }) {
   return (
     <svg className="w-3.5 h-3.5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-      {toolIconPaths(toolName).map((d, i) => (
+      {(paths ?? toolIconPaths(toolName)).map((d, i) => (
         <path key={i} strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d={d} />
       ))}
     </svg>
@@ -77,6 +80,7 @@ const CONTAINER_TONE_CLASS: Record<ToolCardTone, string> = {
 
 export function ToolCardFrame({
   toolName,
+  iconPaths,
   label,
   chips,
   preview,
@@ -91,6 +95,8 @@ export function ToolCardFrame({
 }: {
   /** 决定图标（走 toolCatalog 的图标表；表里没有的工具落到默认齿轮）。 */
   toolName: string;
+  /** 显式图标路径，盖过 `toolName` 查表（推理卡这类「不是工具」的卡片用）。 */
+  iconPaths?: readonly string[];
   /** 图标右边的名字：工具名，或「后台作业」这类用户语言。 */
   label: string;
   /** 名字胶囊后面的一排小标记。 */
@@ -135,7 +141,7 @@ export function ToolCardFrame({
           }`}
         >
           <span className="shrink-0" aria-hidden="true">
-            <ToolIcon toolName={toolName} />
+            <ToolIcon toolName={toolName} paths={iconPaths} />
           </span>
           <div className="flex flex-1 items-center gap-2 min-w-0 overflow-hidden">
             <span className={`min-w-0 truncate text-body leading-5 font-normal ${preview ? 'max-w-[45%] shrink-0' : 'flex-1'}`}>

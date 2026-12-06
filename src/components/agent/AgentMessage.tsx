@@ -1,4 +1,4 @@
-import { Check, ChevronDown, ChevronRight, Copy, Undo2 } from 'lucide-react';
+import { Check, ChevronDown, Copy, Undo2 } from 'lucide-react';
 import { memo, useMemo, useState, useEffect, useRef, type ReactNode } from 'react';
 import type { AgentMessage as AgentMessageType } from '@/lib/types';
 import UserMessageAttachments from './UserMessageAttachments';
@@ -15,11 +15,14 @@ import { INNER_FOLLOW_THRESHOLD_PX } from '@/lib/agentScroll';
 import { parseJobNotice } from '@/lib/jobNotice';
 import { useJobStore } from '@/stores/jobStore';
 import { ToolCardFrame, type ToolCardTone } from './toolCardChrome';
+import ReasoningCard from './ReasoningCard';
+import { reasoningText } from './agentMessageRows';
 import 'katex/dist/katex.min.css';
 
 interface Props {
   message: AgentMessageType;
-  autoExpand?: boolean;
+  /** 并在工具组里的成员行：与工具卡一样左缩进。 */
+  grouped?: boolean;
   rollbackDisabled?: boolean;
   onRollback?: (message: AgentMessageType) => void;
   onCopy?: (message: AgentMessageType) => void;
@@ -161,7 +164,7 @@ function RetryIndicator({ message }: { message: AgentMessageType }) {
 
 function AgentMessage({
   message,
-  autoExpand,
+  grouped = false,
   rollbackDisabled,
   onRollback,
   onCopy,
@@ -171,39 +174,7 @@ function AgentMessage({
   const hideThinkingDisplay = useSettingsStore(
     (s) => s.settings.hideThinkingDisplay,
   );
-  /** 用户手动展开/收起覆盖；null = 跟随 autoExpand。仅在思考进行中有意义。 */
-  const [thinkingUserToggle, setThinkingUserToggle] = useMessageViewState<boolean | null>('thinking-expanded', null);
-  /** 思考区内滚：用户上翻后暂停跟随，滑回底部附近再恢复。 */
-  const {
-    ref: thinkingBodyRef,
-    onScroll: onThinkingScroll,
-    follow: followThinking,
-    restart: restartThinkingFollow,
-  } = useStickyFollow<HTMLDivElement>(INNER_FOLLOW_THRESHOLD_PX);
   const [copied, setCopied] = useState(false);
-  // 思考结束（autoExpand 变 false）时清空手动状态；进行中尊重用户点击
-  useEffect(() => {
-    if (!autoExpand) {
-      setThinkingUserToggle(null);
-      restartThinkingFollow();
-    }
-  }, [autoExpand, restartThinkingFollow, setThinkingUserToggle]);
-  const thinkingExpanded = thinkingUserToggle ?? !!autoExpand;
-
-  const handleToggleThinking = () => {
-    const next = !thinkingExpanded;
-    setThinkingUserToggle(next);
-    // 重新展开时恢复跟随底部
-    if (next) restartThinkingFollow();
-  };
-
-  // 流式思考：用户未上翻时，思考区内滚跟随最新内容（不带动外层对话滚动）。
-  // 判定用的是 onThinkingScroll 记下的"用户还在不在底部"，不在这里现量几何 ——
-  // 见 useStickyFollow 的说明。
-  useIsomorphicLayoutEffect(() => {
-    if (!thinkingExpanded || !message.isThinking) return;
-    followThinking();
-  }, [message.reasoningContent, thinkingExpanded, message.isThinking, followThinking]);
 
   const handleCopy = () => {
     onCopy?.(message);
@@ -220,12 +191,9 @@ function AgentMessage({
     () => isUser ? validateUserInput(message.content, message.userInput) : undefined,
     [isUser, message.content, message.userInput],
   );
-  // 思考只在输出过程中显示（isThinking），回复完成后即消失（完成即删）；
-  // 带 tool_calls 的消息 live 时 handleToolCallStart 已清 reasoningContent，
-  // 无需单独条件。reasoningContent 字段始终保留供 LLM 回传
-  // （DeepSeek thinking 模式要求）。
-  const hasReasoning =
-    !!message.isThinking && !!message.reasoningContent && !hideThinkingDisplay;
+  // 推理卡：只要有思维链就显示（不再「思考一结束就消失」）——live 侧协议字段被清空后
+  // 读的是展示副本，重载时读库里那份。展开/收起、跟随滚动都在 ReasoningCard 里。
+  const hasReasoning = !!reasoningText(message) && !hideThinkingDisplay;
 
   // Hide empty assistant messages without loading, tool calls, or visible reasoning
   if (
@@ -347,52 +315,15 @@ function AgentMessage({
 
   // ─── Assistant message ───
   return (
-    <div className="flex justify-start my-1">
-      <div className="min-w-0 max-w-[90%]">
-        {/* Thinking / Reasoning foldable */}
-        {hasReasoning && (
-          <div className="mb-0.5">
-            <button
-              type="button"
-              onClick={handleToggleThinking}
-              className="flex items-center gap-1 text-meta text-fg-tertiary hover:text-fg-secondary transition-colors"
-            >
-              <ChevronRight className={`w-3 h-3 transition-transform ${thinkingExpanded ? 'rotate-90' : ''}`} strokeWidth={1.5} />
-              <span>{message.isThinking ? '思考中' : '已思考'}</span>
-              {message.isThinking && (
-                <svg
-                  className="animate-spin h-3 w-3"
-                  xmlns="http://www.w3.org/2000/svg"
-                  fill="none"
-                  viewBox="0 0 24 24"
-                >
-                  <circle
-                    className="opacity-25"
-                    cx="12"
-                    cy="12"
-                    r="10"
-                    stroke="currentColor"
-                    strokeWidth="4"
-                  ></circle>
-                  <path
-                    className="opacity-75"
-                    fill="currentColor"
-                    d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4zm2 5.291A7.962 7.962 0 014 12H0c0 3.042 1.135 5.824 3 7.938l3-2.647z"
-                  ></path>
-                </svg>
-              )}
-            </button>
-            {thinkingExpanded && (
-              <div
-                ref={thinkingBodyRef}
-                onScroll={onThinkingScroll}
-                className="mt-1.5 max-h-[40vh] overflow-y-auto overscroll-contain pl-4 border-l-2 border-edge text-meta text-fg-secondary whitespace-pre-wrap break-words"
-              >
-                {message.reasoningContent}
-              </div>
-            )}
-          </div>
-        )}
+    // 组内成员（只有推理卡的行）与工具卡同等待遇：这层外壳不带上下外边距、宽度交给卡片自己
+    // （工具卡走 MessageBody 的另一条路，本来就没有这层 my-1）。
+    <div className={`flex justify-start ${grouped ? '' : 'my-1'}`}>
+      {/* 必须给确定宽度（w-full），不能只写 max-w：只写 max-w 时这层是「按内容撑宽」，
+          再套一层同样按内容撑宽的推理卡容器，中间那个 flex-1（基准宽度 0）的行内容器
+          就会把整张卡压塌 —— 实测「已思考」被截成「已」。工具卡只有一层按内容撑宽，所以没事。 */}
+      <div className={`min-w-0 w-full ${grouped ? '' : 'max-w-[90%]'}`}>
+        {/* 推理卡（思考中展开、思考完收成一行；点开可回看） */}
+        {hasReasoning && <ReasoningCard message={message} grouped={grouped} />}
 
         {/* Main content */}
         {message.isLoading ? (

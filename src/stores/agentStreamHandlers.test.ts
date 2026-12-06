@@ -140,7 +140,7 @@ describe('agentStreamHandlers', () => {
       expect(handler._messages[convId][1].isComposing).toBe(false);
     });
 
-    it('clears reasoning from last assistant message', () => {
+    it('retires reasoning from the last assistant message into the display copy', () => {
       const handler = mockHandler({
         [convId]: [
           {
@@ -161,7 +161,9 @@ describe('agentStreamHandlers', () => {
       });
 
       const msgs = handler._messages[convId];
+      // 协议字段照旧清空（历史快照据此传 null），界面要看的正文搬到展示副本
       expect(msgs[0].reasoningContent).toBeUndefined();
+      expect(msgs[0].reasoningDisplay).toBe('thinking...');
       expect(msgs[0].isThinking).toBe(false);
     });
 
@@ -212,7 +214,7 @@ describe('agentStreamHandlers', () => {
       expect(getStreamState(taskId).flushRafId).toBeNull();
     });
 
-    it('drops only thinking buffer, keeps text tail, when both arrive before flush', () => {
+    it('commits both the thinking tail and the text tail when both arrive before flush', () => {
       const handler = mockHandler({ [convId]: [] });
       const loadingId = 'loading-mixed-1';
 
@@ -236,8 +238,9 @@ describe('agentStreamHandlers', () => {
       expect(assistant).toBeDefined();
       // 正文保留
       expect(assistant?.content).toBe('现在执行命令');
-      // thinking 不显示（设计意图保留：临时思考在 tool call 前不残留）
+      // 思考尾巴不再被丢：协议字段清空，展示副本留着（工具轮之前那段思考仍可回看）
       expect(assistant?.reasoningContent).toBeUndefined();
+      expect(assistant?.reasoningDisplay).toBe('这是临时思考，不应显示');
       expect(assistant?.isThinking).toBe(false);
     });
   });

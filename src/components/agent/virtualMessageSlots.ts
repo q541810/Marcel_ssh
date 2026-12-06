@@ -5,7 +5,11 @@ import { messageGroup, type MessageRow } from './agentMessageRows';
 export interface MessageSlot { key: string; row?: MessageRow; rows?: MessageRow[] }
 
 /** Virtua caches sizes by index. Folding must change a slot's height, never its index. */
-export function virtualMessageSlots(messages: readonly AgentMessage[], rows: readonly MessageRow[]): MessageSlot[] {
+export function virtualMessageSlots(
+  messages: readonly AgentMessage[],
+  rows: readonly MessageRow[],
+  options?: { hideThinkingDisplay?: boolean },
+): MessageSlot[] {
   const visible = new Map(rows.map((row) => [row.key, row]));
   // A disclosure's children must share normal flow. Independent absolute virtual
   // items use delayed ResizeObserver offsets and overlap during height animation.
@@ -15,7 +19,7 @@ export function virtualMessageSlots(messages: readonly AgentMessage[], rows: rea
     if (row.kind !== 'group') continue;
     for (let next = index + 1; next < rows.length; next++) {
       const child = rows[next];
-      if (child.kind !== 'message' || !messageGroup(child.message)) break;
+      if (child.kind !== 'message' || !messageGroup(child.message, options)) break;
       owners.set(child.key, row.key);
     }
   }

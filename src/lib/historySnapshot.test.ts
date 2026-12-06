@@ -35,6 +35,18 @@ describe('createHistorySnapshot', () => {
     expect(retained.entries[0]).toMatchObject({ kind: 'stored', reasoningContent: '完整思考', fallback: { reasoningContent: '完整思考' } });
   });
 
+  it('展示副本 reasoningDisplay 绝不进快照（协议行为不受界面改动影响）', () => {
+    // live 工具轮会把 reasoningContent 清空、推理正文只留在展示副本里给界面看。
+    // 快照必须仍按协议字段发 null —— 展示副本一旦漏进请求历史，就会改变发给模型的内容。
+    const snapshot = createHistorySnapshot([
+      message({ dbId: 'row-1', role: 'assistant', content: '', reasoningDisplay: '搬走的思考' }),
+      message({ id: 'live', role: 'assistant', content: '', reasoningDisplay: '搬走的思考' }),
+    ]);
+    expect(JSON.stringify(snapshot)).not.toContain('reasoningDisplay');
+    expect(JSON.stringify(snapshot)).not.toContain('搬走的思考');
+    expect(snapshot.entries[0]).toMatchObject({ kind: 'stored', reasoningContent: null });
+  });
+
   it('快照之后修改消息或嵌套工具参数不会改掉在途输入', () => {
     const original = message({
       role: 'tool', imagePaths: ['images/one.png'],

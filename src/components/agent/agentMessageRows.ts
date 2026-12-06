@@ -8,7 +8,36 @@ export type MessageRow =
   | { key: string; kind: 'turn'; segment: TurnSegment; open: boolean }
   | { key: string; kind: 'group'; group: ToolGroupKind; messages: AgentMessage[]; open: boolean };
 
-export function messageGroup(message: AgentMessage): ToolGroupKind | null {
+/** 这条消息界面上要显示的推理正文（live 侧协议字段被清空后只剩展示副本）。 */
+export function reasoningText(message: AgentMessage): string | undefined {
+  return message.reasoningDisplay ?? message.reasoningContent;
+}
+
+/**
+ * 这条消息在界面上**只剩一张推理卡**（没有正文、没有工具卡、没有子 agent 时间线）。
+ *
+ * 它是「过程」而不是内容：必须能并进工具组 —— 否则模型在两次工具调用之间想了一段，
+ * 就会把连续的工具卡从中间劈成两组，折叠控制条也跟着一分为二。
+ */
+export function isReasoningOnlyRow(message: AgentMessage, hideThinkingDisplay?: boolean): boolean {
+  return message.role === 'assistant'
+    && !message.isLoading
+    // 正在流的思考不能被收进组里：它是「此刻在发生什么」，收起来等于把当前活动藏掉。
+    // （等它结束、下一张工具卡登场时再并进组，那时它已经是过程的一部分。）
+    && !message.isThinking
+    && !message.content
+    && !message.toolCall
+    && !message.subagentThread
+    && !message.subagentContinuation
+    && !!reasoningText(message)
+    && !hideThinkingDisplay;
+}
+
+export function messageGroup(
+  message: AgentMessage,
+  options?: { hideThinkingDisplay?: boolean },
+): ToolGroupKind | null {
+  if (isReasoningOnlyRow(message, options?.hideThinkingDisplay)) return 'tools';
   if (message.role !== 'tool' || !message.toolResult) return null;
   const result = message.toolResult;
   if (typeof result.toolName !== 'string' || !result.toolName.trim()) return null;
@@ -34,20 +63,25 @@ export function buildMessageRows(messages: AgentMessage[], options: Options) {
     rows.push({ key: `message:${message.id}`, kind: 'message', message, grouped });
   const group = (source: readonly AgentMessage[]) => {
     // toolCalls only preserves the LLM transcript; it does not render a card.
-    // Finished reasoning is likewise retained in history but not displayed.
     // Neither may split tools that are adjacent on screen.
     const visible = source.filter((m) => m.role !== 'assistant'
       || m.isLoading || m.content || m.toolCall
-      || (m.isThinking && m.reasoningContent && !options.hideThinkingDisplay));
+      || (!!reasoningText(m) && !options.hideThinkingDisplay));
     for (let i = 0; i < visible.length;) {
-      const kind = messageGroup(visible[i]);
+      const kind = messageGroup(visible[i], options);
       let end = i + 1;
-      if (kind) while (end < visible.length && messageGroup(visible[end]) === kind) end++;
+      if (kind) while (end < visible.length && messageGroup(visible[end], options) === kind) end++;
       const run = visible.slice(i, end);
       const members = run.filter((m) => !m.isExecuting);
-      if (kind && run.length >= 2 && members.length > 0) {
+      // 成组门槛**只看真工具卡**（与历史规则一致：连续工具卡 ≥ 2 才收成一行）。
+      // 推理行不能帮忙凑数 —— 「一次思考 + 一次工具调用」折成一行只会得到一句
+      // 「执行 bash」，既没省地方又把唯一那张工具卡和推理卡一起藏掉。
+      const toolRows = run.filter((m) => m.role === 'tool').length;
+      if (kind && members.length > 0 && toolRows >= 2) {
         // Anchor to dispatch order, not completion order: parallel results may arrive out of order.
-        const key = `group:${kind}:${run[0].id}`;
+        // 锚点必须是工具消息 —— 虚拟槽位只按工具消息预留 `group:tools:` 这一格。
+        const anchor = run.find((m) => m.role === 'tool') ?? run[0];
+        const key = `group:${kind}:${anchor.id}`;
         const forced = members.some((m) => options.matchedIds.has(m.id));
         if (forced) forcedGroups.push(key);
         const open = options.expandedGroups.has(key) || forced;

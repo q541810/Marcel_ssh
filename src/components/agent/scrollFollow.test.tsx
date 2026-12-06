@@ -205,7 +205,7 @@ const OUTPUT_BOX = 'max-h-[120px]';
 
 describe('内嵌滚动区贴底跟随', () => {
   function thinkingScenario() {
-    const el = mount(<AgentMessage autoExpand message={assistantThinking('第一段')} />);
+    const el = mount(<AgentMessage message={assistantThinking('第一段')} />);
     const box = makeScrollBox(findBox(el, THINKING_BOX, '思考区滚动容器'));
     return { el, box };
   }
@@ -215,7 +215,7 @@ describe('内嵌滚动区贴底跟随', () => {
     box.grow(600);
 
     rerender(
-      <AgentMessage autoExpand message={assistantThinking(`第一段${'第二段'.repeat(300)}`)} />,
+      <AgentMessage message={assistantThinking(`第一段${'第二段'.repeat(300)}`)} />,
     );
 
     expect(box.scrollTop).toBe(box.scrollHeight);
@@ -229,7 +229,7 @@ describe('内嵌滚动区贴底跟随', () => {
 
     box.grow(200);
     rerender(
-      <AgentMessage autoExpand message={assistantThinking(`第一段${'第二段'.repeat(300)}`)} />,
+      <AgentMessage message={assistantThinking(`第一段${'第二段'.repeat(300)}`)} />,
     );
 
     expect(box.scrollTop).toBe(0);
@@ -244,7 +244,7 @@ describe('内嵌滚动区贴底跟随', () => {
 
     box.grow(200);
     rerender(
-      <AgentMessage autoExpand message={assistantThinking(`第一段${'第二段'.repeat(300)}`)} />,
+      <AgentMessage message={assistantThinking(`第一段${'第二段'.repeat(300)}`)} />,
     );
 
     expect(box.scrollTop).toBe(box.scrollHeight);

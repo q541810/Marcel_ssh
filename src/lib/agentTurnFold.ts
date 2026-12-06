@@ -43,7 +43,8 @@ export function hasAssistantContent(msg: AgentMessage): boolean {
   if (msg.role !== "assistant") return false;
   if (msg.isLoading) return true;
   if (msg.content) return true;
-  if (msg.reasoningContent) return true;
+  // 展示副本也算：live 侧协议字段被清空后，这条消息在界面上仍有一张推理卡。
+  if (msg.reasoningContent || msg.reasoningDisplay) return true;
   if (msg.toolCall) return true;
   if (msg.toolCalls && msg.toolCalls.length > 0) return true;
   return false;
@@ -52,7 +53,7 @@ export function hasAssistantContent(msg: AgentMessage): boolean {
 /** 纯文本答案：有回复内容的 assistant 且不含任何 tool_calls。 */
 export function isFinalAnswer(msg: AgentMessage): boolean {
   if (msg.role !== "assistant" || msg.isLoading) return false;
-  if (!msg.content && !msg.reasoningContent) return false;
+  if (!msg.content && !msg.reasoningContent && !msg.reasoningDisplay) return false;
   if (msg.toolCall) return false;
   if (msg.toolCalls && msg.toolCalls.length > 0) return false;
   return true;
