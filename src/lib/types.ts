@@ -597,6 +597,15 @@ export interface AgentMessage {
   isRetrying?: boolean;
   /** Reasoning/thinking content from the model (DeepSeek thinking mode). Passed back to API. */
   reasoningContent?: string;
+  /**
+   * 推理正文的**展示副本**：只给界面看，绝不参与任何请求构造。
+   *
+   * live 流里 `reasoningContent` 会在工具调用开始 / 工具结果落定时被清空 —— 那是协议
+   * 需要（历史快照把它作为显式 `null` 发给后端，后端据此不把这段思维链塞进请求）。
+   * 界面要继续显示推理卡，就得留一份；重载时库里读回来的 `reasoningContent` 直接当
+   * 展示内容用，所以读取一律是 `reasoningDisplay ?? reasoningContent`。
+   */
+  reasoningDisplay?: string;
   /** Relative paths under config images/ for user-attached images */
   imagePaths?: string[];
   /** 仅 user 消息使用；读取时须校验它能无损重组为 content。 */
@@ -1575,15 +1584,29 @@ export interface UpdateCheckResult {
   sha256?: string;
   /** 安装包字节数 */
   size?: number;
+  /** 最新一版的更新说明（Markdown 原文）；旧版更新清单没有这个字段时为空 */
+  notes?: string | null;
 }
 
 // 后端 updater 的 UpdateState（update://state 事件载荷）。
 // 字段名与 Rust 侧 rename_all_fields = "camelCase" 一一对应。
+// `notes` 只用于显示：后端在更新清单里读到什么就原样带来，界面按纯文字排版。
 export type UpdateState =
   | { status: 'idle' }
-  | { status: 'available'; version: string; releaseUrl: string }
+  | {
+      status: 'available';
+      version: string;
+      releaseUrl: string;
+      /** 最新一版的更新说明；旧版更新清单没有这个字段时为空 */
+      notes?: string | null;
+    }
   | { status: 'downloading'; version: string; downloaded: number; total: number }
-  | { status: 'ready'; version: string }
+  | {
+      status: 'ready';
+      version: string;
+      /** 已下载这一版的更新说明；旧版写出的安装包记录没有这个字段时为空 */
+      notes?: string | null;
+    }
   | { status: 'failed'; message: string };
 
 /** 本机平台的安装包类型：Windows = NSIS exe，Android = APK，其他桌面平台无。 */

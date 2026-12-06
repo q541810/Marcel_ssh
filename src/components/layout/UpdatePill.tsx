@@ -9,6 +9,7 @@ import { getErrorMessage } from '@/lib/errors';
 import { updatePercent } from '@/lib/updateProgress';
 import Modal from '@/components/ui/Modal';
 import Button from '@/components/ui/Button';
+import ReleaseNotes from '@/components/update/ReleaseNotes';
 
 /**
  * 标题栏更新药丸（双端同源的更新状态在桌面端的唯一入口）：
@@ -20,6 +21,8 @@ import Button from '@/components/ui/Button';
  * - 仅提示（未开自动下载 / 该版本没给更新包 / 平台不支持后台下载）：
  *   气泡里给「后台下载」（平台支持时）与「去浏览器下载」两条路；
  * - 失败：气泡里给失败原因 + 重试，而不是一个点掉就消失的无信息提示。
+ * - 更新内容：「有新版本」「已就绪」两种气泡在标题下方展示最新一版的更新说明
+ *   （内容区限高、内部滚动，按钮始终露在外面）；更新清单里没有说明时与从前完全一样。
  */
 export default function UpdatePill() {
   const state = useUpdateStore((s) => s.state);
@@ -80,6 +83,9 @@ export default function UpdatePill() {
   const canBackgroundDownload = capabilities?.silentDownload === true;
   const installLabel =
     capabilities?.installKind === 'apk' ? '立即安装' : '立即重启更新';
+  // 有更新说明时气泡加宽一档：说明是拿来读的，挤在原来的宽度里会长成一堵字墙。
+  // 没有说明（旧版更新清单 / 失败提示）时保持原宽度，界面与从前一致。
+  const hasNotes = 'notes' in state && Boolean(state.notes?.trim());
 
   const pillText = useMemo(() => {
     switch (state.status) {
@@ -175,7 +181,11 @@ export default function UpdatePill() {
         )}
 
         {open && state.status !== 'downloading' && (
-          <div className="absolute top-7 left-0 z-50 w-72 rounded-xl surface-glass p-3">
+          <div
+            className={`absolute top-7 left-0 z-50 rounded-xl surface-glass p-3 ${
+              hasNotes ? 'w-96' : 'w-72'
+            }`}
+          >
             {state.status === 'ready' && (
               <>
                 <p className="mb-1 text-meta text-fg">
@@ -183,6 +193,12 @@ export default function UpdatePill() {
                   <span className="font-medium text-indigo-300">{version}</span>{' '}
                   已下载完成。
                 </p>
+                <ReleaseNotes
+                  notes={state.notes}
+                  version={version}
+                  scrollable
+                  className="my-3"
+                />
                 <p className="mb-3 text-caption leading-relaxed text-fg-tertiary">
                   {capabilities?.installKind === 'apk'
                     ? '点击后在系统安装界面确认安装，装完自动重启到新版本。'
@@ -223,6 +239,12 @@ export default function UpdatePill() {
                     ? '可在后台下载，下载完再决定什么时候装；也可以直接去浏览器下载。'
                     : '当前平台不支持后台自动更新，请前往下载页手动安装。'}
                 </p>
+                <ReleaseNotes
+                  notes={state.notes}
+                  version={version}
+                  scrollable
+                  className="mb-3"
+                />
                 <div className="flex flex-wrap items-center gap-2">
                   {canBackgroundDownload && (
                     <Button

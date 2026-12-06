@@ -19,6 +19,7 @@ import {
 import { MobileChoiceGroup } from '@/mobile/ui/MobileChoiceGroup';
 import Toggle from '@/components/ui/Toggle';
 import EasterEggLogo from '@/components/effects/EasterEggLogo';
+import ReleaseNotes from '@/components/update/ReleaseNotes';
 import { useSettingsStore } from '@/stores/settingsStore';
 import { useUpdateStore } from '@/stores/updateStore';
 import { MobileSettingRow } from './MobileSettingRow';
@@ -270,6 +271,12 @@ export function MobileAboutSection({ onOpenDebug }: { onOpenDebug?: () => void }
                   </p>
                 )}
               </>
+            )}
+            {/* 最新一版的更新内容放在操作按钮之后：先看得到「装 / 下载」，再往下读改了什么 */}
+            {result.notes?.trim() && (
+              <div className="border-t border-edge-subtle pt-3 text-left">
+                <ReleaseNotes notes={result.notes} version={result.latestVersion} />
+              </div>
             )}
           </div>
         )}

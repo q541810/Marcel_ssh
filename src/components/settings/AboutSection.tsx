@@ -11,6 +11,7 @@ import Button from '@/components/ui/Button';
 import SegmentedControl from '@/components/ui/SegmentedControl';
 import Toggle from '@/components/ui/Toggle';
 import EasterEggLogo from '@/components/effects/EasterEggLogo';
+import ReleaseNotes from '@/components/update/ReleaseNotes';
 import { Card, SettingItem } from './helpers';
 import {
   availableUpdateModes,
@@ -248,6 +249,13 @@ export default function AboutSection() {
             </div>
           )}
         </SettingItem>
+        {/* 最新一版的更新内容：紧跟在「检查更新」的结果下面、占满整行（挤进右边的控件列
+            只有 280px 宽，四十来行说明会又窄又长）。没有说明时不出现，这一页与从前一致。 */}
+        {result?.hasUpdate && result.notes?.trim() && (
+          <div className="px-4 py-3">
+            <ReleaseNotes notes={result.notes} version={result.latestVersion} />
+          </div>
+        )}
         <SettingItem
           id="about-update-mode"
           label="更新方式"

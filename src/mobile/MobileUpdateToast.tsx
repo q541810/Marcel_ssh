@@ -5,6 +5,7 @@ import { openExternalLink } from '@/lib/externalLinks';
 import { useUpdateStore, isUpdateVisible } from '@/stores/updateStore';
 import { useSettingsStore } from '@/stores/settingsStore';
 import MobileSheet from './ui/MobileSheet';
+import ReleaseNotes from '@/components/update/ReleaseNotes';
 
 /**
  * 移动端更新浮层（sheet）：与桌面标题栏药丸共用同一份后端状态
@@ -14,6 +15,8 @@ import MobileSheet from './ui/MobileSheet';
  * - `available`：仅提示（关了自动更新、该版本没给安装包、或不支持后台下载）
  *   → 「后台下载」或「去下载页」/「稍后」；
  * - `failed`：自动更新失败 → 展示原因 + 「重试下载」/「知道了」（每会话一次）；
+ * - 更新内容：`ready` / `available` 在说明文字下方展示最新一版的更新内容，随浮层内容区
+ *   一起滚动（按钮固定在底部）；更新清单里没有说明时与从前完全一样；
  * - `downloading`：不弹浮层（避免打断），应用内也不画进度条（手机屏幕上没有空位，
  *   常驻胶囊必然挡住某处内容）；进度由系统通知栏承接（Rust 侧 `updater/notify.rs`
  *   → `UpdateDownloadNotifier.kt`），设置页「关于」里也能看到。
@@ -51,6 +54,8 @@ export default function MobileUpdateToast() {
   if (!visible) return null;
 
   const version = 'version' in state ? state.version : '';
+  // 只有「有新版本」「已就绪」带更新说明；失败态只有一句原因，没有可展示的内容
+  const notes = status === 'ready' || status === 'available' ? state.notes : null;
   const canBackgroundDownload = capabilities?.silentDownload === true;
   const isApk = capabilities?.installKind === 'apk';
 
@@ -193,6 +198,11 @@ export default function MobileUpdateToast() {
             </p>
           )}
         </div>
+        {notes?.trim() && (
+          <div className="w-full border-t border-edge-subtle pt-4 text-left">
+            <ReleaseNotes notes={notes} version={version} />
+          </div>
+        )}
       </div>
     </MobileSheet>
   );
