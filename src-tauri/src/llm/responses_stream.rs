@@ -446,6 +446,27 @@ fn trim_item_for_replay(item: &Value) -> Option<Value> {
             "type": "message",
             "id": take("id"),
             "phase": take("phase"),
+            // 分段正文用来说明 reasoning 原来的后继位置；注解等无关字段不落票。
+            "content": item
+                .get("content")
+                .and_then(Value::as_array)
+                .map(|parts| {
+                    parts
+                        .iter()
+                        .filter_map(|part| match part.get("type").and_then(Value::as_str) {
+                            Some("output_text") => Some(serde_json::json!({
+                                "type": "output_text",
+                                "text": part.get("text").cloned().unwrap_or(Value::Null),
+                            })),
+                            Some("refusal") => Some(serde_json::json!({
+                                "type": "refusal",
+                                "refusal": part.get("refusal").cloned().unwrap_or(Value::Null),
+                            })),
+                            _ => None,
+                        })
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_else(|| Vec::new()),
         })),
         "function_call" => Some(serde_json::json!({
             "type": "function_call",

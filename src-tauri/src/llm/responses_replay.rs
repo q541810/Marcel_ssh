@@ -31,8 +31,8 @@ pub struct ProviderOutput {
     /// 产生它的渠道根地址（去首尾空白与末尾斜杠的 `base_url`）——同源规则的依据之二。
     pub base_url: String,
     /// 这一轮的原始输出条目（裁剪到回传需要的字段，保持原顺序）：
-    /// `reasoning`（id / encrypted_content / summary）、`message`（id / phase）、
-    /// `function_call`（id / call_id）。
+    /// `reasoning`（id / encrypted_content / summary）、`message`（id / phase / 正文分段）、
+    /// `function_call`（id / call_id）。message 分段用来说明每条 reasoning 原来的后继位置。
     pub items: Vec<Value>,
 }
 
@@ -74,69 +74,60 @@ impl ProviderOutput {
         if !self.same_source(model, base_url) {
             return None;
         }
-        let reasoning: Vec<Value> = self
+        let items = self
             .items
             .iter()
-            .filter(|item| item_type(item) == Some("reasoning"))
-            .filter(|item| encrypted_content(item).is_some_and(|s| !s.is_empty()))
-            .cloned()
-            .collect();
-        let first_message = self
-            .items
-            .iter()
-            .find(|item| item_type(item) == Some("message"));
-        let call_item_ids: Vec<(String, String)> = self
-            .items
-            .iter()
-            .filter(|item| item_type(item) == Some("function_call"))
-            .filter_map(|item| {
-                let call_id = item.get("call_id")?.as_str()?;
-                let id = item.get("id")?.as_str()?;
-                (!call_id.is_empty() && !id.is_empty())
-                    .then(|| (call_id.to_string(), id.to_string()))
+            .filter_map(|item| match item_type(item) {
+                Some("reasoning") if encrypted_content(item).is_some_and(|s| !s.is_empty()) => {
+                    Some(ReplayItem::Reasoning(item.clone()))
+                }
+                Some("message") => Some(ReplayItem::Message {
+                    id: item.get("id").and_then(Value::as_str).map(str::to_owned),
+                    phase: item.get("phase").and_then(Value::as_str).map(str::to_owned),
+                    content: item
+                        .get("content")
+                        .and_then(Value::as_array)
+                        .cloned()
+                        .unwrap_or_default(),
+                }),
+                Some("function_call") => {
+                    let call_id = item.get("call_id").and_then(Value::as_str)?;
+                    if call_id.is_empty() {
+                        return None;
+                    }
+                    Some(ReplayItem::FunctionCall {
+                        call_id: call_id.to_string(),
+                        id: item.get("id").and_then(Value::as_str).map(str::to_owned),
+                    })
+                }
+                _ => None,
             })
             .collect();
-        Some(AssistantReplay {
-            reasoning,
-            message_id: first_message
-                .and_then(|i| i.get("id"))
-                .and_then(Value::as_str)
-                .map(str::to_owned),
-            message_phase: first_message
-                .and_then(|i| i.get("phase"))
-                .and_then(Value::as_str)
-                .map(str::to_owned),
-            call_item_ids,
-        })
+        Some(AssistantReplay { items })
     }
 }
 
 /// 一条助手消息经规则 1–2 过滤后，可回传的材料。
 ///
-/// 正文 / 工具调用的**内容**永远取 Marcel 自己的字段（`content` / `tool_calls`），
-/// 票里只提供 Marcel 表达不了的东西：加密思考、消息条目的 id 与 phase、调用条目的 id。
+/// 条目保持服务端原始顺序。正文 / 工具调用的**内容**仍取 Marcel 自己的字段；票里
+/// 额外保留 message 分段，用来说明每条 reasoning 原来后面跟的是哪一段正文或调用。
 #[derive(Debug, Default, PartialEq)]
 pub(crate) struct AssistantReplay {
-    pub(crate) reasoning: Vec<Value>,
-    pub(crate) message_id: Option<String>,
-    pub(crate) message_phase: Option<String>,
-    pub(crate) call_item_ids: Vec<(String, String)>,
+    pub(crate) items: Vec<ReplayItem>,
 }
 
-impl AssistantReplay {
-    /// 规则 3：这条助手消息后面没有正文也没有工具调用时，思考条目不许回传
-    /// （否则就是「没有后续条目的 reasoning」）。
-    pub(crate) fn has_replayable_reasoning(&self) -> bool {
-        !self.reasoning.is_empty()
-    }
-
-    /// 某次调用的条目 id（`call_id` → 条目 `id`），没有记录时返回 `None`。
-    pub(crate) fn call_item_id(&self, call_id: &str) -> Option<&str> {
-        self.call_item_ids
-            .iter()
-            .find(|(id, _)| id == call_id)
-            .map(|(_, item_id)| item_id.as_str())
-    }
+#[derive(Debug, PartialEq)]
+pub(crate) enum ReplayItem {
+    Reasoning(Value),
+    Message {
+        id: Option<String>,
+        phase: Option<String>,
+        content: Vec<Value>,
+    },
+    FunctionCall {
+        call_id: String,
+        id: Option<String>,
+    },
 }
 
 /// 取一条助手消息的回传材料。
@@ -258,30 +249,46 @@ mod tests {
         m
     }
 
+    fn reasoning_count(replay: &AssistantReplay) -> usize {
+        replay
+            .items
+            .iter()
+            .filter(|item| matches!(item, ReplayItem::Reasoning(_)))
+            .count()
+    }
+
     #[test]
-    fn same_source_ticket_replays_reasoning_and_ids() {
+    fn same_source_ticket_replays_reasoning_and_ids_in_order() {
         let m = assistant_with_ticket(vec![
             reasoning("rs_1", Some("enc")),
             message("msg_1", Some("commentary")),
             function_call("fc_1", "call_1"),
         ]);
         let replay = assistant_replay(&m, MODEL, BASE);
-        assert_eq!(replay.reasoning, vec![reasoning("rs_1", Some("enc"))]);
-        assert_eq!(replay.message_id.as_deref(), Some("msg_1"));
-        assert_eq!(replay.message_phase.as_deref(), Some("commentary"));
-        assert_eq!(replay.call_item_id("call_1"), Some("fc_1"));
-        assert_eq!(replay.call_item_id("call_other"), None);
+        assert_eq!(replay.items.len(), 3);
+        assert_eq!(
+            replay.items[0],
+            ReplayItem::Reasoning(reasoning("rs_1", Some("enc")))
+        );
+        assert!(matches!(
+            &replay.items[1],
+            ReplayItem::Message { id, phase, .. }
+                if id.as_deref() == Some("msg_1") && phase.as_deref() == Some("commentary")
+        ));
+        assert!(matches!(
+            &replay.items[2],
+            ReplayItem::FunctionCall { call_id, id }
+                if call_id == "call_1" && id.as_deref() == Some("fc_1")
+        ));
     }
 
     /// 规则 1：换了模型、换了渠道地址，票都不再回传（但正文与调用照发）。
     #[test]
     fn other_model_or_base_url_drops_the_ticket() {
         let m = assistant_with_ticket(vec![reasoning("rs_1", Some("enc"))]);
-        assert!(assistant_replay(&m, "gpt-6.1-terra", BASE)
-            .reasoning
-            .is_empty());
+        assert!(assistant_replay(&m, "gpt-6.1-terra", BASE).items.is_empty());
         assert!(assistant_replay(&m, MODEL, "https://relay.example.com/v1")
-            .reasoning
+            .items
             .is_empty());
     }
 
@@ -290,9 +297,7 @@ mod tests {
     fn trailing_slash_in_base_url_is_the_same_source() {
         let m = assistant_with_ticket(vec![reasoning("rs_1", Some("enc"))]);
         assert_eq!(
-            assistant_replay(&m, MODEL, "https://api.openai.com/v1/")
-                .reasoning
-                .len(),
+            reasoning_count(&assistant_replay(&m, MODEL, "https://api.openai.com/v1/")),
             1
         );
     }
@@ -306,7 +311,11 @@ mod tests {
             reasoning("rs_ok", Some("enc")),
         ]);
         let replay = assistant_replay(&m, MODEL, BASE);
-        assert_eq!(replay.reasoning, vec![reasoning("rs_ok", Some("enc"))]);
+        assert_eq!(reasoning_count(&replay), 1);
+        assert_eq!(
+            replay.items[0],
+            ReplayItem::Reasoning(reasoning("rs_ok", Some("enc")))
+        );
     }
 
     /// 规则 3：只有思考、后面没有正文也没有工具调用的回复，思考条目不回传。
@@ -316,30 +325,30 @@ mod tests {
         m.tool_calls = None;
         m.content = "   ".into();
         assert!(
-            assistant_replay(&m, MODEL, BASE).reasoning.is_empty(),
+            assistant_replay(&m, MODEL, BASE).items.is_empty(),
             "纯空白正文不算输出"
         );
 
         // 只有工具调用、没有正文：调用就是后续条目，思考保留。
         let mut m = assistant_with_ticket(vec![reasoning("rs_then_call", Some("enc"))]);
         m.content = String::new();
-        assert_eq!(assistant_replay(&m, MODEL, BASE).reasoning.len(), 1);
+        assert_eq!(reasoning_count(&assistant_replay(&m, MODEL, BASE)), 1);
 
         // 只有正文、没有调用：正文就是后续条目。
         let mut m = assistant_with_ticket(vec![reasoning("rs_then_text", Some("enc"))]);
         m.tool_calls = None;
         m.content = "答案".into();
-        assert_eq!(assistant_replay(&m, MODEL, BASE).reasoning.len(), 1);
+        assert_eq!(reasoning_count(&assistant_replay(&m, MODEL, BASE)), 1);
     }
 
     #[test]
     fn missing_or_unparseable_ticket_means_no_replay() {
         let mut m = LlmMessage::assistant("hi");
-        assert!(assistant_replay(&m, MODEL, BASE).reasoning.is_empty());
+        assert!(assistant_replay(&m, MODEL, BASE).items.is_empty());
         m.provider_output = Some("not json".into());
-        assert!(assistant_replay(&m, MODEL, BASE).reasoning.is_empty());
+        assert!(assistant_replay(&m, MODEL, BASE).items.is_empty());
         m.provider_output = Some("null".into());
-        assert!(assistant_replay(&m, MODEL, BASE).reasoning.is_empty());
+        assert!(assistant_replay(&m, MODEL, BASE).items.is_empty());
     }
 
     #[test]

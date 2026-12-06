@@ -34,7 +34,7 @@ use crate::llm::error::{format_reqwest_error, LlmError, RequestPhase};
 use crate::llm::provider::{LlmConfig, LlmMessage, LlmProvider, LlmRole, ToolDefinition};
 use crate::llm::responses_replay::{
     assistant_replay, is_encrypted_rejection, is_reasoning_request, normalize_base_url,
-    AssistantReplay, DEFAULT_BASE_URL, ENCRYPTED_REASONING_INCLUDE,
+    AssistantReplay, ReplayItem, DEFAULT_BASE_URL, ENCRYPTED_REASONING_INCLUDE,
 };
 use crate::llm::responses_stream::ResponsesStream;
 use crate::llm::stream_common::{
@@ -266,12 +266,16 @@ pub(crate) fn build_request_body(
                 } else {
                     assistant_replay(m, &config.model, &base)
                 };
-                if replay.has_replayable_reasoning() {
+                let replayed = assistant_items(m, &replay);
+                if replayed
+                    .iter()
+                    .any(|item| item.get("type").and_then(Value::as_str) == Some("reasoning"))
+                {
                     if let Some(db_id) = m.db_id.as_deref().filter(|id| !id.is_empty()) {
                         tickets.db_ids.push(db_id.to_string());
                     }
                 }
-                input.extend(assistant_items(m, &replay));
+                input.extend(replayed);
             }
             LlmRole::Tool => input.push(json!({
                 "type": "function_call_output",
@@ -405,34 +409,157 @@ fn plain_text_of(content: &RequestContent) -> String {
 }
 
 fn assistant_items(m: &LlmMessage, replay: &AssistantReplay) -> Vec<Value> {
-    let mut items = replay.reasoning.clone();
-    // 正文取 Marcel 自己的字段（落库的就是它）；条目 id / phase 来自票
-    if !m.content.trim().is_empty() {
-        let mut item = json!({
-            "role": "assistant",
-            "content": [{ "type": "output_text", "text": m.content }],
-        });
-        if let Some(id) = &replay.message_id {
-            item["id"] = json!(id);
-        }
-        if let Some(phase) = &replay.message_phase {
-            item["phase"] = json!(phase);
-        }
-        items.push(item);
+    if replay.items.is_empty() {
+        return plain_assistant_items(m);
     }
-    for tc in m.tool_calls.iter().flatten() {
-        let mut item = json!({
-            "type": "function_call",
-            "call_id": tc.id,
-            "name": wire_tool_name(&tc.name),
-            "arguments": serde_json::to_string(&tc.arguments).unwrap_or_else(|_| "{}".to_string()),
-        });
-        if let Some(id) = replay.call_item_id(&tc.id) {
-            item["id"] = json!(id);
+
+    // 票里的 message 分段只用于说明原始顺序；正文始终以 Marcel 落库的 content 为准。
+    // 能逐段对上时保留多条 message 边界，否则把清理后的正文放到第一条 message。
+    let segments: Vec<String> = replay
+        .items
+        .iter()
+        .filter_map(|item| match item {
+            ReplayItem::Message { content, .. } => Some(message_content_text(content)),
+            _ => None,
+        })
+        .collect();
+    let use_segments = !segments.is_empty() && segments.concat() == m.content.as_str();
+    let mut items = Vec::new();
+    let mut message_index = 0usize;
+    let mut emitted_message = false;
+    let mut emitted_calls = std::collections::HashSet::new();
+
+    for item in &replay.items {
+        match item {
+            ReplayItem::Reasoning(value) => items.push(value.clone()),
+            ReplayItem::Message { id, phase, .. } => {
+                let segment = segments.get(message_index).cloned().unwrap_or_default();
+                message_index += 1;
+                let content = if use_segments {
+                    segment
+                } else if !emitted_message {
+                    m.content.clone()
+                } else {
+                    String::new()
+                };
+                if content.trim().is_empty() {
+                    continue;
+                }
+                items.push(assistant_message_item(
+                    content,
+                    id.as_deref(),
+                    phase.as_deref(),
+                ));
+                emitted_message = true;
+            }
+            ReplayItem::FunctionCall { call_id, id } => {
+                let Some(call) = m
+                    .tool_calls
+                    .iter()
+                    .flatten()
+                    .find(|call| call.id == *call_id)
+                else {
+                    continue;
+                };
+                items.push(function_call_item(call, id.as_deref()));
+                emitted_calls.insert(call_id.clone());
+            }
         }
-        items.push(item);
+    }
+
+    // 老票没有 message 条目，或正文已被上游清理时，仍保证 Marcel 的正文不会丢。
+    if !emitted_message && !m.content.trim().is_empty() {
+        items.push(assistant_message_item(m.content.clone(), None, None));
+    }
+    // 票里没记录到的本地调用补到末尾，不能因为回放计划缺失而静默丢工具。
+    for call in m.tool_calls.iter().flatten() {
+        if !emitted_calls.contains(&call.id) {
+            items.push(function_call_item(call, None));
+        }
+    }
+
+    retain_reasoning_with_following(&mut items);
+    items
+}
+
+fn plain_assistant_items(m: &LlmMessage) -> Vec<Value> {
+    let mut items = Vec::new();
+    if !m.content.trim().is_empty() {
+        items.push(assistant_message_item(m.content.clone(), None, None));
+    }
+    for call in m.tool_calls.iter().flatten() {
+        items.push(function_call_item(call, None));
     }
     items
+}
+
+fn assistant_message_item(content: String, id: Option<&str>, phase: Option<&str>) -> Value {
+    let mut item = json!({
+        "role": "assistant",
+        "content": [{ "type": "output_text", "text": content }],
+    });
+    if let Some(id) = id {
+        item["id"] = json!(id);
+    }
+    if let Some(phase) = phase {
+        item["phase"] = json!(phase);
+    }
+    item
+}
+
+fn function_call_item(call: &crate::llm::provider::ToolCall, id: Option<&str>) -> Value {
+    let mut item = json!({
+        "type": "function_call",
+        "call_id": call.id,
+        "name": wire_tool_name(&call.name),
+        "arguments": serde_json::to_string(&call.arguments).unwrap_or_else(|_| "{}".to_string()),
+    });
+    if let Some(id) = id {
+        item["id"] = json!(id);
+    }
+    item
+}
+
+fn message_content_text(content: &[Value]) -> String {
+    let mut text = String::new();
+    for part in content {
+        match part.get("type").and_then(Value::as_str) {
+            Some("output_text") => {
+                if let Some(value) = part.get("text").and_then(Value::as_str) {
+                    text.push_str(value);
+                }
+            }
+            Some("refusal") => {
+                if let Some(value) = part.get("refusal").and_then(Value::as_str) {
+                    text.push_str(value);
+                }
+            }
+            _ => {}
+        }
+    }
+    text
+}
+
+/// 规则 3 按单条 reasoning 判断：尾巴上没有正文或工具调用的思考条目丢掉。
+fn retain_reasoning_with_following(items: &mut Vec<Value>) {
+    let mut has_following = false;
+    let mut keep = Vec::with_capacity(items.len());
+    for item in items.iter().rev() {
+        let is_reasoning = item.get("type").and_then(Value::as_str) == Some("reasoning");
+        let is_output = item.get("type").and_then(Value::as_str) == Some("function_call")
+            || item.get("role").and_then(Value::as_str) == Some("assistant");
+        keep.push(!is_reasoning || has_following);
+        if is_output {
+            has_following = true;
+        }
+    }
+    keep.reverse();
+    let mut index = 0;
+    items.retain(|_| {
+        let retain = keep[index];
+        index += 1;
+        retain
+    });
 }
 
 /// 线上的工具名：裁掉首尾空白，空名换成固定占位（协议不允许空名）。
@@ -639,6 +766,46 @@ mod tests {
             input[4],
             json!({ "type": "function_call_output", "call_id": "call_1", "output": "ok" })
         );
+    }
+
+    /// 回放必须保持服务端原始顺序：reasoning → message → reasoning → function_call
+    /// 不能被重排成「所有 reasoning 在前」。尾部没有后继的 reasoning 仍按规则 3 丢掉。
+    #[test]
+    fn interleaved_replay_keeps_output_order_and_drops_trailing_reasoning() {
+        let cfg = config();
+        let mut assistant = ticketed_assistant(&cfg, "row_7");
+        assistant.provider_output = ProviderOutput::new(
+            &cfg.model,
+            BASE,
+            vec![
+                json!({ "type": "reasoning", "id": "rs_1", "encrypted_content": "enc-1", "summary": [] }),
+                json!({ "type": "message", "id": "msg_1", "phase": "commentary", "content": [{ "type": "output_text", "text": "我看看" }] }),
+                json!({ "type": "reasoning", "id": "rs_2", "encrypted_content": "enc-2", "summary": [] }),
+                json!({ "type": "function_call", "id": "fc_1", "call_id": "call_1" }),
+            ],
+        )
+        .to_json();
+        let (bytes, _) =
+            build_request_body(&cfg, &[assistant.clone()], &tools(), None, false).unwrap();
+        assert_eq!(
+            types_of(&body_json(&bytes)),
+            vec!["reasoning", "assistant", "reasoning", "function_call"]
+        );
+
+        assistant.tool_calls = None;
+        assistant.provider_output = ProviderOutput::new(
+            &cfg.model,
+            BASE,
+            vec![
+                json!({ "type": "message", "id": "msg_1", "content": [{ "type": "output_text", "text": "我看看" }] }),
+                json!({ "type": "reasoning", "id": "rs_tail", "encrypted_content": "enc-tail", "summary": [] }),
+            ],
+        )
+        .to_json();
+        let (bytes, tickets) =
+            build_request_body(&cfg, &[assistant], &tools(), None, false).unwrap();
+        assert_eq!(types_of(&body_json(&bytes)), vec!["assistant"]);
+        assert!(tickets.db_ids.is_empty(), "尾部孤立 reasoning 不算可回传票");
     }
 
     /// 规则 4 的修复重发：丢票后请求体里一条思考条目都没有，其余逐字节不变。
