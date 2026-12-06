@@ -136,11 +136,6 @@ pub struct LlmMessage {
     /// 请求体（由适配器逐条翻译）、不进前端、不进任何快照。
     #[serde(skip, default)]
     pub provider_output: Option<String>,
-    /// 这次请求做过「回程票被拒 → 丢票重发」的修复：列的是**被作废的回程票所在的
-    /// 库行 id**（`messages.id`）。只有 Responses 适配器会填，常态是空。agent loop
-    /// 据此把这些行上的票清掉（内存 + 库），否则之后每个请求都要先被拒一次再修。
-    #[serde(skip, default)]
-    pub invalidated_provider_outputs: Vec<String>,
 }
 
 /// 时间标记里的星期。
@@ -210,7 +205,6 @@ impl LlmMessage {
             estimate_cache: Default::default(),
             sent_at: None,
             provider_output: None,
-            invalidated_provider_outputs: Vec::new(),
         }
     }
 
@@ -228,7 +222,6 @@ impl LlmMessage {
             estimate_cache: Default::default(),
             sent_at: None,
             provider_output: None,
-            invalidated_provider_outputs: Vec::new(),
         }
     }
 
@@ -246,7 +239,6 @@ impl LlmMessage {
             estimate_cache: Default::default(),
             sent_at: None,
             provider_output: None,
-            invalidated_provider_outputs: Vec::new(),
         }
     }
 
@@ -487,6 +479,25 @@ pub trait LlmProvider: Send + Sync {
         Result<LlmMessage, crate::llm::error::LlmError>,
         crate::llm::error::RequestPhase,
     );
+
+    /// 带「回程票作废」输出口的单次请求。适配器一旦确认票被服务端拒绝就立即写入
+    /// `invalidated_provider_outputs`，不必等修复成功；manager 在重试/失败/取消时都能
+    /// 把这批 id 交回上层清库。默认实现忽略该出口，只有 Responses 需要覆盖。
+    async fn execute_stream_tracked(
+        &self,
+        messages: &[LlmMessage],
+        tools: &[ToolDefinition],
+        event_tx: &tokio::sync::mpsc::UnboundedSender<crate::llm::streaming::StreamEvent>,
+        sink: Option<crate::llm::stream_common::TextSink<'_>>,
+        max_tokens: Option<u32>,
+        _invalidated_provider_outputs: &mut Vec<String>,
+    ) -> (
+        Result<LlmMessage, crate::llm::error::LlmError>,
+        crate::llm::error::RequestPhase,
+    ) {
+        self.execute_stream(messages, tools, event_tx, sink, max_tokens)
+            .await
+    }
 
     /// 拉取渠道的模型列表（`/models`，与协议无关，实现在 `llm::transport`）。
     async fn list_models(

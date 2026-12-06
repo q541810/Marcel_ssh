@@ -75,8 +75,32 @@ impl LlmManager {
         event_tx: &mpsc::UnboundedSender<StreamEvent>,
         cancel_rx: Option<&mut watch::Receiver<bool>>,
     ) -> Result<LlmMessage, AppError> {
-        self.stream_chat_internal(messages, tools, event_tx, None, None, cancel_rx)
+        let mut invalidated = Vec::new();
+        self.stream_chat_with_invalidation(messages, tools, event_tx, cancel_rx, &mut invalidated)
             .await
+    }
+
+    /// `stream_chat` 的可追踪变体：Responses 确认回程票被拒后，会把作废的库行 id
+    /// 立即写入 `invalidated_provider_outputs`。无论最终成功、失败还是取消，调用方
+    /// 都应在 await 返回后统一清理；manager 自己的重试也会先去掉这些票再发。
+    pub async fn stream_chat_with_invalidation(
+        &self,
+        messages: &[LlmMessage],
+        tools: &[ToolDefinition],
+        event_tx: &mpsc::UnboundedSender<StreamEvent>,
+        cancel_rx: Option<&mut watch::Receiver<bool>>,
+        invalidated_provider_outputs: &mut Vec<String>,
+    ) -> Result<LlmMessage, AppError> {
+        self.stream_chat_internal(
+            messages,
+            tools,
+            event_tx,
+            None,
+            None,
+            cancel_rx,
+            invalidated_provider_outputs,
+        )
+        .await
     }
 
     /// `stream_chat` 的扩展变体：支持 `sink` 实时回调与输出上限 `max_tokens`（主要供 Summarizer 使用）。
@@ -90,8 +114,17 @@ impl LlmManager {
         max_tokens: Option<u32>,
         cancel_rx: Option<&mut watch::Receiver<bool>>,
     ) -> Result<LlmMessage, AppError> {
-        self.stream_chat_internal(messages, tools, event_tx, sink, max_tokens, cancel_rx)
-            .await
+        let mut invalidated = Vec::new();
+        self.stream_chat_internal(
+            messages,
+            tools,
+            event_tx,
+            sink,
+            max_tokens,
+            cancel_rx,
+            &mut invalidated,
+        )
+        .await
     }
 
     /// 非流式直接调用（如命令审核 ModelApproval 等）。
@@ -104,8 +137,17 @@ impl LlmManager {
         let (tx, mut rx) = mpsc::unbounded_channel();
         // 丢弃流式事件（非流式调用方只需最终组装结果）
         tokio::spawn(async move { while rx.recv().await.is_some() {} });
-        self.stream_chat_internal(messages, tools, &tx, None, None, cancel_rx)
-            .await
+        let mut invalidated = Vec::new();
+        self.stream_chat_internal(
+            messages,
+            tools,
+            &tx,
+            None,
+            None,
+            cancel_rx,
+            &mut invalidated,
+        )
+        .await
     }
 
     /// 拉取模型列表（单次交互，不走自动重试）
@@ -122,6 +164,7 @@ impl LlmManager {
         sink: Option<TextSink<'_>>,
         max_tokens: Option<u32>,
         mut cancel_rx: Option<&mut watch::Receiver<bool>>,
+        invalidated_provider_outputs: &mut Vec<String>,
     ) -> Result<LlmMessage, AppError> {
         let max_retries = self.config.max_retries;
         let delay = Duration::from_secs_f32(self.config.retry_delay_secs.max(0.0));
@@ -130,6 +173,8 @@ impl LlmManager {
         let max_attempts = max_retries + 1;
 
         let mut attempt: u32 = 0;
+        let mut effective_messages: Option<Vec<LlmMessage>> = None;
+        let mut applied_invalidations = 0usize;
         loop {
             // 每次尝试前检查取消状态
             if let Some(ref rx) = cancel_rx {
@@ -138,15 +183,39 @@ impl LlmManager {
                 }
             }
 
+            // 适配器一旦确认票被拒就写入作废清单。manager 的下一轮重试必须先去掉
+            // 这些票，否则会重复「带票被拒 → 去票修复」的无效请求。
+            if invalidated_provider_outputs.len() > applied_invalidations {
+                let base = effective_messages.as_deref().unwrap_or(messages);
+                let mut cleaned = base.to_vec();
+                for message in &mut cleaned {
+                    if message
+                        .db_id
+                        .as_ref()
+                        .is_some_and(|id| invalidated_provider_outputs.contains(id))
+                    {
+                        message.provider_output = None;
+                    }
+                }
+                effective_messages = Some(cleaned);
+                applied_invalidations = invalidated_provider_outputs.len();
+            }
+            let request_messages = effective_messages.as_deref().unwrap_or(messages);
+
             attempt += 1;
             if let Some(s) = sink {
                 (s.reset)();
             }
 
             // 1. 发起单次请求
-            let request_fut = self
-                .provider
-                .execute_stream(messages, tools, event_tx, sink, max_tokens);
+            let request_fut = self.provider.execute_stream_tracked(
+                request_messages,
+                tools,
+                event_tx,
+                sink,
+                max_tokens,
+                invalidated_provider_outputs,
+            );
 
             let (result, phase) = if let Some(ref mut rx) = cancel_rx {
                 tokio::select! {

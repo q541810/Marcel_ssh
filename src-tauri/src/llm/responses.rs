@@ -70,6 +70,7 @@ impl OpenAiResponsesProvider {
     }
 
     /// 一次请求（含「回程票被拒 → 丢票重发一次」的自修复，不占 manager 的重试预算）。
+    /// 不追踪作废票的便捷入口；manager 与需要清库的调用方走 `execute_stream_tracked`。
     pub async fn execute_stream(
         &self,
         messages: &[LlmMessage],
@@ -77,6 +78,29 @@ impl OpenAiResponsesProvider {
         event_tx: &mpsc::UnboundedSender<StreamEvent>,
         sink: Option<TextSink<'_>>,
         max_tokens: Option<u32>,
+    ) -> (Result<LlmMessage, LlmError>, RequestPhase) {
+        let mut invalidated = Vec::new();
+        self.execute_stream_tracked(
+            messages,
+            tools,
+            event_tx,
+            sink,
+            max_tokens,
+            &mut invalidated,
+        )
+        .await
+    }
+
+    /// 带作废票输出口的单次请求。确认密文被拒时立即记录 id，再去票重发；修复失败
+    /// 也不会丢掉这笔已确认的作废事实。
+    pub async fn execute_stream_tracked(
+        &self,
+        messages: &[LlmMessage],
+        tools: &[ToolDefinition],
+        event_tx: &mpsc::UnboundedSender<StreamEvent>,
+        sink: Option<TextSink<'_>>,
+        max_tokens: Option<u32>,
+        invalidated_provider_outputs: &mut Vec<String>,
     ) -> (Result<LlmMessage, LlmError>, RequestPhase) {
         let url = self.http.url("/responses");
         let config = self.config();
@@ -103,6 +127,11 @@ impl OpenAiResponsesProvider {
                         tickets.db_ids.len(),
                         truncate_for_log(body)
                     );
+                    for id in &tickets.db_ids {
+                        if !invalidated_provider_outputs.contains(id) {
+                            invalidated_provider_outputs.push(id.clone());
+                        }
+                    }
                     let (body, _) =
                         match build_request_body(config, messages, tools, max_tokens, true) {
                             Ok(plan) => plan,
@@ -116,13 +145,7 @@ impl OpenAiResponsesProvider {
                     let (repaired, phase) = self
                         .stream_once(&url, body, event_tx, sink, messages.len())
                         .await;
-                    return match repaired {
-                        Ok(mut msg) => {
-                            msg.invalidated_provider_outputs = tickets.db_ids;
-                            (Ok(msg), phase)
-                        }
-                        Err(e) => (Err(e), phase),
-                    };
+                    return (repaired, phase);
                 }
             }
         }
@@ -219,6 +242,27 @@ impl LlmProvider for OpenAiResponsesProvider {
     ) -> (Result<LlmMessage, LlmError>, RequestPhase) {
         OpenAiResponsesProvider::execute_stream(self, messages, tools, event_tx, sink, max_tokens)
             .await
+    }
+
+    async fn execute_stream_tracked(
+        &self,
+        messages: &[LlmMessage],
+        tools: &[ToolDefinition],
+        event_tx: &mpsc::UnboundedSender<StreamEvent>,
+        sink: Option<TextSink<'_>>,
+        max_tokens: Option<u32>,
+        invalidated_provider_outputs: &mut Vec<String>,
+    ) -> (Result<LlmMessage, LlmError>, RequestPhase) {
+        OpenAiResponsesProvider::execute_stream_tracked(
+            self,
+            messages,
+            tools,
+            event_tx,
+            sink,
+            max_tokens,
+            invalidated_provider_outputs,
+        )
+        .await
     }
 
     async fn list_models(&self) -> Result<Vec<ModelInfo>, LlmError> {
@@ -1129,24 +1173,162 @@ mod tests {
 
         let provider = OpenAiResponsesProvider::new(cfg.clone()).expect("构造");
         let (event_tx, _rx) = mpsc::unbounded_channel();
+        let mut invalidated = Vec::new();
         let (result, phase) = provider
-            .execute_stream(
+            .execute_stream_tracked(
                 &[ticketed_assistant(&cfg, "row_7")],
                 &tools(),
                 &event_tx,
                 None,
                 None,
+                &mut invalidated,
             )
             .await;
-        let msg = result.expect("修复后成功");
+        result.expect("修复后成功");
         assert_eq!(phase, RequestPhase::Streaming);
-        assert_eq!(msg.invalidated_provider_outputs, vec!["row_7"]);
+        assert_eq!(invalidated, vec!["row_7"]);
         let requests = captured.lock().unwrap().clone();
         assert_eq!(requests.len(), 2, "恰好重发一次");
         let (_, first) = request_line_and_body(&requests[0]);
         let (_, second) = request_line_and_body(&requests[1]);
         assert_eq!(first["input"][0]["type"], "reasoning");
         assert_eq!(types_of(&second), vec!["assistant", "function_call"]);
+    }
+
+    /// 去票修复本身失败时，作废事实也必须报出来，不能等下一次请求再发现。
+    #[tokio::test]
+    async fn rejected_ticket_is_reported_even_when_repair_fails() {
+        let rejected = json_response(
+            400,
+            "Bad Request",
+            json!({ "error": { "message": "The encrypted content for item rs_1 could not be verified.", "code": "invalid_encrypted_content" } }),
+        );
+        let failed = json_response(
+            500,
+            "Internal Server Error",
+            json!({ "error": { "message": "upstream down" } }),
+        );
+        let (addr, captured) = serve(vec![rejected, failed]).await;
+        let mut cfg = config();
+        cfg.base_url = Some(format!("http://{addr}/v1"));
+
+        let provider = OpenAiResponsesProvider::new(cfg.clone()).expect("构造");
+        let (event_tx, _rx) = mpsc::unbounded_channel();
+        let mut invalidated = Vec::new();
+        let (result, _) = provider
+            .execute_stream_tracked(
+                &[ticketed_assistant(&cfg, "row_7")],
+                &tools(),
+                &event_tx,
+                None,
+                None,
+                &mut invalidated,
+            )
+            .await;
+        assert!(matches!(
+            result,
+            Err(LlmError::HttpStatus { status: 500, .. })
+        ));
+        assert_eq!(invalidated, vec!["row_7"]);
+        assert_eq!(captured.lock().unwrap().len(), 2);
+    }
+
+    /// manager 随后的重试不能再带已作废的票：400 → 去票请求 500 → 第三次请求无 reasoning。
+    #[tokio::test]
+    async fn manager_retry_drops_tickets_already_reported_invalid() {
+        let rejected = json_response(
+            400,
+            "Bad Request",
+            json!({ "error": { "message": "The encrypted content for item rs_1 could not be verified.", "code": "invalid_encrypted_content" } }),
+        );
+        let failed = json_response(
+            500,
+            "Internal Server Error",
+            json!({ "error": { "message": "upstream down" } }),
+        );
+        let ok = sse_response(&[json!({
+            "type": "response.completed",
+            "response": { "output": [{
+                "type": "message", "id": "msg_ok", "role": "assistant",
+                "content": [{ "type": "output_text", "text": "done" }]
+            }] }
+        })]);
+        let (addr, captured) = serve(vec![rejected, failed, ok]).await;
+        let mut cfg = config();
+        cfg.base_url = Some(format!("http://{addr}/v1"));
+        cfg.max_retries = 1;
+        cfg.retry_delay_secs = 0.01;
+        cfg.retry_http_statuses = "500-599".into();
+
+        let manager = crate::llm::manager::LlmManager::new(cfg.clone()).expect("manager");
+        let (event_tx, _rx) = mpsc::unbounded_channel();
+        let mut invalidated = Vec::new();
+        let result = manager
+            .stream_chat_with_invalidation(
+                &[ticketed_assistant(&cfg, "row_7")],
+                &tools(),
+                &event_tx,
+                None,
+                &mut invalidated,
+            )
+            .await
+            .expect("第三次请求成功");
+        assert_eq!(result.content, "done");
+        assert_eq!(invalidated, vec!["row_7"]);
+        let requests = captured.lock().unwrap().clone();
+        assert_eq!(requests.len(), 3);
+        let (_, third) = request_line_and_body(&requests[2]);
+        let third_body = json!({ "input": third["input"].clone() });
+        assert_eq!(types_of(&third_body), vec!["assistant", "function_call"]);
+    }
+
+    /// 取消发生在去票修复等待期间时，已确认的作废 id 也必须保留给调用方清库。
+    #[tokio::test]
+    async fn cancelled_repair_still_reports_invalidated_ticket() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let (second_tx, mut second_rx) = mpsc::unbounded_channel();
+        tokio::spawn(async move {
+            let rejected = json_response(
+                400,
+                "Bad Request",
+                json!({ "error": { "message": "The encrypted content for item rs_1 could not be verified.", "code": "invalid_encrypted_content" } }),
+            );
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let _ = read_http_request(&mut stream).await;
+            let _ = stream.write_all(&rejected).await;
+            drop(stream);
+
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let _ = read_http_request(&mut stream).await;
+            let _ = second_tx.send(());
+            tokio::time::sleep(std::time::Duration::from_secs(3600)).await;
+        });
+
+        let mut cfg = config();
+        cfg.base_url = Some(format!("http://{addr}/v1"));
+        let manager = crate::llm::manager::LlmManager::new(cfg.clone()).unwrap();
+        let (event_tx, _rx) = mpsc::unbounded_channel();
+        let (cancel_tx, mut cancel_rx) = tokio::sync::watch::channel(false);
+        let task = tokio::spawn(async move {
+            let mut invalidated = Vec::new();
+            let result = manager
+                .stream_chat_with_invalidation(
+                    &[ticketed_assistant(&cfg, "row_7")],
+                    &[],
+                    &event_tx,
+                    Some(&mut cancel_rx),
+                    &mut invalidated,
+                )
+                .await;
+            (result, invalidated)
+        });
+
+        second_rx.recv().await.unwrap();
+        let _ = cancel_tx.send(true);
+        let (result, invalidated) = task.await.unwrap();
+        assert!(matches!(result, Err(crate::error::AppError::Cancelled(_))));
+        assert_eq!(invalidated, vec!["row_7"]);
     }
 
     /// 别的 400 不是票的问题：不重发，原样报错。

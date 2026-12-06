@@ -429,11 +429,24 @@ pub(super) async fn request_round_reply(
         }
     });
 
+    let mut invalidated_provider_outputs = Vec::new();
     let result = llm_manager
-        .stream_chat(messages, &tools, &tx, Some(&mut cancel_rx))
+        .stream_chat_with_invalidation(
+            messages,
+            &tools,
+            &tx,
+            Some(&mut cancel_rx),
+            &mut invalidated_provider_outputs,
+        )
         .await;
     drop(tx);
     let _ = forwarder.await;
+
+    // 回程票一旦被服务端拒绝就是已作废事实，无论本轮最终成功、失败还是取消，
+    // 都要清掉内存与库里的票；manager 随后的重试也已经不再发送它们。
+    if !invalidated_provider_outputs.is_empty() {
+        persister.invalidate_provider_outputs(messages, &invalidated_provider_outputs);
+    }
 
     // 1.5 用量记账（放在这里 = 成功/报错/重试/取消四条路都会记上）：
     //     provider 这一轮报了用量就用精确值，没报就退回本地估算并置
@@ -476,11 +489,6 @@ pub(super) async fn request_round_reply(
 
     match result {
         Ok(msg) => {
-            // Responses 协议做过「回程票被拒 → 丢票重发」：把这批作废的票从内存与库里
-            // 清掉，后续请求不再带着它们先被拒一次（见 `llm::responses_replay`）。
-            if !msg.invalidated_provider_outputs.is_empty() {
-                persister.invalidate_provider_outputs(messages, &msg.invalidated_provider_outputs);
-            }
             // 一轮成功响应重置溢出恢复预算（对齐 DSH：assistant/message 重置）
             *overflow_retries = 0;
             RoundOutcome::Reply(msg)

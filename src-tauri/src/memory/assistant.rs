@@ -937,7 +937,6 @@ pub async fn run(
                 estimate_cache: Default::default(),
                 sent_at: None,
                 provider_output: None,
-                invalidated_provider_outputs: Vec::new(),
                 role: LlmRole::Tool,
                 content: output,
                 tool_calls: None,
