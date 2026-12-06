@@ -346,6 +346,9 @@ describe('渠道接口协议', () => {
     expect(channelApiProtocol(channelWith('anthropic-messages'))).toBe(API_PROTOCOL_CHAT);
     expect(channelApiProtocol(channelWith('chat-completions'))).toBe(API_PROTOCOL_CHAT);
     expect(channelApiProtocol(channelWith('responses'))).toBe(API_PROTOCOL_RESPONSES);
+    // 后端 from_config_value 会 trim；前端必须同口径，否则编辑保存会静默改协议。
+    expect(channelApiProtocol(channelWith(' responses '))).toBe(API_PROTOCOL_RESPONSES);
+    expect(channelApiProtocol(channelWith(' chat-completions '))).toBe(API_PROTOCOL_CHAT);
   });
 
   it('新建渠道默认 Chat Completions', () => {

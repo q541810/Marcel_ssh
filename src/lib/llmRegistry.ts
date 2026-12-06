@@ -23,7 +23,8 @@ export const API_PROTOCOL_RESPONSES: ApiProtocol = 'responses';
  * 版本写来新的取值）。界面与提交都走这里，别在别处比较字面量。
  */
 export function channelApiProtocol(channel: ChannelConfig | undefined): ApiProtocol {
-  return channel?.apiProtocol === API_PROTOCOL_RESPONSES
+  const protocol = channel?.apiProtocol?.trim();
+  return protocol === API_PROTOCOL_RESPONSES
     ? API_PROTOCOL_RESPONSES
     : API_PROTOCOL_CHAT;
 }
