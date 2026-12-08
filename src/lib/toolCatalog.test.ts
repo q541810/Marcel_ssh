@@ -544,8 +544,8 @@ describe('已登记的消费方不再自带工具名判定（白名单制，见�
    */
   const BACKEND_BUILTIN_TOOLS = [
     'connection_info',
-    // 子 agent 向主 agent 提问（只在子 agent 的工具集里）
-    'ask_parent',
+    // 子 agent 把情况交回主 agent：以交回收尾这一轮（只在子 agent 的工具集里）
+    'hand_back',
     // 任务做完后的小建议卡片
     'suggest_next',
     'bash',

@@ -73,10 +73,6 @@ pub(crate) struct SubTaskStartEvent {
     /// 原对话里追加这条追问并重新挂上流 listener。首次派发不写这个键（事件形状不变）。
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub resumed: bool,
-    /// `Some(id)` = 这次续派带着主 agent 对子 agent 提问的**回答**：`id` 是那次
-    /// `ask_parent` 调用的 id，回答（即 `prompt`）已落成它的工具结果。前端据此把回答
-    /// 补到那张 `ask_parent` 卡片上，而不是当作一条新的追问。普通派发 / 普通续派恒为 `null`。
-    pub answers_ask: Option<String>,
 }
 
 fn default_sub_mode() -> String {
@@ -421,85 +417,34 @@ pub(super) fn failure_detail(state: &AppState, sub_task_id: &str) -> String {
     format_failure_detail(reason.as_deref())
 }
 
-/// 附在每种结果（完成 / 失败 / 取消 / 空结论）末尾的一行，让模型知道怎么接着用它。
+/// 附在每种结果（完成 / 交回 / 失败 / 取消 / 空结论）末尾的一行，让模型知道怎么接着用它。
 pub(super) fn continue_hint(sub_conversation_id: &str) -> String {
     format!(
         "\n\n如需追问，或让它接着做（含失败/被取消后继续），用 continue_id=\"{sub_conversation_id}\" 再派发：它保留全部上下文，prompt 只需写追加的指令。"
     )
 }
 
-/// 续派时，子 agent 若正停在 `ask_parent` 上：把 `answer` 落成那次调用的工具结果。
+/// 子 agent 这次是不是以 `hand_back` 交回收场的（任务没做完，等主 agent 续派）。
 ///
-/// 返回 `Ok(None)` = 没有待回答的提问（普通续派，行为不变）。落库发生在载入历史
-/// **之前**，所以随后的 `load_llm_history_for_resume` 自然得到合法的「调用 → 结果」序列。
-pub(super) fn apply_parent_answer(
-    state: &AppState,
-    sub_conversation_id: &str,
-    answer: &str,
-) -> Result<Option<AppliedAnswer>, String> {
-    let ask = match state
-        .conversation_db
-        .pending_parent_ask(sub_conversation_id)
-    {
-        Ok(Some(ask)) => ask,
-        Ok(None) => return Ok(None),
-        Err(e) => return Err(format!("读取子agent的待回答提问失败: {e}")),
-    };
-    match state
-        .conversation_db
-        .answer_parent_ask(sub_conversation_id, &ask, answer)
-    {
-        Ok(row) => Ok(Some(AppliedAnswer {
-            ask_tool_call_id: ask.tool_call_id,
-            answer_row_id: row.id,
-        })),
-        Err(e) => Err(format!("记录对子agent提问的回答失败: {e}")),
-    }
+/// 标记由 agent loop 收尾时写到任务上（`phases.rs` 的 `finish_turn`），与
+/// `AgentTask::failure` 同一手法：loop 写任务，`subagent` / `local_subagent` 读出
+/// 交回主 agent。交回走的本来就是「执行完成」那条链路（同一次 `join`、同一个
+/// `SubagentOutcome::Report`），差别只在结果标题与 metadata 的这一处标记。
+pub(super) fn was_handed_back(state: &AppState, sub_task_id: &str) -> bool {
+    state
+        .agent_tasks
+        .read()
+        .get(sub_task_id)
+        .is_some_and(|task| task.handed_back)
 }
 
-/// [`apply_parent_answer`] 落下的回答。
-pub(super) struct AppliedAnswer {
-    pub ask_tool_call_id: String,
-    pub answer_row_id: String,
-}
+/// 子 agent 交回时，结果 metadata 上的 `kind`（前端契约，驼峰）：主对话里的时间线卡
+/// 据此把这一项显示成「已交回、未完成」而不是「完成」。正常完成的结果不带 `kind`。
+pub(super) const SUBAGENT_HAND_BACK_KIND: &str = "subagentHandBack";
 
-impl AppliedAnswer {
-    /// 续派没能启动：撤回刚落的回答，子 agent 保持待回答，主 agent 可以重试。
-    pub(super) fn rollback(&self, state: &AppState) {
-        if let Err(e) = state.conversation_db.discard_message(&self.answer_row_id) {
-            log::warn!("撤回子agent提问的回答失败: {e}");
-        }
-    }
-}
-
-/// 子 agent 停在 `ask_parent` 上、被外层工具提前交回时，给主 agent 的文本与结构化 metadata。
-///
-/// `tool_name` 是外层工具（`subagent` / `local_subagent`），回答方式里要点名它。
-/// metadata 的 `kind = "subagentAsk"` 是前端契约（驼峰；`context` 缺省为 `null`）。
-pub(super) fn ask_handback(
-    tool_name: &str,
-    sub_conversation_id: &str,
-    ask: &crate::agent::tools::ask_parent::PendingParentAsk,
-) -> (String, serde_json::Value) {
-    let mut text = format!("子 agent 暂停并向你提问（任务尚未完成）：{}", ask.question);
-    if let Some(context) = &ask.context {
-        text.push_str(&format!(
-            "
-背景：{context}"
-        ));
-    }
-    text.push_str(&format!(
-        "
-回答方式：用 {tool_name} 传 continue_id=\"{sub_conversation_id}\"，把回答写进 prompt；         它会带着原有进度接着干。你自己拿不准时，可以先用 ask_user 问用户（传 source_subagent=\"{sub_conversation_id}\"），         再把答案转给它。不回答它就保持暂停，之后随时可以接上。"
-    ));
-    let metadata = json!({
-        "kind": "subagentAsk",
-        "subConversationId": sub_conversation_id,
-        "askToolCallId": ask.tool_call_id,
-        "question": ask.question,
-        "context": ask.context,
-    });
-    (text, metadata)
+/// 给交回的结果 metadata 打上标记（纯函数，`subagent` / `local_subagent` 共用）。
+pub(super) fn mark_handed_back(meta: &mut serde_json::Value) {
+    meta["kind"] = json!(SUBAGENT_HAND_BACK_KIND);
 }
 
 /// 工具入参里的 `continue_id`（trim 后非空才算传了）。
@@ -1099,7 +1044,8 @@ impl AgentTool for SubagentTool {
                 "SSH 会话不存在，无法派发子agent。",
             ));
         };
-        let mut applied_answer: Option<AppliedAnswer> = None;
+        // 续派只有这一条路：主 agent 的指令作为新的 user 消息接在子 agent 对话后面，
+        // 哪怕上一轮是以 `hand_back` 交回的也没有差别（交回本身就是一次正常收尾）。
         let (sub_conversation_id, history) = match &cont {
             Some(target) => {
                 // 续派必须还在原来那台机器上：对话归属 = 首次派发时的机器，换了机器的
@@ -1110,21 +1056,12 @@ impl AgentTool for SubagentTool {
                         "这个子agent原来运行的机器与当前会话/host 解析到的机器不一致，不能续派。去掉 continue_id 重新派发。",
                     ));
                 }
-                // 子 agent 正停在 ask_parent 上：prompt 是对它的回答，先落成那次调用的
-                // 工具结果，再载入历史（这样历史里的调用/结果天然成对）。
-                match apply_parent_answer(&state, &target.conversation_id, &prompt) {
-                    Ok(applied) => applied_answer = applied,
-                    Err(message) => return Ok(ToolOutput::fail("subagent: 无法续派", message)),
-                }
                 match state
                     .conversation_db
                     .load_llm_history_for_resume(&target.conversation_id)
                 {
                     Ok(h) => (target.conversation_id.clone(), h),
                     Err(e) => {
-                        if let Some(applied) = &applied_answer {
-                            applied.rollback(&state);
-                        }
                         return Ok(ToolOutput::fail(
                             "subagent: 读取子agent历史失败",
                             format!("读取子agent历史失败: {}", e),
@@ -1194,7 +1131,6 @@ impl AgentTool for SubagentTool {
                     // 远端派发：不写 side（与既有事件形状一致）。
                     side: None,
                     resumed: cont.is_some(),
-                    answers_ask: applied_answer.as_ref().map(|a| a.ask_tool_call_id.clone()),
                 },
             );
         }
@@ -1240,20 +1176,13 @@ impl AgentTool for SubagentTool {
             prompt_extra: vec![sub_instruction],
             // 子 agent 的 prompt 是父 agent 写的派发任务，但它在自己的子会话里
             // 就是「这一轮用户说的话」——按用户输入落库（子会话没有唤醒轮）。
-            prompt_origin: if applied_answer.is_some() {
-                PromptOrigin::ParentAnswer
-            } else {
-                PromptOrigin::User
-            },
+            prompt_origin: PromptOrigin::User,
             user_input: None,
         };
         let manager = AgentManager::new(state.clone());
         let handle = match manager.spawn(&ctx.app_handle, spec).await {
             Ok(h) => h,
             Err(e) => {
-                if let Some(applied) = &applied_answer {
-                    applied.rollback(&state);
-                }
                 return Ok(ToolOutput::fail(
                     "subagent: 子agent启动失败",
                     format!("子agent启动失败: {}", e),
@@ -1319,28 +1248,6 @@ impl AgentTool for SubagentTool {
             base
         };
 
-        // 子 agent 停在 ask_parent 上：不是报告也不是失败，把问题交回主 agent。
-        // 事实来源是会话库（loop 干净停下时 `finalize_task` 才会写 `awaiting_parent`）。
-        if result.is_none() && !status.is_cancelled() {
-            if let Ok(Some(ask)) = state
-                .conversation_db
-                .pending_parent_ask(&sub_conversation_id)
-            {
-                log::info!(
-                    "Subtask {} paused with a question for the parent",
-                    sub_task_id
-                );
-                let (output, meta) = ask_handback("subagent", &sub_conversation_id, &ask);
-                let mut meta = result_meta(meta);
-                meta["subTaskId"] = json!(sub_task_id);
-                return Ok(ToolOutput::ok(
-                    format!("子agent提问：{}{}", description, model_note),
-                    output,
-                )
-                .with_metadata(meta));
-            }
-        }
-
         match classify_subagent_result(result, &status) {
             SubagentOutcome::Report(text) => {
                 let output = format!(
@@ -1348,20 +1255,38 @@ impl AgentTool for SubagentTool {
                     truncate_chars(&text, MAX_TASK_OUTPUT_CHARS),
                     continue_hint(&sub_conversation_id)
                 );
-                log::info!(
-                    "Subtask {} completed: {} chars returned to parent",
-                    sub_task_id,
-                    text.chars().count()
-                );
-                Ok(ToolOutput::ok(
-                    format!("子agent完成：{}{}", description, model_note),
-                    output,
-                )
-                .with_metadata(result_meta(json!({
+                // 子 agent 以 `hand_back` 交回：与正常完成是同一条链路（同一次 join、
+                // 同一个 Report），只在标题与 metadata 上标明「没做完」，主 agent 才不会
+                // 把交回的内容当成最终结果。
+                let handed_back = was_handed_back(&state, &sub_task_id);
+                if handed_back {
+                    log::info!("Subtask {} handed the task back to the parent", sub_task_id);
+                } else {
+                    log::info!(
+                        "Subtask {} completed: {} chars returned to parent",
+                        sub_task_id,
+                        text.chars().count()
+                    );
+                }
+                let mut meta = result_meta(json!({
                     "subTaskId": sub_task_id,
                     "subConversationId": sub_conversation_id,
                     "status": "completed",
-                }))))
+                }));
+                if handed_back {
+                    // 前端契约：时间线卡据此把这一项显示成「已交回」而不是「完成」。
+                    mark_handed_back(&mut meta);
+                }
+                let outcome = if handed_back {
+                    "已交回（未完成）"
+                } else {
+                    "完成"
+                };
+                Ok(ToolOutput::ok(
+                    format!("子agent{outcome}：{description}{model_note}"),
+                    output,
+                )
+                .with_metadata(meta))
             }
             SubagentOutcome::Empty => {
                 log::warn!("Subtask {} returned an empty report", sub_task_id);
@@ -1555,7 +1480,6 @@ mod tests {
             mode: "plan".into(),
             side: None,
             resumed: false,
-            answers_ask: None,
         };
         let json = serde_json::to_value(ev).unwrap();
         assert_eq!(json["type"], "subTaskStart");
@@ -1569,68 +1493,45 @@ mod tests {
         // 远端派发不写 `side`：新增字段不能改动既有事件形状（前端按
         // `sessionId` 哨兵判定，`side` 只在本机派发时出现）。
         assert!(json.get("side").is_none());
-        // 普通派发 / 普通续派：answersAsk 恒在且为 null（前端契约）。
-        assert!(json["answersAsk"].is_null());
-        assert!(json.as_object().unwrap().contains_key("answersAsk"));
+        assert!(json.get("resumed").is_none(), "非续派不写 resumed 键");
     }
 
-    /// 带着回答续派：事件带上那次 ask_parent 调用的 id，前端据此补卡片结果。
+    /// 续派：事件带 `resumed`，前端据此在原子对话里接着写、不新建子对话。
     #[test]
-    fn sub_task_start_event_carries_the_answered_ask() {
+    fn sub_task_start_event_marks_a_resume() {
         let ev = SubTaskStartEvent {
             event_type: "subTaskStart".into(),
             tool_call_id: "call-1".into(),
             sub_task_id: "task-2".into(),
             sub_conversation_id: "conv-2".into(),
             description: "d".into(),
-            prompt: "answer".into(),
+            prompt: "继续".into(),
             parent_conversation_id: "conv-1".into(),
             connection_id: "conn-b".into(),
             session_id: "sess-b".into(),
             mode: "plan".into(),
             side: None,
             resumed: true,
-            answers_ask: Some("ask-1".into()),
         };
         let json = serde_json::to_value(ev).unwrap();
         assert_eq!(json["resumed"], true);
-        assert_eq!(json["answersAsk"], "ask-1");
     }
 
-    /// 交回主 agent 的提问：文本点名外层工具与 continue_id，metadata 形状是前端契约。
+    /// 交回的结果靠 metadata 上的 `kind` 与前端约定：时间线卡据此显示「已交回、未完成」。
+    /// 值是跨语言契约，改动必须同步 `src/lib/subagentThread.ts`。
     #[test]
-    fn ask_handback_text_and_metadata_shape() {
-        use crate::agent::tools::ask_parent::PendingParentAsk;
-        let ask = PendingParentAsk {
-            tool_call_id: "ask-1".into(),
-            question: "要重启吗？".into(),
-            context: Some("配置有 3 处改动".into()),
-            arguments: json!({}),
-        };
-        let (text, meta) = ask_handback("subagent", "sub-9", &ask);
-        assert!(text.starts_with("子 agent 暂停并向你提问（任务尚未完成）：要重启吗？"));
-        assert!(text.contains("背景：配置有 3 处改动"));
-        assert!(text.contains("用 subagent 传 continue_id=\"sub-9\""));
-        assert!(text.contains("source_subagent=\"sub-9\""));
-        assert_eq!(
-            meta,
-            json!({
-                "kind": "subagentAsk",
-                "subConversationId": "sub-9",
-                "askToolCallId": "ask-1",
-                "question": "要重启吗？",
-                "context": "配置有 3 处改动",
-            })
-        );
-
-        let no_context = PendingParentAsk {
-            context: None,
-            ..ask
-        };
-        let (text, meta) = ask_handback("local_subagent", "sub-9", &no_context);
-        assert!(!text.contains("背景："));
-        assert!(text.contains("用 local_subagent 传 continue_id"));
-        assert!(meta["context"].is_null());
+    fn handed_back_result_is_flagged_by_metadata_kind() {
+        let mut meta = json!({
+            "subTaskId": "task-2",
+            "subConversationId": "conv-2",
+            "status": "completed",
+            "mode": "plan",
+        });
+        assert!(meta.get("kind").is_none(), "正常完成的结果不带 kind");
+        mark_handed_back(&mut meta);
+        assert_eq!(meta["kind"], "subagentHandBack");
+        assert_eq!(meta["status"], "completed", "交回只改标记，不动其余字段");
+        assert_eq!(meta["mode"], "plan");
     }
 
     // ── 子agent 候选模型 ─────────────────────────────────────────────

@@ -47,13 +47,14 @@ describe('ask_user 已回答记录', () => {
     expect(container.textContent).toContain('已回答：走 A');
   });
 
-  it('转述子 agent 提问（source_subagent 是子对话 id）：已回答记录保留来源行，标题取子对话标题', () => {
+  it('老记录里残留的 source_subagent（旧机制「主 agent 转述子 agent 提问」）不再画来源行，按普通已回答记录显示', () => {
     useConversationStore.setState({
       conversations: { 'sub-1': { id: 'sub-1', connectionId: 'c', title: '查日志（子agent）', createdAt: ts, updatedAt: ts } },
     });
     mount(record({}, '1. [方案] 走 A', { source_subagent: 'sub-1' }));
     expect(container.textContent).toContain('已回答：走 A');
-    expect(container.querySelector('[data-testid="question-source"]')?.textContent).toContain('来自子 Agent「查日志」的问题');
+    expect(container.querySelector('[data-testid="question-source"]')).toBeNull();
+    expect(container.textContent).not.toContain('来自子 Agent');
   });
 
   it('被跳过的提问显示「已跳过提问」', () => {

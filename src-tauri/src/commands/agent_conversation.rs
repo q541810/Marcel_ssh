@@ -1345,6 +1345,7 @@ mod tests {
             turn_anchor_id: None,
             parent_history_upto: None,
             failure: None,
+            handed_back: false,
         }
     }
 

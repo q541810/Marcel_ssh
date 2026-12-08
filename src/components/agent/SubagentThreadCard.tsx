@@ -1,7 +1,7 @@
 import { memo } from 'react';
 import { Eye } from 'lucide-react';
 import type { AgentMessage } from '@/lib/types';
-import { isAskParentTool, toolDisplayName } from '@/lib/toolCatalog';
+import { toolDisplayName } from '@/lib/toolCatalog';
 import type { SubagentThread, ThreadItem } from '@/lib/subagentThread';
 import { openSubConversation } from '@/stores/subagentNav';
 import { useConversationStore } from '@/stores/conversationStore';
@@ -9,14 +9,14 @@ import Reveal from '@/components/ui/Reveal';
 import { ToolCardFrame, ToolChip } from './toolCardChrome';
 import { useMessageViewState } from '@/hooks/messageViewState';
 
-/** 子对话里已经执行的步骤数（工具调用条数，不含 ask_parent）。对话没加载时是 0。 */
+/** 子对话里已经执行的步骤数（工具调用条数）。对话没加载时是 0。 */
 function useSubStepCount(subConversationId: string): number {
   return useConversationStore((s) => {
     const msgs = s.messages[subConversationId];
     if (!msgs) return 0;
     let n = 0;
     for (const m of msgs) {
-      if (m.role === 'tool' && m.toolResult && !isAskParentTool(m.toolResult.toolName)) n += 1;
+      if (m.role === 'tool' && m.toolResult) n += 1;
     }
     return n;
   });
@@ -32,18 +32,13 @@ function Row({ label, text, testId }: { label: string; text: string; testId?: st
   );
 }
 
-function AskRow({ item }: { item: Extract<ThreadItem, { kind: 'ask' }> }) {
+/** 交回：子 agent 把情况交回主 agent（任务没做完）。后面有没有续派决定要不要带一句状态。 */
+function HandBackRow({ item }: { item: Extract<ThreadItem, { kind: 'handBack' }> }) {
   return (
-    <div className="min-w-0" data-testid="thread-ask">
-      <Row label="问" text={item.question} />
-      {item.context && (
-        <details className="text-meta text-fg-tertiary">
-          <summary className="cursor-pointer select-none py-0.5 hover:text-fg-secondary [@media(pointer:coarse)]:py-1.5">背景信息</summary>
-          <p className="whitespace-pre-wrap break-words pb-0.5 text-fg-secondary [overflow-wrap:anywhere]">{item.context}</p>
-        </details>
-      )}
-      {item.state === 'waiting' && <div className="text-meta leading-5 text-fg-tertiary">等待回答</div>}
-      {item.state === 'unanswered' && <div className="text-meta leading-5 text-fg-tertiary">未回答</div>}
+    <div className="min-w-0" data-testid="thread-hand-back">
+      <Row label="交回" text={item.report} />
+      {item.state === 'waiting' && <div className="text-meta leading-5 text-fg-tertiary">等待主 Agent 续派</div>}
+      {item.state === 'unanswered' && <div className="text-meta leading-5 text-fg-tertiary">交回后未续派</div>}
     </div>
   );
 }
@@ -74,9 +69,9 @@ function OutcomeRow({ item, steps }: { item: Extract<ThreadItem, { kind: 'outcom
 function trailingStatus(state: SubagentThread['state']) {
   switch (state) {
     case 'waiting':
-      return <span className="flex-shrink-0 whitespace-nowrap text-meta text-fg-tertiary">等待回答</span>;
+      return <span className="flex-shrink-0 whitespace-nowrap text-meta text-fg-tertiary">等待续派</span>;
     case 'unanswered':
-      return <span className="flex-shrink-0 whitespace-nowrap text-meta text-fg-tertiary">未回答</span>;
+      return <span className="flex-shrink-0 whitespace-nowrap text-meta text-fg-tertiary">未续派</span>;
     case 'failed':
       return <span className="flex-shrink-0 whitespace-nowrap text-meta font-medium text-red-400">失败</span>;
     case 'cancelled':
@@ -110,13 +105,13 @@ function WatchProcessButton({ subConversationId, running }: { subConversationId:
 }
 
 /**
- * 子 agent 时间线卡：同一个子对话的「派活 → 提问 → 回答 → 继续 → 完成」并成一张卡。
+ * 子 agent 时间线卡：同一个子对话的「派活 → 交回 → 续派 → 完成」并成一张卡。
  *
  * **默认折叠成一行，长得和普通子 agent 工具行一模一样**（同一副 `ToolCardFrame`、同样的
- * 「子 Agent · 任务名」），只多一个灰色小标记「问过 N 次」——过程是细节，要看才点开；
- * 状态也用普通工具行的口径：运行中转圈、等回答时行尾一小段灰字「等待回答」、失败 / 中断
- * 才有红 / 黄字。展开后是缩进的纯文字时间线（问：… 答：…），没有气泡、没有色块。
- * 分组逻辑在 `lib/subagentThread`，这里只负责画。桌面手机共用同一个组件。
+ * 「子 Agent · 任务名」），只多一个灰色小标记「交回过 N 次」——过程是细节，要看才点开；
+ * 状态也用普通工具行的口径：运行中转圈、交回后等主 agent 续派时行尾一小段灰字「等待续派」、
+ * 失败 / 中断才有红 / 黄字。展开后是缩进的纯文字时间线（交回：… 续派：…），没有气泡、
+ * 没有色块。分组逻辑在 `lib/subagentThread`，这里只负责画。桌面手机共用同一个组件。
  */
 function SubagentThreadCard({ message, thread, grouped }: Props) {
   const [expanded, setExpanded] = useMessageViewState('thread-expanded', false);
@@ -138,8 +133,8 @@ function SubagentThreadCard({ message, thread, grouped }: Props) {
           expanded={expanded}
           onToggle={() => !running && setExpanded((v) => !v)}
           chips={
-            thread.askCount > 0
-              ? <ToolChip title={`子 Agent 问过 ${thread.askCount} 次`}>问过 {thread.askCount} 次</ToolChip>
+            thread.handBackCount > 0
+              ? <ToolChip title={`子 Agent 交回过 ${thread.handBackCount} 次`}>交回过 {thread.handBackCount} 次</ToolChip>
               : undefined
           }
           trailing={trailingStatus(thread.state)}
@@ -155,9 +150,8 @@ function SubagentThreadCard({ message, thread, grouped }: Props) {
               {thread.items.map((item, i) => {
                 switch (item.kind) {
                   case 'dispatch': return <Row key={i} label="派活" text={item.text} />;
-                  case 'followUp': return <Row key={i} label="追问" text={item.text} />;
-                  case 'ask': return <AskRow key={i} item={item} />;
-                  case 'answer': return <Row key={i} label="答" text={item.text} testId="thread-answer" />;
+                  case 'followUp': return <Row key={i} label="续派" text={item.text} />;
+                  case 'handBack': return <HandBackRow key={i} item={item} />;
                   case 'outcome': return <OutcomeRow key={i} item={item} steps={item === lastOutcome ? steps : 0} />;
                 }
               })}

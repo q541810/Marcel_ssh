@@ -308,7 +308,7 @@ describe('subagent wiring', () => {
     expect(msgs.map((m) => m.id)).not.toContain('m5');
   });
 
-  it('subTaskStart answersAsk：回答成为 ask_parent 的结果（不追加追问 user 消息），旧的「提问中」任务被收掉', () => {
+  it('subTaskStart 续派：主 agent 的指令落成新的 user 消息，上一轮「已交回」的旧任务被收掉', () => {
     const handler = createDefaultStreamHandler();
     seedParentTask();
     const base = {
@@ -319,16 +319,13 @@ describe('subagent wiring', () => {
       parentConversationId: 'main-conv',
     };
     handleSubTaskStart(handler, 'parent-1', { ...base, subTaskId: 'sub-1', prompt: 'look at /etc/nginx' });
-    // 子 agent 停在提问上：骨架被清掉，ask_parent 卡片在等回答，任务记 awaiting_parent
+    // 子 agent 交回：骨架被清掉，最后一条是交回的内容，任务记 awaiting_parent
     useConversationStore.setState((s) => ({
       messages: {
         ...s.messages,
         'sub-conv-1': [
           ...s.messages['sub-conv-1'].filter((m) => !m.isLoading),
-          {
-            id: 'ask-msg', role: 'tool' as const, content: '', timestamp: '', isExecuting: true,
-            toolResult: { toolName: 'ask_parent', summary: '', result: '', success: true, blocked: false, toolCallId: 'ask-1', arguments: { question: 'Q' } },
-          },
+          { id: 'hand-back', role: 'assistant' as const, content: '缺依赖，需要你决定用哪个源。', timestamp: '' },
         ],
       },
     }));
@@ -338,19 +335,15 @@ describe('subagent wiring', () => {
       ...base,
       toolCallId: 'call-2',
       subTaskId: 'sub-2',
-      prompt: '用 /var/log',
+      prompt: '用阿里源，继续',
       resumed: true,
-      answersAsk: 'ask-1',
     });
 
     const msgs = useConversationStore.getState().messages['sub-conv-1'];
-    // 没有「追问」user 消息：原 user + ask_parent(已回答) + 新骨架
-    expect(msgs.map((m) => m.role)).toEqual(['user', 'tool', 'assistant']);
-    const ask = msgs[1];
-    expect(ask.isExecuting).toBe(false);
-    expect(ask.toolResult?.result).toBe('用 /var/log');
-    expect(ask.toolResult?.metadata).toEqual({ kind: 'parentAnswer' });
-    expect(msgs[2].isLoading).toBe(true);
+    // 普通续派：原有消息之后接一条新的 user 消息（主 agent 的指令）和新骨架
+    expect(msgs.map((m) => m.role)).toEqual(['user', 'assistant', 'user', 'assistant']);
+    expect(msgs[2].content).toBe('用阿里源，继续');
+    expect(msgs[3].isLoading).toBe(true);
     const tasks = useTaskStore.getState().tasks;
     expect(tasks['sub-1'].status).toBe('completed');
     expect(tasks['sub-2']).toMatchObject({ conversationId: 'sub-conv-1', status: 'planning' });

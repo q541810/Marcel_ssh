@@ -27,7 +27,6 @@ use crate::agent::conversation_persister::{ConversationPersister, PromptOrigin};
 use crate::agent::system_prompt::build_system_prompt;
 use crate::agent::task::{AgentMode, AgentStatus, AgentTask, AgentTaskPlan, TurnState};
 use crate::agent::templates::TemplateManager;
-use crate::agent::tools::ask_parent::take_paused;
 use crate::agent::tools::subagent::{resolve_subagent_candidates, SubagentModelCandidate};
 use crate::agent::tools::{
     mcp::register_mcp_tools, plugin_tool::register_plugin_tools, subagent, ToolRegistry,
@@ -348,8 +347,8 @@ pub(crate) async fn stop_task_cascade(app: &AppHandle, state: &AppState, task_id
             if let Some(task) = tasks.get_mut(tid) {
                 // 只停「还在消耗算力」的任务。`transition_to` 只把 Cancelled 当
                 // 吸收态，对已完成 / 已失败的任务写 Cancelled 会实打实改写历史；
-                // 停在 `ask_parent` 上的子 agent 也已经收场（后端记录是 Completed，
-                // 前端是非 busy 的「提问中」、仍可续派）——把它改成已取消既改写
+                // 用 `hand_back` 交回的子 agent 也已经收场（后端记录是 Completed，
+                // 前端是非 busy 的「已交回」、仍可续派）——把它改成已取消既改写
                 // 历史，又和前端分叉，并不会少烧一秒 token。
                 if task.status.is_running() {
                     task.transition_to(AgentStatus::Cancelled);
@@ -781,8 +780,9 @@ impl AgentManager {
             &spec.session_id,
             &tools,
             &spec.history,
-            // 带回答续派：回答已是历史里的工具结果，不再追加 user 消息。
-            (spec.prompt_origin != PromptOrigin::ParentAnswer).then_some(spec.prompt.as_str()),
+            // 这一轮的 prompt 照常作为新的 user 消息接在子 agent 对话后面（续派
+            // 与首次派发走同一条路）。
+            Some(spec.prompt.as_str()),
             &agent_settings.system_prompt,
             &plugin_sections,
             &spec.mode,
@@ -832,6 +832,7 @@ impl AgentManager {
                 turn_anchor_id: None,
                 parent_history_upto,
                 failure: None,
+                handed_back: false,
             };
             let mut tasks = self.state.agent_tasks.write();
             // 子工具的准备/组装可能跨过父任务的停止。与级联停止共用同一把锁，
@@ -1496,10 +1497,10 @@ fn finalize_task(state: &AppState, task_id: &str, result: &Option<String>) -> Op
         match tasks.get_mut(task_id) {
             Some(task) => {
                 // 吸收规则在 `AgentTask::transition_to` 里（Cancelled 不接受后续写入）。
-                // 子 agent 停在 `ask_parent` 上：不是失败（loop 返回 None 只是因为它
-                // 没有最终报告），任务算正常终态，回合写 `awaiting_parent`。
-                let paused = result.is_none() && take_paused(task_id);
-                task.transition_to(if result.is_some() || paused {
+                // 子 agent 交回（`hand_back`）：任务算正常终态，回合写 `awaiting_parent`。
+                // 标记在 agent loop 收尾时写到任务上（`phases.rs` 的 `finish_turn`）。
+                let handed_back = task.handed_back;
+                task.transition_to(if result.is_some() || handed_back {
                     AgentStatus::Completed
                 } else {
                     AgentStatus::Failed
@@ -1507,7 +1508,7 @@ fn finalize_task(state: &AppState, task_id: &str, result: &Option<String>) -> Op
                 // 写入之后**按真实状态**定档：停止命令先置 Cancelled，上面那次
                 // 写入可能被吸收掉，问返回值会把「用户停止」误判成完成/失败。
                 let turn = match TurnState::from_status(&task.status) {
-                    TurnState::Completed if paused => TurnState::AwaitingParent,
+                    TurnState::Completed if handed_back => TurnState::AwaitingParent,
                     other => other,
                 };
                 Some((
@@ -1681,6 +1682,7 @@ mod tests {
             turn_anchor_id: None,
             parent_history_upto: None,
             failure: None,
+            handed_back: false,
         }
     }
 
@@ -2174,9 +2176,9 @@ mod tests {
                 "job_output",
                 "job_kill",
                 "job_list",
-                // 回读父会话派发它时的上下文 / 向主 agent 提问
+                // 回读父会话派发它时的上下文 / 把情况交回主 agent
                 "read_history",
-                "ask_parent",
+                "hand_back",
             ] {
                 assert!(
                     registry.get(present).is_some(),

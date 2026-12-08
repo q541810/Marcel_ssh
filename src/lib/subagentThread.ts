@@ -1,43 +1,38 @@
 /**
  * subagentThread.ts —— 「同一个子 agent 的来回」在消息流里合成一张时间线卡（纯函数，无副作用）。
  *
- * 背景：子 agent 可以用 `ask_parent` 向主 agent 提问。流程是
- *   子 agent 调 ask_parent → 暂停 → 主 agent 那次 `subagent` / `local_subagent` 调用提前返回，
- *   结果 metadata 为 `{ kind: 'subagentAsk', subConversationId, askToolCallId, question, context }`
- *   → 主 agent 再调一次同一个工具、带 `continue_id` 回答（这次调用的 `prompt` 就是回答）。
+ * 背景：子 agent 做不下去时用 `hand_back` 把情况交回主 agent，主 agent 决定下一步，并用
+ * `continue_id` 续派它接着干。交回在后端走的就是「执行完成」那条链路——主 agent 那次
+ * `subagent` / `local_subagent` 调用照常返回，只是结果 metadata 带
+ * `{ kind: 'subagentHandBack', subConversationId }`，交回的内容就是工具结果本身。
  * 于是主对话里同一个子 agent 会连着出现好几张工具卡（首次派发 + 每次续派）。用户要看的是
- * 「派活 → 提问 → 回答 → 继续 → 完成」这一条线，所以把它们并成一张卡。
+ * 「派活 → 交回 → 续派 → 完成」这一条线，所以把它们并成一张卡。
  *
  * 分组口径只看结构：子对话 id（结果 metadata → 参数 `continue_id`），live 与重载后一致。
  * 位置：时间线卡留在**第一次派发**的位置（锚点），后面的续派卡并进来、不再单独占行 ——
- * 卡片原地长高而不是被新位置顶一下，滚动位置和用户的阅读锚点都不会乱；代价是回答发生在
- * 很久以后时卡片离当前位置较远，所以卡片头部带状态（等待回答 / 未回答 / 继续中），
+ * 卡片原地长高而不是被新位置顶一下，滚动位置和用户的阅读锚点都不会乱；代价是续派发生在
+ * 很久以后时卡片离当前位置较远，所以卡片头部带状态（等续派 / 未续派 / 继续中），
  * 子对话一侧的「回到主对话」会直接跳到这张卡。
  *
  * **唯一例外：还在执行中的续派不并**（`isExecuting` → 带 `subagentContinuation` 留在原位）。
- * 主 agent 去追问 / 转答子 agent 的这段时间里，锚点卡通常已经在几屏之外——并掉它等于把
- * 「正在等它」这唯一的活动痕迹从光标处抹掉，用户看到一片静止会以为 agent 死了。
+ * 主 agent 去处理子 agent 交回的内容、再续派它的这段时间里，锚点卡通常已经在几屏之外——
+ * 并掉它等于把「正在等它」这唯一的活动痕迹从光标处抹掉，用户看到一片静止会以为 agent 死了。
  * 拿到工具结果后照旧吸收，历史里仍然只有一张卡。
- *
- * 另外在**子对话**一侧：重载后一次未回答的 `ask_parent`（只有 assistant 的 toolCalls、没有
- * 结果行）补一条占位的 tool 消息，让它能渲染成气泡、被跳转命中。
  */
 import type { AgentMessage } from './types';
-import { ASK_PARENT_TOOL, isAskParentTool, isSubagentTool } from './toolCatalog';
+import { isSubagentTool } from './toolCatalog';
 import { isTurnStart } from './agentTurnFold';
 
-/** 暂停交还时 subagent 结果 metadata 的 kind。 */
-export const SUBAGENT_ASK_KIND = 'subagentAsk';
-/** ask_parent 被回答后结果 metadata 的 kind。 */
-export const PARENT_ANSWER_KIND = 'parentAnswer';
+/** 交回时结果 metadata 的 kind（后端 `tools/subagent.rs` 的 `SUBAGENT_HAND_BACK_KIND`）。 */
+export const SUBAGENT_HAND_BACK_KIND = 'subagentHandBack';
 
-export type AskState = 'waiting' | 'answered' | 'unanswered';
+/** 交回之后的状态：主 agent 这一轮还在跑是「等续派」，这一轮结束了还没续派是「未续派」。 */
+export type HandBackState = 'waiting' | 'unanswered' | 'continued';
 export type OutcomeState = 'running' | 'completed' | 'failed' | 'cancelled';
 
 export type ThreadItem =
   | { kind: 'dispatch'; text: string }
-  | { kind: 'ask'; question: string; context: string | null; askToolCallId: string; state: AskState }
-  | { kind: 'answer'; text: string }
+  | { kind: 'handBack'; report: string; state: HandBackState }
   | { kind: 'followUp'; text: string }
   | { kind: 'outcome'; state: OutcomeState; result: string };
 
@@ -46,7 +41,7 @@ export interface SubagentThread {
   /** 卡片标题：首次派发的 description（缺省取 prompt 首行）。 */
   title: string;
   items: ThreadItem[];
-  askCount: number;
+  handBackCount: number;
   /** 整条线此刻的状态：卡片头部的徽标。 */
   state: 'running' | 'waiting' | 'unanswered' | OutcomeState;
   /** 并入这张卡的全部消息 id（含锚点自己），按时间序。 */
@@ -56,7 +51,7 @@ export interface SubagentThread {
 }
 
 export interface DerivedMessages {
-  /** 渲染用的消息：续派卡已被吸收、锚点带 `subagentThread`、未回答的 ask_parent 已补占位。 */
+  /** 渲染用的消息：续派卡已被吸收、锚点带 `subagentThread`。 */
   messages: AgentMessage[];
   /** 被吸收的消息 id → 锚点消息 id（跳转据此落到时间线卡）。 */
   absorbed: Map<string, string>;
@@ -64,7 +59,7 @@ export interface DerivedMessages {
 }
 
 export interface DeriveOptions {
-  /** 主对话的尾回合是否还在跑：决定「没回答的提问」是在等还是已经错过。 */
+  /** 主对话的尾回合是否还在跑：决定「交回之后」是在等续派还是已经错过。 */
   tailActive: boolean;
 }
 
@@ -87,20 +82,19 @@ export function subConversationIdOf(message: AgentMessage): string {
   return str(message.toolResult.arguments?.continue_id).trim();
 }
 
-/** 暂停交还的提问；不是则 null。 */
-export function askHandBack(message: AgentMessage): {
-  question: string;
-  context: string | null;
-  askToolCallId: string;
-} | null {
-  const meta = message.toolResult?.metadata;
-  if (!meta || meta.kind !== SUBAGENT_ASK_KIND) return null;
-  const context = str(meta.context).trim();
-  return {
-    question: str(meta.question),
-    context: context || null,
-    askToolCallId: str(meta.askToolCallId),
-  };
+/** 后端附在每种结果末尾的续派提示；时间线里只展示交回的内容本身。 */
+const CONTINUE_HINT = /\n\n如需追问，或让它接着做[^\n]*$/;
+
+/**
+ * 这次结果是子 agent 的交回（任务没做完）；不是则 null。
+ * 只认出了结果的调用：`kind` 随结果一起到，还在执行中的调用不算。
+ */
+export function handBackOf(message: AgentMessage): { report: string } | null {
+  if (message.isExecuting) return null;
+  const tr = message.toolResult;
+  const meta = tr?.metadata;
+  if (!tr || !meta || meta.kind !== SUBAGENT_HAND_BACK_KIND) return null;
+  return { report: str(tr.result).replace(CONTINUE_HINT, '').trim() };
 }
 
 function outcomeOf(message: AgentMessage): OutcomeState {
@@ -113,11 +107,6 @@ function outcomeOf(message: AgentMessage): OutcomeState {
   return tr.success && !tr.blocked ? 'completed' : 'failed';
 }
 
-/** 占位 ask_parent 消息的 id（由调用 id 唯一确定，跳转可以不查表直接构造）。 */
-export function pendingAskMessageId(toolCallId: string): string {
-  return `ask-pending:${toolCallId}`;
-}
-
 function lastTurnStartIndex(messages: readonly AgentMessage[]): number {
   for (let i = messages.length - 1; i >= 0; i -= 1) {
     if (isTurnStart(messages[i])) return i;
@@ -125,87 +114,28 @@ function lastTurnStartIndex(messages: readonly AgentMessage[]): number {
   return -1;
 }
 
-/** 一个子对话里最后那次还没回答的 ask_parent 调用（之后没有新的回合开头才算）。 */
-export function pendingAskParent(
-  messages: readonly AgentMessage[],
-): { toolCallId: string; question: string; context: string | null } | null {
-  const answered = new Set<string>();
-  for (const m of messages) {
-    if (m.role === 'tool' && !!m.toolResult && isAskParentTool(m.toolResult.toolName) && !m.isExecuting && m.toolResult.toolCallId) {
-      answered.add(m.toolResult.toolCallId);
-    }
-  }
-  const floor = lastTurnStartIndex(messages);
-  for (let i = messages.length - 1; i > floor; i -= 1) {
-    const m = messages[i];
-    if (m.role === 'tool' && !!m.toolResult && isAskParentTool(m.toolResult.toolName) && m.isExecuting) {
-      const args = m.toolResult.arguments;
-      return {
-        toolCallId: m.toolResult.toolCallId ?? '',
-        question: str(args?.question),
-        context: str(args?.context).trim() || null,
-      };
-    }
-    if (m.role === 'assistant') {
-      const calls = m.toolCalls ?? (m.toolCall ? [m.toolCall] : []);
-      for (const c of calls) {
-        if (isAskParentTool(c.name) && !answered.has(c.id)) {
-          return {
-            toolCallId: c.id,
-            question: str(c.arguments?.question),
-            context: str(c.arguments?.context).trim() || null,
-          };
-        }
-      }
-    }
-  }
-  return null;
-}
-
-/** 重载后一次未回答的 ask_parent：补一条占位 tool 消息，插在发出它的 assistant 消息之后。 */
-function withPendingAskPlaceholders(messages: readonly AgentMessage[]): AgentMessage[] {
-  const pending = pendingAskParent(messages);
-  if (!pending) return messages as AgentMessage[];
-  // live 阶段 tool 消息（执行中）本来就在，不补
-  if (messages.some((m) => m.role === 'tool' && m.toolResult?.toolCallId === pending.toolCallId)) {
-    return messages as AgentMessage[];
-  }
-  const at = messages.findIndex(
-    (m) => m.role === 'assistant' && (m.toolCalls?.some((c) => c.id === pending.toolCallId) || m.toolCall?.id === pending.toolCallId),
-  );
-  if (at < 0) return messages as AgentMessage[];
-  const issuer = messages[at];
-  const args = (issuer.toolCalls ?? [issuer.toolCall!]).find((c) => c.id === pending.toolCallId)?.arguments;
-  const placeholder: AgentMessage = {
-    id: pendingAskMessageId(pending.toolCallId),
-    role: 'tool',
-    content: '',
-    timestamp: issuer.timestamp,
-    isExecuting: true,
-    toolResult: {
-      toolName: ASK_PARENT_TOOL,
-      summary: '',
-      result: '',
-      success: true,
-      blocked: false,
-      arguments: args,
-      toolCallId: pending.toolCallId,
-    },
-  };
-  return [...messages.slice(0, at + 1), placeholder, ...messages.slice(at + 1)];
+/**
+ * 子对话的最后一轮是不是以交回收尾、还在等主 agent 续派。
+ *
+ * 看最后一轮的锚点（回合首条 user 消息）上记的收尾状态：交回那一轮收尾时后端写的是
+ * `awaiting_parent`；主 agent 续派会开一个新回合，锚点换成新的，这里自然就不再成立。
+ */
+export function isAwaitingParent(messages: readonly AgentMessage[]): boolean {
+  const anchor = lastTurnStartIndex(messages);
+  return anchor >= 0 && messages[anchor].turnState === 'awaiting_parent';
 }
 
 /**
- * 把消息流里同一个子对话的 subagent 调用并成时间线卡，并补齐子对话侧的占位。
+ * 把消息流里同一个子对话的 subagent 调用并成时间线卡。
  *
- * 只有「值得画时间线」的组才改写：这个子对话出现过提问，或被续派过。单次派发（绝大多数）
+ * 只有「值得画时间线」的组才改写：这个子对话交回过，或被续派过。单次派发（绝大多数）
  * 原样返回同一个对象，既有的工具卡和它的 memo 完全不受影响。
  */
 export function deriveSubagentMessages(
   source: readonly AgentMessage[],
   { tailActive }: DeriveOptions,
 ): DerivedMessages {
-  const messages = withPendingAskPlaceholders(source);
+  const messages = source as AgentMessage[];
   const absorbed = new Map<string, string>();
   const threads = new Map<string, SubagentThread>();
 
@@ -224,44 +154,40 @@ export function deriveSubagentMessages(
 
   for (const [subConversationId, indices] of bySub) {
     const members = indices.map((i) => messages[i]);
-    const hasAsk = members.some((m) => askHandBack(m) !== null);
-    if (members.length < 2 && !hasAsk) continue;
+    const hasHandBack = members.some((m) => handBackOf(m) !== null);
+    if (members.length < 2 && !hasHandBack) continue;
 
     const first = members[0];
     const firstArgs = first.toolResult?.arguments;
     const title = str(firstArgs?.description).trim() || firstLine(str(firstArgs?.prompt)) || '子 Agent';
     const items: ThreadItem[] = [];
-    let askCount = 0;
-    let prevAsked = false;
+    let handBackCount = 0;
 
     members.forEach((m, k) => {
       const args = m.toolResult?.arguments;
       const prompt = str(args?.prompt).trim();
+      // 首次派发之后的每一次调用都是普通的续派：主 agent 的指令就是这次的 prompt。
       if (k === 0 && !str(args?.continue_id).trim()) {
         items.push({ kind: 'dispatch', text: str(args?.description).trim() || firstLine(prompt) || prompt });
-      } else if (prevAsked) {
-        items.push({ kind: 'answer', text: prompt });
       } else {
         items.push({ kind: 'followUp', text: prompt });
       }
-      const ask = m.isExecuting ? null : askHandBack(m);
-      if (ask) {
-        askCount += 1;
+      const handBack = m.isExecuting ? null : handBackOf(m);
+      if (handBack) {
+        handBackCount += 1;
         const hasNext = k < members.length - 1;
-        // 最后一次提问没人回答：主 agent 这一轮还在跑就是「等回答」，否则是错过了
+        // 最后一次交回之后还没有续派：主 agent 这一轮还在跑就是「等续派」，否则是错过了
         const inTail = indices[k] > tailFloor;
-        const state: AskState = hasNext ? 'answered' : tailActive && inTail ? 'waiting' : 'unanswered';
-        items.push({ kind: 'ask', ...ask, state });
-        prevAsked = true;
+        const state: HandBackState = hasNext ? 'continued' : tailActive && inTail ? 'waiting' : 'unanswered';
+        items.push({ kind: 'handBack', ...handBack, state });
       } else {
         items.push({ kind: 'outcome', state: outcomeOf(m), result: m.isExecuting ? '' : str(m.toolResult?.result) });
-        prevAsked = false;
       }
     });
 
     const last = items[items.length - 1];
     const state: SubagentThread['state'] =
-      last.kind === 'ask' ? (last.state === 'waiting' ? 'waiting' : 'unanswered')
+      last.kind === 'handBack' ? (last.state === 'waiting' ? 'waiting' : 'unanswered')
         : last.kind === 'outcome' ? last.state
           : 'running';
 
@@ -269,7 +195,7 @@ export function deriveSubagentMessages(
       subConversationId,
       title,
       items,
-      askCount,
+      handBackCount,
       state,
       memberIds: members.map((m) => m.id),
       toolCallIds: members.flatMap((m) => (m.toolResult?.toolCallId ? [m.toolResult.toolCallId] : [])),
@@ -302,7 +228,7 @@ export function deriveSubagentMessages(
   }
 
   if (replace.size === 0 && drop.size === 0) {
-    return { messages: messages as AgentMessage[], absorbed, threads };
+    return { messages, absorbed, threads };
   }
   const out: AgentMessage[] = [];
   messages.forEach((m, i) => {
@@ -312,18 +238,18 @@ export function deriveSubagentMessages(
   return { messages: out, absorbed, threads };
 }
 
-/** 回合折叠 / 工具分组里这张卡的名字：「子 Agent · 标题（问过 N 次）」；没有提问时返回 null。 */
+/** 回合折叠 / 工具分组里这张卡的名字：「子 Agent · 标题（交回过 N 次）」；没有交回过时返回 null。 */
 export function threadSummaryLabel(thread: SubagentThread | undefined): string | null {
-  if (!thread || thread.askCount === 0) return null;
-  return `子 Agent · ${thread.title}（问过 ${thread.askCount} 次）`;
+  if (!thread || thread.handBackCount === 0) return null;
+  return `子 Agent · ${thread.title}（交回过 ${thread.handBackCount} 次）`;
 }
 
 /** 状态徽标文案。 */
 export function threadStateLabel(state: SubagentThread['state']): string {
   switch (state) {
     case 'running': return '继续中';
-    case 'waiting': return '等待主 Agent 回答';
-    case 'unanswered': return '提问未回答';
+    case 'waiting': return '等待主 Agent 续派';
+    case 'unanswered': return '交回后未续派';
     case 'completed': return '已完成';
     case 'failed': return '失败';
     case 'cancelled': return '已取消';
@@ -332,18 +258,13 @@ export function threadStateLabel(state: SubagentThread['state']): string {
 
 // ── 跳转解析：请求里只有调用 id / 子对话 id，消息在执行时才解析 ──
 
-/** 找到某次工具调用对应的行（tool 消息；子对话里未回答的 ask_parent 用占位 id）。 */
+/** 找到某次工具调用对应的行（tool 消息）；没有这样一行时返回 null。 */
 export function resolveToolCallMessageId(
   messages: readonly AgentMessage[],
   toolCallId: string,
 ): string | null {
   if (!toolCallId) return null;
-  const tool = messages.find((m) => m.role === 'tool' && m.toolResult?.toolCallId === toolCallId);
-  if (tool) return tool.id;
-  const issuer = messages.find(
-    (m) => m.role === 'assistant' && (m.toolCalls?.some((c) => c.id === toolCallId) || m.toolCall?.id === toolCallId),
-  );
-  return issuer ? pendingAskMessageId(toolCallId) : null;
+  return messages.find((m) => m.role === 'tool' && m.toolResult?.toolCallId === toolCallId)?.id ?? null;
 }
 
 /** 找到某个子对话的时间线卡 / 首张工具卡（原始消息里最早的那条）。 */

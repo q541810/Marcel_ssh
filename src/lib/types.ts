@@ -459,8 +459,9 @@ export type AgentStatus =
   | 'planning'
   | 'executing'
   | 'waiting_approval'
-  /** 子 agent 用 `ask_parent` 向主 agent 提问、暂停等回答。**不占席位**（不是 busy / active），
-   *  但仍是一个活着的任务：任务中心照常列出，标「提问中」。 */
+  /** 子 agent 用 `hand_back` 把情况交回主 agent：任务没做完，等主 agent 用 `continue_id`
+   *  续派。**不占席位**（不是 busy / active），但仍是一个活着的任务：任务中心照常列出，
+   *  标「已交回」。 */
   | 'awaiting_parent'
   | 'completed'
   | 'failed'
@@ -483,7 +484,7 @@ export const TURN_STATES = [
   'cancelled',
   'failed',
   'interrupted',
-  /** 子 agent 对话：停在 `ask_parent` 上等主 agent 回答。不是正常结束，不折叠。 */
+  /** 子 agent 对话：这一轮以 `hand_back` 交回收尾，等主 agent 续派。不是正常结束，不折叠。 */
   'awaiting_parent',
 ] as const;
 
@@ -1248,8 +1249,10 @@ export type LlmStreamEvent =
   // 与 'done' 分开是语义要求——'done' = 模型自然结束，前端据此删掉在飞的工具
   // 卡片、把回合收尾状态写成 completed（进而折叠）；取消时这两件事都是错的。
   | { type: 'cancelled' }
-  /** 子 agent 停在 `ask_parent` 上等主 agent 回答（与 done / cancelled 并列的第三种停法）。 */
-  | { type: 'awaitingParent'; toolCallId: string; question: string; context?: string | null }
+  /** 子 agent 用 `hand_back` 把情况交回主 agent：这一轮以交回收尾（与 done / cancelled 并列的
+   *  第三种停法）。`report` 就是这一轮的最终回复（流式阶段没有正文 delta，要由事件带过来）；
+   *  `toolCallId` 是那次 `hand_back` 调用的 id，前端据此撤掉流式阶段画出的那张调用卡。 */
+  | { type: 'awaitingParent'; toolCallId: string; report: string }
   | { type: 'error'; message: string }
   | { type: 'retrying'; attempt: number; maxAttempts: number; delaySecs: number; lastError: string; discardPartial?: boolean }
   // Context compaction visibility — LLM summarization of old history is in
@@ -1325,8 +1328,6 @@ export interface SubTaskStartPayload {
    * `conversationStore.registerSubConversation` 会把追问与新骨架追加进原对话。
    */
   resumed?: boolean;
-  /** 续派是在**回答**子 agent 的提问时：被回答的那次 `ask_parent` 调用 id；其余为 null / 缺省。 */
-  answersAsk?: string | null;
 }
 
 /**
@@ -1399,16 +1400,7 @@ export interface ActiveInteractionPayload {
   question?: {
     questionId: string;
     questions: QuestionItem[];
-    /** 这次提问是主 agent 转述某个子 agent 的问题（`ask_user` 的 `source_subagent`）。 */
-    sourceSubagent?: SubagentQuestionSource;
   };
-}
-
-/** 提问来自哪个子 agent、哪一次 `ask_parent` 调用（用于「查看它的上下文」）。 */
-export interface SubagentQuestionSource {
-  conversationId: string;
-  title: string;
-  askToolCallId: string;
 }
 
 export interface QuestionAnswer {

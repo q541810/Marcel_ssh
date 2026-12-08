@@ -37,7 +37,7 @@ export const AgentStatusIndicator: React.FC<AgentStatusIndicatorProps> = ({
   const tooltipText = {
     running: 'Agent 运行中',
     waiting_approval: '等待审批',
-    asking_parent: '向主 Agent 提问中',
+    asking_parent: '已交回主 Agent，等待续派',
     unread_completed: '任务已完成',
     idle: '',
   }[status];

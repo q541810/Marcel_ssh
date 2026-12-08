@@ -135,7 +135,7 @@ describe('toolApproval', () => {
         'job_kill',
         'job_list',
         'ask_user',
-        'ask_parent',
+        'hand_back',
         'suggest_next',
         'write_file',
         'edit_file',

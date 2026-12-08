@@ -144,9 +144,6 @@ export interface ConversationState {
     subTaskId: string,
     prompt: string,
     parentConversationId: string,
-    /** 续派是在**回答**子 agent 的 ask_parent：回答成为那次调用的结果，不是一条新的 user 消息，
-     *  所以只追加骨架、不追加「追问」。 */
-    answersAsk?: boolean,
   ) => string | null;
   clearAllAssistantFlags: (conversationId?: string) => void;
   clearRetryingFlags: (conversationId?: string) => void;
@@ -1689,7 +1686,7 @@ export const useConversationStore = create<ConversationState>((set, get) => ({
     return tauri.agentCancelCompaction(conversationId);
   },
 
-  registerSubConversation: (conversationId, connectionId, title, subTaskId, prompt, parentConversationId, answersAsk) => {
+  registerSubConversation: (conversationId, connectionId, title, subTaskId, prompt, parentConversationId) => {
     const now = new Date().toISOString();
     const loadingId = `sub-loading-${subTaskId}`;
     let result: string | null = loadingId;
@@ -1703,8 +1700,8 @@ export const useConversationStore = create<ConversationState>((set, get) => ({
           return state;
         }
         // 续派（`continue_id`）：对话早已登记，但这是一个新的 subTaskId —— 同一个子
-        // 对话里接着跑下一轮。把追问和新的骨架追加在原有消息之后，调用方据返回的
-        // loadingId 给新任务挂流 listener（对话条目本身不动：标题、归属、父对话沿用）。
+        // 对话里接着跑下一轮。把主 agent 的指令和新的骨架追加在原有消息之后，调用方据
+        // 返回的 loadingId 给新任务挂流 listener（对话条目本身不动：标题、归属、父对话沿用）。
         return {
           conversations: {
             ...state.conversations,
@@ -1714,7 +1711,7 @@ export const useConversationStore = create<ConversationState>((set, get) => ({
             ...state.messages,
             [conversationId]: [
               ...existing,
-              ...(answersAsk ? [] : [{ id: `sub-user-${subTaskId}`, role: 'user' as const, content: prompt, timestamp: now }]),
+              { id: `sub-user-${subTaskId}`, role: 'user' as const, content: prompt, timestamp: now },
               { id: loadingId, role: 'assistant', content: '', timestamp: now, isLoading: true },
             ],
           },

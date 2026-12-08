@@ -31,7 +31,7 @@ describe('agentStatus 分类', () => {
     expect(isTaskBusy('waiting_approval')).toBe(true);
   });
 
-  it('awaiting_parent（子 agent 停在提问上）：不在跑、不占席位，但任务中心仍列出', () => {
+  it('awaiting_parent（子 agent 交回主 agent、等续派）：不在跑、不占席位，但任务中心仍列出', () => {
     expect(isTaskActive('awaiting_parent')).toBe(false);
     expect(isTaskBusy('awaiting_parent')).toBe(false);
     expect(isTaskAlive('awaiting_parent')).toBe(true);

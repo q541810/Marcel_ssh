@@ -6,7 +6,7 @@
 //! |---|---|---|---|
 //! | 角色 | `templates/agent/角色.hbs` | 无条件 | system prompt |
 //! | 子 agent 角色约束 | `templates/agent/子agent_只读.hbs`、`子agent_执行.hbs` | 仅子 agent | system prompt（经 `prompt_extra`） |
-//! | 子 agent 向主 agent 提问（`ask_parent` 的用法规则；子 agent 没有 `ask_user`） | `templates/agent/子agent_提问.hbs`（partial，由上面两份引用，本机子 agent 同） | 仅子 agent | 随上一行送达 |
+//! | 子 agent 向主 agent 交回（`hand_back` 的用法规则；子 agent 没有 `ask_user`） | `templates/agent/子agent_交回.hbs`（partial，由上面两份引用，本机子 agent 同） | 仅子 agent | 随上一行送达 |
 //! | 本机子 agent 环境 | `templates/agent/本机子agent.hbs` | 仅本机子 agent（`AgentRole::LocalSub`） | system prompt（经 `prompt_extra`） |
 //! | 多机操控（含跨机文件链接 `remote://机器名/路径`） | `templates/agent/多机.hbs`（`render_multi_host`） | 主 agent 且有多机上下文 | system prompt |
 //! | 先理清需求 / 沟通（含文件路径链接约定 `remote:` / `local:`、用户消息前的发送时间标记说明）/ 上下文管理 / 收尾 | `templates/agent/沟通.hbs` | **仅主 agent**（`audience`） | system prompt |
@@ -66,10 +66,10 @@
 //!   `description()`，权威在那里；提示词里只允许说"以工具说明为准"，不得复述
 //!   工具清单（`tools::ToolSide` 必填 + `acting_tools_state_their_side` 测试：
 //!   新增工具不声明 `side` 编译不过，声明了但描述没写测试会红）
-//! - 子 agent 什么时候该问主 agent、先自己查什么（`ask_parent` 用法规则的唯一来源）
-//!   → `templates/agent/子agent_提问.hbs`；`ask_parent` 工具描述只说它做什么（暂停、
-//!   回答作为调用结果回来）；主 agent 侧「怎么接子 agent 的提问」→ `沟通.hbs` 的
-//!   ask_user 段 + `subagent` / `local_subagent` 工具描述的 CONTINUING 段
+//! - 子 agent 什么时候该把情况交回主 agent、先自己查什么（`hand_back` 用法规则的
+//!   唯一来源）→ `templates/agent/子agent_交回.hbs`；`hand_back` 工具描述只说它做什么
+//!   （交回的内容就是这一轮的最终回复）；主 agent 侧「怎么接子 agent 的交回」→
+//!   `沟通.hbs` 的 ask_user 段 + `subagent` / `local_subagent` 工具描述的 CONTINUING 段
 //! - 子 agent 行为约束 → `templates/agent/子agent_只读.hbs` / `子agent_执行.hbs`
 //!   （桌面/移动的工具清单差异走 `can_transfer` 分支，不要再写 cfg 副本）
 //! - 本机子 agent 的环境交代（目标机器 / PowerShell 5.1 的 shell 事实 / 残余进程
@@ -1090,32 +1090,45 @@ mod tests {
         }
     }
 
-    /// 子 agent 没有 `ask_user`、用 `ask_parent`：两份约束段的工具清单与提问规则都要对上，
-    /// 规则（先自己查、问主 agent）只来自 `子agent_提问` 这一个 partial。
+    /// 子 agent 没有 `ask_user`、用 `hand_back`：两份约束段的工具清单与交回规则都要对上，
+    /// 规则（先自己查、做不下去就把情况交回主 agent）只来自 `子agent_交回` 这一个 partial。
     #[test]
-    fn subagent_fragments_use_ask_parent_not_ask_user() {
+    fn subagent_fragments_use_hand_back_not_ask_user() {
         let read_only = crate::prompts::render_fragment("子agent_只读", &json!({}));
         let execute =
             crate::prompts::render_fragment("子agent_执行", &json!({ "can_transfer": true }));
         for (name, text) in [("只读", read_only), ("执行", execute)] {
-            assert!(text.contains("ask_parent"), "{name}: 要点名 ask_parent");
+            assert!(text.contains("hand_back"), "{name}: 要点名 hand_back");
             assert!(!text.contains("ask_user"), "{name}: 子 agent 没有 ask_user");
             assert!(
+                !text.contains("ask_parent"),
+                "{name}: 旧的提问工具不该再出现"
+            );
+            assert!(
                 text.contains("你不能直接问用户"),
-                "{name}: 提问规则 partial 要渲染进来"
+                "{name}: 交回规则 partial 要渲染进来"
             );
             assert!(!text.contains("{{"), "{name}: partial 没渲染出来：{text}");
         }
-        let rule = crate::prompts::render_fragment("子agent_提问", &json!({}));
+        let rule = crate::prompts::render_fragment("子agent_交回", &json!({}));
         assert!(rule.contains("先自己查"));
+        // 交回之后这一轮就结束了：提示词不许再承诺「答案会作为调用结果回来」。
+        assert!(rule.contains("这一轮就结束"), "{rule}");
+        assert!(!rule.contains("ask_parent"), "{rule}");
     }
 
-    /// 主 agent 的沟通段要教它怎么接子 agent 的提问（含 source_subagent 转问用户）。
+    /// 主 agent 的沟通段要教它怎么接子 agent 的交回：能决定的直接续派，要用户拍板的
+    /// 用普通的 ask_user 问完再续派（不再有「替子 agent 转问」的参数）。
     #[test]
-    fn main_prompt_teaches_relaying_subagent_questions() {
+    fn main_prompt_teaches_handling_a_subagent_hand_back() {
         let text = crate::prompts::render_fragment("沟通", &json!({}));
-        assert!(text.contains("source_subagent"));
+        assert!(
+            text.contains("子agent 交回时"),
+            "要说明怎么接子 agent 的交回"
+        );
         assert!(text.contains("continue_id"));
+        assert!(text.contains("ask_user"));
+        assert!(!text.contains("source_subagent"), "转问参数已删除");
     }
 
     /// ask_user（途中弹窗）与 suggest_next（做完后的小卡片）的使用规则只在沟通段说一次

@@ -65,12 +65,12 @@ pub(crate) fn build_agent_registry() -> Handlebars<'static> {
         "子agent_执行",
         include_str!("../templates/agent/子agent_执行.hbs"),
     );
-    // 子 agent 向主 agent 提问的行为规则（什么时候问、先自己查什么）：partial，
+    // 子 agent 把情况交回主 agent 的行为规则（什么时候交回、先自己查什么）：partial，
     // 由 `子agent_只读` / `子agent_执行` 引用（本机子 agent 也走这两份）——规则只在这个
-    // 文件里写一遍，`ask_parent` 的工具描述只说它做什么。
+    // 文件里写一遍，`hand_back` 的工具描述只说它做什么。
     let _ = reg.register_template_string(
-        "子agent_提问",
-        include_str!("../templates/agent/子agent_提问.hbs"),
+        "子agent_交回",
+        include_str!("../templates/agent/子agent_交回.hbs"),
     );
     // 本机子 agent 的环境交代（目标机器 / shell 事实 / 残余进程收尾），与子
     // agent 约束段同路：`AgentSpec.prompt_extra` 注入，不走工具提示词段。

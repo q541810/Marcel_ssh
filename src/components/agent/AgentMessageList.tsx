@@ -145,8 +145,8 @@ function MessageList({
   const tailActive = useTaskStore((s) => Object.values(s.tasks).some(
     (t) => t.conversationId === conversationId && !!t.sessionId && isTaskBusy(t.status),
   ));
-  // 同一个子 agent 的来回并成一张时间线卡（续派卡吸收进第一张）；子对话里未回答的 ask_parent
-  // 补占位。派生只在渲染期，store 里的消息一字未动。
+  // 同一个子 agent 的来回并成一张时间线卡（续派卡吸收进第一张）。
+  // 派生只在渲染期，store 里的消息一字未动。
   const derived = useMemo(() => deriveSubagentMessages(sourceMessages, { tailActive }), [sourceMessages, tailActive]);
   const messages = derived.messages;
   const [visibleCount, setVisibleCount] = useState(() => {

@@ -31,18 +31,17 @@ pub enum StreamEvent {
     /// 为它落了「已中断」的 tool 行），`completed` 还会让回合折叠成立即把过程收成
     /// 一行控制条（过程卡片从界面上消失，而模型侧其实仍看得到）。
     Cancelled,
-    /// 子 agent 调用了 `ask_parent`：这一轮**干净地停在提问上**，等主 agent 回答
-    /// （不是自然结束、不是取消、不是失败）。
+    /// 子 agent 用 `hand_back` 把情况交回主 agent：这一轮**以交回收尾**——任务没做完，
+    /// 等主 agent 用 `continue_id` 续派（不是自然结束、不是取消、不是失败）。
     ///
-    /// 与 `Done` 分开：`Done` 会让前端把没有结果的工具卡片当「没跑完的调用」删掉，并把
-    /// 回合写成 `completed`；这里恰恰相反——`ask_parent` 那张卡片要留着（它是「在等回答」
-    /// 的唯一可见痕迹），回合状态是 `awaiting_parent`（不折叠）。
-    /// 回答到达时（`continue_id` 续派），前端从 `subTaskStart.answersAsk` 得知并补上结果。
+    /// 与 `Done` 分开：`Done` 会让前端把回合写成 `completed` 并点完成绿点；这里的
+    /// 回合状态是 `awaiting_parent`（不折叠、不点完成）。落库与各项收尾守卫和自然结束
+    /// 完全相同（机制见 `tools/hand_back.rs`），所以事件里只多带两样前端自己推不出来的
+    /// 东西：交回的内容（它就是这一轮的最终回复，流式阶段并没有正文 delta）和那次调用
+    /// 的 id（前端据此撤掉已经画出的那张 `hand_back` 调用卡）。
     AwaitingParent {
         tool_call_id: String,
-        question: String,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        context: Option<String>,
+        report: String,
     },
     /// Stream terminated with an error.
     Error { message: String },

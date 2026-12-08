@@ -11,7 +11,7 @@
 //!   （ctx 组装在 `agent_loop::execute_single_tool` 的本机分支）；
 //! - 工具集收窄：远端语义工具（`bash` / `read_file` / …）一律剔除，只留本机族
 //!   （`local_*`）、作业出口（`job_*` 读的正是本机管理器）、`read_history` /
-//!   `ask_parent` 与应用内工具（见 `tools/mod.rs` 的 `LOCAL_SUB_EXCLUDED_TOOLS`）。
+//!   `hand_back` 与应用内工具（见 `tools/mod.rs` 的 `LOCAL_SUB_EXCLUDED_TOOLS`）。
 //!
 //! # 审批语义（本工具是**派发闸门**，为什么不能只靠 dispatcher 的通用判定）
 //!
@@ -48,12 +48,12 @@ use crate::agent::risk::Disposition;
 use crate::agent::task::{AgentMode, AgentStatus};
 use crate::agent::templates::TemplateManager;
 use crate::agent::tools::subagent::{
-    apply_parent_answer, ask_handback, classify_subagent_result, continue_hint, continue_id_schema,
-    conversation_has_running_task, failure_detail, lookup_model_choice, lookup_reasoning_effort,
+    classify_subagent_result, continue_hint, continue_id_schema, conversation_has_running_task,
+    failure_detail, lookup_model_choice, lookup_reasoning_effort, mark_handed_back,
     model_param_schema, optional_continue_id, reasoning_effort_param_schema,
     render_model_selection_section, render_reasoning_effort_section, resolve_effort_outcome,
     resolved_sub_model_label, truncate_chars, unknown_model_note, validate_continue_target,
-    AppliedAnswer, ContinueClaim, ContinueTarget, ModelChoiceLookup, SubTaskStartEvent,
+    was_handed_back, ContinueClaim, ContinueTarget, ModelChoiceLookup, SubTaskStartEvent,
     SubagentModelCandidate, SubagentOutcome,
 };
 use crate::agent::tools::{AgentTool, ToolContext, ToolOutput};
@@ -554,26 +554,16 @@ impl AgentTool for LocalSubagentTool {
                 "找不到父任务所属的连接（SSH 会话与对话记录都不可用），无法创建本机子agent会话。",
             ));
         }
-        let mut applied_answer: Option<AppliedAnswer> = None;
+        // 续派只有这一条路（与 `subagent` 同一套）：主 agent 的指令作为新的 user 消息接在
+        // 子 agent 对话后面，上一轮以 `hand_back` 交回的也没有差别。
         let (sub_conversation_id, history) = match &cont {
             Some(target) => {
-                // 子 agent 正停在 ask_parent 上：prompt 是对它的回答，先落成那次调用的
-                // 工具结果，再载入历史（调用/结果天然成对）。
-                match apply_parent_answer(&state, &target.conversation_id, &prompt) {
-                    Ok(applied) => applied_answer = applied,
-                    Err(message) => {
-                        return Ok(ToolOutput::fail("local_subagent: 无法续派", message))
-                    }
-                }
                 match state
                     .conversation_db
                     .load_llm_history_for_resume(&target.conversation_id)
                 {
                     Ok(h) => (target.conversation_id.clone(), h),
                     Err(e) => {
-                        if let Some(applied) = &applied_answer {
-                            applied.rollback(&state);
-                        }
                         return Ok(ToolOutput::fail(
                             "local_subagent: 读取本机子agent历史失败",
                             format!("读取本机子agent历史失败: {}", e),
@@ -643,7 +633,6 @@ impl AgentTool for LocalSubagentTool {
                     },
                     side: Some(LOCAL_SESSION_SENTINEL.to_string()),
                     resumed: cont.is_some(),
-                    answers_ask: applied_answer.as_ref().map(|a| a.ask_tool_call_id.clone()),
                 },
             );
         }
@@ -714,20 +703,13 @@ impl AgentTool for LocalSubagentTool {
             model_override,
             reasoning_effort: requested_effort.clone(),
             prompt_extra: vec![sub_instruction, local_instruction],
-            prompt_origin: if applied_answer.is_some() {
-                PromptOrigin::ParentAnswer
-            } else {
-                PromptOrigin::User
-            },
+            prompt_origin: PromptOrigin::User,
             user_input: None,
         };
         let manager = AgentManager::new(state.clone());
         let handle = match manager.spawn(&ctx.app_handle, spec).await {
             Ok(h) => h,
             Err(e) => {
-                if let Some(applied) = &applied_answer {
-                    applied.rollback(&state);
-                }
                 return Ok(ToolOutput::fail(
                     "local_subagent: 本机子agent启动失败",
                     format!("本机子agent启动失败: {}", e),
@@ -785,28 +767,6 @@ impl AgentTool for LocalSubagentTool {
             base
         };
 
-        // 子 agent 停在 ask_parent 上：不是报告也不是失败，把问题交回主 agent
-        // （与 `subagent` 同一套，事实来源是会话库）。
-        if result.is_none() && !status.is_cancelled() {
-            if let Ok(Some(ask)) = state
-                .conversation_db
-                .pending_parent_ask(&sub_conversation_id)
-            {
-                log::info!(
-                    "Local subtask {} paused with a question for the parent",
-                    sub_task_id
-                );
-                let (output, meta) = ask_handback("local_subagent", &sub_conversation_id, &ask);
-                let mut meta = result_meta(meta);
-                meta["subTaskId"] = json!(sub_task_id);
-                return Ok(ToolOutput::ok(
-                    format!("本机子agent提问：{}{}", description, model_note),
-                    output,
-                )
-                .with_metadata(meta));
-            }
-        }
-
         match classify_subagent_result(result, &status) {
             SubagentOutcome::Report(text) => {
                 let output = format!(
@@ -814,20 +774,39 @@ impl AgentTool for LocalSubagentTool {
                     truncate_chars(&text, MAX_TASK_OUTPUT_CHARS),
                     continue_hint(&sub_conversation_id)
                 );
-                log::info!(
-                    "Local subtask {} completed: {} chars returned to parent",
-                    sub_task_id,
-                    text.chars().count()
-                );
-                Ok(ToolOutput::ok(
-                    format!("本机子agent完成：{}{}", description, model_note),
-                    output,
-                )
-                .with_metadata(result_meta(json!({
+                // 子 agent 以 `hand_back` 交回：与 `subagent` 同一套——同一条完成链路，
+                // 只在标题与 metadata 上标明「没做完」。
+                let handed_back = was_handed_back(&state, &sub_task_id);
+                if handed_back {
+                    log::info!(
+                        "Local subtask {} handed the task back to the parent",
+                        sub_task_id
+                    );
+                } else {
+                    log::info!(
+                        "Local subtask {} completed: {} chars returned to parent",
+                        sub_task_id,
+                        text.chars().count()
+                    );
+                }
+                let mut meta = result_meta(json!({
                     "subTaskId": sub_task_id,
                     "subConversationId": sub_conversation_id,
                     "status": "completed",
-                }))))
+                }));
+                if handed_back {
+                    mark_handed_back(&mut meta);
+                }
+                let outcome = if handed_back {
+                    "已交回（未完成）"
+                } else {
+                    "完成"
+                };
+                Ok(ToolOutput::ok(
+                    format!("本机子agent{outcome}：{description}{model_note}"),
+                    output,
+                )
+                .with_metadata(meta))
             }
             SubagentOutcome::Empty => {
                 log::warn!("Local subtask {} returned an empty report", sub_task_id);
@@ -1039,7 +1018,6 @@ mod tests {
             mode: "plan".into(),
             side: Some("local".into()),
             resumed: false,
-            answers_ask: None,
         };
         let json = serde_json::to_value(ev).unwrap();
         assert_eq!(json["sessionId"], "local");

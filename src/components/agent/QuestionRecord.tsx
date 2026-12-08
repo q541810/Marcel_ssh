@@ -1,11 +1,7 @@
 import { memo } from 'react';
-import { collectPlatformHints, isMobilePlatform } from '@/platform';
 import { Check, CircleHelp, MinusCircle } from 'lucide-react';
 
 import { summarizeAnswers } from '@/lib/questionAnswerSummary';
-import { completeQuestionSource, readSourceSubagentId } from '@/stores/subagentNav';
-import { useConversationStore } from '@/stores/conversationStore';
-import { QuestionSourceLine } from './QuestionSourceLine';
 import type { ToolViewProps } from './toolViews';
 
 /**
@@ -16,14 +12,9 @@ import type { ToolViewProps } from './toolViews';
  */
 function QuestionRecord({ message, grouped }: ToolViewProps) {
   const tr = message.toolResult;
-  const sourceId = readSourceSubagentId(tr?.arguments);
-  const sourceTitle = useConversationStore((s) => (sourceId ? s.conversations[sourceId]?.title : undefined));
-  const sourceMessages = useConversationStore((s) => (sourceId ? s.messages[sourceId] : undefined));
-  const source = sourceId ? completeQuestionSource(sourceId, sourceTitle, sourceMessages) : null;
   const waiting = !!message.isExecuting;
   // 参数还在撰写（提问尚未发出）也不占位：那段时间由「正在撰写」状态条代表
   if (waiting && message.isComposing) return null;
-  const mobile = isMobilePlatform(collectPlatformHints());
 
   let icon = <Check className="h-3.5 w-3.5 text-fg-tertiary" aria-hidden="true" />;
   let label: string;
@@ -47,7 +38,6 @@ function QuestionRecord({ message, grouped }: ToolViewProps) {
           <span className="flex-shrink-0">{icon}</span>
           <span className="min-w-0 max-w-full truncate" title={label}>{label}</span>
         </div>
-        {source && <QuestionSourceLine source={source} mobile={mobile} className="pl-[22px]" />}
       </div>
     </div>
   );

@@ -14,7 +14,7 @@ use crate::agent::plan_handler::emit_final_plan_normalized;
 use crate::agent::task::AgentMode;
 use crate::agent::thinking_filter::strip_thinking_tags;
 use crate::agent::tool_dispatcher::ToolDispatcher;
-use crate::agent::tools::ask_parent::{mark_paused, parse_ask_arguments, ASK_PARENT_TOOL};
+use crate::agent::tools::hand_back::take_hand_back;
 use crate::agent::tools::suggest_next;
 use crate::agent::tools::ToolRegistry;
 use crate::config::settings::AgentModeSettings;
@@ -426,10 +426,7 @@ pub(crate) async fn run_agent_loop(
     // 回合锚点已落库：把库内 id 广播出去，前端把刚发的那条 user/notice 消息
     // （live 临时 id）对上库内身份。此刻前端早已 append 该消息并挂好监听
     // （startTask 的顺序保证），事件不会落空。
-    if let Some(anchor_id) = turn_anchor_id
-        .as_ref()
-        .filter(|_| prompt_origin != PromptOrigin::ParentAnswer)
-    {
+    if let Some(anchor_id) = turn_anchor_id.as_ref() {
         emit_message_saved(
             &app,
             &event_name,
@@ -537,8 +534,22 @@ pub(crate) async fn run_agent_loop(
         }
 
         // 3. Check if assistant returned tool calls
+        //
+        //    子 agent 交回：`hand_back` 不执行，它的 `report` 就是这一轮的最终回复。
+        //    在落库之前把它从本轮调用里摘掉（它在子 agent 的对话历史里从不出现），
+        //    后面的落库与收尾走的都是「模型直接给出结论」那条链路（机制见
+        //    `tools/hand_back.rs`）。
+        let hand_back = if is_subtask {
+            assistant_msg.tool_calls.as_mut().and_then(take_hand_back)
+        } else {
+            None
+        };
         let tool_calls = assistant_msg.tool_calls.clone().unwrap_or_default();
         if tool_calls.is_empty() {
+            // 这一轮没有别的调用：交回的内容就是最终回复。
+            if let Some(hand_back) = &hand_back {
+                assistant_msg.content = hand_back.report.clone();
+            }
             // 无工具调用的回复处置（原 if 块原样搬出）：哑火补问 / 作业结算
             // 注入 / 计划收尾提醒 / 自然结束。
             match finish_text_reply(
@@ -553,6 +564,7 @@ pub(crate) async fn run_agent_loop(
                 is_notice_turn,
                 truncated,
                 assistant_msg,
+                hand_back.as_ref(),
             )
             .await
             {
@@ -593,26 +605,8 @@ pub(crate) async fn run_agent_loop(
         //    causal order, security policies (read-before-edit), and approval flows.
         //    （分批 + 逐批执行 + 结果回填，原样搬出）
         //
-        //    子 agent 的 `ask_parent` 不走这里：它不是一次「执行」，而是「暂停并交回」
-        //    （机制见 `tools/ask_parent.rs`）——同批里第一个有效的提问被摘出来、不执行也
-        //    不落工具结果；同批其它调用照常执行并落结果（保证协议里每个调用都有结果，
-        //    唯独提问那个留到主 agent 回答时补上）。
-        let ask_call = if is_subtask {
-            tool_calls.iter().enumerate().find_map(|(index, call)| {
-                (call.name == ASK_PARENT_TOOL)
-                    .then(|| parse_ask_arguments(&call.arguments))
-                    .flatten()
-                    .map(|(question, context)| (index, question, context))
-            })
-        } else {
-            None
-        };
-        let run_calls: Vec<crate::llm::provider::ToolCall> = tool_calls
-            .iter()
-            .enumerate()
-            .filter(|(index, _)| Some(*index) != ask_call.as_ref().map(|ask| ask.0))
-            .map(|(_, call)| call.clone())
-            .collect();
+        //    能走到这里的调用都会执行并落结果：交回用的那次 `hand_back` 在上面已经被
+        //    摘掉，不在这里面。
         let task_was_cancelled = execute_tool_batches(
             &state,
             &app,
@@ -628,7 +622,7 @@ pub(crate) async fn run_agent_loop(
             &persister,
             local_side,
             &agent_settings_snapshot,
-            &run_calls,
+            &tool_calls,
         )
         .await;
 
@@ -642,27 +636,35 @@ pub(crate) async fn run_agent_loop(
             return None;
         }
 
-        // 子 agent 停在 ask_parent 上：干净收场（不是失败）。标记交给 `finalize_task`
-        // 把回合写成 `awaiting_parent`；外层 subagent / local_subagent 工具据会话库里
-        // 的待回答提问把问题交回主 agent。
-        if let Some((index, question, context)) = ask_call {
+        // 子 agent 交回，且同一轮里还调用了别的工具：其它调用执行完之后，这一轮以
+        // 交回的内容收尾。交回的内容是另起的一条纯文本 assistant——落库与收尾守卫
+        // 都走 `finish_text_reply`，与「模型直接给出结论」完全相同。
+        if let Some(hand_back) = &hand_back {
             log::info!(
-                "Agent {} 子agent 暂停并向主 agent 提问（调用 {}）",
+                "Agent {} 子agent 交回主 agent（调用 {}）",
                 task_id,
-                tool_calls[index].id
+                hand_back.tool_call_id
             );
-            mark_paused(&task_id);
-            emit_final_plan_normalized(&app, &state, &task_id);
-            emit_event(
+            match finish_text_reply(
+                &state,
                 &app,
                 &event_name,
-                StreamEvent::AwaitingParent {
-                    tool_call_id: tool_calls[index].id.clone(),
-                    question,
-                    context,
-                },
-            );
-            return None;
+                &task_id,
+                &mut messages,
+                &persister,
+                &mut empty_reply_retries,
+                is_subtask,
+                is_notice_turn,
+                false,
+                LlmMessage::assistant(hand_back.report.clone()),
+                Some(hand_back),
+            )
+            .await
+            {
+                TextReplyOutcome::Continue => continue 'round,
+                TextReplyOutcome::Stop => return None,
+                TextReplyOutcome::Done(text) => return Some(text),
+            }
         }
 
         // 建议卡片已经展示：本轮就此结束，不再请求模型。收尾守卫与自然结束同一套
@@ -678,6 +680,7 @@ pub(crate) async fn run_agent_loop(
                 is_subtask,
                 is_notice_turn,
                 conclusion,
+                None,
             )
             .await
             {

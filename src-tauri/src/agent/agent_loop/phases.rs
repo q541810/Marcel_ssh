@@ -26,6 +26,7 @@ use crate::agent::plan_handler::{
     build_plan_context, emit_final_plan_normalized, is_plan_context_message, plan_finish_reminder,
 };
 use crate::agent::thinking_filter::{filter_thinking_tags, ThinkingFilterState};
+use crate::agent::tools::hand_back::HandBack;
 use crate::config::settings::AgentModeSettings;
 use crate::emit_event;
 use crate::error::AppError;
@@ -180,22 +181,7 @@ pub(super) fn prepare_turn(
     // 回合锚点：落库 user 消息并把这一行标成 running（崩溃时它就是「没收尾」
     // 的持久证据）。行 id 记到任务上——收尾在 `manager::finalize_task` 里，
     // 那里只能从任务记录拿锚点。写失败/无 user 行 → None，本回合不记录状态。
-    //
-    // 带着主 agent 的回答续派（`ParentAnswer`）是**同一回合的继续**：回答已经是历史里
-    // 的一条工具结果，没有新的 user 消息可锚定，也绝不能把历史里最后一条旧 user
-    // 消息当「本轮 prompt」再存一遍——改为把停在 `awaiting_parent` 的原锚点重开成
-    // `running`，收尾时仍写在那一行上。
-    let turn_anchor_id = if prompt_origin == PromptOrigin::ParentAnswer {
-        match persister.conv_db.reopen_awaiting_turn(conversation_id) {
-            Ok(anchor) => anchor,
-            Err(e) => {
-                log::warn!("重开暂停的回合失败（{}）: {}", conversation_id, e);
-                None
-            }
-        }
-    } else {
-        persister.begin_turn(messages)
-    };
+    let turn_anchor_id = persister.begin_turn(messages);
     for m in &mut *messages {
         if m.db_id.is_some() {
             m.db_id_known = true;
@@ -601,6 +587,9 @@ pub(super) enum TextReplyOutcome {
 /// 无工具调用的回复处置与自然结束守卫（原 `run_agent_loop` 的
 /// `if tool_calls.is_empty()` 分支，原样搬出）：截断丢弃 / 哑火补问 /
 /// 有正文落库 → 作业结算告知注入 → 计划收尾提醒 → 取消兜底 / 完成收尾。
+///
+/// `hand_back` = 这一轮是子 agent 交回（正文就是交回的内容）：落库与各项守卫
+/// 不变，只有最终收尾不同，见 [`finish_turn`]。
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn finish_text_reply(
     state: &AppState,
@@ -614,6 +603,7 @@ pub(super) async fn finish_text_reply(
     is_notice_turn: bool,
     truncated: bool,
     assistant_msg: LlmMessage,
+    hand_back: Option<&HandBack>,
 ) -> TextReplyOutcome {
     let (reply, cleaned_content) = classify_text_reply(&assistant_msg.content, truncated);
     let mut cleaned_msg = LlmMessage {
@@ -743,13 +733,18 @@ pub(super) async fn finish_text_reply(
         is_subtask,
         is_notice_turn,
         cleaned_content,
+        hand_back,
     )
     .await
 }
 
-/// 回合收尾守卫（自然结束与「只放了建议卡片」两条结束路径共用）：
+/// 回合收尾守卫（自然结束、子 agent 交回与「只放了建议卡片」三条结束路径共用）：
 /// 作业结算告知注入 → 计划收尾提醒 → 取消兜底 → 发 Done 与完成通知。
 /// 调用前这一轮的消息必须已经落库并进了消息链。
+///
+/// `hand_back` = 这一轮是子 agent 交回：守卫全部照常，只有最后的收尾不同——
+/// 任务记下「这次是交回」，前端收到的是 `AwaitingParent` 而不是 `Done`（见
+/// `tools/hand_back.rs`）。
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn finish_turn(
     state: &AppState,
@@ -761,6 +756,7 @@ pub(super) async fn finish_turn(
     is_subtask: bool,
     is_notice_turn: bool,
     final_text: String,
+    hand_back: Option<&HandBack>,
 ) -> TextReplyOutcome {
     // (a) 已结算待通知的作业：注入为一条通知，然后 continue 'round——
     //     回 for round 下一轮，让模型看到 notice 并 job_output 收集
@@ -825,7 +821,25 @@ pub(super) async fn finish_turn(
         return TextReplyOutcome::Stop;
     }
     emit_final_plan_normalized(app, state, task_id);
-    emit_event(app, event_name, StreamEvent::Done);
+    match hand_back {
+        // 子 agent 交回：这一轮以交回收尾，发 `AwaitingParent` 而不是 `Done`——
+        // 前端据此把这一轮记成「已交回、等主 agent」（不折叠、不点完成绿点），
+        // 并撤掉流式阶段画出的那张 `hand_back` 调用卡。
+        Some(hand_back) => {
+            if let Some(task) = state.agent_tasks.write().get_mut(task_id) {
+                task.handed_back = true;
+            }
+            emit_event(
+                app,
+                event_name,
+                StreamEvent::AwaitingParent {
+                    tool_call_id: hand_back.tool_call_id.clone(),
+                    report: final_text.clone(),
+                },
+            );
+        }
+        None => emit_event(app, event_name, StreamEvent::Done),
+    }
     if !is_subtask {
         let ns = state.settings.read().await.notification_settings.flags();
         send_notification(

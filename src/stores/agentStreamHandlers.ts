@@ -41,8 +41,8 @@ export interface StreamHandler {
     parentTaskId: string;
   }): void;
   /**
-   * 子对话被续派接上后，把它此前停在 `awaiting_parent` 的旧任务收掉（记完成）。
-   * 续派是一个新任务（新 subTaskId），旧任务不收就会在任务中心里永远挂着「提问中」。
+   * 子对话被续派接上后，把它此前以交回收尾的旧任务收掉（记完成）。
+   * 续派是一个新任务（新 subTaskId），旧任务不收就会在任务中心里永远挂着「已交回」。
    */
   retireAwaitingParent(conversationId: string, exceptTaskId: string): void;
   /** 注册一个子对话条目（流开始时显示骨架）。参数顺序对齐 `conversationStore.registerSubConversation`。 */
@@ -53,8 +53,6 @@ export interface StreamHandler {
     subTaskId: string;
     prompt: string;
     parentConversationId: string;
-    /** 续派是在回答子 agent 的 ask_parent（不追加「追问」user 消息）。 */
-    answersAsk?: boolean;
   }): string | null;
   /**
    * 记一轮的用量读数（`contextUsage` 事件）：按**事件所属会话**分桶，
@@ -857,13 +855,15 @@ export function handleCancelled(
 }
 
 /**
- * 子 agent 停在 `ask_parent` 上（`awaitingParent` 事件）：这一轮**干净地停下来等主 agent 回答**。
+ * 子 agent 用 `hand_back` 把情况交回主 agent（`awaitingParent` 事件）：这一轮**以交回收尾**，
+ * 任务没做完，等主 agent 用 `continue_id` 续派。
  *
- * 与 `handleDone` 的差别（后端把它和 `Done` 分开发正是为此）：
- * 1. 执行中的 `ask_parent` 卡片**保留**——它是「在等回答」唯一可见的痕迹（`handleDone` 会把
- *    没有结果的卡片当「没跑完的调用」删掉）；撰写态收掉，让问句气泡立刻登场；
- * 2. 任务记 `awaiting_parent`（任务中心标「提问中」；不是 busy，不占席位），回合收尾状态写
- *    `awaiting_parent`（不折叠）；
+ * 落库和收尾在后端走的就是「执行完成」那条链路，所以这里要做的只是把界面摆成
+ * 重载后会看到的样子，再标明「没做完」：
+ * 1. 流式阶段画出的那张 `hand_back` 调用卡换成交回的内容——它就是这一轮的最终回复
+ *    （后端不会为它发正文 delta，内容由事件带来；这次调用本身不落库）；
+ * 2. 任务记 `awaiting_parent`（任务中心标「已交回」；不是 busy，不占席位），回合收尾状态
+ *    写 `awaiting_parent`（不折叠）；
  * 3. 不点未读完成绿点——这一轮没有完成。
  * 骨架 / 空 assistant / retrying 指示的清理与取消路径一致（纯展示残留）。
  */
@@ -872,6 +872,7 @@ export function handleAwaitingParent(
   taskId: string,
   conversationId: string,
   loadingAssistantId: string,
+  ev: { toolCallId: string; report: string },
 ) {
   flushPendingDeltas(handler, taskId, conversationId, loadingAssistantId);
   settleComposing(handler, conversationId);
@@ -879,8 +880,16 @@ export function handleAwaitingParent(
   handler.updateTaskStatus(taskId, 'awaiting_parent');
   useConversationStore.getState().markTailTurnState(conversationId, 'awaiting_parent');
 
+  let replaced = false;
   handler.updateMessages(conversationId, (convMsgs) =>
     convMsgs
+      .flatMap((m): AgentMessage[] => {
+        if (m.role === 'tool' && m.toolResult?.toolCallId === ev.toolCallId) {
+          replaced = true;
+          return [{ ...m, role: 'assistant', content: ev.report, isExecuting: false, isComposing: false, toolResult: undefined }];
+        }
+        return [m];
+      })
       .filter((m) => {
         if (m.role === 'assistant' && m.isLoading) return false;
         if (m.role === 'assistant' && m.content === '' && !m.toolCall && !m.toolCalls?.length
@@ -890,6 +899,18 @@ export function handleAwaitingParent(
       })
       .map((m) => (m.role === 'assistant' && m.isThinking ? { ...m, isThinking: false } : m)),
   );
+  // 流式阶段没来得及画出那张调用卡（事件丢了或晚到）：交回的内容仍然要作为最终回复出现。
+  if (!replaced) {
+    handler.updateMessages(conversationId, (convMsgs) => [
+      ...convMsgs,
+      {
+        id: `hand-back-${ev.toolCallId}`,
+        role: 'assistant',
+        content: ev.report,
+        timestamp: new Date().toISOString(),
+      },
+    ]);
+  }
 }
 
 export function handleError(

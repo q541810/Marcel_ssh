@@ -72,7 +72,6 @@ export function createDefaultStreamHandler(): StreamHandler {
         args.subTaskId,
         args.prompt,
         args.parentConversationId,
-        args.answersAsk,
       );
     },
     recordContextUsage(conversationId, ev) {

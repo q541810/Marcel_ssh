@@ -782,10 +782,10 @@ mod tests {
         assert_eq!(db.load_messages(&out.conversation.id).unwrap().len(), 6);
     }
 
-    /// 分叉深拷贝一个正停在 `ask_parent` 上的子对话：副本里这一问仍然待回答
-    /// （回合锚点状态、提问调用都按原样带过去），分叉里的主 agent 可以接着答。
+    /// 分叉深拷贝一个以 `hand_back` 交回收尾的子对话：副本里这一轮仍然是「已交回」
+    /// （回合锚点状态、交回的内容都按原样带过去），分叉里的主 agent 可以接着续派。
     #[test]
-    fn a_paused_sub_conversation_stays_answerable_after_fork() {
+    fn a_handed_back_sub_conversation_stays_resumable_after_fork() {
         let db = create_test_db();
         let conv = db.create_conversation("conn_1", "主").unwrap();
         let sub = db
@@ -804,9 +804,9 @@ mod tests {
         db.save_message(
             &sub.id,
             "assistant",
-            "",
+            "缺依赖装不上，需要你决定用哪个源。",
             "2026-01-01T00:00:01Z",
-            Some(r#"[{"id":"ask-1","name":"ask_parent","arguments":{"question":"改端口吗？"}}]"#),
+            None,
             None,
         )
         .unwrap();
@@ -828,7 +828,7 @@ mod tests {
             "派发了",
             "2026-01-01T00:01:00Z",
             Some(&format!(
-                r#"[{{"metadata":{{"kind":"subagentAsk","subConversationId":"{}"}}}}]"#,
+                r#"[{{"metadata":{{"kind":"subagentHandBack","subConversationId":"{}"}}}}]"#,
                 sub.id
             )),
             None,
@@ -843,11 +843,21 @@ mod tests {
             .find(|c| c.parent_conversation_id.as_deref() == Some(out.conversation.id.as_str()))
             .expect("子对话已复制")
             .id;
-        let ask = db
-            .pending_parent_ask(&new_sub_id)
-            .unwrap()
-            .expect("副本里的提问仍待回答");
-        assert_eq!(ask.tool_call_id, "ask-1");
-        assert_eq!(ask.question, "改端口吗？");
+        // 分叉会给副本里的消息分配新的行 id：按角色与内容找，不按原 id。
+        let rows = db.load_messages(&new_sub_id).unwrap();
+        let anchor_row = rows
+            .iter()
+            .find(|m| m.role == "user" && m.content == "查配置")
+            .expect("副本里有回合锚点");
+        assert_eq!(
+            anchor_row.turn_state.as_deref(),
+            Some("awaiting_parent"),
+            "副本里的回合锚点仍是已交回"
+        );
+        assert!(
+            rows.iter()
+                .any(|m| m.role == "assistant" && m.content.contains("缺依赖装不上")),
+            "交回的内容按原样带过去"
+        );
     }
 }

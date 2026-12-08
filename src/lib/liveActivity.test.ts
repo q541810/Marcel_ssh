@@ -92,7 +92,7 @@ describe('liveActivityOf', () => {
     expect(liveActivityOf(tasks, {})?.text).toBe('2 个任务等你确认');
   });
 
-  it('子 agent 停在 ask_parent 上不亮岛', () => {
+  it('子 agent 交回主 agent 后（等续派）不亮岛', () => {
     expect(liveActivityOf(table(task('a', 'awaiting_parent')), {})).toBeNull();
   });
 

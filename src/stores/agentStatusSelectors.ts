@@ -148,11 +148,11 @@ export function getSessionAgentStatus(
 }
 
 /**
- * 任务中心**列表**里要列出的任务：在忙的，外加停在 ask_parent 上等主 agent 回答的子任务
- * （用户要能看到「有个子 agent 在等主 agent 回话」，而不是它一暂停就从列表里消失）。
+ * 任务中心**列表**里要列出的任务：在忙的，外加交回后等主 agent 续派的子任务
+ * （用户要能看到「有个子 agent 在等主 agent 续派」，而不是它一交回就从列表里消失）。
  *
  * 只给列表用。入口胶囊 / 计数 / 退出确认 / 更新药丸一律读 `getActiveRunningTasks`：
- * 停在提问上的子 agent 处于两个 agent 之间，用户没有什么可做的，不该因它亮灯、涨数字。
+ * 交回后等续派的子 agent 处于两个 agent 之间，用户没有什么可做的，不该因它亮灯、涨数字。
  */
 export function getListedTasks(tasks: Record<string, AgentTask>): AgentTask[] {
   return Object.values(tasks).filter((t) => !!t.sessionId && isTaskAlive(t.status));

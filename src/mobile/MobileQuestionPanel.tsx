@@ -1,7 +1,6 @@
 import { useEffect } from 'react';
-import type { QuestionItem, QuestionAnswer, SubagentQuestionSource } from '@/lib/types';
+import type { QuestionItem, QuestionAnswer } from '@/lib/types';
 import { useQuestionForm } from '@/components/agent/useQuestionForm';
-import { QuestionSourceLine } from '@/components/agent/QuestionSourceLine';
 import { registerBackHandler } from '@/lib/backHandler';
 import { MobileQuestionBody, MobileQuestionFooter } from './MobileQuestionParts';
 
@@ -14,8 +13,6 @@ interface MobileQuestionPanelProps {
   onNavigateToContext?: (e?: React.MouseEvent) => void;
   queueLength?: number;
   onMinimize?: (e?: React.MouseEvent) => void;
-  /** 主 agent 转述子 agent 的提问时带上来源。 */
-  source?: SubagentQuestionSource;
 }
 
 /**
@@ -33,7 +30,6 @@ export default function MobileQuestionPanel({
   onNavigateToContext,
   queueLength = 1,
   onMinimize,
-  source,
 }: MobileQuestionPanelProps) {
   // 注册 Android 侧滑返回：按下返回键时最小化为浮动胶囊，防止误退会话或关闭应用
   useEffect(() => {
@@ -100,7 +96,6 @@ export default function MobileQuestionPanel({
         </button>
       </div>
 
-      {source && <QuestionSourceLine mobile source={source} className="px-4 pb-1" />}
 
       {/* 上下文横条：提问来自哪台机器 / 哪条对话，并给一个去那里的入口 */}
       {(sessionName || conversationTitle) && (

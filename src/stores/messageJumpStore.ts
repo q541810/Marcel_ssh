@@ -9,7 +9,7 @@
  * 重载后 id 会变，调用 id 才是稳定的。
  *
  * 目标有两种（`kind`），同一条通路、同一个执行器，不要另写滚动：
- * - `tool`：某次工具调用本身的那一行（子对话里的 ask_parent 气泡）；
+ * - `tool`：某次工具调用本身的那一行；
  * - `thread`：某个子对话在主对话里的时间线卡（子对话的「回到主对话」）。
  */
 import { create } from 'zustand';
@@ -34,7 +34,7 @@ export const useMessageJumpStore = create<MessageJumpState>((set) => ({
   settle: (s) => set((state) => (state.request?.seq === s ? { request: null } : state)),
 }));
 
-/** 发起一次「跳到某次工具调用那一行」（如子对话里的 ask_parent 气泡）。 */
+/** 发起一次「跳到某次工具调用那一行」。 */
 export function requestToolCallJump(conversationId: string, toolCallId: string): void {
   if (!conversationId || !toolCallId) return;
   useMessageJumpStore.getState().submit({ conversationId, toolCallId, kind: 'tool' });

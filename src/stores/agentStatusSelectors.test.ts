@@ -151,7 +151,7 @@ describe('agentStatusSelectors', () => {
       expect(active.map((t) => t.id)).toEqual(['t1', 't2']);
     });
 
-    it('停在 ask_parent 上的子任务：列表里仍列出（标「提问中」），但不算「在跑」——不点亮入口、不让对话 / 会话变忙', () => {
+    it('交回主 agent 后等续派的子任务：列表里仍列出（标「已交回」），但不算「在跑」——不点亮入口、不让对话 / 会话变忙', () => {
       const tasks: Record<string, AgentTask> = {
         t1: mockTask({ id: 't1', status: 'awaiting_parent', parentTaskId: 'p', conversationId: 'sub' }),
       };

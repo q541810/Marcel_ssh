@@ -5,7 +5,6 @@ import HtmlVisualization from "./HtmlVisualization";
 import MobileHtmlVisualization from "./MobileHtmlVisualization";
 import MemoryToolView from "./MemoryToolView";
 import QuestionRecord from "./QuestionRecord";
-import AskParentExchange from "./AskParentExchange";
 import SuggestionCard from "./SuggestionCard";
 
 export interface ToolViewProps {
@@ -56,10 +55,6 @@ const TOOL_VIEWS: Record<string, ToolViewEntry> = {
   // 任务做完后的小建议卡片：不阻塞，点选项 = 一条回信消息。
   suggest_next: {
     desktop: SuggestionCard,
-  },
-  // 子对话里的 ask_parent：一问一答两个气泡（不是工具卡）。
-  ask_parent: {
-    desktop: AskParentExchange,
   },
 };
 

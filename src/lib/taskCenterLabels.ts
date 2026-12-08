@@ -113,8 +113,8 @@ export function canJumpToSession(
  * 桌面抽屉与移动端面板共用（此前各自写死「待审批」）。
  *
  * - `waiting_approval`：等**你**点批准 —— 琥珀色（颜色只留给「要你动手」的状态）；
- * - `awaiting_parent`：子 agent 在等**主 agent** 回答它的提问 —— 中性灰。它处在两个 agent
- *   之间，用户通常什么都不用做，所以不配颜色，也不会让入口胶囊亮灯。
+ * - `awaiting_parent`：子 agent 把情况交回了主 agent、在等它续派 —— 中性灰。它处在两个
+ *   agent 之间，用户通常什么都不用做，所以不配颜色，也不会让入口胶囊亮灯。
  */
 export function taskStatusBadge(
   task: Pick<AgentTask, 'status'>,
@@ -123,7 +123,7 @@ export function taskStatusBadge(
     case 'waiting_approval':
       return { text: '待审批', tone: 'amber' };
     case 'awaiting_parent':
-      return { text: '提问中', tone: 'neutral' };
+      return { text: '已交回', tone: 'neutral' };
     case 'planning':
     case 'executing':
     case 'completed':

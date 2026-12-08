@@ -35,7 +35,7 @@ import type { AgentStatus, AgentTask } from '@/lib/types';
 export type AgentVisualStatus =
   | 'running'
   | 'waiting_approval'
-  /** 子 agent 在向主 agent 提问、等回答（只用于单个任务的卡片，不参与对话 / 会话级聚合）。 */
+  /** 子 agent 把情况交回了主 agent、等它续派（只用于单个任务的卡片，不参与对话 / 会话级聚合）。 */
   | 'asking_parent'
   | 'unread_completed'
   | 'idle';
@@ -71,7 +71,7 @@ export function isTaskBusy(status: AgentStatus): boolean {
     case 'executing':
     case 'waiting_approval':
       return true;
-    // 子 agent 停在 ask_parent 上：它不在消耗算力，也不占席位（对话可以被看、被切走），
+    // 子 agent 交回后等主 agent 续派：它不在消耗算力，也不占席位（对话可以被看、被切走），
     // 所以**不是 busy** —— 队列、退出确认、输入框锁定都不该因为它而卡住。
     case 'awaiting_parent':
     case 'completed':
@@ -82,10 +82,10 @@ export function isTaskBusy(status: AgentStatus): boolean {
 }
 
 /**
- * 任务还「活着」：busy，或者停在 ask_parent 上等主 agent 回答。
+ * 任务还「活着」：busy，或者子 agent 交回后等主 agent 续派。
  *
- * 只给**任务中心的列表**用 —— 用户要能看到「有个子 agent 在等主 agent 回话」，
- * 而不是它一暂停就从列表里消失。别拿它做忙闲判定（忙闲看 `isTaskBusy`）。
+ * 只给**任务中心的列表**用 —— 用户要能看到「有个子 agent 在等主 agent 续派」，
+ * 而不是它一交回就从列表里消失。别拿它做忙闲判定（忙闲看 `isTaskBusy`）。
  */
 export function isTaskAlive(status: AgentStatus): boolean {
   return isTaskBusy(status) || status === 'awaiting_parent';

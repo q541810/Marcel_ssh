@@ -1393,6 +1393,7 @@ describe('agentStreamHandlers', () => {
    * 会把它们分别记在私有 map 里，测不到真实装配。
    */
   describe('handleAwaitingParent', () => {
+    /** 流式阶段的真实形态：别的调用已出结果，hand_back 那张卡还挂着，后面是骨架。 */
     function seed() {
       useConversationStore.setState({
         messages: {
@@ -1400,8 +1401,12 @@ describe('agentStreamHandlers', () => {
             { id: 'u1', role: 'user', content: '查日志', timestamp: '' },
             { id: 'a1', role: 'assistant', content: '我先看看。', timestamp: '' },
             {
-              id: 'ask', role: 'tool', content: '', timestamp: '', isExecuting: true, isComposing: true,
-              toolResult: { toolName: 'ask_parent', summary: '', result: '', success: true, blocked: false, toolCallId: 'ask-1', arguments: { question: 'Q' } },
+              id: 'job', role: 'tool', content: '', timestamp: '',
+              toolResult: { toolName: 'job_list', summary: '', result: '没有作业', success: true, blocked: false, toolCallId: 'job-1' },
+            },
+            {
+              id: 'hb', role: 'tool', content: '', timestamp: '', isExecuting: true, isComposing: true,
+              toolResult: { toolName: 'hand_back', summary: '', result: '', success: true, blocked: false, toolCallId: 'hb-1', arguments: { report: '缺依赖' } },
             },
             { id: 'skel', role: 'assistant', content: '', timestamp: '', isLoading: true },
           ],
@@ -1414,21 +1419,38 @@ describe('agentStreamHandlers', () => {
         },
       });
     }
+    const REPORT = '缺依赖装不上，需要你决定用哪个源。';
     const msgs = () => useConversationStore.getState().messages[convId];
 
-    it('保留在等回答的 ask_parent 卡片（不当成没跑完的调用删掉），撰写态收掉让气泡登场', () => {
+    it('交回的那张调用卡换成交回的内容（= 这一轮的最终回复），骨架收掉', () => {
       seed();
-      handleAwaitingParent(createDefaultStreamHandler(), taskId, convId, 'skel');
-      const ask = msgs().find((m) => m.id === 'ask')!;
-      expect(ask).toBeDefined();
-      expect(ask.isExecuting).toBe(true);
-      expect(ask.isComposing).toBe(false);
+      handleAwaitingParent(createDefaultStreamHandler(), taskId, convId, 'skel', { toolCallId: 'hb-1', report: REPORT });
+      // 与重载后落库的形态一致：别的调用照常 → 纯文本 assistant（交回的内容）
+      expect(msgs().map((m) => m.role)).toEqual(['user', 'assistant', 'tool', 'assistant']);
+      const final = msgs()[3];
+      expect(final.id).toBe('hb');
+      expect(final.content).toBe(REPORT);
+      expect(final.toolResult).toBeUndefined();
+      expect(final.isExecuting).toBe(false);
+      expect(final.isComposing).toBe(false);
       expect(msgs().some((m) => m.isLoading)).toBe(false);
+      expect(msgs().some((m) => m.toolResult?.toolName === 'hand_back')).toBe(false);
+    });
+
+    it('流式阶段没画出那张调用卡时，交回的内容仍然作为最终回复补上', () => {
+      seed();
+      useConversationStore.setState((s) => ({
+        messages: { ...s.messages, [convId]: s.messages[convId].filter((m) => m.id !== 'hb') },
+      }));
+      handleAwaitingParent(createDefaultStreamHandler(), taskId, convId, 'skel', { toolCallId: 'hb-1', report: REPORT });
+      const last = msgs()[msgs().length - 1];
+      expect(last.role).toBe('assistant');
+      expect(last.content).toBe(REPORT);
     });
 
     it('任务记 awaiting_parent（不占席位）；回合写 awaiting_parent，不折叠、不是 completed', () => {
       seed();
-      handleAwaitingParent(createDefaultStreamHandler(), taskId, convId, 'skel');
+      handleAwaitingParent(createDefaultStreamHandler(), taskId, convId, 'skel', { toolCallId: 'hb-1', report: REPORT });
       expect(useTaskStore.getState().tasks[taskId].status).toBe('awaiting_parent');
       expect(msgs()[0].turnState).toBe('awaiting_parent');
       expect(segmentTurns(msgs(), { tailActive: false })[0].foldable).toBe(false);

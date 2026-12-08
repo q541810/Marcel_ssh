@@ -36,6 +36,15 @@ const STALE_PHRASES: { pattern: RegExp; current: string }[] = [
     pattern: /正文最多 600 字/,
     current: '正文上限看档位：全文带入（inject=full）最多 600 字，仅标题（inject=title）最多 2000 字。',
   },
+  {
+    // 2026-12-09：子 agent 向主 agent「提问」（ask_parent：暂停 → 回答写成工具结果 → 重开原锚点）
+    // 整套换成 hand_back：以交回收尾这一轮、走正常收尾链路，续派复用普通续派。下面这些说法 /
+    // 标识符只属于旧机制，别再抄回文档。
+    pattern:
+      /subagentAsk|parentAnswer|answersAsk|apply_parent_answer|pending_parent_ask|source_subagent|「提问中」徽标|问过 N 次|向主 agent 提问 `ask_parent`/,
+    current:
+      '子 agent 做不下去时用 hand_back 交回主 agent（这一轮以交回收尾），主 agent 用普通的 continue_id 续派接着做；见 agent/AGENTS.md 与 src/components/agent/AGENTS.md 里「子 agent 交回」那一条。',
+  },
 ];
 
 describe('文档不过时：已知过期措辞不得再出现在描述当前事实的文档里', () => {
