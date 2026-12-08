@@ -125,6 +125,25 @@ impl CancellationRegistry {
         }
     }
 
+    /// 订阅某个在册目标的取消信号，不必持有它的 [`Registration`]。
+    ///
+    /// 用途：工具在内部长时间阻塞等待时（`job_output(wait=true)` 一等就是几分钟），
+    /// 要能在所属任务被取消的那一刻立即返回，否则「停止」得等它自己超时。停止级联
+    /// 只终止被停任务**自己名下**的作业，等的是更早一轮留下的旧作业时，没人会替它
+    /// 结算——只能靠这个信号醒来。
+    ///
+    /// 返回 `None` = 该 id 此刻不在册（任务还没启动、已经收尾、或已经被取消），
+    /// 没有可听的信号；这不代表任务已被取消，调用方不该据此把等待判成取消
+    /// （任务真被取消时，调用前的检查已经拦住了它）。拿到接收端之后，两种情况都算
+    /// 取消：信号被置位（`borrow()` 为 true），或发送端被丢弃（`changed()` 返回 `Err`）。
+    pub fn subscribe(&self, id: &str) -> Option<watch::Receiver<bool>> {
+        self.inner
+            .read()
+            .senders
+            .get(id)
+            .map(|(_, tx)| tx.subscribe())
+    }
+
     /// 取消当前在册的全部目标。用于 stdio EOF / 服务停止这类「整个入口已经
     /// 没了」的收尾：调用方随后仍要排干 worker，让它们各自完成清理。
     /// 返回实际取消的数量。
@@ -221,6 +240,41 @@ mod tests {
     async fn cancel_on_unknown_id_is_false_not_panic() {
         let reg = CancellationRegistry::new();
         assert!(!reg.cancel("never-registered"));
+    }
+
+    /// `job_output(wait=true)` 这类长等待靠它醒来：不持有凭据也能订阅在册目标，
+    /// 取消那一刻 `changed()` 必须立刻返回。
+    #[tokio::test]
+    async fn subscribe_sees_cancel_without_holding_the_registration() {
+        let reg = CancellationRegistry::new();
+        let registration = reg.register("waiter-1");
+        let mut rx = reg
+            .subscribe("waiter-1")
+            .expect("在册目标应能订阅到取消信号");
+        let already = *rx.borrow();
+        assert!(!already, "订阅时尚未取消");
+
+        assert!(reg.cancel("waiter-1"));
+        rx.changed().await.expect("取消后信号必然有结果");
+        assert!(*rx.borrow(), "订阅方看到的应是已置位的取消信号");
+        drop(registration);
+    }
+
+    /// 不在册的三种情况（还没启动 / 已收尾 / 已取消）都返回 `None`，调用方据此
+    /// 不必再等；凭据正常 Drop（任务收尾）后，已订阅的接收端看到的是通道关闭。
+    #[tokio::test]
+    async fn subscribe_reports_absent_targets_and_normal_cleanup() {
+        let reg = CancellationRegistry::new();
+        assert!(reg.subscribe("never-registered").is_none());
+
+        let registration = reg.register("waiter-2");
+        let mut rx = reg.subscribe("waiter-2").expect("在册");
+        drop(registration);
+        assert!(
+            rx.changed().await.is_err(),
+            "任务正常收尾后发送端被丢弃，等待方应看到通道关闭而不是一直挂着"
+        );
+        assert!(reg.subscribe("waiter-2").is_none(), "收尾后不再在册");
     }
 
     /// `try_register` 的互斥语义：同一 id 第二次必须被拒。

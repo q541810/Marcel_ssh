@@ -213,7 +213,11 @@ pub(super) async fn execute_shell(
 
         let summary = format!("$ {} (Job ID: {})", command, job_info.job_id);
         let output = format!(
-            "Command started in background.\nJob ID: {}\nStatus: {}\nUse `job_output(job_id=\"{}\", wait=true)` to check output or wait for completion, and `job_kill(job_id=\"{}\")` to stop.",
+            "Command started in background.\nJob ID: {}\nStatus: {}\n\
+             Read its output with `job_output(job_id=\"{}\")` — each call only returns output \
+             you have not been given yet. Add `wait=true` to block until the job settles or the \
+             wait times out (6 minutes per call by default), only when your next step depends on \
+             its result. Stop it with `job_kill(job_id=\"{}\")`.",
             job_info.job_id, job_info.status, job_info.job_id, job_info.job_id
         );
 

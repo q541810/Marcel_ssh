@@ -40,22 +40,29 @@ use crate::error::AppError;
 /// 单次 `job_output(wait=true)` 的等待上限（对齐 DSH 的 `maxWaitTimeoutMs`）。
 ///
 /// 模型传更大的值也会被压到这里：等待是**模型自己选的**（它觉得下一步真的
-/// 依赖结果），但一个超大的等待值会把整轮任务钉住——用户看到的「停止」也要
-/// 等它返回才生效。等不到就先按现状回答（返回 `[status: running]`），
-/// 作业的结局随后由通知交回来。
+/// 依赖结果），但一个超大的等待值会把整轮任务钉住。等不到就先按现状回答
+/// （返回 `[status: running]`），作业的结局随后由通知交回来。
 const MAX_JOB_WAIT_TIMEOUT_MS: u64 = 600_000;
 
-/// `job_output(wait=true)` 未给 `timeout_ms` 时的默认等待时长。
-const DEFAULT_JOB_WAIT_TIMEOUT_MS: u64 = 30_000;
+/// `job_output(wait=true)` 未给 `timeout_ms` 时的默认等待时长（6 分钟）。
+///
+/// 等待只在「作业结算」或「到点」时返回（中途的新输出不会提前唤醒），所以这个
+/// 默认值直接决定模型要来回几次：子 agent 只能靠它等作业结束，取 DSH / Claude
+/// Code 的 30 秒意味着一次十几分钟的构建仍要空转二三十轮。
+const DEFAULT_JOB_WAIT_TIMEOUT_MS: u64 = 360_000;
 
 /// 本工具调用的作业归属身份。
 ///
 /// 归属对话是**根对话**（子 agent 派发的作业记在派它的那个用户对话名下），
 /// 它跨应用重启仍然有效——重启后 `job_list` 靠它把上一次运行的作业认回来。
 /// 拿不到时退化为"不设限"，避免老调用路径突然看不到自己的作业。
+///
+/// 读取方是**调用工具的这个 agent 自己的对话**：`job_output` 不带 `offset` 时
+/// 从它上次读到的地方接着读，主 agent 与各个子 agent 各记各的。
 fn tool_caller(ctx: &ToolContext) -> JobCaller<'_> {
     JobCaller::Agent {
         owner_conversation_id: ctx.owner_conversation_id.as_deref(),
+        reader_conversation_id: ctx.conversation_id.as_deref(),
     }
 }
 
@@ -301,9 +308,52 @@ fn lossy_notice(skipped_bytes: usize, spill_path: Option<&str>) -> String {
 /// 存储层已按预算分页。只说明未扫描的快照范围，不把它冒充为保证可读的字节数。
 fn continuation_notice(next_offset: usize, snapshot_end: usize) -> Option<String> {
     (next_offset < snapshot_end).then(|| format!(
-        "[本次快照中还有 {} 字节的输出范围未读（其中若有缺口，续读时会明确说明）：用 job_output(job_id=…, offset={}) 接着往下读，不要从头再读。offset 是原始字节偏移，不要用显示文本长度重算。]",
+        "[本次快照中还有 {} 字节的输出范围未读（其中若有缺口，续读时会明确说明）：再调一次 job_output(job_id=…) 接着往下读，不要从头再读——不传 offset 就会从本次停下的位置继续，也可以显式传 offset={}。offset 是原始字节偏移，不要用显示文本长度重算。]",
         snapshot_end - next_offset, next_offset
     ))
+}
+
+/// 时长的人话写法：不足 1 秒用毫秒，之后用秒，满 1 分钟用「x 分 y 秒」。
+fn duration_text(ms: u64) -> String {
+    if ms < 1_000 {
+        return format!("{ms} 毫秒");
+    }
+    let secs = ms / 1_000;
+    if secs < 60 {
+        return format!("{secs} 秒");
+    }
+    match secs % 60 {
+        0 => format!("{} 分钟", secs / 60),
+        rest => format!("{} 分 {rest} 秒", secs / 60),
+    }
+}
+
+/// 等到超时、作业仍在运行时的说明：给模型一个时钟。
+///
+/// 模型没有时间感——「作业还在跑」这个状态它已经看过很多次，无从判断是过了
+/// 3 秒还是 6 分钟，也无从区分「正常地慢」和「卡死了」。实测它会在连续几次
+/// 秒回之后把一个健康运行的构建判成卡死并终止掉。这里把三件事说清：这次等了
+/// 多久、等待期间输出长了多少、最近一次输出是多久以前。
+///
+/// 纯函数：单测直接钉住四种组合（从未输出 / 有新增 / 无新增）。
+fn timed_out_wait_note(waited_ms: u64, waited_new_bytes: usize, idle_ms: Option<u64>) -> String {
+    let progress = match (waited_new_bytes, idle_ms) {
+        (0, None) => "它至今没有产生任何输出".to_string(),
+        (0, Some(idle)) => format!(
+            "等待期间没有新输出，最近一次输出在 {}前",
+            duration_text(idle)
+        ),
+        (_, Some(idle)) => format!(
+            "等待期间新增 {waited_new_bytes} 字节输出，最近一次输出在 {}前",
+            duration_text(idle)
+        ),
+        (_, None) => format!("等待期间新增 {waited_new_bytes} 字节输出"),
+    };
+    format!(
+        "[本次等待了 {}，作业仍在运行；{progress}。还需要它的结果就再调用一次（wait=true）；\
+         如果等了很久输出一直不涨、疑似卡死，可以用 job_kill 终止它。]",
+        duration_text(waited_ms)
+    )
 }
 
 /// 对同一条作业连续不带 `wait` 读到第几次开始提醒模型别再轮询。
@@ -360,10 +410,16 @@ impl AgentTool for JobOutputTool {
          `interrupted`, with everything captured before the exit still readable here (the \
          channel died with the app, so no further output exists, and whether the process \
          is still running is unknown — check with ps/pgrep). \
-         Reads are incremental via `offset` (pass back the offset from the previous read); \
-         set `wait: true` to block until new output arrives or the job settles (only when \
-         your next step genuinely depends on it; the wait is capped at 10 minutes, and a \
-         timed-out wait returns `[status: running]`). \
+         Reads are incremental: each call returns only the output you have not been \
+         given yet — the app remembers where your last read of this job ended, so a \
+         plain `job_output(job_id=...)` always continues from there. Leave `offset` \
+         out unless you want to re-read an earlier range or jump to a specific position. \
+         Set `wait: true` to block until the job settles or the wait times out (6 minutes \
+         by default, 10 minutes at most); new output alone does not end the wait. A \
+         timed-out wait returns with `[status: running]` and says how long it waited and \
+         whether the output is still growing. Wait only when your next step genuinely \
+         depends on the job's result; a job that never finishes (servers, watchers) \
+         should be read without `wait`. \
          IF ALL YOU WANT IS TO WAIT for this job to finish: stop — do not call any tool, \
          do not poll. Just write a short line saying you are waiting for it to finish and \
          end your turn (an EMPTY reply is treated as a failure, so do not leave the reply \
@@ -390,15 +446,15 @@ impl AgentTool for JobOutputTool {
                 },
                 "offset": {
                     "type": "integer",
-                    "description": "Starting byte offset to read output from. Defaults to 0 for initial read."
+                    "description": "Starting byte offset to read output from. Leave it out to continue from where your previous read of this job ended (the default); pass it only to re-read an earlier range or to page through a long output, using the offset returned by the previous read."
                 },
                 "wait": {
                     "type": "boolean",
-                    "description": "If true, blocks until new output arrives or the job finishes (up to timeout_ms). Only when the next step genuinely depends on it. Defaults to false."
+                    "description": "If true, block until the job settles or timeout_ms expires; new output alone does not end the wait. Only when the next step genuinely depends on the job's result. Defaults to false."
                 },
                 "timeout_ms": {
                     "type": "integer",
-                    "description": "Max time in milliseconds to wait when wait=true. Defaults to 30000 (30s), capped at 600000 (10 min)."
+                    "description": "Max time in milliseconds to wait when wait=true. Defaults to 360000 (6 min), capped at 600000 (10 min)."
                 }
             },
             "required": ["job_id"]
@@ -419,7 +475,11 @@ impl AgentTool for JobOutputTool {
             .and_then(|v| v.as_str())
             .ok_or_else(|| AppError::Agent("Missing 'job_id' parameter".into()))?;
 
-        let offset = params.get("offset").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+        // `offset` 缺省 = 接着这个读取方上次读到的地方（规则见 manager 的 `job_output`）。
+        let offset = params
+            .get("offset")
+            .and_then(|v| v.as_u64())
+            .map(|offset| offset as usize);
 
         let wait = params
             .get("wait")
@@ -433,17 +493,20 @@ impl AgentTool for JobOutputTool {
             .min(MAX_JOB_WAIT_TIMEOUT_MS);
 
         let target = job_target(ctx, job_id)?;
-        let result = target
-            .manager
-            .job_output(
+        // 等待期间所属任务被取消（用户点了停止）就立刻返回，不等它超时。
+        let result = tokio::select! {
+            result = target.manager.job_output(
                 job_id,
                 offset,
                 JobOutputResult::MAX_READ_BYTES,
                 wait,
                 Duration::from_millis(timeout_ms),
                 tool_caller(ctx),
-            )
-            .await?;
+            ) => result?,
+            () = task_cancelled(ctx) => {
+                return Ok(cancelled_wait(job_id));
+            }
+        };
 
         // 回读可能丢内容（内存窗口滑出、溢出文件不可用）：必须说出来。
         let mut notes: Vec<String> = Vec::new();
@@ -461,6 +524,14 @@ impl AgentTool for JobOutputTool {
         }
         if let Some(note) = unwaited_poll_notice(result.unwaited_polls, result.status) {
             notes.push(note);
+        }
+        // 等到超时才回来：把「等了多久、输出还在不在长」告诉模型（见 `timed_out_wait_note`）。
+        if let (Some(waited_ms), JobStatus::Running) = (result.waited_ms, result.status) {
+            notes.push(timed_out_wait_note(
+                waited_ms,
+                result.waited_new_bytes,
+                result.idle_ms,
+            ));
         }
 
         let status_suffix = job_status_suffix(
@@ -504,8 +575,42 @@ impl AgentTool for JobOutputTool {
             "skipped_bytes": result.skipped_bytes,
             "spill_path": result.spill_path,
             "unwaited_polls": result.unwaited_polls,
+            "waited_ms": result.waited_ms,
+            "waited_new_bytes": result.waited_new_bytes,
+            "idle_ms": result.idle_ms,
         })))
     }
+}
+
+/// 所属任务被取消时结束的 future。
+///
+/// `job_output(wait=true)` 一等就是几分钟。停止级联只终止被停任务**自己名下**的
+/// 作业；模型等的如果是更早一轮留下的旧作业，没有谁来替它结算，等待就只能挂到
+/// 超时——「停止」按钮看起来像没反应。所以等待同时听任务自己的取消信号。
+///
+/// 信号被置位（已取消）与发送端被丢弃（任务收尾）都算结束。没有可听的信号时
+/// （没有任务上下文，或这个任务不在取消登记表里）**永不结束**：这种情况只是
+/// 「听不到取消」，不代表任务已被取消——把它当成已取消，会让不登记的调用路径
+/// 每次读取都被误判成取消。任务真的在调用前就被取消时，循环在派发工具之前就
+/// 已经拦下了（`execute_single_tool`）。
+async fn task_cancelled(ctx: &ToolContext) {
+    let Some(task_id) = ctx.task_id.as_deref() else {
+        return std::future::pending::<()>().await;
+    };
+    let state = ctx.app_handle.state::<crate::AppState>();
+    let Some(mut rx) = state.task_cancel.subscribe(task_id) else {
+        return std::future::pending::<()>().await;
+    };
+    let _ = rx.changed().await;
+}
+
+/// 等待被任务取消打断时的结果：说明「是不再等了」，别让模型以为作业有了结局。
+fn cancelled_wait(job_id: &str) -> ToolOutput {
+    ToolOutput::fail(
+        format!("job_output({}) (已取消)", job_id),
+        "[任务已取消，已停止等待这条作业；作业本身没有被终止，也没有新的结局。\
+         还需要处理它时用 job_kill，或交由主 Agent 接手。]",
+    )
 }
 
 // ───────────────────────── job_kill ─────────────────────────
@@ -771,10 +876,10 @@ impl AgentTool for JobListTool {
 #[cfg(test)]
 mod tests {
     use super::{
-        continuation_notice, is_local_job_id, job_status_suffix, lossy_notice, merge_job_lists,
-        remote_job_on_local_side_message, resolve_job_side, termination_message,
-        unwaited_poll_notice, JobListFilters, JobScopeFilter, JobOutputTool, JobSide,
-        UNWAITED_POLL_REMINDER_AT,
+        continuation_notice, duration_text, is_local_job_id, job_status_suffix, lossy_notice,
+        merge_job_lists, remote_job_on_local_side_message, resolve_job_side, termination_message,
+        timed_out_wait_note, unwaited_poll_notice, JobListFilters, JobOutputTool, JobScopeFilter,
+        JobSide, DEFAULT_JOB_WAIT_TIMEOUT_MS, UNWAITED_POLL_REMINDER_AT,
     };
     use crate::agent::tools::AgentTool;
     use crate::command_exec::{CancelReason, JobInfo, JobStatus};
@@ -792,7 +897,10 @@ mod tests {
     fn description_says_idling_beats_polling_for_a_settling_job() {
         let tool = JobOutputTool::new();
         let desc = tool.description();
-        assert!(desc.contains("IF ALL YOU WANT IS TO WAIT"), "缺少「只想等就别调工具」段");
+        assert!(
+            desc.contains("IF ALL YOU WANT IS TO WAIT"),
+            "缺少「只想等就别调工具」段"
+        );
         assert!(
             desc.contains("do not call any tool"),
             "要让模型明确不调工具，而不是继续用 wait 轮询"
@@ -809,6 +917,73 @@ mod tests {
             desc.contains("finish on their own") && desc.contains("capped per user message"),
             "两条边界（用户掐掉的作业不重开轮、自动开轮有额度）都要写出来"
         );
+    }
+
+    /// 等待与续读的说明必须**照着真实机制**写。
+    ///
+    /// 2026-12-08 之前说明写的是「有新输出就醒 / 把 offset 传回来」，而启动提示
+    /// 又让模型不带 offset 调用——模型照做，得到的却是秒回。说明、启动提示与实现
+    /// 三者现在统一成：等 = 等到作业结束或超时；读 = 默认只给还没给过的部分。
+    #[test]
+    fn description_tells_the_model_how_waiting_and_continuing_really_work() {
+        let tool = JobOutputTool::new();
+        let desc = tool.description();
+        assert!(
+            desc.contains("block until the job settles or the wait times out"),
+            "等待的语义要写明：等到作业结束或超时"
+        );
+        assert!(
+            desc.contains("new output alone does not end the wait"),
+            "要明说新输出不会提前结束等待"
+        );
+        assert!(
+            desc.contains("6 minutes by default"),
+            "默认等待时长要写出来"
+        );
+        assert!(
+            desc.contains("never finishes"),
+            "不会结束的作业（服务、监听）不该用 wait 等"
+        );
+        assert!(
+            desc.contains("Leave `offset` out"),
+            "要告诉模型默认不必传 offset"
+        );
+        // 旧说法不许回来。
+        assert!(
+            !desc.contains("until new output arrives"),
+            "等待不是「有新输出就醒」"
+        );
+        assert!(
+            !desc.contains("pass back the offset"),
+            "续读不再依赖模型回传 offset"
+        );
+
+        let schema = tool.parameters_schema();
+        let timeout_desc = schema["properties"]["timeout_ms"]["description"]
+            .as_str()
+            .expect("timeout_ms 有说明");
+        assert!(
+            timeout_desc.contains("360000"),
+            "默认值写的是 6 分钟：{timeout_desc}"
+        );
+        let offset_desc = schema["properties"]["offset"]["description"]
+            .as_str()
+            .expect("offset 有说明");
+        assert!(
+            offset_desc.contains("Leave it out"),
+            "offset 的说明要写明可以不传"
+        );
+        assert!(
+            !offset_desc.contains("Defaults to 0"),
+            "不传 offset 不再等于从 0 读"
+        );
+    }
+
+    /// 默认等待时长是产品决定（2026-12-08）：子 agent 只能靠 `wait` 等作业结束，
+    /// 30 秒意味着一次十几分钟的构建仍要来回二三十轮。
+    #[test]
+    fn default_wait_is_six_minutes() {
+        assert_eq!(DEFAULT_JOB_WAIT_TIMEOUT_MS, 360_000);
     }
 
     /// 造一条作业记录（只给列表合并测试用，字段值不影响排序语义）。
@@ -1010,6 +1185,51 @@ mod tests {
         assert!(!note.contains("内容不会丢"));
         assert!(continuation_notice(200_000, 200_000).is_none());
         assert!(continuation_notice(200_001, 200_000).is_none());
+        // 续读不再要求模型回传 offset：默认就从停下的位置继续。
+        assert!(
+            note.contains("不传 offset 就会从本次停下的位置继续"),
+            "{note}"
+        );
+        assert!(!note.contains("job_output(job_id=…, offset="), "{note}");
+    }
+
+    #[test]
+    fn duration_text_reads_like_a_person_would_say_it() {
+        assert_eq!(duration_text(0), "0 毫秒");
+        assert_eq!(duration_text(999), "999 毫秒");
+        assert_eq!(duration_text(1_000), "1 秒");
+        assert_eq!(duration_text(59_999), "59 秒");
+        assert_eq!(duration_text(60_000), "1 分钟");
+        assert_eq!(duration_text(360_000), "6 分钟");
+        assert_eq!(duration_text(372_000), "6 分 12 秒");
+    }
+
+    /// 超时说明的四种组合：从未输出 / 有新增 / 无新增 / （理论不可达）有新增但
+    /// 没有输出时刻。每一种都要说出等了多久，并给出下一步。
+    #[test]
+    fn timed_out_wait_note_gives_the_model_a_clock() {
+        let fresh = timed_out_wait_note(300, 0, None);
+        assert!(fresh.contains("本次等待了 300 毫秒"), "{fresh}");
+        assert!(fresh.contains("它至今没有产生任何输出"), "{fresh}");
+        assert!(fresh.contains("作业仍在运行"), "{fresh}");
+
+        let quiet = timed_out_wait_note(360_000, 0, Some(240_000));
+        assert!(quiet.contains("本次等待了 6 分钟"), "{quiet}");
+        assert!(quiet.contains("等待期间没有新输出"), "{quiet}");
+        assert!(quiet.contains("最近一次输出在 4 分钟前"), "{quiet}");
+
+        let growing = timed_out_wait_note(360_000, 2_048, Some(3_000));
+        assert!(growing.contains("等待期间新增 2048 字节输出"), "{growing}");
+        assert!(growing.contains("最近一次输出在 3 秒前"), "{growing}");
+
+        let odd = timed_out_wait_note(1_500, 12, None);
+        assert!(odd.contains("等待期间新增 12 字节输出"), "{odd}");
+
+        // 每种情况都给出下一步：继续等，或疑似卡死时终止。
+        for note in [&fresh, &quiet, &growing, &odd] {
+            assert!(note.contains("wait=true"), "{note}");
+            assert!(note.contains("job_kill"), "{note}");
+        }
     }
 
     #[test]

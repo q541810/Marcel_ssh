@@ -384,7 +384,7 @@ impl TaskManager {
             .command_exec
             .job_output(
                 &job.job_id,
-                offset,
+                Some(offset),
                 budget,
                 false,
                 Duration::ZERO,

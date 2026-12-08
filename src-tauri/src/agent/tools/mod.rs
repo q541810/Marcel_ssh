@@ -590,7 +590,8 @@ pub(crate) fn detached_job_message(
     format!(
         "\n\n[命令运行超过 {timeout_secs} 秒仍未结束，没有被中断：\
          已原地转为后台作业继续运行（上面是转后台前已收到的输出）。\
-         Job ID: {id}。用 job_output(job_id=\"{id}\", wait=true) 读取后续输出或等它结束，\
+         Job ID: {id}。用 job_output(job_id=\"{id}\") 读取后续输出（只返回你还没读过的部分）；\
+         下一步依赖它的结果时加 wait=true 等它结束（单次默认最长 6 分钟），\
          job_kill(job_id=\"{id}\") 终止它；它结束时系统会通知你。\
          如果它其实是在等输入或已经卡死，直接 job_kill，不要放着不管。]"
     )

@@ -101,6 +101,10 @@ pub enum JobCaller<'a> {
     Agent {
         /// 调用方所属的**根对话**（子 agent 的作业也记在派它的那个对话名下）。
         owner_conversation_id: Option<&'a str>,
+        /// 读取方自己的对话（主 agent 是它所在的对话，子 agent 是它自己的子对话）。
+        /// 只用来记「读到哪了」——`job_output` 不带 `offset` 时从这里接着读；它不参与
+        /// 归属判定。
+        reader_conversation_id: Option<&'a str>,
     },
 }
 
@@ -111,10 +115,23 @@ impl JobCaller<'_> {
             // 拿不到归属身份（老调用路径 / 测试）时不设限，避免误伤。
             Self::Agent {
                 owner_conversation_id: None,
+                ..
             } => true,
             Self::Agent {
                 owner_conversation_id: Some(owner),
+                ..
             } => info.owned_by_conversation(owner),
+        }
+    }
+
+    /// 读取方的对话 id：只有 Agent 调用方才有（界面 / 内部调用没有续读记录）。
+    fn reader(&self) -> Option<&str> {
+        match self {
+            Self::Unscoped => None,
+            Self::Agent {
+                reader_conversation_id,
+                ..
+            } => *reader_conversation_id,
         }
     }
 }
@@ -1178,10 +1195,24 @@ impl CommandExecutionManager {
         Ok(info)
     }
 
-    /// 读取作业增量输出。`wait=true` 时挂起等待，直到有新输出或作业
-    /// 结算（`tokio::sync::watch` 通知，非忙轮询），最长等 `timeout`。
+    /// 读取作业输出。`wait=true` 时挂起等待，直到作业**结算**或等满 `timeout`
+    /// （`tokio::sync::watch` 通知，非忙轮询）——中途的新输出**不会**结束等待。
     /// `budget` 是单页显示字节预算，归一到 4..=JobOutputResult::MAX_READ_BYTES
     /// （至少容得下一个 UTF-8 字符）；文件读取最多额外 3 字节用于字符边界。
+    ///
+    /// **等待的语义**（对齐 DSH 的 `job_output.wait`、Claude Code 的
+    /// `TaskOutput(block=true)`）：模型说「等」，要的就是「等它结束」。以前这里是
+    /// 「有新输出就醒」，且作业已经有输出时干脆不等——而工具的启动提示让模型不带
+    /// `offset` 调用，于是作业吐出第一个字之后 `wait` 就形同虚设：模型每轮拿到一行
+    /// 进度就再调一次，十几分钟的构建能空转上百轮，还会把正常慢跑的作业误判成卡死。
+    ///
+    /// **读取位置**（原始字节偏移）：
+    /// - `None`：接着**这个读取方**上次读到的地方（[`JobInstance::read_cursors`]），
+    ///   没有记录就从 0 读起——每次只返回读取方还没拿到过的部分，模型不必回传游标；
+    /// - `Some(n)`：从 n 读起（回看、翻页）。读完后续读记录跟着前移（只进不退：
+    ///   回看过一段旧内容之后，下一次续读仍从最远处继续）。
+    ///
+    /// 台账回退的只读投影没有读取方记录，`None` 按 0 读。
     ///
     /// 读到终态即视为「这条作业的结局已经被消费」，置位 `settled_notified`
     /// ——与 DSH 的 `reported` 同义：读取方已经知道结果，系统不必再为它
@@ -1195,23 +1226,29 @@ impl CommandExecutionManager {
     /// 作业一遍遍读，每一圈都是白花的一轮 token。这里只数连续不带 `wait` 的读取次数
     /// （`JobOutputResult::unwaited_polls`，规则见 [`next_unwaited_polls`]），次数够多时
     /// 由工具层在结果里提醒模型——**不替它等、不改读取语义**。
+    ///
+    /// **等待说明**：真的进入过等待时，结果带上等了多久、等待期间输出长了多少、
+    /// 距最近一次输出多久（`waited_ms` / `waited_new_bytes` / `idle_ms`），工具层据此
+    /// 给模型一个时钟——否则它无从区分「还在跑」和「卡死了」。
     pub async fn job_output(
         &self,
         job_id: &str,
-        offset: usize,
+        offset: Option<usize>,
         budget: usize,
         wait: bool,
         timeout: Duration,
         caller: JobCaller<'_>,
     ) -> Result<JobOutputResult, AppError> {
-        // 只有 Agent 调用方受轮询节奏器管（界面读取不记账、不被代等）。
+        // 只有 Agent 调用方受轮询节奏器管、才有续读记录（界面读取不记账、不被代等）。
         let paced = matches!(caller, JobCaller::Agent { .. });
+        let reader = caller.reader().map(str::to_owned);
         // 台账回退包含文件 metadata；定位同样移到 blocking worker。
         // Unscoped 与无归属 Agent 的 allows 语义相同，跨线程只带拥有的身份值。
         let owner = match caller {
             JobCaller::Unscoped => None,
             JobCaller::Agent {
                 owner_conversation_id,
+                ..
             } => owner_conversation_id.map(str::to_owned),
         };
         let manager = self.clone();
@@ -1221,40 +1258,75 @@ impl CommandExecutionManager {
                 &id,
                 JobCaller::Agent {
                     owner_conversation_id: owner.as_deref(),
+                    reader_conversation_id: None,
                 },
             )
         })
         .await
         .map_err(|error| AppError::Agent(format!("作业定位失败: {error}")))??;
 
-        let notify_rx = {
-            let inst = instance.lock();
-            if from_ledger
-                || !wait
-                || inst.info.status.is_terminal()
-                || inst.total_bytes_written > offset
-            {
-                None
-            } else {
-                // 检查与订阅在同一把锁内：不会漏掉两者之间到达的输出/结算。
-                Some(inst.notify_tx.subscribe())
-            }
-        };
-        if let Some(mut notify_rx) = notify_rx {
-            tokio::select! {
-                _ = tokio::time::sleep(timeout) => {}
-                _ = notify_rx.changed() => {}
+        // 等待：只有作业结算或到点才结束。台账回退没有活着的通道，永远不等。
+        let bytes_before_wait = instance.lock().total_bytes_written;
+        let mut wait_started = None;
+        if wait && !from_ledger {
+            // 订阅在前、状态检查在后：结算通知不会漏在两者之间。
+            let mut notify_rx = instance.lock().notify_tx.subscribe();
+            let started = tokio::time::Instant::now();
+            loop {
+                if instance.lock().info.status.is_terminal() {
+                    break;
+                }
+                // 真的等过（调用时作业还在跑）才留时刻，供结果里写「等了多久」。
+                wait_started.get_or_insert(started);
+                tokio::select! {
+                    _ = tokio::time::sleep_until(started + timeout) => break,
+                    changed = notify_rx.changed() => {
+                        // 发送端已被回收：没有可等的了。
+                        if changed.is_err() {
+                            break;
+                        }
+                        // 只是来了新输出（状态检查会把这一轮放过去，继续等）。
+                    }
+                }
             }
         }
-        let mut result = Self::job_output_snapshot(instance.clone(), offset, budget).await?;
+        let start = offset.unwrap_or_else(|| {
+            reader
+                .as_deref()
+                .and_then(|reader| instance.lock().read_cursors.get(reader).copied())
+                .unwrap_or(0)
+        });
+
+        let mut result = Self::job_output_snapshot(instance.clone(), start, budget).await?;
         if paced && !from_ledger {
             let mut inst = instance.lock();
+            if let Some(reader) = reader.as_deref() {
+                let cursor = inst.read_cursors.entry(reader.to_owned()).or_insert(0);
+                if result.offset > *cursor {
+                    *cursor = result.offset;
+                }
+            }
             inst.unwaited_polls = next_unwaited_polls(
                 inst.unwaited_polls,
                 wait,
                 result.status == JobStatus::Running,
             );
             result.unwaited_polls = inst.unwaited_polls;
+            if let Some(started) = wait_started {
+                let now = tokio::time::Instant::now();
+                // 换算成整数毫秒；超出 u64 只可能是时钟异常，封顶即可。
+                let millis = |earlier: tokio::time::Instant| {
+                    u64::try_from(now.saturating_duration_since(earlier).as_millis())
+                        .unwrap_or(u64::MAX)
+                };
+                result.waited_ms = Some(millis(started));
+                result.waited_new_bytes =
+                    inst.total_bytes_written.saturating_sub(bytes_before_wait);
+                result.idle_ms = match (result.status == JobStatus::Running, inst.last_output_at) {
+                    (true, Some(last_output_at)) => Some(millis(last_output_at)),
+                    _ => None,
+                };
+            }
         }
         Ok(result)
     }
@@ -1397,8 +1469,11 @@ impl CommandExecutionManager {
                 lossy: read.lossy,
                 skipped_bytes: read.skipped_bytes,
                 spill_path,
-                // 轮询计数由 `job_output` 在快照之后填（只有 Agent 调用方记账）
+                // 轮询计数与等待说明由 `job_output` 在快照之后填（只有 Agent 调用方记账）
                 unwaited_polls: 0,
+                waited_ms: None,
+                waited_new_bytes: 0,
+                idle_ms: None,
             }
         })
         .await
@@ -2246,7 +2321,7 @@ mod tests {
         let read = mgr
             .job_output(
                 &info.job_id,
-                0,
+                Some(0),
                 JobOutputResult::MAX_READ_BYTES,
                 false,
                 Duration::ZERO,
@@ -2295,7 +2370,7 @@ mod tests {
         let err = second
             .job_output(
                 "job_9",
-                0,
+                Some(0),
                 JobOutputResult::MAX_READ_BYTES,
                 false,
                 Duration::ZERO,
@@ -2372,7 +2447,7 @@ mod tests {
         let err = remote
             .job_output(
                 &l.job_id,
-                0,
+                Some(0),
                 JobOutputResult::MAX_READ_BYTES,
                 false,
                 Duration::ZERO,
@@ -2387,7 +2462,7 @@ mod tests {
         let read = remote
             .job_output(
                 &r.job_id,
-                0,
+                Some(0),
                 JobOutputResult::MAX_READ_BYTES,
                 false,
                 Duration::ZERO,
@@ -2484,6 +2559,7 @@ mod tests {
 
         let agent = |conv: &'static str| JobCaller::Agent {
             owner_conversation_id: Some(conv),
+            reader_conversation_id: None,
         };
         // 列表按归属围栏
         assert!(local
@@ -2506,7 +2582,7 @@ mod tests {
         assert!(local
             .job_output(
                 &mine.job_id,
-                0,
+                Some(0),
                 JobOutputResult::MAX_READ_BYTES,
                 false,
                 Duration::ZERO,
@@ -2518,7 +2594,7 @@ mod tests {
         let read_err = local
             .job_output(
                 &mine.job_id,
-                0,
+                Some(0),
                 JobOutputResult::MAX_READ_BYTES,
                 false,
                 Duration::ZERO,
@@ -2644,7 +2720,7 @@ mod tests {
                 let read = mgr
                     .job_output(
                         &info.job_id,
-                        0,
+                        Some(0),
                         JobOutputResult::MAX_READ_BYTES,
                         false,
                         Duration::ZERO,
@@ -2679,12 +2755,13 @@ mod tests {
         let read = mgr
             .job_output(
                 &job_id,
-                0,
+                Some(0),
                 JobOutputResult::MAX_READ_BYTES,
                 false,
                 Duration::ZERO,
                 JobCaller::Agent {
                     owner_conversation_id: Some("conv_1"),
+                    reader_conversation_id: None,
                 },
             )
             .await
@@ -2703,12 +2780,13 @@ mod tests {
         let blocked = mgr
             .job_output(
                 &job_id,
-                0,
+                Some(0),
                 JobOutputResult::MAX_READ_BYTES,
                 false,
                 Duration::ZERO,
                 JobCaller::Agent {
                     owner_conversation_id: Some("conv_2"),
+                    reader_conversation_id: None,
                 },
             )
             .await
@@ -2737,12 +2815,13 @@ mod tests {
 
         let agent = |conv: &'static str| JobCaller::Agent {
             owner_conversation_id: Some(conv),
+            reader_conversation_id: None,
         };
         // 自己的：照常可读
         assert!(mgr
             .job_output(
                 &mine.job_id,
-                0,
+                Some(0),
                 JobOutputResult::MAX_READ_BYTES,
                 false,
                 Duration::ZERO,
@@ -2754,7 +2833,7 @@ mod tests {
         let read_err = mgr
             .job_output(
                 &mine.job_id,
-                0,
+                Some(0),
                 JobOutputResult::MAX_READ_BYTES,
                 false,
                 Duration::ZERO,
@@ -3051,7 +3130,7 @@ mod tests {
         let out = mgr
             .job_output(
                 &info.job_id,
-                0,
+                Some(0),
                 JobOutputResult::MAX_READ_BYTES,
                 false,
                 Duration::ZERO,
@@ -3116,7 +3195,7 @@ mod tests {
         let out = mgr
             .job_output(
                 &info.job_id,
-                0,
+                Some(0),
                 JobOutputResult::MAX_READ_BYTES,
                 false,
                 Duration::ZERO,
@@ -3185,7 +3264,7 @@ mod tests {
         let out = mgr
             .job_output(
                 &info.job_id,
-                0,
+                Some(0),
                 JobOutputResult::MAX_READ_BYTES,
                 false,
                 Duration::ZERO,
@@ -3225,7 +3304,7 @@ mod tests {
         let out = mgr
             .job_output(
                 &info.job_id,
-                0,
+                Some(0),
                 JobOutputResult::MAX_READ_BYTES,
                 false,
                 Duration::ZERO,
@@ -3259,7 +3338,7 @@ mod tests {
         let read = mgr
             .job_output(
                 &job.job_id,
-                0,
+                Some(0),
                 JobOutputResult::MAX_READ_BYTES,
                 false,
                 Duration::ZERO,
@@ -3279,7 +3358,7 @@ mod tests {
         let out = mgr
             .job_output(
                 &job.job_id,
-                0,
+                Some(0),
                 JobOutputResult::MAX_READ_BYTES,
                 false,
                 Duration::ZERO,
@@ -3348,7 +3427,7 @@ mod tests {
         let out = mgr
             .job_output(
                 &info.job_id,
-                0,
+                Some(0),
                 JobOutputResult::MAX_READ_BYTES,
                 true,
                 Duration::from_secs(5),
@@ -3378,7 +3457,7 @@ mod tests {
         let out = mgr
             .job_output(
                 &info.job_id,
-                0,
+                Some(0),
                 JobOutputResult::MAX_READ_BYTES,
                 false,
                 Duration::ZERO,
@@ -3399,7 +3478,7 @@ mod tests {
         let err = mgr
             .job_output(
                 "nope",
-                0,
+                Some(0),
                 JobOutputResult::MAX_READ_BYTES,
                 false,
                 Duration::ZERO,
@@ -3568,7 +3647,7 @@ mod tests {
         let out = mgr
             .job_output(
                 &info.job_id,
-                0,
+                Some(0),
                 JobOutputResult::MAX_READ_BYTES,
                 true,
                 Duration::from_secs(5),
@@ -3606,7 +3685,7 @@ mod tests {
     ) -> JobOutputResult {
         mgr.job_output(
             job_id,
-            0,
+            Some(0),
             JobOutputResult::MAX_READ_BYTES,
             wait,
             Duration::from_millis(20),
@@ -3618,6 +3697,7 @@ mod tests {
 
     const AGENT: JobCaller<'static> = JobCaller::Agent {
         owner_conversation_id: None,
+        reader_conversation_id: None,
     };
 
     #[tokio::test]
@@ -3698,6 +3778,300 @@ mod tests {
         }
     }
 
+    /// 有读取方身份的 Agent 调用方（主 agent / 子 agent 各是一个对话）。
+    fn reader(conv: &'static str) -> JobCaller<'static> {
+        JobCaller::Agent {
+            owner_conversation_id: None,
+            reader_conversation_id: Some(conv),
+        }
+    }
+
+    /// 等作业至少沉淀下 `at_least` 字节输出（mock 的输出由 worker 异步推进）。
+    async fn wait_for_bytes(mgr: &CommandExecutionManager, job_id: &str, at_least: usize) {
+        for _ in 0..400 {
+            let seen = {
+                let jobs = mgr.inner.jobs.lock();
+                jobs.get(job_id)
+                    .map(|inst| inst.lock().total_bytes_written)
+                    .unwrap_or(0)
+            };
+            if seen >= at_least {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        panic!("作业 {job_id} 没有产出输出");
+    }
+
+    async fn feed(mgr: &CommandExecutionManager, job_id: &str, text: &str) {
+        let instance = mgr.inner.jobs.lock().get(job_id).cloned().unwrap();
+        instance
+            .lock()
+            .append_output(text.as_bytes(), &mgr.inner.temp_dir);
+    }
+
+    async fn read_as(
+        mgr: &CommandExecutionManager,
+        job_id: &str,
+        offset: Option<usize>,
+        wait: bool,
+        timeout: Duration,
+        caller: JobCaller<'static>,
+    ) -> JobOutputResult {
+        mgr.job_output(
+            job_id,
+            offset,
+            JobOutputResult::MAX_READ_BYTES,
+            wait,
+            timeout,
+            caller,
+        )
+        .await
+        .unwrap()
+    }
+
+    /// 2026-12-08 实测的那条路径：作业**已经有输出**、模型带 `wait` 来等、不带 `offset`。
+    ///
+    /// 以前这个调用在作业吐出第一个字之后就被跳过等待、立刻返回 `[status: running]`：
+    /// 模型每轮拿到一行进度就再调一次（一个 12 分钟的构建被读了 125 次，工具内
+    /// 停留时间的中位数是 0 秒），还会把正常慢跑的作业误判成卡死。等待必须真的等。
+    #[tokio::test]
+    async fn wait_blocks_until_timeout_even_when_the_job_already_has_output() {
+        let mgr = manager(MockBehavior::OutputThenHang("build: step 1 done\n"));
+        let job_id = submit_idle_job(&mgr, "task-wait-with-output").await;
+        wait_for_bytes(&mgr, &job_id, 1).await;
+
+        let started = std::time::Instant::now();
+        let r = read_as(
+            &mgr,
+            &job_id,
+            None,
+            true,
+            Duration::from_millis(300),
+            reader("conv-waiter"),
+        )
+        .await;
+        let elapsed = started.elapsed();
+
+        assert_eq!(r.status, JobStatus::Running);
+        assert!(
+            elapsed >= Duration::from_millis(250),
+            "等待没有真的等：只停留了 {elapsed:?}"
+        );
+        // 等待说明：等了多久、期间有没有新输出、多久没动静。
+        let waited = r.waited_ms.expect("真的等过就该带等待时长");
+        assert!(waited >= 250, "等待时长应与实际停留相符：{waited}ms");
+        assert_eq!(r.waited_new_bytes, 0, "等待期间没有新输出");
+        assert!(r.idle_ms.is_some(), "作业输出过，就该能说出多久没动静");
+        // 第一次读（没有读取记录）从头给。
+        assert_eq!(r.delta, "build: step 1 done\n");
+        mgr.cancel_task_jobs("task-wait-with-output").await;
+    }
+
+    /// 作业中途的新输出**不会**结束等待：刷进度的构建每秒都有新行，若每来一行就
+    /// 返回，模型还是会被拖着一遍遍调用。等待到点返回时把这些输出一次带全。
+    #[tokio::test]
+    async fn new_output_alone_does_not_end_a_wait() {
+        let mgr = manager(MockBehavior::Hang);
+        let job_id = submit_idle_job(&mgr, "task-chatty").await;
+        let instance = mgr.inner.jobs.lock().get(&job_id).cloned().unwrap();
+        let temp_dir = mgr.inner.temp_dir.clone();
+        let feeder = tokio::spawn(async move {
+            for i in 0..6 {
+                tokio::time::sleep(Duration::from_millis(30)).await;
+                instance
+                    .lock()
+                    .append_output(format!("progress {i}\n").as_bytes(), &temp_dir);
+            }
+        });
+
+        let started = std::time::Instant::now();
+        let r = read_as(
+            &mgr,
+            &job_id,
+            None,
+            true,
+            Duration::from_millis(400),
+            reader("conv-chatty"),
+        )
+        .await;
+        let elapsed = started.elapsed();
+        feeder.await.unwrap();
+
+        assert_eq!(r.status, JobStatus::Running);
+        assert!(
+            elapsed >= Duration::from_millis(350),
+            "新输出不该提前结束等待：只停留了 {elapsed:?}"
+        );
+        let expected: String = (0..6)
+            .map(|i| format!("progress {i}\n"))
+            .collect::<Vec<_>>()
+            .concat();
+        assert_eq!(r.delta, expected, "等待期间到达的输出要在返回时给全");
+        assert_eq!(
+            r.waited_new_bytes,
+            expected.len(),
+            "等待期间新增的字节数要如实上报"
+        );
+        // 最后一段输出之后还剩一段等待：能说出「多久没动静了」。
+        let idle = r.idle_ms.expect("作业输出过，就该能说出多久没动静");
+        assert!(
+            idle >= 50,
+            "最后一段输出在等待结束前至少 50 毫秒到达：{idle}ms"
+        );
+        mgr.cancel_task_jobs("task-chatty").await;
+    }
+
+    /// 作业在等待中结算（完成、被终止都一样）要立刻唤醒，不必等到超时——
+    /// 用户点「停止」时停止级联会终止作业，等待必须当场结束。
+    #[tokio::test]
+    async fn settlement_wakes_a_wait_immediately() {
+        let mgr = manager(MockBehavior::Hang);
+        let job_id = submit_idle_job(&mgr, "task-wake-on-settle").await;
+        let killer_mgr = mgr.clone();
+        let killed_id = job_id.clone();
+        let killer = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(80)).await;
+            killer_mgr
+                .kill_job(&killed_id, CancelReason::Task, JobCaller::Unscoped)
+                .await
+                .unwrap();
+        });
+
+        let started = std::time::Instant::now();
+        let r = read_as(
+            &mgr,
+            &job_id,
+            None,
+            true,
+            Duration::from_secs(5),
+            reader("conv-wake"),
+        )
+        .await;
+        killer.await.unwrap();
+
+        assert_eq!(r.status, JobStatus::Killed, "被终止的作业要以终态返回");
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "结算就该唤醒等待，不该等到超时：{:?}",
+            started.elapsed()
+        );
+    }
+
+    /// 作业早已结算后再带 `wait` 来读：立即返回，且不带「等了多久」的说明。
+    #[tokio::test]
+    async fn reading_a_settled_job_never_waits() {
+        let mgr = manager(MockBehavior::Return("done\n", false));
+        let info = mgr
+            .submit_background(
+                None,
+                CommandTicket::new("s1", "quick", CommandSource::Agent),
+                None,
+            )
+            .await
+            .unwrap();
+        let settled = wait_for_job_settlement(&mgr, &info.job_id, "s1").await;
+        assert_eq!(settled, JobStatus::Completed);
+
+        let started = std::time::Instant::now();
+        let r = read_as(
+            &mgr,
+            &info.job_id,
+            None,
+            true,
+            Duration::from_secs(5),
+            reader("conv-settled"),
+        )
+        .await;
+        assert!(started.elapsed() < Duration::from_secs(2));
+        assert_eq!(r.status, JobStatus::Completed);
+        assert_eq!(r.waited_ms, None, "没有真的等过，不该带等待时长");
+        assert_eq!(r.waited_new_bytes, 0);
+    }
+
+    /// 不带 `offset` = 接着这个读取方上次读到的地方，只给还没拿到过的部分。
+    /// 以前不传 `offset` 一律从头读，同一段日志被重复送达（实测重复了约 1.1MB）。
+    #[tokio::test]
+    async fn omitted_offset_continues_from_where_this_reader_stopped() {
+        let mgr = manager(MockBehavior::Hang);
+        let job_id = submit_idle_job(&mgr, "task-cursor").await;
+        feed(&mgr, &job_id, "first\n").await;
+
+        let first = read_as(&mgr, &job_id, None, false, Duration::ZERO, reader("conv-a")).await;
+        assert_eq!(first.delta, "first\n");
+        assert_eq!(first.offset, 6);
+
+        // 没有新输出：不再把「first」重发一遍。
+        let again = read_as(&mgr, &job_id, None, false, Duration::ZERO, reader("conv-a")).await;
+        assert_eq!(again.delta, "", "同一读取方不该重复拿到已经给过的输出");
+
+        feed(&mgr, &job_id, "second\n").await;
+        let next = read_as(&mgr, &job_id, None, false, Duration::ZERO, reader("conv-a")).await;
+        assert_eq!(next.delta, "second\n", "只给新增部分");
+        assert_eq!(next.offset, 13);
+
+        // 显式 `offset` 照旧有效：可以回看。
+        let rewind = read_as(
+            &mgr,
+            &job_id,
+            Some(0),
+            false,
+            Duration::ZERO,
+            reader("conv-a"),
+        )
+        .await;
+        assert_eq!(rewind.delta, "first\nsecond\n");
+        assert_eq!(rewind.offset, 13);
+
+        // 回看不会把续读位置拉回去。
+        let after = read_as(&mgr, &job_id, None, false, Duration::ZERO, reader("conv-a")).await;
+        assert_eq!(after.delta, "", "回看之后，续读仍从最远处继续");
+
+        feed(&mgr, &job_id, "third\n").await;
+        let tail = read_as(&mgr, &job_id, None, false, Duration::ZERO, reader("conv-a")).await;
+        assert_eq!(tail.delta, "third\n");
+        mgr.cancel_task_jobs("task-cursor").await;
+    }
+
+    /// 续读位置按读取方分开记：主 agent 和各个子 agent 读同一条作业时，各自从
+    /// 自己读到的地方接着读，谁也不会因为别人读过就漏掉内容。
+    #[tokio::test]
+    async fn readers_keep_their_own_positions() {
+        let mgr = manager(MockBehavior::Hang);
+        let job_id = submit_idle_job(&mgr, "task-two-readers").await;
+        feed(&mgr, &job_id, "first\n").await;
+
+        let a1 = read_as(&mgr, &job_id, None, false, Duration::ZERO, reader("conv-a")).await;
+        let b1 = read_as(&mgr, &job_id, None, false, Duration::ZERO, reader("conv-b")).await;
+        assert_eq!(a1.delta, "first\n");
+        assert_eq!(
+            b1.delta, "first\n",
+            "另一个读取方还没读过，不该被别人的进度影响"
+        );
+
+        feed(&mgr, &job_id, "second\n").await;
+        let a2 = read_as(&mgr, &job_id, None, false, Duration::ZERO, reader("conv-a")).await;
+        let b2 = read_as(&mgr, &job_id, None, false, Duration::ZERO, reader("conv-b")).await;
+        assert_eq!(a2.delta, "second\n");
+        assert_eq!(b2.delta, "second\n");
+        mgr.cancel_task_jobs("task-two-readers").await;
+    }
+
+    /// 没有读取方身份（老调用路径 / 测试）时不记续读位置：不带 `offset` 一律从头读，
+    /// 行为与从前一致。
+    #[tokio::test]
+    async fn callers_without_a_reader_identity_stay_stateless() {
+        let mgr = manager(MockBehavior::Hang);
+        let job_id = submit_idle_job(&mgr, "task-stateless").await;
+        feed(&mgr, &job_id, "first\n").await;
+
+        for _ in 0..2 {
+            let r = read_as(&mgr, &job_id, None, false, Duration::ZERO, AGENT).await;
+            assert_eq!(r.delta, "first\n");
+        }
+        mgr.cancel_task_jobs("task-stateless").await;
+    }
+
     #[tokio::test(flavor = "current_thread")]
     async fn job_output_reads_spill_off_runtime_without_holding_instance_lock() {
         use super::super::job::MAX_RING_BUFFER_BYTES;
@@ -3756,7 +4130,7 @@ mod tests {
             reading_mgr
                 .job_output(
                     "job_snapshot_test",
-                    12,
+                    Some(12),
                     16,
                     false,
                     Duration::ZERO,
@@ -3788,7 +4162,7 @@ mod tests {
         let settled = mgr
             .job_output(
                 "job_snapshot_test",
-                28,
+                Some(28),
                 16,
                 true,
                 Duration::from_secs(5),
@@ -3823,12 +4197,13 @@ mod tests {
             let read = mgr
                 .job_output(
                     &info.job_id,
-                    offset,
+                    Some(offset),
                     4,
                     true,
                     Duration::from_secs(5),
                     JobCaller::Agent {
                         owner_conversation_id: Some("conv-page"),
+                        reader_conversation_id: None,
                     },
                 )
                 .await
@@ -3845,7 +4220,7 @@ mod tests {
         let empty = mgr
             .job_output(
                 &info.job_id,
-                offset,
+                Some(offset),
                 0,
                 true,
                 Duration::from_secs(5),
@@ -3923,7 +4298,7 @@ mod tests {
         let read = mgr
             .job_output(
                 "job_1",
-                0,
+                Some(0),
                 JobOutputResult::MAX_READ_BYTES,
                 false,
                 Duration::ZERO,
@@ -3974,7 +4349,7 @@ mod tests {
         let read = mgr
             .job_output(
                 "job_1",
-                0,
+                Some(0),
                 JobOutputResult::MAX_READ_BYTES,
                 false,
                 Duration::ZERO,
@@ -4023,7 +4398,7 @@ mod tests {
         let out = mgr
             .job_output(
                 &job_id,
-                0,
+                Some(0),
                 JobOutputResult::MAX_READ_BYTES,
                 false,
                 Duration::ZERO,
@@ -4067,7 +4442,7 @@ mod tests {
         let out = mgr
             .job_output(
                 &job_id,
-                0,
+                Some(0),
                 JobOutputResult::MAX_READ_BYTES,
                 false,
                 Duration::ZERO,
@@ -4117,7 +4492,7 @@ mod tests {
         let read = mgr
             .job_output(
                 &info.job_id,
-                0,
+                Some(0),
                 JobOutputResult::MAX_READ_BYTES,
                 false,
                 Duration::ZERO,
@@ -4139,12 +4514,13 @@ mod tests {
         let blocked = mgr
             .job_output(
                 &info.job_id,
-                0,
+                Some(0),
                 JobOutputResult::MAX_READ_BYTES,
                 false,
                 Duration::ZERO,
                 JobCaller::Agent {
                     owner_conversation_id: Some("conv_2"),
+                    reader_conversation_id: None,
                 },
             )
             .await
@@ -4157,7 +4533,7 @@ mod tests {
         let waited = mgr
             .job_output(
                 &info.job_id,
-                0,
+                Some(0),
                 JobOutputResult::MAX_READ_BYTES,
                 true,
                 Duration::from_secs(5),
@@ -4181,6 +4557,7 @@ mod tests {
                 CancelReason::User,
                 JobCaller::Agent {
                     owner_conversation_id: Some("conv_2"),
+                    reader_conversation_id: None,
                 },
             )
             .await
@@ -4198,7 +4575,7 @@ mod tests {
         let msg = mgr
             .job_output(
                 "job_nope",
-                0,
+                Some(0),
                 JobOutputResult::MAX_READ_BYTES,
                 false,
                 Duration::ZERO,

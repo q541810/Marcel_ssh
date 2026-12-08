@@ -11,13 +11,14 @@
 //! - 溢出文件本身有上限 [`MAX_SPILL_BYTES`]：命令产出超过它的部分**无处
 //!   可存**，回读时如实报 lossy，而不是拿内存尾巴冒充全量（见
 //!   [`OutputRead`]）。
-//! - `notify` watch 通道在每有新输出或状态迁移时递增总字节数，
-//!   `job_output(wait=true)` 据此非忙等唤醒。
+//! - `notify` watch 通道在每有新输出或状态迁移时递增总字节数，`job_output(wait=true)`
+//!   在它上面非忙等；但**只有作业结算**才结束等待，中途的新输出不会（语义见
+//!   manager 的 `job_output`）。
 //!
 //! 安全约定：`JobInfo.command` 只存展示命令（截断），绝不存含 sudo
 //! 密码的实际执行命令；溢出文件内容为远端输出，路径在应用私有目录下。
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::PathBuf;
@@ -25,6 +26,7 @@ use std::time::SystemTime;
 
 use serde::{Deserialize, Serialize};
 use tokio::sync::watch;
+use tokio::time::Instant;
 
 use super::ticket::{truncate_display, CancelReason};
 
@@ -189,6 +191,22 @@ pub struct JobOutputResult {
     /// 别再轮询（见 [`next_unwaited_polls`]）。
     #[serde(default)]
     pub unwaited_polls: u32,
+
+    /// `wait=true` 这次实际等待的毫秒数。只有真的进入了等待才有值：没传 `wait`、
+    /// 调用时作业早已结算、或读的是台账回退的只读投影时为 `None`。
+    ///
+    /// 有值而 `status` 仍是 `Running`，说明这是**等到超时**才返回的。工具层据此把
+    /// 「等了多久、输出还在不在长」告诉模型：没有这个，模型会把一个正常慢跑的作业
+    /// 误判成卡死而去终止它。
+    #[serde(default)]
+    pub waited_ms: Option<u64>,
+    /// 等待期间新增的输出字节数（`waited_ms` 为 `None` 时恒为 0）。
+    #[serde(default)]
+    pub waited_new_bytes: usize,
+    /// 返回时距作业最近一次输出过去了多少毫秒；仅作业还没结算时有值。
+    /// `None` = 作业早已结算，或它至今没有产生过输出。
+    #[serde(default)]
+    pub idle_ms: Option<u64>,
 }
 
 impl JobOutputResult {
@@ -320,11 +338,20 @@ pub(crate) struct JobInstance {
     /// 新输出/状态迁移通知（值 = total_bytes_written）。
     pub notify_tx: watch::Sender<usize>,
     /// 结算通知是否已投递给所属 agent（等价 DSH 的 reported）。
-    /// 置位后该作业不再产生新的「已完成」通知；`job_output(wait=true)`
-    /// 等到结算与 agent 循环挂起消费都会置位，防重复注入。
+    /// 置位后该作业不再产生新的「已完成」通知；agent 循环挂起消费与 `job_output`
+    /// 读到终态都会置位，防重复注入。
     pub(crate) settled_notified: bool,
     /// Agent 对这条作业连续不带 `wait` 的读取次数（见 [`next_unwaited_polls`]）。
     pub(crate) unwaited_polls: u32,
+    /// 各读取方（agent 对话 id）上次读到哪里的原始字节偏移：`job_output` 不带
+    /// `offset` 时从这里接着读（规则见 manager 的 `job_output`）。
+    ///
+    /// 按读取方分开记：同一条作业主 agent 和各个子 agent 都可能来读，合成一份
+    /// 会让后来的人漏掉前面的内容。只在进程内存里、不进台账——台账回退的作业
+    /// 早已结算、也没有在跑的读取方，按调用方给的 `offset` 读即可。
+    pub(crate) read_cursors: HashMap<String, usize>,
+    /// 最近一次收到输出的时刻。等待超时的说明用它告诉模型「多久没动静了」。
+    pub(crate) last_output_at: Option<Instant>,
     /// 测试慢盘/并发时只截住本实例的一次读取，不影响并行运行的其它测试。
     #[cfg(test)]
     pub(crate) before_spill_read: Option<std::sync::Arc<dyn Fn() + Send + Sync>>,
@@ -371,6 +398,8 @@ impl JobInstance {
             notify_tx,
             settled_notified: false,
             unwaited_polls: 0,
+            read_cursors: HashMap::new(),
+            last_output_at: None,
             #[cfg(test)]
             before_spill_read: None,
         }
@@ -406,6 +435,8 @@ impl JobInstance {
             notify_tx,
             settled_notified: true,
             unwaited_polls: 0,
+            read_cursors: HashMap::new(),
+            last_output_at: None,
             #[cfg(test)]
             before_spill_read: None,
         }
@@ -439,6 +470,7 @@ impl JobInstance {
 
         self.total_bytes_written += bytes.len();
         self.info.total_output_bytes = self.total_bytes_written;
+        self.last_output_at = Some(Instant::now());
         let _ = self.notify_tx.send(self.total_bytes_written);
     }
 
