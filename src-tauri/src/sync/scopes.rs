@@ -30,7 +30,10 @@ use super::core::{ItemFilter, Scope, ScopeRules};
 /// - `llmConfig`：旧版单配置遗留，迁移后恒为空；
 /// - `mobileBackgroundSettings`：Android 前台服务保活（耗电、常驻通知），**每台设备自己决定**
 ///   （代码注释明确写着「设备本地行为」；两部手机不该因为其中一部打开了保活而互相影响）；
-/// - `showMascot`：像素吉祥物显不显示，每台设备各自决定（桌面屏大、手机屏小，喜好不必一致）。
+/// - `showMascot`：像素吉祥物显不显示，每台设备各自决定（桌面屏大、手机屏小，喜好不必一致）；
+/// - `uiFontFamily`：界面字体。字体装没装是**本机事实**（两台桌面装的字体都可能不同），
+///   同步到别的设备只会静默回退成默认栈 —— 比终端字体 `fontFamily`（`Platform`）更进一步，
+///   连同类设备之间都不该互相影响。
 ///
 /// Platform（桌面一份、手机一份）：
 /// - `notificationSettings`（桌面通知）`mobileNotificationSettings`（手机通知）；
@@ -55,6 +58,8 @@ pub static SETTINGS_RULES: ScopeRules = ScopeRules {
         ("llmConfig", Scope::Local),
         ("mobileBackgroundSettings", Scope::Local),
         ("showMascot", Scope::Local),
+        // 界面字体：装没装是本机事实，同步过去只会静默回退（理由见上方文档注释）。
+        ("uiFontFamily", Scope::Local),
         // 「这个设备允许谁读 / 改记忆」是本机安全授权，不能跟着云同步扩散到其它设备。
         ("memorySettings/mcpAccess", Scope::Local),
         ("memorySettings/mcpSubagentAccess", Scope::Local),

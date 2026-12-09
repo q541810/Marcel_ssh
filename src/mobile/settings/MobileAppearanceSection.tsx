@@ -1,3 +1,4 @@
+import { useState } from "react";
 import {
   TERMINAL_FONT_SIZE_MAX,
   TERMINAL_FONT_SIZE_MIN,
@@ -8,6 +9,11 @@ import Toggle from "@/components/ui/Toggle";
 import { MobileSettingRow } from "./MobileSettingRow";
 import { UiThemeEditor } from "@/components/settings/UiThemeEditor";
 import { FontFamilyPicker } from "@/components/settings/FontFamilyPicker";
+import { UiFontPicker } from "@/components/settings/UiFontPicker";
+import {
+  FontTargetSwitch,
+  type FontTarget,
+} from "@/components/settings/FontTargetSwitch";
 
 /** Touch-first terminal appearance settings for the mobile shell. */
 export function MobileAppearanceSection() {
@@ -20,6 +26,7 @@ export function MobileAppearanceSection() {
   } = useLiveSettingsPatch();
   const colors = preview?.terminalColors ?? liveSettings.terminalColors;
   const uiTheme = preview?.uiTheme ?? liveSettings.uiTheme;
+  const [fontTarget, setFontTarget] = useState<FontTarget>("terminal");
 
   const applyFontSize = (fontSize: number) => {
     liveUpdate({ fontSize });
@@ -67,18 +74,33 @@ export function MobileAppearanceSection() {
         />
       </MobileSettingRow>
 
-      {/* Font family */}
+      {/* 字体：终端 / 界面（界面字体在手机上只有「跟随系统」，安卓装不了自定义字体） */}
       <MobileSettingRow
-        label="终端字体"
-        description="只影响终端；Nerd Fonts 图标已内置"
+        label="字体"
+        description={
+          fontTarget === "terminal"
+            ? "只影响终端；Nerd Fonts 图标已内置"
+            : "影响界面文字；手机系统字体由系统决定，装不了自定义字体"
+        }
       >
-        <FontFamilyPicker
-          variant="mobile"
-          value={preview?.fontFamily ?? liveSettings.fontFamily}
-          fontSize={preview?.fontSize ?? liveSettings.fontSize}
-          terminalColors={colors}
-          onChange={(fontFamily) => liveUpdate({ fontFamily })}
-        />
+        <div className="flex flex-col gap-2 pt-1">
+          <FontTargetSwitch value={fontTarget} onChange={setFontTarget} />
+          {fontTarget === "terminal" ? (
+            <FontFamilyPicker
+              variant="mobile"
+              value={preview?.fontFamily ?? liveSettings.fontFamily}
+              fontSize={preview?.fontSize ?? liveSettings.fontSize}
+              terminalColors={colors}
+              onChange={(fontFamily) => liveUpdate({ fontFamily })}
+            />
+          ) : (
+            <UiFontPicker
+              variant="mobile"
+              value={preview?.uiFontFamily ?? liveSettings.uiFontFamily}
+              onChange={(uiFontFamily) => liveUpdate({ uiFontFamily })}
+            />
+          )}
+        </div>
       </MobileSettingRow>
 
       {/* 对话显示（原 display 分区，合并到外观以减少分区数量） */}

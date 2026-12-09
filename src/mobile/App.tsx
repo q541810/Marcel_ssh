@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { useSettingsStore } from '@/stores/settingsStore';
 import { useUiTheme } from '@/hooks/useUiTheme';
+import { useUiFont } from '@/hooks/useUiFont';
 import MobileTabBar from './MobileTabBar';
 import MobileTerminalHost from './MobileTerminalHost';
 import MobileAgentHost from './MobileAgentHost';
@@ -39,6 +40,8 @@ import { isMobileSettingsCategoryId } from './mobileSettingsModel';
 export default function MobileApp() {
   // 应用主题：与桌面共用同一套分区颜色 → CSS 变量（见 lib/uiTheme.ts）。
   useUiTheme();
+  // 界面字体：与桌面共用同一套字体栈 → --font-sans（见 lib/uiFont.ts）。
+  useUiFont();
   const [activeTab, setActiveTab] = useState<MobileTabId>(DEFAULT_MOBILE_TAB);
   // Dismissed-this-session guard so finishing onboarding hides it immediately
   // even before the settings write lands.

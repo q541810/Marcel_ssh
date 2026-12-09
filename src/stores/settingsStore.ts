@@ -123,6 +123,8 @@ const DEFAULT_SETTINGS: AppSettings = {
   terminalColors: DEFAULT_TERMINAL_COLORS,
   fontSize: 14,
   fontFamily: 'JetBrains Mono, Fira Code, Consolas, "Microsoft YaHei", monospace',
+  /** 空串 = 跟随系统默认栈（与后端默认值一致）。 */
+  uiFontFamily: '',
   defaultAgentMode: 'agent',
   llmRegistry: DEFAULT_LLM_REGISTRY,
   agentModeSettings: DEFAULT_AGENT_MODE_SETTINGS,

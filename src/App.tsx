@@ -27,6 +27,7 @@ import { initAgentQueue } from '@/stores/agentQueueStore';
 import { initSync } from '@/stores/syncStore';
 import { useSettingsStore } from '@/stores/settingsStore';
 import { useUiTheme } from '@/hooks/useUiTheme';
+import { useUiFont } from '@/hooks/useUiFont';
 import { useTaskStore } from '@/stores/taskStore';
 import { useSkillStore } from '@/stores/skillStore';
 import { usePluginStore } from '@/stores/pluginStore';
@@ -135,6 +136,8 @@ interface LiveWidthOverride {
 export default function App() {
   // 应用主题：设置变化时把分区颜色写到 <html>（见 lib/uiTheme.ts）。
   useUiTheme();
+  // 界面字体：设置变化时把字体栈写到 <html> 的 --font-sans（见 lib/uiFont.ts）。
+  useUiFont();
   const activeId = useViewStore((s) => s.activeId);
   const setActiveId = useViewStore((s) => s.setActiveId);
   const providers = useViewStore((s) => s.providers);

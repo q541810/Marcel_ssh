@@ -1115,6 +1115,13 @@ export interface AppSettings {
   terminalColors: TerminalColors;
   fontSize: number;
   fontFamily: string;
+  /**
+   * 界面字体（CSS 字体栈）。空串 = 跟随系统默认栈（`styles/globals.css` 的 `--font-sans`）。
+   *
+   * **不跨设备同步**（后端 `sync/scopes.rs` 标 `Local`）：字体装没装是本机事实，同步到别的
+   * 设备只会静默回退。语义定义与应用的唯一来源在 `lib/uiFont.ts`。
+   */
+  uiFontFamily: string;
   defaultAgentMode: string;
   /** 多渠道多模型注册表（渠道 / 模型 / 场景槽位）。取代旧 llmConfig。 */
   llmRegistry: LlmRegistry;

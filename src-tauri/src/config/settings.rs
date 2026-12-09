@@ -899,6 +899,13 @@ pub struct AppSettings {
     pub font_size: u16,
     #[serde(default = "default_font_family")]
     pub font_family: String,
+    /// 界面字体（CSS 字体栈）。空串 = 跟随系统默认栈（`globals.css` 的 `--font-sans`）。
+    ///
+    /// **不参与云端同步**（`sync/scopes.rs` 标 `Local`）：字体装没装是本机事实，同步到
+    /// 别的设备只会静默回退成默认栈。语义定义与应用的唯一来源在前端 `lib/uiFont.ts`，
+    /// 后端只负责持久化。
+    #[serde(default)]
+    pub ui_font_family: String,
     #[serde(default = "default_agent_mode_str")]
     pub default_agent_mode: String,
     #[serde(default = "default_llm_config")]
@@ -1076,6 +1083,8 @@ impl Default for AppSettings {
             // 于是「新装」和「读到没有该字段的旧配置」拿到不同默认值。
             font_size: default_font_size(),
             font_family: default_font_family(),
+            // 空串 = 跟随系统默认栈；与 serde 的 `#[serde(default)]` 一致（`serde_defaults_match_default_impl` 守着）。
+            ui_font_family: String::new(),
             default_agent_mode: default_agent_mode_str(),
             llm_config: default_llm_config(),
             llm_registry: LlmRegistry::default(),

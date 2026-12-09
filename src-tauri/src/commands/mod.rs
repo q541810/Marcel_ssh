@@ -5,6 +5,8 @@ pub mod agent_lifecycle;
 pub mod agent_policy;
 pub mod app_bootstrap;
 pub mod connections;
+/// 本机已安装字体的枚举（界面字体选择器用）。Android 恒返回空列表。
+pub mod fonts;
 pub mod job;
 pub mod keychain;
 pub mod market;

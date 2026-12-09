@@ -164,6 +164,7 @@ settings	terminalColors / red	shared
 settings	terminalColors / selectionBackground	shared
 settings	terminalColors / white	shared
 settings	terminalColors / yellow	shared
+settings	uiFontFamily	local
 settings	uiTheme / cornerRadius	shared
 settings	uiTheme / fontScale	shared
 settings	uiTheme / zones / bg	shared
