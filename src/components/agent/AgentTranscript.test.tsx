@@ -79,6 +79,42 @@ async function resizeContent() {
   });
 }
 describe('transcript follow ownership', () => {
+  // 「思考时往上滑会打架」的回归。旧实现两处坏：
+  //  1. 滚轮刚下去、浏览器还没滚（没有 scroll 事件）时新内容先到 → 判成「在底部」→
+  //     写回 scrollHeight，用户的滚动被吃掉、滚轮动画被掐死；
+  //  2. 那次程序化贴底顺手把「用户在滚」标记清成假 → 之后用户真的滚上去了也不认账，
+  //     永远判成在底部，每来一段内容就把视口拽回去。
+  it('滚轮刚上滑、新内容先到：不被拽回，且用户意图不被程序化贴底抹掉', async () => {
+    await render();
+    const node = geometry();
+    await act(async () => messages('a', 'grown'));
+    expect(node.scrollTop).toBe(1000);
+
+    // 手势开始：浏览器还没把这次滚动落到 scrollTop，也没有 scroll 事件。
+    await act(async () => { node.dispatchEvent(new WheelEvent('wheel', { deltaY: -120 })); });
+    Object.defineProperty(node, 'scrollHeight', { configurable: true, value: 1400 });
+    await act(async () => messages('a', 'streaming'));
+    expect(node.scrollTop).toBe(1000);
+
+    // 用户的滚动真的落下来了：此后新内容不许再把视口拽回去。
+    await act(async () => {
+      node.scrollTop = 700;
+      node.dispatchEvent(new Event('scroll'));
+    });
+    await act(async () => messages('a', 'more'));
+    await resizeContent();
+    expect(node.scrollTop).toBe(700);
+    expect(host.querySelector('[aria-label="回到底部"]')).not.toBeNull();
+
+    // 自己滑回底部：跟随恢复。
+    await act(async () => {
+      node.scrollTop = 1200;
+      node.dispatchEvent(new Event('scroll'));
+    });
+    await resizeContent();
+    expect(node.scrollTop).toBe(1400);
+  });
+
   it('follows large stream/async layout growth, but leaves a reader alone', async () => {
     await render();
     const node = geometry();

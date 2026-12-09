@@ -32,6 +32,7 @@ import type { AgentMessage as AgentMessageType } from '@/lib/types';
 import AgentMessage from '@/components/agent/AgentMessage';
 import ToolCallCard from '@/components/agent/ToolCallCard';
 import { TRANSIENT_REVEAL_DELAY_MS } from '@/components/agent/TransientReveal';
+import { USER_GESTURE_MS } from '@/lib/agentScroll';
 
 // 注意：不能写成 `selector?.(state) ?? state` —— 选择器取到 undefined 时会被
 // ?? 换成整个 state 对象，`hideThinkingDisplay` 于是变成真值，思考区整块不渲染，
@@ -220,6 +221,35 @@ describe('内嵌滚动区贴底跟随', () => {
 
     expect(box.scrollTop).toBe(box.scrollHeight);
     expect(el.textContent).toContain('思考中');
+  });
+
+  // 「思考时往上滑会打架」的回归：手势窗口。旧实现里滚轮刚下去、浏览器还没把这次
+  // 滚动落到 scrollTop（也就还没有 scroll 事件）时，下一段思考先到 → 判定仍是「在底部」
+  // → 一把写回 scrollHeight，用户的滚动被吃掉，滚轮动画也被脚本写 scrollTop 掐死。
+  it('思考区：滚轮刚上滑、下一段思考先到 —— 不被拽回底部，手势过后恢复跟随', () => {
+    const clock = vi.spyOn(performance, 'now').mockReturnValue(1_000);
+    try {
+      const { el, box } = thinkingScenario();
+      const boxEl = findBox(el, THINKING_BOX, '思考区滚动容器');
+      box.grow(600);
+      rerender(<AgentMessage message={assistantThinking(`第一段${'第二段'.repeat(300)}`)} />);
+      const top = box.scrollTop;
+      expect(top).toBe(box.scrollHeight);
+
+      // 手势开始：浏览器还没滚，所以既没有 scroll 事件、scrollTop 也没变。
+      act(() => { boxEl.dispatchEvent(new WheelEvent('wheel', { deltaY: -120 })); });
+      box.grow(200);
+      rerender(<AgentMessage message={assistantThinking(`第一段${'第二段'.repeat(400)}`)} />);
+      expect(box.scrollTop).toBe(top);
+
+      // 手势窗口过去、用户其实没往上滚：跟随必须恢复，不能永久停住。
+      clock.mockReturnValue(1_000 + USER_GESTURE_MS + 10);
+      box.grow(200);
+      rerender(<AgentMessage message={assistantThinking(`第一段${'第二段'.repeat(500)}`)} />);
+      expect(box.scrollTop).toBe(box.scrollHeight);
+    } finally {
+      clock.mockRestore();
+    }
   });
 
   it('思考区：用户上翻看历史时不被拽回底部', () => {

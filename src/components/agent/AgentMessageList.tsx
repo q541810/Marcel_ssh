@@ -4,7 +4,9 @@ import {
 } from 'react';
 import { Virtualizer, type VirtualizerHandle } from 'virtua';
 import type { AgentMessage } from '@/lib/types';
-import { isNearBottom } from '@/lib/agentScroll';
+import {
+  clearUserGesture, isGestureActive, isNearBottom, isUpwardScroll, markUserGesture,
+} from '@/lib/agentScroll';
 import { isTurnStart, segmentTurns } from '@/lib/agentTurnFold';
 import { messageMatchesId } from '@/lib/messageId';
 import { isTaskBusy } from '@/lib/agentStatus';
@@ -222,7 +224,8 @@ function MessageList({
   const listStart = useRef<HTMLDivElement>(null);
   const scrollRef = useRef<HTMLElement | null>(null);
   const { capture: captureFoldAnchor, cancel: cancelFoldAnchor, anchorKey: foldAnchorKey } = useFoldScrollAnchor(root, scrollRef, rows, visible);
-  const userScrolling = useAgentScrollIntent(scrollRef, visible);
+  const intent = useAgentScrollIntent(scrollRef, visible);
+  const lastScroll = useRef({ top: 0, height: 0 });
   const virtualizer = useRef<VirtualizerHandle>(null);
   const virtual = typeof ResizeObserver !== 'undefined';
   const [margin, setMargin] = useState(0);
@@ -284,14 +287,16 @@ function MessageList({
     // Continuous follow is a single write, not a persistent imperative scroll target.
     // Otherwise subsequent measurements can undo a user's wheel/touch scroll.
     cancelFoldAnchor();
+    // 用户手势进行中（滚轮 / 惯性）让路：脚本写 scrollTop 会掐死浏览器正在跑的滚动
+    // 动画，不让路就是「我往上滑、它往回拽」。也不替用户认领贴底状态。
+    if (isGestureActive(intent)) return;
     pinned.current = true;
-    userScrolling.current = false;
     if (scrollRef.current) scrollRef.current.scrollTop = scrollRef.current.scrollHeight;
-  }, [userScrolling, cancelFoldAnchor]);
+  }, [intent, cancelFoldAnchor]);
   const scrollToBottom = useCallback((behavior: ScrollBehavior = 'auto') => {
     cancelFoldAnchor();
     pinned.current = true;
-    userScrolling.current = false;
+    clearUserGesture(intent);
     if (virtualizer.current && slots.length) {
       // Jump over large histories; don't mount every intermediate row for an animation.
       const nearby = virtualizer.current.scrollSize - virtualizer.current.scrollOffset
@@ -301,7 +306,7 @@ function MessageList({
         align: 'end', smooth: behavior === 'smooth' && nearby && !reduceMotion,
       });
     } else if (scrollRef.current) scrollRef.current.scrollTop = scrollRef.current.scrollHeight;
-  }, [slots.length, userScrolling, cancelFoldAnchor]);
+  }, [slots.length, intent, cancelFoldAnchor]);
   const startJump = useMessageJump({ root, scrollRef, virtualizer, slots });
   const jumpToMessage = useCallback((id: string) => {
     // 被时间线卡吸收的续派行：落到卡片自己
@@ -317,11 +322,11 @@ function MessageList({
     }
     cancelFoldAnchor();
     pinned.current = false;
-    userScrolling.current = false;
+    clearUserGesture(intent);
     onManualLayout?.();
     startJump(target.id);
     return true;
-  }, [messages, derived, start, tailActive, conversationId, cancelFoldAnchor, userScrolling, onManualLayout, startJump]);
+  }, [messages, derived, start, tailActive, conversationId, cancelFoldAnchor, intent, onManualLayout, startJump]);
   useImperativeHandle(listRef, () => ({ scrollToBottom, followBottom, jumpToMessage }), [scrollToBottom, followBottom, jumpToMessage]);
 
   useIsomorphicLayoutEffect(() => {
@@ -341,8 +346,14 @@ function MessageList({
     observer?.observe(node);
     const onScroll = () => {
       if (!visible) return;
-      if (userScrolling.current) {
-        pinned.current = isNearBottom(node.scrollTop, node.clientHeight, node.scrollHeight);
+      const movedUp = isUpwardScroll(node.scrollTop, node.scrollHeight, lastScroll.current);
+      lastScroll.current = { top: node.scrollTop, height: node.scrollHeight };
+      // 用户没动过滚动：这次 scroll 是我们自己的贴底 / 虚拟列表的尺寸修正，别改跟随状态。
+      if (intent.current) {
+        if (movedUp) markUserGesture(intent);
+        pinned.current = !movedUp && isNearBottom(node.scrollTop, node.clientHeight, node.scrollHeight);
+        // 用户自己滑回底部：接管结束，之后虚拟列表的尺寸修正不再被当成「用户上滑」。
+        if (pinned.current) clearUserGesture(intent);
       }
       if (node.scrollTop <= TOP_MARGIN && !loadError) void latestLoad.current();
     };
@@ -352,7 +363,7 @@ function MessageList({
       observer?.disconnect();
       node.removeEventListener('scroll', onScroll);
     };
-  }, [virtual, visible, canLoad, loadError, userScrolling]);
+  }, [virtual, visible, canLoad, loadError, intent]);
 
   useIsomorphicLayoutEffect(() => {
     if (snapshot.current && scrollRef.current) {
@@ -600,7 +611,7 @@ function MessageList({
         const button = (event.target as Element).closest('button[aria-expanded]');
         if (!button) return;
         pinned.current = false;
-        userScrolling.current = false;
+        clearUserGesture(intent);
         onManualLayout?.();
         captureFoldAnchor(button);
       }}>
@@ -625,7 +636,7 @@ function MessageList({
           disabled={readOnlyLoading}
           onClick={() => {
             pinned.current = false;
-            userScrolling.current = false;
+            clearUserGesture(intent);
             void loadReadOnlyLater();
           }}>
           {readOnlyLoading ? '正在加载…' : '加载更新消息...'}

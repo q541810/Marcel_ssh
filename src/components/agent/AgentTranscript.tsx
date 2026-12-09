@@ -1,7 +1,10 @@
 import { memo, useCallback, useEffect, useMemo, useRef, useState, type MutableRefObject, type ReactNode } from 'react';
 import { ArrowDown } from 'lucide-react';
 import { useConversationStore } from '@/stores/conversationStore';
-import { isNearBottom, shouldAutoScroll, shouldShowScrollToBottomFab } from '@/lib/agentScroll';
+import {
+  clearUserGesture, isGestureActive, isNearBottom, isUpwardScroll, markUserGesture,
+  shouldAutoScroll, shouldShowScrollToBottomFab,
+} from '@/lib/agentScroll';
 import { MOBILE_MAX_RETAINED_VIEWS } from '@/lib/retainedViews';
 import type { AgentMessage } from '@/lib/types';
 import AgentMessageList, { type AgentMessageListHandle } from './AgentMessageList';
@@ -46,7 +49,7 @@ export default memo(function AgentTranscript({
   snapshot.current = messages;
   const loopRunning = useConversationLoopRunning(conversationId);
   const containerRef = useRef<HTMLDivElement>(null);
-  const userScrolling = useAgentScrollIntent(containerRef, visible);
+  const intent = useAgentScrollIntent(containerRef, visible);
   const contentRef = useRef<HTMLDivElement>(null);
   const listRef = useRef<AgentMessageListHandle | null>(null);
   const nearBottomRef = useRef(true);
@@ -82,35 +85,51 @@ export default memo(function AgentTranscript({
   const onManualLayout = useCallback(() => {
     // A disclosure is a reading action. Its header owns the viewport until the next scroll.
     nearBottomRef.current = false;
-    userScrolling.current = false;
+    clearUserGesture(intent);
     setNearBottom(false);
-  }, [userScrolling]);
+  }, [intent]);
 
+  /**
+   * 流式跟随：只在用户没接管时贴底，且手势窗口内让路 —— 脚本写 scrollTop 会掐死
+   * 浏览器正在进行的滚轮 / 惯性动画，不让路就是「我往上滑、它往回拽」。
+   * 它也**不替用户认领「在底部」**：贴底状态只由用户自己滑回去或显式要求来恢复。
+   */
+  const follow = useCallback(() => {
+    if (isGestureActive(intent)) return;
+    if (listRef.current) listRef.current.followBottom();
+    else if (containerRef.current) containerRef.current.scrollTop = containerRef.current.scrollHeight;
+  }, [intent]);
+
+  /** 用户显式要求回到底部（点「回到底部」）：接管被清掉，跟随恢复。 */
   const scrollToBottom = useCallback((behavior: ScrollBehavior = 'auto') => {
     const container = containerRef.current;
     if (!container) return;
-    userScrolling.current = false;
-    if (listRef.current) {
-      if (behavior === 'auto') listRef.current.followBottom();
-      else listRef.current.scrollToBottom(behavior);
-    }
+    clearUserGesture(intent);
+    if (listRef.current) listRef.current.scrollToBottom(behavior);
     else if (behavior === 'smooth') container.scrollTo({ top: container.scrollHeight, behavior });
     else container.scrollTop = container.scrollHeight;
     nearBottomRef.current = true;
     setNearBottom(true);
-  }, [userScrolling]);
+  }, [intent]);
 
   useEffect(() => {
     if (!visible) return;
     if (previousConversation.current !== conversationId) {
       previousConversation.current = conversationId;
       nearBottomRef.current = true;
+      clearUserGesture(intent);
     }
     if (!canInteract || !lastMessage) return;
-    if (!shouldAutoScroll(nearBottomRef.current, userJustSentRef.current)) return;
-    scrollToBottom();
-    userJustSentRef.current = false;
-  }, [visible, conversationId, canInteract, lastMessage, scrollToBottom, userJustSentRef]);
+    const justSent = userJustSentRef.current;
+    if (!shouldAutoScroll(nearBottomRef.current, justSent)) return;
+    if (justSent) {
+      // 自己发了消息：就是要跟着看新回复，接管作废。
+      userJustSentRef.current = false;
+      clearUserGesture(intent);
+      nearBottomRef.current = true;
+    }
+    follow();
+  }, [visible, conversationId, canInteract, lastMessage, follow, userJustSentRef, intent]);
 
   // Async Markdown, images, IME and composer growth all feed the same follow owner.
   useEffect(() => {
@@ -119,7 +138,7 @@ export default memo(function AgentTranscript({
     // 中间帧；若再套一层 rAF，每次内容变高/变矮（折叠动画、流式、拖宽）都会先画出一帧
     // 偏离底部的画面，下一帧再拉回，表现为上下抖动。
     const observer = new ResizeObserver(() => {
-      if (nearBottomRef.current) scrollToBottom();
+      if (nearBottomRef.current) follow();
       else if (containerRef.current) {
         const node = containerRef.current;
         setNearBottom(isNearBottom(node.scrollTop, node.clientHeight, node.scrollHeight));
@@ -128,7 +147,7 @@ export default memo(function AgentTranscript({
     if (containerRef.current) observer.observe(containerRef.current);
     if (contentRef.current) observer.observe(contentRef.current);
     return () => observer.disconnect();
-  }, [visible, scrollToBottom]);
+  }, [visible, follow]);
 
   return (
     <div className="relative flex-1 min-h-0 min-w-0">
@@ -139,13 +158,16 @@ export default memo(function AgentTranscript({
           const node = containerRef.current;
           if (!node || !visible) return;
           let near = isNearBottom(node.scrollTop, node.clientHeight, node.scrollHeight);
+          const movedUp = isUpwardScroll(node.scrollTop, node.scrollHeight, lastScroll.current);
+          lastScroll.current = { top: node.scrollTop, height: node.scrollHeight };
+          // 用户没动过滚动：这次 scroll 是我们自己的贴底 / 虚拟列表的尺寸修正，别改跟随状态。
+          if (!intent.current) { setNearBottom(near); return; }
           // 用户亲手上滑（内容没缩短）时立刻脱离贴底：否则离底 80px 内的小幅上滑
           // 仍算"在底部"，流式增高会把视口拽回去，表现为反复抽搐，必须拉出阈值才停。
-          const movedUp = node.scrollTop < lastScroll.current.top
-            && node.scrollHeight >= lastScroll.current.height;
-          lastScroll.current = { top: node.scrollTop, height: node.scrollHeight };
-          if (userScrolling.current && movedUp) near = false;
-          if (userScrolling.current) nearBottomRef.current = near;
+          if (movedUp) { markUserGesture(intent); near = false; }
+          nearBottomRef.current = near;
+          // 用户自己滑回底部：接管结束，之后的程序化修正不再被当成「用户上滑」。
+          if (near) clearUserGesture(intent);
           setNearBottom(near);
         }}
       >
