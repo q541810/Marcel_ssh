@@ -11,6 +11,13 @@ use crate::AppState;
 /// 构建与清理共用同一前缀，避免多轮累积污染 history。
 pub(crate) const PLAN_CONTEXT_PREFIX: &str = "当前计划:";
 
+/// 最后一步真正完成后附在工具返回里的收尾提醒。
+///
+/// 系统提示词已经要求最终回复自足，但计划完成是模型最容易在这里直接结束的
+/// 时机：它可能刚在工具调用前写过总结，随后只调一次 update_plan_item 就收场。
+/// 因此在最有效的时机再提醒一次，且只提醒「本次更新让计划进入终态」这一回。
+const PLAN_COMPLETION_REMINDER: &str = "计划已全部收尾。请现在给出最终回复：哪怕你上面已经完成了任务的回答，收尾时你也要再说一遍。因为上面的消息都会被折叠，用户看不到。请把任务结果、结论、改动和交付物重新说完整，不要只回复“已完成”或“见上文”。";
+
 /// 是否是「计划上下文注入」——每轮开头由 agent loop 生成、随请求临时插入的那条
 /// 消息，**不属于会话历史**。
 ///
@@ -311,11 +318,15 @@ fn take_plan_finish_reminder(has_plan: bool, plan: Option<&mut AgentTaskPlan>) -
 }
 
 /// Dispatch plan-related tool output metadata after a tool executes.
+///
+/// `tool_output` 会被原地追加计划完成提醒；返回值仍只用于需要**覆盖**原输出的
+/// 场景（反思拦截 / plan 不存在），避免把「步骤 X 已完成」冲掉。
 pub(crate) async fn handle_plan_tool_output(
     tool_name: &str,
     _tool_call_id: &str,
     task_id: &str,
     meta: &serde_json::Value,
+    tool_output: &mut String,
     app: &AppHandle,
     state: &AppState,
 ) -> Option<String> {
@@ -374,7 +385,8 @@ pub(crate) async fn handle_plan_tool_output(
                 .unwrap_or("")
                 .to_string();
             let error = meta.get("error").and_then(|v| v.as_str()).map(String::from);
-            handle_update_plan_item(app, state, task_id, &item_id, &status, &error).await
+            handle_update_plan_item(app, state, task_id, &item_id, &status, &error, tool_output)
+                .await
         }
         _ => None,
     }
@@ -470,8 +482,8 @@ pub(crate) async fn handle_create_plan(
 
 /// Process `update_plan_item` tool output: update item status, advance index, emit events.
 ///
-/// 返回 `Option<String>`：如果触发反思拦截，返回反思提醒文本（需追加到 tool output
-/// 给 LLM）。否则返回 `None`。
+/// 返回 `Option<String>`：如果触发反思拦截，返回反思提醒文本（用于覆盖 tool
+/// output）。否则返回 `None`，并把计划完成提醒追加到 `tool_output`。
 ///
 /// 反思拦截逻辑：
 /// - 当本次 update 把某个 item 改为终态（completed/failed/skipped）后，所有 item
@@ -487,6 +499,7 @@ pub(crate) async fn handle_update_plan_item(
     item_id: &str,
     status: &str,
     error: &Option<String>,
+    tool_output: &mut String,
 ) -> Option<String> {
     let mut plans = state.plans.write();
     let plan = match plans.get_mut(task_id) {
@@ -499,6 +512,9 @@ pub(crate) async fn handle_update_plan_item(
         return None;
     };
     let total = plan.items.len();
+    // 只提醒「本次更新让计划进入终态」这一回；重复把已完成的步骤再标一次
+    // completed 不该再把同一段收尾指令塞给模型。
+    let was_plan_complete = is_plan_complete(plan);
 
     let new_status = match status {
         "completed" => PlanItemStatus::Completed,
@@ -645,10 +661,17 @@ pub(crate) async fn handle_update_plan_item(
         );
     }
 
+    let completion_reminder = plan_completion_reminder(was_plan_complete, plan, status);
     // NLL: plan 的最后一次使用已结束，释放对 plans 的写锁借用
     drop(plans);
     if let Some(p) = state.plans.read().get(task_id) {
         persist_plan(state, task_id, p);
+    }
+    if let Some(reminder) = completion_reminder {
+        if !tool_output.is_empty() {
+            tool_output.push_str("\n\n");
+        }
+        tool_output.push_str(reminder);
     }
     None
 }
@@ -681,6 +704,21 @@ fn is_plan_complete(plan: &AgentTaskPlan) -> bool {
     plan.items
         .iter()
         .all(|item| is_terminal_status(&item.status))
+}
+
+/// 只有「本次把最后一项标为 completed，且计划因此进入终态」才提醒。
+/// failed / skipped 也会让计划收尾，但用户明确要的是最后一步完成成功后的提醒；
+/// 反思拦截会在调用本函数前直接返回，因此被回滚的那次不会走到这里。
+fn plan_completion_reminder(
+    was_plan_complete: bool,
+    plan: &AgentTaskPlan,
+    status: &str,
+) -> Option<&'static str> {
+    if !was_plan_complete && status == "completed" && is_plan_complete(plan) {
+        Some(PLAN_COMPLETION_REMINDER)
+    } else {
+        None
+    }
 }
 
 /// 处理 `edit_plan` 工具输出：按 ops 批量调整 plan 结构（增删改 item）。
@@ -827,6 +865,29 @@ mod tests {
             next_item_seq: statuses.len() + 1,
             reflection_reminded: false,
         }
+    }
+
+    #[test]
+    fn completion_reminder_only_when_completed_update_finishes_plan() {
+        let plan = plan_with(&[PlanItemStatus::Completed, PlanItemStatus::Completed]);
+        let reminder = plan_completion_reminder(false, &plan, "completed").expect("应提醒");
+        assert!(reminder.contains("哪怕你上面已经完成了任务的回答"));
+        assert!(reminder.contains("因为上面的消息都会被折叠，用户看不到"));
+
+        assert_eq!(plan_completion_reminder(false, &plan, "failed"), None);
+        assert_eq!(plan_completion_reminder(false, &plan, "skipped"), None);
+        assert_eq!(plan_completion_reminder(false, &plan, "in_progress"), None);
+        assert_eq!(
+            plan_completion_reminder(true, &plan, "completed"),
+            None,
+            "重复标记已完成的计划不再提醒"
+        );
+    }
+
+    #[test]
+    fn completion_reminder_stays_silent_while_plan_is_unfinished() {
+        let plan = plan_with(&[PlanItemStatus::Completed, PlanItemStatus::Pending]);
+        assert_eq!(plan_completion_reminder(false, &plan, "completed"), None);
     }
 
     /// 计划还有非终态项 → 提醒一次（并把未收尾的步骤列出来）；置位之后再问就

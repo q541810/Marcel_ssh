@@ -28,7 +28,7 @@ use crate::agent::conversation::{ConversationDb, HistorySnapshot};
 use crate::agent::conversation_persister::PromptOrigin;
 use crate::agent::interaction::{AgentInteractionManager, AGENT_INTERACTION_EVENT};
 use crate::agent::manager::{stop_task_cascade, AgentManager, AgentRole, AgentSpec};
-use crate::agent::task::{AgentMode, AgentStatus, AgentTask};
+use crate::agent::task::{AgentMode, AgentStatus, AgentTask, PlanItemStatus};
 use crate::command_exec::executor::{ExecExit, ExecOutcome, ExecTransport};
 use crate::command_exec::{CancelReason, CommandExecutionManager, CommandTicket};
 use crate::config::settings::{AppSettings, NotificationSettings};
@@ -2995,6 +2995,175 @@ fn main_request_messages(request: &Value) -> Result<&Vec<Value>, String> {
         "主 agent 的工具集里应有 suggest_next",
     )?;
     Ok(messages)
+}
+
+fn plan_request_messages(request: &Value) -> Result<&Vec<Value>, String> {
+    let messages = main_request_messages(request)?;
+    require(
+        request["tools"].as_array().is_some_and(|tools| {
+            ["create_plan", "update_plan_item"]
+                .iter()
+                .all(|name| tools.iter().any(|tool| tool["function"]["name"] == *name))
+        }),
+        "主 agent 的工具集里应有计划工具",
+    )?;
+    Ok(messages)
+}
+
+fn tool_content<'a>(messages: &'a [Value], call_id: &str) -> Result<&'a str, String> {
+    messages
+        .iter()
+        .find(|message| message["role"] == "tool" && message["tool_call_id"] == call_id)
+        .and_then(|message| message["content"].as_str())
+        .ok_or_else(|| format!("missing tool result for {call_id}"))
+}
+
+const PLAN_PROMPT: &str = "完成两步检查并给出总结";
+const PLAN_FINAL: &str = "两步检查均已完成，这是最终总结。";
+const PLAN_COMPLETION_HINT: &str = "哪怕你上面已经完成了任务的回答";
+
+#[test]
+fn scripted_production_loop_plan_completion_reminds_final_summary() {
+    let Scenario { dir, app, runtime } = build_scenario();
+    runtime.block_on(async {
+        let create_plan = json!({"items": [{"title": "第一步"}, {"title": "第二步"}]});
+        let complete_first = json!({"item_id": "1", "status": "completed"});
+        let complete_last = json!({"item_id": "2", "status": "completed"});
+        let model = ScriptedModel::start(vec![
+            ModelStep {
+                label: "create plan",
+                check: Box::new(|request| {
+                    let messages = plan_request_messages(request)?;
+                    require(
+                        messages
+                            .last()
+                            .is_some_and(|m| is_stamped_prompt(m, PLAN_PROMPT)),
+                        "missing plan prompt",
+                    )
+                }),
+                frames: tool_call_frames("plan-create", "create_plan", &create_plan),
+                error_status: None,
+                abort_stream: false,
+            },
+            ModelStep {
+                label: "plan created",
+                check: Box::new(|request| {
+                    let messages = plan_request_messages(request)?;
+                    require(
+                        tool_content(messages, "plan-create")?.starts_with("计划已创建"),
+                        "create_plan result missing",
+                    )
+                }),
+                frames: tool_call_frames("plan-update-1", "update_plan_item", &complete_first),
+                error_status: None,
+                abort_stream: false,
+            },
+            ModelStep {
+                label: "complete first item",
+                check: Box::new(|request| {
+                    let messages = plan_request_messages(request)?;
+                    let content = tool_content(messages, "plan-update-1")?;
+                    require(content == "步骤 1 已完成", "first item output changed")?;
+                    require(
+                        !content.contains(PLAN_COMPLETION_HINT),
+                        "非最后一步不应催最终总结",
+                    )
+                }),
+                frames: tool_call_frames("plan-update-2", "update_plan_item", &complete_last),
+                error_status: None,
+                abort_stream: false,
+            },
+            ModelStep {
+                label: "last item reflection interception",
+                check: Box::new(|request| {
+                    let messages = plan_request_messages(request)?;
+                    let content = tool_content(messages, "plan-update-2")?;
+                    require(
+                        content.contains("操作已被系统拦截"),
+                        "最后一步的第一次完成应触发反思拦截",
+                    )?;
+                    require(
+                        !content.contains(PLAN_COMPLETION_HINT),
+                        "被回滚的完成操作不应催最终总结",
+                    )
+                }),
+                frames: tool_call_frames("plan-update-2-retry", "update_plan_item", &complete_last),
+                error_status: None,
+                abort_stream: false,
+            },
+            ModelStep {
+                label: "accepted plan completion",
+                check: Box::new(|request| {
+                    let messages = plan_request_messages(request)?;
+                    let content = tool_content(messages, "plan-update-2-retry")?;
+                    require(
+                        content.starts_with("步骤 2 已完成\n\n"),
+                        "完成提醒不能覆盖原工具返回",
+                    )?;
+                    require(
+                        content.contains(PLAN_COMPLETION_HINT),
+                        "最后一步成功后应提醒重新总结",
+                    )?;
+                    require(
+                        content.contains("因为上面的消息都会被折叠，用户看不到"),
+                        "提醒必须说明折叠原因",
+                    )
+                }),
+                frames: text_frames(PLAN_FINAL),
+                error_status: None,
+                abort_stream: false,
+            },
+        ])
+        .await;
+        let state = isolated_state(
+            dir.path(),
+            &model.base_url,
+            Arc::new(ScriptedExec::default()),
+        );
+        app.manage(state.clone());
+        state
+            .ssh_manager
+            .register_loopback_session(CARD_SESSION)
+            .await;
+        let conversation = state
+            .conversation_db
+            .create_conversation("scripted-connection", "plan")
+            .unwrap();
+        let handle = AgentManager::new(state.clone())
+            .spawn(
+                app.handle(),
+                main_spec("scripted-plan", &conversation.id, PLAN_PROMPT),
+            )
+            .await
+            .unwrap();
+        let result = tokio::time::timeout(DEADLINE, handle.join())
+            .await
+            .expect("plan round completed");
+        model.assert_no_errors();
+        assert_eq!(result.as_deref(), Some(PLAN_FINAL));
+        assert!(state.plans.read()["scripted-plan"]
+            .items
+            .iter()
+            .all(|item| item.status == PlanItemStatus::Completed));
+        let rows = state
+            .conversation_db
+            .load_messages(&conversation.id)
+            .unwrap();
+        assert!(rows.iter().any(|row| {
+            row.role.as_str() == "tool"
+                && row.content.starts_with("步骤 2 已完成\n\n")
+                && row.content.contains(PLAN_COMPLETION_HINT)
+        }));
+        model.assert_consumed();
+    });
+    drop(runtime);
+    #[allow(deprecated)]
+    let managed_state = app
+        .unmanage::<AppState>()
+        .expect("unmanage isolated AppState");
+    drop(managed_state);
+    drop(app);
+    dir.close().expect("remove the isolated scenario directory");
 }
 
 #[test]

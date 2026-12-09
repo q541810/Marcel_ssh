@@ -468,7 +468,16 @@ async fn execute_single_tool(
     } else {
         // Handle plan-related tool outputs if not cancelled
         let plan_override = if let Some(ref meta) = exec.metadata {
-            handle_plan_tool_output(&tc.name, &tc.id, task_id, meta, app, state).await
+            handle_plan_tool_output(
+                &tc.name,
+                &tc.id,
+                task_id,
+                meta,
+                &mut exec.output,
+                app,
+                state,
+            )
+            .await
         } else {
             None
         };
