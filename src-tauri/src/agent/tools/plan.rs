@@ -64,10 +64,10 @@ impl AgentTool for CreatePlanTool {
     }
 
     fn description(&self) -> &str {
-        "Create a structured step-by-step plan for a complex task. Call this \
-         FIRST when the user's request involves multiple steps (e.g. 'deploy a \
-         web app', 'set up a server'). The plan will be shown to the user as a \
-         todolist for tracking progress."
+        "Create a user-visible progress checklist when the user asks to track progress \
+         or a complex task has dependencies or milestones worth tracking. Once the scope is clear, \
+         create it before making changes. A request for an article, answer, analysis \
+         or written plan alone does not require a checklist."
     }
 
     fn parameters_schema(&self) -> serde_json::Value {
@@ -75,7 +75,9 @@ impl AgentTool for CreatePlanTool {
             "type": "object",
             "properties": {
                 "acceptance_criteria": criteria_schema(
-                    "For tasks with concrete deliverables, list observable outcomes for the whole task derived from the user's request. Do not repeat steps or add scope."
+                    "Optional. Omit for content alone. For requested operations, list observable \
+                     outcomes covering the full requested scope, without repeating steps or adding \
+                     scope. For writing and saving an article, include only the saved file's location and contents."
                 ),
                 "items": {
                     "type": "array",
@@ -324,7 +326,7 @@ impl AgentTool for EditPlanTool {
                                 "description": "Operation type"
                             },
                             "acceptance_criteria": criteria_schema(
-                                "Required for set_acceptance_criteria. Supply the full revised list, including unchanged outcomes. An empty list explicitly clears all criteria."
+                                "Required for set_acceptance_criteria. Use the same criteria as create_plan. Supply the full revised list, including unchanged outcomes. An empty list explicitly clears all criteria."
                             ),
                             "after_item_id": {
                                 "type": "string",
@@ -447,6 +449,17 @@ impl AgentTool for EditPlanTool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn progress_tracking_does_not_require_acceptance_criteria() {
+        let tool = CreatePlanTool::new();
+        let schema = tool.parameters_schema();
+        assert_eq!(schema["required"], json!(["items"]));
+        assert!(schema["properties"]["acceptance_criteria"]["description"]
+            .as_str()
+            .unwrap()
+            .contains("Omit for content alone"));
+    }
 
     #[test]
     fn criteria_distinguish_explicit_clear_from_invalid_replacements() {
