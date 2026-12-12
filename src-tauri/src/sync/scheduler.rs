@@ -19,6 +19,8 @@ pub struct Timing {
     pub gate: Duration,
     /// 本机改动的防抖。
     pub debounce: Duration,
+    /// SSH 通知只需合并同批文件，无需等本机编辑停下。
+    pub remote_delay: Duration,
     /// 连续改动时防抖最多推迟多久（拖滑块这种会不停触发）。
     pub debounce_max: Duration,
     /// 有数据往来后提前复查，无新数据时逐步回到空闲周期。
@@ -35,7 +37,8 @@ impl Default for Timing {
     fn default() -> Self {
         Timing {
             gate: Duration::from_secs(15),
-            debounce: Duration::from_millis(500),
+            debounce: Duration::from_millis(150),
+            remote_delay: Duration::from_millis(50),
             debounce_max: Duration::from_secs(5),
             active: Duration::from_secs(10),
             periodic: Duration::from_secs(60),
@@ -54,6 +57,7 @@ pub struct Scheduler {
     dirty_since: Option<Instant>,
     last_change: Option<Instant>,
     next_full: Option<Instant>,
+    next_remote: Option<Instant>,
     interval: Duration,
     backoff: Option<Duration>,
     retry_at: Option<Instant>,
@@ -68,6 +72,7 @@ impl Scheduler {
             dirty_since: None,
             last_change: None,
             next_full: None,
+            next_remote: None,
             interval: timing.periodic,
             backoff: None,
             retry_at: None,
@@ -90,6 +95,7 @@ impl Scheduler {
         self.backoff = None;
         self.retry_at = None;
         self.next_full = enabled.then(|| now + self.timing.periodic);
+        self.next_remote = None;
         self.interval = self.timing.periodic;
         if enabled {
             self.ready = true;
@@ -101,9 +107,10 @@ impl Scheduler {
         self.last_change = Some(now);
     }
 
-    /// 合并同一批远端写入。只提前完整轮次，不能压过启动闸门、失败退避或已经排好的追平。
+    /// 从第一条通知计时，连续通知也不会饿死定时检查。
     pub fn on_remote_change(&mut self, now: Instant) {
-        self.advance_full(now + self.timing.debounce);
+        self.next_remote
+            .get_or_insert(now + self.timing.remote_delay);
     }
 
     fn dirty_deadline(&self) -> Option<Instant> {
@@ -118,7 +125,7 @@ impl Scheduler {
         }
         let floor = self.retry_at;
         let clamp = |t: Instant| floor.map_or(t, |f| t.max(f));
-        let candidates = [self.next_full, self.dirty_deadline()];
+        let candidates = [self.next_full, self.next_remote, self.dirty_deadline()];
         candidates.into_iter().flatten().map(clamp).min()
     }
 
@@ -139,6 +146,10 @@ impl Scheduler {
             self.last_change = None;
             return Some(RoundKind::Full);
         }
+        if self.next_remote.is_some_and(|t| now >= t) {
+            self.next_remote = None;
+            return Some(RoundKind::Remote);
+        }
         if self.dirty_deadline().is_some_and(|t| now >= t) {
             self.dirty_since = None;
             self.last_change = None;
@@ -149,8 +160,9 @@ impl Scheduler {
 
     /// 一轮跑完（不论谁触发的）。失败按指数退避，成功重新计时。
     pub fn after_round(&mut self, kind: RoundKind, ok: bool, now: Instant) {
-        if kind == RoundKind::Full {
-            // 完整一轮在开头就捕获过所有本机改动：防抖待办到此为止。
+        if kind != RoundKind::Local {
+            // 完整轮次和通知轮次都会先捕获所有本机改动，且已处理之前积累的通知。
+            self.next_remote = None;
             // 不清的话，退避期间攒下的脏标记会在成功之后把下一轮提前到「别处改了东西」的时刻，
             // 白跑一轮（内容为空，但会碰网络）。
             self.dirty_since = None;
@@ -206,6 +218,7 @@ mod tests {
         Timing {
             gate: Duration::from_secs(15),
             debounce: Duration::from_secs(2),
+            remote_delay: Duration::from_secs(2),
             debounce_max: Duration::from_secs(10),
             active: Duration::from_secs(10),
             periodic: Duration::from_secs(60),
@@ -280,8 +293,8 @@ mod tests {
         s.reset(true, t);
         s.on_remote_change(at(t, 1));
         s.on_remote_change(at(t, 2));
-        assert_eq!(s.take_due(at(t, 3)), Some(RoundKind::Full));
-        s.after_round(RoundKind::Full, false, at(t, 3));
+        assert_eq!(s.take_due(at(t, 3)), Some(RoundKind::Remote));
+        s.after_round(RoundKind::Remote, false, at(t, 3));
         s.on_remote_change(at(t, 4));
         assert_eq!(s.next_wake(), Some(at(t, 8)));
         assert_eq!(s.take_due(at(t, 7)), None);
@@ -291,12 +304,38 @@ mod tests {
     }
 
     #[test]
+    fn remote_bursts_do_not_move_the_full_check_or_consume_local_uploads_early() {
+        let t = Instant::now();
+        let mut s = Scheduler::new(Timing::default(), t);
+        s.reset(true, t);
+        s.on_remote_change(t);
+        s.on_remote_change(t + Duration::from_millis(40));
+        let due = t + Duration::from_millis(50);
+        assert_eq!(s.next_wake(), Some(due));
+        assert_eq!(s.take_due(due), Some(RoundKind::Remote));
+        s.after_round(RoundKind::Remote, true, due);
+        assert_eq!(s.next_wake(), Some(at(t, 60)));
+
+        s.on_local_change(at(t, 1));
+        s.on_remote_change(at(t, 1) + Duration::from_millis(120));
+        let upload = at(t, 1) + Duration::from_millis(150);
+        assert_eq!(s.take_due(upload), Some(RoundKind::Local));
+        s.after_round(RoundKind::Local, true, upload);
+        assert_eq!(s.take_due(at(t, 2)), Some(RoundKind::Remote));
+        s.after_round(RoundKind::Remote, true, at(t, 2));
+        s.on_remote_change(at(t, 60));
+        assert_eq!(s.take_due(at(t, 60)), Some(RoundKind::Full));
+        s.after_round(RoundKind::Full, true, at(t, 60));
+        assert_eq!(s.next_wake(), Some(at(t, 120)));
+    }
+
+    #[test]
     fn defaults_upload_promptly_then_slow_down_after_idle_rounds() {
         let t = Instant::now();
         let mut s = Scheduler::new(Timing::default(), t);
         s.reset(true, t);
         s.on_local_change(t);
-        assert_eq!(s.next_wake(), Some(t + Duration::from_millis(500)));
+        assert_eq!(s.next_wake(), Some(t + Duration::from_millis(150)));
         for second in 1..=5 {
             s.on_local_change(at(t, second));
         }

@@ -1894,6 +1894,7 @@ async fn actor_uploads_local_changes_after_the_debounce_and_syncs_on_demand() {
     let timing = Timing {
         gate: Duration::from_millis(300),
         debounce: Duration::from_millis(60),
+        remote_delay: Duration::from_millis(50),
         debounce_max: Duration::from_millis(400),
         active: Duration::from_millis(100),
         periodic: Duration::from_millis(250),
@@ -1977,6 +1978,7 @@ async fn actor_gate_waits_for_the_frontend_then_a_fallback_runs_the_first_round(
     let timing = Timing {
         gate: Duration::from_millis(500),
         debounce: Duration::from_millis(50),
+        remote_delay: Duration::from_millis(50),
         debounce_max: Duration::from_millis(200),
         active: Duration::from_millis(50),
         periodic: Duration::from_millis(100),
@@ -3642,6 +3644,7 @@ async fn the_actor_keeps_catching_up_without_waiting_for_the_periodic_timer() {
     let timing = Timing {
         gate: Duration::from_millis(100),
         debounce: Duration::from_millis(60),
+        remote_delay: Duration::from_millis(50),
         debounce_max: Duration::from_millis(400),
         active: Duration::from_secs(600),
         periodic: Duration::from_secs(600),

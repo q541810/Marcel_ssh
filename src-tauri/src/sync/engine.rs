@@ -138,6 +138,8 @@ impl SharedView {
 pub enum RoundKind {
     /// 完整一轮：捕获 → 上传 → 拉取 → 落地 → 压缩。
     Full,
+    /// 通知触发：地址明确时只查询相关目录，保留原定完整检查。
+    Remote,
     /// 本机改动触发：只捕获并上传，不碰网络上别人的数据。
     Local,
 }
@@ -592,7 +594,7 @@ impl SyncEngine {
         match &result {
             Ok(()) => {
                 self.last_error = None;
-                if kind == RoundKind::Full {
+                if kind != RoundKind::Local {
                     self.ledger.st.last_sync_at = Some(self.now_rfc3339());
                     self.ledger.dirty.state = true;
                 }
