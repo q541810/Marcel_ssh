@@ -73,6 +73,20 @@ export function needsAttention(state: SyncStatus['state'] | undefined | null): b
   return state === 'error' || state === 'needsConfirm' || state === 'needsUpgrade';
 }
 
+/** 存储选择和已开启状态共用。只在后端确认后显示监听中。 */
+export function describeSyncDelivery(kind: StorageKind, mode: 'setup' | 'listening' | 'periodic'): string {
+  if (kind === 'webDav') {
+    return '使用 WebDAV 时，本应用不接收主动通知。空闲时约每分钟检查一次，回到前台也会检查。';
+  }
+  if (mode === 'listening') {
+    return 'SSH 监听中。收到其他设备的更新通知后会尽快检查，同时保留定时检查。';
+  }
+  if (mode === 'setup') {
+    return '为及时收到更新通知，应用会尝试通过 SSH 临时运行监听程序。需要 Linux、Python 3 和执行命令的权限，缺少这些条件仍能定时同步。';
+  }
+  return '定时检查中，空闲时约每分钟一次。SSH 监听需要 Linux、Python 3 和执行命令的权限。';
+}
+
 /**
  * 存放位置的一行描述：「WebDAV · dav.jianguoyun.com · marcel-sync」。
  * 只给人看，不含账号和密码。SFTP 要靠连接名字，所以调用方把已保存连接的显示名传进来。

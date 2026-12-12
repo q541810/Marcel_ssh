@@ -9,6 +9,7 @@ import { isDebugConnection } from '@/lib/debugServer';
 import { formatConnLabel } from '@/lib/privacy';
 import {
   DEFAULT_SYNC_ROOT,
+  describeSyncDelivery,
   isJianguoyunUrl,
   type StorageKind,
   type WizardAction,
@@ -83,6 +84,7 @@ export function StorageForm({
           ariaLabel="同步数据存放位置"
           disabled={disabled}
         />
+        <Hint>{describeSyncDelivery(kind, 'setup')}</Hint>
       </div>
 
       {kind === 'webDav' ? (

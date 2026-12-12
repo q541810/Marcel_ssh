@@ -273,6 +273,8 @@ describe.each<SyncVariant>(['desktop', 'mobile'])('SyncPanel（%s）', (variant)
 
     it('先测试连接、通过后才能开启；坚果云给出针对性提示', async () => {
       await openCreate();
+      expect(bodyText()).toContain('使用 WebDAV 时，本应用不接收主动通知');
+      expect(bodyText()).toContain('空闲时约每分钟检查一次');
       expect(bodyText()).toContain('https://dav.jianguoyun.com/dav/'); // 占位 / 提示
       const submit = () => buttons().filter((b) => b.textContent === '开启同步').pop()!;
       expect(submit().disabled).toBe(true);
@@ -354,6 +356,8 @@ describe.each<SyncVariant>(['desktop', 'mobile'])('SyncPanel（%s）', (variant)
     it('SFTP：从已保存的服务器里选；私钥登录的服务器提示加入新设备时的做法', async () => {
       await openCreate();
       await click(findButton('我的服务器'));
+      expect(bodyText()).toContain('缺少这些条件仍能定时同步');
+      expect(bodyText()).not.toContain('使用 WebDAV 时');
       expect(bodyText()).toContain('选择一台已保存的服务器');
       // 选择 NAS（私钥登录）
       const trigger = Array.from(document.body.querySelectorAll('button')).find(
@@ -457,11 +461,27 @@ describe.each<SyncVariant>(['desktop', 'mobile'])('SyncPanel（%s）', (variant)
       await flush();
     }
 
+    it('SSH 仅在监听成功时显示主动通知，断线或旧版后端仍可正常同步', async () => {
+      const s = status({ storage: { kind: 'sftp', connectionId: 'c1', root: 'sync' } });
+      await mountEnabled(s);
+      expect(bodyText()).toContain('定时检查中');
+      expect(bodyText()).not.toContain('SSH 监听中');
+      act(() => useSyncStore.setState({ status: { ...s, remoteListening: true } }));
+      expect(bodyText()).toContain('SSH 监听中');
+      expect(bodyText()).toContain('保留定时检查');
+      act(() => useSyncStore.setState({ status: { ...s, remoteListening: false } }));
+      expect(bodyText()).toContain('定时检查中');
+      expect(bodyText()).not.toContain('同步出错');
+      expect(findButton('立即同步').disabled).toBe(false);
+    });
+
     it('状态行、存放位置、同步范围（三档都能点了，不再有「后续版本支持」）', async () => {
       await mountEnabled();
       const text = bodyText();
       expect(text).toContain('已同步 · 5 分钟前');
       expect(text).toContain('WebDAV · dav.jianguoyun.com · marcel-sync');
+      expect(text).toContain('空闲时约每分钟检查一次');
+      expect(text).not.toContain('SSH 监听中');
       expect(text).toContain('普通配置');
       expect(text).toContain('对话与记忆');
       expect(text).toContain('机密');

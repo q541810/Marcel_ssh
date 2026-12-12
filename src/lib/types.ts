@@ -1985,6 +1985,8 @@ export interface SyncStatus {
   deviceId: string | null;
   deviceName: string | null;
   storage: SyncStorageConfig | null;
+  /** 本机已收到 SSH 监听就绪确认。旧后端没有此字段时按定时检查展示。 */
+  remoteListening?: boolean;
   /** 等待确认的大量删除：每个同步源删了多少条。 */
   held: { source: string; count: number }[] | null;
   /** 本机三档开关。 */

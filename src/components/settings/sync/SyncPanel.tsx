@@ -1,7 +1,7 @@
 import { useEffect, useState, type ReactNode } from 'react';
 import { useSyncStore } from '@/stores/syncStore';
 import { useConnectionStore } from '@/stores/connectionStore';
-import { describeStorage, describeSyncStatus, type WizardMode } from '@/lib/syncModel';
+import { describeStorage, describeSyncDelivery, describeSyncStatus, type WizardMode } from '@/lib/syncModel';
 import type { SyncStatus } from '@/lib/types';
 import { getErrorMessage } from '@/lib/errors';
 import { SyncWizard } from './SyncWizard';
@@ -60,7 +60,12 @@ function StatusBlock({ variant, status, now }: { variant: SyncVariant; status: S
           {view.detail}
         </p>
       )}
-      {storageLine && <p className="break-all text-meta text-fg-tertiary">存放位置：{storageLine}</p>}
+      {storage && storageLine && (
+        <div className="space-y-1 text-meta leading-relaxed text-fg-secondary">
+          <p className="break-all text-fg-tertiary">存放位置：{storageLine}</p>
+          <p>{describeSyncDelivery(storage.kind, status.remoteListening ? 'listening' : 'periodic')}</p>
+        </div>
+      )}
       <div className="flex flex-wrap items-center gap-2">
         <SyncButton variant={variant} kind={status.state === 'error' ? 'primary' : 'secondary'} loading={busy} onClick={() => void run()}>
           {status.state === 'error' ? '重试' : '立即同步'}
