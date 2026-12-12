@@ -166,6 +166,16 @@ export default function PlanList() {
           {plan.items.map((item) => (
             <StepItem key={item.id} item={item} />
           ))}
+          {!!plan.acceptanceCriteria?.length && (
+            <section className="mx-1 mt-1 border-t border-edge-subtle/60 pt-1 text-meta">
+              <h4 className="font-medium leading-5 text-fg-secondary">验收标准</h4>
+              <ul className="list-disc pl-5 leading-5 text-fg-secondary marker:text-fg-tertiary">
+                {plan.acceptanceCriteria.map((goal, index) => (
+                  <li key={index} className="[overflow-wrap:anywhere]">{goal}</li>
+                ))}
+              </ul>
+            </section>
+          )}
         </div>
       )}
     </AgentContentBand>

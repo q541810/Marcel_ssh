@@ -206,6 +206,9 @@ pub struct PlanItem {
 pub struct AgentTaskPlan {
     pub task_id: String,
     pub items: Vec<PlanItem>,
+    /// 整份计划的预期结果，独立于步骤的增删、顺序和完成状态。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub acceptance_criteria: Vec<String>,
     pub current_index: usize,
     /// 下一个新增 item 的序号，用于生成 `item-{seq}` id。
     /// 删除 item 时不复用旧 id，避免 id 漂移导致 LLM 混淆。
@@ -414,6 +417,7 @@ mod tests {
             "nextItemSeq": 3
         }"#;
         let plan: AgentTaskPlan = serde_json::from_str(raw).expect("旧 plan 必须能恢复");
+        assert!(plan.acceptance_criteria.is_empty());
         assert_eq!(plan.items.len(), 2);
         assert_eq!(plan.items[1].title, "清理日志");
         assert_eq!(plan.items[1].status, PlanItemStatus::Pending);
@@ -435,6 +439,7 @@ mod tests {
                 error: None,
             }],
             current_index: 0,
+            acceptance_criteria: vec!["页面能打开".into()],
             next_item_seq: 2,
             reflection_reminded: true,
         };
@@ -444,6 +449,7 @@ mod tests {
             "运行时标记不该落盘：{json}"
         );
         let back: AgentTaskPlan = serde_json::from_str(&json).expect("deserialize");
+        assert_eq!(back.acceptance_criteria, plan.acceptance_criteria);
         assert!(!back.reflection_reminded);
         assert_eq!(back.items.len(), 1, "落盘往返不该动计划内容");
 

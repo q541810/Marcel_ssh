@@ -3,6 +3,7 @@ use serde_json::json;
 use tauri::AppHandle;
 
 use crate::agent::task::{AgentTaskPlan, PlanItem, PlanItemStatus};
+use crate::agent::tools::plan::acceptance_criteria;
 use crate::emit_event;
 use crate::llm::provider::{LlmMessage, LlmRole};
 use crate::AppState;
@@ -10,6 +11,12 @@ use crate::AppState;
 /// 每轮 agent loop 注入的「当前计划状态」system 消息前缀。
 /// 构建与清理共用同一前缀，避免多轮累积污染 history。
 pub(crate) const PLAN_CONTEXT_PREFIX: &str = "当前计划:";
+
+/// 直接回复和更新最后一步共用同一次验收提醒。验收标准由当前计划上下文提供。
+const PLAN_REVIEW: &str = "请在内部对照用户的原始请求和后续补充，结合计划中的验收标准（如有）逐项核对：\n\
+    - 计划有没有漏掉用户要求？每个目标有哪些实际工具结果支持？后续改动是否让这些证据失效？哪些操作已执行但效果仍未确认？\n\
+    - 按「任务验收」核对实际效果，证据充分的部分无需重做。存在遗漏或失败时，在授权范围内继续处理，必要时用 edit_plan 补充步骤。\n\
+    - 用 update_plan_item 收尾，已证实完成的标 completed，做不了或不再需要的标 failed 或 skipped 并说明原因。无法验证的部分在结论中说明，不要声称已验证。无需逐项汇报核对过程。";
 
 /// 最后一步真正完成后附在工具返回里的收尾提醒。
 ///
@@ -73,22 +80,17 @@ fn persist_plan(state: &AppState, task_id: &str, plan: &AgentTaskPlan) {
 
 /// Events emitted during agent planning and step execution.
 ///
-/// 所有变体都携带完整 `items` 和 `current_index`（全量推送），前端收到后
-/// 直接 `setPlan` 覆盖即可，无需增量合并，避免状态不一致。
+/// 事件只描述变更，所有变体统一由 `emit_plan_event` 附上整份计划快照。
 #[derive(Debug, Clone, Serialize)]
 #[serde(tag = "type", rename_all = "kebab-case")]
 pub(crate) enum PlanStreamEvent {
-    PlanCreated {
-        items: Vec<PlanItem>,
-    },
+    PlanCreated,
     #[serde(rename_all = "camelCase")]
     PlanItemStarted {
         item_id: String,
         title: String,
         index: usize,
         total: usize,
-        items: Vec<PlanItem>,
-        current_index: usize,
     },
     #[serde(rename_all = "camelCase")]
     PlanItemCompleted {
@@ -96,8 +98,6 @@ pub(crate) enum PlanStreamEvent {
         title: String,
         index: usize,
         total: usize,
-        items: Vec<PlanItem>,
-        current_index: usize,
     },
     #[serde(rename_all = "camelCase")]
     PlanItemFailed {
@@ -106,8 +106,6 @@ pub(crate) enum PlanStreamEvent {
         error: String,
         index: usize,
         total: usize,
-        items: Vec<PlanItem>,
-        current_index: usize,
     },
     #[serde(rename_all = "camelCase")]
     PlanItemSkipped {
@@ -115,24 +113,18 @@ pub(crate) enum PlanStreamEvent {
         title: String,
         index: usize,
         total: usize,
-        items: Vec<PlanItem>,
-        current_index: usize,
     },
     #[serde(rename_all = "camelCase")]
     PlanCompleted {
         completed: usize,
         total: usize,
         failed: usize,
-        items: Vec<PlanItem>,
-        current_index: usize,
     },
-    /// 计划结构被 edit_plan 工具调整（增删改 item）。
+    /// 计划步骤或验收标准被 edit_plan 工具调整。
     /// 整体替换 items，前端无需逐 op 渲染。
     #[serde(rename_all = "camelCase")]
     PlanEdited {
         ops: Vec<serde_json::Value>,
-        items: Vec<PlanItem>,
-        current_index: usize,
     },
 }
 
@@ -140,8 +132,26 @@ pub(crate) enum PlanStreamEvent {
 ///
 /// 不再推到 `agent://stream/`：stream listener 不处理 plan-* 事件，推过去
 /// 只会触发 `console.warn('[agent] unknown event type')` 污染控制台。
-fn emit_plan_event(app: &AppHandle, task_id: &str, event: &PlanStreamEvent) {
-    emit_event(app, &format!("agent://plan/{}", task_id), event);
+fn emit_plan_event(app: &AppHandle, task_id: &str, plan: &AgentTaskPlan, event: PlanStreamEvent) {
+    #[derive(Clone, Serialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Snapshot<'a> {
+        #[serde(flatten)]
+        event: PlanStreamEvent,
+        items: &'a [PlanItem],
+        current_index: usize,
+        acceptance_criteria: &'a [String],
+    }
+    emit_event(
+        app,
+        &format!("agent://plan/{}", task_id),
+        Snapshot {
+            event,
+            items: &plan.items,
+            current_index: plan.current_index,
+            acceptance_criteria: &plan.acceptance_criteria,
+        },
+    );
 }
 
 /// 把持久化恢复的 plan 以 `plan-edited` 事件重新发射到 `agent://plan/` 通道。
@@ -158,11 +168,8 @@ pub(crate) fn emit_plan_loaded(app: &AppHandle, task_id: &str, plan: &AgentTaskP
     emit_plan_event(
         app,
         task_id,
-        &PlanStreamEvent::PlanEdited {
-            ops: vec![],
-            items: plan.items.clone(),
-            current_index: plan.current_index,
-        },
+        plan,
+        PlanStreamEvent::PlanEdited { ops: vec![] },
     );
 }
 
@@ -212,10 +219,7 @@ pub(crate) fn emit_final_plan_normalized(app: &AppHandle, state: &AppState, task
     if normalized.items == plan.items {
         return;
     }
-    let event = PlanStreamEvent::PlanCreated {
-        items: normalized.items.clone(),
-    };
-    emit_plan_event(app, task_id, &event);
+    emit_plan_event(app, task_id, &normalized, PlanStreamEvent::PlanCreated);
 }
 
 /// 构建注入 LLM 对话的 plan 上下文文本。
@@ -226,11 +230,11 @@ pub(crate) fn build_plan_context(state: &AppState, task_id: &str) -> Option<Stri
     let plans = state.plans.read();
     let plan = plans.get(task_id)?;
 
-    let all_terminal = plan
-        .items
-        .iter()
-        .all(|item| is_terminal_status(&item.status));
-    if all_terminal {
+    render_plan_context(plan)
+}
+
+fn render_plan_context(plan: &AgentTaskPlan) -> Option<String> {
+    if is_plan_complete(plan) {
         return None;
     }
 
@@ -252,6 +256,14 @@ pub(crate) fn build_plan_context(state: &AppState, task_id: &str) -> Option<Stri
         // id 不重排（删除留空洞），删除后可能跳号（1, 3, 4），但保证
         // LLM 和用户看到的编号指向同一个 item，无歧义。
         lines.push(format!("[{}] {}. {}", symbol, item.id, item.title));
+    }
+    if !plan.acceptance_criteria.is_empty() {
+        lines.push("验收标准（预期结果，尚需核对）：".into());
+        lines.extend(
+            plan.acceptance_criteria
+                .iter()
+                .map(|goal| format!("- {goal}")),
+        );
     }
     lines.push("请先完成当前步骤，然后调用 update_plan_item 标记状态为 \"completed\"、\"failed\" 或 \"skipped\"。".to_string());
 
@@ -280,8 +292,7 @@ pub(crate) fn plan_finish_reminder(state: &AppState, task_id: &str) -> Option<St
     let mut plans = state.plans.write();
     let reminder = take_plan_finish_reminder(has_plan, plans.get_mut(task_id))?;
     drop(plans);
-    // 提醒标记随 plan 落盘（best-effort，与反思拦截一致）：进程在提醒之后崩掉时，
-    // 恢复出来的计划不会把这次提醒重放一遍。
+    // 保留当前计划快照。提醒标记仅在本任务内有效。
     if let Some(p) = state.plans.read().get(task_id) {
         persist_plan(state, task_id, p);
     }
@@ -307,13 +318,7 @@ fn take_plan_finish_reminder(has_plan: bool, plan: Option<&mut AgentTaskPlan>) -
     for item in plan.items.iter().filter(|i| !is_terminal_status(&i.status)) {
         lines.push(format!("- [{}] {}", item.id, item.title));
     }
-    lines.push(
-        "请先收尾再给最终答复：\n\
-         - 做完了的：用工具留下可验证的证据，然后 update_plan_item 标 \"completed\"\n\
-         - 确实不再需要 / 做不了的：标 \"skipped\" 或 \"failed\" 并写清原因，或用 edit_plan 调整它\n\
-         - 不要放着不动就直接结束：用户会看到「已完成」和一份没收尾的计划并存"
-            .to_string(),
-    );
+    lines.push(PLAN_REVIEW.to_string());
     Some(lines.join("\n"))
 }
 
@@ -449,6 +454,7 @@ pub(crate) async fn handle_create_plan(
     let plan = AgentTaskPlan {
         task_id: task_id.to_string(),
         items: plan_items.clone(),
+        acceptance_criteria: acceptance_criteria(action).unwrap_or_default(),
         current_index: 0,
         // id 用 1-based（i+1），已用 id 范围 1..=len，下一个未用 id 是 len+1。
         // 之前误初始化为 len，会导致首次 edit_plan add 生成与最后一个 item
@@ -463,15 +469,10 @@ pub(crate) async fn handle_create_plan(
         task.has_plan = true;
     }
 
-    // 持久化 plan 到 SQLite
     if let Some(p) = state.plans.read().get(task_id) {
         persist_plan(state, task_id, p);
+        emit_plan_event(app, task_id, p, PlanStreamEvent::PlanCreated);
     }
-
-    let event = PlanStreamEvent::PlanCreated {
-        items: plan_items.clone(),
-    };
-    emit_plan_event(app, task_id, &event);
 
     log::info!(
         "Plan created for task {} with {} items",
@@ -562,17 +563,7 @@ pub(crate) async fn handle_update_plan_item(
         );
 
         let reminder = format!(
-            "你尝试把 plan 的最后一步（{item_id}「{title}」）标记为终态的操作已被系统拦截：本次状态变更已回滚，该步骤仍未收尾，任务不会就此结束。\n\
-             \n\
-             请对照会话里已经出现的真实结果逐项核对：\n\
-             - 任务声明的每个目标，都要有对应的可验证证据（命令输出、文件内容、请求结果、搜索结果等），且必须是**用工具实际执行**得到的，不是在报告里描述的\n\
-             - 证据须来自用户可感知的结果（实际访问、实际输出、实际内容），而不是中间状态（进程在跑、端口在监听、任务在运行）\n\
-             - 任何目标未达成或无法提供证据，都不得标 completed：标 failed 并写清原因，或用 edit_plan 增补步骤\n\
-             \n\
-             接下来按这个顺序做，不要颠倒（在 plan 收尾之前写报告会被系统打回）：\n\
-             1. 先用工具把证据补齐——跑命令 / 读文件 / 发请求，把真实结果留在会话里\n\
-             2. 证据齐了，调用 update_plan_item 再次标记终态（这次不会再拦截）\n\
-             3. plan 全部收尾之后，才写最终报告"
+            "你尝试把计划的最后一步（{item_id}「{title}」）标记为终态的操作已被系统拦截，已恢复原状态。请核对后再次更新该步骤（本任务只提醒一次）。\n\n{PLAN_REVIEW}"
         );
         // NLL: plan 的最后一次使用已结束，释放对 plans 的写锁借用
         drop(plans);
@@ -589,10 +580,8 @@ pub(crate) async fn handle_update_plan_item(
                 title,
                 index: item_index,
                 total,
-                items: plan.items.clone(),
-                current_index: plan.current_index,
             };
-            emit_plan_event(app, task_id, &event);
+            emit_plan_event(app, task_id, plan, event);
         }
         PlanItemStatus::Completed => {
             advance_current_index(plan);
@@ -601,10 +590,8 @@ pub(crate) async fn handle_update_plan_item(
                 title,
                 index: item_index,
                 total,
-                items: plan.items.clone(),
-                current_index: plan.current_index,
             };
-            emit_plan_event(app, task_id, &event);
+            emit_plan_event(app, task_id, plan, event);
         }
         PlanItemStatus::Failed => {
             let event = PlanStreamEvent::PlanItemFailed {
@@ -613,10 +600,8 @@ pub(crate) async fn handle_update_plan_item(
                 error: error_msg.unwrap_or_else(|| "未知错误".to_string()),
                 index: item_index,
                 total,
-                items: plan.items.clone(),
-                current_index: plan.current_index,
             };
-            emit_plan_event(app, task_id, &event);
+            emit_plan_event(app, task_id, plan, event);
         }
         PlanItemStatus::Skipped => {
             advance_current_index(plan);
@@ -625,10 +610,8 @@ pub(crate) async fn handle_update_plan_item(
                 title,
                 index: item_index,
                 total,
-                items: plan.items.clone(),
-                current_index: plan.current_index,
             };
-            emit_plan_event(app, task_id, &event);
+            emit_plan_event(app, task_id, plan, event);
         }
         PlanItemStatus::Pending => {}
     }
@@ -648,10 +631,8 @@ pub(crate) async fn handle_update_plan_item(
             completed,
             total,
             failed,
-            items: plan.items.clone(),
-            current_index: plan.current_index,
         };
-        emit_plan_event(app, task_id, &event);
+        emit_plan_event(app, task_id, plan, event);
         log::info!(
             "Plan completed for task {}: {}/{} completed, {} failed",
             task_id,
@@ -804,6 +785,13 @@ pub(crate) async fn handle_edit_plan(
                     "title": title
                 }));
             }
+            "set_acceptance_criteria" => {
+                let Some(criteria) = acceptance_criteria(op) else {
+                    continue;
+                };
+                plan.acceptance_criteria = criteria;
+                applied_ops.push(op.clone());
+            }
             _ => continue,
         }
     }
@@ -824,10 +812,8 @@ pub(crate) async fn handle_edit_plan(
 
     let event = PlanStreamEvent::PlanEdited {
         ops: applied_ops.clone(),
-        items: plan.items.clone(),
-        current_index: plan.current_index,
     };
-    emit_plan_event(app, task_id, &event);
+    emit_plan_event(app, task_id, plan, event);
 
     log::info!(
         "Plan edited for task {}: {} ops applied, items {} -> {}",
@@ -862,9 +848,25 @@ mod tests {
                 })
                 .collect(),
             current_index: 0,
+            acceptance_criteria: vec![],
             next_item_seq: statuses.len() + 1,
             reflection_reminded: false,
         }
+    }
+
+    #[test]
+    fn active_context_preserves_goals_across_reload_and_drops_closed_plans() {
+        let mut plan = plan_with(&[PlanItemStatus::Pending]);
+        assert!(!render_plan_context(&plan).unwrap().contains("验收标准"));
+        plan.acceptance_criteria = vec!["原地址可访问".into(), "数据完整".into()];
+        let saved = serde_json::to_string(&plan).unwrap();
+        let mut restored: AgentTaskPlan = serde_json::from_str(&saved).unwrap();
+        let context = render_plan_context(&restored).unwrap();
+        assert!(context.contains("原地址可访问"));
+        assert!(context.contains("数据完整"));
+        assert!(is_plan_context_message(&LlmMessage::system(context)));
+        restored.items[0].status = PlanItemStatus::Completed;
+        assert!(render_plan_context(&restored).is_none());
     }
 
     #[test]
@@ -904,6 +906,7 @@ mod tests {
             !reminder.contains("步骤1"),
             "已收尾的步骤不用再列：{reminder}"
         );
+        assert!(reminder.contains(PLAN_REVIEW));
         assert!(plan.reflection_reminded, "提醒过要置位");
         assert_eq!(
             take_plan_finish_reminder(true, Some(&mut plan)),

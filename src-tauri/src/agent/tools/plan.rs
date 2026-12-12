@@ -1,4 +1,4 @@
-//! `create_plan` 和 `update_plan_item` — Agent 自主规划 todolist 工具。
+//! `create_plan`、`edit_plan` 和 `update_plan_item` — Agent 自主规划 todolist 工具。
 //!
 //! `create_plan`: LLM 调用此工具生成结构化的步骤计划。工具返回 JSON 格式的计划数据，
 //! 由 `run_agent_loop` 负责创建 `AgentTaskPlan` 并存入 AppState、推送事件。
@@ -12,6 +12,27 @@ use serde_json::json;
 use crate::agent::risk::Disposition;
 use crate::agent::tools::{AgentTool, ToolContext, ToolOutput};
 use crate::error::AppError;
+
+fn criteria_schema(description: &str) -> serde_json::Value {
+    json!({
+        "type": "array",
+        "items": { "type": "string", "minLength": 1 },
+        "description": description
+    })
+}
+
+/// 新建时允许省略，编辑时必须明确给出整份列表。拒绝整组无效输入，避免误清已有目标。
+pub(crate) fn acceptance_criteria(value: &serde_json::Value) -> Option<Vec<String>> {
+    value
+        .get("acceptance_criteria")?
+        .as_array()?
+        .iter()
+        .map(|entry| {
+            let text = entry.as_str()?.trim();
+            (!text.is_empty()).then(|| text.to_owned())
+        })
+        .collect()
+}
 
 /// Key in tool output metadata that signals a plan was created.
 pub const PLAN_CREATED_KEY: &str = "plan_created";
@@ -53,6 +74,9 @@ impl AgentTool for CreatePlanTool {
         json!({
             "type": "object",
             "properties": {
+                "acceptance_criteria": criteria_schema(
+                    "For tasks with concrete deliverables, list observable outcomes for the whole task derived from the user's request. Do not repeat steps or add scope."
+                ),
                 "items": {
                     "type": "array",
                     "items": {
@@ -102,6 +126,18 @@ impl AgentTool for CreatePlanTool {
             ));
         }
 
+        let criteria = if params.get("acceptance_criteria").is_some() {
+            let Some(criteria) = acceptance_criteria(&params) else {
+                return Ok(ToolOutput::fail(
+                    "create_plan",
+                    "acceptance_criteria 应为非空字符串组成的数组",
+                ));
+            };
+            criteria
+        } else {
+            Vec::new()
+        };
+
         // Build plan items array for metadata.
         // id 用 1-based 数字字符串（"1", "2", ...），与用户在 PlanList UI 看到的
         // 编号一致，避免 LLM 看到 "item-0" 而用户看到 "1" 的歧义。
@@ -137,7 +173,8 @@ impl AgentTool for CreatePlanTool {
 
         Ok(ToolOutput::ok(summary, output).with_metadata(json!({
             PLAN_CREATED_KEY: true,
-            "items": plan_items
+            "items": plan_items,
+            "acceptance_criteria": criteria
         })))
     }
 }
@@ -263,8 +300,9 @@ impl AgentTool for EditPlanTool {
     }
 
     fn description(&self) -> &str {
-        "Adjust the structure of the current plan (add / remove / rename items) \
-         when the initial plan is found to be wrong after investigation. This is \
+        "Adjust steps or acceptance criteria when requirements change or investigation \
+         reveals an error or omission. Never weaken criteria because verification failed \
+         or an outcome is difficult to achieve or verify. This is \
          a low-frequency fallback tool — for routine status updates, use \
          update_plan_item instead. Ops are applied in order; invalid ops are \
          skipped without aborting the batch."
@@ -282,9 +320,12 @@ impl AgentTool for EditPlanTool {
                         "properties": {
                             "action": {
                                 "type": "string",
-                                "enum": ["add", "remove", "rename"],
+                                "enum": ["add", "remove", "rename", "set_acceptance_criteria"],
                                 "description": "Operation type"
                             },
+                            "acceptance_criteria": criteria_schema(
+                                "Required for set_acceptance_criteria. Supply the full revised list, including unchanged outcomes. An empty list explicitly clears all criteria."
+                            ),
                             "after_item_id": {
                                 "type": "string",
                                 "description": "Required for 'add': insert the new item immediately after this item id"
@@ -376,6 +417,14 @@ impl AgentTool for EditPlanTool {
                         ));
                     }
                 }
+                "set_acceptance_criteria" => {
+                    if acceptance_criteria(op).is_none() {
+                        return Ok(ToolOutput::fail(
+                            "edit_plan",
+                            format!("ops[{i}]: acceptance_criteria 应为非空字符串组成的数组"),
+                        ));
+                    }
+                }
                 other => {
                     return Ok(ToolOutput::fail(
                         "edit_plan",
@@ -392,5 +441,26 @@ impl AgentTool for EditPlanTool {
             PLAN_EDITED_KEY: true,
             "ops": ops
         })))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn criteria_distinguish_explicit_clear_from_invalid_replacements() {
+        assert_eq!(
+            acceptance_criteria(&json!({"acceptance_criteria": []})),
+            Some(vec![])
+        );
+        assert_eq!(
+            acceptance_criteria(&json!({"acceptance_criteria": ["  首页可访问 ", "数据完整"]})),
+            Some(vec!["首页可访问".into(), "数据完整".into()])
+        );
+        assert!(acceptance_criteria(&json!({})).is_none());
+        for invalid in [json!(null), json!("a"), json!(["a", 1]), json!(["a", "  "])] {
+            assert!(acceptance_criteria(&json!({"acceptance_criteria": invalid})).is_none());
+        }
     }
 }

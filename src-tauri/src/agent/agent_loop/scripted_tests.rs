@@ -3001,7 +3001,7 @@ fn plan_request_messages(request: &Value) -> Result<&Vec<Value>, String> {
     let messages = main_request_messages(request)?;
     require(
         request["tools"].as_array().is_some_and(|tools| {
-            ["create_plan", "update_plan_item"]
+            ["create_plan", "edit_plan", "update_plan_item"]
                 .iter()
                 .all(|name| tools.iter().any(|tool| tool["function"]["name"] == *name))
         }),
@@ -3026,7 +3026,21 @@ const PLAN_COMPLETION_HINT: &str = "哪怕你上面已经完成了任务的回�
 fn scripted_production_loop_plan_completion_reminds_final_summary() {
     let Scenario { dir, app, runtime } = build_scenario();
     runtime.block_on(async {
-        let create_plan = json!({"items": [{"title": "第一步"}, {"title": "第二步"}]});
+        let create_plan = json!({
+            "items": [{"title": "第一步"}, {"title": "第二步"}],
+            "acceptance_criteria": ["旧目标", "保留目标"]
+        });
+        let edit_plan = json!({"ops": [{
+            "action": "set_acceptance_criteria",
+            "acceptance_criteria": ["新目标", "保留目标"]
+        }]});
+        let events: Arc<Mutex<Vec<Value>>> = Arc::default();
+        let captured = events.clone();
+        let listener = app.listen("agent://plan/scripted-plan", move |event| {
+            captured
+                .lock()
+                .push(serde_json::from_str(event.payload()).unwrap());
+        });
         let complete_first = json!({"item_id": "1", "status": "completed"});
         let complete_last = json!({"item_id": "2", "status": "completed"});
         let model = ScriptedModel::start(vec![
@@ -3052,6 +3066,33 @@ fn scripted_production_loop_plan_completion_reminds_final_summary() {
                     require(
                         tool_content(messages, "plan-create")?.starts_with("计划已创建"),
                         "create_plan result missing",
+                    )?;
+                    require(
+                        messages.iter().any(|m| {
+                            m["role"] == "system"
+                                && m["content"].as_str().is_some_and(|s| s.contains("旧目标"))
+                        }),
+                        "创建计划后缺少验收标准",
+                    )
+                }),
+                frames: tool_call_frames("plan-edit", "edit_plan", &edit_plan),
+                error_status: None,
+                abort_stream: false,
+            },
+            ModelStep {
+                label: "revised plan",
+                check: Box::new(|request| {
+                    let messages = plan_request_messages(request)?;
+                    let current = messages
+                        .iter()
+                        .filter(|m| m["role"] == "system")
+                        .filter_map(|m| m["content"].as_str())
+                        .collect::<String>();
+                    require(
+                        current.contains("新目标")
+                            && current.contains("保留目标")
+                            && !current.contains("旧目标"),
+                        "新标准应替换旧标准",
                     )
                 }),
                 frames: tool_call_frames("plan-update-1", "update_plan_item", &complete_first),
@@ -3079,7 +3120,9 @@ fn scripted_production_loop_plan_completion_reminds_final_summary() {
                     let messages = plan_request_messages(request)?;
                     let content = tool_content(messages, "plan-update-2")?;
                     require(
-                        content.contains("操作已被系统拦截"),
+                        content.contains("操作已被系统拦截")
+                            && content.contains("原始请求和后续补充")
+                            && content.contains("证据失效"),
                         "最后一步的第一次完成应触发反思拦截",
                     )?;
                     require(
@@ -3141,6 +3184,28 @@ fn scripted_production_loop_plan_completion_reminds_final_summary() {
             .expect("plan round completed");
         model.assert_no_errors();
         assert_eq!(result.as_deref(), Some(PLAN_FINAL));
+        app.unlisten(listener);
+        let snapshots = events.lock().clone();
+        assert_eq!(snapshots[0]["type"], "plan-created");
+        assert_eq!(
+            snapshots[0]["acceptanceCriteria"],
+            json!(["旧目标", "保留目标"])
+        );
+        assert_eq!(snapshots[1]["type"], "plan-edited");
+        assert_eq!(snapshots.last().unwrap()["type"], "plan-completed");
+        for snapshot in &snapshots[1..] {
+            assert_eq!(
+                snapshot["acceptanceCriteria"],
+                json!(["新目标", "保留目标"])
+            );
+        }
+        let saved = state
+            .conversation_db
+            .load_latest_plan_by_conversation(&conversation.id)
+            .unwrap()
+            .unwrap();
+        let restored: crate::agent::task::AgentTaskPlan = serde_json::from_str(&saved).unwrap();
+        assert_eq!(restored.acceptance_criteria, ["新目标", "保留目标"]);
         assert!(state.plans.read()["scripted-plan"]
             .items
             .iter()

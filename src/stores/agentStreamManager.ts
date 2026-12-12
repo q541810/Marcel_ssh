@@ -528,26 +528,19 @@ export async function attachPlanListener(taskId: string) {
       const ev = event.payload;
 
       switch (ev.type) {
-        case 'plan-created': {
-          handler.setPlan(taskId, {
-            taskId,
-            items: ev.items,
-            currentIndex: 0,
-          });
-          break;
-        }
+        case 'plan-created':
         case 'plan-item-started':
         case 'plan-item-completed':
         case 'plan-item-failed':
         case 'plan-item-skipped':
         case 'plan-completed':
         case 'plan-edited': {
-          // 全量推送：后端在每个 plan-* 事件里都带完整 items 和 currentIndex，
-          // 前端直接 setPlan 覆盖，无需增量合并，避免状态不一致。
+          // 每次都用完整快照覆盖，避免更新步骤后丢掉验收标准。
           handler.setPlan(taskId, {
             taskId,
             items: ev.items,
-            currentIndex: ev.currentIndex,
+            currentIndex: ev.currentIndex ?? 0,
+            acceptanceCriteria: ev.acceptanceCriteria,
           });
           break;
         }

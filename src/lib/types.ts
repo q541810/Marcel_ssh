@@ -1748,6 +1748,8 @@ export interface PlanItem {
 export interface AgentTaskPlan {
   taskId: string;
   items: PlanItem[];
+  /** 整个任务的预期结果，不参与步骤进度统计。 */
+  acceptanceCriteria?: string[];
   currentIndex: number;
   /** 下一个新增 item 的序号（后端持久化字段，前端可选） */
   nextItemSeq?: number;
@@ -1764,14 +1766,15 @@ export interface TruncateConversationResult {
   planTaskId: string | null;
 }
 
-export type PlanStreamEvent =
-  | { type: 'plan-created'; items: PlanItem[] }
-  | { type: 'plan-item-started'; itemId: string; title: string; index: number; total: number; items: PlanItem[]; currentIndex: number }
-  | { type: 'plan-item-completed'; itemId: string; title: string; index: number; total: number; items: PlanItem[]; currentIndex: number }
-  | { type: 'plan-item-failed'; itemId: string; title: string; error: string; index: number; total: number; items: PlanItem[]; currentIndex: number }
-  | { type: 'plan-item-skipped'; itemId: string; title: string; index: number; total: number; items: PlanItem[]; currentIndex: number }
-  | { type: 'plan-completed'; completed: number; total: number; failed: number; items: PlanItem[]; currentIndex: number }
-  | { type: 'plan-edited'; ops: unknown[]; items: PlanItem[]; currentIndex: number };
+export type PlanStreamEvent = Pick<AgentTaskPlan, 'items' | 'acceptanceCriteria'> & (
+  | { type: 'plan-created'; currentIndex?: number }
+  | { type: 'plan-item-started'; itemId: string; title: string; index: number; total: number; currentIndex: number }
+  | { type: 'plan-item-completed'; itemId: string; title: string; index: number; total: number; currentIndex: number }
+  | { type: 'plan-item-failed'; itemId: string; title: string; error: string; index: number; total: number; currentIndex: number }
+  | { type: 'plan-item-skipped'; itemId: string; title: string; index: number; total: number; currentIndex: number }
+  | { type: 'plan-completed'; completed: number; total: number; failed: number; currentIndex: number }
+  | { type: 'plan-edited'; ops: unknown[]; currentIndex: number }
+);
 
 // File manager types
 

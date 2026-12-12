@@ -292,6 +292,25 @@ describe('agentStreamLifecycle', () => {
       expect(bus.has('agent://stream/task-1')).toBe(true);
     });
 
+    it('计划验收标准随整份快照更新，步骤推进时保留，显式清空后不复活', async () => {
+      seedTask();
+      await attachPlanListener('task-1');
+      const items = [{ id: '1', title: '检查', status: 'pending' }];
+      const goals = () => useTaskStore.getState().plans['task-1'].acceptanceCriteria;
+      const channel = 'agent://plan/task-1';
+      emit(channel, { type: 'plan-created', items, acceptanceCriteria: ['原目标'] });
+      expect(goals()).toEqual(['原目标']);
+      for (const type of ['plan-edited', 'plan-item-started', 'plan-item-completed', 'plan-completed']) {
+        emit(channel, { type, items, currentIndex: 0, acceptanceCriteria: ['新目标'] });
+        expect(goals()).toEqual(['新目标']);
+      }
+      emit(channel, { type: 'plan-edited', items, currentIndex: 0, acceptanceCriteria: [] });
+      expect(goals()).toEqual([]);
+      emit(channel, { type: 'plan-created', items });
+      expect(useTaskStore.getState().plans['task-1'].currentIndex).toBe(0);
+      expect(goals()).toBeUndefined();
+    });
+
     it('plan 通道同形：注册往返未落地就收尾也不留孤儿监听', async () => {
       deferRegistration = true;
       const attaching = attachPlanListener('task-1');
