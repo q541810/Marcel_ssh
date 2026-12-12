@@ -1,7 +1,9 @@
 import { useId, useState } from "react";
 import {
   AlertCircle,
+  File,
   FileText,
+  Folder,
   Image,
   Loader2,
   RotateCw,
@@ -44,6 +46,10 @@ function AttachmentThumbnail({ item }: { item: AttachmentItem }) {
       />
     );
   }
+  if (item.localKind) {
+    const Icon = item.localKind === "directory" ? Folder : File;
+    return <Icon aria-hidden className="h-5 w-5" />;
+  }
   return item.kind === "image" ? (
     <Image aria-hidden className="h-5 w-5" />
   ) : (
@@ -78,7 +84,9 @@ function AttachmentCard({
         ? item.error || "读取失败，请重试"
         : !hasContent
           ? "内容暂不可用"
-          : `${item.kind === "image" ? "图片" : "文本"}${hasSize ? ` · ${formatSize(item.size!)}` : ""}`;
+          : item.localKind
+            ? `${item.localKind === "directory" ? "文件夹" : "文件"} · 仅路径`
+            : `${item.kind === "image" ? "图片" : "文本"}${hasSize ? ` · ${formatSize(item.size!)}` : ""}`;
   const actionClass = `inline-flex shrink-0 items-center justify-center rounded-lg text-fg-secondary transition-colors hover:bg-state-mid hover:text-fg active:bg-state-mid focus-visible:outline-offset-[-2px] ${mobile ? "h-12 w-12" : "h-9 w-8"}`;
 
   return (
@@ -95,7 +103,7 @@ function AttachmentCard({
         aria-haspopup="dialog"
         data-attachment-preview={item.id}
         className="flex min-h-14 min-w-0 flex-1 items-center gap-2 px-2.5 py-2 text-left transition-colors enabled:hover:bg-state-soft enabled:active:bg-state-soft disabled:cursor-default focus-visible:outline-offset-[-2px]"
-        title={canPreview ? `预览 ${name}` : `${name}：${detail}`}
+        title={item.localKind ? item.content : canPreview ? `预览 ${name}` : `${name}：${detail}`}
       >
         <span
           className={`flex h-8 w-8 shrink-0 items-center justify-center rounded-md ${item.status === "error" ? "text-red-300" : "bg-surface-raised text-fg-secondary"}`}

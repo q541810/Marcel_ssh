@@ -514,6 +514,8 @@ export interface AgentTask {
 
 /** 导入时的文本快照；发送、预览和撤回都不重新读取源文件。 */
 export interface UserTextAttachment {
+  /** 本机引用复用文本快照，content 仅保存路径。 */
+  localKind?: 'file' | 'directory';
   id: string;
   name: string;
   content: string;

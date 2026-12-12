@@ -3577,6 +3577,7 @@ version = "1.17.0"
 dependencies = [
  "aes-gcm 0.10.3",
  "android-native-keyring-store",
+ "arboard",
  "async-trait",
  "axum",
  "base64 0.22.1",

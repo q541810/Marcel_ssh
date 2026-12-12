@@ -24,12 +24,13 @@ import {
   revokePendingImages,
   type PendingImage,
 } from "@/lib/imageAttach";
-import { agentDeleteMessageImage, agentReadMessageImage } from "@/lib/tauri";
+import { agentDeleteMessageImage, agentReadMessageImage, type ClipboardPath } from "@/lib/tauri";
 
 export interface AttachmentItem {
   id: string;
   name: string;
   kind: "image" | "text";
+  localKind?: UserTextAttachment["localKind"];
   status: "loading" | "ready" | "error";
   size?: number;
   error?: string;
@@ -161,6 +162,7 @@ interface AgentDraftState {
   addSkill: (key: string, skill: Omit<UserSkillRef, "id">) => void;
   removeSkill: (key: string, id: string) => void;
   importFiles: (key: string, files: File[]) => Promise<void>;
+  importReferences: (key: string, entries: ClipboardPath[]) => Promise<void>;
   importPaths: (key: string, paths: string[]) => Promise<void>;
   remove: (key: string, id: string) => void;
   retry: (key: string, id: string) => Promise<void>;
@@ -391,10 +393,16 @@ function sourceName(source: AttachmentSource): string {
     : source.path.split(/[/\\]/).pop() || "所选文件";
 }
 
+function readyText(key: string, file: Omit<UserTextAttachment, "id">): AttachmentItem {
+  const id = crypto.randomUUID();
+  resources.set(id, { id, draftKey: key, owner: "draft", generation: 0 });
+  return { ...file, id, kind: "text", status: "ready" };
+}
+
 /** 同步创建占位再开始任何读取。后续批次能立即看到本批次占用的容量。 */
 async function importSources(
   key: string,
-  sources: AttachmentSource[],
+  sources: (AttachmentSource | ({ kind: "reference" } & ClipboardPath))[],
   restoring = false,
 ): Promise<void> {
   if (sources.length === 0) return;
@@ -410,6 +418,15 @@ async function importSources(
   const items: AttachmentItem[] = [];
   const pending: AttachmentResource[] = [];
   for (const source of accepted) {
+    // 与撤回的文本快照一样，引用已就绪，不根据扩展名读取或压缩原文件。
+    if (source.kind === "reference") {
+      items.push(readyText(key, {
+        name: source.name,
+        localKind: source.isDirectory ? "directory" : "file",
+        content: source.path,
+      }));
+      continue;
+    }
     const id = crypto.randomUUID();
     const name = sourceName(source);
     const kind =
@@ -498,6 +515,18 @@ function mergeText(previous: string, later: string): string {
   return `${previous}\n\n${later}`;
 }
 
+/** 撤回和编辑排队消息都只恢复显式快照，保留当前草稿。 */
+function restoreContent(key: string, message: RestoreDraftMessage, images: AttachmentItem[] = []) {
+  const texts = (message.textAttachments ?? []).map((file) => readyText(key, file));
+  const skills = (message.skills ?? []).map((skill) => ({ ...skill, id: crypto.randomUUID() }));
+  updateDraft(key, (draft) => ({
+    text: mergeText(message.text, draft.text),
+    attachments: [...images, ...texts, ...draft.attachments],
+    skills: mergeSkills(skills, draft.skills),
+    notice: null,
+  }));
+}
+
 export const useAgentDraftStore = create<AgentDraftState>((set, get) => ({
   drafts: {},
   sending: {},
@@ -528,6 +557,8 @@ export const useAgentDraftStore = create<AgentDraftState>((set, get) => ({
       key,
       files.map((file) => ({ kind: "file", file })),
     ),
+  importReferences: (key, entries) =>
+    importSources(key, entries.map((entry) => ({ ...entry, kind: "reference" }))),
   importPaths: (key, paths) =>
     importSources(
       key,
@@ -658,6 +689,7 @@ export const useAgentDraftStore = create<AgentDraftState>((set, get) => ({
         id: item.id,
         name: item.name,
         content: item.content!,
+        ...(item.localKind ? { localKind: item.localKind } : {}),
         size: item.size,
       }));
     const snapshot: DraftSendSnapshot = {
@@ -760,26 +792,7 @@ export const useAgentDraftStore = create<AgentDraftState>((set, get) => ({
     });
   },
   restoreMessage: async (key, message) => {
-    // 撤回不会猜测旧文本里的分隔符；只有显式元数据才恢复成文本附件。
-    const textItems: AttachmentItem[] = (message.textAttachments ?? []).map(
-      (attachment) => {
-        const id = crypto.randomUUID();
-        resources.set(id, { id, draftKey: key, owner: "draft", generation: 0 });
-        return { ...attachment, id, kind: "text", status: "ready" };
-      },
-    );
-    updateDraft(key, (draft) => ({
-      text: mergeText(message.text, draft.text),
-      attachments: [...textItems, ...draft.attachments],
-      skills: mergeSkills(
-        (message.skills ?? []).map((skill) => ({
-          ...skill,
-          id: crypto.randomUUID(),
-        })),
-        draft.skills,
-      ),
-      notice: null,
-    }));
+    restoreContent(key, message);
     if (message.imagePaths?.length) {
       await importSources(
         key,
@@ -834,20 +847,7 @@ export const useAgentDraftStore = create<AgentDraftState>((set, get) => ({
         persistedPath: image.persistedPath,
       };
     });
-    const texts: AttachmentItem[] = detached.textAttachments.map((attachment) => {
-      const id = crypto.randomUUID();
-      resources.set(id, { id, draftKey: key, owner: "draft", generation: 0 });
-      return { ...attachment, id, kind: "text", status: "ready" };
-    });
-    updateDraft(key, (draft) => ({
-      text: mergeText(detached.text, draft.text),
-      attachments: [...images, ...texts, ...draft.attachments],
-      skills: mergeSkills(
-        detached.skills.map((skill) => ({ ...skill, id: crypto.randomUUID() })),
-        draft.skills,
-      ),
-      notice: null,
-    }));
+    restoreContent(key, detached, images);
   },
 }));
 

@@ -121,6 +121,50 @@ pub async fn agent_get_local_file_name(path: String) -> Result<String, AppError>
     local_file_name(&path).await
 }
 
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ClipboardPath {
+    name: String,
+    path: String,
+    is_directory: bool,
+}
+
+/// WebView 的 File 不提供绝对路径。只取名称、路径和目录标记，不读内容或遍历目录。
+#[tauri::command]
+pub async fn agent_clipboard_paths() -> Result<Vec<ClipboardPath>, AppError> {
+    #[cfg(mobile)]
+    return Err(AppError::Agent("仅桌面端支持粘贴本机路径".into()));
+
+    #[cfg(desktop)]
+    {
+        let paths = arboard::Clipboard::new().and_then(|mut clip| clip.get().file_list());
+        match paths {
+            Ok(paths) => {
+                let mut entries = Vec::with_capacity(paths.len());
+                for path in paths {
+                    let is_directory = tokio::fs::metadata(&path).await.is_ok_and(|m| m.is_dir());
+                    let path = path
+                        .into_os_string()
+                        .into_string()
+                        .map_err(|_| AppError::Agent("无法识别剪贴板中的文件路径".into()))?;
+                    let name = local_file_name(&path)
+                        .await
+                        .unwrap_or_else(|_| path.clone());
+                    entries.push(ClipboardPath {
+                        name,
+                        path,
+                        is_directory,
+                    });
+                }
+                Ok(entries)
+            }
+            // 截图只有像素，没有本机路径，沿用前端图片粘贴。
+            Err(arboard::Error::ContentNotAvailable) => Ok(Vec::new()),
+            Err(e) => Err(AppError::Agent(format!("读取剪贴板文件路径失败：{e}"))),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

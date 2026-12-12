@@ -87,6 +87,7 @@ quick-xml = "0.37"
 # 桌面额外启用 system-proxy：插件市场等 HTTP 请求自动走系统代理（加速工具/Clash 等），
 # 未配置代理时自动直连。Android 不启用（市场功能仅桌面）。
 [target.'cfg(not(target_os = "android"))'.dependencies]
+arboard = { version = "3.6.1", default-features = false }
 reqwest = { version = "^0.12", default-features = false, features = ["json", "stream", "native-tls", "system-proxy", "charset", "gzip", "brotli", "deflate"] }
 # 桌面密钥链：Windows Credential Manager / macOS+iOS Keychain / Linux Secret Service
 keyring = { version = "^4", default-features = false, features = [

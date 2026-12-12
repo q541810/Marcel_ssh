@@ -49,6 +49,15 @@ afterEach(() => {
 });
 
 describe("AttachmentStrip", () => {
+  it("本机文件夹使用附件卡片，悬停可看路径，点击可预览", async () => {
+    const folder = { ...textFile, localKind: "directory" as const, name: "项目", content: "/tmp/项目" };
+    const preview = await renderStrip({ items: [folder] });
+    expect(host.textContent).toContain("文件夹 · 仅路径");
+    expect(button("预览 项目").title).toBe(folder.content);
+    button("预览 项目").click();
+    expect(preview).toHaveBeenCalledWith(folder.id);
+  });
+
   it("预览与移除是独立的可访问按钮，移除不会打开预览", async () => {
     const onRemove = vi.fn();
     const onPreview = await renderStrip({ mobile: true, onRemove });

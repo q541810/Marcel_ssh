@@ -478,6 +478,16 @@ export async function agentGetLocalFileName(path: string): Promise<string> {
   return invoke<string>("agent_get_local_file_name", { path });
 }
 
+export interface ClipboardPath {
+  name: string;
+  path: string;
+  isDirectory: boolean;
+}
+
+export async function agentClipboardPaths(): Promise<ClipboardPath[]> {
+  return invoke<ClipboardPath[]>("agent_clipboard_paths");
+}
+
 export async function agentStopTask(taskId: string): Promise<void> {
   return invoke("agent_stop_task", { taskId });
 }

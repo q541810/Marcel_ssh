@@ -204,6 +204,7 @@ export default function AgentPanel() {
   }, [publishContentWidth]);
 
   const attachments = useAgentAttachments({
+    pasteLocalPaths: true,
     visionEnabled,
     canInteract,
     conversationId: draftConversationId,

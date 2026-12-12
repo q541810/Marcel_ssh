@@ -5,6 +5,7 @@ import {
   isAttachmentDialogCancelled,
 } from "@/lib/attachmentAttach";
 import { getErrorMessage } from "@/lib/errors";
+import { agentClipboardPaths } from "@/lib/tauri";
 import type { UserSkillRef } from "@/lib/types";
 import { withForegroundKeepAlive } from "@/lib/mobileBridge";
 import { useSettingsStore } from "@/stores/settingsStore";
@@ -22,6 +23,8 @@ import {
 } from "@/stores/agentDraftStore";
 
 interface UseAgentAttachmentsArgs {
+  /** 桌面端粘贴系统文件时只引用本机路径。 */
+  pasteLocalPaths?: boolean;
   conversationId: string | null;
   sessionId: string | null;
   visionEnabled: boolean;
@@ -34,6 +37,7 @@ interface UseAgentAttachmentsArgs {
 
 /** 双端只适配事件；导入、发送、草稿归属和资源寿命由 store manager 统一管理。 */
 export function useAgentAttachments({
+  pasteLocalPaths = false,
   conversationId,
   sessionId,
   visionEnabled,
@@ -154,19 +158,46 @@ export function useAgentAttachments({
   }, [canInteract, draftKey, keepAliveEnabled]);
 
   const handlePaste = useCallback(
-    async (event: React.ClipboardEvent) => {
+    async (event: React.ClipboardEvent<HTMLTextAreaElement>) => {
       if (!canInteract) return;
-      const files = Array.from(event.clipboardData?.items ?? []).flatMap(
+      const items = Array.from(event.clipboardData?.items ?? []);
+      const files = items.flatMap(
         (item) => {
           const file = item.kind === "file" ? item.getAsFile() : null;
           return file ? [file] : [];
         },
       );
-      if (files.length === 0) return; // 普通文本粘贴和移动端 IME 继续由 textarea 处理。
+      if (!pasteLocalPaths) {
+        if (!files.length) return;
+        event.preventDefault();
+        return handleFileObjects(files);
+      }
+      // 文件夹可能没有可用的 File，甚至只收到空的 paste 事件。
+      if (items.length && !items.some((item) => item.kind === "file")) return;
       event.preventDefault();
-      await handleFileObjects(files);
+      const importId = beginDraftImport(draftKey);
+      try {
+        const paths = await agentClipboardPaths();
+        const key = draftImportTarget(importId);
+        if (!key) return;
+        const store = useAgentDraftStore.getState();
+        if (!paths.length) {
+          if (files.length && files.every((file) => file.type.startsWith("image/"))) {
+            await store.importFiles(key, files);
+          } else if (items.length) {
+            store.setNotice(key, "无法获取本机路径，请在文件管理器中复制文件或文件夹后再粘贴");
+          }
+          return;
+        }
+        await store.importReferences(key, paths);
+      } catch (error) {
+        const key = draftImportTarget(importId);
+        if (key) useAgentDraftStore.getState().setNotice(key, getErrorMessage(error));
+      } finally {
+        endDraftImport(importId);
+      }
     },
-    [canInteract, handleFileObjects],
+    [canInteract, draftKey, handleFileObjects, pasteLocalPaths],
   );
 
   const handleDragOver = useCallback(

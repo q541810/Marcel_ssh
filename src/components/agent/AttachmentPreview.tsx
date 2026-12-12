@@ -194,7 +194,9 @@ function PreviewDialog({
             {name}
           </h2>
           <p className="mt-0.5 text-meta text-fg-secondary">
-            {item.kind === "image" ? "图片预览" : "文本预览"}
+            {item.localKind
+              ? "仅发送本机路径，不附带文件内容"
+              : item.kind === "image" ? "图片预览" : "文本预览"}
             {hasSize ? ` · ${formatSize(item.size!)}` : ""}
           </p>
         </div>
@@ -214,6 +216,8 @@ function PreviewDialog({
         <PreviewNotice error>
           {item.error || "读取附件失败，请关闭预览后重试。"}
         </PreviewNotice>
+      ) : item.localKind ? (
+        <p className="select-text whitespace-pre-wrap break-all px-4 py-3 text-body text-fg">{item.content}</p>
       ) : typeof item.content === "string" ? (
         <TextPreview content={item.content} mobile={mobile} />
       ) : (
@@ -235,7 +239,7 @@ function PreviewDialog({
     <Modal
       open={!closing}
       onClose={requestClose}
-      size="xl"
+      size={item.localKind ? "md" : "xl"}
       contentClassName="attachment-preview-modal"
     >
       {body}

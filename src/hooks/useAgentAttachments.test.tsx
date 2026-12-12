@@ -1,10 +1,12 @@
 // @vitest-environment jsdom
 import { act } from "react";
+import { composeUserInput, validateUserInput } from "@/lib/userInput";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 (globalThis as Record<string, unknown>).IS_REACT_ACT_ENVIRONMENT = true;
 const mocks = vi.hoisted(() => ({
+  paths: vi.fn(),
   open: vi.fn(),
   keepAlive: vi.fn(),
   name: vi.fn(),
@@ -23,6 +25,7 @@ vi.mock("@/stores/settingsStore", () => ({
     }),
 }));
 vi.mock("@/lib/tauri", () => ({
+  agentClipboardPaths: mocks.paths,
   agentGetLocalFileName: mocks.name,
   agentReadLocalFile: mocks.read,
   agentReadMessageImage: vi.fn(),
@@ -397,21 +400,103 @@ describe("useAgentAttachments 双端交互适配", () => {
     });
   });
 
-  it("普通文本粘贴不接管，文件粘贴进入附件而不修改文本", async () => {
-    await render();
+  function desktopPaste(file?: File) {
+    const currentTarget = document.createElement("textarea");
+    currentTarget.value = latest.text;
+    return {
+      currentTarget,
+      clipboardData: { items: [{ kind: "file", getAsFile: () => file ?? null }] },
+      preventDefault: vi.fn(),
+    } as unknown as React.ClipboardEvent<HTMLTextAreaElement>;
+  }
+
+  const folder = { path: "D:\\工作 目录", name: "工作 目录", isDirectory: true };
+  it("桌面粘贴文件夹和任意文件显示独立附件，不改正文或读取内容", async () => {
+    await render(args({ pasteLocalPaths: true }));
+    act(() => latest.setText("检查这里谢谢"));
+    const event = desktopPaste(new File(["secret"], "a.bin"));
+    event.currentTarget.setSelectionRange(2, 4);
+    mocks.paths.mockResolvedValue([folder, { path: "D:\\a.bin", name: "a.bin", isDirectory: false }]);
+    await act(async () => latest.handlePaste(event));
+    expect(latest.text).toBe("检查这里谢谢");
+    expect(latest.items).toMatchObject([
+      { name: folder.name, localKind: "directory", content: folder.path },
+      { name: "a.bin", localKind: "file", content: "D:\\a.bin" },
+    ]);
+    act(() => latest.remove(latest.items[0].id));
+    expect(latest.items.map((item) => item.name)).toEqual(["a.bin"]);
+    expect(mocks.read).not.toHaveBeenCalled();
+    expect(mocks.compress).not.toHaveBeenCalled();
+  });
+
+  it("仅路径附件可单独排队、发送、从历史撤回并再次移除", async () => {
+    await render(args({ pasteLocalPaths: true, visionEnabled: false }));
+    mocks.paths.mockResolvedValue([folder]);
+    await act(async () => latest.handlePaste(desktopPaste()));
+    expect(latest.hasContent).toBe(true);
+    act(() => {
+      const queued = latest.takeDetachedDraft()!;
+      expect(queued.text).toBe("");
+      useAgentDraftStore.getState().restoreDetached(latest.draftKey, queued);
+    });
+    expect(latest.items[0].localKind).toBe("directory");
+    await act(async () => {
+      const snapshot = latest.takeSendSnapshot()!;
+      const prompt = composeUserInput(snapshot.userInput);
+      expect(prompt).toContain("本机文件夹");
+      expect(prompt).toContain(folder.path);
+      const saved = validateUserInput(prompt, snapshot.userInput)!;
+      latest.finishSend(snapshot, { status: "committed" });
+      await latest.restoreMessage(saved);
+    });
+    expect(latest.text).toBe("");
+    expect(latest.items[0]).toMatchObject({ localKind: "directory", content: folder.path });
+    act(() => latest.remove(latest.items[0].id));
+    expect(latest.hasContent).toBe(false);
+  });
+
+  it("文件夹没有 File 时仍能粘贴，切换会话不会串入新草稿", async () => {
+    await render(args({ pasteLocalPaths: true }));
+    const key = latest.draftKey;
+    const pending = deferred<(typeof folder)[]>();
+    mocks.paths.mockReturnValue(pending.promise);
+    const paste = latest.handlePaste(desktopPaste());
+    await render(args({ conversationId: "two", pasteLocalPaths: true }));
+    pending.resolve([folder]);
+    await act(async () => paste);
+    expect(latest.text).toBe("");
+    expect(latest.items).toHaveLength(0);
+    expect(useAgentDraftStore.getState().getDraft(key).attachments[0].content).toBe(folder.path);
+  });
+
+  it("桌面截图继续作为图片附件，复制的图片文件只给路径", async () => {
+    await render(args({ pasteLocalPaths: true }));
+    const image = new File(["png"], "image.png", { type: "image/png" });
+    mocks.paths.mockResolvedValueOnce([{ name: "image.png", path: "/image.png", isDirectory: false }]).mockResolvedValueOnce([]);
+    await act(async () => latest.handlePaste(desktopPaste(image)));
+    expect(latest.text).toBe("");
+    expect(latest.items[0]).toMatchObject({ localKind: "file", content: "/image.png" });
+    await act(async () => latest.handlePaste(desktopPaste(image)));
+    expect(latest.items[1].kind).toBe("image");
+  });
+
+  it("普通文本粘贴不接管，移动端文件粘贴进入附件而不修改文本", async () => {
+    await render(args({ pasteLocalPaths: true }));
     const preventDefault = vi.fn();
     const ordinary = {
       clipboardData: { items: [{ kind: "string", type: "text/plain" }] },
       preventDefault,
-    } as unknown as React.ClipboardEvent;
+    } as unknown as React.ClipboardEvent<HTMLTextAreaElement>;
     await act(async () => latest.handlePaste(ordinary));
     expect(preventDefault).not.toHaveBeenCalled();
+    await render();
     const file = new File(["notes"], "notes.txt", { type: "text/plain" });
     const filePaste = {
       clipboardData: { items: [{ kind: "file", getAsFile: () => file }] },
       preventDefault,
-    } as unknown as React.ClipboardEvent;
+    } as unknown as React.ClipboardEvent<HTMLTextAreaElement>;
     await act(async () => latest.handlePaste(filePaste));
+    expect(mocks.paths).not.toHaveBeenCalled();
     expect(preventDefault).toHaveBeenCalledOnce();
     expect(latest.items[0]).toMatchObject({
       name: "notes.txt",

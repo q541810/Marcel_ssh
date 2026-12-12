@@ -20,7 +20,9 @@ export function composeUserInput(input: UserInputMetadata): string {
   return (input.replyTo ? wrapReplyNote(input.replyTo.question, input.replyTo.switchedTo) : '')
     + input.text
     + input.textAttachments
-      .map((file) => wrapTextAttachment(file.name, file.content))
+      .map((file) => file.localKind
+        ? `\n\n===== 本机${file.localKind === 'directory' ? '文件夹' : '文件'}（仅路径）: ${file.name} =====\n${file.content}`
+        : wrapTextAttachment(file.name, file.content))
       .join('')
     + (input.skills ?? [])
       .map((skill) => wrapSkillRef(skill.name, skill.content))
@@ -48,6 +50,7 @@ export function validateUserInput(
     if (!isRecord(file) || typeof file.id !== 'string' || file.id.length === 0
       || ids.has(file.id) || typeof file.name !== 'string' || file.name.length === 0
       || typeof file.content !== 'string'
+      || (file.localKind !== undefined && file.localKind !== 'file' && file.localKind !== 'directory')
       || (file.size !== undefined && (typeof file.size !== 'number'
         || !Number.isSafeInteger(file.size) || file.size < 0))) return undefined;
     ids.add(file.id);
@@ -55,6 +58,7 @@ export function validateUserInput(
       id: file.id,
       name: file.name,
       content: file.content,
+      ...(file.localKind ? { localKind: file.localKind } : {}),
       ...(file.size !== undefined ? { size: file.size } : {}),
     });
   }
