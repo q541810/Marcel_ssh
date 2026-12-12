@@ -214,8 +214,8 @@ pub struct AgentTaskPlan {
     /// 删除 item 时不复用旧 id，避免 id 漂移导致 LLM 混淆。
     pub next_item_seq: usize,
     /// 「本任务已经提醒过一次」的标记，两个提醒共用：
-    /// - `plan_handler::handle_update_plan_item` 的反思拦截（标记最后一个 item
-    ///   为终态时回滚 + 提醒）；
+    /// - `plan_handler::handle_update_plan_item` 的反思拦截（有验收标准的计划
+    ///   首次进入终态时回滚 + 提醒）；
     /// - agent loop 自然结束前的计划收尾提醒（`plan_handler::plan_finish_reminder`，
     ///   只提醒一次，提醒过就放行，绝不把任务卡死）。
     ///

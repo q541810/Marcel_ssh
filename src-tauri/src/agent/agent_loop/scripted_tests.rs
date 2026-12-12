@@ -3023,6 +3023,101 @@ const PLAN_FINAL: &str = "两步检查均已完成，这是最终总结。";
 const PLAN_COMPLETION_HINT: &str = "哪怕你上面已经完成了任务的回答";
 
 #[test]
+fn scripted_production_loop_content_only_plan_finishes_on_first_update() {
+    const PROMPT: &str = "用计划跟踪进度，写一句关于春天的短文。";
+    const ARTICLE: &str = "雨刚停，燕子就把春天衔进了屋檐。";
+    let Scenario { dir, app, runtime } = build_scenario();
+    runtime.block_on(async {
+        let create = json!({"items": [{"title": "写短文"}]});
+        let complete = json!({"item_id": "1", "status": "completed"});
+        let model = ScriptedModel::start(vec![
+            ModelStep {
+                label: "track writing progress",
+                check: Box::new(|request| {
+                    let messages = plan_request_messages(request)?;
+                    require(
+                        messages
+                            .last()
+                            .is_some_and(|m| is_stamped_prompt(m, PROMPT)),
+                        "missing writing prompt",
+                    )
+                }),
+                frames: tool_call_frames("create", "create_plan", &create),
+                error_status: None,
+                abort_stream: false,
+            },
+            ModelStep {
+                label: "finish writing",
+                check: Box::new(|request| {
+                    let messages = plan_request_messages(request)?;
+                    require(
+                        tool_content(messages, "create")?.starts_with("计划已创建"),
+                        "missing writing plan",
+                    )
+                }),
+                frames: tool_call_frames("finish", "update_plan_item", &complete),
+                error_status: None,
+                abort_stream: false,
+            },
+            ModelStep {
+                label: "deliver article without a review round",
+                check: Box::new(|request| {
+                    let content = tool_content(plan_request_messages(request)?, "finish")?;
+                    require(
+                        content.starts_with("步骤 1 已完成")
+                            && content.contains(PLAN_COMPLETION_HINT),
+                        "没有验收标准的计划应直接完成并提醒交付",
+                    )
+                }),
+                frames: text_frames(ARTICLE),
+                error_status: None,
+                abort_stream: false,
+            },
+        ])
+        .await;
+        let state = isolated_state(
+            dir.path(),
+            &model.base_url,
+            Arc::new(ScriptedExec::default()),
+        );
+        app.manage(state.clone());
+        state
+            .ssh_manager
+            .register_loopback_session(CARD_SESSION)
+            .await;
+        let conversation = state
+            .conversation_db
+            .create_conversation("scripted-connection", "plan")
+            .unwrap();
+        let handle = AgentManager::new(state.clone())
+            .spawn(
+                app.handle(),
+                main_spec("scripted-writing", &conversation.id, PROMPT),
+            )
+            .await
+            .unwrap();
+        let result = tokio::time::timeout(DEADLINE, handle.join())
+            .await
+            .expect("plan round completed");
+        model.assert_no_errors();
+        assert_eq!(result.as_deref(), Some(ARTICLE));
+        let plans = state.plans.read();
+        let plan = &plans["scripted-writing"];
+        assert_eq!(plan.items[0].status, PlanItemStatus::Completed);
+        assert!(!plan.reflection_reminded);
+        model.assert_consumed();
+    });
+    drop(runtime);
+    #[allow(deprecated)]
+    let managed_state = app
+        .unmanage::<AppState>()
+        .expect("unmanage isolated AppState");
+    drop(managed_state);
+    drop(app);
+    dir.close().expect("remove the isolated scenario directory");
+}
+
+#[test]
 fn scripted_production_loop_plan_completion_reminds_final_summary() {
     let Scenario { dir, app, runtime } = build_scenario();
     runtime.block_on(async {

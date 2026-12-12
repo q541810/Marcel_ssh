@@ -12,18 +12,20 @@ use crate::AppState;
 /// 构建与清理共用同一前缀，避免多轮累积污染 history。
 pub(crate) const PLAN_CONTEXT_PREFIX: &str = "当前计划:";
 
-/// 直接回复和更新最后一步共用同一次验收提醒。验收标准由当前计划上下文提供。
-const PLAN_REVIEW: &str = "请在内部对照用户的原始请求和后续补充，结合计划中的验收标准（如有）逐项核对：\n\
-    - 计划有没有漏掉用户要求？每个目标有哪些实际工具结果支持？后续改动是否让这些证据失效？哪些操作已执行但效果仍未确认？\n\
-    - 按「任务验收」核对实际效果，证据充分的部分无需重做。存在遗漏或失败时，在授权范围内继续处理，必要时用 edit_plan 补充步骤。\n\
-    - 用 update_plan_item 收尾，已证实完成的标 completed，做不了或不再需要的标 failed 或 skipped 并说明原因。无法验证的部分在结论中说明，不要声称已验证。无需逐项汇报核对过程。";
+/// 计划可以只跟踪进度。只有明确列出验收标准时才额外提醒核对。
+fn needs_plan_review(plan: &AgentTaskPlan) -> bool {
+    !plan.acceptance_criteria.is_empty()
+}
+
+const PLAN_REVIEW: &str = "对照原始请求和后续补充，按「完成任务前的检查」核对计划中的验收标准。实际操作的证据是否覆盖目标范围？后续改动是否让证据失效？有遗漏时在授权范围内继续处理，必要时用 edit_plan 补充步骤。";
+const PLAN_WRAP_UP: &str = "请用 update_plan_item 如实更新进度。完成的标 completed，做不了或不再需要的标 failed 或 skipped 并说明原因。";
 
 /// 最后一步真正完成后附在工具返回里的收尾提醒。
 ///
 /// 系统提示词已经要求最终回复自足，但计划完成是模型最容易在这里直接结束的
 /// 时机：它可能刚在工具调用前写过总结，随后只调一次 update_plan_item 就收场。
 /// 因此在最有效的时机再提醒一次，且只提醒「本次更新让计划进入终态」这一回。
-const PLAN_COMPLETION_REMINDER: &str = "计划已全部收尾。请现在给出最终回复：哪怕你上面已经完成了任务的回答，收尾时你也要再说一遍。因为上面的消息都会被折叠，用户看不到。请把任务结果、结论、改动和交付物重新说完整，不要只回复“已完成”或“见上文”。";
+const PLAN_COMPLETION_REMINDER: &str = "计划已全部收尾。请现在给出最终回复：哪怕你上面已经完成了任务的回答，收尾时你也要再说一遍。因为上面的消息都会被折叠，用户看不到。请直接给出完整的交付物或结论，不要只回复“已完成”或“见上文”。";
 
 /// 是否是「计划上下文注入」——每轮开头由 agent loop 生成、随请求临时插入的那条
 /// 消息，**不属于会话历史**。
@@ -257,8 +259,8 @@ fn render_plan_context(plan: &AgentTaskPlan) -> Option<String> {
         // LLM 和用户看到的编号指向同一个 item，无歧义。
         lines.push(format!("[{}] {}. {}", symbol, item.id, item.title));
     }
-    if !plan.acceptance_criteria.is_empty() {
-        lines.push("验收标准（预期结果，尚需核对）：".into());
+    if needs_plan_review(plan) {
+        lines.push("验收标准（预期结果）：".into());
         lines.extend(
             plan.acceptance_criteria
                 .iter()
@@ -318,7 +320,10 @@ fn take_plan_finish_reminder(has_plan: bool, plan: Option<&mut AgentTaskPlan>) -
     for item in plan.items.iter().filter(|i| !is_terminal_status(&i.status)) {
         lines.push(format!("- [{}] {}", item.id, item.title));
     }
-    lines.push(PLAN_REVIEW.to_string());
+    if needs_plan_review(plan) {
+        lines.push(PLAN_REVIEW.to_string());
+    }
+    lines.push(PLAN_WRAP_UP.to_string());
     Some(lines.join("\n"))
 }
 
@@ -487,8 +492,7 @@ pub(crate) async fn handle_create_plan(
 /// output）。否则返回 `None`，并把计划完成提醒追加到 `tool_output`。
 ///
 /// 反思拦截逻辑：
-/// - 当本次 update 把某个 item 改为终态（completed/failed/skipped）后，所有 item
-///   都进入终态，且 `!reflection_reminded` 时触发
+/// - 仅当计划有验收标准、本次更新让计划进入终态且本任务尚未提醒时触发。
 /// - 触发时：回滚本次状态变更（item 改回原值），设 `reflection_reminded = true`，
 ///   不 emit PlanCompleted（前端保持"进行中"），返回反思提醒文本
 /// - LLM 再次调用 update_plan_item 把最后一个 item 标记为终态时，`reflection_reminded
@@ -528,10 +532,6 @@ pub(crate) async fn handle_update_plan_item(
     // 记录原状态和原 error，用于反思拦截时回滚
     let original_status = plan.items[item_index].status.clone();
     let original_error = plan.items[item_index].error.clone();
-    let is_terminal_transition = matches!(
-        new_status,
-        PlanItemStatus::Completed | PlanItemStatus::Failed | PlanItemStatus::Skipped
-    );
 
     let title = plan.items[item_index].title.clone();
     plan.items[item_index].status = new_status.clone();
@@ -546,10 +546,12 @@ pub(crate) async fn handle_update_plan_item(
     }
     let error_msg = plan.items[item_index].error.clone();
 
-    // 反思拦截：本次改为终态 && 改完所有 item 都终态 && 没提醒过。
-    // 标记由「本次拦截」与「自然结束前的计划收尾提醒」（`plan_finish_reminder`）
-    // 共用：已经提醒过一次就不再拦截，让模型把最后一步收掉。
-    if is_terminal_transition && !plan.reflection_reminded && is_plan_complete(plan) {
+    // 与自然结束前的提醒共用一次机会，纯进度计划直接收尾。
+    if !was_plan_complete
+        && !plan.reflection_reminded
+        && needs_plan_review(plan)
+        && is_plan_complete(plan)
+    {
         // 回滚本次状态变更（status 和 error 都恢复原值）
         plan.items[item_index].status = original_status.clone();
         plan.items[item_index].error = original_error;
@@ -563,7 +565,7 @@ pub(crate) async fn handle_update_plan_item(
         );
 
         let reminder = format!(
-            "你尝试把计划的最后一步（{item_id}「{title}」）标记为终态的操作已被系统拦截，已恢复原状态。请核对后再次更新该步骤（本任务只提醒一次）。\n\n{PLAN_REVIEW}"
+            "你尝试把计划的最后一步（{item_id}「{title}」）标记为终态的操作已被系统拦截，已恢复原状态。请核对后再次更新该步骤（本任务只提醒一次）。\n\n{PLAN_REVIEW}\n{PLAN_WRAP_UP}"
         );
         // NLL: plan 的最后一次使用已结束，释放对 plans 的写锁借用
         drop(plans);
@@ -906,13 +908,24 @@ mod tests {
             !reminder.contains("步骤1"),
             "已收尾的步骤不用再列：{reminder}"
         );
-        assert!(reminder.contains(PLAN_REVIEW));
+        assert!(reminder.contains(PLAN_WRAP_UP));
+        assert!(!reminder.contains(PLAN_REVIEW));
         assert!(plan.reflection_reminded, "提醒过要置位");
         assert_eq!(
             take_plan_finish_reminder(true, Some(&mut plan)),
             None,
             "同一个任务只提醒一次"
         );
+    }
+
+    #[test]
+    fn unfinished_plan_with_criteria_includes_review_in_same_reminder() {
+        let mut plan = plan_with(&[PlanItemStatus::InProgress]);
+        plan.acceptance_criteria = vec!["原地址可访问".into()];
+        let reminder = take_plan_finish_reminder(true, Some(&mut plan)).unwrap();
+        assert!(reminder.contains(PLAN_REVIEW));
+        assert!(reminder.contains(PLAN_WRAP_UP));
+        assert!(take_plan_finish_reminder(true, Some(&mut plan)).is_none());
     }
 
     /// 全终态 / 空计划 / 无计划 / 计划被剪掉都不提醒，且**不该白白置位**
