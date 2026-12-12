@@ -311,6 +311,8 @@ struct ManagerInner {
     /// job_id -> 后台作业状态（含输出沉淀）。作业结束后保留供
     /// `job_output` 回读与 `job_list` 查询。
     jobs: PlMutex<HashMap<String, Arc<PlMutex<JobInstance>>>>,
+    /// 按作业和读取方保留进程内进度，作业从内存转为台账读取时仍能续读。
+    read_cursors: PlMutex<HashMap<(String, String), Arc<TokioMutex<usize>>>>,
     /// 作业台账：job 序号水位（跨应用运行单调，见 [`JobLedgerStore`]）。
     ledger: Arc<JobLedgerStore>,
     /// 本实例分配的作业 id 前缀（构造参数：`new` / `with_transport_at` 取
@@ -551,6 +553,7 @@ impl CommandExecutionManager {
             running: TokioMutex::new(HashMap::new()),
             by_task_id: TokioMutex::new(HashMap::new()),
             recent: TokioMutex::new(VecDeque::new()),
+            read_cursors: PlMutex::new(HashMap::new()),
             jobs: PlMutex::new(HashMap::new()),
             ledger: Arc::new(JobLedgerStore::load(ledger_path)),
             job_id_prefix: PlRwLock::new(Self::DEFAULT_JOB_ID_PREFIX.to_string()),
@@ -623,6 +626,7 @@ impl CommandExecutionManager {
             running: TokioMutex::new(HashMap::new()),
             by_task_id: TokioMutex::new(HashMap::new()),
             recent: TokioMutex::new(VecDeque::new()),
+            read_cursors: PlMutex::new(HashMap::new()),
             jobs: PlMutex::new(HashMap::new()),
             // 台账位置只认数据源登记表的 `JobLedger`（`ledger::LEDGER_FILE_NAME` 是它的
             // 别名）：硬编码字符串会在改名时静默分叉（改了登记、这里还在读写旧文件，
@@ -1207,12 +1211,12 @@ impl CommandExecutionManager {
     /// 进度就再调一次，十几分钟的构建能空转上百轮，还会把正常慢跑的作业误判成卡死。
     ///
     /// **读取位置**（原始字节偏移）：
-    /// - `None`：接着**这个读取方**上次读到的地方（[`JobInstance::read_cursors`]），
+    /// - `None`：接着**这个读取方**上次读到的地方，
     ///   没有记录就从 0 读起——每次只返回读取方还没拿到过的部分，模型不必回传游标；
     /// - `Some(n)`：从 n 读起（回看、翻页）。读完后续读记录跟着前移（只进不退：
     ///   回看过一段旧内容之后，下一次续读仍从最远处继续）。
     ///
-    /// 台账回退的只读投影没有读取方记录，`None` 按 0 读。
+    /// 续读进度只保存在当前进程内，读取台账不会修改它的内容。
     ///
     /// 读到终态即视为「这条作业的结局已经被消费」，置位 `settled_notified`
     /// ——与 DSH 的 `reported` 同义：读取方已经知道结果，系统不必再为它
@@ -1290,22 +1294,26 @@ impl CommandExecutionManager {
                 }
             }
         }
-        let start = offset.unwrap_or_else(|| {
-            reader
-                .as_deref()
-                .and_then(|reader| instance.lock().read_cursors.get(reader).copied())
-                .unwrap_or(0)
+        // 等待作业结束后再串行化同一读取方的翻页，其他对话互不阻塞。
+        let cursor = reader.map(|reader| {
+            self.inner
+                .read_cursors
+                .lock()
+                .entry((job_id.to_owned(), reader))
+                .or_default()
+                .clone()
         });
-
+        let mut progress = match &cursor {
+            Some(cursor) => Some(cursor.lock().await),
+            None => None,
+        };
+        let start = offset.or_else(|| progress.as_deref().copied()).unwrap_or(0);
         let mut result = Self::job_output_snapshot(instance.clone(), start, budget).await?;
+        if let Some(cursor) = progress.as_deref_mut() {
+            *cursor = (*cursor).max(result.offset);
+        }
         if paced && !from_ledger {
             let mut inst = instance.lock();
-            if let Some(reader) = reader.as_deref() {
-                let cursor = inst.read_cursors.entry(reader.to_owned()).or_insert(0);
-                if result.offset > *cursor {
-                    *cursor = result.offset;
-                }
-            }
             inst.unwaited_polls = next_unwaited_polls(
                 inst.unwaited_polls,
                 wait,
@@ -4174,6 +4182,40 @@ mod tests {
         assert_eq!(settled.detail.as_deref(), Some("exit code: 0"));
         assert!(instance.lock().settled_notified);
         assert!(mgr.take_settled_jobs_for_task("snapshot-task").is_empty());
+    }
+
+    #[tokio::test]
+    async fn implicit_cursor_survives_trimming_and_ledger_reads() {
+        let dir = tempfile::tempdir().unwrap();
+        let mgr = manager_at(MockBehavior::Return("abcdefghij", false), dir.path().into());
+        let info = mgr
+            .submit_background(
+                None,
+                CommandTicket::new("s1", "test", CommandSource::Agent).owned_by("conv-page"),
+                None,
+            )
+            .await
+            .unwrap();
+        wait_for_job_settlement(&mgr, &info.job_id, "s1").await;
+        let page = |reader| {
+            mgr.job_output(
+                &info.job_id,
+                None,
+                4,
+                false,
+                Duration::ZERO,
+                JobCaller::Agent {
+                    owner_conversation_id: Some("conv-page"),
+                    reader_conversation_id: Some(reader),
+                },
+            )
+        };
+        assert_eq!(page("conv-page").await.unwrap().delta, "abcd");
+        mgr.inner.jobs.lock().remove(&info.job_id);
+        assert_eq!(page("conv-page").await.unwrap().delta, "efgh");
+        assert_eq!(page("child").await.unwrap().delta, "abcd");
+        assert_eq!(page("conv-page").await.unwrap().delta, "ij");
+        assert_eq!(page("conv-page").await.unwrap().delta, "");
     }
 
     #[tokio::test]

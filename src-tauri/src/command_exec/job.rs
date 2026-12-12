@@ -18,7 +18,7 @@
 //! 安全约定：`JobInfo.command` 只存展示命令（截断），绝不存含 sudo
 //! 密码的实际执行命令；溢出文件内容为远端输出，路径在应用私有目录下。
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::VecDeque;
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::PathBuf;
@@ -343,13 +343,6 @@ pub(crate) struct JobInstance {
     pub(crate) settled_notified: bool,
     /// Agent 对这条作业连续不带 `wait` 的读取次数（见 [`next_unwaited_polls`]）。
     pub(crate) unwaited_polls: u32,
-    /// 各读取方（agent 对话 id）上次读到哪里的原始字节偏移：`job_output` 不带
-    /// `offset` 时从这里接着读（规则见 manager 的 `job_output`）。
-    ///
-    /// 按读取方分开记：同一条作业主 agent 和各个子 agent 都可能来读，合成一份
-    /// 会让后来的人漏掉前面的内容。只在进程内存里、不进台账——台账回退的作业
-    /// 早已结算、也没有在跑的读取方，按调用方给的 `offset` 读即可。
-    pub(crate) read_cursors: HashMap<String, usize>,
     /// 最近一次收到输出的时刻。等待超时的说明用它告诉模型「多久没动静了」。
     pub(crate) last_output_at: Option<Instant>,
     /// 测试慢盘/并发时只截住本实例的一次读取，不影响并行运行的其它测试。
@@ -398,7 +391,6 @@ impl JobInstance {
             notify_tx,
             settled_notified: false,
             unwaited_polls: 0,
-            read_cursors: HashMap::new(),
             last_output_at: None,
             #[cfg(test)]
             before_spill_read: None,
@@ -435,7 +427,6 @@ impl JobInstance {
             notify_tx,
             settled_notified: true,
             unwaited_polls: 0,
-            read_cursors: HashMap::new(),
             last_output_at: None,
             #[cfg(test)]
             before_spill_read: None,
