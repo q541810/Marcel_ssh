@@ -69,6 +69,9 @@ pub struct SyncStatus {
     pub device_id: Option<String>,
     pub device_name: Option<String>,
     pub storage: Option<StorageConfig>,
+    /// 本机是否已经收到服务器的监听就绪确认。只用于界面，不入账本或同步码。
+    #[serde(default)]
+    pub remote_listening: bool,
     pub held: Option<Vec<HeldSummary>>,
     /// 本机三档开关。老前端不认识这个字段也不影响（`#[serde(default)]`）。
     #[serde(default)]
@@ -89,6 +92,7 @@ impl SyncStatus {
             device_id: None,
             device_name: None,
             storage: None,
+            remote_listening: false,
             held: None,
             tiers: TierSwitches::default(),
             streams: Vec::new(),
@@ -203,6 +207,7 @@ mod tests {
         let status = SyncStatus {
             enabled: true,
             state: SyncState::NeedsConfirm,
+            remote_listening: true,
             last_sync_at: Some("2026-10-30T00:00:00Z".into()),
             last_error: None,
             pending_count: 2,
@@ -224,6 +229,7 @@ mod tests {
             json!({
                 "enabled": true,
                 "state": "needsConfirm",
+                "remoteListening": true,
                 "lastSyncAt": "2026-10-30T00:00:00Z",
                 "lastError": null,
                 "pendingCount": 2,

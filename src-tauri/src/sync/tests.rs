@@ -3448,6 +3448,7 @@ struct ProbingBackend {
     inflight: std::sync::atomic::AtomicUsize,
     max_inflight: std::sync::atomic::AtomicUsize,
     max_lists: std::sync::atomic::AtomicUsize,
+    updates: Option<tokio::sync::watch::Sender<super::backends::RemoteUpdates>>,
     /// 读它一律当不存在。
     swallowed: Mutex<Option<String>>,
 }
@@ -3460,6 +3461,7 @@ impl ProbingBackend {
             inflight: std::sync::atomic::AtomicUsize::new(0),
             max_inflight: std::sync::atomic::AtomicUsize::new(0),
             max_lists: std::sync::atomic::AtomicUsize::new(0),
+            updates: None,
             swallowed: Mutex::new(None),
         }
     }
@@ -3505,7 +3507,14 @@ impl SyncStorage for ProbingBackend {
 }
 
 #[async_trait::async_trait]
-impl super::backends::Backend for ProbingBackend {}
+impl super::backends::Backend for ProbingBackend {
+    fn subscribe(
+        &self,
+        _: &str,
+    ) -> Option<tokio::sync::watch::Receiver<super::backends::RemoteUpdates>> {
+        self.updates.as_ref().map(|tx| tx.subscribe())
+    }
+}
 
 #[test]
 fn a_round_reads_one_slice_in_order_and_the_byte_cap_stops_where_it_no_longer_fits() {

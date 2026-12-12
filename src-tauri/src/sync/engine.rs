@@ -27,7 +27,7 @@ use futures::{StreamExt, TryStreamExt};
 use parking_lot::{Mutex, RwLock};
 use zeroize::Zeroizing;
 
-use super::backends::{Backend, BackendFactory};
+use super::backends::{Backend, BackendFactory, RemoteUpdates};
 use super::core::crypto::{self, DataKey, FileKind, RecoveryKey};
 use super::core::format::{
     self, decode_sync_code, encode_snapshot, encode_sync_code, file_path, is_valid_device_id,
@@ -241,6 +241,8 @@ pub struct SyncEngine {
     files: LedgerFiles,
     pub(crate) ledger: Ledger,
     backend: Option<(StorageConfig, Arc<dyn Backend>)>,
+    remote: Option<tokio::sync::watch::Receiver<RemoteUpdates>>,
+    observed: RemoteUpdates,
     dk: Option<DataKey>,
     needs_upgrade: bool,
     last_error: Option<String>,
@@ -294,6 +296,8 @@ impl SyncEngine {
             files,
             ledger,
             backend: None,
+            remote: None,
+            observed: RemoteUpdates::default(),
             dk: None,
             needs_upgrade: false,
             last_error: None,
@@ -392,6 +396,7 @@ impl SyncEngine {
             device_id: Some(l.st.device_id.clone()),
             device_name: Some(l.st.device_name.clone()),
             storage: l.st.storage.clone(),
+            remote_listening: self.observed.listening,
             held: if held.is_empty() { None } else { Some(held) },
             tiers: l.st.tiers,
             streams,
@@ -504,8 +509,37 @@ impl SyncEngine {
             .backends
             .build(&storage, secret.as_deref().map(|s| s.as_str()))
             .map_err(storage_err)?;
-        self.backend = Some((storage, backend.clone()));
+        self.attach_backend(storage, backend.clone());
         Ok(backend)
+    }
+
+    fn attach_backend(&mut self, storage: StorageConfig, backend: Arc<dyn Backend>) {
+        self.remote = backend.subscribe(&self.ledger.st.device_id);
+        self.observed = RemoteUpdates::default();
+        self.backend = Some((storage, backend));
+    }
+
+    /// 与命令、定时器并列等待。只把启用档位的变化交给调度器，监听上下线不算同步错误。
+    pub(super) async fn next_remote_change(&mut self) -> bool {
+        let Some(rx) = &mut self.remote else {
+            return std::future::pending().await;
+        };
+        let updates = if rx.changed().await.is_ok() {
+            rx.borrow_and_update().clone()
+        } else {
+            self.remote = None;
+            RemoteUpdates::default()
+        };
+        let changed = updates.revisions.iter().any(|(stream, rev)| {
+            self.ledger.st.stream_enabled(*stream)
+                && self.observed.revisions.get(stream) != Some(rev)
+        });
+        let transition = updates.listening != self.observed.listening;
+        self.observed = updates;
+        if transition {
+            self.publish();
+        }
+        changed
     }
 
     /// WebDAV 的应用密码（SFTP 存储没有）。
@@ -1654,8 +1688,8 @@ impl SyncEngine {
             .await;
         match built {
             Ok(result) => {
-                backend.close().await;
-                self.backend = None;
+                // 创建完成后复用刚通过校验的连接，不必等第一轮定时检查才开始监听。
+                self.attach_backend(storage, backend);
                 self.dk = Some(dk);
                 self.publish();
                 Ok(result)
@@ -1882,8 +1916,7 @@ impl SyncEngine {
         };
         match outcome {
             Ok(()) => {
-                backend.close().await;
-                self.backend = None;
+                self.attach_backend(storage, backend);
                 self.dk = Some(dk);
                 self.last_error = None;
                 self.needs_upgrade = false;
@@ -2051,6 +2084,8 @@ impl SyncEngine {
             backend.delete(DEVICES_DIR).await.map_err(storage_err)?;
             backend.delete(META_FILE).await.map_err(storage_err)?;
         }
+        self.remote = None;
+        self.observed = RemoteUpdates::default();
         if let Some((_, backend)) = self.backend.take() {
             backend.close().await;
         }

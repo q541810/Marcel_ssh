@@ -7,17 +7,31 @@
 use std::sync::Arc;
 
 use async_trait::async_trait;
+use tokio::sync::watch;
 
 use super::storage::{
     MemoryStorage, SftpStorage, StorageConfig, StorageError, SyncStorage, WebDavStorage,
 };
+use super::store::StreamName;
 use crate::config::connections::ConnectionStore;
 use crate::data::JsonStore;
 use crate::ssh::connection::SshManager;
 
-/// 同步存储 + 引擎额外需要的两件事。
+/// 仅供唤醒。订阅方处理一轮期间可能收到很多次变化，按流保留计数即可，不堆积路径或内容。
+#[derive(Clone, Debug, Default)]
+pub struct RemoteUpdates {
+    pub listening: bool,
+    pub revisions: std::collections::BTreeMap<StreamName, u64>,
+}
+
+/// 同步存储及可选能力。
 #[async_trait]
 pub trait Backend: SyncStorage {
+    /// 只订阅已启用的后端。没有通知能力时，照常依赖前台触发和定时检查。
+    fn subscribe(&self, _device: &str) -> Option<watch::Receiver<RemoteUpdates>> {
+        None
+    }
+
     /// 同步目录在存储端的**绝对路径**（只有 SFTP 有意义）：创建同步时把它加进受保护路径，
     /// 防止 Agent 把同步目录删了。
     async fn protected_root(&self) -> Option<String> {
@@ -36,6 +50,10 @@ impl Backend for WebDavStorage {}
 
 #[async_trait]
 impl Backend for SftpStorage {
+    fn subscribe(&self, device: &str) -> Option<watch::Receiver<RemoteUpdates>> {
+        Some(self.watch_changes(device))
+    }
+
     async fn protected_root(&self) -> Option<String> {
         self.resolved_root().await.ok()
     }

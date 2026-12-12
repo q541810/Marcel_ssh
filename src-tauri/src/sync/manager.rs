@@ -685,6 +685,11 @@ async fn actor_loop(
                 let Some(cmd) = cmd else { break };
                 handle_cmd(&mut engine, &mut sched, cmd).await;
             }
+            changed = engine.next_remote_change() => {
+                if changed {
+                    sched.on_remote_change(Instant::now());
+                }
+            }
             change = changes.recv(), if changes_open => {
                 match change {
                     Ok(c) => {

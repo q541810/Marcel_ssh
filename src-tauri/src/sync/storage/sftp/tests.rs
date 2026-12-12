@@ -574,6 +574,34 @@ fn names_under(fs: &SharedFs, prefix: &str) -> Vec<String> {
 // ── 端到端 ───────────────────────────────────────────────────────────────
 
 #[tokio::test]
+async fn a_server_without_exec_keeps_serving_sftp_while_the_probe_is_pending() {
+    let r = rig("marcel-sync");
+    let mut rx = r.storage.watch_changes("self");
+    // 这台回环服务器只实现 SFTP，exec 请求没有响应。监听不能阻塞传输或另外登录。
+    tokio::time::timeout(Duration::from_secs(4), async {
+        r.storage
+            .put("devices/self/seg-1.msync", b"hello")
+            .await
+            .unwrap();
+        assert_eq!(
+            r.storage
+                .get("devices/self/seg-1.msync")
+                .await
+                .unwrap()
+                .unwrap(),
+            b"hello"
+        );
+        assert_eq!(r.connector.connects.load(Ordering::SeqCst), 1);
+        assert!(!rx.borrow().listening);
+        r.storage.close().await;
+        drop(r);
+        assert!(rx.changed().await.is_err());
+    })
+    .await
+    .expect("监听不影响正常读写和连接回收");
+}
+
+#[tokio::test]
 async fn satisfies_the_storage_contract() {
     let r = rig("marcel-sync");
     contract_tests::run(&r.storage).await;

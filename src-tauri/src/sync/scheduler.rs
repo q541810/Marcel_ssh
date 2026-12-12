@@ -101,6 +101,11 @@ impl Scheduler {
         self.last_change = Some(now);
     }
 
+    /// 合并同一批远端写入。只提前完整轮次，不能压过启动闸门、失败退避或已经排好的追平。
+    pub fn on_remote_change(&mut self, now: Instant) {
+        self.advance_full(now + self.timing.debounce);
+    }
+
     fn dirty_deadline(&self) -> Option<Instant> {
         let (since, last) = (self.dirty_since?, self.last_change?);
         Some((last + self.timing.debounce).min(since + self.timing.debounce_max))
@@ -264,6 +269,25 @@ mod tests {
         assert_eq!(s.take_due(at(t0, 19)), None);
         assert_eq!(s.take_due(at(t0, 20)), Some(RoundKind::Local));
         assert_eq!(s.take_due(at(t0, 20)), None, "取走后待办清空");
+    }
+
+    #[test]
+    fn remote_hints_coalesce_without_bypassing_gate_or_retry() {
+        let t = Instant::now();
+        let mut s = Scheduler::new(timing(), t);
+        s.on_remote_change(t);
+        assert_eq!(s.next_wake(), Some(at(t, 15)));
+        s.reset(true, t);
+        s.on_remote_change(at(t, 1));
+        s.on_remote_change(at(t, 2));
+        assert_eq!(s.take_due(at(t, 3)), Some(RoundKind::Full));
+        s.after_round(RoundKind::Full, false, at(t, 3));
+        s.on_remote_change(at(t, 4));
+        assert_eq!(s.next_wake(), Some(at(t, 8)));
+        assert_eq!(s.take_due(at(t, 7)), None);
+        assert_eq!(s.take_due(at(t, 8)), Some(RoundKind::Full));
+        s.after_round(RoundKind::Full, true, at(t, 8));
+        assert_eq!(s.next_wake(), Some(at(t, 68)));
     }
 
     #[test]

@@ -45,7 +45,7 @@ use russh_sftp::client::error::Error as SftpError;
 use russh_sftp::client::SftpSession;
 use russh_sftp::protocol::{OpenFlags, StatusCode};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::sync::Mutex;
+use tokio::sync::{watch, Mutex};
 use tokio::time::Instant;
 
 use super::{is_hidden_name, rel_segments, RemoteEntry, StorageError, SyncStorage};
@@ -54,6 +54,8 @@ use crate::data::JsonStore;
 use crate::error::AppError;
 use crate::ssh::connection::SshManager;
 use crate::ssh::sftp_shared::session_unusable;
+
+mod notifications;
 
 /// 空闲多久后断开连接。
 pub const IDLE_DISCONNECT: Duration = Duration::from_secs(120);
@@ -326,7 +328,8 @@ struct Session {
 }
 
 struct State {
-    session: Option<Arc<Session>>,
+    /// 监听跟随同一份会话状态，不单独登录，也不刷新空闲计时。
+    session: watch::Sender<Option<Arc<Session>>>,
     last_used: Instant,
 }
 
@@ -346,7 +349,7 @@ struct Inner {
 impl Drop for Inner {
     fn drop(&mut self) {
         // 适配器被丢弃（同步停止 / 换了存储位置）时别把无头会话留在 `SshManager` 里。
-        if let Some(s) = self.state.get_mut().session.take() {
+        if let Some(s) = self.state.get_mut().session.send_replace(None) {
             if let Ok(rt) = tokio::runtime::Handle::try_current() {
                 let ssh = self.ssh.clone();
                 rt.spawn(async move { ssh.disconnect_headless(&s.id).await });
@@ -374,13 +377,14 @@ impl Inner {
     /// 取得（必要时建立）会话。持着状态锁建连：并发的调用排队等同一次建连，不各开一条。
     async fn session(self: &Arc<Self>) -> Result<Arc<Session>, StorageError> {
         let mut st = self.state.lock().await;
-        if let Some(s) = st.session.clone() {
+        let current = st.session.borrow().clone();
+        if let Some(s) = current {
             if self.ssh.get_connection(&s.id).await.is_some() {
                 st.last_used = Instant::now();
                 return Ok(s);
             }
             // 连接已经被摘掉（断线 / 被别处关闭）：重建。
-            st.session = None;
+            st.session.send_replace(None);
         }
 
         let sid = match tokio::time::timeout(
@@ -435,7 +439,7 @@ impl Inner {
             home,
             body: Mutex::new(None),
         });
-        st.session = Some(session.clone());
+        st.session.send_replace(Some(session.clone()));
         st.last_used = Instant::now();
         drop(st);
         self.spawn_reaper(sid);
@@ -450,14 +454,14 @@ impl Inner {
             loop {
                 tokio::time::sleep(wait).await;
                 let Some(inner) = weak.upgrade() else { return };
-                let mut st = inner.state.lock().await;
-                match &st.session {
+                let st = inner.state.lock().await;
+                match st.session.borrow().as_ref() {
                     Some(s) if s.id == sid => {}
                     _ => return, // 已经被换掉 / 关掉
                 }
                 let idle = st.last_used.elapsed();
                 if inner.inflight.load(Ordering::SeqCst) == 0 && idle >= IDLE_DISCONNECT {
-                    st.session = None;
+                    st.session.send_replace(None);
                     drop(st);
                     log::info!(
                         "[同步] SFTP 存储空闲超过 {} 秒，断开连接",
@@ -482,9 +486,9 @@ impl Inner {
     /// 摘掉出了问题的会话并关闭它（只摘 id 对得上的，不误伤别人刚建好的新会话）。
     async fn drop_session(&self, sid: &str) {
         {
-            let mut st = self.state.lock().await;
-            if st.session.as_ref().is_some_and(|s| s.id == sid) {
-                st.session = None;
+            let st = self.state.lock().await;
+            if st.session.borrow().as_ref().is_some_and(|s| s.id == sid) {
+                st.session.send_replace(None);
             }
         }
         self.ssh.disconnect_headless(sid).await;
@@ -674,7 +678,7 @@ impl SftpStorage {
                 connection_id: connection_id.to_string(),
                 root_cfg: root.to_string(),
                 state: Mutex::new(State {
-                    session: None,
+                    session: watch::channel(None).0,
                     last_used: Instant::now(),
                 }),
                 known_dirs: PlMutex::new(HashSet::new()),
@@ -713,7 +717,7 @@ impl SftpStorage {
             .lock()
             .await
             .session
-            .take()
+            .send_replace(None)
             .map(|s| s.id.clone());
         if let Some(sid) = sid {
             self.inner.ssh.disconnect_headless(&sid).await;

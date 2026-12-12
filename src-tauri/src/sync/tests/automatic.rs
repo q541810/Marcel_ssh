@@ -1,6 +1,98 @@
 //! 自动同步走真实引擎，只用内存云端统计请求和同时在读的数量。
 
 use super::*;
+use crate::sync::backends::RemoteUpdates;
+
+#[tokio::test(flavor = "multi_thread")]
+async fn remote_notices_only_wake_enabled_streams_and_stop_with_sync() {
+    use crate::sync::store::StreamName;
+    let cloud = MemoryStorage::new();
+    let clock = new_clock();
+    let mut a = Dev::new("A", &cloud, &clock, Platform::Desktop).await;
+    let (tx, _) = tokio::sync::watch::channel(RemoteUpdates::default());
+    let mut probe = ProbingBackend::new(cloud.clone(), 4);
+    probe.updates = Some(tx.clone());
+    let b = Dev::new_with_backend("B", Arc::new(probe), &clock, Platform::Android).await;
+    let (_, code) = a.create().await;
+    let mgr = SyncManager::with_deps(b.deps("1.17.0", vec![]), b.bus.clone(), None);
+    let timing = Timing {
+        debounce: Duration::from_millis(30),
+        periodic: Duration::from_secs(600),
+        active: Duration::from_secs(600),
+        ..Timing::default()
+    };
+    tokio::spawn(mgr.take_actor(timing).unwrap());
+    mgr.join_code(code, JoinStrategy::Merge).await.unwrap();
+    a.add_conn("live", "收到主动通知", "1.1.1.1", "root").await;
+    a.sync().await;
+    cloud.clear_calls();
+    tx.send_modify(|s| {
+        s.listening = true;
+        s.revisions.insert(StreamName::Conv, 1);
+    });
+    wait_until("监听就绪", || mgr.status().remote_listening).await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(cloud.calls().is_empty(), "关着的档位不触发拉取");
+    for i in 1..=100 {
+        tx.send_modify(|s| {
+            s.revisions.insert(StreamName::Config, i);
+        });
+    }
+    wait_until("定时未到也能收到", || {
+        futures::executor::block_on(b.conn("live")).is_some()
+    })
+    .await;
+    tx.send_modify(|s| s.listening = false);
+    wait_until("断开后恢复定时检查", || {
+        !mgr.status().remote_listening
+    })
+    .await;
+    assert_eq!(
+        cloud
+            .calls()
+            .iter()
+            .filter(|c| *c == "list devices")
+            .count(),
+        1
+    );
+    assert!(mgr.status().last_error.is_none());
+    mgr.sync_now().await.unwrap();
+    mgr.disable(false).await.unwrap();
+    assert_eq!(tx.receiver_count(), 0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn periodic_sync_keeps_working_after_the_watcher_goes_offline() {
+    let cloud = MemoryStorage::new();
+    let clock = new_clock();
+    let mut a = Dev::new("A", &cloud, &clock, Platform::Desktop).await;
+    let (tx, _) = tokio::sync::watch::channel(RemoteUpdates::default());
+    let mut probe = ProbingBackend::new(cloud.clone(), 4);
+    probe.updates = Some(tx.clone());
+    let b = Dev::new_with_backend("B", Arc::new(probe), &clock, Platform::Android).await;
+    let (_, code) = a.create().await;
+    let mgr = SyncManager::with_deps(b.deps("1.17.0", vec![]), b.bus.clone(), None);
+    let timing = Timing {
+        periodic: Duration::from_millis(150),
+        ..Timing::default()
+    };
+    tokio::spawn(mgr.take_actor(timing).unwrap());
+    mgr.join_code(code, JoinStrategy::Merge).await.unwrap();
+    tx.send_modify(|s| s.listening = true);
+    wait_until("监听就绪", || mgr.status().remote_listening).await;
+    tx.send_modify(|s| s.listening = false);
+    wait_until("监听断开", || !mgr.status().remote_listening).await;
+
+    // A 没有通知能力。B 也不做任何操作，全靠原来的定时检查。
+    a.add_conn("later", "断开后上传", "1.1.1.1", "root").await;
+    a.sync().await;
+    wait_until("未收到通知仍能拉到之后的改动", || {
+        futures::executor::block_on(b.conn("later")).is_some()
+    })
+    .await;
+    assert!(mgr.status().last_error.is_none());
+    mgr.disable(false).await.unwrap();
+}
 
 #[tokio::test]
 async fn one_peer_three_tiers_share_discovery_and_list_in_parallel() {
