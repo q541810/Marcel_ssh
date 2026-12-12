@@ -2,7 +2,6 @@
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { loadMascotFrames } from "@/lib/mascot/frames";
 
 (globalThis as Record<string, unknown>).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -29,9 +28,11 @@ beforeEach(async () => {
   vi.clearAllMocks();
   reduced = false;
   localStorage.clear();
-  await loadMascotFrames(); // 预先加载：第一下戳下去就能同步开演
   vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockImplementation(fakeContext as never);
   vi.resetModules();
+  // 重置后再预加载，确保测试和组件用的是同一份帧缓存。
+  const { loadMascotFrames } = await import("@/lib/mascot/frames");
+  await loadMascotFrames();
   const Logo = (await import("./EasterEggLogo")).default;
   host = document.createElement("div");
   document.body.appendChild(host);
@@ -94,6 +95,7 @@ describe("EasterEggLogo 变像素", () => {
     vi.spyOn(console, "warn").mockImplementation(() => {});
     await poke();
     const first = sprite();
+    expect(first).not.toBeNull();
     await poke();
     await poke();
     expect(morph()).toBeNull();
