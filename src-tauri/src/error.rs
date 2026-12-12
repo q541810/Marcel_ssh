@@ -39,6 +39,8 @@ pub enum AppError {
     Sftp { message: String, code: u32 },
     #[error("Agent error: {0}")]
     Agent(String),
+    #[error("{0}")]
+    ConversationBusy(String),
     #[error("LLM error: {0}")]
     Llm(String),
     #[error("Config error: {0}")]
@@ -133,6 +135,7 @@ impl Serialize for AppError {
                     AppError::Ssh(_) => "Ssh",
                     AppError::Sftp { .. } => "Sftp",
                     AppError::Agent(_) => "Agent",
+                    AppError::ConversationBusy(_) => "ConversationBusy",
                     AppError::Llm(_) => "Llm",
                     AppError::Config(_) => "Config",
                     AppError::Update(_) => "Update",
@@ -302,6 +305,10 @@ mod tests {
     fn every_variant_serializes_with_kind() {
         let cases: Vec<(&str, AppError)> = vec![
             ("Agent", AppError::Agent("test".into())),
+            (
+                "ConversationBusy",
+                AppError::ConversationBusy("busy".into()),
+            ),
             ("Llm", AppError::Llm("test".into())),
             ("Config", AppError::Config("test".into())),
             (

@@ -1,4 +1,6 @@
 import { listen, type UnlistenFn } from '@tauri-apps/api/event';
+import { isTurnStart } from '@/lib/agentTurnFold';
+import { messageMatchesId } from '@/lib/messageId';
 import type {
   LlmStreamEvent,
   ToolResultPayload,
@@ -235,20 +237,28 @@ export async function handleSubTaskFallback(
   description: string,
   prompt: string,
 ) {
-  const conv = await tauri
-    .agentGetConversation(meta.subConversationId)
-    .catch(() => null);
-  registerSubTaskContext(
-    handler,
-    parentTaskId,
-    meta.subTaskId,
-    meta.subConversationId,
-    description,
-    prompt,
-    subTaskTerminalStatus(meta.status),
-    conv?.parentConversationId ?? '',
-    conv?.connectionId ?? undefined,
-  );
+  if (!handler.getTask(meta.subTaskId)) {
+    // 补注册只属于收到结果时的那一轮。取元数据期间若下一轮已接上，旧任务
+    // 不能再向队尾追加指令和骨架。重启后的历史由续派自己的前缀补加载负责。
+    const lastTurnId = () => handler.getMessages(meta.subConversationId).filter(isTurnStart).pop()?.id;
+    const before = lastTurnId();
+    const conv = await tauri.agentGetConversation(meta.subConversationId).catch(() => null);
+    if (!handler.getTask(meta.subTaskId) && lastTurnId() !== before) {
+      cleanupTaskListeners(meta.subTaskId);
+      return;
+    }
+    registerSubTaskContext(
+      handler,
+      parentTaskId,
+      meta.subTaskId,
+      meta.subConversationId,
+      description,
+      prompt,
+      subTaskTerminalStatus(meta.status),
+      conv?.parentConversationId ?? '',
+      conv?.connectionId ?? undefined,
+    );
+  }
   // 无论是否新注册，都把任务状态收敛为 toolResult 携带的终态（幂等）。
   // 走 handler：`updateTaskStatus` 本来就是 StreamHandler 的成员（它转发到
   // taskStore），manager 没有理由绕过它直接读 store。
@@ -259,16 +269,31 @@ export async function handleSubTaskFallback(
   // 收敛到终态后这个子任务不会再有事件：终态 = 拆通道（与 stopTask 同一条
   // 契约）。子任务的终态事件丢在 listener 挂载之前（重启 / 注册竞态）时，
   // 不拆就会留下一条永远收不到事件、也没人再摘的监听器。
-  // 骨架残留由下面的 DB 全量替换兜（此路径不依赖后续事件）。
+  // 若仍有等待中的回复，下面按原回合补载历史。
   cleanupTaskListeners(meta.subTaskId);
-  // 骨架残留防御：仅当骨架 loading 消息还在时从 DB 全量替换
-  // （toolResult 到达 = 子任务已终态；实时流已消费骨架的正常路径不覆盖）。
+  // 交回等正常终态已经消掉骨架，直接保留实时内容。工具结果可能重建骨架，
+  // 因此记住当前实际的 id，不能只认 subTaskStart 创建的初始骨架。
+  const loading = handler.getMessages(meta.subConversationId).filter((m) => m.isLoading).pop();
+  if (!loading) return;
   try {
     const stored = await tauri.agentLoadConversation(meta.subConversationId);
     const msgs = clearIntermediateReasoning(stored.map(storedMessageToAgentMessage));
     handler.updateMessages(meta.subConversationId, (cur) => {
-      if (!msgs.length || !cur.some((m) => m.isLoading)) return cur;
-      return msgs;
+      const index = cur.findIndex((m) => m.id === loading.id && m.isLoading);
+      if (!msgs.length || index < 0) return cur;
+      const next = cur.findIndex((m, i) => i > index && isTurnStart(m));
+      if (next < 0) return msgs;
+
+      // 续派已经写入，只补旧轮。库里也可能已有续派指令，不能把它再拼一次。
+      // 优先用落库 id，丢了回填事件时只接受唯一匹配的指令；同文歧义不猜。
+      const old = cur.slice(0, index).filter(isTurnStart).pop();
+      const matches = msgs.filter((m) => isTurnStart(m) && (old?.dbId
+        ? messageMatchesId(m, old.dbId)
+        : m.content === old?.content));
+      if (matches.length !== 1) return cur.filter((m) => m.id !== loading.id);
+      const start = msgs.indexOf(matches[0]);
+      const end = msgs.findIndex((m, i) => i > start && isTurnStart(m));
+      return [...msgs.slice(0, end < 0 ? msgs.length : end), ...cur.slice(next)];
     });
   } catch (err) {
     console.warn('[agent] failed to load sub-conversation messages', err);

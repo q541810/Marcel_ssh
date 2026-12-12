@@ -508,7 +508,7 @@ pub async fn compact_if_needed(
             //
             // 队尾语义成立的前提是**快照到提交之间没有新写入**（否则卡片落到新
             // 消息之后、归档边界会把它们从后续请求里抹掉）。这个前提由
-            // `agent_compact_conversation` 的占位保证（`AppState.compactions`：
+            // `agent_compact_conversation` 的占位保证（`AppState.conversation_activity`：
             // 同一会话压缩期间禁止再压缩、`agent_start_task` 拒绝开新回合），
             // 前端 `taskStore.compacting` / `conversationIsBusy` 是同一件事的
             // UI 侧。改压缩的触发路径时别绕开那张表。

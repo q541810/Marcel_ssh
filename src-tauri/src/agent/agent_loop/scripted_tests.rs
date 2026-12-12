@@ -295,6 +295,10 @@ impl ExecTransport for ScriptedExec {
     }
 }
 
+pub(crate) fn isolated_test_state(dir: &Path) -> AppState {
+    isolated_state(dir, "http://127.0.0.1:1", Arc::new(ScriptedExec::default()))
+}
+
 /// 构造完整但隔离的宿主状态。不走 AppState::new：它会初始化全局图片/私钥目录，
 /// 而测试只需要当前临时 SQLite 和可替换的执行器，不能污染其他测试或真实设置。
 fn isolated_state(dir: &Path, model_url: &str, exec: Arc<ScriptedExec>) -> AppState {
@@ -398,7 +402,7 @@ fn isolated_state_with(
         memory_store: Arc::new(crate::memory::MemoryStore::in_memory()),
         running_conversations: Arc::new(|_| false),
     });
-    AppState {
+    let state = AppState {
         ssh_manager,
         agent_tasks: Default::default(),
         plans: Default::default(),
@@ -419,7 +423,7 @@ fn isolated_state_with(
         download_cancel: Default::default(),
         plugin_install_cancel: Default::default(),
         skill_import_cancel: Default::default(),
-        compactions: Default::default(),
+        conversation_activity: Default::default(),
         command_exec,
         local_command_exec,
         sysopen_watchers: Default::default(),
@@ -433,7 +437,9 @@ fn isolated_state_with(
             crate::memory::MemoryStore::in_memory(),
         )),
         sync,
-    }
+    };
+    crate::multi_host::install_task_drain_hook(&state);
+    state
 }
 
 fn local_spec(task_id: &str, conversation_id: &str, prompt: &str, mode: AgentMode) -> AgentSpec {
@@ -902,6 +908,115 @@ fn parent_task_fixture(task_id: &str, conversation_id: &str) -> AgentTask {
         failure: None,
         handed_back: false,
     }
+}
+
+/// 把组装卡在真实的插件注册表读锁上，精确覆盖任务尚未入表的窗口，不靠 sleep。
+#[test]
+fn scripted_production_loop_reserves_before_start_and_releases_before_terminal_event() {
+    let Scenario { dir, app, runtime } = build_scenario();
+    runtime.block_on(async {
+        let model = ScriptedModel::start(Vec::new()).await;
+        let state = isolated_state(
+            dir.path(),
+            &model.base_url,
+            Arc::new(ScriptedExec::default()),
+        );
+        app.manage(state.clone());
+        state
+            .ssh_manager
+            .register_loopback_session(CARD_SESSION)
+            .await;
+        let id = state
+            .conversation_db
+            .create_conversation("scripted-connection", "busy")
+            .unwrap()
+            .id;
+        let start = |task_id: &str| {
+            crate::commands::agent_lifecycle::agent_start_task(
+                app.handle().clone(),
+                app.state::<AppState>(),
+                CARD_SESSION.into(),
+                PROMPT.into(),
+                AgentMode::Auto,
+                snapshot_from_rows(&[]),
+                id.clone(),
+                Some(task_id.into()),
+                None,
+                None,
+                None,
+            )
+        };
+        let block = state.plugin_registry.write().await;
+        {
+            let mut abandoned = Box::pin(start("abandoned"));
+            assert!(futures::poll!(&mut abandoned).is_pending());
+            assert!(state.conversation_activity.is_busy(&id));
+        }
+        assert!(
+            !state.conversation_activity.is_busy(&id),
+            "组装 future 被丢弃也要释放"
+        );
+
+        let mut starting = Box::pin(start("stop-before-register"));
+        assert!(futures::poll!(&mut starting).is_pending());
+        assert!(state.agent_tasks.read().is_empty());
+        assert!(matches!(
+            start("duplicate").await,
+            Err(AppError::ConversationBusy(_))
+        ));
+        let compact = crate::commands::agent_compact::agent_compact_conversation(
+            app.handle().clone(),
+            app.state::<AppState>(),
+            id.clone(),
+            "parallel-compact".into(),
+            snapshot_from_rows(&[]),
+        )
+        .await;
+        assert!(matches!(compact, Err(AppError::ConversationBusy(_))));
+        let fallback = crate::commands::agent_conversation::agent_save_user_message(
+            app.state::<AppState>(),
+            id.clone(),
+            "未发送的输入".into(),
+            chrono::Utc::now().to_rfc3339(),
+            None,
+            None,
+        )
+        .await;
+        assert!(matches!(fallback, Err(AppError::ConversationBusy(_))));
+        assert!(state.conversation_db.load_messages(&id).unwrap().is_empty());
+        assert!(state.conversation_activity.try_turn("unrelated").is_ok());
+
+        // 在终态事件回调本身读库并尝试下一次占用，不能等 join 之后才检查。
+        let probe = state.clone();
+        let conv = id.clone();
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let listener = app.listen("agent://stream/stop-before-register", move |event| {
+            let payload: Value = serde_json::from_str(event.payload()).unwrap();
+            if payload["type"] != "cancelled" {
+                return;
+            }
+            let rows = probe.conversation_db.load_messages(&conv).unwrap();
+            let next = probe.conversation_activity.try_compact(&conv).is_ok();
+            let _ = tx.send((rows[0].turn_state.clone(), next));
+        });
+        stop_task_cascade(app.handle(), &state, "stop-before-register").await;
+        assert!(state.conversation_activity.is_busy(&id));
+        drop(block);
+        starting.await.unwrap();
+        let (anchor, next) = tokio::time::timeout(DEADLINE, rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(anchor.as_deref(), Some("cancelled"));
+        assert!(next, "收到停止终态时可以直接开始下一次操作");
+        assert!(model.requests().is_empty());
+        app.unlisten(listener);
+    });
+    drop(runtime);
+    #[allow(deprecated)]
+    drop(app.unmanage::<AppState>());
+    drop(app);
+    dir.close().unwrap();
 }
 
 #[test]
@@ -1980,9 +2095,10 @@ fn scripted_production_loop_stream_failures_keep_history_clean() {
                 }),
                 "断流前的半截正文已经实时到达前端事件流"
             );
-            assert!(
-                stream_events.iter().any(|e| e["data"]["type"] == "error"),
-                "断流必须以 error 事件收场"
+            assert_eq!(
+                stream_events.iter().filter(|e| e["data"]["type"] == "error").count(),
+                1,
+                "断流重试耗尽后只能发一次终态事件"
             );
             let retrying: Vec<&&Value> = stream_events
                 .iter()
@@ -3996,6 +4112,10 @@ fn scripted_production_loop_subagent_hands_back_and_resumes_as_an_ordinary_follo
         let task = state.agent_tasks.read()["hand-sub-1"].clone();
         assert_eq!(task.status, AgentStatus::Completed, "交回不是失败");
         assert!(task.handed_back, "任务要记下这次是交回");
+        assert!(
+            !state.conversation_activity.is_busy(&child.id),
+            "等待续派不占用子会话"
+        );
         let hand_back_event = events
             .lock()
             .iter()

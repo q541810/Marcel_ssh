@@ -81,14 +81,8 @@ impl CancellationRegistry {
     ///
     /// 与 `register` 的分工是刻意的：`register` 是「重新开始」语义（同一 id 可以
     /// 有多份注册，各自的 guard 只管自己那一次）；`try_register` 是「**互斥**」
-    /// 语义 —— 同一时刻只允许一个执行体。手动压缩（`commands/agent_compact.rs`）
-    /// 属于后者：同一会话并发两次压缩会各写一张卡，破坏「恒单卡」，而归档边界
-    /// 正是按「最新一张卡」定义的。
-    ///
-    /// 在册 = 进行中：`is_registered` 即「这个会话正在压缩」（`agent_start_task`
-    /// 拿它做兜底守卫），`cancel` 一 remove 即「已请求取消」。注意 `cancel` 会把
-    /// 表项摘掉，所以被取消之后到执行体真正返回之间，`is_registered` 已经是 false
-    /// —— 那段时间的写入拦截靠调用方自己的生命周期（前端持有会话写锁直到命令返回）。
+    /// 语义，同一时刻只允许一个在册目标。取消时会立即移除通道，执行体可能
+    /// 仍在收尾。需要排他到命令返回时要单独持有占用凭据（见 ConversationActivity）。
     #[must_use = "Registration 一旦被丢弃就会立刻注销，占位与取消信号随之失效"]
     pub fn try_register(&self, id: &str) -> Option<Registration> {
         let (tx, rx) = watch::channel(false);
@@ -204,15 +198,7 @@ impl Drop for Registration {
 }
 
 impl CancellationRegistry {
-    /// 表里此刻是否登记着这个 id —— 对 `try_register` 的使用者来说这就是
-    /// 「**这个执行体现在处于进行中**」（手动压缩：该会话正在压缩）。
-    ///
-    /// 另一半用途是让「Drop 有没有把表项摘掉」**可观测**：不经过 `cancel` 的
-    /// 纯 Drop 路径此前只被一条「Drop 后接收端看到通道关闭」间接守着，而那条在实现
-    /// 变坏时是**挂死**（`changed()` 永不等不到结果）而不是干净变红 —— 没有超时的
-    /// `cargo test` 会一直挂着。而「Drop 必须注销」是生产不变量：漏了它取消表会随
-    /// 任务数永久泄漏，且已结束的任务仍会被 `cancel` 命中，正在压缩的会话也会
-    /// 永远被 `agent_start_task` 拒掉。
+    /// 当前是否仍有可取消的目标。发过取消信号不代表执行体已经退出。
     pub fn is_registered(&self, id: &str) -> bool {
         self.inner.read().senders.contains_key(id)
     }

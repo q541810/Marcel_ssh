@@ -17,26 +17,32 @@
 //!
 //! ## 正确做法：让两件事不可能都漏过去
 //!
-//! 清理跑过要**留下痕迹**（[`ChildResources::take_all`] 打的收尾标记），而注册时
-//! 「查痕迹 + 落表」在**同一次加锁**里完成，与清理的「取走 + 打标记」互斥。于是
+//! 收尾依据可以是 [`ChildResources::take_all`] 打的标记（传输），也可以是
+//! 任务表中仍有运行中记录（多机会话，剪枝后也不会再注册）。注册时
+//! 「查状态 + 落表」在**同一次加锁**里完成，与清理的「检查 + 取走」互斥。于是
 //! 只有两种结局，都安全：
 //!
 //! | 谁先拿到锁 | 结果 |
 //! |---|---|
 //! | 注册 | 子资源在表里；随后清理必然取走它 |
-//! | 清理 | 注册看到标记 → 返回 `false`，调用方当场回收刚建的子资源 |
+//! | 清理 | 注册看到 owner 已收尾 → 返回 `false`，调用方当场回收刚建的子资源 |
 //!
 //! 所以 [`ChildResources::register`] 的返回值**不要忽略** —— `false` 意味着
 //! 表里没有这一条，没人会替你清理。
 
 use std::collections::{HashMap, HashSet};
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 
-use tokio::sync::RwLock as TokioRwLock;
+use tokio::sync::{Mutex, OwnedMutexGuard, RwLock as TokioRwLock};
 
 #[derive(Default)]
 struct Inner {
     by_owner: HashMap<String, HashSet<String>>,
+    /// 同一目标的查找、建立和登记共用一个锁。表不持有强引用，下一次使用时清走空项。
+    acquiring: HashMap<String, Weak<Mutex<()>>>,
+    /// 已取走、尚未断开的临时会话。借用者不能在这段窗口里把它当成用户连接。
+    /// 实际断开后立即删除，不跟着历史记录保留。
+    releasing: HashSet<String>,
     /// 已收尾的 owner 集合。**刻意不随 `by_owner` 一起删** —— 它就是这个类型的
     /// 全部意义：没有它，「清理已经跑过了」这件事就无从查起，窗口就回来了。
     ///
@@ -59,6 +65,21 @@ impl ChildResources {
         Self::default()
     }
 
+    /// 只串行化同一目标。等锁和后续建连都不占用子资源表的锁。
+    pub(crate) async fn lock_target(&self, target: &str) -> OwnedMutexGuard<()> {
+        let lock = {
+            let mut inner = self.inner.write().await;
+            inner.acquiring.retain(|_, lock| lock.strong_count() > 0);
+            let entry = inner.acquiring.entry(target.to_owned()).or_default();
+            entry.upgrade().unwrap_or_else(|| {
+                let lock = Arc::new(Mutex::new(()));
+                *entry = Arc::downgrade(&lock);
+                lock
+            })
+        };
+        lock.lock_owned().await
+    }
+
     /// 把子资源挂到 owner 名下。
     ///
     /// 返回 `false` = **owner 已经收尾**（清理跑在了注册前面）：表里刻意没有落这
@@ -67,13 +88,28 @@ impl ChildResources {
     /// 标了 `#[must_use]`：忽略这个返回值 = 把竞态防护变成一句空话（这正是这个
     /// 类型存在的理由）。但要知道它的边界 —— 它只拦「裸调用后丢弃」，
     /// `let _ = reg.register(..)` 是显式丢弃、不报警（rustc 实测）。真正的保证是
-    /// 两处调用点都写成 `if !...register(..) { 当场回收 }`（`multi_host`、
-    /// `sftp_transfer` 的上传/下载）。
+    /// 调用方对 `false` 都当场处理（多机的 `register_while`、传输的 `register`）。
     #[must_use = "false 表示 owner 已收尾、表里没落这一条，调用方必须当场回收子资源"]
     pub async fn register(&self, owner: &str, child: &str) -> bool {
+        self.register_while(owner, child, false, || true).await
+    }
+
+    /// 来自已有连接时只借用已在表中的资源，绝不把用户自己的连接纳入回收范围。
+    /// `active` 必须在拿到写锁之后才问；如果 owner 先结束或已被剪掉，不能补登记。
+    #[must_use = "false 表示 owner 已收尾或资源正在释放，调用方负责回收自己刚建的资源"]
+    pub(crate) async fn register_while(
+        &self,
+        owner: &str,
+        child: &str,
+        borrow_existing: bool,
+        active: impl FnOnce() -> bool,
+    ) -> bool {
         let mut inner = self.inner.write().await;
-        if inner.closed.contains(owner) {
+        if inner.closed.contains(owner) || inner.releasing.contains(child) || !active() {
             return false;
+        }
+        if borrow_existing && !inner.by_owner.values().any(|ids| ids.contains(child)) {
+            return true;
         }
         inner
             .by_owner
@@ -81,6 +117,53 @@ impl ChildResources {
             .or_default()
             .insert(child.to_string());
         true
+    }
+
+    /// 取走所有已无 owner、也没有后台使用者的资源。只用于由任务表判定寿命、
+    /// 通过 `register_while` 登记的表，不额外留下随历史增长的收尾标记。
+    ///
+    /// 先认领仍在运行的 owner，后查后台占用：运行中的任务随时可能派新作业。
+    /// 回收与借用在同一把锁下，实际断开在锁外。一个资源可被多个任务借用，
+    /// 最后只返回一次；仅剩作业占用时也只保留一条记账。
+    pub(crate) async fn take_idle(
+        &self,
+        active: impl Fn(&str) -> bool,
+        busy_children: impl FnOnce() -> HashSet<String>,
+    ) -> Vec<String> {
+        let mut inner = self.inner.write().await;
+        let mut held = HashSet::new();
+        let mut retired = HashMap::new();
+        inner.by_owner.retain(|owner, children| {
+            if active(owner) {
+                held.extend(children.iter().cloned());
+                true
+            } else {
+                retired.extend(children.drain().map(|child| (child, owner.clone())));
+                false
+            }
+        });
+        if retired.is_empty() {
+            return Vec::new();
+        }
+        let busy = busy_children();
+        let mut idle = Vec::new();
+        for (child, owner) in retired {
+            if held.contains(&child) {
+                continue;
+            }
+            if busy.contains(&child) {
+                inner.by_owner.entry(owner).or_default().insert(child);
+            } else {
+                inner.releasing.insert(child.clone());
+                idle.push(child);
+            }
+        }
+        idle
+    }
+
+    /// 实际释放后才能允许同一个 id 再次出现。锁外断开期间不阻塞其他任务登记。
+    pub(crate) async fn finish_release(&self, child: &str) {
+        self.inner.write().await.releasing.remove(child);
     }
 
     /// 取走 owner 名下的全部子资源并打上收尾标记。返回值由调用方负责回收。
@@ -95,39 +178,6 @@ impl ChildResources {
             .remove(owner)
             .map(|s| s.into_iter().collect())
             .unwrap_or_default()
-    }
-
-    /// 取走 owner 名下**不在 `keep` 里**的子资源，`keep` 里的留在表里。
-    ///
-    /// 与 [`Self::take_all`] 的关键差别：**不打收尾标记**。留下的那些之后还能
-    /// 被清理取走（owner 还没收尾），也不会拒绝新的注册 —— 这正是「资源比
-    /// owner 的终态活得更久」需要的语义（多机自动拉起的会话要给还在跑的
-    /// 后台作业用：任务收尾时留下它们，末条作业结算时再取走）。
-    ///
-    /// `keep` 为空时等价于 `take_all`，但不会打标记——需要收尾语义的调用方
-    /// 自己走 [`Self::take_all`]。
-    pub async fn take_filtered(&self, owner: &str, keep: &HashSet<String>) -> Vec<String> {
-        let mut inner = self.inner.write().await;
-        let (taken, emptied) = match inner.by_owner.get_mut(owner) {
-            Some(children) => {
-                let taken: Vec<String> = children
-                    .iter()
-                    .filter(|child| !keep.contains(*child))
-                    .cloned()
-                    .collect();
-                for child in &taken {
-                    children.remove(child);
-                }
-                (taken, children.is_empty())
-            }
-            None => (Vec::new(), false),
-        };
-        // 表项摘空就一起回收（与 `remove_child` 同规矩：留着空集合会让
-        // `by_owner` 随历史 owner 增长）。
-        if emptied {
-            inner.by_owner.remove(owner);
-        }
-        taken
     }
 
     /// 从**任意** owner 名下摘掉一个子资源（用户单独取消某条资源时用）。
@@ -204,6 +254,29 @@ mod tests {
     use super::*;
 
     #[tokio::test]
+    async fn target_lock_covers_registration_without_blocking_other_machines() {
+        let res = ChildResources::new();
+        let first = res.lock_target("host-a").await;
+        let second = res.lock_target("host-a");
+        tokio::pin!(second);
+        assert!(futures::poll!(&mut second).is_pending());
+
+        // 第一台正在建立连接，第二台仍能取得自己的锁，资源表也能正常读写。
+        let other = res.lock_target("host-b");
+        tokio::pin!(other);
+        let guard = futures::poll!(&mut other);
+        assert!(guard.is_ready());
+        assert!(res.register_while("a", "shared", false, || true).await);
+        drop(first);
+        let _second = second.await;
+        assert!(res.register_while("b", "shared", true, || true).await);
+        assert_eq!(res.registered_count("b").await, 1);
+        drop(guard);
+        let _third = res.lock_target("host-c").await;
+        assert!(!res.inner.read().await.acquiring.contains_key("host-b"));
+    }
+
+    #[tokio::test]
     async fn take_all_drains_and_later_registration_is_refused() {
         let res = ChildResources::new();
         assert!(res.register("task-1", "sess-a").await);
@@ -253,43 +326,47 @@ mod tests {
         assert_eq!(res.take_all("task-2").await.len(), 2);
     }
 
-    /// `take_filtered` 留下的子资源**仍在表里、仍能被后续清理取走** —— 这正是
-    /// 「资源比 owner 的终态活得更久」（多机会话要给还在跑的后台作业用）所依赖
-    /// 的不变量。若它顺手打了收尾标记，留下的那些就再也没人回收了。
     #[tokio::test]
-    async fn take_filtered_keeps_the_kept_ones_reachable() {
+    async fn take_idle_keeps_jobs_across_owner_pruning_and_releases_once() {
         let res = ChildResources::new();
         for id in ["sess-busy", "sess-idle"] {
-            assert!(res.register("task-1", id).await);
+            assert!(res.register_while("task", id, false, || true).await);
         }
+        let running = || HashSet::from(["sess-busy".to_owned()]);
+        assert_eq!(res.take_idle(|_| false, running).await, vec!["sess-idle"]);
+        assert!(res.take_idle(|_| false, running).await.is_empty());
+        assert_eq!(res.registered_count("task").await, 1);
+        assert!(!res.register_while("task", "late", false, || false).await);
 
-        let keep: HashSet<String> = ["sess-busy".to_string()].into_iter().collect();
-        assert_eq!(res.take_filtered("task-1", &keep).await, vec!["sess-idle"]);
-        // 留下的还在表里（少一个才是漏，多一个才是错——按集合比）
-        assert_eq!(res.registered_count("task-1").await, 1);
-        // 收尾标记没被打：owner 之后仍可注册新资源（会话被再次拉起的情形）
-        assert!(res.register("task-1", "sess-late").await);
-        // 末条作业结算后的那次清理能把留下的都取走
-        let mut taken = res.take_all("task-1").await;
-        taken.sort();
-        assert_eq!(taken, vec!["sess-busy", "sess-late"]);
-        assert_eq!(res.registered_count("task-1").await, 0);
+        let (worker, prune) = tokio::join!(
+            res.take_idle(|_| false, HashSet::new),
+            res.take_idle(|_| false, HashSet::new),
+        );
+        assert_eq!([worker, prune].concat(), vec!["sess-busy"]);
+        assert!(!res.has_owner("task").await);
     }
 
-    /// 摘空之后 owner 表项一起回收（与 `remove_child` 同规矩）。
     #[tokio::test]
-    async fn take_filtered_clears_the_owner_entry_when_it_empties() {
+    async fn live_owners_can_borrow_auto_sessions_but_never_claim_user_sessions() {
         let res = ChildResources::new();
-        assert!(res.register("task-1", "sess-a").await);
-        assert_eq!(
-            res.take_filtered("task-1", &HashSet::new()).await,
-            vec!["sess-a"],
-            "keep 空时应当把所有子资源都取走"
-        );
-        assert!(!res.has_owner("task-1").await, "摘空后表项必须回收");
-        // 但收尾标记**没**被打：owner 照样能重新注册
-        assert!(res.register("task-1", "sess-b").await);
-        assert_eq!(res.take_all("task-1").await, vec!["sess-b"]);
+        assert!(res.register_while("a", "auto", false, || true).await);
+        assert!(res.register_while("b", "auto", true, || true).await);
+        assert!(res.register_while("b", "manual", true, || true).await);
+        assert_eq!(res.registered_count("b").await, 1);
+        assert!(res
+            .take_idle(|owner| owner == "b", HashSet::new)
+            .await
+            .is_empty());
+        assert!(!res.has_owner("a").await);
+        assert!(res.register_while("b", "another", false, || true).await);
+        let mut idle = res.take_idle(|_| false, HashSet::new).await;
+        idle.sort();
+        assert_eq!(idle, vec!["another", "auto"]);
+        assert!(!res.has_owner("b").await);
+        // 已从表里取走但 SSH 还在断开，不能被新任务误判为手动连接。
+        assert!(!res.register_while("c", "auto", true, || true).await);
+        res.finish_release("auto").await;
+        assert!(res.register_while("c", "auto", false, || true).await);
     }
 
     #[tokio::test]

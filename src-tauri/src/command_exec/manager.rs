@@ -298,6 +298,8 @@ struct RunningExecution {
     cancel_tx: watch::Sender<CancelReason>,
 }
 
+type TaskDrainHook = Arc<dyn Fn(CommandExecutionManager) + Send + Sync>;
+
 struct ManagerInner {
     /// 生产传输层（经 SshManager）。测试可用 [`Self::with_transport`] 注入 mock。
     transport: Arc<dyn ExecTransport>,
@@ -331,39 +333,19 @@ struct ManagerInner {
     job_id_prefix: PlRwLock<String>,
     /// 溢出文件目录（应用配置目录下的 jobs_temp）。
     temp_dir: PathBuf,
-    /// 末条作业结算后回收任务级资源的钩子（见
-    /// [`CommandExecutionManager::set_task_drain_hook`]）。`None` = 没接
-    /// （单元测试、以及没有任务级子资源的宿主）。
-    ///
-    /// 为什么需要它：作业**活得比回合久**（对齐 DSH）——任务收尾时名下还有
-    /// 作业在跑，那些资源（多机操控自动拉起的会话）必须留着给作业用；等到
-    /// 末条作业结算，由这里回收。没有这个钩子，那些会话会一直挂到应用退出。
-    task_drain_hook: PlRwLock<Option<Arc<dyn Fn(&str) + Send + Sync>>>,
+    /// 作业结算后通知宿主重新检查任务资源。见 [`CommandExecutionManager::set_task_drain_hook`]。
+    task_drain_hook: PlRwLock<Option<TaskDrainHook>>,
 }
 
 impl ManagerInner {
-    /// 末条作业结算 → 跑一次任务级资源回收。
-    ///
-    /// 还有作业在跑就先不跑：那些资源（多机自动拉起的会话）正被它们用着。
-    /// 取锁顺序与全局一致（先 `jobs` 再实例），并且**在锁外**调钩子——
-    /// 钩子会去碰 SSH 会话与子资源表，不能在我们的锁里做。
-    fn run_task_drain_hook(&self, task_id: &Option<String>) {
-        let Some(tid) = task_id.as_deref() else {
-            return;
-        };
+    /// 在锁外通知。只在回调时提供管理器，常驻闭包不必反过来持有它。
+    fn run_task_drain_hook(self: &Arc<Self>) {
         let hook = self.task_drain_hook.read().clone();
-        let Some(hook) = hook else { return };
-        let busy = {
-            let jobs = self.jobs.lock();
-            jobs.values().any(|inst_lock| {
-                let inst = inst_lock.lock();
-                inst.info.task_id.as_deref() == Some(tid) && inst.info.status == JobStatus::Running
-            })
-        };
-        if busy {
-            return;
+        if let Some(hook) = hook {
+            hook(CommandExecutionManager {
+                inner: self.clone(),
+            });
         }
-        hook(tid);
     }
 
     /// 取消某会话上所有运行中的执行（断连级联）。返回取消数量。
@@ -565,9 +547,12 @@ impl CommandExecutionManager {
         // 断连级联取消：driver cleanup（真断连，含主动 disconnect）时，
         // 取消该会话上所有仍在运行的执行。stale driver 跳过 cleanup，
         // 不会误触发（见 SshManager generation 机制）。
-        let observer_inner = inner.clone();
+        // inner 经传输层持有 SSH；观察者不能反向保活 inner 和它的作业回收钩子。
+        let observer_inner = Arc::downgrade(&inner);
         ssh.register_disconnect_observer(Arc::new(move |session_id| {
-            let inner = observer_inner.clone();
+            let Some(inner) = observer_inner.upgrade() else {
+                return;
+            };
             let sid = session_id.to_string();
             tokio::spawn(async move {
                 let n = inner.cancel_session(&sid, CancelReason::Disconnected).await;
@@ -982,7 +967,6 @@ impl CommandExecutionManager {
         };
         let inner = self.inner.clone();
         let app_owned = app.cloned();
-        let task_id = ticket.task_id.clone();
         tokio::spawn(async move {
             let outcome = match handle.await {
                 Ok(outcome) => outcome,
@@ -991,7 +975,7 @@ impl CommandExecutionManager {
                     join_error
                 ))),
             };
-            settle_job(inner, app_owned, task_id, instance, job_guard, outcome).await;
+            settle_job(inner, app_owned, instance, job_guard, outcome).await;
         });
 
         DetachableOutcome::Detached {
@@ -1534,7 +1518,7 @@ impl CommandExecutionManager {
         }
         // 每个 kill 自己会跑一次任务级资源回收（见 `set_task_drain_hook`）；
         // 这里补一次兜底：一件都没杀成（作业已在别处结算）时也要回收。
-        self.run_task_drain_hook(&Some(task_id.to_string()));
+        self.inner.run_task_drain_hook();
         killed
     }
 
@@ -1612,12 +1596,10 @@ impl CommandExecutionManager {
         if reason == CancelReason::Agent {
             inst.settled_notified = true;
         }
-        let task_id = inst.info.task_id.clone();
         self.inner.record_job_settled(&inst);
         drop(inst);
-        // kill 也是一种结算：末条作业被杀同样要回收任务级资源（见
-        // `with_task_drain_hook`），否则多机自动拉起的会话会挂到应用退出。
-        self.run_task_drain_hook(&task_id);
+        // kill 也是一种结算；worker 之后可能重复通知，宿主按当前占用幂等回收。
+        self.inner.run_task_drain_hook();
         let info = instance.lock().info.clone();
         drop(instance);
         self.inner.trim_settled_jobs();
@@ -1673,9 +1655,6 @@ impl CommandExecutionManager {
 
     /// 某个 agent task 名下仍在运行的后台作业。
     ///
-    /// 现在的用处是「作业活得比回合久」那条新语义：任务收尾时用它区分
-    /// ——还有作业在跑的会话留着（作业还得用），没有的照常回收
-    /// （见 `agent::manager::finalize_task` 与 `multi_host::cleanup_task_targets_except`）。
     /// 它按 `task_id` 问，所以只回答「这一轮派的作业」；跨轮的作业属于会话
     /// （见 [`JobFilter::OwnerConversation`]）。
     pub async fn running_jobs_for_task(&self, task_id: &str) -> Vec<JobInfo> {
@@ -1720,16 +1699,24 @@ impl CommandExecutionManager {
         settled
     }
 
-    /// 接上「末条作业结算后回收任务级资源」的钩子。
+    /// 所有在用的后台会话。临时连接可能被其他任务或子 Agent 复用，不能按发起任务过滤。
+    pub(crate) fn running_job_sessions(&self) -> HashSet<String> {
+        self.inner
+            .jobs
+            .lock()
+            .values()
+            .filter_map(|job| {
+                let job = job.lock();
+                (job.info.status == JobStatus::Running).then(|| job.info.session_id.clone())
+            })
+            .collect()
+    }
+
+    /// 作业结算（含取消、异常退出）时，通知宿主检查任务级资源。
     ///
-    /// 由宿主（`lib.rs`）在构造之后调用一次，接的是多机操控的会话回收：
-    /// 任务收尾时若名下还有作业在跑，那些自动拉起的会话**不能**关（关了会
-    /// 连坐杀掉作业），留给这个钩子在末条作业结算时收尾。
-    ///
-    /// 钩子拿不到锁、也拿不到 app handle：它只收到 `task_id`，自己去
-    /// `AppState` 取需要的东西（闭包在 `lib.rs` 里捕获 state 即可）——
-    /// 这样 command_exec 不必知道多机操控、也不必知道应用状态长什么样。
-    pub fn set_task_drain_hook(&self, hook: Arc<dyn Fn(&str) + Send + Sync>) {
+    /// 同一任务可使用多台机器，同一会话也可能跨任务使用。通知只表示占用有变化，
+    /// 宿主须在回收时复核实际占用，不能用某个任务的作业数推断会话寿命。
+    pub(crate) fn set_task_drain_hook(&self, hook: TaskDrainHook) {
         *self.inner.task_drain_hook.write() = Some(hook);
     }
 
@@ -1790,11 +1777,6 @@ impl CommandExecutionManager {
         acked
     }
 
-    /// 给 ManagerInner 用：末条作业结算后跑一次任务级资源回收（无钩子/无
-    /// task_id 时是空操作）。
-    fn run_task_drain_hook(&self, task_id: &Option<String>) {
-        self.inner.run_task_drain_hook(task_id)
-    }
 }
 
 /// 溢出文件**当前**的字节数（文件不存在 / 读不到按 0）。
@@ -2031,7 +2013,7 @@ async fn run_background_worker(
         .exec_observable(&ticket, app.as_ref(), sink, Some(&cancel_rx))
         .await;
 
-    settle_job(inner, app, ticket.task_id.clone(), instance, guard, outcome).await;
+    settle_job(inner, app, instance, guard, outcome).await;
 }
 
 /// 作业的统一结算：执行结果 → 执行记录 / 作业状态 / 台账 / 界面事件 / 任务资源回收。
@@ -2042,7 +2024,6 @@ async fn run_background_worker(
 async fn settle_job(
     inner: Arc<ManagerInner>,
     app: Option<AppHandle>,
-    task_id: Option<String>,
     instance: Arc<PlMutex<JobInstance>>,
     guard: JobFinalizeGuard,
     outcome: Result<ExecOutcome<()>, AppError>,
@@ -2098,10 +2079,7 @@ async fn settle_job(
         crate::emit_event(app, "job://updated", &info);
     }
 
-    // 末条作业结算 → 回收该任务的资源（多机自动拉起的会话等；见
-    // `with_task_drain_hook`）。任务收尾时若还有作业在跑，那些会话会被
-    // 留着（它们还得给作业用），由这里收尾。
-    inner.run_task_drain_hook(&task_id);
+    inner.run_task_drain_hook();
 }
 
 /// 保证后台作业在任何退出路径（含 panic）都完成结算的守卫，
@@ -2170,13 +2148,11 @@ impl Drop for JobFinalizeGuard {
         let inner = self.inner.clone();
         let exec_id = self.exec_id;
         let task_id = self.task_id.take();
-        let task_id_for_drain = task_id.clone();
         tokio::spawn(async move {
             inner
                 .finalize_execution(exec_id, task_id, ExecutionStatus::Failed)
                 .await;
-            // panic 也是一种结算：末条作业照样要回收任务级资源。
-            inner.run_task_drain_hook(&task_id_for_drain);
+            inner.run_task_drain_hook();
         });
     }
 }

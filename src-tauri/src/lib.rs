@@ -153,21 +153,8 @@ pub struct AppState {
     pub plugin_install_cancel: crate::cancel::CancellationRegistry,
     /// GitHub 导入 skill 的下载取消信号（import_id → 取消通道）。
     pub skill_import_cancel: crate::cancel::CancellationRegistry,
-    /// **手动**上下文压缩的占位与取消信号（conversation_id → 取消通道）。
-    ///
-    /// 与上面四张表的区别：这里用 `try_register`（同一 id 只允许一个在册目标），
-    /// 所以「在册」本身就是**互斥锁**——同一会话不允许并发两次压缩（会各写一张卡、
-    /// 破坏归档边界的「恒单卡」前提）。同时它是那次摘要调用的取消通道，用户点
-    /// 「取消压缩」即在这里置位，`context/mod.rs` 的 `select!` 立刻中断摘要。
-    ///
-    /// 为什么需要这张表：压缩不是任务（不进 `agent_tasks`），此前它**完全不可见**
-    /// ——运行中发的消息会被随后落下的压缩卡盖到后面，归档边界于是把那条消息从
-    /// 后续请求里抹掉。现在 `agent_compact_conversation` 在入口占位、
-    /// `agent_start_task` 在入口查位，两侧都不再当会话空闲。
-    ///
-    /// 键是会话 id 而不是任务 id：压缩的守卫与取消都按「会话」问（一次压缩就是
-    /// 该会话的一次独占操作），与 `task_cancel` 按 task_id 键控是两回事。
-    pub compactions: crate::cancel::CancellationRegistry,
+    /// 从准备历史到回合写完，共享同一个会话占用判据（含手动压缩）。
+    pub(crate) conversation_activity: crate::agent::activity::ConversationActivity,
     /// 命令执行统一管理器：所有 SSH 命令执行（用户直发 / 系统长任务 /
     /// Agent 工具 / 插件）的唯一入口，集中管理执行记录、取消注册表
     /// （取代旧的 long_exec_cancel_senders）、断连级联取消与后台作业
@@ -201,10 +188,8 @@ pub struct AppState {
     /// Reloads on startup and whenever settings change (enable/disable plugin,
     /// authorized capabilities). Emits `plugin-registry-changed` after reload.
     pub plugin_registry: crate::plugins::registry::SharedPluginRegistry,
-    /// 多机操控记账：task_id → 该任务自动拉起的会话 id（见 `multi_host` 模块）。
-    /// 任务终态时经 `cleanup_task_targets` 关闭这些会话；**用户手动打开的会话
-    /// 不在集合内，绝不被自动关闭**。注册与终态清理的竞态由
-    /// [`crate::child_resources`] 的收尾标记关掉（不是靠"注册前查一眼"）。
+    /// 自动拉起的多机会话由发起任务和借用任务共同记账。所有任务及作业都
+    /// 结束后断开，登记时在资源锁内检查任务状态。用户手动连接不登记。
     pub multi_host_targets: crate::child_resources::ChildResources,
     /// Agent 传输互斥：**同一时刻只跑一个 Agent 传输**（多 agent 任务的
     /// 上传/下载串行）。用户 SFTP 面板传输不受此锁限制（那是前端双道
@@ -695,23 +680,13 @@ impl AppState {
 
         // 跨设备同步 manager：只构造、不起任务（`setup` 里 `start`）。
         //
-        // 「这段对话有任务在跑 / 在压缩吗」交给同步的对话流做延迟落地。两张表都可以
-        // 克隆，所以先建出来：AppState 与同步闭包各持一份、指向同一份数据。判据与
-        // `memory::reflect::conversation_has_running_task` 同口径（任务表 + 手动压缩占位），
-        // 只是这里拿不到 `AppState`（它还没构造完），所以就地写一份。
+        // 同步落地也要避开准备中、正在停止及手动压缩中的会话。
         let agent_tasks: std::sync::Arc<PlRwLock<HashMap<String, AgentTask>>> =
             std::sync::Arc::new(PlRwLock::new(HashMap::new()));
-        let compactions = crate::cancel::CancellationRegistry::new();
+        let conversation_activity = crate::agent::activity::ConversationActivity::default();
         let running_conversations: std::sync::Arc<dyn Fn(&str) -> bool + Send + Sync> = {
-            let agent_tasks = agent_tasks.clone();
-            let compactions = compactions.clone();
-            std::sync::Arc::new(move |id: &str| {
-                compactions.is_registered(id)
-                    || agent_tasks
-                        .read()
-                        .values()
-                        .any(|t| t.conversation_id == id && !t.status.is_terminal())
-            })
+            let activity = conversation_activity.clone();
+            std::sync::Arc::new(move |id| activity.is_busy(id))
         };
         let sync = crate::sync::SyncManager::new(crate::sync::SyncWiring {
             config_dir: config_dir.clone(),
@@ -805,7 +780,7 @@ impl AppState {
             download_cancel: crate::cancel::CancellationRegistry::new(),
             plugin_install_cancel: crate::cancel::CancellationRegistry::new(),
             skill_import_cancel: crate::cancel::CancellationRegistry::new(),
-            compactions,
+            conversation_activity,
             command_exec,
             local_command_exec,
             sysopen_watchers: std::sync::Arc::new(PlRwLock::new(HashMap::new())),
@@ -819,24 +794,7 @@ impl AppState {
             sync,
         };
 
-        // 「作业活得比回合久」的资源回收钩子（见
-        // `command_exec::CommandExecutionManager::set_task_drain_hook`）：
-        // 任务收尾时名下还有作业在跑的自动拉起会话会先留着（关它会连坐杀掉
-        // 作业），等末条作业结算时由这里断开。闭包自己捕获 AppState ——
-        // command_exec 因此不必知道多机操控，也不必知道应用状态长什么样。
-        {
-            let drain_state = state.clone();
-            state
-                .command_exec
-                .set_task_drain_hook(std::sync::Arc::new(move |task_id: &str| {
-                    let state = drain_state.clone();
-                    let task_id = task_id.to_string();
-                    tokio::spawn(async move {
-                        crate::multi_host::cleanup_task_targets(&state, &task_id).await;
-                    });
-                }));
-        }
-
+        crate::multi_host::install_task_drain_hook(&state);
         state
     }
 }

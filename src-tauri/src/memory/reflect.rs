@@ -342,14 +342,6 @@ enum Outcome {
     Done { applied: usize, failed: usize },
 }
 
-pub(crate) fn conversation_has_running_task(state: &AppState, conversation_id: &str) -> bool {
-    state
-        .agent_tasks
-        .read()
-        .values()
-        .any(|t| t.conversation_id == conversation_id && !t.status.is_terminal())
-}
-
 /// 从全部消息里切出「待复盘的一段」：进度锚点之后、记忆库建立之后；压缩触发时
 /// 截到最新压缩卡之前。返回 (这一段, 段尾——下次的进度锚点)。
 pub(crate) fn pending_segment<'a>(
@@ -761,7 +753,7 @@ async fn reflect_inner(
     if conversation.parent_conversation_id.is_some() {
         return Ok(Outcome::Skipped("子对话不复盘"));
     }
-    if trigger != Trigger::Compaction && conversation_has_running_task(state, conversation_id) {
+    if trigger != Trigger::Compaction && state.conversation_activity.is_busy(conversation_id) {
         return Ok(Outcome::Skipped("会话还有任务在跑，等它收尾"));
     }
 

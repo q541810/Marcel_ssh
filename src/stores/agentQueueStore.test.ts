@@ -244,6 +244,22 @@ describe('发送队列：停止 / 出错 / 断连 → 暂停而不是替用户�
     expect(useAgentQueueStore.getState().items[CONV]?.map((m) => m.draft.text)).toEqual(['乙']);
   });
 
+  it('会话被后端占用时队首原样放回，恢复后只重试第一条', async () => {
+    queue('甲');
+    queue('乙');
+    const original = useAgentQueueStore.getState().items[CONV];
+    agentStartTask.mockRejectedValueOnce({ kind: 'ConversationBusy', message: '会话忙' });
+    await drainQueue(CONV);
+    expect(useAgentQueueStore.getState().items[CONV]).toEqual(original);
+    expect(useAgentQueueStore.getState().paused[CONV]).toMatchObject({ kind: 'startFailed', detail: '会话忙' });
+    expect(useConversationStore.getState().messages[CONV].map((m) => m.content)).toEqual(['开头']);
+
+    useAgentQueueStore.getState().resume(CONV);
+    await vi.waitFor(() => expect(agentStartTask).toHaveBeenCalledTimes(2));
+    expect(agentStartTask.mock.calls.map((call) => call[1])).toEqual(['甲', '甲']);
+    expect(useAgentQueueStore.getState().items[CONV]).toEqual(original.slice(1));
+  });
+
   it('子 agent 的终态不触发队列', async () => {
     seedRunningTask();
     useTaskStore.setState((s) => ({

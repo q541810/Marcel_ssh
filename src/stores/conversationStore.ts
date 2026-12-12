@@ -15,7 +15,7 @@ import {
   storedMessageToAgentMessage,
   clearIntermediateReasoning,
 } from './messageConversion';
-import { useTaskStore } from './taskStore';
+import { isPreparingTaskImages, useTaskStore } from './taskStore';
 import { useTurnFoldStore } from './turnFoldStore';
 import { draftConversationIdFor, draftKeyFor, useAgentDraftStore } from './agentDraftStore';
 import { useSettingsStore } from './settingsStore';
@@ -113,7 +113,8 @@ export interface ConversationState {
   getCurrentMessages: () => AgentMessage[];
 
   ensureConversation: (sessionId: string, connectionId: string, fallbackTitle: string) => Promise<string>;
-  appendMessages: (conversationId: string, messages: AgentMessage[]) => void;
+  /** 返回撤销本次追加的函数。只有任务未被接受时调用，不覆盖后来的消息或修改。 */
+  appendMessages: (conversationId: string, messages: AgentMessage[]) => () => void;
   updateConversationMessages: (conversationId: string, updater: (messages: AgentMessage[]) => AgentMessage[]) => void;
   /**
    * 手动压缩上下文（命令面板「压缩上下文」）：调用后端触发一次原有压缩
@@ -260,7 +261,7 @@ export function conversationIsCompacting(conversationId: string): boolean {
 }
 
 /**
- * 该对话此刻**能不能被写入** —— 「有运行中的任务」或「正在压缩上下文」。
+ * 该对话此刻**能不能被写入** —— 发送前保存图片、运行任务、手动压缩期间均独占。
  *
  * 这是唯一入口：任何「往这个对话写消息 / 改写它的历史」的动作（发送、`/` 命令
  * 菜单、撤回回滚、后台作业自动继续、再压一次）都必须问它，而不是自己挑一个
@@ -268,11 +269,15 @@ export function conversationIsCompacting(conversationId: string): boolean {
  * 判定都看不见它，压缩期间发出去的消息会被随后落下的压缩卡盖到后面、被归档
  * 边界（最新一张卡之前的行）从后续请求里抹掉。
  *
- * 后端 `agent_start_task` 还有一道同样的兜底守卫（`AppState.compactions`），
- * 但那是防御，不是理由 —— 这里漏了，用户会看到自己的消息被静默吞掉。
+ * 后端 ConversationActivity 从读历史前到回合写完独占会话，覆盖启动与停止的过渡期。
+ * 前端还要照顾附件准备、队列和草稿，冲突时保留尚未提交的输入。
  */
 export function conversationIsBusy(conversationId: string): boolean {
-  return conversationIsCompacting(conversationId) || conversationHasRunningTask(conversationId);
+  return (
+    isPreparingTaskImages(conversationId) ||
+    conversationIsCompacting(conversationId) ||
+    conversationHasRunningTask(conversationId)
+  );
 }
 
 /**
@@ -1540,6 +1545,7 @@ export const useConversationStore = create<ConversationState>((set, get) => ({
   },
 
   appendMessages: (conversationId: string, messages: AgentMessage[]) => {
+    const previousTime = get().conversations[conversationId]?.updatedAt;
     const now = new Date().toISOString();
     set((state) => {
       const conv = state.conversations[conversationId];
@@ -1555,6 +1561,23 @@ export const useConversationStore = create<ConversationState>((set, get) => ({
           ...state.messages,
           [conversationId]: [...(state.messages[conversationId] || []), ...messages],
         },
+      };
+    });
+    return () => set((state) => {
+      const current = state.messages[conversationId];
+      if (!current) return state;
+      const ids = new Set(messages.map((message) => message.id));
+      const kept = current.filter((message) => !ids.has(message.id));
+      if (kept.length === current.length) return state;
+      const conv = state.conversations[conversationId];
+      return {
+        messages: { ...state.messages, [conversationId]: kept },
+        conversations: conv?.updatedAt === now && previousTime
+          ? reorderByUpdatedAt({
+              ...state.conversations,
+              [conversationId]: { ...conv, updatedAt: previousTime },
+            })
+          : state.conversations,
       };
     });
   },

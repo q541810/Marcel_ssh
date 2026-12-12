@@ -1,16 +1,10 @@
-//! `run_agent_loop` 的各阶段函数（纯提取，自原 `agent_loop.rs` 的回合体搬出，
-//! 除引用适配外逐字符一致）：
+//! 各阶段只决定继续或返回结局，最终事件由 manager 在写完回合后发送。
 //! - `prepare_turn`：回合准备；
 //! - `resolve_summarizer_manager`：压缩模型解析；
 //! - `request_round_reply`：单轮 LLM 请求（取消检查 → plan 注入 → 工具门控 →
 //!   压力压缩 → 流式请求 → 用量记账 → 错误/溢出处置）；
 //! - `finish_text_reply`：无工具调用回复的处置与自然结束守卫；
 //! - `persist_assistant_tool_calls`：工具轮 assistant 持久化；
-//! - `report_max_rounds_exceeded`：最大轮数收尾。
-//!
-//! `RoundOutcome` / `TextReplyOutcome` 只是原内联 `continue` / `return` 的
-//! 控制流载体，调用方（`mod.rs` 的 `run_agent_loop`）一一映射回
-//! `continue 'round` / `return`。
 
 use tauri::AppHandle;
 use tokio::sync::mpsc;
@@ -20,10 +14,11 @@ use super::{
     round_context_snapshot, PersistedAssistantToolCall, TextReply, EMPTY_REPLY_MAX_RETRIES,
     EMPTY_REPLY_NUDGE,
 };
+use crate::agent::completion::LoopOutcome;
 use crate::agent::conversation::ConversationDb;
 use crate::agent::conversation_persister::{ConversationPersister, PromptOrigin, ROLE_NOTICE};
 use crate::agent::plan_handler::{
-    build_plan_context, emit_final_plan_normalized, is_plan_context_message, plan_finish_reminder,
+    build_plan_context, is_plan_context_message, plan_finish_reminder,
 };
 use crate::agent::thinking_filter::{filter_thinking_tags, ThinkingFilterState};
 use crate::agent::tools::hand_back::HandBack;
@@ -33,7 +28,6 @@ use crate::error::AppError;
 use crate::llm::manager::LlmManager;
 use crate::llm::provider::{LlmMessage, ToolCall, ToolDefinition};
 use crate::llm::streaming::StreamEvent;
-use crate::notification::{send_notification, NotificationKind};
 use crate::AppState;
 
 // —— LLM delta 微批（`request_round_reply` 的 forwarder 用）───────────────
@@ -232,15 +226,13 @@ pub(super) async fn resolve_summarizer_manager(
     }
 }
 
-/// `request_round_reply` 的回合控制结果：原回合内 `continue` / `return None`
-/// 的控制流载体（纯提取）。
+/// 单轮请求后，处理回复、进入下一轮或结束整个任务。
 pub(super) enum RoundOutcome {
     /// 拿到本轮 assistant 回复，继续处理。
     Reply(LlmMessage),
     /// 对应原回合内的 `continue`：跳过本轮余下步骤，进入下一轮。
     Continue,
-    /// 对应原回合内的 `return None`：任务终止（取消 / 失败）。
-    Stop,
+    Stop(LoopOutcome),
 }
 
 /// 单轮 LLM 请求（原 `run_agent_loop` 回合体前半段，原样搬出）：
@@ -266,9 +258,7 @@ pub(super) async fn request_round_reply(
 ) -> RoundOutcome {
     if is_task_cancelled(state, task_id) {
         log::info!("Agent task {} cancelled, stopping loop", task_id);
-        emit_final_plan_normalized(app, state, task_id);
-        emit_event(app, event_name, StreamEvent::Cancelled);
-        return RoundOutcome::Stop;
+        return RoundOutcome::Stop(LoopOutcome::Cancelled);
     }
 
     // 0. 注入 plan 上下文：用临时 system 消息（不是 user），避免模型当成用户新发言。
@@ -388,6 +378,11 @@ pub(super) async fn request_round_reply(
                             *round_usage_fwd.lock().unwrap() = Some(usage.clone());
                             emit_event(&app_fwd, &evn, ev);
                         }
+                        // provider 的错误只代表这次请求（可能还会重试），不等于任务终态。
+                        Some(StreamEvent::Error { .. } | StreamEvent::Done | StreamEvent::Cancelled
+                            | StreamEvent::AwaitingParent { .. }) => {
+                            flush_delta_batch(&app_fwd, &evn, pending.take(), &mut batch_deadline);
+                        }
                         Some(other) => {
                             flush_delta_batch(&app_fwd, &evn, pending.take(), &mut batch_deadline);
                             // 流中途断线重试：上一次尝试已半截丢弃，其思维标签的
@@ -482,9 +477,7 @@ pub(super) async fn request_round_reply(
         Err(e) => {
             if let AppError::Cancelled(_) = e {
                 log::info!("Agent task {} cancelled during LLM call", task_id);
-                emit_final_plan_normalized(app, state, task_id);
-                emit_event(app, event_name, StreamEvent::Cancelled);
-                return RoundOutcome::Stop;
+                return RoundOutcome::Stop(LoopOutcome::Cancelled);
             }
             let err_msg = e.to_string();
             // 上下文超限恢复（对齐 DSH request-error 恢复）：压缩一次后重试该轮
@@ -543,45 +536,17 @@ pub(super) async fn request_round_reply(
                 );
                 // 压缩期间用户取消 → 走取消路径而非错误路径
                 if is_task_cancelled(state, task_id) {
-                    emit_final_plan_normalized(app, state, task_id);
-                    emit_event(app, event_name, StreamEvent::Cancelled);
-                    return RoundOutcome::Stop;
+                    return RoundOutcome::Stop(LoopOutcome::Cancelled);
                 }
             }
-            record_task_failure(state, task_id, &err_msg);
-            emit_final_plan_normalized(app, state, task_id);
-            emit_event(
-                app,
-                event_name,
-                StreamEvent::Error {
-                    message: err_msg.clone(),
-                },
-            );
-            if !is_subtask {
-                let ns = state.settings.read().await.notification_settings.flags();
-                let body = format!("错误信息: {}", err_msg.lines().next().unwrap_or(&err_msg));
-                send_notification(
-                    app,
-                    NotificationKind::AgentTaskFailed,
-                    &ns,
-                    "Agent 任务失败",
-                    &body,
-                );
-            }
-            RoundOutcome::Stop
+            RoundOutcome::Stop(LoopOutcome::model_failed(err_msg))
         }
     }
 }
 
-/// `finish_text_reply` 的回合控制结果：原回合内 `continue` / `return None` /
-/// `return Some(text)` 的控制流载体（纯提取）。
 pub(super) enum TextReplyOutcome {
-    /// 对应原回合内的 `continue 'round`：不自然结束，进入下一轮。
     Continue,
-    /// 对应原回合内的 `return None`：任务终止（取消 / 失败）。
-    Stop,
-    /// 对应原回合内的 `return Some(final_text)`：自然结束。
-    Done(String),
+    Stop(LoopOutcome),
 }
 
 /// 无工具调用的回复处置与自然结束守卫（原 `run_agent_loop` 的
@@ -599,7 +564,6 @@ pub(super) async fn finish_text_reply(
     messages: &mut Vec<LlmMessage>,
     persister: &ConversationPersister,
     empty_reply_retries: &mut usize,
-    is_subtask: bool,
     is_notice_turn: bool,
     truncated: bool,
     assistant_msg: LlmMessage,
@@ -635,26 +599,7 @@ pub(super) async fn finish_text_reply(
                 *empty_reply_retries
             );
             log::warn!("Agent {} {}", task_id, msg);
-            record_task_failure(state, task_id, &msg);
-            emit_final_plan_normalized(app, state, task_id);
-            emit_event(
-                app,
-                event_name,
-                StreamEvent::Error {
-                    message: msg.clone(),
-                },
-            );
-            if !is_subtask {
-                let ns = state.settings.read().await.notification_settings.flags();
-                send_notification(
-                    app,
-                    NotificationKind::AgentTaskFailed,
-                    &ns,
-                    "Agent 任务失败",
-                    &msg,
-                );
-            }
-            return TextReplyOutcome::Stop;
+            return TextReplyOutcome::Stop(LoopOutcome::failed(msg));
         }
         log::warn!(
             "Agent {} empty visible reply ({}/{}); asking the model for a visible answer",
@@ -725,12 +670,9 @@ pub(super) async fn finish_text_reply(
     //    就重来一遍，模型会被反复念同一句话。
     finish_turn(
         state,
-        app,
-        event_name,
         task_id,
         messages,
         persister,
-        is_subtask,
         is_notice_turn,
         cleaned_content,
         hand_back,
@@ -739,21 +681,17 @@ pub(super) async fn finish_text_reply(
 }
 
 /// 回合收尾守卫（自然结束、子 agent 交回与「只放了建议卡片」三条结束路径共用）：
-/// 作业结算告知注入 → 计划收尾提醒 → 取消兜底 → 发 Done 与完成通知。
+/// 作业结算告知注入 → 计划收尾提醒 → 取消兜底 → 返回完成或交回。
 /// 调用前这一轮的消息必须已经落库并进了消息链。
 ///
 /// `hand_back` = 这一轮是子 agent 交回：守卫全部照常，只有最后的收尾不同——
 /// 任务记下「这次是交回」，前端收到的是 `AwaitingParent` 而不是 `Done`（见
 /// `tools/hand_back.rs`）。
-#[allow(clippy::too_many_arguments)]
 pub(super) async fn finish_turn(
     state: &AppState,
-    app: &AppHandle,
-    event_name: &str,
     task_id: &str,
     messages: &mut Vec<LlmMessage>,
     persister: &ConversationPersister,
-    is_subtask: bool,
     is_notice_turn: bool,
     final_text: String,
     hand_back: Option<&HandBack>,
@@ -816,41 +754,15 @@ pub(super) async fn finish_turn(
     // (c) 收尾兜底：取消的任务不得走 Done/Completed 路径。
     if is_task_cancelled(state, task_id) {
         log::info!("Agent {} cancelled at finish guard, exiting", task_id);
-        emit_final_plan_normalized(app, state, task_id);
-        emit_event(app, event_name, StreamEvent::Cancelled);
-        return TextReplyOutcome::Stop;
+        return TextReplyOutcome::Stop(LoopOutcome::Cancelled);
     }
-    emit_final_plan_normalized(app, state, task_id);
-    match hand_back {
-        // 子 agent 交回：这一轮以交回收尾，发 `AwaitingParent` 而不是 `Done`——
-        // 前端据此把这一轮记成「已交回、等主 agent」（不折叠、不点完成绿点），
-        // 并撤掉流式阶段画出的那张 `hand_back` 调用卡。
-        Some(hand_back) => {
-            if let Some(task) = state.agent_tasks.write().get_mut(task_id) {
-                task.handed_back = true;
-            }
-            emit_event(
-                app,
-                event_name,
-                StreamEvent::AwaitingParent {
-                    tool_call_id: hand_back.tool_call_id.clone(),
-                    report: final_text.clone(),
-                },
-            );
-        }
-        None => emit_event(app, event_name, StreamEvent::Done),
-    }
-    if !is_subtask {
-        let ns = state.settings.read().await.notification_settings.flags();
-        send_notification(
-            app,
-            NotificationKind::AgentTaskDone,
-            &ns,
-            "Agent 任务完成",
-            "您的 Agent 任务已成功完成",
-        );
-    }
-    TextReplyOutcome::Done(final_text)
+    TextReplyOutcome::Stop(match hand_back {
+        Some(hand_back) => LoopOutcome::HandedBack {
+            tool_call_id: hand_back.tool_call_id.clone(),
+            report: final_text,
+        },
+        None => LoopOutcome::Completed(final_text),
+    })
 }
 
 /// 将带 tool_calls 的 assistant 消息持久化并写入 history（原 `run_agent_loop`
@@ -899,48 +811,6 @@ pub(super) fn persist_assistant_tool_calls(
     persister.attach_provider_output(&assistant_msg);
     messages.push(assistant_msg);
     db_id
-}
-
-/// 把任务的失败原因记到任务上（见 `AgentTask::failure`）：`Error` 流事件只发给前端、
-/// 不留存，而 `subagent` 工具要在子 agent 失败后把原因交回主 agent。先写再发事件，
-/// 任务一进终态读到的就是它。
-fn record_task_failure(state: &AppState, task_id: &str, message: &str) {
-    if let Some(task) = state.agent_tasks.write().get_mut(task_id) {
-        task.failure = Some(message.to_string());
-    }
-}
-
-/// 超过最大执行轮数的收尾（原 `run_agent_loop` 循环后的收尾段，原样搬出）：
-/// 归一化计划终态、发错误事件与非子任务的失败通知。
-pub(super) async fn report_max_rounds_exceeded(
-    state: &AppState,
-    app: &AppHandle,
-    event_name: &str,
-    task_id: &str,
-    is_subtask: bool,
-    max_rounds: usize,
-) {
-    // Exceeded max rounds
-    let msg = format!("Agent 达到最大执行轮数 ({max_rounds})，已停止");
-    record_task_failure(state, task_id, &msg);
-    emit_final_plan_normalized(app, state, task_id);
-    emit_event(
-        app,
-        event_name,
-        StreamEvent::Error {
-            message: msg.clone(),
-        },
-    );
-    if !is_subtask {
-        let ns = state.settings.read().await.notification_settings.flags();
-        send_notification(
-            app,
-            NotificationKind::AgentTaskFailed,
-            &ns,
-            "Agent 任务失败",
-            &msg,
-        );
-    }
 }
 
 #[cfg(test)]

@@ -23,6 +23,7 @@ use parking_lot::RwLock as PlRwLock;
 use tauri::AppHandle;
 
 use crate::agent::agent_loop::{run_agent_loop, LoopContext};
+use crate::agent::completion::LoopOutcome;
 use crate::agent::conversation_persister::{ConversationPersister, PromptOrigin};
 use crate::agent::system_prompt::build_system_prompt;
 use crate::agent::task::{AgentMode, AgentStatus, AgentTask, AgentTaskPlan, TurnState};
@@ -227,11 +228,14 @@ fn take_pending_cancel(task_id: &str) -> bool {
 /// （`parking_lot::RwLock` 不可重入，同线程再取读锁会死锁）。调用点先
 /// `drop(tasks)` 再调。
 pub(crate) fn request_cancel(state: &AppState, task_id: &str) {
-    if state.agent_tasks.read().contains_key(task_id) {
-        apply_pending_cancel(&state.agent_tasks, &state.task_cancel, task_id);
+    // 在读锁内记下请求，防止刚查到未登记，spawn 就已经完成登记和最后一次认领。
+    let tasks = state.agent_tasks.read();
+    if !tasks.contains_key(task_id) {
+        record_pending_cancel(task_id);
         return;
     }
-    record_pending_cancel(task_id);
+    drop(tasks);
+    apply_pending_cancel(&state.agent_tasks, &state.task_cancel, task_id);
 }
 
 /// 应用一次停止：任务收成 `Cancelled` 并发出取消信号。
@@ -245,8 +249,9 @@ fn apply_pending_cancel(
     task_id: &str,
 ) {
     if let Some(task) = tasks.write().get_mut(task_id) {
-        // Cancelled 是吸收态：重复置位是幂等空操作。
-        task.transition_to(AgentStatus::Cancelled);
+        if task.status.is_running() {
+            task.transition_to(AgentStatus::Cancelled);
+        }
     }
     // 必须在取消表注册**之后**调用：表里没有接收端时 send 会丢，而 agent loop
     // 只在取消信号上中断正在进行的 LLM 调用（任务状态是每轮开头才查）。
@@ -559,6 +564,23 @@ impl AgentManager {
         app: &AppHandle,
         spec: AgentSpec,
     ) -> Result<AgentTaskHandle, AppError> {
+        let permit = self
+            .state
+            .conversation_activity
+            .try_turn(&spec.conversation_id)?;
+        self.spawn_reserved(app, spec, permit).await
+    }
+
+    /// 入口在读取历史之前就取得占用，成功后随任务一起移入后台。
+    pub(crate) async fn spawn_reserved(
+        &self,
+        app: &AppHandle,
+        spec: AgentSpec,
+        permit: crate::agent::activity::TurnPermit,
+    ) -> Result<AgentTaskHandle, AppError> {
+        if !permit.covers(&self.state.conversation_activity, &spec.conversation_id) {
+            return Err(AppError::Agent("任务与占用的会话不一致".into()));
+        }
         let task_id = spec.task_id.clone();
 
         // 组装开始前就存在的停止请求：**当场消费掉**。它落在这里的两种情形都是
@@ -904,31 +926,8 @@ impl AgentManager {
             request_cancel(&self.state, &task_id);
         }
 
-        // 出生即孤儿：组装期间这个 SSH 会话已经断开了。
-        //
-        // 断连观察者按会话查 `agent_tasks`（见 `stop_tasks_for_disconnected_session`），
-        // 而任务要到最后才登记进去 —— 组装窗口里生出来的任务于是会带着一个死会话
-        // 开跑：每一轮工具都注定失败，只有 token 在烧。这里与「组装期间用户点了
-        // 停止」同样处理：收取消态 + 发信号，loop 第一轮开头就退出、收尾走
-        // `TurnState::Cancelled`。
-        //
-        // 退出条件是「会话不在册」而不是「刚断过」：会话 id 只会因真正断开而从
-        // `connections` 消失（重连复用同一 id 会重新登记），所以这里不会误伤
-        // 重连后的新任务。
-        //
-        // 本机子 agent 不适用：它的会话是哨兵 `"local"`，压根没有 SSH 会话
-        // （`is_connected` 对它恒为 false，不特判会把每个本机子 agent 当场收掉）。
-        if !spec.role.is_local_side()
-            && !self.state.ssh_manager.is_connected(&spec.session_id).await
-        {
-            log::info!(
-                "Agent task {} 的 SSH 会话 {} 已不存在（组装期间断开），开局即按停止收场",
-                task_id,
-                spec.session_id
-            );
-            request_cancel(&self.state, &task_id);
-        }
-
+        // 此处到 tokio::spawn 之间不能再 await。否则调用方退出时表里的任务无人收尾。
+        // 组装期间断开的 SSH 会话在 loop 入口补查，断开观察者也已能找到这个任务。
         let loop_ctx = LoopContext {
             ssh: self.state.ssh_manager.clone(),
             session_id: spec.session_id.clone(),
@@ -947,14 +946,13 @@ impl AgentManager {
             user_input: spec.user_input,
         };
 
+        let app = app.clone();
+        let is_subtask = loop_ctx.is_subtask;
         let state_cleanup = self.state.clone();
         let task_id_owned = task_id.clone();
         let mode_owned = spec.mode.clone();
         let approval_mode_owned = spec.approval_mode.clone();
         let join = tokio::spawn(async move {
-            // 持有注册凭据 = 任务尚未结束；Drop 即从取消表注销（原先由
-            // `finalize_task` 手写 `cancel_senders.remove`，现在由类型保证）。
-            let _cancel_registration = cancel_registration;
             // catch_unwind：无论 run_agent_loop 内部是否 panic，终态更新与
             // 取消清理都保证执行（此前主任务丢弃 JoinHandle，panic 时泄漏）。
             let result = std::panic::AssertUnwindSafe(run_agent_loop(
@@ -971,14 +969,19 @@ impl AgentManager {
             ))
             .catch_unwind()
             .await;
-            let result = match result {
-                Ok(r) => r,
+            let mut outcome = match result {
+                Ok(outcome) => outcome,
                 Err(e) => {
                     log::error!("agent task {} panicked: {:?}", task_id_owned, e);
-                    None
+                    LoopOutcome::failed("Agent 任务意外中断，请重试".into())
                 }
             };
-            if let Some(turn_state) = finalize_task(&state_cleanup, &task_id_owned, &result) {
+            crate::agent::plan_handler::emit_final_plan_normalized(
+                &app,
+                &state_cleanup,
+                &task_id_owned,
+            );
+            if let Some(turn_state) = finalize_task(&state_cleanup, &task_id_owned, &mut outcome) {
                 log::info!(
                     "Agent task {} 收尾状态: {}",
                     task_id_owned,
@@ -995,6 +998,11 @@ impl AgentManager {
                     session_id,
                 );
             }
+            drop(cancel_registration);
+            drop(permit);
+            let result = outcome
+                .publish(&app, &state_cleanup, &task_id_owned, is_subtask)
+                .await;
             prune_terminal_tasks(&state_cleanup, 200);
             result
         });
@@ -1488,7 +1496,7 @@ fn build_agent_messages(
 /// 记录点：写在回合锚点行（agent loop 开头 `begin_turn` 标成 running 的那行）
 /// 上，回合折叠据此决定要不要把过程收起来（只有 `Completed` 才收）。
 /// 任务记录已被剪掉 / 锚点缺失 / 写库失败都不影响任务终态与界面：返回 None。
-fn finalize_task(state: &AppState, task_id: &str, result: &Option<String>) -> Option<TurnState> {
+fn finalize_task(state: &AppState, task_id: &str, outcome: &mut LoopOutcome) -> Option<TurnState> {
     // 任务记录已被剪枝（只可能发生在本函数之外的清理竞态）时也要走完下面的
     // 通道清理与级联回收 —— 所以这里只把「写库要用的三样东西」取出来，
     // 不用 `?` 提前返回。
@@ -1496,19 +1504,10 @@ fn finalize_task(state: &AppState, task_id: &str, result: &Option<String>) -> Op
         let mut tasks = state.agent_tasks.write();
         match tasks.get_mut(task_id) {
             Some(task) => {
-                // 吸收规则在 `AgentTask::transition_to` 里（Cancelled 不接受后续写入）。
-                // 子 agent 交回（`hand_back`）：任务算正常终态，回合写 `awaiting_parent`。
-                // 标记在 agent loop 收尾时写到任务上（`phases.rs` 的 `finish_turn`）。
-                let handed_back = task.handed_back;
-                task.transition_to(if result.is_some() || handed_back {
-                    AgentStatus::Completed
-                } else {
-                    AgentStatus::Failed
-                });
-                // 写入之后**按真实状态**定档：停止命令先置 Cancelled，上面那次
-                // 写入可能被吸收掉，问返回值会把「用户停止」误判成完成/失败。
+                outcome.record(task);
+                // 交回完成本次任务，保留待续派的回合标记。
                 let turn = match TurnState::from_status(&task.status) {
-                    TurnState::Completed if handed_back => TurnState::AwaitingParent,
+                    TurnState::Completed if task.handed_back => TurnState::AwaitingParent,
                     other => other,
                 };
                 Some((
@@ -1537,26 +1536,11 @@ fn finalize_task(state: &AppState, task_id: &str, result: &Option<String>) -> Op
         }
         None => None,
     };
-    // 多机操控：任务终态关闭该任务自动拉起的全部目标会话（只在任务记账
-    // 集合内，用户手动打开的会话绝不受影响）。异步 fire-and-forget——
-    // 清理不阻塞任务收尾，且 spawn 里 catch_unwind 之外安全。
-    //
-    // **还有作业在跑的会话先留着**（对齐「作业活得比回合久」）：关掉它会连坐
-    // 杀掉作业（断连观察者会取消该会话上所有执行，见 command_exec 的断连
-    // 级联），而那些作业本来就该跑到结算、再由唤醒把结果交回模型。留下的
-    // 会话仍在记账表里，由末条作业结算时的回收钩子取走
-    // （`command_exec::set_task_drain_hook`，lib.rs 接线）。
+    // 只关闭已无任务或作业使用的临时连接。后台作业结束时会再检查一次。
     let mh_state = state.clone();
     let mh_task = task_id.to_string();
     tokio::spawn(async move {
-        let busy_sessions: std::collections::HashSet<String> = mh_state
-            .command_exec
-            .running_jobs_for_task(&mh_task)
-            .await
-            .into_iter()
-            .map(|job| job.session_id)
-            .collect();
-        crate::multi_host::cleanup_task_targets_except(&mh_state, &mh_task, &busy_sessions).await;
+        crate::multi_host::cleanup_task_targets(&mh_state).await;
         // Agent 传输级联取消：任务终态取消其名下仍进行的传输（只取消
         // 传输本身；进行中的传输收到 cancel 后自行清理 .part/sidecar）。
         crate::agent::transfer::cancel_task_transfers(&mh_state, &mh_task).await;
@@ -1590,33 +1574,21 @@ fn prune_terminal_tasks(state: &AppState, max_terminal: usize) {
         plans.remove(task_id);
     }
     drop(plans);
-    // 子资源记账的收尾标记与 owner 同生命周期：任务记录都剪掉了，标记留着只会
-    // 无限增长（而且 task_id 一旦被复用，旧标记会让新任务注册不上子资源）。
-    // 本函数是同步的，而记账表用的是 tokio 锁 —— 照 finalize_task 的做法
-    // fire-and-forget（剪枝不因这次清理而阻塞）。
-    //
-    // **顺序要紧：先清理、后遗忘**。`finalize_task` 的清理是另一次 fire-and-forget
-    // spawn，tokio 不保证两次 spawn 的先后；如果先遗忘，`forget_owner` 会把还没被
-    // 取走的子资源连同收尾标记一起删掉，随后晚到的 `take_all` 拿到空集 ——
-    // 自动拉起的会话再也不会被断开、在册传输再也不会被取消（实测复现率约 1/300）。
-    // 这里同一个 async 块内顺序 await 是有保证的，而对已清理过的 id 是幂等空操作。
+    // 剪枝只回收已空闲的临时会话。作业可能活得比任务记录更久，不能直接抹掉记账。
+    // 传输需先清理再遗忘：收尾与剪枝的两个异步任务先后不定，不能让晚到的清理取空。
     let prune_state = state.clone();
     tokio::spawn(async move {
+        crate::multi_host::cleanup_task_targets(&prune_state).await;
         for task_id in &remove_ids {
-            crate::multi_host::cleanup_task_targets(&prune_state, task_id).await;
             crate::agent::transfer::cancel_task_transfers(&prune_state, task_id).await;
-            // 走到这里表项应当已空；非空 = 清理没跑到（或没取到），
-            // 那些子资源此刻无人回收 —— 不许静默。
-            let leftover_targets = prune_state.multi_host_targets.forget_owner(task_id).await;
             let leftover_transfers = prune_state
                 .agent_transfer_by_task
                 .forget_owner(task_id)
                 .await;
-            if !leftover_targets.is_empty() || !leftover_transfers.is_empty() {
+            if !leftover_transfers.is_empty() {
                 log::warn!(
-                    "任务 {} 记录剪枝时仍残留子资源（多机会话 {:?}／传输 {:?}）—— 清理未完成，这些资源已无人回收",
+                    "任务 {} 记录剪枝时仍残留传输 {:?}，清理未完成",
                     task_id,
-                    leftover_targets,
                     leftover_transfers
                 );
             }
@@ -1894,6 +1866,35 @@ mod tests {
         let got = collect_descendant_tasks(&tasks, "sub");
         assert_eq!(got.len(), 1);
         assert_eq!(got[0], "sub");
+    }
+
+    #[test]
+    fn stop_wins_against_late_completion_without_changing_a_finished_handoff() {
+        let mut task = make_task("late");
+        task.transition_to(AgentStatus::Cancelled);
+        let mut late = LoopOutcome::HandedBack {
+            tool_call_id: "hb".into(),
+            report: "待主任务答复".into(),
+        };
+        late.record(&mut task);
+        assert!(matches!(late, LoopOutcome::Cancelled));
+        assert!(!task.handed_back);
+        assert!(task.failure.is_none());
+
+        let mut finished = make_task("finished");
+        LoopOutcome::HandedBack {
+            tool_call_id: "hb".into(),
+            report: "等续派".into(),
+        }
+        .record(&mut finished);
+        let tasks = std::sync::Arc::new(PlRwLock::new(HashMap::from([(
+            "finished".into(),
+            finished,
+        )])));
+        apply_pending_cancel(&tasks, &Default::default(), "finished");
+        let tasks = tasks.read();
+        assert!(tasks["finished"].handed_back);
+        assert_eq!(tasks["finished"].status, AgentStatus::Completed);
     }
 
     /// 「组装期间收到的停止」不能丢：记下之后必须能被 `spawn` 侧取走，且取走是
@@ -2393,5 +2394,98 @@ mod tests {
         let cfg = apply_reasoning_effort(c, "odd", &declared(&["low"]), "low");
         // 异常数据不注入也不破坏
         assert_eq!(cfg.extra_body, Some(serde_json::json!([1, 2, 3])));
+    }
+
+    /// 生产作业结算钩子 + 任务收尾 + 历史剪枝，只替换命令传输，不碰真实 SSH。
+    #[cfg(target_os = "windows")]
+    #[tokio::test]
+    async fn multi_host_targets_outlive_their_last_user_but_not_their_last_job() {
+        use crate::command_exec::executor::{ExecOutcome, ExecTransport};
+        use crate::command_exec::{
+            CancelReason, CommandExecutionManager, CommandSource, CommandTicket,
+        };
+        use std::sync::Arc;
+        use tokio::sync::{watch, Notify};
+
+        struct Jobs(Notify);
+        #[async_trait::async_trait]
+        impl ExecTransport for Jobs {
+            async fn exec(
+                &self,
+                ticket: &CommandTicket,
+                _app: Option<&tauri::AppHandle>,
+                _cancel: Option<&watch::Receiver<CancelReason>>,
+            ) -> Result<ExecOutcome, AppError> {
+                if ticket.session_id == "busy" {
+                    self.0.notified().await;
+                }
+                Ok(ExecOutcome::Completed {
+                    output: String::new(),
+                    exit: Default::default(),
+                })
+            }
+        }
+
+        async fn wait_count(state: &AppState, task: &str, count: usize) {
+            tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                while state.multi_host_targets.registered_count(task).await != count {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("应由生产回收钩子推进，不依赖定时重扫");
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut state = crate::agent::agent_loop::isolated_test_state(dir.path());
+        let jobs = Arc::new(Jobs(Notify::new()));
+        state.command_exec =
+            CommandExecutionManager::with_transport_at(jobs.clone(), dir.path().join("held-jobs"));
+        crate::multi_host::install_task_drain_hook(&state);
+        let targets = &state.multi_host_targets;
+        state
+            .agent_tasks
+            .write()
+            .insert("main".into(), make_task("main"));
+        assert!(targets.register("main", "idle").await);
+        // 已剪枝的另一条记录作为探针，等它被回收即可确定钩子已经跑过。
+        assert!(targets.register("old", "orphan").await);
+        let ticket = |session: &str, task: &str| {
+            CommandTicket::new(session, "test", CommandSource::Agent).cancellable(task, "取消")
+        };
+        state
+            .command_exec
+            .submit_background(None, ticket("idle", "main"), None)
+            .await
+            .unwrap();
+        wait_count(&state, "old", 0).await;
+        assert_eq!(
+            targets.registered_count("main").await,
+            1,
+            "作业先完，任务仍能用原会话"
+        );
+        assert!(
+            targets.register("main", "busy").await,
+            "任务还能继续拉起新会话"
+        );
+
+        // 父任务拉起的会话上有子任务留下的后台作业。即使历史被立即剪掉也必须保留。
+        state
+            .command_exec
+            .submit_background(None, ticket("busy", "sub"), None)
+            .await
+            .unwrap();
+        finalize_task(&state, "main", &mut LoopOutcome::Completed("done".into()));
+        prune_terminal_tasks(&state, 0);
+        assert!(!state.agent_tasks.read().contains_key("main"));
+        wait_count(&state, "main", 1).await;
+        crate::multi_host::cleanup_task_targets(&state).await;
+        assert_eq!(
+            targets.registered_count("main").await,
+            1,
+            "重复回收不能断开在用会话"
+        );
+        jobs.0.notify_one();
+        wait_count(&state, "main", 0).await;
     }
 }

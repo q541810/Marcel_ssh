@@ -1,11 +1,13 @@
-import { describe, it, expect, beforeEach, vi } from 'vitest';
+import { describe, it, expect, afterEach, beforeEach, vi } from 'vitest';
 import { useTaskStore } from '@/stores/taskStore';
 import { useConversationStore } from '@/stores/conversationStore';
 import {
   handleSubTaskStart,
   handleSubTaskFallback,
   extractSubTaskMeta,
+  cleanupTaskListeners,
 } from '@/stores/agentStreamManager';
+import { handleAwaitingParent, handleToolResult } from '@/stores/agentStreamHandlers';
 import { createDefaultStreamHandler } from '@/stores/storeStreamAdapter';
 import type { ToolResultPayload } from '@/lib/types';
 
@@ -21,33 +23,6 @@ vi.mock('@/lib/tauri', () => ({
 vi.mock('@tauri-apps/api/event', () => ({
   listen: vi.fn(async () => vi.fn()),
 }));
-vi.mock('@/stores/agentStreamHandlers', () => ({
-  handleToolResult: vi.fn(),
-  handleToolCallStart: vi.fn(),
-  handleTextDelta: vi.fn(),
-  handleThinkingDelta: vi.fn(),
-  handleDone: vi.fn(),
-  handleCancelled: vi.fn(),
-  handleError: vi.fn(),
-  handleRetrying: vi.fn(),
-  handleToolOutput: vi.fn(),
-  handleToolCallDelta: vi.fn(),
-  handleModelApprovalStart: vi.fn(),
-  handleModelApprovalDone: vi.fn(),
-  cleanupStreamState: vi.fn(),
-}));
-// 这里**不再 mock `storeStreamAdapter`**：handler 现在是一等依赖（`getTask` /
-// `getConversation` / `registerSubConversation` / `accumulateTokenUsage` 都由它
-// 提供），用假 handler 会让这些测试测不到真实装配。改成走生产 adapter、断言真实
-// store 状态 —— 与 `seedParentTask()` 播种真实 store 的前提也一致。
-// attachStreamListener 在 handleSubTaskStart 里被调用：mock 掉避免真的 listen
-vi.mock('@/stores/agentStreamManager', async (importOriginal) => {
-  const mod = await importOriginal<typeof import('@/stores/agentStreamManager')>();
-  return {
-    ...mod,
-    attachStreamListener: vi.fn(),
-  };
-});
 
 function makeToolResult(overrides: Partial<ToolResultPayload> = {}): ToolResultPayload {
   return {
@@ -98,6 +73,9 @@ describe('subagent wiring', () => {
     useTaskStore.setState({ tasks: {}, activeTaskId: null });
     useConversationStore.setState({ conversations: {}, messages: {}, activeConversationId: null });
     vi.clearAllMocks();
+  });
+  afterEach(() => {
+    for (const id of Object.keys(useTaskStore.getState().tasks)) cleanupTaskListeners(id);
   });
 
   it('extractSubTaskMeta returns null for non-subtask results', () => {
@@ -349,6 +327,57 @@ describe('subagent wiring', () => {
     expect(tasks['sub-2']).toMatchObject({ conversationId: 'sub-conv-1', status: 'planning' });
   });
 
+  it.each(['收到结果后续派', '旧历史返回前续派'])('子 agent 交回后本轮已完成，%s也保留交回内容和新骨架', async (timing) => {
+    seedParentTask();
+    const handler = createDefaultStreamHandler();
+    const first = {
+      type: 'subTaskStart' as const, toolCallId: 'call-1', subTaskId: 'sub-1',
+      subConversationId: 'sub-conv-1', parentConversationId: 'main-conv',
+      description: '调查', prompt: '查一下依赖',
+    };
+    const report = '缺依赖，请决定用哪个源。';
+    handleSubTaskStart(handler, 'parent-1', first);
+    handleAwaitingParent(handler, first.subTaskId, first.subConversationId, 'sub-loading-sub-1', {
+      toolCallId: 'hand-back', report,
+    });
+    expect(handler.getTask(first.subTaskId)?.status).toBe('awaiting_parent');
+    const result = makeToolResult({
+      result: report,
+      metadata: {
+        subConversationId: first.subConversationId, subTaskId: first.subTaskId,
+        status: 'completed', kind: 'subagentHandBack',
+      },
+    });
+    const meta = extractSubTaskMeta(result)!;
+    agentGetConversation.mockResolvedValue(null);
+    let release!: () => void;
+    agentLoadConversation.mockReturnValue(new Promise((resolve) => {
+      release = () => resolve([
+        { id: 'db-user', role: 'user', content: first.prompt, timestamp: '' },
+        { id: 'db-answer', role: 'assistant', content: report, timestamp: '' },
+      ]);
+    }));
+    const fallback = handleSubTaskFallback(handler, 'parent-1', meta, first.description, first.prompt);
+    handleToolResult(handler, 'parent-1', 'main-conv', '', result);
+    await vi.waitFor(() => expect(handler.getTask(first.subTaskId)?.status).toBe('completed'));
+    if (timing === '收到结果后续派') {
+      release();
+      await fallback;
+    }
+    expect(handler.getMessages('main-conv')[0].toolResult?.metadata).toEqual(result.metadata);
+    expect(handler.getMessages(first.subConversationId)[0].turnState).toBe('awaiting_parent');
+    handleSubTaskStart(handler, 'parent-1', {
+      ...first, toolCallId: 'call-2', subTaskId: 'sub-2', prompt: '用默认源，继续', resumed: true,
+    });
+    release();
+    await fallback;
+    expect(handler.getMessages(first.subConversationId).map((m) => m.content)).toEqual([
+      first.prompt, report, '用默认源，继续', '',
+    ]);
+    expect(handler.getMessages(first.subConversationId)[3]).toMatchObject({ id: 'sub-loading-sub-2', isLoading: true });
+    expect(handler.getTask('sub-2')?.status).toBe('planning');
+  });
+
   it('subTaskStart attaches sub-conversation link to the running task tool card', () => {
     const handler = createDefaultStreamHandler();
     seedParentTask();
@@ -584,6 +613,45 @@ describe('subagent wiring', () => {
     expect(msgs.some((m) => m.isLoading)).toBe(false);
     expect(msgs).toHaveLength(2);
     expect(msgs[1].content).toBe('nginx listens on 80');
+  });
+
+  it.each(['补注册元数据', '补终态消息', '补终态时续派已落库'])('旧轮%s晚到，不抹掉续派指令，不接管新轮骨架', async (stage) => {
+    seedParentTask();
+    const handler = createDefaultStreamHandler();
+    const old = {
+      type: 'subTaskStart' as const, toolCallId: 'call-old', subTaskId: 'old',
+      subConversationId: 'sub-conv', parentConversationId: 'main-conv',
+      description: '调查', prompt: '查依赖',
+    };
+    const history = [
+      { id: 'db-user', role: 'user', content: old.prompt, timestamp: '' },
+      { id: 'db-answer', role: 'assistant', content: '查完了', timestamp: '' },
+    ];
+    let release!: () => void;
+    const delay = new Promise<void>((resolve) => { release = resolve; });
+    agentLoadConversation.mockResolvedValue(history);
+    if (stage === '补注册元数据') {
+      agentGetConversation.mockReturnValueOnce(delay.then(() => ({ connectionId: 'conn-1' })));
+    } else {
+      handleSubTaskStart(handler, 'parent-1', old);
+      agentGetConversation.mockResolvedValue(null);
+      agentLoadConversation.mockReturnValueOnce(delay.then(() => stage === '补终态时续派已落库'
+        ? [...history, { id: 'db-new', role: 'user', content: '继续查版本', timestamp: '' }]
+        : history));
+    }
+    const fallback = handleSubTaskFallback(handler, 'parent-1', {
+      subTaskId: old.subTaskId, subConversationId: old.subConversationId, status: 'completed',
+    }, old.description, old.prompt);
+    if (stage !== '补注册元数据') await vi.waitFor(() => expect(agentLoadConversation).toHaveBeenCalled());
+    handleSubTaskStart(handler, 'parent-1', {
+      ...old, toolCallId: 'call-new', subTaskId: 'new', prompt: '继续查版本', resumed: true,
+    });
+    release();
+    await fallback;
+    const msgs = handler.getMessages(old.subConversationId);
+    expect(msgs.map((m) => m.content)).toEqual([old.prompt, '查完了', '继续查版本', '']);
+    expect(msgs.filter((m) => m.isLoading).map((m) => m.id)).toEqual(['sub-loading-new']);
+    expect(handler.getTask('new')?.status).toBe('planning');
   });
 
   it('toolResult fallback does not overwrite live-streamed messages when skeleton is gone', async () => {

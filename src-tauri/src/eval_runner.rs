@@ -379,7 +379,7 @@ async fn eval_state(
         memory_store: Arc::new(crate::memory::MemoryStore::in_memory()),
         running_conversations: Arc::new(|_| false),
     });
-    AppState {
+    let state = AppState {
         ssh_manager,
         agent_tasks: Default::default(),
         plans: Default::default(),
@@ -400,7 +400,7 @@ async fn eval_state(
         download_cancel: Default::default(),
         plugin_install_cancel: Default::default(),
         skill_import_cancel: Default::default(),
-        compactions: Default::default(),
+        conversation_activity: Default::default(),
         command_exec,
         local_command_exec,
         sysopen_watchers: Default::default(),
@@ -414,7 +414,9 @@ async fn eval_state(
             crate::memory::MemoryStore::in_memory(),
         )),
         sync,
-    }
+    };
+    crate::multi_host::install_task_drain_hook(&state);
+    state
 }
 
 // ═══════════════════════ 自动应答 ═══════════════════════

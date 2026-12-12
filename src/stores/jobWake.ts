@@ -21,7 +21,7 @@
  *
  * 触发时机（三个都要，缺一就有窗口）：
  * - `job://updated` 且作业终态 —— 常规路径；
- * - 某轮结束（Done / Cancelled / Failed）后 —— 关掉「作业恰好在回合收尾那一刻
+ * - 某轮结束（用户停止、取消除外）后 —— 关掉「作业恰好在回合收尾那一刻
  *   结算、两边都没接住」的竞态窗口；
  * - 移动端切回前台 —— 后台时 WebView 的 JS 会被冻结，事件在恢复后才补上。
  *
@@ -51,19 +51,17 @@ function isSettled(job: JobInfo): boolean {
   return job.status !== 'running';
 }
 
-/**
- * 取某条会话的 SSH 会话状态（是否需要给它开轮）。
- *
- * 只在处理作业唤醒时加载会话仓。
- */
-async function sessionIsConnected(sessionId: string): Promise<{
-  connected: boolean;
-  connectionId?: string;
-}> {
-  const { useSessionStore } = await import('./sessionStore');
-  const session = useSessionStore.getState().sessions[sessionId];
-  if (!session || session.status !== 'connected') return { connected: false };
-  return { connected: true, connectionId: session.connectionId };
+/** 不只在收到终态时看停止意图，稍后的作业事件和回前台补扫也得遵守。 */
+function canWake(conversationId: string): boolean {
+  if (conversationIsBusy(conversationId) || !canAutoContinue(conversationId)) return false;
+  const { conversations, messages } = useConversationStore.getState();
+  if (!conversations[conversationId] || !messages[conversationId]?.length) return false;
+  // task 按开轮顺序登记，更新状态不改变顺序。只看最近一次真实任务，不让老的
+  // 停止记录永久封住用户后来主动开始的新一轮，重启恢复的占位计划不算。
+  const last = Object.values(useTaskStore.getState().tasks).reverse().find(
+    (task) => task.conversationId === conversationId && !!task.sessionId,
+  );
+  return !last?.stopRequested && last?.status !== 'cancelled';
 }
 
 /**
@@ -82,7 +80,7 @@ async function sessionIsConnected(sessionId: string): Promise<{
  * 绝不伪造一条会话，那只会让这一轮挂在一个不存在的 sessionId 上。
  *
  * `findOccupyingSession` 的会话要求 `connected` / `connecting`，而下面
- * `sessionIsConnected` 只认 `connected` —— 两道闸门是递进的（前者回答「哪条
+ * 开轮前只认 `connected` —— 两道闸门是递进的（前者回答「哪条
  * 会话属于这条对话」，后者回答「这条会话此刻能不能开轮」），不重复。
  */
 async function resolveWakeSessionId(
@@ -90,7 +88,7 @@ async function resolveWakeSessionId(
   sessionId: string,
 ): Promise<string | null> {
   if (!isLocalSessionId(sessionId)) return sessionId;
-  // 惰性 import 的理由同 `sessionIsConnected`（绑定管理器静态引 sessionStore）。
+  // 绑定管理器静态引 sessionStore，避免在未唤醒时载入它。
   const { sessionConversationBindingManager } = await import(
     './sessionConversationBindingManager'
   );
@@ -108,45 +106,47 @@ export async function maybeContinueForConversation(
   conversationId: string,
   sessionId: string,
 ): Promise<void> {
-  if (!conversationId || !sessionId || waking.has(conversationId)) return;
-  // 会话里已经有任务在跑（用户刚发过消息、或上一轮还没收尾）→ 那一边会把
-  // 结局注入进去，这里不抢。**正在压缩上下文时同样不抢**：压缩卡按「提交那一刻
-  // 的队尾」落位，这一轮写进去的消息会被卡片盖到后面、被归档边界从后续请求里
-  // 抹掉 —— 而且这条路径不需要用户做任何操作，一旦漏掉就是静默丢上下文。
-  if (conversationIsBusy(conversationId)) return;
-  // 额度用尽 → 不再自动开轮（结局仍待播报）。
-  if (!canAutoContinue(conversationId)) return;
-
-  const conversationStore = useConversationStore.getState();
-  const messages = conversationStore.messages[conversationId] ?? [];
-  // 会话没在 store 里加载过 → 开了轮也没有历史（后端拿到的 history 是空
-  // 的），模型会在没有上下文的情况下读一条作业告知。宁可不开：结局留着，
-  // 用户下次进这条会话时再交给它。
-  if (!conversationStore.conversations[conversationId] || messages.length === 0) return;
+  if (!conversationId || !sessionId || waking.has(conversationId) || !canWake(conversationId)) return;
 
   // 本机作业 / 本机子任务在这里落回「它归属的那条对话绑定的真会话」；解析不出
   // 来就直接不唤醒（不伪造会话）。
   const wakeSessionId = await resolveWakeSessionId(conversationId, sessionId);
   if (!wakeSessionId) return;
 
-  const session = await sessionIsConnected(wakeSessionId);
-  if (!session.connected) return;
+  const [{ useSessionStore }, { useAgentQueueStore }] = await Promise.all([
+    import('./sessionStore'),
+    import('./agentQueueStore'),
+  ]);
+  const readySession = () => {
+    const session = useSessionStore.getState().sessions[wakeSessionId];
+    if (session?.status !== 'connected' || !canWake(conversationId)) return null;
+    // 上一轮自然结束时，用户已经排好的消息优先；它收尾时会再检查待交付通知。
+    const queue = useAgentQueueStore.getState();
+    if (queue.items[conversationId]?.length && !queue.paused[conversationId]) return null;
+    return session;
+  };
 
-  let notice: tauri.JobNotice | null = null;
-  try {
-    notice = await tauri.jobPendingNotice(conversationId);
-  } catch (err) {
-    console.warn('[jobWake] 读取待播报作业结局失败', err);
-    return;
-  }
-  if (!notice || !notice.text.trim()) return;
-
+  // 同一对话的本机、远端作业共用一份通知。先确定能用的会话，避免已断开的旧
+  // 作业挡住有效作业；随后同步查重、占位，再读通知，直到确认完毕才释放。
+  if (waking.has(conversationId) || !readySession()) return;
   waking.add(conversationId);
   try {
+    let notice: tauri.JobNotice | null;
+    try {
+      notice = await tauri.jobPendingNotice(conversationId);
+    } catch (err) {
+      console.warn('[jobWake] 读取待播报作业结局失败', err);
+      return;
+    }
+    if (!notice?.text.trim()) return;
+    if (isLocalSessionId(sessionId) && await resolveWakeSessionId(conversationId, sessionId) !== wakeSessionId) return;
+    // 等通知期间可能已经发送、压缩、停止或断线。复查到 startTask 登记不能再有 await。
+    const session = readySession();
+    if (!session) return;
     await useTaskStore.getState().startTask(
       wakeSessionId,
       notice.text,
-      session.connectionId ?? '', 
+      session.connectionId ?? '',
       undefined,
       undefined,
       { conversationId, jobNotice: true },
@@ -186,7 +186,7 @@ function handleJobEvent(job: JobInfo): void {
 }
 
 /**
- * 某会话的一轮刚结束（Done / Cancelled / Failed）时调一次。
+ * 某会话的一轮刚结束时调一次。取消和停止不唤醒。
  *
  * 「作业恰好在回合收尾那一刻结算、结算通知与 Done 各自错过」的窗口就是靠它
  * 关掉的：这里再看一眼有没有待播报的结局，有就开一轮。
@@ -200,7 +200,7 @@ function handleJobEvent(job: JobInfo): void {
 export function onTurnFinished(conversationId: string, taskId: string): void {
   const task = useTaskStore.getState().tasks[taskId];
   // 停止请求的确认可能晚于终态事件：用户已要求停下时，不借收尾再自动开一轮。
-  if (!conversationId || !task?.sessionId || task.stopRequested) return;
+  if (!conversationId || !task?.sessionId || task.stopRequested || task.status === 'cancelled') return;
   void maybeContinueForConversation(conversationId, task.sessionId);
 }
 

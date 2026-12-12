@@ -9,14 +9,14 @@ import type {
   UserInputMetadata,
 } from "@/lib/types";
 import * as tauri from "@/lib/tauri";
-import { getErrorMessage } from "@/lib/errors";
+import { getErrorMessage, parseAppError } from "@/lib/errors";
 import { currentVision } from "@/lib/llmRegistry";
 import {
   attachStreamListener,
   attachPlanListener,
   cleanupTaskListeners,
 } from "./agentStreamManager";
-import { useConversationStore } from "./conversationStore";
+import { conversationIsBusy, useConversationStore } from "./conversationStore";
 import { resetAutoContinues } from "./wakeBudget";
 import { isTaskBusy } from "@/lib/agentStatus";
 import { useSettingsStore } from "./settingsStore";
@@ -27,7 +27,7 @@ import {
 } from "./debugStore";
 import { estimateTextTokens, usageFromContextEvent } from "@/lib/tokenUsage";
 import { composeUserInput, validateUserInput } from "@/lib/userInput";
-import { MAX_ATTACH_IMAGES } from "@/lib/imageAttach";
+import { deletePersistedImagePaths, MAX_ATTACH_IMAGES } from "@/lib/imageAttach";
 
 export interface StartTaskOptions {
   conversationId?: string;
@@ -182,6 +182,13 @@ export interface TaskState {
 
 const currentAssistantMessageId: Map<string, string> = new Map();
 const stopRequests = new Map<string, symbol>();
+
+// 保存图片是确定会话后、登记真实任务前唯一的异步步骤。这里不能提前创建可停止的
+// 任务（写图可能失败，后端还没有任务），但会话已经由这次发送占用。
+const preparingTaskImages = new Set<string>();
+export function isPreparingTaskImages(conversationId: string): boolean {
+  return preparingTaskImages.has(conversationId);
+}
 
 const DEBUG_67_CHUNK_SIZE = 10;
 
@@ -373,10 +380,12 @@ export const useTaskStore = create<TaskState>((set, get) => ({
         connectionId ?? "",
         titleSeed || "新会话",
       ));
-    // 用户真的说了一句话 → 自动继续的额度回满（对齐 DSH：只有人的输入回填
-    // 额度，系统自己写的结算告知不算，否则上限会被自己的通知一次次解封）。
-    if (!isJobNotice) {
-      resetAutoContinues(conversationId);
+    // 所有入口最终都经过这里，包括手动发送、排队、建议卡和后台作业唤醒。
+    // ensureConversation 可能等过 IO，必须按最终会话再查一次，且在写图、追加消息之前。
+    if (conversationIsBusy(conversationId)) {
+      throw Object.assign(new Error("该会话正在运行任务或压缩上下文，请稍后重试"), {
+        kind: "ConversationBusy", conversationId,
+      });
     }
 
     // 精算：当前会话实际生效模型的视觉能力（会话记忆 → 全局最近使用）
@@ -395,24 +404,13 @@ export const useTaskStore = create<TaskState>((set, get) => ({
     const userMessageId = crypto.randomUUID();
     let imagePaths: string[] | undefined;
     if (allowedImages.length > 0) {
+      preparingTaskImages.add(conversationId);
       try {
         imagePaths = await tauri.agentSaveMessageImages(
           conversationId,
           userMessageId,
           allowedImages,
         );
-        // 新图已落盘：旧撤回路径可删（start 失败也不回滚新图）
-        if (replaceImagePaths?.length) {
-          await Promise.all(
-            [...new Set(replaceImagePaths)].map(async (p) => {
-              try {
-                await tauri.agentDeleteMessageImage(p);
-              } catch {
-                // best-effort
-              }
-            }),
-          );
-        }
       } catch (err) {
         conversationStore.updateConversationMessages(conversationId, (msgs) => [
           ...msgs,
@@ -427,8 +425,18 @@ export const useTaskStore = create<TaskState>((set, get) => ({
         (e as Error & { stage?: string }).stage = "save_images";
         Object.assign(e, { conversationId });
         throw e;
+      } finally {
+        preparingTaskImages.delete(conversationId);
       }
     }
+
+    // 后端拒绝并发开轮时草稿仍要复用原图。只有消息真正进入对话后才能回收。
+    const commitInput = () => {
+      if (!isJobNotice) resetAutoContinues(conversationId);
+      if (imagePaths?.length && replaceImagePaths?.length) {
+        void deletePersistedImagePaths(replaceImagePaths, tauri.agentDeleteMessageImage);
+      }
+    };
 
     const userMessage: AgentMessage = {
       id: userMessageId,
@@ -449,7 +457,7 @@ export const useTaskStore = create<TaskState>((set, get) => ({
       isLoading: true,
     };
 
-    conversationStore.appendMessages(conversationId, [
+    const undoMessages = conversationStore.appendMessages(conversationId, [
       userMessage,
       loadingAssistantMessage,
     ]);
@@ -475,6 +483,8 @@ export const useTaskStore = create<TaskState>((set, get) => ({
     // 困惑）。给当前会话开轮（用户自己发消息）照旧占槽。
     const conversationIsActive =
       useConversationStore.getState().activeConversationId === conversationId;
+    const previousActive = get().activeTaskId;
+    const previousOutput = get().taskOutputByConversation[conversationId];
     set((state) => ({
       tasks: { ...state.tasks, [taskId]: task },
       taskOutputByConversation: {
@@ -487,6 +497,7 @@ export const useTaskStore = create<TaskState>((set, get) => ({
     }));
 
     if (task.localOnly) {
+      commitInput();
       // Keep the task visible as running while the local simulator streams.
       // No listeners or backend command are created in this branch.
       set((state) => ({
@@ -528,30 +539,47 @@ export const useTaskStore = create<TaskState>((set, get) => ({
       );
     } catch (err) {
       cleanupTaskListeners(taskId);
+      let failure = parseAppError(err);
+      // 保留原有兜底：普通启动失败仍补存用户输入。通知不是用户发言；占用冲突
+      // 也不能补写，否则会把未被接受的消息插进另一轮（或压缩卡）里面。
+      if (!isJobNotice && failure.kind !== "ConversationBusy") {
+        try {
+          await tauri.agentSaveUserMessage(
+            conversationId,
+            requestPrompt,
+            userMessage.timestamp,
+            imagePaths,
+            userInput,
+          );
+        } catch (persistErr) {
+          const persistence = parseAppError(persistErr);
+          if (persistence.kind === "ConversationBusy") failure = persistence;
+          else console.warn("Failed to persist user message after start_task error:", persistErr);
+        }
+      }
+      const rollback = isJobNotice || failure.kind === "ConversationBusy";
       set((state) => {
         const tasks = { ...state.tasks };
         delete tasks[taskId];
+        const output = { ...state.taskOutputByConversation };
+        if (previousOutput) output[conversationId] = previousOutput;
+        else delete output[conversationId];
+        const restore = rollback && previousActive && tasks[previousActive]?.conversationId === conversationId
+          ? previousActive : null;
         return {
           tasks,
+          taskOutputByConversation: output,
           activeTaskId:
-            state.activeTaskId === taskId ? null : state.activeTaskId,
+            state.activeTaskId === taskId ? restore : state.activeTaskId,
         };
       });
-      // start 失败时 agent_loop 不会落库 user 消息；补写 DB，避免重载丢消息/孤儿图
-      try {
-        await tauri.agentSaveUserMessage(
-          conversationId,
-          requestPrompt,
-          userMessage.timestamp,
-          imagePaths,
-          userInput,
-        );
-      } catch (persistErr) {
-        console.warn(
-          "Failed to persist user message after start_task error:",
-          persistErr,
-        );
+      if (rollback) {
+        undoMessages();
+        if (imagePaths?.length) void deletePersistedImagePaths(imagePaths, tauri.agentDeleteMessageImage);
+        // 不带 start_task 阶段，草稿与发送队列才会把未提交的输入放回原处。
+        throw Object.assign(new Error(failure.message), { kind: failure.kind, conversationId });
       }
+      commitInput();
       conversationStore.updateConversationMessages(conversationId, (msgs) => [
         ...msgs.filter((m) => m.id !== loadingAssistantId),
         {
@@ -567,6 +595,7 @@ export const useTaskStore = create<TaskState>((set, get) => ({
       throw e;
     }
 
+    commitInput();
     return taskId;
   },
 

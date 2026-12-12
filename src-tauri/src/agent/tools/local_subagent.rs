@@ -48,13 +48,12 @@ use crate::agent::risk::Disposition;
 use crate::agent::task::{AgentMode, AgentStatus};
 use crate::agent::templates::TemplateManager;
 use crate::agent::tools::subagent::{
-    classify_subagent_result, continue_hint, continue_id_schema, conversation_has_running_task,
-    failure_detail, lookup_model_choice, lookup_reasoning_effort, mark_handed_back,
-    model_param_schema, optional_continue_id, reasoning_effort_param_schema,
-    render_model_selection_section, render_reasoning_effort_section, resolve_effort_outcome,
-    resolved_sub_model_label, truncate_chars, unknown_model_note, validate_continue_target,
-    was_handed_back, ContinueClaim, ContinueTarget, ModelChoiceLookup, SubTaskStartEvent,
-    SubagentModelCandidate, SubagentOutcome,
+    classify_subagent_result, continue_hint, continue_id_schema, failure_detail,
+    lookup_model_choice, lookup_reasoning_effort, mark_handed_back, model_param_schema,
+    optional_continue_id, reasoning_effort_param_schema, render_model_selection_section,
+    render_reasoning_effort_section, resolve_effort_outcome, resolved_sub_model_label,
+    truncate_chars, unknown_model_note, validate_continue_target, was_handed_back, ContinueTarget,
+    ModelChoiceLookup, SubTaskStartEvent, SubagentModelCandidate, SubagentOutcome,
 };
 use crate::agent::tools::{AgentTool, ToolContext, ToolOutput};
 use crate::config::settings::AgentModeSettings;
@@ -395,15 +394,9 @@ impl AgentTool for LocalSubagentTool {
         // ── 续派（continue_id）：校验目标子对话，还原首次派发的模式 ──
         // 校验放在审批之前：注定失败的续派不该先让用户点一次批准。
         let mut cont: Option<ContinueTarget> = None;
-        let mut _continue_claim: Option<ContinueClaim> = None;
+        let mut continue_permit = None;
         if let Some(continue_id) = optional_continue_id(&params) {
-            let Some(claim) = ContinueClaim::try_claim(&continue_id) else {
-                return Ok(ToolOutput::fail(
-                    "local_subagent: 无法续派",
-                    "这个子agent正在被另一个调用续派，同一个子agent同一时刻只能跑一轮。",
-                ));
-            };
-            _continue_claim = Some(claim);
+            let permit = state.conversation_activity.try_turn(&continue_id);
             let conv = state
                 .conversation_db
                 .get_conversation(&continue_id)
@@ -414,16 +407,18 @@ impl AgentTool for LocalSubagentTool {
                 .get_sub_dispatch(&continue_id)
                 .ok()
                 .flatten();
-            let running = conversation_has_running_task(&state, &continue_id);
             match validate_continue_target(
                 &continue_id,
                 conv.as_ref(),
                 dispatch,
                 &parent_conversation_id,
                 "local",
-                running,
+                permit.is_err(),
             ) {
-                Ok(target) => cont = Some(target),
+                Ok(target) => {
+                    continue_permit = Some(permit?);
+                    cont = Some(target);
+                }
                 Err(message) => return Ok(ToolOutput::fail("local_subagent: 无法续派", message)),
             }
         }
@@ -605,6 +600,10 @@ impl AgentTool for LocalSubagentTool {
             }
         };
 
+        let permit = match continue_permit {
+            Some(permit) => permit,
+            None => state.conversation_activity.try_turn(&sub_conversation_id)?,
+        };
         // ── 告知前端：先注册子对话 + 挂载子流 listener ──
         // 前端契约（`SubTaskStartPayload`）：`sessionId` = 哨兵 "local"、
         // `side` = "local"、`connectionId` 沿用父任务的。
@@ -707,7 +706,7 @@ impl AgentTool for LocalSubagentTool {
             user_input: None,
         };
         let manager = AgentManager::new(state.clone());
-        let handle = match manager.spawn(&ctx.app_handle, spec).await {
+        let handle = match manager.spawn_reserved(&ctx.app_handle, spec, permit).await {
             Ok(h) => h,
             Err(e) => {
                 return Ok(ToolOutput::fail(

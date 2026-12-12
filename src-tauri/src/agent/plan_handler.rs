@@ -208,7 +208,7 @@ pub(crate) fn normalize_plan_for_frontend(plan: &AgentTaskPlan, is_running: bool
 }
 
 /// task 终止时调用：如果 plan 有非终态 item，emit 一次降级后的 plan 给前端。
-/// agent_loop 在 emit Done/Error 之前调用，确保前端收到的最终 plan 状态
+/// manager 在 emit Done/Error 之前调用，确保前端收到的最终 plan 状态
 /// 是降级后的（in_progress → pending），避免 spinning 图标永久转下去。
 pub(crate) fn emit_final_plan_normalized(app: &AppHandle, state: &AppState, task_id: &str) {
     let plan = match state.plans.read().get(task_id).cloned() {

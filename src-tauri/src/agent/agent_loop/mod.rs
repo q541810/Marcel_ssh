@@ -1,16 +1,16 @@
 //! Agent 回合主循环（`run_agent_loop`）。
 //!
-//! 本目录由原单文件 `agent_loop.rs` 拆出（纯提取、零行为变化）：
+//! 任务的最终写入与通知由 manager 统一协调。
 //! - `mod.rs`：回合主干与共享的常量 / 类型 / 纯辅助函数；
 //! - `phases.rs`：回合的各阶段函数（回合准备 / 单轮 LLM 请求 / 无工具回复
-//!   处置 / 工具轮持久化 / 最大轮数收尾）；
+//!   处置 / 工具轮持久化）；
 //! - `tool_exec.rs`：工具调用分批与单工具执行。
 
 use tauri::AppHandle;
 
+use crate::agent::completion::LoopOutcome;
 use crate::agent::conversation::ConversationDb;
 use crate::agent::conversation_persister::{PromptOrigin, ROLE_NOTICE};
-use crate::agent::plan_handler::emit_final_plan_normalized;
 use crate::agent::task::AgentMode;
 use crate::agent::thinking_filter::strip_thinking_tags;
 use crate::agent::tool_dispatcher::ToolDispatcher;
@@ -31,11 +31,12 @@ mod tool_exec;
 
 #[cfg(all(test, target_os = "windows"))]
 mod scripted_tests;
+#[cfg(all(test, target_os = "windows"))]
+pub(crate) use scripted_tests::isolated_test_state;
 
 use self::phases::{
     finish_text_reply, finish_turn, persist_assistant_tool_calls, prepare_turn,
-    report_max_rounds_exceeded, request_round_reply, resolve_summarizer_manager, RoundOutcome,
-    TextReplyOutcome,
+    request_round_reply, resolve_summarizer_manager, RoundOutcome, TextReplyOutcome,
 };
 use self::tool_exec::execute_tool_batches;
 
@@ -373,11 +374,8 @@ pub(crate) struct LoopContext {
 /// The main agentic loop:
 ///   LLM call → tool_calls? → execute → feed result → repeat
 ///
-/// Returns the final assistant text when the loop ended with a natural
-/// (no-tool-call) response; `None` when it stopped for any other reason
-/// (cancelled, LLM error, max rounds). Main tasks ignore the return value;
-/// the `subagent` tool uses it as the subagent's research result.
-pub(crate) async fn run_agent_loop(
+/// 所有结束路径都把结局交给 manager；在最后一次写入前不能提前通知下一轮。
+pub(super) async fn run_agent_loop(
     task_id: String,
     llm_manager: LlmManager,
     mut messages: Vec<LlmMessage>,
@@ -394,7 +392,7 @@ pub(crate) async fn run_agent_loop(
     // 不静默回退到会话模型。
     jev_cfg: Option<JevConfig>,
     ctx: LoopContext,
-) -> Option<String> {
+) -> LoopOutcome {
     let event_name = format!("agent://stream/{}", task_id);
     let LoopContext {
         ssh,
@@ -412,7 +410,14 @@ pub(crate) async fn run_agent_loop(
         user_input,
     } = ctx;
 
-    // 回合准备（原开头段原样搬出）：唤醒轮标记、persister 构建、db_id_known
+    // 组装期间发生的断开可能早于任务登记。登记后再复核一次，仍走正常的取消
+    // 收尾（保留用户消息与回合锚点）。本机子任务的 "local" 是哨兵，不需要 SSH。
+    if !local_side && !ssh.is_connected(&session_id).await {
+        log::info!("Agent task {task_id} 的 SSH 会话 {session_id} 已断开，按停止收场");
+        crate::agent::manager::request_cancel(&state, &task_id);
+    }
+
+    // 回合准备：唤醒轮标记、persister 构建、db_id_known
     // 回填、标题更新与回合锚点落库。
     let (persister, is_notice_turn, turn_anchor_id) = prepare_turn(
         conv_db,
@@ -512,7 +517,7 @@ pub(crate) async fn run_agent_loop(
         {
             RoundOutcome::Reply(msg) => msg,
             RoundOutcome::Continue => continue 'round,
-            RoundOutcome::Stop => return None,
+            RoundOutcome::Stop(outcome) => return outcome,
         };
 
         // 2. max-tokens 截断处理（对齐 DSH BlockAssembler：丢弃未闭合的 tool-call block）。
@@ -560,7 +565,6 @@ pub(crate) async fn run_agent_loop(
                 &mut messages,
                 &persister,
                 &mut empty_reply_retries,
-                is_subtask,
                 is_notice_turn,
                 truncated,
                 assistant_msg,
@@ -569,8 +573,7 @@ pub(crate) async fn run_agent_loop(
             .await
             {
                 TextReplyOutcome::Continue => continue 'round,
-                TextReplyOutcome::Stop => return None,
-                TextReplyOutcome::Done(text) => return Some(text),
+                TextReplyOutcome::Stop(outcome) => return outcome,
             }
         }
 
@@ -631,9 +634,7 @@ pub(crate) async fn run_agent_loop(
                 "Agent task {} cancelled during tool batch execution, stopping",
                 task_id
             );
-            emit_final_plan_normalized(&app, &state, &task_id);
-            emit_event(&app, &event_name, StreamEvent::Cancelled);
-            return None;
+            return LoopOutcome::Cancelled;
         }
 
         // 子 agent 交回，且同一轮里还调用了别的工具：其它调用执行完之后，这一轮以
@@ -653,7 +654,6 @@ pub(crate) async fn run_agent_loop(
                 &mut messages,
                 &persister,
                 &mut empty_reply_retries,
-                is_subtask,
                 is_notice_turn,
                 false,
                 LlmMessage::assistant(hand_back.report.clone()),
@@ -662,8 +662,7 @@ pub(crate) async fn run_agent_loop(
             .await
             {
                 TextReplyOutcome::Continue => continue 'round,
-                TextReplyOutcome::Stop => return None,
-                TextReplyOutcome::Done(text) => return Some(text),
+                TextReplyOutcome::Stop(outcome) => return outcome,
             }
         }
 
@@ -672,12 +671,9 @@ pub(crate) async fn run_agent_loop(
         if let Some(conclusion) = card_conclusion {
             match finish_turn(
                 &state,
-                &app,
-                &event_name,
                 &task_id,
                 &mut messages,
                 &persister,
-                is_subtask,
                 is_notice_turn,
                 conclusion,
                 None,
@@ -685,15 +681,12 @@ pub(crate) async fn run_agent_loop(
             .await
             {
                 TextReplyOutcome::Continue => continue 'round,
-                TextReplyOutcome::Stop => return None,
-                TextReplyOutcome::Done(text) => return Some(text),
+                TextReplyOutcome::Stop(outcome) => return outcome,
             }
         }
     }
 
-    // Exceeded max rounds（原样搬出）
-    report_max_rounds_exceeded(&state, &app, &event_name, &task_id, is_subtask, max_rounds).await;
-    None
+    LoopOutcome::failed(format!("Agent 达到最大执行轮数 ({max_rounds})，已停止"))
 }
 
 #[cfg(test)]

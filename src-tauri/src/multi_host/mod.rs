@@ -7,8 +7,8 @@
 //! - **白名单**：`host` 可引用的机器 = 「当前会话所在机器（恒可）」∪
 //!   `experimental_settings.multi_host_connection_ids` 勾选集合（防止模型幻觉
 //!   指向未授权主机）。多机操控桌面端**恒开启**（无开关）。
-//! - **自动拉起会话记账**：自动拉起的会话归属到发起任务，任务/对话终态时
-//!   级联关闭（用户已在线打开的会话绝不被关闭）。
+//! - **自动拉起会话记账**：所有使用该会话的任务与后台作业都结束后关闭。
+//!   用户已在线打开的会话绝不进入回收表。
 //! - **门控**：双端恒开启（与桌面语义一致：无总开关，范围由白名单控制）。
 //!   移动端 `multiHostConnectionIds` 默认空 → 仅当前机可执行；勾选后可跨机。
 //!
@@ -21,10 +21,14 @@
 //! `AppState::ssh_manager`（含 generation 防 stale、断连观察者级联取消）与
 //! `AppState::command_exec`（统一 ticket / 取消注册 / 断连级联 / 后台作业）。
 
+use std::sync::Arc;
+
 use tauri::Manager;
 
+use crate::child_resources::ChildResources;
+use crate::command_exec::CommandExecutionManager;
 use crate::error::AppError;
-use crate::ssh::connection::ConnectionConfig;
+use crate::ssh::connection::{ConnectionConfig, SshManager};
 use crate::AppState;
 
 /// 目标机器解析结果：确定要操作的会话 + 机器展示信息。
@@ -59,7 +63,7 @@ pub(crate) async fn multi_host_enabled(state: &AppState) -> bool {
 /// - 其他白名单机器已有在线会话 → 取**最近激活**的一条（同机多开时的确定
 ///   性选择）；
 /// - 无在线会话 → 若集合内且 keychain 有凭证 → 静默拉起（记账进 `ChildResources`，
-///   由调用方在任务收尾时经 [`Self::cleanup_task_targets`] 关闭；
+///   由 [`cleanup_task_targets`] 在任务和作业都结束后关闭）；
 /// - 无凭证 / 拉取失败 → 明确错误。
 pub async fn resolve_target(
     app: &tauri::AppHandle,
@@ -97,45 +101,43 @@ pub async fn resolve_target(
         });
     }
 
-    // ── 2. 已有在线会话 → 最近激活 ──
-    if let Some(sid) = state
+    // 已在线的会话可能是用户打开的，也可能由另一个任务拉起。
+    // 后者借用期间同样要记账，防止原任务先结束时断开它。
+    let active = running_task(&state);
+    let targets = &state.multi_host_targets;
+    // SSH 在 connect 返回前就会公布在线会话。同一机器的下一位使用者要等到
+    // 本次登记完成再查，避免把刚拉起、尚未登记的会话当成用户连接。
+    let _target_guard = targets.lock_target(&conn.id).await;
+    if let Some(id) = state
         .ssh_manager
         .latest_active_session_for_connection(&conn.id)
         .await
     {
-        return Ok(ResolvedTarget {
-            session_id: sid,
-            config_id: conn.id.clone(),
-            host_label: conn.name.clone(),
-        });
+        // 查到在线候选后原任务可能先完成回收，借不到或已经断开就按离线处理。
+        if targets
+            .register_while(task_id, &id, true, || active(task_id))
+            .await
+            && state.ssh_manager.is_connected(&id).await
+        {
+            return Ok(ResolvedTarget {
+                session_id: id,
+                config_id: conn.id,
+                host_label: conn.name,
+            });
+        }
     }
-
-    // ── 3. 离线 → 静默拉起 ──
-    let session_id = spawn_connection(&state, &conn, &app).await?;
-    // 竞态防御：spawn 期间任务可能已被终态化（用户取消/失败/超时收尾），于是
-    // `cleanup_task_targets` 已经跑过 —— 此刻记账的条目将无人清理，刚拉起的会话
-    // 泄漏到应用退出。
-    //
-    // 这里靠 `ChildResources::register` 的返回值判定，而不是「记账前查一次任务
-    // 是否存活」：查完到记账之间还有一个 await 点，窗口只是变窄。register 的
-    // 「查收尾标记 + 落表」与清理的「取走 + 打标记」在同一次加锁里互斥，所以只有
-    // 两种结局 —— 记账在先（清理随后会取走它），或清理在先（register 返回
-    // false，我们当场回收）。
-    if !state
-        .multi_host_targets
-        .register(task_id, &session_id)
+    let ended = || AppError::Agent(format!("任务已结束，无法在目标机器 {} 上执行", conn.name));
+    if !active(task_id) {
+        return Err(ended());
+    }
+    let session_id = spawn_connection(&state, &conn, app).await?;
+    // 建连期间任务可能已结束甚至被剪枝。检查和登记必须在子资源表同一把锁内。
+    if !targets
+        .register_while(task_id, &session_id, false, || active(task_id))
         .await
     {
-        log::info!(
-            "multi_host: 任务 {} 已在拉起期间结束，关闭刚拉起的会话 {}",
-            task_id,
-            session_id
-        );
         let _ = state.ssh_manager.disconnect(&session_id).await;
-        return Err(AppError::Agent(format!(
-            "任务已结束，无法在目标机器 {} 上执行",
-            conn.name
-        )));
+        return Err(ended());
     }
 
     Ok(ResolvedTarget {
@@ -300,39 +302,62 @@ async fn spawn_connection(
     state.ssh_manager.connect(config, app.clone()).await
 }
 
-/// 清理某任务自动拉起的全部会话（任务终态调用）。
-/// **只关自动拉起的**：用户手动打开的在线会话绝不受影响（判断依据 =
-/// 记账集合里的 session_id 当前仍在线）。
-pub async fn cleanup_task_targets(state: &AppState, task_id: &str) {
-    cleanup_task_targets_except(state, task_id, &std::collections::HashSet::new()).await
+/// 任务仍运行时，最后一条后台作业结算也不能把它的会话关掉。
+/// 任务表是唯一依据，历史记录剪枝后同样视为已结束。
+fn running_task(state: &AppState) -> impl Fn(&str) -> bool + Clone + 'static {
+    let tasks = state.agent_tasks.clone();
+    move |id| {
+        tasks
+            .read()
+            .get(id)
+            .is_some_and(|task| task.status.is_running())
+    }
 }
 
-/// 同 [`cleanup_task_targets`]，但**留下** `keep` 里的会话。
-///
-/// 用途：任务收尾时名下还有后台作业在跑（作业活得比回合久）——那些会话还得
-/// 给作业用，关掉会连坐杀掉作业（断连观察者会取消该会话上所有执行）。留下的
-/// 会话**仍留在记账表里**（`take_filtered` 不打收尾标记），由末条作业结算时的
-/// 回收钩子取走（见 `command_exec::set_task_drain_hook`）。
-pub async fn cleanup_task_targets_except(
-    state: &AppState,
-    task_id: &str,
-    keep: &std::collections::HashSet<String>,
+/// 宿主装配时调用。闭包只留任务表、临时会话表与 SSH 句柄，避免经 AppState
+/// 反向持有命令管理器。结算信号可能晚到或重复，回收时重新核对实际占用。
+pub(crate) fn install_task_drain_hook(state: &AppState) {
+    let targets = state.multi_host_targets.clone();
+    let ssh = state.ssh_manager.clone();
+    let active = running_task(state);
+    state
+        .command_exec
+        .set_task_drain_hook(Arc::new(move |commands| {
+            let targets = targets.clone();
+            let ssh = ssh.clone();
+            let active = active.clone();
+            tokio::spawn(async move {
+                disconnect_idle_targets(&targets, &ssh, &commands, active).await;
+            });
+        }));
+}
+
+/// 任务结束、历史剪枝和作业结算共用相同的回收条件。
+pub(crate) async fn cleanup_task_targets(state: &AppState) {
+    disconnect_idle_targets(
+        &state.multi_host_targets,
+        &state.ssh_manager,
+        &state.command_exec,
+        running_task(state),
+    )
+    .await;
+}
+
+async fn disconnect_idle_targets(
+    targets: &ChildResources,
+    ssh: &SshManager,
+    commands: &CommandExecutionManager,
+    active: impl Fn(&str) -> bool,
 ) {
-    let session_ids = if keep.is_empty() {
-        state.multi_host_targets.take_all(task_id).await
-    } else {
-        state.multi_host_targets.take_filtered(task_id, keep).await
-    };
-    for sid in session_ids {
-        // 若该会话仍由 manager 持有（未被别处主动断开），关闭它。
-        if state.ssh_manager.is_connected(&sid).await {
-            log::info!(
-                "multi_host: 任务 {} 结束，关闭自动拉起的会话 {}",
-                task_id,
-                sid
-            );
-            let _ = state.ssh_manager.disconnect(&sid).await;
+    let sessions = targets
+        .take_idle(active, || commands.running_job_sessions())
+        .await;
+    for sid in sessions {
+        if ssh.is_connected(&sid).await {
+            log::info!("multi_host: 关闭已无人使用的自动会话 {}", sid);
+            let _ = ssh.disconnect(&sid).await;
         }
+        targets.finish_release(&sid).await;
     }
 }
 

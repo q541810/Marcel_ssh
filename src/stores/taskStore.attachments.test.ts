@@ -2,7 +2,7 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 import type { AgentMessage, LlmRegistry, UserInputMetadata } from '@/lib/types';
 import { emptyRegistry } from '@/lib/llmRegistry';
 import { composeUserInput } from '@/lib/userInput';
-import { useConversationStore } from '@/stores/conversationStore';
+import { conversationIsBusy, useConversationStore } from '@/stores/conversationStore';
 import { useDebugStore } from '@/stores/debugStore';
 import { useSettingsStore } from '@/stores/settingsStore';
 import { useTaskStore } from '@/stores/taskStore';
@@ -105,6 +105,7 @@ describe('taskStore 附件发送', () => {
       compacting: {},
       unreadCompletedConversations: [],
       usageByConversation: {},
+      taskOutputByConversation: {},
     });
     useConversationStore.setState({
       conversations: {
@@ -199,14 +200,52 @@ describe('taskStore 附件发送', () => {
     expect(agentStartTask.mock.calls[0][6]).toBe('vision-model');
   });
 
+  it('图片待保存期间已占用会话，手动压缩和另一轮不能抢先，写图失败后释放', async () => {
+    let reject!: (reason: Error) => void;
+    agentSaveMessageImages.mockReturnValueOnce(new Promise((_, fail) => { reject = fail; }));
+    const started = useTaskStore.getState().startTask(
+      sessionId, '带图', connectionId, [imageDataUrl], undefined, { conversationId },
+    );
+    expect(conversationIsBusy(conversationId)).toBe(true);
+    await expect(useTaskStore.getState().startTask(
+      sessionId, '下一轮', connectionId, [], [], { conversationId },
+    )).rejects.toMatchObject({ kind: 'ConversationBusy' });
+    await expect(useConversationStore.getState().compactConversation(conversationId)).rejects.toThrow(/任务/);
+    expect(agentStartTask).not.toHaveBeenCalled();
+    reject(new Error('保存失败'));
+    await expect(started).rejects.toMatchObject({ stage: 'save_images' });
+    expect(conversationIsBusy(conversationId)).toBe(false);
+  });
+
+  it.each(['启动', '失败补写'])('%s时后端提示占用，仅撤掉这次消息和新图，保留旧图和可重试的输入', async (stage) => {
+    seedPreviousMessages();
+    const busy = { kind: 'ConversationBusy', message: '该会话正在压缩' };
+    if (stage === '启动') {
+      agentStartTask.mockRejectedValueOnce(busy);
+    } else {
+      agentStartTask.mockRejectedValueOnce(new Error('未配置模型'));
+      agentSaveUserMessage.mockRejectedValueOnce(busy);
+    }
+    await expect(useTaskStore.getState().startTask(
+      sessionId, '带图', connectionId, [imageDataUrl], ['old.webp'], { conversationId },
+    )).rejects.toMatchObject({ ...busy, conversationId });
+    expect(agentSaveUserMessage).toHaveBeenCalledTimes(stage === '启动' ? 0 : 1);
+    expect(agentDeleteMessageImage.mock.calls).toEqual([[savedImagePaths[0]]]);
+    expect(messages()).toEqual(previousMessages);
+    expect(useConversationStore.getState().conversations[conversationId].updatedAt).toBe('2026-01-01T00:00:00Z');
+    expect(useTaskStore.getState().tasks).toEqual({});
+    expect(useTaskStore.getState().taskOutputByConversation[conversationId]).toBeUndefined();
+  });
+
   it('任务启动失败补存完整正文、图片和元数据，并返回会话与失败阶段', async () => {
     agentStartTask.mockRejectedValue({ kind: 'Other', message: '后端启动失败' });
     const userInput = makeUserInput();
     const expected = composeUserInput(userInput);
 
     await expect(useTaskStore.getState().startTask(
-      sessionId, userInput.text, connectionId, [imageDataUrl], undefined, { conversationId, userInput },
+      sessionId, userInput.text, connectionId, [imageDataUrl], ['old.webp'], { conversationId, userInput },
     )).rejects.toMatchObject({ message: '后端启动失败', stage: 'start_task', conversationId });
+    expect(agentDeleteMessageImage.mock.calls).toEqual([['old.webp']]);
 
     const userMessage = messages().find((message) => message.role === 'user')!;
     expect(userMessage).toMatchObject({ content: expected, userInput, imagePaths: savedImagePaths });

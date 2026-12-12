@@ -2,9 +2,10 @@
 // 需要 jsdom：sessionStore 间接引入终端单例（xterm 在 import 期就取 `self`）。
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
-const { listenMock, agentStartTask, jobPendingNotice, jobAckNotice } = vi.hoisted(() => ({
+const { listenMock, agentStartTask, agentSaveUserMessage, jobPendingNotice, jobAckNotice } = vi.hoisted(() => ({
   listenMock: vi.fn(),
   agentStartTask: vi.fn(),
+  agentSaveUserMessage: vi.fn(),
   jobPendingNotice: vi.fn(),
   jobAckNotice: vi.fn(),
 }));
@@ -12,6 +13,7 @@ const { listenMock, agentStartTask, jobPendingNotice, jobAckNotice } = vi.hoiste
 vi.mock('@tauri-apps/api/event', () => ({ listen: listenMock }));
 vi.mock('@/lib/tauri', () => ({
   agentStartTask,
+  agentSaveUserMessage,
   jobPendingNotice,
   jobAckNotice,
   // 发任务前补齐完整活跃段；这些用例的会话没有落库历史。
@@ -24,6 +26,8 @@ import { initJobWake, maybeContinueForConversation, onTurnFinished } from '@/sto
 import { useConversationStore } from '@/stores/conversationStore';
 import { useSessionStore } from '@/stores/sessionStore';
 import { useTaskStore } from '@/stores/taskStore';
+import { mapJob, useJobStore } from '@/stores/jobStore';
+import { drainQueue, useAgentQueueStore } from '@/stores/agentQueueStore';
 import { MAX_AUTO_CONTINUES, __resetAllAutoContinues } from '@/stores/wakeBudget';
 import { LOCAL_SESSION_SENTINEL } from '@/lib/toolCatalog';
 import type { AgentMessage, AgentTask } from '@/lib/types';
@@ -148,6 +152,8 @@ describe('jobWake（作业跑完自动继续）', () => {
       jobIds: ['job_1'],
     });
     useTaskStore.setState({ tasks: {}, activeTaskId: null, compacting: {} });
+    useJobStore.setState({ jobs: {} });
+    useAgentQueueStore.setState({ items: {}, paused: {} });
     useConversationStore.setState({
       conversations: {},
       messages: {},
@@ -179,6 +185,117 @@ describe('jobWake（作业跑完自动继续）', () => {
 
     // 真的开出去了才确认已读（送不出去就不算已读）
     expect(jobAckNotice).toHaveBeenCalledWith(['job_1']);
+  });
+
+  it('手机回前台补扫同一会话两条作业，和实时事件合起来只读取、开轮、确认一次', async () => {
+    const unsub = initJobWake();
+    const job = { owner_conversation_id: CONV, session_id: SESSION, status: 'completed' };
+    const notice = { text: '两个作业已完成', jobIds: ['job_1', 'job_2'] };
+    for (const id of notice.jobIds) {
+      useJobStore.getState().upsertJob(mapJob({ ...job, job_id: id }));
+    }
+    jobPendingNotice.mockResolvedValue(notice);
+    try {
+      window.dispatchEvent(new CustomEvent('mobile:foreground'));
+      emitJobUpdated({ ...job, job_id: 'job_2' });
+      await vi.waitFor(() => expect(jobAckNotice).toHaveBeenCalled());
+      expect(jobPendingNotice).toHaveBeenCalledTimes(1);
+      expect(agentStartTask).toHaveBeenCalledTimes(1);
+      expect(jobAckNotice).toHaveBeenCalledTimes(1);
+      expect(jobAckNotice).toHaveBeenCalledWith(notice.jobIds);
+    } finally {
+      unsub();
+    }
+  });
+
+  it.each(['手动发送', '压缩', '断线', '会话移除', '停止后自然完成'])('读取期间发生%s，旧通知不能强行开轮', async (action) => {
+    let release!: () => void;
+    jobPendingNotice.mockReturnValueOnce(new Promise((resolve) => {
+      release = () => resolve({ text: '旧通知', jobIds: ['job_1'] });
+    }));
+    const wake = maybeContinueForConversation(CONV, SESSION);
+    await vi.waitFor(() => expect(jobPendingNotice).toHaveBeenCalledTimes(1));
+    if (action === '手动发送') {
+      await useTaskStore.getState().startTask(SESSION, '我来操作', undefined, [], [], { conversationId: CONV });
+    } else if (action === '压缩') {
+      useTaskStore.getState().beginCompaction(CONV);
+    } else if (action === '断线') {
+      seedSession('disconnected');
+    } else if (action === '会话移除') {
+      useConversationStore.setState({ conversations: {}, messages: {} });
+    } else {
+      seedBusyTask();
+      useTaskStore.setState(({ tasks }) => ({
+        tasks: { 'task-busy': { ...tasks['task-busy'], stopRequested: true, status: 'completed' } },
+      }));
+    }
+    release();
+    await wake;
+    expect(agentStartTask.mock.calls.map((call) => call[1])).toEqual(action === '手动发送' ? ['我来操作'] : []);
+    expect(jobAckNotice).not.toHaveBeenCalled();
+  });
+
+  it('一条会话等通知期间，另一条会话仍能开轮。读取失败也释放占位', async () => {
+    const other = 'conv-b';
+    useConversationStore.setState(({ conversations, messages }) => ({
+      conversations: { ...conversations, [other]: { ...conversations[CONV], id: other } },
+      messages: { ...messages, [other]: [...messages[CONV]] },
+    }));
+    let reject!: (error: Error) => void;
+    jobPendingNotice.mockReturnValueOnce(new Promise((_, fail) => { reject = fail; }));
+    const first = maybeContinueForConversation(CONV, SESSION);
+    await vi.waitFor(() => expect(jobPendingNotice).toHaveBeenCalledTimes(1));
+    await maybeContinueForConversation(other, SESSION);
+    expect(agentStartTask.mock.calls.map((call) => call[3])).toEqual([other]);
+    reject(new Error('读取失败'));
+    await first;
+    await maybeContinueForConversation(CONV, SESSION);
+    expect(agentStartTask.mock.calls.map((call) => call[3])).toEqual([other, CONV]);
+  });
+
+  it('旧作业所属的连接已断开，同一对话仍可由在线作业唤醒', async () => {
+    await Promise.all([
+      maybeContinueForConversation(CONV, 'disconnected-session'),
+      maybeContinueForConversation(CONV, SESSION),
+    ]);
+    expect(jobPendingNotice).toHaveBeenCalledTimes(1);
+    expect(agentStartTask.mock.calls.map((call) => call[0])).toEqual([SESSION]);
+  });
+
+  it('通知等待期间有用户消息入队，先发队首，等该轮结束再重新取通知', async () => {
+    let release!: () => void;
+    jobPendingNotice.mockReturnValueOnce(new Promise((resolve) => {
+      release = () => resolve({ text: '旧通知', jobIds: ['job_1'] });
+    }));
+    const wake = maybeContinueForConversation(CONV, SESSION);
+    await vi.waitFor(() => expect(jobPendingNotice).toHaveBeenCalledTimes(1));
+    const text = '先处理这条';
+    useAgentQueueStore.getState().enqueue({
+      conversationId: CONV, sessionId: SESSION,
+      draft: { text, images: [], textAttachments: [], skills: [], userInput: { version: 1, text, textAttachments: [] } },
+    });
+    release();
+    await wake;
+    expect(jobAckNotice).not.toHaveBeenCalled();
+    await drainQueue(CONV);
+    expect(agentStartTask.mock.calls.map((call) => call[1])).toEqual([text]);
+    const taskId = agentStartTask.mock.calls[0][5];
+    useTaskStore.getState().updateTaskStatus(taskId, 'completed');
+    onTurnFinished(CONV, taskId);
+    await vi.waitFor(() => expect(jobAckNotice).toHaveBeenCalledTimes(1));
+    expect(agentStartTask.mock.calls.map((call) => call[7])).toEqual([undefined, 'job_notice']);
+    expect(jobPendingNotice).toHaveBeenCalledTimes(2);
+  });
+
+  it('取消后补到的作业事件不重开，用户主动再发消息后可正常唤醒', async () => {
+    seedBusyTask();
+    useTaskStore.getState().updateTaskStatus('task-busy', 'cancelled');
+    await maybeContinueForConversation(CONV, SESSION);
+    expect(jobPendingNotice).not.toHaveBeenCalled();
+    const next = await useTaskStore.getState().startTask(SESSION, '继续', undefined, [], [], { conversationId: CONV });
+    useTaskStore.getState().updateTaskStatus(next, 'completed');
+    await maybeContinueForConversation(CONV, SESSION);
+    expect(agentStartTask.mock.calls.map((call) => call[7])).toEqual([undefined, 'job_notice']);
   });
 
   it('事件载荷是后端真实形状（snake_case）时也要唤醒', async () => {
@@ -255,10 +372,13 @@ describe('jobWake（作业跑完自动继续）', () => {
   });
 
   it('开轮失败 → 不确认已读、不花额度（结局下一轮还能交出去）', async () => {
+    const messages = useConversationStore.getState().messages[CONV];
     agentStartTask.mockRejectedValueOnce(new Error('boom'));
     await maybeContinueForConversation(CONV, SESSION);
 
     expect(jobAckNotice).not.toHaveBeenCalled();
+    expect(agentSaveUserMessage).not.toHaveBeenCalled();
+    expect(useConversationStore.getState().messages[CONV]).toEqual(messages);
 
     // 额度没被花掉：下一次结算还能开轮
     await maybeContinueForConversation(CONV, SESSION);

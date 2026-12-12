@@ -516,40 +516,6 @@ pub(super) fn validate_continue_target(
     })
 }
 
-/// 该对话上是否有未结束的任务（含另一个 tool call 刚拉起的续派）。
-pub(super) fn conversation_has_running_task(state: &AppState, conversation_id: &str) -> bool {
-    state
-        .agent_tasks
-        .read()
-        .values()
-        .any(|t| t.conversation_id == conversation_id && t.status.is_running())
-}
-
-/// 同一轮里并发的两个 tool call 可能同时续同一个子对话：两边的「没有运行中任务」检查
-/// 都发生在任一方的任务入表之前。进程级占位在检查之前先抢，Drop 释放。
-static CONTINUE_CLAIMS: std::sync::Mutex<Option<std::collections::HashSet<String>>> =
-    std::sync::Mutex::new(None);
-
-pub(super) struct ContinueClaim(String);
-
-impl ContinueClaim {
-    pub(super) fn try_claim(conversation_id: &str) -> Option<Self> {
-        let mut guard = CONTINUE_CLAIMS.lock().unwrap_or_else(|e| e.into_inner());
-        let set = guard.get_or_insert_with(Default::default);
-        set.insert(conversation_id.to_string())
-            .then(|| Self(conversation_id.to_string()))
-    }
-}
-
-impl Drop for ContinueClaim {
-    fn drop(&mut self) {
-        let mut guard = CONTINUE_CLAIMS.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(set) = guard.as_mut() {
-            set.remove(&self.0);
-        }
-    }
-}
-
 /// 子任务实际使用的模型展示名（spawn 解析后的真实落地模型，含回落情形）。
 pub(crate) fn resolved_sub_model_label(
     state: &AppState,
@@ -924,15 +890,9 @@ impl AgentTool for SubagentTool {
             .map(|t| t.conversation_id.clone())
             .unwrap_or_default();
         let mut cont: Option<ContinueTarget> = None;
-        let mut _continue_claim: Option<ContinueClaim> = None;
+        let mut continue_permit = None;
         if let Some(continue_id) = optional_continue_id(&params) {
-            let Some(claim) = ContinueClaim::try_claim(&continue_id) else {
-                return Ok(ToolOutput::fail(
-                    "subagent: 无法续派",
-                    "这个子agent正在被另一个调用续派，同一个子agent同一时刻只能跑一轮。",
-                ));
-            };
-            _continue_claim = Some(claim);
+            let permit = state.conversation_activity.try_turn(&continue_id);
             let conv = state
                 .conversation_db
                 .get_conversation(&continue_id)
@@ -943,16 +903,18 @@ impl AgentTool for SubagentTool {
                 .get_sub_dispatch(&continue_id)
                 .ok()
                 .flatten();
-            let running = conversation_has_running_task(&state, &continue_id);
             match validate_continue_target(
                 &continue_id,
                 conv.as_ref(),
                 dispatch,
                 &parent_conversation_id,
                 "remote",
-                running,
+                permit.is_err(),
             ) {
-                Ok(target) => cont = Some(target),
+                Ok(target) => {
+                    continue_permit = Some(permit?);
+                    cont = Some(target);
+                }
                 Err(message) => return Ok(ToolOutput::fail("subagent: 无法续派", message)),
             }
         }
@@ -1104,6 +1066,10 @@ impl AgentTool for SubagentTool {
             }
         };
 
+        let permit = match continue_permit {
+            Some(permit) => permit,
+            None => state.conversation_activity.try_turn(&sub_conversation_id)?,
+        };
         // ── 生成子任务 id 并告知前端（先注册子对话 + 挂载子流 listener）──
         let sub_task_id = uuid::Uuid::new_v4().to_string();
         if let Some(event_name) = ctx.event_name.clone() {
@@ -1180,7 +1146,7 @@ impl AgentTool for SubagentTool {
             user_input: None,
         };
         let manager = AgentManager::new(state.clone());
-        let handle = match manager.spawn(&ctx.app_handle, spec).await {
+        let handle = match manager.spawn_reserved(&ctx.app_handle, spec, permit).await {
             Ok(h) => h,
             Err(e) => {
                 return Ok(ToolOutput::fail(
@@ -1963,14 +1929,6 @@ mod continue_tests {
         let e = validate_continue_target("x", Some(&c), dispatch("remote"), "P", "remote", true)
             .unwrap_err();
         assert!(e.contains("还在运行"));
-    }
-
-    #[test]
-    fn claim_is_exclusive_until_dropped() {
-        let a = ContinueClaim::try_claim("claim-test-1").expect("first claim");
-        assert!(ContinueClaim::try_claim("claim-test-1").is_none());
-        drop(a);
-        assert!(ContinueClaim::try_claim("claim-test-1").is_some());
     }
 
     #[test]

@@ -1,4 +1,6 @@
+pub(crate) mod activity;
 pub mod agent_loop;
+mod completion;
 pub mod approval;
 pub mod context;
 pub mod conversation;
