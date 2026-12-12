@@ -21,7 +21,9 @@ pub struct Timing {
     pub debounce: Duration,
     /// 连续改动时防抖最多推迟多久（拖滑块这种会不停触发）。
     pub debounce_max: Duration,
-    /// 完整一轮的周期。
+    /// 有数据往来后提前复查，无新数据时逐步回到空闲周期。
+    pub active: Duration,
+    /// 空闲时完整一轮的周期。
     pub periodic: Duration,
     pub backoff_min: Duration,
     pub backoff_max: Duration,
@@ -33,8 +35,9 @@ impl Default for Timing {
     fn default() -> Self {
         Timing {
             gate: Duration::from_secs(15),
-            debounce: Duration::from_secs(2),
-            debounce_max: Duration::from_secs(10),
+            debounce: Duration::from_millis(500),
+            debounce_max: Duration::from_secs(5),
+            active: Duration::from_secs(10),
             periodic: Duration::from_secs(60),
             backoff_min: Duration::from_secs(5),
             backoff_max: Duration::from_secs(300),
@@ -51,6 +54,7 @@ pub struct Scheduler {
     dirty_since: Option<Instant>,
     last_change: Option<Instant>,
     next_full: Option<Instant>,
+    interval: Duration,
     backoff: Option<Duration>,
     retry_at: Option<Instant>,
 }
@@ -64,6 +68,7 @@ impl Scheduler {
             dirty_since: None,
             last_change: None,
             next_full: None,
+            interval: timing.periodic,
             backoff: None,
             retry_at: None,
         }
@@ -85,6 +90,7 @@ impl Scheduler {
         self.backoff = None;
         self.retry_at = None;
         self.next_full = enabled.then(|| now + self.timing.periodic);
+        self.interval = self.timing.periodic;
         if enabled {
             self.ready = true;
         }
@@ -149,7 +155,8 @@ impl Scheduler {
             self.backoff = None;
             self.retry_at = None;
             if kind == RoundKind::Full {
-                self.next_full = Some(now + self.timing.periodic);
+                self.interval = self.interval.saturating_mul(2).min(self.timing.periodic);
+                self.next_full = Some(now + self.interval);
             }
             return;
         }
@@ -160,8 +167,15 @@ impl Scheduler {
         self.backoff = Some(next);
         let retry = now + next;
         self.retry_at = Some(retry);
+        self.interval = self.timing.periodic;
         // 失败后的重试一律走完整一轮（它会顺带把没传上去的补传）
         self.next_full = Some(retry);
+    }
+
+    /// 成功上传或收到数据后短期加快复查。连续本机上传不能把已排好的拉取一直往后推。
+    pub fn after_transfer(&mut self, now: Instant) {
+        self.interval = self.timing.active.min(self.timing.periodic);
+        self.advance_full(now + self.interval);
     }
 
     /// 上一轮把增量段读满了、对端还有剩余：下一轮很快就来，不等周期计时。
@@ -169,7 +183,10 @@ impl Scheduler {
     /// 只会提前，不会把已经排好的轮次推后；失败后的退避下限（`retry_at`）照常生效。留一小段
     /// 间隔而不是 0：这一轮期间排队的用户命令（比如「把对话档关掉」）先被处理，再接着读。
     pub fn follow_up_soon(&mut self, now: Instant) {
-        let at = now + self.timing.follow_up;
+        self.advance_full(now + self.timing.follow_up);
+    }
+
+    fn advance_full(&mut self, at: Instant) {
         if self.next_full.map_or(true, |t| at < t) {
             self.next_full = Some(at);
         }
@@ -185,6 +202,7 @@ mod tests {
             gate: Duration::from_secs(15),
             debounce: Duration::from_secs(2),
             debounce_max: Duration::from_secs(10),
+            active: Duration::from_secs(10),
             periodic: Duration::from_secs(60),
             backoff_min: Duration::from_secs(5),
             backoff_max: Duration::from_secs(40),
@@ -246,6 +264,36 @@ mod tests {
         assert_eq!(s.take_due(at(t0, 19)), None);
         assert_eq!(s.take_due(at(t0, 20)), Some(RoundKind::Local));
         assert_eq!(s.take_due(at(t0, 20)), None, "取走后待办清空");
+    }
+
+    #[test]
+    fn defaults_upload_promptly_then_slow_down_after_idle_rounds() {
+        let t = Instant::now();
+        let mut s = Scheduler::new(Timing::default(), t);
+        s.reset(true, t);
+        s.on_local_change(t);
+        assert_eq!(s.next_wake(), Some(t + Duration::from_millis(500)));
+        for second in 1..=5 {
+            s.on_local_change(at(t, second));
+        }
+        assert_eq!(s.take_due(at(t, 5)), Some(RoundKind::Local));
+        s.after_round(RoundKind::Local, true, at(t, 5));
+        assert_eq!(s.next_wake(), Some(at(t, 60)), "空跑不应加快检查");
+        s.after_transfer(at(t, 5));
+        s.after_transfer(at(t, 9));
+        assert_eq!(s.next_wake(), Some(at(t, 15)), "连续上传不能推后拉取");
+        for (now, next) in [(15, 35), (35, 75), (75, 135), (135, 195)] {
+            assert_eq!(s.take_due(at(t, now)), Some(RoundKind::Full));
+            s.after_round(RoundKind::Full, true, at(t, now));
+            assert_eq!(s.next_wake(), Some(at(t, next)));
+        }
+        s.after_transfer(at(t, 135));
+        s.follow_up_soon(at(t, 135));
+        assert_eq!(s.next_wake(), Some(at(t, 136)), "有积压仍优先追平");
+        s.after_round(RoundKind::Full, false, at(t, 136));
+        assert_eq!(s.next_wake(), Some(at(t, 141)));
+        s.after_round(RoundKind::Full, true, at(t, 141));
+        assert_eq!(s.next_wake(), Some(at(t, 201)));
     }
 
     #[test]

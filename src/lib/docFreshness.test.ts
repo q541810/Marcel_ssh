@@ -25,6 +25,10 @@ const DOCS = import.meta.glob(
 
 const STALE_PHRASES: { pattern: RegExp; current: string }[] = [
   {
+    pattern: /自动同步[^。\n]{0,36}(?:每 60 秒一轮|2 秒防抖)|2 秒防抖后捕获并上传/,
+    current: '自动同步在本机改动停下 500 毫秒后上传，有数据往来时提前复查，空闲时逐步放缓。',
+  },
+  {
     pattern: /记忆只保存在本机|机密本期不参与同步/,
     current: '对话与记忆、机密都可以单独开启同步，默认关闭。',
   },

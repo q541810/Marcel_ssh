@@ -1,0 +1,180 @@
+//! 自动同步走真实引擎，只用内存云端统计请求和同时在读的数量。
+
+use super::*;
+
+#[tokio::test]
+async fn one_peer_three_tiers_share_discovery_and_list_in_parallel() {
+    let cloud = MemoryStorage::new();
+    let clock = new_clock();
+    let probe = Arc::new(ProbingBackend::new(cloud.clone(), 4));
+    let mut a = Dev::new("A", &cloud, &clock, Platform::Desktop).await;
+    let mut b = Dev::new_with_backend("B", probe.clone(), &clock, Platform::Android).await;
+    a.add_conn("c1", "服务器", "1.1.1.1", "root").await;
+    let (_, code) = a.create().await;
+    b.rebuild_engine_with_secrets();
+    b.join_code(&code).await.unwrap();
+    b.enable_conv_tier().await;
+    b.engine
+        .enable_tier("secret", true, JoinStrategy::Merge)
+        .await
+        .unwrap();
+
+    // A 只开配置，不根据旧文件头的档位猜测它以后还会不会开别的档。
+    cloud.clear_calls();
+    probe.max_lists.store(0, Ordering::SeqCst);
+    b.sync().await;
+    let calls = cloud.calls();
+    let peak = probe.max_lists.load(Ordering::SeqCst);
+    assert_eq!(calls.len(), 4, "列目录峰值 {peak}，请求 {calls:?}");
+    assert_eq!(peak, 3);
+    assert_eq!(calls.iter().filter(|c| *c == "list devices").count(), 1);
+    assert!(calls.iter().all(|c| c.starts_with("list ")));
+
+    // 下一轮必须重新发现设备。
+    let mut c = Dev::new("C", &cloud, &clock, Platform::Desktop).await;
+    c.join_code(&code).await.unwrap();
+    c.add_conn("c2", "新设备", "2.2.2.2", "root").await;
+    c.sync().await;
+    probe.max_lists.store(0, Ordering::SeqCst);
+    b.sync().await;
+    assert_eq!(probe.max_lists.load(Ordering::SeqCst), probe.parallel);
+    assert!(b.conn("c2").await.is_some());
+}
+
+#[tokio::test]
+async fn parallel_config_reads_stop_at_the_first_unreadable_segment() {
+    let cloud = MemoryStorage::new();
+    let clock = new_clock();
+    let probe = Arc::new(ProbingBackend::new(cloud.clone(), 3));
+    let mut a = Dev::new("A", &cloud, &clock, Platform::Desktop).await;
+    let mut b = Dev::new_with_backend("B", probe.clone(), &clock, Platform::Desktop).await;
+    let (_, code) = a.create().await;
+    b.join_code(&code).await.unwrap();
+    let peer = "ffffffffffffffffffffffffffffffff";
+    // 旧文件头没有 tiers。上传失败留下的序号空洞合法，列出来却读不到的文件不能跳过。
+    for seq in [2, 4, 5, 6, 7, 8] {
+        write_foreign_segment(&cloud, &a.secrets, peer, seq, 1, json!([]));
+    }
+    let fourth = format::file_path(peer, FileKind::Segment, 4);
+    *probe.swallowed.lock() = Some(fourth);
+    b.sync().await;
+    assert_eq!(b.engine.ledger.cursor(peer).seg, 2);
+    *probe.swallowed.lock() = None;
+    write_foreign_segment(&cloud, &a.secrets, peer, 4, 2, json!([]));
+    b.sync().await;
+    assert_eq!(b.status().state, SyncState::NeedsUpgrade);
+    assert_eq!(b.engine.ledger.cursor(peer).seg, 2);
+
+    write_foreign_segment(&cloud, &a.secrets, peer, 4, 1, json!([]));
+    b.rebuild_engine("1.17.0", Vec::new());
+    probe.max_inflight.store(0, Ordering::SeqCst);
+    b.sync().await;
+    assert_eq!(b.engine.ledger.cursor(peer).seg, 8);
+    assert_eq!(probe.max_inflight.load(Ordering::SeqCst), probe.parallel);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn local_upload_schedules_a_pull_without_a_manual_refresh() {
+    let (mut a, mut b, cloud) = paired_and_synced().await;
+    // 先把 B 加入时的待传队列清空，否则首次 sync_now 本身就会安排提前复查。
+    b.sync().await;
+    a.sync().await;
+    let mgr = SyncManager::with_deps(b.deps("1.12.0", vec![]), b.bus.clone(), None);
+    let timing = Timing {
+        debounce: Duration::from_millis(20),
+        active: Duration::from_millis(80),
+        periodic: Duration::from_secs(600),
+        ..Timing::default()
+    };
+    tokio::spawn(mgr.take_actor(timing).unwrap());
+    cloud.clear_calls();
+    mgr.sync_now().await.unwrap();
+    assert!(cloud.calls().iter().all(|c| c.starts_with("list ")));
+    a.edit_conn("c1", |c| c.name = "另一台刚改的".into()).await;
+    a.sync().await;
+    // 本机不同字段也在改。只等调度器，周期计时远比本用例的超时长。
+    b.edit_conn("c2", |c| c.name = "本机修改".into()).await;
+    wait_until("上传后主动检查另一台的改动", || {
+        futures::executor::block_on(b.conn("c1")).unwrap().name == "另一台刚改的"
+    })
+    .await;
+    a.sync().await;
+    assert_eq!(a.conn("c2").await.unwrap().name, "本机修改");
+}
+
+#[tokio::test]
+async fn transient_discovery_failure_does_not_block_other_streams() {
+    let (mut a, mut b, cloud) = paired_and_synced().await;
+    a.enable_conv_tier().await;
+    b.enable_conv_tier().await;
+    let id = a.new_chat("配置流失败时也能收到", 1);
+    a.sync().await;
+    b.sync().await;
+    a.conv().update_conversation_title(&id, "新标题").unwrap();
+    a.edit_conn("c1", |c| c.name = "重试后收到".into()).await;
+    a.sync().await;
+    cloud.clear_calls();
+    cloud.fail_next(crate::sync::storage::StorageError::Network(
+        "暂时离线".into(),
+    ));
+    assert!(b.sync_err().await.contains("暂时离线"));
+    assert_eq!(b.conv_title(&id).as_deref(), Some("新标题"));
+    assert_ne!(b.conn("c1").await.unwrap().name, "重试后收到");
+    b.sync().await;
+    assert_eq!(b.conn("c1").await.unwrap().name, "重试后收到");
+}
+
+#[tokio::test]
+async fn legacy_snapshot_only_peer_resumes_from_its_persisted_cursor() {
+    use crate::sync::store::StreamName;
+    use crate::sync::streams::{seal_stream_file, StreamFileKind};
+
+    let (mut a, mut b, cloud) = paired_and_synced().await;
+    let id = a.new_chat("旧快照", 1);
+    a.enable_conv_tier().await;
+    let device = a.status().device_id.unwrap();
+    let prefix = StreamName::Conv.remote_dir(&device);
+    // 保留一包真实的加密对话数据，只发布旧版 snap 目录和 index，没有增量段。
+    let part_path = cloud
+        .paths()
+        .into_iter()
+        .find(|p| p.starts_with(&prefix) && p.ends_with("/part-0000.msync"))
+        .unwrap();
+    let part = cloud.peek(&part_path).unwrap();
+    let seq = format::parse_device_rel_path(&part_path).unwrap().seq;
+    cloud.delete(&prefix).await.unwrap();
+    let legacy = format::snapshot_dir(&device, format::RemoteStream::Conv, seq);
+    let index = json!({
+        "format": 1, "kind": "conv-index", "device": device, "seq": seq,
+        "conversations": [{"id": id, "parts": [0], "db": "conversations"}],
+        "parts": [{"index": 0, "db": "conversations"}],
+    });
+    let dk = crypto::DataKey::from_b64(&a.secrets.get(&SecretSlot::SyncDataKey).unwrap().unwrap())
+        .unwrap();
+    let sealed = seal_stream_file(
+        &dk,
+        StreamName::Conv,
+        StreamFileKind::SnapshotIndex,
+        &device,
+        seq,
+        None,
+        &serde_json::to_vec(&index).unwrap(),
+    )
+    .unwrap();
+    cloud.insert(&format!("{legacy}/index.msync"), &sealed);
+    cloud.insert(&format!("{legacy}/part-0000.msync"), &part);
+    b.enable_conv_tier().await;
+    assert_eq!(b.conv_message_count(&id), 2);
+    assert_eq!(conv_cursor(&b, &device).snap, seq);
+    b.rebuild_engine("1.17.0", vec![]);
+    cloud.clear_calls();
+    b.sync().await;
+    assert_eq!(conv_cursor(&b, &device).seg, seq);
+    assert!(!cloud
+        .calls()
+        .iter()
+        .any(|s| s.starts_with("get ") && s.contains("/snap-")));
+    seed_conv_segment(&a, &cloud, &id, seq + 1, 5);
+    b.sync().await;
+    assert_eq!(b.conv_title(&id), Some(seeded_title(5)));
+}

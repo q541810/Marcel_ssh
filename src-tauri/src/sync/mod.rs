@@ -12,6 +12,7 @@
 //!   - [`manager`]：`SyncManager`——actor + 定时器 + 命令，挂在 `AppState.sync`；
 //!   - [`scheduler`]：什么时候跑哪一轮（纯逻辑，时间由调用方传入）；
 //!   - [`engine`]：一轮同步（捕获 → 上传 → 拉取 → 落地 → 压缩）与开启 / 加入 / 停止；
+//!   - [`pull`]：一轮内共用设备清单、并发列目录与筛选未读文件；
 //!   - [`ledger`]：账本的纯逻辑部分（镜像 / 基线 / 待上传队列 / 大量删除闸 / 吸收远端文件）；
 //!   - [`store`]：账本落盘（`<配置目录>/sync/`，登记表里的 `DataSourceId::SyncState`）；
 //!   - [`sources`] / [`scopes`]：六个同步源的适配与作用域规则；
@@ -30,6 +31,7 @@ pub mod history;
 pub mod join;
 pub mod ledger;
 pub mod manager;
+mod pull;
 pub mod rows;
 pub mod scheduler;
 pub mod scopes;

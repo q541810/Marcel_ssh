@@ -8,6 +8,7 @@
 //! 防抖窗口内的本机改动不被吞、大量删除闸（放行 / 撤销）、FormatTooNew、配置损坏恢复、版本升级、
 //! known_hosts 指纹冲突、同步记录与撤销、压缩、停止同步、机密不落盘、actor 触发。
 
+mod automatic;
 mod live;
 
 use std::collections::HashSet;
@@ -1894,6 +1895,7 @@ async fn actor_uploads_local_changes_after_the_debounce_and_syncs_on_demand() {
         gate: Duration::from_millis(300),
         debounce: Duration::from_millis(60),
         debounce_max: Duration::from_millis(400),
+        active: Duration::from_millis(100),
         periodic: Duration::from_millis(250),
         backoff_min: Duration::from_millis(50),
         backoff_max: Duration::from_millis(200),
@@ -1976,6 +1978,7 @@ async fn actor_gate_waits_for_the_frontend_then_a_fallback_runs_the_first_round(
         gate: Duration::from_millis(500),
         debounce: Duration::from_millis(50),
         debounce_max: Duration::from_millis(200),
+        active: Duration::from_millis(50),
         periodic: Duration::from_millis(100),
         backoff_min: Duration::from_millis(50),
         backoff_max: Duration::from_millis(100),
@@ -2989,7 +2992,17 @@ async fn a_new_device_pulls_snapshot_parts_newest_first_with_progress() {
 
     let mut c = Dev::new("C", &cloud, &new_clock(), Platform::Desktop).await;
     c.join_code(&code).await.unwrap();
+    cloud.clear_calls();
     c.enable_conv_tier().await;
+    assert_eq!(
+        cloud
+            .calls()
+            .iter()
+            .filter(|s| s.starts_with("get ") && s.ends_with("/manifest.msync"))
+            .count(),
+        1,
+        "同一份检查点清单只下载一次"
+    );
 
     // 三段会话全部到齐，消息完整
     for (i, id) in ids.iter().enumerate() {
@@ -3434,6 +3447,7 @@ struct ProbingBackend {
     parallel: usize,
     inflight: std::sync::atomic::AtomicUsize,
     max_inflight: std::sync::atomic::AtomicUsize,
+    max_lists: std::sync::atomic::AtomicUsize,
     /// 读它一律当不存在。
     swallowed: Mutex<Option<String>>,
 }
@@ -3445,6 +3459,7 @@ impl ProbingBackend {
             parallel,
             inflight: std::sync::atomic::AtomicUsize::new(0),
             max_inflight: std::sync::atomic::AtomicUsize::new(0),
+            max_lists: std::sync::atomic::AtomicUsize::new(0),
             swallowed: Mutex::new(None),
         }
     }
@@ -3456,7 +3471,12 @@ impl SyncStorage for ProbingBackend {
         &self,
         dir: &str,
     ) -> Result<Vec<super::storage::RemoteEntry>, super::storage::StorageError> {
-        self.inner.list(dir).await
+        let n = self.inflight.fetch_add(1, Ordering::SeqCst) + 1;
+        self.max_lists.fetch_max(n, Ordering::SeqCst);
+        tokio::task::yield_now().await;
+        let result = self.inner.list(dir).await;
+        self.inflight.fetch_sub(1, Ordering::SeqCst);
+        result
     }
     async fn get(&self, path: &str) -> Result<Option<Vec<u8>>, super::storage::StorageError> {
         if self.swallowed.lock().as_deref() == Some(path) {
@@ -3490,20 +3510,26 @@ impl super::backends::Backend for ProbingBackend {}
 #[test]
 fn a_round_reads_one_slice_in_order_and_the_byte_cap_stops_where_it_no_longer_fits() {
     use super::engine::select_round;
-    let pending: Vec<u64> = (1..=3000).collect();
+    let pending: Vec<_> = (1..=3000).map(|seq| (seq, 100)).collect();
     // 段数切片：切满为止，顺序不变
-    let picked = select_round(&pending, |_| 100, 1024);
+    let picked = select_round(&pending, 1024);
     assert_eq!(picked.len(), 1024);
     assert_eq!(picked.first(), Some(&1));
     assert_eq!(picked.last(), Some(&1024));
     // 切片用不完就全读
-    assert_eq!(select_round(&[7u64, 9, 12], |_| 100, 1024), vec![7, 9, 12]);
+    assert_eq!(
+        select_round(&[(7, 100), (9, 100), (12, 100)], 1024),
+        vec![7, 9, 12]
+    );
     // 字节封顶：每段 1 MiB，64 MiB 装满就停，后面的留给下一轮
     let mib: u64 = 1024 * 1024;
-    assert_eq!(select_round(&pending, |_| mib, 1024).len(), 64);
+    let large: Vec<_> = (1..=3000).map(|seq| (seq, mib)).collect();
+    assert_eq!(select_round(&large, 1024).len(), 64);
     // 第一段无条件收：超大文件不会让游标永远卡在它前面
-    let huge_first = |seq: u64| if seq == 5 { 999 * mib } else { 1 };
-    assert_eq!(select_round(&[5u64, 6, 7], huge_first, 1024), vec![5]);
+    assert_eq!(
+        select_round(&[(5, 999 * mib), (6, 1), (7, 1)], 1024),
+        vec![5]
+    );
 }
 
 /// 对端的段比一片多：第一轮读满就收工并挂「还有剩余」，游标不跳段；第二轮接着读完。
@@ -3608,6 +3634,7 @@ async fn the_actor_keeps_catching_up_without_waiting_for_the_periodic_timer() {
         gate: Duration::from_millis(100),
         debounce: Duration::from_millis(60),
         debounce_max: Duration::from_millis(400),
+        active: Duration::from_secs(600),
         periodic: Duration::from_secs(600),
         backoff_min: Duration::from_millis(50),
         backoff_max: Duration::from_millis(200),

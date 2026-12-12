@@ -1195,21 +1195,14 @@ impl ConvStreamDriver {
         &mut self,
         remote: &dyn StreamRemote,
         seq: u64,
+        sealed_manifest: &[u8],
     ) -> Result<SnapshotApplied, AppError> {
         let root = self
             .snapshot_cache_root()
             .ok_or_else(|| AppError::Other("同步状态目录不可用，无法暂存检查点".into()))?;
         let dir = format::committed_snapshot_dir(remote.peer(), seq);
-        let Some(sealed_manifest) = remote.get(&format!("{dir}/manifest.msync")).await? else {
-            // 包正在上传时不存在提交清单：既不是损坏，也绝不是应用成功。
-            return Ok(SnapshotApplied::Incomplete);
-        };
-        let manifest_plain = remote.open(
-            StreamFileKind::SnapshotIndex,
-            seq,
-            None,
-            &sealed_manifest,
-        )?;
+        let manifest_plain =
+            remote.open(StreamFileKind::SnapshotIndex, seq, None, sealed_manifest)?;
         let manifest_sha256 = super::sha256_hex(&manifest_plain);
         let manifest: SnapshotManifest = serde_json::from_slice(&manifest_plain)
             .map_err(|e| AppError::Other(format!("对话检查点清单无法解析：{e}")))?;
@@ -1577,8 +1570,10 @@ impl StreamDriver for ConvStreamDriver {
             "{}/manifest.msync",
             format::committed_snapshot_dir(remote.peer(), index_seq)
         );
-        if remote.get(&checkpoint).await?.is_some() {
-            return self.apply_committed_snapshot(remote, index_seq).await;
+        if let Some(manifest) = remote.get(&checkpoint).await? {
+            return self
+                .apply_committed_snapshot(remote, index_seq, &manifest)
+                .await;
         }
         let dir = format::snapshot_dir(remote.peer(), RemoteStream::Conv, index_seq);
         let index_path = format!("{dir}/index.msync");

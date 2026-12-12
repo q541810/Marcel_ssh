@@ -14,6 +14,7 @@ use std::ops::Bound;
 use std::sync::Arc;
 
 use async_trait::async_trait;
+use futures::StreamExt;
 use serde_json::Value;
 use zeroize::Zeroizing;
 
@@ -34,6 +35,7 @@ use super::super::engine::{plain_error, rfc3339_from_ms, ApplyMode, SharedView, 
 use super::super::history::{change_records, source_label, ChangeCtx, HistoryRecord};
 use super::super::join::{reconcile_connections, remap_connection_refs};
 use super::super::ledger::Ledger;
+use super::super::pull::{list_round, PeerFiles, PeerListings, PullReport};
 use super::super::sources::{AdapterUpdate, GuardWarning, SourceAdapter};
 use super::super::store::{Cursor, LedgerFiles, StreamName, StreamState};
 use super::super::types::JoinStrategy;
@@ -46,13 +48,6 @@ use crate::error::AppError;
 
 /// 一个增量段最多装多少条 op（超过的拆成多个段，免得单个文件大到传不动）。与一期相同。
 pub const MAX_OPS_PER_SEGMENT: usize = 4000;
-
-/// 一次拉取的结果。
-#[derive(Default)]
-pub struct PullReport {
-    pub needs_upgrade: bool,
-    pub soft_errors: Vec<String>,
-}
 
 pub enum PullError {
     /// 网络 / 认证 / 权限：整轮失败，退避重试。
@@ -205,24 +200,31 @@ impl<'a> ConfigStreamDriver<'a> {
     // 拉取
     // ═══════════════════════════════════════════════════════════════════
 
-    pub async fn pull(&mut self, backend: &Arc<dyn Backend>) -> Result<PullReport, AppError> {
+    /// 加入时只有配置流，和日常轮次共用目录查询与拉取逻辑。
+    pub(in crate::sync) async fn pull(
+        &mut self,
+        backend: &Arc<dyn Backend>,
+    ) -> Result<PullReport, AppError> {
+        let mut dirs = list_round(backend, &self.ledger.st, &[StreamName::Config]).await;
+        self.pull_listed(
+            backend,
+            dirs.remove(&StreamName::Config).expect("配置流已登记"),
+        )
+        .await
+    }
+
+    pub(in crate::sync) async fn pull_listed(
+        &mut self,
+        backend: &Arc<dyn Backend>,
+        listings: PeerListings,
+    ) -> Result<PullReport, AppError> {
         let mut report = PullReport::default();
-        let entries = backend
-            .list(format::DEVICES_DIR)
-            .await
-            .map_err(storage_err)?;
-        let mut devices: Vec<String> = entries
-            .into_iter()
-            .filter(|e| {
-                e.is_dir
-                    && format::is_valid_device_id(&e.name)
-                    && e.name != self.ledger.st.device_id
-            })
-            .map(|e| e.name)
-            .collect();
-        devices.sort();
-        for device in devices {
-            match self.pull_device(backend, &device).await {
+        for listing in listings {
+            let result = match listing {
+                Ok(files) => self.pull_device(backend, files, &mut report).await,
+                Err(e) => Err(PullError::Hard(storage_err(e))),
+            };
+            match result {
                 Ok(()) => {}
                 Err(PullError::Hard(e)) => {
                     // 已读到的部分先落盘（镜像先于游标），下一轮接着来
@@ -255,61 +257,50 @@ impl<'a> ConfigStreamDriver<'a> {
     async fn pull_device(
         &mut self,
         backend: &Arc<dyn Backend>,
-        device: &str,
+        files: PeerFiles,
+        report: &mut PullReport,
     ) -> Result<(), PullError> {
-        let files = backend
-            .list(&format::device_dir(device))
-            .await
-            .map_err(|e| PullError::Hard(storage_err(e)))?;
-        let mut snaps: Vec<u64> = Vec::new();
-        let mut segs: Vec<u64> = Vec::new();
-        // 只处理文件：子目录（conv / sec / blob）对配置流只是老版本不认识的目录项，安静跳过。
-        for f in files.iter().filter(|f| !f.is_dir) {
-            match format::parse_file_name(&f.name) {
-                Some((FileKind::Snapshot, seq)) => snaps.push(seq),
-                Some((FileKind::Segment, seq)) => segs.push(seq),
-                None => {}
-            }
-        }
-        snaps.sort_unstable();
-        segs.sort_unstable();
-
-        let mut cursor = self.ledger.cursor(device);
+        let PeerFiles {
+            device,
+            mut cursor,
+            snapshot,
+            segments,
+        } = files;
+        let device = device.as_str();
         let wall = self.now_ms();
 
-        // 有比游标新的快照：先读最新那个（整份镜像合并），再读其后的增量段
-        if let Some(&latest) = snaps.last() {
-            if latest > cursor.seg {
-                let path = format::file_path(device, FileKind::Snapshot, latest);
-                let Some(bytes) = backend
-                    .get(&path)
-                    .await
-                    .map_err(|e| PullError::Hard(storage_err(e)))?
-                else {
-                    return Ok(()); // 列出来又读不到（对方正在压缩）：下一轮重新列
-                };
-                let dk = self
-                    .dk
-                    .as_ref()
-                    .ok_or_else(|| PullError::Hard(missing_data_key()))?;
-                let snap = format::decode_snapshot(dk, device, latest, &bytes)
-                    .map_err(|e| self.classify(device, e))?;
-                self.ledger.ingest_snapshot(&snap, wall, rfc3339_from_ms);
-                cursor = Cursor::snapshot(latest);
-                self.ledger.set_cursor(device, cursor.clone());
-            }
-        }
-
-        for seq in segs {
-            if seq <= cursor.seg {
-                continue;
-            }
-            let path = format::file_path(device, FileKind::Segment, seq);
+        // 先完整吸收快照，才读它之后的增量段。
+        if let Some(latest) = snapshot {
+            let path = format::file_path(device, FileKind::Snapshot, latest);
             let Some(bytes) = backend
                 .get(&path)
                 .await
                 .map_err(|e| PullError::Hard(storage_err(e)))?
             else {
+                return Ok(()); // 列出来又读不到（对方正在压缩）：下一轮重新列
+            };
+            let dk = self
+                .dk
+                .as_ref()
+                .ok_or_else(|| PullError::Hard(missing_data_key()))?;
+            let snap = format::decode_snapshot(dk, device, latest, &bytes)
+                .map_err(|e| self.classify(device, e))?;
+            self.ledger.ingest_snapshot(&snap, wall, rfc3339_from_ms);
+            cursor = Cursor::snapshot(latest);
+            self.ledger.set_cursor(device, cursor.clone());
+            report.received = true;
+        }
+
+        // 并发取密文，按序解密、校验、推进游标。前一段读不到时不能吸收后面的段。
+        let downloads = futures::stream::iter(segments)
+            .map(|(seq, _)| async move {
+                let path = format::file_path(device, FileKind::Segment, seq);
+                (seq, backend.get(&path).await)
+            })
+            .buffered(backend.parallel_reads().max(1));
+        futures::pin_mut!(downloads);
+        while let Some((seq, result)) = downloads.next().await {
+            let Some(bytes) = result.map_err(|e| PullError::Hard(storage_err(e)))? else {
                 return Ok(());
             };
             let dk = self
@@ -321,6 +312,7 @@ impl<'a> ConfigStreamDriver<'a> {
             self.ledger.ingest_segment(&seg, wall, rfc3339_from_ms);
             cursor.seg = seq;
             self.ledger.set_cursor(device, cursor.clone());
+            report.received = true;
         }
         Ok(())
     }

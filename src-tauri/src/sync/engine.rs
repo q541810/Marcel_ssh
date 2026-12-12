@@ -31,13 +31,13 @@ use super::backends::{Backend, BackendFactory};
 use super::core::crypto::{self, DataKey, FileKind, RecoveryKey};
 use super::core::format::{
     self, decode_sync_code, encode_snapshot, encode_sync_code, file_path, is_valid_device_id,
-    new_device_id, parse_device_rel_path, RemoteFileKind, SyncCodePayload, SyncMeta, DEVICES_DIR,
-    META_FILE,
+    new_device_id, SyncCodePayload, SyncMeta, DEVICES_DIR, META_FILE,
 };
 use super::core::{DeviceInfo, Platform};
 use super::history::HistoryStore;
 use super::join::{HostKeyBundle, SftpBundle};
 use super::ledger::Ledger;
+use super::pull::{list_round, PeerFiles, PeerListings, PullReport};
 use super::rows::AliasMap;
 use super::secrets::SyncSecretStore;
 use super::sources::SourceAdapter;
@@ -161,16 +161,6 @@ pub enum JoinSpec {
     },
 }
 
-/// 一次拉取的结果。
-#[derive(Default)]
-pub struct PullReport {
-    pub needs_upgrade: bool,
-    pub soft_errors: Vec<String>,
-    /// 这一轮把选中的增量段**全部**读完之后，对端目录里还有更新的段：下一轮要紧接着来。
-    /// 只在完整读完一片时为真——中途断了（对方正在写 / 坏段）不算，否则会对着同一个坏文件空转。
-    pub follow_up: bool,
-}
-
 /// 给人看的错误文案（不带 `Config error:` 之类的英文前缀）。
 pub fn plain_error(e: &AppError) -> String {
     match e {
@@ -217,25 +207,17 @@ fn remote_stream_of(name: StreamName) -> format::RemoteStream {
 /// 这一轮要读的段：按序号升序、最多 `max_segments` 段，密文合计不超过
 /// [`MAX_SEGMENT_BYTES_PER_PEER_ROUND`]。第一段无条件算进来（否则一个超大文件会让游标永远
 /// 卡在它前面），之后遇到装不下的就停，它和后面的都留给下一轮。纯函数，单测直接钉。
-pub(super) fn select_round(
-    pending: &[u64],
-    sealed_len: impl Fn(u64) -> u64,
-    max_segments: usize,
-) -> Vec<u64> {
+pub(super) fn select_round(pending: &[(u64, u64)], max_segments: usize) -> Vec<u64> {
     let mut budget = 0u64;
-    pending
-        .iter()
-        .copied()
-        .take(max_segments)
-        .take_while(|seq| {
-            let size = sealed_len(*seq);
-            let fits = budget == 0 || budget + size <= MAX_SEGMENT_BYTES_PER_PEER_ROUND;
-            if fits {
-                budget += size;
-            }
-            fits
-        })
-        .collect()
+    let mut selected = Vec::new();
+    for &(seq, size) in pending.iter().take(max_segments) {
+        budget = budget.saturating_add(size);
+        if !selected.is_empty() && budget > MAX_SEGMENT_BYTES_PER_PEER_ROUND {
+            break;
+        }
+        selected.push(seq);
+    }
+    selected
 }
 
 /// 拉增量段的进度：「正在补齐 …」，以及已接收 / 全部待接收的密文字节。
@@ -277,6 +259,8 @@ pub struct SyncEngine {
     pending_segments: BTreeMap<StreamName, Vec<Vec<u8>>>,
     /// 刚跑完的这一轮拉满了、对端还有剩余（见 [`SyncEngine::take_follow_up`]）。
     follow_up: bool,
+    /// 只有成功传过数据才需要提早复查。仅在本轮有效，不写入账本。
+    transferred: bool,
 }
 
 impl SyncEngine {
@@ -321,6 +305,7 @@ impl SyncEngine {
             drivers: BTreeMap::new(),
             pending_segments: BTreeMap::new(),
             follow_up: false,
+            transferred: false,
         };
         engine.refresh_view();
         engine
@@ -334,6 +319,10 @@ impl SyncEngine {
     /// 要不要紧接着排，不等周期计时。只有成功的一轮才该问它（失败走退避重试）。
     pub fn take_follow_up(&mut self) -> bool {
         std::mem::take(&mut self.follow_up)
+    }
+
+    pub fn take_transferred(&mut self) -> bool {
+        std::mem::take(&mut self.transferred)
     }
 
     fn now_ms(&self) -> u64 {
@@ -590,6 +579,7 @@ impl SyncEngine {
         self.stream_errors.clear();
         self.pending_segments.clear();
         self.follow_up = false;
+        self.transferred = false;
         self.build_drivers(None);
 
         let enabled: Vec<StreamName> = StreamName::ALL
@@ -650,13 +640,20 @@ impl SyncEngine {
         }
 
         let mut defer_secret_merge = false;
-        // 3. 拉取：每条开着的流各自读对端文件、吸收进自己的镜像。
-        for name in &enabled {
-            if failed.contains(name) {
-                continue;
-            }
-            match self.pull_stream(*name, &backend, &dk).await {
+        // 3. 各条流共用一次设备发现，目录并发读，吸收和记账仍按原顺序逐条进行。
+        let pulling: Vec<_> = enabled
+            .iter()
+            .copied()
+            .filter(|n| {
+                !failed.contains(n) && (*n == StreamName::Config || self.drivers.contains_key(n))
+            })
+            .collect();
+        let mut dirs = list_round(&backend, &self.ledger.st, &pulling).await;
+        for name in &pulling {
+            let listings = dirs.remove(name).expect("拉取前已登记");
+            match self.pull_stream(*name, &backend, &dk, listings).await {
                 Ok(report) => {
+                    self.transferred |= report.received;
                     if *name == StreamName::Sec && self.ledger.st.stream(*name).merge_pending {
                         defer_secret_merge = report.follow_up
                             || report.needs_upgrade
@@ -927,7 +924,10 @@ impl SyncEngine {
     ) -> Result<(), AppError> {
         if name == StreamName::Config {
             let mut driver = self.config_driver(Some(dk.clone()));
-            return driver.upload_outbox(backend).await;
+            let pending = driver.has_pending();
+            driver.upload_outbox(backend).await?;
+            self.transferred |= pending;
+            return Ok(());
         }
         let segments = self.pending_segments.remove(&name).unwrap_or_default();
         if segments.is_empty() {
@@ -942,6 +942,7 @@ impl SyncEngine {
             .upload_segments_with(name, &mut driver, &segments, backend, dk)
             .await;
         self.drivers.insert(name, driver);
+        self.transferred |= outcome.is_ok();
         outcome
     }
 
@@ -986,169 +987,71 @@ impl SyncEngine {
         name: StreamName,
         backend: &Arc<dyn Backend>,
         dk: &DataKey,
+        listings: PeerListings,
     ) -> Result<PullReport, AppError> {
         if name == StreamName::Config {
             let mut driver = self.config_driver(Some(dk.clone()));
-            let report = driver.pull(backend).await?;
-            // 配置流的段不多，一轮全读完，没有「读满还剩」这回事。
-            return Ok(PullReport {
-                needs_upgrade: report.needs_upgrade,
-                soft_errors: report.soft_errors,
-                follow_up: false,
-            });
+            return driver.pull_listed(backend, listings).await;
         }
-        self.pull_generic_stream(name, backend, dk).await
-    }
 
-    /// conv / sec 的通用拉取：列 `devices/` → 每台对端设备 → 该流的目录。
-    /// 已有检查点的设备优先顺序读增量；快照用于首次加入 / 检查点无效，不再看到就整包下载。
-    /// 驱动只接受明文，AAD / 解密封装由 [`BackendStreamRemote`] 做。
-    async fn pull_generic_stream(
-        &mut self,
-        name: StreamName,
-        backend: &Arc<dyn Backend>,
-        dk: &DataKey,
-    ) -> Result<PullReport, AppError> {
         let mut report = PullReport::default();
-        if !self.drivers.contains_key(&name) {
-            return Ok(report);
-        }
-        let entries = backend.list(DEVICES_DIR).await.map_err(storage_err)?;
-        let mut devices: Vec<String> = entries
-            .into_iter()
-            .filter(|e| {
-                e.is_dir && is_valid_device_id(&e.name) && e.name != self.ledger.st.device_id
-            })
-            .map(|e| e.name)
-            .collect();
-        devices.sort();
+        for listing in listings {
+            let PeerFiles {
+                device,
+                mut cursor,
+                snapshot,
+                segments,
+            } = listing.map_err(storage_err)?;
 
-        for device in devices {
-            let dir = name.remote_dir(&device);
-            let files = backend.list(&dir).await.map_err(storage_err)?;
-            let mut segs: Vec<u64> = Vec::new();
-            let mut snaps: Vec<u64> = Vec::new();
-            for f in files.iter().filter(|f| !f.is_dir) {
-                match parse_device_rel_path(&format!("{dir}/{}", f.name)) {
-                    Some(p) if p.kind == RemoteFileKind::Segment => segs.push(p.seq),
-                    Some(p) if p.kind == RemoteFileKind::Snapshot => snaps.push(p.seq),
-                    _ => {}
-                }
-            }
-            // 分包快照：新版 checkpoint 目录先读 manifest，旧版 snap 目录仍兼容。
-            let mut checkpoint_snaps: Vec<u64> = Vec::new();
-            let mut legacy_snaps: Vec<u64> = Vec::new();
-            for f in files.iter().filter(|f| f.is_dir) {
-                if let Some(num) = f.name.strip_prefix("checkpoint-") {
-                    if !num.is_empty() && num.bytes().all(|b| b.is_ascii_digit()) {
-                        if let Ok(seq) = num.parse::<u64>() {
-                            checkpoint_snaps.push(seq);
+            if let Some(latest) = snapshot {
+                let remote =
+                    BackendStreamRemote::new(backend.clone(), dk.clone(), device.clone(), name);
+                let outcome = self
+                    .drivers
+                    .get_mut(&name)
+                    .expect("上面查过")
+                    .apply_snapshot(&remote, latest)
+                    .await;
+                match outcome {
+                    Ok(SnapshotApplied::Complete(applied)) => {
+                        report.received = true;
+                        self.record_stream_applied(name, &applied);
+                        cursor = Cursor::snapshot(latest);
+                        self.set_stream_cursor(name, &device, cursor.clone());
+                        // 游标落盘后才允许驱动清理已校验的密文暂存。
+                        self.ledger.flush(&self.files)?;
+                        if let Some(driver) = self.drivers.get_mut(&name) {
+                            driver.ack_snapshot(&device, latest).await?;
                         }
                     }
-                } else if let Some(num) = f.name.strip_prefix("snap-") {
-                    if !num.is_empty() && num.bytes().all(|b| b.is_ascii_digit()) {
-                        if let Ok(seq) = num.parse::<u64>() {
-                            legacy_snaps.push(seq);
-                        }
+                    Ok(SnapshotApplied::Incomplete | SnapshotApplied::Unsupported) => {
+                        report.soft_errors.push(format!(
+                            "读取「{device}」的快照失败：快照尚未完整发布，请等待对端完成上传"
+                        ));
+                        continue;
                     }
-                }
-            }
-            checkpoint_snaps.sort_unstable();
-            legacy_snaps.sort_unstable();
-            segs.sort_unstable();
-            snaps.sort_unstable();
-
-            let mut cursor = self
-                .ledger
-                .st
-                .stream(name)
-                .cursors
-                .get(&device)
-                .cloned()
-                .unwrap_or_default();
-
-            // 已建立游标的设备只读连续增量。首次加入才在「已提交检查点 / 旧快照」中选最新。
-            if !cursor.initialized {
-                let checkpoint = checkpoint_snaps.last().copied();
-                let legacy = snaps.last().copied().into_iter().chain(legacy_snaps.last().copied()).max();
-                let latest = match (checkpoint, legacy) {
-                    (Some(new), Some(old)) => Some(new.max(old)),
-                    (new, old) => new.or(old),
-                };
-                if let Some(latest) = latest.filter(|latest| *latest > cursor.seg) {
-                    let remote = BackendStreamRemote::new(
-                        backend.clone(),
-                        dk.clone(),
-                        device.clone(),
-                        name,
-                    );
-                    let outcome = self
-                        .drivers
-                        .get_mut(&name)
-                        .expect("上面查过")
-                        .apply_snapshot(&remote, latest)
-                        .await;
-                    match outcome {
-                        Ok(SnapshotApplied::Complete(applied)) => {
-                            self.record_stream_applied(name, &applied);
-                            cursor = Cursor::snapshot(latest);
-                            self.set_stream_cursor(name, &device, cursor.clone());
-                            // 游标落盘后才允许驱动清理已校验的密文暂存。
-                            self.ledger.flush(&self.files)?;
-                            if let Some(driver) = self.drivers.get_mut(&name) {
-                                driver.ack_snapshot(&device, latest).await?;
-                            }
+                    Err(e) => {
+                        let text = plain_error(&e);
+                        if text.contains("升级") {
+                            report.needs_upgrade = true;
+                        } else {
+                            report
+                                .soft_errors
+                                .push(format!("读取「{device}」的快照失败：{text}"));
                         }
-                        Ok(SnapshotApplied::Incomplete | SnapshotApplied::Unsupported) => {
-                            report.soft_errors.push(format!(
-                                "读取「{device}」的快照失败：快照尚未完整发布，请等待对端完成上传"
-                            ));
-                            continue;
-                        }
-                        Err(e) => {
-                            let text = plain_error(&e);
-                            if text.contains("升级") {
-                                report.needs_upgrade = true;
-                            } else {
-                                report
-                                    .soft_errors
-                                    .push(format!("读取「{device}」的快照失败：{text}"));
-                            }
-                            continue;
-                        }
+                        continue;
                     }
                 }
             }
 
-            let pending = segs
-                .into_iter()
-                .filter(|seq| *seq > cursor.seg)
-                .collect::<Vec<_>>();
-            let total = pending.len();
-            // 列目录时已经拿到每个段的密文大小：查表，别再对每一段把整个目录线性扫一遍
-            // （对端攒了几千段时那是「几千 × 几千」次字符串比较）。
-            let sealed_len: BTreeMap<u64, u64> = files
-                .iter()
-                .filter(|f| !f.is_dir)
-                .filter_map(
-                    |f| match parse_device_rel_path(&format!("{dir}/{}", f.name)) {
-                        Some(p) if p.kind == RemoteFileKind::Segment => Some((p.seq, f.size)),
-                        _ => None,
-                    },
-                )
-                .collect();
+            let total = segments.len();
             // 读多少路由存储适配器说了算；一片 = 每路 SEGMENTS_PER_READ_SLOT 段。
             let parallel = backend.parallel_reads().max(1);
-            let selected = select_round(
-                &pending,
-                |seq| sealed_len.get(&seq).copied().unwrap_or(0),
-                parallel * SEGMENTS_PER_READ_SLOT,
-            );
+            let selected = select_round(&segments, parallel * SEGMENTS_PER_READ_SLOT);
             let selected_len = selected.len();
-            let total_bytes = pending
+            let total_bytes = segments
                 .iter()
-                .map(|seq| sealed_len.get(seq).copied().unwrap_or(0))
-                .sum::<u64>();
+                .fold(0u64, |n, (_, size)| n.saturating_add(*size));
             if selected_len > 0 {
                 self.report_progress(name, segment_progress(name, 0, total, (0, total_bytes)));
             }
@@ -1236,8 +1139,9 @@ impl SyncEngine {
             if processed > 0 && processed == selected_len && selected_len < total {
                 report.follow_up = true;
             }
-            if files.iter().all(|f| f.is_dir || parse_device_rel_path(&format!("{dir}/{}", f.name)).is_none()) {
-                // 对端尚无内容也算追平：等它第一段出现时走增量，不必等待快照。
+            report.received |= processed > 0;
+            if total == 0 && !cursor.initialized {
+                // 第一次看到空目录也算建立了基线。临时空列表或只剩快照不能把旧游标退回 0。
                 self.set_stream_cursor(name, &device, Cursor::at(0));
             }
             self.ledger.flush(&self.files)?;

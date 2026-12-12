@@ -6,8 +6,8 @@
 //! - 引擎 [`SyncEngine`] 被 actor **独占**，同一时刻只跑一轮同步（命令 / 定时 / 本机改动都排队）；
 //! - 命令层不碰引擎：「读」（状态、设备、同步记录）直接读 [`SharedView`]，不用等一轮同步跑完；
 //!   「写」（开启 / 加入 / 立即同步 / 停止……）发命令给 actor 并等回执；
-//! - 触发：前端第一次 `sync_now`（或 15 秒兜底）后首轮；之后每 60 秒一轮；本机配置变了
-//!   （订阅 `DataChangeBus`）2 秒防抖后捕获并上传；失败按 5 秒 → 5 分钟指数退避；
+//! - 触发：前端第一次 `sync_now`（或 15 秒兜底）后首轮；有数据往来时提前复查，空闲后逐步放缓；
+//!   本机改动（订阅 `DataChangeBus`）防抖后捕获并上传；失败按 5 秒 → 5 分钟指数退避；
 //!   一轮把对端的增量段读满了、还有剩余时，1 秒后紧接着下一轮（落后几千段不用一分多钟一批地追）。
 //!
 //! **启动后不立刻落地**：首轮要等前端订阅好 `sync-data-applied` 之后（前端 `initSync` 订阅完会调
@@ -688,7 +688,7 @@ async fn actor_loop(
             change = changes.recv(), if changes_open => {
                 match change {
                     Ok(c) => {
-                        if c.source.sync_trigger() && engine.enabled() {
+                        if c.source.sync_trigger() && engine.enabled() && engine.tier_enabled(c.source.tier()) {
                             sched.on_local_change(Instant::now());
                         }
                     }
@@ -726,8 +726,13 @@ async fn sleep_until_opt(t: Option<Instant>) {
 fn finish_round(engine: &mut SyncEngine, sched: &mut Scheduler, kind: RoundKind, ok: bool) {
     let now = Instant::now();
     sched.after_round(kind, ok, now);
-    if ok && engine.take_follow_up() {
-        sched.follow_up_soon(now);
+    if ok {
+        if engine.take_transferred() {
+            sched.after_transfer(now);
+        }
+        if engine.take_follow_up() {
+            sched.follow_up_soon(now);
+        }
     }
 }
 
