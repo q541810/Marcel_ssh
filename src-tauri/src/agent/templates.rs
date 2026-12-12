@@ -5,7 +5,7 @@
 //! | 段 | 来源 | 门控 | 送达方式 |
 //! |---|---|---|---|
 //! | 角色 | `templates/agent/角色.hbs` | 无条件 | system prompt |
-//! | 任务验收 | `templates/agent/角色.hbs` | Agent / Auto（含执行型子 agent，按 current_mode 门控） | system prompt |
+//! | 完成任务前的检查 | `templates/agent/角色.hbs` | Agent / Auto（含执行型子 agent，按 current_mode 门控） | system prompt |
 //! | 子 agent 角色约束 | `templates/agent/子agent_只读.hbs`、`子agent_执行.hbs` | 仅子 agent | system prompt（经 `prompt_extra`） |
 //! | 子 agent 向主 agent 交回（`hand_back` 的用法规则；子 agent 没有 `ask_user`） | `templates/agent/子agent_交回.hbs`（partial，由上面两份引用，本机子 agent 同） | 仅子 agent | 随上一行送达 |
 //! | 本机子 agent 环境 | `templates/agent/本机子agent.hbs` | 仅本机子 agent（`AgentRole::LocalSub`） | system prompt（经 `prompt_extra`） |
@@ -60,7 +60,7 @@
 //!
 //! - 运行模式（「当前处于哪档」由 `render_agent_prompt` 的 `mode` 参数渲染，Plan 留空、由规划模式段声明）/ 需求澄清 / ask_user（干活途中弹窗，卡片须自足）与 suggest_next（做完后的不阻塞小建议卡片，Plan 与 Agent/Auto 都有；选项可带 mode，Plan 规划完靠它让用户一键切到执行模式）/ 沟通风格 / 结论放哪 / 文件路径写成可点击链接的约定（前端按 `remote:` / `local:` 解析，文件交付只靠它）/ 风险分级 / 上下文管理 / 收尾
 //!   → `templates/agent/沟通.hbs`（仅主 agent，见 `render_agent_prompt` 的 `audience` 门控）
-//! - 人设、规则优先级、语言与风格、主动性、做事方式、任务验收、命令规范、文档同步、临时文件清理、
+//! - 人设、规则优先级、语言与风格、主动性、做事方式（含重复尝试无进展时的处理）、完成任务前的检查、命令规范、文档同步、临时文件清理、
 //!   后台作业、停止命令与残余进程 → `templates/agent/角色.hbs`（各段用无编号标题，
 //!   不要在文本里写「第 N 节」式交叉引用：段落会按门控增减）
 //! - **工具作用在哪一侧**（远端 / 用户本机 / 两端 / 应用内）→ 各工具自己的
@@ -387,7 +387,15 @@ mod tests {
         ] {
             for mode in [AgentMode::Agent, AgentMode::Auto, AgentMode::Plan] {
                 let prompt = build_mode(&vars, false, &[], mode.clone(), audience);
-                assert_eq!(prompt.contains("## 任务验收"), mode != AgentMode::Plan);
+                assert!(prompt.contains("连续尝试没有新信息或进展"));
+                for guidance in [
+                    "## 完成任务前的检查",
+                    "在内部核对后直接交付",
+                    "混合任务只验证操作部分",
+                    "只检查了部分范围",
+                ] {
+                    assert_eq!(prompt.contains(guidance), mode != AgentMode::Plan);
+                }
                 assert_eq!(
                     prompt.contains("关键结论简述依据"),
                     audience == ToolAudience::Main
@@ -477,8 +485,9 @@ mod tests {
         let prompt = build(&vars, false, &[], false);
         assert!(prompt.contains("## 与用户沟通"));
         assert!(prompt.contains("先说结论"));
-        // 回合折叠：结论必须落在最后一条不含工具调用的回复里。
-        assert!(prompt.contains("最后一条不含工具调用的回复"));
+        // suggest_next 和完整结论在同一条回复里，不能等卡片结束后再补。
+        assert!(prompt.contains("在同一条回复中先写完整结论再放卡片"));
+        assert!(prompt.contains("计划、分析或建议时，给出内容即可收尾"));
         assert!(prompt.contains("## 上下文管理"));
         assert!(prompt.contains("## 收尾"));
 
