@@ -16,6 +16,7 @@ tauri-build = { version = "^2", features = [] }
 
 
 [dependencies]
+tempfile = "^3"
 tauri = { version = "^2", features = ["tray-icon", "unstable", "protocol-asset"] }
 tauri-plugin-shell = "^2"
 tauri-plugin-notification = "^2"
@@ -122,7 +123,6 @@ jni = "0.21"
 ndk-context = "0.1"
 
 [dev-dependencies]
-tempfile = "^3"
 tauri = { version = "^2", features = ["test"] }
 # 测试用 tokio 暂停时钟（#[tokio::test(start_paused = true)]），
 # 让「首字超时」这类按秒计的兜底路径可以即时触发而不用真实等待。

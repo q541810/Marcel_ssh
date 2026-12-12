@@ -61,7 +61,7 @@ fn zip_local_folder<F>(
     compression_level: i64,
     cancelled: &AtomicBool,
     mut on_progress: F,
-) -> Result<std::path::PathBuf, AppError>
+) -> Result<std::fs::File, AppError>
 where
     F: FnMut(u64, u64),
 {
@@ -69,9 +69,8 @@ where
     std::fs::create_dir_all(&tmp_dir)
         .map_err(|e| AppError::Ssh(format!("创建临时目录失败: {}", e)))?;
 
-    let zip_path = tmp_dir.join(format!("{}.zip", uuid::Uuid::new_v4()));
-
-    let zip_file = std::fs::File::create(&zip_path)
+    // 压缩和上传共用一个匿名临时文件，出错、取消或正常结束时随句柄关闭自动清理。
+    let zip_file = tempfile::tempfile_in(&tmp_dir)
         .map_err(|e| AppError::Ssh(format!("创建本地zip文件失败: {}", e)))?;
     let mut zip_writer = zip::ZipWriter::new(zip_file);
     let options = zip::write::SimpleFileOptions::default()
@@ -79,59 +78,39 @@ where
         .compression_level(Some(compression_level));
 
     let mut entries: Vec<(String, std::path::PathBuf)> = Vec::new();
-    if let Err(e) = collect_dir_entries(local_path, "", &mut entries) {
-        let _ = std::fs::remove_file(&zip_path);
-        return Err(e);
-    }
-
+    collect_dir_entries(local_path, "", &mut entries)?;
     let total_files = entries.len();
     let mut processed: usize = 0;
 
     for (rel_path, full_path) in &entries {
         if cancelled.load(Ordering::Relaxed) {
-            let _ = std::fs::remove_file(&zip_path);
             return Err(AppError::Ssh("上传已取消".into()));
         }
-
         if full_path.is_dir() {
-            if let Err(e) = zip_writer.add_directory_from_path(Path::new(&rel_path), options) {
-                let _ = std::fs::remove_file(&zip_path);
-                return Err(AppError::Ssh(format!("zip添加目录失败: {}", e)));
-            }
+            zip_writer
+                .add_directory_from_path(Path::new(rel_path), options)
+                .map_err(|e| AppError::Ssh(format!("zip添加目录失败: {e}")))?;
         } else {
-            let file_result = std::fs::File::open(full_path);
-            match file_result {
-                Ok(mut file) => {
-                    if let Err(e) = zip_writer.start_file_from_path(Path::new(&rel_path), options) {
-                        let _ = std::fs::remove_file(&zip_path);
-                        return Err(AppError::Ssh(format!("zip添加文件失败: {}", e)));
-                    }
-                    if let Err(e) = std::io::copy(&mut file, &mut zip_writer) {
-                        let _ = std::fs::remove_file(&zip_path);
-                        return Err(AppError::Ssh(format!("zip写入文件失败: {}", e)));
-                    }
-                }
-                Err(e) => {
-                    let _ = std::fs::remove_file(&zip_path);
-                    return Err(AppError::Ssh(format!(
-                        "打开本地文件失败 {}: {}",
-                        full_path.display(),
-                        e
-                    )));
-                }
-            }
+            let mut file = std::fs::File::open(full_path).map_err(|e| {
+                AppError::Ssh(format!("打开本地文件失败 {}: {e}", full_path.display()))
+            })?;
+            zip_writer
+                .start_file_from_path(Path::new(rel_path), options)
+                .map_err(|e| AppError::Ssh(format!("zip添加文件失败: {e}")))?;
+            std::io::copy(&mut file, &mut zip_writer)
+                .map_err(|e| AppError::Ssh(format!("zip写入文件失败: {e}")))?;
         }
         processed += 1;
         on_progress(processed as u64, total_files as u64);
         log::debug!("zip打包进度: {}/{} ({})", processed, total_files, rel_path);
     }
 
-    if let Err(e) = zip_writer.finish() {
-        let _ = std::fs::remove_file(&zip_path);
-        return Err(AppError::Ssh(format!("zip打包完成失败: {}", e)));
-    }
-
-    Ok(zip_path)
+    let mut file = zip_writer
+        .finish()
+        .map_err(|e| AppError::Ssh(format!("zip打包完成失败: {e}")))?;
+    std::io::Seek::rewind(&mut file)
+        .map_err(|e| AppError::Ssh(format!("重置zip读取位置失败: {e}")))?;
+    Ok(file)
 }
 
 fn collect_dir_entries(
@@ -331,7 +310,7 @@ pub(super) async fn upload_folder_stream(
         });
     }
 
-    let zip_path = tokio::task::spawn_blocking(move || {
+    let zip_file = tokio::task::spawn_blocking(move || {
         zip_local_folder(
             Path::new(&local_path_owned),
             compression_level,
@@ -344,11 +323,11 @@ pub(super) async fn upload_folder_stream(
     .await
     .map_err(|e| AppError::Ssh(format!("zip打包任务失败: {}", e)))??;
 
-    let zip_meta = tokio::fs::metadata(&zip_path).await.map_err(|e| {
-        let _ = std::fs::remove_file(&zip_path);
-        AppError::Ssh(format!("读取zip文件信息失败: {}", e))
-    })?;
-    let total = zip_meta.len();
+    let total = zip_file
+        .metadata()
+        .map_err(|e| AppError::Ssh(format!("读取zip文件信息失败: {e}")))?
+        .len();
+    let mut local_file = tokio::fs::File::from_std(zip_file);
 
     // 打包体积同样不设上限（压缩包大小由目录内容决定，超限与否不再由本机判定）。
     emit_folder_upload_status(&app, &upload_id, "uploading", 0, total);
@@ -363,15 +342,7 @@ pub(super) async fn upload_folder_stream(
             OpenFlags::CREATE | OpenFlags::TRUNCATE | OpenFlags::WRITE,
         )
         .await
-        .map_err(|e| {
-            let _ = tokio::fs::remove_file(&zip_path);
-            AppError::Ssh(format!("创建远程临时文件失败: {}", e))
-        })?;
-
-    let mut local_file = tokio::fs::File::open(&zip_path).await.map_err(|e| {
-        let _ = tokio::fs::remove_file(&zip_path);
-        AppError::Ssh(format!("打开本地zip文件失败: {}", e))
-    })?;
+        .map_err(|e| AppError::Ssh(format!("创建远程临时文件失败: {e}")))?;
 
     let mut buf = vec![0u8; 131072];
     let mut written: u64 = 0;
@@ -429,7 +400,7 @@ pub(super) async fn upload_folder_stream(
     drop(remote_file);
     drop(sftp);
 
-    let _ = tokio::fs::remove_file(&zip_path).await;
+    drop(local_file);
 
     // 收尾：上传之后的每条出口（上传失败/取消、字节数不符、解压失败、超时、
     // 成功）都必须删掉远端临时压缩包。原实现只在「上传失败」时删，成功或
@@ -483,6 +454,21 @@ pub(super) async fn upload_folder_stream(
 #[cfg(test)]
 mod tests {
     use super::{find_name_collisions, folder_upload_percent};
+
+    #[test]
+    fn anonymous_zip_is_ready_to_stream_and_supports_cancellation() {
+        use std::sync::atomic::AtomicBool;
+
+        let source = tempfile::tempdir().unwrap();
+        std::fs::write(source.path().join("test.txt"), b"hello").unwrap();
+        let pack =
+            |cancel| super::zip_local_folder(source.path(), 6, &AtomicBool::new(cancel), |_, _| {});
+        assert!(pack(true).is_err());
+        let mut file = pack(false).unwrap();
+        assert_eq!(std::io::Seek::stream_position(&mut file).unwrap(), 0);
+        let mut archive = zip::ZipArchive::new(file).unwrap();
+        assert_eq!(archive.by_name("test.txt").unwrap().size(), 5);
+    }
 
     #[test]
     fn maps_folder_upload_phases_to_overall_percent() {
