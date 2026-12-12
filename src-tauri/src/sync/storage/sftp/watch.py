@@ -1,5 +1,5 @@
 # Sent over the existing SSH session. No files or services are installed.
-# Only fixed one-byte hints leave this process. All merging stays in the client.
+# Only stream tags and validated device IDs leave this process.
 import ctypes
 import json
 import os
@@ -28,28 +28,28 @@ watches = {}
 header = struct.Struct("iIII")
 
 
-def watch(path, kind):
+def watch(path, kind, device=None):
     wd = libc.inotify_add_watch(fd, path, mask)
     if wd < 0:
         raise OSError(ctypes.get_errno())
-    watches[wd] = (path, kind)
+    watches[wd] = (path, kind, device)
 
 
-def child(parent, kind, name):
+def child(parent, kind, name, device=None):
     path = os.path.join(parent, name)
     if os.path.islink(path) or not os.path.isdir(path):
         return None
     if kind == b"root" and name != own and re.fullmatch(b"[a-zA-Z0-9_-]{1,64}", name):
-        watch(path, b"C")
+        watch(path, b"C", name)
         for sub in (b"conv", b"sec"):
-            child(path, b"C", sub)
+            child(path, b"C", sub, name)
         return b"C"
     if kind == b"C" and name in (b"conv", b"sec"):
         stream = b"D" if name == b"conv" else b"S"
-        watch(path, stream)
+        watch(path, stream, device)
         return stream
     if kind == b"D" and re.fullmatch(b"(checkpoint|snap)-[0-9]+", name):
-        watch(path, b"snapshot")
+        watch(path, b"snapshot", device)
         if any(os.path.isfile(os.path.join(path, n)) for n in (b"manifest.msync", b"index.msync")):
             return b"D"
     return None
@@ -81,21 +81,25 @@ while True:
             sys.exit(1)
         if wd not in watches:
             continue
-        parent, kind = watches[wd]
+        parent, kind, device = watches[wd]
+        hint = None
         if flags & (DELETE_SELF | IGNORED):
             watches.pop(wd)
             if kind == b"root":
                 sys.exit(1)
         elif flags & ISDIR:
             # The first file may already exist before the child watch is installed.
-            hint = child(parent, kind, name)
-            if hint:
-                hints.add(hint)
+            hint = child(parent, kind, name, device)
         # Publishing a temporary file with link/unlink produces CREATE, not MOVED_TO.
         elif flags & (CLOSE_WRITE | MOVED_TO | CREATE):
             if kind == b"snapshot" and name in (b"manifest.msync", b"index.msync"):
-                hints.add(b"D")
+                hint = b"D"
             elif kind in (b"C", b"D", b"S") and re.fullmatch(b"(seg|snap)-[0-9]+[.]msync", name):
-                hints.add(kind)
+                hint = kind
+        if hint:
+            # A newly created device can already have files in several streams.
+            hints.add(b"@" + hint + bytes([len(device)]) + device if device else hint)
     if hints:
-        os.write(1, b"".join(hints))
+        pending = memoryview(b"".join(hints))
+        while pending:
+            pending = pending[os.write(1, pending):]

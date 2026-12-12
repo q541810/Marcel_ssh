@@ -9,7 +9,7 @@ use tokio::time::{sleep_until, timeout, Instant};
 
 use super::{join_abs, Inner, Session, SftpStorage};
 use crate::sync::backends::RemoteUpdates;
-use crate::sync::core::format::DEVICES_DIR;
+use crate::sync::core::format::{is_valid_device_id, DEVICES_DIR};
 use crate::sync::store::StreamName;
 use crate::util::shell_escape;
 
@@ -124,30 +124,45 @@ async fn handshake(
     (stream.read_u8().await.ok()? == b'R').then_some(())
 }
 
+fn stream_tag(tag: u8) -> Option<StreamName> {
+    match tag {
+        b'C' => Some(StreamName::Config),
+        b'D' => Some(StreamName::Conv),
+        b'S' => Some(StreamName::Sec),
+        _ => None,
+    }
+}
+
+/// @ + 档位 + 单字节长度 + 设备 ID。只接受标识，远端不能指定要读取的路径。
+async fn read_peer(reader: &mut (impl AsyncRead + Unpin)) -> Option<(StreamName, String)> {
+    let stream = stream_tag(reader.read_u8().await.ok()?)?;
+    let len = reader.read_u8().await.ok()?;
+    let mut bytes = vec![0; usize::from(len)];
+    reader.read_exact(&mut bytes).await.ok()?;
+    let id = String::from_utf8(bytes).ok()?;
+    is_valid_device_id(&id).then_some((stream, id))
+}
+
 async fn receive(stream: &mut (impl AsyncRead + Unpin), events: &watch::Sender<RemoteUpdates>) {
-    let mut buf = [0u8; 256];
-    while let Ok(Ok(n)) = timeout(IDLE_TIMEOUT, stream.read(&mut buf)).await {
-        if n == 0 {
-            return;
-        }
-        let mut changes = std::collections::BTreeSet::new();
-        for byte in &buf[..n] {
-            changes.insert(match byte {
-                b'C' => StreamName::Config,
-                b'D' => StreamName::Conv,
-                b'S' => StreamName::Sec,
-                b'.' => continue,
-                _ => return,
-            });
-        }
-        if !changes.is_empty() {
-            events.send_modify(|s| {
-                for stream in changes {
-                    let rev = s.revisions.entry(stream).or_default();
-                    *rev = rev.wrapping_add(1);
+    let mut reader = tokio::io::BufReader::new(stream);
+    while let Ok(Ok(tag)) = timeout(IDLE_TIMEOUT, reader.read_u8()).await {
+        let (stream, peer) = match tag {
+            b'.' => continue,
+            b'@' => match timeout(START_TIMEOUT, read_peer(&mut reader)).await {
+                Ok(Some((stream, id))) => (stream, Some(id)),
+                _ => {
+                    // 断在半条通知中，不能把后续字节错认成新的设备或档位。
+                    events.send_modify(|s| s.signal(StreamName::Config, None));
+                    return;
                 }
-            });
-        }
+            },
+            // 原来的单字节通知和新设备走完整发现。
+            other => match stream_tag(other) {
+                Some(stream) => (stream, None),
+                None => return,
+            },
+        };
+        events.send_modify(|s| s.signal(stream, peer));
     }
 }
 
@@ -187,14 +202,19 @@ mod tests {
             fs::write(&staged, b"temporary").unwrap();
             // 自己的上传和临时文件都不应通知，第一条只能是对话流。
             fs::rename(&staged, peer.join("conv/seg-1.msync")).unwrap();
-            assert_eq!(stream.read_u8().await.unwrap(), b'D');
+            let mut hint = [0; 8];
+            stream.read_exact(&mut hint).await.unwrap();
+            assert_eq!(&hint, b"@D\x05other");
             fs::write(&staged, b"link").unwrap();
             fs::hard_link(&staged, peer.join("seg-2.msync")).unwrap();
-            assert_eq!(stream.read_u8().await.unwrap(), b'C');
+            stream.read_exact(&mut hint).await.unwrap();
+            assert_eq!(&hint, b"@C\x05other");
             fs::create_dir(peer.join("sec")).unwrap();
-            assert_eq!(stream.read_u8().await.unwrap(), b'S');
+            stream.read_exact(&mut hint).await.unwrap();
+            assert_eq!(&hint, b"@S\x05other");
             fs::rename(&staged, peer.join("sec/seg-3.msync")).unwrap();
-            assert_eq!(stream.read_u8().await.unwrap(), b'S');
+            stream.read_exact(&mut hint).await.unwrap();
+            assert_eq!(&hint, b"@S\x05other");
             drop(stream);
             assert!(child.wait().await.unwrap().success());
         })
@@ -226,13 +246,26 @@ mod tests {
                 serde_json::from_str::<(String, String)>(&line).unwrap(),
                 (dir.into(), "self".into())
             );
-            peer.write_all(b"R.CDDS.").await.unwrap();
+            peer.write_all(b"R.CDDS.@D\x05ot").await.unwrap();
+            peer.write_all(b"her@C\x01a").await.unwrap();
             peer.shutdown().await.unwrap();
             listener.await.unwrap();
             assert_eq!(rx.borrow().revisions.len(), 3);
+            assert_eq!(rx.borrow().peers[&(StreamName::Conv, "other".into())], 1);
+            assert_eq!(rx.borrow().peers[&(StreamName::Config, "a".into())], 1);
         })
         .await
         .unwrap();
+    }
+
+    #[tokio::test]
+    async fn broken_or_invalid_peer_frames_request_discovery_without_forwarding_paths() {
+        for mut bytes in [b"@C\x03../".as_slice(), b"@S\x05a", b"@D\x00", b"@?\x01a"] {
+            let (tx, rx) = watch::channel(RemoteUpdates::default());
+            receive(&mut bytes, &tx).await;
+            assert!(rx.borrow().peers.is_empty());
+            assert_eq!(rx.borrow().revisions[&StreamName::Config], 1);
+        }
     }
 
     #[tokio::test]

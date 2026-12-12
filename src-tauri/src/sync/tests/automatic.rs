@@ -95,6 +95,90 @@ async fn periodic_sync_keeps_working_after_the_watcher_goes_offline() {
 }
 
 #[tokio::test]
+async fn targeted_notices_fetch_only_changed_directories_then_full_checks_cover_missed_peers() {
+    use crate::sync::store::StreamName::{Config, Conv, Sec};
+    let cloud = MemoryStorage::new();
+    let clock = new_clock();
+    let mut a = Dev::new("A", &cloud, &clock, Platform::Desktop).await;
+    let mut c = Dev::new("C", &cloud, &clock, Platform::Desktop).await;
+    let (tx, _) = tokio::sync::watch::channel(RemoteUpdates::default());
+    let mut probe = ProbingBackend::new(cloud.clone(), 4);
+    probe.updates = Some(tx.clone());
+    let mut b = Dev::new_with_backend("B", Arc::new(probe), &clock, Platform::Android).await;
+    a.add_conn("a", "原始 A", "1.1.1.1", "root").await;
+    let (_, code) = a.create().await;
+    c.join_code(&code).await.unwrap();
+    c.add_conn("c", "原始 C", "2.2.2.2", "root").await;
+    c.sync().await;
+    b.rebuild_engine_with_secrets();
+    b.join_code(&code).await.unwrap();
+    b.enable_conv_tier().await;
+    b.engine
+        .enable_tier("secret", true, JoinStrategy::Merge)
+        .await
+        .unwrap();
+    let aid = a.status().device_id.unwrap();
+    let cid = c.status().device_id.unwrap();
+    let own = b.status().device_id.unwrap();
+    a.edit_conn("a", |c| c.name = "A 改名".into()).await;
+    a.sync().await;
+    c.edit_conn("c", |c| c.name = "C 改名".into()).await;
+    c.sync().await;
+    cloud.clear_calls();
+    tx.send_modify(|s| {
+        s.listening = true;
+        s.signal(Config, Some(own.clone()));
+    });
+    assert!(!b.engine.next_remote_change().await);
+    tx.send_modify(|s| s.signal(Config, Some(aid.clone())));
+    assert!(b.engine.next_remote_change().await);
+    // 本机先上传一轮不能吃掉下一轮的远端通知。
+    b.engine.run_round(RoundKind::Local).await.unwrap();
+    b.engine.run_round(RoundKind::Remote).await.unwrap();
+    let lists = || {
+        cloud
+            .calls()
+            .into_iter()
+            .filter(|p| p.starts_with("list "))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(lists(), vec![format!("list devices/{aid}")]);
+    assert_eq!(b.conn("a").await.unwrap().name, "A 改名");
+    assert_eq!(b.conn("c").await.unwrap().name, "原始 C");
+    cloud.clear_calls();
+    b.sync().await;
+    assert_eq!(lists().len(), 7);
+    assert_eq!(b.conn("c").await.unwrap().name, "C 改名");
+
+    cloud.clear_calls();
+    tx.send_modify(|s| s.signal(Conv, Some(aid.clone())));
+    assert!(b.engine.next_remote_change().await);
+    tx.send_modify(|s| {
+        s.signal(Conv, Some(aid.clone()));
+        s.signal(Sec, Some(cid.clone()));
+    });
+    assert!(b.engine.next_remote_change().await);
+    b.engine.run_round(RoundKind::Remote).await.unwrap();
+    let mut actual = lists();
+    actual.sort();
+    let mut expected = vec![
+        format!("list devices/{aid}/conv"),
+        format!("list devices/{cid}/sec"),
+    ];
+    expected.sort();
+    assert_eq!(actual, expected);
+
+    cloud.clear_calls();
+    tx.send_modify(|s| {
+        s.signal(Config, Some(aid.clone()));
+        s.signal(Conv, Some("unknown".into()));
+    });
+    assert!(b.engine.next_remote_change().await);
+    b.engine.run_round(RoundKind::Remote).await.unwrap();
+    assert_eq!(lists().len(), 7, "新设备要完整发现，不能直接用通知里的地址");
+}
+
+#[tokio::test]
 async fn one_peer_three_tiers_share_discovery_and_list_in_parallel() {
     let cloud = MemoryStorage::new();
     let clock = new_clock();

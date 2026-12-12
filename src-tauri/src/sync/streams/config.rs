@@ -205,7 +205,7 @@ impl<'a> ConfigStreamDriver<'a> {
         &mut self,
         backend: &Arc<dyn Backend>,
     ) -> Result<PullReport, AppError> {
-        let mut dirs = list_round(backend, &self.ledger.st, &[StreamName::Config]).await;
+        let mut dirs = list_round(backend, &self.ledger.st, &[StreamName::Config], None).await;
         self.pull_listed(
             backend,
             dirs.remove(&StreamName::Config).expect("配置流已登记"),

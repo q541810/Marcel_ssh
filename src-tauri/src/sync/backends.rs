@@ -4,6 +4,7 @@
 //! `SshManager`（known_hosts 同一份，主机密钥校验照常）和连接表，测试实现直接交出一个共享的
 //! `MemoryStorage`。
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -17,11 +18,28 @@ use crate::config::connections::ConnectionStore;
 use crate::data::JsonStore;
 use crate::ssh::connection::SshManager;
 
-/// 仅供唤醒。订阅方处理一轮期间可能收到很多次变化，按流保留计数即可，不堆积路径或内容。
+/// 仅供唤醒。watch 会合并消息，每个目录单独计数，忙时也不会丢掉其他设备的变化。
 #[derive(Clone, Debug, Default)]
 pub struct RemoteUpdates {
     pub listening: bool,
-    pub revisions: std::collections::BTreeMap<StreamName, u64>,
+    pub revisions: BTreeMap<StreamName, u64>,
+    pub peers: BTreeMap<(StreamName, String), u64>,
+}
+
+impl RemoteUpdates {
+    pub(super) fn signal(&mut self, stream: StreamName, device: Option<String>) {
+        // 通知来自远端。只限制提示缓存的内存，溢出就走正常发现，不限制设备数量。
+        if self.peers.len() >= 256 {
+            self.peers.clear();
+            let all = self.revisions.entry(StreamName::Config).or_default();
+            *all = all.wrapping_add(1);
+        }
+        let rev = match device {
+            Some(id) => self.peers.entry((stream, id)).or_default(),
+            None => self.revisions.entry(stream).or_default(),
+        };
+        *rev = rev.wrapping_add(1);
+    }
 }
 
 /// 同步存储及可选能力。

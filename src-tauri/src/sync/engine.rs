@@ -37,7 +37,7 @@ use super::core::{DeviceInfo, Platform};
 use super::history::HistoryStore;
 use super::join::{HostKeyBundle, SftpBundle};
 use super::ledger::Ledger;
-use super::pull::{list_round, PeerFiles, PeerListings, PullReport};
+use super::pull::{list_round, PeerFiles, PeerListings, PullReport, RemotePull};
 use super::rows::AliasMap;
 use super::secrets::SyncSecretStore;
 use super::sources::SourceAdapter;
@@ -245,6 +245,7 @@ pub struct SyncEngine {
     backend: Option<(StorageConfig, Arc<dyn Backend>)>,
     remote: Option<tokio::sync::watch::Receiver<RemoteUpdates>>,
     observed: RemoteUpdates,
+    remote_pull: RemotePull,
     dk: Option<DataKey>,
     needs_upgrade: bool,
     last_error: Option<String>,
@@ -300,6 +301,7 @@ impl SyncEngine {
             backend: None,
             remote: None,
             observed: RemoteUpdates::default(),
+            remote_pull: RemotePull::default(),
             dk: None,
             needs_upgrade: false,
             last_error: None,
@@ -518,6 +520,7 @@ impl SyncEngine {
     fn attach_backend(&mut self, storage: StorageConfig, backend: Arc<dyn Backend>) {
         self.remote = backend.subscribe(&self.ledger.st.device_id);
         self.observed = RemoteUpdates::default();
+        self.remote_pull = RemotePull::default();
         self.backend = Some((storage, backend));
     }
 
@@ -532,10 +535,9 @@ impl SyncEngine {
             self.remote = None;
             RemoteUpdates::default()
         };
-        let changed = updates.revisions.iter().any(|(stream, rev)| {
-            self.ledger.st.stream_enabled(*stream)
-                && self.observed.revisions.get(stream) != Some(rev)
-        });
+        let changed = self
+            .remote_pull
+            .observe(&self.ledger.st, &self.observed, &updates);
         let transition = updates.listening != self.observed.listening;
         self.observed = updates;
         if transition {
@@ -611,6 +613,17 @@ impl SyncEngine {
     }
 
     async fn round_inner(&mut self, kind: RoundKind) -> Result<(), AppError> {
+        // 本机上传不消费远端通知。异常、升级和首次机密合并必须让所有设备参与检查。
+        let targets = match kind {
+            RoundKind::Local => None,
+            RoundKind::Remote if !self.needs_upgrade && self.last_error.is_none() => {
+                std::mem::take(&mut self.remote_pull).targets(&self.ledger.st)
+            }
+            _ => {
+                self.remote_pull = RemotePull::default();
+                None
+            }
+        };
         // 每一轮重新算每条流的错误：上一轮的错误不该跟着下一轮。
         self.stream_errors.clear();
         self.pending_segments.clear();
@@ -684,7 +697,7 @@ impl SyncEngine {
                 !failed.contains(n) && (*n == StreamName::Config || self.drivers.contains_key(n))
             })
             .collect();
-        let mut dirs = list_round(&backend, &self.ledger.st, &pulling).await;
+        let mut dirs = list_round(&backend, &self.ledger.st, &pulling, targets.as_ref()).await;
         for name in &pulling {
             let listings = dirs.remove(name).expect("拉取前已登记");
             match self.pull_stream(*name, &backend, &dk, listings).await {
@@ -2088,6 +2101,7 @@ impl SyncEngine {
         }
         self.remote = None;
         self.observed = RemoteUpdates::default();
+        self.remote_pull = RemotePull::default();
         if let Some((_, backend)) = self.backend.take() {
             backend.close().await;
         }

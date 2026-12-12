@@ -1,12 +1,12 @@
 //! 拉取前的目录查询。只共用本轮成功读到的设备列表，下一轮重新发现设备。
 //! 并发只用于只读请求。按原有流、设备、序号顺序交给引擎，失败也在对应的位置处理。
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use futures::StreamExt;
 
-use super::backends::Backend;
+use super::backends::{Backend, RemoteUpdates};
 use super::core::format::{self, is_valid_device_id, DEVICES_DIR};
 use super::core::FileKind;
 use super::storage::{RemoteEntry, StorageError};
@@ -23,6 +23,50 @@ pub(super) struct PullReport {
 }
 
 pub(super) type PeerListings = Vec<Result<PeerFiles, StorageError>>;
+
+type Directories = BTreeMap<StreamName, BTreeSet<String>>;
+
+/// 只记录从上次拉取以来变过的目录。一条不完整的通知就足以让整批改走完整发现。
+#[derive(Default)]
+pub(super) struct RemotePull {
+    full: bool,
+    dirs: Directories,
+}
+
+impl RemotePull {
+    pub fn observe(
+        &mut self,
+        state: &PersistedState,
+        old: &RemoteUpdates,
+        new: &RemoteUpdates,
+    ) -> bool {
+        self.full |= new.revisions.iter().any(|(stream, rev)| {
+            state.stream_enabled(*stream) && old.revisions.get(stream) != Some(rev)
+        });
+        for (key @ (stream, id), rev) in &new.peers {
+            if old.peers.get(key) == Some(rev)
+                || !state.stream_enabled(*stream)
+                || id == &state.device_id
+            {
+                continue;
+            }
+            // 只用本机已见过、格式合法的设备标识拼目录。新设备可能同时带来多档数据。
+            if !is_valid_device_id(id) || !state.devices.contains_key(id) {
+                self.full = true;
+                break;
+            }
+            self.dirs.entry(*stream).or_default().insert(id.clone());
+        }
+        self.full || !self.dirs.is_empty()
+    }
+
+    pub fn targets(self, state: &PersistedState) -> Option<Directories> {
+        if self.full || self.dirs.is_empty() || state.stream(StreamName::Sec).merge_pending {
+            return None;
+        }
+        Some(self.dirs)
+    }
+}
 
 pub(super) struct PeerFiles {
     pub device: String,
@@ -94,24 +138,23 @@ pub(super) async fn list_round(
     backend: &Arc<dyn Backend>,
     state: &PersistedState,
     streams: &[StreamName],
+    targets: Option<&Directories>,
 ) -> BTreeMap<StreamName, PeerListings> {
     let mut result = BTreeMap::new();
     let mut peers = None;
     let mut requests = Vec::new();
     for &stream in streams {
         let listings = result.entry(stream).or_insert_with(Vec::new);
-        if peers.is_none() {
+        if targets.is_none() && peers.is_none() {
             match backend.list(DEVICES_DIR).await {
                 Ok(entries) => {
-                    let mut ids: Vec<_> = entries
+                    let ids: BTreeSet<_> = entries
                         .into_iter()
                         .filter(|e| {
                             e.is_dir && is_valid_device_id(&e.name) && e.name != state.device_id
                         })
                         .map(|e| e.name)
                         .collect();
-                    ids.sort_unstable();
-                    ids.dedup();
                     peers = Some(ids);
                 }
                 Err(e) => {
@@ -121,8 +164,12 @@ pub(super) async fn list_round(
                 }
             }
         }
+        let Some(selected) = targets.map_or_else(|| peers.as_ref(), |dirs| dirs.get(&stream))
+        else {
+            continue;
+        };
         let progress = state.stream(stream);
-        for device in peers.iter().flatten() {
+        for device in selected {
             let cursor = progress.cursors.get(device).cloned().unwrap_or_default();
             requests.push((stream, device.clone(), cursor));
         }
