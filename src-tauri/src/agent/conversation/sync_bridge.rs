@@ -46,6 +46,30 @@ impl ConvDbHandle for ConversationHandle {
         self.db.sync_ack(watermark)
     }
 
+    fn prepare_join(&self, upload_local: bool) -> Result<(), AppError> {
+        use crate::sync::rows;
+        let conn = self.db.conn.lock().unwrap();
+        rows::in_savepoint(&conn, "prepare_conv_join", || {
+            rows::with_capture_suppressed(&conn, || {
+                // 图片有独立的待传队列。空引用表示保留本机图片，但跳过上传。
+                let sql = if upload_local {
+                    "UPDATE messages SET synced_images_json = NULL
+                     WHERE synced_images_json = '[]' AND image_paths_json != '[]'"
+                } else {
+                    "UPDATE messages SET synced_images_json = '[]'
+                     WHERE synced_images_json IS NULL AND image_paths_json != '[]'"
+                };
+                conn.execute(sql, [])
+                    .map_err(|e| AppError::Other(format!("初始化图片同步失败：{e}")))?;
+                if !upload_local {
+                    rows::ack(&conn, i64::MAX)
+                        .map_err(|e| AppError::Other(format!("初始化对话同步失败：{e}")))?;
+                }
+                Ok(())
+            })
+        })
+    }
+
     fn apply(&self, ops: &[u8], aliases: &AliasMap) -> Result<RowApplied, AppError> {
         self.db.sync_apply(ops, aliases)
     }

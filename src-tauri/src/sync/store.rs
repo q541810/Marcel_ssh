@@ -95,6 +95,8 @@ pub struct StreamState {
     pub segs_since_snapshot: u32,
     /// 这条流的镜像是否已经落地过（首次开启该档时为 false，落地一次后置 true）。
     pub applied: bool,
+    /// 首次合并机密时，完整拉取并落地之前禁止上传。断线重启也要保留这个约束。
+    pub merge_pending: bool,
 }
 
 /// 同步源 key 能不能安全拼进文件名：1–64 个 `[A-Za-z0-9_-]`。
@@ -240,6 +242,7 @@ impl PersistedState {
                 cursors: self.cursors.clone(),
                 segs_since_snapshot: self.segs_since_snapshot,
                 applied: true,
+                merge_pending: false,
             },
             StreamName::Conv | StreamName::Sec => {
                 self.streams.get(name.as_str()).cloned().unwrap_or_default()

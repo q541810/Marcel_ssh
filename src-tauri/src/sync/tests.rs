@@ -2286,6 +2286,117 @@ async fn connection_aliases_are_persisted_and_resolvable() {
 const A_SECRET: &str = "sk-very-secret-value-123";
 
 #[tokio::test(flavor = "multi_thread")]
+async fn cloud_join_skips_old_conversations_images_and_memories_even_after_restart() {
+    let (mut a, mut b, cloud) = paired_and_synced().await;
+    a.enable_conv_tier().await;
+    let id = b.new_chat("只留本机", 3);
+    b.conv()
+        .save_message_with_images(
+            &id,
+            "user",
+            "本机图片",
+            "2026-01-02T00:00:00Z",
+            None,
+            None,
+            Some(r#"["local.png"]"#),
+        )
+        .unwrap();
+    assert_eq!(b.conv().sync_pending_images().unwrap().len(), 1);
+    let ctx = crate::memory::model::BatchContext::new(crate::memory::model::Source::User, None);
+    let rec = b
+        .memory_store
+        .apply(&ctx, &[new_memory("本机记忆", "不上传")])
+        .unwrap()
+        .remove(0);
+
+    b.engine
+        .enable_tier("conversation", true, JoinStrategy::Cloud)
+        .await
+        .unwrap();
+    b.rebuild_engine("1.12.0", Vec::new());
+    b.sync().await;
+    a.sync().await;
+    let dir = format!("devices/{}/conv/", b.engine.ledger.st.device_id);
+    assert!(!cloud.paths().iter().any(|p| p.contains(&dir)));
+    assert!(b.conv().sync_pending_images().unwrap().is_empty());
+    assert!(b.conv_exists(&id) && !a.conv_exists(&id));
+    assert!(b.memory_store.get(&rec.memory_id).unwrap().is_some());
+    assert!(a.memory_store.get(&rec.memory_id).unwrap().is_none());
+
+    let fresh = b.new_chat("开启后新建", 1);
+    b.sync().await;
+    a.sync().await;
+    assert!(a.conv_exists(&fresh) && !a.conv_exists(&id));
+}
+
+async fn pair_with_cloud_secret() -> (Dev, Dev, MemoryStorage) {
+    let (mut a, mut b, cloud) = pair().await;
+    a.rebuild_engine_with_secrets();
+    b.rebuild_engine_with_secrets();
+    a.add_conn("c1", "服务器", "1.1.1.1", "root").await;
+    let (_, code) = a.create().await;
+    b.join_code(&code).await.unwrap();
+    a.sync().await;
+    a.engine
+        .enable_tier("secret", true, JoinStrategy::Merge)
+        .await
+        .unwrap();
+    a.secrets
+        .set(&SecretSlot::WebSearchApiKey, A_SECRET)
+        .unwrap();
+    a.sync().await;
+    (a, b, cloud)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn secret_merge_after_interrupted_pull_keeps_cloud_conflicts_and_uploads_local_only() {
+    let (mut a, mut b, cloud) = pair_with_cloud_secret().await;
+    let slot = SecretSlot::WebSearchApiKey;
+    let local = SecretSlot::TavilySearchApiKey;
+    b.secrets.set(&slot, "old-local").unwrap();
+    b.secrets.set(&local, "local-only").unwrap();
+    cloud.fail_next_n(super::storage::StorageError::Network("断网".into()), 10);
+    assert!(b
+        .engine
+        .enable_tier("secret", true, JoinStrategy::Merge)
+        .await
+        .is_err());
+    cloud.clear_failures();
+    b.rebuild_engine_with_secrets();
+    b.sync().await;
+    a.sync().await;
+    for dev in [&a, &b] {
+        assert_eq!(dev.secrets.get(&slot).unwrap().as_deref(), Some(A_SECRET));
+        assert_eq!(
+            dev.secrets.get(&local).unwrap().as_deref(),
+            Some("local-only")
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn first_capture_after_restart_preserves_a_changed_secret() {
+    let (mut a, mut b, _) = pair_with_cloud_secret().await;
+    let slot = SecretSlot::WebSearchApiKey;
+    b.engine
+        .enable_tier("secret", true, JoinStrategy::Cloud)
+        .await
+        .unwrap();
+    assert_eq!(b.secrets.get(&slot).unwrap().as_deref(), Some(A_SECRET));
+    b.secrets.set(&slot, "updated-locally").unwrap();
+    b.rebuild_engine_with_secrets();
+    b.sync().await;
+    a.sync().await;
+    b.sync().await;
+    for dev in [&a, &b] {
+        assert_eq!(
+            dev.secrets.get(&slot).unwrap().as_deref(),
+            Some("updated-locally")
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn secrets_sync_between_two_devices_and_land_in_the_keychain() {
     let (mut a, mut b, _cloud) = pair().await;
     a.rebuild_engine_with_secrets();

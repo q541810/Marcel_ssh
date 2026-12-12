@@ -52,7 +52,7 @@ use super::super::rows::{
     RowMerge, RowOp, RowTable, SegmentMeta, DEFAULT_MAX_SEGMENT_BYTES,
 };
 use super::super::store::StreamState;
-use super::super::types::HeldSummary;
+use super::super::types::{HeldSummary, JoinStrategy};
 use super::{
     SnapshotApplied, SnapshotManifest, SnapshotManifestPart, SnapshotPublication, StreamApplied,
     StreamDriver, StreamDriverContext, StreamDriverFactory, StreamFileKind, StreamName,
@@ -311,6 +311,14 @@ pub trait ConvDbHandle: Send + Sync {
         options: CaptureOptions,
     ) -> Result<CapturedRows, AppError>;
     fn ack(&self, watermark: i64) -> Result<(), AppError>;
+
+    /// 仅丢弃加入时已经排队的改动，之后的本机编辑照常同步。
+    fn prepare_join(&self, upload_local: bool) -> Result<(), AppError> {
+        if !upload_local {
+            self.ack(i64::MAX)?;
+        }
+        Ok(())
+    }
     fn apply(&self, ops: &[u8], aliases: &AliasMap) -> Result<RowApplied, AppError>;
     fn apply_ops(&self, ops: &[RowOp], aliases: &AliasMap) -> Result<RowApplied, AppError>;
     fn export_all(&self, device: &str, aliases: &AliasMap) -> Result<Vec<Vec<u8>>, AppError>;
@@ -1498,6 +1506,26 @@ impl StreamDriver for ConvStreamDriver {
             Some(e) => Err(e),
             None => Ok(()),
         }
+    }
+
+    async fn export_full_for_join(
+        &mut self,
+        strategy: JoinStrategy,
+    ) -> Result<Vec<Vec<u8>>, AppError> {
+        let upload_local = strategy != JoinStrategy::Cloud;
+        for db in &self.databases {
+            db.handle.prepare_join(upload_local)?;
+        }
+        if upload_local {
+            return self.export_full().await;
+        }
+        self.persisted.watermarks.clear();
+        self.persisted.gated.clear();
+        self.persisted.release_gated = false;
+        self.persisted.drop_gated = false;
+        self.ui.write().gated = 0;
+        self.save_state()?;
+        Ok(Vec::new())
     }
 
     async fn export_full(&mut self) -> Result<Vec<Vec<u8>>, AppError> {

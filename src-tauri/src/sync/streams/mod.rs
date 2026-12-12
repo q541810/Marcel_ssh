@@ -307,7 +307,7 @@ pub trait StreamDriver: Send + Sync {
     /// 首次打开该档时按 [`JoinStrategy`] 导出本机已有数据。
     ///
     /// 默认：`Cloud`（以云端为准）不上传本机已有内容、也不删它——本机内容原样留着，只是不参与同步；
-    /// 其余走 [`Self::export_full`]。行同步的两条流（对话与记忆）直接用这个默认实现。
+    /// 其余走 [`Self::export_full`]。有本机待传队列的驱动还要自行处理积压的改动。
     async fn export_full_for_join(
         &mut self,
         strategy: JoinStrategy,

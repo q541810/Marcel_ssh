@@ -590,7 +590,7 @@ impl SyncEngine {
         self.stream_errors.clear();
         self.pending_segments.clear();
         self.follow_up = false;
-        self.build_drivers();
+        self.build_drivers(None);
 
         let enabled: Vec<StreamName> = StreamName::ALL
             .iter()
@@ -649,6 +649,7 @@ impl SyncEngine {
             };
         }
 
+        let mut defer_secret_merge = false;
         // 3. 拉取：每条开着的流各自读对端文件、吸收进自己的镜像。
         for name in &enabled {
             if failed.contains(name) {
@@ -656,6 +657,11 @@ impl SyncEngine {
             }
             match self.pull_stream(*name, &backend, &dk).await {
                 Ok(report) => {
+                    if *name == StreamName::Sec && self.ledger.st.stream(*name).merge_pending {
+                        defer_secret_merge = report.follow_up
+                            || report.needs_upgrade
+                            || !report.soft_errors.is_empty();
+                    }
                     needs_upgrade |= report.needs_upgrade;
                     self.follow_up |= report.follow_up;
                     if !report.soft_errors.is_empty() {
@@ -686,6 +692,9 @@ impl SyncEngine {
         // 连拉都拉不下来的错误才算这条流这一轮失败。
         for name in &enabled {
             if failed.contains(name) {
+                continue;
+            }
+            if *name == StreamName::Sec && defer_secret_merge {
                 continue;
             }
             match self.land_stream(*name).await {
@@ -799,7 +808,7 @@ impl SyncEngine {
     /// 每轮开始时按账本里的 `StreamState` 构造 conv / sec 的驱动（没有工厂的流不构造）。
     ///
     /// 构造失败只记该流的错误、跳过它：一条流的驱动坏了不该让配置流也同步不了。
-    fn build_drivers(&mut self) {
+    fn build_drivers(&mut self, joining: Option<StreamName>) {
         self.drivers.clear();
         let context = StreamDriverContext {
             device: self.ledger.st.device_id.clone(),
@@ -813,7 +822,7 @@ impl SyncEngine {
             if name == StreamName::Config {
                 continue; // 配置流用内建驱动，不接受外部替换
             }
-            if !self.ledger.st.stream_enabled(name) {
+            if joining != Some(name) && !self.ledger.st.stream_enabled(name) {
                 continue; // 关着的流不构造驱动：连初始化错误都不该出现在状态里
             }
             factory.set_context(&context);
@@ -822,8 +831,6 @@ impl SyncEngine {
                 factory.set_backend(backend.clone());
             }
             let state = self.ledger.st.stream(name);
-            // 捕获阶段拿不到 DK（密钥链可能一时不可用），落地 / 压缩阶段才需要它。
-            // 驱动的原则是「没有 DK 也能捕获」，所以这里先给 `None`，需要时再 `with_data_key`。
             match factory.create(state, self.dk.clone()) {
                 Ok(driver) => {
                     self.drivers.insert(name, driver);
@@ -890,6 +897,15 @@ impl SyncEngine {
             let mut driver = self.config_driver(None);
             driver.phase_capture().await?;
             return Ok(());
+        }
+        // 重启后第一轮也必须先解锁机密镜像，否则上传成功后旧镜像会把新值写回去。
+        if name == StreamName::Sec {
+            let dk = self.data_key()?;
+            let backend = self.ensure_backend()?;
+            if let Some(driver) = self.drivers.get_mut(&name) {
+                driver.set_data_key(&dk);
+                driver.set_backend(backend);
+            }
         }
         let Some(driver) = self.drivers.get_mut(&name) else {
             return Ok(()); // 还没有驱动（T2 / T6 之前）：不产生任何远端写入
@@ -1166,6 +1182,11 @@ impl SyncEngine {
             let mut last_reported = 0usize;
             while let Some(item) = downloads.try_next().await? {
                 let Some((seq, bytes, plain)) = item else {
+                    if self.ledger.st.stream(name).merge_pending {
+                        report
+                            .soft_errors
+                            .push(format!("等待「{device}」的机密数据写入完成"));
+                    }
                     break; // 列出来又读不到（对方正在写）：下一轮重新列
                 };
                 if let Err(e) = format::check_format(&plain) {
@@ -1241,6 +1262,7 @@ impl SyncEngine {
             return Ok(Vec::new());
         }
         st.applied = true;
+        st.merge_pending = false;
         self.ledger.st.set_stream(name, st.clone());
         driver.set_state(st);
         self.ledger.dirty.state = true;
@@ -1578,8 +1600,8 @@ impl SyncEngine {
 
     /// 打开 / 关闭某一档。
     ///
-    /// 打开：先把本机已有数据整份导出并上传（相当于「加入这条流」；`strategy` 为 `Cloud` 时不上传
-    /// 本机已有内容，也不删它），再跑一轮完整同步追上别人的进度。
+    /// 打开：按加入策略准备本机数据，再跑一轮完整同步。Cloud 保留本机已有内容但不上传，
+    /// 机密 Merge 要等远端拉取完成才能判断哪些是本机独有的内容。
     /// 关闭：**不删**远端文件、不删本机数据，只是之后不再上传 / 拉取（关着的流在捕获阶段就跳过）。
     pub async fn enable_tier(
         &mut self,
@@ -1601,50 +1623,48 @@ impl SyncEngine {
             }
             other => return Err(AppError::Other(format!("未知的同步档位：{other}"))),
         };
-        let was_on = self.ledger.st.tier_enabled(tier);
-        match tier {
-            SyncTier::Conversation => self.ledger.st.tiers.conversation = enabled,
-            SyncTier::Secret => self.ledger.st.tiers.secret = enabled,
-            _ => {}
-        }
-        self.ledger.dirty.state = true;
-        self.flush()?;
-        if !enabled || was_on == enabled {
-            // 关闭 / 本来就开着：不用补数据，下一轮自然只处理开着的流。
-            self.publish();
-            return Ok(());
-        }
-
-        // 第一次打开这一档：先把本机现有数据整份导出并上传（「加入该流」）。
         let name = match tier {
             SyncTier::Conversation => StreamName::Conv,
             SyncTier::Secret => StreamName::Sec,
             _ => unreachable!(),
         };
-        // 这条流还没落地过别人的数据：拉到之后要整份落地。
-        let mut st = self.ledger.st.stream(name);
-        st.applied = false;
-        self.ledger.st.set_stream(name, st);
+        let joining = enabled && !self.ledger.st.tier_enabled(tier);
+        // 本机排队的旧改动处理完，才能打开开关。准备失败时后续轮次仍然跳过这条流。
+        let prepared = if joining {
+            let backend = self.ensure_backend()?;
+            let dk = self.data_key()?;
+            self.build_drivers(Some(name));
+            let driver = self
+                .drivers
+                .get_mut(&name)
+                .ok_or_else(|| AppError::Other(format!("无法初始化{}同步", stream_label(name))))?;
+            let segments = driver.export_full_for_join(strategy).await?;
+            let mut st = self.ledger.st.stream(name);
+            st.applied = false;
+            st.merge_pending = name == StreamName::Sec && strategy == JoinStrategy::Merge;
+            self.ledger.st.set_stream(name, st);
+            Some((backend, dk, segments))
+        } else {
+            None
+        };
+        match tier {
+            SyncTier::Conversation => self.ledger.st.tiers.conversation = enabled,
+            SyncTier::Secret => self.ledger.st.tiers.secret = enabled,
+            _ => unreachable!(),
+        }
         self.ledger.dirty.state = true;
         self.flush()?;
-
-        self.build_drivers();
-        let backend = self.ensure_backend()?;
-        let dk = self.data_key()?;
-        // 本机已有数据整份导出并上传（相当于「加入这条流」）。没有驱动（T2 / T6 之前）
-        // 时什么都不做：开关照样记下来，等驱动接上后下一轮开始走这条流。
-        if let Some(driver) = self.drivers.get_mut(&name) {
-            let segments = driver.export_full_for_join(strategy).await?;
-            self.pending_segments.insert(name, segments);
-            self.upload_stream(name, &backend, &dk).await?;
-            if name == StreamName::Conv {
-                // 首次开启会留下较多增量段；只在这里为未来的新设备发布一次完整检查点。
-                // 它与每 50 段的旧周期压缩无关，也不会让老设备重新下载整份历史。
-                self.compact_stream(name, &backend, &dk, true).await?;
-            }
+        self.publish();
+        let Some((backend, dk, segments)) = prepared else {
+            return Ok(());
+        };
+        self.pending_segments.insert(name, segments);
+        self.upload_stream(name, &backend, &dk).await?;
+        if name == StreamName::Conv && strategy != JoinStrategy::Cloud {
+            // 检查点包含整库，以云端为准时也必须跳过。
+            self.compact_stream(name, &backend, &dk, true).await?;
         }
         self.flush()?;
-        self.publish();
         // 再跑一轮完整同步：拉取别人的数据并落地。
         self.run_round(RoundKind::Full).await
     }

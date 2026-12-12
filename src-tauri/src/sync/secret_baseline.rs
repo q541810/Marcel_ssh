@@ -108,6 +108,12 @@ impl SecretBaseline {
         constant_time_eq(recorded.as_bytes(), self.digest_inner(value).as_bytes())
     }
 
+    /// 重新加入时只保留当前设备仍有的内容，避免旧基线把缺失项误判为删除。
+    pub fn clear(&mut self) {
+        self.entries.clear();
+        self.keys.clear();
+    }
+
     pub fn knows(&self, account: &str) -> bool {
         self.entries.contains_key(account)
     }

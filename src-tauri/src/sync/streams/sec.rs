@@ -416,7 +416,7 @@ pub struct SecretStreamDriver {
     secrets: Arc<dyn SyncSecretStore>,
     device: String,
     state: StreamState,
-    /// 数据密钥：只有引擎在「需要封包 / 解镜像」的阶段才给得出，构造时为 `None`。
+    /// 捕获前必须有数据密钥才能更新本机加密镜像。
     dk: Option<DataKey>,
     /// 存储后端（私钥 blob 上传 / 下载用）。
     backend: Option<Arc<dyn crate::sync::backends::Backend>>,
@@ -460,7 +460,7 @@ impl SecretStreamDriver {
         }
     }
 
-    /// 引擎在拿到 DK / 后端之后调一次（捕获阶段不需要）。
+    /// 构造时已有 DK 就直接注入，否则由引擎在捕获前补齐。
     pub fn with_data_key(mut self, dk: DataKey) -> Self {
         self.dk = Some(dk);
         self
@@ -723,19 +723,30 @@ impl SecretStreamDriver {
             if slot.tier() != SyncTier::Secret {
                 continue;
             }
+            let known = baseline.knows(account);
+            match &entry.value {
+                Some(value) if baseline.matches(account, value.as_str()) => continue,
+                None if !known => continue,
+                _ => {}
+            }
+            // 有基线时才能判断本机值是否在拉取期间被改过。首次合并已记录完整的本机
+            // 现状，此时基线中缺少的槽位也有明确含义（加入时为空）。
+            if known || self.state.merge_pending {
+                let current = self.secrets.get(&slot)?.map(Zeroizing::new);
+                if current
+                    .as_ref()
+                    .map_or(known, |v| !baseline.matches(account, v.as_str()))
+                {
+                    continue;
+                }
+            }
             match &entry.value {
                 Some(value) => {
-                    if baseline.matches(account, value.as_str()) {
-                        continue; // 已经在基线里：本机就是这样，不用再写
-                    }
                     self.secrets.set(&slot, value.as_str())?;
                     baseline.upsert(account, value.as_str());
                     landed.push(account.clone());
                 }
                 None => {
-                    if !baseline.knows(account) {
-                        continue; // 本机从来没有过，也没什么可删的
-                    }
                     self.secrets.delete(&slot)?;
                     baseline.remove(account);
                     landed.push(account.clone());
@@ -770,6 +781,9 @@ impl StreamDriver for SecretStreamDriver {
     }
 
     async fn capture(&mut self) -> Result<Vec<Vec<u8>>, AppError> {
+        if self.state.merge_pending {
+            return Ok(Vec::new());
+        }
         let (mut ops, new_baseline) = self.diff_against_baseline()?;
         // 私钥（T7）：与槽位一起进同一条流。
         let (key_ops, key_baseline) = self.capture_keys().await?;
@@ -812,13 +826,12 @@ impl StreamDriver for SecretStreamDriver {
         &mut self,
         strategy: JoinStrategy,
     ) -> Result<Vec<Vec<u8>>, AppError> {
-        if strategy != JoinStrategy::Cloud {
+        if strategy == JoinStrategy::Local {
             return self.export_full().await;
         }
-        // 以云端为准：本机已有的 Key 和私钥**不上传、也不删**。把它们记进基线当作「已同步」，
-        // 之后的捕获才不会把它们当成新改动发出去；云端有同名 Key 时，落地会用云端的值盖掉本机的。
-        // 注意这里不能走 `capture_keys`——它会顺手把私钥正文传到云端。
+        // 云端优先和合并都先记下本机现状，不提前上传私钥或给本机旧值打新时间戳。
         let mut baseline = SecretBaseline::load(&self.config_dir)?;
+        baseline.clear();
         for slot in SecretSlot::enumerable_slots(&self.catalog) {
             // 同捕获：`keys:master` 等 `SyncTier::Local` 槽位（设备绑定，「绝不进机密同步」）
             // 不能被记成「已同步」，否则主密钥会被当成同步内容，对端落地即覆盖本机密钥。
@@ -826,7 +839,7 @@ impl StreamDriver for SecretStreamDriver {
                 continue;
             }
             if let Some(value) = self.secrets.get(&slot)? {
-                baseline.upsert(&slot.account(), &value);
+                baseline.upsert(&slot.account(), &Zeroizing::new(value));
             }
         }
         for meta in self.key_store.list() {
@@ -907,6 +920,21 @@ impl StreamDriver for SecretStreamDriver {
 
     async fn land(&mut self) -> Result<StreamApplied, AppError> {
         let mirror = SecretMirror::load(&self.config_dir, self.dk.as_ref());
+        if self.state.merge_pending {
+            // 所有对端都读完了。只让本机独有的项参加落地后的捕获，云端删除也算冲突。
+            let mut baseline = SecretBaseline::load(&self.config_dir)?;
+            for account in baseline.accounts() {
+                if !mirror.doc.secrets.contains_key(&account) {
+                    baseline.remove(&account);
+                }
+            }
+            for id in baseline.key_ids() {
+                if !mirror.doc.keys.contains_key(&id) {
+                    baseline.key_remove(&id);
+                }
+            }
+            baseline.save()?;
+        }
         let mut landed = self.land_mirror(&mirror)?;
         // 私钥：从 blob 拉正文，用本机主密钥重新加密后写进本机库。
         landed.extend(self.land_keys(&mirror).await?);
@@ -1212,6 +1240,35 @@ mod tests {
         // 落地过之后基线认得它：再落一次不会重复写
         let again = d.land_mirror(&mirror).unwrap();
         assert!(again.is_empty(), "已经落地过的不该重复写");
+    }
+
+    #[test]
+    fn a_local_edit_during_the_initial_pull_survives_landing() {
+        let tmp = tempfile::tempdir().unwrap();
+        let secrets = Arc::new(MemorySecrets::new());
+        let mut d = driver(tmp.path(), secrets.clone());
+        d.state.merge_pending = true;
+        let slot = SecretSlot::WebSearchApiKey;
+        let mut baseline = SecretBaseline::load(tmp.path()).unwrap();
+        baseline.upsert(&slot.account(), "before");
+        baseline.save().unwrap();
+        secrets.set(&slot, "during").unwrap();
+        let mut mirror = SecretMirror::load(tmp.path(), None);
+        mirror.merge(
+            &SecretOp::Set {
+                account: slot.account().into_owned(),
+                hlc: Hlc {
+                    ms: 2,
+                    counter: 0,
+                    device: "other".into(),
+                },
+                value: ZeroizingString::new("remote"),
+            },
+            &catalog(),
+        );
+        assert!(d.land_mirror(&mirror).unwrap().is_empty());
+        assert_eq!(secrets.get(&slot).unwrap().as_deref(), Some("during"));
+        assert_eq!(d.diff_against_baseline().unwrap().0.len(), 1);
     }
 
     #[test]
