@@ -9,7 +9,7 @@ import { buildQrMatrix, qrRenderPlan } from './qrMatrix';
 const CHROME_HEIGHT = 260;
 
 /**
- * 「放大二维码」弹层：把同步码画到屏幕能给的最大尺寸。
+ * 「显示二维码」弹层：按窗口可用空间绘制同步码。
  *
  * 存在的理由：设置页右侧控件列只有 280~320px，而 SFTP 同步码（要带整条服务器连接 + 主机指纹）
  * 有 1100 字符上下，二维码要 133 个模块——那个宽度里每格连 3 个设备像素都分不到，手机怎么扫都解不出。
@@ -63,8 +63,7 @@ export function QrZoomDialog({
     >
       <div className="space-y-3 px-4 pb-4">
         <p className="text-body leading-relaxed text-fg-secondary">
-          在手机端打开「加入已有同步 → 同步码 → 扫码」，把镜头对准下面这张码。手机没有扫码功能时，
-          也可以用系统相机扫，扫出来的文字粘贴进去即可。
+          在手机上打开「加入已有同步 → 同步码 → 扫码」，将下方二维码完整放入取景框。
         </p>
         <div ref={boxRef} className="flex min-h-16 items-center justify-center">
           {fits ? (

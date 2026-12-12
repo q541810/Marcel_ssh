@@ -2,11 +2,8 @@ import jsQR from 'jsqr';
 import { isPlausibleSyncCode, SYNC_CODE_PREFIX } from './syncModel';
 
 /**
- * 手机端「扫码加入同步」的解码与判定。纯函数，不碰 DOM 与相机——相机那一层在
- * `src/mobile/MobileQrScanner.tsx`，这里只负责"这一帧里有没有二维码"和"这串东西是不是我们的同步码"。
- *
- * 之所以分出来：判定逻辑（前缀、长度、打码展示）要能被单测直接钉住，
- * 而真实解码路径也用同一套函数在 Node 里跑（不 mock），出问题先在这里暴露。
+ * 手机端「扫码加入同步」的判定与备用解码。相机由 mobile/qrCamera.ts 管理，
+ * 正常用 qrReader.worker.ts 识别，旧内核无法加载时才在主线程使用 jsQR。
  */
 
 /**

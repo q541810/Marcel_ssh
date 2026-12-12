@@ -5,7 +5,7 @@ import { useConnectionStore } from '@/stores/connectionStore';
 import { isDebugConnection } from '@/lib/debugServer';
 
 /**
- * 扫码页按需加载：它带着二维码解码器（jsqr，40 kB 上下），而桌面端**永远不会**打开它。
+ * 扫码页按需加载：它带着二维码解码器，而桌面端不会打开它。
  * 静态 import 会把解码器塞进设置页那个 chunk，让每个桌面用户都为用不到的功能付带宽。
  */
 const MobileQrScanner = lazy(() => import('@/mobile/MobileQrScanner'));
@@ -270,10 +270,10 @@ export function SyncWizard({
             className={`${inputClass} resize-none break-all font-mono text-meta`}
           />
           <p className="mt-1 text-meta leading-relaxed text-fg-tertiary">
-            在已开启同步的设备上打开「设置 → 同步 → 添加设备」就能看到同步码。
+            在已开启同步的设备上，进入「设置 → 同步与会话 → 添加设备」，点「显示同步码」。
             {variant === 'mobile'
-              ? '点下面的「扫码」，对准那台设备上的二维码即可。'
-              : '桌面端还有二维码：用手机相机扫一下，把扫出来的文字粘贴到这里即可。'}
+              ? '在电脑上还可以点「显示二维码」，再用这台手机扫码。'
+              : '将那台设备上的同步码复制到这里。'}
           </p>
           {variant === 'mobile' && (
             <SyncButton

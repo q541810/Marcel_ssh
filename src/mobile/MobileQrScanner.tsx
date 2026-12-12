@@ -1,327 +1,313 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
-import { CameraOff, Check, RefreshCw, X } from 'lucide-react';
+import { useEffect, useRef, useState } from 'react';
+import { CameraOff, Check, Keyboard, LoaderCircle, RefreshCw, ScanLine, X } from 'lucide-react';
 import { useAnimatedClose } from '@/hooks/useAnimatedPresence';
-import {
-  acceptScannedSyncCode,
-  cameraErrorMessage,
-  decodeQrFromImageData,
-  maskSyncCode,
-} from '@/lib/qrScan';
+import { prefersReducedMotion } from '@/lib/motion';
+import { acceptScannedSyncCode, maskSyncCode } from '@/lib/qrScan';
+import { cameraPoint, startQrCamera, type QrCameraControls } from './qrCamera';
 import MobileFullscreenPage from './ui/MobileFullscreenPage';
 
-/** 每帧解码的间隔。60fps 全跑解码会把中端机烧热，8fps 已经足够对准就识别。 */
-const DECODE_INTERVAL_MS = 120;
-
-type Phase =
-  | { kind: 'starting' }
-  | { kind: 'scanning' }
-  | { kind: 'confirming'; code: string }
-  | { kind: 'error'; message: string };
-
-/**
- * 手机端「扫一扫同步码」。
- *
- * 存在理由：手机系统相机扫出来是一段又长又密的文字，用户得在相机 App 与应用之间来回
- * 复制粘贴，还容易只复制了一半。这里扫到就直接填进输入框。
- *
- * 几条硬规矩：
- * - **相机必须及时关掉**。关页面、切后台（`visibilitychange`）、扫到码，任何一条路径都要
- *   `track.stop()`，否则相机会一直亮着、耗电且亮指示灯。`stopStream` 是幂等的。
- * - 扫到之后**先确认再填入**：同步码等同于钥匙，而且镜头可能扫到别人的二维码，
- *   不能让一张 Wi-Fi 码直接顶掉输入框里的内容。
- * - 拿不到相机（没权限、没有相机、被占用、非安全上下文）一律给出具体原因和「重试」，
- *   并明确告诉用户还能返回上一页手动粘贴——这条路永远在。
- */
-export default function MobileQrScanner({
-  open,
-  onClose,
-  onAccept,
-}: {
+interface ScannerProps {
   open: boolean;
   onClose: () => void;
-  /** 用户点了「使用这个同步码」。 */
   onAccept: (code: string) => void;
-}) {
-  const [phase, setPhase] = useState<Phase>({ kind: 'starting' });
-  const videoRef = useRef<HTMLVideoElement>(null);
-  const canvasRef = useRef<HTMLCanvasElement | null>(null);
-  const streamRef = useRef<MediaStream | null>(null);
-  const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const runningRef = useRef(false);
+}
+
+type Result =
+  | { kind: 'confirming'; code: string }
+  | { kind: 'error'; source: 'camera' | 'code'; message: string };
+
+export default function MobileQrScanner({ open, onClose, onAccept }: ScannerProps) {
   const { closing, requestClose, onAnimationEnd } = useAnimatedClose(onClose);
-
-  const stopStream = useCallback(() => {
-    runningRef.current = false;
-    if (timerRef.current != null) {
-      clearTimeout(timerRef.current);
-      timerRef.current = null;
-    }
-    const stream = streamRef.current;
-    streamRef.current = null;
-    if (stream) {
-      for (const track of stream.getTracks()) {
-        try {
-          track.stop();
-        } catch {
-          /* 已经停了 */
-        }
-      }
-    }
-    const video = videoRef.current;
-    if (video) video.srcObject = null;
-  }, []);
-
-  /** 扫到一张：立刻关相机（别等用户点确认），震动一下，进确认态。 */
-  const handleDetected = useCallback(
-    (raw: string) => {
-      stopStream();
-      const verdict = acceptScannedSyncCode(raw);
-      if (!verdict.ok) {
-        setPhase({ kind: 'error', message: verdict.reason });
-        return;
-      }
-      try {
-        navigator.vibrate?.(30);
-      } catch {
-        /* 不支持震动就算了 */
-      }
-      setPhase({ kind: 'confirming', code: verdict.code });
-    },
-    [stopStream],
-  );
-
-  const tick = useCallback(() => {
-    if (!runningRef.current) return;
-    const video = videoRef.current;
-    const width = video?.videoWidth ?? 0;
-    const height = video?.videoHeight ?? 0;
-    if (video && width > 0 && height > 0) {
-      const canvas = canvasRef.current ?? document.createElement('canvas');
-      canvasRef.current = canvas;
-      canvas.width = width;
-      canvas.height = height;
-      const context = canvas.getContext('2d', { willReadFrequently: true });
-      if (context) {
-        context.drawImage(video, 0, 0, width, height);
-        let image: ImageData | null = null;
-        try {
-          image = context.getImageData(0, 0, width, height);
-        } catch {
-          image = null;
-        }
-        if (image) {
-          // 用取回来的 ImageData 自己的尺寸，而不是 video 的：两者本该一致，
-          // 但画布被系统缩放、视频帧还没跟上时会有出入，按实际像素解码才稳。
-          const decoded = decodeQrFromImageData(image.data, image.width, image.height);
-          if (decoded) {
-            handleDetected(decoded);
-            return;
-          }
-        }
-      }
-    }
-    timerRef.current = setTimeout(tick, DECODE_INTERVAL_MS);
-  }, [handleDetected]);
-
-  /** 打开相机并开始逐帧解码。重试也走这里。 */
-  const start = useCallback(async () => {
-    stopStream();
-    setPhase({ kind: 'starting' });
-    const media = navigator.mediaDevices;
-    if (!media?.getUserMedia) {
-      setPhase({
-        kind: 'error',
-        message: '这个环境不允许使用相机。可以返回上一页手动粘贴同步码。',
-      });
-      return;
-    }
-    let stream: MediaStream;
-    try {
-      stream = await media.getUserMedia({
-        video: { facingMode: { ideal: 'environment' } },
-        audio: false,
-      });
-    } catch (err) {
-      setPhase({ kind: 'error', message: cameraErrorMessage(err) });
-      return;
-    }
-    // 等相机期间用户可能已经退出：这时候得把刚拿到的流关掉，不能留在外面。
-    streamRef.current = stream;
-    const video = videoRef.current;
-    if (!video) {
-      stopStream();
-      return;
-    }
-    video.srcObject = stream;
-    try {
-      await video.play();
-    } catch {
-      /* 自动播放被拒时画面不动，但流已经在跑，下面的逐帧解码仍可能拿到帧 */
-    }
-    setPhase({ kind: 'scanning' });
-    runningRef.current = true;
-    timerRef.current = setTimeout(tick, DECODE_INTERVAL_MS);
-  }, [stopStream, tick]);
-
-  // 打开就开相机，关闭就关相机。`start` 只依赖稳定的回调，这里不会反复重启。
-  useEffect(() => {
-    if (!open) {
-      stopStream();
-      setPhase({ kind: 'starting' });
-      return;
-    }
-    void start();
-    return stopStream;
-  }, [open, start, stopStream]);
-
-  // 切到后台（锁屏、切应用）必须关相机：Android 会在后台掐掉摄像头，
-  // 不主动停的话回到前台是一块黑屏，还得靠用户点重试。
-  useEffect(() => {
-    if (!open) return;
-    const onVisibility = () => {
-      if (document.visibilityState === 'hidden') stopStream();
-    };
-    document.addEventListener('visibilitychange', onVisibility);
-    return () => document.removeEventListener('visibilitychange', onVisibility);
-  }, [open, stopStream]);
-
-  const handleClose = useCallback(() => {
-    stopStream();
-    requestClose();
-  }, [stopStream, requestClose]);
-
-  const handleRescan = useCallback(() => {
-    void start();
-  }, [start]);
-
-  const handleAccept = useCallback(() => {
-    if (phase.kind !== 'confirming') return;
-    onAccept(phase.code);
-    handleClose();
-  }, [phase, onAccept, handleClose]);
-
   if (!open) return null;
-
   return (
     <MobileFullscreenPage
       region="mobile-qr-scanner"
       className="bg-black"
       closing={closing}
       onExitAnimationEnd={onAnimationEnd}
-      onBack={handleClose}
+      onBack={requestClose}
     >
-      <div className="relative flex min-h-0 flex-1 flex-col">
-        <div className="flex items-center gap-2 px-3 pb-2" style={{ paddingTop: 'max(0.75rem, env(safe-area-inset-top, 0px))' }}>
-          <div className="min-w-0 flex-1 text-title text-white">扫描同步码</div>
-          <button
-            type="button"
-            onClick={handleClose}
-            aria-label="关闭"
-            className="flex h-11 w-11 items-center justify-center rounded-full bg-white/15 text-white active:bg-white/25"
-          >
-            <X aria-hidden className="h-5 w-5" />
-          </button>
-        </div>
-
-        <div className="relative min-h-0 flex-1 overflow-hidden">
-          <video
-            ref={videoRef}
-            autoPlay
-            playsInline
-            muted
-            aria-label="相机预览"
-            className="h-full w-full object-cover"
-          />
-          {(phase.kind === 'starting' || phase.kind === 'scanning') && (
-            <Viewfinder hint={phase.kind === 'starting' ? '正在打开相机…' : undefined} />
-          )}
-
-          {phase.kind === 'error' && (
-            <div
-              role="alert"
-              className="absolute inset-0 flex flex-col items-center justify-center gap-4 bg-black/85 px-8"
-            >
-              <CameraOff aria-hidden className="h-8 w-8 text-white/70" />
-              <p className="text-center text-body leading-relaxed text-white">{phase.message}</p>
-              <div className="flex flex-wrap justify-center gap-2">
-                <button
-                  type="button"
-                  onClick={handleRescan}
-                  className="flex min-h-12 items-center gap-2 rounded-lg bg-white/15 px-4 text-body text-white active:bg-white/25"
-                >
-                  <RefreshCw aria-hidden className="h-4 w-4" />
-                  重试
-                </button>
-                <button
-                  type="button"
-                  onClick={handleClose}
-                  className="flex min-h-12 items-center rounded-lg bg-white/15 px-4 text-body text-white active:bg-white/25"
-                >
-                  手动粘贴
-                </button>
-              </div>
-            </div>
-          )}
-
-          {phase.kind === 'confirming' && (
-            <div className="absolute inset-0 flex flex-col items-center justify-center gap-4 bg-black/85 px-6">
-              <div className="w-full max-w-sm space-y-3 rounded-2xl bg-surface-raised p-5">
-                <div className="flex items-center gap-2 text-body font-medium text-fg">
-                  <Check aria-hidden className="h-4 w-4 text-emerald-400" />
-                  扫到了同步码
-                </div>
-                <div
-                  data-testid="scanned-code"
-                  className="break-all rounded-lg border border-edge bg-surface/70 px-3 py-2 font-mono text-meta text-fg-secondary"
-                >
-                  {maskSyncCode(phase.code)}
-                </div>
-                <p className="text-meta leading-relaxed text-fg-tertiary">
-                  同步码里带着解锁数据的钥匙，只在你自己的设备之间传递。确认这是你自己电脑上那张码再用。
-                </p>
-                <div className="flex flex-wrap gap-2">
-                  <button
-                    type="button"
-                    onClick={handleAccept}
-                    className="min-h-12 flex-1 rounded-lg bg-indigo-600 px-4 text-body font-medium text-white active:bg-indigo-500"
-                  >
-                    使用这个同步码
-                  </button>
-                  <button
-                    type="button"
-                    onClick={handleRescan}
-                    className="min-h-12 rounded-lg bg-fill px-4 text-body text-fg active:bg-state-strong"
-                  >
-                    重新扫
-                  </button>
-                </div>
-              </div>
-            </div>
-          )}
-        </div>
-
-        <p className="px-4 pb-3 pt-2 text-center text-meta leading-relaxed text-white/70">
-          把电脑上「设置 → 同步 → 添加设备」里的二维码对准取景框，光线充足时更容易识别。
-        </p>
-      </div>
+      <ScannerContent closing={closing} onClose={requestClose} onAccept={onAccept} />
     </MobileFullscreenPage>
   );
 }
 
-/** 取景框：四角标记 + 一行提示。纯装饰，不参与解码。 */
-function Viewfinder({ hint }: { hint?: string }) {
+// 全屏页先播放展开动画，下一帧才挂载内容。相机跟着实际预览节点启动。
+function ScannerContent({
+  closing,
+  onClose,
+  onAccept,
+}: Omit<ScannerProps, 'open'> & { closing: boolean }) {
+  const [result, setResult] = useState<Result | null>(null);
+  const video = useRef<HTMLVideoElement>(null);
+  const finder = useRef<HTMLDivElement>(null);
+  const focusRing = useRef<HTMLDivElement>(null);
+  const [controls, setControls] = useState<(QrCameraControls & { zoomLevel?: number }) | null>(null);
+  const [hint, setHint] = useState(false);
+  const zoom = controls?.zoomLevel ?? 1;
+
+  useEffect(() => {
+    if (closing || result) return;
+    const preview = video.current!;
+    const frame = finder.current!;
+    let stop: (() => void) | undefined;
+    const update = () => {
+      stop?.();
+      setControls(null);
+      setHint(false);
+      if (document.visibilityState === 'hidden') return;
+      stop = startQrCamera(preview, frame, {
+        ready: setControls,
+        failed: (message) => setResult({ kind: 'error', source: 'camera', message }),
+        detected: (raw) => {
+          const verdict = acceptScannedSyncCode(raw);
+          if (!verdict.ok) {
+            setResult({ kind: 'error', source: 'code', message: verdict.reason });
+            return;
+          }
+          try {
+            navigator.vibrate?.(30);
+          } catch {
+            // 不支持振动不影响确认。
+          }
+          setResult({ kind: 'confirming', code: verdict.code });
+        },
+      });
+    };
+    update();
+    document.addEventListener('visibilitychange', update);
+    return () => {
+      document.removeEventListener('visibilitychange', update);
+      stop?.();
+    };
+  }, [closing, result]);
+
+  useEffect(() => {
+    if (!controls || result) return;
+    const timer = setTimeout(() => setHint(true), 4500);
+    return () => clearTimeout(timer);
+  }, [controls, result]);
+
+  function focusAt(x: number, y: number) {
+    const preview = video.current;
+    if (!preview?.videoWidth || !preview.videoHeight || !controls?.focus || closing) return;
+    const rect = preview.getBoundingClientRect();
+    const ring = focusRing.current;
+    if (ring) {
+      ring.style.left = `${x - rect.left}px`;
+      ring.style.top = `${y - rect.top}px`;
+      ring.getAnimations?.().forEach((animation) => animation.cancel());
+      ring.animate?.(
+        [
+          { scale: prefersReducedMotion() ? 1 : 1.35, opacity: 1 },
+          { scale: 1, opacity: 1, offset: 0.25 },
+          { scale: 1, opacity: 0 },
+        ],
+        { duration: 850, easing: 'ease-out' },
+      );
+    }
+    void controls.focus(cameraPoint(preview, x, y)).catch(() => {
+      setControls((current) =>
+        current?.focus === controls.focus ? { ...current, focus: undefined } : current,
+      );
+    });
+  }
+
+  async function changeZoom(value: number) {
+    if (!controls?.zoom || closing || zoom === value) return;
+    try {
+      const zoomLevel = await controls.zoom(value);
+      setControls((current) => (current?.zoom === controls.zoom ? { ...current, zoomLevel } : current));
+    } catch {
+      setControls((current) =>
+        current?.zoom === controls.zoom ? { ...current, zoom: undefined } : current,
+      );
+    }
+  }
+
   return (
-    <div className="pointer-events-none absolute inset-0 flex flex-col items-center justify-center gap-4">
-      <div className="relative h-[min(62vw,260px)] w-[min(62vw,260px)]">
-        <span className="absolute left-0 top-0 h-8 w-8 rounded-tl-lg border-l-2 border-t-2 border-white/80" />
-        <span className="absolute right-0 top-0 h-8 w-8 rounded-tr-lg border-r-2 border-t-2 border-white/80" />
-        <span className="absolute bottom-0 left-0 h-8 w-8 rounded-bl-lg border-b-2 border-l-2 border-white/80" />
-        <span className="absolute bottom-0 right-0 h-8 w-8 rounded-br-lg border-b-2 border-r-2 border-white/80" />
+    <div className="relative min-h-0 flex-1 overflow-hidden text-white [container-type:size]">
+      {!result && (
+        <>
+          <video
+            ref={video}
+            autoPlay
+            playsInline
+            muted
+            aria-label="相机预览"
+            className="absolute inset-0 h-full w-full touch-manipulation object-cover"
+            onClick={(event) => focusAt(event.clientX, event.clientY)}
+          />
+          <div className="pointer-events-none absolute inset-0 grid place-items-center">
+            <div
+              ref={finder}
+              className="relative aspect-square w-[min(78vw,54vh,25rem)] max-w-[max(8rem,100cqh_-_18rem)] rounded-2xl landscape:w-[min(46vw,72vh,25rem)] landscape:max-w-none"
+              style={{ boxShadow: '0 0 0 100vmax rgb(0 0 0 / 0.56)' }}
+            >
+              {[
+                '-left-0.5 -top-0.5',
+                '-right-0.5 -top-0.5 rotate-90',
+                '-bottom-0.5 -right-0.5 rotate-180',
+                '-bottom-0.5 -left-0.5 -rotate-90',
+              ].map((corner) => (
+                <svg
+                  key={corner}
+                  aria-hidden
+                  viewBox="0 0 40 40"
+                  className={`absolute h-10 w-10 drop-shadow-[0_1px_3px_rgb(0_0_0/0.7)] ${corner}`}
+                >
+                  <path
+                    d="M2 38V20Q2 2 20 2H38"
+                    fill="none"
+                    stroke="currentColor"
+                    strokeWidth="4"
+                    strokeLinecap="round"
+                  />
+                </svg>
+              ))}
+              <div
+                role="status"
+                className="absolute left-1/2 top-full mt-4 flex w-max max-w-[90vw] -translate-x-1/2 flex-col items-center gap-1 rounded-xl bg-black/35 px-4 py-2 text-center text-body font-medium backdrop-blur-md landscape:left-full landscape:top-1/2 landscape:ml-4 landscape:mt-0 landscape:max-w-[22vw] landscape:translate-x-0 landscape:-translate-y-1/2"
+              >
+                {!controls ? (
+                  <span className="inline-flex items-center gap-2">
+                    <LoaderCircle aria-hidden className="h-4 w-4 motion-safe:animate-spin" />
+                    正在打开相机…
+                  </span>
+                ) : (
+                  <>
+                    <p className="text-balance">对准电脑上的同步二维码</p>
+                    <p className="text-balance text-meta font-normal text-white/85">
+                      {hint
+                        ? '画面模糊时，稍微离远一点'
+                        : controls.focus
+                          ? '轻点二维码对焦'
+                          : '保持手机平稳'}
+                    </p>
+                  </>
+                )}
+              </div>
+            </div>
+          </div>
+          <div
+            ref={focusRing}
+            aria-hidden
+            className="pointer-events-none absolute h-16 w-16 -translate-x-1/2 -translate-y-1/2 rounded-xl border-2 border-amber-300 opacity-0"
+          />
+          <div className="pointer-events-none absolute inset-x-0 bottom-0 flex items-center justify-center gap-5 bg-gradient-to-t from-black/65 to-transparent px-3 pb-[clamp(0.75rem,15cqh_-_5.25rem,2rem)] pt-8 landscape:justify-between landscape:bg-none landscape:pb-4">
+            {controls?.zoom && (
+              <div
+                aria-label="相机倍率"
+                role="group"
+                className="pointer-events-auto flex gap-3 rounded-full bg-black/45 p-1 backdrop-blur-md"
+              >
+                {[1, 2].map((value) => (
+                  <button
+                    key={value}
+                    type="button"
+                    aria-pressed={value === zoom}
+                    onClick={() => void changeZoom(value)}
+                    className="hit-area pressable focus-ring h-8 w-8 rounded-full text-meta font-semibold aria-pressed:bg-white aria-pressed:text-black"
+                  >
+                    {value}×
+                  </button>
+                ))}
+              </div>
+            )}
+            <button
+              type="button"
+              onClick={onClose}
+              className="hit-area pressable focus-ring pointer-events-auto inline-flex items-center gap-2 rounded-full bg-white/15 px-4 py-2 text-body font-medium backdrop-blur-md active:bg-white/25 landscape:ml-auto"
+            >
+              <Keyboard aria-hidden className="h-4 w-4" />
+              手动粘贴
+            </button>
+          </div>
+        </>
+      )}
+
+      <div
+        className="pointer-events-none absolute inset-x-0 top-0 flex items-center bg-gradient-to-b from-black/60 to-transparent px-4 pb-8 landscape:gap-3"
+        style={{ paddingTop: 'max(1rem, env(safe-area-inset-top, 0px))' }}
+      >
+        <button
+          type="button"
+          onClick={onClose}
+          aria-label="关闭"
+          className="hit-area pressable focus-ring pointer-events-auto grid h-8 w-8 place-items-center rounded-full bg-white/15 backdrop-blur-md active:bg-white/25"
+        >
+          <X aria-hidden className="h-5 w-5" />
+        </button>
+        <h1 className="flex-1 pr-8 text-center text-title font-medium landscape:text-left">
+          扫描同步码
+        </h1>
       </div>
-      {hint && (
-        <span className="rounded-full bg-black/50 px-3 py-1 text-meta text-white/80" aria-live="polite">
-          {hint}
-        </span>
+
+      {result && (
+        <div className="absolute inset-x-0 bottom-0 top-16 flex overflow-y-auto px-5 pb-6">
+          <div
+            className="m-auto w-full max-w-sm rounded-2xl bg-surface-raised p-5 text-center text-fg"
+            role={result.kind === 'error' ? 'alert' : 'status'}
+          >
+            {result.kind === 'confirming' ? (
+              <>
+                <div className="mx-auto grid h-12 w-12 place-items-center rounded-full bg-emerald-500/15 text-emerald-400">
+                  <Check aria-hidden className="h-6 w-6" />
+                </div>
+                <h2 className="mt-3 text-title font-semibold">扫到了同步码</h2>
+                <p
+                  data-testid="scanned-code"
+                  className="mt-2 break-all font-mono text-body text-fg-secondary"
+                >
+                  {maskSyncCode(result.code)}
+                </p>
+                <p className="mt-3 text-meta leading-relaxed text-fg-secondary">
+                  同步码包含解锁数据的密钥。请确认二维码来自你自己的电脑。
+                </p>
+              </>
+            ) : (
+              <>
+                {result.source === 'camera' ? (
+                  <CameraOff aria-hidden className="mx-auto h-7 w-7 text-fg-secondary" />
+                ) : (
+                  <ScanLine aria-hidden className="mx-auto h-7 w-7 text-fg-secondary" />
+                )}
+                <h2 className="mt-3 text-title font-semibold">
+                  {result.source === 'camera' ? '相机不可用' : '无法使用这张二维码'}
+                </h2>
+                <p className="mt-2 text-body leading-relaxed text-fg-secondary">{result.message}</p>
+              </>
+            )}
+            <div className="mt-5 flex flex-wrap items-center gap-3">
+              <button
+                type="button"
+                onClick={result.kind === 'error' ? onClose : () => setResult(null)}
+                className="hit-area pressable focus-ring flex-1 whitespace-nowrap rounded-lg bg-fill px-3 py-2 text-body active:bg-fill-strong"
+              >
+                {result.kind === 'error' ? '手动粘贴' : '重新扫'}
+              </button>
+              <button
+                type="button"
+                className="hit-area pressable focus-ring inline-flex flex-auto items-center justify-center gap-2 whitespace-nowrap rounded-lg bg-indigo-600 px-3 py-2 text-body font-medium text-white active:bg-indigo-500"
+                disabled={closing}
+                onClick={() => {
+                  if (result.kind === 'error') return setResult(null);
+                  onAccept(result.code);
+                  onClose();
+                }}
+              >
+                {result.kind === 'error' ? (
+                  <>
+                    <RefreshCw aria-hidden className="h-4 w-4" />
+                    重试
+                  </>
+                ) : (
+                  '使用这个同步码'
+                )}
+              </button>
+            </div>
+          </div>
+        </div>
       )}
     </div>
   );

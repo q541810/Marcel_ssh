@@ -25,6 +25,10 @@ const DOCS = import.meta.glob(
 
 const STALE_PHRASES: { pattern: RegExp; current: string }[] = [
   {
+    pattern: /手动压缩拿它占位|phases\.rs::record_task_failure|loop 同时把 .AgentTask\.handed_back. 置真/,
+    current: 'ConversationActivity 统一占用会话，manager 收尾时记录失败或交回，释放后再通知前端。',
+  },
+  {
     pattern: /自动同步[^。\n]{0,36}(?:每 60 秒一轮|2 秒防抖|停下 500 毫秒后上传)|2 秒防抖后捕获并上传|通知只能提前安排完整同步/,
     current: '本机改动停下 150 毫秒后上传。SSH 通知合并 50 毫秒后优先检查变化目录，保留定时完整检查。',
   },

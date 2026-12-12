@@ -668,7 +668,7 @@ describe.each<SyncVariant>(['desktop', 'mobile'])('SyncPanel（%s）', (variant)
       expect(tauri.syncConfirmHeld).toHaveBeenLastCalledWith(true);
     });
 
-    it('添加设备：默认不取同步码；点显示才取，并提醒等同于钥匙；桌面有放大二维码入口、手机没有', async () => {
+    it('添加设备：点显示才取同步码并提醒等同于钥匙，只有桌面端提供「显示二维码」', async () => {
       await mountEnabled();
       expect(tauri.syncGetSyncCode).not.toHaveBeenCalled();
       expect(document.body.querySelector('[data-testid="sync-code"]')).toBeNull();
@@ -678,14 +678,9 @@ describe.each<SyncVariant>(['desktop', 'mobile'])('SyncPanel（%s）', (variant)
       expect(document.body.querySelector('[data-testid="sync-code"]')?.textContent).toContain('MSYNC1-');
       expect(bodyText()).toContain('等同于钥匙本身');
       // 设置行里**不再内联画小二维码**：控件列 280~320px 装不下能扫的码
-      // （SFTP 同步码 133 模块，每格至少 3 设备像素 = 399px）。只有放大弹层里那张。
+      // （SFTP 同步码 133 模块，每格至少 3 设备像素 = 399px）。只在弹层里显示。
       expect(document.body.querySelector('svg[aria-label="同步码二维码"]')).toBeNull();
-      // 「放大二维码」只在桌面出现：手机用不着扫自己屏幕上的码
-      const zoom = [...document.body.querySelectorAll('button')].find((b) =>
-        (b.textContent ?? '').includes('放大二维码'),
-      );
-      if (variant === 'desktop') expect(zoom).toBeTruthy();
-      else expect(zoom).toBeUndefined();
+      expect(buttons().some((b) => b.textContent?.trim() === '显示二维码')).toBe(variant === 'desktop');
 
       await click(findButton('复制同步码'));
       expect(copy).toHaveBeenCalledWith('MSYNC1-' + 'Zm9v'.repeat(30));
@@ -693,11 +688,11 @@ describe.each<SyncVariant>(['desktop', 'mobile'])('SyncPanel（%s）', (variant)
       await vi.waitFor(() => expect(document.body.querySelector('[data-testid="sync-code"]')).toBeNull());
     });
 
-    it('桌面端放大二维码：点开是白底黑块的大图，每格整数设备像素；关掉后回到设置页', async () => {
+    it('桌面端显示二维码：点开是白底黑块的大图，每格整数设备像素；关掉后回到设置页', async () => {
       if (variant !== 'desktop') return;
       await mountEnabled();
       await click(findButton('显示同步码'));
-      await click(findButton('放大二维码'));
+      await click(findButton('显示二维码'));
 
       const dialog = document.body.querySelector('[role="dialog"]');
       expect(dialog).not.toBeNull();

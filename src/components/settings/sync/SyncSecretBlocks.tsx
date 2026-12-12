@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { Eye, EyeOff, Maximize } from 'lucide-react';
+import { Eye, EyeOff, QrCode } from 'lucide-react';
 import Reveal from '@/components/ui/Reveal';
 import { useSyncStore } from '@/stores/syncStore';
 import { getErrorMessage } from '@/lib/errors';
@@ -97,7 +97,7 @@ function RevealToggle({
 }
 
 /**
- * 添加设备：显示同步码，桌面另有「放大二维码」。
+ * 添加设备：显示同步码，桌面另有「显示二维码」。
  *
  * 为什么二维码不内联画在设置行里：SFTP 的同步码要带整条服务器连接 + 主机指纹，
  * 实测 1100 字符上下、133 个模块（含静区），每格至少要 3~4 个**设备像素**才稳定可扫
@@ -105,7 +105,7 @@ function RevealToggle({
  * 以前写死 168px 硬画进去，每格只剩 1.26 个像素（98 格占 1px、35 格占 2px），
  * 同一张码里格子宽窄不一，手机怎么对都对不上，实测 0/9 次能解出。
  *
- * 所以这里只放一个常驻的「放大二维码」按钮，点开是占满屏幕的弹层，
+ * 所以这里只放「显示二维码」按钮，点开后在独立弹层中绘制，
  * 那里空间够、每格能到 4~5 个设备像素（实测 9/9 全通过，中度镜头模糊也扛得住）。
  * 宁可少一张小图，也不给一张扫不出来的图——后者只会让用户反复试然后认为功能坏了。
  *
@@ -120,7 +120,7 @@ export function AddDeviceBlock({ variant }: { variant: SyncVariant }) {
   const qrMatrix = code !== null ? buildQrMatrix(code) : null;
   const canShowQr = variant === 'desktop' && qrMatrix !== null;
 
-  // 收起时把放大弹层一并关掉（机密已经不在屏幕上了，别再留一扇窗）。
+  // 收起时把二维码弹层一并关掉（机密已经不在屏幕上了，别再留一扇窗）。
   useEffect(() => {
     if (secret.value === null) setZoomOpen(false);
   }, [secret.value]);
@@ -138,12 +138,11 @@ export function AddDeviceBlock({ variant }: { variant: SyncVariant }) {
                 className="w-full"
                 onClick={() => setZoomOpen(true)}
               >
-                <Maximize className="h-4 w-4" aria-hidden />
-                放大二维码
+                <QrCode className="h-4 w-4" aria-hidden />
+                显示二维码
               </SyncButton>
               <p className="text-caption leading-snug text-fg-tertiary">
-                会占满整个屏幕：手机离屏幕 20~30 厘米对着扫最稳。
-                手机端也可以直接用「加入已有同步」里的扫码按钮。
+                在手机上打开「加入已有同步」，选择「同步码」，点「扫码」。
               </p>
             </div>
           )}
