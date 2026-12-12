@@ -25,6 +25,18 @@ const DOCS = import.meta.glob(
 
 const STALE_PHRASES: { pattern: RegExp; current: string }[] = [
   {
+    pattern: /记忆只保存在本机|机密本期不参与同步/,
+    current: '对话与记忆、机密都可以单独开启同步，默认关闭。',
+  },
+  {
+    pattern: /驱动\*\*不持有 DK\*\*去捕获|机密流的 .merge. 首次导出用的是当前时间戳/,
+    current: '机密捕获前必须解锁镜像，首次合并时同名 Key 以云端为准。',
+  },
+  {
+    pattern: /在任何模式下都会被拦下/,
+    current: '内置 Agent 按当前风险规则拦截命令，用户可以修改规则。',
+  },
+  {
     // 2026-12-01：MobileSheet / MobileFullscreenPage / MobileStackPage 三个原语早已自带登记，
     // 这句旧规矩实际诱导出了同一层登记两次（MobileMultiHostPicker）。
     pattern: /新增浮层[^。\n]{0,40}同步注册[^。\n]{0,16}back handler/,
