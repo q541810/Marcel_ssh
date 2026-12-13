@@ -8,6 +8,7 @@ use tauri::{AppHandle, State};
 #[serde(tag = "action", rename_all = "camelCase", deny_unknown_fields)]
 pub enum Control {
     Status,
+    Activate,
     Create { name: String },
     Restore { name: String, uri: String },
     Rename { id: String, name: String },

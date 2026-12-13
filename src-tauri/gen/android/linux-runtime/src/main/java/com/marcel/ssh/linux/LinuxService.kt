@@ -12,7 +12,9 @@ import java.util.concurrent.Executors
 class LinuxService : Service() {
     private lateinit var guests: LinuxEnvironments
     private val disk = Executors.newSingleThreadExecutor()
-    private var foreground = false
+    private enum class Foreground { OFF, CONNECTED, WORKING }
+    private var foreground = Foreground.OFF
+    private val manualLinks = mutableSetOf<IBinder>()
     private val measuring = mutableSetOf<String>()
 
     override fun onCreate() {
@@ -21,14 +23,32 @@ class LinuxService : Service() {
         guests = LinuxEnvironments(this)
     }
 
-    override fun onBind(intent: Intent) = endpoint
+    override fun onBind(intent: Intent): IBinder = endpoint
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int) = START_NOT_STICKY
     override fun onDestroy() {
         disk.shutdown()
         super.onDestroy()
     }
 
-    private val endpoint = object : Binder() {
+    private val endpoint = Endpoint()
+
+    internal inner class Endpoint : Binder() {
+        // Only ConnectActivity in this process can call these methods. An
+        // application binding to ourselves doesn't convey the host's priority.
+        fun attach(owner: IBinder) = synchronized(this@LinuxService) {
+            manualLinks.add(owner)
+            try {
+                updateForeground()
+            } catch (e: Exception) {
+                manualLinks.remove(owner)
+                throw e
+            }
+        }
+
+        fun detach(owner: IBinder) = synchronized(this@LinuxService) {
+            if (manualLinks.remove(owner)) updateForeground()
+        }
+
         override fun onTransact(code: Int, data: Parcel, reply: Parcel?, flags: Int): Boolean {
             if (code != Wire.TRANSACTION || reply == null) return super.onTransact(code, data, reply, flags)
             data.enforceInterface(Wire.TOKEN)
@@ -220,8 +240,13 @@ class LinuxService : Service() {
 
     @Suppress("DEPRECATION")
     private fun updateForeground() {
-        if ((guests.busy() || measuring.isNotEmpty()) == foreground) return
-        if (!foreground) {
+        val mode = when {
+            guests.busy() || measuring.isNotEmpty() -> Foreground.WORKING
+            manualLinks.isNotEmpty() -> Foreground.CONNECTED
+            else -> Foreground.OFF
+        }
+        if (mode == foreground) return
+        if (mode != Foreground.OFF) {
             val manager = getSystemService(NotificationManager::class.java)
             val channel = "linux"
             val builder = if (Build.VERSION.SDK_INT >= 26) {
@@ -231,16 +256,30 @@ class LinuxService : Service() {
             packageManager.getLaunchIntentForPackage(Wire.HOST)?.let {
                 builder.setContentIntent(PendingIntent.getActivity(this, 1, it, PendingIntent.FLAG_IMMUTABLE))
             }
-            startService(Intent(this, LinuxService::class.java))
-            startForeground(710, builder.setSmallIcon(android.R.drawable.stat_notify_sync_noanim)
-                .setContentTitle("Marcel Linux 正在运行").setContentText("在 Marcel SSH 的本机 Linux 设置中管理或停止环境")
-                .setOngoing(true).build())
-            foreground = true
+            if (mode == Foreground.CONNECTED) {
+                builder.setContentTitle("已连接 Marcel SSH").setContentText("当前没有运行中的环境，退出 Marcel SSH 后断开。")
+            } else {
+                builder.setContentTitle("Marcel Linux 正在运行").setContentText("在 Marcel SSH 的本机 Linux 设置中管理或停止环境")
+            }
+            val notification = builder.setSmallIcon(android.R.drawable.stat_notify_sync_noanim)
+                .setOnlyAlertOnce(true).setOngoing(true).build()
+            if (foreground == Foreground.OFF) {
+                val service = Intent(this, LinuxService::class.java)
+                if (Build.VERSION.SDK_INT >= 26) startForegroundService(service) else startService(service)
+                try {
+                    startForeground(710, notification)
+                } catch (e: Exception) {
+                    stopSelf()
+                    throw e
+                }
+            } else {
+                manager.notify(710, notification)
+            }
         } else {
             stopForeground(STOP_FOREGROUND_REMOVE)
             stopSelf()
-            foreground = false
         }
+        foreground = mode
     }
 
     private external fun nativeOpen(root: String, tmp: String, lib: String, timezone: String, fd: Int): String

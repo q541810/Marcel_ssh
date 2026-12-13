@@ -9,6 +9,10 @@
     <application android:label="Marcel Linux" android:icon="@mipmap/ic_launcher" android:allowBackup="false" android:extractNativeLibs="true">
         <meta-data android:name="marcel.linux.min" android:value="${minProtocol}"/>
         <meta-data android:name="marcel.linux.max" android:value="${maxProtocol}"/>
+        <activity android:name=".ConnectActivity" android:exported="true"
+            android:permission="com.marcel.ssh.permission.LINUX"
+            android:theme="@android:style/Theme.DeviceDefault.Dialog.NoActionBar"
+            android:configChanges="orientation|screenSize|keyboardHidden"/>
         <service android:name=".LinuxService" android:exported="true"
             android:permission="com.marcel.ssh.permission.LINUX" android:stopWithTask="false"/>
     </application>

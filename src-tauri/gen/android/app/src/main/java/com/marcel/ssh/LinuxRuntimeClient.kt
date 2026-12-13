@@ -14,7 +14,7 @@ import java.util.zip.ZipFile
 /** Only called on a Rust worker thread. No JavaScript interface, no implicit
  * intents to third-party Linux apps, and no descriptors returned to WebView. */
 @Suppress("DEPRECATION")
-internal class LinuxRuntimeClient(private val app: Context) {
+internal class LinuxRuntimeClient(private val app: Context, private val foreground: LinuxForegroundLink) {
     private val pm = app.packageManager
     private val flags = PackageManager.GET_META_DATA or if (Build.VERSION.SDK_INT >= 28)
         PackageManager.GET_SIGNING_CERTIFICATES else PackageManager.GET_SIGNATURES
@@ -100,7 +100,9 @@ internal class LinuxRuntimeClient(private val app: Context) {
         if (action == "uninstall") {
             check(status.getString("state") !in listOf("missing", "untrusted", "unsupported"))
             val snapshot = request(JSONObject().put("action", "status"))
-            check(!snapshot.optBoolean("busy")) { "请先停止所有环境，再卸载组件" }
+            check(snapshot.optString("state") != "unreachable" && !snapshot.optBoolean("busy")) {
+                "请先连接组件并停止所有环境，再卸载组件"
+            }
             app.startActivity(Intent(Intent.ACTION_DELETE, Uri.parse("package:${Wire.PACKAGE}")).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
             return snapshot
         }
@@ -108,44 +110,65 @@ internal class LinuxRuntimeClient(private val app: Context) {
             check(action == "status") { "本机 Linux 组件未就绪，请在设置中检查版本和签名" }
             return status
         }
-        return bound { binder ->
-            val state = call(binder, JSONObject().put("action", "status"), null)
-            val protocol = minOf(state.getInt("maxProtocol"), Wire.MAX)
-            val features = state.getJSONArray("capabilities")
-            val supported = (0 until features.length()).map { features.getString(it) }
-            if (state.getInt("minProtocol") > protocol) status.put("state", "hostUpdate")
-            else if (protocol < Wire.MIN || !supported.containsAll(Wire.REQUIRED)) status.put("state", "runtimeUpdate")
-            status.put("protocol", protocol)
-            if (action == "status") return@bound merge(status, state)
-            check(status.optString("state") == "ready") { "版本不兼容，请前往设置检查更新" }
-            input.put("protocol", protocol)
-            if (action == "open") {
-                val pair = ParcelFileDescriptor.createSocketPair()
-                pair[0].use { client ->
-                    pair[1].use { service -> call(binder, input, service) }
-                    return@bound JSONObject().put("fd", client.detachFd())
-                }
+        if (action == "activate") {
+            check(foreground.supported()) { "请先覆盖安装支持前台连接的 Marcel Linux 组件" }
+            check(app.checkSelfPermission(Wire.PERMISSION) == PackageManager.PERMISSION_GRANTED) {
+                "系统未授予组件连接权限。请先安装组件，再覆盖安装同签名的 Marcel SSH。"
             }
-            val file = if (action == "restore" || action == "backup") {
-                val uri = Uri.parse(input.getString("uri"))
-                require(uri.scheme == "content") { "请用系统文件选择器指定文件" }
-                input.remove("uri")
-                app.contentResolver.openFileDescriptor(uri, if (action == "backup") "wt" else "r")
-                    ?: error("无法访问所选文件")
-            } else null
-            if (file != null && action == "backup" && Wire.DOCUMENT_ACK in supported) {
-                // SAF uses close on the original descriptor to publish the size.
-                // The service owns a duplicate, so let it acknowledge the last write.
-                val completion = DocumentCompletion(binder, file)
-                try {
-                    binder.linkToDeath(completion, 0)
-                    merge(status, call(binder, input, file, completion))
-                } catch (e: Exception) {
-                    completion.release()
-                    throw e
-                }
-            } else file.use { merge(status, call(binder, input, it)) }
+            foreground.connect()
         }
+        return try {
+            bound { binder -> exchange(binder, status, input, action) }
+        } catch (failure: ConnectionFailure) {
+            if (action != "status") throw failure
+            // Preserve package identity without advertising any usable guest or
+            // treating an unknown work state as safe to update or uninstall.
+            val canActivate = failure.recoverable && foreground.supported()
+            val issue = if (failure.recoverable && !canActivate) {
+                "当前组件无法在后台连接。请用系统安装器覆盖安装新版 Marcel Linux，再回来点「打开并连接」。"
+            } else failure.message
+            status.put("state", "unreachable").put("busy", true)
+                .put("issue", issue).put("canActivate", canActivate)
+        }
+    }
+
+    private fun exchange(binder: IBinder, status: JSONObject, input: JSONObject, action: String): JSONObject {
+        val state = call(binder, JSONObject().put("action", "status"), null)
+        val protocol = minOf(state.getInt("maxProtocol"), Wire.MAX)
+        val features = state.getJSONArray("capabilities")
+        val supported = (0 until features.length()).map { features.getString(it) }
+        if (state.getInt("minProtocol") > protocol) status.put("state", "hostUpdate")
+        else if (protocol < Wire.MIN || !supported.containsAll(Wire.REQUIRED)) status.put("state", "runtimeUpdate")
+        status.put("protocol", protocol)
+        if (action == "status" || action == "activate") return merge(status, state)
+        check(status.optString("state") == "ready") { "版本不兼容，请前往设置检查更新" }
+        input.put("protocol", protocol)
+        if (action == "open") {
+            val pair = ParcelFileDescriptor.createSocketPair()
+            pair[0].use { client ->
+                pair[1].use { service -> call(binder, input, service) }
+                return JSONObject().put("fd", client.detachFd())
+            }
+        }
+        val file = if (action == "restore" || action == "backup") {
+            val uri = Uri.parse(input.getString("uri"))
+            require(uri.scheme == "content") { "请用系统文件选择器指定文件" }
+            input.remove("uri")
+            app.contentResolver.openFileDescriptor(uri, if (action == "backup") "wt" else "r")
+                ?: error("无法访问所选文件")
+        } else null
+        return if (file != null && action == "backup" && Wire.DOCUMENT_ACK in supported) {
+            // SAF uses close on the original descriptor to publish the size.
+            // The service owns a duplicate, so let it acknowledge the last write.
+            val completion = DocumentCompletion(binder, file)
+            try {
+                binder.linkToDeath(completion, 0)
+                merge(status, call(binder, input, file, completion))
+            } catch (e: Exception) {
+                completion.release()
+                throw e
+            }
+        } else file.use { merge(status, call(binder, input, it)) }
     }
 
     private fun merge(target: JSONObject, source: JSONObject): JSONObject {
@@ -194,8 +217,27 @@ internal class LinuxRuntimeClient(private val app: Context) {
         } finally { data.recycle(); output.recycle() }
     }
 
+    private class ConnectionFailure(message: String, val recoverable: Boolean = true) : Exception(message)
+
+    private fun connectionFailure(name: ComponentName): ConnectionFailure {
+        val info = try {
+            pm.getServiceInfo(name, PackageManager.MATCH_DISABLED_COMPONENTS)
+        } catch (_: PackageManager.NameNotFoundException) {
+            return ConnectionFailure("未找到 Marcel Linux 的服务，请覆盖安装最新运行组件。", false)
+        }
+        if (!info.enabled || !info.applicationInfo.enabled || !info.exported) {
+            return ConnectionFailure("Marcel Linux 服务已停用，请在系统应用管理中启用组件。", false)
+        }
+        if (info.permission != Wire.PERMISSION ||
+            app.checkSelfPermission(Wire.PERMISSION) != PackageManager.PERMISSION_GRANTED) {
+            return ConnectionFailure("系统未授予组件连接权限。请保留组件并覆盖安装同签名的 Marcel SSH。", false)
+        }
+        return ConnectionFailure("系统没有建立到 Marcel Linux 的后台连接。")
+    }
+
     private fun bound(block: (IBinder) -> JSONObject): JSONObject {
         check(Looper.myLooper() != Looper.getMainLooper())
+        foreground.current()?.let { return block(it) }
         val latch = CountDownLatch(1)
         var binder: IBinder? = null
         val connection = object : ServiceConnection {
@@ -207,11 +249,20 @@ internal class LinuxRuntimeClient(private val app: Context) {
             override fun onNullBinding(name: ComponentName?) { latch.countDown() }
             override fun onBindingDied(name: ComponentName?) { latch.countDown() }
         }
-        val intent = Intent().setComponent(ComponentName(Wire.PACKAGE, Wire.SERVICE))
-        check(app.bindService(intent, connection, Context.BIND_AUTO_CREATE)) { "暂时无法启动组件，请检查系统后台限制" }
+        val name = ComponentName(Wire.PACKAGE, Wire.SERVICE)
+        val intent = Intent().setComponent(name)
         try {
-            check(latch.await(10, TimeUnit.SECONDS)) { "组件连接超时，请检查系统自启动设置" }
-            return block(binder ?: error("组件已关闭，请重试"))
-        } finally { app.unbindService(connection) }
+            val accepted = try {
+                app.bindService(intent, connection, Context.BIND_AUTO_CREATE)
+            } catch (_: SecurityException) {
+                throw connectionFailure(name)
+            }
+            if (!accepted) throw connectionFailure(name)
+            if (!latch.await(10, TimeUnit.SECONDS)) throw ConnectionFailure("等待 Marcel Linux 连接超时。")
+            return block(binder ?: throw ConnectionFailure("Marcel Linux 在连接时退出。"))
+        } finally {
+            // Android registers the dispatcher even when bindService returns false.
+            try { app.unbindService(connection) } catch (_: IllegalArgumentException) { }
+        }
     }
 }

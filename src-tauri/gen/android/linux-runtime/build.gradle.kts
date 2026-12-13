@@ -29,8 +29,10 @@ android {
         minSdk = 24
         // Only this separate UID runs ELF binaries from the mutable guest.
         // Android 10 removed that ability for applications targeting API 29+.
+        // This standalone APK is distributed outside Google Play.
+        //noinspection ExpiredTargetSdkVersion
         targetSdk = 28
-        versionCode = 1
+        versionCode = 2
         versionName = componentVersion
         manifestPlaceholders["minProtocol"] = protocol("MIN")
         manifestPlaceholders["maxProtocol"] = protocol("MAX")

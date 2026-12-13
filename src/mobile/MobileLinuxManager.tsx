@@ -75,6 +75,7 @@ export function MobileLinuxManager() {
   const close = () => setDialog(undefined);
   const envs = runtime?.environments ?? [];
   const installed = runtime?.state === 'ready';
+  const unreachable = runtime?.state === 'unreachable';
   const backups = runtime?.capabilities?.includes('backup');
   const multiple = runtime?.capabilities?.includes('multiEnvironment');
   const update = apk.phase === 'available' || apk.phase === 'paused';
@@ -127,7 +128,7 @@ export function MobileLinuxManager() {
     await control(request);
   }
 
-  const notice = refreshError || error || hint || apk.message;
+  const notice = refreshError || error || hint || (!unreachable && apk.message);
   const allowPackage = installed || runtime?.state === 'missing' || runtime?.state === 'runtimeUpdate';
   return (
     <div className="flex flex-col gap-3">
@@ -244,14 +245,14 @@ export function MobileLinuxManager() {
         <div className="flex items-center gap-2">
           <HardDrive size={19} className="text-indigo-400" />
           <h3 className="min-w-0 flex-1 text-body font-medium">
-            {installed ? '运行组件' : '在手机上运行 Debian'}
+            {unreachable ? '组件已安装，尚未连接' : installed ? '运行组件' : '在手机上运行 Debian'}
           </h3>
           {runtime?.version && <span className="text-meta text-fg-tertiary">v{runtime.version}</span>}
         </div>
         {!installed && (
           <p className="text-body leading-relaxed text-fg-secondary">
             {runtime
-              ? messages[runtime.state]
+              ? (runtime.issue ?? messages[runtime.state])
               : refreshError
                 ? '无法连接到运行组件，请重试。'
                 : '正在检查本机环境…'}
@@ -261,6 +262,33 @@ export function MobileLinuxManager() {
           <p className="text-meta leading-relaxed text-fg-tertiary">
             {runtime.abi} · PRoot · 协议 {runtime.protocol}。检查与下载沿用应用更新设置，安装时由你确认。
           </p>
+        )}
+        {unreachable && (
+          <>
+            {runtime.canActivate && (
+              <>
+                <p className="text-meta leading-relaxed text-fg-tertiary">
+                  点下面的按钮打开 Marcel Linux，连接后会自动返回。若系统询问是否允许打开，请选「允许」。
+                </p>
+                <button
+                  type="button"
+                  className={`w-full ${primary}`}
+                  disabled={busy}
+                  onClick={() => void control({ action: 'activate' })}
+                >
+                  {busy ? '正在连接…' : '打开并连接'}
+                </button>
+              </>
+            )}
+            <button
+              type="button"
+              className={`w-full ${secondary}`}
+              disabled={busy}
+              onClick={() => void control({ action: 'status' })}
+            >
+              重新检查
+            </button>
+          </>
         )}
         {allowPackage && (
           <>

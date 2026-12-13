@@ -25,7 +25,7 @@ export function NewConnectionMenu({
   onSSH: () => void;
 }) {
   const show = useLinuxStore((s) => s.show);
-  const installed = useLinuxStore((s) => s.runtime?.state === 'ready');
+  const state = useLinuxStore((s) => s.runtime?.state);
   const action =
     'flex w-full items-center gap-3 rounded-xl px-3 py-3 text-left pressable active:bg-state-mid';
   return (
@@ -58,7 +58,11 @@ export function NewConnectionMenu({
           <span className="min-w-0 flex-1">
             <span className="block text-body font-medium">本机 Linux</span>
             <span className="text-meta text-fg-tertiary">
-              {installed ? '创建、恢复或管理环境' : '按需安装，在手机上运行 Debian'}
+              {state === 'unreachable'
+                ? '打开已安装的运行组件'
+                : state === 'ready'
+                  ? '创建、恢复或管理环境'
+                  : '按需安装，在手机上运行 Debian'}
             </span>
           </span>
           <ChevronRight size={16} className="text-fg-tertiary" />
@@ -132,7 +136,9 @@ export function LinuxCards({ onConnect }: { onConnect: (env: LinuxEnvironment) =
           >
             {activeDownload ? <HardDrive size={19} /> : <MonitorCog size={19} />}
             <span className="flex-1">
-              {progress != null
+              {runtime?.state === 'unreachable'
+                ? '组件已安装，点此连接'
+                : progress != null
                 ? `下载运行组件 · ${progress}%`
                 : apk.phase === 'ready'
                   ? '组件已就绪，点此安装'

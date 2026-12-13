@@ -99,7 +99,9 @@ export type LinuxEnvironment = {
 };
 
 export type LinuxRuntime = {
-  state: "missing" | "ready" | "untrusted" | "unsupported" | "runtimeUpdate" | "hostUpdate";
+  state: "missing" | "ready" | "untrusted" | "unsupported" | "runtimeUpdate" | "hostUpdate" | "unreachable";
+  issue?: string;
+  canActivate?: boolean;
   version?: string;
   code?: number;
   protocol?: number;
@@ -113,7 +115,7 @@ export type LinuxRuntime = {
 };
 
 export type LinuxControl =
-  | { action: "status" | "uninstall" }
+  | { action: "status" | "activate" | "uninstall" }
   | { action: "create"; name: string }
   | { action: "restore"; name: string; uri: string }
   | { action: "rename"; id: string; name: string }
