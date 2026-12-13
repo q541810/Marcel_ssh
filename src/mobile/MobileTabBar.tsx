@@ -1,3 +1,5 @@
+import { registerTransferTarget } from '@/stores/transferFlyAnimation';
+import { useTransferStore, selectBadgeCount, selectUnreadErrorCount } from '@/stores/transferStore';
 import { Bot, Folder, Settings, Terminal } from 'lucide-react';
 import { MOBILE_TABS, type MobileTabId } from '@/lib/mobileTabs';
 import { useTaskStore } from '@/stores/taskStore';
@@ -23,6 +25,8 @@ export default function MobileTabBar({
   activeTab,
   onTabChange,
 }: MobileTabBarProps) {
+  const pending = useTransferStore(selectBadgeCount);
+  const errors = useTransferStore(selectUnreadErrorCount);
   const tasks = useTaskStore((s) => s.tasks);
   const unreadCompletedConversations = useTaskStore(
     (s) => s.unreadCompletedConversations,
@@ -65,7 +69,15 @@ export default function MobileTabBar({
             }`}
             aria-current={active ? 'page' : undefined}
           >
-            <div className="relative">
+            <div className="relative" ref={tab.id === 'files' ? registerTransferTarget : undefined}>
+              {tab.id === 'files' && (pending > 0 || errors > 0) && (
+                <span
+                  className={`absolute -right-3 -top-1.5 min-w-3.5 rounded-full px-1 text-center text-caption font-semibold tabular-nums text-white ${errors ? 'bg-red-500' : 'bg-indigo-500'}`}
+                  aria-label={errors ? `${errors} 项传输失败` : `${pending} 项正在传输`}
+                >
+                  {errors || pending}
+                </span>
+              )}
               <Icon className="h-5 w-5" strokeWidth={active ? 2.25 : 1.75} />
               {tab.id === 'settings' && needsAttention(syncState) && (
                 <span className="absolute -top-0.5 -right-1.5">

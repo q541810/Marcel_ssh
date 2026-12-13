@@ -165,7 +165,7 @@ export function batchDeleteProgressText(
   return `${quick ? '正在快速删除' : '正在删除'} ${current}/${total}…`;
 }
 
-// ──────────── 传输失败提示（移动端无传输中心，失败终态需就地可见） ────────────
+// ──────────── 传输失败提示（当前会话就地展示） ────────────
 
 export interface TransferFailureInfo {
   id: string;
@@ -207,7 +207,7 @@ export function latestFailureItem(
   return null;
 }
 
-// ──────────── 传输成功提示（移动端无传输中心，完成态需就地可见） ────────────
+// ──────────── 传输成功提示（当前会话就地展示） ────────────
 
 /** 完成提示的显示时长（短暂可见，不打断操作）。 */
 export const TRANSFER_COMPLETION_BANNER_MS = 8000;
@@ -219,6 +219,7 @@ export const TRANSFER_COMPLETION_BANNER_MS = 8000;
 export const TRANSFER_COMPLETION_FRESH_MS = 120_000;
 
 export interface TransferCompletionInfo {
+  linuxName?: string;
   id: string;
   kind: TransferKind;
   fileName: string;
@@ -238,9 +239,8 @@ export interface TransferCompletionNotice {
 /**
  * 取当前会话最近一次**成功**的传输任务（按 order 逆序扫描）。
  *
- * 与 latestTransferFailure 同源：移动端没有传输中心，顶部活动条只认
- * active/cancelling，条目一到 done 就整条消失 —— 用户既不知道成没成，
- * 也拿不到「文件在哪」。sysopen 任务由后端状态事件驱动、自带语义，不在此提示。
+ * 顶部活动条只展示进行中的任务。完成后就地提示去向，全部记录仍可在传输中心查看。
+ * sysopen 由后端状态事件驱动，不在此提示。
  */
 export function latestTransferCompletion(
   items: Record<string, StoredTransferItem>,
@@ -253,6 +253,7 @@ export function latestTransferCompletion(
     kind: item.kind,
     fileName: item.fileName,
     localPath: item.localPath,
+    ...(item.linux && {linuxName:item.linux.linuxName}),
     remotePath: item.remotePath,
     finishedAt: item.finishedAt ?? 0,
   };
@@ -281,6 +282,9 @@ export function transferCompletionNotice(
 ): TransferCompletionNotice {
   if (info.kind === 'download') {
     const path = info.localPath || info.fileName;
+    if (path.startsWith('content://'))
+      return { text: `已保存到手机 · ${info.fileName}`, path: info.fileName };
+    if (info.linuxName) return { text: `已保存到 ${info.linuxName} · ${path}`, path };
     return { text: `已保存到 ${path}`, path };
   }
   const path = info.remotePath || info.fileName;

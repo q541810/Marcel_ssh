@@ -88,6 +88,21 @@ function seedDeletionRecovery(withFreeConversation = false) {
 }
 
 describe('SessionConversationBindingManager', () => {
+  it('原标签断开再连时仍保留对话，关闭后才释放给其他标签', () => {
+    useSessionStore.setState({
+      sessions: {
+        a: { ...makeSession('a'), status: 'disconnected' },
+        b: makeSession('b'),
+      },
+    });
+    useConversationStore.setState({ activeConversationBySession: { a: 'history' } });
+    expect(sessionConversationBindingManager.getOccupiedConversationIds('b')).toContain('history');
+    expect(sessionConversationBindingManager.findOccupyingSession('history')?.sessionId).toBe('a');
+    useSessionStore.setState({ sessions: { b: makeSession('b') } });
+    expect(sessionConversationBindingManager.getOccupiedConversationIds('b')).not.toContain('history');
+    expect(sessionConversationBindingManager.findOccupyingSession('history')).toBeNull();
+  });
+
   beforeEach(() => {
     vi.clearAllMocks();
     useSessionStore.setState({

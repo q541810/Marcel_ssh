@@ -1,3 +1,6 @@
+import MobileTransferPicker, { type LinuxSelection, type PendingTransfer } from './MobileTransferPicker';
+import { TransferCenterButton } from './MobileTransferCenter';
+import { useLinuxStore, availableLinux, linuxReconnectIssue } from '@/stores/linuxStore';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { open } from '@tauri-apps/plugin-dialog';
 import { writeText } from '@tauri-apps/plugin-clipboard-manager';
@@ -78,11 +81,14 @@ import {
 } from './filesUi';
 import { registerBackHandler } from '@/lib/backHandler';
 import { peekBackPreview } from './backPreview';
-import { resolveSessionDisplayName, sessionStatusLabel } from './sessionUi';
+import { activateMobileSession, requestMobileReconnect, useMobileSessions } from './mobileSessions';
+import MobileSessionSwitcher, { SessionCountButton } from './MobileSessionSwitcher';
+import { canReconnectSession, sessionTitle, sessionStatusLabel } from './sessionUi';
 
 interface MobileFilesHostProps {
   /** When false, host stays mounted but hidden (tab keep-alive). */
   visible?: boolean;
+  sessionKey?: string;
 }
 
 type OpenTarget = { path: string; name: string; size: number };
@@ -93,15 +99,15 @@ const EMPTY_STATE_COPY: Record<
 > = {
   'no-session': {
     title: '未选择会话',
-    body: '请先在终端页连接 SSH 服务器。',
+    body: '请先在终端页打开会话。',
   },
   connecting: {
     title: '正在连接…',
-    body: '连接完成后可浏览远程文件。',
+    body: '连接完成后可浏览文件。',
   },
   disconnected: {
     title: '连接已断开',
-    body: '请在终端页重新连接后再浏览文件。',
+    body: '重新连接后可继续浏览文件。',
   },
   error: {
     title: '连接失败',
@@ -111,12 +117,15 @@ const EMPTY_STATE_COPY: Record<
 
 export default function MobileFilesHost({
   visible = true,
+  sessionKey,
 }: MobileFilesHostProps) {
   const activeSession = useSessionStore((s) => {
-    const id = s.activeSessionId;
+    const id = sessionKey ?? s.activeSessionId;
     return id && !isDebugSession(id) ? (s.sessions[id] ?? null) : null;
   });
   const connections = useConnectionStore((s) => s.connections);
+  const rootRef = useRef<HTMLDivElement>(null);
+  const tab = useMobileSessions((s) => (activeSession ? s.deck.tabs[activeSession.id] : undefined));
   const ids = resolveFilesSessionIds(activeSession);
   const emptyReason = filesEmptyStateReason(activeSession);
   const settingsLoaded = useSettingsStore((s) => s.loaded);
@@ -150,6 +159,11 @@ export default function MobileFilesHost({
   const [returnTrip, setReturnTrip] = useState<{ tab: MobileTabId; name: string } | null>(null);
   /** 编辑器 / 预览是从哪个页签点开的：关闭时直接回那里，而不是停在文件页。 */
   const fileReturnRef = useRef<MobileTabId | null>(null);
+  const returnSession = useRef<string>();
+  const origin = useSessionStore((s) =>
+    returnTrip && returnSession.current ? s.sessions[returnSession.current] : undefined,
+  );
+  const originTab = useMobileSessions((s) => (origin ? s.deck.tabs[origin.id] : undefined));
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [showNewMenu, setShowNewMenu] = useState(false);
@@ -192,10 +206,11 @@ export default function MobileFilesHost({
   // Restore remembered path only after settings loaded (avoid wiping with default "/").
   useEffect(() => {
     if (!bindingKey || !sessionId) {
-      pathInitKeyRef.current = null;
+      if (!activeSession || !sessionKey) pathInitKeyRef.current = null;
       setPathReady(false);
       return;
     }
+    if (!visible && !pathInitKeyRef.current) return;
     if (!settingsLoaded) {
       setPathReady(false);
       return;
@@ -218,7 +233,7 @@ export default function MobileFilesHost({
     setSelectMode(false);
     setMultiSelected(new Set());
     setError(null);
-  }, [bindingKey, sessionId, connectionKey, settingsLoaded]);
+  }, [bindingKey, sessionId, connectionKey, settingsLoaded, visible, sessionKey, activeSession]);
 
   // Persist path memory (mirrors FileManagerPanel); only after restore + settings loaded.
   // 走 localStorage 而不是 settings.update：每切一次目录就整份落盘 + 广播设置变更
@@ -315,7 +330,7 @@ export default function MobileFilesHost({
   // 宿主只订阅「有无活动传输」**布尔**（身份稳定，进度 tick 不触发整页重渲染）；
   // 传输条本身抽成了 MobileTransferBars 小组件、自己订阅条目引用。
 
-  // 移动端无传输中心面板：传输任务失败（error 终态）后顶部条消失，用户无从得知。
+  // 传输失败时顶部活动条会消失，在文件页就地提示，重试操作保留在传输中心。
   // 这里订阅当前 session 最近一次失败任务，若尚未提示过（去重 ref），就地展示错误条。
   // items/order 引用在 store 变更时才替换，订阅它们不会在进度更新时触发重渲染。
   //
@@ -387,8 +402,8 @@ export default function MobileFilesHost({
 
   // 上传 / 下载是两条独立车道（调度器本身就是 upload / download 两条 lane，
   // 桌面两端也可并行）。用一个总布尔会互相禁用，把另一条道白白堵死。
-  const uploadBusy = useTransferStore((s) => selectActiveOf(s, 'upload') !== null);
-  const downloadBusy = useTransferStore((s) => selectActiveOf(s, 'download') !== null);
+  const uploadBusy = useTransferStore((s) => selectActiveOf(s, 'upload')?.sessionId === sessionId);
+  const downloadBusy = useTransferStore((s) => selectActiveOf(s, 'download')?.sessionId === sessionId);
 
   /** 用户自己换目录（点文件夹、路径栏、上级）：不再是「从对话来定位的」那次，清掉返回条与焦点。 */
   const navigateTo = useCallback((path: string) => {
@@ -427,14 +442,22 @@ export default function MobileFilesHost({
   const handleViewerCloseStart = useCallback(() => {
     const back = fileReturnRef.current;
     fileReturnRef.current = null;
-    if (back) requestMobileTab(back);
+    if (back) {
+      const id = returnSession.current;
+      if (id && useSessionStore.getState().sessions[id]) activateMobileSession(id, back);
+      else requestMobileTab(back);
+    }
   }, []);
 
   /** 「← 返回对话」：回到发起定位的页签。 */
   const handleReturnTrip = useCallback(() => {
     const trip = returnTrip;
     setReturnTrip(null);
-    if (trip) requestMobileTab(trip.tab);
+    if (trip) {
+      const id = returnSession.current;
+      if (id && useSessionStore.getState().sessions[id]) activateMobileSession(id, trip.tab);
+      else requestMobileTab(trip.tab);
+    }
   }, [returnTrip]);
 
   const openFile = useCallback(
@@ -459,7 +482,7 @@ export default function MobileFilesHost({
   // 导航到所在目录，再打开（编辑器 / 预览）或只是定位并闪一下。
   const pendingNav = useFileNavStore((s) => (sessionId ? s.pending[sessionId] : undefined));
   useEffect(() => {
-    if (!pendingNav || !sessionId || !pathReady) return;
+    if (!visible || !pendingNav || !sessionId || !pathReady || editorFile || previewFile) return;
     const req = useFileNavStore.getState().take(sessionId);
     if (!req) return;
     const name = req.path.slice(req.path.lastIndexOf('/') + 1) || '/';
@@ -469,12 +492,13 @@ export default function MobileFilesHost({
       setRevealTarget({ dir: parent, name });
       if (currentPathRef.current !== parent) setCurrentPath(parent || '/');
     }
-    const from = req.returnTo && req.returnTo !== 'files' ? req.returnTo : null;
+    returnSession.current = req.returnSessionId;
+    const from = req.returnTo && (req.returnTo !== 'files' || req.returnSessionId) ? req.returnTo : null;
     const opened =
       !req.isDir && req.intent !== 'reveal' && openFileByPath(req.path, name, req.size, req.intent, from);
     // 打开了编辑器 / 预览：返回在它关闭时发生；只是定位（或没能打开）：文件页上给「← 返回对话」
     setReturnTrip(!opened && from ? { tab: from, name } : null);
-  }, [pendingNav, sessionId, pathReady, openFileByPath]);
+  }, [visible, pendingNav, sessionId, pathReady, openFileByPath, editorFile, previewFile]);
 
   useEffect(() => {
     if (!revealTarget || loadedPath === null) return;
@@ -484,7 +508,7 @@ export default function MobileFilesHost({
     if (!hit) return;
     setFocusedName(revealTarget.name);
     requestAnimationFrame(() => {
-      const row = Array.from(document.querySelectorAll<HTMLElement>('[data-file-name]')).find(
+      const row = Array.from(rootRef.current?.querySelectorAll<HTMLElement>('[data-file-name]') ?? []).find(
         (el) => el.dataset.fileName === revealTarget.name,
       );
       if (!row) return;
@@ -596,11 +620,20 @@ export default function MobileFilesHost({
   // 从对话定位过来时（返回条在），返回键先回对话——用户是从那儿来的，要去的也是那儿。
   // 注册只有这一个 effect：两个 effect 各管一个的话，谁后注册谁在栈顶，目录一变顺序就乱。
   useEffect(() => {
-    if (!visible || emptyReason !== 'ready') return;
+    if (!visible || editorFile || previewFile || emptyReason !== 'ready') return;
     if (returnTrip) return registerBackHandler(handleReturnTrip, peekBackPreview());
     if (currentPath === '/') return;
     return registerBackHandler(handleGoUp, peekBackPreview());
-  }, [visible, emptyReason, currentPath, handleGoUp, returnTrip, handleReturnTrip]);
+  }, [
+    visible,
+    editorFile,
+    previewFile,
+    emptyReason,
+    currentPath,
+    handleGoUp,
+    returnTrip,
+    handleReturnTrip,
+  ]);
 
   // 离开文件页：返回条作废（下次来文件页不该还挂着一条陈旧的「返回对话」）。
   // 只在 visible 变化时跑：定位请求在页签切过来之前就可能已落地，不能因为它而误清。
@@ -612,47 +645,62 @@ export default function MobileFilesHost({
     void loadDirectory(currentPath);
   }, [currentPath, loadDirectory]);
 
-  const handleUpload = useCallback(async () => {
+  const runtime = useLinuxStore((s) => s.runtime);
+  const environments = useMemo(
+    () => availableLinux(runtime).filter((env) => env.id !== activeSession?.linuxId),
+    [runtime, activeSession?.linuxId],
+  );
+  const [pick, setPick] = useState<PendingTransfer>();
+  const runTransfer = async (request: PendingTransfer, linux?: LinuxSelection) => {
+    setPick(undefined);
     if (!sessionId) return;
+    const { dir, download } = request;
     try {
-      const filePaths = await withForegroundKeepAlive(keepAliveEnabled, () =>
-        open({
-          multiple: false,
-          title: '选择文件',
-        }),
-      );
+      if (download) {
+        await startDownload(download, joinRemotePath(dir, download.name), undefined, linux);
+        return;
+      }
+      const filePaths =
+        linux?.path ??
+        (await withForegroundKeepAlive(keepAliveEnabled, () =>
+          open({ multiple: false, title: '选择文件' }),
+        ));
       if (!filePaths) return;
       const localPath = Array.isArray(filePaths) ? filePaths[0] : filePaths;
-      // Android SAF 返回 content:// URI，最后一段是编码后的 document id 而非文件名，
-      // 由后端经 ContentResolver 查询真实 DISPLAY_NAME；普通路径直接取 basename。
-      const fileName = isContentUri(localPath)
-        ? await sftpLocalFileName(localPath)
-        : localPath.split(/[/\\]/).pop() || 'upload';
-      const targetPath = joinRemotePath(currentPath, fileName);
-      uploadFile(localPath, fileName, targetPath, () => {
-        void loadDirectory(currentPath);
-      });
-    } catch (err) {
-      // Android 上取消文件选择器是 reject 而非返回 null，不当作错误
-      if (isDialogCancelled(err)) return;
-      setError(`上传失败：${getErrorMessage(err)}`);
-    }
-  }, [sessionId, currentPath, uploadFile, loadDirectory, keepAliveEnabled]);
-
-  const handleDownload = useCallback(
-    async (entry: SftpFileEntry) => {
-      if (entry.is_dir) return;
-      const remote = joinRemotePath(currentPath, entry.name);
-      try {
-        await startDownload(entry, remote);
-      } catch (err) {
-        // Android 上取消保存对话框是 reject 而非返回 null，不当作错误
-        if (isDialogCancelled(err)) return;
-        setError(`下载失败：${getErrorMessage(err)}`);
+      const fileName =
+        linux?.name ??
+        (isContentUri(localPath)
+          ? await sftpLocalFileName(localPath)
+          : localPath.split(/[/\\]/).pop() || 'upload');
+      if (
+        !fileName ||
+        /[/\\]/.test(fileName) ||
+        fileName.includes('\0') ||
+        fileName === '.' ||
+        fileName === '..'
+      ) {
+        setError('文件名包含无效字符，请重命名后再试');
+        return;
       }
-    },
-    [currentPath, startDownload],
-  );
+      uploadFile(
+        localPath,
+        fileName,
+        joinRemotePath(dir, fileName),
+        () => {
+          if (currentPathRef.current === dir) void loadDirectory(dir);
+        },
+        linux ? { linuxId: linux.linuxId, linuxName: linux.linuxName } : undefined,
+      );
+    } catch (err) {
+      if (!isDialogCancelled(err))
+        setError(`${download ? '下载' : '上传'}失败：${getErrorMessage(err)}`);
+    }
+  };
+  const chooseTransfer = (download?: SftpFileEntry) => {
+    const request = { dir: currentPath, download };
+    if (environments.length) setPick(request);
+    else void runTransfer(request);
+  };
 
   const handleMkdir = useCallback(async () => {
     const name = newFolderName.trim();
@@ -808,10 +856,26 @@ export default function MobileFilesHost({
     </div>
   ) : null;
 
+  const editor = activeSession && editorFile && (
+    <MobileFileEditor
+      open={!!editorFile}
+      sessionId={activeSession.id}
+      filePath={editorFile.path}
+      fileName={editorFile.name}
+      fileSize={editorFile.size}
+      onClose={() => setEditorFile(null)}
+      onCloseStart={handleViewerCloseStart}
+      onSaved={() => {
+        void loadDirectory(currentPath);
+      }}
+    />
+  );
   if (emptyReason !== 'ready' || !ids) {
+    const linuxIssue = linuxReconnectIssue(activeSession, runtime);
     const copy =
       EMPTY_STATE_COPY[emptyReason === 'ready' ? 'no-session' : emptyReason];
-    return (
+    return (<>
+      {editor}
       <div
         className="flex h-full min-h-0 flex-col bg-surface-sunken"
         data-region="mobile-files"
@@ -821,24 +885,34 @@ export default function MobileFilesHost({
           className="flex flex-1 flex-col items-center justify-center gap-2 px-6 text-center"
           style={{ paddingTop: 'max(1rem, env(safe-area-inset-top, 0px))' }}
         >
-          <h2 className="text-title font-semibold text-fg">{copy.title}</h2>
-          <p className="text-body text-fg-tertiary">{copy.body}</p>
+          <SessionCountButton />
+          <TransferCenterButton hideIfEmpty/>
+          <h2 className="text-title font-semibold text-fg">{linuxIssue ?? copy.title}</h2>
+          <p className="text-body text-fg-tertiary">{linuxIssue ? '请在本机 Linux 中查看或打开其他环境。' : copy.body}</p>
           {activeSession && (
             <p className="text-meta text-fg-disabled">
-              {sessionStatusLabel(activeSession.status)}
+              {sessionTitle(activeSession, connections, tab)} · {sessionStatusLabel(activeSession.status)}
             </p>
+          )}
+          {activeSession && canReconnectSession(activeSession) && (
+            <button type="button" className="hit-area pressable rounded-xl bg-indigo-600 px-5 py-2 text-body text-white"
+              onClick={() =>
+                linuxIssue ? useLinuxStore.getState().show(true) : requestMobileReconnect(activeSession.id)
+              }>
+              {linuxIssue ? '本机 Linux' : '重连'}
+            </button>
           )}
         </div>
       </div>
-    );
+    </>);
   }
 
-  const hostLabel =
-    resolveSessionDisplayName(activeSession, connections) || '文件';
+  const hostLabel = activeSession ? sessionTitle(activeSession, connections, tab) : '文件';
   const listLoadingMode = filesListLoadingMode(loading, entries.length);
 
-  return (
-    <div
+  return (<>
+    {editor}
+    <div ref={rootRef}
       className="relative flex h-full min-h-0 flex-col bg-surface-sunken"
       data-region="mobile-files"
     >
@@ -847,12 +921,13 @@ export default function MobileFilesHost({
         style={{ paddingTop: 'max(0.5rem, env(safe-area-inset-top, 0px))' }}
       >
         <div className="flex items-center gap-2">
-          <div className="min-w-0 flex-1">
+          <SessionCountButton />
+          <MobileSessionSwitcher>
             <div className="truncate text-body font-semibold text-fg">
               {hostLabel}
             </div>
-            <div className="text-caption text-emerald-400">已连接 · 文件</div>
-          </div>
+            <div className="text-caption text-emerald-400">{activeSession?.linuxId ? '本机 Linux · 文件' : '已连接 · 文件'}</div>
+          </MobileSessionSwitcher>
           <button
             type="button"
             onClick={handleToggleHidden}
@@ -876,9 +951,11 @@ export default function MobileFilesHost({
           >
             刷新
           </button>
+        </div>
+        <div className="flex items-center gap-2">
           <button
             type="button"
-            onClick={() => void handleUpload()}
+            onClick={() => chooseTransfer()}
             disabled={uploadBusy}
             className="rounded-lg bg-indigo-600 px-2.5 py-1.5 text-caption font-medium text-white active:bg-indigo-500 disabled:opacity-50 hit-area"
           >
@@ -906,6 +983,7 @@ export default function MobileFilesHost({
           >
             {selectMode ? '完成' : '选择'}
           </button>
+          <div className="ml-auto"><TransferCenterButton/></div>
         </div>
 
         <div className="flex min-w-0 items-center gap-1">
@@ -1050,10 +1128,10 @@ export default function MobileFilesHost({
           <button
             type="button"
             onClick={handleReturnTrip}
-            className="flex flex-shrink-0 items-center gap-1 rounded-lg px-2.5 py-1.5 text-caption font-medium text-indigo-300 active:bg-state-soft hit-area"
+            className="flex max-w-[55%] flex-shrink-0 items-center gap-1 rounded-lg px-2.5 py-1.5 text-caption font-medium text-indigo-300 active:bg-state-soft hit-area"
           >
             <ArrowLeft className="h-3.5 w-3.5" aria-hidden />
-            返回{RETURN_TAB_LABEL[returnTrip.tab]}
+            <span className="truncate">返回{origin ? sessionTitle(origin, connections, originTab) : RETURN_TAB_LABEL[returnTrip.tab]}</span>
           </button>
           <span className="min-w-0 flex-1 truncate text-caption text-fg-tertiary">
             已定位到 {returnTrip.name}
@@ -1138,7 +1216,7 @@ export default function MobileFilesHost({
             }}
             className="flex-shrink-0 rounded-lg bg-zinc-700 px-2.5 py-1.5 text-caption text-fg active:bg-state-strong hit-area"
           >
-            复制路径
+            {completion.localPath.startsWith('content://') && completion.kind==='download' ? '复制文件名' : '复制路径'}
           </button>
           <button
             type="button"
@@ -1153,7 +1231,8 @@ export default function MobileFilesHost({
 
       {errorBanner('bottom')}
 
-      <MobileTransferBars />
+      <MobileTransferBars sessionId={sessionId}/>
+      {pick && <MobileTransferPicker request={pick} sessionId={sessionId} environments={environments} onClose={()=>setPick(undefined)} onPick={value=>void runTransfer(pick,value)}/>}
 
       {selectMode && (
         <div className="flex flex-shrink-0 flex-wrap items-center gap-2 border-t border-edge-subtle bg-surface/80 px-3 py-2">
@@ -1289,7 +1368,7 @@ export default function MobileFilesHost({
                 disabled={downloadBusy}
                 onClick={() => {
                   setActionOpen(false);
-                  void handleDownload(actionEntry);
+                  chooseTransfer(actionEntry);
                 }}
               >
                 下载
@@ -1682,21 +1761,6 @@ export default function MobileFilesHost({
         </div>
       </MobileSheet>
 
-      {editorFile && (
-        <MobileFileEditor
-          open={!!editorFile}
-          sessionId={sessionId}
-          filePath={editorFile.path}
-          fileName={editorFile.name}
-          fileSize={editorFile.size}
-          onClose={() => setEditorFile(null)}
-          onCloseStart={handleViewerCloseStart}
-          onSaved={() => {
-            void loadDirectory(currentPath);
-          }}
-        />
-      )}
-
       {previewFile && (
         <MobileImageViewer
           key={`${sessionId}:${previewFile.path}`}
@@ -1709,7 +1773,7 @@ export default function MobileFilesHost({
         />
       )}
     </div>
-  );
+  </>);
 }
 
 /** 「返回 X」里的 X：与底部页签的名字一致。 */
@@ -1793,12 +1857,12 @@ function SheetAction({
  * 这一小块；宿主（MobileFilesHost）只订阅「有无活动传输」的布尔，整页
  * 文件列表不再随传输进度调和。抽离本身不改渲染内容与交互。
  */
-function MobileTransferBars() {
+function MobileTransferBars({ sessionId }: { sessionId: string }) {
   const uploadItem = useTransferStore((s) => selectActiveOf(s, 'upload'));
   const downloadItem = useTransferStore((s) => selectActiveOf(s, 'download'));
   return (
     <>
-      {uploadItem && (
+      {uploadItem?.sessionId === sessionId && (
         <TransferBar
           statusText={uploadItem.statusText}
           written={uploadItem.written}
@@ -1810,7 +1874,7 @@ function MobileTransferBars() {
           }
         />
       )}
-      {downloadItem && (
+      {downloadItem?.sessionId === sessionId && (
         <TransferBar
           statusText={downloadItem.statusText}
           written={downloadItem.written}

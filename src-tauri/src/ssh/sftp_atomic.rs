@@ -100,8 +100,23 @@ pub(crate) async fn commit_remote_temp_file(
     allow_replace: bool,
 ) -> Result<(), AppError> {
     let target = resolve_commit_target(sftp, target_path).await?;
+    commit_resolved_temp_file(sftp, temp_path, &target, allow_replace).await
+}
 
-    let existing = sftp.metadata(&target).await.ok();
+/// 不跟随末端链接。调用者已审查目标，用于禁止符号链接的下载。
+pub(crate) async fn commit_resolved_temp_file(
+    sftp: &russh_sftp::client::SftpSession,
+    temp_path: &str,
+    target: &str,
+    allow_replace: bool,
+) -> Result<(), AppError> {
+    let target = target.to_owned();
+
+    let existing = sftp.symlink_metadata(&target).await.ok();
+    if existing.as_ref().is_some_and(|m| m.is_symlink()) {
+        let _ = sftp.remove_file(temp_path).await;
+        return Err(AppError::Ssh("目标路径是符号链接，已取消写入".into()));
+    }
     if let Some(meta) = &existing {
         if meta.is_dir() {
             let _ = sftp.remove_file(temp_path).await;

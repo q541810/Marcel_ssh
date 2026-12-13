@@ -79,6 +79,22 @@ async function resizeContent() {
   });
 }
 describe('transcript follow ownership', () => {
+  it('断开时只有明确绑定的只读会话保留消息，未绑定时仍显示空状态', async () => {
+    await act(async () =>
+      root.render(<AgentTranscript {...props} canInteract={false} mobile readOnly />),
+    );
+    expect(host.textContent).toContain('first');
+    expect(host.textContent).not.toContain('empty');
+    await act(async () =>
+      root.render(
+        <AgentTranscript {...props} canInteract={false} mobile readOnly conversationId={null} />,
+      ),
+    );
+    expect(host.textContent).toContain('empty');
+    await act(async () => root.render(<AgentTranscript {...props} canInteract={false} />));
+    expect(host.textContent).not.toContain('first');
+  });
+
   // 「思考时往上滑会打架」的回归。旧实现两处坏：
   //  1. 滚轮刚下去、浏览器还没滚（没有 scroll 事件）时新内容先到 → 判成「在底部」→
   //     写回 scrollHeight，用户的滚动被吃掉、滚轮动画被掐死；

@@ -39,6 +39,10 @@ use crate::data::DataSourceId;
 use crate::error::AppError;
 
 pub mod install;
+#[cfg(any(test, target_os = "android"))]
+mod linux;
+#[cfg(target_os = "android")]
+pub(crate) use linux::package_action;
 mod notify;
 
 /// 更新签名公钥：minisign 公钥文件整体 base64（`pnpm tauri signer generate`
@@ -365,6 +369,8 @@ async fn tick(app: &AppHandle) {
         retract_for_off(app);
         return;
     }
+    #[cfg(target_os = "android")]
+    linux::schedule(app, mode);
 
     {
         let state = app.state::<UpdaterState>();
@@ -561,6 +567,10 @@ fn clear_cancel_request(app: &AppHandle) {
 /// - 其余切换（自动更新 ↔ 仅提醒）：不动状态、不额外发请求，下一周期自然生效；
 ///   正在进行的下载也不打断（它已经是被授权过的动作，半路掐掉只会让人困惑）。
 pub fn on_update_mode_changed(app: &AppHandle, previous: UpdateMode, next: UpdateMode) {
+    #[cfg(target_os = "android")]
+    if !next.auto_downloads() {
+        linux::stop_automatic();
+    }
     if !next.checks_for_updates() {
         log::info!("更新方式切换为「关闭」：不再检查新版本，停止进行中的下载");
         retract_for_off(app);
@@ -912,9 +922,11 @@ async fn run_download(app: &AppHandle, offer: &LatestRelease) -> Result<Download
     run_download_in(&env, offer).await
 }
 
-async fn run_download_in(
+async fn fetch_package(
     env: &DownloadEnv<'_>,
     offer: &LatestRelease,
+    file_name: &str,
+    resume: bool,
 ) -> Result<DownloadOutcome, String> {
     let dir = env.dir.clone();
     std::fs::create_dir_all(&dir).map_err(|e| format!("无法创建更新缓存目录: {}", e))?;
@@ -926,16 +938,14 @@ async fn run_download_in(
 
     // 磁盘预检：包大小 + 余量
     match fs4::available_space(&dir) {
-        Ok(avail) if avail < expected_size + DISK_HEADROOM_MB * 1024 * 1024 => {
+        Ok(avail) if avail < expected_size.saturating_add(DISK_HEADROOM_MB * 1024 * 1024) => {
             return Err("磁盘空间不足，已停止自动下载".into());
         }
         Ok(_) => {}
         Err(e) => log::warn!("磁盘空间检查失败（继续尝试下载）: {}", e),
     }
 
-    let file_name = installer_file_name(&offer.version);
     let part_path = dir.join(format!("{}.part", file_name));
-    let final_path = dir.join(&file_name);
 
     // 下载候选：GitHub 直链优先，installer_mirrors 逐个 fallback。
     // 镜像只需网络可达即可——内容安全由 sha256（+ Windows 签名）校验兜底，
@@ -959,7 +969,18 @@ async fn run_download_in(
         cancel: env.cancel,
         progress: env.progress,
     };
-    match download.run().await? {
+    #[cfg(target_os = "android")]
+    let outcome = if resume {
+        download.resume().await?
+    } else {
+        download.run().await?
+    };
+    #[cfg(not(target_os = "android"))]
+    let outcome = {
+        let _ = resume;
+        download.run().await?
+    };
+    match outcome {
         crate::download::DownloadOutcome::Cancelled => {
             (env.on_cancelled)();
             return Ok(DownloadOutcome::Cancelled);
@@ -998,6 +1019,23 @@ async fn run_download_in(
     }
 
     // 只保留最新一份：清掉旧包与旧 pending
+
+    Ok(DownloadOutcome::Done(part_path))
+}
+
+async fn run_download_in(
+    env: &DownloadEnv<'_>,
+    offer: &LatestRelease,
+) -> Result<DownloadOutcome, String> {
+    let dir = env.dir.clone();
+    let file_name = installer_file_name(&offer.version);
+    let final_path = dir.join(&file_name);
+    let expected_hash = offer.assets.sha256.clone().unwrap_or_default();
+    let part_path = match fetch_package(env, offer, &file_name, false).await? {
+        DownloadOutcome::Cancelled => return Ok(DownloadOutcome::Cancelled),
+        DownloadOutcome::Done(path) => path,
+    };
+
     cleanup_old_installers(&dir, &file_name);
     std::fs::rename(&part_path, &final_path).map_err(|e| format!("无法保存更新包: {}", e))?;
     let meta = PendingUpdateMeta {

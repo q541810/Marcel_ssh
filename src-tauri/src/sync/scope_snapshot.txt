@@ -136,6 +136,7 @@ settings	mobileBackgroundSettings / keepAliveMinutes	local
 settings	mobileNotificationSettings / agentError	platform
 settings	mobileNotificationSettings / agentTaskDone	platform
 settings	mobileNotificationSettings / enabled	platform
+settings	mobileTabAfterConnect	local
 settings	notificationSettings / enabled	platform
 settings	notificationSettings / notificationVolume	platform
 settings	notificationSettings / sound	platform

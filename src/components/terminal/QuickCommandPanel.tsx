@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useState, useRef } from 'react';
 import { createPortal } from 'react-dom';
 import type { QuickCommand, QuickCommandInput, QuickCommandScope } from '@/lib/types';
-import { useQuickCommandStore } from '@/stores/quickCommandStore';
+import { commandsForConnection, useQuickCommandStore } from '@/stores/quickCommandStore';
 import { getErrorMessage } from '@/lib/errors';
 import Toggle from '@/components/ui/Toggle';
 import Select from '@/components/ui/Select';
@@ -67,10 +67,10 @@ export default function QuickCommandPanel({ sessionId, sessionKey }: QuickComman
   const [activeMenuId, setActiveMenuId] = useState<string | null>(null);
   const [search, setSearch] = useState('');
   const menuRef = useRef<HTMLDivElement>(null);
-  const commands = useQuickCommandStore((s) => s.commands);
+  const commands = useQuickCommandStore((s) => commandsForConnection(s, sessionKey));
   const loading = useQuickCommandStore((s) => s.loading);
   const error = useQuickCommandStore((s) => s.error);
-  const executingId = useQuickCommandStore((s) => s.executingId);
+  const executingId = useQuickCommandStore((s) => s.executingBySession[sessionId]);
   const load = useQuickCommandStore((s) => s.load);
   const add = useQuickCommandStore((s) => s.add);
   const update = useQuickCommandStore((s) => s.update);

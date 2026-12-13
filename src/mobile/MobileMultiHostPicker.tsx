@@ -6,7 +6,6 @@ import { useSessionStore } from '@/stores/sessionStore';
 import { usePrivacyMode } from '@/hooks/usePrivacyMode';
 import { formatConnLabel } from '@/lib/privacy';
 import MobileSheet from './ui/MobileSheet';
-import { registerBackHandler } from '@/lib/backHandler';
 
 /**
  * 多机操控「目标机器」选择器（移动端 Agent 顶栏）。
@@ -50,10 +49,6 @@ export default function MobileMultiHostPicker({
     if (open && connections.length === 0) void fetchConnections();
   }, [open, connections.length, fetchConnections]);
 
-  useEffect(() => {
-    if (!open) return;
-    return registerBackHandler(() => setOpen(false));
-  }, [open]);
 
   const toggle = (id: string) => {
     if (id === activeSession?.configId) return;
@@ -112,11 +107,11 @@ export default function MobileMultiHostPicker({
       >
         <span
           className={`h-1.5 w-1.5 flex-shrink-0 rounded-full ${
-            isCurrentOnline ? 'bg-emerald-400' : 'bg-zinc-600'
+            isCurrentOnline ? 'bg-emerald-400' : 'bg-state-mid'
           }`}
         />
         <span className="min-w-0 flex-1 truncate">
-          {currentLabel || '未连接'}
+          跨机<span className="sr-only">{currentLabel ? `，当前 ${currentLabel}` : '，未连接'}</span>
         </span>
         {selected.length > 0 && (
           <span className="flex h-4 min-w-4 flex-shrink-0 items-center justify-center rounded-full bg-indigo-500 px-1 text-caption font-semibold leading-none text-white">

@@ -1,6 +1,9 @@
-import React, { useEffect, useState } from 'react';
+import { useEffect, useState } from 'react';
+import { useLinuxStore } from '@/stores/linuxStore';
+import { useMobileSessions } from './mobileSessions';
+import { sessionTitle } from './sessionUi';
 import MobileSheet from './ui/MobileSheet';
-import type { AgentTask } from '@/lib/types';
+import type { AgentTask, JobStatus } from '@/lib/types';
 import { useTaskStore } from '@/stores/taskStore';
 import { useJobStore } from '@/stores/jobStore';
 import { useSessionStore } from '@/stores/sessionStore';
@@ -10,13 +13,21 @@ import { sessionConversationBindingManager } from '@/stores/sessionConversationB
 import { getTaskVisualStatus, getListedTasks } from '@/stores/agentStatusSelectors';
 import { AgentStatusIndicator } from '@/components/agent/AgentStatusIndicator';
 import {
-  canJumpToSession,
+  taskOriginSessionId,
   getJobSessionLabel,
   getSessionLabel,
   type TaskCenterCatalog,
   taskStatusBadge,
 } from '@/lib/taskCenterLabels';
 import { ChevronRight } from 'lucide-react';
+
+const statusNames: Record<JobStatus, string> = {
+  running: '运行中',
+  completed: '已完成',
+  failed: '失败',
+  killed: '已终止',
+  interrupted: '已中断',
+};
 
 interface MobileActiveAgentsSheetProps {
   open: boolean;
@@ -66,6 +77,15 @@ export default function MobileActiveAgentsSheet({
   // 会话标签与跳转守卫：与桌面 AgentTasksDrawer 共用 `lib/taskCenterLabels`
   // （含幽灵会话反查、哨兵值特判），同一份逻辑、同一套措辞。
   const catalog: TaskCenterCatalog = { sessions, connections, conversations, tasks };
+  const tabs = useMobileSessions((s) => s.deck.tabs);
+  const environments = useLinuxStore((s) => s.runtime?.environments);
+  const bindings = useConversationStore((s) => s.activeConversationBySession);
+  function displaySession(id: string, fallback: string) {
+    const guest = environments?.find((env) => id === `device:linux:${env.id}`);
+    if (guest) return `本机 · ${guest.name}`;
+    if (sessions[id]) return sessionTitle(sessions[id], connections, tabs[id]);
+    return fallback;
+  }
 
   const getConversationTitle = (task: AgentTask) => {
     const conv = conversations[task.conversationId];
@@ -78,13 +98,8 @@ export default function MobileActiveAgentsSheet({
   };
 
   const handleJumpToTask = async (task: AgentTask) => {
-    // 本机子任务（哨兵 sessionId）与幽灵会话（不在 sessionStore）都没有终端
-    // 标签可切：守卫判定在 canJumpToSession（共享模块）。只切对话，不切终端
-    // 会话，避免 setActiveSession 指向不存在的 id —— 过程一样看得到，会话标签
-    // 在卡片上。与桌面 AgentTasksDrawer 同一口径。
-    if (canJumpToSession(sessions, task, activeSessionId)) {
-      setActiveSession(task.sessionId);
-    }
+    const origin = taskOriginSessionId(task.sessionId, task.id, tasks, sessions);
+    if (origin && origin !== activeSessionId) setActiveSession(origin);
     if (task.conversationId && task.conversationId !== activeConversationId) {
       await sessionConversationBindingManager.openConversation(task.conversationId);
     }
@@ -122,7 +137,7 @@ export default function MobileActiveAgentsSheet({
               : 'border-transparent text-fg-secondary'
           }`}
         >
-          <span>后台作业 (Jobs)</span>
+          <span>后台作业</span>
           <span className="px-1.5 py-0.2 text-caption bg-sky-500/10 text-sky-400 border border-sky-500/20 rounded-full">
             {runningJobs.length}
           </span>
@@ -138,7 +153,12 @@ export default function MobileActiveAgentsSheet({
           ) : (
             runningTasks.map((task) => {
               const isSubTask = Boolean(task.parentTaskId);
-              const sessionLabel = getSessionLabel(catalog, task);
+              const target = displaySession(task.sessionId, getSessionLabel(catalog, task));
+              const origin = taskOriginSessionId(task.sessionId, task.id, tasks, sessions);
+              const sessionLabel =
+                origin && origin !== task.sessionId
+                  ? `${displaySession(origin, '')} → ${target}`
+                  : target;
               const convTitle = getConversationTitle(task);
               const isCurrent = task.conversationId === activeConversationId;
               const visualStatus = getTaskVisualStatus(task);
@@ -210,7 +230,9 @@ export default function MobileActiveAgentsSheet({
             </div>
           ) : (
             jobList.map((job) => {
-              const sessionLabel = getJobSessionLabel(catalog, job.sessionId);
+              const sessionLabel = displaySession(job.sessionId, getJobSessionLabel(catalog, job.sessionId));
+              const owner = job.ownerConversationId;
+              const ownerSession = owner && Object.keys(sessions).find(id => bindings?.[id] === owner);
               const isRunning = job.status === 'running';
               // 上一次应用运行留下、随应用退出中断的作业：没有可终止的东西，
               // 也不会再有新输出——给用户一句解释，别让他以为还在跑。
@@ -243,7 +265,7 @@ export default function MobileActiveAgentsSheet({
                         ? 'text-amber-400 bg-amber-950/40 border border-amber-800/40'
                         : 'text-fg-secondary bg-surface-raised'
                     }`}>
-                      {job.status}
+                      {statusNames[job.status] || job.status}
                     </span>
                   </div>
                   <div className="text-meta font-medium text-fg truncate mb-1">
@@ -254,14 +276,24 @@ export default function MobileActiveAgentsSheet({
                   </div>
                   {isInterrupted && (
                     <p className="text-caption text-amber-400/80 leading-relaxed mb-2">
-                      上一次应用运行留下的作业：应用退出时通道就关闭了，之后的输出看不到；远端进程是否还在运行，要在服务器上确认。
+                      上次应用退出后无法再接收输出。请到原来的环境中确认进程是否还在运行。
                     </p>
                   )}
                   <div className="flex items-center justify-between pt-2 border-t border-edge-subtle/50 text-caption text-fg-tertiary">
                     <span>
-                      输出: {job.totalOutputBytes} 字节
+                      已收到 {job.totalOutputBytes} 字节
                       {job.detail ? ` · ${job.detail}` : ''}
                     </span>
+                    {owner && ownerSession && (
+                      <button type="button" className="hit-area pressable ml-auto px-2 py-1 text-indigo-400"
+                        onClick={() => {
+                          if (ownerSession !== activeSessionId) setActiveSession(ownerSession);
+                          void sessionConversationBindingManager.openConversation(owner);
+                          onClose();
+                        }}>
+                        回到对话
+                      </button>
+                    )}
                     {isRunning && (
                       <button
                         type="button"

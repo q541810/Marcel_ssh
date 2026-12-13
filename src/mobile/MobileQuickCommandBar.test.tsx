@@ -31,7 +31,7 @@ beforeEach(() => {
   useQuickCommandStore.setState({
     commands: [],
     error: null,
-    executingId: null,
+    executingBySession: {},
     lastSessionKey: null,
   });
   container = document.createElement('div');

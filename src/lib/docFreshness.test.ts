@@ -25,6 +25,10 @@ const DOCS = import.meta.glob(
 
 const STALE_PHRASES: { pattern: RegExp; current: string }[] = [
   {
+    pattern: /手机端只有一个 xterm|移动端(无|没有)传输中心|upload\/download 仍为桌面专属工具|桌面支持多标签，还能查看进程|Android 没有本机文件上传\/下载|Android 仍可手动用 SFTP 传文件|\|\s*Agent 本机工具\s*\|\s*支持\s*\|\s*不提供\s*\|/,
+    current: 'Android 支持多会话。内置 Agent 可在安装并准备好本机 Linux 后使用本机工具，对外 MCP 不提供手机文件传输。',
+  },
+  {
     pattern: /手动压缩拿它占位|phases\.rs::record_task_failure|loop 同时把 .AgentTask\.handed_back. 置真/,
     current: 'ConversationActivity 统一占用会话，manager 收尾时记录失败或交回，释放后再通知前端。',
   },
@@ -43,6 +47,18 @@ const STALE_PHRASES: { pattern: RegExp; current: string }[] = [
   {
     pattern: /在任何模式下都会被拦下/,
     current: '内置 Agent 按当前风险规则拦截命令，用户可以修改规则。',
+  },
+  {
+    pattern: /设置页?\s*→\s*(?:工具能力|MCP 服务|长期记忆)/,
+    current: '对外 MCP 服务在「设置 → 工具与扩展」，记忆权限在「设置 → 记忆」。',
+  },
+  {
+    pattern: /\|\s*接入外部 MCP\s*\|\s*✓\s*\|\s*—\s*\||Android 不支持接入外部 MCP/,
+    current: 'Android 可在「设置 → 工具与扩展 → 外部 MCP」接入 HTTP 服务。',
+  },
+  {
+    pattern: /stdio 可以不审批，HTTP 不行/,
+    current: 'HTTP 要求访问令牌。两种接入方式下，外部 Agent 的命令都不经过 Marcel 审批。',
   },
   {
     // 2026-12-01：MobileSheet / MobileFullscreenPage / MobileStackPage 三个原语早已自带登记，

@@ -402,8 +402,8 @@ impl AgentTool for JobOutputTool {
 
     fn description(&self) -> &str {
         "Read output from a background job started with `bash(run_in_background: true)` on the \
-         remote server, or with `local_bash(run_in_background: true)` on the user's own \
-         computer (local job ids look like `local_job_1`, remote ones like `job_1`). \
+         remote server, or with `local_bash(run_in_background: true)` in the local \
+         environment (local job ids look like `local_job_1`, remote ones like `job_1`). \
          The command runs on that machine, but the job record — its id, status, and \
          the output captured so far — belongs to this app, not to the machine. Records \
          survive an app restart: a job still running when the app exited comes back as \
@@ -442,7 +442,7 @@ impl AgentTool for JobOutputTool {
             "properties": {
                 "job_id": {
                     "type": "string",
-                    "description": "Unique ID of the background job: `job_N` for a remote job, `local_job_N` for a job on the user's own computer (both from job_list)."
+                    "description": "Unique ID of the background job: `job_N` for a remote job, `local_job_N` for a job in the local environment (both from job_list)."
                 },
                 "offset": {
                     "type": "integer",
@@ -638,8 +638,7 @@ impl AgentTool for JobKillTool {
     fn description(&self) -> &str {
         "Request cancellation of a running background job by its job ID (remote `job_N` from \
          `bash`, or local `local_job_N` from `local_bash` — the id shape tells which). \
-         Stops waiting for its output and closes its channel (the SSH channel for a remote \
-         job, the process pipe for a local one); the process itself is not guaranteed to stop \
+         Stops waiting for its output and closes its execution channel; the process itself is not guaranteed to stop \
          (a silent, output-redirected, or nohup/setsid-detached process keeps running — \
          verify with ps/pgrep if it matters). A job that already settled cannot be killed; \
          the response says which it was."
@@ -651,7 +650,7 @@ impl AgentTool for JobKillTool {
             "properties": {
                 "job_id": {
                     "type": "string",
-                    "description": "Unique ID of the background job to kill: `job_N` for a remote job, `local_job_N` for a job on the user's own computer."
+                    "description": "Unique ID of the background job to kill: `job_N` for a remote job, `local_job_N` for a job in the local environment."
                 },
                 "reason": {
                     "type": "string",
@@ -710,7 +709,9 @@ impl AgentTool for JobKillTool {
             // 「我们止不了它」以及现在能做什么，别假装刚把它终止了。
             // 目标机器不同，「通道」与「怎么确认残留进程」都不同：把远端那套
             // 原话套在本机作业上，会让模型去服务器上找一个本机进程。
-            if is_local {
+            if is_local && cfg!(target_os = "android") {
+                format!("Job '{job_id}' 在应用退出时已中断，无法终止或继续收取输出。{} 如需确认进程状态，请在原本机 Linux 环境中使用 ps 或 pgrep。", status_line.trim_start())
+            } else if is_local {
                 format!(
                     "Job '{}' 是上一次应用运行留下的作业（状态 interrupted）：应用退出时它的本机管道就关闭了，本应用无法再终止它，也读不到它的新输出。{} 本机进程是否还在运行未知——要确认就在本机查（Windows 用 Get-Process / tasklist，macOS/Linux 用 ps / pgrep <关键字>）；需要停掉它，在本机按需结束对应进程。",
                     job_id,
@@ -730,6 +731,8 @@ impl AgentTool for JobKillTool {
                 "Job '{}' 早在这次调用之前就已经结束了，没有可终止的东西。{}\n原因参数 '{}' 未生效。",
                 job_id, status_line, reason
             )
+        } else if is_local && cfg!(target_os = "android") {
+            format!("Job '{job_id}' 已请求终止，作业结算为 {}\nReason: {reason}\n已关闭本机 Linux 命令通道。进程可能仍在运行，必要时请在原环境中使用 ps 或 pgrep 检查。", status_line.trim_start())
         } else if is_local {
             format!(
                 "Job '{}' 已请求终止，作业结算为：{}\nReason: {}\n\
@@ -783,7 +786,7 @@ impl AgentTool for JobListTool {
     fn description(&self) -> &str {
         "List the background jobs this app is tracking for you (running and already finished), \
          with their ids, descriptions, commands and statuses. These are records of commands \
-         started on the remote server (ids like `job_1`) or on the user's own computer via \
+         started on the remote server (ids like `job_1`) or in the local environment via \
          `local_bash` (ids like `local_job_1`) — not any machine's process table; they also \
          include jobs from earlier app runs, kept as `interrupted` when the app exited \
          mid-job. Use `ps`/`pgrep` via `bash` when you need to know what is actually still \
@@ -845,7 +848,7 @@ impl AgentTool for JobListTool {
             "没有匹配的后台作业。这里只列你自己派发的（上一次应用运行留下的也会列出来，状态记为 interrupted）；\
              若你确信派过却没看到：换个 status 再列一次，或者它已被清理（记录保留 7 天）。\
              另外这只是本应用的记录——远端是否还有进程在跑，要用 bash 执行 ps / pgrep <关键字> 确认\
-             （本机作业则在本机确认：Windows 用 Get-Process，macOS/Linux 用 ps）。"
+             （本机作业则在相应的本机环境里确认）。"
                 .to_string()
         } else {
             let items: Vec<String> = jobs

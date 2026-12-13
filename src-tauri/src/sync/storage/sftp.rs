@@ -45,7 +45,7 @@ use russh_sftp::client::error::Error as SftpError;
 use russh_sftp::client::SftpSession;
 use russh_sftp::protocol::{OpenFlags, StatusCode};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::sync::{watch, Mutex};
+use tokio::sync::{oneshot, watch, Mutex, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use tokio::time::Instant;
 
 use super::{is_hidden_name, rel_segments, RemoteEntry, StorageError, SyncStorage};
@@ -64,10 +64,7 @@ pub const IDLE_DISCONNECT: Duration = Duration::from_secs(120);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 /// 引擎拉增量段时同时读几个文件。
 ///
-/// 同步的增量段很小（几 KB 一个），一个文件要「打开、读、读到结束」三个往返（读缓冲预先分配，
-/// 见 [`READ_CHUNK`]），耗时完全由文件数 × 延迟决定。一条 SFTP 连接里可以同时挂很多请求，
-/// 服务器逐个处理、客户端不用干等上一个的往返，所以开得比 HTTP 的默认值大得多。主流
-/// sftp-server 对单个会话同时打开的句柄数都远高于这个值，不会撞上限。
+/// 小段的「打开、读、确认末尾、确认关闭」各需一个往返。在同一条连接上并发以摊薄延迟。
 const PARALLEL_READS: usize = 16;
 /// 取文件时读缓冲一开始就留出的大小。
 ///
@@ -325,6 +322,60 @@ struct Session {
     home: String,
     /// 正文传输用的独占 SFTP 通道（惰性开，适配器内共用）。
     body: Mutex<Option<Arc<SftpSession>>>,
+    /// 平时共享，只有打开文件碰到句柄上限时才排队等当前这批关闭。
+    files: RwLock<()>,
+}
+
+impl Session {
+    async fn open_file<'a>(
+        &'a self,
+        sftp: &SftpSession,
+        path: &str,
+        flags: OpenFlags,
+    ) -> Result<(RwLockReadGuard<'a, ()>, russh_sftp::client::fs::File), SftpError> {
+        let permit = self.files.read().await;
+        match sftp.open_with_flags(path, flags).await {
+            Ok(file) => return Ok((permit, file)),
+            // 只有这种错误是库在发出 OPEN 之前拒绝的。不能重试已发出的写入或权限错误。
+            Err(SftpError::Limited(msg)) if msg.eq_ignore_ascii_case("handle limit reached") => {}
+            Err(e) => return Err(e),
+        }
+        drop(permit);
+        let exclusive = self.files.write().await;
+        let file = sftp.open_with_flags(path, flags).await?;
+        Ok((RwLockWriteGuard::downgrade(exclusive), file))
+    }
+
+    /// 有序预取在前面的段出错时会丢弃后面的 future。让已发出的 OPEN 收到回执并配对
+    /// CLOSE，即使调用方中途放弃也不继续下载正文，且不用等下一轮重连才能归还名额。
+    async fn read_file(
+        self: Arc<Self>,
+        sftp: Arc<SftpSession>,
+        path: String,
+    ) -> Result<Option<Vec<u8>>, Fail> {
+        let (_cancel_on_drop, cancelled) = oneshot::channel::<()>();
+        tokio::spawn(async move {
+            let (_permit, mut file) = match self.open_file(&sftp, &path, OpenFlags::READ).await {
+                Ok(f) => f,
+                Err(e) if confirmed_missing(&sftp, &path, &e).await => return Ok(None),
+                Err(e) => return Err(sftp_fail(e, "读取文件")),
+            };
+            let mut buf = Vec::with_capacity(READ_CHUNK);
+            let read = tokio::select! {
+                biased;
+                _ = cancelled => Ok(0),
+                result = file.read_to_end(&mut buf) => result,
+            };
+            // russh-sftp 2.3 的 File::drop 只发 close_nowait，不回减本地句柄计数。
+            // 失败也要等关闭确认，同时保留原始读取错误。
+            let closed = file.shutdown().await;
+            read.map_err(|e| io_fail(e, "读取文件"))?;
+            closed.map_err(|e| io_fail(e, "关闭读取文件"))?;
+            Ok(Some(buf))
+        })
+        .await
+        .map_err(|_| Fail::Err(StorageError::Other("同步读取任务意外中断。".into())))?
+    }
 }
 
 struct State {
@@ -438,6 +489,7 @@ impl Inner {
             root,
             home,
             body: Mutex::new(None),
+            files: RwLock::new(()),
         });
         st.session.send_replace(Some(session.clone()));
         st.last_used = Instant::now();
@@ -792,16 +844,7 @@ impl SyncStorage for SftpStorage {
                 let inner = self.inner.clone();
                 async move {
                     let sftp = inner.body_channel(&s).await?;
-                    let mut file = match sftp.open(abs.as_str()).await {
-                        Ok(f) => f,
-                        Err(e) if confirmed_missing(&sftp, &abs, &e).await => return Ok(None),
-                        Err(e) => return Err(sftp_fail(e, "读取文件")),
-                    };
-                    let mut buf = Vec::with_capacity(READ_CHUNK);
-                    file.read_to_end(&mut buf)
-                        .await
-                        .map_err(|e| io_fail(e, "读取文件"))?;
-                    Ok(Some(buf))
+                    s.read_file(sftp, abs).await
                 }
             })
             .await
@@ -822,25 +865,23 @@ impl SyncStorage for SftpStorage {
                     let tmp = sidecar(&target, "sync")?;
                     let flags = OpenFlags::CREATE | OpenFlags::TRUNCATE | OpenFlags::WRITE;
                     // 乐观写：父目录多半已经在了（稳态），只有服务器说「没有这个路径」才去建目录。
-                    let mut file = match sftp.open_with_flags(&tmp, flags).await {
+                    let (permit, mut file) = match s.open_file(&sftp, &tmp, flags).await {
                         Ok(f) => f,
                         Err(e) if is_no_such_file(&e) => {
                             let parent = target.rsplit_once('/').map(|(p, _)| p).unwrap_or("/");
                             inner.ensure_dirs(&s, parent).await?;
-                            sftp.open_with_flags(&tmp, flags)
+                            s.open_file(&sftp, &tmp, flags)
                                 .await
                                 .map_err(|e| sftp_fail(e, "写入文件"))?
                         }
                         Err(e) => return Err(sftp_fail(e, "写入文件")),
                     };
                     // shutdown = 等所有写确认 + 关句柄（关闭失败也会在这里暴露，比如配额超了）
-                    let written = async {
-                        file.write_all(bytes).await?;
-                        file.shutdown().await
-                    }
-                    .await;
+                    let written = file.write_all(bytes).await;
+                    let closed = file.shutdown().await;
                     drop(file);
-                    if let Err(e) = written {
+                    drop(permit);
+                    if let Err(e) = written.and(closed) {
                         let _ = sftp.remove_file(&tmp).await;
                         return Err(io_fail(e, "写入文件"));
                     }

@@ -150,6 +150,7 @@ const DEFAULT_SETTINGS: AppSettings = {
   notificationSettings: DEFAULT_NOTIFICATION_SETTINGS,
   mobileNotificationSettings: DEFAULT_MOBILE_NOTIFICATION_SETTINGS,
   mobileBackgroundSettings: DEFAULT_MOBILE_BACKGROUND_SETTINGS,
+  mobileTabAfterConnect: 'terminal',
   workspaceLayout: DEFAULT_WORKSPACE_LAYOUT,
   uiTheme: normalizeUiTheme(undefined),
   customProtectedPaths: [],

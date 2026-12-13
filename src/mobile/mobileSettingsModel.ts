@@ -1,9 +1,6 @@
 import { DEFAULT_TERMINAL_COLORS } from '@/lib/constants';
 import {
-  SETTINGS_PAGES,
-  isSettingsPageId,
-  type SettingsPage,
-  type SettingsPageId,
+  ANDROID_SETTINGS_PAGES,
 } from '@/lib/settingsCatalog';
 import { buildTerminalFontFamily } from '@/lib/terminalFont';
 import type { AppSettings, TerminalColors } from '@/lib/types';
@@ -24,12 +21,12 @@ export function withMobileSelectionContrast(
 }
 
 /** 页 id / 页名 / 分组 / 顺序与桌面共用同一份目录（`lib/settingsCatalog`），这里只管手机端的组合。 */
-export type MobileSettingsCategoryId = SettingsPageId;
+export type MobileSettingsCategoryId = MobileSettingsCategory['id'];
 
-export type MobileSettingsCategory = SettingsPage;
+export type MobileSettingsCategory = (typeof ANDROID_SETTINGS_PAGES)[number];
 
 export const MOBILE_SETTINGS_CATEGORIES: readonly MobileSettingsCategory[] =
-  SETTINGS_PAGES;
+  ANDROID_SETTINGS_PAGES;
 
 export function getMobileSettingsCategory(
   id: string,
@@ -40,7 +37,7 @@ export function getMobileSettingsCategory(
 export function isMobileSettingsCategoryId(
   id: string,
 ): id is MobileSettingsCategoryId {
-  return isSettingsPageId(id);
+  return getMobileSettingsCategory(id) !== undefined;
 }
 
 export interface TerminalAppearanceResolved {

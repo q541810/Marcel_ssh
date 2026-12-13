@@ -9,11 +9,13 @@ import FileLinkChip from './FileLinkChip';
 export default function ToolFileChips({
   toolName,
   args,
+  result,
 }: {
+  result?: Record<string, unknown>;
   toolName: string;
   args: Record<string, unknown> | undefined;
 }) {
-  const refs = toolFileRefs(toolName, args);
+  const refs = toolFileRefs(toolName, args, result);
   if (refs.length === 0) return null;
   return (
     <div className="ml-3 flex min-w-0 flex-wrap items-center gap-1.5 border-l border-edge/50 py-1 pl-3 pr-1.5 text-meta">

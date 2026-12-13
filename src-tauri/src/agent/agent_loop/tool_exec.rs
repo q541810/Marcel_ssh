@@ -336,6 +336,9 @@ pub(super) fn interruption_notice(host: Option<CommandHost>) -> String {
         Some(CommandHost::Remote) => {
             "[用户中断：已停止等待输出并关闭 SSH 通道，但远端进程不保证已终止——只有它之后还往 stdout/stderr 写东西时，才可能因管道断开（SIGPIPE）退出；静默运行、重定向了输出、被 nohup/setsid/& 脱离的命令会继续在服务器上运行。必要时用 ps/pgrep 确认并按需 kill 清理。]".to_string()
         }
+        #[cfg(target_os = "android")]
+        Some(CommandHost::Local) => "[用户中断。已停止等待本机 Debian 命令，进程可能仍在运行。必要时检查作业和进程。]".to_string(),
+        #[cfg(not(target_os = "android"))]
         Some(CommandHost::Local) => {
             "[用户中断：已停止等待输出并关闭我们这侧的读端，但本机进程不保证已结束——只有它之后还往 stdout/stderr 写东西时，才可能因管道断开而退出；静默运行、重定向了输出、被 Start-Process / nohup / & 脱离的命令会继续在这台电脑上运行。要收尾就自己查了再结束：Windows 用 `Get-Process` / `tasklist` 找到它、`Stop-Process -Id <pid>` 结束；macOS/Linux 用 `ps` / `pgrep` 找到它、`kill <pid>` 结束。]".to_string()
         }
@@ -377,6 +380,17 @@ async fn build_tool_ctx(env: &RoundEnv<'_>, tc: &ToolCall) -> ToolContext {
     //
     // 只在这里分流（而不是让工具自己判断）是刻意的：拿错 ctx 会把「本机命令」
     // 顺着 SSH 打到服务器上，路由依据必须是组装处的事实，不能是模型给的参数。
+    #[cfg(target_os = "android")]
+    let ctx = {
+        let mut ctx = ctx;
+        ctx.linux = env.registry.linux.clone();
+        if env.local_side {
+            if let Some(guest) = &ctx.linux {
+                ctx.session_id = guest.session_id();
+            }
+        }
+        ctx
+    };
     if env.local_side {
         ctx.with_command_exec(env.state.local_command_exec.clone())
             .with_local_side(true)

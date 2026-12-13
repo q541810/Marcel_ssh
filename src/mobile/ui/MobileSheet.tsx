@@ -1,3 +1,5 @@
+import { useContext } from 'react';
+import { MobileSurfaceVisible } from './MobileSurfaceVisible';
 import { useEffect, useLayoutEffect, useRef, useCallback, useState, type ReactNode } from 'react';
 import { createPortal } from 'react-dom';
 import { useAnimatedPresence } from '@/hooks/useAnimatedPresence';
@@ -40,6 +42,7 @@ export default function MobileSheet({
   const scrollRef = useRef<HTMLDivElement>(null);
   const dragStartYRef = useRef<number | null>(null);
   const capturedPointerIdRef = useRef<number | null>(null);
+  const visible = useContext(MobileSurfaceVisible);
   const presence = useAnimatedPresence(open);
   const [motion] = useState(() =>
     createSheetMotion(
@@ -96,10 +99,10 @@ export default function MobileSheet({
   const onCloseRef = useRef(onClose);
   onCloseRef.current = onClose;
   useEffect(() => {
-    if (!open) return;
+    if (!visible || !open) return;
     if (!dismissible) return registerBackHandler(() => {});
     return registerBackHandler(() => onCloseRef.current(), motion.preview);
-  }, [open, dismissible, motion]);
+  }, [visible, open, dismissible, motion]);
 
   const releasePointer = useCallback(() => {
     dragStartYRef.current = null;
@@ -150,7 +153,10 @@ export default function MobileSheet({
   const exiting = presence.phase === 'exit';
 
   return createPortal(
-    <div className="fixed inset-0 z-50 flex flex-col justify-end">
+    <div
+      className="fixed inset-0 z-50 flex flex-col justify-end"
+      style={{ display: visible ? undefined : 'none' }}
+    >
       <div
         ref={backdropRef}
         className={`absolute inset-0 bg-black/60 ${

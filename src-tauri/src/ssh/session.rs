@@ -11,6 +11,7 @@ use crate::utf8_carry::Utf8Carry;
 
 /// Commands sent to the per-session driver task.
 pub(crate) enum SessionCommand {
+    OutputReady,
     Input(Vec<u8>),
     Resize { cols: u32, rows: u32 },
     Disconnect,
@@ -126,6 +127,7 @@ pub(crate) async fn drive_session<H: client::Handler>(
     handle: Arc<tokio::sync::Mutex<client::Handle<H>>>,
     mut cmd_rx: mpsc::UnboundedReceiver<SessionCommand>,
     app: AppHandle,
+    wait_for_output: bool,
 ) -> String {
     let event_name = format!("ssh://output/{}", session_id);
     // 终端输出按字节流逐包到达，一个汉字（3 字节）可能被包边界切成两半：
@@ -137,10 +139,13 @@ pub(crate) async fn drive_session<H: client::Handler>(
     // （两路本就转发到同一事件流，共用缓冲天然保序）。
     let mut pending = String::new();
     let mut batch_deadline: Option<tokio::time::Instant> = None;
+    // 移动端只有拿到真实会话 id 后才能挂上 WebView 输出监听。先让通道
+    // 自身做背压，仍可响应调整窗口和断开，不另存一份终端历史。
+    let mut attached = !wait_for_output;
     let reason = loop {
         tokio::select! {
             // Incoming data from the SSH server
-            msg = channel.wait() => {
+            msg = channel.wait(), if attached => {
                 match msg {
                     Some(ChannelMsg::Data { data }) => {
                         batch_output(&app, &event_name, &stdout_decoder.decode(&data), &mut pending, &mut batch_deadline);
@@ -171,6 +176,7 @@ pub(crate) async fn drive_session<H: client::Handler>(
             // Outgoing commands from the user
             cmd = cmd_rx.recv() => {
                 match cmd {
+                    Some(SessionCommand::OutputReady) => attached = true,
                     Some(SessionCommand::Input(data)) => {
                         if let Err(e) = channel.data(&data[..]).await {
                             log::warn!("写入 SSH 通道失败: {:?}", e);
@@ -255,8 +261,7 @@ mod tests {
     /// 起一个无窗口的 Tauri 宿主，把 `packets` 逐个作为 SSH 数据包喂给真实的
     /// `drive_session`，返回前端会依次收到的终端输出事件和断连原因。
     fn drive_with_packets(packets: Vec<Packet>) -> (Vec<String>, String) {
-        let app = tauri::Builder::default()
-            .any_thread()
+        let app = crate::test_app_builder()
             .build(tauri::test::mock_context(tauri::test::noop_assets()))
             .expect("windowless Tauri host");
         let events: Arc<Mutex<Vec<String>>> = Arc::default();
@@ -273,13 +278,14 @@ mod tests {
             .unwrap();
         let reason = runtime.block_on(async {
             let (client, channel, peer) = test_channels().await;
-            let (_cmd_tx, cmd_rx) = mpsc::unbounded_channel();
+            let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
             let driver = tokio::spawn(drive_session(
                 "terminal-test".to_string(),
                 channel,
                 Arc::new(tokio::sync::Mutex::new(client)),
                 cmd_rx,
                 app.handle().clone(),
+                true,
             ));
             for packet in packets {
                 match packet {
@@ -288,6 +294,9 @@ mod tests {
                 }
             }
             peer.eof().await.unwrap();
+            tokio::task::yield_now().await;
+            assert!(events.lock().is_empty());
+            cmd_tx.send(SessionCommand::OutputReady).unwrap();
             driver.await.unwrap()
         });
         let received = events.lock().clone();
@@ -337,8 +346,7 @@ mod tests {
     /// 时钟用 `start_paused` 定步：所有「等一等再喂下一包」都不耗真实时间。
     #[test]
     fn first_packet_is_immediate_and_followups_batch_into_one_event() {
-        let app = tauri::Builder::default()
-            .any_thread()
+        let app = crate::test_app_builder()
             .build(tauri::test::mock_context(tauri::test::noop_assets()))
             .expect("windowless Tauri host");
         let events: Arc<Mutex<Vec<String>>> = Arc::default();
@@ -362,6 +370,7 @@ mod tests {
                 Arc::new(tokio::sync::Mutex::new(client)),
                 cmd_rx,
                 app.handle().clone(),
+                false,
             ));
             // 首包：让 driver 处理完（立即发 + 开窗）再喂后续
             peer.data(&b"first"[..]).await.unwrap();
@@ -396,8 +405,7 @@ mod tests {
     /// 走回环集成测的话上限边界对不上一个确定的事件切分。
     #[test]
     fn batch_buffer_flushes_early_when_size_cap_reached() {
-        let app = tauri::Builder::default()
-            .any_thread()
+        let app = crate::test_app_builder()
             .build(tauri::test::mock_context(tauri::test::noop_assets()))
             .expect("windowless Tauri host");
         let events: Arc<Mutex<Vec<String>>> = Arc::default();

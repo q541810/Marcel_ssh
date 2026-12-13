@@ -63,6 +63,15 @@ impl fmt::Debug for ConnectionConfig {
     }
 }
 
+/// Both transports hand an already authenticated client to the same terminal,
+/// command and SFTP lifecycle. Local sessions never enter network auth.
+struct Established {
+    info: SessionInfo,
+    handle: client::Handle<Client>,
+    jump_handle: Option<Arc<TokioMutex<client::Handle<Client>>>>,
+    login_password: Option<Zeroizing<String>>,
+}
+
 /// Manages multiple SSH connections indexed by session ID.
 #[derive(Clone)]
 pub struct SshManager {
@@ -74,6 +83,8 @@ pub struct SshManager {
     /// driver from deleting a newer connection.
     generations: Arc<RwLock<HashMap<String, u64>>>,
     known_hosts: Arc<KnownHostsStore>,
+    #[cfg(target_os = "android")]
+    linux_open: Arc<TokioMutex<()>>,
     /// 断连观察者：会话真正断开（driver cleanup 的 dominated 分支）时回调，
     /// 参数为 session_id。command_exec 管理器用它实现级联取消。
     disconnect_observers: Arc<RwLock<Vec<Arc<dyn Fn(&str) + Send + Sync>>>>,
@@ -92,6 +103,8 @@ impl SshManager {
             connections: Arc::new(RwLock::new(HashMap::new())),
             generations: Arc::new(RwLock::new(HashMap::new())),
             known_hosts,
+            #[cfg(target_os = "android")]
+            linux_open: Default::default(),
             disconnect_observers: Arc::new(RwLock::new(Vec::new())),
             activation_order: Arc::new(RwLock::new(std::collections::VecDeque::new())),
         }
@@ -305,6 +318,138 @@ impl SshManager {
             AuthMethod::PrivateKey { .. } => None,
         };
 
+        self.adopt(
+            session_id,
+            app,
+            headless,
+            Established {
+                info: SessionInfo {
+                    host,
+                    port,
+                    username,
+                    connection_id,
+                },
+                handle,
+                jump_handle,
+                login_password,
+            },
+        )
+        .await
+    }
+
+    #[cfg(target_os = "android")]
+    pub(crate) async fn linux_for(
+        &self,
+        session_id: &str,
+    ) -> Option<crate::linux_runtime::Environment> {
+        let info = self.get_session_info(session_id).await?;
+        let id = if info.port == 0 {
+            Some(info.connection_id.as_deref()?.strip_prefix("linux:")?)
+        } else {
+            None
+        };
+        // A broken or missing companion must never block an SSH task.
+        crate::linux_runtime::environment(id).await.ok()
+    }
+
+    #[cfg(target_os = "android")]
+    pub(crate) async fn open_linux(
+        &self,
+        guest: &crate::linux_runtime::Environment,
+        app: Option<AppHandle>,
+        reconnect: Option<String>,
+    ) -> Result<String, AppError> {
+        let _guard = self.linux_open.lock().await;
+        let headless = app.is_none();
+        let conn = guest.connection_id();
+        let session_id = if headless {
+            let key = guest.session_id();
+            if let Some(existing) = self.get_connection(&key).await {
+                if !existing.handle.lock().await.is_closed() {
+                    return Ok(key);
+                }
+                self.disconnect_headless(&key).await;
+            }
+            key
+        } else if let Some(key) = reconnect {
+            if Uuid::parse_str(&key).is_err() || self.is_connected(&key).await {
+                return Err(AppError::Other("标签仍在使用，请先断开会话".into()));
+            }
+            key
+        } else {
+            Uuid::new_v4().to_string()
+        };
+
+        let socket = crate::linux_runtime::socket(guest).await?;
+        // The OS authenticates the signer of both ends before transferring
+        // this socket. The ephemeral guest key cannot pollute known_hosts.
+        let peer = Client {
+            host: conn.clone(),
+            port: 0,
+            store: KnownHostsStore::in_memory(),
+            trust_new: false,
+            verdict: Default::default(),
+            tofu_record_error: Default::default(),
+        };
+        let connect = async {
+            let config = client::Config {
+                inactivity_timeout: None,
+                ..Default::default()
+            };
+            let mut handle = client::connect_stream(Arc::new(config), socket, peer)
+                .await
+                .map_err(|e| AppError::Ssh(format!("本机 Linux 服务连接失败，{e}")))?;
+            if !handle
+                .authenticate_none("root")
+                .await
+                .map_err(|e| AppError::Ssh(e.to_string()))?
+                .success()
+            {
+                return Err(AppError::Ssh("本机环境拒绝了连接".into()));
+            }
+            self.adopt(
+                session_id.clone(),
+                app,
+                headless,
+                Established {
+                    info: SessionInfo {
+                        host: guest.name.clone(),
+                        port: 0,
+                        username: "root".into(),
+                        connection_id: Some(conn),
+                    },
+                    handle,
+                    jump_handle: None,
+                    login_password: None,
+                },
+            )
+            .await
+        };
+        tokio::time::timeout(Duration::from_secs(15), connect)
+            .await
+            .map_err(|_| AppError::Other("本机 Linux 服务没有响应，请检查系统后台限制".into()))??;
+        Ok(session_id)
+    }
+
+    async fn adopt(
+        &self,
+        session_id: String,
+        app: Option<AppHandle>,
+        headless: bool,
+        established: Established,
+    ) -> Result<(), AppError> {
+        let Established {
+            info:
+                SessionInfo {
+                    host,
+                    port,
+                    username,
+                    connection_id,
+                },
+            handle,
+            jump_handle,
+            login_password,
+        } = established;
         // 交互式终端通道。无头模式（MCP 等外部入口）**不需要**：外部调用只用
         // exec 通道与 SFTP 子系统，不分配 PTY 也就不必维持一个 shell 会话。
         // `handle` 在两种情况都留用——exec / SFTP 正是挂在它上面的。
@@ -411,6 +556,7 @@ impl SshManager {
                 shared_handle.clone(),
                 cmd_rx,
                 app_clone.clone(),
+                cfg!(target_os = "android"),
             )
             .await;
             let mut guard = manager_connections.write().await;
@@ -693,6 +839,15 @@ impl SshManager {
             }
         }
         Ok(matches!(response, KeyboardInteractiveAuthResponse::Success))
+    }
+
+    pub(crate) async fn terminal_ready(&self, session_id: &str) -> Result<(), AppError> {
+        self.get_connection(session_id)
+            .await
+            .ok_or_else(|| AppError::Ssh("会话已关闭".into()))?
+            .cmd_tx
+            .send(SessionCommand::OutputReady)
+            .map_err(|_| AppError::Ssh("会话已断开".into()))
     }
 
     /// Send input data to the session's shell channel.

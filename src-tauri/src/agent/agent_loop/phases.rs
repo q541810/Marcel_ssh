@@ -824,8 +824,7 @@ mod delta_batch_tests {
     use crate::llm::streaming::StreamEvent;
 
     fn mock_host() -> (AppHandle, Arc<Mutex<Vec<serde_json::Value>>>) {
-        let app = tauri::Builder::default()
-            .any_thread()
+        let app = crate::test_app_builder()
             .build(tauri::test::mock_context(tauri::test::noop_assets()))
             .expect("windowless Tauri host");
         let events: Arc<Mutex<Vec<serde_json::Value>>> = Arc::default();

@@ -1,5 +1,26 @@
 # Third-Party Notices
 
+## Optional Marcel Linux component for Android
+
+The separate `com.marcel.ssh.linux` APK includes the following upstream components.
+The SSH application does not bundle the Linux image. The [build script](src-tauri/gen/android/linux-runtime/assemble.py)
+records the per-architecture inputs, checksums and packaging changes, including the
+Android library names and the adjustment of the libtalloc soname.
+
+| Component | Source and build information |
+| --- | --- |
+| Debian trixie root filesystem | [Termux proot-distro v4.29.0](https://github.com/termux/proot-distro/releases/tag/v4.29.0) and [Debian Sources](https://sources.debian.org/) |
+| PRoot 5.1.107.105 and loader | [Termux PRoot](https://github.com/termux/proot) and [Termux packaging](https://github.com/termux/termux-packages/tree/master/packages/proot) |
+| libtalloc 2.5.0 | [Samba talloc](https://www.samba.org/ftp/talloc/) and [Termux packaging](https://github.com/termux/termux-packages/tree/master/packages/libtalloc) |
+| libandroid-shmem 0.7 | [Termux libandroid-shmem](https://github.com/termux/libandroid-shmem) |
+| OpenSSH SFTP server 10.0p1-7+deb13u4 | [Debian package](https://packages.debian.org/trixie/openssh-sftp-server) and [corresponding source package](https://deb.debian.org/debian/pool/main/o/openssh/openssh_10.0p1-7+deb13u4.dsc) |
+
+In a newly created environment, see `/usr/share/doc/marcel-linux/<package>/copyright`
+for the bundled PRoot, libtalloc, libandroid-shmem and openssh-sftp-server notices.
+The distribution includes its other package notices in `/usr/share/doc` and
+shared license texts in `/usr/share/common-licenses`. The Rust dependencies
+are recorded separately in the [component lockfile](src-tauri/gen/android/linux-runtime/Cargo.lock).
+
 ## dsh-visualize
 
 Portions of the built-in `Visualize` skill, including its design guidance,

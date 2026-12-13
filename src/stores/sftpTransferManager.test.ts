@@ -51,6 +51,47 @@ describe('sftpTransferManager 的订阅生命周期', () => {
     resetEventChannelsForTest();
   });
 
+  it('保留跨机任务来源、目标连接和本机文件访问策略', async () => {
+    const { listen } = await import('@tauri-apps/api/event');
+    const { useTransferStore } = await import('./transferStore');
+    const { attachTransferListeners, detachTransferListeners } = await import('./sftpTransferManager');
+    vi.mocked(listen).mockClear();
+    attachTransferListeners();
+    const emit = (name: string, payload: unknown) => {
+      const handler = vi.mocked(listen).mock.calls.find(([key]) => key === name)?.[1];
+      if (!handler) throw new Error('缺少传输监听');
+      handler({ event: name, id: 1, payload });
+    };
+    emit('agent-transfer-start', {
+      transferId: 'a',
+      sessionId: 'cross-host',
+      originSessionId: 'start',
+      targetConnectionId: 'target-id',
+      targetHostLabel: '测试机',
+      kind: 'download',
+      fileName: 'a.txt',
+      localPath: '/root/Downloads/a.txt',
+      remotePath: '/work/a.txt',
+      total: 12,
+      taskId: 't1',
+      linuxId: 'guest',
+      linuxName: '工作环境',
+    });
+    expect(useTransferStore.getState().items.a).toMatchObject({
+      status: 'active',
+      source: 'agent',
+      sessionId: 'cross-host',
+      originSessionId: 'start',
+      targetConnectionId: 'target-id',
+      taskId: 't1',
+      linux: { linuxId: 'guest', linuxName: '工作环境', fromAgent: true },
+    });
+    emit('agent-transfer-finished', { transferId: 'a', status: 'error', message: '文件已存在' });
+    expect(useTransferStore.getState().items.a.status).toBe('error');
+    useTransferStore.getState().removeItem('a');
+    detachTransferListeners();
+  });
+
   it('重复 attach 不会重复注册（StrictMode 双挂载），detach 后归零', async () => {
     const { attachTransferListeners, detachTransferListeners } = await import(
       './sftpTransferManager'

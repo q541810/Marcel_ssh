@@ -66,6 +66,8 @@ export function resolveRememberedPath(
   if (connectionKey) {
     const own = memory.byConnection[connectionKey];
     if (usable(own)) return own;
+    // 本机环境有自己的主目录，不能把另一台服务器的工作路径带到新环境。
+    if (connectionKey.startsWith('linux:')) return '/root';
     const legacyOwn = legacy.fileManagerPaths?.[connectionKey];
     if (usable(legacyOwn)) return legacyOwn;
   }
@@ -90,11 +92,12 @@ export function rememberPath(connectionKey: string | null, path: string): void {
   if (!usable(path)) return;
   try {
     const memory = readPathMemory();
+    const last = connectionKey?.startsWith('linux:') ? memory.last : path;
     const unchanged =
-      memory.last === path && (!connectionKey || memory.byConnection[connectionKey] === path);
+      memory.last === last && (!connectionKey || memory.byConnection[connectionKey] === path);
     if (unchanged) return;
     const next: PathMemory = {
-      last: path,
+      last,
       byConnection: connectionKey
         ? { ...memory.byConnection, [connectionKey]: path }
         : memory.byConnection,

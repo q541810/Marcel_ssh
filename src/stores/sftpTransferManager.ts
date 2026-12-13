@@ -45,6 +45,11 @@ interface AgentTransferStartPayload {
   total: number;
   taskId: string;
   targetHostLabel?: string | null;
+  linuxId?: string;
+  linuxName?: string;
+  fromPicker?: boolean;
+  originSessionId?: string;
+  targetConnectionId?: string;
 }
 
 function progressText(
@@ -298,6 +303,13 @@ export function attachTransferListeners() {
           createdAt: Date.now(),
           source: "agent",
           taskId: p.taskId,
+          ...(p.linuxId && {
+            linux: { linuxId: p.linuxId, linuxName: p.linuxName || '本机 Linux', fromAgent: true },
+          }),
+          ...(p.fromPicker && { fromPicker: true }),
+          ...(p.targetHostLabel && { targetHostLabel: p.targetHostLabel }),
+          ...(p.originSessionId && { originSessionId: p.originSessionId }),
+          ...(p.targetConnectionId && { targetConnectionId: p.targetConnectionId }),
         });
         // 直接置 active：agent 传输后端已开始，不走前端 pump 调度。
         store.updateItem(p.transferId, { status: "active" });

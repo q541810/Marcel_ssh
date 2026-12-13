@@ -16,7 +16,9 @@ vi.mock('@/lib/tauri', () => ({
   sshConnect,
   connectWithSavedPassword,
   connectWithSavedPassphrase,
-  sshDisconnect: vi.fn(),
+  sshDisconnect: vi.fn().mockResolvedValue(undefined),
+  linuxConnect: vi.fn(),
+  sshReconnect: vi.fn(),
   detectRemoteOs: vi.fn().mockResolvedValue('linux'),
   forgetRemoteOs: vi.fn(),
   // 连接成功后会拉一次会话快照做对齐，成功路径需要它
@@ -59,6 +61,77 @@ describe('sessionStore', () => {
       status: 'error',
       errorMessage: '连接失败: connection refused',
     });
+  });
+
+  it('连接期间关闭 Linux 标签，晚到的通道直接回收，不抢回另一个标签', async () => {
+    let ready!: (session: string) => void;
+    vi.mocked(tauri.linuxConnect).mockReturnValueOnce(
+      new Promise((resolve) => {
+        ready = resolve;
+      }),
+    );
+    const previous = useSessionStore.getState().connectDebugServer();
+    const opening = useSessionStore
+      .getState()
+      .connectLinux({ id: 'debian', name: 'Debian', phase: 'stopped' });
+    const slot = useSessionStore.getState().activeSessionId!;
+    await useSessionStore.getState().disconnect(slot);
+    ready('linux-tab');
+    await expect(opening).rejects.toThrow('连接已取消');
+    expect(tauri.sshDisconnect).toHaveBeenCalledWith('linux-tab');
+    expect(useSessionStore.getState().activeSessionId).toBe(previous);
+    expect(Object.keys(useSessionStore.getState().sessions)).toEqual([previous]);
+  });
+
+  it('同一个 Debian 可同时打开两次，重连沿用原标签和环境，不查 SSH 凭据', async () => {
+    vi.mocked(tauri.linuxConnect)
+      .mockResolvedValueOnce('first')
+      .mockResolvedValueOnce('second')
+      .mockResolvedValueOnce('first');
+    vi.mocked(tauri.sshListSessions)
+      .mockResolvedValueOnce(['first'])
+      .mockResolvedValueOnce(['first', 'second'])
+      .mockResolvedValueOnce(['first', 'second']);
+    const env = { id: 'a', name: 'Debian', phase: 'running' as const };
+    const api = useSessionStore.getState();
+    await api.connectLinux(env);
+    await api.connectLinux(env);
+    api.updateSessionStatus('first', 'disconnected');
+    await api.reconnect('first');
+    expect(tauri.linuxConnect).toHaveBeenLastCalledWith('a', 'first');
+    expect(tauri.sshReconnect).not.toHaveBeenCalled();
+    expect(tauri.detectRemoteOs).not.toHaveBeenCalled();
+    const { activeSessionId, sessions } = useSessionStore.getState();
+    expect(activeSessionId).toBe('second');
+    expect(sessions.first).toMatchObject({
+      linuxId: 'a',
+      configId: 'linux:a',
+      remotePlatform: 'linux',
+      status: 'connected',
+    });
+    await api.disconnect('first');
+    await api.disconnect('second');
+  });
+
+  it('另一个连接先成功，慢连接只能更新自己的标签', async () => {
+    let ready!: (session: string) => void;
+    vi.mocked(tauri.linuxConnect).mockReturnValueOnce(
+      new Promise((resolve) => {
+        ready = resolve;
+      }),
+    );
+    vi.mocked(tauri.sshListSessions).mockResolvedValueOnce(['late']);
+    const api = useSessionStore.getState();
+    const opening = api.connectLinux({ id: 'debian', name: 'Debian', phase: 'running' });
+    const slot = useSessionStore.getState().activeSessionId;
+    const active = api.connectDebugServer();
+    ready('late');
+    expect(await opening).toBe('late');
+    const result = useSessionStore.getState();
+    expect(result.activeSessionId).toBe(active);
+    expect(result.sessions.late.openingId).toBe(slot);
+    expect(Object.keys(result.sessions)).toEqual(['late', active]);
+    await api.disconnect('late');
   });
 
   it('creates and reuses the local debug server session without SSH', () => {

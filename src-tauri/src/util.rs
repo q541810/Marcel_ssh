@@ -67,7 +67,75 @@ pub(crate) fn validate_local_path(path: &str) -> Result<String, AppError> {
     Ok(path.to_string())
 }
 
-/// Android SAF 返回的 content:// URI（文档选择器 / 保存对话框）。
+/// content:// URI 的打开模式（Android SAF）。
+#[derive(Clone, Copy)]
+pub(crate) enum ContentOpenMode {
+    /// 只读（上传源）。
+    Read,
+    /// 写入并截断（下载目标；SAF ACTION_CREATE_DOCUMENT 创建的文档直接覆写）。
+    #[cfg(not(target_os = "android"))]
+    WriteTruncate,
+}
+
+/// 通过 tauri-plugin-fs 的 `FsExt::fs().open()` 打开 content:// URI。
+/// Android 上底层走 ContentResolver.openAssetFileDescriptor 拿真实 fd，
+/// 返回 std::fs::File；这里用 spawn_blocking 包 JNI 往返，再转 tokio File。
+pub(crate) async fn open_content_uri_file(
+    app: &tauri::AppHandle,
+    uri: String,
+    mode: ContentOpenMode,
+) -> Result<tokio::fs::File, AppError> {
+    use std::str::FromStr;
+    use tauri_plugin_fs::{FilePath, FsExt, OpenOptions};
+
+    let app = app.clone();
+    let std_file = tokio::task::spawn_blocking(move || {
+        // FromStr 是 Infallible；content:// 一定解析为 FilePath::Url
+        let path = FilePath::from_str(&uri).expect("FilePath::from_str is infallible");
+        let mut opts = OpenOptions::new();
+        match mode {
+            ContentOpenMode::Read => {
+                opts.read(true);
+            }
+            #[cfg(not(target_os = "android"))]
+            ContentOpenMode::WriteTruncate => {
+                opts.write(true).truncate(true);
+            }
+        }
+        app.fs().open(path, opts)
+    })
+    .await
+    .map_err(|e| AppError::Ssh(format!("打开文件任务失败: {}", e)))?
+    .map_err(|e| AppError::Ssh(format!("打开文件失败: {}", e)))?;
+
+    Ok(tokio::fs::File::from_std(std_file))
+}
+
+pub(crate) async fn local_file_name(path: String) -> Result<String, AppError> {
+    let path = validate_local_path(&path)?;
+
+    if is_content_uri(&path) {
+        #[cfg(target_os = "android")]
+        {
+            let uri = path.clone();
+            let queried =
+                tokio::task::spawn_blocking(move || crate::util::query_content_display_name(&uri))
+                    .await
+                    .map_err(|e| AppError::Ssh(format!("查询文件名任务失败: {}", e)))?;
+            if let Some(name) = queried {
+                return Ok(name);
+            }
+        }
+        return crate::util::content_uri_fallback_name(&path)
+            .ok_or_else(|| AppError::Ssh("无法从所选文件解析文件名".into()));
+    }
+
+    std::path::Path::new(&path)
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .ok_or_else(|| AppError::Ssh("无法从路径解析文件名".into()))
+}
+
 pub(crate) fn is_content_uri(path: &str) -> bool {
     path.starts_with("content://")
 }
@@ -158,29 +226,8 @@ pub(crate) fn query_content_display_name(uri: &str) -> Option<String> {
     let mut guard = vm.attach_current_thread().ok()?;
     let env: &mut JNIEnv = &mut guard;
 
-    fn run(
-        env: &mut jni::JNIEnv,
-        context_ptr: *mut std::ffi::c_void,
-        uri: &str,
-    ) -> jni::errors::Result<Option<String>> {
-        let context = unsafe { JObject::from_raw(context_ptr as jni::sys::jobject) };
-        let resolver = env
-            .call_method(
-                &context,
-                "getContentResolver",
-                "()Landroid/content/ContentResolver;",
-                &[],
-            )?
-            .l()?;
-        let uri_str: JObject = env.new_string(uri)?.into();
-        let uri_obj = env
-            .call_static_method(
-                "android/net/Uri",
-                "parse",
-                "(Ljava/lang/String;)Landroid/net/Uri;",
-                &[JValue::Object(&uri_str)],
-            )?
-            .l()?;
+    fn run(env: &mut jni::JNIEnv, uri: &str) -> jni::errors::Result<Option<String>> {
+        let (resolver, uri_obj) = crate::android_native::content_uri(env, uri)?;
         let col: JObject = env.new_string("_display_name")?.into();
         let projection = env.new_object_array(1, "java/lang/String", &col)?;
         let projection_obj: JObject = projection.into();
@@ -247,7 +294,7 @@ pub(crate) fn query_content_display_name(uri: &str) -> Option<String> {
         Ok(Some(out))
     }
 
-    match run(env, ctx.context(), uri) {
+    match run(env, uri) {
         Ok(name) => name
             .map(|n| n.replace(['/', '\\', '\0'], "_"))
             .map(|n| n.trim().to_string())

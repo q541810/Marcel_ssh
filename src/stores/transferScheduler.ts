@@ -62,7 +62,13 @@ function finalize(id: string, patch: { status: 'done' | 'error' | 'cancelled'; s
 
 async function runItem(item: TransferItem): Promise<void> {
   if (item.kind === 'upload') {
-    await sftpUploadStream(item.sessionId, item.remotePath, item.localPath, item.id);
+    await sftpUploadStream(
+      item.sessionId,
+      item.remotePath,
+      item.localPath,
+      item.id,
+      ...(item.linux ? ([item.linux] as const) : []),
+    );
   } else if (item.kind === 'folder-upload') {
     await sftpUploadFolderStream(
       item.sessionId,
@@ -72,7 +78,13 @@ async function runItem(item: TransferItem): Promise<void> {
       item.flat ?? false,
     );
   } else {
-    await sftpDownloadStream(item.sessionId, item.remotePath, item.localPath, item.id);
+    await sftpDownloadStream(
+      item.sessionId,
+      item.remotePath,
+      item.localPath,
+      item.id,
+      ...(item.linux ? ([item.linux] as const) : []),
+    );
   }
 }
 

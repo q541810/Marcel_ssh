@@ -23,6 +23,17 @@ import {
 } from '@/lib/toolCatalog';
 
 describe('toolPreview', () => {
+  it.each([
+    ['upload_file', '上传文件', 'upload'],
+    ['download_file', '下载文件', 'download'],
+  ])('%s 的标题、方向与服务器路径来自同一份定义', (name, label, direction) => {
+    expect(toolSpec(name)?.transfer).toBe(direction);
+    expect(toolLabel(name)).toBe(label);
+    expect(toolPreview(name, { remote_path: '/srv/report', local_path: '/root/log' })).toBe(
+      '/srv/report',
+    );
+  });
+
   it('shows a single web_search query', () => {
     expect(toolPreview('web_search', { query: '水月雨 Kadenz' })).toBe('水月雨 Kadenz');
   });
@@ -572,8 +583,7 @@ describe('已登记的消费方不再自带工具名判定（白名单制，见�
     'download_file',
     'memory',
     'memory_recall',
-    // 本机工具族（桌面专属，后端 `#[cfg(desktop)]` 注册；Android 没有本机路径
-    // 语义，走 SAF）：与远端同名工具一一对应，前端全部登记（无留白）。
+    // 桌面直接提供本机工具，Android 在绑定 Linux 后提供。两端使用相同的工具名。
     'local_subagent',
     'local_bash',
     'local_read_file',
@@ -588,8 +598,6 @@ describe('已登记的消费方不再自带工具名判定（白名单制，见�
     'job_kill',
     'job_list',
     'open_cloud_page',
-    'upload_file',
-    'download_file',
   ];
 
   // 用 vite 的 raw glob 读源码：本仓库没装 @types/node，测试里不引 node API。

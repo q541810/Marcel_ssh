@@ -108,6 +108,13 @@ fn registry_snapshot_pins_paths_and_tiers() {
         (Previews, "marcel-previews", Dir, Local, BaseDir::AppData),
         (SysopenTemp, "marcel-sysopen", Dir, Local, BaseDir::AppData),
         (UpdateCache, "update", Dir, Local, BaseDir::AppCache),
+        (
+            LinuxPackageCache,
+            "linux-package",
+            Dir,
+            Local,
+            BaseDir::AppCache,
+        ),
         (SyncState, "sync", Dir, Local, BaseDir::Config),
         (Secrets, "secrets", Virtual, Secret, BaseDir::Config),
     ];

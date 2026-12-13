@@ -156,7 +156,7 @@ export async function subscribeTauriEventReady<T>(
   handler: (payload: T) => void,
 ): Promise<Unsubscribe> {
   const unsubscribe = subscribeTauriEvent<T>(eventName, handler);
-  await (channels.get(eventName)?.ready ?? Promise.resolve());
+  await waitForTauriSubscription(eventName);
   return unsubscribe;
 }
 
@@ -164,6 +164,13 @@ export async function subscribeTauriEventReady<T>(
  * 当前有多少个处理器挂在某个事件上。仅供测试与诊断使用 ——
  * 用来断言「卸载后没有残留订阅」这类此前无法观测的泄漏。
  */
+export async function waitForTauriSubscription(eventName: string): Promise<boolean> {
+  const channel = channels.get(eventName);
+  if (!channel) return false;
+  await channel.ready;
+  return channels.get(eventName) === channel;
+}
+
 export function subscriberCount(eventName: string): number {
   return channels.get(eventName)?.handlers.size ?? 0;
 }

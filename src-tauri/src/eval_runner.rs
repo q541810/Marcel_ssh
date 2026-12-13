@@ -627,8 +627,7 @@ fn run_job() {
     std::fs::create_dir_all(&job.work_dir).expect("work dir");
     SANDBOX.store(true, Ordering::Relaxed);
 
-    let app = tauri::Builder::default()
-        .any_thread()
+    let app = crate::test_app_builder()
         .build(tauri::test::mock_context(tauri::test::noop_assets()))
         .expect("windowless Tauri host");
     assert!(app.webview_windows().is_empty());
@@ -775,6 +774,8 @@ fn run_job() {
             .expect("create conversation");
         let manager = AgentManager::new(state.clone());
         let spec = AgentSpec {
+            #[cfg(target_os = "android")]
+            linux: state.ssh_manager.linux_for(&session_id).await,
             task_id: MAIN_TASK_ID.into(),
             mode: job.mode.clone(),
             role: AgentRole::Main,

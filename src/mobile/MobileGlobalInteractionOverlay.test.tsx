@@ -2,6 +2,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
+import { useMobileSessions } from './mobileSessions';
 import { LOCAL_SESSION_SENTINEL } from '@/lib/toolCatalog';
 import type { ActiveInteractionPayload, AgentTask, QuestionItem } from '@/lib/types';
 
@@ -60,7 +61,8 @@ vi.mock('@/stores/conversationStore', () => ({
 }));
 vi.mock('@/stores/taskStore', () => ({
   useTaskStore: Object.assign(
-    (sel: (s: Record<string, unknown>) => unknown) => sel({ stopTask: mocks.stopTask }),
+    (sel: (s: Record<string, unknown>) => unknown) =>
+      sel({ tasks: mocks.tasks, stopTask: mocks.stopTask }),
     { getState: () => ({ tasks: mocks.tasks }) },
   ),
 }));
@@ -131,6 +133,7 @@ beforeEach(() => {
   mocks.activeSessionId = null;
   mocks.activeConversationId = null;
   mocks.privacy = false;
+  useMobileSessions.setState({ deck: { order: [], tabs: {} }, listing: false, panel: null });
   container = document.createElement('div');
   document.body.appendChild(container);
   root = createRoot(container);
@@ -179,6 +182,34 @@ function minimize() {
  * （以前后端把 `user@真实IP:端口` 拼成字符串直接下发，面板原样显示、脱敏不生效）。
  * 与桌面 `GlobalInteractionOverlay.test.tsx` 同一组用例、同一口径。
  */
+it('同一台服务器的多个会话按原标签区分，审批和浮动条保留脱敏地址', () => {
+  mocks.privacy = true;
+  mocks.interaction = localApproval({ sessionTarget: { username: 'ops', host: REAL_HOST, port: 2222 } });
+  useMobileSessions.setState({
+    deck: { order: [PARENT_SESSION], tabs: { [PARENT_SESSION]: { ordinal: 2, label: '看日志' } } },
+  });
+  render();
+  expect(document.body.textContent).toContain('看日志 · ops@***:****');
+  minimize();
+  expect(document.body.textContent).toContain('看日志 · ops@***:****');
+  expect(document.body.textContent).not.toContain(REAL_HOST);
+});
+
+it('第一条连接也显示标签序号，当前标签的子任务不会被标成来自其他会话', () => {
+  mocks.activeSessionId = PARENT_SESSION;
+  mocks.interaction = localApproval();
+  useMobileSessions.setState({
+    deck: {
+      order: [PARENT_SESSION, 'second'],
+      tabs: { [PARENT_SESSION]: { ordinal: 1 }, second: { ordinal: 2 } },
+    },
+  });
+  render();
+  expect(document.body.textContent).toContain('标签 1');
+  expect(document.body.textContent).toContain('来自本标签的子 Agent');
+  expect(document.body.textContent).not.toContain('来自其他会话');
+});
+
 describe('隐私模式下的会话地址', () => {
   const ASK = [{ header: '方案', question: '走哪条', multiple: false, options: [] }] as QuestionItem[];
   const text = () => document.body.textContent ?? '';
@@ -345,7 +376,7 @@ describe('提问底部面板', () => {
     expect(panel()).toBeNull();
   });
 
-  it('点「跳转」只切会话 / 对话，不发滚动请求、不强切聊天页', () => {
+  it('点「跳转」切到来源会话的 Agent 页，保留阅读位置', () => {
     mocks.interaction = questionInteraction(ASK);
     mocks.activeConversationId = MAIN_CONV;
     mocks.activeSessionId = OTHER_SESSION;
@@ -357,7 +388,7 @@ describe('提问底部面板', () => {
     window.removeEventListener('mobile:switch-tab', onTab);
 
     expect(mocks.switchConversation).toHaveBeenCalledWith('conv-remote');
-    expect(tabs).toEqual([]);
+    expect(tabs).toEqual(['agent']);
     expect(useMessageJumpStore.getState().request).toBeNull();
   });
 });

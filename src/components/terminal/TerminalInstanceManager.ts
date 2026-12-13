@@ -3,7 +3,7 @@ import { FitAddon } from '@xterm/addon-fit';
 import { SerializeAddon } from '@xterm/addon-serialize';
 import { WebLinksAddon } from '@xterm/addon-web-links';
 import { WebglAddon } from '@xterm/addon-webgl';
-import { subscribeTauriEvent, type Unsubscribe } from '@/lib/tauriEvent';
+import { subscribeTauriEvent, waitForTauriSubscription, type Unsubscribe } from '@/lib/tauriEvent';
 import { readText } from '@tauri-apps/plugin-clipboard-manager';
 import { sshSendInput, sshResize } from '@/lib/tauri';
 import { DEFAULT_TERMINAL_COLORS } from '@/lib/constants';
@@ -47,7 +47,11 @@ interface SleepState {
   packed: PackedSnapshot | null;
 }
 
+/** 终端输出、快照和会话寿命共用。手机在每次唤醒时装回自己的渲染、触摸和输入。 */
+export type TerminalSurface = (instance: TerminalInstance, term: XTerm) => () => void;
+
 export interface TerminalInstance {
+  surface?: TerminalSurface;
   id: string;
   /** 休眠时为 null；任何访问前先判空，或先 `wake`。 */
   terminal: XTerm | null;
@@ -148,14 +152,15 @@ class TerminalInstanceManager {
     }
   }
 
-  create(sessionId: string): TerminalInstance {
+  create(sessionId: string, surface?: TerminalSurface): TerminalInstance {
     const container = document.createElement('div');
-    container.className = 'absolute inset-0 p-1 cursor-text';
+    container.className = surface ? 'absolute inset-0 px-1' : 'absolute inset-0 p-1 cursor-text';
     container.style.display = 'none';
 
     const now = Date.now();
     const instance: TerminalInstance = {
       id: sessionId,
+      surface,
       terminal: null,
       fitAddon: null,
       serializeAddon: null,
@@ -183,7 +188,38 @@ class TerminalInstanceManager {
       return instance;
     }
 
-    // Right-click paste
+    if (!surface) this.attachDesktopMouse(instance);
+    // SSH output listener。订阅原语的取消函数是**同步**返回的，所以 destroy()
+    // 一定拿得到它；旧写法在 `await listen` 之后才赋值给 instance，destroy 早于
+    // resolve（切标签页切得够快就会发生）时这条监听就没人生效回收。
+    // 订阅跟着容器走、不跟着 xterm 实例走：休眠期间输出照样收，只是排队不解析。
+    this.listenOutput(instance);
+
+    this.instances.set(sessionId, instance);
+    this.ensureSweeper();
+    return instance;
+  }
+
+  private listenOutput(instance: TerminalInstance) {
+    instance.unlistenOutput?.();
+    instance.unlistenOutput = subscribeTauriEvent<string>(`ssh://output/${instance.id}`, (payload) =>
+      this.deliver(instance, payload),
+    );
+  }
+
+  // A failed Tauri subscription is removed from the shared event registry.
+  // Re-register our own handler before allowing a fresh channel to send data.
+  async outputReady(instance: TerminalInstance): Promise<boolean> {
+    const event = `ssh://output/${instance.id}`;
+    const binding = instance.unlistenOutput;
+    if (await waitForTauriSubscription(event)) return true;
+    if (this.get(instance.id) !== instance) return false;
+    if (instance.unlistenOutput === binding) this.listenOutput(instance);
+    return waitForTauriSubscription(event);
+  }
+
+  private attachDesktopMouse(instance: TerminalInstance) {
+    const { container, id: sessionId } = instance;
     const handleContextMenu = (e: MouseEvent) => {
       e.preventDefault();
       readText()
@@ -204,25 +240,12 @@ class TerminalInstanceManager {
       container.removeEventListener('contextmenu', handleContextMenu),
     );
 
-    // SSH output listener。订阅原语的取消函数是**同步**返回的，所以 destroy()
-    // 一定拿得到它；旧写法在 `await listen` 之后才赋值给 instance，destroy 早于
-    // resolve（切标签页切得够快就会发生）时这条监听就没人生效回收。
-    // 订阅跟着容器走、不跟着 xterm 实例走：休眠期间输出照样收，只是排队不解析。
-    instance.unlistenOutput = subscribeTauriEvent<string>(
-      `ssh://output/${sessionId}`,
-      (payload) => this.deliver(instance, payload),
-    );
-
     // Focus on click
     const handleClick = () => instance.terminal?.focus();
     container.addEventListener('mousedown', handleClick);
     instance.domListeners.push(() =>
       container.removeEventListener('mousedown', handleClick),
     );
-
-    this.instances.set(sessionId, instance);
-    this.ensureSweeper();
-    return instance;
   }
 
   /**
@@ -263,6 +286,11 @@ class TerminalInstanceManager {
     terminal.options.disableStdin = isDebugSession(sessionId) || instance.stdinDisabled;
 
     // WebGL renderer (GPU); fall back to Canvas 2D if context unavailable.
+    if (instance.surface) {
+      instance.mountDisposers.push(instance.surface(instance, terminal));
+      return terminal;
+    }
+
     try {
       const webglAddon = new WebglAddon();
       terminal.loadAddon(webglAddon);
@@ -745,10 +773,11 @@ class TerminalInstanceManager {
           : '--- 连接已断开 ---';
     const safeDetail = detail.trim() || (kind === 'error' ? '未知错误' : '连接已关闭');
     // Red title + gray detail, looks like terminal output
+    const retry = instance.surface ? '顶部的重连按钮' : 'SSH 会话标签上的重试按钮';
     const banner =
       `\r\n\x1b[31m${title}\x1b[0m\r\n` +
       `\x1b[90m详细信息：${safeDetail}\x1b[0m\r\n` +
-      `\x1b[90m若您想要尝试重新连接，请点击 SSH 会话标签上的重试按钮\x1b[0m\r\n`;
+      `\x1b[90m若您想要尝试重新连接，请点击${retry}\x1b[0m\r\n`;
     this.writeLocal(sessionId, banner);
   }
 
@@ -785,5 +814,8 @@ registerTerminalSessionView({
   showDisconnectBanner: (id, kind, detail) => terminalInstanceManager.showDisconnectBanner(id, kind, detail),
   setStdinEnabled: (id, enabled) => terminalInstanceManager.setStdinEnabled(id, enabled),
   isAlternateScreen: (id) => terminalInstanceManager.get(id)?.terminal?.buffer.active.type === 'alternate',
-  focus: (id) => terminalInstanceManager.get(id)?.terminal?.focus(),
+  focus: (id) => {
+    const instance = terminalInstanceManager.get(id);
+    if (!instance?.surface) instance?.terminal?.focus();
+  },
 });

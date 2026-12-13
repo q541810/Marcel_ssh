@@ -24,6 +24,7 @@ const mocks = vi.hoisted(() => ({
   switchConversation: vi.fn(async (_id: string) => {}),
   activeConversationId: null as string | null,
   activeSessionId: null as string | null,
+  bindings: {} as Record<string, string>,
   markInterruptedJobsRead: vi.fn(),
 }));
 
@@ -61,6 +62,7 @@ vi.mock('@/stores/conversationStore', () => ({
   useConversationStore: (sel: (s: Record<string, unknown>) => unknown) =>
     sel({
       conversations: mocks.conversations,
+      activeConversationBySession: mocks.bindings,
       switchConversation: mocks.switchConversation,
       activeConversationId: mocks.activeConversationId,
     }),
@@ -114,6 +116,7 @@ beforeEach(() => {
   mocks.tasks = {};
   mocks.jobs = {};
   mocks.sessions = {};
+  mocks.bindings = {};
   mocks.connections = [];
   mocks.conversations = {};
   mocks.activeConversationId = null;
@@ -261,6 +264,49 @@ describe('任务与作业中心 · 本机作业的会话标签', () => {
 });
 
 describe('任务与作业中心 · 点击跳转', () => {
+  it('另一个同机标签里点本机子任务，先跳到它实际的父标签再看子对话', async () => {
+    mocks.tasks = {
+      parent: localSubTask({
+        id: 'parent',
+        parentTaskId: undefined,
+        sessionId: 's2',
+        conversationId: 'root',
+        prompt: '在手机上检查',
+      }),
+      'sub-local': localSubTask(),
+    };
+    mocks.sessions = {
+      s1: { id: 's1', configId: 'same', connectionId: '测试机' },
+      s2: { id: 's2', configId: 'same', connectionId: '测试机' },
+    };
+    mocks.activeSessionId = 's1';
+    await render();
+    expect(document.body.textContent).toContain('测试机 → 本机');
+    await clickCardText('看一下构建脚本');
+    expect(mocks.setActiveSession).toHaveBeenCalledWith('s2');
+    expect(mocks.switchConversation).toHaveBeenCalledWith('sub');
+  });
+
+  it('本机后台作业按照归属对话切换标签', async () => {
+    mocks.jobs = { local_job_1: jobInfo({ sessionId: 'device:linux:env' }) };
+    mocks.sessions = {
+      s1: { id: 's1', configId: 'same', connectionId: '测试机' },
+      s2: { id: 's2', configId: 'same', connectionId: '测试机' },
+    };
+    mocks.bindings = { s1: 'other', s2: 'conv-main' };
+    mocks.activeSessionId = 's1';
+    await render('jobs');
+    const button = Array.from(document.querySelectorAll('button')).find(
+      (b) => b.textContent?.trim() === '回到对话',
+    );
+    expect(button).toBeTruthy();
+    await act(async () => {
+      button?.click();
+    });
+    expect(mocks.setActiveSession).toHaveBeenCalledWith('s2');
+    expect(mocks.switchConversation).toHaveBeenCalledWith('conv-main');
+  });
+
   it('本机子任务只切子对话，不把哨兵值当 SSH 会话切过去', async () => {
     mocks.tasks = { 'sub-local': localSubTask() };
     mocks.activeConversationId = 'main';

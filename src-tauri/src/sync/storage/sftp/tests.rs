@@ -9,7 +9,10 @@ use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use parking_lot::Mutex as PlMutex;
-use russh_sftp::protocol::{Attrs, Data, File, FileAttributes, Handle, Name, OpenFlags, Status};
+use russh_sftp::protocol::{
+    Attrs, Data, ExtendedReply, File, FileAttributes, Handle, Name, OpenFlags, Packet, Status,
+    Version,
+};
 
 use super::*;
 use crate::error::KeyAuthCode;
@@ -163,6 +166,12 @@ struct FsState {
     missing_as_failure: bool,
     /// 一共收到过几次读请求（含「读到末尾」那次）。测试清零后数。
     read_calls: usize,
+    /// 模拟服务器在握手时声明的并发句柄上限。默认不声明。
+    handle_limit: Option<u64>,
+    peak_handles: usize,
+    closed_handles: usize,
+    fail_read_once: bool,
+    pause_read_once: Option<Arc<tokio::sync::Notify>>,
 }
 
 type SharedFs = Arc<PlMutex<FsState>>;
@@ -179,6 +188,11 @@ fn new_fs() -> SharedFs {
         fail_rename_number: None,
         missing_as_failure: false,
         read_calls: 0,
+        handle_limit: None,
+        peak_handles: 0,
+        closed_handles: 0,
+        fail_read_once: false,
+        pause_read_once: None,
     }))
 }
 
@@ -214,6 +228,8 @@ impl MemFs {
         self.next += 1;
         let name = format!("h{}", self.next);
         self.handles.insert(name.clone(), h);
+        let mut st = self.fs.lock();
+        st.peak_handles = st.peak_handles.max(self.handles.len());
         name
     }
 
@@ -259,6 +275,33 @@ impl russh_sftp::server::Handler for MemFs {
 
     fn unimplemented(&self) -> Self::Error {
         StatusCode::OpUnsupported
+    }
+
+    async fn init(&mut self, _: u32, _: HashMap<String, String>) -> Result<Version, Self::Error> {
+        let mut version = Version::new();
+        if self.fs.lock().handle_limit.is_some() {
+            version
+                .extensions
+                .insert(russh_sftp::extensions::LIMITS.into(), "1".into());
+        }
+        Ok(version)
+    }
+
+    async fn extended(
+        &mut self,
+        id: u32,
+        request: String,
+        _: Vec<u8>,
+    ) -> Result<Packet, Self::Error> {
+        if request != russh_sftp::extensions::LIMITS {
+            return Err(StatusCode::OpUnsupported);
+        }
+        let limit = self.fs.lock().handle_limit.unwrap();
+        let data = [262_144u64, 32_768, 32_768, limit]
+            .into_iter()
+            .flat_map(u64::to_be_bytes)
+            .collect();
+        Ok(Packet::ExtendedReply(ExtendedReply { id, data }))
     }
 
     async fn realpath(&mut self, id: u32, path: String) -> Result<Name, Self::Error> {
@@ -308,7 +351,9 @@ impl russh_sftp::server::Handler for MemFs {
     }
 
     async fn close(&mut self, id: u32, handle: String) -> Result<Status, Self::Error> {
-        self.handles.remove(&handle);
+        if self.handles.remove(&handle).is_some() {
+            self.fs.lock().closed_handles += 1;
+        }
         Ok(ok(id))
     }
 
@@ -373,7 +418,17 @@ impl russh_sftp::server::Handler for MemFs {
         offset: u64,
         len: u32,
     ) -> Result<Data, Self::Error> {
-        self.fs.lock().read_calls += 1;
+        let pause = {
+            let mut st = self.fs.lock();
+            st.read_calls += 1;
+            if std::mem::take(&mut st.fail_read_once) {
+                return Err(StatusCode::PermissionDenied);
+            }
+            st.pause_read_once.take()
+        };
+        if let Some(pause) = pause {
+            pause.notified().await;
+        }
         let Some(OpenHandle::File { path }) = self.handles.get(&handle) else {
             return Err(StatusCode::Failure);
         };
@@ -941,7 +996,83 @@ async fn get_reads_a_small_file_in_two_requests() {
     }
 }
 
-/// 增量段一个几 KB、一个要三个往返，耗时全在文件数 × 延迟上：一条连接里同时挂 16 个读。
+async fn repeat_reads_with_handle_limit(limit: u64, width: usize) {
+    use futures::StreamExt;
+    let r = rig("marcel-sync");
+    r.fs.lock().handle_limit = Some(limit);
+    let path = "devices/peer/conv/seg-000000000001.msync";
+    r.storage.put(path, b"segment").await.unwrap();
+    let count = 4 * limit as usize;
+    let mut reads = futures::stream::iter(0..count)
+        .map(|_| r.storage.get(path))
+        .buffered(width);
+    for i in 0..count {
+        let got = reads.next().await.unwrap().unwrap_or_else(|err| {
+            let st = r.fs.lock();
+            panic!(
+                "第 {} 次读取失败，限制 {limit}，峰值 {}，已关闭 {}：{err}",
+                i + 1,
+                st.peak_handles,
+                st.closed_handles
+            );
+        });
+        assert_eq!(got.as_deref(), Some(b"segment".as_slice()));
+    }
+    assert_eq!(r.connector.connects.load(Ordering::SeqCst), 1);
+    let st = r.fs.lock();
+    assert!(st.peak_handles <= limit as usize);
+    assert_eq!(st.closed_handles, count + 1);
+}
+
+#[tokio::test]
+async fn handle_limit_is_not_a_lifetime_read_budget() {
+    repeat_reads_with_handle_limit(3, 1).await;
+}
+
+#[tokio::test]
+async fn handle_limit_allows_many_batches_of_parallel_conversation_segments() {
+    repeat_reads_with_handle_limit(32, PARALLEL_READS).await;
+}
+
+#[tokio::test]
+async fn failed_reads_return_the_only_handle_without_masking_the_error() {
+    let r = rig("marcel-sync");
+    r.fs.lock().handle_limit = Some(1);
+    r.storage.put("seg", b"data").await.unwrap();
+    r.fs.lock().fail_read_once = true;
+    let err = r.storage.get("seg").await.unwrap_err();
+    assert!(matches!(err, StorageError::Permission(_)), "{err}");
+    assert_eq!(r.storage.get("seg").await.unwrap().unwrap(), b"data");
+    assert_eq!(r.fs.lock().closed_handles, 3);
+    assert_eq!(r.connector.connects.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn cancelled_prefetch_returns_its_handle_to_the_same_sftp_session() {
+    let r = rig("marcel-sync");
+    r.fs.lock().handle_limit = Some(1);
+    r.storage.put("seg", b"data").await.unwrap();
+    let pause = Arc::new(tokio::sync::Notify::new());
+    r.fs.lock().pause_read_once = Some(pause.clone());
+    tokio::time::timeout(Duration::from_secs(5), async {
+        // 预取正等第一块数据时，上层发现前一段缺失，丢弃尚未完成的读取。
+        let storage = r.storage.clone();
+        let task = tokio::spawn(async move { storage.get("seg").await });
+        while r.fs.lock().read_calls == 0 {
+            tokio::task::yield_now().await;
+        }
+        task.abort();
+        assert!(task.await.unwrap_err().is_cancelled());
+        pause.notify_one();
+        assert_eq!(r.storage.get("seg").await.unwrap().unwrap(), b"data");
+        assert_eq!(r.fs.lock().closed_handles, 3);
+        assert_eq!(r.connector.connects.load(Ordering::SeqCst), 1);
+    })
+    .await
+    .expect("取消预取后必须能复用唯一的句柄");
+}
+
+/// 增量段一个几 KB，耗时全在文件数 × 延迟上：一条连接里同时挂 16 个读。
 #[test]
 fn reads_are_pipelined_wide_on_one_connection() {
     assert_eq!(rig("marcel-sync").storage.parallel_reads(), 16);

@@ -411,8 +411,7 @@ mod tests {
 
         let rt = Runtime::new().unwrap();
         rt.block_on(async {
-            let app = tauri::Builder::default()
-                .any_thread()
+            let app = crate::test_app_builder()
                 .build(tauri::test::mock_context(tauri::test::noop_assets()))
                 .expect("windowless Tauri host");
             let emitted: Arc<Mutex<usize>> = Arc::default();

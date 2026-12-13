@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react';
 import type { ToolCallInfo } from '@/lib/types';
+import { fileBaseName } from '@/lib/fileLink';
 import { DISPOSITION_LABELS } from '@/lib/constants';
 import FileChangeView from '@/components/agent/FileChangeView';
 import { ApprovalWhy } from '@/components/agent/ApprovalWhy';
@@ -28,6 +29,7 @@ interface MobileApprovalSheetProps {
   sessionName?: string;
   conversationTitle?: string;
   isCurrentContext?: boolean;
+  otherContextLabel?: string;
   onNavigateToContext?: (e?: React.MouseEvent) => void;
   queueLength?: number;
   onMinimize?: (e?: React.MouseEvent) => void;
@@ -48,6 +50,7 @@ export default function MobileApprovalSheet({
   sessionName,
   conversationTitle,
   isCurrentContext = true,
+  otherContextLabel,
   onNavigateToContext,
   queueLength = 1,
   onMinimize,
@@ -66,10 +69,10 @@ export default function MobileApprovalSheet({
   // 「edit_file 的改动」；写死的字面量也绕过 `FileChangeView` 的 union 检查。
   // 解析不出来（catalog 声明不完整）时 diffTool 为 null，退回原始 JSON —— 宁可
   // 少一个视图，也不拿别的工具的分支渲染。桌面端 `ApprovalDialog` 同一条口径。
-  const diffTool =
-    toolSpec(toolCall.name)?.approvalView === 'diff' ? fileChangeToolName(toolCall.name) : null;
-  const isPromptApproval = toolSpec(toolCall.name)?.approvalView === 'prompt';
-  const isExecuteCommand = toolSpec(toolCall.name)?.payload === 'command';
+  const spec = toolSpec(toolCall.name);
+  const diffTool = spec?.approvalView === 'diff' ? fileChangeToolName(toolCall.name) : null;
+  const isPromptApproval = spec?.approvalView === 'prompt';
+  const isExecuteCommand = spec?.payload === 'command';
   const path =
     typeof toolCall.arguments?.path === 'string' ? toolCall.arguments.path : '';
   const cleanedCmd = isExecuteCommand ? cleanExecuteCommandArgs(toolCall.arguments) : null;
@@ -78,10 +81,10 @@ export default function MobileApprovalSheet({
     typeof toolCall.arguments?.host === 'string' && toolCall.arguments.host.trim()
       ? toolCall.arguments.host.trim()
       : '';
-  // 本机工具（`local_*`）：动的是用户自己这台电脑（桌面侧能力；手机端目前没有
-  // 本机文件/命令工具，这一段是为两端呈现契约一致 + 将来接上时不漏安全带）。
-  // 判据是**工具名**（catalog 的 `localExecution` 声明），不是参数：参数由模型
-  // 生成，可以伪造。
+  // 执行目标只来自工具声明和后端记录的本机环境。
+  const endpoint = toolCall.metadata?.linuxEnvironment as { name?: unknown } | undefined;
+  const linuxLabel = typeof endpoint?.name === 'string' ? `本机 · ${endpoint.name}` : '本机 Linux';
+  const transfer = spec?.transfer;
   const isLocalTool = isLocalExecutionTool(toolCall.name);
   const isLocalSubagent = isLocalTool && isSubagentTool(toolCall.name);
   // 派发出去的指令正文（`local_subagent` 的 prompt）。取不到就**退回原始 JSON**
@@ -105,7 +108,9 @@ export default function MobileApprovalSheet({
   const shownExtras = omitShownHost(cleanedCmd?.extras ?? {}, targetHost);
   const toolNameLine = (
     <div className="flex min-w-0 flex-wrap items-baseline gap-x-2 text-meta">
-      <span className="shrink-0 font-mono text-fg-secondary">{toolCall.name}</span>
+      <span className="shrink-0 font-mono text-fg-secondary">
+        {transfer ? spec.label : toolCall.name}
+      </span>
       {diffTool && path && <span className="break-all font-mono text-fg-secondary">{path}</span>}
     </div>
   );
@@ -182,6 +187,7 @@ export default function MobileApprovalSheet({
           sessionName={sessionName}
           conversationTitle={conversationTitle}
           isCurrentContext={isCurrentContext}
+          otherContextLabel={otherContextLabel}
           onNavigateToContext={onNavigateToContext}
           compact
         />
@@ -192,9 +198,16 @@ export default function MobileApprovalSheet({
           targetHost={targetHost}
           isLocalTool={isLocalTool}
           isLocalSubagent={isLocalSubagent}
+          localLabel={linuxLabel}
         />
-
-        {diffTool ? (
+        {transfer ? (
+          <TransferApproval
+            download={transfer === 'download'}
+            toolCall={toolCall}
+            localName={linuxLabel}
+            remoteName={targetHost || sessionName || '当前会话'}
+          />
+        ) : diffTool ? (
           <div className="space-y-2">
             {toolNameLine}
             <div className="overflow-hidden rounded-lg border border-edge bg-surface-sunken">
@@ -274,5 +287,67 @@ export default function MobileApprovalSheet({
         />
       </div>
     </MobileSheet>
+  );
+}
+
+function TransferApproval({
+  toolCall,
+  localName,
+  remoteName,
+  download,
+}: {
+  download: boolean;
+  toolCall: ToolCallInfo;
+  localName: string;
+  remoteName: string;
+}) {
+  const args = toolCall.arguments ?? {};
+  const remotePath = asArgString(args.remote_path) ?? '';
+  const rename = asArgString(args.file_name);
+  const picked = args.user_pick === true;
+  const localPath = asArgString(args.local_path)?.trim();
+  const local = {
+    name: picked ? '手机文件' : localName,
+    path: picked
+      ? download
+        ? '由你选择保存位置'
+        : '由你选择要上传的文件'
+      : localPath || (download ? `/root/Downloads/${fileBaseName(remotePath)}` : '未指定来源文件'),
+  };
+  const remote = { name: remoteName, path: remotePath };
+  const endpoints = download ? [remote, local] : [local, remote];
+  return (
+    <div className="space-y-2 text-meta">
+      <div className="divide-y divide-edge overflow-hidden rounded-xl border border-edge bg-surface-sunken">
+        {endpoints.map((endpoint, index) => (
+          <div key={index} className="space-y-1 px-3 py-2.5">
+            <div className="break-all text-fg-tertiary">
+              {index === 0 ? '从' : download ? '保存到' : '上传到'}{' '}
+              <strong className="text-sky-300">{endpoint.name}</strong>
+            </div>
+            <p dir="auto" className="whitespace-pre-wrap break-all font-mono text-fg">
+              {endpoint.path}
+            </p>
+          </div>
+        ))}
+      </div>
+      {!download && rename && (
+        <p className="break-all">
+          上传后命名为 <bdi>{rename}</bdi>
+        </p>
+      )}
+      {download && !picked && args.overwrite === true && (
+        <p className="text-amber-400">将覆盖本机环境里的同名文件</p>
+      )}
+      {args.allow_large_transfer === true && (
+        <p className="text-amber-400">允许通过公网传输超过 1 GB 的文件</p>
+      )}
+      <details className="text-fg-tertiary">
+        <summary className="pressable py-1">查看完整参数 · {toolCall.name}</summary>
+        <pre className="max-h-48 overflow-auto whitespace-pre-wrap break-words rounded-lg bg-surface-sunken p-2 font-mono text-meta text-fg-secondary">
+          {JSON.stringify(args, null, 2)}
+        </pre>
+      </details>
+    </div>
   );
 }

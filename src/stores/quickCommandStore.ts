@@ -7,7 +7,7 @@ interface QuickCommandState {
   commands: QuickCommand[];
   loading: boolean;
   error: string | null;
-  executingId: string | null;
+  executingBySession: Record<string, string>;
   lastSessionKey: string | null;
   /** `silent`：后台静默刷新（跨设备同步落地后用），不翻 loading。 */
   load: (sessionKey?: string | null, opts?: { silent?: boolean }) => Promise<void>;
@@ -15,6 +15,14 @@ interface QuickCommandState {
   update: (id: string, patch: QuickCommandPatch) => Promise<void>;
   delete: (id: string) => Promise<void>;
   execute: (command: QuickCommand, sessionId: string) => Promise<void>;
+}
+
+const emptyCommands: QuickCommand[] = [];
+let loadRevision = 0;
+
+/** 切换连接后的第一帧还没有运行加载 effect，不能显示上一台机器的快捷命令。 */
+export function commandsForConnection(state: QuickCommandState, key?: string | null) {
+  return state.lastSessionKey === (key ?? null) ? state.commands : emptyCommands;
 }
 
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
@@ -27,28 +35,30 @@ export const useQuickCommandStore = create<QuickCommandState>((set, get) => ({
   commands: [],
   loading: false,
   error: null,
-  executingId: null,
+  executingBySession: {},
   lastSessionKey: null,
 
   load: async (sessionKey?: string | null, opts?: { silent?: boolean }) => {
-    const silent = opts?.silent === true;
-    set(
-      silent
-        ? { lastSessionKey: sessionKey ?? null }
-        : { lastSessionKey: sessionKey ?? null, loading: true, error: null },
-    );
+    const key = sessionKey ?? null;
+    const revision = ++loadRevision;
+    set((state) => ({
+      lastSessionKey: key,
+      commands: commandsForConnection(state, key),
+      ...(opts?.silent ? {} : { loading: true, error: null }),
+    }));
     try {
-      const commands = await tauri.quickCommandList(sessionKey ?? null);
-      set({ commands });
+      const commands = await tauri.quickCommandList(key);
+      if (revision === loadRevision) set({ commands });
     } catch (err) {
-      set({ error: getErrorMessage(err) });
+      if (revision === loadRevision) set({ error: getErrorMessage(err) });
     } finally {
-      if (!silent) set({ loading: false });
+      if (revision === loadRevision && get().loading) set({ loading: false });
     }
   },
 
   add: async (input: QuickCommandInput) => {
     const created = await tauri.quickCommandAdd(input);
+    if (created.scope === 'session' && created.sessionKey !== get().lastSessionKey) return;
     set((state) => ({ commands: [...state.commands, created], error: null }));
   },
 
@@ -67,11 +77,15 @@ export const useQuickCommandStore = create<QuickCommandState>((set, get) => ({
   },
 
   execute: async (command: QuickCommand, sessionId: string) => {
-    if (get().executingId) return;
+    if (get().executingBySession[sessionId]) return;
+    const key = get().lastSessionKey;
     const lines = command.commands.map((cmd) => cmd.trim()).filter(Boolean);
     if (lines.length === 0) return;
 
-    set({ executingId: command.id, error: null });
+    set((state) => ({
+      executingBySession: { ...state.executingBySession, [sessionId]: command.id },
+      error: null,
+    }));
     try {
       for (let i = 0; i < lines.length; i += 1) {
         const isLast = i === lines.length - 1;
@@ -84,10 +98,14 @@ export const useQuickCommandStore = create<QuickCommandState>((set, get) => ({
         }
       }
     } catch (err) {
-      set({ error: getErrorMessage(err) });
+      if (key === get().lastSessionKey) set({ error: getErrorMessage(err) });
       throw err;
     } finally {
-      set({ executingId: null });
+      set((state) => {
+        const executingBySession = { ...state.executingBySession };
+        delete executingBySession[sessionId];
+        return { executingBySession };
+      });
     }
   },
 }));

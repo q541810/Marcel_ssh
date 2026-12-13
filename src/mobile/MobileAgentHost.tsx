@@ -38,7 +38,7 @@ import { currentVision } from "@/lib/llmRegistry";
 import { useSettingsStore } from "@/stores/settingsStore";
 import type { AgentMessage, AgentMode, Skill } from "@/lib/types";
 import { expandSkillForInput } from "@/lib/skillInvocation";
-import AgentTranscript from "@/components/agent/AgentTranscript";
+import MobileSessionTranscript from "./MobileSessionTranscript";
 import { AgentDraft, AgentTextarea } from "@/components/agent/AgentDraft";
 import { useAgentInputMaxHeight } from "@/hooks/useViewportSize";
 import { isCommandDraft } from "@/components/agent/agentCommandEntries";
@@ -54,7 +54,6 @@ import {
 } from "@/stores/debugStore";
 import { effectiveModel, modelLabel, modelReasoningEfforts } from "@/lib/llmRegistry";
 import { registerBackHandler } from "@/lib/backHandler";
-import MobileApprovalSheet from "./MobileApprovalSheet";
 import MobileChatHistorySheet from "./MobileChatHistorySheet";
 import MobileMultiHostPicker from "./MobileMultiHostPicker";
 import MobileSheet from "./ui/MobileSheet";
@@ -66,7 +65,10 @@ import {
   resolveAgentIds,
   type AgentEmptyStateReason,
 } from "./agentUi";
-import { resolveSessionDisplayName, sessionStatusLabel } from "./sessionUi";
+import MobileSessionSwitcher, { SessionCountButton } from "./MobileSessionSwitcher";
+import { useLinuxReconnectIssue, useLinuxStore } from "@/stores/linuxStore";
+import { requestMobileReconnect, useMobileSessions } from "./mobileSessions";
+import { canReconnectSession, sessionTitle, sessionStatusLabel } from "./sessionUi";
 import { MascotHero } from "@/components/mascot/MascotPerch";
 import { mascotForEmptyState } from "@/lib/mascot/mood";
 
@@ -81,7 +83,7 @@ const EMPTY_STATE_COPY: Record<
 > = {
   "no-session": {
     title: "未选择会话",
-    body: "请先在终端页连接 SSH 服务器。",
+    body: "请先在终端页打开会话。",
   },
   connecting: {
     title: "正在连接…",
@@ -89,7 +91,7 @@ const EMPTY_STATE_COPY: Record<
   },
   disconnected: {
     title: "连接已断开",
-    body: "请在终端页重新连接后再使用。",
+    body: "重新连接后即可继续。",
   },
   error: {
     title: "连接失败",
@@ -109,6 +111,7 @@ export default function MobileAgentHost({
     return id ? (s.sessions[id] ?? null) : null;
   });
   const connections = useConnectionStore((s) => s.connections);
+  const linuxIssue = useLinuxReconnectIssue(activeSession);
   const ids = resolveAgentIds(activeSession);
   /** Connected + bound saved connection — required for conversation/task IPC. */
   const canInteract = !!ids && activeSession?.status === "connected";
@@ -131,7 +134,6 @@ export default function MobileAgentHost({
     draftConversationId,
     draftSendUnavailableReason,
     newConversation,
-    loadConversation,
     renameConversation,
     setConversationPinned,
     archivedConversations,
@@ -150,7 +152,12 @@ export default function MobileAgentHost({
   const activeConversation = activeConversationId
     ? (conversations[activeConversationId] ?? null)
     : null;
+  const bound = useConversationStore(s => activeSession ? s.activeConversationBySession[activeSession.id] : undefined);
   const isSubConversation = !!activeConversation?.parentConversationId;
+  const viewingChild =
+    isSubConversation &&
+    (activeConversation?.parentConversationId === bound ||
+      activeConversation?.connectionId === activeSession?.configId);
   const parentConversationId = activeConversation?.parentConversationId ?? null;
   // 图片支持按「当前会话实际生效模型」判定（会话记忆 → 全局最近使用）
   const registry = useSettingsStore((s) => s.settings.llmRegistry);
@@ -273,6 +280,12 @@ export default function MobileAgentHost({
 
   useEffect(() => {
     if (!ids?.configId || !ids?.sessionId) return;
+    // 首连由 useSessionLifecycle 分配未被其他标签占用的对话。切回时只恢复自己的绑定。
+    const state = useConversationStore.getState();
+    const bound = state.activeConversationBySession[ids.sessionId];
+    if (!bound) return;
+    const active = state.activeConversationId && state.conversations[state.activeConversationId];
+    if (active && active.parentConversationId === bound) return;
     void syncActiveToConnection(ids.configId, ids.sessionId);
   }, [ids?.configId, ids?.sessionId, syncActiveToConnection]);
 
@@ -484,14 +497,14 @@ export default function MobileAgentHost({
 
   // 菜单打开时系统返回键 = 关闭（清空命令输入）
   useEffect(() => {
-    if (!commandMenuOpen) return;
+    if (!commandMenuOpen || !visible) return;
     return registerBackHandler(() => setInputDraft(""));
-  }, [commandMenuOpen, setInputDraft]);
+  }, [commandMenuOpen, setInputDraft, visible]);
 
-  const hostLabel =
-    resolveSessionDisplayName(activeSession, connections) || "智能助手";
+  const tab = useMobileSessions((s) => (activeSession ? s.deck.tabs[activeSession.id] : undefined));
+  const hostLabel = activeSession ? sessionTitle(activeSession, connections, tab) : '智能助手';
   const statusText = activeSession
-    ? sessionStatusLabel(activeSession.status)
+    ? sessionStatusLabel(activeSession.status) + (activeSession.linuxId ? " · 本机 Linux" : "")
     : "无会话";
 
   return (
@@ -503,7 +516,8 @@ export default function MobileAgentHost({
         className="flex flex-shrink-0 items-center gap-2 border-b border-edge-subtle bg-surface-sunken px-3 py-2"
         style={{ paddingTop: "max(0.5rem, env(safe-area-inset-top, 0px))" }}
       >
-        <div className="min-w-0 flex-1 overflow-hidden">
+        <SessionCountButton />
+        <MobileSessionSwitcher>
           <div className="truncate whitespace-nowrap text-body font-semibold text-fg">
             {hostLabel}
           </div>
@@ -521,7 +535,7 @@ export default function MobileAgentHost({
             {statusText}
             {isRunning ? (isStopping ? " · 正在停止" : " · 运行中") : ""}
           </div>
-        </div>
+        </MobileSessionSwitcher>
         <MobileMultiHostPicker disabled={!canInteract || !ids} />
         {taskCenter.visible && (
           <button
@@ -560,7 +574,11 @@ export default function MobileAgentHost({
             ) : (
               <AgentStatusIndicator status="running" size="xs" />
             )}
-            <span>
+            <span aria-label="任务和后台作业">
+              {taskCenter.runningTasks.length + taskCenter.runningJobs.length ||
+                taskCenter.attentionJobs.length}
+            </span>
+            <span className="sr-only">
               {taskCenter.runningTasks.length > 0 && `${taskCenter.runningTasks.length} 任务`}
               {taskCenter.runningTasks.length > 0 && taskCenter.runningJobs.length > 0 && " · "}
               {taskCenter.runningJobs.length > 0 && `${taskCenter.runningJobs.length} 作业`}
@@ -610,8 +628,28 @@ export default function MobileAgentHost({
         </div>
       )}
 
-      <AgentTranscript
-        conversationId={activeConversationId}
+      {activeSession && canReconnectSession(activeSession) && (
+        <div className="flex shrink-0 items-center justify-between gap-2 border-b border-edge bg-surface px-3 py-1 text-meta text-fg-secondary">
+          <span>
+            {linuxIssue ?? (activeSession.status === 'error'
+              ? '连接失败，可在终端查看原因'
+              : '已断开，重连后可继续发送')}
+          </span>
+          <button
+            type="button"
+            className="hit-area pressable shrink-0 px-2 py-2 text-indigo-400"
+            onClick={() =>
+              linuxIssue ? useLinuxStore.getState().show(true) : requestMobileReconnect(activeSession.id)
+            }
+          >
+            {linuxIssue ? '本机 Linux' : '重连'}
+          </button>
+        </div>
+      )}
+      <MobileSessionTranscript
+        sessionId={activeSession?.id}
+        conversationId={ids ? (viewingChild ? activeConversationId : draftConversationId) : null}
+        readOnly={!!ids && !canInteract}
         canInteract={canInteract}
         rollbackDisabled={conversationBusy || sending}
         userJustSentRef={userJustSentRef}
@@ -630,9 +668,13 @@ export default function MobileAgentHost({
           {emptyReason !== "ready" && (
             <div className={`${showMascot ? "mt-3" : "mt-10"} text-center text-body text-fg-tertiary`}>
               <p className="font-medium text-fg-secondary">
-                {EMPTY_STATE_COPY[emptyReason].title}
+                {linuxIssue ? "当前会话仅供查看" : EMPTY_STATE_COPY[emptyReason].title}
               </p>
-              <p className="mt-1">{EMPTY_STATE_COPY[emptyReason].body}</p>
+              <p className="mt-1">
+                {linuxIssue
+                  ? "点「历史」查看对话，或到「本机 Linux」打开其他环境。"
+                  : EMPTY_STATE_COPY[emptyReason].body}
+              </p>
             </div>
           )}
           {emptyReason === "ready" && (
@@ -1078,7 +1120,9 @@ export default function MobileAgentHost({
               onPaste={attachments.handlePaste}
               placeholder={
                 !canInteract
-                  ? "请先连接服务器…"
+                  ? activeSession
+                    ? (linuxIssue ? '当前仅可查看对话' : '重新连接后可继续发送…')
+                    : '请先打开会话…'
                   : !ids
                     ? "请从连接列表重新连接…"
                     : isRunning

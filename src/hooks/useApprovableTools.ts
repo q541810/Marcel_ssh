@@ -32,10 +32,23 @@ export function resetApprovableToolsCache(): void {
   inflight = null;
 }
 
-export function useApprovableTools(): string[] | null {
+export function useApprovableTools(availabilityKey?: string): string[] | null {
   const [names, setNames] = useState<string[] | null>(cached);
 
   useEffect(() => {
+    if (availabilityKey !== undefined) {
+      let current = true;
+      setNames(null);
+      void tauri
+        .agentListApprovableTools()
+        .then((next) => {
+          if (current) setNames(next);
+        })
+        .catch(() => {});
+      return () => {
+        current = false;
+      };
+    }
     if (cached) {
       setNames(cached);
       return;
@@ -50,7 +63,7 @@ export function useApprovableTools(): string[] | null {
     return () => {
       cancelled = true;
     };
-  }, []);
+  }, [availabilityKey]);
 
   return names;
 }

@@ -162,6 +162,12 @@ export default function Settings() {
     }
   };
 
+  const changeCategory = (category: string) => {
+    useRiskRuleFocusStore.getState().closePage();
+    useMarketPageStore.getState().closePage();
+    setActiveCategory(category);
+  };
+
   const handleReset = () => {
     setDraft(storeSettings);
     storeClearPreview();
@@ -174,12 +180,7 @@ export default function Settings() {
           <div ref={shellRef} data-region="settings" className="settings-shell flex flex-1 h-full min-w-0">
             <SettingsSidebar
               activeCategory={activeCategory}
-              onChange={(category) => {
-                // 换分类就从「内置风险规则」二级页退出，回来看到的是主页面。
-                useRiskRuleFocusStore.getState().closePage();
-                useMarketPageStore.getState().closePage();
-                setActiveCategory(category);
-              }}
+              onChange={changeCategory}
               searchQuery={searchQuery}
               onSearchChange={setSearchQuery}
               dirty={dirty}
@@ -190,7 +191,14 @@ export default function Settings() {
               onSave={handleSave}
               onReset={handleReset}
             />
-            <SettingsContent activeCategory={activeCategory} searchQuery={searchQuery} />
+            <SettingsContent
+              activeCategory={activeCategory}
+              searchQuery={searchQuery}
+              onNavigate={(category) => {
+                setSearchQuery('');
+                changeCategory(category);
+              }}
+            />
           </div>
         </SettingsActionsProvider>
       </SettingsLayoutProvider>

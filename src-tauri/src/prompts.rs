@@ -75,6 +75,10 @@ pub(crate) fn build_agent_registry() -> Handlebars<'static> {
     // 本机子 agent 的环境交代（目标机器 / shell 事实 / 残余进程收尾），与子
     // agent 约束段同路：`AgentSpec.prompt_extra` 注入，不走工具提示词段。
     let _ = reg.register_template_string(
+        "本机Linux",
+        include_str!("../templates/agent/本机Linux.hbs"),
+    );
+    let _ = reg.register_template_string(
         "本机子agent",
         include_str!("../templates/agent/本机子agent.hbs"),
     );
@@ -163,7 +167,7 @@ pub fn render_approval_jev() -> String {
 /// Render the multi-host control section（动态机器清单 + 操作策略）。
 /// `machines` = [{label: 展示名(含消歧后缀), status: "在线"|"离线，将自动连接"|"当前会话"}]
 /// 由调用方（multi_host）收集数据；模板文本外置于 templates/agent/多机.hbs。
-/// `can_transfer`：是否注入跨机文件中转说明（upload/download 桌面专属）。
+/// `can_transfer`：是否注入跨机文件中转说明（桌面或已绑定本机 Linux）。
 pub fn render_multi_host(
     current_host: &str,
     machines: &[serde_json::Value],
@@ -176,6 +180,7 @@ pub fn render_multi_host(
             "current_host": current_host,
             "machines": machines,
             "can_transfer": can_transfer,
+            "android_linux":cfg!(target_os="android"),
         }),
     )
     .unwrap_or_else(|e| {

@@ -1,11 +1,14 @@
+import MobileTransferCenter from './MobileTransferCenter';
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { useSettingsStore } from '@/stores/settingsStore';
 import { useUiTheme } from '@/hooks/useUiTheme';
 import { useUiFont } from '@/hooks/useUiFont';
 import MobileTabBar from './MobileTabBar';
 import MobileTerminalHost from './MobileTerminalHost';
+import { watchLinux } from '@/stores/linuxStore';
+import { MobileLinuxSheet } from './MobileLinuxManager';
 import MobileAgentHost from './MobileAgentHost';
-import MobileFilesHost from './MobileFilesHost';
+import MobileFileSessions from './MobileFileSessions';
 import MobileOnboarding from './MobileOnboarding';
 import MobileSettings from './MobileSettings';
 import MobileUpdateToast from './MobileUpdateToast';
@@ -26,6 +29,8 @@ import { agentPurgeExpiredArchived, mobileSetAppForeground } from '@/lib/tauri';
 import { bootstrapMobileApp } from './bootstrap';
 import { registerBackHandler } from '@/lib/backHandler';
 import { peekBackPreview } from './backPreview';
+import { rememberMobilePage, watchMobileSessions } from './mobileSessions';
+import { useSessionStore } from '@/stores/sessionStore';
 import { panelVisibilityClass } from './sessionUi';
 import {
   DEFAULT_MOBILE_TAB,
@@ -42,6 +47,9 @@ export default function MobileApp() {
   useUiTheme();
   // 界面字体：与桌面共用同一套字体栈 → --font-sans（见 lib/uiFont.ts）。
   useUiFont();
+  const selectedSession = useSessionStore((s) => s.activeSessionId);
+  useLayoutEffect(watchMobileSessions, []);
+  useEffect(watchLinux, []);
   const [activeTab, setActiveTab] = useState<MobileTabId>(DEFAULT_MOBILE_TAB);
   // Dismissed-this-session guard so finishing onboarding hides it immediately
   // even before the settings write lands.
@@ -141,10 +149,19 @@ export default function MobileApp() {
         document.body.scrollTop = 0;
       }
     };
+    let frame: number | undefined;
+    let early: number | undefined;
+    let settled: number | undefined;
+    const cancelSnap = () => {
+      if (frame !== undefined) cancelAnimationFrame(frame);
+      window.clearTimeout(early);
+      window.clearTimeout(settled);
+    };
     const onFocusIn = () => {
-      requestAnimationFrame(snap);
-      window.setTimeout(snap, 50);
-      window.setTimeout(snap, 300);
+      cancelSnap();
+      frame = requestAnimationFrame(snap);
+      early = window.setTimeout(snap, 50);
+      settled = window.setTimeout(snap, 300);
     };
     window.addEventListener('scroll', snap, { passive: true });
     document.addEventListener('focusin', onFocusIn);
@@ -154,6 +171,7 @@ export default function MobileApp() {
     return () => {
       window.removeEventListener('scroll', snap);
       document.removeEventListener('focusin', onFocusIn);
+      cancelSnap();
       vv?.removeEventListener('scroll', snap);
       vv?.removeEventListener('resize', snap);
     };
@@ -171,6 +189,9 @@ export default function MobileApp() {
   useLayoutEffect(() => {
     // 登记当前页签：跨页跳转（agent 里点路径 → 文件页）靠它记下「从哪来」
     reportMobileTab(activeTab);
+    rememberMobilePage(activeTab);
+  }, [activeTab, selectedSession]);
+  useLayoutEffect(() => {
     if (activeTab === DEFAULT_MOBILE_TAB) return;
     return registerBackHandler(
       () => setActiveTab(DEFAULT_MOBILE_TAB),
@@ -272,7 +293,7 @@ export default function MobileApp() {
         <div
           className={`absolute inset-0 ${panelVisibilityClass(activeTab === 'files')}`}
         >
-          <MobileFilesHost visible={activeTab === 'files'} />
+          <MobileFileSessions visible={activeTab === 'files'} />
         </div>
         <div
           className={`absolute inset-0 ${panelVisibilityClass(activeTab === 'settings')}`}
@@ -301,6 +322,8 @@ export default function MobileApp() {
       )}
 
       <MobileStarPromptSheet />
+      <MobileTransferCenter />
+      <MobileLinuxSheet />
       <MobileGlobalInteractionOverlay />
     </div>
   );

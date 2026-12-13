@@ -1,4 +1,8 @@
 pub mod agent;
+#[cfg(target_os = "android")]
+pub(crate) mod android_native;
+#[cfg(any(target_os = "android", test))]
+pub(crate) mod linux_runtime;
 // 取消信号注册表：Agent 任务 / SFTP 上传 / SFTP 下载 / 插件安装四张取消表
 // 的统一容器（此前是同一个类型抄 4 遍 + 两份逐字相同的 Drop guard）。
 pub mod cancel;
@@ -35,6 +39,15 @@ pub mod sync;
 /// 评测入口（只在测试编译里存在），由 `evals/server.mjs` 调起，见模块注释。
 #[cfg(test)]
 mod eval_runner;
+
+/// Windowless tests use a worker thread on Wry hosts that support it.
+#[cfg(test)]
+pub(crate) fn test_app_builder() -> tauri::Builder<tauri::Wry> {
+    let builder = tauri::Builder::default();
+    #[cfg(any(target_os = "windows", target_os = "linux"))]
+    let builder = builder.any_thread();
+    builder
+}
 pub(crate) mod utf8_carry;
 pub mod util;
 // 无感更新器：桌面 Windows 走 NSIS「退出即静默安装」，Android 走 APK
@@ -673,7 +686,14 @@ impl AppState {
         // 没有「改不动前缀」的中间状态。
         let local_command_exec =
             crate::command_exec::CommandExecutionManager::with_transport_at_prefixed(
+                #[cfg(not(target_os = "android"))]
                 std::sync::Arc::new(crate::command_exec::LocalExecTransport::new()),
+                // The same local job ledger and approval model, but an Android
+                // command can only reach the guest via the signed FD.
+                #[cfg(target_os = "android")]
+                std::sync::Arc::new(crate::command_exec::SshExecTransport {
+                    ssh: ssh_manager.clone(),
+                }),
                 DataSourceId::LocalCommand.path(&config_dir),
                 crate::command_exec::CommandExecutionManager::LOCAL_JOB_ID_PREFIX,
             );
@@ -1189,6 +1209,9 @@ pub fn run() {
             commands::app_ready,
             commands::app_bootstrap::app_get_bootstrap,
             commands::mobile_set_app_foreground,
+            commands::linux::linux_package,
+            commands::linux::linux_control,
+            commands::linux::linux_connect,
             commands::ssh::ssh_connect,
             commands::port_forward::port_forward_start,
             commands::port_forward::port_forward_stop,
@@ -1198,6 +1221,7 @@ pub fn run() {
             commands::ssh::ssh_connect_with_saved_passphrase,
             commands::ssh::ssh_reconnect,
             commands::ssh::ssh_disconnect,
+            commands::ssh::ssh_terminal_ready,
             commands::ssh::ssh_send_input,
             commands::ssh::ssh_resize,
             commands::ssh::ssh_list_sessions,
@@ -1283,6 +1307,7 @@ pub fn run() {
             commands::memory::memory_delete_scope,
             commands::memory::memory_assistant_run,
             commands::memory::memory_assistant_cancel,
+            commands::storage::device_storage_usage,
             commands::settings::config_get_settings,
             commands::settings::config_save_settings,
             commands::settings::config_validate_custom_protected_paths,
@@ -1568,8 +1593,7 @@ mod emit_event_tests {
     /// 真实使用覆盖。
     #[test]
     fn plugin_mirror_is_gated_on_the_mirror_flag() {
-        let app = tauri::Builder::default()
-            .any_thread()
+        let app = crate::test_app_builder()
             .build(tauri::test::mock_context(tauri::test::noop_assets()))
             .expect("windowless Tauri host");
         let raw: Arc<Mutex<Vec<String>>> = Arc::default();

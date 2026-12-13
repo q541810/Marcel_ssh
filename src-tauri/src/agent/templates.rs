@@ -8,6 +8,7 @@
 //! | 完成任务前的检查 | `templates/agent/角色.hbs` | Agent / Auto（含执行型子 agent，按 current_mode 门控） | system prompt |
 //! | 子 agent 角色约束 | `templates/agent/子agent_只读.hbs`、`子agent_执行.hbs` | 仅子 agent | system prompt（经 `prompt_extra`） |
 //! | 子 agent 向主 agent 交回（`hand_back` 的用法规则；子 agent 没有 `ask_user`） | `templates/agent/子agent_交回.hbs`（partial，由上面两份引用，本机子 agent 同） | 仅子 agent | 随上一行送达 |
+//! | 手机 Linux / 文件传输落点 | `templates/agent/本机Linux.hbs` | 已绑定环境的 Android 主任务与普通子任务 | system prompt（经 `prompt_extra`） |
 //! | 本机子 agent 环境 | `templates/agent/本机子agent.hbs` | 仅本机子 agent（`AgentRole::LocalSub`） | system prompt（经 `prompt_extra`） |
 //! | 多机操控（含跨机文件链接 `remote://机器名/路径`） | `templates/agent/多机.hbs`（`render_multi_host`） | 主 agent 且有多机上下文 | system prompt |
 //! | 先理清需求 / 沟通（含文件路径链接约定 `remote:` / `local:`、用户消息前的发送时间标记说明）/ 上下文管理 / 收尾 | `templates/agent/沟通.hbs` | **仅主 agent**（`audience`） | system prompt |
@@ -190,6 +191,7 @@ impl TemplateManager {
         let plan_mode = *mode == AgentMode::Plan;
         let ctx = json!({
             "session_id": &vars.session_id,
+            "android": cfg!(target_os="android"),
             "user_prompt": &vars.user_prompt,
             "plugin_sections": plugin_joined,
             // 「运行模式」段的当前档声明；Plan 留空（规划模式段自己声明）。

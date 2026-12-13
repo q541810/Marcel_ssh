@@ -30,7 +30,7 @@ beforeEach(() => {
     commands: [],
     loading: false,
     error: null,
-    executingId: null,
+    executingBySession: {},
     lastSessionKey: null,
   });
   container = document.createElement('div');

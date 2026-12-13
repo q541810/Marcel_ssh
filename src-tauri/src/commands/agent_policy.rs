@@ -320,7 +320,16 @@ pub struct RiskRuleCatalog {
 /// 显示名与分组是呈现问题，由前端按名字配；这里只负责「有哪些」。
 #[tauri::command]
 pub async fn agent_list_approvable_tools() -> Vec<String> {
-    crate::agent::tools::approvable_tool_names()
+    #[cfg(target_os = "android")]
+    {
+        crate::agent::tools::approvable_tools_for(
+            crate::linux_runtime::environment(None).await.is_ok(),
+        )
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        crate::agent::tools::approvable_tool_names()
+    }
 }
 
 /// 全部内置命令风险规则（说明、默认档位、可编辑名单的默认值）。

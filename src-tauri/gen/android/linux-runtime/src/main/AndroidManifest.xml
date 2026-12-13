@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+    <permission android:name="com.marcel.ssh.permission.LINUX" android:protectionLevel="signature"/>
+    <uses-permission android:name="android.permission.INTERNET"/>
+    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE"/>
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE"/>
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS"/>
+    <queries><package android:name="com.marcel.ssh"/></queries>
+    <application android:label="Marcel Linux" android:icon="@mipmap/ic_launcher" android:allowBackup="false" android:extractNativeLibs="true">
+        <meta-data android:name="marcel.linux.min" android:value="${minProtocol}"/>
+        <meta-data android:name="marcel.linux.max" android:value="${maxProtocol}"/>
+        <service android:name=".LinuxService" android:exported="true"
+            android:permission="com.marcel.ssh.permission.LINUX" android:stopWithTask="false"/>
+    </application>
+</manifest>

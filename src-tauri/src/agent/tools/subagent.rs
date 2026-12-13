@@ -1124,11 +1124,13 @@ impl AgentTool for SubagentTool {
         // 桌面/移动的工具清单差异用 can_transfer 分支，避免两份 cfg 副本各自漂移。
         let sub_instruction = if exec_mode == AgentMode::Agent {
             TemplateManager
-                .render_fragment("子agent_执行", &json!({ "can_transfer": cfg!(desktop) }))
+                .render_fragment("子agent_执行", &json!({ "can_transfer": ctx.can_transfer() }))
         } else {
             TemplateManager.render_fragment("子agent_只读", &json!({}))
         };
         let spec = AgentSpec {
+            #[cfg(target_os = "android")]
+            linux: ctx.linux.clone(),
             task_id: sub_task_id.clone(),
             mode: exec_mode.clone(),
             approval_mode,

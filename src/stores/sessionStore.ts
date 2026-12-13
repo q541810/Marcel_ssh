@@ -14,6 +14,7 @@ interface SessionState {
   activeSessionId: string | null;
 
   connectDebugServer: () => string;
+  connectLinux: (environment: tauri.LinuxEnvironment) => Promise<string>;
   connect: (config: ConnectionConfig) => Promise<string>;
   connectWithSavedPassword: (
     connectionId: string,
@@ -50,7 +51,7 @@ function failedSessionIdFor(
 ): string | null {
   if (!connectionId) return null;
   const found = Object.values(sessions).find(
-    (s) => s.configId === connectionId && s.status === "error",
+    (s) => s.configId === connectionId && s.status === 'error' && (!s.openingId || s.openingId === s.id),
   );
   return found?.id ?? null;
 }
@@ -78,7 +79,7 @@ function identifyRemotePlatform(
   sessionId: string,
   connectionId: string | undefined,
 ) {
-  if (isDebugSession(sessionId) || isDebugConnection(connectionId)) return;
+  if (isDebugSession(sessionId) || isDebugConnection(connectionId) || useSessionStore.getState().sessions[sessionId]?.linuxId) return;
 
   void tauri.detectRemoteOs(sessionId)
     .then((platform: RemotePlatform | null) => {
@@ -104,9 +105,60 @@ function identifyRemotePlatform(
     });
 }
 
+/** 同时打开多个标签时，较晚返回的连接只能替换自己的占位，不能夺走当前标签。 */
+async function connectSession(
+  configId: string | undefined,
+  connectionId: string,
+  open: () => Promise<string>,
+  linuxId?: string,
+): Promise<string> {
+  const store = useSessionStore;
+  if (isDebugConnection(configId)) return store.getState().connectDebugServer();
+  const tempId = allocateSessionSlot(store.getState().sessions, configId);
+  const session: Session = {
+    id: tempId,
+    openingId: tempId,
+    configId,
+    connectionId,
+    ...(linuxId && { linuxId, remotePlatform: 'linux' as const }),
+    status: 'connecting',
+    createdAt: new Date().toISOString(),
+  };
+  store.setState((state) => ({
+    sessions: { ...state.sessions, [tempId]: session },
+    activeSessionId: tempId,
+  }));
+  let sessionId: string;
+  try {
+    sessionId = await open();
+  } catch (err) {
+    store.getState().updateSessionStatus(tempId, 'error', getErrorMessage(err));
+    throw err;
+  }
+  if (!store.getState().sessions[tempId]) {
+    await tauri.sshDisconnect(sessionId).catch(() => {});
+    throw new Error('连接已取消');
+  }
+  store.setState((state) => ({
+    sessions: Object.fromEntries(
+      Object.entries(state.sessions).map(([id, current]) =>
+        id === tempId ? [sessionId, { ...current, id: sessionId, status: 'connected' }] : [id, current],
+      ),
+    ),
+    activeSessionId: state.activeSessionId === tempId ? sessionId : state.activeSessionId,
+  }));
+  await attachSessionStatusListener(sessionId);
+  await reconcileSessionSnapshot(sessionId);
+  identifyRemotePlatform(sessionId, configId);
+  return sessionId;
+}
+
 export const useSessionStore = create<SessionState>((set, get) => ({
   sessions: {},
   activeSessionId: null,
+
+  connectLinux: (env) =>
+    connectSession(`linux:${env.id}`, env.name, () => tauri.linuxConnect(env.id), env.id),
 
   connectDebugServer: () => {
     const existing = Object.values(get().sessions).find((session) =>
@@ -132,168 +184,21 @@ export const useSessionStore = create<SessionState>((set, get) => ({
     return sessionId;
   },
 
-  connect: async (config: ConnectionConfig) => {
-    if (isDebugConnection(config.connectionId)) return get().connectDebugServer();
-    const tempId = allocateSessionSlot(get().sessions, config.connectionId);
-    const privacyMode =
-      useSettingsStore.getState().settings.privacyMode ?? false;
-    const connLabel = formatConnLabel(
+  connect: (config) => {
+    const label = formatConnLabel(
       config.username,
       config.host,
       config.port,
-      privacyMode,
+      useSettingsStore.getState().settings.privacyMode ?? false,
     );
-    const session: Session = {
-      id: tempId,
-      connectionId: connLabel,
-      status: "connecting",
-      createdAt: new Date().toISOString(),
-      configId: config.connectionId,
-    };
-
-    set((state) => ({
-      sessions: { ...state.sessions, [tempId]: session },
-      activeSessionId: tempId,
-    }));
-
-    try {
-      const sessionId = await tauri.sshConnect(config);
-
-      set((state) => {
-        const updated = { ...state.sessions };
-        delete updated[tempId];
-        updated[sessionId] = {
-          ...session,
-          id: sessionId,
-          status: "connected",
-        };
-        return { sessions: updated, activeSessionId: sessionId };
-      });
-      await attachSessionStatusListener(sessionId);
-      await reconcileSessionSnapshot(sessionId);
-      identifyRemotePlatform(sessionId, session.configId);
-      return sessionId;
-    } catch (err) {
-      const errorMessage = getErrorMessage(err);
-      set((state) => {
-        const updated = { ...state.sessions };
-        const existing = updated[tempId];
-        if (existing) {
-          updated[tempId] = { ...existing, status: "error", errorMessage };
-        }
-        return { sessions: updated };
-      });
-      throw err;
-    }
+    return connectSession(config.connectionId, label, () => tauri.sshConnect(config));
   },
 
-  connectWithSavedPassword: async (
-    connectionId: string,
-    connLabel: string,
-    trustNewHostKey = false,
-  ) => {
-    if (isDebugConnection(connectionId)) return get().connectDebugServer();
-    const tempId = allocateSessionSlot(get().sessions, connectionId);
-    const session: Session = {
-      id: tempId,
-      connectionId: connLabel,
-      status: "connecting",
-      createdAt: new Date().toISOString(),
-      configId: connectionId,
-    };
+  connectWithSavedPassword: (id, label, trust = false) =>
+    connectSession(id, label, () => tauri.connectWithSavedPassword(id, trust)),
 
-    set((state) => ({
-      sessions: { ...state.sessions, [tempId]: session },
-      activeSessionId: tempId,
-    }));
-
-    try {
-      const sessionId = await tauri.connectWithSavedPassword(
-        connectionId,
-        trustNewHostKey,
-      );
-
-      set((state) => {
-        const updated = { ...state.sessions };
-        delete updated[tempId];
-        updated[sessionId] = {
-          ...session,
-          id: sessionId,
-          status: "connected",
-        };
-        return { sessions: updated, activeSessionId: sessionId };
-      });
-      await attachSessionStatusListener(sessionId);
-      await reconcileSessionSnapshot(sessionId);
-      identifyRemotePlatform(sessionId, session.configId);
-      return sessionId;
-    } catch (err) {
-      const errorMessage = getErrorMessage(err);
-      set((state) => {
-        const updated = { ...state.sessions };
-        const existing = updated[tempId];
-        if (existing) {
-          updated[tempId] = { ...existing, status: "error", errorMessage };
-        }
-        return { sessions: updated };
-      });
-      throw err;
-    }
-  },
-
-  connectWithSavedPassphrase: async (
-    connectionId: string,
-    connLabel: string,
-    trustNewHostKey = false,
-  ) => {
-    if (isDebugConnection(connectionId)) return get().connectDebugServer();
-    const tempId = allocateSessionSlot(get().sessions, connectionId);
-    const session: Session = {
-      id: tempId,
-      connectionId: connLabel,
-      status: "connecting",
-      createdAt: new Date().toISOString(),
-      configId: connectionId,
-    };
-
-    set((state) => ({
-      sessions: { ...state.sessions, [tempId]: session },
-      activeSessionId: tempId,
-    }));
-
-    try {
-      const sessionId = await tauri.connectWithSavedPassphrase(
-        connectionId,
-        trustNewHostKey,
-      );
-
-      set((state) => {
-        const updated = { ...state.sessions };
-        delete updated[tempId];
-        updated[sessionId] = {
-          ...session,
-          id: sessionId,
-          status: "connected",
-        };
-        return { sessions: updated, activeSessionId: sessionId };
-      });
-      await attachSessionStatusListener(sessionId);
-      await reconcileSessionSnapshot(sessionId);
-      identifyRemotePlatform(sessionId, session.configId);
-      return sessionId;
-    } catch (err) {
-      const errorMessage = getErrorMessage(err);
-      set((state) => {
-        const updated = { ...state.sessions };
-        const existing = updated[tempId];
-        if (existing) {
-          updated[tempId] = { ...existing, status: "error", errorMessage };
-        }
-        return { sessions: updated };
-      });
-      throw err;
-    }
-  },
+  connectWithSavedPassphrase: (id, label, trust = false) =>
+    connectSession(id, label, () => tauri.connectWithSavedPassphrase(id, trust)),
 
   reconnect: async (sessionId: string, trustNewHostKey = false) => {
     const session = get().sessions[sessionId];
@@ -331,9 +236,17 @@ export const useSessionStore = create<SessionState>((set, get) => ({
     tauri.forgetRemoteOs(sessionId);
 
     try {
-      await tauri.sshReconnect(sessionId, connectionId, trustNewHostKey);
+      if (session.linuxId) await tauri.linuxConnect(session.linuxId, sessionId);
+      else await tauri.sshReconnect(sessionId, connectionId, trustNewHostKey);
+      if (!get().sessions[sessionId]) {
+        await tauri.sshDisconnect(sessionId).catch(() => {});
+        return;
+      }
       await attachSessionStatusListener(sessionId);
       await reconcileSessionSnapshot(sessionId);
+      const current = get().sessions[sessionId];
+      // 监听器可能已经收到远端退出，不能在这里把已关闭的会话标为在线。
+      if (!current || current.status === 'disconnected' || current.status === 'error') return;
       identifyRemotePlatform(sessionId, connectionId);
       getTerminalSessionView()?.onReconnected(sessionId);
       set((state) => {
@@ -345,6 +258,7 @@ export const useSessionStore = create<SessionState>((set, get) => ({
             [sessionId]: {
               ...existing,
               status: "connected",
+              ...(session.linuxId && {remotePlatform:"linux" as const}),
               errorMessage: undefined,
             },
           },
@@ -383,6 +297,8 @@ export const useSessionStore = create<SessionState>((set, get) => ({
           : state.activeSessionId;
       return { sessions: updated, activeSessionId: nextActiveId };
     });
+    statusListeners.get(sessionId)?.();
+    statusListeners.delete(sessionId);
     if (isDebugSession(sessionId)) return;
     tauri.forgetRemoteOs(sessionId);
     try {
@@ -393,7 +309,7 @@ export const useSessionStore = create<SessionState>((set, get) => ({
   },
 
   setActiveSession: (sessionId: string | null) => {
-    set({ activeSessionId: sessionId });
+    if (sessionId === null || get().sessions[sessionId]) set({ activeSessionId: sessionId });
   },
 
   getActiveSession: () => {
@@ -533,5 +449,9 @@ async function attachSessionStatusListener(sessionId: string) {
       }
     },
   );
+  if (!useSessionStore.getState().sessions[sessionId] || statusListeners.has(sessionId)) {
+    unlisten();
+    return;
+  }
   statusListeners.set(sessionId, unlisten);
 }

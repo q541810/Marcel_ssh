@@ -9,6 +9,7 @@ pub mod connections;
 pub mod fonts;
 pub mod job;
 pub mod keychain;
+pub mod linux;
 pub mod market;
 pub mod mcp;
 /// MCP **server**（对外服务）的设置命令，与上面的 `mcp`（client）方向相反。
@@ -33,6 +34,7 @@ pub mod skill;
 pub mod ssh;
 pub mod ssh_keys;
 /// 跨设备同步（`sync/` 模块）的前端命令：契约见 `src/lib/tauri.ts` 的 `sync*`。
+pub mod storage;
 pub mod sync;
 pub mod update;
 

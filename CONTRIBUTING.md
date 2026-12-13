@@ -33,6 +33,23 @@ APK 位于 `src-tauri/gen/android/app/build/outputs/apk/universal/release/`。
 
 签名配置由 `src-tauri/gen/android/app/key.properties` 指向仓库外的 keystore。未配置时会生成未签名的 APK，安装测试前请自行签名。**不要提交 `key.properties`、`*.keystore` 或 `*.jks`。**
 
+### 可选的本机 Linux 组件
+
+普通 SSH 构建不会下载或打入 PRoot 和 Debian。只在开发手机 Linux 时构建独立 APK。先按上面的步骤配置 SDK、NDK、JDK，准备 Python 3.10 或更新版本（含 lzma），用同一台开发机的调试签名安装一对 APK。
+
+```powershell
+rustup target add aarch64-linux-android
+pnpm tauri android build --debug --apk --target aarch64 --split-per-abi
+& src-tauri/gen/android/gradlew.bat --project-dir src-tauri/gen/android "-PmarcelLinuxAbi=arm64-v8a" :linux-runtime:assembleDebug
+```
+
+组件位于 `src-tauri/gen/android/linux-runtime/build/arm64-v8a/outputs/apk/debug/linux-runtime-debug.apk`。64 位 x86 模拟器改用 `x86_64-linux-android`、`--target x86_64` 和 `-PmarcelLinuxAbi=x86_64`。主应用与组件使用不同包名，证书必须相同。不要用调试包覆盖正式安装。
+
+- 构建脚本 `linux-runtime/assemble.py` 按架构下载固定版本的依赖并校验 SHA-256。默认缓存在该模块的 `build/downloads`。可用 `MARCEL_LINUX_CACHE` 指向已校验的缓存目录。变更依赖时同步核对[第三方来源](THIRD_PARTY_NOTICES.md)与镜像中的版权说明。
+- 组件版本来自模块的 `Cargo.toml`，递增安装版本号在模块 `build.gradle.kts` 的 `versionCode`。协议范围和能力名由两端共同编译 `linux-protocol/LinuxProtocol.kt`。变更协议须分别验证旧版主应用和旧版组件，保留兼容版本的下载项。
+- 主应用读取仓库根目录的 `linux-runtime.json`。没有发布组件时保留空列表。可以用 `python src-tauri/gen/android/linux-runtime/manifest.py --inspect <组件APK> --host <主应用APK>` 在本地检查两包。制作正式清单时将 `--inspect` 换为 `--url <组件HTTPS地址>`，镜像地址用可重复的 `--mirror`。工具只把合并结果输出到终端，不上传文件。核对结果后再更新清单。
+- 调试包不能进入下载清单。更新时用同一证书签名的更高版本号验证覆盖安装，先导出测试环境备份，检查更新前后的环境名称、默认选择和文件内容。
+
 ## 测试改动
 
 - 前端测试用 `pnpm test`。只检查文档里的过期措辞时，可以运行 `pnpm exec vitest run src/lib/docFreshness.test.ts`。

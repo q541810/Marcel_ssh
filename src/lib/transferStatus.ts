@@ -1,3 +1,4 @@
+import type { Session } from './types';
 import type { FolderUploadPhase } from './sftpUploadStatus';
 
 export type TransferKind = 'upload' | 'folder-upload' | 'download';
@@ -13,6 +14,13 @@ export type TransferStatus =
 /** upload + folder-upload 共用上传道，download 独占下载道 */
 export type TransferLane = 'upload' | 'download';
 
+export interface LinuxEndpoint {
+  linuxId: string;
+  linuxName: string;
+  /** Preserve Agent path checks when a user retries a failed transfer. */
+  fromAgent?: boolean;
+}
+
 export interface TransferItem {
   id: string;
   kind: TransferKind;
@@ -20,6 +28,12 @@ export interface TransferItem {
   fileName: string;
   /** 上传源路径 / 下载保存路径 */
   localPath: string;
+  /** localPath 是这个环境中的路径。缺省时沿用桌面路径或用户授权的手机文档。 */
+  linux?: LinuxEndpoint;
+  fromPicker?: boolean;
+  targetHostLabel?: string;
+  originSessionId?: string;
+  targetConnectionId?: string;
   remotePath: string;
   flat?: boolean;
   phase?: FolderUploadPhase;
@@ -36,6 +50,23 @@ export interface TransferItem {
   source?: 'user' | 'agent';
   /** Agent 发起传输的所属任务 id（source==='agent' 时有值；跳转/标识用） */
   taskId?: string;
+}
+
+/** A cross-host task can use a background channel without a visible tab.
+ * Resolve by saved id only. An open original tab owns its reconnect even if
+ * another tab on the same host is online. */
+export function resolveTransferTarget(
+  item: Pick<TransferItem, 'sessionId' | 'targetConnectionId'>,
+  sessions: Record<string, Session>,
+  activeId: string | null,
+): Session | undefined {
+  const direct = sessions[item.sessionId];
+  if (direct && (!item.targetConnectionId || direct.configId === item.targetConnectionId)) return direct;
+  if (!item.targetConnectionId) return undefined;
+  const matches = Object.values(sessions).filter(
+    (session) => session.configId === item.targetConnectionId && session.status === 'connected',
+  );
+  return matches.find((session) => session.id === activeId) ?? matches[0];
 }
 
 const FINISHED_STATUSES: ReadonlySet<TransferStatus> = new Set(['done', 'error', 'cancelled']);

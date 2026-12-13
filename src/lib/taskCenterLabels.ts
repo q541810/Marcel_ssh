@@ -13,7 +13,21 @@ import type {
 } from '@/lib/types';
 import { isLocalSessionId } from '@/lib/toolCatalog';
 
-/** 任务中心标签/跳转依赖的只读数据快照（都是 store 里的原始形状，不另造）。 */
+/** 本机子任务和后台跨机子任务没有自己的可见标签，跳到派发任务的父标签。 */
+export function taskOriginSessionId(
+  sessionId: string,
+  taskId: string,
+  tasks: Record<string, Pick<AgentTask, 'sessionId' | 'parentTaskId'>>,
+  sessions?: Record<string, Session>,
+): string | null {
+  if (!sessionId) return null;
+  if (!isLocalSessionId(sessionId) && (!sessions || sessions[sessionId])) return sessionId;
+  const parentId = tasks[taskId]?.parentTaskId;
+  const origin = parentId ? tasks[parentId]?.sessionId : null;
+  return origin && !isLocalSessionId(origin) && (!sessions || sessions[origin]) ? origin : null;
+}
+
+/** 任务中心标签/跳转依赖的只读数据快照。 */
 export interface TaskCenterCatalog {
   sessions: Record<string, Session>;
   connections: SavedConnection[];

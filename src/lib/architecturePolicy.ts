@@ -92,7 +92,7 @@ export const ARCHITECTURE: Record<Side, SidePolicy> = {
       {
         id: 'core',
         about: '根层公共件：错误类型、路径工具、UTF-8 跨块解码、取消登记、子资源记账、系统通知',
-        roots: ['util.rs', 'error.rs', 'utf8_carry.rs', 'cancel.rs', 'child_resources.rs', 'notification.rs'].map(
+        roots: ['util.rs', 'android_native.rs', 'error.rs', 'utf8_carry.rs', 'cancel.rs', 'child_resources.rs', 'notification.rs'].map(
           (f) => `${B}/${f}`,
         ),
         layer: 0,
@@ -142,11 +142,19 @@ export const ARCHITECTURE: Record<Side, SidePolicy> = {
         requires: ['config', 'core', 'image_store'],
       },
       {
+        id: 'linux_runtime',
+        about: '安卓本机 Linux 组件的身份、协议和私有会话通道',
+        roots: [`${B}/linux_runtime.rs`],
+        layer: 1,
+        facade: true,
+        requires: ['core'],
+      },
+      {
         id: 'ssh',
         about: 'SSH 会话、认证与密钥库，SFTP 底层封装',
         roots: [`${B}/ssh`],
         layer: 1,
-        requires: ['command_exec', 'config', 'core', 'data'],
+        requires: ['command_exec', 'config', 'core', 'data', 'linux_runtime'],
       },
       {
         id: 'command_exec',

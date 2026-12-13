@@ -20,9 +20,10 @@ describe('settingsCatalog', () => {
     for (const page of SETTINGS_PAGES) expect(groups.has(page.group)).toBe(true);
   });
 
-  it('桌面与手机用同一份目录：页 id、页名、顺序完全一致', () => {
+  it('桌面与手机共用目录，安卓单独提供本机 Linux 管理页', () => {
     const desktop = SETTINGS_CATEGORIES.map((c) => [c.id, c.title]);
-    const mobile = MOBILE_SETTINGS_CATEGORIES.map((c) => [c.id, c.title]);
+    expect(MOBILE_SETTINGS_CATEGORIES.filter(c=>c.id==='linux')).toHaveLength(1);
+    const mobile = MOBILE_SETTINGS_CATEGORIES.filter(c=>c.id!=='linux').map((c) => [c.id, c.title]);
     expect(desktop).toEqual(mobile);
     expect(desktop).toEqual(SETTINGS_PAGES.map((p) => [p.id, p.title]));
   });

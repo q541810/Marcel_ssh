@@ -13,12 +13,14 @@ export function ApprovalOrigin({
   sessionName,
   conversationTitle,
   isCurrentContext,
+  otherContextLabel = '来自其他会话',
   onNavigateToContext,
   compact,
 }: {
   sessionName?: string;
   conversationTitle?: string;
   isCurrentContext: boolean;
+  otherContextLabel?: string;
   onNavigateToContext?: (e?: React.MouseEvent) => void;
   /** 手机：跳转点击区更大。 */
   compact?: boolean;
@@ -28,8 +30,8 @@ export function ApprovalOrigin({
 
   return (
     <div className="flex items-center justify-between gap-3 text-meta text-fg-tertiary">
-      <span className="min-w-0 truncate">
-        {!isCurrentContext && <span>来自其他会话 · </span>}
+      <span className={compact ? 'min-w-0 break-all' : 'min-w-0 truncate'}>
+        {!isCurrentContext && <span>{otherContextLabel} · </span>}
         <span className="text-fg-secondary">{sessionName || 'SSH 会话'}</span>
         {conversationTitle && <span> · {conversationTitle}</span>}
       </span>

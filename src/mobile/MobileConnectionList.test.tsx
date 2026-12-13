@@ -2,7 +2,9 @@
 import { describe, expect, it, vi, beforeEach, afterEach } from 'vitest';
 import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
-import type { SavedConnection } from '@/lib/types';
+import { MOBILE_SWITCH_TAB_EVENT, reportMobileTab } from '@/lib/mobileTabs';
+import type { SavedConnection, Session } from '@/lib/types';
+import { useSettingsStore } from '@/stores/settingsStore';
 
 (globalThis as Record<string, unknown>).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -22,6 +24,8 @@ const mocks = vi.hoisted(() => ({
   connect: vi.fn(),
   connectWithSavedPassword: vi.fn(),
   connectWithSavedPassphrase: vi.fn(),
+  getActiveSession: vi.fn<() => Session | null>(),
+  onConnected: vi.fn().mockResolvedValue(undefined),
   disconnect: vi.fn(),
   prompt: vi.fn(),
   privacy: false,
@@ -63,23 +67,15 @@ vi.mock('@/stores/sessionStore', () => ({
         disconnect: mocks.disconnect,
       }),
     // clearOtherSessions 直接走 getState()，不经 hook
-    { getState: () => ({ sessions: {} }) },
+    { getState: () => ({ sessions: {}, getActiveSession: mocks.getActiveSession }) },
   ),
-}));
-
-vi.mock('@/stores/settingsStore', () => ({
-  useSettingsStore: (selector: (s: Record<string, unknown>) => unknown) =>
-    selector({
-      settings: { mobileBackgroundSettings: { keepAliveEnabled: true } },
-      loaded: true,
-    }),
 }));
 
 vi.mock('@/hooks/useSessionLifecycle', () => ({
   // 真实实现是 async：调用点写的是 `void onConnected(...).catch(...)`，
   // mock 成同步返回 undefined 会让那条 `.catch` 抛 TypeError（掩盖被测行为）。
   useSessionLifecycle: () => ({
-    onConnected: vi.fn().mockResolvedValue(undefined),
+    onConnected: mocks.onConnected,
     onDisconnected: vi.fn().mockResolvedValue(undefined),
   }),
 }));
@@ -146,10 +142,12 @@ function keyAuthError(code: string, message = '认证失败：用户名或密码
 
 beforeEach(() => {
   vi.clearAllMocks();
+  useSettingsStore.setState({ settings: useSettingsStore.getInitialState().settings, loaded: true });
   mocks.privacy = false;
   mocks.connections = [PW_CONN];
   mocks.loaded = true;
   mocks.connect.mockResolvedValue('session-1');
+  mocks.connectWithSavedPassword.mockResolvedValue('session-1');
   mocks.savePassword.mockResolvedValue(undefined);
   mocks.hasPassword.mockResolvedValue(true);
   mocks.listKeys.mockResolvedValue([]);
@@ -159,6 +157,78 @@ afterEach(() => {
   act(() => root?.unmount());
   container?.remove();
   document.body.innerHTML = '';
+});
+
+describe('SSH 连接后打开的页面', () => {
+  const switchTab = vi.fn();
+  const session: Session = {
+    id: 'session-1', configId: PW_CONN.id, connectionId: PW_CONN.name,
+    status: 'connected', createdAt: '2026-01-01T00:00:00Z',
+  };
+
+  beforeEach(() => {
+    mocks.getActiveSession.mockReturnValue(session);
+    window.addEventListener(MOBILE_SWITCH_TAB_EVENT, switchTab);
+  });
+
+  afterEach(() => {
+    window.removeEventListener(MOBILE_SWITCH_TAB_EVENT, switchTab);
+    reportMobileTab('terminal');
+  });
+
+  function preferAgent() {
+    useSettingsStore.setState(({ settings }) => ({
+      settings: { ...settings, mobileTabAfterConnect: 'agent' },
+    }));
+  }
+
+  it('默认留在终端，照常绑定对话', async () => {
+    render();
+    await click('生产机');
+    expect(mocks.onConnected).toHaveBeenCalledWith('c1', session.id);
+    expect(switchTab).not.toHaveBeenCalled();
+  });
+
+  it('选择 Agent 后，等待密码输入，连上才切换一次', async () => {
+    preferAgent();
+    mocks.hasPassword.mockResolvedValue(false);
+    render();
+    await click('生产机');
+    expect(switchTab).not.toHaveBeenCalled();
+    await act(async () => mocks.prompt.mock.calls[0][0].onSubmit('pw'));
+    expect(mocks.onConnected).toHaveBeenCalledWith('c1', session.id);
+    expect(switchTab).toHaveBeenCalledTimes(1);
+    expect(switchTab.mock.calls[0][0].detail.tab).toBe('agent');
+  });
+
+  it('连接失败时保留终端上的错误提示', async () => {
+    preferAgent();
+    mocks.connectWithSavedPassword.mockRejectedValue({ kind: 'Ssh', message: '连接超时' });
+    render();
+    await click('生产机');
+    expect(container.textContent).toContain('连接超时');
+    expect(switchTab).not.toHaveBeenCalled();
+  });
+
+  it('连接期间手动切到文件页，成功后不抢回页面', async () => {
+    preferAgent();
+    mocks.connectWithSavedPassword.mockImplementationOnce(async () => {
+      reportMobileTab('files');
+      return session.id;
+    });
+    render();
+    await click('生产机');
+    expect(mocks.onConnected).toHaveBeenCalledWith('c1', session.id);
+    expect(switchTab).not.toHaveBeenCalled();
+  });
+
+  it('连接返回时已断开，不跳到不可用的 Agent 页', async () => {
+    preferAgent();
+    mocks.getActiveSession.mockReturnValue({ ...session, status: 'disconnected' });
+    render();
+    await click('生产机');
+    expect(switchTab).not.toHaveBeenCalled();
+  });
 });
 
 /**

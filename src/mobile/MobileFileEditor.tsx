@@ -1,3 +1,5 @@
+import { SessionCountButton } from './MobileSessionSwitcher';
+import { useMobileSessions } from './mobileSessions';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { ChevronLeft, Loader2, Redo2, Undo2 } from 'lucide-react';
 import { redo, redoDepth, undo, undoDepth } from '@codemirror/commands';
@@ -44,6 +46,12 @@ export default function MobileFileEditor({
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [dirty, setDirty] = useState(false);
+  useEffect(() => {
+    if (!dirty) return;
+    const { update } = useMobileSessions.getState();
+    update(sessionId, { dirtyFile: fileName });
+    return () => update(sessionId, { dirtyFile: undefined });
+  }, [dirty, sessionId, fileName]);
   const [canUndoNow, setCanUndoNow] = useState(false);
   const [canRedoNow, setCanRedoNow] = useState(false);
   const [savedIndicator, setSavedIndicator] = useState(false);
@@ -229,6 +237,7 @@ export default function MobileFileEditor({
             )}
           </div>
         </div>
+        <SessionCountButton />
         {/* 按下时不抢焦点：编辑器正在输入时点按钮不能把软键盘收起来 */}
         <button
           type="button"

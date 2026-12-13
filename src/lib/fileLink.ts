@@ -13,6 +13,7 @@
  */
 
 import { openFileKind } from './sftpFileOpen';
+import { toolSpec } from './toolCatalog';
 import type { SavedConnection, Session } from './types';
 
 // ──────────── 数据形状 ────────────
@@ -21,6 +22,8 @@ export type FileSide = 'remote' | 'local';
 
 /** 指向一个文件 / 目录的引用。`host` 为 null = 「这个对话所在的那台机器」。 */
 export interface FileRef {
+  /** 本机 Android 产物有明确的环境标识，不能静默改投当前默认环境。 */
+  linuxId?: string;
   side: FileSide;
   /** 连接名（可带重名消歧后缀 `:1`）；远端且省略 = 对话绑定的会话；本机恒 null。 */
   host: string | null;
@@ -347,7 +350,14 @@ function refFrom(side: FileSide, host: string | null, rawPath: string | null): F
 export function toolFileRefs(
   toolName: string,
   args: Record<string, unknown> | undefined,
+  result?: Record<string, unknown>,
 ): FileRef[] {
+  const local = (key: string) => {
+    if (result?.from_picker === true) return null;
+    const ref = refFrom('local', null, stringArg(result, key) || stringArg(args, key));
+    const id = stringArg(result, 'linux_id');
+    return ref && id ? { ...ref, linuxId: id } : ref;
+  };
   const host = stringArg(args, 'host');
   const refs: (FileRef | null)[] = [];
   switch (toolName) {
@@ -359,14 +369,15 @@ export function toolFileRefs(
     case 'local_read_file':
     case 'local_write_file':
     case 'local_edit_file':
-      refs.push(refFrom('local', null, stringArg(args, 'path')));
-      break;
-    case 'upload_file':
-    case 'download_file':
-      refs.push(refFrom('remote', host, stringArg(args, 'remote_path')));
-      refs.push(refFrom('local', null, stringArg(args, 'local_path')));
+      refs.push(local('path'));
       break;
     default:
+      if (toolSpec(toolName)?.transfer) {
+        refs.push(
+          refFrom('remote', host, stringArg(result, 'remote_path') || stringArg(args, 'remote_path')),
+        );
+        refs.push(local('local_path'));
+      }
       break;
   }
   return refs.filter((r): r is FileRef => r !== null);
@@ -375,7 +386,7 @@ export function toolFileRefs(
 // ──────────── 机器解析 ────────────
 
 export type MachineResolution =
-  | { ok: true; sessionId: string | null; label: string }
+  | { ok: true; sessionId: string | null; label: string; linuxId?: string }
   | { ok: false; reason: string };
 
 export interface MachineContext {
@@ -385,6 +396,7 @@ export interface MachineContext {
   connections: ReadonlyArray<Pick<SavedConnection, 'id' | 'name'>>;
   /** 手机：本机路径不可用。 */
   mobile?: boolean;
+  linux?: ReadonlyArray<{ id: string; name: string }>;
 }
 
 /** 与后端 `multi_host::resolve_connection` 同口径：裸名 = 同名第 0 个，`名:i` = 第 i 个。 */
@@ -406,8 +418,31 @@ export function findConnectionByHost(
  * 把引用落到一个**在线会话**上。解析不出来给出人话原因（做成禁用链接的 tooltip）：
  * 机器不对就是不对，绝不退而求其次去别的机器上打开同一个路径。
  */
-export function resolveFileMachine(ref: Pick<FileRef, 'side' | 'host'>, ctx: MachineContext): MachineResolution {
+export function resolveFileMachine(
+  ref: Pick<FileRef, 'side' | 'host' | 'linuxId'>,
+  ctx: MachineContext,
+): MachineResolution {
   if (ref.side === 'local') {
+    if (ref.linuxId && !ctx.mobile)
+      return { ok: false, reason: '这是手机上本机 Linux 的文件，请在原设备上打开' };
+    if (ctx.mobile && (ref.linuxId || ctx.linux?.length)) {
+      const bound = ctx.boundSessionId ? ctx.sessions[ctx.boundSessionId] : undefined;
+      const id =
+        ref.linuxId || (bound?.configId?.startsWith('linux:') ? bound.configId.slice(6) : undefined);
+      const env = id
+        ? ctx.linux?.find((e) => e.id === id)
+        : ctx.linux?.length === 1
+          ? ctx.linux[0]
+          : undefined;
+      if (!env)
+        return id
+          ? { ok: false, reason: '原来的本机 Linux 环境已移除或暂不可用' }
+          : { ok: true, sessionId: null, label: '选择本机 Linux' };
+      const same = (s: typeof bound) =>
+        !!s && s.configId === 'linux:' + env.id && s.status === 'connected';
+      const live = same(bound) ? bound : Object.values(ctx.sessions).find(same);
+      return { ok: true, sessionId: live?.id ?? null, label: env.name, linuxId: env.id };
+    }
     return ctx.mobile
       ? { ok: false, reason: '这是运行 Marcel SSH 那台电脑上的路径，手机上无法打开' }
       : { ok: true, sessionId: null, label: '本机' };
@@ -415,7 +450,9 @@ export function resolveFileMachine(ref: Pick<FileRef, 'side' | 'host'>, ctx: Mac
 
   const bound = ctx.boundSessionId ? ctx.sessions[ctx.boundSessionId] : undefined;
   const connectionName = (configId: string | undefined) =>
-    ctx.connections.find((c) => c.id === configId)?.name ?? '当前服务器';
+    ctx.linux?.find((e) => 'linux:' + e.id === configId)?.name ??
+    ctx.connections.find((c) => c.id === configId)?.name ??
+    '当前服务器';
 
   if (!ref.host) {
     if (!bound) return { ok: false, reason: '这个对话没有关联的服务器会话，无法打开服务器上的文件' };

@@ -4,11 +4,12 @@
 //! 传输实现与用户 SFTP 面板**共用同一流式核心**
 //! （ssh::sftp_transfer::{stream_upload_single_file, stream_download_single_file}），
 //! 不在此重复字节拷贝逻辑；本文件只做参数解析 / 本地路径校验（绝对路径 +
-//! 系统/敏感路径黑名单；download 省略 local_path 时落系统 Downloads，
+//! 系统/敏感路径黑名单；省略 local_path 时落桌面下载目录或 Debian 的 /root/Downloads，
 //! user_pick=true 时弹系统对话框让用户亲自选本机一侧）/ 传输中心接入
-//! （互斥 + 记账 + 事件）。桌面专属工具（移动端不注册）。
+//! （互斥 + 记账 + 事件）。Android 仅向绑定了本机 Linux 环境的任务提供这两个工具。
 
 use async_trait::async_trait;
+#[cfg(not(target_os = "android"))]
 use russh_sftp::protocol::OpenFlags;
 use serde_json::json;
 use std::path::{Component, Path, PathBuf};
@@ -594,6 +595,7 @@ pub async fn validate_local_download_path(
 /// Validate a local file path for upload: absolute, exists, is a regular
 /// file, and does not fall under a protected system location.
 /// 产品决策：上传源不再限制在 home / 下载沙箱内——绝对路径 + 非黑名单即可。
+#[cfg(any(not(target_os = "android"), test))]
 async fn validate_local_upload_path(p: &Path) -> Result<(), AppError> {
     if !p.is_absolute() {
         // 语义提示：local_path 是本机文件路径（运行 Marcel SSH 的电脑），不是
@@ -625,6 +627,7 @@ async fn validate_local_upload_path(p: &Path) -> Result<(), AppError> {
     Ok(())
 }
 
+#[cfg(any(not(target_os = "android"), test))]
 pub(crate) async fn local_file_size(p: &Path) -> Result<u64, AppError> {
     let meta = fs::metadata(p)
         .await
@@ -646,6 +649,7 @@ const LOCAL_SIDE_CONFLICT: &str =
     "local_path 与 user_pick=true 只能二选一：要么自己指定本机绝对路径，要么弹窗让用户选，不要同时传。";
 
 /// `user_pick=true` 且用户取消时的失败文案（附下一步指引）。
+#[cfg(any(not(target_os = "android"), test))]
 fn user_pick_cancelled() -> String {
     "用户在系统文件对话框中取消了选择，未执行任何传输。可改传显式 local_path 重试，\
      或先调用 ask_user 工具与用户确认本机路径。"
@@ -659,6 +663,7 @@ fn user_pick_cancelled() -> String {
 /// 环境问题（该重试或让用户手写路径）。此前 `.await.ok().flatten()` 把
 /// `JoinError`、`into_path` 失败与用户取消压成同一个 `None`，模型一律被告知
 /// 「用户取消了选择」——真实原因被吞掉，模型还会去追问一个根本没做选择的人。
+#[cfg(any(not(target_os = "android"), test))]
 fn user_pick_failed(err: &str) -> String {
     format!(
         "系统文件对话框未能返回本机路径（不是用户取消，是弹窗/取路径失败）：{}。\
@@ -704,6 +709,7 @@ fn resolve_local_side(params: &serde_json::Value) -> LocalSide {
 /// `Ok(None)` = 用户在对话框里点了取消；`Err` = 弹窗/取路径失败（两者语义不同，
 /// 见 [`user_pick_failed`]）。阻塞式对话框会卡住调用线程，必须用 spawn_blocking
 /// 离开 tokio 工作线程。
+#[cfg(any(not(target_os = "android"), test))]
 async fn ask_user_pick_upload_source(app: &tauri::AppHandle) -> Result<Option<PathBuf>, String> {
     let app = app.clone();
     tokio::task::spawn_blocking(move || {
@@ -725,6 +731,7 @@ async fn ask_user_pick_upload_source(app: &tauri::AppHandle) -> Result<Option<Pa
 }
 
 /// `user_pick` 下载：弹系统保存对话框让用户选落点，预填远端文件名。
+#[cfg(any(not(target_os = "android"), test))]
 async fn ask_user_pick_download_target(
     app: &tauri::AppHandle,
     suggested_name: String,
@@ -892,6 +899,11 @@ impl AgentTool for UploadFileTool {
         "upload_file"
     }
 
+    #[cfg(target_os = "android")]
+    fn description(&self) -> &str {
+        android::upload_description()
+    }
+    #[cfg(not(target_os = "android"))]
     fn description(&self) -> &str {
         "Upload a file from THIS computer (where Marcel SSH runs) to the remote server \
          (binary-safe). local_path is the absolute path of an existing file ON THIS \
@@ -918,6 +930,11 @@ impl AgentTool for UploadFileTool {
     }
 
     fn parameters_schema(&self) -> serde_json::Value {
+        #[cfg(target_os = "android")]
+        {
+            android::parameters(self.name())
+        }
+        #[cfg(not(target_os = "android"))]
         json!({
             "type": "object",
             "properties": {
@@ -970,9 +987,14 @@ impl AgentTool for UploadFileTool {
     }
 }
 
+#[cfg(target_os = "android")]
+#[path = "android_transfer.rs"]
+mod android;
+#[cfg(target_os = "android")]
+use android::{download_execute, upload_execute};
+
 /// UploadFileTool 无 host 时的执行主体（ctx = 目标会话上下文）。
-/// 独立自由函数以便 [`AgentTool::execute`] 内联调用（trait 块内不得有
-/// 非 trait 方法）。
+#[cfg(not(target_os = "android"))]
 async fn upload_execute(
     ctx: &ToolContext,
     params: serde_json::Value,
@@ -1196,6 +1218,7 @@ async fn upload_execute(
 }
 
 /// 把上传失败翻译成「下一步怎么做」的提示；无匹配时返回空串。
+#[cfg(any(not(target_os = "android"), test))]
 fn upload_error_hint(msg: &str, final_remote: &str) -> String {
     // 远端目标目录不存在：sidecar 创建会报 No such file / 打开远程文件失败。
     let dir_missing = msg.contains("No such file")
@@ -1239,6 +1262,7 @@ impl Default for DownloadFileTool {
 
 /// Ensure the target's parent directories exist, auto-creating them as
 /// needed. Rejects parents that fall under a protected system location.
+#[cfg(any(not(target_os = "android"), test))]
 pub(crate) async fn ensure_parent_creatable(
     resolved: &Path,
     policy: &LocalPathPolicy,
@@ -1270,6 +1294,11 @@ impl AgentTool for DownloadFileTool {
         "download_file"
     }
 
+    #[cfg(target_os = "android")]
+    fn description(&self) -> &str {
+        android::download_description()
+    }
+    #[cfg(not(target_os = "android"))]
     fn description(&self) -> &str {
         "Download a remote file from the server to THIS computer (where Marcel SSH \
          runs, binary-safe). local_path is the absolute save path ON THIS COMPUTER — \
@@ -1298,6 +1327,11 @@ impl AgentTool for DownloadFileTool {
     }
 
     fn parameters_schema(&self) -> serde_json::Value {
+        #[cfg(target_os = "android")]
+        {
+            android::parameters(self.name())
+        }
+        #[cfg(not(target_os = "android"))]
         json!({
             "type": "object",
             "properties": {
@@ -1348,6 +1382,7 @@ impl AgentTool for DownloadFileTool {
 }
 
 /// DownloadFileTool 无 host 时的执行主体（ctx = 目标会话上下文）。
+#[cfg(not(target_os = "android"))]
 async fn download_execute(
     ctx: &ToolContext,
     params: serde_json::Value,
@@ -1610,6 +1645,7 @@ async fn download_execute(
 /// 判断下载失败文案是否为「用户/任务取消」。
 /// 「未允许覆盖」「已存在」等策略拒绝**不是**取消——此前把含「覆盖」的文案
 /// 也判成取消，导致传输中心把策略拒绝显示为灰色「已取消」。
+#[cfg(any(not(target_os = "android"), test))]
 fn is_download_cancel(msg: &str) -> bool {
     msg.contains("取消") && !msg.contains("未允许覆盖")
 }
@@ -1978,7 +2014,7 @@ mod tests {
             let dir = home.join(".ssh");
             if dir.exists() {
                 // 任取一个真实存在的文件
-                if let Ok(entries) = std::fs::read_dir(&dir) {
+                if let Ok(mut entries) = std::fs::read_dir(&dir) {
                     if let Some(Ok(e)) = entries.next() {
                         let p = e.path();
                         if p.is_file() {

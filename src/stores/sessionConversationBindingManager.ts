@@ -14,9 +14,9 @@ import type { ForkAnchorRef } from '@/lib/forkConversation';
  */
 class SessionConversationBindingManager {
   /**
-   * 查找某个对话当前是否被某个在线/活着的 SSH Session 独占占用。
+   * 查找某个对话当前是否被尚未关闭的会话占用。
    * 优先检查 taskStore 中该 conversation 是否有正在执行的 running task（绑定了特定 sessionId）；
-   * 其次检查 sessionStore 中是否有在线 session 的 activeConversation 正好是该 conversationId。
+   * 其次检查尚未关闭的标签。断线或重连失败时继续保留绑定，避免另一标签接走其草稿。
    */
   public findOccupyingSession(conversationId: string): { sessionId: string; session: Session } | null {
     const sessionState = useSessionStore.getState();
@@ -49,7 +49,7 @@ class SessionConversationBindingManager {
     for (const [sid, cid] of Object.entries(bySession)) {
       if (cid === conversationId) {
         const sess = liveSessions[sid];
-        if (sess && (sess.status === 'connected' || sess.status === 'connecting')) {
+        if (sess) {
           return { sessionId: sid, session: sess };
         }
       }
@@ -89,7 +89,7 @@ class SessionConversationBindingManager {
     for (const [sid, cid] of Object.entries(bySession)) {
       if (sid === excludeSessionId) continue;
       const sess = liveSessions[sid];
-      if (sess && (sess.status === 'connected' || sess.status === 'connecting')) {
+      if (sess) {
         occupied.add(cid);
       }
     }
@@ -97,7 +97,7 @@ class SessionConversationBindingManager {
     return occupied;
   }
 
-  /** 连接和删除后恢复共用同一条分配规则：同连接、主对话、未被别的在线标签占用。 */
+  /** 连接和删除后恢复共用同一条分配规则：同连接、主对话、未被别的标签占用（断线后仍可在原标签重连）。 */
   private findAvailableConversation(connectionId: string, sessionId: string): AgentConversation | undefined {
     const occupiedIds = this.getOccupiedConversationIds(sessionId);
     return Object.values(useConversationStore.getState().conversations)
@@ -243,16 +243,32 @@ class SessionConversationBindingManager {
    * 4. 若所有历史对话都被其他在线 Tab 占用了（或该连接没有任何历史对话），自动新建属于当前 Tab 的专属独立会话，
    *    确保新 Tab 不会和已有 Tab 抢同一个会话。
    */
-  public async onSessionConnected(connectionId: string, sessionId: string): Promise<string> {
+  private readonly opening = new Map<string, Promise<string>>();
+
+  public onSessionConnected(connectionId: string, sessionId: string): Promise<string> {
+    const pending = this.opening.get(sessionId);
+    if (pending) return pending;
+    const result = this.bindConnected(connectionId, sessionId).finally(() => {
+      this.opening.delete(sessionId);
+    });
+    this.opening.set(sessionId, result);
+    return result;
+  }
+
+  private async bindConnected(connectionId: string, sessionId: string): Promise<string> {
     const convStore = useConversationStore.getState();
-    await convStore.loadConnectionConversations(connectionId);
+    const focused = () => useSessionStore.getState().activeSessionId === sessionId;
+    const tracked = !!useSessionStore.getState().sessions[sessionId];
+    const closed = () => tracked && !useSessionStore.getState().sessions[sessionId];
+    await convStore.loadConnectionConversations(connectionId, focused);
+    if (closed()) return '';
 
     const afterLoad = useConversationStore.getState();
     const currentBySession = afterLoad.activeConversationBySession[sessionId];
 
     if (currentBySession && afterLoad.conversations[currentBySession]) {
       // 本 session 已有明确记忆，直接同步
-      await convStore.syncActiveToSession(sessionId, connectionId);
+      if (focused()) await convStore.syncActiveToSession(sessionId, connectionId);
       return currentBySession;
     }
 
@@ -261,12 +277,13 @@ class SessionConversationBindingManager {
 
     if (freeConv) {
       convStore.bindConversationToSession(sessionId, freeConv.id, connectionId);
-      await convStore.syncActiveToSession(sessionId, connectionId);
+      if (focused()) await convStore.syncActiveToSession(sessionId, connectionId);
       return freeConv.id;
     }
 
     // 所有现有会话都被其他在线会话占用了，或者没有任何会话：创建专属新会话
-    const newId = await convStore.newConversation(sessionId, connectionId);
+    const newId = await convStore.newConversation(sessionId, connectionId, focused);
+    if (closed()) convStore.unbindSessionConversation(sessionId);
     return newId;
   }
 

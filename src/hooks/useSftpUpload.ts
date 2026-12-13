@@ -1,3 +1,4 @@
+import type { LinuxEndpoint } from '@/lib/transferStatus';
 import { useCallback } from 'react';
 import { open } from '@tauri-apps/plugin-dialog';
 import { enqueueTransfer, createTransferId } from '@/stores/transferScheduler';
@@ -16,7 +17,13 @@ export function useSftpUpload(sessionId: string, remotePath: string) {
     (s) => s.settings.mobileBackgroundSettings.keepAliveEnabled,
   );
   const uploadFile = useCallback(
-    (localPath: string, fileName: string, targetPath: string, onFinished?: () => void) => {
+    (
+      localPath: string,
+      fileName: string,
+      targetPath: string,
+      onFinished?: () => void,
+      linux?: LinuxEndpoint,
+    ) => {
       enqueueTransfer(
         {
           id: createTransferId(),
@@ -24,6 +31,7 @@ export function useSftpUpload(sessionId: string, remotePath: string) {
           sessionId,
           fileName,
           localPath,
+          ...(linux && { linux }),
           remotePath: targetPath,
           written: 0,
           total: 0,

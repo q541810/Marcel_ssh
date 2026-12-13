@@ -1,3 +1,5 @@
+import { useContext } from 'react';
+import { MobileSurfaceVisible } from './MobileSurfaceVisible';
 import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from 'react';
 import { createPortal } from 'react-dom';
 import { useAnimatedPresence } from '@/hooks/useAnimatedPresence';
@@ -92,7 +94,8 @@ export default function MobileFullscreenPage({
   // Register for as long as the page is open: a stable registration keeps this
   // layer's position in the back stack even when the callback identity changes
   // (e.g. a dirty-state dependency).
-  const hasBack = onBack != null && open !== false;
+  const visible = useContext(MobileSurfaceVisible);
+  const hasBack = visible && onBack != null && open !== false;
   const rootRef = useRef<HTMLDivElement>(null);
   // Grows out of the control that opened it and flies back into it on close;
   // the back gesture holds it as a card in between (pageMotion.ts).
@@ -124,6 +127,7 @@ export default function MobileFullscreenPage({
         closing ? 'mobile-fullscreen-exit' : 'mobile-fullscreen-enter'
       }`}
       style={{
+        display: visible ? undefined : 'none',
         backgroundColor,
         // Push the content area above the soft keyboard / gesture nav bar
         // instead of shrinking the page (shrinking creates a gap that exposes

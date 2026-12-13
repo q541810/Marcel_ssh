@@ -141,6 +141,113 @@ pub struct SegmentedDownload<'a> {
 }
 
 impl SegmentedDownload<'_> {
+    /// For immutable, hash-addressed assets. Record only complete, validated
+    /// HTTP ranges. A partial write cannot be mistaken for a finished segment
+    /// just because the file is preallocated. The caller verifies the final hash.
+    #[cfg(any(target_os = "android", test))]
+    pub(crate) async fn resume(&self) -> Result<DownloadOutcome, String> {
+        if (self.cancel)() {
+            return Ok(DownloadOutcome::Cancelled);
+        }
+        let total = self.expected_size;
+        if total == 0 {
+            return Err("下载包大小未知".into());
+        }
+        let client = reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(CONNECT_TIMEOUT_SECS))
+            .user_agent(concat!("Marcel-SSH/", env!("CARGO_PKG_VERSION")))
+            .build()
+            .map_err(|e| e.to_string())?;
+        let probes: Vec<_> = self
+            .probe_all(&client)
+            .await?
+            .into_iter()
+            .filter(|p| p.size == 0 || p.size == total)
+            .collect();
+        if probes.is_empty() {
+            return Err("组件大小与清单不符，请重新检查更新".into());
+        }
+        let sources: Vec<_> = probes
+            .iter()
+            .filter(|p| p.accepts_ranges)
+            .map(|p| p.url.clone())
+            .collect();
+        let map = self.part_path.with_extension("ranges");
+        if sources.is_empty() {
+            let _ = std::fs::remove_file(&map);
+            let fallback = SegmentedDownload {
+                urls: probes.into_iter().map(|p| p.url).collect(),
+                part_path: self.part_path.clone(),
+                expected_size: total,
+                progress: self.progress,
+                cancel: self.cancel,
+            };
+            return fallback.run().await;
+        }
+        let downloaded = AtomicU64::new(0);
+        let cancelled = AtomicBool::new(false);
+        let last_emit = Mutex::new(Instant::now() - PROGRESS_INTERVAL);
+        let resume = self.part_path.metadata().is_ok_and(|s| s.len() == total);
+        if !resume {
+            std::fs::write(&map, []).map_err(|e| e.to_string())?;
+            self.reset_part_file(total, &downloaded, &cancelled, &last_emit)?;
+        }
+        let completed = std::fs::read_to_string(&map).unwrap_or_default();
+        let log = Mutex::new(
+            std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&map)
+                .map_err(|e| e.to_string())?,
+        );
+        let todo: Vec<_> = plan_segments(total, MAX_SEGMENTS)
+            .into_iter()
+            .filter(|(a, b)| {
+                if completed.lines().any(|line| line == format!("{a}-{b}")) {
+                    downloaded.fetch_add(b - a + 1, Ordering::Relaxed);
+                    false
+                } else {
+                    true
+                }
+            })
+            .collect();
+        (self.progress)(downloaded.load(Ordering::Relaxed), total);
+        let results = join_all(todo.iter().enumerate().map(|(index, &(start, end))| {
+            let download = self.fetch_segment(
+                &client,
+                &sources,
+                index,
+                Some((start, end)),
+                start,
+                total,
+                &downloaded,
+                &cancelled,
+                &last_emit,
+            );
+            let log = &log;
+            async move {
+                download.await?;
+                if let Ok(mut out) = log.lock() {
+                    let _ = writeln!(out, "{start}-{end}");
+                }
+                Ok::<_, FetchError>(())
+            }
+        }))
+        .await;
+        drop(log);
+        if cancelled.load(Ordering::Relaxed) || (self.cancel)() {
+            return Ok(DownloadOutcome::Cancelled);
+        }
+        for result in results {
+            if let Err(FetchError::Failed { message, .. }) = result {
+                return Err(message);
+            }
+        }
+        let _ = std::fs::remove_file(map);
+        (self.progress)(total, total);
+        Ok(DownloadOutcome::Done)
+    }
+
     pub async fn run(&self) -> Result<DownloadOutcome, String> {
         if (self.cancel)() {
             return Ok(DownloadOutcome::Cancelled);
@@ -916,6 +1023,62 @@ mod tests {
     /// 造一个受控内容（不是全零，避免「写错位置但恰好还是零」这种假通过）。
     fn payload(len: usize) -> Vec<u8> {
         (0..len).map(|i| (i % 251) as u8).collect()
+    }
+
+    #[tokio::test]
+    async fn resume_skips_only_complete_ranges_and_checks_each_response() {
+        let folder = tempfile::tempdir().unwrap();
+        let part = folder.path().join("immutable.part");
+        let map = part.with_extension("ranges");
+        let source = payload(1024 * 1024);
+        let total = source.len() as u64;
+        let (url, hits) = spawn_server(source.clone(), true, 0).await;
+        let ranges = plan_segments(total, MAX_SEGMENTS);
+        let first_end = ranges[0].1;
+        let mut partial = vec![0u8; total as usize];
+        partial[..=first_end as usize].copy_from_slice(&source[..=first_end as usize]);
+        std::fs::write(&part, partial).unwrap();
+        // 模拟进程被系统回收，最后一行没有写完整。重复记录也不能多计进度。
+        std::fs::write(
+            &map,
+            format!("0-{first_end}\n0-{first_end}\n{}-", ranges[1].0),
+        )
+        .unwrap();
+        let snapshots = Mutex::new(Vec::new());
+        let progress = |written, _| snapshots.lock().unwrap().push(written);
+        let download = SegmentedDownload {
+            urls: vec![url],
+            part_path: part.clone(),
+            expected_size: total,
+            cancel: &|| false,
+            progress: &progress,
+        };
+        assert_eq!(download.resume().await.unwrap(), DownloadOutcome::Done);
+        assert_eq!(hits.load(Ordering::Relaxed), ranges.len() as u64);
+        assert_eq!(snapshots.lock().unwrap()[0], first_end + 1);
+        assert!(!map.exists());
+        assert!(std::fs::read(part).unwrap() == source);
+    }
+
+    #[tokio::test]
+    async fn resume_discards_stale_ranges_after_partial_file_was_cleaned() {
+        let folder = tempfile::tempdir().unwrap();
+        let part = folder.path().join("lost.part");
+        let source = payload(256 * 1024);
+        let total = source.len() as u64;
+        let (url, _) = spawn_server(source.clone(), true, 0).await;
+        std::fs::write(part.with_extension("ranges"), format!("0-{}\n", total - 1)).unwrap();
+        let mut download = SegmentedDownload {
+            urls: vec![url],
+            part_path: part.clone(),
+            expected_size: total,
+            cancel: &|| false,
+            progress: &|_, _| {},
+        };
+        assert_eq!(download.resume().await.unwrap(), DownloadOutcome::Done);
+        assert!(std::fs::read(part).unwrap() == source);
+        download.expected_size += 1;
+        assert!(download.resume().await.is_err());
     }
 
     #[tokio::test]

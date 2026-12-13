@@ -30,6 +30,7 @@ use super::core::{ItemFilter, Scope, ScopeRules};
 /// - `llmConfig`：旧版单配置遗留，迁移后恒为空；
 /// - `mobileBackgroundSettings`：Android 前台服务保活（耗电、常驻通知），**每台设备自己决定**
 ///   （代码注释明确写着「设备本地行为」；两部手机不该因为其中一部打开了保活而互相影响）；
+/// - `mobileTabAfterConnect`：SSH 连接成功后打开哪个页签，每台手机各自决定；
 /// - `showMascot`：像素吉祥物显不显示，每台设备各自决定（桌面屏大、手机屏小，喜好不必一致）；
 /// - `uiFontFamily`：界面字体。字体装没装是**本机事实**（两台桌面装的字体都可能不同），
 ///   同步到别的设备只会静默回退成默认栈 —— 比终端字体 `fontFamily`（`Platform`）更进一步，
@@ -57,6 +58,7 @@ pub static SETTINGS_RULES: ScopeRules = ScopeRules {
         ("disableAllInjections", Scope::Local),
         ("llmConfig", Scope::Local),
         ("mobileBackgroundSettings", Scope::Local),
+        ("mobileTabAfterConnect", Scope::Local),
         ("showMascot", Scope::Local),
         // 界面字体：装没装是本机事实，同步过去只会静默回退（理由见上方文档注释）。
         ("uiFontFamily", Scope::Local),

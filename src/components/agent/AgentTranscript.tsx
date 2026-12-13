@@ -23,6 +23,8 @@ const EMPTY_MESSAGES: AgentMessage[] = [];
 
 interface Props {
   canInteract: boolean;
+  /** Keep the bound transcript available for reading when its session drops. */
+  readOnly?: boolean;
   conversationId: string | null;
   rollbackDisabled: boolean;
   userJustSentRef: MutableRefObject<boolean>;
@@ -39,7 +41,7 @@ interface Props {
 
 /** The transcript alone subscribes to message frames; hidden mobile pages keep their last view. */
 export default memo(function AgentTranscript({
-  canInteract, conversationId, rollbackDisabled, userJustSentRef,
+  canInteract, readOnly = false, conversationId, rollbackDisabled, userJustSentRef,
   onRollback, onCopy, onCopyText, onFork, emptyState, mobile = false, visible = true,
 }: Props) {
   const snapshot = useRef(EMPTY_MESSAGES);
@@ -59,13 +61,14 @@ export default memo(function AgentTranscript({
   const lastMessage = messages[messages.length - 1];
   const showMascot = useSettingsStore((s) => s.settings.showMascot ?? true);
   // 有消息时玛瑟尔坐在消息区右下角；空白页（没消息 / 用不了助手）由 emptyState 里的大图负责
+  const readable = canInteract || (readOnly && !!conversationId);
   const perched = showMascot && canInteract && !!conversationId && messages.length > 0;
 
   // 跳转请求的执行方：请求属于本对话、本面板可见时，解析目标消息并交给列表句柄。
   // 对话还没切过来 / 消息还没载入时请求留在 store 里，messages 变化时重试；过期丢弃。
   const jumpRequest = useMessageJumpStore((s) => s.request);
   useEffect(() => {
-    if (!jumpRequest || !visible || !canInteract) return;
+    if (!jumpRequest || !visible || !readable) return;
     if (jumpRequest.conversationId !== conversationId) return;
     const settle = () => useMessageJumpStore.getState().settle(jumpRequest.seq);
     if (Date.now() - jumpRequest.requestedAt > JUMP_TTL_MS) { settle(); return; }
@@ -76,7 +79,7 @@ export default memo(function AgentTranscript({
       return () => clearTimeout(timer);
     }
     if (listRef.current?.jumpToMessage(target.id)) settle();
-  }, [jumpRequest, visible, canInteract, conversationId, messages]);
+  }, [jumpRequest, visible, readable, conversationId, messages]);
 
   const jumpScope = useMemo<MessageJumpScope | null>(
     () => (conversationId ? { conversationId } : null),
@@ -119,7 +122,7 @@ export default memo(function AgentTranscript({
       nearBottomRef.current = true;
       clearUserGesture(intent);
     }
-    if (!canInteract || !lastMessage) return;
+    if (!readable || !lastMessage) return;
     const justSent = userJustSentRef.current;
     if (!shouldAutoScroll(nearBottomRef.current, justSent)) return;
     if (justSent) {
@@ -129,7 +132,7 @@ export default memo(function AgentTranscript({
       nearBottomRef.current = true;
     }
     follow();
-  }, [visible, conversationId, canInteract, lastMessage, follow, userJustSentRef, intent]);
+  }, [visible, conversationId, readable, lastMessage, follow, userJustSentRef, intent]);
 
   // Async Markdown, images, IME and composer growth all feed the same follow owner.
   useEffect(() => {
@@ -172,19 +175,19 @@ export default memo(function AgentTranscript({
         }}
       >
         <div ref={contentRef} className={`${mobile ? '' : 'space-y-1'} agent-content-column`}>
-          {(!canInteract || messages.length === 0) && emptyState}
-          {canInteract && (
+          {(!readable || messages.length === 0) && emptyState}
+          {readable && (
             <MarkdownVisibility.Provider value={visible}>
             <MessageJumpContext.Provider value={jumpScope}>
             <AgentMessageList
               listRef={listRef}
               messages={messages}
               conversationId={conversationId ?? undefined}
-              rollbackDisabled={rollbackDisabled}
+              rollbackDisabled={!canInteract || rollbackDisabled}
               onRollback={onRollback}
               onCopy={onCopy}
               onCopyText={onCopyText}
-              onFork={onFork}
+              onFork={canInteract ? onFork : undefined}
               alwaysShowActions={mobile}
               maxRetainedViews={mobile ? MOBILE_MAX_RETAINED_VIEWS : undefined}
               enableStickyFollow={false}

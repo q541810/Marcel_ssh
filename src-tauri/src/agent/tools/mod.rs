@@ -35,19 +35,21 @@ pub mod hand_back;
 pub mod history;
 pub mod http_get;
 pub mod job_ops;
-// 本机（用户自己这台电脑）执行与文件工具：只有桌面侧存在（本机子 agent 是桌面
-// 专属能力；Android 走 SAF，没有本机路径 / 子进程语义）。
-#[cfg(desktop)]
+// Desktop uses the host OS. Android only enables these tools after negotiating Linux.
+#[cfg(target_os = "android")]
+mod android_file_ops;
+#[cfg(any(desktop, target_os = "android"))]
 pub mod local_bash;
+#[cfg(target_os = "android")]
+use android_file_ops as local_file_ops;
 #[cfg(desktop)]
 pub mod local_file_ops;
-// 本机文件系统原语（整读 / 原子整写 / 列目录）+ 路径安全：只有桌面侧会用到
-// （upload_file / download_file 同为桌面专属；Android 走 SAF，没有本机路径语义）。
+// 桌面走本机文件系统。Android 只经绑定的 Linux 通道或系统文档选择器。
 #[cfg(desktop)]
 pub mod local_fs;
 pub mod local_handlers;
-// 本机子 agent 的派发工具：只有桌面侧存在（本机子 agent 本身是桌面专属能力）。
-#[cfg(desktop)]
+// 本机子 agent 的派发工具只在本机环境可用时提供。
+#[cfg(any(desktop, target_os = "android"))]
 pub mod local_subagent;
 pub mod mcp;
 pub mod memory;
@@ -183,6 +185,8 @@ pub struct ToolContext {
     /// 标记是那个工具的最后一道闸门，不是路由依据：本机能力只经本机子 agent 的
     /// registry 暴露（声明表的 `ToolRoles::LocalSubOnly`）。
     pub local_side: bool,
+    #[cfg(target_os = "android")]
+    pub(crate) linux: Option<crate::linux_runtime::Environment>,
     /// **任务启动时的 Agent 设置快照**（agent_loop 构造 ctx 时注入，与本任务
     /// dispatcher 手里那份是同一个值），默认 `None`。
     ///
@@ -197,6 +201,51 @@ pub struct ToolContext {
 }
 
 impl ToolContext {
+    /// 由后端的本机工具声明和实际绑定环境生成，不能让模型通过参数改写审批目标。
+    #[cfg(target_os = "android")]
+    pub(crate) fn approval_endpoint(
+        &self,
+        tool: &str,
+        mut metadata: Option<serde_json::Value>,
+    ) -> Option<serde_json::Value> {
+        if let Some(env) = &self.linux {
+            if BUILTIN_TOOLS_LOCAL.iter().any(|spec| spec.name == tool) {
+                let meta = metadata.get_or_insert_with(|| serde_json::json!({}));
+                if let Some(obj) = meta.as_object_mut() {
+                    obj.insert(
+                        "linuxEnvironment".into(),
+                        serde_json::json!({"id":env.id,"name":env.name}),
+                    );
+                }
+            }
+        }
+        metadata
+    }
+    pub(crate) fn can_transfer(&self) -> bool {
+        #[cfg(target_os = "android")]
+        {
+            self.linux.is_some() && !self.local_side
+        }
+        #[cfg(not(target_os = "android"))]
+        {
+            cfg!(desktop) && !self.local_side
+        }
+    }
+
+    #[cfg(target_os = "android")]
+    pub(crate) fn validate_local_linux(&self) -> Result<(), AppError> {
+        if self.local_side
+            && self
+                .linux
+                .as_ref()
+                .is_some_and(|env| env.session_id() == self.session_id)
+        {
+            Ok(())
+        } else {
+            Err(AppError::Agent("当前任务没有绑定本机 Linux 环境".into()))
+        }
+    }
+
     fn prepare_remote_ticket(
         &self,
         mut ticket: crate::command_exec::CommandTicket,
@@ -239,6 +288,8 @@ impl ToolContext {
             conversation_id: Some(conversation_id.into()),
             owner_conversation_id: None,
             local_side: false,
+            #[cfg(target_os = "android")]
+            linux: None,
             agent_mode_settings: None,
         }
     }
@@ -786,12 +837,14 @@ pub trait AgentTool: Send + Sync {
 ///
 /// **新增内置工具只改两处**：
 ///   1. 在 `tools/<name>.rs` 里实现 [`AgentTool`]；
-///   2. 在 [`BUILTIN_TOOLS_COMMON`]（或桌面专属的 [`BUILTIN_TOOLS_DESKTOP`]）
+///   2. 在 [`BUILTIN_TOOLS_COMMON`]（或依赖本机环境的 [`BUILTIN_TOOLS_LOCAL`]）
 ///      里加一行声明。
 ///
 /// 「在哪些模式可用 / 子 agent 能不能拿到 / 挂在哪个实验性开关后面」全部写在
 /// 声明里，三个 builder 从同一张表过滤生成；不要再往 builder 里加 `if`。
 pub struct ToolRegistry {
+    #[cfg(target_os = "android")]
+    pub(crate) linux: Option<crate::linux_runtime::Environment>,
     tools: HashMap<String, Arc<dyn AgentTool>>,
     local_handlers: HashMap<String, Arc<dyn LocalHandler>>,
     /// 内置工具的参数语义，按名字索引。动态工具（skill / 插件 / MCP 工具）没有
@@ -857,7 +910,7 @@ pub enum ToolAudience {
     /// 子 agent：单任务执行者，不编排。这条收敛规则写在声明里，
     /// 不再「先注册全套、再回头按名字删掉」。
     Sub,
-    /// **本机子 agent**：在用户自己这台电脑上执行任务的子 agent（桌面专属）。
+    /// **本机子 agent**：在桌面系统或手机 Linux 环境中执行任务的子 agent。
     ///
     /// 与 `Sub` 的差别不是"更小的子集"，而是**目标机器**：它的 ctx 挂本机命令
     /// 执行器（`AppState.local_command_exec`）且 `local_side = true`。本机专属
@@ -1444,13 +1497,11 @@ static BUILTIN_TOOLS_COMMON: &[BuiltinToolSpec] = &[
     },
 ];
 
-/// 仅桌面端存在的内置工具声明。
+/// 需要本机执行环境的工具声明。
 ///
-/// 整段用 `cfg(desktop)` 隔开而不是塞一个恒假的开关：`upload_file` /
-/// `download_file` 读写本机文件系统（Android 走 SAF，没有对应语义），本机执行
-/// 与文件工具依赖本机子进程，移动端连类型都不编译。
-#[cfg(desktop)]
-static BUILTIN_TOOLS_DESKTOP: &[BuiltinToolSpec] = &[
+/// 共享同一份工具语义与角色限制，运行时按本机能力开关。
+#[cfg(any(desktop, target_os = "android"))]
+static BUILTIN_TOOLS_LOCAL: &[BuiltinToolSpec] = &[
     BuiltinToolSpec {
         name: "upload_file",
         side: ToolSide::Both,
@@ -1574,12 +1625,12 @@ static BUILTIN_TOOLS_DESKTOP: &[BuiltinToolSpec] = &[
 /// 当前平台的全部内置工具声明。
 ///
 /// 每次构建 registry 时取一份 `Vec`（二十余个 `Copy` 元素），相对一次任务派发
-/// 的开销可以忽略，换来的是移动端不必为桌面专属工具维护一个永远为假的分支。
+/// 的开销可以忽略。Android 任务还要按绑定的环境决定是否保留本机工具。
 #[cfg_attr(mobile, allow(unused_mut))]
 fn builtin_tool_specs() -> Vec<BuiltinToolSpec> {
     let mut specs = BUILTIN_TOOLS_COMMON.to_vec();
-    #[cfg(desktop)]
-    specs.extend_from_slice(BUILTIN_TOOLS_DESKTOP);
+    #[cfg(any(desktop, target_os = "android"))]
+    specs.extend_from_slice(BUILTIN_TOOLS_LOCAL);
     specs
 }
 
@@ -1607,9 +1658,21 @@ pub(crate) fn builtin_tool_sides() -> Vec<(&'static str, ToolSide)> {
 /// （前端那份抄过，漏了十几个）。两类不在其中：命令类工具（`bash` / `local_bash`）
 /// 的审批完全由命令规则决定、不读档位表；本机工具（`local_*`）与远端同名工具共用
 /// 同一个键（`tool_approval_key`），所以只出现一次。
+#[cfg(any(not(target_os = "android"), test))]
 pub fn approvable_tool_names() -> Vec<String> {
+    approvable_tools_for(true)
+}
+
+pub(crate) fn approvable_tools_for(local_available: bool) -> Vec<String> {
     let mut names: Vec<String> = Vec::new();
     for spec in builtin_tool_specs() {
+        if !local_available
+            && !BUILTIN_TOOLS_COMMON
+                .iter()
+                .any(|item| item.name == spec.name)
+        {
+            continue;
+        }
         if spec.semantics.command_arg.is_some() {
             continue;
         }
@@ -1624,6 +1687,8 @@ pub fn approvable_tool_names() -> Vec<String> {
 impl ToolRegistry {
     pub fn new() -> Self {
         Self {
+            #[cfg(target_os = "android")]
+            linux: None,
             tools: HashMap::new(),
             local_handlers: HashMap::new(),
             builtin_semantics: HashMap::new(),
@@ -1631,6 +1696,16 @@ impl ToolRegistry {
     }
 
     /// 按声明注册一个内置工具：工具本体 + 它的参数语义一起登记，两者不会走散。
+    #[cfg(target_os = "android")]
+    pub(crate) fn bind_linux(&mut self, env: Option<crate::linux_runtime::Environment>) {
+        if env.is_none() {
+            for spec in BUILTIN_TOOLS_LOCAL {
+                self.remove(spec.name);
+            }
+        }
+        self.linux = env;
+    }
+
     fn register_builtin(&mut self, spec: &BuiltinToolSpec) {
         let tool = (spec.build)();
         debug_assert_eq!(
@@ -1708,7 +1783,7 @@ impl ToolRegistry {
     // ── 模式感知的 registry 构建 ──────────────────────────────────────────
     //
     // 三种模式的工具集不再各写一份 if-else，而是同一张声明表
-    // （`BUILTIN_TOOLS_COMMON` / `BUILTIN_TOOLS_DESKTOP`）按三个维度过滤：
+    // （`BUILTIN_TOOLS_COMMON` / `BUILTIN_TOOLS_LOCAL`）按三个维度过滤：
     //
     //   modes   —— Plan（只读调研）/ Execute（Agent 与 Auto）
     //   roles   —— Main 能编排，Sub 只执行
@@ -1817,6 +1892,16 @@ pub(crate) const HOST_MATCH_RULE: &str = "IMPORTANT: must match the machine name
 mod tests {
     use super::*;
 
+    #[test]
+    fn approvals_hide_device_only_tools_until_ready() {
+        let ordinary = approvable_tools_for(false);
+        assert!(ordinary.iter().any(|name| name == "edit_file"));
+        for tool in ["upload_file", "download_file"] {
+            assert!(!ordinary.iter().any(|name| name == tool));
+            #[cfg(any(desktop, target_os = "android"))]
+            assert!(approvable_tools_for(true).iter().any(|name| name == tool));
+        }
+    }
     #[test]
     fn approvable_tool_names_cover_every_non_command_builtin() {
         let names = approvable_tool_names();
@@ -1944,9 +2029,7 @@ mod tests {
             }
             checked += 1;
         }
-        // 桌面构建下应为 10 Remote + 8 Local + 2 Both。这个下限只防"声明表没读全
-        // 导致测试空转"（移动端构建少了桌面专属的 5 个本机工具与 2 个传输工具，
-        // 所以下限取 10 而不是桌面端的实际总数）。
+        // 这个下限防止平台差异导致测试未读取完整声明表。
         assert!(
             checked >= 10,
             "只核对到 {} 个作用于机器的工具，声明表可能没读全",
@@ -2247,7 +2330,7 @@ mod tests {
                 .semantics
         };
 
-        // 命令类：`bash`（远端）与 `local_bash`（本机，桌面专属）执行 shell
+        // 命令类：`bash`（远端）与 `local_bash`（本机）执行 shell
         // 命令，因而按命令文本算风险、走命令名单与模型审批、用 `$ cmd` 作拒绝摘要。
         let command_tools: Vec<&str> = builtin_tool_specs()
             .iter()
@@ -2256,7 +2339,7 @@ mod tests {
             .collect();
         assert_eq!(
             command_tools,
-            if cfg!(desktop) {
+            if cfg!(any(desktop, target_os = "android")) {
                 // 声明表顺序：COMMON 在前，本机工具在桌面表里。
                 vec!["bash", "local_bash"]
             } else {
@@ -2285,18 +2368,18 @@ mod tests {
         // 上传工具的目标在服务器上：声明 remote_path 为写路径，受保护路径判定
         // 才会对它生效。它不做「写前必须已读」（上传内容不是对远端文本的编辑），
         // 因此用 `Write` 而不是 `Overwrite`。
-        #[cfg(desktop)]
+        #[cfg(any(desktop, target_os = "android"))]
         {
             assert_eq!(sem("upload_file").path_arg, Some("remote_path"));
             assert_eq!(sem("upload_file").path_write, PathWrite::Write);
             assert!(!sem("upload_file").preview_before_approval);
         }
 
-        // 本机族（桌面专属）接进同一套：本机读工具也必须声明 `path_arg`，否则
+        // 本机族接进同一套：本机读工具也必须声明 `path_arg`，否则
         // 「读过了」记不上账，本机编辑永远过不了写前检查；写 / 编辑与远端同名工具
         // 逐项同档（差别只在 dispatcher 越过 `target_exists` / `preview_write`
         // 问工具的「本机侧问题」）。
-        #[cfg(desktop)]
+        #[cfg(any(desktop, target_os = "android"))]
         {
             assert_eq!(sem("local_read_file").path_arg, Some("path"));
             assert_eq!(sem("local_read_file").path_write, PathWrite::None);
@@ -2324,7 +2407,7 @@ mod tests {
             .collect();
         assert_eq!(
             previewing,
-            if cfg!(desktop) {
+            if cfg!(any(desktop, target_os = "android")) {
                 vec![
                     "write_file",
                     "edit_file",
@@ -2349,7 +2432,7 @@ mod tests {
             .collect();
         assert_eq!(
             with_semantics,
-            if cfg!(desktop) {
+            if cfg!(any(desktop, target_os = "android")) {
                 vec![
                     "bash",
                     "read_file",
@@ -2407,25 +2490,25 @@ mod tests {
         );
     }
 
-    /// 桌面专属工具只在桌面注册（移动端连类型都不编译）。
+    /// 有本机环境的平台共用同一套本机工具和角色限制。
     #[test]
-    fn desktop_only_tools_are_platform_gated() {
+    fn local_tools_are_platform_and_role_gated() {
         let r = ToolRegistry::build_mut_for_mode(ToolAudience::Main, &[], &all_switches_on());
         for name in [
             "upload_file",
             "download_file",
             // 本机执行与文件工具：主 agent 拿不到（要本机子 agent 才拿得到），
-            // 这里只核对「平台门控」——移动端连声明的条目都没有。
+            // 这里只核对「平台门控」——Android 的动态绑定另测。
             "local_bash",
             "local_read_file",
             "local_write_file",
             "local_edit_file",
             "local_list_directory",
             // 本机子 agent 的**派发入口**是主 agent 的工具（`MainOnly`），与本机
-            // 工具族其余成员相反：桌面上它必须在，移动端没有这个能力。
+            // 工具族其余成员相反：具备本机能力时它必须在。
             "local_subagent",
         ] {
-            #[cfg(desktop)]
+            #[cfg(any(desktop, target_os = "android"))]
             {
                 if name == "local_subagent" {
                     assert!(
@@ -2439,11 +2522,34 @@ mod tests {
                         name
                     );
                 } else {
-                    assert!(r.get(name).is_some(), "桌面应注册 {}", name);
+                    assert!(r.get(name).is_some(), "具备本机能力时应注册 {}", name);
                 }
             }
-            #[cfg(not(desktop))]
-            assert!(r.get(name).is_none(), "移动端不应注册 {}", name);
+            #[cfg(not(any(desktop, target_os = "android")))]
+            assert!(r.get(name).is_none(), "没有本机能力的平台不应注册 {}", name);
+        }
+    }
+
+    #[cfg(target_os = "android")]
+    #[test]
+    fn android_keeps_remote_tools_without_a_ready_environment() {
+        for audience in [
+            ToolAudience::Main,
+            ToolAudience::LocalSub,
+            ToolAudience::Sub,
+        ] {
+            let mut registry = ToolRegistry::build_mut_for_mode(audience, &[], &all_switches_on());
+            registry.bind_linux(None);
+            for spec in super::BUILTIN_TOOLS_LOCAL {
+                assert!(
+                    registry.get(spec.name).is_none(),
+                    "{} must require Linux",
+                    spec.name
+                );
+            }
+            if !matches!(audience, ToolAudience::LocalSub) {
+                assert!(registry.get("bash").is_some());
+            }
         }
     }
 
@@ -2466,22 +2572,22 @@ mod tests {
                 );
             }
         }
-        #[cfg(desktop)]
+        #[cfg(any(desktop, target_os = "android"))]
         for mode in [RegistryMode::Plan, RegistryMode::Execute] {
             assert!(
                 build(mode, ToolAudience::Main)
                     .get("local_subagent")
                     .is_some(),
-                "桌面主 agent 的 {:?} 工具集应有 local_subagent（Plan 也能派发只读本机子 agent）",
+                "具备本机能力时，主 agent 的 {:?} 工具集应有 local_subagent（Plan 也能派发只读本机子 agent）",
                 mode
             );
         }
-        #[cfg(not(desktop))]
+        #[cfg(not(any(desktop, target_os = "android")))]
         assert!(
             build(RegistryMode::Execute, ToolAudience::Main)
                 .get("local_subagent")
                 .is_none(),
-            "移动端没有本机子 agent 派发能力"
+            "该平台没有本机子 agent 派发能力"
         );
     }
 
@@ -2529,8 +2635,8 @@ mod tests {
             }
         }
         // 清单里的每个名字都必须是真实存在的工具（防改名/删除后留下死条目，
-        // 那会让收窄静默失效）。桌面构建才有本机族与传输工具这些声明。
-        #[cfg(desktop)]
+        // 那会让收窄静默失效）。仅在编译了本机工具族的平台检查。
+        #[cfg(any(desktop, target_os = "android"))]
         for name in LOCAL_SUB_EXCLUDED_TOOLS {
             assert!(
                 builtin_tool_specs().iter().any(|s| s.name == *name),
@@ -2576,7 +2682,7 @@ mod tests {
             }
         }
 
-        #[cfg(desktop)]
+        #[cfg(any(desktop, target_os = "android"))]
         {
             let exec = ToolRegistry::build_mut_for_mode(ToolAudience::LocalSub, &[], &on);
             for name in local_names {

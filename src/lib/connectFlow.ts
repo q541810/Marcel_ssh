@@ -27,7 +27,7 @@ import type {
  * - 主机密钥不匹配 → 弹确认，确认后带 `trustNewHostKey` 重试。
  *
  * 平台差异**不进判定树**，全部用注入回调表达：
- * - 移动端连接前要断开其他会话、行内转圈（connectingId）、失败上红条；
+ * - 移动端行内转圈（connectingId）、失败上红条；
  * - 桌面端只往 console 里分级写日志，红条只留给「还没开始连就走不下去」的情况。
  *
  * 判定树的时序是逐点核对过的（两端的 try/finally 与 return 位置），改这里之前
@@ -91,8 +91,8 @@ export interface ConnectFlowDeps {
    * 桌面端：什么都不做。
    */
   beforeAttempt: (connId: string, opts: { clearLocalError: boolean }) => void;
-  /** try 块内、真正连之前。移动端：`await clearOtherSessions()`；桌面端：无。 */
-  beforeSessionConnect: () => Promise<void>;
+  /** try 块内、真正连之前。默认不干预其他会话。 */
+  beforeSessionConnect?: () => Promise<void>;
   /** 连接尝试收尾（finally）。移动端：`setConnectingId(null)`；桌面端：无。 */
   afterAttempt: () => void;
   /** 错误出口。桌面按 site 分级写 console；移动端 check* 静默、其余上红条。 */
@@ -112,7 +112,7 @@ export function createConnectFlow(deps: ConnectFlowDeps) {
     setLocalError,
     privacyMode,
     beforeAttempt,
-    beforeSessionConnect,
+    beforeSessionConnect = async () => {},
     afterAttempt,
     reportFailure,
     onDebugConnect,

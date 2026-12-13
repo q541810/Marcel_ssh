@@ -25,6 +25,9 @@ import { MobileModelSection } from './settings/MobileModelSection';
 import { MobileMemorySection } from './settings/MobileMemorySection';
 import { MobileNotificationBackgroundSection } from './settings/MobileNotificationBackgroundSection';
 import { MobileSyncSection } from './settings/MobileSyncSection';
+import { MobileLinuxManager } from './MobileLinuxManager';
+import { StorageSection } from '@/components/settings/StorageSection';
+import MobileChatHistorySheet from './MobileChatHistorySheet';
 import DebugPage from '@/components/debug/DebugPage';
 import MobileFullscreenPage from './ui/MobileFullscreenPage';
 import MobileStackPage from './ui/MobileStackPage';
@@ -226,7 +229,7 @@ export default function MobileSettings({
               description={shownMeta?.description}
             />
             {saveErrorBanner}
-            <div className="min-h-0 flex-1 overflow-y-auto overscroll-contain p-3">
+            <div key={shownCategory} className="min-h-0 flex-1 overflow-y-auto overscroll-contain p-3">
               {shownCategory === 'appearance' && <MobileAppearancePage />}
               {shownCategory === 'model' && <MobileModelSection />}
               {shownCategory === 'agent' && <MobileAgentPolicySection />}
@@ -234,6 +237,10 @@ export default function MobileSettings({
               {shownCategory === 'memory' && <MobileMemorySection />}
               {shownCategory === 'notification' && <MobileNotificationBackgroundSection />}
               {shownCategory === 'sync' && <MobileSyncSection />}
+              {shownCategory === 'linux' && <MobileLinuxManager />}
+              {shownCategory === 'storage' && (
+                <StorageSection History={MobileChatHistorySheet} onNavigate={setActiveCategory} />
+              )}
               {shownCategory === 'about' && (
                 <MobileAboutSection onOpenDebug={() => setDebugOpen(true)} />
               )}

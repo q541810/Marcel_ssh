@@ -21,7 +21,7 @@ use super::ConversationDb;
 
 /// 不属于「已保存服务器」的 connection_id 前缀：调试服务器、MCP 无头模式的临时连接。
 /// 这些 id 永远不在连接配置里，不能因此被当成「已删除的服务器」。
-const NON_SERVER_PREFIXES: [&str; 2] = ["debug:", "mcp-temp-"];
+const NON_SERVER_PREFIXES: [&str; 3] = ["debug:", "mcp-temp-", "linux:"];
 
 /// 这个 connection_id 是不是「可能被用户删掉的已保存服务器」。
 pub fn is_saved_server_id(connection_id: &str) -> bool {
@@ -240,6 +240,7 @@ mod tests {
         assert!(is_saved_server_id("0b5f-uuid"));
         assert!(!is_saved_server_id("debug:msfakeserver"));
         assert!(!is_saved_server_id("mcp-temp-123"));
+        assert!(!is_saved_server_id("linux:my-environment"));
         assert!(!is_saved_server_id(""));
     }
 

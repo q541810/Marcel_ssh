@@ -17,6 +17,14 @@ describe('mobile quick commands', () => {
     ]);
   });
 
+  it('Debian 的默认项无需额外装软件，已保存的命令优先', () => {
+    expect(resolveMobileQuickCommands([], true).map((c) => c.lines[0])).toEqual([
+      'ls -la', 'cd ..', 'cd ~/Downloads', 'pwd', 'df -h .',
+    ]);
+    const saved = [{ id: 'custom', name: '项目', commands: ['cd /root/app'], intervalMs: 0 }];
+    expect(resolveMobileQuickCommands(saved, true)).toEqual(mapStoreQuickCommands(saved));
+  });
+
   it('keeps all lines of store multi-line commands (not just the first)', () => {
     expect(
       mapStoreQuickCommands([

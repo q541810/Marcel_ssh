@@ -48,6 +48,14 @@ class MainActivity : TauriActivity() {
 
   /** 注入 WebView 的原生桥接对象（window.AndroidBridge）。 */
   private val mobileBridge by lazy { MobileBridge(this) }
+  private val linux by lazy { LinuxRuntimeClient(applicationContext) }
+  private var stopWatchingLinux: (() -> Unit)? = null
+
+  fun linuxRuntime(payload: String): String = try {
+    linux.request(org.json.JSONObject(payload)).toString()
+  } catch (e: Exception) {
+    org.json.JSONObject().put("error", e.message ?: "本机 Linux 暂不可用").toString()
+  }
 
   companion object {
     const val REQUEST_NOTIFICATION_PERMISSION = 1001
@@ -97,6 +105,10 @@ class MainActivity : TauriActivity() {
       },
     )
     super.onCreate(savedInstanceState)
+    // PackageInstaller 可以是半透明窗口，不一定触发 WebView visibilitychange。
+    stopWatchingLinux = linux.watchPackage {
+      webViewRef?.evaluateJavascript("window.dispatchEvent(new Event('mobile:linux-package-changed'))", null)
+    }
     // splash 之后、WebView 首帧之前露出来的就是窗口底色：用主题外框色而不是写死的深色
     window.setBackgroundDrawable(ColorDrawable(chromeBackground))
 
@@ -409,6 +421,12 @@ class MainActivity : TauriActivity() {
       .putInt(KEY_CHROME_BG, chromeBackground)
       .putBoolean(KEY_CHROME_LIGHT, chromeLight)
       .apply()
+  }
+
+  override fun onDestroy() {
+    stopWatchingLinux?.invoke()
+    stopWatchingLinux = null
+    super.onDestroy()
   }
 
   override fun onResume() {

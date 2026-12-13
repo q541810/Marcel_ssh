@@ -1,3 +1,4 @@
+import type { FileRef, FileActionId } from '@/lib/fileLink';
 import { create } from 'zustand';
 import type { OpenIntent } from '@/lib/sftpFileOpen';
 import type { MobileTabId } from '@/lib/mobileTabs';
@@ -27,6 +28,7 @@ export interface FileNavRequest {
    * 把用户送回原处。桌面端对话与文件管理并排可见，不需要，恒为 null。
    */
   returnTo?: MobileTabId | null;
+  returnSessionId?: string;
   requestedAt: number;
 }
 
@@ -39,6 +41,7 @@ export interface FileNavNotice {
 export const FILE_NAV_TTL_MS = 15_000;
 
 interface FileNavState {
+  chooseLinux?: { ref: FileRef; action: FileActionId; conversationId?: string | null };
   pending: Record<string, FileNavRequest | undefined>;
   notice: FileNavNotice | null;
   /** 各会话文件管理器正在看的目录（面板发布，「相对文件管理当前目录」读它）。 */

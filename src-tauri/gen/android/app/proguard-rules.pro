@@ -22,7 +22,7 @@
 
 # ── Rust 侧 JNI 反射调用的入口点：必须保留 ──────────────────────────────
 #
-# 调用方：src-tauri/src/updater/install.rs 的 `call_activity`。它从
+# 调用方：src-tauri/src/android_native.rs 的 `call_activity`。它从
 # ndk_context 拿到 Activity，再用 JNI 按「方法名 + 签名」反射调用
 # MainActivity 上那几个应用内更新方法（见 MainActivity.kt 的
 # 「应用内更新（由 Rust 侧 JNI 调用）」段）。

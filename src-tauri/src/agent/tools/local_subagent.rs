@@ -188,6 +188,10 @@ impl Default for LocalSubagentTool {
 }
 
 /// 无候选配置时的工具描述（与引入子agent 模型候选前逐字节一致）。
+#[cfg(target_os = "android")]
+const BASE_DESCRIPTION: &str =
+    "Delegate a complete task to an isolated subagent in the Debian environment bound to this task on the user's Android device. It can inspect Linux files, run Bash, work with archives and manage processes here. It cannot use server tools or browse the phone's shared storage. Use absolute Linux paths (home /root). Dispatch requests user approval except in Auto. Use mode='plan' for read-only research (default) or 'agent' to modify files, install packages or start services (Agent/Auto parents only). Provide a self-contained prompt. The report includes a continue_id for follow-ups in the same environment and mode, including answering a paused agent.";
+#[cfg(not(target_os = "android"))]
 const BASE_DESCRIPTION: &str =
     "Dispatch an isolated subagent that works on **this computer** — the machine \
          running Marcel SSH (the user's own computer), NOT the SSH server. Use it when \
@@ -216,7 +220,7 @@ const BASE_DESCRIPTION: &str =
          verbatim.\n\
          \n\
          mode:\n\
-         - \"plan\" (default) = a read-only research subagent on this computer: it can \
+         - \"plan\" (default) = a read-only research subagent in the local environment: it can \
          read files, list directories and run read-only local shell queries, but cannot \
          modify anything.\n\
          - \"agent\" = a read-write execution subagent that can actually modify files / \
@@ -264,7 +268,7 @@ impl AgentTool for LocalSubagentTool {
             "properties": {
                 "prompt": {
                     "type": "string",
-                    "description": "The COMPLETE, self-contained task for the local subagent: what to inspect or do on this computer, which paths / queries / processes, the questions to answer and the expected output format. The subagent has NO access to your conversation history, so everything it needs must be in this prompt."
+                    "description": "The COMPLETE, self-contained task for the local subagent: what to inspect or do in the local environment, which paths / queries / processes, the questions to answer and the expected output format. The subagent has NO access to your conversation history, so everything it needs must be in this prompt."
                 },
                 "description": {
                     "type": "string",
@@ -393,6 +397,15 @@ impl AgentTool for LocalSubagentTool {
 
         // ── 续派（continue_id）：校验目标子对话，还原首次派发的模式 ──
         // 校验放在审批之前：注定失败的续派不该先让用户点一次批准。
+        #[cfg(target_os = "android")]
+        let guest = ctx
+            .linux
+            .as_ref()
+            .ok_or_else(|| AppError::Agent("请先在设置中启用本机 Linux".into()))?;
+        #[cfg(target_os = "android")]
+        let local_host = Some(guest.connection_id());
+        #[cfg(not(target_os = "android"))]
+        let local_host: Option<String> = None;
         let mut cont: Option<ContinueTarget> = None;
         let mut continue_permit = None;
         if let Some(continue_id) = optional_continue_id(&params) {
@@ -416,6 +429,9 @@ impl AgentTool for LocalSubagentTool {
                 permit.is_err(),
             ) {
                 Ok(target) => {
+                    if target.dispatch.host != local_host {
+                        return Ok(ToolOutput::fail("local_subagent: 无法续派", "本机环境与原任务不同。请切回原来的环境后重新发起任务，或去掉 continue_id 在当前环境中重新派发。"));
+                    }
                     continue_permit = Some(permit?);
                     cont = Some(target);
                 }
@@ -443,7 +459,7 @@ impl AgentTool for LocalSubagentTool {
             );
             return Ok(ToolOutput::fail(
                 "local_subagent: Plan 模式不能派发读写本机子agent",
-                "当前处于 Plan 模式，不能使用 mode=\"agent\" 派发可修改这台电脑的本机子agent。\
+                "当前处于 Plan 模式，不能使用 mode=\"agent\" 派发可修改本机环境的本机子agent。\
                  请只使用默认只读调研，或请用户切换到 AGENT/AUTO 后再派发。",
             ));
         }
@@ -477,6 +493,13 @@ impl AgentTool for LocalSubagentTool {
             set_task_status(&state, &parent_task_id, AgentStatus::WaitingApproval);
             let approval =
                 ApprovalManager::new(ctx.app_handle.clone(), state.agent_interaction.clone());
+            #[cfg(target_os = "android")]
+            let explanation = format!(
+                "批准后，子 Agent 将在这台手机的 Linux 环境「{}」中工作。",
+                guest.name
+            );
+            #[cfg(not(target_os = "android"))]
+            let explanation = "本机子agent 会在**你正在使用的这台电脑**上工作（运行 Marcel SSH 的机器，不是服务器）：批准之后它才会启动，未获批准不会读取或改动任何本地内容。".to_owned();
             let answer = approval
                 .request_approval(
                     parent_task_id.clone(),
@@ -490,11 +513,10 @@ impl AgentTool for LocalSubagentTool {
                     self.name(),
                     params.clone(),
                     Disposition::Approval,
-                    Some(&[
-                        "本机子agent 会在**你正在使用的这台电脑**上工作（运行 Marcel SSH 的机器，不是服务器）：\
-                         批准之后它才会启动，未获批准不会读取或改动任何本地内容。"
-                            .to_string(),
-                    ]),
+                    Some(&[explanation]),
+                    #[cfg(target_os = "android")]
+                    ctx.approval_endpoint(self.name(), None),
+                    #[cfg(not(target_os = "android"))]
                     None,
                     Vec::new(),
                 )
@@ -527,6 +549,9 @@ impl AgentTool for LocalSubagentTool {
         }
 
         // ── 子对话：归属沿用父任务的 connection ──
+        // 通过派发审批后才唤醒环境。只有任务绑定的环境可以作为执行目标。
+        #[cfg(target_os = "android")]
+        state.ssh_manager.open_linux(guest, None, None).await?;
         let connection_id = match state
             .ssh_manager
             .get_connection_id(&parent_session_id)
@@ -591,7 +616,7 @@ impl AgentTool for LocalSubagentTool {
                             "plan"
                         }
                         .to_string(),
-                        host: None,
+                        host: local_host,
                     },
                 ) {
                     log::warn!("记录本机子agent派发参数失败（之后无法续派）: {}", e);
@@ -686,8 +711,13 @@ impl AgentTool for LocalSubagentTool {
         } else {
             TemplateManager.render_fragment("子agent_只读", &json!({}))
         };
-        let local_instruction = TemplateManager.render_fragment("本机子agent", &json!({}));
+        let local_instruction = TemplateManager.render_fragment(
+            "本机子agent",
+            &json!({"android_linux":cfg!(target_os = "android")}),
+        );
         let spec = AgentSpec {
+            #[cfg(target_os = "android")]
+            linux: ctx.linux.clone(),
             task_id: sub_task_id.clone(),
             mode: exec_mode.clone(),
             approval_mode,

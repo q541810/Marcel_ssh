@@ -80,6 +80,15 @@ pub async fn ssh_disconnect(
     state.ssh_manager.disconnect(&session_id).await
 }
 
+/// The mobile terminal's output subscription has finished registering.
+#[tauri::command]
+pub async fn ssh_terminal_ready(
+    state: State<'_, AppState>,
+    session_id: String,
+) -> Result<(), AppError> {
+    state.ssh_manager.terminal_ready(&session_id).await
+}
+
 /// Send input data to an SSH session's shell channel.
 #[tauri::command]
 pub async fn ssh_send_input(

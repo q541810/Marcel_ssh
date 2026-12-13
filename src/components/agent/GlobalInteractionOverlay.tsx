@@ -1,5 +1,5 @@
 import { useCallback, useState, useEffect } from 'react';
-import type { AgentTask } from '@/lib/types';
+import { taskOriginSessionId } from '@/lib/taskCenterLabels';
 import { isLocalSessionId } from '@/lib/toolCatalog';
 import { useInteractionStore } from '@/stores/interactionStore';
 import { useSessionStore } from '@/stores/sessionStore';
@@ -14,38 +14,6 @@ import { flyToInteractionCapsule } from '@/stores/capsuleFlyAnimation';
 import { openRiskRule } from '@/stores/riskRuleNav';
 import { usePrivacyMode } from '@/hooks/usePrivacyMode';
 import { formatInteractionSessionLabel } from '@/lib/privacy';
-
-/**
- * 「跳转查看」该跳到哪条 SSH 会话。
- *
- * - 远端交互：它自己的会话，原样用（空串 = 没有可跳的会话，保持旧行为）。
- * - 本机交互（`sessionId` 是哨兵值 —— 本机子 agent 里触发的审批 / 提问）：本机
- *   没有终端标签，但**派它的那个父 agent 有**（`local_subagent` 只对主 agent
- *   开放，禁止嵌套，所以父任务一定跑在一条真会话上）。跳到父 agent 所在的机器
- *   才是用户点「跳转查看」想看的东西：那条（子）对话的过程就在那台机器上。
- *   父任务记录缺失（重启残留等）就**不切会话**：宁可停在当前终端，也绝不把
- *   `activeSessionId` 设成哨兵 —— 那会把终端切到一条不存在的会话，整块空白、
- *   标签栏无一高亮，用户被扔进一个找不到的地方。
- *
- * 桌面与移动端各一份实现（两个 overlay 是平行实现），口径必须一致。
- *
- * 刻意**不导出**（只在组件内用）：本文件是组件文件，多一个非组件导出会让
- * react-refresh 的 fast refresh 失效（`react-refresh/only-export-components`），
- * 而它没有第二个消费方；行为由 `GlobalInteractionOverlay.test.tsx` 从组件外部
- * 断言（真的渲染 → 收起 → 点「跳转」→ 看跳到哪条会话）。
- */
-function interactionJumpSessionId(
-  sessionId: string,
-  taskId: string,
-  tasks: Record<string, Pick<AgentTask, 'sessionId' | 'parentTaskId'>>,
-): string | null {
-  if (!isLocalSessionId(sessionId)) return sessionId || null;
-  const own = tasks[taskId];
-  const parent = own?.parentTaskId ? tasks[own.parentTaskId] : undefined;
-  const parentSessionId = parent?.sessionId;
-  if (!parentSessionId || isLocalSessionId(parentSessionId)) return null;
-  return parentSessionId;
-}
 
 export default function GlobalInteractionOverlay() {
   const current = useInteractionStore((s) => s.currentInteraction);
@@ -78,7 +46,7 @@ export default function GlobalInteractionOverlay() {
 
   const handleNavigate = useCallback((e?: React.MouseEvent) => {
     if (!current) return;
-    const jumpSessionId = interactionJumpSessionId(
+    const jumpSessionId = taskOriginSessionId(
       current.sessionId,
       current.taskId,
       useTaskStore.getState().tasks,

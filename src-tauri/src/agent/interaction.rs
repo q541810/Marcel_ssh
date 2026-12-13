@@ -80,6 +80,13 @@ impl SessionTarget {
     /// 脱敏口径与前端 `lib/privacy.ts` 的 `formatConnLabel` 一致：用户名保留，
     /// 主机 `***`、端口 `****`。
     fn label(&self, privacy_mode: bool) -> String {
+        if self.port == 0 {
+            return if privacy_mode {
+                "本机 Linux".into()
+            } else {
+                format!("本机 · {}", self.host)
+            };
+        }
         if privacy_mode {
             format!("{}@***:****", self.username)
         } else {
@@ -276,6 +283,21 @@ impl AgentInteractionManager {
         rule_ids: Vec<String>,
     ) -> ApprovalAnswer {
         let interaction_id = format!("approval:{}:{}", task_id, tool_call_id);
+        // 本机子任务的来源仍是派发它的标签。执行目标由 approval.metadata 单独声明。
+        #[cfg(target_os = "android")]
+        let source_id = if session_id.starts_with("device:linux:") {
+            let state = app.state::<crate::AppState>();
+            let tasks = state.agent_tasks.read();
+            tasks
+                .get(&task_id)
+                .and_then(|t| t.parent_task_id.as_ref())
+                .and_then(|parent| tasks.get(parent))
+                .map(|t| t.session_id.clone())
+        } else {
+            None
+        };
+        #[cfg(target_os = "android")]
+        let session_id = source_id.unwrap_or(session_id);
         let (session_target, conversation_title) =
             Self::resolve_context_names(app, &session_id, &conversation_id).await;
 

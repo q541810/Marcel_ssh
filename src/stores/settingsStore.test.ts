@@ -29,6 +29,7 @@ describe('settingsStore', () => {
     const s = useSettingsStore.getState().settings;
     expect(s.fontSize).toBe(14);
     expect(s.defaultAgentMode).toBe('agent');
+    expect(s.mobileTabAfterConnect).toBe('terminal');
     expect(s.panelHeight).toBe(256);
     expect(s.fileManagerShowHidden).toBe(false);
     expect(s.fileManagerPath).toBe('/');

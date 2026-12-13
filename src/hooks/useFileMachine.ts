@@ -1,3 +1,4 @@
+import { useLinuxStore, availableLinux } from '@/stores/linuxStore';
 import { useEffect, useMemo, useState } from 'react';
 import {
   fileParentDir,
@@ -19,9 +20,10 @@ import { useSessionStore } from '@/stores/sessionStore';
  * 链接据此启用或禁用。点击时 `fileNav` 会再解析一次，这里只负责「现在能不能点」和 tooltip 文案。
  */
 export function useFileMachine(
-  ref: Pick<FileRef, 'side' | 'host'>,
+  ref: Pick<FileRef, 'side' | 'host' | 'linuxId'>,
   conversationId: string | null | undefined,
 ): MachineResolution {
+  const runtime = useLinuxStore((s) => s.runtime);
   const sessions = useSessionStore((s) => s.sessions);
   const connections = useConnectionStore((s) => s.connections);
   // 订阅「谁占着哪条对话」：绑定变化要重算；占用关系本身由 manager 读 store 现算
@@ -33,9 +35,10 @@ export function useFileMachine(
         sessions,
         connections,
         mobile: isMobileShell(),
+        linux: availableLinux(runtime),
       }),
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [ref.side, ref.host, conversationId, sessions, connections, bindings],
+    [ref.side, ref.host, ref.linuxId, conversationId, sessions, connections, bindings, runtime],
   );
 }
 
@@ -52,7 +55,7 @@ export function useRelativeCandidates(
   const [loaded, setLoaded] = useState<{ key: string; home: string | null; project: string | null } | null>(null);
   const key = `${file.side}:${sessionId ?? ''}:${file.path}`;
   useEffect(() => {
-    if (!enabled) return;
+    if (!enabled || (file.side === 'local' && isMobileShell())) return;
     let cancelled = false;
     const startDir = file.isDir ? file.path : fileParentDir(file.path);
     const sid = file.side === 'remote' ? sessionId : null;

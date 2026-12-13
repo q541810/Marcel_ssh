@@ -165,6 +165,38 @@ describe('resolveFileMachine', () => {
   ];
   const ctx = (bound: string | null): MachineContext => ({ boundSessionId: bound, sessions, connections });
 
+  it('本机文件链接按环境 id 打开，缺少原环境时不落到默认环境', () => {
+    const phone = {
+      ...ctx('s1'),
+      mobile: true,
+      linux: [
+        { id: 'a', name: '默认' },
+        { id: 'b', name: '工作环境' },
+      ],
+      sessions: {
+        ...sessions,
+        guest: { id: 'guest', status: 'connected' as const, configId: 'linux:b', createdAt: '' },
+      },
+    };
+    const file = { side: 'local' as const, host: null, linuxId: 'b' };
+    expect(resolveFileMachine(file, phone)).toEqual({
+      ok: true,
+      sessionId: 'guest',
+      label: '工作环境',
+      linuxId: 'b',
+    });
+    expect(resolveFileMachine({ ...file, linuxId: 'lost' }, phone)).toMatchObject({ ok: false });
+    expect(resolveFileMachine({ ...file, linuxId: undefined }, phone)).toEqual({
+      ok: true,
+      sessionId: null,
+      label: '选择本机 Linux',
+    });
+    expect(
+      resolveFileMachine({ ...file, linuxId: undefined }, { ...phone, boundSessionId: 'guest' }),
+    ).toMatchObject({ sessionId: 'guest', linuxId: 'b' });
+    expect(resolveFileMachine(file, ctx(null))).toMatchObject({ ok: false });
+  });
+
   it('uses the bound session when no host is given', () => {
     expect(resolveFileMachine({ side: 'remote', host: null }, ctx('s1'))).toMatchObject({ ok: true, sessionId: 's1' });
     expect(resolveFileMachine({ side: 'remote', host: null }, ctx(null))).toMatchObject({ ok: false });

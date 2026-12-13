@@ -1,3 +1,4 @@
+import { useLinuxStore, availableLinux } from '@/stores/linuxStore';
 /**
  * fileNav — 「带用户去 / 打开某个文件」的统一入口（manager，桌面 / 移动共用）。
  *
@@ -57,11 +58,12 @@ export function machineContextNow(conversationId: string | null | undefined): Ma
     sessions: useSessionStore.getState().sessions,
     connections: useConnectionStore.getState().connections,
     mobile: isMobileShell(),
+    linux: availableLinux(useLinuxStore.getState().runtime),
   };
 }
 
 export function resolveMachineNow(
-  ref: Pick<FileRef, 'side' | 'host'>,
+  ref: Pick<FileRef, 'side' | 'host' | 'linuxId'>,
   conversationId: string | null | undefined,
 ): MachineResolution {
   return resolveFileMachine(ref, machineContextNow(conversationId));
@@ -211,7 +213,7 @@ function deliverToFileManager(
   sessionId: string,
   info: { path: string; isDir: boolean; size: number },
   intent: FileNavIntent,
-  opts: { followUp?: boolean; returnTo?: MobileTabId | null } = {},
+  opts: { followUp?: boolean; returnTo?: MobileTabId | null; returnSessionId?: string } = {},
 ): void {
   const mobile = isMobileShell();
   // 手机：记下用户从哪一页来，文件页据此提供「返回」（桌面对话就在旁边，不需要）
@@ -219,6 +221,7 @@ function deliverToFileManager(
   useFileNavStore.getState().push({
     sessionId,
     ...info,
+    ...(opts.returnSessionId && { returnSessionId: opts.returnSessionId }),
     intent,
     returnTo: opts.returnTo !== undefined ? opts.returnTo : origin && origin !== 'files' ? origin : null,
   });
@@ -262,13 +265,15 @@ async function runLocal(action: FileActionId, ref: FileRef): Promise<void> {
 export async function runFileAction(
   action: FileActionId,
   ref: FileRef,
-  scope: { conversationId?: string | null } = {},
+  scope: { conversationId?: string | null; sessionId?: string } = {},
 ): Promise<void> {
   if (action === 'copyPath') {
     await copyWithNotice(ref.path);
     return;
   }
-  const machine = resolveMachineNow(ref, scope.conversationId);
+  const ctx = machineContextNow(scope.conversationId);
+  if (scope.sessionId) ctx.boundSessionId = scope.sessionId;
+  const machine = resolveFileMachine(ref, ctx);
   if (!machine.ok) {
     notify(machine.reason);
     return;
@@ -278,12 +283,35 @@ export async function runFileAction(
     notify('现在没有可用的文件管理，先回到终端视图再试');
     return;
   }
-  if (ref.side === 'local') {
+  if (ref.side === 'local' && !ctx.mobile) {
     await runLocal(action, ref);
     return;
   }
-
-  const sessionId = machine.sessionId as string;
+  const original = ctx.mobile ? useSessionStore.getState().activeSessionId : null;
+  let sessionId = machine.sessionId;
+  if (ref.side === 'local' && !sessionId && ctx.mobile) {
+    if (!machine.linuxId) {
+      useFileNavStore.setState({ chooseLinux: { ref, action, conversationId: scope.conversationId } });
+      return;
+    }
+    const env = availableLinux(useLinuxStore.getState().runtime).find((e) => e.id === machine.linuxId);
+    if (!env) {
+      notify('原来的本机 Linux 环境暂不可用');
+      return;
+    }
+    try {
+      sessionId = await useSessionStore.getState().connectLinux(env);
+      void sessionConversationBindingManager
+        .onSessionConnected(`linux:${env.id}`, sessionId)
+        .catch(() => {});
+      if (useSessionStore.getState().activeSessionId !== sessionId) return;
+    } catch (e) {
+      notify(getErrorMessage(e));
+      return;
+    }
+  }
+  if (!sessionId) return;
+  const returnSessionId = original && original !== sessionId ? original : undefined;
 
   // 进终端目录：要先知道它是不是目录（文件就进它的父目录），没有界面可先跳，仍先确认。
   if (action === 'cd') {
@@ -306,8 +334,11 @@ export async function runFileAction(
   const token = ++navToken;
   const mobile = isMobileShell();
   const origin = mobile ? currentMobileTab() : null;
-  const returnTo = origin && origin !== 'files' ? origin : null;
-  deliverToFileManager(sessionId, { path: ref.path, isDir: ref.isDir ?? false, size: 0 }, 'reveal');
+  const returnTo = origin && (origin !== 'files' || returnSessionId) ? origin : null;
+  deliverToFileManager(sessionId, { path: ref.path, isDir: ref.isDir ?? false, size: 0 }, 'reveal', {
+    returnTo,
+    returnSessionId,
+  });
 
   const info = await statRemotePath(sessionId, ref.path, ref.isDir);
   if (info.exists === false) {
@@ -331,6 +362,7 @@ export async function runFileAction(
   deliverToFileManager(sessionId, { path: ref.path, isDir: false, size: info.size }, intent, {
     followUp: true,
     returnTo,
+    returnSessionId,
   });
 }
 
@@ -340,6 +372,9 @@ export function runDefaultFileAction(
   scope: { conversationId?: string | null } = {},
 ): Promise<void> {
   const kind = fileLinkKind(ref);
-  const action: FileActionId = kind === 'dir' ? 'reveal' : defaultFileAction(ref);
+  const action: FileActionId =
+    kind === 'dir'
+      ? 'reveal'
+      : defaultFileAction(ref.side === 'local' && isMobileShell() ? { ...ref, side: 'remote' } : ref);
   return runFileAction(action, ref, scope);
 }

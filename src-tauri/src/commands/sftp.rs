@@ -14,7 +14,7 @@ use crate::ssh::sftp_atomic::{
     commit_remote_temp_file, has_utf8_bom, remote_sidecar_path,
 };
 use crate::ssh::sftp_transfer::{
-    check_cancelled, stream_download_single_file, stream_remote_to_local_file,
+    stream_download_single_file, stream_to_document,
     stream_upload_single_file,
 };
 use crate::util::{is_content_uri, shell_escape, validate_local_path, validate_sftp_remote_path};
@@ -63,13 +63,42 @@ pub struct FileEntry {
 // SFTP 会话（`SshManager::with_shared_sftp`），省掉每次现开通道的三个往返；传输与
 // 文件正文读写仍各自独占通道（`open_sftp`），互不挤占。
 
+/// A user retry of an Agent transfer keeps the original file access policy.
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+pub struct LinuxTransferEndpoint {
+    linux_id: String,
+    #[serde(default)]
+    from_agent: bool,
+}
+
+#[cfg(not(target_os = "android"))]
+fn reject_unsupported_linux<T>(id: Option<T>) -> Result<(), AppError> {
+    if id.is_some() {
+        Err(AppError::Ssh("此设备不支持本机 Linux 运行组件".into()))
+    } else {
+        Ok(())
+    }
+}
+
 #[tauri::command]
 pub async fn sftp_list_dir(
+    linux_id: Option<String>,
     state: State<'_, AppState>,
     session_id: String,
     path: String,
 ) -> Result<Vec<FileEntry>, AppError> {
     let path = validate_sftp_remote_path(&path)?;
+    #[cfg(target_os = "android")]
+    let session_id = if let Some(id) = linux_id {
+        let guest = crate::linux_runtime::environment(Some(&id)).await?;
+        state.ssh_manager.open_linux(&guest, None, None).await?
+    } else {
+        session_id
+    };
+    #[cfg(not(target_os = "android"))]
+    reject_unsupported_linux(linux_id)?;
     state
         .ssh_manager
         .with_shared_sftp(&session_id, |sftp| {
@@ -705,18 +734,9 @@ pub async fn sftp_write_file(
     Ok(())
 }
 
-/// content:// 目标的失败清理：SAF 文档无法从应用侧删除，退化为截断到 0，
-/// 避免留下半截内容被误当作完整文件。
-async fn truncate_content_target(app: &AppHandle, uri: &str) {
-    if let Ok(file) =
-        open_content_uri_file(app, uri.to_string(), ContentOpenMode::WriteTruncate).await
-    {
-        let _ = file.sync_all().await;
-    }
-}
-
 #[tauri::command]
 pub async fn sftp_download_stream(
+    linux: Option<LinuxTransferEndpoint>,
     app: AppHandle,
     state: State<'_, AppState>,
     session_id: String,
@@ -745,6 +765,27 @@ pub async fn sftp_download_stream(
 
     let total = metadata.len();
 
+    #[cfg(target_os = "android")]
+    if let Some(endpoint) = linux {
+        let guest = crate::linux_runtime::environment(Some(&endpoint.linux_id)).await?;
+        let target =
+            crate::ssh::sftp_device::DeviceFile::linux(guest, &local_path, endpoint.from_agent)?;
+        return target
+            .download(
+                &state.ssh_manager,
+                &app,
+                &session_id,
+                &remote_path,
+                &download_id,
+                total,
+                false,
+                &mut cancel_rx,
+            )
+            .await;
+    }
+    #[cfg(not(target_os = "android"))]
+    reject_unsupported_linux(linux)?;
+
     // 数据面走独占的裸会话（并发预取 READ）；上面那条高层会话只干了 stat。
     let (raw, read_chunk) = state.ssh_manager.open_sftp_raw(&session_id).await?;
     let raw = std::sync::Arc::new(raw);
@@ -758,60 +799,18 @@ pub async fn sftp_download_stream(
         .map_err(|e| AppError::Ssh(format!("打开远程文件失败: {}", e)))?
         .handle;
 
-    // Android SAF content:// 目标：由 ACTION_CREATE_DOCUMENT 刚创建的文档本身就是
-    // 新文件，且 content URI 无法拼 .part 兄弟路径，直接写入目标；
-    // 失败时截断为 0 作为降级（SAF 不允许应用删除该文档）。
     if is_content_uri(&local_path) {
-        let mut local =
-            open_content_uri_file(&app, local_path.clone(), ContentOpenMode::WriteTruncate)
-                .await
-                .map_err(|e| AppError::Ssh(format!("创建本地文件失败: {}", e)))?;
-
-        let written = match stream_remote_to_local_file(
-            Some(&app),
+        return stream_to_document(
+            &app,
+            &local_path,
             raw,
             &remote_handle,
             read_chunk,
-            &mut local,
             &mut cancel_rx,
             &download_id,
             total,
-            None,
         )
-        .await
-        {
-            Ok(written) => written,
-            Err(e) => {
-                drop(local);
-                truncate_content_target(&app, &local_path).await;
-                return Err(e);
-            }
-        };
-
-        // 下载完整性收尾校验：写入少于下载开始时的大小才是中途真的断了
-        // （增长场景已在循环内拦截并报错，不会走到这里）。
-        if written < total {
-            drop(local);
-            truncate_content_target(&app, &local_path).await;
-            return Err(AppError::Ssh(format!(
-                "下载不完整：预期 {} 字节，实际写入 {} 字节",
-                total, written
-            )));
-        }
-
-        if let Err(e) = check_cancelled(&cancel_rx, "下载已取消") {
-            drop(local);
-            truncate_content_target(&app, &local_path).await;
-            return Err(e);
-        }
-
-        let _ = local.sync_all().await;
-        emit_event(
-            &app,
-            "sftp-download-done",
-            json!({ "downloadId": &download_id }),
-        );
-        return Ok(());
+        .await;
     }
 
     // 普通路径：流式下载逻辑与 Agent 传输工具共用同一实现
@@ -849,79 +848,19 @@ pub async fn sftp_cancel_download(
     Ok(())
 }
 
-/// content:// URI 的打开模式（Android SAF）。
-#[derive(Clone, Copy)]
-pub(crate) enum ContentOpenMode {
-    /// 只读（上传源）。
-    Read,
-    /// 写入并截断（下载目标；SAF ACTION_CREATE_DOCUMENT 创建的文档直接覆写）。
-    WriteTruncate,
-}
-
-/// 通过 tauri-plugin-fs 的 `FsExt::fs().open()` 打开 content:// URI。
-/// Android 上底层走 ContentResolver.openAssetFileDescriptor 拿真实 fd，
-/// 返回 std::fs::File；这里用 spawn_blocking 包 JNI 往返，再转 tokio File。
-pub(crate) async fn open_content_uri_file(
-    app: &AppHandle,
-    uri: String,
-    mode: ContentOpenMode,
-) -> Result<tokio::fs::File, AppError> {
-    use std::str::FromStr;
-    use tauri_plugin_fs::{FilePath, FsExt, OpenOptions};
-
-    let app = app.clone();
-    let std_file = tokio::task::spawn_blocking(move || {
-        // FromStr 是 Infallible；content:// 一定解析为 FilePath::Url
-        let path = FilePath::from_str(&uri).expect("FilePath::from_str is infallible");
-        let mut opts = OpenOptions::new();
-        match mode {
-            ContentOpenMode::Read => {
-                opts.read(true);
-            }
-            ContentOpenMode::WriteTruncate => {
-                opts.write(true).truncate(true);
-            }
-        }
-        app.fs().open(path, opts)
-    })
-    .await
-    .map_err(|e| AppError::Ssh(format!("打开文件任务失败: {}", e)))?
-    .map_err(|e| AppError::Ssh(format!("打开文件失败: {}", e)))?;
-
-    Ok(tokio::fs::File::from_std(std_file))
-}
+pub(crate) use crate::util::{open_content_uri_file, ContentOpenMode};
 
 /// 解析本地文件的展示名：content:// URI 查 ContentResolver DISPLAY_NAME
 /// （失败退化为 URI 最后一段解码），普通路径取 basename。
 /// 供移动端上传前确定远端文件名。
 #[tauri::command]
 pub async fn sftp_local_file_name(path: String) -> Result<String, AppError> {
-    let path = validate_local_path(&path)?;
-
-    if is_content_uri(&path) {
-        #[cfg(target_os = "android")]
-        {
-            let uri = path.clone();
-            let queried =
-                tokio::task::spawn_blocking(move || crate::util::query_content_display_name(&uri))
-                    .await
-                    .map_err(|e| AppError::Ssh(format!("查询文件名任务失败: {}", e)))?;
-            if let Some(name) = queried {
-                return Ok(name);
-            }
-        }
-        return crate::util::content_uri_fallback_name(&path)
-            .ok_or_else(|| AppError::Ssh("无法从所选文件解析文件名".into()));
-    }
-
-    Path::new(&path)
-        .file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .ok_or_else(|| AppError::Ssh("无法从路径解析文件名".into()))
+    crate::util::local_file_name(path).await
 }
 
 #[tauri::command]
 pub async fn sftp_upload_stream(
+    linux: Option<LinuxTransferEndpoint>,
     app: AppHandle,
     state: State<'_, AppState>,
     session_id: String,
@@ -941,6 +880,28 @@ pub async fn sftp_upload_stream(
     // （ContentResolver 通常返回真实文件 fd，fstat 可得 size；个别 provider 返回
     // pipe，size 恒为 0，此时视为总量未知，跳过完整性校验，前端进度条降级隐藏）。
     // 普通路径保持原逻辑。
+    #[cfg(target_os = "android")]
+    if let Some(endpoint) = linux {
+        let guest = crate::linux_runtime::environment(Some(&endpoint.linux_id)).await?;
+        let mut src =
+            crate::ssh::sftp_device::DeviceFile::linux(guest, &local_path, endpoint.from_agent)?
+                .source(&state.ssh_manager, &app)
+                .await?;
+        return stream_upload_single_file(
+            Some(&app),
+            &sftp,
+            &mut src.reader,
+            src.size,
+            src.known,
+            &remote_path,
+            &upload_id,
+            &mut cancel_rx,
+            None,
+        )
+        .await;
+    }
+    #[cfg(not(target_os = "android"))]
+    reject_unsupported_linux(linux)?;
     let (mut local_file, total, size_known) = if is_content_uri(&local_path) {
         let file = open_content_uri_file(&app, local_path.clone(), ContentOpenMode::Read)
             .await

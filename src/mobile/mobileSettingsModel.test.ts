@@ -24,6 +24,8 @@ describe('MOBILE_SETTINGS_CATEGORIES', () => {
       'appearance',
       'notification',
       'sync',
+      'storage',
+      'linux',
       'about',
     ]);
   });

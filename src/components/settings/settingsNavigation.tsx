@@ -1,5 +1,5 @@
 import type React from 'react';
-import { Bell, Bookmark, Bot, Cloud, Cpu, Info, Monitor, Wrench } from 'lucide-react';
+import { Bell, Bookmark, Bot, Cloud, Cpu, HardDrive, Info, Monitor, Wrench } from 'lucide-react';
 import {
   SETTINGS_PAGES,
   type SettingsGroupId,
@@ -36,6 +36,7 @@ export const SETTINGS_SECTION_SPAN: Record<string, SettingsSectionSpan> = {
   'settings-transfer': 'half',
   // 状态 / 设备列表 / 同步记录都是整行内容，半宽会把记录挤成一条缝
   'settings-sync': 'full',
+  'settings-storage': 'full',
   'settings-about': 'half',
   'settings-plugins': 'full',
 };
@@ -70,6 +71,10 @@ const DESKTOP_PAGE_LAYOUT: Record<SettingsPageId, { icon: React.ReactNode; secti
   sync: {
     icon: <Cloud className="w-4 h-4" />,
     sections: ['settings-sync', 'settings-conversations'],
+  },
+  storage: {
+    icon: <HardDrive className="w-4 h-4" />,
+    sections: ['settings-storage'],
   },
   about: {
     icon: <Info className="w-4 h-4" />,

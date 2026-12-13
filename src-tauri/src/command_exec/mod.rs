@@ -41,6 +41,8 @@ mod sudo_script;
 mod ticket;
 
 pub use executor::ExecExit;
+#[cfg(target_os = "android")]
+pub(crate) use executor::SshExecTransport;
 pub use job::{JobInfo, JobOutputResult, JobStatus};
 pub use ledger::LEDGER_FILE_NAME;
 pub use local_transport::LocalExecTransport;

@@ -1169,6 +1169,8 @@ impl ToolDispatcher {
             if protected_level.is_some() && !rule_ids.iter().any(|id| id == "protected_paths") {
                 rule_ids.push("protected_paths".to_string());
             }
+            #[cfg(target_os = "android")]
+            let approval_metadata = ctx.approval_endpoint(&tc.name, approval_metadata);
             let answer = self
                 .approval
                 .request_approval(

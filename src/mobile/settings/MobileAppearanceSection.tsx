@@ -1,10 +1,12 @@
 import { useState } from "react";
+import { MOBILE_TABS } from "@/lib/mobileTabs";
 import {
   TERMINAL_FONT_SIZE_MAX,
   TERMINAL_FONT_SIZE_MIN,
 } from "@/lib/terminalFont";
 import { useSettingsActions } from "@/hooks/SettingsActionsContext";
 import { useLiveSettingsPatch } from "@/components/settings/useLiveSettingsPatch";
+import SegmentedControl from "@/components/ui/SegmentedControl";
 import Toggle from "@/components/ui/Toggle";
 import { MobileSettingRow } from "./MobileSettingRow";
 import { UiThemeEditor } from "@/components/settings/UiThemeEditor";
@@ -14,6 +16,10 @@ import {
   FontTargetSwitch,
   type FontTarget,
 } from "@/components/settings/FontTargetSwitch";
+
+const AFTER_CONNECT_OPTIONS = MOBILE_TABS.flatMap(({ id, label }) =>
+  id === "terminal" || id === "agent" ? [{ value: id, label }] : [],
+);
 
 /** Touch-first terminal appearance settings for the mobile shell. */
 export function MobileAppearanceSection() {
@@ -34,6 +40,21 @@ export function MobileAppearanceSection() {
 
   return (
     <div className="flex flex-col gap-2">
+      <MobileSettingRow
+        label="SSH 连接后打开"
+        description="重连时不切换页面"
+        trailing={
+          <div className="flex [&_button]:hit-area">
+            <SegmentedControl
+              ariaLabel="SSH 连接后打开"
+              options={AFTER_CONNECT_OPTIONS}
+              value={settings.mobileTabAfterConnect}
+              onChange={(tab) => update({ mobileTabAfterConnect: tab })}
+            />
+          </div>
+        }
+      />
+
       {/* 应用主题（与桌面共用编辑器与分区模型，lib/uiTheme.ts） */}
       <MobileSettingRow
         label="应用主题"

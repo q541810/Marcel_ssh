@@ -106,6 +106,9 @@ export interface ToolPresentation {
    * 呈现会把这唯一的检查点抹掉，所以这里是长文本块 + 可滚动，不做任何截断。
    */
   readonly approvalView?: 'diff' | 'prompt';
+
+  /** 文件传输的方向，用于审批时展示两端和完成后定位文件。 */
+  readonly transfer?: 'upload' | 'download';
   /**
    * 该工具在**运行 Marcel SSH 的这台电脑**上干活（本机工具族 `local_*`）。
    *
@@ -259,7 +262,7 @@ const pathPreview = (args: Record<string, unknown>): string => asArgString(args.
  * 前端工具呈现规格表：一个工具一行。
  *
  * **没登记的工具是合法状态，不是错误**：插件工具、MCP 工具，以及还没配图标的
- * 内置工具（`upload_file` / `download_file` / job_* 等）都落到中性默认 —— 齿轮
+ * 内置工具（job_* 等）都落到中性默认 —— 齿轮
  * 图标 + 显示原始名 + 无标题行预览。既然每个字段都是可选的，行只声明这个工具
  * **真正与众不同**的地方（`render_html` 就只有一条流式预览声明），不必为了
  * "填满"而补行。
@@ -283,6 +286,20 @@ export const TOOL_CATALOG: readonly ToolPresentation[] = [
       const cmd = asArgString(args.command);
       return cmd ? `$ ${clip(cmd)}` : '';
     },
+  },
+  {
+    name: 'upload_file',
+    label: '上传文件',
+    transfer: 'upload',
+    iconPaths: ['M12 16V3m-5 5 5-5 5 5M4 14v5a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-5'],
+    preview: (args) => asArgString(args.remote_path) ?? '',
+  },
+  {
+    name: 'download_file',
+    label: '下载文件',
+    transfer: 'download',
+    iconPaths: ['M12 3v13m-5-5 5 5 5-5M4 14v5a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-5'],
+    preview: (args) => asArgString(args.remote_path) ?? '',
   },
   {
     name: 'read_file',
@@ -650,7 +667,7 @@ export const LOCAL_SESSION_SENTINEL = 'local';
 
 /** `sessionId` 是不是本机子任务的哨兵值（即「没有 SSH 会话」）。 */
 export function isLocalSessionId(sessionId: string | null | undefined): boolean {
-  return sessionId === LOCAL_SESSION_SENTINEL;
+  return sessionId === LOCAL_SESSION_SENTINEL || !!sessionId?.startsWith('device:linux:');
 }
 
 /**

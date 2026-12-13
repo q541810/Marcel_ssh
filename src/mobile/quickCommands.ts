@@ -11,18 +11,29 @@ export interface MobileQuickCommand {
 }
 
 /** Fallback when store empty / load failed — still usable offline. */
+function shortcut(id: string, command: string, label = command): MobileQuickCommand {
+  return { id, label, lines: [command], intervalMs: 0, insertOnly: false };
+}
+
+const list = shortcut('ls', 'ls -la');
+const up = shortcut('cd-up', 'cd ..');
+const pwd = shortcut('pwd', 'pwd');
+
 export const MOBILE_DEFAULT_QUICK_COMMANDS: readonly MobileQuickCommand[] = [
-  { id: 'ls', label: 'ls -la', lines: ['ls -la'], intervalMs: 0, insertOnly: false },
-  { id: 'cd-up', label: 'cd ..', lines: ['cd ..'], intervalMs: 0, insertOnly: false },
-  {
-    id: 'git-status',
-    label: 'git status',
-    lines: ['git status'],
-    intervalMs: 0,
-    insertOnly: false,
-  },
-  { id: 'pwd', label: 'pwd', lines: ['pwd'], intervalMs: 0, insertOnly: false },
-  { id: 'htop', label: 'htop', lines: ['htop'], intervalMs: 0, insertOnly: false },
+  list,
+  up,
+  shortcut('git-status', 'git status'),
+  pwd,
+  shortcut('htop', 'htop'),
+];
+
+// Debian 最小镜像没有预装 git 或 htop。自定义命令始终优先。
+const LINUX_QUICK_COMMANDS: readonly MobileQuickCommand[] = [
+  list,
+  up,
+  shortcut('downloads', 'cd ~/Downloads', '下载目录'),
+  pwd,
+  shortcut('disk', 'df -h .', '剩余空间'),
 ];
 
 /** Map desktop QuickCommand store items to mobile chips, keeping every line. */
@@ -58,9 +69,11 @@ export function resolveMobileQuickCommands(
     intervalMs: number;
     insertOnly?: boolean;
   }>,
+  linux = false,
 ): readonly MobileQuickCommand[] {
   const mapped = mapStoreQuickCommands(storeCommands);
-  return mapped.length > 0 ? mapped : MOBILE_DEFAULT_QUICK_COMMANDS;
+  if (mapped.length) return mapped;
+  return linux ? LINUX_QUICK_COMMANDS : MOBILE_DEFAULT_QUICK_COMMANDS;
 }
 
 /** Adapt a chip back to the QuickCommand shape `quickCommandStore.execute` expects. */

@@ -1,10 +1,10 @@
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
 
-use crate::data::JsonPersistable;
 use crate::agent::risk::{
     default_custom_risk_rules, CustomRiskRule, Disposition, RiskRuleOverride,
 };
+use crate::data::JsonPersistable;
 use crate::llm::provider::LlmConfig;
 use crate::llm::registry::LlmRegistry;
 
@@ -491,7 +491,7 @@ pub struct ExperimentalSettings {
     /// upload_file / download_file / subagent）可携带 `host` 参数；目标机器
     /// 必须在此集合内（或为当前会话所在机器），否则拒绝。由用户在 Agent
     /// 面板（桌面顶栏 / 移动 Sheet）勾选维护；后端任务/工具解析时读取同一
-    /// 份做白名单。upload/download 仍为桌面专属工具（本机文件系统语义）。
+    /// 份做白名单。Android 的上传和下载工具仅在任务绑定本机 Linux 后启用。
     #[serde(default)]
     pub multi_host_connection_ids: Vec<String>,
 }
@@ -889,6 +889,26 @@ pub enum ConversationImagesMode {
     PrefetchAll,
 }
 
+/// 手机端新建 SSH 连接成功后打开的页签。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum MobileTabAfterConnect {
+    #[default]
+    Terminal,
+    Agent,
+}
+
+impl<'de> Deserialize<'de> for MobileTabAfterConnect {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        // 回退版本时遇到不认识的页签仍打开终端，不能导致整份设置加载失败。
+        let value = serde_json::Value::deserialize(deserializer)?;
+        Ok(match value.as_str() {
+            Some("agent") => Self::Agent,
+            _ => Self::Terminal,
+        })
+    }
+}
+
 /// Application-wide settings.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase", default)]
@@ -972,6 +992,9 @@ pub struct AppSettings {
     /// 移动端后台保活设置（不参与云端同步）。
     #[serde(default)]
     pub mobile_background_settings: MobileBackgroundSettings,
+    /// 仅本机生效，不改变桌面端布局或其他手机的选择。
+    #[serde(default)]
+    pub mobile_tab_after_connect: MobileTabAfterConnect,
     /// Workspace layout intent for left/main/right columns.
     #[serde(default)]
     pub workspace_layout: WorkspaceLayoutSettings,
@@ -1102,6 +1125,7 @@ impl Default for AppSettings {
             notification_settings: NotificationSettings::default(),
             mobile_notification_settings: MobileNotificationSettings::default(),
             mobile_background_settings: MobileBackgroundSettings::default(),
+            mobile_tab_after_connect: MobileTabAfterConnect::default(),
             workspace_layout: WorkspaceLayoutSettings::default(),
             ui_theme: UiThemeSettings::default(),
             custom_protected_paths: vec![],
@@ -2053,6 +2077,20 @@ mod tests {
             !saved.memory_settings.enabled,
             "用户关掉过的不能被新默认改回开"
         );
+    }
+
+    #[test]
+    fn mobile_tab_after_connect_preserves_agent_and_defaults_to_terminal() {
+        for (raw, expected) in [
+            (r#"{}"#, "terminal"),
+            (r#"{"mobileTabAfterConnect":"agent"}"#, "agent"),
+            (r#"{"mobileTabAfterConnect":"future"}"#, "terminal"),
+            (r#"{"mobileTabAfterConnect":1}"#, "terminal"),
+        ] {
+            let parsed: AppSettings = serde_json::from_str(raw).unwrap();
+            let saved = serde_json::to_value(parsed).unwrap();
+            assert_eq!(saved["mobileTabAfterConnect"], expected);
+        }
     }
 
     /// autoUpdate 旧配置缺失 → 默认开启（serde default），不改动用户现状。

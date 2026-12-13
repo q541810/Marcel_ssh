@@ -6,7 +6,8 @@ import {
   panelVisibilityClass,
   canReconnectSession,
   sessionStatusLabel,
-  listSessionsToDisconnectBeforeNewConnect,
+  reconcileTabs,
+  sessionTitle,
 } from './sessionUi';
 
 function session(
@@ -120,33 +121,22 @@ describe('sessionStatusLabel', () => {
   });
 });
 
-describe('listSessionsToDisconnectBeforeNewConnect', () => {
-  it('returns empty when no sessions', () => {
-    expect(listSessionsToDisconnectBeforeNewConnect({})).toEqual([]);
-  });
-
-  it('returns every existing session id so mobile stays single-session', () => {
-    const sessions = {
-      a: session({ id: 'a', status: 'connected' }),
-      b: session({ id: 'b', status: 'disconnected' }),
-      c: session({ id: 'c', status: 'connecting' }),
-      d: session({ id: 'd', status: 'error' }),
-    };
-    expect(listSessionsToDisconnectBeforeNewConnect(sessions).sort()).toEqual([
-      'a',
-      'b',
-      'c',
-      'd',
-    ]);
-  });
-
-  it('skips excludeId when reconnecting the same session shell', () => {
-    const sessions = {
-      keep: session({ id: 'keep', status: 'connected' }),
-      drop: session({ id: 'drop', status: 'disconnected' }),
-    };
-    expect(listSessionsToDisconnectBeforeNewConnect(sessions, 'keep')).toEqual([
-      'drop',
-    ]);
+describe('同机多标签', () => {
+  it('标签序号独立于拖动顺序，重连与关闭相邻标签不重置现场', () => {
+    const a = session({ id: 'a', configId: 'web', status: 'connected' });
+    const b = { ...a, id: 'b' };
+    const c = { ...a, id: 'c', configId: 'db' };
+    const deck = reconcileTabs({ order: [], tabs: {} }, { a, b, c });
+    const hosts = [{ id: 'web', name: 'Web' }];
+    expect(sessionTitle(b, hosts, deck.tabs.b)).toBe('Web · 2');
+    expect(deck.tabs.c.ordinal).toBe(1);
+    deck.tabs.b.page = 'files';
+    deck.order = ['c', 'b', 'a'];
+    const next = reconcileTabs(deck, { b: { ...b, status: 'disconnected' }, c });
+    expect(next.order).toEqual(['c', 'b']);
+    expect(next.tabs.b).toEqual({ ordinal: 2, page: 'files' });
+    expect(next.tabs.a).toBeUndefined();
+    expect(reconcileTabs(next, { a, b, c }).tabs.a.ordinal).toBe(1);
+    expect(sessionTitle(b, hosts, { ...next.tabs.b, label: '看日志' })).toBe('看日志');
   });
 });

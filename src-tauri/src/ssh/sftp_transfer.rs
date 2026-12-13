@@ -11,6 +11,8 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use super::sftp_atomic::{commit_remote_temp_file, remote_parent_path, remote_sidecar_path};
 use crate::emit_event;
 use crate::error::AppError;
+#[cfg(not(target_os = "android"))]
+use crate::util::{open_content_uri_file, ContentOpenMode};
 
 /// 进度事件节流阈值：距上次推送至少 100ms、或新增至少 1MB 才再推一次。
 /// 一次 2GB 的传输按 128KB 一次会推 ~1.6 万次事件、每次都写前端 store；节流只影响
@@ -69,6 +71,131 @@ struct PrefetchedChunk {
     eof: bool,
 }
 
+/// content:// 目标的失败清理：SAF 文档无法从应用侧删除，退化为截断到 0，
+/// 避免留下半截内容被误当作完整文件。
+struct DocumentTarget {
+    file: tokio::fs::File,
+    #[cfg(target_os = "android")]
+    _owner: crate::android_native::DocumentClose,
+}
+
+async fn open_destination(_app: &AppHandle, uri: &str) -> Result<DocumentTarget, AppError> {
+    #[cfg(target_os = "android")]
+    {
+        let uri = uri.to_owned();
+        let (file, owner) =
+            tokio::task::spawn_blocking(move || crate::android_native::document_output(&uri))
+                .await
+                .ok()
+                .flatten()
+                .ok_or_else(|| AppError::Ssh("无法创建手机文档，请重新选择保存位置".into()))?;
+        Ok(DocumentTarget {
+            file: tokio::fs::File::from_std(file),
+            _owner: owner,
+        })
+    }
+    #[cfg(not(target_os = "android"))]
+    Ok(DocumentTarget {
+        file: open_content_uri_file(_app, uri.to_owned(), ContentOpenMode::WriteTruncate).await?,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn stream_to_document(
+    app: &AppHandle,
+    local_path: &str,
+    raw: std::sync::Arc<russh_sftp::client::RawSftpSession>,
+    remote_handle: &str,
+    read_chunk: u32,
+    cancel_rx: &mut tokio::sync::watch::Receiver<bool>,
+    download_id: &str,
+    total: u64,
+) -> Result<(), AppError> {
+    check_cancelled(cancel_rx, "下载已取消")?;
+    let mut target = open_destination(app, local_path).await?;
+    let result = async {
+        let written = stream_remote_to_writer(
+            Some(app),
+            raw,
+            remote_handle,
+            read_chunk,
+            &mut target.file,
+            cancel_rx,
+            download_id,
+            total,
+            None,
+        )
+        .await?;
+        if written != total {
+            return Err(AppError::Ssh(format!(
+                "下载不完整：预期 {} 字节，实际写入 {} 字节",
+                total, written
+            )));
+        }
+        // 云盘提供的写端可能是管道。普通文件在交还给 Android 前显式同步。
+        if target
+            .file
+            .metadata()
+            .await
+            .is_ok_and(|meta| meta.is_file())
+        {
+            target
+                .file
+                .sync_all()
+                .await
+                .map_err(|e| AppError::Ssh(format!("同步手机文件失败: {e}")))?;
+        }
+        check_cancelled(cancel_rx, "下载已取消")
+    }
+    .await;
+    drop(target);
+    if let Err(e) = result {
+        if let Ok(empty) = open_destination(app, local_path).await {
+            let _ = empty.file.sync_all().await;
+        }
+        return Err(e);
+    }
+    emit_event(
+        app,
+        "sftp-download-done",
+        json!({ "downloadId": download_id }),
+    );
+    Ok(())
+}
+
+pub(crate) async fn stream_remote_to_local_file(
+    app: Option<&AppHandle>,
+    raw: std::sync::Arc<russh_sftp::client::RawSftpSession>,
+    remote_handle: &str,
+    read_chunk: u32,
+    local: &mut tokio::fs::File,
+    cancel_rx: &mut tokio::sync::watch::Receiver<bool>,
+    download_id: &str,
+    total: u64,
+    on_progress: Option<&(dyn Fn(u64, u64) + Send + Sync)>,
+) -> Result<u64, AppError> {
+    let written = stream_remote_to_writer(
+        app,
+        raw,
+        remote_handle,
+        read_chunk,
+        local,
+        cancel_rx,
+        download_id,
+        total,
+        on_progress,
+    )
+    .await?;
+    tokio::select! {
+        result = local.sync_all() => {
+            result.map_err(|e| AppError::Ssh(format!("同步本地文件失败: {}", e)))?;
+        }
+        _ = cancel_rx.changed() => return Err(AppError::Cancelled("下载已取消".into())),
+    }
+
+    Ok(written)
+}
+
 /// 远程 → 本地文件的分块拷贝循环（含取消、进度事件、结尾 flush）。
 /// 返回实际写入字节数；上层负责对目标文件做失败清理。
 /// 普通文件下载与移动端内容 URI 下载复用同一流式实现。
@@ -81,12 +208,12 @@ struct PrefetchedChunk {
 /// （与串行版一致）。
 /// `app` 为 `None` 时跳过进度事件——无头调用方（MCP server）没有前端可通知，
 /// 但仍要复用同一份分块/预取/取消/完整性校验逻辑。
-pub(crate) async fn stream_remote_to_local_file(
+pub(crate) async fn stream_remote_to_writer(
     app: Option<&AppHandle>,
     raw: std::sync::Arc<russh_sftp::client::RawSftpSession>,
     remote_handle: &str,
     read_chunk: u32,
-    local: &mut tokio::fs::File,
+    local: &mut (impl tokio::io::AsyncWrite + Unpin),
     cancel_rx: &mut tokio::sync::watch::Receiver<bool>,
     download_id: &str,
     total: u64,
@@ -136,9 +263,12 @@ pub(crate) async fn stream_remote_to_local_file(
         check_cancelled(cancel_rx, "下载已取消")?;
 
         // 窗口补位；EOF 后不再发新读（等在途的排干）。
-        while !eof_seen && inflight.len() < DOWNLOAD_PREFETCH_CONCURRENCY && next_issue < total {
+        while !eof_seen
+            && inflight.len() + ready.len() < DOWNLOAD_PREFETCH_CONCURRENCY
+            && next_issue < total
+        {
             let offset = next_issue;
-            let len = read_chunk.min((total - offset) as u32);
+            let len = (total - offset).min(u64::from(read_chunk)) as u32;
             next_issue += len as u64;
             issue(&mut inflight, offset, len);
         }
@@ -161,6 +291,9 @@ pub(crate) async fn stream_remote_to_local_file(
         }
         let requested = chunk.requested as u64;
         let got = chunk.data.len() as u64;
+        if got == 0 {
+            break;
+        }
         ready.insert(chunk.offset, chunk.data);
         if got < requested && !eof_seen {
             // 短读：服务器单次返回不足请求量，剩余段立即补读。
@@ -216,14 +349,6 @@ pub(crate) async fn stream_remote_to_local_file(
     // 落盘：.part 接着要被 rename 成目标文件，先把数据 sync 到磁盘，
     // 避免断电/崩溃后在目标路径留下「文件在但内容空/半截」的假象
     // （content:// 路径同样需要这道保险）。
-    tokio::select! {
-        result = local.sync_all() => {
-            result.map_err(|e| AppError::Ssh(format!("同步本地文件失败: {}", e)))?;
-        }
-        _ = cancel_rx.changed() => return Err(AppError::Cancelled("下载已取消".into())),
-    }
-
-    // 释放远端句柄（尽力而为；会话随 Arc 释放而结束）。
     let _ = raw.close(remote_handle).await;
 
     Ok(written)
@@ -434,7 +559,7 @@ async fn upload_open_error(
 pub(crate) async fn stream_upload_single_file(
     app: Option<&AppHandle>,
     sftp: &russh_sftp::client::SftpSession,
-    local_file: &mut tokio::fs::File,
+    local_file: &mut (impl tokio::io::AsyncRead + Unpin + ?Sized),
     total: u64,
     size_known: bool,
     remote_path: &str,
@@ -447,7 +572,7 @@ pub(crate) async fn stream_upload_single_file(
     let remote_file = sftp
         .open_with_flags(
             &temp_remote_path,
-            OpenFlags::CREATE | OpenFlags::TRUNCATE | OpenFlags::WRITE,
+            OpenFlags::CREATE | OpenFlags::EXCLUDE | OpenFlags::WRITE,
         )
         .await;
 
@@ -521,9 +646,15 @@ pub(crate) async fn stream_upload_single_file(
     }
     .await;
 
-    if result.is_err() {
+    // SFTP FLUSH 只同步内容，不会释放文件。等 CLOSE 返回再重命名或清理，
+    // 否则 Windows 服务端会拒绝提交，取消时还会留下临时文件。
+    let close = remote_file
+        .shutdown()
+        .await
+        .map_err(|e| AppError::Ssh(format!("关闭远程文件失败: {}", e)));
+    if let Err(e) = result.and(close) {
         let _ = sftp.remove_file(&temp_remote_path).await;
-        return result;
+        return Err(e);
     }
 
     if size_known && written != total {
@@ -555,8 +686,86 @@ mod tests {
     };
     use russh_sftp::client::error::Error as SftpError;
     use russh_sftp::client::SftpSession;
-    use russh_sftp::protocol::{Attrs, FileAttributes, StatusCode};
+    use russh_sftp::protocol::{Attrs, FileAttributes, Handle, OpenFlags, Status, StatusCode};
     use russh_sftp::server;
+
+    #[derive(Default)]
+    struct ExclusiveWriter {
+        open: bool,
+    }
+
+    impl server::Handler for ExclusiveWriter {
+        type Error = StatusCode;
+        fn unimplemented(&self) -> Self::Error {
+            StatusCode::OpUnsupported
+        }
+        async fn open(
+            &mut self,
+            id: u32,
+            _: String,
+            _: OpenFlags,
+            _: FileAttributes,
+        ) -> Result<Handle, Self::Error> {
+            self.open = true;
+            Ok(Handle {
+                id,
+                handle: "test".into(),
+            })
+        }
+        async fn write(
+            &mut self,
+            id: u32,
+            _: String,
+            _: u64,
+            _: Vec<u8>,
+        ) -> Result<Status, Self::Error> {
+            Ok(success(id))
+        }
+        async fn close(&mut self, id: u32, _: String) -> Result<Status, Self::Error> {
+            self.open = false;
+            Ok(success(id))
+        }
+        async fn lstat(&mut self, _: u32, _: String) -> Result<Attrs, Self::Error> {
+            Err(StatusCode::NoSuchFile)
+        }
+        async fn rename(&mut self, id: u32, _: String, _: String) -> Result<Status, Self::Error> {
+            if self.open {
+                return Err(StatusCode::PermissionDenied);
+            }
+            Ok(success(id))
+        }
+    }
+
+    fn success(id: u32) -> Status {
+        Status {
+            id,
+            status_code: StatusCode::Ok,
+            error_message: String::new(),
+            language_tag: String::new(),
+        }
+    }
+
+    #[tokio::test]
+    async fn upload_closes_writer_before_rename_on_exclusive_servers() {
+        let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+        server::run(server_io, ExclusiveWriter::default()).await;
+        let sftp = SftpSession::new(client_io).await.unwrap();
+        let (_cancel, mut rx) = tokio::sync::watch::channel(false);
+        let mut input = &b"abc"[..];
+        super::stream_upload_single_file(
+            None,
+            &sftp,
+            &mut input,
+            3,
+            true,
+            "/file.txt",
+            "upload",
+            &mut rx,
+            None,
+        )
+        .await
+        .unwrap();
+    }
 
     struct DirectoryState {
         exists: bool,

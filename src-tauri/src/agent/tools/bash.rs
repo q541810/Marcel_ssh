@@ -70,6 +70,12 @@ fn remote_timeout_message(timeout_secs: u64) -> String {
 /// 绝不能说「已终止进程」**（见 `command_exec::local_transport` 的收尾语义），
 /// 并且必须指路本机的收尾手段（`Get-Process` / `Stop-Process -Id`；
 /// `ps` / `pgrep` + `kill <pid>`），因为本机没有 sshd 替用户回收进程。
+#[cfg(target_os = "android")]
+pub(super) fn local_timeout_message(timeout_secs: u64) -> String {
+    format!("\n\n[已等待 {timeout_secs} 秒，未确认本机 Debian 进程是否结束。请先检查进程和已有作业，再决定是否收尾。]")
+}
+
+#[cfg(not(target_os = "android"))]
 pub(super) fn local_timeout_message(timeout_secs: u64) -> String {
     format!(
         "\n\n[命令超时（{} 秒）：已停止等待输出并关闭我们这侧的读端，但本机进程不保证已结束——只有它之后还往 stdout/stderr 写东西时，才可能因管道断开而退出；静默运行、重定向了输出、被 Start-Process / nohup / & 脱离的命令会继续在这台电脑上运行。要收尾就自己查了再结束：Windows 用 `Get-Process` 找到它、`Stop-Process -Id <pid>` 结束；macOS/Linux 用 `ps` / `pgrep` 找到它、`kill <pid>` 结束。]",

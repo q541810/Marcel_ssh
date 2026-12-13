@@ -187,7 +187,7 @@ fn asset_target(latest: &serde_json::Value, is_android: bool) -> Option<&serde_j
 }
 
 /// 读取某个对象内的安装包资产字段（缺失/空串一律视为缺失）。
-fn pick_assets(target: &serde_json::Value) -> ReleaseAssets {
+pub(crate) fn pick_assets(target: &serde_json::Value) -> ReleaseAssets {
     let read_str = |key: &str| -> Option<String> {
         target
             .get(key)
@@ -292,7 +292,9 @@ pub const CHECK_URLS: &[&str] = &[
 /// 被完全接管也换不来一次安装：桌面包另有 sha256 + minisign 验签、安卓包由系统
 /// 安装器强制校验签名，镜像与实际内容从来不需要被信任 —— 同
 /// `commands/market.rs` 的 `market_list`。
-pub async fn check_for_update() -> Result<LatestRelease, AppError> {
+pub(crate) async fn fetch_documents(
+    name: &'static str,
+) -> Result<Vec<Result<serde_json::Value, String>>, AppError> {
     let client = reqwest::Client::builder()
         .connect_timeout(Duration::from_secs(10))
         .timeout(Duration::from_secs(15))
@@ -316,14 +318,13 @@ pub async fn check_for_update() -> Result<LatestRelease, AppError> {
     #[cfg(not(debug_assertions))]
     let check_urls: Vec<String> = CHECK_URLS.iter().map(|s| s.to_string()).collect();
 
-    let is_android = cfg!(target_os = "android");
-
     // 并发拉全部源，单个源失败不影响其它源（`join_all` 保留输入顺序，
     // 所以「最后错误」仍是确定的那一条，不随完成先后抖动）。
     let fetches = check_urls.iter().map(|url| {
+        let url = url.replace("latest.json", name);
         let client = client.clone();
         async move {
-            let resp = client.get(url).send().await.map_err(|e| {
+            let resp = client.get(&url).send().await.map_err(|e| {
                 log::warn!("更新检查源不可达 {}: {}", url, e);
                 format!("{} {}", url, e)
             })?;
@@ -335,11 +336,19 @@ pub async fn check_for_update() -> Result<LatestRelease, AppError> {
                 log::warn!("更新检查源响应解析失败 {}: {}", url, e);
                 format!("{} 解析失败 {}", url, e)
             })?;
-            Ok(release_from(&latest, is_android))
+            Ok(latest)
         }
     });
 
-    let (best, last_err) = select_freshest(futures::future::join_all(fetches).await);
+    Ok(futures::future::join_all(fetches).await)
+}
+
+pub async fn check_for_update() -> Result<LatestRelease, AppError> {
+    let sources = fetch_documents("latest.json").await?;
+    let versions = sources
+        .into_iter()
+        .map(|r| r.map(|doc| release_from(&doc, cfg!(target_os = "android"))));
+    let (best, last_err) = select_freshest(versions.collect());
     if let Some(best) = best {
         return Ok(best);
     }
@@ -349,7 +358,7 @@ pub async fn check_for_update() -> Result<LatestRelease, AppError> {
     let detail = last_err.unwrap_or_else(|| "原因不明".into());
     Err(AppError::Update(format!(
         "无法检查更新：已尝试 {} 个更新源均不可达（最后错误：{}）。请检查网络连接后重试",
-        check_urls.len(),
+        CHECK_URLS.len(),
         detail
     )))
 }

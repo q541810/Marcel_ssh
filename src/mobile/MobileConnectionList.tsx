@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react';
 import {
   ArrowLeft,
+  ChevronDown,
   Bookmark,
   Loader2,
   Pencil,
@@ -12,9 +13,6 @@ import {
 import { useConnectionStore } from '@/stores/connectionStore';
 import { useSessionStore } from '@/stores/sessionStore';
 import { useSettingsStore } from '@/stores/settingsStore';
-import { useSessionLifecycle } from '@/hooks/useSessionLifecycle';
-import { useConnectWithPassword } from '@/components/connection/useConnectWithPassword';
-import { useHostKeyMismatch } from '@/components/connection/useHostKeyMismatch';
 import { usePrivacyMode } from '@/hooks/usePrivacyMode';
 import { useCardReveal } from '@/hooks/useCardReveal';
 import { isAndroidBridgeAvailable } from '@/lib/mobileBridge';
@@ -23,7 +21,6 @@ import {
   isKeepAliveTipDismissed,
 } from '@/lib/keepAliveTip';
 import MobileKeepAliveTipCard from './MobileKeepAliveTipCard';
-import { getErrorMessage } from '@/lib/errors';
 import { isDebugConnection } from '@/lib/debugServer';
 import { formatConnLabel } from '@/lib/privacy';
 import RemotePlatformBadge from '@/components/connection/RemotePlatformBadge';
@@ -39,15 +36,18 @@ import {
   saveCollapsedGroups,
   toggledCollapsedGroups,
 } from '@/lib/connectionGroups';
-import { createConnectFlow } from '@/lib/connectFlow';
 import {
   groupConnections,
   toOrderEntries,
 } from '@/lib/connectionOrder';
 import { useLongPressDrag } from './useLongPressDrag';
-import { listSessionsToDisconnectBeforeNewConnect } from './sessionUi';
 import MobileConnectionForm from './MobileConnectionForm';
 import MobileSheet from './ui/MobileSheet';
+
+import { useLinuxStore } from '@/stores/linuxStore';
+import { LinuxCards, NewConnectionMenu } from './MobileLinuxEntry';
+import { useMobileConnect } from './useMobileConnect';
+import { useMobileSessions } from './mobileSessions';
 
 interface MobileConnectionListProps {
   onBack?: () => void;
@@ -65,23 +65,16 @@ export default function MobileConnectionList({
   const addConnection = useConnectionStore((s) => s.addConnection);
   const removeConnection = useConnectionStore((s) => s.removeConnection);
   const renameGroup = useConnectionStore((s) => s.renameGroup);
-  const connect = useSessionStore((s) => s.connect);
-  const connectWithSavedPassword = useSessionStore(
-    (s) => s.connectWithSavedPassword,
-  );
-  const connectWithSavedPassphrase = useSessionStore(
-    (s) => s.connectWithSavedPassphrase,
-  );
-  const disconnect = useSessionStore((s) => s.disconnect);
-  const { onConnected, onDisconnected } = useSessionLifecycle();
-  const { prompt: promptPassword, Prompt: PasswordPromptEl } =
-    useConnectWithPassword();
-  const mismatch = useHostKeyMismatch();
+  const [newMenu, setNewMenu] = useState(false);
+  const linux = useLinuxStore(s=>s.runtime);
+  const showLinux = useLinuxStore(s=>s.show);
+  const { openLinux, connectingId, localError, setLocalError, handleConnect, passwordPrompt, mismatch } = useMobileConnect(onBack);
+  const openSessions = useSessionStore(s => s.sessions);
+  const show = useMobileSessions(s => s.show);
   const privacyMode = usePrivacyMode();
   // 卡片入场：冷启动时「转圈 → 卡片」依次浮现；判定细则见 hooks/useCardReveal
   const revealOf = useCardReveal(loaded);
   const applyConnectionOrder = useConnectionStore((s) => s.applyConnectionOrder);
-  const [connectingId, setConnectingId] = useState<string | null>(null);
   // 长按拖拽排序（移动端列表是平铺的，拖动即全局顺序；分组仍由编辑表单设置）
   const drag = useLongPressDrag({
     orderedIds: connections.map((c) => c.id),
@@ -94,7 +87,6 @@ export default function MobileConnectionList({
       void applyConnectionOrder(toOrderEntries(next));
     },
   });
-  const [localError, setLocalError] = useState<string | null>(null);
   const [formOpen, setFormOpen] = useState(false);
   const [editingConnection, setEditingConnection] = useState<
     SavedConnection | undefined
@@ -171,51 +163,6 @@ export default function MobileConnectionList({
   useEffect(() => {
     void fetchConnections();
   }, [fetchConnections]);
-
-  const clearOtherSessions = async () => {
-    const { sessions } = useSessionStore.getState();
-    const ids = listSessionsToDisconnectBeforeNewConnect(sessions);
-    for (const id of ids) {
-      const configId = sessions[id]?.configId;
-      try {
-        await disconnect(id);
-      } catch {
-        /* best-effort; continue so new connect can proceed */
-      }
-      if (configId) onDisconnected(configId, id);
-    }
-  };
-
-  // 连接发起的判定树在 lib/connectFlow.ts（与桌面共用）。移动端与桌面的差异全部
-  // 走注入回调：连接前断开其他会话（clearOtherSessions）、行内转圈（connectingId）、
-  // 失败上红条；「查密钥链有没有存过」的失败保持静默退到追问（桌面此时只写 console）。
-  const { handleConnect } = createConnectFlow({
-    connect,
-    connectWithSavedPassword,
-    connectWithSavedPassphrase,
-    promptPassword,
-    promptMismatch: mismatch.prompt,
-    onSessionEstablished: (connId, sessionId) => {
-      if (connId) void onConnected(connId, sessionId).catch(() => {});
-    },
-    setLocalError,
-    privacyMode,
-    beforeAttempt: (connId, { clearLocalError }) => {
-      setConnectingId(connId);
-      if (clearLocalError) setLocalError(null);
-    },
-    beforeSessionConnect: clearOtherSessions,
-    afterAttempt: () => setConnectingId(null),
-    reportFailure: (err, site) => {
-      if (site === 'checkPassword' || site === 'checkPassphrase') return;
-      setLocalError(getErrorMessage(err));
-    },
-    onDebugConnect: (conn) => {
-      useSessionStore.getState().connectDebugServer();
-      useConnectionStore.getState().setActiveConnection(conn.id);
-      onBack?.();
-    },
-  });
 
   const openNewForm = () => {
     setEditingConnection(undefined);
@@ -301,17 +248,17 @@ export default function MobileConnectionList({
           <div className="min-w-0">
             <h1 className="text-title font-semibold text-fg">连接</h1>
             <p className="mt-0.5 text-meta text-fg-tertiary">
-              选择已保存的 SSH 连接
+              {linux?.environments?.length ? '打开本机环境或连接服务器' : '选择已保存的 SSH 连接'}
             </p>
           </div>
-          <button
-            type="button"
-            onClick={openNewForm}
-            className="flex flex-shrink-0 items-center gap-1 rounded-lg bg-indigo-600 px-3 py-1.5 text-caption font-medium text-white active:bg-indigo-500 hit-area"
-          >
-            <Plus className="h-3.5 w-3.5" />
-            新建
-          </button>
+          <div className="flex shrink-0 items-stretch overflow-hidden rounded-lg bg-indigo-600 text-white">
+            <button type="button" onClick={openNewForm}
+              className="pressable flex min-h-9 items-center gap-1 px-3 text-body font-medium active:bg-indigo-500">
+              <Plus size={16} />新建
+            </button>
+            <button type="button" onClick={() => setNewMenu(true)} aria-label="选择连接类型"
+              className="pressable border-l border-white/20 px-2.5 active:bg-indigo-500"><ChevronDown size={16} /></button>
+          </div>
         </div>
       </header>
 
@@ -330,7 +277,8 @@ export default function MobileConnectionList({
           </div>
         )}
 
-        {loaded && connections.length === 0 && !displayError && (
+        <LinuxCards onConnect={openLinux} />
+        {loaded && connections.length === 0 && !displayError && !linux?.environments?.length && (
           <div
             className={`flex flex-col items-center justify-center gap-3 px-4 py-16 text-center ${revealOf('__empty__', 0).className}`}
             style={revealOf('__empty__', 0).style}
@@ -345,6 +293,7 @@ export default function MobileConnectionList({
               <Plus className="h-4 w-4" />
               新建连接
             </button>
+            <button type="button" onClick={()=>showLinux(true)} className="pressable px-3 py-1 text-body text-indigo-400">在手机上使用 Linux</button>
             <p className="max-w-xs text-meta leading-relaxed text-fg-disabled">
               保存的连接会安全存于本机密钥链与配置中。
             </p>
@@ -434,6 +383,7 @@ export default function MobileConnectionList({
                   >
                     {group.items.map((conn) => {
                     const busy = connectingId === conn.id;
+                    const openCount = Object.values(openSessions ?? {}).filter(s => s.configId === conn.id).length;
                     const dragging = drag.draggingId === conn.id;
                     const reveal = revealOf(conn.id, revealSeq++);
                     return (
@@ -459,7 +409,8 @@ export default function MobileConnectionList({
                             onClick={() => {
                               // 长按拖拽松手后的合成点击要忽略，否则一拖就顺带连上了
                               if (drag.shouldSuppressClick()) return;
-                              void handleConnect(conn);
+                              if (openCount && !isDebugConnection(conn.id)) show({ connection: conn.id });
+                              else void handleConnect(conn);
                             }}
                             className="pressable flex min-w-0 flex-1 items-center gap-3 rounded-l-xl px-3 py-3 text-left disabled:opacity-60"
                           >
@@ -475,6 +426,7 @@ export default function MobileConnectionList({
                                 <div className="min-w-0 flex-1 truncate text-body font-medium text-fg">
                                   {conn.name || formatConnLabel(conn.username, conn.host, conn.port, privacyMode)}
                                 </div>
+                                {openCount > 0 && <span className="shrink-0 text-caption text-indigo-400">已打开 {openCount}</span>}
                                 <RemotePlatformBadge compact platform={conn.remotePlatform} />
                               </div>
                               <div className="truncate text-meta text-fg-tertiary">
@@ -533,6 +485,7 @@ export default function MobileConnectionList({
         />
       )}
 
+      <NewConnectionMenu open={newMenu} close={()=>setNewMenu(false)} onSSH={openNewForm} />
       {/* Create / edit connection sheet */}
       <MobileConnectionForm
         open={formOpen}
@@ -606,8 +559,8 @@ export default function MobileConnectionList({
         </div>
       </MobileSheet>
 
-      {PasswordPromptEl}
-      {mismatch.Modal}
+      {passwordPrompt}
+      {mismatch}
     </div>
   );
 }

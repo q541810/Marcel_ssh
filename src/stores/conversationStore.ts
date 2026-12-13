@@ -52,7 +52,7 @@ export interface ConversationState {
 
   addMessage: (message: AgentMessage) => void;
   clearMessages: () => void;
-  newConversation: (sessionId: string, connectionId: string) => Promise<string>;
+  newConversation: (sessionId: string, connectionId: string, focused?: () => boolean) => Promise<string>;
   switchConversation: (conversationId: string, sessionId?: string) => Promise<void>;
   loadConversation: (conversationId: string, sessionId?: string) => Promise<void>;
   /** 加载当前会话更早的归档历史消息并向前拼接入当前消息流 */
@@ -105,7 +105,7 @@ export interface ConversationState {
     messageId: string,
   ) => Promise<{ prompt: string; removedCount: number; imagePaths: string[]; userInput?: UserInputMetadata }>;
   clearConnectionConversations: (connectionId: string) => void;
-  loadConnectionConversations: (connectionId: string) => Promise<void>;
+  loadConnectionConversations: (connectionId: string, focused?: () => boolean) => Promise<void>;
   /** 将 UI 上的 active 对话切换到指定 SSH session / connection */
   syncActiveToSession: (sessionId: string, connectionId: string) => Promise<void>;
   /** 将 UI 上的 active 对话切换到指定 connection（保留向后兼容） */
@@ -367,7 +367,7 @@ export const useConversationStore = create<ConversationState>((set, get) => ({
     }));
   },
 
-  newConversation: async (sessionId: string, connectionId: string) => {
+  newConversation: async (sessionId: string, connectionId: string, focused = () => true) => {
     const id = await tauri.agentCreateConversation(sessionId);
     const now = new Date().toISOString();
     set((state) => ({
@@ -383,7 +383,7 @@ export const useConversationStore = create<ConversationState>((set, get) => ({
       },
       messages: { ...state.messages, [id]: [] },
       historyCoverage: { ...state.historyCoverage, [id]: 'complete' },
-      activeConversationId: id,
+      activeConversationId: focused() ? id : state.activeConversationId,
       activeConversationBySession: {
         ...state.activeConversationBySession,
         [sessionId]: id,
@@ -394,7 +394,7 @@ export const useConversationStore = create<ConversationState>((set, get) => ({
         id,
       ),
     }));
-    await get().loadConnectionConversations(connectionId);
+    await get().loadConnectionConversations(connectionId, focused);
     useTaskStore.getState().clearConversationUnreadCompleted(id);
     return id;
   },
@@ -1134,7 +1134,7 @@ export const useConversationStore = create<ConversationState>((set, get) => ({
     });
   },
 
-  loadConnectionConversations: async (connectionId: string) => {
+  loadConnectionConversations: async (connectionId: string, focused = () => true) => {
     const modelVersionsAtRequest = new Map(conversationModelVersions);
     const convs = await tauri.agentListConversationsByConnection(connectionId);
     let activeConversationId: string | null = null;
@@ -1191,7 +1191,7 @@ export const useConversationStore = create<ConversationState>((set, get) => ({
       );
       const firstConvId = convs.length > 0 ? convs[0].id : null;
 
-      if (!currentActive || activeBelongsHere) {
+      if (focused() && (!currentActive || activeBelongsHere)) {
         activeConversationId = activeBelongsHere
           ? currentActive!
           : preferred || firstConvId || null;
@@ -1216,7 +1216,7 @@ export const useConversationStore = create<ConversationState>((set, get) => ({
       };
     });
 
-    if (activeConversationId && !get().messages[activeConversationId]?.length) {
+    if (focused() && activeConversationId && !get().messages[activeConversationId]?.length) {
       const activeConv = get().conversations[activeConversationId];
       if (activeConv?.connectionId === connectionId) {
         await get().loadConversation(activeConversationId);

@@ -1,6 +1,8 @@
 package com.marcel.ssh
 
 import android.Manifest
+import android.content.Intent
+import android.net.Uri
 import android.content.pm.PackageManager
 import android.os.Build
 import android.webkit.JavascriptInterface
@@ -17,6 +19,24 @@ import androidx.core.content.ContextCompat
  * 安全注意：只暴露保活/通知相关方法，不暴露任意命令执行能力。
  */
 class MobileBridge(private val activity: MainActivity) {
+    /** 只把系统选择器已授予本应用读取权的文档交给用户选定的查看器。 */
+    @JavascriptInterface
+    fun viewDocument(value: String): Boolean {
+        return try {
+            val uri = Uri.parse(value)
+            if (uri.scheme != "content" || uri.authority.isNullOrBlank() ||
+                uri.authority == "${activity.packageName}.fileprovider" ||
+                activity.checkUriPermission(uri, android.os.Process.myPid(), android.os.Process.myUid(),
+                    Intent.FLAG_GRANT_READ_URI_PERMISSION) != PackageManager.PERMISSION_GRANTED) return false
+            val view = Intent(Intent.ACTION_VIEW).apply {
+                setDataAndType(uri, activity.contentResolver.getType(uri) ?: "*/*")
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }
+            activity.startActivity(Intent.createChooser(view, "查看手机文件"))
+            true
+        } catch (_: Exception) { false }
+    }
+
 
     // ---------- 前台保活服务 ----------
 

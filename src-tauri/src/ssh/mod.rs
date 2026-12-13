@@ -4,6 +4,8 @@ pub mod key_material;
 pub mod key_store;
 pub mod known_hosts;
 pub(crate) mod sftp_atomic;
+#[cfg(any(target_os = "android", test))]
+pub(crate) mod sftp_device;
 pub(crate) mod sftp_extract;
 pub(crate) mod sftp_transfer;
 

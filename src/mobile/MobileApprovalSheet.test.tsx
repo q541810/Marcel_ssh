@@ -327,3 +327,37 @@ describe('审批面板的信息块（移动端）', () => {
     expect(navigate).toHaveBeenCalledTimes(2);
   });
 });
+
+describe('本机 Linux 审批', () => {
+  const metadata = { linuxEnvironment: { id: 'linux-a', name: '工程环境' } };
+  it('本机工具显示任务绑定的环境', () => {
+    render(true, { ...TOOL_CALL, name: 'local_bash', metadata });
+    expect(document.body.textContent).toContain('本机 · 工程环境');
+    expect(document.body.textContent).not.toContain('这台电脑');
+  });
+  it('从跨机服务器下载时明确默认路径和覆盖选项', () => {
+    render(true, {
+      ...TOOL_CALL,
+      name: 'download_file',
+      metadata,
+      arguments: { host: '资料机', remote_path: '/srv/log.txt', overwrite: true },
+    });
+    const text = document.body.textContent ?? '';
+    expect(text).toContain('保存到 本机 · 工程环境');
+    expect(text).toContain('/root/Downloads/log.txt');
+    expect(text).toContain('覆盖');
+    expect(text.indexOf('资料机')).toBeLessThan(text.indexOf('工程环境'));
+  });
+  it('手机选择器与环境内路径分开说明，完整参数仍可检查', () => {
+    render(true, {
+      ...TOOL_CALL,
+      name: 'upload_file',
+      metadata,
+      arguments: { user_pick: true, remote_path: '/reports', file_name: 'test.txt' },
+    });
+    expect(document.body.textContent).toContain('由你选择要上传的文件');
+    expect(document.body.textContent).not.toContain('工程环境');
+    expect(document.body.textContent).toContain('上传后命名为 test.txt');
+    expect(document.body.querySelector('details pre')?.textContent).toContain('user_pick');
+  });
+});

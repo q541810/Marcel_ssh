@@ -13,7 +13,9 @@ export function ApprovalTarget({
   targetHost,
   isLocalTool,
   isLocalSubagent,
+  localLabel,
 }: {
+  localLabel?: string;
   /** 命令带 host = 跨机执行；空串 = 当前会话。 */
   targetHost: string;
   /** 本机工具（运行 Marcel SSH 的这台电脑）。 */
@@ -36,9 +38,9 @@ export function ApprovalTarget({
         <div className="flex items-start gap-2 text-fg-secondary">
           <Monitor className="mt-[3px] h-3.5 w-3.5 shrink-0 text-fg-tertiary" aria-hidden />
           <span className="min-w-0 break-words">
-            <span className="font-semibold text-sky-300">本机</span>
+            <span className="font-semibold text-sky-300">{localLabel || '本机'}</span>
             <span className="text-fg-tertiary">
-              {isLocalSubagent
+              {localLabel ? (isLocalSubagent ? ' · 子 Agent 在此环境中工作' : ' · 在此环境中执行') : isLocalSubagent
                 ? ' · 子 agent 只在运行 Marcel SSH 的这台电脑上工作'
                 : ' · 在运行 Marcel SSH 的这台电脑上执行，不经 SSH'}
             </span>

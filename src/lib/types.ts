@@ -311,6 +311,10 @@ export interface KeyOriginStatus {
 
 export interface Session {
   id: string;
+  /** Stable during the transition from a pending connection to its real id. */
+  openingId?: string;
+  /** Only assigned by the signed local transport. Never inferred from a saved host. */
+  linuxId?: string;
   connectionId: string;
   status: SessionStatus;
   createdAt: string;
@@ -1009,7 +1013,7 @@ export interface ExperimentalSettings {
    *  当前机器可执行）。双端多机操控恒开启（无开关）：bash / upload_file /
    *  download_file / subagent 可携带 host；目标机器须在此集合内或为当前会话
    *  所在机器。Agent 面板（桌面顶栏 / 移动 Sheet）勾选维护；后端解析读取
-   *  同一份做白名单。upload/download 仍为桌面专属工具。 */
+   *  同一份做白名单。Android 的上传和下载工具仅在任务绑定本机 Linux 后启用。 */
   multiHostConnectionIds?: string[];
 }
 
@@ -1167,6 +1171,8 @@ export interface AppSettings {
   mobileNotificationSettings: MobileNotificationSettings;
   /** 移动端后台保活设置（设备本地）。 */
   mobileBackgroundSettings: MobileBackgroundSettings;
+  /** 手机端新建 SSH 连接成功后打开的页签，仅本机生效。 */
+  mobileTabAfterConnect: 'terminal' | 'agent';
   /**
    * 对话图片的同步取用方式：`onDemand`（默认，随用随取）/ `prefetchAll`（全部预先下载）。
    * 跨设备一致：用户在任意一台设备上选了「预先下载」，其它设备也照办（它们各自的磁盘/网络

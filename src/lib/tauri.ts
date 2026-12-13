@@ -1,3 +1,4 @@
+import type { LinuxEndpoint } from "@/lib/transferStatus";
 import { invoke } from "@tauri-apps/api/core";
 
 export const sshRespondCredential = (interactionId: string, password: string | null) =>
@@ -89,6 +90,57 @@ import type {
 
 // SSH commands
 
+export type LinuxEnvironment = {
+  id: string;
+  name: string;
+  phase: "stopped" | "running" | "creating" | "restoring" | "backingUp" | "deleting" | "stopping" | "failed" | "interrupted";
+  message?: string;
+  bytes?: number;
+};
+
+export type LinuxRuntime = {
+  state: "missing" | "ready" | "untrusted" | "unsupported" | "runtimeUpdate" | "hostUpdate";
+  version?: string;
+  code?: number;
+  protocol?: number;
+  abi?: string;
+  capabilities?: string[];
+  busy?: boolean;
+  defaultId?: string;
+  changedId?: string;
+  measuring?: string[];
+  environments?: LinuxEnvironment[];
+};
+
+export type LinuxControl =
+  | { action: "status" | "uninstall" }
+  | { action: "create"; name: string }
+  | { action: "restore"; name: string; uri: string }
+  | { action: "rename"; id: string; name: string }
+  | { action: "default" | "stop" | "delete" | "measure"; id: string }
+  | { action: "backup"; id: string; uri: string };
+
+export function linuxControl(request: LinuxControl) {
+  return invoke<LinuxRuntime>("linux_control", { request });
+}
+
+export type LinuxPackage = {
+  phase: "idle" | "checking" | "current" | "available" | "unpublished" | "downloading" | "paused" | "verifying" | "ready" | "failed";
+  total?: number;
+  downloaded?: number;
+  version?: string;
+  code?: number;
+  message?: string;
+};
+export type LinuxPackageAction = "status" | "check" | "download" | "pause" | "install" | "import";
+export function linuxPackage(action: LinuxPackageAction, uri?: string) {
+  return invoke<LinuxPackage>("linux_package", { action, uri });
+}
+
+export function linuxConnect(id: string, sessionId?: string) {
+  return invoke<string>("linux_connect", { id, sessionId });
+}
+
 export async function sshConnect(config: ConnectionConfig): Promise<string> {
   return invoke<string>("ssh_connect", { config });
 }
@@ -103,6 +155,10 @@ export async function sshSendInput(
 ): Promise<void> {
   if (isDebugSession(sessionId)) return;
   return invoke("ssh_send_input", { sessionId, data });
+}
+
+export function sshTerminalReady(sessionId: string): Promise<void> {
+  return invoke("ssh_terminal_ready", { sessionId });
 }
 
 export async function sshResize(
@@ -1493,8 +1549,9 @@ export async function startUpdateDownload(): Promise<void> {
 export async function sftpListDir(
   sessionId: string,
   path: string,
+  linuxId?: string,
 ): Promise<SftpFileEntry[]> {
-  return invoke<SftpFileEntry[]>("sftp_list_dir", { sessionId, path });
+  return invoke<SftpFileEntry[]>("sftp_list_dir", { sessionId, path, ...(linuxId && {linuxId}) });
 }
 
 export async function sftpMkdir(
@@ -1587,8 +1644,10 @@ export async function sftpDownloadStream(
   remotePath: string,
   localPath: string,
   downloadId: string,
+  linux?: LinuxEndpoint,
 ): Promise<void> {
   return invoke("sftp_download_stream", {
+    ...(linux && { linux: { linuxId: linux.linuxId, fromAgent: !!linux.fromAgent } }),
     sessionId,
     remotePath,
     localPath,
@@ -1601,8 +1660,10 @@ export async function sftpUploadStream(
   remotePath: string,
   localPath: string,
   uploadId: string,
+  linux?: LinuxEndpoint,
 ): Promise<void> {
   return invoke("sftp_upload_stream", {
+    ...(linux && { linux: { linuxId: linux.linuxId, fromAgent: !!linux.fromAgent } }),
     sessionId,
     remotePath,
     localPath,
@@ -1700,10 +1761,34 @@ export async function sftpCancelSysopen(taskId: string): Promise<void> {
   return invoke("sftp_cancel_sysopen", { taskId });
 }
 
+export interface StorageFolder {
+  kind: "application" | "transfers" | "cache";
+  path: string;
+  bytes: number;
+}
+
+export interface StorageUsage {
+  conversations: number;
+  images: number;
+  memory: number;
+  plugins: number;
+  sync: number;
+  previews: number;
+  updates: number;
+  temporary: number;
+  settings: number;
+  folders: StorageFolder[];
+  partial: boolean;
+}
+
+export function deviceStorageUsage(): Promise<StorageUsage> {
+  return invoke("device_storage_usage");
+}
+
 /**
  * 清理预览临时文件。
  * - 传入 localPath：仅清理该文件及其所在 {uuid} 目录
- * - 不传：扫描整个 marcel-previews 根（应用启动时调用）
+ * - 不传：扫描整个 marcel-previews 根（启动或手动清理时调用）
  */
 export async function sftpPreviewCleanup(localPath?: string): Promise<void> {
   return invoke("sftp_preview_cleanup", { localPath: localPath ?? null });

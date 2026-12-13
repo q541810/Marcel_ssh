@@ -1,3 +1,4 @@
+import { useLinuxStore, defaultLinux } from '@/stores/linuxStore';
 import { useState } from 'react';
 import { ChevronDown, ChevronRight } from 'lucide-react';
 import {
@@ -44,7 +45,8 @@ export function MobileAgentPolicySection() {
   const customRules = settings.customRiskRules ?? [];
   const customPaths = settings.customProtectedPaths ?? [];
   const { catalog } = useRiskRuleCatalog();
-  const approvableTools = useApprovableTools();
+  const available = useLinuxStore((s) => !!defaultLinux(s.runtime));
+  const approvableTools = useApprovableTools(available ? 'linux' : 'phone');
   const openPage = useRiskRuleFocusStore((s) => s.openPage);
   const focusRule = useRiskRuleFocusStore((s) => s.focus);
   const modifiedCount = modifiedRuleCount(riskOverrides);

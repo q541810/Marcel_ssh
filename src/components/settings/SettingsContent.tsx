@@ -7,6 +7,8 @@ import { useRiskRuleFocusStore } from '@/stores/riskRuleFocusStore';
 import { useMarketPageStore } from '@/stores/marketPageStore';
 import { AgentSystemPromptSection } from './AgentSystemPromptSection';
 import AboutSection from './AboutSection';
+import ChatHistoryModal from './ChatHistoryModal';
+import { StorageSection } from './StorageSection';
 import { ConversationDisplaySection } from './ConversationDisplaySection';
 import { ConversationArchiveSection } from './ConversationArchiveSection';
 import { ModelServiceSection } from './ModelServiceSection';
@@ -29,11 +31,12 @@ import {
 import { useSettingsLayout } from './helpers';
 
 interface SettingsContentProps {
+  onNavigate: (category: string) => void;
   activeCategory: string;
   searchQuery: string;
 }
 
-export function SettingsContent({ activeCategory, searchQuery }: SettingsContentProps) {
+export function SettingsContent({ activeCategory, searchQuery, onNavigate }: SettingsContentProps) {
   const { items } = useSearchRegistry();
   const layout = useSettingsLayout();
 
@@ -71,6 +74,17 @@ export function SettingsContent({ activeCategory, searchQuery }: SettingsContent
   const rulesPageOpen = useRiskRuleFocusStore((s) => s.pageOpen);
   const showRulesPage = rulesPageOpen && activeCategory === 'agent' && !isSearching;
   const scrollRef = useRef<HTMLDivElement>(null);
+  const storageTarget = useRef<string | null>(null);
+  useLayoutEffect(() => {
+    if (storageTarget.current !== activeCategory || isSearching) return;
+    storageTarget.current = null;
+    const container = scrollRef.current;
+    if (!container) return;
+    container.scrollTop = 0;
+    if (activeCategory === 'tools') {
+      container.querySelector('#settings-plugins')?.scrollIntoView({ block: 'start' });
+    }
+  }, [activeCategory, isSearching]);
   const mainScrollTop = useRef(0);
   const wasRulesPage = useRef(false);
   useLayoutEffect(() => {
@@ -124,6 +138,20 @@ export function SettingsContent({ activeCategory, searchQuery }: SettingsContent
     { id: 'settings-mcp-server', element: <McpServerSection /> },
     { id: 'settings-transfer', element: <TransferSection /> },
     { id: 'settings-sync', element: <SyncSection /> },
+    {
+      id: 'settings-storage',
+      element: (
+        <StorageSection
+          desktop
+          active={visibleSections.includes('settings-storage')}
+          History={ChatHistoryModal}
+          onNavigate={(page) => {
+            storageTarget.current = page;
+            onNavigate(page);
+          }}
+        />
+      ),
+    },
     { id: 'settings-about', element: <AboutSection /> },
     { id: 'settings-plugins', element: <PluginSection /> },
   ];

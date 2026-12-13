@@ -61,8 +61,7 @@ pub enum AgentRole {
     Main,
     /// 子任务：由 `subagent` 工具派发的调研子 agent。
     Sub { parent_task_id: String },
-    /// **本机子 agent**：由 `local_subagent` 工具派发、在**用户自己这台电脑**上
-    /// 干活的子 agent（桌面专属）。
+    /// 由 `local_subagent` 派发，执行位置为桌面本机或本次任务绑定的 Android Linux 环境。
     ///
     /// 与 `Sub` 的差别只有执行侧（工具集、ctx、目标机器），见 [`audience_of`] 与
     /// `agent_loop` 的本机 ctx 分支；生命周期、级联取消、`read_history(scope=parent)`
@@ -96,6 +95,10 @@ impl AgentRole {
 
 /// 声明式描述一次 agent 组装与运行。
 pub struct AgentSpec {
+    /// Frozen when the parent starts. A subsequent default switch cannot move
+    /// a running task, its subagents or a pending file transfer.
+    #[cfg(target_os = "android")]
+    pub(crate) linux: Option<crate::linux_runtime::Environment>,
     /// 任务实例标识，由调用方生成：主任务要返回给前端，子任务要在 spawn
     /// 前 emit `SubTaskStart` 注册子对话流监听。
     pub task_id: String,
@@ -539,6 +542,8 @@ impl AgentManager {
         let registry = self
             .build_registry(
                 &AgentRole::Main,
+                #[cfg(target_os = "android")]
+                crate::linux_runtime::environment(None).await.ok(),
                 &mode,
                 &enabled_skills,
                 &enabled_mcp_servers,
@@ -760,6 +765,8 @@ impl AgentManager {
         let registry = self
             .build_registry(
                 &spec.role,
+                #[cfg(target_os = "android")]
+                spec.linux.clone(),
                 &spec.mode,
                 &enabled_skills,
                 &enabled_mcp_servers,
@@ -773,9 +780,30 @@ impl AgentManager {
         // ── 4.5 多机操控：主任务注入机器清单段（子任务不注入——它们的
         //     目标机器由父任务经 subagent(host=...) 显式指定，系统提示已含约束）──
         let mut prompt_extra = spec.prompt_extra.clone();
+        #[cfg(target_os = "android")]
+        if let Some(guest) = spec.linux.as_ref().filter(|_| !spec.role.is_local_side()) {
+            let primary = self
+                .state
+                .ssh_manager
+                .get_connection_id(&spec.session_id)
+                .await
+                .as_deref()
+                == Some(guest.connection_id().as_str());
+            prompt_extra.push(TemplateManager.render_fragment(
+                "本机Linux",
+                &serde_json::json!({
+                    "primary":primary,
+                    "transfers":registry.get("upload_file").is_some()
+                }),
+            ));
+        }
         if spec.role == AgentRole::Main {
-            if let Some(section) =
-                crate::multi_host::build_prompt_section(&self.state, &spec.session_id).await
+            if let Some(section) = crate::multi_host::build_prompt_section(
+                &self.state,
+                &spec.session_id,
+                registry.get("upload_file").is_some(),
+            )
+            .await
             {
                 prompt_extra.push(section);
             }
@@ -1018,6 +1046,7 @@ impl AgentManager {
     async fn build_registry(
         &self,
         role: &AgentRole,
+        #[cfg(target_os = "android")] linux: Option<crate::linux_runtime::Environment>,
         mode: &AgentMode,
         enabled_skills: &[crate::skills::store::Skill],
         enabled_mcp_servers: &[McpServerConfig],
@@ -1042,6 +1071,8 @@ impl AgentManager {
         // 「子 agent 没有 subagent / plan 三件套」这一条不在本处删减：
         // 它由工具声明表的 `ToolRoles::MainOnly` 表达，见
         // `tools/mod.rs` 的 `BUILTIN_TOOLS_COMMON`。
+        #[cfg(target_os = "android")]
+        registry.bind_linux(linux);
         if !role.is_subtask() {
             for m in plugin_manifests {
                 register_plugin_tools(&mut registry, &m.id, &m.agent_tools);
@@ -1211,7 +1242,7 @@ fn inject_subagent_model_choices(
     } else {
         log::warn!("子agent 候选清单已配置，但主任务工具集没有 subagent 工具，候选未生效");
     }
-    #[cfg(desktop)]
+    #[cfg(any(desktop, target_os = "android"))]
     if registry.get("local_subagent").is_some() {
         registry.register(Arc::new(
             crate::agent::tools::local_subagent::LocalSubagentTool::with_choices(choices.to_vec()),
@@ -2128,8 +2159,7 @@ mod tests {
     /// 远端语义工具与一切编排工具都不许出现；本机族、作业出口、回读历史、
     /// 提问必须留下。
     ///
-    /// 桌面专属：本机族工具（`local_*`）与传输工具在移动端连声明都没有，
-    /// 本机子 agent 本身也是桌面能力。
+    /// 这里验证桌面默认工具集，Android 还要根据任务绑定的 Linux 环境裁剪。
     #[cfg(desktop)]
     #[test]
     fn local_sub_registry_is_narrowed_to_local_semantics() {
@@ -2249,7 +2279,7 @@ mod tests {
             );
             assert!(def.description.contains("MODEL SELECTION"));
         }
-        // 本机子agent 派发入口同样注入（桌面专属工具）。
+        // 桌面默认提供本机子 agent 派发入口，也要注入候选模型。
         #[cfg(desktop)]
         {
             let main =
@@ -2317,7 +2347,7 @@ mod tests {
         for name in ["bash", "write_file", "edit_file", "read_file"] {
             assert!(registry.get(name).is_some(), "读写子agent 应保留 {}", name);
         }
-        // 桌面专属的本机文件系统工具同样保留（子 agent 也在桌面跑）。
+        // 桌面的本机文件系统工具同样保留。
         #[cfg(desktop)]
         for name in ["upload_file", "download_file"] {
             assert!(registry.get(name).is_some(), "读写子agent 应保留 {}", name);

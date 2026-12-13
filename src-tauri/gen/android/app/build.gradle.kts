@@ -24,6 +24,7 @@ val keyProperties = Properties().apply {
 
 android {
     compileSdk = 36
+    sourceSets.getByName("main").java.srcDir("../linux-protocol")
     namespace = "com.marcel.ssh"
     defaultConfig {
         manifestPlaceholders["usesCleartextTraffic"] = "false"

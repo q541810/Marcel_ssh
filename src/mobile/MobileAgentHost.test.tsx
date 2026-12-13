@@ -7,6 +7,8 @@ import { useConversationStore } from '@/stores/conversationStore';
 import { useTaskStore } from '@/stores/taskStore';
 import { useJobStore } from '@/stores/jobStore';
 import { useSettingsStore } from '@/stores/settingsStore';
+import { useSessionStore } from '@/stores/sessionStore';
+import { useLinuxStore } from '@/stores/linuxStore';
 import MobileAgentHost from './MobileAgentHost';
 import type { AgentTask } from '@/lib/types';
 
@@ -32,10 +34,11 @@ vi.mock('@/lib/tauri', () => ({
 vi.mock('@tauri-apps/plugin-clipboard-manager', () => ({
   writeText: vi.fn().mockResolvedValue(undefined),
 }));
+vi.mock('@tauri-apps/api/event', () => ({ listen: vi.fn().mockResolvedValue(vi.fn()) }));
 vi.mock('@tauri-apps/plugin-dialog', () => ({
   open: vi.fn().mockResolvedValue(null),
 }));
-// 当前 SSH 会话固定为一条已连接、已绑定保存连接的会话。
+// 默认使用一条已连接、已绑定保存连接的 SSH 会话。
 vi.mock('@/stores/sessionStore', async () => {
   const { create } = await import('zustand');
   return {
@@ -156,7 +159,10 @@ beforeEach(() => {
   useTaskStore.setState(useTaskStore.getInitialState(), true);
   useConversationStore.setState(useConversationStore.getInitialState(), true);
   useJobStore.setState(useJobStore.getInitialState(), true);
-  useSettingsStore.setState(useSettingsStore.getInitialState(), true);
+  const initial = useSettingsStore.getInitialState();
+  useSettingsStore.setState({ ...initial, settings: { ...initial.settings, showMascot: false } }, true);
+  useSessionStore.setState(useSessionStore.getInitialState(), true);
+  useLinuxStore.setState(useLinuxStore.getInitialState(), true);
   host = document.createElement('div');
   document.body.appendChild(host);
   root = createRoot(host);
@@ -166,6 +172,39 @@ afterEach(() => {
   act(() => root.unmount());
   host.remove();
   vi.unstubAllGlobals();
+});
+
+describe('移动端 Agent 空状态', () => {
+  it('环境被删除后保留历史入口，不再引导重连', async () => {
+    useSessionStore.setState({
+      sessions: {
+        session: {
+          ...useSessionStore.getState().sessions.session,
+          linuxId: 'old',
+          status: 'disconnected',
+        },
+      },
+    });
+    useLinuxStore.setState({
+      runtime: {
+        state: 'ready',
+        environments: [{ id: 'old', name: 'Debian', phase: 'stopped' }],
+      },
+    });
+    await render();
+    expect(host.textContent).toContain('重新连接后即可继续');
+    act(() => {
+      useLinuxStore.setState({
+        runtime: {
+          state: 'ready',
+          environments: [{ id: 'new', name: 'Debian', phase: 'running' }],
+        },
+      });
+    });
+    expect(host.textContent).toContain('原 Linux 环境已移除');
+    expect(host.textContent).toContain('点「历史」查看对话');
+    expect(host.textContent).not.toMatch(/重连|重新连接/);
+  });
 });
 
 describe('移动端子对话横条 · 本机标记', () => {

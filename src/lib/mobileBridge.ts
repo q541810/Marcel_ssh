@@ -16,6 +16,7 @@
 import { onUiThemeChrome, type UiThemeChrome } from '@/lib/uiTheme';
 
 interface AndroidBridgeRaw {
+  viewDocument?(value: string): boolean;
   startForegroundService(title: string, body: string): void;
   stopForegroundService(): void;
   updateForegroundNotification(title: string, body: string): void;
@@ -329,6 +330,15 @@ export function clearLiveActivity(): void {
 }
 
 /** 跳到系统里放行本 App 实时活动的页面（解析不到就是通知设置页）。 */
+export function viewPhoneDocument(value: string): boolean {
+  if (!value.startsWith('content://')) return false;
+  try {
+    return window.AndroidBridge?.viewDocument?.(value) ?? false;
+  } catch {
+    return false;
+  }
+}
+
 export function openLiveActivitySettings(): void {
   try {
     window.AndroidBridge?.openLiveActivitySettings?.();

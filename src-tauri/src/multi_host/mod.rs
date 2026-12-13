@@ -377,7 +377,11 @@ pub fn optional_host(params: &serde_json::Value) -> Option<String> {
 /// （经 `prompts::render_multi_host` 渲染），本模块不硬编码提示词文本。
 /// 可 host 引用的机器 = 勾选集合 ∪ 当前会话所在机器（若为已保存连接）。
 /// 两者皆无可引用机器（空集合 + 当前机为临时连接）→ None（零变化）。
-pub async fn build_prompt_section(state: &AppState, session_id: &str) -> Option<String> {
+pub async fn build_prompt_section(
+    state: &AppState,
+    session_id: &str,
+    can_transfer: bool,
+) -> Option<String> {
     if !multi_host_enabled(state).await {
         return None;
     }
@@ -461,7 +465,7 @@ pub async fn build_prompt_section(state: &AppState, session_id: &str) -> Option<
         &machines,
         // upload/download 仅桌面注册（本机文件系统语义）；移动端提示词
         // 不得引导模型调用必败工具。
-        cfg!(desktop),
+        can_transfer,
     );
     if rendered.trim().is_empty() {
         None

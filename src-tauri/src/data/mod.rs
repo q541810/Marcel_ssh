@@ -128,6 +128,8 @@ data_sources! {
     SysopenTemp,
     /// `update/`：更新安装包下载缓存。
     UpdateCache,
+    /// 独立 Android 组件下载与断点续传缓存，不随主应用升级清理。
+    LinuxPackageCache,
     /// `sync/`：跨设备同步的本机状态（设备 id、游标、镜像、基线、待上传队列、同步记录）。
     SyncState,
     /// 密钥链里的机密（**不落盘**）：只是「哪些 Key 变了」的广播身份，给机密同步用。
@@ -267,6 +269,13 @@ impl DataSourceId {
             },
             // 同步引擎自己的账本：设备 id、对每台设备读到哪、镜像与基线都只对这台设备有意义，
             // 搬到别的设备上反而会让对方以为「这些我都读过了」，所以绝不同步。
+            DataSourceId::LinuxPackageCache => SourceSpec {
+                tier: Local,
+                base: BaseDir::AppCache,
+                rel_path: "linux-package",
+                kind: Dir,
+                describe: "可选的安卓 Linux 组件安装包和续传信息",
+            },
             DataSourceId::SyncState => SourceSpec {
                 tier: Local,
                 base: BaseDir::Config,
@@ -334,6 +343,7 @@ impl DataSourceId {
             | DataSourceId::Previews
             | DataSourceId::SysopenTemp
             | DataSourceId::UpdateCache
+            | DataSourceId::LinuxPackageCache
             | DataSourceId::SyncState
             | DataSourceId::Secrets => None,
         }

@@ -9,6 +9,7 @@ import { formatInteractionSessionLabel } from '@/lib/privacy';
 
 interface InteractionFloatingCapsuleProps {
   interaction: ActiveInteractionPayload;
+  sessionName?: string;
   onExpand: () => void;
   onApprove?: () => void;
   onReject?: () => void;
@@ -18,6 +19,7 @@ interface InteractionFloatingCapsuleProps {
 
 export const InteractionFloatingCapsule: React.FC<InteractionFloatingCapsuleProps> = ({
   interaction,
+  sessionName,
   onExpand,
   onApprove,
   onReject,
@@ -78,7 +80,7 @@ export const InteractionFloatingCapsule: React.FC<InteractionFloatingCapsuleProp
           {/* Context Info (Session name & conversation title) */}
           <div className="flex items-center gap-1 text-caption text-fg-secondary truncate max-w-[240px]">
             <span className="text-fg-secondary truncate">
-              {formatInteractionSessionLabel(interaction.sessionTarget, privacyMode)}
+              {sessionName ?? formatInteractionSessionLabel(interaction.sessionTarget, privacyMode)}
             </span>
             {interaction.conversationTitle && (
               <>

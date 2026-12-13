@@ -76,6 +76,27 @@ describe('transferScheduler', () => {
     } as never);
   });
 
+  it.each(['upload', 'download'] as const)(
+    '重试来自 Agent 的 %s 保留原始 Linux 环境和路径检查',
+    async (kind) => {
+      const method = kind === 'upload' ? sftpUploadStream : sftpDownloadStream;
+      const pending = deferredMock(method as ReturnType<typeof vi.fn>);
+      const linux = { linuxId: 'stable', linuxName: '开发', fromAgent: true };
+      const item = makeItem({
+        kind,
+        linux,
+        taskId: 'task',
+        localPath: '/root/file',
+        originSessionId: 's0',
+      });
+      enqueueTransfer(item);
+      expect(method).toHaveBeenCalledWith('s1', item.remotePath, '/root/file', item.id, linux);
+      pending[0].resolve();
+      await flush();
+      expect(status(item.id)).toBe('done');
+    },
+  );
+
   it('runs upload lane FIFO serially and starts next after resolve', async () => {
     const uploads = deferredMock(sftpUploadStream as ReturnType<typeof vi.fn>);
     const a = makeItem();

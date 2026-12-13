@@ -1,6 +1,6 @@
 import { useEffect, useMemo } from 'react';
 import { Loader2 } from 'lucide-react';
-import { useQuickCommandStore } from '@/stores/quickCommandStore';
+import { commandsForConnection, useQuickCommandStore } from '@/stores/quickCommandStore';
 import { getErrorMessage } from '@/lib/errors';
 import {
   resolveMobileQuickCommands,
@@ -17,6 +17,7 @@ interface MobileQuickCommandBarProps {
   sessionId: string | null;
   /** Reload store on re-show — settings management may have loaded global-only. */
   visible?: boolean;
+  linux?: boolean;
   onError?: (message: string) => void;
 }
 
@@ -25,10 +26,11 @@ export default function MobileQuickCommandBar({
   sessionKey = null,
   sessionId,
   visible = true,
+  linux = false,
   onError,
 }: MobileQuickCommandBarProps) {
-  const storeCommands = useQuickCommandStore((s) => s.commands);
-  const executingId = useQuickCommandStore((s) => s.executingId);
+  const storeCommands = useQuickCommandStore((s) => commandsForConnection(s, sessionKey));
+  const executingId = useQuickCommandStore((s) => sessionId ? s.executingBySession[sessionId] : null);
   const load = useQuickCommandStore((s) => s.load);
   const execute = useQuickCommandStore((s) => s.execute);
 
@@ -38,8 +40,8 @@ export default function MobileQuickCommandBar({
   }, [commandsProp, load, sessionKey, visible]);
 
   const commands = useMemo(
-    () => commandsProp ?? resolveMobileQuickCommands(storeCommands),
-    [commandsProp, storeCommands],
+    () => commandsProp ?? resolveMobileQuickCommands(storeCommands, linux),
+    [commandsProp, storeCommands, linux],
   );
 
   const handleRun = (cmd: MobileQuickCommand) => {

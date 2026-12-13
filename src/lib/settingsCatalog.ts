@@ -18,6 +18,7 @@ export type SettingsPageId =
   | 'appearance'
   | 'notification'
   | 'sync'
+  | 'storage'
   | 'about';
 
 export type SettingsGroupId = 'ai' | 'app' | 'about';
@@ -78,7 +79,7 @@ export const SETTINGS_PAGES: readonly SettingsPage[] = [
   {
     id: 'appearance',
     title: '外观与终端',
-    description: '主题、终端字体、快捷命令与对话显示',
+    description: '连接后默认页、主题、字体与快捷命令',
     group: 'app',
     aliases: ['界面', '外观与显示', '文件传输', '快捷命令'],
   },
@@ -97,6 +98,13 @@ export const SETTINGS_PAGES: readonly SettingsPage[] = [
     aliases: ['跨设备同步', '会话与归档', '会话归档', '聊天历史记录'],
   },
   {
+    id: 'storage',
+    title: '设备存储',
+    description: '空间占用、聊天记录管理与缓存清理',
+    group: 'app',
+    aliases: ['存储空间', '空间占用', '存储位置', '文件夹', '本地文件', '清理缓存', '磁盘占用'],
+  },
+  {
     id: 'about',
     title: '关于',
     description: '版本信息与检查更新',
@@ -104,6 +112,14 @@ export const SETTINGS_PAGES: readonly SettingsPage[] = [
     aliases: [],
   },
 ] as const;
+
+/** Android alone has an optional Debian provider. The shared pages stay in order. */
+export const ANDROID_SETTINGS_PAGES = SETTINGS_PAGES.flatMap<SettingsPage | (Omit<SettingsPage,'id'> & {id:'linux'})>(
+  page => page.id !== 'storage' ? [page] : [page,{
+    id:'linux', title:'本机 Linux', group:'app',
+    description:'Debian 环境、备份与运行组件', aliases:['PRoot','本机操控'],
+  }],
+);
 
 export function getSettingsPage(id: string): SettingsPage | undefined {
   return SETTINGS_PAGES.find((p) => p.id === id);

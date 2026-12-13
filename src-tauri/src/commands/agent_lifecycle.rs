@@ -40,6 +40,8 @@ pub async fn agent_start_task(
         .resolve_llm_history(&conversation_id, &history_snapshot)
         .map_err(|error| AppError::Agent(format!("读取会话历史失败：{error}")))?;
     let spec = AgentSpec {
+        #[cfg(target_os = "android")]
+        linux: state.ssh_manager.linux_for(&session_id).await,
         task_id: task_id.clone(),
         mode,
         // 主任务无审批覆盖：命令确认语义跟随自身 mode。

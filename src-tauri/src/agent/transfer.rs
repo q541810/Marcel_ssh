@@ -36,6 +36,19 @@ pub struct AgentTransferStartPayload {
     pub session_id: String,
     pub file_name: String,
     pub local_path: String,
+    #[cfg(target_os = "android")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub linux_id: Option<String>,
+    #[cfg(target_os = "android")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub linux_name: Option<String>,
+    #[cfg(target_os = "android")]
+    pub from_picker: bool,
+    #[cfg(target_os = "android")]
+    pub origin_session_id: String,
+    #[cfg(target_os = "android")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub target_connection_id: Option<String>,
     pub remote_path: String,
     pub total: u64,
     pub task_id: String,

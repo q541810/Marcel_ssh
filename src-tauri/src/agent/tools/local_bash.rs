@@ -46,8 +46,8 @@ impl LocalBashTool {
         cancel_reason: "本机命令已取消",
         blocked_hint: "请改用更精确的目标路径重试，不要原样重发。",
         timeout_message: local_timeout_message,
-        missing_command: "缺少必填参数 \"command\"：要在这台电脑（运行 Marcel SSH 的本机）上执行的那条命令。补上后重新调用 local_bash。",
-        missing_description: "缺少必填参数 \"description\"：用一句话说清这条命令在这台电脑上做什么、为什么（5-10 字，例如「清理本机下载目录里的旧安装包」）。它会显示在用户看到的审批弹窗上，是用户判断这条命令的依据。补上后重新调用 local_bash。",
+        missing_command: "缺少必填参数 \"command\"：要在本机环境中执行的那条命令。补上后重新调用 local_bash。",
+        missing_description: "缺少必填参数 \"description\"：用一句话说清这条命令在本机环境中做什么、为什么（5-10 字，例如「清理本机下载目录里的旧安装包」）。它会显示在用户看到的审批弹窗上，是用户判断这条命令的依据。补上后重新调用 local_bash。",
         logs_command: false,
     };
 }
@@ -68,6 +68,11 @@ impl AgentTool for LocalBashTool {
         Some(super::CommandHost::Local)
     }
 
+    #[cfg(target_os = "android")]
+    fn description(&self) -> &str {
+        "Run a Bash command in the Debian environment bound to the current task on this phone, starting in /root. Local command risk assessment and approval apply. Use run_in_background for long jobs. A foreground timeout promotes the same process to a background job. Manage it with job_output, job_kill or job_list instead of running the command again."
+    }
+    #[cfg(not(target_os = "android"))]
     fn description(&self) -> &str {
         "Execute a shell command on the user's own computer (this computer, where Marcel SSH \
          runs) — not on the remote server. \
@@ -99,12 +104,17 @@ impl AgentTool for LocalBashTool {
     }
 
     fn parameters_schema(&self) -> serde_json::Value {
+        let command = if cfg!(target_os = "android") {
+            "Bash command to run in the local Debian environment."
+        } else {
+            "Shell command line to execute on this computer (Windows PowerShell 5.1 on Windows — no `&&`/`||`, use `;`; bash login shell on macOS/Linux)."
+        };
         json!({
             "type": "object",
             "properties": {
                 "command": {
                     "type": "string",
-                    "description": "Shell command line to execute on this computer (Windows PowerShell 5.1 on Windows — no `&&`/`||`, use `;`; bash login shell on macOS/Linux)."
+                    "description": command
                 },
                 "run_in_background": {
                     "type": "boolean",
@@ -112,7 +122,7 @@ impl AgentTool for LocalBashTool {
                 },
                 "description": {
                     "type": "string",
-                    "description": "REQUIRED. What this command does on this computer and why, 5-10 words, in the user's language — the same language you write replies in (Chinese-speaking user: 「清理本机下载目录里的旧安装包」; English-speaking user: 'Clean old installers from the local downloads folder'). Do not default to English just because this value lives in a tool call. The user judges the command from it on the approval dialog without reading shell syntax, so make both the action and its purpose concrete. When run_in_background is true it also becomes the job's description."
+                    "description": "REQUIRED. What this command does in the local environment and why, 5-10 words, in the user's language — the same language you write replies in (Chinese-speaking user: 「清理本机下载目录里的旧安装包」; English-speaking user: 'Clean old installers from the local downloads folder'). Do not default to English just because this value lives in a tool call. The user judges the command from it on the approval dialog without reading shell syntax, so make both the action and its purpose concrete. When run_in_background is true it also becomes the job's description."
                 },
                 "timeout_ms": {
                     "type": "integer",
@@ -148,6 +158,8 @@ impl AgentTool for LocalBashTool {
         // subagent 之外构造出来的 ctx 挂的是**当前 SSH 会话**的管理器：那会把命令
         // 打到服务器上，而模型以为在操作本机。所以标记不对就当场失败，绝不执行。
         // 标记由本机子 agent 的 ctx 组装处置 true（见 `ToolContext::with_local_side`）。
+        #[cfg(target_os = "android")]
+        ctx.validate_local_linux()?;
         if !ctx.local_side {
             return Ok(ToolOutput::fail(
                 "local_bash",

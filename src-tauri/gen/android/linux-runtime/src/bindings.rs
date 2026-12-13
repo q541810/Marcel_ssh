@@ -1,0 +1,150 @@
+//! Private Binder socket endpoint for the optional Linux package.
+
+use crate::{image, process, server};
+
+use jni::{
+    objects::{JObject, JString},
+    sys::{jint, jlong, jstring},
+    JNIEnv,
+};
+use std::{
+    collections::HashMap,
+    fs::File,
+    io,
+    os::{fd::FromRawFd, unix::net::UnixStream},
+    path::PathBuf,
+    sync::{Arc, Mutex, OnceLock},
+};
+use tokio::{runtime::Runtime, sync::watch};
+
+static RUNTIME: OnceLock<Runtime> = OnceLock::new();
+static SESSIONS: OnceLock<Mutex<HashMap<PathBuf, watch::Sender<bool>>>> = OnceLock::new();
+
+fn input(env: &mut JNIEnv, value: &JString) -> io::Result<String> {
+    env.get_string(value)
+        .map(|s| s.into())
+        .map_err(io::Error::other)
+}
+
+fn result(env: &mut JNIEnv, status: io::Result<()>) -> jstring {
+    let msg = status.err().map(|e| e.to_string()).unwrap_or_default();
+    env.new_string(msg)
+        .map(|s| s.into_raw())
+        .unwrap_or(std::ptr::null_mut())
+}
+
+// The FD is detached from a ParcelFileDescriptor exactly once. No listening
+// socket, SSH credential, app directory mount or user-supplied executable.
+#[no_mangle]
+pub extern "system" fn Java_com_marcel_ssh_linux_LinuxService_nativeOpen(
+    mut env: JNIEnv,
+    _: JObject,
+    root: JString,
+    tmp: JString,
+    lib: JString,
+    timezone: JString,
+    fd: jint,
+) -> jstring {
+    let socket = unsafe { UnixStream::from_raw_fd(fd) };
+    let status = (|| {
+        socket.set_nonblocking(true)?;
+        let guest = Arc::new(process::Guest {
+            root: PathBuf::from(input(&mut env, &root)?),
+            tmp: input(&mut env, &tmp)?.into(),
+            libs: input(&mut env, &lib)?.into(),
+            timezone: input(&mut env, &timezone)?,
+        });
+        let mut registry = SESSIONS
+            .get_or_init(Default::default)
+            .lock()
+            .map_err(|_| io::Error::other("进程服务不可用"))?;
+        let stop = registry
+            .entry(guest.root.clone())
+            .or_insert_with(|| watch::channel(false).0)
+            .subscribe();
+        if *stop.borrow() {
+            return Err(io::Error::other("环境正在停止，请稍后重试"));
+        }
+        let rt = RUNTIME.get_or_init(|| {
+            tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
+                .enable_all()
+                .build()
+                .expect("runtime")
+        });
+        rt.spawn(server::serve(guest, socket, stop));
+        Ok(())
+    })();
+    result(&mut env, status)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_marcel_ssh_linux_LinuxService_nativeStop(
+    mut env: JNIEnv,
+    _: JObject,
+    root: JString,
+) -> jstring {
+    let status = (|| {
+        let root = PathBuf::from(input(&mut env, &root)?);
+        let mut registry = SESSIONS
+            .get_or_init(Default::default)
+            .lock()
+            .map_err(|_| io::Error::other("进程服务不可用"))?;
+        if let Some(signal) = registry.get(&root) {
+            // A timeout leaves the drain in the registry for a subsequent stop.
+            signal.send_replace(true);
+            if let Some(rt) = RUNTIME.get() {
+                rt.block_on(async {
+                    tokio::time::timeout(std::time::Duration::from_secs(5), signal.closed())
+                        .await
+                        .map_err(|_| io::Error::other("仍有任务正在结束，请稍后再试"))
+                })?;
+            }
+            registry.remove(&root);
+        }
+        Ok(())
+    })();
+    result(&mut env, status)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_marcel_ssh_linux_LinuxService_nativeImage(
+    mut env: JNIEnv,
+    _: JObject,
+    action: JString,
+    root: JString,
+    fd: jint,
+    offset: jlong,
+    length: jlong,
+) -> jstring {
+    let file = (fd >= 0).then(|| unsafe { File::from_raw_fd(fd) });
+    let status = (|| {
+        let root = PathBuf::from(input(&mut env, &root)?);
+        let action = input(&mut env, &action)?;
+        if action == "delete" {
+            if root.try_exists()? {
+                std::fs::remove_dir_all(&root)?;
+            }
+            return Ok(());
+        }
+        let mut file = file.ok_or_else(|| io::Error::other("未选择文件"))?;
+        match action.as_str() {
+            "create" => image::install(&root, &mut file, offset, length),
+            "restore" => image::restore(&root, &mut file),
+            "backup" => image::backup(&root, &mut file),
+            _ => Err(io::Error::other("未知的环境操作")),
+        }
+    })();
+    result(&mut env, status)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_marcel_ssh_linux_LinuxService_nativeSize(
+    mut env: JNIEnv,
+    _: JObject,
+    root: JString,
+) -> jlong {
+    input(&mut env, &root)
+        .map(|p| image::size(std::path::Path::new(&p)) as jlong)
+        .unwrap_or(-1)
+}

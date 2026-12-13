@@ -53,6 +53,7 @@ export function formatInteractionSessionLabel(
   privacyMode: boolean,
 ): string {
   if (!target) return 'SSH 会话';
+  if (target.port === 0) return privacyMode ? '本机 Linux' : `本机 · ${target.host}`;
   return formatConnLabel(target.username, target.host, target.port, privacyMode);
 }
 

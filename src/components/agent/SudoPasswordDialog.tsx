@@ -11,9 +11,11 @@ import { registerBackHandler } from "@/lib/backHandler";
 
 export default function SudoPasswordDialog({
   interaction,
+  sessionName,
   onMinimize,
 }: {
   interaction: ActiveInteractionPayload;
+  sessionName?: string;
   onMinimize: () => void;
 }) {
   const [password, setPassword] = useState("");
@@ -54,7 +56,7 @@ export default function SudoPasswordDialog({
         <div className="flex items-start gap-2 text-body text-fg-secondary">
           <div className="min-w-0 flex-1 break-words">
             <p>
-              {formatInteractionSessionLabel(
+              {sessionName ?? formatInteractionSessionLabel(
                 interaction.sessionTarget,
                 privacyMode,
               )}
