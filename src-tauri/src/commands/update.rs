@@ -1,5 +1,8 @@
-use std::time::Duration;
+use std::future::Future;
+use std::time::{Duration, Instant};
 
+use futures::{stream::FuturesUnordered, StreamExt};
+use parking_lot::Mutex;
 use serde::Serialize;
 use tauri_plugin_shell::ShellExt;
 
@@ -251,12 +254,11 @@ pub async fn open_external_url(app: tauri::AppHandle, url: String) -> Result<(),
 }
 
 /// 检查源列表：GitHub raw 为主，jsDelivr 各入口为国内网络 fallback。
-/// **并发拉取全部源、取版本最高者**（不是「第一个成功者生效」，原因见
-/// `check_for_update`）。
+/// 主应用并发请求所有源，只在 `collect_releases` 收到的候选里取最高版本。
 ///
 /// **为什么列多个 jsDelivr 域名**：jsDelivr 是一组指向不同边缘节点的入口域名
-/// —— `cdn` 走 Cloudflare、`fastly` 走 Fastly、`gcore` 走 GCore。它们返回同一份
-/// 缓存内容，但**在部分国内网络上只有个别入口通**。实测（2026-10-11，国内线路）：
+/// —— `cdn` 走 Cloudflare、`fastly` 走 Fastly、`gcore` 走 GCore。
+/// **在部分国内网络上只有个别入口通**。实测（2026-10-11，国内线路）：
 /// `cdn` 与 `raw.githubusercontent` 双双超时，`fastly` 1.4s、`gcore` 0.6s 正常。
 /// 只挂一个 jsDelivr 入口等于「有兜底但兜底本身也会挂」。
 /// （jsDelivr 官方文档声明根端点是 `cdn.jsdelivr.net`，另几个域名未列入文档，
@@ -269,8 +271,7 @@ pub async fn open_external_url(app: tauri::AppHandle, url: String) -> Result<(),
 /// CDN、无缓存，所以覆盖快的是它；jsDelivr 作为兜底，晚几个小时拿到新版本
 /// 可以接受。**注意各入口的缓存互相独立**：同一时刻可能有的已是新版、有的还是
 /// 12 小时前的旧版（实测 2026-10-18 发 v1.8.0 时 `fastly`/`gcore` 已更新而
-/// `cdn`/`testingcf` 仍是 v1.7.2）——所以必须并发取最高版本，不能「第一个成功
-/// 者生效」，否则只要第一个入口是旧缓存，后面的新内容就永远轮不到。
+/// `cdn`/`testingcf` 仍是 v1.7.2）。只看最快一份很容易漏掉刚发布的新版。
 pub const CHECK_URLS: &[&str] = &[
     "https://raw.githubusercontent.com/q541810/Marcel_ssh/main/latest.json",
     "https://cdn.jsdelivr.net/gh/q541810/Marcel_ssh@main/latest.json",
@@ -279,29 +280,32 @@ pub const CHECK_URLS: &[&str] = &[
     "https://testingcf.jsdelivr.net/gh/q541810/Marcel_ssh@main/latest.json",
 ];
 
-/// 拉取并解析 latest.json（command 与后台调度器共用入口）。
-///
-/// **并发拉取全部检查源，取版本最高的那份。** 检查源之间不是「同一份内容的多个
-/// 副本」：jsDelivr 的分支缓存由各个边缘节点独立维护，同一时刻可能有的已是新版、
-/// 有的还是 12 小时前的旧版。所以只能全拉回来再比版本 —— 逐源尝试、第一个成功者
-/// 生效的写法，在国内线路上（raw 常不可达）会停在第一个 jsDelivr 入口的旧缓存上
-/// 直接返回旧版本，后面明明有新版的入口根本轮不到，用户得等到该边缘节点缓存过期。
-///
-/// 取「版本最高」即真值：旧源只可能报出**更旧**的版本（`latest.json` 是我们自己
-/// 仓库里的文件，不存在「某些源报出更新的版本」这种需要分辨真伪的情况）。就算镜像
-/// 被完全接管也换不来一次安装：桌面包另有 sha256 + minisign 验签、安卓包由系统
-/// 安装器强制校验签名，镜像与实际内容从来不需要被信任 —— 同
-/// `commands/market.rs` 的 `market_list`。
-pub(crate) async fn fetch_documents(
-    name: &'static str,
-) -> Result<Vec<Result<serde_json::Value, String>>, AppError> {
+type DocumentResult = Result<serde_json::Value, String>;
+
+/// 连续检查和下载前复查复用连接，每轮仍在线取清单。定期重建以跟上桌面系统代理变化。
+fn check_client() -> Result<reqwest::Client, AppError> {
+    static CLIENT: Mutex<Option<(Instant, reqwest::Client)>> = Mutex::new(None);
+    let mut cached = CLIENT.lock();
+    if let Some((created, client)) = cached.as_ref() {
+        if created.elapsed() < Duration::from_secs(60) {
+            return Ok(client.clone());
+        }
+    }
     let client = reqwest::Client::builder()
         .connect_timeout(Duration::from_secs(10))
         .timeout(Duration::from_secs(15))
         .user_agent(concat!("Marcel-SSH/", env!("CARGO_PKG_VERSION")))
         .build()
         .map_err(|e| AppError::Update(format!("无法创建 HTTP 客户端: {}", e)))?;
+    *cached = Some((Instant::now(), client.clone()));
+    Ok(client)
+}
 
+/// 主应用和 Android 可选组件共用请求入口，分别按各自的清单格式筛选结果。
+fn document_requests(
+    name: &'static str,
+) -> Result<impl Iterator<Item = impl Future<Output = DocumentResult>>, AppError> {
+    let client = check_client()?;
     // 测试钩子：本地模拟更新源时用环境变量覆盖检查地址，配合
     // `scripts/update-test-source.mjs` 在开发机上跑通整条更新链路。
     //
@@ -318,9 +322,7 @@ pub(crate) async fn fetch_documents(
     #[cfg(not(debug_assertions))]
     let check_urls: Vec<String> = CHECK_URLS.iter().map(|s| s.to_string()).collect();
 
-    // 并发拉全部源，单个源失败不影响其它源（`join_all` 保留输入顺序，
-    // 所以「最后错误」仍是确定的那一条，不随完成先后抖动）。
-    let fetches = check_urls.iter().map(|url| {
+    Ok(check_urls.into_iter().map(move |url| {
         let url = url.replace("latest.json", name);
         let client = client.clone();
         async move {
@@ -338,17 +340,60 @@ pub(crate) async fn fetch_documents(
             })?;
             Ok(latest)
         }
-    });
+    }))
+}
 
-    Ok(futures::future::join_all(fetches).await)
+/// 可选 Linux 组件要按设备 ABI 和协议选包，不能用主应用的版本号判断清单是否可用。
+#[cfg(target_os = "android")]
+pub(crate) async fn fetch_documents(name: &'static str) -> Result<Vec<DocumentResult>, AppError> {
+    Ok(futures::future::join_all(document_requests(name)?).await)
+}
+
+const MAX_VALID_SOURCES: usize = 3;
+const MIRROR_GRACE: Duration = Duration::from_secs(1);
+
+/// 仅本平台的有效版本占名额。第一份到达前保留原请求超时，之后只开一次等待窗口。
+/// 收满或到期就丢弃剩余请求，较慢的源即使更新也要等下轮再检查。
+async fn collect_releases(
+    requests: impl Iterator<Item = impl Future<Output = DocumentResult>>,
+    is_android: bool,
+) -> Vec<Result<LatestRelease, String>> {
+    let mut pending: FuturesUnordered<_> = requests
+        .enumerate()
+        .map(|(index, request)| async move { (index, request.await) })
+        .collect();
+    let mut results = Vec::new();
+    let mut valid = 0;
+    let mut deadline = None;
+    while valid < MAX_VALID_SOURCES {
+        let next = match deadline {
+            None => pending.next().await,
+            Some(until) => tokio::select! {
+                biased;
+                _ = tokio::time::sleep_until(until) => break,
+                next = pending.next() => next,
+            },
+        };
+        let Some((index, doc)) = next else { break };
+        let release = doc.map(|doc| release_from(&doc, is_android));
+        if release
+            .as_ref()
+            .is_ok_and(|r| semver::Version::parse(&r.version).is_ok())
+        {
+            valid += 1;
+            deadline.get_or_insert_with(|| tokio::time::Instant::now() + MIRROR_GRACE);
+        }
+        results.push((index, release));
+    }
+    // 按到达顺序收集，仍按配置顺序处理同版本平局、畸形清单兜底和最后一条错误。
+    results.sort_unstable_by_key(|(index, _)| *index);
+    results.into_iter().map(|(_, release)| release).collect()
 }
 
 pub async fn check_for_update() -> Result<LatestRelease, AppError> {
-    let sources = fetch_documents("latest.json").await?;
-    let versions = sources
-        .into_iter()
-        .map(|r| r.map(|doc| release_from(&doc, cfg!(target_os = "android"))));
-    let (best, last_err) = select_freshest(versions.collect());
+    let requests = document_requests("latest.json")?;
+    let versions = collect_releases(requests, cfg!(target_os = "android")).await;
+    let (best, last_err) = select_freshest(versions);
     if let Some(best) = best {
         return Ok(best);
     }
@@ -837,6 +882,65 @@ mod tests {
                 url
             );
         }
+    }
+
+    async fn delayed_source(ms: u64, doc: DocumentResult) -> DocumentResult {
+        tokio::time::sleep(Duration::from_millis(ms)).await;
+        doc
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn check_stops_at_third_valid_source_in_completion_order() {
+        let start = tokio::time::Instant::now();
+        let requests = [
+            (900, "1.12.0"),
+            (300, "1.10.0"),
+            (100, "1.9.0"),
+            (400, "1.11.0"),
+            (200, "1.9.0"),
+        ]
+        .into_iter()
+        .map(|(ms, version)| delayed_source(ms, Ok(json!({"version": version}))));
+        let releases = collect_releases(requests, false).await;
+        assert_eq!(releases.len(), 3);
+        assert_eq!(start.elapsed(), Duration::from_millis(300));
+        assert_eq!(select_freshest(releases).0.unwrap().version, "1.10.0");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn check_grace_starts_at_first_valid_platform_version_and_never_resets() {
+        let start = tokio::time::Instant::now();
+        let requests = [
+            delayed_source(50, Err("超时".into())),
+            delayed_source(
+                100,
+                Ok(json!({"version":"9.0.0","android":{"version":"dev"}})),
+            ),
+            delayed_source(2000, Ok(json!({"android":{"version":"1.0.0"}}))),
+            delayed_source(2900, Ok(json!({"android":{"version":"1.1.0"}}))),
+            delayed_source(3200, Ok(json!({"android":{"version":"1.2.0"}}))),
+        ];
+        let releases = collect_releases(requests.into_iter(), true).await;
+        assert_eq!(start.elapsed(), Duration::from_secs(3));
+        assert_eq!(select_freshest(releases).0.unwrap().version, "1.1.0");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn check_exhausted_sources_return_immediately_in_configured_order() {
+        let start = tokio::time::Instant::now();
+        let only = delayed_source(100, Ok(json!({"version":"1.0.0"})));
+        let releases = collect_releases(std::iter::once(only), false).await;
+        assert_eq!(start.elapsed(), Duration::from_millis(100));
+        assert_eq!(select_freshest(releases).0.unwrap().version, "1.0.0");
+
+        let failed = [
+            delayed_source(2000, Err("首源失败".into())),
+            delayed_source(100, Err("末源失败".into())),
+        ];
+        let releases = collect_releases(failed.into_iter(), false).await;
+        let (best, last_err) = select_freshest(releases);
+        assert!(best.is_none());
+        assert_eq!(last_err.as_deref(), Some("末源失败"));
     }
 
     /// 回归（2026-10-18，发 v1.8.0 当天撞上）：**旧缓存的源排在前面时，

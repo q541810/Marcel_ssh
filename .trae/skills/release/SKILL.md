@@ -164,7 +164,7 @@ gh release list
   - 三个字段（`installer_url`/`sha256`/`size`）齐全时才走「后台下载 → 一键安装」；缺任一自动降级为「提示跳浏览器」
   - 客户端只在**非计量网络**（Wi-Fi/以太网）下自动后台下载；移动数据下不自动下载（用户可在提示里点「后台下载」主动走流量）
 - **更新说明 `notes`**（Markdown 原文，与本版 GitHub Release 描述一致）：顶层 `notes` 属于桌面那一版，`android.notes` 属于安卓那一版——和版本号放在同一个对象里，哪个平台发版就写哪个。客户端在「发现新版本 / 已下载就绪 / 设置页检查更新」里显示它，缺失时只提示版本号（旧版清单完全兼容）。**不要手改 JSON**（多行文字的转义极易写错），用第 7 步的脚本写入；漏写会被 `cargo test --lib commands::update` 里读仓库 `latest.json` 的那条测试拦下
-- **检查源**：客户端依次尝试 GitHub raw 和 jsDelivr（`cdn.jsdelivr.net/gh/q541810/Marcel_ssh@main/latest.json`），raw 不通时 jsDelivr 兜底。jsDelivr 对 main 分支有数小时缓存，发布 latest.json 后可主动刷新缓存：`curl https://purge.jsdelivr.net/gh/q541810/Marcel_ssh@main/latest.json`
+- **检查源**包括 GitHub raw 和 jsDelivr 的多个入口。客户端并发请求各源，收到本平台第 3 份有效版本或距首份有效版本满 1 秒就停止等待，取已收到的最高版本。若只有较慢的源已同步新版，本轮可能查不到。jsDelivr 对 main 分支有数小时缓存，发布 latest.json 后可主动刷新缓存：`curl https://purge.jsdelivr.net/gh/q541810/Marcel_ssh@main/latest.json`
 
 #### 版本号规则（语义化版本）
 

@@ -25,6 +25,10 @@ const DOCS = import.meta.glob(
 
 const STALE_PHRASES: { pattern: RegExp; current: string }[] = [
   {
+    pattern: /客户端依次尝试 GitHub raw 和 jsDelivr|只能全拉回来再比版本|检查更新必须等所有源返回/,
+    current: '主应用并发检查各源，收到 3 份有效版本或首份有效版本到达 1 秒后停止等待，取已收到的最高版本。',
+  },
+  {
     pattern: /手机端只有一个 xterm|移动端(无|没有)传输中心|upload\/download 仍为桌面专属工具|桌面支持多标签，还能查看进程|Android 没有本机文件上传\/下载|Android 仍可手动用 SFTP 传文件|\|\s*Agent 本机工具\s*\|\s*支持\s*\|\s*不提供\s*\|/,
     current: 'Android 支持多会话。内置 Agent 可在安装并准备好本机 Linux 后使用本机工具，对外 MCP 不提供手机文件传输。',
   },
