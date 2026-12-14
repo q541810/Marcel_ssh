@@ -7,6 +7,7 @@ interface Workspace {
   deck: SessionDeck;
   panel: { connection?: string; close?: string } | null;
   listing: boolean;
+  fileView?: { owner: string; target: string };
   reconnectId?: string;
   show: (panel?: Workspace['panel']) => void;
   update: (id: string, changes: Partial<MobileTabInfo>) => void;
@@ -63,7 +64,8 @@ export function activateMobileSession(id: string, page?: MobileTabId) {
   if (!store.sessions[id]) return;
   const { deck, show } = useMobileSessions.getState();
   show(null);
-  useMobileSessions.setState({ listing: false });
+  // 即使点的是当前会话，明确选择标签也应退出临时浏览的其他位置。
+  useMobileSessions.setState({ listing: false, fileView: undefined });
   store.setActiveSession(id);
   window.dispatchEvent(new Event('mobile:leave-connections'));
   requestMobileTab(page ?? deck.tabs[id]?.page ?? 'terminal');

@@ -76,6 +76,27 @@ describe('transferScheduler', () => {
     } as never);
   });
 
+  it.each(['upload', 'download'] as const)('跨会话 %s 绑定两端原始会话，不随当前页面切换', async (kind) => {
+    const method = kind === 'upload' ? sftpUploadStream : sftpDownloadStream;
+    const pending = deferredMock(method as ReturnType<typeof vi.fn>);
+    const peer = { peerId: 's2', peerName: '资料机' };
+    useSessionStore.setState({
+      activeSessionId: 's3',
+      sessions: Object.fromEntries(['s1', 's2', 's3'].map((id) => [id, { id, status: 'connected' }])),
+    } as never);
+    const item = makeItem({ kind, peer, localPath: '/资料/file' });
+    enqueueTransfer(item);
+    expect(method).toHaveBeenCalledWith('s1', item.remotePath, '/资料/file', item.id, peer);
+    const queued = makeItem({ kind, peer });
+    enqueueTransfer(queued);
+    useSessionStore.setState({ sessions: { s1: { id: 's1', status: 'connected' } } } as never);
+    pending[0].resolve();
+    await flush();
+    expect(status(item.id)).toBe('done');
+    expect(status(queued.id)).toBe('error');
+    expect(method).toHaveBeenCalledTimes(1);
+  });
+
   it.each(['upload', 'download'] as const)(
     '重试来自 Agent 的 %s 保留原始 Linux 环境和路径检查',
     async (kind) => {

@@ -1,4 +1,4 @@
-import type { LinuxEndpoint } from '@/lib/transferStatus';
+import { transferLocation, type TransferEndpoint } from '@/lib/transferStatus';
 import { useCallback } from 'react';
 import { open } from '@tauri-apps/plugin-dialog';
 import { enqueueTransfer, createTransferId } from '@/stores/transferScheduler';
@@ -22,7 +22,7 @@ export function useSftpUpload(sessionId: string, remotePath: string) {
       fileName: string,
       targetPath: string,
       onFinished?: () => void,
-      linux?: LinuxEndpoint,
+      endpoint?: TransferEndpoint,
     ) => {
       enqueueTransfer(
         {
@@ -31,7 +31,7 @@ export function useSftpUpload(sessionId: string, remotePath: string) {
           sessionId,
           fileName,
           localPath,
-          ...(linux && { linux }),
+          ...transferLocation(endpoint),
           remotePath: targetPath,
           written: 0,
           total: 0,

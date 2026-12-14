@@ -214,7 +214,7 @@ impl ToolContext {
                 if let Some(obj) = meta.as_object_mut() {
                     obj.insert(
                         "linuxEnvironment".into(),
-                        serde_json::json!({"id":env.id,"name":env.name}),
+                        serde_json::json!({"id":env.id,"name":env.name,"phoneMounted":env.phone_mounted}),
                     );
                 }
             }

@@ -1,0 +1,372 @@
+import { useEffect, useRef, useState } from 'react';
+import {
+  ArrowUp,
+  Check,
+  ChevronRight,
+  Eye,
+  EyeOff,
+  Folder,
+  Loader2,
+  RefreshCw,
+} from 'lucide-react';
+import { getErrorMessage } from '@/lib/errors';
+import { formatSize } from '@/lib/sftp-helpers';
+import { compareFileNames, sortFileEntries } from '@/lib/sftpFileOpen';
+import { resolveHomeFallback } from '@/lib/sftpHomeFallback';
+import { phoneFolders, sftpListDir, type LinuxEnvironment, type PhoneFolder } from '@/lib/tauri';
+import type { PeerEndpoint, TransferEndpoint } from '@/lib/transferStatus';
+import type { SftpFileEntry } from '@/lib/types';
+import { isLinuxMount, joinRemotePath, parentPath } from './filesUi';
+import FileEntryIcon from './FileEntryIcon';
+import MobilePathBar from './MobilePathBar';
+import MobileSheet from './ui/MobileSheet';
+
+export type FileLocation =
+  | { kind: 'linux'; env: LinuxEnvironment }
+  | { kind: 'peer'; peer: PeerEndpoint }
+  | { kind: 'phone'; folder: PhoneFolder };
+
+export type TransferSelection = TransferEndpoint & {
+  path: string;
+  name: string;
+};
+type Props = {
+  location: FileLocation;
+  sessionId: string;
+  initialPath?: string;
+  onClose: () => void;
+} & (
+  | { mode: 'directory'; onDirectory: (path: string) => void }
+  | { mode: 'open'; onPick: (file: TransferSelection) => void; copyTo?: string }
+  | {
+      mode: 'save';
+      onPick: (file: TransferSelection) => void;
+      defaultName: string;
+    }
+);
+
+type Item = {
+  id: string;
+  name: string;
+  directory: boolean;
+  size?: number;
+  sftp?: SftpFileEntry;
+};
+type Listing = { entries: Item[]; writable: boolean };
+const row =
+  'pressable flex min-h-12 w-full items-center gap-3 px-4 py-3 text-left text-body text-fg active:bg-state-soft disabled:opacity-45';
+
+async function list(
+  kind: FileLocation['kind'],
+  id: string,
+  sessionId: string,
+  path: string,
+  entry?: string,
+): Promise<Listing> {
+  if (kind === 'phone') {
+    const result = await phoneFolders({
+      op: 'children',
+      id,
+      entry,
+    });
+    return {
+      ...result,
+      entries: result.entries.sort(
+        (a, b) => Number(b.directory) - Number(a.directory) || compareFileNames(a.name, b.name),
+      ),
+    };
+  }
+  const files =
+    kind === 'peer' ? await sftpListDir(id, path) : await sftpListDir(sessionId, path, id);
+  return {
+    writable: true,
+    entries: sortFileEntries(
+      files.filter((e) => e.name !== '.' && e.name !== '..' && (e.is_dir || e.is_file)),
+    ).map((e) => ({
+      id: e.name,
+      name: e.name,
+      directory: e.is_dir,
+      size: e.size,
+      sftp: e,
+    })),
+  };
+}
+
+/** 手机目录仅按授权返回的 ID 逐级进入。显示名和面包屑都不能拼成一个访问路径。 */
+export default function MobileFileBrowser(props: Props) {
+  const { location, sessionId, onClose, mode } = props;
+  const phone = location.kind === 'phone';
+  const title = phone
+    ? location.folder.name
+    : location.kind === 'peer'
+      ? location.peer.peerName
+      : location.env.name;
+  const [path, setPath] = useState(
+    props.initialPath ?? (location.kind === 'linux' ? '/root' : '/'),
+  );
+  const [stack, setStack] = useState<Item[]>([]);
+  const [listing, setListing] = useState<Listing>();
+  const [error, setError] = useState('');
+  const [hidden, setHidden] = useState(false);
+  const [name, setName] = useState(props.mode === 'save' ? props.defaultName : '');
+  const [reload, setReload] = useState(0);
+  const [busy, setBusy] = useState(false);
+  const submitted = useRef(false);
+  const first = useRef(true);
+  const entry = stack[stack.length - 1]?.id;
+  const id = phone
+    ? location.folder.id
+    : location.kind === 'peer'
+      ? location.peer.peerId
+      : location.env.id;
+  const mounted = (candidate: string) =>
+    mode === 'directory' && location.kind === 'linux' && isLinuxMount(location.env, candidate);
+  const outsideGuest = mounted(path);
+
+  useEffect(() => {
+    let stale = false;
+    setError('');
+    setListing(undefined);
+    if (outsideGuest) {
+      setError('这是挂载目录，请选择保存在 Debian 里的文件夹');
+      return;
+    }
+    void list(location.kind, id, sessionId, path, entry)
+      .then((items) => {
+        if (stale) return;
+        first.current = false;
+        setListing(items);
+      })
+      .catch(async (err) => {
+        if (stale) return;
+        if (location.kind === 'peer' && first.current) {
+          const home = await resolveHomeFallback(id, path);
+          if (stale) return;
+          first.current = false;
+          if (home) {
+            setPath(home);
+            return;
+          }
+        }
+        setError(getErrorMessage(err));
+      });
+    return () => {
+      stale = true;
+    };
+  }, [location.kind, id, path, entry, sessionId, reload, outsideGuest]);
+
+  const navigate = (next: string) => {
+    if (next !== path) {
+      setListing(undefined);
+      setPath(next);
+    }
+  };
+  const phoneNavigate = (next: Item[]) => {
+    setListing(undefined);
+    setStack(next);
+  };
+  async function choose(item?: Item, view = false) {
+    if (submitted.current || props.mode === 'directory' || !listing) return;
+    const fileName = item?.name ?? name;
+    if (location.kind !== 'phone') {
+      const endpoint =
+        location.kind === 'peer' ? location.peer : { linuxId: location.env.id, linuxName: title };
+      props.onPick({
+        ...endpoint,
+        path: joinRemotePath(path, fileName),
+        name: fileName,
+      });
+      return;
+    }
+    submitted.current = true;
+    setBusy(true);
+    setError('');
+    try {
+      if (view && item) {
+        await phoneFolders({ op: 'view', id, entry: item.id });
+        return;
+      }
+      const file = item
+        ? await phoneFolders({ op: 'select', id, entry: item.id })
+        : await phoneFolders({ op: 'create', id, entry, name });
+      props.onPick({ phoneFolder: title, path: file.uri, name: file.name });
+    } catch (err) {
+      setError(getErrorMessage(err));
+    } finally {
+      submitted.current = false;
+      setBusy(false);
+    }
+  }
+  const visible = listing?.entries.filter(
+    (e) =>
+      (hidden || !e.name.startsWith('.')) &&
+      (mode !== 'directory' ||
+        (e.directory && !e.sftp?.is_symlink && !mounted(joinRemotePath(path, e.name)))),
+  );
+  const conflict = listing?.entries.some((e) => e.name === name);
+  const invalid =
+    !name.trim() || /[/\\]/.test(name) || name.includes('\0') || name === '.' || name === '..';
+  const readOnly = mode === 'save' && listing && !listing.writable;
+  return (
+    <MobileSheet
+      open
+      title={title}
+      onClose={onClose}
+      dismissible={!busy}
+      footer={
+        props.mode !== 'open' && (
+          <div className="space-y-2">
+            {mode === 'save' && (
+              <>
+                <input
+                  className="field w-full"
+                  value={name}
+                  aria-label="保存为"
+                  onChange={(e) => setName(e.target.value)}
+                  disabled={busy}
+                  spellCheck={false}
+                />
+                {readOnly ? (
+                  <p className="text-caption text-amber-400">当前文件夹只读，请选择其他位置</p>
+                ) : conflict ? (
+                  <p className="text-caption text-amber-400">已有同名文件，请改个名字</p>
+                ) : (
+                  invalid && <p className="text-caption text-amber-400">请输入有效的文件名</p>
+                )}
+              </>
+            )}
+            <button
+              type="button"
+              disabled={
+                busy ||
+                outsideGuest ||
+                !listing ||
+                (mode === 'save' && (invalid || conflict || readOnly))
+              }
+              onClick={() => (props.mode === 'directory' ? props.onDirectory(path) : void choose())}
+              className="pressable flex w-full items-center justify-center gap-1 rounded-xl bg-indigo-600 py-3 text-body font-medium text-white disabled:opacity-40"
+            >
+              <Check size={17} />
+              {mode === 'directory' ? '选择这个文件夹' : '保存到这里'}
+            </button>
+          </div>
+        )
+      }
+    >
+      <div className="min-h-52 pb-3">
+        <div className="flex items-center gap-1 px-3 pb-2">
+          <button
+            type="button"
+            className="hit-area p-2 disabled:opacity-35"
+            aria-label="上级目录"
+            disabled={busy || (phone ? stack.length === 0 : path === '/')}
+            onClick={() => (phone ? phoneNavigate(stack.slice(0, -1)) : navigate(parentPath(path)))}
+          >
+            <ArrowUp size={17} />
+          </button>
+          {phone ? (
+            <span className="min-w-0 flex-1 truncate text-meta text-fg-secondary" dir="auto">
+              {[title, ...stack.map((e) => e.name)].join(' › ')}
+            </span>
+          ) : (
+            <MobilePathBar currentPath={path} onNavigate={navigate} />
+          )}
+          <button
+            type="button"
+            className="hit-area p-2 text-fg-secondary"
+            disabled={busy}
+            aria-label="刷新目录"
+            onClick={() => setReload((v) => v + 1)}
+          >
+            <RefreshCw size={16} />
+          </button>
+          <button
+            type="button"
+            className="hit-area p-2 text-fg-secondary"
+            aria-label={hidden ? '隐藏点文件' : '显示点文件'}
+            onClick={() => setHidden(!hidden)}
+          >
+            {hidden ? <EyeOff size={17} /> : <Eye size={17} />}
+          </button>
+        </div>
+        {props.mode === 'open' && props.copyTo && (
+          <p className="break-all px-4 pb-2 text-meta text-fg-secondary">
+            点文件复制到 {props.copyTo}
+          </p>
+        )}
+        {error && (
+          <div role="alert" className="p-4 text-meta text-red-400">
+            {error}
+            <button
+              type="button"
+              className="ml-2 text-indigo-400"
+              onClick={() => setReload((v) => v + 1)}
+            >
+              重试
+            </button>
+          </div>
+        )}
+        {!listing && !error && (
+          <Loader2 className="mx-auto my-8 animate-spin text-indigo-400" aria-label="读取中" />
+        )}
+        {visible?.length === 0 && (
+          <div className="p-4 text-center text-meta text-fg-tertiary">
+            {mode === 'directory' ? '没有可见的子文件夹' : '没有可见文件'}
+          </div>
+        )}
+        {visible?.map((e) => (
+          <div key={e.id} className="flex items-center">
+            <button
+              type="button"
+              className={`${row} min-w-0 flex-1`}
+              disabled={busy || (mode === 'save' && !e.directory)}
+              onClick={() =>
+                e.directory
+                  ? phone
+                    ? phoneNavigate([...stack, e])
+                    : navigate(joinRemotePath(path, e.name))
+                  : void choose(e)
+              }
+            >
+              {e.directory ? (
+                <Folder size={18} className="shrink-0 text-indigo-400" />
+              ) : (
+                <FileEntryIcon
+                  entry={
+                    e.sftp ?? {
+                      name: e.name,
+                      is_dir: false,
+                      is_file: true,
+                      is_symlink: false,
+                      size: e.size ?? 0,
+                      mode: 0,
+                    }
+                  }
+                />
+              )}
+              <span className="min-w-0 flex-1 break-all">{e.name}</span>
+              {e.directory ? (
+                <ChevronRight size={15} className="shrink-0 text-fg-tertiary" />
+              ) : (
+                e.size != null && (
+                  <span className="text-caption text-fg-tertiary">{formatSize(e.size)}</span>
+                )
+              )}
+            </button>
+            {phone && mode === 'open' && !e.directory && (
+              <button
+                type="button"
+                disabled={busy}
+                className="pressable hit-area mr-3 rounded-lg bg-fill px-2.5 py-1.5 text-caption text-fg"
+                aria-label={`打开 ${e.name}`}
+                onClick={() => void choose(e, true)}
+              >
+                打开
+              </button>
+            )}
+          </div>
+        ))}
+      </div>
+    </MobileSheet>
+  );
+}

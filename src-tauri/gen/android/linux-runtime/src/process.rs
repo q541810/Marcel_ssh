@@ -21,6 +21,7 @@ pub struct Guest {
     pub tmp: PathBuf,
     pub libs: PathBuf,
     pub timezone: String,
+    pub phone: Option<String>,
 }
 
 pub enum Request {
@@ -40,29 +41,32 @@ impl Guest {
             .env("PROOT_TMP_DIR", &self.tmp)
             .env("TMPDIR", &self.tmp)
             .args(["--kill-on-exit", "--link2symlink", "--sysvipc", "-0", "-r"])
-            .arg(&self.root)
-            .args([
-                "-b",
-                "/dev",
-                "-b",
-                "/proc",
-                "-b",
-                "/sys",
-                "-w",
-                "/root",
-                "/usr/bin/env",
-                "-i",
-                "HOME=/root",
-                "USER=root",
-                "LOGNAME=root",
-                "SHELL=/bin/bash",
-                "TERM=xterm-256color",
-                "LANG=C.UTF-8",
-                "TMPDIR=/tmp",
-                "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
-            ])
-            .arg(format!("TZ={}", self.timezone));
-        // Never interpolate into a second shell. No Android storage mount.
+            .arg(&self.root);
+        if let Some(phone) = &self.phone {
+            cmd.arg("-b").arg(format!("{phone}:/mnt/phone!"));
+        }
+        cmd.args([
+            "-b",
+            "/dev",
+            "-b",
+            "/proc",
+            "-b",
+            "/sys",
+            "-w",
+            "/root",
+            "/usr/bin/env",
+            "-i",
+            "HOME=/root",
+            "USER=root",
+            "LOGNAME=root",
+            "SHELL=/bin/bash",
+            "TERM=xterm-256color",
+            "LANG=C.UTF-8",
+            "TMPDIR=/tmp",
+            "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+        ])
+        .arg(format!("TZ={}", self.timezone));
+        // Never interpolate into a second shell.
         match request {
             Request::Shell => cmd.args(["/bin/bash", "-il"]),
             Request::Exec(raw) => cmd.args(["/bin/bash", "-c"]).arg(OsString::from_vec(raw)),

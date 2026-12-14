@@ -1,5 +1,7 @@
-import MobileTransferPicker, { type LinuxSelection, type PendingTransfer } from './MobileTransferPicker';
+import MobileTransferPicker, { type TransferSelection, type PendingTransfer } from './MobileTransferPicker';
+import MobileLinuxSharing from './MobileLinuxSharing';
 import { TransferCenterButton } from './MobileTransferCenter';
+import { useFileRefresh } from './useFileRefresh';
 import { useLinuxStore, availableLinux, linuxReconnectIssue } from '@/stores/linuxStore';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { open } from '@tauri-apps/plugin-dialog';
@@ -62,6 +64,8 @@ import {
   filesListLoadingMode,
   joinRemotePath,
   latestTransferCompletion,
+  isFilePeer,
+  isLinuxMount,
   latestTransferFailure,
   openFileKind,
   parentPath,
@@ -89,6 +93,8 @@ interface MobileFilesHostProps {
   /** When false, host stays mounted but hidden (tab keep-alive). */
   visible?: boolean;
   sessionKey?: string;
+  onFileSession?: (id: string) => void;
+  returnToSession?: string;
 }
 
 type OpenTarget = { path: string; name: string; size: number };
@@ -118,6 +124,8 @@ const EMPTY_STATE_COPY: Record<
 export default function MobileFilesHost({
   visible = true,
   sessionKey,
+  onFileSession,
+  returnToSession,
 }: MobileFilesHostProps) {
   const activeSession = useSessionStore((s) => {
     const id = sessionKey ?? s.activeSessionId;
@@ -312,6 +320,8 @@ export default function MobileFilesHost({
     setFocusedName(null);
   }, [sessionId, pathReady, currentPath, loadDirectory]);
 
+  useFileRefresh(pathReady ? sessionId : '', activeSession?.linuxId, currentPath, visible, loadDirectory);
+
   const filteredEntries = useMemo(
     () => sortFileEntries(entries, showHidden),
     [entries, showHidden],
@@ -501,7 +511,7 @@ export default function MobileFilesHost({
   }, [visible, pendingNav, sessionId, pathReady, openFileByPath, editorFile, previewFile]);
 
   useEffect(() => {
-    if (!revealTarget || loadedPath === null) return;
+    if (!revealTarget || loading || loadedPath === null) return;
     if (loadedPath !== revealTarget.dir || currentPath !== revealTarget.dir) return;
     const hit = entries.some((e) => e.name === revealTarget.name);
     setRevealTarget(null);
@@ -515,7 +525,7 @@ export default function MobileFilesHost({
       row.scrollIntoView?.({ block: 'nearest' });
       flashElement(row);
     });
-  }, [revealTarget, loadedPath, entries, currentPath]);
+  }, [revealTarget, loading, loadedPath, entries, currentPath]);
 
   const handleEntryTap = useCallback(
     (entry: SftpFileEntry) => {
@@ -575,6 +585,7 @@ export default function MobileFilesHost({
       const dir = entry.is_dir ? fullPath : currentPath;
       const message = await cdInTerminal(sessionId, dir);
       if (message) setError(message);
+      else if (useSessionStore.getState().activeSessionId !== sessionId) activateMobileSession(sessionId, 'terminal');
       else requestMobileTab('terminal');
     },
     [sessionId, currentPath],
@@ -622,6 +633,8 @@ export default function MobileFilesHost({
   useEffect(() => {
     if (!visible || editorFile || previewFile || emptyReason !== 'ready') return;
     if (returnTrip) return registerBackHandler(handleReturnTrip, peekBackPreview());
+    if (currentPath === '/' && returnToSession && onFileSession)
+      return registerBackHandler(() => onFileSession(returnToSession), peekBackPreview());
     if (currentPath === '/') return;
     return registerBackHandler(handleGoUp, peekBackPreview());
   }, [
@@ -631,6 +644,8 @@ export default function MobileFilesHost({
     emptyReason,
     currentPath,
     handleGoUp,
+    returnToSession,
+    onFileSession,
     returnTrip,
     handleReturnTrip,
   ]);
@@ -651,24 +666,33 @@ export default function MobileFilesHost({
     [runtime, activeSession?.linuxId],
   );
   const [pick, setPick] = useState<PendingTransfer>();
-  const runTransfer = async (request: PendingTransfer, linux?: LinuxSelection) => {
+  const [sharePath, setSharePath] = useState<string>();
+  const guest = activeSession?.linuxId && runtime?.capabilities?.includes('sharedDocuments')
+    ? runtime.environments?.find((env) => env.id === activeSession.linuxId)
+    : undefined;
+  const shareCandidate = guest && actionEntry?.is_dir && !actionEntry.is_symlink
+    ? joinRemotePath(currentPath, actionEntry.name)
+    : undefined;
+  const hasPeer = useSessionStore((s) => visible && Object.values(s.sessions).some((item) => isFilePeer(item, sessionId)));
+  const hasLocations = runtime?.state === 'ready' || hasPeer;
+  const runTransfer = async (request: PendingTransfer, selection?: TransferSelection) => {
     setPick(undefined);
-    if (!sessionId) return;
+    if (!sessionId || request.sessionId !== sessionId) return;
     const { dir, download } = request;
     try {
       if (download) {
-        await startDownload(download, joinRemotePath(dir, download.name), undefined, linux);
+        await startDownload(download, joinRemotePath(dir, download.name), undefined, selection);
         return;
       }
       const filePaths =
-        linux?.path ??
+        selection?.path ??
         (await withForegroundKeepAlive(keepAliveEnabled, () =>
           open({ multiple: false, title: '选择文件' }),
         ));
       if (!filePaths) return;
       const localPath = Array.isArray(filePaths) ? filePaths[0] : filePaths;
       const fileName =
-        linux?.name ??
+        selection?.name ??
         (isContentUri(localPath)
           ? await sftpLocalFileName(localPath)
           : localPath.split(/[/\\]/).pop() || 'upload');
@@ -686,10 +710,8 @@ export default function MobileFilesHost({
         localPath,
         fileName,
         joinRemotePath(dir, fileName),
-        () => {
-          if (currentPathRef.current === dir) void loadDirectory(dir);
-        },
-        linux ? { linuxId: linux.linuxId, linuxName: linux.linuxName } : undefined,
+        undefined,
+        selection,
       );
     } catch (err) {
       if (!isDialogCancelled(err))
@@ -697,8 +719,8 @@ export default function MobileFilesHost({
     }
   };
   const chooseTransfer = (download?: SftpFileEntry) => {
-    const request = { dir: currentPath, download };
-    if (environments.length) setPick(request);
+    const request = { sessionId, dir: currentPath, download };
+    if (hasLocations) setPick(request);
     else void runTransfer(request);
   };
 
@@ -921,12 +943,8 @@ export default function MobileFilesHost({
         style={{ paddingTop: 'max(0.5rem, env(safe-area-inset-top, 0px))' }}
       >
         <div className="flex items-center gap-2">
-          <SessionCountButton />
-          <MobileSessionSwitcher>
-            <div className="truncate text-body font-semibold text-fg">
-              {hostLabel}
-            </div>
-            <div className="text-caption text-emerald-400">{activeSession?.linuxId ? '本机 Linux · 文件' : '已连接 · 文件'}</div>
+          <MobileSessionSwitcher title={hostLabel}>
+            <span className="block text-caption text-emerald-400">{activeSession?.linuxId ? '本机 Linux · 文件' : '已连接 · 文件'}</span>
           </MobileSessionSwitcher>
           <button
             type="button"
@@ -987,6 +1005,12 @@ export default function MobileFilesHost({
         </div>
 
         <div className="flex min-w-0 items-center gap-1">
+          {hasLocations && <button
+            type="button"
+            aria-label="切换文件位置"
+            className="pressable hit-area shrink-0 rounded-lg bg-fill px-2.5 py-1.5 text-caption text-fg"
+            onClick={() => setPick({ sessionId, dir: currentPath, browse: true })}
+          >位置</button>}
           <button
             type="button"
             onClick={handleGoUp}
@@ -997,6 +1021,9 @@ export default function MobileFilesHost({
             ↑
           </button>
           <MobilePathBar currentPath={currentPath} onNavigate={navigateTo} />
+          {returnToSession && <button type="button" onClick={() => onFileSession?.(returnToSession)}
+            className="pressable hit-area shrink-0 rounded-lg bg-fill px-2.5 py-1.5 text-caption text-indigo-400"
+          >返回当前会话</button>}
         </div>
       </header>
 
@@ -1232,7 +1259,13 @@ export default function MobileFilesHost({
       {errorBanner('bottom')}
 
       <MobileTransferBars sessionId={sessionId}/>
-      {pick && <MobileTransferPicker request={pick} sessionId={sessionId} environments={environments} onClose={()=>setPick(undefined)} onPick={value=>void runTransfer(pick,value)}/>}
+      {pick && pick.sessionId === sessionId && (
+        <MobileTransferPicker request={pick} environments={environments} onSession={onFileSession}
+          onNavigate={navigateTo} onClose={() => setPick(undefined)} onPick={(value) => void runTransfer(pick, value)} />
+      )}
+      {sharePath && activeSession?.linuxId && (
+        <MobileLinuxSharing id={activeSession.linuxId} initialPath={sharePath} onClose={() => setSharePath(undefined)} />
+      )}
 
       {selectMode && (
         <div className="flex flex-shrink-0 flex-wrap items-center gap-2 border-t border-edge-subtle bg-surface/80 px-3 py-2">
@@ -1363,6 +1396,15 @@ export default function MobileFilesHost({
                   打开
                 </SheetAction>
               )}
+            {guest && shareCandidate && !isLinuxMount(guest, shareCandidate) && (
+              <SheetAction onClick={() => {
+                setActionOpen(false);
+                setSharePath(shareCandidate);
+              }}>
+                {guest.sharing?.folders.some((folder) => folder.path === shareCandidate)
+                  ? '管理系统文件共享' : '添加到系统文件'}
+              </SheetAction>
+            )}
             {!actionEntry.is_dir && (
               <SheetAction
                 disabled={downloadBusy}
@@ -1371,7 +1413,7 @@ export default function MobileFilesHost({
                   chooseTransfer(actionEntry);
                 }}
               >
-                下载
+                {hasLocations ? '复制到…' : '下载'}
               </SheetAction>
             )}
             {!actionEntry.is_dir && isArchiveFile(actionEntry.name) && (

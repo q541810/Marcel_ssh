@@ -66,6 +66,8 @@ impl fmt::Debug for ConnectionConfig {
 /// Both transports hand an already authenticated client to the same terminal,
 /// command and SFTP lifecycle. Local sessions never enter network auth.
 struct Established {
+    #[cfg(target_os = "android")]
+    phone_mount: Option<crate::linux_runtime::PhoneMount>,
     info: SessionInfo,
     handle: client::Handle<Client>,
     jump_handle: Option<Arc<TokioMutex<client::Handle<Client>>>>,
@@ -323,6 +325,8 @@ impl SshManager {
             app,
             headless,
             Established {
+                #[cfg(target_os = "android")]
+                phone_mount: None,
                 info: SessionInfo {
                     host,
                     port,
@@ -380,7 +384,7 @@ impl SshManager {
             Uuid::new_v4().to_string()
         };
 
-        let socket = crate::linux_runtime::socket(guest).await?;
+        let (socket, phone_mount) = crate::linux_runtime::socket(guest).await?;
         // The OS authenticates the signer of both ends before transferring
         // this socket. The ephemeral guest key cannot pollute known_hosts.
         let peer = Client {
@@ -412,6 +416,7 @@ impl SshManager {
                 app,
                 headless,
                 Established {
+                    phone_mount,
                     info: SessionInfo {
                         host: guest.name.clone(),
                         port: 0,
@@ -439,6 +444,8 @@ impl SshManager {
         established: Established,
     ) -> Result<(), AppError> {
         let Established {
+            #[cfg(target_os = "android")]
+            phone_mount,
             info:
                 SessionInfo {
                     host,
@@ -485,6 +492,8 @@ impl SshManager {
         };
 
         let connection = Arc::new(SshConnection {
+            #[cfg(target_os = "android")]
+            phone_mount,
             login_password,
             sudo_passwords: Default::default(),
             id: session_id.clone(),
@@ -1083,13 +1092,13 @@ impl SshManager {
     pub async fn open_sftp(
         &self,
         session_id: &str,
-    ) -> Result<russh_sftp::client::SftpSession, AppError> {
+    ) -> Result<super::sftp_atomic::SftpSession, AppError> {
         let conn = {
             let guard = self.connections.read().await;
             guard.get(session_id).cloned()
         };
         let conn = conn.ok_or_else(|| AppError::Ssh(format!("会话不存在: {}", session_id)))?;
-        open_sftp_on(&conn.handle).await
+        open_sftp_on(&conn).await
     }
 
     /// 打开一条**独占通道**的裸 SFTP 会话（`RawSftpSession`），并完成协议
@@ -1123,7 +1132,7 @@ impl SshManager {
         mut op: F,
     ) -> Result<Result<T, russh_sftp::client::error::Error>, AppError>
     where
-        F: FnMut(Arc<russh_sftp::client::SftpSession>) -> Fut,
+        F: FnMut(Arc<super::sftp_atomic::SftpSession>) -> Fut,
         Fut: std::future::Future<Output = Result<T, russh_sftp::client::error::Error>>,
     {
         let conn = self
@@ -1133,10 +1142,7 @@ impl SshManager {
 
         let mut retried = false;
         loop {
-            let lease = conn
-                .sftp_meta
-                .get_or_create(|| open_sftp_on(&conn.handle))
-                .await?;
+            let lease = conn.sftp_meta.get_or_create(|| open_sftp_on(&conn)).await?;
             if lease.created {
                 spawn_sftp_reaper(&conn, lease.epoch);
             }
@@ -1169,9 +1175,10 @@ impl SshManager {
 /// 在一条已建立的 SSH 连接上开一条 SFTP 子系统通道并完成协议握手
 /// （开通道 → 请求子系统 → SFTP init，三个往返）。
 async fn open_sftp_on(
-    handle: &TokioMutex<client::Handle<Client>>,
-) -> Result<russh_sftp::client::SftpSession, AppError> {
-    let channel = handle
+    connection: &SshConnection,
+) -> Result<super::sftp_atomic::SftpSession, AppError> {
+    let channel = connection
+        .handle
         .lock()
         .await
         .channel_open_session()
@@ -1183,9 +1190,16 @@ async fn open_sftp_on(
         .await
         .map_err(|e| AppError::Ssh(format!("请求 SFTP 子系统失败: {}", e)))?;
 
-    russh_sftp::client::SftpSession::new(channel.into_stream())
+    let inner = russh_sftp::client::SftpSession::new(channel.into_stream())
         .await
-        .map_err(|e| AppError::Ssh(format!("初始化 SFTP 会话失败: {}", e)))
+        .map_err(|e| AppError::Ssh(format!("初始化 SFTP 会话失败: {}", e)))?;
+    #[cfg(target_os = "android")]
+    return Ok(super::sftp_atomic::SftpSession {
+        inner,
+        mount: connection.phone_mount.clone(),
+    });
+    #[cfg(not(target_os = "android"))]
+    Ok(inner)
 }
 
 /// 与 [`open_sftp_on`] 同一条路，但构建裸会话并单独协商读块上限
@@ -1384,6 +1398,8 @@ impl SshManager {
             handle: Arc::new(TokioMutex::new(client)),
             jump_handle: None,
             sftp_meta: SharedSlot::new(),
+            #[cfg(target_os = "android")]
+            phone_mount: None,
         });
         self.connections
             .write()
@@ -1457,6 +1473,8 @@ impl SshManager {
                 handle: Arc::new(TokioMutex::new(handle)),
                 jump_handle: None,
                 sftp_meta: SharedSlot::new(),
+                #[cfg(target_os = "android")]
+                phone_mount: None,
             }),
         );
     }
@@ -1578,6 +1596,8 @@ impl SshManager {
                 handle: Arc::new(TokioMutex::new(handle)),
                 jump_handle: None,
                 sftp_meta: SharedSlot::new(),
+                #[cfg(target_os = "android")]
+                phone_mount: None,
             }),
         );
     }
@@ -1767,6 +1787,8 @@ mod shared_sftp_tests {
                 handle: Arc::new(TokioMutex::new(handle)),
                 jump_handle: None,
                 sftp_meta: SharedSlot::new(),
+                #[cfg(target_os = "android")]
+                phone_mount: None,
             }),
         );
     }

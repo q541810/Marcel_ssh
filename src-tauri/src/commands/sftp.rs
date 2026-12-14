@@ -10,12 +10,9 @@ use crate::command_exec::{CancelReason, CommandSource, CommandTicket, SubmitOutc
 use crate::data::DataSourceId;
 use crate::emit_event;
 use crate::error::AppError;
-use crate::ssh::sftp_atomic::{
-    commit_remote_temp_file, has_utf8_bom, remote_sidecar_path,
-};
+use crate::ssh::sftp_atomic::{commit_remote_temp_file, has_utf8_bom, remote_sidecar_path};
 use crate::ssh::sftp_transfer::{
-    stream_download_single_file, stream_to_document,
-    stream_upload_single_file,
+    stream_download_single_file, stream_to_document, stream_upload_single_file,
 };
 use crate::util::{is_content_uri, shell_escape, validate_local_path, validate_sftp_remote_path};
 use crate::AppState;
@@ -71,6 +68,25 @@ pub struct LinuxTransferEndpoint {
     linux_id: String,
     #[serde(default)]
     from_agent: bool,
+}
+
+#[cfg(target_os = "android")]
+async fn other_endpoint(
+    current: &str,
+    path: &str,
+    linux: Option<LinuxTransferEndpoint>,
+    peer: Option<String>,
+) -> Result<Option<crate::ssh::sftp_device::DeviceFile>, AppError> {
+    use crate::ssh::sftp_device::DeviceFile;
+    match (linux, peer) {
+        (None, None) => Ok(None),
+        (Some(endpoint), None) => {
+            let guest = crate::linux_runtime::environment(Some(&endpoint.linux_id)).await?;
+            DeviceFile::linux(guest, path, endpoint.from_agent).map(Some)
+        }
+        (None, Some(id)) => DeviceFile::peer(current, id, path).map(Some),
+        _ => Err(AppError::Ssh("请选择一个文件位置".into())),
+    }
 }
 
 #[cfg(not(target_os = "android"))]
@@ -737,6 +753,7 @@ pub async fn sftp_write_file(
 #[tauri::command]
 pub async fn sftp_download_stream(
     linux: Option<LinuxTransferEndpoint>,
+    peer: Option<String>,
     app: AppHandle,
     state: State<'_, AppState>,
     session_id: String,
@@ -766,10 +783,7 @@ pub async fn sftp_download_stream(
     let total = metadata.len();
 
     #[cfg(target_os = "android")]
-    if let Some(endpoint) = linux {
-        let guest = crate::linux_runtime::environment(Some(&endpoint.linux_id)).await?;
-        let target =
-            crate::ssh::sftp_device::DeviceFile::linux(guest, &local_path, endpoint.from_agent)?;
+    if let Some(target) = other_endpoint(&session_id, &local_path, linux, peer).await? {
         return target
             .download(
                 &state.ssh_manager,
@@ -784,7 +798,7 @@ pub async fn sftp_download_stream(
             .await;
     }
     #[cfg(not(target_os = "android"))]
-    reject_unsupported_linux(linux)?;
+    reject_unsupported_linux(linux.map(|_| ()).or(peer.map(|_| ())))?;
 
     // 数据面走独占的裸会话（并发预取 READ）；上面那条高层会话只干了 stat。
     let (raw, read_chunk) = state.ssh_manager.open_sftp_raw(&session_id).await?;
@@ -861,6 +875,7 @@ pub async fn sftp_local_file_name(path: String) -> Result<String, AppError> {
 #[tauri::command]
 pub async fn sftp_upload_stream(
     linux: Option<LinuxTransferEndpoint>,
+    peer: Option<String>,
     app: AppHandle,
     state: State<'_, AppState>,
     session_id: String,
@@ -881,12 +896,8 @@ pub async fn sftp_upload_stream(
     // pipe，size 恒为 0，此时视为总量未知，跳过完整性校验，前端进度条降级隐藏）。
     // 普通路径保持原逻辑。
     #[cfg(target_os = "android")]
-    if let Some(endpoint) = linux {
-        let guest = crate::linux_runtime::environment(Some(&endpoint.linux_id)).await?;
-        let mut src =
-            crate::ssh::sftp_device::DeviceFile::linux(guest, &local_path, endpoint.from_agent)?
-                .source(&state.ssh_manager, &app)
-                .await?;
+    if let Some(source) = other_endpoint(&session_id, &local_path, linux, peer).await? {
+        let mut src = source.source(&state.ssh_manager, &app).await?;
         return stream_upload_single_file(
             Some(&app),
             &sftp,
@@ -901,7 +912,7 @@ pub async fn sftp_upload_stream(
         .await;
     }
     #[cfg(not(target_os = "android"))]
-    reject_unsupported_linux(linux)?;
+    reject_unsupported_linux(linux.map(|_| ()).or(peer.map(|_| ())))?;
     let (mut local_file, total, size_known) = if is_content_uri(&local_path) {
         let file = open_content_uri_file(&app, local_path.clone(), ContentOpenMode::Read)
             .await

@@ -61,13 +61,14 @@ function finalize(id: string, patch: { status: 'done' | 'error' | 'cancelled'; s
 }
 
 async function runItem(item: TransferItem): Promise<void> {
+  const endpoint = item.linux ?? item.peer;
   if (item.kind === 'upload') {
     await sftpUploadStream(
       item.sessionId,
       item.remotePath,
       item.localPath,
       item.id,
-      ...(item.linux ? ([item.linux] as const) : []),
+      ...(endpoint ? ([endpoint] as const) : []),
     );
   } else if (item.kind === 'folder-upload') {
     await sftpUploadFolderStream(
@@ -83,7 +84,7 @@ async function runItem(item: TransferItem): Promise<void> {
       item.remotePath,
       item.localPath,
       item.id,
-      ...(item.linux ? ([item.linux] as const) : []),
+      ...(endpoint ? ([endpoint] as const) : []),
     );
   }
 }
@@ -101,7 +102,7 @@ function pump(lane: TransferLane): void {
   const next = selectQueuedOf(state, lane)[0];
   if (!next) return;
 
-  if (!isSessionAlive(next.sessionId)) {
+  if (!isSessionAlive(next.sessionId) || (next.peer && !isSessionAlive(next.peer.peerId))) {
     finalize(next.id, { status: 'error', statusText: '会话已断开，任务已跳过' });
     pump(lane);
     return;
@@ -213,7 +214,7 @@ export function initTransferScheduler(): void {
     for (const id of transfer.order) {
       const item = transfer.items[id];
       if (item.status !== 'queued') continue;
-      if (!isSessionAlive(item.sessionId)) {
+      if (!isSessionAlive(item.sessionId) || (item.peer && !isSessionAlive(item.peer.peerId))) {
         finalize(id, { status: 'error', statusText: '会话已断开，任务已跳过' });
       }
     }

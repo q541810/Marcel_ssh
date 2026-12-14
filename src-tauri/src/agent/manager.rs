@@ -781,19 +781,24 @@ impl AgentManager {
         //     目标机器由父任务经 subagent(host=...) 显式指定，系统提示已含约束）──
         let mut prompt_extra = spec.prompt_extra.clone();
         #[cfg(target_os = "android")]
-        if let Some(guest) = spec.linux.as_ref().filter(|_| !spec.role.is_local_side()) {
-            let primary = self
-                .state
-                .ssh_manager
-                .get_connection_id(&spec.session_id)
-                .await
-                .as_deref()
-                == Some(guest.connection_id().as_str());
+        if let Some(guest) = spec.linux.as_ref() {
+            let local_sub = spec.role.is_local_side();
+            let primary = !local_sub
+                && self
+                    .state
+                    .ssh_manager
+                    .get_connection_id(&spec.session_id)
+                    .await
+                    .as_deref()
+                    == Some(guest.connection_id().as_str());
             prompt_extra.push(TemplateManager.render_fragment(
                 "本机Linux",
                 &serde_json::json!({
                     "primary":primary,
-                    "transfers":registry.get("upload_file").is_some()
+                    "local_sub":local_sub,
+                    "phone_mounted":guest.phone_mounted,
+                    "shared_folder":guest.shared_folder,
+                    "transfers":!local_sub && registry.get("upload_file").is_some()
                 }),
             ));
         }

@@ -4,6 +4,12 @@ fn main() {
     // (/MANIFESTDEPENDENCY) into Android/iOS cross-compilation and break the
     // NDK clang link step.
     let target_os = std::env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
+    if target_os == "android" {
+        // NDK r27 defaults to 4 KiB. Match the optional Linux component so
+        // the host library can also load on devices with 16 KiB pages.
+        println!("cargo:rustc-link-arg-cdylib=-Wl,-z,max-page-size=16384");
+        println!("cargo:rustc-link-arg-cdylib=-Wl,-z,common-page-size=16384");
+    }
     if target_os == "windows" {
         use std::fs;
         use std::path::PathBuf;

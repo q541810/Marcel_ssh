@@ -15,5 +15,13 @@
             android:configChanges="orientation|screenSize|keyboardHidden"/>
         <service android:name=".LinuxService" android:exported="true"
             android:permission="com.marcel.ssh.permission.LINUX" android:stopWithTask="false"/>
+        <provider android:name=".LinuxDocumentsProvider"
+            android:authorities="com.marcel.ssh.linux.documents"
+            android:exported="true" android:grantUriPermissions="true"
+            android:permission="android.permission.MANAGE_DOCUMENTS">
+            <intent-filter>
+                <action android:name="android.content.action.DOCUMENTS_PROVIDER"/>
+            </intent-filter>
+        </provider>
     </application>
 </manifest>

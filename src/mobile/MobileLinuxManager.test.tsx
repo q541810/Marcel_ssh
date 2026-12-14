@@ -60,6 +60,19 @@ it('无法后台连接时仅展示手动入口，用户点按后再打开组件�
   expect(node.textContent).not.toContain('打开并连接');
 });
 
+it('旧组件仍可使用，按实际支持的功能提示更新以启用共享', async () => {
+  const runtime: LinuxRuntime = {
+    state: 'ready', version: '1.0.1', capabilities: ['sftp'], environments: [],
+  };
+  vi.mocked(linuxControl).mockResolvedValue(runtime);
+  await render();
+  expect(node.textContent).toContain('创建 Debian 环境');
+  expect(node.textContent).toContain('更新 Marcel Linux 后');
+  expect(node.textContent).toContain('从手机选择 APK');
+  act(() => useLinuxStore.setState({ runtime: { ...runtime, capabilities: ['sharedDocuments'] } }));
+  expect(node.textContent).not.toContain('更新 Marcel Linux 后');
+});
+
 it('取消前台连接仍可重试，重新检查成功后清除失败提示', async () => {
   await render();
   vi.mocked(linuxControl).mockRejectedValueOnce({ kind: 'Other', message: '已取消连接' });

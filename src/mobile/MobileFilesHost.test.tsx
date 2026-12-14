@@ -460,6 +460,60 @@ describe('传输完成提示', () => {
     expect(container.textContent).toContain('已上传到 /home/user/a.txt');
   });
 
+  it('跨会话和手机文件夹的完成提示能区分保存位置，不展示文档 URI', async () => {
+    await mountFilesTab();
+    await putTransfer('peer', {
+      status: 'done', finishedAt: Date.now(), localPath: '/srv/a.txt',
+      peer: { peerId: 's2', peerName: '乙机' },
+    });
+    expect(container.textContent).toContain('已保存到 乙机 · /srv/a.txt');
+    await putTransfer('phone', {
+      status: 'done', finishedAt: Date.now(), localPath: 'content://documents/123',
+      phoneFolder: '报表',
+    });
+    expect(container.textContent).toContain('已保存到手机 · 报表 · a.txt');
+    expect(container.textContent).not.toContain('content://');
+  });
+
+  it('其他会话写入已浏览的目录后，查看位置会刷新并定位，别处写入不刷新', async () => {
+    await mountFilesTab();
+    mocks.sftpListDir.mockClear();
+    const incoming = {
+      sessionId: 's2', peer: { peerId: 's1', peerName: '甲机' },
+      status: 'done' as const, finishedAt: Date.now(),
+    };
+    await putTransfer('elsewhere', { ...incoming, localPath: '/elsewhere/b.txt' });
+    expect(mocks.sftpListDir).not.toHaveBeenCalled();
+    await switchTab('Agent');
+    await putTransfer('here', { ...incoming, localPath: '/home/user/b.txt' });
+    expect(mocks.sftpListDir).not.toHaveBeenCalled();
+    mocks.sftpListDir.mockResolvedValueOnce([{ ...FILE, name: 'b.txt' }]);
+    await act(async () => {
+      useFileNavStore.getState().push({
+        sessionId: 's1', path: '/home/user/b.txt', isDir: false, size: 12, intent: 'reveal',
+      });
+      requestMobileTab('files');
+    });
+    expect(mocks.sftpListDir).toHaveBeenCalledTimes(1);
+    expect(mocks.sftpListDir).toHaveBeenCalledWith('s1', '/home/user');
+    expect(container.querySelector('[data-file-name="b.txt"]')?.getAttribute('aria-current')).toBe('true');
+  });
+
+  it('只在本机环境匹配时刷新接收目录，系统文件编辑返回也能看到更新', async () => {
+    useSessionStore.setState({ sessions: { s1: { ...SESSION, linuxId: 'target' } } });
+    await mountFilesTab();
+    mocks.sftpListDir.mockClear();
+    for (const linuxId of ['other', 'target']) {
+      await putTransfer(linuxId, {
+        sessionId: 's2', linux: { linuxId, linuxName: 'Debian' },
+        status: 'done', finishedAt: Date.now(), localPath: '/home/user/b.txt',
+      });
+    }
+    expect(mocks.sftpListDir).toHaveBeenCalledTimes(1);
+    await act(async () => { document.dispatchEvent(new Event('visibilitychange')); });
+    expect(mocks.sftpListDir).toHaveBeenCalledTimes(2);
+  });
+
   it('不补播历史完成记录（陈旧条目不提示）', async () => {
     await mountFilesTab();
     await putTransfer('d-old', {
@@ -614,6 +668,28 @@ describe('目录的压缩 / 重命名入口', () => {
  * 上传 / 下载是调度器里两条独立 lane，桌面两端可并行；
  * 用一个总布尔禁用会把另一条道白白堵死。
  */
+describe('浏览其他会话的文件', () => {
+  it('切换位置只切文件，原来的终端与目录保持不变', async () => {
+    localStorage.setItem(FILE_MANAGER_PATH_MEMORY_STORAGE_KEY, JSON.stringify({byConnection:{'cfg-2':'/srv'}}));
+    useSessionStore.setState({
+      sessions: {s1: SESSION, s2: {...SESSION, id: 's2', configId: 'cfg-2', connectionId: '另一台机器'}},
+    });
+    await mountFilesTab();
+    await click(findByLabel('切换文件位置'));
+    const row = [...document.body.querySelectorAll('button')].find(
+      (button) => button.textContent === '另一台机器' && !button.closest('.hidden'),
+    );
+    expect(row).toBeTruthy();
+    await click(row!);
+    expect(useSessionStore.getState().activeSessionId).toBe('s1');
+    expect(mocks.sftpListDir).toHaveBeenCalledWith('s2', '/srv');
+    await click(findButton('返回当前会话'));
+    expect(useSessionStore.getState().activeSessionId).toBe('s1');
+    expect(container.querySelector('[aria-label="切换文件位置"]')).toBeTruthy();
+    expect(container.textContent).toContain('user');
+  });
+});
+
 describe('上传 / 下载互不阻塞', () => {
   it('上传进行中时下载入口仍可用（反之亦然）', async () => {
     await mountFilesTab();

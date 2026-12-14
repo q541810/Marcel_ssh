@@ -14,7 +14,11 @@ import java.util.zip.ZipFile
 /** Only called on a Rust worker thread. No JavaScript interface, no implicit
  * intents to third-party Linux apps, and no descriptors returned to WebView. */
 @Suppress("DEPRECATION")
-internal class LinuxRuntimeClient(private val app: Context, private val foreground: LinuxForegroundLink) {
+internal class LinuxRuntimeClient(
+    private val app: Context,
+    private val foreground: LinuxForegroundLink,
+    private val phoneFolders: PhoneFolders,
+) {
     private val pm = app.packageManager
     private val flags = PackageManager.GET_META_DATA or if (Build.VERSION.SDK_INT >= 28)
         PackageManager.GET_SIGNING_CERTIFICATES else PackageManager.GET_SIGNATURES
@@ -97,6 +101,18 @@ internal class LinuxRuntimeClient(private val app: Context, private val foregrou
         val action = input.getString("action")
         if (action == "verify") return verify(input.getString("path"))
         val status = describe(installed())
+        // When the companion is removed, keep an exit for revoking host-owned permissions.
+        if (action == "status" && status.optString("state") != "ready" && phoneFolders.hasGrants()) {
+            status.put("hasPhoneFolders", true)
+        }
+        if (action == "phoneFolders") {
+            // Phone grants are held only by the host. Do not open a guest or
+            // forward document names/URIs to the other APK.
+            check(status.getString("state") == "ready" || input.optString("op") in listOf("list", "forget")) {
+                "请先安装可用的 Marcel Linux 组件"
+            }
+            return phoneFolders.request(input)
+        }
         if (action == "uninstall") {
             check(status.getString("state") !in listOf("missing", "untrusted", "unsupported"))
             val snapshot = request(JSONObject().put("action", "status"))
@@ -142,17 +158,28 @@ internal class LinuxRuntimeClient(private val app: Context, private val foregrou
         status.put("protocol", protocol)
         if (action == "status" || action == "activate") return merge(status, state)
         check(status.optString("state") == "ready") { "版本不兼容，请前往设置检查更新" }
+        if (action == "showDocuments" || action == "shareFolder") {
+            check(Wire.DOCUMENTS in supported) { "请先更新 Marcel Linux 组件，再设置文件共享" }
+        }
+        if (action == "phoneMount" || action == "renamePhone") {
+            check(Wire.PHONE_MOUNT in supported) { "请先更新 Marcel Linux 组件，再设置手机互传目录" }
+        }
         input.put("protocol", protocol)
         if (action == "open") {
             val pair = ParcelFileDescriptor.createSocketPair()
             pair[0].use { client ->
-                pair[1].use { service -> call(binder, input, service) }
-                return JSONObject().put("fd", client.detachFd())
+                val opened = pair[1].use { service -> call(binder, input, service) }
+                return JSONObject().put("phoneSession", opened.opt("phoneSession"))
+                    .put("fd", client.detachFd())
             }
         }
+        if (action == "renamePhone") return call(binder, input, null)
         val file = if (action == "restore" || action == "backup") {
             val uri = Uri.parse(input.getString("uri"))
             require(uri.scheme == "content") { "请用系统文件选择器指定文件" }
+            require(action != "backup" || uri.authority != Wire.DOCUMENT_AUTHORITY) {
+                "备份不能保存在组件内部，请选择手机或其他存储位置"
+            }
             input.remove("uri")
             app.contentResolver.openFileDescriptor(uri, if (action == "backup") "wt" else "r")
                 ?: error("无法访问所选文件")

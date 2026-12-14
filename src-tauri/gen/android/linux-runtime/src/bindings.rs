@@ -33,6 +33,48 @@ fn result(env: &mut JNIEnv, status: io::Result<()>) -> jstring {
         .unwrap_or(std::ptr::null_mut())
 }
 
+/// Both names are relative to pinned parents. Do not emulate NOREPLACE with
+/// a check followed by rename(2) if this kernel lacks renameat2.
+#[no_mangle]
+pub extern "system" fn Java_com_marcel_ssh_linux_SharedFiles_renameExclusive(
+    mut env: JNIEnv,
+    _: JObject,
+    source_dir: jint,
+    old: JString,
+    target_dir: jint,
+    new: JString,
+) -> jint {
+    let mut leaf = |value: &JString| {
+        let name = input(&mut env, value).ok()?;
+        if name.is_empty() || matches!(name.as_str(), "." | "..") || name.contains('/') {
+            return None;
+        }
+        std::ffi::CString::new(name).ok()
+    };
+    let (Some(old), Some(new)) = (leaf(&old), leaf(&new)) else {
+        return libc::EINVAL;
+    };
+    // SAFETY: both NUL-terminated names and the borrowed directory descriptors
+    // are retained until this synchronous call has completed.
+    let result = unsafe {
+        libc::syscall(
+            libc::SYS_renameat2,
+            source_dir,
+            old.as_ptr(),
+            target_dir,
+            new.as_ptr(),
+            libc::RENAME_NOREPLACE,
+        )
+    };
+    if result == 0 {
+        0
+    } else {
+        io::Error::last_os_error()
+            .raw_os_error()
+            .unwrap_or(libc::EIO)
+    }
+}
+
 // The FD is detached from a ParcelFileDescriptor exactly once. No listening
 // socket, SSH credential, app directory mount or user-supplied executable.
 #[no_mangle]
@@ -43,16 +85,19 @@ pub extern "system" fn Java_com_marcel_ssh_linux_LinuxService_nativeOpen(
     tmp: JString,
     lib: JString,
     timezone: JString,
+    phone: JString,
     fd: jint,
 ) -> jstring {
     let socket = unsafe { UnixStream::from_raw_fd(fd) };
     let status = (|| {
         socket.set_nonblocking(true)?;
+        let phone = input(&mut env, &phone)?;
         let guest = Arc::new(process::Guest {
             root: PathBuf::from(input(&mut env, &root)?),
             tmp: input(&mut env, &tmp)?.into(),
             libs: input(&mut env, &lib)?.into(),
             timezone: input(&mut env, &timezone)?,
+            phone: (!phone.is_empty()).then_some(phone),
         });
         let mut registry = SESSIONS
             .get_or_init(Default::default)

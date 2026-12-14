@@ -8,7 +8,7 @@
 //! | 完成任务前的检查 | `templates/agent/角色.hbs` | Agent / Auto（含执行型子 agent，按 current_mode 门控） | system prompt |
 //! | 子 agent 角色约束 | `templates/agent/子agent_只读.hbs`、`子agent_执行.hbs` | 仅子 agent | system prompt（经 `prompt_extra`） |
 //! | 子 agent 向主 agent 交回（`hand_back` 的用法规则；子 agent 没有 `ask_user`） | `templates/agent/子agent_交回.hbs`（partial，由上面两份引用，本机子 agent 同） | 仅子 agent | 随上一行送达 |
-//! | 手机 Linux / 文件传输落点 | `templates/agent/本机Linux.hbs` | 已绑定环境的 Android 主任务与普通子任务 | system prompt（经 `prompt_extra`） |
+//! | 手机 Linux、共享和挂载、文件传输落点 | `templates/agent/本机Linux.hbs` | 已绑定环境的 Android 任务，本机子任务只接收存储边界 | system prompt（经 `prompt_extra`） |
 //! | 本机子 agent 环境 | `templates/agent/本机子agent.hbs` | 仅本机子 agent（`AgentRole::LocalSub`） | system prompt（经 `prompt_extra`） |
 //! | 多机操控（含跨机文件链接 `remote://机器名/路径`） | `templates/agent/多机.hbs`（`render_multi_host`） | 主 agent 且有多机上下文 | system prompt |
 //! | 先理清需求 / 沟通（含文件路径链接约定 `remote:` / `local:`、用户消息前的发送时间标记说明）/ 上下文管理 / 收尾 | `templates/agent/沟通.hbs` | **仅主 agent**（`audience`） | system prompt |
@@ -672,6 +672,22 @@ mod tests {
         assert!(mobile.contains("bash / web_search"));
         assert!(mobile.contains("不要调用 upload_file / download_file"));
         assert!(!mobile.contains("upload_file / download_file / web_search"));
+    }
+
+    #[test]
+    fn phone_storage_requires_a_bound_environment_and_enabled_mount() {
+        let text = crate::prompts::render_fragment(
+            "本机Linux",
+            &json!({"local_sub":false,"primary":true,"transfers":true,"phone_mounted":false,"shared_folder":false}),
+        );
+        assert!(text.contains("user_pick=true") && text.contains("phone_folder"));
+        assert!(!text.contains("/mnt/phone") && !text.contains("/root/Shared"));
+        let local = crate::prompts::render_fragment(
+            "本机Linux",
+            &json!({"local_sub":true,"transfers":false,"phone_mounted":true,"shared_folder":true}),
+        );
+        assert!(local.contains("/mnt/phone") && local.contains("/root/Shared"));
+        assert!(!local.contains("remote:") && !local.contains("upload_file"));
     }
 
     /// 子 agent 的后台作业约束必须与「回合不被作业持住」一致。

@@ -1,4 +1,4 @@
-import type { LinuxEndpoint } from "@/lib/transferStatus";
+import type { LinuxEndpoint, PeerEndpoint } from "@/lib/transferStatus";
 import { invoke } from "@tauri-apps/api/core";
 
 export const sshRespondCredential = (interactionId: string, password: string | null) =>
@@ -90,18 +90,24 @@ import type {
 
 // SSH commands
 
+export type LinuxShare = { name: string; path: string; writable: boolean };
+export type LinuxShareMode = "off" | "read" | "write";
 export type LinuxEnvironment = {
   id: string;
   name: string;
   phase: "stopped" | "running" | "creating" | "restoring" | "backingUp" | "deleting" | "stopping" | "failed" | "interrupted";
   message?: string;
   bytes?: number;
+  sharing?: { enabled: boolean; folders: LinuxShare[] };
+  phoneMounted?: boolean;
+  mountPaths?: string[];
 };
 
 export type LinuxRuntime = {
   state: "missing" | "ready" | "untrusted" | "unsupported" | "runtimeUpdate" | "hostUpdate" | "unreachable";
   issue?: string;
   canActivate?: boolean;
+  hasPhoneFolders?: boolean;
   version?: string;
   code?: number;
   protocol?: number;
@@ -119,11 +125,39 @@ export type LinuxControl =
   | { action: "create"; name: string }
   | { action: "restore"; name: string; uri: string }
   | { action: "rename"; id: string; name: string }
+  | { action: "showDocuments" | "phoneMount"; id: string; enabled: boolean }
+  | { action: "shareFolder"; id: string; path: string; name: string; mode: LinuxShareMode }
   | { action: "default" | "stop" | "delete" | "measure"; id: string }
   | { action: "backup"; id: string; uri: string };
 
 export function linuxControl(request: LinuxControl) {
   return invoke<LinuxRuntime>("linux_control", { request });
+}
+
+export type PhoneFolder = { id: string; name: string; available: boolean; writable: boolean };
+export type PhoneEntry = { id: string; name: string; directory: boolean; size?: number };
+export type PhoneFile = { name: string; uri: string };
+type PhoneLocation = { id: string; entry?: string };
+type PhoneRequests = {
+  list: { op: "list" };
+  add: { op: "add"; writable: boolean };
+  forget: { op: "forget"; id: string };
+  children: { op: "children" } & PhoneLocation;
+  view: { op: "view"; id: string; entry: string };
+  select: { op: "select"; id: string; entry: string };
+  create: { op: "create"; name: string } & PhoneLocation;
+};
+type PhoneReplies = {
+  list: { folders: PhoneFolder[] };
+  add: { cancelled: true } | { folder: PhoneFolder };
+  forget: void;
+  children: { entries: PhoneEntry[]; writable: boolean };
+  view: void;
+  select: PhoneFile;
+  create: PhoneFile;
+};
+export function phoneFolders<Request extends PhoneRequests[keyof PhoneRequests]>(request: Request) {
+  return invoke<PhoneReplies[Request["op"]]>("linux_phone_folders", { request });
 }
 
 export type LinuxPackage = {
@@ -1641,15 +1675,21 @@ export async function sftpWriteFile(
   return invoke("sftp_write_file", { sessionId, path, content, bom });
 }
 
+function transferEndpoint(endpoint?: LinuxEndpoint | PeerEndpoint) {
+  if (!endpoint) return {};
+  if ("peerId" in endpoint) return { peer: endpoint.peerId };
+  return { linux: { linuxId: endpoint.linuxId, fromAgent: !!endpoint.fromAgent } };
+}
+
 export async function sftpDownloadStream(
   sessionId: string,
   remotePath: string,
   localPath: string,
   downloadId: string,
-  linux?: LinuxEndpoint,
+  endpoint?: LinuxEndpoint | PeerEndpoint,
 ): Promise<void> {
   return invoke("sftp_download_stream", {
-    ...(linux && { linux: { linuxId: linux.linuxId, fromAgent: !!linux.fromAgent } }),
+    ...transferEndpoint(endpoint),
     sessionId,
     remotePath,
     localPath,
@@ -1662,10 +1702,10 @@ export async function sftpUploadStream(
   remotePath: string,
   localPath: string,
   uploadId: string,
-  linux?: LinuxEndpoint,
+  endpoint?: LinuxEndpoint | PeerEndpoint,
 ): Promise<void> {
   return invoke("sftp_upload_stream", {
-    ...(linux && { linux: { linuxId: linux.linuxId, fromAgent: !!linux.fromAgent } }),
+    ...transferEndpoint(endpoint),
     sessionId,
     remotePath,
     localPath,

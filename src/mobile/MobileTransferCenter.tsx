@@ -77,14 +77,16 @@ function Item({ item }: { item: StoredTransferItem }) {
   const linux = useLinuxStore(
     (s) => item.linux && availableLinux(s.runtime).find((e) => e.id === item.linux?.linuxId),
   );
-  const device = linux?.name || item.linux?.linuxName || '手机文件';
+  const peer = useSessionStore((s) => item.peer && s.sessions[item.peer.peerId]);
+  const device = linux?.name || item.linux?.linuxName || item.peer?.peerName || item.phoneFolder || '手机文件';
   const down = item.kind === 'download';
   const complete = item.status === 'done';
   const failed = item.status === 'error';
   const pending = !isFinished(item.status);
   const finishedPath = down ? item.localPath : item.remotePath;
-  const mobileDoc = down && !item.linux;
-  const unavailable = !!item.linux && !linux;
+  const mobileDoc = down && !item.linux && !item.peer;
+  const peerOffline = !!item.peer && peer?.status !== 'connected';
+  const unavailable = (!!item.linux && !linux) || peerOffline;
   const canView = complete && (down ? !unavailable : active);
   const progress = transferProgressPercent(item.written, item.total);
   const icon = complete
@@ -123,6 +125,8 @@ function Item({ item }: { item: StoredTransferItem }) {
         localPath,
         remotePath: item.remotePath,
         linux: item.linux,
+        peer: item.peer,
+        phoneFolder: mobileDoc ? undefined : item.phoneFolder,
         targetHostLabel: item.targetHostLabel,
         total: item.total,
         written: 0,
@@ -145,8 +149,8 @@ function Item({ item }: { item: StoredTransferItem }) {
     closeCenter();
     void runFileAction(
       'reveal',
-      { side: down ? 'local' : 'remote', host: null, path: finishedPath, linuxId: item.linux?.linuxId },
-      { sessionId: session?.id ?? item.sessionId },
+      { side: down && !item.peer ? 'local' : 'remote', host: null, path: finishedPath, linuxId: item.linux?.linuxId },
+      { sessionId: down && item.peer ? item.peer.peerId : session?.id ?? item.sessionId },
     );
   }
   function origin() {
@@ -225,7 +229,7 @@ function Item({ item }: { item: StoredTransferItem }) {
             </button>
           )}
           {!pending &&
-            (((!complete || down) && unavailable) || ((!complete || !down) && targetIssue)) && (
+            (((!complete || down) && item.linux && !linux) || ((!complete || !down) && targetIssue)) && (
               <button
                 type="button"
                 className={action}
@@ -254,6 +258,15 @@ function Item({ item }: { item: StoredTransferItem }) {
                 重连 {server}
               </button>
             )}
+          {!pending && (!complete || down) && peerOffline && (
+            peer && canReconnectSession(peer) ?
+              <button type="button" className={action} onClick={() => {
+                closeCenter();
+                activateMobileSession(peer.id, 'files');
+                requestMobileReconnect(peer.id);
+              }}>重连 {device}</button> :
+              <span className="text-caption text-fg-tertiary">{device} 的原会话已关闭</span>
+          )}
           {!pending && !complete && active && !unavailable && (
             <button type="button" disabled={busy} onClick={() => void retry()} className={action}>
               {busy ? <Loader2 size={15} className="animate-spin" /> : '重试'}

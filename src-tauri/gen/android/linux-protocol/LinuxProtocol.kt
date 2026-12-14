@@ -19,6 +19,9 @@ object LinuxProtocol {
     const val TRANSACTION = IBinder.FIRST_CALL_TRANSACTION
     const val DOCUMENT_FINISHED = IBinder.FIRST_CALL_TRANSACTION + 1
     const val DOCUMENT_ACK = "documentCompletion"
+    const val DOCUMENTS = "sharedDocuments"
+    const val PHONE_MOUNT = "phoneMount"
+    const val DOCUMENT_AUTHORITY = "$PACKAGE.documents"
     const val MIN = 1
     const val MAX = 1
     val REQUIRED = listOf("pty", "exec", "sftp")

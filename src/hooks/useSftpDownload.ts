@@ -1,4 +1,4 @@
-import type { LinuxEndpoint } from '@/lib/transferStatus';
+import { transferLocation, type TransferEndpoint } from '@/lib/transferStatus';
 import { useCallback } from 'react';
 import { save } from '@tauri-apps/plugin-dialog';
 import type { SftpFileEntry } from '@/lib/types';
@@ -11,8 +11,8 @@ export function useSftpDownload(sessionId: string) {
     (s) => s.settings.mobileBackgroundSettings.keepAliveEnabled,
   );
   const startDownload = useCallback(
-    async (entry: SftpFileEntry, remotePath: string, onFinished?: () => void, linux?: LinuxEndpoint & { path: string }) => {
-      const savePath = linux?.path ?? await withForegroundKeepAlive(keepAliveEnabled, () =>
+    async (entry: SftpFileEntry, remotePath: string, onFinished?: () => void, endpoint?: TransferEndpoint & { path: string; name?: string }) => {
+      const savePath = endpoint?.path ?? await withForegroundKeepAlive(keepAliveEnabled, () =>
         save({
           defaultPath: entry.name,
           title: '保存文件',
@@ -25,9 +25,9 @@ export function useSftpDownload(sessionId: string) {
           id: createTransferId(),
           kind: 'download',
           sessionId,
-          fileName: entry.name,
+          fileName: endpoint?.name ?? entry.name,
           localPath: savePath,
-          ...(linux && { linux: { linuxId: linux.linuxId, linuxName: linux.linuxName } }),
+          ...transferLocation(endpoint),
           remotePath,
           written: 0,
           total: entry.size,

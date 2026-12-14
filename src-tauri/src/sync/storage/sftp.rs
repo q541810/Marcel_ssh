@@ -39,10 +39,10 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
+use crate::ssh::sftp_atomic::SftpSession;
 use async_trait::async_trait;
 use parking_lot::Mutex as PlMutex;
 use russh_sftp::client::error::Error as SftpError;
-use russh_sftp::client::SftpSession;
 use russh_sftp::protocol::{OpenFlags, StatusCode};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::{oneshot, watch, Mutex, RwLock, RwLockReadGuard, RwLockWriteGuard};
