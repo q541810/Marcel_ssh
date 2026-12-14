@@ -29,8 +29,8 @@ use tauri::Emitter;
 use crate::conversation_rows::{ConversationUsage, StoredMessage};
 use crate::conversation_rows::COMPACTION_CARD_PREFIX;
 use crate::config::connections::SavedConnection;
-use crate::llm::provider::{LlmMessage, TokenUsage};
-use crate::llm::streaming::StreamEvent;
+use crate::llm::provider::LlmMessage;
+use crate::llm::streaming::{AttemptUsage, StreamEvent};
 use crate::AppState;
 
 use super::model::{
@@ -818,12 +818,14 @@ async fn reflect_inner(
         &manager,
         vec![LlmMessage::system(system), LlmMessage::user(user)],
     )
-    .await?;
+    .await;
 
-    let usage_now = match &usage {
-        Some(u) => db.add_side_usage(conversation_id, u).ok().flatten(),
-        None => None,
-    };
+    // 复盘失败也可能有已上报的用量；只有对话本身的请求能更新占用环。
+    let usage_now = db
+        .record_attempts(conversation_id, usage.reports(), None)
+        .ok()
+        .flatten();
+    let reply = reply?;
 
     let (ops, dropped) = parse_ops(&reply, &machines, &existing, conversation_id, &tail.id)?;
     let ctx_batch = BatchContext::new(Source::Reflection, Some(conversation_id.to_string()));
@@ -877,25 +879,26 @@ async fn reflect_inner(
 pub(crate) async fn call_model(
     manager: &crate::llm::manager::LlmManager,
     messages: Vec<LlmMessage>,
-) -> Result<(String, Option<TokenUsage>), String> {
+) -> (Result<String, String>, AttemptUsage) {
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<StreamEvent>();
     let collector = tokio::spawn(async move {
-        let mut usage = None;
+        let mut usage = AttemptUsage::default();
         while let Some(ev) = rx.recv().await {
-            if let StreamEvent::Usage { usage: u } = ev {
-                usage = Some(u);
-            }
+            usage.observe(&ev);
         }
         usage
     });
     let result = manager.stream_chat(&messages, &[], &tx, None).await;
     drop(tx);
-    let usage = collector.await.ok().flatten();
-    let msg = result.map_err(|e| e.to_string())?;
-    if msg.finish_reason.as_deref() == Some("length") {
-        return Err("模型输出被长度上限截断".into());
-    }
-    Ok((msg.content, usage))
+    let usage = collector.await.unwrap_or_default();
+    let reply = match result {
+        Ok(msg) if msg.finish_reason.as_deref() == Some("length") => {
+            Err("模型输出被长度上限截断".into())
+        }
+        Ok(msg) => Ok(msg.content),
+        Err(e) => Err(e.to_string()),
+    };
+    (reply, usage)
 }
 
 #[cfg(test)]

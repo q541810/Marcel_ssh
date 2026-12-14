@@ -1,19 +1,19 @@
-import { useEffect, useState, useRef, useCallback, useMemo } from 'react';
+import { useEffect, useState, useRef, useMemo } from 'react';
 import { createPortal } from 'react-dom';
 import { sshListNetwork } from '@/lib/tauri';
-import type { RemoteNetworkInterface, RemoteSocketInfo } from '@/lib/remoteSystem';
+import type { RemoteSocketInfo } from '@/lib/remoteSystem';
+import type { Session } from '@/lib/types';
+import { useSystemPanelSnapshot } from './useSystemPanelSnapshot';
 import { writeText } from '@tauri-apps/plugin-clipboard-manager';
-import { getErrorMessage } from '@/lib/errors';
 
 type SocketInfo = RemoteSocketInfo;
-type NetInterface = RemoteNetworkInterface;
 
 type SortKey = 'proto' | 'laddr' | 'lport' | 'raddr' | 'rport' | 'state' | 'pid' | 'process';
 type SortDir = 'asc' | 'desc';
 type SubView = 'listen' | 'connections' | 'interfaces';
 
 interface NetworkPanelProps {
-  sessionId: string;
+  session: Session;
 }
 
 function stateBadge(state: string) {
@@ -25,11 +25,9 @@ function stateBadge(state: string) {
   return <span className={`${base} bg-zinc-500/15 text-fg-secondary`}>{state}</span>;
 }
 
-export default function NetworkPanel({ sessionId }: NetworkPanelProps) {
-  const [sockets, setSockets] = useState<SocketInfo[]>([]);
-  const [interfaces, setInterfaces] = useState<NetInterface[]>([]);
-  const [loading, setLoading] = useState(false);
-  const [error, setError] = useState<string | null>(null);
+export default function NetworkPanel({ session }: NetworkPanelProps) {
+  const { snapshot, loading, error, reload } = useSystemPanelSnapshot(session, sshListNetwork);
+  const interfaces = snapshot?.data.interfaces ?? [];
   const [search, setSearch] = useState('');
   const [sortKey, setSortKey] = useState<SortKey>('state');
   const [sortDir, setSortDir] = useState<SortDir>('asc');
@@ -38,21 +36,10 @@ export default function NetworkPanel({ sessionId }: NetworkPanelProps) {
   const [menuPos, setMenuPos] = useState<{ x: number; y: number }>({ x: 0, y: 0 });
   const menuRef = useRef<HTMLDivElement>(null);
 
-  const loadData = useCallback(async () => {
-    setLoading(true);
-    setError(null);
-    try {
-      const snapshot = await sshListNetwork(sessionId);
-      setSockets(snapshot.sockets);
-      setInterfaces(snapshot.interfaces);
-    } catch (err) {
-      setError(`加载失败：${getErrorMessage(err)}`);
-    } finally {
-      setLoading(false);
-    }
-  }, [sessionId]);
-
-  useEffect(() => { loadData(); }, [loadData]);
+  const loadData = () => {
+    setMenuRow(null);
+    void reload();
+  };
 
   useEffect(() => {
     const handleClickOutside = (e: MouseEvent) => {
@@ -69,11 +56,12 @@ export default function NetworkPanel({ sessionId }: NetworkPanelProps) {
   };
 
   const handleCopyInfo = async (row: SocketInfo) => {
+    setMenuRow(null);
+    if (!snapshot?.isCurrent() || !snapshot.data.sockets.includes(row)) return;
     const addr = row.state === 'LISTEN'
       ? `${row.proto} ${row.laddr}:${row.lport}`
       : `${row.proto} ${row.laddr}:${row.lport} → ${row.raddr}:${row.rport}`;
     await writeText(`${addr} ${row.state} PID:${row.pid || '-'} ${row.process}`).catch(() => {});
-    setMenuRow(null);
   };
 
   const toggleSort = (key: SortKey) => {
@@ -89,7 +77,7 @@ export default function NetworkPanel({ sessionId }: NetworkPanelProps) {
 
   const filteredAndSorted = useMemo(() => {
     const isListen = subView === 'listen';
-    let list = sockets.filter((s) => isListen ? s.state === 'LISTEN' : s.state !== 'LISTEN');
+    let list = (snapshot?.data.sockets ?? []).filter((s) => isListen ? s.state === 'LISTEN' : s.state !== 'LISTEN');
     if (search) {
       const q = search.toLowerCase();
       list = list.filter((s) =>
@@ -105,7 +93,7 @@ export default function NetworkPanel({ sessionId }: NetworkPanelProps) {
       return (va > vb ? 1 : va < vb ? -1 : 0) * (sortDir === 'asc' ? 1 : -1);
     });
     return list;
-  }, [sockets, subView, search, sortKey, sortDir]);
+  }, [snapshot, subView, search, sortKey, sortDir]);
 
   const renderSocketTable = () => {
     const isListen = subView === 'listen';

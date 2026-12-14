@@ -219,7 +219,13 @@ impl TaskManager {
         if let Some(task) = self.inner.tasks.write().get_mut(task_id) {
             if !task.status.is_terminal() {
                 task.bytes_transferred = Some(written);
-                task.total_bytes = Some(total);
+                // 长度未知的 SFTP 下载在传输中用 0 占位，不能显示为 0 字节文件。
+                // 提交后的最终回调会给出实际总量（空文件则为 0/0）。
+                task.total_bytes = if task.kind == TaskKind::Download && written > 0 && total == 0 {
+                    None
+                } else {
+                    Some(total)
+                };
                 if written > 0 {
                     task.phase = Some("transferring".into());
                 }
@@ -630,6 +636,21 @@ mod tests {
         // 终态不可被迟到的取消改写。
         let after = manager.task_cancel(&id).await.unwrap();
         assert_eq!(after.status, TaskStatus::Completed);
+    }
+
+    #[tokio::test]
+    async fn download_progress_has_no_total_until_eof_when_size_is_unknown() {
+        let manager = manager().await;
+        let (handle, _registration) = manager.start_managed(snapshot(TaskKind::Download)).unwrap();
+        handle.progress(19, 0);
+        let active = manager.task_status(handle.task_id()).await.unwrap();
+        assert_eq!(active.bytes_transferred, Some(19));
+        assert_eq!(active.total_bytes, None);
+        handle.progress(35, 35);
+        handle.complete(true, None);
+        let done = manager.task_status(handle.task_id()).await.unwrap();
+        assert_eq!(done.bytes_transferred, Some(35));
+        assert_eq!(done.total_bytes, Some(35));
     }
 
     #[tokio::test]

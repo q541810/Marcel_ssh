@@ -165,14 +165,17 @@ export interface PluginInstallResult {
   name: string;
   version: string;
   restartRequired: boolean;
+  /** A successful update may have retained a rollback directory. */
+  warning?: string;
 }
 
 /** Progress pushed by `plugin_install` via `plugin-install-progress` events.
  *  `phase: "downloading"` uses byte counts; `phase: "extracting"` uses zip
- *  entry counts. `total === 0` means unknown (indeterminate progress bar). */
+ *  entry counts. Updates add `merging` (file counts), then non-cancellable
+ *  `committing`. `total === 0` means unknown (indeterminate progress bar). */
 export interface PluginInstallProgress {
   installId: string;
-  phase: 'downloading' | 'extracting';
+  phase: 'downloading' | 'extracting' | 'merging' | 'committing';
   received: number;
   total: number;
 }
@@ -311,6 +314,8 @@ export interface KeyOriginStatus {
 
 export interface Session {
   id: string;
+  /** 同一标签可复用 id 重连；每次真正连上线都会分配新的本地代次。 */
+  connectionEpoch?: number;
   /** Stable during the transition from a pending connection to its real id. */
   openingId?: string;
   /** Only assigned by the signed local transport. Never inferred from a saved host. */

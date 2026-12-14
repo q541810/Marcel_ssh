@@ -293,12 +293,8 @@ pub(crate) fn forward_compaction_event(
     }
 }
 
-/// 非截断「哑火」（无可见正文、也无工具调用）之后允许的补问次数。
-///
-/// 哑火与截断不是一回事：截断是「模型没说完」（下一轮补完是合理的），哑火是
-/// 模型这一轮什么都没说——再 `continue` 很可能下一轮还是空。所以哑火用**有界**
-/// 补问把它拉回来：补问一次仍哑火就按失败收场（既不能落一条空 assistant 行，
-/// 也不能把「什么都没说」记成 Completed 并通知用户「任务已成功完成」）。
+/// 连续没有进展（没有可见正文也没有可用工具调用）时只允许再试一次。
+/// 无正文截断与普通哑火共用预算，防止两种结果交替出现时绕过上限。
 const EMPTY_REPLY_MAX_RETRIES: usize = 1;
 
 /// 哑火补问文本（落库 + 进消息链，与作业结算通知同一条生命周期）。
@@ -312,11 +308,34 @@ enum TextReply {
     /// 有可见正文：照常落库、进消息链。
     Visible,
     /// 截断（`finish_reason == "length"`）且无可见正文：本片不落库、不进消息链，
-    /// 直接下一轮让模型补完（截断是「没说完」，不是「什么都没说」）。
+    /// 只在无进展预算内再试。
     TruncatedEmpty,
     /// 非截断且无可见正文：模型哑火。不落库（空 assistant 行会与 live store
     /// 漂移），也**不能**当自然结束。
     Empty,
+}
+
+impl TextReply {
+    fn check_progress(self, retries: &mut usize) -> Result<(), String> {
+        if self == Self::Visible {
+            *retries = 0;
+            return Ok(());
+        }
+        *retries += 1;
+        if *retries <= EMPTY_REPLY_MAX_RETRIES {
+            return Ok(());
+        }
+        if self == Self::TruncatedEmpty {
+            return Err(format!(
+                "模型连续 {} 轮没有可见输出，本轮已达到输出长度上限。请调高模型的输出上限或降低思考强度后重试。",
+                *retries
+            ));
+        }
+        Err(format!(
+            "模型连续 {} 次没有返回任何可见正文（内容为空，或整段都包在思维标签里），任务终止",
+            *retries
+        ))
+    }
 }
 
 /// 判定一次「无工具调用」的回复该怎么处置，并给出清理后的正文。
@@ -523,7 +542,7 @@ pub(super) async fn run_agent_loop(
         // 2. max-tokens 截断处理（对齐 DSH BlockAssembler：丢弃未闭合的 tool-call block）。
         //    finish_reason == "length" 时，工具调用参数可能被截断不完整，执行会以残缺
         //    参数跑命令（安全相关）。整体丢弃 tool_calls（无法区分完整/残缺），
-        //    并把本轮视为"未完成"：有文本则保存后继续下一轮补完，无文本则直接跳过。
+        //    并把本轮视为"未完成"：有文本则保存后继续下一轮补完，无文本则检查无进展预算。
         let truncated = assistant_msg.finish_reason.as_deref() == Some("length");
         let mut assistant_msg = assistant_msg;
         if truncated {
@@ -1011,6 +1030,19 @@ mod tests {
         // 截断时同样一份输入走「跳过本片、下一轮补完」，而不是哑火补问
         let (kind, _) = classify_text_reply("<thinking>没说完", true);
         assert_eq!(kind, TextReply::TruncatedEmpty);
+    }
+
+    #[test]
+    fn empty_truncations_share_one_retry_budget_and_visible_text_resets_it() {
+        let mut retries = 0;
+        let truncated = classify_text_reply("<think>unfinished", true).0;
+        truncated.check_progress(&mut retries).unwrap();
+        let error = truncated.check_progress(&mut retries).unwrap_err();
+        assert!(error.contains("输出长度上限"));
+        TextReply::Visible.check_progress(&mut retries).unwrap();
+        assert_eq!(retries, 0);
+        truncated.check_progress(&mut retries).unwrap();
+        assert!(TextReply::Empty.check_progress(&mut retries).is_err());
     }
 
     /// 有可见正文（哪怕被思维标签包着）必须照常落库/收尾——守卫不能过宽。

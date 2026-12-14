@@ -7,11 +7,13 @@ import Button from '@/components/ui/Button';
 /** 覆盖层状态机。 */
 export type InstallOverlayStatus =
   /** 安装/卸载进行中（可取消）。 */
-  | { kind: 'running' }
+  | { kind: 'running'; cancelError?: string }
+  /** 正在切换目录，不再接受取消。 */
+  | { kind: 'committing' }
   /** 用户已点取消、等待任务中止。 */
   | { kind: 'cancelling' }
   /** 成功完成（提示重启后生效）。 */
-  | { kind: 'done' }
+  | { kind: 'done'; warning?: string }
   /** 任务已被取消。 */
   | { kind: 'cancelled' }
   /** 失败。 */
@@ -21,6 +23,7 @@ export type InstallOverlayKind = 'install' | 'uninstall' | 'update';
 
 /** 进行中进度（received/total；total 为 0 时显示不确定进度条）。 */
 export interface InstallOverlayProgress {
+  phase?: string;
   received: number;
   total: number;
 }
@@ -81,6 +84,12 @@ export default function InstallOverlay({
   const iconClass = 'w-10 h-10 mx-auto mb-3';
 
   switch (status.kind) {
+    case 'committing':
+      title = '正在更新插件';
+      icon = <Package className={`${iconClass} text-indigo-400`} />;
+      body = <p className="text-body text-fg-secondary">正在切换插件版本，请稍候…</p>;
+      footer = null;
+      break;
     case 'running':
     case 'cancelling':
       title =
@@ -95,7 +104,11 @@ export default function InstallOverlay({
             <X className="w-10 h-10" />
           </span>
         );
-        body = <p className="text-body text-fg-secondary">正在取消，请稍候…</p>;
+        body = (
+          <p className="text-body text-fg-secondary">
+            {kind === 'update' ? '已请求取消，正在等待更新结果…' : '正在取消，请稍候…'}
+          </p>
+        );
         footer = null;
       } else {
         icon = (
@@ -109,16 +122,21 @@ export default function InstallOverlay({
               {kind === 'install'
                 ? '下载并解压插件源码'
                 : kind === 'update'
-                  ? '下载并更新插件（保留个人数据）'
+                  ? progress?.phase === 'merging' ? '正在合并个人数据' : '下载并更新插件（保留个人数据）'
                   : '正在删除插件目录及其数据'}
               {(kind === 'install' || kind === 'update') && progress && (
                 <span className="block text-meta text-fg-tertiary mt-1">
                   {progress.total > 0
                     ? `${progress.received} / ${progress.total}`
-                    : '连接中…'}
+                    : progress.phase === 'merging' ? '正在校验…' : '连接中…'}
                 </span>
               )}
             </p>
+            {status.cancelError && (
+              <p className="text-meta text-amber-400 break-all">
+                取消请求失败，更新仍在进行：{status.cancelError}
+              </p>
+            )}
             <div className="w-72 h-1.5 rounded-full bg-zinc-700 overflow-hidden">
               {percent !== null ? (
                 <div
@@ -151,6 +169,9 @@ export default function InstallOverlay({
             : kind === 'update'
               ? '插件已更新，重启应用后生效。'
               : '插件目录已删除，重启应用后完全移除。'}
+          {status.warning && (
+            <span className="block mt-2 text-meta text-amber-400 break-all">{status.warning}</span>
+          )}
         </p>
       );
       footer = (
@@ -162,7 +183,11 @@ export default function InstallOverlay({
     case 'cancelled':
       icon = <X className={`${iconClass} text-fg-secondary`} />;
       title = kind === 'install' ? '已取消安装' : kind === 'update' ? '已取消更新' : '已取消卸载';
-      body = <p className="text-body text-fg-secondary">未留下任何残留文件。</p>;
+      body = (
+        <p className="text-body text-fg-secondary">
+          {kind === 'update' ? '原版本和个人数据未更改。' : '未留下任何残留文件。'}
+        </p>
+      );
       footer = (
         <Button variant="primary" size="sm" onClick={onClose}>
           关闭
@@ -203,7 +228,7 @@ export default function InstallOverlay({
       >
         {icon}
         <h2 className="text-title text-fg flex items-center gap-2">
-          {kind === 'install' ? <Package className="w-4 h-4" /> : <Trash2 className="w-4 h-4" />}
+          {kind !== 'uninstall' ? <Package className="w-4 h-4" /> : <Trash2 className="w-4 h-4" />}
           <span className="truncate">{pluginName}</span>
         </h2>
         <p className="text-meta text-fg-tertiary mt-1">{title}</p>

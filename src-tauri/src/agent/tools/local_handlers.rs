@@ -102,6 +102,7 @@ impl LocalHandler for FsWriteHandler {
             .and_then(|v| v.as_str())
             .ok_or_else(|| AppError::Other("fs.write 缺少 __plugin_id".into()))?;
 
+        let _guard = crate::plugins::update::files(plugin_id).read_owned().await;
         let file_path = resolve_write_path(&ctx.config_dir, plugin_id, path)?;
         let bytes = content.len();
         std::fs::write(&file_path, content)
@@ -133,6 +134,7 @@ impl LocalHandler for FsAppendHandler {
             .and_then(|v| v.as_str())
             .ok_or_else(|| AppError::Other("fs.append 缺少 __plugin_id".into()))?;
 
+        let _guard = crate::plugins::update::files(plugin_id).read_owned().await;
         let file_path = resolve_write_path(&ctx.config_dir, plugin_id, path)?;
 
         // JSONL convention: each entry on its own line. If the file already

@@ -4,7 +4,6 @@ import {
   keyUsageCount,
   parsePortInput,
   secretSaveFailedMessage,
-  shouldResetPortOnBlur,
   validateConnectionForm,
 } from '@/lib/connectionFormModel';
 import type { SavedConnection } from '@/lib/types';
@@ -288,26 +287,18 @@ describe('keyUsageCount', () => {
   });
 });
 
-describe('parsePortInput / shouldResetPortOnBlur', () => {
-  it('onChange 规则：正整数才采纳，越界值也先放行（保存时校验拦）', () => {
-    expect(parsePortInput('22')).toBe(22);
+describe('parsePortInput', () => {
+  it('仅接受范围内完整十进制整数', () => {
+    expect(parsePortInput('1')).toBe(1);
+    expect(parsePortInput('0022')).toBe(22);
     expect(parsePortInput('65535')).toBe(65535);
-    expect(parsePortInput('65536')).toBe(65536);
-    expect(parsePortInput('22abc')).toBe(22);
-    expect(parsePortInput('0')).toBeNull();
-    expect(parsePortInput('-5')).toBeNull();
-    expect(parsePortInput('abc')).toBeNull();
-    expect(parsePortInput('')).toBeNull();
-  });
-
-  it('onBlur 规则：只有完全不是数字（或为空）才回落默认端口', () => {
-    expect(shouldResetPortOnBlur('')).toBe(true);
-    expect(shouldResetPortOnBlur('abc')).toBe(true);
-    // 「0」「-5」「22abc」能解析出数字：保留用户输入，交由保存校验拦截
-    expect(shouldResetPortOnBlur('0')).toBe(false);
-    expect(shouldResetPortOnBlur('-5')).toBe(false);
-    expect(shouldResetPortOnBlur('22abc')).toBe(false);
-    expect(shouldResetPortOnBlur('22')).toBe(false);
+    for (const raw of ['65536', '22abc', '0', '-5', 'abc', '', '3.5', '2e3', ' 22']) {
+      expect(parsePortInput(raw)).toBeNull();
+    }
+    for (const port of [NaN, 22.5, Infinity]) {
+      expect(validateConnectionForm({ ...validValues, port }).port).toBeTruthy();
+      expect(validateConnectionForm({ ...validValues, useJump: true, jumpPort: port }).jumpPort).toBeTruthy();
+    }
   });
 });
 

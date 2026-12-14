@@ -92,6 +92,34 @@ describe('sftpTransferManager 的订阅生命周期', () => {
     detachTransferListeners();
   });
 
+  it('大小未知时只显示已下载字节，完成时采用实际大小而不是末次进度', async () => {
+    const { listen } = await import('@tauri-apps/api/event');
+    const { useTransferStore } = await import('./transferStore');
+    const { attachTransferListeners, detachTransferListeners } = await import('./sftpTransferManager');
+    vi.mocked(listen).mockClear();
+    attachTransferListeners();
+    const emit = (name: string, payload: unknown) => {
+      const handler = vi.mocked(listen).mock.calls.find(([key]) => key === name)?.[1];
+      if (!handler) throw new Error('缺少传输监听');
+      handler({ event: name, id: 1, payload });
+    };
+    emit('agent-transfer-start', {
+      transferId: 'b', sessionId: 's', taskId: 't', kind: 'download',
+      fileName: 'b.txt', localPath: '/b.txt', remotePath: '/b.txt', total: 0,
+    });
+    emit('sftp-download-progress', { downloadId: 'b', written: 5, total: null });
+    expect(useTransferStore.getState().items.b).toMatchObject({
+      status: 'active', written: 5, total: 0, statusText: '已下载 5 B',
+    });
+    emit('sftp-download-done', { downloadId: 'b', written: 97 });
+    emit('agent-transfer-finished', { transferId: 'b', status: 'done' });
+    expect(useTransferStore.getState().items.b).toMatchObject({
+      status: 'done', written: 97, total: 97,
+    });
+    useTransferStore.getState().removeItem('b');
+    detachTransferListeners();
+  });
+
   it('重复 attach 不会重复注册（StrictMode 双挂载），detach 后归零', async () => {
     const { attachTransferListeners, detachTransferListeners } = await import(
       './sftpTransferManager'

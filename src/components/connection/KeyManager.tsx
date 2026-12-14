@@ -249,7 +249,11 @@ export default function KeyManager({
                       onChange={(e) => setRenameValue(e.target.value)}
                       onKeyDown={(e) => {
                         if (e.key === 'Enter') void handleRename(key.id);
-                        if (e.key === 'Escape') setRenamingId(null);
+                        if (e.key === 'Escape') {
+                          e.preventDefault();
+                          e.stopPropagation();
+                          setRenamingId(null);
+                        }
                       }}
                       className={`min-w-0 flex-1 ${fieldClass}`}
                     />

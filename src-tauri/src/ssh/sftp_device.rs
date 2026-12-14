@@ -48,13 +48,15 @@ mod mobile {
         linux_runtime::Environment,
         ssh::{
             connection::SshManager,
-            sftp_atomic::{commit_resolved_temp_file, remote_parent_path, remote_sidecar_path},
+            sftp_atomic::{
+                commit_resolved_temp_file, remote_parent_path, remote_sidecar_path, SftpSession,
+            },
             sftp_transfer::{check_cancelled, stream_remote_to_writer, stream_to_document},
         },
         util::{is_content_uri, open_content_uri_file, ContentOpenMode},
     };
     use russh_sftp::{
-        client::{error::Error, SftpSession},
+        client::error::Error,
         protocol::{OpenFlags, StatusCode},
     };
     use tauri::AppHandle;
@@ -174,10 +176,10 @@ mod mobile {
             session_id: &str,
             remote: &str,
             transfer_id: &str,
-            total: u64,
+            total: Option<u64>,
             overwrite: bool,
             cancel: &mut Receiver<bool>,
-        ) -> Result<(), AppError> {
+        ) -> Result<u64, AppError> {
             check_cancelled(cancel, "下载已取消")?;
             let (raw, chunk) = ssh.open_sftp_raw(session_id).await?;
             let raw = std::sync::Arc::new(raw);
@@ -222,27 +224,28 @@ mod mobile {
                             None,
                         )
                         .await?;
-                        if written != total {
-                            return Err(AppError::Ssh("下载不完整，已保留原文件".into()));
-                        }
                         file.shutdown()
                             .await
                             .map_err(|e| AppError::Ssh(format!("保存文件失败，{e}")))?;
                         check_cancelled(cancel, "下载已取消")?;
-                        commit_resolved_temp_file(&sftp, &temp, &target, overwrite).await
+                        commit_resolved_temp_file(&sftp, &temp, &target, overwrite).await?;
+                        Ok(written)
                     }
                     .await;
-                    if let Err(e) = result {
-                        drop(file);
-                        let _ = sftp.remove_file(&temp).await;
-                        return Err(e);
-                    }
+                    let written = match result {
+                        Ok(written) => written,
+                        Err(e) => {
+                            drop(file);
+                            let _ = sftp.remove_file(&temp).await;
+                            return Err(e);
+                        }
+                    };
                     emit_event(
                         app,
                         "sftp-download-done",
-                        serde_json::json!({"downloadId":transfer_id}),
+                        serde_json::json!({"downloadId":transfer_id,"written":written}),
                     );
-                    Ok(())
+                    Ok(written)
                 }
             }
         }

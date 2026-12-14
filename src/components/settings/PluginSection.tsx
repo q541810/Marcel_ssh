@@ -1,4 +1,4 @@
-import { useState, useEffect, useCallback } from 'react';
+import { useState, useEffect, useCallback, useRef } from 'react';
 import { ChevronDown, ChevronRight, Puzzle, Eye, Wrench, Shield, FolderOpen, Check, Settings, Syringe, AlertCircle, RotateCw, Trash2, ArrowUpCircle, Store } from 'lucide-react';
 import { writeText } from '@tauri-apps/plugin-clipboard-manager';
 import { subscribeTauriEventReady } from '@/lib/tauriEvent';
@@ -7,7 +7,7 @@ import { usePluginStore } from '@/stores/pluginStore';
 import { useMarketStore } from '@/stores/marketStore';
 import { useMarketPageStore } from '@/stores/marketPageStore';
 import { useSettingsStore } from '@/stores/settingsStore';
-import type { PluginManifest } from '@/lib/types';
+import type { PluginInstallProgress, PluginManifest } from '@/lib/types';
 import { satisfiesMinVersion } from '@/lib/semver';
 import { capabilityLabel } from '@/lib/pluginCapabilities';
 import { getErrorMessage, parseAppError } from '@/lib/errors';
@@ -187,99 +187,86 @@ function PluginCard({ manifest, appVersion, injectionStatus, updateInfo, onResta
   const [overlayOpen, setOverlayOpen] = useState(false);
   const [overlayStatus, setOverlayStatus] = useState<InstallOverlayStatus>({ kind: 'running' });
   const [overlayProgress, setOverlayProgress] = useState<InstallOverlayProgress | null>(null);
-  const [installId, setInstallId] = useState<string | null>(null);
+  const activeUpdate = useRef<{
+    id: string;
+    submitted: boolean;
+    cancelRequested: boolean;
+    committing: boolean;
+  } | null>(null);
 
   const hasUpdate = !!updateInfo && !updateDone && !uninstallDone;
   const sourceUrl = useMarketStore((s) => s.sourceUrl);
 
   const handleUpdate = useCallback(async () => {
-    if (!updateInfo) return;
+    if (!updateInfo || activeUpdate.current) return;
     setShowUpdateConfirm(false);
     setUpdateError(null);
-    const id = crypto.randomUUID();
-    setInstallId(id);
+    const task = { id: crypto.randomUUID(), submitted: false, cancelRequested: false, committing: false };
+    activeUpdate.current = task;
     setOverlayStatus({ kind: 'running' });
     setOverlayProgress(null);
     setOverlayOpen(true);
     setUpdating(true);
 
-    // 顺序契约：必须先等监听注册完成，再发起会引发这些事件的更新命令，否则
-    // 更新开始得比监听就绪早，前几条进度事件会丢。用 Ready 变体既保住这个顺序，
-    // 又不必自己维护「Promise resolve 之后才有值」的 unlisten 变量。
-    const [unlistenProgress, unlistenDone, unlistenCancelled] = await Promise.all([
-      subscribeTauriEventReady<{
-        installId: string;
-        phase: string;
-        received: number;
-        total: number;
-      }>('plugin-install-progress', (payload) => {
-        if (payload.installId !== id) return;
-        setOverlayProgress({ received: payload.received, total: payload.total });
-      }),
-      subscribeTauriEventReady<{ installId: string }>(
-        'plugin-install-done',
-        (payload) => {
-          if (payload.installId !== id) return;
-          setOverlayStatus({ kind: 'done' });
-          setUpdateDone(true);
-          setUpdating(false);
-          // 回填新版本号（不触发全量 fetch，避免其它插件闪烁）
-          if (updateInfo)
-            usePluginStore.getState().patchManifest(manifest.id, {
-              version: updateInfo.marketVersion,
-            } as Partial<PluginManifest>);
-        },
-      ),
-      subscribeTauriEventReady<{ installId: string }>(
-        'plugin-install-cancelled',
-        (payload) => {
-          if (payload.installId !== id) return;
-          setOverlayStatus({ kind: 'cancelled' });
-          setUpdating(false);
-        },
-      ),
-    ]);
-
+    // 先挂好进度监听。只有更新命令的返回值能确认最终版本或取消结果，
+    // 取消请求本身（甚至它的失败）都不代表更新已经停止。
+    let unsubscribe: (() => void) | undefined;
     try {
-      await pluginUpdate(updateInfo.repoUrl, id, sourceUrl || undefined);
-      setOverlayStatus({ kind: 'done' });
+      unsubscribe = await subscribeTauriEventReady<PluginInstallProgress>(
+        'plugin-install-progress',
+        (payload) => {
+          if (activeUpdate.current !== task || payload.installId !== task.id) return;
+          if (payload.phase === 'committing') {
+            task.committing = true;
+            setOverlayStatus({ kind: 'committing' });
+          }
+          setOverlayProgress(payload);
+        },
+      );
+      if (task.cancelRequested) {
+        // 注册监听期间就取消了，后端任务尚未开始。
+        setOverlayStatus({ kind: 'cancelled' });
+        return;
+      }
+      task.submitted = true;
+      const result = await pluginUpdate(updateInfo.repoUrl, task.id, sourceUrl || undefined, manifest.id);
+      setOverlayStatus({ kind: 'done', warning: result.warning });
       setUpdateDone(true);
-      setUpdating(false);
-      usePluginStore.getState().patchManifest(manifest.id, { version: updateInfo.marketVersion } as Partial<PluginManifest>);
+      usePluginStore.getState().patchManifest(result.id, { version: result.version });
     } catch (e) {
-      const parsed = parseAppError(e);
-      if (parsed.kind === 'Cancelled' || parsed.message.includes('取消')) {
+      const error = parseAppError(e);
+      if (error.kind === 'Cancelled') {
         setOverlayStatus({ kind: 'cancelled' });
       } else {
-        const msg = getErrorMessage(e);
-        setOverlayStatus({ kind: 'error', message: msg });
-        setUpdateError(msg);
+        setOverlayStatus({ kind: 'error', message: error.message });
+        setUpdateError(error.message);
       }
-      setUpdating(false);
     } finally {
-      unlistenProgress();
-      unlistenDone();
-      unlistenCancelled();
+      activeUpdate.current = null;
+      setUpdating(false);
+      unsubscribe?.();
     }
-  }, [updateInfo, sourceUrl]);
+  }, [updateInfo, sourceUrl, manifest.id]);
 
   const handleCancelUpdate = useCallback(async () => {
-    if (!installId) return;
+    const task = activeUpdate.current;
+    if (!task || task.cancelRequested || task.committing) return;
+    task.cancelRequested = true;
     setOverlayStatus({ kind: 'cancelling' });
+    if (!task.submitted) return;
     try {
-      await pluginInstallCancel(installId);
-    } catch {
-      setOverlayStatus({ kind: 'cancelled' });
-      setUpdating(false);
+      await pluginInstallCancel(task.id);
+    } catch (e) {
+      // 延迟返回的取消失败不能把已完成的任务或新一次重试覆盖掉。
+      if (activeUpdate.current !== task || task.committing) return;
+      task.cancelRequested = false;
+      setOverlayStatus({ kind: 'running', cancelError: getErrorMessage(e) });
     }
-  }, [installId]);
+  }, []);
 
   const handleOverlayClose = useCallback(() => {
     setOverlayOpen(false);
-    if (overlayStatus.kind === 'done') {
-      setUpdateDone(true);
-    }
-  }, [overlayStatus.kind]);
+  }, []);
 
   const handleUninstall = async () => {
     setUninstalling(true);
@@ -386,7 +373,7 @@ function PluginCard({ manifest, appVersion, injectionStatus, updateInfo, onResta
             <Button
               variant="secondary"
               size="sm"
-              disabled={!hasConfigView || uninstallDone}
+              disabled={!hasConfigView || uninstallDone || updating}
               onClick={() => hasConfigView && setConfigOpen(true)}
               title={hasConfigView ? '打开配置界面' : '此插件未提供配置界面'}
             >
@@ -419,7 +406,7 @@ function PluginCard({ manifest, appVersion, injectionStatus, updateInfo, onResta
       {updateDone && (
         <div className="px-5 py-3 border-b border-edge-subtle bg-emerald-500/5">
           <p className="text-meta text-emerald-400 leading-relaxed">
-            已更新至 v{updateInfo?.marketVersion}，重启应用后生效
+            已更新至 v{manifest.version}，重启应用后生效
           </p>
         </div>
       )}
@@ -641,6 +628,7 @@ export function PluginSection() {
   const error = usePluginStore((s) => s.error);
   const fetchPlugins = usePluginStore((s) => s.fetchPlugins);
   const marketPlugins = useMarketStore((s) => s.plugins);
+  const marketLoaded = useMarketStore((s) => s.loaded);
   const marketLoading = useMarketStore((s) => s.loading);
   const marketError = useMarketStore((s) => s.error);
   const fetchMarket = useMarketStore((s) => s.fetch);
@@ -658,10 +646,10 @@ export function PluginSection() {
 
   // 后台自动检查更新（不阻塞启动，失败静默；仅在首次进入且未检查失败时自动拉一次）
   useEffect(() => {
-    if (marketPlugins.length === 0 && !marketLoading && !marketError) {
+    if (!marketLoaded && !marketLoading && marketError === null) {
       void fetchMarket();
     }
-  }, [marketPlugins.length, marketLoading, marketError, fetchMarket]);
+  }, [marketLoaded, marketLoading, marketError, fetchMarket]);
 
   const handleCopy = async () => {
     await writeText(pluginDir);

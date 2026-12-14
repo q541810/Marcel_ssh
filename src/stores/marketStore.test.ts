@@ -45,7 +45,7 @@ describe('marketStore', () => {
   beforeEach(() => {
     vi.clearAllMocks();
     localStorage.clear();
-    useMarketStore.setState({ plugins: [], loading: false, error: null, sourceUrl: '' });
+    useMarketStore.setState(useMarketStore.getInitialState());
   });
 
   it('fetches the index and stores plugins', async () => {
@@ -74,6 +74,44 @@ describe('marketStore', () => {
     expect(localStorage.getItem('marcel.market.source')).toBeNull();
     expect(useMarketStore.getState().sourceUrl).toBe('');
     expect(MARKET_DEFAULT_SOURCE).toBe('');
+  });
+
+  it('ignores stale successes and failures even after switching back to the same URL', async () => {
+    const { fetch, setSource } = useMarketStore.getState();
+    let resolveOld!: (value: MarketIndex) => void;
+    let rejectMirror!: (error: Error) => void;
+    marketListMock
+      .mockReturnValueOnce(new Promise<MarketIndex>((resolve) => { resolveOld = resolve; }))
+      .mockReturnValueOnce(new Promise<MarketIndex>((_, reject) => { rejectMirror = reject; }))
+      .mockResolvedValueOnce(makeIndex(['current']));
+    const old = fetch();
+    setSource('https://mirror.example.com');
+    const mirror = fetch();
+    setSource('');
+    const current = fetch();
+    await current;
+    resolveOld(makeIndex(['old']));
+    rejectMirror(new Error('stale error'));
+    await Promise.all([old, mirror]);
+    expect(marketListMock.mock.calls).toEqual([[undefined], ['https://mirror.example.com'], [undefined]]);
+    expect(useMarketStore.getState()).toMatchObject({
+      plugins: [{ id: 'current' }], loaded: true, loading: false, error: null,
+    });
+  });
+
+  it('clears old results on a source change and allows a manual refresh after an empty result', async () => {
+    const { fetch, setSource } = useMarketStore.getState();
+    marketListMock.mockResolvedValueOnce(makeIndex(['old']))
+      .mockResolvedValueOnce(makeIndex([]))
+      .mockResolvedValueOnce(makeIndex(['fresh']));
+    await fetch();
+    setSource('https://mirror.example.com');
+    expect(useMarketStore.getState()).toMatchObject({ plugins: [], loaded: false });
+    await Promise.all([fetch(), fetch()]);
+    expect(marketListMock).toHaveBeenCalledTimes(2);
+    expect(useMarketStore.getState()).toMatchObject({ plugins: [], loaded: true });
+    await fetch();
+    expect(useMarketStore.getState().plugins[0]?.id).toBe('fresh');
   });
 
   it('records a readable error when the fetch fails', async () => {

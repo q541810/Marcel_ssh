@@ -4,7 +4,6 @@ import { EditorState } from '@codemirror/state';
 import {
   buildExtensions,
   loadLanguageExtension,
-  readDocText,
   type EditorVariant,
 } from '@/lib/codeEditor';
 
@@ -23,7 +22,17 @@ interface Options {
  * 否则依赖它的「读文件」effect 会重跑、把编辑中的内容冲掉。
  */
 export function useCodeEditorView({ fileName, variant, onSave, onUpdate }: Options) {
-  const containerRef = useRef<HTMLDivElement>(null);
+  // 手机全屏页先挂外壳，下一帧才挂正文。读文件、加载语言包可以并行于动画，
+  // 但建 view 必须等到 ref 真正收到节点，不能把「还没挂载」当作「已经关闭」。
+  const container = useRef<HTMLDivElement | null>(null);
+  const waitingForMount = useRef<((ready: boolean) => void) | null>(null);
+  const containerRef = useCallback((node: HTMLDivElement | null) => {
+    container.current = node;
+    if (node) {
+      waitingForMount.current?.(true);
+      waitingForMount.current = null;
+    }
+  }, []);
   const viewRef = useRef<EditorView | null>(null);
   const onSaveRef = useRef(onSave);
   const onUpdateRef = useRef(onUpdate);
@@ -31,28 +40,32 @@ export function useCodeEditorView({ fileName, variant, onSave, onUpdate }: Optio
   onUpdateRef.current = onUpdate;
 
   const destroy = useCallback(() => {
+    waitingForMount.current?.(false);
+    waitingForMount.current = null;
     if (viewRef.current) {
       viewRef.current.destroy();
       viewRef.current = null;
     }
   }, []);
 
-  /**
-   * 建 view 并返回「脏判断的基线文本」（编辑器视角下的原文：换行符已按文档规则处理，
-   * 不一定与传入的 content 逐字节相同）。被取消或没有容器时返回 null。
-   */
+  /** 返回新 view；调用方可用其不可变文档作为脏判断基线。取消时返回 null。 */
   const create = useCallback(
-    async (content: string, isCancelled: () => boolean): Promise<string | null> => {
-      if (!containerRef.current) return null;
-
+    async (content: string, isCancelled: () => boolean): Promise<EditorView | null> => {
       destroy();
 
       const language = await loadLanguageExtension(fileName);
+      if (isCancelled()) return null;
+      if (!container.current) {
+        const mounted = await new Promise<boolean>((resolve) => {
+          waitingForMount.current = resolve;
+        });
+        if (!mounted) return null;
+      }
 
       // 等动态语言包期间组件可能已被卸载/关闭：cleanup 早就跑过 destroy()，
       // 此时若继续往下建 view，它会挂在已脱离文档的容器上且再没人销毁（泄漏）。
       // 判定必须在最后一处 await 之后、`new EditorView` 之前。
-      if (isCancelled() || !containerRef.current) return null;
+      if (isCancelled() || !container.current) return null;
 
       const view = new EditorView({
         state: EditorState.create({
@@ -65,11 +78,11 @@ export function useCodeEditorView({ fileName, variant, onSave, onUpdate }: Optio
             onUpdate: (u) => onUpdateRef.current?.(u),
           }),
         }),
-        parent: containerRef.current,
+        parent: container.current,
       });
 
       viewRef.current = view;
-      return readDocText(view.state);
+      return view;
     },
     [fileName, variant, destroy],
   );

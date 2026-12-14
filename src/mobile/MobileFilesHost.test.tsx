@@ -18,6 +18,8 @@ const mocks = vi.hoisted(() => ({
   sftpListDir: vi.fn(),
   sftpHomeDir: vi.fn(),
   sftpRename: vi.fn(async () => {}),
+  sftpCreateFile: vi.fn(async () => {}),
+  sftpWriteFile: vi.fn(async () => {}),
   sftpPasteEntry: vi.fn(async () => 'a (1).txt'),
   saveSettings: vi.fn(async () => {}),
   writeText: vi.fn(async () => {}),
@@ -36,7 +38,8 @@ vi.mock('@/lib/tauri', () => ({
   sftpMkdir: vi.fn(async () => {}),
   sftpRemove: vi.fn(async () => {}),
   sftpRemoveViaShell: vi.fn(async () => {}),
-  sftpWriteFile: vi.fn(async () => {}),
+  sftpCreateFile: mocks.sftpCreateFile,
+  sftpWriteFile: mocks.sftpWriteFile,
   isContentUri: (p: string) => p.startsWith('content://'),
 }));
 
@@ -255,6 +258,8 @@ beforeEach(() => {
   mocks.sftpHomeDir.mockReset();
   mocks.sftpHomeDir.mockResolvedValue('/usr/home/u');
   mocks.sftpRename.mockClear();
+  mocks.sftpCreateFile.mockClear();
+  mocks.sftpWriteFile.mockClear();
   mocks.sftpPasteEntry.mockClear();
   useFileClipboardStore.getState().clear();
   mocks.saveSettings.mockClear();
@@ -277,6 +282,32 @@ afterEach(() => {
   act(() => root.unmount());
   container.remove();
   resetBackHandlers();
+});
+
+it('新建文件遇到同名时在面板中提示，改名重试仍只调用独占创建', async () => {
+  mocks.sftpCreateFile.mockRejectedValueOnce(new Error('已存在同名文件'));
+  await mountFilesTab();
+  await click(findButton('新建'));
+  const newFile = [...document.body.querySelectorAll('button')].find(
+    (button) => button.textContent?.trim() === '新建文件',
+  )!;
+  await click(newFile);
+  const input = document.body.querySelector<HTMLInputElement>('input[placeholder="文件名称"]')!;
+  const submit = async (name: string) => {
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(input, name);
+      input.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    await click(findBodyButton('创建'));
+  };
+  await submit('a.txt');
+  expect(document.body.querySelector('[role="alert"]')?.textContent).toContain('已存在同名文件');
+  expect(mocks.sftpCreateFile).toHaveBeenCalledWith('s1', '/home/user/a.txt');
+  const listsBefore = mocks.sftpListDir.mock.calls.length;
+  await submit('notes.txt');
+  expect(mocks.sftpCreateFile).toHaveBeenLastCalledWith('s1', '/home/user/notes.txt');
+  expect(mocks.sftpWriteFile).not.toHaveBeenCalled();
+  expect(mocks.sftpListDir.mock.calls.length).toBeGreaterThan(listsBefore);
 });
 
 /**

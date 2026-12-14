@@ -123,9 +123,71 @@ pub enum StreamEvent {
     },
 }
 
+/// 一次 manager 调用里每次尝试的最终用量。兼容渠道可能在同一响应中多次
+/// 上报累计快照，不能逐帧相加；只有 Retrying 才划分尝试。未上报的尝试不估算消耗。
+#[derive(Default)]
+pub(crate) struct AttemptUsage {
+    previous: Vec<TokenUsage>,
+    current: Option<TokenUsage>,
+}
+
+impl AttemptUsage {
+    pub(crate) fn observe(&mut self, event: &StreamEvent) {
+        match event {
+            StreamEvent::Usage { usage } => self.current = Some(usage.clone()),
+            StreamEvent::Retrying { .. } => {
+                if let Some(usage) = self.current.take() {
+                    self.previous.push(usage);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    pub(crate) fn reports(&self) -> impl Iterator<Item = &TokenUsage> {
+        self.previous.iter().chain(self.current.iter())
+    }
+
+    /// 最后一次尝试没报用量时必须回到本地估算，不能拿上一次的数字充当精确值。
+    pub(crate) fn latest(&self) -> Option<&TokenUsage> {
+        self.current.as_ref()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::StreamEvent;
+
+    #[test]
+    fn retry_keeps_one_report_per_attempt_and_resets_the_context_sample() {
+        let mut usage = super::AttemptUsage::default();
+        let report = |n| StreamEvent::Usage {
+            usage: super::TokenUsage {
+                prompt_tokens: n,
+                ..Default::default()
+            },
+        };
+        let retry = StreamEvent::Retrying {
+            attempt: 1,
+            max_attempts: 3,
+            delay_secs: 0.0,
+            last_error: String::new(),
+            discard_partial: false,
+        };
+        usage.observe(&report(10));
+        usage.observe(&report(20));
+        usage.observe(&retry);
+        assert!(usage.latest().is_none());
+        assert_eq!(usage.reports().count(), 1);
+        usage.observe(&retry);
+        usage.observe(&report(30));
+        usage.observe(&report(30));
+        assert_eq!(usage.latest().unwrap().prompt_tokens, 30);
+        assert_eq!(
+            usage.reports().map(|u| u.prompt_tokens).collect::<Vec<_>>(),
+            [20, 30]
+        );
+    }
 
     /// 终态事件的线上形状：前端按 `type` 分流，`Done` = 模型自然结束、
     /// `Cancelled` = 取消终止——**两者不能长得一样**，否则前端会把取消当自然

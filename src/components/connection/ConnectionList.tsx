@@ -141,6 +141,9 @@ export default function ConnectionList() {
   const [deleteTarget, setDeleteTarget] = useState<SavedConnection | null>(null);
   const [renameInput, setRenameInput] = useState('');
   const [formOpen, setFormOpen] = useState(false);
+  const [formSaving, setFormSaving] = useState(false);
+  // Modal 退场时仍挂载；快速重开也必须拿到新的草稿和提交锁。
+  const [formRevision, setFormRevision] = useState(0);
   const [editingConnection, setEditingConnection] =
     useState<SavedConnection | undefined>(undefined);
   /**
@@ -781,19 +784,20 @@ export default function ConnectionList() {
     setRenameInput('');
   };
 
-  const handleSave = async (saved: SavedConnection) => {
-    await addConnection(saved);
+  const closeForm = () => {
     setFormOpen(false);
     setEditingConnection(undefined);
   };
 
   const openNewConnectionForm = () => {
     setEditingConnection(undefined);
+    setFormRevision((revision) => revision + 1);
     setFormOpen(true);
   };
 
   const openEditForm = (conn: SavedConnection) => {
     setEditingConnection(conn);
+    setFormRevision((revision) => revision + 1);
     setFormOpen(true);
     closeContextMenu();
   };
@@ -1117,19 +1121,21 @@ export default function ConnectionList() {
       {/* New / Edit connection modal */}
       <Modal
         open={formOpen}
-        onClose={() => {
-          setFormOpen(false);
-          setEditingConnection(undefined);
-        }}
+        dismissible={!formSaving}
+        onClose={closeForm}
         title={editingConnection ? '编辑连接' : '新建连接'}
       >
         <ConnectionForm
+          key={formRevision}
+          open={formOpen}
           connection={editingConnection}
-          onSave={handleSave}
-          onCancel={() => {
-            setFormOpen(false);
-            setEditingConnection(undefined);
+          onSave={addConnection}
+          onSavingChange={setFormSaving}
+          onSaved={() => {
+            setLocalError(null);
+            closeForm();
           }}
+          onCancel={closeForm}
           // 表单保存后即关闭，自己那条提示活不到用户看见；交给列表这条既有红条说。
           onSecretsSaveError={setLocalError}
         />

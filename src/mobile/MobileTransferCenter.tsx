@@ -210,7 +210,8 @@ function Item({ item }: { item: StoredTransferItem }) {
         )}
         <div className="mt-2 flex flex-wrap items-center gap-x-2">
           <span className="mr-auto text-caption tabular-nums text-fg-tertiary">
-            {pending && item.written > 0 ? `${formatSize(item.written)} / ` : ''}
+            {pending && item.written > 0 ? formatSize(item.written) : ''}
+            {pending && item.written > 0 && item.total > 0 ? ' / ' : ''}
             {item.total > 0 ? formatSize(item.total) : ''}
           </span>
           {source && (

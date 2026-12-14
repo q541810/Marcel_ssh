@@ -1457,10 +1457,9 @@ export default function FileManagerPanel({ sessionId, connectionKey }: FileManag
           filePath={editorFile.path}
           fileName={editorFile.name}
           fileSize={editorFile.size}
-          onClose={() => setEditorFile(null)}
+          onClose={() => setEditorFile((current) => current === editorFile ? null : current)}
           onSaved={() => {
-            setEditorFile(null);
-            loadDirectory(currentPath);
+            void loadDirectory(currentPath);
           }}
         />
       )}

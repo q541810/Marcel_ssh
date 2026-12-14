@@ -46,6 +46,32 @@ impl SftpSession {
     }
 }
 
+/// 「新建文件」只允许独占创建。让服务端在一次 OPEN 中判断同名冲突；
+/// 不走编辑器的替换流程，也不解析或跟随末端链接。
+pub(crate) async fn create_new_remote_file(
+    sftp: &russh_sftp::client::SftpSession,
+    path: &str,
+) -> Result<(), AppError> {
+    use russh_sftp::protocol::OpenFlags;
+    use tokio::io::AsyncWriteExt;
+
+    let flags = OpenFlags::CREATE | OpenFlags::EXCLUDE | OpenFlags::WRITE;
+    let mut file = match sftp.open_with_flags(path, flags).await {
+        Ok(file) => file,
+        Err(e) => {
+            // SFTP v3 的失败码不一定区分同名与权限问题。补查仅用于提示，
+            // 无论查到什么都不能降级为普通 OPEN 或覆盖写。
+            if sftp.symlink_metadata(path).await.is_ok() {
+                return Err(AppError::Ssh("已存在同名文件或目录，请换一个名称".into()));
+            }
+            return Err(AppError::Ssh(format!("无法独占创建远程文件: {e}")));
+        }
+    };
+    file.shutdown()
+        .await
+        .map_err(|e| AppError::Ssh(format!("未能确认新文件已关闭，请刷新目录: {e}")))
+}
+
 pub(crate) fn has_utf8_bom(data: &[u8]) -> bool {
     data.starts_with(b"\xEF\xBB\xBF")
 }
@@ -209,6 +235,68 @@ pub(crate) async fn commit_resolved_temp_file(
 #[cfg(test)]
 mod tests {
     use super::{has_utf8_bom, remote_sidecar_path};
+
+    #[tokio::test]
+    async fn new_file_uses_exclusive_open_and_reports_name_conflicts() {
+        use russh_sftp::protocol::{Attrs, FileAttributes, Handle, OpenFlags, Status, StatusCode};
+        use russh_sftp::server;
+
+        struct MockDir {
+            created: bool,
+        }
+
+        impl server::Handler for MockDir {
+            type Error = StatusCode;
+            fn unimplemented(&self) -> StatusCode {
+                StatusCode::OpUnsupported
+            }
+            async fn open(
+                &mut self,
+                id: u32,
+                path: String,
+                flags: OpenFlags,
+                _: FileAttributes,
+            ) -> Result<Handle, StatusCode> {
+                let expected = OpenFlags::CREATE | OpenFlags::EXCLUDE | OpenFlags::WRITE;
+                if path != "/notes.txt" || flags.bits() != expected.bits() {
+                    return Err(StatusCode::OpUnsupported);
+                }
+                if self.created {
+                    return Err(StatusCode::Failure);
+                }
+                self.created = true;
+                Ok(Handle { id, handle: path })
+            }
+            async fn close(&mut self, id: u32, _: String) -> Result<Status, StatusCode> {
+                Ok(Status {
+                    id,
+                    status_code: StatusCode::Ok,
+                    error_message: String::new(),
+                    language_tag: String::new(),
+                })
+            }
+            async fn lstat(&mut self, id: u32, _: String) -> Result<Attrs, StatusCode> {
+                if !self.created {
+                    return Err(StatusCode::NoSuchFile);
+                }
+                Ok(Attrs {
+                    id,
+                    attrs: FileAttributes::default(),
+                })
+            }
+        }
+
+        let (client, peer) = tokio::io::duplex(64 * 1024);
+        server::run(peer, MockDir { created: false }).await;
+        let sftp = russh_sftp::client::SftpSession::new(client).await.unwrap();
+        super::create_new_remote_file(&sftp, "/notes.txt")
+            .await
+            .unwrap();
+        let conflict = super::create_new_remote_file(&sftp, "/notes.txt")
+            .await
+            .unwrap_err();
+        assert!(conflict.to_string().contains("已存在同名"));
+    }
 
     #[test]
     fn phone_mount_match_respects_component_boundaries() {

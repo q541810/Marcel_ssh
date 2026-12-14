@@ -115,6 +115,21 @@ impl ConversationDb {
         round: Option<&crate::llm::provider::TokenUsage>,
         last: LastContext,
     ) -> RusqliteResult<Option<ConversationUsage>> {
+        self.record_attempts(conversation_id, round, Some(last))
+    }
+
+    /// 同一次调用中的每次尝试最多记一笔，直接加到 u64，在同一把锁内写一次。
+    /// 后台复盘传 None 保留对话本身的上下文快照；也没用量时不写库。
+    pub(crate) fn record_attempts<'a>(
+        &self,
+        conversation_id: &str,
+        attempts: impl IntoIterator<Item = &'a crate::llm::provider::TokenUsage>,
+        last: Option<LastContext>,
+    ) -> RusqliteResult<Option<ConversationUsage>> {
+        let mut attempts = attempts.into_iter().peekable();
+        if last.is_none() && attempts.peek().is_none() {
+            return Ok(None);
+        }
         let conn = self.conn.lock().unwrap();
 
         // `query_row(...).optional()` 三层含义：外层 None = 行不存在；
@@ -132,10 +147,12 @@ impl ConversationDb {
         };
 
         let mut usage = ConversationUsage::from_json_column(raw);
-        if let Some(round) = round {
-            usage.add_round(round);
+        for attempt in attempts {
+            usage.add_round(attempt);
         }
-        usage.last_context = Some(last);
+        if let Some(last) = last {
+            usage.last_context = Some(last);
+        }
 
         let json = serde_json::to_string(&usage).unwrap_or_default();
         conn.execute(
@@ -174,26 +191,7 @@ impl ConversationDb {
         conversation_id: &str,
         round: &crate::llm::provider::TokenUsage,
     ) -> RusqliteResult<Option<ConversationUsage>> {
-        let conn = self.conn.lock().unwrap();
-        let raw: Option<String> = match conn
-            .query_row(
-                "SELECT usage_json FROM conversations WHERE id = ?1",
-                [conversation_id],
-                |row| row.get::<_, Option<String>>(0),
-            )
-            .optional()?
-        {
-            None => return Ok(None),
-            Some(v) => v,
-        };
-        let mut usage = ConversationUsage::from_json_column(raw);
-        usage.add_round(round);
-        let json = serde_json::to_string(&usage).unwrap_or_default();
-        conn.execute(
-            "UPDATE conversations SET usage_json = ?1 WHERE id = ?2",
-            (&json, conversation_id),
-        )?;
-        sum_with_sub_conversations(&conn, conversation_id).map(Some)
+        self.record_attempts(conversation_id, Some(round), None)
     }
 }
 
@@ -203,6 +201,49 @@ mod tests {
     use crate::agent::conversation::test_support::create_test_db;
     use crate::agent::conversation::Conversation;
     use chrono::Utc;
+
+    #[test]
+    fn record_usage_sums_attempts_without_inflating_context_occupancy() {
+        let db = create_test_db();
+        let conv = db.create_conversation("conn_1", "A").unwrap();
+        let attempts = [
+            crate::llm::provider::TokenUsage {
+                prompt_tokens: 100,
+                completion_tokens: 10,
+                total_tokens: 110,
+                reasoning_tokens: Some(4),
+                ..Default::default()
+            },
+            crate::llm::provider::TokenUsage {
+                prompt_tokens: 101,
+                completion_tokens: 11,
+                total_tokens: 112,
+                cached_read_tokens: Some(70),
+                ..Default::default()
+            },
+        ];
+        let last = LastContext {
+            used_tokens: 101,
+            ..Default::default()
+        };
+        let usage = db
+            .record_attempts(&conv.id, &attempts, Some(last))
+            .unwrap()
+            .unwrap();
+        assert_eq!(usage, db.conversation_usage(&conv.id).unwrap());
+        assert_eq!(usage.prompt_tokens, 201);
+        assert_eq!(usage.completion_tokens, 21);
+        assert_eq!(usage.total_tokens, 222);
+        assert_eq!(usage.reasoning_tokens, Some(4));
+        assert_eq!(usage.cached_read_tokens, Some(70));
+        assert_eq!(usage.last_context, Some(last));
+        let side = db
+            .record_attempts(&conv.id, &attempts, None)
+            .unwrap()
+            .unwrap();
+        assert_eq!(side.total_tokens, 444);
+        assert_eq!(side.last_context, Some(last));
+    }
 
     /// 用量累计：多轮相加、可选字段「从未报过就保持 None」、
     /// 最近一次请求的快照被后一轮覆盖。

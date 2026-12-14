@@ -22,6 +22,10 @@ function loadSavedSource(): string {
 interface MarketState {
   /** 当前镜像前缀 URL（空 = 内置默认镜像）。持久化在 localStorage，不进 AppSettings。 */
   sourceUrl: string;
+  /** 即使切回同一地址，也不能复用切换前还在飞的索引。 */
+  sourceRevision: number;
+  /** 当前源至少成功加载过一次（包括合法的空索引）。 */
+  loaded: boolean;
   plugins: MarketPlugin[];
   loading: boolean;
   error: string | null;
@@ -44,6 +48,8 @@ interface MarketState {
 
 export const useMarketStore = create<MarketState>((set, get) => ({
   sourceUrl: loadSavedSource(),
+  sourceRevision: 0,
+  loaded: false,
   plugins: [],
   loading: false,
   error: null,
@@ -55,19 +61,31 @@ export const useMarketStore = create<MarketState>((set, get) => ({
     set((s) => ({ installedOverrides: { ...s.installedOverrides, [id]: false } })),
 
   fetch: async () => {
-    if (get().loading) return;
+    const { sourceUrl, sourceRevision, loading } = get();
+    if (loading) return;
     set({ loading: true, error: null });
     try {
-      const index = await marketList(get().sourceUrl || undefined);
-      set({ plugins: index.plugins ?? [], loading: false, error: null });
+      const index = await marketList(sourceUrl || undefined);
+      if (sourceRevision !== get().sourceRevision) return;
+      set({ plugins: index.plugins ?? [], loaded: true, loading: false, error: null });
     } catch (e) {
+      if (sourceRevision !== get().sourceRevision) return;
       set({ loading: false, error: getErrorMessage(e) });
     }
   },
 
   setSource: (url) => {
     const trimmed = url.trim();
-    set({ sourceUrl: trimmed });
+    if (trimmed !== get().sourceUrl) {
+      set((s) => ({
+        sourceUrl: trimmed,
+        sourceRevision: s.sourceRevision + 1,
+        plugins: [],
+        loaded: false,
+        loading: false,
+        error: null,
+      }));
+    }
     try {
       if (trimmed) {
         localStorage.setItem(SOURCE_STORAGE_KEY, trimmed);

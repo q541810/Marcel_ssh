@@ -80,7 +80,7 @@ export function detectLineSeparator(content: string): '\r\n' | null {
   return /(?<!\r)\n/.test(content) ? null : '\r\n';
 }
 
-/** 取编辑器全文（按文档自己的换行符拼回），保存与脏判断唯一出口——别用 `doc.toString()`（永远是 \n）。 */
+/** 取编辑器全文（按文档自己的换行符拼回），保存用它，脏判断直接比不可变 doc——别用 `doc.toString()`（永远是 \n）。 */
 export function readDocText(state: EditorState): string {
   return state.sliceDoc();
 }

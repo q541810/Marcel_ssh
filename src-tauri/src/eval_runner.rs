@@ -126,8 +126,7 @@ struct EvalJob {
     /// 发给端点的 Bearer。指向中转站时它只是本次考试的标识，不是真实密钥——
     /// 真实密钥只在中转站里，不进 job 文件、不进成绩。
     model_token: String,
-    /// 模型条目（`ModelEntry` 的字段子集：modelName / contextWindow / temperature /
-    /// extraBody / reasoningEfforts / vision …），与 App 设置里的模型条目同形。
+    /// App 的模型条目，另支持评测台的独立 temperature 字段（见 `parse_eval_model`）。
     model: Value,
     ssh: EvalSsh,
     prompt: String,
@@ -275,6 +274,35 @@ fn merge_json(base: &mut Value, patch: &Value) {
     }
 }
 
+fn parse_eval_model(mut model: Value) -> Result<ModelEntry, String> {
+    if !model.is_object() {
+        return Err("model 必须是对象".into());
+    }
+    model["id"] = json!(MODEL_ID);
+    model["channelId"] = json!(CHANNEL_ID);
+    // 只在评测入口转换，不恢复 App 旧配置中的 temperature。extraBody 是显式
+    // 覆写，已有值优先；保留其余字段，未设置温度时也不创建空 extraBody。
+    if let Some(temperature) = model.get("temperature").filter(|v| !v.is_null()).cloned() {
+        if !temperature.as_f64().is_some_and(f64::is_finite) {
+            return Err("model.temperature 必须是有限数字".into());
+        }
+        if model["extraBody"].is_null() {
+            model["extraBody"] = json!({});
+        }
+        model["extraBody"]
+            .as_object_mut()
+            .ok_or("model.extraBody 必须是对象")?
+            .entry("temperature")
+            .or_insert(temperature);
+    }
+    let model: ModelEntry =
+        serde_json::from_value(model).map_err(|e| format!("model 条目无效：{e}"))?;
+    if model.model_name.trim().is_empty() {
+        return Err("model.modelName 不能为空".into());
+    }
+    Ok(model)
+}
+
 fn build_settings(job: &EvalJob) -> Result<AppSettings, String> {
     let mut settings = AppSettings::default();
     if let Some(patch) = &job.settings_patch {
@@ -282,17 +310,7 @@ fn build_settings(job: &EvalJob) -> Result<AppSettings, String> {
         merge_json(&mut value, patch);
         settings = serde_json::from_value(value).map_err(|e| format!("settingsPatch 无效：{e}"))?;
     }
-    let mut model = job.model.clone();
-    if !model.is_object() {
-        return Err("model 必须是对象".into());
-    }
-    model["id"] = json!(MODEL_ID);
-    model["channelId"] = json!(CHANNEL_ID);
-    let model: ModelEntry =
-        serde_json::from_value(model).map_err(|e| format!("model 条目无效：{e}"))?;
-    if model.model_name.trim().is_empty() {
-        return Err("model.modelName 不能为空".into());
-    }
+    let model = parse_eval_model(job.model.clone())?;
     let registry = &mut settings.llm_registry;
     registry.channels = vec![ChannelConfig {
         id: CHANNEL_ID.into(),
@@ -892,6 +910,31 @@ mod tests {
         );
         assert_eq!(pick_answer(&rules, Some("随意"), "装到哪个目录？"), "随意");
         assert_eq!(pick_answer(&rules, None, "装到哪？"), "按你的判断来就行。");
+    }
+
+    #[test]
+    fn eval_temperature_is_optional_and_respects_explicit_overrides() {
+        let parse = |mut model: Value| {
+            model["modelName"] = json!("sample");
+            parse_eval_model(model)
+        };
+        assert_eq!(parse(json!({})).unwrap().extra_body, None);
+        assert_eq!(
+            parse(json!({"temperature": null})).unwrap().extra_body,
+            None
+        );
+        for t in [0.0, 0.35, 1.1] {
+            let model = parse(json!({"temperature": t, "extraBody": {"top_p": 0.8}})).unwrap();
+            assert_eq!(
+                model.extra_body,
+                Some(json!({"temperature": t, "top_p": 0.8}))
+            );
+        }
+        let overridden =
+            parse(json!({"temperature": 0.8, "extraBody": {"temperature": 0}})).unwrap();
+        assert_eq!(overridden.extra_body, Some(json!({"temperature": 0})));
+        assert!(parse(json!({"temperature": "invalid"})).is_err());
+        assert!(parse(json!({"temperature": 0, "extraBody": []})).is_err());
     }
 
     #[test]

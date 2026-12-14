@@ -24,6 +24,7 @@ pub async fn plugin_fs_write(
     content: String,
 ) -> Result<(), AppError> {
     let config_dir = state.config_dir.clone();
+    let _guard = crate::plugins::update::files(&plugin_id).read_owned().await;
     let file_path = resolve_write_path(&config_dir, &plugin_id, &path)?;
     std::fs::write(&file_path, content)
         .map_err(|e| AppError::Other(format!("failed to write file: {}", e)))

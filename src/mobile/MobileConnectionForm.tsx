@@ -1,13 +1,12 @@
 import { useEffect, useState, type ReactNode } from 'react';
 import type { JumpAuthMethod, SavedConnection, StoredKeyMeta } from '@/lib/types';
+import { useConnectionSave, type ConnectionSaveProps } from '@/hooks/useConnectionSave';
 import { DEFAULT_PORT } from '@/lib/constants';
 import * as tauri from '@/lib/tauri';
 import {
   buildSavedConnection,
   keyUsageCount,
   parsePortInput,
-  secretSaveFailedMessage,
-  shouldResetPortOnBlur,
   validateConnectionForm,
 } from '@/lib/connectionFormModel';
 import { describeAlgorithm, shortFingerprint } from '@/lib/privateKey';
@@ -16,14 +15,13 @@ import KeyManager from '@/components/connection/KeyManager';
 import MobileSheet from './ui/MobileSheet';
 import MobileSelect from './ui/MobileSelect';
 
-interface MobileConnectionFormProps {
+interface MobileConnectionFormProps extends ConnectionSaveProps {
   open: boolean;
   /** Existing connection when editing; undefined when creating. */
   connection?: SavedConnection;
-  onSave: (connection: SavedConnection) => Promise<void> | void;
   onCancel: () => void;
   /**
-   * 密钥链写入失败的出路。
+   * 连接已经保存，但列表回读或密钥链写入失败的提示。
    *
    * 浮层保存后**立刻关闭**，自己那条提示活不到用户看见；所以失败要说给外面的既有
    * 报错面（连接列表那条红条）。密钥链不可用不拦保存——连接本身照样存下来。
@@ -63,13 +61,15 @@ export default function MobileConnectionForm({
   open,
   connection,
   onSave,
+  onSaved,
+  onSavingChange,
   onCancel,
   onSecretSaveError,
 }: MobileConnectionFormProps) {
   const [name, setName] = useState('');
   const [host, setHost] = useState('');
-  const [port, setPort] = useState(DEFAULT_PORT);
   const [portInput, setPortInput] = useState(String(DEFAULT_PORT));
+  const port = parsePortInput(portInput) ?? 0;
   const [username, setUsername] = useState('');
   const [authMethod, setAuthMethod] = useState('Password');
   const [keyPath, setKeyPath] = useState('');
@@ -94,13 +94,12 @@ export default function MobileConnectionForm({
   /** agent 跑 sudo 时用户亲手输过、已加密保存在本设备的密码（值带目标三元组）。 */
   const [hasSudoPassword, setHasSudoPassword] = useState(false);
   const [errors, setErrors] = useState<Record<string, string>>({});
-  const [saving, setSaving] = useState(false);
 
   // Jump host
   const [useJump, setUseJump] = useState(false);
   const [jumpHost, setJumpHost] = useState('');
-  const [jumpPort, setJumpPort] = useState(DEFAULT_PORT);
   const [jumpPortInput, setJumpPortInput] = useState(String(DEFAULT_PORT));
+  const jumpPort = parsePortInput(jumpPortInput) ?? 0;
   const [jumpUsername, setJumpUsername] = useState('');
   const [jumpAuthMethod, setJumpAuthMethod] =
     useState<JumpAuthMethod>('withTarget');
@@ -119,7 +118,6 @@ export default function MobileConnectionForm({
     setName(connection?.name ?? '');
     setHost(connection?.host ?? '');
     const mainPort = connection?.port ?? DEFAULT_PORT;
-    setPort(mainPort);
     setPortInput(String(mainPort));
     setUsername(connection?.username ?? '');
     setAuthMethod(connection?.authMethod ?? 'Password');
@@ -133,11 +131,9 @@ export default function MobileConnectionForm({
     setHasLoginPassword(false);
     setLoginPasswordDirty(false);
     setErrors({});
-    setSaving(false);
     setUseJump(connection?.useJump ?? false);
     setJumpHost(connection?.jumpHost ?? '');
     const jPort = connection?.jumpPort ?? DEFAULT_PORT;
-    setJumpPort(jPort);
     setJumpPortInput(String(jPort));
     setJumpUsername(connection?.jumpUsername ?? '');
     setJumpAuthMethod(connection?.jumpAuthMethod ?? 'withTarget');
@@ -222,7 +218,7 @@ export default function MobileConnectionForm({
     };
   }, [open, connection]);
 
-  const buildSaved = (): SavedConnection =>
+  const buildSaved = (draftId?: string): SavedConnection =>
     buildSavedConnection({
       existing: connection,
       name,
@@ -240,7 +236,7 @@ export default function MobileConnectionForm({
       jumpAuthMethod,
       jumpKeyId,
       jumpKeyPath,
-    });
+    }, draftId);
 
   const validate = (): boolean => {
     const next = validateConnectionForm({
@@ -299,28 +295,11 @@ export default function MobileConnectionForm({
     }
   };
 
-  const handleSave = async () => {
-    if (!validate()) return;
-    const saved = buildSaved();
-    setSaving(true);
-    let secretWarning: string | null = null;
-    try {
-      try {
-        await persistSecrets(saved.id);
-      } catch (err) {
-        console.warn('保存凭证失败:', err);
-        // 凭证没进密钥链这件事必须让用户知道（否则他以为已经记住了，下次又得输）。
-        // 连接本身照存——这是既有的取舍：密钥链不可用不该挡着保存/连接。
-        secretWarning = secretSaveFailedMessage('凭证', err, 'form');
-      }
-      await onSave(saved);
-    } finally {
-      setSaving(false);
-    }
-    // 报给宿主放在 onSave **之后**：宿主可能在自己的 onSave 里清错误（连接列表就是），
-    // 先说再清等于没说。
-    if (secretWarning) onSecretSaveError(secretWarning);
-  };
+  const { saving, saveError, handleSave } = useConnectionSave({
+    open,
+    validate, buildSaved, persistSecrets, onSave, onSaved, onSavingChange,
+    onWarning: onSecretSaveError,
+  });
 
   const secretLabel =
     authMethod === 'Password' ? '密码（可选）' : '密钥密码（可选）';
@@ -334,11 +313,14 @@ export default function MobileConnectionForm({
     <MobileSheet
       open={open}
       onClose={onCancel}
+      dismissible={!saving}
       title={connection ? '编辑连接' : '新建连接'}
       footer={
-        <div className="flex gap-2">
+        <div className="flex flex-wrap gap-2">
+          {saveError && <p role="alert" className="w-full text-body text-red-400">{saveError}</p>}
           <button
             type="button"
+            disabled={saving}
             onClick={onCancel}
             className="flex-1 rounded-xl bg-fill px-4 py-3 text-body text-fg-secondary active:bg-state-mid"
           >
@@ -355,7 +337,7 @@ export default function MobileConnectionForm({
         </div>
       }
     >
-      <div className="space-y-3 px-4 pb-3">
+      <fieldset disabled={!open || saving} className="min-w-0 space-y-3 px-4 pb-3">
         <Field label="名称" error={errors.name}>
           <input
             type="text"
@@ -383,23 +365,10 @@ export default function MobileConnectionForm({
           </div>
           <Field label="端口" error={errors.port}>
             <input
-              type="number"
+              type="text"
               inputMode="numeric"
               value={portInput}
-              onChange={(e) => {
-                const val = e.target.value;
-                setPortInput(val);
-                const parsed = parsePortInput(val);
-                if (parsed !== null) {
-                  setPort(parsed);
-                }
-              }}
-              onBlur={() => {
-                if (shouldResetPortOnBlur(portInput)) {
-                  setPortInput(String(DEFAULT_PORT));
-                  setPort(DEFAULT_PORT);
-                }
-              }}
+              onChange={(e) => setPortInput(e.target.value)}
               className={errors.port ? inputErrorClass : inputClass}
             />
           </Field>
@@ -687,23 +656,10 @@ export default function MobileConnectionForm({
                 </div>
                 <Field label="端口" error={errors.jumpPort}>
                   <input
-                    type="number"
+                    type="text"
                     inputMode="numeric"
                     value={jumpPortInput}
-                    onChange={(e) => {
-                      const val = e.target.value;
-                      setJumpPortInput(val);
-                      const parsed = parsePortInput(val);
-                      if (parsed !== null) {
-                        setJumpPort(parsed);
-                      }
-                    }}
-                    onBlur={() => {
-                      if (shouldResetPortOnBlur(jumpPortInput)) {
-                        setJumpPortInput(String(DEFAULT_PORT));
-                        setJumpPort(DEFAULT_PORT);
-                      }
-                    }}
+                    onChange={(e) => setJumpPortInput(e.target.value)}
                     className={errors.jumpPort ? inputErrorClass : inputClass}
                   />
                 </Field>
@@ -842,7 +798,7 @@ export default function MobileConnectionForm({
             </div>
           )}
         </div>
-      </div>
+      </fieldset>
 
       {/* 私钥库：选文件 / 粘贴内容 / 重命名 / 删除都在同一个界面里。
           浮层叠在表单之上，返回键由 MobileSheet 自己接管，先关它再关表单。 */}

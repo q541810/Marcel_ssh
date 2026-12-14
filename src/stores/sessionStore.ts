@@ -105,6 +105,14 @@ function identifyRemotePlatform(
     });
 }
 
+// 重连会沿用 id、openingId 和 createdAt，不能靠它们判断异步结果是否还属于这条连接。
+// 状态事件和 reconnect 完成可能先后通知同一次成功，只有进入 connected 才换代。
+let lastConnectionEpoch = 0;
+function connectedSession(session: Session): Session {
+  if (session.status === 'connected') return session;
+  return { ...session, status: 'connected', errorMessage: undefined, connectionEpoch: ++lastConnectionEpoch };
+}
+
 /** 同时打开多个标签时，较晚返回的连接只能替换自己的占位，不能夺走当前标签。 */
 async function connectSession(
   configId: string | undefined,
@@ -142,7 +150,7 @@ async function connectSession(
   store.setState((state) => ({
     sessions: Object.fromEntries(
       Object.entries(state.sessions).map(([id, current]) =>
-        id === tempId ? [sessionId, { ...current, id: sessionId, status: 'connected' }] : [id, current],
+        id === tempId ? [sessionId, connectedSession({ ...current, id: sessionId })] : [id, current],
       ),
     ),
     activeSessionId: state.activeSessionId === tempId ? sessionId : state.activeSessionId,
@@ -256,10 +264,8 @@ export const useSessionStore = create<SessionState>((set, get) => ({
           sessions: {
             ...state.sessions,
             [sessionId]: {
-              ...existing,
-              status: "connected",
+              ...connectedSession(existing),
               ...(session.linuxId && {remotePlatform:"linux" as const}),
-              errorMessage: undefined,
             },
           },
         };
@@ -327,6 +333,7 @@ export const useSessionStore = create<SessionState>((set, get) => ({
     if (!session) return;
 
     const prev = session.status;
+    if (prev === "connected" && status !== "connected") tauri.forgetRemoteOs(sessionId);
     // Side effects outside set(); banner is idempotent via disconnectBannerShown
     if (status === "disconnected" && prev !== "disconnected") {
       const reason = errorMessage?.trim() || "连接已关闭";
@@ -350,13 +357,10 @@ export const useSessionStore = create<SessionState>((set, get) => ({
       return {
         sessions: {
           ...state.sessions,
-          [sessionId]: {
+          [sessionId]: status === "connected" ? connectedSession(current) : {
             ...current,
             status,
-            errorMessage:
-              status === "error" || status === "disconnected"
-                ? errorMessage
-                : undefined,
+            errorMessage: status === "error" || status === "disconnected" ? errorMessage : undefined,
           },
         },
       };

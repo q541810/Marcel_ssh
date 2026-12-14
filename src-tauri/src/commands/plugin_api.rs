@@ -286,6 +286,7 @@ async fn execute_command<R: Runtime>(
             let path = args.get("path").and_then(|v| v.as_str()).unwrap_or("");
             let content = args.get("content").and_then(|v| v.as_str()).unwrap_or("");
             let config_dir = config_dir_for(app);
+            let _guard = crate::plugins::update::files(plugin_id).read_owned().await;
             let file_path =
                 resolve_write_path(&config_dir, plugin_id, path).map_err(|e| e.to_string())?;
             std::fs::write(&file_path, content).map_err(|e| format!("write failed: {}", e))?;

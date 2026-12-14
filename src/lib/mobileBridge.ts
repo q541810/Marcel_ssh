@@ -247,13 +247,18 @@ export function sendAgentNotification(
 
 /** 检查 POST_NOTIFICATIONS 权限。非 Android 环境返回 true。 */
 export function isNotificationPermissionGranted(): boolean {
+  if (!isAndroidBridgeAvailable()) return true;
   try {
-    return window.AndroidBridge?.isNotificationPermissionGranted() ?? true;
+    return window.AndroidBridge?.isNotificationPermissionGranted() === true;
   } catch (e) {
     console.warn('[mobileBridge] isNotificationPermissionGranted failed:', e);
-    return true;
+    return false;
   }
 }
+
+// 后台保活和 MCP 共享原生的一个权限对话框，不能相互覆盖回调。
+let pendingPermission: Promise<boolean> | null = null;
+let timedOutBridge: AndroidBridgeRaw | undefined;
 
 /**
  * 请求 POST_NOTIFICATIONS 权限（Android 13+）。
@@ -261,34 +266,48 @@ export function isNotificationPermissionGranted(): boolean {
  * @returns Promise<boolean> 用户是否授予
  */
 export function requestNotificationPermission(): Promise<boolean> {
-  if (!isAndroidBridgeAvailable()) {
-    return Promise.resolve(true);
-  }
-  return new Promise<boolean>((resolve) => {
-    // 设置一次性回调，MainActivity.notifyPermissionResult 会调用
-    const cleanup = () => {
-      window.__marcelNotificationPermissionResult = undefined;
-    };
-    window.__marcelNotificationPermissionResult = (granted: boolean) => {
-      cleanup();
-      resolve(granted);
-    };
-    // 超时兜底：10 秒后若未收到回调（极端情况），按当前权限状态 resolve
-    setTimeout(() => {
-      if (window.__marcelNotificationPermissionResult) {
-        cleanup();
-        resolve(isNotificationPermissionGranted());
-      }
-    }, 10000);
+  const bridge = typeof window === 'undefined' ? undefined : window.AndroidBridge;
+  if (!bridge) return Promise.resolve(true);
+  if (pendingPermission) return pendingPermission;
 
-    try {
-      window.AndroidBridge?.requestNotificationPermission();
-    } catch (e) {
-      console.warn('[mobileBridge] requestNotificationPermission failed:', e);
-      cleanup();
-      resolve(isNotificationPermissionGranted());
+  let resolve!: (granted: boolean) => void;
+  const request = new Promise<boolean>((done) => { resolve = done; });
+  pendingPermission = request;
+
+  const finish = (granted: boolean) => {
+    if (pendingPermission !== request) return;
+    clearTimeout(timer);
+    pendingPermission = null;
+    if (window.__marcelNotificationPermissionResult === onResult) {
+      window.__marcelNotificationPermissionResult = undefined;
     }
-  });
+    resolve(window.AndroidBridge === bridge && granted);
+  };
+  const onResult = (granted: boolean) => {
+    if (pendingPermission !== request) return;
+    // 现有 APK 只回传布尔值，不带请求 id。超时后旧对话框可能迟到，不能用
+    // 它的结果结束重试；以系统实际授权为准，仍未授权时由本次超时兜底。
+    if (timedOutBridge === bridge) {
+      if (!isNotificationPermissionGranted()) return;
+      timedOutBridge = undefined;
+      finish(true);
+      return;
+    }
+    finish(granted);
+  };
+  const timer = setTimeout(() => {
+    if (pendingPermission !== request) return;
+    timedOutBridge = bridge;
+    finish(isNotificationPermissionGranted());
+  }, 10000);
+  window.__marcelNotificationPermissionResult = onResult;
+  try {
+    bridge.requestNotificationPermission();
+  } catch (e) {
+    console.warn('[mobileBridge] requestNotificationPermission failed:', e);
+    finish(isNotificationPermissionGranted());
+  }
+  return request;
 }
 
 // ---------- 实时活动（状态栏胶囊 / 灵动岛 / 超级岛） ----------

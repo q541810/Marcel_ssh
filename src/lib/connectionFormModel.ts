@@ -43,7 +43,7 @@ export function validateConnectionForm(
   if (!values.name.trim()) errors.name = '名称为必填项';
   if (!values.host.trim()) errors.host = '主机为必填项';
   if (!values.username.trim()) errors.username = '用户名为必填项';
-  if (values.port < 1 || values.port > 65535) {
+  if (!Number.isInteger(values.port) || values.port < 1 || values.port > 65535) {
     errors.port = '端口必须在 1-65535 之间';
   }
   if (values.authMethod === 'PrivateKey' && !values.keyId && !values.keyPath.trim()) {
@@ -52,7 +52,7 @@ export function validateConnectionForm(
   if (values.useJump) {
     if (!values.jumpHost.trim()) errors.jumpHost = '跳板机主机为必填项';
     if (!values.jumpUsername.trim()) errors.jumpUsername = '跳板机用户名为必填项';
-    if (values.jumpPort < 1 || values.jumpPort > 65535) {
+    if (!Number.isInteger(values.jumpPort) || values.jumpPort < 1 || values.jumpPort > 65535) {
       errors.jumpPort = '端口必须在 1-65535 之间';
     }
     if (
@@ -102,13 +102,16 @@ export interface ConnectionFormDraft {
  * - 跳板机关闭时所有 jump* 字段一律缺省，不留残值
  * - 编辑时目标主机未改就继承自动识别的远端系统；改主机则清掉旧标识
  */
-export function buildSavedConnection(draft: ConnectionFormDraft): SavedConnection {
+export function buildSavedConnection(
+  draft: ConnectionFormDraft,
+  draftId?: string,
+): SavedConnection {
   const host = draft.host.trim();
   const keepsSameTarget = Boolean(
     draft.existing && host.toLowerCase() === draft.existing.host.trim().toLowerCase(),
   );
   return {
-    id: draft.existing?.id ?? crypto.randomUUID(),
+    id: draft.existing?.id ?? draftId ?? crypto.randomUUID(),
     name: draft.name.trim(),
     host,
     port: draft.port,
@@ -150,26 +153,11 @@ export function keyUsageCount(
   ).length;
 }
 
-/**
- * 端口输入框 onChange 的解析规则：能解析出**正整数**才采纳，否则返回 null =
- * 保持当前 port 不动。
- *
- * 刻意不做范围检查：65536 这类越界值先照单全收，由 validateConnectionForm 在
- * 保存时拦下并提示「1-65535」——边打边报错会打断输入。
- */
+/** 始终从输入原文派生提交值；不截断小数、不接受指数，也不回退到旧值。 */
 export function parsePortInput(raw: string): number | null {
-  const parsed = parseInt(raw, 10);
-  return Number.isNaN(parsed) || parsed <= 0 ? null : parsed;
-}
-
-/**
- * 端口输入框 onBlur 的回落规则：**完全不是数字**（或整个为空）才回落到默认端口。
- *
- * 与 parsePortInput 是两条不同的规则，这是既有行为：「0」「-5」这类能解析出数字
- * 的输入失焦时**不**回落（保留用户打的字，保存时由校验拦），只有乱码才还原成 22。
- */
-export function shouldResetPortOnBlur(raw: string): boolean {
-  return !raw || Number.isNaN(parseInt(raw, 10));
+  if (!/^[0-9]+$/.test(raw)) return null;
+  const port = Number(raw);
+  return port >= 1 && port <= 65535 ? port : null;
 }
 
 /** 密钥链写入失败提示的两种口径：表单里存凭证 vs 连接途中存凭证。 */

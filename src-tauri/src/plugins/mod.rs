@@ -7,3 +7,4 @@ pub mod guard;
 pub mod manifest;
 pub mod registry;
 pub mod scan;
+pub(crate) mod update;

@@ -10,7 +10,9 @@ use crate::command_exec::{CancelReason, CommandSource, CommandTicket, SubmitOutc
 use crate::data::DataSourceId;
 use crate::emit_event;
 use crate::error::AppError;
-use crate::ssh::sftp_atomic::{commit_remote_temp_file, has_utf8_bom, remote_sidecar_path};
+use crate::ssh::sftp_atomic::{
+    commit_remote_temp_file, create_new_remote_file, has_utf8_bom, remote_sidecar_path,
+};
 use crate::ssh::sftp_transfer::{
     stream_download_single_file, stream_to_document, stream_upload_single_file,
 };
@@ -41,7 +43,7 @@ const REMOTE_TASK_TIMEOUT: Duration = Duration::from_secs(1800);
 ///
 /// 不能用 `contains("OK")`：命令输出里任何含 "OK" 的路径/文件名（解压冲突时的
 /// `CONFLICT: OK.txt`、远端报错里的目录名）都会被误判成成功 —— 解压其实没做，
-/// 界面却报完成。压缩 / 解压 / 建目录三条路径统一走这里。
+/// 界面却报完成。解压还会用 extract_reported_ok 单独检查末行。
 fn command_reported_ok(output: &str) -> bool {
     output.lines().any(|line| line.trim() == "OK")
 }
@@ -306,6 +308,13 @@ pub async fn sftp_paste_entry(
 /// - 本函数不加「解压失败：」前缀，前缀由前端统一加一次。
 fn extract_failure_message(output: &str) -> String {
     let trimmed = output.trim();
+    let trimmed = trimmed
+        .strip_suffix("\nFAILED")
+        .unwrap_or(trimmed)
+        .trim_end();
+    if trimmed == "FAILED" {
+        return "远端未能完成解压或冲突检查".into();
+    }
     if let Some(rel) = trimmed
         .lines()
         .find_map(|line| line.trim().strip_prefix("CONFLICT:"))
@@ -319,6 +328,40 @@ fn extract_failure_message(output: &str) -> String {
         "解压命令未返回预期结果".to_string()
     } else {
         trimmed.to_string()
+    }
+}
+
+/// 有的 SSH 服务在 EOF 前不报告退出码，只有这种情况才允许单独依赖末行标记。
+fn check_extract_output(
+    output: &str,
+    exit: &crate::command_exec::ExecExit,
+) -> Result<(), AppError> {
+    if !crate::ssh::sftp_extract::extract_reported_ok(output) {
+        return Err(AppError::Ssh(extract_failure_message(output)));
+    }
+    if exit.is_known() && !exit.is_success() {
+        return Err(AppError::Ssh(format!(
+            "远端解压命令异常结束：{}",
+            exit.describe()
+        )));
+    }
+    Ok(())
+}
+
+/// 文件夹上传与手动解压共用同一判据；exec_simple 会丢掉退出码和终止信号。
+async fn run_extract(
+    app: &AppHandle,
+    state: &AppState,
+    session_id: &str,
+    command: String,
+) -> Result<(), AppError> {
+    let ticket = CommandTicket::new(session_id, command, CommandSource::SystemTask)
+        .timeout(REMOTE_TASK_TIMEOUT);
+    match state.command_exec.submit(app, ticket).await {
+        SubmitOutcome::Completed { output, exit } => check_extract_output(&output, &exit),
+        SubmitOutcome::TimedOut { .. } => Err(AppError::Ssh("远端解压超时（30 分钟）".into())),
+        SubmitOutcome::Cancelled { .. } => Err(AppError::Cancelled("远端解压已取消".into())),
+        SubmitOutcome::Failed { error } => Err(error),
     }
 }
 
@@ -375,24 +418,7 @@ pub async fn sftp_extract_archive(
     }
 
     let cmd = crate::ssh::sftp_extract::build_extract_to_dir_cmd(&remote_path, &target_dir, kind);
-    // 解压大压缩包可能远超命令执行默认 120s，显式放宽到远端长任务超时
-    // （与压缩路径一致），避免中途误报超时。
-    let output = state
-        .command_exec
-        .exec_simple_with_timeout(
-            &app,
-            &session_id,
-            &cmd,
-            CommandSource::SystemTask,
-            REMOTE_TASK_TIMEOUT,
-        )
-        .await?;
-
-    if !command_reported_ok(&output) {
-        return Err(AppError::Ssh(extract_failure_message(&output)));
-    }
-
-    Ok(())
+    run_extract(&app, &state, &session_id, cmd).await
 }
 
 /// 系统目录黑名单：禁止压缩这些目录，防止意外打包整个系统或敏感数据。
@@ -711,6 +737,17 @@ pub async fn sftp_get_mtime(
 }
 
 #[tauri::command]
+pub async fn sftp_create_file(
+    state: State<'_, AppState>,
+    session_id: String,
+    path: String,
+) -> Result<(), AppError> {
+    let path = validate_sftp_remote_path(&path)?;
+    let sftp = state.ssh_manager.open_sftp(&session_id).await?;
+    create_new_remote_file(&sftp, &path).await
+}
+
+#[tauri::command]
 pub async fn sftp_write_file(
     state: State<'_, AppState>,
     session_id: String,
@@ -780,7 +817,7 @@ pub async fn sftp_download_stream(
         return Err(AppError::Ssh("只能下载普通文件".into()));
     }
 
-    let total = metadata.len();
+    let total = metadata.size;
 
     #[cfg(target_os = "android")]
     if let Some(target) = other_endpoint(&session_id, &local_path, linux, peer).await? {
@@ -795,7 +832,8 @@ pub async fn sftp_download_stream(
                 false,
                 &mut cancel_rx,
             )
-            .await;
+            .await
+            .map(|_| ());
     }
     #[cfg(not(target_os = "android"))]
     reject_unsupported_linux(linux.map(|_| ()).or(peer.map(|_| ())))?;
@@ -824,11 +862,12 @@ pub async fn sftp_download_stream(
             &download_id,
             total,
         )
-        .await;
+        .await
+        .map(|_| ());
     }
 
     // 普通路径：流式下载逻辑与 Agent 传输工具共用同一实现
-    // （stream_download_single_file，含 .part/.backup + 取消 + 完整性 + done 事件）。
+    // （stream_download_single_file，含同目录 .part 原子提交 + 取消 + 完整性 + done 事件）。
     stream_download_single_file(
         Some(&app),
         raw,
@@ -842,6 +881,7 @@ pub async fn sftp_download_stream(
         None,
     )
     .await
+    .map(|_| ())
 }
 
 #[tauri::command]
@@ -1651,6 +1691,22 @@ mod tests {
     }
 
     #[test]
+    fn extraction_requires_a_success_marker_and_no_reported_failure() {
+        use crate::command_exec::ExecExit;
+        let mut exit = ExecExit::default();
+        assert!(super::check_extract_output("OK\n", &exit).is_ok());
+        assert!(super::check_extract_output("OK\nFAILED\n", &exit).is_err());
+        exit.code = Some(0);
+        assert!(super::check_extract_output("OK\n", &exit).is_ok());
+        assert!(super::check_extract_output("", &exit).is_err());
+        exit.code = Some(1);
+        assert!(super::check_extract_output("OK\n", &exit).is_err());
+        exit.signal = Some("TERM".into());
+        exit.code = None;
+        assert!(super::check_extract_output("OK\n", &exit).is_err());
+    }
+
+    #[test]
     fn extract_conflict_marker_becomes_readable_sentence() {
         let message = extract_failure_message("CONFLICT: foo.txt\n");
         assert_eq!(
@@ -1661,6 +1717,7 @@ mod tests {
         assert!(!message.contains("解压失败"));
         // 其他失败原样透传（保留远端诊断），空输出给兜底
         assert_eq!(extract_failure_message("booom\n"), "booom");
+        assert_eq!(extract_failure_message("booom\nFAILED\n"), "booom");
         assert_eq!(extract_failure_message("  \n"), "解压命令未返回预期结果");
     }
 

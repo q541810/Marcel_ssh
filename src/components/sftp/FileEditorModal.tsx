@@ -1,182 +1,31 @@
-import { useState, useEffect, useRef, useCallback } from 'react';
+import { useState, useEffect, useCallback } from 'react';
 import { createPortal } from 'react-dom';
-import type { EditorView } from '@codemirror/view';
-import { sftpReadFile, sftpWriteFile, sftpGetMtime } from '@/lib/tauri';
-import { formatSize, getErrorMessage } from '@/lib/sftp-helpers';
-import { useAnimatedClose } from '@/hooks/useAnimatedPresence';
-import { useCodeEditorView } from '@/hooks/useCodeEditorView';
-import { readDocText } from '@/lib/codeEditor';
+import type { EditorState } from '@codemirror/state';
+import { formatSize } from '@/lib/sftp-helpers';
+import { useSftpFileEditor, type SftpFileEditorProps } from '@/hooks/useSftpFileEditor';
 
-interface FileEditorModalProps {
-  open: boolean;
-  sessionId: string;
-  filePath: string;
-  fileName: string;
-  fileSize: number;
-  onClose: () => void;
-  onSaved: () => void;
+export default function FileEditorModal(props: SftpFileEditorProps) {
+  if (!props.open) return null;
+  return <DesktopEditor key={JSON.stringify([props.sessionId, props.filePath])} {...props} />;
 }
 
-type SaveResult = 'saved' | 'blocked' | 'failed';
-
-export default function FileEditorModal({
-  open,
-  sessionId,
-  filePath,
-  fileName,
-  fileSize,
-  onClose,
-  onSaved,
-}: FileEditorModalProps) {
-  const originalContentRef = useRef<string>('');
-  const mtimeRef = useRef<number>(0);
-  /** 原文是否带 UTF-8 BOM：保存时原样回传，避免静默丢掉 BOM。 */
-  const hasBomRef = useRef(false);
-  const saveRef = useRef<() => Promise<SaveResult>>(async () => 'blocked');
-
-  const [loading, setLoading] = useState(false);
-  const [saving, setSaving] = useState(false);
-  const [error, setError] = useState<string | null>(null);
-  const [savedIndicator, setSavedIndicator] = useState(false);
-  const [showCloseConfirm, setShowCloseConfirm] = useState(false);
-  const [showOverwriteConfirm, setShowOverwriteConfirm] = useState(false);
+function DesktopEditor(props: SftpFileEditorProps) {
+  const { filePath, fileSize } = props;
   const [lineCount, setLineCount] = useState(0);
+  const updateLineCount = useCallback((state: EditorState) => setLineCount(state.doc.lines), []);
   const {
-    closing,
-    requestClose,
-    onAnimationEnd: onExitAnimationEnd,
-  } = useAnimatedClose(onClose);
-
-  const updateLineCount = useCallback((view: EditorView) => {
-    setLineCount(view.state.doc.lines);
-  }, []);
-  const {
-    containerRef: editorContainerRef,
-    viewRef,
-    create: createEditor,
-    destroy: destroyEditor,
-  } = useCodeEditorView({
-    fileName,
-    variant: 'desktop',
-    onSave: () => void saveRef.current(),
-    onUpdate: (u) => updateLineCount(u.view),
-  });
-
-  const doSave = useCallback(async (): Promise<SaveResult> => {
-    if (!viewRef.current) return 'blocked';
-    setSaving(true);
-    setError(null);
-    try {
-      const content = readDocText(viewRef.current.state);
-      // bom 原样回传：后端读到 BOM 会剥掉再给编辑器，保存时必须补回去
-      await sftpWriteFile(sessionId, filePath, content, hasBomRef.current);
-      originalContentRef.current = content;
-      // Update mtime after successful save
-      try {
-        const newMtime = await sftpGetMtime(sessionId, filePath);
-        mtimeRef.current = newMtime;
-      } catch {
-        // Ignore mtime fetch error after save
-      }
-      setSavedIndicator(true);
-      setTimeout(() => setSavedIndicator(false), 2000);
-      onSaved();
-      return 'saved';
-    } catch (err) {
-      setError(`保存失败：${getErrorMessage(err)}`);
-      return 'failed';
-    } finally {
-      setSaving(false);
-    }
-  }, [sessionId, filePath, onSaved, viewRef]);
-
-  const handleSave = useCallback(async (): Promise<SaveResult> => {
-    if (!viewRef.current) return 'blocked';
-    try {
-      const currentMtime = await sftpGetMtime(sessionId, filePath);
-      if (currentMtime !== mtimeRef.current) {
-        setShowOverwriteConfirm(true);
-        return 'blocked';
-      }
-    } catch (err) {
-      const msg = getErrorMessage(err);
-      if (msg.includes('No such file') || msg.includes('不存在') || msg.includes('not found')) {
-        setError('文件已不存在，无法保存');
-        return 'failed';
-      }
-      // Other errors: proceed with save attempt
-    }
-    return doSave();
-  }, [sessionId, filePath, doSave, viewRef]);
-
-  saveRef.current = handleSave;
-
-  const isDirty = useCallback(() => {
-    if (!viewRef.current) return false;
-    return readDocText(viewRef.current.state) !== originalContentRef.current;
-  }, [viewRef]);
-
-  useEffect(() => {
-    if (!open) return;
-
-    let cancelled = false;
-
-    (async () => {
-      setLoading(true);
-      setError(null);
-      setShowCloseConfirm(false);
-      setShowOverwriteConfirm(false);
-      setSavedIndicator(false);
-
-      try {
-        const result = await sftpReadFile(sessionId, filePath);
-        if (cancelled) return;
-        mtimeRef.current = result.mtime;
-        hasBomRef.current = result.hasBom;
-        // 脏判断的基线取编辑器视角下的原文（换行符已按文档规则处理），而不是后端原串
-        const baseline = await createEditor(result.content, () => cancelled);
-        if (baseline !== null) {
-          originalContentRef.current = baseline;
-          if (viewRef.current) setLineCount(viewRef.current.state.doc.lines);
-        }
-      } catch (err) {
-        if (cancelled) return;
-        setError(getErrorMessage(err));
-      } finally {
-        if (!cancelled) setLoading(false);
-      }
-    })();
-
-    return () => {
-      cancelled = true;
-      destroyEditor();
-    };
-  }, [open, sessionId, filePath, createEditor, destroyEditor, viewRef]);
-
-  const handleClose = useCallback(() => {
-    if (isDirty()) {
-      setShowCloseConfirm(true);
-    } else {
-      requestClose();
-    }
-  }, [isDirty, requestClose]);
+    containerRef: editorContainerRef, loading, saving, dirty, error, setError,
+    closing, onAnimationEnd: onExitAnimationEnd, handleClose, closeConfirmOpen, setCloseConfirmOpen,
+    handleSave, saveAndClose, discardAndClose, overwriteConfirmOpen, cancelOverwrite, confirmOverwrite,
+  } = useSftpFileEditor(props, 'desktop', updateLineCount);
 
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape' && open) {
-        handleClose();
-      }
+      if (e.key === 'Escape') handleClose();
     };
     document.addEventListener('keydown', handleKeyDown);
     return () => document.removeEventListener('keydown', handleKeyDown);
-  }, [open, handleClose]);
-
-  const handleCloseWithoutSaving = useCallback(() => {
-    setShowCloseConfirm(false);
-    requestClose();
-  }, [requestClose]);
-
-  if (!open) return null;
+  }, [handleClose]);
 
   return createPortal(
     <div className="fixed inset-0 z-50 flex items-center justify-center">
@@ -221,9 +70,7 @@ export default function FileEditorModal({
           <span className="text-meta text-fg-tertiary">
             编码: <span className="text-fg-secondary">UTF-8</span>
           </span>
-          {savedIndicator && (
-            <span className="text-meta text-green-400 ml-auto">已保存</span>
-          )}
+          {dirty && <span className="text-meta text-amber-400 ml-auto">未保存</span>}
         </div>
 
         {error && (
@@ -288,7 +135,7 @@ export default function FileEditorModal({
         </div>
 
         {/* Close confirmation dialog */}
-        {showCloseConfirm && (
+        {closeConfirmOpen && (
           <div className="modal-backdrop-enter absolute inset-0 z-20 flex items-center justify-center bg-black/60 backdrop-blur-sm">
             <div className="modal-panel-enter w-80 rounded-xl bg-surface-raised border border-edge shadow-2xl p-4">
               <h3 className="text-read font-semibold text-fg mb-2">未保存的修改</h3>
@@ -298,25 +145,21 @@ export default function FileEditorModal({
               <div className="flex justify-end gap-2">
                 <button
                   type="button"
-                  onClick={handleCloseWithoutSaving}
+                  onClick={discardAndClose}
                   className="px-3 py-1.5 rounded-lg text-meta text-fg-secondary bg-zinc-700 hover:bg-state-strong"
                 >
                   放弃
                 </button>
                 <button
                   type="button"
-                  onClick={async () => {
-                    setShowCloseConfirm(false);
-                    const result = await handleSave();
-                    if (result === 'saved') requestClose();
-                  }}
+                  onClick={saveAndClose}
                   className="px-3 py-1.5 rounded-lg text-meta text-white bg-indigo-600 hover:bg-indigo-500"
                 >
                   保存
                 </button>
                 <button
                   type="button"
-                  onClick={() => setShowCloseConfirm(false)}
+                  onClick={() => setCloseConfirmOpen(false)}
                   className="px-3 py-1.5 rounded-lg text-meta text-fg-secondary bg-zinc-700 hover:bg-state-strong"
                 >
                   取消
@@ -327,7 +170,7 @@ export default function FileEditorModal({
         )}
 
         {/* Overwrite confirmation dialog */}
-        {showOverwriteConfirm && (
+        {overwriteConfirmOpen && (
           <div className="modal-backdrop-enter absolute inset-0 z-20 flex items-center justify-center bg-black/60 backdrop-blur-sm">
             <div className="modal-panel-enter w-80 rounded-xl bg-surface-raised border border-edge shadow-2xl p-4">
               <h3 className="text-read font-semibold text-amber-300 mb-2">文件已被外部修改</h3>
@@ -337,17 +180,14 @@ export default function FileEditorModal({
               <div className="flex justify-end gap-2">
                 <button
                   type="button"
-                  onClick={() => setShowOverwriteConfirm(false)}
+                  onClick={cancelOverwrite}
                   className="px-3 py-1.5 rounded-lg text-meta text-fg-secondary bg-zinc-700 hover:bg-state-strong"
                 >
                   取消
                 </button>
                 <button
                   type="button"
-                  onClick={async () => {
-                    setShowOverwriteConfirm(false);
-                    await doSave();
-                  }}
+                  onClick={confirmOverwrite}
                   className="px-3 py-1.5 rounded-lg text-meta text-white bg-amber-600 hover:bg-amber-500"
                 >
                   覆盖保存

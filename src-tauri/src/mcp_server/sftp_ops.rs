@@ -164,7 +164,7 @@ impl SftpExecutor {
     /// 字节传送复用应用内的共享流式内核
     /// [`crate::ssh::sftp_transfer::stream_download_single_file`]——与 SFTP 面板、
     /// Agent 传输工具走同一条道：独占裸会话并发预取 READ、`.part` 临时文件 +
-    /// 原子替换（含已有文件备份与失败回滚）、完整性校验、可取消。
+    /// 同目录原子替换、完整性校验、可取消。
     /// `app` 传 `None`：无头调用方没有前端可通知，内核会跳过事件。
     ///
     /// 历史：本函数曾用 `read_to_end` 把整个远端文件读进内存再 `fs::write`，
@@ -211,7 +211,7 @@ impl SftpExecutor {
                 remote_path
             )));
         }
-        let total = metadata.len();
+        let total = metadata.size;
 
         // 数据面走独占裸会话（并发预取 READ），与面板/Agent 下载同一条道
         let (raw, read_chunk) = self.ssh_manager.open_sftp_raw(session_id).await?;
@@ -237,7 +237,7 @@ impl SftpExecutor {
         let mut cancel_rx = cancel.unwrap_or(never_cancel_rx);
         let download_id = format!("mcp-download-{}", uuid::Uuid::new_v4());
 
-        crate::ssh::sftp_transfer::stream_download_single_file(
+        let written = crate::ssh::sftp_transfer::stream_download_single_file(
             None,
             raw,
             &remote_handle,
@@ -253,7 +253,7 @@ impl SftpExecutor {
 
         Ok(TransferResult {
             success: true,
-            bytes_transferred: total,
+            bytes_transferred: written,
             duration_ms: start.elapsed().as_millis() as u64,
         })
     }

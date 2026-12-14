@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react';
 import type { JumpAuthMethod, SavedConnection, StoredKeyMeta } from '@/lib/types';
+import { useConnectionSave, type ConnectionSaveProps } from '@/hooks/useConnectionSave';
 import { DEFAULT_PORT } from '@/lib/constants';
 import * as tauri from '@/lib/tauri';
 import {
@@ -7,7 +8,6 @@ import {
   keyUsageCount,
   parsePortInput,
   secretSaveFailedMessage,
-  shouldResetPortOnBlur,
   validateConnectionForm,
 } from '@/lib/connectionFormModel';
 import { describeAlgorithm, shortFingerprint } from '@/lib/privateKey';
@@ -19,13 +19,13 @@ import Select from '@/components/ui/Select';
 import PasswordPrompt from './PasswordPrompt';
 import KeyManager from './KeyManager';
 
-interface Props {
+interface Props extends ConnectionSaveProps {
+  open?: boolean;
   connection?: SavedConnection;
-  onSave: (connection: SavedConnection) => void;
   onCancel: () => void;
   onTestConnection?: (connection: SavedConnection) => void;
   /**
-   * 密钥链写入失败的出路。
+   * 连接已经保存，但列表回读或密钥链写入失败的提示。
    *
    * 表单保存后**立刻关闭**，自己那条提示活不到用户看见；所以失败要说给外面的既有
    * 报错面（连接列表那条红条）。密钥链不可用不拦保存——连接本身照样存下来。
@@ -34,16 +34,19 @@ interface Props {
 }
 
 export default function ConnectionForm({
+  open = true,
   connection,
   onSave,
+  onSaved,
+  onSavingChange,
   onCancel,
   onTestConnection,
   onSecretsSaveError,
 }: Props) {
   const [name, setName] = useState(connection?.name ?? '');
   const [host, setHost] = useState(connection?.host ?? '');
-  const [port, setPort] = useState(connection?.port ?? DEFAULT_PORT);
   const [portInput, setPortInput] = useState(String(connection?.port ?? DEFAULT_PORT));
+  const port = parsePortInput(portInput) ?? 0;
   const [username, setUsername] = useState(connection?.username ?? '');
   const [authMethod, setAuthMethod] = useState(connection?.authMethod ?? 'Password');
   const [keyPath, setKeyPath] = useState(connection?.keyPath ?? '');
@@ -76,8 +79,8 @@ export default function ConnectionForm({
   // Jump host
   const [useJump, setUseJump] = useState(connection?.useJump ?? false);
   const [jumpHost, setJumpHost] = useState(connection?.jumpHost ?? '');
-  const [jumpPort, setJumpPort] = useState(connection?.jumpPort ?? DEFAULT_PORT);
   const [jumpPortInput, setJumpPortInput] = useState(String(connection?.jumpPort ?? DEFAULT_PORT));
+  const jumpPort = parsePortInput(jumpPortInput) ?? 0;
   const [jumpUsername, setJumpUsername] = useState(connection?.jumpUsername ?? '');
   const [jumpAuthMethod, setJumpAuthMethod] = useState<JumpAuthMethod>(
     connection?.jumpAuthMethod ?? 'withTarget',
@@ -157,7 +160,7 @@ export default function ConnectionForm({
     };
   }, [connection?.id, connection?.useJump]);
 
-  const buildSaved = (): SavedConnection =>
+  const buildSaved = (draftId?: string): SavedConnection =>
     buildSavedConnection({
       existing: connection,
       name,
@@ -175,7 +178,7 @@ export default function ConnectionForm({
       jumpAuthMethod,
       jumpKeyId,
       jumpKeyPath,
-    });
+    }, draftId);
 
   const validate = (): boolean => {
     const next = validateConnectionForm({
@@ -267,23 +270,10 @@ export default function ConnectionForm({
     }
   };
 
-  const handleSave = async () => {
-    if (!validate()) return;
-    const saved = buildSaved();
-    let secretWarning: string | null = null;
-    try {
-      await persistSecrets(saved.id);
-    } catch (err) {
-      console.warn('保存凭证失败:', err);
-      // 凭证没进密钥链这件事必须让用户知道（否则他以为已经记住了，下次又得输）。
-      // 连接本身照存——这是既有的取舍：密钥链不可用不该挡着保存/连接。
-      secretWarning = secretSaveFailedMessage('凭证', err, 'form');
-    }
-    onSave(saved);
-    // 报给宿主放在 onSave **之后**：宿主可能在自己的 onSave 里清错误（连接列表就是），
-    // 先说再清等于没说。
-    if (secretWarning) onSecretsSaveError(secretWarning);
-  };
+  const { saving, saveError, handleSave } = useConnectionSave({
+    open, validate, buildSaved, persistSecrets, onSave, onSaved, onSavingChange,
+    onWarning: onSecretsSaveError,
+  });
 
   const handleTest = () => {
     if (!validate()) return;
@@ -294,7 +284,7 @@ export default function ConnectionForm({
   const selectedJumpKey = keys.find((k) => k.id === jumpKeyId);
 
   return (
-    <div className="px-4 pb-4 pt-1 space-y-4">
+    <fieldset disabled={!open || saving} className="min-w-0 px-4 pb-4 pt-1 space-y-4">
       <Input
         label="名称"
         value={name}
@@ -315,22 +305,10 @@ export default function ConnectionForm({
         </div>
         <Input
           label="端口"
-          type="number"
+          type="text"
+          inputMode="numeric"
           value={portInput}
-          onChange={(e) => {
-            const val = e.target.value;
-            setPortInput(val);
-            const parsed = parsePortInput(val);
-            if (parsed !== null) {
-              setPort(parsed);
-            }
-          }}
-          onBlur={() => {
-            if (shouldResetPortOnBlur(portInput)) {
-              setPortInput(String(DEFAULT_PORT));
-              setPort(DEFAULT_PORT);
-            }
-          }}
+          onChange={(e) => setPortInput(e.target.value)}
           error={errors.port}
         />
       </div>
@@ -595,22 +573,10 @@ export default function ConnectionForm({
               </div>
               <Input
                 label="端口"
-                type="number"
+                type="text"
+                inputMode="numeric"
                 value={jumpPortInput}
-                onChange={(e) => {
-                  const val = e.target.value;
-                  setJumpPortInput(val);
-                  const parsed = parsePortInput(val);
-                  if (parsed !== null) {
-                    setJumpPort(parsed);
-                  }
-                }}
-                onBlur={() => {
-                  if (shouldResetPortOnBlur(jumpPortInput)) {
-                    setJumpPortInput(String(DEFAULT_PORT));
-                    setJumpPort(DEFAULT_PORT);
-                  }
-                }}
+                onChange={(e) => setJumpPortInput(e.target.value)}
                 error={errors.jumpPort}
               />
             </div>
@@ -758,6 +724,8 @@ export default function ConnectionForm({
         )}
       </div>
 
+      {saveError && <p role="alert" className="text-body text-red-400">{saveError}</p>}
+
       {/* Actions */}
       <div className="flex justify-end gap-2 pt-2">
         <Button variant="ghost" onClick={onCancel}>
@@ -768,8 +736,8 @@ export default function ConnectionForm({
             测试连接
           </Button>
         )}
-        <Button variant="primary" onClick={() => void handleSave()}>
-          保存
+        <Button variant="primary" disabled={saving} onClick={() => void handleSave()}>
+          {saving ? '保存中…' : '保存'}
         </Button>
       </div>
 
@@ -825,6 +793,6 @@ export default function ConnectionForm({
           usageOf={keyUsage}
         />
       </Modal>
-    </div>
+    </fieldset>
   );
 }

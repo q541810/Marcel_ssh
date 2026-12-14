@@ -95,8 +95,8 @@ beforeEach(() => {
   cm.constructed = 0;
   lang.deferred = null;
   mocks.sftpReadFile.mockReset();
-  mocks.sftpWriteFile.mockClear();
-  mocks.sftpGetMtime.mockClear();
+  mocks.sftpWriteFile.mockReset().mockResolvedValue(undefined);
+  mocks.sftpGetMtime.mockReset();
   mocks.sftpGetMtime.mockResolvedValue(1);
   host = document.createElement('div');
   document.body.appendChild(host);
@@ -147,7 +147,7 @@ describe('FileEditorModal', () => {
   });
 });
 
-describe('FileEditorModal 撤销 / 重做', () => {
+describe('FileEditorModal 保存与编辑历史', () => {
   // .txt 没有语言包，编辑器在读完文件后同步建好
   const txt = { filePath: '/a.txt', fileName: 'a.txt' };
 
@@ -179,6 +179,73 @@ describe('FileEditorModal 撤销 / 重做', () => {
 
   beforeEach(() => {
     mocks.sftpReadFile.mockResolvedValue({ content: 'hello', mtime: 1, hasBom: false });
+  });
+
+  it('探测期间再次按 Ctrl+S 不重入，期间的编辑保留到下一次提交', async () => {
+    const wait = deferred();
+    const onClose = vi.fn();
+    mocks.sftpGetMtime.mockReturnValueOnce(wait.promise.then(() => 1));
+    await renderModal(true, { ...txt, onClose });
+    await typeAtEnd('1');
+    await clickSave();
+    await typeAtEnd('2');
+    await press({ key: 's', code: 'KeyS', ctrlKey: true });
+    expect(mocks.sftpGetMtime).toHaveBeenCalledTimes(1);
+    await act(async () => { wait.resolve(); });
+    expect(mocks.sftpWriteFile).toHaveBeenCalledTimes(1);
+    expect(mocks.sftpWriteFile).toHaveBeenCalledWith('sess-1', '/a.txt', 'hello1', false);
+    expect(view().state.sliceDoc()).toBe('hello12');
+    expect(onClose).not.toHaveBeenCalled();
+  });
+
+  it('外部冲突确认后，刷新回调中收到的编辑仍需保留', async () => {
+    const wait = deferred();
+    const onClose = vi.fn();
+    const onSaved = vi.fn(async () => { await wait.promise; });
+    mocks.sftpGetMtime.mockResolvedValue(2);
+    await renderModal(true, { ...txt, onClose, onSaved });
+    await typeAtEnd('1');
+    await clickSave();
+    expect(mocks.sftpWriteFile).not.toHaveBeenCalled();
+    await act(async () => {
+      [...document.querySelectorAll('button')].find((b) => b.textContent === '覆盖保存')!.click();
+    });
+    expect(onSaved).toHaveBeenCalledTimes(1);
+    await typeAtEnd('2');
+    await act(async () => { wait.resolve(); });
+    expect(onClose).not.toHaveBeenCalled();
+    expect(document.body.textContent).toContain('未保存');
+    expect(view().state.sliceDoc()).toBe('hello12');
+    await clickSave();
+    expect(onClose).not.toHaveBeenCalled();
+  });
+
+  it.each(['切换路径', '切换会话', '重开同一路径'])('%s：不接受前一编辑器的回执', async (change) => {
+    const wait = deferred();
+    const onSaved = vi.fn();
+    const onClose = vi.fn();
+    const props = { ...txt, onSaved, onClose };
+    if (change === '切换路径') mocks.sftpGetMtime.mockReturnValueOnce(wait.promise.then(() => 1));
+    else mocks.sftpWriteFile.mockReturnValueOnce(wait.promise.then(() => undefined));
+    await renderModal(true, props);
+    await typeAtEnd('1');
+    await clickSave();
+
+    if (change === '重开同一路径') await renderModal(false);
+    const sessionId = change === '切换会话' ? 'sess-2' : 'sess-1';
+    const filePath = change === '切换路径' ? '/b.txt' : '/a.txt';
+    mocks.sftpReadFile.mockResolvedValue({ content: 'new', mtime: 2, hasBom: true });
+    mocks.sftpGetMtime.mockResolvedValue(2);
+    await renderModal(true, { ...props, sessionId, filePath, fileName: filePath.slice(1) });
+    await typeAtEnd('!');
+    await act(async () => { wait.resolve(); });
+    expect(onSaved).not.toHaveBeenCalled();
+    expect(onClose).not.toHaveBeenCalled();
+    expect(mocks.sftpWriteFile).toHaveBeenCalledTimes(change === '切换路径' ? 0 : 1);
+    expect(view().state.sliceDoc()).toBe('new!');
+    await clickSave();
+    expect(mocks.sftpWriteFile).toHaveBeenLastCalledWith(sessionId, filePath, 'new!', true);
+    expect(onClose).not.toHaveBeenCalled();
   });
 
   it('Ctrl+Z 撤销、Ctrl+Y / Ctrl+Shift+Z 重做', async () => {
