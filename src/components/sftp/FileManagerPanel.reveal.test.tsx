@@ -163,7 +163,7 @@ describe('桌面文件管理器：定位文件只设焦点，不进入批量选�
   });
 });
 
-describe('桌面文件管理器：写入完成后只关闭没有新修改的编辑器', () => {
+describe('桌面文件管理器：写入完成后保留编辑窗口', () => {
   const view = () => EditorView.findFromDOM(document.querySelector<HTMLElement>('.cm-editor')!)!;
   async function append(value: string) {
     await act(async () => {
@@ -177,7 +177,7 @@ describe('桌面文件管理器：写入完成后只关闭没有新修改的编�
     });
   }
 
-  it.each(['保存按钮', 'Ctrl+S'])('%s：写入途中编辑，回执只刷新目录，下一次保存成功才关闭', async (entry) => {
+  it.each(['保存按钮', 'Ctrl+S'])('%s：写入途中编辑，后续保存保留编辑窗口', async (entry) => {
     Range.prototype.getClientRects = () => [] as unknown as DOMRectList;
     Range.prototype.getBoundingClientRect = () => new DOMRect();
     let finish!: () => void;
@@ -205,8 +205,12 @@ describe('桌面文件管理器：写入完成后只关闭没有新修改的编�
     expect(view().state.sliceDoc()).toBe('hello12');
     expect(mocks.sftpReadFile).toHaveBeenCalledTimes(1);
     expect(document.body.textContent).toContain('未保存');
+    expect(document.querySelector('.modal-panel-exit')).toBeNull();
     await save();
     expect(mocks.sftpWriteFile).toHaveBeenLastCalledWith('sess-1', '/a.txt', 'hello12', false);
-    expect(document.querySelector('.cm-editor')).toBeNull();
+    expect(document.querySelector('.cm-editor')).not.toBeNull();
+    expect(view().state.sliceDoc()).toBe('hello12');
+    expect(document.body.textContent).not.toContain('未保存');
+    expect(document.querySelector('.modal-panel-exit')).toBeNull();
   });
 });
