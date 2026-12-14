@@ -27,7 +27,7 @@ use crate::emit_event;
 use crate::error::AppError;
 use crate::llm::manager::LlmManager;
 use crate::llm::provider::{LlmMessage, ToolCall, ToolDefinition};
-use crate::llm::streaming::StreamEvent;
+use crate::llm::streaming::{AttemptUsage, StreamEvent};
 use crate::AppState;
 
 // —— LLM delta 微批（`request_round_reply` 的 forwarder 用）───────────────
@@ -338,12 +338,8 @@ pub(super) async fn request_round_reply(
     let (tx, mut rx) = mpsc::unbounded_channel::<StreamEvent>();
     let app_fwd = app.clone();
     let evn = event_name.to_string();
-    // 本轮 provider 是否报了用量（以及报了什么）：流结束时据此决定
-    // 「精确值」还是「本地估算」，见下面的 ContextUsage。
-    let round_usage: std::sync::Arc<std::sync::Mutex<Option<crate::llm::provider::TokenUsage>>> =
-        std::sync::Arc::new(std::sync::Mutex::new(None));
-    let round_usage_fwd = round_usage.clone();
     let forwarder = tokio::spawn(async move {
+        let mut attempts = AttemptUsage::default();
         // 跨片状态必须活到整条流结束（标签字面量会被分片切开，见
         // `thinking_filter`）。`filtered` 已经是「可上屏正文」——
         // 思维内容与待定的标签前缀都不会出现在里面。
@@ -357,6 +353,9 @@ pub(super) async fn request_round_reply(
         loop {
             tokio::select! {
                 ev = rx.recv() => {
+                    if let Some(event) = &ev {
+                        attempts.observe(event);
+                    }
                     match ev {
                         None => break,
                         Some(StreamEvent::TextDelta { ref text }) => {
@@ -370,13 +369,6 @@ pub(super) async fn request_round_reply(
                         }
                         Some(StreamEvent::ToolCallDelta { id, arguments_delta }) => {
                             pending = push_delta(&app_fwd, &evn, pending, PendingDelta::ToolArguments { id, arguments: arguments_delta }, &mut batch_deadline);
-                        }
-                        Some(StreamEvent::Usage { ref usage }) => {
-                            // `Usage` 照原样透传（插件的单轮原始数据），同时留一份给
-                            // ContextUsage 用。
-                            flush_delta_batch(&app_fwd, &evn, pending.take(), &mut batch_deadline);
-                            *round_usage_fwd.lock().unwrap() = Some(usage.clone());
-                            emit_event(&app_fwd, &evn, ev);
                         }
                         // provider 的错误只代表这次请求（可能还会重试），不等于任务终态。
                         Some(StreamEvent::Error { .. } | StreamEvent::Done | StreamEvent::Cancelled
@@ -408,6 +400,7 @@ pub(super) async fn request_round_reply(
         if !tail.is_empty() {
             emit_event(&app_fwd, &evn, StreamEvent::TextDelta { text: tail });
         }
+        attempts
     });
 
     let mut invalidated_provider_outputs = Vec::new();
@@ -421,7 +414,10 @@ pub(super) async fn request_round_reply(
         )
         .await;
     drop(tx);
-    let _ = forwarder.await;
+    let attempts = forwarder.await.unwrap_or_else(|err| {
+        log::warn!("LLM 流事件转发异常，未能收集本轮用量: {}", err);
+        AttemptUsage::default()
+    });
 
     // 回程票一旦被服务端拒绝就是已作废事实，无论本轮最终成功、失败还是取消，
     // 都要清掉内存与库里的票；manager 随后的重试也已经不再发送它们。
@@ -430,15 +426,15 @@ pub(super) async fn request_round_reply(
     }
 
     // 1.5 用量记账（放在这里 = 成功/报错/重试/取消四条路都会记上）：
-    //     provider 这一轮报了用量就用精确值，没报就退回本地估算并置
+    //     累计包含各次尝试的最终用量；占用环和压力锚点只看最后一次尝试。
+    //     最后一次报了用量就用精确值，没报就退回本地估算并置
     //     `estimated`（界面加 `~`，别把估算讲成精确值）。先写库再发事件，
     //     事件带的就是库里的数字——前端只覆盖不累加，重启后读到的同一个。
     {
-        let round = round_usage.lock().unwrap().clone();
-        let last = round_context_snapshot(round.as_ref(), breakdown);
+        let last = round_context_snapshot(attempts.latest(), breakdown);
         match persister
             .conv_db
-            .record_usage(conversation_id, round.as_ref(), last)
+            .record_attempts(conversation_id, attempts.reports(), Some(last))
         {
             Ok(Some(usage)) => emit_event(
                 app,
@@ -463,7 +459,7 @@ pub(super) async fn request_round_reply(
         }
         // provider 报了用量就把它变成下一轮的压力锚点（精确 prompt 计数，见
         // `pressure_measurement`）；没报则保持现状（None 或更早一轮的值，估算兜底）。
-        if let Some(u) = round.as_ref() {
+        if let Some(u) = attempts.latest() {
             *pressure_anchor = Some(u.prompt_tokens as u64);
         }
     }
@@ -570,6 +566,10 @@ pub(super) async fn finish_text_reply(
     hand_back: Option<&HandBack>,
 ) -> TextReplyOutcome {
     let (reply, cleaned_content) = classify_text_reply(&assistant_msg.content, truncated);
+    if let Err(msg) = reply.check_progress(empty_reply_retries) {
+        log::warn!("Agent {} {}", task_id, msg);
+        return TextReplyOutcome::Stop(LoopOutcome::failed(msg));
+    }
     let mut cleaned_msg = LlmMessage {
         estimate_cache: Default::default(),
         sent_at: None,
@@ -577,7 +577,7 @@ pub(super) async fn finish_text_reply(
         ..assistant_msg
     };
     // 截断且无有效文本：不落库、不进消息链（对齐 DSH"空内容不进派生历史"），
-    // 直接下一轮。save_msg 必须在此检查之后：否则空 content 会落库成一条空
+    // 在预算内再试一轮。save_msg 必须在此检查之后：否则空 content 会落库成一条空
     // assistant 行（save_message 无条件 INSERT），与 live store（前端收不到
     // 空文本）漂移——重启后出现空消息，压缩 count-walk 也与前端投影对不上。
     if reply == TextReply::TruncatedEmpty {
@@ -592,15 +592,6 @@ pub(super) async fn finish_text_reply(
     // 记成 Completed 并给用户发「任务已成功完成」。有界补问一次，仍哑火
     // 就按失败收场（Failed + 失败通知），绝不谎报完成。
     if reply == TextReply::Empty {
-        *empty_reply_retries += 1;
-        if *empty_reply_retries > EMPTY_REPLY_MAX_RETRIES {
-            let msg = format!(
-                "模型连续 {} 次没有返回任何可见正文（内容为空，或整段都包在思维标签里），任务终止",
-                *empty_reply_retries
-            );
-            log::warn!("Agent {} {}", task_id, msg);
-            return TextReplyOutcome::Stop(LoopOutcome::failed(msg));
-        }
         log::warn!(
             "Agent {} empty visible reply ({}/{}); asking the model for a visible answer",
             task_id,
@@ -618,8 +609,6 @@ pub(super) async fn finish_text_reply(
         }
         return TextReplyOutcome::Continue;
     }
-    // 有可见正文：哑火预算清零（一次正常回复说明模型回到了正轨）
-    *empty_reply_retries = 0;
     // 保存并回填 DB row id：压缩的 tail_db_id 指针依赖它
     if let Some(db_id) = persister.save_msg(
         "assistant",

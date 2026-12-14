@@ -1,6 +1,7 @@
 import { useState, useRef, useEffect, useLayoutEffect, useCallback, useMemo, type CSSProperties, type ReactNode } from 'react';
 import { createPortal } from 'react-dom';
 import { Check, ChevronDown } from 'lucide-react';
+import { useEscapeLayer } from '@/hooks/useEscapeLayer';
 import { useAnimatedPresence } from '@/hooks/useAnimatedPresence';
 
 export interface SelectOption<T extends string = string> {
@@ -87,6 +88,8 @@ export default function Select<T extends string = string>({
     setFocusIdx(-1);
   }, []);
 
+  useEscapeLayer(open, close);
+
   // 只在「打开」那一刻把高亮放到当前值上。不能依赖 flat / value：flat 每次渲染都是新数组，
   // 悬停改 focusIdx 触发重渲染，这个 effect 就会把高亮和滚动位置又拉回当前值——
   // 用滚轮滑长列表时表现为「滑几下就被弹回去」。
@@ -172,10 +175,6 @@ export default function Select<T extends string = string>({
     }
 
     switch (e.key) {
-      case 'Escape':
-        e.preventDefault();
-        close();
-        break;
       case 'ArrowDown':
         e.preventDefault();
         scrollToFocus.current = true;

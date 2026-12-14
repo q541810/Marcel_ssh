@@ -8,9 +8,9 @@
 //! `install_id`. The backend emits `plugin-install-progress` events
 //! (`phase: "downloading"` with bytes, `phase: "extracting"` with zip entries)
 //! so the frontend can drive a progress overlay; the user can abort the
-//! install at any point via `plugin_install_cancel(install_id)`, which emits
-//! `plugin-install-cancelled` and leaves no partial state behind (temp dir is
-//! removed). A successful install emits `plugin-install-done`.
+//! download, extraction or staging via `plugin_install_cancel(install_id)`.
+//! An update's final rename/rollback phase cannot be cancelled. Only the
+//! command's terminal result confirms whether the cancellation took effect.
 //!
 //! The frontend intentionally does **not** auto-refresh the plugin list after
 //! install / uninstall (a restart guarantees a clean, consistent plugin
@@ -21,6 +21,8 @@
 //! `plugin_uninstall` removes the plugin directory and cleans up settings
 //! residue (`disabled_plugins` / `authorized_capabilities`).
 
+use std::collections::HashSet;
+use std::fs;
 use std::path::{Path, PathBuf};
 
 use serde::Serialize;
@@ -31,6 +33,7 @@ use crate::data::DataSourceId;
 use crate::emit_event;
 use crate::error::AppError;
 use crate::plugins::manifest::PluginManifest;
+use crate::plugins::update;
 use crate::AppState;
 
 /// 解压后内容总大小上限（防 zip bomb）。
@@ -44,6 +47,8 @@ pub struct PluginInstallResult {
     pub version: String,
     /// 安装后前端不自动刷新插件列表，重启应用后完整生效。
     pub restart_required: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub warning: Option<String>,
 }
 
 /// 插件 id 合法字符：字母、数字、连字符、下划线
@@ -141,8 +146,15 @@ fn extract_zip_archive_with(
             }
             let mut file = std::fs::File::create(&out)
                 .map_err(|e| AppError::Other(format!("写入文件失败 {}: {}", out.display(), e)))?;
-            std::io::copy(&mut entry, &mut file)
+            let written = std::io::copy(&mut entry, &mut file)
                 .map_err(|e| AppError::Other(format!("解压失败 {}: {}", out.display(), e)))?;
+            if written != entry.size() {
+                return Err(AppError::Other(format!(
+                    "解压文件长度异常: {}",
+                    rel.display()
+                )));
+            }
+            file.sync_all()?;
         }
 
         // 进度推送节流：目录条目秒回、文件条目可能耗时——每 5 个条目或末尾回调一次。
@@ -192,49 +204,84 @@ fn copy_dir_recursive(src: &Path, dst: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
-/// 内部清单文件名：记录插件安装时来自压缩包的全部相对路径。
+/// 内部清单文件名：记录由本次安装包提供的相对路径，不把用户数据记作代码。
 const SHIPPED_LIST_FILE: &str = ".marcel-shipped.json";
 
 fn write_shipped_list(target: &Path, files: &[String]) -> Result<(), AppError> {
     let path = target.join(SHIPPED_LIST_FILE);
     let content = serde_json::to_string(files)
         .map_err(|e| AppError::Other(format!("序列化清单失败: {}", e)))?;
-    std::fs::write(&path, content).map_err(|e| AppError::Other(format!("写入清单失败: {}", e)))?;
+    use std::io::Write;
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&path)
+        .map_err(|e| AppError::Other(format!("写入清单失败: {}", e)))?;
+    file.write_all(content.as_bytes())?;
+    file.sync_all()?;
     Ok(())
 }
 
-fn read_shipped_list(target: &Path) -> Option<Vec<String>> {
-    let path = target.join(SHIPPED_LIST_FILE);
-    let content = std::fs::read_to_string(&path).ok()?;
-    serde_json::from_str::<Vec<String>>(&content).ok()
+fn read_shipped_list(target: &Path) -> Result<Option<HashSet<String>>, AppError> {
+    match fs::read_to_string(target.join(SHIPPED_LIST_FILE)) {
+        Ok(content) => serde_json::from_str(&content)
+            .map(Some)
+            .map_err(|e| AppError::Other(format!("旧插件文件清单损坏，未更新: {}", e))),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(AppError::Other(format!("读取旧插件文件清单失败: {}", e))),
+    }
 }
 
-/// 递归收集目录下全部文件相对路径（`/` 分隔），不含目录本身。
-/// 跳过内部清单文件 `.marcel-shipped.json`。
-fn collect_relative_files(dir: &Path) -> Result<Vec<String>, AppError> {
-    let mut files = Vec::new();
+/// Inventory only regular entries. Never follow links, silently skip an
+/// unreadable tree, or reinterpret a lossy path as a different user file.
+#[derive(Default)]
+struct Inventory {
+    files: Vec<String>,
+    empty_dirs: Vec<String>,
+}
+
+fn inventory(dir: &Path) -> Result<Inventory, AppError> {
+    let mut tree = Inventory::default();
+    let relative = |path: &Path| -> Result<String, AppError> {
+        let rel = path.strip_prefix(dir).unwrap();
+        let name = rel.to_str().ok_or_else(|| {
+            AppError::Other(format!("文件名无法转换，请先处理 {}", rel.display()))
+        })?;
+        #[cfg(unix)]
+        if name.contains('\\') {
+            return Err(AppError::Other(format!(
+                "文件名存在歧义，请先处理 {}",
+                name
+            )));
+        }
+        Ok(name.replace('\\', "/"))
+    };
     let mut stack = vec![dir.to_path_buf()];
     while let Some(current) = stack.pop() {
-        for entry in std::fs::read_dir(&current)
-            .map_err(|e| AppError::Other(format!("读取目录失败 {}: {}", current.display(), e)))?
-        {
-            let entry = entry.map_err(|e| AppError::Other(format!("读取条目失败: {}", e)))?;
-            let p = entry.path();
-            if p.is_dir() {
-                stack.push(p);
-            } else {
-                let rel = p
-                    .strip_prefix(dir)
-                    .map_err(|e| AppError::Other(format!("路径前缀失败: {}", e)))?;
-                let rel_str = rel.to_string_lossy().replace('\\', "/");
-                if rel_str == SHIPPED_LIST_FILE || rel_str.starts_with(".marcel-shipped") {
-                    continue;
+        let mut entries = fs::read_dir(&current)?.peekable();
+        if current != dir && entries.peek().is_none() {
+            tree.empty_dirs.push(relative(&current)?);
+        }
+        for entry in entries {
+            let entry = entry?;
+            let kind = entry.file_type()?;
+            let path = entry.path();
+            if kind.is_dir() {
+                stack.push(path);
+            } else if kind.is_file() {
+                let rel = relative(&path)?;
+                if rel != SHIPPED_LIST_FILE {
+                    tree.files.push(rel);
                 }
-                files.push(rel_str);
+            } else {
+                return Err(AppError::Other(format!(
+                    "不支持链接或特殊文件: {}",
+                    path.display()
+                )));
             }
         }
     }
-    Ok(files)
+    Ok(tree)
 }
 
 fn normalize_preserve_path(p: &str) -> String {
@@ -315,6 +362,9 @@ fn install_from_archive_with_progress(
 
         let plugins_dir = DataSourceId::Plugins.path(config_dir);
         let target = plugins_dir.join(&manifest.id);
+        let lock = update::files(&manifest.id);
+        let _guard = lock.blocking_write();
+        update::check_no_backup(&target)?;
         if target.exists() {
             return Err(AppError::Other(format!(
                 "插件 {} 已安装，请先卸载再安装",
@@ -322,7 +372,7 @@ fn install_from_archive_with_progress(
             )));
         }
         // 收集新包文件清单（用于后续更新时区分代码与用户数据）
-        let new_shipped = collect_relative_files(&root)?;
+        let new_shipped = inventory(&root)?.files;
         std::fs::create_dir_all(&plugins_dir)
             .map_err(|e| AppError::Other(format!("创建插件目录失败: {}", e)))?;
         // 优先 rename（同卷原子）；跨卷回退复制。
@@ -345,183 +395,166 @@ fn install_from_archive_with_progress(
     result
 }
 
-/// 从已下载的 zip 字节更新插件：解压 → 校验 → 原子覆盖（保留用户数据）。
-/// 保留策略：
-///  - `userFiles`：旧清单上没有的文件（如 memories/*.jsonl，运行时产生）自动保留
-///  - `preservePaths`：声明的路径（及硬编码 config.json）即使在清单上也保留（覆盖云端模板）
-///  - legacy 无清单：新包没有的本地文件全视为数据保留
+fn check_cancelled(is_cancelled: &impl Fn() -> bool) -> Result<(), AppError> {
+    if is_cancelled() {
+        return Err(AppError::Cancelled("更新已取消".into()));
+    }
+    Ok(())
+}
+
+/// Preserve each user file in the isolated candidate. An old file may
+/// overwrite a template file, but never a directory (or vice versa).
+fn preserve_file(src: &Path, dst: &Path) -> std::io::Result<()> {
+    fs::create_dir_all(dst.parent().unwrap())?;
+    let mut source = fs::File::open(src)?;
+    let meta = source.metadata()?;
+    let mut staged = fs::File::create(dst)?;
+    let copied = std::io::copy(&mut source, &mut staged)?;
+    if copied != meta.len()
+        || copied != source.metadata()?.len()
+        || copied != staged.metadata()?.len()
+    {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "文件长度变化",
+        ));
+    }
+    staged.set_permissions(meta.permissions())?;
+    staged.sync_all()
+}
+
 fn update_from_archive_with_progress(
     bytes: &[u8],
     config_dir: &Path,
-    tmp_dir: &Path,
-    on_progress: impl Fn(u64, u64),
+    expected_id: Option<&str>,
+    on_progress: impl Fn(&str, u64, u64),
     is_cancelled: impl Fn() -> bool,
-) -> Result<(String, String, String), AppError> {
-    std::fs::create_dir_all(tmp_dir)
-        .map_err(|e| AppError::Other(format!("创建临时目录失败: {}", e)))?;
-    let result = (|| -> Result<(String, String, String), AppError> {
-        if is_cancelled() {
-            return Err(AppError::Cancelled("安装已取消".into()));
-        }
-        extract_zip_archive_with(bytes, tmp_dir, &on_progress, &is_cancelled)?;
-        let root = find_plugin_root(tmp_dir)?;
+) -> Result<PluginInstallResult, AppError> {
+    check_cancelled(&is_cancelled)?;
+    let plugins = DataSourceId::Plugins.path(config_dir);
+    // Nested, even for flat ZIPs: the registry must not see a second plugin.
+    // Same volume as the target, so publication never falls back to copying.
+    let stage = tempfile::Builder::new()
+        .prefix(".marcel-stage-")
+        .tempdir_in(&plugins)?;
+    let unpack = stage.path().join("unpacked");
+    fs::create_dir(&unpack)?;
+    extract_zip_archive_with(
+        bytes,
+        &unpack,
+        |n, total| on_progress("extracting", n, total),
+        &is_cancelled,
+    )?;
+    check_cancelled(&is_cancelled)?;
+    let root = find_plugin_root(&unpack)?;
+    let manifest_file = root.join("plugin.json");
+    let manifest_bytes = fs::read(&manifest_file)
+        .map_err(|e| AppError::Other(format!("读取新包 plugin.json 失败: {}", e)))?;
+    let manifest: PluginManifest = serde_json::from_slice(&manifest_bytes)?;
+    validate_plugin_id(&manifest.id)?;
+    if expected_id.is_some_and(|id| id != manifest.id) {
+        return Err(AppError::Other("更新包与所选插件 id 不一致".into()));
+    }
+    manifest
+        .validate_preserve_paths()
+        .map_err(AppError::Other)?;
+    let target = plugins.join(&manifest.id);
+    let mut shipped = inventory(&root)?.files;
 
-        let manifest_path = root.join("plugin.json");
-        let content = std::fs::read_to_string(&manifest_path)
-            .map_err(|_| AppError::Other("压缩包内缺少 plugin.json".into()))?;
-        let new_manifest: PluginManifest = serde_json::from_str(&content)
-            .map_err(|e| AppError::Other(format!("plugin.json 解析失败: {}", e)))?;
-        validate_plugin_id(&new_manifest.id)?;
-        // 更新时校验 preservePaths（失败则跳过保留，仅 warn）
-        let new_preserve = match new_manifest.validate_preserve_paths() {
-            Ok(()) => new_manifest.preserve_paths.clone(),
-            Err(e) => {
-                log::warn!("新包 preservePaths 非法，已忽略: {}", e);
-                vec![]
-            }
-        };
+    // Download and extraction never block writes. From the snapshot onward,
+    // serialize updates/uninstall and plugin writes only for this plugin.
+    let lock = update::files(&manifest.id);
+    let _guard = lock.blocking_write();
+    check_cancelled(&is_cancelled)?;
+    update::check_no_backup(&target)?;
+    if !target.symlink_metadata().is_ok_and(|m| m.is_dir()) {
+        return Err(AppError::Other(format!(
+            "插件 {} 未安装或目录不可用",
+            manifest.id
+        )));
+    }
+    let old = inventory(&target)?;
+    let old_manifest: PluginManifest =
+        serde_json::from_str(&fs::read_to_string(target.join("plugin.json"))?)?;
+    if old_manifest.id != manifest.id {
+        return Err(AppError::Other("旧插件清单 id 不一致，未更新".into()));
+    }
+    old_manifest
+        .validate_preserve_paths()
+        .map_err(AppError::Other)?;
+    let patterns = union_preserve_paths(&old_manifest.preserve_paths, &manifest.preserve_paths);
+    // Legacy versions have no list. Only in that case use the new package
+    // as a proxy for old code; a broken/unreadable list is not "legacy".
+    let previous = read_shipped_list(&target)?.unwrap_or_else(|| shipped.iter().cloned().collect());
+    let preserve: HashSet<String> = old
+        .files
+        .into_iter()
+        .filter(|rel| {
+            rel != "plugin.json"
+                && (!previous.contains(rel)
+                    || patterns
+                        .iter()
+                        .any(|pattern| is_preserve_match(pattern, rel)))
+        })
+        .collect();
+    // If a new template overlaps existing data, the actual file is still
+    // user-owned. Do not accidentally reclassify it as code next update.
+    shipped.retain(|rel| !preserve.contains(rel));
 
-        let plugins_dir = DataSourceId::Plugins.path(config_dir);
-        let target = plugins_dir.join(&new_manifest.id);
-        if !target.exists() {
-            return Err(AppError::Other(format!(
-                "插件 {} 未安装，无法更新",
-                new_manifest.id
-            )));
-        }
-
-        // 读取旧清单与旧 preservePaths
-        let old_shipped = read_shipped_list(&target);
-        let old_preserve = std::fs::read_to_string(target.join("plugin.json"))
-            .ok()
-            .and_then(|c| serde_json::from_str::<PluginManifest>(&c).ok())
-            .map(|m| m.preserve_paths)
-            .unwrap_or_default();
-
-        let preserve_globs = union_preserve_paths(&old_preserve, &new_preserve);
-        let new_shipped = collect_relative_files(&root)?;
-
-        // 收集备份文件列表（用于两类恢复）
-        let backup_files = collect_relative_files(&target).unwrap_or_default();
-
-        let is_legacy = old_shipped.is_none();
-        let old_shipped_set: std::collections::HashSet<String> =
-            old_shipped.unwrap_or_default().into_iter().collect();
-        let new_shipped_set: std::collections::HashSet<String> =
-            new_shipped.iter().cloned().collect();
-
-        // 备份目标到独立临时目录（避免与 tmp_dir/root 同目录导致移动时把备份一起搬走）
-        let backup_dir =
-            std::env::temp_dir().join(format!("marcel-plugin-backup-{}", uuid::Uuid::new_v4()));
-        // 确保取消检查穿插在重 IO 前
-        if is_cancelled() {
-            std::fs::remove_dir_all(&backup_dir).ok();
-            return Err(AppError::Cancelled("安装已取消".into()));
-        }
-        std::fs::create_dir_all(&backup_dir)
-            .map_err(|e| AppError::Other(format!("创建备份目录失败: {}", e)))?;
-        copy_dir_recursive(&target, &backup_dir)
-            .map_err(|e| AppError::Other(format!("备份插件失败: {}", e)))?;
-
-        if is_cancelled() {
-            std::fs::remove_dir_all(&backup_dir).ok();
-            return Err(AppError::Cancelled("安装已取消".into()));
-        }
-
-        // 原子覆盖：删旧 -> 拷新
-        std::fs::remove_dir_all(&target).map_err(|e| {
-            std::fs::remove_dir_all(&backup_dir).ok();
-            AppError::Other(format!("删除旧插件失败: {}", e))
+    let total = (preserve.len() + old.empty_dirs.len()) as u64;
+    let mut done = 0;
+    on_progress("merging", done, total);
+    for rel in old.empty_dirs {
+        check_cancelled(&is_cancelled)?;
+        fs::create_dir_all(root.join(&rel)).map_err(|e| {
+            AppError::Other(format!(
+                "保留用户目录 {} 失败（路径冲突或不可写）: {}",
+                rel, e
+            ))
         })?;
-        if is_cancelled() {
-            // 已删旧目录，尝试回滚
-            let _ = copy_dir_recursive(&backup_dir, &target);
-            std::fs::remove_dir_all(&backup_dir).ok();
-            return Err(AppError::Cancelled("安装已取消".into()));
-        }
-        let copy_result = if root == tmp_dir {
-            // 无 wrapper：tmp_dir 本身就是 root，需复制而非 rename（否则会把 tmp_dir 整个移走）
-            copy_dir_recursive(&root, &target)
-                .map_err(|e| AppError::Other(format!("更新插件失败: {}", e)))
-        } else if std::fs::rename(&root, &target).is_err() {
-            copy_dir_recursive(&root, &target)
-                .map(|_| {
-                    std::fs::remove_dir_all(&root).ok();
-                })
-                .map_err(|e| AppError::Other(format!("更新插件失败: {}", e)))
-        } else {
+        done += 1;
+        on_progress("merging", done, total);
+    }
+    for rel in preserve {
+        check_cancelled(&is_cancelled)?;
+        preserve_file(&target.join(&rel), &root.join(&rel)).map_err(|e| {
+            AppError::Other(format!(
+                "保留用户文件 {} 失败（路径冲突或读写错误）: {}",
+                rel, e
+            ))
+        })?;
+        done += 1;
+        on_progress("merging", done, total);
+    }
+
+    check_cancelled(&is_cancelled)?;
+    // Also catches name aliases on case-insensitive volumes.
+    if fs::read(&manifest_file)? != manifest_bytes {
+        return Err(AppError::Other(
+            "用户文件与新版 plugin.json 冲突，未更新".into(),
+        ));
+    }
+    write_shipped_list(&root, &shipped)?;
+    update::sync_tree(&root, &is_cancelled)?;
+    // Last cancellation point. Once the swap starts, always finish it
+    // or restore the old directory, irrespective of a late cancel request.
+    let warning = update::publish(
+        &root,
+        &target,
+        || {
+            check_cancelled(&is_cancelled)?;
+            on_progress("committing", 0, 0);
             Ok(())
-        };
-
-        if let Err(e) = copy_result {
-            // 回滚
-            let _ = std::fs::remove_dir_all(&target);
-            let rb = copy_dir_recursive(&backup_dir, &target);
-            std::fs::remove_dir_all(&backup_dir).ok();
-            if rb.is_err() {
-                log::error!("更新回滚失败，插件目录可能丢失: {}", target.display());
-                return Err(AppError::Other(format!("更新失败且回滚失败: {}", e)));
-            }
-            return Err(e);
-        }
-
-        // 写入新清单
-        if let Err(e) = write_shipped_list(&target, &new_shipped) {
-            log::warn!("写入新清单失败 {}: {}", new_manifest.id, e);
-        }
-
-        // 恢复阶段
-        let mut to_restore: std::collections::HashSet<String> = std::collections::HashSet::new();
-
-        // ① 用户新建文件
-        for f in &backup_files {
-            let is_user_file = if is_legacy {
-                !new_shipped_set.contains(f)
-            } else {
-                !old_shipped_set.contains(f)
-            };
-            if is_user_file {
-                to_restore.insert(f.clone());
-            }
-        }
-        // ② preservePaths 命中（即使在清单上也保留，如 config.json）
-        for f in &backup_files {
-            for pat in &preserve_globs {
-                if is_preserve_match(pat, f) {
-                    to_restore.insert(f.clone());
-                    break;
-                }
-            }
-        }
-        // 执行恢复（逐文件拷贝，创建父目录）
-        for rel in to_restore {
-            if is_cancelled() {
-                // 取消时已部分恢复，无法回滚，保持已恢复文件；清理备份后返回取消
-                std::fs::remove_dir_all(&backup_dir).ok();
-                return Err(AppError::Cancelled("安装已取消".into()));
-            }
-            let src = backup_dir.join(&rel);
-            let dst = target.join(&rel);
-            if !src.exists() {
-                continue;
-            }
-            if let Some(parent) = dst.parent() {
-                let _ = std::fs::create_dir_all(parent);
-            }
-            // 若目标已存在（如 config.json 被新包覆盖），用备份覆盖
-            let _ = std::fs::copy(&src, &dst);
-        }
-
-        std::fs::remove_dir_all(&backup_dir).ok();
-        Ok((
-            new_manifest.id.clone(),
-            new_manifest.name.clone(),
-            new_manifest.version.clone(),
-        ))
-    })();
-    std::fs::remove_dir_all(tmp_dir).ok();
-    // 保底清理：若 backup_dir 因提前 return 未删，此处按命名无法追踪；由系统 tmp 清理
-    result
+        },
+        |from, to| fs::rename(from, to),
+    )?;
+    Ok(PluginInstallResult {
+        id: manifest.id,
+        name: manifest.name,
+        version: manifest.version,
+        restart_required: true,
+        warning,
+    })
 }
 
 /// Download a plugin's source archive (mirror-first) and install it into the
@@ -644,12 +677,12 @@ pub async fn plugin_install(
         name: installed.1,
         version: installed.2,
         restart_required: true,
+        warning: None,
     })
 }
 
 /// Update an installed plugin (mirror-first, preserve user data).
-/// Download + extract new archive, atomically replace plugin directory
-/// while preserving `config.json` and `preservePaths` / user-created files.
+/// Stage and merge all preserved data before the recoverable rename pair.
 #[tauri::command]
 pub async fn plugin_update(
     app: AppHandle,
@@ -657,6 +690,7 @@ pub async fn plugin_update(
     repo_url: String,
     mirror: Option<String>,
     install_id: String,
+    plugin_id: Option<String>,
 ) -> Result<PluginInstallResult, AppError> {
     let Some((owner, repo)) = github_repo_parts(&repo_url) else {
         return Err(AppError::Other("非 GitHub 仓库无法自动更新".into()));
@@ -696,22 +730,23 @@ pub async fn plugin_update(
     };
 
     let config_dir = state.config_dir.clone();
-    let tmp_dir = std::env::temp_dir().join(format!("marcel-plugin-{}", uuid::Uuid::new_v4()));
 
     let updated = {
         let config_dir = config_dir.clone();
-        let tmp_dir = tmp_dir.clone();
         let app_for_emit = app.clone();
         let install_id_for_emit = install_id.clone();
         let cancel_rx_for_blocking = cancel_rx.clone();
         tokio::task::spawn_blocking(move || {
-            let on_progress = move |current: u64, total: u64| {
+            let on_progress = move |phase: &str, current: u64, total: u64| {
+                if phase == "merging" && current != total && current % 32 != 0 {
+                    return;
+                }
                 let _ = emit_event(
                     &app_for_emit,
                     "plugin-install-progress",
                     serde_json::json!({
                         "installId": install_id_for_emit,
-                        "phase": "extracting",
+                        "phase": phase,
                         "received": current,
                         "total": total,
                     }),
@@ -721,7 +756,7 @@ pub async fn plugin_update(
             update_from_archive_with_progress(
                 &bytes,
                 &config_dir,
-                &tmp_dir,
+                plugin_id.as_deref(),
                 on_progress,
                 is_cancelled,
             )
@@ -757,12 +792,7 @@ pub async fn plugin_update(
         serde_json::json!({ "installId": &install_id }),
     );
 
-    Ok(PluginInstallResult {
-        id: updated.0,
-        name: updated.1,
-        version: updated.2,
-        restart_required: true,
-    })
+    Ok(updated)
 }
 
 /// Abort a running plugin install. The install loop notices the flag between
@@ -789,14 +819,19 @@ pub async fn plugin_uninstall(
 
     let config_dir = state.config_dir.clone();
     let target = DataSourceId::Plugins.path(&config_dir).join(&plugin_id);
-    if !target.exists() {
-        return Err(AppError::Other(format!("插件 {} 未安装", plugin_id)));
-    }
-
-    tokio::task::spawn_blocking(move || std::fs::remove_dir_all(&target))
-        .await
-        .map_err(|e| AppError::Other(format!("删除线程异常: {}", e)))?
-        .map_err(|e| AppError::Other(format!("删除插件目录失败: {}", e)))?;
+    let lock = update::files(&plugin_id);
+    tokio::task::spawn_blocking(move || -> Result<(), AppError> {
+        let _guard = lock.blocking_write();
+        update::check_no_backup(&target)?;
+        if !target.try_exists()? {
+            return Err(AppError::Other("插件未安装".into()));
+        }
+        std::fs::remove_dir_all(&target)?;
+        Ok(())
+    })
+    .await
+    .map_err(|e| AppError::Other(format!("删除线程异常: {}", e)))?
+    .map_err(|e| AppError::Other(format!("删除插件目录失败: {}", e)))?;
 
     // 清理设置残留（disabled_plugins / authorized_capabilities）并用更新后
     // 的快照 reload registry。落盘失败不阻断（残留记录对功能无影响，下次保存
@@ -1113,7 +1148,7 @@ mod tests {
         .unwrap();
         fs::write(config.path().join("plugins/plug-a/old.js"), "stale").unwrap();
 
-        // Update to 1.1.0: index.html changed, config.json new default, old.js removed
+        // Update to 1.1.0: index.html changed, config.json new default.
         let zip2 = make_zip(&[
             (
                 "plug-main/plugin.json",
@@ -1122,16 +1157,16 @@ mod tests {
             ("plug-main/index.html", "v2"),
             ("plug-main/config.json", r#"{"default":false,"newField":1}"#),
         ]);
-        let (id, _, ver) = update_from_archive_with_progress(
+        let result = update_from_archive_with_progress(
             &zip2,
             config.path(),
-            &tmp.path().join("w2"),
-            |_, _| {},
+            Some("plug-a"),
+            |_, _, _| {},
             || false,
         )
         .unwrap();
-        assert_eq!(id, "plug-a");
-        assert_eq!(ver, "1.1.0");
+        assert_eq!(result.id, "plug-a");
+        assert_eq!(result.version, "1.1.0");
         // Code updated
         assert_eq!(
             fs::read_to_string(config.path().join("plugins/plug-a/index.html")).unwrap(),
@@ -1147,7 +1182,11 @@ mod tests {
             fs::read_to_string(config.path().join("plugins/plug-a/memories/a.jsonl")).unwrap(),
             "user memory"
         );
-        // Stale old.js removed (was not in old shipped? Actually old.js was user-created, but we injected manually after install, so it's not in old shipped -> would be preserved. For this test we simulate stale code by adding old.js before update but not in old shipped, so it would be preserved. To test stale removal, we need old.js to be part of shipped. So we skip that assertion here.)
+        // Added after install, so it is user data even though it ends in .js.
+        assert_eq!(
+            fs::read_to_string(config.path().join("plugins/plug-a/old.js")).unwrap(),
+            "stale"
+        );
         // At least new shipped list written
         assert!(config
             .path()
@@ -1158,7 +1197,6 @@ mod tests {
     #[test]
     fn update_legacy_preserves_extra_files() {
         let config = TempDir::new().unwrap();
-        let tmp = TempDir::new().unwrap();
         // Legacy install: manually create plugin without shipped list
         let plug_dir = config.path().join("plugins/plug-a");
         fs::create_dir_all(&plug_dir).unwrap();
@@ -1181,8 +1219,8 @@ mod tests {
         update_from_archive_with_progress(
             &zip2,
             config.path(),
-            &tmp.path().join("w2"),
-            |_, _| {},
+            Some("plug-a"),
+            |_, _, _| {},
             || false,
         )
         .unwrap();
@@ -1195,5 +1233,152 @@ mod tests {
             fs::read_to_string(plug_dir.join("index.html")).unwrap(),
             "v2"
         );
+    }
+
+    const NEXT: &str = r#"{"id":"sample","version":"2.0","name":"Example"}"#;
+
+    fn installed_sample() -> TempDir {
+        let config = TempDir::new().unwrap();
+        let old = make_zip(&[
+            (
+                "pkg/plugin.json",
+                r#"{"id":"sample","version":"1.0","name":"Example","preservePaths":["custom/"]}"#,
+            ),
+            ("pkg/obsolete.css", "remove on update"),
+            ("pkg/custom/color", "blue"),
+            ("pkg/config.json", "default"),
+        ]);
+        install_from_archive_with_progress(
+            &old,
+            config.path(),
+            &config.path().join("install"),
+            |_, _| {},
+            || false,
+        )
+        .unwrap();
+        let live = config.path().join("plugins/sample");
+        fs::create_dir(live.join("empty")).unwrap();
+        fs::write(live.join("custom/color"), "green").unwrap();
+        fs::write(live.join("config.json"), "my config").unwrap();
+        fs::write(live.join("notes"), [0, 1, 255]).unwrap();
+        config
+    }
+
+    fn assert_original(config: &Path) {
+        let plugins = config.join("plugins");
+        let live = plugins.join("sample");
+        assert_eq!(fs::read_dir(plugins).unwrap().count(), 1);
+        let manifest: PluginManifest =
+            serde_json::from_slice(&fs::read(live.join("plugin.json")).unwrap()).unwrap();
+        assert_eq!(manifest.version, "1.0");
+        assert!(live.join("obsolete.css").is_file());
+        assert!(live.join("empty").is_dir());
+        assert_eq!(fs::read(live.join("notes")).unwrap(), [0, 1, 255]);
+        assert_eq!(fs::read(live.join("custom/color")).unwrap(), b"green");
+        assert_eq!(fs::read(live.join("config.json")).unwrap(), b"my config");
+    }
+
+    #[test]
+    fn update_cancels_before_during_and_after_merge_without_changing_live_tree() {
+        use std::cell::Cell;
+        for stop_at in [0, 1, 4] {
+            let config = installed_sample();
+            let cancel = Cell::new(false);
+            let result = update_from_archive_with_progress(
+                &make_zip(&[("plugin.json", NEXT), ("main.js", "v2")]),
+                config.path(),
+                Some("sample"),
+                |phase, done, total| {
+                    if phase == "merging" {
+                        assert_eq!(total, 4);
+                        assert!(update::files("sample").try_read().is_err());
+                        assert!(update::files("unrelated").try_read().is_ok());
+                        if done == stop_at {
+                            cancel.set(true);
+                        }
+                    }
+                },
+                || cancel.get(),
+            );
+            assert!(matches!(result, Err(AppError::Cancelled(_))));
+            assert_original(config.path());
+        }
+    }
+
+    #[test]
+    fn update_keeps_data_through_repeated_flat_updates_and_finishes_a_started_commit() {
+        let config = installed_sample();
+        let live = config.path().join("plugins/sample");
+        for next in [NEXT.to_owned(), NEXT.replace("2.0", "3.0")] {
+            let cancel = std::cell::Cell::new(false);
+            let result = update_from_archive_with_progress(
+                &make_zip(&[
+                    ("plugin.json", &next),
+                    ("notes", "new template"),
+                    ("custom/color", "blue"),
+                ]),
+                config.path(),
+                Some("sample"),
+                |phase, _, _| {
+                    if phase == "committing" {
+                        cancel.set(true);
+                    }
+                },
+                || cancel.get(),
+            )
+            .unwrap();
+            assert!(cancel.get());
+            assert_eq!(fs::read_to_string(live.join("plugin.json")).unwrap(), next);
+            assert!(result.warning.is_none());
+            assert_eq!(
+                fs::read_dir(config.path().join("plugins")).unwrap().count(),
+                1
+            );
+            assert!(live.join("empty").is_dir());
+            assert!(!live.join("obsolete.css").exists());
+            assert_eq!(fs::read(live.join("notes")).unwrap(), [0, 1, 255]);
+            assert_eq!(fs::read(live.join("custom/color")).unwrap(), b"green");
+            assert_eq!(fs::read(live.join("config.json")).unwrap(), b"my config");
+        }
+    }
+
+    #[test]
+    fn update_rejects_data_conflicts_and_invalid_metadata_before_publication() {
+        let config = installed_sample();
+        for path in ["notes/new", "custom", "empty"] {
+            let error = update_from_archive_with_progress(
+                &make_zip(&[("plugin.json", NEXT), (path, "new template")]),
+                config.path(),
+                Some("sample"),
+                |_, _, _| {},
+                || false,
+            )
+            .unwrap_err();
+            assert!(error.to_string().contains("冲突"));
+            assert_original(config.path());
+        }
+        let zip = make_zip(&[("plugin.json", NEXT)]);
+        assert!(update_from_archive_with_progress(
+            &zip,
+            config.path(),
+            Some("other"),
+            |_, _, _| {},
+            || false
+        )
+        .is_err());
+        assert_original(config.path());
+        let list = config.path().join("plugins/sample").join(SHIPPED_LIST_FILE);
+        fs::write(&list, "incomplete").unwrap();
+        let error = update_from_archive_with_progress(
+            &zip,
+            config.path(),
+            Some("sample"),
+            |_, _, _| {},
+            || false,
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("清单损坏"));
+        assert_original(config.path());
+        assert_eq!(fs::read(list).unwrap(), b"incomplete");
     }
 }

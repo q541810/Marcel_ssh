@@ -109,8 +109,8 @@ pub(crate) async fn stream_to_document(
     read_chunk: u32,
     cancel_rx: &mut tokio::sync::watch::Receiver<bool>,
     download_id: &str,
-    total: u64,
-) -> Result<(), AppError> {
+    total: Option<u64>,
+) -> Result<u64, AppError> {
     check_cancelled(cancel_rx, "下载已取消")?;
     let mut target = open_destination(app, local_path).await?;
     let result = async {
@@ -126,12 +126,6 @@ pub(crate) async fn stream_to_document(
             None,
         )
         .await?;
-        if written != total {
-            return Err(AppError::Ssh(format!(
-                "下载不完整：预期 {} 字节，实际写入 {} 字节",
-                total, written
-            )));
-        }
         // 云盘提供的写端可能是管道。普通文件在交还给 Android 前显式同步。
         if target
             .file
@@ -145,22 +139,26 @@ pub(crate) async fn stream_to_document(
                 .await
                 .map_err(|e| AppError::Ssh(format!("同步手机文件失败: {e}")))?;
         }
-        check_cancelled(cancel_rx, "下载已取消")
+        check_cancelled(cancel_rx, "下载已取消")?;
+        Ok(written)
     }
     .await;
     drop(target);
-    if let Err(e) = result {
-        if let Ok(empty) = open_destination(app, local_path).await {
-            let _ = empty.file.sync_all().await;
+    let written = match result {
+        Ok(written) => written,
+        Err(e) => {
+            if let Ok(empty) = open_destination(app, local_path).await {
+                let _ = empty.file.sync_all().await;
+            }
+            return Err(e);
         }
-        return Err(e);
-    }
+    };
     emit_event(
         app,
         "sftp-download-done",
-        json!({ "downloadId": download_id }),
+        json!({ "downloadId": download_id, "written": written }),
     );
-    Ok(())
+    Ok(written)
 }
 
 pub(crate) async fn stream_remote_to_local_file(
@@ -171,7 +169,7 @@ pub(crate) async fn stream_remote_to_local_file(
     local: &mut tokio::fs::File,
     cancel_rx: &mut tokio::sync::watch::Receiver<bool>,
     download_id: &str,
-    total: u64,
+    total: Option<u64>,
     on_progress: Option<&(dyn Fn(u64, u64) + Send + Sync)>,
 ) -> Result<u64, AppError> {
     let written = stream_remote_to_writer(
@@ -204,8 +202,8 @@ pub(crate) async fn stream_remote_to_local_file(
 /// 硬顶；这里在独占的裸 SFTP 会话上并发发 [`DOWNLOAD_PREFETCH_CONCURRENCY`]
 /// 个不同 offset 的 READ，按 offset 有序落盘（`RawSftpSession` 按 id 配对
 /// 响应，并发安全）。短读（服务器单次返回不足请求量）自动补读剩余段；
-/// EOF 早于预期时正常收束，由调用方的「写入 < 起始大小」校验兜底报错
-/// （与串行版一致）。
+/// 已知长度时在此统一校验完整性。未知长度时不跨区间预取，按实际返回的
+/// 字节数推进，直到服务端明确返回 EOF；短读、空响应都不能当成 EOF。
 /// `app` 为 `None` 时跳过进度事件——无头调用方（MCP server）没有前端可通知，
 /// 但仍要复用同一份分块/预取/取消/完整性校验逻辑。
 pub(crate) async fn stream_remote_to_writer(
@@ -216,10 +214,13 @@ pub(crate) async fn stream_remote_to_writer(
     local: &mut (impl tokio::io::AsyncWrite + Unpin),
     cancel_rx: &mut tokio::sync::watch::Receiver<bool>,
     download_id: &str,
-    total: u64,
+    total: Option<u64>,
     on_progress: Option<&(dyn Fn(u64, u64) + Send + Sync)>,
 ) -> Result<u64, AppError> {
     const EOF_STATUS: russh_sftp::protocol::StatusCode = russh_sftp::protocol::StatusCode::Eof;
+    if read_chunk == 0 {
+        return Err(AppError::Ssh("无效的下载分块大小".into()));
+    }
     let mut written: u64 = 0;
     let mut throttle = ProgressThrottle::new();
     let mut inflight: tokio::task::JoinSet<Result<PrefetchedChunk, AppError>> = Default::default();
@@ -262,15 +263,20 @@ pub(crate) async fn stream_remote_to_writer(
     loop {
         check_cancelled(cancel_rx, "下载已取消")?;
 
-        // 窗口补位；EOF 后不再发新读（等在途的排干）。
-        while !eof_seen
-            && inflight.len() + ready.len() < DOWNLOAD_PREFETCH_CONCURRENCY
-            && next_issue < total
-        {
-            let offset = next_issue;
-            let len = (total - offset).min(u64::from(read_chunk)) as u32;
-            next_issue += len as u64;
-            issue(&mut inflight, offset, len);
+        if let Some(expected) = total {
+            // 已知长度：窗口补位；EOF 后不再发新读（等在途的排干）。
+            while !eof_seen
+                && inflight.len() + ready.len() < DOWNLOAD_PREFETCH_CONCURRENCY
+                && next_issue < expected
+            {
+                let len = (expected - next_issue).min(u64::from(read_chunk)) as u32;
+                issue(&mut inflight, next_issue, len);
+                next_issue += u64::from(len);
+            }
+        } else if !eof_seen {
+            // 不知道 EOF 位置时只保留一个 READ，避免高 offset 先到的 EOF
+            // 让前面尚未补齐的短读漏掉数据。
+            issue(&mut inflight, written, read_chunk);
         }
 
         if inflight.is_empty() {
@@ -284,18 +290,19 @@ pub(crate) async fn stream_remote_to_writer(
         let chunk = joined.map_err(|e| AppError::Ssh(format!("下载任务失败: {}", e)))??;
 
         if chunk.eof {
-            // 源文件比开始时小：与串行版一致地「读到 EOF 就收」，缺口由调用方
-            // 的完整性校验报错；在途的更高 offset 请求同样会以 EOF 回来。
+            // 已知长度时，提前到达 EOF 的缺口由末尾完整性校验报错。
             eof_seen = true;
             continue;
         }
         let requested = chunk.requested as u64;
         let got = chunk.data.len() as u64;
-        if got == 0 {
-            break;
+        if got == 0 || got > requested {
+            return Err(AppError::Ssh(format!(
+                "远程读取返回无效数据：请求 {requested} 字节，实际 {got} 字节"
+            )));
         }
         ready.insert(chunk.offset, chunk.data);
-        if got < requested && !eof_seen {
+        if total.is_some() && got < requested && !eof_seen {
             // 短读：服务器单次返回不足请求量，剩余段立即补读。
             issue(&mut inflight, chunk.offset + got, (requested - got) as u32);
         }
@@ -313,20 +320,9 @@ pub(crate) async fn stream_remote_to_writer(
             written += n;
             next_write += n;
 
-            // 增长检测：实际写入一旦超过下载开始时的大小，说明源文件正在被
-            // 程序写入/追加（如活跃日志），立即停止。预取按起始大小封顶后，
-            // 此检查作为记账异常的兜底保险保留（检查放在进度事件之前，
-            // 避免 UI 闪现超 100% 的进度）。
-            if written > total {
-                return Err(AppError::Ssh(format!(
-                    "下载后大小与预期不一致：预期 {} 字节，实际写入 {} 字节，可能有程序正在更改此文件",
-                    total, written
-                )));
-            }
-
             if throttle.should_emit(written) {
                 if let Some(callback) = on_progress {
-                    callback(written, total);
+                    callback(written, total.unwrap_or_default());
                 }
                 if let Some(app) = app {
                     emit_event(
@@ -339,6 +335,16 @@ pub(crate) async fn stream_remote_to_writer(
         }
     }
 
+    if let Some(expected) = total {
+        if written != expected {
+            return Err(AppError::Ssh(format!(
+                "下载不完整：预期 {expected} 字节，实际写入 {written} 字节"
+            )));
+        }
+    } else if !eof_seen {
+        return Err(AppError::Ssh("下载未收到文件结束标记".into()));
+    }
+
     tokio::select! {
         result = local.flush() => {
             result.map_err(|e| AppError::Ssh(format!("刷新本地文件失败: {}", e)))?;
@@ -346,50 +352,89 @@ pub(crate) async fn stream_remote_to_writer(
         _ = cancel_rx.changed() => return Err(AppError::Cancelled("下载已取消".into())),
     }
 
-    // 落盘：.part 接着要被 rename 成目标文件，先把数据 sync 到磁盘，
-    // 避免断电/崩溃后在目标路径留下「文件在但内容空/半截」的假象
-    // （content:// 路径同样需要这道保险）。
+    // 只关闭远程读句柄；调用方按落点类型同步本地数据，再提交或清理。
     let _ = raw.close(remote_handle).await;
 
     Ok(written)
 }
 
-/// 清掉同一目标路径的历史 `.marcel-download-*.part` / `.backup` 残留。
-/// 下载 id 每次唯一，进程被杀（或崩溃）后这些文件再无人认领，会永久占盘；
-/// 新传输开始时顺手扫掉同目标、同命名模式的残留即可（只匹配本应用生成的
-/// 名字，绝不碰目标文件本身）。同一目标的并发下载本来就会互相覆盖目标文件，
-/// 这里不做额外保护。
-async fn cleanup_stale_download_temp_files(local_path: &str, current_id: &str) {
-    let target = Path::new(local_path);
-    let (Some(parent), Some(file_name)) =
-        (target.parent(), target.file_name().and_then(|n| n.to_str()))
-    else {
-        return;
-    };
-    let prefix = format!("{}.marcel-download-", file_name);
-    let current_prefix = format!("{}.marcel-download-{}.", file_name, current_id);
+/// 每次传输只拥有自己独占创建的临时文件。旧版的 .backup 可能是原文件的
+/// 唯一副本，别的 .part 也可能仍在写入；绝不能按文件名扫描和清除它们。
+async fn new_download_temp(
+    target: &Path,
+) -> Result<(tokio::fs::File, tempfile::TempPath), AppError> {
+    let parent = target
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."))
+        .to_owned();
+    let temp = tokio::task::spawn_blocking(move || {
+        tempfile::Builder::new()
+            .prefix(".marcel-download-")
+            .suffix(".part")
+            .tempfile_in(parent)
+    })
+    .await
+    .map_err(|e| AppError::Ssh(format!("创建下载临时文件任务失败: {e}")))?
+    .map_err(|e| AppError::Ssh(format!("创建下载临时文件失败: {e}")))?;
+    let (file, path) = temp.into_parts();
+    Ok((tokio::fs::File::from_std(file), path))
+}
 
-    let Ok(mut entries) = tokio::fs::read_dir(parent).await else {
-        return;
-    };
-    while let Ok(Some(entry)) = entries.next_entry().await {
-        let name = entry.file_name().to_string_lossy().to_string();
-        if !name.starts_with(&prefix) || name.starts_with(&current_prefix) {
-            continue;
+/// 在同一目录一次提交。不先移走原文件，因此失败或在提交前退出都不需要回滚。
+/// 不允许覆盖时由文件系统在提交点判定，不能仅靠事先检查是否存在。
+async fn commit_local_download(
+    part: tempfile::TempPath,
+    target: &Path,
+    allow_replace: bool,
+    cancel_rx: &tokio::sync::watch::Receiver<bool>,
+) -> Result<(), AppError> {
+    let target = target.to_owned();
+    let cancel = cancel_rx.clone();
+    tokio::task::spawn_blocking(move || {
+        match std::fs::symlink_metadata(&target) {
+            Ok(meta) if meta.is_dir() => {
+                return Err(AppError::Ssh("保存路径已存在同名目录".into()))
+            }
+            Ok(meta) if !meta.is_file() => {
+                return Err(AppError::Ssh("保存路径不是普通文件".into()))
+            }
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                return Err(AppError::Ssh(format!("检查保存路径失败: {e}")));
+            }
+            _ => {}
         }
-        let rest = &name[prefix.len()..];
-        if !(rest.ends_with(".part") || rest.ends_with(".backup")) {
-            continue;
+        check_cancelled(&cancel, "下载已取消")?;
+        if allow_replace {
+            part.persist(&target)
+        } else {
+            part.persist_noclobber(&target)
         }
-        let _ = tokio::fs::remove_file(entry.path()).await;
-    }
+        .map_err(|e| {
+            if !allow_replace && e.error.kind() == std::io::ErrorKind::AlreadyExists {
+                AppError::Ssh("本地文件已存在（未允许覆盖）".into())
+            } else {
+                AppError::Ssh(format!("保存下载文件失败: {}", e.error))
+            }
+        })?;
+
+        #[cfg(unix)]
+        if let Some(parent) = target.parent() {
+            if let Ok(dir) = std::fs::File::open(parent) {
+                let _ = dir.sync_all();
+            }
+        }
+        Ok(())
+    })
+    .await
+    .map_err(|e| AppError::Ssh(format!("保存下载文件任务失败: {e}")))?
 }
 
 /// 单文件流式下载的**共享实现**：远端 → 本地 .part 临时文件 → 原子替换。
 /// 用户 SFTP 面板（sftp_download_stream）与 Agent 传输工具共用，避免两套实现。
 ///
 /// 事件协议：进度发 `sftp-download-progress{downloadId,written,total}`，完成发
-/// `sftp-download-done{downloadId}`——`download_id` 由调用方给定（Agent 用
+/// `sftp-download-done{downloadId,written}`——`download_id` 由调用方给定（Agent 用
 /// `agent-transfer-*` 前缀即可复用前端传输中心的监听与取消按钮）。
 /// 取消：`cancel_rx` 被置位即中止并清理 .part；调用方负责把 sender 注册进
 /// `AppState::download_cancel`（前端 `sftp_cancel_download` 按 id 触发）。
@@ -399,23 +444,17 @@ pub(crate) async fn stream_download_single_file(
     raw: std::sync::Arc<russh_sftp::client::RawSftpSession>,
     remote_handle: &str,
     read_chunk: u32,
-    total: u64,
+    total: Option<u64>,
     local_path: &str,
     download_id: &str,
     cancel_rx: &mut tokio::sync::watch::Receiver<bool>,
     allow_replace: bool,
     on_progress: Option<&(dyn Fn(u64, u64) + Send + Sync)>,
-) -> Result<(), AppError> {
-    let temp_local_path = format!("{}.marcel-download-{}.part", local_path, download_id);
-    let backup_local_path = format!("{}.marcel-download-{}.backup", local_path, download_id);
-
-    cleanup_stale_download_temp_files(local_path, download_id).await;
-
-    let mut local = tokio::fs::File::create(&temp_local_path)
-        .await
-        .map_err(|e| AppError::Ssh(format!("创建本地文件失败: {}", e)))?;
-
-    let result = stream_remote_to_local_file(
+) -> Result<u64, AppError> {
+    check_cancelled(cancel_rx, "下载已取消")?;
+    let target = Path::new(local_path);
+    let (mut local, part) = new_download_temp(target).await?;
+    let written = stream_remote_to_local_file(
         app,
         raw,
         remote_handle,
@@ -426,92 +465,26 @@ pub(crate) async fn stream_download_single_file(
         total,
         on_progress,
     )
-    .await;
+    .await?;
+    drop(local);
+    commit_local_download(part, target, allow_replace, cancel_rx).await?;
 
-    let written = match result {
-        Ok(written) => written,
-        Err(e) => {
-            let _ = tokio::fs::remove_file(&temp_local_path).await;
-            return Err(e);
-        }
-    };
-
-    // 下载完整性收尾校验：写入少于下载开始时的大小才是中途真的断了
-    // （增长场景已在循环内拦截并报错，不会走到这里）。
-    if written < total {
-        let _ = tokio::fs::remove_file(&temp_local_path).await;
-        return Err(AppError::Ssh(format!(
-            "下载不完整：预期 {} 字节，实际写入 {} 字节",
-            total, written
-        )));
-    }
-
-    if let Err(e) = check_cancelled(cancel_rx, "下载已取消") {
-        let _ = tokio::fs::remove_file(&temp_local_path).await;
-        return Err(e);
-    }
-
-    let had_existing = match tokio::fs::metadata(local_path).await {
-        Ok(meta) => {
-            if meta.is_dir() {
-                let _ = tokio::fs::remove_file(&temp_local_path).await;
-                return Err(AppError::Ssh("保存路径已存在同名目录".into()));
-            }
-            if !allow_replace {
-                let _ = tokio::fs::remove_file(&temp_local_path).await;
-                return Err(AppError::Ssh("本地文件已存在（未允许覆盖）".into()));
-            }
-            true
-        }
-        Err(_) => false,
-    };
-
-    if had_existing {
-        let _ = tokio::fs::remove_file(&backup_local_path).await;
-        if let Err(e) = tokio::fs::rename(local_path, &backup_local_path).await {
-            let _ = tokio::fs::remove_file(&temp_local_path).await;
-            return Err(AppError::Ssh(format!("备份已有文件失败: {}", e)));
+    // 未知长度到提交时才能报告总量；已知空文件没有中途进度，
+    // 也要通知 MCP 已提交 0/0，否则后台任务的字节数字段会一直缺失。
+    if matches!(total, None | Some(0)) {
+        if let Some(callback) = on_progress {
+            callback(written, written);
         }
     }
-
-    if let Err(e) = tokio::fs::rename(&temp_local_path, local_path).await {
-        if had_existing {
-            // 「备份 → 替换」之间失败：目标此刻是空的，恢复失败就等于把用户
-            // 原文件藏进了 .backup。重试一次（重命名失败常常是瞬时占用），
-            // 仍失败就把备份路径写进错误文案，并保留备份文件不删。
-            let mut restored = tokio::fs::rename(&backup_local_path, local_path)
-                .await
-                .is_ok();
-            if !restored {
-                restored = tokio::fs::rename(&backup_local_path, local_path)
-                    .await
-                    .is_ok();
-            }
-            if !restored {
-                let _ = tokio::fs::remove_file(&temp_local_path).await;
-                return Err(AppError::Ssh(format!(
-                    "保存下载文件失败: {}；原文件已备份到 {}，请手动改回原文件名",
-                    e, backup_local_path
-                )));
-            }
-        }
-        let _ = tokio::fs::remove_file(&temp_local_path).await;
-        return Err(AppError::Ssh(format!("保存下载文件失败: {}", e)));
-    }
-
-    if had_existing {
-        let _ = tokio::fs::remove_file(&backup_local_path).await;
-    }
-
     if let Some(app) = app {
         emit_event(
             app,
             "sftp-download-done",
-            json!({ "downloadId": download_id }),
+            json!({ "downloadId": download_id, "written": written }),
         );
     }
 
-    Ok(())
+    Ok(written)
 }
 
 /// 取消检查：watch 已被置位则返回取消错误。
@@ -681,7 +654,7 @@ pub(crate) async fn stream_upload_single_file(
 #[cfg(test)]
 mod tests {
     use super::{
-        cleanup_stale_download_temp_files, progress_due, upload_open_error, Duration, Path,
+        commit_local_download, new_download_temp, progress_due, upload_open_error, Duration,
         PROGRESS_MIN_BYTES, PROGRESS_MIN_INTERVAL,
     };
     use russh_sftp::client::error::Error as SftpError;
@@ -855,29 +828,164 @@ mod tests {
         ));
     }
 
+    struct ShortReader {
+        bytes: Vec<u8>,
+        empty_instead_of_eof: bool,
+    }
+
+    impl server::Handler for ShortReader {
+        type Error = StatusCode;
+        fn unimplemented(&self) -> StatusCode {
+            StatusCode::OpUnsupported
+        }
+        async fn read(
+            &mut self,
+            id: u32,
+            _: String,
+            offset: u64,
+            len: u32,
+        ) -> Result<russh_sftp::protocol::Data, StatusCode> {
+            let remaining = self.bytes.get(offset as usize..).unwrap_or_default();
+            if remaining.is_empty() && !self.empty_instead_of_eof {
+                return Err(StatusCode::Eof);
+            }
+            // 刻意短读；即使不足一个请求，后面也可能还有内容。
+            let n = remaining.len().min(len as usize).min(317);
+            Ok(russh_sftp::protocol::Data {
+                id,
+                data: remaining[..n].to_vec(),
+            })
+        }
+        async fn close(&mut self, id: u32, _: String) -> Result<Status, StatusCode> {
+            Ok(success(id))
+        }
+    }
+
+    async fn download_from_mock(
+        reader: ShortReader,
+        expected: Option<u64>,
+        target: &std::path::Path,
+        progress: &(dyn Fn(u64, u64) + Send + Sync),
+    ) -> Result<u64, crate::error::AppError> {
+        let (client, peer) = tokio::io::duplex(64 * 1024);
+        server::run(peer, reader).await;
+        let raw = russh_sftp::client::RawSftpSession::new(client);
+        raw.init().await.unwrap();
+        let (_tx, mut rx) = tokio::sync::watch::channel(false);
+        super::stream_download_single_file(
+            None,
+            std::sync::Arc::new(raw),
+            "sample",
+            4096,
+            expected,
+            target.to_str().unwrap(),
+            "test",
+            &mut rx,
+            true,
+            Some(progress),
+        )
+        .await
+    }
+
     #[tokio::test]
-    async fn clears_only_stale_download_temp_files_of_same_target() {
+    async fn known_and_unknown_sizes_commit_the_exact_bytes_across_short_reads() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("sample.bin");
+        for size in [0, 1, 50000] {
+            let bytes: Vec<u8> = (0..size).map(|i| (i % 251) as u8).collect();
+            for expected in [None, Some(size)] {
+                let seen = std::sync::Mutex::new(Vec::new());
+                let reader = ShortReader {
+                    bytes: bytes.clone(),
+                    empty_instead_of_eof: false,
+                };
+                let written = download_from_mock(reader, expected, &target, &|n, total| {
+                    seen.lock().unwrap().push((n, total));
+                })
+                .await
+                .unwrap();
+                assert_eq!(written, size);
+                assert_eq!(std::fs::read(&target).unwrap(), bytes);
+                let seen = seen.into_inner().unwrap();
+                if size == 0 {
+                    assert_eq!(seen, vec![(0, 0)], "空文件只在提交后报告一次 0/0");
+                } else if expected.is_none() {
+                    assert_eq!(seen.last(), Some(&(size, size)));
+                    assert!(seen[..seen.len() - 1].iter().all(|(_, total)| *total == 0));
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn an_empty_data_packet_or_premature_eof_is_not_a_completed_download() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("sample.bin");
+        std::fs::write(&target, b"previous").unwrap();
+        for expected in [None, Some(100)] {
+            let reader = ShortReader {
+                bytes: b"sample".to_vec(),
+                empty_instead_of_eof: expected.is_none(),
+            };
+            assert!(download_from_mock(reader, expected, &target, &|_, _| {})
+                .await
+                .is_err());
+            assert_eq!(std::fs::read(&target).unwrap(), b"previous");
+            assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn local_commit_preserves_unowned_files_and_only_replaces_with_permission() {
+        use std::fs;
+        use tokio::io::AsyncWriteExt;
+
         let dir = tempfile::tempdir().unwrap();
         let target = dir.path().join("data.bin");
-        std::fs::write(&target, b"keep").unwrap();
-        let stale_part = format!("{}.marcel-download-old-id.part", target.display());
-        let stale_backup = format!("{}.marcel-download-old-id.backup", target.display());
-        let other = dir.path().join("other.bin.marcel-download-old-id.part");
-        std::fs::write(&stale_part, b"half").unwrap();
-        std::fs::write(&stale_backup, b"old").unwrap();
-        std::fs::write(&other, b"other").unwrap();
+        let backup = dir.path().join("data.bin.marcel-download-old-id.backup");
+        let other = dir.path().join("data.bin.marcel-download-other-id.part");
+        fs::write(&backup, b"original").unwrap();
+        fs::write(&other, b"active").unwrap();
+        let (tx, rx) = tokio::sync::watch::channel(false);
 
-        cleanup_stale_download_temp_files(&target.to_string_lossy(), "new-id").await;
+        let stage = |bytes: &'static [u8]| {
+            let target = &target;
+            async move {
+                let (mut file, path) = new_download_temp(target).await.unwrap();
+                file.write_all(bytes).await.unwrap();
+                file.flush().await.unwrap();
+                file.sync_all().await.unwrap();
+                path
+            }
+        };
+        let abandoned = stage(b"partial").await;
+        let name = abandoned.to_path_buf();
+        drop(abandoned);
+        assert!(!name.exists());
+        assert!(!target.exists());
+        assert_eq!(fs::read(&backup).unwrap(), b"original");
 
+        commit_local_download(stage(b"first").await, &target, false, &rx)
+            .await
+            .unwrap();
+        let conflict = commit_local_download(stage(b"second").await, &target, false, &rx)
+            .await
+            .unwrap_err();
+        assert!(conflict.to_string().contains("未允许覆盖"));
+        assert_eq!(fs::read(&target).unwrap(), b"first");
+
+        commit_local_download(stage(b"third").await, &target, true, &rx)
+            .await
+            .unwrap();
+        tx.send(true).unwrap();
         assert!(
-            !Path::new(&stale_part).exists(),
-            "同目标 .part 残留应被清理"
+            commit_local_download(stage(b"cancelled").await, &target, true, &rx)
+                .await
+                .is_err()
         );
-        assert!(
-            !Path::new(&stale_backup).exists(),
-            "同目标 .backup 残留应被清理"
-        );
-        assert!(other.exists(), "别的目标的残留不属于本次清理范围");
-        assert!(target.exists(), "目标文件本身绝不能动");
+        assert_eq!(fs::read(&target).unwrap(), b"third");
+        assert_eq!(fs::read(&backup).unwrap(), b"original");
+        assert_eq!(fs::read(&other).unwrap(), b"active");
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 3);
     }
 }

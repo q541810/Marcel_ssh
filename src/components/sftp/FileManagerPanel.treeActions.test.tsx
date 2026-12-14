@@ -15,6 +15,8 @@ const mocks = vi.hoisted(() => ({
   sftpHomeDir: vi.fn(),
   sftpRemove: vi.fn(),
   sftpMkdir: vi.fn(),
+  sftpCreateFile: vi.fn(),
+  sftpWriteFile: vi.fn(),
   sendCdToTerminal: vi.fn(),
 }));
 
@@ -31,7 +33,8 @@ vi.mock('@/lib/tauri', () => ({
   sftpRemoveViaShell: vi.fn(),
   sftpRename: vi.fn(),
   sftpReadFile: vi.fn(),
-  sftpWriteFile: vi.fn(),
+  sftpCreateFile: mocks.sftpCreateFile,
+  sftpWriteFile: mocks.sftpWriteFile,
   sftpExtractArchive: vi.fn(),
 }));
 vi.mock('@/lib/fileShellActions', () => ({
@@ -187,6 +190,28 @@ describe('桌面目录树：右键菜单与共享动作', () => {
       input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
     });
     expect(mocks.sftpMkdir).toHaveBeenCalledWith('sess-1', '/srv/logs');
+  });
+
+  it.each([false, true])('新建文件只走独占创建，冲突=%s', async (conflict) => {
+    if (conflict) mocks.sftpCreateFile.mockRejectedValueOnce(new Error('已存在同名文件'));
+    await mount();
+    await act(async () => container.querySelector<HTMLButtonElement>('button[title="新建文件"]')!.click());
+    const input = container.querySelector<HTMLInputElement>('input[placeholder="新文件名称"]')!;
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(input, 'notes.txt');
+      input.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    const listsBefore = mocks.sftpListDir.mock.calls.length;
+    await act(async () => {
+      input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+    });
+    expect(mocks.sftpCreateFile).toHaveBeenCalledWith('sess-1', '/notes.txt');
+    expect(mocks.sftpWriteFile).not.toHaveBeenCalled();
+    if (conflict) {
+      expect(container.textContent).toContain('已存在同名文件');
+    } else {
+      expect(mocks.sftpListDir.mock.calls.length).toBeGreaterThan(listsBefore);
+    }
   });
 
   it('顶部有主目录快捷项', async () => {

@@ -88,7 +88,13 @@ impl PluginRegistry {
     ) -> ReloadDiff {
         let scanned = tokio::task::spawn_blocking({
             let config_dir = config_dir.to_path_buf();
-            move || scan_plugins(&config_dir)
+            move || {
+                let _guard = crate::plugins::update::SWAP.lock();
+                crate::plugins::update::recover_interrupted(
+                    &crate::data::DataSourceId::Plugins.path(&config_dir),
+                );
+                scan_plugins(&config_dir)
+            }
         })
         .await
         .unwrap_or_default();

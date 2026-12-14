@@ -1,6 +1,7 @@
-import { useEffect, useCallback, type ReactNode } from 'react';
+import type { ReactNode } from 'react';
 import { createPortal } from 'react-dom';
 import { X } from 'lucide-react';
+import { useEscapeLayer } from '@/hooks/useEscapeLayer';
 import { useAnimatedPresence } from '@/hooks/useAnimatedPresence';
 
 type ModalSize = 'sm' | 'md' | 'lg' | 'xl';
@@ -35,19 +36,7 @@ export default function Modal({
 }: Props) {
   const presence = useAnimatedPresence(open);
 
-  const handleKeyDown = useCallback(
-    (e: KeyboardEvent) => {
-      if (e.key === 'Escape' && open && dismissible) {
-        onClose();
-      }
-    },
-    [open, onClose, dismissible],
-  );
-
-  useEffect(() => {
-    document.addEventListener('keydown', handleKeyDown);
-    return () => document.removeEventListener('keydown', handleKeyDown);
-  }, [handleKeyDown]);
+  useEscapeLayer(open, dismissible ? onClose : null);
 
   if (!presence.mounted) return null;
   const exiting = presence.phase === 'exit';

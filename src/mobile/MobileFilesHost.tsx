@@ -34,7 +34,7 @@ import {
   sftpRemove,
   sftpRemoveViaShell,
   sftpRename,
-  sftpWriteFile,
+  sftpCreateFile,
 } from '@/lib/tauri';
 import type { SftpFileEntry } from '@/lib/types';
 import {
@@ -171,6 +171,7 @@ export default function MobileFilesHost({
   const [newFolderName, setNewFolderName] = useState('');
   const [showNewFile, setShowNewFile] = useState(false);
   const [newFileName, setNewFileName] = useState('');
+  const [newFileError, setNewFileError] = useState<string | null>(null);
   // 单个条目的操作面板（行尾「⋯」打开）。操作入口不再是点一下后插到列表上方的
   // 操作条：那条一出现就把整张列表顶下去，第二下点按落到别的文件上。
   // actionEntry 在面板收起后保留，退出动画期间面板内容不能先一步消失。
@@ -717,18 +718,17 @@ export default function MobileFilesHost({
     }
   }, [newFolderName, sessionId, currentPath, loadDirectory]);
 
-  // 新建空文件（对齐桌面 handleCreateFile：sftpWriteFile 写空内容）
   const handleMkfile = useCallback(async () => {
     const name = newFileName.trim();
     if (!name || !sessionId) return;
     const filePath = joinRemotePath(currentPath, name);
     try {
-      await sftpWriteFile(sessionId, filePath, '');
+      await sftpCreateFile(sessionId, filePath);
       setShowNewFile(false);
       setNewFileName('');
       await loadDirectory(currentPath);
     } catch (err) {
-      setError(`创建文件失败：${getErrorMessage(err)}`);
+      setNewFileError(`创建文件失败：${getErrorMessage(err)}`);
     }
   }, [newFileName, sessionId, currentPath, loadDirectory]);
 
@@ -1593,6 +1593,7 @@ export default function MobileFilesHost({
             onClick={() => {
               setShowNewMenu(false);
               setNewFileName('');
+              setNewFileError(null);
               setShowNewFile(true);
             }}
             className="rounded-xl bg-fill px-4 py-3 text-left text-body text-fg active:bg-state-mid"
@@ -1637,7 +1638,10 @@ export default function MobileFilesHost({
           <input
             type="text"
             value={newFileName}
-            onChange={(e) => setNewFileName(e.target.value)}
+            onChange={(e) => {
+              setNewFileName(e.target.value);
+              setNewFileError(null);
+            }}
             onKeyDown={(e) => {
               if (e.key === 'Enter') void handleMkfile();
             }}
@@ -1648,6 +1652,11 @@ export default function MobileFilesHost({
             className="w-full rounded-lg field px-3 py-2.5 text-body text-fg"
             autoFocus
           />
+          {newFileError && (
+            <p role="alert" className="mt-2 break-words text-meta text-red-400">
+              {newFileError}
+            </p>
+          )}
         </div>
       </MobileSheet>
 

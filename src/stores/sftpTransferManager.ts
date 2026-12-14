@@ -27,11 +27,12 @@ interface DonePayload {
 interface DownloadProgressPayload {
   downloadId: string;
   written: number;
-  total: number;
+  total: number | null;
 }
 
 interface DownloadDonePayload {
   downloadId: string;
+  written?: number;
 }
 
 /** agent-transfer-start 事件载荷（后端 agent/transfer.rs emit_start）。 */
@@ -165,8 +166,8 @@ export function attachTransferListeners() {
         if (item.status !== "active" && item.status !== "cancelling") return;
         state.updateItem(downloadId, {
           written,
-          total,
-          statusText: progressText("下载", written, total),
+          total: total ?? 0,
+          statusText: total == null ? `已下载 ${formatSize(written)}` : progressText("下载", written, total),
         });
       },
     );
@@ -176,11 +177,14 @@ export function attachTransferListeners() {
         const { downloadId } = payload;
         const state = useTransferStore.getState();
         const item = state.items[downloadId];
-        if (!item || item.kind !== "download" || item.status !== "active")
-          return;
+        if (!item || item.kind !== "download") return;
+        if (item.status !== "active" && item.status !== "cancelling" && item.status !== "done") return;
+        // 最后一段进度可能被节流；以提交后的实际字节数收尾，兼容旧版事件。
+        const bytes = payload.written ?? item.total;
         state.updateItem(downloadId, {
           status: "done",
-          written: item.total,
+          written: bytes,
+          total: bytes,
           statusText: `${item.fileName} 下载完成`,
           finishedAt: Date.now(),
         });

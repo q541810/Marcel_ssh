@@ -1,6 +1,7 @@
 // @vitest-environment jsdom
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { act } from 'react';
+import { EditorView } from '@codemirror/view';
 import { createRoot, type Root } from 'react-dom/client';
 
 (globalThis as Record<string, unknown>).IS_REACT_ACT_ENVIRONMENT = true;
@@ -13,6 +14,9 @@ import { createRoot, type Root } from 'react-dom/client';
 const mocks = vi.hoisted(() => ({
   sftpListDir: vi.fn(),
   sftpHomeDir: vi.fn(),
+  sftpReadFile: vi.fn(),
+  sftpWriteFile: vi.fn(),
+  sftpGetMtime: vi.fn(),
 }));
 
 vi.mock('@/components/terminal/TerminalInstanceManager', () => ({
@@ -23,6 +27,7 @@ vi.mock('@/components/terminal/TerminalInstanceManager', () => ({
     dispose: vi.fn(),
   },
 }));
+vi.mock('@tauri-apps/api/event', () => ({ listen: vi.fn(async () => () => {}) }));
 vi.mock('@tauri-apps/plugin-dialog', () => ({ open: vi.fn(), save: vi.fn() }));
 vi.mock('@tauri-apps/plugin-fs', () => ({ stat: vi.fn() }));
 vi.mock('@/lib/tauri', () => ({
@@ -32,8 +37,9 @@ vi.mock('@/lib/tauri', () => ({
   sftpRemove: vi.fn(),
   sftpRemoveViaShell: vi.fn(),
   sftpRename: vi.fn(),
-  sftpReadFile: vi.fn(),
-  sftpWriteFile: vi.fn(),
+  sftpReadFile: mocks.sftpReadFile,
+  sftpWriteFile: mocks.sftpWriteFile,
+  sftpGetMtime: mocks.sftpGetMtime,
   sftpExtractArchive: vi.fn(),
 }));
 vi.mock('@/hooks/useSftpUpload', () => ({
@@ -154,5 +160,53 @@ describe('桌面文件管理器：定位文件只设焦点，不进入批量选�
     });
     expect(container.textContent).toContain('已选 1 个');
     expect(row('a.txt').className).not.toContain('bg-state-selected');
+  });
+});
+
+describe('桌面文件管理器：写入完成后只关闭没有新修改的编辑器', () => {
+  const view = () => EditorView.findFromDOM(document.querySelector<HTMLElement>('.cm-editor')!)!;
+  async function append(value: string) {
+    await act(async () => {
+      const editor = view();
+      editor.dispatch({ changes: { from: editor.state.doc.length, insert: value }, userEvent: 'input.type' });
+    });
+  }
+  async function save() {
+    await act(async () => {
+      [...document.querySelectorAll('button')].find((b) => b.textContent === '保存 (Ctrl+S)')!.click();
+    });
+  }
+
+  it.each(['保存按钮', 'Ctrl+S'])('%s：写入途中编辑，回执只刷新目录，下一次保存成功才关闭', async (entry) => {
+    Range.prototype.getClientRects = () => [] as unknown as DOMRectList;
+    Range.prototype.getBoundingClientRect = () => new DOMRect();
+    let finish!: () => void;
+    mocks.sftpReadFile.mockReset().mockResolvedValue({ content: 'hello', mtime: 1, hasBom: false });
+    mocks.sftpGetMtime.mockReset().mockResolvedValue(1);
+    mocks.sftpWriteFile.mockReset().mockReturnValueOnce(new Promise<void>((resolve) => { finish = resolve; }));
+    await mount();
+    await act(async () => {
+      row('a.txt').dispatchEvent(new MouseEvent('dblclick', { bubbles: true }));
+    });
+    await append('1');
+    if (entry === '保存按钮') await save();
+    else {
+      await act(async () => {
+        view().contentDOM.dispatchEvent(new KeyboardEvent('keydown', {
+          key: 's', code: 'KeyS', ctrlKey: true, bubbles: true, cancelable: true,
+        }));
+      });
+    }
+    expect(mocks.sftpWriteFile).toHaveBeenCalledWith('sess-1', '/a.txt', 'hello1', false);
+    await append('2');
+    const listings = mocks.sftpListDir.mock.calls.length;
+    await act(async () => { finish(); });
+    expect(mocks.sftpListDir.mock.calls.length).toBeGreaterThan(listings);
+    expect(view().state.sliceDoc()).toBe('hello12');
+    expect(mocks.sftpReadFile).toHaveBeenCalledTimes(1);
+    expect(document.body.textContent).toContain('未保存');
+    await save();
+    expect(mocks.sftpWriteFile).toHaveBeenLastCalledWith('sess-1', '/a.txt', 'hello12', false);
+    expect(document.querySelector('.cm-editor')).toBeNull();
   });
 });

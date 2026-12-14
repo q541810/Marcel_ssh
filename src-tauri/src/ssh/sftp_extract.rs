@@ -39,26 +39,43 @@ pub(crate) fn build_extract_to_dir_cmd(
 ) -> String {
     let dir = crate::util::shell_escape(target_dir);
     let arc = crate::util::shell_escape(archive_path);
-    let tmp = "$(mktemp -d /tmp/marcel-extract-XXXXXX)";
     let extract = match kind {
-        ArchiveType::Zip => format!("unzip -q {arc} -d \"$tmp\""),
-        ArchiveType::TarGz => format!("tar xzf {arc} -C \"$tmp\""),
-        ArchiveType::TarBz2 => format!("tar xjf {arc} -C \"$tmp\""),
-        ArchiveType::TarXz => format!("tar xJf {arc} -C \"$tmp\""),
-        ArchiveType::Tar => format!("tar xf {arc} -C \"$tmp\""),
+        ArchiveType::Zip => format!(r#"unzip -q {arc} -d "$stage""#),
+        ArchiveType::TarGz => format!(r#"tar xzf {arc} -C "$stage""#),
+        ArchiveType::TarBz2 => format!(r#"tar xjf {arc} -C "$stage""#),
+        ArchiveType::TarXz => format!(r#"tar xJf {arc} -C "$stage""#),
+        ArchiveType::Tar => format!(r#"tar xf {arc} -C "$stage""#),
     };
-    // 冲突检测：把解压结果留在临时目录，逐条比对目标目录里是否已有同名条目，
-    // 命中即中止（解压「绝不覆盖」的承诺靠它）。三个细节都不能省：
-    // 1. `-print0` + `read -r -d ''`：文件名可以含换行，按行读会把一个名字拆成
-    //    两个 —— 既漏判真冲突（覆盖用户已有文件），也误报假冲突；
-    // 2. `-e` 会跟随符号链接，目标侧是「悬空软链」时它为假，只判 `-e` 会放过冲突：
-    //    随后 `cp` 至少会中途报错并留下半份已拷入的文件（GNU cp 拒绝写穿悬空软链，
-    //    跟随目标软链的实现则直接写到目标目录之外），故补判 `-L`；
-    // 3. `cp -a -n` 兜底：检测与复制之间仍有竞态窗口（TOCTOU），`-n` 保证任何
-    //    情况下都不覆盖已存在的目标条目。
+    // 不合并同名目录，所以只需检查、复制第一层（含隐藏项），不能把暂存根
+    // 的权限等属性覆盖到已有目录上。find -exec ... {} + 直接按 argv 传文件名，
+    // 保留换行；检查子进程或 find 自己失败时，整次预检失败，不进入复制。
+    let entries = r#"find "$stage" ! -path "$stage" -prune"#;
+    let check = r#"dest=$1; shift
+for path do
+    name=${path##*/}
+    if [ -e "$dest/$name" ] || [ -L "$dest/$name" ]; then
+        printf "CONFLICT: %s\n" "$name"
+        exit 1
+    fi
+done"#;
+    let copy = r#"dest=$1; shift; cp -a -n "$@" "$dest/""#;
+    // 暂存根的父目录保持私有，即使 tar 自带了根目录属性也不改变清理边界。
+    // 参数 $1 是目标，$2 起是 find 分批传入的绝对路径。-n 仍是并发创建时的兜底。
     format!(
-        "tmp={tmp} && trap 'rm -rf \"$tmp\"' EXIT && {extract} && mkdir -p {dir} && cd \"$tmp\" && conflict_file=\"$tmp/.marcel-conflict\" && find . -mindepth 1 -print0 | while IFS= read -r -d '' p; do rel=${{p#./}}; if [ -e {dir}/\"$rel\" ] || [ -L {dir}/\"$rel\" ]; then echo CONFLICT: \"$rel\" > \"$conflict_file\"; break; fi; done && if [ -s \"$conflict_file\" ]; then cat \"$conflict_file\"; exit 1; fi && cp -a -n \"$tmp\"/. {dir}/ && echo OK"
+        r#"tmp=$(mktemp -d /tmp/marcel-extract-XXXXXX) &&
+trap 'rm -rf "$tmp"' 0 &&
+stage="$tmp/data" && mkdir "$stage" &&
+{extract} &&
+mkdir -p {dir} && [ -x {dir} ] &&
+{entries} -exec sh -c '{check}' sh {dir} {{}} + &&
+{entries} -exec sh -c '{copy}' sh {dir} {{}} + &&
+echo OK || {{ echo FAILED; exit 1; }}"#
     )
+}
+
+/// 失败时命令会显式追加 FAILED，不接受冲突文件名等中途输出里出现的 OK。
+pub(crate) fn extract_reported_ok(output: &str) -> bool {
+    output.trim_end().lines().next_back() == Some("OK")
 }
 
 pub(crate) fn build_unzip_check_cmd() -> &'static str {
@@ -184,7 +201,7 @@ mod tests {
         assert!(!has_unzip(""));
         assert!(!has_unzip("NOT_OK\n"));
         // 工具检查的判据是「整行恰好 OK」：其它输出里出现的 OK 子串不算命中
-        // （解压路径的调用方用的是子串 contains("OK")，见模块外的 sftp.rs）。
+        // （实际解压还要求 OK 是最后一行）。
         assert!(!has_unzip("CONFLICT: OK.txt\n"));
         assert!(!has_tool("zip warning: OK\n"));
         assert!(has_tool("  OK  \n")); // 前后空白 trim 后仍是整行 OK
@@ -242,21 +259,81 @@ mod tests {
             ArchiveType::Tar,
         ] {
             let cmd = build_extract_to_dir_cmd("/tmp/a.zip", "/home/user", kind);
-            // 文件名可含换行：NUL 分隔遍历，不能按行读
-            assert!(cmd.contains("-print0"), "{kind:?}");
-            assert!(cmd.contains("read -r -d ''"), "{kind:?}");
-            // 悬空软链：-e 跟随链接为假，必须补判 -L，否则冲突漏判（GNU cp 会中途
-            // 报错并留下部分拷贝，跟随目标软链的实现会写到目录之外）
-            assert!(
-                cmd.contains("[ -e '/home/user'/\"$rel\" ] || [ -L '/home/user'/\"$rel\" ]"),
-                "{kind:?}"
-            );
-            // 兜底：检测与复制之间存在竞态窗口，-n 保证绝不覆盖
-            assert!(
-                cmd.contains("&& cp -a -n \"$tmp\"/. '/home/user'/ && echo OK"),
-                "{kind:?}"
-            );
+            assert!(!cmd.contains("read -r -d"), "{kind:?}");
+            assert!(cmd.contains(r#"[ -e "$dest/$name" ] || [ -L "$dest/$name" ]"#));
+            assert!(cmd.contains(r#"cp -a -n "$@" "$dest/""#));
+            assert_eq!(cmd.matches("{} +").count(), 2);
         }
+        assert!(!extract_reported_ok("CONFLICT: notes\nOK\nFAILED\n"));
+        assert!(extract_reported_ok("notice\nOK\n"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn extract_keeps_destination_mode_and_checks_all_names_before_copying() {
+        use std::{fs, os::unix::fs::PermissionsExt, process::Command};
+
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("input");
+        let dst = dir.path().join("existing folder");
+        let archive = dir.path().join("sample.tar");
+        fs::create_dir_all(src.join("docs")).unwrap();
+        fs::create_dir(&dst).unwrap();
+        fs::set_permissions(&dst, fs::Permissions::from_mode(0o751)).unwrap();
+        fs::write(src.join("docs/notes.txt"), b"notes").unwrap();
+        fs::write(src.join(".hidden"), b"hidden").unwrap();
+        fs::write(src.join("daily\nreport"), b"report").unwrap();
+        assert!(Command::new("tar")
+            .arg("cf")
+            .arg(&archive)
+            .arg("-C")
+            .arg(&src)
+            .arg(".")
+            .status()
+            .unwrap()
+            .success());
+
+        let cmd = build_extract_to_dir_cmd(
+            archive.to_str().unwrap(),
+            dst.to_str().unwrap(),
+            ArchiveType::Tar,
+        );
+        let run = |script: &str| Command::new("sh").arg("-c").arg(script).output().unwrap();
+        let assert_unchanged = || {
+            assert_eq!(
+                fs::metadata(&dst).unwrap().permissions().mode() & 0o777,
+                0o751
+            );
+            assert!(!dst.join("docs").exists());
+            assert!(!dst.join(".hidden").exists());
+        };
+
+        // 模拟目录扫描本身不可用，不能在未完成预检的情况下开始复制。
+        let failed = run(&format!("find() {{ return 1; }}\n{cmd}"));
+        assert!(!failed.status.success());
+        assert!(!extract_reported_ok(&String::from_utf8_lossy(
+            &failed.stdout
+        )));
+        assert_unchanged();
+
+        fs::write(dst.join("daily\nreport"), b"existing").unwrap();
+        let conflict = run(&cmd);
+        assert!(!conflict.status.success());
+        assert!(String::from_utf8_lossy(&conflict.stdout).contains("CONFLICT: daily\nreport"));
+        assert_unchanged();
+        assert_eq!(fs::read(dst.join("daily\nreport")).unwrap(), b"existing");
+        fs::remove_file(dst.join("daily\nreport")).unwrap();
+
+        let ok = run(&cmd);
+        assert!(ok.status.success(), "{ok:?}");
+        assert!(extract_reported_ok(&String::from_utf8_lossy(&ok.stdout)));
+        assert_eq!(
+            fs::metadata(&dst).unwrap().permissions().mode() & 0o777,
+            0o751
+        );
+        assert_eq!(fs::read(dst.join("docs/notes.txt")).unwrap(), b"notes");
+        assert_eq!(fs::read(dst.join(".hidden")).unwrap(), b"hidden");
+        assert_eq!(fs::read(dst.join("daily\nreport")).unwrap(), b"report");
     }
 
     #[test]

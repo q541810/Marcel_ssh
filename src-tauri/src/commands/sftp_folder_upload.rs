@@ -18,7 +18,7 @@ use crate::error::AppError;
 use crate::ssh::sftp_transfer::{check_cancelled, ProgressThrottle};
 use crate::util::{shell_escape, validate_local_path, validate_sftp_remote_path};
 
-use super::{command_reported_ok, extract_failure_message, REMOTE_TASK_TIMEOUT};
+use super::{command_reported_ok, run_extract};
 
 fn folder_upload_percent(phase: &str, written: u64, total: u64) -> u8 {
     let ratio = if total > 0 {
@@ -421,22 +421,7 @@ pub(super) async fn upload_folder_stream(
         emit_folder_upload_status(&app, &upload_id, "extracting", 0, 1);
 
         let exec_cmd = crate::ssh::sftp_extract::build_extract_cmd(&tmp_remote, &remote_path);
-        // 解压大文件夹可能远超命令执行默认 120s，显式放宽到远端长任务超时
-        // （与压缩路径一致），避免上传完成后卡在解压阶段被误报超时。
-        let output = state
-            .command_exec
-            .exec_simple_with_timeout(
-                &app,
-                &session_id,
-                &exec_cmd,
-                CommandSource::SystemTask,
-                REMOTE_TASK_TIMEOUT,
-            )
-            .await?;
-
-        if !command_reported_ok(&output) {
-            return Err(AppError::Ssh(extract_failure_message(&output)));
-        }
+        run_extract(&app, state, &session_id, exec_cmd).await?;
 
         emit_event(&app, "sftp-upload-done", json!({ "uploadId": &upload_id }));
 

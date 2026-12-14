@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { AlertCircle, Battery, Loader2 } from 'lucide-react';
 import Toggle from '@/components/ui/Toggle';
 import { useSettingsActions } from '@/hooks/SettingsActionsContext';
@@ -31,6 +31,8 @@ export function MobileBackgroundSection() {
   const [error, setError] = useState<string | null>(null);
 
   const bridgeAvailable = isAndroidBridgeAvailable();
+  const requesting = useRef(false);
+  useEffect(() => () => { requesting.current = false; }, []);
 
   if (!bridgeAvailable) {
     return (
@@ -44,16 +46,19 @@ export function MobileBackgroundSection() {
   }
 
   const handleToggle = async (next: boolean) => {
+    if (requesting.current) return;
     setError(null);
     if (next) {
       // 开启：先确保通知权限（前台服务需要展示常驻通知）
+      requesting.current = true;
       setToggling(true);
       try {
         if (!isNotificationPermissionGranted()) {
           const granted = await requestNotificationPermission();
+          if (!requesting.current) return;
           if (!granted) {
             setError(
-              '通知权限被拒绝，无法启动前台服务。请到系统设置 → 应用 → Marcel SSH → 通知 中开启后重试。',
+              '未获得通知权限，无法启动前台服务。请到系统设置 → 应用 → Marcel SSH → 通知 中开启后重试。',
             );
             return;
           }
@@ -63,6 +68,7 @@ export function MobileBackgroundSection() {
       } catch (e) {
         setError(`启动前台服务失败：${getErrorMessage(e)}`);
       } finally {
+        requesting.current = false;
         setToggling(false);
       }
     } else {

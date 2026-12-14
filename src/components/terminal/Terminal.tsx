@@ -8,6 +8,7 @@ import { useViewStore, byMount } from '@/stores/viewStore';
 import QuickCommandPanel from './QuickCommandPanel';
 import ProcessPanel from './ProcessPanel';
 import NetworkPanel from './NetworkPanel';
+import { systemPanelKey } from './useSystemPanelSnapshot';
 import PortForwardPanel from './PortForwardPanel';
 import FileManagerPanel from '../sftp/FileManagerPanel';
 import BottomTabBar from './BottomTabBar';
@@ -355,10 +356,10 @@ export default function Terminal() {
                 <QuickCommandPanel sessionId={activeSessionId} sessionKey={activeSession.configId} />
               )}
               {displayTab === 'process' && (
-                <ProcessPanel sessionId={activeSessionId} />
+                <ProcessPanel key={systemPanelKey(activeSession)} session={activeSession} />
               )}
               {displayTab === 'network' && (
-                <NetworkPanel sessionId={activeSessionId} />
+                <NetworkPanel key={systemPanelKey(activeSession)} session={activeSession} />
               )}
               {displayTab === 'port-forward' && (
                 <PortForwardPanel sessionId={activeSessionId} />

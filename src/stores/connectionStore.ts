@@ -20,7 +20,8 @@ interface ConnectionState {
 
   /** `silent`：后台静默刷新（跨设备同步落地后用），不翻 loading、不闪动列表。 */
   fetchConnections: (opts?: { silent?: boolean }) => Promise<void>;
-  addConnection: (connection: SavedConnection) => Promise<void>;
+  /** 保存失败时抛错；仅回读失败时返回警告，并保留已保存的行。 */
+  addConnection: (connection: SavedConnection) => Promise<void | string>;
   addDebugServer: () => void;
   /** `deleteMemories` = 同时删掉这台机器的长期记忆（确认框里的复选框）。 */
   /**
@@ -66,9 +67,26 @@ export const useConnectionStore = create<ConnectionState>((set, get) => ({
     set({ loading: true, error: null });
     try {
       await tauri.saveConnection(connection);
-      await get().fetchConnections();
     } catch (err) {
       set({ error: getErrorMessage(err), loading: false });
+      throw err;
+    }
+    // 写入已提交，回读失败不能再走「保存失败」的重试路径。
+    try {
+      const connections = await tauri.getConnections();
+      set((state) => ({ connections: mergeDebugServer(connections, state.connections) }));
+    } catch (err) {
+      const warning = `连接已保存，但刷新列表失败：${getErrorMessage(err)}`;
+      set((state) => {
+        const next = [...state.connections];
+        const index = next.findIndex((item) => item.id === connection.id);
+        if (index >= 0) next[index] = connection;
+        else next.push(connection);
+        return { connections: mergeDebugServer(next, state.connections), error: warning };
+      });
+      return warning;
+    } finally {
+      set({ loading: false, loaded: true });
     }
   },
 

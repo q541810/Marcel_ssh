@@ -11,7 +11,7 @@ pub(super) fn upload_description() -> &'static str {
     "Upload one file from the bound local Debian environment to the current session or a selected host. Supply local_path (absolute Debian path) or user_pick=true to let the user choose one phone document. For transfers between servers use local_path, never a picker. Existing targets are not overwritten. Large public transfers over 1 GB require allow_large_transfer=true unless the user picked the file."
 }
 pub(super) fn download_description() -> &'static str {
-    "Download one file from the current session or a selected host to the bound local Debian environment. The default destination is /root/Downloads. Returns its actual absolute local path. To export to the phone instead use user_pick=true. Only the user can choose a phone document. Large public transfers over 1 GB require allow_large_transfer=true."
+    "Download one file from the current session or a selected host to the bound local Debian environment. The default destination is /root/Downloads. Returns its actual absolute local path. To export to the phone instead use user_pick=true. Only the user can choose a phone document. Public downloads over 1 GB or of unknown size require allow_large_transfer=true."
 }
 pub(super) fn parameters(tool: &str) -> Value {
     let upload = tool == "upload_file";
@@ -106,6 +106,7 @@ async fn run(ctx: &ToolContext, params: Value, upload: bool) -> Result<ToolOutpu
     let sftp = ctx.ssh.open_sftp(&ctx.session_id).await?;
     let confirmed = allow_large_transfer(&params);
     let mut total = 0;
+    let mut download_size = None;
     if !upload {
         let stat = sftp
             .metadata(&remote)
@@ -114,9 +115,12 @@ async fn run(ctx: &ToolContext, params: Value, upload: bool) -> Result<ToolOutpu
         if !stat.is_regular() {
             return Err(AppError::Ssh("只能下载普通文件".into()));
         }
-        total = stat.len();
-        if !current_linux && large_transfer_needs_confirmation(ctx, total, confirmed, false).await {
-            return Err(AppError::Agent(large_download_notice(total)));
+        download_size = stat.size;
+        total = download_size.unwrap_or_default();
+        if !current_linux {
+            if let Some(notice) = download_confirmation_notice(ctx, download_size, confirmed).await {
+                return Err(AppError::Agent(notice));
+            }
         }
     }
     let suggested = remote_file_name(&remote).unwrap_or_else(|| "download".into());
@@ -230,6 +234,7 @@ async fn run(ctx: &ToolContext, params: Value, upload: bool) -> Result<ToolOutpu
                     None,
                 )
                 .await
+                .map(|_| total)
             }
             None => {
                 file.download(
@@ -238,7 +243,7 @@ async fn run(ctx: &ToolContext, params: Value, upload: bool) -> Result<ToolOutpu
                     &ctx.session_id,
                     &remote,
                     &transfer_id,
-                    total,
+                    download_size,
                     params["overwrite"] == true,
                     &mut cancel,
                 )
@@ -249,7 +254,7 @@ async fn run(ctx: &ToolContext, params: Value, upload: bool) -> Result<ToolOutpu
     .await;
     transfer::cancel_transfer_record(&state, &transfer_id).await;
     let status = match &result {
-        Ok(()) => "done",
+        Ok(_) => "done",
         Err(AppError::Cancelled(_)) => "cancelled",
         _ => "error",
     };
@@ -261,7 +266,7 @@ async fn run(ctx: &ToolContext, params: Value, upload: bool) -> Result<ToolOutpu
             message: result.as_ref().err().map(ToString::to_string),
         },
     );
-    result?;
+    let total = result?;
     let local = if picked {
         format!("手机文档「{name}」")
     } else {

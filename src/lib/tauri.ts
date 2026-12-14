@@ -185,9 +185,8 @@ export async function sshExec(
 }
 
 /**
- * A session id belongs to one SSH connection for its whole lifetime, so the
- * platform probe only needs to run once. Cache the in-flight promise as well:
- * session setup and the process/network panels may all ask on the same tick.
+ * Share the in-flight probe between setup and the process/network panels.
+ * Reconnect can reuse an id; forgetRemoteOs invalidates the previous promise.
  */
 const remoteOsCache = new Map<string, Promise<RemotePlatform | null>>();
 
@@ -207,11 +206,12 @@ export function detectRemoteOs(
   const cached = remoteOsCache.get(sessionId);
   if (cached) return cached;
 
-  const pending = invoke<string>("ssh_exec", {
+  const pending: Promise<RemotePlatform | null> = invoke<string>("ssh_exec", {
     sessionId,
     command: POSIX_UNAME_COMMAND,
   })
     .then(async (uname) => {
+      if (remoteOsCache.get(sessionId) !== pending) return null;
       const posix = classifyRemotePlatform(uname);
       if (posix) return posix;
       const output = await invoke<string>("ssh_exec", {
@@ -221,11 +221,12 @@ export function detectRemoteOs(
       return output.includes(WINDOWS_PROBE_MARKER) ? ("windows" as const) : null;
     })
     .then((platform) => {
+      if (remoteOsCache.get(sessionId) !== pending) return null;
       if (platform === null) remoteOsCache.delete(sessionId);
       return platform;
     })
     .catch((error) => {
-      remoteOsCache.delete(sessionId);
+      if (remoteOsCache.get(sessionId) === pending) remoteOsCache.delete(sessionId);
       throw error;
     });
 
@@ -238,6 +239,11 @@ export function forgetRemoteOs(sessionId: string): void {
   remoteOsCache.delete(sessionId);
 }
 
+// 平台探测可能跨过切换/重连，真正提交命令前再核对一次面板快照。
+function checkPanelSnapshot(isCurrent?: () => boolean) {
+  if (isCurrent && !isCurrent()) throw new Error("会话或面板数据已更新");
+}
+
 /**
  * Read the process table for either a POSIX host or a Windows OpenSSH host.
  *
@@ -247,8 +253,10 @@ export function forgetRemoteOs(sessionId: string): void {
  */
 export async function sshListProcesses(
   sessionId: string,
+  isCurrent?: () => boolean,
 ): Promise<RemoteProcessInfo[]> {
   const os = await detectRemoteOs(sessionId);
+  checkPanelSnapshot(isCurrent);
   if (os === "windows") {
     const output = await sshExec(sessionId, WINDOWS_PROCESS_COMMAND);
     const parsed = parseWindowsProcessOutput(output);
@@ -270,8 +278,10 @@ export async function sshListProcesses(
  */
 export async function sshListNetwork(
   sessionId: string,
+  isCurrent?: () => boolean,
 ): Promise<RemoteNetworkSnapshot> {
   const os = await detectRemoteOs(sessionId);
+  checkPanelSnapshot(isCurrent);
   if (os === "windows") {
     const output = await sshExec(sessionId, WINDOWS_NETWORK_COMMAND);
     const parsed = parseWindowsNetworkOutput(output);
@@ -366,8 +376,10 @@ export async function portForwardNoteSet(
 export async function sshTerminateProcess(
   sessionId: string,
   pid: string | number,
+  isCurrent?: () => boolean,
 ): Promise<void> {
   const os = await detectRemoteOs(sessionId);
+  checkPanelSnapshot(isCurrent);
   if (os === "windows") {
     const command = windowsKillCommand(pid);
     if (!command) throw new Error("无效的进程 PID");
@@ -1631,6 +1643,11 @@ export async function sftpGetMtime(
   return invoke<number>("sftp_get_mtime", { sessionId, path });
 }
 
+/** 独占创建空文件。同名时报错，不能用写回文件代替。 */
+export async function sftpCreateFile(sessionId: string, path: string): Promise<void> {
+  return invoke("sftp_create_file", { sessionId, path });
+}
+
 /** 写回文件。`bom` 为 true 时后端会在内容前补回 UTF-8 BOM（缺省 false，向后兼容）。 */
 export async function sftpWriteFile(
   sessionId: string,
@@ -1996,9 +2013,11 @@ export async function pluginUpdate(
   repoUrl: string,
   installId: string,
   mirror?: string,
+  pluginId?: string,
 ): Promise<PluginInstallResult> {
   return invoke<PluginInstallResult>("plugin_update", {
     repoUrl,
+    pluginId: pluginId ?? null,
     installId,
     mirror: mirror ?? null,
   });

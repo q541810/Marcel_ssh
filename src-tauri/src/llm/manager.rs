@@ -23,7 +23,10 @@ use crate::llm::transport::ModelInfo;
 ///
 /// 截断（finish_reason == "length"）不在此列——它由上层按截断语义处理。
 pub fn is_effectively_empty_response(msg: &LlmMessage) -> bool {
-    if msg.finish_reason.as_deref() == Some("content_filter") {
+    if matches!(
+        msg.finish_reason.as_deref(),
+        Some("content_filter" | "length")
+    ) {
         return false;
     }
     msg.tool_calls.as_ref().map_or(true, |tcs| tcs.is_empty()) && msg.content.trim().is_empty()
@@ -357,6 +360,9 @@ mod tests {
         let mut f = LlmMessage::assistant("");
         f.finish_reason = Some("content_filter".into());
         assert!(!is_effectively_empty_response(&f));
+        // 空截断只消耗 Agent 的无进展预算，不在这里叠加网络重试。
+        m.finish_reason = Some("length".into());
+        assert!(!is_effectively_empty_response(&m));
         // 对照：普通 finish_reason（如 stop）下的空正文仍是可重试哑火
         let mut s = LlmMessage::assistant("");
         s.finish_reason = Some("stop".into());

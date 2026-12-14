@@ -1,7 +1,9 @@
-import { useEffect, useState, useRef, useCallback, useMemo } from 'react';
+import { useEffect, useState, useRef, useMemo } from 'react';
 import { createPortal } from 'react-dom';
 import { sshListProcesses, sshTerminateProcess } from '@/lib/tauri';
 import type { RemoteProcessInfo } from '@/lib/remoteSystem';
+import type { Session } from '@/lib/types';
+import { useSystemPanelSnapshot } from './useSystemPanelSnapshot';
 import { writeText } from '@tauri-apps/plugin-clipboard-manager';
 import { getErrorMessage } from '@/lib/errors';
 import { useMenuViewportFit } from '@/hooks/useMenuViewportFit';
@@ -12,13 +14,11 @@ type SortKey = 'pid' | 'user' | 'comm' | 'mem' | 'cpu' | 'etime' | 'args';
 type SortDir = 'asc' | 'desc';
 
 interface ProcessPanelProps {
-  sessionId: string;
+  session: Session;
 }
 
-export default function ProcessPanel({ sessionId }: ProcessPanelProps) {
-  const [processes, setProcesses] = useState<ProcessInfo[]>([]);
-  const [loading, setLoading] = useState(false);
-  const [error, setError] = useState<string | null>(null);
+export default function ProcessPanel({ session }: ProcessPanelProps) {
+  const { snapshot, loading, error, setError, reload } = useSystemPanelSnapshot(session, sshListProcesses);
   const [menuProcess, setMenuProcess] = useState<ProcessInfo | null>(null);
   const [menuPos, setMenuPos] = useState<{ x: number; y: number }>({ x: 0, y: 0 });
   const [killConfirm, setKillConfirm] = useState<ProcessInfo | null>(null);
@@ -28,22 +28,11 @@ export default function ProcessPanel({ sessionId }: ProcessPanelProps) {
   const menuRef = useRef<HTMLDivElement>(null);
   useMenuViewportFit(menuRef, menuPos.x, menuPos.y, { enabled: menuProcess !== null });
 
-  const loadProcesses = useCallback(async () => {
-    setLoading(true);
-    setError(null);
-    try {
-      const parsed = await sshListProcesses(sessionId);
-      setProcesses(parsed);
-    } catch (err) {
-      setError(`加载失败：${getErrorMessage(err)}`);
-    } finally {
-      setLoading(false);
-    }
-  }, [sessionId]);
-
-  useEffect(() => {
-    loadProcesses();
-  }, [loadProcesses]);
+  const loadProcesses = () => {
+    setMenuProcess(null);
+    setKillConfirm(null);
+    void reload();
+  };
 
   useEffect(() => {
     const handleClickOutside = (e: MouseEvent) => {
@@ -56,7 +45,7 @@ export default function ProcessPanel({ sessionId }: ProcessPanelProps) {
   }, []);
 
   const filteredAndSorted = useMemo(() => {
-    let list = processes;
+    let list = snapshot?.data ?? [];
     if (search.trim()) {
       const q = search.toLowerCase();
       list = list.filter((p) =>
@@ -75,26 +64,29 @@ export default function ProcessPanel({ sessionId }: ProcessPanelProps) {
       }
       return String(aVal).localeCompare(String(bVal)) * dir;
     });
-  }, [processes, search, sortKey, sortDir]);
+  }, [snapshot, search, sortKey, sortDir]);
 
   const handleCopyInfo = async (proc: ProcessInfo) => {
+    setMenuProcess(null);
+    if (!snapshot?.isCurrent() || !snapshot.data.includes(proc)) return;
     const text = `PID: ${proc.pid}\n用户: ${proc.user}\nCPU: ${proc.cpu}%\n内存: ${proc.mem}%\n运行时间: ${proc.etime}\n命令: ${proc.comm}\n参数: ${proc.args}`;
     try {
       await writeText(text);
     } catch {
       // ignore
     }
-    setMenuProcess(null);
   };
 
   const handleKill = async (proc: ProcessInfo) => {
     setKillConfirm(null);
     setMenuProcess(null);
+    // 同一 PID 在刷新后也可能属于另一条记录，只接受当前快照中的原行。
+    if (!snapshot?.isCurrent() || !snapshot.data.includes(proc)) return;
     try {
-      await sshTerminateProcess(sessionId, proc.pid);
-      await loadProcesses();
+      await sshTerminateProcess(session.id, proc.pid, snapshot.isCurrent);
+      if (snapshot.isCurrent()) loadProcesses();
     } catch (err) {
-      setError(`终止失败：${getErrorMessage(err)}`);
+      if (snapshot.isCurrent()) setError(`终止失败：${getErrorMessage(err)}`);
     }
   };
 

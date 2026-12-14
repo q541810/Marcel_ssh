@@ -125,6 +125,22 @@ async fn large_transfer_needs_confirmation(
     }
 }
 
+/// 远端省略长度时无法排除大文件，公网下载与超过阈值的文件使用同一确认闸门。
+/// 仅在判定闸门时用保守上界；传输和结果仍保留未知长度，不能伪造文件大小。
+async fn download_confirmation_notice(
+    ctx: &ToolContext,
+    size: Option<u64>,
+    confirmed: bool,
+) -> Option<String> {
+    if !large_transfer_needs_confirmation(ctx, size.unwrap_or(u64::MAX), confirmed, false).await {
+        return None;
+    }
+    Some(match size {
+        Some(n) => large_download_notice(n),
+        None => "远端未报告文件大小，无法排除超过 1GB。确认需要下载后请加上 allow_large_transfer=true。".into(),
+    })
+}
+
 /// 体积的人类可读写法（提示文案用，只会出现在 >1GB 的场景）。
 fn human_size(bytes: u64) -> String {
     const GB: f64 = 1024.0 * 1024.0 * 1024.0;
@@ -1314,7 +1330,7 @@ impl AgentTool for DownloadFileTool {
          scp/rsync via bash instead. System/secret local paths (/, ~/.ssh, System32) \
          are blocked. Existing files are not overwritten unless overwrite=true (when \
          user_pick is on, replacing an existing file confirmed by the user in the \
-         save dialog counts as overwrite). Files larger than 1 GB are refused unless \
+         save dialog counts as overwrite). Files over 1 GB or of unknown size are refused unless \
          you pass allow_large_transfer=true: on a cloud server such a transfer can take \
          a disastrously long time, so decide first whether it is really necessary (pass \
          it directly when the user asked for this download; user_pick does NOT waive \
@@ -1339,7 +1355,7 @@ impl AgentTool for DownloadFileTool {
                 "local_path":  { "type": "string", "description": "Optional. Absolute save path ON THIS COMPUTER (not the server), on a local drive (UNC/network shares are not supported). Omit to save to the system Downloads folder with the remote file name. Mutually exclusive with user_pick. System/secret paths are rejected." },
                 "user_pick": { "type": "boolean", "description": "Optional. Open a native save dialog and let the user choose where to save (prefilled with the remote file name) instead of passing local_path. Mutually exclusive with local_path; the call fails if the user cancels. Single user-in-the-loop downloads only — never for server-to-server transfers (relaying files between servers through this computer): stage with an explicit local_path or use bash scp/rsync there.", "default": false },
                 "overwrite": { "type": "boolean", "description": "If true, overwrite an existing regular file. Symlinks and directories are never overwritten. Default: false.", "default": false },
-                "allow_large_transfer": { "type": "boolean", "description": "Optional. Files larger than 1 GB are refused unless you pass true here: on a cloud server such a transfer can take a disastrously long time, so decide first whether it is really necessary. Pass true to proceed — do it directly when the user asked for this download. user_pick does NOT waive this (the save dialog only chooses where to put it).", "default": false },
+                "allow_large_transfer": { "type": "boolean", "description": "Optional. Public downloads over 1 GB or of unknown size are refused unless you pass true here: on a cloud server such a transfer can take a disastrously long time, so decide first whether it is really necessary. Pass true to proceed — do it directly when the user asked for this download. user_pick does NOT waive this (the save dialog only chooses where to put it).", "default": false },
                 "host": { "type": "string", "description": format!("Optional. Target machine's readable name: the current machine or one from the multi-host selected set. When omitted, downloads from the current session's machine. Desktop only. {}", super::HOST_MATCH_RULE) }
             },
             "required": ["remote_path"]
@@ -1429,14 +1445,11 @@ async fn download_execute(
             "只能下载普通文件".to_string(),
         ));
     }
-    let total = meta.len();
-    // 下载不做 user_pick 豁免：保存对话框选的是落点，不等于「这么大也值得下载」。
-    // 内网/本机目标不打扰（闸门只在公网目标上生效）。
-    if large_transfer_needs_confirmation(ctx, total, allow_large_transfer(&params), false).await {
-        return Ok(ToolOutput::fail(
-            format!("download {}", remote_path),
-            large_download_notice(total),
-        ));
+    let total = meta.size;
+    // 下载不做 user_pick 豁免：保存对话框选择的是落点，并不确认传输大小。
+    if let Some(notice) = download_confirmation_notice(ctx, total, allow_large_transfer(&params)).await
+    {
+        return Ok(ToolOutput::fail(format!("download {}", remote_path), notice));
     }
 
     // 落点三选一：显式 local_path / user_pick 弹窗 / 省略落系统 Downloads。
@@ -1554,7 +1567,7 @@ async fn download_execute(
             file_name: file_name.clone(),
             local_path: resolved.display().to_string(),
             remote_path: remote_path.to_string(),
-            total,
+            total: total.unwrap_or_default(),
             task_id: task_id.clone(),
             target_host_label: ctx.target_host_label.clone(),
         },
@@ -1584,7 +1597,7 @@ async fn download_execute(
     let finished_status;
     let finished_message;
     let outcome = match result {
-        Ok(()) => {
+        Ok(total) => {
             finished_status = "done";
             finished_message = None;
             let mut meta_out = json!({

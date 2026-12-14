@@ -174,9 +174,7 @@ export default function MobileConnectionList({
     setFormOpen(true);
   };
 
-  const handleSaveConnection = async (saved: SavedConnection) => {
-    setLocalError(null);
-    await addConnection(saved);
+  const closeForm = () => {
     setFormOpen(false);
     setEditingConnection(undefined);
   };
@@ -490,11 +488,12 @@ export default function MobileConnectionList({
       <MobileConnectionForm
         open={formOpen}
         connection={editingConnection}
-        onSave={handleSaveConnection}
-        onCancel={() => {
-          setFormOpen(false);
-          setEditingConnection(undefined);
+        onSave={addConnection}
+        onSaved={() => {
+          setLocalError(null);
+          closeForm();
         }}
+        onCancel={closeForm}
         // 浮层保存后即关闭，它自己那条提示活不到用户看见；交给本页这条既有红条说。
         onSecretSaveError={setLocalError}
       />

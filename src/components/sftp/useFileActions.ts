@@ -5,7 +5,7 @@ import {
   sftpRemove,
   sftpRemoveViaShell,
   sftpRename,
-  sftpWriteFile,
+  sftpCreateFile,
   sftpExtractArchive,
 } from '@/lib/tauri';
 import { getErrorMessage } from '@/lib/sftp-helpers';
@@ -216,7 +216,7 @@ export function useFileActions(deps: FileActionsDeps) {
     const showLoading = touchesCurrent([parent]);
     try {
       if (showLoading) d.setLoading(true);
-      await sftpWriteFile(d.sessionId, joinRemotePath(parent, name), '');
+      await sftpCreateFile(d.sessionId, joinRemotePath(parent, name));
       await d.refreshDir(parent);
     } catch (err) {
       d.setError(`创建文件失败：${getErrorMessage(err)}`);
