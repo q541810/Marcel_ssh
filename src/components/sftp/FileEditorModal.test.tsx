@@ -217,7 +217,7 @@ describe('FileEditorModal 保存与编辑历史', () => {
     expect(document.body.textContent).toContain('未保存');
     expect(view().state.sliceDoc()).toBe('hello12');
     await clickSave();
-    expect(onClose).toHaveBeenCalledTimes(1);
+    expect(onClose).not.toHaveBeenCalled();
   });
 
   it.each(['切换路径', '切换会话', '重开同一路径'])('%s：不接受前一编辑器的回执', async (change) => {
@@ -245,7 +245,7 @@ describe('FileEditorModal 保存与编辑历史', () => {
     expect(view().state.sliceDoc()).toBe('new!');
     await clickSave();
     expect(mocks.sftpWriteFile).toHaveBeenLastCalledWith(sessionId, filePath, 'new!', true);
-    expect(onClose).toHaveBeenCalledTimes(1);
+    expect(onClose).not.toHaveBeenCalled();
   });
 
   it('Ctrl+Z 撤销、Ctrl+Y / Ctrl+Shift+Z 重做', async () => {

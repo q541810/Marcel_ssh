@@ -47,7 +47,7 @@ export function useSftpFileEditor(
   const [savedIndicator, setSavedIndicator] = useState(false);
   const [closeConfirmOpen, setCloseConfirmOpen] = useState(false);
   const [overwriteIntent, setOverwriteIntent] = useState<SaveIntent | null>(null);
-  const defaultIntent = variant === 'desktop' ? 'close' : 'stay';
+  const defaultIntent: SaveIntent = 'stay';
 
   const { containerRef, viewRef, create, destroy } = useCodeEditorView({
     fileName,
@@ -161,8 +161,7 @@ export function useSftpFileEditor(
       // 不能用点击时闭包里的 dirty，也不能用写入刚成功时的判断。
       if (!current() || isDirty()) return;
       if (intent === 'close') {
-        if (variant === 'desktop') onClose();
-        else requestClose();
+        requestClose();
       } else {
         setSavedIndicator(true);
         if (savedTimer.current !== null) clearTimeout(savedTimer.current);
