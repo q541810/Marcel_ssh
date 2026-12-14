@@ -8,13 +8,15 @@ import org.json.JSONObject
 import java.io.File
 import java.util.UUID
 
-// Private to the companion UID. Only explicit document exports leave it.
+// Local to the companion. The provider consults the registry for every grant.
 internal enum class DataSourceId(val key: String) {
-    REGISTRY("linux-environments"), GUESTS("guests"), TEMP("proot");
+    REGISTRY("linux-environments"), GUESTS("guests"), TEMP("proot"), EXCHANGE("Marcel");
+
+    fun directory(base: File) = File(base, key)
 
     fun path(base: File, id: String): File {
         require(UUID.fromString(id).toString() == id)
-        return File(File(base, key), id)
+        return File(directory(base), id)
     }
 }
 
@@ -58,8 +60,9 @@ internal class LinuxEnvironments(private val context: Context) {
 
     fun snapshot() = JSONObject()
         .put("minProtocol", LinuxProtocol.MIN).put("maxProtocol", LinuxProtocol.MAX)
-        .put("capabilities", JSONArray(LinuxProtocol.REQUIRED + listOf("backup", "multiEnvironment", LinuxProtocol.DOCUMENT_ACK)))
-        .put("environments", JSONArray(entries.values)).put("defaultId", selected)
+        .put("capabilities", JSONArray(LinuxProtocol.REQUIRED + listOf("backup", "multiEnvironment",
+            LinuxProtocol.DOCUMENT_ACK, LinuxProtocol.DOCUMENTS, LinuxProtocol.PHONE_MOUNT)))
+        .put("environments", JSONArray(entries.values.map(DocumentSharing::describe))).put("defaultId", selected)
         .put("busy", busy())
 
     fun new(request: JSONObject): String {
@@ -75,10 +78,34 @@ internal class LinuxEnvironments(private val context: Context) {
     }
 
     fun select(id: String) { check(ready(id)); selected = id; persist() }
-    fun remove(id: String) { entries.remove(id); persist() }
+    fun remove(id: String) { entries.remove(id); persist(); DocumentSharing.notifyRoots(context) }
+
+    fun setPhoneMount(id: String, enabled: Boolean) = synchronized(DocumentSharing) {
+        check(item(id).getString("phase") in listOf("stopped", "interrupted")) {
+            "请先停止环境，再更改手机目录挂载"
+        }
+        if (enabled) PhoneMount.prepare(context, root(id))
+        item(id).put("phoneMounted", enabled)
+        persist()
+        DocumentSharing.notifyRoots(context)
+        DocumentSharing.notifyChildren(context, id)
+    }
+
     fun phase(id: String, state: String, message: String = "") {
         item(id).put("phase", state).put("message", message)
         persist()
+        DocumentSharing.notifyRoots(context)
+    }
+
+    fun changeSharing(id: String, request: JSONObject) = synchronized(DocumentSharing) {
+        check(ready(id)) { "请等待环境准备完成" }
+        DocumentSharing.checkIdle(id)
+        val env = item(id)
+        val updated = DocumentSharing.change(env, root(id), request)
+        env.put("sharing", updated)
+        persist()
+        DocumentSharing.notifyRoots(context)
+        DocumentSharing.notifyChildren(context, id)
     }
 
     fun rename(id: String, requested: String) {
@@ -89,6 +116,7 @@ internal class LinuxEnvironments(private val context: Context) {
         }
         item(id).put("name", name)
         persist()
+        DocumentSharing.notifyRoots(context)
     }
 
     // File and marker survive a backup. Any manual edit opts out of future changes.

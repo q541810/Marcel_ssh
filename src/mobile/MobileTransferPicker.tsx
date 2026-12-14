@@ -1,216 +1,236 @@
-import { useEffect, useState } from 'react';
+import { useState } from 'react';
 import {
-  ArrowUp,
-  Check,
   ChevronRight,
-  Eye,
-  EyeOff,
   Folder,
-  Loader2,
+  FolderCog,
+  FolderOpen,
+  Server,
   Smartphone,
   Terminal,
 } from 'lucide-react';
 import type { SftpFileEntry } from '@/lib/types';
-import type { LinuxEndpoint } from '@/lib/transferStatus';
-import { sftpListDir, type LinuxEnvironment } from '@/lib/tauri';
-import { getErrorMessage } from '@/lib/errors';
-import { formatSize } from '@/lib/sftp-helpers';
-import { joinRemotePath, parentPath } from './filesUi';
+import { isFilePeer, linuxShortcuts } from './filesUi';
+import type { LinuxEnvironment } from '@/lib/tauri';
+import { useConnectionStore } from '@/stores/connectionStore';
+import { useSessionStore } from '@/stores/sessionStore';
+import { useLinuxStore } from '@/stores/linuxStore';
+import { useMobileSessions } from './mobileSessions';
+import { sessionTitle } from './sessionUi';
 import MobileSheet from './ui/MobileSheet';
-import MobilePathBar from './MobilePathBar';
-import FileEntryIcon from './FileEntryIcon';
+import MobileFileBrowser, { type FileLocation, type TransferSelection } from './MobileFileBrowser';
+import MobileLinuxSharing from './MobileLinuxSharing';
+import MobilePhoneFolders from './MobilePhoneFolders';
+import { usePhoneFolders } from './usePhoneFolders';
 
-export interface LinuxSelection extends LinuxEndpoint {
-  path: string;
-  name: string;
-}
+export type { TransferSelection };
 export interface PendingTransfer {
+  sessionId: string;
   dir: string;
   download?: SftpFileEntry;
+  browse?: boolean;
 }
+
+const row =
+  'pressable flex min-h-12 w-full items-center gap-3 px-4 py-3 text-left text-body text-fg active:bg-state-soft disabled:opacity-45';
+const subtitle = 'px-4 pb-1 pt-3 text-caption font-medium text-fg-tertiary';
 
 export default function MobileTransferPicker({
   request,
-  sessionId,
   environments,
   onClose,
   onPick,
+  onSession,
+  onNavigate,
 }: {
   request: PendingTransfer;
-  sessionId: string;
   environments: LinuxEnvironment[];
   onClose: () => void;
-  onPick: (selection?: LinuxSelection) => void;
+  onPick: (selection?: TransferSelection) => void;
+  onSession?: (id: string) => void;
+  onNavigate: (path: string) => void;
 }) {
-  const [env, setEnv] = useState<LinuxEnvironment>();
-  const [directory, setDirectory] = useState('/root');
-  const [entries, setEntries] = useState<SftpFileEntry[]>();
-  const [error, setError] = useState('');
-  const [showHidden, setShowHidden] = useState(false);
-  const [name, setName] = useState(request.download?.name ?? '');
-  const [reload, setReload] = useState(0);
-  const saving = !!request.download;
-  const choose = (host: LinuxEnvironment) => {
-    setDirectory('/root');
-    setEnv(host);
-    setEntries(undefined);
+  const { sessionId, browse, download, dir } = request;
+  const [location, setLocation] = useState<FileLocation>();
+  const [manage, setManage] = useState<'phone' | 'linux'>();
+  const runtime = useLinuxStore((s) => s.runtime);
+  const sessions = useSessionStore((s) => s.sessions);
+  const connections = useConnectionStore((s) => s.connections);
+  const tabs = useMobileSessions((s) => s.deck.tabs);
+  const allowed = runtime?.state === 'ready';
+  const { folders, error, refresh } = usePhoneFolders(allowed);
+  const current = sessions[sessionId];
+  const here = runtime?.environments?.find((env) => env.id === current?.linuxId);
+  const peers = Object.values(sessions).filter((s) => isFilePeer(s, sessionId));
+  const title = current && sessionTitle(current, connections, tabs[sessionId]);
+  const at = (name: string) => <span className="min-w-0 flex-1 truncate">{name}</span>;
+  const chevron = <ChevronRight size={16} className="shrink-0 text-fg-tertiary" />;
+  const selectSession = (id: string) => {
+    onClose();
+    onSession?.(id);
   };
-  useEffect(() => {
-    if (!env) return;
-    let stale = false;
-    setError('');
-    setEntries(undefined);
-    void sftpListDir(sessionId, directory, env.id)
-      .then((items) => {
-        if (stale) return;
-        const sorted = items
-          .filter((e) => e.name !== '.' && e.name !== '..' && (e.is_dir || e.is_file))
-          .sort(
-            (a, b) =>
-              Number(b.is_dir) - Number(a.is_dir) ||
-              a.name.localeCompare(b.name, 'zh', { numeric: true }),
-          );
-        setEntries(sorted);
-      })
-      .catch((e) => {
-        if (!stale) setError(getErrorMessage(e));
-      });
-    return () => {
-      stale = true;
-    };
-  }, [env, directory, sessionId, reload]);
-  const select = (fileName: string) => {
-    if (!env) return;
-    onPick({
-      linuxId: env.id,
-      linuxName: env.name,
-      path: joinRemotePath(directory, fileName),
-      name: fileName,
-    });
-  };
-  const conflict = entries?.some((item) => item.name === name);
-  const invalid =
-    !name.trim() || name.includes('/') || name.includes('\\') || name === '.' || name === '..';
-  const itemClass =
-    'pressable flex w-full items-center gap-3 px-4 py-3 text-left text-body text-fg active:bg-state-soft';
+  const phoneAvailable = folders.filter((f) => f.available);
+  const selectedPeerGone =
+    location?.kind === 'peer' && !peers.some((s) => s.id === location.peer.peerId);
+  const selectedEnvGone =
+    location?.kind === 'linux' && !environments.some((env) => env.id === location.env.id);
   return (
     <>
-      <MobileSheet open={!env} onClose={onClose} title={saving ? '下载到哪里' : '从哪里上传'}>
-        <div className="pb-3">
-          <p className="truncate px-4 pb-2 text-meta text-fg-tertiary">
-            {saving ? request.download?.name : `上传到 ${request.dir}`}
-          </p>
-          <button type="button" className={itemClass} onClick={() => onPick()}>
-            <Smartphone size={19} className="text-sky-400" />
-            <span className="flex-1">手机文件</span>
-            <ChevronRight size={16} className="text-fg-tertiary" />
-          </button>
-          {environments.map((e) => (
-            <button key={e.id} type="button" className={itemClass} onClick={() => choose(e)}>
-              <Terminal size={19} className="text-indigo-400" />
-              <span className="min-w-0 flex-1 truncate">{e.name}</span>
-              <span className="text-caption text-fg-tertiary">本机 Linux</span>
-              <ChevronRight size={16} className="text-fg-tertiary" />
-            </button>
-          ))}
-        </div>
-      </MobileSheet>
       <MobileSheet
-        open={!!env}
-        onClose={() => setEnv(undefined)}
-        title={env?.name}
-        footer={
-          saving && (
-            <div className="space-y-2">
-              <input
-                className="w-full rounded-xl border border-edge bg-surface-sunken px-3 py-2.5 text-body text-fg"
-                value={name}
-                aria-label="保存为"
-                onChange={(e) => setName(e.target.value)}
-                spellCheck={false}
-              />
-              {conflict && <p className="text-caption text-amber-400">已有同名文件，请改个名字</p>}
-              <button
-                type="button"
-                disabled={!entries || invalid || conflict}
-                onClick={() => select(name)}
-                className="pressable flex w-full items-center justify-center gap-1 rounded-xl bg-indigo-600 py-3 text-body font-medium text-white disabled:opacity-40"
-              >
-                <Check size={17} />
-                保存到这里
-              </button>
-            </div>
-          )
-        }
+        open={!location && !manage}
+        onClose={onClose}
+        title={browse ? '文件位置' : download ? '复制到哪里' : '从哪里上传'}
       >
-        <div className="min-h-52 pb-3">
-          <div className="flex items-center gap-2 px-3 pb-2">
-            <button
-              type="button"
-              className="hit-area p-2 disabled:opacity-35"
-              aria-label="上级目录"
-              disabled={directory === '/'}
-              onClick={() => setDirectory(parentPath(directory))}
-            >
-              <ArrowUp size={17} />
-            </button>
-            <MobilePathBar currentPath={directory} onNavigate={setDirectory} />
-            <button
-              type="button"
-              className="hit-area p-2 text-fg-secondary"
-              aria-label={showHidden ? '隐藏点文件' : '显示点文件'}
-              onClick={() => setShowHidden(!showHidden)}
-            >
-              {showHidden ? <EyeOff size={17} /> : <Eye size={17} />}
-            </button>
-          </div>
-          {error ? (
-            <div role="alert" className="p-4 text-meta text-red-400">
-              {error}
-              <button
-                type="button"
-                className="ml-2 text-indigo-400"
-                onClick={() => setReload((n) => n + 1)}
-              >
-                重试
-              </button>
-            </div>
-          ) : !entries ? (
-            <Loader2 className="mx-auto my-8 animate-spin text-indigo-400" aria-label="读取中" />
-          ) : (
+        <div className="pb-3">
+          <p className="break-all px-4 pb-2 text-meta text-fg-secondary">
+            {download
+              ? `${title} · ${download.name}`
+              : `${browse ? '当前' : '上传到'} ${title} · ${dir}`}
+          </p>
+          {browse && here && (
             <>
-              {entries.every((e) => !showHidden && e.name.startsWith('.')) && (
-                <div className="p-4 text-center text-meta text-fg-tertiary">空目录</div>
+              {linuxShortcuts(here).map((item) => (
+                <button
+                  key={item.path}
+                  type="button"
+                  className={row}
+                  onClick={() => {
+                    onClose();
+                    onNavigate(item.path);
+                  }}
+                >
+                  <Folder size={18} className="text-indigo-400" />
+                  {at(item.name)}
+                  <span className="max-w-[50%] truncate text-caption text-fg-tertiary">
+                    {item.path}
+                  </span>
+                </button>
+              ))}
+              {runtime?.capabilities?.some(
+                (cap) => cap === 'sharedDocuments' || cap === 'phoneMount',
+              ) && (
+                <button type="button" className={row} onClick={() => setManage('linux')}>
+                  <FolderCog size={18} className="text-indigo-400" />
+                  {at('文件共享与挂载')}
+                  {chevron}
+                </button>
               )}
-              {entries
-                .filter((e) => showHidden || !e.name.startsWith('.'))
-                .map((e) => (
-                  <button
-                    type="button"
-                    className={`${itemClass} disabled:opacity-45`}
-                    key={e.name}
-                    disabled={saving && !e.is_dir}
-                    onClick={() =>
-                      e.is_dir ? setDirectory(joinRemotePath(directory, e.name)) : select(e.name)
-                    }
-                  >
-                    {e.is_dir ? (
-                      <Folder size={18} className="shrink-0 text-indigo-400" />
-                    ) : (
-                      <FileEntryIcon entry={e} />
-                    )}
-                    <span className="min-w-0 flex-1 break-all">{e.name}</span>
-                    {e.is_dir ? (
-                      <ChevronRight size={15} className="shrink-0 text-fg-tertiary" />
-                    ) : (
-                      <span className="text-caption text-fg-tertiary">{formatSize(e.size)}</span>
-                    )}
-                  </button>
-                ))}
             </>
           )}
+          {!browse && (
+            <button type="button" className={row} onClick={() => onPick()}>
+              <Smartphone size={19} className="text-sky-400" />
+              {at('手机文件')}
+              {chevron}
+            </button>
+          )}
+          {allowed && (browse || phoneAvailable.length > 0) && (
+            <p className={subtitle}>常用手机文件夹</p>
+          )}
+          {allowed &&
+            phoneAvailable.map((folder) => (
+              <button
+                key={folder.id}
+                type="button"
+                className={row}
+                disabled={!!download && !folder.writable}
+                onClick={() => setLocation({ kind: 'phone', folder })}
+              >
+                <FolderOpen size={18} className="text-sky-400" />
+                {at(folder.name)}
+                {!folder.writable && <span className="text-caption text-fg-tertiary">只读</span>}
+                {chevron}
+              </button>
+            ))}
+          {allowed && error && (
+            <p role="alert" className="px-4 text-meta text-red-400">
+              {error}
+            </p>
+          )}
+          {allowed && (browse || error || folders.some((f) => !f.available)) && (
+            <button type="button" className={row} onClick={() => setManage('phone')}>
+              <FolderCog size={18} className="text-sky-400" />
+              {at(folders.length ? '管理手机文件夹' : '添加手机文件夹')}
+              {chevron}
+            </button>
+          )}
+          {environments.length > 0 && <p className={subtitle}>本机 Linux</p>}
+          {environments.map((env) => {
+            const connected =
+              browse &&
+              onSession &&
+              Object.values(sessions).find((s) => s.status === 'connected' && s.linuxId === env.id);
+            return (
+              <button
+                key={env.id}
+                type="button"
+                className={row}
+                onClick={() =>
+                  connected ? selectSession(connected.id) : setLocation({ kind: 'linux', env })
+                }
+              >
+                <Terminal size={19} className="text-indigo-400" />
+                {at(env.name)}
+                {env.phase !== 'running' && (
+                  <span className="text-caption text-fg-tertiary">会启动环境</span>
+                )}
+                {chevron}
+              </button>
+            );
+          })}
+          {peers.length > 0 && <p className={subtitle}>已连接的服务器</p>}
+          {peers.map((s) => {
+            const name = sessionTitle(s, connections, tabs[s.id]);
+            return (
+              <button
+                key={s.id}
+                className={row}
+                type="button"
+                onClick={() =>
+                  browse && onSession
+                    ? selectSession(s.id)
+                    : setLocation({
+                        kind: 'peer',
+                        peer: { peerId: s.id, peerName: name },
+                      })
+                }
+              >
+                <Server size={18} className="text-emerald-400" />
+                {at(name)}
+                {chevron}
+              </button>
+            );
+          })}
         </div>
       </MobileSheet>
+      {manage === 'phone' && (
+        <MobilePhoneFolders
+          onClose={() => {
+            setManage(undefined);
+            void refresh();
+          }}
+        />
+      )}
+      {manage === 'linux' && current?.linuxId && (
+        <MobileLinuxSharing id={current.linuxId} onClose={() => setManage(undefined)} />
+      )}
+      {location &&
+        (selectedPeerGone || selectedEnvGone ? (
+          <MobileSheet open title="位置不可用" onClose={() => setLocation(undefined)}>
+            <p className="px-4 pb-4 text-body text-fg-secondary">
+              原来的会话已断开或环境不可用，请返回重新选择。
+            </p>
+          </MobileSheet>
+        ) : (
+          <MobileFileBrowser
+            location={location}
+            sessionId={sessionId}
+            onClose={() => setLocation(undefined)}
+            onPick={onPick}
+            {...(download
+              ? { mode: 'save' as const, defaultName: download.name }
+              : { mode: 'open' as const, copyTo: `${title} · ${dir}` })}
+          />
+        ))}
     </>
   );
 }

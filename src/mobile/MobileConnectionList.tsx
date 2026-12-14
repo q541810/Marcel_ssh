@@ -1,7 +1,6 @@
 import { useEffect, useState } from 'react';
 import {
   ArrowLeft,
-  ChevronDown,
   Bookmark,
   Loader2,
   Pencil,
@@ -249,14 +248,15 @@ export default function MobileConnectionList({
               {linux?.environments?.length ? '打开本机环境或连接服务器' : '选择已保存的 SSH 连接'}
             </p>
           </div>
-          <div className="flex shrink-0 items-stretch overflow-hidden rounded-lg bg-indigo-600 text-white">
-            <button type="button" onClick={openNewForm}
-              className="pressable flex min-h-9 items-center gap-1 px-3 text-body font-medium active:bg-indigo-500">
-              <Plus size={16} />新建
-            </button>
-            <button type="button" onClick={() => setNewMenu(true)} aria-label="选择连接类型"
-              className="pressable border-l border-white/20 px-2.5 active:bg-indigo-500"><ChevronDown size={16} /></button>
-          </div>
+          <button
+            type="button"
+            onClick={() => setNewMenu(true)}
+            aria-haspopup="dialog"
+            className="flex flex-shrink-0 items-center gap-1 rounded-lg bg-indigo-600 px-3 py-1.5 text-caption font-medium text-white active:bg-indigo-500 hit-area"
+          >
+            <Plus className="h-3.5 w-3.5" />
+            新建
+          </button>
         </div>
       </header>
 

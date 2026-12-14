@@ -7,6 +7,7 @@ import android.os.*
 import com.marcel.ssh.protocol.LinuxProtocol as Wire
 import org.json.JSONObject
 import java.io.File
+import java.util.UUID
 import java.util.concurrent.Executors
 
 class LinuxService : Service() {
@@ -16,6 +17,9 @@ class LinuxService : Service() {
     private var foreground = Foreground.OFF
     private val manualLinks = mutableSetOf<IBinder>()
     private val measuring = mutableSetOf<String>()
+    // Returned only with the signed socket. Stale SFTP channels must not
+    // rename files after a guest was stopped and mounted again.
+    private val phoneSessions = mutableMapOf<String, String>()
 
     override fun onCreate() {
         super.onCreate()
@@ -90,24 +94,36 @@ class LinuxService : Service() {
             "open" -> {
                 check(guests.ready(id) && root.isDirectory) { "环境还未就绪" }
                 checkNotNull(file)
+                val phone = if (guest.optBoolean("phoneMounted")) PhoneMount.prepare(this, root) else ""
                 check(temp.isDirectory || temp.mkdirs()) { "无法创建临时目录" }
                 if (phase != "running") guests.configureDns(root)
                 guests.phase(id, "running")
                 try {
                     updateForeground()
                     val timezone = java.util.TimeZone.getDefault().id
-                    checkNative(nativeOpen(root.path, temp.path, applicationInfo.nativeLibraryDir, timezone, file.detachFd()))
+                    checkNative(nativeOpen(root.path, temp.path, applicationInfo.nativeLibraryDir, timezone, phone, file.detachFd()))
+                    if (phone.isNotEmpty()) {
+                        val key = phoneSessions.getOrPut(id) { UUID.randomUUID().toString() }
+                        return JSONObject().put("phoneSession", key).toString()
+                    }
                 } catch (e: Exception) {
                     guests.phase(id, phase)
                     updateForeground()
                     throw e
                 }
             }
+            "renamePhone" -> {
+                check(phase == "running" && guest.optBoolean("phoneMounted") &&
+                    phoneSessions[id] == request.getString("phoneSession")) { "原手机互传目录已断开" }
+                PhoneMount.rename(this, request.getString("from"), request.getString("to"))
+                return JSONObject().toString()
+            }
             "stop" -> {
                 check(phase == "running") { "环境尚未运行" }
                 guests.phase(id, "stopping")
                 try {
                     checkNative(nativeStop(root.path))
+                    phoneSessions.remove(id)
                     guests.phase(id, "stopped")
                     // The last byte count may predate a transfer or package install.
                     runCatching { measure(id, guest, root) }
@@ -117,6 +133,8 @@ class LinuxService : Service() {
                 } finally { updateForeground() }
             }
             "rename" -> guests.rename(id, request.getString("name"))
+            "showDocuments", "shareFolder" -> guests.changeSharing(id, request)
+            "phoneMount" -> guests.setPhoneMount(id, request.getBoolean("enabled"))
             "default" -> guests.select(id)
             "measure" -> measure(id, guest, root)
             "create", "restore", "backup", "delete" -> {
@@ -125,15 +143,19 @@ class LinuxService : Service() {
                         "请先停止环境，等待正在进行的操作完成"
                     }
                 }
-                val descriptor = file?.dup()
                 val pending = when (action) {
                     "restore" -> "restoring"
                     "backup" -> "backingUp"
                     "delete" -> "deleting"
                     else -> "creating"
                 }
-                guests.phase(id, pending)
+                synchronized(DocumentSharing) {
+                    if (action == "backup" || action == "delete") DocumentSharing.checkIdle(id)
+                    guests.phase(id, pending)
+                }
+                var descriptor: ParcelFileDescriptor? = null
                 try {
+                    descriptor = file?.dup()
                     updateForeground()
                     disk.execute {
                         try {
@@ -211,6 +233,7 @@ class LinuxService : Service() {
                             checkNative(nativeImage(action, staging.path, fd, it.startOffset, it.length))
                         }
                         guests.configureDns(staging, initial = true)
+                        SharedFiles.at(staging, "/root").use { it.ensureDirectory("Shared") }
                     } else {
                         checkNative(nativeImage(action, staging.path, checkNotNull(descriptor).detachFd(), 0L, 0L))
                     }
@@ -221,6 +244,7 @@ class LinuxService : Service() {
             synchronized(this) {
                 if (action == "delete") guests.remove(id)
                 else {
+                    if (action == "create") guests.item(id).put("sharing", DocumentSharing.initial())
                     guests.item(id).put("bytes", size)
                     guests.phase(id, "stopped", if (ready) "备份已导出" else "")
                 }
@@ -282,7 +306,7 @@ class LinuxService : Service() {
         foreground = mode
     }
 
-    private external fun nativeOpen(root: String, tmp: String, lib: String, timezone: String, fd: Int): String
+    private external fun nativeOpen(root: String, tmp: String, lib: String, timezone: String, phone: String, fd: Int): String
     private external fun nativeStop(root: String): String
     private external fun nativeImage(action: String, root: String, fd: Int, offset: Long, length: Long): String
     private external fun nativeSize(root: String): Long

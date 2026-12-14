@@ -1,5 +1,51 @@
 use crate::error::AppError;
 
+#[cfg(not(target_os = "android"))]
+pub use russh_sftp::client::SftpSession;
+
+// The phone volume rejects the hard link used by OpenSSH's v3 RENAME.
+// Only the signed socket handshake can attach a mount. Keep the adaptation
+// here for all SFTP users (editor, upload, Agent, paste).
+#[cfg(target_os = "android")]
+pub struct SftpSession {
+    pub(super) inner: russh_sftp::client::SftpSession,
+    pub(super) mount: Option<crate::linux_runtime::PhoneMount>,
+}
+
+#[cfg(target_os = "android")]
+impl std::ops::Deref for SftpSession {
+    type Target = russh_sftp::client::SftpSession;
+    fn deref(&self) -> &Self::Target {
+        &self.inner
+    }
+}
+
+#[cfg(any(target_os = "android", test))]
+fn mounted_rename(from: &str, to: &str) -> bool {
+    [from, to]
+        .iter()
+        .any(|path| *path == "/mnt/phone" || path.starts_with("/mnt/phone/"))
+}
+
+#[cfg(target_os = "android")]
+impl SftpSession {
+    pub async fn rename(
+        &self,
+        from: impl Into<String>,
+        to: impl Into<String>,
+    ) -> Result<(), russh_sftp::client::error::Error> {
+        let (from, to) = (from.into(), to.into());
+        if let Some(mount) = &self.mount {
+            if mounted_rename(&from, &to) {
+                return mount.rename(&from, &to).await.map_err(|e| {
+                    russh_sftp::client::error::Error::UnexpectedBehavior(e.to_string())
+                });
+            }
+        }
+        self.inner.rename(from, to).await
+    }
+}
+
 /// 「新建文件」只允许独占创建。让服务端在一次 OPEN 中判断同名冲突；
 /// 不走编辑器的替换流程，也不解析或跟随末端链接。
 pub(crate) async fn create_new_remote_file(
@@ -120,7 +166,7 @@ async fn restore_remote_permissions(
 /// 把临时远端文件原子提交到目标路径（可覆盖或拒绝覆盖已有）。
 /// `pub(crate)`：Agent 传输工具复用（上传走临时文件 + 原子提交）。
 pub(crate) async fn commit_remote_temp_file(
-    sftp: &russh_sftp::client::SftpSession,
+    sftp: &SftpSession,
     temp_path: &str,
     target_path: &str,
     allow_replace: bool,
@@ -131,7 +177,7 @@ pub(crate) async fn commit_remote_temp_file(
 
 /// 不跟随末端链接。调用者已审查目标，用于禁止符号链接的下载。
 pub(crate) async fn commit_resolved_temp_file(
-    sftp: &russh_sftp::client::SftpSession,
+    sftp: &SftpSession,
     temp_path: &str,
     target: &str,
     allow_replace: bool,
@@ -250,6 +296,17 @@ mod tests {
             .await
             .unwrap_err();
         assert!(conflict.to_string().contains("已存在同名"));
+    }
+
+    #[test]
+    fn phone_mount_match_respects_component_boundaries() {
+        assert!(super::mounted_rename("/mnt/phone/.tmp", "/mnt/phone/文档"));
+        assert!(super::mounted_rename("/root/dir", "/mnt/phone"));
+        assert!(super::mounted_rename("/mnt/phone", "/root/dir"));
+        assert!(!super::mounted_rename(
+            "/mnt/phone-2/file",
+            "/root/mnt/phone"
+        ));
     }
 
     #[test]

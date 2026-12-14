@@ -111,7 +111,7 @@ export default function MobileMultiHostPicker({
           }`}
         />
         <span className="min-w-0 flex-1 truncate">
-          跨机<span className="sr-only">{currentLabel ? `，当前 ${currentLabel}` : '，未连接'}</span>
+          {currentLabel || '未连接'}
         </span>
         {selected.length > 0 && (
           <span className="flex h-4 min-w-4 flex-shrink-0 items-center justify-center rounded-full bg-indigo-500 px-1 text-caption font-semibold leading-none text-white">

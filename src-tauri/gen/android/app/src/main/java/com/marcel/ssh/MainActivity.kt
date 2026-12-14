@@ -49,7 +49,8 @@ class MainActivity : TauriActivity() {
   /** 注入 WebView 的原生桥接对象（window.AndroidBridge）。 */
   private val mobileBridge by lazy { MobileBridge(this) }
   private val foregroundLink = LinuxForegroundLink(this)
-  private val linux by lazy { LinuxRuntimeClient(applicationContext, foregroundLink) }
+  private val phoneFolders = PhoneFolders(this)
+  private val linux by lazy { LinuxRuntimeClient(applicationContext, foregroundLink, phoneFolders) }
   private var stopWatchingLinux: (() -> Unit)? = null
 
   fun linuxRuntime(payload: String): String = try {
@@ -425,6 +426,7 @@ class MainActivity : TauriActivity() {
   }
 
   override fun onDestroy() {
+    phoneFolders.close()
     foregroundLink.close()
     stopWatchingLinux?.invoke()
     stopWatchingLinux = null

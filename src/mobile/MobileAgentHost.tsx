@@ -65,7 +65,7 @@ import {
   resolveAgentIds,
   type AgentEmptyStateReason,
 } from "./agentUi";
-import MobileSessionSwitcher, { SessionCountButton } from "./MobileSessionSwitcher";
+import MobileSessionSwitcher from "./MobileSessionSwitcher";
 import { useLinuxReconnectIssue, useLinuxStore } from "@/stores/linuxStore";
 import { requestMobileReconnect, useMobileSessions } from "./mobileSessions";
 import { canReconnectSession, sessionTitle, sessionStatusLabel } from "./sessionUi";
@@ -516,13 +516,9 @@ export default function MobileAgentHost({
         className="flex flex-shrink-0 items-center gap-2 border-b border-edge-subtle bg-surface-sunken px-3 py-2"
         style={{ paddingTop: "max(0.5rem, env(safe-area-inset-top, 0px))" }}
       >
-        <SessionCountButton />
-        <MobileSessionSwitcher>
-          <div className="truncate whitespace-nowrap text-body font-semibold text-fg">
-            {hostLabel}
-          </div>
-          <div
-            className={`truncate whitespace-nowrap text-caption ${
+        <MobileSessionSwitcher title={hostLabel}>
+          <span
+            className={`block truncate text-caption ${
               activeSession?.status === "connected"
                 ? "text-emerald-400"
                 : activeSession?.status === "connecting"
@@ -534,7 +530,7 @@ export default function MobileAgentHost({
           >
             {statusText}
             {isRunning ? (isStopping ? " · 正在停止" : " · 运行中") : ""}
-          </div>
+          </span>
         </MobileSessionSwitcher>
         <MobileMultiHostPicker disabled={!canInteract || !ids} />
         {taskCenter.visible && (

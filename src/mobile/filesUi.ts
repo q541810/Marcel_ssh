@@ -1,5 +1,7 @@
 import { formatSize } from '@/lib/sftp-helpers';
 import type { Session, SftpFileEntry } from '@/lib/types';
+import type { LinuxEnvironment } from '@/lib/tauri';
+import { isDebugSession } from '@/lib/debugServer';
 import type { StoredTransferItem, TransferKind } from '@/stores/transferStore';
 
 // 列表排序 / 路径拼接 / 打开方式判定 / 压缩目标路径与桌面共用同一份实现，
@@ -13,6 +15,35 @@ export {
   defaultArchiveTargetPath,
 } from '@/lib/sftpFileOpen';
 export type { OpenFileKind, ArchiveFormat } from '@/lib/sftpFileOpen';
+
+export function isFilePeer(s: Session, sessionId: string) {
+  return s.id !== sessionId && s.status === 'connected' && !s.linuxId && !isDebugSession(s.id);
+}
+
+const home = { path: '/root', name: '主目录' };
+const downloads = { path: '/root/Downloads', name: '下载' };
+export const linuxSharePresets = [
+  { path: '/root/Shared', name: '共享文件夹' },
+  downloads,
+  home,
+  { path: '/', name: '完整文件系统' },
+];
+
+/** 组件返回实际挂载点。系统选择器只能访问环境自己存放的文件。 */
+export function isLinuxMount(env: LinuxEnvironment, path: string) {
+  return env.mountPaths?.some((mount) => mount === path || path.startsWith(mount + '/')) ?? false;
+}
+
+export function linuxShortcuts(env: LinuxEnvironment) {
+  const result = [home, downloads];
+  if (env.phoneMounted) result.push({ path: '/mnt/phone', name: '手机互传目录' });
+  for (const folder of env.sharing?.folders ?? []) {
+    if (!isLinuxMount(env, folder.path) && !result.some((item) => item.path === folder.path)) {
+      result.push(folder);
+    }
+  }
+  return result;
+}
 
 export type FilesEmptyStateReason =
   | 'no-session'
@@ -220,6 +251,8 @@ export const TRANSFER_COMPLETION_FRESH_MS = 120_000;
 
 export interface TransferCompletionInfo {
   linuxName?: string;
+  peerName?: string;
+  phoneFolder?: string;
   id: string;
   kind: TransferKind;
   fileName: string;
@@ -253,7 +286,9 @@ export function latestTransferCompletion(
     kind: item.kind,
     fileName: item.fileName,
     localPath: item.localPath,
-    ...(item.linux && {linuxName:item.linux.linuxName}),
+    ...(item.linux && { linuxName: item.linux.linuxName }),
+    ...(item.peer && { peerName: item.peer.peerName }),
+    ...(item.phoneFolder && { phoneFolder: item.phoneFolder }),
     remotePath: item.remotePath,
     finishedAt: item.finishedAt ?? 0,
   };
@@ -282,9 +317,12 @@ export function transferCompletionNotice(
 ): TransferCompletionNotice {
   if (info.kind === 'download') {
     const path = info.localPath || info.fileName;
-    if (path.startsWith('content://'))
-      return { text: `已保存到手机 · ${info.fileName}`, path: info.fileName };
-    if (info.linuxName) return { text: `已保存到 ${info.linuxName} · ${path}`, path };
+    if (path.startsWith('content://')) {
+      const folder = info.phoneFolder ? `${info.phoneFolder} · ` : '';
+      return { text: `已保存到手机 · ${folder}${info.fileName}`, path: info.fileName };
+    }
+    const target = info.linuxName || info.peerName;
+    if (target) return { text: `已保存到 ${target} · ${path}`, path };
     return { text: `已保存到 ${path}`, path };
   }
   const path = info.remotePath || info.fileName;

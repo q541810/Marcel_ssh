@@ -495,8 +495,13 @@ impl AgentTool for LocalSubagentTool {
                 ApprovalManager::new(ctx.app_handle.clone(), state.agent_interaction.clone());
             #[cfg(target_os = "android")]
             let explanation = format!(
-                "批准后，子 Agent 将在这台手机的 Linux 环境「{}」中工作。",
-                guest.name
+                "批准后，子 Agent 将在这台手机的 Linux 环境「{}」中工作。{}",
+                guest.name,
+                if guest.phone_mounted {
+                    "这个环境还可以读写手机互传目录 /mnt/phone。"
+                } else {
+                    ""
+                }
             );
             #[cfg(not(target_os = "android"))]
             let explanation = "本机子agent 会在**你正在使用的这台电脑**上工作（运行 Marcel SSH 的机器，不是服务器）：批准之后它才会启动，未获批准不会读取或改动任何本地内容。".to_owned();

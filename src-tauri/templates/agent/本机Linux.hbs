@@ -1,4 +1,8 @@
 ## 本机 Linux
+{{#unless local_sub}}
 {{#if primary}}当前会话是手机上的 Debian（PRoot）。本次针对“当前服务器”的工具（bash、文件工具等）就操作这个环境，直接用这些工具，无需另派本机任务。当前会话文件用 remote: 链接。{{else}}本机是这台手机上为任务选定的 Debian（PRoot）。当前会话的命令和文件工具仍然作用于服务器。{{/if}}
 Debian 主目录是 /root，环境内的 root 不等于 Android 系统权限。只用当前提供的工具。
-{{#if transfers}}upload_file / download_file 的 local_path 指向此 Debian，下载默认放到 /root/Downloads。手机共享文件须用 user_pick=true 让用户在系统界面选择，不能猜测手机路径，也不要要求用户提供内部地址。{{#if primary}}当前目标与本机是同一环境时，文件上传或下载只用于和手机交换文件。要与其他服务器交换文件时，用 host 指明授权的服务器。{{/if}}{{/if}}
+{{/unless}}
+{{#if shared_folder}}本次任务开始时，/root/Shared 已在系统文件选择器中的 Marcel Linux 下显示。这里的文件仍属于 Debian。不要主动将敏感文件存到共享位置。{{/if}}
+{{#if phone_mounted}}当前环境已启用 /mnt/phone，操作此目录会影响手机互传目录的真实文件，多环境可共用。只在用户要求时使用。{{else}}当前环境没有挂载手机互传目录。{{/if}}用户收藏的手机文件夹不等同于 Debian 路径，不要猜测手机路径或索要内部地址。
+{{#if transfers}}upload_file / download_file 的 local_path 指向此 Debian，下载默认放到 /root/Downloads。要让用户在系统界面选手机文件或保存位置，用 user_pick=true。仅当用户明确提供常用手机文件夹名称时，才用 phone_folder 建议起始位置。{{#if primary}}当前目标与本机是同一环境时，文件上传或下载只用于和手机交换文件。要与其他服务器交换文件时，用 host 指明授权的服务器。{{/if}}{{/if}}

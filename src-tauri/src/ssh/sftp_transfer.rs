@@ -531,7 +531,7 @@ async fn upload_open_error(
 /// `app` 为 `None` 时跳过进度/完成事件——无头调用方（MCP server）没有前端可通知。
 pub(crate) async fn stream_upload_single_file(
     app: Option<&AppHandle>,
-    sftp: &russh_sftp::client::SftpSession,
+    sftp: &super::sftp_atomic::SftpSession,
     local_file: &mut (impl tokio::io::AsyncRead + Unpin + ?Sized),
     total: u64,
     size_known: bool,
@@ -723,6 +723,11 @@ mod tests {
         let (client_io, server_io) = tokio::io::duplex(64 * 1024);
         server::run(server_io, ExclusiveWriter::default()).await;
         let sftp = SftpSession::new(client_io).await.unwrap();
+        #[cfg(target_os = "android")]
+        let sftp = super::super::sftp_atomic::SftpSession {
+            inner: sftp,
+            mount: None,
+        };
         let (_cancel, mut rx) = tokio::sync::watch::channel(false);
         let mut input = &b"abc"[..];
         super::stream_upload_single_file(

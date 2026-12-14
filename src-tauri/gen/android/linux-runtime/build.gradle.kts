@@ -27,12 +27,13 @@ android {
     defaultConfig {
         applicationId = "com.marcel.ssh.linux"
         minSdk = 24
+        testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         // Only this separate UID runs ELF binaries from the mutable guest.
         // Android 10 removed that ability for applications targeting API 29+.
         // This standalone APK is distributed outside Google Play.
         //noinspection ExpiredTargetSdkVersion
         targetSdk = 28
-        versionCode = 2
+        versionCode = 3
         versionName = componentVersion
         manifestPlaceholders["minProtocol"] = protocol("MIN")
         manifestPlaceholders["maxProtocol"] = protocol("MAX")
@@ -67,6 +68,11 @@ android {
     androidResources { noCompress += "img" }
     buildFeatures { buildConfig = true }
     kotlinOptions { jvmTarget = "1.8" }
+}
+
+dependencies {
+    androidTestImplementation("androidx.test.ext:junit:1.3.0")
+    androidTestImplementation("androidx.test:runner:1.7.0")
 }
 
 val linuxPayload by tasks.registering(Exec::class) {

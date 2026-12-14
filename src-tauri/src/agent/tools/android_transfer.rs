@@ -17,7 +17,8 @@ pub(super) fn parameters(tool: &str) -> Value {
     let upload = tool == "upload_file";
     let mut properties = json!({
         "remote_path":{"type":"string","description":if upload {"Absolute destination in the target session. A directory gets the original file name appended."}else{"Absolute source file in the target session."}},
-        "local_path":{"type":"string","description":if upload {"Absolute file path in local Debian. Required unless user_pick=true."}else{"Absolute Debian save path. Omit for /root/Downloads/<filename>."}},
+        "local_path":{"type":"string","description":if upload {"Absolute file path in local Debian. Required unless user_pick=true. The Linux shared folder is /root/Shared."}else{"Absolute Debian save path. Omit for /root/Downloads/<filename>. Use /root/Shared/<filename> for the Linux shared folder."}},
+        "phone_folder":{"type":"string","description":"Optional exact name of a saved phone folder supplied by the user. Only with user_pick=true. This suggests where Android's picker starts. Never specify a URI, use as a path, or assume permission to choose a file."},
         "user_pick":{"type":"boolean","description":"Ask the user to choose a phone document in Android. Omit local_path. Do not use for unattended transfers.","default":false},
         "host":{"type":"string","description":format!("Optional name of the current machine or another authorized target. {}",super::super::HOST_MATCH_RULE)},
         "allow_large_transfer":{"type":"boolean","description":"Set when a transfer over 1 GB on a public network is intended.","default":false}
@@ -30,11 +31,28 @@ pub(super) fn parameters(tool: &str) -> Value {
     json!({"type":"object","properties":properties,"required":["remote_path"]})
 }
 
-async fn pick(app: &tauri::AppHandle, save: Option<String>) -> Result<String, AppError> {
+async fn pick(
+    app: &tauri::AppHandle,
+    save: Option<String>,
+    folder: Option<&str>,
+) -> Result<String, AppError> {
     // Android 系统选择器一次只显示一个。任务结束后的选择还需通过 register_transfer。
     static PICKER: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
     let app = app.clone();
     let permit = PICKER.lock().await;
+    if let Some(folder) = folder {
+        let result = crate::linux_runtime::request(json!({
+            "action":"phoneFolders", "op":"pick", "folder":folder, "save":save.unwrap_or_default()
+        }))
+        .await?;
+        let uri = result["uri"]
+            .as_str()
+            .filter(|s| is_content_uri(s))
+            .ok_or_else(|| {
+                AppError::Cancelled("用户取消了文件选择，未执行传输。请尊重这个选择。".into())
+            })?;
+        return Ok(uri.to_owned());
+    }
     tokio::task::spawn_blocking(move || {
         let _permit = permit;
         let dialog = app.dialog().file();
@@ -92,6 +110,8 @@ async fn run(ctx: &ToolContext, params: Value, upload: bool) -> Result<ToolOutpu
         return Err(AppError::Agent(LOCAL_SIDE_CONFLICT.into()));
     }
     let picked = side == LocalSide::UserPick;
+    let folder = crate::linux_runtime::picker_folder(&params)
+        .map_err(|message| AppError::Agent(message.into()))?;
     let target_connection_id = ctx.ssh.get_connection_id(&ctx.session_id).await;
     let current_linux = target_connection_id.as_deref() == Some(guest.connection_id().as_str());
     if current_linux && !picked {
@@ -129,7 +149,7 @@ async fn run(ctx: &ToolContext, params: Value, upload: bool) -> Result<ToolOutpu
     }
     let file = match side {
         LocalSide::UserPick => {
-            DeviceFile::Document(pick(app, (!upload).then_some(suggested.clone())).await?)
+            DeviceFile::Document(pick(app, (!upload).then_some(suggested.clone()), folder).await?)
         }
         LocalSide::Given(path) => DeviceFile::linux(guest.clone(), &path.to_string_lossy(), true)?,
         LocalSide::Missing if !upload => {
@@ -149,7 +169,7 @@ async fn run(ctx: &ToolContext, params: Value, upload: bool) -> Result<ToolOutpu
             validate_upload_remote_file_name(&name)?;
             (name.clone(), name)
         }
-        DeviceFile::Linux { path, .. } => {
+        DeviceFile::Sftp { path, .. } => {
             let name = path.rsplit('/').next().unwrap_or_default().to_owned();
             validate_upload_remote_file_name(&name)?;
             (name, path.clone())

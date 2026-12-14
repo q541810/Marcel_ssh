@@ -1211,6 +1211,7 @@ pub fn run() {
             commands::mobile_set_app_foreground,
             commands::linux::linux_package,
             commands::linux::linux_control,
+            commands::linux::linux_phone_folders,
             commands::linux::linux_connect,
             commands::ssh::ssh_connect,
             commands::port_forward::port_forward_start,

@@ -1,4 +1,4 @@
-//! 手机端文件端点。系统文档只能来自选择器，Linux 路径仅交给组件的 SFTP。
+//! 手机端文件端点。系统文档由选择器授权，Linux 和已连接的其他会话复用 SFTP 流。
 use crate::{error::AppError, util::validate_sftp_remote_path};
 use std::path::Path;
 
@@ -48,13 +48,15 @@ mod mobile {
         linux_runtime::Environment,
         ssh::{
             connection::SshManager,
-            sftp_atomic::{commit_resolved_temp_file, remote_parent_path, remote_sidecar_path},
+            sftp_atomic::{
+                commit_resolved_temp_file, remote_parent_path, remote_sidecar_path, SftpSession,
+            },
             sftp_transfer::{check_cancelled, stream_remote_to_writer, stream_to_document},
         },
         util::{is_content_uri, open_content_uri_file, ContentOpenMode},
     };
     use russh_sftp::{
-        client::{error::Error, SftpSession},
+        client::error::Error,
         protocol::{OpenFlags, StatusCode},
     };
     use tauri::AppHandle;
@@ -63,9 +65,30 @@ mod mobile {
         sync::watch::Receiver,
     };
 
+    pub(crate) enum FileHost {
+        Linux(Environment),
+        Connected(String),
+    }
+
+    impl FileHost {
+        async fn session(&self, ssh: &SshManager) -> Result<(String, String), AppError> {
+            match self {
+                Self::Linux(guest) => {
+                    Ok((ssh.open_linux(guest, None, None).await?, guest.name.clone()))
+                }
+                Self::Connected(id) => {
+                    if !ssh.list_sessions().await.contains(id) {
+                        return Err(AppError::Ssh("另一端的会话已断开，请重新选择".into()));
+                    }
+                    Ok((id.clone(), "所选会话".to_owned()))
+                }
+            }
+        }
+    }
+
     pub(crate) enum DeviceFile {
-        Linux {
-            guest: Environment,
+        Sftp {
+            host: FileHost,
             path: String,
             agent: bool,
         },
@@ -78,10 +101,23 @@ mod mobile {
     }
     impl DeviceFile {
         pub(crate) fn linux(guest: Environment, path: &str, agent: bool) -> Result<Self, AppError> {
-            Ok(Self::Linux {
-                guest,
+            Ok(Self::Sftp {
+                host: FileHost::Linux(guest),
                 path: linux_path(path, agent)?,
                 agent,
+            })
+        }
+
+        /// Manual transfers only. The Agent's bound environment cannot be
+        /// changed by a tool argument or by switching tabs.
+        pub(crate) fn peer(current: &str, id: String, path: &str) -> Result<Self, AppError> {
+            if current == id || id.is_empty() {
+                return Err(AppError::Ssh("请另选一个已连接的会话".into()));
+            }
+            Ok(Self::Sftp {
+                host: FileHost::Connected(id),
+                path: linux_path(path, false)?,
+                agent: false,
             })
         }
 
@@ -105,24 +141,24 @@ mod mobile {
                     })
                 }
                 Self::Document(_) => Err(AppError::Ssh("请选择手机文档".into())),
-                Self::Linux { guest, path, agent } => {
-                    let id = ssh.open_linux(guest, None, None).await?;
+                Self::Sftp { host, path, agent } => {
+                    let (id, label) = host.session(ssh).await?;
                     let sftp = ssh.open_sftp(&id).await?;
-                    let real = sftp.canonicalize(path).await.map_err(|_| {
-                        AppError::Ssh(format!("在「{}」里找不到 {path}", guest.name))
-                    })?;
-                    let real = linux_path(&real, *agent)?;
-                    let meta = sftp
-                        .symlink_metadata(&real)
+                    let real = sftp
+                        .canonicalize(path)
                         .await
-                        .map_err(|e| AppError::Ssh(format!("无法读取本机文件信息，{e}")))?;
+                        .map_err(|_| AppError::Ssh(format!("在「{label}」里找不到 {path}")))?;
+                    let real = linux_path(&real, *agent)?;
+                    let meta = sftp.symlink_metadata(&real).await.map_err(|e| {
+                        AppError::Ssh(format!("无法读取「{label}」的文件信息，{e}"))
+                    })?;
                     if !meta.is_regular() {
                         return Err(AppError::Ssh("只能上传普通文件".into()));
                     }
                     let file = sftp
                         .open(&real)
                         .await
-                        .map_err(|e| AppError::Ssh(format!("无法打开本机文件，{e}")))?;
+                        .map_err(|e| AppError::Ssh(format!("无法打开「{label}」的文件，{e}")))?;
                     Ok(Source {
                         reader: Box::new(file),
                         size: meta.len(),
@@ -162,8 +198,8 @@ mod mobile {
                         })
                 }
                 Self::Document(_) => Err(AppError::Ssh("请选择手机保存位置".into())),
-                Self::Linux { guest, path, agent } => {
-                    let local_id = ssh.open_linux(guest, None, None).await?;
+                Self::Sftp { host, path, agent } => {
+                    let (local_id, label) = host.session(ssh).await?;
                     let sftp = ssh.open_sftp(&local_id).await?;
                     let target = prepare_target(&sftp, path, *agent, overwrite).await?;
                     let temp = remote_sidecar_path(&target, "download")?;
@@ -174,9 +210,7 @@ mod mobile {
                             OpenFlags::WRITE | OpenFlags::CREATE | OpenFlags::EXCLUDE,
                         )
                         .await
-                        .map_err(|e| {
-                            AppError::Ssh(format!("在「{}」中创建文件失败，{e}", guest.name))
-                        })?;
+                        .map_err(|e| AppError::Ssh(format!("在「{label}」中创建文件失败，{e}")))?;
                     let result = async {
                         let written = stream_remote_to_writer(
                             Some(app),
@@ -238,28 +272,28 @@ mod mobile {
                     let real = sftp
                         .canonicalize(&current)
                         .await
-                        .map_err(|_| AppError::Ssh("无法解析 Linux 目录链接".into()))?;
+                        .map_err(|_| AppError::Ssh("无法解析目标目录链接".into()))?;
                     current = linux_path(&real, agent)?;
                 }
-                Ok(_) => return Err(AppError::Ssh("本机目标的上级路径不是文件夹".into())),
+                Ok(_) => return Err(AppError::Ssh("目标的上级路径不是文件夹".into())),
                 Err(e) if agent && absent(&e) => {
                     sftp.create_dir(&current)
                         .await
-                        .map_err(|e| AppError::Ssh(format!("无法创建本机目录 {current}，{e}")))?;
+                        .map_err(|e| AppError::Ssh(format!("无法创建目标目录 {current}，{e}")))?;
                 }
-                Err(e) => return Err(AppError::Ssh(format!("无法进入本机目录 {current}，{e}"))),
+                Err(e) => return Err(AppError::Ssh(format!("无法进入目标目录 {current}，{e}"))),
             }
         }
         let leaf = path.rsplit('/').next().unwrap_or_default();
         let target = linux_path(&format!("{current}/{leaf}"), agent)?;
         match sftp.symlink_metadata(&target).await {
             Ok(m) if !m.is_regular() => Err(AppError::Ssh(
-                "本机已有同名目录、链接或特殊文件，无法覆盖".into(),
+                "目标位置已有同名目录、链接或特殊文件，无法覆盖".into(),
             )),
             Ok(_) if !overwrite => Err(AppError::Ssh(
-                "本机已有同名文件，请换一个文件名或确认覆盖".into(),
+                "目标位置已有同名文件，请换一个文件名或确认覆盖".into(),
             )),
-            Err(e) if !absent(&e) => Err(AppError::Ssh(format!("无法检查本机目标，{e}"))),
+            Err(e) if !absent(&e) => Err(AppError::Ssh(format!("无法检查目标文件，{e}"))),
             _ => Ok(target),
         }
     }

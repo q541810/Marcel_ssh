@@ -13,7 +13,7 @@ import {
   sessionStatusLabel,
 } from './sessionUi';
 
-import MobileSessionSwitcher, { SessionCountButton } from './MobileSessionSwitcher';
+import MobileSessionSwitcher from './MobileSessionSwitcher';
 import { useLinuxReconnectIssue, useLinuxStore } from '@/stores/linuxStore';
 import { useMobileSessions } from './mobileSessions';
 
@@ -55,12 +55,9 @@ export default function MobileSessionHeader({
       className="relative flex flex-shrink-0 items-center gap-2 border-b border-edge-subtle bg-surface-sunken px-3 py-2"
       style={{ paddingTop: 'max(0.5rem, env(safe-area-inset-top, 0px))' }}
     >
-      <SessionCountButton />
-      <MobileSessionSwitcher>
-        <div className="flex items-center gap-1.5 min-w-0">
-          <span className="truncate text-body font-medium text-fg">
-            {displayName}
-          </span>
+      <MobileSessionSwitcher
+        title={displayName}
+        statusIndicator={
           <AgentStatusIndicator
             status={getSessionAgentStatus(
               session.id,
@@ -69,14 +66,15 @@ export default function MobileSessionHeader({
             )}
             size="xs"
           />
-        </div>
-        <div className={`truncate text-meta ${statusColor}`}>
+        }
+      >
+        <span className={`block truncate text-meta ${statusColor}`}>
           {sessionStatusLabel(session.status)}
           <span className="text-fg-disabled">
             {' '}
             · {session.linuxId ? '本机 Linux' : session.connectionId}
           </span>
-        </div>
+        </span>
       </MobileSessionSwitcher>
 
       {session.linuxId && (

@@ -82,11 +82,14 @@ export default function MobileApprovalSheet({
       ? toolCall.arguments.host.trim()
       : '';
   // 执行目标只来自工具声明和后端记录的本机环境。
-  const endpoint = toolCall.metadata?.linuxEnvironment as { name?: unknown } | undefined;
+  const endpoint = toolCall.metadata?.linuxEnvironment as { name?: unknown; phoneMounted?: unknown } | undefined;
   const linuxLabel = typeof endpoint?.name === 'string' ? `本机 · ${endpoint.name}` : '本机 Linux';
   const transfer = spec?.transfer;
   const isLocalTool = isLocalExecutionTool(toolCall.name);
   const isLocalSubagent = isLocalTool && isSubagentTool(toolCall.name);
+  const phonePath = asArgString(toolCall.arguments?.local_path)?.trim();
+  const usesPhoneMount = endpoint?.phoneMounted === true && toolCall.arguments?.user_pick !== true &&
+    (isLocalSubagent || (transfer && phonePath?.startsWith('/mnt/phone/')));
   // 派发出去的指令正文（`local_subagent` 的 prompt）。取不到就**退回原始 JSON**
   // 分支，绝不渲染空块把内容藏起来 —— 审批面板的正文块是用户唯一的检查点。
   const promptText = isPromptApproval ? asArgString(toolCall.arguments?.prompt) : undefined;
@@ -200,6 +203,13 @@ export default function MobileApprovalSheet({
           isLocalSubagent={isLocalSubagent}
           localLabel={linuxLabel}
         />
+        {usesPhoneMount && (
+          <p className="text-meta text-amber-400">
+            {isLocalSubagent
+              ? '此环境可以读写手机互传目录 /mnt/phone。'
+              : '此路径位于手机互传目录，文件由开启挂载的环境共用。'}
+          </p>
+        )}
         {transfer ? (
           <TransferApproval
             download={transfer === 'download'}
@@ -305,6 +315,7 @@ function TransferApproval({
   const remotePath = asArgString(args.remote_path) ?? '';
   const rename = asArgString(args.file_name);
   const picked = args.user_pick === true;
+  const phoneFolder = picked && asArgString(args.phone_folder)?.trim();
   const localPath = asArgString(args.local_path)?.trim();
   const local = {
     name: picked ? '手机文件' : localName,
@@ -331,6 +342,9 @@ function TransferApproval({
           </div>
         ))}
       </div>
+      {phoneFolder && (
+        <p className="break-all text-fg-secondary">从「<bdi>{phoneFolder}</bdi>」开始选择，你仍可以换一个位置。</p>
+      )}
       {!download && rename && (
         <p className="break-all">
           上传后命名为 <bdi>{rename}</bdi>

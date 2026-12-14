@@ -1,4 +1,5 @@
 import { useRef, type ReactNode } from 'react';
+import { ChevronDown } from 'lucide-react';
 import { useConnectionStore } from '@/stores/connectionStore';
 import { useSessionStore } from '@/stores/sessionStore';
 import { sessionTitle } from './sessionUi';
@@ -22,11 +23,22 @@ export function SessionCountButton() {
   );
 }
 
+interface MobileSessionSwitcherProps {
+  title: string;
+  statusIndicator?: ReactNode;
+  children: ReactNode;
+}
+
 /** 手势限定在标题区。上下滑、系统侧滑、终端选字和滚动均保留原行为。 */
-export default function MobileSessionSwitcher({ children }: { children: ReactNode }) {
+export default function MobileSessionSwitcher({
+  title,
+  statusIndicator,
+  children,
+}: MobileSessionSwitcherProps) {
   const drag = useRef<{ start: number; width: number; target?: string; moved: boolean }>();
-  const mask = useRef<HTMLDivElement>(null);
+  const mask = useRef<HTMLSpanElement>(null);
   const neighbor = useRef<HTMLSpanElement>(null);
+  const count = useMobileSessions((s) => s.deck.order.length);
   const show = useMobileSessions((s) => s.show);
   const suppress = useRef(false);
 
@@ -53,20 +65,14 @@ export default function MobileSessionSwitcher({ children }: { children: ReactNod
   }
 
   return (
-    <div
-      role="button"
-      tabIndex={0}
-      aria-label="切换会话"
+    <button
+      type="button"
+      aria-label={`${title}，切换会话，已打开 ${count} 个`}
+      aria-haspopup="dialog"
       className="min-w-0 flex-1 overflow-hidden rounded-md text-left focus-ring"
       style={{ touchAction: 'pan-y' }}
-      onKeyDown={(event) => {
-        if (event.key === 'Enter' || event.key === ' ') {
-          event.preventDefault();
-          show();
-        }
-      }}
-      onClick={() => {
-        if (!suppress.current) show();
+      onClick={(event) => {
+        if (!suppress.current || event.detail === 0) show();
         suppress.current = false;
       }}
       onPointerDown={(event) => {
@@ -97,14 +103,19 @@ export default function MobileSessionSwitcher({ children }: { children: ReactNod
       onPointerUp={() => finish(!!drag.current?.target)}
       onPointerCancel={() => finish(false)}
     >
-      <div ref={mask} className="relative">
+      <span ref={mask} className="relative block">
+        <span className="flex min-w-0 items-center gap-1.5">
+          <span className="min-w-0 truncate text-body font-semibold text-fg">{title}</span>
+          <ChevronDown aria-hidden="true" className="h-3 w-3 shrink-0 text-fg-secondary" />
+          {statusIndicator}
+        </span>
         {children}
         <span
           aria-hidden
           ref={neighbor}
           className="absolute top-0 w-full truncate px-2 text-body font-semibold text-fg"
         />
-      </div>
-    </div>
+      </span>
+    </button>
   );
 }

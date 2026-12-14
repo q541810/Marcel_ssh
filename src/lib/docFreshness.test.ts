@@ -25,6 +25,10 @@ const DOCS = import.meta.glob(
 
 const STALE_PHRASES: { pattern: RegExp; current: string }[] = [
   {
+    pattern: /手机共享文件须用 user_pick=true|不能操作远端服务器或直接访问手机共享存储|直接点「新建」仍然添加 SSH 连接|在服务器的文件页下载，选/,
+    current: 'Android 可单独开启手机互传目录，其他手机文档仍由用户选择。文件页按位置复制，新建菜单可选本机 Linux。',
+  },
+  {
     pattern: /客户端依次尝试 GitHub raw 和 jsDelivr|只能全拉回来再比版本|检查更新必须等所有源返回/,
     current: '主应用并发检查各源，收到 3 份有效版本或首份有效版本到达 1 秒后停止等待，取已收到的最高版本。',
   },

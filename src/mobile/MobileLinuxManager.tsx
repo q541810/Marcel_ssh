@@ -6,6 +6,7 @@ import {
   Download,
   Ellipsis,
   ExternalLink,
+  FolderOpen,
   HardDrive,
   Plus,
   SquareTerminal,
@@ -19,6 +20,8 @@ import { canOpenLinux, useLinuxStore } from '@/stores/linuxStore';
 import { useSessionStore } from '@/stores/sessionStore';
 import { useSettingsStore } from '@/stores/settingsStore';
 import { environmentStatus } from './sessionUi';
+import MobileLinuxSharing from './MobileLinuxSharing';
+import MobilePhoneFolders from './MobilePhoneFolders';
 import MobileSheet from './ui/MobileSheet';
 import { useMobileConnect } from './useMobileConnect';
 
@@ -38,8 +41,8 @@ const messages: Partial<Record<LinuxRuntime['state'], string>> = {
 };
 
 type Dialog =
-  | { type: 'new' | 'uninstall' }
-  | { type: 'options' | 'rename' | 'stop' | 'delete'; env: LinuxEnvironment };
+  | { type: 'new' | 'uninstall' | 'phone' }
+  | { type: 'options' | 'rename' | 'stop' | 'delete' | 'sharing'; env: LinuxEnvironment };
 
 export function MobileLinuxSheet() {
   const sheet = useLinuxStore((s) => s.sheet);
@@ -78,6 +81,9 @@ export function MobileLinuxManager() {
   const unreachable = runtime?.state === 'unreachable';
   const backups = runtime?.capabilities?.includes('backup');
   const multiple = runtime?.capabilities?.includes('multiEnvironment');
+  const fileSharing = runtime?.capabilities?.some(
+    (cap) => cap === 'sharedDocuments' || cap === 'phoneMount',
+  );
   const update = apk.phase === 'available' || apk.phase === 'paused';
   const ready = apk.phase === 'ready';
   const downloading = apk.phase === 'downloading';
@@ -241,6 +247,14 @@ export function MobileLinuxManager() {
         </>
       )}
 
+      {(installed || runtime?.hasPhoneFolders) && (
+        <button className={`${row} bg-surface-raised`} onClick={() => setDialog({ type: 'phone' })}>
+          <FolderOpen size={17} className="text-indigo-400" />
+          常用手机文件夹
+        </button>
+      )}
+      {dialog?.type === 'phone' && <MobilePhoneFolders onClose={close} revokeOnly={!installed} />}
+      {dialog?.type === 'sharing' && <MobileLinuxSharing id={dialog.env.id} onClose={close} />}
       <section className="space-y-3 rounded-xl bg-surface-raised p-4">
         <div className="flex items-center gap-2">
           <HardDrive size={19} className="text-indigo-400" />
@@ -261,6 +275,11 @@ export function MobileLinuxManager() {
         {installed && (
           <p className="text-meta leading-relaxed text-fg-tertiary">
             {runtime.abi} · PRoot · 协议 {runtime.protocol}。检查与下载沿用应用更新设置，安装时由你确认。
+          </p>
+        )}
+        {installed && !fileSharing && (
+          <p className="text-meta leading-relaxed text-fg-secondary">
+            更新 Marcel Linux 后，可在环境旁的「…」里设置文件共享与挂载。覆盖安装会保留现有环境。
           </p>
         )}
         {unreachable && (
@@ -401,6 +420,12 @@ export function MobileLinuxManager() {
                 <button className={row} onClick={() => edit(selected)}>
                   重命名
                 </button>
+                {fileSharing && (
+                  <button className={row} onClick={() => setDialog({ type: 'sharing', env: selected })}>
+                    <FolderOpen size={16} />
+                    文件共享与挂载
+                  </button>
+                )}
                 {runtime?.defaultId !== selected.id && (
                   <button
                     className={row}
@@ -494,7 +519,7 @@ export function MobileLinuxManager() {
               : dialog?.type === 'uninstall'
                 ? runtime?.busy
                   ? '请先停止全部环境，等待正在进行的操作完成。'
-                  : '系统会删除所有 Linux 环境、已安装的软件和文件。请先备份需要保留的数据。SSH 连接不受影响。'
+                  : '系统会删除所有 Linux 环境、已安装的软件和手机互传目录。请先备份环境，并单独移走互传目录里的文件。SSH 连接不受影响。'
                 : '这个环境及其中的所有文件都会被永久删除。其他环境不受影响。'}
           </p>
           <div className="flex gap-2">

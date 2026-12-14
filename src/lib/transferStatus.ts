@@ -21,6 +21,20 @@ export interface LinuxEndpoint {
   fromAgent?: boolean;
 }
 
+export interface PeerEndpoint {
+  peerId: string;
+  peerName: string;
+}
+
+export type TransferEndpoint = LinuxEndpoint | PeerEndpoint | { phoneFolder: string };
+
+export function transferLocation(endpoint?: TransferEndpoint) {
+  if (!endpoint) return {};
+  if ('linuxId' in endpoint) return { linux: { linuxId: endpoint.linuxId, linuxName: endpoint.linuxName, ...(endpoint.fromAgent && { fromAgent: true }) } };
+  if ('peerId' in endpoint) return { peer: { peerId: endpoint.peerId, peerName: endpoint.peerName } };
+  return { phoneFolder: endpoint.phoneFolder };
+}
+
 export interface TransferItem {
   id: string;
   kind: TransferKind;
@@ -30,6 +44,9 @@ export interface TransferItem {
   localPath: string;
   /** localPath 是这个环境中的路径。缺省时沿用桌面路径或用户授权的手机文档。 */
   linux?: LinuxEndpoint;
+  /** The opposite end of a manual copy stays bound to this open tab. */
+  peer?: PeerEndpoint;
+  phoneFolder?: string;
   fromPicker?: boolean;
   targetHostLabel?: string;
   originSessionId?: string;

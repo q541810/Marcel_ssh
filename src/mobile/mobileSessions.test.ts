@@ -62,6 +62,13 @@ describe('移动会话切换', () => {
     expect(useSessionStore.getState().activeSessionId).toBe('a');
     expect(page).not.toHaveBeenCalled();
   });
+  it('明确点选当前标签时退出其他文件位置', () => {
+    useMobileSessions.setState({ fileView: { owner: 'a', target: 'b' } });
+    activateMobileSession('a', 'files');
+    expect(useMobileSessions.getState().fileView).toBeUndefined();
+    expect(useSessionStore.getState().activeSessionId).toBe('a');
+    expect(page).toHaveBeenLastCalledWith('files');
+  });
   it('关闭最后一项同时收起会话面板', () => {
     useMobileSessions.getState().show();
     useSessionStore.setState({ sessions: {}, activeSessionId: null });

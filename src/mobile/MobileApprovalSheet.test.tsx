@@ -330,6 +330,14 @@ describe('审批面板的信息块（移动端）', () => {
 
 describe('本机 Linux 审批', () => {
   const metadata = { linuxEnvironment: { id: 'linux-a', name: '工程环境' } };
+  it('保存到挂载目录时说明文件会直接进入手机', () => {
+    render(true, {
+      ...TOOL_CALL, name: 'download_file',
+      metadata: { linuxEnvironment: { ...metadata.linuxEnvironment, phoneMounted: true } },
+      arguments: { remote_path: '/tmp/report', local_path: '/mnt/phone/report' },
+    });
+    expect(document.body.textContent).toContain('此路径位于手机互传目录');
+  });
   it('本机工具显示任务绑定的环境', () => {
     render(true, { ...TOOL_CALL, name: 'local_bash', metadata });
     expect(document.body.textContent).toContain('本机 · 工程环境');
@@ -353,9 +361,10 @@ describe('本机 Linux 审批', () => {
       ...TOOL_CALL,
       name: 'upload_file',
       metadata,
-      arguments: { user_pick: true, remote_path: '/reports', file_name: 'test.txt' },
+      arguments: { user_pick: true, phone_folder: '票据', remote_path: '/reports', file_name: 'test.txt' },
     });
     expect(document.body.textContent).toContain('由你选择要上传的文件');
+    expect(document.body.textContent).toContain('从「票据」开始选择');
     expect(document.body.textContent).not.toContain('工程环境');
     expect(document.body.textContent).toContain('上传后命名为 test.txt');
     expect(document.body.querySelector('details pre')?.textContent).toContain('user_pick');
