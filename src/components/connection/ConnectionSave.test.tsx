@@ -57,6 +57,12 @@ function input(placeholder: string) {
   return document.querySelector<HTMLInputElement>(`input[placeholder="${placeholder}"]`)!;
 }
 
+function connectionFormDialog() {
+  return Array.from(document.querySelectorAll('[role="dialog"]')).find((dialog) =>
+    dialog.querySelector('input[placeholder="我的服务器"]'),
+  )!;
+}
+
 async function type(field: HTMLInputElement, value: string) {
   await act(async () => {
     field.focus();
@@ -78,6 +84,13 @@ async function create(mobile: boolean) {
     const add = mobile ? button('新建') : document.querySelector<HTMLButtonElement>('[aria-label="新建连接"]')!;
     add.click();
   });
+  if (mobile) {
+    await act(async () => {
+      Array.from(document.querySelectorAll('button'))
+        .find((candidate) => candidate.textContent?.includes('SSH 连接'))!
+        .click();
+    });
+  }
   await type(input('我的服务器'), '新名称');
   await type(input('192.168.1.100'), 'example.test');
   await type(input('root'), 'demo');
@@ -123,7 +136,7 @@ describe.each([false, true])('从连接列表提交（移动端：%s）', (mobil
     expect(ipc.saveConnection).toHaveBeenLastCalledWith(expect.objectContaining({ id: 'stored', name: '改好名称' }));
     expect(ipc.deleteJumpPassword).toHaveBeenCalledWith('stored');
     expect(container.textContent).toContain('改好名称');
-    expect(document.querySelector('[role="dialog"]')?.className).toContain('-exit');
+    expect(connectionFormDialog().className).toContain('-exit');
   });
 
   it('新建期间只写一次；落盘成功但回读失败仍显示已保存的行，退场时不可再提交', async () => {
@@ -139,7 +152,7 @@ describe.each([false, true])('从连接列表提交（移动端：%s）', (mobil
     expect(save.disabled).toBe(true);
     expect(ipc.saveConnection).toHaveBeenCalledTimes(1);
     await key(document, 'Escape');
-    expect(document.querySelector('[role="dialog"]')?.className).not.toContain('-exit');
+    expect(connectionFormDialog().className).not.toContain('-exit');
     const saved = ipc.saveConnection.mock.calls[0][0];
     await act(async () => finish(saved.id));
     await act(async () => save.click());
@@ -148,7 +161,7 @@ describe.each([false, true])('从连接列表提交（移动端：%s）', (mobil
     expect(container.textContent).toContain('连接已保存');
     expect(container.textContent).toContain('回读不可用');
     expect(container.textContent).toContain('新名称');
-    expect(document.querySelector('[role="dialog"]')?.className).toContain('-exit');
+    expect(connectionFormDialog().className).toContain('-exit');
   });
 
   it('主机和跳板端口只接受输入原文对应的完整整数，失焦后仍可纠正', async () => {
