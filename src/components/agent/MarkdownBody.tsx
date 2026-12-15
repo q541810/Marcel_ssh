@@ -1,3 +1,4 @@
+import { highlightMarkdown, highlightPlainText } from './historyHighlight';
 import { createContext, memo, useContext, useEffect, useMemo, useRef, useState, type ComponentPropsWithoutRef, type ReactNode } from 'react';
 import Markdown, { defaultUrlTransform, type Components } from 'react-markdown';
 import type { PluggableList } from 'unified';
@@ -67,13 +68,14 @@ function urlTransform(url: string): string {
 }
 
 /** Keep react-markdown's HTML escaping and URL filtering for worker-produced trees too. */
-const CompiledMarkdown = memo(function CompiledMarkdown({ tree }: { tree: MarkdownTree }) {
-  const plugins = useMemo<PluggableList>(() => [() => () => tree], [tree]);
+const CompiledMarkdown = memo(function CompiledMarkdown({ tree, query }: { tree: MarkdownTree; query: string }) {
+  const plugins = useMemo<PluggableList>(() => [() => () => tree, ...(query ? [highlightMarkdown(query)] : [])], [tree, query]);
   return <Markdown rehypePlugins={plugins} components={components} urlTransform={urlTransform} />;
 });
 
-const SynchronousMarkdown = memo(function SynchronousMarkdown({ content }: { content: string }) {
-  return <Markdown remarkPlugins={markdownRemarkPlugins} rehypePlugins={markdownRehypePlugins} components={components} urlTransform={urlTransform}>
+const SynchronousMarkdown = memo(function SynchronousMarkdown({ content, query }: { content: string; query: string }) {
+  const plugins = useMemo<PluggableList>(() => query ? [...markdownRehypePlugins, highlightMarkdown(query)] : markdownRehypePlugins, [query]);
+  return <Markdown remarkPlugins={markdownRemarkPlugins} rehypePlugins={plugins} components={components} urlTransform={urlTransform}>
     {normalizeMathDelimiters(content)}
   </Markdown>;
 });
@@ -82,7 +84,7 @@ const SynchronousMarkdown = memo(function SynchronousMarkdown({ content }: { con
  * `sync`：不经 worker、当帧直接渲染。短文本、会反复重挂载的场景（设置页里的整理助手）用它，
  * 免得每次挂载先露一帧未渲染的原文、再换成排版后的样子（一闪）；长对话列表保持默认的异步渲染。
  */
-export default memo(function MarkdownBody({ content, sync = false }: { content: string; sync?: boolean }) {
+export default memo(function MarkdownBody({ content, sync = false, searchKeyword = '' }: { content: string; sync?: boolean; searchKeyword?: string }) {
   const visible = useContext(MarkdownVisibility);
   const owner = useRef(Symbol('markdown'));
   const [rendered, setRendered] = useState<{ tree: MarkdownTree; source: string } | null>(null);
@@ -96,9 +98,9 @@ export default memo(function MarkdownBody({ content, sync = false }: { content: 
   }, [content, fallback, sync, visible]);
 
   if (fallback || sync) {
-    return <SynchronousMarkdown content={content} />;
+    return <SynchronousMarkdown content={content} query={searchKeyword} />;
   }
   return rendered && content.startsWith(rendered.source)
-    ? <CompiledMarkdown tree={rendered.tree} />
-    : <div className="whitespace-pre-wrap">{content}</div>;
+    ? <CompiledMarkdown tree={rendered.tree} query={searchKeyword} />
+    : <div className="whitespace-pre-wrap">{highlightPlainText(content, searchKeyword)}</div>;
 });

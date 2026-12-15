@@ -117,7 +117,8 @@ function MessageBody({ message, grouped, ...props }: {
   if (message.toolResult || (message.role === 'assistant' && message.toolCall)) {
     return <div className={`flex min-w-0 justify-start ${grouped ? 'pl-3' : ''}`}>
       <div className={`min-w-0 ${expanded ? 'w-full' : 'max-w-[85%]'}`}>
-        <ToolCallCard message={message} onExpandChange={onExpand} />
+        <ToolCallCard message={message} autoExpand={!!props.searchKeyword}
+          searchKeyword={props.searchKeyword} onExpandChange={onExpand} />
       </div>
     </div>;
   }
@@ -153,13 +154,13 @@ function MessageList({
   const messages = derived.messages;
   const [visibleCount, setVisibleCount] = useState(() => {
     const target = highlightMessageId ? messages.findIndex((m) => m.id === highlightMessageId) : -1;
-    return target < 0 ? PAGE_SIZE : Math.max(PAGE_SIZE, messages.length - target);
+    return target < 0 ? PAGE_SIZE : Math.min(messages.length, messages.length - target + PAGE_SIZE);
   });
   const previousMessages = useRef(messages);
   useEffect(() => {
     if (!highlightMessageId) return;
     const index = messages.findIndex((m) => m.id === highlightMessageId);
-    if (index >= 0) setVisibleCount((n) => Math.max(n, messages.length - index));
+    if (index >= 0) setVisibleCount((n) => Math.max(n, Math.min(messages.length, messages.length - index + PAGE_SIZE)));
   }, [highlightMessageId, messages]);
   const start = alignedWindowStart(messages, Math.max(PAGE_SIZE, visibleCount));
   const previousStart = useRef(start);
@@ -172,7 +173,7 @@ function MessageList({
   }, [messages, start]);
   const sliced = useMemo(() => start ? messages.slice(start) : messages, [messages, start]);
   const settingsFold = useSettingsStore((s) => s.settings.foldCompletedTurns ?? true);
-  const readOnlySelected = useConversationHistoryStore((s) => s.selectedConvId === conversationId);
+  const readOnlySelected = useConversationHistoryStore((s) => s.selectedConvId === conversationId && s.messages === sourceMessages);
   const readOnlyEarlier = useConversationHistoryStore((s) => readOnlySelected && s.hasEarlierMessages);
   const readOnlyLater = useConversationHistoryStore((s) => readOnlySelected && s.hasLaterMessages);
   const readOnlyLoading = useConversationHistoryStore((s) => readOnlySelected && !!s.pagingDirection);
@@ -214,11 +215,11 @@ function MessageList({
   ), [sliced, rows, reflectionNotes]);
   // Search expansions survive clearing the query, like the existing turn controls.
   useEffect(() => {
-    model.forcedTurns.forEach((key) => useTurnFoldStore.getState().expandTurn(conversationId, key));
+    if (!readOnlySelected) model.forcedTurns.forEach((key) => useTurnFoldStore.getState().expandTurn(conversationId, key));
     if (model.forcedGroups.some((key) => !expandedGroups.has(key))) {
       setExpandedGroups((old) => new Set([...old, ...model.forcedGroups]));
     }
-  }, [model, conversationId, expandedGroups]);
+  }, [model, conversationId, expandedGroups, readOnlySelected]);
 
   const root = useRef<HTMLDivElement>(null);
   const listStart = useRef<HTMLDivElement>(null);
@@ -243,12 +244,13 @@ function MessageList({
   const hasArchive = useConversationStore((s) =>
     s.messages[conversationId] === sourceMessages && (s.hasEarlierMessages[conversationId] ?? false),
   );
+  const { start: startJump, locatingMatch } = useMessageJump({ root, scrollRef, virtualizer, slots });
   const canLoad = start > 0 || hasArchive || readOnlyEarlier;
   const loading = useRef(false);
   const [loadError, setLoadError] = useState<string | null>(null);
   const loadErrorRef = useRef<string | null>(null);
   const loadEarlier = useCallback(async () => {
-    if (!visible || !canLoad || loading.current || loadErrorRef.current) return;
+    if (!visible || locatingMatch || !canLoad || loading.current || loadErrorRef.current) return;
     if (start > 0) {
       const node = scrollRef.current;
       if (!virtual && node) snapshot.current = { top: node.scrollTop, height: node.scrollHeight };
@@ -277,7 +279,7 @@ function MessageList({
       setLoadError(loadErrorRef.current);
     } finally { loading.current = false; }
   }, [
-    visible, canLoad, start, virtual, conversationId, readOnlySelected, readOnlyLoading,
+    visible, locatingMatch, canLoad, start, virtual, conversationId, readOnlySelected, readOnlyLoading,
     readOnlyEarlier, loadReadOnlyEarlier,
   ]);
   const latestLoad = useRef(loadEarlier);
@@ -307,7 +309,6 @@ function MessageList({
       });
     } else if (scrollRef.current) scrollRef.current.scrollTop = scrollRef.current.scrollHeight;
   }, [slots.length, intent, cancelFoldAnchor]);
-  const startJump = useMessageJump({ root, scrollRef, virtualizer, slots });
   const jumpToMessage = useCallback((id: string) => {
     // 被时间线卡吸收的续派行：落到卡片自己
     const index = messages.findIndex((m) => messageMatchesId(m, derived.absorbed.get(id) ?? id));
@@ -337,8 +338,11 @@ function MessageList({
     if (virtual) node.style.overflowAnchor = 'none';
     const measure = () => {
       if (listStart.current && node.clientHeight > 0) {
-        setMargin(listStart.current.getBoundingClientRect().top
-          - node.getBoundingClientRect().top + node.scrollTop - node.clientTop);
+        // 手机详情入场会缩放整页。屏幕坐标已经缩放，直接加未缩放的 scrollTop
+        // 会把几千像素的偏移误算成列表上边距，导致命中行被虚拟列表卸载。
+        const start = listStart.current;
+        setMargin(start.offsetParent === node ? start.offsetTop :
+          start.getBoundingClientRect().top - node.getBoundingClientRect().top + node.scrollTop - node.clientTop);
       }
     };
     measure();
@@ -396,7 +400,7 @@ function MessageList({
   }, [enableStickyFollow, visible, virtual, highlightMessageId, followBottom]);
   // Continue loading short/folded pages while the actual top remains in view.
   useEffect(() => {
-    if (!visible || !canLoad || loadError) return;
+    if (!visible || locatingMatch || !canLoad || loadError) return;
     const node = scrollRef.current;
     if (!node) return;
     let frame = requestAnimationFrame(() => {
@@ -411,7 +415,7 @@ function MessageList({
     );
     if (root.current?.firstElementChild) observer?.observe(root.current.firstElementChild);
     return () => { if (frame) cancelAnimationFrame(frame); observer?.disconnect(); };
-  }, [rows, visible, canLoad, virtual, loadError]);
+  }, [rows, visible, locatingMatch, canLoad, virtual, loadError]);
 
   // A focused control/selection and already-mounted dedicated views must not be destroyed by scrolling.
   useEffect(() => {
@@ -529,7 +533,7 @@ function MessageList({
   })];
   const lastHighlight = useRef<string | null>(null);
   const [flash, setFlash] = useState<string | null>(null);
-  useEffect(() => {
+  useIsomorphicLayoutEffect(() => {
     if (!highlightMessageId) { lastHighlight.current = null; return; }
     if (lastHighlight.current === highlightMessageId) return;
     const index = slots.findIndex((slot) => slot.rows?.some((row) => row.kind === 'message' && row.message.id === highlightMessageId));
@@ -537,24 +541,14 @@ function MessageList({
     lastHighlight.current = highlightMessageId;
     cancelFoldAnchor();
     pinned.current = false;
-    if (virtualizer.current) virtualizer.current.scrollToIndex(index, { align: 'center' });
-    else root.current?.querySelector<HTMLElement>(`[data-message-id="${CSS.escape(highlightMessageId)}"]`)
-      ?.scrollIntoView?.({ block: 'center' });
+    clearUserGesture(intent);
+    startJump(highlightMessageId, 'match');
     setFlash(highlightMessageId);
-  }, [highlightMessageId, slots, cancelFoldAnchor]);
+  }, [highlightMessageId, slots, cancelFoldAnchor, startJump, intent]);
   useEffect(() => {
     if (!flash) return;
-    // scrollToIndex locates the collection; then locate the actual matched card
-    // within its natural flow, which may be far from the collection's center.
-    const frame = requestAnimationFrame(() => {
-      const target = root.current?.querySelector<HTMLElement>(`[data-message-id="${CSS.escape(flash)}"]`);
-      const scroll = scrollRef.current;
-      if (!target?.closest('[data-virtual-row-collection]') || !scroll) return;
-      scroll.scrollBy({ top: target.getBoundingClientRect().top - scroll.getBoundingClientRect().top
-        - Math.max(0, (scroll.clientHeight - target.getBoundingClientRect().height) / 2) });
-    });
     const timer = setTimeout(() => setFlash(null), 2000);
-    return () => { cancelAnimationFrame(frame); clearTimeout(timer); };
+    return () => clearTimeout(timer);
   }, [flash]);
 
   const renderRow = (row: MessageRow): ReactNode => {
@@ -581,7 +575,7 @@ function MessageList({
         className={`relative min-w-0 rounded-lg ${footer ? 'group/turn' : ''} ${matched.has(message.id) ? 'border-l-2 border-indigo-400 pl-2' : ''}
           ${flash === message.id ? 'bg-indigo-500/20 ring-1 ring-indigo-400/30' : ''}`}>
         <MemoMessageBody message={message} grouped={row.grouped} rollbackDisabled={rollbackDisabled}
-          onRollback={onRollback} onCopy={onCopy} searchKeyword={searchKeyword} alwaysShowActions={alwaysShowActions} />
+          onRollback={onRollback} onCopy={onCopy} searchKeyword={matched.has(message.id) ? searchKeyword : undefined} alwaysShowActions={alwaysShowActions} />
         {footer && onCopyText && <TurnActions footer={footer} onCopyText={onCopyText} onFork={onFork} mobile={alwaysShowActions} />}
         {notesView}
       </div>

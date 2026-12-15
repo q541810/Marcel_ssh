@@ -1,7 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { writeText } from "@tauri-apps/plugin-clipboard-manager";
 import { ArrowUp, Bookmark, ChevronDown, ChevronRight, Loader2, Plus, Square, X } from "lucide-react";
-import { Archive, ArchiveRestore, Pencil, Pin, Trash2 } from "lucide-react";
 import { useAgent } from "@/hooks/useAgent";
 import { useAgentAttachments } from "@/hooks/useAgentAttachments";
 import { useAgentDraftActions } from "@/hooks/useAgentDraftActions";
@@ -10,10 +9,9 @@ import DraftAttachments from "@/components/agent/DraftAttachments";
 import DraftSkillChips from "@/components/agent/DraftSkillChips";
 import AgentQueueTray from "@/components/agent/AgentQueueTray";
 import { ForkOriginBar } from "@/components/agent/panel/ForkOriginBar";
-import { ForkMark } from "@/components/agent/ForkMark";
 import { useTaskStore } from "@/stores/taskStore";
 import { useJobStore } from "@/stores/jobStore";
-import { getConversationAgentStatus, taskCenterEntry } from "@/stores/agentStatusSelectors";
+import { taskCenterEntry } from "@/stores/agentStatusSelectors";
 import { AgentStatusIndicator } from "@/components/agent/AgentStatusIndicator";
 import MobileActiveAgentsSheet from "./MobileActiveAgentsSheet";
 import { useAnimatedPresence } from "@/hooks/useAnimatedPresence";
@@ -25,7 +23,6 @@ import {
 } from "@/stores/conversationStore";
 import { sessionConversationBindingManager } from "@/stores/sessionConversationBindingManager";
 import { resolveForkAnchor } from "@/lib/forkConversation";
-import { groupConversationsWithPinned } from "@/lib/dateGrouping";
 import { getErrorMessage } from "@/lib/errors";
 import {
   canOpenCommandMenu,
@@ -134,14 +131,6 @@ export default function MobileAgentHost({
     draftConversationId,
     draftSendUnavailableReason,
     newConversation,
-    renameConversation,
-    setConversationPinned,
-    archivedConversations,
-    archivedLoading,
-    loadArchivedConversations,
-    archiveConversation,
-    unarchiveConversation,
-    deleteArchivedConversation,
     setConversationModel,
     setConversationEffort,
     syncActiveToConnection,
@@ -182,19 +171,12 @@ export default function MobileAgentHost({
 
   const [modeOpen, setModeOpen] = useState(false);
   const [historyOpen, setHistoryOpen] = useState(false);
-  /** 抽屉两种视图：默认列表 / 已归档（归档先落库、再切走，见 conversationStore）。 */
-  const [historyMode, setHistoryMode] = useState<"active" | "archived">("active");
-  const [archiveError, setArchiveError] = useState<string | null>(null);
   const modePresence = useAnimatedPresence(modeOpen);
-  const historyPresence = useAnimatedPresence(historyOpen);
-  /** 未连接时的只读历史浏览面板（对齐桌面 AgentPanel 的 ChatHistoryModal 分支） */
-  const [historyBrowserOpen, setHistoryBrowserOpen] = useState(false);
   const [activeAgentsSheetOpen, setActiveAgentsSheetOpen] = useState(false);
   /** Token 用量面板（输入框行那个占用环点开）。 */
   const [usageSheetOpen, setUsageSheetOpen] = useState(false);
   const [memorySheetOpen, setMemorySheetOpen] = useState(false);
   const injectedMemories = useInjectedMemories(activeConversationId, activeSession?.id ?? null);
-  const [deleteTargetId, setDeleteTargetId] = useState<string | null>(null);
   const [rollbackHint, setRollbackHint] = useState<string | null>(null);
   const inputRef = useRef<HTMLTextAreaElement>(null);
   const composerRef = useRef<HTMLDivElement>(null);
@@ -204,13 +186,8 @@ export default function MobileAgentHost({
   );
   const userJustSentRef = useRef(false);
 
-  const [renameTargetId, setRenameTargetId] = useState<string | null>(null);
-  const [renameTitleInput, setRenameTitleInput] = useState("");
 
   const tasks = useTaskStore((s) => s.tasks);
-  const unreadCompletedConversations = useTaskStore(
-    (s) => s.unreadCompletedConversations,
-  );
   /**
    * 当前子对话的派发信息：
    * - `mode`（plan 只读调研 / agent 读写执行）驱动输入区文案；
@@ -237,42 +214,6 @@ export default function MobileAgentHost({
     [tasks, jobs, activeConversationId, readInterrupted],
   );
   const [agentsSheetTab, setAgentsSheetTab] = useState<"agents" | "jobs">("agents");
-
-  const sessionConversations = useMemo(
-    () =>
-      Object.values(conversations).filter(
-        (c) =>
-          ids?.configId != null &&
-          c.connectionId === ids.configId &&
-          // 子agent对话不在会话列表展示：只通过主对话的 task 卡片进入/返回
-          !c.parentConversationId,
-      ),
-    [conversations, ids?.configId],
-  );
-
-  const groupedSessionConversations = useMemo(
-    () => groupConversationsWithPinned(sessionConversations),
-    [sessionConversations],
-  );
-
-  const handleStartRename = (convId: string, currentTitle: string) => {
-    setRenameTargetId(convId);
-    setRenameTitleInput(currentTitle);
-  };
-
-  const handleConfirmRename = async () => {
-    if (!renameTargetId) return;
-    const trimmed = renameTitleInput.trim();
-    if (trimmed) {
-      try {
-        await renameConversation(renameTargetId, trimmed);
-      } catch (err) {
-        console.error("Failed to rename conversation:", err);
-      }
-    }
-    setRenameTargetId(null);
-    setRenameTitleInput("");
-  };
 
   const currentModeInfo =
     AGENT_MODES.find((m) => m.value === mode) ?? AGENT_MODES[1];
@@ -326,49 +267,6 @@ export default function MobileAgentHost({
     },
     [ids?.sessionId],
   );
-
-  const configId = ids?.configId ?? null;
-  const archivedList = configId ? (archivedConversations[configId] ?? []) : [];
-  const archivedLoadingNow = configId ? !!archivedLoading[configId] : false;
-
-  const handleArchiveConversation = useCallback(
-    async (conversationId: string) => {
-      setArchiveError(null);
-      try {
-        await archiveConversation(conversationId);
-      } catch (err) {
-        setArchiveError(getErrorMessage(err));
-      }
-    },
-    [archiveConversation],
-  );
-
-  const handleRestoreConversation = useCallback(
-    async (conversationId: string) => {
-      setArchiveError(null);
-      try {
-        await unarchiveConversation(conversationId);
-      } catch (err) {
-        setArchiveError(getErrorMessage(err));
-      }
-    },
-    [unarchiveConversation],
-  );
-
-  const handleDeleteConversation = useCallback(async () => {
-    if (!deleteTargetId) return;
-    const id = deleteTargetId;
-    setDeleteTargetId(null);
-    try {
-      await deleteArchivedConversation(id);
-    } catch (err) {
-      setArchiveError(getErrorMessage(err));
-    }
-  }, [deleteTargetId, deleteArchivedConversation]);
-
-  const deleteTargetTitle = deleteTargetId
-    ? (archivedList.find((c) => c.id === deleteTargetId)?.title ?? "该会话")
-    : "";
 
   const showRollbackHint = useCallback((text: string) => {
     setRollbackHint(text);
@@ -593,17 +491,7 @@ export default function MobileAgentHost({
         </button>
         <button
           type="button"
-          onClick={() => {
-            // 对齐桌面 AgentPanel：已连接切会话，未连接只读浏览全部历史
-            if (canInteract) {
-              // 每次打开都从默认列表进入，并清掉上次的归档错误
-              setHistoryMode("active");
-              setArchiveError(null);
-              setHistoryOpen((v) => !v);
-            } else {
-              setHistoryBrowserOpen(true);
-            }
-          }}
+          onClick={() => setHistoryOpen(true)}
           className="hit-area rounded-lg bg-surface-raised px-2.5 py-1.5 text-caption text-fg pressable active:bg-state-mid"
         >
           历史
@@ -690,273 +578,6 @@ export default function MobileAgentHost({
 
       <PlanList />
 
-      {historyPresence.mounted && canInteract && (
-        <>
-          <div
-            className={`absolute inset-0 z-20 bg-black/40 ${
-              historyPresence.phase === "exit"
-                ? "mobile-backdrop-exit"
-                : "mobile-backdrop-enter"
-            }`}
-            onClick={() => setHistoryOpen(false)}
-          />
-          <div
-            onAnimationEnd={historyPresence.onAnimationEnd}
-            className={`absolute inset-x-0 bottom-0 z-30 max-h-[55%] overflow-y-auto rounded-t-2xl border-t border-edge bg-surface p-3 shadow-overlay ${
-              historyPresence.phase === "exit"
-                ? "mobile-sheet-exit"
-                : "mobile-sheet-enter"
-            }`}
-          >
-            <div className="mb-2 flex items-center justify-between gap-2">
-              <div className="flex items-center gap-1">
-                <button
-                  type="button"
-                  onClick={() => setHistoryMode("active")}
-                  className={
-                    "rounded-lg px-2 py-1 text-meta font-medium " +
-                    (historyMode === "active"
-                      ? "bg-fill text-fg"
-                      : "text-fg-secondary active:bg-state-soft/60")
-                  }
-                >
-                  历史会话
-                </button>
-                <button
-                  type="button"
-                  onClick={() => {
-                    setArchiveError(null);
-                    setHistoryMode("archived");
-                    if (configId) void loadArchivedConversations(configId);
-                  }}
-                  className={
-                    "rounded-lg px-2 py-1 text-meta font-medium " +
-                    (historyMode === "archived"
-                      ? "bg-amber-950/50 text-amber-300"
-                      : "text-fg-secondary active:bg-state-soft/60")
-                  }
-                >
-                  已归档{archivedList.length > 0 ? ` (${archivedList.length})` : ""}
-                </button>
-              </div>
-              <button
-                type="button"
-                onClick={() => {
-                  setHistoryOpen(false);
-                  setHistoryMode("active");
-                }}
-                className="text-meta text-fg-secondary"
-              >
-                关闭
-              </button>
-            </div>
-            {archiveError && (
-              <div
-                role="alert"
-                className="mb-2 rounded-lg border border-red-900/50 bg-red-950/40 px-3 py-2 text-meta text-red-300"
-              >
-                {archiveError}
-              </div>
-            )}
-            {historyMode === "archived" ? (
-              <div className="space-y-2">
-                {archivedLoadingNow && (
-                  <p className="py-6 text-center text-body text-fg-tertiary">
-                    加载归档会话…
-                  </p>
-                )}
-                {!archivedLoadingNow && archivedList.length === 0 && (
-                  <p className="py-6 text-center text-body text-fg-tertiary">
-                    暂无归档会话
-                  </p>
-                )}
-                {archivedList.map((conv) => (
-                  <div
-                    key={conv.id}
-                    className="flex items-center gap-1 rounded-lg border border-amber-900/30 bg-amber-950/20"
-                  >
-                    <div className="min-w-0 flex-1 px-3 py-2">
-                      <div className="truncate text-body font-medium text-fg-secondary">
-                        {conv.title}
-                      </div>
-                      <div className="mt-0.5 text-caption text-fg-tertiary">
-                        归档于 {conv.archivedAt ? new Date(conv.archivedAt).toLocaleString() : '未知时间'}
-                      </div>
-                    </div>
-                    <button
-                      type="button"
-                      onClick={() => void handleRestoreConversation(conv.id)}
-                      className="flex h-8 w-8 flex-shrink-0 items-center justify-center rounded-lg text-fg-secondary active:bg-state-soft active:text-fg"
-                      aria-label={`恢复 ${conv.title}`}
-                      title="恢复会话"
-                    >
-                      <ArchiveRestore className="h-3.5 w-3.5" />
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => setDeleteTargetId(conv.id)}
-                      className="mr-1 flex h-8 w-8 flex-shrink-0 items-center justify-center rounded-lg text-red-400/80 active:bg-red-950/40"
-                      aria-label={`永久删除 ${conv.title}`}
-                      title="永久删除"
-                    >
-                      <Trash2 className="h-3.5 w-3.5" />
-                    </button>
-                  </div>
-                ))}
-              </div>
-            ) : sessionConversations.length === 0 ? (
-              <p className="py-6 text-center text-body text-fg-tertiary">
-                暂无历史会话
-              </p>
-            ) : (
-              <div className="space-y-3">
-                {groupedSessionConversations.map((group) => (
-                  <div key={group.key} className="space-y-1">
-                    <div className="px-1 text-caption font-semibold uppercase tracking-wider text-fg-tertiary">
-                      {group.label}
-                    </div>
-                    <ul className="space-y-1">
-                      {group.items.map((conv) => {
-                        const active = conv.id === activeConversationId;
-                        return (
-                          <li
-                            key={conv.id}
-                            className={`flex items-center gap-1 rounded-lg ${
-                              active
-                                ? "bg-indigo-600/20 text-indigo-200"
-                                : "bg-surface-raised/60 text-fg-secondary"
-                            }`}
-                          >
-                            <button
-                              type="button"
-                              onClick={() => void handleSelectConversation(conv.id)}
-                              className="min-w-0 flex-1 px-3 py-2 text-left text-body active:opacity-80 flex items-center justify-between gap-2"
-                            >
-                              <div className="min-w-0 flex-1">
-                                <div className="truncate font-medium leading-snug">{conv.title}</div>
-                                <div className="mt-0.5 text-caption text-fg-tertiary">
-                                  {conv.forkedFromId && <ForkMark />}
-                                  {new Date(conv.updatedAt).toLocaleString()}
-                                </div>
-                              </div>
-                              <AgentStatusIndicator
-                                status={getConversationAgentStatus(
-                                  conv.id,
-                                  tasks,
-                                  unreadCompletedConversations,
-                                )}
-                                size="xs"
-                              />
-                            </button>
-                            <button
-                              type="button"
-                              onClick={() =>
-                                // 失败就原地不动 —— 必须接住，否则是未处理拒绝
-                                setConversationPinned(conv.id, !conv.pinned).catch((err) =>
-                                  console.error('Failed to toggle pin:', getErrorMessage(err)),
-                                )
-                              }
-                              className="flex h-8 w-8 flex-shrink-0 items-center justify-center rounded-lg text-fg-secondary active:bg-state-soft active:text-fg"
-                              aria-label={conv.pinned ? `取消置顶 ${conv.title}` : `置顶 ${conv.title}`}
-                            >
-                              <Pin className="h-3.5 w-3.5" />
-                            </button>
-                            <button
-                              type="button"
-                              onClick={() => handleStartRename(conv.id, conv.title)}
-                              className="flex h-8 w-8 flex-shrink-0 items-center justify-center rounded-lg text-fg-secondary active:bg-state-soft active:text-fg"
-                              aria-label={`重命名 ${conv.title}`}
-                            >
-                              <Pencil className="h-3.5 w-3.5" />
-                            </button>
-                            <button
-                              type="button"
-                              onClick={() => void handleArchiveConversation(conv.id)}
-                              className="mr-1 flex h-8 w-8 flex-shrink-0 items-center justify-center rounded-lg text-fg-secondary active:bg-state-soft active:text-fg"
-                              aria-label={`归档 ${conv.title}`}
-                              title="归档会话（可恢复）"
-                            >
-                              <Archive className="h-3.5 w-3.5" />
-                            </button>
-                          </li>
-                        );
-                      })}
-                    </ul>
-                  </div>
-                ))}
-              </div>
-            )}
-          </div>
-        </>
-      )}
-
-      <MobileSheet
-        open={renameTargetId != null}
-        onClose={() => setRenameTargetId(null)}
-        title="重命名会话"
-      >
-        <div className="flex flex-col gap-3 px-4 pb-4">
-          <input
-            type="text"
-            value={renameTitleInput}
-            onChange={(e) => setRenameTitleInput(e.target.value)}
-            onKeyDown={(e) => {
-              if (e.key === "Enter") {
-                e.preventDefault();
-                void handleConfirmRename();
-              }
-            }}
-            placeholder="请输入会话名称"
-            className="w-full rounded-xl field px-3.5 py-2.5 text-body text-fg"
-            autoFocus
-          />
-          <div className="flex gap-2">
-            <button
-              type="button"
-              onClick={() => setRenameTargetId(null)}
-              className="flex-1 rounded-xl bg-fill px-4 py-2.5 text-body font-medium text-fg-secondary active:bg-state-mid"
-            >
-              取消
-            </button>
-            <button
-              type="button"
-              onClick={() => void handleConfirmRename()}
-              disabled={!renameTitleInput.trim()}
-              className="flex-1 rounded-xl bg-indigo-600 px-4 py-2.5 text-body font-medium text-white disabled:opacity-50 active:bg-indigo-500"
-            >
-              保存
-            </button>
-          </div>
-        </div>
-      </MobileSheet>
-
-      <MobileSheet
-        open={deleteTargetId != null}
-        onClose={() => setDeleteTargetId(null)}
-        title="永久删除会话"
-      >
-        <div className="flex flex-col gap-2 px-4 pb-4">
-          <p className="pb-1 text-body text-fg-secondary">
-            永久删除会话「{deleteTargetTitle}」？消息会一起删除，此操作不可撤销。
-            若只是想让它从列表里消失，请改用归档。
-          </p>
-          <button
-            type="button"
-            onClick={() => void handleDeleteConversation()}
-            className="rounded-xl bg-red-600 px-4 py-3 text-body font-medium text-white active:bg-red-500"
-          >
-            永久删除
-          </button>
-          <button
-            type="button"
-            onClick={() => setDeleteTargetId(null)}
-            className="rounded-xl px-4 py-3 text-body text-fg-secondary active:bg-state-soft"
-          >
-            取消
-          </button>
-        </div>
-      </MobileSheet>
-
       <MobileSheet
         open={usageSheetOpen}
         onClose={() => setUsageSheetOpen(false)}
@@ -1010,8 +631,9 @@ export default function MobileAgentHost({
       </MobileSheet>
 
       <MobileChatHistorySheet
-        open={historyBrowserOpen}
-        onClose={() => setHistoryBrowserOpen(false)}
+        fromAgent
+        open={historyOpen}
+        onClose={() => setHistoryOpen(false)}
       />
 
       <MobileActiveAgentsSheet

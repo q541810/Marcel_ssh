@@ -181,7 +181,7 @@ export default function DeletedServerGroups() {
         const convs = orphanConversations[group.connectionId] ?? [];
         const hint = orphanGroupHint(group);
         return (
-          <div key={group.connectionId} className="space-y-1">
+          <div key={group.connectionId} data-expanded-orphan={isSelected || undefined} className="space-y-1">
             <button
               type="button"
               className={`w-full rounded-lg px-3 py-2 text-left text-body transition-colors ${

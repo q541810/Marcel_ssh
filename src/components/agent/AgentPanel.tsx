@@ -2,14 +2,12 @@ import {
   useState,
   useRef,
   useEffect,
-  useMemo,
   useCallback,
 } from "react";
 import { writeText } from "@tauri-apps/plugin-clipboard-manager";
 import { useAgent } from "@/hooks/useAgent";
 import { useTaskStore } from "@/stores/taskStore";
 import { AgentTasksDrawer } from "./AgentTasksDrawer";
-import { useAnimatedPresence } from "@/hooks/useAnimatedPresence";
 import { useSessionStore } from "@/stores/sessionStore";
 import { useConnectionStore } from "@/stores/connectionStore";
 import { useSettingsStore } from "@/stores/settingsStore";
@@ -28,7 +26,7 @@ import { dockPanelOf } from "@/lib/workspaceLayout";
 import { currentVision } from "@/lib/llmRegistry";
 import type { AgentMessage, Skill } from "@/lib/types";
 import { expandSkillForInput } from "@/lib/skillInvocation";
-import ChatHistoryModal from "@/components/settings/ChatHistoryModal";
+import ChatHistoryModal, { ConversationFind } from "@/components/settings/ChatHistoryModal";
 import AgentTranscript from "./AgentTranscript";
 import { isCommandDraft } from "./agentCommandEntries";
 import PlanList from "./PlanList";
@@ -45,7 +43,6 @@ import {
   writeChatWidthPreference,
 } from "@/lib/chatContentWidth";
 import { AgentPanelHeader } from "./panel/AgentPanelHeader";
-import { AgentHistoryDrawer } from "./panel/AgentHistoryDrawer";
 import { AgentComposer } from "./panel/AgentComposer";
 import { SubconversationBar } from "./panel/SubconversationBar";
 import { RollbackNoticeBar } from "./panel/RollbackNoticeBar";
@@ -55,8 +52,7 @@ import { MascotHero } from "@/components/mascot/MascotPerch";
 import { mascotForEmptyState, type MascotEmptyReason } from "@/lib/mascot/mood";
 
 export default function AgentPanel() {
-  const [historyDrawerOpen, setHistoryDrawerOpen] = useState(false);
-  const historyDrawerPresence = useAnimatedPresence(historyDrawerOpen);
+  const [finding, setFinding] = useState(false);
   const [tasksDrawerOpen, setTasksDrawerOpen] = useState(false);
   const [showHistoryModal, setShowHistoryModal] = useState(false);
   const [rollbackNotice, setRollbackNotice] = useState<string | null>(null);
@@ -87,14 +83,6 @@ export default function AgentPanel() {
     draftConversationId,
     draftSendUnavailableReason,
     newConversation,
-    renameConversation,
-    archivedConversations,
-    archivedLoading,
-    loadArchivedConversations,
-    archiveConversation,
-    unarchiveConversation,
-    deleteArchivedConversation,
-    setConversationPinned,
     setConversationModel,
     setConversationEffort,
     activeUsageView,
@@ -102,21 +90,9 @@ export default function AgentPanel() {
   } = useAgent({ subscribeMessages: false, subscribeDraft: false });
 
   const tasks = useTaskStore((s) => s.tasks);
-  const unreadCompletedConversations = useTaskStore(
-    (s) => s.unreadCompletedConversations,
-  );
   // 本会话是否正在手动压缩上下文（订阅而非直接读 store：压缩一开始就要立刻
   // 禁用发送键并显示原因，不能等第一条压缩事件把它带出来）。
   const isCompacting = useTaskStore(compactingSelectorOf(activeConversationId));
-
-  // 子agent对话不在会话列表展示：只通过主对话的 task 卡片进入/返回
-  const sessionConversations = useMemo(
-    () =>
-      Object.values(conversations).filter(
-        (c) => c.connectionId === activeConfigId && !c.parentConversationId,
-      ),
-    [conversations, activeConfigId],
-  );
 
   const canInteract = activeSession?.status === "connected";
   const showMascot = useSettingsStore((s) => s.settings.showMascot ?? true);
@@ -394,7 +370,7 @@ export default function AgentPanel() {
     if (!canInteract || !activeConfigId) return;
     try {
       await newConversation(activeSessionId!, activeConfigId);
-      setHistoryDrawerOpen(false);
+      setShowHistoryModal(false);
     } catch (err) {
       console.error("Failed to create conversation:", err);
     }
@@ -406,33 +382,23 @@ export default function AgentPanel() {
         conversationId,
         activeSessionId,
       );
-      setHistoryDrawerOpen(false);
+      setShowHistoryModal(false);
     } catch (err) {
       console.error("Failed to switch conversation:", err);
     }
   };
 
-  const handleLoadArchived = useCallback(async () => {
-    if (!activeConfigId) return;
-    await loadArchivedConversations(activeConfigId);
-  }, [activeConfigId, loadArchivedConversations]);
-
-  const handleArchiveConversation = useCallback(
-    async (conversationId: string) => {
-      await archiveConversation(conversationId);
-      // 归档后刷新缓存：「已归档」徽标要立刻准确（缓存还没加载时是空表）
-      if (activeConfigId) await loadArchivedConversations(activeConfigId);
-    },
-    [archiveConversation, activeConfigId, loadArchivedConversations],
-  );
-
-  const handleHistoryClick = () => {
-    if (canInteract) {
-      setHistoryDrawerOpen((v) => !v);
-    } else {
-      setShowHistoryModal(true);
-    }
+  const canFind = canInteract && !!activeConversationId && !!activeConfigId &&
+    activeConversation?.connectionId === activeConfigId && !isSubConversation && !showHistoryModal;
+  const openFind = () => {
+    setFinding(true);
+    agentRootRef.current?.querySelector<HTMLInputElement>('[data-chat-find] input')?.select();
   };
+  const handleHistoryClick = () => {
+    setFinding(false);
+    setShowHistoryModal(true);
+  };
+  useEffect(() => { setFinding(false); }, [activeConversationId, activeSessionId]);
 
   const handleOpenTaskCenter = (tab: 'agents' | 'jobs') => {
     setTasksDrawerTab(tab);
@@ -443,6 +409,13 @@ export default function AgentPanel() {
     <div
       ref={agentRootRef}
       data-region="agent-panel"
+      tabIndex={-1}
+      onKeyDownCapture={e => {
+        if (canFind && (e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "f") {
+          e.preventDefault();
+          openFind();
+        }
+      }}
       className="relative flex flex-col h-full bg-surface"
     >
       <AgentPanelHeader
@@ -451,6 +424,7 @@ export default function AgentPanel() {
         activeConversationId={activeConversationId}
         canInteract={canInteract}
         onNewConversation={handleNewConversation}
+        onFind={canFind ? openFind : undefined}
         onHistoryClick={handleHistoryClick}
         onOpenTaskCenter={handleOpenTaskCenter}
       />
@@ -563,33 +537,10 @@ export default function AgentPanel() {
         />
       )}
 
-      {/* History Drawer */}
-      {historyDrawerPresence.mounted && (
-        <AgentHistoryDrawer
-          presence={historyDrawerPresence}
-          onClose={() => setHistoryDrawerOpen(false)}
-          sessionConversations={sessionConversations}
-          activeConversationId={activeConversationId}
-          tasks={tasks}
-          unreadCompletedConversations={unreadCompletedConversations}
-          onSelect={handleSelectConversation}
-          onArchive={handleArchiveConversation}
-          onPin={setConversationPinned}
-          onRename={renameConversation}
-          archivedConversations={
-            activeConfigId ? (archivedConversations[activeConfigId] ?? []) : []
-          }
-          archivedLoading={!!activeConfigId && !!archivedLoading[activeConfigId]}
-          onLoadArchived={handleLoadArchived}
-          onUnarchive={unarchiveConversation}
-          onDeletePermanently={deleteArchivedConversation}
-        />
-      )}
-
-      <ChatHistoryModal
-        open={showHistoryModal}
-        onClose={() => setShowHistoryModal(false)}
-      />
+      {finding && canFind &&
+        <ConversationFind key={activeConversationId} onClose={() => setFinding(false)} />}
+      <ChatHistoryModal fromAgent open={showHistoryModal}
+        onClose={() => setShowHistoryModal(false)} />
 
       <AgentTasksDrawer
         open={tasksDrawerOpen}

@@ -1,4 +1,4 @@
-import { ChevronRight, Plus } from 'lucide-react';
+import { ChevronRight, Plus, Search } from 'lucide-react';
 import { useMemo, useState } from "react";
 import { useJobStore } from "@/stores/jobStore";
 import { taskCenterEntry } from "@/stores/agentStatusSelectors";
@@ -18,6 +18,7 @@ type AgentPanelHeaderProps = {
   activeConversationId: string | null;
   canInteract: boolean;
   onNewConversation: () => void;
+  onFind?: () => void;
   onHistoryClick: () => void;
   onOpenTaskCenter: (tab: "agents" | "jobs") => void;
 };
@@ -29,6 +30,7 @@ export function AgentPanelHeader({
   activeConversationId,
   canInteract,
   onNewConversation,
+  onFind,
   onHistoryClick,
   onOpenTaskCenter,
 }: AgentPanelHeaderProps) {
@@ -155,6 +157,17 @@ export function AgentPanelHeader({
         >
           <Plus className="w-4 h-4" strokeWidth={1.5} />
         </button>
+        {onFind && (
+          <button
+            type="button"
+            onClick={onFind}
+            className="p-1.5 rounded text-fg-secondary hover:text-fg hover:bg-state-mid transition-colors"
+            title="搜索当前对话 (Ctrl+F)"
+            aria-label="搜索当前对话"
+          >
+            <Search className="w-4 h-4" strokeWidth={1.5} />
+          </button>
+        )}
         <button
           type="button"
           onClick={onHistoryClick}

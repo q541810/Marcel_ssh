@@ -12,6 +12,8 @@ interface MobileStackPageProps {
    * function does not re-register the layer and reshuffle the back stack.
    */
   onBack: () => void;
+  /** 等退场动画结束再清空详情，避免卡片飞回时闪成空白。 */
+  onExited?: () => void;
   /**
    * The screen this page is stacked on (stays mounted underneath). The
    * predictive-back gesture shrinks this page into a card and brings that
@@ -43,6 +45,7 @@ interface MobileStackPageProps {
 export default function MobileStackPage({
   open,
   onBack,
+  onExited,
   underlay,
   backEnabled = true,
   children,
@@ -71,6 +74,12 @@ export default function MobileStackPage({
   // Open: grow out of the row that was tapped. Close: fly back into it. Runs
   // before paint, so the CSS entrance never shows a frame.
   const mounted = presence.mounted;
+  const wasMounted = useRef(mounted);
+  useLayoutEffect(() => {
+    const exited = wasMounted.current && !mounted;
+    wasMounted.current = mounted;
+    if (exited) onExited?.();
+  }, [mounted, onExited]);
   useLayoutEffect(() => {
     if (!mounted) return;
     if (open) motion.enter();

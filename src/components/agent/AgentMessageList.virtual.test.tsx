@@ -3,6 +3,7 @@ import { act, createRef, Profiler } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { AgentMessage } from '@/lib/types';
+import { useConversationHistoryStore } from '@/stores/conversationHistoryManager';
 import { useConversationStore } from '@/stores/conversationStore';
 import { useTaskStore } from '@/stores/taskStore';
 import { useTurnFoldStore } from '@/stores/turnFoldStore';
@@ -186,6 +187,24 @@ describe('real virtualizer integration', { timeout: 20_000 }, () => {
     await act(async () => handle.current!.scrollToBottom());
     await settle();
     expect(renderedIds()).toContain('m9999');
+  });
+
+  it('只读预览的翻页按钮只出现在对应快照，不能串到相同对话的实时消息流', async () => {
+    const snapshot = fixture(100);
+    useConversationHistoryStore.setState({
+      selectedConvId: 'test', messages: snapshot, hasLaterMessages: true,
+    });
+    try {
+      data = snapshot.slice();
+      await render();
+      expect(viewport.textContent).not.toContain('加载更新消息');
+      data = snapshot;
+      await render({ highlightMessageId: 'm48' });
+      expect(renderedIds()).toContain('m48');
+      expect(viewport.textContent).toContain('加载更新消息');
+    } finally {
+      await act(async () => useConversationHistoryStore.getState().reset());
+    }
   });
 
   it('restores tool expansion after a real virtual unmount without keeping all tools mounted', async () => {

@@ -1,5 +1,6 @@
+import { highlightPlainText } from './historyHighlight';
 import { Check, ChevronDown, Copy, Undo2 } from 'lucide-react';
-import { memo, useMemo, useState, useEffect, useRef, type ReactNode } from 'react';
+import { memo, useMemo, useState, useEffect, useRef } from 'react';
 import type { AgentMessage as AgentMessageType } from '@/lib/types';
 import UserMessageAttachments from './UserMessageAttachments';
 import SkillChips from './SkillChips';
@@ -31,34 +32,6 @@ interface Props {
   searchKeyword?: string;
   /** 触屏端无 hover：时间/撤回/复制操作行常显 */
   alwaysShowActions?: boolean;
-}
-
-function highlightPlainText(text: string, keyword?: string): ReactNode {
-  const q = keyword?.trim();
-  if (!q) return text;
-  const lower = text.toLowerCase();
-  const qLower = q.toLowerCase();
-  const parts: ReactNode[] = [];
-  let i = 0;
-  let key = 0;
-  while (i < text.length) {
-    const idx = lower.indexOf(qLower, i);
-    if (idx < 0) {
-      parts.push(text.slice(i));
-      break;
-    }
-    if (idx > i) parts.push(text.slice(i, idx));
-    parts.push(
-      <mark
-        key={key++}
-        className="rounded bg-indigo-400/30 text-indigo-100 px-0.5"
-      >
-        {text.slice(idx, idx + q.length)}
-      </mark>,
-    );
-    i = idx + q.length;
-  }
-  return parts.length ? parts : text;
 }
 
 const MARKDOWN_CLASS =
@@ -336,7 +309,7 @@ function AgentMessage({
           )
         ) : (
           <div className={MARKDOWN_CLASS}>
-            <MarkdownBody key={message.id} content={message.content} />
+            <MarkdownBody key={message.id} content={message.content} searchKeyword={searchKeyword} />
           </div>
         )}
       </div>
@@ -403,7 +376,7 @@ function JobNoticeCard({
   // 搜索命中的若是收起区里的字（比如 job_output），直接展开 —— 否则用户只看到
   // 一张高亮的卡片，找不到命中在哪。
   const keyword = searchKeyword?.trim().toLowerCase() ?? '';
-  const notesMatched = !!keyword && notesText.toLowerCase().includes(keyword);
+  const notesMatched = !!keyword && keyword.split(/\s+/).every(word => notesText.toLowerCase().includes(word));
   const [expanded, setExpanded] = useMessageViewState('notice-expanded', false);
   useEffect(() => {
     if (notesMatched) setExpanded(true);

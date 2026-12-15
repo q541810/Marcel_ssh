@@ -1,3 +1,4 @@
+import { highlightPlainText } from './historyHighlight';
 import { ArrowRight } from 'lucide-react';
 import { memo, useState, useEffect, useRef, useCallback } from 'react';
 import type { AgentMessage } from '@/lib/types';
@@ -24,6 +25,7 @@ import { useMessageViewState } from '@/hooks/messageViewState';
 interface Props {
   message: AgentMessage;
   autoExpand?: boolean;
+  searchKeyword?: string;
   /** Stable id for parent expand tracking (avoids inline closures). */
   messageId?: string;
   onExpandChange?: (messageId: string, expanded: boolean) => void;
@@ -75,7 +77,7 @@ function ApprovalMeta({
   );
 }
 
-function ToolCallCard({ message, autoExpand, messageId, onExpandChange }: Props) {
+function ToolCallCard({ message, autoExpand, searchKeyword, messageId, onExpandChange }: Props) {
   const [expanded, setExpanded] = useMessageViewState('tool-expanded', autoExpand ?? false);
   const previousAutoExpand = useRef(autoExpand);
   const wasExecutingRef = useRef(message.isExecuting);
@@ -435,7 +437,7 @@ function ToolCallCard({ message, autoExpand, messageId, onExpandChange }: Props)
                 </button>
               )}
               <pre className="text-meta text-fg-secondary whitespace-pre max-h-64 max-w-full overflow-x-auto overflow-y-auto font-mono leading-relaxed">
-                {tr.result || 'no output'}
+                {highlightPlainText(tr.result || 'no output', searchKeyword)}
               </pre>
             </div>
           )}

@@ -11,6 +11,11 @@ import type { AgentConversation, AgentTask } from "@/lib/types";
 
 type AgentHistoryDrawerProps = {
   presence: AnimatedPresence;
+  controls?: React.ReactNode;
+  children?: React.ReactNode;
+  expanded?: boolean;
+  onPreview?: (conv: AgentConversation) => void;
+  loading?: boolean;
   onClose: () => void;
   /** 本会话主对话列表（子agent对话不在列表展示：只通过主对话的 task 卡片进入/返回）。 */
   sessionConversations: AgentConversation[];
@@ -35,7 +40,7 @@ type DrawerMode = "active" | "archived";
 
 /** 历史会话抽屉：日期分组列表 + 行内重命名 / 置顶 / 归档；归档视图里恢复 / 永久删除。 */
 export function AgentHistoryDrawer({
-  presence,
+  presence, controls, children, expanded, onPreview, loading,
   onClose,
   sessionConversations,
   activeConversationId,
@@ -83,7 +88,7 @@ export function AgentHistoryDrawer({
       try {
         await onRename(editingConvId, trimmed);
       } catch (err) {
-        console.error("Failed to rename conversation:", err);
+        setError(getErrorMessage(err));
       }
     }
     setEditingConvId(null);
@@ -169,7 +174,7 @@ export function AgentHistoryDrawer({
       />
       <div
         onAnimationEnd={presence.onAnimationEnd}
-        className={`absolute top-0 right-0 h-full w-72 bg-surface-sunken border-l border-edge-subtle z-30 flex flex-col shadow-overlay ${
+        className={`absolute top-0 right-0 h-full max-w-full motion-safe:transition-[width] duration-200 ${expanded ? "w-[62rem]" : "w-[23rem]"} bg-surface-sunken border-l border-edge-subtle z-30 flex flex-col shadow-overlay ${
           presence.phase === "exit"
             ? "animate-slideOutRight"
             : "animate-slideInRight"
@@ -193,7 +198,7 @@ export function AgentHistoryDrawer({
             </h3>
           )}
           <div className="flex items-center gap-1">
-            {mode === "active" && (
+            {mode === "active" && !children && (
               <button
                 type="button"
                 onClick={() => switchMode("archived")}
@@ -221,7 +226,8 @@ export function AgentHistoryDrawer({
           </div>
         </div>
 
-        {mode === "archived" ? (
+        {mode === "active" && controls}
+        {children ?? (mode === "archived" ? (
           <div key="archived-body" className={`flex-1 overflow-y-auto p-2 space-y-1 ${viewEnter}`}>
             {archivedLoading && archivedConversations.length === 0 && (
               <div className="text-center text-fg-tertiary text-read mt-8">加载中…</div>
@@ -239,13 +245,13 @@ export function AgentHistoryDrawer({
                 key={conv.id}
                 className="group flex items-center gap-1 px-2 py-1.5 rounded-lg text-read text-fg hover:bg-state-soft/60"
               >
-                <div className="min-w-0 flex-1">
+                <button type="button" className="min-w-0 flex-1 text-left" onClick={()=>{ switchMode("active");onPreview?.(conv); }}>
                   <div className="truncate font-medium text-fg">{conv.title}</div>
                   <div className="text-caption text-fg-tertiary mt-0.5">
                     归档于{" "}
                     {new Date(conv.archivedAt ?? conv.updatedAt).toLocaleString()}
                   </div>
-                </div>
+                </button>
                 <button
                   type="button"
                   onClick={(e) => void handleUnarchive(e, conv.id)}
@@ -271,7 +277,7 @@ export function AgentHistoryDrawer({
           <div key="active-body" className={`flex-1 overflow-y-auto p-2 space-y-3 ${viewEnter}`}>
             {sessionConversations.length === 0 && (
               <div className="text-center text-fg-tertiary text-read mt-8">
-                <p>暂无历史会话</p>
+                <p>{loading ? "加载中…" : "暂无历史会话"}</p>
               </div>
             )}
             {groupedSessionConversations.map((group) => (
@@ -304,6 +310,7 @@ export function AgentHistoryDrawer({
                                 void handleSaveRename();
                               } else if (e.key === "Escape") {
                                 e.preventDefault();
+                                e.preventDefault();
                                 handleCancelRename();
                               }
                             }}
@@ -335,6 +342,7 @@ export function AgentHistoryDrawer({
                           >
                             <div className="min-w-0 flex-1">
                               <div className="truncate font-medium leading-snug">{conv.title}</div>
+                              {conv.preview && <div className="truncate text-meta text-fg-secondary mt-0.5">{conv.preview}</div>}
                               <div className="text-caption text-fg-tertiary mt-0.5">
                                 {conv.forkedFromId && <ForkMark />}
                                 {new Date(conv.updatedAt).toLocaleString()}
@@ -355,7 +363,7 @@ export function AgentHistoryDrawer({
                               // 后置失败就原地不动 —— 必须接住，否则是未处理拒绝
                               //（沿用重命名那一套：失败 console.error，图标不变）
                               onPin(conv.id, !conv.pinned).catch((err) => {
-                                console.error('Failed to toggle pin:', getErrorMessage(err));
+                                setError(getErrorMessage(err));
                               });
                             }}
                             className="p-1 rounded text-fg-tertiary hover:text-fg hover:bg-state-mid/80 transition-colors flex-shrink-0 opacity-0 group-hover:opacity-100"
@@ -394,7 +402,7 @@ export function AgentHistoryDrawer({
               </div>
             ))}
           </div>
-        )}
+        ))}
 
         {error && (
           <div

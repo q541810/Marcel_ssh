@@ -433,12 +433,14 @@ export default function App() {
 
   // 提问浮层的「跳转查看」：面板被收起时把它请出来（独占视图下无处可开，忽略）
   useEffect(() => {
-    const open = () => {
-      if (!agentPanelOpen && !isExclusive) persistWorkspaceLayout({ agentOpen: true });
+    const open = (event: Event) => {
+      const leave = (event as CustomEvent).detail?.leaveSettings && activeId === 'builtin.settings';
+      if (leave) setActiveId('builtin.sessions');
+      if (!agentPanelOpen && (!isExclusive || leave) && (!leave || !agentPrimary)) persistWorkspaceLayout({ agentOpen: true });
     };
     window.addEventListener(OPEN_AGENT_PANEL_EVENT, open);
     return () => window.removeEventListener(OPEN_AGENT_PANEL_EVENT, open);
-  }, [agentPanelOpen, isExclusive, persistWorkspaceLayout]);
+  }, [activeId, setActiveId, agentPanelOpen, agentPrimary, isExclusive, persistWorkspaceLayout]);
 
   /**
    * 把一次求解结果直接写到四块承载宽度的 DOM 上（不经过 React）。

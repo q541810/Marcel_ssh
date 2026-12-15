@@ -4,6 +4,6 @@
  */
 export const OPEN_AGENT_PANEL_EVENT = 'marcel:open-agent-panel';
 
-export function requestOpenAgentPanel(): void {
-  window.dispatchEvent(new Event(OPEN_AGENT_PANEL_EVENT));
+export function requestOpenAgentPanel(leaveSettings = false): void {
+  window.dispatchEvent(new CustomEvent(OPEN_AGENT_PANEL_EVENT, { detail: { leaveSettings } }));
 }

@@ -131,6 +131,7 @@ describe('MobileChatHistorySheet 归档', () => {
     expect(document.body.textContent).not.toContain('旧会话');
     expect(document.body.textContent).not.toContain('归档于');
 
+    await click(findButton('筛选'));
     await click(findButton('显示已归档'));
     expect(useConversationHistoryStore.getState().showArchived).toBe(true);
 
@@ -147,6 +148,7 @@ describe('MobileChatHistorySheet 归档', () => {
   it('点恢复调用 unarchive 并从归档分组消失', async () => {
     tauriMock.agentUnarchiveConversation.mockResolvedValue(undefined);
     await renderSheet();
+    await click(findButton('筛选'));
     await click(findButton('显示已归档'));
     await click(findButton('srv'));
 
@@ -160,6 +162,7 @@ describe('MobileChatHistorySheet 归档', () => {
   it('永久删除需要二次确认', async () => {
     tauriMock.agentDeleteConversation.mockResolvedValue(undefined);
     await renderSheet();
+    await click(findButton('筛选'));
     await click(findButton('显示已归档'));
     await click(findButton('srv'));
 

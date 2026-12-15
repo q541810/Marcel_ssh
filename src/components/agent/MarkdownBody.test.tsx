@@ -77,3 +77,22 @@ it('cancels queued work while hidden and requests only the latest content on ret
   await update(true, 'latest');
   expect(vi.mocked(markdownRenderManager.request).mock.calls[1][1]).toBe('latest');
 });
+
+it('高亮用户输入的多个字面词，保留 Markdown 结构，清空后不污染缓存', async () => {
+  const content = 'Nginx 匹配 [v1.2]';
+  const source = tree(content);
+  const renderSearch = async (query: string) => {
+    await act(async () => root.render(<MarkdownBody content={content} searchKeyword={query} />));
+  };
+  await renderSearch('nginx [v1.2]');
+  const calls = vi.mocked(markdownRenderManager.request).mock.calls;
+  await act(async () => calls[0][2](source, content));
+  expect(Array.from(host.querySelectorAll('p mark'), m => m.textContent)).toEqual(['Nginx','[v1.2]']);
+  expect(source).toEqual(tree(content));
+  await renderSearch('');
+  expect(host.querySelector('mark')).toBeNull();
+  expect(host.textContent).toBe(content);
+  await act(async () => root.render(<MarkdownBody sync content="**部署** [文档](https://example.com)" searchKeyword="部署 文档" />));
+  expect(host.querySelector('strong mark')?.textContent).toBe('部署');
+  expect(host.querySelector('a mark')?.textContent).toBe('文档');
+});

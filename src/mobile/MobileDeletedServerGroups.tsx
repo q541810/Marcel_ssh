@@ -88,7 +88,7 @@ export default function MobileDeletedServerGroups({
         const convs = orphanConversations[group.connectionId] ?? [];
         const hint = orphanGroupHint(group);
         return (
-          <div key={group.connectionId} className="mb-1">
+          <div key={group.connectionId} data-expanded-orphan={expanded || undefined} className="mb-1">
             <button
               type="button"
               onClick={() => onExpandedChange(expanded ? null : group.connectionId)}

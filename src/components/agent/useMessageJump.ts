@@ -25,6 +25,7 @@ const TOP_GAP = 12;
 
 interface Pending {
   readonly id: string;
+  readonly align: 'start' | 'match';
   readonly token: number;
 }
 
@@ -39,8 +40,8 @@ export function useMessageJump({ root, scrollRef, virtualizer, slots }: Options)
   const [pending, setPending] = useState<Pending | null>(null);
   const counter = useRef(0);
 
-  const start = useCallback((id: string) => {
-    setPending({ id, token: ++counter.current });
+  const start = useCallback((id: string, align: Pending['align'] = 'start') => {
+    setPending({ id, align, token: ++counter.current });
   }, []);
 
   // 放弃计时：目标一直没出现（被撤回、被别的变更顶掉……）就不再等
@@ -62,14 +63,16 @@ export function useMessageJump({ root, scrollRef, virtualizer, slots }: Options)
   useEffect(() => {
     if (!pending || slotIndex < 0) return;
     const { id, token } = pending;
+    const match = pending.align === 'match';
+    const align = match ? 'center' : 'start';
     let cancelled = false;
     let frame = 0;
 
-    if (virtualizer.current) virtualizer.current.scrollToIndex(slotIndex, { align: 'start' });
+    if (virtualizer.current) virtualizer.current.scrollToIndex(slotIndex, { align });
     else
       root.current
         ?.querySelector<HTMLElement>(`[data-message-id="${CSS.escape(id)}"]`)
-        ?.scrollIntoView?.({ block: 'start' });
+        ?.scrollIntoView?.({ block: align });
 
     let waited = 0;
     let settled = 0;
@@ -83,15 +86,33 @@ export function useMessageJump({ root, scrollRef, virtualizer, slots }: Options)
         if (waited > ALIGN_FRAMES * 3) finish();
         return;
       }
-      const delta = message.getBoundingClientRect().top - scroll.getBoundingClientRect().top - TOP_GAP;
-      if (Math.abs(delta) > 2) {
-        scroll.scrollBy({ top: delta });
+      // 搜索时居中展示上下文。单条回复长过一屏时，对齐到第一处高亮；
+      // 工具输出与代码块还有自己的滚动条，也需要露出命中的那一行。
+      const mark = match ? message.querySelector('mark') : null;
+      const nested = mark?.closest('pre');
+      const target = mark && (message.offsetHeight > scroll.clientHeight || nested) ? mark : message;
+      // 普通单行的中心由虚拟列表负责，只修正折叠组内的成员和超长正文里的词。
+      if (match && target === message && !message.closest('[data-virtual-row-collection]')) {
+        finish();
+        return;
+      }
+      const rect = target.getBoundingClientRect();
+      const viewport = scroll.getBoundingClientRect();
+      const gap = match ? Math.max(0, (viewport.height - rect.height) / 2) : TOP_GAP;
+      const delta = rect.top - viewport.top - gap;
+      if (Math.abs(delta) > 2 || (nested && waited === 1)) {
+        if (nested && mark && waited === 1) {
+          mark.scrollIntoView?.({ block: 'center', inline: 'nearest' });
+        } else if (match && virtualizer.current && viewport.height > 0) {
+          // 通过列表更新滚动目标，避免后续行高测量把视口拉回整条长消息的中点。
+          virtualizer.current.scrollTo(scroll.scrollTop + delta * scroll.clientHeight / viewport.height);
+        } else scroll.scrollBy?.({ top: delta });
         settled = 0;
       } else {
         settled += 1;
       }
-      if (settled >= 2 || waited >= ALIGN_FRAMES) {
-        flashElement(message);
+      if ((settled >= 2 && (!match || waited >= 6)) || waited >= ALIGN_FRAMES) {
+        if (!match) flashElement(message);
         finish();
       }
     };
@@ -101,11 +122,19 @@ export function useMessageJump({ root, scrollRef, virtualizer, slots }: Options)
       setPending((p) => (p?.token === token ? null : p));
     };
     frame = requestAnimationFrame(step);
+    const scroll = scrollRef.current;
+    // 用户已经开始阅读，停止后续测量校正。
+    if (match) {
+      scroll?.addEventListener('wheel', finish, { passive: true });
+      scroll?.addEventListener('touchstart', finish, { passive: true });
+    }
     return () => {
+      scroll?.removeEventListener('wheel', finish);
+      scroll?.removeEventListener('touchstart', finish);
       cancelled = true;
       cancelAnimationFrame(frame);
     };
   }, [pending, slotIndex, root, scrollRef, virtualizer]);
 
-  return start;
+  return { start, locatingMatch: pending?.align === 'match' };
 }
