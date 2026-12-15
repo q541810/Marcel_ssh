@@ -123,7 +123,7 @@ import MobileApp from './App';
 import { useSessionStore } from '@/stores/sessionStore';
 import { useSettingsStore } from '@/stores/settingsStore';
 import { useTransferStore } from '@/stores/transferStore';
-import { resetBackHandlers } from '@/lib/backHandler';
+import { getBackDiagnostics, resetBackHandlers } from '@/lib/backHandler';
 import { useFileClipboardStore } from '@/stores/fileClipboardStore';
 import { useFileNavStore } from '@/stores/fileNavStore';
 import { requestMobileTab } from '@/lib/mobileTabs';
@@ -632,6 +632,52 @@ describe('目录的压缩 / 重命名入口', () => {
     });
     await act(async () => {});
   }
+
+  it.each(['/home/user', '/'])('在 %s 长按目录后侧滑先退出选择模式', async (path) => {
+    setRememberedPath(path);
+    await mountFilesTab();
+    await longPress(DIR);
+    expect(container.textContent).toContain('已选 1 个');
+
+    await act(async () => {
+      window.__marcelBackStart?.(0, 100, 0);
+      expect(getBackDiagnostics().topHadPreview).toBe(false);
+      window.__marcelBackCancel?.();
+    });
+    expect(container.textContent).toContain('已选 1 个');
+
+    await act(async () => {
+      window.__marcelBackStart?.(0, 100, 0);
+      window.__marcelBackProgress?.(0.8, 0, 100, 200);
+      expect(window.__marcelHandleBack?.()).toBe(true);
+    });
+    expect(container.textContent).not.toContain('已选');
+    expect(mocks.sftpListDir).toHaveBeenLastCalledWith('s1', path);
+    expect(activeTabLabel()).toContain('文件');
+
+    await act(async () => {
+      expect(window.__marcelHandleBack?.()).toBe(true);
+    });
+    if (path === '/') {
+      expect(activeTabLabel()).toContain('终端');
+    } else {
+      expect(mocks.sftpListDir).toHaveBeenLastCalledWith('s1', '/home');
+    }
+  });
+
+  it('退出选择并打开重命名时，返回先关闭重命名面板', async () => {
+    await mountFilesTab();
+    await longPress(DIR);
+    await click(findButton('重命名'));
+    const dialog = document.body.querySelector('[role="dialog"]');
+    expect(dialog?.textContent).toContain('重命名');
+
+    await act(async () => {
+      expect(window.__marcelHandleBack?.()).toBe(true);
+    });
+    expect(dialog?.classList.contains('mobile-sheet-exit')).toBe(true);
+    expect(mocks.sftpListDir).toHaveBeenLastCalledWith('s1', '/home/user');
+  });
 
   it('长按目录 → 单选操作条给出「压缩」，打开的是该目录', async () => {
     await mountFilesTab();

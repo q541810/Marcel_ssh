@@ -625,31 +625,23 @@ export default function MobileFilesHost({
     navigateTo(parentPath(currentPath));
   }, [currentPath, navigateTo]);
 
-  // Android back gesture: when no sheet/editor is open (those register on top),
-  // swipe-back matches the path-bar "↑" — go to parent dir. At root we do not
-  // register, so the press falls through to App (switch tab / finish).
-  //
-  // 从对话定位过来时（返回条在），返回键先回对话——用户是从那儿来的，要去的也是那儿。
-  // 注册只有这一个 effect：两个 effect 各管一个的话，谁后注册谁在栈顶，目录一变顺序就乱。
+  const navigateBack = useMemo(() => {
+    if (returnTrip) return handleReturnTrip;
+    if (currentPath !== '/') return handleGoUp;
+    if (returnToSession && onFileSession) return () => onFileSession(returnToSession);
+    return null;
+  }, [returnTrip, handleReturnTrip, currentPath, handleGoUp, returnToSession, onFileSession]);
+
+  const canHandleBack = visible && !editorFile && !previewFile && emptyReason === 'ready';
   useEffect(() => {
-    if (!visible || editorFile || previewFile || emptyReason !== 'ready') return;
-    if (returnTrip) return registerBackHandler(handleReturnTrip, peekBackPreview());
-    if (currentPath === '/' && returnToSession && onFileSession)
-      return registerBackHandler(() => onFileSession(returnToSession), peekBackPreview());
-    if (currentPath === '/') return;
-    return registerBackHandler(handleGoUp, peekBackPreview());
-  }, [
-    visible,
-    editorFile,
-    previewFile,
-    emptyReason,
-    currentPath,
-    handleGoUp,
-    returnToSession,
-    onFileSession,
-    returnTrip,
-    handleReturnTrip,
-  ]);
+    if (canHandleBack && navigateBack) return registerBackHandler(navigateBack, peekBackPreview());
+  }, [canHandleBack, navigateBack]);
+
+  // 选择层盖在目录导航上。退出选择并打开面板时，目录层留在原位，面板优先返回。
+  // 导航目标变更会重新登记目录层，选择层也要跟着登记，维持这个顺序。
+  useEffect(() => {
+    if (canHandleBack && selectMode) return registerBackHandler(exitSelectMode);
+  }, [canHandleBack, selectMode, exitSelectMode, navigateBack]);
 
   // 离开文件页：返回条作废（下次来文件页不该还挂着一条陈旧的「返回对话」）。
   // 只在 visible 变化时跑：定位请求在页签切过来之前就可能已落地，不能因为它而误清。
