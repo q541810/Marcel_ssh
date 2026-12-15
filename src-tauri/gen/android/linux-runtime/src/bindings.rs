@@ -4,7 +4,7 @@ use crate::{image, process, server};
 
 use jni::{
     objects::{JObject, JString},
-    sys::{jint, jlong, jstring},
+    sys::{jint, jlong, jlongArray, jstring},
     JNIEnv,
 };
 use std::{
@@ -12,13 +12,17 @@ use std::{
     fs::File,
     io,
     os::{fd::FromRawFd, unix::net::UnixStream},
-    path::PathBuf,
-    sync::{Arc, Mutex, OnceLock},
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex},
 };
 use tokio::{runtime::Runtime, sync::watch};
 
-static RUNTIME: OnceLock<Runtime> = OnceLock::new();
-static SESSIONS: OnceLock<Mutex<HashMap<PathBuf, watch::Sender<bool>>>> = OnceLock::new();
+struct Sessions {
+    runtime: Runtime,
+    guests: HashMap<PathBuf, watch::Sender<bool>>,
+}
+
+static SESSIONS: Mutex<Option<Sessions>> = Mutex::new(None);
 
 fn input(env: &mut JNIEnv, value: &JString) -> io::Result<String> {
     env.get_string(value)
@@ -100,24 +104,29 @@ pub extern "system" fn Java_com_marcel_ssh_linux_LinuxService_nativeOpen(
             phone: (!phone.is_empty()).then_some(phone),
         });
         let mut registry = SESSIONS
-            .get_or_init(Default::default)
             .lock()
             .map_err(|_| io::Error::other("进程服务不可用"))?;
-        let stop = registry
-            .entry(guest.root.clone())
-            .or_insert_with(|| watch::channel(false).0)
-            .subscribe();
-        if *stop.borrow() {
-            return Err(io::Error::other("环境正在停止，请稍后重试"));
-        }
-        let rt = RUNTIME.get_or_init(|| {
-            tokio::runtime::Builder::new_multi_thread()
+        let sessions = registry.get_or_insert_with(|| Sessions {
+            runtime: tokio::runtime::Builder::new_multi_thread()
                 .worker_threads(2)
                 .enable_all()
                 .build()
-                .expect("runtime")
+                .expect("runtime"),
+            guests: HashMap::new(),
         });
-        rt.spawn(server::serve(guest, socket, stop));
+        let signal = sessions
+            .guests
+            .entry(guest.root.clone())
+            .or_insert_with(|| watch::channel(false).0);
+        if *signal.borrow() {
+            if signal.receiver_count() != 0 {
+                return Err(io::Error::other("环境正在停止，请稍后重试"));
+            }
+            *signal = watch::channel(false).0;
+        }
+        sessions
+            .runtime
+            .spawn(server::serve(guest, socket, signal.subscribe()));
         Ok(())
     })();
     result(&mut env, status)
@@ -132,24 +141,37 @@ pub extern "system" fn Java_com_marcel_ssh_linux_LinuxService_nativeStop(
     let status = (|| {
         let root = PathBuf::from(input(&mut env, &root)?);
         let mut registry = SESSIONS
-            .get_or_init(Default::default)
             .lock()
             .map_err(|_| io::Error::other("进程服务不可用"))?;
-        if let Some(signal) = registry.get(&root) {
+        let Some(sessions) = registry.as_mut() else {
+            return Ok(());
+        };
+        if let Some(signal) = sessions.guests.get(&root) {
             // A timeout leaves the drain in the registry for a subsequent stop.
             signal.send_replace(true);
-            if let Some(rt) = RUNTIME.get() {
-                rt.block_on(async {
-                    tokio::time::timeout(std::time::Duration::from_secs(5), signal.closed())
-                        .await
-                        .map_err(|_| io::Error::other("仍有任务正在结束，请稍后再试"))
-                })?;
-            }
-            registry.remove(&root);
+            sessions.runtime.block_on(async {
+                tokio::time::timeout(std::time::Duration::from_secs(5), signal.closed())
+                    .await
+                    .map_err(|_| io::Error::other("仍有任务正在结束，请稍后再试"))
+            })?;
+            sessions.guests.remove(&root);
         }
         Ok(())
     })();
     result(&mut env, status)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_marcel_ssh_linux_LinuxService_nativeClose(_: JNIEnv, _: JObject) {
+    // Android may keep the package cached for its DocumentsProvider after the
+    // service ends. Release the guest workers without killing the provider.
+    if let Some(sessions) = SESSIONS
+        .lock()
+        .ok()
+        .and_then(|mut registry| registry.take())
+    {
+        sessions.runtime.shutdown_background();
+    }
 }
 
 #[no_mangle]
@@ -190,6 +212,32 @@ pub extern "system" fn Java_com_marcel_ssh_linux_LinuxService_nativeSize(
     root: JString,
 ) -> jlong {
     input(&mut env, &root)
-        .map(|p| image::size(std::path::Path::new(&p)) as jlong)
+        .map(|p| image::size(Path::new(&p)) as jlong)
         .unwrap_or(-1)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_marcel_ssh_linux_LinuxService_nativeStorageUsage(
+    mut env: JNIEnv,
+    _: JObject,
+    guests: JString,
+    temp: JString,
+) -> jlongArray {
+    let result = (|| {
+        let guests: String = env.get_string(&guests)?.into();
+        let temp: String = env.get_string(&temp)?.into();
+        let (guest_bytes, guest_partial) = image::measure(Path::new(&guests));
+        let (temp_bytes, temp_partial) = image::measure(Path::new(&temp));
+        let bytes = guest_bytes
+            .saturating_add(temp_bytes)
+            .min(jlong::MAX as u64);
+        let result = env.new_long_array(2)?;
+        env.set_long_array_region(
+            &result,
+            0,
+            &[bytes as jlong, jlong::from(guest_partial || temp_partial)],
+        )?;
+        Ok::<_, jni::errors::Error>(result.into_raw())
+    })();
+    result.unwrap_or(std::ptr::null_mut())
 }

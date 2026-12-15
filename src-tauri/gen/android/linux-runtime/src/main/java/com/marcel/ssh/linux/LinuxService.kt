@@ -16,6 +16,7 @@ class LinuxService : Service() {
     private enum class Foreground { OFF, CONNECTED, WORKING }
     private var foreground = Foreground.OFF
     private val manualLinks = mutableSetOf<IBinder>()
+    private val guestHosts = mutableMapOf<String, GuestHost>()
     private val measuring = mutableSetOf<String>()
     // Returned only with the signed socket. Stale SFTP channels must not
     // rename files after a guest was stopped and mounted again.
@@ -29,12 +30,30 @@ class LinuxService : Service() {
 
     override fun onBind(intent: Intent): IBinder = endpoint
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int) = START_NOT_STICKY
-    override fun onDestroy() {
+    override fun onDestroy() = synchronized(this) {
+        guestHosts.keys.toList().forEach(::forgetHost)
+        nativeClose()
         disk.shutdown()
         super.onDestroy()
     }
 
     private val endpoint = Endpoint()
+
+    private inner class GuestHost(val id: String, val binder: IBinder) : IBinder.DeathRecipient {
+        override fun binderDied() {
+            synchronized(this@LinuxService) {
+                if (guestHosts[id] === this) {
+                    runCatching { stopGuest(id, hostExited = true) }.onFailure {
+                        android.util.Log.w("MarcelLinux", "Failed to save guest state after host exit")
+                    }
+                }
+            }
+        }
+    }
+
+    private fun forgetHost(id: String) {
+        guestHosts.remove(id)?.let { runCatching { it.binder.unlinkToDeath(it, 0) } }
+    }
 
     internal inner class Endpoint : Binder() {
         // Only ConnectActivity in this process can call these methods. An
@@ -64,10 +83,15 @@ class LinuxService : Service() {
             val identity = clearCallingIdentity()
             val result = try {
                 val request = JSONObject(data.readString() ?: error("请求为空"))
+                val action = request.getString("action")
+                if (action != "status") {
+                    require(request.optInt("protocol") in Wire.MIN..Wire.MAX) { "请更新需要升级的一方后重试" }
+                }
                 val file = if (data.readInt() == 1) data.readFileDescriptor() else null
                 file.use {
-                    val completion = if (data.dataAvail() > 0) data.readStrongBinder() else null
-                    transactGuest(request, it, completion)
+                    val callback = if (data.dataAvail() > 0) data.readStrongBinder() else null
+                    if (action == Wire.STORAGE_USAGE) storageUsage()
+                    else transactGuest(action, request, it, callback)
                 }
             } catch (e: Exception) {
                 JSONObject().put("error", e.message ?: "无法访问本机环境").toString()
@@ -81,10 +105,8 @@ class LinuxService : Service() {
     }
 
     @Synchronized
-    private fun transactGuest(request: JSONObject, file: ParcelFileDescriptor?, completion: IBinder?): String {
-        val action = request.getString("action")
+    private fun transactGuest(action: String, request: JSONObject, file: ParcelFileDescriptor?, callback: IBinder?): String {
         if (action == "status") return snapshot().toString()
-        require(request.optInt("protocol") in Wire.MIN..Wire.MAX) { "请更新需要升级的一方后重试" }
         val id = if (action in listOf("create", "restore")) guests.new(request) else request.getString("id")
         val guest = guests.item(id)
         val phase = guest.getString("phase")
@@ -94,23 +116,7 @@ class LinuxService : Service() {
             "open" -> {
                 check(guests.ready(id) && root.isDirectory) { "环境还未就绪" }
                 checkNotNull(file)
-                val phone = if (guest.optBoolean("phoneMounted")) PhoneMount.prepare(this, root) else ""
-                check(temp.isDirectory || temp.mkdirs()) { "无法创建临时目录" }
-                if (phase != "running") guests.configureDns(root)
-                guests.phase(id, "running")
-                try {
-                    updateForeground()
-                    val timezone = java.util.TimeZone.getDefault().id
-                    checkNative(nativeOpen(root.path, temp.path, applicationInfo.nativeLibraryDir, timezone, phone, file.detachFd()))
-                    if (phone.isNotEmpty()) {
-                        val key = phoneSessions.getOrPut(id) { UUID.randomUUID().toString() }
-                        return JSONObject().put("phoneSession", key).toString()
-                    }
-                } catch (e: Exception) {
-                    guests.phase(id, phase)
-                    updateForeground()
-                    throw e
-                }
+                openGuest(id, guest, root, temp, file, callback)?.let { return it.toString() }
             }
             "renamePhone" -> {
                 check(phase == "running" && guest.optBoolean("phoneMounted") &&
@@ -120,17 +126,7 @@ class LinuxService : Service() {
             }
             "stop" -> {
                 check(phase == "running") { "环境尚未运行" }
-                guests.phase(id, "stopping")
-                try {
-                    checkNative(nativeStop(root.path))
-                    phoneSessions.remove(id)
-                    guests.phase(id, "stopped")
-                    // The last byte count may predate a transfer or package install.
-                    runCatching { measure(id, guest, root) }
-                } catch (e: Exception) {
-                    guests.phase(id, "running")
-                    throw e
-                } finally { updateForeground() }
+                stopGuest(id)
             }
             "rename" -> guests.rename(id, request.getString("name"))
             "showDocuments", "shareFolder" -> guests.changeSharing(id, request)
@@ -161,7 +157,7 @@ class LinuxService : Service() {
                         try {
                             descriptor.use { operate(id, action, it) }
                         } finally {
-                            if (completion != null) acknowledge(completion)
+                            if (action == "backup" && callback != null) acknowledge(callback)
                         }
                     }
                 } catch (e: Exception) {
@@ -174,6 +170,61 @@ class LinuxService : Service() {
             else -> error("此版本不支持该操作")
         }
         return snapshot().put("changedId", id).toString()
+    }
+
+    private fun openGuest(
+        id: String, guest: JSONObject, root: File, temp: File, file: ParcelFileDescriptor, owner: IBinder?,
+    ): JSONObject? {
+        // A quick relaunch can reach the service before the old death callback.
+        if (owner != null && guestHosts[id]?.let { it.binder != owner } == true) stopGuest(id, hostExited = true)
+        val phase = guest.getString("phase")
+        val phone = if (guest.optBoolean("phoneMounted")) PhoneMount.prepare(this, root) else ""
+        check(temp.isDirectory || temp.mkdirs()) { "无法创建临时目录" }
+        if (phase != "running") guests.configureDns(root)
+        if (owner != null && id !in guestHosts) {
+            val host = GuestHost(id, owner)
+            owner.linkToDeath(host, 0)
+            guestHosts[id] = host
+        }
+        try {
+            guests.phase(id, "running")
+            updateForeground()
+            val timezone = java.util.TimeZone.getDefault().id
+            checkNative(nativeOpen(root.path, temp.path, applicationInfo.nativeLibraryDir, timezone, phone, file.detachFd()))
+        } catch (e: Exception) {
+            if (phase != "running") forgetHost(id)
+            guests.phase(id, phase)
+            updateForeground()
+            throw e
+        }
+        if (phone.isEmpty()) return null
+        return JSONObject().put("phoneSession", phoneSessions.getOrPut(id) { UUID.randomUUID().toString() })
+    }
+
+    private fun stopGuest(id: String, hostExited: Boolean = false) {
+        val root = guests.root(id)
+        if (!hostExited) guests.phase(id, "stopping")
+        try {
+            val error = nativeStop(root.path)
+            if (!hostExited && error.isNotEmpty()) {
+                guests.phase(id, "running")
+                checkNative(error)
+            }
+            forgetHost(id)
+            phoneSessions.remove(id)
+            guests.phase(id, if (error.isEmpty()) "stopped" else "interrupted", error)
+            // A manual stop refreshes size in the open UI. Avoid walking the tree on host exit.
+            if (!hostExited) runCatching { measure(id, guests.item(id), root) }
+        } finally { updateForeground() }
+    }
+
+    // Runs on the Binder worker without holding the environment lifecycle lock.
+    private fun storageUsage(): String {
+        val (bytes, partial) = nativeStorageUsage(
+            DataSourceId.GUESTS.directory(filesDir).path,
+            DataSourceId.TEMP.directory(cacheDir).path,
+        )
+        return JSONObject().put("bytes", bytes).put("partial", partial != 0L).toString()
     }
 
     private fun measure(id: String, guest: JSONObject, root: File) {
@@ -308,6 +359,8 @@ class LinuxService : Service() {
 
     private external fun nativeOpen(root: String, tmp: String, lib: String, timezone: String, phone: String, fd: Int): String
     private external fun nativeStop(root: String): String
+    private external fun nativeClose()
     private external fun nativeImage(action: String, root: String, fd: Int, offset: Long, length: Long): String
     private external fun nativeSize(root: String): Long
+    private external fun nativeStorageUsage(guests: String, temp: String): LongArray
 }

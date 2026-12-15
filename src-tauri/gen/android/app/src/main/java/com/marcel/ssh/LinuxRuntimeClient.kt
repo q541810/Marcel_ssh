@@ -19,6 +19,11 @@ internal class LinuxRuntimeClient(
     private val foreground: LinuxForegroundLink,
     private val phoneFolders: PhoneFolders,
 ) {
+    private companion object {
+        // Activity recreation must not stop a guest while the host process is alive.
+        val processOwner = Binder()
+    }
+
     private val pm = app.packageManager
     private val flags = PackageManager.GET_META_DATA or if (Build.VERSION.SDK_INT >= 28)
         PackageManager.GET_SIGNING_CERTIFICATES else PackageManager.GET_SIGNATURES
@@ -168,7 +173,7 @@ internal class LinuxRuntimeClient(
         if (action == "open") {
             val pair = ParcelFileDescriptor.createSocketPair()
             pair[0].use { client ->
-                val opened = pair[1].use { service -> call(binder, input, service) }
+                val opened = pair[1].use { service -> call(binder, input, service, processOwner) }
                 return JSONObject().put("phoneSession", opened.opt("phoneSession"))
                     .put("fd", client.detachFd())
             }
@@ -227,7 +232,7 @@ internal class LinuxRuntimeClient(
         }
     }
 
-    private fun call(service: IBinder, input: JSONObject, file: ParcelFileDescriptor?, completion: IBinder? = null): JSONObject {
+    private fun call(service: IBinder, input: JSONObject, file: ParcelFileDescriptor?, callback: IBinder? = null): JSONObject {
         val data = Parcel.obtain()
         val output = Parcel.obtain()
         try {
@@ -235,7 +240,7 @@ internal class LinuxRuntimeClient(
             data.writeString(input.toString())
             data.writeInt(if (file == null) 0 else 1)
             if (file != null) data.writeFileDescriptor(file.fileDescriptor)
-            if (completion != null) data.writeStrongBinder(completion)
+            if (callback != null) data.writeStrongBinder(callback)
             check(service.transact(Wire.TRANSACTION, data, output, 0)) { "组件不支持本次请求，请检查更新" }
             output.readException()
             val response = JSONObject(checkNotNull(output.readString()))

@@ -139,21 +139,40 @@ fn unpack(root: &Path, file: impl Read) -> io::Result<()> {
 }
 
 pub fn size(root: &Path) -> u64 {
-    let mut bytes = 0;
+    measure(root).0
+}
+
+pub fn measure(root: &Path) -> (u64, bool) {
+    let mut bytes = 0u64;
+    let mut partial = false;
     let mut stack = vec![root.to_owned()];
     while let Some(path) = stack.pop() {
-        let Ok(stat) = path.symlink_metadata() else {
-            continue;
+        let stat = match path.symlink_metadata() {
+            Ok(stat) => stat,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
+            Err(_) => {
+                partial = true;
+                continue;
+            }
         };
         if stat.is_dir() {
-            if let Ok(dir) = path.read_dir() {
-                stack.extend(dir.flatten().map(|e| e.path()));
+            match path.read_dir() {
+                Ok(entries) => {
+                    for entry in entries {
+                        match entry {
+                            Ok(child) => stack.push(child.path()),
+                            Err(_) => partial = true,
+                        }
+                    }
+                }
+                Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+                Err(_) => partial = true,
             }
         } else {
-            bytes += stat.len();
+            bytes = bytes.saturating_add(stat.len());
         }
     }
-    bytes
+    (bytes, partial)
 }
 
 #[cfg(test)]
@@ -171,6 +190,25 @@ mod tests {
         let mut data = Vec::new();
         backup(&base, &mut data).unwrap();
         data
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn measuring_guest_files_does_not_follow_symlinks() {
+        let temp = tempfile::tempdir().unwrap();
+        let guest = temp.path().join("guest");
+        let phone = temp.path().join("phone");
+        fs::create_dir(&guest).unwrap();
+        fs::create_dir(&phone).unwrap();
+        fs::write(guest.join("guest-file"), [0; 7]).unwrap();
+        fs::write(phone.join("phone-file"), [0; 1000]).unwrap();
+        let link = guest.join("phone");
+        std::os::unix::fs::symlink(&phone, &link).unwrap();
+        assert_eq!(
+            measure(&guest),
+            (7 + link.symlink_metadata().unwrap().len(), false)
+        );
+        assert_eq!(measure(&guest.join("missing")), (0, false));
     }
 
     #[test]
