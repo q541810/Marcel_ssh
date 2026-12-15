@@ -45,9 +45,10 @@ type State = {
   error?: string;
   refreshError?: string;
   sheet: boolean;
+  sheetEnvId?: string;
   services: Record<string, string[]>;
   busy: boolean;
-  show: (sheet: boolean) => void;
+  show: (sheet: boolean, envId?: string) => void;
   refresh: () => Promise<void>;
   control: (request: LinuxControl) => Promise<LinuxRuntime | undefined>;
   package: (action: LinuxPackageAction, uri?: string) => Promise<LinuxPackage | undefined>;
@@ -60,7 +61,8 @@ export const useLinuxStore = create<State>((set, get) => ({
   sheet: false,
   services: {},
   busy: false,
-  show: (sheet) => set({ sheet }),
+  // 关闭动画期间保持原面板的内容，下次打开时再切换目标。
+  show: (sheet, sheetEnvId) => set(sheet ? { sheet, sheetEnvId } : { sheet }),
   refresh: async () => {
     if (get().busy) return;
     const ticket = ++revision;

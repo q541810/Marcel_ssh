@@ -12,6 +12,7 @@ import {
   SquareTerminal,
 } from 'lucide-react';
 import { openExternalLink } from '@/lib/externalLinks';
+import { UNGROUPED_NAME } from '@/lib/connectionOrder';
 import { getErrorMessage } from '@/lib/errors';
 import { formatSize, isDialogCancelled } from '@/lib/sftp-helpers';
 import { withForegroundKeepAlive } from '@/lib/mobileBridge';
@@ -20,6 +21,8 @@ import { canOpenLinux, useLinuxStore } from '@/stores/linuxStore';
 import { useSessionStore } from '@/stores/sessionStore';
 import { useSettingsStore } from '@/stores/settingsStore';
 import { environmentStatus } from './sessionUi';
+import { setLinuxGroup, useLinuxPositions } from './mobileConnectionOrder';
+import { LinuxGroupField } from './MobileLinuxEntry';
 import MobileLinuxSharing from './MobileLinuxSharing';
 import MobilePhoneFolders from './MobilePhoneFolders';
 import MobileSheet from './ui/MobileSheet';
@@ -42,20 +45,54 @@ const messages: Partial<Record<LinuxRuntime['state'], string>> = {
 
 type Dialog =
   | { type: 'new' | 'uninstall' | 'phone' }
-  | { type: 'options' | 'rename' | 'stop' | 'delete' | 'sharing'; env: LinuxEnvironment };
+  | { type: 'options' | 'rename' | 'stop' | 'delete' | 'sharing' | 'group'; env: LinuxEnvironment };
+
+function EnvironmentSummary({ env }: { env: LinuxEnvironment }) {
+  const measuring = useLinuxStore((s) => s.runtime?.measuring?.includes(env.id));
+  return (
+    <div className="mt-0.5 text-meta text-fg-tertiary">
+      <span className={env.phase === 'running' ? 'text-emerald-400' : ''}>
+        {environmentStatus(env)}
+      </span>
+      {measuring ? (
+        <span> · 正在统计…</span>
+      ) : (
+        env.bytes != null && <span> · {formatSize(env.bytes)}</span>
+      )}
+    </div>
+  );
+}
 
 export function MobileLinuxSheet() {
   const sheet = useLinuxStore((s) => s.sheet);
+  const target = useLinuxStore((s) =>
+    s.runtime?.state === 'ready' && s.sheetEnvId
+      ? s.runtime.environments?.find((env) => env.id === s.sheetEnvId)
+      : undefined,
+  );
   return (
-    <MobileSheet title="本机 Linux" open={sheet} onClose={() => useLinuxStore.getState().show(false)}>
-      <div className="px-3 pb-4">
-        <MobileLinuxManager />
+    <MobileSheet
+      title={
+        target ? (
+          <>
+            <div className="truncate">{target.name}</div>
+            <EnvironmentSummary env={target} />
+          </>
+        ) : (
+          '本机 Linux'
+        )
+      }
+      open={sheet}
+      onClose={() => useLinuxStore.getState().show(false)}
+    >
+      <div className={target ? undefined : 'px-3 pb-4'}>
+        <MobileLinuxManager key={target?.id} target={target} />
       </div>
     </MobileSheet>
   );
 }
 
-export function MobileLinuxManager() {
+export function MobileLinuxManager({ target }: { target?: LinuxEnvironment } = {}) {
   const {
     runtime,
     apk,
@@ -72,8 +109,10 @@ export function MobileLinuxManager() {
   const sessions = useSessionStore((s) => s.sessions);
   const [dialog, setDialog] = useState<Dialog>();
   const [name, setName] = useState('');
+  const [group, setGroup] = useState('');
   const [hint, setHint] = useState('');
-  const id = dialog && 'env' in dialog ? dialog.env.id : null;
+  const id = dialog && 'env' in dialog ? dialog.env.id : target?.id;
+  const currentGroup = useLinuxPositions((positions) => positions.find((p) => p.id === id)?.group);
   const selected = runtime?.environments?.find((e) => e.id === id);
   const close = () => setDialog(undefined);
   const envs = runtime?.environments ?? [];
@@ -94,8 +133,8 @@ export function MobileLinuxManager() {
   ).length;
   useEffect(() => {
     void refresh();
-    void packageAction('status');
-  }, [refresh, packageAction]);
+    if (!target?.id) void packageAction('status');
+  }, [refresh, packageAction, target?.id]);
 
   async function pick(kind: 'backup' | 'restore' | 'import', env?: LinuxEnvironment) {
     close();
@@ -123,6 +162,7 @@ export function MobileLinuxManager() {
 
   function edit(env?: LinuxEnvironment) {
     setName(env?.name ?? '');
+    setGroup('');
     setDialog(env ? { type: 'rename', env } : { type: 'new' });
   }
   async function submit() {
@@ -131,11 +171,88 @@ export function MobileLinuxManager() {
         ? { action: 'rename' as const, id: dialog.env.id, name: name.trim() }
         : { action: 'create' as const, name: name.trim() };
     close();
-    await control(request);
+    const changed = await control(request);
+    if (request.action === 'create' && changed?.changedId) setLinuxGroup(changed.changedId, group);
   }
 
-  const notice = refreshError || error || hint || (!unreachable && apk.message);
+  const notice = refreshError || error || hint || (!target && !unreachable && apk.message);
   const allowPackage = installed || runtime?.state === 'missing' || runtime?.state === 'runtimeUpdate';
+  const options = selected && (
+    <div className="px-2 pb-4">
+      {target?.message && (
+        <p className="break-words px-3 py-2 text-meta text-fg-secondary">{target.message}</p>
+      )}
+      <button
+        className={row}
+        onClick={() => {
+          setGroup(currentGroup ?? '');
+          setDialog({ type: 'group', env: selected });
+        }}
+      >
+        <span className="shrink-0">分组</span>
+        <span className="ml-auto truncate text-meta text-fg-tertiary">
+          {currentGroup ?? UNGROUPED_NAME}
+        </span>
+      </button>
+      {canOpenLinux(selected) && (
+        <>
+          <button className={row} onClick={() => edit(selected)}>
+            重命名
+          </button>
+          {fileSharing && (
+            <button className={row} onClick={() => setDialog({ type: 'sharing', env: selected })}>
+              <FolderOpen size={16} />
+              文件共享与挂载
+            </button>
+          )}
+          {runtime?.defaultId !== selected.id && (
+            <button
+              className={row}
+              onClick={() => {
+                close();
+                void control({ action: 'default', id: selected.id });
+              }}
+            >
+              设为默认环境
+            </button>
+          )}
+          <button
+            className={row}
+            onClick={() => {
+              close();
+              void control({ action: 'measure', id: selected.id });
+            }}
+          >
+            重新计算空间占用
+          </button>
+          {selected.phase === 'running' ? (
+            <button
+              className={`${row} text-amber-400`}
+              onClick={() => setDialog({ type: 'stop', env: selected })}
+            >
+              停止环境
+            </button>
+          ) : (
+            backups && (
+              <button className={row} onClick={() => void pick('backup', selected)}>
+                <Download size={16} />
+                备份到手机
+              </button>
+            )
+          )}
+        </>
+      )}
+      {(selected.phase === 'failed' || (canOpenLinux(selected) && selected.phase !== 'running')) && (
+        <button
+          className={`${row} text-red-400`}
+          onClick={() => setDialog({ type: 'delete', env: selected })}
+        >
+          删除环境
+        </button>
+      )}
+    </div>
+  );
+
   return (
     <div className="flex flex-col gap-3">
       {notice && (
@@ -143,7 +260,8 @@ export function MobileLinuxManager() {
           {notice}
         </div>
       )}
-      {installed && (
+      {target && options}
+      {!target && installed && (
         <>
           <div className="flex items-center justify-between gap-2 px-1">
             <h3 className="text-body font-semibold">我的环境</h3>
@@ -176,16 +294,7 @@ export function MobileLinuxManager() {
                           </span>
                         )}
                       </div>
-                      <div className="mt-0.5 text-meta text-fg-tertiary">
-                        <span className={running ? 'text-emerald-400' : ''}>
-                          {environmentStatus(env)}
-                        </span>
-                        {runtime.measuring?.includes(env.id) ? (
-                          <span> · 正在统计…</span>
-                        ) : (
-                          env.bytes != null && <span> · {formatSize(env.bytes)}</span>
-                        )}
-                      </div>
+                      <EnvironmentSummary env={env} />
                     </div>
                     {canOpen && (
                       <button
@@ -247,7 +356,7 @@ export function MobileLinuxManager() {
         </>
       )}
 
-      {(installed || runtime?.hasPhoneFolders) && (
+      {!target && (installed || runtime?.hasPhoneFolders) && (
         <button className={`${row} bg-surface-raised`} onClick={() => setDialog({ type: 'phone' })}>
           <FolderOpen size={17} className="text-indigo-400" />
           常用手机文件夹
@@ -255,7 +364,7 @@ export function MobileLinuxManager() {
       )}
       {dialog?.type === 'phone' && <MobilePhoneFolders onClose={close} revokeOnly={!installed} />}
       {dialog?.type === 'sharing' && <MobileLinuxSharing id={dialog.env.id} onClose={close} />}
-      <section className="space-y-3 rounded-xl bg-surface-raised p-4">
+      {!target && <section className="space-y-3 rounded-xl bg-surface-raised p-4">
         <div className="flex items-center gap-2">
           <HardDrive size={19} className="text-indigo-400" />
           <h3 className="min-w-0 flex-1 text-body font-medium">
@@ -398,8 +507,8 @@ export function MobileLinuxManager() {
             重试
           </button>
         )}
-      </section>
-      {installed && (
+      </section>}
+      {!target && installed && (
         <button
           className="pressable py-2 text-meta text-red-400"
           onClick={() => setDialog({ type: 'uninstall' })}
@@ -413,66 +522,27 @@ export function MobileLinuxManager() {
         onClose={close}
         title={selected?.name}
       >
-        {selected && (
-          <div className="px-2 pb-4">
-            {canOpenLinux(selected) && (
-              <>
-                <button className={row} onClick={() => edit(selected)}>
-                  重命名
-                </button>
-                {fileSharing && (
-                  <button className={row} onClick={() => setDialog({ type: 'sharing', env: selected })}>
-                    <FolderOpen size={16} />
-                    文件共享与挂载
-                  </button>
-                )}
-                {runtime?.defaultId !== selected.id && (
-                  <button
-                    className={row}
-                    onClick={() => {
-                      close();
-                      void control({ action: 'default', id: selected.id });
-                    }}
-                  >
-                    设为默认环境
-                  </button>
-                )}
-                <button
-                  className={row}
-                  onClick={() => {
-                    close();
-                    void control({ action: 'measure', id: selected.id });
-                  }}
-                >
-                  重新计算空间占用
-                </button>
-                {selected.phase === 'running' ? (
-                  <button
-                    className={`${row} text-amber-400`}
-                    onClick={() => setDialog({ type: 'stop', env: selected })}
-                  >
-                    停止环境
-                  </button>
-                ) : (
-                  backups && (
-                    <button className={row} onClick={() => void pick('backup', selected)}>
-                      <Download size={16} />
-                      备份到手机
-                    </button>
-                  )
-                )}
-              </>
-            )}
-            {selected.phase !== 'running' && (
-              <button
-                className={`${row} text-red-400`}
-                onClick={() => setDialog({ type: 'delete', env: selected })}
-              >
-                删除环境
-              </button>
-            )}
-          </div>
-        )}
+        {options}
+      </MobileSheet>
+      <MobileSheet
+        open={dialog?.type === 'group' && !!selected}
+        onClose={close}
+        title="调整分组"
+      >
+        <form
+          className="flex flex-col gap-3 px-4 pb-4"
+          onSubmit={(event) => {
+            event.preventDefault();
+            if (!selected) return;
+            setLinuxGroup(selected.id, group);
+            close();
+            if (target) useLinuxStore.getState().show(false);
+          }}
+        >
+          <LinuxGroupField value={group} onChange={setGroup} />
+          <p className="text-meta text-fg-tertiary">分组和排序只保存在这台手机上。</p>
+          <button className={primary}>保存</button>
+        </form>
       </MobileSheet>
       <MobileSheet
         open={dialog?.type === 'new' || dialog?.type === 'rename'}
@@ -487,12 +557,13 @@ export function MobileLinuxManager() {
           }}
         >
           <input
-            className="field h-11 px-3 text-body"
+            className="field rounded-lg px-3 py-2.5 text-body"
             aria-label="环境名称"
             placeholder="Debian"
             value={name}
             onChange={(e) => setName(e.target.value)}
           />
+          {dialog?.type === 'new' && <LinuxGroupField value={group} onChange={setGroup} />}
           {dialog?.type === 'new' && (
             <p className="text-meta leading-relaxed text-fg-tertiary">
               将使用独立的文件目录，初始约占 150 MB。PRoot 不是安全沙箱，请只运行可信程序。

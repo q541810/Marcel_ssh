@@ -1,16 +1,6 @@
-import { useEffect, useState } from 'react';
-import {
-  ArrowLeft,
-  Bookmark,
-  Loader2,
-  Pencil,
-  Plus,
-  Server,
-  Trash2,
-  WifiOff,
-} from 'lucide-react';
+import { useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { ArrowLeft, Loader2, Plus, WifiOff } from 'lucide-react';
 import { useConnectionStore } from '@/stores/connectionStore';
-import { useSessionStore } from '@/stores/sessionStore';
 import { useSettingsStore } from '@/stores/settingsStore';
 import { usePrivacyMode } from '@/hooks/usePrivacyMode';
 import { useCardReveal } from '@/hooks/useCardReveal';
@@ -20,15 +10,13 @@ import {
   isKeepAliveTipDismissed,
 } from '@/lib/keepAliveTip';
 import MobileKeepAliveTipCard from './MobileKeepAliveTipCard';
-import { isDebugConnection } from '@/lib/debugServer';
 import { formatConnLabel } from '@/lib/privacy';
-import RemotePlatformBadge from '@/components/connection/RemotePlatformBadge';
 import type { SavedConnection } from '@/lib/types';
-import { openMemorySettings } from '@/stores/memoryNav';
 import { useMemoryStore } from '@/stores/memoryStore';
 import { useHostMemoryCount } from '@/components/memory/useHostMemoryCount';
 import { useConnectionConversationCount } from '@/hooks/useConnectionConversationCount';
 import { orphanRetentionNote } from '@/lib/orphanConversations';
+import { groupNameOf } from '@/lib/connectionOrder';
 import {
   loadCollapsedGroups,
   removeCollapsedGroup,
@@ -36,17 +24,18 @@ import {
   toggledCollapsedGroups,
 } from '@/lib/connectionGroups';
 import {
-  groupConnections,
-  toOrderEntries,
-} from '@/lib/connectionOrder';
-import { useLongPressDrag } from './useLongPressDrag';
+  mobileConnectionGroups,
+  pruneLinuxPositions,
+  renameMobileGroup,
+  useLinuxPositions,
+} from './mobileConnectionOrder';
+import MobileConnectionCards from './MobileConnectionCards';
 import MobileConnectionForm from './MobileConnectionForm';
 import MobileSheet from './ui/MobileSheet';
 
 import { useLinuxStore } from '@/stores/linuxStore';
-import { LinuxCards, NewConnectionMenu } from './MobileLinuxEntry';
+import { NewConnectionMenu } from './MobileLinuxEntry';
 import { useMobileConnect } from './useMobileConnect';
-import { useMobileSessions } from './mobileSessions';
 
 interface MobileConnectionListProps {
   onBack?: () => void;
@@ -63,29 +52,19 @@ export default function MobileConnectionList({
   const fetchConnections = useConnectionStore((s) => s.fetchConnections);
   const addConnection = useConnectionStore((s) => s.addConnection);
   const removeConnection = useConnectionStore((s) => s.removeConnection);
-  const renameGroup = useConnectionStore((s) => s.renameGroup);
   const [newMenu, setNewMenu] = useState(false);
-  const linux = useLinuxStore(s=>s.runtime);
-  const showLinux = useLinuxStore(s=>s.show);
+  const environments = useLinuxStore((s) =>
+    s.runtime?.state === 'ready' ? s.runtime.environments : undefined,
+  );
+  const positions = useLinuxPositions();
+  const groups = mobileConnectionGroups(connections, environments ?? [], positions);
+  useEffect(() => {
+    if (environments) pruneLinuxPositions(environments);
+  }, [environments]);
   const { openLinux, connectingId, localError, setLocalError, handleConnect, passwordPrompt, mismatch } = useMobileConnect(onBack);
-  const openSessions = useSessionStore(s => s.sessions);
-  const show = useMobileSessions(s => s.show);
   const privacyMode = usePrivacyMode();
   // 卡片入场：冷启动时「转圈 → 卡片」依次浮现；判定细则见 hooks/useCardReveal
   const revealOf = useCardReveal(loaded);
-  const applyConnectionOrder = useConnectionStore((s) => s.applyConnectionOrder);
-  // 长按拖拽排序（移动端列表是平铺的，拖动即全局顺序；分组仍由编辑表单设置）
-  const drag = useLongPressDrag({
-    orderedIds: connections.map((c) => c.id),
-    onCommit: (orderedIds) => {
-      const byId = new Map(connections.map((c) => [c.id, c]));
-      const next = orderedIds
-        .map((id) => byId.get(id))
-        .filter((c): c is SavedConnection => c != null);
-      if (next.length !== connections.length) return;
-      void applyConnectionOrder(toOrderEntries(next));
-    },
-  });
   const [formOpen, setFormOpen] = useState(false);
   const [editingConnection, setEditingConnection] = useState<
     SavedConnection | undefined
@@ -110,6 +89,40 @@ export default function MobileConnectionList({
   // 折叠状态（key = 分组名）。读写与 key 常量统一走 lib/connectionGroups。
   const [collapsedGroups, setCollapsedGroups] =
     useState<Set<string>>(loadCollapsedGroups);
+  const list = useRef<HTMLDivElement>(null);
+  const previousPositions = useRef(positions);
+  // 主动换组后让人能找到刚移动的卡片。重开列表、刷新环境和组内排序不改变折叠状态。
+  useLayoutEffect(() => {
+    const previous = previousPositions.current;
+    previousPositions.current = positions;
+    if (previous === positions) return;
+    const oldGroups = new Map(previous.map((p) => [p.id, p.group]));
+    const moved = positions.find((p) => p.group !== oldGroups.get(p.id));
+    if (!moved) return;
+    const name = groupNameOf(moved);
+    setCollapsedGroups((current) => {
+      if (!current.has(name)) return current;
+      const expanded = removeCollapsedGroup(current, name);
+      saveCollapsedGroups(expanded);
+      return expanded;
+    });
+    // 折叠时容器还没有目标行的高度。等展开动画结束再定位，避免长列表滚不到底。
+    const frame = requestAnimationFrame(async () => {
+      const card = document.getElementById(`mobile-linux-${moved.id}`);
+      if (!card) return;
+      const group = card.closest('[data-connection-group]');
+      const animations = group?.getAnimations?.() ?? [];
+      await Promise.allSettled(animations.map((animation) => animation.finished));
+      const container = list.current;
+      if (!container?.clientHeight || !card.isConnected || previousPositions.current !== positions) return;
+      const bounds = container.getBoundingClientRect();
+      const rect = card.getBoundingClientRect();
+      if (rect.top < bounds.top || rect.bottom > bounds.bottom) {
+        card.scrollIntoView({ block: 'center' });
+      }
+    });
+    return () => cancelAnimationFrame(frame);
+  }, [positions]);
   // 后台保活提示：仅在连接列表页（未连上）显示
   const keepAliveEnabled = useSettingsStore(
     (s) => s.settings.mobileBackgroundSettings.keepAliveEnabled,
@@ -201,7 +214,8 @@ export default function MobileConnectionList({
     const trimmed = renameInput.trim();
     if (trimmed !== renamingGroup) {
       setLocalError(null);
-      await renameGroup(renamingGroup, trimmed);
+      const group = groups.find((g) => g.name === renamingGroup);
+      if (group) await renameMobileGroup(group, trimmed);
       // 重命名后更新折叠状态的 key（旧名字的折叠状态丢弃）
       setCollapsedGroups((prev) => removeCollapsedGroup(prev, renamingGroup));
     }
@@ -242,12 +256,7 @@ export default function MobileConnectionList({
           </button>
         )}
         <div className="flex items-center justify-between gap-2">
-          <div className="min-w-0">
-            <h1 className="text-title font-semibold text-fg">连接</h1>
-            <p className="mt-0.5 text-meta text-fg-tertiary">
-              {linux?.environments?.length ? '打开本机环境或连接服务器' : '选择已保存的 SSH 连接'}
-            </p>
-          </div>
+          <h1 className="text-title font-semibold text-fg">连接</h1>
           <button
             type="button"
             onClick={() => setNewMenu(true)}
@@ -260,7 +269,7 @@ export default function MobileConnectionList({
         </div>
       </header>
 
-      <div className="min-h-0 flex-1 overflow-y-auto px-3 py-3">
+      <div ref={list} className="min-h-0 flex-1 overflow-y-auto px-3 py-3">
         {/*
           空态与加载态以 `loaded`（是否读回过后端真值）为界，而不是 `loading`：
           启动首帧 store 还是占位的空数组，`loading` 也还没被置真，按 `loading`
@@ -268,15 +277,14 @@ export default function MobileConnectionList({
           （列表重新挂载、增删后重拉）不回到转圈，否则零连接的用户每次回到这页
           都会看到空态与转圈来回切。
         */}
-        {!loaded && connections.length === 0 && !displayError && (
+        {!loaded && groups.length === 0 && !displayError && (
           <div className="load-indicator-delayed flex flex-col items-center justify-center gap-2 py-16 text-fg-tertiary">
             <Loader2 className="h-6 w-6 animate-spin" />
             <span className="text-body">加载连接列表…</span>
           </div>
         )}
 
-        <LinuxCards onConnect={openLinux} />
-        {loaded && connections.length === 0 && !displayError && !linux?.environments?.length && (
+        {loaded && groups.length === 0 && !displayError && (
           <div
             className={`flex flex-col items-center justify-center gap-3 px-4 py-16 text-center ${revealOf('__empty__', 0).className}`}
             style={revealOf('__empty__', 0).style}
@@ -291,7 +299,6 @@ export default function MobileConnectionList({
               <Plus className="h-4 w-4" />
               新建连接
             </button>
-            <button type="button" onClick={()=>showLinux(true)} className="pressable px-3 py-1 text-body text-indigo-400">在手机上使用 Linux</button>
             <p className="max-w-xs text-meta leading-relaxed text-fg-disabled">
               保存的连接会安全存于本机密钥链与配置中。
             </p>
@@ -304,7 +311,9 @@ export default function MobileConnectionList({
           </div>
         )}
 
-        {groupConnections(connections).map((group) => {
+        {groups.map((group) => {
+          const offset = revealSeq;
+          revealSeq += group.items.length;
           const isCollapsed = collapsedGroups.has(group.name);
           return (
             <div key={group.name} className="mb-4">
@@ -317,6 +326,8 @@ export default function MobileConnectionList({
               >
                 <button
                   type="button"
+                  aria-label={`${isCollapsed ? '展开' : '折叠'} ${group.name}`}
+                  aria-expanded={!isCollapsed}
                   onClick={() => toggleGroupCollapse(group.name)}
                   className="flex items-center gap-2 active:opacity-70"
                 >
@@ -353,9 +364,11 @@ export default function MobileConnectionList({
                       e.preventDefault();
                       handleStartRenameGroup(group.name);
                     }}
-                    className="flex flex-1 items-center gap-2 text-left"
+                    onClick={() => toggleGroupCollapse(group.name)}
+                    aria-expanded={!isCollapsed}
+                    className="flex min-w-0 flex-1 items-center gap-2 text-left"
                   >
-                    <span className="text-meta font-semibold uppercase tracking-wider text-fg-tertiary">
+                    <span className="truncate text-meta font-semibold uppercase tracking-wider text-fg-tertiary">
                       {group.name}
                     </span>
                     <span className="text-meta text-fg-disabled">({group.items.length})</span>
@@ -364,110 +377,29 @@ export default function MobileConnectionList({
               </div>
 
               <div
+                data-connection-group
                 className={`grid transition-[grid-template-rows] duration-320 ${
                   isCollapsed ? 'grid-rows-[0fr]' : 'grid-rows-[1fr]'
                 }`}
                 style={{ transitionTimingFunction: 'cubic-bezier(0.32, 0.72, 0, 1)' }}
               >
                 <div className="overflow-hidden">
-                  <ul
-                    className={`flex flex-col gap-2 transition-[transform,opacity] duration-200 ${
-                      isCollapsed ? '-translate-y-1 opacity-0' : 'translate-y-0 opacity-100'
-                    }`}
-                    style={{
-                      transitionTimingFunction: 'cubic-bezier(0.32, 0.72, 0, 1)',
-                      transitionDelay: isCollapsed ? '0ms' : '50ms'
+                  <MobileConnectionCards
+                    group={group}
+                    collapsed={isCollapsed}
+                    offset={offset}
+                    revealOf={revealOf}
+                    connectingId={connectingId}
+                    openLinux={openLinux}
+                    connect={handleConnect}
+                    edit={openEditForm}
+                    remove={(conn) => {
+                      setDeleteMemories(false);
+                      setDeleteConversations(false);
+                      setDeleteTarget(conn);
                     }}
-                  >
-                    {group.items.map((conn) => {
-                    const busy = connectingId === conn.id;
-                    const openCount = Object.values(openSessions ?? {}).filter(s => s.configId === conn.id).length;
-                    const dragging = drag.draggingId === conn.id;
-                    const reveal = revealOf(conn.id, revealSeq++);
-                    return (
-                      <li
-                        key={conn.id}
-                        ref={drag.registerItem(conn.id)}
-                        onTouchStart={drag.onTouchStart(conn.id)}
-                        onTouchMove={drag.onTouchMovePending}
-                        onTouchEnd={drag.onTouchEndPending}
-                        onTouchCancel={drag.onTouchEndPending}
-                        style={{ transform: drag.translateFor(conn.id), ...reveal.style }}
-                        className={`${
-                          // 被拖的行必须零过渡（跟手 1:1）；其余行保留过渡，拖拽时才有让位动画
-                          dragging
-                            ? 'relative z-10 shadow-raised shadow-black/40'
-                            : `transition-transform ${drag.isDragging ? 'duration-150' : ''}`
-                        } ${reveal.className}`}
-                      >
-                        <div className="flex w-full items-center rounded-xl border border-edge-subtle bg-surface pr-1">
-                          <button
-                            type="button"
-                            disabled={busy || connectingId != null}
-                            onClick={() => {
-                              // 长按拖拽松手后的合成点击要忽略，否则一拖就顺带连上了
-                              if (drag.shouldSuppressClick()) return;
-                              if (openCount && !isDebugConnection(conn.id)) show({ connection: conn.id });
-                              else void handleConnect(conn);
-                            }}
-                            className="pressable flex min-w-0 flex-1 items-center gap-3 rounded-l-xl px-3 py-3 text-left disabled:opacity-60"
-                          >
-                            <div className="flex h-10 w-10 flex-shrink-0 items-center justify-center rounded-lg bg-surface-raised text-indigo-400">
-                              {busy ? (
-                                <Loader2 className="h-5 w-5 animate-spin" />
-                              ) : (
-                                <Server className="h-5 w-5" />
-                              )}
-                            </div>
-                            <div className="min-w-0 flex-1">
-                              <div className="flex min-w-0 items-center gap-1.5">
-                                <div className="min-w-0 flex-1 truncate text-body font-medium text-fg">
-                                  {conn.name || formatConnLabel(conn.username, conn.host, conn.port, privacyMode)}
-                                </div>
-                                {openCount > 0 && <span className="shrink-0 text-caption text-indigo-400">已打开 {openCount}</span>}
-                                <RemotePlatformBadge compact platform={conn.remotePlatform} />
-                              </div>
-                              <div className="truncate text-meta text-fg-tertiary">
-                                {formatConnLabel(conn.username, conn.host, conn.port, privacyMode)}
-                              </div>
-                            </div>
-                          </button>
-                          {hostMemoryCount(conn.id) > 0 && <button
-                            type="button"
-                            data-nodrag
-                            onClick={() => openMemorySettings({ scope: 'host', key: conn.id })}
-                            className="flex h-8 w-8 flex-shrink-0 items-center justify-center rounded-lg text-fg-secondary active:bg-state-soft"
-                            aria-label={`${conn.name} 的记忆（${hostMemoryCount(conn.id)} 条）`}
-                          >
-                            <Bookmark className="h-4 w-4" />
-                          </button>}
-                          {!isDebugConnection(conn.id) && <button
-                            type="button"
-                            data-nodrag
-                            onClick={() => openEditForm(conn)}
-                            className="flex h-8 w-8 flex-shrink-0 items-center justify-center rounded-lg text-fg-secondary active:bg-state-soft"
-                            aria-label={`编辑 ${conn.name}`}
-                          >
-                            <Pencil className="h-4 w-4" />
-                          </button>}
-                          <button
-                            type="button"
-                            data-nodrag
-                            onClick={() => {
-                              setDeleteMemories(false);
-                              setDeleteConversations(false);
-                              setDeleteTarget(conn);
-                            }}
-                            className="flex h-8 w-8 flex-shrink-0 items-center justify-center rounded-lg text-fg-tertiary active:bg-state-soft active:text-red-400"
-                            aria-label={`删除 ${conn.name}`}
-                          >
-                            <Trash2 className="h-4 w-4" />
-                          </button>
-                        </div>
-                      </li>
-                    );
-                  })}
-                  </ul>
+                    hostMemoryCount={hostMemoryCount}
+                  />
                 </div>
               </div>
             </div>
@@ -483,7 +415,7 @@ export default function MobileConnectionList({
         />
       )}
 
-      <NewConnectionMenu open={newMenu} close={()=>setNewMenu(false)} onSSH={openNewForm} />
+      <NewConnectionMenu open={newMenu} close={() => setNewMenu(false)} onSSH={openNewForm} />
       {/* Create / edit connection sheet */}
       <MobileConnectionForm
         open={formOpen}

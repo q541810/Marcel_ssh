@@ -1,19 +1,31 @@
-import {
-  ChevronRight,
-  HardDrive,
-  MonitorCog,
-  Server,
-  Settings2,
-  Smartphone,
-  SquareTerminal,
-} from 'lucide-react';
-import { formatSize } from '@/lib/sftp-helpers';
-import type { LinuxEnvironment } from '@/lib/tauri';
-import { useLinuxStore, canOpenLinux } from '@/stores/linuxStore';
-import { useSessionStore } from '@/stores/sessionStore';
+import { Check, ChevronRight, Server, Smartphone } from 'lucide-react';
+import { groupNameOf, groupValueOf, UNGROUPED_NAME } from '@/lib/connectionOrder';
+import type { LinuxPackage, LinuxRuntime } from '@/lib/tauri';
+import { useConnectionStore } from '@/stores/connectionStore';
+import { useLinuxStore } from '@/stores/linuxStore';
+import { mobileConnectionGroups, useLinuxPositions } from './mobileConnectionOrder';
 import MobileSheet from './ui/MobileSheet';
 
-import { environmentStatus } from './sessionUi';
+function linuxHint(state: LinuxRuntime['state'] | undefined, apk: LinuxPackage) {
+  if (state === 'unreachable') return '打开已安装的运行组件';
+  switch (apk.phase) {
+    case 'downloading':
+      return apk.total
+        ? `下载运行组件 · ${Math.floor((100 * (apk.downloaded ?? 0)) / apk.total)}%`
+        : '正在下载运行组件…';
+    case 'verifying':
+      return '正在校验安装包…';
+    case 'paused':
+      return '继续下载运行组件';
+    case 'ready':
+      return '组件已就绪，点此安装';
+    case 'available':
+      if (state === 'ready') return '组件有可用更新';
+  }
+  if (state === 'ready') return '创建、恢复或管理环境';
+  if (state && state !== 'missing') return '查看组件状态';
+  return '按需安装，在手机上运行 Debian';
+}
 
 export function NewConnectionMenu({
   open,
@@ -25,7 +37,7 @@ export function NewConnectionMenu({
   onSSH: () => void;
 }) {
   const show = useLinuxStore((s) => s.show);
-  const state = useLinuxStore((s) => s.runtime?.state);
+  const hint = useLinuxStore((s) => linuxHint(s.runtime?.state, s.apk));
   const action =
     'flex w-full items-center gap-3 rounded-xl px-3 py-3 text-left pressable active:bg-state-mid';
   return (
@@ -57,13 +69,7 @@ export function NewConnectionMenu({
           <Smartphone size={21} className="text-indigo-400" />
           <span className="min-w-0 flex-1">
             <span className="block text-body font-medium">本机 Linux</span>
-            <span className="text-meta text-fg-tertiary">
-              {state === 'unreachable'
-                ? '打开已安装的运行组件'
-                : state === 'ready'
-                  ? '创建、恢复或管理环境'
-                  : '按需安装，在手机上运行 Debian'}
-            </span>
+            <span className="text-meta text-fg-tertiary">{hint}</span>
           </span>
           <ChevronRight size={16} className="text-fg-tertiary" />
         </button>
@@ -72,88 +78,49 @@ export function NewConnectionMenu({
   );
 }
 
-export function LinuxCards({ onConnect }: { onConnect: (env: LinuxEnvironment) => void }) {
-  const { runtime, apk, show } = useLinuxStore();
-  const sessions = useSessionStore((s) => s.sessions);
-  const envs = runtime?.environments ?? [];
-  const activeDownload = ['downloading', 'paused', 'verifying', 'ready'].includes(apk.phase);
-  if (
-    !envs.length &&
-    !activeDownload &&
-    (!runtime || runtime.state === 'missing' || runtime.state === 'unsupported')
-  )
-    return null;
-  const progress =
-    apk.phase === 'downloading' && apk.total
-      ? Math.floor((100 * (apk.downloaded ?? 0)) / apk.total)
-      : null;
-  const subtitle = runtime?.state === 'ready' ? '创建第一个环境' : '查看组件状态';
+export function LinuxGroupField({
+  value,
+  onChange,
+}: {
+  value: string;
+  onChange: (value: string) => void;
+}) {
+  const connections = useConnectionStore((s) => s.connections);
+  const environments = useLinuxStore((s) => s.runtime?.environments);
+  const groups = mobileConnectionGroups(connections, environments ?? [], useLinuxPositions());
+  const names = new Set([UNGROUPED_NAME, ...groups.map((group) => group.name)]);
   return (
-    <section className="mb-4" aria-label="本机 Linux">
-      <div className="mb-1 flex items-center justify-between px-1">
-        <h2 className="text-meta font-medium text-fg-secondary">本机 Linux</h2>
-        <button
-          className="pressable flex items-center gap-1 py-1 text-meta text-indigo-400"
-          onClick={() => show(true)}
-        >
-          <Settings2 size={15} />
-          管理
-        </button>
-      </div>
-      <div className="divide-y divide-edge-subtle overflow-hidden rounded-xl bg-surface-raised">
-        {envs.map((env) => {
-          const count = Object.values(sessions ?? {}).filter((s) => s.linuxId === env.id).length;
-          return (
-            <button
-              key={env.id}
-              className="flex w-full items-center gap-3 px-3 py-3 text-left pressable active:bg-state-mid"
-              onClick={() => (canOpenLinux(env) ? onConnect(env) : show(true))}
-            >
-              <span className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-indigo-500/10 text-indigo-400">
-                <SquareTerminal size={21} strokeWidth={1.7} />
-              </span>
-              <span className="min-w-0 flex-1">
-                <span className="block truncate text-body font-medium">{env.name}</span>
-                <span className="mt-0.5 flex items-center gap-1.5 text-meta text-fg-tertiary">
-                  <span className={env.phase === 'running' ? 'text-emerald-400' : ''}>
-                    {environmentStatus(env)}
-                  </span>
-                  {count > 0 ? (
-                    <span>· 已打开 {count}</span>
-                  ) : (
-                    env.bytes != null && <span>· {formatSize(env.bytes)}</span>
-                  )}
-                </span>
-              </span>
-              <ChevronRight size={16} className="shrink-0 text-fg-tertiary" />
-            </button>
-          );
-        })}
-        {(!envs.length || activeDownload || apk.phase === 'available') && (
-          <button
-            className="flex w-full items-center gap-3 p-3 text-left text-body pressable active:bg-state-mid"
-            onClick={() => show(true)}
-          >
-            {activeDownload ? <HardDrive size={19} /> : <MonitorCog size={19} />}
-            <span className="flex-1">
-              {runtime?.state === 'unreachable'
-                ? '组件已安装，点此连接'
-                : progress != null
-                ? `下载运行组件 · ${progress}%`
-                : apk.phase === 'ready'
-                  ? '组件已就绪，点此安装'
-                  : apk.phase === 'paused'
-                    ? '继续下载运行组件'
-                    : apk.phase === 'verifying'
-                      ? '正在校验安装包…'
-                      : apk.phase === 'available'
-                        ? '组件有可用更新'
-                        : subtitle}
-            </span>
-            <ChevronRight size={16} className="text-fg-tertiary" />
-          </button>
-        )}
-      </div>
-    </section>
+    <div className="space-y-2">
+      <label className="block text-meta text-fg-secondary">
+        连接分组
+        <input
+          className="field mt-1.5 block w-full rounded-lg px-3 py-2.5 text-body text-fg"
+          placeholder={UNGROUPED_NAME}
+          value={value}
+          onChange={(event) => onChange(event.target.value)}
+        />
+      </label>
+      {names.size > 1 && (
+        <div className="flex max-h-32 flex-wrap gap-2 overflow-y-auto">
+          {[...names].map((name) => {
+            const selected = groupNameOf({ group: value }) === name;
+            return (
+              <button
+                key={name}
+                type="button"
+                aria-pressed={selected}
+                onClick={() => onChange(groupValueOf(name) ?? '')}
+                className={`pressable flex max-w-full items-center gap-1 rounded-lg px-2.5 py-1.5 text-meta ${
+                  selected ? 'bg-indigo-500/15 text-indigo-400' : 'bg-fill-soft text-fg-secondary'
+                }`}
+              >
+                {selected && <Check size={14} className="shrink-0" />}
+                <span className="truncate">{name}</span>
+              </button>
+            );
+          })}
+        </div>
+      )}
+    </div>
   );
 }

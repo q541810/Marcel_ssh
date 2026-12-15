@@ -34,9 +34,9 @@ interface ConnectionState {
     deleteConversations?: boolean,
   ) => Promise<void>;
   /** 应用拖拽后的顺序（组内重排 / 跨组移入 / 拖动分组）：乐观更新，失败回滚。 */
-  applyConnectionOrder: (entries: ConnectionOrderEntry[]) => Promise<void>;
+  applyConnectionOrder: (entries: ConnectionOrderEntry[]) => Promise<boolean>;
   /** 重命名分组：批量更新该组所有连接的 group 字段。 */
-  renameGroup: (oldName: string, newName: string) => Promise<void>;
+  renameGroup: (oldName: string, newName: string) => Promise<boolean>;
   setActiveConnection: (id: string | null) => void;
   /** 保存自动探测到的远端平台；失败不打扰连接流程，只回滚本地标记。 */
   setRemotePlatform: (id: string, platform: RemotePlatform) => Promise<void>;
@@ -166,8 +166,10 @@ export const useConnectionStore = create<ConnectionState>((set, get) => ({
     try {
       const savedEntries = entries.filter((entry) => !isDebugConnection(entry.id));
       if (savedEntries.length > 0) await tauri.applyConnectionOrder(savedEntries);
+      return true;
     } catch (err) {
       set({ connections: prev, error: getErrorMessage(err) });
+      return false;
     }
   },
 
@@ -177,7 +179,7 @@ export const useConnectionStore = create<ConnectionState>((set, get) => ({
    */
   renameGroup: async (oldName: string, newName: string) => {
     const trimmedNew = newName.trim();
-    if (trimmedNew === oldName) return; // 没改
+    if (trimmedNew === oldName) return true; // 没改
 
     const prev = get().connections;
     const next = prev.map((conn) => {
@@ -191,8 +193,10 @@ export const useConnectionStore = create<ConnectionState>((set, get) => ({
     try {
       const savedEntries = toOrderEntries(next.filter((connection) => !isDebugConnection(connection.id)));
       if (savedEntries.length > 0) await tauri.applyConnectionOrder(savedEntries);
+      return true;
     } catch (err) {
       set({ connections: prev, error: getErrorMessage(err) });
+      return false;
     }
   },
 }));
