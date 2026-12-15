@@ -3,7 +3,7 @@ name = "marcel-ssh"
 version = "1.17.0"
 edition = "2021"
 description = "AI-Native SSH Client with Autonomous Agent Operations"
-rust-version = "1.77.2"
+rust-version = "1.90"
 
 [lib]
 # cdylib is required for the Android build (libmarcel_ssh.so); rlib keeps the
@@ -17,7 +17,8 @@ tauri-build = { version = "^2", features = [] }
 
 [dependencies]
 tempfile = "^3"
-tauri = { version = "^2", features = ["tray-icon", "unstable", "protocol-asset"] }
+# Tauri 2.12 使用 Tao 0.37，避免 Windows 键盘事件与失焦消息重入时死锁。
+tauri = { version = "^2.12.7", features = ["tray-icon", "unstable", "protocol-asset"] }
 tauri-plugin-shell = "^2"
 tauri-plugin-notification = "^2"
 tauri-plugin-clipboard-manager = "^2"
@@ -122,6 +123,9 @@ android-native-keyring-store = { version = "^1", features = [] }
 # content:// URI 的 DISPLAY_NAME 查询走 JNI ContentResolver（tauri 依赖树已有同版本）
 jni = "0.21"
 ndk-context = "0.1"
+
+[target.'cfg(windows)'.dev-dependencies]
+windows-sys = { version = "0.61", features = ["Win32_UI_WindowsAndMessaging", "Win32_UI_Input_KeyboardAndMouse"] }
 
 [dev-dependencies]
 tauri = { version = "^2", features = ["test"] }
