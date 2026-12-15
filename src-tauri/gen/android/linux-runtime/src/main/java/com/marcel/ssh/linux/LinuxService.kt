@@ -113,6 +113,11 @@ class LinuxService : Service() {
         val root = guests.root(id)
         val temp = guests.temp(id)
         when (action) {
+            Wire.VIEW_FILE -> {
+                check(guests.ready(id)) { "环境暂不可用，请稍后重试" }
+                val ticket = ViewFiles.prepare(this, guest, root, request.getString("path"))
+                return JSONObject().put("ticket", ticket).toString()
+            }
             "open" -> {
                 check(guests.ready(id) && root.isDirectory) { "环境还未就绪" }
                 checkNotNull(file)

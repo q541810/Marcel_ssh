@@ -311,7 +311,7 @@ export function latestCompletionItem(
   return null;
 }
 
-/** 完成提示文案与可复制路径：下载「已保存到」、上传「已上传到」。 */
+/** 下载到手机、复制到其他会话、上传分别提示对应的操作和落点。 */
 export function transferCompletionNotice(
   info: TransferCompletionInfo,
 ): TransferCompletionNotice {
@@ -319,11 +319,11 @@ export function transferCompletionNotice(
     const path = info.localPath || info.fileName;
     if (path.startsWith('content://')) {
       const folder = info.phoneFolder ? `${info.phoneFolder} · ` : '';
-      return { text: `已保存到手机 · ${folder}${info.fileName}`, path: info.fileName };
+      return { text: `已下载到手机 · ${folder}${info.fileName}`, path: info.fileName };
     }
     const target = info.linuxName || info.peerName;
-    if (target) return { text: `已保存到 ${target} · ${path}`, path };
-    return { text: `已保存到 ${path}`, path };
+    if (target) return { text: `已复制到 ${target} · ${path}`, path };
+    return { text: `已下载到 ${path}`, path };
   }
   const path = info.remotePath || info.fileName;
   return { text: `已上传到 ${path}`, path };

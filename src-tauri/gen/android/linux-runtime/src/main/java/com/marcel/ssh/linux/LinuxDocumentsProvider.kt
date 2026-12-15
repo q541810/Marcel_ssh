@@ -14,7 +14,6 @@ import android.system.ErrnoException
 import android.system.OsConstants.*
 import android.system.StructStat
 import android.util.Base64
-import android.webkit.MimeTypeMap
 import com.marcel.ssh.linux.DocumentSharing.AUTHORITY
 import com.marcel.ssh.linux.DocumentSharing.Folder
 import com.marcel.ssh.linux.DocumentSharing.Guest
@@ -131,9 +130,9 @@ class LinuxDocumentsProvider : DocumentsProvider() {
         return result
     }
 
-    private fun MatrixCursor.entry(id: String, title: String, file: Node? = null) {
-        val dir = file?.directory != false
-        var flags = if (file == null) VIRTUAL_FLAGS else 0
+    private fun MatrixCursor.entry(id: String, title: String, file: Node? = null, view: ViewFiles.Info? = null) {
+        val dir = view == null && file?.directory != false
+        var flags = if (file == null && view == null) VIRTUAL_FLAGS else 0
         if (file?.writable == true) {
             flags = if (dir) Document.FLAG_DIR_SUPPORTS_CREATE else Document.FLAG_SUPPORTS_WRITE
             if (!file.base) {
@@ -145,17 +144,20 @@ class LinuxDocumentsProvider : DocumentsProvider() {
                 Document.COLUMN_DOCUMENT_ID -> id
                 Document.COLUMN_DISPLAY_NAME -> title
                 Document.COLUMN_FLAGS -> flags
-                Document.COLUMN_SIZE -> if (dir) null else file?.info?.st_size
-                Document.COLUMN_LAST_MODIFIED -> file?.info?.st_mtime?.times(1000L)
-                Document.COLUMN_MIME_TYPE -> if (dir) Document.MIME_TYPE_DIR else
-                    MimeTypeMap.getSingleton().getMimeTypeFromExtension(title.substringAfterLast('.', "").lowercase())
-                        ?: "application/octet-stream"
+                Document.COLUMN_SIZE -> if (dir) null else view?.size ?: file?.info?.st_size
+                Document.COLUMN_LAST_MODIFIED -> view?.modified ?: file?.info?.st_mtime?.times(1000L)
+                Document.COLUMN_MIME_TYPE -> if (dir) Document.MIME_TYPE_DIR else view?.mime ?: ViewFiles.mime(title)
                 else -> null
             }
         })
     }
 
     override fun queryDocument(documentId: String, projection: Array<out String>?): Cursor = checked {
+        ViewFiles.info(documentId)?.let { view ->
+            return@checked MatrixCursor(projection ?: DOC_COLUMNS).apply {
+                entry(documentId, view.name, view = view)
+            }
+        }
         val guests = DocumentSharing.index(app)
         val env = guests.find { it.id == documentId }
         MatrixCursor(projection ?: DOC_COLUMNS).apply {
@@ -212,6 +214,7 @@ class LinuxDocumentsProvider : DocumentsProvider() {
         synchronized(DocumentSharing) {
             checked {
                 signal?.throwIfCanceled()
+                ViewFiles.open(documentId, mode)?.let { return@checked it }
                 val file = resolve(documentId)
                 val parent = file.parent()
                 val write = mode != "r"

@@ -1,6 +1,7 @@
 package com.marcel.ssh.linux
 
 import android.content.Context
+import android.content.Intent
 import android.net.Uri
 import android.provider.DocumentsContract
 import android.provider.DocumentsContract.Document
@@ -42,6 +43,68 @@ class LinuxDocumentsProviderTest {
         JSONObject().put("action", "showDocuments").put("enabled", value))
     private fun share(path: String, label: String, mode: String) = guests.changeSharing(id,
         JSONObject().put("action", "shareFolder").put("path", path).put("name", label).put("mode", mode))
+
+    @Test
+    fun directViewIsReadOnlyPinnedAndNeverListedEvenWithoutFolderSharing() {
+        toggle(false)
+        val file = File(root, "root/阅读.txt").apply { writeText("原文") }
+        val key = ViewFiles.prepare(app, guests.item(id), root, "/root/阅读.txt")
+        try {
+            assertTrue(runCatching { ViewFiles.info(key) }.isFailure)
+            ViewFiles.claim(key)
+            assertTrue(runCatching { ViewFiles.claim(key) }.isFailure)
+            val view = ViewFiles.viewIntent(key)
+            assertEquals(Intent.ACTION_VIEW, view.action)
+            assertEquals(Intent.FLAG_GRANT_READ_URI_PERMISSION, view.flags)
+            assertEquals("text/plain", view.type)
+            val target = checkNotNull(view.data)
+            assertEquals(uri(key), target)
+            assertEquals(target, view.clipData?.getItemAt(0)?.uri)
+            assertFalse(target.toString().contains(id))
+            assertFalse(children(uri(DocumentSharing.ROOT)).containsKey(name))
+            assertFalse(DocumentsContract.isChildDocument(resolver, uri(id), target))
+            assertEquals(view.type, resolver.getType(target))
+            resolver.query(target, null, null, null, null)!!.use {
+                assertTrue(it.moveToFirst())
+                assertEquals(file.name, it.getString(it.getColumnIndexOrThrow(Document.COLUMN_DISPLAY_NAME)))
+                assertEquals(0, it.getInt(it.getColumnIndexOrThrow(Document.COLUMN_FLAGS)))
+            }
+            fun read() = resolver.openInputStream(target)!!.bufferedReader().use { it.readText() }
+            assertEquals("原文", read())
+            file.writeText("已更新")
+            assertEquals("已更新", read())
+            check(file.renameTo(File(root, "root/旧文件")))
+            file.writeText("替换后不应读取")
+            assertEquals("已更新", read())
+            assertNull(runCatching { resolver.openOutputStream(target)?.use {} }.getOrNull())
+            assertNull(runCatching { DocumentsContract.deleteDocument(resolver, target).takeIf { it } }.getOrNull())
+        } finally {
+            ViewFiles.release(key)
+        }
+        assertNull(runCatching { resolver.openInputStream(uri(key))?.use {} }.getOrNull())
+        assertEquals("替换后不应读取", file.readText())
+    }
+
+    @Test
+    fun directViewRejectsLinksMountShadowsAndNonFiles() {
+        val file = File(root, "root/a").apply { writeText("data") }
+        Os.symlink(file.path, File(root, "root/link").path)
+        Os.mkfifo(File(root, "root/pipe").path, 0x180)
+        check(File(root, "proc").mkdir())
+        File(root, "proc/shadow").writeText("hidden")
+        for (path in listOf("/root/../root/a", "/root/link", "/root/pipe", "/root", "/proc/shadow")) {
+            assertTrue(path, runCatching { ViewFiles.prepare(app, guests.item(id), root, path) }.isFailure)
+        }
+        guests.setPhoneMount(id, true)
+        val mounted = File(PhoneMount.folder(app), name).apply { writeText("phone") }
+        try {
+            val key = ViewFiles.prepare(app, guests.item(id), root, "/mnt/phone/$name")
+            try {
+                ViewFiles.claim(key)
+                assertEquals("phone", resolver.openInputStream(uri(key))!!.bufferedReader().use { it.readText() })
+            } finally { ViewFiles.release(key) }
+        } finally { mounted.delete() }
+    }
 
     @Test
     fun phoneMountIsOptInAndNeverCoversExistingGuestData() {

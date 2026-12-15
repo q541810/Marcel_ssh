@@ -50,7 +50,9 @@ class MainActivity : TauriActivity() {
   private val mobileBridge by lazy { MobileBridge(this) }
   private val foregroundLink = LinuxForegroundLink(this)
   private val phoneFolders = PhoneFolders(this)
-  private val linux by lazy { LinuxRuntimeClient(applicationContext, foregroundLink, phoneFolders) }
+  private val linux by lazy {
+    LinuxRuntimeClient(applicationContext, foregroundLink, phoneFolders) { intent -> startActivity(intent) }
+  }
   private var stopWatchingLinux: (() -> Unit)? = null
 
   fun linuxRuntime(payload: String): String = try {

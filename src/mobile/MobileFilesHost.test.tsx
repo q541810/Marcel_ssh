@@ -3,6 +3,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import type { SftpFileEntry } from '@/lib/types';
+import type { LinuxRuntime } from '@/lib/tauri';
 import type { StoredTransferItem } from '@/stores/transferStore';
 
 (globalThis as Record<string, unknown>).IS_REACT_ACT_ENVIRONMENT = true;
@@ -23,6 +24,9 @@ const mocks = vi.hoisted(() => ({
   sftpPasteEntry: vi.fn(async () => 'a (1).txt'),
   saveSettings: vi.fn(async () => {}),
   writeText: vi.fn(async () => {}),
+  save: vi.fn<() => Promise<string | null>>(),
+  enqueueTransfer: vi.fn(),
+  linuxControl: vi.fn<() => Promise<LinuxRuntime>>(),
 }));
 
 vi.mock('@/lib/tauri', () => ({
@@ -41,21 +45,25 @@ vi.mock('@/lib/tauri', () => ({
   sftpCreateFile: mocks.sftpCreateFile,
   sftpWriteFile: mocks.sftpWriteFile,
   isContentUri: (p: string) => p.startsWith('content://'),
+  phoneFolders: vi.fn(async () => ({ folders: [] })),
+  linuxControl: mocks.linuxControl,
+  linuxPackage: vi.fn(async () => ({ phase: 'idle' })),
 }));
 
 // 只保留真实的 MobileFilesHost（被测层）与 App 的返回键兜底；其余宿主/浮层与本
 // 用例无关，抹平成空组件，避免把整套 store 依赖拖进来。
-vi.mock('@tauri-apps/plugin-dialog', () => ({ open: vi.fn(async () => null) }));
+vi.mock('@tauri-apps/plugin-dialog', () => ({ open: vi.fn(async () => null), save: mocks.save }));
 vi.mock('@tauri-apps/plugin-clipboard-manager', () => ({
   writeText: mocks.writeText,
 }));
 vi.mock('@/hooks/useSftpUpload', () => ({
   useSftpUpload: () => ({ uploadFile: vi.fn() }),
 }));
-vi.mock('@/hooks/useSftpDownload', () => ({
-  useSftpDownload: () => ({ startDownload: vi.fn() }),
+vi.mock('@/stores/transferScheduler', () => ({
+  cancelTransfer: vi.fn(),
+  enqueueTransfer: mocks.enqueueTransfer,
+  createTransferId: () => 'mock-id',
 }));
-vi.mock('@/stores/transferScheduler', () => ({ cancelTransfer: vi.fn() }));
 vi.mock('@/lib/mobileBridge', () => ({
   withForegroundKeepAlive: (_enabled: boolean, run: () => unknown) => run(),
 }));
@@ -120,7 +128,9 @@ vi.mock('@/stores/sftpTransferManager', () => ({
 }));
 
 import MobileApp from './App';
+import { useMobileSessions } from './mobileSessions';
 import { useSessionStore } from '@/stores/sessionStore';
+import { useLinuxStore } from '@/stores/linuxStore';
 import { useSettingsStore } from '@/stores/settingsStore';
 import { useTransferStore } from '@/stores/transferStore';
 import { getBackDiagnostics, resetBackHandlers } from '@/lib/backHandler';
@@ -264,6 +274,11 @@ beforeEach(() => {
   useFileClipboardStore.getState().clear();
   mocks.saveSettings.mockClear();
   mocks.writeText.mockClear();
+  mocks.save.mockReset().mockResolvedValue('content://phone/report');
+  mocks.enqueueTransfer.mockClear();
+  mocks.linuxControl.mockReset().mockResolvedValue({ state: 'missing' });
+  useLinuxStore.setState({ runtime: undefined });
+  useMobileSessions.setState({ fileView: undefined });
   // 目录记忆落在 localStorage：用例之间必须清空，否则上一条用例的导航会变成下一条的起点。
   localStorage.clear();
   resetBackHandlers();
@@ -465,7 +480,7 @@ describe('返回键：文件页优先于标签页兜底', () => {
  * 就整条消失，用户既不知道成没成，也拿不到文件落点。
  */
 describe('传输完成提示', () => {
-  it('下载完成后展示「已保存到」本地路径，并能复制该路径', async () => {
+  it('下载完成后展示「已下载到」本地路径，并能复制该路径', async () => {
     await mountFilesTab();
     await putTransfer('d1', {
       status: 'done',
@@ -473,7 +488,7 @@ describe('传输完成提示', () => {
       finishedAt: Date.now(),
     });
 
-    expect(container.textContent).toContain('已保存到 /local/a.txt');
+    expect(container.textContent).toContain('已下载到 /local/a.txt');
     await click(findButton('复制路径'));
     expect(mocks.writeText).toHaveBeenCalledWith('/local/a.txt');
   });
@@ -497,12 +512,12 @@ describe('传输完成提示', () => {
       status: 'done', finishedAt: Date.now(), localPath: '/srv/a.txt',
       peer: { peerId: 's2', peerName: '乙机' },
     });
-    expect(container.textContent).toContain('已保存到 乙机 · /srv/a.txt');
+    expect(container.textContent).toContain('已复制到 乙机 · /srv/a.txt');
     await putTransfer('phone', {
       status: 'done', finishedAt: Date.now(), localPath: 'content://documents/123',
       phoneFolder: '报表',
     });
-    expect(container.textContent).toContain('已保存到手机 · 报表 · a.txt');
+    expect(container.textContent).toContain('已下载到手机 · 报表 · a.txt');
     expect(container.textContent).not.toContain('content://');
   });
 
@@ -553,7 +568,7 @@ describe('传输完成提示', () => {
       finishedAt: Date.now() - 10 * 60 * 1000,
     });
 
-    expect(container.textContent).not.toContain('已保存到');
+    expect(container.textContent).not.toContain('已下载到');
   });
 
   it('失败仍然走错误条，不误报成功', async () => {
@@ -565,7 +580,7 @@ describe('传输完成提示', () => {
     });
 
     expect(container.textContent).toContain('下载失败：网络中断');
-    expect(container.textContent).not.toContain('已保存到');
+    expect(container.textContent).not.toContain('已下载到');
   });
 });
 
@@ -619,7 +634,7 @@ describe('断连时错误可见', () => {
  * 目录在移动端「点按 = 进入」，永远不会成为 selectedEntry，于是单选操作条里的
  * 压缩 / 重命名对目录是死代码。长按进入的选择模式（单选）必须补上这两个动作。
  */
-describe('目录的压缩 / 重命名入口', () => {
+describe('长按单选的文件和目录操作', () => {
   async function longPress(entry: SftpFileEntry) {
     const row = [...container.querySelectorAll('button')].find((b) =>
       b.textContent?.includes(entry.name),
@@ -679,11 +694,28 @@ describe('目录的压缩 / 重命名入口', () => {
     expect(mocks.sftpListDir).toHaveBeenLastCalledWith('s1', '/home/user');
   });
 
+  it('长按 Debian 文件能看到下载和外部打开，取消下载不传输', async () => {
+    mocks.linuxControl.mockResolvedValue({ state: 'ready' });
+    useSessionStore.setState({ sessions: { s1: { ...SESSION, linuxId: 'guest' } } });
+    mocks.save.mockResolvedValueOnce(null);
+    await mountFilesTab();
+    await longPress(FILE);
+    expect(findButton('复制到…')).toBeTruthy();
+    expect(findButton('用其他应用打开')).toBeTruthy();
+    await click(findButton('下载'));
+    expect(mocks.save).toHaveBeenCalledTimes(1);
+    expect(mocks.save).toHaveBeenCalledWith({ title: '下载', defaultPath: FILE.name });
+    expect(mocks.enqueueTransfer).not.toHaveBeenCalled();
+    expect(container.textContent).not.toContain('已选 1 个');
+    expect(container.textContent).not.toContain('失败');
+  });
+
   it('长按目录 → 单选操作条给出「压缩」，打开的是该目录', async () => {
     await mountFilesTab();
     await longPress(DIR);
 
     expect(container.textContent).toContain('已选 1 个');
+    expect(container.textContent).not.toContain('下载');
     await click(findButton('压缩'));
 
     expect(
@@ -728,6 +760,7 @@ describe('目录的压缩 / 重命名入口', () => {
     await click(findButton('全选'));
 
     expect(container.textContent).toContain('已选 2 个');
+    expect(container.textContent).not.toContain('下载');
     expect(
       [...container.querySelectorAll('button')].some(
         (b) => b.textContent === '压缩',
@@ -746,6 +779,38 @@ describe('目录的压缩 / 重命名入口', () => {
  * 用一个总布尔禁用会把另一条道白白堵死。
  */
 describe('浏览其他会话的文件', () => {
+  it('终端还在服务器时，外部打开和下载都使用从「位置」浏览的 Debian 文件', async () => {
+    mocks.linuxControl.mockResolvedValue({
+      state: 'ready', environments: [{ id: 'guest', name: 'Debian', phase: 'running' }],
+    });
+    useSessionStore.setState({
+      sessions: { s1: SESSION, local: { ...SESSION, id: 'local', configId: 'linux:guest', linuxId: 'guest', connectionId: 'Debian' } },
+    });
+    await mountFilesTab();
+    await click(findByLabel('切换文件位置'));
+    const guest = [...document.body.querySelectorAll('button')].find(
+      (button) => button.textContent === 'Debian' && !button.closest('.hidden'),
+    );
+    expect(guest).toBeTruthy();
+    await click(guest!);
+    expect(useMobileSessions.getState().fileView).toEqual({ owner: 's1', target: 'local' });
+    const more = [...container.querySelectorAll<HTMLButtonElement>('button[aria-label="a.txt 的更多操作"]')]
+      .find((button) => !button.closest('.hidden'));
+    expect(more).toBeTruthy();
+    await click(more!);
+    await click(findBodyButton('用其他应用打开'));
+    expect(mocks.linuxControl).toHaveBeenCalledWith({ action: 'viewFile', id: 'guest', path: '/root/a.txt' });
+    expect(mocks.save).not.toHaveBeenCalled();
+    expect(mocks.enqueueTransfer).not.toHaveBeenCalled();
+    await click(more!);
+    await click(findBodyButton('下载'));
+    expect(mocks.enqueueTransfer).toHaveBeenCalledWith(
+      expect.objectContaining({ sessionId: 'local', remotePath: '/root/a.txt' }), undefined,
+    );
+    expect(useSessionStore.getState().activeSessionId).toBe('s1');
+    await click(findButton('返回当前会话'));
+  });
+
   it('切换位置只切文件，原来的终端与目录保持不变', async () => {
     localStorage.setItem(FILE_MANAGER_PATH_MEMORY_STORAGE_KEY, JSON.stringify({byConnection:{'cfg-2':'/srv'}}));
     useSessionStore.setState({
@@ -801,6 +866,67 @@ describe('上传 / 下载互不阻塞', () => {
  * 操作入口收进行尾「⋯」面板。
  */
 describe('点按直接打开，不引入位移', () => {
+  it.each([
+    ['服务器', undefined],
+    ['Debian', 'guest'],
+  ] as const)('%s 文件在组件就绪时仍叫下载，直接选手机位置', async (_, linuxId) => {
+    mocks.linuxControl.mockResolvedValue({ state: 'ready' });
+    useSessionStore.setState({ sessions: { s1: { ...SESSION, linuxId } } });
+    await mountFilesTab();
+    await click(findByLabel('a.txt 的更多操作'));
+    expect(findBodyButton('复制到…')).toBeTruthy();
+    expect(document.body.textContent?.includes('用其他应用打开')).toBe(!!linuxId);
+    const download = findBodyButton('下载');
+    expect(download.textContent).toBe('下载');
+    await click(download);
+    expect(document.body.textContent).not.toContain('复制到哪里');
+    expect(mocks.save).toHaveBeenCalledTimes(1);
+    expect(mocks.enqueueTransfer).toHaveBeenCalledWith(expect.objectContaining({
+      kind: 'download', sessionId: 's1', remotePath: '/home/user/a.txt', localPath: 'content://phone/report',
+    }), undefined);
+  });
+
+  it('多会话保留复制到其他位置，只有点手机文件才弹系统保存框', async () => {
+    useSessionStore.setState({ sessions: { s1: SESSION, s2: { ...SESSION, id: 's2', connectionId: 'peer' } } });
+    await mountFilesTab();
+    await click(findByLabel('a.txt 的更多操作'));
+    expect(findBodyButton('下载').textContent).toBe('下载');
+    await click(findBodyButton('复制到…'));
+    expect(document.body.textContent).toContain('已连接的服务器');
+    expect(mocks.save).not.toHaveBeenCalled();
+    await click(findBodyButton('手机文件'));
+    expect(mocks.save).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([
+    ['archive.zip', 20, '无法编辑'],
+    ['notes.txt', 10_000_000, '文件过大'],
+    ['photo.jpg', 100_000_000, '图片过大'],
+  ] as const)('点 Debian 中无法预览的 %s 显示外部打开和下载，未确认前不传输', async (name, size, reason) => {
+    useSessionStore.setState({ sessions: { s1: { ...SESSION, linuxId: 'guest' } } });
+    mocks.sftpListDir.mockResolvedValue([{ ...FILE, name, size }]);
+    await mountFilesTab();
+    await click(findButton(name));
+    expect(document.body.textContent).toContain(reason);
+    expect(document.body.textContent).not.toContain('请使用下载');
+    expect(mocks.save).not.toHaveBeenCalled();
+    expect(findBodyButton('用其他应用打开')).toBeTruthy();
+    await click(findBodyButton('下载'));
+    expect(mocks.save).toHaveBeenCalledWith({ title: '下载', defaultPath: name });
+  });
+
+  it('旧组件不支持外部打开时提示如何更新，不会自动下载副本', async () => {
+    useSessionStore.setState({ sessions: { s1: { ...SESSION, linuxId: 'guest' } } });
+    mocks.sftpListDir.mockResolvedValue([{ ...FILE, name: '报告.pdf' }]);
+    await mountFilesTab();
+    await click(findButton('报告.pdf'));
+    mocks.linuxControl.mockRejectedValueOnce({ kind: 'Other', message: '请先覆盖安装新版 Marcel Linux 组件' });
+    await click(findBodyButton('用其他应用打开'));
+    expect(container.textContent).toContain('请先覆盖安装新版 Marcel Linux 组件');
+    expect(mocks.save).not.toHaveBeenCalled();
+    expect(mocks.enqueueTransfer).not.toHaveBeenCalled();
+  });
+
   it('点一下文件就打开它，且列表上方不会冒出操作条', async () => {
     await mountFilesTab();
     const before = [...container.querySelectorAll('li')].map((li) => li.textContent);

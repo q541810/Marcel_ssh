@@ -32,7 +32,7 @@ internal object DocumentSharing {
 
     // The Android provider sees the underlying rootfs, never what PRoot binds
     // over it. Don't let a user edit an invisible mount point by mistake.
-    private fun mounts(env: JSONObject) = buildList {
+    fun mounts(env: JSONObject) = buildList {
         addAll(listOf("/dev", "/proc", "/sys"))
         if (env.optBoolean("phoneMounted")) add(PhoneMount.DESTINATION)
     }

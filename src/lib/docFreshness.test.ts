@@ -25,6 +25,14 @@ const DOCS = import.meta.glob(
 
 const STALE_PHRASES: { pattern: RegExp; current: string }[] = [
   {
+    pattern: /打开本机环境或连接服务器|连接列表顶部的「本机 Linux」|在手机上使用 Linux」/,
+    current: '本机环境与 SSH 共用连接分组，安装和更新从新建菜单或设置里的「本机 Linux」进入。',
+  },
+  {
+    pattern: /只有一个 SSH 会话且未安装组件时，直接点|服务器文件保存到手机\s*\|\s*长按文件点 \*\*复制到|⋯ → 保存到手机/,
+    current: '文件页的「下载」适用于服务器和 Debian。本机 Linux 也支持用其他应用直接打开普通文件。',
+  },
+  {
     pattern: /手机共享文件须用 user_pick=true|不能操作远端服务器或直接访问手机共享存储|直接点「新建」仍然添加 SSH 连接|在服务器的文件页下载，选/,
     current: 'Android 可单独开启手机互传目录，其他手机文档仍由用户选择。文件页按位置复制，新建菜单可选本机 Linux。',
   },

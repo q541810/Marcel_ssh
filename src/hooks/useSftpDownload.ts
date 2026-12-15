@@ -15,7 +15,7 @@ export function useSftpDownload(sessionId: string) {
       const savePath = endpoint?.path ?? await withForegroundKeepAlive(keepAliveEnabled, () =>
         save({
           defaultPath: entry.name,
-          title: '保存文件',
+          title: '下载',
         }),
       );
       if (!savePath) return;

@@ -99,6 +99,16 @@ afterEach(() => {
 });
 
 describe('位置选择和读写边界', () => {
+  it('浏览 Debian 时点外部打开只查看选定文件，不会复制到当前服务器', async () => {
+    mocks.sftpListDir.mockResolvedValue([
+      { name: '报告.pdf', is_file: true, is_dir: false, is_symlink: false, size: 66, mode: 0o644 },
+    ]);
+    await render(<MobileFileBrowser {...base} location={{ kind: 'linux', env: guest }} mode="open" />);
+    await click('用其他应用打开');
+    expect(mocks.linuxControl).toHaveBeenCalledWith({ action: 'viewFile', id: guest.id, path: '/root/报告.pdf' });
+    expect(pick).not.toHaveBeenCalled();
+    expect(mocks.phoneFolders).not.toHaveBeenCalled();
+  });
   it('手机目录按不透明的子文档 ID 导航，打开和上传是两个动作', async () => {
     mocks.phoneFolders
       .mockResolvedValueOnce({ entries: [dir], writable: true })

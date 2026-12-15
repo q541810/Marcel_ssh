@@ -108,17 +108,22 @@ export function openFileKind(name: string): OpenFileKind {
  *  - 二进制的扩展名带点小写（如 `.zip`），无扩展名时留空括号
  */
 
-export function imageTooLargeMessage(size: number): string {
-  return `图片过大 (${formatSize(size)})，预览上限为 ${formatSize(MAX_PREVIEW_IMAGE_SIZE)}，请使用下载功能`;
+// 手机可直接展示保存按钮。原因保持一致，操作提示跟随所在界面。
+function withHint(reason: string, hint = '请使用下载功能'): string {
+  return hint ? `${reason}，${hint}` : reason;
 }
 
-export function fileTooLargeMessage(size: number): string {
-  return `文件过大 (${formatSize(size)})，编辑器限制为 ${formatSize(MAX_EDITOR_FILE_SIZE)}，请使用下载功能`;
+export function imageTooLargeMessage(size: number, hint?: string): string {
+  return withHint(`图片过大 (${formatSize(size)})，预览上限为 ${formatSize(MAX_PREVIEW_IMAGE_SIZE)}`, hint);
 }
 
-export function binaryNotEditableMessage(name: string): string {
+export function fileTooLargeMessage(size: number, hint?: string): string {
+  return withHint(`文件过大 (${formatSize(size)})，编辑器限制为 ${formatSize(MAX_EDITOR_FILE_SIZE)}`, hint);
+}
+
+export function binaryNotEditableMessage(name: string, hint?: string): string {
   const ext = getFileExtension(name);
-  return `无法编辑二进制文件 (${ext})，请使用下载功能`;
+  return withHint(`无法编辑二进制文件 (${ext})`, hint);
 }
 
 // ──────────── 压缩 ────────────
@@ -151,7 +156,7 @@ export type OpenIntent = 'auto' | 'editor' | 'preview';
 export type OpenDecision =
   | { kind: 'preview' }
   | { kind: 'editor' }
-  /** 打不开：`message` 是给用户看的原因（与双击 / 右键菜单 / 手机端完全同一句）。 */
+  /** 打不开时说明原因。已展示操作按钮的界面可以传入空提示。 */
   | { kind: 'refuse'; message: string };
 
 /**
@@ -159,16 +164,16 @@ export type OpenDecision =
  * 的「打开」共用的**唯一**判定）：图片走预览（先于二进制判断，图片扩展名也在
  * BINARY_EXTENSIONS 里），二进制拒绝，超大文件拒绝，其余进编辑器。
  */
-export function decideOpen(name: string, size: number, intent: OpenIntent = 'auto'): OpenDecision {
+export function decideOpen(name: string, size: number, intent: OpenIntent = 'auto', hint?: string): OpenDecision {
   const kind = openFileKind(name);
   if (intent !== 'editor' && kind === 'image') {
-    if (size > MAX_PREVIEW_IMAGE_SIZE) return { kind: 'refuse', message: imageTooLargeMessage(size) };
+    if (size > MAX_PREVIEW_IMAGE_SIZE) return { kind: 'refuse', message: imageTooLargeMessage(size, hint) };
     return { kind: 'preview' };
   }
   if (intent === 'preview') {
-    return { kind: 'refuse', message: `「${name}」没有可用的预览，请在编辑器中打开或使用下载` };
+    return { kind: 'refuse', message: withHint(`「${name}」没有可用的预览`, hint ?? '请在编辑器中打开或使用下载') };
   }
-  if (kind !== 'text') return { kind: 'refuse', message: binaryNotEditableMessage(name) };
-  if (size > MAX_EDITOR_FILE_SIZE) return { kind: 'refuse', message: fileTooLargeMessage(size) };
+  if (kind !== 'text') return { kind: 'refuse', message: binaryNotEditableMessage(name, hint) };
+  if (size > MAX_EDITOR_FILE_SIZE) return { kind: 'refuse', message: fileTooLargeMessage(size, hint) };
   return { kind: 'editor' };
 }

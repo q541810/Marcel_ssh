@@ -13,6 +13,7 @@ import { getErrorMessage } from '@/lib/errors';
 import { formatSize } from '@/lib/sftp-helpers';
 import { compareFileNames, sortFileEntries } from '@/lib/sftpFileOpen';
 import { resolveHomeFallback } from '@/lib/sftpHomeFallback';
+import { openLinuxFile } from './openLinuxFile';
 import { phoneFolders, sftpListDir, type LinuxEnvironment, type PhoneFolder } from '@/lib/tauri';
 import type { PeerEndpoint, TransferEndpoint } from '@/lib/transferStatus';
 import type { SftpFileEntry } from '@/lib/types';
@@ -168,7 +169,7 @@ export default function MobileFileBrowser(props: Props) {
   async function choose(item?: Item, view = false) {
     if (submitted.current || props.mode === 'directory' || !listing) return;
     const fileName = item?.name ?? name;
-    if (location.kind !== 'phone') {
+    if (location.kind !== 'phone' && !view) {
       const endpoint =
         location.kind === 'peer' ? location.peer : { linuxId: location.env.id, linuxName: title };
       props.onPick({
@@ -183,9 +184,11 @@ export default function MobileFileBrowser(props: Props) {
     setError('');
     try {
       if (view && item) {
-        await phoneFolders({ op: 'view', id, entry: item.id });
+        if (location.kind === 'linux') await openLinuxFile(id, path, item.name);
+        else if (phone) await phoneFolders({ op: 'view', id, entry: item.id });
         return;
       }
+      if (!phone) return;
       const file = item
         ? await phoneFolders({ op: 'select', id, entry: item.id })
         : await phoneFolders({ op: 'create', id, entry, name });
@@ -353,15 +356,15 @@ export default function MobileFileBrowser(props: Props) {
                 )
               )}
             </button>
-            {phone && mode === 'open' && !e.directory && (
+            {(phone || (location.kind === 'linux' && !e.sftp?.is_symlink)) && mode === 'open' && !e.directory && (
               <button
                 type="button"
                 disabled={busy}
                 className="pressable hit-area mr-3 rounded-lg bg-fill px-2.5 py-1.5 text-caption text-fg"
-                aria-label={`打开 ${e.name}`}
+                aria-label={`${phone ? '打开' : '用其他应用打开'} ${e.name}`}
                 onClick={() => void choose(e, true)}
               >
-                打开
+                {phone ? '打开' : '用其他应用打开'}
               </button>
             )}
           </div>

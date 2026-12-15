@@ -125,6 +125,7 @@ export type LinuxControl =
   | { action: "create"; name: string }
   | { action: "restore"; name: string; uri: string }
   | { action: "rename"; id: string; name: string }
+  | { action: "viewFile"; id: string; path: string }
   | { action: "showDocuments" | "phoneMount"; id: string; enabled: boolean }
   | { action: "shareFolder"; id: string; path: string; name: string; mode: LinuxShareMode }
   | { action: "default" | "stop" | "delete" | "measure"; id: string }

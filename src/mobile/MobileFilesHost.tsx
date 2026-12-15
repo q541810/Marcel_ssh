@@ -44,6 +44,7 @@ import {
   isDialogCancelled,
 } from '@/lib/sftp-helpers';
 import { decideOpen, type OpenIntent } from '@/lib/sftpFileOpen';
+import { openLinuxFile } from './openLinuxFile';
 import { flashElement } from '@/lib/flashElement';
 import { cdInTerminal } from '@/stores/fileNav';
 import { useFileNavStore } from '@/stores/fileNavStore';
@@ -67,7 +68,6 @@ import {
   isFilePeer,
   isLinuxMount,
   latestTransferFailure,
-  openFileKind,
   parentPath,
   resolveFilesSessionIds,
   shouldPersistFileManagerPath,
@@ -185,6 +185,13 @@ export default function MobileFilesHost({
   // actionEntry 在面板收起后保留，退出动画期间面板内容不能先一步消失。
   const [actionEntry, setActionEntry] = useState<SftpFileEntry | null>(null);
   const [actionOpen, setActionOpen] = useState(false);
+  const actionDecision = actionEntry && canOpenEntry(actionEntry)
+    ? decideOpen(actionEntry.name, actionEntry.size, 'auto', '')
+    : null;
+  const showActions = useCallback((entry: SftpFileEntry) => {
+    setActionEntry(entry);
+    setActionOpen(true);
+  }, []);
   // 选择模式（多选）：进入时收起单项操作面板
   const [selectMode, setSelectMode] = useState(false);
   const [multiSelected, setMultiSelected] = useState<Set<string>>(new Set());
@@ -431,14 +438,16 @@ export default function MobileFilesHost({
   const openFileByPath = useCallback(
     (
       fullPath: string,
-      name: string,
-      size: number,
+      file: SftpFileEntry | Pick<SftpFileEntry, 'name' | 'size'>,
       intent: OpenIntent = 'auto',
       from: MobileTabId | null = null,
     ): boolean => {
-      const decision = decideOpen(name, size, intent);
+      const { name, size } = file;
+      const decision = decideOpen(name, size, intent, '请点文件旁的「⋯」选择「下载」');
       if (decision.kind === 'refuse') {
-        setError(decision.message);
+        // 列表点按直接提供保存、解压等操作。对话跳转只知道路径，保留定位和返回入口。
+        if ('is_dir' in file) showActions(file);
+        else setError(decision.message);
         return false;
       }
       fileReturnRef.current = from;
@@ -446,7 +455,7 @@ export default function MobileFilesHost({
       else setEditorFile({ path: fullPath, name, size });
       return true;
     },
-    [],
+    [showActions],
   );
 
   /** 编辑器 / 预览开始关闭：若是从别的页签点开的，当场切回去（不先露出下面的文件页再跳）。 */
@@ -476,10 +485,10 @@ export default function MobileFilesHost({
       if (entry.is_dir) return;
       if (!canOpenEntry(entry)) {
         // 设备/管道等特殊文件：给明确提示，不留一个点了没反应的按钮
-        setError(`「${entry.name}」不是普通文件，无法打开，请使用下载`);
+        setError(`「${entry.name}」不是普通文件，无法打开`);
         return;
       }
-      openFileByPath(joinRemotePath(currentPath, entry.name), entry.name, entry.size);
+      openFileByPath(joinRemotePath(currentPath, entry.name), entry);
     },
     [currentPath, openFileByPath],
   );
@@ -506,7 +515,7 @@ export default function MobileFilesHost({
     returnSession.current = req.returnSessionId;
     const from = req.returnTo && (req.returnTo !== 'files' || req.returnSessionId) ? req.returnTo : null;
     const opened =
-      !req.isDir && req.intent !== 'reveal' && openFileByPath(req.path, name, req.size, req.intent, from);
+      !req.isDir && req.intent !== 'reveal' && openFileByPath(req.path, { name, size: req.size }, req.intent, from);
     // 打开了编辑器 / 预览：返回在它关闭时发生；只是定位（或没能打开）：文件页上给「← 返回对话」
     setReturnTrip(!opened && from ? { tab: from, name } : null);
   }, [visible, pendingNav, sessionId, pathReady, openFileByPath, editorFile, previewFile]);
@@ -711,10 +720,34 @@ export default function MobileFilesHost({
         setError(`${download ? '下载' : '上传'}失败：${getErrorMessage(err)}`);
     }
   };
-  const chooseTransfer = (download?: SftpFileEntry) => {
+  const chooseTransfer = (download?: SftpFileEntry, target: 'phone' | 'choose' = 'choose') => {
+    setActionOpen(false);
+    if (selectMode && download) exitSelectMode();
     const request = { sessionId, dir: currentPath, download };
-    if (hasLocations) setPick(request);
+    if (hasLocations && target === 'choose') setPick(request);
     else void runTransfer(request);
+  };
+  // 行尾菜单和长按单选共用同一套动作。直接查看不占用下载通道。
+  const fileActions = (entry: SftpFileEntry) => {
+    // 下载只接受普通文件（软链接由后端检查目标），不要先让用户创建一个空文档。
+    if (!canOpenEntry(entry)) return [];
+    const actions = [];
+    const id = activeSession?.linuxId;
+    if (id && !entry.is_symlink) {
+      actions.push({
+        label: '用其他应用打开',
+        disabled: false,
+        run: () => {
+          setActionOpen(false);
+          if (selectMode) exitSelectMode();
+          setError(null);
+          void openLinuxFile(id, currentPath, entry.name).catch((err) => setError(getErrorMessage(err)));
+        },
+      });
+    }
+    actions.push({ label: '下载', disabled: downloadBusy, run: () => chooseTransfer(entry, 'phone') });
+    if (hasLocations) actions.push({ label: '复制到…', disabled: downloadBusy, run: () => chooseTransfer(entry) });
+    return actions;
   };
 
   const handleMkdir = useCallback(async () => {
@@ -1068,7 +1101,7 @@ export default function MobileFilesHost({
                         enterSelectMode(entry);
                       }
                     }}
-                    className="flex min-w-0 flex-1 items-center gap-3 px-3 py-3 text-left active:bg-surface"
+                    className="flex min-w-0 flex-1 select-none items-center gap-3 px-3 py-3 text-left active:bg-surface"
                   >
                     {selectMode && (
                       <span
@@ -1104,10 +1137,7 @@ export default function MobileFilesHost({
                   {!selectMode && (
                     <button
                       type="button"
-                      onClick={() => {
-                        setActionEntry(entry);
-                        setActionOpen(true);
-                      }}
+                      onClick={() => showActions(entry)}
                       className="flex h-10 w-10 flex-shrink-0 items-center justify-center rounded-lg text-fg-tertiary active:bg-state-soft"
                       aria-label={`${entry.name} 的更多操作`}
                     >
@@ -1285,6 +1315,17 @@ export default function MobileFilesHost({
           {/* 单选一个条目时补上单项操作（对齐桌面右键菜单的压缩为 / 重命名）。 */}
           {soleSelected && (
             <>
+              {fileActions(soleSelected).map(({ label, run, disabled }) => (
+                <button
+                  key={label}
+                  type="button"
+                  onClick={run}
+                  disabled={disabled}
+                  className="pressable hit-area rounded-lg bg-fill px-2.5 py-1.5 text-caption text-fg disabled:opacity-40"
+                >
+                  {label}
+                </button>
+              ))}
               <button
                 type="button"
                 onClick={() => {
@@ -1377,8 +1418,10 @@ export default function MobileFilesHost({
       >
         {actionEntry && (
           <div className="flex flex-col gap-2 px-4 pb-4">
-            {canOpenEntry(actionEntry) &&
-              openFileKind(actionEntry.name) !== 'binary' && (
+            {actionDecision?.kind === 'refuse' ? (
+              <p className="px-1 text-meta text-fg-secondary">{actionDecision.message}</p>
+            ) : (
+              actionDecision && (
                 <SheetAction
                   onClick={() => {
                     setActionOpen(false);
@@ -1387,7 +1430,8 @@ export default function MobileFilesHost({
                 >
                   打开
                 </SheetAction>
-              )}
+              )
+            )}
             {guest && shareCandidate && !isLinuxMount(guest, shareCandidate) && (
               <SheetAction onClick={() => {
                 setActionOpen(false);
@@ -1397,17 +1441,11 @@ export default function MobileFilesHost({
                   ? '管理系统文件共享' : '添加到系统文件'}
               </SheetAction>
             )}
-            {!actionEntry.is_dir && (
-              <SheetAction
-                disabled={downloadBusy}
-                onClick={() => {
-                  setActionOpen(false);
-                  chooseTransfer(actionEntry);
-                }}
-              >
-                {hasLocations ? '复制到…' : '下载'}
+            {fileActions(actionEntry).map(({ label, run, disabled }) => (
+              <SheetAction key={label} disabled={disabled} onClick={run}>
+                {label}
               </SheetAction>
-            )}
+            ))}
             {!actionEntry.is_dir && isArchiveFile(actionEntry.name) && (
               <SheetAction
                 onClick={() => {

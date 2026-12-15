@@ -18,6 +18,7 @@ internal class LinuxRuntimeClient(
     private val app: Context,
     private val foreground: LinuxForegroundLink,
     private val phoneFolders: PhoneFolders,
+    private val launch: (Intent) -> Unit,
 ) {
     private companion object {
         // Activity recreation must not stop a guest while the host process is alive.
@@ -176,6 +177,18 @@ internal class LinuxRuntimeClient(
             check(Wire.PHONE_MOUNT in supported) { "请先更新 Marcel Linux 组件，再设置手机互传目录" }
         }
         input.put("protocol", protocol)
+        if (action == Wire.VIEW_FILE) {
+            check(Wire.VIEW_FILE in supported) { "请先覆盖安装新版 Marcel Linux 组件，再用其他应用打开文件" }
+            val ticket = call(binder, input, null).getString("ticket")
+            // Only the signed companion can redeem this opaque, single-file ticket.
+            // Never hand a guest path or a temporary document URI to the WebView.
+            try {
+                launch(Intent().setClassName(Wire.PACKAGE, Wire.VIEWER).putExtra("ticket", ticket))
+            } catch (_: Exception) {
+                error("系统未能打开 Marcel Linux，请检查是否允许应用间跳转")
+            }
+            return merge(status, state)
+        }
         if (action == "open") {
             val pair = ParcelFileDescriptor.createSocketPair()
             pair[0].use { client ->

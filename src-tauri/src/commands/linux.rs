@@ -28,6 +28,10 @@ pub enum Control {
         id: String,
         name: String,
     },
+    ViewFile {
+        id: String,
+        path: String,
+    },
     Stop {
         id: String,
     },
@@ -177,6 +181,8 @@ mod tests {
         for value in [
             serde_json::json!({"action":"open","id":"env"}),
             serde_json::json!({"action":"verify","path":"secret"}),
+            serde_json::json!({"action":"viewFile","id":"env","path":"/root/file","writable":true}),
+            serde_json::json!({"action":"viewFile","id":"env","uri":"content://another/file"}),
             serde_json::json!({"action":"shareFolder","id":"guest","path":"/","name":"Home","mode":"owner"}),
             serde_json::json!({"action":"showDocuments","id":"guest","enabled":true,"root":"/"}),
         ] {
@@ -201,6 +207,7 @@ mod tests {
         for payload in [
             serde_json::json!({"action":"showDocuments","id":"guest","enabled":false}),
             serde_json::json!({"action":"shareFolder","id":"guest","path":"/root/project","name":"Project","mode":"read"}),
+            serde_json::json!({"action":"viewFile","id":"guest","path":"/root/报告.pdf"}),
         ] {
             let request = serde_json::from_value::<Control>(payload.clone()).unwrap();
             assert_eq!(serde_json::to_value(&request).unwrap(), payload);

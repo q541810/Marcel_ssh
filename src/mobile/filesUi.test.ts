@@ -491,7 +491,13 @@ describe('transferCompletionNotice', () => {
   it('download points at the local save path', () => {
     expect(
       transferCompletionNotice({ ...base, kind: 'download' }),
-    ).toEqual({ text: '已保存到 /local/app.log', path: '/local/app.log' });
+    ).toEqual({ text: '已下载到 /local/app.log', path: '/local/app.log' });
+  });
+
+  it('手机文件选择器返回文档时也提示下载，隐藏内部地址', () => {
+    expect(
+      transferCompletionNotice({ ...base, kind: 'download', localPath: 'content://downloads/123' }),
+    ).toEqual({ text: '已下载到手机 · app.log', path: 'app.log' });
   });
 
   it('upload points at the remote target path', () => {
@@ -506,7 +512,7 @@ describe('transferCompletionNotice', () => {
   it('falls back to the file name when the path is empty', () => {
     expect(
       transferCompletionNotice({ ...base, kind: 'download', localPath: '' }),
-    ).toEqual({ text: '已保存到 app.log', path: 'app.log' });
+    ).toEqual({ text: '已下载到 app.log', path: 'app.log' });
     expect(
       transferCompletionNotice({ ...base, kind: 'upload', remotePath: '' }),
     ).toEqual({ text: '已上传到 app.log', path: 'app.log' });

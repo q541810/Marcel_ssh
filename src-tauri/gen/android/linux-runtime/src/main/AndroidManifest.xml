@@ -13,6 +13,10 @@
             android:permission="com.marcel.ssh.permission.LINUX"
             android:theme="@android:style/Theme.DeviceDefault.Dialog.NoActionBar"
             android:configChanges="orientation|screenSize|keyboardHidden"/>
+        <activity android:name=".ViewFileActivity" android:exported="true"
+            android:permission="com.marcel.ssh.permission.LINUX"
+            android:theme="@android:style/Theme.Translucent.NoTitleBar"
+            android:configChanges="orientation|screenSize|keyboardHidden"/>
         <service android:name=".LinuxService" android:exported="true"
             android:permission="com.marcel.ssh.permission.LINUX" android:stopWithTask="false"/>
         <provider android:name=".LinuxDocumentsProvider"
