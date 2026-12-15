@@ -439,6 +439,7 @@ export default function ChannelEditModal({
         onClose={() => setModelEditor({ open: false })}
         initial={modelEditor.initial}
         presetModelName={modelEditor.preset}
+        apiProtocol={draft.apiProtocol}
         onSave={handleSaveModel}
       />
 

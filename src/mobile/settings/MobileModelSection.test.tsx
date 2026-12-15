@@ -8,7 +8,7 @@ import { SettingsActionsProvider } from '@/hooks/SettingsActionsContext';
 import { MobileModelSection } from './MobileModelSection';
 
 vi.mock('@/lib/tauri', () => ({
-  llmListModels: vi.fn(async () => [{ id: 'kimi-k3' }]),
+  llmListModels: vi.fn(async () => [{ id: 'kimi-k3' }, { id: 'openai/gpt-6-luna:latest' }]),
   getLlmChannelHeaders: vi.fn(async () => ({})),
   saveLlmChannelHeaders: vi.fn(async () => undefined),
 }));
@@ -32,10 +32,13 @@ afterEach(() => {
 });
 
 describe('Android 新增模型自动填充', () => {
-  it('从模型列表预选时立即填表，保存仍是已有 ModelEntry', async () => {
+  it.each([
+    { apiProtocol: 'chat-completions', modelName: 'kimi-k3', contextWindow: 1_048_576, reasoningEfforts: ['low', 'high', 'max'] },
+    { apiProtocol: 'responses', modelName: 'openai/gpt-6-luna:latest', contextWindow: 1_050_000, reasoningEfforts: ['none', 'low', 'medium', 'high', 'xhigh', 'max'] },
+  ] as const)('$apiProtocol 从模型列表预选时立即填表', async ({ apiProtocol, modelName, contextWindow, reasoningEfforts }) => {
     const updates: Partial<AppSettings>[] = [];
     const registry = emptyRegistry();
-    registry.channels.push({ id: 'channel', name: 'Kimi', baseUrl: 'https://api.kimi.com/coding/v1', enabled: true });
+    registry.channels.push({ id: 'channel', name: '测试渠道', baseUrl: 'https://example.com/v1', enabled: true, apiProtocol });
     await act(async () => root.render(
       <SettingsActionsProvider value={{
         settings: { llmRegistry: registry } as AppSettings,
@@ -46,19 +49,19 @@ describe('Android 新增模型自动填充', () => {
         <MobileModelSection />
       </SettingsActionsProvider>,
     ));
-    await act(async () => [...document.body.querySelectorAll('button')].find((el) => el.textContent?.includes('Kimi'))!.click());
+    await act(async () => [...document.body.querySelectorAll('button')].find((el) => el.textContent?.includes('测试渠道'))!.click());
     await act(async () => [...document.body.querySelectorAll('button')].find((el) => el.textContent === '获取列表')!.click());
     await act(async () => { await Promise.resolve(); });
-    await act(async () => [...document.body.querySelectorAll('button')].find((el) => el.textContent === 'kimi-k3')!.click());
+    await act(async () => [...document.body.querySelectorAll('button')].find((el) => el.textContent === modelName)!.click());
     await act(async () => { vi.advanceTimersByTime(450); });
     const dialog = [...document.body.querySelectorAll('[role="dialog"]')].find((el) => el.textContent?.includes('API 模型名'))!;
     const context = dialog.querySelector<HTMLInputElement>('input[inputmode="numeric"]');
-    expect(context?.value).toBe('1048576');
+    expect(context?.value).toBe(String(contextWindow));
     await act(async () => [...dialog.querySelectorAll('button')].find((el) => el.textContent === '保存')!.click());
     // 模型先进入渠道草稿，保存渠道时才进入既有设置更新链路。
     await act(async () => [...document.body.querySelectorAll('button')].find((el) => el.textContent === '保存渠道')!.click());
     const model = updates[updates.length - 1]?.llmRegistry?.models[0];
-    expect(model).toMatchObject({ modelName: 'kimi-k3', contextWindow: 1048576, vision: true, reasoningEfforts: ['low', 'high', 'max'] });
+    expect(model).toMatchObject({ modelName, contextWindow, vision: true, reasoningEfforts });
   });
 });
 

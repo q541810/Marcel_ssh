@@ -192,7 +192,7 @@ describe('渠道接口协议', () => {
   };
   const registry = (): LlmRegistry => ({ ...emptyRegistry(), channels: [channel] });
 
-  async function openEditor(saved: ChannelConfig[]) {
+  async function openEditor(saved: ChannelConfig[], savedModels: ModelEntry[][] = []) {
     await act(async () => root.render(
       <ChannelEditModal
         open
@@ -200,7 +200,10 @@ describe('渠道接口协议', () => {
         channel={channel}
         registry={registry()}
         channelHasKey={false}
-        onSave={(ch) => saved.push(ch)}
+        onSave={(ch, models) => {
+          saved.push(ch);
+          savedModels.push(models);
+        }}
         onDelete={() => {}}
       />,
     ));
@@ -219,9 +222,10 @@ describe('渠道接口协议', () => {
     expect(saved[0].apiProtocol).toBe('chat-completions');
   });
 
-  it('切到 Responses：请求地址跟着变，保存的是 responses', async () => {
+  it('切到 Responses 后，用渠道草稿协议为新增的 GPT-6 自动填表', async () => {
     const saved: ChannelConfig[] = [];
-    await openEditor(saved);
+    const savedModels: ModelEntry[][] = [];
+    await openEditor(saved, savedModels);
     await act(async () => { protocolTrigger().click(); });
     const options = [...document.body.querySelectorAll<HTMLElement>('[role="option"]')];
     expect(options.map((el) => el.getAttribute('aria-selected'))).toEqual(['true', 'false']);
@@ -229,7 +233,19 @@ describe('渠道接口协议', () => {
     await act(async () => { options[1].dispatchEvent(new PointerEvent('pointerdown', { bubbles: true })); });
     expect(protocolTrigger().textContent).toContain('Responses');
     expect(document.body.textContent).toContain('https://api.openai.com/v1/responses');
+
+    await act(async () => button('+ 添加模型').click());
+    const dialogs = document.body.querySelectorAll<HTMLElement>('[role="dialog"]');
+    const modelForm = dialogs[dialogs.length - 1];
+    setInputValue(modelForm.querySelector<HTMLInputElement>('input[type="text"]')!, 'gpt-6.2-sol');
+    await act(async () => button('保存').click());
     await act(async () => { button('保存渠道').click(); });
     expect(saved[0].apiProtocol).toBe('responses');
+    expect(savedModels[0][0]).toMatchObject({
+      modelName: 'gpt-6.2-sol',
+      contextWindow: 1_050_000,
+      vision: true,
+      reasoningEfforts: ['low', 'medium', 'high', 'xhigh', 'max'],
+    });
   });
 });

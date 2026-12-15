@@ -2,6 +2,7 @@
 import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { API_PROTOCOL_RESPONSES } from '@/lib/llmRegistry';
 import ModelEditModal, { type ModelDraft } from './ModelEditModal';
 
 let root: Root;
@@ -45,6 +46,21 @@ describe('新增模型自动填充', () => {
     await act(async () => save.click());
     expect(saved[0]).toMatchObject({ modelName: 'kimi-k3', contextWindow: 1048576, vision: true, reasoningEfforts: ['low', 'high', 'max'] });
     expect(name).not.toBeNull();
+  });
+
+  it('连续从列表添加不同型号时，第二次打开使用新的推荐值', async () => {
+    const props = {
+      apiProtocol: API_PROTOCOL_RESPONSES,
+      onClose: () => {},
+      onSave: () => {},
+    };
+    await act(async () => root.render(<ModelEditModal {...props} open presetModelName="gpt-6-luna" />));
+    expect(document.querySelector<HTMLTextAreaElement>('textarea')!.value).toBe('none\nlow\nmedium\nhigh\nxhigh\nmax');
+    await act(async () => root.render(<ModelEditModal {...props} open={false} />));
+    await act(async () => root.render(<ModelEditModal {...props} open presetModelName="gpt-6.2-sol" />));
+
+    expect(fields().find((el) => el.inputMode === 'numeric')?.value).toBe('1050000');
+    expect(document.querySelector<HTMLTextAreaElement>('textarea')!.value).toBe('low\nmedium\nhigh\nxhigh\nmax');
   });
 
   it('手动输入停止 1.2 秒才填，用户修改不被覆盖', async () => {

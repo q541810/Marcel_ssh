@@ -156,6 +156,7 @@ function MobileModelEditorSheet({
   title,
   registry,
   channelId,
+  apiProtocol,
   initial,
   presetModelName,
   onSaved,
@@ -166,6 +167,7 @@ function MobileModelEditorSheet({
   title: string;
   registry: LlmRegistry;
   channelId: string;
+  apiProtocol: ApiProtocol;
   initial?: ModelEntry;
   presetModelName?: string;
   onSaved: (model: ModelEntry) => void;
@@ -199,6 +201,7 @@ function MobileModelEditorSheet({
     enabled: !initial,
     immediate: Boolean(presetModelName),
     modelName,
+    apiProtocol,
     current: { vision, contextWindow, reasoningEfforts: textToEfforts(effortsText) },
     onApply: ({ draft, filled }) => {
       setVision(draft.vision);
@@ -768,6 +771,7 @@ function MobileChannelEditorSheet({
         title={modelEditor.initial ? '编辑模型' : '添加模型'}
         registry={{ ...registry, models: localModels }}
         channelId={draftChannelId}
+        apiProtocol={apiProtocol}
         initial={modelEditor.initial}
         presetModelName={modelEditor.preset}
         onSaved={handleModelSaved}

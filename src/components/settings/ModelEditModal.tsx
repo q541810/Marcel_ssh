@@ -5,7 +5,7 @@ import { ChevronRight } from 'lucide-react';
 import Modal from '@/components/ui/Modal';
 import Button from '@/components/ui/Button';
 import Toggle from '@/components/ui/Toggle';
-import type { ModelEntry } from '@/lib/types';
+import type { ApiProtocol, ModelEntry } from '@/lib/types';
 import {
   validateExtraBodyJson,
   extraBodyToText,
@@ -26,6 +26,7 @@ interface Props {
   onSave: (draft: ModelDraft) => void;
   /** 新建时的默认模型名（如从 /models 列表点选带入）。 */
   presetModelName?: string;
+  apiProtocol?: ApiProtocol;
 }
 
 /** 模型编辑草稿（与 ModelEntry 对齐，便于复用）。 */
@@ -56,6 +57,7 @@ export default function ModelEditModal({
   validate,
   onSave,
   presetModelName,
+  apiProtocol,
 }: Props) {
   const [modelName, setModelName] = useState('');
   const [displayName, setDisplayName] = useState('');
@@ -75,6 +77,7 @@ export default function ModelEditModal({
     enabled: !initial && recommendationReady,
     immediate: Boolean(presetModelName),
     modelName,
+    apiProtocol,
     current: {
       vision,
       contextWindow,
@@ -114,6 +117,9 @@ export default function ModelEditModal({
       setLocalError(null);
       setRecommendationFilled([]);
       setRecommendationReady(true);
+    } else {
+      // 再次打开时，等本次表单初始化后再匹配模型。
+      setRecommendationReady(false);
     }
   }, [open, initial, presetModelName]);
 
