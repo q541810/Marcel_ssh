@@ -26,6 +26,7 @@ const sample: StorageUsage = {
   updates: 0,
   temporary: 0,
   settings: 0,
+  linux: 0,
   partial: false,
   folders: [{ kind: 'application', path: '/home/user/data', bytes: 4096 }],
 };
@@ -171,6 +172,27 @@ describe('设备存储', () => {
     expect(host.textContent).toContain('应用数据文件夹');
     expect(host.textContent).not.toContain('/home/user/data');
     expect(button('浏览应用数据文件夹')).toBeUndefined();
+  });
+
+  it('手机总量、图例和明细包含本机 Linux', async () => {
+    vi.mocked(deviceStorageUsage).mockResolvedValue({ ...sample, linux: 8192 });
+    await render(false);
+    expect(host.textContent).toContain('已使用 12.0 KB');
+    const linux = Array.from(host.querySelectorAll('dt')).find((dt) => dt.textContent === '本机 Linux');
+    expect(linux?.nextElementSibling?.textContent).toBe('8.0 KB');
+    await click('占用明细');
+    expect(host.querySelector('li')?.textContent).toContain('本机 Linux 环境');
+  });
+
+  it('旧组件标注上次统计值，连接失败后仍显示本体用量', async () => {
+    vi.mocked(deviceStorageUsage)
+      .mockResolvedValueOnce({ ...sample, linux: 8192, linuxStatus: 'cached' })
+      .mockResolvedValueOnce({ ...sample, linuxStatus: 'unavailable' });
+    await render(false);
+    expect(host.textContent).toContain('上次统计值');
+    await click('刷新');
+    expect(host.textContent).toContain('暂时无法读取本机 Linux 占用');
+    expect(host.textContent).toContain('已使用 4.0 KB');
   });
 
   it('隐私模式不显示含本机用户名的目录', async () => {

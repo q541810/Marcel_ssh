@@ -128,7 +128,7 @@ internal class LinuxRuntimeClient(
             return snapshot
         }
         if (status.getString("state") != "ready") {
-            check(action == "status") { "本机 Linux 组件未就绪，请在设置中检查版本和签名" }
+            check(action == "status" || action == Wire.STORAGE_USAGE) { "本机 Linux 组件未就绪，请在设置中检查版本和签名" }
             return status
         }
         if (action == "activate") {
@@ -162,6 +162,12 @@ internal class LinuxRuntimeClient(
         else if (protocol < Wire.MIN || !supported.containsAll(Wire.REQUIRED)) status.put("state", "runtimeUpdate")
         status.put("protocol", protocol)
         if (action == "status" || action == "activate") return merge(status, state)
+        if (action == Wire.STORAGE_USAGE) {
+            if (status.getString("state") != "ready" || Wire.STORAGE_USAGE !in supported) {
+                return merge(status, state)
+            }
+            return call(binder, input.put("protocol", protocol), null)
+        }
         check(status.optString("state") == "ready") { "版本不兼容，请前往设置检查更新" }
         if (action == "showDocuments" || action == "shareFolder") {
             check(Wire.DOCUMENTS in supported) { "请先更新 Marcel Linux 组件，再设置文件共享" }

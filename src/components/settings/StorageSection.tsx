@@ -21,10 +21,11 @@ const groups = {
   chat: ['聊天记录', 'bg-indigo-500'],
   attachments: ['图片附件', 'bg-sky-500'],
   memory: ['长期记忆', 'bg-emerald-500'],
+  linux: ['本机 Linux', 'bg-amber-500'],
   other: ['其他', 'bg-fg-tertiary/60'],
 } as const;
 
-type Category = Exclude<keyof StorageUsage, 'partial' | 'folders'>;
+type Category = Exclude<keyof StorageUsage, 'partial' | 'folders' | 'linuxStatus'>;
 const categories = {
   conversations: ['聊天记录', 'chat'],
   images: ['图片附件', 'attachments'],
@@ -35,7 +36,15 @@ const categories = {
   updates: ['更新安装包', 'other'],
   temporary: ['任务与临时文件', 'other'],
   settings: ['设置与连接', 'other'],
+  linux: ['本机 Linux 环境', 'linux'],
 } satisfies Record<Category, [string, keyof typeof groups]>;
+
+const linuxStatusMessages: Record<NonNullable<StorageUsage['linuxStatus']>, string> = {
+  cached: '本机 Linux 显示的是上次统计值。更新运行组件后可刷新实际占用。',
+  partial: '本机 Linux 的部分文件无法读取，已显示可统计的大小。',
+  updateRequired: '请在「本机 Linux」检查组件更新，以查看环境占用。',
+  unavailable: '暂时无法读取本机 Linux 占用，请检查组件连接后刷新。',
+};
 
 const folderNames = {
   application: '应用数据文件夹',
@@ -147,11 +156,13 @@ function summarize(usage: StorageUsage) {
   const rows = (Object.keys(categories) as Category[])
     .filter((key) => usage[key] > 0)
     .sort((a, b) => usage[b] - usage[a]);
-  const segments = (Object.keys(groups) as (keyof typeof groups)[]).map((group) => {
-    const [label, color] = groups[group];
-    const bytes = rows.reduce((sum, key) => (categories[key][1] === group ? sum + usage[key] : sum), 0);
-    return { label, color, bytes };
-  });
+  const segments = (Object.keys(groups) as (keyof typeof groups)[])
+    .filter((group) => group !== 'linux' || usage.linux > 0)
+    .map((group) => {
+      const [label, color] = groups[group];
+      const bytes = rows.reduce((sum, key) => (categories[key][1] === group ? sum + usage[key] : sum), 0);
+      return { label, color, bytes };
+    });
   return { rows, segments, total: segments.reduce((sum, item) => sum + item.bytes, 0) };
 }
 
@@ -182,7 +193,9 @@ function UsageChart({
           <div key={label} className={color} style={{ width: (bytes / stats.total) * 100 + '%' }} />
         ))}
       </div>
-      <dl className="mt-3 grid grid-cols-2 gap-x-5 gap-y-2 text-meta @xl:grid-cols-4">
+      <dl
+        className={`mt-3 grid grid-cols-2 gap-x-5 gap-y-2 text-meta ${usage.linux > 0 ? '@xl:grid-cols-5' : '@xl:grid-cols-4'}`}
+      >
         {stats.segments.map(({ label, color, bytes }) => (
           <div key={label} className="flex flex-wrap items-center gap-x-2">
             <dt className="flex items-center gap-1.5 text-fg-secondary">
@@ -300,6 +313,9 @@ export function StorageSection({ History, onNavigate, desktop = false, active = 
       )}
       {usage?.partial && (
         <p className="mt-2 text-meta text-fg-secondary">部分文件无法读取，仅显示已统计的大小。</p>
+      )}
+      {usage?.linuxStatus && (
+        <p className="mt-2 text-meta text-fg-secondary">{linuxStatusMessages[usage.linuxStatus]}</p>
       )}
       {usage && stats && (
         <UsageChart usage={usage} stats={stats} desktop={desktop} onNavigate={onNavigate} />

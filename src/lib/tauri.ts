@@ -1836,6 +1836,8 @@ export interface StorageUsage {
   updates: number;
   temporary: number;
   settings: number;
+  linux: number;
+  linuxStatus?: "cached" | "partial" | "updateRequired" | "unavailable";
   folders: StorageFolder[];
   partial: boolean;
 }

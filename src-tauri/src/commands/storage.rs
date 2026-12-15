@@ -31,8 +31,66 @@ pub struct StorageUsage {
     updates: u64,
     temporary: u64,
     settings: u64,
+    #[serde(flatten)]
+    linux_usage: LinuxUsage,
     folders: Vec<StorageFolder>,
     partial: bool,
+}
+
+#[derive(Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct LinuxUsage {
+    linux: u64,
+    #[cfg(any(target_os = "android", test))]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    linux_status: Option<LinuxUsageStatus>,
+}
+
+#[cfg(any(target_os = "android", test))]
+#[derive(Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+enum LinuxUsageStatus {
+    Cached,
+    Partial,
+    UpdateRequired,
+    Unavailable,
+}
+
+#[cfg(any(target_os = "android", test))]
+fn linux_usage(response: &serde_json::Value) -> LinuxUsage {
+    use LinuxUsageStatus::*;
+    if let Some(linux) = response["bytes"].as_u64() {
+        return LinuxUsage {
+            linux,
+            linux_status: (response["partial"] == true).then_some(Partial),
+        };
+    }
+
+    let (linux, status) = match response["state"].as_str() {
+        Some("missing" | "unsupported") => return LinuxUsage::default(),
+        Some("ready") => {
+            let Some(environments) = response["environments"].as_array() else {
+                return LinuxUsage {
+                    linux_status: Some(Unavailable),
+                    ..LinuxUsage::default()
+                };
+            };
+            if environments.is_empty() {
+                return LinuxUsage::default();
+            }
+            let linux = environments
+                .iter()
+                .filter_map(|environment| environment["bytes"].as_u64())
+                .fold(0, u64::saturating_add);
+            (linux, if linux > 0 { Cached } else { UpdateRequired })
+        }
+        Some("runtimeUpdate" | "hostUpdate") => (0, UpdateRequired),
+        _ => (0, Unavailable),
+    };
+    LinuxUsage {
+        linux,
+        linux_status: Some(status),
+    }
 }
 
 // 只读元数据。插件目录可能包含指向应用外的链接或 Windows 目录联接。
@@ -138,15 +196,55 @@ pub async fn device_storage_usage(
         .path()
         .app_cache_dir()
         .map_err(|e| AppError::Config(e.to_string()))?;
-    tokio::task::spawn_blocking(move || collect(&config, &data, &cache))
-        .await
-        .map_err(|e| AppError::Config(format!("统计存储空间失败：{e}")))
+    let local = tokio::task::spawn_blocking(move || collect(&config, &data, &cache));
+    let join_error = |e| AppError::Config(format!("统计存储空间失败：{e}"));
+    #[cfg(target_os = "android")]
+    {
+        let (local, linux) = tokio::join!(
+            local,
+            crate::linux_runtime::request(serde_json::json!({"action":"storageUsage"}))
+        );
+        let mut usage = local.map_err(join_error)?;
+        usage.linux_usage = linux_usage(&linux.unwrap_or_default());
+        Ok(usage)
+    }
+    #[cfg(not(target_os = "android"))]
+    local.await.map_err(join_error)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
     use std::fs;
+
+    #[test]
+    fn linux_usage_distinguishes_current_cached_and_unavailable_counts() {
+        assert_eq!(
+            serde_json::to_value(linux_usage(&json!({"bytes": 4096, "partial": true}))).unwrap(),
+            json!({"linux": 4096, "linuxStatus": "partial"})
+        );
+        assert_eq!(
+            serde_json::to_value(linux_usage(&json!({
+                "state": "ready", "environments": [{"bytes": 1024}, {}, {"bytes": 2048}]
+            })))
+            .unwrap(),
+            json!({"linux": 3072, "linuxStatus": "cached"})
+        );
+        for (response, expected) in [
+            (json!({"state": "missing"}), None),
+            (json!({"state": "ready", "environments": []}), None),
+            (
+                json!({"state": "ready", "environments": [{}]}),
+                Some(LinuxUsageStatus::UpdateRequired),
+            ),
+            (json!(null), Some(LinuxUsageStatus::Unavailable)),
+        ] {
+            let usage = linux_usage(&response);
+            assert_eq!(usage.linux, 0);
+            assert_eq!(usage.linux_status, expected);
+        }
+    }
 
     #[test]
     fn counts_registered_files_and_database_sidecars_only() {

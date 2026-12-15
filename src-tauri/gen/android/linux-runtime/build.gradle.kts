@@ -33,7 +33,7 @@ android {
         // This standalone APK is distributed outside Google Play.
         //noinspection ExpiredTargetSdkVersion
         targetSdk = 28
-        versionCode = 3
+        versionCode = 4
         versionName = componentVersion
         manifestPlaceholders["minProtocol"] = protocol("MIN")
         manifestPlaceholders["maxProtocol"] = protocol("MAX")

@@ -61,7 +61,8 @@ internal class LinuxEnvironments(private val context: Context) {
     fun snapshot() = JSONObject()
         .put("minProtocol", LinuxProtocol.MIN).put("maxProtocol", LinuxProtocol.MAX)
         .put("capabilities", JSONArray(LinuxProtocol.REQUIRED + listOf("backup", "multiEnvironment",
-            LinuxProtocol.DOCUMENT_ACK, LinuxProtocol.DOCUMENTS, LinuxProtocol.PHONE_MOUNT)))
+            LinuxProtocol.DOCUMENT_ACK, LinuxProtocol.DOCUMENTS, LinuxProtocol.PHONE_MOUNT,
+            LinuxProtocol.VIEW_FILE, LinuxProtocol.STORAGE_USAGE)))
         .put("environments", JSONArray(entries.values.map(DocumentSharing::describe))).put("defaultId", selected)
         .put("busy", busy())
 
