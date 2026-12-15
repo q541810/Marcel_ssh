@@ -113,7 +113,11 @@ pub struct ConversationSearchResult {
     pub connection_id: String,
     pub matched_snippet: String,
     pub match_count: i64,
-    /// 匹配消息 id，按时间升序，最多 200 条
+    pub title_matched: bool,
+    pub archived_at: Option<String>,
+    pub matched_at: Option<String>,
+    pub snippet_index: usize,
+    /// 匹配消息 id，按时间升序。
     pub matched_message_ids: Vec<String>,
     pub updated_at: chrono::DateTime<Utc>,
 }

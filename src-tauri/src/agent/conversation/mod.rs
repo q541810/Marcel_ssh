@@ -4,7 +4,8 @@
 // —— 每个文件是同一个 `impl ConversationDb` 的一份切片，共享同一把锁：
 //
 // - `model.rs`         数据形状（Conversation / 错误 / 跨设备同步快照等）
-// - `conversations.rs` 会话表 CRUD（列表、改名、置顶、模型与档位记忆、级联删除、全文搜索）
+// - `conversations.rs` 会话表 CRUD（列表、改名、置顶、模型与档位记忆、级联删除）
+// - `search.rs`        聊天历史检索、列表预览
 // - `messages.rs`      消息行存取（列清单唯一来源、活跃段与归档翻页、回合收尾状态）
 // - `paging.rs`        分页游标（界面首屏尾页、只读历史前后翻页、搜索命中附近窗口）
 // - `history.rs`       历史回读（agent 只读入口：窗口、概览、检索、锚点）
@@ -30,6 +31,7 @@ mod paging;
 mod plans;
 mod sync_bridge;
 mod recall;
+mod search;
 mod usage;
 
 pub use conversations::SubDispatch;
@@ -46,6 +48,7 @@ pub use model::{
     SubConversationInfo,
 };
 pub use orphans::{is_saved_server_id, OrphanGroup};
+pub use search::{HistoryConversation, HistorySearch};
 pub use recall::{RecallHit, RootConversationBrief};
 pub use usage::{ConversationUsage, LastContext};
 

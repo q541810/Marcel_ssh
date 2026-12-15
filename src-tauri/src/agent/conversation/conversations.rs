@@ -1,13 +1,12 @@
-// 会话表的 CRUD：创建（含子对话）、列表、全文搜索、改名、touch、置顶、
+// 会话表的 CRUD：创建（含子对话）、列表、改名、touch、置顶、
 // 会话级模型/档位记忆、级联删除与跨设备同步的 upsert。
 use chrono::Utc;
 use rusqlite::OptionalExtension;
 use rusqlite::Result as RusqliteResult;
 use uuid::Uuid;
 
-use super::model::{Conversation, ConversationSearchResult, ConversationWithMessages};
+use super::model::{Conversation, ConversationWithMessages};
 use super::usage::ConversationUsage;
-use super::{escape_like, make_match_snippet};
 
 use super::ConversationDb;
 
@@ -179,129 +178,6 @@ impl ConversationDb {
         let rows = stmt.query_map(params, conversation_from_row)?;
         let out = rows.collect::<RusqliteResult<Vec<_>>>()?;
         Ok(out)
-    }
-
-    /// 全文搜索消息内容，按会话聚合。
-    /// - keyword 为空返回空列表
-    /// - 每会话最多 200 条匹配 message id（按消息时间升序）
-    /// - 最多返回 100 个会话，按 conversations.updated_at 倒序
-    pub fn search_conversations(
-        &self,
-        keyword: &str,
-        connection_id: Option<&str>,
-        include_archived: bool,
-    ) -> RusqliteResult<Vec<ConversationSearchResult>> {
-        const MAX_MESSAGE_IDS: usize = 200;
-        const MAX_CONVERSATIONS: usize = 100;
-
-        let keyword = keyword.trim();
-        if keyword.is_empty() {
-            return Ok(vec![]);
-        }
-
-        let pattern = format!("%{}%", escape_like(keyword));
-        let conn = self.conn.lock().unwrap();
-
-        // 默认只搜未归档会话；归档视图打开「显示已归档」时显式放开。
-        let archive_clause = if include_archived {
-            ""
-        } else {
-            "AND c.archived_at IS NULL"
-        };
-
-        // 先按会话 updated_at 倒序、消息 created_at 升序取出匹配行，再在内存聚合
-        let sql = if connection_id.is_some() {
-            format!(
-                "SELECT m.id, m.content, m.created_at,
-                        c.id, c.title, c.connection_id, c.updated_at
-                 FROM messages m
-                 INNER JOIN conversations c ON c.id = m.conversation_id
-                 WHERE m.content LIKE ?1 ESCAPE '\\' COLLATE NOCASE
-                   AND c.connection_id = ?2
-                   AND c.parent_conversation_id IS NULL
-                   {archive_clause}
-                 ORDER BY c.updated_at DESC, m.created_at ASC, m.rowid ASC"
-            )
-        } else {
-            format!(
-                "SELECT m.id, m.content, m.created_at,
-                        c.id, c.title, c.connection_id, c.updated_at
-                 FROM messages m
-                 INNER JOIN conversations c ON c.id = m.conversation_id
-                 WHERE m.content LIKE ?1 ESCAPE '\\' COLLATE NOCASE
-                   AND c.parent_conversation_id IS NULL
-                   {archive_clause}
-                 ORDER BY c.updated_at DESC, m.created_at ASC, m.rowid ASC"
-            )
-        };
-
-        let mut stmt = conn.prepare(&sql)?;
-
-        type RowTuple = (String, String, String, String, String, String, String);
-
-        let rows: Vec<RowTuple> = if let Some(cid) = connection_id {
-            stmt.query_map(rusqlite::params![pattern, cid], |row| {
-                Ok((
-                    row.get(0)?,
-                    row.get(1)?,
-                    row.get(2)?,
-                    row.get(3)?,
-                    row.get(4)?,
-                    row.get(5)?,
-                    row.get(6)?,
-                ))
-            })?
-            .collect::<RusqliteResult<Vec<_>>>()?
-        } else {
-            stmt.query_map([&pattern], |row| {
-                Ok((
-                    row.get(0)?,
-                    row.get(1)?,
-                    row.get(2)?,
-                    row.get(3)?,
-                    row.get(4)?,
-                    row.get(5)?,
-                    row.get(6)?,
-                ))
-            })?
-            .collect::<RusqliteResult<Vec<_>>>()?
-        };
-
-        let mut results: Vec<ConversationSearchResult> = Vec::new();
-        let mut index_by_conv: std::collections::HashMap<String, usize> =
-            std::collections::HashMap::new();
-
-        for (msg_id, content, _msg_created, conv_id, title, conn_id, updated_at) in rows {
-            if let Some(&idx) = index_by_conv.get(&conv_id) {
-                let item = &mut results[idx];
-                item.match_count += 1;
-                if item.matched_message_ids.len() < MAX_MESSAGE_IDS {
-                    item.matched_message_ids.push(msg_id);
-                }
-            } else {
-                if results.len() >= MAX_CONVERSATIONS {
-                    // 相同 updated_at 时可能交错，跳过未入选会话即可
-                    continue;
-                }
-                let snippet = make_match_snippet(&content, keyword);
-                let updated = updated_at
-                    .parse()
-                    .unwrap_or(chrono::DateTime::<Utc>::MIN_UTC);
-                index_by_conv.insert(conv_id.clone(), results.len());
-                results.push(ConversationSearchResult {
-                    conversation_id: conv_id,
-                    title,
-                    connection_id: conn_id,
-                    matched_snippet: snippet,
-                    match_count: 1,
-                    matched_message_ids: vec![msg_id],
-                    updated_at: updated,
-                });
-            }
-        }
-
-        // 结果已按首次出现顺序（即 updated_at DESC）构建
-        Ok(results)
     }
 
     pub fn delete_conversation(&self, conversation_id: &str) -> RusqliteResult<()> {

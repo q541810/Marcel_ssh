@@ -718,9 +718,11 @@ export async function agentGetConversation(
 
 export async function agentListConversationsByConnection(
   connectionId: string,
+  withPreview = false,
 ): Promise<AgentConversation[]> {
   return invoke<AgentConversation[]>("agent_list_conversations_by_connection", {
     connectionId,
+    withPreview,
   });
 }
 
@@ -728,11 +730,13 @@ export async function agentSearchConversations(
   keyword: string,
   connectionId?: string,
   includeArchived?: boolean,
+  options?: { conversationId?: string; from?: string; until?: string; offset?: number; limit?: number },
 ): Promise<ConversationSearchResult[]> {
   return invoke<ConversationSearchResult[]>("agent_search_conversations", {
     keyword,
     connectionId: connectionId ?? null,
     includeArchived: includeArchived ?? false,
+    options,
   });
 }
 

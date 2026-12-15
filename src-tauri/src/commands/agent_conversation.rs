@@ -1,7 +1,9 @@
 use serde::Serialize;
 use tauri::State;
 
-use crate::agent::conversation::{AnchorRef, Conversation, ConversationSearchResult, ForkError};
+use crate::agent::conversation::{
+    AnchorRef, Conversation, ConversationSearchResult, ForkError, HistoryConversation, HistorySearch,
+};
 use crate::agent::task::AgentTaskPlan;
 use crate::error::AppError;
 use crate::AppState;
@@ -1062,35 +1064,40 @@ fn clear_conversation_plans(
 pub async fn agent_list_conversations_by_connection(
     state: State<'_, AppState>,
     connection_id: String,
-) -> Result<Vec<Conversation>, AppError> {
+    with_preview: Option<bool>,
+) -> Result<Vec<HistoryConversation>, AppError> {
     let conversations = state
         .conversation_db
         .list_active_conversations(&connection_id)
         .map_err(|e| AppError::Agent(format!("Failed to list conversations: {}", e)))?;
-    Ok(overlay_session_models(&state, filter_sub_conversations(conversations)).await)
+    let conversations = overlay_session_models(&state, filter_sub_conversations(conversations)).await;
+    state
+        .conversation_db
+        .history_previews(conversations, with_preview.unwrap_or(false))
+        .map_err(|e| AppError::Agent(format!("加载会话预览失败：{e}")))
 }
 
-/// 全文搜索聊天历史（消息 content），按会话聚合。
-/// keyword 为空返回空列表；可选 connection_id 限定连接。
+/// 本地标题和正文检索。查询参数只用于本次查找，不记录搜索内容。
 #[tauri::command]
 pub async fn agent_search_conversations(
     state: State<'_, AppState>,
     keyword: String,
     connection_id: Option<String>,
     include_archived: Option<bool>,
+    options: Option<HistorySearch>,
 ) -> Result<Vec<ConversationSearchResult>, AppError> {
-    let include_archived = include_archived.unwrap_or(false);
-    log::info!(
-        "agent_search_conversations: keyword_len={}, connection_filter={}, include_archived={}",
-        keyword.trim().chars().count(),
-        connection_id.is_some(),
-        include_archived
-    );
-    let results = state
-        .conversation_db
-        .search_conversations(&keyword, connection_id.as_deref(), include_archived)
-        .map_err(|e| AppError::Agent(format!("Failed to search conversations: {}", e)))?;
-    Ok(results)
+    let db = state.conversation_db.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        db.search_chat_page(
+            &keyword,
+            connection_id.as_deref(),
+            include_archived.unwrap_or(false),
+            &options.unwrap_or_default(),
+        )
+    })
+    .await
+    .map_err(|e| AppError::Agent(format!("搜索任务失败：{e}")))?
+    .map_err(|e| AppError::Agent(format!("搜索聊天记录失败：{e}")))
 }
 
 /// 彻底删除某连接名下的全部对话（含归档、子对话、图片），并清掉内存里的模型记忆和记忆附属数据。

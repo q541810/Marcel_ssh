@@ -126,7 +126,7 @@ describe('ConversationHistoryManager', () => {
     useConversationHistoryStore.getState().setSearchInput('test query');
     expect(useConversationHistoryStore.getState().searchInput).toBe('test query');
 
-    // 还没过 300ms
+    // 尚未触发防抖
     expect(tauri.agentSearchConversations).not.toHaveBeenCalled();
 
     // 快进 300ms
@@ -137,11 +137,68 @@ describe('ConversationHistoryManager', () => {
       'test query',
       undefined,
       false,
+      expect.objectContaining({ offset: 0 }),
     );
     const state = useConversationHistoryStore.getState();
     expect(state.searchResults).toHaveLength(1);
     expect(state.searchResults[0].conversationId).toBe('c1');
     expect(state.loadingSearch).toBe(false);
+  });
+
+  const result = (id: string): ConversationSearchResult => ({
+    conversationId: id, connectionId: 'srv', title: id, matchCount: 2,
+    matchedMessageIds: ['m1','m2'], matchedSnippet: 'deploy', snippetIndex: 1, updatedAt: '2026-01-01',
+  });
+
+  it('输入新词、清空或退出后，旧请求都不能覆盖当前结果', async () => {
+    const h = useConversationHistoryStore.getState();
+    for (const cancel of [() => h.setSearchInput('new'), h.clearSearch, h.reset]) {
+      let done!: (rows: ConversationSearchResult[]) => void;
+      vi.mocked(tauri.agentSearchConversations).mockReturnValueOnce(new Promise(resolve => { done = resolve; }));
+      const pending = h.performSearch('old');
+      cancel();
+      done([result('stale')]);
+      await pending;
+      expect(useConversationHistoryStore.getState().searchResults).toEqual([]);
+      h.reset();
+    }
+  });
+
+  it('下一页接在已有结果后，单独搜索当前对话后返回原页', async () => {
+    const h = useConversationHistoryStore.getState();
+    const search = vi.mocked(tauri.agentSearchConversations);
+    const page = Array.from({length:41}, (_,i) => result('c'+i));
+    search.mockResolvedValueOnce(page).mockResolvedValueOnce([page[40]]).mockResolvedValueOnce([result('current')]);
+    h.setFilter({connectionId:'srv'});
+    await h.performSearch('old');
+    expect(useConversationHistoryStore.getState().searchResults).toHaveLength(40);
+    await h.loadMoreResults();
+    expect(search).toHaveBeenLastCalledWith('old','srv',false,expect.objectContaining({offset:40}));
+    const outer = useConversationHistoryStore.getState();
+    expect(outer.searchResults).toEqual(page);
+    expect(outer.moreResults).toBe(false);
+    const restore = h.enterCurrentSearch('current');
+    vi.mocked(tauri.agentLoadMessageWindow).mockResolvedValueOnce({messages:[],hasEarlier:true,hasLater:true});
+    await h.performSearch('new');
+    expect(search).toHaveBeenLastCalledWith('new',undefined,false,expect.objectContaining({conversationId:'current'}));
+    expect(tauri.agentLoadMessageWindow).toHaveBeenCalledWith('current','m2');
+    restore();
+    expect(useConversationHistoryStore.getState()).toMatchObject({
+      searchInput:'old',filter:{connectionId:'srv'},selectedConv:null,searchResults:page,
+    });
+  });
+
+  it('日期按本地零点包含结束日，失败允许重试', async () => {
+    const h = useConversationHistoryStore.getState();
+    const search = vi.mocked(tauri.agentSearchConversations);
+    search.mockRejectedValueOnce({kind:'Db',message:'读取失败'}).mockResolvedValueOnce([result('c')]);
+    await h.setFilter({from:'2026-06-02',through:'2026-06-02'});
+    expect(search).toHaveBeenCalledWith('',undefined,false,expect.objectContaining({
+      from:new Date(2026,5,2).toISOString(),until:new Date(2026,5,3).toISOString(),
+    }));
+    expect(useConversationHistoryStore.getState().searchError).toBe('读取失败');
+    await h.performSearch('');
+    expect(useConversationHistoryStore.getState()).toMatchObject({searchError:null,searchResults:[result('c')]});
   });
 
   it('opens search result and navigates matches', async () => {
@@ -412,7 +469,7 @@ describe('ConversationHistoryManager', () => {
     expect(grouped[1].items).toHaveLength(1);
 
     expect(formatMatchCountLabel(5)).toBe('共 5 条匹配');
-    expect(formatMatchCountLabel(250)).toBe('共 200+ 条匹配');
+    expect(formatMatchCountLabel(250)).toBe('共 250 条匹配');
   });
 
   it('archives a conversation: list and search drop it, selection clears', async () => {
@@ -483,7 +540,7 @@ describe('ConversationHistoryManager', () => {
     useConversationHistoryStore.getState().setShowArchived(true);
     expect(useConversationHistoryStore.getState().showArchived).toBe(true);
     await useConversationHistoryStore.getState().performSearch('q');
-    expect(tauri.agentSearchConversations).toHaveBeenCalledWith('q', undefined, true);
+    expect(tauri.agentSearchConversations).toHaveBeenCalledWith('q', undefined, true, expect.objectContaining({ offset: 0 }));
 
     useConversationHistoryStore.getState().reset();
     expect(useConversationHistoryStore.getState().showArchived).toBe(false);

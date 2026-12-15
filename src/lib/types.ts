@@ -1458,6 +1458,7 @@ export interface OrphanConversationGroup {
 }
 
 export interface AgentConversation {
+  preview?: string;
   id: string;
   connectionId: string;
   title: string;
@@ -1577,7 +1578,11 @@ export interface ConversationSearchResult {
   connectionId: string;
   matchedSnippet: string;
   matchCount: number;
-  /** 匹配消息 id，按时间升序，最多 200 条 */
+  titleMatched?: boolean;
+  archivedAt?: string | null;
+  matchedAt?: string | null;
+  snippetIndex?: number;
+  /** 匹配消息 id，按时间升序 */
   matchedMessageIds: string[];
   updatedAt: string;
 }
