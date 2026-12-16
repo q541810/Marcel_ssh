@@ -253,7 +253,7 @@ pub async fn open_external_url(app: tauri::AppHandle, url: String) -> Result<(),
         .map_err(|e| AppError::Other(format!("打开浏览器失败: {}", e)))
 }
 
-/// 检查源列表：GitHub raw 为主，jsDelivr 各入口为国内网络 fallback。
+/// 检查源列表：GitHub raw、GitHub 镜像和 jsDelivr 各入口。
 /// 主应用并发请求所有源，只在 `collect_releases` 收到的候选里取最高版本。
 ///
 /// **为什么列多个 jsDelivr 域名**：jsDelivr 是一组指向不同边缘节点的入口域名
@@ -274,6 +274,7 @@ pub async fn open_external_url(app: tauri::AppHandle, url: String) -> Result<(),
 /// `cdn`/`testingcf` 仍是 v1.7.2）。只看最快一份很容易漏掉刚发布的新版。
 pub const CHECK_URLS: &[&str] = &[
     "https://raw.githubusercontent.com/q541810/Marcel_ssh/main/latest.json",
+    "https://fczguz.fast1.fly/q541810/Marcel_ssh/raw/main/latest.json",
     "https://cdn.jsdelivr.net/gh/q541810/Marcel_ssh@main/latest.json",
     "https://fastly.jsdelivr.net/gh/q541810/Marcel_ssh@main/latest.json",
     "https://gcore.jsdelivr.net/gh/q541810/Marcel_ssh@main/latest.json",
