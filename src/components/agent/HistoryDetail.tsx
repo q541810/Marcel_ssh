@@ -87,7 +87,9 @@ export function HistoryDetail({
     );
   const resume =
     action &&
-    (orphan ? (
+    (orphan && !browser.origin.canChooseHost ? (
+      <span className="text-meta text-fg-secondary">请到设置的「聊天历史记录」中转移会话</span>
+    ) : orphan ? (
       <button
         className="text-meta text-indigo-500 shrink-0 py-2"
         onClick={() => onTransfer?.(selected.connectionId)}
@@ -120,7 +122,7 @@ export function HistoryDetail({
               <h3 className="font-medium text-body truncate text-fg">{selected.title}</h3>
             )}
             <div className="truncate text-caption text-fg-tertiary">
-              {names.get(selected.connectionId) ?? '其他服务器'} ·{' '}
+              {!browser.origin.host && (names.get(selected.connectionId) ?? '其他服务器') + ' · '}
               {new Date(selected.updatedAt).toLocaleString()}
               {selected.archivedAt && ' · 已归档'}
             </div>

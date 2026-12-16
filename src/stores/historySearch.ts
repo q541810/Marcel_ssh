@@ -20,7 +20,6 @@ export interface HistorySearchActions {
   setFilter: (patch: HistoryFilter) => void | Promise<void>;
   loadMoreResults: () => Promise<void>;
   resetSearch: () => void;
-  enterCurrentSearch: (conversationId: string) => () => void;
 }
 
 const PAGE = 40;
@@ -120,36 +119,6 @@ export const createHistorySearch: (
     },
     clearSearch: () => {
       change('');
-    },
-    // 手机的二级搜索暂时占用消息预览，返回时还原已翻过的结果，不重新拉第一页。
-    enterCurrentSearch: (conversationId) => {
-      const {
-        filter,
-        searchInput,
-        debouncedQuery,
-        searchResults,
-        moreResults,
-        searchError,
-        loadingSearch,
-        showArchived,
-        selectedConnId,
-      } = get();
-      invalidate();
-      set({ filter: { conversationId }, searchInput: '', debouncedQuery: '', showArchived: false });
-      return () => {
-        invalidate();
-        set({
-          filter,
-          searchInput,
-          debouncedQuery,
-          searchResults,
-          moreResults,
-          searchError,
-          showArchived,
-          selectedConnId,
-        });
-        if (loadingSearch) void run(debouncedQuery, searchResults.length > 0);
-      };
     },
     resetSearch: () => {
       invalidate();

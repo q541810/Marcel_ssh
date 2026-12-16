@@ -1,14 +1,17 @@
 // @vitest-environment jsdom
 import { describe, expect, it, vi, beforeEach, afterEach } from 'vitest';
 import { act } from 'react';
+import { Simulate } from 'react-dom/test-utils';
 import { createRoot, type Root } from 'react-dom/client';
 import type { AgentConversation, SavedConnection } from '@/lib/types';
 
 const tauriMock = vi.hoisted(() => ({
   getConnections: vi.fn(),
   agentListConversationsByConnection: vi.fn(),
+  agentListOrphanConversationGroups: vi.fn(),
   agentListArchivedConversations: vi.fn(),
   agentSearchConversations: vi.fn(),
+  agentLoadMessageWindow: vi.fn(),
   agentGetConversation: vi.fn(),
   agentLoadConversation: vi.fn(),
   agentSetConversationPinned: vi.fn(),
@@ -22,6 +25,7 @@ vi.mock('@tauri-apps/plugin-clipboard-manager', () => ({ writeText: vi.fn() }));
 
 import MobileChatHistorySheet from './MobileChatHistorySheet';
 import { useConnectionStore } from '@/stores/connectionStore';
+import { useSessionStore } from '@/stores/sessionStore';
 import { useConversationHistoryStore } from '@/stores/conversationHistoryManager';
 import { useConversationStore } from '@/stores/conversationStore';
 
@@ -57,6 +61,8 @@ beforeEach(() => {
   vi.clearAllMocks();
   tauriMock.getConnections.mockResolvedValue([connection]);
   tauriMock.agentListConversationsByConnection.mockResolvedValue([]);
+  tauriMock.agentListOrphanConversationGroups.mockResolvedValue([]);
+  tauriMock.agentSearchConversations.mockResolvedValue([]);
   tauriMock.agentListArchivedConversations.mockResolvedValue([archivedConv()]);
   tauriMock.agentGetConversation.mockResolvedValue(archivedConv());
   (globalThis as Record<string, unknown>).ResizeObserver = class {
@@ -65,9 +71,21 @@ beforeEach(() => {
     disconnect() {}
   };
   useConnectionStore.setState({
-    connections: [connection],
+    connections: [connection, { ...connection, id: 'conn-2', name: '另一台机器' }],
     loading: false,
     error: null,
+  });
+  useSessionStore.setState({
+    activeSessionId: 'a',
+    sessions: {
+      a: {
+        id: 'a',
+        connectionId: 'a',
+        configId: connection.id,
+        createdAt: NOW,
+        status: 'connected',
+      },
+    },
   });
   useConversationHistoryStore.setState({
     conversationsByConn: {},
@@ -88,6 +106,8 @@ beforeEach(() => {
     renameInput: '',
   });
   useConversationStore.setState({
+    activeConversationId: 'current',
+    conversations: { current: archivedConv({ id: 'current', archivedAt: undefined }) },
     archivedConversations: { 'conn-1': [archivedConv()] },
     archivedLoading: {},
   });
@@ -102,9 +122,9 @@ afterEach(() => {
   document.body.innerHTML = '';
 });
 
-async function renderSheet() {
+async function renderSheet(fromAgent = false) {
   await act(async () => {
-    root.render(<MobileChatHistorySheet open onClose={() => {}} />);
+    root.render(<MobileChatHistorySheet open fromAgent={fromAgent} onClose={() => {}} />);
     await new Promise((resolve) => setTimeout(resolve, 0));
   });
 }
@@ -124,9 +144,90 @@ async function click(el: HTMLElement) {
   });
 }
 
+it('Agent 只有统一的历史搜索入口，切会话、筛选和搜索都留在当前机器', async () => {
+  await renderSheet(true);
+  expect(document.body.textContent).not.toContain('搜索当前对话');
+  expect(document.querySelector('input[aria-label="搜索标题或聊天内容"]')).not.toBeNull();
+  expect(document.activeElement).not.toBe(document.querySelector('input'));
+  expect(document.querySelector('[aria-label^="服务器范围"]')).toBeNull();
+  expect(document.body.textContent).not.toContain('另一台机器');
+  expect(tauriMock.agentListConversationsByConnection).not.toHaveBeenCalledWith('conn-2', true);
+  expect(tauriMock.agentListOrphanConversationGroups).not.toHaveBeenCalled();
+  await click(findButton('筛选'));
+  await click(findButton('显示已归档'));
+  expect(tauriMock.agentListArchivedConversations).toHaveBeenCalledWith('conn-1');
+  expect(tauriMock.agentListArchivedConversations).not.toHaveBeenCalledWith('conn-2');
+  await click(findButton('重置筛选'));
+  const search = useConversationHistoryStore.getState().performSearch;
+  await act(async () => search('测试'));
+  expect(tauriMock.agentSearchConversations).toHaveBeenCalledWith(
+    '测试',
+    'conn-1',
+    false,
+    expect.objectContaining({ conversationId: undefined }),
+  );
+  expect(document.body.textContent).toContain('没有找到匹配');
+  expect(document.body.textContent).not.toContain('全部服务器');
+});
+
+it('历史搜索能打开当前对话的匹配消息，返回后保留结果', async () => {
+  tauriMock.agentSearchConversations.mockResolvedValueOnce([
+    {
+      conversationId: 'current',
+      connectionId: 'conn-1',
+      title: '部署记录',
+      updatedAt: NOW,
+      matchedSnippet: '部署完成',
+      matchCount: 2,
+      matchedMessageIds: ['m1', 'm2'],
+      snippetIndex: 1,
+    },
+  ]);
+  tauriMock.agentLoadMessageWindow.mockResolvedValue({
+    messages: [],
+    hasEarlier: true,
+    hasLater: true,
+  });
+  await renderSheet(true);
+  await act(async () => useConversationHistoryStore.getState().performSearch('部署'));
+  await click(findButton('部署记录'));
+  expect(tauriMock.agentLoadMessageWindow).toHaveBeenCalledWith('current', 'm2');
+  expect(document.body.textContent).toContain('匹配 2 / 2');
+  await click(document.querySelector('button[aria-label="上一条匹配"]')!);
+  expect(tauriMock.agentLoadMessageWindow).toHaveBeenLastCalledWith('current', 'm1');
+  const back = document.querySelectorAll<HTMLButtonElement>('button[aria-label="返回"]');
+  await click(back[back.length - 1]);
+  act(() => Simulate.animationEnd(document.querySelector('.mobile-fullscreen-exit')!));
+  expect(useConversationHistoryStore.getState().selectedConv).toBeNull();
+  expect(document.querySelector<HTMLInputElement>('input')?.value).toBe('部署');
+  expect(findButton('部署记录')).toBeDefined();
+  expect(tauriMock.agentSearchConversations).toHaveBeenCalledTimes(1);
+});
+
+it('没有活动标签时按时间合并会话，机器名只作标注，无需先展开机器', async () => {
+  useSessionStore.setState({ activeSessionId: null, sessions: {} });
+  tauriMock.agentListConversationsByConnection
+    .mockResolvedValueOnce([archivedConv({ id: 'c1', title: '较早的对话', archivedAt: null })])
+    .mockResolvedValueOnce([
+      archivedConv({
+        id: 'c2',
+        connectionId: 'conn-2',
+        title: '最新对话',
+        updatedAt: '2026-10-03T00:00:00.000Z',
+        archivedAt: null,
+      }),
+    ]);
+  await renderSheet(true);
+  expect(document.querySelector('[aria-label^="服务器范围"]')).toBeNull();
+  expect(findButton('最新对话').textContent).toContain('另一台机器');
+  expect(findButton('较早的对话').textContent).toContain('srv');
+  expect(document.body.textContent).toMatch(/最新对话.*较早的对话/);
+});
+
 describe('MobileChatHistorySheet 归档', () => {
   it('默认不显示归档；打开开关后展开连接能看到归档会话与恢复入口', async () => {
     await renderSheet();
+    expect(document.querySelector('[aria-label^="服务器范围"]')).not.toBeNull();
     // 开关本身带「已归档」三个字，用归档项的内容判断默认视图
     expect(document.body.textContent).not.toContain('旧会话');
     expect(document.body.textContent).not.toContain('归档于');
@@ -140,9 +241,7 @@ describe('MobileChatHistorySheet 归档', () => {
     expect(document.body.textContent).toContain('已归档');
     expect(document.body.textContent).toContain('旧会话');
     expect(document.body.textContent).toContain('归档于');
-    expect(
-      document.querySelector('button[aria-label="恢复 旧会话"]'),
-    ).not.toBeNull();
+    expect(document.querySelector('button[aria-label="恢复 旧会话"]')).not.toBeNull();
   });
 
   it('点恢复调用 unarchive 并从归档分组消失', async () => {
@@ -152,9 +251,7 @@ describe('MobileChatHistorySheet 归档', () => {
     await click(findButton('显示已归档'));
     await click(findButton('srv'));
 
-    await click(
-      document.querySelector('button[aria-label="恢复 旧会话"]') as HTMLElement,
-    );
+    await click(document.querySelector('button[aria-label="恢复 旧会话"]') as HTMLElement);
 
     expect(tauriMock.agentUnarchiveConversation).toHaveBeenCalledWith('conv-arch');
   });
@@ -166,9 +263,7 @@ describe('MobileChatHistorySheet 归档', () => {
     await click(findButton('显示已归档'));
     await click(findButton('srv'));
 
-    await click(
-      document.querySelector('button[aria-label="永久删除 旧会话"]') as HTMLElement,
-    );
+    await click(document.querySelector('button[aria-label="永久删除 旧会话"]') as HTMLElement);
     expect(document.body.textContent).toContain('此操作不可撤销');
     expect(tauriMock.agentDeleteConversation).not.toHaveBeenCalled();
   });

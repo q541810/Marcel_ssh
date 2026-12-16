@@ -70,15 +70,13 @@ export function HistoryList({
       setError(getErrorMessage(err));
     }
   }
+  const merged = !origin.canChooseHost && !origin.host;
   const row = (conv: AgentConversation) => {
     const h = useHistory.getState();
     const id = conv.id;
     const isArchived = !!conv.archivedAt;
     const quick =
-      !isArchived &&
-      !archived &&
-      origin.host === conv.connectionId &&
-      filter.connectionId === origin.host;
+      origin.quickSwitch && !isArchived && !archived && origin.host === conv.connectionId;
     const label = conv.title;
     if (editing?.id === id)
       return (
@@ -161,7 +159,8 @@ export function HistoryList({
           {conv.preview && (
             <div className="text-meta text-fg-secondary truncate">{conv.preview}</div>
           )}
-          <div className="text-caption text-fg-tertiary mt-0.5">
+          <div className="truncate text-caption text-fg-tertiary mt-0.5">
+            {merged && hosts.get(conv.connectionId) + ' · '}
             {isArchived && '归档于 '}
             {new Date(conv.archivedAt ?? conv.updatedAt).toLocaleString()}
           </div>
@@ -229,6 +228,63 @@ export function HistoryList({
       </div>
     );
   };
+  const conversations = (ids: string[]) => {
+    const convs = ids.flatMap((id) => list[id] ?? []);
+    const old = archived ? ids.flatMap((id) => archivedList[id] ?? []) : [];
+    if (merged)
+      old.sort(
+        (a, b) => Date.parse(b.archivedAt ?? b.updatedAt) - Date.parse(a.archivedAt ?? a.updatedAt),
+      );
+    return (
+      <>
+        {!loading && !convs.length && !archived && (
+          <div className="p-4 text-center text-fg-tertiary">暂无历史会话</div>
+        )}
+        {groupConversationsWithPinned(convs).map((group) => (
+          <div key={group.key}>
+            <div className="px-3 pt-3 pb-1 text-caption text-fg-tertiary font-medium">
+              {group.label}
+            </div>
+            {group.items.map(row)}
+          </div>
+        ))}
+        {archived && (
+          <div>
+            <div className="px-3 py-2 text-caption text-fg-tertiary">已归档</div>
+            {old.length ? (
+              old.map(row)
+            ) : (
+              <div className="px-3 pb-2 text-meta text-fg-tertiary">
+                {ids.some((id) => archiveBusy[id]) ? '加载中…' : '暂无归档会话'}
+              </div>
+            )}
+          </div>
+        )}
+      </>
+    );
+  };
+  const renderList = () => {
+    if (filter.connectionId) return conversations([filter.connectionId]);
+    // 没有活动标签时，Agent 仍可直接选会话，只有设置页按机器折叠。
+    if (merged) return conversations([...hosts.keys()]);
+    return [...hosts].map(([id, name]) => {
+      const open = expanded === id;
+      const count = (list[id]?.length ?? 0) + (archived ? (archivedList[id]?.length ?? 0) : 0);
+      return (
+        <div key={id}>
+          <button
+            className="flex items-center w-full text-left rounded-lg hover:bg-fill gap-1 px-2 py-2.5"
+            onClick={() => useHistory.getState().setSelectedConnId(open ? null : id)}
+          >
+            {open ? <ChevronDown size={14} /> : <ChevronRight size={14} />}
+            <span className="truncate flex-1">{name}</span>
+            <span className="text-meta text-fg-tertiary">{count}</span>
+          </button>
+          {open && <div className="pl-2">{conversations([id])}</div>}
+        </div>
+      );
+    });
+  };
   return (
     <div className="min-h-0 flex-1 overflow-y-auto overscroll-contain" ref={scroller}>
       {searching ? (
@@ -244,59 +300,8 @@ export function HistoryList({
           {!loading && !hosts.size && (
             <div className="p-4 text-center text-fg-tertiary">暂无连接记录</div>
           )}
-          {[...hosts].map(([id, name]) => {
-            const scoped = !!filter.connectionId;
-            if (scoped && filter.connectionId !== id) return null;
-            const open = scoped || expanded === id;
-            const convs = list[id] ?? [];
-            const old = archivedList[id] ?? [];
-            return (
-              <div key={id}>
-                {!scoped && (
-                  <button
-                    className="flex items-center w-full text-left rounded-lg hover:bg-fill gap-1 px-2 py-2.5"
-                    onClick={() => {
-                      useHistory.getState().setSelectedConnId(open ? null : id);
-                    }}
-                  >
-                    {open ? <ChevronDown size={14} /> : <ChevronRight size={14} />}
-                    <span className="truncate flex-1">{name}</span>
-                    <span className="text-meta text-fg-tertiary">
-                      {convs.length + (archived ? old.length : 0)}
-                    </span>
-                  </button>
-                )}
-                {open && (
-                  <div className={scoped ? '' : 'pl-2'}>
-                    {!loading && !convs.length && !archived && (
-                      <div className="p-4 text-center text-fg-tertiary">暂无历史会话</div>
-                    )}
-                    {groupConversationsWithPinned(convs).map((group) => (
-                      <div key={group.key}>
-                        <div className="px-3 pt-3 pb-1 text-caption text-fg-tertiary font-medium">
-                          {group.label}
-                        </div>
-                        {group.items.map(row)}
-                      </div>
-                    ))}
-                    {archived && (
-                      <div>
-                        <div className="px-3 py-2 text-caption text-fg-tertiary">已归档</div>
-                        {old.length ? (
-                          old.map(row)
-                        ) : (
-                          <div className="px-3 pb-2 text-meta text-fg-tertiary">
-                            {archiveBusy[id] ? '加载中…' : '暂无归档会话'}
-                          </div>
-                        )}
-                      </div>
-                    )}
-                  </div>
-                )}
-              </div>
-            );
-          })}
-          {!filter.connectionId && children}
+          {hosts.size > 0 && renderList()}
+          {origin.canChooseHost && !filter.connectionId && children}
         </div>
       )}
     </div>

@@ -7,6 +7,7 @@ import {
 import Select from '@/components/ui/Select';
 import { highlightPlainText } from './historyHighlight';
 import type { HistoryBrowser } from './useHistoryBrowser';
+import { useHistorySearchHeight } from './useHistoryMotion';
 
 type ScopePicker = ComponentType<{
   value: string;
@@ -21,60 +22,74 @@ export function HistoryControls({
   picker: Picker = Select,
   compact,
   onClose,
-  onCurrent,
 }: {
   browser: HistoryBrowser;
   picker?: ScopePicker;
   compact?: boolean;
   onClose?: () => void;
-  onCurrent?: () => void;
 }) {
   const { origin, filter, hosts, archived, query } = browser;
   const setFilter = useHistory((s) => s.setFilter);
   const setInput = useHistory((s) => s.setSearchInput);
   const [expanded, setExpanded] = useState(false);
   const field = useRef<HTMLInputElement>(null);
-  const options = [
-    { value: '', label: '全部服务器' },
-    ...[...hosts].map(([id, name]) => ({
-      value: id,
-      label: id === origin.host ? '当前服务器' : name,
-    })),
-  ];
   const listError = useHistory((s) => s.listError);
   const filtered = !!(filter.from || filter.through || archived);
   const inConversation = !!filter.conversationId || compact;
+  const switching = !compact && !origin.canChooseHost;
+  const [focused, setFocused] = useState(false);
+  const height = useHistorySearchHeight(field, switching && focused);
+  const prompt = inConversation ? '搜索当前对话' : '搜索标题或聊天内容';
   return (
-    <div className="shrink-0 border-b border-edge-subtle px-3 pb-2 pt-2 space-y-2">
-      <div className={'flex items-center gap-2 ' + (compact ? '' : 'flex-wrap')}>
-        <div className="relative min-w-0 flex-[2_1_20rem]">
+    <div
+      className={
+        'shrink-0 border-b border-edge-subtle px-3 space-y-2 ' +
+        (switching ? 'py-1 pointer-coarse:py-1.5' : 'py-2')
+      }
+    >
+      <div className={'flex items-center gap-2 ' + (origin.canChooseHost ? 'flex-wrap' : '')}>
+        <div className={'relative min-w-0 flex-[2_1_20rem] ' + (switching ? 'self-start' : '')}>
           <Search
             size={15}
-            className="absolute left-2.5 top-1/2 -translate-y-1/2 text-fg-tertiary pointer-events-none"
+            className="absolute z-10 left-2.5 top-1/2 -translate-y-1/2 text-fg-tertiary pointer-events-none"
           />
-          <input
-            ref={field}
-            autoFocus={compact || Picker === Select}
-            type="text"
-            enterKeyHint="search"
-            value={query}
-            className="field w-full rounded-lg text-body pl-8 pr-8 py-2 text-fg"
-            placeholder={inConversation ? '搜索当前对话…' : '搜索标题或聊天内容…'}
-            onChange={(e) => setInput(e.target.value)}
-            onKeyDown={(e) => {
-              if (e.nativeEvent.isComposing || e.key !== 'Enter') return;
-              e.preventDefault();
-              const h = useHistory.getState();
-              if (inConversation && h.activeMatchIds.length) {
-                const count = h.activeMatchIds.length;
-                void h.setMatchIndex((h.matchIndex + (e.shiftKey ? -1 : 1) + count) % count);
-              } else if (query.trim()) void h.performSearch(query);
-            }}
-          />
+          {/* 触屏点击区向外补足，搜索栏高度只由输入框和上下留白决定。 */}
+          <label className={switching ? 'block cursor-text pointer-coarse:hit-area' : 'block'}>
+            <input
+              ref={field}
+              autoFocus={compact || (origin.canChooseHost && Picker === Select)}
+              type="text"
+              enterKeyHint="search"
+              value={query}
+              style={switching ? { height } : undefined}
+              onFocus={switching ? () => setFocused(true) : undefined}
+              onBlur={switching ? () => setFocused(false) : undefined}
+              className={
+                'field w-full rounded-lg text-body pl-8 pr-8 text-fg ' +
+                (switching
+                  ? 'relative block [--history-field-height:1.75rem] pointer-coarse:[--history-field-height:2rem] outline-none! ' +
+                    'motion-safe:transition-[border-color,box-shadow]! motion-safe:duration-200! motion-safe:ease-(--spring-smooth)! motion-reduce:transition-none!'
+                  : 'py-2')
+              }
+              aria-label={prompt}
+              placeholder={prompt + '…'}
+              onChange={(e) => setInput(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.nativeEvent.isComposing || e.key !== 'Enter') return;
+                e.preventDefault();
+                const h = useHistory.getState();
+                if (inConversation && h.activeMatchIds.length) {
+                  const count = h.activeMatchIds.length;
+                  void h.setMatchIndex((h.matchIndex + (e.shiftKey ? -1 : 1) + count) % count);
+                } else if (query.trim()) void h.performSearch(query);
+              }}
+            />
+          </label>
           {query && (
             <button
               aria-label="清除搜索"
               className="absolute right-1 top-1/2 -translate-y-1/2 p-1 text-fg-secondary"
+              onMouseDown={(e) => e.preventDefault()}
               onClick={() => {
                 setInput('');
                 field.current?.focus();
@@ -94,24 +109,29 @@ export function HistoryControls({
           </button>
         )}
         {!compact && (
-          <div className="flex flex-[1_1_19rem] items-center gap-2 text-meta text-fg-secondary min-w-0">
-            <div className="min-w-0 flex-1">
-              <Picker
-                value={filter.connectionId ?? ''}
-                options={options}
-                className={
-                  Picker === Select
-                    ? 'w-full'
-                    : 'w-full rounded-lg bg-fill-soft px-2.5 py-1.5 text-meta text-fg hover:bg-fill'
-                }
-                ariaLabel="服务器范围"
-                onChange={(value) => setFilter({ connectionId: value || undefined })}
-              />
-            </div>
-            {origin.conversation && onCurrent && (
-              <button className="hit-area px-1 text-indigo-500 font-medium" onClick={onCurrent}>
-                搜索当前对话
-              </button>
+          <div
+            className={
+              'flex items-center gap-2 text-meta text-fg-secondary ' +
+              (origin.canChooseHost ? 'min-w-0 flex-[1_1_19rem]' : 'shrink-0')
+            }
+          >
+            {origin.canChooseHost && (
+              <div className="min-w-0 flex-1">
+                <Picker
+                  value={filter.connectionId ?? ''}
+                  options={[
+                    { value: '', label: '全部服务器' },
+                    ...[...hosts].map(([value, label]) => ({ value, label })),
+                  ]}
+                  className={
+                    Picker === Select
+                      ? 'w-full'
+                      : 'w-full rounded-lg bg-fill-soft px-2.5 py-1.5 text-meta text-fg hover:bg-fill'
+                  }
+                  ariaLabel="服务器范围"
+                  onChange={(value) => setFilter({ connectionId: value || undefined })}
+                />
+              </div>
             )}
             <button
               className={
@@ -214,14 +234,12 @@ export function HistoryControls({
 export function HistoryResults({ browser }: { browser: HistoryBrowser }) {
   const { results, more, busy, error } = browser;
   const selected = useHistory((s) => s.selectedConvId);
-  const nested = useHistory((s) => !!s.filter.conversationId);
   const loadMore = useHistory((s) => s.loadMoreResults);
   const sentinel = useRef<HTMLButtonElement>(null);
-  const { query, names, filter } = browser;
+  const { query, names, filter, origin } = browser;
   useEffect(() => {
     const el = sentinel.current;
-    if (nested || !el || !more || error || busy || typeof IntersectionObserver === 'undefined')
-      return;
+    if (!el || !more || error || busy || typeof IntersectionObserver === 'undefined') return;
     const observer = new IntersectionObserver(
       (entries) => {
         if (entries[0].isIntersecting) void loadMore();
@@ -230,7 +248,7 @@ export function HistoryResults({ browser }: { browser: HistoryBrowser }) {
     );
     observer.observe(el);
     return () => observer.disconnect();
-  }, [more, error, busy, loadMore, nested]);
+  }, [more, error, busy, loadMore]);
   return (
     <div className="p-2 text-body text-fg-secondary space-y-1">
       {results.map((r) => (
@@ -252,10 +270,12 @@ export function HistoryResults({ browser }: { browser: HistoryBrowser }) {
               {new Date(r.matchedAt ?? r.updatedAt).toLocaleDateString()}
             </span>
           </div>
-          <div className="truncate text-caption text-fg-tertiary">
-            {names.get(r.connectionId) ?? '其他服务器'}
-            {r.archivedAt && ' · 已归档'}
-          </div>
+          {(!origin.host || r.archivedAt) && (
+            <div className="truncate text-caption text-fg-tertiary">
+              {!origin.host && (names.get(r.connectionId) ?? '其他服务器')}
+              {r.archivedAt && (origin.host ? '已归档' : ' · 已归档')}
+            </div>
+          )}
           {r.matchedSnippet && (
             <div className="line-clamp-3 break-words text-meta">
               {highlightPlainText(r.matchedSnippet, query)}
@@ -292,7 +312,7 @@ export function HistoryResults({ browser }: { browser: HistoryBrowser }) {
           !results.length && (
             <>
               没有找到匹配的聊天记录
-              {filter.connectionId && (
+              {origin.canChooseHost && filter.connectionId && (
                 <button
                   className="flex mx-auto items-center gap-1 mt-2 py-2 text-indigo-500"
                   onClick={() => useHistory.getState().setFilter({ connectionId: undefined })}

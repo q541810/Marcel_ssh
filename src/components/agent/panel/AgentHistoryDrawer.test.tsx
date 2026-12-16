@@ -268,3 +268,101 @@ describe('AgentHistoryDrawer（原 AgentPanel 内联历史抽屉，行为不变�
     expect(onClose).toHaveBeenCalledTimes(1);
   });
 });
+
+describe('历史抽屉动效', () => {
+  const original = Element.prototype.animate;
+  const plays: { element: Element; frames: Keyframe[]; animation: Animation; duration: number }[] = [];
+
+  beforeEach(() => {
+    plays.length = 0;
+    Element.prototype.animate = function (frames, options) {
+      const animation = { currentTime: 0, cancel: vi.fn(), onfinish: null } as unknown as Animation;
+      const duration = typeof options === 'number' ? options : Number(options?.duration);
+      plays.push({ element: this, frames: frames as Keyframe[], animation, duration });
+      return animation;
+    };
+  });
+
+  afterEach(() => {
+    if (original) Element.prototype.animate = original;
+    else delete (Element.prototype as Partial<Element>).animate;
+    vi.unstubAllGlobals();
+  });
+
+  it('滑入一半关闭再重开，位置、速度和背景亮度接续，旧回调不能关闭新抽屉', async () => {
+    const onEnd = vi.fn();
+    const props = baseProps();
+    await render(props);
+    const [enter, shade] = plays;
+    expect(enter.frames[0].transform).toBe('translateX(100%)');
+    expect(enter.frames[enter.frames.length - 1].transform).toBe('translateX(0%)');
+    enter.animation.currentTime = 50;
+    shade.element.setAttribute('style', 'opacity: 0.4');
+    await render({ ...props, presence: { ...presence, phase: 'exit', onAnimationEnd: onEnd } });
+    const [, , exit, dim] = plays;
+    expect(enter.animation.cancel).toHaveBeenCalled();
+    expect(exit.frames[0].transform).toBe('translateX(60%)');
+    expect(dim.frames[0].opacity).toBe(0.4);
+    // 仍有向左的速度，先减速再转向。
+    expect(Number(dim.frames[1].opacity)).toBeGreaterThan(0.4);
+    expect(dim.frames[dim.frames.length - 1].opacity).toBe(0);
+    exit.animation.currentTime = 90;
+    dim.element.setAttribute('style', 'opacity: 0.25');
+    await render(props);
+    expect(plays[4].frames[0].transform).toBe('translateX(75%)');
+    expect(plays[5].frames[0].opacity).toBe(0.25);
+    expect(exit.animation.onfinish).toBeNull();
+    expect(onEnd).not.toHaveBeenCalled();
+  });
+
+  it('双栏伸缩可以连续反向，不重播入场和遮罩，也不因结果刷新重新起步', async () => {
+    const props = baseProps({ expanded: false });
+    const wide = { ...props, expanded: true };
+    await render(props);
+    expect(plays).toHaveLength(2);
+    await render(wide);
+    await render({ ...wide, loading: true });
+    expect(plays).toHaveLength(3);
+    const expand = plays[2];
+    expect(expand.frames[0].width).toBeDefined();
+
+    function interrupt(play: (typeof plays)[number]) {
+      const index = Math.floor(play.frames.length / 5);
+      play.animation.currentTime = (index * play.duration) / (play.frames.length - 1);
+      return play.frames[index].width;
+    }
+    const first = interrupt(expand);
+    await render(props);
+    const shrink = plays[3];
+    expect(expand.animation.cancel).toHaveBeenCalledOnce();
+    expect(shrink.frames[0].width).toBe(first);
+    expect(shrink.frames[shrink.frames.length - 1].width).toBe(expand.frames[0].width);
+
+    const second = interrupt(shrink);
+    await render(wide);
+    expect(shrink.animation.cancel).toHaveBeenCalledOnce();
+    expect(plays[4].frames[0].width).toBe(second);
+    expect(plays).toHaveLength(5);
+  });
+
+  it('减少动态效果时切换单双栏不播放宽度动画', async () => {
+    vi.stubGlobal('matchMedia', () => ({ matches: true }));
+    await render(baseProps({ expanded: true }));
+    await render(baseProps({ expanded: false }));
+    await render(baseProps({ expanded: true }));
+    expect(plays).toHaveLength(2);
+  });
+
+  it('减少动态效果时只淡入淡出，完成退出后通知卸载', async () => {
+    vi.stubGlobal('matchMedia', () => ({ matches: true }));
+    const onEnd = vi.fn();
+    await render(baseProps());
+    expect(plays[0].frames).toEqual([{ opacity: 0 }, { opacity: 1 }]);
+    plays[0].animation.currentTime = 120;
+    await render(baseProps({ presence: { ...presence, phase: 'exit', onAnimationEnd: onEnd } }));
+    expect(plays[2].frames).toEqual([{ opacity: 1 }, { opacity: 0 }]);
+    const exit = plays[2].animation;
+    exit.onfinish?.call(exit, new Event('finish') as AnimationPlaybackEvent);
+    expect(onEnd).toHaveBeenCalledOnce();
+  });
+});

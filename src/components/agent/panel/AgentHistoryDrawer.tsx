@@ -7,6 +7,7 @@ import { getErrorMessage } from "@/lib/errors";
 import { getConversationAgentStatus } from "@/stores/agentStatusSelectors";
 import { AgentStatusIndicator } from "../AgentStatusIndicator";
 import { ForkMark } from "../ForkMark";
+import { useHistoryDrawerMotion } from "../useHistoryMotion";
 import type { AgentConversation, AgentTask } from "@/lib/types";
 
 type AgentHistoryDrawerProps = {
@@ -56,6 +57,7 @@ export function AgentHistoryDrawer({
   onUnarchive,
   onDeletePermanently,
 }: AgentHistoryDrawerProps) {
+  const { drawer, backdrop, width } = useHistoryDrawerMotion(presence, expanded);
   const [editingConvId, setEditingConvId] = useState<string | null>(null);
   const [editingTitle, setEditingTitle] = useState("");
   const [mode, setMode] = useState<DrawerMode>("active");
@@ -164,21 +166,11 @@ export function AgentHistoryDrawer({
 
   return (
     <>
+      <div ref={backdrop} className="absolute inset-0 bg-black/40 z-20" onClick={onClose} />
       <div
-        className={`absolute inset-0 bg-black/40 z-20 ${
-          presence.phase === "exit"
-            ? "animate-fadeOut"
-            : "animate-fadeIn"
-        }`}
-        onClick={onClose}
-      />
-      <div
-        onAnimationEnd={presence.onAnimationEnd}
-        className={`absolute top-0 right-0 h-full max-w-full motion-safe:transition-[width] duration-200 ${expanded ? "w-[62rem]" : "w-[23rem]"} bg-surface-sunken border-l border-edge-subtle z-30 flex flex-col shadow-overlay ${
-          presence.phase === "exit"
-            ? "animate-slideOutRight"
-            : "animate-slideInRight"
-        }`}
+        ref={drawer}
+        style={{ width }}
+        className="absolute top-0 right-0 h-full max-w-full bg-surface-sunken border-l border-edge-subtle z-30 flex flex-col shadow-overlay"
       >
         <div className="flex items-center justify-between px-3 py-2 border-b border-edge-subtle">
           {mode === "archived" ? (

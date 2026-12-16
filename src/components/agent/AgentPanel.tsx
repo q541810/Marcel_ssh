@@ -52,7 +52,7 @@ import { MascotHero } from "@/components/mascot/MascotPerch";
 import { mascotForEmptyState, type MascotEmptyReason } from "@/lib/mascot/mood";
 
 export default function AgentPanel() {
-  const [finding, setFinding] = useState(false);
+  const [findOrigin, setFindOrigin] = useState<HTMLElement | null>(null);
   const [tasksDrawerOpen, setTasksDrawerOpen] = useState(false);
   const [showHistoryModal, setShowHistoryModal] = useState(false);
   const [rollbackNotice, setRollbackNotice] = useState<string | null>(null);
@@ -390,15 +390,22 @@ export default function AgentPanel() {
 
   const canFind = canInteract && !!activeConversationId && !!activeConfigId &&
     activeConversation?.connectionId === activeConfigId && !isSubConversation && !showHistoryModal;
-  const openFind = () => {
-    setFinding(true);
-    agentRootRef.current?.querySelector<HTMLInputElement>('[data-chat-find] input')?.select();
+  const openFind = (origin: HTMLElement) => {
+    if (!findOrigin) setFindOrigin(origin);
+    else agentRootRef.current?.querySelector<HTMLInputElement>('[data-chat-find] input')?.select();
+  };
+  const closeFind = () => {
+    setFindOrigin(null);
+    // 查找期间若已点到终端等其他区域，关闭时不要把焦点抢回来。
+    if (document.activeElement?.closest('[data-chat-find]')) {
+      (findOrigin?.isConnected ? findOrigin : agentRootRef.current)?.focus({ preventScroll: true });
+    }
   };
   const handleHistoryClick = () => {
-    setFinding(false);
+    setFindOrigin(null);
     setShowHistoryModal(true);
   };
-  useEffect(() => { setFinding(false); }, [activeConversationId, activeSessionId]);
+  useEffect(() => { setFindOrigin(null); }, [activeConversationId, activeSessionId]);
 
   const handleOpenTaskCenter = (tab: 'agents' | 'jobs') => {
     setTasksDrawerTab(tab);
@@ -413,7 +420,7 @@ export default function AgentPanel() {
       onKeyDownCapture={e => {
         if (canFind && (e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "f") {
           e.preventDefault();
-          openFind();
+          openFind(e.target instanceof HTMLElement ? e.target : e.currentTarget);
         }
       }}
       className="relative flex flex-col h-full bg-surface"
@@ -424,7 +431,6 @@ export default function AgentPanel() {
         activeConversationId={activeConversationId}
         canInteract={canInteract}
         onNewConversation={handleNewConversation}
-        onFind={canFind ? openFind : undefined}
         onHistoryClick={handleHistoryClick}
         onOpenTaskCenter={handleOpenTaskCenter}
       />
@@ -537,8 +543,8 @@ export default function AgentPanel() {
         />
       )}
 
-      {finding && canFind &&
-        <ConversationFind key={activeConversationId} onClose={() => setFinding(false)} />}
+      {findOrigin && canFind &&
+        <ConversationFind key={activeConversationId} onClose={closeFind} />}
       <ChatHistoryModal fromAgent open={showHistoryModal}
         onClose={() => setShowHistoryModal(false)} />
 

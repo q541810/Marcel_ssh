@@ -164,28 +164,33 @@ describe('ConversationHistoryManager', () => {
     }
   });
 
-  it('下一页接在已有结果后，单独搜索当前对话后返回原页', async () => {
+  it('下一页接在已有结果后', async () => {
     const h = useConversationHistoryStore.getState();
     const search = vi.mocked(tauri.agentSearchConversations);
     const page = Array.from({length:41}, (_,i) => result('c'+i));
-    search.mockResolvedValueOnce(page).mockResolvedValueOnce([page[40]]).mockResolvedValueOnce([result('current')]);
+    search.mockResolvedValueOnce(page).mockResolvedValueOnce([page[40]]);
     h.setFilter({connectionId:'srv'});
     await h.performSearch('old');
     expect(useConversationHistoryStore.getState().searchResults).toHaveLength(40);
     await h.loadMoreResults();
     expect(search).toHaveBeenLastCalledWith('old','srv',false,expect.objectContaining({offset:40}));
-    const outer = useConversationHistoryStore.getState();
-    expect(outer.searchResults).toEqual(page);
-    expect(outer.moreResults).toBe(false);
-    const restore = h.enterCurrentSearch('current');
-    vi.mocked(tauri.agentLoadMessageWindow).mockResolvedValueOnce({messages:[],hasEarlier:true,hasLater:true});
-    await h.performSearch('new');
-    expect(search).toHaveBeenLastCalledWith('new',undefined,false,expect.objectContaining({conversationId:'current'}));
-    expect(tauri.agentLoadMessageWindow).toHaveBeenCalledWith('current','m2');
-    restore();
     expect(useConversationHistoryStore.getState()).toMatchObject({
-      searchInput:'old',filter:{connectionId:'srv'},selectedConv:null,searchResults:page,
+      searchResults: page,
+      moreResults: false,
     });
+  });
+
+  it('Ctrl+F 只搜索当前对话，自动打开命中消息', async () => {
+    const h = useConversationHistoryStore.getState();
+    const search = vi.mocked(tauri.agentSearchConversations);
+    search.mockResolvedValueOnce([result('current')]);
+    vi.mocked(tauri.agentLoadMessageWindow).mockResolvedValueOnce({
+      messages: [], hasEarlier: true, hasLater: true,
+    });
+    await h.setFilter({ connectionId: 'srv', conversationId: 'current' });
+    await h.performSearch('new');
+    expect(search).toHaveBeenLastCalledWith('new', 'srv', false, expect.objectContaining({ conversationId: 'current' }));
+    expect(tauri.agentLoadMessageWindow).toHaveBeenCalledWith('current', 'm2');
   });
 
   it('日期按本地零点包含结束日，失败允许重试', async () => {

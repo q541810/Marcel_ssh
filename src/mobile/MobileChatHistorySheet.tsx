@@ -62,19 +62,13 @@ function Browser({ open, onClose, fromAgent = false }: Props) {
     onClose();
     activateMobileSession(id, 'agent');
   }, open);
-  const [outer, setOuter] = useState<{ browser: typeof browser; restore: () => void } | null>(null);
   const [closing, setClosing] = useState(false);
-  const currentOnly = !!outer;
-  const detail = currentOnly || !!selected;
   const back = () => {
     action.clearError();
     setClosing(true);
   };
   const finishBack = () => {
-    if (outer) {
-      outer.restore();
-      setOuter(null);
-    } else useHistory.getState().clearSelectedConversation();
+    useHistory.getState().clearSelectedConversation();
     setClosing(false);
   };
   async function manage(task: () => Promise<unknown>) {
@@ -100,6 +94,7 @@ function Browser({ open, onClose, fromAgent = false }: Props) {
     });
   const menuItem =
     'flex w-full items-center gap-3 px-3 py-3 rounded-lg text-left text-body text-fg active:bg-fill';
+  if (!browser.ready) return null;
   return (
     <>
       <div
@@ -108,25 +103,15 @@ function Browser({ open, onClose, fromAgent = false }: Props) {
       >
         <div className="absolute inset-0 flex flex-col bg-surface-sunken" ref={underlay}>
           <Header title="聊天历史记录" back={onClose} />
-          <HistoryControls
-            browser={outer?.browser ?? browser}
-            picker={MobileSelect}
-            onCurrent={() => {
-              if (browser.origin.conversation)
-                setOuter({
-                  browser,
-                  restore: useHistory.getState().enterCurrentSearch(browser.origin.conversation),
-                });
-            }}
-          />
-          {!detail && <HistoryError action={action} />}
+          <HistoryControls browser={browser} picker={MobileSelect} />
+          {!selected && <HistoryError action={action} />}
           {archiveError && !deleteTarget && (
             <div role="alert" className="px-3 py-2 text-meta text-red-400">
               {archiveError}
             </div>
           )}
           <HistoryList
-            browser={outer?.browser ?? browser}
+            browser={browser}
             action={action}
             onMenu={setMenu}
             onDelete={(c) => {
@@ -138,24 +123,19 @@ function Browser({ open, onClose, fromAgent = false }: Props) {
           </HistoryList>
         </div>
         <MobileStackPage
-          open={detail && !closing}
+          open={!!selected && !closing}
           onExited={finishBack}
           onBack={back}
           backEnabled={visible && open}
           underlay={() => underlay.current}
           className="bg-surface"
         >
-          <Header
-            title={currentOnly ? '搜索当前对话' : (selected?.title ?? '对话详情')}
-            back={back}
-          />
-          {currentOnly && <HistoryControls browser={browser} compact />}
+          <Header title={selected?.title ?? '对话详情'} back={back} />
           <HistoryError action={action} />
           <HistoryDetail
             mobile
             browser={browser}
-            currentOnly={currentOnly}
-            action={currentOnly ? undefined : action}
+            action={action}
             onTransfer={(id) => {
               const h = useHistory.getState();
               h.resetSearch();

@@ -8,6 +8,7 @@ import MobileAgentHost from '@/mobile/MobileAgentHost';
 import { useTaskStore } from '@/stores/taskStore';
 import { draftKeyFor, resetAgentDrafts, useAgentDraftStore } from '@/stores/agentDraftStore';
 import { useConversationStore } from '@/stores/conversationStore';
+import { useConversationHistoryStore } from '@/stores/conversationHistoryManager';
 import { useSettingsStore } from '@/stores/settingsStore';
 import { useJobStore } from '@/stores/jobStore';
 import { createDefaultStreamHandler } from '@/stores/storeStreamAdapter';
@@ -53,7 +54,6 @@ vi.mock('@/stores/connectionStore', async () => {
   const { create } = await import('zustand');
   return { useConnectionStore: create(() => ({ connections: [], fetchConnections: vi.fn() })) };
 });
-vi.mock('@/components/settings/ChatHistoryModal', () => ({ default: () => null }));
 vi.mock('@/components/agent/AgentTasksDrawer', () => ({ AgentTasksDrawer: () => null }));
 vi.mock('@/components/agent/MultiHostPicker', () => ({ default: () => null }));
 vi.mock('@/components/agent/AgentCommandMenu', async () => {
@@ -222,6 +222,37 @@ describe.each([['desktop', AgentPanel], ['mobile', MobileAgentHost]] as const)('
     expect(agentTruncateConversation).toHaveBeenCalledWith(CURRENT, timestamp);
     expect(host.querySelector('textarea')?.value).toBe('恢复这个问题');
   });
+});
+
+it('桌面移除搜索按钮后，Ctrl+F 仍只查当前对话，Esc 回到原来的输入框', async () => {
+  await mount(AgentPanel);
+  expect(host.querySelector('button[title="历史会话"]')).not.toBeNull();
+  expect(host.querySelector('button[aria-label="搜索当前对话"]')).toBeNull();
+  const composer = host.querySelector('textarea')!;
+  const press = (key: string, ctrlKey = false) => {
+    const event = new KeyboardEvent('keydown', { key, ctrlKey, bubbles: true, cancelable: true });
+    act(() => { document.activeElement!.dispatchEvent(event); });
+    expect(event.defaultPrevented).toBe(true);
+  };
+  act(() => composer.focus());
+  press('f', true);
+  const field = host.querySelector('input[aria-label="搜索当前对话"]');
+  expect(document.activeElement).toBe(field);
+  expect(useConversationHistoryStore.getState().filter).toEqual({
+    connectionId: 'connection', conversationId: CURRENT,
+  });
+  press('f', true);
+  press('Escape');
+  expect(host.contains(field)).toBe(false);
+  expect(document.activeElement).toBe(composer);
+
+  // 再次打开后若主动切走，Esc 只关闭查找，不抢其他区域的焦点。
+  press('f', true);
+  host.tabIndex = -1;
+  host.focus();
+  press('Escape');
+  expect(host.querySelector('[data-chat-find]')).toBeNull();
+  expect(document.activeElement).toBe(host);
 });
 
 it('手机隐藏页不解析流式消息，恢复时显示最新内容且草稿不丢', async () => {

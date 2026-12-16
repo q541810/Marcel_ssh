@@ -1,4 +1,4 @@
-import { useCallback } from 'react';
+import { useCallback, useEffect, useRef } from 'react';
 import { createPortal } from 'react-dom';
 import { useAnimatedPresence, type AnimatedPresence } from '@/hooks/useAnimatedPresence';
 import { useEscapeLayer } from '@/hooks/useEscapeLayer';
@@ -53,6 +53,18 @@ function DesktopBrowser({
   open,
 }: Props & { presence: AnimatedPresence }) {
   const browser = useHistoryBrowser(fromAgent);
+  const dialog = useRef<HTMLDivElement>(null);
+  // 切会话时把键盘焦点移进抽屉，避免打开就进入搜索状态。
+  useEffect(() => {
+    if (!open || !fromAgent || !browser.ready) return;
+    const trigger = document.activeElement;
+    const panel = dialog.current;
+    panel?.focus({ preventScroll: true });
+    return () => {
+      if (trigger instanceof HTMLElement && panel?.contains(document.activeElement))
+        trigger.focus({ preventScroll: true });
+    };
+  }, [open, fromAgent, browser.ready]);
   const host = browser.origin.host;
   const selected = useHistory((s) => s.selectedConv);
   const byHost = useHistory((s) => s.conversationsByConn);
@@ -70,16 +82,19 @@ function DesktopBrowser({
     onClose();
     if (!fromAgent) requestOpenAgentPanel(true);
   }, open);
-  const wide =
-    browser.searching ||
-    browser.archived ||
-    !host ||
-    browser.filter.connectionId !== host ||
-    !!selected;
+  const wide = !browser.origin.quickSwitch || browser.searching || browser.archived || !!selected;
   const quick = host ? (byHost[host] ?? []) : [];
   const h = useHistory.getState();
+  if (!browser.ready) return null;
   return (
-    <div className="fixed inset-0 z-40" role="dialog" aria-modal="true" aria-label="聊天历史记录">
+    <div
+      ref={dialog}
+      tabIndex={-1}
+      className={`fixed inset-x-0 top-8 bottom-0 z-40 overflow-clip outline-none ${open ? '' : 'pointer-events-none'}`}
+      role="dialog"
+      aria-modal="true"
+      aria-label="聊天历史记录"
+    >
       <AgentHistoryDrawer
         presence={presence}
         onClose={onClose}
