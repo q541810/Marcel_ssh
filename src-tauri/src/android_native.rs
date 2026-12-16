@@ -1,7 +1,28 @@
 //! Shared Rust worker → MainActivity bridge. All calls use the String ABI
 //! retained by app/proguard-rules.pro, including minified builds.
-use jni::objects::{JObject, JString, JValue};
+use jni::objects::{GlobalRef, JObject, JString, JValue};
 use jni::JNIEnv;
+use std::{sync::mpsc, time::Duration};
+
+/// ndk-context 持有的是 Application。每次经 Wry 取当前 Activity，避免界面
+/// 重建后继续使用旧实例。主线程只创建跨线程引用，不能在这里执行方法：
+/// Linux 绑定服务、文件选择等操作需要等主线程回调。
+fn current_activity() -> Result<GlobalRef, String> {
+    let (tx, rx) = mpsc::channel();
+    tauri::wry::prelude::dispatch(move |env, activity, _| {
+        let result = if activity.is_null() {
+            Err("主界面尚未就绪，请返回 Marcel SSH 后重试".to_owned())
+        } else {
+            env.new_global_ref(activity).map_err(|e| {
+                let _ = env.exception_clear();
+                format!("获取主界面引用失败: {e}")
+            })
+        };
+        let _ = tx.send(result);
+    });
+    rx.recv_timeout(Duration::from_secs(10))
+        .map_err(|_| "主界面未响应，请稍后重试".to_owned())?
+}
 
 /// 调用 MainActivity 上的原生方法（见 `gen/android/.../MainActivity.kt`）。
 ///
@@ -16,7 +37,7 @@ pub(crate) fn call_activity(method: &str, arg: Option<&str>) -> Result<String, S
         .attach_current_thread()
         .map_err(|e| format!("attach JVM 线程失败: {}", e))?;
     let env: &mut JNIEnv = &mut guard;
-    let activity = unsafe { JObject::from_raw(ctx.context() as jni::sys::jobject) };
+    let activity = current_activity()?;
 
     // 闭包内完成「调用 + 取出字符串」，避免把 JNI 局部引用（JString）带出
     // 闭包 —— 它的生命周期绑定在本次 JNI 调用上。
@@ -25,7 +46,7 @@ pub(crate) fn call_activity(method: &str, arg: Option<&str>) -> Result<String, S
             Some(value) => {
                 let jarg: JObject = env.new_string(value)?.into();
                 env.call_method(
-                    &activity,
+                    activity.as_obj(),
                     method,
                     "(Ljava/lang/String;)Ljava/lang/String;",
                     &[JValue::Object(&jarg)],
@@ -33,7 +54,7 @@ pub(crate) fn call_activity(method: &str, arg: Option<&str>) -> Result<String, S
                 .l()?
             }
             None => env
-                .call_method(&activity, method, "()Ljava/lang/String;", &[])?
+                .call_method(activity.as_obj(), method, "()Ljava/lang/String;", &[])?
                 .l()?,
         };
         let jstr = JString::from(returned);
@@ -41,7 +62,7 @@ pub(crate) fn call_activity(method: &str, arg: Option<&str>) -> Result<String, S
             .map(|s| s.to_string_lossy().into_owned())
     };
 
-    match call(env) {
+    match env.with_local_frame(8, call) {
         Ok(value) => Ok(value),
         Err(e) => {
             // 先取异常详情再清除：异常内容（类名 + message）是定位「方法不
