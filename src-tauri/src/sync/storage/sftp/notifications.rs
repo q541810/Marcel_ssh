@@ -55,6 +55,9 @@ async fn supervise(inner: Weak<Inner>, device: String, events: watch::Sender<Rem
             else {
                 return;
             };
+            session
+                .batch_ready
+                .store(true, std::sync::atomic::Ordering::Release);
             events.send_modify(|s| s.listening = true);
             receive(&mut stream, &events).await;
         };
@@ -133,23 +136,34 @@ fn stream_tag(tag: u8) -> Option<StreamName> {
     }
 }
 
-/// @ + 档位 + 单字节长度 + 设备 ID。只接受标识，远端不能指定要读取的路径。
-async fn read_peer(reader: &mut (impl AsyncRead + Unpin)) -> Option<(StreamName, String)> {
+/// @ + 档位 + 单字节长度 + 设备 ID。+ 帧末尾另有序号和大小，远端不能指定路径。
+async fn read_peer(
+    reader: &mut (impl AsyncRead + Unpin),
+    tag: u8,
+) -> Option<(StreamName, String, Option<(u64, u64)>)> {
     let stream = stream_tag(reader.read_u8().await.ok()?)?;
     let len = reader.read_u8().await.ok()?;
     let mut bytes = vec![0; usize::from(len)];
     reader.read_exact(&mut bytes).await.ok()?;
     let id = String::from_utf8(bytes).ok()?;
-    is_valid_device_id(&id).then_some((stream, id))
+    if !is_valid_device_id(&id) {
+        return None;
+    }
+    let segment = if tag == b'+' {
+        Some((reader.read_u64().await.ok()?, reader.read_u64().await.ok()?))
+    } else {
+        None
+    };
+    Some((stream, id, segment))
 }
 
 async fn receive(stream: &mut (impl AsyncRead + Unpin), events: &watch::Sender<RemoteUpdates>) {
     let mut reader = tokio::io::BufReader::new(stream);
     while let Ok(Ok(tag)) = timeout(IDLE_TIMEOUT, reader.read_u8()).await {
-        let (stream, peer) = match tag {
+        let (stream, peer, segment) = match tag {
             b'.' => continue,
-            b'@' => match timeout(START_TIMEOUT, read_peer(&mut reader)).await {
-                Ok(Some((stream, id))) => (stream, Some(id)),
+            b'@' | b'+' => match timeout(START_TIMEOUT, read_peer(&mut reader, tag)).await {
+                Ok(Some((stream, id, segment))) => (stream, Some(id), segment),
                 _ => {
                     // 断在半条通知中，不能把后续字节错认成新的设备或档位。
                     events.send_modify(|s| s.signal(StreamName::Config, None));
@@ -158,11 +172,11 @@ async fn receive(stream: &mut (impl AsyncRead + Unpin), events: &watch::Sender<R
             },
             // 原来的单字节通知和新设备走完整发现。
             other => match stream_tag(other) {
-                Some(stream) => (stream, None),
+                Some(stream) => (stream, None, None),
                 None => return,
             },
         };
-        events.send_modify(|s| s.signal(stream, peer));
+        events.send_modify(|s| s.notify(stream, peer, segment));
     }
 }
 
@@ -205,6 +219,12 @@ mod tests {
             let mut hint = [0; 8];
             stream.read_exact(&mut hint).await.unwrap();
             assert_eq!(&hint, b"@D\x05other");
+            fs::write(&staged, b"segment").unwrap();
+            fs::rename(&staged, peer.join("conv/seg-000000000002.msync")).unwrap();
+            stream.read_exact(&mut hint).await.unwrap();
+            assert_eq!(&hint, b"+D\x05other");
+            assert_eq!(stream.read_u64().await.unwrap(), 2);
+            assert_eq!(stream.read_u64().await.unwrap(), 7);
             fs::write(&staged, b"link").unwrap();
             fs::hard_link(&staged, peer.join("seg-2.msync")).unwrap();
             stream.read_exact(&mut hint).await.unwrap();
@@ -248,11 +268,18 @@ mod tests {
             );
             peer.write_all(b"R.CDDS.@D\x05ot").await.unwrap();
             peer.write_all(b"her@C\x01a").await.unwrap();
+            peer.write_all(b"+S\x01b").await.unwrap();
+            peer.write_u64(8).await.unwrap();
+            peer.write_u64(2268).await.unwrap();
             peer.shutdown().await.unwrap();
             listener.await.unwrap();
             assert_eq!(rx.borrow().revisions.len(), 3);
             assert_eq!(rx.borrow().peers[&(StreamName::Conv, "other".into())], 1);
             assert_eq!(rx.borrow().peers[&(StreamName::Config, "a".into())], 1);
+            assert_eq!(
+                rx.borrow().segments[&(StreamName::Sec, "b".into())],
+                (8, 2268)
+            );
         })
         .await
         .unwrap();
@@ -260,7 +287,13 @@ mod tests {
 
     #[tokio::test]
     async fn broken_or_invalid_peer_frames_request_discovery_without_forwarding_paths() {
-        for mut bytes in [b"@C\x03../".as_slice(), b"@S\x05a", b"@D\x00", b"@?\x01a"] {
+        for mut bytes in [
+            b"@C\x03../".as_slice(),
+            b"@S\x05a",
+            b"@D\x00",
+            b"@?\x01a",
+            b"+D\x01a\x00",
+        ] {
             let (tx, rx) = watch::channel(RemoteUpdates::default());
             receive(&mut bytes, &tx).await;
             assert!(rx.borrow().peers.is_empty());

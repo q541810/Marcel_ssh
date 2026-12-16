@@ -25,6 +25,14 @@ const DOCS = import.meta.glob(
 
 const STALE_PHRASES: { pattern: RegExp; current: string }[] = [
   {
+    pattern: /写入并发仅用于独立的检查点分包和提交快照后的本机旧配置文件清理/,
+    current: '图片也可以并行上传，SFTP 增量可并发写隐藏文件，正式文件仍按序发布。',
+  },
+  {
+    pattern: /只查询已知设备发生变化的档位目录|不超过它的段只读两次/,
+    current: 'SSH 通知明确指向对话或机密的紧邻下一段时可直接读取。SFTP 首块与长度提示一致时可省去末尾确认，仍须验密。',
+  },
+  {
     pattern: /打开本机环境或连接服务器|连接列表顶部的「本机 Linux」|在手机上使用 Linux」/,
     current: '本机环境与 SSH 共用连接分组，安装和更新从新建菜单或设置里的「本机 Linux」进入。',
   },

@@ -9,7 +9,9 @@
 //! known_hosts 指纹冲突、同步记录与撤销、压缩、停止同步、机密不落盘、actor 触发。
 
 mod automatic;
+mod checkpoint_reads;
 mod live;
+mod segment_batches;
 
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -3451,6 +3453,7 @@ struct ProbingBackend {
     max_inflight: std::sync::atomic::AtomicUsize,
     max_lists: std::sync::atomic::AtomicUsize,
     updates: Option<tokio::sync::watch::Sender<super::backends::RemoteUpdates>>,
+    batch: Mutex<Option<Vec<Vec<u8>>>>,
     /// 读它一律当不存在。
     swallowed: Mutex<Option<String>>,
 }
@@ -3464,6 +3467,7 @@ impl ProbingBackend {
             max_inflight: std::sync::atomic::AtomicUsize::new(0),
             max_lists: std::sync::atomic::AtomicUsize::new(0),
             updates: None,
+            batch: Mutex::new(None),
             swallowed: Mutex::new(None),
         }
     }
@@ -3510,6 +3514,19 @@ impl SyncStorage for ProbingBackend {
 
 #[async_trait::async_trait]
 impl super::backends::Backend for ProbingBackend {
+    async fn segment_batch(
+        &self,
+        stream: super::store::StreamName,
+        _: &str,
+        segments: &[(u64, u64)],
+    ) -> Option<Vec<Vec<u8>>> {
+        if stream == super::store::StreamName::Conv && !segments.is_empty() {
+            self.batch.lock().take()
+        } else {
+            None
+        }
+    }
+
     fn subscribe(
         &self,
         _: &str,
@@ -3525,12 +3542,12 @@ fn a_round_reads_one_slice_in_order_and_the_byte_cap_stops_where_it_no_longer_fi
     // 段数切片：切满为止，顺序不变
     let picked = select_round(&pending, 1024);
     assert_eq!(picked.len(), 1024);
-    assert_eq!(picked.first(), Some(&1));
-    assert_eq!(picked.last(), Some(&1024));
+    assert_eq!(picked.first(), Some(&(1, 100)));
+    assert_eq!(picked.last(), Some(&(1024, 100)));
     // 切片用不完就全读
     assert_eq!(
         select_round(&[(7, 100), (9, 100), (12, 100)], 1024),
-        vec![7, 9, 12]
+        &[(7, 100), (9, 100), (12, 100)]
     );
     // 字节封顶：每段 1 MiB，64 MiB 装满就停，后面的留给下一轮
     let mib: u64 = 1024 * 1024;
@@ -3539,7 +3556,7 @@ fn a_round_reads_one_slice_in_order_and_the_byte_cap_stops_where_it_no_longer_fi
     // 第一段无条件收：超大文件不会让游标永远卡在它前面
     assert_eq!(
         select_round(&[(5, 999 * mib), (6, 1), (7, 1)], 1024),
-        vec![5]
+        &[(5, 999 * mib)]
     );
 }
 

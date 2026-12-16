@@ -55,7 +55,9 @@ use crate::error::AppError;
 use crate::ssh::connection::SshManager;
 use crate::ssh::sftp_shared::session_unusable;
 
+mod batch;
 mod notifications;
+mod uploads;
 
 /// 空闲多久后断开连接。
 pub const IDLE_DISCONNECT: Duration = Duration::from_secs(120);
@@ -64,15 +66,15 @@ pub const IDLE_DISCONNECT: Duration = Duration::from_secs(120);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 /// 引擎拉增量段时同时读几个文件。
 ///
-/// 小段的「打开、读、确认末尾、确认关闭」各需一个往返。在同一条连接上并发以摊薄延迟。
+/// 小段的打开、读、确认关闭各需一个往返。在同一条连接上并发以摊薄延迟。
 const PARALLEL_READS: usize = 16;
 /// 取文件时读缓冲一开始就留出的大小。
 ///
-/// `read_to_end` 每次只按「缓冲还剩多少」发一个读请求，而空缓冲是从 32 字节起、读满再翻倍：
-/// 一个 2268 字节的文件（真实同步目录里增量段的中位大小）要读 9 次才读到末尾，加上打开是十个
-/// 往返，追平的耗时大半耗在这上面。一开始就留出 32 KB，不超过它的文件（那个目录里九成以上的
-/// 增量段）就是「读一次数据 + 读一次确认到末尾」。实际请求长度仍受读库的单次上限约束。
+/// 空缓冲会从 32 字节开始反复扩容，几 KB 的段也得读很多次。首读预留至少 32 KiB，
+/// 长度与提示相符的已发布小段只需读一次，普通文件继续读到末尾。
 const READ_CHUNK: usize = 32 * 1024;
+/// 大包首读给足缓冲，避免从 32 KB 起步反复扩容。实际请求仍受服务端上限约束。
+const MAX_FIRST_READ: usize = 256 * 1024;
 
 // ── 连接来源 ─────────────────────────────────────────────────────────────
 
@@ -316,6 +318,8 @@ fn sidecar(path: &str, label: &str) -> Result<String, Fail> {
 
 struct Session {
     id: String,
+    /// 只有本次连接实际成功启动过监听，才尝试同样的 Python 环境批量读密文。
+    batch_ready: std::sync::atomic::AtomicBool,
     /// 解析后的 root 绝对路径。
     root: String,
     /// 登录用户家目录（建目录时据此跳过「肯定存在」的上级）。
@@ -352,6 +356,7 @@ impl Session {
         self: Arc<Self>,
         sftp: Arc<SftpSession>,
         path: String,
+        size: u64,
     ) -> Result<Option<Vec<u8>>, Fail> {
         let (_cancel_on_drop, cancelled) = oneshot::channel::<()>();
         tokio::spawn(async move {
@@ -360,11 +365,25 @@ impl Session {
                 Err(e) if confirmed_missing(&sftp, &path, &e).await => return Ok(None),
                 Err(e) => return Err(sftp_fail(e, "读取文件")),
             };
-            let mut buf = Vec::with_capacity(READ_CHUNK);
+            let mut buf = Vec::with_capacity(
+                size.saturating_add(1)
+                    .clamp(READ_CHUNK as u64, MAX_FIRST_READ as u64) as usize,
+            );
             let read = tokio::select! {
                 biased;
                 _ = cancelled => Ok(0),
-                result = file.read_to_end(&mut buf) => result,
+                result = async {
+                    // 第一次仍请求完整的一块，不用 take(size) 截断。文件变长、短读或没有
+                    // 大小提示时都继续读到 EOF。只有已发布且后续会验密的文件才提供大小。
+                    if size > 0 {
+                        let n = file.read_buf(&mut buf).await?;
+                        if n == 0 || (n as u64 == size && n < buf.capacity()) {
+                            return Ok(n);
+                        }
+                        buf.reserve(READ_CHUNK);
+                    }
+                    file.read_to_end(&mut buf).await
+                } => result,
             };
             // russh-sftp 2.3 的 File::drop 只发 close_nowait，不回减本地句柄计数。
             // 失败也要等关闭确认，同时保留原始读取错误。
@@ -486,6 +505,7 @@ impl Inner {
         self.known_dirs.lock().clear();
         let session = Arc::new(Session {
             id: sid.clone(),
+            batch_ready: Default::default(),
             root,
             home,
             body: Mutex::new(None),
@@ -783,6 +803,23 @@ impl SyncStorage for SftpStorage {
         PARALLEL_READS
     }
 
+    fn parallel_writes(&self) -> usize {
+        8
+    }
+
+    async fn put_ordered(
+        &self,
+        files: Vec<(String, Vec<u8>)>,
+        before_publish: &mut (dyn FnMut() -> Result<(), AppError> + Send),
+    ) -> Result<(), AppError> {
+        let mut remaining = files.into_iter();
+        while remaining.len() > 0 {
+            let window = remaining.by_ref().take(self.parallel_writes()).collect();
+            self.publish_segments(window, before_publish).await?;
+        }
+        Ok(())
+    }
+
     async fn list(&self, dir: &str) -> Result<Vec<RemoteEntry>, StorageError> {
         let rel = rel_segments(dir)?.join("/");
         let inner = self.inner.clone();
@@ -833,6 +870,10 @@ impl SyncStorage for SftpStorage {
     }
 
     async fn get(&self, path: &str) -> Result<Option<Vec<u8>>, StorageError> {
+        self.get_sized(path, 0).await
+    }
+
+    async fn get_sized(&self, path: &str, size: u64) -> Result<Option<Vec<u8>>, StorageError> {
         let rel = rel_segments(path)?.join("/");
         if rel.is_empty() {
             return Err(StorageError::Other("同步路径不能为空".into()));
@@ -844,7 +885,7 @@ impl SyncStorage for SftpStorage {
                 let inner = self.inner.clone();
                 async move {
                     let sftp = inner.body_channel(&s).await?;
-                    s.read_file(sftp, abs).await
+                    s.read_file(sftp, abs, size).await
                 }
             })
             .await
@@ -862,29 +903,7 @@ impl SyncStorage for SftpStorage {
                 let inner = self.inner.clone();
                 async move {
                     let sftp = inner.body_channel(&s).await?;
-                    let tmp = sidecar(&target, "sync")?;
-                    let flags = OpenFlags::CREATE | OpenFlags::TRUNCATE | OpenFlags::WRITE;
-                    // 乐观写：父目录多半已经在了（稳态），只有服务器说「没有这个路径」才去建目录。
-                    let (permit, mut file) = match s.open_file(&sftp, &tmp, flags).await {
-                        Ok(f) => f,
-                        Err(e) if is_no_such_file(&e) => {
-                            let parent = target.rsplit_once('/').map(|(p, _)| p).unwrap_or("/");
-                            inner.ensure_dirs(&s, parent).await?;
-                            s.open_file(&sftp, &tmp, flags)
-                                .await
-                                .map_err(|e| sftp_fail(e, "写入文件"))?
-                        }
-                        Err(e) => return Err(sftp_fail(e, "写入文件")),
-                    };
-                    // shutdown = 等所有写确认 + 关句柄（关闭失败也会在这里暴露，比如配额超了）
-                    let written = file.write_all(bytes).await;
-                    let closed = file.shutdown().await;
-                    drop(file);
-                    drop(permit);
-                    if let Err(e) = written.and(closed) {
-                        let _ = sftp.remove_file(&tmp).await;
-                        return Err(io_fail(e, "写入文件"));
-                    }
+                    let tmp = inner.stage_file(&s, &sftp, &target, bytes).await?;
                     if let Err(fail) = commit_replace(&sftp, &tmp, &target).await {
                         let _ = sftp.remove_file(&tmp).await;
                         return Err(fail);

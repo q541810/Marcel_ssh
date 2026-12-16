@@ -179,6 +179,74 @@ async fn targeted_notices_fetch_only_changed_directories_then_full_checks_cover_
 }
 
 #[tokio::test]
+async fn only_a_single_next_segment_notice_can_skip_the_history_listing() {
+    use crate::sync::store::StreamName::Conv;
+    let cloud = MemoryStorage::new();
+    let clock = new_clock();
+    let mut a = Dev::new("A", &cloud, &clock, Platform::Desktop).await;
+    let (tx, _) = tokio::sync::watch::channel(RemoteUpdates::default());
+    let mut probe = ProbingBackend::new(cloud.clone(), 4);
+    probe.updates = Some(tx.clone());
+    let mut b = Dev::new_with_backend("B", Arc::new(probe), &clock, Platform::Android).await;
+    let (_, code) = a.create().await;
+    let id = a.new_chat("起始标题", 1);
+    a.enable_conv_tier().await;
+    b.join_code(&code).await.unwrap();
+    b.enable_conv_tier().await;
+    let peer = a.status().device_id.unwrap();
+    let start = conv_cursor(&b, &peer).seg;
+    let path = |n| format::stream_segment_path(&peer, format::RemoteStream::Conv, start + n);
+    let hint = |n| {
+        let size = cloud.peek(&path(n)).map_or(0, |bytes| bytes.len() as u64);
+        tx.send_modify(|s| s.notify(Conv, Some(peer.clone()), Some((start + n, size))));
+    };
+    let listed = || cloud.calls().contains(&format!("list devices/{peer}/conv"));
+
+    seed_conv_segment(&a, &cloud, &id, start + 1, 1);
+    cloud.clear_calls();
+    hint(1);
+    assert!(b.engine.next_remote_change().await);
+    b.engine.run_round(RoundKind::Remote).await.unwrap();
+    assert_eq!(b.conv_title(&id), Some(seeded_title(1)));
+    assert_eq!(cloud.calls(), vec![format!("get {}", path(1))]);
+
+    // 只有通知、文件还读不到时不得记账。
+    hint(2);
+    assert!(b.engine.next_remote_change().await);
+    b.engine.run_round(RoundKind::Remote).await.unwrap();
+    assert_eq!(conv_cursor(&b, &peer).seg, start + 1);
+
+    for n in 2..=5 {
+        seed_conv_segment(&a, &cloud, &id, start + n, n);
+    }
+    cloud.clear_calls();
+    hint(3);
+    assert!(b.engine.next_remote_change().await);
+    b.engine.run_round(RoundKind::Remote).await.unwrap();
+    assert!(listed(), "序号跳跃要重新列目录");
+    assert!(cloud.calls().contains(&format!("get {}", path(2))));
+    assert_eq!(b.conv_title(&id), Some(seeded_title(5)));
+
+    // watch 合并掉的早一条可能包含其它改动，不能只相信最后一条。
+    cloud.clear_calls();
+    tx.send_modify(|s| s.signal(Conv, Some(peer.clone())));
+    hint(6);
+    assert!(b.engine.next_remote_change().await);
+    b.engine.run_round(RoundKind::Remote).await.unwrap();
+    assert!(listed());
+    cloud.clear_calls();
+    hint(6);
+    assert!(b.engine.next_remote_change().await);
+    hint(6);
+    assert!(b.engine.next_remote_change().await);
+    b.engine.run_round(RoundKind::Remote).await.unwrap();
+    assert!(listed(), "防抖窗口内重复通知也应走目录");
+    cloud.clear_calls();
+    b.sync().await;
+    assert!(listed(), "定时完整检查不走捷径");
+}
+
+#[tokio::test]
 async fn one_peer_three_tiers_share_discovery_and_list_in_parallel() {
     let cloud = MemoryStorage::new();
     let clock = new_clock();
@@ -353,4 +421,55 @@ async fn legacy_snapshot_only_peer_resumes_from_its_persisted_cursor() {
     seed_conv_segment(&a, &cloud, &id, seq + 1, 5);
     b.sync().await;
     assert_eq!(b.conv_title(&id), Some(seeded_title(5)));
+}
+
+#[tokio::test]
+async fn conversation_segment_pauses_on_new_format_and_retries_old_layout_in_order() {
+    use crate::sync::store::StreamName;
+    use crate::sync::streams::{seal_stream_file, StreamFileKind};
+
+    let (mut a, mut b, cloud) = paired_and_synced().await;
+    let id = a.new_chat("原始标题", 1);
+    a.enable_conv_tier().await;
+    b.enable_conv_tier().await;
+    let peer = a.status().device_id.unwrap();
+    let first = conv_cursor(&b, &peer).seg + 1;
+    let dk = crypto::DataKey::from_b64(&a.secrets.get(&SecretSlot::SyncDataKey).unwrap().unwrap())
+        .unwrap();
+    let replace_first = |plain: &[u8]| {
+        let sealed = seal_stream_file(
+            &dk,
+            StreamName::Conv,
+            StreamFileKind::Segment,
+            &peer,
+            first,
+            None,
+            plain,
+        )
+        .unwrap();
+        let path = format::stream_segment_path(&peer, format::RemoteStream::Conv, first);
+        cloud.insert(&path, &sealed);
+    };
+    // 后一段虽然已预取到，也不能越过前面的未来格式、损坏文件或错误的类型。
+    seed_conv_segment(&a, &cloud, &id, first + 1, 2);
+    replace_first(br#"{"ops":{"future":true},"format":4294967297}"#);
+    b.sync().await;
+    assert_eq!(b.status().state, SyncState::NeedsUpgrade);
+    assert!(b.status().last_error.is_none());
+    assert_eq!(conv_cursor(&b, &peer).seg, first - 1);
+
+    for (plain, reason) in [
+        (br#"{"ops":[]}"#.as_slice(), "缺少 format"),
+        (br#"{"format":1,"ops":[],"kind":"other"}"#, "类型不对"),
+    ] {
+        replace_first(plain);
+        assert!(b.sync_err().await.contains(reason));
+        assert_eq!(conv_cursor(&b, &peer).seg, first - 1);
+        assert_eq!(b.conv_title(&id).as_deref(), Some("原始标题"));
+    }
+    replace_first(br#"{"ops":[],"format":1}"#);
+    b.sync().await;
+    assert_eq!(b.status().state, SyncState::Idle);
+    assert_eq!(conv_cursor(&b, &peer).seg, first + 1);
+    assert_eq!(b.conv_title(&id), Some(seeded_title(2)));
 }

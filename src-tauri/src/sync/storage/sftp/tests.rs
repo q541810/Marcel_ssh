@@ -166,12 +166,14 @@ struct FsState {
     missing_as_failure: bool,
     /// 一共收到过几次读请求（含「读到末尾」那次）。测试清零后数。
     read_calls: usize,
+    short_read_once: Option<usize>,
     /// 模拟服务器在握手时声明的并发句柄上限。默认不声明。
     handle_limit: Option<u64>,
     peak_handles: usize,
     closed_handles: usize,
     fail_read_once: bool,
     pause_read_once: Option<Arc<tokio::sync::Notify>>,
+    pause_write_once: Option<Arc<tokio::sync::Notify>>,
 }
 
 type SharedFs = Arc<PlMutex<FsState>>;
@@ -188,11 +190,13 @@ fn new_fs() -> SharedFs {
         fail_rename_number: None,
         missing_as_failure: false,
         read_calls: 0,
+        short_read_once: None,
         handle_limit: None,
         peak_handles: 0,
         closed_handles: 0,
         fail_read_once: false,
         pause_read_once: None,
+        pause_write_once: None,
     }))
 }
 
@@ -432,7 +436,8 @@ impl russh_sftp::server::Handler for MemFs {
         let Some(OpenHandle::File { path }) = self.handles.get(&handle) else {
             return Err(StatusCode::Failure);
         };
-        let st = self.fs.lock();
+        let mut st = self.fs.lock();
+        let limit = st.short_read_once.take().unwrap_or(len as usize);
         let Some(Node::File(bytes)) = st.nodes.get(path) else {
             return Err(StatusCode::NoSuchFile);
         };
@@ -440,7 +445,7 @@ impl russh_sftp::server::Handler for MemFs {
         if start >= bytes.len() {
             return Err(StatusCode::Eof);
         }
-        let end = (start + len as usize).min(bytes.len());
+        let end = (start + limit.min(len as usize)).min(bytes.len());
         Ok(Data {
             id,
             data: bytes[start..end].to_vec(),
@@ -454,6 +459,10 @@ impl russh_sftp::server::Handler for MemFs {
         offset: u64,
         data: Vec<u8>,
     ) -> Result<Status, Self::Error> {
+        let pause = self.fs.lock().pause_write_once.take();
+        if let Some(pause) = pause {
+            pause.notified().await;
+        }
         let Some(OpenHandle::File { path }) = self.handles.get(&handle) else {
             return Err(StatusCode::Failure);
         };
@@ -627,6 +636,114 @@ fn names_under(fs: &SharedFs, prefix: &str) -> Vec<String> {
 }
 
 // ── 端到端 ───────────────────────────────────────────────────────────────
+
+fn segment_window() -> Vec<(String, Vec<u8>)> {
+    (1..=6)
+        .map(|seq| (format!("devices/d/conv/seg-{seq:012}.msync"), vec![seq]))
+        .collect()
+}
+
+const SEGMENT_DIR: &str = "/home/tester/marcel-sync/devices/d/conv/";
+
+#[tokio::test]
+async fn parallel_staging_exposes_only_the_committed_prefix_to_old_clients() {
+    let r = rig("marcel-sync");
+    let mut count = 0usize;
+    r.storage
+        .put_ordered(segment_window(), &mut || {
+            // 模拟紧邻改名前的序号落盘。此刻旧端只能看到前面已经发布的段。
+            let files = names_under(&r.fs, SEGMENT_DIR);
+            assert_eq!(r.fs.lock().closed_handles, 6);
+            assert_eq!(files.len(), 6);
+            let visible: Vec<_> = files.into_iter().filter(|p| !p.contains("/.")).collect();
+            let expected: Vec<_> = (1..=count)
+                .map(|seq| format!("{SEGMENT_DIR}seg-{seq:012}.msync"))
+                .collect();
+            assert_eq!(visible, expected);
+            count += 1;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    assert_eq!(count, 6);
+    assert!(r.fs.lock().peak_handles > 1, "临时文件应同时写入");
+    assert_eq!(names_under(&r.fs, SEGMENT_DIR).len(), 6);
+    for (path, bytes) in segment_window() {
+        assert_eq!(r.storage.get(&path).await.unwrap(), Some(bytes));
+    }
+}
+
+#[tokio::test]
+async fn failed_staging_does_not_reserve_any_sequence_or_leave_other_files() {
+    let r = rig("marcel-sync");
+    r.fs.lock().deny_writes_under = Some("/home/tester/marcel-sync/denied".into());
+    let mut files = segment_window();
+    files[2].0 = "denied/seg-000000000003.msync".into();
+    let result = r
+        .storage
+        .put_ordered(files, &mut || panic!("暂存失败不得提前记账"))
+        .await;
+    assert!(result.is_err());
+    assert_eq!(r.fs.lock().closed_handles, 5);
+    assert!(names_under(&r.fs, SEGMENT_DIR).is_empty());
+}
+
+#[tokio::test]
+async fn ledger_or_rename_failure_stops_publication_and_discards_the_tail() {
+    for fail_rename in [false, true] {
+        let r = rig("marcel-sync");
+        if fail_rename {
+            r.fs.lock().fail_rename_number = Some(2);
+        }
+        let mut count = 0;
+        r.storage
+            .put_ordered(segment_window(), &mut || {
+                count += 1;
+                if !fail_rename && count == 2 {
+                    return Err(AppError::Other("模拟账本写入失败".into()));
+                }
+                Ok(())
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(count, 2);
+        assert_eq!(r.fs.lock().rename_calls, if fail_rename { 2 } else { 1 });
+        assert_eq!(
+            names_under(&r.fs, SEGMENT_DIR),
+            vec![format!("{SEGMENT_DIR}seg-000000000001.msync")]
+        );
+    }
+}
+
+#[tokio::test]
+async fn cancelled_staging_still_closes_all_handles_and_never_publishes() {
+    let r = rig("marcel-sync");
+    let pause = Arc::new(tokio::sync::Notify::new());
+    r.fs.lock().pause_write_once = Some(pause.clone());
+    let storage = r.storage.clone();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let task = tokio::spawn(async move {
+            storage
+                .put_ordered(segment_window(), &mut || panic!("取消后不得发布"))
+                .await
+        });
+        while r.fs.lock().pause_write_once.is_some() {
+            tokio::task::yield_now().await;
+        }
+        task.abort();
+        assert!(task.await.unwrap_err().is_cancelled());
+        pause.notify_one();
+        while r.fs.lock().closed_handles != 6 {
+            tokio::task::yield_now().await;
+        }
+        while !names_under(&r.fs, SEGMENT_DIR).is_empty() {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(r.fs.lock().rename_calls, 0);
+    })
+    .await
+    .expect("放弃暂存时也必须关闭句柄并回收临时文件");
+}
 
 #[tokio::test]
 async fn a_server_without_exec_keeps_serving_sftp_while_the_probe_is_pending() {
@@ -994,6 +1111,55 @@ async fn get_reads_a_small_file_in_two_requests() {
             body.len()
         );
     }
+}
+
+#[tokio::test]
+async fn sized_reads_skip_eof_only_for_a_matching_first_chunk() {
+    let r = rig("marcel-sync");
+    let path = "devices/peer/conv/seg-000000000001.msync";
+    let bytes = vec![42u8; 2268];
+    r.storage.put(path, &bytes).await.unwrap();
+    for (hint, short, reads) in [
+        (2268, None, 1),
+        (2268, Some(128), 3),
+        (123, None, 2),
+        (0, None, 2),
+        (u64::MAX, None, 2),
+    ] {
+        {
+            let mut fs = r.fs.lock();
+            fs.read_calls = 0;
+            fs.short_read_once = short;
+        }
+        let got = r.storage.get_sized(path, hint).await.unwrap().unwrap();
+        assert_eq!(got, bytes);
+        assert_eq!(r.fs.lock().read_calls, reads);
+    }
+    assert_eq!(r.fs.lock().closed_handles, 6);
+}
+
+#[tokio::test]
+async fn a_short_read_matching_a_stale_size_is_rechecked_with_eof_before_apply() {
+    use crate::sync::backends::Backend;
+    use crate::sync::core::{crypto::DataKey, format};
+    use crate::sync::pull::read_segment;
+    let r = rig("marcel-sync");
+    let dk = DataKey::generate().unwrap();
+    let path = "devices/peer/conv/seg-000000000001.msync";
+    let bytes = format::seal_json(&dk, "conv-seg", "peer", 1, b"payload").unwrap();
+    let cloud: Arc<dyn Backend> = Arc::new(r.storage);
+    cloud.put(path, &bytes).await.unwrap();
+    r.fs.lock().short_read_once = Some(bytes.len() - 1);
+    let (size, plain) = read_segment(&cloud, path, bytes.len() as u64 - 1, None, |sealed| {
+        format::open_json(&dk, "conv-seg", "peer", 1, sealed)
+    })
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(size, bytes.len() as u64);
+    assert_eq!(plain.unwrap(), b"payload");
+    assert_eq!(r.fs.lock().read_calls, 3);
+    assert_eq!(r.fs.lock().closed_handles, 3);
 }
 
 async fn repeat_reads_with_handle_limit(limit: u64, width: usize) {

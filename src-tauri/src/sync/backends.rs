@@ -24,18 +24,38 @@ pub struct RemoteUpdates {
     pub listening: bool,
     pub revisions: BTreeMap<StreamName, u64>,
     pub peers: BTreeMap<(StreamName, String), u64>,
+    /// 最后一次提示明确指向一个增量时，附上序号和密文字节数。仍由客户端决定读哪个文件。
+    pub(super) segments: BTreeMap<(StreamName, String), (u64, u64)>,
 }
 
 impl RemoteUpdates {
     pub(super) fn signal(&mut self, stream: StreamName, device: Option<String>) {
+        self.notify(stream, device, None);
+    }
+
+    pub(super) fn notify(
+        &mut self,
+        stream: StreamName,
+        device: Option<String>,
+        segment: Option<(u64, u64)>,
+    ) {
         // 通知来自远端。只限制提示缓存的内存，溢出就走正常发现，不限制设备数量。
         if self.peers.len() >= 256 {
             self.peers.clear();
+            self.segments.clear();
             let all = self.revisions.entry(StreamName::Config).or_default();
             *all = all.wrapping_add(1);
         }
         let rev = match device {
-            Some(id) => self.peers.entry((stream, id)).or_default(),
+            Some(id) => {
+                let key = (stream, id);
+                if let Some(hint) = segment {
+                    self.segments.insert(key.clone(), hint);
+                } else {
+                    self.segments.remove(&key);
+                }
+                self.peers.entry(key).or_default()
+            }
             None => self.revisions.entry(stream).or_default(),
         };
         *rev = rev.wrapping_add(1);
@@ -45,6 +65,16 @@ impl RemoteUpdates {
 /// 同步存储及可选能力。
 #[async_trait]
 pub trait Backend: SyncStorage {
+    /// 可选的只读捷径。只交出按请求顺序排列的整批密文，无法确认时由原读取路径接手。
+    async fn segment_batch(
+        &self,
+        _stream: StreamName,
+        _device: &str,
+        _segments: &[(u64, u64)],
+    ) -> Option<Vec<Vec<u8>>> {
+        None
+    }
+
     /// 只订阅已启用的后端。没有通知能力时，照常依赖前台触发和定时检查。
     fn subscribe(&self, _device: &str) -> Option<watch::Receiver<RemoteUpdates>> {
         None
@@ -68,6 +98,15 @@ impl Backend for WebDavStorage {}
 
 #[async_trait]
 impl Backend for SftpStorage {
+    async fn segment_batch(
+        &self,
+        stream: StreamName,
+        device: &str,
+        segments: &[(u64, u64)],
+    ) -> Option<Vec<Vec<u8>>> {
+        self.read_segment_batch(stream, device, segments).await
+    }
+
     fn subscribe(&self, device: &str) -> Option<watch::Receiver<RemoteUpdates>> {
         Some(self.watch_changes(device))
     }

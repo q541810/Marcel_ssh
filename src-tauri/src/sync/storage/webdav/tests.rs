@@ -793,6 +793,14 @@ async fn unreachable_server_is_a_network_error_without_url_or_password() {
 }
 
 #[test]
+fn independent_writes_stay_serial_on_rate_limited_dav() {
+    let normal = storage("https://dav.example.com/dav/", "x").unwrap();
+    let limited = storage("https://dav.jianguoyun.com/dav/", "x").unwrap();
+    assert_eq!(normal.parallel_writes(), 2);
+    assert_eq!(limited.parallel_writes(), 1);
+}
+
+#[test]
 fn reads_stay_conservatively_parallel_because_dav_services_rate_limit() {
     // 固定 4：坚果云免费版按请求频率限流，这里不许跟着 SFTP 一起往上调
     assert_eq!(

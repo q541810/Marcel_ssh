@@ -348,6 +348,15 @@ impl SyncStorage for WebDavStorage {
         DEFAULT_PARALLEL_READS
     }
 
+    fn parallel_writes(&self) -> usize {
+        // 按请求频率限流的服务仍逐个写入。
+        if self.is_jianguoyun() {
+            1
+        } else {
+            2
+        }
+    }
+
     async fn list(&self, dir: &str) -> Result<Vec<RemoteEntry>, StorageError> {
         let rel = rel_segments(dir)?;
         let url = self.url_for(&rel, true);

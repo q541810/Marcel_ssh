@@ -24,6 +24,7 @@
 
 pub mod backends;
 pub mod blob;
+mod checkpoint_upload;
 pub mod core;
 pub mod docedit;
 pub mod engine;

@@ -25,7 +25,6 @@ use rusqlite::Connection;
 use serde_json::Value;
 
 use super::super::super::error::AppError;
-use super::super::core::format;
 use super::capture::{incoming_columns, insert_parts, UNKNOWN_OP_KEY};
 use super::shared::{
     in_savepoint, quote_ident, read_clock, read_columns, sql_err, suppress_capture, write_clock,
@@ -73,9 +72,6 @@ pub fn apply_with_hook(
     aliases: &AliasMap,
     hook: &dyn RowApplyHook,
 ) -> Result<RowApplied, AppError> {
-    // 先看 format：新版本的文件不能当成损坏数据反复重读，要能让上层进入「需要升级」。
-    // 引擎读远端文件时已经查过一次，这里再查是为了让本模块单独使用时也安全。
-    format::check_format(ops_json)?;
     let segment = ParsedSegment::parse(ops_json)?;
     apply_ops_with_hook(conn, tables, &segment.ops, aliases, hook)
 }

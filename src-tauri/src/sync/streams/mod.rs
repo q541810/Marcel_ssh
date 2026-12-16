@@ -74,6 +74,13 @@ pub trait StreamRemote: Send + Sync {
     fn stream(&self) -> StreamName;
     async fn list(&self, dir: &str) -> Result<Vec<RemoteEntry>, StorageError>;
     async fn get(&self, path: &str) -> Result<Option<Vec<u8>>, StorageError>;
+    /// 仅在清单已校验时使用密文长度提示，读完仍要验证密文和明文摘要。
+    async fn get_sized(&self, path: &str, _size: u64) -> Result<Option<Vec<u8>>, StorageError> {
+        self.get(path).await
+    }
+    fn parallel_reads(&self) -> usize {
+        1
+    }
     /// 解密本流的一个文件。`part` 只有分页快照才用（`None` = 非分页）。
     fn open(
         &self,
@@ -322,6 +329,13 @@ pub trait StreamDriver: Send + Sync {
     /// 由 [`Self::land`] 统一决定（配置流要等所有设备读完再一次性对齐，行为与一期一致）。
     async fn apply_segment(&mut self, plain: &[u8]) -> Result<StreamApplied, AppError>;
 
+    /// 引擎读取远端增量的入口。默认先验版本；只有在解析时已校验版本、校验失败
+    /// 绝不会修改时钟或本机数据的驱动才可以合并这两步。
+    async fn apply_remote_segment(&mut self, plain: &[u8]) -> Result<StreamApplied, AppError> {
+        format::check_format(plain)?;
+        self.apply_segment(plain).await
+    }
+
     /// 把已吸收的远端改动写进本机数据。引擎在拉取完所有设备后调用一次。
     async fn land(&mut self) -> Result<StreamApplied, AppError> {
         Ok(StreamApplied::default())
@@ -538,6 +552,14 @@ impl StreamRemote for BackendStreamRemote {
 
     async fn get(&self, path: &str) -> Result<Option<Vec<u8>>, StorageError> {
         self.backend.get(path).await
+    }
+
+    async fn get_sized(&self, path: &str, size: u64) -> Result<Option<Vec<u8>>, StorageError> {
+        self.backend.get_sized(path, size).await
+    }
+
+    fn parallel_reads(&self) -> usize {
+        self.backend.parallel_reads()
     }
 
     fn open(

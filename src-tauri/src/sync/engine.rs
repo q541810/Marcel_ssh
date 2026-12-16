@@ -209,17 +209,17 @@ fn remote_stream_of(name: StreamName) -> format::RemoteStream {
 /// 这一轮要读的段：按序号升序、最多 `max_segments` 段，密文合计不超过
 /// [`MAX_SEGMENT_BYTES_PER_PEER_ROUND`]。第一段无条件算进来（否则一个超大文件会让游标永远
 /// 卡在它前面），之后遇到装不下的就停，它和后面的都留给下一轮。纯函数，单测直接钉。
-pub(super) fn select_round(pending: &[(u64, u64)], max_segments: usize) -> Vec<u64> {
+pub(super) fn select_round(pending: &[(u64, u64)], max_segments: usize) -> &[(u64, u64)] {
     let mut budget = 0u64;
-    let mut selected = Vec::new();
-    for &(seq, size) in pending.iter().take(max_segments) {
+    let mut count = 0;
+    for &(_, size) in pending.iter().take(max_segments) {
         budget = budget.saturating_add(size);
-        if !selected.is_empty() && budget > MAX_SEGMENT_BYTES_PER_PEER_ROUND {
+        if count > 0 && budget > MAX_SEGMENT_BYTES_PER_PEER_ROUND {
             break;
         }
-        selected.push(seq);
+        count += 1;
     }
-    selected
+    &pending[..count]
 }
 
 /// 拉增量段的进度：「正在补齐 …」，以及已接收 / 全部待接收的密文字节。
@@ -1003,29 +1003,40 @@ impl SyncEngine {
         backend: &Arc<dyn Backend>,
         dk: &DataKey,
     ) -> Result<(), AppError> {
-        for plain in segments {
-            // **序号由引擎分配**（契约第 5 节）：账本是权威，驱动只负责把序号写进明文 JSON。
-            let mut st = self.ledger.st.stream(name);
-            st.seq += 1;
-            let seq = st.seq;
-            st.segs_since_snapshot += 1;
-            self.ledger.st.set_stream(name, st.clone());
-            driver.set_state(st);
-            // 序号先落盘再 put：put 成功但随后记账失败时，重传用新序号，读的一方不会漏掉内容。
-            self.ledger.dirty.state = true;
-            self.ledger.flush(&self.files)?;
-            let bytes = seal_stream_file(
-                dk,
-                name,
-                StreamFileKind::Segment,
-                &self.ledger.st.device_id,
-                seq,
-                None,
-                plain,
-            )?;
-            let path =
-                format::stream_segment_path(&self.ledger.st.device_id, remote_stream_of(name), seq);
-            backend.put(&path, &bytes).await.map_err(storage_err)?;
+        // 只封装当前窗口的密文。单行可超过通常的段大小，这时仍允许单独传输。
+        const WINDOW_BYTES: usize = 8 * 1024 * 1024;
+        let mut pending = segments;
+        while !pending.is_empty() {
+            let device = &self.ledger.st.device_id;
+            let mut seq = self.ledger.st.stream(name).seq;
+            let mut files = Vec::new();
+            let mut size = 0usize;
+            for plain in pending.iter().take(backend.parallel_writes().max(1)) {
+                size = size.saturating_add(plain.len());
+                if !files.is_empty() && size > WINDOW_BYTES {
+                    break;
+                }
+                seq = seq
+                    .checked_add(1)
+                    .ok_or_else(|| AppError::Other("同步序号已用尽。".into()))?;
+                let bytes =
+                    seal_stream_file(dk, name, StreamFileKind::Segment, device, seq, None, plain)?;
+                let path = format::stream_segment_path(device, remote_stream_of(name), seq);
+                files.push((path, bytes));
+            }
+            pending = &pending[files.len()..];
+            // 暂存不占用序号。每次只在发布前落盘一个，避免重用可能已经发布的序号，
+            // 也避免一次网络故障把整个窗口尚未发布的序号都跳过。
+            let mut before_publish = || {
+                let mut st = self.ledger.st.stream(name);
+                st.seq += 1;
+                st.segs_since_snapshot = st.segs_since_snapshot.saturating_add(1);
+                self.ledger.st.set_stream(name, st.clone());
+                driver.set_state(st);
+                self.ledger.dirty.state = true;
+                self.ledger.flush(&self.files)
+            };
+            backend.put_ordered(files, &mut before_publish).await?;
         }
         driver.ack_capture().await?;
         self.ledger.flush(&self.files)
@@ -1104,24 +1115,30 @@ impl SyncEngine {
             if selected_len > 0 {
                 self.report_progress(name, segment_progress(name, 0, total, (0, total_bytes)));
             }
-            let downloads = futures::stream::iter(selected.into_iter().map(|seq| {
-                let backend = backend.clone();
-                let dk = dk.clone();
-                let device = device.clone();
+            let remote =
+                BackendStreamRemote::new(backend.clone(), dk.clone(), device.clone(), name);
+            let inputs = super::pull::segment_inputs(backend, name, &device, selected).await;
+            let downloads = futures::stream::iter(inputs.map(|(seq, size, prefetched)| {
+                let device = &device;
+                let remote = &remote;
                 async move {
-                    let path = format::stream_segment_path(&device, remote_stream_of(name), seq);
-                    let Some(bytes) = backend.get(&path).await.map_err(storage_err)? else {
+                    let path = format::stream_segment_path(device, remote_stream_of(name), seq);
+                    let result =
+                        super::pull::read_segment(backend, &path, size, prefetched, |bytes| {
+                            super::streams::StreamRemote::open(
+                                remote,
+                                StreamFileKind::Segment,
+                                seq,
+                                None,
+                                bytes,
+                            )
+                        })
+                        .await
+                        .map_err(storage_err)?;
+                    let Some((bytes, plain)) = result else {
                         return Ok::<_, AppError>(None);
                     };
-                    let remote = BackendStreamRemote::new(backend, dk, device, name);
-                    let plain = super::streams::StreamRemote::open(
-                        &remote,
-                        StreamFileKind::Segment,
-                        seq,
-                        None,
-                        &bytes,
-                    )?;
-                    Ok(Some((seq, bytes.len() as u64, plain)))
+                    Ok(Some((seq, bytes, plain?)))
                 }
             }))
             .buffered(parallel);
@@ -1141,27 +1158,22 @@ impl SyncEngine {
                     }
                     break; // 列出来又读不到（对方正在写）：下一轮重新列
                 };
-                if let Err(e) = format::check_format(&plain) {
-                    if e.is_too_new() {
-                        report.needs_upgrade = true;
-                    } else {
-                        report
-                            .soft_errors
-                            .push(format!("读取「{device}」的同步数据失败：{e}"));
-                    }
-                    break;
-                }
                 let outcome = self
                     .drivers
                     .get_mut(&name)
                     .expect("上面查过")
-                    .apply_segment(&plain)
+                    .apply_remote_segment(&plain)
                     .await;
                 if let Err(e) = outcome {
-                    report.soft_errors.push(format!(
-                        "读取「{device}」的同步数据失败：{}",
-                        plain_error(&e)
-                    ));
+                    // 驱动在落地前已验版本。仅失败时复核是否需要升级，不能靠错误文案判断。
+                    if format::check_format(&plain).is_err_and(|err| err.is_too_new()) {
+                        report.needs_upgrade = true;
+                    } else {
+                        report.soft_errors.push(format!(
+                            "读取「{device}」的同步数据失败：{}",
+                            plain_error(&e)
+                        ));
+                    }
                     break;
                 }
                 cursor.seg = seq;
@@ -1278,102 +1290,8 @@ impl SyncEngine {
                 }
             }
             StreamSnapshotLayout::Directory => {
-                let committed = snapshot.publication
-                    == super::streams::SnapshotPublication::CommittedManifest;
-                let dir = if committed {
-                    format::committed_snapshot_dir(&device, seq)
-                } else {
-                    format::snapshot_dir(&device, remote_stream_of(name), seq)
-                };
-                let mut sealed_files = Vec::new();
-                let mut manifest: Option<super::streams::SnapshotManifest> = None;
-                for (name_in_dir, plain) in &snapshot.files {
-                    let is_manifest = name_in_dir == "manifest.msync";
-                    let (kind, part) = if name_in_dir == "index.msync" || is_manifest {
-                        (StreamFileKind::SnapshotIndex, None)
-                    } else {
-                        let p = name_in_dir
-                            .trim_start_matches("part-")
-                            .trim_end_matches(".msync")
-                            .parse::<u32>()
-                            .map_err(|_| AppError::Other("快照分包名无效".into()))?;
-                        (StreamFileKind::SnapshotPart, Some(p))
-                    };
-                    if is_manifest {
-                        manifest = Some(
-                            serde_json::from_slice::<super::streams::SnapshotManifest>(plain)
-                                .map_err(|e| AppError::Other(format!("检查点清单无效：{e}")))?,
-                        );
-                    }
-                    let bytes = seal_stream_file(dk, name, kind, &device, seq, part, plain)?;
-                    sealed_files.push((name_in_dir.clone(), plain.clone(), bytes, part));
-                }
-                // 先封好所有包并补出密文摘要，再上传。manifest 绝不先于任何数据包发布。
-                if committed {
-                    let mut manifest = manifest.take().ok_or_else(|| {
-                        AppError::Other("已提交格式的快照没有清单".into())
-                    })?;
-                    super::streams::validate_snapshot_manifest(&manifest, &device, seq)?;
-                    for (name_in_dir, plain, bytes, part) in &sealed_files {
-                        if let Some(part) = *part {
-                            let entry = manifest
-                                .parts
-                                .get_mut(part as usize)
-                                .filter(|p| p.index == part)
-                                .ok_or_else(|| AppError::Other("检查点包号不连续".into()))?;
-                            if entry.bytes != plain.len() as u64
-                                || entry.plain_sha256 != super::streams::sha256_hex(plain)
-                            {
-                                return Err(AppError::Other("检查点包摘要与明文不一致".into()));
-                            }
-                            entry.sealed_bytes = bytes.len() as u64;
-                            entry.sealed_sha256 = super::streams::sha256_hex(bytes);
-                            let _ = name_in_dir;
-                        }
-                    }
-                    let manifest_plain = serde_json::to_vec(&manifest)
-                        .map_err(|e| AppError::Other(format!("序列化检查点清单失败：{e}")))?;
-                    for (name_in_dir, _, bytes, part) in &sealed_files {
-                        if part.is_some() {
-                            let path = format!("{dir}/{name_in_dir}");
-                            backend.put(&path, bytes).await.map_err(storage_err)?;
-                        }
-                    }
-                    let manifest_sealed = seal_stream_file(
-                        dk,
-                        name,
-                        StreamFileKind::SnapshotIndex,
-                        &device,
-                        seq,
-                        None,
-                        &manifest_plain,
-                    )?;
-                    // 最后一步才是提交标记：新客户端不会应用没有它的半成品。
-                    backend
-                        .put(&format!("{dir}/manifest.msync"), &manifest_sealed)
-                        .await
-                        .map_err(storage_err)?;
-                } else {
-                    // 旧布局必须最后上传 index，兼容已有客户端。
-                    for (name_in_dir, _, bytes, _) in sealed_files
-                        .iter()
-                        .filter(|(name, _, _, _)| name != "index.msync")
-                    {
-                        backend
-                            .put(&format!("{dir}/{name_in_dir}"), bytes)
-                            .await
-                            .map_err(storage_err)?;
-                    }
-                    for (name_in_dir, _, bytes, _) in sealed_files
-                        .iter()
-                        .filter(|(name, _, _, _)| name == "index.msync")
-                    {
-                        backend
-                            .put(&format!("{dir}/{name_in_dir}"), bytes)
-                            .await
-                            .map_err(storage_err)?;
-                    }
-                }
+                super::checkpoint_upload::publish(backend.as_ref(), dk, &device, seq, snapshot)
+                    .await?;
             }
         }
         let mut st = self.ledger.st.stream(name);
@@ -1384,7 +1302,6 @@ impl SyncEngine {
         self.ledger.flush(&self.files)?;
         // 只有整份新检查点已提交、账本已落盘之后才允许考虑回收。
         if name == StreamName::Conv {
-            let latest = self.ledger.st.stream(name).seq;
             if let Err(error) = self.publish_conv_retention(backend, dk).await {
                 log::warn!("同步：发布对话保留声明失败（不影响已提交检查点）: {}", plain_error(&error));
             }

@@ -12,13 +12,13 @@
 //! 制造「两份对不上」的隐患（同一轮里落地后还会再捕获一次，驱动拿到的起点序号会过期）。
 //! 需要排查时看文件名即可。
 //!
-//! `format` 的检查统一走 `sync::core::format::check_format`（引擎已经先查过一遍，
-//! [`super::apply`] 里再查一次是为了让这个模块单独使用时也安全）。
+//! 行段的所有入口都经 [`ParsedSegment::parse`] 校验版本与类型。正常段只解析一次；
+//! 结构读不懂时仍先判版本，以免把需要升级的新格式报成损坏。
 
 use serde::{Deserialize, Serialize};
 
 use super::super::super::error::AppError;
-use super::super::core::format::FORMAT_VERSION;
+use super::super::core::format::{self, FORMAT_VERSION};
 use super::{RowOp, SegmentMeta, SEGMENT_KIND};
 
 /// 段头的可序列化形状。`ops` 用切片，`capture` / `export_all` 建段时按批填。
@@ -33,7 +33,15 @@ struct SegmentRef<'a> {
     ops: &'a [RowOp],
 }
 
-/// 读段时的形状。`ops` 必填，其余字段由调用方按需校验（引擎已经先 `check_format` 过）。
+/// 与 [`SegmentRef`] 的线上形状相同。版本和行一并解析，不改变公开的行段结构。
+#[derive(Deserialize)]
+struct VersionedSegment {
+    format: u64,
+    #[serde(flatten)]
+    segment: ParsedSegment,
+}
+
+/// 读段时的形状。`ops` 必填；旧设备没有 `db` 等可选字段。
 #[derive(Deserialize)]
 pub struct ParsedSegment {
     #[serde(default)]
@@ -59,8 +67,16 @@ impl ParsedSegment {
     }
 
     pub fn parse(bytes: &[u8]) -> Result<Self, AppError> {
-        let seg: ParsedSegment = serde_json::from_slice(bytes)
-            .map_err(|e| AppError::Other(format!("同步段不是有效的 JSON：{e}")))?;
+        let seg = match serde_json::from_slice::<VersionedSegment>(bytes) {
+            Ok(seg) if seg.format <= u64::from(FORMAT_VERSION) => seg.segment,
+            _ => {
+                // 未来版本的 ops 可能完全变形，甚至出现在 format 之前。沿用原检查顺序
+                // 和报错，保留旧段的缺省字段与未知字段处理。
+                format::check_format(bytes)?;
+                serde_json::from_slice(bytes)
+                    .map_err(|e| AppError::Other(format!("同步段不是有效的 JSON：{e}")))?
+            }
+        };
         if let Some(kind) = &seg.kind {
             if kind != SEGMENT_KIND {
                 return Err(AppError::Other(format!(
@@ -74,7 +90,6 @@ impl ParsedSegment {
 
 /// 解析一段明文（`format` 过新 → 带「请升级应用」的 `AppError`）。
 pub fn parse_segment(bytes: &[u8]) -> Result<ParsedSegment, AppError> {
-    super::super::core::format::check_format(bytes)?;
     ParsedSegment::parse(bytes)
 }
 
@@ -93,4 +108,44 @@ pub fn encode_segment(meta: SegmentMeta, device: &str, ops: &[RowOp]) -> Result<
 
 pub(super) fn encode(meta: SegmentMeta, device: &str, ops: &[RowOp]) -> Result<Vec<u8>, AppError> {
     encode_segment(meta, device, ops)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn versioned_rows_accept_legacy_headers_and_keep_unknown_columns() {
+        let plain = br#"{"ops":[{"t":"messages","id":"one",
+            "hlc":{"ms":5,"counter":2,"device":"old"},
+            "extra":{"future":{"n":18446744073709551615,"values":[null,"x"]}}
+        }],"unknownHeader":{"future":true},"format":1}"#;
+        let parsed = parse_segment(plain).unwrap();
+        assert_eq!(parsed.db_or_default(), "conversations");
+        assert_eq!(parsed.kind, None);
+        let future = &parsed.ops[0].extra.as_ref().unwrap()["future"];
+        assert_eq!(future["n"].as_u64(), Some(u64::MAX));
+        assert_eq!(future["values"], serde_json::json!([null, "x"]));
+    }
+
+    #[test]
+    fn standalone_row_parser_preserves_format_errors_before_checking_shape() {
+        for plain in [
+            br#"{"ops":[]}"#.as_slice(),
+            br#"{"format":"1","ops":[]}"#,
+            br#"{"format":-1,"ops":[]}"#,
+            br#"{"format":1,"ops":[],"future":1e999}"#,
+            br#"{"format":1,"ops":[],"#,
+            br#"{"ops":[],"format":4294967297}"#,
+            br#"{"ops":{"future":true},"format":18446744073709551615}"#,
+        ] {
+            let expected = format::check_format(plain).unwrap_err().to_string();
+            let Err(AppError::Other(message)) = ParsedSegment::parse(plain) else {
+                panic!("问题段必须被拒绝");
+            };
+            assert_eq!(message, expected);
+        }
+        assert!(parse_segment(br#"{"format":1,"ops":[],"ops":[]}"#).is_err());
+        assert!(parse_segment(br#"{"format":1,"ops":[],"kind":"other"}"#).is_err());
+    }
 }

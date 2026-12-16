@@ -7,6 +7,7 @@ use std::sync::Arc;
 use futures::StreamExt;
 
 use super::backends::{Backend, RemoteUpdates};
+use super::core::crypto::CryptoError;
 use super::core::format::{self, is_valid_device_id, DEVICES_DIR};
 use super::core::FileKind;
 use super::storage::{RemoteEntry, StorageError};
@@ -24,6 +25,58 @@ pub(super) struct PullReport {
 
 pub(super) type PeerListings = Vec<Result<PeerFiles, StorageError>>;
 
+/// 一批密文只代替网络读取。仍由原来的有序下载循环逐段验密、解码、应用和记账。
+pub(super) async fn segment_inputs<'a>(
+    backend: &Arc<dyn Backend>,
+    stream: StreamName,
+    device: &str,
+    segments: &'a [(u64, u64)],
+) -> impl Iterator<Item = (u64, u64, Option<Vec<u8>>)> + 'a {
+    let mut batch = backend
+        .segment_batch(stream, device, segments)
+        .await
+        .filter(|parts| parts.len() == segments.len())
+        .unwrap_or_default()
+        .into_iter();
+    segments
+        .iter()
+        .map(move |&(seq, size)| (seq, size, batch.next()))
+}
+
+/// 目录里的大小只是提示。若服务端恰好在错误的大小处短读，验密会失败，
+/// 此时用原来的 EOF 读法复核一次。格式过新或已验密的坏 JSON 不重试。
+pub(super) async fn read_segment<T>(
+    backend: &Arc<dyn Backend>,
+    path: &str,
+    size: u64,
+    prefetched: Option<Vec<u8>>,
+    decode: impl Fn(&[u8]) -> Result<T, format::FormatError>,
+) -> Result<Option<(u64, Result<T, format::FormatError>)>, StorageError> {
+    let bytes = match prefetched {
+        Some(data) => data,
+        None => match backend.get_sized(path, size).await? {
+            Some(data) => data,
+            None => return Ok(None),
+        },
+    };
+    let decoded = decode(&bytes);
+    if size != 0
+        && size == bytes.len() as u64
+        && matches!(
+            decoded,
+            Err(format::FormatError::Crypto(
+                CryptoError::Decrypt | CryptoError::BadEnvelope
+            ))
+        )
+    {
+        return Ok(backend
+            .get(path)
+            .await?
+            .map(|full| (full.len() as u64, decode(&full))));
+    }
+    Ok(Some((bytes.len() as u64, decoded)))
+}
+
 type Directories = BTreeMap<StreamName, BTreeSet<String>>;
 
 /// 只记录从上次拉取以来变过的目录。一条不完整的通知就足以让整批改走完整发现。
@@ -31,6 +84,7 @@ type Directories = BTreeMap<StreamName, BTreeSet<String>>;
 pub(super) struct RemotePull {
     full: bool,
     dirs: Directories,
+    segments: BTreeMap<(StreamName, String), (u64, u64)>,
 }
 
 impl RemotePull {
@@ -55,16 +109,25 @@ impl RemotePull {
                 self.full = true;
                 break;
             }
-            self.dirs.entry(*stream).or_default().insert(id.clone());
+            // 同一目录收到多条通知（包括 watch 合并掉的）时，不能只取最后一条。
+            let first = self.dirs.entry(*stream).or_default().insert(id.clone());
+            let previous = old.peers.get(key).copied().unwrap_or_default();
+            if first && previous.wrapping_add(1) == *rev {
+                if let Some(hint) = new.segments.get(key) {
+                    self.segments.insert(key.clone(), *hint);
+                }
+            } else {
+                self.segments.remove(key);
+            }
         }
         self.full || !self.dirs.is_empty()
     }
 
-    pub fn targets(self, state: &PersistedState) -> Option<Directories> {
+    pub fn targets(self, state: &PersistedState) -> Option<Self> {
         if self.full || self.dirs.is_empty() || state.stream(StreamName::Sec).merge_pending {
             return None;
         }
-        Some(self.dirs)
+        Some(self)
     }
 }
 
@@ -138,7 +201,7 @@ pub(super) async fn list_round(
     backend: &Arc<dyn Backend>,
     state: &PersistedState,
     streams: &[StreamName],
-    targets: Option<&Directories>,
+    targets: Option<&RemotePull>,
 ) -> BTreeMap<StreamName, PeerListings> {
     let mut result = BTreeMap::new();
     let mut peers = None;
@@ -164,19 +227,38 @@ pub(super) async fn list_round(
                 }
             }
         }
-        let Some(selected) = targets.map_or_else(|| peers.as_ref(), |dirs| dirs.get(&stream))
+        let Some(selected) = targets.map_or_else(|| peers.as_ref(), |pull| pull.dirs.get(&stream))
         else {
             continue;
         };
         let progress = state.stream(stream);
         for device in selected {
             let cursor = progress.cursors.get(device).cloned().unwrap_or_default();
-            requests.push((stream, device.clone(), cursor));
+            let hint = targets.and_then(|pull| pull.segments.get(&(stream, device.clone())));
+            requests.push((stream, device.clone(), cursor, hint.copied()));
         }
     }
 
     let dirs = futures::stream::iter(requests)
-        .map(|(stream, device, cursor)| async move {
+        .map(|(stream, device, cursor, hint)| async move {
+            // 配置必须发现压缩快照。其它流已有基线、只差紧邻的下一段时，可省去遍历
+            // 整个历史目录。路径仍由本地构造，内容仍要正常下载、验密、落地才推进游标。
+            if let Some((seq, size)) = hint {
+                if stream != StreamName::Config
+                    && cursor.initialized
+                    && cursor.seg.checked_add(1) == Some(seq)
+                {
+                    return (
+                        stream,
+                        Ok(PeerFiles {
+                            device,
+                            cursor,
+                            snapshot: None,
+                            segments: vec![(seq, size)],
+                        }),
+                    );
+                }
+            }
             let files = backend
                 .list(&stream.remote_dir(&device))
                 .await

@@ -1,5 +1,5 @@
 # Sent over the existing SSH session. No files or services are installed.
-# Only stream tags and validated device IDs leave this process.
+# Only stream tags, validated device IDs and optional segment numbers/sizes leave this process.
 import ctypes
 import json
 import os
@@ -71,7 +71,7 @@ while True:
         continue
     data = os.read(fd, 65536)
     offset = 0
-    hints = set()
+    hints = {}
     while offset < len(data):
         wd, flags, _, size = header.unpack_from(data, offset)
         offset += header.size
@@ -83,6 +83,7 @@ while True:
             continue
         parent, kind, device = watches[wd]
         hint = None
+        segment = None
         if flags & (DELETE_SELF | IGNORED):
             watches.pop(wd)
             if kind == b"root":
@@ -96,10 +97,24 @@ while True:
                 hint = b"D"
             elif kind in (b"C", b"D", b"S") and re.fullmatch(b"(seg|snap)-[0-9]+[.]msync", name):
                 hint = kind
+                # Only canonical incremental files can use the direct read hint.
+                # Other names and snapshots keep the original directory notification.
+                if kind in (b"D", b"S") and re.fullmatch(b"seg-[0-9]{12}[.]msync", name):
+                    try:
+                        size = os.lstat(os.path.join(parent, name)).st_size
+                        segment = struct.pack(">QQ", int(name[4:16]), max(0, size))
+                    except OSError:
+                        pass
         if hint:
             # A newly created device can already have files in several streams.
-            hints.add(b"@" + hint + bytes([len(device)]) + device if device else hint)
+            key = hint + bytes([len(device)]) + device if device else hint
+            if key in hints and hints[key] != segment:
+                segment = None
+            hints[key] = segment
     if hints:
-        pending = memoryview(b"".join(hints))
+        pending = memoryview(b"".join(
+            b"+" + key + segment if segment else (b"@" + key if len(key) > 1 else key)
+            for key, segment in hints.items()
+        ))
         while pending:
             pending = pending[os.write(1, pending):]

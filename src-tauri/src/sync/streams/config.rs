@@ -35,7 +35,9 @@ use super::super::engine::{plain_error, rfc3339_from_ms, ApplyMode, SharedView, 
 use super::super::history::{change_records, source_label, ChangeCtx, HistoryRecord};
 use super::super::join::{reconcile_connections, remap_connection_refs};
 use super::super::ledger::Ledger;
-use super::super::pull::{list_round, PeerFiles, PeerListings, PullReport};
+use super::super::pull::{
+    list_round, read_segment, segment_inputs, PeerFiles, PeerListings, PullReport,
+};
 use super::super::sources::{AdapterUpdate, GuardWarning, SourceAdapter};
 use super::super::store::{Cursor, LedgerFiles, StreamName, StreamState};
 use super::super::types::JoinStrategy;
@@ -291,24 +293,28 @@ impl<'a> ConfigStreamDriver<'a> {
             report.received = true;
         }
 
-        // 并发取密文，按序解密、校验、推进游标。前一段读不到时不能吸收后面的段。
-        let downloads = futures::stream::iter(segments)
-            .map(|(seq, _)| async move {
+        // 并发取文件并验密，仍按序处理结果、推进游标。前一段读不到时不能吸收后面的段。
+        let dk = self
+            .dk
+            .as_ref()
+            .ok_or_else(|| PullError::Hard(missing_data_key()))?;
+        let inputs = segment_inputs(backend, StreamName::Config, device, &segments).await;
+        let downloads = futures::stream::iter(inputs)
+            .map(|(seq, size, prefetched)| async move {
                 let path = format::file_path(device, FileKind::Segment, seq);
-                (seq, backend.get(&path).await)
+                let result = read_segment(backend, &path, size, prefetched, |bytes| {
+                    format::decode_segment(dk, device, seq, bytes)
+                })
+                .await;
+                (seq, result)
             })
             .buffered(backend.parallel_reads().max(1));
         futures::pin_mut!(downloads);
         while let Some((seq, result)) = downloads.next().await {
-            let Some(bytes) = result.map_err(|e| PullError::Hard(storage_err(e)))? else {
+            let Some((_, decoded)) = result.map_err(|e| PullError::Hard(storage_err(e)))? else {
                 return Ok(());
             };
-            let dk = self
-                .dk
-                .as_ref()
-                .ok_or_else(|| PullError::Hard(missing_data_key()))?;
-            let seg = format::decode_segment(dk, device, seq, &bytes)
-                .map_err(|e| self.classify(device, e))?;
+            let seg = decoded.map_err(|e| self.classify(device, e))?;
             self.ledger.ingest_segment(&seg, wall, rfc3339_from_ms);
             cursor.seg = seq;
             self.ledger.set_cursor(device, cursor.clone());
@@ -640,8 +646,13 @@ impl<'a> ConfigStreamDriver<'a> {
                 stale.push(format::file_path(&device, FileKind::Snapshot, *s));
             }
         }
-        for path in stale {
-            backend.delete(&path).await.map_err(storage_err)?;
+        // 快照已发布且已落账，这些旧文件互不依赖。等本批全部结束再处理错误。
+        for batch in stale.chunks(backend.parallel_writes().max(1)) {
+            let results =
+                futures::future::join_all(batch.iter().map(|path| backend.delete(path))).await;
+            for result in results {
+                result.map_err(storage_err)?;
+            }
         }
         Ok(())
     }

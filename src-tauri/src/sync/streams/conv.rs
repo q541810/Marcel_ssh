@@ -30,9 +30,9 @@
 //!
 //! ## 分包快照
 //!
-//! 新设备加入时先拉 `conv/snap-<seq>/index.msync`，再按「会话最近活跃」从新到旧逐包拉
-//! `part-NNNN.msync`，每落一包立刻 `land()` 一次让前端实时可见。每包约 4 MB，按会话聚合
-//! （一个会话的所有行永远在同一包里，绝不拆散父子关系）；单个会话超过 4 MB 时独占一包。
+//! 新设备按 `conv/checkpoint-<seq>/manifest.msync` 并发预取、逐包校验，整份到齐后才按库落地。
+//! 每包约 4 MB，按会话聚合，单个会话超过 4 MB 时独占一包。旧 `snap-<seq>/index.msync`
+//! 继续从新到旧逐包落地。
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
@@ -808,8 +808,8 @@ impl ConvStreamDriver {
                     self.deleted.insert(op.id.clone());
                 }
             }
-            let bytes = encode_ops(&self.device, db.name, &pass)?;
-            applied = db.handle.apply(&bytes, &self.aliases)?;
+            // parse_segment 已校验版本和类型。保留本段事务边界，直接交出筛过的行。
+            applied = db.handle.apply_ops(&pass, &self.aliases)?;
         }
         self.save_state()?;
         Ok(applied)
@@ -842,8 +842,7 @@ impl ConvStreamDriver {
                     self.deleted.insert(op.id.clone());
                 }
             }
-            let bytes = encode_ops(&self.device, db.name, &ops)?;
-            applied.merge(db.handle.apply(&bytes, &self.aliases)?);
+            applied.merge(db.handle.apply_ops(&ops, &self.aliases)?);
         }
         self.persisted.deferred = remaining;
         self.save_state()?;
@@ -1130,8 +1129,22 @@ impl ConvStreamDriver {
 
 /// 单个检查点的密文暂存上限。日常增量不受它影响；超大库仍可沿增量链加入。
 const MAX_STAGED_SNAPSHOT_BYTES: u64 = 2 * 1024 * 1024 * 1024;
-/// 同时预取的网络请求数。合并始终按清单顺序，预取不改变父子行与墓碑语义。
-const SNAPSHOT_PREFETCH: usize = 2;
+/// 预取只缓存密文。按未下载的最大包给并发窗口留出 32 MiB，超大单包仍能单独取回。
+fn snapshot_prefetch(parallel: usize, largest: u64) -> usize {
+    const WINDOW_BYTES: u64 = 32 * 1024 * 1024;
+    let slots = (WINDOW_BYTES / largest.max(1)) as usize;
+    parallel.min(slots).clamp(1, 8)
+}
+
+#[test]
+fn snapshot_prefetch_respects_both_limits_and_allows_one_oversized_part() {
+    const MIB: u64 = 1024 * 1024;
+    assert_eq!(snapshot_prefetch(16, 4 * MIB), 8);
+    assert_eq!(snapshot_prefetch(4, 4 * MIB), 4);
+    assert_eq!(snapshot_prefetch(16, 12 * MIB), 2);
+    assert_eq!(snapshot_prefetch(16, 64 * MIB), 1);
+    assert_eq!(snapshot_prefetch(0, 0), 1);
+}
 
 fn staging_dir(base: &std::path::Path, manifest_sha256: &str) -> PathBuf {
     base.join("checkpoint-cache").join(&manifest_sha256[..16])
@@ -1156,12 +1169,12 @@ fn remove_staging(base: &std::path::Path, manifest_sha256: &str) {
     }
 }
 
-fn decode_cached_part(
+fn decode_snapshot_part(
     remote: &dyn StreamRemote,
     seq: u64,
     part: &SnapshotManifestPart,
     sealed: &[u8],
-) -> Result<Vec<u8>, AppError> {
+) -> Result<rows::ParsedSegment, AppError> {
     if sealed.len() as u64 != part.sealed_bytes
         || super::sha256_hex(sealed) != part.sealed_sha256
     {
@@ -1182,7 +1195,7 @@ fn decode_cached_part(
     {
         return Err(AppError::Other("对话检查点的分包身份与清单不一致。".into()));
     }
-    Ok(plain)
+    Ok(parsed)
 }
 
 impl ConvStreamDriver {
@@ -1207,7 +1220,10 @@ impl ConvStreamDriver {
         let manifest: SnapshotManifest = serde_json::from_slice(&manifest_plain)
             .map_err(|e| AppError::Other(format!("对话检查点清单无法解析：{e}")))?;
         super::validate_snapshot_manifest(&manifest, remote.peer(), seq)?;
-        let staged_bytes = manifest.parts.iter().map(|p| p.sealed_bytes).sum::<u64>();
+        let staged_bytes = manifest
+            .parts
+            .iter()
+            .fold(0u64, |sum, p| sum.saturating_add(p.sealed_bytes));
         if staged_bytes > MAX_STAGED_SNAPSHOT_BYTES {
             return Err(AppError::Other(
                 "这份检查点超过了本机暂存上限；请先沿增量段同步，或腾出足够空间后重试。".into(),
@@ -1246,90 +1262,66 @@ impl ConvStreamDriver {
         ));
 
         // 重启后先复核磁盘中的包。即使上次写完密文、尚未来得及写 readyParts，也能安全复用。
-        let mut verified = BTreeSet::new();
+        // 本轮保留校验时已经解析的行，避免整库重复解密、解压和解析。按包号排序，确保
+        // 续传时先读到的后半部分不会先合并。整份到齐前不推进时钟、不写业务库。
+        let mut verified = BTreeMap::new();
+        let mut received = 0;
+        let mut missing = Vec::new();
+        let mut largest = 0;
         for part in &manifest.parts {
             let path = cached_part_path(&root, &manifest_sha256, part.index);
             if let Ok(sealed) = std::fs::read(&path) {
-                if decode_cached_part(remote, seq, part, &sealed).is_ok() {
-                    verified.insert(part.index);
-                } else {
-                    let _ = std::fs::remove_file(path);
+                if let Ok(parsed) = decode_snapshot_part(remote, seq, part, &sealed) {
+                    verified.insert(part.index, parsed);
+                    received += part.sealed_bytes;
+                    continue;
                 }
+                let _ = std::fs::remove_file(path);
             }
+            largest = largest.max(part.sealed_bytes);
+            missing.push(part.clone());
         }
         if let Some(resume) = self.persisted.resume.get_mut(remote.peer()) {
-            resume.ready_parts = verified.clone();
+            resume.ready_parts = verified.keys().copied().collect();
         }
         self.save_state()?;
 
-        let missing = manifest
-            .parts
-            .iter()
-            .filter(|p| !verified.contains(&p.index))
-            .cloned()
-            .collect::<Vec<_>>();
         if !missing.is_empty() {
-            let received = manifest
-                .parts
-                .iter()
-                .filter(|part| verified.contains(&part.index))
-                .map(|part| part.sealed_bytes)
-                .sum();
             self.report_progress(StreamProgress::parts(
-                total - missing.len(),
+                verified.len(),
                 total,
                 "正在下载对话快照",
                 Some((received, staged_bytes)),
             ));
         }
-        let dir = dir.clone();
         let downloads = futures::stream::iter(missing.into_iter().map(|part| {
-            let dir = dir.clone();
+            let path = format!("{dir}/part-{:04}.msync", part.index);
             async move {
-                let path = format!("{dir}/part-{:04}.msync", part.index);
-                let Some(sealed) = remote.get(&path).await? else {
+                let Some(sealed) = remote.get_sized(&path, part.sealed_bytes).await? else {
                     return Err(AppError::Other(format!(
                         "对话检查点缺少第 {} 个分包。",
                         part.index
                     )));
                 };
-                // 在落盘前先验密文与明文身份，坏包不能进入已验证集合。
-                let plain = decode_cached_part(remote, seq, &part, &sealed)?;
-                let _ = plain;
                 Ok::<_, AppError>((part, sealed))
             }
         }))
-        .buffered(SNAPSHOT_PREFETCH);
+        .buffered(snapshot_prefetch(remote.parallel_reads(), largest));
         futures::pin_mut!(downloads);
         while let Some((part, sealed)) = downloads.try_next().await? {
+            // 在落盘前先验密文与明文身份，坏包不能进入已验证集合。
+            let parsed = decode_snapshot_part(remote, seq, &part, &sealed)?;
             let path = cached_part_path(&root, &manifest_sha256, part.index);
             atomic_write_bytes(&path, &sealed)
                 .map_err(|e| AppError::Other(format!("保存检查点暂存包失败：{e}")))?;
+            verified.insert(part.index, parsed);
+            received += part.sealed_bytes;
             if let Some(resume) = self.persisted.resume.get_mut(remote.peer()) {
                 resume.ready_parts.insert(part.index);
             }
             self.save_state()?;
-            let done = self
-                .persisted
-                .resume
-                .get(remote.peer())
-                .map(|r| r.ready_parts.len())
-                .unwrap_or(0);
-            let received = self
-                .persisted
-                .resume
-                .get(remote.peer())
-                .map(|resume| {
-                    manifest
-                        .parts
-                        .iter()
-                        .filter(|part| resume.ready_parts.contains(&part.index))
-                        .map(|part| part.sealed_bytes)
-                        .sum()
-                })
-                .unwrap_or(0);
             self.report_progress(StreamProgress::parts(
-                done,
+                verified.len(),
                 total,
                 "正在下载对话快照",
                 Some((received, staged_bytes)),
@@ -1343,12 +1335,7 @@ impl ConvStreamDriver {
             Some((staged_bytes, staged_bytes)),
         ));
         let mut grouped: BTreeMap<String, Vec<RowOp>> = BTreeMap::new();
-        for part in &manifest.parts {
-            let path = cached_part_path(&root, &manifest_sha256, part.index);
-            let sealed = std::fs::read(&path)
-                .map_err(|e| AppError::Other(format!("读取检查点暂存包失败：{e}")))?;
-            let plain = decode_cached_part(remote, seq, part, &sealed)?;
-            let parsed = rows::parse_segment(&plain)?;
+        for parsed in verified.into_values() {
             self.observe_ops(&parsed.ops);
             grouped
                 .entry(parsed.db_or_default().to_string())
@@ -1537,6 +1524,11 @@ impl StreamDriver for ConvStreamDriver {
         Ok(StreamApplied::default())
     }
 
+    async fn apply_remote_segment(&mut self, plain: &[u8]) -> Result<StreamApplied, AppError> {
+        // absorb_segment 先经 rows::parse_segment 校验版本与类型，再更新时钟、写入数据库。
+        self.apply_segment(plain).await
+    }
+
     async fn land(&mut self) -> Result<StreamApplied, AppError> {
         self.land_inner()
     }
@@ -1684,8 +1676,7 @@ impl ConvStreamDriver {
         backend: &Arc<dyn crate::sync::backends::Backend>,
         dk: &DataKey,
     ) -> Result<(), AppError> {
-        use crate::image_store;
-        use crate::sync::blob::{upload_blob, BlobLedger};
+        use crate::sync::blob::{upload_image_rows, BlobLedger};
 
         // 只有带消息表的那个库有图片。
         let Some(db) = self
@@ -1700,27 +1691,16 @@ impl ConvStreamDriver {
             return Ok(());
         }
         let mut ledger = BlobLedger::load(&self.config_dir);
-        for (message_id, rels) in rows {
-            let mut entries: Vec<serde_json::Value> = Vec::new();
-            for rel in rels {
-                let bytes = match image_store::read_image_bytes(&rel) {
-                    Ok(b) => b,
-                    Err(_) => continue, // 本机也没这张图了（被删）：跳过
-                };
-                let (name, _) = upload_blob(backend, &mut ledger, dk, &self.device, &bytes).await?;
-                entries.push(serde_json::json!({
-                    "rel": rel,
-                    "blob": name,
-                    "device": self.device,
-                }));
-            }
-            if !entries.is_empty() {
-                let json = serde_json::to_string(&entries)
-                    .map_err(|e| AppError::Config(format!("序列化图片引用失败：{e}")))?;
-                db.handle.set_synced_images(&message_id, &json)?;
-            }
-        }
-        Ok(())
+        upload_image_rows(
+            backend.as_ref(),
+            &mut ledger,
+            dk,
+            &self.device,
+            &rows,
+            image_store::read_image_bytes,
+            |id, json| db.handle.set_synced_images(id, json),
+        )
+        .await
     }
 
     /// 中途报告进度（没有注入回调时什么都不做：测试里不需要）。

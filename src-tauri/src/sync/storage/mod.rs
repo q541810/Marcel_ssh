@@ -118,6 +118,11 @@ pub trait SyncStorage: Send + Sync {
     async fn list(&self, dir: &str) -> Result<Vec<RemoteEntry>, StorageError>;
     /// 读文件。不存在 → `Ok(None)`。
     async fn get(&self, path: &str) -> Result<Option<Vec<u8>>, StorageError>;
+    /// 读已发布、不再修改的密文。长度来自目录或清单，只给读请求提速，调用方仍须验密。
+    /// 没有长度（0）或不支持优化时照常读至 EOF。
+    async fn get_sized(&self, path: &str, _size: u64) -> Result<Option<Vec<u8>>, StorageError> {
+        self.get(path).await
+    }
     /// 写文件（覆盖同名文件），自动建缺失的父目录；能原子就原子（SFTP 先写临时文件再改名）。
     async fn put(&self, path: &str, bytes: &[u8]) -> Result<(), StorageError>;
     /// 删文件或目录（目录连内容一起删）。不存在也算成功。
@@ -128,6 +133,23 @@ pub trait SyncStorage: Send + Sync {
     /// 服务器的承受能力给，引擎只照它开，不在引擎里写死。
     fn parallel_reads(&self) -> usize {
         DEFAULT_PARALLEL_READS
+    }
+    /// 独立写入的并发上限。增量段可并行暂存，但仍须按序发布。
+    fn parallel_writes(&self) -> usize {
+        1
+    }
+    /// 输入是一批按序排列的密文段。每个文件变为可见之前，调用方必须先持久化它的序号。
+    /// 任一步失败就停止发布。没有隐藏临时文件的后端保持原来的逐段写入。
+    async fn put_ordered(
+        &self,
+        files: Vec<(String, Vec<u8>)>,
+        before_publish: &mut (dyn FnMut() -> Result<(), AppError> + Send),
+    ) -> Result<(), AppError> {
+        for (path, bytes) in files {
+            before_publish()?;
+            self.put(&path, &bytes).await?;
+        }
+        Ok(())
     }
 }
 
