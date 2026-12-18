@@ -141,3 +141,9 @@ custom-protocol = ["tauri/custom-protocol"]
 strip = true
 lto = true
 codegen-units = 1
+
+# 只对应用本身优先优化体积。加密、压缩与数据库等依赖保留默认的速度优化。
+[profile.release.package.marcel-ssh]
+opt-level = "s"
+# 包级覆盖需要显式保留符号剥离，否则 Android 会把整份符号表一起装进 APK。
+strip = "symbols"
