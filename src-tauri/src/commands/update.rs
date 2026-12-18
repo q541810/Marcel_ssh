@@ -74,8 +74,7 @@ pub const fn install_kind() -> InstallKind {
 pub struct ReleaseAssets {
     /// 安装包直链（桌面 = NSIS exe，Android = APK）。
     pub installer_url: Option<String>,
-    /// 安装包镜像直链（国内网络 fallback 用；下载从 installer_url 开始逐个
-    /// 尝试，内容由 sha256（+ Windows 签名）校验兜底，镜像无需被信任）。
+    /// 安装包镜像直链。与 installer_url 并发试读，下载器可按分段动态切换。
     pub installer_mirrors: Vec<String>,
     /// minisign 签名 base64（`tauri signer sign` 输出）。仅 Windows 使用。
     pub signature: Option<String>,

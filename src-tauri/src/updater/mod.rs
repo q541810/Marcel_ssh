@@ -947,7 +947,7 @@ async fn fetch_package(
 
     let part_path = dir.join(format!("{}.part", file_name));
 
-    // 下载候选：GitHub 直链优先，installer_mirrors 逐个 fallback。
+    // 直链和镜像共同参与试读，由下载器比较速度、切换慢分段。
     // 镜像只需网络可达即可——内容安全由 sha256（+ Windows 签名）校验兜底，
     // 镜像无需被信任。
     let mut candidates: Vec<String> = Vec::new();
@@ -2103,7 +2103,7 @@ mod tests {
 
 /// ── 无感更新的自动门控：包下完了，码对不对？ ───────────────────────
 ///
-/// `mod tests` 测的是纯函数（hash 比较、签名向量、决策表），`download.rs` 测的是
+/// `mod tests` 测的是纯函数（hash 比较、签名向量、决策表），`download` 模块测的是
 /// 「字节有没有下对」。**这两者之间那一跳没人测过**：包在磁盘上了，sha256 与签名
 /// 把关到底有没有真的拦住坏包？拦住之后有没有清干净？好包有没有被写进 pending？
 /// ——这些正是「更新装上了，但内容不是我们发的那个」的入口。
@@ -2179,7 +2179,7 @@ mod update_gate {
 
     /// 最小 HTTP 服务：回 `status` + `body`，`declared_len` 可谎报 content-length
     /// （模拟传输被截断）。不认 Range → 客户端走单连接兜底路径（分段路径的字节
-    /// 正确性由 `download.rs` 自己的用例覆盖）。返回 (base_url, 命中次数)。
+    /// 正确性由 `download` 模块自己的用例覆盖）。返回 (base_url, 命中次数)。
     async fn spawn_server(
         status: u16,
         declared_len: usize,

@@ -283,8 +283,8 @@ export const ARCHITECTURE: Record<Side, SidePolicy> = {
       },
       {
         id: 'download',
-        about: '下载器',
-        roots: [`${B}/download.rs`],
+        about: '分段下载、动态选源与续传',
+        roots: [`${B}/download`],
         layer: 3,
         facade: true,
       },
