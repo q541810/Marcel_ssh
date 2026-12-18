@@ -77,14 +77,13 @@ export function useMobileTerminals(visible: boolean) {
     void sshSendInput(sid, text).catch((err) => setFailure({ id: sid, text: getErrorMessage(err) }));
   }
 
-  const [mount] = useState<TerminalSurface>(
-    (): TerminalSurface => (instance, term) => {
+  const [mount] = useState<TerminalSurface>(() => ({
+    createRenderer: () => new CanvasAddon(),
+    mount(instance, term) {
       const { id: sid, container } = instance;
-      const canvas = new CanvasAddon();
-      term.loadAddon(canvas);
       const offFont = onBundledNerdFontReady(() => {
         if (instance.terminal !== term) return;
-        canvas.clearTextureAtlas();
+        instance.renderer?.clearTextureAtlas();
         term.refresh(0, term.rows - 1);
         fit(instance);
       });
@@ -125,7 +124,7 @@ export function useMobileTerminals(visible: boolean) {
         momentum.dispose();
       };
     },
-  );
+  }));
 
   useLayoutEffect(() => {
     terminals.applyAppearance({
@@ -161,11 +160,11 @@ export function useMobileTerminals(visible: boolean) {
 
   useLayoutEffect(() => {
     if (!wrapper.current) return;
+    for (const sid of attached.current.keys()) {
+      if (!sessions[sid]) attached.current.delete(sid);
+    }
     for (const sid of terminals.getIds()) {
-      if (!sessions[sid]) {
-        attached.current.delete(sid);
-        terminals.destroy(sid);
-      }
+      if (!sessions[sid]) terminals.destroy(sid);
     }
     for (const session of Object.values(sessions)) {
       const sid = session.id;

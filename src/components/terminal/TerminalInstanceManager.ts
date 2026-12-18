@@ -1,4 +1,4 @@
-import { Terminal as XTerm, type ITheme } from '@xterm/xterm';
+import { Terminal as XTerm, type ITerminalAddon, type ITheme } from '@xterm/xterm';
 import { FitAddon } from '@xterm/addon-fit';
 import { SerializeAddon } from '@xterm/addon-serialize';
 import { WebLinksAddon } from '@xterm/addon-web-links';
@@ -17,6 +17,7 @@ import {
 import {
   HIBERNATE_SWEEP_MS,
   PENDING_WAKE_CHARS,
+  RELEASE_RENDERER_AFTER_MS,
   PendingOutput,
   packSnapshot,
   shouldHibernate,
@@ -47,8 +48,16 @@ interface SleepState {
   packed: PackedSnapshot | null;
 }
 
-/** 终端输出、快照和会话寿命共用。手机在每次唤醒时装回自己的渲染、触摸和输入。 */
-export type TerminalSurface = (instance: TerminalInstance, term: XTerm) => () => void;
+interface TerminalRenderer extends ITerminalAddon {
+  clearTextureAtlas(): void;
+  onContextLoss?: WebglAddon['onContextLoss'];
+}
+
+/** 触摸和输入跟随终端，画布可在后台独立释放。 */
+export interface TerminalSurface {
+  createRenderer(): TerminalRenderer;
+  mount(instance: TerminalInstance, term: XTerm): () => void;
+}
 
 export interface TerminalInstance {
   surface?: TerminalSurface;
@@ -61,8 +70,8 @@ export interface TerminalInstance {
   lastResize?: { cols: number; rows: number };
   unlistenOutput?: Unsubscribe;
   onDataDisposable?: { dispose: () => void };
-  webglAddon?: WebglAddon;
-  webglContextLossDisposable?: { dispose: () => void };
+  /** 未显示或已释放为 undefined，加载失败时保留 xterm 默认渲染器。 */
+  renderer?: TerminalRenderer | null;
   /** 与 xterm 实例无关、随容器存在的监听（右键粘贴、点击聚焦）。 */
   domListeners: Array<() => void>;
   /** 绑在当前 xterm 实例上的监听；休眠释放实例时一并撤掉，唤醒重建时重装。 */
@@ -285,27 +294,10 @@ class TerminalInstanceManager {
     instance.serializeAddon = serializeAddon;
     terminal.options.disableStdin = isDebugSession(sessionId) || instance.stdinDisabled;
 
-    // WebGL renderer (GPU); fall back to Canvas 2D if context unavailable.
+    if (instance.visible) this.ensureRenderer(instance);
     if (instance.surface) {
-      instance.mountDisposers.push(instance.surface(instance, terminal));
+      instance.mountDisposers.push(instance.surface.mount(instance, terminal));
       return terminal;
-    }
-
-    try {
-      const webglAddon = new WebglAddon();
-      terminal.loadAddon(webglAddon);
-      instance.webglAddon = webglAddon;
-      instance.webglContextLossDisposable = webglAddon.onContextLoss(() => {
-        try {
-          webglAddon.dispose();
-        } catch {
-          // already disposed
-        }
-        instance.webglAddon = undefined;
-        instance.webglContextLossDisposable = undefined;
-      });
-    } catch (err) {
-      console.warn('WebGL terminal renderer unavailable, using Canvas 2D:', err);
     }
 
     // 内置 Nerd Font 是异步加载的。万一首个图标在它就绪前就被栅格化，缺字会被缓存进
@@ -313,7 +305,7 @@ class TerminalInstanceManager {
     instance.mountDisposers.push(
       onBundledNerdFontReady(() => {
         if (instance.terminal !== terminal) return;
-        instance.webglAddon?.clearTextureAtlas();
+        instance.renderer?.clearTextureAtlas();
         terminal.refresh(0, terminal.rows - 1);
       }),
     );
@@ -375,6 +367,37 @@ class TerminalInstanceManager {
     return terminal;
   }
 
+  /** 画布跟随可见性，输入和输出跟随终端。后台唤醒消化积压时不创建画布。 */
+  private ensureRenderer(instance: TerminalInstance) {
+    const terminal = instance.terminal;
+    if (!terminal || instance.renderer !== undefined) return;
+    try {
+      const renderer = instance.surface?.createRenderer() ?? new WebglAddon();
+      instance.renderer = renderer;
+      terminal.loadAddon(renderer);
+      renderer.onContextLoss?.(() => {
+        if (instance.renderer !== renderer) return;
+        this.releaseRenderer(instance);
+        instance.renderer = null;
+      });
+    } catch (err) {
+      this.releaseRenderer(instance);
+      instance.renderer = null;
+      console.warn('Terminal renderer unavailable, using the default renderer:', err);
+    }
+  }
+
+  private releaseRenderer(instance: TerminalInstance) {
+    const renderer = instance.renderer;
+    instance.renderer = undefined;
+    try {
+      // xterm 插件自行撤掉画布、事件监听并恢复默认渲染器。
+      renderer?.dispose();
+    } catch {
+      // Already disposed or failed to activate.
+    }
+  }
+
   /** 撤掉绑在当前 xterm 实例上的一切并释放它（含 WebGL 上下文）。 */
   private unmountTerminal(instance: TerminalInstance) {
     for (const off of instance.mountDisposers) {
@@ -389,22 +412,7 @@ class TerminalInstanceManager {
     instance.onDataDisposable?.dispose();
     instance.onDataDisposable = undefined;
 
-    if (instance.webglContextLossDisposable) {
-      try {
-        instance.webglContextLossDisposable.dispose();
-      } catch {
-        // ignore
-      }
-      instance.webglContextLossDisposable = undefined;
-    }
-    if (instance.webglAddon) {
-      try {
-        instance.webglAddon.dispose();
-      } catch {
-        // ignore
-      }
-      instance.webglAddon = undefined;
-    }
+    this.releaseRenderer(instance);
 
     const terminal = instance.terminal;
     instance.terminal = null;
@@ -456,10 +464,8 @@ class TerminalInstanceManager {
   detach(sessionId: string) {
     const instance = this.instances.get(sessionId);
     if (!instance) return;
-    instance.container.style.display = 'none';
-    if (instance.container.parentElement) {
-      instance.container.parentElement.removeChild(instance.container);
-    }
+    this.setVisible(sessionId, false);
+    instance.container.remove();
   }
 
   /**
@@ -472,7 +478,10 @@ class TerminalInstanceManager {
     if (instance.visible && !visible) instance.hiddenSince = Date.now();
     instance.visible = visible;
     instance.container.style.display = visible ? 'block' : 'none';
-    if (visible && instance.sleep) void this.wake(sessionId);
+    if (!visible) return;
+    if (instance.sleep) void this.wake(sessionId);
+    // 冻结屏障未完成时 sleep 和原终端同时存在，切回会取消冻结，仍须给原终端装画布。
+    this.ensureRenderer(instance);
   }
 
   /**
@@ -651,21 +660,30 @@ class TerminalInstanceManager {
     for (const chunk of sleep.pending.take()) terminal.write(chunk);
     instance.sleep = null;
     instance.lastActivityAt = Date.now();
+    // 积压触发的后台唤醒也有一段缓冲时间，避免刚恢复就再次压缩。
+    if (!instance.visible) instance.hiddenSince = instance.lastActivityAt;
   }
 
   /** 扫一遍，把静默够久的后台终端冻结。定时器和测试都走它。 */
-  sweepIdle(now: number = Date.now()) {
+  async sweepIdle(now: number = Date.now()) {
     for (const instance of this.instances.values()) {
+      const terminal = instance.terminal;
+      if (!terminal || instance.sleep) continue;
+      if (!instance.visible && instance.renderer && now - instance.hiddenSince >= RELEASE_RENDERER_AFTER_MS) {
+        this.releaseRenderer(instance);
+      }
       if (
         shouldHibernate({
           visible: instance.visible,
           awake: instance.terminal !== null && instance.sleep === null,
+          scrollbackCells: terminal.cols * terminal.buffer.active.baseY,
           hiddenSince: instance.hiddenSince,
           lastActivityAt: instance.lastActivityAt,
           now,
         })
       ) {
-        void this.hibernate(instance.id);
+        // 逐个等待写屏障，避免多个大缓冲同一批冻结，期间新来的输出仍能阻止下一个休眠。
+        await this.hibernate(instance.id);
       }
     }
   }
@@ -809,6 +827,7 @@ export const terminalInstanceManager = new TerminalInstanceManager();
 
 // 终端实例可以比 React 视图活得久，登记跟随管理器而不跟随组件挂载。
 registerTerminalSessionView({
+  release: (id) => terminalInstanceManager.destroy(id),
   prepareReconnect: (id) => terminalInstanceManager.prepareReconnect(id),
   onReconnected: (id) => terminalInstanceManager.onReconnected(id),
   showDisconnectBanner: (id, kind, detail) => terminalInstanceManager.showDisconnectBanner(id, kind, detail),

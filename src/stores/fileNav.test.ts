@@ -82,6 +82,7 @@ it('终端在全屏程序里时不发送 cd，退出全屏后发送并聚焦对�
   const focus = vi.fn();
   const isAlternateScreen = vi.fn((id: string) => id === 's1');
   const unregister = registerTerminalSessionView({
+    release: vi.fn(),
     prepareReconnect: vi.fn(),
     onReconnected: vi.fn(),
     showDisconnectBanner: vi.fn(),

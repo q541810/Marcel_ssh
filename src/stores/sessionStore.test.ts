@@ -63,6 +63,33 @@ describe('sessionStore', () => {
     });
   });
 
+  it('终端面板没挂载时，连接成功替换占位和关闭标签都释放旧实例，断线保留', async () => {
+    const release = vi.fn();
+    const unregister = registerTerminalSessionView({
+      release,
+      prepareReconnect: vi.fn(),
+      onReconnected: vi.fn(),
+      showDisconnectBanner: vi.fn(),
+      setStdinEnabled: vi.fn(),
+      isAlternateScreen: () => false,
+      focus: vi.fn(),
+    });
+    try {
+      sshConnect.mockResolvedValueOnce('real');
+      vi.mocked(tauri.sshListSessions).mockResolvedValueOnce(['real']);
+      const opening = useSessionStore.getState().connect(makeConfig());
+      const slot = useSessionStore.getState().activeSessionId;
+      await opening;
+      expect(release.mock.calls).toEqual([[slot]]);
+      useSessionStore.getState().updateSessionStatus('real', 'disconnected');
+      expect(release).toHaveBeenCalledTimes(1);
+      await useSessionStore.getState().disconnect('real');
+      expect(release.mock.calls).toEqual([[slot], ['real']]);
+    } finally {
+      unregister();
+    }
+  });
+
   it('连接期间关闭 Linux 标签，晚到的通道直接回收，不抢回另一个标签', async () => {
     let ready!: (session: string) => void;
     vi.mocked(tauri.linuxConnect).mockReturnValueOnce(
@@ -194,6 +221,7 @@ describe('sessionStore', () => {
     it('复用失败槽位时清掉"横幅已显示"标记（否则第二次失败在终端里什么都不显示）', async () => {
       const prepareReconnect = vi.fn();
       const unregister = registerTerminalSessionView({
+        release: vi.fn(),
         prepareReconnect,
         onReconnected: vi.fn(),
         showDisconnectBanner: vi.fn(),

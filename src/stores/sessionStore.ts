@@ -155,6 +155,7 @@ async function connectSession(
     ),
     activeSessionId: state.activeSessionId === tempId ? sessionId : state.activeSessionId,
   }));
+  if (sessionId !== tempId) getTerminalSessionView()?.release(tempId);
   await attachSessionStatusListener(sessionId);
   await reconcileSessionSnapshot(sessionId);
   identifyRemotePlatform(sessionId, configId);
@@ -305,6 +306,8 @@ export const useSessionStore = create<SessionState>((set, get) => ({
     });
     statusListeners.get(sessionId)?.();
     statusListeners.delete(sessionId);
+    // 用户关闭标签时终端面板可能已卸载，不能只靠组件重渲染释放实例。
+    getTerminalSessionView()?.release(sessionId);
     if (isDebugSession(sessionId)) return;
     tauri.forgetRemoteOs(sessionId);
     try {

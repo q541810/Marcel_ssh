@@ -13,6 +13,7 @@ describe('shouldHibernate', () => {
     awake: true,
     hiddenSince: 1_000,
     lastActivityAt: 1_000,
+    scrollbackCells: 0,
     now: 1_000 + HIBERNATE_AFTER_MS,
   };
 

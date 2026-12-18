@@ -1,5 +1,6 @@
 /** 终端宿主向会话状态和文件导航提供的操作。没有宿主时，视图操作可以略过。 */
 export interface TerminalSessionView {
+  release(sessionId: string): void;
   prepareReconnect(sessionId: string): void;
   onReconnected(sessionId: string): void;
   showDisconnectBanner(sessionId: string, kind: TerminalDisconnectKind, detail: string): void;

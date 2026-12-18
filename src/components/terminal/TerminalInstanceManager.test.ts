@@ -314,6 +314,7 @@ describe('不该休眠的情形', () => {
     expect(await freezing).toBe(false);
     await settle();
     expect(term.disposed).toBe(false);
+    expect(mgr.get('s1')?.renderer).toBeTruthy();
     expect(term.content).toBe('AAAB');
     expect(mgr.isDormant('s1')).toBe(false);
   });
@@ -399,6 +400,111 @@ describe('休眠期间的状态与事件', () => {
 });
 
 describe('定时扫描', () => {
+  it('每 12 秒一行的后台日志在 30 秒内休眠，之后的日志继续排队', async () => {
+    vi.useFakeTimers({ toFake: ['Date', 'setInterval', 'clearInterval'] });
+    try {
+      const inst = await backgroundSession('periodic', 'before');
+      lastTerm().cols = 160;
+      lastTerm().buffer.active.baseY = 10000;
+      await vi.advanceTimersByTimeAsync(1500);
+      for (let i = 0; i < 2; i++) {
+        await vi.advanceTimersByTimeAsync(12000);
+        emit('periodic', 'tick');
+      }
+      await vi.advanceTimersByTimeAsync(4500);
+      expect(inst.sleep?.pending.chars).toBeGreaterThan(0);
+      mgr.setVisible('periodic', true);
+      await mgr.wake('periodic');
+      await settle();
+      expect(lastTerm().content).toBe('beforeticktick');
+    } finally {
+      mgr.destroyAll();
+      vi.useRealTimers();
+    }
+  });
+
+  it('积累大量回滚后，后台短暂停更就压缩，持续刷屏或刚切走的保留', async () => {
+    const now = Date.now();
+    for (const id of ['paused', 'live', 'recent']) {
+      const inst = await backgroundSession(id, 'before');
+      lastTerm().cols = 160;
+      lastTerm().buffer.active.baseY = 10000;
+      inst.hiddenSince = now - (id === 'recent' ? 2000 : 20000);
+      inst.lastActivityAt = now - (id === 'live' ? 100 : 5000);
+    }
+    mgr.sweepIdle(now);
+    await settle();
+    expect(mgr.isDormant('paused')).toBe(true);
+    expect(mgr.isDormant('live')).toBe(false);
+    expect(mgr.isDormant('recent')).toBe(false);
+    emit('paused', 'after');
+    mgr.setVisible('paused', true);
+    await mgr.wake('paused');
+    await settle();
+    expect(lastTerm().content).toBe('beforeafter');
+  });
+
+  it('长驻后台的全屏程序释放画布，切回复用原终端和输入通道', async () => {
+    const inst = await backgroundSession('tmux', 'before');
+    expect(inst.renderer).toBeUndefined();
+    mgr.setVisible('tmux', true);
+    const renderer = inst.renderer!;
+    const disposed = vi.spyOn(renderer, 'dispose');
+    const terminal = lastTerm();
+    terminal.buffer.active.type = 'alternate';
+    mgr.setVisible('tmux', false);
+    mgr.sweepIdle(inst.hiddenSince + 1000);
+    expect(inst.renderer).toBe(renderer);
+    mgr.sweepIdle(inst.hiddenSince + 20000);
+    expect(disposed).toHaveBeenCalledTimes(1);
+    expect(inst.renderer).toBeUndefined();
+    emit('tmux', 'after');
+    mgr.setVisible('tmux', true);
+    await settle();
+    expect(inst.renderer).toBeDefined();
+    expect(inst.renderer).not.toBe(renderer);
+    expect(inst.terminal).toBe(terminal);
+    expect(terminal.content).toBe('beforeafter');
+  });
+
+  it('移动端后台只释放画布，切回不重复注册输入和触摸事件', async () => {
+    const cleanup = vi.fn();
+    const mount = vi.fn(() => cleanup);
+    const dispose = vi.fn();
+    const createRenderer = vi.fn(() => ({ activate: vi.fn(), dispose, clearTextureAtlas: vi.fn() }));
+    const inst = mgr.create('phone', { createRenderer, mount });
+    expect(createRenderer).not.toHaveBeenCalled();
+    mgr.setVisible('phone', true);
+    mgr.setVisible('phone', false);
+    mgr.sweepIdle(inst.hiddenSince + 20000);
+    expect(dispose).toHaveBeenCalledOnce();
+    expect(cleanup).not.toHaveBeenCalled();
+    mgr.setVisible('phone', true);
+    mgr.setVisible('phone', true);
+    expect(createRenderer).toHaveBeenCalledTimes(2);
+    expect(mount).toHaveBeenCalledOnce();
+    getTerminalSessionView()!.release('phone');
+    expect(dispose).toHaveBeenCalledTimes(2);
+    expect(cleanup).toHaveBeenCalledOnce();
+    expect(mgr.has('phone')).toBe(false);
+  });
+
+  it('终端面板离开布局后不再被当成前台，切回来仍可接收输出', async () => {
+    const inst = await backgroundSession('s1', 'begin');
+    mgr.setVisible('s1', true);
+    mgr.detach('s1');
+    expect(inst.visible).toBe(false);
+    mgr.sweepIdle(Date.now() + 75000);
+    await settle();
+    expect(mgr.isDormant('s1')).toBe(true);
+    emit('s1', 'end');
+    mgr.attach('s1', document.createElement('div'));
+    mgr.setVisible('s1', true);
+    await mgr.wake('s1');
+    await settle();
+    expect(lastTerm().content).toBe('beginend');
+  });
+
   it('静默够久的后台终端被休眠，前台与刚有输出的不动', async () => {
     const t0 = Date.now();
     await backgroundSession('quiet', 'x');

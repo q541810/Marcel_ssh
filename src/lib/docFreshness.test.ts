@@ -25,6 +25,10 @@ const DOCS = import.meta.glob(
 
 const STALE_PHRASES: { pattern: RegExp; current: string }[] = [
   {
+    pattern: /后台标签静默 60 秒后，把整份 xterm 缓冲|触摸、输入和画布由 .* 在挂载和唤醒时装配/,
+    current: '后台画布独立释放，大回滚按隐藏和停更时间提前休眠。触摸与输入跟随终端实例。',
+  },
+  {
     pattern: /从 `installer_url` 开始逐个尝试|GitHub 直链优先，installer_mirrors 逐个 fallback/,
     current: '安装包直链和镜像并发试读，慢分段可切换到实测更快的源。',
   },

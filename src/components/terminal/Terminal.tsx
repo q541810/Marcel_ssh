@@ -187,6 +187,16 @@ export default function Terminal() {
 
   // Sync terminals with sessions
   useEffect(() => {
+    const wrapper = wrapperRef.current;
+    return () => {
+      // 收起终端栏或进入独占页时，实例仍收输出，但不能把已卸载的整棵视图留住。
+      for (const [id, instance] of terminalInstanceManager.getAll()) {
+        if (wrapper && instance.container.parentElement === wrapper) terminalInstanceManager.detach(id);
+      }
+    };
+  }, []);
+
+  useEffect(() => {
     // 过渡中途切走 / 关掉了会话：让它立刻收尾，别把位移和 fit 留给不在前台的终端。
     panelTransition.settleUnless(activeSessionId);
 
@@ -196,6 +206,8 @@ export default function Terminal() {
     for (const sessionId of currentIds) {
       const justCreated = !terminalInstanceManager.has(sessionId);
       if (justCreated) {
+        // 初次连接的占位很快会被真实 id 替换。失败后才为占位创建终端展示横幅。
+        if (sessions[sessionId]?.status === 'connecting') continue;
         terminalInstanceManager.create(sessionId);
       }
       // Cover races where status became error/disconnected before xterm existed
@@ -242,7 +254,7 @@ export default function Terminal() {
           // 等待期间用户可能又切走了，别把焦点抢回已经不在前台的终端。
           if (useSessionStore.getState().activeSessionId !== focusId) return;
           const instance = terminalInstanceManager.get(focusId);
-          if (!instance?.terminal || !instance.fitAddon) return;
+          if (!instance?.visible || !instance.terminal || !instance.fitAddon) return;
           terminalInstanceManager.fit(instance);
           instance.terminal.focus();
           terminalInstanceManager.resizeRemoteIfChanged(instance);
