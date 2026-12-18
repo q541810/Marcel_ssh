@@ -2,14 +2,14 @@
 
 本目录随应用分发的字体文件：
 
-- JetBrainsMonoNerdFontMono-Regular.ttf
+- JetBrainsMonoNerdFontMono-Regular.woff2
   - 基础字体：JetBrains Mono — Copyright 2020 The JetBrains Mono Project Authors
     (https://github.com/JetBrains/JetBrainsMono)
   - 图标字形与补丁：Nerd Fonts (https://github.com/ryanoasis/nerd-fonts) —
     Copyright (c) 2014 Ryan L McIntyre 及贡献者
   - 许可：下附 SIL Open Font License 1.1 全文
 
-该文件仅用于终端图标与等宽字形兜底（见 src/lib/terminalFont.ts），字体文件本身未做任何修改。
+该文件仅用于终端图标与等宽字形兜底（见 src/lib/terminalFont.ts），由原版 TTF 转为 WOFF2，保留完整字形。
 Nerd Fonts 的完整授权说明见 https://github.com/ryanoasis/nerd-fonts/blob/-/LICENSE
 
 -----------------------------------------------------------
