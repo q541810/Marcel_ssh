@@ -24,11 +24,11 @@ export class MarkdownRenderManager {
   private running: Request | null = null;
   private timeout: ReturnType<typeof setTimeout> | undefined;
   private idle: ReturnType<typeof setTimeout> | undefined;
+  private cacheExpiry: ReturnType<typeof setTimeout> | undefined;
 
   constructor(private readonly createWorker: () => ParserWorker) {}
 
   request(owner: symbol, text: string, deliver: Request['deliver']): () => void {
-    clearTimeout(this.idle);
     const cached = this.cache.get(text);
     if (cached) {
       this.current.delete(owner);
@@ -36,13 +36,16 @@ export class MarkdownRenderManager {
       this.cache.delete(text);
       this.cache.set(text, cached);
       deliver(cached, text);
-      if (!this.current.size) this.idle = setTimeout(() => this.dispose(), 5000);
+      this.scheduleIdleCleanup();
       return () => {};
     }
     if (this.failed) {
       deliver(null, text);
       return () => {};
     }
+    clearTimeout(this.idle);
+    this.idle = undefined;
+    clearTimeout(this.cacheExpiry);
     const request = { owner, text, deliver, id: ++this.sequence };
     this.current.set(owner, request);
     this.pending.set(owner, request);
@@ -51,19 +54,43 @@ export class MarkdownRenderManager {
       if (this.current.get(owner) !== request) return;
       this.current.delete(owner);
       this.pending.delete(owner);
-      // An effect cleanup may be immediately followed by the next streamed snapshot.
-      if (this.current.size === 0) this.idle = setTimeout(() => this.dispose(), 5000);
+      this.scheduleIdleCleanup();
     };
   }
 
+  // 已交付的树由消息组件持有。阅读时不需要解析线程，短时间来回滚动仍可复用缓存。
+  private scheduleIdleCleanup() {
+    if (this.current.size) return;
+    if (this.worker && this.idle === undefined) {
+      this.idle = setTimeout(() => this.stopWorker(), 5000);
+    }
+    clearTimeout(this.cacheExpiry);
+    if (this.cache.size) this.cacheExpiry = setTimeout(() => this.clearCache(), 30000);
+  }
+
   dispose() {
-    clearTimeout(this.idle);
-    clearTimeout(this.timeout);
-    this.worker?.terminate();
-    this.worker = null;
-    this.running = null;
+    this.stopWorker();
+    this.clearCache();
     this.current.clear();
     this.pending.clear();
+  }
+
+  private clearCache() {
+    clearTimeout(this.cacheExpiry);
+    this.cache.clear();
+    this.cachedCharacters = 0;
+  }
+
+  private stopWorker() {
+    clearTimeout(this.idle);
+    this.idle = undefined;
+    clearTimeout(this.timeout);
+    if (this.worker) {
+      this.worker.onmessage = this.worker.onerror = this.worker.onmessageerror = null;
+      this.worker.terminate();
+    }
+    this.worker = null;
+    this.running = null;
   }
 
   private fail() {
@@ -103,6 +130,7 @@ export class MarkdownRenderManager {
     clearTimeout(this.timeout);
     this.running = null;
     const latest = this.current.get(running.owner);
+    if (latest === running) this.current.delete(running.owner);
     // Append-only streams can display completed prefixes while the next snapshot parses.
     // Replacements/rollback must never resurrect an obsolete response.
     if (latest && (latest.text === running.text || latest.text.startsWith(running.text))) {
@@ -122,6 +150,7 @@ export class MarkdownRenderManager {
       latest.deliver('tree' in response ? response.tree : null, running.text);
     }
     this.pump();
+    this.scheduleIdleCleanup();
   }
 }
 

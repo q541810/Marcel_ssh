@@ -26,6 +26,37 @@ afterEach(() => {
 });
 
 describe('Markdown worker coordination', () => {
+  it('阅读已渲染的对话时释放空闲线程，短暂滚回仍命中缓存，久置后重新解析', () => {
+    const first = vi.fn();
+    manager.request(Symbol(), 'shown', first);
+    worker.finish();
+    vi.advanceTimersByTime(5000);
+    expect(worker.terminate).toHaveBeenCalledTimes(1);
+    const remount = vi.fn();
+    manager.request(Symbol(), 'shown', remount);
+    expect(remount).toHaveBeenCalledWith(tree, 'shown');
+    expect(worker.postMessage).toHaveBeenCalledTimes(1);
+    vi.advanceTimersByTime(30000);
+    manager.request(Symbol(), 'shown', vi.fn());
+    expect(worker.postMessage).toHaveBeenCalledTimes(2);
+    worker.finish();
+    expect(first).toHaveBeenCalledTimes(1);
+  });
+
+  it('新请求打断空闲回收，后续解析失败不影响已排版的消息', () => {
+    const done = vi.fn();
+    manager.request(Symbol(), 'done', done);
+    worker.finish();
+    vi.advanceTimersByTime(4500);
+    const next = vi.fn();
+    manager.request(Symbol(), 'next', next);
+    vi.advanceTimersByTime(1000);
+    expect(worker.terminate).not.toHaveBeenCalled();
+    worker.onmessageerror?.({} as MessageEvent);
+    expect(next).toHaveBeenCalledWith(null, 'next');
+    expect(done).toHaveBeenCalledTimes(1);
+  });
+
   it('keeps one parse in flight and coalesces 100 snapshots to the latest without starving progress', () => {
     const owner = Symbol();
     const deliver = vi.fn();
