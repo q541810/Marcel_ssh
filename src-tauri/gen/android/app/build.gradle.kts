@@ -77,6 +77,13 @@ android {
     }
 }
 
+androidComponents {
+    // 直接分发的正式 APK 优先减少下载流量。由系统安装时解压原生库，调试包仍直接加载。
+    onVariants(selector().withBuildType("release")) { variant ->
+        variant.packaging.jniLibs.useLegacyPackaging.set(true)
+    }
+}
+
 rust {
     rootDirRel = "../../../"
 }
