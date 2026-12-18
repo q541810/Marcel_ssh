@@ -3,6 +3,7 @@
     "release_url": "https://github.com/q541810/Marcel_ssh/releases/tag/v1.17.0",
     "installer_url": "https://github.com/q541810/Marcel_ssh/releases/download/v1.17.0/Marcel.SSH_1.17.0_x64-setup.exe",
     "installer_mirrors": [
+        "https://fastgit.cc/https://github.com/q541810/Marcel_ssh/releases/download/v1.17.0/Marcel.SSH_1.17.0_x64-setup.exe",
         "https://ghfast.top/https://github.com/q541810/Marcel_ssh/releases/download/v1.17.0/Marcel.SSH_1.17.0_x64-setup.exe",
         "https://gh-proxy.com/https://github.com/q541810/Marcel_ssh/releases/download/v1.17.0/Marcel.SSH_1.17.0_x64-setup.exe"
     ],
@@ -14,6 +15,7 @@
         "release_url": "https://github.com/q541810/Marcel_ssh/releases/tag/v1.17.0",
         "installer_url": "https://github.com/q541810/Marcel_ssh/releases/download/v1.17.0/Marcel-SSH_1.17.0_arm64.apk",
         "installer_mirrors": [
+            "https://fastgit.cc/https://github.com/q541810/Marcel_ssh/releases/download/v1.17.0/Marcel-SSH_1.17.0_arm64.apk",
             "https://ghfast.top/https://github.com/q541810/Marcel_ssh/releases/download/v1.17.0/Marcel-SSH_1.17.0_arm64.apk",
             "https://gh-proxy.com/https://github.com/q541810/Marcel_ssh/releases/download/v1.17.0/Marcel-SSH_1.17.0_arm64.apk"
         ],
