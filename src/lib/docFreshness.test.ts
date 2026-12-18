@@ -25,6 +25,10 @@ const DOCS = import.meta.glob(
 
 const STALE_PHRASES: { pattern: RegExp; current: string }[] = [
   {
+    pattern: /从 `installer_url` 开始逐个尝试|GitHub 直链优先，installer_mirrors 逐个 fallback/,
+    current: '安装包直链和镜像并发试读，慢分段可切换到实测更快的源。',
+  },
+  {
     pattern: /写入并发仅用于独立的检查点分包和提交快照后的本机旧配置文件清理/,
     current: '图片也可以并行上传，SFTP 增量可并发写隐藏文件，正式文件仍按序发布。',
   },
