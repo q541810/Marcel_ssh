@@ -1,6 +1,7 @@
 /// <reference types="vite/client" />
 
 interface ImportMetaEnv {
+  readonly MARCEL_BUNDLED_PLATFORM?: 'mobile' | 'desktop' | null;
   readonly TAURI_ENV_PLATFORM?: string;
   readonly TAURI_PLATFORM?: string;
   readonly TAURI_DEBUG?: string;

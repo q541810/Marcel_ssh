@@ -9,7 +9,7 @@ import './styles/globals.css';
 
 async function bootstrap() {
   const hints = collectPlatformHints();
-  const platform = getAppPlatform(hints);
+  const platform = import.meta.env.MARCEL_BUNDLED_PLATFORM ?? getAppPlatform(hints);
   // Visible in DevTools — if you still see desktop, force did not apply
   console.info(`[marcel] platform=${platform}`, hints);
 

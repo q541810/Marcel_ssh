@@ -3,12 +3,6 @@ import { ScanLine, ShieldCheck } from 'lucide-react';
 import { useSyncStore } from '@/stores/syncStore';
 import { useConnectionStore } from '@/stores/connectionStore';
 import { isDebugConnection } from '@/lib/debugServer';
-
-/**
- * 扫码页按需加载：它带着二维码解码器，而桌面端不会打开它。
- * 静态 import 会把解码器塞进设置页那个 chunk，让每个桌面用户都为用不到的功能付带宽。
- */
-const MobileQrScanner = lazy(() => import('@/mobile/MobileQrScanner'));
 import { getErrorMessage } from '@/lib/errors';
 import {
   buildStorageConfig,
@@ -28,6 +22,12 @@ import type { JoinStrategy } from '@/lib/types';
 import { RecoveryKeyView } from './RecoveryKeyView';
 import { StorageForm, TestResult } from './StorageForm';
 import { Callout, SyncButton, SyncCheckbox, SyncChoice, SyncDialog, type SyncVariant } from './syncUi';
+
+// 直接使用构建常量，让 Vite 在解析 Worker 之前就排除桌面用不到的扫码页和解码器。
+const MobileQrScanner =
+  import.meta.env.MARCEL_BUNDLED_PLATFORM === 'desktop'
+    ? null
+    : lazy(() => import('@/mobile/MobileQrScanner'));
 
 const JOIN_METHOD_OPTIONS = [
   { value: 'code', label: '同步码', desc: '从已开启同步的设备复制' },
@@ -275,7 +275,7 @@ export function SyncWizard({
               ? '在电脑上还可以点「显示二维码」，再用这台手机扫码。'
               : '将那台设备上的同步码复制到这里。'}
           </p>
-          {variant === 'mobile' && (
+          {variant === 'mobile' && MobileQrScanner && (
             <SyncButton
               variant={variant}
               kind="secondary"
@@ -336,7 +336,7 @@ export function SyncWizard({
         <Callout tone="error">{state.submit.message}</Callout>
       )}
       {/* 扫码页是独立的全屏层（自带返回键与相机生命周期）：扫到后填进输入框，用户自己点「加入」。 */}
-      {variant === 'mobile' && scannerOpen && (
+      {variant === 'mobile' && MobileQrScanner && scannerOpen && (
         <Suspense fallback={null}>
           <MobileQrScanner
             open={scannerOpen}

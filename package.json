@@ -14,6 +14,7 @@
     "test": "vitest run",
     "test:model-catalog": "node scripts/test-zcode-model-catalog.mjs",
     "test:markdown-worker": "node scripts/test-markdown-worker.mjs",
+    "test:native-bundles": "node scripts/test-native-bundles.mjs",
     "verify:update-gate": "node scripts/update-gate-inject.mjs",
     "eval": "node evals/server.mjs"
   },

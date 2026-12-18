@@ -53,9 +53,31 @@ function manualChunks(id: string): string | undefined {
   return undefined;
 }
 
+// 编译期固定原生正式包的界面。开发、浏览器预览和未知平台仍支持运行时切换。
+const target = process.env.TAURI_ENV_PLATFORM ?? process.env.TAURI_PLATFORM;
+const nativeUi = target === "windows" ? "desktop" : target === "android" ? "mobile" : null;
+
 // https://v2.tauri.app/start/frontend/vite/
-export default defineConfig({
-  plugins: [react(), tailwindcss()],
+export default defineConfig(({ command, mode }) => ({
+  define: {
+    "import.meta.env.MARCEL_BUNDLED_PLATFORM": JSON.stringify(
+      command === "build" && mode === "production" && !process.env.TAURI_DEBUG ? nativeUi : null,
+    ),
+  },
+  plugins: [
+    react(),
+    tailwindcss(),
+    {
+      name: "katex-woff2",
+      enforce: "pre",
+      apply: "build",
+      transform(css, id) {
+        // 两端 WebView 均支持 WOFF2。在 Vite 收集 URL 前去掉同一字形的旧格式。
+        if (!id.endsWith("/katex/dist/katex.min.css")) return;
+        return css.replace(/(src:\s*url\([^)]+\.woff2\)\s*format\("woff2"\))\s*,[^;}]+/g, "$1");
+      },
+    },
+  ],
 
   resolve: {
     alias: {
@@ -92,16 +114,15 @@ export default defineConfig({
 
   build: {
     // Tauri uses Chromium on Windows/Linux and WebKit on macOS
-    target: process.env.TAURI_PLATFORM === "windows" ? "chrome105" : "safari14",
+    target: target === "windows" ? "chrome105" : "safari14",
     // Produce sourcemaps for debug builds
     sourcemap: !!process.env.TAURI_DEBUG,
     // Minify for production
     minify: !process.env.TAURI_DEBUG ? "esbuild" : false,
-    // 唯一注定超 500 kB 的是 markdown worker（约 820 kB）：它要在 worker 里自带
+    // markdown worker（约 820 kB）要在 worker 里自带
     // unified + KaTeX + highlight.js 整条解析链，而且必须打成 iife —— module worker
     // 在旧 WKWebView（Safari 14）不能跑，降级成主线程同步解析会卡对话列表。
-    // 它按需加载、不占主线程，这里只把上限抬到刚好容下它；主线程的 chunk 仍由
-    // 下面的 manualChunks 控制在 500 kB 以内。
+    // 它按需加载、不占主线程。保留体积告警，单平台构建不再自动拆分双端共用的代码。
     chunkSizeWarningLimit: 900,
     rollupOptions: {
       output: {
@@ -110,4 +131,4 @@ export default defineConfig({
       },
     },
   },
-});
+}));

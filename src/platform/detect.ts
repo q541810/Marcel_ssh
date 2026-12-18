@@ -102,6 +102,10 @@ export function collectPlatformHints(
     storageForce?: string | null;
   } = {},
 ): PlatformHints {
+  // 已经只带一套界面时，历史调试设置也不能让导航和实际入口走到不同平台。
+  const bundled = import.meta.env.MARCEL_BUNDLED_PLATFORM;
+  if (bundled) return { force: bundled };
+
   const search =
     env.search ??
     (typeof window !== 'undefined' ? window.location.search : undefined);

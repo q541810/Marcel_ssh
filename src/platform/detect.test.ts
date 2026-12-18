@@ -1,4 +1,4 @@
-import { describe, it, expect } from 'vitest';
+import { describe, it, expect, vi } from 'vitest';
 import { collectPlatformHints, getAppPlatform, isMobilePlatform } from './detect';
 
 describe('getAppPlatform', () => {
@@ -52,6 +52,17 @@ describe('getAppPlatform', () => {
 });
 
 describe('collectPlatformHints', () => {
+  it.each(['desktop', 'mobile'] as const)('keeps navigation on the packaged %s UI', (platform) => {
+    const other = platform === 'mobile' ? 'desktop' : 'mobile';
+    vi.stubEnv('MARCEL_BUNDLED_PLATFORM', platform);
+    try {
+      const hints = collectPlatformHints({ storageForce: other, search: `?platform=${other}` });
+      expect(getAppPlatform(hints)).toBe(platform);
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
   it('maps ?platform=mobile to force mobile', () => {
     expect(collectPlatformHints({ search: '?platform=mobile' })).toEqual({
       force: 'mobile',

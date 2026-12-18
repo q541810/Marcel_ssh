@@ -1,0 +1,27 @@
+import assert from 'node:assert/strict';
+import { log } from 'node:console';
+import { env } from 'node:process';
+import { build } from 'vite';
+
+// 只在内存中构建，避免覆盖正在打包的 dist。检查产物才能发现已移除页面留下的 Worker / WASM。
+delete env.TAURI_DEBUG;
+for (const platform of ['windows', 'android']) {
+  env.TAURI_ENV_PLATFORM = platform;
+  const { output } = await build({ logLevel: 'error', build: { write: false } });
+  const mobile = platform === 'android';
+  const modules = output.flatMap((item) => (item.type === 'chunk' ? item.moduleIds : []));
+  const hasModule = (path) => modules.some((id) => id.endsWith('/src/' + path));
+  const names = output.map((item) => item.fileName);
+  assert.equal(hasModule('App.tsx'), !mobile, platform + ' 桌面入口');
+  assert.equal(hasModule('mobile/App.tsx'), mobile, platform + ' 手机入口');
+  assert.equal(hasModule('mobile/MobileQrScanner.tsx'), mobile, platform + ' 扫码页');
+  assert.equal(names.some((name) => name.includes('qrReader.worker')), mobile, platform + ' 扫码线程');
+  assert.equal(
+    names.some((name) => name.endsWith('.wasm') && name.includes('zxing')),
+    mobile,
+    platform + ' 扫码解码器',
+  );
+  assert.ok(names.some((name) => /KaTeX_.*\.woff2$/.test(name)), platform + ' 缺少公式字体');
+  assert.ok(!names.some((name) => /KaTeX_.*\.(woff|ttf)$/.test(name)), platform + ' 带有重复公式字体');
+  log(platform + ' 平台入口、扫码资源和公式字体检查通过');
+}
