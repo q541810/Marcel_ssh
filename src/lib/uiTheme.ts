@@ -299,6 +299,54 @@ function zones(partial: Partial<UiThemeZones>): UiThemeZones {
   return { ...DEFAULT_UI_THEME_ZONES, ...partial };
 }
 
+export const MONO_THEME_PRESETS: UiThemePreset[] = (
+  ["light", "dark"] as const
+).map((scheme) => {
+  const white = scheme === "light";
+  const z = zones({
+    bg: white ? "#f6f6f6" : "#141414",
+    surface: white ? "#ffffff" : "#1c1c1c",
+    card: white ? "#f4f4f4" : "#272727",
+    control: white ? "#e6e6e6" : "#383838",
+    controlStrong: white ? "#bcbcbc" : "#5e5e5e",
+    hoverSoft: white ? "#eeeeee" : "#282828",
+    hoverMid: white ? "#e6e6e6" : "#363636",
+    hoverStrong: white ? "#d9d9d9" : "#474747",
+    selected: white ? "#e7e7e7" : "#303030",
+    edgeSubtle: white ? "#e9e9e9" : "#303030",
+    edge: white ? "#dbdbdb" : "#434343",
+    edgeStrong: white ? "#c6c6c6" : "#525252",
+    textMuted: white ? "#767676" : "#999999",
+    textSecondary: white ? "#555555" : "#bebebe",
+    textBright: white ? "#363636" : "#d2d2d2",
+    textBody: white ? "#272727" : "#dfdfdf",
+    textHeading: white ? "#181818" : "#f2f2f2",
+    accent: white ? "#323232" : "#686868",
+    info: "#666666",
+    success: "#636363",
+  });
+  return {
+    id: white ? "mono-light" : "mono-dark",
+    name: white ? "素白" : "墨黑",
+    scheme,
+    zones: z,
+    terminal: {
+      ...terminalPreset(white ? "亮色" : "暗色"),
+      background: z.surface,
+      foreground: z.textBody,
+      cursor: z.textHeading,
+      cursorAccent: z.surface,
+      selectionBackground: white ? "#d4d4d4" : "#555555",
+      selectionForeground: z.textHeading,
+      brightBlack: z.textMuted,
+    },
+  };
+});
+
+export function getMonoPreset(id?: string) {
+  return MONO_THEME_PRESETS.find((preset) => preset.id === id);
+}
+
 export const UI_THEME_PRESETS: UiThemePreset[] = [
   {
     id: "obsidian",
@@ -380,6 +428,7 @@ export const UI_THEME_PRESETS: UiThemePreset[] = [
       selectionBackground: "#8b9cff",
     },
   },
+  ...MONO_THEME_PRESETS,
 ];
 
 export function getUiThemePreset(id: string): UiThemePreset | undefined {
@@ -982,6 +1031,7 @@ function writeThemeToDom(theme: UiThemeSettings): void {
   const scheme = resolveUiThemeScheme(theme);
   root.style.colorScheme = scheme;
   root.dataset.marcelTheme = scheme;
+  root.dataset.marcelPreset = theme.presetId;
   // index.html 的内联脚本给了 <html> 一个字面色防冷启动白闪；接管后改成跟变量走，
   // 之后换主题 / 拖颜色，页面边缘与过渡快照的底色都不会停在旧色上。
   root.style.backgroundColor = "var(--color-zinc-950)";
@@ -1016,7 +1066,17 @@ export function applyUiTheme(theme: UiThemeSettings, animate = true): void {
   const reduceMotion =
     typeof window.matchMedia === "function" &&
     window.matchMedia("(prefers-reduced-motion: reduce)").matches;
-  if (animate && changed && !reduceMotion && doc.startViewTransition) {
+  // 整页快照揭开期间 Chromium 会把手势派发给 html。手机黑白切换用局部过渡，保持底栏可拖动。
+  const liveMobile =
+    document.documentElement.dataset.marcelPlatform === "mobile" &&
+    !!getMonoPreset(theme.presetId);
+  if (
+    animate &&
+    changed &&
+    !reduceMotion &&
+    !liveMobile &&
+    doc.startViewTransition
+  ) {
     clearSelectionsBeforeReveal();
     startRevealTransition(doc, () => {
       if (latestTheme) writeThemeToDom(latestTheme);

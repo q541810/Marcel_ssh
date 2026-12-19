@@ -140,7 +140,7 @@ function TerminalPreview({
     <SweepTransition
       value={stack}
       ariaLabel="字体预览"
-      className="rounded-xl border border-edge-subtle px-4 py-3 shadow-inner"
+      className="mono-font-preview rounded-xl border border-edge-subtle px-4 py-3 shadow-inner"
       style={{
         background: theme.background,
         color: theme.foreground,
@@ -479,4 +479,3 @@ export function FontFamilyPicker({
     </div>
   );
 }
-

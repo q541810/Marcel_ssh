@@ -28,6 +28,7 @@ function channelDiff(a: string, b: string): number {
 beforeEach(() => {
   document.documentElement.removeAttribute("style");
   delete document.documentElement.dataset.marcelTheme;
+  delete document.documentElement.dataset.marcelPreset;
 
   localStorage.clear();
 });
@@ -73,11 +74,27 @@ describe("normalizeUiTheme", () => {
     expect(empty.zones.bg).toBe(DEFAULT_UI_THEME_ZONES.bg);
   });
 
+  it("单色主题同步终端背景，切回旧预设退出单色布局", () => {
+    for (const presetId of ["mono-light", "mono-dark", "obsidian"]) {
+      const p = getUiThemePreset(presetId)!;
+      applyUiTheme({ presetId, zones: p.zones }, false);
+      expect(document.documentElement.dataset.marcelPreset).toBe(presetId);
+      if (presetId.startsWith("mono-"))
+        expect(p.terminal.background).toBe(p.zones.surface);
+    }
+  });
+
   it("presets stay complete, unique and deliberately small", () => {
     const ids = UI_THEME_PRESETS.map((p) => p.id);
     expect(new Set(ids).size).toBe(ids.length);
-    // 预设刻意精简：默认暗色 + 浅色 + 一个高对比暗色；加新预设前先想清楚是否真需要
-    expect(ids).toEqual(["obsidian", "daylight", "graphite"]);
+    // 保留原有主题，单色布局只对明确选择的新预设生效。
+    expect(ids).toEqual([
+      "obsidian",
+      "daylight",
+      "graphite",
+      "mono-light",
+      "mono-dark",
+    ]);
     for (const preset of UI_THEME_PRESETS) {
       for (const zone of Object.keys(DEFAULT_UI_THEME_ZONES)) {
         expect(

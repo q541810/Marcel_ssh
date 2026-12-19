@@ -1,0 +1,274 @@
+.mono-pref-title {
+  display: none;
+}
+html[data-marcel-preset^='mono-'] {
+  & .settings-sidebar {
+    width: clamp(200px, 17vw, 252px) !important;
+    border: 0;
+    padding: 10px 12px 12px;
+  }
+  & .settings-sidebar-padding {
+    padding: 6px 6px 20px;
+  }
+  & .mono-pref-title {
+    display: block;
+    font-size: 21px;
+    font-weight: 625;
+    letter-spacing: -0.6px;
+    margin: 2px 4px 16px;
+  }
+  & .settings-sidebar input {
+    border: 1px solid transparent;
+    background: var(--color-state-selected);
+    height: 36px;
+    border-radius: 11px;
+    font-size: 13px;
+  }
+  & .settings-sidebar input:focus {
+    border-color: var(--color-edge-strong);
+  }
+  & .settings-sidebar nav {
+    padding-inline: 4px;
+  }
+  & .settings-sidebar nav > div + div {
+    margin-top: 24px;
+  }
+  & .settings-sidebar nav > div > div {
+    font-size: 12px;
+    padding-bottom: 6px;
+  }
+  & .settings-sidebar nav button {
+    padding-inline: 13px;
+    height: 39px;
+    border-radius: 11px;
+    margin-block: 1px;
+    color: var(--color-fg);
+  }
+  & .settings-sidebar nav button svg {
+    width: 17px;
+    height: 17px;
+    stroke-width: 1.6;
+  }
+  & .settings-sidebar nav button[aria-current] {
+    font-weight: 600;
+  }
+  & .mono-settings-save {
+    padding: 14px 6px 0;
+  }
+  & .mono-settings-save[data-idle='true'] {
+    display: none;
+  }
+  & .mono-settings-save button {
+    height: 38px;
+    border-radius: 12px;
+  }
+  & .settings-layout-frame {
+    max-width: 880px !important;
+    padding: clamp(22px, 4vh, 54px) clamp(24px, 4vw, 54px) 60px !important;
+    width: 100%;
+  }
+  & .settings-layout-frame > h1,
+  & .settings-layout-frame > div > h1 {
+    font-size: 26px;
+    font-weight: 620;
+    line-height: 1.35;
+    letter-spacing: -0.7px;
+    margin-bottom: 28px;
+  }
+  & .settings-section-grid {
+    display: flex;
+    flex-direction: column;
+    gap: 38px;
+    align-items: stretch;
+  }
+  & .settings-section-grid > div {
+    width: 100%;
+    margin: 0;
+    min-width: 0;
+  }
+  & .settings-card-header {
+    padding: 0 0 14px;
+  }
+  & .settings-card-header h3 {
+    font-size: 17px;
+    font-weight: 600;
+  }
+  & .settings-card-header p {
+    font-size: 13px;
+    line-height: 1.65;
+    color: var(--color-fg-secondary);
+  }
+  & .settings-card-header + div {
+    border-radius: 0;
+    background: transparent;
+    border-top: 1px solid var(--color-edge-subtle);
+  }
+  & .settings-item {
+    padding: 18px 0;
+    border-radius: 0 !important;
+  }
+  & .settings-label-column > div:first-child {
+    font-size: 15px;
+    font-weight: 520;
+  }
+  & .settings-label-column > div:nth-child(2) {
+    font-size: 13px;
+    color: var(--color-fg-secondary);
+    line-height: 1.65;
+  }
+  &
+    .settings-item
+    :where(input:not([type='checkbox'], [type='range'], [type='color']), select, textarea) {
+    border-radius: 10px;
+  }
+  & .settings-item button[role='switch'][aria-checked='true'] {
+    background: var(--color-fg);
+  }
+  & .settings-item button[role='switch'][aria-checked='true'] > span {
+    background: var(--color-surface);
+  }
+  & #settings-theme:has(.mono-themes) .settings-card-header {
+    display: none;
+  }
+  & #settings-theme:has(.mono-themes) .settings-card-header + div {
+    border-top: 0;
+  }
+  & .settings-item:has(.mono-themes) {
+    padding: 0 0 18px;
+  }
+  & .settings-item:has(.mono-themes) .settings-label-column {
+    display: none;
+  }
+  & .mono-themes {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: clamp(12px, 1.45vw, 22px);
+  }
+  & .mono-themes button {
+    display: flex;
+    flex-direction: column;
+    align-items: stretch;
+    gap: 13px;
+    min-width: 0;
+    padding: 5px;
+    border: 1px solid var(--color-edge);
+    border-radius: 19px;
+    cursor: pointer;
+    transition: border-color 0.16s;
+  }
+  & .mono-themes button:hover {
+    border-color: var(--color-fg-tertiary);
+  }
+  & .mono-themes button[aria-pressed='true'] {
+    border-color: var(--color-fg);
+    box-shadow: inset 0 0 0 1px var(--color-fg);
+  }
+  & .mono-themes button > span:last-child {
+    display: flex;
+    align-items: center;
+    gap: 9px;
+    padding: 0 10px 8px;
+    font-weight: 550;
+    font-size: 14px;
+  }
+  & .mono-themes button > span:last-child span {
+    margin-left: auto;
+    display: grid;
+    place-items: center;
+    width: 17px;
+    height: 17px;
+    border-radius: 100%;
+    border: 1px solid var(--color-edge-strong);
+  }
+  & .mono-themes button[aria-pressed='true'] > span:last-child span {
+    border-color: var(--color-fg);
+    background: var(--color-fg);
+    color: var(--color-surface);
+  }
+  & .mono-mini {
+    container-type: inline-size;
+    position: relative;
+    overflow: hidden;
+    border-radius: 14px;
+    display: grid;
+    grid-template-columns: 21fr 51fr 28fr;
+    aspect-ratio: 2.1;
+    background: var(--color-surface);
+    color: var(--ink);
+    border: 1px solid var(--rule);
+  }
+  & .mono-mini > span {
+    position: relative;
+    display: flex;
+    flex-direction: column;
+    padding: 4cqw 2.4cqw;
+    gap: 2.5cqw;
+  }
+  & .mono-mini > span:first-child {
+    background: var(--rail);
+  }
+  & .mono-mini > span:last-child {
+    border-left: 1px solid var(--rule);
+    padding-top: 9cqw;
+    gap: 2cqw;
+  }
+  & .mono-mini > span > svg:not(.mono-ridge) {
+    width: 4cqw;
+    height: 4cqw;
+    margin-bottom: 1.5cqw;
+  }
+  & .mono-mini .mono-ridge {
+    width: 75%;
+    height: auto;
+    position: absolute;
+    right: 0;
+    top: 4cqw;
+  }
+  & .mono-mini i {
+    height: 1.3cqw;
+    width: 84%;
+    background: var(--ink);
+    opacity: 0.23;
+    border-radius: 1cqw;
+  }
+  & .mono-mini i:last-child {
+    width: 54%;
+  }
+  & .mono-mini > span:nth-child(2) i:first-of-type {
+    margin-top: 8cqw;
+    width: 65%;
+    opacity: 0.7;
+  }
+  & .mono-mini > span:last-child i:first-child {
+    align-self: flex-end;
+    width: 82%;
+    height: 6.5cqw;
+    opacity: 1;
+    background: var(--tint);
+    border-radius: 2cqw;
+    margin-bottom: 1cqw;
+  }
+  & .mono-mini b {
+    display: block;
+    margin-top: auto;
+    height: 6cqw;
+    border: 1px solid var(--tint);
+    border-radius: 3cqw;
+  }
+  & .mono-more {
+    display: inline-flex;
+    align-self: flex-start;
+    align-items: center;
+    gap: 6px;
+    color: var(--color-fg-secondary);
+    font-size: 13px;
+    min-height: 26px;
+    border-radius: 6px;
+  }
+  & .mono-more:hover {
+    color: var(--color-fg);
+  }
+  & .mono-more[aria-expanded='true'] svg {
+    transform: rotate(180deg);
+  }
+}

@@ -1,3 +1,5 @@
+import { MonoThemePair } from "@/components/layout/MonoTheme";
+import { ChevronDown } from "lucide-react";
 import { useEffect, useState } from "react";
 import type {
   TerminalColors,
@@ -15,6 +17,7 @@ import {
   deriveNeutralRamp,
   deriveTerminalColors,
   inferScheme,
+  getMonoPreset,
 } from "@/lib/uiTheme";
 
 const TERMINAL_COLOR_FIELDS: { key: keyof TerminalColors; label: string }[] = [
@@ -139,6 +142,8 @@ export function UiThemeEditor({
   const [customOpen, setCustomOpen] = useState(
     value.presetId === CUSTOM_PRESET_ID,
   );
+  const [showOther, setShowOther] = useState(false);
+  const mono = !!getMonoPreset(value.presetId);
   const isCustom = value.presetId === CUSTOM_PRESET_ID;
 
   const setZone = (id: UiThemeZoneId, hex: string) => {
@@ -155,6 +160,7 @@ export function UiThemeEditor({
     const preset = UI_THEME_PRESETS.find((p) => p.id === presetId);
     if (!preset) return;
     setCustomOpen(false);
+    setShowOther(false);
     onChange(
       { presetId: preset.id, zones: { ...preset.zones } },
       preset.terminal,
@@ -168,81 +174,97 @@ export function UiThemeEditor({
 
   return (
     <div className="flex flex-col gap-4">
-      {/* 预设（含自定义入口） */}
-      <div className="grid grid-cols-2 gap-2 sm:grid-cols-3">
-        {UI_THEME_PRESETS.map((preset) => {
-          const selected = value.presetId === preset.id;
-          return (
-            <button
-              key={preset.id}
-              type="button"
-              onClick={() => selectPreset(preset.id)}
-              className={`flex items-center gap-3 rounded-xl border px-3 py-3 text-left transition-colors ${
-                selected
-                  ? "border-indigo-500 bg-indigo-500/10"
-                  : "border-edge-subtle bg-surface hover:bg-state-soft active:bg-state-soft"
-              }`}
-            >
-              <span
-                className="flex h-8 w-8 flex-shrink-0 flex-col justify-center gap-[3px] rounded-md border border-edge-strong p-[3px]"
-                style={{ backgroundColor: preset.zones.bg }}
-              >
-                <span
-                  className="h-1.5 rounded-sm"
-                  style={{ backgroundColor: preset.zones.card }}
-                />
-                <span
-                  className="h-1.5 rounded-sm"
-                  style={{ backgroundColor: preset.zones.control }}
-                />
-                <span
-                  className="h-1.5 w-1.5 rounded-full"
-                  style={{ backgroundColor: preset.zones.accent }}
-                />
-              </span>
-              <span className="min-w-0">
-                <span
-                  className={`block truncate text-body ${
-                    selected ? "font-medium text-indigo-200" : "text-fg"
+      {mono && (
+        <>
+          <MonoThemePair value={value.presetId} selectPreset={selectPreset} />
+          <button
+            type="button"
+            className="mono-more focus-ring"
+            aria-expanded={showOther}
+            onClick={() => setShowOther(!showOther)}
+          >
+            其他主题与自定义 <ChevronDown size={15} />
+          </button>
+        </>
+      )}
+      {(!mono || showOther) && (
+        <div className="grid grid-cols-2 gap-2 sm:grid-cols-3">
+          {UI_THEME_PRESETS.filter((p) => !mono || !getMonoPreset(p.id)).map(
+            (preset) => {
+              const selected = value.presetId === preset.id;
+              return (
+                <button
+                  key={preset.id}
+                  type="button"
+                  onClick={() => selectPreset(preset.id)}
+                  className={`flex items-center gap-3 rounded-xl border px-3 py-3 text-left transition-colors ${
+                    selected
+                      ? "border-indigo-500 bg-indigo-500/10"
+                      : "border-edge-subtle bg-surface hover:bg-state-soft active:bg-state-soft"
                   }`}
                 >
-                  {preset.name}
-                </span>
-                <span className="block text-caption text-fg-tertiary">
-                  {preset.scheme === "light" ? "浅色" : "深色"}
-                </span>
+                  <span
+                    className="flex h-8 w-8 flex-shrink-0 flex-col justify-center gap-[3px] rounded-md border border-edge-strong p-[3px]"
+                    style={{ backgroundColor: preset.zones.bg }}
+                  >
+                    <span
+                      className="h-1.5 rounded-sm"
+                      style={{ backgroundColor: preset.zones.card }}
+                    />
+                    <span
+                      className="h-1.5 rounded-sm"
+                      style={{ backgroundColor: preset.zones.control }}
+                    />
+                    <span
+                      className="h-1.5 w-1.5 rounded-full"
+                      style={{ backgroundColor: preset.zones.accent }}
+                    />
+                  </span>
+                  <span className="min-w-0">
+                    <span
+                      className={`block truncate text-body ${
+                        selected ? "font-medium text-indigo-200" : "text-fg"
+                      }`}
+                    >
+                      {preset.name}
+                    </span>
+                    <span className="block text-caption text-fg-tertiary">
+                      {preset.scheme === "light" ? "浅色" : "深色"}
+                    </span>
+                  </span>
+                </button>
+              );
+            },
+          )}
+          <button
+            type="button"
+            onClick={() => setCustomOpen((v) => !v)}
+            className={`flex items-center gap-3 rounded-xl border px-3 py-3 text-left transition-colors ${
+              isCustom || customOpen
+                ? "border-indigo-500 bg-indigo-500/10"
+                : "border-edge-subtle bg-surface hover:bg-state-soft active:bg-state-soft"
+            }`}
+          >
+            <span className="h-8 w-8 flex-shrink-0 rounded-md border border-edge-strong bg-gradient-to-br from-red-500 via-green-500 to-blue-500" />
+            <span className="min-w-0">
+              <span
+                className={`block truncate text-body ${
+                  isCustom || customOpen
+                    ? "font-medium text-indigo-200"
+                    : "text-fg"
+                }`}
+              >
+                自定义
               </span>
-            </button>
-          );
-        })}
-        <button
-          type="button"
-          onClick={() => setCustomOpen((v) => !v)}
-          className={`flex items-center gap-3 rounded-xl border px-3 py-3 text-left transition-colors ${
-            isCustom || customOpen
-              ? "border-indigo-500 bg-indigo-500/10"
-              : "border-edge-subtle bg-surface hover:bg-state-soft active:bg-state-soft"
-          }`}
-        >
-          <span className="h-8 w-8 flex-shrink-0 rounded-md border border-edge-strong bg-gradient-to-br from-red-500 via-green-500 to-blue-500" />
-          <span className="min-w-0">
-            <span
-              className={`block truncate text-body ${
-                isCustom || customOpen
-                  ? "font-medium text-indigo-200"
-                  : "text-fg"
-              }`}
-            >
-              自定义
+              <span className="block text-caption text-fg-tertiary">
+                {customOpen ? "收起分区" : "逐分区调整颜色"}
+              </span>
             </span>
-            <span className="block text-caption text-fg-tertiary">
-              {customOpen ? "收起分区" : "逐分区调整颜色"}
-            </span>
-          </span>
-        </button>
-      </div>
+          </button>
+        </div>
+      )}
 
-      {customOpen && (
+      {(!mono || showOther) && customOpen && (
         <>
           {/* 分区编辑：中性色，按用途分「填充 / 悬停与按下 / 边框 / 文字」 */}
           <div className="rounded-xl border border-edge-subtle bg-surface/50 p-3">

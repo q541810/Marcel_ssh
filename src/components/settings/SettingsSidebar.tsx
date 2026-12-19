@@ -52,6 +52,7 @@ export function SettingsSidebar({
       style={{ width: `${layout.sidebarWidth}px` }}
     >
       <div className={`settings-sidebar-padding ${layout.mode === 'wide' ? 'p-5' : 'p-4'}`}>
+        <h2 className="mono-pref-title">设置</h2>
         <div className="relative">
           <Search className="absolute left-3 top-1/2 -translate-y-1/2 w-4 h-4 text-fg-tertiary" />
           <input
@@ -75,6 +76,7 @@ export function SettingsSidebar({
             {pages.map((cat) => (
               <button
                 key={cat.id}
+                aria-current={activeCategory === cat.id && !searchQuery ? "page" : undefined}
                 onClick={() => {
                   onChange(cat.id);
                   onSearchChange('');
@@ -93,7 +95,7 @@ export function SettingsSidebar({
         ))}
       </nav>
       {!searchQuery && (
-        <div className="border-t border-edge-subtle px-4 py-3 space-y-2">
+        <div data-idle={!saving && !savedNotice && !saveError && !validationErrors.length && !dirty} className="mono-settings-save border-t border-edge-subtle px-4 py-3 space-y-2">
           {(saving || savedNotice || saveError || validationErrors.length > 0 || dirty) && (
             <div className="text-meta">
               {saving && (
