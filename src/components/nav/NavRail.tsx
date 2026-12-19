@@ -50,6 +50,7 @@ function NavButton({
       onClick={onClick}
       title={title}
       aria-label={title}
+      aria-pressed={active}
       className={`
         relative flex items-center justify-center w-12 h-12 rounded-lg pressable focus-ring
         ${
@@ -63,6 +64,7 @@ function NavButton({
         <span className="absolute left-0 top-1/2 -translate-y-1/2 w-0.5 h-6 rounded-r bg-indigo-400" />
       )}
       {icon}
+      <span className="mono-nav-name">{title === '自定义 MCP' ? 'MCP' : title.split('（')[0]}</span>
       {badge !== undefined && badge > 0 && (
         <span
           key={badge}

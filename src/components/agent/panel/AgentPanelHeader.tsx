@@ -46,7 +46,7 @@ export function AgentPanelHeader({
   );
 
   return (
-    <div className="flex items-center justify-between px-3 py-2 border-b border-edge-subtle">
+    <div className="mono-agent-head flex items-center justify-between px-3 py-2 border-b border-edge-subtle">
       <div className="flex items-center gap-2 min-w-0">
         <div className="flex items-center gap-1.5 flex-shrink-0">
           <h2 className="text-read font-semibold text-fg">智能助手</h2>

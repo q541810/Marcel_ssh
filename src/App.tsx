@@ -851,10 +851,11 @@ export default function App() {
   }, [settingsLoaded]);
 
   const handleNavChange = (id: string) => {
-    if (id === activeId) return;
-
-    setActiveId(id);
-    notifyNavChange(activeId, id);
+    if (id !== activeId) {
+      setActiveId(id);
+      notifyNavChange(activeId, id);
+    }
+    // 收起后点当前导航项也能重新展开侧栏。
     const p = providers.find((x) => x.id === id);
     if (p && p.mount === 'sidebar' && !sidebarOpen) {
       persistWorkspaceLayout({ sidebarOpen: true });
@@ -908,7 +909,7 @@ export default function App() {
       >
         <div
           ref={mainRowRef}
-          className={`flex flex-1 overflow-hidden ${
+          className={`mono-workspace flex flex-1 overflow-hidden ${
             onboardingExited && !showOnboarding
               ? 'main-row-enter'
               : showOnboarding
@@ -916,35 +917,37 @@ export default function App() {
                 : ''
           }`}
         >
-          <NavRail activeId={activeId} onChange={handleNavChange} />
+          <div className="mono-rail-wrap" data-expanded={effectiveSidebarOpen}>
+            <NavRail activeId={activeId} onChange={handleNavChange} />
 
-          <aside
-            ref={sidebarAsideRef}
-            data-region="sidebar"
-            className="layout-contained flex-shrink-0 bg-surface border-edge-subtle overflow-hidden"
-            style={{
-              width: effectiveSidebarOpen ? `${sidebarWidth}px` : '0rem',
-              borderRightWidth: effectiveSidebarOpen ? '1px' : '0px',
-              transition: isResizing || isWindowResizing
-                ? 'none'
-                : `width ${SETTINGS_LEFT_PANEL_COLLAPSE_MS}ms cubic-bezier(0.16, 1, 0.3, 1), border-right-width ${SETTINGS_LEFT_PANEL_COLLAPSE_MS}ms cubic-bezier(0.16, 1, 0.3, 1)`,
-            }}
-          >
-            {/*
-              内容层按「侧栏开着」的宽度排版（`sidebarInnerWidth`），不跟 aside 的补间一起变窄：
-              aside 收到 0 的这 300ms 里内容层若跟着归零，标题会先被挤成一字一行再被裁掉，
-              看着像被碾过。裁切交给 aside 自己的 overflow-hidden，补间落定后内容层再收回 0。
-            */}
-            <div ref={sidebarInnerRef} style={{ width: `${sidebarInnerWidth}px`, height: '100%' }}>
-              {sidebarProvider && sidebarProvider.pluginId !== 'builtin' ? (
-                <PluginWebviewSlot key={`${sidebarProvider.id}-${pluginRefreshKey}`} provider={sidebarProvider} />
-              ) : SidebarView ? (
-                <Suspense fallback={null}>
-                  <SidebarView />
-                </Suspense>
-              ) : null}
-            </div>
-          </aside>
+            <aside
+              ref={sidebarAsideRef}
+              data-region="sidebar"
+              className="layout-contained flex-shrink-0 bg-surface border-edge-subtle overflow-hidden"
+              style={{
+                width: effectiveSidebarOpen ? `${sidebarWidth}px` : '0rem',
+                borderRightWidth: effectiveSidebarOpen ? '1px' : '0px',
+                transition: isResizing || isWindowResizing
+                  ? 'none'
+                  : `width ${SETTINGS_LEFT_PANEL_COLLAPSE_MS}ms cubic-bezier(0.16, 1, 0.3, 1), border-right-width ${SETTINGS_LEFT_PANEL_COLLAPSE_MS}ms cubic-bezier(0.16, 1, 0.3, 1)`,
+              }}
+            >
+              {/*
+                内容层按「侧栏开着」的宽度排版（`sidebarInnerWidth`），不跟 aside 的补间一起变窄：
+                aside 收到 0 的这 300ms 里内容层若跟着归零，标题会先被挤成一字一行再被裁掉，
+                看着像被碾过。裁切交给 aside 自己的 overflow-hidden，补间落定后内容层再收回 0。
+              */}
+              <div ref={sidebarInnerRef} style={{ width: `${sidebarInnerWidth}px`, height: '100%' }}>
+                {sidebarProvider && sidebarProvider.pluginId !== 'builtin' ? (
+                  <PluginWebviewSlot key={`${sidebarProvider.id}-${pluginRefreshKey}`} provider={sidebarProvider} />
+                ) : SidebarView ? (
+                  <Suspense fallback={null}>
+                    <SidebarView />
+                  </Suspense>
+                ) : null}
+              </div>
+            </aside>
+          </div>
 
           {effectiveSidebarOpen && (
             <SplitHandle

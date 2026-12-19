@@ -12,7 +12,7 @@ export default function BottomTabBar({ activeTab, onTabChange, tabs }: BottomTab
   return (
     // 终端栏窄的时候（「Agent 占主区域」把终端收进右侧固定栏，最低 300px）药丸放不下：
     // 让这一行横向滚动，而不是被父级 overflow-hidden 裁掉半截
-    <div className="flex flex-shrink-0 items-center gap-1 bg-surface-sunken px-2 py-1 overflow-x-auto">
+    <div className="mono-bottom flex flex-shrink-0 items-center gap-1 bg-surface-sunken px-2 py-1 overflow-x-auto">
       {resolvedTabs.map((tab) => {
         const isActive = activeTab === tab.id;
         return (

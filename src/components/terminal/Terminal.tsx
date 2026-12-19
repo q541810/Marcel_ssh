@@ -1,7 +1,9 @@
 import { useRef, useEffect, useLayoutEffect, useState, useMemo } from 'react';
+import { MonoBanner } from '@/components/layout/MonoWorkspace';
 import { sshSendInput } from '@/lib/tauri';
 import { BOTTOM_TABS, DEFAULT_TERMINAL_COLORS, type BottomTab } from '@/lib/constants';
 import { buildTerminalFontFamily } from '@/lib/terminalFont';
+import { useMonoTheme } from '@/hooks/useUiTheme';
 import { useSettingsStore } from '@/stores/settingsStore';
 import { useSessionStore } from '@/stores/sessionStore';
 import { useViewStore, byMount } from '@/stores/viewStore';
@@ -294,6 +296,7 @@ export default function Terminal() {
     };
   }, [panelTransition]);
 
+  const mono = !!useMonoTheme();
   // Apply settings changes
   useEffect(() => {
     const appliedFontFamily = buildTerminalFontFamily(fontFamily);
@@ -302,6 +305,7 @@ export default function Terminal() {
     terminalInstanceManager.applyAppearance({
       fontSize,
       fontFamily: appliedFontFamily,
+      lineHeight: mono ? 1.3 : 1,
       theme: terminalColors,
     });
     for (const [, instance] of terminalInstanceManager.getAll()) {
@@ -314,15 +318,16 @@ export default function Terminal() {
         }
       });
     }
-  }, [fontSize, fontFamily, terminalColors, activeInstanceId]);
+  }, [fontSize, fontFamily, terminalColors, activeInstanceId, mono]);
 
   const hasSessions = Object.keys(sessions).length > 0;
 
   return (
-    <div ref={terminalRootRef} data-region="terminal" className="flex flex-col flex-1 h-full bg-surface">
+    <div ref={terminalRootRef} data-region="terminal" data-tools-open={!!activeTab} className="flex flex-col flex-1 h-full bg-surface">
       {/* overflow-hidden：过渡期间终端内容带着位移，不能越过终端区盖住正在滑动的面板 */}
       <div className="relative flex-1 min-h-0 overflow-hidden">
-        <div ref={wrapperRef} className="absolute inset-0" />
+        {mono && !activeTab && activeSession?.status === 'connected' && <MonoBanner session={activeSession} />}
+        <div ref={wrapperRef} className="mono-screen absolute inset-0" />
         <TerminalZoomHint />
         {!hasSessions && (
           <div className="absolute inset-0 flex items-center justify-center bg-surface/95 z-10">

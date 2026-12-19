@@ -95,6 +95,7 @@ export type PasteConfirmState = { text: string; sessionId: string } | null;
 export type PasteConfirmListener = (confirm: PasteConfirmState) => void;
 
 export interface TerminalAppearance {
+  lineHeight?: number;
   fontSize: number;
   fontFamily: string;
   theme: ITheme;
@@ -156,6 +157,7 @@ class TerminalInstanceManager {
       const terminal = instance.terminal;
       if (!terminal) continue;
       terminal.options.fontSize = next.fontSize;
+      terminal.options.lineHeight = next.lineHeight ?? 1;
       terminal.options.fontFamily = next.fontFamily;
       terminal.options.theme = next.theme;
     }
@@ -272,6 +274,7 @@ class TerminalInstanceManager {
     const terminal = new XTerm({
       theme: appearance.theme,
       fontSize: appearance.fontSize,
+      lineHeight: appearance.lineHeight ?? 1,
       fontFamily: appearance.fontFamily,
       cursorBlink: true,
       cursorStyle: 'block',

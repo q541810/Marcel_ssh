@@ -24,7 +24,8 @@ import {
   toOrderEntries,
 } from '@/lib/connectionOrder';
 import { isDebugConnection } from '@/lib/debugServer';
-import { ChevronRight } from 'lucide-react';
+import { MonoHistory } from '@/components/layout/MonoWorkspace';
+import { ChevronRight, Server } from 'lucide-react';
 import Modal from '@/components/ui/Modal';
 import ListPanel from '@/components/ui/ListPanel';
 import ContextMenu from '@/components/ui/ContextMenu';
@@ -1074,10 +1075,11 @@ export default function ConnectionList() {
                                 : undefined
                             }
                           >
+                            <Server className="mono-host-icon" size={17} strokeWidth={1.6} />
                             <StatusDot status={statusByConfig.get(conn.id) ?? 'disconnected'} />
                             <span className="min-w-0 truncate text-body text-fg">{conn.name}</span>
                             <RemotePlatformBadge platform={conn.remotePlatform} />
-                            <span className="min-w-0 flex-1 truncate text-meta text-fg-tertiary">
+                            <span className="mono-host-label min-w-0 flex-1 truncate text-meta text-fg-tertiary">
                               {formatConnLabel(conn.username, conn.host, conn.port, privacyMode)}
                             </span>
                           </div>
@@ -1093,6 +1095,7 @@ export default function ConnectionList() {
         })}
       </div>
 
+      {!searchQuery && <MonoHistory />}
       {/* Context menu */}
       {contextMenu && (
         <ContextMenu

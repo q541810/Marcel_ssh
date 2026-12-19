@@ -12,7 +12,8 @@ import { asHostKeyMismatch, getErrorMessage, parseAppError } from '@/lib/errors'
 import { isPasswordRejected } from '@/lib/privateKey';
 import { recoverConnectionAuth } from '@/lib/connectionAuth';
 import StatusDot from '@/components/connection/StatusDot';
-import { RefreshCw, X } from 'lucide-react';
+import { MonoHostToggle } from '@/components/layout/MonoWorkspace';
+import { RefreshCw, X, Terminal } from 'lucide-react';
 import RemotePlatformBadge from '@/components/connection/RemotePlatformBadge';
 import type { SavedConnection } from '@/lib/types';
 
@@ -134,114 +135,119 @@ export default function TabBar() {
           </button>
         </div>
       )}
-      <div className="flex items-end bg-surface-sunken overflow-x-auto pt-1 px-1">
-        <div className="flex items-end gap-0.5">
-          {sessionList.map((session) => {
-            const isActive = session.id === activeSessionId;
-            const base = baseLabelOf(session);
-            const label = labelCounts[base] > 1 ? `${base}:${dupIndex[session.id]}` : base;
-            const canReconnect =
-              (session.status === 'disconnected' || session.status === 'error') &&
-              Boolean(session.configId);
-            const showReconnectHint =
-              session.status === 'disconnected' || session.status === 'error';
+      <div className="mono-tab-line">
+        <div className="mono-tabs flex items-end bg-surface-sunken overflow-x-auto pt-1 px-1">
+          <div className="flex items-end gap-0.5">
+            {sessionList.map((session) => {
+              const isActive = session.id === activeSessionId;
+              const base = baseLabelOf(session);
+              const label = labelCounts[base] > 1 ? `${base}:${dupIndex[session.id]}` : base;
+              const canReconnect =
+                (session.status === 'disconnected' || session.status === 'error') &&
+                Boolean(session.configId);
+              const showReconnectHint =
+                session.status === 'disconnected' || session.status === 'error';
 
-            return (
-              <div
-                key={session.id}
-                onClick={() => setActiveSession(session.id)}
-                className={`
-                  group flex h-7 items-center gap-2 px-3 text-body cursor-pointer
-                  rounded-t-lg min-w-0 max-w-[180px]
-                  transition-colors
-                  ${
-                    isActive
-                      ? 'bg-surface text-fg'
-                      : 'text-fg-secondary hover:bg-state-soft hover:text-fg'
-                  }
-                `}
-              >
-                {/* Status dot */}
-                <StatusDot status={session.status} />
-                {/* Label */}
-                <span className="truncate flex-1">{label}</span>
+              return (
+                <div
+                  key={session.id}
+                  onClick={() => setActiveSession(session.id)}
+                  className={`
+                    group flex h-7 items-center gap-2 px-3 text-body cursor-pointer
+                    rounded-t-lg min-w-0 max-w-[180px]
+                    transition-colors
+                    ${
+                      isActive
+                        ? 'bg-surface text-fg'
+                        : 'text-fg-secondary hover:bg-state-soft hover:text-fg'
+                    }
+                  `}
+                >
+                  {/* Status dot */}
+                  <Terminal className="mono-host-icon" size={16} />
+                  <StatusDot status={session.status} />
+                  {/* Label */}
+                  <span className="truncate flex-1">{label}</span>
 
-                <RemotePlatformBadge
-                  compact
-                  platform={
-                    session.remotePlatform ??
-                    savedConnectionOf(session.id)?.remotePlatform
-                  }
-                />
+                  <RemotePlatformBadge
+                    compact
+                    platform={
+                      session.remotePlatform ??
+                      savedConnectionOf(session.id)?.remotePlatform
+                    }
+                  />
 
-                {/* Agent Activity Status (OpenCode style Spinner / Amber dot / Emerald dot) */}
-                <AgentStatusIndicator
-                  status={getSessionAgentStatus(
-                    session.id,
-                    tasks,
-                    unreadCompletedConversations,
+                  {/* Agent Activity Status (OpenCode style Spinner / Amber dot / Emerald dot) */}
+                  <AgentStatusIndicator
+                    status={getSessionAgentStatus(
+                      session.id,
+                      tasks,
+                      unreadCompletedConversations,
+                    )}
+                    size="xs"
+                    showTooltip
+                  />
+
+                  {/* Reconnect on disconnected/error */}
+                  {showReconnectHint && (
+                    <button
+                      type="button"
+                      onClick={(e) => {
+                        if (!canReconnect) {
+                          e.stopPropagation();
+                          return;
+                        }
+                        handleReconnect(session.id, e);
+                      }}
+                      disabled={!canReconnect || session.status === 'connecting'}
+                      className={`
+                        h-5 w-5 inline-flex items-center justify-center rounded-md flex-shrink-0
+                        transition-colors pressable focus-ring
+                        ${
+                          canReconnect
+                            ? 'text-fg-secondary hover:bg-state-mid hover:text-emerald-400'
+                            : 'text-fg-disabled cursor-not-allowed'
+                        }
+                      `}
+                      title={
+                        canReconnect
+                          ? '重新连接'
+                          : '临时连接无法自动重连，请去侧边栏重新连接'
+                      }
+                    >
+                      <RefreshCw size={14} strokeWidth={1.5} />
+                    </button>
                   )}
-                  size="xs"
-                  showTooltip
-                />
 
-                {/* Reconnect on disconnected/error */}
-                {showReconnectHint && (
+                  {/* Close button */}
                   <button
                     type="button"
                     onClick={(e) => {
-                      if (!canReconnect) {
-                        e.stopPropagation();
-                        return;
-                      }
-                      handleReconnect(session.id, e);
+                      e.stopPropagation();
+                      const configId = session.configId;
+                      const sid = session.id;
+                      disconnect(sid).then(() => {
+                        if (configId) {
+                          onDisconnected(configId, sid);
+                        }
+                      });
                     }}
-                    disabled={!canReconnect || session.status === 'connecting'}
-                    className={`
-                      h-5 w-5 inline-flex items-center justify-center rounded-md flex-shrink-0
-                      transition-colors pressable focus-ring
-                      ${
-                        canReconnect
-                          ? 'text-fg-secondary hover:bg-state-mid hover:text-emerald-400'
-                          : 'text-fg-disabled cursor-not-allowed'
-                      }
-                    `}
-                    title={
-                      canReconnect
-                        ? '重新连接'
-                        : '临时连接无法自动重连，请去侧边栏重新连接'
-                    }
+                    className="
+                      opacity-0 group-hover:opacity-100 focus-visible:opacity-100
+                      h-5 w-5 inline-flex items-center justify-center rounded-md hover:bg-state-mid text-fg-tertiary hover:text-fg
+                      transition-opacity flex-shrink-0 pressable focus-ring
+                    "
+                    title="关闭会话"
                   >
-                    <RefreshCw size={14} strokeWidth={1.5} />
+                    <X size={14} strokeWidth={1.5} />
                   </button>
-                )}
-
-                {/* Close button */}
-                <button
-                  type="button"
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    const configId = session.configId;
-                    const sid = session.id;
-                    disconnect(sid).then(() => {
-                      if (configId) {
-                        onDisconnected(configId, sid);
-                      }
-                    });
-                  }}
-                  className="
-                    opacity-0 group-hover:opacity-100 focus-visible:opacity-100
-                    h-5 w-5 inline-flex items-center justify-center rounded-md hover:bg-state-mid text-fg-tertiary hover:text-fg
-                    transition-opacity flex-shrink-0 pressable focus-ring
-                  "
-                  title="关闭会话"
-                >
-                  <X size={14} strokeWidth={1.5} />
-                </button>
-              </div>
-            );
-          })}
+                </div>
+              );
+            })}
+          </div>
         </div>
+        {activeSessionId && sessions[activeSessionId]?.status === 'connected' &&
+          savedConnectionOf(activeSessionId) && <MonoHostToggle />}
       </div>
       {mismatch.Modal}
       {PasswordPromptEl}

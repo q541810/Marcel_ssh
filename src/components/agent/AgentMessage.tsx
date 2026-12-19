@@ -208,7 +208,7 @@ function AgentMessage({
             </div>
           )}
           {displayContent ? (
-            <div className="max-w-full rounded-xl bg-surface-raised px-3 py-2 text-read text-fg whitespace-pre-wrap [overflow-wrap:anywhere]">
+            <div className="mono-bubble max-w-full rounded-xl bg-surface-raised px-3 py-2 text-read text-fg whitespace-pre-wrap [overflow-wrap:anywhere]">
               {highlightPlainText(displayContent, searchKeyword)}
             </div>
           ) : null}

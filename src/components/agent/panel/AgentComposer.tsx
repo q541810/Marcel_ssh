@@ -102,7 +102,7 @@ export function AgentComposer({
     return (
     <div
       ref={composerRef}
-      className="flex-shrink-0 p-3 border-t border-edge-subtle [container-type:inline-size]"
+      className="mono-composer flex-shrink-0 p-3 border-t border-edge-subtle [container-type:inline-size]"
       onDragOver={handleDragOver}
       onDragLeave={handleDragLeave}
       onDrop={handleDrop}
