@@ -1,4 +1,4 @@
-import { useCallback, useEffect } from 'react';
+import { useCallback, useEffect, useRef } from 'react';
 import { useSessionStore } from '@/stores/sessionStore';
 import { useConnectionStore } from '@/stores/connectionStore';
 import { useHostKeyMismatch } from '@/components/connection/useHostKeyMismatch';
@@ -17,7 +17,7 @@ import MobileSessionSheet from './MobileSessionSheet';
 import MobilePasteConfirmSheet from './ui/MobilePasteConfirmSheet';
 import { registerBackHandler } from '@/lib/backHandler';
 import { peekBackPreview } from './backPreview';
-import { linuxReconnectIssue, useLinuxReconnectIssue, useLinuxStore } from '@/stores/linuxStore';
+import { prepareLinuxConnection, useLinuxReconnectIssue, useLinuxStore } from '@/stores/linuxStore';
 import { canReconnectSession, resolveTerminalPanelMode } from './sessionUi';
 import { TerminalZoomHint } from '@/components/terminal/TerminalZoomHint';
 import { isDebugSession } from '@/lib/debugServer';
@@ -96,6 +96,7 @@ export default function MobileTerminalHost({ visible = true }: { visible?: boole
             .catch(e => setIoError(getErrorMessage(e), sessionId));
         }
       }).catch((err) => {
+        if (useSessionStore.getState().sessions[sessionId]?.linuxId) void useLinuxStore.getState().refresh();
         const mismatch = asHostKeyMismatch(parseAppError(err));
         if (mismatch) {
           promptMismatch({
@@ -126,16 +127,29 @@ export default function MobileTerminalHost({ visible = true }: { visible?: boole
     [connections, privacyMode, promptPassword, reconnect, promptMismatch, setIoError],
   );
 
-  const handleReconnect = useCallback(
-    (sessionId: string) => {
-      if (linuxReconnectIssue(useSessionStore.getState().sessions[sessionId], useLinuxStore.getState().runtime)) {
-        useLinuxStore.getState().show(true);
-        return;
+  const reconnecting = useRef(new Set<string>());
+  const handleReconnect = useCallback(async (sessionId: string) => {
+    const pending = reconnecting.current;
+    const session = useSessionStore.getState().sessions[sessionId];
+    if (!session || !canReconnectSession(session) || pending.has(sessionId)) return;
+    pending.add(sessionId);
+    try {
+      if (session.linuxId) {
+        // Show progress while Android establishes the companion connection as well as the shell.
+        useSessionStore.getState().updateSessionStatus(sessionId, 'connecting');
+        const available = await prepareLinuxConnection(session.linuxId);
+        if (!useSessionStore.getState().sessions[sessionId]) return;
+        if (!available) {
+          useSessionStore.getState().updateSessionStatus(sessionId, 'disconnected');
+          useLinuxStore.getState().show(true, session.linuxId);
+          return;
+        }
       }
-      runReconnect(sessionId);
-    },
-    [runReconnect],
-  );
+      if (useSessionStore.getState().sessions[sessionId]) await runReconnect(sessionId);
+    } finally {
+      pending.delete(sessionId);
+    }
+  }, [runReconnect]);
 
   // Keep password recovery and host key confirmation identical on every page.
   const reconnectId = useMobileSessions((s) => s.reconnectId);

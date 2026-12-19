@@ -177,3 +177,65 @@ it('只有本机环境时点击正常打开，已有会话时进入该环境的�
   expect(connectLinux).toHaveBeenCalledTimes(1);
   expect(useMobileSessions.getState().panel).toEqual({ connection: 'linux:a' });
 });
+
+it('组件失联仍显示保存卡片，用户点击后才激活组件和打开 Linux', async () => {
+  // A previous successful handshake is enough to render the saved entry after a restart.
+  await useLinuxStore.getState().refresh();
+  expect(JSON.parse(localStorage.getItem('marcel-mobile-linux-environments')!)).toEqual([
+    { id: env.id, name: env.name, phase: 'stopped' },
+  ]);
+  const unavailable: ipc.LinuxRuntime = { state: 'unreachable', canActivate: true };
+  vi.mocked(ipc.linuxControl).mockImplementation(async (request) =>
+    request.action === 'activate' ? ready : unavailable,
+  );
+  await useLinuxStore.getState().refresh();
+  await render();
+  expect(node.textContent).toContain('Debian本机 Linux · 组件未连接');
+  expect(connectLinux).not.toHaveBeenCalled();
+  expect(ipc.linuxControl).not.toHaveBeenCalledWith({ action: 'activate' });
+
+  await click('Debian');
+  expect(ipc.linuxControl).toHaveBeenCalledWith({ action: 'activate' });
+  expect(connectLinux).toHaveBeenCalledWith(env);
+});
+
+it('停止的环境仍有入口，点原卡片复用离线标签而不是再开一条', async () => {
+  const stopped = { ...ready, environments: [{ ...env, phase: 'stopped' as const }] };
+  useLinuxStore.setState({ runtime: stopped });
+  vi.mocked(ipc.linuxControl).mockResolvedValue(stopped);
+  useSessionStore.setState({
+    sessions: {
+      old: { id: 'old', configId: 'linux:a', linuxId: 'a', connectionId: 'Debian', status: 'disconnected', createdAt: '' },
+    },
+  });
+  await render();
+  expect(node.textContent).toContain('本机 Linux · 已停止 · 点击启动');
+  await click('Debian');
+  expect(useSessionStore.getState().activeSessionId).toBe('old');
+  expect(useMobileSessions.getState().reconnectId).toBe('old');
+  expect(connectLinux).not.toHaveBeenCalled();
+});
+
+it('确认环境删除后不再显示之前保存的卡片', async () => {
+  await useLinuxStore.getState().refresh();
+  vi.mocked(ipc.linuxControl).mockResolvedValue({ state: 'ready', environments: [] });
+  await useLinuxStore.getState().refresh();
+  await render();
+  expect(node.textContent).not.toContain('Debian本机 Linux');
+  expect(useLinuxStore.getState().rememberedEnvironments).toEqual([]);
+});
+
+it('旧版首次升级还没有环境缓存时也能从连接列表找回入口', async () => {
+  const unavailable: ipc.LinuxRuntime = { state: 'unreachable', canActivate: true };
+  useLinuxStore.setState({ runtime: unavailable });
+  vi.mocked(ipc.linuxControl).mockImplementation(async (request) =>
+    request.action === 'activate' ? ready : unavailable,
+  );
+  await render();
+  expect(node.textContent).toContain('组件未连接，点击恢复环境列表');
+  expect(ipc.linuxControl).not.toHaveBeenCalledWith({ action: 'activate' });
+  await click('本机 Linux');
+  expect(ipc.linuxControl).toHaveBeenCalledWith({ action: 'activate' });
+  expect(node.textContent).toContain('Debian本机 Linux · 运行中');
+  expect(connectLinux).not.toHaveBeenCalled();
+});

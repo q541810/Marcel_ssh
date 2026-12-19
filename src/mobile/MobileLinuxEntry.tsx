@@ -2,7 +2,7 @@ import { Check, ChevronRight, Server, Smartphone } from 'lucide-react';
 import { groupNameOf, groupValueOf, UNGROUPED_NAME } from '@/lib/connectionOrder';
 import type { LinuxPackage, LinuxRuntime } from '@/lib/tauri';
 import { useConnectionStore } from '@/stores/connectionStore';
-import { useLinuxStore } from '@/stores/linuxStore';
+import { useLinuxStore, visibleLinuxEnvironments } from '@/stores/linuxStore';
 import { mobileConnectionGroups, useLinuxPositions } from './mobileConnectionOrder';
 import MobileSheet from './ui/MobileSheet';
 
@@ -86,8 +86,8 @@ export function LinuxGroupField({
   onChange: (value: string) => void;
 }) {
   const connections = useConnectionStore((s) => s.connections);
-  const environments = useLinuxStore((s) => s.runtime?.environments);
-  const groups = mobileConnectionGroups(connections, environments ?? [], useLinuxPositions());
+  const environments = useLinuxStore(visibleLinuxEnvironments);
+  const groups = mobileConnectionGroups(connections, environments, useLinuxPositions());
   const names = new Set([UNGROUPED_NAME, ...groups.map((group) => group.name)]);
   return (
     <div className="space-y-2">

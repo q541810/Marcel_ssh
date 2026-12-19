@@ -1,6 +1,7 @@
-import { useLinuxStore, canOpenLinux } from '@/stores/linuxStore';
+import { useLinuxStore, prepareLinuxConnection } from '@/stores/linuxStore';
 import type { LinuxEnvironment } from '@/lib/tauri';
-import { useMobileSessions } from './mobileSessions';
+import { selectMobileSession, useMobileSessions } from './mobileSessions';
+import { canReconnectSession } from './sessionUi';
 import { useState } from 'react';
 import { useConnectionStore } from '@/stores/connectionStore';
 import { useSessionStore } from '@/stores/sessionStore';
@@ -48,22 +49,25 @@ export function useMobileConnect(onOpened?: () => void) {
     if (connectingId) return;
     const store = useSessionStore.getState();
     const key = `linux:${env.id}`;
-    if (!canOpenLinux(env)) {
-      useLinuxStore.getState().show(true);
-      return;
-    }
-    if (!duplicate && Object.values(store.sessions).some((s) => s.linuxId === env.id)) {
+    const existing = Object.values(store.sessions).filter((s) => s.linuxId === env.id);
+    if (!duplicate && existing.length) {
       useLinuxStore.getState().show(false);
-      useMobileSessions.getState().show({ connection: key });
+      if (existing.length === 1 && canReconnectSession(existing[0])) selectMobileSession(existing[0].id);
+      else useMobileSessions.getState().show({ connection: key });
       return;
     }
     try {
       setConnectingId(key);
       setLocalError(null);
+      const available = await prepareLinuxConnection(env.id);
+      if (!available) {
+        useLinuxStore.getState().show(true, env.id);
+        return;
+      }
       useMobileSessions.setState({ panel: null, listing: false });
       useLinuxStore.getState().show(false);
       requestMobileTab('terminal');
-      const id = await store.connectLinux(env);
+      const id = await store.connectLinux(available);
       established(key, id);
     } catch (err) {
       setLocalError(getErrorMessage(err));

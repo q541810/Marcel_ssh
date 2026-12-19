@@ -3,7 +3,7 @@ import { ChevronDown } from 'lucide-react';
 import { useConnectionStore } from '@/stores/connectionStore';
 import { useSessionStore } from '@/stores/sessionStore';
 import { sessionTitle } from './sessionUi';
-import { activateMobileSession, useMobileSessions } from './mobileSessions';
+import { selectMobileSession, useMobileSessions } from './mobileSessions';
 
 export function SessionCountButton() {
   const count = useMobileSessions((s) => s.deck.order.length);
@@ -49,7 +49,7 @@ export default function MobileSessionSwitcher({
     if (!box || !state) return;
     const transform = box.style.transform;
     box.style.transform = '';
-    if (commit && state.target) activateMobileSession(state.target);
+    if (commit && state.target) selectMobileSession(state.target);
     if (
       state.moved &&
       !commit &&

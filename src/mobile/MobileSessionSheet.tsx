@@ -28,7 +28,7 @@ import { useTransferStore } from '@/stores/transferStore';
 import { getSessionAgentStatus } from '@/stores/agentStatusSelectors';
 import { AgentStatusIndicator } from '@/components/agent/AgentStatusIndicator';
 import MobileSheet from './ui/MobileSheet';
-import { activateMobileSession, openConnectionList, useMobileSessions } from './mobileSessions';
+import { activateMobileSession, openConnectionList, selectMobileSession, useMobileSessions } from './mobileSessions';
 import { canReconnectSession, sessionStatusLabel, sessionTitle } from './sessionUi';
 import { useLongPressDrag } from './useLongPressDrag';
 import {
@@ -251,7 +251,7 @@ export default function MobileSessionSheet({ onReconnect }: { onReconnect: (id: 
                   type="button"
                   className="flex min-w-0 flex-1 items-center gap-2 py-3 text-left"
                   onClick={() => {
-                    if (!drag.shouldSuppressClick()) activateMobileSession(id);
+                    if (!drag.shouldSuppressClick()) selectMobileSession(id);
                   }}
                 >
                   {session.linuxId ? (

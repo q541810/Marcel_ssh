@@ -47,6 +47,7 @@ export default function MobileConnectionCards({
   const sessions = useSessionStore((s) => s.sessions);
   const show = useMobileSessions((s) => s.show);
   const manage = useLinuxStore((s) => s.show);
+  const linuxReady = useLinuxStore((s) => s.runtime?.state === 'ready' && !!s.runtime.environments);
   // 每组只量自己的卡片，折叠的其他分组不会占用拖动槽位。
   const drag = useLongPressDrag({
     orderedIds: group.items.map((item) => item.id),
@@ -110,7 +111,7 @@ export default function MobileConnectionCards({
                     {ssh && <RemotePlatformBadge compact platform={ssh.remotePlatform} />}
                   </div>
                   <div className="truncate text-meta text-fg-tertiary">
-                    {env ? `本机 Linux · ${environmentStatus(env)}` : address}
+                    {env ? `本机 Linux · ${linuxReady ? (env.phase === 'stopped' ? '已停止 · 点击启动' : environmentStatus(env)) : '组件未连接'}` : address}
                   </div>
                 </div>
               </button>

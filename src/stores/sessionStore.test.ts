@@ -140,6 +140,27 @@ describe('sessionStore', () => {
     await api.disconnect('second');
   });
 
+  it('恢复的本机标签只有主动重连才打开环境，原生通道仍在线时复用它', async () => {
+    const restored = {
+      id: 'restored', linuxId: 'guest', configId: 'linux:guest', connectionId: 'Debian',
+      status: 'disconnected' as const, createdAt: '',
+    };
+    useSessionStore.setState({ sessions: { restored }, activeSessionId: 'restored' });
+    expect(tauri.linuxConnect).not.toHaveBeenCalled();
+    vi.mocked(tauri.sshListSessions).mockResolvedValueOnce([]).mockResolvedValueOnce(['restored']);
+    vi.mocked(tauri.linuxConnect).mockResolvedValueOnce('restored');
+    await useSessionStore.getState().reconnect('restored');
+    expect(tauri.linuxConnect).toHaveBeenCalledWith('guest', 'restored');
+    expect(useSessionStore.getState().sessions.restored.status).toBe('connected');
+
+    useSessionStore.setState({ sessions: { restored } });
+    vi.mocked(tauri.sshListSessions).mockResolvedValueOnce(['restored']).mockResolvedValueOnce(['restored']);
+    await useSessionStore.getState().reconnect('restored');
+    expect(tauri.linuxConnect).toHaveBeenCalledTimes(1);
+    expect(useSessionStore.getState().sessions.restored.status).toBe('connected');
+    await useSessionStore.getState().disconnect('restored');
+  });
+
   it('另一个连接先成功，慢连接只能更新自己的标签', async () => {
     let ready!: (session: string) => void;
     vi.mocked(tauri.linuxConnect).mockReturnValueOnce(

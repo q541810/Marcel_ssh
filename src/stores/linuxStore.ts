@@ -21,8 +21,10 @@ type Tab = Pick<Session, 'linuxId' | 'status'> | undefined | null;
 export function linuxReconnectIssue(session: Tab, runtime?: LinuxRuntime) {
   if (!session?.linuxId || !runtime || !['error', 'disconnected'].includes(session.status)) return;
   if (runtime.state === 'missing') return '运行组件已卸载，原环境已移除';
+  if (runtime.state === 'unreachable' && runtime.canActivate) return;
   if (runtime.state !== 'ready') return '请检查本机 Linux 运行组件';
-  const env = runtime.environments?.find((item) => item.id === session.linuxId);
+  if (!runtime.environments) return;
+  const env = runtime.environments.find((item) => item.id === session.linuxId);
   if (!env) return '原 Linux 环境已移除';
   if (!canOpenLinux(env)) return '环境暂时不可用，请查看环境状态';
 }
@@ -39,8 +41,56 @@ export const defaultLinux = (runtime?: LinuxRuntime) =>
 export const availableLinux = (runtime?: LinuxRuntime) =>
   runtime?.state === 'ready' ? (runtime.environments?.filter(canOpenLinux) ?? []) : [];
 
+const rememberedKey = 'marcel-mobile-linux-environments';
+
+function readRememberedEnvironments(): LinuxEnvironment[] {
+  try {
+    const value = JSON.parse(localStorage.getItem(rememberedKey) ?? '[]');
+    if (Array.isArray(value)) {
+      return value.flatMap((env) =>
+        typeof env?.id === 'string' && typeof env.name === 'string'
+          ? [{ id: env.id, name: env.name, phase: 'stopped' as const }]
+          : [],
+      );
+    }
+  } catch {
+    // The connection list still works if WebView storage is unavailable.
+  }
+  return [];
+}
+
+/** Only a verified complete inventory or an actual uninstall may remove saved entries. */
+export function linuxInventory(runtime?: LinuxRuntime): LinuxEnvironment[] | undefined {
+  if (runtime?.state === 'missing') return [];
+  if (runtime?.state === 'ready') return runtime.environments;
+}
+
+function rememberEnvironments(runtime: LinuxRuntime, previous: LinuxEnvironment[]): Partial<State> {
+  const inventory = linuxInventory(runtime);
+  if (!inventory) return {};
+  if (
+    inventory.length === previous.length &&
+    inventory.every((env, index) => env.id === previous[index].id && env.name === previous[index].name)
+  ) return {};
+  const rememberedEnvironments = inventory.map(({ id, name }): LinuxEnvironment => ({
+    id, name, phase: 'stopped',
+  }));
+  try {
+    if (inventory.length) localStorage.setItem(rememberedKey, JSON.stringify(rememberedEnvironments));
+    else localStorage.removeItem(rememberedKey);
+  } catch {
+    // Keep the current list in memory even if storage is unavailable.
+  }
+  return { rememberedEnvironments };
+}
+
+/** Saved cards only. Never use the remembered list as a live file/Agent target. */
+export const visibleLinuxEnvironments = (state: State) =>
+  (state.runtime?.state === 'ready' && state.runtime.environments) || state.rememberedEnvironments;
+
 type State = {
   runtime?: LinuxRuntime;
+  rememberedEnvironments: LinuxEnvironment[];
   apk: LinuxPackage;
   error?: string;
   refreshError?: string;
@@ -57,6 +107,7 @@ type State = {
 let revision = 0;
 let packageRevision = 0;
 export const useLinuxStore = create<State>((set, get) => ({
+  rememberedEnvironments: readRememberedEnvironments(),
   apk: { phase: 'idle' },
   sheet: false,
   services: {},
@@ -69,7 +120,8 @@ export const useLinuxStore = create<State>((set, get) => ({
     try {
       const runtime = await linuxControl({ action: 'status' });
       if (ticket === revision)
-        set(({ services }) => ({
+        set(({ services, rememberedEnvironments }) => ({
+          ...rememberEnvironments(runtime, rememberedEnvironments),
           runtime,
           refreshError: undefined,
           services: Object.fromEntries(
@@ -93,7 +145,12 @@ export const useLinuxStore = create<State>((set, get) => ({
       const runtime = await linuxControl(request);
       const services = { ...get().services };
       if (request.action === 'stop' || request.action === 'delete') delete services[request.id];
-      set({ runtime, services, refreshError: undefined });
+      set({
+        ...rememberEnvironments(runtime, get().rememberedEnvironments),
+        runtime,
+        services,
+        refreshError: undefined,
+      });
       if (request.action === 'rename') {
         useSessionStore.setState((s) => ({
           sessions: Object.fromEntries(
@@ -123,6 +180,25 @@ export const useLinuxStore = create<State>((set, get) => ({
     }
   },
 }));
+
+let preparingConnection: Promise<void> | undefined;
+
+/** A user opening a saved card may also need to wake up the companion's connection. */
+export async function prepareLinuxConnection(id: string): Promise<LinuxEnvironment | undefined> {
+  const store = useLinuxStore.getState();
+  preparingConnection ??= (async () => {
+    // Recheck even if the last snapshot said ready: Android can disconnect between taps.
+    await store.refresh();
+    const current = useLinuxStore.getState();
+    if (current.runtime?.state === 'unreachable' && current.runtime.canActivate) {
+      await current.control({ action: 'activate' });
+    }
+  })().finally(() => {
+    preparingConnection = undefined;
+  });
+  await preparingConnection;
+  return availableLinux(useLinuxStore.getState().runtime).find((env) => env.id === id);
+}
 
 // Only remember loopback origins printed by a local terminal. Never retain
 // paths, auth query strings or raw terminal output. Opening is always a tap.

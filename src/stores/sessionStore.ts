@@ -245,8 +245,14 @@ export const useSessionStore = create<SessionState>((set, get) => ({
     tauri.forgetRemoteOs(sessionId);
 
     try {
-      if (session.linuxId) await tauri.linuxConnect(session.linuxId, sessionId);
-      else await tauri.sshReconnect(sessionId, connectionId, trustNewHostKey);
+      if (session.linuxId) {
+        // A restored label can outlive a recreated WebView while its native channel is still alive.
+        const alreadyOpen =
+          !session.openingId &&
+          (await tauri.sshListSessions().catch((): string[] => [])).includes(sessionId);
+        if (!get().sessions[sessionId]) return;
+        if (!alreadyOpen) await tauri.linuxConnect(session.linuxId, sessionId);
+      } else await tauri.sshReconnect(sessionId, connectionId, trustNewHostKey);
       if (!get().sessions[sessionId]) {
         await tauri.sshDisconnect(sessionId).catch(() => {});
         return;

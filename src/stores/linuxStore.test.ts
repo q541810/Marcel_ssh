@@ -66,6 +66,7 @@ afterEach(() => {
 it('仅已明确不可用的 Linux 标签改为管理入口，断线或暂时查不到状态仍能重连', () => {
   const offline = { ...linux, status: 'disconnected' as const };
   expect(linuxReconnectIssue(offline, ready)).toBeUndefined();
+  expect(linuxReconnectIssue(offline, { state: 'unreachable', canActivate: true })).toBeUndefined();
   expect(linuxReconnectIssue(offline)).toBeUndefined();
   expect(linuxReconnectIssue({ status: 'error' }, { state: 'missing' })).toBeUndefined();
   expect(linuxReconnectIssue(offline, { state: 'missing' })).toContain('已卸载');

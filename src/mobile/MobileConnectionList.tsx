@@ -1,5 +1,5 @@
 import { useEffect, useLayoutEffect, useRef, useState } from 'react';
-import { ArrowLeft, Loader2, Plus, WifiOff } from 'lucide-react';
+import { ArrowLeft, Loader2, Plus, Smartphone, WifiOff } from 'lucide-react';
 import { useConnectionStore } from '@/stores/connectionStore';
 import { useSettingsStore } from '@/stores/settingsStore';
 import { usePrivacyMode } from '@/hooks/usePrivacyMode';
@@ -33,7 +33,7 @@ import MobileConnectionCards from './MobileConnectionCards';
 import MobileConnectionForm from './MobileConnectionForm';
 import MobileSheet from './ui/MobileSheet';
 
-import { useLinuxStore } from '@/stores/linuxStore';
+import { linuxInventory, useLinuxStore, visibleLinuxEnvironments } from '@/stores/linuxStore';
 import { NewConnectionMenu } from './MobileLinuxEntry';
 import { useMobileConnect } from './useMobileConnect';
 
@@ -53,14 +53,16 @@ export default function MobileConnectionList({
   const addConnection = useConnectionStore((s) => s.addConnection);
   const removeConnection = useConnectionStore((s) => s.removeConnection);
   const [newMenu, setNewMenu] = useState(false);
-  const environments = useLinuxStore((s) =>
-    s.runtime?.state === 'ready' ? s.runtime.environments : undefined,
-  );
+  const environments = useLinuxStore(visibleLinuxEnvironments);
+  const runtime = useLinuxStore((s) => s.runtime);
+  const linuxBusy = useLinuxStore((s) => s.busy);
+  const recoverLinux = runtime?.state === 'unreachable' && environments.length === 0;
   const positions = useLinuxPositions();
-  const groups = mobileConnectionGroups(connections, environments ?? [], positions);
+  const groups = mobileConnectionGroups(connections, environments, positions);
   useEffect(() => {
-    if (environments) pruneLinuxPositions(environments);
-  }, [environments]);
+    const inventory = linuxInventory(runtime);
+    if (inventory) pruneLinuxPositions(inventory);
+  }, [runtime]);
   const { openLinux, connectingId, localError, setLocalError, handleConnect, passwordPrompt, mismatch } = useMobileConnect(onBack);
   const privacyMode = usePrivacyMode();
   // 卡片入场：冷启动时「转圈 → 卡片」依次浮现；判定细则见 hooks/useCardReveal
@@ -270,6 +272,29 @@ export default function MobileConnectionList({
       </header>
 
       <div ref={list} className="min-h-0 flex-1 overflow-y-auto px-3 py-3">
+        {recoverLinux && (
+          <button
+            type="button"
+            className="pressable mb-3 flex w-full items-center gap-3 rounded-xl border border-edge-subtle bg-surface px-3 py-3 text-left disabled:opacity-60"
+            disabled={linuxBusy}
+            onClick={async () => {
+              const store = useLinuxStore.getState();
+              if (runtime.canActivate) {
+                const status = await store.control({ action: 'activate' });
+                if (status?.state === 'ready' && status.environments?.length) return;
+              }
+              store.show(true);
+            }}
+          >
+            <span className="flex h-10 w-10 shrink-0 items-center justify-center rounded-lg bg-surface-raised text-indigo-400">
+              {linuxBusy ? <Loader2 size={20} className="animate-spin" /> : <Smartphone size={20} />}
+            </span>
+            <span className="min-w-0 flex-1">
+              <span className="block text-body font-medium text-fg">本机 Linux</span>
+              <span className="block text-meta text-fg-tertiary">{linuxBusy ? '正在连接组件…' : '组件未连接，点击恢复环境列表'}</span>
+            </span>
+          </button>
+        )}
         {/*
           空态与加载态以 `loaded`（是否读回过后端真值）为界，而不是 `loading`：
           启动首帧 store 还是占位的空数组，`loading` 也还没被置真，按 `loading`
@@ -277,14 +302,14 @@ export default function MobileConnectionList({
           （列表重新挂载、增删后重拉）不回到转圈，否则零连接的用户每次回到这页
           都会看到空态与转圈来回切。
         */}
-        {!loaded && groups.length === 0 && !displayError && (
+        {!loaded && groups.length === 0 && !recoverLinux && !displayError && (
           <div className="load-indicator-delayed flex flex-col items-center justify-center gap-2 py-16 text-fg-tertiary">
             <Loader2 className="h-6 w-6 animate-spin" />
             <span className="text-body">加载连接列表…</span>
           </div>
         )}
 
-        {loaded && groups.length === 0 && !displayError && (
+        {loaded && groups.length === 0 && !recoverLinux && !displayError && (
           <div
             className={`flex flex-col items-center justify-center gap-3 px-4 py-16 text-center ${revealOf('__empty__', 0).className}`}
             style={revealOf('__empty__', 0).style}
