@@ -291,11 +291,13 @@ export default function MobileApp() {
           <MobileAgentHost visible={activeTab === 'agent'} />
         </div>
         <div
+          data-scroll-edge="files"
           className={`absolute inset-0 ${panelVisibilityClass(activeTab === 'files')}`}
         >
           <MobileFileSessions visible={activeTab === 'files'} />
         </div>
         <div
+          data-scroll-edge="settings"
           className={`absolute inset-0 ${panelVisibilityClass(activeTab === 'settings')}`}
         >
           <MobileSettings
@@ -310,7 +312,7 @@ export default function MobileApp() {
         </div>
 
       </main>
-      <div ref={tabBarRef} className="absolute inset-x-0 bottom-0">
+      <div ref={tabBarRef} className="mono-nav-base absolute inset-x-0 bottom-0">
         <MobileTabBar activeTab={activeTab} onTabChange={setActiveTab} />
       </div>
 

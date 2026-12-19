@@ -1,3 +1,6 @@
+import { useGlassTabs } from './useGlassTabs';
+import { GlassLens } from './GlassLens';
+import { useMonoTheme } from '@/hooks/useUiTheme';
 import { registerTransferTarget } from '@/stores/transferFlyAnimation';
 import { useTransferStore, selectBadgeCount, selectUnreadErrorCount } from '@/stores/transferStore';
 import { Bot, Folder, Settings, Terminal } from 'lucide-react';
@@ -25,6 +28,8 @@ export default function MobileTabBar({
   activeTab,
   onTabChange,
 }: MobileTabBarProps) {
+  const mono = useMonoTheme();
+  const nav = useGlassTabs(!!mono, activeTab, onTabChange);
   const pending = useTransferStore(selectBadgeCount);
   const errors = useTransferStore(selectUnreadErrorCount);
   const tasks = useTaskStore((s) => s.tasks);
@@ -49,13 +54,15 @@ export default function MobileTabBar({
         : 'idle';
   return (
     <nav
-      className="flex flex-shrink-0 border-t border-edge-subtle bg-surface-sunken"
+      ref={nav}
+      className="mono-mobile-tabs flex flex-shrink-0 border-t border-edge-subtle bg-surface-sunken"
       style={{
         paddingBottom:
           'max(env(safe-area-inset-bottom, 0px), var(--nav-bar-bottom, 0px))',
       }}
       aria-label="主导航"
     >
+      {mono && <GlassLens />}
       {MOBILE_TABS.map((tab) => {
         const Icon = ICONS[tab.id];
         const active = activeTab === tab.id;

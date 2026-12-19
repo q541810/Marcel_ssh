@@ -1,0 +1,218 @@
+/* 浮动底栏。颜色来自当前预设，拖动只更新单个镜片和四组图标。 */
+html[data-marcel-preset^='mono-'] {
+  & [data-mobile-shell] {
+    --dock-space: max(0px, calc(var(--tab-bar-height) - var(--ime-bottom, 0px)));
+    --dock-ink: #171717;
+    --dock-muted: #525252;
+    --dock-tint: rgba(244, 244, 244, 0.69);
+    --dock-edge: rgba(30, 30, 30, 0.11);
+    --dock-light: rgba(255, 255, 255, 0.97);
+    --dock-sheen: rgba(255, 255, 255, 0.52);
+    --dock-drop: rgba(38, 38, 38, 0.12);
+    --lens-tone: rgba(61, 61, 61, 0.115);
+    --lens-rim: rgba(54, 54, 54, 0.16);
+    --lens-reflect: rgba(255, 255, 255, 0.95);
+    --lens-depth: rgba(32, 32, 32, 0.09);
+  }
+  &[data-marcel-theme='dark'] [data-mobile-shell] {
+    --dock-ink: #fafafa;
+    --dock-muted: #c9c9c9;
+    --dock-tint: rgba(44, 44, 44, 0.67);
+    --dock-edge: rgba(240, 240, 240, 0.11);
+    --dock-light: rgba(255, 255, 255, 0.28);
+    --dock-sheen: rgba(255, 255, 255, 0.065);
+    --dock-drop: rgba(0, 0, 0, 0.42);
+    --lens-tone: rgba(255, 255, 255, 0.135);
+    --lens-rim: rgba(255, 255, 255, 0.14);
+    --lens-reflect: rgba(255, 255, 255, 0.54);
+    --lens-depth: rgba(0, 0, 0, 0.26);
+  }
+
+  /* 只有滚动列表延伸到玻璃后面。文件选择、粘贴等底部操作出现时恢复原有边界。 */
+  & [data-mobile-shell] > main:has(> [data-scroll-edge].mobile-panel-enter) {
+    overflow: visible;
+    isolation: isolate;
+  }
+  & [data-scroll-edge='settings'],
+  & [data-scroll-edge='files']:has(> .h-full > .mono-phone-files > .overflow-y-auto:last-child) {
+    height: calc(100% + var(--dock-space));
+    & :is(.mono-mobile-prefs, .mono-pref-detail, .mono-phone-files) > .overflow-y-auto {
+      padding-bottom: calc(var(--dock-space) + 12px);
+      scroll-padding-bottom: calc(var(--dock-space) + 12px);
+    }
+  }
+  & .mono-nav-base {
+    pointer-events: none;
+    z-index: 1;
+  }
+  & .mono-nav-base::before {
+    position: absolute;
+    content: '';
+    inset: -4px 0 0;
+    background: linear-gradient(
+      transparent,
+      color-mix(in srgb, var(--color-surface) 28%, transparent) 35%,
+      var(--color-surface) 99%
+    );
+  }
+  & .mono-mobile-tabs {
+    --inset: 5px;
+    --button: 50px;
+    position: relative;
+    display: flex;
+    align-items: center;
+    padding: var(--inset) !important;
+    margin: 8px auto max(13px, env(safe-area-inset-bottom, 0px), var(--nav-bar-bottom, 0px));
+    width: min(404px, calc(100% - 36px));
+    pointer-events: auto;
+    gap: 0;
+    border: 0;
+    corner-shape: round;
+    border-radius: 999px;
+    background: transparent;
+    user-select: none;
+    -webkit-user-select: none;
+    -webkit-touch-callout: none;
+    -webkit-tap-highlight-color: transparent;
+    touch-action: pan-y;
+  }
+  & .mono-mobile-tabs::before {
+    content: '';
+    position: absolute;
+    inset: 0;
+    pointer-events: none;
+    border-radius: inherit;
+    corner-shape: round;
+    transform: var(--rim-pose, none);
+    background:
+      linear-gradient(170deg, var(--dock-sheen), transparent 57%, var(--dock-sheen) 112%),
+      var(--dock-tint);
+    -webkit-backdrop-filter: blur(19px) saturate(115%);
+    backdrop-filter: blur(19px) saturate(115%);
+    box-shadow:
+      0 0 0 0.65px var(--dock-edge),
+      inset 0 1.3px 1px var(--dock-light),
+      inset 1px 0 2px var(--dock-sheen),
+      inset -1px 0 2px var(--dock-sheen),
+      inset 0 -1px 1px var(--dock-sheen),
+      0 3px 7px -3px var(--dock-drop),
+      0 9px 24px -6px var(--dock-drop);
+  }
+  & .mono-mobile-tabs > button {
+    position: relative;
+    min-width: 0;
+    flex: 1 1 0;
+    height: var(--button);
+    min-height: 0;
+    padding: 0;
+    gap: 3px;
+    color: var(--dock-muted);
+    background: transparent;
+    font-size: 11px;
+    font-weight: 470;
+    line-height: 1.2;
+    border-radius: 999px;
+    corner-shape: round;
+    transition: color 0.11s;
+    touch-action: pan-y;
+    cursor: pointer;
+  }
+  & .mono-mobile-tabs > button[data-hot] {
+    color: var(--dock-ink);
+    font-weight: 540;
+  }
+  & .mono-mobile-tabs > button > div > svg {
+    width: 20px;
+    height: 20px;
+    stroke-width: 1.65;
+  }
+  & .mono-mobile-tabs > button[data-hot] > div > svg {
+    stroke-width: 2.05;
+  }
+  /* 手指按着时用玻璃和色阶指示位置，避免扫过时笔画反复忽粗忽细。 */
+  & .mono-mobile-tabs[data-pressed] > button {
+    font-weight: 500;
+  }
+  & .mono-mobile-tabs[data-pressed] > button > div > svg {
+    stroke-width: 1.8;
+  }
+  & .mono-mobile-tabs > button > div > span {
+    right: -8px;
+    top: -3px;
+  }
+  & .mono-mobile-tabs[data-pressed],
+  & .mono-mobile-tabs[data-pressed] > button {
+    cursor: grabbing;
+  }
+
+  & .mono-lens {
+    --pressed: 0;
+    --lens-base: color-mix(in srgb, var(--color-surface) 40%, transparent);
+    position: absolute;
+    left: 0;
+    top: var(--inset);
+    height: var(--button);
+    pointer-events: none;
+    transform-origin: center;
+    will-change: transform;
+  }
+  &:where([data-marcel-theme='dark']) .mono-lens {
+    --lens-base: rgba(255, 255, 255, 0.105);
+  }
+  & .mono-lens svg {
+    display: block;
+    overflow: visible;
+    filter: drop-shadow(0 1px 1px var(--lens-depth))
+      drop-shadow(0 calc(1px + var(--pressed) * 4px) calc(1px + var(--pressed) * 4px) var(--dock-drop));
+  }
+}
+@media (prefers-reduced-transparency: reduce), (prefers-contrast: more) {
+  html[data-marcel-preset^='mono-'] {
+    & .mono-mobile-tabs::before {
+      background: var(--color-surface-raised);
+      backdrop-filter: none;
+      -webkit-backdrop-filter: none;
+      box-shadow: 0 0 0 1px var(--color-edge-strong);
+    }
+    & .mono-lens {
+      --lens-base: var(--color-fg);
+    }
+    & .mono-lens svg {
+      filter: none;
+    }
+    & .mono-lens g > use:not(:first-child) {
+      display: none;
+    }
+    & .mono-mobile-tabs > button[data-hot] {
+      color: var(--color-surface);
+    }
+  }
+}
+@media (max-height: 570px) {
+  html[data-marcel-preset^='mono-'] .mono-mobile-tabs {
+    --button: 44px;
+    --inset: 4px;
+    margin-top: 5px;
+    margin-bottom: max(7px, env(safe-area-inset-bottom, 0px), var(--nav-bar-bottom, 0px));
+  }
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  html[data-marcel-platform='mobile'][data-marcel-preset^='mono-']
+    :is(
+      [data-mobile-shell],
+      .mono-phone-term,
+      .mono-phone-head,
+      .mono-phone-files,
+      .mono-mobile-prefs,
+      .mono-pref-detail,
+      [data-region='mobile-agent'],
+      .mono-phone-keys,
+      .mono-phone-commands,
+      .mono-phone-input .agent-input
+    ) {
+    transition:
+      background-color 0.16s ease-out,
+      border-color 0.16s ease-out;
+  }
+}

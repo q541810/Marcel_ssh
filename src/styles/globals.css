@@ -2,6 +2,7 @@
 @import "./mono.css";
 @import "./mono-settings.css";
 @import "./mono-mobile.css";
+@import "./mono-glass.css";
 @plugin "@tailwindcss/typography";
 @import 'highlight.js/styles/github-dark.css';
 
