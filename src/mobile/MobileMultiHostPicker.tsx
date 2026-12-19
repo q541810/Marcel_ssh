@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from 'react';
-import { ChevronDown } from 'lucide-react';
+import { ChevronDown, Network as HostsIcon } from 'lucide-react';
 import { useSettingsStore, DEFAULT_EXPERIMENTAL_SETTINGS } from '@/stores/settingsStore';
 import { useConnectionStore } from '@/stores/connectionStore';
 import { useSessionStore } from '@/stores/sessionStore';
@@ -89,6 +89,7 @@ export default function MobileMultiHostPicker({
           setOpen(true);
         }}
         disabled={buttonDisabled}
+        aria-label={currentLabel ? `当前机器 ${currentLabel}，可跨机目标 ${selected.length} 台` : '未连接服务器'}
         className={[
           'flex min-w-0 max-w-[7.5rem] items-center gap-1 rounded-full border px-2 py-1 text-caption font-medium pressable',
           buttonDisabled
@@ -110,7 +111,8 @@ export default function MobileMultiHostPicker({
             isCurrentOnline ? 'bg-emerald-400' : 'bg-state-mid'
           }`}
         />
-        <span className="min-w-0 flex-1 truncate">
+        <HostsIcon size={16} className="mono-phone-icon" aria-hidden="true" />
+        <span className="mono-alt-label min-w-0 flex-1 truncate">
           {currentLabel || '未连接'}
         </span>
         {selected.length > 0 && (

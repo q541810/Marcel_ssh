@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { writeText } from "@tauri-apps/plugin-clipboard-manager";
-import { ArrowUp, Bookmark, ChevronDown, ChevronRight, Loader2, Plus, Square, X } from "lucide-react";
+import { ArrowUp, Bookmark, ChevronDown, ChevronRight, Loader2, Plus, Square, X, SquarePen as ComposeIcon, History as HistoryIcon } from "lucide-react";
 import { useAgent } from "@/hooks/useAgent";
 import { useAgentAttachments } from "@/hooks/useAgentAttachments";
 import { useAgentDraftActions } from "@/hooks/useAgentDraftActions";
@@ -411,7 +411,7 @@ export default function MobileAgentHost({
       data-region="mobile-agent"
     >
       <header
-        className="flex flex-shrink-0 items-center gap-2 border-b border-edge-subtle bg-surface-sunken px-3 py-2"
+        className="mono-phone-head flex flex-shrink-0 items-center gap-2 border-b border-edge-subtle bg-surface-sunken px-3 py-2"
         style={{ paddingTop: "max(0.5rem, env(safe-area-inset-top, 0px))" }}
       >
         <MobileSessionSwitcher title={hostLabel}>
@@ -487,14 +487,16 @@ export default function MobileAgentHost({
           disabled={!canInteract || !ids}
           className="hit-area rounded-lg bg-indigo-600 px-2.5 py-1.5 text-caption font-medium text-white pressable active:bg-indigo-500 disabled:opacity-40"
         >
-          新对话
+          <ComposeIcon className="mono-phone-icon" size={19} aria-hidden="true" />
+          <span className="mono-alt-label">新对话</span>
         </button>
         <button
           type="button"
           onClick={() => setHistoryOpen(true)}
           className="hit-area rounded-lg bg-surface-raised px-2.5 py-1.5 text-caption text-fg pressable active:bg-state-mid"
         >
-          历史
+          <HistoryIcon className="mono-phone-icon" size={19} aria-hidden="true" />
+          <span className="mono-alt-label">历史</span>
         </button>
       </header>
 
@@ -689,7 +691,7 @@ export default function MobileAgentHost({
           </div>
         </div>
       ) : (
-        <div ref={composerRef} className="relative flex-shrink-0 border-t border-edge-subtle p-3">
+        <div ref={composerRef} className="mono-phone-input relative flex-shrink-0 border-t border-edge-subtle p-3">
           {/* `/` 命令面板：锚定输入框上方，触摸点选执行；遮罩点击/返回键关闭。
               草稿文本只在这一小块被消费（菜单 query）——其余 composer 子树不进
               AgentDraft 作用域，每击键不再整段重渲染（发送键自订阅，见下）。 */}

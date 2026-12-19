@@ -1,3 +1,4 @@
+import { Ridge } from '@/components/layout/MonoTheme';
 import { useState } from 'react';
 import { ArrowLeftRight, RefreshCw, Settings2, X } from 'lucide-react';
 import PortForwardView from '@/components/terminal/PortForwardView';
@@ -52,7 +53,7 @@ export default function MobileSessionHeader({
 
   return (
     <header
-      className="relative flex flex-shrink-0 items-center gap-2 border-b border-edge-subtle bg-surface-sunken px-3 py-2"
+      className="mono-phone-head relative flex flex-shrink-0 items-center gap-2 border-b border-edge-subtle bg-surface-sunken px-3 py-2"
       style={{ paddingTop: 'max(0.5rem, env(safe-area-inset-top, 0px))' }}
     >
       <MobileSessionSwitcher
@@ -76,6 +77,7 @@ export default function MobileSessionHeader({
           </span>
         </span>
       </MobileSessionSwitcher>
+      <span className="mono-phone-art"><Ridge /></span>
 
       {session.linuxId && (
         <button

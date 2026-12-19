@@ -1,5 +1,7 @@
+import { SETTINGS_CATEGORIES } from '@/components/settings/settingsNavigation';
+import { Ridge } from '@/components/layout/MonoTheme';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { ArrowLeft, ChevronRight } from 'lucide-react';
+import { ArrowLeft, ChevronRight, Terminal } from 'lucide-react';
 import { useSettingsStore } from '@/stores/settingsStore';
 import { useRiskRuleFocusStore } from '@/stores/riskRuleFocusStore';
 import { useSyncStore } from '@/stores/syncStore';
@@ -173,8 +175,9 @@ export default function MobileSettings({
   return (
     <SettingsActionsProvider value={actionsValue}>
       <div className="relative h-full min-h-0 overflow-hidden bg-surface-sunken">
-        <div ref={homeRef} className="absolute inset-0 flex min-h-0 flex-col bg-surface-sunken">
+        <div ref={homeRef} className="mono-mobile-prefs absolute inset-0 flex min-h-0 flex-col bg-surface-sunken">
           <SettingsHeader title="设置" description="模型、Agent、工具与同步" />
+          <span className="mono-phone-art"><Ridge /></span>
           {saveErrorBanner}
           <div className="min-h-0 flex-1 overflow-y-auto overscroll-contain">
             <nav className="flex flex-col p-3">
@@ -191,6 +194,9 @@ export default function MobileSettings({
                         onClick={() => setActiveCategory(cat.id)}
                         className="flex min-h-12 w-full items-center gap-3 px-4 py-3 text-left transition-colors active:bg-state-mid [&:not(:first-child)]:border-t [&:not(:first-child)]:border-edge-subtle"
                       >
+                        <span className="mono-phone-icon">
+                          {SETTINGS_CATEGORIES.find((p) => p.id === cat.id)?.icon ?? <Terminal size={17} />}
+                        </span>
                         <div className="min-w-0 flex-1">
                           <div className="flex items-center gap-2 text-body font-medium text-fg">
                             {cat.title}
@@ -221,7 +227,7 @@ export default function MobileSettings({
           underlay={() => homeRef.current}
           backEnabled={visible}
         >
-          <div ref={categoryRef} className="absolute inset-0 flex min-h-0 flex-col">
+          <div ref={categoryRef} className="mono-pref-detail absolute inset-0 flex min-h-0 flex-col">
             <SettingsHeader
               backLabel="返回设置"
               onBack={closeCategory}
@@ -296,7 +302,7 @@ function SettingsHeader({
 }) {
   return (
     <header
-      className="flex-shrink-0 border-b border-edge-subtle px-3 py-3"
+      className="mono-pref-header flex-shrink-0 border-b border-edge-subtle px-3 py-3"
       style={{ paddingTop: 'max(0.75rem, env(safe-area-inset-top, 0px))' }}
     >
       {backLabel && onBack ? (

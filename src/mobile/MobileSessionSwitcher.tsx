@@ -69,7 +69,7 @@ export default function MobileSessionSwitcher({
       type="button"
       aria-label={`${title}，切换会话，已打开 ${count} 个`}
       aria-haspopup="dialog"
-      className="min-w-0 flex-1 overflow-hidden rounded-md text-left focus-ring"
+      className="mono-session-title min-w-0 flex-1 overflow-hidden rounded-md text-left focus-ring"
       style={{ touchAction: 'pan-y' }}
       onClick={(event) => {
         if (!suppress.current || event.detail === 0) show();

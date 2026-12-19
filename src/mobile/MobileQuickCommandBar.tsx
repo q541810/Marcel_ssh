@@ -1,5 +1,5 @@
 import { useEffect, useMemo } from 'react';
-import { Loader2 } from 'lucide-react';
+import { Loader2, Zap } from 'lucide-react';
 import { commandsForConnection, useQuickCommandStore } from '@/stores/quickCommandStore';
 import { getErrorMessage } from '@/lib/errors';
 import {
@@ -57,7 +57,8 @@ export default function MobileQuickCommandBar({
   if (commands.length === 0) return null;
 
   return (
-    <div className="flex flex-shrink-0 gap-1.5 overflow-x-auto border-t border-edge-subtle bg-surface/80 px-2 py-1.5 [scrollbar-width:none]">
+    <div className="mono-phone-commands flex flex-shrink-0 gap-1.5 overflow-x-auto border-t border-edge-subtle bg-surface/80 px-2 py-1.5 [scrollbar-width:none]">
+      <Zap size={16} className="mono-phone-icon" aria-hidden="true" />
       {commands.map((cmd) => {
         const running = executingId === cmd.id;
         return (

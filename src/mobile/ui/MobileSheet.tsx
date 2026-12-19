@@ -167,7 +167,7 @@ export default function MobileSheet({
       <div
         ref={sheetRef}
         onAnimationEnd={presence.onAnimationEnd}
-        className={`relative flex w-full flex-col rounded-t-2xl border-t border-edge-subtle bg-surface shadow-overlay ${
+        className={`mono-phone-sheet relative flex w-full flex-col rounded-t-2xl border-t border-edge-subtle bg-surface shadow-overlay ${
           exiting ? 'mobile-sheet-exit' : 'mobile-sheet-enter'
         } ${maxHeightClassName}`}
         style={{

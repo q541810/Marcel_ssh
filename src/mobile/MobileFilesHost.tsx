@@ -7,7 +7,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { open } from '@tauri-apps/plugin-dialog';
 import { writeText } from '@tauri-apps/plugin-clipboard-manager';
 import { copyText } from '@/lib/copyText';
-import { ArrowLeft, Loader2, MoreVertical } from 'lucide-react';
+import { ArrowLeft, Loader2, MoreVertical, Eye, EyeOff, RefreshCw, Plus as AddFileIcon, Upload as UploadIcon, ListChecks } from 'lucide-react';
 import FileEntryIcon from './FileEntryIcon';
 import MobileCompressSheet from './MobileCompressSheet';
 import MobileFileEditor from './MobileFileEditor';
@@ -960,14 +960,14 @@ export default function MobileFilesHost({
   return (<>
     {editor}
     <div ref={rootRef}
-      className="relative flex h-full min-h-0 flex-col bg-surface-sunken"
+      className="mono-phone-files relative flex h-full min-h-0 flex-col bg-surface-sunken"
       data-region="mobile-files"
     >
       <header
         className="flex flex-shrink-0 flex-col gap-2 border-b border-edge-subtle bg-surface-sunken px-3 py-2"
         style={{ paddingTop: 'max(0.5rem, env(safe-area-inset-top, 0px))' }}
       >
-        <div className="flex items-center gap-2">
+        <div className="mono-phone-head flex items-center gap-2">
           <MobileSessionSwitcher title={hostLabel}>
             <span className="block text-caption text-emerald-400">{activeSession?.linuxId ? '本机 Linux · 文件' : '已连接 · 文件'}</span>
           </MobileSessionSwitcher>
@@ -983,7 +983,8 @@ export default function MobileFilesHost({
             aria-pressed={showHidden}
             title={showHidden ? '隐藏点文件' : '显示点文件'}
           >
-            {showHidden ? '隐藏.' : '显示.'}
+            {showHidden ? <EyeOff className="mono-phone-icon" size={18} /> : <Eye className="mono-phone-icon" size={18} />}
+            <span className="mono-alt-label">{showHidden ? '隐藏.' : '显示.'}</span>
           </button>
           <button
             type="button"
@@ -992,7 +993,7 @@ export default function MobileFilesHost({
             className="rounded-lg bg-state-mid px-2.5 py-1.5 text-caption text-fg active:bg-state-mid disabled:opacity-50 hit-area"
             aria-label="刷新"
           >
-            刷新
+            <RefreshCw className="mono-phone-icon" size={17} /><span className="mono-alt-label">刷新</span>
           </button>
         </div>
         <div className="flex items-center gap-2">
@@ -1002,14 +1003,14 @@ export default function MobileFilesHost({
             disabled={uploadBusy}
             className="rounded-lg bg-indigo-600 px-2.5 py-1.5 text-caption font-medium text-white active:bg-indigo-500 disabled:opacity-50 hit-area"
           >
-            上传
+            <UploadIcon className="mono-phone-icon" size={16} />上传
           </button>
           <button
             type="button"
             onClick={() => setShowNewMenu(true)}
             className="rounded-lg bg-state-mid px-2.5 py-1.5 text-caption text-fg active:bg-state-mid hit-area"
           >
-            新建
+            <AddFileIcon className="mono-phone-icon" size={17} />新建
           </button>
           <button
             type="button"
@@ -1024,7 +1025,7 @@ export default function MobileFilesHost({
             }`}
             aria-pressed={selectMode}
           >
-            {selectMode ? '完成' : '选择'}
+            <ListChecks className="mono-phone-icon" size={17} />{selectMode ? '完成' : '选择'}
           </button>
           <div className="ml-auto"><TransferCenterButton/></div>
         </div>
@@ -1074,7 +1075,7 @@ export default function MobileFilesHost({
             空目录
           </div>
         ) : (
-          <ul className="divide-y divide-edge-subtle/80">
+          <ul className="mono-file-list divide-y divide-edge-subtle/80">
             {filteredEntries.map((entry) => {
               const selected = selectMode && multiSelected.has(entry.name);
               const focused = !selectMode && focusedName === entry.name;

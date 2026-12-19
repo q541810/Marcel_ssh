@@ -83,7 +83,7 @@ export default function MobileConnectionCards({
             style={{ transform: drag.translateFor(id), ...reveal.style }}
             className={`${dragging ? 'relative z-10 shadow-raised shadow-black/40' : `transition-transform ${drag.isDragging ? 'duration-150' : ''}`} ${reveal.className}`}
           >
-            <div className="flex w-full items-center rounded-xl border border-edge-subtle bg-surface pr-1">
+            <div className="mono-connection-row flex w-full items-center rounded-xl border border-edge-subtle bg-surface pr-1">
               <button
                 type="button"
                 disabled={connectingId != null}

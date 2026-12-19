@@ -81,6 +81,8 @@ export default function MobileAuxKeyBar({
         return (
           <button
             key={key.id}
+            aria-pressed={key.id === "ctrl" ? ctrlActive : undefined}
+            data-key={key.id}
             type="button"
             disabled={disabled}
             // Keep soft keyboard open: don't steal focus from xterm textarea.
@@ -107,7 +109,7 @@ export default function MobileAuxKeyBar({
     // （键盘弹起时则是键盘本体占掉）。再算一遍就成了重复扣减 —— 各机型
     // env(safe-area-inset-bottom) 报的值不同（小米有、iQOO 报 0），于是同一份
     // 代码在一台上贴着低栏、另一台凭空多一截缝。
-    <div className="flex flex-shrink-0 flex-col gap-1 border-t border-edge-subtle bg-surface px-1.5 py-1.5">
+    <div className="mono-phone-keys flex flex-shrink-0 flex-col gap-1 border-t border-edge-subtle bg-surface px-1.5 py-1.5">
       {renderRow(ROW1)}
       {renderRow(ROW2)}
     </div>

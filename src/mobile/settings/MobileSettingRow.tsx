@@ -17,7 +17,7 @@ export function MobileSettingRow({
   children,
 }: MobileSettingRowProps) {
   return (
-    <div className="min-h-12 rounded-xl bg-surface-raised px-4 py-3">
+    <div className="mono-pref-row min-h-12 rounded-xl bg-surface-raised px-4 py-3">
       <div className="flex items-center gap-3">
         <div className="min-w-0 flex-1">
           <div className="text-body font-medium text-fg">{label}</div>

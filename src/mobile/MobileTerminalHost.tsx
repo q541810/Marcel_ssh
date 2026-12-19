@@ -161,7 +161,7 @@ export default function MobileTerminalHost({ visible = true }: { visible?: boole
   }, [reconnectId, handleReconnect]);
 
   return (
-    <div className="relative flex h-full min-h-0 flex-col bg-surface-sunken">
+    <div className="mono-phone-term relative flex h-full min-h-0 flex-col bg-surface-sunken">
       {(listPresence.mounted || !hasAnySession || activeSession?.status === 'connecting') && (
         <div
           onAnimationEnd={listPresence.onAnimationEnd}
@@ -224,7 +224,7 @@ export default function MobileTerminalHost({ visible = true }: { visible?: boole
       )}
 
       {/* Always in layout so xterm has real size; list overlay covers it when needed */}
-      <div ref={containerRef} className="relative min-h-0 flex-1 overflow-hidden" />
+      <div ref={containerRef} className="mono-phone-screen relative min-h-0 flex-1 overflow-hidden" />
       {!showList && <TerminalZoomHint />}
 
       {!showList && (
