@@ -246,6 +246,36 @@ $apk = "src-tauri\gen\android\app\build\outputs\apk\universal\release\app-univer
 - 还有一条 keep 规则不能删：`MainActivity.installUpdateApk` / `networkMetered` 是被 Rust 用 JNI 按「名字 + 签名」反射调用的，靠 `gen/android/app/proguard-rules.pro` 里的 `-keep` 规则保留。release 构建会把没有 keep 规则的非 native 方法整个删掉（不是改名）：release 包点「立即安装」直接失败、Wi-Fi 下也不再自动后台下载，而 debug 包复现不出来——本步构建后那条 `mapping.txt` 检查就是查它。
 - 用户在系统安装界面确认安装时，系统会顺手校验「签名一致 + versionCode 递增」，这两个前提由上面的 keystore 与版本号规则共同保证。
 
+### 5.1 构建 Android 本机 Linux 运行组件（本版包含本机 Linux 时必须执行）
+
+本机 Linux 不是主 APK 内置功能。它由独立的 `com.marcel.ssh.linux` 组件 APK 提供，主应用只负责下载、安装和连接。安卓发布若包含本机 Linux，必须同时构建、签名、上传组件 APK，并更新仓库根目录的 `linux-runtime.json`，否则应用里会有入口但没有可下载组件。
+
+```powershell
+$env:ANDROID_HOME="$env:LOCALAPPDATA\Android\Sdk"
+$env:NDK_HOME="$env:LOCALAPPDATA\Android\Sdk\ndk\27.0.12077973"
+& src-tauri\gen\android\gradlew.bat --project-dir src-tauri\gen\android `
+  "-PmarcelLinuxAbi=arm64-v8a" :linux-runtime:assembleRelease
+```
+
+产物路径：
+
+- `src-tauri/gen/android/linux-runtime/build/arm64-v8a/outputs/apk/release/linux-runtime-release.apk`
+
+将产物复制为带版本和架构的名称后上传，例如 `Marcel-Linux_1.1.1_arm64.apk`。组件必须使用与主 APK 相同的正式 keystore 签名。上传后用实际资产名生成清单：
+
+```powershell
+$component = "src-tauri\gen\android\linux-runtime\build\arm64-v8a\outputs\apk\release\Marcel-Linux_{component_version}_arm64.apk"
+$host = "src-tauri\gen\android\app\build\outputs\apk\universal\release\app-universal-release.apk"
+python src-tauri\gen\android\linux-runtime\manifest.py $component `
+  --host $host `
+  --url "https://github.com/q541810/Marcel_ssh/releases/download/v{version}/Marcel-Linux_{component_version}_arm64.apk" `
+  --mirror "https://fastgit.cc/https://github.com/q541810/Marcel_ssh/releases/download/v{version}/Marcel-Linux_{component_version}_arm64.apk" `
+  --mirror "https://ghfast.top/https://github.com/q541810/Marcel_ssh/releases/download/v{version}/Marcel-Linux_{component_version}_arm64.apk" `
+  --mirror "https://gh-proxy.com/https://github.com/q541810/Marcel_ssh/releases/download/v{version}/Marcel-Linux_{component_version}_arm64.apk"
+```
+
+该命令输出的 JSON 要写回 `linux-runtime.json`。正式清单至少要有 `abi`、组件 `version`/`code`、协议范围、`sha256`、`size`、`installer_url` 和可用镜像。不要把调试组件写进清单。发布后核对组件直链返回 HTTP 200，并确认主应用能从清单看到该架构的组件。
+
 ### 6. 拟定release描述
 
 按「从 commit 提炼描述」一节执行：先 `git log --oneline` 列出本版 commit，再对每个 commit `git show` 读 diff，逐条回答“用户得到什么”并归类到平台 + 新功能/优化/修复，合并同类项后按「Release 描述偏好」的格式与风格成文，最后再查看 release 记录、模仿之前的 release 描述风格，将定稿告知用户。
