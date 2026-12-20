@@ -1,26 +1,26 @@
 {
   "version": "1.18.0",
   "release_url": "https://github.com/q541810/Marcel_ssh/releases/tag/v1.18.0",
-  "installer_url": "https://github.com/q541810/Marcel_ssh/releases/download/v1.17.0/Marcel.SSH_1.17.0_x64-setup.exe",
+  "installer_url": "https://github.com/q541810/Marcel_ssh/releases/download/v1.18.0/Marcel.SSH_1.18.0_x64-setup.exe",
   "installer_mirrors": [
-    "https://fastgit.cc/https://github.com/q541810/Marcel_ssh/releases/download/v1.17.0/Marcel.SSH_1.17.0_x64-setup.exe",
-    "https://ghfast.top/https://github.com/q541810/Marcel_ssh/releases/download/v1.17.0/Marcel.SSH_1.17.0_x64-setup.exe",
-    "https://gh-proxy.com/https://github.com/q541810/Marcel_ssh/releases/download/v1.17.0/Marcel.SSH_1.17.0_x64-setup.exe"
+    "https://fastgit.cc/https://github.com/q541810/Marcel_ssh/releases/download/v1.18.0/Marcel.SSH_1.18.0_x64-setup.exe",
+    "https://ghfast.top/https://github.com/q541810/Marcel_ssh/releases/download/v1.18.0/Marcel.SSH_1.18.0_x64-setup.exe",
+    "https://gh-proxy.com/https://github.com/q541810/Marcel_ssh/releases/download/v1.18.0/Marcel.SSH_1.18.0_x64-setup.exe"
   ],
-  "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVRZWg2MTZZZFhKRVNDS3dzajZVeXZHazBhYkZRRUdTdlR6cklsR202T0RERWRRelJYa2ZkLzZlVEFvQWRXL0hHRG5lNCtReVZWK0w4dFRDM3FSOHNQWjhEVUVEdUUxbGdJPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk2NTU2NTE2CWZpbGU6TWFyY2VsIFNTSF8xLjE3LjBfeDY0LXNldHVwLmV4ZQo2eXVCTm5kTlp6OXZEVVl0NkxoSDd1T3J4a0cxUktzUlk0YldCcHJzaFF4VEMzNUJGb0RsVVZDcktmOFdPenlvaUlZanVmcVFLbFpHTlFtRVJGVUJCUT09Cg==",
-  "sha256": "cb83f27042ca361f38b7ee778dbe128cec56fd35ca7bc5f95e552c1e012d5335",
-  "size": 15194870,
+  "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVRZWg2MTZZZFhKRWNSaUlkMFFYenVVUHFFY3cwelViTUxMWUdQUjlrK1c0OWc3L0l6VnJtcWY4ejZPaSsraVNqd3JtOXRaeVR3QlF1aGU3K25nVE5kMTJDb01zY0d2VVFvPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk3NzM2MTg1CWZpbGU6TWFyY2VsIFNTSF8xLjE4LjBfeDY0LXNldHVwLmV4ZQpRckZZNGZGRnVhMEdrVCtnOFRJdEtMUzM0VXp1c0lsNG9WanRoWHlZUnRHQnlSMlNRcjcwOWYyR2Vpem0zbVpBM3RWTmFKbk1iT1ZtS0dGZkxPM1VBQT09Cg==",
+  "sha256": "7595e4ed982b61b1849cd68cb64d07a868ee972fafce5d826344c5a237997771",
+  "size": 12310067,
   "android": {
     "version": "1.18.0",
     "release_url": "https://github.com/q541810/Marcel_ssh/releases/tag/v1.18.0",
-    "installer_url": "https://github.com/q541810/Marcel_ssh/releases/download/v1.17.0/Marcel-SSH_1.17.0_arm64.apk",
+    "installer_url": "https://github.com/q541810/Marcel_ssh/releases/download/v1.18.0/Marcel-SSH_1.18.0_arm64.apk",
     "installer_mirrors": [
-      "https://fastgit.cc/https://github.com/q541810/Marcel_ssh/releases/download/v1.17.0/Marcel-SSH_1.17.0_arm64.apk",
-      "https://ghfast.top/https://github.com/q541810/Marcel_ssh/releases/download/v1.17.0/Marcel-SSH_1.17.0_arm64.apk",
-      "https://gh-proxy.com/https://github.com/q541810/Marcel_ssh/releases/download/v1.17.0/Marcel-SSH_1.17.0_arm64.apk"
+      "https://fastgit.cc/https://github.com/q541810/Marcel_ssh/releases/download/v1.18.0/Marcel-SSH_1.18.0_arm64.apk",
+      "https://ghfast.top/https://github.com/q541810/Marcel_ssh/releases/download/v1.18.0/Marcel-SSH_1.18.0_arm64.apk",
+      "https://gh-proxy.com/https://github.com/q541810/Marcel_ssh/releases/download/v1.18.0/Marcel-SSH_1.18.0_arm64.apk"
     ],
-    "sha256": "bb115d8622056fdec080723907a80acf63c849171f85fc540cb99a3f8f602c48",
-    "size": 36205315,
+    "sha256": "220b2994cee2ea892bba8ef50c3adb815208b15d226dcf795a351da2b62af12d",
+    "size": 16943176,
     "notes": "## 桌面端 + 移动端\n\n### 新功能\n\n- **对话和长期记忆支持按行双向同步。** 可分别选择同步对话与记忆、机密数据，设备列表会显示同步范围，新设备加入时能看到分段进度。\n- **历史会话支持搜索、浏览和继续对话。** 桌面端和手机端都可以按标题、日期定位记录，查看旧消息后直接接着聊。\n- **新增素白和墨黑界面预设。** 桌面工作区、手机界面、终端和设置页统一采用单色布局，侧栏收起后仍可导航；设置里可选择系统字体并即时预览。\n- **Agent 计划和子 Agent 交接流程更完整。** 计划有验收标准，子 Agent 可以把结果交回主 Agent 后继续安排，长作业等待时不会反复空转。\n\n### 优化\n\n- **同步追平更快。** 多设备落后较多时，批量并发拉取并减少空等，缩短同步完成时间。\n- **更新下载更稳定。** 会并发试读多个镜像，慢分段可自动切换到更快的线路并保留已下载内容。\n- **桌面和安卓安装包更小。** 终端字体改为 WOFF2，按平台去除重复资源，安卓正式包启用原生库压缩。\n- **长时间多会话占用更低。** 终端画布、回滚缓冲、Markdown 解析线程和缓存会分阶段释放，减少后台内存压力，降低多会话运行时的卡顿风险。\n\n### 修复\n\n- 修复外部 MCP 递归删除遇到符号链接时误删目标目录的问题。\n\n## 移动端\n\n### 新功能\n\n- **手机现在可以直接运行本机 Linux 环境。** 可从手机连接、打开终端和 Agent，环境状态、占用空间和会话标签会保留，主应用退出后后台任务也会跟着收尾。\n- **手机、Linux 环境和服务器之间可以直接浏览与传文件。** 支持从文件管理器选择文件交给其他应用查看，下载、复制和传输进度入口更清楚。\n\n### 修复\n\n- 修复安卓本机 Linux 环境无法恢复连接、会话标签丢失的问题。\n- 修复移动端文件选择模式侧滑返回后状态异常的问题。\n- 修复 SFTP 文件夹上传取消或失败后留下本地临时压缩包的问题。\n\n## 桌面端\n\n### 修复\n\n- 修复 Windows 在按键松开与窗口失焦同时发生时可能卡死的问题。\n- 修复桌面文件编辑器保存后意外关闭窗口的问题。"
   },
   "notes": "## 桌面端 + 移动端\n\n### 新功能\n\n- **对话和长期记忆支持按行双向同步。** 可分别选择同步对话与记忆、机密数据，设备列表会显示同步范围，新设备加入时能看到分段进度。\n- **历史会话支持搜索、浏览和继续对话。** 桌面端和手机端都可以按标题、日期定位记录，查看旧消息后直接接着聊。\n- **新增素白和墨黑界面预设。** 桌面工作区、手机界面、终端和设置页统一采用单色布局，侧栏收起后仍可导航；设置里可选择系统字体并即时预览。\n- **Agent 计划和子 Agent 交接流程更完整。** 计划有验收标准，子 Agent 可以把结果交回主 Agent 后继续安排，长作业等待时不会反复空转。\n\n### 优化\n\n- **同步追平更快。** 多设备落后较多时，批量并发拉取并减少空等，缩短同步完成时间。\n- **更新下载更稳定。** 会并发试读多个镜像，慢分段可自动切换到更快的线路并保留已下载内容。\n- **桌面和安卓安装包更小。** 终端字体改为 WOFF2，按平台去除重复资源，安卓正式包启用原生库压缩。\n- **长时间多会话占用更低。** 终端画布、回滚缓冲、Markdown 解析线程和缓存会分阶段释放，减少后台内存压力，降低多会话运行时的卡顿风险。\n\n### 修复\n\n- 修复外部 MCP 递归删除遇到符号链接时误删目标目录的问题。\n\n## 移动端\n\n### 新功能\n\n- **手机现在可以直接运行本机 Linux 环境。** 可从手机连接、打开终端和 Agent，环境状态、占用空间和会话标签会保留，主应用退出后后台任务也会跟着收尾。\n- **手机、Linux 环境和服务器之间可以直接浏览与传文件。** 支持从文件管理器选择文件交给其他应用查看，下载、复制和传输进度入口更清楚。\n\n### 修复\n\n- 修复安卓本机 Linux 环境无法恢复连接、会话标签丢失的问题。\n- 修复移动端文件选择模式侧滑返回后状态异常的问题。\n- 修复 SFTP 文件夹上传取消或失败后留下本地临时压缩包的问题。\n\n## 桌面端\n\n### 修复\n\n- 修复 Windows 在按键松开与窗口失焦同时发生时可能卡死的问题。\n- 修复桌面文件编辑器保存后意外关闭窗口的问题。"
