@@ -1,27 +1,27 @@
 {
-    "version": "1.17.0",
-    "release_url": "https://github.com/q541810/Marcel_ssh/releases/tag/v1.17.0",
-    "installer_url": "https://github.com/q541810/Marcel_ssh/releases/download/v1.17.0/Marcel.SSH_1.17.0_x64-setup.exe",
+  "version": "1.18.0",
+  "release_url": "https://github.com/q541810/Marcel_ssh/releases/tag/v1.18.0",
+  "installer_url": "https://github.com/q541810/Marcel_ssh/releases/download/v1.17.0/Marcel.SSH_1.17.0_x64-setup.exe",
+  "installer_mirrors": [
+    "https://fastgit.cc/https://github.com/q541810/Marcel_ssh/releases/download/v1.17.0/Marcel.SSH_1.17.0_x64-setup.exe",
+    "https://ghfast.top/https://github.com/q541810/Marcel_ssh/releases/download/v1.17.0/Marcel.SSH_1.17.0_x64-setup.exe",
+    "https://gh-proxy.com/https://github.com/q541810/Marcel_ssh/releases/download/v1.17.0/Marcel.SSH_1.17.0_x64-setup.exe"
+  ],
+  "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVRZWg2MTZZZFhKRVNDS3dzajZVeXZHazBhYkZRRUdTdlR6cklsR202T0RERWRRelJYa2ZkLzZlVEFvQWRXL0hHRG5lNCtReVZWK0w4dFRDM3FSOHNQWjhEVUVEdUUxbGdJPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk2NTU2NTE2CWZpbGU6TWFyY2VsIFNTSF8xLjE3LjBfeDY0LXNldHVwLmV4ZQo2eXVCTm5kTlp6OXZEVVl0NkxoSDd1T3J4a0cxUktzUlk0YldCcHJzaFF4VEMzNUJGb0RsVVZDcktmOFdPenlvaUlZanVmcVFLbFpHTlFtRVJGVUJCUT09Cg==",
+  "sha256": "cb83f27042ca361f38b7ee778dbe128cec56fd35ca7bc5f95e552c1e012d5335",
+  "size": 15194870,
+  "android": {
+    "version": "1.18.0",
+    "release_url": "https://github.com/q541810/Marcel_ssh/releases/tag/v1.18.0",
+    "installer_url": "https://github.com/q541810/Marcel_ssh/releases/download/v1.17.0/Marcel-SSH_1.17.0_arm64.apk",
     "installer_mirrors": [
-        "https://fastgit.cc/https://github.com/q541810/Marcel_ssh/releases/download/v1.17.0/Marcel.SSH_1.17.0_x64-setup.exe",
-        "https://ghfast.top/https://github.com/q541810/Marcel_ssh/releases/download/v1.17.0/Marcel.SSH_1.17.0_x64-setup.exe",
-        "https://gh-proxy.com/https://github.com/q541810/Marcel_ssh/releases/download/v1.17.0/Marcel.SSH_1.17.0_x64-setup.exe"
+      "https://fastgit.cc/https://github.com/q541810/Marcel_ssh/releases/download/v1.17.0/Marcel-SSH_1.17.0_arm64.apk",
+      "https://ghfast.top/https://github.com/q541810/Marcel_ssh/releases/download/v1.17.0/Marcel-SSH_1.17.0_arm64.apk",
+      "https://gh-proxy.com/https://github.com/q541810/Marcel_ssh/releases/download/v1.17.0/Marcel-SSH_1.17.0_arm64.apk"
     ],
-    "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVRZWg2MTZZZFhKRVNDS3dzajZVeXZHazBhYkZRRUdTdlR6cklsR202T0RERWRRelJYa2ZkLzZlVEFvQWRXL0hHRG5lNCtReVZWK0w4dFRDM3FSOHNQWjhEVUVEdUUxbGdJPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk2NTU2NTE2CWZpbGU6TWFyY2VsIFNTSF8xLjE3LjBfeDY0LXNldHVwLmV4ZQo2eXVCTm5kTlp6OXZEVVl0NkxoSDd1T3J4a0cxUktzUlk0YldCcHJzaFF4VEMzNUJGb0RsVVZDcktmOFdPenlvaUlZanVmcVFLbFpHTlFtRVJGVUJCUT09Cg==",
-    "sha256": "cb83f27042ca361f38b7ee778dbe128cec56fd35ca7bc5f95e552c1e012d5335",
-    "size": 15194870,
-    "android": {
-        "version": "1.17.0",
-        "release_url": "https://github.com/q541810/Marcel_ssh/releases/tag/v1.17.0",
-        "installer_url": "https://github.com/q541810/Marcel_ssh/releases/download/v1.17.0/Marcel-SSH_1.17.0_arm64.apk",
-        "installer_mirrors": [
-            "https://fastgit.cc/https://github.com/q541810/Marcel_ssh/releases/download/v1.17.0/Marcel-SSH_1.17.0_arm64.apk",
-            "https://ghfast.top/https://github.com/q541810/Marcel_ssh/releases/download/v1.17.0/Marcel-SSH_1.17.0_arm64.apk",
-            "https://gh-proxy.com/https://github.com/q541810/Marcel_ssh/releases/download/v1.17.0/Marcel-SSH_1.17.0_arm64.apk"
-        ],
-        "sha256": "bb115d8622056fdec080723907a80acf63c849171f85fc540cb99a3f8f602c48",
-        "size": 36205315,
-        "notes": "## 桌面端 + 移动端\n\n### 新功能\n\n- **模型渠道可以选 OpenAI Responses 接口了。** 以前只提供 `/v1/responses` 的渠道用不了，现在渠道设置里多了「接口协议」：默认仍是 Chat Completions，要新接口就切 Responses，选的时候直接显示请求会发到哪个地址。推理模型返回的加密思考会当成「回程票」跟着消息保存并参与同步，只在同一模型、同一渠道地址下回传；服务端不认时自动丢掉重发，不会反复被同一张废票挡住。渠道列表和手机端会标出 Responses。\n- **思考过程有独立卡片了。** 以前思维链一行行散在消息里，思考完就看不到了。现在做成推理卡：思考中自动展开，结束后收起，想回看随时点开；推理行也并进工具组，工具轮里的思考尾巴不再丢，连续工具卡不会再被劈成两组。\n- **更新提示直接告诉你这一版改了什么。** 发现新版本、后台下载完成、设置页手动检查更新，都会显示最新一版的更新说明，不用再跳发布页；更早版本给发布页入口。应用内只显示最新一版说明。\n- **搜索 API 不填 Key 也能用。** 默认改为 Keenable 官方公开接口（免 Key、按 IP 限速），Tavily 也支持不填 Key 走官方免 Key 额度；各家 Key 拆成独立槽位，换提供商不用重填。没单独设过搜索的用户升级后默认走 Keenable，自己选过的保持原样。\n- **长期记忆可以按条选「带多少」。** 每条记忆能选全文带入还是只带标题：只带标题时细节由 Agent 需要时按 id 取回。取消了字数预算，记忆再多也不会悄悄把全文降成标题、长步骤只剩一句结论；置顶和规矩类记忆恒为全文。\n- **长会话打开不再卡。** 首屏只读当前活跃段的末页，只读历史支持前后翻页，翻到旧消息还能返回；发送和压缩前自动补齐完整活跃段，不会只拿半截上下文去请求。\n\n### 优化\n\n- **同步追平快很多。** 落后几千段时按存储适配器并发读、每路 64 段一片，拉满立即下一轮，不再每批空等 60 秒；取文件预先分配读缓冲，一个中位大小的增量段从 9 次读请求降到 2 次。\n- **工具卡展开收起有了高度动画。** 点开正文不再瞬间顶出、收起不再瞬间消失，消息列表不会上下跳。\n\n### 修复\n\n- 子 agent 的子对话不再混进侧栏会话列表。\n- 外部 MCP 的 `sftp_delete` 递归删除不再跟着符号链接删光目标目录：递归进子目录前先复核是不是符号链接。"
-    },
-    "notes": "## 桌面端 + 移动端\n\n### 新功能\n\n- **模型渠道可以选 OpenAI Responses 接口了。** 以前只提供 `/v1/responses` 的渠道用不了，现在渠道设置里多了「接口协议」：默认仍是 Chat Completions，要新接口就切 Responses，选的时候直接显示请求会发到哪个地址。推理模型返回的加密思考会当成「回程票」跟着消息保存并参与同步，只在同一模型、同一渠道地址下回传；服务端不认时自动丢掉重发，不会反复被同一张废票挡住。渠道列表和手机端会标出 Responses。\n- **思考过程有独立卡片了。** 以前思维链一行行散在消息里，思考完就看不到了。现在做成推理卡：思考中自动展开，结束后收起，想回看随时点开；推理行也并进工具组，工具轮里的思考尾巴不再丢，连续工具卡不会再被劈成两组。\n- **更新提示直接告诉你这一版改了什么。** 发现新版本、后台下载完成、设置页手动检查更新，都会显示最新一版的更新说明，不用再跳发布页；更早版本给发布页入口。应用内只显示最新一版说明。\n- **搜索 API 不填 Key 也能用。** 默认改为 Keenable 官方公开接口（免 Key、按 IP 限速），Tavily 也支持不填 Key 走官方免 Key 额度；各家 Key 拆成独立槽位，换提供商不用重填。没单独设过搜索的用户升级后默认走 Keenable，自己选过的保持原样。\n- **长期记忆可以按条选「带多少」。** 每条记忆能选全文带入还是只带标题：只带标题时细节由 Agent 需要时按 id 取回。取消了字数预算，记忆再多也不会悄悄把全文降成标题、长步骤只剩一句结论；置顶和规矩类记忆恒为全文。\n- **长会话打开不再卡。** 首屏只读当前活跃段的末页，只读历史支持前后翻页，翻到旧消息还能返回；发送和压缩前自动补齐完整活跃段，不会只拿半截上下文去请求。\n\n### 优化\n\n- **同步追平快很多。** 落后几千段时按存储适配器并发读、每路 64 段一片，拉满立即下一轮，不再每批空等 60 秒；取文件预先分配读缓冲，一个中位大小的增量段从 9 次读请求降到 2 次。\n- **工具卡展开收起有了高度动画。** 点开正文不再瞬间顶出、收起不再瞬间消失，消息列表不会上下跳。\n\n### 修复\n\n- 子 agent 的子对话不再混进侧栏会话列表。\n- 外部 MCP 的 `sftp_delete` 递归删除不再跟着符号链接删光目标目录：递归进子目录前先复核是不是符号链接。"
+    "sha256": "bb115d8622056fdec080723907a80acf63c849171f85fc540cb99a3f8f602c48",
+    "size": 36205315,
+    "notes": "## 桌面端 + 移动端\n\n### 新功能\n\n- **对话和长期记忆支持按行双向同步。** 可分别选择同步对话与记忆、机密数据，设备列表会显示同步范围，新设备加入时能看到分段进度。\n- **历史会话支持搜索、浏览和继续对话。** 桌面端和手机端都可以按标题、日期定位记录，查看旧消息后直接接着聊。\n- **新增素白和墨黑界面预设。** 桌面工作区、手机界面、终端和设置页统一采用单色布局，侧栏收起后仍可导航；设置里可选择系统字体并即时预览。\n- **Agent 计划和子 Agent 交接流程更完整。** 计划有验收标准，子 Agent 可以把结果交回主 Agent 后继续安排，长作业等待时不会反复空转。\n\n### 优化\n\n- **同步追平更快。** 多设备落后较多时，批量并发拉取并减少空等，缩短同步完成时间。\n- **更新下载更稳定。** 会并发试读多个镜像，慢分段可自动切换到更快的线路并保留已下载内容。\n- **桌面和安卓安装包更小。** 终端字体改为 WOFF2，按平台去除重复资源，安卓正式包启用原生库压缩。\n- **长时间多会话占用更低。** 终端画布、回滚缓冲、Markdown 解析线程和缓存会分阶段释放，减少后台内存压力，降低多会话运行时的卡顿风险。\n\n### 修复\n\n- 修复外部 MCP 递归删除遇到符号链接时误删目标目录的问题。\n\n## 移动端\n\n### 新功能\n\n- **手机现在可以直接运行本机 Linux 环境。** 可从手机连接、打开终端和 Agent，环境状态、占用空间和会话标签会保留，主应用退出后后台任务也会跟着收尾。\n- **手机、Linux 环境和服务器之间可以直接浏览与传文件。** 支持从文件管理器选择文件交给其他应用查看，下载、复制和传输进度入口更清楚。\n\n### 修复\n\n- 修复安卓本机 Linux 环境无法恢复连接、会话标签丢失的问题。\n- 修复移动端文件选择模式侧滑返回后状态异常的问题。\n- 修复 SFTP 文件夹上传取消或失败后留下本地临时压缩包的问题。\n\n## 桌面端\n\n### 修复\n\n- 修复 Windows 在按键松开与窗口失焦同时发生时可能卡死的问题。\n- 修复桌面文件编辑器保存后意外关闭窗口的问题。"
+  },
+  "notes": "## 桌面端 + 移动端\n\n### 新功能\n\n- **对话和长期记忆支持按行双向同步。** 可分别选择同步对话与记忆、机密数据，设备列表会显示同步范围，新设备加入时能看到分段进度。\n- **历史会话支持搜索、浏览和继续对话。** 桌面端和手机端都可以按标题、日期定位记录，查看旧消息后直接接着聊。\n- **新增素白和墨黑界面预设。** 桌面工作区、手机界面、终端和设置页统一采用单色布局，侧栏收起后仍可导航；设置里可选择系统字体并即时预览。\n- **Agent 计划和子 Agent 交接流程更完整。** 计划有验收标准，子 Agent 可以把结果交回主 Agent 后继续安排，长作业等待时不会反复空转。\n\n### 优化\n\n- **同步追平更快。** 多设备落后较多时，批量并发拉取并减少空等，缩短同步完成时间。\n- **更新下载更稳定。** 会并发试读多个镜像，慢分段可自动切换到更快的线路并保留已下载内容。\n- **桌面和安卓安装包更小。** 终端字体改为 WOFF2，按平台去除重复资源，安卓正式包启用原生库压缩。\n- **长时间多会话占用更低。** 终端画布、回滚缓冲、Markdown 解析线程和缓存会分阶段释放，减少后台内存压力，降低多会话运行时的卡顿风险。\n\n### 修复\n\n- 修复外部 MCP 递归删除遇到符号链接时误删目标目录的问题。\n\n## 移动端\n\n### 新功能\n\n- **手机现在可以直接运行本机 Linux 环境。** 可从手机连接、打开终端和 Agent，环境状态、占用空间和会话标签会保留，主应用退出后后台任务也会跟着收尾。\n- **手机、Linux 环境和服务器之间可以直接浏览与传文件。** 支持从文件管理器选择文件交给其他应用查看，下载、复制和传输进度入口更清楚。\n\n### 修复\n\n- 修复安卓本机 Linux 环境无法恢复连接、会话标签丢失的问题。\n- 修复移动端文件选择模式侧滑返回后状态异常的问题。\n- 修复 SFTP 文件夹上传取消或失败后留下本地临时压缩包的问题。\n\n## 桌面端\n\n### 修复\n\n- 修复 Windows 在按键松开与窗口失焦同时发生时可能卡死的问题。\n- 修复桌面文件编辑器保存后意外关闭窗口的问题。"
 }

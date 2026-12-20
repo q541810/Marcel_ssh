@@ -1,6 +1,6 @@
 [package]
 name = "marcel-ssh"
-version = "1.17.1"
+version = "1.18.0"
 edition = "2021"
 description = "AI-Native SSH Client with Autonomous Agent Operations"
 rust-version = "1.90"
