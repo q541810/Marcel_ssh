@@ -917,7 +917,7 @@ export default function App() {
                 : ''
           }`}
         >
-          <div className="mono-rail-wrap" data-expanded={effectiveSidebarOpen}>
+          <div className="mono-rail-wrap">
             <NavRail activeId={activeId} onChange={handleNavChange} />
 
             <aside

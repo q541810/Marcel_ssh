@@ -1,12 +1,5 @@
-.mono-rail-wrap {
-  display: contents;
-}
-.mono-logo,
-.mono-host-icon,
-.mono-nav-name {
-  display: none;
-}
-html[data-marcel-preset^='mono-'] {
+/* A 版布局独立于配色。终端、设置和手机共用这一套排版和工作区元素。 */
+html[data-marcel-platform] {
   --text-body: 14px;
   --text-read: 15px;
   --text-read--line-height: 1.76;
@@ -15,27 +8,6 @@ html[data-marcel-preset^='mono-'] {
   & .mono-host-icon {
     display: block;
     flex-shrink: 0;
-  }
-  & .mono-logo {
-    display: block;
-    width: 21px;
-    height: 21px;
-    filter: grayscale(1);
-    border-radius: 6px;
-  }
-  & header:has(.mono-logo) {
-    background: var(--color-surface-sunken);
-    height: 44px;
-    padding: 0 6px;
-  }
-  & header:has(.mono-logo) h1 {
-    color: var(--color-fg);
-    font-size: 15px;
-    letter-spacing: -0.45px;
-    font-weight: 630;
-  }
-  & header:has(.mono-logo) + div {
-    padding-top: 44px;
   }
   & .mono-switch {
     width: 30px;
@@ -48,65 +20,8 @@ html[data-marcel-preset^='mono-'] {
   & .mono-switch:hover {
     background: var(--color-fill-soft);
   }
-  & .mono-rail-wrap[data-expanded='true'] {
-    display: flex;
-    flex: none;
-    position: relative;
-    min-width: 0;
-  }
-  & .mono-rail-wrap[data-expanded='true'] > nav {
-    position: absolute;
-    bottom: 0;
-    left: 0;
-    right: 1px;
-    z-index: 1;
-    display: flex;
-    align-items: stretch;
-    width: auto;
-    border: 0;
-    padding: 8px 12px 14px;
-    gap: 5px;
-  }
-  & .mono-rail-wrap[data-expanded='true'] > nav > div:first-child {
-    flex-direction: row;
-    overflow: auto;
-    scrollbar-width: none;
-    color: var(--color-fg-secondary);
-  }
-  & .mono-rail-wrap[data-expanded='true'] > nav > div:first-child button {
-    height: 32px;
-    width: auto;
-    flex: 1 0 40px;
-  }
-  & .mono-rail-wrap[data-expanded='true'] > nav > div:nth-child(2) {
-    gap: 1px;
-  }
-  & .mono-rail-wrap[data-expanded='true'] > nav > div:nth-child(2) button {
-    width: 100%;
-    height: 35px;
-    justify-content: flex-start;
-    padding: 0 12px;
-    gap: 12px;
-    color: var(--color-fg);
-  }
-  & .mono-rail-wrap[data-expanded='true'] > nav button > svg {
-    width: 17px;
-    height: 17px;
-    stroke-width: 1.6;
-  }
-  & .mono-rail-wrap[data-expanded='true'] > nav > div:nth-child(2) .mono-nav-name {
-    display: block;
-    font-size: var(--text-body);
-  }
-  & .mono-rail-wrap[data-expanded='true'] > nav button > span.absolute:first-child {
-    display: none;
-  }
-  & .mono-rail-wrap[data-expanded='true'] > aside {
-    background: var(--color-surface-sunken);
-    padding-bottom: 170px;
-    border-color: transparent;
-  }
   & [data-region='sessions'] {
+    container: connections / inline-size;
     padding: 8px 5px 0;
   }
   & [data-region='sessions'] > div:first-child {
@@ -132,9 +47,6 @@ html[data-marcel-preset^='mono-'] {
     padding-inline: 11px;
     border-radius: 10px;
   }
-  & [data-conn-id] > div {
-    gap: 11px;
-  }
   & [data-conn-id] .status-dot {
     order: 2;
     margin-left: auto;
@@ -146,9 +58,6 @@ html[data-marcel-preset^='mono-'] {
   & [data-conn-id] .status-dot[data-status='disconnected'] {
     background: transparent;
     border: 1px solid var(--color-fg-disabled);
-  }
-  & .mono-host-label {
-    display: none;
   }
   & .mono-agent-head h2 {
     font-size: var(--text-title);
@@ -190,17 +99,13 @@ html[data-marcel-preset^='mono-'] {
   & .mono-composer .agent-input button[title='发送']:disabled {
     opacity: 0.65;
   }
-  & .mono-rail-wrap [data-region='sessions'] .mono-host-icon {
-    color: var(--color-fg-secondary);
-  }
-  & .mono-rail-wrap [data-region='sessions'] [data-conn-id]:hover .mono-host-label {
-    display: block;
-  }
-  & .mono-rail-wrap [data-region='sessions'] [data-conn-id]:hover .mono-host-icon {
-    display: none;
-  }
+
   & .mono-history {
-    margin-top: 27px;
+    flex: none;
+    max-height: 45%;
+    padding: 12px 8px;
+    overflow-y: auto;
+    scrollbar-width: thin;
   }
   & .mono-history h3 {
     padding: 0 10px 6px;
@@ -228,7 +133,7 @@ html[data-marcel-preset^='mono-'] {
   }
   & .mono-tabs,
   .mono-agent-head {
-    height: 55px;
+    height: 54px;
     flex-shrink: 0;
     border-bottom: 1px solid var(--color-edge-subtle);
     align-items: center;
@@ -236,23 +141,19 @@ html[data-marcel-preset^='mono-'] {
     gap: 5px;
     background: var(--color-surface);
   }
-  & .mono-tabs > div {
-    gap: 4px;
-  }
   & .mono-tabs .group {
-    border-radius: 10px;
-    height: 34px;
+    border-radius: 11px;
+    height: 36px;
+    padding-inline: 13px;
     font-size: 13px;
   }
   & .mono-tabs .group.bg-surface {
     background: var(--color-surface-raised);
     font-weight: 550;
+    box-shadow: var(--shadow-raised);
   }
   & .mono-tabs .status-dot[data-status='connected'] {
     display: none;
-  }
-  & .mono-agent-head {
-    padding-inline: 20px;
   }
   & [data-region='terminal'] {
     container: terminal / size;
@@ -260,18 +161,18 @@ html[data-marcel-preset^='mono-'] {
     min-width: 0;
   }
   & .mono-screen {
-    inset: 16px 12px 6px clamp(14px, 4cqw, 32px);
+    inset: 22px 28px 12px;
   }
   & .mono-banner {
-    height: clamp(94px, 17cqh, 150px);
+    height: clamp(82px, 13cqh, 116px);
     display: flex;
     align-items: center;
-    padding-left: clamp(14px, 4cqw, 32px);
+    padding-inline: clamp(28px, 4cqw, 56px);
     justify-content: space-between;
     gap: 12px;
   }
   & .mono-banner + .mono-screen {
-    top: calc(clamp(94px, 17cqh, 150px) + 6px);
+    top: calc(clamp(82px, 13cqh, 116px) + 8px);
   }
   & .mono-banner > div {
     min-width: 0;
@@ -284,7 +185,7 @@ html[data-marcel-preset^='mono-'] {
     white-space: nowrap;
   }
   & .mono-banner strong {
-    font-size: clamp(18px, 3.4cqw, 24px);
+    font-size: clamp(20px, 2.8cqw, 28px);
     font-weight: 590;
     letter-spacing: -0.045em;
   }
@@ -393,28 +294,8 @@ html[data-marcel-preset^='mono-'] {
     corner-shape: round;
     text-wrap: balance;
   }
-}
-@media (max-height: 580px) {
-  html[data-marcel-preset^='mono-'] .mono-rail-wrap[data-expanded='true'] > nav > div:nth-child(2) {
-    flex-direction: row;
-  }
-  html[data-marcel-preset^='mono-']
-    .mono-rail-wrap[data-expanded='true']
-    > nav
-    > div:nth-child(2)
-    .mono-nav-name {
-    display: none;
-  }
-  html[data-marcel-preset^='mono-'] .mono-rail-wrap[data-expanded='true'] > aside {
-    padding-bottom: 100px;
-  }
-}
-
-.mono-tab-line {
-  display: contents;
-}
-html[data-marcel-preset^='mono-'] {
   & .mono-tab-line {
+    height: 54px;
     display: flex;
     flex: none;
     align-items: center;
@@ -424,8 +305,8 @@ html[data-marcel-preset^='mono-'] {
   }
   & .mono-tabs {
     flex: 1;
-    height: 54px;
     border: 0;
+    padding: 8px 14px;
     scrollbar-width: thin;
   }
   & .mono-host-trigger {
@@ -433,8 +314,11 @@ html[data-marcel-preset^='mono-'] {
     display: inline-flex;
     align-items: center;
     gap: 6px;
-    padding: 8px 10px;
-    margin-right: 10px;
+    height: 34px;
+    padding: 8px 11px;
+    margin-right: 14px;
+    border: 1px solid transparent;
+    background: var(--color-fill-soft);
     border-radius: 10px;
     font-size: 12px;
     color: var(--color-fg-secondary);
@@ -443,6 +327,7 @@ html[data-marcel-preset^='mono-'] {
     transform: rotate(180deg);
   }
   & .mono-host-trigger:hover {
+    border-color: var(--color-edge);
     background: var(--color-state-selected);
     color: var(--color-fg);
   }
@@ -451,75 +336,10 @@ html[data-marcel-preset^='mono-'] {
     .mono-host-trigger {
     display: none;
   }
-  & .mono-rail-wrap[data-expanded='false'] > nav {
-    width: 76px;
-    padding: 12px 9px 16px;
-    border: none;
-    overflow-y: auto;
-    scrollbar-width: none;
-    gap: 16px;
+  & .mono-tabs > div {
+    align-items: center;
+    gap: 6px;
   }
-  & .mono-rail-wrap[data-expanded='false'] > nav > div {
-    width: 100%;
-    gap: 5px;
-  }
-  & .mono-rail-wrap[data-expanded='false'] > nav button {
-    height: 57px;
-    width: 100%;
-    flex: none;
-    flex-direction: column;
-    gap: 5px;
-    color: var(--color-fg-secondary);
-    border-radius: 15px;
-    background: transparent;
-    transition:
-      background-color 0.16s,
-      color 0.16s;
-  }
-  & .mono-rail-wrap[data-expanded='false'] > nav button > svg {
-    width: 19px;
-    height: 19px;
-    stroke-width: 1.6;
-  }
-  & .mono-rail-wrap[data-expanded='false'] > nav button:hover {
-    background: var(--color-state-selected);
-  }
-  & .mono-rail-wrap[data-expanded='false'] > nav button[aria-pressed='true'] {
-    background: var(--color-fg);
-    color: var(--color-surface);
-  }
-  & .mono-rail-wrap[data-expanded='false'] > nav .mono-nav-name {
-    display: block;
-    font-size: 11px;
-    font-weight: 500;
-    line-height: 1.3;
-    max-width: 54px;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-    overflow: hidden;
-  }
-  & .mono-rail-wrap[data-expanded='false'] > nav button > span.absolute:first-child {
-    display: none;
-  }
-  & .mono-rail-wrap[data-expanded='false'] > nav button .badge-pop-in {
-    top: 1px;
-    bottom: auto;
-    right: 3px;
-  }
-}
-@container terminal (height < 420px) {
-  html[data-marcel-preset^='mono-'] .mono-banner {
-    height: 54px;
-  }
-  html[data-marcel-preset^='mono-'] .mono-banner strong {
-    font-size: 16px;
-  }
-  html[data-marcel-preset^='mono-'] .mono-banner + .mono-screen {
-    top: 59px;
-  }
-}
-
-html[data-marcel-preset^='mono-'] {
   & .mono-font-preview {
     filter: grayscale(1);
     box-shadow: none;
@@ -534,9 +354,204 @@ html[data-marcel-preset^='mono-'] {
     ) {
     corner-shape: round;
   }
-  & .mono-rail-wrap[data-expanded='true'] > nav button[aria-pressed='true'] {
+}
+
+@container terminal (height < 420px) {
+  html[data-marcel-platform='desktop'] .mono-banner {
+    height: 54px;
+  }
+  html[data-marcel-platform='desktop'] .mono-banner strong {
+    font-size: 16px;
+  }
+  html[data-marcel-platform='desktop'] .mono-banner + .mono-screen {
+    top: 59px;
+  }
+}
+
+/* 导航始终独占一列，展开和收起只改变旁边的连接面板。 */
+html[data-marcel-platform='desktop'] {
+  & header:has(.mono-logo) {
+    height: 40px;
+    padding-inline: 12px 0;
+    border-bottom: 1px solid var(--color-edge-subtle);
+  }
+  & header:has(.mono-logo) h1 {
+    color: var(--color-fg);
+    font-weight: 630;
+    font-size: 14px;
+    letter-spacing: -0.2px;
+  }
+  & header:has(.mono-logo) + div {
+    padding-top: 40px;
+  }
+  & .mono-logo {
+    filter: grayscale(1);
+    width: 22px;
+    height: 22px;
+    border-radius: 6px;
+  }
+  & header:has(.mono-logo) > div:last-child > button {
+    width: 38px;
+    height: 40px;
+  }
+  & .mono-workspace {
+    background: var(--color-surface-sunken);
+  }
+  & .mono-rail-wrap {
+    display: flex;
+    flex: none;
+    align-self: stretch;
+    min-width: 0;
+  }
+  & .mono-rail-wrap > nav {
+    display: flex;
+    flex: none;
+    flex-direction: column;
+    align-items: stretch;
+    justify-content: space-between;
+    overflow-y: auto;
+    scrollbar-width: none;
+    height: 100%;
+    padding: 16px 9px 14px;
+    gap: 18px;
+    border: 0;
+    border-right: 1px solid var(--color-edge-subtle);
+    background: var(--color-surface-sunken);
+  }
+  & .mono-rail-wrap > nav > div {
+    display: flex;
+    flex-direction: column;
+    align-items: stretch;
+    width: 100%;
+    gap: 5px;
+    flex: none;
+  }
+  & .mono-rail-wrap > nav button {
+    display: flex;
+    flex: none;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    width: 100%;
+    height: 48px;
+    gap: 4px;
+    padding: 4px 2px;
+    border-radius: 13px;
+    color: var(--color-fg-tertiary);
+    background: transparent;
+    transition:
+      background-color 160ms var(--ease-standard),
+      color 160ms var(--ease-standard);
+  }
+  & .mono-rail-wrap > nav button > :is(svg, img) {
+    width: 18px;
+    height: 18px;
+    stroke-width: 1.65;
+  }
+  & .mono-rail-wrap > nav .mono-nav-name {
+    display: block;
+    max-width: 64px;
+    overflow: hidden;
+    font-size: 10px;
+    font-weight: 520;
+    line-height: 1.2;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  & .mono-rail-wrap > nav button:is(:hover, :focus-visible) {
+    color: var(--color-fg);
+    background: var(--color-fill-soft);
+  }
+  & .mono-rail-wrap > nav button[aria-pressed='true'] {
     color: var(--color-surface);
     background: var(--color-fg);
-    border-radius: 10px;
+  }
+  & .mono-rail-wrap > nav button .badge-pop-in {
+    top: 2px;
+    right: 4px;
+    bottom: auto;
+  }
+  & .mono-host-row {
+    --host-gap: 11px;
+    gap: var(--host-gap);
+  }
+  & .mono-host-row .mono-host-icon {
+    flex: 0 0 17px;
+    min-width: 0;
+    width: 17px;
+    color: var(--color-fg-secondary);
+    transition:
+      flex-basis 220ms var(--ease-standard),
+      margin-inline-end 220ms var(--ease-standard),
+      opacity 160ms var(--ease-standard),
+      transform 220ms var(--ease-standard);
+  }
+  & .mono-host-label {
+    max-width: var(--host-label-width, 0);
+    opacity: 0;
+    pointer-events: none;
+    transform: translateX(-4px);
+    transition:
+      max-width 220ms var(--ease-standard),
+      opacity 160ms var(--ease-standard),
+      transform 220ms var(--ease-standard);
+  }
+  & [data-conn-id]:is(:hover, :focus-visible) {
+    & .mono-host-icon {
+      flex-basis: 0;
+      opacity: 0;
+      margin-inline-end: calc(-1 * var(--host-gap));
+      transform: translateX(-4px);
+    }
+    & .mono-host-label {
+      max-width: var(--host-label-width, 180px);
+      opacity: 1;
+      transform: none;
+    }
+  }
+  /* 窄栏把地址放在名称下面，始终留出状态点的位置，悬停不改变拖拽行高。 */
+  @container connections (width < 260px) {
+    & .mono-host-name {
+      transition: transform 220ms var(--ease-standard);
+    }
+    & .mono-host-label {
+      --host-label-width: 100%;
+      position: absolute;
+      inset: auto 18px 2px 0;
+      line-height: 16px;
+      transform: translateY(3px);
+    }
+    & [data-conn-id]:is(:hover, :focus-visible) .mono-host-name {
+      transform: translateY(-8px);
+    }
+  }
+  @media (prefers-reduced-motion: reduce) {
+    & .mono-host-row > :is(.mono-host-icon, .mono-host-name, .mono-host-label),
+    & .mono-rail-wrap > nav button {
+      transition: none;
+    }
+  }
+  & .mono-rail-wrap > aside {
+    background: var(--color-surface-sunken);
+  }
+  & [data-region='terminal'] {
+    background: var(--color-surface);
+  }
+  & .mono-ridge {
+    width: min(42%, 34cqh);
+    margin-right: 2%;
+    opacity: 0.82;
+  }
+  & .mono-agent-head {
+    padding-inline: 22px;
+  }
+  & [data-region='agent'] {
+    background: var(--color-surface-sunken);
+  }
+  & [data-region='agent'] [data-agent-message-list] {
+    padding: 22px clamp(18px, 2.5cqw, 34px);
+  }
+  & .mono-composer {
+    padding: 12px clamp(18px, 2.5cqw, 34px) 18px;
   }
 }

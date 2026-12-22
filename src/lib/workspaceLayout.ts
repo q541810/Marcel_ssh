@@ -11,7 +11,7 @@ import type { WorkspaceLayoutSettings } from '@/lib/types';
  * Agent 去主区域，终端停进 dock。所以宽度求解只认槽位，dock 的基准宽度按当前停的面板取。
  */
 export const WORKSPACE_LAYOUT_LIMITS = {
-  navWidth: 56,
+  navWidth: 78,
   referenceWidth: 1144,
   /** 缩放系数的夹取边界：基准宽度换算显示宽度时用的就是它。 */
   scale: { min: 0.82, max: 1.35 },

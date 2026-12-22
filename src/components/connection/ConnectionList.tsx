@@ -885,6 +885,7 @@ export default function ConnectionList() {
       searchQuery={searchQuery}
       onSearchChange={setSearchQuery}
       searchPlaceholder="搜索连接..."
+      footer={!searchQuery && <MonoHistory />}
     >
       <div ref={listRef} className="space-y-3" onClick={closeContextMenu}>
         {localError && (
@@ -1068,7 +1069,7 @@ export default function ConnectionList() {
                   `}
                         >
                           <div
-                            className="flex h-full min-w-0 items-center gap-2"
+                            className="mono-host-row relative flex h-full min-w-0 items-center"
                             title={
                               conn.lastConnected
                                 ? `上次连接：${new Date(conn.lastConnected).toLocaleDateString()}`
@@ -1077,9 +1078,11 @@ export default function ConnectionList() {
                           >
                             <Server className="mono-host-icon" size={17} strokeWidth={1.6} />
                             <StatusDot status={statusByConfig.get(conn.id) ?? 'disconnected'} />
-                            <span className="min-w-0 truncate text-body text-fg">{conn.name}</span>
-                            <RemotePlatformBadge platform={conn.remotePlatform} />
-                            <span className="mono-host-label min-w-0 flex-1 truncate text-meta text-fg-tertiary">
+                            <span className="mono-host-name flex min-w-0 items-center gap-2">
+                              <span className="truncate text-body text-fg">{conn.name}</span>
+                              <RemotePlatformBadge platform={conn.remotePlatform} />
+                            </span>
+                            <span className="mono-host-label min-w-0 truncate text-meta text-fg-tertiary">
                               {formatConnLabel(conn.username, conn.host, conn.port, privacyMode)}
                             </span>
                           </div>
@@ -1095,7 +1098,6 @@ export default function ConnectionList() {
         })}
       </div>
 
-      {!searchQuery && <MonoHistory />}
       {/* Context menu */}
       {contextMenu && (
         <ContextMenu

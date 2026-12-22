@@ -9,13 +9,15 @@ import { usePrivacyMode } from '@/hooks/usePrivacyMode';
 import { formatConnLabel } from '@/lib/privacy';
 import { requestOpenAgentPanel } from '@/lib/agentPanelNav';
 import { getErrorMessage } from '@/lib/errors';
-import { MONO_THEME_PRESETS } from '@/lib/uiTheme';
-import { useMonoTheme } from '@/hooks/useUiTheme';
+import { getUiThemePreset, MONO_THEME_PRESETS } from '@/lib/uiTheme';
 import { Ridge } from './MonoTheme';
 import type { Session } from '@/lib/types';
 
 export function MonoSwitch() {
-  const current = useMonoTheme();
+  // 所有在册预设都能一键切换黑白。自定义配色只在设置页手动切换，避免误覆盖。
+  const current = useSettingsStore((s) =>
+    getUiThemePreset((s.preview?.uiTheme ?? s.settings.uiTheme).presetId),
+  );
   const update = useSettingsStore((s) => s.update);
   const [error, setError] = useState('');
   const next = current && MONO_THEME_PRESETS.find((preset) => preset.scheme !== current.scheme);
@@ -42,10 +44,6 @@ export function MonoSwitch() {
 }
 
 export function MonoHistory() {
-  return useMonoTheme() ? <RecentConversations /> : null;
-}
-
-function RecentConversations() {
   const session = useSessionStore((s) =>
     s.activeSessionId ? s.sessions[s.activeSessionId] : null,
   );
@@ -84,9 +82,7 @@ function RecentConversations() {
 const useHostView = create<{ expanded: boolean }>(() => ({ expanded: true }));
 
 export function MonoHostToggle() {
-  const mono = useMonoTheme();
   const expanded = useHostView((s) => s.expanded);
-  if (!mono) return null;
   return (
     <button
       type="button"

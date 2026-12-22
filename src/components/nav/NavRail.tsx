@@ -10,6 +10,7 @@ import {
 } from '@/stores/transferStore';
 import { registerTransferTarget } from '@/stores/transferFlyAnimation';
 import type { ViewIcon } from '@/lib/types';
+import { WORKSPACE_LAYOUT_LIMITS } from '@/lib/workspaceLayout';
 
 interface Props {
   activeId: string;
@@ -51,18 +52,8 @@ function NavButton({
       title={title}
       aria-label={title}
       aria-pressed={active}
-      className={`
-        relative flex items-center justify-center w-12 h-12 rounded-lg pressable focus-ring
-        ${
-          active
-            ? 'bg-state-selected text-indigo-400'
-            : 'text-fg-tertiary hover:text-fg hover:bg-state-soft'
-        }
-      `}
+      className="relative focus-ring"
     >
-      {active && (
-        <span className="absolute left-0 top-1/2 -translate-y-1/2 w-0.5 h-6 rounded-r bg-indigo-400" />
-      )}
       {icon}
       <span className="mono-nav-name">{title === '自定义 MCP' ? 'MCP' : title.split('（')[0]}</span>
       {badge !== undefined && badge > 0 && (
@@ -101,8 +92,8 @@ export default function NavRail({ activeId, onChange }: Props) {
   }, []);
 
   return (
-    <nav className="flex flex-col items-center justify-between w-14 flex-shrink-0 bg-surface-sunken border-r border-edge-subtle py-2">
-      <div className="flex flex-col gap-1">
+    <nav aria-label="主导航" style={{ width: WORKSPACE_LAYOUT_LIMITS.navWidth }}>
+      <div>
         {topItems.map((p) => (
           <NavButton
             key={p.id}
@@ -113,7 +104,7 @@ export default function NavRail({ activeId, onChange }: Props) {
           />
         ))}
       </div>
-      <div className="flex flex-col gap-1">
+      <div>
         <NavButton
           title="帮助"
           icon={<HelpCircle className="w-5 h-5" />}

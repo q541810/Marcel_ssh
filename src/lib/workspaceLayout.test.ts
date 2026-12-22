@@ -21,7 +21,7 @@ describe('workspaceLayout', () => {
     expect(layout.sidebarWidth).toBeGreaterThanOrEqual(WORKSPACE_LAYOUT_LIMITS.sidebar.min);
     expect(layout.dockWidth).toBeGreaterThanOrEqual(WORKSPACE_LAYOUT_LIMITS.dock.min);
     expect(layout.mainWidth).toBeGreaterThanOrEqual(WORKSPACE_LAYOUT_LIMITS.main.min);
-    expect(layout.sidebarWidth + layout.mainWidth + layout.dockWidth).toBe(1144);
+    expect(layout.sidebarWidth + layout.mainWidth + layout.dockWidth).toBe(1200 - WORKSPACE_LAYOUT_LIMITS.navWidth);
   });
 
   it('lets side columns grow on wide screens', () => {
@@ -37,7 +37,7 @@ describe('workspaceLayout', () => {
 
     expect(layout.sidebarWidth).toBe(WORKSPACE_LAYOUT_LIMITS.sidebar.min);
     expect(layout.dockWidth).toBe(0);
-    expect(layout.mainWidth).toBe(624);
+    expect(layout.mainWidth).toBe(900 - WORKSPACE_LAYOUT_LIMITS.navWidth - layout.sidebarWidth);
   });
 
   it('keeps the agent panel usable until there is no compact room', () => {
@@ -70,7 +70,7 @@ describe('workspaceLayout', () => {
       agentOpen: false,
     });
 
-    expect(layout).toEqual({ sidebarWidth: 0, mainWidth: 1544, dockWidth: 0 });
+    expect(layout).toEqual({ sidebarWidth: 0, mainWidth: 1600 - WORKSPACE_LAYOUT_LIMITS.navWidth, dockWidth: 0 });
   });
 
   it('hides side panels in exclusive view', () => {
@@ -80,7 +80,7 @@ describe('workspaceLayout', () => {
       isExclusive: true,
     });
 
-    expect(layout).toEqual({ sidebarWidth: 0, mainWidth: 1544, dockWidth: 0 });
+    expect(layout).toEqual({ sidebarWidth: 0, mainWidth: 1600 - WORKSPACE_LAYOUT_LIMITS.navWidth, dockWidth: 0 });
   });
 
   it('clamps extreme saved ratios', () => {

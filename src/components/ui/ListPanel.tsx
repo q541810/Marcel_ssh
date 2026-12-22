@@ -9,6 +9,7 @@ interface ListPanelProps {
   onSearchChange: (query: string) => void;
   searchPlaceholder?: string;
   status?: ReactNode;
+  footer?: ReactNode;
   children: ReactNode;
   /** Forwarded to the root div (e.g. `data-region`). */
   [key: string]: unknown;
@@ -22,6 +23,7 @@ export default function ListPanel({
   onSearchChange,
   searchPlaceholder = '搜索...',
   status,
+  footer,
   children,
   ...rest
 }: ListPanelProps) {
@@ -64,6 +66,7 @@ export default function ListPanel({
 
       {/* Content */}
       <div className="flex-1 overflow-y-auto p-2">{children}</div>
+      {footer}
     </div>
   );
 }
