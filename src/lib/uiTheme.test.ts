@@ -74,7 +74,7 @@ describe("normalizeUiTheme", () => {
     expect(empty.zones.bg).toBe(DEFAULT_UI_THEME_ZONES.bg);
   });
 
-  it("单色主题同步终端背景，切回旧预设退出单色布局", () => {
+  it("黑白主题同步终端背景，切回其他配色时保留真实预设标识", () => {
     for (const presetId of ["mono-light", "mono-dark", "obsidian"]) {
       const p = getUiThemePreset(presetId)!;
       applyUiTheme({ presetId, zones: p.zones }, false);
@@ -87,7 +87,7 @@ describe("normalizeUiTheme", () => {
   it("presets stay complete, unique and deliberately small", () => {
     const ids = UI_THEME_PRESETS.map((p) => p.id);
     expect(new Set(ids).size).toBe(ids.length);
-    // 保留原有主题，单色布局只对明确选择的新预设生效。
+    // 新布局仍能使用所有原有主题。
     expect(ids).toEqual([
       "obsidian",
       "daylight",
@@ -424,6 +424,21 @@ describe("applyUiTheme", () => {
       presetId: "daylight",
       zones: { ...getUiThemePreset("daylight")!.zones },
     };
+
+    it("手机在任意预设间切换都不截断底栏拖动", () => {
+      document.documentElement.dataset.marcelPlatform = "mobile";
+      try {
+        applyUiTheme(dark, false);
+        for (const preset of UI_THEME_PRESETS) {
+          applyUiTheme({ presetId: preset.id, zones: preset.zones });
+          expect(document.documentElement.dataset.marcelPreset).toBe(preset.id);
+          expect(document.documentElement.dataset.marcelTheme).toBe(preset.scheme);
+        }
+        expect(started).toHaveLength(0);
+      } finally {
+        delete document.documentElement.dataset.marcelPlatform;
+      }
+    });
 
     it("首次应用与 animate=false 不淡入；预设/明暗变了才淡入，且 DOM 写入发生在回调里", () => {
       applyUiTheme(dark, false); // 建立基线（启动首帧同款），不淡入

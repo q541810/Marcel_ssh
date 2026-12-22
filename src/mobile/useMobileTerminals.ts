@@ -16,7 +16,6 @@ import { createRemoteScrollForwarder } from '@/lib/terminalScrollGesture';
 import { resolveTerminalColors } from '@/lib/terminalTheme';
 import { useDebugStore } from '@/stores/debugStore';
 import { useSessionStore } from '@/stores/sessionStore';
-import { useMonoTheme } from '@/hooks/useUiTheme';
 import { useSettingsStore } from '@/stores/settingsStore';
 import { resolveTerminalAppearance } from './mobileSettingsModel';
 import { attachXtermMomentumScroll } from './terminalMomentum';
@@ -56,7 +55,6 @@ export function useMobileTerminals(visible: boolean) {
     () => resolveTerminalAppearance(settings, preview),
     [settings, preview],
   );
-  const mono = !!useMonoTheme();
   const zoom = useTerminalFontZoom({ onSettled: () => fit(activeInstance()) });
   const [selection, setSelection] = useState(false);
   const [hint, setHint] = useState<'copy' | 'copied' | null>(null);
@@ -132,12 +130,12 @@ export function useMobileTerminals(visible: boolean) {
     terminals.applyAppearance({
       fontSize,
       fontFamily,
-      lineHeight: mono ? 1.24 : 1,
+      lineHeight: 1.24,
       theme: resolveTerminalColors(terminalColors, lightMode),
     });
     const frame = requestAnimationFrame(() => fit(activeInstance()));
     return () => cancelAnimationFrame(frame);
-  }, [fontSize, fontFamily, terminalColors, lightMode, mono]);
+  }, [fontSize, fontFamily, terminalColors, lightMode]);
 
   useLayoutEffect(() => {
     const el = wrapper.current;

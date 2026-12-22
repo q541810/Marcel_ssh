@@ -2,7 +2,7 @@
 .mono-phone-icon {
   display: none;
 }
-html[data-marcel-preset^='mono-'] {
+html[data-marcel-platform='mobile'] {
   & [data-mobile-shell],
   & .mono-phone-term,
   & [data-region='mobile-agent'],
@@ -303,7 +303,7 @@ html[data-marcel-preset^='mono-'] {
     height: 19px;
   }
 }
-html[data-marcel-preset^='mono-'] {
+html[data-marcel-platform='mobile'] {
   & .mono-pref-header {
     border: 0;
     padding: max(14px, env(safe-area-inset-top, 0px)) 21px 12px !important;
@@ -497,7 +497,7 @@ html[data-marcel-preset^='mono-'] {
   }
 }
 @container phone-term (height < 530px) {
-  html[data-marcel-preset^='mono-'] {
+  html[data-marcel-platform='mobile'] {
     & .mono-phone-head {
       padding-block: max(5px, env(safe-area-inset-top, 0px)) 5px !important;
       min-height: 54px;
@@ -524,7 +524,7 @@ html[data-marcel-preset^='mono-'] {
   }
 }
 @media (max-width: 360px) {
-  html[data-marcel-preset^='mono-'] {
+  html[data-marcel-platform='mobile'] {
     & .mono-phone-term .mono-phone-art {
       width: 22%;
     }
@@ -537,7 +537,7 @@ html[data-marcel-preset^='mono-'] {
   }
 }
 
-html[data-marcel-preset^='mono-'] [data-region='mobile-chat-history'] {
+html[data-marcel-platform='mobile'] [data-region='mobile-chat-history'] {
   & .absolute.inset-0.bg-surface-sunken {
     background: var(--color-surface);
   }

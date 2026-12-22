@@ -1,5 +1,5 @@
 /* 浮动底栏。颜色来自当前预设，拖动只更新单个镜片和四组图标。 */
-html[data-marcel-preset^='mono-'] {
+html[data-marcel-platform='mobile'] {
   & [data-mobile-shell] {
     --dock-space: max(0px, calc(var(--tab-bar-height) - var(--ime-bottom, 0px)));
     --dock-ink: #171717;
@@ -167,7 +167,7 @@ html[data-marcel-preset^='mono-'] {
   }
 }
 @media (prefers-reduced-transparency: reduce), (prefers-contrast: more) {
-  html[data-marcel-preset^='mono-'] {
+  html[data-marcel-platform='mobile'] {
     & .mono-mobile-tabs::before {
       background: var(--color-surface-raised);
       backdrop-filter: none;
@@ -189,7 +189,7 @@ html[data-marcel-preset^='mono-'] {
   }
 }
 @media (max-height: 570px) {
-  html[data-marcel-preset^='mono-'] .mono-mobile-tabs {
+  html[data-marcel-platform='mobile'] .mono-mobile-tabs {
     --button: 44px;
     --inset: 4px;
     margin-top: 5px;
@@ -198,7 +198,7 @@ html[data-marcel-preset^='mono-'] {
 }
 
 @media (prefers-reduced-motion: no-preference) {
-  html[data-marcel-platform='mobile'][data-marcel-preset^='mono-']
+  html[data-marcel-platform='mobile']
     :is(
       [data-mobile-shell],
       .mono-phone-term,

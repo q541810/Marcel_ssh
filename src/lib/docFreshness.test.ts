@@ -25,6 +25,10 @@ const DOCS = import.meta.glob(
 
 const STALE_PHRASES: { pattern: RegExp; current: string }[] = [
   {
+    pattern: /单色布局只对明确选择的新预设生效|主题切换走\*\*从点击处扩散的圆形揭开/,
+    current: '所有配色共用 A 版布局。桌面用圆形揭开切换主题，手机用局部过渡，保留底栏的拖动手势。',
+  },
+  {
     pattern: /后台标签静默 60 秒后，把整份 xterm 缓冲|触摸、输入和画布由 .* 在挂载和唤醒时装配/,
     current: '后台画布独立释放，大回滚按隐藏和停更时间提前休眠。触摸与输入跟随终端实例。',
   },

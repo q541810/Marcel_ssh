@@ -1,11 +1,6 @@
 import { useEffect, useRef } from 'react';
 import { useSettingsStore } from '@/stores/settingsStore';
-import { applyUiTheme, getMonoPreset, normalizeUiTheme } from '@/lib/uiTheme';
-
-/** 与应用主题保持同一预览优先级，切换布局和终端行距时无需等设置写盘。 */
-export function useMonoTheme() {
-  return useSettingsStore((s) => getMonoPreset((s.preview?.uiTheme ?? s.settings.uiTheme)?.presetId));
-}
+import { applyUiTheme, normalizeUiTheme } from '@/lib/uiTheme';
 
 /**
  * 应用主题的运行时挂载点：订阅设置里的 uiTheme，变化时把分区颜色写到

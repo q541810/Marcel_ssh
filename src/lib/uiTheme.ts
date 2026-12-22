@@ -1066,10 +1066,8 @@ export function applyUiTheme(theme: UiThemeSettings, animate = true): void {
   const reduceMotion =
     typeof window.matchMedia === "function" &&
     window.matchMedia("(prefers-reduced-motion: reduce)").matches;
-  // 整页快照揭开期间 Chromium 会把手势派发给 html。手机黑白切换用局部过渡，保持底栏可拖动。
-  const liveMobile =
-    document.documentElement.dataset.marcelPlatform === "mobile" &&
-    !!getMonoPreset(theme.presetId);
+  // 整页快照揭开期间 Chromium 会把手势派发给 html。手机统一用局部过渡，保持底栏可拖动。
+  const liveMobile = document.documentElement.dataset.marcelPlatform === "mobile";
   if (
     animate &&
     changed &&

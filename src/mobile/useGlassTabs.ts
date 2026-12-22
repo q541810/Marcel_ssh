@@ -19,7 +19,7 @@ type Drag = {
 const indexOf = (id: MobileTabId) => MOBILE_TABS.findIndex((tab) => tab.id === id);
 
 // 触摸只改变镜片和图标。原来的导航仍负责显示页面、记住滚动位置和处理返回。
-export function useGlassTabs(enabled: boolean, active: MobileTabId, change: Change) {
+export function useGlassTabs(active: MobileTabId, change: Change) {
   const ref = useRef<HTMLElement>(null);
   const state = useRef({ active, change });
   const view = useRef<ReturnType<typeof mountGlass>>();
@@ -28,7 +28,7 @@ export function useGlassTabs(enabled: boolean, active: MobileTabId, change: Chan
     view.current?.select(indexOf(active));
   }, [active, change]);
   useLayoutEffect(() => {
-    if (!enabled || !ref.current) return;
+    if (!ref.current) return;
     const glass = mountGlass(ref.current, indexOf(state.current.active), (id) =>
       state.current.change(id),
     );
@@ -37,7 +37,7 @@ export function useGlassTabs(enabled: boolean, active: MobileTabId, change: Chan
       glass.dispose();
       view.current = undefined;
     };
-  }, [enabled]);
+  }, []);
   return ref;
 }
 
