@@ -27,6 +27,7 @@ import {
 } from './terminalPanelTransition';
 import { isDebugSession } from '@/lib/debugServer';
 import { resolveTerminalColors } from '@/lib/terminalTheme';
+import { useThemeSynced } from '@/hooks/useThemeSynced';
 import { useDebugStore } from '@/stores/debugStore';
 import { useTerminalFontZoom } from '@/hooks/useTerminalFontZoom';
 import { isFontZooming, wheelZoomSteps } from '@/lib/terminalFontZoom';
@@ -93,10 +94,11 @@ export default function Terminal() {
   // The debug light theme is persisted by debugStore and mirrored on <html>.
   // Resolve it here so already-mounted xterm instances repaint immediately.
   const lightMode = useDebugStore((s) => s.lightMode);
-  const terminalColors = resolveTerminalColors(
+  const nextTerminalColors = resolveTerminalColors(
     preview?.terminalColors ?? storeSettings.terminalColors ?? DEFAULT_TERMINAL_COLORS,
     lightMode,
   );
+  const terminalColors = useThemeSynced(nextTerminalColors);
 
   // Register callbacks for paste confirm and copy
   useEffect(() => {
