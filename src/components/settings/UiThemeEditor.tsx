@@ -142,8 +142,7 @@ export function UiThemeEditor({
   const [customOpen, setCustomOpen] = useState(
     value.presetId === CUSTOM_PRESET_ID,
   );
-  const [showOther, setShowOther] = useState(false);
-  const mono = !!getMonoPreset(value.presetId);
+  const [showOther, setShowOther] = useState(() => !getMonoPreset(value.presetId));
   const isCustom = value.presetId === CUSTOM_PRESET_ID;
 
   const setZone = (id: UiThemeZoneId, hex: string) => {
@@ -160,7 +159,7 @@ export function UiThemeEditor({
     const preset = UI_THEME_PRESETS.find((p) => p.id === presetId);
     if (!preset) return;
     setCustomOpen(false);
-    setShowOther(false);
+    setShowOther(!getMonoPreset(preset.id));
     onChange(
       { presetId: preset.id, zones: { ...preset.zones } },
       preset.terminal,
@@ -174,22 +173,18 @@ export function UiThemeEditor({
 
   return (
     <div className="flex flex-col gap-4">
-      {mono && (
-        <>
-          <MonoThemePair value={value.presetId} selectPreset={selectPreset} />
-          <button
-            type="button"
-            className="mono-more focus-ring"
-            aria-expanded={showOther}
-            onClick={() => setShowOther(!showOther)}
-          >
-            其他主题与自定义 <ChevronDown size={15} />
-          </button>
-        </>
-      )}
-      {(!mono || showOther) && (
+      <MonoThemePair value={value.presetId} selectPreset={selectPreset} />
+      <button
+        type="button"
+        className="mono-more focus-ring"
+        aria-expanded={showOther}
+        onClick={() => setShowOther(!showOther)}
+      >
+        其他主题与自定义 <ChevronDown size={15} />
+      </button>
+      {showOther && (
         <div className="grid grid-cols-2 gap-2 sm:grid-cols-3">
-          {UI_THEME_PRESETS.filter((p) => !mono || !getMonoPreset(p.id)).map(
+          {UI_THEME_PRESETS.filter((p) => !getMonoPreset(p.id)).map(
             (preset) => {
               const selected = value.presetId === preset.id;
               return (
@@ -264,7 +259,7 @@ export function UiThemeEditor({
         </div>
       )}
 
-      {(!mono || showOther) && customOpen && (
+      {showOther && customOpen && (
         <>
           {/* 分区编辑：中性色，按用途分「填充 / 悬停与按下 / 边框 / 文字」 */}
           <div className="rounded-xl border border-edge-subtle bg-surface/50 p-3">

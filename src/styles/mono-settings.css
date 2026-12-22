@@ -1,7 +1,4 @@
-.mono-pref-title {
-  display: none;
-}
-html[data-marcel-preset^='mono-'] {
+html[data-marcel-platform] {
   & .settings-sidebar {
     width: clamp(200px, 17vw, 252px) !important;
     border: 0;
