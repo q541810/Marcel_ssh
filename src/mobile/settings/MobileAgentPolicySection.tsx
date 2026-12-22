@@ -25,7 +25,7 @@ import MobileSheet from '../ui/MobileSheet';
 import { MobileSettingRow } from './MobileSettingRow';
 
 const inputClass =
-  'w-full rounded-lg field px-3 py-2.5 font-mono text-body text-fg disabled:opacity-40';
+  'command-preview-input w-full rounded-lg field px-3 py-2.5 font-mono text-body text-fg disabled:opacity-40';
 
 /**
  * Agent 页（手机）：安全与审批 → 用户附加指令 → 执行限制，与桌面同序。
@@ -76,7 +76,7 @@ export function MobileAgentPolicySection() {
             type="text"
             value={check.command}
             onChange={(e) => check.setCommand(e.target.value)}
-            placeholder="例如：rm -rf /tmp/test"
+            placeholder="例如：ls -la"
             aria-label="测试命令"
             autoCapitalize="off"
             autoCorrect="off"

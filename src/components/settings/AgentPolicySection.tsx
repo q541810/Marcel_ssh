@@ -138,17 +138,17 @@ export function AgentPolicySection() {
           sectionId="settings-command-policy"
           keywords={['test', '验证', '命令执行策略', 'Agent']}
         >
-          <div className="flex-1 space-y-2 min-w-0 w-80">
+          <div className="w-full min-w-0 space-y-2">
             <input
               type="text"
               value={check.command}
               onChange={(e) => check.setCommand(e.target.value)}
-              placeholder="例如：rm -rf /tmp/test"
+              placeholder="例如：ls -la"
               aria-label="测试命令"
               autoCapitalize="off"
               autoCorrect="off"
               spellCheck={false}
-              className="w-full rounded-lg field px-3 py-2 text-body font-mono text-fg"
+              className="command-preview-input w-full rounded-lg field px-3 py-2 text-body font-mono text-fg"
             />
             {check.error && <p className="text-meta text-red-400">{check.error}</p>}
             {check.results && (

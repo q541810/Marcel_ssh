@@ -1,4 +1,11 @@
 html[data-marcel-platform] {
+  /* 避免 Chromium 将连续曲率的焦点轮廓画出输入区域。 */
+  & .command-preview-input:focus-visible {
+    corner-shape: round;
+    outline: 2px solid var(--color-indigo-500);
+    outline-offset: -2px;
+    transition-property: background-color, border-color, box-shadow;
+  }
   & .settings-sidebar {
     width: clamp(200px, 17vw, 252px) !important;
     border: 0;
