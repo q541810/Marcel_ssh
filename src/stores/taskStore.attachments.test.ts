@@ -12,6 +12,7 @@ const {
   agentLoadFullActiveMessages,
   agentSaveMessageImages,
   agentSaveUserMessage,
+  agentTruncateConversation,
   agentDeleteMessageImage,
   attachStreamListener,
   attachPlanListener,
@@ -22,6 +23,7 @@ const {
   agentLoadFullActiveMessages: vi.fn<typeof import('@/lib/tauri').agentLoadFullActiveMessages>(),
   agentSaveMessageImages: vi.fn<typeof import('@/lib/tauri').agentSaveMessageImages>(),
   agentSaveUserMessage: vi.fn<typeof import('@/lib/tauri').agentSaveUserMessage>(),
+  agentTruncateConversation: vi.fn<typeof import('@/lib/tauri').agentTruncateConversation>(),
   agentDeleteMessageImage: vi.fn<typeof import('@/lib/tauri').agentDeleteMessageImage>(),
   attachStreamListener: vi.fn(),
   attachPlanListener: vi.fn(),
@@ -33,6 +35,7 @@ vi.mock('@/lib/tauri', () => ({
   agentLoadFullActiveMessages,
   agentSaveMessageImages,
   agentSaveUserMessage,
+  agentTruncateConversation,
   agentDeleteMessageImage,
 }));
 vi.mock('@/stores/agentStreamManager', () => ({
@@ -160,6 +163,40 @@ describe('taskStore 附件发送', () => {
     expect(agentSaveMessageImages).not.toHaveBeenCalled();
     expect(agentSaveUserMessage).not.toHaveBeenCalled();
   });
+
+  it.each(['completed', 'failed', 'cancelled'] as const)(
+    '任务 %s 后释放任务表里的长输入，保留原消息、计划和撤回重发能力',
+    async (status) => {
+      const userInput = makeUserInput();
+      userInput.textAttachments[0].content = 'x'.repeat(256 * 1024);
+      userInput.textAttachments[0].size = 256 * 1024;
+      const prompt = composeUserInput(userInput);
+      const taskId = await useTaskStore.getState().startTask(
+        sessionId, userInput.text, connectionId, undefined, undefined, { conversationId, userInput },
+      );
+      const plan = { taskId, currentIndex: 0, items: [] };
+      useTaskStore.getState().setPlan(taskId, plan);
+      for (const stage of ['executing', 'waiting_approval'] as const) {
+        useTaskStore.getState().updateTaskStatus(taskId, stage);
+        expect(useTaskStore.getState().tasks[taskId].prompt).toBe(prompt);
+      }
+
+      useTaskStore.getState().updateTaskStatus(taskId, status);
+      expect(useTaskStore.getState().tasks[taskId]).toMatchObject({ status, prompt: '', conversationId });
+      expect(useTaskStore.getState().getActivePlan()).toEqual(plan);
+      expect(messages()[0]).toMatchObject({ content: prompt, userInput });
+
+      agentTruncateConversation.mockResolvedValue({
+        deletedMessages: 2, planAdjusted: false, plan: null, planTaskId: null,
+      });
+      const restored = await useConversationStore.getState().rollbackToMessage(conversationId, messages()[0].id);
+      expect(restored).toMatchObject({ prompt: userInput.text, userInput });
+      await useTaskStore.getState().startTask(
+        sessionId, restored.prompt, connectionId, undefined, undefined, { conversationId, userInput: restored.userInput },
+      );
+      expect(agentStartTask.mock.calls[1][1]).toBe(prompt);
+    },
+  );
 
   it('没有元数据的旧文本保持原样，不把文件分隔符猜成附件', async () => {
     seedPreviousMessages();

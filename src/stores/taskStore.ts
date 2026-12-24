@@ -19,7 +19,7 @@ import {
 import { flushLeftoverDeltas } from "./agentStreamHandlers";
 import { conversationIsBusy, useConversationStore } from "./conversationStore";
 import { resetAutoContinues } from "./wakeBudget";
-import { isTaskBusy } from "@/lib/agentStatus";
+import { isTaskAlive, isTaskBusy } from "@/lib/agentStatus";
 import { useSettingsStore } from "./settingsStore";
 import {
   useDebugStore,
@@ -191,6 +191,12 @@ export function isPreparingTaskImages(conversationId: string): boolean {
   return preparingTaskImages.has(conversationId);
 }
 
+/** 任务列表只展示仍在进行或等待续派的任务。结束后保留计划和状态，
+ * 释放对整份输入（含附件）的引用。查看、撤回和重试仍读对话里的原消息。 */
+export function taskStatusFields(status: AgentTask["status"], prompt: string) {
+  return { status, prompt: isTaskAlive(status) ? prompt : "" };
+}
+
 const DEBUG_67_CHUNK_SIZE = 10;
 
 function waitForDebug67Chunk(speed: number): Promise<void> {
@@ -322,7 +328,7 @@ export function finalizeTaskLocally(
     for (const id of runningIds) {
       const task = tasks[id];
       if (!task) continue;
-      tasks[id] = { ...task, status };
+      tasks[id] = { ...task, ...taskStatusFields(status, task.prompt) };
       if (state.activeTaskId === id) nextActive = null;
     }
     return { tasks, activeTaskId: nextActive };
@@ -653,7 +659,7 @@ export const useTaskStore = create<TaskState>((set, get) => ({
       const task = state.tasks[taskId];
       if (!task) return state;
       return {
-        tasks: { ...state.tasks, [taskId]: { ...task, status } },
+        tasks: { ...state.tasks, [taskId]: { ...task, ...taskStatusFields(status, task.prompt) } },
       };
     });
   },

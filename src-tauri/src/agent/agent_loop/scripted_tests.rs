@@ -645,6 +645,12 @@ fn scripted_production_loop_roundtrip_reload_and_approval_cancel() {
             state.agent_tasks.read()["scripted-roundtrip"].status,
             AgentStatus::Completed
         );
+        assert_eq!(
+            state.agent_tasks.read()["scripted-roundtrip"]
+                .prompt
+                .capacity(),
+            0
+        );
         let rows = state
             .conversation_db
             .load_messages(&conversation.id)
@@ -654,6 +660,7 @@ fn scripted_production_loop_roundtrip_reload_and_approval_cancel() {
             vec!["user", "assistant", "tool", "assistant"]
         );
         assert_eq!(rows[0].turn_state.as_deref(), Some("completed"));
+        assert_eq!(rows[0].content, PROMPT);
         assert_eq!(rows[2].content, OUTPUT);
         assert!(events.lock().iter().any(|event| event["event"]
             == "agent://stream/scripted-roundtrip"
@@ -744,8 +751,15 @@ fn scripted_production_loop_roundtrip_reload_and_approval_cancel() {
             state.agent_tasks.read()["scripted-cancel"].status,
             AgentStatus::Cancelled
         );
+        assert_eq!(
+            state.agent_tasks.read()["scripted-cancel"]
+                .prompt
+                .capacity(),
+            0
+        );
         let rows = state.conversation_db.load_messages(&cancelled.id).unwrap();
         assert_eq!(rows[0].turn_state.as_deref(), Some("cancelled"));
+        assert_eq!(rows[0].content, "在审批时停止");
         assert!(events
             .lock()
             .iter()
@@ -2064,6 +2078,12 @@ fn scripted_production_loop_stream_failures_keep_history_clean() {
         assert_eq!(
             state.agent_tasks.read()["scripted-disconnect"].status,
             AgentStatus::Failed
+        );
+        assert_eq!(
+            state.agent_tasks.read()["scripted-disconnect"]
+                .prompt
+                .capacity(),
+            0
         );
         assert!(
             state.agent_tasks.read()["scripted-disconnect"]

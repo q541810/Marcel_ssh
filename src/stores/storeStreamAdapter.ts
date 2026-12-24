@@ -1,6 +1,6 @@
 import type { AgentMode, AgentStatus } from '@/lib/types';
 import { isTaskBusy } from '@/lib/agentStatus';
-import { newTaskOutputEntry, useTaskStore } from './taskStore';
+import { newTaskOutputEntry, taskStatusFields, useTaskStore } from './taskStore';
 import { useConversationStore } from './conversationStore';
 import type { StreamHandler } from './agentStreamHandlers';
 
@@ -42,9 +42,8 @@ export function createDefaultStreamHandler(): StreamHandler {
             id: task.id,
             sessionId: task.sessionId,
             conversationId: task.conversationId,
-            prompt: task.prompt,
             mode: task.mode as AgentMode,
-            status: task.status as AgentStatus,
+            ...taskStatusFields(task.status as AgentStatus, task.prompt),
             createdAt: new Date().toISOString(),
             parentTaskId: task.parentTaskId,
           },

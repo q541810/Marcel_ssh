@@ -886,7 +886,9 @@ impl AgentManager {
                 id: task_id.clone(),
                 session_id: spec.session_id.clone(),
                 conversation_id: spec.conversation_id.clone(),
-                prompt: spec.prompt.clone(),
+                // 原文已交给本轮消息，任务列表从前端取。保留字段形状，避免最近
+                // 200 个已结束任务各自再留一份正文、文本附件和 Skill 全文。
+                prompt: String::new(),
                 mode: spec.mode.clone(),
                 status: AgentStatus::Planning,
                 has_plan: false,

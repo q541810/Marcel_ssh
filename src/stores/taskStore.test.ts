@@ -524,6 +524,7 @@ describe('taskStore', () => {
       expect(toolMsg.isExecuting).toBe(true);
       expect(toolMsg.toolResult?.wasAborted).toBeUndefined();
       expect(useTaskStore.getState().tasks['task-1'].status).toBe('executing');
+      expect(useTaskStore.getState().tasks['task-1'].prompt).toBe('p');
       expect(useTaskStore.getState().tasks['task-1'].stopRequested).toBe(true);
       expect(useTaskStore.getState().tasks['task-1'].stopping).toBe(false);
       expect(useTaskStore.getState().activeTaskId).toBe('task-1');
@@ -592,7 +593,7 @@ describe('taskStore', () => {
       expect(conv2Msg.toolResult?.wasAborted).toBeUndefined();
     });
 
-    it('cascades to running subtasks: marks, unlistens and cancels them', async () => {
+    it.each(['cancelled', 'failed'] as const)('本地收尾 %s 同步释放主任务与仍在运行的子任务输入', (status) => {
       agentStopTask.mockResolvedValue(undefined);
       const mainTool: AgentMessage = {
         id: 'tool-main',
@@ -651,13 +652,11 @@ describe('taskStore', () => {
         activeTaskId: 'main-1',
       });
 
-      finalizeTaskLocally('main-1', 'cancelled');
+      finalizeTaskLocally('main-1', status);
 
       const tasks = useTaskStore.getState().tasks;
-      expect(tasks['main-1'].status).toBe('cancelled');
-      // 子任务必须同步标记 cancelled（否则后端级联取消后 Done 事件会被
-      // 残留 listener 消费，handleDone 误标 completed）
-      expect(tasks['sub-1'].status).toBe('cancelled');
+      expect(tasks['main-1']).toMatchObject({ status, prompt: '' });
+      expect(tasks['sub-1']).toMatchObject({ status, prompt: '', parentTaskId: 'main-1' });
       // 主 + 子 listener 都被清理
       expect(cleanupTaskListenersMock).toHaveBeenCalledWith('main-1');
       expect(cleanupTaskListenersMock).toHaveBeenCalledWith('sub-1');

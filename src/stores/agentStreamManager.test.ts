@@ -308,6 +308,7 @@ describe('subagent wiring', () => {
       },
     }));
     useTaskStore.getState().updateTaskStatus('sub-1', 'awaiting_parent');
+    expect(useTaskStore.getState().tasks['sub-1'].prompt).toBe('look at /etc/nginx');
 
     handleSubTaskStart(handler, 'parent-1', {
       ...base,
@@ -323,8 +324,9 @@ describe('subagent wiring', () => {
     expect(msgs[2].content).toBe('用阿里源，继续');
     expect(msgs[3].isLoading).toBe(true);
     const tasks = useTaskStore.getState().tasks;
-    expect(tasks['sub-1'].status).toBe('completed');
-    expect(tasks['sub-2']).toMatchObject({ conversationId: 'sub-conv-1', status: 'planning' });
+    expect(tasks['sub-1']).toMatchObject({ status: 'completed', prompt: '' });
+    expect(msgs[0].content).toBe('look at /etc/nginx');
+    expect(tasks['sub-2']).toMatchObject({ conversationId: 'sub-conv-1', status: 'planning', prompt: '用阿里源，继续' });
   });
 
   it.each(['收到结果后续派', '旧历史返回前续派'])('子 agent 交回后本轮已完成，%s也保留交回内容和新骨架', async (timing) => {
@@ -529,7 +531,7 @@ describe('subagent wiring', () => {
     );
 
     const taskStore = useTaskStore.getState();
-    expect(taskStore.tasks['sub-2'].status).toBe('completed');
+    expect(taskStore.tasks['sub-2']).toMatchObject({ status: 'completed', prompt: '' });
     expect(taskStore.tasks['sub-2'].parentTaskId).toBe('parent-1');
 
     const convStore = useConversationStore.getState();
@@ -555,7 +557,7 @@ describe('subagent wiring', () => {
       'p',
     );
 
-    expect(useTaskStore.getState().tasks['sub-3'].status).toBe('cancelled');
+    expect(useTaskStore.getState().tasks['sub-3']).toMatchObject({ status: 'cancelled', prompt: '' });
   });
 
   it('toolResult fallback converges terminal status for already-registered subtask', async () => {
