@@ -843,7 +843,7 @@ pub async fn agent_save_user_message(
         .and_then(|input| serde_json::to_string(input).ok());
     state
         .conversation_db
-        .save_message_with_user_input(
+        .insert_message(
             &conversation_id,
             "user",
             &content,

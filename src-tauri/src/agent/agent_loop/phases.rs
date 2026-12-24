@@ -163,8 +163,7 @@ pub(super) fn prepare_turn(
     // 唤醒轮：prompt 是系统替后台作业写的结算告知，不是用户打的字。
     let is_notice_turn = !prompt_origin.is_user_input();
     let persister = ConversationPersister::new(conv_db, conversation_id.to_string())
-        .with_prompt_origin(prompt_origin)
-        .with_user_input(user_input);
+        .with_prompt_origin(prompt_origin);
 
     // history 由后端从有序快照投影：携带 dbId 的消息对前端 store 可见
     // （db_id_known=true，自动 pressure 压缩据此收缩到前端能找到的区间末条）。
@@ -175,7 +174,7 @@ pub(super) fn prepare_turn(
     // 回合锚点：落库 user 消息并把这一行标成 running（崩溃时它就是「没收尾」
     // 的持久证据）。行 id 记到任务上——收尾在 `manager::finalize_task` 里，
     // 那里只能从任务记录拿锚点。写失败/无 user 行 → None，本回合不记录状态。
-    let turn_anchor_id = persister.begin_turn(messages);
+    let turn_anchor_id = persister.begin_turn(messages, user_input.as_ref());
     for m in &mut *messages {
         if m.db_id.is_some() {
             m.db_id_known = true;

@@ -542,7 +542,7 @@ impl ConversationDb {
         )
     }
 
-    /// 正常开轮与启动失败补写共用；旧保存入口继续传 None，保持调用契约。
+    /// 需要完整消息行时才构造返回值。
     #[allow(clippy::too_many_arguments)]
     pub fn save_message_with_user_input(
         &self,
@@ -555,6 +555,45 @@ impl ConversationDb {
         image_paths_json: Option<&str>,
         user_input_json: Option<&str>,
     ) -> RusqliteResult<StoredMessage> {
+        let (id, now) = self.insert_message(
+            conversation_id,
+            role,
+            content,
+            timestamp,
+            tool_calls_json,
+            reasoning_content,
+            image_paths_json,
+            user_input_json,
+        )?;
+        Ok(StoredMessage {
+            id,
+            conversation_id: conversation_id.to_string(),
+            role: role.to_string(),
+            content: content.to_string(),
+            timestamp: timestamp.to_string(),
+            created_at: now,
+            tool_calls_json: tool_calls_json.map(String::from),
+            reasoning_content: reasoning_content.map(String::from),
+            image_paths_json: image_paths_json.map(String::from),
+            turn_state: None,
+            user_input_json: user_input_json.map(String::from),
+            provider_output_json: None,
+        })
+    }
+
+    /// 写入和更新会话时间共用同一事务。运行中的任务只取 id，不复制正文和附件。
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn insert_message(
+        &self,
+        conversation_id: &str,
+        role: &str,
+        content: &str,
+        timestamp: &str,
+        tool_calls_json: Option<&str>,
+        reasoning_content: Option<&str>,
+        image_paths_json: Option<&str>,
+        user_input_json: Option<&str>,
+    ) -> RusqliteResult<(String, chrono::DateTime<Utc>)> {
         let now = Utc::now();
         let id = Uuid::new_v4().to_string();
         let now_str = now.to_rfc3339();
@@ -586,22 +625,8 @@ impl ConversationDb {
         )?;
         Self::touch_at(&tx, conversation_id, &now_str)?;
         tx.commit()?;
-        drop(conn);
 
-        Ok(StoredMessage {
-            id,
-            conversation_id: conversation_id.to_string(),
-            role: role.to_string(),
-            content: content.to_string(),
-            timestamp: timestamp.to_string(),
-            created_at: now,
-            tool_calls_json: tool_calls_json.map(String::from),
-            reasoning_content: reasoning_content.map(String::from),
-            image_paths_json: image_paths_json.map(String::from),
-            turn_state: None,
-            user_input_json: user_input_json.map(String::from),
-            provider_output_json: None,
-        })
+        Ok((id, now))
     }
 
     /// 把 Responses 协议的「回程票」写到一条已落库的助手消息上。

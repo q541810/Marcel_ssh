@@ -63,8 +63,6 @@ pub(crate) struct ConversationPersister {
     pub conversation_id: String,
     /// 本任务这一轮 prompt 的来源（决定 `begin_turn` 落库的 role）。
     prompt_origin: PromptOrigin,
-    /// 只随本轮 user 锚点保存的展示快照；不加入模型消息或工具输出。
-    user_input: Option<serde_json::Value>,
 }
 
 impl ConversationPersister {
@@ -73,18 +71,12 @@ impl ConversationPersister {
             conv_db,
             conversation_id,
             prompt_origin: PromptOrigin::User,
-            user_input: None,
         }
     }
 
     /// 换掉本轮 prompt 的来源（只有「唤醒轮」会用到：它的 prompt 是作业告知）。
     pub fn with_prompt_origin(mut self, origin: PromptOrigin) -> Self {
         self.prompt_origin = origin;
-        self
-    }
-
-    pub fn with_user_input(mut self, input: Option<serde_json::Value>) -> Self {
-        self.user_input = input;
         self
     }
 
@@ -121,7 +113,11 @@ impl ConversationPersister {
     /// 回合锚点——锚点是按 LLM 角色找的（这条消息在请求里就是一条 user 消息）。
     ///
     /// 返回落库行的 id（没有可落的 user 消息 → `None`）。
-    pub fn save_last_user_msg(&self, messages: &mut [LlmMessage]) -> Option<String> {
+    fn save_last_user_msg(
+        &self,
+        messages: &mut [LlmMessage],
+        user_input: Option<&serde_json::Value>,
+    ) -> Option<String> {
         if let Some(idx) = messages.iter().rposition(|m| m.role == LlmRole::User) {
             let has_images = messages[idx]
                 .image_paths
@@ -139,14 +135,12 @@ impl ConversationPersister {
                 }
             });
             // 展示协议只有前端的一份 compose/validate；后端原样持久化，模型仍读 content。
-            let user_input_json = self
-                .user_input
-                .as_ref()
+            let user_input_json = user_input
                 .filter(|_| self.prompt_origin.is_user_input())
                 .and_then(|input| serde_json::to_string(input).ok());
             let saved = self
                 .conv_db
-                .save_message_with_user_input(
+                .insert_message(
                     &self.conversation_id,
                     self.prompt_origin.db_role(),
                     &messages[idx].content,
@@ -159,9 +153,9 @@ impl ConversationPersister {
                     user_input_json.as_deref(),
                 )
                 .ok();
-            if let Some(stored) = saved {
-                messages[idx].db_id = Some(stored.id.clone());
-                return Some(stored.id);
+            if let Some((id, _)) = saved {
+                messages[idx].db_id = Some(id.clone());
+                return Some(id);
             }
         }
         None
@@ -175,8 +169,13 @@ impl ConversationPersister {
     /// 返回锚点行 id，调用方（agent loop）要把它记在任务上，收尾时才知道往
     /// 哪一行写终态（`end_turn`）。`None` = 没有可锚定的 user 行（正常不会发生
     /// ——空 prompt 且无图），本回合不记录收尾状态，前端回落按形态判定。
-    pub fn begin_turn(&self, messages: &mut [LlmMessage]) -> Option<String> {
-        let anchor_id = self.save_last_user_msg(messages)?;
+    pub fn begin_turn(
+        &self,
+        messages: &mut [LlmMessage],
+        user_input: Option<&serde_json::Value>,
+    ) -> Option<String> {
+        // 展示快照只在这里借用一次，避免整轮执行都保留文本附件。
+        let anchor_id = self.save_last_user_msg(messages, user_input)?;
         if let Err(e) = self
             .conv_db
             .begin_turn_state(&self.conversation_id, &anchor_id)
@@ -224,7 +223,7 @@ impl ConversationPersister {
             .as_ref()
             .and_then(|p| serde_json::to_string(p).ok());
         self.conv_db
-            .save_message_with_images(
+            .insert_message(
                 &self.conversation_id,
                 "tool",
                 &message.content,
@@ -232,9 +231,10 @@ impl ConversationPersister {
                 result,
                 None,
                 images.as_deref(),
+                None,
             )
             .ok()
-            .map(|saved| saved.id)
+            .map(|(id, _)| id)
     }
 
     /// 持久化一条消息；返回 DB row id（`messages.id`，压缩定位锚点）。
@@ -246,18 +246,19 @@ impl ConversationPersister {
         tool_result_json: Option<&str>,
         reasoning: Option<&str>,
     ) -> Option<String> {
-        let saved = self
-            .conv_db
-            .save_message(
+        self.conv_db
+            .insert_message(
                 &self.conversation_id,
                 role,
                 content,
                 &Utc::now().to_rfc3339(),
                 tool_result_json,
                 reasoning,
+                None,
+                None,
             )
-            .ok()?;
-        Some(saved.id)
+            .ok()
+            .map(|(id, _)| id)
     }
 
     /// 把 Responses 协议的「回程票」挂到刚落库的助手消息上（没有票就什么都不做）。
@@ -380,6 +381,35 @@ mod tests {
         )
     }
 
+    #[test]
+    fn id_only_saves_preserve_output_metadata_and_snapshot_paths() {
+        let db = std::sync::Arc::new(ConversationDb::in_memory().unwrap());
+        let conv = db.create_conversation("conn", "output").unwrap();
+        let persister = ConversationPersister::new(db.clone(), conv.id.clone());
+        let calls = tool_result_json("cmd").unwrap();
+        let body = "完整命令输出🙂\r\n".repeat(64 * 1024) + "末行无换行";
+        let assistant = persister
+            .save_msg("assistant", "准备", Some(&calls), Some("思考"))
+            .unwrap();
+        let mut tool = LlmMessage::assistant(body);
+        tool.role = LlmRole::Tool;
+        tool.image_paths = Some(vec!["conv/original.png".into()]);
+        let result = persister.save_tool_msg(&tool, Some(&calls)).unwrap();
+        let rows = db.load_messages(&conv.id).unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].id, assistant);
+        assert_eq!(rows[0].reasoning_content.as_deref(), Some("思考"));
+        assert_eq!(rows[0].tool_calls_json.as_ref(), Some(&calls));
+        assert_eq!(rows[1].id, result);
+        assert_eq!(rows[1].role, "tool");
+        assert_eq!(rows[1].content.as_bytes(), tool.content.as_bytes());
+        assert_eq!(rows[1].tool_calls_json.as_ref(), Some(&calls));
+        assert_eq!(
+            rows[1].image_paths_json.as_deref(),
+            Some(r#"["conv/original.png"]"#)
+        );
+    }
+
     /// Responses 的回程票：落库后挂上去、再读回来还在；被拒作废后内存与库里都没了。
     /// 没落库（没有 `db_id`）的消息挂不上去，是空操作。
     #[test]
@@ -425,7 +455,7 @@ mod tests {
             LlmMessage::assistant("好的"),
             LlmMessage::user("第二轮"),
         ];
-        let anchor = persister.begin_turn(&mut messages).expect("anchor");
+        let anchor = persister.begin_turn(&mut messages, None).expect("anchor");
         // 锚点 = 落库的最后一条 user 消息（回合首条 user），并回填 db_id
         assert_eq!(messages[2].db_id.as_deref(), Some(anchor.as_str()));
         let rows = db.load_messages(&conv.id).expect("load");
@@ -456,8 +486,7 @@ mod tests {
                 {"id": "f1", "name": "app.log", "content": "完整日志\n\n", "size": 14}
             ]
         });
-        let persister = ConversationPersister::new(db.clone(), conv.id.clone())
-            .with_user_input(Some(input.clone()));
+        let persister = ConversationPersister::new(db.clone(), conv.id.clone());
         let mut message = LlmMessage::user(content);
         message.image_paths = Some(vec!["images/one.png".into()]);
         let mut messages = vec![
@@ -465,7 +494,7 @@ mod tests {
             LlmMessage::assistant("好的"),
             message,
         ];
-        let anchor = persister.begin_turn(&mut messages).unwrap();
+        let anchor = persister.begin_turn(&mut messages, Some(&input)).unwrap();
         persister.end_turn(&anchor, TurnState::Completed);
         // 元数据不参与模型文本拼装，文件全文仍在 user.content，且只保存本轮 user。
         assert_eq!(messages[2].content, content);
@@ -500,12 +529,10 @@ mod tests {
         let db = std::sync::Arc::new(ConversationDb::in_memory().unwrap());
         let conv = db.create_conversation("conn_1", "作业").unwrap();
         let persister = ConversationPersister::new(db.clone(), conv.id.clone())
-            .with_prompt_origin(PromptOrigin::JobNotice)
-            .with_user_input(Some(
-                serde_json::json!({"version":1,"text":"旧草稿","textAttachments":[]}),
-            ));
+            .with_prompt_origin(PromptOrigin::JobNotice);
+        let input = serde_json::json!({"version":1,"text":"旧草稿","textAttachments":[]});
         let mut messages = vec![LlmMessage::user("作业完成")];
-        persister.begin_turn(&mut messages).unwrap();
+        persister.begin_turn(&mut messages, Some(&input)).unwrap();
         let rows = db.load_messages(&conv.id).unwrap();
         assert_eq!(rows[0].role, ROLE_NOTICE);
         assert_eq!(rows[0].content, "作业完成");
@@ -521,11 +548,11 @@ mod tests {
         let persister = ConversationPersister::new(db.clone(), conv.id.clone());
 
         let mut messages = vec![LlmMessage::assistant("上一轮的收尾文本")];
-        assert!(persister.begin_turn(&mut messages).is_none());
+        assert!(persister.begin_turn(&mut messages, None).is_none());
         assert!(db.load_messages(&conv.id).expect("load").is_empty());
 
         let mut empty = vec![LlmMessage::user("")];
-        assert!(persister.begin_turn(&mut empty).is_none());
+        assert!(persister.begin_turn(&mut empty, None).is_none());
         assert!(db.load_messages(&conv.id).expect("load").is_empty());
     }
 
