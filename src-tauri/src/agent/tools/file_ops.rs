@@ -36,23 +36,44 @@ pub(crate) struct ReadView {
     pub(crate) lossy_utf8: bool,
 }
 
-#[derive(Clone)]
-pub(crate) struct DirectoryEntryView {
-    pub(crate) name: String,
-    pub(crate) kind: String,
-    pub(crate) size: u64,
-    pub(crate) permissions: u32,
-    pub(crate) permissions_text: String,
+#[derive(serde::Serialize)]
+struct DirectoryEntryView {
+    name: String,
+    kind: &'static str,
+    size: u64,
+    permissions: u32,
+    permissions_text: String,
 }
 
 pub(crate) struct DirectoryView {
-    pub(crate) body: String,
-    pub(crate) total_entries: usize,
-    pub(crate) returned_entries: usize,
-    pub(crate) offset: usize,
-    pub(crate) limit: usize,
-    pub(crate) next_offset: Option<usize>,
-    pub(crate) entries: Vec<DirectoryEntryView>,
+    body: String,
+    total_entries: usize,
+    returned_entries: usize,
+    offset: usize,
+    limit: usize,
+    next_offset: Option<usize>,
+    entries: Vec<DirectoryEntryView>,
+}
+
+impl DirectoryView {
+    pub(crate) fn into_output(self, path: &str) -> ToolOutput {
+        ToolOutput::ok(
+            format!(
+                "list {} ({} of {} entries)",
+                path, self.returned_entries, self.total_entries
+            ),
+            self.body,
+        )
+        .with_metadata(json!({
+            "path": path,
+            "total_entries": self.total_entries,
+            "returned_entries": self.returned_entries,
+            "offset": self.offset,
+            "limit": self.limit,
+            "next_offset": self.next_offset,
+            "entries": self.entries
+        }))
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -96,8 +117,8 @@ pub(crate) fn with_dot_slash(path: &str) -> String {
 
 // ───────────────────── File access backend ─────────────────────
 
-/// 目录条目的原始类型（`DirectoryEntryView::kind` 由它派生）。
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+/// 声明顺序也是按名称和类型排序时的先后顺序：目录、文件、符号链接。
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
 pub(crate) enum EntryKind {
     Dir,
     File,
@@ -1101,25 +1122,7 @@ impl AgentTool for ListDirectoryTool {
 
         match SftpBackend::new(&ctx.ssh, &ctx.session_id).list(path).await {
             Ok(entries) => {
-                let entries: Vec<DirectoryEntryView> =
-                    entries.into_iter().map(entry_view).collect();
-                let view = build_directory_view(entries, offset, limit, sort_by);
-                Ok(ToolOutput::ok(
-                    format!(
-                        "list {} ({} of {} entries)",
-                        path, view.returned_entries, view.total_entries
-                    ),
-                    view.body,
-                )
-                .with_metadata(json!({
-                    "path": path,
-                    "total_entries": view.total_entries,
-                    "returned_entries": view.returned_entries,
-                    "offset": view.offset,
-                    "limit": view.limit,
-                    "next_offset": view.next_offset,
-                    "entries": directory_entries_metadata(&view.entries)
-                })))
+                Ok(build_directory_view(entries, offset, limit, sort_by).into_output(path))
             }
             Err(e) => Ok(ToolOutput::fail(format!("list {}", path), e)),
         }
@@ -1127,10 +1130,10 @@ impl AgentTool for ListDirectoryTool {
 }
 
 /// 后端原始条目 → 展示条目。kind 字符串与权限文本在这里定型，两个后端共用。
-pub(crate) fn entry_view(raw: RawEntry) -> DirectoryEntryView {
+fn entry_view(raw: RawEntry) -> DirectoryEntryView {
     DirectoryEntryView {
         name: raw.name,
-        kind: raw.kind.as_str().to_string(),
+        kind: raw.kind.as_str(),
         size: raw.size,
         permissions: raw.mode,
         permissions_text: format_permissions(raw.mode),
@@ -1262,64 +1265,55 @@ pub(crate) fn parse_directory_sort_by(sort_by: Option<&str>) -> DirectorySortBy 
 }
 
 pub(crate) fn build_directory_view(
-    mut entries: Vec<DirectoryEntryView>,
+    mut entries: Vec<RawEntry>,
     offset: usize,
     limit: usize,
     sort_by: DirectorySortBy,
 ) -> DirectoryView {
-    entries.sort_by(|a, b| match sort_by {
-        DirectorySortBy::Name => directory_kind_rank(&a.kind)
-            .cmp(&directory_kind_rank(&b.kind))
-            .then_with(|| {
-                a.name
-                    .to_ascii_lowercase()
-                    .cmp(&b.name.to_ascii_lowercase())
-            }),
-        DirectorySortBy::Size => b.size.cmp(&a.size).then_with(|| {
+    // 直接稳定排序原始条目。比较时只折叠 ASCII 字节，避免每次比较都创建两份小写文件名。
+    entries.sort_by(|a, b| {
+        let order = match sort_by {
+            DirectorySortBy::Name | DirectorySortBy::Type => a.kind.cmp(&b.kind),
+            DirectorySortBy::Size => b.size.cmp(&a.size),
+        };
+        order.then_with(|| {
             a.name
-                .to_ascii_lowercase()
-                .cmp(&b.name.to_ascii_lowercase())
-        }),
-        DirectorySortBy::Type => directory_kind_rank(&a.kind)
-            .cmp(&directory_kind_rank(&b.kind))
-            .then_with(|| {
-                a.name
-                    .to_ascii_lowercase()
-                    .cmp(&b.name.to_ascii_lowercase())
-            }),
+                .bytes()
+                .map(|c| c.to_ascii_lowercase())
+                .cmp(b.name.bytes().map(|c| c.to_ascii_lowercase()))
+        })
     });
 
     let total_entries = entries.len();
     let start = offset.min(total_entries);
-    let end = start.saturating_add(limit).min(total_entries);
 
     // 与 read_file 同理：先在 8 KB 预算内挑出真正写得出的行，`next_offset` 只推进到那里。
     // 旧实现无条件按 limit 算下一页（如 offset=200），而预算只装得下前 ~120 行，
     // 中间那批条目对模型**静默消失**。
     let mut body = String::new();
     body.push_str("TYPE       PERMISSIONS     SIZE NAME\n");
-    let mut emitted = 0usize;
-    for entry in &entries[start..end] {
+    let mut page_entries = Vec::new();
+    for entry in entries.into_iter().skip(start).take(limit).map(entry_view) {
         let line = format!(
             "{:<10} {} {:>8} {}\n",
             entry.kind, entry.permissions_text, entry.size, entry.name
         );
         if body.len() + line.len() > MAX_LIST_BYTES {
-            if emitted == 0 {
+            if page_entries.is_empty() {
                 // 单行就超预算（异常长的文件名）：至少截一段出去，保证 offset 能前进
                 body.push_str(&truncate_output(
                     line,
                     MAX_LIST_BYTES.saturating_sub(body.len()),
                 ));
-                emitted = 1;
+                page_entries.push(entry);
             }
             break;
         }
         body.push_str(&line);
-        emitted += 1;
+        page_entries.push(entry);
     }
 
-    let page_entries = entries[start..start + emitted].to_vec();
+    let emitted = page_entries.len();
     let next_offset = (start + emitted < total_entries).then_some(start + emitted);
     if emitted == 0 {
         // 空目录 / offset 越界：body 只剩表头，得说一句，别让模型去猜是哪种
@@ -1348,30 +1342,6 @@ pub(crate) fn build_directory_view(
         next_offset,
         entries: page_entries,
     }
-}
-
-fn directory_kind_rank(kind: &str) -> u8 {
-    match kind {
-        "directory" => 0,
-        "file" => 1,
-        "symlink" => 2,
-        _ => 3,
-    }
-}
-
-pub(crate) fn directory_entries_metadata(entries: &[DirectoryEntryView]) -> Vec<serde_json::Value> {
-    entries
-        .iter()
-        .map(|entry| {
-            json!({
-                "name": &entry.name,
-                "kind": &entry.kind,
-                "size": entry.size,
-                "permissions": entry.permissions,
-                "permissions_text": &entry.permissions_text
-            })
-        })
-        .collect()
 }
 
 // ────────────────────────────── tests ──────────────────────────────
@@ -1710,30 +1680,21 @@ mod tests {
         assert!(view.body.contains("non-UTF-8"), "{}", view.body);
     }
 
+    fn raw_entry(name: &str, kind: EntryKind, size: u64, mode: u32) -> RawEntry {
+        RawEntry {
+            name: name.to_string(),
+            kind,
+            size,
+            mode,
+        }
+    }
+
     #[test]
     fn build_directory_view_sorts_directories_first_and_paginates() {
         let entries = vec![
-            DirectoryEntryView {
-                name: "z.txt".to_string(),
-                kind: "file".to_string(),
-                size: 10,
-                permissions: 0o100644,
-                permissions_text: format_permissions(0o100644),
-            },
-            DirectoryEntryView {
-                name: "app".to_string(),
-                kind: "directory".to_string(),
-                size: 0,
-                permissions: 0o040755,
-                permissions_text: format_permissions(0o040755),
-            },
-            DirectoryEntryView {
-                name: "a.txt".to_string(),
-                kind: "file".to_string(),
-                size: 1,
-                permissions: 0o100644,
-                permissions_text: format_permissions(0o100644),
-            },
+            raw_entry("z.txt", EntryKind::File, 10, 0o100644),
+            raw_entry("app", EntryKind::Dir, 0, 0o040755),
+            raw_entry("a.txt", EntryKind::File, 1, 0o100644),
         ];
 
         let view = build_directory_view(entries, 0, 2, DirectorySortBy::Name);
@@ -1748,21 +1709,86 @@ mod tests {
     }
 
     #[test]
-    fn directory_entries_metadata_contains_structured_entries() {
-        let entries = vec![DirectoryEntryView {
-            name: "file.txt".to_string(),
-            kind: "file".to_string(),
-            size: 42,
-            permissions: 0o100644,
-            permissions_text: format_permissions(0o100644),
-        }];
+    fn directory_output_keeps_page_metadata_permissions_and_symlinks() {
+        let entries = vec![
+            raw_entry("链接", EntryKind::Symlink, 9, 0o120777),
+            raw_entry("file.txt", EntryKind::File, 42, 0o100644),
+            raw_entry("app", EntryKind::Dir, 0, 0o040755),
+        ];
+        let page = build_directory_view(entries, 1, 10, DirectorySortBy::Type).into_output("/test");
+        assert_eq!(page.summary, "list /test (2 of 3 entries)");
+        assert_eq!(
+            page.output,
+            "TYPE       PERMISSIONS     SIZE NAME\nfile       rw-r--r--       42 file.txt\nsymlink    rwxrwxrwx        9 链接\n"
+        );
+        assert_eq!(
+            page.metadata.unwrap(),
+            json!({
+                "path": "/test", "total_entries": 3, "returned_entries": 2,
+                "offset": 1, "limit": 10, "next_offset": null,
+                "entries": [
+                    {"name":"file.txt", "kind":"file", "size":42, "permissions":0o100644, "permissions_text":"rw-r--r--"},
+                    {"name":"链接", "kind":"symlink", "size":9, "permissions":0o120777, "permissions_text":"rwxrwxrwx"}
+                ]
+            })
+        );
+    }
 
-        let metadata = directory_entries_metadata(&entries);
+    #[test]
+    fn directory_sort_is_stable_across_pages_and_only_folds_ascii() {
+        let entries = vec![
+            raw_entry("ä", EntryKind::File, 1, 0),
+            raw_entry("a", EntryKind::File, 3, 0),
+            raw_entry("Z", EntryKind::Dir, 2, 0),
+            raw_entry("A", EntryKind::File, 3, 0),
+            raw_entry(".foo", EntryKind::Symlink, 3, 0),
+            raw_entry("Ä", EntryKind::File, 2, 0),
+        ];
+        for (order, names) in [
+            (DirectorySortBy::Name, ["Z", "a", "A", "Ä", "ä", ".foo"]),
+            (DirectorySortBy::Type, ["Z", "a", "A", "Ä", "ä", ".foo"]),
+            (DirectorySortBy::Size, [".foo", "a", "A", "Z", "Ä", "ä"]),
+        ] {
+            for (offset, name) in names.into_iter().enumerate() {
+                let page = build_directory_view(entries.clone(), offset, 1, order);
+                assert_eq!(page.entries[0].name, name);
+                assert_eq!(page.entries[0].permissions_text, "---------");
+                assert_eq!(
+                    page.next_offset,
+                    (offset + 1 < names.len()).then_some(offset + 1)
+                );
+            }
+        }
+    }
 
-        assert_eq!(metadata[0]["name"], "file.txt");
-        assert_eq!(metadata[0]["kind"], "file");
-        assert_eq!(metadata[0]["size"], 42);
-        assert_eq!(metadata[0]["permissions_text"], "rw-r--r--");
+    #[test]
+    fn directory_page_moves_names_and_keeps_long_first_entry_in_metadata() {
+        let huge = "中文".repeat(MAX_LIST_BYTES / 6 + 1);
+        let entries = vec![
+            raw_entry("next", EntryKind::File, 1, 0),
+            raw_entry(&huge, EntryKind::Dir, 1, 0),
+        ];
+        let ptr = entries[1].name.as_ptr();
+        let page = build_directory_view(entries, 0, 2, DirectorySortBy::Name);
+        assert_eq!(page.entries.len(), 1);
+        assert_eq!(page.entries[0].name.as_ptr(), ptr);
+        assert_eq!(page.entries[0].name, huge);
+        assert_eq!(page.next_offset, Some(1));
+        assert!(page.body.contains("offset=1"));
+        assert!(!page.body.contains(&huge));
+    }
+
+    #[test]
+    fn directory_page_preserves_empty_and_past_end_notices() {
+        let empty = build_directory_view(vec![], 0, 10, DirectorySortBy::Name);
+        assert!(empty.body.ends_with("[directory is empty]\n"));
+        assert!(empty.next_offset.is_none());
+        let past = build_directory_view(dir_entries(10, 6), usize::MAX, 10, DirectorySortBy::Size);
+        assert!(past
+            .body
+            .ends_with("[offset 10 is past the end of the listing (10 entries)]\n"));
+        assert_eq!(past.offset, 10);
+        assert!(past.entries.is_empty() && past.next_offset.is_none());
     }
 
     // ── 读取上限预检 ──
@@ -1944,14 +1970,13 @@ mod tests {
         assert!(past.body.contains("99"), "{}", past.body);
     }
 
-    fn dir_entries(count: usize, name_len: usize) -> Vec<DirectoryEntryView> {
+    fn dir_entries(count: usize, name_len: usize) -> Vec<RawEntry> {
         (0..count)
-            .map(|i| DirectoryEntryView {
+            .map(|i| RawEntry {
                 name: format!("file-{:04}-{}", i, "n".repeat(name_len)),
-                kind: "file".to_string(),
+                kind: EntryKind::File,
                 size: 1,
-                permissions: 0o100644,
-                permissions_text: format_permissions(0o100644),
+                mode: 0o100644,
             })
             .collect()
     }

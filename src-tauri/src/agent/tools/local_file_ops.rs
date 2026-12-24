@@ -4,7 +4,7 @@
 //! ## 与远端四个工具的关系：同一套纯逻辑，只换数据来源
 //!
 //! 分页与字节预算（[`file_ops::build_read_view`]）、目录渲染与排序
-//! （[`file_ops::build_directory_view`] / [`file_ops::entry_view`]）、匹配替换
+//! （[`file_ops::build_directory_view`]）、匹配替换
 //! （[`file_ops::resolve_edit_text`] / [`file_ops::apply_edit`]）与展示元数据
 //! （[`file_ops::build_edit_display_metadata`]）全部直接调远端同款函数，IO 走
 //! [`local_fs`]（Wave1 落地：`LocalPathPolicy` 路径安全 + 原子写 + 备份回滚 +
@@ -59,10 +59,9 @@ use serde_json::json;
 use crate::agent::risk::Disposition;
 use crate::agent::tools::file_ops::{
     apply_edit, build_directory_view, build_edit_display_metadata, build_read_view,
-    build_write_display_metadata, directory_entries_metadata, entry_view, parse_directory_sort_by,
-    parse_edit_params, resolve_edit_text, DirectoryEntryView, EditPreviewError, DEFAULT_LIST_LIMIT,
-    DEFAULT_READ_MAX_LINES, EDIT_NOT_FOUND, MAX_FILE_WRITE_BYTES, MAX_LIST_LIMIT,
-    MAX_READ_MAX_LINES,
+    build_write_display_metadata, parse_directory_sort_by, parse_edit_params, resolve_edit_text,
+    EditPreviewError, DEFAULT_LIST_LIMIT, DEFAULT_READ_MAX_LINES, EDIT_NOT_FOUND,
+    MAX_FILE_WRITE_BYTES, MAX_LIST_LIMIT, MAX_READ_MAX_LINES,
 };
 use crate::agent::tools::local_fs;
 use crate::agent::tools::{AgentTool, ToolContext, ToolOutput};
@@ -629,25 +628,7 @@ impl AgentTool for LocalListDirectoryTool {
 
         match local_fs::list(path).await {
             Ok(entries) => {
-                let entries: Vec<DirectoryEntryView> =
-                    entries.into_iter().map(entry_view).collect();
-                let view = build_directory_view(entries, offset, limit, sort_by);
-                Ok(ToolOutput::ok(
-                    format!(
-                        "list {} ({} of {} entries)",
-                        path, view.returned_entries, view.total_entries
-                    ),
-                    view.body,
-                )
-                .with_metadata(json!({
-                    "path": path,
-                    "total_entries": view.total_entries,
-                    "returned_entries": view.returned_entries,
-                    "offset": view.offset,
-                    "limit": view.limit,
-                    "next_offset": view.next_offset,
-                    "entries": directory_entries_metadata(&view.entries)
-                })))
+                Ok(build_directory_view(entries, offset, limit, sort_by).into_output(path))
             }
             Err(e) => Ok(ToolOutput::fail(format!("list {}", path), e)),
         }
