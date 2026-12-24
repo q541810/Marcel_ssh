@@ -72,11 +72,10 @@ function buildDiffRows(oldText: string, newText: string): DiffRow[] {
   let i = 0;
   while (i < changes.length) {
     const change = changes[i];
-    const lines = change.value.split('\n');
-    const cleanLines = lines[lines.length - 1] === '' ? lines.slice(0, -1) : lines;
+    const lines = splitContent(change.value);
 
     if (!change.added && !change.removed) {
-      for (const line of cleanLines) {
+      for (const line of lines) {
         rows.push({ left: line, right: line, type: 'unchanged' });
       }
       i++;
@@ -84,25 +83,23 @@ function buildDiffRows(oldText: string, newText: string): DiffRow[] {
       const nextChange = changes[i + 1];
 
       if (nextChange?.added) {
-        const addedStr = nextChange.value;
-        const addedLines = addedStr.split('\n');
-        const cleanAdded = addedLines[addedLines.length - 1] === '' ? addedLines.slice(0, -1) : addedLines;
-        const maxLen = Math.max(cleanLines.length, cleanAdded.length);
+        const addedLines = splitContent(nextChange.value);
+        const maxLen = Math.max(lines.length, addedLines.length);
 
         for (let j = 0; j < maxLen; j++) {
-          const leftLine = cleanLines[j] ?? null;
-          const rightLine = cleanAdded[j] ?? null;
+          const leftLine = lines[j] ?? null;
+          const rightLine = addedLines[j] ?? null;
           rows.push({ left: leftLine, right: rightLine, type: leftLine ? 'removed' : 'added' });
         }
         i += 2;
       } else {
-        for (const line of cleanLines) {
+        for (const line of lines) {
           rows.push({ left: line, right: null, type: 'removed' });
         }
         i++;
       }
     } else {
-      for (const line of cleanLines) {
+      for (const line of lines) {
         rows.push({ left: null, right: line, type: 'added' });
       }
       i++;
@@ -114,9 +111,7 @@ function buildDiffRows(oldText: string, newText: string): DiffRow[] {
 
 function splitContent(text: string): string[] {
   const lines = text.split('\n');
-  if (lines.length > 0 && lines[lines.length - 1] === '') {
-    return lines.slice(0, -1);
-  }
+  if (lines[lines.length - 1] === '') lines.pop();
   return lines;
 }
 
@@ -466,7 +461,7 @@ function FileDiffView({ arguments: args, metadata }: Pick<Props, 'arguments' | '
   if (fullDiffRows && fullDiffRows.length > 0) {
     let leftLine = 1;
     let rightLine = 1;
-    const matchStartSet = new Set(regionStarts);
+    let nextRegion = 0;
 
     return (
       <div className="border-t border-edge/50">
@@ -484,7 +479,7 @@ function FileDiffView({ arguments: args, metadata }: Pick<Props, 'arguments' | '
         />
         <div ref={containerRef} className="overflow-auto max-h-64 w-full text-meta leading-relaxed">
           {fullDiffRows.map((row, i) => {
-            const matchIdx = matchStartSet.has(i) ? regionStarts.indexOf(i) : undefined;
+            const matchIdx = regionStarts[nextRegion] === i ? nextRegion++ : undefined;
             const dataLine = row.left !== null ? leftLine++ : undefined;
             const afterLine = row.right !== null ? rightLine++ : undefined;
             return (
@@ -493,7 +488,7 @@ function FileDiffView({ arguments: args, metadata }: Pick<Props, 'arguments' | '
                 row={row}
                 dataLine={dataLine}
                 afterLine={afterLine}
-                dataMatch={matchIdx !== undefined && matchIdx >= 0 ? matchIdx : undefined}
+                dataMatch={matchIdx}
               />
             );
           })}

@@ -52,6 +52,40 @@ function go(label: string) {
   act(() => button!.click());
 }
 
+it.each(['write_file', 'local_write_file'] as const)('%s 只去掉末尾换行产生的空项，保留行号与原始文本', (name) => {
+  const render = (content: string) => {
+    act(() => root.render(<FileChangeView toolName={name} arguments={{ content }} />));
+    return Array.from(host.querySelectorAll('.whitespace-pre'), (line) => [
+      line.previousElementSibling?.textContent, line.textContent,
+    ]);
+  };
+  expect(render('')).toEqual([]);
+  expect(host.firstChild).toBeNull();
+  expect(render('\n')).toEqual([['1', '']]);
+  expect(render(' 首行\t\r\n\n尾行\n\n')).toEqual([
+    ['1', ' 首行\t\r'], ['2', ''], ['3', '尾行'], ['4', ''],
+  ]);
+  expect(render('尾行')).toEqual([['1', '尾行']]);
+});
+
+it('全文对照保留 CRLF 和尾部空行，增删两侧行号及各处跳转标记独立推进', () => {
+  const metadata = { before: '首\r\n旧\r\n中\n删\n尾\n\n', after: '首\r\n新\r\n加\n中\n尾\n\n' };
+  act(() => root.render(<FileChangeView toolName="edit_file" arguments={{}} metadata={metadata} />));
+  const rows = host.querySelectorAll<HTMLElement>('[data-line], [data-after-line]');
+  expect(Array.from(rows, (row) => [
+    row.dataset.line, row.dataset.afterLine, row.dataset.match,
+    ...Array.from(row.querySelectorAll('.whitespace-pre'), (line) => line.textContent),
+  ])).toEqual([
+    ['1', '1', undefined, '首\r', '首\r'],
+    ['2', '2', '0', '旧\r', '新\r'],
+    [undefined, '3', undefined, '加'],
+    ['3', '4', undefined, '中', '中'],
+    ['4', undefined, '1', '删'],
+    ['5', '5', undefined, '尾', '尾'],
+    ['6', '6', undefined, '', ''],
+  ]);
+});
+
 it.each(['edit_file', 'local_edit_file'] as const)('%s 共享片段仍能逐处跳转，重新挂载后恢复位置', (name) => {
   const hunks = [
     { startLine: 3, before: '旧内容', after: '新内容', repeat: 2 },
