@@ -14,21 +14,43 @@ use crate::util::{is_content_uri, validate_local_path};
 /// 防止误传超大文件打爆内存。图片也先检查原始文件大小，再在前端压缩。
 pub const MAX_ATTACHMENT_READ_BYTES: u64 = 10 * 1024 * 1024;
 
-/// 最多读取上限加一个字节，以便识别超限，同时约束未知大小的 SAF 流。
-async fn read_attachment_bytes(reader: impl AsyncRead + Unpin) -> Result<Vec<u8>, AppError> {
-    let mut data = Vec::new();
-    reader
-        .take(MAX_ATTACHMENT_READ_BYTES + 1)
-        .read_to_end(&mut data)
-        .await
-        .map_err(|e| AppError::Agent(format!("读取文件失败: {}", e)))?;
-    if data.len() as u64 > MAX_ATTACHMENT_READ_BYTES {
-        return Err(AppError::Agent(format!(
-            "文件过大，单文件限制为 {} MB",
-            MAX_ATTACHMENT_READ_BYTES / 1_048_576
-        )));
+/// 直接写入返回给前端的字符串。大小提示只用于预分配，SAF 流和读取期间
+/// 发生变化的普通文件都按实际字节计数，最多读到上限后的第一个字节。
+async fn read_attachment_base64(
+    reader: impl AsyncRead + Unpin,
+    size_hint: Option<u64>,
+) -> Result<(String, u64), AppError> {
+    use base64::{engine::general_purpose::STANDARD, write::EncoderStringWriter};
+    use std::io::Write;
+
+    const CHUNK: usize = 64 * 1024;
+    let hint = size_hint.map(|size| size.min(MAX_ATTACHMENT_READ_BYTES) as usize);
+    let capacity = base64::encoded_len(hint.unwrap_or(0), true).unwrap_or_default();
+    let mut encoder =
+        EncoderStringWriter::from_consumer(String::with_capacity(capacity), &STANDARD);
+    // 小文件多留一字节探测 EOF，避免恰好填满后扩容。未知长度的流先用小块试读。
+    let mut buf = vec![0; (hint.unwrap_or(1024) + 1).clamp(32, CHUNK)];
+    let mut reader = reader.take(MAX_ATTACHMENT_READ_BYTES + 1);
+    let mut size = 0;
+    let read_error = |e| AppError::Agent(format!("读取文件失败: {e}"));
+    loop {
+        let n = reader.read(&mut buf).await.map_err(read_error)?;
+        if n == 0 {
+            // 同一个编码器跨短读保留不足 3 字节的尾巴，仅在 EOF 时补齐填充。
+            return Ok((encoder.into_inner(), size));
+        }
+        size += n as u64;
+        if size > MAX_ATTACHMENT_READ_BYTES {
+            return Err(AppError::Agent(format!(
+                "文件过大，单文件限制为 {} MB",
+                MAX_ATTACHMENT_READ_BYTES / 1_048_576
+            )));
+        }
+        encoder.write_all(&buf[..n]).map_err(read_error)?;
+        if n == buf.len() && n < CHUNK {
+            buf.resize((n * 4).min(CHUNK), 0);
+        }
     }
-    Ok(data)
 }
 
 #[derive(Serialize)]
@@ -51,7 +73,10 @@ pub async fn agent_read_local_file(
     let path = validate_local_path(&path)?;
 
     // 已知大小先拒绝；读取时仍有界，覆盖大小未知和读取期间增长的文件。
-    if !is_content_uri(&path) {
+    let is_uri = is_content_uri(&path);
+    let size_hint = if is_uri {
+        None
+    } else {
         let meta = tokio::fs::metadata(&path)
             .await
             .map_err(|e| AppError::Agent(format!("读取文件信息失败: {}", e)))?;
@@ -62,26 +87,20 @@ pub async fn agent_read_local_file(
                 MAX_ATTACHMENT_READ_BYTES as f64 / 1_048_576.0
             )));
         }
-    }
+        Some(meta.len())
+    };
 
     let name = local_file_name(&path).await?;
 
-    let data = if is_content_uri(&path) {
-        let file = open_content_uri_file(&app, path, ContentOpenMode::Read).await?;
-        read_attachment_bytes(file).await?
+    let file = if is_uri {
+        open_content_uri_file(&app, path, ContentOpenMode::Read).await?
     } else {
-        let file = tokio::fs::File::open(&path)
+        tokio::fs::File::open(&path)
             .await
-            .map_err(|e| AppError::Agent(format!("读取文件失败: {}", e)))?;
-        read_attachment_bytes(file).await?
+            .map_err(|e| AppError::Agent(format!("读取文件失败: {}", e)))?
     };
-
-    use base64::{engine::general_purpose::STANDARD as B64, Engine};
-    Ok(LocalFilePayload {
-        name,
-        base64: B64.encode(&data),
-        size: data.len() as u64,
-    })
+    let (base64, size) = read_attachment_base64(file, size_hint).await?;
+    Ok(LocalFilePayload { name, base64, size })
 }
 
 /// 解析本地文件的展示名：content:// URI 查 ContentResolver DISPLAY_NAME
@@ -168,42 +187,80 @@ pub async fn agent_clipboard_paths() -> Result<Vec<ClipboardPath>, AppError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use base64::{engine::general_purpose::STANDARD, Engine};
 
     #[tokio::test]
     async fn bounded_read_accepts_empty_and_regular_text() {
-        assert!(
-            read_attachment_bytes(std::io::Cursor::new(Vec::<u8>::new()))
-                .await
-                .unwrap()
-                .is_empty()
-        );
         assert_eq!(
-            read_attachment_bytes(std::io::Cursor::new(b"port=22"))
+            read_attachment_base64(tokio::io::empty(), Some(0))
                 .await
                 .unwrap(),
-            b"port=22"
+            (String::new(), 0)
         );
+        assert_eq!(
+            read_attachment_base64(&b"port=22"[..], Some(100))
+                .await
+                .unwrap(),
+            (STANDARD.encode(b"port=22"), 7)
+        );
+    }
+
+    #[tokio::test]
+    async fn short_reads_match_one_shot_base64_across_blocks_and_padding() {
+        let bytes: Vec<_> = (0..=u8::MAX).cycle().take(65_540).collect();
+        for len in [1, 2, 3, 4, 65_535, 65_536, 65_537, 65_538, 65_539, 65_540] {
+            let input = &bytes[..len];
+            let (head, rest) = input.split_at(1);
+            let (middle, tail) = rest.split_at(rest.len().min(1));
+            for hint in [None, Some(1), Some(len as u64)] {
+                let reader = head.chain(middle).chain(tail);
+                let (encoded, size) = read_attachment_base64(reader, hint).await.unwrap();
+                assert_eq!(size, len as u64);
+                assert!(
+                    encoded == STANDARD.encode(input),
+                    "len={len}, hint={hint:?}"
+                );
+            }
+        }
     }
 
     #[tokio::test]
     async fn bounded_read_accepts_exact_limit() {
         let bytes = vec![b'x'; MAX_ATTACHMENT_READ_BYTES as usize];
-        assert_eq!(
-            read_attachment_bytes(std::io::Cursor::new(bytes))
-                .await
-                .unwrap()
-                .len(),
-            MAX_ATTACHMENT_READ_BYTES as usize
-        );
+        let (encoded, size) = read_attachment_base64(&bytes[..], Some(MAX_ATTACHMENT_READ_BYTES))
+            .await
+            .unwrap();
+        assert_eq!(size, MAX_ATTACHMENT_READ_BYTES);
+        assert!(encoded == STANDARD.encode(&bytes));
     }
 
     #[tokio::test]
-    async fn oversized_unknown_length_stream_stops_before_reading_the_remainder() {
+    async fn oversized_unknown_or_growing_stream_stops_before_reading_the_remainder() {
         let bytes = vec![b'x'; MAX_ATTACHMENT_READ_BYTES as usize + 4096];
-        let mut reader = std::io::Cursor::new(bytes);
-        let error = read_attachment_bytes(&mut reader).await.unwrap_err();
-        assert!(error.to_string().contains("单文件限制为 10 MB"));
-        assert_eq!(reader.position(), MAX_ATTACHMENT_READ_BYTES + 1);
+        for hint in [None, Some(MAX_ATTACHMENT_READ_BYTES)] {
+            let mut reader = std::io::Cursor::new(&bytes);
+            let error = read_attachment_base64(&mut reader, hint).await.unwrap_err();
+            assert!(error.to_string().contains("单文件限制为 10 MB"));
+            assert_eq!(reader.position(), MAX_ATTACHMENT_READ_BYTES + 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn read_error_after_partial_triple_is_not_a_successful_eof() {
+        struct Broken;
+        impl AsyncRead for Broken {
+            fn poll_read(
+                self: std::pin::Pin<&mut Self>,
+                _: &mut std::task::Context<'_>,
+                _: &mut tokio::io::ReadBuf<'_>,
+            ) -> std::task::Poll<std::io::Result<()>> {
+                std::task::Poll::Ready(Err(std::io::Error::other("断开")))
+            }
+        }
+
+        let reader = b"abcde".as_slice().chain(Broken);
+        let error = read_attachment_base64(reader, None).await.unwrap_err();
+        assert!(error.to_string().contains("读取文件失败: 断开"));
     }
 
     #[tokio::test]
