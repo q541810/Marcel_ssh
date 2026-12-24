@@ -10,7 +10,7 @@ use crate::agent::conversation_persister::COMPACTION_CARD_PREFIX;
 use super::messages::{messages_select_columns, read_message_page};
 use super::model::SubConversationInfo;
 use super::StoredMessage;
-use super::{escape_like, make_match_snippet};
+use super::{escape_like, make_match_snippet, search_content, snippet_lowercase};
 
 // ───────────────────── 历史回读（agent 侧只读入口） ─────────────────────
 //
@@ -393,6 +393,7 @@ impl ConversationDb {
         }
         let (fc, fr, uc, ur) = win.bindings();
         let pattern = format!("%{}%", escape_like(keyword));
+        let snippet_key = snippet_lowercase(keyword);
         let sql = format!(
             "SELECT id, role, content, timestamp FROM messages
              WHERE conversation_id = :conv
@@ -415,12 +416,12 @@ impl ConversationDb {
                         ":win_upto_rowid": ur,
                     },
                     |row| {
-                        let content: String = row.get(2)?;
+                        let content = search_content(row, 2)?;
                         Ok(HistoryHit {
                             id: row.get(0)?,
                             role: row.get(1)?,
                             timestamp: row.get(3)?,
-                            snippet: make_match_snippet(&content, keyword),
+                            snippet: make_match_snippet(content, &snippet_key),
                         })
                     },
                 )?

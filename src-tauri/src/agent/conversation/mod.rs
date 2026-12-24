@@ -853,45 +853,49 @@ fn escape_like(s: &str) -> String {
         .replace('_', "\\_")
 }
 
-/// 在匹配处前后约 50 字符截取摘要；按 Unicode 字符计。
-fn make_match_snippet(content: &str, keyword: &str) -> String {
+/// 在当前行内借用正文，保留 row.get::<_, String> 的列号、类型和 UTF-8 错误。
+fn search_content<'a>(row: &'a rusqlite::Row<'_>, index: usize) -> rusqlite::Result<&'a str> {
+    use rusqlite::{types::ValueRef, Error};
+    let value = row.get_ref(index)?;
+    let ValueRef::Text(bytes) = value else {
+        return Err(Error::InvalidColumnType(
+            index,
+            row.as_ref().column_name(index)?.to_owned(),
+            value.data_type(),
+        ));
+    };
+    std::str::from_utf8(bytes)
+        .map_err(|e| Error::FromSqlConversionFailure(index, value.data_type(), Box::new(e)))
+}
+
+fn snippet_lowercase(text: &str) -> String {
+    if text.is_ascii() {
+        return text.to_ascii_lowercase();
+    }
+    // 保持逐字符转换，str::to_lowercase 会根据上下文改变词尾的 Σ。
+    let mut lower = String::with_capacity(text.len());
+    lower.extend(text.chars().flat_map(char::to_lowercase));
+    lower
+}
+
+/// 在首个匹配处前后各取 50 字符。小写展开后的字符位置仍直接用于原文。
+fn make_match_snippet(content: &str, key_lower: &str) -> String {
     const RADIUS: usize = 50;
-    let chars: Vec<char> = content.chars().collect();
-    if chars.is_empty() {
-        return String::new();
-    }
-
-    let key_lower: Vec<char> = keyword.chars().flat_map(|c| c.to_lowercase()).collect();
-    let hay_lower: Vec<char> = chars.iter().flat_map(|c| c.to_lowercase()).collect();
-
-    let mut match_start = 0usize;
-    let mut match_len = key_lower.len().max(1);
-    let mut found = false;
-    if !key_lower.is_empty() && hay_lower.len() >= key_lower.len() {
-        for i in 0..=(hay_lower.len() - key_lower.len()) {
-            if hay_lower[i..i + key_lower.len()] == key_lower[..] {
-                match_start = i;
-                match_len = key_lower.len();
-                found = true;
-                break;
-            }
-        }
-    }
-    if !found {
-        // 回退：取开头
-        match_start = 0;
-        match_len = 0;
-    }
-
-    // hay_lower 与 chars 长度在多数语言一致；大小写扩展极少见，按 chars 下标钳制
-    let start = match_start.saturating_sub(RADIUS).min(chars.len());
-    let end = (match_start + match_len + RADIUS).min(chars.len());
-    let mut snippet: String = chars[start..end].iter().collect();
+    let lower = snippet_lowercase(content);
+    let (position, length) = lower
+        .find(key_lower)
+        .map(|offset| (lower[..offset].chars().count(), key_lower.chars().count()))
+        .unwrap_or_default();
+    let start = position.saturating_sub(RADIUS);
+    let end = position + length + RADIUS;
+    let mut chars = content.chars().skip(start);
+    let mut snippet = String::new();
     if start > 0 {
-        snippet = format!("…{}", snippet);
+        snippet.push('…');
     }
-    if end < chars.len() {
-        snippet = format!("{}…", snippet);
+    snippet.extend(chars.by_ref().take(end - start));
+    if chars.next().is_some() {
+        snippet.push('…');
     }
     snippet
 }

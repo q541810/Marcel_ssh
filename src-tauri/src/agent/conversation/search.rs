@@ -1,4 +1,7 @@
-use super::{make_match_snippet, Conversation, ConversationDb, ConversationSearchResult};
+use super::{
+    make_match_snippet, search_content, snippet_lowercase, Conversation, ConversationDb,
+    ConversationSearchResult,
+};
 use rusqlite::{named_params, OptionalExtension, Result};
 use serde::{Deserialize, Serialize};
 
@@ -78,6 +81,7 @@ impl ConversationDb {
             return Ok(vec![]);
         }
         let words: Vec<&str> = query.split_whitespace().collect();
+        let snippet_key = words.first().map(|word| snippet_lowercase(word));
         // 单词查询无需展开 JSON。所有输入都走绑定参数，% / _ / 路径分隔符按字面匹配。
         let matches = |column: &str| {
             match words.len() {
@@ -143,12 +147,13 @@ impl ConversationDb {
                     )
                 })?;
             let matched_snippet = if let Some(id) = ids.last() {
-                let content: String = snippet.query_row([id], |r| r.get(0))?;
-                if words.is_empty() {
-                    content.chars().take(110).collect()
-                } else {
-                    make_match_snippet(&content, words[0])
-                }
+                snippet.query_row([id], |r| {
+                    let content = search_content(r, 0)?;
+                    Ok(match &snippet_key {
+                        Some(key) => make_match_snippet(content, key),
+                        None => content.chars().take(110).collect(),
+                    })
+                })?
             } else {
                 String::new()
             };
@@ -177,6 +182,88 @@ impl ConversationDb {
 mod tests {
     use super::*;
     use crate::agent::conversation::test_support::create_test_db;
+
+    #[test]
+    fn snippets_keep_original_unicode_offsets_and_ellipsis() {
+        let snippet = |text: &str, key: &str| make_match_snippet(text, &snippet_lowercase(key));
+        let left = "🚀".repeat(50);
+        let right = "界".repeat(50);
+        let exact = format!("{left}ΟΣ {right}");
+        assert_eq!(snippet(&exact, "οσ "), exact);
+        assert_eq!(
+            snippet(&format!("前{exact}后"), "οσ "),
+            format!("…{exact}…")
+        );
+        // İ 小写展开为两字符。旧版用展开后的位置和长度在原文取片段。
+        let expanded = format!("İ{left}Hi{right}后尾");
+        assert_eq!(
+            snippet(&expanded, "HI"),
+            format!("…{}Hi{right}后…", "🚀".repeat(49))
+        );
+        assert_eq!(
+            snippet(&format!("İ{right}后尾"), "İ"),
+            format!("İ{right}后…")
+        );
+        assert_eq!(snippet(&format!("{}x", "İ".repeat(80)), "x"), "…");
+        assert_eq!(snippet(&exact, "无"), format!("{left}…"));
+        assert_eq!(snippet("", "a"), "");
+    }
+
+    #[test]
+    fn page_and_tool_keep_snippets_and_hit_order() {
+        let db = create_test_db();
+        let c = db.create_conversation("srv", "正文").unwrap();
+        let save = |text: &str| {
+            db.save_message(&c.id, "user", text, "2026-01-01", None, None)
+                .unwrap()
+                .id
+        };
+        let old = save("needle other");
+        let latest = save(&format!(
+            "other{}Needle{}needle",
+            "中".repeat(120),
+            "a".repeat(60)
+        ));
+        let page = db
+            .search_conversations("NEEDLE other", None, false)
+            .unwrap();
+        let expected = format!("…{}Needle{}…", "中".repeat(50), "a".repeat(50));
+        assert_eq!(page[0].matched_snippet, expected);
+        assert_eq!(page[0].snippet_index, 1);
+        assert_eq!(page[0].matched_message_ids, [old.clone(), latest.clone()]);
+        let hits = db.search_history(&c.id, "needle", None, 2).unwrap();
+        assert_eq!(hits[0].id, old);
+        assert_eq!(hits[1].id, latest);
+        assert_eq!(hits[1].snippet, expected);
+        let dates = HistorySearch {
+            from: Some("2000-01-01".into()),
+            ..Default::default()
+        };
+        let page = db.search_chat_page("", None, false, &dates).unwrap();
+        assert_eq!(
+            page[0].matched_snippet,
+            format!("other{}", "中".repeat(105))
+        );
+    }
+
+    #[test]
+    fn borrowing_preserves_column_errors() {
+        let db = create_test_db();
+        let conn = db.conn.lock().unwrap();
+        conn.query_row(
+            "SELECT x'61' AS content, 1, CAST(x'ff' AS TEXT)",
+            [],
+            |row| {
+                for index in [0, 2] {
+                    let original = row.get::<_, String>(index).unwrap_err();
+                    let borrowed = search_content(row, index).unwrap_err();
+                    assert_eq!(borrowed.to_string(), original.to_string());
+                }
+                Ok(())
+            },
+        )
+        .unwrap();
+    }
 
     #[test]
     fn titles_words_dates_and_scopes() {
