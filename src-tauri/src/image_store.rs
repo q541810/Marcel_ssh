@@ -1,5 +1,5 @@
 use std::path::{Path, PathBuf};
-use std::sync::{LazyLock, OnceLock};
+use std::sync::{Arc, LazyLock, OnceLock};
 use std::time::Duration;
 
 use base64::{engine::general_purpose::STANDARD as B64, Engine};
@@ -102,7 +102,6 @@ pub fn save_image_base64(
     save_image_bytes(conversation_id, message_id, index, &bytes)
 }
 
-/// Read image file and return `data:image/webp;base64,...` (or sniff mime).
 /// 把从别的设备拉回来的图片字节写进本机桶（路径沿用消息里的 `rel`）。
 ///
 /// 目录不存在会建；已存在就覆盖（内容寻址的 blob 保证同名同内容，覆盖是幂等的）。
@@ -120,11 +119,17 @@ pub fn read_image_bytes(rel: &str) -> Result<Vec<u8>, String> {
     std::fs::read(&path).map_err(|e| format!("read image: {}", e))
 }
 
+/// 原始字节直接编码到最终地址，不经过第二份完整的 Base64 字符串。
 pub fn read_image_data_url(rel: &str) -> Result<String, String> {
     let path = resolve_relative(rel)?;
     let bytes = std::fs::read(&path).map_err(|e| format!("read image: {}", e))?;
     let mime = guess_mime(&path, &bytes);
-    Ok(format!("data:{};base64,{}", mime, B64.encode(bytes)))
+    let mut url = format!("data:{mime};base64,");
+    let encoded_len = base64::encoded_len(bytes.len(), true).ok_or("image too large")?;
+    url.try_reserve_exact(encoded_len)
+        .map_err(|e| format!("encode image: {e}"))?;
+    B64.encode_string(bytes, &mut url);
+    Ok(url)
 }
 
 // —— data URL 的进程内 LRU ─────────────────────────────────────────────
@@ -138,7 +143,8 @@ const DATA_URL_IDLE: Duration = Duration::from_secs(5 * 60);
 
 #[derive(Default)]
 struct DataUrlLru {
-    entries: std::collections::HashMap<String, String>,
+    // 共享原 String 分配。请求仍在用的图片可正常被缓存淘汰。
+    entries: std::collections::HashMap<String, Arc<String>>,
     /// 同一空闲期下，最久未使用的图片也最先到期。尾部为最近使用。
     order: std::collections::VecDeque<(String, Instant)>,
     used_bytes: usize,
@@ -162,17 +168,17 @@ impl DataUrlLru {
         None
     }
 
-    fn get(&mut self, rel: &str) -> Option<String> {
+    fn get(&mut self, rel: &str) -> Option<Arc<String>> {
         let now = Instant::now();
         self.expire(now);
         let url = self.entries.get(rel)?;
         let pos = self.order.iter().position(|(k, _)| k == rel)?;
         let (key, _) = self.order.remove(pos)?;
         self.order.push_back((key, now + DATA_URL_IDLE));
-        Some(url.clone())
+        Some(Arc::clone(url))
     }
 
-    fn insert(&mut self, rel: String, url: String) {
+    fn insert(&mut self, rel: String, url: Arc<String>) {
         if self.entries.contains_key(&rel) {
             self.remove(&rel);
         }
@@ -213,7 +219,7 @@ impl DataUrlLru {
 
 static DATA_URL_CACHE: LazyLock<Mutex<DataUrlLru>> = LazyLock::new(Default::default);
 
-fn cache_data_url(cache: &'static Mutex<DataUrlLru>, rel: &str, url: String) {
+fn cache_data_url(cache: &'static Mutex<DataUrlLru>, rel: &str, url: Arc<String>) {
     let mut lru = cache.lock();
     lru.insert(rel.to_string(), url);
     if lru.order.is_empty() || lru.reaper.as_ref().is_some_and(|task| !task.is_finished()) {
@@ -240,12 +246,12 @@ fn cache_data_url(cache: &'static Mutex<DataUrlLru>, rel: &str, url: String) {
 
 /// 带进程内 LRU 的 [`read_image_data_url`]：命中直接回 data URL，未命中读盘
 /// 后入缓存（只缓存成功结果——读失败可能可修复，不固化）。
-pub fn read_image_data_url_cached(rel: &str) -> Result<String, String> {
+pub fn read_image_data_url_cached(rel: &str) -> Result<Arc<String>, String> {
     if let Some(url) = DATA_URL_CACHE.lock().get(rel) {
         return Ok(url);
     }
-    let url = read_image_data_url(rel)?;
-    cache_data_url(&DATA_URL_CACHE, rel, url.clone());
+    let url = Arc::new(read_image_data_url(rel)?);
+    cache_data_url(&DATA_URL_CACHE, rel, Arc::clone(&url));
     Ok(url)
 }
 
@@ -373,6 +379,24 @@ mod tests {
         assert!(!images_root().join("conv1").exists());
     }
 
+    #[test]
+    fn data_url_preserves_large_binary_payload_mime_and_padding() {
+        let _guard = test_lock();
+        let dir = tempdir().unwrap();
+        init(dir.path());
+        let mut bytes: Vec<u8> = (0..=255).cycle().take(1024 * 1024).collect();
+        bytes[..8].copy_from_slice(b"\x89PNG\r\n\x1a\n");
+        for i in 0..3 {
+            let rel = save_image_bytes("url-encoding", "image", i, &bytes).unwrap();
+            let url = read_image_data_url(&rel).unwrap();
+            let payload = url.strip_prefix("data:image/png;base64,").unwrap();
+            assert!(payload == B64.encode(&bytes));
+            assert!(B64.decode(payload).unwrap() == bytes);
+            bytes.push(0xff);
+        }
+        delete_conversation_images("url-encoding");
+    }
+
     /// LRU：第二轮不再读盘（改盘上文件内容后仍回旧 data URL 即证明没读盘）；
     /// 删除图片联动清缓存；读失败不缓存。
     #[test]
@@ -391,6 +415,7 @@ mod tests {
         std::fs::write(&abs, b"different-bytes").unwrap();
         let second = read_image_data_url_cached(&rel).unwrap();
         assert_eq!(first, second, "命中缓存必须原样返回，不重新读盘");
+        assert!(Arc::ptr_eq(&first, &second));
 
         // 删除联动：删掉后缓存失效，读失败不缓存、也不回旧值
         delete_image(&rel).unwrap();
@@ -398,6 +423,7 @@ mod tests {
         std::fs::write(&abs, b"fake-webp-bytes").unwrap();
         let third = read_image_data_url_cached(&rel).unwrap();
         assert_eq!(third, first, "重新落盘后应重读并得到一致内容");
+        assert!(!Arc::ptr_eq(&first, &third));
         delete_conversation_images("conv1");
         assert!(read_image_data_url_cached(&rel).is_err());
     }
@@ -406,14 +432,15 @@ mod tests {
     async fn data_url_cache_expires_idle_images_without_more_reads() {
         // 独立缓存和暂停时钟，不占用文件系统测试共用的全局锁。
         static CACHE: LazyLock<Mutex<DataUrlLru>> = LazyLock::new(Default::default);
-        cache_data_url(&CACHE, "a/1", "abc".into());
+        cache_data_url(&CACHE, "a/1", Arc::new("abc".into()));
         let worker = CACHE.lock().reaper.as_ref().unwrap().id();
-        cache_data_url(&CACHE, "b/2", "defgh".into());
+        cache_data_url(&CACHE, "b/2", Arc::new("defgh".into()));
         assert_eq!(CACHE.lock().reaper.as_ref().unwrap().id(), worker);
 
         let half = DATA_URL_IDLE / 2;
         tokio::time::sleep(half).await;
-        assert_eq!(CACHE.lock().get("a/1").as_deref(), Some("abc"));
+        let held = CACHE.lock().get("a/1").unwrap();
+        assert_eq!(held.as_str(), "abc");
         tokio::time::sleep(half + Duration::from_secs(1)).await;
         {
             let lru = CACHE.lock();
@@ -428,7 +455,8 @@ mod tests {
             assert_eq!(lru.used_bytes, 0);
             assert!(lru.reaper.is_none());
         }
-        cache_data_url(&CACHE, "c/3", "new".into());
+        assert_eq!(Arc::strong_count(&held), 1);
+        cache_data_url(&CACHE, "c/3", Arc::new("new".into()));
         tokio::time::sleep(DATA_URL_IDLE + Duration::from_secs(1)).await;
         assert!(CACHE.lock().reaper.is_none());
         assert!(CACHE.lock().entries.is_empty());
@@ -437,11 +465,11 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn data_url_cache_replacement_and_deletion_keep_expiry_order() {
         let mut lru = DataUrlLru::default();
-        lru.insert("a/1".into(), "first".into());
-        lru.insert("a/2".into(), "second".into());
-        lru.insert("b/1".into(), "third".into());
+        lru.insert("a/1".into(), Arc::new("first".into()));
+        lru.insert("a/2".into(), Arc::new("second".into()));
+        lru.insert("b/1".into(), Arc::new("third".into()));
         tokio::time::advance(DATA_URL_IDLE / 2).await;
-        lru.insert("a/1".into(), "replacement".into());
+        lru.insert("a/1".into(), Arc::new("replacement".into()));
         lru.remove_prefix("b");
         assert_eq!(lru.used_bytes, "secondreplacement".len());
         tokio::time::advance(DATA_URL_IDLE / 2).await;

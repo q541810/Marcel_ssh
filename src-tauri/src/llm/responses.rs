@@ -347,7 +347,7 @@ fn request_plan(
                 let demoted = config.demote_non_leading_system && idx > 0;
                 input.push(system_item(m, config, demoted, system_role));
             }
-            LlmRole::User => input.push(user_item(&build_request_content(m, config.vision))),
+            LlmRole::User => input.push(user_item(build_request_content(m, config.vision))),
             LlmRole::Assistant => {
                 let replay = if drop_tickets {
                     AssistantReplay::default()
@@ -365,24 +365,29 @@ fn request_plan(
                 }
                 input.extend(replayed);
             }
-            LlmRole::Tool => input.push(json!({
-                "type": "function_call_output",
-                "call_id": m.tool_call_id,
-                "output": match build_request_content(m, config.vision) {
+            LlmRole::Tool => {
+                let mut item = json!({
+                    "type": "function_call_output",
+                    "call_id": m.tool_call_id,
+                });
+                item["output"] = match build_request_content(m, config.vision) {
                     RequestContent::Text(text) => Value::String(text),
-                    parts => user_content_value(&parts),
-                },
-            })),
+                    parts => user_content_value(parts),
+                };
+                input.push(item);
+            }
         }
     }
 
+    // json! 会把嵌入的 Value 重新序列化。先占位保持字段顺序，再移入整份历史。
     let mut body = json!({
         "model": config.model,
-        "input": input,
+        "input": null,
         "stream": true,
         // 接口默认会存；Marcel 不让服务商保存对话。
         "store": false,
     });
+    body["input"] = Value::Array(input);
     // 空的 tools 数组会被拒，不发这个键。
     if !tools.is_empty() {
         body["tools"] = Value::Array(
@@ -450,53 +455,59 @@ fn merge_extra_body(body: &mut Value, extra: Option<&Value>) {
 fn system_item(m: &LlmMessage, config: &LlmConfig, demoted: bool, system_role: &str) -> Value {
     let content = build_request_content(m, config.vision);
     if demoted {
-        return json!({ "role": "user", "content": user_content_value(&prefix_demoted_system_notice(content)) });
+        return user_item(prefix_demoted_system_notice(content));
     }
-    json!({ "role": system_role, "content": plain_text_of(&content) })
+    let mut item = json!({ "role": system_role });
+    item["content"] = Value::String(plain_text_of(content));
+    item
 }
 
-fn user_item(content: &RequestContent) -> Value {
-    json!({ "role": "user", "content": user_content_value(content) })
+fn user_item(content: RequestContent) -> Value {
+    let mut item = json!({ "role": "user" });
+    item["content"] = user_content_value(content);
+    item
 }
 
 /// 文本 / 图片分段的线上形态：带图就是 `input_text` / `input_image` 数组，
 /// 纯文本就是字符串；空正文补固定占位。
-fn user_content_value(content: &RequestContent) -> Value {
-    let parts = content.parts();
-    if parts.iter().any(|(_, _, image)| image.is_some()) {
-        let items: Vec<Value> = parts
-            .iter()
-            .filter_map(|(kind, text, image)| match (*kind, *text, *image) {
-                ("image_url", _, Some(url)) => {
-                    Some(json!({ "type": "input_image", "image_url": url }))
+fn user_content_value(content: RequestContent) -> Value {
+    match content {
+        RequestContent::Parts(parts) if parts.iter().any(|p| p.image_url.is_some()) => {
+            let mut items = Vec::with_capacity(parts.len());
+            for part in parts {
+                match (part.part_type, part.text, part.image_url) {
+                    ("image_url", _, Some(image)) => {
+                        let mut item = json!({ "type": "input_image" });
+                        item["image_url"] =
+                            Value::String(std::sync::Arc::unwrap_or_clone(image.url));
+                        items.push(item);
+                    }
+                    ("text", Some(text), _) if !text.is_empty() => {
+                        let mut item = json!({ "type": "input_text" });
+                        item["text"] = Value::String(text);
+                        items.push(item);
+                    }
+                    _ => {}
                 }
-                ("text", Some(text), _) if !text.is_empty() => {
-                    Some(json!({ "type": "input_text", "text": text }))
-                }
-                _ => None,
+            }
+            Value::Array(items)
+        }
+        plain => {
+            let text = plain_text_of(plain);
+            Value::String(if text.is_empty() {
+                NO_USER_CONTENT.into()
+            } else {
+                text
             })
-            .collect();
-        return Value::Array(items);
-    }
-    let text = parts
-        .iter()
-        .filter_map(|(_, text, _)| *text)
-        .collect::<Vec<_>>()
-        .join("");
-    if text.is_empty() {
-        json!(NO_USER_CONTENT)
-    } else {
-        json!(text)
+        }
     }
 }
 
-fn plain_text_of(content: &RequestContent) -> String {
-    content
-        .parts()
-        .iter()
-        .filter_map(|(_, text, _)| *text)
-        .collect::<Vec<_>>()
-        .join("")
+fn plain_text_of(content: RequestContent) -> String {
+    match content {
+        RequestContent::Text(text) => text,
+        RequestContent::Parts(parts) => parts.into_iter().filter_map(|p| p.text).collect(),
+    }
 }
 
 pub(super) fn assistant_items(m: &LlmMessage, replay: &AssistantReplay) -> Vec<Value> {
@@ -514,9 +525,16 @@ pub(super) fn assistant_items(m: &LlmMessage, replay: &AssistantReplay) -> Vec<V
             _ => None,
         })
         .collect();
-    let use_segments = !segments.is_empty() && segments.concat() == m.content.as_str();
+    // 按段验证每个前缀，不为比较再拼一份助手全文。
+    let use_segments = !segments.is_empty()
+        && segments
+            .iter()
+            .try_fold(m.content.as_str(), |rest, segment| {
+                rest.strip_prefix(segment.as_str())
+            })
+            == Some("");
+    let mut segments = segments.into_iter();
     let mut items = Vec::new();
-    let mut message_index = 0usize;
     let mut emitted_message = false;
     let mut emitted_calls = std::collections::HashSet::new();
 
@@ -524,8 +542,7 @@ pub(super) fn assistant_items(m: &LlmMessage, replay: &AssistantReplay) -> Vec<V
         match item {
             ReplayItem::Reasoning(value) => items.push(value.clone()),
             ReplayItem::Message { id, phase, .. } => {
-                let segment = segments.get(message_index).cloned().unwrap_or_default();
-                message_index += 1;
+                let segment = segments.next().unwrap_or_default();
                 let content = if use_segments {
                     segment
                 } else if !emitted_message {
@@ -587,8 +604,9 @@ fn plain_assistant_items(m: &LlmMessage) -> Vec<Value> {
 fn assistant_message_item(content: String, id: Option<&str>, phase: Option<&str>) -> Value {
     let mut item = json!({
         "role": "assistant",
-        "content": [{ "type": "output_text", "text": content }],
+        "content": [{ "type": "output_text", "text": null }],
     });
+    item["content"][0]["text"] = Value::String(content);
     if let Some(id) = id {
         item["id"] = json!(id);
     }
@@ -603,8 +621,9 @@ fn function_call_item(call: &crate::llm::provider::ToolCall, id: Option<&str>) -
         "type": "function_call",
         "call_id": call.id,
         "name": wire_tool_name(&call.name),
-        "arguments": serde_json::to_string(&call.arguments).unwrap_or_else(|_| "{}".to_string()),
     });
+    item["arguments"] =
+        Value::String(serde_json::to_string(&call.arguments).unwrap_or_else(|_| "{}".to_string()));
     if let Some(id) = id {
         item["id"] = json!(id);
     }
@@ -1025,6 +1044,7 @@ mod tests {
 
     #[test]
     fn vision_images_become_input_image_parts() {
+        let _guard = crate::image_store::test_lock();
         let mut cfg = config();
         cfg.vision = true;
         let mut m = LlmMessage::user("看图");
@@ -1035,7 +1055,7 @@ mod tests {
             .as_str()
             .unwrap()
             .contains("[image]"));
-        let parts = user_content_value(&RequestContent::Parts(vec![
+        let parts = user_content_value(RequestContent::Parts(vec![
             crate::llm::stream_common::RequestContentPart {
                 part_type: "text",
                 text: Some("看图".into()),
@@ -1045,7 +1065,7 @@ mod tests {
                 part_type: "image_url",
                 text: None,
                 image_url: Some(crate::llm::stream_common::RequestImageUrl {
-                    url: "data:image/png;base64,AA".into(),
+                    url: Arc::new("data:image/png;base64,AA".into()),
                 }),
             },
         ]));
@@ -1056,6 +1076,71 @@ mod tests {
                 { "type": "input_image", "image_url": "data:image/png;base64,AA" },
             ])
         );
+    }
+
+    #[test]
+    fn request_moves_text_into_user_and_assistant_items() {
+        let text = "大段正文".repeat(65536);
+        let ptr = text.as_ptr();
+        let user = user_item(RequestContent::Text(text));
+        assert_eq!(user["content"].as_str().unwrap().as_ptr(), ptr);
+        let text = "answer".repeat(65536);
+        let ptr = text.as_ptr();
+        let assistant = assistant_message_item(text, None, None);
+        assert_eq!(
+            assistant["content"][0]["text"].as_str().unwrap().as_ptr(),
+            ptr
+        );
+    }
+
+    #[test]
+    fn request_keeps_wire_order_and_exact_images_and_tool_output_on_repair() {
+        let _guard = crate::image_store::test_lock();
+        let dir = tempfile::tempdir().unwrap();
+        crate::image_store::init(dir.path());
+        let path =
+            crate::image_store::save_image_bytes("wire-images", "msg", 0, b"GIF89a").unwrap();
+        let mut cfg = config();
+        cfg.vision = true;
+        let mut user = LlmMessage::user("看图");
+        user.image_paths = Some(vec![path.clone()]);
+        let mut tool = LlmMessage::user("开头\n中间🙂\r\n结尾\0".repeat(4096));
+        tool.role = LlmRole::Tool;
+        tool.tool_call_id = Some("call_1".into());
+        tool.image_paths = Some(vec![path]);
+        let mut empty = LlmMessage::user("");
+        empty.role = LlmRole::Tool;
+        empty.tool_call_id = Some("other".into());
+        let messages = [user, ticketed_assistant(&cfg, "row"), tool, empty];
+        let image = json!({"type":"input_image","image_url":"data:image/gif;base64,R0lGODlh"});
+        for repair in [false, true] {
+            let mut input = vec![json!({"role":"user", "content":[
+                {"type":"input_text","text":"看图"}, image
+            ]})];
+            let mut assistant =
+                json!({"role":"assistant","content":[{"type":"output_text","text":"我看看"}]});
+            let mut call = json!({"type":"function_call","call_id":"call_1","name":"Read","arguments":"{\"path\":\"README.md\"}"});
+            if !repair {
+                input.push(
+                    json!({"type":"reasoning","id":"rs_1","encrypted_content":"enc","summary":[]}),
+                );
+                assistant["id"] = json!("msg_1");
+                assistant["phase"] = json!("commentary");
+                call["id"] = json!("fc_1");
+            }
+            input.push(assistant);
+            input.push(call);
+            input.push(
+                json!({"type":"function_call_output","call_id":"call_1","output":[
+                    {"type":"input_text","text":messages[2].content}, image
+                ]}),
+            );
+            input.push(json!({"type":"function_call_output","call_id":"other","output":""}));
+            let expected = json!({"model":cfg.model,"input":input,"stream":true,"store":false});
+            let (bytes, _) = build_request_body(&cfg, &messages, &[], None, repair).unwrap();
+            assert!(bytes == serde_json::to_vec(&expected).unwrap());
+        }
+        crate::image_store::delete_conversation_images("wire-images");
     }
 
     // ---- 线上测试：本地假服务 ----

@@ -3,6 +3,8 @@
 //! 放在这里的东西与「线上的字段名」无关：用户消息的文本 / 图片 / 占位符降级、
 //! 时间标记、工具调用参数的宽容解析、最终 `LlmMessage` 的组装。各协议适配器只把
 //! 这些结果翻译成自己的线上形状。
+use std::sync::Arc;
+
 use serde::Serialize;
 use tokio::sync::mpsc;
 
@@ -28,25 +30,6 @@ pub(crate) enum RequestContent {
     Parts(Vec<RequestContentPart>),
 }
 
-impl RequestContent {
-    /// 分段的 `(类型, 文本, 图片地址)` 三元组视图，供各协议适配器翻成自己的字段名。
-    pub(crate) fn parts(&self) -> Vec<(&'static str, Option<&str>, Option<&str>)> {
-        match self {
-            Self::Text(text) => vec![("text", Some(text.as_str()), None)],
-            Self::Parts(parts) => parts
-                .iter()
-                .map(|p| {
-                    (
-                        p.part_type,
-                        p.text.as_deref(),
-                        p.image_url.as_ref().map(|u| u.url.as_str()),
-                    )
-                })
-                .collect(),
-        }
-    }
-}
-
 #[derive(Debug, Serialize)]
 pub(crate) struct RequestContentPart {
     #[serde(rename = "type")]
@@ -59,7 +42,9 @@ pub(crate) struct RequestContentPart {
 
 #[derive(Debug, Serialize)]
 pub(crate) struct RequestImageUrl {
-    pub(crate) url: String,
+    // Chat 直接从缓存共享的字符串序列化，不需要额外拷贝或启用 serde/rc。
+    #[serde(serialize_with = "str::serialize")]
+    pub(crate) url: Arc<String>,
 }
 
 /// 降格的非首位系统消息在内容前加的声明：这条文本虽以 user 身份到达，
@@ -88,8 +73,8 @@ pub(crate) fn prefix_demoted_system_notice(content: RequestContent) -> RequestCo
 }
 
 /// 读本机图片缓存，转成 `data:` 地址。协议无关的唯一取图入口。
-fn image_data_url(rel: &str) -> Result<String, String> {
-    crate::image_store::read_image_data_url_cached(rel).map_err(|e| e.to_string())
+fn image_data_url(rel: &str) -> Result<Arc<String>, String> {
+    crate::image_store::read_image_data_url_cached(rel)
 }
 
 /// 图片只来自用户附件或带调用 ID 的工具结果，其他角色一律降级。
@@ -103,8 +88,7 @@ pub(crate) fn build_request_content(m: &LlmMessage, send_images: bool) -> Reques
 
     let tool =
         m.role == LlmRole::Tool && m.tool_call_id.as_deref().is_some_and(|id| !id.is_empty());
-    let unavailable = || {
-        let mut text = content.to_string();
+    let unavailable = |mut text: String| {
         append_image_placeholders(&mut text, paths.len());
         if tool {
             text.push_str(" (image unavailable; no visual content provided)");
@@ -112,23 +96,13 @@ pub(crate) fn build_request_content(m: &LlmMessage, send_images: bool) -> Reques
         RequestContent::Text(text)
     };
     if !send_images || !(m.role == LlmRole::User || tool) {
-        return unavailable();
+        return unavailable(content.into_owned());
     }
 
-    let mut parts: Vec<RequestContentPart> = Vec::new();
-    if !content.is_empty() {
-        parts.push(RequestContentPart {
-            part_type: "text",
-            text: Some(content.to_string()),
-            image_url: None,
-        });
-    }
-
-    let mut loaded = 0usize;
+    let mut parts = Vec::with_capacity(paths.len() + 1);
     for rel in paths {
         match image_data_url(rel) {
             Ok(url) => {
-                loaded += 1;
                 parts.push(RequestContentPart {
                     part_type: "image_url",
                     text: None,
@@ -141,11 +115,20 @@ pub(crate) fn build_request_content(m: &LlmMessage, send_images: bool) -> Reques
         }
     }
 
-    if loaded == 0 {
-        unavailable()
-    } else {
-        RequestContent::Parts(parts)
+    if parts.is_empty() {
+        return unavailable(content.into_owned());
     }
+    if !content.is_empty() {
+        parts.insert(
+            0,
+            RequestContentPart {
+                part_type: "text",
+                text: Some(content.into_owned()),
+                image_url: None,
+            },
+        );
+    }
+    RequestContent::Parts(parts)
 }
 
 pub(crate) fn append_image_placeholders(content: &mut String, count: usize) {
@@ -279,10 +262,10 @@ mod tests {
     }
 
     #[test]
-    fn request_content_text_part_view() {
+    fn request_content_text_stays_plain() {
         let m = LlmMessage::user("hi");
         let content = build_request_content(&m, false);
-        assert_eq!(content.parts(), vec![("text", Some("hi"), None)]);
+        assert!(matches!(content, RequestContent::Text(text) if text == "hi"));
     }
 
     #[test]

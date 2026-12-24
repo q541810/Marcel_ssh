@@ -408,7 +408,12 @@ fn build_request_messages(config: &LlmConfig, messages: &[LlmMessage]) -> Vec<Re
         // Chat 的 tool 消息只放文本。整组调用结果必须相邻，图片统一紧跟在
         // 最后一条结果后，只在请求中补一条带调用编号的多模态消息。
         if m.role == LlmRole::Tool {
-            if let RequestContent::Parts(parts) = content {
+            if let RequestContent::Parts(mut parts) = content {
+                // 有图时正文是唯一的文本段。移交原串，不再复制一次完整工具输出。
+                let text = parts
+                    .iter_mut()
+                    .find_map(|p| p.text.take())
+                    .unwrap_or_default();
                 snapshots.push(crate::llm::stream_common::RequestContentPart {
                     part_type: "text",
                     text: Some(format!(
@@ -418,7 +423,7 @@ fn build_request_messages(config: &LlmConfig, messages: &[LlmMessage]) -> Vec<Re
                     image_url: None,
                 });
                 snapshots.extend(parts.into_iter().filter(|p| p.image_url.is_some()));
-                content = RequestContent::Text(m.content.clone());
+                content = RequestContent::Text(text);
             }
         }
         output.push(RequestMessage {
@@ -522,7 +527,8 @@ fn build_request_body_bytes_with_max_tokens(
     if extra_is_empty {
         return serde_json::to_vec(&typed);
     }
-    let mut body = serde_json::to_value(&typed)?;
+    // 转换完立即释放原结构，避免它与 Value 和最终请求字节同时存活。
+    let mut body = serde_json::to_value(typed)?;
     if let (serde_json::Value::Object(body_map), Some(serde_json::Value::Object(extra_map))) =
         (&mut body, &config.extra_body)
     {
@@ -1114,6 +1120,7 @@ mod vision_request_tests {
 
     #[test]
     fn vision_on_all_image_turns_keep_images() {
+        let _lock = crate::image_store::test_lock();
         let cfg = config_with_vision(true);
         // 多个带图 user 轮 + 中间夹不带图的 user 轮：所有带图轮都保留真图，
         // 不带图的轮保持纯文本（不产生占位符）。
@@ -1164,6 +1171,7 @@ mod vision_request_tests {
 
     #[test]
     fn vision_on_missing_files_degrade_to_placeholder() {
+        let _lock = crate::image_store::test_lock();
         let cfg = config_with_vision(true);
         let msgs = vec![user_with_images("look", &["c/gone.webp"])];
         let body = build_request_body(&cfg, &msgs, &[], true);
@@ -1181,6 +1189,7 @@ mod vision_request_tests {
 
     #[test]
     fn vision_on_partial_load_failure_sends_only_loaded_images() {
+        let _lock = crate::image_store::test_lock();
         let cfg = config_with_vision(true);
         let rel = save_real_image("c", "m_partial", 0);
         let msgs = vec![user_with_images("look", &[&rel, "c/missing.webp"])];
@@ -1211,7 +1220,7 @@ mod vision_request_tests {
         let cfg = config_with_vision(true);
         let path = save_real_image("tool-images", "file", 0);
         let result = |id: &str, image: bool| {
-            let mut m = LlmMessage::assistant(format!("result {id}"));
+            let mut m = LlmMessage::assistant(format!("result {id}\r\n中文🙂\0").repeat(4096));
             m.role = LlmRole::Tool;
             m.tool_call_id = Some(id.into());
             m.image_paths = image.then(|| vec![path.clone()]);
@@ -1226,10 +1235,10 @@ mod vision_request_tests {
         let body = build_request_body(&cfg, &messages, &[], true);
         let ms = messages_of(&body);
         assert_eq!(ms.len(), 5);
-        for (msg, id) in ms.iter().zip(["imgA", "read", "imgB"]) {
+        for ((msg, id), original) in ms.iter().zip(["imgA", "read", "imgB"]).zip(&messages) {
             assert_eq!(msg["role"], "tool");
             assert_eq!(msg["tool_call_id"], id);
-            assert_eq!(msg["content"], format!("result {id}"));
+            assert_eq!(msg["content"], original.content);
         }
         assert_eq!(ms[3]["role"], "user");
         let parts = ms[3]["content"].as_array().unwrap();
@@ -1237,6 +1246,18 @@ mod vision_request_tests {
         for (pair, id) in parts.chunks_exact(2).zip(["imgA", "imgB"]) {
             assert!(pair[0]["text"].as_str().unwrap().contains(id));
             assert_eq!(pair[1]["type"], "image_url");
+            assert_eq!(
+                pair[1]["image_url"]["url"],
+                "data:image/gif;base64,R0lGODlh"
+            );
+        }
+        let mut extra = cfg.clone();
+        extra.extra_body = Some(serde_json::json!({"reasoning_effort":"high"}));
+        for cfg in [&cfg, &extra] {
+            let bytes =
+                build_request_body_bytes_with_max_tokens(cfg, &messages, &[], true, None).unwrap();
+            let expected = build_request_body(cfg, &messages, &[], true);
+            assert!(bytes == serde_json::to_vec(&expected).unwrap());
         }
         let disabled = build_request_body(&config_with_vision(false), &messages, &[], true);
         assert_eq!(messages_of(&disabled).len(), 4);
@@ -1246,6 +1267,7 @@ mod vision_request_tests {
 
     #[test]
     fn assistant_message_never_sends_real_images() {
+        let _lock = crate::image_store::test_lock();
         // 防御：image_paths 只应出现在 user / tool 消息上；即使异常数据把它挂在
         // assistant 消息上，也只允许占位符降级，绝不能发真图。
         let cfg = config_with_vision(true);
