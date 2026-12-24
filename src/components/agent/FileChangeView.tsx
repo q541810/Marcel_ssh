@@ -1,6 +1,8 @@
 import { memo, useRef, useEffect, useMemo, useCallback } from 'react';
 import { useMessageViewState } from '@/hooks/messageViewState';
 import { diffLines } from 'diff';
+import { Virtualizer, type VirtualizerHandle } from 'virtua';
+import { editBlocks, parseHunks, type EditBlock } from './editPreview';
 
 interface Props {
   /**
@@ -62,11 +64,6 @@ type DiffRow = {
   type: 'unchanged' | 'removed' | 'added';
 };
 
-type HunkMeta = {
-  startLine: number;
-  before: string;
-  after: string;
-};
 
 function buildDiffRows(oldText: string, newText: string): DiffRow[] {
   const changes = diffLines(oldText, newText);
@@ -130,21 +127,6 @@ function findLineIdx(content: string, target: string): number {
   return content.substring(0, idx).split('\n').length - 1;
 }
 
-function parseHunks(metadata?: Record<string, unknown>): HunkMeta[] | null {
-  const raw = metadata?.hunks;
-  if (!Array.isArray(raw) || raw.length === 0) return null;
-  const hunks: HunkMeta[] = [];
-  for (const item of raw) {
-    if (!item || typeof item !== 'object') continue;
-    const o = item as Record<string, unknown>;
-    hunks.push({
-      startLine: Number(o.startLine ?? o.start_line ?? 1) || 1,
-      before: String(o.before ?? ''),
-      after: String(o.after ?? ''),
-    });
-  }
-  return hunks.length > 0 ? hunks : null;
-}
 
 /** Indices of first row of each changed region in a full-file diff. */
 function changedRegionStarts(rows: DiffRow[]): number[] {
@@ -173,10 +155,12 @@ function TruncatedNote() {
 function DiffRowView({
   row,
   dataLine,
+  afterLine,
   dataMatch,
 }: {
   row: DiffRow;
   dataLine?: number;
+  afterLine?: number;
   dataMatch?: number;
 }) {
   const isChanged = row.type !== 'unchanged';
@@ -194,7 +178,7 @@ function DiffRowView({
   else marker = '+';
 
   return (
-    <div className="flex min-w-max" data-line={dataLine} data-match={dataMatch}>
+    <div className="flex min-w-max" data-line={dataLine} data-after-line={afterLine} data-match={dataMatch}>
       <span className="flex-shrink-0 w-10 text-right pr-2 select-none border-r border-edge/50 font-mono text-meta">
         {row.left !== null ? (
           <span className="text-red-400">{marker}</span>
@@ -220,20 +204,51 @@ function DiffRowView({
   );
 }
 
+/** 行坐标分别推进，插入行不占用原文行号，删除行不占用新行号。 */
+function blockRows(block: EditBlock) {
+  let left = block.startLine;
+  let right = block.afterStartLine;
+  return buildDiffRows(block.before, block.after).map((row) => ({
+    row,
+    line: row.left === null ? undefined : left++,
+    afterLine: row.right === null ? undefined : right++,
+  }));
+}
+
+const HunkRows = memo(function HunkRows({ block, count }: { block: EditBlock; count: number }) {
+  const { hunk, header } = block;
+  const range = hunk.end > hunk.first + 1 ? `${hunk.first + 1}–${hunk.end}` : hunk.end;
+  return (
+    <div
+      data-hunk={hunk.first}
+      data-match={header ? hunk.first : undefined}
+      className={header && hunk.first ? 'border-t border-edge-strong/40 mt-1 pt-1' : ''}
+    >
+      {header && (
+        <div className="px-2 py-0.5 text-caption font-mono text-fg-tertiary">
+          第 {range}/{count} 处 · L{hunk.startLine}
+        </div>
+      )}
+      {blockRows(block).map(({ row, line, afterLine }, ri) => (
+        <DiffRowView key={ri} row={row} dataLine={line} afterLine={afterLine} />
+      ))}
+    </div>
+  );
+});
+
 function MatchNavBar({
   count,
   activeIndex,
-  labels,
+  label,
   onGo,
 }: {
   count: number;
   activeIndex: number;
-  labels?: string[];
+  label?: string;
   onGo: (index: number) => void;
 }) {
   if (count <= 1) return null;
   const showPills = count <= 8;
-  const label = labels?.[activeIndex];
 
   return (
     <div className="flex items-center gap-2 px-3 py-1 border-b border-edge/50 bg-surface/80">
@@ -320,12 +335,20 @@ function FileDiffView({ arguments: args, metadata }: Pick<Props, 'arguments' | '
   const newContent = String(args.new_content ?? '');
   const replaceAll = args.replace_all === true;
   const occurrences = metadata?.occurrences != null ? Number(metadata.occurrences) : 0;
-  const matchLines = useMemo(() => Array.isArray(metadata?.match_line_positions)
-    ? (metadata.match_line_positions as unknown[]).map((n) => Number(n)).filter((n) => n > 0)
-    : [], [metadata?.match_line_positions]);
+  const hunks = useMemo(() => parseHunks(metadata), [metadata]);
+  const hunkMatches = hunks?.[hunks.length - 1].end;
+  const delta = typeof metadata?.match_line_delta === 'number' && Number.isSafeInteger(metadata.match_line_delta)
+    ? metadata.match_line_delta : undefined;
+  const matchLines = useMemo(() => {
+    const lines = metadata?.match_line_positions;
+    return Array.isArray(lines) && lines.every((l) => Number.isSafeInteger(l) && l > 0)
+      ? lines as number[] : [];
+  }, [metadata?.match_line_positions]);
+  const preview = useMemo(() => hunks && editBlocks(hunks, matchLines, delta), [hunks, matchLines, delta]);
+  const virtualizer = useRef<VirtualizerHandle>(null);
+  const hasMatchTargets = delta !== undefined && matchLines.length > 1;
   const before = metadata?.before != null ? String(metadata.before) : '';
   const after = metadata?.after != null ? String(metadata.after) : '';
-  const hunks = useMemo(() => parseHunks(metadata), [metadata]);
   const fileContent = metadata?.file_content ? String(metadata.file_content) : '';
   const linePosition = metadata?.line_position ? Number(metadata.line_position) : 0;
   const truncated = metadata?.truncated === true;
@@ -334,13 +357,13 @@ function FileDiffView({ arguments: args, metadata }: Pick<Props, 'arguments' | '
   const [activeMatch, setActiveMatch] = useMessageViewState('diff-active-match', 0);
   const activeMatchRef = useRef(activeMatch);
   activeMatchRef.current = activeMatch;
-  const [savedDiff, saveDiff] = useMessageViewState('diff-source', [before, after, hunks?.length, fileContent, linePosition]);
+  const [savedDiff, saveDiff] = useMessageViewState('diff-source', [before, after, hunkMatches, fileContent, linePosition]);
   const previousDiff = useRef(savedDiff);
 
   const fullDiffRows = useMemo(() => {
-    if (before || after) return buildDiffRows(before, after);
+    if (!hunks && (before || after)) return buildDiffRows(before, after);
     return null;
-  }, [before, after]);
+  }, [before, after, hunks]);
 
   const regionStarts = useMemo(
     () => (fullDiffRows ? changedRegionStarts(fullDiffRows) : []),
@@ -348,19 +371,15 @@ function FileDiffView({ arguments: args, metadata }: Pick<Props, 'arguments' | '
   );
 
   const matchCount = useMemo(() => {
-    if (hunks) return hunks.length;
+    if (hunkMatches) return hunkMatches;
+    if (hasMatchTargets) return matchLines.length;
     if (regionStarts.length > 0) return regionStarts.length;
     if (matchLines.length > 1) return matchLines.length;
     if (occurrences > 1) return occurrences;
     return 1;
-  }, [hunks, regionStarts.length, matchLines.length, occurrences]);
+  }, [hunkMatches, regionStarts.length, matchLines.length, occurrences, hasMatchTargets]);
 
-  const navLabels = useMemo(() => {
-    if (hunks) return hunks.map((h) => `L${h.startLine}`);
-    if (matchLines.length > 0) return matchLines.map((l) => `L${l}`);
-    return undefined;
-  }, [hunks, matchLines]);
-
+  const activeLine = matchLines[activeMatch] ?? hunks?.find((h) => activeMatch < h.end)?.startLine;
   const scrollToMatch = useCallback(
     (index: number) => {
       const maxIdx = Math.max(0, matchCount - 1);
@@ -368,12 +387,39 @@ function FileDiffView({ arguments: args, metadata }: Pick<Props, 'arguments' | '
       setActiveMatch(clamped);
       const root = containerRef.current;
       if (!root) return;
-      let el: Element | null =
-        root.querySelector(`[data-match="${clamped}"]`) ??
-        root.querySelector(`[data-hunk="${clamped}"]`) ??
-        (clamped === 0
-          ? root.querySelector('[data-match]') ?? root.querySelector('[data-hunk]')
-          : null);
+      const original = matchLines[clamped];
+      const grows = delta !== undefined && delta > 0;
+      const target = grows && original ? original + clamped * delta : original;
+      const attr = grows ? 'data-after-line' : 'data-line';
+      let el: Element | null = null;
+      if (preview) {
+        const { blocks } = preview;
+        const first = blocks.findIndex((b) => clamped < b.hunk.end);
+        if (first < 0) return;
+        const hunk = blocks[first].hunk;
+        let index = first;
+        while (target && blocks[index + 1]?.hunk === hunk &&
+          (grows ? blocks[index + 1].afterStartLine : blocks[index + 1].startLine) <= target) {
+          index++;
+        }
+        if (preview.virtual && virtualizer.current) {
+          const block = blocks[index];
+          const row = blockRows(block).findIndex((r) => (grows ? r.afterLine : r.line) === target);
+          // 目标行可能尚未挂载。先定位虚拟块，再把块内实际的差异行对到视口中央。
+          const lineHeight = parseFloat(getComputedStyle(root).lineHeight) || 0;
+          const offset = (Math.max(0, row) + (block.header ? 1 : 0) + 0.5) * lineHeight;
+          virtualizer.current.scrollToIndex(index, { offset: offset - root.clientHeight / 2 });
+          return;
+        }
+        const group = root.querySelector(`[data-hunk="${hunk.first}"]`);
+        el = (target && group?.querySelector(`[${attr}="${target}"]`)) || group;
+      } else {
+        if (target && hasMatchTargets) {
+          el = root.querySelector(`[${attr}="${target}"]`);
+        }
+        el ??= root.querySelector(`[data-match="${clamped}"]`) ??
+          (clamped === 0 ? root.querySelector('[data-match]') : null);
+      }
       // Legacy / single-edit: jump by line_position when no match anchors.
       if (!el && linePosition > 0) {
         el = root.querySelector(`[data-line="${linePosition}"]`);
@@ -382,20 +428,20 @@ function FileDiffView({ arguments: args, metadata }: Pick<Props, 'arguments' | '
       // Scroll inside overflow container (scrollIntoView can scroll the page).
       const parentRect = root.getBoundingClientRect();
       const elRect = el.getBoundingClientRect();
-      const delta =
+      const scrollDelta =
         elRect.top - parentRect.top - root.clientHeight / 2 + elRect.height / 2;
-      root.scrollTo({ top: Math.max(0, root.scrollTop + delta), behavior: 'smooth' });
+      root.scrollTo({ top: Math.max(0, root.scrollTop + scrollDelta), behavior: 'smooth' });
     },
-    [matchCount, linePosition, setActiveMatch],
+    [matchCount, linePosition, setActiveMatch, preview, matchLines, delta, hasMatchTargets],
   );
 
   // Restore the selected change after virtual remount; new diff content starts at the first change.
   useEffect(() => {
-    const identity = [before, after, hunks?.length, fileContent, linePosition];
+    const identity = [before, after, hunkMatches, fileContent, linePosition];
     const changed = identity.some((value, i) => value !== previousDiff.current[i]);
     previousDiff.current = identity;
     saveDiff(identity);
-    if (!before && !after && !hunks?.length && !fileContent) return;
+    if (!before && !after && !hunkMatches && !fileContent) return;
     let cancelled = false;
     const run = () => {
       if (cancelled) return;
@@ -409,7 +455,7 @@ function FileDiffView({ arguments: args, metadata }: Pick<Props, 'arguments' | '
       cancelled = true;
       cancelAnimationFrame(id);
     };
-  }, [before, after, hunks?.length, fileContent, linePosition, scrollToMatch, saveDiff]);
+  }, [before, after, hunkMatches, fileContent, linePosition, scrollToMatch, saveDiff]);
 
   const bannerText =
     replaceAll || occurrences > 1
@@ -433,20 +479,20 @@ function FileDiffView({ arguments: args, metadata }: Pick<Props, 'arguments' | '
         <MatchNavBar
           count={matchCount}
           activeIndex={activeMatch}
-          labels={navLabels}
+          label={activeLine ? `L${activeLine}` : undefined}
           onGo={scrollToMatch}
         />
         <div ref={containerRef} className="overflow-auto max-h-64 w-full text-meta leading-relaxed">
           {fullDiffRows.map((row, i) => {
             const matchIdx = matchStartSet.has(i) ? regionStarts.indexOf(i) : undefined;
-            const dataLine = row.left !== null ? leftLine : rightLine;
-            if (row.left !== null) leftLine += 1;
-            if (row.right !== null) rightLine += 1;
+            const dataLine = row.left !== null ? leftLine++ : undefined;
+            const afterLine = row.right !== null ? rightLine++ : undefined;
             return (
               <DiffRowView
                 key={i}
                 row={row}
                 dataLine={dataLine}
+                afterLine={afterLine}
                 dataMatch={matchIdx !== undefined && matchIdx >= 0 ? matchIdx : undefined}
               />
             );
@@ -467,30 +513,19 @@ function FileDiffView({ arguments: args, metadata }: Pick<Props, 'arguments' | '
           </div>
         )}
         <MatchNavBar
-          count={hunks.length}
+          count={matchCount}
           activeIndex={activeMatch}
-          labels={navLabels}
+          label={activeLine ? `L${activeLine}` : undefined}
           onGo={scrollToMatch}
         />
         <div ref={containerRef} className="overflow-auto max-h-64 w-full text-meta leading-relaxed">
-          {hunks.map((hunk, hi) => {
-            const rows = buildDiffRows(hunk.before, hunk.after);
-            return (
-              <div
-                key={hi}
-                data-hunk={hi}
-                data-match={hi}
-                className={hi > 0 ? 'border-t border-edge-strong/40 mt-1 pt-1' : ''}
-              >
-                <div className="px-2 py-0.5 text-caption font-mono text-fg-tertiary">
-                  第 {hi + 1}/{hunks.length} 处 · L{hunk.startLine}
-                </div>
-                {rows.map((row, ri) => (
-                  <DiffRowView key={ri} row={row} dataLine={hunk.startLine + ri} />
-                ))}
-              </div>
-            );
-          })}
+          {preview?.virtual ? (
+            <Virtualizer ref={virtualizer} data={preview.blocks} ssrCount={2}>
+              {(block, index) => <HunkRows key={index} block={block} count={matchCount} />}
+            </Virtualizer>
+          ) : preview?.blocks.map((block) => (
+            <HunkRows key={block.hunk.first} block={block} count={matchCount} />
+          ))}
         </div>
       </div>
     );

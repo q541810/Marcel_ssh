@@ -303,70 +303,43 @@ pub(crate) fn parse_edit_params(params: &serde_json::Value) -> Result<EditParams
 pub(crate) const EDIT_DISPLAY_MAX_BYTES: usize = 16_000;
 pub(crate) const EDIT_DISPLAY_CONTEXT_LINES: usize = 30;
 
-fn line_number_at_byte(content: &str, byte_pos: usize) -> usize {
-    let pos = byte_pos.min(content.len());
-    content[..pos].lines().count() + 1
+fn line_breaks(text: &str) -> usize {
+    text.as_bytes().iter().filter(|&&b| b == b'\n').count()
 }
 
-/// Non-overlapping left-to-right match starts (same as `str::replace`).
-fn match_byte_positions(content: &str, target: &str) -> Vec<usize> {
+/// 行号从 1 开始。行内命中仍属于当前行，只有换行符才让行号前进。
+fn match_line_positions(content: &str, target: &str) -> Vec<usize> {
     if target.is_empty() {
         return Vec::new();
     }
-    let mut positions = Vec::new();
-    let mut search_from = 0;
-    while search_from <= content.len() {
-        if let Some(rel) = content[search_from..].find(target) {
-            let abs = search_from + rel;
-            positions.push(abs);
-            search_from = abs + target.len();
-        } else {
-            break;
+    let (mut cursor, mut line) = (0, 1);
+    content
+        .match_indices(target)
+        .map(|(pos, _)| {
+            line += line_breaks(&content[cursor..pos]);
+            cursor = pos;
+            line
+        })
+        .collect()
+}
+
+/// 每侧的片段已按位置合并且互不重叠，顺序读过一次即可。保留空行，CRLF 与
+/// 原预览一样只展示 LF。未命中的片段之间的空隙不会进入审批或历史记录。
+fn preview_reader(content: &str) -> impl FnMut(usize, usize) -> String + '_ {
+    let mut lines = content.lines();
+    let mut cursor = 0;
+    move |start, end| {
+        let mut result = String::new();
+        let range = lines.by_ref().skip(start - cursor).take(end - start);
+        for (i, line) in range.enumerate() {
+            if i > 0 {
+                result.push('\n');
+            }
+            result.push_str(line);
         }
+        cursor = end;
+        result
     }
-    positions
-}
-
-/// 与 lines[start..end].join("\n") 同口径；短行很多时不为整份文件建索引。
-fn join_lines(content: &str, start: usize, end: usize) -> String {
-    let mut result = String::new();
-    for (i, line) in content.lines().skip(start).take(end - start).enumerate() {
-        if i > 0 {
-            result.push('\n');
-        }
-        result.push_str(line);
-    }
-    result
-}
-
-fn extract_window_around(
-    content: &str,
-    center_line_1: usize,
-    span_lines: usize,
-    context_lines: usize,
-) -> (usize, String) {
-    let line_count = content.lines().count();
-    let idx = center_line_1
-        .saturating_sub(1)
-        .min(line_count.saturating_sub(1));
-    let start = idx.saturating_sub(context_lines);
-    let end = idx + span_lines.max(1) + context_lines;
-    (start + 1, join_lines(content, start, end))
-}
-
-fn extract_display_content(
-    content: &str,
-    line_position: usize,
-    target_line_count: usize,
-    context_lines: usize,
-    max_bytes: usize,
-) -> String {
-    if content.len() <= max_bytes {
-        return content.to_string();
-    }
-    let line_idx = line_position.saturating_sub(1);
-    let start = line_idx.saturating_sub(context_lines);
-    join_lines(content, start, line_idx + target_line_count + context_lines)
 }
 
 /// 匹配失败时的统一文案。行尾差异已自动处理，剩下的只可能是内容本身不一致，
@@ -501,17 +474,11 @@ pub(crate) fn build_edit_display_metadata(
     new_content: &str,
     occurrences: usize,
 ) -> serde_json::Value {
-    let byte_positions = match_byte_positions(current, old_content);
-    let match_lines: Vec<_> = byte_positions
-        .iter()
-        .map(|&p| line_number_at_byte(current, p))
-        .collect();
+    let match_lines = match_line_positions(current, old_content);
     let line_position = match_lines.first().copied().unwrap_or(1);
     let line_count = updated.lines().count();
-    let old_line_span = old_content.lines().count().max(1);
-    let new_line_span = new_content.lines().count().max(1);
-    let delta_bytes = new_content.len() as isize - old_content.len() as isize;
-
+    let old_breaks = line_breaks(old_content);
+    let new_breaks = line_breaks(new_content);
     let small_enough =
         current.len() <= EDIT_DISPLAY_MAX_BYTES && updated.len() <= EDIT_DISPLAY_MAX_BYTES;
 
@@ -524,6 +491,7 @@ pub(crate) fn build_edit_display_metadata(
             "line_position": line_position,
             "line_count": line_count,
             "match_line_positions": match_lines,
+            "match_line_delta": new_breaks as isize - old_breaks as isize,
             "before": current,
             "after": updated,
             // Compat for older FileChangeView fallback
@@ -531,52 +499,41 @@ pub(crate) fn build_edit_display_metadata(
         });
     }
 
-    // Large file: per-match context windows on before/after.
+    // 一次 replace_all 的每处替换都增减同样多的换行。两次命中之间未变的
+    // 行数在两侧相同，所以只要在原文合并相交的上下文，就能同时消除两侧
+    // 的重复。单行拆成数千行、反过来合并数千行也各只保留一份正文。
+    let old_count = current.lines().count();
+    let delta = new_breaks as isize - old_breaks as isize;
+    let after_row = |i: usize| (match_lines[i] - 1).saturating_add_signed(i as isize * delta);
+    let mut read_before = preview_reader(current);
+    let mut read_after = preview_reader(updated);
+    let context = EDIT_DISPLAY_CONTEXT_LINES;
     let mut hunks = Vec::new();
-    for (i, &byte_pos) in byte_positions.iter().enumerate() {
-        let before_line = match_lines[i];
-        let (start_line, before_snip) = extract_window_around(
-            current,
-            before_line,
-            old_line_span,
-            EDIT_DISPLAY_CONTEXT_LINES,
-        );
-        let updated_byte = (byte_pos as isize + i as isize * delta_bytes).max(0) as usize;
-        let updated_byte = updated_byte.min(updated.len());
-        let after_line = line_number_at_byte(updated, updated_byte);
-        let (_after_start, after_snip) = extract_window_around(
-            updated,
-            after_line,
-            new_line_span,
-            EDIT_DISPLAY_CONTEXT_LINES,
-        );
-        // Cap each snip so a single huge line cannot blow the event payload.
-        let before_snip = if before_snip.len() > EDIT_DISPLAY_MAX_BYTES {
-            extract_display_content(
-                &before_snip,
-                1,
-                old_line_span,
-                EDIT_DISPLAY_CONTEXT_LINES,
-                EDIT_DISPLAY_MAX_BYTES,
-            )
-        } else {
-            before_snip
-        };
-        let after_snip = if after_snip.len() > EDIT_DISPLAY_MAX_BYTES {
-            extract_display_content(
-                &after_snip,
-                1,
-                new_line_span,
-                EDIT_DISPLAY_CONTEXT_LINES,
-                EDIT_DISPLAY_MAX_BYTES,
-            )
-        } else {
-            after_snip
-        };
-        let mut hunk = json!({ "startLine": start_line });
-        hunk["before"] = before_snip.into();
-        hunk["after"] = after_snip.into();
+    let mut first = 0;
+    while first < match_lines.len() {
+        let mut last = first;
+        while last + 1 < match_lines.len()
+            && match_lines[last + 1] - match_lines[last] <= old_breaks + 2 * context
+        {
+            last += 1;
+        }
+        let start = (match_lines[first] - 1).saturating_sub(context);
+        let end = (match_lines[last] + old_breaks + context).min(old_count);
+        let after_start = after_row(first).saturating_sub(context);
+        let after_end = (after_row(last) + 1 + new_breaks + context).min(line_count);
+        let mut hunk = json!({
+            "startLine": start + 1,
+            "afterStartLine": after_start + 1,
+            "beforeLines": end - start,
+            "afterLines": after_end - after_start,
+        });
+        if last > first {
+            hunk["repeat"] = (last - first + 1).into();
+        }
+        hunk["before"] = read_before(start, end).into();
+        hunk["after"] = read_after(after_start, after_end).into();
         hunks.push(hunk);
+        first = last + 1;
     }
 
     let first_after = hunks
@@ -584,6 +541,17 @@ pub(crate) fn build_edit_display_metadata(
         .and_then(|h| h.get("after"))
         .and_then(|v| v.as_str())
         .unwrap_or("");
+    // 旧客户端的 file_content 只展示第一处，不能让合并后的大段在这里再复制一次。
+    // 按原来的上下文行数取前缀，单行无论多长都保留完整。
+    let first_after = if first_after.len() > EDIT_DISPLAY_MAX_BYTES {
+        let end = first_after
+            .match_indices('\n')
+            .nth(context + new_breaks)
+            .map_or(first_after.len(), |(pos, _)| pos);
+        &first_after[..end]
+    } else {
+        first_after
+    };
 
     let mut metadata = json!({
         "path": path,
@@ -593,6 +561,7 @@ pub(crate) fn build_edit_display_metadata(
         "line_position": line_position,
         "line_count": line_count,
         "match_line_positions": match_lines,
+        "match_line_delta": delta,
         "hunks": null,
         "file_content": first_after,
     });
@@ -1415,21 +1384,100 @@ mod tests {
     // ── edit display metadata ──
 
     #[test]
-    fn match_byte_positions_non_overlapping() {
-        let positions = match_byte_positions("aa aa aa", "aa");
-        assert_eq!(positions, vec![0, 3, 6]);
+    fn edit_positions_track_non_overlapping_matches_inside_lines() {
+        assert_eq!(match_line_positions("aa aa aa", "aa"), [1, 1, 1]);
+        assert_eq!(match_line_positions("aaa\r\n\r\n二aa\naa", "aa"), [1, 3, 4]);
+        assert_eq!(match_line_positions("a\nb\nc\n", "\n"), [1, 2, 3]);
+        assert!(match_line_positions("", "").is_empty());
     }
 
     #[test]
     fn edit_windows_preserve_blank_lines_crlf_and_eof() {
-        let content = "a\r\n\r\n二\n\n尾\r\n";
-        assert_eq!(
-            extract_window_around(content, 3, 1, 1),
-            (2, "\n二\n".into())
-        );
-        assert_eq!(extract_window_around(content, 7, 1, 1), (4, "\n尾".into()));
-        assert_eq!(extract_window_around("", 1, 1, 1), (1, String::new()));
-        assert_eq!(extract_display_content(content, 1, 1, 2, 4), "a\n\n二");
+        let mut read = preview_reader("a\r\n\r\n二\n\n尾\r\n");
+        assert_eq!(read(1, 4), "\n二\n");
+        assert_eq!(read(4, 5), "尾");
+        assert_eq!(preview_reader("")(0, 0), "");
+        assert_eq!(preview_reader("a\n\n二\n尾")(0, 3), "a\n\n二");
+    }
+
+    #[test]
+    fn repeated_single_line_edits_share_the_exact_preview_but_keep_all_positions() {
+        let current = format!("foo{};", "x".repeat(96)).repeat(1000);
+        let (updated, n) = try_replace(&current, "foo", "新", true).unwrap();
+        let meta = build_edit_display_metadata("/big", &current, &updated, "foo", "新", n);
+        let hunks = meta["hunks"].as_array().unwrap();
+        assert_eq!(hunks.len(), 1);
+        assert_eq!(hunks[0]["repeat"], 1000);
+        assert_eq!(hunks[0]["before"], current);
+        assert_eq!(hunks[0]["after"], updated);
+        assert_eq!(meta["file_content"], updated);
+        assert_eq!(meta["occurrences"], 1000);
+        assert_eq!(meta["match_line_positions"].as_array().unwrap().len(), 1000);
+        assert!(serde_json::to_vec(&meta).unwrap().len() < 4 * current.len());
+    }
+
+    #[test]
+    fn repeated_preview_keeps_both_contexts_when_replacements_change_lines() {
+        let pad = "行\r\n".repeat(4000);
+        for (old, new) in [("foo", "新\n"), ("foo\n", ""), ("foo", "")] {
+            let current = format!("{pad}{}{pad}", old.repeat(4));
+            let (updated, n) = try_replace(&current, old, new, true).unwrap();
+            let meta = build_edit_display_metadata("/big", &current, &updated, old, new, n);
+            let hunks = meta["hunks"].as_array().unwrap();
+            assert_eq!(hunks.len(), 1);
+            let h = &hunks[0];
+            assert_eq!(h["repeat"], n);
+            assert_eq!(h["startLine"], 3971);
+            assert_eq!(h["afterStartLine"], 3971);
+            for (side, pattern) in [("before", old), ("after", new)] {
+                let expected = format!(
+                    "{}{}{}",
+                    "行\n".repeat(30),
+                    pattern.repeat(4),
+                    "行\n".repeat(31)
+                );
+                assert_eq!(h[side], expected.trim_end_matches('\n'));
+            }
+            for i in 0..n {
+                let row = 4001 + i * line_breaks(old);
+                assert_eq!(meta["match_line_positions"][i], row);
+                let delta = meta["match_line_delta"].as_i64().unwrap();
+                assert_eq!(
+                    row as i64 + i as i64 * delta,
+                    (4001 + i * line_breaks(new)) as i64
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn splitting_or_joining_a_megabyte_never_repeats_the_long_side() {
+        for (old, new) in [(";", "\n"), ("\n", ";")] {
+            let current = format!("{}{old}", "x".repeat(199)).repeat(5000);
+            let (updated, n) = try_replace(&current, old, new, true).unwrap();
+            let meta = build_edit_display_metadata("/big", &current, &updated, old, new, n);
+            let hunks = meta["hunks"].as_array().unwrap();
+            assert_eq!(hunks.len(), 1);
+            assert_eq!(hunks[0]["repeat"], 5000);
+            assert_eq!(hunks[0]["before"], current.trim_end_matches('\n'));
+            assert_eq!(hunks[0]["after"], updated.trim_end_matches('\n'));
+            assert_eq!(hunks[0]["beforeLines"], current.lines().count());
+            assert_eq!(hunks[0]["afterLines"], updated.lines().count());
+            assert!(serde_json::to_vec(&meta).unwrap().len() < 3_100_000);
+        }
+    }
+
+    #[test]
+    fn dense_edits_preserve_every_change_without_repeating_context() {
+        let current = "x\n".repeat(50_000);
+        let (updated, n) = try_replace(&current, "x", "y", true).unwrap();
+        let meta = build_edit_display_metadata("/big", &current, &updated, "x", "y", n);
+        assert_eq!(meta["hunks"].as_array().unwrap().len(), 1);
+        assert_eq!(meta["hunks"][0]["repeat"], n);
+        assert_eq!(meta["hunks"][0]["beforeLines"], n);
+        assert_eq!(meta["match_line_positions"][n - 1], n);
+        assert_eq!(meta["file_content"].as_str().unwrap().lines().count(), 31);
+        assert!(serde_json::to_vec(&meta).unwrap().len() < 650_000);
     }
 
     #[test]
@@ -1484,7 +1532,8 @@ mod tests {
     #[test]
     fn build_metadata_large_file_emits_hunks() {
         let pad = "line\n".repeat(4000); // ~20k
-        let current = format!("{pad}TARGET\nmiddle\nTARGET\n{pad}");
+        let gap = "gap\n".repeat(60);
+        let current = format!("{pad}TARGET\n{gap}private\n{gap}TARGET\n{pad}");
         let (updated, n) = try_replace(&current, "TARGET", "DONE", true).unwrap();
         assert_eq!(n, 2);
         assert!(current.len() > EDIT_DISPLAY_MAX_BYTES);
@@ -1493,6 +1542,8 @@ mod tests {
         assert_eq!(hunks.len(), 2);
         assert!(hunks[0]["before"].as_str().unwrap().contains("TARGET"));
         assert!(hunks[0]["after"].as_str().unwrap().contains("DONE"));
+        assert!(hunks[1]["before"].as_str().unwrap().contains("TARGET"));
+        assert!(!meta.to_string().contains("private"));
         assert!(meta.get("before").is_none());
     }
 

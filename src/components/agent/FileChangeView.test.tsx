@@ -1,0 +1,182 @@
+// @vitest-environment jsdom
+import { act } from 'react';
+import { createRoot, type Root } from 'react-dom/client';
+import { afterEach, beforeEach, expect, it, vi } from 'vitest';
+import { diffLines } from 'diff';
+import { MessageViewCacheContext, MessageViewIdContext, type MessageViewCache } from '@/hooks/messageViewState';
+import FileChangeView from './FileChangeView';
+import { editBlocks, parseHunks } from './editPreview';
+
+let host: HTMLDivElement;
+let root: Root;
+let cache: MessageViewCache;
+
+beforeEach(() => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  vi.useFakeTimers();
+  host = document.createElement('div');
+  document.body.appendChild(host);
+  root = createRoot(host);
+  cache = new Map();
+});
+
+afterEach(() => {
+  act(() => root.unmount());
+  host.remove();
+  vi.useRealTimers();
+  vi.unstubAllGlobals();
+});
+
+function mount(toolName: 'edit_file' | 'local_edit_file', hunks: object[], occurrences: number, positions?: number[]) {
+  act(() => root.render(
+    <MessageViewCacheContext.Provider value={cache}>
+      <MessageViewIdContext.Provider value="row">
+        <FileChangeView toolName={toolName} arguments={{ replace_all: true }} metadata={{
+          hunks, occurrences, match_line_positions: positions,
+        }} />
+      </MessageViewIdContext.Provider>
+    </MessageViewCacheContext.Provider>,
+  ));
+  const scroll = vi.fn();
+  const entries = host.querySelectorAll<HTMLElement>('[data-hunk]');
+  entries[0].parentElement!.scrollTo = scroll;
+  entries.forEach((el, i) => {
+    el.getBoundingClientRect = () => new DOMRect(0, 100 * i, 80, 40);
+  });
+  act(() => vi.advanceTimersByTime(50));
+  return scroll;
+}
+
+function go(label: string) {
+  const button = host.querySelector<HTMLButtonElement>(`button[aria-label="${label}"]`);
+  act(() => button!.click());
+}
+
+it.each(['edit_file', 'local_edit_file'] as const)('%s 共享片段仍能逐处跳转，重新挂载后恢复位置', (name) => {
+  const hunks = [
+    { startLine: 3, before: '旧内容', after: '新内容', repeat: 2 },
+    { start_line: 88, before: 'old', after: 'new' },
+  ];
+  const scroll = mount(name, hunks, 3);
+  expect(host.querySelectorAll('[data-hunk]')).toHaveLength(2);
+  expect(host.textContent).toContain('第 1–2/3 处 · L3');
+  go('下一处');
+  expect(host.textContent).toContain('2 / 3 · L3');
+  expect(scroll).toHaveBeenLastCalledWith({ top: 20, behavior: 'smooth' });
+  go('下一处');
+  expect(host.textContent).toContain('3 / 3 · L88');
+  expect(scroll).toHaveBeenLastCalledWith({ top: 120, behavior: 'smooth' });
+  act(() => root.render(null));
+  const restored = mount(name, hunks, 3);
+  expect(restored).toHaveBeenLastCalledWith({ top: 120, behavior: 'smooth' });
+  go('上一处');
+  expect(host.textContent).toContain('2 / 3 · L3');
+  expect(restored).toHaveBeenLastCalledWith({ top: 20, behavior: 'smooth' });
+});
+
+it('长行重复千次只渲染一份完整对照，旧格式仍逐段显示', () => {
+  const before = '旧🙂'.repeat(20_000) + '尾前';
+  const after = '新🙂'.repeat(20_000) + '尾后';
+  mount('edit_file', [{ startLine: 1, before, after, repeat: 1000 }], 1000);
+  expect(host.querySelectorAll('[data-line]')).toHaveLength(1);
+  expect(host.textContent).toContain(before);
+  expect(host.textContent).toContain(after);
+  expect(host.textContent).toContain('1 / 1000 · L1');
+  mount('edit_file', [{ before: 'a', after: 'b' }, { startLine: 7, before: 'c', after: 'd' }], 2);
+  go('下一处');
+  expect(host.textContent).toContain('2 / 2 · L7');
+  expect(host.querySelectorAll('[data-line]')).toHaveLength(2);
+});
+
+it.each(['edit_file', 'local_edit_file'] as const)('%s 同一片段内下一处按实际原文行跳转', (name) => {
+  const lines = Array.from({ length: 40 }, (_, i) => (i === 11 || i === 29 ? 'A' : 'B') + 'x'.repeat(499));
+  const hunks = [{ startLine: 1, repeat: 2, before: lines.join('\n'), after: lines.join('\n').replaceAll('A', 'C') }];
+  const scroll = mount(name, hunks, 2, [12, 30]);
+  const rows = host.querySelectorAll<HTMLElement>('[data-line]');
+  rows.forEach((el, i) => { el.getBoundingClientRect = () => new DOMRect(0, i * 24, 80, 24); });
+  expect(host.textContent).toContain('1 / 2 · L12');
+  go('下一处');
+  expect(host.textContent).toContain('2 / 2 · L30');
+  expect(scroll).toHaveBeenLastCalledWith({ top: 29 * 24 + 12, behavior: 'smooth' });
+  go('上一处');
+  expect(scroll).toHaveBeenLastCalledWith({ top: 11 * 24 + 12, behavior: 'smooth' });
+});
+
+it('拆行、合行、空行和密集替换按块保留每一行，两侧分别可还原', () => {
+  const long = ('x'.repeat(199) + ';').repeat(5000);
+  const split = long.replaceAll(';', '\n').slice(0, -1);
+  const dense = '旧\n'.repeat(49999) + '尾';
+  for (const [before, after, delta, count] of [
+    [long, split, 1, 5000],
+    [split, long, -1, 5000],
+    [long + 'tail', split + '\ntail', 1, 5000],
+    [split + '\ntail', long + 'tail', -1, 5000],
+    [dense, dense.replaceAll('旧', '新'), 0, 49999],
+    ['a\n'.repeat(500), '\n'.repeat(500), 0, 500],
+    ['x\n'.repeat(500), '', -1, 500],
+  ] as const) {
+    const beforeLines = before.split('\n').length;
+    const afterLines = after ? after.split('\n').length : 0;
+    const hunks = parseHunks({ hunks: [{ before, after, beforeLines, afterLines, repeat: count }] })!;
+    const matches = Array.from({ length: count }, (_, i) => delta > 0 ? 1 : i + 1);
+    const { blocks, virtual } = editBlocks(hunks, matches, delta);
+    expect(virtual).toBe(true);
+    expect(blocks.map((b) => b.before).join('')).toBe(before + '\n');
+    expect(blocks.map((b) => b.after).join('')).toBe(after ? after + '\n' : '');
+    expect(blocks.filter((b) => b.header)).toHaveLength(1);
+    expect(blocks.every((b) => b.before.split('\n').length <= 33 && b.after.split('\n').length <= 33)).toBe(true);
+    if (after) {
+      expect(blocks[0].before).toBeTruthy();
+      expect(blocks[0].after).toBeTruthy();
+    }
+  }
+});
+
+it('命中跨块时不把保留行误报为增删，旧版和覆盖写入沿用整段对照', () => {
+  const lines = Array.from({ length: 300 }, (_, i) => i % 30 === 0 ? 'TARGET' : 'line-' + i);
+  const before = lines.join('\n');
+  const after = before.replaceAll('TARGET', 'TARGET\nNEW');
+  const matches = Array.from({ length: 10 }, (_, i) => 1 + i * 30);
+  const hunks = parseHunks({ hunks: [{ before, after, repeat: matches.length }] })!;
+  const { blocks } = editBlocks(hunks, matches, 1);
+  const changes = blocks.flatMap((b) => diffLines(b.before, b.after)).filter((c) => c.added || c.removed);
+  expect(changes.map((c) => c.value)).toEqual(Array(10).fill('NEW\n'));
+  expect(editBlocks(hunks, matches).virtual).toBe(false);
+  const full = parseHunks({ before, after, match_line_positions: matches, match_line_delta: 1 })!;
+  const small = editBlocks(full, matches, 1);
+  expect(small.virtual).toBe(true);
+  expect(small.blocks.map((b) => b.before).join('')).toBe(before);
+  expect(small.blocks.map((b) => b.after).join('')).toBe(after);
+  const write = parseHunks({ hunks: [{ before, after: 'NEW\n' + before }] })!;
+  const previous = editBlocks(write, [1]);
+  expect(previous.blocks).toHaveLength(1);
+  expect(diffLines(previous.blocks[0].before, previous.blocks[0].after)
+    .filter((c) => c.added || c.removed).map((c) => c.value)).toEqual(['NEW\n']);
+});
+
+it('批量整行插入或删除跨多块时，不会把紧接着的未改行标为一删一增', () => {
+  const context = Array.from({ length: 31 }, (_, i) => 'context-' + i).join('\n');
+  const expanded = 'TARGET\n'.repeat(300) + context;
+  for (const removing of [true, false]) {
+    const before = removing ? expanded : context;
+    const after = removing ? context : expanded;
+    const matches = Array.from({ length: 300 }, (_, i) => removing ? i + 1 : 1);
+    const hunks = parseHunks({ hunks: [{ before, after, repeat: matches.length }] })!;
+    const { blocks } = editBlocks(hunks, matches, removing ? -1 : 1);
+    const changes = blocks.flatMap((b) => diffLines(b.before, b.after)).filter((c) => c.added || c.removed);
+    expect(changes.every((c) => removing ? c.removed : c.added)).toBe(true);
+    expect(changes.map((c) => c.value).join('')).toBe('TARGET\n'.repeat(300));
+  }
+});
+
+it('整文件覆盖写入首次定位到实际变更，不停在原文的首行', () => {
+  const before = Array.from({ length: 100 }, (_, i) => 'line-' + i).join('\n');
+  const metadata = { before, after: before.replace('line-94', 'changed'), match_line_positions: [1], match_line_delta: 0 };
+  act(() => root.render(<FileChangeView toolName="write_file" arguments={{}} metadata={metadata} />));
+  const scroll = vi.fn();
+  const rows = host.querySelectorAll<HTMLElement>('[data-line]');
+  rows.forEach((el, i) => { el.getBoundingClientRect = () => new DOMRect(0, i * 24, 80, 24); });
+  rows[0].parentElement!.scrollTo = scroll;
+  act(() => vi.advanceTimersByTime(50));
+  expect(scroll).toHaveBeenCalledWith({ top: 94 * 24 + 12, behavior: 'smooth' });
+});
