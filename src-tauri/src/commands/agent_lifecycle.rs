@@ -13,7 +13,7 @@ pub async fn agent_start_task(
     app: AppHandle,
     state: State<'_, AppState>,
     session_id: String,
-    prompt: String,
+    prompt: Option<String>,
     mode: AgentMode,
     history_snapshot: HistorySnapshot,
     conversation_id: String,
@@ -35,6 +35,12 @@ pub async fn agent_start_task(
     let model_override = model_id.filter(|s| !s.trim().is_empty());
     // 快照保留调用时的实时消息与可定位锚点；请求角色、压缩边界和工具协议统一
     // 在后端投影，不把仅落库的内部补问混入此前不可见的实时历史。
+    let prompt_origin = PromptOrigin::from_ipc(origin.as_deref());
+    if prompt.is_none()
+        && (!prompt_origin.is_user_input() || !history_snapshot.has_current_user_prompt())
+    {
+        return Err(AppError::Agent("未找到本轮用户输入，请重新发送".into()));
+    }
     let history = state
         .conversation_db
         .resolve_owned_llm_history(&conversation_id, history_snapshot)
@@ -55,7 +61,7 @@ pub async fn agent_start_task(
         // 主任务的思考强度走会话级选择（`session_efforts`），不经 spec 传。
         reasoning_effort: None,
         prompt_extra: Vec::new(),
-        prompt_origin: PromptOrigin::from_ipc(origin.as_deref()),
+        prompt_origin,
         user_input,
     };
     let manager = AgentManager::new(state.inner().clone());

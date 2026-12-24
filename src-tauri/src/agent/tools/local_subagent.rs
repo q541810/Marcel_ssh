@@ -731,7 +731,7 @@ impl AgentTool for LocalSubagentTool {
             },
             session_id: LOCAL_SESSION_SENTINEL.to_string(),
             conversation_id: sub_conversation_id.clone(),
-            prompt,
+            prompt: Some(prompt),
             history,
             // 默认继承父任务模型；候选清单配置后可被 model 参数覆盖（见上）。
             model_override,

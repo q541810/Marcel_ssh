@@ -23,6 +23,20 @@ pub struct HistorySnapshot {
     pub entries: Vec<HistoryEntry>,
 }
 
+impl HistorySnapshot {
+    /// 只有本轮新追加的「用户输入 + 等待回复」能替代独立 prompt。
+    /// 不从旧消息、数据库回读或正文相同的更早一轮猜测。
+    pub(crate) fn has_current_user_prompt(&self) -> bool {
+        matches!(
+            self.entries.as_slice(),
+            [.., HistoryEntry::Transient { message: user }, HistoryEntry::Transient { message: pending }]
+                if user.role == "user" && !user.is_loading && user.db_id.is_none()
+                    && !user.content.is_empty()
+                    && pending.role == "assistant" && pending.is_loading
+        )
+    }
+}
+
 /// 已加载的消息引用与尚未取得数据库身份的流式记录。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "camelCase")]
@@ -624,6 +638,33 @@ mod tests {
 
     fn snapshot(value: Value) -> HistorySnapshot {
         serde_json::from_value(value).expect("history snapshot")
+    }
+
+    #[test]
+    fn only_the_unsaved_user_before_the_loading_reply_can_supply_the_prompt() {
+        let input = json!({"kind":"transient","message":{
+            "role":"user","content":"附件\r\n全文","imagePaths":["c/one.webp"]
+        }});
+        let pending = json!({"kind":"transient","message":{
+            "role":"assistant","content":"","isLoading":true
+        }});
+        let valid = snapshot(json!({"entries":[input, pending]}));
+        assert!(valid.has_current_user_prompt());
+        let db = create_test_db();
+        let history = db.resolve_owned_llm_history("c", valid).unwrap();
+        assert_eq!(history.len(), 1);
+        assert_eq!(history[0].content, "附件\r\n全文");
+        assert_eq!(history[0].image_paths.as_ref().unwrap()[0], "c/one.webp");
+        for entries in [
+            json!([]),
+            json!([input]),
+            json!([stored_entry("x"), pending]),
+            json!([input, pending, input]),
+            json!([{"kind":"transient","message":{"role":"user","content":"x","dbId":"id"}}, pending]),
+            json!([{"kind":"transient","message":{"role":"notice","content":"x"}}, pending]),
+        ] {
+            assert!(!snapshot(json!({ "entries":entries })).has_current_user_prompt());
+        }
     }
 
     fn stored_entry(id: &str) -> Value {

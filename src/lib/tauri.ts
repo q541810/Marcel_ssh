@@ -445,9 +445,18 @@ export async function agentStartTask(
   origin?: 'job_notice',
   userInput?: UserInputMetadata,
 ): Promise<string> {
+  // 已冻结的本轮输入包含附件全文。仅当快照尾部与当前输入完全一致时共用这一份。
+  // 展示元数据仍原样传给落库入口，失败重试和旧调用方仍可使用独立 prompt。
+  const entries = historySnapshot.entries;
+  const current = entries[entries.length - 2];
+  const pending = entries[entries.length - 1];
+  const reusePrompt = !origin && prompt.length > 0
+    && current?.kind === "transient" && current.message.role === "user"
+    && !current.message.isLoading && current.message.dbId == null && current.message.content === prompt
+    && pending?.kind === "transient" && pending.message.role === "assistant" && pending.message.isLoading;
   return invoke<string>("agent_start_task", {
     sessionId,
-    prompt,
+    prompt: reusePrompt ? null : prompt,
     mode,
     conversationId,
     historySnapshot,

@@ -1137,7 +1137,7 @@ impl AgentTool for SubagentTool {
             role: AgentRole::Sub { parent_task_id },
             session_id: exec_session_id.clone(),
             conversation_id: sub_conversation_id.clone(),
-            prompt,
+            prompt: Some(prompt),
             history,
             model_override,
             reasoning_effort: requested_effort.clone(),

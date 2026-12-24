@@ -106,7 +106,8 @@ pub struct AgentSpec {
     pub role: AgentRole,
     pub session_id: String,
     pub conversation_id: String,
-    pub prompt: String,
+    /// 主任务可直接使用快照末尾的本轮用户消息，此时不再单独传一份正文。
+    pub prompt: Option<String>,
     /// 前端传入的历史消息（子任务通常为空）。
     pub history: Vec<LlmMessage>,
     /// 覆盖主模型的 model 名（子任务可选）。
@@ -846,10 +847,10 @@ impl AgentManager {
             &TemplateManager,
             &spec.session_id,
             &tools,
-            &spec.history,
+            spec.history,
             // 这一轮的 prompt 照常作为新的 user 消息接在子 agent 对话后面（续派
             // 与首次派发走同一条路）。
-            Some(spec.prompt.as_str()),
+            spec.prompt,
             &agent_settings.system_prompt,
             &plugin_sections,
             &spec.mode,
@@ -1462,7 +1463,7 @@ async fn collect_plugin_sections(
 /// 带上时间只会让它困惑。
 fn apply_sent_at(
     messages: &mut Vec<LlmMessage>,
-    prompt: Option<&str>,
+    prompt: Option<String>,
     audience: crate::agent::tools::ToolAudience,
     now: chrono::DateTime<chrono::Utc>,
 ) {
@@ -1472,10 +1473,15 @@ fn apply_sent_at(
                 last.sent_at = Some(now);
             }
             _ => {
-                let mut msg = LlmMessage::user(prompt.to_string());
+                let mut msg = LlmMessage::user(prompt);
                 msg.sent_at = Some(now);
                 messages.push(msg);
             }
+        }
+    } else if let Some(last) = messages.last_mut() {
+        // 入口已校验复用的正文来自未落库的本轮用户消息，图片路径仍在同一条消息上。
+        if last.role == LlmRole::User && last.db_id.is_none() && last.sent_at.is_none() {
+            last.sent_at = Some(now);
         }
     }
     if !matches!(audience, crate::agent::tools::ToolAudience::Main) {
@@ -1489,8 +1495,8 @@ fn build_agent_messages(
     template_manager: &TemplateManager,
     session_id: &str,
     tools: &[ToolDefinition],
-    history: &[LlmMessage],
-    prompt: Option<&str>,
+    history: Vec<LlmMessage>,
+    prompt: Option<String>,
     agent_system_prompt: &str,
     plugin_sections: &[String],
     mode: &AgentMode,
@@ -1525,16 +1531,21 @@ fn build_agent_messages(
         extra_sections,
         memory_section,
     )?;
-    let mut messages: Vec<LlmMessage> = Vec::with_capacity(history.len() + 2);
-    messages.push(LlmMessage::system(system_prompt));
-    for msg in history {
-        if msg.role == LlmRole::System {
-            continue;
-        }
-        messages.push(msg.clone());
-    }
+    let mut messages = start_messages(system_prompt, history);
     apply_sent_at(&mut messages, prompt, audience, chrono::Utc::now());
     Ok(messages)
+}
+
+/// 历史已经归当前任务所有。只移动消息结构，正文、工具参数和回程票保留原分配。
+fn start_messages(system_prompt: String, history: Vec<LlmMessage>) -> Vec<LlmMessage> {
+    let mut messages = Vec::with_capacity(history.len() + 2);
+    messages.push(LlmMessage::system(system_prompt));
+    messages.extend(
+        history
+            .into_iter()
+            .filter(|msg| msg.role != LlmRole::System),
+    );
+    messages
 }
 
 /// 统一的任务收尾：更新终态 + **记录回合收尾状态** + 清理作业结算通道 +
@@ -1653,6 +1664,39 @@ mod tests {
     use super::*;
 
     #[test]
+    fn starting_a_turn_moves_history_and_reuses_the_complete_prompt() {
+        let mut reply = LlmMessage::assistant("答".repeat(256 * 1024));
+        reply.provider_output = Some("ticket".repeat(1024));
+        let mut user = LlmMessage::user("附件原文".repeat(128 * 1024));
+        user.image_paths = Some(vec!["conv/image.webp".into()]);
+        let text = reply.content.as_ptr();
+        let ticket = reply.provider_output.as_ref().unwrap().as_ptr();
+        let prompt = user.content.as_ptr();
+        let history = vec![reply, LlmMessage::system("old"), user];
+        let mut messages = start_messages("new".into(), history);
+        let now = chrono::Utc::now();
+        apply_sent_at(
+            &mut messages,
+            None,
+            crate::agent::tools::ToolAudience::Main,
+            now,
+        );
+        assert_eq!(messages.len(), 3);
+        assert_eq!(messages[0].content, "new");
+        assert_eq!(messages[1].content.as_ptr(), text);
+        assert_eq!(
+            messages[1].provider_output.as_ref().unwrap().as_ptr(),
+            ticket
+        );
+        assert_eq!(messages[2].content.as_ptr(), prompt);
+        assert_eq!(
+            messages[2].image_paths.as_ref().unwrap()[0],
+            "conv/image.webp"
+        );
+        assert_eq!(messages[2].sent_at, Some(now));
+    }
+
+    #[test]
     fn apply_sent_at_stamps_prompt_for_main_and_strips_for_subagents() {
         use crate::agent::tools::ToolAudience;
         let now = chrono::Utc::now();
@@ -1662,14 +1706,14 @@ mod tests {
         let mut old = LlmMessage::user("旧消息");
         old.sent_at = Some(earlier);
         let mut msgs = vec![old.clone(), LlmMessage::user("新问题")];
-        apply_sent_at(&mut msgs, Some("新问题"), ToolAudience::Main, now);
+        apply_sent_at(&mut msgs, Some("新问题".into()), ToolAudience::Main, now);
         assert_eq!(msgs.len(), 2);
         assert_eq!(msgs[0].sent_at, Some(earlier), "历史消息的时刻不被改动");
         assert_eq!(msgs[1].sent_at, Some(now));
 
         // 历史里没有本轮 prompt：追加并标上 now。
         let mut msgs = vec![old.clone()];
-        apply_sent_at(&mut msgs, Some("新问题"), ToolAudience::Main, now);
+        apply_sent_at(&mut msgs, Some("新问题".into()), ToolAudience::Main, now);
         assert_eq!(msgs.len(), 2);
         assert_eq!(msgs[1].sent_at, Some(now));
 
@@ -1681,7 +1725,7 @@ mod tests {
         // 子 agent：一律不带时间。
         for audience in [ToolAudience::Sub, ToolAudience::LocalSub] {
             let mut msgs = vec![old.clone()];
-            apply_sent_at(&mut msgs, Some("任务"), audience, now);
+            apply_sent_at(&mut msgs, Some("任务".into()), audience, now);
             assert!(msgs.iter().all(|m| m.sent_at.is_none()));
         }
     }

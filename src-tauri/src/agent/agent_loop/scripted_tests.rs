@@ -454,7 +454,7 @@ fn local_spec(task_id: &str, conversation_id: &str, prompt: &str, mode: AgentMod
         },
         session_id: "local".into(),
         conversation_id: conversation_id.into(),
-        prompt: prompt.into(),
+        prompt: Some(prompt.into()),
         history: Vec::new(),
         model_override: Some(MODEL_ID.into()),
         reasoning_effort: None,
@@ -927,6 +927,101 @@ fn parent_task_fixture(task_id: &str, conversation_id: &str) -> AgentTask {
     }
 }
 
+#[test]
+fn scripted_start_task_reuses_attachment_prompt_once_and_persists_original() {
+    let Scenario { dir, app, runtime } = build_scenario();
+    runtime.block_on(async {
+        let body = "编译🙂\r\n".repeat(1024) + "EOF";
+        let prompt = format!("看看\n\n===== 文件名: build.log =====\n{body}");
+        let expected = prompt.clone();
+        let model = ScriptedModel::start(vec![ModelStep {
+            label: "shared attachment prompt",
+            check: Box::new(move |request| {
+                let messages = main_request_messages(request)?;
+                let mut users = messages.iter().filter(|m| m["role"] == "user");
+                require(
+                    users
+                        .next()
+                        .is_some_and(|m| is_stamped_prompt(m, &expected))
+                        && users.next().is_none(),
+                    "附件正文必须完整且只出现一次",
+                )
+            }),
+            frames: text_frames("读完了"),
+            error_status: None,
+            abort_stream: false,
+        }])
+        .await;
+        let state = isolated_state(
+            dir.path(),
+            &model.base_url,
+            Arc::new(ScriptedExec::default()),
+        );
+        app.manage(state.clone());
+        state
+            .ssh_manager
+            .register_loopback_session(CARD_SESSION)
+            .await;
+        let id = state
+            .conversation_db
+            .create_conversation("scripted-connection", "附件")
+            .unwrap()
+            .id;
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let listener = app.listen("agent://stream/shared-prompt", move |event| {
+            let payload: Value = serde_json::from_str(event.payload()).unwrap();
+            if matches!(
+                payload["type"].as_str(),
+                Some("done" | "error" | "cancelled")
+            ) {
+                let _ = tx.send(payload["type"].clone());
+            }
+        });
+        let input = json!({"version":1, "text":"看看", "textAttachments":[
+            {"id":"a", "name":"build.log","content":body}
+        ]});
+        let snapshot = serde_json::from_value(json!({"entries":[
+            {"kind":"transient","message":{"role":"user","content":prompt}},
+            {"kind":"transient","message":{"role":"assistant","content":"","isLoading":true}}
+        ]}))
+        .unwrap();
+        crate::commands::agent_lifecycle::agent_start_task(
+            app.handle().clone(),
+            app.state::<AppState>(),
+            CARD_SESSION.into(),
+            None,
+            AgentMode::Auto,
+            snapshot,
+            id.clone(),
+            Some("shared-prompt".into()),
+            Some(MODEL_ID.into()),
+            None,
+            Some(input.clone()),
+        )
+        .await
+        .unwrap();
+        let finished = tokio::time::timeout(DEADLINE, rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        model.assert_consumed();
+        assert_eq!(finished, "done");
+        let rows = state.conversation_db.load_messages(&id).unwrap();
+        assert_eq!(rows[0].content, prompt);
+        assert_eq!(rows[0].turn_state.as_deref(), Some("completed"));
+        assert_eq!(
+            serde_json::from_str::<Value>(rows[0].user_input_json.as_deref().unwrap()).unwrap(),
+            input,
+        );
+        app.unlisten(listener);
+    });
+    drop(runtime);
+    #[allow(deprecated)]
+    drop(app.unmanage::<AppState>());
+    drop(app);
+    dir.close().unwrap();
+}
+
 /// 把组装卡在真实的插件注册表读锁上，精确覆盖任务尚未入表的窗口，不靠 sleep。
 #[test]
 fn scripted_production_loop_reserves_before_start_and_releases_before_terminal_event() {
@@ -953,7 +1048,7 @@ fn scripted_production_loop_reserves_before_start_and_releases_before_terminal_e
                 app.handle().clone(),
                 app.state::<AppState>(),
                 CARD_SESSION.into(),
-                PROMPT.into(),
+                Some(PROMPT.into()),
                 AgentMode::Auto,
                 snapshot_from_rows(&[]),
                 id.clone(),
@@ -4195,7 +4290,7 @@ fn hanging_mcp_server_does_not_delay_task_start() {
             role: AgentRole::Main,
             session_id: "fixture-session".into(),
             conversation_id: conversation_id.into(),
-            prompt: "你好".into(),
+            prompt: Some("你好".into()),
             history: Vec::new(),
             model_override: Some(MODEL_ID.into()),
             reasoning_effort: None,

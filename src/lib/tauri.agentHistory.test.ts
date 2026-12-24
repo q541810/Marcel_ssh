@@ -1,6 +1,7 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { agentCompactConversation, agentStartTask } from './tauri';
-import type { HistorySnapshot } from './historySnapshot';
+import { createHistorySnapshot, type HistorySnapshot } from './historySnapshot';
+import { composeUserInput } from './userInput';
 
 const { invoke } = vi.hoisted(() => ({ invoke: vi.fn() }));
 vi.mock('@tauri-apps/api/core', () => ({ invoke }));
@@ -21,6 +22,43 @@ describe('Agent历史快照IPC', () => {
       historySnapshot: snapshot, taskId: 'task', modelId: 'model', origin: null, userInput,
     });
     expect(invoke.mock.calls[0][1]).not.toHaveProperty('history');
+  });
+
+  it('发送大附件只传两份正文，重试和手动压缩仍使用原快照', async () => {
+    const content = 'A'.repeat(4 * 1024 * 1024) + '\r\n最后一行🙂\n';
+    const input = {
+      version: 1 as const, text: '看看',
+      textAttachments: [{ id: 'log', name: 'build.log', content }],
+    };
+    const prompt = composeUserInput(input);
+    const original = createHistorySnapshot([
+      { id: 'new', role: 'user', content: prompt, timestamp: '', imagePaths: ['c/image.png'] },
+      { id: 'pending', role: 'assistant', content: '', timestamp: '', isLoading: true },
+    ]);
+    await agentStartTask('s', prompt, 'agent', 'c', original, 'task', null, undefined, input);
+    const wire = JSON.stringify(invoke.mock.calls[0][1]);
+    expect(wire.length).toBeLessThan(content.length * 2 + 1024);
+    const sent = JSON.parse(wire);
+    expect(sent.prompt).toBeNull();
+    expect(sent.historySnapshot).toEqual(original);
+    expect(sent.historySnapshot.entries[0].message.content).toBe(prompt);
+    expect(sent.userInput).toEqual(input);
+    await agentCompactConversation('c', original, 'compact');
+    expect(invoke.mock.calls[1][1].historySnapshot).toEqual(sent.historySnapshot);
+  });
+
+  it('不从同文旧消息、已落库消息、不同正文或通知中复用输入', async () => {
+    const pending = { kind: 'transient' as const, message: { role: 'assistant' as const, content: '', isLoading: true } };
+    const old = { kind: 'transient' as const, message: { role: 'user' as const, content: '旧消息' } };
+    for (const entries of [
+      [old, pending], [snapshot.entries[0], old, pending],
+      [{ ...old, message: { ...old.message, content: '本轮原文', dbId: 'row' } }, pending],
+    ]) {
+      await agentStartTask('s', '本轮原文', 'agent', 'c', { entries });
+      expect(invoke).toHaveBeenLastCalledWith('agent_start_task', expect.objectContaining({ prompt: '本轮原文' }));
+    }
+    await agentStartTask('s', '旧消息', 'auto', 'c', { entries: [old, pending] }, 'task', null, 'job_notice');
+    expect(invoke).toHaveBeenLastCalledWith('agent_start_task', expect.objectContaining({ prompt: '旧消息' }));
   });
 
   it('作业唤醒仍保留原来的来源标记和缺省字段', async () => {

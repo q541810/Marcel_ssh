@@ -799,7 +799,7 @@ fn run_job() {
             role: AgentRole::Main,
             session_id: session_id.clone(),
             conversation_id: conversation.id.clone(),
-            prompt: job.prompt.clone(),
+            prompt: Some(job.prompt.clone()),
             history: Vec::new(),
             model_override: Some(MODEL_ID.into()),
             reasoning_effort: None,
