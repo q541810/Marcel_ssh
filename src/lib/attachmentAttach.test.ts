@@ -4,6 +4,7 @@ import {
   isTextFileName,
   classifyAttachment,
   base64ToBlob,
+  prepareAttachment,
   decodeTextBytes,
   wrapTextAttachment,
   resolveAttachmentName,
@@ -93,6 +94,32 @@ describe("base64ToBlob", () => {
   it("decodes data URL", () => {
     const blob = base64ToBlob("data:text/plain;base64," + btoa("abc"), "text/plain");
     expect(blob.size).toBe(3);
+  });
+});
+
+describe("prepareAttachment", () => {
+  it("有原生解码时文本直接复用字节数组，图片 Blob 仍保留全部字节", async () => {
+    const expected = new Uint8Array([0, 255, 9, 3]);
+    const decode = vi.fn(() => expected);
+    const original = Object.getOwnPropertyDescriptor(Uint8Array, "fromBase64");
+    Object.defineProperty(Uint8Array, "fromBase64", { value: decode, configurable: true });
+    try {
+      const text = prepareAttachment("text", "data:text/plain;base64,AP8JAw==");
+      expect(text.text).toBe(expected);
+      expect(text.size).toBe(4);
+      const image = prepareAttachment("image", "AP8JAw==");
+      expect(new Uint8Array(await image.image!.arrayBuffer())).toEqual(expected);
+      expect(decode.mock.calls).toEqual([["AP8JAw=="], ["AP8JAw=="]]);
+    } finally {
+      if (original) Object.defineProperty(Uint8Array, "fromBase64", original);
+      else Reflect.deleteProperty(Uint8Array, "fromBase64");
+    }
+  });
+
+  it("直接拖入的 File / Blob 不做额外复制", () => {
+    const file = new Blob(["file"]);
+    expect(prepareAttachment("image", file).image).toBe(file);
+    expect(prepareAttachment("text", file).text).toBe(file);
   });
 });
 

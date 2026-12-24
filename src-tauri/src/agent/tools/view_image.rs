@@ -2,7 +2,7 @@
 use std::io::Cursor;
 
 use async_trait::async_trait;
-use image::{imageops::FilterType, DynamicImage, ImageDecoder, ImageFormat, ImageReader, Limits};
+use image::{DynamicImage, ImageDecoder, ImageFormat, ImageReader, Limits};
 use serde_json::{json, Value};
 use tokio::io::AsyncReadExt;
 
@@ -10,6 +10,9 @@ use super::{AgentTool, ToolContext, ToolOutput};
 use crate::agent::risk::Disposition;
 use crate::error::AppError;
 use crate::util::{validate_sftp_remote_path, MAX_PREVIEW_IMAGE_BYTES};
+
+#[path = "view_image_resize.rs"]
+mod resize;
 
 // 与 src/lib/imageAttach.ts 的用户附图保持一致。解码内存还要单独限制，
 // 小体积的 PNG / GIF 也可能声明极大的画布，尤其不能在手机上直接分配。
@@ -104,7 +107,7 @@ async fn read_snapshot(ctx: &ToolContext, path: &str) -> Result<Snapshot, String
         bytes
     };
     // 取消时即便阻塞任务仍在解码，也不会在后台留下图片文件。
-    tokio::task::spawn_blocking(move || decode_snapshot(&bytes))
+    tokio::task::spawn_blocking(move || decode_snapshot(bytes))
         .await
         .map_err(|_| "处理图片失败".to_owned())?
 }
@@ -175,14 +178,16 @@ fn decode_error(e: image::ImageError) -> String {
     .into()
 }
 
-fn decode_snapshot(bytes: &[u8]) -> Result<Snapshot, String> {
-    let format = image::guess_format(bytes).map_err(|_| FORMATS)?;
+fn decode_snapshot(bytes: Vec<u8>) -> Result<Snapshot, String> {
+    let format = image::guess_format(&bytes).map_err(|_| FORMATS)?;
     if !matches!(
         format,
         ImageFormat::Png | ImageFormat::Jpeg | ImageFormat::Gif | ImageFormat::WebP
     ) {
         return Err(FORMATS.into());
     }
+    // 原文件随解码器一起释放，旋转、缩放和编码不再持有它。
+    let source_len = bytes.len();
     let mut reader = ImageReader::with_format(Cursor::new(bytes), format);
     let mut limits = Limits::default();
     limits.max_alloc = Some(DECODE_BUDGET);
@@ -206,7 +211,7 @@ fn decode_snapshot(bytes: &[u8]) -> Result<Snapshot, String> {
     img.apply_orientation(orientation);
     let (width, height) = (img.width(), img.height());
     if width.max(height) > MAX_EDGE {
-        img = img.resize(MAX_EDGE, MAX_EDGE, FilterType::Triangle);
+        img = resize::fit(&img, MAX_EDGE);
     }
     // 使用纯 Rust WebP 编码保留透明通道和小字，重新编码也会去掉 EXIF 等元数据。
     // 无损编码无法调质量，超过附件预算时继续等比缩小。
@@ -218,15 +223,16 @@ fn decode_snapshot(bytes: &[u8]) -> Result<Snapshot, String> {
             return Ok(Snapshot {
                 width,
                 height,
-                bytes: bytes.len(),
+                bytes: source_len,
                 format,
                 webp: webp.into_inner(),
                 snapshot_width: img.width(),
                 snapshot_height: img.height(),
             });
         }
+        drop(webp);
         let edge = img.width().max(img.height()) * 3 / 4;
-        img = img.resize(edge, edge, FilterType::Triangle);
+        img = resize::fit(&img, edge);
     }
 }
 
@@ -242,7 +248,7 @@ mod tests {
             DynamicImage::new_rgb8(4096, 24)
                 .write_to(&mut data, format)
                 .unwrap();
-            let result = decode_snapshot(data.get_ref()).unwrap();
+            let result = decode_snapshot(data.into_inner()).unwrap();
             assert_eq!(result.format, format);
             assert_eq!((result.width, result.height), (4096, 24));
             assert_eq!((result.snapshot_width, result.snapshot_height), (2048, 12));
@@ -255,13 +261,54 @@ mod tests {
     }
 
     #[test]
+    fn view_image_preserves_snapshot_bytes_for_transparent_png_and_rotated_jpeg() {
+        use image::{codecs::jpeg::JpegEncoder, imageops::FilterType, ImageEncoder};
+
+        let source = RgbaImage::from_fn(2111, 39, |x, y| {
+            Rgba([x as u8, (x ^ y) as u8, y as u8, (x * y) as u8])
+        });
+        let mut png = Cursor::new(Vec::new());
+        source.write_to(&mut png, ImageFormat::Png).unwrap();
+        let mut jpeg = Vec::new();
+        let mut encoder = JpegEncoder::new(&mut jpeg);
+        // TIFF 小端，唯一字段为 Orientation = 6，顺时针转 90 度。
+        encoder
+            .set_exif_metadata(vec![
+                73, 73, 42, 0, 8, 0, 0, 0, 1, 0, 18, 1, 3, 0, 1, 0, 0, 0, 6, 0, 0, 0, 0, 0, 0, 0,
+            ])
+            .unwrap();
+        encoder
+            .encode_image(&DynamicImage::ImageRgba8(source).into_rgb8())
+            .unwrap();
+        for (bytes, rotate) in [(png.into_inner(), false), (jpeg, true)] {
+            let original = image::load_from_memory(&bytes).unwrap();
+            let oriented = if rotate {
+                original.rotate90()
+            } else {
+                original
+            };
+            let mut expected = Cursor::new(Vec::new());
+            oriented
+                .resize(MAX_EDGE, MAX_EDGE, FilterType::Triangle)
+                .write_to(&mut expected, ImageFormat::WebP)
+                .unwrap();
+            let source_len = bytes.len();
+            let snapshot = decode_snapshot(bytes).unwrap();
+            assert_eq!(snapshot.bytes, source_len);
+            assert_eq!(snapshot.width, oriented.width());
+            assert_eq!(snapshot.height, oriented.height());
+            assert!(snapshot.webp == expected.into_inner());
+        }
+    }
+
+    #[test]
     fn view_image_gif_uses_only_first_frame() {
         let mut data = Vec::new();
         let frame = |r| RgbaImage::from_pixel(4, 4, Rgba([r, 0, 0, 255]));
         GifEncoder::new(&mut data)
             .encode_frames([Frame::new(frame(255)), Frame::new(frame(0))])
             .unwrap();
-        let result = decode_snapshot(&data).unwrap();
+        let result = decode_snapshot(data).unwrap();
         assert_eq!(
             image::load_from_memory(&result.webp).unwrap().into_rgba8(),
             frame(255)
@@ -277,10 +324,10 @@ mod tests {
         }
         assert!(check_size(MAX_PREVIEW_IMAGE_BYTES).is_ok());
         assert!(check_size(MAX_PREVIEW_IMAGE_BYTES + 1).is_err());
-        assert!(decode_snapshot(b"<svg>not a png</svg>").is_err());
-        assert!(decode_snapshot(b"GIF89a").is_err());
+        assert!(decode_snapshot(b"<svg>not a png</svg>".to_vec()).is_err());
+        assert!(decode_snapshot(b"GIF89a".to_vec()).is_err());
         // GIF 头声称有 65535 × 65535 画布。不能为它分配像素内存。
         let data = b"GIF89a\xff\xff\xff\xff\x00\x00\x00\x2c\x00\x00\x00\x00\x01\x00\x01\x00\x00";
-        assert!(decode_snapshot(data).is_err());
+        assert!(decode_snapshot(data.to_vec()).is_err());
     }
 }

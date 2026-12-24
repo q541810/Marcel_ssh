@@ -224,20 +224,37 @@ export function classifyAttachment(
   return "unsupported";
 }
 
-/** base64 → Blob（data URL 或裸 base64 均可）。 */
-export function base64ToBlob(
-  base64: string,
-  mime = "application/octet-stream",
-): Blob {
-  const raw = base64.includes(",")
-    ? base64.slice(base64.indexOf(",") + 1)
-    : base64;
+/** 新 WebView 直接解码到字节数组，少一整个文件大小的 atob 中间字符串。 */
+function base64ToBytes(base64: string): Uint8Array<ArrayBuffer> {
+  const raw = base64.slice(base64.indexOf(",") + 1);
+  if ("fromBase64" in Uint8Array && typeof Uint8Array.fromBase64 === "function") {
+    return Uint8Array.fromBase64(raw);
+  }
   const binary = atob(raw);
   const bytes = new Uint8Array(binary.length);
   for (let i = 0; i < binary.length; i++) {
     bytes[i] = binary.charCodeAt(i);
   }
-  return new Blob([bytes], { type: mime });
+  return bytes;
+}
+
+/** base64 → Blob（data URL 或裸 base64 均可）。 */
+export function base64ToBlob(
+  base64: string,
+  mime = "application/octet-stream",
+): Blob {
+  return new Blob([base64ToBytes(base64)], { type: mime });
+}
+
+/** 只有图片解码需要 Blob。选择器返回的文本直接读字节，避免 Blob 再复制到 ArrayBuffer。 */
+export function prepareAttachment(kind: "image" | "text", source: Blob | string) {
+  if (kind === "image") {
+    const image = typeof source === "string" ? base64ToBlob(source) : source;
+    return { kind, size: image.size, image };
+  }
+  const text = typeof source === "string" ? base64ToBytes(source) : source;
+  const size = text instanceof Uint8Array ? text.byteLength : text.size;
+  return { kind, size, text };
 }
 
 /** 文本解码：UTF-8 严格优先，失败 fallback GBK/GB18030（Windows 常见编码）。 */

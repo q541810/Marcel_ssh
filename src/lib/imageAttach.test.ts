@@ -12,6 +12,7 @@ let canvas: {
 };
 let createUrl: ReturnType<typeof vi.fn>;
 let revokeUrl: ReturnType<typeof vi.fn>;
+let source: string;
 
 beforeEach(() => {
   dimensions = { width: 100, height: 100 };
@@ -34,7 +35,8 @@ beforeEach(() => {
       height = dimensions.height;
       onload: (() => void) | null = null;
       onerror: (() => void) | null = null;
-      set src(_value: string) {
+      set src(value: string) {
+        source = value;
         queueMicrotask(() =>
           brokenImage ? this.onerror?.() : this.onload?.(),
         );
@@ -65,8 +67,18 @@ afterEach(() => {
 
 describe("imageAttach 压缩与临时资源", () => {
   it("成功后回收解码 URL，只把最终预览 URL 交给 manager", async () => {
+    const read = FileReader.prototype.readAsDataURL;
+    const sizes: number[][] = [];
+    vi.spyOn(FileReader.prototype, "readAsDataURL").mockImplementation(function (
+      this: FileReader,
+      blob: Blob,
+    ) {
+      sizes.push([canvas.width, canvas.height]);
+      return read.call(this, blob);
+    });
     const result = await compressImageFile(new Blob(["source"]));
-    expect(result.dataUrl).toMatch(/^data:image\/webp;base64,/);
+    expect(sizes).toEqual([[0, 0]]);
+    expect(result.dataUrl).toBe(`data:image/webp;base64,${btoa("compressed")}`);
     expect(result.previewUrl).toBe("blob:2");
     expect(revokeUrl.mock.calls).toEqual([["blob:1"]]);
   });
@@ -82,13 +94,26 @@ describe("imageAttach 压缩与临时资源", () => {
 
   it("极窄的长图缩放后仍至少一像素，零尺寸图明确拒绝", async () => {
     dimensions = { width: 1, height: 10000 };
+    const frames: [number, number, string][] = [];
+    canvas.toBlob.mockImplementation((callback: BlobCallback) => {
+      frames.push([canvas.width, canvas.height, source]);
+      callback(new Blob(["compressed"]));
+    });
     await compressImageFile(new Blob(["source"]));
-    expect(canvas.width).toBe(1);
-    expect(canvas.height).toBe(2048);
+    expect(frames).toEqual([[1, 2048, ""]]);
     dimensions = { width: 0, height: 100 };
     await expect(compressImageFile(new Blob(["source"]))).rejects.toThrow(
       "图片尺寸无效",
     );
+  });
+
+  it("绘制失败也释放解码原图和画布", async () => {
+    dimensions = { width: 4096, height: 4096 };
+    canvas.getContext.mockReturnValue(null);
+    await expect(compressImageFile(new Blob(["source"]))).rejects.toThrow("Canvas 不可用");
+    expect(source).toBe("");
+    expect([canvas.width, canvas.height]).toEqual([0, 0]);
+    expect(createUrl).toHaveBeenCalledTimes(1);
   });
 
   it("编码器降质后仍超限时不生成无法发送的预览", async () => {
@@ -100,6 +125,8 @@ describe("imageAttach 压缩与临时资源", () => {
     await expect(compressImageFile(new Blob(["source"]))).rejects.toThrow(
       "图片压缩后仍超过 5 MB",
     );
+    expect(canvas.toBlob).toHaveBeenCalledTimes(6);
+    expect([canvas.width, canvas.height]).toEqual([0, 0]);
     expect(createUrl).toHaveBeenCalledTimes(1);
     expect(revokeUrl.mock.calls).toEqual([["blob:1"]]);
   });

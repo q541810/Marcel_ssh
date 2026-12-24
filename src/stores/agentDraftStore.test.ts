@@ -381,6 +381,47 @@ describe("Agent 附件草稿 manager", () => {
     Object.defineProperty(hugeText, "size", { value: MAX_TEXT_FILE_BYTES + 1 });
     await store().importFiles(key, [hugeText]);
     expect(draft().attachments[2].error).toContain("5 MB");
+    mocks.read.mockResolvedValueOnce({
+      name: "log.txt",
+      base64: "invalid!",
+      size: MAX_TEXT_FILE_BYTES + 1,
+    });
+    await store().importPaths(key, ["/log.txt"]);
+    expect(draft().attachments[3]).toMatchObject({
+      error: expect.stringContaining("5 MB"),
+      size: MAX_TEXT_FILE_BYTES + 1,
+    });
+  });
+
+  it("选择器文本按读取后的文件名和实际字节处理，入队后可恢复再发", async () => {
+    mocks.name.mockResolvedValueOnce("picture.png");
+    mocks.read.mockResolvedValueOnce({
+      name: "legacy.log",
+      base64: btoa("\xd6\xd0\xce\xc4"),
+      size: 0,
+    });
+    await store().importPaths(key, ["content://provider/document/123"]);
+    const expected = { name: "legacy.log", content: "中文", size: 4 };
+    expect(draft().attachments[0]).toMatchObject({ ...expected, status: "ready", kind: "text" });
+    expect(mocks.compress).not.toHaveBeenCalled();
+    const queued = store().takeDetachedDraft(key)!;
+    expect(queued.textAttachments[0]).toMatchObject(expected);
+    store().restoreDetached(key, queued);
+    const snapshot = store().takeSendSnapshot(key)!;
+    expect(snapshot.textAttachments[0]).toMatchObject(expected);
+  });
+
+  it("选择器读到二进制文本也能按原路径重试", async () => {
+    mocks.read.mockResolvedValueOnce({
+      name: "notes.txt",
+      base64: btoa("a\0b"),
+      size: 3,
+    });
+    await store().importPaths(key, ["/notes.txt"]);
+    const item = draft().attachments[0];
+    expect(item.error).toContain("二进制");
+    await store().retry(key, item.id);
+    expect(draft().attachments[0]).toMatchObject({ status: "ready", content: "port=22" });
   });
 
   it("未知二进制内容明确报错，GBK 文本仍可导入", async () => {

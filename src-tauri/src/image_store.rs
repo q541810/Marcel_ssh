@@ -1,7 +1,10 @@
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
+use std::sync::{LazyLock, OnceLock};
+use std::time::Duration;
 
 use base64::{engine::general_purpose::STANDARD as B64, Engine};
+use parking_lot::Mutex;
+use tokio::time::Instant;
 use uuid::Uuid;
 
 use crate::data::DataSourceId;
@@ -126,62 +129,71 @@ pub fn read_image_data_url(rel: &str) -> Result<String, String> {
 
 // —— data URL 的进程内 LRU ─────────────────────────────────────────────
 // vision 开启时每轮 LLM 请求都会把消息里的图片读回来；图片文件按内容哈希命名、
-// 写入后不可变，逐轮读盘 + base64 是纯浪费。按字节预算淘汰，删除图片/会话时
-// 联动清条目，缓存里不留已删数据。
+// 写入后不可变，逐轮读盘 + base64 是纯浪费。按字节预算和每张图的空闲时间淘汰，
+// 删除图片/会话时联动清条目。
 
 /// data URL 缓存的字节预算（base64 文本长度计）。
 const DATA_URL_CACHE_BUDGET_BYTES: usize = 32 * 1024 * 1024;
+const DATA_URL_IDLE: Duration = Duration::from_secs(5 * 60);
 
+#[derive(Default)]
 struct DataUrlLru {
-    /// rel 路径 → (data URL, 字节大小)。键与会话目录同名前缀（`conv/msg_0.webp`）。
-    entries: std::collections::HashMap<String, (String, usize)>,
-    /// 使用顺序：尾部 = 最近使用，超预算从头部淘汰。
-    order: std::collections::VecDeque<String>,
+    entries: std::collections::HashMap<String, String>,
+    /// 同一空闲期下，最久未使用的图片也最先到期。尾部为最近使用。
+    order: std::collections::VecDeque<(String, Instant)>,
     used_bytes: usize,
+    reaper: Option<tokio::task::JoinHandle<()>>,
 }
 
 impl DataUrlLru {
-    fn new() -> Self {
-        Self {
-            entries: std::collections::HashMap::new(),
-            order: std::collections::VecDeque::new(),
-            used_bytes: 0,
+    fn evict_oldest(&mut self) {
+        if let Some((rel, _)) = self.order.pop_front() {
+            self.remove_entry(&rel);
         }
     }
 
-    fn touch(&mut self, rel: &str) {
-        if let Some(pos) = self.order.iter().position(|k| k == rel) {
-            let k = self.order.remove(pos).unwrap();
-            self.order.push_back(k);
-        }
-    }
-
-    fn insert(&mut self, rel: String, url: String, size: usize) {
-        if let Some((old, old_size)) = self.entries.insert(rel.clone(), (url, size)) {
-            let _ = old;
-            self.used_bytes = self.used_bytes.saturating_sub(old_size);
-            if let Some(pos) = self.order.iter().position(|k| *k == rel) {
-                self.order.remove(pos);
+    fn expire(&mut self, now: Instant) -> Option<Instant> {
+        while let Some(&(_, deadline)) = self.order.front() {
+            if deadline > now {
+                return Some(deadline);
             }
+            self.evict_oldest();
         }
-        self.order.push_back(rel);
-        self.used_bytes += size;
+        None
+    }
+
+    fn get(&mut self, rel: &str) -> Option<String> {
+        let now = Instant::now();
+        self.expire(now);
+        let url = self.entries.get(rel)?;
+        let pos = self.order.iter().position(|(k, _)| k == rel)?;
+        let (key, _) = self.order.remove(pos)?;
+        self.order.push_back((key, now + DATA_URL_IDLE));
+        Some(url.clone())
+    }
+
+    fn insert(&mut self, rel: String, url: String) {
+        if self.entries.contains_key(&rel) {
+            self.remove(&rel);
+        }
+        self.used_bytes += url.len();
+        self.entries.insert(rel.clone(), url);
+        self.order.push_back((rel, Instant::now() + DATA_URL_IDLE));
         while self.used_bytes > DATA_URL_CACHE_BUDGET_BYTES {
-            let Some(evict) = self.order.pop_front() else {
-                break;
-            };
-            if let Some((_, sz)) = self.entries.remove(&evict) {
-                self.used_bytes = self.used_bytes.saturating_sub(sz);
-            }
+            self.evict_oldest();
+        }
+    }
+
+    fn remove_entry(&mut self, rel: &str) {
+        if let Some(url) = self.entries.remove(rel) {
+            self.used_bytes -= url.len();
         }
     }
 
     fn remove(&mut self, rel: &str) {
-        if let Some((_, sz)) = self.entries.remove(rel) {
-            self.used_bytes = self.used_bytes.saturating_sub(sz);
-        }
-        if let Some(pos) = self.order.iter().position(|k| k == rel) {
+        if let Some(pos) = self.order.iter().position(|(k, _)| k == rel) {
             self.order.remove(pos);
+            self.remove_entry(rel);
         }
     }
 
@@ -199,43 +211,51 @@ impl DataUrlLru {
     }
 }
 
-static DATA_URL_CACHE: std::sync::Mutex<Option<DataUrlLru>> = std::sync::Mutex::new(None);
+static DATA_URL_CACHE: LazyLock<Mutex<DataUrlLru>> = LazyLock::new(Default::default);
 
-fn with_cache<R>(f: impl FnOnce(&mut DataUrlLru) -> R) -> R {
-    let mut guard = DATA_URL_CACHE.lock().unwrap_or_else(|e| e.into_inner());
-    let lru = guard.get_or_insert_with(DataUrlLru::new);
-    f(lru)
+fn cache_data_url(cache: &'static Mutex<DataUrlLru>, rel: &str, url: String) {
+    let mut lru = cache.lock();
+    lru.insert(rel.to_string(), url);
+    if lru.order.is_empty() || lru.reaper.as_ref().is_some_and(|task| !task.is_finished()) {
+        return;
+    }
+    // 命中只会把到期时间推迟，一份缓存只需一个定时任务。醒来在锁内复查队首，
+    // 这样刚续期的图片不会误删，退出时也不会漏掉并发插入的第一张图。
+    let runtime = tokio::runtime::Handle::try_current()
+        .unwrap_or_else(|_| tauri::async_runtime::handle().inner().clone());
+    lru.reaper = Some(runtime.spawn(async move {
+        loop {
+            let deadline = {
+                let mut lru = cache.lock();
+                let Some(deadline) = lru.expire(Instant::now()) else {
+                    *lru = DataUrlLru::default();
+                    return;
+                };
+                deadline
+            };
+            tokio::time::sleep_until(deadline).await;
+        }
+    }));
 }
 
 /// 带进程内 LRU 的 [`read_image_data_url`]：命中直接回 data URL，未命中读盘
 /// 后入缓存（只缓存成功结果——读失败可能可修复，不固化）。
 pub fn read_image_data_url_cached(rel: &str) -> Result<String, String> {
-    let hit = with_cache(|lru| {
-        if let Some((url, _)) = lru.entries.get(rel) {
-            let url = url.clone();
-            lru.touch(rel);
-            Some(url)
-        } else {
-            None
-        }
-    });
-    if let Some(url) = hit {
+    if let Some(url) = DATA_URL_CACHE.lock().get(rel) {
         return Ok(url);
     }
     let url = read_image_data_url(rel)?;
-    let size = url.len();
-    with_cache(|lru| lru.insert(rel.to_string(), url.clone(), size));
+    cache_data_url(&DATA_URL_CACHE, rel, url.clone());
     Ok(url)
 }
 
 /// 测试专用：清空 data URL 缓存。
 #[cfg(test)]
 pub(crate) fn clear_data_url_cache_for_test() {
-    with_cache(|lru| {
-        lru.entries.clear();
-        lru.order.clear();
-        lru.used_bytes = 0;
-    });
+    let mut lru = DATA_URL_CACHE.lock();
+    lru.entries.clear();
+    lru.order.clear();
+    lru.used_bytes = 0;
 }
 
 fn guess_mime(path: &Path, bytes: &[u8]) -> &'static str {
@@ -284,11 +304,11 @@ pub fn delete_image(rel: &str) -> Result<(), String> {
     let path = resolve_relative(rel)?;
     match std::fs::remove_file(&path) {
         Ok(()) => {
-            with_cache(|lru| lru.remove(rel));
+            DATA_URL_CACHE.lock().remove(rel);
             Ok(())
         }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            with_cache(|lru| lru.remove(rel));
+            DATA_URL_CACHE.lock().remove(rel);
             Ok(())
         }
         Err(e) => Err(format!("delete image: {}", e)),
@@ -309,7 +329,7 @@ pub fn delete_conversation_images(conversation_id: &str) {
     }
     let dir = root.join(conversation_id);
     let _ = std::fs::remove_dir_all(dir);
-    with_cache(|lru| lru.remove_prefix(conversation_id));
+    DATA_URL_CACHE.lock().remove_prefix(conversation_id);
 }
 
 /// Absolute path for UI asset protocol (if needed).
@@ -380,6 +400,57 @@ mod tests {
         assert_eq!(third, first, "重新落盘后应重读并得到一致内容");
         delete_conversation_images("conv1");
         assert!(read_image_data_url_cached(&rel).is_err());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn data_url_cache_expires_idle_images_without_more_reads() {
+        // 独立缓存和暂停时钟，不占用文件系统测试共用的全局锁。
+        static CACHE: LazyLock<Mutex<DataUrlLru>> = LazyLock::new(Default::default);
+        cache_data_url(&CACHE, "a/1", "abc".into());
+        let worker = CACHE.lock().reaper.as_ref().unwrap().id();
+        cache_data_url(&CACHE, "b/2", "defgh".into());
+        assert_eq!(CACHE.lock().reaper.as_ref().unwrap().id(), worker);
+
+        let half = DATA_URL_IDLE / 2;
+        tokio::time::sleep(half).await;
+        assert_eq!(CACHE.lock().get("a/1").as_deref(), Some("abc"));
+        tokio::time::sleep(half + Duration::from_secs(1)).await;
+        {
+            let lru = CACHE.lock();
+            assert_eq!(lru.used_bytes, 3);
+            assert!(lru.entries.contains_key("a/1"));
+            assert!(!lru.entries.contains_key("b/2"));
+        }
+        tokio::time::sleep(half).await;
+        {
+            let lru = CACHE.lock();
+            assert!(lru.entries.is_empty() && lru.order.is_empty());
+            assert_eq!(lru.used_bytes, 0);
+            assert!(lru.reaper.is_none());
+        }
+        cache_data_url(&CACHE, "c/3", "new".into());
+        tokio::time::sleep(DATA_URL_IDLE + Duration::from_secs(1)).await;
+        assert!(CACHE.lock().reaper.is_none());
+        assert!(CACHE.lock().entries.is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn data_url_cache_replacement_and_deletion_keep_expiry_order() {
+        let mut lru = DataUrlLru::default();
+        lru.insert("a/1".into(), "first".into());
+        lru.insert("a/2".into(), "second".into());
+        lru.insert("b/1".into(), "third".into());
+        tokio::time::advance(DATA_URL_IDLE / 2).await;
+        lru.insert("a/1".into(), "replacement".into());
+        lru.remove_prefix("b");
+        assert_eq!(lru.used_bytes, "secondreplacement".len());
+        tokio::time::advance(DATA_URL_IDLE / 2).await;
+        assert!(lru.get("a/2").is_none());
+        assert_eq!(lru.used_bytes, "replacement".len());
+        assert_eq!(lru.order.len(), 1);
+        lru.remove("a/1");
+        assert!(lru.order.is_empty());
+        assert_eq!(lru.used_bytes, 0);
     }
 
     #[test]

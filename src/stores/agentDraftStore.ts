@@ -11,9 +11,10 @@ import {
   MAX_ATTACHMENT_READ_BYTES,
   MAX_TEXT_FILE_BYTES,
   attachmentTooLargeMessage,
-  base64ToBlob,
   blobToText,
   classifyAttachment,
+  decodeTextBytes,
+  prepareAttachment,
   readLocalAttachment,
   resolveAttachmentName,
 } from "@/lib/attachmentAttach";
@@ -217,6 +218,7 @@ function updateDraft(
 
 function releaseResource(resource: AttachmentResource): void {
   resource.generation++;
+  resource.source = undefined;
   resources.delete(resource.id);
   if (resource.previewUrl) {
     revokePendingImages([
@@ -317,10 +319,10 @@ async function readResource(resource: AttachmentResource): Promise<void> {
       throw new Error("不支持此文件类型，请选择图片或文本文件");
     if (kind === "image") checkImageCapacity(resource);
 
-    let blob: Blob;
+    let attachment;
     let displayName = name;
     if (source.kind === "file") {
-      blob = source.file;
+      attachment = prepareAttachment(kind, source.file);
     } else {
       const result = await readLocalAttachment(source.path);
       if (!isCurrent(resource, generation)) return;
@@ -339,16 +341,18 @@ async function readResource(resource: AttachmentResource): Promise<void> {
       if (kind === "unsupported")
         throw new Error("不支持此文件类型，请选择图片或文本文件");
       if (kind === "image") checkImageCapacity(resource);
-      blob = base64ToBlob(result.base64);
+      if (kind === "text" && result.size > MAX_TEXT_FILE_BYTES) {
+        patchCurrent(resource, generation, { size: result.size });
+        throw new Error(attachmentTooLargeMessage(displayName, MAX_TEXT_FILE_BYTES));
+      }
+      attachment = prepareAttachment(kind, result.base64);
     }
-    if (blob.size > MAX_ATTACHMENT_READ_BYTES) {
-      throw new Error(
-        attachmentTooLargeMessage(displayName, MAX_ATTACHMENT_READ_BYTES),
-      );
-    }
-    patchCurrent(resource, generation, { size: blob.size });
-    if (kind === "image") {
-      const image = await compressImageFile(blob);
+    const { size } = attachment;
+    if (size > MAX_ATTACHMENT_READ_BYTES)
+      throw new Error(attachmentTooLargeMessage(displayName, MAX_ATTACHMENT_READ_BYTES));
+    patchCurrent(resource, generation, { size });
+    if (attachment.kind === "image") {
+      const image = await compressImageFile(attachment.image);
       if (!isCurrent(resource, generation)) {
         revokePendingImages([{ id: resource.id, ...image }]);
         return;
@@ -363,12 +367,10 @@ async function readResource(resource: AttachmentResource): Promise<void> {
       )
         resource.source = undefined;
     } else {
-      if (blob.size > MAX_TEXT_FILE_BYTES) {
-        throw new Error(
-          attachmentTooLargeMessage(displayName, MAX_TEXT_FILE_BYTES),
-        );
-      }
-      const content = await blobToText(blob);
+      if (size > MAX_TEXT_FILE_BYTES)
+        throw new Error(attachmentTooLargeMessage(displayName, MAX_TEXT_FILE_BYTES));
+      const { text } = attachment;
+      const content = text instanceof Uint8Array ? decodeTextBytes(text) : await blobToText(text);
       if (
         patchCurrent(resource, generation, {
           content,
@@ -471,6 +473,11 @@ async function importSources(
         ? `最多添加 ${MAX_ATTACHMENTS} 个附件，已忽略 ${sources.length - room} 个`
         : null,
   }));
+  // 等待读取时只保留资源表，避免整个批次的原始 File 跟着最后一项等。
+  return readPending(pending);
+}
+
+async function readPending(pending: AttachmentResource[]): Promise<void> {
   // 顺序读取限制解码的瞬时内存；占位顺序不受其它批次完成先后影响。
   for (const resource of pending) {
     if (resources.get(resource.id) === resource && resource.owner === "draft")
