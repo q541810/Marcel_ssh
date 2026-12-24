@@ -113,6 +113,76 @@ afterEach(() => {
  * 不能勾选它——勾选会弹出「已选 1 个 · 复制/剪切/删除」批量操作条，用户根本没要批量。
  */
 describe('桌面文件管理器：定位文件只设焦点，不进入批量选择', () => {
+  it('放大字号后按实际小数行高定位，向上滚动时目标留在吸顶表头下面', async () => {
+    const style = document.createElement('style');
+    style.textContent = 'tr[data-file-name] { height: 31.5px }';
+    document.head.appendChild(style);
+    try {
+      mocks.sftpListDir.mockResolvedValue(Array.from({ length: 1000 }, (_, i) => ({
+        ...entries[1], name: 'file-' + i,
+      })));
+      await mount();
+      const table = container.querySelector('table')!;
+      const scroller = table.parentElement!;
+      Object.defineProperty(scroller, 'clientHeight', { value: 320 });
+      Object.defineProperty(table.tHead!, 'clientHeight', { value: 32 });
+      const jump = async (index: number) => {
+        await act(async () => {
+          useFileNavStore.getState().push({
+            sessionId: 'sess-1', path: '/file-' + index, isDir: false, size: 12, intent: 'reveal',
+          });
+        });
+      };
+      await jump(888);
+      expect(scroller.scrollTop).toBe(Math.ceil(889 * 31.5 - 320 + 32));
+      await jump(333);
+      expect(scroller.scrollTop).toBe(Math.floor(333 * 31.5));
+      expect(row('file-333').getAttribute('aria-selected')).toBe('true');
+    } finally {
+      style.remove();
+    }
+  });
+
+  it('大目录只建附近的行，屏外定位按排序后的完整文件名，勾选和全选不受渲染范围限制', async () => {
+    const target = 'z-"[1]"-' + '长文件名'.repeat(38) + '.txt';
+    const items = Array.from({ length: 2000 }, (_, i) => ({ ...entries[1], name: 'file-' + i }));
+    mocks.sftpListDir.mockResolvedValue([{ ...entries[1], name: target }, ...items.reverse()]);
+    await mount();
+    const table = container.querySelector('table')!;
+    const scroller = table.parentElement!;
+    const scrollTo = (top: number) => act(() => {
+      scroller.scrollTop = top;
+      scroller.dispatchEvent(new Event('scroll'));
+    });
+    expect(table.querySelectorAll('[data-file-name]').length).toBeLessThan(100);
+    expect(table.getAttribute('aria-rowcount')).toBe('2002');
+    expect(row('file-0')).toBeTruthy();
+    expect(table.textContent).not.toContain(target);
+    await act(async () => {
+      useFileNavStore.getState().push({
+        sessionId: 'sess-1', path: '/' + target, isDir: false, size: 12, intent: 'reveal',
+      });
+    });
+    const last = table.querySelector<HTMLElement>('[aria-selected=true]')!;
+    expect(last.dataset.fileName).toBe(target);
+    expect(last.getAttribute('aria-rowindex')).toBe('2002');
+    expect(last.classList.contains('jump-flash')).toBe(true);
+    expect(container.textContent).not.toContain('已选');
+    expect(row('file-0')).toBeNull();
+    const end = scroller.scrollTop;
+    expect(end).toBeGreaterThan(0);
+    act(() => last.querySelector('input')!.click());
+    scrollTo(0);
+    expect(container.textContent).toContain('已选 1 个');
+    expect(row('file-0').querySelector('input')!.checked).toBe(false);
+    scrollTo(end);
+    expect(table.querySelector<HTMLInputElement>('[aria-rowindex="2002"] input')!.checked).toBe(true);
+    act(() => table.querySelector('thead input')!.dispatchEvent(new MouseEvent('click', { bubbles: true })));
+    expect(container.textContent).toContain('已选 2001 个');
+    scrollTo(0);
+    expect(row('file-0').querySelector('input')!.checked).toBe(true);
+  });
+
   const reveal = async () => {
     await act(async () => {
       useFileNavStore.getState().push({

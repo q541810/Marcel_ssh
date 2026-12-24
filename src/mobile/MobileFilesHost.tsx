@@ -45,7 +45,7 @@ import {
 } from '@/lib/sftp-helpers';
 import { decideOpen, type OpenIntent } from '@/lib/sftpFileOpen';
 import { openLinuxFile } from './openLinuxFile';
-import { flashElement } from '@/lib/flashElement';
+import FileEntryRows, { type FileEntryRowsHandle } from '@/components/sftp/FileEntryRows';
 import { cdInTerminal } from '@/stores/fileNav';
 import { useFileNavStore } from '@/stores/fileNavStore';
 import { useConnectionStore } from '@/stores/connectionStore';
@@ -132,7 +132,7 @@ export default function MobileFilesHost({
     return id && !isDebugSession(id) ? (s.sessions[id] ?? null) : null;
   });
   const connections = useConnectionStore((s) => s.connections);
-  const rootRef = useRef<HTMLDivElement>(null);
+  const rowsRef = useRef<FileEntryRowsHandle>(null);
   const tab = useMobileSessions((s) => (activeSession ? s.deck.tabs[activeSession.id] : undefined));
   const ids = resolveFilesSessionIds(activeSession);
   const emptyReason = filesEmptyStateReason(activeSession);
@@ -521,21 +521,14 @@ export default function MobileFilesHost({
   }, [visible, pendingNav, sessionId, pathReady, openFileByPath, editorFile, previewFile]);
 
   useEffect(() => {
-    if (!revealTarget || loading || loadedPath === null) return;
+    if (!visible || !revealTarget || loading || loadedPath === null) return;
     if (loadedPath !== revealTarget.dir || currentPath !== revealTarget.dir) return;
     const hit = entries.some((e) => e.name === revealTarget.name);
     setRevealTarget(null);
     if (!hit) return;
     setFocusedName(revealTarget.name);
-    requestAnimationFrame(() => {
-      const row = Array.from(rootRef.current?.querySelectorAll<HTMLElement>('[data-file-name]') ?? []).find(
-        (el) => el.dataset.fileName === revealTarget.name,
-      );
-      if (!row) return;
-      row.scrollIntoView?.({ block: 'nearest' });
-      flashElement(row);
-    });
-  }, [revealTarget, loading, loadedPath, entries, currentPath]);
+    rowsRef.current?.reveal(revealTarget.name);
+  }, [visible, revealTarget, loading, loadedPath, entries, currentPath]);
 
   const handleEntryTap = useCallback(
     (entry: SftpFileEntry) => {
@@ -959,7 +952,7 @@ export default function MobileFilesHost({
 
   return (<>
     {editor}
-    <div ref={rootRef}
+    <div
       className="mono-phone-files relative flex h-full min-h-0 flex-col bg-surface-sunken"
       data-region="mobile-files"
     >
@@ -1075,14 +1068,16 @@ export default function MobileFilesHost({
             空目录
           </div>
         ) : (
-          <ul className="mono-file-list divide-y divide-edge-subtle/80">
-            {filteredEntries.map((entry) => {
+          <FileEntryRows ref={rowsRef} as="ul" entries={filteredEntries} visible={visible}>
+            {(entry, index) => {
               const selected = selectMode && multiSelected.has(entry.name);
               const focused = !selectMode && focusedName === entry.name;
               return (
                 <li
                   key={`${entry.is_dir ? 'd' : 'f'}:${entry.name}`}
                   data-file-name={entry.name}
+                  aria-posinset={index + 1}
+                  aria-setsize={filteredEntries.length}
                   aria-current={focused || undefined}
                   className={`flex items-center pr-1 transition-colors ${
                     selected ? 'bg-indigo-500/10' : focused ? 'bg-state-selected' : ''
@@ -1147,8 +1142,8 @@ export default function MobileFilesHost({
                   )}
                 </li>
               );
-            })}
-          </ul>
+            }}
+          </FileEntryRows>
         )}
         {listLoadingMode === 'overlay' && (
           <div

@@ -8,7 +8,7 @@ import type { SftpFileEntry } from '@/lib/types';
 import { resolveHomeFallback } from '@/lib/sftpHomeFallback';
 import { formatSize, modeToString, getErrorMessage, isDialogCancelled, isPreviewableImage } from '@/lib/sftp-helpers';
 import { decideOpen, joinRemotePath, sortFileEntries, type OpenIntent } from '@/lib/sftpFileOpen';
-import { flashElement } from '@/lib/flashElement';
+import FileEntryRows, { type FileEntryRowsHandle } from './FileEntryRows';
 import { useMenuViewportFit } from '@/hooks/useMenuViewportFit';
 import { cdInTerminal } from '@/stores/fileNav';
 import { useFileNavStore } from '@/stores/fileNavStore';
@@ -129,6 +129,7 @@ export default function FileManagerPanel({ sessionId, connectionKey }: FileManag
   const menuRef = useRef<HTMLDivElement>(null);
   const toolbarRef = useRef<HTMLDivElement>(null);
   const panelRef = useRef<HTMLDivElement>(null);
+  const rowsRef = useRef<FileEntryRowsHandle>(null);
   const treeRegionRef = useRef<HTMLDivElement>(null);
   const loadSeqRef = useRef(0);
   /** 当前目录的最新值：传输完成等**迟到回调**要据此判断自己捕获的路径是否还有效。 */
@@ -350,22 +351,15 @@ export default function FileManagerPanel({ sessionId, connectionKey }: FileManag
   }, [pendingNav, sessionId]);
 
   useEffect(() => {
-    if (!revealTarget || loadedPath === null) return;
+    if (!revealTarget || loading || loadedPath === null) return;
     if (normalizeRemotePath(loadedPath) !== normalizeRemotePath(revealTarget.dir)) return;
     if (normalizeRemotePath(currentPath) !== normalizeRemotePath(revealTarget.dir)) return;
     const hit = entries.some((e) => e.name === revealTarget.name);
     setRevealTarget(null);
     if (!hit) return;
     setFocusedName(revealTarget.name);
-    requestAnimationFrame(() => {
-      const row = Array.from(
-        panelRef.current?.querySelectorAll<HTMLElement>('[data-file-name]') ?? [],
-      ).find((el) => el.dataset.fileName === revealTarget.name);
-      if (!row) return;
-      row.scrollIntoView?.({ block: 'nearest' });
-      flashElement(row);
-    });
-  }, [revealTarget, loadedPath, entries, currentPath]);
+    rowsRef.current?.reveal(revealTarget.name);
+  }, [revealTarget, loading, loadedPath, entries, currentPath]);
 
   const handleContextMenu = (e: React.MouseEvent, entry: SftpFileEntry) => {
     e.preventDefault();
@@ -1022,7 +1016,7 @@ export default function FileManagerPanel({ sessionId, connectionKey }: FileManag
             </div>
           )}
 
-        <table className="w-full text-body table-fixed border-separate border-spacing-0">
+        <table className="w-full text-body table-fixed border-separate border-spacing-0" aria-rowcount={filteredEntries.length + 1}>
           <thead className="sticky top-0 z-10">
             <tr className="text-caption text-fg-tertiary bg-surface">
               <th className="h-7 text-center font-normal w-8">
@@ -1052,8 +1046,8 @@ export default function FileManagerPanel({ sessionId, connectionKey }: FileManag
               <th className="h-7 px-3 text-left font-normal w-28">权限</th>
             </tr>
           </thead>
-          <tbody>
-            {loading ? (
+          {loading ? (
+            <tbody>
               <tr>
                 <td colSpan={4} className="py-3 text-center">
                   <div className="flex flex-col gap-2 px-3" role="status">
@@ -1067,8 +1061,10 @@ export default function FileManagerPanel({ sessionId, connectionKey }: FileManag
                   </div>
                 </td>
               </tr>
-            ) : (
-              filteredEntries.map((entry) => {
+            </tbody>
+          ) : (
+            <FileEntryRows ref={rowsRef} as="tbody" entries={filteredEntries}>
+            {(entry, index) => {
               const entryPath = joinRemotePath(currentPath, entry.name);
               const isSelected = selected.has(entry.name);
               const isFocused = focusedName === entry.name && selected.size === 0;
@@ -1076,6 +1072,7 @@ export default function FileManagerPanel({ sessionId, connectionKey }: FileManag
                 <tr
                   key={entryPath}
                   data-file-name={entry.name}
+                  aria-rowindex={index + 2}
                   aria-selected={isFocused || undefined}
                   className={`h-7 transition-colors cursor-pointer ${
                     isFocused ? 'bg-state-selected' : isSelected ? 'bg-state-selected' : 'hover:bg-state-soft'
@@ -1137,9 +1134,9 @@ export default function FileManagerPanel({ sessionId, connectionKey }: FileManag
                   <td className="px-3 py-0 text-meta text-fg-tertiary font-mono tabular-nums">{modeToString(entry.mode)}</td>
                 </tr>
               );
-            })
-            )}
-          </tbody>
+            }}
+            </FileEntryRows>
+          )}
         </table>
 
         {filteredEntries.length === 0 && !loading && !error && (

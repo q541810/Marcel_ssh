@@ -635,6 +635,45 @@ describe('断连时错误可见', () => {
  * 压缩 / 重命名对目录是死代码。长按进入的选择模式（单选）必须补上这两个动作。
  */
 describe('长按单选的文件和目录操作', () => {
+  it('大目录能定位屏外文件，切回保留滚动与选择，长按和全选覆盖整个目录', async () => {
+    mocks.sftpListDir.mockResolvedValue(Array.from({ length: 2000 }, (_, i) => ({
+      ...FILE, name: 'log-' + i + '.txt',
+    })));
+    await mountFilesTab();
+    const list = container.querySelector<HTMLElement>('.mono-file-list')!;
+    const scroller = list.parentElement!;
+    expect(list.querySelectorAll('[data-file-name]').length).toBeLessThan(100);
+    expect(list.textContent).not.toContain('log-1500.txt');
+    await act(async () => {
+      useFileNavStore.getState().push({
+        sessionId: 's1', path: '/home/user/log-1500.txt', isDir: false, size: 12, intent: 'reveal',
+      });
+    });
+    const target = list.querySelector<HTMLElement>('[data-file-name="log-1500.txt"]')!;
+    expect(target.getAttribute('aria-current')).toBe('true');
+    expect(target.getAttribute('aria-posinset')).toBe('1501');
+    expect(target.getAttribute('aria-setsize')).toBe('2000');
+    expect(container.textContent).not.toContain('已选');
+    const top = scroller.scrollTop;
+    expect(top).toBeGreaterThan(0);
+    await longPress({ ...FILE, name: 'log-1500.txt' });
+    expect(container.textContent).toContain('已选 1 个');
+    await switchTab('终端');
+    expect(list.querySelectorAll('[data-file-name]')).toHaveLength(0);
+    await switchTab('文件');
+    expect(scroller.scrollTop).toBe(top);
+    expect(list.textContent).toContain('log-1500.txt');
+    expect(container.textContent).toContain('已选 1 个');
+    await click(findButton('全选'));
+    expect(container.textContent).toContain('已选 2000 个');
+    act(() => {
+      scroller.scrollTop = 0;
+      scroller.dispatchEvent(new Event('scroll'));
+    });
+    await click(findButton('log-0.txt'));
+    expect(container.textContent).toContain('已选 1999 个');
+  });
+
   async function longPress(entry: SftpFileEntry) {
     const row = [...container.querySelectorAll('button')].find((b) =>
       b.textContent?.includes(entry.name),

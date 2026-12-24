@@ -13,18 +13,13 @@ use tokio::io::AsyncWriteExt;
 use crate::agent::risk::Disposition;
 use crate::agent::tools::{truncate_output, AgentTool, ToolContext, ToolOutput};
 use crate::error::AppError;
+use crate::ssh::sftp_atomic::read_editable_file;
+pub(crate) use crate::ssh::sftp_atomic::MAX_READ_FILE_BYTES;
+use crate::util::{format_truncated, output_cut};
 
 pub(crate) const MAX_READ_BYTES: usize = 16_000;
 pub(crate) const MAX_LIST_BYTES: usize = 8_000;
 pub(crate) const MAX_FILE_WRITE_BYTES: usize = 1_000_000;
-/// 单次整读的文件上限（`read_file` / `edit_file` / 审批预览共用）。
-///
-/// 依据：`SftpSession::read` 在 russh-sftp 2.3.0 里就是 `open` + `read_to_end`
-/// （src/client/session.rs），整个文件一次性进内存；人类编辑器路径
-/// （`commands::sftp::sftp_read_file`）的 `MAX_EDITOR_FILE_SIZE` 同样是 2 MiB，
-/// 这里取同值，免得同一个文件在两套路径上得到互相矛盾的结论。
-/// 超限**不截断**而是直接失败并指路 bash —— 静默截断会让模型以为读全了。
-pub(crate) const MAX_READ_FILE_BYTES: u64 = 2 * 1024 * 1024;
 pub(crate) const DEFAULT_READ_MAX_LINES: usize = 200;
 pub(crate) const MAX_READ_MAX_LINES: usize = 2_000;
 pub(crate) const DEFAULT_LIST_LIMIT: usize = 200;
@@ -175,12 +170,11 @@ impl FileBackend for SftpBackend<'_> {
         if let Some(err) = read_size_limit_error(path, metadata.len()) {
             return Err(err);
         }
-        let data = sftp
-            .read(path)
+        let (data, size) = read_editable_file(&sftp, path, metadata.len())
             .await
             .map_err(|e| format!("SFTP read failed: {}", e))?;
         // 兜底：stat 与 read 之间文件可能被追加，服务端报的大小也可能失真
-        if let Some(err) = read_size_limit_error(path, data.len() as u64) {
+        if let Some(err) = read_size_limit_error(path, size) {
             return Err(err);
         }
         Ok(data)
@@ -333,11 +327,16 @@ fn match_byte_positions(content: &str, target: &str) -> Vec<usize> {
     positions
 }
 
-fn match_line_positions(content: &str, target: &str) -> Vec<usize> {
-    match_byte_positions(content, target)
-        .into_iter()
-        .map(|p| line_number_at_byte(content, p))
-        .collect()
+/// 与 lines[start..end].join("\n") 同口径；短行很多时不为整份文件建索引。
+fn join_lines(content: &str, start: usize, end: usize) -> String {
+    let mut result = String::new();
+    for (i, line) in content.lines().skip(start).take(end - start).enumerate() {
+        if i > 0 {
+            result.push('\n');
+        }
+        result.push_str(line);
+    }
+    result
 }
 
 fn extract_window_around(
@@ -346,16 +345,13 @@ fn extract_window_around(
     span_lines: usize,
     context_lines: usize,
 ) -> (usize, String) {
-    let lines: Vec<&str> = content.lines().collect();
-    if lines.is_empty() {
-        return (1, String::new());
-    }
+    let line_count = content.lines().count();
     let idx = center_line_1
         .saturating_sub(1)
-        .min(lines.len().saturating_sub(1));
+        .min(line_count.saturating_sub(1));
     let start = idx.saturating_sub(context_lines);
-    let end = (idx + span_lines.max(1) + context_lines).min(lines.len());
-    (start + 1, lines[start..end].join("\n"))
+    let end = idx + span_lines.max(1) + context_lines;
+    (start + 1, join_lines(content, start, end))
 }
 
 fn extract_display_content(
@@ -368,11 +364,9 @@ fn extract_display_content(
     if content.len() <= max_bytes {
         return content.to_string();
     }
-    let lines: Vec<&str> = content.lines().collect();
     let line_idx = line_position.saturating_sub(1);
     let start = line_idx.saturating_sub(context_lines);
-    let end = (line_idx + target_line_count + context_lines).min(lines.len());
-    lines[start..end].join("\n")
+    join_lines(content, start, line_idx + target_line_count + context_lines)
 }
 
 /// 匹配失败时的统一文案。行尾差异已自动处理，剩下的只可能是内容本身不一致，
@@ -457,18 +451,21 @@ pub(crate) fn apply_edit(
             occurrences
         ));
     }
+    // matches 与 replace 使用相同的非重叠匹配。先算最终字节数，避免短词批量
+    // 替换成长文本时先分配远超写入上限的结果，再把它丢掉。
+    let updated_len = (current.len() - resolved.old.len() * occurrences) as u128
+        + resolved.new.len() as u128 * occurrences as u128;
+    if updated_len > MAX_FILE_WRITE_BYTES as u128 {
+        return Err(format!(
+            "result exceeds size limit ({} bytes; limit {})",
+            updated_len, MAX_FILE_WRITE_BYTES
+        ));
+    }
     let updated = if replace_all {
         current.replace(resolved.old.as_str(), resolved.new.as_str())
     } else {
         current.replacen(resolved.old.as_str(), resolved.new.as_str(), 1)
     };
-    if updated.len() > MAX_FILE_WRITE_BYTES {
-        return Err(format!(
-            "result exceeds size limit ({} bytes; limit {})",
-            updated.len(),
-            MAX_FILE_WRITE_BYTES
-        ));
-    }
     Ok((updated, occurrences))
 }
 
@@ -505,7 +502,10 @@ pub(crate) fn build_edit_display_metadata(
     occurrences: usize,
 ) -> serde_json::Value {
     let byte_positions = match_byte_positions(current, old_content);
-    let match_lines = match_line_positions(current, old_content);
+    let match_lines: Vec<_> = byte_positions
+        .iter()
+        .map(|&p| line_number_at_byte(current, p))
+        .collect();
     let line_position = match_lines.first().copied().unwrap_or(1);
     let line_count = updated.lines().count();
     let old_line_span = old_content.lines().count().max(1);
@@ -534,7 +534,7 @@ pub(crate) fn build_edit_display_metadata(
     // Large file: per-match context windows on before/after.
     let mut hunks = Vec::new();
     for (i, &byte_pos) in byte_positions.iter().enumerate() {
-        let before_line = line_number_at_byte(current, byte_pos);
+        let before_line = match_lines[i];
         let (start_line, before_snip) = extract_window_around(
             current,
             before_line,
@@ -573,21 +573,19 @@ pub(crate) fn build_edit_display_metadata(
         } else {
             after_snip
         };
-        hunks.push(json!({
-            "startLine": start_line,
-            "before": before_snip,
-            "after": after_snip,
-        }));
+        let mut hunk = json!({ "startLine": start_line });
+        hunk["before"] = before_snip.into();
+        hunk["after"] = after_snip.into();
+        hunks.push(hunk);
     }
 
     let first_after = hunks
         .first()
         .and_then(|h| h.get("after"))
         .and_then(|v| v.as_str())
-        .unwrap_or("")
-        .to_string();
+        .unwrap_or("");
 
-    json!({
+    let mut metadata = json!({
         "path": path,
         "occurrences": occurrences,
         "old_bytes": current.len(),
@@ -595,9 +593,11 @@ pub(crate) fn build_edit_display_metadata(
         "line_position": line_position,
         "line_count": line_count,
         "match_line_positions": match_lines,
-        "hunks": hunks,
+        "hunks": null,
         "file_content": first_after,
-    })
+    });
+    metadata["hunks"] = serde_json::Value::Array(hunks);
+    metadata
 }
 
 /// Read remote file and validate the edit would succeed (no write).
@@ -1199,11 +1199,9 @@ pub(crate) fn build_read_view(
 ) -> ReadView {
     let lossy_utf8 = std::str::from_utf8(bytes).is_err();
     let text = String::from_utf8_lossy(bytes);
-    let lines: Vec<&str> = text.lines().collect();
-    let total_lines = lines.len();
+    let total_lines = text.lines().count();
 
     let start_index = start_line.saturating_sub(1).min(total_lines);
-    let end_index = start_index.saturating_add(max_lines).min(total_lines);
 
     let mut body = String::new();
     if lossy_utf8 {
@@ -1214,15 +1212,18 @@ pub(crate) fn build_read_view(
     // `start_index + emitted + 1`，即第一条没整行写出的行 —— 翻页首尾相接、不漏行。
     let mut emitted = 0usize;
     let mut single_line_cut = false;
-    for (i, line) in lines[start_index..end_index].iter().enumerate() {
+    for (i, line) in text.lines().skip(start_index).take(max_lines).enumerate() {
         let line_no = start_index + i + 1;
-        let rendered = if show_line_numbers {
-            format!("{:>6}: {}\n", line_no, line)
+        let mut prefix = if show_line_numbers {
+            format!("{:>6}: ", line_no)
         } else {
-            format!("{}\n", line)
+            String::new()
         };
-        if body.len() + rendered.len() <= MAX_READ_BYTES {
-            body.push_str(&rendered);
+        let rendered_len = prefix.len() + line.len() + 1;
+        if body.len() + rendered_len <= MAX_READ_BYTES {
+            body.push_str(&prefix);
+            body.push_str(line);
+            body.push('\n');
             emitted += 1;
             continue;
         }
@@ -1230,7 +1231,9 @@ pub(crate) fn build_read_view(
             // 首行自己就吃掉整个预算（minified bundle）：给出前缀并**明说该行被切断**。
             // 按行翻页取不回同一行的后半段，只能靠 bash，所以不能只留个截断标记。
             let budget = MAX_READ_BYTES.saturating_sub(body.len());
-            body.push_str(&truncate_output(rendered, budget));
+            let cut = output_cut(line, budget.saturating_sub(prefix.len()));
+            prefix.push_str(&line[..cut]);
+            body.push_str(&format_truncated(&prefix, rendered_len));
             body.push_str(&format!(
                 "\n[line {} is {} bytes; only its first {} bytes are shown — read the rest \
                  of this line with bash (sed / cut)]\n",
@@ -1415,6 +1418,53 @@ mod tests {
     fn match_byte_positions_non_overlapping() {
         let positions = match_byte_positions("aa aa aa", "aa");
         assert_eq!(positions, vec![0, 3, 6]);
+    }
+
+    #[test]
+    fn edit_windows_preserve_blank_lines_crlf_and_eof() {
+        let content = "a\r\n\r\n二\n\n尾\r\n";
+        assert_eq!(
+            extract_window_around(content, 3, 1, 1),
+            (2, "\n二\n".into())
+        );
+        assert_eq!(extract_window_around(content, 7, 1, 1), (4, "\n尾".into()));
+        assert_eq!(extract_window_around("", 1, 1, 1), (1, String::new()));
+        assert_eq!(extract_display_content(content, 1, 1, 2, 4), "a\n\n二");
+    }
+
+    #[test]
+    fn edit_size_check_uses_final_utf8_bytes_and_keeps_error_priority() {
+        let current = "甲".repeat(10_000);
+        let new = "字".repeat(50);
+        assert_eq!(
+            try_replace(&current, "甲", &new, false).unwrap_err(),
+            "old_content matches 10000 times; pass replace_all=true or supply more context"
+        );
+        assert_eq!(
+            try_replace(&current, "甲", &new, true).unwrap_err(),
+            "result exceeds size limit (1500000 bytes; limit 1000000)"
+        );
+        assert_eq!(
+            try_replace(&current, "乙", &new, true).unwrap_err(),
+            EDIT_NOT_FOUND
+        );
+        let allowed = "a".repeat(100);
+        let (result, _) = try_replace(&current, "甲", &allowed, true).unwrap();
+        assert_eq!(result.len(), MAX_FILE_WRITE_BYTES);
+    }
+
+    #[test]
+    fn read_view_long_utf8_line_preserves_truncation_marker_and_hint() {
+        let line = "中".repeat(12_345);
+        let text = format!("{line}\r\n尾\n");
+        for numbered in [true, false] {
+            let prefix = if numbered { "     1: " } else { "" };
+            let expected = truncate_output(format!("{prefix}{line}\n"), MAX_READ_BYTES);
+            let view = build_read_view(text.as_bytes(), 1, 2, numbered);
+            assert!(view.body.starts_with(&expected));
+            assert_eq!(view.total_lines, 2);
+            assert_eq!(view.next_line, Some(2));
+        }
     }
 
     #[test]

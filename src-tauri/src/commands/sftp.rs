@@ -11,7 +11,8 @@ use crate::data::DataSourceId;
 use crate::emit_event;
 use crate::error::AppError;
 use crate::ssh::sftp_atomic::{
-    commit_remote_temp_file, create_new_remote_file, has_utf8_bom, remote_sidecar_path,
+    commit_remote_temp_file, create_new_remote_file, has_utf8_bom, read_editable_file,
+    remote_sidecar_path, MAX_READ_FILE_BYTES,
 };
 use crate::ssh::sftp_transfer::{
     stream_download_single_file, stream_to_document, stream_upload_single_file,
@@ -367,14 +368,8 @@ async fn run_extract(
 
 /// 按需在文本前加 UTF-8 BOM：读端剥掉 BOM 后用 `hasBom` 单独回传，
 /// 写端按参数还原，避免「打开-保存」静默改掉原文件字节。
-pub(crate) fn encode_file_content(content: &str, bom: bool) -> Vec<u8> {
-    if !bom {
-        return content.as_bytes().to_vec();
-    }
-    let mut bytes = Vec::with_capacity(content.len() + 3);
-    bytes.extend_from_slice(b"\xEF\xBB\xBF");
-    bytes.extend_from_slice(content.as_bytes());
-    bytes
+fn encode_file_content(content: &str, bom: bool) -> [&[u8]; 2] {
+    [if bom { b"\xEF\xBB\xBF" } else { b"" }, content.as_bytes()]
 }
 
 #[tauri::command]
@@ -641,7 +636,29 @@ pub struct ReadFileResult {
     pub has_bom: bool,
 }
 
-const MAX_EDITOR_FILE_SIZE: u64 = 2 * 1024 * 1024;
+fn check_editor_size(size: u64) -> Result<(), AppError> {
+    if size > MAX_READ_FILE_BYTES {
+        return Err(AppError::Ssh(format!(
+            "文件过大 ({} MB)，编辑器限制为 2 MB",
+            size as f64 / 1_048_576.0
+        )));
+    }
+    Ok(())
+}
+
+fn decode_file_content(mut data: Vec<u8>, mtime: u64) -> Result<ReadFileResult, AppError> {
+    let has_bom = has_utf8_bom(&data);
+    if has_bom {
+        data.drain(..3);
+    }
+    let content = String::from_utf8(data)
+        .map_err(|_| AppError::Ssh("无法解码文件，可能为二进制文件或使用了不支持的编码".into()))?;
+    Ok(ReadFileResult {
+        content,
+        mtime,
+        has_bom,
+    })
+}
 
 #[tauri::command]
 pub async fn sftp_read_file(
@@ -662,37 +679,12 @@ pub async fn sftp_read_file(
 
     let mtime = metadata.mtime.unwrap_or(0) as u64;
 
-    if metadata.len() > MAX_EDITOR_FILE_SIZE {
-        return Err(AppError::Ssh(format!(
-            "文件过大 ({} MB)，编辑器限制为 2 MB",
-            metadata.len() as f64 / 1_048_576.0
-        )));
-    }
-
-    let data = sftp
-        .read(&path)
+    check_editor_size(metadata.len())?;
+    let (data, size) = read_editable_file(&sftp, &path, metadata.len())
         .await
         .map_err(|e| AppError::Ssh(format!("读取文件失败: {}", e)))?;
-
-    if data.len() > MAX_EDITOR_FILE_SIZE as usize {
-        return Err(AppError::Ssh(format!(
-            "文件过大 ({} MB)，编辑器限制为 2 MB",
-            data.len() as f64 / 1_048_576.0
-        )));
-    }
-
-    // strip BOM if present
-    let has_bom = has_utf8_bom(&data);
-    let bytes = if has_bom { &data[3..] } else { &data[..] };
-
-    let content = String::from_utf8(bytes.to_vec())
-        .map_err(|_| AppError::Ssh("无法解码文件，可能为二进制文件或使用了不支持的编码".into()))?;
-
-    Ok(ReadFileResult {
-        content,
-        mtime,
-        has_bom,
-    })
+    check_editor_size(size)?;
+    decode_file_content(data, mtime)
 }
 
 /// 登录用户的家目录（SFTP 服务器对 `.` 的规范化结果，即 OpenSSH `sftp` 一登录就落脚的
@@ -759,10 +751,6 @@ pub async fn sftp_write_file(
     let sftp = state.ssh_manager.open_sftp(&session_id).await?;
     let temp_path = remote_sidecar_path(&path, "edit")?;
 
-    // BOM 属于原文件字节的一部分：读端剥掉后由 `ReadFileResult.hasBom` 单独
-    // 回传，写端据 `bom` 参数写回，缺省 false 即旧行为（不带 BOM）。
-    let data = encode_file_content(&content, bom.unwrap_or(false));
-
     let mut file = sftp
         .open_with_flags(
             &temp_path,
@@ -771,10 +759,13 @@ pub async fn sftp_write_file(
         .await
         .map_err(|e| AppError::Ssh(format!("打开远程文件失败: {}", e)))?;
 
-    if let Err(e) = tokio::io::AsyncWriteExt::write_all(&mut file, &data).await {
-        let _ = sftp.remove_file(&temp_path).await;
-        return Err(AppError::Ssh(format!("写入远程文件失败: {}", e)));
+    for part in encode_file_content(&content, bom.unwrap_or(false)) {
+        if let Err(e) = file.write_all(part).await {
+            let _ = sftp.remove_file(&temp_path).await;
+            return Err(AppError::Ssh(format!("写入远程文件失败: {}", e)));
+        }
     }
+    drop(content);
 
     if let Err(e) = file.flush().await {
         let _ = sftp.remove_file(&temp_path).await;
@@ -1295,6 +1286,7 @@ pub async fn sftp_preview_image(
         );
     }
 
+    drop(buf);
     local
         .flush()
         .await
@@ -1428,8 +1420,8 @@ pub async fn sftp_cancel_sysopen(
 #[cfg(test)]
 mod tests {
     use super::{
-        encode_file_content, error_text, extract_failure_message, has_utf8_bom, is_system_path,
-        sftp_remove_tree, AppError, MAX_PREVIEW_IMAGE_BYTES,
+        decode_file_content, encode_file_content, error_text, extract_failure_message,
+        is_system_path, sftp_remove_tree, AppError, MAX_PREVIEW_IMAGE_BYTES, MAX_READ_FILE_BYTES,
     };
     use russh_sftp::client::SftpSession;
     use russh_sftp::protocol::{Attrs, File, FileAttributes, Handle, Name, Status, StatusCode};
@@ -1723,12 +1715,31 @@ mod tests {
 
     #[test]
     fn bom_is_preserved_through_encode_and_detect() {
-        let with_bom = encode_file_content("你好", true);
-        assert!(has_utf8_bom(&with_bom));
-        assert_eq!(with_bom.len(), 3 + "你好".len());
-        let without_bom = encode_file_content("你好", false);
-        assert!(!has_utf8_bom(&without_bom));
-        assert_eq!(without_bom, "你好".as_bytes());
+        for input in ["", "你好\r\n", "\u{feff}", "\u{feff}\u{feff}起始字符\n"] {
+            let bytes = input.as_bytes().to_vec();
+            let ptr = bytes.as_ptr();
+            let decoded = decode_file_content(bytes, 7).unwrap();
+            assert_eq!(decoded.mtime, 7);
+            assert_eq!(decoded.content.as_ptr(), ptr);
+            assert_eq!(decoded.has_bom, input.starts_with('\u{feff}'));
+            assert_eq!(
+                decoded.content,
+                input.strip_prefix('\u{feff}').unwrap_or(input)
+            );
+            let parts = encode_file_content(&decoded.content, decoded.has_bom);
+            assert_eq!(parts[1].as_ptr(), decoded.content.as_ptr());
+            assert_eq!(parts.concat(), input.as_bytes());
+        }
+    }
+
+    #[test]
+    fn editor_rejects_invalid_or_oversize_input() {
+        assert!(decode_file_content(vec![0xEF, 0xBB], 0).is_err());
+        assert!(super::check_editor_size(MAX_READ_FILE_BYTES).is_ok());
+        assert!(super::check_editor_size(MAX_READ_FILE_BYTES + 1)
+            .unwrap_err()
+            .to_string()
+            .contains("文件过大"));
     }
 
     #[test]

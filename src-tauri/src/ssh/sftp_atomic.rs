@@ -76,6 +76,38 @@ pub(crate) fn has_utf8_bom(data: &[u8]) -> bool {
     data.starts_with(b"\xEF\xBB\xBF")
 }
 
+/// 文件编辑器、Agent 读写和审批预览使用同一整读上限。
+pub(crate) const MAX_READ_FILE_BYTES: u64 = 2 * 1024 * 1024;
+
+/// stat 只作预分配提示，不作为 EOF。服务器少报大小时仍然按真实长度报错，
+/// 超限后的数据只计数，不扩大缓冲。调用方必须检查返回的实际字节数再使用内容。
+pub(crate) async fn read_editable_file(
+    sftp: &russh_sftp::client::SftpSession,
+    path: &str,
+    reported_len: u64,
+) -> Result<(Vec<u8>, u64), russh_sftp::client::error::Error> {
+    use tokio::io::AsyncReadExt;
+
+    let mut file = sftp.open(path).await?;
+    let mut data = Vec::with_capacity(reported_len.clamp(32, MAX_READ_FILE_BYTES) as usize + 1);
+    (&mut file)
+        .take(MAX_READ_FILE_BYTES + 1)
+        .read_to_end(&mut data)
+        .await?;
+    let mut size = data.len() as u64;
+    if size > MAX_READ_FILE_BYTES {
+        // 复用已超限的前缀读到 EOF，尾部的 I/O 错误仍优先于大小错误。
+        loop {
+            let n = file.read(&mut data[..128 * 1024]).await?;
+            if n == 0 {
+                break;
+            }
+            size += n as u64;
+        }
+    }
+    Ok((data, size))
+}
+
 pub(crate) fn remote_parent_path(path: &str) -> Result<&str, AppError> {
     let normalized = path.trim_end_matches('/');
     let Some(idx) = normalized.rfind('/') else {
@@ -235,6 +267,73 @@ pub(crate) async fn commit_resolved_temp_file(
 #[cfg(test)]
 mod tests {
     use super::{has_utf8_bom, remote_sidecar_path};
+
+    #[tokio::test]
+    async fn editable_file_reads_to_eof_but_does_not_grow_the_buffer_after_the_limit() {
+        use russh_sftp::protocol::{Data, FileAttributes, Handle, OpenFlags, StatusCode};
+        use russh_sftp::server;
+
+        struct Source;
+        impl server::Handler for Source {
+            type Error = StatusCode;
+            fn unimplemented(&self) -> StatusCode {
+                StatusCode::OpUnsupported
+            }
+            async fn open(
+                &mut self,
+                id: u32,
+                path: String,
+                flags: OpenFlags,
+                _: FileAttributes,
+            ) -> Result<Handle, StatusCode> {
+                assert_eq!(flags.bits(), OpenFlags::READ.bits());
+                Ok(Handle { id, handle: path })
+            }
+            async fn read(
+                &mut self,
+                id: u32,
+                handle: String,
+                offset: u64,
+                len: u32,
+            ) -> Result<Data, StatusCode> {
+                let size = match handle.as_str() {
+                    "/small" => 135,
+                    "/exact" => super::MAX_READ_FILE_BYTES,
+                    "/broken" if offset > super::MAX_READ_FILE_BYTES => {
+                        return Err(StatusCode::Failure)
+                    }
+                    _ => super::MAX_READ_FILE_BYTES + 1000,
+                };
+                if offset >= size {
+                    return Err(StatusCode::Eof);
+                }
+                let chunk = u64::from(len).min(size - offset).min(32 * 1024);
+                Ok(Data {
+                    id,
+                    data: vec![b'x'; chunk as usize],
+                })
+            }
+        }
+
+        let (client, peer) = tokio::io::duplex(64 * 1024);
+        server::run(peer, Source).await;
+        let sftp = russh_sftp::client::SftpSession::new(client).await.unwrap();
+        let limit = super::MAX_READ_FILE_BYTES;
+        for (path, hint, expected) in [
+            ("/small", 0, 135),
+            ("/small", 2048, 135),
+            ("/exact", limit, limit),
+            ("/growing", 123, limit + 1000),
+        ] {
+            let (data, size) = super::read_editable_file(&sftp, path, hint).await.unwrap();
+            assert_eq!(size, expected);
+            assert_eq!(data.len() as u64, expected.min(limit + 1));
+            assert!(data.iter().all(|&value| value == b'x'));
+        }
+        assert!(super::read_editable_file(&sftp, "/broken", limit)
+            .await
+            .is_err());
+    }
 
     #[tokio::test]
     async fn new_file_uses_exclusive_open_and_reports_name_conflicts() {
