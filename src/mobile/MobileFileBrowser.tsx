@@ -1,4 +1,5 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { Virtualizer } from 'virtua';
 import {
   ArrowUp,
   Check,
@@ -120,9 +121,8 @@ export default function MobileFileBrowser(props: Props) {
     : location.kind === 'peer'
       ? location.peer.peerId
       : location.env.id;
-  const mounted = (candidate: string) =>
-    mode === 'directory' && location.kind === 'linux' && isLinuxMount(location.env, candidate);
-  const outsideGuest = mounted(path);
+  const guest = mode === 'directory' && location.kind === 'linux' ? location.env : undefined;
+  const outsideGuest = !!guest && isLinuxMount(guest, path);
 
   useEffect(() => {
     let stale = false;
@@ -200,13 +200,101 @@ export default function MobileFileBrowser(props: Props) {
       setBusy(false);
     }
   }
-  const visible = listing?.entries.filter(
-    (e) =>
-      (hidden || !e.name.startsWith('.')) &&
-      (mode !== 'directory' ||
-        (e.directory && !e.sftp?.is_symlink && !mounted(joinRemotePath(path, e.name)))),
+  const visible = useMemo(() => {
+    if (!listing || (hidden && mode !== 'directory')) return listing?.entries;
+    return listing.entries.filter((e) => {
+      if (!hidden && e.name.startsWith('.')) return false;
+      if (mode !== 'directory') return true;
+      if (!e.directory || e.sftp?.is_symlink) return false;
+      return !guest || !isLinuxMount(guest, joinRemotePath(path, e.name));
+    });
+  }, [guest, hidden, listing, mode, path]);
+
+  // 文件名可以换行。让 virtua 逐行测量，直接使用 MobileSheet 的滚动区，
+  // 路径栏、提示和重试按钮随内容滚动，字号或提示高度改变也计入起点。
+  const virtual = !!visible && visible.length > 120 && typeof ResizeObserver !== 'undefined';
+  const header = useRef<HTMLDivElement>(null);
+  const [margin, setMargin] = useState(0);
+  useLayoutEffect(() => {
+    const node = header.current;
+    if (!virtual || !node) return;
+    const measure = () => setMargin(node.getBoundingClientRect().height);
+    measure();
+    const observer = new ResizeObserver(measure);
+    observer.observe(node);
+    return () => observer.disconnect();
+  }, [virtual]);
+
+  // 滚走的焦点不能丢，Tab 和反向 Tab 仍从真实首尾进入，并能走到相邻文件。
+  // 保存模式下只有排在前面的目录能获焦；同名检查仍查完整列表，包含隐藏文件。
+  // blur 在相邻按钮 focus 之前触发，不能在这两者之间把下一行卸载。
+  const [focused, setFocused] = useState<number | null>(null);
+  const lastEnabled = useMemo(() => {
+    if (!virtual) return -1;
+    const firstFile = mode === 'save' ? visible.findIndex((item) => !item.directory) : -1;
+    return (firstFile < 0 ? visible.length : firstFile) - 1;
+  }, [mode, virtual, visible]);
+  const keepMounted = [0, lastEnabled];
+  if (focused !== null) keepMounted.push(focused - 1, focused, focused + 1);
+
+  const renderItem = (e: Item, index: number) => (
+    <div
+      key={e.id}
+      // virtua 滚动时在容器上禁用了点击，文件选择器刚划停也要能马上点。
+      className="pointer-events-auto flex items-center"
+      onFocus={virtual ? () => setFocused(index) : undefined}
+    >
+      <button
+        type="button"
+        className={`${row} min-w-0 flex-1`}
+        disabled={busy || (mode === 'save' && !e.directory)}
+        onClick={() =>
+          e.directory
+            ? phone
+              ? phoneNavigate([...stack, e])
+              : navigate(joinRemotePath(path, e.name))
+            : void choose(e)
+        }
+      >
+        {e.directory ? (
+          <Folder size={18} className="shrink-0 text-indigo-400" />
+        ) : (
+          <FileEntryIcon
+            entry={
+              e.sftp ?? {
+                name: e.name,
+                is_dir: false,
+                is_file: true,
+                is_symlink: false,
+                size: e.size ?? 0,
+                mode: 0,
+              }
+            }
+          />
+        )}
+        <span className="min-w-0 flex-1 break-all">{e.name}</span>
+        {e.directory ? (
+          <ChevronRight size={15} className="shrink-0 text-fg-tertiary" />
+        ) : (
+          e.size != null && (
+            <span className="text-caption text-fg-tertiary">{formatSize(e.size)}</span>
+          )
+        )}
+      </button>
+      {(phone || (location.kind === 'linux' && !e.sftp?.is_symlink)) && mode === 'open' && !e.directory && (
+        <button
+          type="button"
+          disabled={busy}
+          className="pressable hit-area mr-3 rounded-lg bg-fill px-2.5 py-1.5 text-caption text-fg"
+          aria-label={`${phone ? '打开' : '用其他应用打开'} ${e.name}`}
+          onClick={() => void choose(e, true)}
+        >
+          {phone ? '打开' : '用其他应用打开'}
+        </button>
+      )}
+    </div>
   );
-  const conflict = listing?.entries.some((e) => e.name === name);
+  const conflict = mode === 'save' && listing?.entries.some((e) => e.name === name);
   const invalid =
     !name.trim() || /[/\\]/.test(name) || name.includes('\0') || name === '.' || name === '..';
   const readOnly = mode === 'save' && listing && !listing.writable;
@@ -256,7 +344,7 @@ export default function MobileFileBrowser(props: Props) {
         )
       }
     >
-      <div className="min-h-52 pb-3">
+      <div ref={header} className={virtual ? undefined : 'min-h-52 pb-3'}>
         <div className="flex items-center gap-1 px-3 pb-2">
           <button
             type="button"
@@ -317,59 +405,21 @@ export default function MobileFileBrowser(props: Props) {
             {mode === 'directory' ? '没有可见的子文件夹' : '没有可见文件'}
           </div>
         )}
-        {visible?.map((e) => (
-          <div key={e.id} className="flex items-center">
-            <button
-              type="button"
-              className={`${row} min-w-0 flex-1`}
-              disabled={busy || (mode === 'save' && !e.directory)}
-              onClick={() =>
-                e.directory
-                  ? phone
-                    ? phoneNavigate([...stack, e])
-                    : navigate(joinRemotePath(path, e.name))
-                  : void choose(e)
-              }
-            >
-              {e.directory ? (
-                <Folder size={18} className="shrink-0 text-indigo-400" />
-              ) : (
-                <FileEntryIcon
-                  entry={
-                    e.sftp ?? {
-                      name: e.name,
-                      is_dir: false,
-                      is_file: true,
-                      is_symlink: false,
-                      size: e.size ?? 0,
-                      mode: 0,
-                    }
-                  }
-                />
-              )}
-              <span className="min-w-0 flex-1 break-all">{e.name}</span>
-              {e.directory ? (
-                <ChevronRight size={15} className="shrink-0 text-fg-tertiary" />
-              ) : (
-                e.size != null && (
-                  <span className="text-caption text-fg-tertiary">{formatSize(e.size)}</span>
-                )
-              )}
-            </button>
-            {(phone || (location.kind === 'linux' && !e.sftp?.is_symlink)) && mode === 'open' && !e.directory && (
-              <button
-                type="button"
-                disabled={busy}
-                className="pressable hit-area mr-3 rounded-lg bg-fill px-2.5 py-1.5 text-caption text-fg"
-                aria-label={`${phone ? '打开' : '用其他应用打开'} ${e.name}`}
-                onClick={() => void choose(e, true)}
-              >
-                {phone ? '打开' : '用其他应用打开'}
-              </button>
-            )}
-          </div>
-        ))}
+        {!virtual && visible?.map(renderItem)}
       </div>
+      {virtual && (
+        <>
+          <Virtualizer
+            data={visible}
+            startMargin={margin}
+            bufferSize={600}
+            keepMounted={keepMounted.filter((index) => index >= 0 && index <= lastEnabled)}
+          >
+            {renderItem}
+          </Virtualizer>
+          <div className="h-3" />
+        </>
+      )}
     </MobileSheet>
   );
 }

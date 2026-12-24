@@ -96,6 +96,112 @@ beforeEach(() => {
 afterEach(() => {
   act(() => root.unmount());
   target.remove();
+  vi.restoreAllMocks();
+  vi.unstubAllGlobals();
+});
+
+// 驱动真实的 virtua，模拟不同高度的文件名和抽屉视口。
+function measureSheet() {
+  const observers = new Set<SizeObserver>();
+  class SizeObserver implements ResizeObserver {
+    readonly elements = new Set<HTMLElement>();
+    constructor(readonly notify: ResizeObserverCallback) {
+      observers.add(this);
+    }
+    observe(node: HTMLElement) { this.elements.add(node); }
+    unobserve(node: HTMLElement) { this.elements.delete(node); }
+    disconnect() { observers.delete(this); }
+  }
+  vi.stubGlobal('ResizeObserver', SizeObserver);
+  vi.spyOn(HTMLElement.prototype, 'offsetParent', 'get').mockImplementation(function (this: HTMLElement) {
+    return this.parentElement;
+  });
+  return async (normal = 60) => {
+    for (let round = 0; round < 3; round++) {
+      await act(async () => {
+        for (const observer of observers) {
+          const entries = [...observer.elements].map((node) => ({
+            target: node,
+            contentRect: new DOMRect(0, 0, 380, node.tagName === 'SECTION' ? 480
+              : node.textContent?.includes('长文件') ? normal * 2 : normal),
+            borderBoxSize: [],
+            contentBoxSize: [],
+            devicePixelContentBoxSize: [],
+          }));
+          observer.notify(entries, observer);
+        }
+      });
+    }
+  };
+}
+
+describe('大目录选择器', () => {
+  const files = Array.from({ length: 3000 }, (_, i) => ({
+    id: `grant:${i}%2Fdoc`,
+    name: `item-${i}${i === 1 ? '-长文件' : ''}.txt`,
+    directory: false,
+    size: 1024,
+  }));
+
+  it('只挂载视口附近的行，重测换行和字号，滚动后保留焦点并按原文档 ID 选择', async () => {
+    const measure = measureSheet();
+    mocks.phoneFolders.mockResolvedValueOnce({ entries: [...files], writable: true })
+      .mockResolvedValueOnce({ uri: 'content://chosen', name: 'selected' });
+    await render(<MobileFileBrowser {...base} location={phone} mode="open" />);
+    await measure();
+    expect(target.querySelectorAll('button').length).toBeLessThan(150);
+    const rowTop = (index: number) => parseFloat(button(files[index].name).parentElement!.parentElement!.style.top);
+    expect(rowTop(2) - rowTop(1)).toBe(120);
+    await measure(72);
+    expect(rowTop(2) - rowTop(1)).toBe(144);
+    const focused = button(files[4].name);
+    act(() => focused.focus());
+    const viewport = target.querySelector('section')!;
+    viewport.scrollBy = (options: ScrollToOptions | number = {}, y?: number) => {
+      viewport.scrollTop += typeof options === 'number' ? y ?? 0 : options.top ?? 0;
+    };
+    await act(async () => {
+      viewport.scrollTop = 80000;
+      viewport.dispatchEvent(new Event('scroll'));
+    });
+    await measure(72);
+    expect(document.activeElement).toBe(focused);
+    const next = button(files[5].name);
+    act(() => focused.blur());
+    expect(next.isConnected).toBe(true);
+    expect(target.querySelectorAll('button').length).toBeLessThan(150);
+    const rendered = target.textContent!;
+    const selected = files.find((item, i) => i > 500 && i < 2800 && rendered.includes(item.name))!;
+    expect(button(selected.name).parentElement?.classList.contains('pointer-events-auto')).toBe(true);
+    await click(selected.name);
+    expect(mocks.phoneFolders).toHaveBeenLastCalledWith({ op: 'select', id: folder.id, entry: selected.id });
+  });
+
+  it('保存时对屏外和隐藏文件都检查同名，切换可见性不会重新列目录', async () => {
+    const measure = measureSheet();
+    mocks.phoneFolders.mockResolvedValueOnce({
+      entries: [...files, { ...file, name: '.hidden' }], writable: true,
+    });
+    await render(<MobileFileBrowser {...base} location={phone} mode="save" defaultName={files[2000].name} />);
+    await measure();
+    expect(target.textContent).not.toContain(files[2000].name);
+    expect(button('保存到这里').disabled).toBe(true);
+    const input = target.querySelector('input')!;
+    function type(name: string) {
+      act(() => {
+        Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(input, name);
+        input.dispatchEvent(new Event('input', { bubbles: true }));
+      });
+    }
+    type('new.txt');
+    expect(button('保存到这里').disabled).toBe(false);
+    type('.hidden');
+    expect(button('保存到这里').disabled).toBe(true);
+    await click('显示点文件');
+    await measure();
+    expect(target.textContent).toContain('.hidden');
+    expect(mocks.phoneFolders).toHaveBeenCalledTimes(1);
+  });
 });
 
 describe('位置选择和读写边界', () => {
