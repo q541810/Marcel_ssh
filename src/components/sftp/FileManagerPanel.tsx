@@ -3,7 +3,7 @@ import { createPortal } from 'react-dom';
 import { ChevronLeft, ChevronRight, FolderPlus, FilePlus, Upload, FolderUp, Eye, EyeOff, RefreshCw, PanelLeft, Folder, Link2, File as FileIcon, FolderOpen } from 'lucide-react';
 import { stat } from '@tauri-apps/plugin-fs';
 import { useSettingsStore } from '@/stores/settingsStore';
-import { sftpListDir, sftpOpenWithSystem, sftpHomeDir } from '@/lib/tauri';
+import { sftpOpenWithSystem, sftpHomeDir } from '@/lib/tauri';
 import type { SftpFileEntry } from '@/lib/types';
 import { resolveHomeFallback } from '@/lib/sftpHomeFallback';
 import { formatSize, modeToString, getErrorMessage, isDialogCancelled, isPreviewableImage } from '@/lib/sftp-helpers';
@@ -172,8 +172,7 @@ export default function FileManagerPanel({ sessionId, connectionKey }: FileManag
     expanded: treeExpanded,
     selectedPath: treeSelectedPath,
     toggleExpand: toggleTreeExpand,
-    loadNode: loadTreeNode,
-    seedFromListing: seedTreeFromListing,
+    listDirectory,
     expandPath: expandTreePath,
     reloadNode: reloadTreeNode,
     invalidate: invalidateTree,
@@ -206,7 +205,7 @@ export default function FileManagerPanel({ sessionId, connectionKey }: FileManag
     }
   }, [sessionId]);
 
-  const loadDirectory = useCallback(async (path: string) => {
+  const loadDirectory = useCallback(async (path: string, force = true) => {
     // 迟到的请求不许套在新目录上：传输完成回调捕获的是**发起上传时**的 currentPath，
     // 传大文件夹期间用户可能已经切走。此前只有 loadSeqRef 防乱序，旧路径的刷新是最
     // 后一次请求，于是「路径栏显示新目录、列表却是旧目录内容」——之后按
@@ -217,12 +216,10 @@ export default function FileManagerPanel({ sessionId, connectionKey }: FileManag
     setEntries([]);
     setError(null);
     try {
-      const items = await sftpListDir(sessionId, path);
+      const items = await listDirectory(path, force);
       if (seq !== loadSeqRef.current || currentPathRef.current !== path) return;
       setEntries(items);
       setLoadedPath(path);
-      // Seed tree: expand of this path needs no second listDir.
-      seedTreeFromListing(path, items);
       ensureHomePath();
     } catch (err) {
       if (seq !== loadSeqRef.current || currentPathRef.current !== path) return;
@@ -247,10 +244,10 @@ export default function FileManagerPanel({ sessionId, connectionKey }: FileManag
         setLoading(false);
       }
     }
-  }, [sessionId, seedTreeFromListing, ensureHomePath]);
+  }, [sessionId, listDirectory, ensureHomePath]);
 
   useEffect(() => {
-    loadDirectory(currentPath);
+    loadDirectory(currentPath, false);
     setSelected(new Set());
     setFocusedName(null);
   }, [currentPath, loadDirectory]);
@@ -475,8 +472,10 @@ export default function FileManagerPanel({ sessionId, connectionKey }: FileManag
    */
   const refreshDir = useCallback(async (dir: string) => {
     const target = normalizeRemotePath(dir);
-    if (target === normalizeRemotePath(currentPathRef.current)) {
-      await loadDirectory(currentPathRef.current);
+    const current = currentPathRef.current;
+    // 树节点总是绝对路径，重试时不能误刷新路径栏里同名的相对路径。
+    if (dir.startsWith('/') === current.startsWith('/') && target === normalizeRemotePath(current)) {
+      await loadDirectory(current);
     } else if (treeCacheRef.current[target]) {
       reloadTreeNode(target);
     }
@@ -964,6 +963,7 @@ export default function FileManagerPanel({ sessionId, connectionKey }: FileManag
           <div className="flex h-full" style={{ width: treeWidth }}>
             <div className="flex-1 min-w-0 h-full">
               <FileTreeSidebar
+                visible={showTree}
                 cache={treeCache}
                 expanded={treeExpanded}
                 selectedPath={treeSelectedPath}
@@ -972,7 +972,7 @@ export default function FileManagerPanel({ sessionId, connectionKey }: FileManag
                 dropHoverPath={dropHoverPath}
                 onToggleExpand={toggleTreeExpand}
                 onNavigate={navigateTo}
-                onRetry={(path) => void loadTreeNode(path, true)}
+                onRetry={(path) => void refreshDir(path)}
                 onContextMenu={(path, x, y) =>
                   setTreeMenu({ x, y, target: targetFromTreePath(path) })
                 }

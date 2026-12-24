@@ -164,6 +164,9 @@ export interface FlatRow {
   depth: number;
   isSymlink: boolean;
   isRoot: boolean;
+  /** 大目录只挂载部分行，读屏仍按完整的同级目录报位置。 */
+  position?: number;
+  siblings?: number;
   /** 置顶的「主目录」快捷项：只导航，不展开。 */
   shortcut?: boolean;
 }
@@ -196,7 +199,9 @@ export function buildVisibleRows(
     if (!expanded.has(parentPath)) return;
     const entry = cache[parentPath];
     if (!canWalkChildren(entry)) return;
-    for (const child of entry!.dirs) {
+    const dirs = entry!.dirs;
+    for (let i = 0; i < dirs.length; i++) {
+      const child = dirs[i];
       rows.push({
         key: child.path,
         path: child.path,
@@ -204,6 +209,8 @@ export function buildVisibleRows(
         depth: depth + 1,
         isSymlink: child.isSymlink,
         isRoot: false,
+        position: i + 1,
+        siblings: dirs.length,
       });
       walk(child.path, depth + 1);
     }

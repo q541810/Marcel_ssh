@@ -1,14 +1,17 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { Fragment, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import type { TreeCache, FlatRow, TreeNavKey } from '@/lib/fileTreeModel';
 import {
   buildVisibleRows,
   canExpandPath,
+  FILE_TREE_ANIM_MS,
   navigateTreeKey,
   normalizeRemotePath,
 } from '@/lib/fileTreeModel';
 import { TREE_PATH_ATTR } from './fileTreeDrop';
+import { useFileRowWindow } from './useFileRowWindow';
 
 interface FileTreeSidebarProps {
+  visible?: boolean;
   cache: TreeCache;
   expanded: Set<string>;
   selectedPath: string;
@@ -33,6 +36,7 @@ const INDENT_PX = 14;
 const NAV_KEYS = new Set<string>(['ArrowDown', 'ArrowUp', 'ArrowLeft', 'ArrowRight', 'Home', 'End']);
 
 export default function FileTreeSidebar({
+  visible = true,
   cache,
   expanded,
   selectedPath,
@@ -48,7 +52,19 @@ export default function FileTreeSidebar({
 }: FileTreeSidebarProps) {
   const selected = normalizeRemotePath(selectedPath);
   const rows = useMemo(() => buildVisibleRows(cache, expanded, homePath), [cache, expanded, homePath]);
-  const containerRef = useRef<HTMLDivElement>(null);
+  const list = useRef<HTMLDivElement>(null);
+  const { virtual, start, end, height, revealIndex } = useFileRowWindow(list, rows.length, visible, 'tree');
+  // 宽度和透明度收起时保留最后一屏；展开时首帧即挂回，快速反向不能被旧定时器清空。
+  const [painted, setPainted] = useState(visible);
+  useEffect(() => {
+    if (visible) {
+      setPainted(true);
+      return;
+    }
+    if (!painted) return;
+    const timer = setTimeout(() => setPainted(false), FILE_TREE_ANIM_MS);
+    return () => clearTimeout(timer);
+  }, [visible, painted]);
   // 漫游 tabindex：整棵树只有一个 tab 停靠点。键盘移动后记在这里；
   // 没动过就停在当前目录那一行。
   const [focusKey, setFocusKey] = useState<string | null>(null);
@@ -59,33 +75,69 @@ export default function FileTreeSidebar({
     return entry?.status === 'loaded' ? entry.dirs.length > 0 : true;
   };
 
-  const tabStopKey = useMemo(() => {
-    if (focusKey && rows.some((r) => r.key === focusKey)) return focusKey;
-    const current = rows.find((r) => !r.shortcut && r.path === selected);
-    return (current ?? rows[0])?.key ?? null;
-  }, [focusKey, rows, selected]);
+  const selectedIndex = useMemo(() => rows.findIndex((r) => !r.shortcut && r.path === selected), [rows, selected]);
+  const tabStop = useMemo(() => {
+    const index = focusKey ? rows.findIndex((r) => r.key === focusKey) : -1;
+    return index >= 0 ? index : Math.max(selectedIndex, 0);
+  }, [focusKey, rows, selectedIndex]);
 
-  const focusRow = (key: string) => {
-    setFocusKey(key);
-    const el = Array.from(
-      containerRef.current?.querySelectorAll<HTMLElement>('[data-row-key]') ?? [],
-    ).find((node) => node.dataset.rowKey === key);
-    el?.focus();
+  // 滚轮移出焦点行时不能卸载它，否则键盘事件会丢给页面。最多多挂一行。
+  const indices: number[] = [];
+  if (!virtual || visible || painted) {
+    if (tabStop < start) indices.push(tabStop);
+    for (let i = start; i < end; i++) indices.push(i);
+    if (tabStop >= end) indices.push(tabStop);
+  }
+  const gap = (count: number) => count > 0 ? <div aria-hidden style={{ height: count * height }} /> : null;
+  const pendingFocus = useRef<string | null>(null);
+  useLayoutEffect(() => {
+    if (!pendingFocus.current) return;
+    list.current?.querySelector<HTMLElement>('[data-row-key][tabindex="0"]')?.focus();
+    pendingFocus.current = null;
+  });
+
+  // 主目录、已展开的兄弟目录都可能迟到。虚拟树没有浏览器滚动锚定，
+  // 记住可见行的 key 和位置即可，不保留旧的整棵树。
+  const scrolledFor = useRef<string | null>(null);
+  const anchor = useRef<{ key: string; index: number } | null>(null);
+  const browsing = useRef<string | null>(null);
+  const inset = useRef(0);
+  const rememberViewport = useCallback(() => {
+    const el = list.current?.parentElement;
+    if (!visible || !el) return;
+    const top = el.scrollTop - inset.current;
+    const selectedVisible = selectedIndex >= 0 && selectedIndex * height >= top
+      && (selectedIndex + 1) * height <= top + el.clientHeight;
+    // 刚主动展开别的目录，或已经滚离当前目录，优先保留正在浏览的第一行。
+    const index = !browsing.current && selectedVisible ? selectedIndex : Math.max(0, Math.ceil(top / height));
+    anchor.current = rows[index] ? { key: rows[index].key, index } : null;
+  }, [visible, height, rows, selectedIndex]);
+  const browseBranch = (path: string, action: (path: string) => void) => {
+    browsing.current = path;
+    rememberViewport();
+    action(path);
   };
-
-  // 当前目录变化（点右侧列表、面包屑、后退……）时把对应树行滚进视野；
-  // 行还没出现（祖先链异步加载中）就等它出现的那一次。
-  const scrolledForRef = useRef<string | null>(null);
-  const selectedRowPresent = rows.some((r) => !r.shortcut && r.path === selected);
-  useEffect(() => {
-    if (!selectedRowPresent) return;
-    if (scrolledForRef.current === selected) return;
-    scrolledForRef.current = selected;
-    const el = Array.from(
-      containerRef.current?.querySelectorAll<HTMLElement>('[data-row-key]') ?? [],
-    ).find((node) => node.dataset.rowKey === selected);
-    el?.scrollIntoView?.({ block: 'nearest' });
-  }, [selected, selectedRowPresent]);
+  useLayoutEffect(() => {
+    const el = list.current?.parentElement;
+    if (!visible || !el || !list.current) return;
+    inset.current = parseFloat(getComputedStyle(list.current).paddingTop) || 0;
+    const previous = anchor.current;
+    if (selectedIndex >= 0 && scrolledFor.current !== selected) {
+      browsing.current = null;
+      if (virtual) revealIndex(selectedIndex);
+      else list.current.querySelector<HTMLElement>('[aria-selected="true"]')?.scrollIntoView?.({ block: 'nearest' });
+    } else if (virtual && previous && rows[previous.index]?.key !== previous.key) {
+      const index = rows.findIndex((r) => r.key === previous.key);
+      if (index >= 0) {
+        // 已滚动时保留行内偏移。原本就在顶部则只需确保选中行没有被挤出去。
+        if (el.scrollTop > 0) el.scrollTop = Math.ceil(el.scrollTop + (index - previous.index) * height);
+        revealIndex(index);
+      }
+    }
+    scrolledFor.current = selectedIndex >= 0 ? selected : null;
+    if (browsing.current && cache[browsing.current]?.status !== 'loading') browsing.current = null;
+    rememberViewport();
+  }, [selected, selectedIndex, rows, virtual, visible, height, revealIndex, cache, rememberViewport]);
 
   const handleKeyDown = (e: React.KeyboardEvent<HTMLDivElement>) => {
     if (e.ctrlKey || e.metaKey || e.altKey) return;
@@ -105,8 +157,12 @@ export default function FileTreeSidebar({
         isExpandable,
         rowHasChildren,
       );
-      if (result.toggle) onToggleExpand(result.toggle);
-      if (result.index !== index) focusRow(rows[result.index].key);
+      if (result.toggle) browseBranch(result.toggle, onToggleExpand);
+      if (result.index !== index) {
+        pendingFocus.current = rows[result.index].key;
+        setFocusKey(pendingFocus.current);
+        revealIndex(result.index);
+      }
       return;
     }
     if (e.key === 'Enter' || e.key === ' ') {
@@ -133,11 +189,11 @@ export default function FileTreeSidebar({
 
   return (
     <div
-      ref={containerRef}
       role="tree"
       aria-label="目录树"
       className="h-full overflow-y-auto overflow-x-hidden bg-surface/40 select-none"
       data-file-tree="true"
+      onScroll={rememberViewport}
       onKeyDown={handleKeyDown}
       onDragOver={(e) => {
         e.preventDefault();
@@ -148,8 +204,9 @@ export default function FileTreeSidebar({
         e.stopPropagation();
       }}
     >
-      <div className="py-0.5 min-w-0">
-        {rows.map((row) => {
+      <div ref={list} className="py-0.5 min-w-0" style={virtual ? { overflowAnchor: 'none' } : undefined}>
+        {indices.map((index, i) => {
+          const row = rows[index];
           const isExpanded = expanded.has(row.path);
           const entry = cache[row.path];
           const isSelected = !row.shortcut && selected === row.path;
@@ -163,15 +220,19 @@ export default function FileTreeSidebar({
           const isDropHover = dropHoverPath != null && dropHoverPath === row.path;
 
           return (
+            <Fragment key={row.key}>
+            {gap(index - (indices[i - 1] ?? -1) - 1)}
             <div
-              key={row.key}
               role="treeitem"
               aria-level={row.depth + 1}
+              aria-setsize={virtual ? row.siblings : undefined}
+              aria-posinset={virtual ? row.position : undefined}
               aria-selected={isSelected}
               aria-expanded={showChevron ? isExpanded : undefined}
               data-row-key={row.key}
               {...{ [TREE_PATH_ATTR]: row.path }}
-              tabIndex={tabStopKey === row.key ? 0 : -1}
+              tabIndex={tabStop === index ? 0 : -1}
+              onFocus={() => setFocusKey(row.key)}
               className={`group flex items-center gap-0.5 pr-2 h-7 cursor-pointer transition-colors outline-none focus-visible:ring-1 focus-visible:ring-inset focus-visible:ring-indigo-500/60 ${
                 isDropHover
                   ? 'bg-indigo-500/25 text-fg ring-1 ring-inset ring-indigo-400/70'
@@ -204,7 +265,7 @@ export default function FileTreeSidebar({
                 onClick={(e) => {
                   e.stopPropagation();
                   if (!expandable) return;
-                  onToggleExpand(row.path);
+                  browseBranch(row.path, onToggleExpand);
                 }}
                 tabIndex={-1}
                 aria-label={isExpanded ? '收起' : '展开'}
@@ -271,15 +332,17 @@ export default function FileTreeSidebar({
                   tabIndex={-1}
                   onClick={(e) => {
                     e.stopPropagation();
-                    onRetry(row.path);
+                    browseBranch(row.path, onRetry);
                   }}
                 >
                   重试
                 </button>
               )}
             </div>
+            </Fragment>
           );
         })}
+        {gap(rows.length - (indices[indices.length - 1] ?? -1) - 1)}
       </div>
     </div>
   );

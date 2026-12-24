@@ -24,7 +24,7 @@ const mocks = vi.hoisted(() => ({
     selectedPath: null as string | null,
     toggleExpand: vi.fn(),
     loadNode: vi.fn(async () => {}),
-    seedFromListing: vi.fn(),
+    listDirectory: (path: string) => mocks.sftpListDir('sess-1', path),
   },
 }));
 

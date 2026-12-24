@@ -91,6 +91,23 @@ async function mount() {
 const treeRow = (path: string) =>
   container.querySelector<HTMLElement>(`[role="treeitem"][data-tree-path="${path}"]`)!;
 
+async function retryTreeRow(path: string) {
+  const retry = Array.from(treeRow(path).querySelectorAll('button')).find((b) => b.textContent === '重试')!;
+  await act(async () => { retry.click(); });
+}
+
+async function enterPath(path: string) {
+  await act(async () => { container.querySelector<HTMLElement>('[title="点击编辑路径"]')!.click(); });
+  const input = container.querySelector<HTMLInputElement>('input[type="text"]')!;
+  await act(async () => {
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(input, path);
+    input.dispatchEvent(new Event('input', { bubbles: true }));
+  });
+  await act(async () => {
+    input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+  });
+}
+
 async function rightClick(path: string) {
   await act(async () => {
     treeRow(path).dispatchEvent(
@@ -133,6 +150,132 @@ afterEach(() => {
 });
 
 describe('桌面目录树：右键菜单与共享动作', () => {
+  it('树和右表首次进入同一路径只列一次；主动刷新会重新请求', async () => {
+    await mount();
+    expect(mocks.sftpListDir.mock.calls).toEqual([['sess-1', '/']]);
+    await act(async () => { treeRow('/etc').click(); });
+    expect(mocks.sftpListDir.mock.calls).toEqual([['sess-1', '/'], ['sess-1', '/etc']]);
+    await act(async () => { container.querySelector<HTMLElement>('[title="刷新"]')!.click(); });
+    expect(mocks.sftpListDir.mock.calls.filter((c) => c[1] === '/etc')).toHaveLength(2);
+  });
+
+  it.each(['/etc', '/etc/'])('当前目录 %s 刷新失败后，从树连续重试，成功时一次请求恢复树和右表', async (path) => {
+    await mount();
+    await enterPath(path);
+    mocks.sftpListDir.mockRejectedValueOnce(new Error('临时断线'));
+    await act(async () => { container.querySelector<HTMLElement>('[title="刷新"]')!.click(); });
+    expect(container.textContent).toContain('加载失败：临时断线');
+    mocks.sftpListDir.mockRejectedValueOnce(new Error('连接中'));
+    await retryTreeRow('/etc');
+    expect(container.textContent).toContain('加载失败：连接中');
+    mocks.sftpListDir.mockClear().mockResolvedValueOnce([dir('restored')]);
+    await retryTreeRow('/etc');
+    expect(mocks.sftpListDir.mock.calls).toEqual([['sess-1', path]]);
+    expect(treeRow('/etc/restored')).not.toBeNull();
+    expect(container.querySelector('[data-file-name="restored"]')).not.toBeNull();
+    expect(container.textContent).not.toContain('加载失败');
+    expect(treeRow('/etc').textContent).not.toContain('重试');
+  });
+
+  it('重试中切到其他目录，旧结果只恢复对应树节点，不覆盖新目录右表', async () => {
+    await mount();
+    mocks.sftpListDir.mockRejectedValueOnce(new Error('临时断线'));
+    await act(async () => { treeRow('/etc').click(); });
+    let finish!: (items: ReturnType<typeof dir>[]) => void;
+    mocks.sftpListDir.mockReturnValueOnce(new Promise((resolve) => { finish = resolve; }));
+    await retryTreeRow('/etc');
+    mocks.sftpListDir.mockResolvedValueOnce([dir('current')]);
+    await act(async () => { treeRow('/srv').click(); });
+    await act(async () => { finish([dir('restored')]); });
+    expect(treeRow('/etc/restored')).not.toBeNull();
+    expect(container.querySelector('[data-file-name="current"]')).not.toBeNull();
+    expect(container.querySelector('[data-file-name="restored"]')).toBeNull();
+  });
+
+  it('路径栏相对目录不复用同名绝对路径的读取，两处返回各自内容', async () => {
+    await mount();
+    mocks.sftpListDir.mockImplementation(async (_id, path) => [dir(path === 'etc' ? 'relative' : 'absolute')]);
+    await enterPath('etc');
+    expect(mocks.sftpListDir).toHaveBeenCalledWith('sess-1', 'etc');
+    expect(container.querySelector('[data-file-name="relative"]')).not.toBeNull();
+    expect(treeRow('/etc/relative')).toBeNull();
+  });
+
+  it('树重试绝对路径时，不刷新路径栏里同名的相对路径', async () => {
+    await mount();
+    mocks.sftpListDir.mockImplementation(async (_id, path) => {
+      throw new Error(path === 'etc' ? '必须使用绝对路径' : '临时断线');
+    });
+    await enterPath('etc');
+    expect(container.textContent).toContain('必须使用绝对路径');
+    mocks.sftpListDir.mockClear().mockResolvedValueOnce([dir('absolute')]);
+    await retryTreeRow('/etc');
+    expect(mocks.sftpListDir.mock.calls).toEqual([['sess-1', '/etc']]);
+    expect(treeRow('/etc/absolute')).not.toBeNull();
+    expect(container.textContent).toContain('必须使用绝对路径');
+    expect(container.querySelector('[data-file-name="absolute"]')).toBeNull();
+  });
+
+  it('读取时切换显示隐藏文件不会重发，右表与树按最新设置展示同一份结果', async () => {
+    await mount();
+    let finish!: (items: ReturnType<typeof dir>[]) => void;
+    mocks.sftpListDir.mockReturnValueOnce(new Promise((resolve) => { finish = resolve; }));
+    await act(async () => { treeRow('/etc').click(); });
+    await act(async () => { container.querySelector<HTMLElement>('[title="显示隐藏文件"]')!.click(); });
+    await act(async () => { finish([dir('.new')]); });
+    expect(mocks.sftpListDir.mock.calls.filter((c) => c[1] === '/etc')).toHaveLength(1);
+    expect(treeRow('/etc/.new')).not.toBeNull();
+    expect(container.querySelector('[data-file-name=".new"]')).not.toBeNull();
+  });
+
+  it('删除父目录后同名子目录重新读取，不接收旧目录迟到的内容', async () => {
+    await mount();
+    mocks.sftpListDir.mockResolvedValueOnce([dir('child')]);
+    await act(async () => { treeRow('/etc').querySelector('button')!.click(); });
+    let finish!: (items: ReturnType<typeof dir>[]) => void;
+    mocks.sftpListDir.mockReturnValueOnce(new Promise((resolve) => { finish = resolve; }));
+    await act(async () => { treeRow('/etc/child').querySelector('button')!.click(); });
+    await rightClick('/etc');
+    await clickMenu('删除');
+    const confirm = Array.from(document.body.querySelectorAll('button')).find((b) => b.textContent === '确认删除')!;
+    // 父目录刷新时服务端已重新创建同名目录。
+    await act(async () => { confirm.click(); });
+    mocks.sftpListDir.mockResolvedValueOnce([dir('child')]);
+    await act(async () => { treeRow('/etc').click(); });
+    mocks.sftpListDir.mockResolvedValueOnce([dir('new')]);
+    await act(async () => { treeRow('/etc/child').click(); });
+    await act(async () => { finish([dir('old')]); });
+    expect(mocks.sftpListDir.mock.calls.filter((c) => c[1] === '/etc/child')).toHaveLength(2);
+    expect(treeRow('/etc/child/new')).not.toBeNull();
+    expect(treeRow('/etc/child/old')).toBeNull();
+    expect(container.querySelector('[data-file-name="new"]')).not.toBeNull();
+  });
+
+  it('展开节点时进入可共用在途请求；后发刷新先完成，迟到的旧内容不能覆盖树或右表', async () => {
+    await mount();
+    let finish!: (items: ReturnType<typeof dir>[]) => void;
+    mocks.sftpListDir.mockReturnValueOnce(new Promise((resolve) => { finish = resolve; }));
+    await act(async () => { treeRow('/etc').querySelector('button')!.click(); });
+    await act(async () => { treeRow('/etc').click(); });
+    expect(mocks.sftpListDir.mock.calls.filter((c) => c[1] === '/etc')).toHaveLength(1);
+    // 工具栏刷新此时禁用，新建文件夹成功仍会主动刷新。
+    await act(async () => { container.querySelector<HTMLElement>('[title="新建文件夹"]')!.click(); });
+    const input = container.querySelector<HTMLInputElement>('[placeholder="新文件夹名称"]')!;
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(input, 'new');
+      input.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    mocks.sftpListDir.mockResolvedValueOnce([dir('new')]);
+    await act(async () => {
+      input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+    });
+    await act(async () => { finish([dir('old')]); });
+    expect(treeRow('/etc/new')).not.toBeNull();
+    expect(treeRow('/etc/old')).toBeNull();
+    expect(container.querySelector('[data-file-name="new"]')).not.toBeNull();
+    expect(container.querySelector('[data-file-name="old"]')).toBeNull();
+  });
+
   it('目录节点右键：弹出菜单，不导航，行有高亮', async () => {
     await mount();
     await rightClick('/etc');
