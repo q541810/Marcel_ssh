@@ -27,6 +27,7 @@ import { useConversationStore } from '@/stores/conversationStore';
 import { useTaskStore } from '@/stores/taskStore';
 import { createDefaultStreamHandler } from '@/stores/storeStreamAdapter';
 import { segmentTurns } from '@/lib/agentTurnFold';
+import { createHistorySnapshot } from '@/lib/historySnapshot';
 import { mockHandler } from './streamHandlerMock';
 
 
@@ -388,6 +389,65 @@ describe('agentStreamHandlers', () => {
   });
 
   describe('handleMessageSaved（落库 id 回填 live 消息）', () => {
+    it('连续纯工具轮各自保留助手行引用，并行工具共享同一行，不向前端传回程票', () => {
+      const handler = mockHandler({ [convId]: [] });
+      const saved = (role: string, dbId: string, toolCallId: string) =>
+        handleMessageSaved(handler, taskId, convId, {
+          type: 'messageSaved', conversationId: convId, role, dbId, toolCallId,
+        });
+      // 网关先补了第二张工具卡。应当服从最终保存顺序，不能按到达顺序拆分助手轮次。
+      for (const id of ['b', 'a']) {
+        handleToolCallStart(handler, taskId, convId, { type: 'toolCallStart', id, name: 'read' });
+      }
+      saved('assistant', 'assistant-1', 'a');
+      for (const id of ['b', 'a']) {
+        handleToolResult(handler, taskId, convId, '', makeToolResult({ toolCallId: id, toolName: 'read' }));
+      }
+      saved('tool', 'tool-a', 'a');
+      saved('tool', 'tool-b', 'b');
+      // 第二轮的渠道没有发 toolCallStart。
+      saved('assistant', 'assistant-2', 'c');
+      handleToolResult(handler, taskId, convId, '', makeToolResult({ toolCallId: 'c' }));
+      saved('tool', 'tool-c', 'c');
+      handleDone(handler, taskId, convId, '');
+      const messages = handler._messages[convId];
+      const snapshot = createHistorySnapshot(messages);
+      expect(snapshot.entries.map((e) => e.kind === 'stored' && e.id))
+        .toEqual(['assistant-1', 'tool-a', 'tool-b', 'assistant-2', 'tool-c']);
+      expect(messages[0].toolCalls?.map((call) => call.id)).toEqual(['a', 'b']);
+      expect(messages[0].toolCall).toBeUndefined();
+      expect(JSON.stringify(snapshot)).not.toContain('providerOutput');
+    });
+
+    it('工具轮的正文尚在等待渲染时，只回填一条助手消息', () => {
+      const handler = mockHandler({ [convId]: [] });
+      handleToolCallStart(handler, taskId, convId, { type: 'toolCallStart', id: 'a', name: 'read' });
+      handleTextDelta(handler, taskId, convId, '', { type: 'textDelta', text: '先读文件' });
+      const common = { type: 'messageSaved' as const, conversationId: convId, toolCallId: 'a' };
+      handleMessageSaved(handler, taskId, convId, { ...common, role: 'assistant', dbId: 'row-a' });
+      handleToolResult(handler, taskId, convId, '', makeToolResult({ toolCallId: 'a' }));
+      handleMessageSaved(handler, taskId, convId, { ...common, role: 'tool', dbId: 'row-t' });
+      handleDone(handler, taskId, convId, '');
+      const messages = handler._messages[convId];
+      expect(messages.map((m) => m.dbId)).toEqual(['row-a', 'row-t']);
+      expect(messages[0].content).toBe('先读文件');
+    });
+
+    it('下一轮助手写库失败时，不把工具挂到上一轮已保存的助手上', () => {
+      const handler = mockHandler({ [convId]: [] });
+      const common = { type: 'messageSaved' as const, conversationId: convId };
+      handleMessageSaved(handler, taskId, convId, {
+        ...common, role: 'assistant', dbId: 'row-a', toolCallId: 'a',
+      });
+      for (const id of ['a', 'b']) {
+        handleToolResult(handler, taskId, convId, '', makeToolResult({ toolCallId: id }));
+        handleMessageSaved(handler, taskId, convId, {
+          ...common, role: 'tool', dbId: 'result-' + id, toolCallId: id,
+        });
+      }
+      expect(handler._messages[convId][0].toolCalls?.map((call) => call.id)).toEqual(['a']);
+    });
+
     it('user 行：回填到最后一条还没 dbId 的 user 消息', () => {
       const handler = mockHandler({
         [convId]: [

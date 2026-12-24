@@ -5,6 +5,7 @@ import Select from '@/components/ui/Select';
 import Toggle from '@/components/ui/Toggle';
 import ModelListModal from './ModelListModal';
 import ModelEditModal, { type ModelDraft } from './ModelEditModal';
+import ResponsesAdvancedSettings from '@/components/settings/ResponsesAdvancedSettings';
 import HeaderPairEditor from './HeaderPairEditor';
 import { type HeaderPair, headersToPairs, pairsToHeaders } from '@/lib/channelHeaders';
 import { useSettingsStore } from '@/stores/settingsStore';
@@ -43,6 +44,7 @@ export interface ChannelDraft {
   enabled: boolean;
   /** 这个接入点说哪种协议（默认 Chat Completions；读取经 `channelApiProtocol`）。 */
   apiProtocol: ApiProtocol;
+  responsesWs: ChannelConfig['responsesWs'];
 }
 
 const inputClass =
@@ -90,12 +92,14 @@ export default function ChannelEditModal({
               baseUrl: channel.baseUrl ?? '',
               enabled: channel.enabled,
               apiProtocol: channelApiProtocol(channel),
+              responsesWs: channel.responsesWs,
             }
           : {
               name: '',
               baseUrl: '',
               enabled: true,
               apiProtocol: channelApiProtocol(undefined),
+              responsesWs: undefined,
             },
       );
       // 编辑已有渠道：载入其现有模型；新建：空列表
@@ -157,6 +161,7 @@ export default function ChannelEditModal({
       baseUrl,
       enabled: draft.enabled,
       apiProtocol: draft.apiProtocol,
+      responsesWs: draft.responsesWs,
     };
     const newKey = apiKeyInput.trim();
     if (newKey) {
@@ -350,6 +355,11 @@ export default function ChannelEditModal({
             />
           </div>
 
+          <ResponsesAdvancedSettings
+            protocol={draft.apiProtocol}
+            value={draft.responsesWs}
+            onChange={(responsesWs) => setDraft({ ...draft, responsesWs })}
+          />
           <HeaderPairEditor pairs={headerPairs} onChange={setHeaderPairs} />
         </div>
 

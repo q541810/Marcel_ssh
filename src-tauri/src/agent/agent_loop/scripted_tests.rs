@@ -3141,6 +3141,85 @@ const PLAN_PROMPT: &str = "完成两步检查并给出总结";
 const PLAN_FINAL: &str = "两步检查均已完成，这是最终总结。";
 const PLAN_COMPLETION_HINT: &str = "哪怕你上面已经完成了任务的回答";
 
+#[tokio::test]
+async fn scripted_plan_compaction_omits_only_restored_snapshot_and_keeps_boundary() {
+    use crate::agent::context::{compact_if_needed, CompactionTrigger};
+    use crate::llm::manager::LlmManager;
+    use crate::llm::provider::{LlmConfig, LlmMessage, LlmRole, ToolCall};
+
+    let model = ScriptedModel::start(vec![ModelStep {
+        label: "summary after completing a restored plan",
+        check: Box::new(|request| {
+            let messages = request["messages"].as_array().ok_or("missing messages")?;
+            require(
+                !messages.iter().any(|m| m["role"] == "system"),
+                "摘要不能带恢复时的旧计划指令",
+            )?;
+            require(
+                messages[0]["content"]
+                    .as_str()
+                    .is_some_and(|s| s.starts_with("当前计划: 用户说明")),
+                "同前缀的用户原文必须保留",
+            )?;
+            require(
+                tool_content(messages, "done")?.contains("计划已收尾"),
+                "计划工具结果必须保留",
+            )
+        }),
+        frames: summary_frames(),
+        error_status: None,
+        abort_stream: false,
+    }])
+    .await;
+    let manager = LlmManager::new(LlmConfig {
+        base_url: Some(model.base_url.clone()),
+        model: MODEL_NAME.into(),
+        api_key: "scripted-test-token".into(),
+        max_retries: 0,
+        first_byte_timeout_secs: 5,
+        ..Default::default()
+    })
+    .unwrap();
+    let mut user = LlmMessage::user(format!("当前计划: 用户说明\n{}", compact_long_prompt()));
+    user.db_id = Some("user".into());
+    let mut call = LlmMessage::assistant("");
+    call.tool_calls = Some(vec![ToolCall {
+        id: "done".into(),
+        name: "update_plan_item".into(),
+        arguments: json!({"item_id":"1", "status":"completed"}),
+    }]);
+    let mut messages = vec![
+        LlmMessage::system("规则"),
+        user,
+        LlmMessage::system("当前计划:\n[○] 1. 检查服务\n请先完成当前步骤。"),
+        call,
+        LlmMessage {
+            role: LlmRole::Tool,
+            tool_call_id: Some("done".into()),
+            db_id: Some("tail".into()),
+            ..LlmMessage::assistant("步骤 1 已完成\n\n计划已收尾（1/1 步已结束）。")
+        },
+        LlmMessage::user("下一条指令"),
+    ];
+    let (_tx, mut rx) = watch::channel(false);
+    let run = compact_if_needed(
+        &mut messages,
+        &manager,
+        &[],
+        PRESSURE_WINDOW,
+        None,
+        CompactionTrigger::ContextOverflow,
+        &mut rx,
+        &|_| {},
+    )
+    .await;
+    model.assert_consumed();
+    assert_eq!(run.outcome.unwrap().tail_db_id.as_deref(), Some("tail"));
+    assert_eq!(messages.len(), 3);
+    assert!(messages[1].content.contains(SUMMARY_MARKER));
+    assert_eq!(messages[2].content, "下一条指令");
+}
+
 #[test]
 fn scripted_production_loop_content_only_plan_finishes_on_first_update() {
     const PROMPT: &str = "用计划跟踪进度，写一句关于春天的短文。";
@@ -3236,15 +3315,161 @@ fn scripted_production_loop_content_only_plan_finishes_on_first_update() {
     dir.close().expect("remove the isolated scenario directory");
 }
 
+/// 真正走过建计划、执行、落库、失败、同会话再启动。不能用克隆的内存消息冒充重载。
+#[test]
+fn scripted_production_loop_plan_rebuild_only_supplies_missing_context() {
+    let Scenario { dir, app, runtime } = build_scenario();
+    runtime.block_on(async {
+        let step = |label, frames| ModelStep {
+            label,
+            check: Box::new(|_| Ok(())),
+            frames,
+            error_status: None,
+            abort_stream: false,
+        };
+        let model = ScriptedModel::start(vec![
+            step(
+                "create",
+                tool_call_frames(
+                    "create",
+                    "create_plan",
+                    &json!({
+                        "items": [{"title":"检查"}, {"title":"验证"}],
+                    }),
+                ),
+            ),
+            step(
+                "update",
+                tool_call_frames(
+                    "update",
+                    "update_plan_item",
+                    &json!({
+                        "item_id":"1", "status":"completed"
+                    }),
+                ),
+            ),
+            step(
+                "missing step",
+                tool_call_frames(
+                    "missing",
+                    "update_plan_item",
+                    &json!({"item_id": "3", "status": "completed"}),
+                ),
+            ),
+            ModelStep {
+                error_status: Some(400),
+                ..step("interrupt", vec![])
+            },
+            ModelStep {
+                check: Box::new(|request| {
+                    let messages = plan_request_messages(request)?;
+                    require(
+                        tool_content(messages, "create")?.contains("验证"),
+                        "计划缺失",
+                    )?;
+                    require(
+                        tool_content(messages, "update")?.contains("1/2"),
+                        "进度缺失",
+                    )?;
+                    require(
+                        tool_content(messages, "missing")?.contains("不存在"),
+                        "失败记录应保留，但不能改变实际进度",
+                    )?;
+                    require(
+                        messages
+                            .last()
+                            .is_some_and(|m| is_stamped_prompt(m, RELOAD_PROMPT)),
+                        "已有完整计划和进度时，再次发送不应插入临时 system",
+                    )
+                }),
+                ..step(
+                    "resume",
+                    tool_call_frames(
+                        "finish",
+                        "update_plan_item",
+                        &json!({
+                            "item_id":"2","status":"completed"
+                        }),
+                    ),
+                )
+            },
+            step("done", text_frames(PLAN_FINAL)),
+        ])
+        .await;
+        let state = isolated_state(
+            dir.path(),
+            &model.base_url,
+            Arc::new(ScriptedExec::default()),
+        );
+        app.manage(state.clone());
+        state
+            .ssh_manager
+            .register_loopback_session(CARD_SESSION)
+            .await;
+        let (events, listener) = capture_events(&app);
+        let manager = AgentManager::new(state.clone());
+        let db = &state.conversation_db;
+        let conv = db
+            .create_conversation("scripted-connection", "plan")
+            .unwrap();
+        let task = "scripted-plan-interrupted";
+        let first = manager
+            .spawn(app.handle(), main_spec(task, &conv.id, PLAN_PROMPT))
+            .await
+            .unwrap();
+        let _ = tokio::time::timeout(DEADLINE, first.join()).await.unwrap();
+        model.assert_no_errors();
+        let rows = db.load_messages(&conv.id).unwrap();
+        let assistant = rows.iter().find(|row| row.role == "assistant").unwrap();
+        assert!(
+            events.lock().iter().any(|ev| {
+                let data = &ev["data"];
+                data["type"] == "messageSaved"
+                    && data["dbId"] == assistant.id
+                    && data["toolCallId"] == "create"
+            }),
+            "纯工具轮必须能关联到已存助手行"
+        );
+        app.unlisten(listener);
+        let mut next = main_spec("scripted-plan-continue", &conv.id, RELOAD_PROMPT);
+        next.history = db
+            .resolve_llm_history(&conv.id, &snapshot_from_rows(&rows))
+            .unwrap();
+        // 压缩截掉计划或缺了一次进度时必须保留当前快照。
+        for missing in ["create", "update"] {
+            let mut partial = next.history.clone();
+            partial.retain(|m| m.tool_call_id.as_deref() != Some(missing));
+            super::phases::restore_plan_context(&state, task, &mut partial);
+            let snapshot = partial.last().unwrap();
+            assert!(crate::agent::plan_handler::is_plan_context_message(
+                snapshot
+            ));
+            assert!(snapshot.content.contains("[✓] 1. 检查"));
+        }
+        let resumed = manager.spawn(app.handle(), next).await.unwrap();
+        let result = tokio::time::timeout(DEADLINE, resumed.join())
+            .await
+            .unwrap();
+        model.assert_no_errors();
+        assert_eq!(result.as_deref(), Some(PLAN_FINAL));
+        model.assert_consumed();
+    });
+    drop(runtime);
+    #[allow(deprecated)]
+    drop(app.unmanage::<AppState>().unwrap());
+    drop(app);
+    dir.close().unwrap();
+}
+
 #[test]
 fn scripted_production_loop_plan_completion_reminds_final_summary() {
     let Scenario { dir, app, runtime } = build_scenario();
     runtime.block_on(async {
         let create_plan = json!({
-            "items": [{"title": "第一步"}, {"title": "第二步"}],
+            "items": [{"title": "第一步"}, {"title": "取消此步"}, {"title": "第三步"}],
             "acceptance_criteria": ["旧目标", "保留目标"]
         });
-        let edit_plan = json!({"ops": [{
+        let edit_plan = json!({"ops": [{"action":"remove", "item_id":"2"}, {
             "action": "set_acceptance_criteria",
             "acceptance_criteria": ["新目标", "保留目标"]
         }]});
@@ -3255,8 +3480,10 @@ fn scripted_production_loop_plan_completion_reminds_final_summary() {
                 .lock()
                 .push(serde_json::from_str(event.payload()).unwrap());
         });
+        let (stream_events, stream_listener) = capture_events(&app);
         let complete_first = json!({"item_id": "1", "status": "completed"});
-        let complete_last = json!({"item_id": "2", "status": "completed"});
+        let deleted = json!({"item_id": "2", "status": "completed"});
+        let complete_last = json!({"item_id": "3", "status": "completed"});
         let model = ScriptedModel::start(vec![
             ModelStep {
                 label: "create plan",
@@ -3282,10 +3509,7 @@ fn scripted_production_loop_plan_completion_reminds_final_summary() {
                         "create_plan result missing",
                     )?;
                     require(
-                        messages.iter().any(|m| {
-                            m["role"] == "system"
-                                && m["content"].as_str().is_some_and(|s| s.contains("旧目标"))
-                        }),
+                        tool_content(messages, "plan-create")?.contains("旧目标"),
                         "创建计划后缺少验收标准",
                     )
                 }),
@@ -3297,16 +3521,31 @@ fn scripted_production_loop_plan_completion_reminds_final_summary() {
                 label: "revised plan",
                 check: Box::new(|request| {
                     let messages = plan_request_messages(request)?;
-                    let current = messages
-                        .iter()
-                        .filter(|m| m["role"] == "system")
-                        .filter_map(|m| m["content"].as_str())
-                        .collect::<String>();
+                    let current = tool_content(messages, "plan-edit")?;
+                    require(
+                        tool_content(messages, "plan-create")?.contains("旧目标"),
+                        "旧计划不能从历史移除",
+                    )?;
                     require(
                         current.contains("新目标")
                             && current.contains("保留目标")
                             && !current.contains("旧目标"),
                         "新标准应替换旧标准",
+                    )
+                }),
+                frames: tool_call_frames("plan-deleted", "update_plan_item", &deleted),
+                error_status: None,
+                abort_stream: false,
+            },
+            ModelStep {
+                label: "deleted plan item rejected",
+                check: Box::new(|request| {
+                    let content = tool_content(plan_request_messages(request)?, "plan-deleted")?;
+                    require(
+                        content.contains("步骤 2 不存在")
+                            && content.contains("有效编号：1、3")
+                            && !content.contains("已完成"),
+                        "删除后仍报告成功，或没有给出可用编号",
                     )
                 }),
                 frames: tool_call_frames("plan-update-1", "update_plan_item", &complete_first),
@@ -3318,7 +3557,19 @@ fn scripted_production_loop_plan_completion_reminds_final_summary() {
                 check: Box::new(|request| {
                     let messages = plan_request_messages(request)?;
                     let content = tool_content(messages, "plan-update-1")?;
-                    require(content == "步骤 1 已完成", "first item output changed")?;
+                    require(
+                        content.starts_with("步骤 1 已完成") && content.contains("1/2 步已结束"),
+                        "缺少步骤或进度",
+                    )?;
+                    require(
+                        !messages.iter().any(|m| {
+                            m["role"] == "system"
+                                && m["content"]
+                                    .as_str()
+                                    .is_some_and(|s| s.starts_with("当前计划:"))
+                        }),
+                        "工具更新后不应重复注入计划",
+                    )?;
                     require(
                         !content.contains(PLAN_COMPLETION_HINT),
                         "非最后一步不应催最终总结",
@@ -3354,7 +3605,7 @@ fn scripted_production_loop_plan_completion_reminds_final_summary() {
                     let messages = plan_request_messages(request)?;
                     let content = tool_content(messages, "plan-update-2-retry")?;
                     require(
-                        content.starts_with("步骤 2 已完成\n\n"),
+                        content.starts_with("步骤 3 已完成\n\n"),
                         "完成提醒不能覆盖原工具返回",
                     )?;
                     require(
@@ -3399,6 +3650,7 @@ fn scripted_production_loop_plan_completion_reminds_final_summary() {
         model.assert_no_errors();
         assert_eq!(result.as_deref(), Some(PLAN_FINAL));
         app.unlisten(listener);
+        app.unlisten(stream_listener);
         let snapshots = events.lock().clone();
         assert_eq!(snapshots[0]["type"], "plan-created");
         assert_eq!(
@@ -3428,9 +3680,33 @@ fn scripted_production_loop_plan_completion_reminds_final_summary() {
             .conversation_db
             .load_messages(&conversation.id)
             .unwrap();
+        let stream = stream_events.lock();
+        for (id, success) in [("plan-deleted", false), ("plan-update-2", true)] {
+            let event = stream
+                .iter()
+                .map(|event| &event["data"])
+                .find(|event| event["type"] == "toolResult" && event["toolCallId"] == id)
+                .unwrap();
+            let (row, result) = rows
+                .iter()
+                .filter(|row| row.role == "tool")
+                .map(|row| {
+                    let result: Value =
+                        serde_json::from_str(row.tool_calls_json.as_deref().unwrap()).unwrap();
+                    (row, result)
+                })
+                .find(|(_, result)| result["id"] == id)
+                .unwrap();
+            assert_eq!(event["success"], success);
+            assert_eq!(result["success"], success);
+            assert_eq!(event["result"], row.content);
+            assert_eq!(event["summary"], result["summary"]);
+            assert_ne!(event["metadata"]["plan_item_updated"], true);
+            assert_ne!(result["metadata"]["plan_item_updated"], true);
+        }
         assert!(rows.iter().any(|row| {
             row.role.as_str() == "tool"
-                && row.content.starts_with("步骤 2 已完成\n\n")
+                && row.content.starts_with("步骤 3 已完成\n\n")
                 && row.content.contains(PLAN_COMPLETION_HINT)
         }));
         model.assert_consumed();

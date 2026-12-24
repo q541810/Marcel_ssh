@@ -188,7 +188,15 @@ pub async fn summarize_with_llm(
             messages.push(LlmMessage::system(system));
         }
     }
-    messages.extend(input.region.iter().cloned());
+    // 恢复或上次压缩补的临时计划可能已被后续工具改写。只过滤发给摘要模型的
+    // 副本，保留原区间和落库锚点；真实计划变更仍由工具结果记录。
+    messages.extend(
+        input
+            .region
+            .iter()
+            .filter(|m| !super::is_transient_injection(m))
+            .cloned(),
+    );
     messages.push(LlmMessage::user(compaction_instruction()));
 
     let resp = match progress {

@@ -213,6 +213,9 @@ pub struct AgentTaskPlan {
     /// 下一个新增 item 的序号，用于生成 `item-{seq}` id。
     /// 删除 item 时不复用旧 id，避免 id 漂移导致 LLM 混淆。
     pub next_item_seq: usize,
+    /// 最近一次完整计划及其后续进度的工具结果摘要。老计划没有它，恢复时仍补全计划。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) tool_history_digest: Option<[u8; 32]>,
     /// 「本任务已经提醒过一次」的标记，两个提醒共用：
     /// - `plan_handler::handle_update_plan_item` 的反思拦截（有验收标准的计划
     ///   首次进入终态时回滚 + 提醒）；
@@ -441,6 +444,7 @@ mod tests {
             current_index: 0,
             acceptance_criteria: vec!["页面能打开".into()],
             next_item_seq: 2,
+            tool_history_digest: None,
             reflection_reminded: true,
         };
         let json = serde_json::to_string(&plan).expect("serialize");

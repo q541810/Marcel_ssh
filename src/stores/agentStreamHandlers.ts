@@ -9,6 +9,7 @@ import type {
 import { applyCompactionSplice } from './messageConversion';
 import { extractPartialStringField, createJsonStreamTracker, feedJsonChunk, isJsonComplete, type JsonStreamTracker } from '@/lib/partialJson';
 import { toolPartialPreview } from '@/lib/toolCatalog';
+import { normalizeDisposition } from '@/lib/disposition';
 import { appendOutput, type StreamOutput } from '@/lib/liveOutputSegments';
 import { estimateTextTokens } from '@/lib/tokenUsage';
 import { useConversationStore } from './conversationStore';
@@ -342,6 +343,8 @@ export function handleToolOutput(
 
 interface TaskStreamState {
   assistantMessageId: string | null;
+  /** 本轮落库的助手和已按顺序归位的工具数。 */
+  toolAssistant?: { firstCallId: string; dbId: string; placed: number };
   messageIndex: number;
   toolResultCount: number;
   pendingToolCalls: Map<string, PendingToolCall>;
@@ -486,6 +489,9 @@ export function handleToolResult(
       newMsgs.push(makeLoadingSkeleton());
     };
 
+    // 后端整组执行完才依次广播保存事件。已经归位后又来了结果，必属下一组。
+    // 若下一组的助手行没能落库，不能沿用上一组的关联。
+    if (streamState.toolAssistant?.placed) streamState.toolAssistant = undefined;
     streamState.toolResultCount++;
 
     // Retire reasoning from the assistant message that triggered this tool call
@@ -1303,6 +1309,51 @@ export interface MessageSavedEvent {
 }
 
 /**
+ * 网关补发的正文可能晚于工具卡，并行调用的开始顺序也可能颠倒。
+ * 后端等整组执行完，按模型最终给出的顺序广播保存事件。只移动本轮落库的卡，
+ * 让快照里的助手和工具结果与重载顺序一致。修改的是调用方已复制的消息数组。
+ */
+function placeSavedTool(
+  messages: AgentMessage[],
+  index: number,
+  group: NonNullable<TaskStreamState['toolAssistant']>,
+) {
+  const card = messages[index];
+  const result = card.toolResult;
+  if (!result?.toolCallId || (!group.placed && result.toolCallId !== group.firstCallId)) return;
+
+  let anchor = messages.findIndex((m) => m.dbId === group.dbId);
+  if (anchor < 0) {
+    if (group.placed) return;
+    anchor = index;
+    messages.splice(anchor, 0, {
+      id: group.dbId, dbId: group.dbId, role: 'assistant',
+      content: '', timestamp: card.timestamp,
+    });
+    index++;
+  }
+  const assistant = messages[anchor];
+  const calls = assistant.toolCalls ?? [];
+  // 会话重载时助手行已经带完整调用组，不再追加。
+  if (calls.length !== group.placed) return;
+  messages[anchor] = {
+    ...assistant,
+    toolCalls: [...calls, {
+      id: result.toolCallId,
+      name: result.toolName,
+      arguments: result.arguments ?? {},
+      disposition: normalizeDisposition(undefined),
+    }],
+  };
+  group.placed++;
+  const target = anchor + group.placed - (index < anchor ? 1 : 0);
+  if (index !== target) {
+    messages.splice(index, 1);
+    messages.splice(target, 0, card);
+  }
+}
+
+/**
  * 一条消息已落库：把 DB row id 回填到 live 消息的 `dbId` 上。
  *
  * live 消息的 id 是前端临时 UUID、与库内 id 不同域；不回填的话，「拿 live
@@ -1312,9 +1363,8 @@ export interface MessageSavedEvent {
  * - `user` / `notice`：回合首条消息，事件在任务启动那一刻发出——找 store 里
  *   **最后一条**同角色且还没 `dbId` 的消息（哑火补问 / 计划提醒这类后端内部
  *   注入不广播，不会误命中）；
- * - `assistant`：回填本轮正在写的文本消息（`assistantMessageId`）。纯工具轮
- *   （无正文）前端没有对应文本消息，`assistantMessageId` 还指着上一轮——那条
- *   已有自己的 `dbId`，按「已回填不动」跳过；
+ * - `assistant`：回填文本消息，纯工具轮在首条工具结果前补与重载一致的助手行。
+ *   只存引用，调用组和加密思考由后端按本会话的 dbId 取回；
  * - `tool`：按 `toolCallId` 定位工具卡片（toolCallId 与后端同一 id 域）。
  *
  * 任何情况都**只填空位、不覆盖**已有 `dbId`：事件晚到 / 乱序时宁可漏填
@@ -1329,6 +1379,8 @@ export function handleMessageSaved(
   // 子 agent 的流不该写进父会话的 live store（订阅这条流用的会话 id 是父的）
   if (ev.conversationId !== conversationId) return;
 
+  if (ev.role === 'assistant') flushLeftoverDeltas(taskId);
+  const state = getStreamState(taskId);
   handler.updateMessages(conversationId, (convMsgs) => {
     const idx = (() => {
       if (ev.role === 'user' || ev.role === 'notice') {
@@ -1338,15 +1390,19 @@ export function handleMessageSaved(
         return -1;
       }
       if (ev.role === 'assistant') {
-        const targetId = getStreamState(taskId).assistantMessageId;
-        if (!targetId) return -1;
-        return convMsgs.findIndex((m) => m.id === targetId);
+        const target = convMsgs.findIndex((m) => m.id === state.assistantMessageId);
+        state.toolAssistant = ev.toolCallId
+          ? { firstCallId: ev.toolCallId, dbId: ev.dbId, placed: 0 }
+          : undefined;
+        setStreamState(taskId, state);
+        return target;
       }
       if (ev.role === 'tool') {
         if (!ev.toolCallId) return -1;
-        return convMsgs.findIndex(
-          (m) => m.toolResult?.toolCallId === ev.toolCallId,
-        );
+        for (let i = convMsgs.length - 1; i >= 0; i--) {
+          if (convMsgs[i].toolResult?.toolCallId === ev.toolCallId) return i;
+        }
+        return -1;
       }
       return -1;
     })();
@@ -1354,6 +1410,9 @@ export function handleMessageSaved(
     if (convMsgs[idx].dbId) return convMsgs;
     const newMsgs = [...convMsgs];
     newMsgs[idx] = { ...newMsgs[idx], dbId: ev.dbId };
+    if (ev.role === 'tool' && state.toolAssistant) {
+      placeSavedTool(newMsgs, idx, state.toolAssistant);
+    }
     return newMsgs;
   });
 }

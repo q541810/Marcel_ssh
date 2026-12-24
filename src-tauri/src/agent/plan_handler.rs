@@ -1,5 +1,6 @@
 use serde::Serialize;
 use serde_json::json;
+use sha2::{Digest, Sha256};
 use tauri::AppHandle;
 
 use crate::agent::task::{AgentTaskPlan, PlanItem, PlanItemStatus};
@@ -8,7 +9,7 @@ use crate::emit_event;
 use crate::llm::provider::{LlmMessage, LlmRole};
 use crate::AppState;
 
-/// 每轮 agent loop 注入的「当前计划状态」system 消息前缀。
+/// 恢复或压缩时补入的「当前计划状态」system 消息前缀。
 /// 构建与清理共用同一前缀，避免多轮累积污染 history。
 pub(crate) const PLAN_CONTEXT_PREFIX: &str = "当前计划:";
 
@@ -27,17 +28,22 @@ const PLAN_WRAP_UP: &str = "请用 update_plan_item 如实更新进度。完成�
 /// 因此在最有效的时机再提醒一次，且只提醒「本次更新让计划进入终态」这一回。
 const PLAN_COMPLETION_REMINDER: &str = "计划已全部收尾。请现在给出最终回复：哪怕你上面已经完成了任务的回答，收尾时你也要再说一遍。因为上面的消息都会被折叠，用户看不到。请直接给出完整的交付物或结论，不要只回复“已完成”或“见上文”。";
 
-/// 是否是「计划上下文注入」——每轮开头由 agent loop 生成、随请求临时插入的那条
+/// 是否是「计划上下文注入」——恢复或压缩时由 agent loop 生成的那条
 /// 消息，**不属于会话历史**。
 ///
-/// 两个调用点必须共用这一个判据（别处再写一遍前缀判断就会分叉）：
-/// - agent loop 每轮开头清理上一轮的注入（历史版本曾用 `User` 角色注入，所以
+/// 注入与压缩共用这一个判据（别处再写一遍前缀判断就会分叉）：
+/// - agent loop 在重建历史时清理旧注入（历史版本曾用 `User` 角色注入，所以
 ///   两种角色都算，免得老会话里残留的注入被当成用户新发言）；
 /// - 压缩选保留尾部时把它排除在预算之外（见 `agent::context` 的
 ///   `is_transient_injection`）——否则 `retain = 0`（上下文超限恢复）时它会占住
-///   唯一的保留位，把最新用户指令整条挤进被压区间。
+///   唯一的保留位，把最新用户指令整条挤进被压区间；
+/// - 落在区间中间的旧快照也不发给摘要模型。
 pub(crate) fn is_plan_context_message(m: &LlmMessage) -> bool {
-    matches!(m.role, LlmRole::System | LlmRole::User) && m.content.starts_with(PLAN_CONTEXT_PREFIX)
+    // 真实用户也可能以「当前计划:」开头。历史临时注入既不落库也没有用户时间戳。
+    m.db_id.is_none()
+        && m.sent_at.is_none()
+        && matches!(m.role, LlmRole::System | LlmRole::User)
+        && m.content.starts_with(PLAN_CONTEXT_PREFIX)
 }
 
 /// 把 plan 序列化存盘。在 create/update/edit 改完内存 plan 后调用。
@@ -224,22 +230,79 @@ pub(crate) fn emit_final_plan_normalized(app: &AppHandle, state: &AppState, task
     emit_plan_event(app, task_id, &normalized, PlanStreamEvent::PlanCreated);
 }
 
-/// 构建注入 LLM 对话的 plan 上下文文本。
-/// 无 plan 或全部步骤已终态时返回 `None`。
-///
-/// 以临时 **system** 消息注入（不是 user），避免模型把计划状态当成用户新发言。
-pub(crate) fn build_plan_context(state: &AppState, task_id: &str) -> Option<String> {
+/// 恢复或压缩后，历史已包含完整计划及其进度时不重复注入。
+pub(crate) fn build_plan_context(
+    state: &AppState,
+    task_id: &str,
+    history: &[LlmMessage],
+) -> Option<String> {
     let plans = state.plans.read();
     let plan = plans.get(task_id)?;
-
+    if plan
+        .tool_history_digest
+        .is_some_and(|expected| history_digest(history) == Some(expected))
+    {
+        return None;
+    }
     render_plan_context(plan)
 }
 
-fn render_plan_context(plan: &AgentTaskPlan) -> Option<String> {
-    if is_plan_complete(plan) {
-        return None;
-    }
+// 只有实际应用的步骤更新才带进度行。失败和验收提醒不改变计划，也不参与历史比对。
+const PLAN_PROGRESS: &str = "计划进度：";
+const PLAN_FINISHED: &str = "计划已收尾（";
 
+/// 创建和编辑给出全量计划，从这里重新计。更新只有增量，缺少基准时不能单独作证。
+fn append_result(
+    previous: Option<[u8; 32]>,
+    name: &str,
+    id: &str,
+    output: &str,
+) -> Option<[u8; 32]> {
+    let base = match name {
+        "create_plan" | "edit_plan" if output.lines().any(|line| line == PLAN_CONTEXT_PREFIX) => {
+            None
+        }
+        "update_plan_item" => {
+            let progress = output.lines().next_back().unwrap_or_default();
+            if !progress.starts_with(PLAN_PROGRESS) && !progress.starts_with(PLAN_FINISHED) {
+                return previous;
+            }
+            Some(previous?)
+        }
+        _ => return previous,
+    };
+    let mut hash = Sha256::new();
+    serde_json::to_writer(&mut hash, &(base, name, id, output)).ok()?;
+    Some(hash.finalize().into())
+}
+
+/// 只认本组助手调用配对的结果。缺行、改写或压缩过的计划仍会补最新快照。
+fn history_digest(messages: &[LlmMessage]) -> Option<[u8; 32]> {
+    let mut digest = None;
+    let mut group = &[][..];
+    for message in messages {
+        if message.role != LlmRole::Tool {
+            group = match message.role {
+                LlmRole::Assistant => message.tool_calls.as_deref().unwrap_or_default(),
+                _ => &[],
+            };
+            continue;
+        }
+        if let Some(call) = group
+            .iter()
+            .find(|c| Some(&c.id) == message.tool_call_id.as_ref())
+        {
+            digest = append_result(digest, &call.name, &call.id, &message.content);
+        }
+    }
+    digest
+}
+
+fn render_plan_context(plan: &AgentTaskPlan) -> Option<String> {
+    (!is_plan_complete(plan)).then(|| render_plan_snapshot(plan))
+}
+
+fn render_plan_snapshot(plan: &AgentTaskPlan) -> String {
     let status_symbol = |s: &PlanItemStatus| -> &str {
         match s {
             PlanItemStatus::Completed => "\u{2713}",
@@ -267,9 +330,13 @@ fn render_plan_context(plan: &AgentTaskPlan) -> Option<String> {
                 .map(|goal| format!("- {goal}")),
         );
     }
-    lines.push("请先完成当前步骤，然后调用 update_plan_item 标记状态为 \"completed\"、\"failed\" 或 \"skipped\"。".to_string());
+    if is_plan_complete(plan) {
+        lines.push("计划已收尾。".into());
+    } else {
+        lines.push("请先完成当前步骤，然后调用 update_plan_item 标记状态为 \"completed\"、\"failed\" 或 \"skipped\"。".to_string());
+    }
 
-    Some(lines.join("\n"))
+    lines.join("\n")
 }
 
 /// 自然结束前的计划收尾提醒。
@@ -327,22 +394,31 @@ fn take_plan_finish_reminder(has_plan: bool, plan: Option<&mut AgentTaskPlan>) -
     Some(lines.join("\n"))
 }
 
-/// Dispatch plan-related tool output metadata after a tool executes.
-///
-/// `tool_output` 会被原地追加计划完成提醒；返回值仍只用于需要**覆盖**原输出的
-/// 场景（反思拦截 / plan 不存在），避免把「步骤 X 已完成」冲掉。
+/// 工具层只校验参数；在这里对照真实计划后才能确认操作是否生效。
+pub(crate) enum PlanToolOverride {
+    Reminder(String),
+    Failure(String),
+}
+
+/// 正常进度原地追加到工具结果。需要替换原输出时区分验收提醒和实际错误。
 pub(crate) async fn handle_plan_tool_output(
     tool_name: &str,
-    _tool_call_id: &str,
+    tool_call_id: &str,
     task_id: &str,
     meta: &serde_json::Value,
     tool_output: &mut String,
     app: &AppHandle,
     state: &AppState,
-) -> Option<String> {
-    match tool_name {
+) -> Option<PlanToolOverride> {
+    let result = match tool_name {
         "create_plan" => {
-            handle_create_plan(app, state, task_id, meta).await;
+            if meta["plan_created"] != true {
+                return None;
+            }
+            handle_create_plan(state, task_id, meta, meta["items"].as_array()?);
+            if let Some(plan) = state.plans.read().get(task_id) {
+                *tool_output = format!("计划已创建:\n{}", render_plan_snapshot(plan));
+            }
             None
         }
         "edit_plan" => {
@@ -356,10 +432,10 @@ pub(crate) async fn handle_plan_tool_output(
             // plan 不存在时返回错误提示，覆盖 tool output（tool 层无 state 访问，
             // 会返回误导性成功）。让 LLM 知道需要先 create_plan。
             if state.plans.read().get(task_id).is_none() {
-                return Some(
+                return Some(PlanToolOverride::Failure(
                     "当前任务没有 plan，无法执行 edit_plan。请先调用 create_plan 创建计划。"
                         .to_string(),
-                );
+                ));
             }
             let ops = meta
                 .get("ops")
@@ -367,6 +443,10 @@ pub(crate) async fn handle_plan_tool_output(
                 .cloned()
                 .unwrap_or_default();
             handle_edit_plan(app, state, task_id, &ops).await;
+            if let Some(plan) = state.plans.read().get(task_id) {
+                tool_output.push_str("\n\n以下状态取代此前的计划和验收标准。\n");
+                tool_output.push_str(&render_plan_snapshot(plan));
+            }
             None
         }
         "update_plan_item" => {
@@ -376,13 +456,6 @@ pub(crate) async fn handle_plan_tool_output(
                 .unwrap_or(false);
             if !updated {
                 return None;
-            }
-            // plan 不存在时返回错误提示，覆盖 tool output。
-            if state.plans.read().get(task_id).is_none() {
-                return Some(
-                    "当前任务没有 plan，无法执行 update_plan_item。请先调用 create_plan 创建计划。"
-                        .to_string(),
-                );
             }
             let item_id = meta
                 .get("item_id")
@@ -398,28 +471,36 @@ pub(crate) async fn handle_plan_tool_output(
             handle_update_plan_item(app, state, task_id, &item_id, &status, &error, tool_output)
                 .await
         }
-        _ => None,
+        _ => return None,
+    };
+    if result.is_none() {
+        // 状态和实际工具结果一起保存，不能把失败或验收拦截当作已完成的进度。
+        let snapshot = {
+            let mut plans = state.plans.write();
+            let plan = plans.get_mut(task_id)?;
+            plan.tool_history_digest = append_result(
+                plan.tool_history_digest,
+                tool_name,
+                tool_call_id,
+                tool_output,
+            );
+            plan.clone()
+        };
+        persist_plan(state, task_id, &snapshot);
+        if tool_name == "create_plan" {
+            emit_plan_event(app, task_id, &snapshot, PlanStreamEvent::PlanCreated);
+        }
     }
+    result
 }
 
-/// Process `create_plan` tool output: parse items, store plan in state, emit events.
-pub(crate) async fn handle_create_plan(
-    app: &AppHandle,
+/// 创建计划；由分派处统一保存工具结果对应的计划并通知前端。
+fn handle_create_plan(
     state: &AppState,
     task_id: &str,
     action: &serde_json::Value,
+    items_json: &[serde_json::Value],
 ) {
-    let plan_created = action
-        .get("plan_created")
-        .and_then(|v| v.as_bool())
-        .unwrap_or(false);
-    if !plan_created {
-        return;
-    }
-
-    let items_json = action.get("items").and_then(|v| v.as_array());
-    let Some(items_json) = items_json else { return };
-
     let mut plan_items = Vec::with_capacity(items_json.len());
     for item_val in items_json {
         let id = item_val
@@ -465,6 +546,7 @@ pub(crate) async fn handle_create_plan(
         // 之前误初始化为 len，会导致首次 edit_plan add 生成与最后一个 item
         // 相同的 id（都是 len），后续 update/remove 按 id 查找命中错误 item。
         next_item_seq: plan_items.len() + 1,
+        tool_history_digest: None,
         reflection_reminded: false,
     };
 
@@ -472,11 +554,6 @@ pub(crate) async fn handle_create_plan(
 
     if let Some(task) = state.agent_tasks.write().get_mut(task_id) {
         task.has_plan = true;
-    }
-
-    if let Some(p) = state.plans.read().get(task_id) {
-        persist_plan(state, task_id, p);
-        emit_plan_event(app, task_id, p, PlanStreamEvent::PlanCreated);
     }
 
     log::info!(
@@ -488,8 +565,7 @@ pub(crate) async fn handle_create_plan(
 
 /// Process `update_plan_item` tool output: update item status, advance index, emit events.
 ///
-/// 返回 `Option<String>`：如果触发反思拦截，返回反思提醒文本（用于覆盖 tool
-/// output）。否则返回 `None`，并把计划完成提醒追加到 `tool_output`。
+/// 无效步骤返回失败，触发反思拦截返回提醒，其余更新直接写入工具结果。
 ///
 /// 反思拦截逻辑：
 /// - 仅当计划有验收标准、本次更新让计划进入终态且本任务尚未提醒时触发。
@@ -497,7 +573,7 @@ pub(crate) async fn handle_create_plan(
 ///   不 emit PlanCompleted（前端保持"进行中"），返回反思提醒文本
 /// - LLM 再次调用 update_plan_item 把最后一个 item 标记为终态时，`reflection_reminded
 ///   == true`，正常走完成流程，不再拦截
-pub(crate) async fn handle_update_plan_item(
+async fn handle_update_plan_item(
     app: &AppHandle,
     state: &AppState,
     task_id: &str,
@@ -505,16 +581,28 @@ pub(crate) async fn handle_update_plan_item(
     status: &str,
     error: &Option<String>,
     tool_output: &mut String,
-) -> Option<String> {
+) -> Option<PlanToolOverride> {
     let mut plans = state.plans.write();
-    let plan = match plans.get_mut(task_id) {
-        Some(p) => p,
-        None => return None,
+    let Some(plan) = plans.get_mut(task_id) else {
+        return Some(PlanToolOverride::Failure(
+            "当前任务没有计划，请先调用 create_plan 创建计划。".into(),
+        ));
     };
 
-    let item_index = plan.items.iter().position(|item| item.id == item_id);
-    let Some(item_index) = item_index else {
-        return None;
+    let Some(item_index) = plan.items.iter().position(|item| item.id == item_id) else {
+        let ids = plan
+            .items
+            .iter()
+            .map(|item| item.id.as_str())
+            .collect::<Vec<_>>();
+        return Some(PlanToolOverride::Failure(if ids.is_empty() {
+            "当前计划没有步骤，请先调用 create_plan 创建计划。".into()
+        } else {
+            format!(
+                "步骤 {item_id} 不存在。有效编号：{}。请按有效编号更新。",
+                ids.join("、")
+            )
+        }));
     };
     let total = plan.items.len();
     // 只提醒「本次更新让计划进入终态」这一回；重复把已完成的步骤再标一次
@@ -572,7 +660,7 @@ pub(crate) async fn handle_update_plan_item(
         if let Some(p) = state.plans.read().get(task_id) {
             persist_plan(state, task_id, p);
         }
-        return Some(reminder);
+        return Some(PlanToolOverride::Reminder(reminder));
     }
 
     match new_status {
@@ -645,17 +733,24 @@ pub(crate) async fn handle_update_plan_item(
     }
 
     let completion_reminder = plan_completion_reminder(was_plan_complete, plan, status);
-    // NLL: plan 的最后一次使用已结束，释放对 plans 的写锁借用
-    drop(plans);
-    if let Some(p) = state.plans.read().get(task_id) {
-        persist_plan(state, task_id, p);
-    }
+    let finished = plan
+        .items
+        .iter()
+        .filter(|item| is_terminal_status(&item.status))
+        .count();
+    let progress = if is_plan_complete(plan) {
+        format!("{PLAN_FINISHED}{finished}/{total} 步已结束）。")
+    } else {
+        format!("{PLAN_PROGRESS}{finished}/{total} 步已结束。")
+    };
     if let Some(reminder) = completion_reminder {
         if !tool_output.is_empty() {
             tool_output.push_str("\n\n");
         }
         tool_output.push_str(reminder);
     }
+    tool_output.push_str("\n\n");
+    tool_output.push_str(&progress);
     None
 }
 
@@ -713,7 +808,7 @@ fn plan_completion_reminder(
 /// - ops 顺序执行，无效 op（item_id 不存在等）跳过不中断
 /// - 删除/插入后修正 `current_index`：若指向的 item 不再是 pending/in_progress，重置到第一个 pending
 /// - id 不重排，删除留空洞（item-0/item-2 这种），避免 id 漂移
-pub(crate) async fn handle_edit_plan(
+async fn handle_edit_plan(
     app: &AppHandle,
     state: &AppState,
     task_id: &str,
@@ -824,12 +919,6 @@ pub(crate) async fn handle_edit_plan(
         total,
         plan.items.len()
     );
-
-    // NLL: plan 的最后一次使用已结束，释放对 plans 的写锁借用
-    drop(plans);
-    if let Some(p) = state.plans.read().get(task_id) {
-        persist_plan(state, task_id, p);
-    }
 }
 
 #[cfg(test)]
@@ -852,8 +941,32 @@ mod tests {
             current_index: 0,
             acceptance_criteria: vec![],
             next_item_seq: statuses.len() + 1,
+            tool_history_digest: None,
             reflection_reminded: false,
         }
+    }
+
+    #[test]
+    fn only_applied_plan_results_can_change_the_history_digest() {
+        let full = format!("计划已创建:\n{PLAN_CONTEXT_PREFIX}\n[○] 1. 检查");
+        let base = append_result(None, "create_plan", "c", &full);
+        assert!(base.is_some());
+        for (name, output) in [
+            ("create_plan", "参数无效"),
+            ("edit_plan", "拒绝执行"),
+            ("update_plan_item", "步骤 2 不存在"),
+            ("update_plan_item", PLAN_REVIEW),
+        ] {
+            assert_eq!(append_result(base, name, "x", output), base);
+        }
+        let progress = format!("步骤 1 进行中\n\n{PLAN_PROGRESS}0/1 步已结束。");
+        let updated = append_result(base, "update_plan_item", "u", &progress);
+        assert_ne!(updated, base);
+        assert!(append_result(None, "update_plan_item", "u", &progress).is_none());
+        assert_eq!(
+            append_result(updated, "edit_plan", "edit", &full),
+            append_result(None, "edit_plan", "edit", &full)
+        );
     }
 
     #[test]
@@ -978,5 +1091,8 @@ mod tests {
             "普通系统提示"
         )));
         assert!(!is_plan_context_message(&LlmMessage::user("普通用户消息")));
+        let mut user = LlmMessage::user("当前计划: 修改服务");
+        user.db_id = Some("user-row".into());
+        assert!(!is_plan_context_message(&user));
     }
 }

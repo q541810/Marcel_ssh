@@ -99,10 +99,18 @@ describe('渠道接口协议', () => {
     await act(async () => { responses.click(); });
     expect(trigger().textContent).toContain('Responses');
     expect(document.body.textContent).toContain('https://api.openai.com/v1/responses');
+    const advanced = document.body.querySelector('details:has([aria-label="Lite 工具增量声明"])')!;
+    await act(async () => { advanced.querySelector('summary')!.click(); });
+    for (const label of ['Lite 工具增量声明', '连接预热']) {
+      const toggle = advanced.querySelector<HTMLButtonElement>(`[aria-label="${label}"]`)!;
+      expect(toggle.getAttribute('aria-checked')).toBe('false');
+      await act(async () => { toggle.click(); });
+    }
 
     await act(async () => { vi.advanceTimersByTime(450); });
     await act(async () => [...document.body.querySelectorAll('button')].find((el) => el.textContent === '保存渠道')!.click());
     const savedChannel = updates[updates.length - 1]?.llmRegistry?.channels[0];
     expect(savedChannel).toMatchObject({ id: 'channel', apiProtocol: 'responses' });
+    expect(savedChannel?.responsesWs).toEqual({ liteTools: true, prewarm: true });
   });
 });

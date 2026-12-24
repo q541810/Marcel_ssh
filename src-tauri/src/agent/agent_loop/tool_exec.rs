@@ -9,7 +9,7 @@ use tauri::AppHandle;
 
 use super::{is_task_cancelled, PersistedToolResult, MAX_CONCURRENT_TOOL_EXECUTIONS};
 use crate::agent::conversation_persister::ConversationPersister;
-use crate::agent::plan_handler::handle_plan_tool_output;
+use crate::agent::plan_handler::{handle_plan_tool_output, PlanToolOverride};
 use crate::agent::risk::Disposition;
 use crate::agent::tool_dispatcher::{
     ApprovalPrefetch, ApprovalSlot, ToolDispatcher, ToolResultEvent,
@@ -493,9 +493,20 @@ async fn execute_single_tool(
         } else {
             None
         };
-        if let Some(override_text) = plan_override {
-            exec.output = override_text;
-            exec.summary = "plan 处理提示".to_string();
+        if let Some(reason) = plan_override {
+            // 两种情况都没有实际更新，不能把工具层预填的成功标记发给前端或落库。
+            exec.metadata = None;
+            match reason {
+                PlanToolOverride::Reminder(text) => {
+                    exec.output = text;
+                    exec.summary = "计划验收提醒".into();
+                }
+                PlanToolOverride::Failure(text) => {
+                    exec.output = text;
+                    exec.summary = "更新计划失败".into();
+                    exec.success = false;
+                }
+            }
         }
 
         // Emit result to frontend

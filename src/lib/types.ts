@@ -811,6 +811,11 @@ export interface NetPolicy {
  */
 export type ApiProtocol = 'chat-completions' | 'responses';
 
+export interface ResponsesWsOptions {
+  liteTools?: boolean;
+  prewarm?: boolean;
+}
+
 /** 一个模型服务的接入点（渠道）：OpenRouter / DeepSeek / 硅基流动 / Ollama / OpenAI 官方等。 */
 export interface ChannelConfig {
   /** 稳定唯一 ID（uuid）。 */
@@ -829,6 +834,7 @@ export interface ChannelConfig {
    * 类型写成 string 是刻意的：别的设备可能用更新的版本写来新的取值。
    */
   apiProtocol?: string;
+  responsesWs?: ResponsesWsOptions;
 }
 
 /** 渠道下的一个具体模型条目。 */

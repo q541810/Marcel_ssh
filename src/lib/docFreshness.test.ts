@@ -25,6 +25,10 @@ const DOCS = import.meta.glob(
 
 const STALE_PHRASES: { pattern: RegExp; current: string }[] = [
   {
+    pattern: /Responses 永远无状态|不发 .previous_response_id. \/ conversation|回程票被拒 → 丢票重发一次」是唯一例外|每轮重新生成的 plan 上下文|调用方每轮重新生成的临时注入|非 tool 行不携带 toolCallId/,
+    current: 'Responses 可在同一条连接上续传，明确拒绝时可回退 HTTP。任务内的计划变化随工具结果追加。',
+  },
+  {
     pattern: /单色布局只对明确选择的新预设生效|主题切换走\*\*从点击处扩散的圆形揭开/,
     current: '所有配色共用 A 版布局。桌面用圆形揭开切换主题，手机用局部过渡，保留底栏的拖动手势。',
   },

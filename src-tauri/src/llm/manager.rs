@@ -6,7 +6,9 @@ use tokio::sync::{mpsc, watch};
 use crate::error::AppError;
 use crate::llm::error::{parse_retry_conditions, RequestPhase, RetryCondition};
 use crate::llm::openai::OpenAiProvider;
-use crate::llm::provider::{LlmConfig, LlmMessage, LlmProvider, ProviderType, ToolDefinition};
+use crate::llm::provider::{
+    LlmConfig, LlmMessage, LlmProvider, ProviderType, StreamOptions, ToolDefinition,
+};
 use crate::llm::responses::OpenAiResponsesProvider;
 use crate::llm::stream_common::TextSink;
 use crate::llm::streaming::StreamEvent;
@@ -41,6 +43,7 @@ pub struct LlmManager {
     config: LlmConfig,
     provider: Arc<dyn LlmProvider>,
     retry_conditions: Vec<RetryCondition>,
+    agent: Option<super::provider::AgentStream>,
 }
 
 /// 按配置里的协议选适配器——**协议差异唯一的分叉点**，加新协议在这里接一行。
@@ -62,7 +65,13 @@ impl LlmManager {
             config,
             provider,
             retry_conditions,
+            agent: None,
         })
+    }
+
+    pub(crate) fn with_agent(mut self, agent: super::provider::AgentStream) -> Self {
+        self.agent = Some(agent);
+        self
     }
 
     pub fn config(&self) -> &LlmConfig {
@@ -98,8 +107,10 @@ impl LlmManager {
             messages,
             tools,
             event_tx,
-            None,
-            None,
+            StreamOptions {
+                agent: self.agent.as_ref(),
+                ..Default::default()
+            },
             cancel_rx,
             invalidated_provider_outputs,
         )
@@ -122,8 +133,11 @@ impl LlmManager {
             messages,
             tools,
             event_tx,
-            sink,
-            max_tokens,
+            StreamOptions {
+                sink,
+                max_tokens,
+                ..Default::default()
+            },
             cancel_rx,
             &mut invalidated,
         )
@@ -145,8 +159,7 @@ impl LlmManager {
             messages,
             tools,
             &tx,
-            None,
-            None,
+            StreamOptions::default(),
             cancel_rx,
             &mut invalidated,
         )
@@ -164,11 +177,11 @@ impl LlmManager {
         messages: &[LlmMessage],
         tools: &[ToolDefinition],
         event_tx: &mpsc::UnboundedSender<StreamEvent>,
-        sink: Option<TextSink<'_>>,
-        max_tokens: Option<u32>,
+        options: StreamOptions<'_>,
         mut cancel_rx: Option<&mut watch::Receiver<bool>>,
         invalidated_provider_outputs: &mut Vec<String>,
     ) -> Result<LlmMessage, AppError> {
+        let sink = options.sink;
         let max_retries = self.config.max_retries;
         let delay = Duration::from_secs_f32(self.config.retry_delay_secs.max(0.0));
         let retry_on_timeout = self.config.retry_on_timeout;
@@ -215,8 +228,7 @@ impl LlmManager {
                 request_messages,
                 tools,
                 event_tx,
-                sink,
-                max_tokens,
+                options,
                 invalidated_provider_outputs,
             );
 

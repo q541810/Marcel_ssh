@@ -1,7 +1,7 @@
 //! 各阶段只决定继续或返回结局，最终事件由 manager 在写完回合后发送。
 //! - `prepare_turn`：回合准备；
 //! - `resolve_summarizer_manager`：压缩模型解析；
-//! - `request_round_reply`：单轮 LLM 请求（取消检查 → plan 注入 → 工具门控 →
+//! - `request_round_reply`：单轮 LLM 请求（取消检查 → 工具门控 →
 //!   压力压缩 → 流式请求 → 用量记账 → 错误/溢出处置）；
 //! - `finish_text_reply`：无工具调用回复的处置与自然结束守卫；
 //! - `persist_assistant_tool_calls`：工具轮 assistant 持久化；
@@ -235,8 +235,20 @@ pub(super) enum RoundOutcome {
     Stop(LoopOutcome),
 }
 
+/// 压缩和恢复本身会重建历史，只在这些边界替换旧快照。
+pub(super) fn restore_plan_context(
+    state: &AppState,
+    task_id: &str,
+    messages: &mut Vec<LlmMessage>,
+) {
+    messages.retain(|m| !is_plan_context_message(m));
+    if let Some(snapshot) = build_plan_context(state, task_id, messages) {
+        messages.push(LlmMessage::system(snapshot));
+    }
+}
+
 /// 单轮 LLM 请求（原 `run_agent_loop` 回合体前半段，原样搬出）：
-/// 取消检查 → plan 上下文注入 → 工具门控 → 压力压缩 → 上下文构成估算 →
+/// 取消检查 → 工具门控 → 压力压缩 → 上下文构成估算 →
 /// 流式请求（含前端转发任务）→ 用量记账 → 响应处置（取消 / 溢出重试 / 失败）。
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn request_round_reply(
@@ -259,14 +271,6 @@ pub(super) async fn request_round_reply(
     if is_task_cancelled(state, task_id) {
         log::info!("Agent task {} cancelled, stopping loop", task_id);
         return RoundOutcome::Stop(LoopOutcome::Cancelled);
-    }
-
-    // 0. 注入 plan 上下文：用临时 system 消息（不是 user），避免模型当成用户新发言。
-    //    按前缀清掉上一轮注入；同时清掉旧版本可能残留的 User 角色 plan 消息
-    //    （判据来自 `plan_handler`：压缩选保留尾部用的是同一个）。
-    messages.retain(|m| !is_plan_context_message(m));
-    if let Some(plan_context) = build_plan_context(state, task_id) {
-        messages.push(LlmMessage::system(plan_context));
     }
 
     // 本轮该下发的工具清单：注册表是任务启动时全量构建、整任务共用的，而
@@ -326,6 +330,7 @@ pub(super) async fn request_round_reply(
     // 这次压缩刚给本会话造出归档段：同一次请求就该带上 read_history，不拖到
     // 下一轮——模型越早知道能回读原文，越不会去重跑已经不可复现的现场。
     if run.outcome.is_some() {
+        restore_plan_context(state, task_id, messages);
         tools = current_tools();
     }
 
@@ -501,6 +506,7 @@ pub(super) async fn request_round_reply(
                         // 同 pressure：压缩后旧锚点失真，重跑的下一轮先回到纯估算。
                         *pressure_anchor = None;
                     }
+                    restore_plan_context(state, task_id, messages);
                     *overflow_retries += 1;
                     log::info!(
                         "Agent {} context overflow: compacted {} messages, retrying round (persisted={})",

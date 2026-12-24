@@ -96,6 +96,11 @@ impl ResponsesStream {
         self.terminal.is_some()
     }
 
+    /// 只允许用可以由 Marcel 在下一轮完整重建的输出续传。
+    pub(super) fn replayable_items(&self) -> impl Iterator<Item = &Value> {
+        self.items.values()
+    }
+
     /// 喂一行（已去掉行尾换行）。终态事件返回后调用方应停止读取。
     pub(crate) fn feed(
         &mut self,
@@ -128,6 +133,15 @@ impl ResponsesStream {
             }
         };
 
+        self.feed_event(event, event_tx, sink)
+    }
+
+    pub(super) fn feed_event(
+        &mut self,
+        event: Value,
+        event_tx: &mpsc::UnboundedSender<StreamEvent>,
+        sink: Option<TextSink<'_>>,
+    ) -> Result<(), LlmError> {
         let event_type = event.get("type").and_then(Value::as_str).unwrap_or("");
         match event_type {
             "response.output_item.added" => self.on_item_added(&event, event_tx),
@@ -178,8 +192,15 @@ impl ResponsesStream {
             }
             "error" => {
                 self.terminal = Some(Terminal::Failed {
-                    code: event.get("code").and_then(Value::as_str).map(str::to_owned),
-                    message: provider_error_message(Some(&event), &event),
+                    code: event
+                        .pointer("/error/code")
+                        .or_else(|| event.get("code"))
+                        .and_then(Value::as_str)
+                        .map(str::to_owned),
+                    message: provider_error_message(
+                        Some(event.get("error").unwrap_or(&event)),
+                        &event,
+                    ),
                 });
             }
             // 不认识的事件类型：接口还在加新事件，忽略

@@ -5,6 +5,7 @@ import { ChevronDown, ChevronUp, Loader2 } from 'lucide-react';
 import { useSettingsStore } from '@/stores/settingsStore';
 import type { AgentModeSettings, ApiProtocol, ChannelConfig, LlmRegistry, ModelEntry, ModelInfo, NetPolicy, SubagentModelChoice } from '@/lib/types';
 import { llmListModels, getLlmChannelHeaders, saveLlmChannelHeaders, deleteLlmChannelApiKey } from '@/lib/tauri';
+import ResponsesAdvancedSettings from '@/components/settings/ResponsesAdvancedSettings';
 import HeaderPairEditor from '@/components/settings/HeaderPairEditor';
 import { type HeaderPair, headersToPairs, pairsToHeaders } from '@/lib/channelHeaders';
 import { getErrorMessage } from '@/lib/errors';
@@ -460,6 +461,7 @@ function MobileChannelEditorSheet({
   const [enabled, setEnabled] = useState(channel?.enabled ?? true);
   // 这个接入点说哪种协议（缺失 / 不认识的值 = 默认的 Chat Completions）
   const [apiProtocol, setApiProtocol] = useState<ApiProtocol>(channelApiProtocol(channel));
+  const [responsesWs, setResponsesWs] = useState(channel?.responsesWs ?? {});
   const [apiKeyInput, setApiKeyInput] = useState('');
   // 用户点了「清除」：保存渠道时才真正删掉已存密钥，取消不生效。
   const [clearKey, setClearKey] = useState(false);
@@ -521,6 +523,7 @@ function MobileChannelEditorSheet({
       baseUrl: trimmedUrl,
       enabled,
       apiProtocol,
+      responsesWs,
     };
     const newKey = apiKeyInput.trim();
     if (newKey) {
@@ -671,6 +674,11 @@ function MobileChannelEditorSheet({
           <Toggle checked={enabled} onChange={setEnabled} />
         </div>
 
+        <ResponsesAdvancedSettings
+          protocol={apiProtocol}
+          value={responsesWs}
+          onChange={setResponsesWs}
+        />
         <HeaderPairEditor pairs={headerPairs} onChange={setHeaderPairs} />
 
         {/* 模型列表 */}

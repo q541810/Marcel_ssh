@@ -192,13 +192,13 @@ describe('渠道接口协议', () => {
   };
   const registry = (): LlmRegistry => ({ ...emptyRegistry(), channels: [channel] });
 
-  async function openEditor(saved: ChannelConfig[], savedModels: ModelEntry[][] = []) {
+  async function openEditor(saved: ChannelConfig[], savedModels: ModelEntry[][] = [], initial = channel) {
     await act(async () => root.render(
       <ChannelEditModal
         open
         onClose={() => {}}
-        channel={channel}
-        registry={registry()}
+        channel={initial}
+        registry={{ ...registry(), channels: [initial] }}
         channelHasKey={false}
         onSave={(ch, models) => {
           saved.push(ch);
@@ -217,9 +217,37 @@ describe('渠道接口协议', () => {
     const saved: ChannelConfig[] = [];
     await openEditor(saved);
     expect(protocolTrigger().textContent).toContain('Chat Completions');
+    expect(document.querySelector('[aria-label="连接预热"]')).toBeNull();
     expect(document.body.textContent).toContain('https://api.openai.com/v1/chat/completions');
     await act(async () => { button('保存渠道').click(); });
     expect(saved[0].apiProtocol).toBe('chat-completions');
+  });
+
+  it('Responses 高级设置默认关闭，重新打开渠道后可以单独关闭预热', async () => {
+    const saved: ChannelConfig[] = [];
+    await openEditor(saved, [], { ...channel, apiProtocol: 'responses' });
+    const advanced = document.body.querySelector('details:has([aria-label="Lite 工具增量声明"])')!;
+    await act(async () => { advanced.querySelector('summary')!.click(); });
+    for (const label of ['Lite 工具增量声明', '连接预热']) {
+      const toggle = advanced.querySelector<HTMLButtonElement>(`[aria-label="${label}"]`)!;
+      expect(toggle.getAttribute('aria-checked')).toBe('false');
+      await act(async () => { toggle.click(); });
+    }
+    await act(async () => { button('保存渠道').click(); });
+    expect(saved[0].responsesWs).toEqual({ liteTools: true, prewarm: true });
+
+    await openEditor(saved, [], saved[0]);
+    const prewarm = document.querySelector<HTMLButtonElement>('[aria-label="连接预热"]')!;
+    expect(prewarm.getAttribute('aria-checked')).toBe('true');
+    await act(async () => { prewarm.click(); });
+    for (const index of [0, 1]) {
+      await act(async () => { protocolTrigger().click(); });
+      const option = document.querySelectorAll<HTMLElement>('[role="option"]')[index];
+      await act(async () => { option.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true })); });
+      expect(Boolean(document.querySelector('[aria-label="连接预热"]'))).toBe(index === 1);
+    }
+    await act(async () => { button('保存渠道').click(); });
+    expect(saved[1].responsesWs).toEqual({ liteTools: true, prewarm: false });
   });
 
   it('切到 Responses 后，用渠道草稿协议为新增的 GPT-6 自动填表', async () => {

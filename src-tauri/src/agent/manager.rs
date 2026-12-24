@@ -686,7 +686,13 @@ impl AgentManager {
                 );
             }
         }
-        let llm_manager = LlmManager::new(llm_config)?;
+        let llm_manager =
+            LlmManager::new(llm_config)?.with_agent(crate::llm::provider::AgentStream {
+                conversation_id: spec.conversation_id.clone(),
+                channel_id: resolved.channel_id.clone(),
+                subtask: spec.role.is_subtask(),
+                options: resolved.responses_ws,
+            });
         log::info!(
             "Agent task {} 使用模型: {} ({:?})",
             spec.task_id,

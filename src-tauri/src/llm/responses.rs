@@ -16,8 +16,8 @@
 //!
 //! # 三条协议级规矩
 //!
-//! - **无状态**：永远发 `store:false`，不发 `previous_response_id`。对话由 Marcel 自己
-//!   管理与回放，服务商那边不留任何东西。
+//! - **本地历史**：默认 store:false。只有同一 WebSocket 上校验过完整前缀的对话
+//!   才用上次的响应 ID 续传。HTTP、换连接和历史变化都能从本地完整重建。
 //! - **回程票**：推理模型调工具后返回的加密思考条目，随助手消息落库、下一轮回传
 //!   （规则见 [`crate::llm::responses_replay`]）。被拒时丢票重发**一次**并把作废
 //!   的票报给上层清掉。
@@ -31,7 +31,9 @@ use serde_json::{json, Value};
 use tokio::sync::mpsc;
 
 use crate::llm::error::{format_reqwest_error, LlmError, RequestPhase};
-use crate::llm::provider::{LlmConfig, LlmMessage, LlmProvider, LlmRole, ToolDefinition};
+use crate::llm::provider::{
+    AgentStream, LlmConfig, LlmMessage, LlmProvider, LlmRole, StreamOptions, ToolDefinition,
+};
 use crate::llm::responses_replay::{
     assistant_replay, is_encrypted_rejection, is_reasoning_request, normalize_base_url,
     AssistantReplay, ReplayItem, DEFAULT_BASE_URL, ENCRYPTED_REASONING_INCLUDE,
@@ -84,8 +86,11 @@ impl OpenAiResponsesProvider {
             messages,
             tools,
             event_tx,
-            sink,
-            max_tokens,
+            StreamOptions {
+                sink,
+                max_tokens,
+                ..Default::default()
+            },
             &mut invalidated,
         )
         .await
@@ -98,24 +103,18 @@ impl OpenAiResponsesProvider {
         messages: &[LlmMessage],
         tools: &[ToolDefinition],
         event_tx: &mpsc::UnboundedSender<StreamEvent>,
-        sink: Option<TextSink<'_>>,
-        max_tokens: Option<u32>,
+        options: StreamOptions<'_>,
         invalidated_provider_outputs: &mut Vec<String>,
     ) -> (Result<LlmMessage, LlmError>, RequestPhase) {
-        let url = self.http.url("/responses");
+        let StreamOptions {
+            sink,
+            max_tokens,
+            agent,
+        } = options;
         let config = self.config();
-        let (body, tickets) = match build_request_body(config, messages, tools, max_tokens, false) {
-            Ok(plan) => plan,
-            Err(e) => {
-                return (
-                    Err(LlmError::ParseError(format!("序列化请求体失败: {}", e))),
-                    RequestPhase::Probing,
-                )
-            }
-        };
-
+        let (body, tickets) = request_plan(config, messages, tools, max_tokens, false);
         let (result, phase) = self
-            .stream_once(&url, body, event_tx, sink, messages.len())
+            .dispatch(body, agent, event_tx, sink, messages.len(), false)
             .await;
 
         // 规则 4：带着回程票被拒，丢票重发一次。
@@ -123,27 +122,17 @@ impl OpenAiResponsesProvider {
             if let Err(LlmError::HttpStatus { status: 400, body }) = &result {
                 if is_encrypted_rejection(400, body) {
                     log::warn!(
-                        "Responses 回程票被服务端拒绝，丢票重发一次（作废 {} 条）: {}",
-                        tickets.db_ids.len(),
-                        truncate_for_log(body)
+                        "Responses 回程票被服务端拒绝，丢票重发一次（作废 {} 条）",
+                        tickets.db_ids.len()
                     );
                     for id in &tickets.db_ids {
                         if !invalidated_provider_outputs.contains(id) {
                             invalidated_provider_outputs.push(id.clone());
                         }
                     }
-                    let (body, _) =
-                        match build_request_body(config, messages, tools, max_tokens, true) {
-                            Ok(plan) => plan,
-                            Err(e) => {
-                                return (
-                                    Err(LlmError::ParseError(format!("序列化请求体失败: {}", e))),
-                                    phase,
-                                )
-                            }
-                        };
+                    let (body, _) = request_plan(config, messages, tools, max_tokens, true);
                     let (repaired, phase) = self
-                        .stream_once(&url, body, event_tx, sink, messages.len())
+                        .dispatch(body, agent, event_tx, sink, messages.len(), true)
                         .await;
                     return (repaired, phase);
                 }
@@ -151,6 +140,50 @@ impl OpenAiResponsesProvider {
         }
 
         (result, phase)
+    }
+
+    async fn dispatch(
+        &self,
+        mut body: Value,
+        agent: Option<&AgentStream>,
+        event_tx: &mpsc::UnboundedSender<StreamEvent>,
+        sink: Option<TextSink<'_>>,
+        messages_len: usize,
+        repair: bool,
+    ) -> (Result<LlmMessage, LlmError>, RequestPhase) {
+        if let Some(agent) = agent.filter(|a| !repair && !a.conversation_id.is_empty()) {
+            // 严格的 HTTP 网关可能拒收新增字段。回退时只撤销 Marcel 临时注入的缓存键。
+            let injected = body.get("prompt_cache_key").is_none();
+            if injected {
+                body["prompt_cache_key"] = Value::String(super::responses_ws::cache_key(agent));
+            }
+            if let Some(result) =
+                super::responses_ws::try_stream(&self.http, agent, &mut body, event_tx, sink).await
+            {
+                return result;
+            }
+            if injected {
+                body.as_object_mut().unwrap().remove("prompt_cache_key");
+            }
+        }
+        let bytes = match serde_json::to_vec(&body) {
+            Ok(bytes) => bytes,
+            Err(e) => {
+                return (
+                    Err(LlmError::ParseError(format!("序列化请求体失败: {e}"))),
+                    RequestPhase::Probing,
+                )
+            }
+        };
+        drop(body);
+        self.stream_once(
+            &self.http.url("/responses"),
+            bytes,
+            event_tx,
+            sink,
+            messages_len,
+        )
+        .await
     }
 
     /// 发一次请求并把流读完。终态事件一到就停，不等对端关连接。
@@ -249,8 +282,7 @@ impl LlmProvider for OpenAiResponsesProvider {
         messages: &[LlmMessage],
         tools: &[ToolDefinition],
         event_tx: &mpsc::UnboundedSender<StreamEvent>,
-        sink: Option<TextSink<'_>>,
-        max_tokens: Option<u32>,
+        options: StreamOptions<'_>,
         invalidated_provider_outputs: &mut Vec<String>,
     ) -> (Result<LlmMessage, LlmError>, RequestPhase) {
         OpenAiResponsesProvider::execute_stream_tracked(
@@ -258,8 +290,7 @@ impl LlmProvider for OpenAiResponsesProvider {
             messages,
             tools,
             event_tx,
-            sink,
-            max_tokens,
+            options,
             invalidated_provider_outputs,
         )
         .await
@@ -276,6 +307,7 @@ pub(crate) struct TicketSources {
     pub(crate) db_ids: Vec<String>,
 }
 
+#[cfg(test)]
 /// 一次请求的请求体：`(字节, 用到的回程票来源)`。
 ///
 /// `drop_tickets` = 修复重发：所有助手消息都不带思考条目回传。
@@ -286,6 +318,18 @@ pub(crate) fn build_request_body(
     max_tokens: Option<u32>,
     drop_tickets: bool,
 ) -> Result<(Vec<u8>, TicketSources), serde_json::Error> {
+    let (body, tickets) = request_plan(config, messages, tools, max_tokens, drop_tickets);
+    Ok((serde_json::to_vec(&body)?, tickets))
+}
+
+/// 同一份未裁剪的请求同时供 HTTP、WebSocket 和回程票修复使用。
+fn request_plan(
+    config: &LlmConfig,
+    messages: &[LlmMessage],
+    tools: &[ToolDefinition],
+    max_tokens: Option<u32>,
+    drop_tickets: bool,
+) -> (Value, TicketSources) {
     let base = normalize_base_url(config.base_url.as_deref().unwrap_or(DEFAULT_BASE_URL));
     let reasoning_request = is_reasoning_request(config.extra_body.as_ref());
     let system_role = if reasoning_request {
@@ -363,7 +407,7 @@ pub(crate) fn build_request_body(
     if reasoning_request && body.get("include").is_none() {
         body["include"] = json!([ENCRYPTED_REASONING_INCLUDE]);
     }
-    Ok((serde_json::to_vec(&body)?, tickets))
+    (body, tickets)
 }
 
 /// `extra_body` 并入请求体顶层；唯一翻译的键是 Marcel 自己注入的 `reasoning_effort`
@@ -455,7 +499,7 @@ fn plain_text_of(content: &RequestContent) -> String {
         .join("")
 }
 
-fn assistant_items(m: &LlmMessage, replay: &AssistantReplay) -> Vec<Value> {
+pub(super) fn assistant_items(m: &LlmMessage, replay: &AssistantReplay) -> Vec<Value> {
     if replay.items.is_empty() {
         return plain_assistant_items(m);
     }
@@ -619,18 +663,6 @@ pub(crate) fn wire_tool_name(name: &str) -> &str {
     }
 }
 
-fn truncate_for_log(text: &str) -> String {
-    const MAX: usize = 300;
-    if text.len() <= MAX {
-        return text.to_string();
-    }
-    let mut end = MAX;
-    while end > 0 && !text.is_char_boundary(end) {
-        end -= 1;
-    }
-    format!("{}…（已截断）", &text[..end])
-}
-
 fn value_type_name(v: &Value) -> &'static str {
     match v {
         Value::Null => "null",
@@ -643,6 +675,10 @@ fn value_type_name(v: &Value) -> &'static str {
 }
 
 #[cfg(test)]
+#[path = "responses_ws_tests.rs"]
+mod ws_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::llm::provider::{ProviderType, ToolCall};
@@ -652,7 +688,7 @@ mod tests {
 
     const BASE: &str = "http://relay.example.com/v1";
 
-    fn config() -> LlmConfig {
+    pub(super) fn config() -> LlmConfig {
         LlmConfig {
             provider_type: ProviderType::OpenAiResponses,
             api_key: "test-key".into(),
@@ -670,7 +706,7 @@ mod tests {
         }
     }
 
-    fn tools() -> Vec<ToolDefinition> {
+    pub(super) fn tools() -> Vec<ToolDefinition> {
         vec![ToolDefinition {
             name: "Read".into(),
             description: "d".into(),
@@ -698,7 +734,7 @@ mod tests {
     }
 
     /// 带回程票的助手消息：票上记的身份 = 当前配置的模型 + `cfg.base_url`。
-    fn ticketed_assistant(cfg: &LlmConfig, db_id: &str) -> LlmMessage {
+    pub(super) fn ticketed_assistant(cfg: &LlmConfig, db_id: &str) -> LlmMessage {
         let mut m = LlmMessage::assistant("我看看");
         m.tool_calls = Some(vec![ToolCall {
             id: "call_1".into(),
@@ -1024,7 +1060,7 @@ mod tests {
 
     // ---- 线上测试：本地假服务 ----
 
-    fn sse_response(frames: &[Value]) -> Vec<u8> {
+    pub(super) fn sse_response(frames: &[Value]) -> Vec<u8> {
         let body: String = frames
             .iter()
             .map(|f| format!("data: {f}\n\n"))
@@ -1038,7 +1074,7 @@ mod tests {
         .into_bytes()
     }
 
-    fn json_response(status: u16, reason: &str, body: Value) -> Vec<u8> {
+    pub(super) fn json_response(status: u16, reason: &str, body: Value) -> Vec<u8> {
         let body = serde_json::to_string(&body).unwrap();
         format!(
             "HTTP/1.1 {status} {reason}\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\r\n{}",
@@ -1049,7 +1085,7 @@ mod tests {
     }
 
     /// 读掉一条完整 HTTP 请求（头 + Content-Length 声明的体）。
-    async fn read_http_request(stream: &mut tokio::net::TcpStream) -> Vec<u8> {
+    pub(super) async fn read_http_request(stream: &mut tokio::net::TcpStream) -> Vec<u8> {
         let mut buf = Vec::new();
         let mut chunk = [0u8; 8192];
         let mut declared: Option<usize> = None;
@@ -1076,7 +1112,7 @@ mod tests {
 
     /// 起一个按顺序回放的假服务：每个连接读一条请求、回一条响应；收到的原始请求
     /// 按到达顺序交出来。
-    async fn serve(responses: Vec<Vec<u8>>) -> (String, Arc<Mutex<Vec<Vec<u8>>>>) {
+    pub(super) async fn serve(responses: Vec<Vec<u8>>) -> (String, Arc<Mutex<Vec<Vec<u8>>>>) {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap().to_string();
         let captured = Arc::new(Mutex::new(Vec::new()));
@@ -1094,7 +1130,7 @@ mod tests {
         (addr, captured)
     }
 
-    fn request_line_and_body(raw: &[u8]) -> (String, Value) {
+    pub(super) fn request_line_and_body(raw: &[u8]) -> (String, Value) {
         let header_end = raw
             .windows(4)
             .position(|w| w == b"\r\n\r\n")
@@ -1182,8 +1218,7 @@ mod tests {
                 &[ticketed_assistant(&cfg, "row_7")],
                 &tools(),
                 &event_tx,
-                None,
-                None,
+                StreamOptions::default(),
                 &mut invalidated,
             )
             .await;
@@ -1223,8 +1258,7 @@ mod tests {
                 &[ticketed_assistant(&cfg, "row_7")],
                 &tools(),
                 &event_tx,
-                None,
-                None,
+                StreamOptions::default(),
                 &mut invalidated,
             )
             .await;

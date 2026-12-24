@@ -456,6 +456,23 @@ impl TokenUsage {
     }
 }
 
+/// 只有 Agent 对话才带此上下文。审批和摘要即使借用同一 manager 也不续接对话。
+#[derive(Debug, Clone)]
+pub struct AgentStream {
+    pub conversation_id: String,
+    pub channel_id: String,
+    pub subtask: bool,
+    pub options: crate::llm::registry::ResponsesWsOptions,
+}
+
+/// 同一次调用的选项在重试间保持不变。只有对话请求有 agent，审批和摘要默认无会话。
+#[derive(Clone, Copy, Default)]
+pub struct StreamOptions<'a> {
+    pub sink: Option<crate::llm::stream_common::TextSink<'a>>,
+    pub max_tokens: Option<u32>,
+    pub agent: Option<&'a AgentStream>,
+}
+
 /// Trait for LLM provider implementations.
 ///
 /// 「一次请求」的统一形状：各协议适配器把同一份消息与工具清单翻成自己的请求体、
@@ -488,14 +505,13 @@ pub trait LlmProvider: Send + Sync {
         messages: &[LlmMessage],
         tools: &[ToolDefinition],
         event_tx: &tokio::sync::mpsc::UnboundedSender<crate::llm::streaming::StreamEvent>,
-        sink: Option<crate::llm::stream_common::TextSink<'_>>,
-        max_tokens: Option<u32>,
+        options: StreamOptions<'_>,
         _invalidated_provider_outputs: &mut Vec<String>,
     ) -> (
         Result<LlmMessage, crate::llm::error::LlmError>,
         crate::llm::error::RequestPhase,
     ) {
-        self.execute_stream(messages, tools, event_tx, sink, max_tokens)
+        self.execute_stream(messages, tools, event_tx, options.sink, options.max_tokens)
             .await
     }
 

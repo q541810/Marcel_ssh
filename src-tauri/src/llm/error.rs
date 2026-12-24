@@ -2,6 +2,26 @@ use std::error::Error as StdError;
 
 use crate::error::AppError;
 
+/// 判断一条 LLM 错误消息是否属于"上下文超限"（各 provider 措辞不同，启发式匹配）。
+/// 只用于 provider 返回的错误文本，不触碰命令输出。
+pub fn is_context_overflow_error(msg: &str) -> bool {
+    let lower = msg.to_ascii_lowercase();
+    [
+        "maximum context length",
+        "context window",
+        "context length",
+        "too many tokens",
+        "token limit",
+        "context_length_exceeded",
+        "input is too long",
+        "maximum_token",
+        "prompt is too long",
+        "context_limit",
+    ]
+    .iter()
+    .any(|p| lower.contains(p))
+}
+
 /// 请求生命周期阶段
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RequestPhase {

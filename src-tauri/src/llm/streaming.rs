@@ -49,8 +49,8 @@ pub enum StreamEvent {
     ///
     /// live 消息的前端 id 是临时 UUID、与库内 id 不同域；不回填的话，「拿 live
     /// 消息定位」的功能（如分叉锚点）在会话重载前永远解析不到。`role` 为落库
-    /// 行角色（user / notice / assistant / tool）；`tool_call_id` 仅 tool 行携带
-    /// （前端按工具卡片的 toolCallId 定位）。`conversation_id` 供前端过滤：
+    /// 行角色（user / notice / assistant / tool）；`tool_call_id` 是工具行的调用 id，
+    /// 带工具的助手行用该组首个调用 id 关联。`conversation_id` 供前端过滤：
     /// 子 agent 的流不该写进父会话的 live store。
     MessageSaved {
         conversation_id: String,
@@ -260,6 +260,9 @@ mod tests {
             tool_call_id: None,
         })
         .unwrap();
-        assert!(v.get("toolCallId").is_none(), "非 tool 行不携带 toolCallId");
+        assert!(
+            v.get("toolCallId").is_none(),
+            "无工具调用的消息不携带 toolCallId"
+        );
     }
 }

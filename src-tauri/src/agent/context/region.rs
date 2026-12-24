@@ -29,7 +29,7 @@ fn first_content_index(msgs: &[LlmMessage]) -> usize {
 ///
 /// `cuts` 必须与 `msgs` 一致（由 `super::pairing::cut_balance` 计算）。
 ///
-/// `transient[i] == true` 的消息（调用方每轮重新生成的临时注入，见
+/// `transient[i] == true` 的消息（任务恢复或压缩时补入的临时计划，见
 /// `super::is_transient_injection`）**不参与尾部预算与边界判定**：它既不该吃
 /// `retain_tokens`，也不该成为保留区的边界——`retain_tokens = 0`（上下文超限
 /// 恢复）时尾循环第一个碰到的就是最后一条消息，若那条恰好是瞬态注入，保留位会
@@ -198,7 +198,7 @@ mod tests {
         );
     }
 
-    /// 瞬态注入（每轮重新生成的 plan 上下文，插在队尾）不占保留位。
+    /// 瞬态注入（恢复时补入的计划快照）不占保留位。
     ///
     /// 这正是 `retain = 0`（上下文超限恢复）的真实形状：没有这条排除，尾循环
     /// 第一个碰到的就是那条注入，保留位落在它身上——**最新用户指令**整条落进

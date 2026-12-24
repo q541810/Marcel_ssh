@@ -111,15 +111,7 @@ pub struct CompactionRun {
     pub events: Vec<CompactionEvent>,
 }
 
-/// 是否是「调用方每轮重新生成的瞬态注入消息」——当前只有计划上下文
-/// （`plan_handler::build_plan_context` 每轮开头 push 的那条临时 system 消息）。
-///
-/// 为什么选区间时要单独认出它：它不是会话内容，下一轮开头就会被替换。而
-/// `retain = 0`（上下文超限恢复）时尾循环第一个碰到的就是消息流最后一条，若
-/// 那条是瞬态注入，保留位会落在它身上——**最新用户指令的逐字文本**整条落进被
-/// 压区间（摘要指令要求逐字引用 Primary Request，但长命令 / 标识符的转写会
-/// 失真）。判据复用 `plan_handler::is_plan_context_message`，与 agent loop
-/// 每轮开头的清理共用同一份权威定义，不在这里另写前缀判断。
+/// 恢复和压缩时补入的计划快照可以重建，不应占用尾部保留位，挤掉用户原始指令。
 fn is_transient_injection(m: &LlmMessage) -> bool {
     crate::agent::plan_handler::is_plan_context_message(m)
 }
@@ -129,25 +121,7 @@ fn transient_mask(msgs: &[LlmMessage]) -> Vec<bool> {
     msgs.iter().map(is_transient_injection).collect()
 }
 
-/// 判断一条 LLM 错误消息是否属于"上下文超限"（各 provider 措辞不同，启发式匹配）。
-/// 只用于 provider 返回的错误文本，不触碰命令输出。
-pub fn is_context_overflow_error(msg: &str) -> bool {
-    let lower = msg.to_ascii_lowercase();
-    [
-        "maximum context length",
-        "context window",
-        "context length",
-        "too many tokens",
-        "token limit",
-        "context_length_exceeded",
-        "input is too long",
-        "maximum_token",
-        "prompt is too long",
-        "context_limit",
-    ]
-    .iter()
-    .any(|p| lower.contains(p))
-}
+pub use crate::llm::error::is_context_overflow_error;
 
 /// pressure 触发资格：窗口已配置（>0）、估算 token 超阈值、retain 预算合法。
 /// 返回 `(threshold_tokens, retain_tokens)`；任一条件不满足返回 `None`。
@@ -475,7 +449,7 @@ pub async fn compact_if_needed(
                     };
                 }
             };
-            // 瞬态注入（计划上下文）不参与保留尾部：它下一秒就被替换，
+            // 瞬态注入（计划上下文）不参与保留尾部：压缩后可以重建，
             // 占住保留位会把最新用户指令整条挤进被压区间。
             let transient = transient_mask(msgs);
             let Some(mut range) = region::select_compactable_range(msgs, &cuts, 0, &transient)
@@ -979,7 +953,7 @@ mod tests {
         }
     }
 
-    /// 瞬态注入判据必须认出 agent loop 每轮 push 的计划上下文（前缀来自
+    /// 瞬态注入判据必须认出 agent loop 恢复任务时补入的计划上下文（前缀来自
     /// `plan_handler` 的权威定义）：选保留尾部就靠它，认不出来时超限恢复会把
     /// 最新用户指令压掉。角色上 system/user 都算（历史版本用 User 注入过）。
     #[test]

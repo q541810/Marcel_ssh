@@ -52,7 +52,7 @@ impl LlmHttp {
         Duration::from_secs(self.config.first_byte_timeout_secs.clamp(20, 250))
     }
 
-    fn build_headers(&self) -> Result<HeaderMap, LlmError> {
+    pub(super) fn build_headers(&self) -> Result<HeaderMap, LlmError> {
         let mut headers = HeaderMap::new();
         headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
         let auth = format!("Bearer {}", self.config.api_key);

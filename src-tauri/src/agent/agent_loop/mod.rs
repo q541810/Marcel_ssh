@@ -510,10 +510,12 @@ pub(super) async fn run_agent_loop(
     // 值，否则任务中途改设置会让两边错位（重复问 / 谁都不问）。
     let agent_settings_snapshot = std::sync::Arc::new(agent_settings.clone());
 
+    // 续跑时只补缺失的计划，随后所有进度只随工具结果追加。
+    phases::restore_plan_context(&state, &task_id, &mut messages);
     'round: for round in 0..max_rounds {
         log::info!("Agent {} round {}", task_id, round);
 
-        // 单轮 LLM 请求（原回合体前半段原样搬出）：取消检查、plan 注入、工具
+        // 单轮 LLM 请求（原回合体前半段原样搬出）：取消检查、工具
         // 门控、压力压缩、流式请求、用量记账与错误/溢出处置。
         let assistant_msg = match request_round_reply(
             &state,
@@ -602,8 +604,8 @@ pub(super) async fn run_agent_loop(
             .then(|| strip_thinking_tags(&assistant_msg.content));
 
         // 3. 将带 tool_calls 的 assistant 消息写入 history。（原样搬出）
-        //    落库 id 一并广播：这轮若带正文，前端那条 live 文本消息由此对上
-        //    库内身份（无正文的纯工具轮前端没有对应消息，事件会被无害忽略）。
+        //    首个工具调用标识把整组关联到这条助手记录。没有正文时，前端也能按
+        //    原顺序引用它，下一轮由后端从库里取回完整调用组和加密思考。
         if let Some(db_id) = persist_assistant_tool_calls(
             &persister,
             &tool_calls,
@@ -617,7 +619,7 @@ pub(super) async fn run_agent_loop(
                 &conversation_id,
                 "assistant",
                 &db_id,
-                None,
+                tool_calls.first().map(|call| call.id.as_str()),
             );
         }
 

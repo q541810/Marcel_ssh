@@ -159,6 +159,14 @@ pub struct ChannelConfig {
     /// 也只当默认处理（见 [`ApiProtocol::from_config_value`]），不炸。
     #[serde(default)]
     pub api_protocol: String,
+    pub responses_ws: ResponsesWsOptions,
+}
+
+#[derive(Debug, Default, Clone, Copy, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase", default)]
+pub struct ResponsesWsOptions {
+    pub lite_tools: bool,
+    pub prewarm: bool,
 }
 
 impl Default for ChannelConfig {
@@ -170,6 +178,7 @@ impl Default for ChannelConfig {
             api_key: String::new(),
             enabled: true,
             api_protocol: String::new(),
+            responses_ws: Default::default(),
         }
     }
 }
@@ -306,6 +315,8 @@ pub struct LlmRegistry {
 pub struct ResolvedModel {
     /// 可直接交给 `LlmManager::new` 的可执行配置。
     pub config: LlmConfig,
+    pub channel_id: String,
+    pub responses_ws: ResponsesWsOptions,
     /// 有效上下文窗口：模型级覆写（>0）优先，否则 0（调用方回落全局设置）。
     pub context_window: u64,
     pub model_id: String,
@@ -489,6 +500,8 @@ impl LlmRegistry {
         };
         Ok(ResolvedModel {
             config,
+            channel_id: channel.id.clone(),
+            responses_ws: channel.responses_ws,
             context_window: model.context_window,
             model_id: model.id.clone(),
             display_label: self.model_label(model),
@@ -808,6 +821,7 @@ pub fn migrate_legacy_settings(settings: &mut AppSettings) -> bool {
                 api_key: legacy.api_key.clone(),
                 enabled: true,
                 api_protocol: String::new(),
+                responses_ws: Default::default(),
             };
             let model = ModelEntry {
                 id: model_id.clone(),
@@ -1299,6 +1313,10 @@ mod tests {
         )
         .unwrap();
         assert_eq!(parsed.channels[0].api_protocol, "");
+        assert_eq!(
+            parsed.channels[0].responses_ws,
+            ResponsesWsOptions::default()
+        );
 
         // 缺省 → Chat Completions
         assert_eq!(
@@ -1307,6 +1325,10 @@ mod tests {
         );
         // Responses：落盘写 apiProtocol: "responses"，读回来仍选 Responses 适配器
         r.channels[0].api_protocol = "responses".into();
+        r.channels[0].responses_ws = ResponsesWsOptions {
+            lite_tools: true,
+            prewarm: true,
+        };
         let json = serde_json::to_string(&r).unwrap();
         assert!(json.contains("\"apiProtocol\":\"responses\""), "{json}");
         assert_eq!(
@@ -1315,6 +1337,10 @@ mod tests {
         );
         let parsed: LlmRegistry = serde_json::from_str(&json).unwrap();
         assert_eq!(parsed.channels[0].api_protocol, "responses");
+        assert_eq!(parsed.channels[0].responses_ws, r.channels[0].responses_ws);
+        let resolved = r.resolve_default().unwrap();
+        assert_eq!(resolved.responses_ws, r.channels[0].responses_ws);
+        assert_eq!(resolved.channel_id, r.channels[0].id);
         // 显式写默认值
         r.channels[0].api_protocol = "chat-completions".into();
         assert_eq!(
