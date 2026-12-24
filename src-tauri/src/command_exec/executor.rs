@@ -441,16 +441,27 @@ pub(super) fn deliver<O: OutputSink>(
     }
     output.push(chunk);
     if let Some((app, event_name, stream_id)) = streaming {
-        emit_event(
-            app,
-            event_name,
-            &serde_json::json!({
-                "type": "toolOutput",
-                "toolCallId": stream_id,
-                "chunk": chunk,
-            }),
-        );
+        emit_output(app, event_name, stream_id, chunk);
     }
+}
+
+/// 只借用本次事件的两个字段，不为每个输出块另建 JSON 字符串副本。
+#[derive(serde::Serialize)]
+#[serde(tag = "type", rename = "toolOutput", rename_all = "camelCase")]
+struct ToolOutput<'a> {
+    tool_call_id: &'a str,
+    chunk: &'a str,
+}
+
+pub(super) fn emit_output(app: &AppHandle, event_name: &str, stream_id: &str, chunk: &str) {
+    emit_event(
+        app,
+        event_name,
+        &ToolOutput {
+            tool_call_id: stream_id,
+            chunk,
+        },
+    );
 }
 
 /// 两个解码器的尾巴一并交付（超时 / 取消 / 正常结束都要做，否则末尾最多 3
@@ -574,6 +585,19 @@ mod tests {
     }
 
     use crate::ssh::test_support::test_channels;
+
+    #[test]
+    fn borrowed_output_keeps_exact_event_fields() {
+        let chunk = "中文🙂\n\"\\";
+        let event = ToolOutput {
+            tool_call_id: "id",
+            chunk,
+        };
+        assert_eq!(
+            serde_json::to_value(&event).unwrap(),
+            serde_json::json!({"type":"toolOutput","toolCallId":"id","chunk":chunk})
+        );
+    }
 
     #[tokio::test]
     async fn observable_output_does_not_retain_a_second_copy() {

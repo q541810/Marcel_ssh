@@ -22,8 +22,11 @@ use std::collections::VecDeque;
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::SystemTime;
 
+use flate2::{read::ZlibDecoder, write::ZlibEncoder, Compression};
+use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use tokio::sync::watch;
 use tokio::time::Instant;
@@ -39,6 +42,63 @@ pub(super) fn append_ring(ring: &mut VecDeque<u8>, bytes: &[u8]) {
     let remove = (ring.len() + bytes.len()).saturating_sub(MAX_RING_BUFFER_BYTES);
     ring.drain(..remove);
     ring.extend(bytes);
+}
+
+/// 前台移交页与后台作业尾部都保留原始字节，压缩失败或膨胀时沿用原文。
+pub(super) fn compress_smaller(raw: &[u8]) -> Option<Box<[u8]>> {
+    let mut encoder = ZlibEncoder::new(Vec::new(), Compression::fast());
+    encoder.write_all(raw).ok()?;
+    let bytes = encoder.finish().ok()?;
+    (bytes.len() < raw.len()).then(|| bytes.into_boxed_slice())
+}
+
+/// 独立压缩每个 32 KiB 块，续读最后几行无需从头解压整个窗口。
+struct PackedTail {
+    len: usize,
+    pages: Vec<Box<[u8]>>,
+}
+
+impl PackedTail {
+    const PAGE: usize = 32 * 1024;
+
+    fn pack(raw: &[u8]) -> Option<Self> {
+        let pages = raw
+            .chunks(Self::PAGE)
+            .map(|page| compress_smaller(page).unwrap_or_else(|| page.into()))
+            .collect::<Vec<_>>();
+        let size = pages.iter().map(|page| page.len()).sum::<usize>();
+        (size + std::mem::size_of_val(pages.as_slice()) < raw.len()).then_some(Self {
+            len: raw.len(),
+            pages,
+        })
+    }
+
+    fn read(&self, start: usize, want: usize) -> std::io::Result<Vec<u8>> {
+        let end = (start + want).min(self.len);
+        let mut result = Vec::with_capacity(end - start);
+        let mut pos = start;
+        while pos < end {
+            let page = &self.pages[pos / Self::PAGE];
+            let offset = pos % Self::PAGE;
+            let page_len = Self::PAGE.min(self.len - (pos - offset));
+            let take = (page_len - offset).min(end - pos);
+            if page.len() == page_len {
+                // 原文页。只有严格变小的页才会压缩。
+                result.extend_from_slice(&page[offset..offset + take]);
+            } else {
+                let mut decoder = ZlibDecoder::new(&page[..]);
+                std::io::copy(
+                    &mut (&mut decoder).take(offset as u64),
+                    &mut std::io::sink(),
+                )?;
+                let begin = result.len();
+                result.resize(begin + take, 0);
+                decoder.read_exact(&mut result[begin..])?;
+            }
+            pos += take;
+        }
+        Ok(result)
+    }
 }
 
 /// 每个作业磁盘溢出文件的上限。超过它就不再写入（内存尾巴继续滚动），
@@ -249,6 +309,7 @@ pub(crate) struct OutputSnapshot {
     snapshot_end: usize,
     ring_start: usize,
     ring: Vec<u8>,
+    packed_tail: Option<Arc<PackedTail>>,
     spill_path: Option<PathBuf>,
     budget: usize,
     #[cfg(test)]
@@ -257,7 +318,7 @@ pub(crate) struct OutputSnapshot {
 
 impl OutputSnapshot {
     /// 所有文件操作都在调用方释放实例锁之后执行。
-    pub fn read(self) -> OutputRead {
+    pub fn read(mut self) -> OutputRead {
         let mut result = OutputRead {
             text: String::new(),
             text_start_offset: self.from_offset,
@@ -270,14 +331,36 @@ impl OutputSnapshot {
         if self.from_offset >= self.snapshot_end {
             return result;
         }
+        let limit = self.budget + UTF8_LOOKAHEAD;
         let mut next = self.from_offset;
-        if next < self.ring_start {
+        let want = self.ring_start.saturating_sub(next).min(limit);
+        let mut bytes = if want > 0 {
             #[cfg(test)]
             if let Some(probe) = &self.before_spill_read {
                 probe();
             }
-            let want = (self.ring_start - next).min(self.budget + UTF8_LOOKAHEAD);
-            let mut bytes = read_spill_range(self.spill_path.as_deref(), next, want);
+            read_spill_range(self.spill_path.as_deref(), next, want)
+        } else {
+            Vec::new()
+        };
+        // 前缀读满时免解压。短读遇到空洞时，下一段从尾部起点重新计预算。
+        if let Some(tail) = self.packed_tail.take() {
+            let start = next.saturating_sub(self.ring_start);
+            let need = if bytes.len() < want {
+                limit
+            } else {
+                limit - bytes.len()
+            };
+            match tail.read(start, need) {
+                Ok(raw) => self.ring = raw,
+                Err(_) => {
+                    log::warn!("command_exec: 作业尾部解压失败，回退溢出文件");
+                    self.ring_start = self.snapshot_end;
+                    return self.read();
+                }
+            }
+        }
+        if want > 0 {
             let spill_end = next + bytes.len();
             if spill_end == self.ring_start {
                 // 文件与 ring 连续：先拼原始字节再解码，字符跨边界不会被替换。
@@ -307,18 +390,16 @@ impl OutputSnapshot {
             result.skipped_bytes = self.ring_start - next;
             result.lossy = result.skipped_bytes > 0;
             result.next_offset = self.ring_start;
-            if !result.text.is_empty() && !self.ring.is_empty() {
+            if !result.text.is_empty() {
                 // 前缀和尾巴之间有空洞，分两页给出，避免把不连续的字节
                 // 拼成看似连续的文本。已报告的空洞由 next_offset 跨过，只报一次。
                 return result;
             }
             next = self.ring_start;
-            if result.text.is_empty() {
-                result.text_start_offset = next;
-            }
+            result.text_start_offset = next;
         }
-        let (text, consumed, invalid) = decode_page(&self.ring, self.budget - result.text.len());
-        result.text.push_str(&text);
+        let (text, consumed, invalid) = decode_page(&self.ring, self.budget);
+        result.text = text;
         result.next_offset = next + consumed;
         result.invalid_utf8 |= invalid;
         result
@@ -332,6 +413,8 @@ pub(crate) struct JobInstance {
     pub exec_id: u64,
     /// 最近输出的环形缓冲（最多 [`MAX_RING_BUFFER_BYTES`] 字节）。
     ring_buffer: VecDeque<u8>,
+    /// worker 退出后才可替换 ring，压缩成功即释放原始队列。
+    packed_tail: Option<Arc<PackedTail>>,
     /// 自启动以来累计收到的输出字节数。
     pub(crate) total_bytes_written: usize,
     /// 完整输出溢出文件（首个 chunk 到达时惰性创建）。
@@ -366,23 +449,20 @@ impl JobInstance {
         task_id: Option<String>,
         owner_conversation_id: Option<String>,
         description: Option<String>,
-        display_command: String,
+        display_command: &str,
         notify_tx: watch::Sender<usize>,
     ) -> Self {
         let now = now_millis();
+        let command = truncate_display(display_command);
         Self {
             info: JobInfo {
                 job_id,
                 session_id,
                 task_id,
                 owner_conversation_id,
-                description: description.unwrap_or_else(|| {
-                    format!(
-                        "Background execution of {}",
-                        truncate_display(&display_command)
-                    )
-                }),
-                command: truncate_display(&display_command),
+                description: description
+                    .unwrap_or_else(|| format!("Background execution of {command}")),
+                command,
                 status: JobStatus::Running,
                 detail: None,
                 started_at_millis: now,
@@ -390,7 +470,8 @@ impl JobInstance {
                 total_output_bytes: 0,
             },
             exec_id,
-            ring_buffer: VecDeque::with_capacity(1024),
+            ring_buffer: VecDeque::new(),
+            packed_tail: None,
             total_bytes_written: 0,
             spill_path: None,
             spill_bytes: 0,
@@ -426,6 +507,7 @@ impl JobInstance {
             // 恢复的作业没有可取消的 exec（那条通道早没了）。
             exec_id: 0,
             ring_buffer: VecDeque::new(),
+            packed_tail: None,
             total_bytes_written: captured_bytes,
             spill_bytes: captured_bytes,
             spill_path,
@@ -460,6 +542,13 @@ impl JobInstance {
             self.spill_bytes = self.write_spill(bytes);
         }
 
+        if let Some(tail) = self.packed_tail.take() {
+            // 正常路径压缩发生在最后一次追加之后。迟到的输出仍能续写原窗口。
+            match tail.read(0, tail.len) {
+                Ok(raw) => self.ring_buffer = raw.into(),
+                Err(_) => log::warn!("command_exec: 恢复作业尾部失败，旧输出回退溢出文件"),
+            }
+        }
         append_ring(&mut self.ring_buffer, bytes);
 
         self.total_bytes_written += bytes.len();
@@ -473,6 +562,7 @@ impl JobInstance {
     pub(super) fn skip_unavailable(&mut self, bytes: usize) {
         self.spill_abandoned = true;
         self.ring_buffer.clear();
+        self.packed_tail = None;
         self.total_bytes_written += bytes;
         self.info.total_output_bytes = self.total_bytes_written;
     }
@@ -480,7 +570,7 @@ impl JobInstance {
     /// 把一段输出追加进溢出文件，返回文件新增后的总字节数。达到上限或
     /// 写入失败时放弃溢出（后续只保留内存尾巴），并各自警告一次。
     fn write_spill(&mut self, bytes: &[u8]) -> usize {
-        let Some(path) = self.spill_path.clone() else {
+        let Some(path) = self.spill_path.as_deref() else {
             return self.spill_bytes;
         };
         if self.spill_bytes >= MAX_SPILL_BYTES {
@@ -495,7 +585,12 @@ impl JobInstance {
         // 只写到上限，不写超出的部分（宁可截断也不留无界文件）。
         let remaining = MAX_SPILL_BYTES - self.spill_bytes;
         let to_write = &bytes[..bytes.len().min(remaining)];
-        match OpenOptions::new().create(true).append(true).open(&path) {
+        // 文件若在运行中被删除，不能从头重建：迟到的输出会被误读成偏移 0 的旧日志。
+        match OpenOptions::new()
+            .create(self.spill_bytes == 0)
+            .append(true)
+            .open(path)
+        {
             Ok(mut file) => {
                 if let Err(e) = file.write_all(to_write) {
                     self.spill_abandoned = true;
@@ -517,7 +612,12 @@ impl JobInstance {
                     path.display(),
                     e
                 );
-                self.spill_bytes
+                // 已确认文件不存在时，台账和回读结果都不能继续指向旧路径。
+                if e.kind() == std::io::ErrorKind::NotFound {
+                    0
+                } else {
+                    self.spill_bytes
+                }
             }
         }
     }
@@ -533,14 +633,56 @@ impl JobInstance {
         self.spill_bytes
     }
 
-    /// 在实例锁内只冻结末尾、路径和至多 budget + 3 字节的 ring 片段，
+    /// 只在 worker 收尾时调用。kill 先置终态时，管道还可能有最后几段输出。
+    pub(super) fn compact_finished_tail(instance: &Arc<Mutex<Self>>) {
+        {
+            let mut job = instance.lock();
+            if !job.info.status.is_terminal() || job.packed_tail.is_some() {
+                return;
+            }
+            if job.ring_buffer.len() < 4096 {
+                job.ring_buffer.shrink_to_fit();
+                return;
+            }
+        }
+        let weak = Arc::downgrade(instance);
+        tokio::task::spawn_blocking(move || {
+            let Some(instance) = weak.upgrade() else {
+                return;
+            };
+            let (end, raw) = {
+                let mut job = instance.lock();
+                (
+                    job.total_bytes_written,
+                    job.ring_buffer.make_contiguous().to_vec(),
+                )
+            };
+            let packed = PackedTail::pack(&raw);
+            let mut job = instance.lock();
+            if end == job.total_bytes_written && job.packed_tail.is_none() {
+                if let Some(tail) = packed {
+                    job.packed_tail = Some(Arc::new(tail));
+                    job.ring_buffer = VecDeque::new();
+                } else {
+                    job.ring_buffer.shrink_to_fit();
+                }
+            }
+        });
+    }
+
+    /// 在实例锁内只冻结末尾、路径和至多 budget + 3 字节的 ring 片段或压缩尾部引用，
     /// 不打开文件、不做 metadata。返回值不借用实例，读盘可移到锁外 blocking worker。
     pub fn output_snapshot(&self, from_offset: usize, budget: usize) -> OutputSnapshot {
         // 至少容得下一个 UTF-8 字符；上限由同一个权威常量限制所有调用方。
         let budget = budget.clamp(4, JobOutputResult::MAX_READ_BYTES);
         let snapshot_end = self.total_bytes_written;
-        let ring_start = snapshot_end.saturating_sub(self.ring_buffer.len());
+        let len = self
+            .packed_tail
+            .as_ref()
+            .map_or(self.ring_buffer.len(), |tail| tail.len);
+        let ring_start = snapshot_end.saturating_sub(len);
         let local_start = from_offset.max(ring_start).min(snapshot_end) - ring_start;
+        let local_start = local_start.min(self.ring_buffer.len());
         let local_end = local_start
             .saturating_add(budget + UTF8_LOOKAHEAD)
             .min(self.ring_buffer.len());
@@ -548,6 +690,7 @@ impl JobInstance {
             from_offset,
             snapshot_end,
             ring_start,
+            packed_tail: self.packed_tail.clone(),
             ring: self
                 .ring_buffer
                 .range(local_start..local_end)
@@ -722,7 +865,7 @@ mod tests {
             None,
             Some("conv_1".into()),
             Some("test job".into()),
-            "echo hello".into(),
+            "echo hello",
             tx,
         )
     }
@@ -732,6 +875,86 @@ mod tests {
             std::env::temp_dir().join(format!("marcel-job-test-{}-{}", tag, std::process::id()));
         let _ = std::fs::create_dir_all(&dir);
         dir
+    }
+
+    #[tokio::test]
+    async fn compacted_tail_preserves_wrapped_pages_and_late_output_after_log_removal() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut original = instance("job_compact");
+        let text = "任务🙂中文\n".repeat(18_000);
+        for part in text.as_bytes().chunks(7919) {
+            original.append_output(part, temp.path());
+        }
+        original.finalize_with_reason(JobStatus::Killed, Some(CancelReason::User));
+        original.append_output("退出\n".as_bytes(), temp.path());
+        assert!(!original.ring_buffer.as_slices().1.is_empty());
+        let end = original.total_bytes_written;
+        let start = end - MAX_RING_BUFFER_BYTES;
+        let offsets = [
+            0,
+            start - 11,
+            start,
+            start + PackedTail::PAGE - 6,
+            end - 9,
+            end,
+            end + 1,
+        ];
+        let expected = offsets.map(|offset| original.read_output_from(offset, 7981));
+        let before = original.output_snapshot(start - 11, 7981);
+        let shared = Arc::new(Mutex::new(original));
+        JobInstance::compact_finished_tail(&shared);
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while shared.lock().packed_tail.is_none() {
+                tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .unwrap();
+        let mut job = shared.lock();
+        let packed = job.packed_tail.as_ref().unwrap();
+        let bytes = packed.pages.iter().map(|p| p.len()).sum::<usize>();
+        assert!(bytes < MAX_RING_BUFFER_BYTES / 10);
+        assert_eq!(job.ring_buffer.capacity(), 0);
+        assert_eq!(before.read(), expected[1]);
+        for (offset, page) in offsets.into_iter().zip(expected) {
+            assert_eq!(job.read_output_from(offset, 7981), page);
+        }
+        assert_eq!(collect_output(&job, 0).text, format!("{text}退出\n"));
+        let frozen = job.output_snapshot(0, 11);
+        std::fs::remove_file(job.spill_path().unwrap()).unwrap();
+        let missing = job.read_output_from(0, 11);
+        assert_eq!(missing.skipped_bytes, start);
+        assert_eq!(missing.text_start_offset, start);
+        assert!(missing.lossy);
+        job.append_output(b"more", temp.path());
+        assert!(!job.spill_path().unwrap().exists());
+        assert_eq!(job.spill_bytes(), 0);
+        assert_eq!(frozen.read(), missing);
+        assert_eq!(job.read_output_from(end - 7, 64).text, "退出\nmore");
+    }
+
+    #[test]
+    fn packed_tail_round_trips_incompressible_and_partial_pages() {
+        let mut state = 123_456u32;
+        let mut raw: Vec<u8> = (0..PackedTail::PAGE)
+            .map(|_| {
+                state ^= state << 13;
+                state ^= state >> 17;
+                state ^= state << 5;
+                state as u8
+            })
+            .collect();
+        assert!(PackedTail::pack(&raw).is_none());
+        raw.extend_from_slice(&vec![0xff; PackedTail::PAGE + 3]);
+        let packed = PackedTail::pack(&raw).unwrap();
+        assert_eq!(packed.pages[0].len(), PackedTail::PAGE);
+        assert_eq!(packed.read(0, raw.len()).unwrap(), raw);
+        for start in [PackedTail::PAGE - 4, 2 * PackedTail::PAGE - 3, raw.len()] {
+            assert_eq!(
+                packed.read(start, 15).unwrap(),
+                &raw[start..raw.len().min(start + 15)]
+            );
+        }
     }
 
     #[test]
@@ -1213,7 +1436,7 @@ mod tests {
             None,
             None,
             None,
-            long,
+            &long,
             tx,
         );
         assert!(inst.info.command.chars().count() <= 121);

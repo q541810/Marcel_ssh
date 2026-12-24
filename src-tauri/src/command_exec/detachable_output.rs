@@ -2,15 +2,15 @@
 //! 在决定转后台之前不写盘；确实转后台时才把暂存页顺序交给原有作业缓冲。
 
 use std::collections::VecDeque;
-use std::io::{Read, Write};
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use flate2::{read::ZlibDecoder, write::ZlibEncoder, Compression};
+use flate2::read::ZlibDecoder;
 use parking_lot::Mutex;
 use tauri::AppHandle;
 
-use super::job::{append_ring, JobInstance, MAX_SPILL_BYTES};
+use super::job::{append_ring, compress_smaller, JobInstance, MAX_SPILL_BYTES};
 use crate::util::{format_truncated, output_cut};
 
 const PAGE_BYTES: usize = 64 * 1024;
@@ -24,15 +24,6 @@ enum Page {
 struct PendingPage {
     index: usize,
     raw: Arc<Vec<u8>>,
-}
-
-impl PendingPage {
-    fn compress(&self) -> Option<Box<[u8]>> {
-        let mut encoder = ZlibEncoder::new(Vec::new(), Compression::fast());
-        encoder.write_all(&self.raw).ok()?;
-        let bytes = encoder.finish().ok()?;
-        (bytes.len() < self.raw.len()).then(|| bytes.into_boxed_slice())
-    }
 }
 
 /// prefix 直接作为前台返回值。超出预览的部分仅在转后台时需要，按字节分页，
@@ -171,19 +162,11 @@ impl DetachSink {
             }
         };
         if let (true, Some((app, event_name, stream_id))) = (foreground, &self.stream) {
-            crate::emit_event(
-                app,
-                event_name,
-                &serde_json::json!({
-                    "type": "toolOutput",
-                    "toolCallId": stream_id,
-                    "chunk": chunk,
-                }),
-            );
+            super::executor::emit_output(app, event_name, stream_id, chunk);
         }
         for page in ready {
             // 原文已在队列中，压缩失败或不划算就直接沿用。中途移交过也不用等。
-            let Some(bytes) = page.compress() else {
+            let Some(bytes) = compress_smaller(&page.raw) else {
                 continue;
             };
             let mut state = self.state.lock();
@@ -262,7 +245,7 @@ mod tests {
             None,
             None,
             None,
-            "test".into(),
+            "test",
             tokio::sync::watch::channel(0).0,
         )
     }

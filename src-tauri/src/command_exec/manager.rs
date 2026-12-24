@@ -730,7 +730,7 @@ impl CommandExecutionManager {
     pub async fn submit_detachable_with_cancel(
         &self,
         app: Option<&AppHandle>,
-        ticket: CommandTicket,
+        mut ticket: CommandTicket,
         description: Option<String>,
         mut external_cancel: Option<watch::Receiver<bool>>,
     ) -> DetachableOutcome {
@@ -774,18 +774,16 @@ impl CommandExecutionManager {
 
         let sink = Arc::new(DetachSink::new(
             ticket.detachable_preview,
-            match (&ticket.streaming, app) {
-                (Some(s), Some(app)) => {
-                    Some((app.clone(), s.event_name.clone(), s.stream_id.clone()))
-                }
+            match (ticket.streaming.take(), app) {
+                (Some(s), Some(app)) => Some((app.clone(), s.event_name, s.stream_id)),
                 _ => None,
             },
         ));
 
-        // 传输层看到的 ticket：长超时 + 不带流式目标（流式由 sink 负责，转换后要停发）。
-        let mut transport_ticket = ticket.clone();
-        transport_ticket.timeout = BACKGROUND_JOB_TIMEOUT;
-        transport_ticket.streaming = None;
+        // sink 已接管流式目标。传输和软超时等待共享原请求，避免再复制命令及展示文本。
+        ticket.timeout = BACKGROUND_JOB_TIMEOUT;
+        let ticket = Arc::new(ticket);
+        let transport_ticket = ticket.clone();
 
         let transport = self.inner.transport.clone();
         let app_owned = app.cloned();
@@ -867,11 +865,11 @@ impl CommandExecutionManager {
         let job = JobInstance::new(
             job_id.clone(),
             exec_id,
-            ticket.session_id,
+            ticket.session_id.clone(),
             ticket.task_id.clone(),
-            ticket.owner_conversation_id,
+            ticket.owner_conversation_id.clone(),
             description,
-            ticket.display_command,
+            &ticket.display_command,
             notify_tx,
         );
         let collected = sink.take_collected();
@@ -894,7 +892,7 @@ impl CommandExecutionManager {
                 inner: inner.clone(),
                 app: app.clone(),
                 exec_id,
-                task_id: ticket.task_id,
+                task_id: ticket.task_id.clone(),
                 instance: instance.clone(),
                 temp_dir,
                 finalized: false,
@@ -1094,7 +1092,7 @@ impl CommandExecutionManager {
             ticket.task_id.clone(),
             ticket.owner_conversation_id.clone(),
             description,
-            ticket.display_command.clone(),
+            &ticket.display_command,
             notify_tx,
         )));
         self.inner
@@ -2008,6 +2006,7 @@ async fn settle_job(
         .await;
     // 内存里只留最近的一批已结束作业（此时不持有任何实例锁）。
     inner.trim_settled_jobs();
+    JobInstance::compact_finished_tail(&instance);
 
     if let Some(app) = &app {
         let info = instance.lock().info.clone();
@@ -2579,7 +2578,7 @@ mod tests {
                 None,
                 None,
                 None,
-                "echo".into(),
+                "echo",
                 tx,
             );
             // 用启动时间当"新旧"：序号越大越新
@@ -4028,7 +4027,7 @@ mod tests {
             Some("snapshot-task".into()),
             Some("snapshot-owner".into()),
             None,
-            "test".into(),
+            "test",
             tx,
         );
         let bytes = vec![b'a'; MAX_RING_BUFFER_BYTES + 17];
