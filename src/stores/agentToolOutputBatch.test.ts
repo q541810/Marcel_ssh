@@ -4,6 +4,7 @@ import {
   handleToolOutput, handleToolResult,
 } from './agentStreamHandlers';
 import { mockHandler } from './streamHandlerMock';
+import { fullOutput } from '@/lib/liveOutputSegments';
 
 const task = 'output-batch';
 const conversation = 'output-conversation';
@@ -35,6 +36,27 @@ function setup() {
   return handler;
 }
 describe('tool output frame batching', () => {
+  it('后台未刷新时两路大输出分别封页，最终结果替换本路的实时页', () => {
+    const handler = setup();
+    const a = '远端🙂\n'.repeat(50000);
+    const b = '另一个命令\r\n'.repeat(40000);
+    for (let i = 0; i < Math.max(a.length, b.length); i += 8192) {
+      handleToolOutput(handler, task, conversation, 'a', a.slice(i, i + 8192));
+      handleToolOutput(handler, task, conversation, 'b', b.slice(i, i + 8192));
+    }
+    expect(frames.size).toBe(1);
+    flush();
+    const result = (id: string) => handler._messages[conversation].find((m) => m.toolResult?.toolCallId === id)!.toolResult!;
+    expect(fullOutput(result('a'))).toBe(a);
+    expect(fullOutput(result('b'))).toBe(b);
+    handleToolResult(handler, task, conversation, '', {
+      type: 'toolResult', arguments: {}, toolCallId: 'a', toolName: 'bash',
+      summary: 'done', result: 'final', success: true, blocked: false,
+    });
+    expect(result('a').outputPages).toBeUndefined();
+    expect(fullOutput(result('a'))).toBe('final');
+    expect(fullOutput(result('b'))).toBe(b);
+  });
   it('publishes a burst once, retaining parallel tool ordering', () => {
     const handler = setup();
     const update = vi.spyOn(handler, 'updateMessages');

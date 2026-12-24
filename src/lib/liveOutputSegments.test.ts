@@ -1,9 +1,11 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import v8 from 'node:v8';
 import vm from 'node:vm';
 import {
   advanceSegments,
+  appendOutput,
   emptySegments,
+  fullOutput,
   SEGMENT_CHARS,
   type LiveSegments,
 } from './liveOutputSegments';
@@ -14,6 +16,44 @@ function joined(s: LiveSegments): string {
 }
 
 const SMALL = 16; // 测试用的小段长，方便造边界
+
+describe('流式输出内存分页', () => {
+  it('压缩前后原样保留页首 BOM、CRLF、中文、emoji、空行和未换行的最后一行', async () => {
+    const first = 'x'.repeat(SEGMENT_CHARS - 2) + '\r\n';
+    const text = first + '\uFEFF中文🙂\r\n\n'.repeat(24000) + '末行';
+    let state: ReturnType<typeof appendOutput> = { result: '' };
+    for (let start = 0; start < text.length; start += 1337) {
+      state = appendOutput(state, text.slice(start, start + 1337));
+    }
+    expect(fullOutput(state)).toBe(text);
+    expect(state.outputPages!.length).toBeGreaterThan(2);
+    const pages = state.outputPages!;
+    expect(pages[0].read()).toBe(first);
+    // 等实际的后台队列压好最后一页，再走同步回读。
+    await vi.waitFor(() => expect(pages[pages.length - 1]).toMatchObject({
+      data: expect.any(Uint8Array),
+    }), { timeout: 5000 });
+    expect(fullOutput(state)).toBe(text);
+    const more = appendOutput(state, '\n下一条');
+    expect(more.outputPages).toBe(pages);
+    expect(fullOutput(more)).toBe(text + '\n下一条');
+    expect(fullOutput(state)).toBe(text);
+  });
+
+  it('超长单行和不可编码的文本也不丢字符，缺少压缩能力时仍能回看', () => {
+    vi.stubGlobal('CompressionStream', undefined);
+    try {
+      const line = '中'.repeat(SEGMENT_CHARS * 4);
+      const a = appendOutput({ result: '' }, line);
+      const b = appendOutput(a, '尾\n' + 'x'.repeat(SEGMENT_CHARS) + '\ud801\n');
+      expect(b.outputPages).toHaveLength(2);
+      expect(b.result).toBe('');
+      expect(fullOutput(b)).toBe(line + '尾\n' + 'x'.repeat(SEGMENT_CHARS) + '\ud801\n');
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+});
 
 describe('advanceSegments', () => {
   it('空文本保持空状态', () => {

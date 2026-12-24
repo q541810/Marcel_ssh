@@ -4,6 +4,7 @@ import { memo, useState, useEffect, useRef, useCallback } from 'react';
 import type { AgentMessage } from '@/lib/types';
 import FileChangeView from './FileChangeView';
 import LiveOutputPanel from './LiveOutputPanel';
+import LiveToolOutput from './LiveToolOutput';
 import Reveal from '@/components/ui/Reveal';
 import TransientReveal from './TransientReveal';
 import ToolFileChips from './ToolFileChips';
@@ -147,7 +148,7 @@ function ToolCallCard({ message, autoExpand, searchKeyword, messageId, onExpandC
     // 参数主体是文件改动的工具展开后渲染 diff；不认识的工具回退原始输出。
     const fileChangeTool = fileChangeToolName(tr.toolName);
     const isExecuting = message.isExecuting;
-    const hasOutput = !!tr.result;
+    const hasOutput = !!tr.result || !!tr.outputPages?.length;
     // 多机操控：目标机器归属。优先用结果 metadata 的权威 targetHostLabel
     // （后端解析 host→会话后回填，含消歧后缀）；执行中 metadata 尚未回填，
     // 从工具调用参数 `host` 读取——发起调用时模型已带上目标机器，执行中
@@ -425,7 +426,7 @@ function ToolCallCard({ message, autoExpand, searchKeyword, messageId, onExpandC
             再卸载。不能条件渲染——那样第一行输出一到整块瞬间顶出来、结束又瞬间消失，
             快命令就是「弹起来又突然没了」。 */}
         <TransientReveal show={!!isExecuting && hasOutput}>
-          <LiveOutputPanel text={tr.result || ''} executing={!!isExecuting} />
+          <LiveOutputPanel text={tr.result || ''} pages={tr.outputPages} executing={!!isExecuting} />
         </TransientReveal>
         <Reveal show={expanded && !isExecuting}>
           {tr.success && fileChangeTool ? (
@@ -445,7 +446,9 @@ function ToolCallCard({ message, autoExpand, searchKeyword, messageId, onExpandC
                 </button>
               )}
               <pre className="text-meta text-fg-secondary whitespace-pre max-h-64 max-w-full overflow-x-auto overflow-y-auto font-mono leading-relaxed">
-                {highlightPlainText(tr.result || 'no output', searchKeyword)}
+                {tr.outputPages
+                  ? <LiveToolOutput text={tr.result} pages={tr.outputPages} searchKeyword={searchKeyword} />
+                  : highlightPlainText(tr.result || 'no output', searchKeyword)}
               </pre>
             </div>
           )}

@@ -20,6 +20,7 @@ import { createDefaultStreamHandler } from '@/stores/storeStreamAdapter';
 import { finalizeTaskLocally, useTaskStore } from '@/stores/taskStore';
 import { useConversationStore } from '@/stores/conversationStore';
 import type { AgentMessage, AgentTask } from '@/lib/types';
+import { fullOutput, SEGMENT_CHARS } from '@/lib/liveOutputSegments';
 
 /**
  * 流通道的生命周期与收尾（收尾前 flush / 取消句柄同步可用）。
@@ -322,6 +323,32 @@ describe('agentStreamLifecycle', () => {
   });
 
   describe('收尾前的最后一笔 flush', () => {
+    it.each(['bash', 'local_bash'])('%s 中断时，已上屏和未上屏的页都在提示之前，快照也保留原文', async (name) => {
+      seedTask();
+      seedMessages('conv-1', []);
+      await attachStreamListener('task-1', 'conv-1', '');
+      const send = (chunk: string) => emit('agent://stream/task-1', { type: 'toolOutput', toolCallId: 'call', chunk });
+      emit('agent://stream/task-1', { type: 'toolCallStart', id: 'call', name });
+      const first = '中'.repeat(SEGMENT_CHARS - 1) + '\n';
+      const last = '🙂'.repeat(SEGMENT_CHARS / 2 - 1) + '\r\n';
+      send(first);
+      rafCallbacks.splice(0).forEach((cb) => cb());
+      send(last);
+      finalizeTaskLocally('task-1', 'cancelled');
+      const store = useConversationStore.getState();
+      const tool = store.messages['conv-1'].find((m) => m.role === 'tool')!.toolResult!;
+      expect(tool.outputPages).toHaveLength(2);
+      expect(tool.wasAborted).toBe(true);
+      expect(fullOutput(tool).startsWith(first + last + '\n\n[用户中断')).toBe(true);
+      const snapshot = store.snapshotHistory('conv-1');
+      expect(snapshot.entries).toContainEqual(expect.objectContaining({
+        kind: 'transient',
+        message: expect.objectContaining({ toolResult: {
+          toolCallId: 'call', toolName: name, result: fullOutput(tool),
+        } }),
+      }));
+    });
+
     it('cleanupTaskListeners 把挂起的 delta 提交（界面不截断半句）', async () => {
       await attachStreamListener('task-1', 'conv-1', 'loading-1');
       emit('agent://stream/task-1', { type: 'textDelta', text: '最后半句' });

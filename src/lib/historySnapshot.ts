@@ -1,4 +1,5 @@
 import type { AgentMessage, ToolCallInfo } from './types';
+import { fullOutput } from './liveOutputSegments';
 
 /** 会话原始事实的 IPC 形状；请求角色、压缩边界和工具协议由 Rust 投影。 */
 export interface HistoryMessage {
@@ -43,27 +44,44 @@ export interface HistorySnapshot {
   entries: HistorySnapshotEntry[];
 }
 
+/** 写文件、执行命令等常见参数只有标量。复制参数容器即可，长文本沿用原字符串。
+ * 嵌套对象、非标准数值和旧记录的异常形状仍按原来的 IPC JSON 规则深拷贝。
+ */
+function snapshotArguments(args: Record<string, unknown> | undefined): Pick<HistoryToolCall, 'arguments'> {
+  if (args === undefined) return {};
+  if (args !== null && Object.getPrototypeOf(args) === Object.prototype &&
+    Object.values(args).every((value) =>
+      value === null || typeof value === 'string' || typeof value === 'boolean' ||
+      (typeof value === 'number' && Number.isFinite(value) && !Object.is(value, -0)),
+    )) {
+    return { arguments: { ...args } };
+  }
+  return JSON.parse(JSON.stringify({ arguments: args }));
+}
+
 function snapshotToolCall(call: ToolCallInfo): HistoryToolCall {
   return {
     id: call.id,
     name: call.name,
-    ...(call.arguments !== undefined ? { arguments: call.arguments } : {}),
+    ...snapshotArguments(call.arguments),
   };
 }
 
 function snapshotMessage(message: AgentMessage): HistoryMessage {
+  const result = message.toolResult && fullOutput(message.toolResult);
   return {
     role: message.role,
     content: message.content,
     ...(message.reasoningContent !== undefined ? { reasoningContent: message.reasoningContent } : {}),
-    ...(message.imagePaths !== undefined ? { imagePaths: message.imagePaths } : {}),
+    ...(message.imagePaths !== undefined ? { imagePaths: message.imagePaths && [...message.imagePaths] } : {}),
     ...(message.toolCalls !== undefined ? { toolCalls: message.toolCalls.map(snapshotToolCall) } : {}),
     ...(message.toolCall !== undefined ? { toolCall: snapshotToolCall(message.toolCall) } : {}),
     ...(message.toolResult !== undefined ? {
       toolResult: {
         toolName: message.toolResult.toolName,
-        ...(message.toolResult.result !== undefined ? { result: message.toolResult.result } : {}),
-        ...(message.toolResult.arguments !== undefined ? { arguments: message.toolResult.arguments } : {}),
+        // Rust 在 result 缺省时使用 content，重载的工具输出无需重复序列化。
+        ...(result !== message.content ? { result } : {}),
+        ...snapshotArguments(message.toolResult.arguments),
         ...(message.toolResult.toolCallId !== undefined ? { toolCallId: message.toolResult.toolCallId } : {}),
       },
     } : {}),
@@ -88,8 +106,8 @@ function snapshotMessage(message: AgentMessage): HistoryMessage {
 export function createHistorySnapshot(messages: readonly AgentMessage[]): HistorySnapshot {
   return {
     entries: messages.map((message) => {
-      // 按实际 IPC 的 JSON 形状冻结嵌套参数，也兼容较旧的移动 WebView。
-      const raw: HistoryMessage = JSON.parse(JSON.stringify(snapshotMessage(message)));
+      // 所有可变字段在取样时已复制，不为每条正文和工具输出再生成两份临时文本。
+      const raw = snapshotMessage(message);
       return message.dbId
         ? { kind: 'stored', id: message.dbId, reasoningContent: message.reasoningContent ?? null, fallback: raw }
         : { kind: 'transient', message: raw };

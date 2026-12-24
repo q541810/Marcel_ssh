@@ -47,6 +47,21 @@ describe('createHistorySnapshot', () => {
     expect(snapshot.entries[0]).toMatchObject({ kind: 'stored', reasoningContent: null });
   });
 
+  it('实时工具结果和缺行兜底对相同正文只传一份，保留参数、关联 ID 和图片', () => {
+    const content = '命令输出\r\n';
+    const tool = { toolName: 'view_image', toolCallId: 'call-1', arguments: { path: '/a.png' } };
+    const row = message({
+      role: 'tool', content, imagePaths: ['images/a.webp'],
+      toolResult: { ...tool, result: content, summary: '', success: true, blocked: false },
+    });
+    const raw = { role: 'tool', content, imagePaths: row.imagePaths, toolResult: tool };
+    expect(createHistorySnapshot([row, { ...row, dbId: 'row-1' }])).toStrictEqual({ entries: [
+      { kind: 'transient', message: raw },
+      { kind: 'stored', id: 'row-1', reasoningContent: null, fallback: { ...raw, dbId: 'row-1' } },
+    ] });
+    expect(row.toolResult?.result).toBe(content);
+  });
+
   it('快照之后修改消息或嵌套工具参数不会改掉在途输入', () => {
     const original = message({
       role: 'tool', imagePaths: ['images/one.png'],
@@ -72,6 +87,35 @@ describe('createHistorySnapshot', () => {
     expect(createHistorySnapshot([original])).toEqual({ entries: [
       { kind: 'transient', message: { role: 'user', content: original.content } },
     ] });
+  });
+
+  it('长正文和普通工具参数无需再序列化，快照独立于之后的修改', () => {
+    const content = '正文\n'.repeat(100000);
+    const call = { id: 'call', name: 'write_file', arguments: { path: '/a', content }, disposition: 'Allow' as const };
+    const original = message({ role: 'assistant', content, dbId: 'saved', toolCalls: [call], toolCall: call });
+    const snapshot = createHistorySnapshot([original]);
+    call.arguments.content = '新内容';
+    original.toolCalls!.length = 0;
+    const frozen = { id: 'call', name: 'write_file', arguments: { path: '/a', content } };
+    expect(snapshot.entries[0]).toMatchObject({
+      kind: 'stored', fallback: { content, toolCalls: [frozen], toolCall: frozen },
+    });
+  });
+
+  it('嵌套参数和非标准值与原有 JSON 取样一致，包含特殊的属性名', () => {
+    const args = { nested: [{ value: 1 }, undefined], invalid: Infinity, omitted: undefined, offset: -0 };
+    const special = JSON.parse('{"__proto__":"字符串","constructor":"原样"}');
+    const calls = [args, special].map((arguments_, i) => ({
+      id: 'call' + i, name: 'test', arguments: arguments_, disposition: 'Allow' as const,
+    }));
+    const row = message({ role: 'assistant', toolCalls: calls });
+    const expected = JSON.parse(JSON.stringify(calls.map(({ id, name, arguments: a }) => ({ id, name, arguments: a }))));
+    const snapshot = createHistorySnapshot([row]);
+    args.nested[0]!.value = 2;
+    special.constructor = '修改后';
+    expect(snapshot.entries[0]).toStrictEqual({ kind: 'transient', message: {
+      role: 'assistant', content: row.content, toolCalls: expected,
+    } });
   });
 });
 

@@ -18,6 +18,9 @@
  * 与记录的探针不一致）就整体重建，宁可多算一次也不显示错内容。
  */
 
+import { gunzipSync } from 'fflate';
+import { packSnapshot } from './textSnapshot';
+
 /** 单段的目标长度（字符数）。 */
 export const SEGMENT_CHARS = 64 * 1024;
 
@@ -68,6 +71,71 @@ function seal(
     start = newline + 1;
   }
   return { sealed, start };
+}
+
+/** 刚收到的输出和已封口的页分开。页只属于当前工具消息，随它一起释放。 */
+export interface StreamOutput {
+  readonly outputPages?: readonly OutputPage[];
+  readonly result: string;
+}
+
+// 一次只让系统处理一页，避免突发大输出同时创建几百条压缩流。
+// 队列不持有消息和页的强引用，命令结束后无需等队列排空就能回收。
+let packing = Promise.resolve();
+
+function enqueue(page: WeakRef<OutputPage>) {
+  packing = packing.then(() => page.deref()?.compact()).catch(() => {
+    // 旧 WebView 或压缩失败时保留原文，下一页仍可处理。
+  });
+}
+
+/** 内容不变，只有保存形式会从原文切换成无损的 gzip。 */
+export class OutputPage {
+  private data: string | Uint8Array;
+
+  constructor(text: string) {
+    this.data = detach(text);
+    // 过长的单行不在 UI 线程整行编码。缺少压缩能力的 WebView 仍能查看原文。
+    if (text.length <= SEGMENT_CHARS * 2 && typeof WeakRef !== 'undefined'
+      && typeof CompressionStream !== 'undefined') {
+      enqueue(new WeakRef(this));
+    }
+  }
+
+  async compact() {
+    const text = this.data;
+    // u 模式下只匹配未配对的代理项，避免 TextEncoder 把它改成替换字符。
+    if (typeof text !== 'string' || /[\uD800-\uDFFF]/u.test(text)) return;
+    const packed = await packSnapshot(text);
+    if (packed.kind === 'gzip' && packed.bytes.byteLength < text.length) this.data = packed.bytes;
+  }
+
+  read(): string {
+    // 重挂载和历史快照需要同步读取。页首的 U+FEFF 也是正文。
+    return typeof this.data === 'string'
+      ? this.data
+      : new TextDecoder('utf-8', { ignoreBOM: true }).decode(gunzipSync(this.data));
+  }
+}
+
+/** 只合并活动尾段和本帧的增量，不拼接、重压或复制已封口的内容。 */
+export function appendOutput(prev: StreamOutput, chunk: string): StreamOutput {
+  const merged = prev.result + chunk;
+  if (merged.length < SEGMENT_CHARS || (prev.result.length >= SEGMENT_CHARS && !chunk.includes('\n'))) {
+    return { outputPages: prev.outputPages, result: merged };
+  }
+  const { sealed, start } = seal(merged, 0, SEGMENT_CHARS);
+  if (!start) return { outputPages: prev.outputPages, result: merged };
+  return {
+    outputPages: [...(prev.outputPages ?? []), ...sealed.map((text) => new OutputPage(text))],
+    result: detach(merged.slice(start)),
+  };
+}
+
+/** 只有确实需要完整字符串的边界才展开，例如未落库的中断消息快照。 */
+export function fullOutput(output: StreamOutput): string {
+  if (!output.outputPages) return output.result;
+  return [...output.outputPages.map((page) => page.read()), output.result].join('');
 }
 
 /**

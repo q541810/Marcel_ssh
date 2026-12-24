@@ -581,6 +581,8 @@ export interface AgentMessage {
   toolResult?: {
     toolName: string;
     summary: string;
+    /** 流式输出封口后 result 只存尾段，取整串用 liveOutputSegments.fullOutput。最终结果整体替换。 */
+    outputPages?: readonly import('./liveOutputSegments').OutputPage[];
     result: string;
     success: boolean;
     blocked: boolean;

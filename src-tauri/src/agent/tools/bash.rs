@@ -24,7 +24,7 @@ use serde_json::json;
 use std::time::Duration;
 
 use crate::agent::risk::{Disposition, RiskAssessor};
-use crate::agent::tools::{truncate_output, AgentTool, ToolContext, ToolOutput};
+use crate::agent::tools::{AgentTool, ToolContext, ToolOutput};
 use crate::error::AppError;
 
 /// Maximum bytes of combined stdout+stderr returned to the LLM.
@@ -251,6 +251,7 @@ pub(super) async fn execute_shell(
         crate::command_exec::CommandSource::Agent,
     )
     .display_as(command)
+    .detachable_preview(MAX_OUTPUT_BYTES)
     .timeout(timeout);
     if let Some(task_id) = &ctx.task_id {
         ticket = ticket.cancellable(task_id, side.cancel_reason);
@@ -267,7 +268,7 @@ pub(super) async fn execute_shell(
 
     match exec_result {
         Ok(shaped) => {
-            let mut truncated = truncate_output(shaped.output, MAX_OUTPUT_BYTES);
+            let mut truncated = shaped.output;
             // 退出事实紧跟在输出后面：模型必须能直接看出命令成功没有
             // （`grep -q`、`test -f` 成功时本来就没有输出）。成功不贴标记。
             if shaped.exit.is_known() && !shaped.exit.is_success() {

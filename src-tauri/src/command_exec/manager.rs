@@ -39,6 +39,7 @@ use crate::data::DataSourceId;
 use crate::error::AppError;
 use crate::ssh::connection::SshManager;
 
+use super::detachable_output::DetachSink;
 use super::executor::{timeout_preview, ExecExit, ExecOutcome, ExecTransport, SshExecTransport};
 use super::job::{next_unwaited_polls, JobInfo, JobInstance, JobOutputResult, JobStatus};
 use super::ledger::{JobLedgerStore, LedgerJob, RETENTION_MILLIS};
@@ -208,61 +209,6 @@ pub enum DetachableOutcome {
     /// 到软超时命令还没结束：**没有关通道、没有重跑**，同一个进程原地转成了后台
     /// 作业继续跑。`output` 是转换那一刻之前已收到的输出（之后的输出进作业缓冲）。
     Detached { job: JobInfo, output: String },
-}
-
-/// 可转后台命令的输出去向：转换前收进内存（并照常流式发给界面），转换后沉淀进作业缓冲。
-///
-/// 切换发生在同一把锁里（取走已收集的 + 改去向），所以转换瞬间到达的 chunk 不丢不重。
-enum DetachSinkState {
-    Collecting(String),
-    Job {
-        instance: Arc<PlMutex<JobInstance>>,
-        temp_dir: PathBuf,
-    },
-}
-
-struct DetachSink {
-    state: PlMutex<DetachSinkState>,
-    /// 流式目标（事件通道、工具调用 id）。只在转换前发：转换后工具结果已经交给模型，
-    /// 再往那张工具卡发 chunk 只会让界面错乱，输出改由作业缓冲承接。
-    stream: Option<(AppHandle, String, String)>,
-}
-
-impl DetachSink {
-    fn push(&self, chunk: &str) {
-        if chunk.is_empty() {
-            return;
-        }
-        {
-            let mut state = self.state.lock();
-            match &mut *state {
-                DetachSinkState::Collecting(buf) => buf.push_str(chunk),
-                DetachSinkState::Job { instance, temp_dir } => {
-                    instance.lock().append_output(chunk.as_bytes(), temp_dir);
-                    return;
-                }
-            }
-        }
-        if let Some((app, event_name, stream_id)) = &self.stream {
-            crate::emit_event(
-                app,
-                event_name,
-                &serde_json::json!({
-                    "type": "toolOutput",
-                    "toolCallId": stream_id,
-                    "chunk": chunk,
-                }),
-            );
-        }
-    }
-
-    /// 取走已收集的输出（前台正常结束时用）。
-    fn take_collected(&self) -> String {
-        match &mut *self.state.lock() {
-            DetachSinkState::Collecting(buf) => std::mem::take(buf),
-            DetachSinkState::Job { .. } => String::new(),
-        }
-    }
 }
 
 /// 内部执行记录。只保存展示命令（截断），不保存实际命令全文。
@@ -826,15 +772,15 @@ impl CommandExecutionManager {
             finalized: false,
         };
 
-        let sink = Arc::new(DetachSink {
-            state: PlMutex::new(DetachSinkState::Collecting(String::new())),
-            stream: match (&ticket.streaming, app) {
+        let sink = Arc::new(DetachSink::new(
+            ticket.detachable_preview,
+            match (&ticket.streaming, app) {
                 (Some(s), Some(app)) => {
                     Some((app.clone(), s.event_name.clone(), s.stream_id.clone()))
                 }
                 _ => None,
             },
-        });
+        ));
 
         // 传输层看到的 ticket：长超时 + 不带流式目标（流式由 sink 负责，转换后要停发）。
         let mut transport_ticket = ticket.clone();
@@ -885,11 +831,11 @@ impl CommandExecutionManager {
         if let Some(joined) = early {
             let outcome = match joined {
                 Ok(Ok(ExecOutcome::Completed { exit, .. })) => SubmitOutcome::Completed {
-                    output: sink.take_collected(),
+                    output: sink.take_collected().result(),
                     exit,
                 },
                 Ok(Ok(ExecOutcome::TimedOut { .. })) => SubmitOutcome::TimedOut {
-                    output: sink.take_collected(),
+                    output: sink.take_collected().result(),
                 },
                 Ok(Ok(ExecOutcome::Cancelled { reason })) => SubmitOutcome::Cancelled { reason },
                 Ok(Err(error)) => SubmitOutcome::Failed { error },
@@ -918,70 +864,59 @@ impl CommandExecutionManager {
         let job_id = format!("{}{}", *self.inner.job_id_prefix.read(), job_num);
         let (notify_tx, _) = watch::channel(0usize);
         let temp_dir = self.inner.temp_dir.clone();
-        let instance = Arc::new(PlMutex::new(JobInstance::new(
+        let job = JobInstance::new(
             job_id.clone(),
             exec_id,
-            ticket.session_id.clone(),
+            ticket.session_id,
             ticket.task_id.clone(),
-            ticket.owner_conversation_id.clone(),
+            ticket.owner_conversation_id,
             description,
-            ticket.display_command.clone(),
+            ticket.display_command,
             notify_tx,
-        )));
-        // 取走已收到的输出 + 改输出去向，同一把锁里完成。
-        let collected = {
-            let mut state = sink.state.lock();
-            let collected = match &mut *state {
-                DetachSinkState::Collecting(buf) => std::mem::take(buf),
-                DetachSinkState::Job { .. } => String::new(),
-            };
-            instance
-                .lock()
-                .append_output(collected.as_bytes(), &temp_dir);
-            *state = DetachSinkState::Job {
+        );
+        let collected = sink.take_collected();
+        let manager = self.clone();
+        let app = app.cloned();
+        // 把执行守卫和结算任务一起移交，调用方在等写盘时退出也不会留下无人接管的命令。
+        tokio::task::spawn_blocking(move || {
+            let (instance, output) = sink.transfer(collected, job, &temp_dir);
+            manager.inner.jobs.lock().insert(job_id, instance.clone());
+            let info = instance.lock().info.clone();
+            if let Some(app) = &app {
+                crate::emit_event(app, "job://started", &info);
+            }
+            manager.record_job_started(&info);
+
+            // 执行记录由作业结算接管（沿用 exec_id），前台守卫不再落账。
+            guard.disarm();
+            let inner = manager.inner;
+            let job_guard = JobFinalizeGuard {
+                inner: inner.clone(),
+                app: app.clone(),
+                exec_id,
+                task_id: ticket.task_id,
                 instance: instance.clone(),
-                temp_dir: temp_dir.clone(),
+                temp_dir,
+                finalized: false,
             };
-            collected
-        };
-        self.inner
-            .jobs
-            .lock()
-            .insert(job_id.clone(), instance.clone());
-        let info = instance.lock().info.clone();
-        if let Some(app) = app {
-            crate::emit_event(app, "job://started", &info);
-        }
-        self.record_job_started(&info);
-
-        // 执行记录由作业结算接管（沿用 exec_id），前台守卫不再落账。
-        guard.disarm();
-        let job_guard = JobFinalizeGuard {
-            inner: self.inner.clone(),
-            app: app.cloned(),
-            exec_id,
-            task_id: ticket.task_id.clone(),
-            instance: instance.clone(),
-            temp_dir,
-            finalized: false,
-        };
-        let inner = self.inner.clone();
-        let app_owned = app.cloned();
-        tokio::spawn(async move {
-            let outcome = match handle.await {
-                Ok(outcome) => outcome,
-                Err(join_error) => Err(AppError::Other(format!(
-                    "命令执行任务异常结束: {}",
-                    join_error
-                ))),
-            };
-            settle_job(inner, app_owned, instance, job_guard, outcome).await;
-        });
-
-        DetachableOutcome::Detached {
-            job: info,
-            output: collected,
-        }
+            tokio::spawn(async move {
+                let outcome = match handle.await {
+                    Ok(outcome) => outcome,
+                    Err(join_error) => Err(AppError::Other(format!(
+                        "命令执行任务异常结束: {}",
+                        join_error
+                    ))),
+                };
+                settle_job(inner, app, instance, job_guard, outcome).await;
+            });
+            DetachableOutcome::Detached { job: info, output }
+        })
+        .await
+        .unwrap_or_else(|e| {
+            DetachableOutcome::Finished(SubmitOutcome::Failed {
+                error: AppError::Other(format!("命令转后台异常结束: {e}")),
+            })
+        })
     }
 
     /// 便捷入口：等价旧 `SshManager::exec_command`（[`DEFAULT_EXEC_TIMEOUT`]
@@ -3353,6 +3288,29 @@ mod tests {
         assert_eq!(out.cancel_reason, Some(CancelReason::Task));
         // 执行记录由作业结算接管：运行表里不留一条永远 Running 的前台记录。
         assert!(mgr.inner.running.lock().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn detachable_preview_preserves_exit_and_does_not_limit_mcp() {
+        let mgr = manager(MockBehavior::ReturnExit("a🙂b", 3));
+        let ticket = CommandTicket::new("s1", "test", CommandSource::Agent).detachable_preview(3);
+        match mgr.submit_detachable(None, ticket, None).await {
+            DetachableOutcome::Finished(SubmitOutcome::Completed { output, exit }) => {
+                assert_eq!(output, crate::util::truncate_output("a🙂b".into(), 3));
+                assert_eq!(exit.code, Some(3));
+            }
+            other => panic!("expected Completed, got {other:?}"),
+        }
+        let ticket = CommandTicket::new("s1", "test", CommandSource::ExternalMcp);
+        match mgr
+            .submit_detachable_with_cancel(None, ticket, None, None)
+            .await
+        {
+            DetachableOutcome::Finished(SubmitOutcome::Completed { output, .. }) => {
+                assert_eq!(output, "a🙂b");
+            }
+            other => panic!("expected Completed, got {other:?}"),
+        }
     }
 
     /// 软超时之内结束：与普通前台命令一模一样，不产生作业。

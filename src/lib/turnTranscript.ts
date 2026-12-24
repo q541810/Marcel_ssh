@@ -15,6 +15,7 @@ import type { AgentMessage, ToolCallInfo } from '@/lib/types';
 import { isTurnStart, segmentTurns } from '@/lib/agentTurnFold';
 import { validateUserInput } from '@/lib/userInput';
 import { SUGGEST_NEXT_TOOL } from '@/lib/suggestNext';
+import { fullOutput } from '@/lib/liveOutputSegments';
 
 /** 一个已结束任务的收尾条信息（按「挂在哪条消息下面」索引）。 */
 export interface TurnFooter {
@@ -217,7 +218,7 @@ export function buildTurnTranscript(turn: readonly AgentMessage[]): string {
         sections.push(callSection(result.toolName, result.arguments));
         const note = toolOutcomeNote(result);
         sections.push(
-          `**工具返回 · ${result.toolName}**${note}\n\n${fenced(result.result)}`,
+          `**工具返回 · ${result.toolName}**${note}\n\n${fenced(fullOutput(result))}`,
         );
         break;
       }

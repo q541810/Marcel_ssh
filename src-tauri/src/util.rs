@@ -12,16 +12,24 @@ pub(crate) fn truncate_output(s: String, max_bytes: usize) -> String {
     if s.len() <= max_bytes {
         return s;
     }
-    // Find the closest valid char boundary <= max_bytes.
-    let mut cut = max_bytes;
+    format_truncated(&s[..output_cut(&s, max_bytes)], s.len())
+}
+
+/// 既适用于整段结果，也适用于流式收集时恰好跨过预算的那一段。
+pub(crate) fn output_cut(s: &str, max_bytes: usize) -> usize {
+    let mut cut = max_bytes.min(s.len());
     while !s.is_char_boundary(cut) && cut > 0 {
         cut -= 1;
     }
+    cut
+}
+
+pub(crate) fn format_truncated(prefix: &str, original_bytes: usize) -> String {
     format!(
         "{}...\n[truncated to {} bytes; original {} bytes]",
-        &s[..cut],
-        cut,
-        s.len()
+        prefix,
+        prefix.len(),
+        original_bytes
     )
 }
 

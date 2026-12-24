@@ -1,5 +1,6 @@
 import { useRef } from 'react';
 import { INNER_FOLLOW_THRESHOLD_PX } from '@/lib/agentScroll';
+import type { OutputPage } from '@/lib/liveOutputSegments';
 import { useIsomorphicLayoutEffect, useStickyFollow } from '@/hooks/useStickyFollow';
 import LiveToolOutput from './LiveToolOutput';
 
@@ -14,19 +15,21 @@ import LiveToolOutput from './LiveToolOutput';
  */
 export default function LiveOutputPanel({
   text,
+  pages,
   executing,
 }: {
   text: string;
+  pages?: readonly OutputPage[];
   executing: boolean;
 }) {
   const { ref, onScroll, follow } = useStickyFollow<HTMLPreElement>(INNER_FOLLOW_THRESHOLD_PX);
   // 渲染期写 ref 是幂等的（同一个 text 再渲染一次结果相同），StrictMode 双渲染安全
-  const shown = useRef(text);
-  if (executing) shown.current = text;
+  const shown = useRef({ text, pages });
+  if (executing) shown.current = { text, pages };
 
   useIsomorphicLayoutEffect(() => {
     if (executing) follow();
-  }, [text, executing, follow]);
+  }, [text, pages, executing, follow]);
 
   return (
     <div className="min-w-0 ml-3 border-l border-edge/50 pl-3 pr-1.5 py-1.5">
@@ -35,7 +38,7 @@ export default function LiveOutputPanel({
         onScroll={onScroll}
         className="text-meta text-fg-secondary whitespace-pre max-h-[120px] max-w-full overflow-x-auto overflow-y-auto font-mono leading-relaxed"
       >
-        <LiveToolOutput text={shown.current} />
+        <LiveToolOutput {...shown.current} />
       </pre>
     </div>
   );

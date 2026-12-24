@@ -33,6 +33,14 @@ use super::ticket::{truncate_display, CancelReason};
 /// 每个作业在内存中保留的最近输出字节数（超出部分仅存磁盘溢出文件）。
 pub(crate) const MAX_RING_BUFFER_BYTES: usize = 128 * 1024;
 
+/// 按原始字节截取末尾。转后台之前超过溢出预算的部分也用同一个窗口。
+pub(super) fn append_ring(ring: &mut VecDeque<u8>, bytes: &[u8]) {
+    let bytes = &bytes[bytes.len().saturating_sub(MAX_RING_BUFFER_BYTES)..];
+    let remove = (ring.len() + bytes.len()).saturating_sub(MAX_RING_BUFFER_BYTES);
+    ring.drain(..remove);
+    ring.extend(bytes);
+}
+
 /// 每个作业磁盘溢出文件的上限。超过它就不再写入（内存尾巴继续滚动），
 /// 超限事实由 [`OutputRead::lossy`] 如实上报。
 ///
@@ -452,17 +460,21 @@ impl JobInstance {
             self.spill_bytes = self.write_spill(bytes);
         }
 
-        for &b in bytes {
-            if self.ring_buffer.len() >= MAX_RING_BUFFER_BYTES {
-                self.ring_buffer.pop_front();
-            }
-            self.ring_buffer.push_back(b);
-        }
+        append_ring(&mut self.ring_buffer, bytes);
 
         self.total_bytes_written += bytes.len();
         self.info.total_output_bytes = self.total_bytes_written;
         self.last_output_at = Some(Instant::now());
         let _ = self.notify_tx.send(self.total_bytes_written);
+    }
+
+    /// 仅用于作业发布前移交前台输出。空洞之后的数据不能再接到文件尾，
+    /// 否则回读时按绝对字节偏移会读到错误位置。
+    pub(super) fn skip_unavailable(&mut self, bytes: usize) {
+        self.spill_abandoned = true;
+        self.ring_buffer.clear();
+        self.total_bytes_written += bytes;
+        self.info.total_output_bytes = self.total_bytes_written;
     }
 
     /// 把一段输出追加进溢出文件，返回文件新增后的总字节数。达到上限或

@@ -80,7 +80,6 @@ describe('agentStreamHandlers', () => {
         messageIndex: 3,
         toolResultCount: 2,
         pendingToolCalls: new Map(),
-        pendingToolArgs: new Map(),
         pendingTextDelta: '',
         pendingThinkingDelta: '',
         pendingToolOutput: new Map(),
@@ -832,6 +831,63 @@ describe('agentStreamHandlers', () => {
   });
 
   describe('handleToolCallDelta', () => {
+    it('完整参数只保留已解析值，迟到的空白和重传不再积累，结果到达后清掉追踪', () => {
+      const handler = mockHandler({ [convId]: [] });
+      const id = 'write';
+      const args = { path: '/tmp/file', content: '中文🙂\n'.repeat(40_000) };
+      handleToolCallStart(handler, taskId, convId, { type: 'toolCallStart', id, name: 'write_file' });
+      const send = (argumentsDelta: string) =>
+        handleToolCallDelta(handler, taskId, convId, { type: 'toolCallDelta', id, argumentsDelta });
+      const json = JSON.stringify(args);
+      send(json.slice(0, -1));
+      const pending = getStreamState(taskId).pendingToolCalls;
+      expect(pending.get(id)?.building?.text.length).toBe(json.length - 1);
+      send('}');
+      send(' ');
+      send(json);
+      expect(pending.get(id)?.building).toBeUndefined();
+      expect(handler._messages[convId][0].toolResult?.arguments).toEqual(args);
+      handleToolResult(handler, taskId, convId, '', makeToolResult({
+        toolCallId: id, toolName: 'write_file', arguments: args,
+      }));
+      expect(pending.size).toBe(0);
+      expect(handler._messages[convId][0].toolResult?.arguments).toEqual(args);
+    });
+
+    it('两个任务的调用 ID 相同，交错到达、清理其中一个也不会误伤另一个', () => {
+      const other = 'other-task';
+      const handler = mockHandler({ [convId]: [], other: [] });
+      const start = { type: 'toolCallStart', id: 'same', name: 'render_html' } as const;
+      const delta = (argumentsDelta: string) => ({ type: 'toolCallDelta', id: 'same', argumentsDelta } as const);
+      try {
+        handleToolCallStart(handler, taskId, convId, start);
+        handleToolCallStart(handler, other, 'other', start);
+        handleToolCallDelta(handler, taskId, convId, delta('{"fragment":"第'));
+        handleToolCallDelta(handler, other, 'other', delta('{"fragment":"另一个"}'));
+        expect(handler._messages.other[0].toolResult?.arguments).toEqual({ fragment: '另一个' });
+        cleanupStreamState(other);
+        handleToolCallDelta(handler, taskId, convId, delta('一个"}'));
+        expect(handler._messages[convId][0].toolResult?.arguments).toEqual({ fragment: '第一个' });
+      } finally {
+        cleanupStreamState(other);
+      }
+    });
+
+    it('卡片已被替换时，权威结果仍释放半截参数，同一调用 ID 可以从头开始', () => {
+      const handler = mockHandler({ [convId]: [] });
+      const start = { type: 'toolCallStart', id: 'tc-1', name: 'bash' } as const;
+      const delta = (argumentsDelta: string) => ({ type: 'toolCallDelta', id: 'tc-1', argumentsDelta } as const);
+      handleToolCallStart(handler, taskId, convId, start);
+      handleToolCallDelta(handler, taskId, convId, delta('{"command":"unfinished'));
+      handler.updateMessages(convId, () => []);
+      handleToolResult(handler, taskId, convId, '', makeToolResult());
+      expect(getStreamState(taskId).pendingToolCalls.size).toBe(0);
+      handleToolCallStart(handler, taskId, convId, start);
+      handleToolCallDelta(handler, taskId, convId, delta('{"command":"pwd"}'));
+      const current = handler._messages[convId].find((row) => row.isExecuting);
+      expect(current?.toolResult?.arguments).toEqual({ command: 'pwd' });
+    });
+
     it('accumulates argument deltas and backfills when JSON is complete', () => {
       const handler = mockHandler({ [convId]: [] });
       handleToolCallStart(handler, taskId, convId, {

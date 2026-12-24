@@ -16,6 +16,7 @@ import {
   attachPlanListener,
   cleanupTaskListeners,
 } from "./agentStreamManager";
+import { flushLeftoverDeltas } from "./agentStreamHandlers";
 import { conversationIsBusy, useConversationStore } from "./conversationStore";
 import { resetAutoContinues } from "./wakeBudget";
 import { isTaskBusy } from "@/lib/agentStatus";
@@ -304,8 +305,8 @@ export function finalizeTaskLocally(
     if (!task || !isTaskBusy(task.status)) continue;
     runningIds.push(id);
     const convStore = useConversationStore.getState();
-    // 顺序：先标记在飞卡片（拆通道之后就拿不到 toolResult 了），再拆通道，
-    // 最后落回合收尾状态。
+    // 先补齐这一帧还没上屏的尾行，再追加中断提示，最后才拆通道。
+    flushLeftoverDeltas(id);
     convStore.markAbortedToolFlags(task.conversationId);
     cleanupTaskListeners(id);
     convStore.clearAllAssistantFlags(task.conversationId);

@@ -624,6 +624,10 @@ impl ToolContext {
                     .await?
             }
         };
+        let output = match ticket.detachable_preview {
+            Some(limit) => truncate_output(output, limit),
+            None => output,
+        };
         Ok(ExecTicketOutcome {
             output,
             was_timeout,

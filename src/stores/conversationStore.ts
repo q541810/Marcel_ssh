@@ -1849,7 +1849,9 @@ export const useConversationStore = create<ConversationState>((set, get) => ({
                   INTERRUPT_NOTICE_SUFFIX[interruptNoticeKind(m.toolResult?.toolName ?? '')];
                 const existing = m.toolResult?.result ?? '';
                 // 已有流式输出时追加，否则整体替换为提示
-                const result = existing ? existing + suffix : suffix.trimStart();
+                const result = existing || m.toolResult?.outputPages?.length
+                  ? existing + suffix
+                  : suffix.trimStart();
                 return {
                   ...m,
                   isExecuting: false,

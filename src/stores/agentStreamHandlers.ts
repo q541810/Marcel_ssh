@@ -9,6 +9,7 @@ import type {
 import { applyCompactionSplice } from './messageConversion';
 import { extractPartialStringField, createJsonStreamTracker, feedJsonChunk, isJsonComplete, type JsonStreamTracker } from '@/lib/partialJson';
 import { toolPartialPreview } from '@/lib/toolCatalog';
+import { appendOutput, type StreamOutput } from '@/lib/liveOutputSegments';
 import { estimateTextTokens } from '@/lib/tokenUsage';
 import { useConversationStore } from './conversationStore';
 import { useTaskStore } from './taskStore';
@@ -178,7 +179,10 @@ export function handleToolCallStart(
 
     // Register the mapping so handleToolResult can find it later
     const streamState = getStreamState(taskId);
-    streamState.pendingToolCalls.set(ev.id, messageId);
+    streamState.pendingToolCalls.set(ev.id, {
+      messageId,
+      building: { text: '', tracker: createJsonStreamTracker(), failed: false, previewAt: 0 },
+    });
     setStreamState(taskId, streamState);
 
     return newMsgs;
@@ -196,49 +200,36 @@ export function handleToolCallDelta(
   ev: { type: 'toolCallDelta'; id: string; argumentsDelta: string },
 ) {
   const streamState = getStreamState(taskId);
-  const pendingMsgId = streamState.pendingToolCalls.get(ev.id);
-  if (!pendingMsgId) return;
+  const call = streamState.pendingToolCalls.get(ev.id);
+  if (!call) return;
 
   streamState.pendingOutputTokens += estimateTextTokens(ev.argumentsDelta);
-  const prev = streamState.pendingToolArgs.get(ev.id) ?? '';
-  const accumulated = prev + ev.argumentsDelta;
-  streamState.pendingToolArgs.set(ev.id, accumulated);
-  setStreamState(taskId, streamState);
+  // 完整参数已经交给卡片，迟到的空白或重传只记用量，不能重新打开预览。
+  const { messageId: pendingMsgId, building } = call;
+  if (!building) return;
+  building.text += ev.argumentsDelta;
 
   // 增量完整性追踪：只扫新增字符，语法完整才值得 JSON.parse 一次。
   // 旧实现在这里对每个 delta 全量 parse（Θ(B²)，长参数流式期间全是
   // 注定失败的 SyntaxError）；150ms 节流只护预览、护不了 parse。
-  let tracker = argTrackers.get(ev.id);
-  if (!tracker) {
-    tracker = { state: createJsonStreamTracker(), decided: null };
-    argTrackers.set(ev.id, tracker);
-  }
-  feedJsonChunk(tracker.state, ev.argumentsDelta);
+  if (!building.failed) feedJsonChunk(building.tracker, ev.argumentsDelta);
 
   let parsed: Record<string, unknown> | null = null;
-  if (tracker.decided === null && isJsonComplete(tracker.state)) {
+  if (!building.failed && isJsonComplete(building.tracker)) {
     try {
-      parsed = JSON.parse(accumulated);
+      parsed = JSON.parse(building.text);
     } catch {
       parsed = null;
     }
     // 「完整但 parse 失败」（坏转义等）同样定局：不再反复 parse，预览
     // 照常走，最终参数由 toolResult 权威收尾。
-    tracker.decided = parsed === null ? 'failed' : 'parsed';
-    // 参数写完（不论能否 parse）：「正在撰写」气泡到此为止，卡片登场。
-    // parsed 的话下面回填参数那一笔会顺带落旗；failed 没有回填，单独落。
-    if (parsed === null) settleComposing(handler, conversationId, pendingMsgId);
-  }
-  if (tracker.decided === 'parsed') {
-    // 完整参数已在到达那一刻发布（末片即时，不受下面 150ms 门影响）。
-    // 之后同 id 再来的尾巴（空白/重传）不回填、不退回预览草稿。
     if (parsed === null) {
-      partialFlushAt.delete(ev.id);
-      return;
+      building.failed = true;
+      settleComposing(handler, conversationId, pendingMsgId);
+    } else {
+      // 审批和命令输出仍需 messageId，原始 JSON 不需要等整轮任务结束才释放。
+      call.building = undefined;
     }
-    partialFlushAt.delete(ev.id);
-  } else if (tracker.decided === 'failed') {
-    parsed = null;
   }
 
   // 长字符串参数（render_html 的 fragment）在整个流式期间 JSON 都不完整，
@@ -248,29 +239,26 @@ export function handleToolCallDelta(
   //（最终完整参数由 parse 成功分支 / toolResult 兜底，不怕丢尾巴）。
   if (parsed === null) {
     const preview = toolPartialPreview(
-      getPendingToolName(handler, conversationId, pendingMsgId) ?? '',
+      getPendingTool(handler, conversationId, pendingMsgId)?.toolName ?? '',
     );
     if (!preview) return;
 
     const now = Date.now();
-    const last = partialFlushAt.get(ev.id) ?? 0;
     // Keep the message list responsive under providers that emit many tiny
     // argument deltas. The first delta is immediate; later updates are
     // leading-edge throttled and the settled tool result supplies the tail.
-    if (now - last < 150) return;
-    const primary = extractPartialStringField(accumulated, preview.primary);
+    if (now - building.previewAt < 150) return;
+    const primary = extractPartialStringField(building.text, preview.primary);
     if (primary === null) return;
-    partialFlushAt.set(ev.id, now);
+    building.previewAt = now;
     const draft: Record<string, unknown> = {};
     for (const field of preview.companions) {
-      const value = extractPartialStringField(accumulated, field);
+      const value = extractPartialStringField(building.text, field);
       if (value !== null) draft[field] = value;
     }
     draft[preview.primary] = primary;
     draft.__streaming = true;
     parsed = draft;
-  } else {
-    partialFlushAt.delete(ev.id);
   }
 
   const finalArgs = parsed;
@@ -283,7 +271,7 @@ export function handleToolCallDelta(
     newMsgs[idx] = {
       ...msg,
       // 完整参数到达 = 撰写结束；partial 预览（__streaming）阶段仍在撰写
-      ...(tracker.decided === 'parsed' ? { isComposing: false } : {}),
+      ...(!call.building ? { isComposing: false } : {}),
       toolResult: { ...msg.toolResult, arguments: finalArgs },
     };
     return newMsgs;
@@ -307,22 +295,21 @@ export function settleComposing(handler: StreamHandler, conversationId: string, 
   });
 }
 
-/** toolCallId → 上次 partial 提取刷新的时间戳（节流用）。 */
-const partialFlushAt: Map<string, number> = new Map();
+/** 参数、增量解析和预览节流共用单次调用的生命周期。不同任务可以使用相同的调用 ID。 */
+interface PendingToolCall {
+  messageId: string;
+  building?: { text: string; tracker: JsonStreamTracker; failed: boolean; previewAt: number };
+}
 
-/** toolCallId → 增量完整性追踪状态与 parse 定局（parsed/failed）。 */
-const argTrackers: Map<string, { state: JsonStreamTracker; decided: 'parsed' | 'failed' | null }> =
-  new Map();
-
-/** 从消息列表反查 pending 工具消息的 toolName。 */
-function getPendingToolName(
+/** 从消息列表反查 pending 工具消息。 */
+function getPendingTool(
   handler: StreamHandler,
   conversationId: string,
   messageId: string,
-): string | undefined {
+): AgentMessage['toolResult'] {
   const msgs = handler.getMessages(conversationId);
   for (let i = msgs.length - 1; i >= 0; i--) {
-    if (msgs[i].id === messageId) return msgs[i].toolResult?.toolName;
+    if (msgs[i].id === messageId) return msgs[i].toolResult;
   }
   return undefined;
 }
@@ -340,9 +327,12 @@ export function handleToolOutput(
 ) {
   if (!chunk) return;
   const state = getStreamState(taskId);
-  const messageId = state.pendingToolCalls.get(toolCallId);
+  const messageId = state.pendingToolCalls.get(toolCallId)?.messageId;
   if (!messageId) return;
-  state.pendingToolOutput.set(messageId, (state.pendingToolOutput.get(messageId) ?? '') + chunk);
+  // 后台窗口可能长时间不跑 rAF。收到时就分页，仍然每帧只提交一次。
+  const previous = state.pendingToolOutput.get(messageId) ?? getPendingTool(handler, conversationId, messageId);
+  if (!previous) return;
+  state.pendingToolOutput.set(messageId, appendOutput(previous, chunk));
   scheduleFlush(handler, taskId, conversationId, '');
 }
 
@@ -354,8 +344,7 @@ interface TaskStreamState {
   assistantMessageId: string | null;
   messageIndex: number;
   toolResultCount: number;
-  pendingToolCalls: Map<string, string>; // toolCallId → message.id
-  pendingToolArgs: Map<string, string>; // toolCallId → accumulated arguments string
+  pendingToolCalls: Map<string, PendingToolCall>;
   // ── rAF-batched delta buffer ──
   // LLM streaming 在高速场景下每秒可能产生几十到上百个 delta，
   // 直接 updateMessages 会触发等量的 React 渲染，配合 react-markdown
@@ -364,7 +353,7 @@ interface TaskStreamState {
   // 用 requestAnimationFrame 把同帧内全部 delta 合并成一次提交。
   pendingTextDelta: string;
   pendingThinkingDelta: string;
-  pendingToolOutput: Map<string, string>;
+  pendingToolOutput: Map<string, StreamOutput>;
   // 攒在帧里的输出 token 估算（三个 delta 通道各自按片估算后累加，flush 时
   // 一次 recordOutputTokens 提交——替代旧的逐 delta 直写 taskStore）。
   pendingOutputTokens: number;
@@ -410,7 +399,6 @@ export function getStreamState(taskId: string): TaskStreamState {
     messageIndex: -1,
     toolResultCount: 0,
     pendingToolCalls: new Map(),
-    pendingToolArgs: new Map(),
     pendingTextDelta: '',
     pendingThinkingDelta: '',
     pendingToolOutput: new Map(),
@@ -434,18 +422,10 @@ export function cleanupStreamState(taskId: string) {
   // 收尾之后不会再有事件来触发 rAF flush，下面直接丢掉缓冲 —— 不补这一笔，
   // 用户会看到刚停下的那个回合在最后一句中途截断（DB 与重新加载都是完整的，
   // 缺的只有界面这句尾巴）。
-  // 放在这里而不是各条收尾路径里：**所有**收尾路径都经过本函数（手动停止 /
-  // 会话断连 / 终态事件 / 启动失败 / 手动压缩），补在别处漏一条就漏一处截断。
-  if (state) flushLeftoverDeltas(taskId, state);
+  // 所有收尾路径都在这里兜底。本地中断还会在写提示前提前提交一次，已清空时无操作。
+  flushLeftoverDeltas(taskId);
   if (state?.flushRafId != null) {
     cancelAnimationFrame(state.flushRafId);
-  }
-  // 清掉本任务未落定 tool call 的 partial 节流时间戳与 parse 追踪，避免 Map 泄漏
-  if (state) {
-    for (const toolCallId of state.pendingToolCalls.keys()) {
-      partialFlushAt.delete(toolCallId);
-      argTrackers.delete(toolCallId);
-    }
   }
   taskStreamState.delete(taskId);
   taskStreamWriters.delete(taskId);
@@ -461,12 +441,14 @@ export function cleanupStreamState(taskId: string) {
 export function markRoundEnded(taskId: string) {
   const state = taskStreamState.get(taskId);
   if (!state) return;
-  flushLeftoverDeltas(taskId, state);
+  flushLeftoverDeltas(taskId);
   state.roundMark = null;
 }
 
 /** 收尾补笔：把缓冲里剩下的 delta 写到它们本就该去的那个对话。 */
-function flushLeftoverDeltas(taskId: string, state: TaskStreamState) {
+export function flushLeftoverDeltas(taskId: string) {
+  const state = taskStreamState.get(taskId);
+  if (!state) return;
   if (!state.pendingTextDelta && !state.pendingThinkingDelta && state.pendingToolOutput.size === 0) return;
   const writer = taskStreamWriters.get(taskId);
   // 没攒过 delta 就没有写入口 —— 也没东西可写。
@@ -515,7 +497,8 @@ export function handleToolResult(
     }
 
     // Try to find the in-progress tool message created by handleToolCallStart
-    const pendingMsgId = streamState.pendingToolCalls.get(tr.toolCallId);
+    const pendingMsgId = streamState.pendingToolCalls.get(tr.toolCallId)?.messageId;
+    streamState.pendingToolCalls.delete(tr.toolCallId);
     if (pendingMsgId) {
       const pendingIdx = newMsgs.findIndex((m) => m.id === pendingMsgId);
       if (pendingIdx !== -1) {
@@ -538,9 +521,6 @@ export function handleToolResult(
             metadata: tr.metadata,
           },
         };
-        streamState.pendingToolCalls.delete(tr.toolCallId);
-        partialFlushAt.delete(tr.toolCallId);
-        argTrackers.delete(tr.toolCallId);
         streamState.assistantMessageId = null;
         streamState.messageIndex = -1;
         streamState.toolResultCount = 0;
@@ -634,11 +614,11 @@ function flushPendingDeltas(
     if (pendingToolOutput.size > 0) {
       for (let i = 0; i < newMsgs.length; i++) {
         const message = newMsgs[i];
-        const chunk = pendingToolOutput.get(message.id);
-        if (chunk && message.toolResult) {
+        const output = pendingToolOutput.get(message.id);
+        if (output && message.toolResult) {
           newMsgs[i] = {
             ...message,
-            toolResult: { ...message.toolResult, result: (message.toolResult.result || '') + chunk },
+            toolResult: { ...message.toolResult, ...output },
           };
         }
       }
@@ -1074,13 +1054,8 @@ function dropRoundPartial(taskId: string, msgs: AgentMessage[]): AgentMessage[] 
     state.roundMark = null;
   }
   if (state.pendingToolCalls.size > 0) {
-    const ids = new Set(state.pendingToolCalls.values());
+    const ids = new Set(Array.from(state.pendingToolCalls.values(), (call) => call.messageId));
     out = out.filter((m) => !ids.has(m.id));
-    for (const toolCallId of state.pendingToolCalls.keys()) {
-      state.pendingToolArgs.delete(toolCallId);
-      partialFlushAt.delete(toolCallId);
-      argTrackers.delete(toolCallId);
-    }
     state.pendingToolCalls.clear();
   }
   if (!findLoadingSkeleton(out)) out = [...out, makeLoadingSkeleton()];
@@ -1395,7 +1370,7 @@ export function handleModelApprovalStart(
 ) {
   handler.updateMessages(conversationId, (convMsgs) => {
     const streamState = getStreamState(taskId);
-    const pendingMsgId = streamState.pendingToolCalls.get(ev.toolCallId);
+    const pendingMsgId = streamState.pendingToolCalls.get(ev.toolCallId)?.messageId;
     if (!pendingMsgId) return convMsgs;
     const idx = convMsgs.findIndex((m) => m.id === pendingMsgId);
     if (idx === -1) return convMsgs;
@@ -1416,7 +1391,7 @@ export function handleModelApprovalDone(
 ) {
   handler.updateMessages(conversationId, (convMsgs) => {
     const streamState = getStreamState(taskId);
-    const pendingMsgId = streamState.pendingToolCalls.get(ev.toolCallId);
+    const pendingMsgId = streamState.pendingToolCalls.get(ev.toolCallId)?.messageId;
     if (!pendingMsgId) return convMsgs;
     const idx = convMsgs.findIndex((m) => m.id === pendingMsgId);
     if (idx === -1) return convMsgs;

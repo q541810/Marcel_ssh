@@ -30,6 +30,7 @@
 //! - 安全：sudo 密码走独立 SSH stdin，不拼入命令、事件或日志。
 
 mod auth_wait;
+mod detachable_output;
 pub(crate) mod executor;
 mod job;
 mod ledger;

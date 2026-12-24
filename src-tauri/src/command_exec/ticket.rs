@@ -101,6 +101,8 @@ pub struct CommandTicket {
     /// 重启后都指不回任何东西，而作业台账要靠它把旧作业认回来。
     pub owner_conversation_id: Option<String>,
     pub streaming: Option<StreamTarget>,
+    /// 可转后台命令只需返回前缀时的字节预算。流式事件与作业回读不受影响。
+    pub(crate) detachable_preview: Option<usize>,
     /// 取消时返回给调用方的错误文案（不同调用方文案不同，保持旧兼容）。
     pub cancelled_message: String,
 }
@@ -123,6 +125,7 @@ impl CommandTicket {
             task_id: None,
             owner_conversation_id: None,
             streaming: None,
+            detachable_preview: None,
             cancelled_message: "命令已取消".to_string(),
         }
     }
@@ -146,6 +149,11 @@ impl CommandTicket {
 
     pub fn timeout(mut self, timeout: Duration) -> Self {
         self.timeout = timeout;
+        self
+    }
+
+    pub(crate) fn detachable_preview(mut self, max_bytes: usize) -> Self {
+        self.detachable_preview = Some(max_bytes);
         self
     }
 

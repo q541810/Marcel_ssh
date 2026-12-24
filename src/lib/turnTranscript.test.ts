@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import type { AgentMessage } from '@/lib/types';
 import { composeUserInput } from '@/lib/userInput';
+import { appendOutput } from '@/lib/liveOutputSegments';
 import {
   buildTurnTranscript,
   formatTurnElapsed,
@@ -159,6 +160,12 @@ describe('formatTurnElapsed', () => {
 });
 
 describe('buildTurnTranscript：整个任务的可复制文本', () => {
+  it('复制包含中断命令的任务时保留所有输出页、末行和中断说明', () => {
+    const text = '开始\n' + '中间🙂\r\n'.repeat(40000) + '末行\n\n[用户中断]';
+    const result = { ...appendOutput({ result: '' }, text), wasAborted: true, success: false };
+    expect(buildTurnTranscript([user('u1'), tool('t1', 'bash', 1, result)])).toContain(text);
+  });
+
   it('按发生顺序包含用户、助手、工具调用与返回', () => {
     const text = buildTurnTranscript([
       user('u1', '看看磁盘'),

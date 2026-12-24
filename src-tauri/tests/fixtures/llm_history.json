@@ -1842,7 +1842,6 @@
             "content": "内容 A\n",
             "toolResult": {
               "toolName": "read_file",
-              "result": "内容 A\n",
               "arguments": {
                 "path": "/a"
               },
@@ -1860,7 +1859,6 @@
             "content": "内容 B\r\n",
             "toolResult": {
               "toolName": "read_file",
-              "result": "内容 B\r\n",
               "arguments": {
                 "path": "/b"
               },
@@ -1984,7 +1982,6 @@
             "content": "[read_file] old content",
             "toolResult": {
               "toolName": "read_file",
-              "result": "[read_file] old content",
               "arguments": {
                 "path": "/old"
               },
@@ -2001,8 +1998,7 @@
             "role": "tool",
             "content": "[bash] 无关联 id 的旧输出",
             "toolResult": {
-              "toolName": "bash",
-              "result": "[bash] 无关联 id 的旧输出"
+              "toolName": "bash"
             },
             "dbId": "t-no-json"
           }
@@ -2737,7 +2733,6 @@
             "content": "B",
             "toolResult": {
               "toolName": "tool_b",
-              "result": "B",
               "arguments": {},
               "toolCallId": "b"
             },
@@ -2753,7 +2748,6 @@
             "content": "A",
             "toolResult": {
               "toolName": "tool_a",
-              "result": "A",
               "arguments": {},
               "toolCallId": "a"
             },

@@ -21,6 +21,7 @@ import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { Simulate } from 'react-dom/test-utils';
 import type { AgentMessage } from '@/lib/types';
+import { appendOutput, SEGMENT_CHARS } from '@/lib/liveOutputSegments';
 import ToolCallCard from '@/components/agent/ToolCallCard';
 import { TRANSIENT_REVEAL_DELAY_MS } from '@/components/agent/TransientReveal';
 
@@ -110,6 +111,21 @@ function advance(ms: number) {
 const panel = () => container?.querySelector<HTMLElement>('.transient-reveal') ?? null;
 
 describe('执行中实时输出的出入场', () => {
+  it('刚好整页时仍显示；追加复用旧页，收起动画保留所有原文', () => {
+    const message = bash('', true);
+    const first = '中'.repeat(SEGMENT_CHARS - 1) + '\n';
+    const output = appendOutput(message.toolResult!, first);
+    mount({ ...message, toolResult: { ...message.toolResult!, ...output } });
+    advance(TRANSIENT_REVEAL_DELAY_MS);
+    const page = panel()?.querySelector('pre span');
+    expect(page?.textContent).toBe(first);
+    const next = appendOutput(output, '第二页🙂\n'.repeat(15000) + '末行');
+    rerender({ ...message, toolResult: { ...message.toolResult!, ...next } });
+    expect(panel()?.querySelector('pre span')).toBe(page);
+    rerender(bash('最终预览', false));
+    expect(panel()?.querySelector('pre')?.textContent).toBe(first + '第二页🙂\n'.repeat(15000) + '末行');
+  });
+
   it('快命令：观望时间内就结束，输出区从头到尾不挂载', () => {
     mount(bash('ok\n', true));
     expect(panel()).toBeNull();
