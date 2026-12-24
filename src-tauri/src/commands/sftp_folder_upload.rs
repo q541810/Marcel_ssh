@@ -6,7 +6,8 @@
 
 use russh_sftp::protocol::OpenFlags;
 use serde_json::json;
-use std::path::Path;
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use tauri::AppHandle;
@@ -77,32 +78,41 @@ where
         .compression_method(zip::CompressionMethod::Deflated)
         .compression_level(Some(compression_level));
 
-    let mut entries: Vec<(String, std::path::PathBuf)> = Vec::new();
-    collect_dir_entries(local_path, "", &mut entries)?;
+    // 只保留本机路径。写入当前条目时再借用相对路径，已处理的路径随迭代释放。
+    let mut entries = Vec::new();
+    collect_dir_entries(local_path, &mut entries)?;
     let total_files = entries.len();
     let mut processed: usize = 0;
 
-    for (rel_path, full_path) in &entries {
+    for full_path in entries {
         if cancelled.load(Ordering::Relaxed) {
             return Err(AppError::Ssh("上传已取消".into()));
         }
+        let rel_path = full_path
+            .strip_prefix(local_path)
+            .map_err(|e| AppError::Ssh(format!("获取本地相对路径失败: {e}")))?;
         if full_path.is_dir() {
             zip_writer
-                .add_directory_from_path(Path::new(rel_path), options)
+                .add_directory_from_path(rel_path, options)
                 .map_err(|e| AppError::Ssh(format!("zip添加目录失败: {e}")))?;
         } else {
-            let mut file = std::fs::File::open(full_path).map_err(|e| {
+            let mut file = std::fs::File::open(&full_path).map_err(|e| {
                 AppError::Ssh(format!("打开本地文件失败 {}: {e}", full_path.display()))
             })?;
             zip_writer
-                .start_file_from_path(Path::new(rel_path), options)
+                .start_file_from_path(rel_path, options)
                 .map_err(|e| AppError::Ssh(format!("zip添加文件失败: {e}")))?;
             std::io::copy(&mut file, &mut zip_writer)
                 .map_err(|e| AppError::Ssh(format!("zip写入文件失败: {e}")))?;
         }
         processed += 1;
         on_progress(processed as u64, total_files as u64);
-        log::debug!("zip打包进度: {}/{} ({})", processed, total_files, rel_path);
+        log::debug!(
+            "zip打包进度: {}/{} ({})",
+            processed,
+            total_files,
+            rel_path.display()
+        );
     }
 
     let mut file = zip_writer
@@ -113,78 +123,54 @@ where
     Ok(file)
 }
 
-fn collect_dir_entries(
+fn local_entries(
     dir: &Path,
-    prefix: &str,
-    entries: &mut Vec<(String, std::path::PathBuf)>,
-) -> Result<(), AppError> {
-    let dir_entries = std::fs::read_dir(dir)
+) -> Result<impl Iterator<Item = Result<std::fs::DirEntry, AppError>>, AppError> {
+    let entries = std::fs::read_dir(dir)
         .map_err(|e| AppError::Ssh(format!("读取本地目录失败 {}: {}", dir.display(), e)))?;
+    Ok(entries.map(|entry| entry.map_err(|e| AppError::Ssh(format!("读取目录条目失败: {}", e)))))
+}
 
-    for entry in dir_entries {
-        let entry = entry.map_err(|e| AppError::Ssh(format!("读取目录条目失败: {}", e)))?;
-        let name = entry.file_name().to_string_lossy().to_string();
-        let full_path = entry.path();
-        let rel_path = if prefix.is_empty() {
-            name.clone()
-        } else {
-            format!("{}/{}", prefix, name)
-        };
-
+fn collect_dir_entries(dir: &Path, entries: &mut Vec<PathBuf>) -> Result<(), AppError> {
+    for entry in local_entries(dir)? {
+        let entry = entry?;
         let file_type = entry
             .file_type()
             .map_err(|e| AppError::Ssh(format!("获取文件类型失败: {}", e)))?;
 
         if file_type.is_dir() {
-            entries.push((format!("{}/", rel_path), full_path.clone()));
-            collect_dir_entries(&full_path, &rel_path, entries)?;
+            let full_path = entry.path();
+            entries.push(full_path.clone());
+            collect_dir_entries(&full_path, entries)?;
         } else if file_type.is_file() {
-            entries.push((rel_path, full_path));
+            entries.push(entry.path());
         }
     }
-
     Ok(())
 }
 
-fn collect_local_top_level_names(dir: &Path) -> Result<Vec<String>, AppError> {
-    let entries = std::fs::read_dir(dir)
-        .map_err(|e| AppError::Ssh(format!("读取本地目录失败 {}: {}", dir.display(), e)))?;
-    let mut names = Vec::new();
-    for entry in entries {
-        let entry = entry.map_err(|e| AppError::Ssh(format!("读取目录条目失败: {}", e)))?;
-        names.push(entry.file_name().to_string_lossy().to_string());
+fn local_folder_is_empty(dir: &Path) -> Result<bool, AppError> {
+    // 仍检查每个条目的读取错误，不为判空保留整份文件名。
+    let mut empty = true;
+    for entry in local_entries(dir)? {
+        entry?;
+        empty = false;
     }
-    Ok(names)
+    Ok(empty)
 }
 
-async fn collect_remote_top_level_names(
-    sftp: &russh_sftp::client::SftpSession,
-    remote_path: &str,
-) -> Result<Vec<String>, AppError> {
-    let mut dir = sftp
-        .read_dir(remote_path)
-        .await
-        .map_err(|e| AppError::Ssh(format!("读取远端目录失败: {}", e)))?;
-    let mut names = Vec::new();
-    while let Some(entry) = dir.next() {
-        let name = entry.file_name();
-        if name == "." || name == ".." {
-            continue;
-        }
-        names.push(name);
-    }
-    Ok(names)
-}
-
-fn find_name_collisions(local_names: &[String], remote_names: &[String]) -> Vec<String> {
-    let remote_set: std::collections::HashSet<&String> = remote_names.iter().collect();
-    let mut collisions: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
-    for name in local_names {
-        if remote_set.contains(name) {
-            collisions.insert(name.clone());
+fn find_name_collisions(
+    mut local: HashSet<String>,
+    remote: impl Iterator<Item = String>,
+) -> Vec<String> {
+    let mut collisions = Vec::new();
+    for name in remote {
+        if name != "." && name != ".." && local.remove(&name) {
+            collisions.push(name);
         }
     }
-    collisions.into_iter().collect()
+    collisions.sort_unstable();
+    collisions
 }
 
 /// 文件夹上传编排（`sftp_upload_folder_stream` 命令的实现主体，薄壳留在
@@ -228,12 +214,16 @@ pub(super) async fn upload_folder_stream(
     check_cancelled(&cancel_rx, "上传已取消")?;
 
     if flat {
-        let local_names = collect_local_top_level_names(local)?;
+        let local_names = local_entries(local)?
+            .map(|entry| Ok(entry?.file_name().to_string_lossy().into_owned()))
+            .collect::<Result<HashSet<_>, AppError>>()?;
         let sftp_check = state.ssh_manager.open_sftp(&session_id).await?;
-        let remote_names = collect_remote_top_level_names(&sftp_check, &remote_path).await;
+        let remote = sftp_check
+            .read_dir(&remote_path)
+            .await
+            .map_err(|e| AppError::Ssh(format!("读取远端目录失败: {}", e)))?;
         drop(sftp_check);
-        let remote_names = remote_names?;
-        let collisions = find_name_collisions(&local_names, &remote_names);
+        let collisions = find_name_collisions(local_names, remote.map(|entry| entry.file_name()));
         if !collisions.is_empty() {
             return Err(AppError::Ssh(format!(
                 "远端目录已存在同名条目：{}，请先处理后再上传",
@@ -255,7 +245,7 @@ pub(super) async fn upload_folder_stream(
     // 非 0 退出，整条 `&&` 链当场断掉——连目标目录都不会建（用户看到「上传失败」
     // 却也不知道其实什么都没传）。这里直接跳过 zip / 上传 / 解压：
     // 非 flat 模式只需在远端建出这个空目录；flat 模式目标目录已存在，无事可做。
-    if collect_local_top_level_names(local)?.is_empty() {
+    if local_folder_is_empty(local)? {
         if !flat {
             // 用 OK 标记判定成功：exec_simple 对非零退出码也返回 Ok(output)，
             // 只看是否 Err 会把「权限不足」当成功。
@@ -438,12 +428,66 @@ pub(super) async fn upload_folder_stream(
 
 #[cfg(test)]
 mod tests {
-    use super::{find_name_collisions, folder_upload_percent};
+    use super::{
+        find_name_collisions, folder_upload_percent, local_folder_is_empty, zip_local_folder,
+    };
+    use std::io::Read;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    #[test]
+    fn zip_stream_preserves_paths_contents_progress_and_cancel() {
+        let source = tempfile::tempdir().unwrap();
+        let root = source.path().join(".");
+        assert!(local_folder_is_empty(&root).unwrap());
+        std::fs::create_dir_all(root.join("文件 夹/🙂")).unwrap();
+        let bytes: Vec<_> = (0..=255u8).cycle().take(131073).collect();
+        std::fs::write(root.join("文件 夹/.数据"), &bytes).unwrap();
+        assert!(!local_folder_is_empty(&root).unwrap());
+        let cancelled = AtomicBool::new(false);
+        let mut progress = vec![];
+        let file =
+            zip_local_folder(&root, 6, &cancelled, |n, total| progress.push((n, total))).unwrap();
+        assert_eq!(progress, [(1, 3), (2, 3), (3, 3)]);
+        let mut archive = zip::ZipArchive::new(file).unwrap();
+        assert_eq!(archive.len(), 3);
+        assert_eq!(archive.by_index(0).unwrap().name(), "文件 夹/");
+        assert!(archive.by_name("文件 夹/🙂/").unwrap().is_dir());
+        let mut actual = vec![];
+        archive
+            .by_name("文件 夹/.数据")
+            .unwrap()
+            .read_to_end(&mut actual)
+            .unwrap();
+        assert_eq!(actual, bytes);
+        let result = zip_local_folder(&root, 6, &cancelled, |n, _| {
+            assert_eq!(n, 1);
+            cancelled.store(true, Ordering::Relaxed);
+        });
+        assert!(result.is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn zip_opens_native_filename_and_skips_symlinks() {
+        use std::os::unix::{ffi::OsStrExt, fs::symlink};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(std::ffi::OsStr::from_bytes(b"a\xff"));
+        std::fs::write(&path, b"original").unwrap();
+        symlink(&path, dir.path().join("link")).unwrap();
+        let file = zip_local_folder(dir.path(), 6, &AtomicBool::new(false), |_, _| {}).unwrap();
+        let mut archive = zip::ZipArchive::new(file).unwrap();
+        assert_eq!(archive.len(), 1);
+        let mut data = vec![];
+        archive
+            .by_name("a\u{fffd}")
+            .unwrap()
+            .read_to_end(&mut data)
+            .unwrap();
+        assert_eq!(data, b"original");
+    }
 
     #[test]
     fn anonymous_zip_is_ready_to_stream_and_supports_cancellation() {
-        use std::sync::atomic::AtomicBool;
-
         let source = tempfile::tempdir().unwrap();
         std::fs::write(source.path().join("test.txt"), b"hello").unwrap();
         let pack =
@@ -474,36 +518,23 @@ mod tests {
     }
 
     #[test]
-    fn finds_no_collision_when_disjoint() {
-        let local = vec!["a.txt".to_string(), "lib".to_string()];
-        let remote = vec!["b.txt".to_string(), "doc".to_string()];
-        assert!(find_name_collisions(&local, &remote).is_empty());
-    }
-
-    #[test]
-    fn detects_file_and_dir_name_collisions() {
-        let local = vec!["a.txt".to_string(), "lib".to_string(), "c.png".to_string()];
-        let remote = vec!["lib".to_string(), "c.png".to_string(), "other".to_string()];
-        let collisions = find_name_collisions(&local, &remote);
-        assert_eq!(collisions, vec!["c.png".to_string(), "lib".to_string()]);
-    }
-
-    #[test]
-    fn collision_list_is_sorted_and_deduped() {
-        let local = vec![
-            "z.txt".to_string(),
-            "z.txt".to_string(),
-            "a.txt".to_string(),
-        ];
-        let remote = vec!["a.txt".to_string(), "z.txt".to_string()];
-        let collisions = find_name_collisions(&local, &remote);
-        assert_eq!(collisions, vec!["a.txt".to_string(), "z.txt".to_string()]);
-    }
-
-    #[test]
-    fn handles_empty_inputs() {
-        assert!(find_name_collisions(&[], &[]).is_empty());
-        assert!(find_name_collisions(&["a.txt".to_string()], &[]).is_empty());
-        assert!(find_name_collisions(&[], &["a.txt".to_string()]).is_empty());
+    fn collisions_are_sorted_unique_and_ignore_special_entries() {
+        let check = |local: &[&str], remote: &[&str]| {
+            find_name_collisions(
+                local.iter().map(|s| s.to_string()).collect(),
+                remote.iter().map(|s| s.to_string()),
+            )
+        };
+        assert!(check(&[], &[]).is_empty());
+        assert!(check(&["a.txt"], &[]).is_empty());
+        assert!(check(&[], &["a.txt"]).is_empty());
+        assert!(check(&["a.txt", "lib"], &["b.txt", "doc"]).is_empty());
+        assert_eq!(
+            check(
+                &["z.txt", "z.txt", "lib", ".", ".."],
+                &["z.txt", "lib", "other", "lib", ".", ".."]
+            ),
+            ["lib", "z.txt"]
+        );
     }
 }
