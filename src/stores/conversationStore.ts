@@ -10,6 +10,7 @@ import type { AgentCompactResult } from '@/lib/tauri';
 import { getErrorMessage } from '@/lib/errors';
 import { validateUserInput } from '@/lib/userInput';
 import { createHistorySnapshot, type HistorySnapshot } from '@/lib/historySnapshot';
+import { messageMatchesId } from '@/lib/messageId';
 import type { ForkAnchorRef } from '@/lib/forkConversation';
 import {
   storedMessageToAgentMessage,
@@ -25,6 +26,7 @@ import { isTaskBusy } from '@/lib/agentStatus';
 import { withTailTurnState } from '@/lib/agentTurnFold';
 import {
   coverageForDisplayResult,
+  isHistoryCheckpoint,
   mergeCompleteActiveWithCurrent,
   prependStoredPage,
   MESSAGE_PAGE_SIZE,
@@ -194,11 +196,11 @@ let syncActiveGeneration = 0;
  *  恰好同值的概念：这里管一次 IPC 取多少条，那边管一次多展示多少条。 */
 const EARLIER_PAGE_SIZE = MESSAGE_PAGE_SIZE;
 
-/** 归档翻页的在飞标记：同一会话滚动连触发时同一锚点只发一次请求。 */
-const earlierLoadsInFlight: Set<string> = new Set();
+/** 滚动和撤回查找历史共用同一个翻页请求，等待前一页真正并入消息后再找下一页。 */
+const earlierLoadsInFlight = new Map<string, Promise<void>>();
 const truncationsInFlight = new Set<string>();
 
-/** 翻页依赖旧游标，撤回依赖旧下标，两者提交前都不能裁掉前缀。 */
+/** 翻页游标和撤回目标提交前都不能被闲置回收裁掉。 */
 export function conversationHistoryInFlight(id: string): boolean {
   return earlierLoadsInFlight.has(id) || truncationsInFlight.has(id);
 }
@@ -520,30 +522,21 @@ export const useConversationStore = create<ConversationState>((set, get) => ({
     if (current.length === 0) return;
     const oldest = current[0];
     if (!oldest.dbId) return; // 只有实时骨架时由续派补历史，不能把临时 id 当数据库游标。
-    // 在飞防抖：滚动连触发时同一锚点只发一次请求，避免并发拉出重复页
-    if (earlierLoadsInFlight.has(conversationId)) return;
-    earlierLoadsInFlight.add(conversationId);
+    const pending = earlierLoadsInFlight.get(conversationId);
+    if (pending) return pending;
     const oldestMessageId = oldest.dbId;
 
-    try {
-      const { messages: earlierStored, hasMore } = await tauri.agentLoadEarlierMessages(
-        conversationId,
-        oldestMessageId,
-        EARLIER_PAGE_SIZE,
-      );
-      if (earlierStored.length === 0) {
-        set((state) => ({
-          hasEarlierMessages: { ...state.hasEarlierMessages, [conversationId]: false },
-          historyCoverage: state.historyCoverage[conversationId] === 'partial'
-            ? { ...state.historyCoverage, [conversationId]: 'complete' as const }
-            : state.historyCoverage,
-        }));
-        return;
-      }
-      const earlierMsgs = clearIntermediateReasoning(earlierStored.map(storedMessageToAgentMessage));
+    const load = tauri.agentLoadEarlierMessages(
+      conversationId,
+      oldestMessageId,
+      EARLIER_PAGE_SIZE,
+    ).then(({ messages: earlierStored, hasMore }) => {
       const existing = get().messages[conversationId] || [];
+      // 等待期间可能因重开对话或发送补齐而换了页首。旧页不能跨过缺口拼到新窗口。
+      if (existing[0]?.dbId !== oldestMessageId) return;
       const page = prependStoredPage(earlierStored, existing, storedMessageToAgentMessage);
       if (!page.added) {
+        // 锚点失效也会返回空页，不能据此断定部分历史已补齐。
         set({ hasEarlierMessages: { ...get().hasEarlierMessages, [conversationId]: false } });
         return;
       }
@@ -553,7 +546,7 @@ export const useConversationStore = create<ConversationState>((set, get) => ({
       }
       set((state) => {
         const wasPartial = state.historyCoverage[conversationId] === 'partial';
-        const completedActive = wasPartial && !earlierMsgs.some((m) => m.compaction?.status === 'done');
+        const completedActive = wasPartial && (!hasMore || merged.some(isHistoryCheckpoint));
         return {
           messages: {
             ...state.messages,
@@ -569,11 +562,13 @@ export const useConversationStore = create<ConversationState>((set, get) => ({
             : state.historyCoverage,
         };
       });
-    } catch (err) {
+    }).catch((err) => {
       console.error('[conversationStore] loadEarlierHistory failed:', err);
-    } finally {
+    }).finally(() => {
       earlierLoadsInFlight.delete(conversationId);
-    }
+    });
+    earlierLoadsInFlight.set(conversationId, load);
+    return load;
   },
 
   renameConversation: async (conversationId: string, title: string) => {
@@ -1058,13 +1053,17 @@ export const useConversationStore = create<ConversationState>((set, get) => ({
   rollbackToMessage: async (conversationId: string, messageId: string) => {
     const hadConversation = !!get().conversations[conversationId];
     let msgs = get().messages[conversationId] || [];
-    let index = msgs.findIndex((m) => m.id === messageId);
+    let index = msgs.findIndex((m) => messageMatchesId(m, messageId));
     // 目标不在当前活跃切片中：逐页补齐更早历史再寻找（归档现在是真分页，
     // 一次补页未必能覆盖目标所在位置）
-    while (index < 0 && get().hasEarlierMessages[conversationId]) {
+    // 若目标就是页首，先取回上一页，避免截断后连向前翻的游标也一起消失。
+    while (index <= 0 && get().hasEarlierMessages[conversationId]) {
+      const cursor = msgs[0]?.dbId;
+      if (!cursor) break;
       await get().loadEarlierHistory(conversationId);
       msgs = get().messages[conversationId] || [];
-      index = msgs.findIndex((m) => m.id === messageId);
+      index = msgs.findIndex((m) => messageMatchesId(m, messageId));
+      if (msgs[0]?.dbId === cursor) break; // 读取失败或空页，不能原地循环
     }
     if (index < 0) {
       throw new Error('消息不存在');
@@ -1087,12 +1086,24 @@ export const useConversationStore = create<ConversationState>((set, get) => ({
     // 删除或断线清理过的缓存不能被迟到结果重建；草稿是否仍可恢复由其 owner 判定。
     // 只依据明确的「存在 → 移除」，兼容只有消息缓存的旧调用。
     if (!hadConversation || get().conversations[conversationId]) {
-      set((state) => ({
-        messages: {
-          ...state.messages,
-          [conversationId]: (state.messages[conversationId] || []).slice(0, index),
-        },
-      }));
+      set((state) => {
+        // 后端截断期间可能向前翻了页，也可能重开对话把临时 id 换成了落库 id。
+        // 只按同一条消息重新定位；新窗口已经没有它时不能按旧下标再截一次。
+        const current = state.messages[conversationId];
+        const cut = current?.findIndex((row) =>
+          messageMatchesId(row, target.id) || (!!target.dbId && messageMatchesId(row, target.dbId)),
+        );
+        if (cut == null || cut < 0) return state;
+        const remaining = current.slice(0, cut);
+        // 撤回到压缩卡之前时，尚未翻到的归档重新成为活跃历史。
+        const needsPrefix = state.hasEarlierMessages[conversationId] && !remaining.some(isHistoryCheckpoint);
+        return {
+          messages: { ...state.messages, [conversationId]: remaining },
+          historyCoverage: needsPrefix
+            ? { ...state.historyCoverage, [conversationId]: 'partial' as const }
+            : state.historyCoverage,
+        };
+      });
 
       // 仅当后端按快照调整过 plan 时同步 UI；旧数据无快照则不动 plan
       if (truncateResult.planAdjusted) {

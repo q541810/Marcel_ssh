@@ -1691,6 +1691,43 @@ describe('conversationStore', () => {
       expect(agentLoadEarlierMessages).toHaveBeenCalledWith('conv-1', 'anchor', 50);
     });
 
+    it('正在翻页时撤回页首消息，共用上一页的读取且保留继续翻页的游标', async () => {
+      seedArchivedConversation();
+      const get = useConversationStore.getState;
+      let finish!: () => void;
+      agentLoadEarlierMessages.mockImplementationOnce(() => new Promise((resolve) => {
+        finish = () => resolve({ messages: [storedMsg('previous', '保留')], hasMore: true });
+      }));
+      agentTruncateConversation.mockResolvedValueOnce({ deletedMessages: 1 });
+      const page = get().loadEarlierHistory('conv-1');
+      const rollback = get().rollbackToMessage('conv-1', 'anchor');
+      finish();
+      await Promise.all([page, rollback]);
+      expect(agentLoadEarlierMessages).toHaveBeenCalledTimes(1);
+      expect(get().messages['conv-1'].map((m) => m.id)).toEqual(['previous']);
+      expect(get().hasEarlierMessages['conv-1']).toBe(true);
+      expect(get().historyCoverage['conv-1']).toBe('partial');
+    });
+
+    it.each([true, false])('撤回期间重载对话，按数据库身份定位，不会重复截断（仍有目标 %s）', async (stillPresent) => {
+      const get = useConversationStore.getState;
+      useConversationStore.setState({
+        messages: { 'conv-1': [makeMessage({ id: 'keep' }), makeMessage({ id: 'live', dbId: 'saved' })] },
+        hasEarlierMessages: { 'conv-1': false },
+      });
+      let finish!: () => void;
+      agentTruncateConversation.mockImplementationOnce(() => new Promise((resolve) => {
+        finish = () => resolve({ deletedMessages: 1 });
+      }));
+      const rollback = get().rollbackToMessage('conv-1', 'live');
+      const earlier = ['prefix', 'keep'].map((id) => makeMessage({ id, dbId: id }));
+      const target = makeMessage({ id: 'saved', dbId: 'saved' });
+      get().updateConversationMessages('conv-1', () => stillPresent ? [...earlier, target] : earlier);
+      finish();
+      await rollback;
+      expect(get().messages['conv-1']).toEqual(earlier);
+    });
+
     it('rollbackToMessage 逐页补齐深档消息后能撤回', async () => {
       seedArchivedConversation();
       // 两页归档，目标在第二页
@@ -2008,7 +2045,10 @@ describe('conversationStore', () => {
       expect(agentLoadFullActiveMessages).toHaveBeenCalledTimes(1);
     });
 
-    it('部分活跃段翻到起点后标为完整，归档仍有后续时发送不再补读', async () => {
+    it.each([
+      { boundary: '完成的压缩卡', row: stored('db-1', '【上下文已压缩】\n\n摘要', 'system'), hasMore: true },
+      { boundary: '对话开头', row: stored('db-1', '最早消息'), hasMore: false },
+    ])('部分活跃段翻到$boundary后标为完整，发送不再补读', async ({ row, hasMore }) => {
       useConversationStore.setState({
         conversations: {
           'conv-1': { id: 'conv-1', connectionId: 'conn-1', title: '长会话', createdAt: '', updatedAt: '' },
@@ -2018,15 +2058,79 @@ describe('conversationStore', () => {
         hasEarlierMessages: { 'conv-1': true },
         activeConversationId: 'conv-1',
       });
-      agentLoadEarlierMessages.mockResolvedValue({
-        messages: [stored('db-1', '活跃段开头')],
-        hasMore: true,
-      });
+      agentLoadEarlierMessages.mockResolvedValueOnce({ messages: [row], hasMore });
       await useConversationStore.getState().loadEarlierHistory('conv-1');
       expect(useConversationStore.getState().historyCoverage['conv-1']).toBe('complete');
+      expect(useConversationStore.getState().hasEarlierMessages['conv-1']).toBe(hasMore);
 
       await useConversationStore.getState().prepareHistorySnapshot('conv-1');
       expect(agentLoadFullActiveMessages).not.toHaveBeenCalled();
+    });
+
+    it('用户正文提到压缩不算到达边界，翻到系统压缩卡后再撤回到归档需要补齐前缀', async () => {
+      const get = useConversationStore.getState;
+      useConversationStore.setState({
+        messages: { 'conv-1': [makeMessage({ id: 'tail', dbId: 'tail' })] },
+        historyCoverage: { 'conv-1': 'partial' },
+        hasEarlierMessages: { 'conv-1': true },
+      });
+      const before = stored('before', '之前的消息');
+      agentLoadEarlierMessages
+        .mockResolvedValueOnce({ messages: [stored('quote', '【上下文已压缩】这是什么意思？')], hasMore: true })
+        .mockResolvedValueOnce({
+          messages: [before, stored('undo', '撤回我'), stored('card', '【上下文已压缩】\n\n摘要', 'system')],
+          hasMore: true,
+        });
+      await get().loadEarlierHistory('conv-1');
+      expect(get().historyCoverage['conv-1']).toBe('partial');
+      await get().loadEarlierHistory('conv-1');
+      expect(get().historyCoverage['conv-1']).toBe('complete');
+
+      agentTruncateConversation.mockResolvedValueOnce({ deletedMessages: 4 });
+      await get().rollbackToMessage('conv-1', 'undo');
+      agentLoadFullActiveMessages.mockResolvedValueOnce({ messages: [stored('first', '最早'), before], hasEarlier: false });
+      const snapshot = await get().prepareHistorySnapshot('conv-1');
+      expect(snapshot.entries.map((entry) => entry.kind === 'stored' && entry.id)).toEqual(['first', 'before']);
+    });
+
+    it('锚点失效返回空页时停止翻页，发送前仍用数据库确认完整历史', async () => {
+      const get = useConversationStore.getState;
+      useConversationStore.setState({
+        messages: { 'conv-1': [makeMessage({ id: 'gone', dbId: 'gone' })] },
+        historyCoverage: { 'conv-1': 'partial' },
+        hasEarlierMessages: { 'conv-1': true },
+      });
+      agentLoadEarlierMessages.mockResolvedValueOnce({ messages: [], hasMore: false });
+      await get().loadEarlierHistory('conv-1');
+      expect(get().hasEarlierMessages['conv-1']).toBe(false);
+      agentLoadFullActiveMessages.mockResolvedValueOnce({ messages: [stored('current', '当前消息')], hasEarlier: false });
+      const snapshot = await get().prepareHistorySnapshot('conv-1');
+      expect(snapshot.entries).toMatchObject([{ kind: 'stored', id: 'current' }]);
+    });
+
+    it('发送已补齐活跃段后，旧翻页结果不覆盖仍可翻阅归档的标记', async () => {
+      const get = useConversationStore.getState;
+      const tail = stored('tail', '末尾');
+      const mid = stored('mid', '中间');
+      useConversationStore.setState({
+        messages: { 'conv-1': [storedMessageToAgentMessage(tail)] },
+        historyCoverage: { 'conv-1': 'partial' },
+        hasEarlierMessages: { 'conv-1': true },
+      });
+      let finish!: () => void;
+      agentLoadEarlierMessages.mockImplementationOnce(() => new Promise((resolve) => {
+        finish = () => resolve({ messages: [mid], hasMore: true });
+      }));
+      const page = get().loadEarlierHistory('conv-1');
+      agentLoadFullActiveMessages.mockResolvedValueOnce({
+        messages: [stored('card', '【上下文已压缩】\n\n摘要', 'system'), mid, tail],
+        hasEarlier: true,
+      });
+      await get().prepareHistorySnapshot('conv-1');
+      finish();
+      await page;
+      expect(get().messages['conv-1'].map((row) => row.id)).toEqual(['card', 'mid', 'tail']);
+      expect(get().hasEarlierMessages['conv-1']).toBe(true);
     });
   });
 });

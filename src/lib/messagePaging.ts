@@ -16,6 +16,11 @@ export function coverageForDisplayResult(activeTruncated: boolean | undefined): 
   return activeTruncated ? 'partial' : 'complete';
 }
 
+/** 与后端历史投影一致。只有已完成的系统压缩卡能划出归档边界。 */
+export function isHistoryCheckpoint(message: AgentMessage): boolean {
+  return message.role === 'system' && message.compaction?.status === 'done';
+}
+
 /**
  * 将数据库读出的完整活跃段与当前界面尾部合并。
  *

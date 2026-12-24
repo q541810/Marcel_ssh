@@ -1,4 +1,4 @@
-import { MESSAGE_PAGE_SIZE } from '@/lib/messagePaging';
+import { isHistoryCheckpoint, MESSAGE_PAGE_SIZE } from '@/lib/messagePaging';
 import type { AgentMessage } from '@/lib/types';
 import { useAgentQueueStore } from './agentQueueStore';
 import {
@@ -66,7 +66,11 @@ export function initConversationCache(): () => void {
       } else {
         patch.messages[id] = rows.slice(count);
         patch.hasEarlierMessages[id] = true;
-        patch.historyCoverage[id] = 'partial';
+        // 只裁掉压缩卡之前的归档时，活跃段仍然完整。实时卡没有 dbId，
+        // 此时再补读反而会把数据库里的同一张卡拼进来。
+        if (state.historyCoverage[id] !== 'complete' || !patch.messages[id].some(isHistoryCheckpoint)) {
+          patch.historyCoverage[id] = 'partial';
+        }
       }
     }
     idle = nextIdle;

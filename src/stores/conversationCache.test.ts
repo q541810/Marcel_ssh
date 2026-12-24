@@ -8,8 +8,15 @@ import { mapJob, useJobStore } from './jobStore';
 import { useAgentQueueStore } from './agentQueueStore';
 import { draftKeyFor, resetAgentDrafts, useAgentDraftStore } from './agentDraftStore';
 import { storedMessageToAgentMessage } from './messageConversion';
+import { useSessionStore } from './sessionStore';
+import { sessionConversationBindingManager } from './sessionConversationBindingManager';
+import { cleanupStreamState, handleCompactionDone, handleCompactionStart } from './agentStreamHandlers';
+import { createDefaultStreamHandler } from './storeStreamAdapter';
 
 const api = vi.hoisted(() => ({
+  agentListConversationsByConnection: vi.fn(),
+  agentStartTask: vi.fn<typeof import('@/lib/tauri').agentStartTask>(),
+  agentCompactConversation: vi.fn<typeof import('@/lib/tauri').agentCompactConversation>(),
   agentLoadActiveMessages: vi.fn(),
   agentLoadFullActiveMessages: vi.fn(),
   agentLoadEarlierMessages: vi.fn(),
@@ -17,6 +24,12 @@ const api = vi.hoisted(() => ({
   agentLoadPlansByConversation: vi.fn(async () => []),
 }));
 vi.mock('@/lib/tauri', () => api);
+vi.mock('@/components/terminal/TerminalInstanceManager', () => ({ terminalInstanceManager: {} }));
+vi.mock('./agentStreamManager', () => ({
+  attachStreamListener: vi.fn(),
+  attachPlanListener: vi.fn(),
+  cleanupTaskListeners: vi.fn(),
+}));
 
 const now = '2026-01-01T00:00:00Z';
 const get = useConversationStore.getState;
@@ -44,9 +57,31 @@ function seed(id: string, count = 1, parentConversationId?: string) {
   return rows;
 }
 
+/** 同一台机器再开一个标签，自动分配到之前闲置的对话，走复用缓存的路径。 */
+async function reconnectIdleConversation(id: string) {
+  seed('other');
+  useConversationStore.setState({
+    activeConversationId: 'other',
+    activeConversationBySession: { first: 'other' },
+  });
+  tick();
+  tick();
+  const session = { connectionId: 'host', configId: 'host', status: 'connected' as const, createdAt: now };
+  useSessionStore.setState({
+    activeSessionId: 'second',
+    sessions: { first: { ...session, id: 'first' }, second: { ...session, id: 'second' } },
+  });
+  api.agentListConversationsByConnection.mockResolvedValueOnce(Object.values(get().conversations));
+  expect(await sessionConversationBindingManager.onSessionConnected('host', 'second')).toBe(id);
+  expect(get().activeConversationId).toBe(id);
+  expect(get().messages[id]).toHaveLength(MESSAGE_PAGE_SIZE);
+}
+
 beforeEach(() => {
   vi.useFakeTimers();
-  vi.clearAllMocks();
+  vi.resetAllMocks();
+  api.agentLoadPlansByConversation.mockResolvedValue([]);
+  useSessionStore.setState(useSessionStore.getInitialState());
   useConversationStore.setState(useConversationStore.getInitialState());
   useTaskStore.setState(useTaskStore.getInitialState());
   useJobStore.setState(useJobStore.getInitialState());
@@ -106,6 +141,58 @@ describe('闲置对话回收', () => {
     api.agentLoadFullActiveMessages.mockResolvedValueOnce({ messages: history(id, count), hasEarlier: false });
     expect(await get().prepareHistorySnapshot(id)).toEqual(snapshot);
     expect(get().messages[id][count]).toBe(live);
+  });
+
+  it.each(['发送', '压缩'])('重绑后只翻了一页，%s前仍要补齐尚未看到的活跃历史', async (action) => {
+    const id = 'mixed';
+    const stored = history(id, MESSAGE_PAGE_SIZE * 4 + 1);
+    seed(id, stored.length);
+    get().appendMessages(id, [{ id: 'error', role: 'system', content: 'LLM 错误：网络中断', timestamp: now }]);
+    await reconnectIdleConversation(id);
+    const end = stored.length - MESSAGE_PAGE_SIZE + 1;
+    api.agentLoadEarlierMessages.mockResolvedValueOnce({
+      messages: stored.slice(end - MESSAGE_PAGE_SIZE, end), hasMore: true,
+    });
+    await get().loadEarlierHistory(id);
+    api.agentLoadFullActiveMessages.mockResolvedValueOnce({ messages: stored, hasEarlier: false });
+    if (action === '发送') {
+      await useTaskStore.getState().startTask('second', '继续', 'host');
+    } else {
+      api.agentCompactConversation.mockResolvedValueOnce({
+        compacted: true, summary: '摘要', shadowedMessages: stored.length, shadowedTokens: 5000,
+        attempted: true, reason: null, tailDbId: stored[end].id,
+      });
+      await get().compactConversation(id);
+    }
+    const snapshot = action === '发送'
+      ? api.agentStartTask.mock.calls[0][4]
+      : api.agentCompactConversation.mock.calls[0][1];
+    expect(snapshot.entries.filter((e) => e.kind === 'stored').map((e) => e.id))
+      .toEqual(stored.map((row) => row.id));
+    expect(snapshot.entries[stored.length]).toMatchObject({ kind: 'transient', message: { content: 'LLM 错误：网络中断' } });
+  });
+
+  it.each([0, 2])('手动压缩后又落库 %i 条，回收归档再重绑发送时只有一张摘要卡', async (count) => {
+    const id = 'compressed';
+    const rows = seed(id, MESSAGE_PAGE_SIZE * 3);
+    const handler = createDefaultStreamHandler();
+    handleCompactionStart(handler, 'manual', id, { type: 'compactionStart', trigger: 'manual' });
+    handleCompactionDone(handler, 'manual', id, {
+      type: 'compactionDone', summary: '摘要', shadowedMessages: rows.length, shadowedTokens: 5000,
+      tailDbId: rows[rows.length - 1].dbId!,
+    });
+    cleanupStreamState('manual');
+    const tail = history(id, count).map((m) => ({ ...m, id: 'after-' + m.id }));
+    get().appendMessages(id, tail.map(storedMessageToAgentMessage));
+    await reconnectIdleConversation(id);
+    const before = get().messages[id];
+    const card = { ...history(id, 1)[0], id: 'card', role: 'system', content: '【上下文已压缩】\n\n摘要' };
+    api.agentLoadFullActiveMessages.mockResolvedValueOnce({ messages: [card, ...tail], hasEarlier: true });
+    await useTaskStore.getState().startTask('second', '继续', 'host');
+    expect(get().messages[id].filter((m) => m.compaction?.status === 'done')).toHaveLength(1);
+    expect(get().messages[id].slice(0, before.length)).toEqual(before);
+    expect(get().hasEarlierMessages[id]).toBe(true);
+    expect(api.agentLoadFullActiveMessages).not.toHaveBeenCalled();
   });
 
   it('实时尾部超过一页也留一条翻页锚点，并保留已收到落库事件的中断输出', () => {
@@ -187,5 +274,42 @@ describe('闲置对话回收', () => {
     await Promise.all([page, rollback]);
     expect(get().messages.page).toHaveLength(2);
     expect(get().messages.rollback).toEqual([b[0]]);
+  });
+
+  it.each(['先翻页', '先撤回'])('同一对话%s返回，重新发送不丢前缀和未落库消息', async (order) => {
+    const id = 'race';
+    const stored = history(id, 4);
+    seed(id, stored.length);
+    const keep: AgentMessage = { id: 'live', role: 'assistant', content: '现场输出', timestamp: now };
+    const target: AgentMessage = { id: 'local', role: 'user', content: '重新提问', timestamp: now };
+    const tail: AgentMessage = { ...keep, id: 'reply', content: '应当撤回' };
+    get().updateConversationMessages(id, () => [storedMessageToAgentMessage(stored[3]), keep, target, tail]);
+    useConversationStore.setState({ historyCoverage: { [id]: 'partial' }, hasEarlierMessages: { [id]: true } });
+    let finishPage!: () => void;
+    let finishRollback!: () => void;
+    api.agentLoadEarlierMessages.mockImplementationOnce(() => new Promise((resolve) => {
+      finishPage = () => resolve({ messages: stored.slice(0, 3), hasMore: false });
+    }));
+    api.agentTruncateConversation.mockImplementationOnce(() => new Promise((resolve) => {
+      finishRollback = () => resolve({ deletedMessages: 2 });
+    }));
+    const page = get().loadEarlierHistory(id);
+    const rollback = get().rollbackToMessage(id, target.id);
+    if (order === '先翻页') {
+      finishPage();
+      await page;
+      finishRollback();
+    } else {
+      finishRollback();
+      await rollback;
+      finishPage();
+    }
+    await Promise.all([page, rollback]);
+    expect(get().messages[id]).toEqual([...stored.map(storedMessageToAgentMessage), keep]);
+    expect(get().historyCoverage[id]).toBe('complete');
+    await useTaskStore.getState().startTask('second', '新问题', 'host', undefined, undefined, { conversationId: id });
+    const sent = api.agentStartTask.mock.calls[0][4].entries;
+    expect(sent.map((entry) => entry.kind === 'stored' ? entry.id : entry.message.content))
+      .toEqual([...stored.map((m) => m.id), keep.content, '新问题', '']);
   });
 });
