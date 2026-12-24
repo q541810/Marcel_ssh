@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import {
+  BackgroundLog,
   HIBERNATE_AFTER_MS,
   PendingOutput,
   packSnapshot,
@@ -43,6 +44,51 @@ describe('shouldHibernate', () => {
   it('刚被切走的标签从切走那刻起算，不看更早的输出', () => {
     expect(shouldHibernate({ ...base, hiddenSince: base.now - 1 })).toBe(false);
   });
+
+  it('低速日志只让隐藏够久的大回滚额外休眠', () => {
+    const log = { ...base, lastActivityAt: base.now, slowLog: true, scrollbackCells: 800_000 };
+    expect(shouldHibernate(log)).toBe(true);
+    expect(shouldHibernate({ ...log, visible: true })).toBe(false);
+    expect(shouldHibernate({ ...log, scrollbackCells: 0 })).toBe(false);
+    expect(shouldHibernate({ ...log, hiddenSince: base.hiddenSince + 1 })).toBe(false);
+    expect(shouldHibernate({ ...log, slowLog: false })).toBe(false);
+  });
+});
+
+describe('BackgroundLog', () => {
+  it('只在持续观察后、完整换行处放行彩色日志，停更后回到静默规则', () => {
+    const log = new BackgroundLog();
+    for (let i = 0; i < 15; i++) {
+      expect(log.observe('\x1b[32m完成 🚀\x1b[0m\r\n', i * 1000)).toBe(true);
+    }
+    expect(log.isSlowLog(14_999)).toBe(false);
+    log.observe('分段', 15_000);
+    expect(log.isSlowLog(15_000)).toBe(false);
+    log.observe('输出\r\n', 15_100);
+    expect(log.isSlowLog(15_100)).toBe(true);
+    expect(log.isSlowLog(20_100)).toBe(false);
+  });
+
+  it.each(['\x1b[6n', '\x1b[?1049h', '\x1b[', '\r进度', '\x9b2J', '\n'.repeat(33), 'x'.repeat(8193)])(
+    '遇到控制序列或突发大量输出时，须重新观察（样例 %#）',
+    (data) => {
+      const log = new BackgroundLog();
+      log.observe('开始\n', 0);
+      expect(log.observe(data, 15_000)).toBe(false);
+      log.observe('恢复\n', 20_000);
+      expect(log.isSlowLog(20_000)).toBe(false);
+      log.observe('正常\n', 35_000);
+      expect(log.isSlowLog(35_000)).toBe(true);
+    },
+  );
+
+  it('一段时间内累计太多小块或字符也不休眠', () => {
+    const log = new BackgroundLog();
+    for (let i = 0; i < 32; i++) expect(log.observe('.', i)).toBe(true);
+    expect(log.observe('\n', 100)).toBe(false);
+    expect(log.observe('x'.repeat(6000), 5000)).toBe(true);
+    expect(log.observe('y'.repeat(3000), 5500)).toBe(false);
+  });
 });
 
 describe('PendingOutput', () => {
@@ -61,6 +107,14 @@ describe('PendingOutput', () => {
     const pending = new PendingOutput();
     pending.push('');
     expect(pending.isEmpty).toBe(true);
+  });
+
+  it('短小的输出也不会积攒成几十万个待回放块', () => {
+    const pending = new PendingOutput();
+    for (let i = 0; i < 4096; i++) pending.push('a');
+    expect(pending.needsWake).toBe(true);
+    expect(pending.take().join('')).toBe('a'.repeat(4096));
+    expect(pending.needsWake).toBe(false);
   });
 });
 

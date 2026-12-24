@@ -26,6 +26,58 @@ export const PENDING_WAKE_CHARS = 1024 * 1024;
 /** 扫描间隔与大缓冲静默窗口对齐，以免总在周期性日志刚写完时扫描。 */
 export const HIBERNATE_SWEEP_MS = LARGE_BUFFER_QUIET_MS;
 
+// 低速日志按 5 秒一段计数。限制块数和行数，避免把大量短行或逐字刷新的程序当作低速日志。
+const LOG_WINDOW_CHARS = 8 * 1024;
+const LOG_WINDOW_CHUNKS = 32;
+const LOG_WINDOW_LINES = 32;
+
+// 只放行普通文本、制表、换行和完整的 SGR 配色。遇到查询、切屏、光标移动或半截
+// 控制序列，交回 xterm 处理。不能把可能等待终端应答的指令留在休眠队列里。
+// eslint-disable-next-line no-control-regex
+const OTHER_CONTROLS = /(?!\t|\r\n|\n|\x1b\[[0-9;:]*m)\p{Cc}/u;
+
+/** 只记后台流量和换行边界，不另存终端文本。 */
+export class BackgroundLog {
+  private windowStart = -Infinity;
+  private chars = 0;
+  private chunks = 0;
+  private lines = 0;
+  private slowSince?: number;
+  private lastLineAt = -Infinity;
+
+  /** 返回 false 时，已经因低速日志休眠的终端也要立刻恢复解析。 */
+  observe(text: string, now: number): boolean {
+    if (now - this.windowStart >= HIBERNATE_SWEEP_MS || now < this.windowStart) {
+      this.windowStart = now;
+      this.chars = this.chunks = this.lines = 0;
+    }
+    this.chars += text.length;
+    this.chunks++;
+    if (this.chars <= LOG_WINDOW_CHARS && this.chunks <= LOG_WINDOW_CHUNKS) {
+      for (let i = text.indexOf('\n'); i >= 0; i = text.indexOf('\n', i + 1)) {
+        if (++this.lines > LOG_WINDOW_LINES) break;
+      }
+      if (this.lines <= LOG_WINDOW_LINES && !OTHER_CONTROLS.test(text)) {
+        this.slowSince ??= now;
+        this.lastLineAt = text.endsWith('\n') ? now : -Infinity;
+        return true;
+      }
+    }
+    this.slowSince = undefined;
+    return false;
+  }
+
+  /** 已停更的走原静默规则。仍在输出时，至少连续观察 15 秒，且只在换行处冻结。 */
+  isSlowLog(now: number): boolean {
+    return (
+      this.slowSince !== undefined &&
+      now - this.slowSince >= RELEASE_RENDERER_AFTER_MS &&
+      now >= this.lastLineAt &&
+      now - this.lastLineAt < LARGE_BUFFER_QUIET_MS
+    );
+  }
+}
+
 export interface HibernationCandidate {
   /** 当前是否在屏幕上显示。 */
   visible: boolean;
@@ -37,13 +89,15 @@ export interface HibernationCandidate {
   lastActivityAt: number;
   /** 当前回滚区的格子数，不含屏上内容。 */
   scrollbackCells: number;
+  slowLog?: boolean;
   now: number;
 }
 
-/** 大回滚每格 12 字节，遇到日志间歇就压缩；持续刷屏时仍由原终端解析。 */
+/** 大回滚每格 12 字节。低速日志多等到隐藏满一分钟，持续刷屏时仍由原终端解析。 */
 export function shouldHibernate(c: HibernationCandidate): boolean {
   if (c.visible || !c.awake) return false;
   if (c.scrollbackCells * 12 >= LARGE_SCROLLBACK_BYTES) {
+    if (c.slowLog && c.now - c.hiddenSince >= HIBERNATE_AFTER_MS) return true;
     return (
       c.now - c.hiddenSince >= RELEASE_RENDERER_AFTER_MS &&
       c.now - c.lastActivityAt >= LARGE_BUFFER_QUIET_MS
@@ -72,6 +126,11 @@ export class PendingOutput {
     return this.total;
   }
 
+  /** 很多细碎的小块也会占内存，切回时逐块回放还会拖慢首次输入。 */
+  get needsWake(): boolean {
+    return this.total > PENDING_WAKE_CHARS || this.chunks.length >= 4096;
+  }
+
   get isEmpty(): boolean {
     return this.chunks.length === 0;
   }
@@ -85,41 +144,4 @@ export class PendingOutput {
   }
 }
 
-/** 打包后的快照。`raw` 只在运行环境没有 CompressionStream 时出现。 */
-export type PackedSnapshot =
-  | { kind: 'gzip'; bytes: Uint8Array }
-  | { kind: 'raw'; bytes: Uint8Array };
-
-function hasCompressionStreams(): boolean {
-  return (
-    typeof CompressionStream !== 'undefined' &&
-    typeof DecompressionStream !== 'undefined'
-  );
-}
-
-async function pipeThrough(
-  bytes: Uint8Array,
-  transform: CompressionStream | DecompressionStream,
-): Promise<Uint8Array> {
-  const stream = new Blob([bytes as BlobPart]).stream().pipeThrough(transform);
-  return new Uint8Array(await new Response(stream).arrayBuffer());
-}
-
-/** 把序列化文本压成字节。失败时退回未压缩的 UTF-8，不丢快照。 */
-export async function packSnapshot(text: string): Promise<PackedSnapshot> {
-  const raw = new TextEncoder().encode(text);
-  if (!hasCompressionStreams()) return { kind: 'raw', bytes: raw };
-  try {
-    return { kind: 'gzip', bytes: await pipeThrough(raw, new CompressionStream('gzip')) };
-  } catch {
-    return { kind: 'raw', bytes: raw };
-  }
-}
-
-export async function unpackSnapshot(packed: PackedSnapshot): Promise<string> {
-  const bytes =
-    packed.kind === 'gzip'
-      ? await pipeThrough(packed.bytes, new DecompressionStream('gzip'))
-      : packed.bytes;
-  return new TextDecoder().decode(bytes);
-}
+export { packSnapshot, unpackSnapshot, type PackedSnapshot } from './textSnapshot';

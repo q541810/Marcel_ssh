@@ -15,8 +15,8 @@ import {
   createRemoteScrollForwarder,
 } from '@/lib/terminalScrollGesture';
 import {
+  BackgroundLog,
   HIBERNATE_SWEEP_MS,
-  PENDING_WAKE_CHARS,
   RELEASE_RENDERER_AFTER_MS,
   PendingOutput,
   packSnapshot,
@@ -43,6 +43,9 @@ interface SleepState {
    */
   viewportY: number | null;
   pending: PendingOutput;
+  /** 低速日志进入休眠后继续观察，突然刷屏或进入交互程序时恢复解析。 */
+  log?: BackgroundLog;
+  resumeRequested: boolean;
   /** 序列化文本；gzip 完成前用它，完成后置 null。 */
   text: string | null;
   packed: PackedSnapshot | null;
@@ -83,6 +86,7 @@ export interface TerminalInstance {
   visible: boolean;
   hiddenSince: number;
   lastActivityAt: number;
+  backgroundLog?: BackgroundLog;
   sleep: SleepState | null;
   /** 正在进行的休眠冻结流程；唤醒要先等它落定。 */
   hibernating: Promise<boolean> | null;
@@ -436,10 +440,17 @@ class TerminalInstanceManager {
     const sleep = instance.sleep;
     if (sleep) {
       sleep.pending.push(text);
-      if (sleep.pending.chars > PENDING_WAKE_CHARS) {
-        void this.wake(instance.id);
+      if (sleep.resumeRequested) return;
+      if (sleep.pending.needsWake || sleep.log?.observe(text, instance.lastActivityAt) === false) {
+        sleep.resumeRequested = true;
+        // 写屏障还没结束时直接放弃冻结，避免刚压完又解压。
+        if (!instance.terminal) void this.wake(instance.id);
       }
       return;
+    }
+    if (!instance.visible) {
+      instance.backgroundLog ??= new BackgroundLog();
+      instance.backgroundLog.observe(text, instance.lastActivityAt);
     }
     instance.terminal?.write(text);
   }
@@ -482,7 +493,11 @@ class TerminalInstanceManager {
     instance.visible = visible;
     instance.container.style.display = visible ? 'block' : 'none';
     if (!visible) return;
-    if (instance.sleep) void this.wake(sessionId);
+    instance.backgroundLog = undefined;
+    if (instance.sleep) {
+      instance.sleep.resumeRequested = true;
+      void this.wake(sessionId);
+    }
     // 冻结屏障未完成时 sleep 和原终端同时存在，切回会取消冻结，仍须给原终端装画布。
     this.ensureRenderer(instance);
   }
@@ -517,12 +532,12 @@ class TerminalInstanceManager {
    * 以下情况不休眠（返回 false）：正在显示、调试虚拟会话、处于备用屏幕
    * （vim / tmux / htop 的画面序列化不回来）、有选区（休眠会丢掉它）。
    */
-  hibernate(sessionId: string): Promise<boolean> {
+  hibernate(sessionId: string, log?: BackgroundLog): Promise<boolean> {
     const instance = this.instances.get(sessionId);
     if (!instance) return Promise.resolve(false);
     if (instance.hibernating) return instance.hibernating;
     if (!this.canHibernate(instance)) return Promise.resolve(false);
-    const run = this.freeze(instance).finally(() => {
+    const run = this.freeze(instance, log).finally(() => {
       instance.hibernating = null;
     });
     instance.hibernating = run;
@@ -537,7 +552,7 @@ class TerminalInstanceManager {
     return !terminal.hasSelection();
   }
 
-  private async freeze(instance: TerminalInstance): Promise<boolean> {
+  private async freeze(instance: TerminalInstance, log?: BackgroundLog): Promise<boolean> {
     const terminal = instance.terminal;
     const serializeAddon = instance.serializeAddon;
     if (!terminal || !serializeAddon) return false;
@@ -549,6 +564,8 @@ class TerminalInstanceManager {
       rows: terminal.rows,
       viewportY: null,
       pending: new PendingOutput(),
+      log,
+      resumeRequested: false,
       text: null,
       packed: null,
     };
@@ -575,7 +592,7 @@ class TerminalInstanceManager {
     if (!stillOurs) return false; // 期间被销毁 / 被唤醒，那边已经接管了善后
 
     // 冻结期间状态可能变了：被切到前台、进了备用屏幕、用户选中了文字。
-    if (!flushed || !this.canHibernateAfterFlush(instance, terminal)) {
+    if (!flushed || sleep.resumeRequested || !this.canHibernateAfterFlush(instance, terminal)) {
       this.abortFreeze(instance, terminal, sleep);
       return false;
     }
@@ -662,6 +679,7 @@ class TerminalInstanceManager {
     }
     for (const chunk of sleep.pending.take()) terminal.write(chunk);
     instance.sleep = null;
+    instance.backgroundLog = undefined;
     instance.lastActivityAt = Date.now();
     // 积压触发的后台唤醒也有一段缓冲时间，避免刚恢复就再次压缩。
     if (!instance.visible) instance.hiddenSince = instance.lastActivityAt;
@@ -675,6 +693,7 @@ class TerminalInstanceManager {
       if (!instance.visible && instance.renderer && now - instance.hiddenSince >= RELEASE_RENDERER_AFTER_MS) {
         this.releaseRenderer(instance);
       }
+      const log = instance.backgroundLog?.isSlowLog(now) ? instance.backgroundLog : undefined;
       if (
         shouldHibernate({
           visible: instance.visible,
@@ -682,11 +701,12 @@ class TerminalInstanceManager {
           scrollbackCells: terminal.cols * terminal.buffer.active.baseY,
           hiddenSince: instance.hiddenSince,
           lastActivityAt: instance.lastActivityAt,
+          slowLog: !!log,
           now,
         })
       ) {
         // 逐个等待写屏障，避免多个大缓冲同一批冻结，期间新来的输出仍能阻止下一个休眠。
-        await this.hibernate(instance.id);
+        await this.hibernate(instance.id, log);
       }
     }
   }

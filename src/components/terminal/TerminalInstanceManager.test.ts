@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 /**
  * 休眠 / 唤醒的编排测试。xterm 换成一个最小替身：write 异步入队（和真的一样，
@@ -396,6 +396,101 @@ describe('休眠期间的状态与事件', () => {
     mgr.destroy('s1');
     expect(h.unsubscribed).toContain(eventName('s1'));
     expect(mgr.has('s1')).toBe(false);
+  });
+});
+
+describe('后台低速日志', () => {
+  beforeEach(() => {
+    vi.useFakeTimers({ toFake: ['Date', 'setInterval', 'clearInterval'] });
+  });
+  afterEach(() => {
+    mgr.destroyAll();
+    vi.useRealTimers();
+  });
+
+  function logSession(id: string) {
+    const inst = mgr.create(id);
+    const term = lastTerm();
+    term.buffer.active.baseY = 10000;
+    term.buffer.active.viewportY = 120;
+    return { inst, term };
+  }
+
+  async function streamMinute(id: string) {
+    for (let i = 0; i < 60; i++) {
+      emit(id, '日志 ' + i + '\r\n');
+      await vi.advanceTimersByTimeAsync(1000);
+    }
+  }
+
+  it('每秒一行也会释放大回滚，切回先还原视口再按原顺序补齐新日志', async () => {
+    const { inst, term } = logSession('slow');
+    await streamMinute('slow');
+    expect(term.disposed).toBe(true);
+    expect(inst.terminal).toBeNull();
+    emit('slow', '中文');
+    emit('slow', ' 🚀\r\n');
+    expect(mgr.isDormant('slow')).toBe(true);
+    mgr.setVisible('slow', true);
+    await mgr.wake('slow');
+    await settle();
+    const history = Array.from({ length: 60 }, (_, i) => '日志 ' + i + '\r\n').join('');
+    expect(lastTerm().scrolls).toEqual([{ line: 120, contentAtCall: history }]);
+    expect(lastTerm().content).toBe(history + '中文 🚀\r\n');
+  });
+
+  it('高速输出、选区、备用屏幕和前台仍由原终端解析', async () => {
+    logSession('fast');
+    logSession('selection').term.selection = true;
+    logSession('vim').term.buffer.active.type = 'alternate';
+    logSession('front');
+    mgr.setVisible('front', true);
+    for (let i = 0; i < 70; i++) {
+      emit('fast', 'x'.repeat(3000) + '\n');
+      for (const id of ['selection', 'vim', 'front']) emit(id, 'log\n');
+      await vi.advanceTimersByTimeAsync(1000);
+    }
+    for (const term of FakeTerminal.all) expect(term.disposed).toBe(false);
+  });
+
+  it.each(['\x1b[6n', '\x1b[?1049h', 'x'.repeat(9000)])(
+    '低速日志转为查询、全屏程序或刷屏后立即在后台恢复解析（样例 %#）',
+    async (data) => {
+      const { inst, term } = logSession('slow');
+      await streamMinute('slow');
+      expect(mgr.isDormant('slow')).toBe(true);
+      emit('slow', '后续\n');
+      emit('slow', data);
+      await vi.waitFor(() => expect(inst.terminal).not.toBeNull());
+      await settle();
+      expect(inst.renderer).toBeUndefined();
+      expect(lastTerm().content).toBe(term.content + '后续\n' + data);
+      lastTerm().buffer.active.baseY = 10000;
+      for (let i = 0; i < 30; i++) {
+        emit('slow', 'log\n');
+        await vi.advanceTimersByTimeAsync(1000);
+      }
+      expect(mgr.isDormant('slow')).toBe(false);
+    },
+  );
+
+  it('冻结屏障期间收到查询，原终端继续工作，不丢信号也不重建实例', async () => {
+    const { inst, term } = logSession('slow');
+    const start = inst.hiddenSince;
+    for (let i = 0; i < 60; i++) {
+      vi.setSystemTime(start + i * 1000);
+      emit('slow', 'log\n');
+    }
+    vi.setSystemTime(start + 60_000);
+    const freeze = mgr.sweepIdle();
+    expect(inst.sleep).not.toBeNull();
+    emit('slow', '\x1b[6n');
+    emit('slow', 'more');
+    await freeze;
+    await settle();
+    expect(inst.terminal).toBe(term);
+    expect(term.content).toBe('log\n'.repeat(60) + '\x1b[6nmore');
+    expect(term.disposed).toBe(false);
   });
 });
 
