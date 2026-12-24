@@ -37,7 +37,7 @@ pub async fn agent_start_task(
     // 在后端投影，不把仅落库的内部补问混入此前不可见的实时历史。
     let history = state
         .conversation_db
-        .resolve_llm_history(&conversation_id, &history_snapshot)
+        .resolve_owned_llm_history(&conversation_id, history_snapshot)
         .map_err(|error| AppError::Agent(format!("读取会话历史失败：{error}")))?;
     let spec = AgentSpec {
         #[cfg(target_os = "android")]

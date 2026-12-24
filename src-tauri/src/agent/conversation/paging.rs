@@ -7,7 +7,8 @@
 use rusqlite::{Connection, OptionalExtension, Result as RusqliteResult};
 
 use super::messages::{
-    messages_select_columns, ActiveMessagesResult, MessageWindowResult, MESSAGES_COLUMNS,
+    messages_select_columns, read_message_page, ActiveMessagesResult, MessageWindowResult,
+    MESSAGES_COLUMNS,
 };
 use super::ConversationDb;
 
@@ -38,7 +39,11 @@ impl ConversationDb {
         let Some((created_at, rowid)) =
             Self::message_position(&conn, conversation_id, after_message_id)?
         else {
-            return Ok(MessageWindowResult { messages: vec![], has_earlier: false, has_later: false });
+            return Ok(MessageWindowResult {
+                messages: vec![],
+                has_earlier: false,
+                has_later: false,
+            });
         };
         let mut stmt = conn.prepare(&format!(
             "SELECT {} FROM messages
@@ -48,18 +53,22 @@ impl ConversationDb {
              LIMIT ?4",
             messages_select_columns()
         ))?;
-        let mut messages = stmt
-            .query_map(
-                rusqlite::params![conversation_id, created_at, rowid, limit as i64 + 1],
-                Self::map_stored_message,
-            )?
-            .collect::<RusqliteResult<Vec<_>>>()?;
-        let has_later = messages.len() > limit;
-        if has_later {
-            messages.truncate(limit);
-        }
+        let (messages, has_later) = read_message_page(
+            stmt.query(rusqlite::params![
+                conversation_id,
+                created_at,
+                rowid,
+                limit as i64 + 1
+            ])?,
+            limit,
+            Self::map_stored_message,
+        )?;
         let has_earlier = true; // 当前结果一定在 after_message_id 之后。
-        Ok(MessageWindowResult { messages, has_earlier, has_later })
+        Ok(MessageWindowResult {
+            messages,
+            has_earlier,
+            has_later,
+        })
     }
 
     /// 搜索定位：以命中行为锚点，取其之前 `before_limit` 行与之后 `after_limit` 行。
@@ -75,7 +84,11 @@ impl ConversationDb {
         let Some((created_at, rowid)) =
             Self::message_position(&conn, conversation_id, anchor_message_id)?
         else {
-            return Ok(MessageWindowResult { messages: vec![], has_earlier: false, has_later: false });
+            return Ok(MessageWindowResult {
+                messages: vec![],
+                has_earlier: false,
+                has_later: false,
+            });
         };
 
         let mut before_stmt = conn.prepare(&format!(
@@ -86,16 +99,16 @@ impl ConversationDb {
              LIMIT ?4",
             messages_select_columns()
         ))?;
-        let mut before = before_stmt
-            .query_map(
-                rusqlite::params![conversation_id, created_at, rowid, before_limit as i64 + 1],
-                Self::map_stored_message,
-            )?
-            .collect::<RusqliteResult<Vec<_>>>()?;
-        let has_earlier = before.len() > before_limit;
-        if has_earlier {
-            before.truncate(before_limit);
-        }
+        let (mut before, has_earlier) = read_message_page(
+            before_stmt.query(rusqlite::params![
+                conversation_id,
+                created_at,
+                rowid,
+                before_limit as i64 + 1
+            ])?,
+            before_limit,
+            Self::map_stored_message,
+        )?;
         before.reverse();
 
         let anchor = conn.query_row(
@@ -115,20 +128,24 @@ impl ConversationDb {
              LIMIT ?4",
             messages_select_columns()
         ))?;
-        let mut after = after_stmt
-            .query_map(
-                rusqlite::params![conversation_id, created_at, rowid, after_limit as i64 + 1],
-                Self::map_stored_message,
-            )?
-            .collect::<RusqliteResult<Vec<_>>>()?;
-        let has_later = after.len() > after_limit;
-        if has_later {
-            after.truncate(after_limit);
-        }
+        let (after, has_later) = read_message_page(
+            after_stmt.query(rusqlite::params![
+                conversation_id,
+                created_at,
+                rowid,
+                after_limit as i64 + 1
+            ])?,
+            after_limit,
+            Self::map_stored_message,
+        )?;
         let mut messages = before;
         messages.push(anchor);
         messages.extend(after);
-        Ok(MessageWindowResult { messages, has_earlier, has_later })
+        Ok(MessageWindowResult {
+            messages,
+            has_earlier,
+            has_later,
+        })
     }
 
     /// 界面首次展示专用：只取活跃段的末尾一页，探针多取一条判断活跃段是否截尾。
@@ -145,48 +162,42 @@ impl ConversationDb {
         let probe_limit = (limit as i64).saturating_add(1);
         let columns = messages_select_columns();
 
-        let mut positioned = if let Some((_, cp_created_at, cp_rowid)) = &checkpoint {
-            conn.prepare(&format!(
-                "SELECT {columns}, rowid, created_at
+        let positioned_row = |row: &rusqlite::Row<'_>| {
+            Ok((
+                row.get::<_, i64>(MESSAGES_COLUMNS.len())?,
+                row.get::<_, String>(MESSAGES_COLUMNS.len() + 1)?,
+                Self::map_stored_message(row)?,
+            ))
+        };
+        let (mut positioned, active_truncated) =
+            if let Some((_, cp_created_at, cp_rowid)) = &checkpoint {
+                let mut stmt = conn.prepare(&format!(
+                    "SELECT {columns}, rowid, created_at
                  FROM messages
                  WHERE conversation_id = ?1
                    AND (created_at > ?2 OR (created_at = ?2 AND rowid >= ?3))
                  ORDER BY created_at DESC, rowid DESC
                  LIMIT ?4"
-            ))?
-            .query_map(
-                rusqlite::params![conversation_id, cp_created_at, cp_rowid, probe_limit],
-                |row| {
-                    Ok((
-                        row.get::<_, i64>(MESSAGES_COLUMNS.len())?,
-                        row.get::<_, String>(MESSAGES_COLUMNS.len() + 1)?,
-                        Self::map_stored_message(row)?,
-                    ))
-                },
-            )?
-            .collect::<RusqliteResult<Vec<_>>>()?
-        } else {
-            conn.prepare(&format!(
-                "SELECT {columns}, rowid, created_at
+                ))?;
+                let rows = stmt.query(rusqlite::params![
+                    conversation_id,
+                    cp_created_at,
+                    cp_rowid,
+                    probe_limit
+                ])?;
+                read_message_page(rows, limit, positioned_row)?
+            } else {
+                let mut stmt = conn.prepare(&format!(
+                    "SELECT {columns}, rowid, created_at
                  FROM messages
                  WHERE conversation_id = ?1
                  ORDER BY created_at DESC, rowid DESC
                  LIMIT ?2"
-            ))?
-            .query_map(rusqlite::params![conversation_id, probe_limit], |row| {
-                Ok((
-                    row.get::<_, i64>(MESSAGES_COLUMNS.len())?,
-                    row.get::<_, String>(MESSAGES_COLUMNS.len() + 1)?,
-                    Self::map_stored_message(row)?,
-                ))
-            })?
-            .collect::<RusqliteResult<Vec<_>>>()?
-        };
+                ))?;
+                let rows = stmt.query(rusqlite::params![conversation_id, probe_limit])?;
+                read_message_page(rows, limit, positioned_row)?
+            };
 
-        let active_truncated = positioned.len() > limit;
-        if active_truncated {
-            positioned.truncate(limit);
-        }
         positioned.reverse();
 
         let has_earlier = if let Some((first_rowid, first_created_at, _)) = positioned.first() {

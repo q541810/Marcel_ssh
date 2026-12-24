@@ -18,7 +18,18 @@ export function parseMarkdown(rawText: string) {
   const text = normalizeMathDelimiters(rawText);
   // runSync 必须显式带上 file：transformer（如 autolinkRepair）要从 file.value
   // 读原文；只传树的话 file 是空的，插件会被静默跳过。
-  return processor.runSync(processor.parse(text), text);
+  const tree = processor.runSync(processor.parse(text), text);
+  // 中文链接修复等插件已经用完源码坐标。渲染、搜索高亮和复制只读节点内容，
+  // 不必把每个节点的起止行列再跨线程复制并留在消息缓存里。
+  const pending: Array<typeof tree | (typeof tree.children)[number]> = [tree];
+  while (pending.length) {
+    const node = pending.pop()!;
+    delete node.position;
+    if ('children' in node) {
+      for (const child of node.children) pending.push(child);
+    }
+  }
+  return tree;
 }
 
 export type MarkdownTree = ReturnType<typeof parseMarkdown>;

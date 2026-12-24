@@ -13,6 +13,13 @@ function compiled(text: string) {
 }
 
 describe('worker Markdown parity and safety', () => {
+  it('完成链接修复后才移除坐标，表格、链接和高亮代码跨线程后仍与同步渲染一致', () => {
+    const text = '| 文件 | 地址 |\n| --- | --- |\n| **配置** | https://example.com/（说明） |\n\n```ts\nconst x = 1;\n```';
+    const tree = structuredClone(parseMarkdown(text));
+    expect(JSON.stringify(tree)).not.toContain('"position":');
+    expect(renderToStaticMarkup(<Markdown rehypePlugins={[() => () => tree]} />)).toBe(synchronous(text));
+  });
+
   it.each([
     '',
     '# Title\n\n**Bold** and `code`.\n\n- one\n- two',

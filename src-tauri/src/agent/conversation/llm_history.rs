@@ -9,7 +9,7 @@ use std::collections::{HashMap, HashSet};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use super::messages::messages_select_columns;
+use super::messages::MESSAGES_COLUMNS;
 use super::{ConversationDb, HistoryError, StoredMessage};
 use crate::agent::context::summarizer::{checkpoint_preamble, SUMMARY_CLOSE_TAG, SUMMARY_OPEN_TAG};
 use crate::agent::conversation_persister::COMPACTION_CARD_PREFIX;
@@ -120,24 +120,24 @@ pub struct HistoryCompaction {
 impl HistoryMessage {
     /// 与旧 `storedMessageToAgentMessage` 的请求相关转换保持一致。
     /// 错误元数据只影响自身字段；正文始终原样保留，不重组 `user_input_json`。
-    pub(crate) fn from_stored(message: &StoredMessage) -> Self {
+    fn from_stored(message: StoredMessage) -> Self {
         let mut history = Self {
-            role: message.role.clone(),
-            content: message.content.clone(),
-            reasoning_content: message.reasoning_content.clone(),
+            role: message.role,
+            content: message.content,
+            reasoning_content: message.reasoning_content,
             image_paths: message
                 .image_paths_json
                 .as_deref()
                 .and_then(|raw| serde_json::from_str::<Vec<String>>(raw).ok())
                 .filter(|paths| !paths.is_empty()),
-            db_id: Some(message.id.clone()),
+            db_id: Some(message.id),
             created_at: Some(message.created_at),
-            provider_output: nonempty(&message.provider_output_json),
+            provider_output: nonempty(message.provider_output_json),
             ..Self::default()
         };
 
-        if message.content.starts_with(COMPACTION_CARD_PREFIX) {
-            let summary = message
+        if history.content.starts_with(COMPACTION_CARD_PREFIX) {
+            let summary = history
                 .content
                 .split_once('\n')
                 .map(|(_, body)| body.trim_start_matches(is_js_whitespace))
@@ -153,7 +153,7 @@ impl HistoryMessage {
             .tool_calls_json
             .as_deref()
             .and_then(|raw| serde_json::from_str::<Value>(raw).ok());
-        match (message.role.as_str(), parsed) {
+        match (history.role.as_str(), parsed) {
             ("assistant", Some(raw)) => {
                 let calls = match raw {
                     Value::Array(calls) => calls,
@@ -164,11 +164,11 @@ impl HistoryMessage {
                 if !calls.is_empty() && !calls.iter().any(Value::is_null) {
                     history.tool_calls = Some(
                         calls
-                            .iter()
-                            .map(|call| HistoryToolCall {
+                            .into_iter()
+                            .map(|mut call| HistoryToolCall {
                                 id: call.get("id").and_then(Value::as_str).map(str::to_owned),
                                 name: call.get("name").and_then(Value::as_str).map(str::to_owned),
-                                arguments: call.get("arguments").cloned(),
+                                arguments: call.get_mut("arguments").map(Value::take),
                             })
                             .collect(),
                     );
@@ -180,12 +180,13 @@ impl HistoryMessage {
                     Value::Array(calls) => calls.into_iter().next(),
                     other => Some(other),
                 };
-                if let Some(raw) = raw {
+                if let Some(mut raw) = raw {
                     if let Some(name) = raw.get("name").and_then(Value::as_str) {
                         history.tool_result = Some(HistoryToolResult {
                             tool_name: name.to_owned(),
-                            result: Some(message.content.clone()),
-                            arguments: raw.get("arguments").cloned(),
+                            // 已落库结果就是正文，投影时直接取 content。
+                            result: None,
+                            arguments: raw.get_mut("arguments").map(Value::take),
                             tool_call_id: raw.get("id").and_then(Value::as_str).map(str::to_owned),
                         });
                     }
@@ -198,26 +199,48 @@ impl HistoryMessage {
 }
 
 impl ConversationDb {
-    /// 按快照次序解析消息并构建 LLM 历史，不读取引用之外的消息，不修改数据库。
-    ///
-    /// 所有数据库读取在同一个事务里完成；id 查询固定限定在当前会话。缺失引用只能
-    /// 使用该项明确携带的 fallback，不能改成读取会话最新历史或悄悄删掉这一项。
+    /// 脚本回放与夹具会重复使用同一个快照。生产入口直接交出所有权。
+    #[cfg(test)]
     pub(crate) fn resolve_llm_history(
         &self,
         conversation_id: &str,
         snapshot: &HistorySnapshot,
     ) -> Result<Vec<LlmMessage>, HistoryError> {
+        self.resolve_owned_llm_history(conversation_id, snapshot.clone())
+    }
+
+    /// 按快照次序解析消息并构建 LLM 历史，不读取引用之外的消息，不修改数据库。
+    ///
+    /// 所有数据库读取在同一个事务里完成；id 查询固定限定在当前会话。缺失引用只能
+    /// 使用该项明确携带的 fallback，不能改成读取会话最新历史或悄悄删掉这一项。
+    pub(crate) fn resolve_owned_llm_history(
+        &self,
+        conversation_id: &str,
+        snapshot: HistorySnapshot,
+    ) -> Result<Vec<LlmMessage>, HistoryError> {
+        let mut duplicates = HashSet::new();
         let mut seen = HashSet::new();
         let ids: Vec<&str> = snapshot
             .entries
             .iter()
-            .filter_map(|entry| match entry {
-                HistoryEntry::Stored { id, .. } if seen.insert(id.as_str()) => Some(id.as_str()),
-                _ => None,
+            .enumerate()
+            .rev()
+            .filter_map(|(index, entry)| {
+                let HistoryEntry::Stored { id, .. } = entry else {
+                    return None;
+                };
+                if seen.insert(id.as_str()) {
+                    Some(id.as_str())
+                } else {
+                    // 最后一次引用直接取走该行，只有更早的重复引用需要复制。
+                    duplicates.insert(index);
+                    None
+                }
             })
             .collect();
+        drop(seen);
 
-        let stored = match self.read_history_snapshot_rows(conversation_id, &ids) {
+        let mut stored = match self.read_history_snapshot_rows(conversation_id, &ids) {
             Ok(rows) => rows,
             Err(error) => {
                 if snapshot
@@ -234,29 +257,32 @@ impl ConversationDb {
         };
 
         let mut messages = Vec::with_capacity(snapshot.entries.len());
-        for entry in &snapshot.entries {
+        for (index, entry) in snapshot.entries.into_iter().enumerate() {
             match entry {
                 HistoryEntry::Stored {
                     id,
                     reasoning_content,
                     fallback,
                 } => {
-                    let mut message = match stored.get(id) {
+                    let row = if duplicates.contains(&index) {
+                        stored.get(&id).cloned()
+                    } else {
+                        stored.remove(&id)
+                    };
+                    let mut message = match row {
                         Some(row) => HistoryMessage::from_stored(row),
-                        None => fallback
-                            .as_deref()
-                            .cloned()
-                            .ok_or_else(|| HistoryError::Missing(id.clone()))?,
+                        None => *fallback.ok_or(HistoryError::Missing(id))?,
                     };
                     if let Some(reasoning_content) = reasoning_content {
-                        message.reasoning_content.clone_from(reasoning_content);
+                        message.reasoning_content = reasoning_content;
                     }
                     messages.push(message);
                 }
-                HistoryEntry::Transient { message } => messages.push((**message).clone()),
+                HistoryEntry::Transient { message } => messages.push(*message),
             }
         }
-        Ok(project_llm_history(&messages))
+        drop(stored);
+        Ok(project_llm_history(messages))
     }
 
     /// 子 agent 续派用：把一个已有对话的**活跃段**（最新压缩卡起，同归档边界）整条投影成
@@ -270,10 +296,10 @@ impl ConversationDb {
         let active = self.load_active_messages(conversation_id)?;
         let messages: Vec<HistoryMessage> = active
             .messages
-            .iter()
+            .into_iter()
             .map(HistoryMessage::from_stored)
             .collect();
-        Ok(project_llm_history(&messages))
+        Ok(project_llm_history(messages))
     }
 
     fn read_history_snapshot_rows(
@@ -295,7 +321,7 @@ impl ConversationDb {
                 .join(",");
             let sql = format!(
                 "SELECT {} FROM messages WHERE conversation_id = ?1 AND id IN ({placeholders})",
-                messages_select_columns()
+                history_select_columns()
             );
             let mut params: Vec<&dyn rusqlite::ToSql> = vec![&conversation_id];
             params.extend(chunk.iter().map(|id| id as &dyn rusqlite::ToSql));
@@ -312,8 +338,24 @@ impl ConversationDb {
     }
 }
 
+/// 用户文本附件已包含在 content 里，展示用的 user_input_json 可能再携带一遍全文。
+/// 请求快照不读取这份副本，仍按同一列序映射，保留图片同步引用和 Responses 回程票。
+fn history_select_columns() -> &'static str {
+    static CACHE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    CACHE.get_or_init(|| {
+        MESSAGES_COLUMNS
+            .iter()
+            .map(|&column| match column {
+                "user_input_json" => "NULL AS user_input_json",
+                other => other,
+            })
+            .collect::<Vec<_>>()
+            .join(", ")
+    })
+}
+
 /// 纯投影：迁移原前端 `buildLlmHistory` 的转换顺序与降级，不调整 harness 策略。
-pub(crate) fn project_llm_history(messages: &[HistoryMessage]) -> Vec<LlmMessage> {
+fn project_llm_history(messages: Vec<HistoryMessage>) -> Vec<LlmMessage> {
     let start = messages
         .iter()
         .rposition(|message| {
@@ -328,7 +370,7 @@ pub(crate) fn project_llm_history(messages: &[HistoryMessage]) -> Vec<LlmMessage
     let mut pending_assistant: Option<usize> = None;
     let mut open_tool_group = false;
 
-    for message in &messages[start..] {
+    for message in messages.into_iter().skip(start) {
         if message.is_loading {
             continue;
         }
@@ -351,13 +393,10 @@ pub(crate) fn project_llm_history(messages: &[HistoryMessage]) -> Vec<LlmMessage
                 }
             }
             "user" | "notice" => {
-                let mut item = LlmMessage::user(message.content.clone());
-                item.db_id = nonempty(&message.db_id);
+                let mut item = LlmMessage::user(message.content);
+                item.db_id = nonempty(message.db_id);
                 item.sent_at = message.created_at;
-                item.image_paths = message
-                    .image_paths
-                    .clone()
-                    .filter(|paths| !paths.is_empty());
+                item.image_paths = message.image_paths.filter(|paths| !paths.is_empty());
                 output.push(item);
                 pending_assistant = None;
                 open_tool_group = false;
@@ -365,21 +404,19 @@ pub(crate) fn project_llm_history(messages: &[HistoryMessage]) -> Vec<LlmMessage
             "assistant" => {
                 let calls = message
                     .tool_calls
-                    .as_ref()
                     .filter(|calls| !calls.is_empty())
-                    .map(Vec::as_slice)
-                    .or_else(|| message.tool_call.as_ref().map(std::slice::from_ref));
-                let mut item = LlmMessage::assistant(message.content.clone());
-                item.db_id = nonempty(&message.db_id);
-                item.reasoning_content = nonempty(&message.reasoning_content);
-                item.provider_output = nonempty(&message.provider_output);
+                    .or_else(|| message.tool_call.map(|call| vec![call]));
+                let mut item = LlmMessage::assistant(message.content);
+                item.db_id = nonempty(message.db_id);
+                item.reasoning_content = nonempty(message.reasoning_content);
+                item.provider_output = nonempty(message.provider_output);
                 match calls {
                     Some(calls) => {
                         // Some([]) 在这里仍表示“原始记录有调用组，但项都缺少协议字段”。
                         // 后续 tool 可以补入这个组；没有结果时仍要经过闭合裁剪，不能
                         // 提前降成普通 assistant 而改变空正文 / reasoning 的保留行为。
                         item.tool_calls =
-                            Some(calls.iter().filter_map(project_tool_call).collect());
+                            Some(calls.into_iter().filter_map(project_tool_call).collect());
                         output.push(item);
                         pending_assistant = None;
                         open_tool_group = true;
@@ -392,19 +429,18 @@ pub(crate) fn project_llm_history(messages: &[HistoryMessage]) -> Vec<LlmMessage
                 }
             }
             "tool" => {
-                let Some(result) = message.tool_result.as_ref() else {
+                let Some(result) = message.tool_result else {
                     open_tool_group = false;
                     continue;
                 };
-                let Some(call_id) = result.tool_call_id.as_deref().filter(|id| !id.is_empty())
-                else {
+                let Some(call_id) = nonempty(result.tool_call_id) else {
                     open_tool_group = false;
                     continue;
                 };
                 let call = ToolCall {
-                    id: call_id.to_owned(),
-                    name: result.tool_name.clone(),
-                    arguments: project_arguments(result.arguments.as_ref()),
+                    id: call_id.clone(),
+                    name: result.tool_name,
+                    arguments: project_arguments(result.arguments),
                 };
                 if let Some(index) = pending_assistant.take() {
                     // 把第一个结果挂到前导纯文本 assistant；其正文、reasoning 与 id 不动。
@@ -430,16 +466,12 @@ pub(crate) fn project_llm_history(messages: &[HistoryMessage]) -> Vec<LlmMessage
                     output.push(assistant);
                     open_tool_group = true;
                 }
-                let content = result
-                    .result
-                    .as_deref()
-                    .filter(|text| !text.is_empty())
-                    .unwrap_or(&message.content);
+                let content = nonempty(result.result).unwrap_or(message.content);
                 let mut item = LlmMessage::assistant(content);
                 item.role = LlmRole::Tool;
-                item.image_paths = message.image_paths.clone().filter(|p| !p.is_empty());
-                item.tool_call_id = Some(call_id.to_owned());
-                item.db_id = nonempty(&message.db_id);
+                item.image_paths = message.image_paths.filter(|p| !p.is_empty());
+                item.tool_call_id = Some(call_id);
+                item.db_id = nonempty(message.db_id);
                 output.push(item);
             }
             _ => open_tool_group = false,
@@ -449,15 +481,15 @@ pub(crate) fn project_llm_history(messages: &[HistoryMessage]) -> Vec<LlmMessage
     enforce_tool_protocol(close_tool_call_groups(output))
 }
 
-fn nonempty(value: &Option<String>) -> Option<String> {
-    value.as_ref().filter(|text| !text.is_empty()).cloned()
+fn nonempty(value: Option<String>) -> Option<String> {
+    value.filter(|text| !text.is_empty())
 }
 
-fn project_tool_call(call: &HistoryToolCall) -> Option<ToolCall> {
+fn project_tool_call(call: HistoryToolCall) -> Option<ToolCall> {
     Some(ToolCall {
-        id: call.id.clone()?,
-        name: call.name.clone()?,
-        arguments: project_arguments(call.arguments.as_ref()),
+        id: call.id?,
+        name: call.name?,
+        arguments: project_arguments(call.arguments),
     })
 }
 
@@ -478,7 +510,7 @@ fn reasoning_override<'de, D: serde::Deserializer<'de>>(
 }
 
 /// 原转换使用 `arguments || {}`；保留 JSON 值，不把合法的非对象参数擅自重写。
-fn project_arguments(arguments: Option<&Value>) -> Value {
+fn project_arguments(arguments: Option<Value>) -> Value {
     arguments
         .filter(|value| match value {
             Value::Null => false,
@@ -487,7 +519,6 @@ fn project_arguments(arguments: Option<&Value>) -> Value {
             Value::String(value) => !value.is_empty(),
             Value::Array(_) | Value::Object(_) => true,
         })
-        .cloned()
         .unwrap_or_else(|| Value::Object(serde_json::Map::new()))
 }
 
@@ -630,11 +661,12 @@ mod tests {
 
         let rows = db.load_messages(&conversation.id).unwrap();
         assert_eq!(rows.len(), 2);
-        let history: Vec<HistoryMessage> = rows.iter().map(HistoryMessage::from_stored).collect();
+        let history: Vec<HistoryMessage> =
+            rows.into_iter().map(HistoryMessage::from_stored).collect();
         assert!(history[0].provider_output.is_none());
         assert_eq!(history[1].provider_output.as_deref(), Some(ticket));
 
-        let projected = project_llm_history(&history);
+        let projected = project_llm_history(history);
         assert_eq!(projected.len(), 2);
         assert!(projected[0].provider_output.is_none());
         assert_eq!(projected[0].db_id.as_deref(), Some(plain.id.as_str()));
@@ -646,9 +678,83 @@ mod tests {
             content: "临时".into(),
             ..HistoryMessage::default()
         };
-        assert!(project_llm_history(&[transient])[0]
+        assert!(project_llm_history(vec![transient])[0]
             .provider_output
             .is_none());
+    }
+
+    #[test]
+    fn projection_reuses_stored_body_and_skips_the_attachment_display_copy() {
+        let db = create_test_db();
+        let conversation = db.create_conversation("connection", "projection").unwrap();
+        let text = "x".repeat(1024 * 1024);
+        let metadata = json!({"textAttachments": [{"content": text}]}).to_string();
+        let saved = db
+            .save_message_with_user_input(
+                &conversation.id,
+                "user",
+                &text,
+                "2026-01-01T00:00:00Z",
+                None,
+                None,
+                Some(r#"["file.webp"]"#),
+                Some(&metadata),
+            )
+            .unwrap();
+        let row = db
+            .read_history_snapshot_rows(&conversation.id, &[&saved.id])
+            .unwrap()
+            .remove(&saved.id)
+            .unwrap();
+        assert!(row.user_input_json.is_none());
+        let original = row.content.as_ptr();
+        let message = HistoryMessage::from_stored(row);
+        assert_eq!(message.content.as_ptr(), original);
+        let projected = project_llm_history(vec![message]);
+        assert_eq!(projected[0].content.as_ptr(), original);
+        assert_eq!(projected[0].content, text);
+        assert_eq!(projected[0].image_paths.as_ref().unwrap()[0], "file.webp");
+        // 界面读取仍能恢复完整附件信息。
+        let display = db
+            .load_active_display_messages(&conversation.id, 1)
+            .unwrap();
+        assert_eq!(
+            display.messages[0].user_input_json.as_ref(),
+            Some(&metadata)
+        );
+    }
+
+    #[test]
+    fn owned_snapshot_moves_live_and_fallback_text_and_keeps_distinct_duplicate_overrides() {
+        let db = create_test_db();
+        let conversation = db.create_conversation("connection", "projection").unwrap();
+        let saved = save(&db, &conversation.id, "assistant", "stored");
+        let input = snapshot(json!({ "entries": [
+            { "kind": "stored", "id": saved.id, "reasoningContent": "first" },
+            { "kind": "transient", "message": { "role": "user", "content": "实时消息" }},
+            { "kind": "stored", "id": "missing", "fallback": {
+                "role": "user", "content": "缺行回退"
+            }},
+            { "kind": "stored", "id": saved.id, "reasoningContent": "last" }
+        ] }));
+        let HistoryEntry::Transient { message } = &input.entries[1] else {
+            unreachable!()
+        };
+        let HistoryEntry::Stored { fallback, .. } = &input.entries[2] else {
+            unreachable!()
+        };
+        let live = message.content.as_ptr();
+        let missing = fallback.as_ref().unwrap().content.as_ptr();
+        let output = db
+            .resolve_owned_llm_history(&conversation.id, input)
+            .unwrap();
+        assert_eq!(output.len(), 4);
+        assert_eq!(output[0].reasoning_content.as_deref(), Some("first"));
+        assert_eq!(output[1].content.as_ptr(), live);
+        assert_eq!(output[2].content.as_ptr(), missing);
+        assert_eq!(output[3].reasoning_content.as_deref(), Some("last"));
+        assert_eq!(output[0].content, output[3].content);
+        assert_eq!(output[0].content, "stored");
     }
 
     #[test]
@@ -837,6 +943,51 @@ mod tests {
     }
 
     #[test]
+    fn tool_content_is_stored_once_and_survives_missing_rows_and_live_replies() {
+        let db = create_test_db();
+        let conversation = db.create_conversation("connection", "history").unwrap();
+        let row = db
+            .save_message(
+                &conversation.id,
+                "tool",
+                "已落库\r\n",
+                "2026-01-01T00:00:00Z",
+                Some(r#"{"id":"a","name":"bash"}"#),
+                None,
+            )
+            .unwrap();
+        let id = row.id.clone();
+        let history = HistoryMessage::from_stored(row);
+        assert!(history.tool_result.unwrap().result.is_none());
+        let input = snapshot(json!({ "entries": [
+            stored_entry(&id),
+            { "kind": "stored", "id": "missing", "fallback": {
+                "role": "tool", "content": "缺行兜底\n",
+                "toolResult": { "toolName": "bash", "toolCallId": "b" }
+            }},
+            { "kind": "transient", "message": {
+                "role": "tool", "content": "实时输出",
+                "toolResult": { "toolName": "bash", "toolCallId": "c" }
+            }},
+            { "kind": "transient", "message": {
+                "role": "tool", "content": "旧正文",
+                "toolResult": { "toolName": "bash", "toolCallId": "d", "result": "独立结果" }
+            }}
+        ] }));
+        let output = db.resolve_llm_history(&conversation.id, &input).unwrap();
+        assert_closed_protocol(&output);
+        let results: Vec<_> = output
+            .iter()
+            .filter(|m| m.role == LlmRole::Tool)
+            .map(|m| m.content.as_str())
+            .collect();
+        assert_eq!(
+            results,
+            ["已落库\r\n", "缺行兜底\n", "实时输出", "独立结果"]
+        );
+    }
+
+    #[test]
     fn missing_row_uses_the_existing_fallback_without_inserting_a_row() {
         let db = create_test_db();
         let conversation = db.create_conversation("connection", "history").unwrap();
@@ -966,10 +1117,8 @@ mod tests {
                         input.push(json!({ "role": "user", "content": "continue" }));
                         let messages: Vec<HistoryMessage> =
                             serde_json::from_value(json!(input)).unwrap();
-                        let before = serde_json::to_value(&messages).unwrap();
-                        let output = project_llm_history(&messages);
+                        let output = project_llm_history(messages);
                         assert_closed_protocol(&output);
-                        assert_eq!(serde_json::to_value(&messages).unwrap(), before);
                         assert_eq!(output.first().unwrap().content, "begin");
                         assert_eq!(output.last().unwrap().content, "continue");
                         let projected_calls: Vec<&str> = output

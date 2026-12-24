@@ -18,6 +18,7 @@ import MobileGlobalInteractionOverlay from './MobileGlobalInteractionOverlay';
 import { initInteractionListener } from '@/stores/interactionStore';
 import { initJobWake } from '@/stores/jobWake';
 import { initAgentQueue } from '@/stores/agentQueueStore';
+import { initConversationCache } from '@/stores/conversationCache';
 import { initSync } from '@/stores/syncStore';
 import {
   attachTransferListeners,
@@ -114,6 +115,7 @@ export default function MobileApp() {
     const detachJobWake = initJobWake();
     // 发送队列：任务自然结束后自动发出排好的消息，停止/出错/断连则暂停
     const detachAgentQueue = initAgentQueue();
+    const detachConversationCache = initConversationCache();
     // 跨设备同步：订阅后端状态推送，别的设备的改动落地后刷新各 store，回到前台时触发一次同步
     const detachSync = initSync();
     // 传输监听器：**在这里 attach 而不是只依赖 bootstrap**。
@@ -129,6 +131,7 @@ export default function MobileApp() {
       detachJobs();
       detachJobWake();
       detachAgentQueue();
+      detachConversationCache();
       detachSync();
       detachTransferListeners();
     };

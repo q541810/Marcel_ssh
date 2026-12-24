@@ -47,6 +47,22 @@ pub(super) fn messages_select_columns() -> &'static str {
     CACHE.get_or_init(|| MESSAGES_COLUMNS.join(", "))
 }
 
+/// 查询多取一行判定后续是否还有内容。探针只看存在性，不复制其正文、附件或工具参数。
+pub(super) fn read_message_page<T>(
+    mut rows: rusqlite::Rows<'_>,
+    limit: usize,
+    map: impl Fn(&rusqlite::Row<'_>) -> RusqliteResult<T>,
+) -> RusqliteResult<(Vec<T>, bool)> {
+    let mut page = Vec::new();
+    while page.len() < limit {
+        let Some(row) = rows.next()? else {
+            return Ok((page, false));
+        };
+        page.push(map(row)?);
+    }
+    Ok((page, rows.next()?.is_some()))
+}
+
 /// `INSERT INTO messages <这一段>`：列清单 + `VALUES (?1 … ?N)` 占位符。
 /// 占位符编号由列数生成，不会与列序错配。
 pub(super) fn messages_insert_clause() -> &'static str {
@@ -294,22 +310,21 @@ impl ConversationDb {
             messages_select_columns()
         ))?;
 
-        let mut desc = stmt
-            .query_map(
-                rusqlite::params![conversation_id, created_at, rowid, (limit as i64) + 1],
-                |row| {
-                    let msg = Self::map_stored_message(row)?;
-                    let rowid: i64 = row.get(MESSAGES_COLUMNS.len())?;
-                    let raw_created_at: String = row.get(MESSAGES_COLUMNS.len() + 1)?;
-                    Ok((rowid, raw_created_at, msg))
-                },
-            )?
-            .collect::<RusqliteResult<Vec<_>>>()?;
-
-        let has_more_beyond_limit = desc.len() > limit;
-        if has_more_beyond_limit {
-            desc.truncate(limit);
-        }
+        let (mut desc, has_more_beyond_limit) = read_message_page(
+            stmt.query(rusqlite::params![
+                conversation_id,
+                created_at,
+                rowid,
+                (limit as i64) + 1
+            ])?,
+            limit,
+            |row| {
+                let msg = Self::map_stored_message(row)?;
+                let rowid: i64 = row.get(MESSAGES_COLUMNS.len())?;
+                let raw_created_at: String = row.get(MESSAGES_COLUMNS.len() + 1)?;
+                Ok((rowid, raw_created_at, msg))
+            },
+        )?;
         let Some(&(oldest_rowid, ref oldest_created_at, ref oldest_msg)) = desc.last() else {
             return Ok((vec![], has_more_beyond_limit));
         };
@@ -319,7 +334,7 @@ impl ConversationDb {
             return Ok((messages, has_more_beyond_limit));
         }
 
-        // 页缝切在回合中间：向前找最近一条安全缝（含）整页重取。
+        // 页缝切在回合中间：向前找最近一条安全缝（含），只补缺少的前缀。
         let seam: Option<(String, i64)> = conn
             .query_row(
                 "SELECT created_at, rowid FROM messages
@@ -362,13 +377,14 @@ impl ConversationDb {
             return Ok((strict, has_more_beyond_limit));
         }
 
-        let messages = Self::fetch_message_range(
+        let mut messages = Self::fetch_message_range(
             &conn,
             conversation_id,
             &(seam_created_at.clone(), seam_rowid),
-            &(created_at, rowid),
-            aligned_cap.saturating_add(1),
+            &(oldest_created_at.clone(), oldest_rowid),
+            aligned_cap.saturating_sub(desc.len()),
         )?;
+        messages.extend(desc.into_iter().rev().map(|(_, _, msg)| msg));
         debug_assert!(
             messages.len() <= aligned_cap,
             "turn_len 已确认装得下，对齐页不得超预算"
@@ -385,8 +401,7 @@ impl ConversationDb {
         Ok((messages, has_more))
     }
 
-    /// 取 `[start, end)` 的升序区间，最多读取 `limit` 行。调用方用多出来的一行
-    /// 判断回合对齐是否超过预算；任何分支都不会因一个超长回合而无界读取。
+    /// 取 `[start, end)` 的升序区间，最多读取 `limit` 行。调用方已扣除本页已有的行数。
     fn fetch_message_range(
         conn: &Connection,
         conversation_id: &str,
@@ -828,6 +843,22 @@ impl ConversationDb {
 mod tests {
     use super::*;
     use crate::agent::conversation::test_support::create_test_db;
+
+    #[test]
+    fn page_probe_checks_presence_without_materializing_the_extra_row() {
+        let conn = Connection::open_in_memory().unwrap();
+        let mut stmt = conn.prepare("SELECT 1 UNION ALL SELECT 2").unwrap();
+        for limit in 0..=3 {
+            let (page, more) = read_message_page(stmt.query([]).unwrap(), limit, |row| {
+                let value = row.get::<_, usize>(0)?;
+                assert!(value <= limit, "探针行不应进入 Rust 消息映射");
+                Ok(value)
+            })
+            .unwrap();
+            assert_eq!(page.len(), limit.min(2));
+            assert_eq!(more, limit < 2);
+        }
+    }
 
     #[test]
     fn display_active_page_is_bounded_and_can_page_back_without_loss() {

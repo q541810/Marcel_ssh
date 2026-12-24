@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 use super::ConversationDb;
 use crate::agent::conversation_persister::COMPACTION_CARD_PREFIX;
 
-use super::messages::messages_select_columns;
+use super::messages::{messages_select_columns, read_message_page};
 use super::model::SubConversationInfo;
 use super::StoredMessage;
 use super::{escape_like, make_match_snippet};
@@ -731,23 +731,17 @@ impl ConversationDb {
         );
         let (fc, fr, uc, ur) = win.bindings();
         let mut stmt = conn.prepare(&sql)?;
-        let mut out = stmt
-            .query_map(
-                rusqlite::named_params! {
-                    ":conv": conversation_id,
-                    ":anchor_created": anchor.created_at.as_str(),
-                    ":anchor_rowid": anchor.rowid,
-                    ":limit": (rows + 1) as i64,
-                    ":win_from_created": fc,
-                    ":win_from_rowid": fr,
-                    ":win_upto_created": uc,
-                    ":win_upto_rowid": ur,
-                },
-                Self::map_stored_message,
-            )?
-            .collect::<RusqliteResult<Vec<_>>>()?;
-        let has_more = out.len() > rows;
-        out.truncate(rows);
+        let page = stmt.query(rusqlite::named_params! {
+            ":conv": conversation_id,
+            ":anchor_created": anchor.created_at.as_str(),
+            ":anchor_rowid": anchor.rowid,
+            ":limit": (rows + 1) as i64,
+            ":win_from_created": fc,
+            ":win_from_rowid": fr,
+            ":win_upto_created": uc,
+            ":win_upto_rowid": ur,
+        })?;
+        let (mut out, has_more) = read_message_page(page, rows, Self::map_stored_message)?;
         if !forward {
             out.reverse();
         }

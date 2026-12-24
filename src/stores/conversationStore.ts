@@ -196,6 +196,12 @@ const EARLIER_PAGE_SIZE = MESSAGE_PAGE_SIZE;
 
 /** 归档翻页的在飞标记：同一会话滚动连触发时同一锚点只发一次请求。 */
 const earlierLoadsInFlight: Set<string> = new Set();
+const truncationsInFlight = new Set<string>();
+
+/** 翻页依赖旧游标，撤回依赖旧下标，两者提交前都不能裁掉前缀。 */
+export function conversationHistoryInFlight(id: string): boolean {
+  return earlierLoadsInFlight.has(id) || truncationsInFlight.has(id);
+}
 
 /**
  * **显式**切换对话的代际令牌（历史列表点选 / 任务卡片跳转）。
@@ -1070,10 +1076,13 @@ export const useConversationStore = create<ConversationState>((set, get) => ({
     }
 
     const removedCount = msgs.length - index;
-    const truncateResult = await tauri.agentTruncateConversation(
-      conversationId,
-      target.timestamp,
-    );
+    truncationsInFlight.add(conversationId);
+    let truncateResult;
+    try {
+      truncateResult = await tauri.agentTruncateConversation(conversationId, target.timestamp);
+    } finally {
+      truncationsInFlight.delete(conversationId);
+    }
 
     // 删除或断线清理过的缓存不能被迟到结果重建；草稿是否仍可恢复由其 owner 判定。
     // 只依据明确的「存在 → 移除」，兼容只有消息缓存的旧调用。

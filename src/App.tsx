@@ -24,6 +24,7 @@ import { OPEN_AGENT_PANEL_EVENT } from '@/lib/agentPanelNav';
 import { initInteractionListener } from '@/stores/interactionStore';
 import { initJobWake } from '@/stores/jobWake';
 import { initAgentQueue } from '@/stores/agentQueueStore';
+import { initConversationCache } from '@/stores/conversationCache';
 import { initSync } from '@/stores/syncStore';
 import { useSettingsStore } from '@/stores/settingsStore';
 import { useUiTheme } from '@/hooks/useUiTheme';
@@ -216,6 +217,7 @@ export default function App() {
     const detachJobWake = initJobWake();
     // 发送队列：任务自然结束后自动发出排好的消息，停止/出错/断连则暂停
     const detachAgentQueue = initAgentQueue();
+    const detachConversationCache = initConversationCache();
     // 跨设备同步：订阅后端状态推送，别的设备的改动落地后刷新各 store，窗口获得焦点时触发一次同步
     const detachSync = initSync();
     // 启动恢复：拉取全部会话的后台作业（事件不会重放，重启前已存在的
@@ -227,6 +229,7 @@ export default function App() {
       detachJobs();
       detachJobWake();
       detachAgentQueue();
+      detachConversationCache();
       detachSync();
     };
   }, []);

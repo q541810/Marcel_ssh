@@ -89,7 +89,7 @@ pub async fn agent_compact_conversation(
 
     let mut messages = state
         .conversation_db
-        .resolve_llm_history(&conversation_id, &history_snapshot)
+        .resolve_owned_llm_history(&conversation_id, history_snapshot)
         .map_err(|error| AppError::Agent(format!("读取会话历史失败：{error}")))?;
     if messages.is_empty() {
         return Ok(CompactionCommandResult {
