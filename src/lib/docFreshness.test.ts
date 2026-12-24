@@ -33,8 +33,8 @@ const STALE_PHRASES: { pattern: RegExp; current: string }[] = [
     current: '所有配色共用 A 版布局。桌面用圆形揭开切换主题，手机用局部过渡，保留底栏的拖动手势。',
   },
   {
-    pattern: /后台标签静默 60 秒后，把整份 xterm 缓冲|触摸、输入和画布由 .* 在挂载和唤醒时装配/,
-    current: '后台画布独立释放，大回滚按隐藏和停更时间提前休眠。触摸与输入跟随终端实例。',
+    pattern: /后台标签静默 60 秒后，把整份 xterm 缓冲|触摸、输入和画布由 .* 在挂载和唤醒时装配|回滚估算达到 4 MiB 时，隐藏满 15 秒且停更 5 秒就可以休眠|备用屏幕（vim\/tmux）、有选区、调试会话不休眠。/,
+    current: '后台画布独立释放，大回滚在隐藏后短暂停更或长期只有低速日志时可休眠。普通屏幕自定义滚动区期间不休眠。触摸与输入跟随终端实例。',
   },
   {
     pattern: /从 `installer_url` 开始逐个尝试|GitHub 直链优先，installer_mirrors 逐个 fallback/,

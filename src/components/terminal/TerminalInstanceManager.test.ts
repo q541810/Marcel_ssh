@@ -16,6 +16,13 @@ const h = vi.hoisted(() => {
     content = '';
     disposed = false;
     selection = false;
+    parser = {
+      registerCsiHandler: () => ({ dispose() {} }),
+      registerEscHandler: () => ({ dispose() {} }),
+    };
+    onResize() {
+      return { dispose() {} };
+    }
     buffer = { active: { type: 'normal' as 'normal' | 'alternate', viewportY: 0, baseY: 0 } };
     /** 每次 scrollToLine 的行号，以及调用瞬间已解析的内容（用来断言发生在快照之后、休眠期输出之前）。 */
     scrolls: Array<{ line: number; contentAtCall: string }> = [];

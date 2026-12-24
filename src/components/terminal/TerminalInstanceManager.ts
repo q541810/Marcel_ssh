@@ -87,6 +87,8 @@ export interface TerminalInstance {
   hiddenSince: number;
   lastActivityAt: number;
   backgroundLog?: BackgroundLog;
+  /** SerializeAddon 不保存普通屏幕的滚动区域，固定顶栏或底栏时须保留原终端。 */
+  customScrollRegion: boolean;
   sleep: SleepState | null;
   /** 正在进行的休眠冻结流程；唤醒要先等它落定。 */
   hibernating: Promise<boolean> | null;
@@ -186,6 +188,7 @@ class TerminalInstanceManager {
       visible: false,
       hiddenSince: now,
       lastActivityAt: now,
+      customScrollRegion: false,
       sleep: null,
       hibernating: null,
       waking: null,
@@ -300,6 +303,7 @@ class TerminalInstanceManager {
     instance.fitAddon = fitAddon;
     instance.serializeAddon = serializeAddon;
     terminal.options.disableStdin = isDebugSession(sessionId) || instance.stdinDisabled;
+    this.trackScrollRegion(instance, terminal);
 
     if (instance.visible) this.ensureRenderer(instance);
     if (instance.surface) {
@@ -372,6 +376,33 @@ class TerminalInstanceManager {
     instance.mountDisposers.push(() => altScreenTouchScroll.dispose());
 
     return terminal;
+  }
+
+  /** 让 xterm 负责跨块解析。这里只旁听，返回 false 让原来的指令继续执行。 */
+  private trackScrollRegion(instance: TerminalInstance, terminal: XTerm) {
+    const reset = () => {
+      instance.customScrollRegion = false;
+      return false;
+    };
+    const subscriptions = [
+      terminal.parser.registerCsiHandler({ final: 'r' }, (params) => {
+        if (terminal.buffer.active.type !== 'normal') return false;
+        // DECSTBM 与 xterm 的 setScrollRegion 一致：略过子参数，非法区间沿用旧值。
+        const [first, last] = params.filter((p): p is number => typeof p === 'number');
+        const top = first || 1;
+        const bottom = last && last <= terminal.rows ? last : terminal.rows;
+        if (bottom > top) instance.customScrollRegion = top !== 1 || bottom !== terminal.rows;
+        return false;
+      }),
+      // 软复位只影响活动屏幕，硬复位和尺寸变化会重置两个屏幕的滚动区。
+      terminal.parser.registerCsiHandler({ intermediates: '!', final: 'p' }, () => {
+        if (terminal.buffer.active.type === 'normal') reset();
+        return false;
+      }),
+      terminal.parser.registerEscHandler({ final: 'c' }, reset),
+      terminal.onResize(reset),
+    ];
+    instance.mountDisposers.push(() => subscriptions.forEach((sub) => sub.dispose()));
   }
 
   /** 画布跟随可见性，输入和输出跟随终端。后台唤醒消化积压时不创建画布。 */
@@ -530,7 +561,7 @@ class TerminalInstanceManager {
    * 把一个后台终端冻结成内存快照并释放 xterm。返回是否真的进入了休眠。
    *
    * 以下情况不休眠（返回 false）：正在显示、调试虚拟会话、处于备用屏幕
-   * （vim / tmux / htop 的画面序列化不回来）、有选区（休眠会丢掉它）。
+   * （vim / tmux / htop 的画面序列化不回来）、自定义滚动区域、有选区。
    */
   hibernate(sessionId: string, log?: BackgroundLog): Promise<boolean> {
     const instance = this.instances.get(sessionId);
@@ -547,9 +578,8 @@ class TerminalInstanceManager {
   private canHibernate(instance: TerminalInstance): boolean {
     const terminal = instance.terminal;
     if (!terminal || !instance.serializeAddon) return false;
-    if (instance.sleep || instance.visible || isDebugSession(instance.id)) return false;
-    if (terminal.buffer.active.type !== 'normal') return false;
-    return !terminal.hasSelection();
+    if (instance.sleep || isDebugSession(instance.id)) return false;
+    return this.canSnapshot(instance, terminal);
   }
 
   private async freeze(instance: TerminalInstance, log?: BackgroundLog): Promise<boolean> {
@@ -591,8 +621,8 @@ class TerminalInstanceManager {
       instance.sleep === sleep;
     if (!stillOurs) return false; // 期间被销毁 / 被唤醒，那边已经接管了善后
 
-    // 冻结期间状态可能变了：被切到前台、进了备用屏幕、用户选中了文字。
-    if (!flushed || sleep.resumeRequested || !this.canHibernateAfterFlush(instance, terminal)) {
+    // 先前入队的切屏或滚动区指令到此才保证已解析，必须重新检查快照条件。
+    if (!flushed || sleep.resumeRequested || !this.canSnapshot(instance, terminal)) {
       this.abortFreeze(instance, terminal, sleep);
       return false;
     }
@@ -622,8 +652,8 @@ class TerminalInstanceManager {
     return true;
   }
 
-  private canHibernateAfterFlush(instance: TerminalInstance, terminal: XTerm): boolean {
-    if (instance.visible) return false;
+  private canSnapshot(instance: TerminalInstance, terminal: XTerm): boolean {
+    if (instance.visible || instance.customScrollRegion) return false;
     if (terminal.buffer.active.type !== 'normal') return false;
     return !terminal.hasSelection();
   }
