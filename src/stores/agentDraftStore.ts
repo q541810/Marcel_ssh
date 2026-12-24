@@ -22,8 +22,9 @@ import {
   MAX_ATTACH_IMAGES,
   compressImageFile,
   deletePersistedImagePaths,
+  imagePreviewUrl,
   revokePendingImages,
-  type PendingImage,
+  type ImagePayload,
 } from "@/lib/imageAttach";
 import { agentDeleteMessageImage, agentReadMessageImage, type ClipboardPath } from "@/lib/tauri";
 
@@ -37,6 +38,7 @@ export interface AttachmentItem {
   error?: string;
   content?: string;
   previewUrl?: string;
+  blob?: Blob;
   dataUrl?: string;
   persistedPath?: string;
 }
@@ -95,15 +97,10 @@ export function draftConversationIdFor({
     : null;
 }
 
-export interface DraftSendSnapshot {
+export interface DraftSendSnapshot extends DetachedDraft {
   id: string;
   draftKey: string;
-  text: string;
   items: AttachmentItem[];
-  images: PendingImage[];
-  textAttachments: UserTextAttachment[];
-  skills: UserSkillRef[];
-  userInput: UserInputMetadata;
 }
 
 export interface DraftSendOutcome {
@@ -118,16 +115,24 @@ export interface DraftSendOutcome {
  * 从草稿里**脱离**出来的纯数据（发送队列条目持有它）。
  *
  * 与 `DraftSendSnapshot` 的区别：快照与一次在途发送同寿命（占 `sending` 计数、资源归快照所有），
- * 而排队可能等好几分钟——不能让输入区一直显示「正在发送」。脱离后资源全部归还，
- * 图片预览用 dataUrl（blob URL 已回收），唯独**已落盘的图路径保留**：它们在出队发送成功后
+ * 而排队可能等好几分钟——不能让输入区一直显示「正在发送」。脱离时回收预览 URL，
+ * 保留原图数据和已落盘的图路径。路径在出队发送成功后
  * 才由 `startTask` 的 replaceImagePaths 回收，出队前删条目由队列自己回收。
  */
 export interface DetachedDraft {
   text: string;
-  images: { id: string; name: string; dataUrl: string; persistedPath?: string }[];
+  images: (ImagePayload & { id: string; name: string; size?: number; persistedPath?: string })[];
   textAttachments: UserTextAttachment[];
   skills: UserSkillRef[];
   userInput: UserInputMetadata;
+}
+
+/** 直发和出队共用，图片内容与要替换的旧路径分别交给 startTask。 */
+export function draftImageArgs(draft: DetachedDraft): [Array<Blob | string>, string[]] {
+  return [
+    draft.images.map((item) => item.blob ?? item.dataUrl),
+    draft.images.flatMap((item) => item.persistedPath ? [item.persistedPath] : []),
+  ];
 }
 
 export interface RestoreDraftMessage {
@@ -221,9 +226,7 @@ function releaseResource(resource: AttachmentResource): void {
   resource.source = undefined;
   resources.delete(resource.id);
   if (resource.previewUrl) {
-    revokePendingImages([
-      { id: resource.id, previewUrl: resource.previewUrl, dataUrl: "" },
-    ]);
+    revokePendingImages([{ previewUrl: resource.previewUrl }]);
     resource.previewUrl = undefined;
   }
   if (resource.persistedPath) {
@@ -354,7 +357,7 @@ async function readResource(resource: AttachmentResource): Promise<void> {
     if (attachment.kind === "image") {
       const image = await compressImageFile(attachment.image);
       if (!isCurrent(resource, generation)) {
-        revokePendingImages([{ id: resource.id, ...image }]);
+        revokePendingImages([image]);
         return;
       }
       resource.previewUrl = image.previewUrl;
@@ -502,7 +505,7 @@ export function draftSendBlockedReason(
     return "当前模型不支持图片，请切换支持图片的模型或移除图片";
   if (
     draft.attachments.some((item) =>
-      item.kind === "image" ? !item.dataUrl : item.content === undefined,
+      item.kind === "image" ? !item.blob && !item.dataUrl : item.content === undefined,
     )
   ) {
     return "附件内容尚未就绪，请重新添加";
@@ -708,8 +711,9 @@ export const useAgentDraftStore = create<AgentDraftState>((set, get) => ({
         .filter((item) => item.kind === "image")
         .map((item) => ({
           id: item.id,
-          previewUrl: item.previewUrl ?? item.dataUrl!,
-          dataUrl: item.dataUrl!,
+          name: item.name,
+          size: item.size,
+          ...(item.blob ? { blob: item.blob } : { dataUrl: item.dataUrl! }),
           persistedPath: item.persistedPath,
         })),
       textAttachments,
@@ -821,14 +825,7 @@ export const useAgentDraftStore = create<AgentDraftState>((set, get) => ({
     get().finishSend(snapshot, { status: "committed" });
     return {
       text: snapshot.text,
-      images: snapshot.items
-        .filter((item) => item.kind === "image")
-        .map((item) => ({
-          id: item.id,
-          name: item.name,
-          dataUrl: item.dataUrl!,
-          persistedPath: item.persistedPath,
-        })),
+      images: snapshot.images,
       textAttachments: snapshot.textAttachments,
       skills: snapshot.skills,
       userInput: snapshot.userInput,
@@ -837,21 +834,21 @@ export const useAgentDraftStore = create<AgentDraftState>((set, get) => ({
   restoreDetached: (key, detached) => {
     const images: AttachmentItem[] = detached.images.map((image) => {
       const id = crypto.randomUUID();
+      const previewUrl = image.blob ? imagePreviewUrl(image.blob) : image.dataUrl;
       resources.set(id, {
         id,
         draftKey: key,
         owner: "draft",
         generation: 0,
+        previewUrl: image.blob ? previewUrl : undefined,
         persistedPath: image.persistedPath,
       });
       return {
+        ...image,
         id,
-        name: image.name,
         kind: "image",
         status: "ready",
-        dataUrl: image.dataUrl,
-        previewUrl: image.dataUrl,
-        persistedPath: image.persistedPath,
+        previewUrl,
       };
     });
     restoreContent(key, detached, images);

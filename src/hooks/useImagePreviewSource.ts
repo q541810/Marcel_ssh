@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useState } from "react";
 import { convertFileSrc } from "@tauri-apps/api/core";
 import { MAX_PREVIEW_IMAGE_SIZE } from "@/lib/constants";
 import { getErrorMessage } from "@/lib/errors";
+import { blobToDataUrl } from "@/lib/imageAttach";
 import type { ImagePreviewSource } from "@/lib/imagePreview";
 import { formatSize } from "@/lib/sftp-helpers";
 import { sftpPreviewCleanup, sftpPreviewImage } from "@/lib/tauri";
@@ -71,6 +72,7 @@ export function useImagePreviewSource({
   const filePath = source.kind === "sftp" ? source.filePath : "";
   const src = source.kind === "local" ? source.src : "";
   const fallbackSrc = source.kind === "local" ? source.fallbackSrc : undefined;
+  const fallbackBlob = source.kind === "local" ? source.fallbackBlob : undefined;
   const remoteFileSize = source.kind === "sftp" ? fileSize : undefined;
 
   // 调用方可以内联构造 source；只在原始字段变化时开始新一轮读取。
@@ -82,14 +84,16 @@ export function useImagePreviewSource({
       filePath,
       src,
       fallbackSrc,
+      fallbackBlob,
       fileSize: remoteFileSize,
     }),
-    [open, kind, sessionId, filePath, src, fallbackSrc, remoteFileSize],
+    [open, kind, sessionId, filePath, src, fallbackSrc, fallbackBlob, remoteFileSize],
   );
   const initialState = useMemo<PreviewState>(() => {
     if (!request.open) return EMPTY_STATE;
     if (request.kind === "local") {
       const imageSrc = request.src || request.fallbackSrc || null;
+      if (!imageSrc && request.fallbackBlob) return { ...EMPTY_STATE, loading: true };
       return imageSrc
         ? { ...EMPTY_STATE, imageSrc }
         : { ...EMPTY_STATE, error: IMAGE_ERROR, unavailableKind: 'other' };
@@ -110,6 +114,23 @@ export function useImagePreviewSource({
 
   // 切换来源的首帧也不展示旧图；旧图片事件只能更新它所属的那轮读取。
   const state = result.request === request ? result.state : initialState;
+
+  // 只有本地预览地址失效或未能创建时才临时读 Blob；切图或关闭后忽略迟到结果。
+  useEffect(() => {
+    if (!state.loading || !request.fallbackBlob) return;
+    let cancelled = false;
+    const finish = (imageSrc: string | null) => {
+      if (cancelled) return;
+      setResult((current) => current.request !== request ? current : {
+        request,
+        state: imageSrc
+          ? { ...EMPTY_STATE, imageSrc }
+          : { ...EMPTY_STATE, error: IMAGE_ERROR, unavailableKind: "other" },
+      });
+    };
+    void blobToDataUrl(request.fallbackBlob).then(finish, () => finish(null));
+    return () => { cancelled = true; };
+  }, [request, state.loading]);
 
   useEffect(() => {
     setResult({ request, state: initialState });
@@ -198,6 +219,9 @@ export function useImagePreviewSource({
     setResult((current) => {
       if (current.request !== request || current.state.imageSrc !== imageSrc)
         return current;
+      if (request.fallbackBlob && imageSrc === request.src) {
+        return { request, state: { ...EMPTY_STATE, loading: true } };
+      }
       if (
         request.kind === "local" &&
         imageSrc === request.src &&

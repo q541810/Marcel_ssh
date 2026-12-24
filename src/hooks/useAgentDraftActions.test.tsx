@@ -78,6 +78,7 @@ const secondKey = draftKeyFor(
   secondScope.sessionId,
 );
 const imageDataUrl = "data:image/webp;base64,aW1hZ2U=";
+const compressedImage = new Blob(["image"], { type: "image/webp" });
 const previousImagePath = "conversation-a/previous-image.webp";
 const timestamp = "2026-10-09T00:00:00.000Z";
 const adjustedRollbackResult: TruncateConversationResult = {
@@ -229,7 +230,7 @@ beforeEach(() => {
   mocks.deleteConversation.mockResolvedValue(undefined);
   let nextPreview = 0;
   mocks.compress.mockImplementation(async () => ({
-    dataUrl: imageDataUrl,
+    blob: compressedImage,
     previewUrl: `blob:preview-${++nextPreview}`,
   }));
   useTaskStore.setState({
@@ -283,7 +284,7 @@ describe("useAgentDraftActions 的异步归属与恢复", () => {
       firstScope.sessionId,
       "  原问题\n",
       firstScope.connectionId,
-      [imageDataUrl],
+      [compressedImage],
       [],
       {
         conversationId: firstScope.conversationId,

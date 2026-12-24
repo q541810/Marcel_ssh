@@ -28,7 +28,7 @@ import {
 } from "./debugStore";
 import { estimateTextTokens, usageFromContextEvent } from "@/lib/tokenUsage";
 import { composeUserInput, validateUserInput } from "@/lib/userInput";
-import { deletePersistedImagePaths, MAX_ATTACH_IMAGES } from "@/lib/imageAttach";
+import { blobToDataUrl, deletePersistedImagePaths, MAX_ATTACH_IMAGES } from "@/lib/imageAttach";
 
 export interface StartTaskOptions {
   conversationId?: string;
@@ -118,7 +118,7 @@ export interface TaskState {
     sessionId: string,
     prompt: string,
     connectionId?: string,
-    imageDataUrls?: string[],
+    imageSources?: Array<Blob | string>,
     /** 撤回恢复图重发成功后要删除的旧落盘路径 */
     replaceImagePaths?: string[],
     /**
@@ -351,7 +351,7 @@ export const useTaskStore = create<TaskState>((set, get) => ({
     sessionId: string,
     prompt: string,
     connectionId?: string,
-    imageDataUrls?: string[],
+    imageSources?: Array<Blob | string>,
     replaceImagePaths?: string[],
     options?: StartTaskOptions,
   ) => {
@@ -366,7 +366,7 @@ export const useTaskStore = create<TaskState>((set, get) => ({
     if (options?.userInput && !isJobNotice && !userInput) {
       throw new Error("附件内容无效，请检查后重新发送");
     }
-    const requestedImages = imageDataUrls ?? [];
+    const requestedImages = imageSources ?? [];
     if (requestedImages.length > MAX_ATTACH_IMAGES) {
       throw new Error(`最多可发送 ${MAX_ATTACH_IMAGES} 张图片，请移除多余图片`);
     }
@@ -406,17 +406,20 @@ export const useTaskStore = create<TaskState>((set, get) => ({
       Object.assign(error, { conversationId });
       throw error;
     }
-    const allowedImages = requestedImages;
-
     const userMessageId = crypto.randomUUID();
     let imagePaths: string[] | undefined;
-    if (allowedImages.length > 0) {
+    if (requestedImages.length > 0) {
       preparingTaskImages.add(conversationId);
       try {
+        // 占用会话后再逐张读取，失败时不发部分图片，也不把临时字符串带回草稿。
+        const dataUrls: string[] = [];
+        for (const image of requestedImages) {
+          dataUrls.push(typeof image === "string" ? image : await blobToDataUrl(image));
+        }
         imagePaths = await tauri.agentSaveMessageImages(
           conversationId,
           userMessageId,
-          allowedImages,
+          dataUrls,
         );
       } catch (err) {
         conversationStore.updateConversationMessages(conversationId, (msgs) => [

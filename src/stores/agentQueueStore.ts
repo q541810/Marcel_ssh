@@ -26,6 +26,7 @@ import { agentDeleteMessageImage } from "@/lib/tauri";
 import { getErrorMessage } from "@/lib/errors";
 import { isTaskBusy } from "@/lib/agentStatus";
 import {
+  draftImageArgs,
   draftKeyFor,
   useAgentDraftStore,
   type DetachedDraft,
@@ -237,8 +238,7 @@ export async function drainQueue(conversationId: string): Promise<void> {
         target.sessionId,
         draft.text,
         target.connectionId,
-        draft.images.map((image) => image.dataUrl),
-        draft.images.flatMap((image) => (image.persistedPath ? [image.persistedPath] : [])),
+        ...draftImageArgs(draft),
         { conversationId, userInput: userInputOf(draft) },
       );
     } catch (error) {

@@ -90,7 +90,7 @@ beforeEach(() => {
     size: 4,
   }));
   mocks.compress.mockResolvedValue({
-    dataUrl: "data:image/png;base64,cGlj",
+    blob: new Blob(["pic"], { type: "image/png" }),
     previewUrl: "blob:preview",
   });
   mocks.open.mockResolvedValue(null);
@@ -509,7 +509,7 @@ describe("useAgentAttachments 双端交互适配", () => {
 
   it("压缩期间切无视觉模型，图片保留并给出发送阻止原因", async () => {
     await render();
-    const pending = deferred<{ dataUrl: string; previewUrl: string }>();
+    const pending = deferred<{ blob: Blob; previewUrl: string }>();
     mocks.compress.mockReturnValueOnce(pending.promise);
     let operation!: Promise<void>;
     await act(async () => {
@@ -519,7 +519,7 @@ describe("useAgentAttachments 双端交互适配", () => {
     await render(args({ visionEnabled: false }));
     await act(async () => {
       pending.resolve({
-        dataUrl: "data:image/png;base64,cGlj",
+        blob: new Blob(["pic"], { type: "image/png" }),
         previewUrl: "blob:late",
       });
       await operation;

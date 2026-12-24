@@ -11,7 +11,8 @@ import {
   resetAgentDrafts,
   useAgentDraftStore,
 } from "@/stores/agentDraftStore";
-import { useConversationStore } from "@/stores/conversationStore";
+import { conversationIsBusy, useConversationStore } from "@/stores/conversationStore";
+import { MAX_QUEUED_MESSAGES, drainQueue, useAgentQueueStore } from "@/stores/agentQueueStore";
 import { useSessionStore } from "@/stores/sessionStore";
 import { useConnectionStore } from "@/stores/connectionStore";
 import { useSettingsStore } from "@/stores/settingsStore";
@@ -219,6 +220,7 @@ function setVision(enabled: boolean) {
   useSettingsStore.setState({
     settings: {
       ...settings,
+      showMascot: false, // 这里的画布只模拟附件编码。
       llmRegistry: {
         ...settings.llmRegistry,
         models: [
@@ -307,6 +309,7 @@ beforeEach(() => {
 
   resetAgentDrafts();
   resetBackHandlers();
+  useAgentQueueStore.setState({ items: {}, paused: {} });
   useTaskStore.setState(useTaskStore.getInitialState(), true);
   useConversationStore.setState(useConversationStore.getInitialState(), true);
   useSessionStore.setState(useSessionStore.getInitialState(), true);
@@ -424,6 +427,155 @@ describe.each([
   ["desktop", AgentPanel],
   ["mobile", MobileAgentHost],
 ] as const)("%s 附件完整用户流程", (platform, Host) => {
+  function startRunning() {
+    useTaskStore.setState({
+      activeTaskId: "running",
+      tasks: {
+        running: {
+          id: "running", sessionId: SESSION, conversationId: CONVERSATION,
+          prompt: "前一轮", mode: "agent", status: "executing", createdAt: TIME,
+        },
+      },
+    });
+  }
+
+  it("大图预览失败才读取原 Blob，临时结果不写回草稿", async () => {
+    const loaded = deferred<void>();
+    const original = FileReader.prototype.readAsDataURL;
+    const read = vi.spyOn(FileReader.prototype, "readAsDataURL").mockImplementation(function (
+      this: FileReader, blob: Blob,
+    ) {
+      this.addEventListener("loadend", () => loaded.resolve());
+      original.call(this, blob);
+    });
+    await mount(Host);
+    await chooseFiles([filePath(platform, "screen.png")]);
+    await waitForReady(1);
+    const item = draft().attachments[0];
+    await click("预览 screen.png");
+    const image = document.querySelector<HTMLImageElement>('img[alt="screen.png"]')!;
+    expect(image.src).toBe(item.previewUrl);
+    expect(read).not.toHaveBeenCalled();
+    await act(async () => image.dispatchEvent(new Event("error")));
+    expect(read.mock.calls[0][0]).toBe(item.blob);
+    await act(async () => loaded.promise);
+    expect(read).toHaveBeenCalledOnce();
+    expect(document.querySelector<HTMLImageElement>('img[alt="screen.png"]')?.src)
+      .toBe(`data:image/webp;base64,${btoa("encoded-image")}`);
+    expect(draft().attachments[0]).not.toHaveProperty("dataUrl");
+  });
+
+  it("新图发送时才读 Blob，读取中独占会话，失败恢复原图，重试发送同一份字节", async () => {
+    const read = vi.spyOn(FileReader.prototype, "readAsDataURL");
+    await mount(Host);
+    await typeQuestion(QUESTION);
+    await chooseFiles([filePath(platform, "screen.png")]);
+    await waitForReady(1);
+    const item = draft().attachments[0];
+    expect(item.blob).toBeInstanceOf(Blob);
+    expect(item).not.toHaveProperty("dataUrl");
+    expect(read).not.toHaveBeenCalled();
+    let fail!: () => void;
+    read.mockImplementationOnce(function (this: FileReader) {
+      fail = () => this.dispatchEvent(new Event("error"));
+    });
+    await click("发送");
+    expect(read.mock.calls[0][0]).toBe(item.blob);
+    expect(conversationIsBusy(CONVERSATION)).toBe(true);
+    await expect(useTaskStore.getState().startTask(
+      SESSION, "插队", CONNECTION, [], [], { conversationId: CONVERSATION },
+    )).rejects.toMatchObject({ kind: "ConversationBusy" });
+    await typeQuestion("补充");
+    await act(async () => fail());
+    expect(conversationIsBusy(CONVERSATION)).toBe(false);
+    expect(native.saveImages).not.toHaveBeenCalled();
+    expect(native.startTask).not.toHaveBeenCalled();
+    expect(draft().text).toBe(`${QUESTION}\n\n补充`);
+    expect(draft().attachments[0].blob).toBe(item.blob);
+    expect(draft().notice).toContain("读取图片失败");
+    expect(URL.revokeObjectURL).not.toHaveBeenCalledWith(item.previewUrl);
+    await click("发送");
+    await act(async () => vi.waitFor(() => expect(native.startTask).toHaveBeenCalledOnce()));
+    expect(native.saveImages.mock.calls[0][2]).toEqual([
+      `data:image/webp;base64,${btoa("encoded-image")}`,
+    ]);
+    expect(URL.revokeObjectURL).toHaveBeenCalledWith(item.previewUrl);
+    expect(HTMLCanvasElement.prototype.toBlob).toHaveBeenCalledOnce();
+  });
+
+  it("排队只保留 Blob，取回编辑与队列满退回分别重建预览，移除再次回收", async () => {
+    startRunning();
+    const read = vi.spyOn(FileReader.prototype, "readAsDataURL");
+    await mount(Host);
+    await chooseFiles([filePath(platform, "screen.png")]);
+    await waitForReady(1);
+    const original = draft().attachments[0];
+    await click("加入队列");
+    const queued = useAgentQueueStore.getState().items[CONVERSATION][0].draft.images[0];
+    expect(queued.blob).toBe(original.blob);
+    expect(queued).not.toHaveProperty("previewUrl");
+    expect(queued).not.toHaveProperty("dataUrl");
+    expect(URL.revokeObjectURL).toHaveBeenCalledWith(original.previewUrl);
+    await click("取回第 1 条到输入框编辑");
+    const restored = draft().attachments[0];
+    expect(restored.blob).toBe(original.blob);
+    expect(restored.previewUrl).toBe("blob:attachment-3");
+    await act(async () => {
+      for (let i = 0; i < MAX_QUEUED_MESSAGES; i++) {
+        useAgentQueueStore.getState().enqueue({
+          conversationId: CONVERSATION, sessionId: SESSION,
+          draft: {
+            text: String(i), textAttachments: [], skills: [], images: [],
+            userInput: { version: 1, text: String(i), textAttachments: [] },
+          },
+        });
+      }
+    });
+    await click("加入队列");
+    expect(draft().notice).toContain("上限");
+    expect(URL.revokeObjectURL).toHaveBeenCalledWith(restored.previewUrl);
+    expect(draft().attachments[0].blob).toBe(original.blob);
+    expect(button("预览 screen.png").querySelector("img")?.src).toBe("blob:attachment-4");
+    await click("移除 screen.png");
+    expect(URL.revokeObjectURL).toHaveBeenCalledWith("blob:attachment-4");
+    expect(read).not.toHaveBeenCalled();
+    expect(HTMLCanvasElement.prototype.toBlob).toHaveBeenCalledOnce();
+  });
+
+  it("出队时新旧图按原顺序保存，读取取消则原样留队，重试成功才清理旧图", async () => {
+    startRunning();
+    const read = vi.spyOn(FileReader.prototype, "readAsDataURL");
+    await mount(Host);
+    await act(async () => useAgentDraftStore.getState().restoreMessage(DRAFT, {
+      text: QUESTION, imagePaths: [SAVED_IMAGE],
+    }));
+    await chooseFiles([filePath(platform, "screen.png")]);
+    await waitForReady(2);
+    await click("加入队列");
+    const head = useAgentQueueStore.getState().items[CONVERSATION][0];
+    expect(read).not.toHaveBeenCalled();
+    read.mockImplementationOnce(function (this: FileReader) {
+      this.dispatchEvent(new Event("abort"));
+    });
+    await act(async () => {
+      useTaskStore.setState({ tasks: {}, activeTaskId: null });
+      await drainQueue(CONVERSATION);
+    });
+    expect(useAgentQueueStore.getState().items[CONVERSATION][0]).toBe(head);
+    expect(useAgentQueueStore.getState().paused[CONVERSATION]?.kind).toBe("startFailed");
+    expect(native.saveImages).not.toHaveBeenCalled();
+    expect(native.deleteImage).not.toHaveBeenCalled();
+    await act(async () => {
+      useAgentQueueStore.getState().resume(CONVERSATION);
+      await vi.waitFor(() => expect(native.startTask).toHaveBeenCalledOnce());
+    });
+    expect(native.saveImages.mock.calls[0][2]).toEqual([
+      IMAGE_DATA, `data:image/webp;base64,${btoa("encoded-image")}`,
+    ]);
+    expect(read).toHaveBeenCalledTimes(2);
+    expect(native.deleteImage).toHaveBeenCalledWith(SAVED_IMAGE);
+  });
+
   it("导入文本不盖住原提问，可从紧凑卡片预览和移除", async () => {
     await mount(Host);
     await typeQuestion(QUESTION);

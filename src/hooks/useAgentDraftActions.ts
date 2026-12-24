@@ -15,6 +15,7 @@ import {
 } from "@/stores/agentQueueStore";
 import {
   beginDraftImport,
+  draftImageArgs,
   draftImportTarget,
   endDraftImport,
   draftKeyFor,
@@ -98,10 +99,7 @@ export function useAgentDraftActions({
         sessionId,
         snapshot.text,
         connectionId,
-        snapshot.images.map((item) => item.dataUrl),
-        snapshot.images.flatMap((item) =>
-          item.persistedPath ? [item.persistedPath] : [],
-        ),
+        ...draftImageArgs(snapshot),
         {
           conversationId: conversationId ?? undefined,
           userInput:

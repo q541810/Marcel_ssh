@@ -70,7 +70,7 @@ function AttachmentCard({
   const name = item.name || (item.kind === "image" ? "图片" : "文本文件");
   const hasContent =
     item.kind === "image"
-      ? Boolean(item.previewUrl || item.dataUrl)
+      ? Boolean(item.previewUrl || item.dataUrl || item.blob)
       : typeof item.content === "string";
   const canPreview = item.status === "ready" && hasContent;
   const hasSize =

@@ -64,7 +64,7 @@ beforeEach(() => {
   mocks.deleteImage.mockResolvedValue(undefined);
   let count = 0;
   mocks.compress.mockImplementation(async () => ({
-    dataUrl: "data:image/webp;base64,cGlj",
+    blob: new Blob(["pic"], { type: "image/webp" }),
     previewUrl: `blob:image-${++count}`,
   }));
 });
@@ -107,7 +107,7 @@ describe("Agent 附件草稿 manager", () => {
       key,
       Array.from({ length: 4 }, (_, i) => image(`${i}.png`)),
     );
-    const pending = deferred<{ dataUrl: string; previewUrl: string }>();
+    const pending = deferred<{ blob: Blob; previewUrl: string }>();
     mocks.compress.mockImplementationOnce(() => pending.promise);
     const first = store().importFiles(key, [image("fifth.png")]);
     const second = store().importFiles(key, [image("sixth.png")]);
@@ -119,7 +119,7 @@ describe("Agent 附件草稿 manager", () => {
       error: expect.stringContaining("最多添加 5"),
     });
     pending.resolve({
-      dataUrl: "data:image/png;base64,cGlj",
+      blob: new Blob(["pic"], { type: "image/png" }),
       previewUrl: "blob:fifth",
     });
     await Promise.all([first, second]);
@@ -147,12 +147,12 @@ describe("Agent 附件草稿 manager", () => {
   });
 
   it("移除正在压缩的图片后，迟到结果不能复活且生成的 URL 被回收", async () => {
-    const pending = deferred<{ dataUrl: string; previewUrl: string }>();
+    const pending = deferred<{ blob: Blob; previewUrl: string }>();
     mocks.compress.mockReturnValueOnce(pending.promise);
     const operation = store().importFiles(key, [image()]);
     store().remove(key, draft().attachments[0].id);
     pending.resolve({
-      dataUrl: "data:image/png;base64,cGlj",
+      blob: new Blob(["pic"], { type: "image/png" }),
       previewUrl: "blob:late",
     });
     await operation;
@@ -163,13 +163,13 @@ describe("Agent 附件草稿 manager", () => {
   });
 
   it("清空草稿使在读内容失效，同时不影响另一个会话", async () => {
-    const pending = deferred<{ dataUrl: string; previewUrl: string }>();
+    const pending = deferred<{ blob: Blob; previewUrl: string }>();
     mocks.compress.mockReturnValueOnce(pending.promise);
     const operation = store().importFiles(key, [image()]);
     store().setText(otherKey, "保留");
     store().clear(key);
     pending.resolve({
-      dataUrl: "data:image/png;base64,cGlj",
+      blob: new Blob(["pic"], { type: "image/png" }),
       previewUrl: "blob:cleared",
     });
     await operation;
@@ -178,14 +178,14 @@ describe("Agent 附件草稿 manager", () => {
   });
 
   it("切换会话后在读结果只落回原草稿，显式首次发送迁移则跟随目标", async () => {
-    const pending = deferred<{ dataUrl: string; previewUrl: string }>();
+    const pending = deferred<{ blob: Blob; previewUrl: string }>();
     mocks.compress.mockReturnValueOnce(pending.promise);
     const fallback = draftKeyFor(null, "session-one");
     const operation = store().importFiles(fallback, [image()]);
     store().setText(otherKey, "另一会话");
     store().migrateDraft(fallback, key);
     pending.resolve({
-      dataUrl: "data:image/png;base64,cGlj",
+      blob: new Blob(["pic"], { type: "image/png" }),
       previewUrl: "blob:moved",
     });
     await operation;

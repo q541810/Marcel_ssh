@@ -1,12 +1,14 @@
-/** Pending attachment before send (object URL for preview + base64 for upload). */
-export interface PendingImage {
+/** 新图只保留编码器返回的 Blob；撤回旧图沿用后端返回的 Data URL。 */
+export type ImagePayload =
+  | { blob: Blob; dataUrl?: never }
+  | { dataUrl: string; blob?: never };
+
+export type PendingImage = ImagePayload & {
   id: string;
   previewUrl: string;
-  /** data:image/webp;base64,... or raw base64 */
-  dataUrl: string;
   /** 撤回恢复的落盘相对路径；新粘贴图无此字段 */
   persistedPath?: string;
-}
+};
 
 export const MAX_ATTACH_IMAGES = 5;
 export const MAX_IMAGE_EDGE = 2048;
@@ -41,13 +43,28 @@ function canvasToBlob(canvas: HTMLCanvasElement, type: string, quality: number):
   });
 }
 
-function blobToDataUrl(blob: Blob): Promise<string> {
+/** 只在保存图片或本地预览失败时临时转换，不能把结果写回草稿。 */
+export function blobToDataUrl(blob: Blob): Promise<string> {
   return new Promise((resolve, reject) => {
     const reader = new FileReader();
-    reader.onload = () => resolve(String(reader.result));
-    reader.onerror = () => reject(new Error('读取图片失败'));
+    const fail = () => reject(new Error('读取图片失败'));
+    reader.onload = () => {
+      const result = reader.result;
+      if (typeof result === 'string' && result) resolve(result);
+      else fail();
+    };
+    reader.onerror = reader.onabort = fail;
     reader.readAsDataURL(blob);
   });
+}
+
+/** 队列退回编辑也走这里。预览地址不可用时保留图片，打开大图可按需读取。 */
+export function imagePreviewUrl(blob: Blob): string {
+  try {
+    return URL.createObjectURL(blob);
+  } catch {
+    return '';
+  }
 }
 
 function drawScaledImage(canvas: HTMLCanvasElement, img: HTMLImageElement) {
@@ -83,7 +100,7 @@ async function encodeCanvas(canvas: HTMLCanvasElement): Promise<Blob> {
 }
 
 /** Compress image: max edge 2048, prefer WebP ~0.8, shrink quality if >5MB. */
-export async function compressImageFile(file: Blob): Promise<{ dataUrl: string; previewUrl: string }> {
+export async function compressImageFile(file: Blob): Promise<{ blob: Blob; previewUrl: string }> {
   const img = await loadImageFromBlob(file);
   const canvas = document.createElement('canvas');
   let blob: Blob;
@@ -97,13 +114,11 @@ export async function compressImageFile(file: Blob): Promise<{ dataUrl: string; 
     }
     blob = await encodeCanvas(canvas);
   } finally {
-    // 到此编码器才读完像素。不要把最大 2048 × 2048 的画布留到读取 base64 之后。
+    // 到此编码器才读完像素，立即释放最大 2048 × 2048 的画布。
     canvas.width = 0;
     canvas.height = 0;
   }
-  const dataUrl = await blobToDataUrl(blob);
-  const previewUrl = URL.createObjectURL(blob);
-  return { dataUrl, previewUrl };
+  return { blob, previewUrl: imagePreviewUrl(blob) };
 }
 
 export function isImageFile(file: File | Blob): boolean {
@@ -129,11 +144,10 @@ export async function filesToPendingImages(
   const images: PendingImage[] = [];
   for (const file of take) {
     try {
-      const { dataUrl, previewUrl } = await compressImageFile(file);
+      const image = await compressImageFile(file);
       images.push({
         id: crypto.randomUUID(),
-        previewUrl,
-        dataUrl,
+        ...image,
       });
     } catch {
       // skip broken files
@@ -149,7 +163,7 @@ export async function filesToPendingImages(
   };
 }
 
-export function revokePendingImages(images: PendingImage[]) {
+export function revokePendingImages(images: Pick<PendingImage, 'previewUrl'>[]) {
   for (const img of images) {
     if (img.previewUrl.startsWith('blob:')) {
       URL.revokeObjectURL(img.previewUrl);

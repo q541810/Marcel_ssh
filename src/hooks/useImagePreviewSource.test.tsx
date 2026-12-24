@@ -137,6 +137,46 @@ afterEach(async () => {
 });
 
 describe("useImagePreviewSource local ownership", () => {
+  it("预览地址失败才临时读取同一 Blob，后备图失败不重复转换", async () => {
+    const fallbackBlob = new Blob(["image"], { type: "image/webp" });
+    const loaded = deferred<void>();
+    const original = FileReader.prototype.readAsDataURL;
+    const read = vi.spyOn(FileReader.prototype, "readAsDataURL").mockImplementation(function (
+      this: FileReader, blob: Blob,
+    ) {
+      this.addEventListener("loadend", () => loaded.resolve());
+      original.call(this, blob);
+    });
+    await render({ kind: "local", src: "blob:gone", fallbackBlob });
+    expect(read).not.toHaveBeenCalled();
+    const primaryError = latest.onImageError;
+    await act(async () => primaryError());
+    await act(async () => loaded.promise);
+    expect(read.mock.calls[0][0]).toBe(fallbackBlob);
+    expect(latest.imageSrc).toBe("data:image/webp;base64,aW1hZ2U=");
+    await act(async () => primaryError());
+    expect(latest.status).toBe("ready");
+    await act(async () => latest.onImageError());
+    expect(latest.status).toBe("unavailable");
+    expect(read).toHaveBeenCalledOnce();
+    expect(native.revoke).not.toHaveBeenCalled();
+  });
+
+  it("预览地址生成失败仍能读取 Blob，切换图片后迟到结果不会覆盖新图", async () => {
+    let finish!: () => void;
+    vi.spyOn(FileReader.prototype, "readAsDataURL").mockImplementation(function (this: FileReader) {
+      finish = () => {
+        Object.defineProperty(this, "result", { value: "data:image/png;base64,YQ==" });
+        this.dispatchEvent(new Event("load"));
+      };
+    });
+    await render({ kind: "local", src: "", fallbackBlob: new Blob(["a"]) });
+    expect(latest.status).toBe("loading");
+    await render(local);
+    await act(async () => finish());
+    expect(latest.imageSrc).toBe("blob:attachment");
+  });
+
   it.each([remoteA, local])(
     "关闭状态不读取、订阅或清理 $kind 来源",
     async (source) => {

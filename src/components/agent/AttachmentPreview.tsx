@@ -264,6 +264,7 @@ export default function AttachmentPreview({
           kind: "local",
           src: item.previewUrl || item.dataUrl || "",
           fallbackSrc: item.dataUrl,
+          fallbackBlob: item.blob,
         }}
         fileName={item.name || "图片"}
         fileSize={item.size}

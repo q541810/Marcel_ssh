@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { compressImageFile, TARGET_IMAGE_BYTES } from "./imageAttach";
+import { blobToDataUrl, compressImageFile, TARGET_IMAGE_BYTES } from "./imageAttach";
 
 let dimensions: { width: number; height: number };
 let brokenImage: boolean;
@@ -66,21 +66,19 @@ afterEach(() => {
 });
 
 describe("imageAttach 压缩与临时资源", () => {
-  it("成功后回收解码 URL，只把最终预览 URL 交给 manager", async () => {
-    const read = FileReader.prototype.readAsDataURL;
-    const sizes: number[][] = [];
-    vi.spyOn(FileReader.prototype, "readAsDataURL").mockImplementation(function (
-      this: FileReader,
-      blob: Blob,
-    ) {
-      sizes.push([canvas.width, canvas.height]);
-      return read.call(this, blob);
-    });
+  it("预览沿用最终编码的 Blob，导入不生成 Data URL，也不保留画布", async () => {
+    const read = vi.spyOn(FileReader.prototype, "readAsDataURL");
+    const encoded = new Blob(["compressed"], { type: "image/webp" });
+    canvas.toBlob.mockImplementation((callback: BlobCallback) => callback(encoded));
     const result = await compressImageFile(new Blob(["source"]));
-    expect(sizes).toEqual([[0, 0]]);
-    expect(result.dataUrl).toBe(`data:image/webp;base64,${btoa("compressed")}`);
+    expect(read).not.toHaveBeenCalled();
+    expect(result).not.toHaveProperty("dataUrl");
+    expect(result.blob).toBe(encoded);
+    expect(createUrl.mock.calls[1][0]).toBe(encoded);
+    expect([canvas.width, canvas.height]).toEqual([0, 0]);
     expect(result.previewUrl).toBe("blob:2");
     expect(revokeUrl.mock.calls).toEqual([["blob:1"]]);
+    expect(await blobToDataUrl(result.blob)).toBe(`data:image/webp;base64,${btoa("compressed")}`);
   });
 
   it("坏图释放解码 URL 并返回可读错误", async () => {
@@ -140,6 +138,6 @@ describe("imageAttach 压缩与临时资源", () => {
       );
     });
     const result = await compressImageFile(new Blob(["source"]));
-    expect(result.dataUrl).toMatch(/^data:image\/jpeg;base64,/);
+    expect(await blobToDataUrl(result.blob)).toBe(`data:image/jpeg;base64,${btoa("jpeg")}`);
   });
 });
