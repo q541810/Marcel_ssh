@@ -241,6 +241,44 @@ async fn expired_previous_restores_full_input_without_ws_options() {
 }
 
 #[tokio::test]
+async fn streaming_keeps_full_request_only_for_prewarm() {
+    for prewarm in [false, true] {
+        let (listener, cfg, mut agent) = setup().await;
+        agent.options.prewarm = prewarm;
+        let http = LlmHttp::new(cfg).unwrap();
+        let mut body = json!({
+            "model":"m", "stream":true, "store":false, "prompt_cache_key":"key",
+            "input":[
+                {"role":"user","content":[{"type":"input_image","image_url":
+                    format!("data:image/png;base64,{}", "A".repeat(128 * 1024))}]},
+                {"type":"function_call_output","call_id":"call","output":"完整命令输出".repeat(4096)}
+            ]
+        });
+        let original = body.clone();
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        // 读到首段就取消，检查流尚未结束时保留的请求，不能靠收尾时释放通过测试。
+        timeout(Duration::from_secs(5), async {
+            tokio::select! {
+                _ = crate::llm::responses_ws::try_stream(&http, &agent, &mut body, &tx, None) => {
+                    panic!("未收到终态事件就结束了请求");
+                }
+                _ = async {
+                    let mut ws = accept(&listener).await;
+                    assert_eq!(read(&mut ws).await["input"], original["input"]);
+                    reply(&mut ws, json!({"type":"response.output_text.delta","delta":"首段"})).await;
+                    assert!(matches!(rx.recv().await, Some(StreamEvent::TextDelta { text }) if text == "首段"));
+                } => {}
+            }
+        }).await.unwrap();
+        if prewarm {
+            assert_eq!(body, original);
+        } else {
+            assert!(body.is_null());
+        }
+    }
+}
+
+#[tokio::test]
 async fn cancelled_request_discards_socket_and_no_response_is_replayed() {
     let (listener, cfg, agent) = setup().await;
     let (stop, mut cancel) = tokio::sync::watch::channel(false);

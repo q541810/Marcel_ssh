@@ -354,7 +354,7 @@ fn request_plan(
                 } else {
                     assistant_replay(m, &config.model, &base)
                 };
-                let replayed = assistant_items(m, &replay);
+                let replayed = assistant_items(m, replay);
                 if replayed
                     .iter()
                     .any(|item| item.get("type").and_then(Value::as_str) == Some("reasoning"))
@@ -510,7 +510,7 @@ fn plain_text_of(content: RequestContent) -> String {
     }
 }
 
-pub(super) fn assistant_items(m: &LlmMessage, replay: &AssistantReplay) -> Vec<Value> {
+pub(super) fn assistant_items(m: &LlmMessage, replay: AssistantReplay) -> Vec<Value> {
     if replay.items.is_empty() {
         return plain_assistant_items(m);
     }
@@ -538,9 +538,9 @@ pub(super) fn assistant_items(m: &LlmMessage, replay: &AssistantReplay) -> Vec<V
     let mut emitted_message = false;
     let mut emitted_calls = std::collections::HashSet::new();
 
-    for item in &replay.items {
+    for item in replay.items {
         match item {
-            ReplayItem::Reasoning(value) => items.push(value.clone()),
+            ReplayItem::Reasoning(value) => items.push(value),
             ReplayItem::Message { id, phase, .. } => {
                 let segment = segments.next().unwrap_or_default();
                 let content = if use_segments {
@@ -565,12 +565,12 @@ pub(super) fn assistant_items(m: &LlmMessage, replay: &AssistantReplay) -> Vec<V
                     .tool_calls
                     .iter()
                     .flatten()
-                    .find(|call| call.id == *call_id)
+                    .find(|call| call.id == call_id)
                 else {
                     continue;
                 };
                 items.push(function_call_item(call, id.as_deref()));
-                emitted_calls.insert(call_id.clone());
+                emitted_calls.insert(call_id);
             }
         }
     }

@@ -461,6 +461,10 @@ pub(super) async fn try_stream(
                     }
                     None => (),
                 }
+                // 可回退 HTTP、换连接的分支都已退出。续传只用帧摘要，只有预热还需完整历史。
+                if !agent.options.prewarm {
+                    drop(body.take());
+                }
             }
             phase = RequestPhase::Streaming;
             if event["type"] == "response.created" {
@@ -478,9 +482,9 @@ pub(super) async fn try_stream(
             let model = &http.config().model;
             let base = http.base_url();
             let result = state.finish(model, base);
-            if let (Some(id), Ok(msg)) = (id, &result) {
-                let replay = assistant_items(msg, &assistant_replay(msg, model, base));
-                if can_resume && output_len == replay.len() {
+            if let (Some(id), Ok(msg)) = (id.filter(|_| can_resume), &result) {
+                let replay = assistant_items(msg, assistant_replay(msg, model, base));
+                if output_len == replay.len() {
                     if agent.options.prewarm
                         && conn.started.elapsed() >= ROTATE_AFTER
                         && !cooling(Feature::Prewarm, route.channel)

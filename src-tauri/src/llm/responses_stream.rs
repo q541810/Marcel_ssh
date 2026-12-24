@@ -138,7 +138,7 @@ impl ResponsesStream {
 
     pub(super) fn feed_event(
         &mut self,
-        event: Value,
+        mut event: Value,
         event_tx: &mpsc::UnboundedSender<StreamEvent>,
         sink: Option<TextSink<'_>>,
     ) -> Result<(), LlmError> {
@@ -175,9 +175,9 @@ impl ResponsesStream {
             }
             "response.function_call_arguments.delta" => self.on_arguments_delta(&event, event_tx),
             "response.function_call_arguments.done" => self.on_arguments_done(&event),
-            "response.output_item.done" => self.on_item_done(&event, event_tx, sink),
+            "response.output_item.done" => self.on_item_done(&mut event, event_tx, sink),
             "response.completed" | "response.incomplete" => {
-                self.on_finished(&event, event_tx, sink)
+                self.on_finished(&mut event, event_tx, sink)
             }
             "response.failed" => {
                 let response = event.get("response");
@@ -211,8 +211,6 @@ impl ResponsesStream {
 
     /// 收尾：终态是失败就报错；否则拼最终消息，带得上回程票就挂上。
     pub(crate) fn finish(mut self, model: &str, base_url: &str) -> Result<LlmMessage, LlmError> {
-        // 先取回程票：下面的步骤会逐步把 self 拆散
-        let output = self.provider_output(model, base_url);
         let incomplete_reason = match self.terminal.take() {
             Some(Terminal::Failed { code, message }) => {
                 let transient = error_is_transient(code.as_deref());
@@ -226,6 +224,9 @@ impl ResponsesStream {
             None => None,
         };
 
+        // 原始条目只用于续传核对和取票，解析长工具参数前先释放。
+        let output = self.provider_output(model, base_url);
+        drop(self.items);
         let tool_calls: Vec<ToolCall> = self
             .calls
             .into_values()
@@ -255,19 +256,22 @@ impl ResponsesStream {
 
     /// 从完整条目里取回程票：至少有一条带非空密文的思考条目才值得存。
     fn provider_output(&self, model: &str, base_url: &str) -> Option<ProviderOutput> {
-        let items: Vec<Value> = self
-            .items
-            .values()
-            .filter_map(trim_item_for_replay)
-            .collect();
-        let has_ticket = items.iter().any(|item| {
+        // 普通文本响应没有回程票，不为裁剪再复制一份正文。
+        let has_ticket = self.items.values().any(|item| {
             item.get("type").and_then(Value::as_str) == Some("reasoning")
                 && item
                     .get("encrypted_content")
                     .and_then(Value::as_str)
                     .is_some_and(|s| !s.is_empty())
         });
-        has_ticket.then(|| ProviderOutput::new(model, base_url, items))
+        has_ticket.then(|| {
+            let items = self
+                .items
+                .values()
+                .filter_map(trim_item_for_replay)
+                .collect();
+            ProviderOutput::new(model, base_url, items)
+        })
     }
 
     fn on_item_added(&mut self, event: &Value, event_tx: &mpsc::UnboundedSender<StreamEvent>) {
@@ -332,55 +336,52 @@ impl ResponsesStream {
 
     fn on_item_done(
         &mut self,
-        event: &Value,
+        event: &mut Value,
         event_tx: &mpsc::UnboundedSender<StreamEvent>,
         sink: Option<TextSink<'_>>,
     ) {
-        let Some(item) = event.get("item") else {
+        let index = output_index_of(event, self.items.len());
+        let Some(item) = event.get_mut("item") else {
             return;
         };
-        let index = output_index_of(event, self.items.len());
         match item.get("type").and_then(Value::as_str) {
             Some("function_call") => self.upsert_call(index, item, event_tx, true),
             Some("message") => self.recover_message_content(item, index, event_tx, sink),
             _ => {}
         }
-        self.items.insert(index, item.clone());
+        self.items.insert(index, item.take());
     }
 
     fn on_finished(
         &mut self,
-        event: &Value,
+        event: &mut Value,
         event_tx: &mpsc::UnboundedSender<StreamEvent>,
         sink: Option<TextSink<'_>>,
     ) {
-        let response = event.get("response");
         // 终态事件带完整 output：以它为准（比途中攒的 done 帧更权威）。
-        if let Some(output) = response
-            .and_then(|r| r.get("output"))
-            .and_then(Value::as_array)
+        if let Some(output) = event
+            .pointer_mut("/response/output")
+            .and_then(Value::as_array_mut)
         {
-            self.items = output
-                .iter()
-                .cloned()
-                .enumerate()
-                .map(|(i, item)| (i as u64, item))
-                .collect();
-            for (index, item) in output.iter().enumerate() {
+            self.items.clear();
+            let final_content = content_from_output(output);
+            for (index, item) in output.drain(..).enumerate() {
                 if item.get("type").and_then(Value::as_str) == Some("function_call") {
-                    self.upsert_call(index as u64, item, event_tx, true);
+                    self.upsert_call(index as u64, &item, event_tx, true);
                 }
+                self.items.insert(index as u64, item);
             }
-            self.final_content = content_from_output(output);
-            if let Some(content) = self.final_content.clone() {
+            if let Some(content) = final_content.as_deref() {
                 // 增量已经完整就不要再广播；只补终态比实时文本多出来的后缀。
                 if self.text.is_empty() {
-                    self.push_text(&content, event_tx, sink);
+                    self.push_text(content, event_tx, sink);
                 } else if content.len() > self.text.len() && content.starts_with(&self.text) {
                     self.push_text(&content[self.text.len()..], event_tx, sink);
                 }
             }
+            self.final_content = final_content;
         }
+        let response = event.get("response");
         if let Some(usage) = response.and_then(|r| r.get("usage")).and_then(usage_from) {
             let _ = event_tx.send(StreamEvent::Usage { usage });
         }
@@ -729,6 +730,56 @@ mod tests {
             serde_json::json!({ "type": "response.output_item.done", "output_index": 1, "item": { "type": "function_call", "id": "fc_1", "call_id": "call_1", "name": "Read", "arguments": "{\"path\":\"README.md\"}", "status": "completed" } }),
             serde_json::json!({ "type": "response.completed", "response": { "usage": { "input_tokens": 10, "output_tokens": 5, "total_tokens": 15 } } }),
         ]
+    }
+
+    #[test]
+    fn completed_items_take_over_payloads_and_terminal_output_wins() {
+        let mut state = ResponsesStream::new();
+        let (tx, rx) = mpsc::unbounded_channel();
+        let part = json!({"type":"response.output_item.done","output_index":0,
+            "item":{"type":"message","content":[{"type":"output_text","text":"开头"}]}});
+        let ptr = part["item"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .as_ptr();
+        state.feed_event(part, &tx, None).unwrap();
+        assert_eq!(
+            state.items[&0]["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .as_ptr(),
+            ptr
+        );
+
+        let text = format!("开头{}", "完整正文🙂".repeat(4096));
+        let done = json!({"type":"response.completed","response":{"output":[
+            {"type":"message","content":[{"type":"output_text","text":text}]},
+            {"type":"function_call","name":"Read","call_id":"c","arguments":"{\"path\":\"a\"}"}
+        ]}});
+        let ptr = done["response"]["output"][0]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .as_ptr();
+        state.feed_event(done, &tx, None).unwrap();
+        assert_eq!(
+            state.items[&0]["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .as_ptr(),
+            ptr
+        );
+        let msg = state.finish(MODEL, BASE).unwrap();
+        assert!(msg.provider_output.is_none());
+        assert_eq!(msg.content, text);
+        assert_eq!(msg.tool_calls.unwrap()[0].arguments, json!({"path":"a"}));
+        let streamed: String = events_of(rx)
+            .into_iter()
+            .filter_map(|ev| match ev {
+                StreamEvent::TextDelta { text } => Some(text),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(streamed, text);
     }
 
     #[test]

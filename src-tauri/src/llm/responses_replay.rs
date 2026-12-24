@@ -70,24 +70,24 @@ impl ProviderOutput {
     }
 
     /// 规则 1 + 2 之后剩下的可回传材料；没有同源票或一条都不可回传时返回空。
-    fn replayable(&self, model: &str, base_url: &str) -> Option<AssistantReplay> {
+    fn replayable(self, model: &str, base_url: &str) -> Option<AssistantReplay> {
         if !self.same_source(model, base_url) {
             return None;
         }
         let items = self
             .items
-            .iter()
-            .filter_map(|item| match item_type(item) {
-                Some("reasoning") if encrypted_content(item).is_some_and(|s| !s.is_empty()) => {
-                    Some(ReplayItem::Reasoning(item.clone()))
+            .into_iter()
+            .filter_map(|mut item| match item_type(&item) {
+                Some("reasoning") if encrypted_content(&item).is_some_and(|s| !s.is_empty()) => {
+                    Some(ReplayItem::Reasoning(item))
                 }
                 Some("message") => Some(ReplayItem::Message {
                     id: item.get("id").and_then(Value::as_str).map(str::to_owned),
                     phase: item.get("phase").and_then(Value::as_str).map(str::to_owned),
                     content: item
-                        .get("content")
-                        .and_then(Value::as_array)
-                        .cloned()
+                        .get_mut("content")
+                        .and_then(Value::as_array_mut)
+                        .map(std::mem::take)
                         .unwrap_or_default(),
                 }),
                 Some("function_call") => {
@@ -255,6 +255,20 @@ mod tests {
             .iter()
             .filter(|item| matches!(item, ReplayItem::Reasoning(_)))
             .count()
+    }
+
+    #[test]
+    fn replay_moves_ticket_payload_into_following_request() {
+        let ticket = reasoning("rs_1", Some(&"opaque".repeat(16384)));
+        let ptr = ticket["encrypted_content"].as_str().unwrap().as_ptr();
+        let output = ProviderOutput::new(MODEL, BASE, vec![ticket, message("msg", None)]);
+        let replay = output.replayable(MODEL, BASE).unwrap();
+        let items = crate::llm::responses::assistant_items(&LlmMessage::assistant("回答"), replay);
+        assert_eq!(
+            items[0]["encrypted_content"].as_str().unwrap().as_ptr(),
+            ptr
+        );
+        assert_eq!(items[1]["content"][0]["text"], "回答");
     }
 
     #[test]
