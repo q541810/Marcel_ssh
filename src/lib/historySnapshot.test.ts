@@ -31,8 +31,26 @@ describe('createHistorySnapshot', () => {
         fallback: { role: 'user', content: '原文\r\n', dbId: 'row-1' },
       },
     ] });
-    const retained = createHistorySnapshot([message({ dbId: 'row-2', role: 'assistant', reasoningContent: '完整思考' })]);
-    expect(retained.entries[0]).toMatchObject({ kind: 'stored', reasoningContent: '完整思考', fallback: { reasoningContent: '完整思考' } });
+  });
+
+  it('已落库的长思考只传一份，缺行时仍有完整正文和思考覆盖值', () => {
+    const reasoningContent = 'A'.repeat(1024 * 1024) + '\r\n最后一行🙂';
+    const row = message({ dbId: 'row-2', role: 'assistant', reasoningContent });
+    const wire = JSON.stringify(createHistorySnapshot([row]));
+    expect(wire.length).toBeLessThan(reasoningContent.length + 512);
+    expect(JSON.parse(wire)).toEqual({ entries: [{
+      kind: 'stored', id: 'row-2', reasoningContent,
+      fallback: { role: 'assistant', content: row.content, dbId: 'row-2' },
+    }] });
+  });
+
+  it('显式空串覆盖库中思考，未落库的消息仍自带思考', () => {
+    const stored = message({ dbId: 'row-3', role: 'assistant', reasoningContent: '' });
+    const live = message({ role: 'assistant', reasoningContent: '完整思考' });
+    expect(createHistorySnapshot([stored, live])).toStrictEqual({ entries: [
+      { kind: 'stored', id: 'row-3', reasoningContent: '', fallback: { role: 'assistant', content: stored.content, dbId: 'row-3' } },
+      { kind: 'transient', message: { role: 'assistant', content: live.content, reasoningContent: '完整思考' } },
+    ] });
   });
 
   it('展示副本 reasoningDisplay 绝不进快照（协议行为不受界面改动影响）', () => {

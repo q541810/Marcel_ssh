@@ -331,7 +331,7 @@ pub async fn agent_load_earlier_messages(
     let limit = limit.unwrap_or(50).clamp(1, 500);
     let (messages, has_more) = state
         .conversation_db
-        .load_earlier_messages(&conversation_id, &before_message_id, limit)
+        .load_earlier_display_messages(&conversation_id, &before_message_id, limit)
         .map_err(|e| AppError::Agent(format!("Failed to load earlier messages: {}", e)))?;
     Ok(crate::agent::conversation::EarlierMessagesResult { messages, has_more })
 }

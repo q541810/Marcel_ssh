@@ -47,6 +47,21 @@ pub(super) fn messages_select_columns() -> &'static str {
     CACHE.get_or_init(|| MESSAGES_COLUMNS.join(", "))
 }
 
+/// 界面翻页无需读取仅供模型续聊的回程票。保留列位，避免错读后面的游标。
+pub(super) fn display_message_columns() -> &'static str {
+    static CACHE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    CACHE.get_or_init(|| {
+        MESSAGES_COLUMNS
+            .iter()
+            .map(|&column| match column {
+                "provider_output_json" => "NULL AS provider_output_json",
+                other => other,
+            })
+            .collect::<Vec<_>>()
+            .join(", ")
+    })
+}
+
 /// 查询多取一行判定后续是否还有内容。探针只看存在性，不复制其正文、附件或工具参数。
 pub(super) fn read_message_page<T>(
     mut rows: rusqlite::Rows<'_>,
@@ -282,6 +297,36 @@ impl ConversationDb {
         before_message_id: &str,
         limit: usize,
     ) -> RusqliteResult<(Vec<StoredMessage>, bool)> {
+        self.earlier_page(
+            conversation_id,
+            before_message_id,
+            limit,
+            messages_select_columns(),
+        )
+    }
+
+    /// 界面与完整读取共用翻页边界，只跳过不会发给界面的回程票。
+    pub(crate) fn load_earlier_display_messages(
+        &self,
+        conversation_id: &str,
+        before_message_id: &str,
+        limit: usize,
+    ) -> RusqliteResult<(Vec<StoredMessage>, bool)> {
+        self.earlier_page(
+            conversation_id,
+            before_message_id,
+            limit,
+            display_message_columns(),
+        )
+    }
+
+    fn earlier_page(
+        &self,
+        conversation_id: &str,
+        before_message_id: &str,
+        limit: usize,
+        columns: &'static str,
+    ) -> RusqliteResult<(Vec<StoredMessage>, bool)> {
         let conn = self.conn.lock().unwrap();
 
         // 获取 before_message 的 created_at 与 rowid 作为切分点
@@ -307,7 +352,7 @@ impl ConversationDb {
                 AND (created_at < ?2 OR (created_at = ?2 AND rowid < ?3))
                 ORDER BY created_at DESC, rowid DESC
                 LIMIT ?4",
-            messages_select_columns()
+            columns
         ))?;
 
         let (mut desc, has_more_beyond_limit) = read_message_page(
@@ -383,6 +428,7 @@ impl ConversationDb {
             &(seam_created_at.clone(), seam_rowid),
             &(oldest_created_at.clone(), oldest_rowid),
             aligned_cap.saturating_sub(desc.len()),
+            columns,
         )?;
         messages.extend(desc.into_iter().rev().map(|(_, _, msg)| msg));
         debug_assert!(
@@ -408,6 +454,7 @@ impl ConversationDb {
         start: &(String, i64),
         end: &(String, i64),
         limit: usize,
+        columns: &'static str,
     ) -> RusqliteResult<Vec<StoredMessage>> {
         let sql = format!(
             "SELECT {}
@@ -417,7 +464,7 @@ impl ConversationDb {
                 AND (created_at < ?4 OR (created_at = ?4 AND rowid < ?5))
                 ORDER BY created_at ASC, rowid ASC
                 LIMIT ?6",
-            messages_select_columns()
+            columns
         );
         let mut stmt = conn.prepare(&sql)?;
         let mut rows = stmt.query(rusqlite::params![
@@ -1626,6 +1673,72 @@ mod tests {
         assert!(
             !joined.to_uppercase().contains("TEMP B-TREE"),
             "翻页查询不允许临时排序，实际计划：{joined}"
+        );
+    }
+
+    #[test]
+    fn display_pages_skip_tickets_but_keep_all_visible_fields_and_model_history() {
+        let db = create_test_db();
+        let conv = db.create_conversation("conn_1", "pages").unwrap();
+        let ticket = "x".repeat(128 * 1024);
+        for role in ["user", "assistant", "tool", "user"] {
+            let msg = db
+                .save_message(
+                    &conv.id,
+                    role,
+                    "完整输出🙂",
+                    "2026-01-01T00:00:00Z",
+                    None,
+                    None,
+                )
+                .unwrap();
+            if role == "assistant" {
+                db.set_message_provider_output(&msg.id, &ticket).unwrap();
+            }
+        }
+        let full = db.load_active_messages(&conv.id).unwrap().messages;
+        assert_eq!(
+            full[1].provider_output_json.as_deref(),
+            Some(ticket.as_str())
+        );
+        let check = |page: Vec<StoredMessage>, expected: &[StoredMessage]| {
+            assert!(page.iter().all(|row| row.provider_output_json.is_none()));
+            assert_eq!(
+                serde_json::to_value(&page).unwrap(),
+                serde_json::to_value(expected).unwrap()
+            );
+        };
+        check(
+            db.load_active_display_messages(&conv.id, 4)
+                .unwrap()
+                .messages,
+            &full,
+        );
+        check(
+            db.load_messages_after(&conv.id, &full[0].id, 3)
+                .unwrap()
+                .messages,
+            &full[1..],
+        );
+        check(
+            db.load_message_window_around(&conv.id, &full[1].id, 1, 1)
+                .unwrap()
+                .messages,
+            &full[..3],
+        );
+        // 限一条时先读到工具消息，再补这一回合的 user 和 assistant。
+        for limit in [1, 3] {
+            check(
+                db.load_earlier_display_messages(&conv.id, &full[3].id, limit)
+                    .unwrap()
+                    .0,
+                &full[..3],
+            );
+        }
+        let after = db.load_active_messages(&conv.id).unwrap().messages;
+        assert_eq!(
+            after[1].provider_output_json.as_deref(),
+            Some(ticket.as_str())
         );
     }
 

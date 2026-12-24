@@ -1725,7 +1725,6 @@
           "fallback": {
             "role": "assistant",
             "content": "看到了",
-            "reasoningContent": "逐图比较",
             "dbId": "a-done"
           }
         },
@@ -1813,7 +1812,6 @@
           "fallback": {
             "role": "assistant",
             "content": "先读取",
-            "reasoningContent": "需要两个文件",
             "toolCalls": [
               {
                 "id": "call-a",
@@ -2089,7 +2087,6 @@
           "fallback": {
             "role": "assistant",
             "content": "保留助手正文",
-            "reasoningContent": "保留思考",
             "dbId": "a-corrupt"
           }
         },
@@ -2507,7 +2504,6 @@
           "fallback": {
             "role": "assistant",
             "content": "",
-            "reasoningContent": "完整思考文本",
             "dbId": "a-thinking"
           }
         }
@@ -2862,7 +2858,6 @@
           "fallback": {
             "role": "assistant",
             "content": "",
-            "reasoningContent": "必须保留的思考",
             "toolCalls": [
               {
                 "arguments": {}

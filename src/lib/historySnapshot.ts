@@ -72,7 +72,8 @@ function snapshotMessage(message: AgentMessage): HistoryMessage {
   return {
     role: message.role,
     content: message.content,
-    ...(message.reasoningContent !== undefined ? { reasoningContent: message.reasoningContent } : {}),
+    // stored 在读库或取 fallback 后统一应用外层思考覆盖值，只有 transient 需要在消息内携带。
+    ...(!message.dbId && message.reasoningContent !== undefined ? { reasoningContent: message.reasoningContent } : {}),
     ...(message.imagePaths !== undefined ? { imagePaths: message.imagePaths && [...message.imagePaths] } : {}),
     ...(message.toolCalls !== undefined ? { toolCalls: message.toolCalls.map(snapshotToolCall) } : {}),
     ...(message.toolCall !== undefined ? { toolCall: snapshotToolCall(message.toolCall) } : {}),

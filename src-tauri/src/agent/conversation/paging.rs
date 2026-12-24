@@ -7,7 +7,7 @@
 use rusqlite::{Connection, OptionalExtension, Result as RusqliteResult};
 
 use super::messages::{
-    messages_select_columns, read_message_page, ActiveMessagesResult, MessageWindowResult,
+    display_message_columns, read_message_page, ActiveMessagesResult, MessageWindowResult,
     MESSAGES_COLUMNS,
 };
 use super::ConversationDb;
@@ -51,7 +51,7 @@ impl ConversationDb {
                AND (created_at > ?2 OR (created_at = ?2 AND rowid > ?3))
              ORDER BY created_at ASC, rowid ASC
              LIMIT ?4",
-            messages_select_columns()
+            display_message_columns()
         ))?;
         let (messages, has_later) = read_message_page(
             stmt.query(rusqlite::params![
@@ -97,7 +97,7 @@ impl ConversationDb {
                AND (created_at < ?2 OR (created_at = ?2 AND rowid < ?3))
              ORDER BY created_at DESC, rowid DESC
              LIMIT ?4",
-            messages_select_columns()
+            display_message_columns()
         ))?;
         let (mut before, has_earlier) = read_message_page(
             before_stmt.query(rusqlite::params![
@@ -114,7 +114,7 @@ impl ConversationDb {
         let anchor = conn.query_row(
             &format!(
                 "SELECT {} FROM messages WHERE conversation_id = ?1 AND id = ?2",
-                messages_select_columns()
+                display_message_columns()
             ),
             [conversation_id, anchor_message_id],
             Self::map_stored_message,
@@ -126,7 +126,7 @@ impl ConversationDb {
                AND (created_at > ?2 OR (created_at = ?2 AND rowid > ?3))
              ORDER BY created_at ASC, rowid ASC
              LIMIT ?4",
-            messages_select_columns()
+            display_message_columns()
         ))?;
         let (after, has_later) = read_message_page(
             after_stmt.query(rusqlite::params![
@@ -160,7 +160,7 @@ impl ConversationDb {
         let checkpoint = Self::latest_checkpoint(&conn, conversation_id)?;
         let limit = limit.max(1);
         let probe_limit = (limit as i64).saturating_add(1);
-        let columns = messages_select_columns();
+        let columns = display_message_columns();
 
         let positioned_row = |row: &rusqlite::Row<'_>| {
             Ok((
