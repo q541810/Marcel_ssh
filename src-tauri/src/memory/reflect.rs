@@ -26,9 +26,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use tauri::Emitter;
 
-use crate::conversation_rows::{ConversationUsage, StoredMessage};
-use crate::conversation_rows::COMPACTION_CARD_PREFIX;
 use crate::config::connections::SavedConnection;
+use crate::conversation_rows::{ConversationUsage, StoredMessage, COMPACTION_CARD_PREFIX};
 use crate::llm::provider::LlmMessage;
 use crate::llm::streaming::{AttemptUsage, StreamEvent};
 use crate::AppState;
@@ -420,42 +419,47 @@ struct PersistedResult {
 pub(crate) fn build_transcript(segment: &[&StoredMessage]) -> (String, Vec<String>) {
     let mut lines: Vec<String> = Vec::new();
     let mut hosts: Vec<String> = Vec::new();
-    for m in segment {
-        match m.role.as_str() {
-            "user" => lines.push(format!(
-                "[用户] {}",
-                truncate_chars(&m.content, MESSAGE_CHARS)
-            )),
-            "notice" => lines.push(format!(
-                "[系统告知] {}",
-                truncate_chars(&m.content, MESSAGE_CHARS)
-            )),
-            "assistant" => {
-                if !m.content.trim().is_empty() {
-                    lines.push(format!(
-                        "[agent] {}",
-                        truncate_chars(&m.content, MESSAGE_CHARS)
-                    ));
-                }
-                if let Some(calls) = m
-                    .tool_calls_json
-                    .as_deref()
-                    .and_then(|j| serde_json::from_str::<Vec<PersistedCall>>(j).ok())
-                {
-                    for c in calls {
-                        if let Some(h) = c.arguments.get("host").and_then(|v| v.as_str()) {
-                            if !h.trim().is_empty() && !hosts.iter().any(|x| x == h.trim()) {
-                                hosts.push(h.trim().to_string());
-                            }
+    // 倒序转写到越过上限的那一行（等于上限时还不能判断是否需要省略提示）。
+    let mut n = 0;
+    let mut push = |line: String| {
+        n += line.chars().count() + usize::from(!lines.is_empty());
+        lines.push(line);
+        n > MAX_TRANSCRIPT_CHARS
+    };
+    let mut full = false;
+    for m in segment.iter().rev() {
+        if m.role == "assistant" {
+            if let Some(calls) = m
+                .tool_calls_json
+                .as_deref()
+                .and_then(|j| serde_json::from_str::<Vec<PersistedCall>>(j).ok())
+            {
+                for c in calls.into_iter().rev() {
+                    // 被省略的调用也参与主机识别，重复项以时间最早的一次为准。
+                    if let Some(h) = c.arguments.get("host").and_then(|v| v.as_str()) {
+                        let h = h.trim();
+                        if !h.is_empty() {
+                            let host = match hosts.iter().position(|x| x == h) {
+                                Some(i) => hosts.remove(i),
+                                None => h.to_owned(),
+                            };
+                            hosts.push(host);
                         }
-                        lines.push(format!(
-                            "[agent 调用 {}] {}",
-                            c.name,
-                            truncate_chars(&c.arguments.to_string(), TOOL_ARGS_CHARS)
-                        ));
+                    }
+                    if !full {
+                        let args = truncate_chars(&c.arguments.to_string(), TOOL_ARGS_CHARS);
+                        full = push(format!("[agent 调用 {}] {args}", c.name));
                     }
                 }
             }
+        }
+        if full {
+            continue;
+        }
+        let label = match m.role.as_str() {
+            "user" => "用户",
+            "notice" => "系统告知",
+            "assistant" if !m.content.trim().is_empty() => "agent",
             "tool" => {
                 let meta = m
                     .tool_calls_json
@@ -467,16 +471,18 @@ pub(crate) fn build_transcript(segment: &[&StoredMessage]) -> (String, Vec<Strin
                     Some(r) => (r.name.as_str(), "失败"),
                     None => ("工具", "结果"),
                 };
-                lines.push(format!(
-                    "[{name} {status}] {}",
-                    truncate_chars(&m.content, TOOL_OUTPUT_CHARS)
-                ));
+                let output = truncate_chars(&m.content, TOOL_OUTPUT_CHARS);
+                full = push(format!("[{name} {status}] {output}"));
+                continue;
             }
-            _ => {}
-        }
+            _ => continue,
+        };
+        let content = truncate_chars(&m.content, MESSAGE_CHARS);
+        full = push(format!("[{label}] {content}"));
     }
+    hosts.reverse();
+    lines.reverse();
     let mut text = lines.join("\n");
-    let n = text.chars().count();
     if n > MAX_TRANSCRIPT_CHARS {
         let tail: String = text.chars().skip(n - MAX_TRANSCRIPT_CHARS).collect();
         text = format!("（前面较早的部分已省略）\n{tail}");
@@ -785,10 +791,13 @@ async fn reflect_inner(
     if !settings.enabled || !settings.auto_reflect {
         return advance("后台复盘已关闭，只推进进度");
     }
+    if !segment.iter().any(|m| m.role == "user") {
+        return advance("这一段太短，不值得复盘");
+    }
     let (transcript, host_refs) = build_transcript(&segment);
-    if transcript.chars().count() < MIN_TRANSCRIPT_CHARS
-        || !segment.iter().any(|m| m.role == "user")
-    {
+    drop(segment);
+    drop(rows);
+    if transcript.chars().count() < MIN_TRANSCRIPT_CHARS {
         return advance("这一段太短，不值得复盘");
     }
 
@@ -814,6 +823,7 @@ async fn reflect_inner(
     let system = crate::prompts::render_fragment("复盘", &json!({}));
     let today = chrono::Local::now().format("%Y-%m-%d").to_string();
     let user = build_user_message(&transcript, &machines, &existing, &rejections, &today);
+    drop(transcript);
     let (reply, usage) = call_model(
         &manager,
         vec![LlmMessage::system(system), LlmMessage::user(user)],
@@ -827,7 +837,8 @@ async fn reflect_inner(
         .flatten();
     let reply = reply?;
 
-    let (ops, dropped) = parse_ops(&reply, &machines, &existing, conversation_id, &tail.id)?;
+    let anchor = &new_progress.anchor_message_id;
+    let (ops, dropped) = parse_ops(&reply, &machines, &existing, conversation_id, anchor)?;
     let ctx_batch = BatchContext::new(Source::Reflection, Some(conversation_id.to_string()));
     let (records, failures) = if ops.is_empty() {
         (Vec::new(), Vec::new())
@@ -848,7 +859,7 @@ async fn reflect_inner(
         let batch = (!records.is_empty()).then_some(ctx_batch.batch_id.as_str());
         Some(
             store
-                .add_note(conversation_id, &tail.id, batch, intro)
+                .add_note(conversation_id, anchor, batch, intro)
                 .map_err(|e| e.to_string())?,
         )
     } else {
@@ -1011,6 +1022,60 @@ mod tests {
         assert!(text.contains("[agent 调用 bash]"));
         assert!(text.contains("[bash 失败] Job for x.service failed"));
         assert_eq!(hosts, vec!["db-01".to_string()]);
+    }
+
+    #[test]
+    fn transcript_matches_full_join_at_unicode_and_newline_boundaries() {
+        let calls =
+            r#"[{"name":"a","arguments":{"host":" db "}},{"name":"b","arguments":{"host":"web"}}]"#;
+        let last =
+            r#"[{"name":"c","arguments":{"host":"db"}},{"name":"d","arguments":{"host":"cache"}}]"#;
+        let mut rows = vec![row("1", "assistant", "开始", 1, Some(calls))];
+        let mut lines = vec![
+            "[agent] 开始".to_owned(),
+            r#"[agent 调用 a] {"host":" db "}"#.into(),
+            r#"[agent 调用 b] {"host":"web"}"#.into(),
+        ];
+        let content = "中🦀".repeat(1450);
+        for _ in 0..20 {
+            rows.push(row("2", "user", &content, 2, None));
+            lines.push(format!("[用户] {content}"));
+        }
+        rows.push(row("3", "assistant", "完成", 3, Some(last)));
+        lines.extend([
+            "[agent] 完成".to_owned(),
+            r#"[agent 调用 c] {"host":"db"}"#.into(),
+            r#"[agent 调用 d] {"host":"cache"}"#.into(),
+        ]);
+        let base = lines.join("\n");
+        let pad = MAX_TRANSCRIPT_CHARS - base.chars().count() - "\n[系统告知] ".chars().count();
+        let newline = lines[..3].join("\n").chars().count();
+        for extra in [
+            0,
+            1,
+            pad - 1,
+            pad,
+            pad + 1,
+            pad + newline,
+            pad + newline + 7,
+            pad + 900,
+        ] {
+            let suffix = "尾".repeat(extra);
+            let notice = row("4", "notice", &suffix, 4, None);
+            let mut refs: Vec<_> = rows.iter().collect();
+            refs.push(&notice);
+            let (text, hosts) = build_transcript(&refs);
+            let full = format!("{base}\n[系统告知] {suffix}");
+            let n = full.chars().count();
+            let expected = if n > MAX_TRANSCRIPT_CHARS {
+                let tail: String = full.chars().skip(n - MAX_TRANSCRIPT_CHARS).collect();
+                format!("（前面较早的部分已省略）\n{tail}")
+            } else {
+                full
+            };
+            assert_eq!(text, expected, "extra={extra}");
+            assert_eq!(hosts, ["db", "web", "cache"]);
+        }
     }
 
     fn machines() -> Vec<Machine> {
