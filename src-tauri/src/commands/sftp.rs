@@ -1167,7 +1167,7 @@ pub async fn sftp_cleanup_temp_dir(temp_dir: String) -> Result<(), AppError> {
 
 // ──────────── 图片预览（下载到临时目录后由 WebView 通过 asset 协议加载） ────────────
 
-const MAX_PREVIEW_IMAGE_BYTES: u64 = 50 * 1024 * 1024;
+use crate::util::MAX_PREVIEW_IMAGE_BYTES;
 
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]

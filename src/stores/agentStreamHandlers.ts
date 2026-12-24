@@ -524,6 +524,7 @@ export function handleToolResult(
           isExecuting: false,
           isComposing: false,
           modelApproval: undefined,
+          imagePaths: tr.imagePaths,
           toolResult: {
             toolName: tr.toolName,
             summary: tr.summary,
@@ -556,6 +557,7 @@ export function handleToolResult(
       role: 'tool',
       content: '',
       timestamp: new Date().toISOString(),
+      imagePaths: tr.imagePaths,
       toolResult: {
         toolName: tr.toolName,
         summary: tr.summary,

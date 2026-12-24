@@ -128,6 +128,7 @@ describe('toolApproval', () => {
         'memory',
         'memory_recall',
         'read_file',
+        'view_image',
         'list_directory',
         'search_files',
         'system_info',

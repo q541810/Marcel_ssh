@@ -90,7 +90,7 @@ pub struct LlmMessage {
     /// Must be passed back to the API unchanged in subsequent requests.
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub reasoning_content: Option<String>,
-    /// Relative paths under config `images/` for user-attached images.
+    /// Relative paths under config `images/` for user attachments or tool snapshots.
     /// Serialized to multimodal content only when vision is enabled.
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub image_paths: Option<Vec<String>>,
@@ -265,7 +265,7 @@ pub const IMAGE_PLACEHOLDER: &str = "[image]";
 
 /// Apply vision policy before sending to the provider:
 /// - Vision OFF: never send images; append `[image]` placeholders.
-/// - Vision ON: every image-bearing user message keeps its images.
+/// - Vision ON: user messages and tool results keep their images.
 ///   Context compaction still works: the summarizer request runs through the same
 ///   body builder, so images inside a compacted region are visible to the summary
 ///   model before the region is replaced by a checkpoint.

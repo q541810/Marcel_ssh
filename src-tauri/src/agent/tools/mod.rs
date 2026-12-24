@@ -66,6 +66,7 @@ pub mod sftp_transfer;
 pub mod skill;
 pub mod subagent;
 pub mod system;
+pub mod view_image;
 pub mod web_result;
 pub mod web_search;
 
@@ -102,6 +103,9 @@ pub struct ToolOutput {
     pub output: String,
     /// Optional structured metadata (paths, byte counts, exit codes, ...).
     pub metadata: Option<serde_json::Value>,
+    /// 仅内置工具生成的会话图片引用，不能由外部工具通过 JSON 注入。
+    #[serde(skip)]
+    pub(crate) image_paths: Option<Vec<String>>,
 }
 
 impl ToolOutput {
@@ -111,6 +115,7 @@ impl ToolOutput {
             summary: summary.into(),
             output: output.into(),
             metadata: None,
+            image_paths: None,
         }
     }
 
@@ -120,6 +125,7 @@ impl ToolOutput {
             summary: summary.into(),
             output: output.into(),
             metadata: None,
+            image_paths: None,
         }
     }
 
@@ -198,6 +204,29 @@ pub struct ToolContext {
     /// `None` = 没注入（测试 / 未来的其它调用方），工具应回落到实时设置并在日志 /
     /// 注释里说清楚这一点。
     pub agent_mode_settings: Option<Arc<crate::config::settings::AgentModeSettings>>,
+}
+
+/// 所属任务被取消时结束的 future。
+///
+/// `job_output(wait=true)` 一等就是几分钟。停止级联只终止被停任务**自己名下**的
+/// 作业；模型等的如果是更早一轮留下的旧作业，没有谁来替它结算，等待就只能挂到
+/// 超时——「停止」按钮看起来像没反应。所以等待同时听任务自己的取消信号。
+///
+/// 信号被置位（已取消）与发送端被丢弃（任务收尾）都算结束。没有可听的信号时
+/// （没有任务上下文，或这个任务不在取消登记表里）**永不结束**：这种情况只是
+/// 「听不到取消」，不代表任务已被取消——把它当成已取消，会让不登记的调用路径
+/// 每次读取都被误判成取消。任务真的在调用前就被取消时，循环在派发工具之前就
+/// 已经拦下了（`execute_single_tool`）。
+async fn task_cancelled(ctx: &ToolContext) {
+    use tauri::Manager;
+    let Some(task_id) = ctx.task_id.as_deref() else {
+        return std::future::pending::<()>().await;
+    };
+    let state = ctx.app_handle.state::<crate::AppState>();
+    let Some(mut rx) = state.task_cancel.subscribe(task_id) else {
+        return std::future::pending::<()>().await;
+    };
+    let _ = rx.changed().await;
 }
 
 impl ToolContext {
@@ -976,6 +1005,7 @@ pub(crate) const LOCAL_SUB_EXCLUDED_TOOLS: &[&str] = &[
     // ── 远端命令 / 文件 / 系统信息 ──
     "bash",
     "read_file",
+    "view_image",
     "write_file",
     "edit_file",
     "list_directory",
@@ -1123,6 +1153,8 @@ impl ToolSemantics {
 /// 权威在那里，工具层不该知道模板文件名。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum PromptSection {
+    /// 可主动查看任务相关图片。
+    ViewImage,
     /// 「联网搜索」段。
     WebSearch,
     /// 「网页访问」段。
@@ -1270,6 +1302,17 @@ static BUILTIN_TOOLS_COMMON: &[BuiltinToolSpec] = &[
         semantics: ToolSemantics::NONE,
         prompt_section: None,
         build: || Arc::new(memory::MemoryRecallTool),
+    },
+    BuiltinToolSpec {
+        name: "view_image",
+        side: ToolSide::Remote,
+        modes: ToolModes::ALL,
+        roles: ToolRoles::Both,
+        switch: None,
+        // 看过缩放后的快照不能算作写前读过文件原文。
+        semantics: ToolSemantics::NONE,
+        prompt_section: Some(PromptSection::ViewImage),
+        build: || Arc::new(view_image::ViewImageTool),
     },
     BuiltinToolSpec {
         name: "read_file",
@@ -1685,6 +1728,13 @@ pub(crate) fn approvable_tools_for(local_available: bool) -> Vec<String> {
 }
 
 impl ToolRegistry {
+    /// 在生成工具清单和派发之前统一收窄，按本次实际选用的模型判断。
+    pub(crate) fn apply_vision(&mut self, vision: bool) {
+        if !vision {
+            self.remove("view_image");
+        }
+    }
+
     pub fn new() -> Self {
         Self {
             #[cfg(target_os = "android")]
@@ -2464,6 +2514,7 @@ mod tests {
         assert_eq!(
             declared,
             vec![
+                ("view_image", PromptSection::ViewImage),
                 ("subagent", PromptSection::Subagent),
                 ("web_search", PromptSection::WebSearch),
                 ("http_get", PromptSection::HttpFetch),
@@ -2482,6 +2533,7 @@ mod tests {
         assert_eq!(
             derived,
             std::collections::BTreeSet::from([
+                PromptSection::ViewImage,
                 PromptSection::Subagent,
                 PromptSection::WebSearch,
                 PromptSection::HttpFetch,

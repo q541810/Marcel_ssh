@@ -5,6 +5,7 @@
 //! | 段 | 来源 | 门控 | 送达方式 |
 //! |---|---|---|---|
 //! | 角色 | `templates/agent/角色.hbs` | 无条件 | system prompt |
+//! | 主动查看图片 | `templates/agent/角色.hbs` | 注册 view_image 时 | system prompt |
 //! | 完成任务前的检查 | `templates/agent/角色.hbs` | Agent / Auto（含执行型子 agent，按 current_mode 门控） | system prompt |
 //! | 子 agent 角色约束 | `templates/agent/子agent_只读.hbs`、`子agent_执行.hbs` | 仅子 agent | system prompt（经 `prompt_extra`） |
 //! | 子 agent 向主 agent 交回（`hand_back` 的用法规则；子 agent 没有 `ask_user`） | `templates/agent/子agent_交回.hbs`（partial，由上面两份引用，本机子 agent 同） | 仅子 agent | 随上一行送达 |
@@ -201,6 +202,7 @@ impl TemplateManager {
                 AgentMode::Auto => "AUTO",
             },
             "is_auto": *mode == AgentMode::Auto,
+            "can_view_image": tool_sections.contains(&PromptSection::ViewImage),
             // 仅当 web_search 真的注册、且走的是浏览器/裸抓（非 API）时才提醒质量有限。
             "web_search_noisy": tool_sections.contains(&PromptSection::WebSearch)
                 && tool_sections.contains(&PromptSection::WebSearchNoisy),

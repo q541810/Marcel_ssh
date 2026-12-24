@@ -526,7 +526,11 @@ impl AgentManager {
     ///
     /// 模式来源：前端切换模式时经 `taskStore.setMode` 写入 `defaultAgentMode`，
     /// 即下一次请求实际会用的模式；未知值回落 `Agent`，只影响工具清单不影响安全边界。
-    pub async fn current_tool_definitions(&self, conversation_id: &str) -> Vec<ToolDefinition> {
+    pub async fn current_tool_definitions(
+        &self,
+        conversation_id: &str,
+        vision: bool,
+    ) -> Vec<ToolDefinition> {
         let (enabled_skills, enabled_mcp_servers, experimental_settings) =
             self.resolve_tool_inputs().await;
         // 与 spawn 同源：手动压缩的摘要请求要拿到和常规请求一致的 tools 段
@@ -550,6 +554,7 @@ impl AgentManager {
                 &experimental_settings,
                 &plugin_manifests,
                 &llm_registry,
+                vision,
             )
             .await;
         let expose = self
@@ -773,6 +778,7 @@ impl AgentManager {
                 &experimental_settings,
                 &plugin_manifests,
                 &llm_registry,
+                resolved.config.vision,
             )
             .await;
         let tools = build_definitions(&registry, &spec.mode);
@@ -1058,6 +1064,7 @@ impl AgentManager {
         experimental_settings: &ExperimentalSettings,
         plugin_manifests: &[PluginManifest],
         llm_registry: &LlmRegistry,
+        vision: bool,
     ) -> Arc<ToolRegistry> {
         let mut registry = build_role_registry(
             role,
@@ -1112,6 +1119,7 @@ impl AgentManager {
                 registry.remove(name);
             }
         }
+        registry.apply_vision(vision);
         Arc::new(registry)
     }
 
@@ -2158,6 +2166,28 @@ mod tests {
             parent_task_id: "p".into()
         }
         .is_local_side());
+    }
+
+    #[test]
+    fn view_image_only_for_remote_visual_models_in_every_mode() {
+        for role in [
+            AgentRole::Main,
+            AgentRole::Sub {
+                parent_task_id: "p".into(),
+            },
+            AgentRole::LocalSub {
+                parent_task_id: "p".into(),
+            },
+        ] {
+            for mode in [AgentMode::Plan, AgentMode::Agent, AgentMode::Auto] {
+                let mut registry = build_role_registry(&role, &mode, &[], &exp(), &[]);
+                registry.apply_vision(true);
+                assert_eq!(registry.get("view_image").is_some(), !role.is_local_side());
+                registry.apply_vision(false);
+                assert!(registry.get("view_image").is_none());
+                assert_eq!(registry.get("read_file").is_some(), !role.is_local_side());
+            }
+        }
     }
 
     /// 本机子 agent 的 registry 收窄（Plan 与 Execute 两条模式都要收）：

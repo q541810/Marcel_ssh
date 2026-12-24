@@ -246,6 +246,26 @@ describe('agentStreamHandlers', () => {
   });
 
   describe('handleToolResult', () => {
+    it.each([true, false])('preserves tool snapshot references with pending card = %s', (pending) => {
+      const handler = mockHandler({ [convId]: [] });
+      if (pending) {
+        handleToolCallStart(handler, taskId, convId, {
+          type: 'toolCallStart', id: 'tc-1', name: 'view_image',
+        });
+      }
+      handleToolResult(handler, taskId, convId, 'loading', makeToolResult({
+        toolName: 'view_image',
+        result: '/srv/banner.png',
+        imagePaths: ['conv-1/shot_0.webp'],
+      }));
+      expect(handler._messages[convId][0]).toMatchObject({
+        role: 'tool',
+        imagePaths: ['conv-1/shot_0.webp'],
+        toolResult: { toolName: 'view_image', toolCallId: 'tc-1' },
+      });
+      expect(handler._messages[convId].some((msg) => msg.role === 'user')).toBe(false);
+    });
+
     it('updates matching pending tool message', () => {
       const handler = mockHandler({ [convId]: [] });
       const loadingId = 'loading-1';

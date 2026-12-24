@@ -84,7 +84,7 @@ pub async fn agent_compact_conversation(
     // 状态门控（read_history 该不该出现）按**压缩前**那一刻的会话状态判：摘要要
     // 解释的是压缩之前那段历史，而那段历史是在压缩前的工具集下产生的。
     let tools = AgentManager::new(state.inner().clone())
-        .current_tool_definitions(&conversation_id)
+        .current_tool_definitions(&conversation_id, llm_manager.config().vision)
         .await;
 
     let mut messages = state

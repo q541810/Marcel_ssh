@@ -16,6 +16,7 @@ tauri-build = { version = "^2", features = [] }
 
 
 [dependencies]
+image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
 tempfile = "^3"
 # Tauri 2.12 使用 Tao 0.37，避免 Windows 键盘事件与失焦消息重入时死锁。
 tauri = { version = "^2.12.7", features = ["tray-icon", "unstable", "protocol-asset"] }

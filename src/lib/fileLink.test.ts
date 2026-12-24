@@ -147,6 +147,7 @@ describe('toolFileRefs', () => {
     ]);
     expect(toolFileRefs('local_edit_file', { path: 'C:/x.ts' })[0]).toMatchObject({ side: 'local', host: null });
     expect(toolFileRefs('upload_file', { remote_path: '/srv/', local_path: 'C:/x.zip' }).map((r) => r.side)).toEqual(['remote', 'local']);
+    expect(toolFileRefs('view_image', { path: '/a.png' })[0]).toMatchObject({ side: 'remote', path: '/a.png' });
     expect(toolFileRefs('bash', { path: '/a' })).toEqual([]);
     expect(toolFileRefs('write_file', { path: 'relative' })).toEqual([]);
   });

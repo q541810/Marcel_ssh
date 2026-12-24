@@ -860,9 +860,14 @@ pub async fn agent_save_user_message(
 
 /// Resolve absolute filesystem path for a relative image path (for asset protocol).
 #[tauri::command]
-pub async fn agent_resolve_image_path(relative_path: String) -> Result<String, AppError> {
-    let abs =
-        crate::image_store::absolute_path(&relative_path).map_err(|e| AppError::Agent(e))?;
+pub async fn agent_resolve_image_path(
+    state: State<'_, AppState>,
+    relative_path: String,
+) -> Result<String, AppError> {
+    let abs = crate::image_store::absolute_path(&relative_path).map_err(AppError::Agent)?;
+    if !abs.is_file() {
+        fetch_synced_image(&state, &relative_path).await?;
+    }
     Ok(abs.to_string_lossy().to_string())
 }
 
@@ -878,10 +883,16 @@ pub async fn agent_read_message_image(
     if let Ok(url) = crate::image_store::read_image_data_url(&relative_path) {
         return Ok(url);
     }
-    // 本机没有：查这条图片是不是同步来的。
+    fetch_synced_image(&state, &relative_path).await?;
+    crate::image_store::read_image_data_url(&relative_path)
+        .map_err(|e| AppError::Agent(format!("读取图片失败: {e}")))
+}
+
+/// 历史缩略图和撤回恢复共用同步服务取图，不连接原 SSH 主机。
+async fn fetch_synced_image(state: &AppState, relative_path: &str) -> Result<(), AppError> {
     let Some((device, blob)) = state
         .conversation_db
-        .sync_blob_ref_for(&relative_path)
+        .sync_blob_ref_for(relative_path)
         .map_err(|e| AppError::Agent(format!("查询图片同步信息失败: {e}")))?
     else {
         return Err(AppError::Agent(
@@ -893,10 +904,16 @@ pub async fn agent_read_message_image(
             "图片在另一台设备上，暂时取不到（那台设备可能已关闭同步或删掉了它）。".into(),
         ));
     };
-    crate::image_store::save_bytes_from_sync(&relative_path, &bytes)
-        .map_err(|e| AppError::Agent(format!("保存同步来的图片失败: {e}")))?;
-    crate::image_store::read_image_data_url(&relative_path)
-        .map_err(|e| AppError::Agent(format!("读取图片失败: {e}")))
+    // 网络等待期间对话可能已被撤回或删除。
+    if state
+        .conversation_db
+        .sync_blob_ref_for(relative_path)?
+        .is_none()
+    {
+        return Err(AppError::Agent("图片已删除".into()));
+    }
+    crate::image_store::save_bytes_from_sync(relative_path, &bytes)
+        .map_err(|e| AppError::Agent(format!("保存同步来的图片失败: {e}")))
 }
 
 /// Delete a single persisted message image by relative path (idempotent).

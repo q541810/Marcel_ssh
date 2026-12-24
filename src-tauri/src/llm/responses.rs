@@ -324,7 +324,10 @@ pub(crate) fn build_request_body(
             LlmRole::Tool => input.push(json!({
                 "type": "function_call_output",
                 "call_id": m.tool_call_id,
-                "output": m.content,
+                "output": match build_request_content(m, config.vision) {
+                    RequestContent::Text(text) => Value::String(text),
+                    parts => user_content_value(&parts),
+                },
             })),
         }
     }

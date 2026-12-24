@@ -618,7 +618,7 @@ export interface AgentMessage {
    * 展示内容用，所以读取一律是 `reasoningDisplay ?? reasoningContent`。
    */
   reasoningDisplay?: string;
-  /** Relative paths under config images/ for user-attached images */
+  /** Relative paths under config images/ for user attachments and tool snapshots */
   imagePaths?: string[];
   /** 仅 user 消息使用；读取时须校验它能无损重组为 content。 */
   userInput?: UserInputMetadata;
@@ -1297,6 +1297,7 @@ export type LlmStreamEvent =
 
 export interface ToolResultPayload {
   type: 'toolResult';
+  imagePaths?: string[];
   toolCallId: string;
   toolName: string;
   summary: string;

@@ -437,6 +437,7 @@ pub(crate) fn project_llm_history(messages: &[HistoryMessage]) -> Vec<LlmMessage
                     .unwrap_or(&message.content);
                 let mut item = LlmMessage::assistant(content);
                 item.role = LlmRole::Tool;
+                item.image_paths = message.image_paths.clone().filter(|p| !p.is_empty());
                 item.tool_call_id = Some(call_id.to_owned());
                 item.db_id = nonempty(&message.db_id);
                 output.push(item);

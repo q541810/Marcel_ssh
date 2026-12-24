@@ -2,10 +2,13 @@
 //!
 //! 真实的 AgentManager / LlmManager / SSE 解析 / dispatcher / SQLite 全部保留，
 //! 只把模型 HTTP 对端与命令 transport 换成可检查请求的脚本。不启动 WebView、
-//! 不连接 SSH、不读写真实配置或密钥链。一个测试只建一个无窗口的 Wry 宿主，
+//! 只连接进程内 SSH 回环，不读写真实配置或密钥链。一个测试只建一个无窗口的 Wry 宿主，
 //! 避免桌面 event loop 在多个并发测试间争用全局状态。
 //! 本模块由 Windows 测试配置挂载；历史投影本身的跨平台契约另有独立测试。
 //! 运行：`cargo test --lib scripted_production_loop -- --nocapture`。
+
+#[path = "view_image_tests.rs"]
+mod view_image_tests;
 
 use std::collections::{HashMap, VecDeque};
 use std::path::Path;

@@ -1,0 +1,286 @@
+//! Read a remote file over SFTP, then keep only its normalized, static snapshot.
+use std::io::Cursor;
+
+use async_trait::async_trait;
+use image::{imageops::FilterType, DynamicImage, ImageDecoder, ImageFormat, ImageReader, Limits};
+use serde_json::{json, Value};
+use tokio::io::AsyncReadExt;
+
+use super::{AgentTool, ToolContext, ToolOutput};
+use crate::agent::risk::Disposition;
+use crate::error::AppError;
+use crate::util::{validate_sftp_remote_path, MAX_PREVIEW_IMAGE_BYTES};
+
+// 与 src/lib/imageAttach.ts 的用户附图保持一致。解码内存还要单独限制，
+// 小体积的 PNG / GIF 也可能声明极大的画布，尤其不能在手机上直接分配。
+const MAX_EDGE: u32 = 2048;
+const MAX_SNAPSHOT_BYTES: usize = 5 * 1024 * 1024;
+const DECODE_BUDGET: u64 = 128 * 1024 * 1024;
+const TOO_LARGE: &str = "图片解码所需内存过大，请先缩小原图";
+const INVALID: &str = "图片已损坏或无法解码";
+const FORMATS: &str = "仅支持 PNG、JPEG、WebP 和 GIF 图片";
+
+pub struct ViewImageTool;
+
+#[async_trait]
+impl AgentTool for ViewImageTool {
+    fn name(&self) -> &str {
+        "view_image"
+    }
+
+    fn description(&self) -> &str {
+        "View a PNG, JPEG, WebP or GIF on the remote server via SFTP. A resized snapshot \
+         (first frame for animations) is sent to the current model provider and kept with \
+         the conversation. Takes an absolute remote path, not a URL."
+    }
+
+    fn parameters_schema(&self) -> Value {
+        json!({
+            "type": "object",
+            "properties": { "path": { "type": "string", "description": "Absolute remote image path" } },
+            "required": ["path"],
+            "additionalProperties": false
+        })
+    }
+
+    fn disposition(&self) -> Disposition {
+        Disposition::Allow
+    }
+
+    fn validate_arguments(&self, params: &Value) -> Result<(), String> {
+        validate_sftp_remote_path(params["path"].as_str().unwrap_or_default())
+            .map(|_| ())
+            .map_err(|e| e.to_string())
+    }
+
+    async fn execute(&self, params: Value, ctx: &ToolContext) -> Result<ToolOutput, AppError> {
+        let path = match validate_sftp_remote_path(params["path"].as_str().unwrap_or_default()) {
+            Ok(path) => path,
+            Err(e) => return Ok(ToolOutput::fail("查看图片失败", e.to_string())),
+        };
+        let Some(conversation) = ctx.conversation_id.as_deref() else {
+            return Ok(ToolOutput::fail("查看图片失败", "找不到所属对话"));
+        };
+        let result = tokio::select! {
+            biased;
+            () = super::task_cancelled(ctx) => Err("查看图片已取消".into()),
+            result = read_snapshot(ctx, &path) => result,
+        };
+        Ok(
+            match result.and_then(|snapshot| snapshot.store(conversation, &path)) {
+                Ok(output) => output,
+                Err(reason) => ToolOutput::fail(format!("查看图片失败 {path}"), reason),
+            },
+        )
+    }
+}
+
+async fn read_snapshot(ctx: &ToolContext, path: &str) -> Result<Snapshot, String> {
+    let bytes = {
+        let sftp = ctx
+            .ssh
+            .open_sftp(&ctx.session_id)
+            .await
+            .map_err(|e| format!("无法建立 SFTP 连接：{e}"))?;
+        let meta = sftp
+            .metadata(path)
+            .await
+            .map_err(|e| format!("无法获取图片信息：{e}"))?;
+        if !meta.is_regular() {
+            return Err("只能查看普通图片文件".into());
+        }
+        check_size(meta.len())?;
+        let file = sftp
+            .open_with_flags(path, russh_sftp::protocol::OpenFlags::READ)
+            .await
+            .map_err(|e| format!("无法打开图片：{e}"))?;
+        // 不能只信 stat，读取过程中远端文件也可能被替换或增长。
+        let mut bytes = Vec::new();
+        file.take(MAX_PREVIEW_IMAGE_BYTES + 1)
+            .read_to_end(&mut bytes)
+            .await
+            .map_err(|e| format!("图片读取中断：{e}"))?;
+        check_size(bytes.len() as u64)?;
+        bytes
+    };
+    // 取消时即便阻塞任务仍在解码，也不会在后台留下图片文件。
+    tokio::task::spawn_blocking(move || decode_snapshot(&bytes))
+        .await
+        .map_err(|_| "处理图片失败".to_owned())?
+}
+
+fn check_size(size: u64) -> Result<(), String> {
+    if size > MAX_PREVIEW_IMAGE_BYTES {
+        Err(format!(
+            "图片超过 {} MB，请先缩小原图",
+            MAX_PREVIEW_IMAGE_BYTES / (1024 * 1024)
+        ))
+    } else {
+        Ok(())
+    }
+}
+
+struct Snapshot {
+    width: u32,
+    height: u32,
+    bytes: usize,
+    format: ImageFormat,
+    webp: Vec<u8>,
+    snapshot_width: u32,
+    snapshot_height: u32,
+}
+
+impl Snapshot {
+    fn store(self, conversation: &str, path: &str) -> Result<ToolOutput, String> {
+        // 调用 id 来自模型，不用它拼本机文件名。
+        let rel = crate::image_store::save_image_bytes(
+            conversation,
+            &crate::image_store::new_message_id(),
+            0,
+            &self.webp,
+        )
+        .map_err(|_| "无法保存图片快照，请检查可用存储空间".to_owned())?;
+        let mut output = ToolOutput::ok(
+            format!("查看图片 {path}"),
+            format!(
+                "{path} ({:?}, {} × {}, {} bytes). Snapshot: {} × {}{}.",
+                self.format,
+                self.width,
+                self.height,
+                self.bytes,
+                self.snapshot_width,
+                self.snapshot_height,
+                if self.format == ImageFormat::Gif {
+                    ", first frame"
+                } else {
+                    ""
+                }
+            ),
+        )
+        .with_metadata(json!({
+            "path": path, "bytes": self.bytes, "width": self.width, "height": self.height,
+            "format": format!("{:?}", self.format),
+            "snapshotWidth": self.snapshot_width, "snapshotHeight": self.snapshot_height,
+        }));
+        output.image_paths = Some(vec![rel]);
+        Ok(output)
+    }
+}
+
+fn decode_error(e: image::ImageError) -> String {
+    match e {
+        image::ImageError::Limits(_) => TOO_LARGE,
+        _ => INVALID,
+    }
+    .into()
+}
+
+fn decode_snapshot(bytes: &[u8]) -> Result<Snapshot, String> {
+    let format = image::guess_format(bytes).map_err(|_| FORMATS)?;
+    if !matches!(
+        format,
+        ImageFormat::Png | ImageFormat::Jpeg | ImageFormat::Gif | ImageFormat::WebP
+    ) {
+        return Err(FORMATS.into());
+    }
+    let mut reader = ImageReader::with_format(Cursor::new(bytes), format);
+    let mut limits = Limits::default();
+    limits.max_alloc = Some(DECODE_BUDGET);
+    reader.limits(limits.clone());
+    let mut decoder = reader.into_decoder().map_err(decode_error)?;
+    let (w, h) = decoder.dimensions();
+    if w == 0 || h == 0 {
+        return Err(INVALID.into());
+    }
+    if u64::from(w) * u64::from(h) > DECODE_BUDGET / 4 {
+        return Err(TOO_LARGE.into());
+    }
+    limits
+        .reserve(decoder.total_bytes())
+        .map_err(decode_error)?;
+    decoder.set_limits(limits).map_err(decode_error)?;
+    let orientation = decoder
+        .orientation()
+        .unwrap_or(image::metadata::Orientation::NoTransforms);
+    let mut img = DynamicImage::from_decoder(decoder).map_err(decode_error)?;
+    img.apply_orientation(orientation);
+    let (width, height) = (img.width(), img.height());
+    if width.max(height) > MAX_EDGE {
+        img = img.resize(MAX_EDGE, MAX_EDGE, FilterType::Triangle);
+    }
+    // 使用纯 Rust WebP 编码保留透明通道和小字，重新编码也会去掉 EXIF 等元数据。
+    // 无损编码无法调质量，超过附件预算时继续等比缩小。
+    loop {
+        let mut webp = Cursor::new(Vec::new());
+        img.write_to(&mut webp, ImageFormat::WebP)
+            .map_err(|_| "无法编码图片快照")?;
+        if webp.get_ref().len() <= MAX_SNAPSHOT_BYTES {
+            return Ok(Snapshot {
+                width,
+                height,
+                bytes: bytes.len(),
+                format,
+                webp: webp.into_inner(),
+                snapshot_width: img.width(),
+                snapshot_height: img.height(),
+            });
+        }
+        let edge = img.width().max(img.height()) * 3 / 4;
+        img = img.resize(edge, edge, FilterType::Triangle);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use image::{codecs::gif::GifEncoder, Frame, Rgba, RgbaImage};
+
+    #[test]
+    fn view_image_decodes_by_content_and_bounds_output() {
+        for format in [ImageFormat::Png, ImageFormat::Jpeg, ImageFormat::WebP] {
+            let mut data = Cursor::new(Vec::new());
+            DynamicImage::new_rgb8(4096, 24)
+                .write_to(&mut data, format)
+                .unwrap();
+            let result = decode_snapshot(data.get_ref()).unwrap();
+            assert_eq!(result.format, format);
+            assert_eq!((result.width, result.height), (4096, 24));
+            assert_eq!((result.snapshot_width, result.snapshot_height), (2048, 12));
+            assert_eq!(
+                image::guess_format(&result.webp).unwrap(),
+                ImageFormat::WebP
+            );
+            assert!(result.webp.len() <= MAX_SNAPSHOT_BYTES);
+        }
+    }
+
+    #[test]
+    fn view_image_gif_uses_only_first_frame() {
+        let mut data = Vec::new();
+        let frame = |r| RgbaImage::from_pixel(4, 4, Rgba([r, 0, 0, 255]));
+        GifEncoder::new(&mut data)
+            .encode_frames([Frame::new(frame(255)), Frame::new(frame(0))])
+            .unwrap();
+        let result = decode_snapshot(&data).unwrap();
+        assert_eq!(
+            image::load_from_memory(&result.webp).unwrap().into_rgba8(),
+            frame(255)
+        );
+    }
+
+    #[test]
+    fn view_image_rejects_broken_oversized_or_disguised_files() {
+        for path in ["", "a.png", "https://example.test/1.png", "/foo/../bar.png"] {
+            assert!(ViewImageTool
+                .validate_arguments(&json!({"path": path}))
+                .is_err());
+        }
+        assert!(check_size(MAX_PREVIEW_IMAGE_BYTES).is_ok());
+        assert!(check_size(MAX_PREVIEW_IMAGE_BYTES + 1).is_err());
+        assert!(decode_snapshot(b"<svg>not a png</svg>").is_err());
+        assert!(decode_snapshot(b"GIF89a").is_err());
+        // GIF 头声称有 65535 × 65535 画布。不能为它分配像素内存。
+        let data = b"GIF89a\xff\xff\xff\xff\x00\x00\x00\x2c\x00\x00\x00\x00\x01\x00\x01\x00\x00";
+        assert!(decode_snapshot(data).is_err());
+    }
+}

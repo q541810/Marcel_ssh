@@ -45,6 +45,14 @@ afterEach(() => {
   document.body.innerHTML = '';
 });
 
+it('查看远程图片前展示来源路径和图片去向', () => {
+  render(true, { ...TOOL_CALL, name: 'view_image', arguments: { path: '/srv/图.png' } });
+  expect(document.body.textContent).toContain('/srv/图.png');
+  expect(document.body.textContent).toContain('发给当前模型服务商');
+  expect(document.body.textContent).toContain('随对话保存');
+  expect(document.querySelector('img')).toBeNull();
+});
+
 function render(
   withRejectAndStop = true,
   toolCall: ToolCallInfo = TOOL_CALL,

@@ -628,28 +628,23 @@ impl ConversationDb {
         &self,
         rel: &str,
     ) -> Result<Option<(String, String)>, crate::error::AppError> {
+        let Some((owner, _)) = rel.split_once('/') else {
+            return Ok(None);
+        };
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn
             .prepare(
-                "SELECT synced_images_json FROM messages                  WHERE synced_images_json IS NOT NULL",
+                "SELECT synced_images_json FROM messages WHERE conversation_id = ?1
+                 AND synced_images_json IS NOT NULL",
             )
             .map_err(|e| crate::error::AppError::Other(format!("查图片同步信息失败：{e}")))?;
-        let rows: Vec<String> = stmt
-            .query_map([], |r| r.get::<_, String>(0))
-            .map_err(|e| crate::error::AppError::Other(format!("查图片同步信息失败：{e}")))?
-            .filter_map(|r| r.ok())
-            .collect();
-        for json in rows {
-            let Ok(entries) = serde_json::from_str::<Vec<serde_json::Value>>(&json) else {
-                continue;
-            };
-            for e in entries {
-                if e.get("rel").and_then(|v| v.as_str()) == Some(rel) {
-                    let blob = e.get("blob").and_then(|v| v.as_str()).unwrap_or("");
-                    let device = e.get("device").and_then(|v| v.as_str()).unwrap_or("");
-                    if !blob.is_empty() && !device.is_empty() {
-                        return Ok(Some((device.to_string(), blob.to_string())));
-                    }
+        let rows = stmt
+            .query_map([owner], |r| r.get::<_, String>(0))
+            .map_err(|e| crate::error::AppError::Other(format!("查图片同步信息失败：{e}")))?;
+        for json in rows.flatten() {
+            for (path, device, blob) in messages::synced_images(owner, &json) {
+                if path == rel {
+                    return Ok(Some((device.to_owned(), blob.to_owned())));
                 }
             }
         }

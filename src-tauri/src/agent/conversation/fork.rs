@@ -119,6 +119,8 @@ fn copy_rows(
             "id" => "?1",
             "conversation_id" => "?2",
             "image_paths_json" => "?3",
+            // 分叉图片改了会话桶和文件名，必须按新路径登记同步引用。
+            "synced_images_json" => "NULL",
             "turn_state" => "?4",
             other => other,
         })

@@ -361,6 +361,7 @@ export function toolFileRefs(
   const host = stringArg(args, 'host');
   const refs: (FileRef | null)[] = [];
   switch (toolName) {
+    case 'view_image':
     case 'read_file':
     case 'write_file':
     case 'edit_file':

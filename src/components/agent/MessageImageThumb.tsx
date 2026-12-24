@@ -9,6 +9,7 @@ interface Props {
   onRemove?: () => void;
   onPreview?: (src: string) => void;
   label?: string;
+  fit?: 'cover' | 'contain';
 }
 
 /** Thumbnail for a persisted relative image path under config images/. */
@@ -19,6 +20,7 @@ export default function MessageImageThumb({
   onRemove,
   onPreview,
   label = '图片',
+  fit = 'cover',
 }: Props) {
   const [src, setSrc] = useState<string | null>(null);
   const [failed, setFailed] = useState(false);
@@ -68,9 +70,14 @@ export default function MessageImageThumb({
           onClick={() => onPreview(src)}
           aria-label={`预览 ${label}`}
           aria-haspopup="dialog"
-          className="h-full w-full rounded-md focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-indigo-400"
+          className="pressable h-full w-full rounded-md focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-indigo-400"
         >
-          <img src={src} alt={label} className="h-full w-full object-cover rounded-md border border-edge" onError={() => setFailed(true)} />
+          <img
+            src={src}
+            alt={label}
+            className={`h-full w-full rounded-md border border-edge ${fit === 'contain' ? 'object-contain' : 'object-cover'}`}
+            onError={() => setFailed(true)}
+          />
         </button>
       ) : <img
         src={src}

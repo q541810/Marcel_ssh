@@ -111,6 +111,47 @@ pub struct EarlierMessagesResult {
     pub has_more: bool,
 }
 
+/// 仅信任当前会话桶里由 image_store 生成的相对文件名。同步引用不落到本机待上传列。
+pub(super) fn synced_images<'a>(
+    conversation: &'a str,
+    refs: &'a str,
+) -> impl Iterator<Item = (&'a str, &'a str, &'a str)> {
+    #[derive(Deserialize)]
+    struct Entry<'a> {
+        rel: &'a str,
+        device: &'a str,
+        blob: &'a str,
+    }
+    fn valid_part(s: &str) -> bool {
+        !s.is_empty()
+            && s.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+    }
+    serde_json::from_str::<Vec<Entry>>(refs)
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(move |entry| {
+            let (owner, file) = entry.rel.split_once('/')?;
+            (owner == conversation
+                && valid_part(owner)
+                && valid_part(file.strip_suffix(".webp")?)
+                && !entry.device.is_empty()
+                && !entry.blob.is_empty())
+            .then_some((entry.rel, entry.device, entry.blob))
+        })
+}
+
+fn synced_image_paths(conversation: &str, refs: &str) -> Option<String> {
+    let paths: Vec<_> = synced_images(conversation, refs)
+        .map(|(path, _, _)| path)
+        .collect();
+    if paths.is_empty() {
+        None
+    } else {
+        serde_json::to_string(&paths).ok()
+    }
+}
+
 impl ConversationDb {
     pub fn load_messages(&self, conversation_id: &str) -> RusqliteResult<Vec<StoredMessage>> {
         let conn = self.conn.lock().unwrap();
@@ -380,9 +421,13 @@ impl ConversationDb {
     }
 
     pub(super) fn map_stored_message(row: &rusqlite::Row<'_>) -> RusqliteResult<StoredMessage> {
+        let conversation_id: String = row.get(1)?;
+        let image_paths_json = row.get(8).ok().or_else(|| {
+            synced_image_paths(&conversation_id, &row.get::<_, String>(11).ok()?)
+        });
         Ok(StoredMessage {
             id: row.get(0)?,
-            conversation_id: row.get(1)?,
+            conversation_id,
             role: row.get(2)?,
             content: row.get(3)?,
             timestamp: row.get(4)?,
@@ -392,7 +437,7 @@ impl ConversationDb {
                 .unwrap_or(chrono::DateTime::<Utc>::MIN_UTC),
             tool_calls_json: row.get(6).ok(),
             reasoning_content: row.get(7).ok(),
-            image_paths_json: row.get(8).ok(),
+            image_paths_json,
             // 未知串 → None（降级运行读到未来版本写的值时不冒充正常结束）
             turn_state: row
                 .get::<_, Option<String>>(9)
@@ -633,13 +678,16 @@ impl ConversationDb {
         let paths_to_delete: Vec<String> = {
             let conn = self.conn.lock().unwrap();
             let mut stmt = conn.prepare(
-                "SELECT role, image_paths_json FROM messages
+                "SELECT role, image_paths_json, synced_images_json FROM messages
                  WHERE conversation_id = ?1 AND timestamp >= ?2
                  ORDER BY timestamp ASC, rowid ASC",
             )?;
             let rows: Vec<(String, Option<String>)> = stmt
                 .query_map((conversation_id, from_timestamp), |row| {
-                    Ok((row.get(0)?, row.get(1)?))
+                    let paths = row.get::<_, Option<String>>(1)?.or_else(|| {
+                        synced_image_paths(conversation_id, &row.get::<_, String>(2).ok()?)
+                    });
+                    Ok((row.get(0)?, paths))
                 })?
                 .filter_map(|r| r.ok())
                 .collect();
@@ -1112,6 +1160,59 @@ mod tests {
             .expect("Failed to load messages");
         assert_eq!(messages.len(), 1);
         assert_eq!(messages[0].content, "keep");
+    }
+
+    #[test]
+    fn view_image_synced_snapshot_is_projected_without_reupload_and_forks_independently() {
+        let _guard = crate::image_store::test_lock();
+        let dir = tempfile::tempdir().unwrap();
+        crate::image_store::init(dir.path());
+        let db = create_test_db();
+        let conv = db.create_conversation("server", "image").unwrap();
+        let row = db
+            .save_message(
+                &conv.id,
+                "tool",
+                "image",
+                "2026-01-01T00:00:00Z",
+                None,
+                None,
+            )
+            .unwrap();
+        let rel = crate::image_store::relative_path(&conv.id, "image", 0);
+        let refs = serde_json::json!([
+            {"rel":rel, "device":"peer", "blob":"a".repeat(64)},
+            {"rel":"foreign/other.webp", "device":"peer", "blob":"b".repeat(64)},
+            {"rel":format!("{}/../other.webp", conv.id), "device":"peer", "blob":"c".repeat(64)},
+        ]);
+        db.sync_set_images(&row.id, &refs.to_string()).unwrap();
+        let rows = db.load_messages(&conv.id).unwrap();
+        assert_eq!(
+            rows[0].image_paths_json,
+            Some(serde_json::json!([rel]).to_string())
+        );
+        assert!(db.sync_pending_images().unwrap().is_empty());
+        assert_eq!(
+            db.sync_blob_ref_for(&rel).unwrap(),
+            Some(("peer".into(), "a".repeat(64)))
+        );
+        crate::image_store::save_bytes_from_sync(&rel, b"snapshot").unwrap();
+        let fork = db.fork_conversation(&conv.id, None, "fork", false).unwrap();
+        let copied = db.load_messages(&fork.conversation.id).unwrap();
+        let paths: Vec<String> =
+            serde_json::from_str(copied[0].image_paths_json.as_deref().unwrap()).unwrap();
+        assert_eq!(
+            db.sync_pending_images().unwrap(),
+            vec![(copied[0].id.clone(), paths.clone())]
+        );
+        db.delete_messages_from_timestamp(&conv.id, &row.timestamp)
+            .unwrap();
+        assert!(crate::image_store::read_image_bytes(&rel).is_err());
+        assert_eq!(
+            crate::image_store::read_image_bytes(&paths[0]).unwrap(),
+            b"snapshot"
+        );
+        db.delete_conversation(&fork.conversation.id).unwrap();
     }
 
     #[test]

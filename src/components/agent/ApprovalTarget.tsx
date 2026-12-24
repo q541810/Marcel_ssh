@@ -14,7 +14,9 @@ export function ApprovalTarget({
   isLocalTool,
   isLocalSubagent,
   localLabel,
+  notice,
 }: {
+  notice?: string;
   localLabel?: string;
   /** 命令带 host = 跨机执行；空串 = 当前会话。 */
   targetHost: string;
@@ -22,9 +24,10 @@ export function ApprovalTarget({
   isLocalTool: boolean;
   isLocalSubagent: boolean;
 }) {
-  if (!targetHost && !isLocalTool) return null;
+  if (!targetHost && !isLocalTool && !notice) return null;
   return (
     <div className="space-y-1 text-meta">
+      {notice && <p className="leading-relaxed text-fg-secondary">{notice}</p>}
       {targetHost && (
         <div className="flex items-start gap-2 text-fg-secondary">
           <Server className="mt-[3px] h-3.5 w-3.5 shrink-0 text-fg-tertiary" aria-hidden />

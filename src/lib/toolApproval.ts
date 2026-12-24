@@ -51,6 +51,7 @@ export interface ToolInfo {
  * 没登记的工具（后端新加的、手改配置写进去的）显示原始名，归「其他」。
  */
 export const TOOL_INFO: readonly ToolInfo[] = [
+  { name: 'view_image', label: '查看远程图片并发送给模型', group: 'files' },
   { name: 'read_file', label: '读取文件', group: 'files', alsoLocal: true },
   { name: 'list_directory', label: '浏览目录', group: 'files', alsoLocal: true },
   { name: 'search_files', label: '搜索文件', group: 'files' },

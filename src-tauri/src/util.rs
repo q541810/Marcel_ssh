@@ -25,6 +25,9 @@ pub(crate) fn truncate_output(s: String, max_bytes: usize) -> String {
     )
 }
 
+/// 远程图片预览和 Agent 看图共用的原文件字节预算。
+pub(crate) const MAX_PREVIEW_IMAGE_BYTES: u64 = 50 * 1024 * 1024;
+
 pub(crate) fn validate_sftp_remote_path(path: &str) -> Result<String, AppError> {
     if path.is_empty() {
         return Err(AppError::Ssh("路径不能为空".into()));

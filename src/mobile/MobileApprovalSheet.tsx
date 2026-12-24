@@ -198,6 +198,7 @@ export default function MobileApprovalSheet({
         {/* 执行对象声明（安全不可协商：批准打在别机 / 用户自己电脑上的操作，必须
             能看到目标）。判据是工具名，不是参数 —— 见 `isLocalTool` 的注释。 */}
         <ApprovalTarget
+          notice={spec?.approvalNotice}
           targetHost={targetHost}
           isLocalTool={isLocalTool}
           isLocalSubagent={isLocalSubagent}

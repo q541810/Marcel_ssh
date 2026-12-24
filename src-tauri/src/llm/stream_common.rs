@@ -92,7 +92,7 @@ fn image_data_url(rel: &str) -> Result<String, String> {
     crate::image_store::read_image_data_url_cached(rel).map_err(|e| e.to_string())
 }
 
-/// `send_images`: true when vision is enabled (all image-bearing user turns keep images).
+/// 图片只来自用户附件或带调用 ID 的工具结果，其他角色一律降级。
 pub(crate) fn build_request_content(m: &LlmMessage, send_images: bool) -> RequestContent {
     // 带发送时刻的用户消息在这里补时间标记（只改发出去的文本，见 `request_text`）。
     let content = m.request_text();
@@ -101,10 +101,18 @@ pub(crate) fn build_request_content(m: &LlmMessage, send_images: bool) -> Reques
         return RequestContent::Text(content.into_owned());
     };
 
-    if !send_images || m.role != LlmRole::User {
+    let tool =
+        m.role == LlmRole::Tool && m.tool_call_id.as_deref().is_some_and(|id| !id.is_empty());
+    let unavailable = || {
         let mut text = content.to_string();
         append_image_placeholders(&mut text, paths.len());
-        return RequestContent::Text(text);
+        if tool {
+            text.push_str(" (image unavailable; no visual content provided)");
+        }
+        RequestContent::Text(text)
+    };
+    if !send_images || !(m.role == LlmRole::User || tool) {
+        return unavailable();
     }
 
     let mut parts: Vec<RequestContentPart> = Vec::new();
@@ -134,14 +142,7 @@ pub(crate) fn build_request_content(m: &LlmMessage, send_images: bool) -> Reques
     }
 
     if loaded == 0 {
-        // Missing files: degrade to placeholder text
-        let mut text = content.to_string();
-        append_image_placeholders(&mut text, paths.len());
-        return RequestContent::Text(text);
-    }
-
-    if parts.len() == 1 && parts[0].part_type == "text" {
-        RequestContent::Text(content.into_owned())
+        unavailable()
     } else {
         RequestContent::Parts(parts)
     }

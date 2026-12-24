@@ -50,7 +50,9 @@ export type ToolPayload =
   /** shell 命令：标题行显示命令预览与超时上限（取自设置），审批面板给命令块。 */
   | 'command'
   /** 文件内容/改动：卡片展开后渲染 diff（`FileChangeView`）而不是原始输出。 */
-  | 'file-change';
+  | 'file-change'
+  /** 图片快照，读取失败时在标题行标明。 */
+  | 'image';
 
 /** 流式期间提前预览参数：从累积的 JSON 里提取哪几个字段。 */
 export interface PartialPreviewSpec {
@@ -106,6 +108,8 @@ export interface ToolPresentation {
    * 呈现会把这唯一的检查点抹掉，所以这里是长文本块 + 可滚动，不做任何截断。
    */
   readonly approvalView?: 'diff' | 'prompt';
+  /** 两端在批准前展示的额外数据去向说明。 */
+  readonly approvalNotice?: string;
 
   /** 文件传输的方向，用于审批时展示两端和完成后定位文件。 */
   readonly transfer?: 'upload' | 'download';
@@ -300,6 +304,17 @@ export const TOOL_CATALOG: readonly ToolPresentation[] = [
     transfer: 'download',
     iconPaths: ['M12 3v13m-5-5 5 5 5-5M4 14v5a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-5'],
     preview: (args) => asArgString(args.remote_path) ?? '',
+  },
+  {
+    name: 'view_image',
+    label: '查看图片',
+    payload: 'image',
+    iconPaths: [
+      'M5 3h14a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2Z',
+      'M3 17l5-5 4 4 4-5 5 5M10 8a1.5 1.5 0 1 1-3 0 1.5 1.5 0 0 1 3 0',
+    ],
+    preview: pathPreview,
+    approvalNotice: '将读取远程图片，把快照发给当前模型服务商，并随对话保存。快照沿用对话的图片同步设置。',
   },
   {
     name: 'read_file',

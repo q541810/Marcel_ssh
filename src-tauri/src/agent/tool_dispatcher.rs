@@ -38,6 +38,8 @@ pub(crate) struct ToolResultEvent {
     pub was_aborted: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub metadata: Option<serde_json::Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub image_paths: Option<Vec<String>>,
 }
 
 /// Event emitted when model-based approval check starts.
@@ -81,6 +83,7 @@ pub(crate) struct DispatchResult {
     pub was_timeout: bool,
     pub was_aborted: bool,
     pub metadata: Option<serde_json::Value>,
+    pub image_paths: Option<Vec<String>>,
     pub disposition: Disposition,
 }
 
@@ -100,6 +103,7 @@ impl DispatchResult {
             was_timeout,
             was_aborted: false,
             metadata: o.metadata,
+            image_paths: o.image_paths,
             disposition,
         }
     }
@@ -116,6 +120,7 @@ impl DispatchResult {
             was_timeout: false,
             was_aborted: false,
             metadata: None,
+            image_paths: None,
             disposition,
         }
     }
@@ -128,6 +133,7 @@ impl DispatchResult {
             was_timeout: false,
             was_aborted: false,
             metadata: None,
+            image_paths: None,
             disposition: Disposition::Approval,
         }
     }
@@ -562,6 +568,7 @@ impl ToolDispatcher {
                 was_timeout: false,
                 was_aborted: false,
                 metadata: None,
+                image_paths: None,
                 disposition: effective_disposition,
             },
         }
@@ -592,6 +599,7 @@ impl ToolDispatcher {
                 was_timeout: false,
                 was_aborted: false,
                 metadata: None,
+                image_paths: None,
                 disposition: tool.disposition(),
             });
         }
@@ -1141,6 +1149,7 @@ impl ToolDispatcher {
                             was_timeout: false,
                             was_aborted: false,
                             metadata: None,
+                            image_paths: None,
                             disposition: effective_disposition,
                         });
                     }

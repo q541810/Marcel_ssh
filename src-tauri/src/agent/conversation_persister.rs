@@ -217,6 +217,26 @@ impl ConversationPersister {
         }
     }
 
+    /// 快照引用只存到消息图片列，保证分叉、同步和撤回都沿用同一份引用。
+    pub fn save_tool_msg(&self, message: &LlmMessage, result: Option<&str>) -> Option<String> {
+        let images = message
+            .image_paths
+            .as_ref()
+            .and_then(|p| serde_json::to_string(p).ok());
+        self.conv_db
+            .save_message_with_images(
+                &self.conversation_id,
+                "tool",
+                &message.content,
+                &Utc::now().to_rfc3339(),
+                result,
+                None,
+                images.as_deref(),
+            )
+            .ok()
+            .map(|saved| saved.id)
+    }
+
     /// 持久化一条消息；返回 DB row id（`messages.id`，压缩定位锚点）。
     /// 调用方负责把它回填到对应 `LlmMessage.db_id`。
     pub fn save_msg(

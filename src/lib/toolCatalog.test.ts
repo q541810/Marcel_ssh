@@ -90,6 +90,8 @@ describe('toolPreview', () => {
 
   it('shows paths for file tools and root for a bare list_directory', () => {
     expect(toolPreview('read_file', { path: '/etc/hosts' })).toBe('/etc/hosts');
+    expect(toolPreview('view_image', { path: '/图/1.png' })).toBe('/图/1.png');
+    expect(toolSpec('view_image')?.approvalNotice).toContain('模型服务商');
     expect(toolPreview('edit_file', { path: '/etc/hosts' })).toBe('/etc/hosts');
     expect(toolPreview('list_directory', {})).toBe('/');
     // 空串也回退到根目录（原实现是真值判断，不是 null 判断）
@@ -561,6 +563,7 @@ describe('已登记的消费方不再自带工具名判定（白名单制，见�
     'suggest_next',
     'bash',
     'read_history',
+    'view_image',
     'read_file',
     'list_directory',
     'search_files',

@@ -7,6 +7,7 @@ import LiveOutputPanel from './LiveOutputPanel';
 import Reveal from '@/components/ui/Reveal';
 import TransientReveal from './TransientReveal';
 import ToolFileChips from './ToolFileChips';
+import ToolImageSnapshots from './ToolImageSnapshots';
 import { useSettingsStore } from '@/stores/settingsStore';
 import { readWebToolStatus, webToolChips, webToolDetails, webToolNotice } from '@/lib/webToolStatus';
 import {
@@ -277,6 +278,10 @@ function ToolCallCard({ message, autoExpand, searchKeyword, messageId, onExpandC
         preview={preview}
         trailing={
           <>
+            {!isExecuting && !tr.success && !tr.blocked && !tr.wasTimeout && !tr.wasAborted &&
+              toolSpec(tr.toolName)?.payload === 'image' && (
+                <ToolChip tone="warning" title={tr.result}>查看失败</ToolChip>
+              )}
             {tr.blocked && (
               <span className="flex-shrink-0 text-meta text-red-400 font-medium">已阻止</span>
             )}
@@ -300,6 +305,9 @@ function ToolCallCard({ message, autoExpand, searchKeyword, messageId, onExpandC
           </>
         }
       >
+        {!isExecuting && tr.success && !tr.blocked && !!message.imagePaths?.length && (
+          <ToolImageSnapshots paths={message.imagePaths} metadata={tr.metadata} />
+        )}
         {/* 文件类工具的路径芯片：只在卡片展开后给——过程信息保持安静，每张卡下面都挂一排芯片
             会让对话变吵；要找文件时用户本来就会展开它（成品文件由正文里的路径链接承载） */}
         <Reveal show={!isExecuting && tr.success && !tr.blocked && expanded}>

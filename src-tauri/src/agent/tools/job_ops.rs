@@ -503,7 +503,7 @@ impl AgentTool for JobOutputTool {
                 Duration::from_millis(timeout_ms),
                 tool_caller(ctx),
             ) => result?,
-            () = task_cancelled(ctx) => {
+            () = super::task_cancelled(ctx) => {
                 return Ok(cancelled_wait(job_id));
             }
         };
@@ -580,28 +580,6 @@ impl AgentTool for JobOutputTool {
             "idle_ms": result.idle_ms,
         })))
     }
-}
-
-/// 所属任务被取消时结束的 future。
-///
-/// `job_output(wait=true)` 一等就是几分钟。停止级联只终止被停任务**自己名下**的
-/// 作业；模型等的如果是更早一轮留下的旧作业，没有谁来替它结算，等待就只能挂到
-/// 超时——「停止」按钮看起来像没反应。所以等待同时听任务自己的取消信号。
-///
-/// 信号被置位（已取消）与发送端被丢弃（任务收尾）都算结束。没有可听的信号时
-/// （没有任务上下文，或这个任务不在取消登记表里）**永不结束**：这种情况只是
-/// 「听不到取消」，不代表任务已被取消——把它当成已取消，会让不登记的调用路径
-/// 每次读取都被误判成取消。任务真的在调用前就被取消时，循环在派发工具之前就
-/// 已经拦下了（`execute_single_tool`）。
-async fn task_cancelled(ctx: &ToolContext) {
-    let Some(task_id) = ctx.task_id.as_deref() else {
-        return std::future::pending::<()>().await;
-    };
-    let state = ctx.app_handle.state::<crate::AppState>();
-    let Some(mut rx) = state.task_cancel.subscribe(task_id) else {
-        return std::future::pending::<()>().await;
-    };
-    let _ = rx.changed().await;
 }
 
 /// 等待被任务取消打断时的结果：说明「是不再等了」，别让模型以为作业有了结局。

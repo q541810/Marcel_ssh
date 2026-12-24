@@ -171,12 +171,7 @@ pub(super) async fn execute_tool_batches(
 
     for mut res in all_results {
         let tool_result_json = serde_json::to_string(&res.persisted).ok();
-        if let Some(db_id) = persister.save_msg(
-            "tool",
-            &res.tool_msg.content,
-            tool_result_json.as_deref(),
-            None,
-        ) {
+        if let Some(db_id) = persister.save_tool_msg(&res.tool_msg, tool_result_json.as_deref()) {
             res.tool_msg.db_id = Some(db_id.clone());
             // 落库 id 已广播（下方 emit），前端 store 拿得到 → pressure 压缩
             // 可用它作区间锚点（shrink_to_known_tail 的 known_only 判定）。
@@ -470,6 +465,9 @@ async fn execute_single_tool(
             tc.name
         );
         exec.was_aborted = true;
+        for path in exec.image_paths.take().into_iter().flatten() {
+            let _ = crate::image_store::delete_image(&path);
+        }
         let notice = interruption_notice(env.registry.get(&tc.name).and_then(|t| t.command_host()));
         if exec.output.is_empty() {
             exec.output = notice;
@@ -516,6 +514,7 @@ async fn execute_single_tool(
                 was_timeout: exec.was_timeout,
                 was_aborted: exec.was_aborted,
                 metadata: exec.metadata.clone(),
+                image_paths: exec.image_paths.clone(),
             },
         );
     }
@@ -542,7 +541,7 @@ async fn execute_single_tool(
         tool_calls: None,
         tool_call_id: Some(tc.id.clone()),
         reasoning_content: None,
-        image_paths: None,
+        image_paths: exec.image_paths,
         finish_reason: None,
         db_id: None,
         db_id_known: false,
