@@ -75,6 +75,8 @@ export interface TerminalInstance {
   onDataDisposable?: { dispose: () => void };
   /** 未显示或已释放为 undefined，加载失败时保留 xterm 默认渲染器。 */
   renderer?: TerminalRenderer | null;
+  /** 只在卸掉画布的后台 DOM 渲染器中合绘同样式的文字。 */
+  backgroundJoiner?: number;
   /** 与 xterm 实例无关、随容器存在的监听（右键粘贴、点击聚焦）。 */
   domListeners: Array<() => void>;
   /** 绑在当前 xterm 实例上的监听；休眠释放实例时一并撤掉，唤醒重建时重装。 */
@@ -109,6 +111,35 @@ export interface TerminalAppearance {
 
 /** 冻结流程等待 xterm 解析完积压写入的上限；超时就放弃这次休眠。 */
 const FLUSH_TIMEOUT_MS = 1500;
+
+/** xterm 5.5 滚屏会经选区刷新重绘隐藏 DOM，display:none 下逐字测宽又无法命中缓存。 */
+function joinBackgroundText(terminal: XTerm): number | undefined {
+  if (
+    typeof terminal.registerCharacterJoiner !== 'function' ||
+    typeof terminal.deregisterCharacterJoiner !== 'function'
+  ) return;
+  // 仅绑定当前 DOM 渲染器自己的测宽节点。结构不匹配时保留默认行为。
+  const probes = terminal.element?.querySelectorAll(
+    ':scope > .xterm-screen > .xterm-helpers > .xterm-width-cache-measure-container[aria-hidden="true"] > span.xterm-char-measure-element',
+  );
+  if (!probes?.length) return;
+  let pending = false;
+  return terminal.registerCharacterJoiner((text) => {
+    if (text.length < 2) return [];
+    // xterm 同步测完整段后仍把文字留在测宽节点。每轮绘制结束清一次，避免清屏后残留。
+    if (!pending) {
+      pending = true;
+      queueMicrotask(() => {
+        pending = false;
+        probes.forEach((probe) => {
+          const sample = probe.firstChild;
+          if (sample instanceof Text && sample === probe.lastChild) sample.data = '';
+        });
+      });
+    }
+    return [[0, text.length]];
+  });
+}
 
 class TerminalInstanceManager {
   private instances = new Map<string, TerminalInstance>();
@@ -409,6 +440,11 @@ class TerminalInstanceManager {
   private ensureRenderer(instance: TerminalInstance) {
     const terminal = instance.terminal;
     if (!terminal || instance.renderer !== undefined) return;
+    const joiner = instance.backgroundJoiner;
+    if (joiner !== undefined) {
+      terminal.deregisterCharacterJoiner(joiner);
+      instance.backgroundJoiner = undefined;
+    }
     try {
       const renderer = instance.surface?.createRenderer() ?? new WebglAddon();
       instance.renderer = renderer;
@@ -422,6 +458,20 @@ class TerminalInstanceManager {
       // 无 WebGL2 时，半初始化的插件已订阅选项。此时改光标会让旧终端进入图集缓存。
       this.releaseRenderer(instance, false);
       instance.renderer = null;
+      if (joiner !== undefined) {
+        // 画布重装失败才会沿用后台 DOM。xterm 5.5 要等恢复可见后才重绘，
+        // 先让合绘文本沿用行的默认字距，避免首帧把整段宽度当成每个字的间距。
+        const spans = terminal.element?.querySelectorAll<HTMLElement>(
+          ':scope > .xterm-screen > .xterm-rows > div > span[style]',
+        );
+        spans?.forEach((span) => {
+          const text = span.firstChild;
+          if (text instanceof Text && text === span.lastChild && text.length > 1) {
+            span.style.removeProperty('letter-spacing');
+          }
+        });
+        terminal.refresh(0, terminal.rows - 1);
+      }
       console.warn('Terminal renderer unavailable, using the default renderer:', err);
     }
   }
@@ -437,8 +487,10 @@ class TerminalInstanceManager {
     try {
       // xterm 插件自行撤掉画布、事件监听并恢复默认渲染器。
       renderer?.dispose();
+      return !!renderer;
     } catch {
       // Already disposed or failed to activate.
+      return false;
     } finally {
       // 后台释放画布或丢失 WebGL 上下文时，终端仍会继续使用。
       if (terminal && blink) terminal.options.cursorBlink = true;
@@ -462,6 +514,7 @@ class TerminalInstanceManager {
     this.releaseRenderer(instance);
 
     const terminal = instance.terminal;
+    instance.backgroundJoiner = undefined;
     instance.terminal = null;
     instance.fitAddon = null;
     instance.serializeAddon = null;
@@ -730,7 +783,7 @@ class TerminalInstanceManager {
       const terminal = instance.terminal;
       if (!terminal || instance.sleep) continue;
       if (!instance.visible && instance.renderer && now - instance.hiddenSince >= RELEASE_RENDERER_AFTER_MS) {
-        this.releaseRenderer(instance);
+        if (this.releaseRenderer(instance)) instance.backgroundJoiner = joinBackgroundText(terminal);
       }
       const log = instance.backgroundLog?.isSlowLog(now) ? instance.backgroundLog : undefined;
       if (

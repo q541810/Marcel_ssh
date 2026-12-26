@@ -13,6 +13,8 @@ const h = vi.hoisted(() => {
     cols: number;
     rows: number;
     options: Record<string, unknown>;
+    element = document.createElement('div');
+    probe = document.createElement('span');
     content = '';
     disposed = false;
     selection = false;
@@ -23,6 +25,8 @@ const h = vi.hoisted(() => {
     onResize() {
       return { dispose() {} };
     }
+    registerCharacterJoiner = vi.fn((_join: (text: string) => [number, number][]) => 0);
+    deregisterCharacterJoiner = vi.fn((_id: number) => {});
     buffer = { active: { type: 'normal' as 'normal' | 'alternate', viewportY: 0, baseY: 0 } };
     /** 每次 scrollToLine 的行号，以及调用瞬间已解析的内容（用来断言发生在快照之后、休眠期输出之前）。 */
     scrolls: Array<{ line: number; contentAtCall: string }> = [];
@@ -37,7 +41,17 @@ const h = vi.hoisted(() => {
     loadAddon(addon: { activate?: (t: FakeTerminal) => void }) {
       addon.activate?.(this);
     }
-    open() {}
+    open() {
+      const screen = this.element.appendChild(document.createElement('div'));
+      screen.className = 'xterm-screen';
+      const helpers = screen.appendChild(document.createElement('div'));
+      helpers.className = 'xterm-helpers';
+      const measure = helpers.appendChild(document.createElement('div'));
+      measure.className = 'xterm-width-cache-measure-container';
+      measure.setAttribute('aria-hidden', 'true');
+      this.probe.className = 'xterm-char-measure-element';
+      measure.appendChild(this.probe);
+    }
     write(data: string, cb?: () => void) {
       this.queue.push([data, cb]);
       if (this.scheduled) return;
@@ -604,16 +618,130 @@ describe('定时扫描', () => {
     mgr.setVisible('tmux', false);
     mgr.sweepIdle(inst.hiddenSince + 1000);
     expect(inst.renderer).toBe(renderer);
+    expect(terminal.registerCharacterJoiner).not.toHaveBeenCalled();
     mgr.sweepIdle(inst.hiddenSince + 20000);
     expect(disposed).toHaveBeenCalledTimes(1);
     expect(inst.renderer).toBeUndefined();
+    await mgr.sweepIdle(inst.hiddenSince + 25000);
+    expect(terminal.registerCharacterJoiner).toHaveBeenCalledOnce();
+    const join = terminal.registerCharacterJoiner.mock.calls[0][0];
+    expect(join('中文 🌊')).toEqual([[0, 5]]);
+    expect(join('')).toEqual([]);
+    expect(join('x')).toEqual([]);
     emit('tmux', 'after');
-    mgr.setVisible('tmux', true);
     await settle();
+    expect(terminal.content).toBe('beforeafter');
+    const load = vi.spyOn(terminal, 'loadAddon');
+    mgr.setVisible('tmux', true);
+    expect(terminal.deregisterCharacterJoiner).toHaveBeenCalledWith(0);
+    expect(terminal.deregisterCharacterJoiner.mock.invocationCallOrder[0]).toBeLessThan(
+      load.mock.invocationCallOrder[0],
+    );
     expect(inst.renderer).toBeDefined();
     expect(inst.renderer).not.toBe(renderer);
     expect(inst.terminal).toBe(terminal);
     expect(terminal.content).toBe('beforeafter');
+  });
+
+  it('画布重装失败时撤销后台合绘，立即要求默认渲染器重绘', async () => {
+    const inst = mgr.create('retry');
+    const terminal = lastTerm();
+    function styledText(root: HTMLElement, section: string) {
+      const screen = root.appendChild(document.createElement('div'));
+      screen.className = 'xterm-screen';
+      const rows = screen.appendChild(document.createElement('div'));
+      rows.className = section;
+      const row = rows.appendChild(document.createElement('div'));
+      const span = row.appendChild(document.createElement('span'));
+      span.style.letterSpacing = '413px';
+      span.style.color = 'red';
+      span.textContent = '<b>原样输出</b>';
+      return span;
+    }
+    const output = styledText(terminal.element, 'xterm-rows');
+    const helper = styledText(terminal.element, 'xterm-helpers');
+    mgr.create('other');
+    const other = styledText(lastTerm().element, 'xterm-rows');
+    const single = styledText(terminal.element, 'xterm-rows');
+    single.textContent = '字';
+    const nested = styledText(terminal.element, 'xterm-rows');
+    nested.appendChild(document.createElement('em'));
+    mgr.setVisible('retry', true);
+    mgr.setVisible('retry', false);
+    await mgr.sweepIdle(inst.hiddenSince + 20000);
+    expect(output.style.letterSpacing).toBe('413px');
+    vi.spyOn(terminal, 'loadAddon').mockImplementationOnce(() => {
+      throw new Error('no WebGL');
+    });
+    const refresh = vi.spyOn(terminal, 'refresh');
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    try {
+      mgr.setVisible('retry', true);
+      expect(inst.renderer).toBeNull();
+      expect(terminal.deregisterCharacterJoiner).toHaveBeenCalledWith(0);
+      expect(refresh).toHaveBeenCalledWith(0, terminal.rows - 1);
+      expect(output.style.letterSpacing).toBe('');
+      expect(output.style.color).toBe('red');
+      expect(output.textContent).toBe('<b>原样输出</b>');
+      expect(output.childElementCount).toBe(0);
+      for (const el of [helper, other, nested, single]) expect(el.style.letterSpacing).toBe('413px');
+      mgr.setVisible('retry', false);
+      await mgr.sweepIdle(inst.hiddenSince + 20000);
+      expect(terminal.registerCharacterJoiner).toHaveBeenCalledOnce();
+    } finally {
+      warn.mockRestore();
+    }
+  });
+
+  it('同步测宽结束清掉后台测量副本，不清操作中的文字或其他终端', async () => {
+    const inst = mgr.create('log');
+    const terminal = lastTerm();
+    mgr.create('other');
+    const other = lastTerm();
+    other.probe.textContent = 'other';
+    mgr.setVisible('log', true);
+    mgr.setVisible('log', false);
+    await mgr.sweepIdle(inst.hiddenSince + 20000);
+    const join = terminal.registerCharacterJoiner.mock.calls[0][0];
+    const output = terminal.element.appendChild(document.createElement('span'));
+    output.textContent = 'visible';
+    join('first');
+    join('sample');
+    terminal.probe.textContent = 'sample'.repeat(32);
+    expect(terminal.probe.textContent).toBe('sample'.repeat(32));
+    await Promise.resolve();
+    expect(terminal.probe.textContent).toBe('');
+    expect(output.textContent).toBe('visible');
+    expect(other.probe.textContent).toBe('other');
+  });
+
+  it.each(['连字接口', '测宽节点'])('缺少%s时使用默认 DOM 渲染，切回后正常装画布', async (missing) => {
+    const inst = mgr.create('compat');
+    const terminal = lastTerm();
+    if (missing === '连字接口') {
+      Object.defineProperty(terminal, 'deregisterCharacterJoiner', { value: undefined });
+    } else {
+      terminal.probe.remove();
+    }
+    mgr.setVisible('compat', true);
+    mgr.setVisible('compat', false);
+    await mgr.sweepIdle(inst.hiddenSince + 20000);
+    expect(inst.renderer).toBeUndefined();
+    expect(terminal.registerCharacterJoiner).not.toHaveBeenCalled();
+    mgr.setVisible('compat', true);
+    expect(inst.renderer).toBeDefined();
+  });
+
+  it('后台休眠销毁 xterm，唤醒后新实例不继承旧的连字注册', async () => {
+    const inst = mgr.create('restore');
+    mgr.setVisible('restore', true);
+    mgr.setVisible('restore', false);
+    await mgr.sweepIdle(inst.hiddenSince + 20000);
+    expect(lastTerm().registerCharacterJoiner).toHaveBeenCalledOnce();
+    expect(await mgr.hibernate('restore')).toBe(true);
+    mgr.setVisible('restore', true);
+    await mgr.wake('restore');
+    expect(lastTerm().deregisterCharacterJoiner).not.toHaveBeenCalled();
   });
 
   it('移动端后台只释放画布，切回不重复注册输入和触摸事件', async () => {
@@ -627,10 +755,12 @@ describe('定时扫描', () => {
     mgr.setVisible('phone', false);
     mgr.sweepIdle(inst.hiddenSince + 20000);
     expect(dispose).toHaveBeenCalledOnce();
+    expect(lastTerm().registerCharacterJoiner).toHaveBeenCalledOnce();
     expect(cleanup).not.toHaveBeenCalled();
     mgr.setVisible('phone', true);
     mgr.setVisible('phone', true);
     expect(createRenderer).toHaveBeenCalledTimes(2);
+    expect(lastTerm().deregisterCharacterJoiner).toHaveBeenCalledOnce();
     expect(mount).toHaveBeenCalledOnce();
     getTerminalSessionView()!.release('phone');
     expect(dispose).toHaveBeenCalledTimes(2);
