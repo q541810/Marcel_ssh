@@ -1076,6 +1076,8 @@ export interface WorkspaceLayoutSettings {
    * 缺字段（旧配置）按 false，即保持原布局。
    */
   agentPrimary: boolean;
+  /** 在桌面终端上方显示主机信息及其收起按钮。 */
+  showHostInfo: boolean;
 }
 
 /** MCP 记忆访问档位（后端 `McpMemoryAccess`）。 */

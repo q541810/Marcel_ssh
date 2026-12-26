@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { MessageSquare, Moon, Sun, ChevronDown } from 'lucide-react';
 import { create } from 'zustand';
 import { useConnectionStore } from '@/stores/connectionStore';
@@ -81,8 +81,19 @@ export function MonoHistory() {
 
 const useHostView = create<{ expanded: boolean }>(() => ({ expanded: true }));
 
-export function MonoHostToggle() {
+function useHostInfo() {
+  const enabled = useSettingsStore((s) => s.settings.workspaceLayout?.showHostInfo);
   const expanded = useHostView((s) => s.expanded);
+  return { enabled, expanded };
+}
+
+export function MonoHostToggle() {
+  const { enabled, expanded } = useHostInfo();
+  // 标签栏只临时收起；离开终端或关闭设置后，再次启用时应按设置展开。
+  useEffect(() => {
+    if (enabled) return () => useHostView.setState({ expanded: true });
+  }, [enabled]);
+  if (!enabled) return null;
   return (
     <button
       type="button"
@@ -99,8 +110,8 @@ export function MonoHostToggle() {
 export function MonoBanner({ session }: { session: Session }) {
   const privacy = usePrivacyMode();
   const conn = useConnectionStore((s) => s.connections.find((c) => c.id === session.configId));
-  const expanded = useHostView((s) => s.expanded);
-  if (!conn || !expanded) return null;
+  const { enabled, expanded } = useHostInfo();
+  if (!enabled || !expanded || !conn) return null;
   return (
     <div className="mono-banner">
       <div>

@@ -11,7 +11,7 @@ import type { WorkspaceLayoutSettings } from '@/lib/types';
  * Agent 去主区域，终端停进 dock。所以宽度求解只认槽位，dock 的基准宽度按当前停的面板取。
  */
 export const WORKSPACE_LAYOUT_LIMITS = {
-  navWidth: 78,
+  navWidth: 58,
   referenceWidth: 1144,
   /** 缩放系数的夹取边界：基准宽度换算显示宽度时用的就是它。 */
   scale: { min: 0.82, max: 1.35 },
@@ -45,6 +45,7 @@ export const DEFAULT_WORKSPACE_LAYOUT: WorkspaceLayoutSettings = {
   sidebarOpen: true,
   agentOpen: true,
   agentPrimary: false,
+  showHostInfo: false,
 };
 
 export interface ResolvedWorkspaceLayout {
@@ -212,6 +213,7 @@ export function normalizeWorkspaceLayout(
     agentOpen: settings?.agentOpen ?? DEFAULT_WORKSPACE_LAYOUT.agentOpen,
     // 旧配置没有这一项：按默认 false 走，即保持原布局（不因为升级换位置）
     agentPrimary: settings?.agentPrimary ?? DEFAULT_WORKSPACE_LAYOUT.agentPrimary,
+    showHostInfo: settings?.showHostInfo ?? DEFAULT_WORKSPACE_LAYOUT.showHostInfo,
   };
 }
 

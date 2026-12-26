@@ -46,6 +46,7 @@ describe('settingsStore', () => {
       sidebarOpen: true,
       agentOpen: true,
       agentPrimary: false,
+      showHostInfo: false,
     });
   });
 

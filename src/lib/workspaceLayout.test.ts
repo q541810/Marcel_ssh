@@ -127,6 +127,15 @@ describe('workspaceLayout', () => {
     expect(layout.agentBaseWidth).toBe(343);
     expect(layout.sidebarOpen).toBe(true);
     expect(layout.agentOpen).toBe(true);
+    expect(layout.showHostInfo).toBe(false);
+  });
+
+  it('显示主机信息不改面板布局，拖动面板也不重置这个开关', () => {
+    const current = { ...DEFAULT_WORKSPACE_LAYOUT, sidebarBaseWidth: 360, agentPrimary: true };
+    const enabled = mergeWorkspaceLayout(current, { showHostInfo: true });
+    expect(enabled).toEqual({ ...current, showHostInfo: true });
+    expect(mergeWorkspaceLayout(enabled, { sidebarBaseWidth: 320 }).showHostInfo).toBe(true);
+    expect(mergeWorkspaceLayout(enabled, { showHostInfo: false })).toEqual(current);
   });
 });
 
@@ -465,6 +474,7 @@ describe('终端与 Agent 互换位置', () => {
       sidebarOpen: true,
       agentOpen: true,
       agentPrimary: true,
+      showHostInfo: false,
     });
   });
 

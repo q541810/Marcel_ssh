@@ -642,6 +642,8 @@ pub struct WorkspaceLayoutSettings {
     /// 主区域放谁：false = 终端（默认），true = Agent 面板（与终端互换位置）。
     #[serde(default)]
     pub agent_primary: bool,
+    #[serde(default)]
+    pub show_host_info: bool,
 }
 
 fn default_sidebar_base_width() -> u16 {
@@ -682,6 +684,7 @@ impl<'de> Deserialize<'de> for WorkspaceLayoutSettings {
             sidebar_open: Option<bool>,
             agent_open: Option<bool>,
             agent_primary: Option<bool>,
+            show_host_info: Option<bool>,
         }
 
         let helper = Helper::deserialize(deserializer)?;
@@ -698,6 +701,7 @@ impl<'de> Deserialize<'de> for WorkspaceLayoutSettings {
             sidebar_open: helper.sidebar_open.unwrap_or(true),
             agent_open: helper.agent_open.unwrap_or(true),
             agent_primary: helper.agent_primary.unwrap_or(false),
+            show_host_info: helper.show_host_info.unwrap_or(false),
         })
     }
 }
@@ -711,6 +715,7 @@ impl Default for WorkspaceLayoutSettings {
             sidebar_open: true,
             agent_open: true,
             agent_primary: false,
+            show_host_info: false,
         }
     }
 }
@@ -1369,6 +1374,19 @@ mod tests {
         assert_eq!(parsed.agent_base_width, 343);
         assert!(parsed.sidebar_open);
         assert!(!parsed.agent_open);
+        assert!(!parsed.show_host_info);
+    }
+
+    #[test]
+    fn workspace_layout_persists_host_info_opt_in() {
+        let layout = WorkspaceLayoutSettings {
+            show_host_info: true,
+            ..Default::default()
+        };
+        let saved = serde_json::to_value(&layout).expect("serialize");
+        assert_eq!(saved["showHostInfo"], true);
+        let restored: WorkspaceLayoutSettings = serde_json::from_value(saved).expect("deserialize");
+        assert_eq!(restored, layout);
     }
 
     #[test]
