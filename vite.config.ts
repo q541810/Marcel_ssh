@@ -59,6 +59,9 @@ const nativeUi = target === "windows" ? "desktop" : target === "android" ? "mobi
 
 // https://v2.tauri.app/start/frontend/vite/
 export default defineConfig(({ command, mode }) => ({
+  optimizeDeps: {
+    entries: ["index.html"],
+  },
   define: {
     "import.meta.env.MARCEL_BUNDLED_PLATFORM": JSON.stringify(
       command === "build" && mode === "production" && !process.env.TAURI_DEBUG ? nativeUi : null,
