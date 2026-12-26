@@ -23,6 +23,70 @@ pub struct HistorySearch {
     pub limit: Option<usize>,
 }
 
+fn chat_page_sql(word_count: usize) -> String {
+    // 所有输入都走绑定参数，% / _ / 路径分隔符按字面匹配。
+    let matches = |column: &str| match word_count {
+        0 => ":terms=''".to_owned(),
+        1 => format!("instr(lower({column}), :terms)>0"),
+        _ => format!(
+            "NOT EXISTS(SELECT 1 FROM json_each(:terms) t WHERE instr(lower({column}),t.value)=0)"
+        ),
+    };
+    let title = matches("c.title");
+    let body = matches("m.content");
+    let fields = "c.id, c.title, c.connection_id, c.updated_at, c.archived_at";
+    let title_hit = format!("(:query!='' AND :conv IS NULL AND {title}) AS title_hit");
+    let message = format!(
+        "m.conversation_id=c.id
+         AND (:start IS NULL OR julianday(m.created_at)>=julianday(:start))
+         AND (:end IS NULL OR julianday(m.created_at)<julianday(:end))
+         AND {body}"
+    );
+    let scope = "(:host IS NULL OR c.connection_id=:host)
+         AND (:conv IS NULL OR c.id=:conv)
+         AND c.parent_conversation_id IS NULL
+         AND (:archived OR c.archived_at IS NULL)";
+    let hit = "latest IS NOT NULL OR (title_hit AND
+         (:start IS NULL OR julianday(c.updated_at)>=julianday(:start)) AND
+         (:end IS NULL OR julianday(c.updated_at)<julianday(:end)))";
+    let order = "ORDER BY title_hit DESC, phrase DESC, coalesce(latest,c.updated_at) DESC, c.id";
+
+    // 多词排序还要看历史中是否曾整句命中，不能在最新一条分词命中处停下。
+    if word_count > 1 {
+        return format!(
+            "SELECT {fields}, {title_hit},
+                    json_group_array(m.id ORDER BY m.created_at,m.rowid) FILTER (WHERE m.id IS NOT NULL) AS ids,
+                    max(m.created_at) AS latest, max(instr(lower(m.content),:query)>0) AS phrase
+             FROM conversations c LEFT JOIN messages m ON {message}
+             WHERE {scope}
+             GROUP BY c.id HAVING {hit}
+             {order} LIMIT :limit OFFSET :offset"
+        );
+    }
+
+    // 单词正文命中即整句命中。按时间索引倒查到首个命中即可给会话排序。
+    // 只对当页按同一条件正序收集全部 id，止于上面找到的位置，避免再扫未命中的尾部。
+    format!(
+        "WITH page AS MATERIALIZED (
+             SELECT {fields}, {title_hit}, m.rowid AS anchor, m.created_at AS latest,
+                    (:query!='' AND m.created_at IS NOT NULL) AS phrase
+             FROM conversations c LEFT JOIN messages m ON m.rowid=(
+                 SELECT m.rowid FROM messages m WHERE {message}
+                 ORDER BY m.created_at DESC,m.rowid DESC LIMIT 1
+             )
+             WHERE {scope} AND ({hit})
+             {order} LIMIT :limit OFFSET :offset
+         )
+         SELECT {fields}, c.title_hit,
+                (SELECT json_group_array(id) FROM (
+                     SELECT m.id FROM messages m WHERE {message}
+                       AND (m.created_at,m.rowid)<=(c.latest,c.anchor) AND m.id IS NOT NULL
+                     ORDER BY m.created_at,m.rowid
+                )) AS ids, c.latest
+         FROM page c {order}"
+    )
+}
+
 impl ConversationDb {
     // 只给历史页面取末条可读消息，避免把工具输出、内部指令当成聊天预览。
     pub fn history_previews(
@@ -82,16 +146,6 @@ impl ConversationDb {
         }
         let words: Vec<&str> = query.split_whitespace().collect();
         let snippet_key = words.first().map(|word| snippet_lowercase(word));
-        // 单词查询无需展开 JSON。所有输入都走绑定参数，% / _ / 路径分隔符按字面匹配。
-        let matches = |column: &str| {
-            match words.len() {
-            0 => ":terms=''".to_owned(),
-            1 => format!("instr(lower({column}), :terms)>0"),
-            _ => format!(
-                "NOT EXISTS(SELECT 1 FROM json_each(:terms) t WHERE instr(lower({column}),t.value)=0)"
-            ),
-        }
-        };
         let terms = if words.len() <= 1 {
             query.to_ascii_lowercase()
         } else {
@@ -99,29 +153,7 @@ impl ConversationDb {
                 .expect("strings")
                 .to_ascii_lowercase()
         };
-        let title = matches("c.title");
-        let body = matches("m.content");
-        // 先按会话分页，只对当页取一条摘要正文。相同时间用稳定次序，跨页不截断同一会话。
-        let sql = format!(
-            "SELECT c.id, c.title, c.connection_id, c.updated_at, c.archived_at,
-                    (:query!='' AND :conv IS NULL AND {title}) AS title_hit,
-                    json_group_array(m.id ORDER BY m.created_at,m.rowid) FILTER (WHERE m.id IS NOT NULL) AS ids,
-                    max(m.created_at) AS latest,
-                    max(CASE WHEN :query!='' THEN instr(lower(m.content),:query)>0 END) AS phrase
-             FROM conversations c LEFT JOIN messages m ON m.conversation_id=c.id
-               AND (:start IS NULL OR julianday(m.created_at)>=julianday(:start))
-               AND (:end IS NULL OR julianday(m.created_at)<julianday(:end))
-               AND {body}
-             WHERE (:host IS NULL OR c.connection_id=:host)
-               AND (:conv IS NULL OR c.id=:conv)
-               AND c.parent_conversation_id IS NULL
-               AND (:archived OR c.archived_at IS NULL)
-             GROUP BY c.id
-             HAVING latest IS NOT NULL OR (title_hit AND
-               (:start IS NULL OR julianday(c.updated_at)>=julianday(:start)) AND
-               (:end IS NULL OR julianday(c.updated_at)<julianday(:end)))
-             ORDER BY title_hit DESC, phrase DESC, coalesce(latest,c.updated_at) DESC, c.id
-             LIMIT :limit OFFSET :offset");
+        let sql = chat_page_sql(words.len());
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn.prepare(&sql)?;
         let mut snippet = conn.prepare("SELECT content FROM messages WHERE id=?1")?;
@@ -318,6 +350,103 @@ mod tests {
             .as_ref()
             .unwrap()
             .contains("证书"));
+    }
+
+    #[test]
+    fn ranked_pages_keep_all_hits_and_stable_ties() {
+        let db = create_test_db();
+        db.conn
+            .lock()
+            .unwrap()
+            .execute_batch(
+                "INSERT INTO conversations (id,connection_id,title,created_at,updated_at) VALUES
+             ('a','s','needle','2026-01-01','2026-01-10'),
+             ('b','s','needle','2026-01-01','2026-01-01'),
+             ('c','s','chat','2026-01-01','2026-01-07'),
+             ('d','s','chat','2026-01-01','2026-01-08');
+             INSERT INTO messages (id,conversation_id,role,content,timestamp,created_at) VALUES
+             ('b1','b','user','needle','','2026-01-01'),
+             ('c2','c','user','needle case','','2026-01-03'),
+             ('c1','c','user','needle old','','2026-01-02'),
+             ('c3','c','user','case NEEDLE','','2026-01-03'),
+             ('c4','c','user','other','','2026-01-04'),
+             ('c5','c','user','needle outside','','2026-01-11'),
+             ('d1','d','user','case needle','','2026-01-03');",
+            )
+            .unwrap();
+        let mut f = HistorySearch {
+            until: Some("2026-01-11".into()),
+            limit: Some(2),
+            ..Default::default()
+        };
+        let titles = db.search_chat_page("needle", None, false, &f).unwrap();
+        assert_eq!(titles[0].conversation_id, "b"); // 同为标题命中，正文也命中的优先。
+        assert_eq!(titles[1].conversation_id, "a");
+        assert!(titles[1].matched_message_ids.is_empty());
+        f.offset = 2;
+        let hits = db.search_chat_page("needle", None, false, &f).unwrap();
+        assert_eq!(hits[0].matched_message_ids, ["c1", "c2", "c3"]);
+        assert_eq!(hits[0].matched_snippet, "case NEEDLE");
+        assert_eq!(hits[0].matched_at.as_deref(), Some("2026-01-03"));
+        assert_eq!(hits[1].conversation_id, "d");
+        f.offset = 0;
+        f.from = Some("2026-01-03".into());
+        let dates = db.search_chat_page("", None, false, &f).unwrap();
+        assert_eq!(dates[0].matched_message_ids, ["c2", "c3", "c4"]);
+        assert_eq!(dates[1].matched_message_ids, ["d1"]);
+        db.conn
+            .lock()
+            .unwrap()
+            .execute(
+                "UPDATE messages SET created_at='2026-01-08' WHERE id='d1'",
+                [],
+            )
+            .unwrap();
+        let phrase = db.search_chat_page("needle case", None, false, &f).unwrap();
+        assert_eq!(phrase[0].matched_message_ids, ["c2", "c3"]);
+    }
+
+    #[test]
+    fn common_term_skips_older_messages_off_page() {
+        use std::sync::{
+            atomic::{AtomicUsize, Ordering},
+            Arc,
+        };
+        let db = create_test_db();
+        for _ in 0..8 {
+            let c = db.create_conversation("srv", "chat").unwrap();
+            for _ in 0..20 {
+                db.save_message(&c.id, "user", "body", "2026-01-01", None, None)
+                    .unwrap();
+            }
+        }
+        // 直接数参与正文匹配的行，避免对机器速度和 SQLite 查询计划文案的依赖。
+        let reads = Arc::new(AtomicUsize::new(0));
+        let counter = reads.clone();
+        db.conn
+            .lock()
+            .unwrap()
+            .create_scalar_function(
+                "lower",
+                1,
+                rusqlite::functions::FunctionFlags::empty(),
+                move |ctx| {
+                    let text = ctx.get::<String>(0)?;
+                    if text == "body" {
+                        counter.fetch_add(1, Ordering::Relaxed);
+                    }
+                    Ok(text.to_ascii_lowercase())
+                },
+            )
+            .unwrap();
+        let f = HistorySearch {
+            limit: Some(1),
+            ..Default::default()
+        };
+        let page = db.search_chat_page("body", None, false, &f).unwrap();
+        assert_eq!(page.len(), 1);
+        assert_eq!(page[0].matched_message_ids.len(), 20);
+        assert!(reads.load(Ordering::Relaxed) < 8 * 20);
     }
 
     #[test]
