@@ -117,6 +117,10 @@ const STALE_PHRASES: { pattern: RegExp; current: string }[] = [
     current: '正文上限看档位：全文带入（inject=full）最多 600 字，仅标题（inject=title）最多 2000 字。',
   },
   {
+    pattern: /续派行被吸收|拿到结果才并回卡|续派卡吸收进第一张/,
+    current: '首次派发处汇总完整时间线，各次续派在原位保留本次指令和结果。',
+  },
+  {
     // 2026-12-09：子 agent 向主 agent「提问」（ask_parent：暂停 → 回答写成工具结果 → 重开原锚点）
     // 整套换成 hand_back：以交回收尾这一轮、走正常收尾链路，续派复用普通续派。下面这些说法 /
     // 标识符只属于旧机制，别再抄回文档。

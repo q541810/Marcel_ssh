@@ -148,10 +148,8 @@ function MessageList({
   const tailActive = useTaskStore((s) => Object.values(s.tasks).some(
     (t) => t.conversationId === conversationId && !!t.sessionId && isTaskBusy(t.status),
   ));
-  // 同一个子 agent 的来回并成一张时间线卡（续派卡吸收进第一张）。
-  // 派生只在渲染期，store 里的消息一字未动。
-  const derived = useMemo(() => deriveSubagentMessages(sourceMessages, { tailActive }), [sourceMessages, tailActive]);
-  const messages = derived.messages;
+  // 首次派发处汇总时间线，每次续派保留自己的行和消息 id。
+  const { messages } = useMemo(() => deriveSubagentMessages(sourceMessages, { tailActive }), [sourceMessages, tailActive]);
   const [visibleCount, setVisibleCount] = useState(() => {
     const target = highlightMessageId ? messages.findIndex((m) => m.id === highlightMessageId) : -1;
     return target < 0 ? PAGE_SIZE : Math.min(messages.length, messages.length - target + PAGE_SIZE);
@@ -310,8 +308,7 @@ function MessageList({
     } else if (scrollRef.current) scrollRef.current.scrollTop = scrollRef.current.scrollHeight;
   }, [slots.length, intent, cancelFoldAnchor]);
   const jumpToMessage = useCallback((id: string) => {
-    // 被时间线卡吸收的续派行：落到卡片自己
-    const index = messages.findIndex((m) => messageMatchesId(m, derived.absorbed.get(id) ?? id));
+    const index = messages.findIndex((m) => messageMatchesId(m, id));
     if (index < 0) return false;
     const target = messages[index];
     // 目标在窗口之外 / 折叠的已完成回合里：先让它进入渲染，执行器再等它出现
@@ -327,7 +324,7 @@ function MessageList({
     onManualLayout?.();
     startJump(target.id);
     return true;
-  }, [messages, derived, start, tailActive, conversationId, cancelFoldAnchor, intent, onManualLayout, startJump]);
+  }, [messages, start, tailActive, conversationId, cancelFoldAnchor, intent, onManualLayout, startJump]);
   useImperativeHandle(listRef, () => ({ scrollToBottom, followBottom, jumpToMessage }), [scrollToBottom, followBottom, jumpToMessage]);
 
   useIsomorphicLayoutEffect(() => {

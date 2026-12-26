@@ -22,7 +22,8 @@ export function summarizeToolCalls(messages: readonly AgentMessage[]): ToolCallC
   for (const message of messages) {
     if (message.role !== 'tool' || message.isExecuting || !message.toolResult
       || isDeliveredToolResult(message)) continue;
-    // 问过主 Agent 的子 agent 时间线卡：折叠摘要里写「子 Agent · 标题（问过 N 次）」，一张卡一项
+    // 续派有独立的原位记录，工具组摘要只计首次派发处的时间线卡。
+    if (message.subagentContinuation) continue;
     const name = threadSummaryLabel(message.subagentThread) ?? message.toolResult.toolName;
     if (typeof name !== 'string' || !name.trim()) continue;
     counts.set(name, (counts.get(name) ?? 0) + 1);

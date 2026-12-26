@@ -1,5 +1,5 @@
 import type { ComponentType, ReactNode } from 'react';
-import type { SubagentThread } from './subagentThread';
+import type { SubagentCard, SubagentThread } from './subagentThread';
 
 // View Registry types
 
@@ -662,16 +662,13 @@ export interface AgentMessage {
   };
   /**
    * **仅渲染期派生**（`lib/subagentThread`，从不落库、不进 store）：这条 subagent / local_subagent
-   * 工具消息是同一个子对话的「时间线卡」锚点，后续的续派调用已并入它。
+   * 工具消息是同一个子对话的「时间线卡」锚点，汇总后续每一次续派。
    */
   subagentThread?: SubagentThread;
   /**
-   * **仅渲染期派生**：这次 `subagent` / `local_subagent` 调用是同一个子对话的**续派**，
-   * 而且此刻还在执行——它不并进时间线卡，留在当前位置显示成一条「续派agent」行
-   * （同一副工具行骨架 + 实时过程入口），拿到结果后才被吸收。
-   * 带这条字段的消息不渲染时间线卡；`subagentThread` 只出现在锚点上。
+   * **仅渲染期派生**：原位展示本次续派的指令和结果，状态只跟这次调用走。
    */
-  subagentContinuation?: SubagentThread;
+  subagentContinuation?: SubagentCard;
   /** 持久化消息的 DB row id（`messages.id`，统一 id 域）：load 时填充，
    *  压缩事件据此按 id 定位卡片插入点（取代位置数数与指纹验证）。 */
   dbId?: string;

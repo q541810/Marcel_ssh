@@ -1,23 +1,14 @@
 /**
- * subagentThread.ts —— 「同一个子 agent 的来回」在消息流里合成一张时间线卡（纯函数，无副作用）。
+ * subagentThread.ts —— 子 agent 的完整时间线和每次续派的原位记录（纯函数，无副作用）。
  *
  * 背景：子 agent 做不下去时用 `hand_back` 把情况交回主 agent，主 agent 决定下一步，并用
  * `continue_id` 续派它接着干。交回在后端走的就是「执行完成」那条链路——主 agent 那次
  * `subagent` / `local_subagent` 调用照常返回，只是结果 metadata 带
  * `{ kind: 'subagentHandBack', subConversationId }`，交回的内容就是工具结果本身。
- * 于是主对话里同一个子 agent 会连着出现好几张工具卡（首次派发 + 每次续派）。用户要看的是
- * 「派活 → 交回 → 续派 → 完成」这一条线，所以把它们并成一张卡。
  *
  * 分组口径只看结构：子对话 id（结果 metadata → 参数 `continue_id`），live 与重载后一致。
- * 位置：时间线卡留在**第一次派发**的位置（锚点），后面的续派卡并进来、不再单独占行 ——
- * 卡片原地长高而不是被新位置顶一下，滚动位置和用户的阅读锚点都不会乱；代价是续派发生在
- * 很久以后时卡片离当前位置较远，所以卡片头部带状态（等续派 / 未续派 / 继续中），
- * 子对话一侧的「回到主对话」会直接跳到这张卡。
- *
- * **唯一例外：还在执行中的续派不并**（`isExecuting` → 带 `subagentContinuation` 留在原位）。
- * 主 agent 去处理子 agent 交回的内容、再续派它的这段时间里，锚点卡通常已经在几屏之外——
- * 并掉它等于把「正在等它」这唯一的活动痕迹从光标处抹掉，用户看到一片静止会以为 agent 死了。
- * 拿到工具结果后照旧吸收，历史里仍然只有一张卡。
+ * 首次派发处汇总「派活 → 交回 → 续派 → 完成」，子对话的「回到主对话」仍指向这里。
+ * 续派可能隔着好几屏甚至跨回合。各次调用都保留在原位，只展示本次指令和结果。
  */
 import type { AgentMessage } from './types';
 import { isSubagentTool } from './toolCatalog';
@@ -36,14 +27,16 @@ export type ThreadItem =
   | { kind: 'followUp'; text: string }
   | { kind: 'outcome'; state: OutcomeState; result: string };
 
-export interface SubagentThread {
+export interface SubagentCard {
   subConversationId: string;
   /** 卡片标题：首次派发的 description（缺省取 prompt 首行）。 */
   title: string;
   items: ThreadItem[];
+  state: HandBackState | OutcomeState;
+}
+
+export interface SubagentThread extends SubagentCard {
   handBackCount: number;
-  /** 整条线此刻的状态：卡片头部的徽标。 */
-  state: 'running' | 'waiting' | 'unanswered' | OutcomeState;
   /** 并入这张卡的全部消息 id（含锚点自己），按时间序。 */
   memberIds: string[];
   /** 全部调用 id（跳转按调用 id 找行时用）。 */
@@ -51,10 +44,8 @@ export interface SubagentThread {
 }
 
 export interface DerivedMessages {
-  /** 渲染用的消息：续派卡已被吸收、锚点带 `subagentThread`。 */
+  /** 只为渲染补充信息，消息 id、位置和条数保持不变。 */
   messages: AgentMessage[];
-  /** 被吸收的消息 id → 锚点消息 id（跳转据此落到时间线卡）。 */
-  absorbed: Map<string, string>;
   threads: Map<string, SubagentThread>;
 }
 
@@ -126,7 +117,7 @@ export function isAwaitingParent(messages: readonly AgentMessage[]): boolean {
 }
 
 /**
- * 把消息流里同一个子对话的 subagent 调用并成时间线卡。
+ * 生成同一个子对话的时间线和各次续派的独立记录。
  *
  * 只有「值得画时间线」的组才改写：这个子对话交回过，或被续派过。单次派发（绝大多数）
  * 原样返回同一个对象，既有的工具卡和它的 memo 完全不受影响。
@@ -136,7 +127,6 @@ export function deriveSubagentMessages(
   { tailActive }: DeriveOptions,
 ): DerivedMessages {
   const messages = source as AgentMessage[];
-  const absorbed = new Map<string, string>();
   const threads = new Map<string, SubagentThread>();
 
   const bySub = new Map<string, number[]>();
@@ -149,48 +139,54 @@ export function deriveSubagentMessages(
   });
 
   const tailFloor = lastTurnStartIndex(messages);
-  const replace = new Map<number, AgentMessage>();
-  const drop = new Set<number>();
+  let out: AgentMessage[] | undefined;
 
   for (const [subConversationId, indices] of bySub) {
     const members = indices.map((i) => messages[i]);
-    const hasHandBack = members.some((m) => handBackOf(m) !== null);
-    if (members.length < 2 && !hasHandBack) continue;
-
     const first = members[0];
     const firstArgs = first.toolResult?.arguments;
+    // 分页加载时，首次派发可能还在更早的历史页里。
+    const startsWithContinuation = !!str(firstArgs?.continue_id).trim();
+    if (members.length === 1 && !startsWithContinuation && !handBackOf(first)) continue;
+    // 只有参数、没有任何一次派发确认过目标时（例如 continue_id 填错），沿用普通工具卡。
+    if (startsWithContinuation && !members.some((m) => str(m.toolResult?.metadata?.subConversationId).trim())) continue;
+
+    out ??= messages.slice();
     const title = str(firstArgs?.description).trim() || firstLine(str(firstArgs?.prompt)) || '子 Agent';
     const items: ThreadItem[] = [];
     let handBackCount = 0;
+    let state: SubagentCard['state'] = 'running';
 
-    members.forEach((m, k) => {
+    for (const [k, m] of members.entries()) {
       const args = m.toolResult?.arguments;
       const prompt = str(args?.prompt).trim();
-      // 首次派发之后的每一次调用都是普通的续派：主 agent 的指令就是这次的 prompt。
-      if (k === 0 && !str(args?.continue_id).trim()) {
-        items.push({ kind: 'dispatch', text: str(args?.description).trim() || firstLine(prompt) || prompt });
-      } else {
-        items.push({ kind: 'followUp', text: prompt });
-      }
-      const handBack = m.isExecuting ? null : handBackOf(m);
+      const request: ThreadItem = k === 0 && !startsWithContinuation
+        ? { kind: 'dispatch', text: str(args?.description).trim() || firstLine(prompt) || prompt }
+        : { kind: 'followUp', text: prompt };
+      const handBack = handBackOf(m);
+      let response: ThreadItem;
       if (handBack) {
         handBackCount += 1;
         const hasNext = k < members.length - 1;
         // 最后一次交回之后还没有续派：主 agent 这一轮还在跑就是「等续派」，否则是错过了
         const inTail = indices[k] > tailFloor;
-        const state: HandBackState = hasNext ? 'continued' : tailActive && inTail ? 'waiting' : 'unanswered';
-        items.push({ kind: 'handBack', ...handBack, state });
+        const status = hasNext ? 'continued' : tailActive && inTail ? 'waiting' : 'unanswered';
+        response = { kind: 'handBack', ...handBack, state: status };
       } else {
-        items.push({ kind: 'outcome', state: outcomeOf(m), result: m.isExecuting ? '' : str(m.toolResult?.result) });
+        response = { kind: 'outcome', state: outcomeOf(m), result: m.isExecuting ? '' : str(m.toolResult?.result) };
       }
-    });
+      items.push(request, response);
+      state = response.state;
+      if (request.kind === 'followUp') {
+        // 复用时间线里的这两项。后续调用开始时，旧行不能跟着重新转圈或换成新结果。
+        out[indices[k]] = {
+          ...m,
+          subagentContinuation: { subConversationId, title, items: [request, response], state },
+        };
+      }
+    }
 
-    const last = items[items.length - 1];
-    const state: SubagentThread['state'] =
-      last.kind === 'handBack' ? (last.state === 'waiting' ? 'waiting' : 'unanswered')
-        : last.kind === 'outcome' ? last.state
-          : 'running';
-
+    if (startsWithContinuation) continue;
     const thread: SubagentThread = {
       subConversationId,
       title,
@@ -208,34 +204,14 @@ export function deriveSubagentMessages(
       (m, k) => m.isExecuting && (indices[k] > tailFloor) === anchorInTail,
     );
     threads.set(first.id, thread);
-    replace.set(indices[0], {
+    out[indices[0]] = {
       ...first,
       isExecuting: executingInAnchorTurn || undefined,
       subagentThread: thread,
-    });
-    for (let k = 1; k < indices.length; k += 1) {
-      const member = members[k];
-      // 执行中的续派**留在原位**：它是「主 agent 正在等这个子 agent」唯一看得见的痕迹。
-      // 并进锚点等于把这件正在发生的事从当前位置抹掉——用户只看到一片静止，以为 agent 死了。
-      // 拿到结果后再吸收，历史里仍然只有一张卡。
-      if (member.isExecuting) {
-        replace.set(indices[k], { ...member, subagentContinuation: thread });
-        continue;
-      }
-      drop.add(indices[k]);
-      absorbed.set(member.id, first.id);
-    }
+    };
   }
 
-  if (replace.size === 0 && drop.size === 0) {
-    return { messages, absorbed, threads };
-  }
-  const out: AgentMessage[] = [];
-  messages.forEach((m, i) => {
-    if (drop.has(i)) return;
-    out.push(replace.get(i) ?? m);
-  });
-  return { messages: out, absorbed, threads };
+  return { messages: out ?? messages, threads };
 }
 
 /** 回合折叠 / 工具分组里这张卡的名字：「子 Agent · 标题（交回过 N 次）」；没有交回过时返回 null。 */
@@ -250,6 +226,7 @@ export function threadStateLabel(state: SubagentThread['state']): string {
     case 'running': return '继续中';
     case 'waiting': return '等待主 Agent 续派';
     case 'unanswered': return '交回后未续派';
+    case 'continued': return '已交回';
     case 'completed': return '已完成';
     case 'failed': return '失败';
     case 'cancelled': return '已取消';

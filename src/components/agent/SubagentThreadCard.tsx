@@ -2,7 +2,7 @@ import { memo } from 'react';
 import { Eye } from 'lucide-react';
 import type { AgentMessage } from '@/lib/types';
 import { toolDisplayName } from '@/lib/toolCatalog';
-import type { SubagentThread, ThreadItem } from '@/lib/subagentThread';
+import type { SubagentCard, SubagentThread, ThreadItem } from '@/lib/subagentThread';
 import { openSubConversation } from '@/stores/subagentNav';
 import { useConversationStore } from '@/stores/conversationStore';
 import Reveal from '@/components/ui/Reveal';
@@ -65,9 +65,13 @@ function OutcomeRow({ item, steps }: { item: Extract<ThreadItem, { kind: 'outcom
   );
 }
 
-/** 折叠行末尾的状态：和普通工具行一个口径——正常不说话，只有要交代的才用一小段字。 */
-function trailingStatus(state: SubagentThread['state']) {
+/** 续派在原位显示收尾状态，时间线卡正常完成时省略状态。 */
+function trailingStatus(state: SubagentCard['state'], continuation: boolean) {
   switch (state) {
+    case 'completed':
+      return continuation ? <span className="flex-shrink-0 whitespace-nowrap text-meta text-fg-tertiary">已完成</span> : undefined;
+    case 'continued':
+      return <span className="flex-shrink-0 whitespace-nowrap text-meta text-fg-tertiary">已交回</span>;
     case 'waiting':
       return <span className="flex-shrink-0 whitespace-nowrap text-meta text-fg-tertiary">等待续派</span>;
     case 'unanswered':
@@ -77,13 +81,13 @@ function trailingStatus(state: SubagentThread['state']) {
     case 'cancelled':
       return <span className="flex-shrink-0 whitespace-nowrap text-meta font-medium text-amber-400">已中断</span>;
     default:
-      return undefined; // running 由转圈表示，completed 什么都不说
+      return undefined; // running 由转圈表示
   }
 }
 
 interface Props {
   message: AgentMessage;
-  thread: SubagentThread;
+  thread: SubagentCard;
   grouped?: boolean;
 }
 
@@ -113,9 +117,22 @@ function WatchProcessButton({ subConversationId, running }: { subConversationId:
  * 失败 / 中断才有红 / 黄字。展开后是缩进的纯文字时间线（交回：… 续派：…），没有气泡、
  * 没有色块。分组逻辑在 `lib/subagentThread`，这里只负责画。桌面手机共用同一个组件。
  */
-function SubagentThreadCard({ message, thread, grouped }: Props) {
+function SubagentThreadCard(props: Props & { thread: SubagentThread }) {
+  const steps = useSubStepCount(props.thread.subConversationId);
+  return <Card {...props} steps={steps} handBackCount={props.thread.handBackCount} />;
+}
+
+/** 续派只展示当次记录。总步数和交回次数属于整个子对话，只在首张时间线卡上显示。 */
+export function SubagentContinuationRow(props: Props) {
+  return <Card {...props} continuation />;
+}
+
+function Card({ message, thread, grouped, continuation = false, steps = 0, handBackCount = 0 }: Props & {
+  continuation?: boolean;
+  steps?: number;
+  handBackCount?: number;
+}) {
   const [expanded, setExpanded] = useMessageViewState('thread-expanded', false);
-  const steps = useSubStepCount(thread.subConversationId);
   const toolName = message.toolResult?.toolName ?? 'subagent';
   const { display } = toolDisplayName(toolName);
   const running = thread.state === 'running';
@@ -124,20 +141,20 @@ function SubagentThreadCard({ message, thread, grouped }: Props) {
 
   return (
     <div className={`flex min-w-0 justify-start ${grouped ? 'pl-3' : ''}`}>
-      <div className="min-w-0 w-full max-w-[92%]" data-testid="subagent-thread">
+      <div className="min-w-0 w-full max-w-[92%]" data-testid={continuation ? 'subagent-continuation' : 'subagent-thread'}>
         <ToolCardFrame
           toolName={toolName}
-          label={display}
+          label={continuation ? CONTINUATION_LABEL : display}
           preview={thread.title}
           busy={running}
           expanded={expanded}
           onToggle={() => !running && setExpanded((v) => !v)}
           chips={
-            thread.handBackCount > 0
-              ? <ToolChip title={`子 Agent 交回过 ${thread.handBackCount} 次`}>交回过 {thread.handBackCount} 次</ToolChip>
+            handBackCount > 0
+              ? <ToolChip title={`子 Agent 交回过 ${handBackCount} 次`}>交回过 {handBackCount} 次</ToolChip>
               : undefined
           }
-          trailing={trailingStatus(thread.state)}
+          trailing={trailingStatus(thread.state, continuation)}
         >
           {/* 运行中：和普通子 agent 行一样，实时过程的入口不用展开就在 */}
           {running && !expanded && (
@@ -158,30 +175,6 @@ function SubagentThreadCard({ message, thread, grouped }: Props) {
               <WatchProcessButton subConversationId={thread.subConversationId} running={running} />
             </div>
           </Reveal>
-        </ToolCardFrame>
-      </div>
-    </div>
-  );
-}
-
-/**
- * 执行中的续派行：和首次派发**同一副工具行骨架**，名字写「续派agent」+ 子 agent 的名字。
- *
- * 为什么单独一条：续派调用原本被并进上方的时间线卡（连执行中的也并），于是主 agent
- * 去追问 / 转答子 agent 的这段时间里，消息流当前位置**什么都不出现**——用户看不见
- * 「正在等它」，只会以为 agent 卡死了。这条行留在原位，跑完（拿到工具结果）才吸收。
- *
- * 执行中不展开（和所有运行中的工具行同一条规矩），入口只有行下的实时过程链接。
- */
-export function SubagentContinuationRow({ message, thread, grouped }: Props) {
-  const toolName = message.toolResult?.toolName ?? 'subagent';
-  return (
-    <div className={`flex min-w-0 justify-start ${grouped ? 'pl-3' : ''}`}>
-      <div className="min-w-0 w-full max-w-[92%]" data-testid="subagent-continuation">
-        <ToolCardFrame toolName={toolName} label={CONTINUATION_LABEL} preview={thread.title} busy>
-          <div className="ml-3 min-w-0 border-l border-edge/50 py-1.5 pl-3 pr-1.5">
-            <WatchProcessButton subConversationId={thread.subConversationId} running />
-          </div>
         </ToolCardFrame>
       </div>
     </div>

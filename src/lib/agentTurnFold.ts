@@ -11,7 +11,7 @@
  *   短回合保持展开，避免过度压缩（开关关闭时完全不折叠）。
  * - 计数口径（只数最终答案之前）：toolCallCount = tool 消息条数；
  *   messageCount = 有回复内容的 assistant 消息数（含 thinking/含 tool_calls）；
- *   subagentCount = toolResult.toolName 为 subagent（或历史 task）的 tool 消息数。
+ *   subagentCount = 本回合子任务数，同一子对话的多次续派只算一次。
  * - 交付物豁免：成功的「交付物型」工具调用（`toolCatalog` 声明 `deliverable` 的，
  *   现为 render_html 可视化图表）不是过程 —— 不计入 toolCallCount（也不占
  *   TOOL_FOLD_MIN 阈值），折叠态下仍恒渲染（`TurnSegment.deliverableMembers`）；
@@ -284,10 +284,15 @@ export function segmentTurns(
     let toolCallCount = 0;
     let messageCount = 0;
     let subagentCount = 0;
+    const countedThreads = new Set<string>();
     for (const m of before) {
       // 交付物（成功的可视化图表等）不计入过程步数 —— 它折叠态也显示。
       if (isDeliveredToolResult(m)) continue;
       if (m.role === "tool") {
+        // 同一轮的时间线和原位续派行代表同一个任务。跨回合续派仍给新回合计一步。
+        const subId = (m.subagentThread ?? m.subagentContinuation)?.subConversationId;
+        if (subId && countedThreads.has(subId)) continue;
+        if (subId) countedThreads.add(subId);
         toolCallCount += 1;
         if (isSubagentToolResult(m)) subagentCount += 1;
       } else if (hasAssistantContent(m)) {

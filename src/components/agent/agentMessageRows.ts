@@ -38,6 +38,8 @@ export function messageGroup(
   options?: { hideThinkingDisplay?: boolean },
 ): ToolGroupKind | null {
   if (isReasoningOnlyRow(message, options?.hideThinkingDisplay)) return 'tools';
+  // 续派完成后仍能在原位点开，不能一停转就被相邻工具的摘要收走。
+  if (message.subagentContinuation) return null;
   if (message.role !== 'tool' || !message.toolResult) return null;
   const result = message.toolResult;
   if (typeof result.toolName !== 'string' || !result.toolName.trim()) return null;

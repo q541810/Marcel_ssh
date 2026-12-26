@@ -77,13 +77,16 @@ describe('deriveSubagentMessages 分组', () => {
     expect(r.messages[1]).toBe(m[1]);
   });
 
-  it('首次派发后交回 + 主 agent 续派完成 并成一张卡：派活 → 交回 → 续派 → 完成', () => {
+  it('续派完成后原位保留本次指令和结果，首次派发仍汇总完整时间线', () => {
     const d1 = handed('d1');
     const d2 = cont('d2', '用阿里源，继续', done);
     const r = deriveSubagentMessages([user('u'), d1, text('mid'), d2, text('end')], { tailActive: false });
-    expect(r.messages.map((m) => m.id)).toEqual(['u', 'd1', 'mid', 'end']);
-    expect(r.absorbed.get('d2')).toBe('d1');
+    expect(r.messages.map((m) => m.id)).toEqual(['u', 'd1', 'mid', 'd2', 'end']);
     const thread = r.messages[1].subagentThread!;
+    expect(r.messages[3].subagentContinuation).toMatchObject({
+      title: '查日志', state: 'completed', items: thread.items.slice(2),
+    });
+    expect(d2.subagentContinuation).toBeUndefined();
     expect(thread.subConversationId).toBe(SUB);
     expect(thread.title).toBe('查日志');
     expect(thread.handBackCount).toBe(1);
@@ -102,7 +105,7 @@ describe('deriveSubagentMessages 分组', () => {
     const thread = r.messages[1].subagentThread!;
     expect(thread.items.map((i) => i.kind)).toEqual(['dispatch', 'outcome', 'followUp', 'outcome']);
     expect(thread.handBackCount).toBe(0);
-    // 没交回过的续派仍并成一张卡，但不产生「交回过」摘要
+    expect(r.messages[2].subagentContinuation?.state).toBe('completed');
     expect(threadSummaryLabel(thread)).toBeNull();
   });
 
@@ -115,6 +118,9 @@ describe('deriveSubagentMessages 分组', () => {
     expect(thread.handBackCount).toBe(2);
     expect(thread.items.map((i) => i.kind)).toEqual(['dispatch', 'handBack', 'followUp', 'handBack', 'followUp', 'outcome']);
     expect(threadSummaryLabel(thread)).toBe('子 Agent · 查日志（交回过 2 次）');
+    expect(r.messages[2].subagentContinuation?.items[1]).toMatchObject({
+      kind: 'handBack', report: '第二次交回', state: 'continued',
+    });
   });
 
   it('分组只看子对话 id：两个不同子 agent 互不吞并', () => {
@@ -128,18 +134,18 @@ describe('deriveSubagentMessages 分组', () => {
     const d1 = handed('d1', REPORT, 'local_subagent');
     const d2 = cont('d2', '用阿里源', done, {});
     const r = deriveSubagentMessages([user('u'), d1, d2], { tailActive: false });
-    expect(r.messages).toHaveLength(2);
+    expect(r.messages).toHaveLength(3);
+    expect(r.messages[2].subagentContinuation?.title).toBe('查日志');
     expect(r.messages[1].subagentThread!.items.map((i) => i.kind)).toEqual(['dispatch', 'handBack', 'followUp', 'outcome']);
   });
 
-  it('续派还在执行：不并进时间线卡，留在原位当一条「续派agent」行（跑完才吸收）', () => {
+  it('同一次续派从执行到结束都留在原位', () => {
     const d1 = handed('d1');
     const live = cont('d2', '用阿里源', undefined, { isExecuting: true });
     const r = deriveSubagentMessages([user('u'), d1, text('mid'), live], { tailActive: true });
 
     // 位置不动：执行中的续派仍是一条可见消息，锚点卡留在 d1
     expect(r.messages.map((m) => m.id)).toEqual(['u', 'd1', 'mid', 'd2']);
-    expect(r.absorbed.has('d2')).toBe(false);
 
     // 锚点照旧是「继续中」，时间线里也看得见这次续派
     const anchor = r.messages[1];
@@ -153,10 +159,27 @@ describe('deriveSubagentMessages 分组', () => {
     expect(subagentContinuation!.subConversationId).toBe(SUB);
     expect(subagentContinuation!.title).toBe('查日志');
 
-    // 拿到结果之后照旧吸收：历史里仍然只有一张卡
     const after = deriveSubagentMessages([user('u'), d1, text('mid'), cont('d2', '用阿里源', done)], { tailActive: false });
-    expect(after.messages.map((m) => m.id)).toEqual(['u', 'd1', 'mid']);
-    expect(after.absorbed.get('d2')).toBe('d1');
+    expect(after.messages.map((m) => m.id)).toEqual(['u', 'd1', 'mid', 'd2']);
+    expect(after.messages[3].subagentContinuation?.state).toBe('completed');
+  });
+
+  it('只加载到续派所在的回合时也保留原位记录，补齐历史后仍是同一次续派', () => {
+    const recent = [user('u2'), cont('d2', '重试', { ...done, status: 'cancelled' }), text('end')];
+    for (const source of [recent, [user('u1'), handed('d1'), text('a1'), ...recent]]) {
+      const { messages } = deriveSubagentMessages(source, { tailActive: false });
+      const row = messages.find((m) => m.id === 'd2');
+      expect(row?.subagentContinuation?.state).toBe('cancelled');
+      const turns = segmentTurns(messages);
+      expect(turns[turns.length - 1]).toMatchObject({ toolCallCount: 1, subagentCount: 1 });
+    }
+  });
+
+  it('找不到子对话的续派保留工具报错，不用未经确认的参数生成查看入口', () => {
+    const missing = toolRow('bad', 'subagent', { continue_id: 'missing' }, '找不到子对话');
+    missing.toolResult!.success = false;
+    const { messages } = deriveSubagentMessages([user('u'), missing], { tailActive: false });
+    expect(messages[1]).toBe(missing);
   });
 
   it('上一回合的锚点 + 新回合执行中的续派：锚点不变成执行中（不顶开已折叠的旧回合）', () => {

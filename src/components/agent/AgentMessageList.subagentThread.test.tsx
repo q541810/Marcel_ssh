@@ -4,6 +4,9 @@ import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { AgentMessage } from '@/lib/types';
+import { cleanupStreamState, handleToolCallDelta, handleToolCallStart, handleToolResult } from '@/stores/agentStreamHandlers';
+import { mockHandler } from '@/stores/streamHandlerMock';
+import { storedMessageToAgentMessage } from '@/stores/messageConversion';
 import { useTurnFoldStore } from '@/stores/turnFoldStore';
 import AgentMessageList, { type AgentMessageListHandle } from './AgentMessageList';
 
@@ -53,28 +56,82 @@ beforeEach(() => {
   useTurnFoldStore.setState({ expanded: {} });
 });
 afterEach(() => {
+  cleanupStreamState('parent');
   act(() => root.unmount());
   host.remove();
 });
 
 describe('AgentMessageList 里的子 agent 时间线卡', () => {
-  it('同一个子对话的两次调用只渲染一张卡（留在第一次派发的位置），续派卡被吸收', () => {
-    act(() => root.render(<AgentMessageList messages={MESSAGES} conversationId="c1" foldTurns={false} />));
+  it('从续派开始到收到结果，同一行从实时入口变为可展开的本次记录', () => {
+    const handler = mockHandler({ c1: MESSAGES.slice(0, 3) });
+    const args = { continue_id: SUB, prompt: '换源后重试' };
+    handleToolCallStart(handler, 'parent', 'c1', { type: 'toolCallStart', id: 'call2', name: 'subagent' });
+    handleToolCallDelta(handler, 'parent', 'c1', { type: 'toolCallDelta', id: 'call2', argumentsDelta: JSON.stringify(args) });
+    const render = () => act(() => root.render(<AgentMessageList messages={handler.getMessages('c1')} conversationId="c1" />));
+    render();
+    const row = host.querySelector('[data-testid="subagent-continuation"]')!;
+    expect(row.textContent).toContain('查看实时调研过程');
+    handleToolResult(handler, 'parent', 'c1', '', {
+      type: 'toolResult', toolCallId: 'call2', toolName: 'subagent', arguments: args,
+      summary: '', result: '重试成功', success: true, blocked: false,
+      metadata: { subConversationId: SUB, status: 'completed' },
+    });
+    render();
+    expect(host.querySelector('[data-testid="subagent-continuation"]')).toBe(row);
+    expect(row.querySelector('.animate-spin')).toBeNull();
+    expect(row.textContent).toContain('已完成');
+    expect(row.textContent).not.toContain('查看实时调研过程');
+    act(() => row.querySelector('button')!.click());
+    expect(row.textContent).toContain('续派：换源后重试');
+    expect(row.textContent).toContain('重试成功');
+    expect(row.textContent).toContain('查看完整调研过程');
+    expect(row.textContent).not.toContain('派活：');
+  });
+
+  it('重载后首张卡保留完整时间线，续派行仍在当时的消息位置', () => {
+    const history = MESSAGES.map(({ id, role, content, timestamp, turnState, toolResult }) =>
+      storedMessageToAgentMessage({
+        id, role, content: toolResult?.result ?? content, timestamp, turnState, createdAt: ts, conversationId: 'c1',
+        toolCallsJson: toolResult && JSON.stringify({
+          id: toolResult.toolCallId, name: toolResult.toolName, arguments: toolResult.arguments, metadata: toolResult.metadata,
+        }),
+      }));
+    act(() => root.render(<AgentMessageList messages={history} conversationId="c1" />));
     expect(host.querySelectorAll('[data-testid="subagent-thread"]')).toHaveLength(1);
     expect(host.querySelector('[data-message-id="d1"] [data-testid="subagent-thread"]')).not.toBeNull();
-    expect(host.querySelector('[data-message-id="d2"]')).toBeNull();
+    expect(host.querySelector('[data-message-id="d2"] [data-testid="subagent-continuation"]')).not.toBeNull();
     expect(host.querySelector('[data-testid="plain-tool-card"]')).toBeNull();
     // 顺序：卡在「我来想想」之前
     const order = Array.from(host.querySelectorAll('[data-message-id]')).map((n) => n.getAttribute('data-message-id'));
-    expect(order.indexOf('d1')).toBeLessThan(order.indexOf('mid'));
+    expect(order).toEqual(['u1', 'd1', 'mid', 'd2', 'final']);
+    act(() => host.querySelector<HTMLButtonElement>('[data-testid="subagent-thread"] button')!.click());
+    expect(host.querySelector('[data-testid="subagent-thread"]')?.textContent).toContain('续派：用阿里源，继续');
   });
 
-  it('跳转到被吸收的续派行（d2）会落到时间线卡本身（d1）', async () => {
+  it('紧挨其他工具时也保留续派行，后续续派不覆盖前一次结果', () => {
+    const second = sub('d3', { continue_id: SUB, prompt: '再试一次' }, { subConversationId: SUB, status: 'failed' });
+    const messages = [MESSAGES[0], MESSAGES[1], MESSAGES[3], second, MESSAGES[4]];
+    act(() => root.render(<AgentMessageList messages={messages} conversationId="c1" />));
+    const rows = host.querySelectorAll('[data-testid="subagent-continuation"]');
+    expect(rows).toHaveLength(2);
+    expect(rows[0].textContent).not.toContain('失败');
+    expect(rows[1].textContent).toContain('失败');
+    act(() => rows[0].querySelector('button')!.click());
+    expect(rows[0].textContent).toContain('用阿里源，继续');
+    expect(rows[0].textContent).not.toContain('再试一次');
+  });
+
+  it('按这次调用的数据库 id 跳转时，展开长回合并定位到续派行本身', async () => {
     const handle = createRef<AgentMessageListHandle>();
-    act(() => root.render(<AgentMessageList messages={MESSAGES} conversationId="c1" listRef={handle} foldTurns={false} />));
+    const messages = MESSAGES.map((m) => m.id === 'd2' ? { ...m, dbId: 'db-d2' } : m);
+    messages.splice(3, 0, sub('t1', {}, { subConversationId: 'other1' }), sub('t2', {}, { subConversationId: 'other2' }));
+    act(() => root.render(<AgentMessageList messages={messages} conversationId="c1" listRef={handle} />));
+    expect(host.querySelector('[data-message-id="d2"]')).toBeNull();
     let ok = false;
-    act(() => { ok = handle.current!.jumpToMessage('d2'); });
+    act(() => { ok = handle.current!.jumpToMessage('db-d2'); });
     expect(ok).toBe(true);
+    await act(async () => { await new Promise((resolve) => setTimeout(resolve, 500)); });
+    expect(host.querySelector('.jump-flash')?.getAttribute('data-message-id')).toBe('d2');
   });
 
   it('单次派发（没交回、没续派）仍是原来的通用工具卡', () => {
