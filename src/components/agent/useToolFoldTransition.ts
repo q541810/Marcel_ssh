@@ -4,9 +4,15 @@ import type { MessageRow } from './agentMessageRows';
 export const TOOL_FOLD_DURATION = 280;
 type Exit = { row: MessageRow; owner: string; before?: string };
 
+const rowKeys = (rows: readonly MessageRow[]) => new Set(rows.map((row) => row.key));
+
 /** Only retain rows absorbed by an actual closed group/turn, never deleted history. */
-export function collectToolExits(previous: readonly MessageRow[], next: readonly MessageRow[]) {
-  const visible = new Set(next.map((row) => row.key));
+export function collectToolExits(
+  previous: readonly MessageRow[], next: readonly MessageRow[], visible: ReadonlySet<string> = rowKeys(next),
+) {
+  // 流式追加正文通常没有行消失，不必重新索引所有折叠成员。
+  const missing = previous.filter((row) => !visible.has(row.key));
+  if (!missing.length) return [];
   const hidden = new Map<string, string>();
   for (const row of next) {
     const members = row.kind === 'group' && !row.open ? row.messages
@@ -17,12 +23,18 @@ export function collectToolExits(previous: readonly MessageRow[], next: readonly
       }
     }
   }
-  return previous.flatMap((row) => {
-    const owner = row.kind === 'group'
-      ? row.messages.map((message) => hidden.get(`message:${message.id}`)).find(Boolean)
-      : hidden.get(row.key);
-    return owner && !visible.has(row.key) ? [{ row, owner }] : [];
-  });
+  const exits: Exit[] = [];
+  for (const row of missing) {
+    let owner = hidden.get(row.key);
+    if (row.kind === 'group') {
+      for (const message of row.messages) {
+        owner = hidden.get(`message:${message.id}`);
+        if (owner) break;
+      }
+    }
+    if (owner) exits.push({ row, owner });
+  }
+  return exits;
 }
 
 function mergeExits(target: MessageRow[], exits: Exit[]) {
@@ -42,8 +54,8 @@ export function useToolFoldTransition(target: MessageRow[], mountedKeys?: Readon
     const reduced = typeof window !== 'undefined'
       && window.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
     const previous = mergeExits(state.target, state.exits);
-    const keys = new Set(target.map((row) => row.key));
-    const exits: Exit[] = reduced ? [] : collectToolExits(previous, target)
+    const keys = rowKeys(target);
+    const exits: Exit[] = reduced ? [] : collectToolExits(previous, target, keys)
       .filter(({ row }) => !mountedKeys || mountedKeys.has(row.key))
       .map((exit) => {
         const index = previous.findIndex((row) => row.key === exit.row.key);
@@ -55,7 +67,8 @@ export function useToolFoldTransition(target: MessageRow[], mountedKeys?: Readon
       : new Set([...state.entering].filter((key) => keys.has(key)));
     const entryGroups = new Map([...state.entryGroups].filter(([key]) => entering.has(key)));
     if (!reduced) {
-      for (const { row, owner } of collectToolExits(target, state.target)) {
+      const oldKeys = rowKeys(state.target);
+      for (const { row, owner } of collectToolExits(target, state.target, oldKeys)) {
         entering.add(row.key);
         entryGroups.set(row.key, owner);
       }
@@ -64,9 +77,11 @@ export function useToolFoldTransition(target: MessageRow[], mountedKeys?: Readon
         entryGroups.set(exit.row.key, exit.owner);
       }
       // A newly introduced summary takes up space too; reveal it with its members.
+      // 旧摘要只看上次目标列表，新摘要的成员还要算上尚未退场的行。
+      const previousKeys = state.exits.length ? rowKeys(previous) : oldKeys;
       for (const row of target) if (row.kind === 'group'
-        && !state.target.some((old) => old.key === row.key)
-        && row.messages.some((message) => previous.some((old) => old.key === `message:${message.id}`))) {
+        && !oldKeys.has(row.key)
+        && row.messages.some((message) => previousKeys.has(`message:${message.id}`))) {
         entering.add(row.key);
         entryGroups.set(row.key, row.key);
       }

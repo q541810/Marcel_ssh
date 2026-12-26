@@ -40,6 +40,45 @@ describe('tool fold transitions', () => {
     expect(collectToolExits([row(tool('a', true))], [group([tool('a', true)])])).toEqual([]);
   });
 
+  it('reveals a reanchored group when its only previously visible member is still exiting', () => {
+    const a = tool('a');
+    const b = tool('b');
+    const h = harness([row(a)]);
+    try {
+      h.render([group([a])]);
+      expect(h.result.exiting.has('message:a')).toBe(true);
+      const summary = { ...group([b, a]), key: 'group:tools:b' };
+      h.render([summary]);
+      expect(h.result.entering.has(summary.key)).toBe(true);
+      expect(h.result.entryGroups.get(summary.key)).toBe(summary.key);
+      act(() => h.result.onEnterComplete(summary.key));
+      h.render([{ ...summary }]);
+      expect(h.result.entering.has(summary.key)).toBe(false);
+    } finally { h.unmount(); }
+  });
+
+  it('does not rescan old groups or their hidden members for a streaming text update', () => {
+    let keys = 0;
+    let ids = 0;
+    const summaries = Array.from({ length: 100 }, (_, i): MessageRow => ({
+      ...group([{
+        ...tool(String(i)),
+        get id() { ids++; return String(i); },
+      }]),
+      get key() { keys++; return `group:tools:${i}`; },
+    }));
+    const text: AgentMessage = { id: 'tail', role: 'assistant', content: 'a', timestamp: '' };
+    const h = harness([...summaries, row(text)]);
+    try {
+      keys = ids = 0;
+      h.render([...summaries, row({ ...text, content: 'ab' })]);
+      expect(h.result.entering.size).toBe(0);
+      expect(h.result.exiting.size).toBe(0);
+      expect(keys).toBeLessThan(summaries.length * 10);
+      expect(ids).toBe(0);
+    } finally { h.unmount(); }
+  });
+
   it('finishes independently during rapid updates and cancels on expansion', () => {
     vi.useFakeTimers();
     const container = document.createElement('div');
