@@ -1264,21 +1264,27 @@ impl CommandExecutionManager {
     /// 本函数不做归属围栏（调用方是按 id 的内部探测，不是工具入口），
     /// 与内存路径的既有语义一致。
     pub async fn job_status(&self, job_id: &str) -> Result<JobStatus, AppError> {
+        self.read_job_info(job_id, |info| info.status)
+            .ok_or_else(|| AppError::Agent(job_not_found_message(job_id)))
+    }
+
+    /// 内部按 id 取单条快照，调用方仍须检查归属。与列表一样优先在册状态，
+    /// 不消费输出和通知，不为历史作业重建输出缓冲或等待通道。
+    pub(crate) fn job_info(&self, job_id: &str) -> Option<JobInfo> {
+        self.read_job_info(job_id, JobInfo::clone)
+    }
+
+    fn read_job_info<T>(&self, job_id: &str, read: impl FnOnce(&JobInfo) -> T) -> Option<T> {
         let in_memory = {
             let jobs = self.inner.jobs.lock();
             jobs.get(job_id).cloned()
         };
         if let Some(inst) = in_memory {
-            return Ok(inst.lock().info.status);
+            return Some(read(&inst.lock().info));
         }
-        self.inner
-            .ledger
-            .entry(job_id)
-            .map(|entry| {
-                let spill_file_len = spill_file_len(entry.spill_path.as_deref().map(Path::new));
-                project_ledger_info(&entry, spill_file_len).status
-            })
-            .ok_or_else(|| AppError::Agent(job_not_found_message(job_id)))
+        let entry = self.inner.ledger.entry(job_id)?;
+        let len = spill_file_len(entry.spill_path.as_deref().map(Path::new));
+        Some(read(&project_ledger_info(&entry, len)))
     }
 
     /// 定位一个作业：优先本进程在册表，未命中则回退台账。
@@ -1556,6 +1562,9 @@ impl CommandExecutionManager {
         status_filter: Option<&str>,
     ) -> Vec<JobInfo> {
         let status = status_filter.and_then(JobStatus::parse_filter);
+        // 台账独有的 running 记录会投影为 interrupted。只查运行中时无需
+        // 克隆台账、查询历史输出文件长度，也不用收集去重用的 id。
+        let include_history = status != Some(JobStatus::Running);
         let mut res = Vec::new();
         let mut in_memory: HashSet<String> = HashSet::new();
         {
@@ -1564,22 +1573,26 @@ impl CommandExecutionManager {
                 let inst = inst_lock.lock();
                 // 在册表全体先登记 id：台账回退按 id 去重，同一条作业绝不
                 // 列两遍（在册表里的那份才是权威视图）。
-                in_memory.insert(inst.info.job_id.clone());
+                if include_history {
+                    in_memory.insert(inst.info.job_id.clone());
+                }
                 if job_matches(&inst.info, &filter, status) {
                     res.push(inst.info.clone());
                 }
             }
         }
-        for entry in self.inner.ledger.entries() {
-            if in_memory.contains(&entry.job_id) {
-                continue;
-            }
-            let info = project_ledger_info(
-                &entry,
-                spill_file_len(entry.spill_path.as_deref().map(Path::new)),
-            );
-            if job_matches(&info, &filter, status) {
-                res.push(info);
+        if include_history {
+            for entry in self.inner.ledger.entries() {
+                if in_memory.contains(&entry.job_id) {
+                    continue;
+                }
+                let info = project_ledger_info(
+                    &entry,
+                    spill_file_len(entry.spill_path.as_deref().map(Path::new)),
+                );
+                if job_matches(&info, &filter, status) {
+                    res.push(info);
+                }
             }
         }
         res.sort_by_key(|j| j.started_at_millis);
@@ -4435,6 +4448,66 @@ mod tests {
             "崩溃痕迹要留在输出里: {}",
             out.delta
         );
+    }
+
+    #[tokio::test]
+    async fn single_job_snapshot_prefers_live_state_and_only_lists_live_running_jobs() {
+        let mgr = manager(MockBehavior::Hang);
+        let (tx, _) = watch::channel(0);
+        let id = "job_1";
+        let mut inst = JobInstance::new(
+            id.into(),
+            1,
+            "s1".into(),
+            Some("task-1".into()),
+            None,
+            None,
+            "echo hi",
+            tx,
+        );
+        mgr.record_job_started(&inst.info);
+        inst.append_output(b"hi", &mgr.inner.temp_dir);
+        mgr.inner
+            .jobs
+            .lock()
+            .insert(id.into(), Arc::new(PlMutex::new(inst)));
+
+        let live = mgr.job_info(id).unwrap();
+        assert_eq!(live.status, JobStatus::Running);
+        assert_eq!(live.total_output_bytes, 2);
+        assert_eq!(
+            mgr.list_jobs(JobFilter::All, Some("running")).await.len(),
+            1
+        );
+
+        // 只剩派发时的台账，尚未结算也要显示为中断，并从文件补出已写字节数。
+        mgr.inner.jobs.lock().remove(id);
+        let old = mgr.job_info(id).unwrap();
+        assert_eq!(old.status, JobStatus::Interrupted);
+        assert_eq!(old.total_output_bytes, 2);
+        assert_eq!(old.command, live.command);
+        assert_eq!(old.task_id, live.task_id);
+        assert!(mgr
+            .list_jobs(JobFilter::All, Some("running"))
+            .await
+            .is_empty());
+        assert_eq!(mgr.list_jobs(JobFilter::All, None).await.len(), 1);
+        assert!(mgr.inner.jobs.lock().is_empty());
+
+        // 文件清理后仍保留结算计数，台账本身过期后才查不到。
+        let path = mgr.inner.ledger.entry(id).unwrap().spill_path.unwrap();
+        std::fs::remove_file(path).unwrap();
+        mgr.inner.ledger.update(id, |entry| {
+            entry.status = JobStatus::Completed;
+            entry.captured_bytes = 12;
+        });
+        let settled = mgr.job_info(id).unwrap();
+        assert_eq!(settled.status, JobStatus::Completed);
+        assert_eq!(settled.total_output_bytes, 12);
+        mgr.inner
+            .ledger
+            .prune(old.started_at_millis + RETENTION_MILLIS + 1);
+        assert!(mgr.job_info(id).is_none());
     }
 
     #[tokio::test]

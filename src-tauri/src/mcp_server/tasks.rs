@@ -313,19 +313,6 @@ impl TaskManager {
         }
     }
 
-    async fn command_jobs(&self) -> Vec<JobInfo> {
-        let mut jobs: Vec<JobInfo> = self
-            .inner
-            .command_exec
-            .list_jobs(JobFilter::All, None)
-            .await
-            .into_iter()
-            .filter(is_mcp_job)
-            .collect();
-        jobs.sort_by_key(|j| j.started_at_millis);
-        jobs
-    }
-
     fn command_snapshot(&self, job: JobInfo) -> TaskSnapshot {
         let connection_id = self
             .inner
@@ -337,11 +324,11 @@ impl TaskManager {
         command_snapshot(job, connection_id)
     }
 
-    async fn find_mcp_command_job(&self, task_id: &str) -> Result<JobInfo, AppError> {
-        self.command_jobs()
-            .await
-            .into_iter()
-            .find(|j| j.job_id == task_id)
+    fn find_mcp_command_job(&self, task_id: &str) -> Result<JobInfo, AppError> {
+        self.inner
+            .command_exec
+            .job_info(task_id)
+            .filter(is_mcp_job)
             .ok_or_else(|| unknown_task(task_id))
     }
 
@@ -349,7 +336,7 @@ impl TaskManager {
         if let Some(task) = self.snapshot_managed(task_id) {
             return Ok(task);
         }
-        let job = self.find_mcp_command_job(task_id).await?;
+        let job = self.find_mcp_command_job(task_id)?;
         Ok(self.command_snapshot(job))
     }
 
@@ -363,10 +350,12 @@ impl TaskManager {
             .cloned()
             .collect();
         tasks.extend(
-            self.command_jobs()
+            self.inner
+                .command_exec
+                .list_jobs(JobFilter::All, active_only.then_some("running"))
                 .await
                 .into_iter()
-                .filter(|job| !active_only || job.status == JobStatus::Running)
+                .filter(is_mcp_job)
                 .map(|job| self.command_snapshot(job)),
         );
         tasks.sort_by_key(|task| std::cmp::Reverse(task.started_at_ms));
@@ -385,7 +374,7 @@ impl TaskManager {
                 task_id
             )));
         }
-        let job = self.find_mcp_command_job(task_id).await?;
+        let job = self.find_mcp_command_job(task_id)?;
         self.inner
             .command_exec
             .job_output(
@@ -406,7 +395,7 @@ impl TaskManager {
             }
             return Ok(snapshot);
         }
-        let job = self.find_mcp_command_job(task_id).await?;
+        let job = self.find_mcp_command_job(task_id)?;
         let killed = self
             .inner
             .command_exec
@@ -739,12 +728,12 @@ mod tests {
         impl ExecTransport for InstantOk {
             async fn exec(
                 &self,
-                _ticket: &CommandTicket,
+                ticket: &CommandTicket,
                 _app: Option<&tauri::AppHandle>,
                 _cancel: Option<&tokio::sync::watch::Receiver<crate::command_exec::CancelReason>>,
             ) -> Result<ExecOutcome, AppError> {
                 Ok(ExecOutcome::Completed {
-                    output: "gui-secret-output".into(),
+                    output: ticket.display_command.clone(),
                     exit: ExecExit {
                         code: Some(0),
                         signal: None,
@@ -773,5 +762,45 @@ mod tests {
         assert!(manager.task_status(&gui_job.job_id).await.is_err());
         assert!(manager.task_output(&gui_job.job_id, 0, 1024).await.is_err());
         assert!(manager.task_cancel(&gui_job.job_id).await.is_err());
+
+        // 同一会话上还有真正的 MCP 作业，单条查询与列表都应只给出这一条。
+        manager.remember_session("conn-1", "s1");
+        let mcp_job = command_exec
+            .submit_background(
+                None,
+                CommandTicket::new("s1", "echo mcp", CommandSource::ExternalMcp)
+                    .cancellable("mcp-task:test", "取消"),
+                Some("MCP command".into()),
+            )
+            .await
+            .unwrap();
+        let id = &mcp_job.job_id;
+        let output = command_exec
+            .job_output(
+                id,
+                Some(0),
+                1024,
+                true,
+                Duration::from_secs(5),
+                JobCaller::Unscoped,
+            )
+            .await
+            .unwrap();
+        let snapshot = manager.task_status(id).await.unwrap();
+        assert_eq!(snapshot.status, TaskStatus::Completed);
+        assert_eq!(snapshot.connection_id, "conn-1");
+        assert_eq!(snapshot.command.as_deref(), Some("echo mcp"));
+        assert_eq!(snapshot.description.as_deref(), Some("MCP command"));
+        assert_eq!(snapshot.output_bytes, Some(output.delta.len()));
+        assert_eq!(output.delta, "echo mcp");
+        assert_eq!(
+            manager.task_output(id, 0, 1024).await.unwrap().delta,
+            output.delta
+        );
+        assert!(manager.task_list(true).await.is_empty());
+        let all = manager.task_list(false).await;
+        assert_eq!(all.len(), 1);
+        assert_eq!(&all[0].task_id, id);
+        assert!(manager.task_status(&gui_job.job_id).await.is_err());
     }
 }
