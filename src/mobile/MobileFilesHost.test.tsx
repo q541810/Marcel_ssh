@@ -128,7 +128,7 @@ vi.mock('@/stores/sftpTransferManager', () => ({
 }));
 
 import MobileApp from './App';
-import { useMobileSessions } from './mobileSessions';
+import { activateMobileSession, useMobileSessions } from './mobileSessions';
 import { useSessionStore } from '@/stores/sessionStore';
 import { useLinuxStore } from '@/stores/linuxStore';
 import { useSettingsStore } from '@/stores/settingsStore';
@@ -818,6 +818,33 @@ describe('长按单选的文件和目录操作', () => {
  * 用一个总布尔禁用会把另一条道白白堵死。
  */
 describe('浏览其他会话的文件', () => {
+  it('在终端切换会话不重绘已浏览的目录，再进入时仍能操作原来的文件', async () => {
+    const readName = vi.fn(() => 'a.txt');
+    mocks.sftpListDir.mockResolvedValue([
+      {
+        ...FILE,
+        get name() {
+          return readName();
+        },
+      },
+    ]);
+    useSessionStore.setState({
+      sessions: { s1: SESSION, s2: { ...SESSION, id: 's2', configId: 'cfg-2' } },
+    });
+    await mountFilesTab();
+    expect(readName).toHaveBeenCalled();
+    await switchTab('终端');
+    await act(async () => activateMobileSession('s2', 'terminal'));
+    readName.mockClear();
+    await act(async () => activateMobileSession('s1', 'terminal'));
+    expect(readName).not.toHaveBeenCalled();
+
+    await switchTab('文件');
+    expect(mocks.sftpListDir).toHaveBeenCalledTimes(1);
+    await click(findButton('a.txt'));
+    expect(container.querySelector('[data-editor-path="/home/user/a.txt"]')).toBeTruthy();
+  });
+
   it('终端还在服务器时，外部打开和下载都使用从「位置」浏览的 Debian 文件', async () => {
     mocks.linuxControl.mockResolvedValue({
       state: 'ready', environments: [{ id: 'guest', name: 'Debian', phase: 'running' }],
@@ -864,7 +891,10 @@ describe('浏览其他会话的文件', () => {
     await click(row!);
     expect(useSessionStore.getState().activeSessionId).toBe('s1');
     expect(mocks.sftpListDir).toHaveBeenCalledWith('s2', '/srv');
+    await switchTab('终端');
+    await switchTab('文件');
     await click(findButton('返回当前会话'));
+    expect(useMobileSessions.getState().fileView).toBeUndefined();
     expect(useSessionStore.getState().activeSessionId).toBe('s1');
     expect(container.querySelector('[aria-label="切换文件位置"]')).toBeTruthy();
     expect(container.textContent).toContain('user');

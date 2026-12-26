@@ -1,9 +1,13 @@
-import { useCallback, useEffect } from 'react';
+import { memo, useCallback, useEffect } from 'react';
 import { useSessionStore } from '@/stores/sessionStore';
 import { useFileNavStore } from '@/stores/fileNavStore';
 import { MobileSurfaceVisible } from './ui/MobileSurfaceVisible';
 import MobileFilesHost from './MobileFilesHost';
 import { useMobileSessions } from './mobileSessions';
+
+// 只把随当前会话变化的「位置」回调交给可见页。其余页保留编辑器和各自的订阅，
+// 切换终端会话时无需逐个重绘已浏览的目录。
+const FileSession = memo(MobileFilesHost);
 
 // Parent changes don't remount a visited directory, its scroll position or
 // a CodeMirror document. No SFTP request until that tab is actually visited.
@@ -33,10 +37,10 @@ export default function MobileFileSessions({ visible }: { visible: boolean }) {
       {Object.keys(sessions).map((id) => (
         <MobileSurfaceVisible.Provider key={id} value={visible && id === shown}>
           <div className={id === shown ? 'h-full min-h-0' : 'hidden'}>
-            <MobileFilesHost
+            <FileSession
               sessionKey={id}
               visible={visible && id === shown}
-              onFileSession={browse}
+              onFileSession={visible && id === shown ? browse : undefined}
               returnToSession={id === shown && overridden ? active : undefined}
             />
           </div>
