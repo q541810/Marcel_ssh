@@ -109,19 +109,31 @@ export function initLiveActivitySync(): void {
       ) {
         return null;
       }
+      const { tasks } = useTaskStore.getState();
+      const { conversations } = useConversationStore.getState();
       const titles: Record<string, string | undefined> = {};
-      for (const [id, conv] of Object.entries(
-        useConversationStore.getState().conversations,
-      )) {
-        titles[id] = conv.title;
+      for (const { conversationId } of Object.values(tasks)) {
+        titles[conversationId] = conversations[conversationId]?.title;
       }
-      return liveActivityOf(useTaskStore.getState().tasks, titles);
+      return liveActivityOf(tasks, titles);
     },
     subscribe: (onChange) => {
+      // 流式正文和 token 计数每帧各写一次，任务、对话元数据和开关没变就不用重算。
       const offs = [
-        useTaskStore.subscribe(onChange),
-        useConversationStore.subscribe(onChange),
-        useSettingsStore.subscribe(onChange),
+        useTaskStore.subscribe((state, prev) => {
+          if (state.tasks !== prev.tasks) onChange();
+        }),
+        useConversationStore.subscribe((state, prev) => {
+          if (state.conversations !== prev.conversations) onChange();
+        }),
+        useSettingsStore.subscribe((state, prev) => {
+          if (
+            state.settings.mobileNotificationSettings.liveActivityEnabled !==
+            prev.settings.mobileNotificationSettings.liveActivityEnabled
+          ) {
+            onChange();
+          }
+        }),
       ];
       return () => offs.forEach((off) => off());
     },

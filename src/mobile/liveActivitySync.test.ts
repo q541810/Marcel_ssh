@@ -1,9 +1,16 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import * as activity from '@/lib/liveActivity';
 import type { LiveActivityContent } from '@/lib/liveActivity';
+import * as bridge from '@/lib/mobileBridge';
+import { useConversationStore } from '@/stores/conversationStore';
+import { useSettingsStore } from '@/stores/settingsStore';
+import { useTaskStore } from '@/stores/taskStore';
 import {
   HEARTBEAT_MS,
   MIN_INTERVAL_MS,
+  initLiveActivitySync,
   startLiveActivitySync,
+  stopLiveActivitySyncForTests,
 } from './liveActivitySync';
 
 const running = (text = '正在干活'): LiveActivityContent => ({
@@ -109,5 +116,106 @@ describe('startLiveActivitySync', () => {
     s.set(running('X'));
     vi.advanceTimersByTime(MIN_INTERVAL_MS * 2);
     expect(s.push).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe('initLiveActivitySync', () => {
+  const createdAt = '2026-11-06T10:00:00Z';
+  const conversation = {
+    id: 'c',
+    connectionId: 'host',
+    createdAt,
+    updatedAt: createdAt,
+    title: '原题',
+  };
+  const task = {
+    id: 't',
+    sessionId: 's',
+    conversationId: 'c',
+    prompt: '',
+    createdAt,
+    mode: 'agent',
+    status: 'executing',
+  } as const;
+
+  beforeEach(() => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date(createdAt));
+    vi.spyOn(bridge, 'isAndroidBridgeAvailable').mockReturnValue(true);
+    vi.spyOn(bridge, 'setLiveActivity').mockImplementation(() => {});
+    vi.spyOn(bridge, 'clearLiveActivity').mockImplementation(() => {});
+    useTaskStore.setState({
+      tasks: { t: task },
+      taskOutputByConversation: { c: { base: 0, settled: 0, live: 0 } },
+    });
+    useConversationStore.setState({ conversations: { c: conversation } });
+  });
+
+  afterEach(() => {
+    stopLiveActivitySyncForTests();
+    useTaskStore.setState(useTaskStore.getInitialState(), true);
+    useConversationStore.setState(useConversationStore.getInitialState(), true);
+    useSettingsStore.setState(useSettingsStore.getInitialState(), true);
+    vi.restoreAllMocks();
+    vi.useRealTimers();
+  });
+
+  it('不读取无任务的历史标题，流式输出和无关设置不触发重算', () => {
+    const readTitle = vi.fn(() => '历史');
+    useConversationStore.setState({
+      conversations: {
+        c: conversation,
+        old: {
+          ...conversation,
+          id: 'old',
+          get title() {
+            return readTitle();
+          },
+        },
+      },
+    });
+    const compute = vi.spyOn(activity, 'liveActivityOf');
+    initLiveActivitySync();
+    useTaskStore.getState().recordOutputTokens('c', 8);
+    useConversationStore
+      .getState()
+      .updateConversationMessages('c', () => [
+        { id: 'a', role: 'assistant', content: '正文', timestamp: createdAt },
+      ]);
+    useSettingsStore.setState(({ settings }) => ({ settings: { ...settings, fontSize: 18 } }));
+    expect(compute).toHaveBeenCalledTimes(1);
+    expect(readTitle).not.toHaveBeenCalled();
+    expect(bridge.setLiveActivity).toHaveBeenCalledWith(expect.objectContaining({ title: '原题' }));
+  });
+
+  it('改名和审批状态按原间隔推送，关闭开关或任务结束立即撤掉', () => {
+    const toggle = (liveActivityEnabled: boolean) =>
+      useSettingsStore.setState(({ settings }) => ({
+        settings: {
+          ...settings,
+          mobileNotificationSettings: {
+            ...settings.mobileNotificationSettings,
+            liveActivityEnabled,
+          },
+        },
+      }));
+    initLiveActivitySync();
+    useConversationStore.setState({ conversations: { c: { ...conversation, title: '新题' } } });
+    vi.advanceTimersByTime(MIN_INTERVAL_MS);
+    expect(bridge.setLiveActivity).toHaveBeenLastCalledWith(
+      expect.objectContaining({ title: '新题' }),
+    );
+    useTaskStore.setState({ tasks: { t: { ...task, status: 'waiting_approval' } } });
+    vi.advanceTimersByTime(MIN_INTERVAL_MS);
+    expect(bridge.setLiveActivity).toHaveBeenLastCalledWith(
+      expect.objectContaining({ kind: 'waiting' }),
+    );
+    toggle(false);
+    expect(bridge.clearLiveActivity).toHaveBeenCalledTimes(1);
+    toggle(true);
+    vi.advanceTimersByTime(MIN_INTERVAL_MS);
+    expect(bridge.setLiveActivity).toHaveBeenCalledTimes(4);
+    useTaskStore.setState({ tasks: { t: { ...task, status: 'failed' } } });
+    expect(bridge.clearLiveActivity).toHaveBeenCalledTimes(2);
   });
 });
