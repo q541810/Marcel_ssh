@@ -3320,7 +3320,7 @@ async fn scripted_plan_compaction_omits_only_restored_snapshot_and_keeps_boundar
     let run = compact_if_needed(
         &mut messages,
         &manager,
-        &[],
+        &crate::agent::context::meter::ToolSchema::default(),
         PRESSURE_WINDOW,
         None,
         CompactionTrigger::ContextOverflow,

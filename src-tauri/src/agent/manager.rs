@@ -24,6 +24,7 @@ use tauri::AppHandle;
 
 use crate::agent::agent_loop::{run_agent_loop, LoopContext};
 use crate::agent::completion::LoopOutcome;
+use crate::agent::context::meter::ToolSchema;
 use crate::agent::conversation_persister::{ConversationPersister, PromptOrigin};
 use crate::agent::system_prompt::build_system_prompt;
 use crate::agent::task::{AgentMode, AgentStatus, AgentTask, AgentTaskPlan, TurnState};
@@ -531,7 +532,7 @@ impl AgentManager {
         &self,
         conversation_id: &str,
         vision: bool,
-    ) -> Vec<ToolDefinition> {
+    ) -> ToolSchema {
         let (enabled_skills, enabled_mcp_servers, experimental_settings) =
             self.resolve_tool_inputs().await;
         // 与 spawn 同源：手动压缩的摘要请求要拿到和常规请求一致的 tools 段
@@ -563,7 +564,10 @@ impl AgentManager {
             .conversation_db
             .has_readable_history(conversation_id)
             .unwrap_or(true);
-        apply_state_gate(build_definitions(&registry, &mode), expose)
+        ToolSchema::new(apply_state_gate(
+            build_definitions(&registry, &mode),
+            expose,
+        ))
     }
 
     /// 组装并启动一个 agent 实例。负责：
@@ -1312,34 +1316,39 @@ pub(crate) fn apply_state_gate(
     defs
 }
 
-/// 某一轮请求该下发的工具清单：在未门控的 `base` 上按会话当前状态过一遍门控。
-///
-/// 这是循环每轮实际调用的那一步，单独抽出来是为了能直接用真实的会话库测它——
-/// 判据、过滤、以及"子代理恒有"这三件事的**组合**只有在同一个函数里才可测。
-///
-/// `is_subtask` 恒为 `true`：子代理读主 agent 派发时刻的上下文，跟父会话压不压缩
-/// 无关，这个能力对它有用于第一轮。
-/// 返回 `Cow`：常见路径（子代理恒真；主会话压缩后/判据失败时恒真）直接浅引用
-/// 整份清单，不再每轮深拷贝整套工具 schema；需要过滤时才物化过滤后的副本。
-pub(crate) fn tools_for_round<'a>(
-    base: &'a [ToolDefinition],
-    is_subtask: bool,
-    conv_db: &crate::agent::conversation::ConversationDb,
-    conversation_id: &str,
-) -> std::borrow::Cow<'a, [ToolDefinition]> {
-    let expose = is_subtask
-        || conv_db
-            .has_readable_history(conversation_id)
-            .unwrap_or(true);
-    if expose {
-        return std::borrow::Cow::Borrowed(base);
+/// 每个任务独立持有启动时构建的工具。每轮照常查门控，结果不变时复用
+/// 清单和估算；开放历史工具后即释放过滤副本。子代理始终能读父会话。
+pub(super) struct TaskTools {
+    base: ToolSchema,
+    filtered: Option<ToolSchema>,
+}
+
+impl TaskTools {
+    pub(super) fn new(base: Vec<ToolDefinition>) -> Self {
+        Self {
+            base: ToolSchema::new(base),
+            filtered: None,
+        }
     }
-    std::borrow::Cow::Owned(
-        base.iter()
-            .filter(|d| !crate::agent::tools::STATE_GATED_TOOLS.contains(&d.name.as_str()))
-            .cloned()
-            .collect(),
-    )
+
+    pub(super) fn tools_for_round(
+        &mut self,
+        is_subtask: bool,
+        conv_db: &crate::agent::conversation::ConversationDb,
+        conversation_id: &str,
+    ) -> &ToolSchema {
+        let expose = is_subtask
+            || conv_db
+                .has_readable_history(conversation_id)
+                .unwrap_or(true);
+        if expose {
+            self.filtered = None;
+            return &self.base;
+        }
+        self.filtered.get_or_insert_with(|| {
+            ToolSchema::new(apply_state_gate(self.base.definitions().to_vec(), false))
+        })
+    }
 }
 
 /// 把会话级思考强度注入 LLM 配置（纯函数，便于单测）。
@@ -2115,9 +2124,9 @@ mod tests {
             description: "d".to_string(),
             parameters: serde_json::json!({ "type": "object" }),
         };
-        let base = vec![def("bash"), def("read_history")];
-        let names = |v: std::borrow::Cow<'_, [ToolDefinition]>| -> Vec<String> {
-            v.iter().map(|d| d.name.clone()).collect()
+        let mut task = TaskTools::new(vec![def("bash"), def("read_history")]);
+        let names = |v: &ToolSchema| -> Vec<String> {
+            v.definitions().iter().map(|d| d.name.clone()).collect()
         };
 
         let db = ConversationDb::in_memory().expect("db");
@@ -2125,13 +2134,20 @@ mod tests {
 
         // 全新会话：没有任何读不到的东西 ⇒ 不给（这正是要治的那种会话）
         assert_eq!(
-            names(tools_for_round(&base, false, &db, &fresh.id,)),
+            names(task.tools_for_round(false, &db, &fresh.id)),
             vec!["bash"]
         );
 
+        let filtered = task.tools_for_round(false, &db, &fresh.id);
+        let tokens = filtered.tokens();
+        let ptr = filtered.definitions().as_ptr();
+        let next = task.tools_for_round(false, &db, &fresh.id);
+        assert_eq!(next.definitions().as_ptr(), ptr);
+        assert_eq!(next.tokens(), tokens);
+
         // 子代理恒给：它读主 agent 派发时刻的上下文，与父会话压不压缩无关
         assert_eq!(
-            names(tools_for_round(&base, true, &db, &fresh.id,)),
+            names(task.tools_for_round(true, &db, &fresh.id)),
             vec!["bash", "read_history"]
         );
 
@@ -2140,23 +2156,36 @@ mod tests {
             .create_sub_conversation("conn_1", "查磁盘", &fresh.id)
             .expect("child");
         assert_eq!(
-            names(tools_for_round(&base, false, &db, &fresh.id,)),
+            names(task.tools_for_round(false, &db, &fresh.id)),
             vec!["bash", "read_history"]
         );
+        assert!(task.tools_for_round(false, &db, &fresh.id).tokens() > tokens);
         db.delete_conversation(&child.id).expect("delete child");
+        let after_delete = task.tools_for_round(false, &db, &fresh.id);
+        assert_eq!(names(after_delete), vec!["bash"]);
+        assert_eq!(after_delete.tokens(), tokens);
 
-        // 压缩过 ⇒ 给。归档卡按内容前缀认，这里直接落一行卡验判据
-        db.save_message(
+        // 删子会话后已缓存「无历史」，只有真实压缩提交才会把判据重新置真。
+        let tail = db
+            .save_message(
+                &fresh.id,
+                "user",
+                "查磁盘",
+                "2026-01-02T00:00:00Z",
+                None,
+                None,
+            )
+            .expect("history");
+        db.commit_compaction(
             &fresh.id,
-            "system",
-            &format!("{COMPACTION_CARD_PREFIX}已整理 3 条历史消息（约 100 tokens）"),
-            "2026-01-02T00:00:00Z",
-            None,
-            None,
+            &[],
+            &format!("{COMPACTION_CARD_PREFIX}已整理 1 条历史消息（约 10 tokens）\n\n检查磁盘"),
+            &tail.created_at.to_rfc3339(),
+            &tail.timestamp,
         )
         .expect("card");
         assert_eq!(
-            names(tools_for_round(&base, false, &db, &fresh.id,)),
+            names(task.tools_for_round(false, &db, &fresh.id)),
             vec!["bash", "read_history"]
         );
     }

@@ -26,7 +26,7 @@ use crate::config::settings::AgentModeSettings;
 use crate::emit_event;
 use crate::error::AppError;
 use crate::llm::manager::LlmManager;
-use crate::llm::provider::{LlmMessage, ToolCall, ToolDefinition};
+use crate::llm::provider::{LlmMessage, ToolCall};
 use crate::llm::streaming::{AttemptUsage, StreamEvent};
 use crate::AppState;
 
@@ -257,7 +257,7 @@ pub(super) async fn request_round_reply(
     task_id: &str,
     conversation_id: &str,
     messages: &mut Vec<LlmMessage>,
-    base_tools: &[ToolDefinition],
+    task_tools: &mut crate::agent::manager::TaskTools,
     compact_manager: &LlmManager,
     persister: &ConversationPersister,
     llm_manager: &std::sync::Arc<LlmManager>,
@@ -277,15 +277,7 @@ pub(super) async fn request_round_reply(
     // `tools::STATE_GATED_TOOLS`），所以每轮按当前状态过一遍门控。
     // 判据算不出来时按"宁可早给"给全量——少给一次工具会让模型失去一个它
     // 需要的能力，比多付一份说明严重得多。
-    let current_tools = || {
-        crate::agent::manager::tools_for_round(
-            base_tools,
-            is_subtask,
-            &persister.conv_db,
-            conversation_id,
-        )
-    };
-    let mut tools = current_tools();
+    let mut tools = task_tools.tools_for_round(is_subtask, &persister.conv_db, conversation_id);
 
     // 0.5 运行时上下文治理（pressure 触发，对齐 DSH compaction）：
     //     估算 token 超窗口阈值（context_window × 0.8）时，先修剪旧工具结果，
@@ -299,7 +291,7 @@ pub(super) async fn request_round_reply(
     let run = crate::agent::context::compact_if_needed(
         messages,
         compact_manager,
-        &tools,
+        tools,
         agent_settings.context_window,
         *pressure_anchor,
         crate::agent::context::CompactionTrigger::Pressure,
@@ -330,13 +322,13 @@ pub(super) async fn request_round_reply(
     // 下一轮——模型越早知道能回读原文，越不会去重跑已经不可复现的现场。
     if run.outcome.is_some() {
         restore_plan_context(state, task_id, messages);
-        tools = current_tools();
+        tools = task_tools.tools_for_round(is_subtask, &persister.conv_db, conversation_id);
     }
 
     // 这一轮请求的上下文构成估算（system / 工具 schema / 对话消息）。
     // 只用于界面展示「上下文都花在哪了」，不参与任何压缩判定；取在发请求
     // **之前**，与真正发出去的 messages/tools 同一份。
-    let breakdown = crate::agent::context::meter::context_breakdown(messages, &tools);
+    let breakdown = crate::agent::context::meter::context_breakdown(messages, tools);
 
     // 1. Call LLM (streaming) — with cancellation support
     let (tx, mut rx) = mpsc::unbounded_channel::<StreamEvent>();
@@ -411,7 +403,7 @@ pub(super) async fn request_round_reply(
     let result = llm_manager
         .stream_chat_with_invalidation(
             messages,
-            &tools,
+            tools.definitions(),
             &tx,
             Some(&mut cancel_rx),
             &mut invalidated_provider_outputs,
@@ -490,7 +482,7 @@ pub(super) async fn request_round_reply(
                 let run = crate::agent::context::compact_if_needed(
                     messages,
                     compact_manager,
-                    &tools,
+                    tools,
                     agent_settings.context_window,
                     *pressure_anchor,
                     crate::agent::context::CompactionTrigger::ContextOverflow,

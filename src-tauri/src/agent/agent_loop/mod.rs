@@ -512,6 +512,7 @@ pub(super) async fn run_agent_loop(
 
     // 续跑时只补缺失的计划，随后所有进度只随工具结果追加。
     phases::restore_plan_context(&state, &task_id, &mut messages);
+    let mut task_tools = crate::agent::manager::TaskTools::new(base_tools);
     'round: for round in 0..max_rounds {
         log::info!("Agent {} round {}", task_id, round);
 
@@ -524,7 +525,7 @@ pub(super) async fn run_agent_loop(
             &task_id,
             &conversation_id,
             &mut messages,
-            &base_tools,
+            &mut task_tools,
             compact_manager,
             &persister,
             &llm_manager,

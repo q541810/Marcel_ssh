@@ -37,9 +37,9 @@ use std::time::{Duration, Instant};
 use tokio::sync::watch;
 
 use crate::llm::manager::LlmManager;
-use crate::llm::provider::{LlmMessage, ToolDefinition};
+use crate::llm::provider::LlmMessage;
 
-use meter::estimate_total;
+use meter::{estimate_total, ToolSchema};
 use summarizer::{checkpoint_preamble, SUMMARY_CLOSE_TAG, SUMMARY_OPEN_TAG};
 
 /// 压力触发阈值比例（对齐 DSH `DEFAULT_THRESHOLD_RATIO`）。
@@ -216,8 +216,8 @@ fn region_shadowed_tokens(msgs: &[LlmMessage], range: &region::RangeSelection) -
 ///
 /// 摘要调用不带 system（见 `compact_region`），所以只算这两块——它们同样占
 /// provider 的输入预算，漏算就会低估请求大小、"别被上游炸飞"的预检形同虚设。
-fn summary_request_overhead(tools: &[ToolDefinition]) -> usize {
-    meter::estimate_header(None, tools)
+fn summary_request_overhead(tools: &ToolSchema) -> usize {
+    tools.tokens()
         + meter::estimate_message(&LlmMessage::user(summarizer::compaction_instruction()))
 }
 
@@ -281,7 +281,7 @@ fn shrink_end_to_budget(
 fn apply_input_budget(
     msgs: &[LlmMessage],
     range: region::RangeSelection,
-    tools: &[ToolDefinition],
+    tools: &ToolSchema,
     context_window: u64,
 ) -> Result<region::RangeSelection, String> {
     let Some(budget) = summary_input_budget(context_window) else {
@@ -411,7 +411,7 @@ fn anchor_after_prune(anchor: Option<u64>, saved: usize) -> usize {
 pub async fn compact_if_needed(
     msgs: &mut Vec<LlmMessage>,
     manager: &LlmManager,
-    tools: &[ToolDefinition],
+    tools: &ToolSchema,
     context_window: u64,
     pressure_anchor: Option<u64>,
     trigger: CompactionTrigger,
@@ -785,7 +785,7 @@ async fn compact_region(
     msgs: &mut Vec<LlmMessage>,
     manager: &LlmManager,
     range: &region::RangeSelection,
-    tools: &[ToolDefinition],
+    tools: &ToolSchema,
     cancel_rx: &mut watch::Receiver<bool>,
     events: &mut Vec<CompactionEvent>,
     on_event: &(dyn Fn(CompactionEvent) + Sync),
@@ -823,7 +823,7 @@ async fn compact_region(
         );
         let input = summarizer::SummarizationInput {
             system: None,
-            tools,
+            tools: tools.definitions(),
             region: &msgs[current.start..=current.end],
         };
 
@@ -1206,8 +1206,9 @@ mod tests {
         let range = region::RangeSelection { start: 0, end: 39 };
         let window = 40_000;
         let budget = summary_input_budget(window).expect("预算");
-        let overhead = summary_request_overhead(&[]);
-        let narrower = apply_input_budget(&msgs, range, &[], window).expect("应收紧");
+        let overhead = summary_request_overhead(&ToolSchema::default());
+        let narrower =
+            apply_input_budget(&msgs, range, &ToolSchema::default(), window).expect("应收紧");
 
         assert_eq!(narrower.start, range.start, "起点不变（头锚定）");
         assert!(narrower.end < range.end);
@@ -1220,7 +1221,10 @@ mod tests {
         assert!(overhead + region_shadowed_tokens(&msgs, &one_more) > budget);
 
         // 同样的消息：窗口给足 → 原样返回
-        assert_eq!(apply_input_budget(&msgs, range, &[], 1_000_000), Ok(range));
+        assert_eq!(
+            apply_input_budget(&msgs, range, &ToolSchema::default(), 1_000_000),
+            Ok(range)
+        );
     }
 
     /// 传工具 schema 会让摘要请求变大 → 预算收缩必须把它算进去（收到更小的区间）。
@@ -1229,13 +1233,14 @@ mod tests {
         let msgs = many_msgs(40, 4_000);
         let range = region::RangeSelection { start: 0, end: 39 };
         let window = 40_000;
-        let big_tools = vec![crate::llm::provider::ToolDefinition {
+        let big_tools = ToolSchema::new(vec![crate::llm::provider::ToolDefinition {
             name: "read_file".into(),
             description: "x".repeat(20_000),
             parameters: serde_json::json!({}),
-        }];
+        }]);
 
-        let without = apply_input_budget(&msgs, range, &[], window).expect("应收紧");
+        let without =
+            apply_input_budget(&msgs, range, &ToolSchema::default(), window).expect("应收紧");
         let with = apply_input_budget(&msgs, range, &big_tools, window).expect("应收紧");
         assert!(
             with.end < without.end,
@@ -1254,7 +1259,7 @@ mod tests {
     fn apply_input_budget_rejects_when_nothing_fits() {
         let msgs = many_msgs(2, 400_000);
         let range = region::RangeSelection { start: 0, end: 1 };
-        let err = apply_input_budget(&msgs, range, &[], 40_000).unwrap_err();
+        let err = apply_input_budget(&msgs, range, &ToolSchema::default(), 40_000).unwrap_err();
         assert!(err.contains("输入预算"), "实际文案: {err}");
     }
 
@@ -1271,7 +1276,7 @@ mod tests {
         }
         let range = region::RangeSelection { start: 0, end: 39 };
         let cuts = pairing::cut_balance(&msgs).unwrap();
-        let overhead = summary_request_overhead(&[]);
+        let overhead = summary_request_overhead(&ToolSchema::default());
         let region_tokens = region_shadowed_tokens(&msgs, &range);
 
         let smaller = shrink_region_for_retry(&msgs, &cuts, &range, overhead, region_tokens, true)
@@ -1302,9 +1307,10 @@ mod tests {
         let range = region::RangeSelection { start: 0, end: 39 };
         let window = 40_000;
         let budget = summary_input_budget(window).expect("预算");
-        let overhead = summary_request_overhead(&[]);
+        let overhead = summary_request_overhead(&ToolSchema::default());
 
-        let budgeted = apply_input_budget(&msgs, range, &[], window).expect("应收紧");
+        let budgeted =
+            apply_input_budget(&msgs, range, &ToolSchema::default(), window).expect("应收紧");
         let cuts = pairing::cut_balance(&msgs).unwrap();
         let final_range = shrink_to_known_tail(&msgs, &cuts, &budgeted, true).expect("锚点");
 
