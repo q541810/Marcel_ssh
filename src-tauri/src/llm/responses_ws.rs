@@ -13,8 +13,14 @@ use tokio::{
 use tokio_tungstenite::{
     tungstenite::{
         handshake::{client::generate_key, derive_accept_key},
-        protocol::Role,
-        Message,
+        protocol::{
+            frame::{
+                coding::{Data, OpCode},
+                Frame as WsFrame,
+            },
+            Role,
+        },
+        Bytes, Message, Utf8Bytes,
     },
     WebSocketStream,
 };
@@ -168,11 +174,39 @@ fn network_error() -> LlmError {
 }
 
 async fn send(conn: &mut Connection, frame: &mut Frame) -> Result<(), LlmError> {
-    let payload = std::mem::take(&mut frame.payload);
-    conn.socket
-        .send(Message::Text(payload.into()))
-        .await
-        .map_err(|_| network_error())
+    // tungstenite 按帧扩容写缓冲，部分写入时搬动剩余字节，连接归池后也保留容量。
+    // 大请求分帧发送同一条文本消息，整条消息的大小检查和首事件超时仍由外层负责。
+    const FRAME_BYTES: usize = 256 * 1024;
+    let text = Utf8Bytes::from(std::mem::take(&mut frame.payload));
+    if text.len() <= FRAME_BYTES {
+        return conn
+            .socket
+            .send(Message::Text(text))
+            .await
+            .map_err(|_| network_error());
+    }
+
+    let bytes: &Bytes = text.as_ref();
+    let mut start = 0;
+    let mut opcode = Data::Text;
+    while start < text.len() {
+        let mut end = (start + FRAME_BYTES).min(text.len());
+        while !text.is_char_boundary(end) {
+            end -= 1;
+        }
+        let part = WsFrame::message(
+            bytes.slice(start..end),
+            OpCode::Data(opcode),
+            end == text.len(),
+        );
+        conn.socket
+            .send(Message::Frame(part))
+            .await
+            .map_err(|_| network_error())?;
+        opcode = Data::Continue;
+        start = end;
+    }
+    Ok(())
 }
 
 async fn receive(conn: &mut Connection) -> Result<Value, LlmError> {

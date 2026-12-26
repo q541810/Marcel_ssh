@@ -536,25 +536,61 @@ async fn explicit_rejection_after_created_does_not_duplicate_the_request() {
 }
 
 #[tokio::test]
+async fn large_request_is_one_text_message_and_resumes_on_the_same_socket() {
+    use tokio_tungstenite::{accept_async_with_config, tungstenite::protocol::WebSocketConfig};
+
+    let (listener, cfg, agent) = setup().await;
+    let text = "连续输出🙂abc".repeat(50_000);
+    let mut history = vec![LlmMessage::user(text.clone())];
+    let server = tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        // 帧上限小于完整请求，单帧发送会被拒绝。服务端应只收到一条完整的 JSON 文本。
+        let limits = WebSocketConfig::default().max_frame_size(Some(256 * 1024));
+        let mut ws = accept_async_with_config(stream, Some(limits))
+            .await
+            .unwrap();
+        let Message::Text(first) = ws.next().await.unwrap().unwrap() else {
+            panic!("预期一条文本消息");
+        };
+        let request: Value = serde_json::from_str(&first).unwrap();
+        assert_eq!(request["type"], "response.create");
+        assert_eq!(request["input"][0]["content"], text);
+        reply(&mut ws, completed("large")).await;
+        let next = read(&mut ws).await;
+        assert_eq!(next["previous_response_id"], "large");
+        assert_eq!(next["input"], json!([{"role":"user","content":"继续"}]));
+        reply(&mut ws, completed("next")).await;
+    });
+    let llm = manager(&cfg, &agent);
+    history.push(chat(&llm, &history).await);
+    history.push(LlmMessage::user("继续"));
+    assert_eq!(chat(&llm, &history).await.content, "完成");
+    server.await.unwrap();
+}
+
+#[tokio::test]
 async fn explicit_message_limit_uses_full_http_without_ws_business_frame() {
     let (listener, cfg, agent) = setup().await;
+    let text = "超出网关大小".repeat(32_000);
+    let input = LlmMessage::user(text.clone());
     let server = tokio::spawn(async move {
         let (tcp, _) = listener.accept().await.unwrap();
         let mut ws = tokio_tungstenite::accept_hdr_async(
             tcp,
             |_: &tokio_tungstenite::tungstenite::handshake::server::Request,
              mut resp: tokio_tungstenite::tungstenite::handshake::server::Response| {
+                let limit = "300000".parse().unwrap(); // 大于单帧，小于整条消息
                 resp.headers_mut()
-                    .insert("x-codex-websocket-max-message-bytes", "10".parse().unwrap());
+                    .insert("x-codex-websocket-max-message-bytes", limit);
                 Ok(resp)
             },
         )
         .await
         .unwrap();
         assert!(!matches!(ws.next().await, Some(Ok(Message::Text(_)))));
-        assert_eq!(http(&listener).await["input"][0]["content"], "超出网关大小");
+        assert_eq!(http(&listener).await["input"][0]["content"], text);
     });
-    chat(&manager(&cfg, &agent), &[LlmMessage::user("超出网关大小")]).await;
+    chat(&manager(&cfg, &agent), &[input]).await;
     server.await.unwrap();
 }
 
