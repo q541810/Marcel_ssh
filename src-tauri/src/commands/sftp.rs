@@ -13,11 +13,11 @@ use crate::emit_event;
 use crate::error::AppError;
 use crate::ssh::connection::SshManager;
 use crate::ssh::sftp_atomic::{
-    commit_remote_temp_file, create_new_remote_file, has_utf8_bom, read_editable_file,
-    remote_sidecar_path, MAX_READ_FILE_BYTES,
+    commit_remote_temp_file, create_new_remote_file, has_utf8_bom, remote_sidecar_path,
+    MAX_READ_FILE_BYTES,
 };
 use crate::ssh::sftp_transfer::{
-    stream_download_single_file, stream_to_document, stream_upload_single_file,
+    read_editor_contents, stream_download_single_file, stream_to_document, stream_upload_single_file,
 };
 use crate::util::{is_content_uri, shell_escape, validate_local_path, validate_sftp_remote_path};
 use crate::AppState;
@@ -700,11 +700,12 @@ pub async fn sftp_read_file(
     path: String,
 ) -> Result<ReadFileResult, AppError> {
     let path = validate_sftp_remote_path(&path)?;
-    let sftp = state.ssh_manager.open_sftp(&session_id).await?;
-    let metadata = sftp
-        .metadata(&path)
+    let (raw, read_chunk) = state.ssh_manager.open_sftp_raw_strict(&session_id).await?;
+    let metadata = raw
+        .stat(&path)
         .await
-        .map_err(|e| AppError::Ssh(format!("读取文件信息失败: {}", e)))?;
+        .map_err(|e| AppError::Ssh(format!("读取文件信息失败: {}", e)))?
+        .attrs;
 
     if metadata.is_dir() {
         return Err(AppError::Ssh("无法编辑目录".into()));
@@ -713,9 +714,7 @@ pub async fn sftp_read_file(
     let mtime = metadata.mtime.unwrap_or(0) as u64;
 
     check_editor_size(metadata.len())?;
-    let (data, size) = read_editable_file(&sftp, &path, metadata.len())
-        .await
-        .map_err(|e| AppError::Ssh(format!("读取文件失败: {}", e)))?;
+    let (data, size) = read_editor_contents(raw, &path, read_chunk, metadata.len()).await?;
     check_editor_size(size)?;
     decode_file_content(data, mtime)
 }

@@ -8,7 +8,9 @@ use serde_json::json;
 use tauri::AppHandle;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-use super::sftp_atomic::{commit_remote_temp_file, remote_parent_path, remote_sidecar_path};
+use super::sftp_atomic::{
+    commit_remote_temp_file, remote_parent_path, remote_sidecar_path, MAX_READ_FILE_BYTES,
+};
 use crate::emit_event;
 use crate::error::AppError;
 #[cfg(not(target_os = "android"))]
@@ -270,18 +272,85 @@ pub(crate) async fn copy_remote_contents(
     local: &mut (impl tokio::io::AsyncWrite + Unpin),
     cancel_rx: &mut tokio::sync::watch::Receiver<bool>,
     total: Option<u64>,
+    progress: impl FnMut(u64),
+) -> Result<u64, AppError> {
+    copy_remote_stream(
+        raw,
+        remote_handle,
+        read_chunk,
+        local,
+        cancel_rx,
+        ReadSize::Download(total),
+        progress,
+    )
+    .await
+}
+
+enum ReadSize {
+    Download(Option<u64>),
+    EditorHint(u64),
+}
+
+/// 编辑器用 stat 估算并发预取范围，最终以同一文件句柄读到的 EOF 为准。
+/// 只保留上限 + 1 字节，调用方仍须检查实际大小，再解码全文。
+pub(crate) async fn read_editor_contents(
+    raw: russh_sftp::client::RawSftpSession,
+    path: &str,
+    read_chunk: u32,
+    reported_len: u64,
+) -> Result<(Vec<u8>, u64), AppError> {
+    let handle = raw
+        .open(
+            path,
+            OpenFlags::READ,
+            russh_sftp::protocol::FileAttributes::empty(),
+        )
+        .await
+        .map_err(|e| AppError::Ssh(format!("读取文件失败: {e}")))?
+        .handle;
+    let raw = std::sync::Arc::new(raw);
+    let hint = reported_len.min(MAX_READ_FILE_BYTES);
+    let mut data = Vec::with_capacity(hint.max(32) as usize + 1);
+    let (_tx, mut cancel) = tokio::sync::watch::channel(false);
+    let size = copy_remote_stream(
+        &raw,
+        &handle,
+        read_chunk,
+        &mut data,
+        &mut cancel,
+        ReadSize::EditorHint(hint),
+        |_| {},
+    )
+    .await;
+    // 这条独占会话只读一次。出错时在途任务也可能短暂持有它。
+    let _ = raw.close_session();
+    Ok((data, size?))
+}
+
+async fn copy_remote_stream(
+    raw: &std::sync::Arc<russh_sftp::client::RawSftpSession>,
+    remote_handle: &str,
+    read_chunk: u32,
+    local: &mut (impl tokio::io::AsyncWrite + Unpin),
+    cancel_rx: &mut tokio::sync::watch::Receiver<bool>,
+    size: ReadSize,
     mut progress: impl FnMut(u64),
 ) -> Result<u64, AppError> {
     const EOF_STATUS: russh_sftp::protocol::StatusCode = russh_sftp::protocol::StatusCode::Eof;
     if read_chunk == 0 {
         return Err(AppError::Ssh("无效的下载分块大小".into()));
     }
+    let editor = matches!(size, ReadSize::EditorHint(_));
+    let mut total = match size {
+        ReadSize::Download(total) => total,
+        // 单块文件直接顺读，避免大小少报时先发一个很小的 READ。
+        ReadSize::EditorHint(hint) => (hint > u64::from(read_chunk)).then_some(hint),
+    };
     let mut written: u64 = 0;
     let mut inflight: tokio::task::JoinSet<Result<PrefetchedChunk, AppError>> = Default::default();
     // offset → 数据：乱序完成的块按 offset 排好，等前驱到齐再落盘。
     let mut ready: std::collections::BTreeMap<u64, Vec<u8>> = Default::default();
     let mut next_issue: u64 = 0;
-    let mut next_write: u64 = 0;
     let mut eof_seen = false;
 
     // 发出一个 READ（offset, len）；预取与短读补读共用。
@@ -309,6 +378,7 @@ pub(crate) async fn copy_remote_contents(
                         eof: true,
                     })
                 }
+                Err(e) if editor => Err(AppError::Ssh(format!("读取文件失败: I/O: {e}"))),
                 Err(e) => Err(AppError::Ssh(format!("读取远程文件失败: {}", e))),
             }
         });
@@ -330,10 +400,23 @@ pub(crate) async fn copy_remote_contents(
         } else if !eof_seen {
             // 不知道 EOF 位置时只保留一个 READ，避免高 offset 先到的 EOF
             // 让前面尚未补齐的短读漏掉数据。
-            issue(&mut inflight, written, read_chunk);
+            let len = if editor && written <= MAX_READ_FILE_BYTES {
+                (MAX_READ_FILE_BYTES + 1 - written).min(u64::from(read_chunk)) as u32
+            } else {
+                read_chunk
+            };
+            issue(&mut inflight, written, len);
         }
 
         if inflight.is_empty() {
+            if editor && total.is_some() {
+                // 高偏移的 EOF 可能比前面的数据先到，此后文件还可能追加。
+                // 即使前缀已齐，也必须从连续前缀末端顺读，在原句柄上重新确认 EOF。
+                total = None;
+                ready.clear();
+                eof_seen = false;
+                continue;
+            }
             break;
         }
 
@@ -343,8 +426,8 @@ pub(crate) async fn copy_remote_contents(
         };
         let chunk = joined.map_err(|e| AppError::Ssh(format!("下载任务失败: {}", e)))??;
 
-        if chunk.eof {
-            // 已知长度时，提前到达 EOF 的缺口由末尾完整性校验报错。
+        if chunk.eof || (editor && chunk.data.is_empty()) {
+            // 仅编辑器延续 AsyncRead 对空 DATA 的兼容。下载仍严格校验长度及 EOF。
             eof_seen = true;
             continue;
         }
@@ -361,19 +444,19 @@ pub(crate) async fn copy_remote_contents(
             issue(&mut inflight, chunk.offset + got, (requested - got) as u32);
         }
 
-        // 按序落盘。
-        while let Some(data) = ready.remove(&next_write) {
+        // 只消费连续前缀。
+        while let Some(data) = ready.remove(&written) {
             check_cancelled(cancel_rx, "下载已取消")?;
-            tokio::select! {
-                result = local.write_all(&data) => {
-                    result.map_err(|e| AppError::Ssh(format!("写入本地文件失败: {}", e)))?;
+            // 编辑器超限后只计数，仍须报告尾部 I/O 错误。
+            if !editor || written <= MAX_READ_FILE_BYTES {
+                tokio::select! {
+                    result = local.write_all(&data) => {
+                        result.map_err(|e| AppError::Ssh(format!("写入本地文件失败: {}", e)))?;
+                    }
+                    _ = cancel_rx.changed() => return Err(AppError::Cancelled("下载已取消".into())),
                 }
-                _ = cancel_rx.changed() => return Err(AppError::Cancelled("下载已取消".into())),
             }
-            let n = data.len() as u64;
-            written += n;
-            next_write += n;
-
+            written += data.len() as u64;
             progress(written);
         }
     }
@@ -902,19 +985,50 @@ mod tests {
         fn unimplemented(&self) -> StatusCode {
             StatusCode::OpUnsupported
         }
+        async fn open(
+            &mut self,
+            id: u32,
+            path: String,
+            flags: OpenFlags,
+            attrs: FileAttributes,
+        ) -> Result<Handle, StatusCode> {
+            assert_eq!(flags.bits(), OpenFlags::READ.bits());
+            assert!(attrs.size.is_none() && attrs.permissions.is_none());
+            if path == "/denied" {
+                return Err(StatusCode::PermissionDenied);
+            }
+            Ok(Handle { id, handle: path })
+        }
         async fn read(
             &mut self,
             id: u32,
-            _: String,
+            handle: String,
             offset: u64,
             len: u32,
         ) -> Result<russh_sftp::protocol::Data, StatusCode> {
+            if handle == "/broken" && offset > super::MAX_READ_FILE_BYTES {
+                return Err(StatusCode::Failure);
+            }
+            if handle == "/failed-block" && offset == 4096 {
+                // 顺读按 317 字节推进，只有并发窗口才会直接读到第二块开头。
+                return Err(StatusCode::PermissionDenied);
+            }
+            if handle == "/append" && offset == 4096 && self.bytes.len() == 4096 {
+                // 第二个预取块得到 EOF 后才有追加。顺读到同一位置时已能读到。
+                self.bytes.extend_from_slice(b"tail");
+                return Err(StatusCode::Eof);
+            }
             let remaining = self.bytes.get(offset as usize..).unwrap_or_default();
             if remaining.is_empty() && !self.empty_instead_of_eof {
                 return Err(StatusCode::Eof);
             }
             // 刻意短读；即使不足一个请求，后面也可能还有内容。
-            let n = remaining.len().min(len as usize).min(317);
+            let cap = if matches!(handle.as_str(), "/large" | "/broken" | "/append") {
+                32 * 1024
+            } else {
+                317
+            };
+            let n = remaining.len().min(len as usize).min(cap);
             Ok(russh_sftp::protocol::Data {
                 id,
                 data: remaining[..n].to_vec(),
@@ -922,6 +1036,82 @@ mod tests {
         }
         async fn close(&mut self, id: u32, _: String) -> Result<Status, StatusCode> {
             Ok(success(id))
+        }
+    }
+
+    async fn editor_from_mock(
+        path: &str,
+        bytes: &[u8],
+        hint: u64,
+        empty_instead_of_eof: bool,
+    ) -> Result<(Vec<u8>, u64), crate::error::AppError> {
+        let (client, peer) = tokio::io::duplex(64 * 1024);
+        let reader = ShortReader {
+            bytes: bytes.to_vec(),
+            empty_instead_of_eof,
+        };
+        server::run(peer, reader).await;
+        let raw = russh_sftp::client::RawSftpSession::new(client);
+        raw.init().await.unwrap();
+        let chunk = if bytes.len() >= super::MAX_READ_FILE_BYTES as usize {
+            128 * 1024
+        } else {
+            4096
+        };
+        super::read_editor_contents(raw, path, chunk, hint).await
+    }
+
+    #[tokio::test]
+    async fn editor_reads_actual_bytes_when_stat_is_wrong_or_short_reads_precede_eof() {
+        // 多字节字符、BOM 与 CRLF 保留原字节，直到编辑器拿到全文再解码。
+        let bytes = format!("\u{feff}{}", "测试🙂\r\n".repeat(2057)).into_bytes();
+        for empty in [false, true] {
+            for hint in [0, 123, 8101, bytes.len() as u64, 65536] {
+                let (data, size) = editor_from_mock("/text", &bytes, hint, empty)
+                    .await
+                    .unwrap();
+                assert_eq!(size, bytes.len() as u64);
+                assert_eq!(data, bytes);
+            }
+            let result = editor_from_mock("/text", &[], 65536, empty).await.unwrap();
+            assert_eq!(result, (vec![], 0));
+        }
+    }
+
+    #[tokio::test]
+    async fn editor_rechecks_prefetched_eof_after_the_file_grows() {
+        let mut bytes = vec![b'x'; 4096];
+        let (data, size) = editor_from_mock("/append", &bytes, 8192, false)
+            .await
+            .unwrap();
+        bytes.extend_from_slice(b"tail");
+        assert_eq!(size, 4100);
+        assert_eq!(data, bytes);
+    }
+
+    #[tokio::test]
+    async fn editor_counts_past_the_limit_and_propagates_open_window_and_tail_errors() {
+        let limit = super::MAX_READ_FILE_BYTES;
+        let bytes = vec![b'x'; limit as usize + 1000];
+        for size in [limit, limit + 1000] {
+            let (data, actual) = editor_from_mock("/large", &bytes[..size as usize], limit, false)
+                .await
+                .unwrap();
+            assert_eq!(actual, size);
+            assert_eq!(data.len() as u64, size.min(limit + 1));
+            assert!(data.iter().all(|&byte| byte == b'x'));
+        }
+        for (path, len) in [
+            ("/denied", 0),
+            ("/failed-block", 9000),
+            ("/broken", bytes.len()),
+        ] {
+            let err = editor_from_mock(path, &bytes[..len], limit, false)
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(err, crate::error::AppError::Ssh(message) if message.starts_with("读取文件失败: "))
+            );
         }
     }
 
