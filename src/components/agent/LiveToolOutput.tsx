@@ -51,10 +51,33 @@ const OutputSegment = memo(function OutputSegment({ page, searchKeyword }: {
   );
 });
 
+// 中文、表情等密集的长行重排较慢，缩短活动片段。ASCII 长行保留大段，避免
+// JSON 等输出平白多出大量 DOM 节点。只取本行开头固定的 8K 个 UTF-16 单位，
+// 非 ASCII 达到 1/64 就用小段；追加、封页都不会改变已分片的边界。
+const SMALL_PART_CHARS = 8 * 1024;
+
+function inlinePartChars(text: string, lineStart: number) {
+  let nonAscii = 0;
+  for (let i = lineStart; i < lineStart + SMALL_PART_CHARS; i++) {
+    if (text.charCodeAt(i) > 0x7f && ++nonAscii >= SMALL_PART_CHARS / 64) return SMALL_PART_CHARS;
+  }
+  return SEGMENT_CHARS;
+}
+
 function renderLongLine(text: string) {
   if (text.length <= SEGMENT_CHARS) return text;
   // 一页可能先有很多短行。仅最后那条超长行需要切分。
-  let boundary = text.lastIndexOf('\n', SEGMENT_CHARS - 1) + 1 + SEGMENT_CHARS;
+  const lineStart = text.lastIndexOf('\n', SEGMENT_CHARS - 1) + 1;
+  // 封页时的换行本身不应让刚好满 64K 的一行重新分片。
+  let lineEnd = text.length;
+  if (text[lineEnd - 1] === '\n') lineEnd--;
+  if (text[lineEnd - 1] === '\r') lineEnd--;
+  if (lineEnd - lineStart <= SEGMENT_CHARS) return text;
+  const partChars = inlinePartChars(text, lineStart);
+  // 小片避开表情时切点会后移，但不能把原先 64K 处已稳定的选区推入活动尾片。
+  // 大段仍按原规则从上一个实际切点起算，小片只在大段内部加切点。
+  let anchor = lineStart + SEGMENT_CHARS;
+  let boundary = lineStart + partChars;
   const safePair = /[ -~\u4e00-\u9fff]{2}/g;
   const parts: ReactElement[] = [];
   let start = 0;
@@ -64,20 +87,21 @@ function renderLongLine(text: string) {
     const match = safePair.exec(text);
     if (!match) break;
     const end = match.index + 1;
-    parts.push(<InlinePart key={start} text={text.slice(start, end)} index={parts.length} />);
+    parts.push(<InlinePart key={start} text={text.slice(start, end)} index={parts.length} detachAt={boundary - start} />);
     start = end;
-    boundary = start + SEGMENT_CHARS;
+    if (start >= anchor) anchor = start + SEGMENT_CHARS;
+    boundary = Math.min(start + partChars, anchor);
   }
   if (!parts.length) return text;
-  parts.push(<InlinePart key={start} text={text.slice(start)} index={parts.length} />);
+  parts.push(<InlinePart key={start} text={text.slice(start)} index={parts.length} detachAt={boundary - start} />);
   return parts;
 }
 
-function InlinePart({ text, index }: { text: string; index: number }) {
+function InlinePart({ text, index, detachAt }: { text: string; index: number; detachAt: number }) {
   // React 会保留首次写入 DOM 的相同字符串。满片即使还在末尾也可能从此不变，
-  // 需当场脱离整串，每片只复制一次。不要 memo 这里的 slice 或把它放进依赖数组。
+  // 需当场脱离整串，包含大段末尾不足 8K 的短片。不要 memo 这里的 slice。
   const stable = useRef('');
-  if (text.length < SEGMENT_CHARS) stable.current = '';
+  if (text.length < detachAt) stable.current = '';
   else if (stable.current !== text) stable.current = detach(text);
   // Chromium 会把同字体的相邻 span 合起来重新排版。这里没有启用小型大写字母，
   // 交替关闭其合成选项只隔离重排。保持 inline 让原生查找、选择和制表位跨片连续。

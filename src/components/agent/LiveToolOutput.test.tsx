@@ -43,6 +43,7 @@ function rerender(text: string) {
 }
 
 const row = (i: number) => `drwxr-xr-x 2 root root 4096 /var/lib/some/path/file_${i}.log\n`;
+const SMALL_PART_CHARS = 8 * 1024;
 
 describe('LiveToolOutput', () => {
   it('短输出：文字原样显示', () => {
@@ -80,7 +81,10 @@ describe('LiveToolOutput', () => {
     expect(el.children.length).toBe(1);
   });
 
-  it('同一行反复追加、换行封页、再追加时保留已经稳定的跨片选区', () => {
+  it.each([
+    ['ASCII', 'x', SEGMENT_CHARS],
+    ['中文', '中', SMALL_PART_CHARS],
+  ] as const)('%s 长行反复追加、换行封页、再追加时保留跨片选区', (_, char, size) => {
     const el = mount('');
     let state: StreamOutput = { result: '' };
     let full = '';
@@ -92,13 +96,13 @@ describe('LiveToolOutput', () => {
       });
       expect(el.textContent).toBe(full);
     };
-    append('x'.repeat(SEGMENT_CHARS - 3) + 'ABCDEF' + '中'.repeat(SEGMENT_CHARS));
+    append(char.repeat(size - 3) + 'ABCDEF' + '中'.repeat(SEGMENT_CHARS));
     const line = el.firstElementChild!;
-    expect(line.children).toHaveLength(3);
+    expect(line.children).toHaveLength(2 + SEGMENT_CHARS / size);
     const first = line.children[0].firstChild!;
     const second = line.children[1].firstChild!;
     const selection = window.getSelection()!;
-    selection.setBaseAndExtent(first, SEGMENT_CHARS - 3, second, 3);
+    selection.setBaseAndExtent(first, size - 3, second, 3);
     expect(selection.toString()).toBe('ABCDEF');
     for (const chunk of ['更多', '字符🙂', '\r', '\n', '下一页\n', 'x'.repeat(SEGMENT_CHARS) + '\n']) {
       append(chunk);
@@ -111,9 +115,69 @@ describe('LiveToolOutput', () => {
     expect(selection.toString()).toBe(full);
   });
 
+  it('小片避开表情时，原本在 64K 边界前已稳定的选区仍能保留', () => {
+    const text = ('字'.repeat(8191) + '👩‍👩‍👦').padEnd(63000, '字') + 'ABC' + '字'.repeat(2534);
+    const el = mount(text);
+    const part = Array.from(el.firstElementChild!.children).find((node) => node.textContent?.includes('ABC'))!;
+    const offset = part.textContent!.indexOf('ABC');
+    const selection = window.getSelection()!;
+    selection.setBaseAndExtent(part.firstChild!, offset, part.firstChild!, offset + 3);
+    expect(selection.toString()).toBe('ABC');
+    rerender(text + '字'.repeat(32));
+    expect(selection.toString()).toBe('ABC');
+    expect(part.textContent!.length).toBeLessThan(SMALL_PART_CHARS);
+  });
+
+  it('大段切点也避开表情时，后续大段从实际安全切点起算', () => {
+    const prefix = '日志\n';
+    const first = '字'.repeat(SEGMENT_CHARS - 1) + '👩‍👩‍👦字';
+    const second = ('中'.repeat(SMALL_PART_CHARS - 1) + '🐳').padEnd(SEGMENT_CHARS, '字');
+    const text = prefix + first + second + '尾';
+    const el = mount(text);
+    let end = 0;
+    const cuts = Array.from(el.firstElementChild!.children, (part) => (end += part.textContent!.length));
+    expect(cuts).toContain(prefix.length + first.length);
+    expect(cuts).toContain(text.length - 1);
+    expect(el.textContent).toBe(text);
+  });
+
+  it('只看本行开头，前面多行的语言、页长和后续追加不改变片长', () => {
+    const prefix = '检查日志🐳\n'.repeat(7000);
+    const ascii = '中文提示🐼' + 'x'.repeat(SEGMENT_CHARS);
+    const el = mount(prefix + ascii);
+    const line = el.firstElementChild!;
+    expect(line.children).toHaveLength(2);
+    const first = line.firstElementChild!;
+    expect(first.textContent?.length).toBe(prefix.length + SEGMENT_CHARS);
+    rerender(prefix + ascii + '汉'.repeat(SEGMENT_CHARS));
+    expect(line.firstElementChild).toBe(first);
+    expect(line.children).toHaveLength(3);
+  });
+
+  it('页内有前置短行时，混排单行本身超过阈值才分片，切点避开表情', () => {
+    const prefix = 'line\n'.repeat(12000);
+    const head = 'x'.repeat(4000) + '字'.repeat(SMALL_PART_CHARS - 4001) + '👨‍👩‍👦';
+    const text = prefix + head.padEnd(SEGMENT_CHARS, 'y');
+    const el = mount(text);
+    expect(el.firstElementChild?.children).toHaveLength(0);
+    rerender(text + '字');
+    expect(el.firstElementChild?.firstElementChild?.textContent).toBe(prefix + head + 'y');
+    expect(el.textContent).toBe(text + '字');
+  });
+
+  it('刚好满一页的中文行收到换行时不重新分片', () => {
+    const text = '字'.repeat(SEGMENT_CHARS);
+    const el = mount(text);
+    for (const suffix of ['\r', '\r\n', '\r\n下一行']) {
+      rerender(text + suffix);
+      expect(el.firstElementChild?.children).toHaveLength(0);
+      expect(el.textContent).toBe(text + suffix);
+    }
+  });
+
   it('已有封页时超长行保留制表符与空行，搜索高亮可跨片', () => {
     const first = 'a'.repeat(SEGMENT_CHARS - 1) + '\n';
-    const tail = '\n\t' + '你'.repeat(SEGMENT_CHARS - 4) + 'ABCDEF\t終わり';
+    const tail = '\n\t' + '你'.repeat(SMALL_PART_CHARS - 4) + 'ABCDEF\t終わり' + '中'.repeat(SEGMENT_CHARS);
     const state = appendOutput({ result: '' }, first + tail);
     const el = mount('');
     const draw = (searchKeyword?: string) => act(() => {
@@ -152,12 +216,15 @@ describe('LiveToolOutput', () => {
     expect(el.textContent).toBe(rows);
   });
 
-  it('恰好每帧一片时，旧片不会通过 DOM 属性保留每帧的整串输出', () => {
+  it.each([
+    ['ASCII 大片', 'x'.repeat(SEGMENT_CHARS)],
+    ['中文小片', '汉'.repeat(SMALL_PART_CHARS)],
+    ['不足 8K 的段末短片', ('汉'.repeat(SMALL_PART_CHARS - 1) + '🐳').padEnd(SEGMENT_CHARS, '汉')],
+  ])('每帧恰好停在%s末尾时，旧片不会通过 DOM 属性保留每帧的整串输出', (_, chunk) => {
     v8.setFlagsFromString('--expose-gc');
     const gc = vm.runInNewContext('gc') as (() => void) | undefined;
     if (!gc) return;
     const el = mount('');
-    const chunk = 'x'.repeat(SEGMENT_CHARS);
     gc();
     gc();
     const before = process.memoryUsage().heapUsed;
