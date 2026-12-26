@@ -105,6 +105,8 @@ export default function CompressModal({
       timerRef.current = null;
     }
   }, []);
+  // 宿主先卸载时已收不到终态事件，只停本地计时，不取消远端任务。
+  useEffect(() => stopTimer, [stopTimer]);
 
   // 长命令事件：**挂载期就按稳定的事件名订阅**，用 taskIdRef 过滤出本次任务。
   //

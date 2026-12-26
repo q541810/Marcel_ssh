@@ -102,6 +102,8 @@ export default function MobileCompressSheet({
       timerRef.current = null;
     }
   }, []);
+  // 宿主先卸载时已收不到终态事件，只停本地计时，不取消远端任务。
+  useEffect(() => stopTimer, [stopTimer]);
 
   // 与桌面 CompressModal 同样的形状：**挂载期按稳定事件名订阅**，用 taskIdRef
   // 过滤本次压缩。原写法要先 await 4 个 listen 再发起压缩（否则丢早期输出），
