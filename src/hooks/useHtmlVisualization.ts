@@ -109,7 +109,6 @@ export function useHtmlVisualization(
   const { title, fragment } = presentation;
   const token = message.toolResult?.toolCallId ?? message.id;
   const frameRef = useRef<HTMLIFrameElement>(null);
-  const [loaded, setLoaded] = useState(false);
   // 记在列表的 view 缓存里：虚拟列表卸载 / 重建这一行后 iframe 从上次的高度起步，
   // 不会先缩成 48px 再弹回去，滚动位置也就不被带偏。null = 本次列表里还没量过。
   const [measured, setMeasured] = useMessageViewState<number | null>(
@@ -154,11 +153,6 @@ export function useHtmlVisualization(
   const { theme, ready } = useVisualizationTheme(host);
   const { scrollable, focus } = docOptions;
 
-  // iframe 不渲染期间没有文档可言；之后新挂的 iframe 要重新等它自己的 load。
-  useEffect(() => {
-    if (!ready) setLoaded(false);
-  }, [ready]);
-
   useEffect(() => {
     const onMessage = (event: MessageEvent) => {
       if (event.source !== frameRef.current?.contentWindow) return;
@@ -201,33 +195,48 @@ export function useHtmlVisualization(
     return () => window.removeEventListener("message", onMessage);
   }, [token, setMeasured]);
 
-  const streamingDoc = useMemo(
-    () => buildStreamingVisualizationDoc(theme, token, { scrollable, focus }),
-    [theme, token, scrollable, focus],
-  );
-  const settledDoc = useMemo(
+  // 流式文档与片段、标题无关，等定稿再拼接完整 HTML。
+  const settledFragment = message.isExecuting ? null : fragment;
+  const settledTitle = message.isExecuting ? "" : title;
+  const doc = useMemo(
     () =>
-      buildSettledVisualizationDoc(fragment, title, theme, token, {
-        scrollable,
-        focus,
-      }),
-    [fragment, title, theme, token, scrollable, focus],
+      settledFragment === null
+        ? buildStreamingVisualizationDoc(theme, token, { scrollable, focus })
+        : buildSettledVisualizationDoc(
+            settledFragment,
+            settledTitle,
+            theme,
+            token,
+            {
+              scrollable,
+              focus,
+            },
+          ),
+    [settledFragment, settledTitle, theme, token, scrollable, focus],
   );
-  const doc = message.isExecuting ? streamingDoc : settledDoc;
 
+  // 换主题、换工具调用或定稿时释放上一份预览，等新文档自己的 load 再推送。
+  const [loadId, setLoadId] = useState(0);
+  const stream = useRef<{ lastFragment: string | null } | null>(null);
+  useLayoutEffect(() => {
+    stream.current = null;
+  }, [doc, ready]);
   const lastStreamPost = useRef(0);
   useEffect(() => {
-    if (!message.isExecuting || !loaded || !fragment.trim()) return;
+    const current = stream.current;
+    if (!current || !message.isExecuting || !hasFragment) return;
     const post = () => {
+      const target = frameRef.current?.contentWindow;
+      if (!target || current !== stream.current) return;
       lastStreamPost.current = Date.now();
-      frameRef.current?.contentWindow?.postMessage(
-        {
-          type: HTML_VIZ_STREAM_MESSAGE,
-          token,
-          fragment: trimIncompleteStreamingScript(fragment),
-        },
+      // 半截脚本增长时，可展示的前文往往没变。避免 iframe 重做整段 DOM 比对。
+      const visible = trimIncompleteStreamingScript(fragment);
+      if (visible === current.lastFragment) return;
+      target.postMessage(
+        { type: HTML_VIZ_STREAM_MESSAGE, token, fragment: visible },
         "*",
       );
+      current.lastFragment = visible;
     };
     // 节流：距上次推送不足间隔就等到间隔满再推最新的片段。片段再变会清掉这个
     // 定时器重新算，所以最后一版内容一定会推出去；流式结束时 iframe 换成定稿文档，
@@ -239,7 +248,14 @@ export function useHtmlVisualization(
     }
     const timer = setTimeout(post, wait);
     return () => clearTimeout(timer);
-  }, [fragment, loaded, message.isExecuting, token, streamThrottleMs]);
+  }, [
+    fragment,
+    hasFragment,
+    loadId,
+    message.isExecuting,
+    token,
+    streamThrottleMs,
+  ]);
 
   return {
     ...presentation,
@@ -253,6 +269,13 @@ export function useHtmlVisualization(
     pending,
     /** true = 正处在首次撑开的过渡窗口：容器给 iframe 挂高度过渡。 */
     growing,
-    onLoad: () => setLoaded(true),
+    onLoad: () => {
+      if (!message.isExecuting || !ready) return;
+      // 同一 srcDoc 再次 load 也可能是点了链接跳走。只清掉去重记录和旧的
+      // 待发片段，不主动重发。仅应用新建的流式文档需要补上当前进度。
+      const firstLoad = stream.current === null;
+      stream.current = { lastFragment: null };
+      if (firstLoad) setLoadId((id) => id + 1);
+    },
   };
 }
