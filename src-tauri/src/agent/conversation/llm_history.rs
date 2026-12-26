@@ -329,14 +329,7 @@ impl ConversationDb {
         let mut rows_by_id = HashMap::with_capacity(ids.len());
         // 留出 conversation_id 参数；老 SQLite 的变量上限也能容纳这一批。
         for chunk in ids.chunks(500) {
-            let placeholders = (2..chunk.len() + 2)
-                .map(|index| format!("?{index}"))
-                .collect::<Vec<_>>()
-                .join(",");
-            let sql = format!(
-                "SELECT {} FROM messages WHERE conversation_id = ?1 AND id IN ({placeholders})",
-                history_select_columns()
-            );
+            let sql = history_snapshot_sql(chunk.len());
             let mut params: Vec<&dyn rusqlite::ToSql> = vec![&conversation_id];
             params.extend(chunk.iter().map(|id| id as &dyn rusqlite::ToSql));
             let mut stmt = tx.prepare(&sql)?;
@@ -350,6 +343,19 @@ impl ConversationDb {
         tx.finish()?;
         Ok(rows_by_id)
     }
+}
+
+fn history_snapshot_sql(count: usize) -> String {
+    let placeholders = (2..count + 2)
+        .map(|index| format!("?{index}"))
+        .collect::<Vec<_>>()
+        .join(",");
+    // 直接写 conversation_id = ?1 时，SQLite 会按会话索引逐批扫过全部归档。
+    // IS TRUE 保留原来的归属比较，让 SQLite 先按消息主键查找，再逐行核对会话。
+    format!(
+        "SELECT {} FROM messages WHERE id IN ({placeholders}) AND (conversation_id = ?1) IS TRUE",
+        history_select_columns()
+    )
 }
 
 /// 用户文本附件已包含在 content 里，展示用的 user_input_json 可能再携带一遍全文。
@@ -1063,6 +1069,27 @@ mod tests {
             ),
             Err(HistoryError::Db(_))
         ));
+    }
+
+    #[test]
+    fn snapshot_batches_look_up_message_ids_instead_of_scanning_the_conversation() {
+        let db = create_test_db();
+        let conn = db.conn.lock().unwrap();
+        for count in [1, 20, 500] {
+            let sql = format!("EXPLAIN QUERY PLAN {}", history_snapshot_sql(count));
+            let mut stmt = conn.prepare(&sql).unwrap();
+            let plan = stmt
+                .query_map(rusqlite::params_from_iter(vec!["id"; count + 1]), |row| {
+                    row.get::<_, String>(3)
+                })
+                .unwrap()
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .unwrap();
+            assert!(
+                plan.iter().any(|step| step.contains("(id=?)")),
+                "快照应按主键查找 {count} 条消息，实际执行计划为 {plan:?}"
+            );
+        }
     }
 
     #[test]
