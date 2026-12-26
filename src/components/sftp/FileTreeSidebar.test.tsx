@@ -3,6 +3,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import FileTreeSidebar from './FileTreeSidebar';
+import { WINDOW_THRESHOLD } from './useFileRowWindow';
 import { FILE_TREE_ANIM_MS } from '@/lib/fileTreeModel';
 import { treePathAtPoint } from './fileTreeDrop';
 import type { TreeCache } from '@/lib/fileTreeModel';
@@ -180,6 +181,71 @@ describe('大目录树按需挂载', () => {
     expect(document.activeElement).toBe(button);
     key(button, 'ArrowDown');
     expect(document.activeElement).toBe(row('/d3'));
+  });
+
+  it('收起小树仍保留原生滚动锚点和焦点；后台插入目录跨过虚拟化阈值才卸载', () => {
+    vi.useFakeTimers();
+    const dirs = largeTree['/'].dirs.slice(0, 80);
+    const prepend = (n: number, visible: boolean) => render({
+      visible,
+      cache: { '/': { status: 'loaded', dirs: [
+        ...Array.from({ length: n }, (_, i) => ({ name: `a${i}`, path: `/a${i}`, isSymlink: false })),
+        ...dirs,
+      ] } },
+    });
+    prepend(0, true);
+    const original = row('/d50');
+    act(() => {
+      original.focus();
+      tree().scrollTop = 1407;
+      tree().dispatchEvent(new Event('scroll'));
+    });
+    prepend(0, false);
+    act(() => { vi.advanceTimersByTime(FILE_TREE_ANIM_MS); });
+    prepend(27, false);
+    expect(row('/d50')).toBe(original);
+    expect(document.activeElement).toBe(original);
+    prepend(27, true);
+    expect(row('/d50')).toBe(original);
+    expect(document.activeElement).toBe(original);
+    prepend(WINDOW_THRESHOLD - dirs.length - 1, false);
+    act(() => { vi.advanceTimersByTime(FILE_TREE_ANIM_MS); });
+    expect(count()).toBe(WINDOW_THRESHOLD);
+    prepend(WINDOW_THRESHOLD - dirs.length, false);
+    expect(count()).toBe(0);
+    prepend(WINDOW_THRESHOLD - dirs.length, true);
+    expect(row('/d50').tabIndex).toBe(0);
+  });
+
+  it('大树收起后只保留高度，后台更新跳过大分支；展开后恢复焦点行、视口和最新路径', () => {
+    vi.useFakeTimers();
+    const options = { cache: largeTree, expanded: ['/', '/d0'], selectedPath: '/d6000' };
+    render(options);
+    key(row('/d6000'), 'ArrowDown');
+    act(() => {
+      tree().scrollTop = 28 * 1000 + 7;
+      tree().dispatchEvent(new Event('scroll'));
+    });
+    const list = tree().firstElementChild as HTMLElement;
+    Object.defineProperty(list, 'offsetHeight', { value: 280032 });
+    render({ ...options, visible: false });
+    act(() => { vi.advanceTimersByTime(FILE_TREE_ANIM_MS); });
+    expect(list.style.height).toBe('280032px');
+    const branch = childrenOf('/d0');
+    const read = vi.fn(() => branch);
+    const updated = { ...options, cache: { ...largeTree, get '/d0'() { return read(); } } };
+    render({ ...updated, visible: false });
+    expect(read).not.toHaveBeenCalled();
+    render(updated);
+    expect(list.style.height).toBe('');
+    expect(tree().scrollTop).toBe(28 * 1500 + 7);
+    expect(row('/d6001').tabIndex).toBe(0);
+    render({ ...updated, visible: false });
+    act(() => { vi.advanceTimersByTime(FILE_TREE_ANIM_MS); });
+    render({ ...updated, visible: false, selectedPath: '/d0/d300' });
+    render({ ...updated, selectedPath: '/d0/d300' });
+    expect(row('/d0/d300').getAttribute('aria-selected')).toBe('true');
+    expect(row('/d6001').tabIndex).toBe(0);
   });
 
   it('切换隐藏文件后根目录先返回，已展开的兄弟目录迟到时仍能看到当前目录', () => {

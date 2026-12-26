@@ -8,7 +8,7 @@ import {
   normalizeRemotePath,
 } from '@/lib/fileTreeModel';
 import { TREE_PATH_ATTR } from './fileTreeDrop';
-import { useFileRowWindow } from './useFileRowWindow';
+import { useFileRowWindow, WINDOW_THRESHOLD } from './useFileRowWindow';
 
 interface FileTreeSidebarProps {
   visible?: boolean;
@@ -51,20 +51,25 @@ export default function FileTreeSidebar({
   onDelete,
 }: FileTreeSidebarProps) {
   const selected = normalizeRemotePath(selectedPath);
-  const rows = useMemo(() => buildVisibleRows(cache, expanded, homePath), [cache, expanded, homePath]);
   const list = useRef<HTMLDivElement>(null);
-  const { virtual, start, end, height, revealIndex } = useFileRowWindow(list, rows.length, visible, 'tree');
-  // 宽度和透明度收起时保留最后一屏；展开时首帧即挂回，快速反向不能被旧定时器清空。
-  const [painted, setPainted] = useState(visible);
+  // 收起动画结束后大树只留等高占位。小树仍由浏览器按原节点锚定滚动位置，
+  // 否则隐藏时插入子目录会让用户重新展开后看到别的行。
+  const [hiddenHeight, setHiddenHeight] = useState<number | null>(visible ? null : 0);
+  const hidden = !visible && hiddenHeight !== null;
   useEffect(() => {
     if (visible) {
-      setPainted(true);
+      setHiddenHeight(null);
       return;
     }
-    if (!painted) return;
-    const timer = setTimeout(() => setPainted(false), FILE_TREE_ANIM_MS);
+    if (hidden) return;
+    const timer = setTimeout(() => setHiddenHeight(list.current?.offsetHeight ?? 0), FILE_TREE_ANIM_MS);
     return () => clearTimeout(timer);
-  }, [visible, painted]);
+  }, [visible, hidden]);
+  const rows = useMemo(
+    () => buildVisibleRows(cache, expanded, homePath, hidden ? WINDOW_THRESHOLD : undefined),
+    [hidden, cache, expanded, homePath],
+  );
+  const { virtual, start, end, height, revealIndex } = useFileRowWindow(list, rows.length, visible, 'tree');
   // 漫游 tabindex：整棵树只有一个 tab 停靠点。键盘移动后记在这里；
   // 没动过就停在当前目录那一行。
   const [focusKey, setFocusKey] = useState<string | null>(null);
@@ -83,7 +88,7 @@ export default function FileTreeSidebar({
 
   // 滚轮移出焦点行时不能卸载它，否则键盘事件会丢给页面。最多多挂一行。
   const indices: number[] = [];
-  if (!virtual || visible || painted) {
+  if (rows.length) {
     if (tabStop < start) indices.push(tabStop);
     for (let i = start; i < end; i++) indices.push(i);
     if (tabStop >= end) indices.push(tabStop);
@@ -204,7 +209,14 @@ export default function FileTreeSidebar({
         e.stopPropagation();
       }}
     >
-      <div ref={list} className="py-0.5 min-w-0" style={virtual ? { overflowAnchor: 'none' } : undefined}>
+      <div
+        ref={list}
+        className="py-0.5 min-w-0"
+        style={{
+          overflowAnchor: virtual || !rows.length ? 'none' : undefined,
+          height: rows.length ? undefined : hiddenHeight ?? 0,
+        }}
+      >
         {indices.map((index, i) => {
           const row = rows[index];
           const isExpanded = expanded.has(row.path);

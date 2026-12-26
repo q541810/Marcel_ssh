@@ -23,6 +23,8 @@ const mocks = vi.hoisted(() => ({
 vi.mock('@/components/terminal/TerminalInstanceManager', () => ({
   terminalInstanceManager: { get: vi.fn(() => undefined) },
 }));
+// jsdom 没有真实布局。给文件面板足够宽度，确保这些动作都走可见的目录树。
+vi.mock('@/hooks/useContainerWidth', () => ({ useContainerWidth: () => 900 }));
 vi.mock('@tauri-apps/plugin-dialog', () => ({ open: vi.fn(), save: vi.fn() }));
 vi.mock('@tauri-apps/plugin-fs', () => ({ stat: vi.fn() }));
 vi.mock('@/lib/tauri', () => ({

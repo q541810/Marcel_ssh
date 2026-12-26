@@ -174,11 +174,13 @@ export interface FlatRow {
 /**
  * 把缓存 + 展开集展开成可见行。`homePath` 给出时在最上面放一条主目录快捷项
  * （主目录就是根目录时不放，免得重复）。
+ * 隐藏时可传入仍需挂载的行数上限。一旦确定超出就返回空数组，不构造大树。
  */
 export function buildVisibleRows(
   cache: TreeCache,
   expanded: Set<string>,
   homePath?: string | null,
+  maxRows = Infinity,
 ): FlatRow[] {
   const rows: FlatRow[] = [];
   const home = homePath ? normalizeRemotePath(homePath) : null;
@@ -195,11 +197,14 @@ export function buildVisibleRows(
   }
   rows.push({ key: '/', path: '/', name: '/', depth: 0, isSymlink: false, isRoot: true });
 
-  const walk = (parentPath: string, depth: number) => {
-    if (!expanded.has(parentPath)) return;
+  let count = rows.length;
+  const walk = (parentPath: string, depth: number): boolean => {
+    if (!expanded.has(parentPath)) return true;
     const entry = cache[parentPath];
-    if (!canWalkChildren(entry)) return;
+    if (!canWalkChildren(entry)) return true;
     const dirs = entry!.dirs;
+    count += dirs.length;
+    if (count > maxRows) return false;
     for (let i = 0; i < dirs.length; i++) {
       const child = dirs[i];
       rows.push({
@@ -212,12 +217,12 @@ export function buildVisibleRows(
         position: i + 1,
         siblings: dirs.length,
       });
-      walk(child.path, depth + 1);
+      if (!walk(child.path, depth + 1)) return false;
     }
+    return true;
   };
 
-  walk('/', 0);
-  return rows;
+  return count <= maxRows && walk('/', 0) ? rows : [];
 }
 
 export type TreeNavKey = 'ArrowDown' | 'ArrowUp' | 'ArrowLeft' | 'ArrowRight' | 'Home' | 'End';

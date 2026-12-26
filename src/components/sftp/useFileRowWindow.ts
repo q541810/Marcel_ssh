@@ -1,6 +1,6 @@
 import { useCallback, useLayoutEffect, useRef, useState, type RefObject } from 'react';
 
-const WINDOW_THRESHOLD = 120;
+export const WINDOW_THRESHOLD = 120;
 const PAGE = 12;
 
 /** 文件表、手机文件列表和目录树共用等高行测量、滚动与上下缓冲区。 */
