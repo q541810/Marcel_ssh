@@ -37,6 +37,19 @@ fn folder_upload_percent(phase: &str, written: u64, total: u64) -> u8 {
     }
 }
 
+/// 打包时传输中心只显示整数百分比。首项、末项和每次显示变化都通知，
+/// 其余条目照常检查取消和打包，省掉重复的跨端事件和界面更新。
+fn zip_progress_events(mut emit: impl FnMut(u64, u64)) -> impl FnMut(u64, u64) {
+    let mut last_percent = None;
+    move |written, total| {
+        let percent = folder_upload_percent("zipping", written, total);
+        if last_percent != Some(percent) || written == total {
+            last_percent = Some(percent);
+            emit(written, total);
+        }
+    }
+}
+
 fn emit_folder_upload_status(
     app: &AppHandle,
     upload_id: &str,
@@ -305,9 +318,9 @@ pub(super) async fn upload_folder_stream(
             Path::new(&local_path_owned),
             compression_level,
             &cancelled_clone,
-            |written, total| {
+            zip_progress_events(|written, total| {
                 emit_folder_upload_status(&zip_app, &zip_upload_id, "zipping", written, total);
-            },
+            }),
         )
     })
     .await
@@ -430,6 +443,7 @@ pub(super) async fn upload_folder_stream(
 mod tests {
     use super::{
         find_name_collisions, folder_upload_percent, local_folder_is_empty, zip_local_folder,
+        zip_progress_events,
     };
     use std::io::Read;
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -459,11 +473,45 @@ mod tests {
             .read_to_end(&mut actual)
             .unwrap();
         assert_eq!(actual, bytes);
-        let result = zip_local_folder(&root, 6, &cancelled, |n, _| {
-            assert_eq!(n, 1);
-            cancelled.store(true, Ordering::Relaxed);
-        });
+        let result = zip_local_folder(
+            &root,
+            6,
+            &cancelled,
+            zip_progress_events(|n, _| {
+                assert_eq!(n, 1);
+                cancelled.store(true, Ordering::Relaxed);
+            }),
+        );
         assert!(result.is_err());
+    }
+
+    #[test]
+    fn zip_progress_keeps_first_last_and_all_visible_changes() {
+        for total in [1, 2, 30, 60, 61, 10_000] {
+            let mut events = Vec::new();
+            {
+                let mut progress = zip_progress_events(|n, count| events.push((n, count)));
+                for n in 1..=total {
+                    progress(n, total);
+                }
+            }
+            assert_eq!(events.first(), Some(&(1, total)));
+            assert_eq!(events.last(), Some(&(total, total)));
+            let mut visible = (1..=total)
+                .map(|n| folder_upload_percent("zipping", n, total))
+                .collect::<Vec<_>>();
+            visible.dedup();
+            let mut reported = events
+                .iter()
+                .map(|&(n, count)| folder_upload_percent("zipping", n, count))
+                .collect::<Vec<_>>();
+            reported.dedup();
+            assert_eq!(reported, visible);
+            assert!(events.len() <= visible.len() + 1);
+            if total == 10_000 {
+                assert_eq!(events.len(), 32);
+            }
+        }
     }
 
     #[cfg(unix)]
