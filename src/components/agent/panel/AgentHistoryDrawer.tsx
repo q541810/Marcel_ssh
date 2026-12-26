@@ -4,7 +4,8 @@ import { Archive, ArchiveRestore, Pin, Trash2 } from "lucide-react";
 import type { AnimatedPresence } from "@/hooks/useAnimatedPresence";
 import { groupConversationsWithPinned } from "@/lib/dateGrouping";
 import { getErrorMessage } from "@/lib/errors";
-import { getConversationAgentStatus } from "@/stores/agentStatusSelectors";
+import { buildConversationAgentStatusMap } from "@/stores/agentStatusSelectors";
+import { useConversationStore } from "@/stores/conversationStore";
 import { AgentStatusIndicator } from "../AgentStatusIndicator";
 import { ForkMark } from "../ForkMark";
 import { useHistoryDrawerMotion } from "../useHistoryMotion";
@@ -119,6 +120,14 @@ export function AgentHistoryDrawer({
   const groupedSessionConversations = useMemo(
     () => groupConversationsWithPinned(sessionConversations),
     [sessionConversations],
+  );
+  // 双栏由 HistoryList 自己汇总。窄列表按选择器读取的父子关系快照失效，改名输入时复用。
+  const conversations = children == null && mode === "active" && sessionConversations.length > 0
+    ? useConversationStore.getState().conversations
+    : null;
+  const statuses = useMemo(
+    () => conversations ? buildConversationAgentStatusMap(tasks, unreadCompletedConversations) : null,
+    [conversations, tasks, unreadCompletedConversations],
   );
 
   const handleArchiveConversation = async (
@@ -341,11 +350,7 @@ export function AgentHistoryDrawer({
                               </div>
                             </div>
                             <AgentStatusIndicator
-                              status={getConversationAgentStatus(
-                                conv.id,
-                                tasks,
-                                unreadCompletedConversations,
-                              )}
+                              status={statuses?.get(conv.id) ?? "idle"}
                               size="xs"
                             />
                           </button>

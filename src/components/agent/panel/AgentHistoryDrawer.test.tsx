@@ -2,7 +2,8 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
-import type { AgentConversation } from '@/lib/types';
+import type { AgentConversation, AgentTask } from '@/lib/types';
+import { useConversationStore } from '@/stores/conversationStore';
 
 (globalThis as Record<string, unknown>).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -78,6 +79,78 @@ async function render(props: DrawerProps) {
 }
 
 describe('AgentHistoryDrawer（原 AgentPanel 内联历史抽屉，行为不变）', () => {
+  it('快速切换列表只扫一次全表，改名输入与双栏预览不重复计算', async () => {
+    const rows = Array.from({ length: 24 }, (_, i) => conv({ id: String(i), title: `会话${i}` }));
+    const original = useConversationStore.getState().conversations;
+    const scans = vi.fn(Reflect.ownKeys);
+    const conversations = new Proxy<typeof original>(Object.fromEntries(rows.map((c) => [c.id, c])), {
+      ownKeys: scans,
+    });
+    useConversationStore.setState({ conversations });
+    try {
+      const props = baseProps({ sessionConversations: rows });
+      await render(props);
+      expect.soft(scans).toHaveBeenCalledTimes(1);
+
+      act(() => container.querySelector<HTMLButtonElement>('button[title="重命名会话"]')!.click());
+      const input = container.querySelector('input')!;
+      act(() => setNativeValue(input, '新'));
+      act(() => setNativeValue(input, '新标题'));
+      expect.soft(scans).toHaveBeenCalledTimes(1);
+
+      await render({ ...props, expanded: true, children: <div>预览</div>, tasks: {} });
+      expect(scans).toHaveBeenCalledTimes(1);
+    } finally {
+      useConversationStore.setState({ conversations: original });
+    }
+  });
+
+  it('跨标签子任务归到对应主对话，审批、运行和未读按优先级刷新', async () => {
+    const original = useConversationStore.getState().conversations;
+    const child = conv({ id: 'child', parentConversationId: 'conv-1' });
+    useConversationStore.setState({ conversations: { child } });
+    try {
+      const running: AgentTask = {
+        id: 'run',
+        conversationId: 'conv-1',
+        sessionId: 'tab-a',
+        prompt: '检查',
+        mode: 'agent',
+        status: 'executing',
+        createdAt: child.createdAt,
+      };
+      const approval: AgentTask = {
+        ...running,
+        id: 'approval',
+        conversationId: child.id,
+        sessionId: 'tab-b',
+        status: 'waiting_approval',
+      };
+      const props = baseProps({
+        sessionConversations: [conv(), conv({ id: 'other', title: '另一对话' })],
+        tasks: { running, approval },
+        unreadCompletedConversations: [child.id],
+      });
+      const marked = (label: string) =>
+        container.querySelector(`span[aria-label="${label}"]`)?.closest('button')?.textContent;
+      await render(props);
+      expect(marked('等待审批')).toContain('查磁盘');
+      await render({ ...props, tasks: { running } });
+      expect(marked('Agent 运行中')).toContain('查磁盘');
+      const finished = { ...props, tasks: {} };
+      await render(finished);
+      expect(marked('任务已完成')).toContain('查磁盘');
+      useConversationStore.setState({ conversations: {} });
+      await render(finished);
+      expect(marked('任务已完成')).toBeUndefined();
+      await render({ ...finished, unreadCompletedConversations: ['other'] });
+      expect(marked('任务已完成')).toContain('另一对话');
+      expect(container.querySelectorAll('span[aria-label]')).toHaveLength(1);
+    } finally {
+      useConversationStore.setState({ conversations: original });
+    }
+  });
+
   it('渲染分组列表与标题', async () => {
     const props = baseProps();
     await render(props);
@@ -113,7 +186,7 @@ describe('AgentHistoryDrawer（原 AgentPanel 内联历史抽屉，行为不变�
     const input = container.querySelector<HTMLInputElement>('input')!;
     expect(input.value).toBe('查磁盘');
 
-    setNativeValue(input, '  新名字  ');
+    act(() => setNativeValue(input, '  新名字  '));
     await act(async () => {
       input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
     });
@@ -129,7 +202,7 @@ describe('AgentHistoryDrawer（原 AgentPanel 内联历史抽屉，行为不变�
       container.querySelector<HTMLButtonElement>('button[title="重命名会话"]')!.click();
     });
     const input = container.querySelector<HTMLInputElement>('input')!;
-    setNativeValue(input, '   ');
+    act(() => setNativeValue(input, '   '));
     await act(async () => {
       input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
     });
