@@ -2959,6 +2959,17 @@ async fn conversation_title_and_pin_changes_travel_both_ways() {
     );
 }
 
+/// 图片根目录只在进程里初始化一次。上传和删除测试共用它，直到各自清完图片才释放锁。
+fn lock_sync_test_images() -> std::sync::MutexGuard<'static, ()> {
+    let guard = crate::image_store::test_lock();
+    static INIT: std::sync::Once = std::sync::Once::new();
+    INIT.call_once(|| {
+        let dir = std::env::temp_dir().join("marcel-test-images-sync");
+        crate::image_store::init(&dir);
+    });
+    guard
+}
+
 /// A 删对话 → B 删除，且图片桶一起清掉。
 ///
 /// 同时钉住「删一段 100 条消息的会话只发 1 条会话墓碑」——这是大量删除闸不误伤的前提。
@@ -2976,12 +2987,7 @@ async fn deleting_a_conversation_replicates_one_tombstone_and_clears_the_image_b
     // - 两台模拟设备共用同一个目录，因此「A 的桶」与「B 的桶」在测试里是同一路径。
     // 为了真的验证**接收侧**清理，在 A 删完之后、B 落地之前再写一张——只有 B 的 landing
     // 能把它删掉。
-    static INIT: std::sync::Once = std::sync::Once::new();
-    INIT.call_once(|| {
-        let dir = std::env::temp_dir().join("marcel-test-images-sync");
-        crate::image_store::init(&dir);
-    });
-    let _guard = crate::image_store::test_lock();
+    let _guard = lock_sync_test_images();
     let rel = crate::image_store::save_image_bytes(&conv_id, "msg-a", 0, b"fake-webp")
         .expect("写假图片");
 

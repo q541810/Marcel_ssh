@@ -11,7 +11,7 @@ async fn pending_images_show_uploading_while_the_blob_is_in_flight() {
     a.create().await;
     a.enable_conv_tier().await;
     let id = a.new_chat("图片进度", 0);
-    crate::image_store::init(&std::env::temp_dir().join("marcel-test-images-sync"));
+    let _guard = lock_sync_test_images();
     for (i, kind) in [RoundKind::Local, RoundKind::Full].into_iter().enumerate() {
         let path = crate::image_store::save_image_bytes(&id, "image", i, &[i as u8]).unwrap();
         let images = serde_json::to_string(&[path]).unwrap();
