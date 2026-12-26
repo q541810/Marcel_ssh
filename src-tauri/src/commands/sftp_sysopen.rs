@@ -29,7 +29,8 @@ use crate::emit_event;
 use crate::error::AppError;
 use crate::util::validate_sftp_remote_path;
 
-use crate::ssh::sftp_atomic::{commit_remote_temp_file, remote_sidecar_path};
+use crate::ssh::connection::SshManager;
+use crate::ssh::sftp_atomic::{commit_remote_temp_file, remote_sidecar_path, SftpSession};
 
 const SYSOPEN_MAX_BYTES: u64 = 512 * 1024 * 1024;
 /// 单个 SSH 会话同时「用系统方式打开」的文件数上限。超过则拒绝，
@@ -397,6 +398,47 @@ async fn sysopen_teardown(
     }
 }
 
+/// 预检使用的独占通道只交给本次下载。重连可沿用会话 ID，换代后仍按原流程取当前连接。
+struct SysopenSource {
+    generation: u64,
+    sftp: SftpSession,
+}
+
+impl SysopenSource {
+    async fn connect(ssh: &SshManager, session_id: &str) -> Result<Self, AppError> {
+        // 先取代号。若两步之间恰好重连，至多在开始下载时重新开一次通道。
+        let generation = ssh
+            .get_connection(session_id)
+            .await
+            .ok_or_else(|| AppError::Ssh(format!("会话不存在: {session_id}")))?
+            .generation;
+        let sftp = ssh.open_sftp(session_id).await?;
+        Ok(Self { generation, sftp })
+    }
+
+    async fn open(
+        self,
+        ssh: &SshManager,
+        session_id: &str,
+        path: &str,
+    ) -> Result<russh_sftp::client::fs::File, String> {
+        if ssh.is_generation_active(session_id, self.generation).await {
+            match self.sftp.open_with_flags(path, OpenFlags::READ).await {
+                Ok(file) => return Ok(file),
+                Err(e) if crate::ssh::sftp_shared::failed_before_send(&e) => {}
+                Err(e) => return Err(format!("打开远程文件失败: {e}")),
+            }
+        }
+        drop(self);
+        ssh.open_sftp(session_id)
+            .await
+            .map_err(|e| format!("打开 SFTP 通道失败: {e}"))?
+            .open_with_flags(path, OpenFlags::READ)
+            .await
+            .map_err(|e| format!("打开远程文件失败: {e}"))
+    }
+}
+
 /// sysopen 总控：下载 → 用系统应用打开 → notify 监视 → 改动回传。
 /// 任何阶段失败/取消都会 emit 对应 phase 并统一收尾。
 async fn run_sysopen_task(
@@ -408,46 +450,23 @@ async fn run_sysopen_task(
     download_id: String,
     upload_id: String,
     local_path: PathBuf,
+    source: SysopenSource,
     total: u64,
     mut cancel_rx: tokio::sync::watch::Receiver<bool>,
 ) {
     // ── 阶段 1：流式下载（cancel 可中断） ──
-    let sftp = match state.ssh_manager.open_sftp(&session_id).await {
-        Ok(s) => s,
-        Err(e) => {
-            emit_sysopen_state(
-                &app,
-                &task_id,
-                &download_id,
-                &upload_id,
-                SysopenPhase::Failed {
-                    message: format!("打开 SFTP 通道失败: {}", e),
-                },
-            );
-            sysopen_teardown(
-                &state,
-                &task_id,
-                &session_id,
-                &remote_path,
-                &local_path,
-                None,
-                false,
-            )
-            .await;
-            return;
-        }
-    };
-    let mut remote = match sftp.open_with_flags(&remote_path, OpenFlags::READ).await {
+    let mut remote = match source
+        .open(&state.ssh_manager, &session_id, &remote_path)
+        .await
+    {
         Ok(f) => f,
-        Err(e) => {
+        Err(message) => {
             emit_sysopen_state(
                 &app,
                 &task_id,
                 &download_id,
                 &upload_id,
-                SysopenPhase::Failed {
-                    message: format!("打开远程文件失败: {}", e),
-                },
+                SysopenPhase::Failed { message },
             );
             sysopen_teardown(
                 &state,
@@ -540,9 +559,11 @@ async fn run_sysopen_task(
             }
         }
     }
+    // 读句柄持有下载通道的最后一个引用，监视期间不再占用它或读缓冲。
+    drop(remote);
+    drop(buf);
     let _ = local.flush().await;
     drop(local);
-    drop(remote);
 
     if cancelled {
         let _ = tokio::fs::remove_file(&temp_part).await;
@@ -848,8 +869,9 @@ pub(super) async fn open_with_system(
         });
     }
 
-    let sftp = state.ssh_manager.open_sftp(&session_id).await?;
-    let metadata = sftp
+    let source = SysopenSource::connect(&state.ssh_manager, &session_id).await?;
+    let metadata = source
+        .sftp
         .metadata(&remote_path)
         .await
         .map_err(|e| AppError::Ssh(format!("读取文件信息失败: {}", e)))?;
@@ -972,6 +994,7 @@ pub(super) async fn open_with_system(
             task_download,
             task_upload,
             local_path,
+            source,
             total,
             cancel_rx,
         )
@@ -1045,6 +1068,85 @@ mod tests {
     use super::{
         sanitize_sysopen_component, sysopen_local_filename, SYSOPEN_LOCAL_FILENAME_MAX_BYTES,
     };
+
+    #[tokio::test]
+    async fn sysopen_reuses_preflight_channel_until_disconnect_or_reconnect() {
+        use super::{SshManager, SysopenSource};
+        use crate::ssh::known_hosts::KnownHostsStore;
+        use russh_sftp::protocol::{Attrs, Data, FileAttributes, Handle, OpenFlags, StatusCode};
+        use std::sync::{Arc, Mutex};
+        use tokio::io::AsyncReadExt;
+
+        struct Source;
+        impl russh_sftp::server::Handler for Source {
+            type Error = StatusCode;
+            fn unimplemented(&self) -> StatusCode {
+                StatusCode::OpUnsupported
+            }
+            async fn stat(&mut self, id: u32, _: String) -> Result<Attrs, StatusCode> {
+                Ok(Attrs {
+                    id,
+                    attrs: FileAttributes {
+                        permissions: Some(0o100644),
+                        size: Some(1),
+                        ..FileAttributes::default()
+                    },
+                })
+            }
+            async fn open(
+                &mut self,
+                id: u32,
+                path: String,
+                flags: OpenFlags,
+                _: FileAttributes,
+            ) -> Result<Handle, StatusCode> {
+                assert_eq!(flags.bits(), OpenFlags::READ.bits());
+                if path == "/denied" {
+                    return Err(StatusCode::PermissionDenied);
+                }
+                Ok(Handle { id, handle: path })
+            }
+            async fn read(
+                &mut self,
+                id: u32,
+                _: String,
+                offset: u64,
+                _: u32,
+            ) -> Result<Data, StatusCode> {
+                if offset >= 1 {
+                    return Err(StatusCode::Eof);
+                }
+                Ok(Data { id, data: vec![7] })
+            }
+        }
+
+        let ssh = SshManager::with_known_hosts(KnownHostsStore::in_memory());
+        let channels = Arc::new(Mutex::new(Vec::new()));
+        ssh.register_loopback_sftp_session("s", || Source, channels.clone())
+            .await;
+        let source = SysopenSource::connect(&ssh, "s").await.unwrap();
+        let metadata = source.sftp.metadata("/a").await.unwrap();
+        assert!(metadata.is_regular());
+        assert_eq!(metadata.len(), 1);
+        let mut file = source.open(&ssh, "s", "/a").await.unwrap();
+        assert_eq!(file.read_u8().await.unwrap(), 7);
+        assert_eq!(file.read(&mut [0]).await.unwrap(), 0);
+        drop(file);
+        assert_eq!(channels.lock().unwrap().len(), 1);
+
+        let denied = SysopenSource::connect(&ssh, "s").await.unwrap();
+        assert!(denied.open(&ssh, "s", "/denied").await.is_err());
+        assert_eq!(channels.lock().unwrap().len(), 2, "权限拒绝不能换通道重试");
+
+        let mut stale = SysopenSource::connect(&ssh, "s").await.unwrap();
+        stale.generation -= 1;
+        stale.open(&ssh, "s", "/a").await.unwrap();
+        assert_eq!(channels.lock().unwrap().len(), 4, "重连后要另开通道");
+
+        let detached = SysopenSource::connect(&ssh, "s").await.unwrap();
+        ssh.disconnect("s").await.unwrap();
+        assert!(detached.open(&ssh, "s", "/a").await.is_err());
+    }
 
     #[test]
     fn preview_basename_is_sanitized_for_windows_hosts() {
