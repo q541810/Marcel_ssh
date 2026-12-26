@@ -71,6 +71,27 @@ struct PrefetchedChunk {
     eof: bool,
 }
 
+/// 补读仍属于原先的块。前一块迟迟没到时，后面每块至多保留一个缓冲，
+/// 避免服务器每次只回几个字节就往等待队列里再塞一个对象。
+fn queue_chunk(
+    ready: &mut std::collections::BTreeMap<u64, Vec<u8>>,
+    offset: u64,
+    data: Vec<u8>,
+    read_chunk: u32,
+) {
+    let base = offset - offset % u64::from(read_chunk);
+    if offset != base {
+        if let Some(prefix) = ready.get_mut(&base) {
+            // 同一块的补读只在前一段返回后发出，块内不会乱序。
+            debug_assert_eq!(base + prefix.len() as u64, offset);
+            prefix.extend_from_slice(&data);
+            return;
+        }
+    }
+    // 前半块可能已写出，这时按真实偏移入队即可。
+    ready.insert(offset, data);
+}
+
 /// content:// 目标的失败清理：SAF 文档无法从应用侧删除，退化为截断到 0，
 /// 避免留下半截内容被误当作完整文件。
 struct DocumentTarget {
@@ -198,12 +219,6 @@ pub(crate) async fn stream_remote_to_local_file(
 /// 返回实际写入字节数；上层负责对目标文件做失败清理。
 /// 普通文件下载与移动端内容 URI 下载复用同一流式实现。
 ///
-/// **滑动窗口预取**：高层 `fs::File` 的读是串行的，吞吐被「一个 RTT 一个块」
-/// 硬顶；这里在独占的裸 SFTP 会话上并发发 [`DOWNLOAD_PREFETCH_CONCURRENCY`]
-/// 个不同 offset 的 READ，按 offset 有序落盘（`RawSftpSession` 按 id 配对
-/// 响应，并发安全）。短读（服务器单次返回不足请求量）自动补读剩余段；
-/// 已知长度时在此统一校验完整性。未知长度时不跨区间预取，按实际返回的
-/// 字节数推进，直到服务端明确返回 EOF；短读、空响应都不能当成 EOF。
 /// `app` 为 `None` 时跳过进度事件——无头调用方（MCP server）没有前端可通知，
 /// 但仍要复用同一份分块/预取/取消/完整性校验逻辑。
 pub(crate) async fn stream_remote_to_writer(
@@ -217,12 +232,51 @@ pub(crate) async fn stream_remote_to_writer(
     total: Option<u64>,
     on_progress: Option<&(dyn Fn(u64, u64) + Send + Sync)>,
 ) -> Result<u64, AppError> {
+    let mut throttle = ProgressThrottle::new();
+    let written = copy_remote_contents(
+        &raw,
+        remote_handle,
+        read_chunk,
+        local,
+        cancel_rx,
+        total,
+        |written| {
+            if throttle.should_emit(written) {
+                if let Some(callback) = on_progress {
+                    callback(written, total.unwrap_or_default());
+                }
+                if let Some(app) = app {
+                    emit_event(
+                        app,
+                        "sftp-download-progress",
+                        json!({ "downloadId": download_id, "written": written, "total": total }),
+                    );
+                }
+            }
+        },
+    )
+    .await?;
+    let _ = raw.close(remote_handle).await;
+    Ok(written)
+}
+
+/// 独占 SFTP 会话上并发预取不同 offset，按序写出，短读自动补齐。
+/// 已知长度时恰好读到该长度，未知长度时只发一个 READ，直到服务端明确返回 EOF。
+/// 保留读句柄给调用方收尾，图片预览还须在同一文件上检查有无追加。
+pub(crate) async fn copy_remote_contents(
+    raw: &std::sync::Arc<russh_sftp::client::RawSftpSession>,
+    remote_handle: &str,
+    read_chunk: u32,
+    local: &mut (impl tokio::io::AsyncWrite + Unpin),
+    cancel_rx: &mut tokio::sync::watch::Receiver<bool>,
+    total: Option<u64>,
+    mut progress: impl FnMut(u64),
+) -> Result<u64, AppError> {
     const EOF_STATUS: russh_sftp::protocol::StatusCode = russh_sftp::protocol::StatusCode::Eof;
     if read_chunk == 0 {
         return Err(AppError::Ssh("无效的下载分块大小".into()));
     }
     let mut written: u64 = 0;
-    let mut throttle = ProgressThrottle::new();
     let mut inflight: tokio::task::JoinSet<Result<PrefetchedChunk, AppError>> = Default::default();
     // offset → 数据：乱序完成的块按 offset 排好，等前驱到齐再落盘。
     let mut ready: std::collections::BTreeMap<u64, Vec<u8>> = Default::default();
@@ -234,7 +288,7 @@ pub(crate) async fn stream_remote_to_writer(
     let issue = |inflight: &mut tokio::task::JoinSet<Result<PrefetchedChunk, AppError>>,
                  offset: u64,
                  len: u32| {
-        let raw = raw.clone();
+        let raw = std::sync::Arc::clone(raw);
         let handle = remote_handle.to_string();
         inflight.spawn(async move {
             let result = raw.read(&handle, offset, len).await;
@@ -301,7 +355,7 @@ pub(crate) async fn stream_remote_to_writer(
                 "远程读取返回无效数据：请求 {requested} 字节，实际 {got} 字节"
             )));
         }
-        ready.insert(chunk.offset, chunk.data);
+        queue_chunk(&mut ready, chunk.offset, chunk.data, read_chunk);
         if total.is_some() && got < requested && !eof_seen {
             // 短读：服务器单次返回不足请求量，剩余段立即补读。
             issue(&mut inflight, chunk.offset + got, (requested - got) as u32);
@@ -320,18 +374,7 @@ pub(crate) async fn stream_remote_to_writer(
             written += n;
             next_write += n;
 
-            if throttle.should_emit(written) {
-                if let Some(callback) = on_progress {
-                    callback(written, total.unwrap_or_default());
-                }
-                if let Some(app) = app {
-                    emit_event(
-                        app,
-                        "sftp-download-progress",
-                        json!({ "downloadId": download_id, "written": written, "total": total }),
-                    );
-                }
-            }
+            progress(written);
         }
     }
 
@@ -351,9 +394,6 @@ pub(crate) async fn stream_remote_to_writer(
         }
         _ = cancel_rx.changed() => return Err(AppError::Cancelled("下载已取消".into())),
     }
-
-    // 只关闭远程读句柄；调用方按落点类型同步本地数据，再提交或清理。
-    let _ = raw.close(remote_handle).await;
 
     Ok(written)
 }
@@ -831,6 +871,25 @@ mod tests {
             PROGRESS_MIN_BYTES,
             PROGRESS_MIN_BYTES - 1
         ));
+    }
+
+    #[test]
+    fn out_of_order_short_reads_keep_one_buffer_per_block() {
+        let mut ready = std::collections::BTreeMap::new();
+        // 第 0 块没返回，后续每块由服务器每次只吐一个字节。
+        for byte in 0..4096 {
+            for block in 1..super::DOWNLOAD_PREFETCH_CONCURRENCY as u64 {
+                let offset = block * 4096 + byte;
+                super::queue_chunk(&mut ready, offset, vec![(offset % 251) as u8], 4096);
+            }
+        }
+        assert_eq!(ready.len(), super::DOWNLOAD_PREFETCH_CONCURRENCY - 1);
+        for (offset, bytes) in ready {
+            assert_eq!(bytes.len(), 4096);
+            for (i, b) in bytes.iter().enumerate() {
+                assert_eq!(*b, ((offset + i as u64) % 251) as u8);
+            }
+        }
     }
 
     struct ShortReader {

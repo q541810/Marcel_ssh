@@ -1210,32 +1210,11 @@ pub async fn sftp_preview_image(
     // 0/0 只确认已登记，关闭比登记先到时前端可补发取消。
     progress(0, 0);
     // SSH 通道握手须完整收尾，等待期间的取消会在第一个远程操作前生效。
-    let sftp = state.ssh_manager.open_sftp(&session_id).await?;
-    let (remote, total) = tokio::select! {
+    let (raw, read_chunk) = state.ssh_manager.open_sftp_raw_strict(&session_id).await?;
+    let remote = tokio::select! {
         biased;
         _ = cancel.changed() => return Err(AppError::Cancelled("预览已取消".into())),
-        result = async {
-            let metadata = sftp
-                .metadata(&remote_path)
-                .await
-                .map_err(|e| AppError::Ssh(format!("读取文件信息失败: {}", e)))?;
-            if !metadata.is_regular() {
-                return Err(AppError::Ssh("只能预览普通文件".into()));
-            }
-            let total = metadata.len();
-            if total > MAX_PREVIEW_IMAGE_BYTES {
-                return Err(AppError::Ssh(format!(
-                    "图片过大 ({} MB)，预览上限为 {} MB，请使用下载功能",
-                    total / (1024 * 1024),
-                    MAX_PREVIEW_IMAGE_BYTES / (1024 * 1024)
-                )));
-            }
-            let remote = sftp
-                .open_with_flags(&remote_path, OpenFlags::READ)
-                .await
-                .map_err(|e| AppError::Ssh(format!("打开远程文件失败: {}", e)))?;
-            Ok((remote, total))
-        } => result?,
+        result = sftp_preview::open(raw, &remote_path, read_chunk) => result?,
     };
 
     let app_data = app
@@ -1243,15 +1222,8 @@ pub async fn sftp_preview_image(
         .app_data_dir()
         .map_err(|e| AppError::Ssh(format!("获取 app_data_dir 失败: {}", e)))?;
     let temp_root = DataSourceId::Previews.path(&app_data);
-    let local_path = sftp_preview::download(
-        remote,
-        total,
-        &temp_root,
-        &remote_basename,
-        &mut cancel,
-        progress,
-    )
-    .await?;
+    let local_path =
+        sftp_preview::download(remote, &temp_root, &remote_basename, &mut cancel, progress).await?;
 
     let local_path_str = local_path.to_string_lossy().to_string();
     log::info!(
