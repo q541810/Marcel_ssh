@@ -49,7 +49,8 @@ export default memo(function AgentTranscript({
     visible ? (conversationId ? s.messages[conversationId] ?? EMPTY_MESSAGES : EMPTY_MESSAGES) : snapshot.current,
   );
   snapshot.current = messages;
-  const loopRunning = useConversationLoopRunning(conversationId);
+  // 隐藏页不挂运行条，切回来直接读最新计数，避免后台持续刷新和重播数字动画。
+  const loopRunning = useConversationLoopRunning(visible ? conversationId : null);
   const containerRef = useRef<HTMLDivElement>(null);
   const intent = useAgentScrollIntent(containerRef, visible);
   const contentRef = useRef<HTMLDivElement>(null);

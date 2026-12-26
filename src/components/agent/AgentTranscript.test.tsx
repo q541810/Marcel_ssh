@@ -4,6 +4,7 @@ import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import AgentTranscript from './AgentTranscript';
 import { useConversationStore } from '@/stores/conversationStore';
+import { useTaskStore } from '@/stores/taskStore';
 
 vi.mock('./AgentMessageList', () => ({
   default: ({ messages }: { messages: { content: string }[] }) => <div>{messages.map((m) => m.content).join('')}</div>,
@@ -50,6 +51,7 @@ beforeEach(() => {
 });
 afterEach(async () => {
   await act(async () => root.unmount());
+  useTaskStore.setState(useTaskStore.getInitialState(), true);
   host.remove();
   vi.unstubAllGlobals();
 });
@@ -160,6 +162,32 @@ describe('transcript follow ownership', () => {
     await userScroll(node, 0);
     await render(true);
     expect(node.scrollTop).toBe(1000);
+  });
+  it('隐藏时停止更新运行条，回来直接显示最新计数或已完成状态，不打断阅读', async () => {
+    useTaskStore.setState({
+      tasks: {
+        t: { id: 't', sessionId: 's', conversationId: 'a', status: 'executing', mode: 'agent', prompt: '', createdAt: '' },
+      },
+      taskOutputByConversation: { a: { base: 0, settled: 0, live: 12 } },
+    });
+    await render();
+    const node = geometry();
+    const count = () => host.querySelector('.rolling-text')?.getAttribute('aria-label');
+    expect(count()).toBe('12');
+    await userScroll(node, 20);
+    await render(false);
+    await act(async () => useTaskStore.getState().recordOutputTokens('a', 25));
+    expect(host.textContent).not.toContain('任务运行中');
+    await render(true);
+    expect(count()).toBe('37');
+    expect(host.querySelector('.rolling-in, .rolling-out')).toBeNull();
+    expect(node.scrollTop).toBe(20);
+
+    await render(false);
+    await act(async () => useTaskStore.getState().updateTaskStatus('t', 'completed'));
+    await render(true);
+    expect(host.textContent).not.toContain('任务运行中');
+    expect(node.scrollTop).toBe(20);
   });
   it('pins on conversation changes and explicit sends, without clearing unloaded data', async () => {
     await render();
