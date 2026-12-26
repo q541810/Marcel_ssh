@@ -4,6 +4,11 @@ import type { OutputPage } from '@/lib/liveOutputSegments';
 import { useIsomorphicLayoutEffect, useStickyFollow } from '@/hooks/useStickyFollow';
 import LiveToolOutput from './LiveToolOutput';
 
+// Reveal 动画结束后会放开裁切。用 minmax(0, 1fr) 让长行在 pre 内横滚，
+// 同时保留输出的自然宽度，避免短命令把执行中的卡片压到只有标题那么宽。
+export const TOOL_OUTPUT_PANEL_CLASS =
+  'grid grid-cols-1 min-w-0 ml-3 border-l border-edge/50 pl-3 pr-1.5 py-1.5';
+
 /**
  * 工具卡里执行中的实时输出：固定高度的内滚盒子，输出逐条追加，用户没上翻就
  * 贴着最新一行（判定见 `useStickyFollow`）。
@@ -32,7 +37,7 @@ export default function LiveOutputPanel({
   }, [text, pages, executing, follow]);
 
   return (
-    <div className="min-w-0 ml-3 border-l border-edge/50 pl-3 pr-1.5 py-1.5">
+    <div className={TOOL_OUTPUT_PANEL_CLASS}>
       <pre
         ref={ref}
         onScroll={onScroll}

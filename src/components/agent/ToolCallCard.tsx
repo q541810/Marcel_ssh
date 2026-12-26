@@ -3,7 +3,7 @@ import { ArrowRight } from 'lucide-react';
 import { memo, useState, useEffect, useRef, useCallback } from 'react';
 import type { AgentMessage } from '@/lib/types';
 import FileChangeView from './FileChangeView';
-import LiveOutputPanel from './LiveOutputPanel';
+import LiveOutputPanel, { TOOL_OUTPUT_PANEL_CLASS } from './LiveOutputPanel';
 import LiveToolOutput from './LiveToolOutput';
 import Reveal from '@/components/ui/Reveal';
 import TransientReveal from './TransientReveal';
@@ -432,11 +432,11 @@ function ToolCallCard({ message, autoExpand, searchKeyword, messageId, onExpandC
           {tr.success && fileChangeTool ? (
             <FileChangeView toolName={fileChangeTool} arguments={tr.arguments || {}} metadata={tr.metadata} />
           ) : (
-            <div className="min-w-0 ml-3 border-l border-edge/50 pl-3 pr-1.5 py-1.5">
+            <div className={TOOL_OUTPUT_PANEL_CLASS}>
               {isSubagentTool(tr.toolName) && tr.success && (
                 <button
                   onClick={() => openSubConversation(tr.metadata)}
-                  className="mb-1.5 flex items-center gap-1.5 text-meta font-medium text-sky-400 hover:text-sky-300 transition-colors"
+                  className="mb-1.5 flex w-fit items-center gap-1.5 text-meta font-medium text-sky-400 hover:text-sky-300 transition-colors"
                 >
                   <svg className="w-3.5 h-3.5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
                     <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M15 12a3 3 0 11-6 0 3 3 0 016 0z" />

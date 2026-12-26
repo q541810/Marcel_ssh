@@ -111,6 +111,29 @@ function advance(ms: number) {
 const panel = () => container?.querySelector<HTMLElement>('.transient-reveal') ?? null;
 
 describe('执行中实时输出的出入场', () => {
+  it('超长单行在实时展示和结束后展开时都由输出区横滚，保留完整原文', () => {
+    const line = 'x'.repeat(SEGMENT_CHARS * 2) + '末尾';
+    const card = mount(bash(line, true));
+    advance(TRANSIENT_REVEAL_DELAY_MS);
+
+    // jsdom 不做布局。单列 minmax(0, 1fr) 允许动画结束后的网格按卡片宽度收窄。
+    function checkOutput() {
+      const pre = card.querySelector('pre')!;
+      act(() => Simulate.animationEnd(pre.closest('.transient-reveal')!));
+      expect(pre.closest('.transient-reveal-settled')).toBeTruthy();
+      expect(pre.parentElement?.classList).toContain('grid');
+      expect(pre.parentElement?.classList).toContain('grid-cols-1');
+      expect(pre.classList).toContain('overflow-x-auto');
+      expect(pre.classList).toContain('whitespace-pre');
+      expect(pre.textContent).toBe(line);
+    }
+    checkOutput();
+    rerender(bash(line, false));
+    act(() => Simulate.animationEnd(panel()!));
+    act(() => card.querySelector<HTMLButtonElement>('button[aria-expanded]')!.click());
+    checkOutput();
+  });
+
   it('刚好整页时仍显示；追加复用旧页，收起动画保留所有原文', () => {
     const message = bash('', true);
     const first = '中'.repeat(SEGMENT_CHARS - 1) + '\n';
