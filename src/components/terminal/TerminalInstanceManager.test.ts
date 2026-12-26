@@ -78,7 +78,6 @@ const h = vi.hoisted(() => {
     onData() {
       return { dispose() {} };
     }
-    onWriteParsed = vi.fn((_listener: () => void) => ({ dispose: vi.fn() }));
     attachCustomKeyEventHandler() {}
     refresh() {}
     focus() {}
@@ -645,7 +644,38 @@ describe('定时扫描', () => {
     }
   });
 
-  it.each(['重连', '字号', '远端修改光标'])('WebGL 装配失败后%s，快照完成并解绑输入才清理旧回滚', async (change) => {
+  it.each([
+    ['同块修改再恢复光标', '\x1b[5 q\x1b[1 q', true],
+    ['同块关闭再开启闪烁', '\x1b[?12l\x1b[?12h', true],
+    ['同块开启再关闭换行转换', '\x1b[20h\x1b[20l', true],
+    ['重复同值和无关模式', '\x1b[1 q\x1b[?12h\x1b[20l\x1b[?25l\x1b[?25h', false],
+  ] as const)('WebGL 装配失败后用真实 xterm 解析%s', async (_, sequence, changed) => {
+    const context = vi.mocked(HTMLCanvasElement.prototype.getContext).mockReturnValue(null);
+    const { Terminal } = await vi.importActual<typeof import('@xterm/xterm')>('@xterm/xterm');
+    context.mockReturnValue({ getExtension: () => null } as unknown as WebGL2RenderingContext);
+    const real = new Terminal({ allowProposedApi: true, cursorBlink: true });
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    try {
+      mgr.create('parser');
+      const terminal = lastTerm();
+      // 沿用替身的 DOM 与插件，只让真正的解析器执行远端指令并改写选项。
+      Object.defineProperty(terminal, 'parser', { value: real.parser });
+      terminal.options = real.options as Record<string, unknown>;
+      vi.spyOn(terminal, 'loadAddon').mockImplementationOnce(() => { throw new Error('no WebGL'); });
+      const reset = vi.spyOn(terminal, 'reset');
+      mgr.setVisible('parser', true);
+      await new Promise<void>((resolve) => real.write(sequence, resolve));
+      expect(real.options).toMatchObject({ cursorStyle: 'block', cursorBlink: true, convertEol: false });
+      expect(reset).not.toHaveBeenCalled();
+      mgr.destroy('parser');
+      expect(reset).toHaveBeenCalledTimes(changed ? 1 : 0);
+    } finally {
+      real.dispose();
+      warn.mockRestore();
+    }
+  });
+
+  it.each(['重连', '字号'])('WebGL 装配失败后%s，快照完成并解绑输入才清理旧回滚', async (change) => {
     const id = 'fallback';
     const inst = mgr.create(id);
     const terminal = lastTerm();
@@ -660,10 +690,6 @@ describe('定时扫描', () => {
       if (change === '重连') {
         mgr.prepareReconnect(id);
         mgr.onReconnected(id);
-      } else if (change === '远端修改光标') {
-        terminal.options.cursorStyle = 'bar';
-        terminal.onWriteParsed.mock.calls[0][0]();
-        terminal.options.cursorStyle = 'block';
       } else {
         mgr.applyAppearance({
           fontSize: Number(terminal.options.fontSize) + 1,
@@ -677,7 +703,6 @@ describe('定时扫描', () => {
       emit(id, 'pending');
       expect(await sleep).toBe(true);
       expect(reset).toHaveBeenCalledOnce();
-      expect(terminal.onWriteParsed.mock.results[0].value.dispose).toHaveBeenCalledOnce();
       expect(stopInput.mock.invocationCallOrder[0]).toBeLessThan(reset.mock.invocationCallOrder[0]);
       expect(terminal.options.cursorBlink).toBe(false);
       await mgr.wake(id);

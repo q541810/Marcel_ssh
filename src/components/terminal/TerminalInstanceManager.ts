@@ -467,8 +467,16 @@ class TerminalInstanceManager {
     let changed = false;
     const check = () => (changed ||= keys.some((key, i) => terminal.options[key] !== initial[i]));
     this.webglOptionsChanged.set(terminal, check);
-    const parsed = terminal.onWriteParsed(check);
-    instance.mountDisposers.push(() => parsed.dispose());
+    // 同一块输出可能先改再改回。每条相关指令执行前看上一条的实际结果，
+    // 最后一条由卸载前的 check 兜住。参数、跨块和指令执行仍全部交给 xterm。
+    const modes = [{ final: 'h' }, { final: 'l' }, { prefix: '?', final: 'h' }, { prefix: '?', final: 'l' }];
+    const subscriptions = [...modes, { intermediates: ' ', final: 'q' }].map((id) =>
+      terminal.parser.registerCsiHandler(id, () => {
+        check();
+        return false;
+      }),
+    );
+    instance.mountDisposers.push(() => subscriptions.forEach((sub) => sub.dispose()));
   }
 
   /** 画布跟随可见性，输入和输出跟随终端。后台唤醒消化积压时不创建画布。 */
