@@ -1130,9 +1130,9 @@ impl AgentTool for ListDirectoryTool {
 }
 
 /// 后端原始条目 → 展示条目。kind 字符串与权限文本在这里定型，两个后端共用。
-fn entry_view(raw: RawEntry) -> DirectoryEntryView {
+fn entry_view(raw: &mut RawEntry) -> DirectoryEntryView {
     DirectoryEntryView {
-        name: raw.name,
+        name: std::mem::take(&mut raw.name),
         kind: raw.kind.as_str(),
         size: raw.size,
         permissions: raw.mode,
@@ -1264,14 +1264,15 @@ pub(crate) fn parse_directory_sort_by(sort_by: Option<&str>) -> DirectorySortBy 
     }
 }
 
-pub(crate) fn build_directory_view(
-    mut entries: Vec<RawEntry>,
-    offset: usize,
-    limit: usize,
+/// 只选出本页的下标，避免每翻一页都完整排序大目录。原始下标作为最后的
+/// 排序键，保证大小、类型或 ASCII 折叠后的名字相同时与稳定排序逐项一致。
+fn directory_page_indices(
+    entries: &[RawEntry],
+    start: usize,
+    end: usize,
     sort_by: DirectorySortBy,
-) -> DirectoryView {
-    // 直接稳定排序原始条目。比较时只折叠 ASCII 字节，避免每次比较都创建两份小写文件名。
-    entries.sort_by(|a, b| {
+) -> Vec<usize> {
+    let compare = |a: &RawEntry, b: &RawEntry| {
         let order = match sort_by {
             DirectorySortBy::Name | DirectorySortBy::Type => a.kind.cmp(&b.kind),
             DirectorySortBy::Size => b.size.cmp(&a.size),
@@ -1282,10 +1283,35 @@ pub(crate) fn build_directory_view(
                 .map(|c| c.to_ascii_lowercase())
                 .cmp(b.name.bytes().map(|c| c.to_ascii_lowercase()))
         })
-    });
+    };
+    if start == end || entries.is_sorted_by(|a, b| compare(a, b).is_le()) {
+        return (start..end).collect();
+    }
 
+    let by_index = |&i: &usize, &j: &usize| compare(&entries[i], &entries[j]).then(i.cmp(&j));
+    let mut indices: Vec<_> = (0..entries.len()).collect();
+    if end < indices.len() {
+        indices.select_nth_unstable_by(end, by_index);
+        indices.truncate(end);
+    }
+    if start > 0 {
+        indices.select_nth_unstable_by(start, by_index);
+        indices.drain(..start);
+    }
+    indices.sort_unstable_by(by_index);
+    indices
+}
+
+pub(crate) fn build_directory_view(
+    mut entries: Vec<RawEntry>,
+    offset: usize,
+    limit: usize,
+    sort_by: DirectorySortBy,
+) -> DirectoryView {
     let total_entries = entries.len();
     let start = offset.min(total_entries);
+    let end = start.saturating_add(limit).min(total_entries);
+    let indices = directory_page_indices(&entries, start, end, sort_by);
 
     // 与 read_file 同理：先在 8 KB 预算内挑出真正写得出的行，`next_offset` 只推进到那里。
     // 旧实现无条件按 limit 算下一页（如 offset=200），而预算只装得下前 ~120 行，
@@ -1293,7 +1319,8 @@ pub(crate) fn build_directory_view(
     let mut body = String::new();
     body.push_str("TYPE       PERMISSIONS     SIZE NAME\n");
     let mut page_entries = Vec::new();
-    for entry in entries.into_iter().skip(start).take(limit).map(entry_view) {
+    for index in indices {
+        let entry = entry_view(&mut entries[index]);
         let line = format!(
             "{:<10} {} {:>8} {}\n",
             entry.kind, entry.permissions_text, entry.size, entry.name
@@ -1757,6 +1784,47 @@ mod tests {
                     page.next_offset,
                     (offset + 1 < names.len()).then_some(offset + 1)
                 );
+            }
+        }
+    }
+
+    #[test]
+    fn directory_pages_match_stable_sort_with_ties_and_byte_cuts() {
+        let entries: Vec<_> = (0..1027)
+            .map(|i| {
+                let kind = [EntryKind::File, EntryKind::Dir, EntryKind::Symlink][i % 3];
+                let prefix = if i % 2 == 0 { "Report" } else { "report" };
+                let name = format!("{prefix}-{:02}-天气记录.log", i * 17 % 29);
+                // 用唯一的 mode 辨认同名同大小的条目，确保跨页时无遗漏、重复或乱序。
+                raw_entry(&name, kind, (i % 5) as u64, i as u32)
+            })
+            .collect();
+        for order in [
+            DirectorySortBy::Name,
+            DirectorySortBy::Type,
+            DirectorySortBy::Size,
+        ] {
+            let mut expected = entries.clone();
+            expected.sort_by_key(|e| {
+                let primary = match order {
+                    DirectorySortBy::Name | DirectorySortBy::Type => e.kind as u64,
+                    DirectorySortBy::Size => u64::MAX - e.size,
+                };
+                (primary, e.name.to_ascii_lowercase())
+            });
+            let mut offset = 0;
+            loop {
+                let page = build_directory_view(entries.clone(), offset, DEFAULT_LIST_LIMIT, order);
+                let end = offset + page.returned_entries;
+                assert!(end > offset);
+                assert!(page
+                    .entries
+                    .iter()
+                    .map(|e| e.permissions)
+                    .eq(expected[offset..end].iter().map(|e| e.mode)));
+                assert_eq!(page.next_offset, (end < entries.len()).then_some(end));
+                let Some(next) = page.next_offset else { break };
+                offset = next;
             }
         }
     }
