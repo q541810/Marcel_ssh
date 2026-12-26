@@ -22,6 +22,7 @@ export class MarkdownRenderManager {
   private current = new Map<symbol, Request>();
   private pending = new Map<symbol, Request>();
   private running: Request | null = null;
+  private previous: { id: number; owner: symbol; text: string; tree: MarkdownTree } | null = null;
   private timeout: ReturnType<typeof setTimeout> | undefined;
   private idle: ReturnType<typeof setTimeout> | undefined;
   private cacheExpiry: ReturnType<typeof setTimeout> | undefined;
@@ -91,6 +92,7 @@ export class MarkdownRenderManager {
     }
     this.worker = null;
     this.running = null;
+    this.previous = null;
   }
 
   private fail() {
@@ -118,7 +120,8 @@ export class MarkdownRenderManager {
     this.running = next;
     this.timeout = setTimeout(() => this.fail(), 15000);
     try {
-      this.worker.postMessage({ id: next.id, text: next.text });
+      const previousId = this.previous?.owner === next.owner ? this.previous.id : undefined;
+      this.worker.postMessage({ id: next.id, text: next.text, previousId });
     } catch {
       this.fail();
     }
@@ -129,17 +132,32 @@ export class MarkdownRenderManager {
     if (!running || response.id !== running.id) return;
     clearTimeout(this.timeout);
     this.running = null;
+    const previous = this.previous;
+    this.previous = null;
     const latest = this.current.get(running.owner);
     if (latest === running) this.current.delete(running.owner);
     // Append-only streams can display completed prefixes while the next snapshot parses.
     // Replacements/rollback must never resurrect an obsolete response.
     if (latest && (latest.text === running.text || latest.text.startsWith(running.text))) {
+      let tree = 'tree' in response ? response.tree : null;
+      if ('reuse' in response && response.reuse && tree) {
+        const count = response.reuse;
+        tree = previous?.owner === running.owner && count <= previous.tree.children.length
+          ? { ...tree, children: previous.tree.children.slice(0, count).concat(tree.children) }
+          : null;
+      }
+      if (tree) {
+        this.previous = { id: running.id, owner: running.owner, text: running.text, tree };
+        // 一条长回答不断追加时，旧快照已由新树取代，不占用其他消息的滚动缓存。
+        if (previous?.owner === running.owner && running.text.startsWith(previous.text)
+          && this.cache.delete(previous.text)) this.cachedCharacters -= previous.text.length;
+      }
       // Keep only settled snapshots; virtual scrolling should not reparse recently read text.
       // Bound both entries and source size rather than retaining an entire conversation's ASTs.
-      if ('tree' in response && latest.text === running.text && running.text.length <= 150000) {
+      if (tree && latest.text === running.text && running.text.length <= 150000) {
         if (this.cache.has(running.text)) this.cachedCharacters -= running.text.length;
         this.cache.delete(running.text);
-        this.cache.set(running.text, response.tree);
+        this.cache.set(running.text, tree);
         this.cachedCharacters += running.text.length;
         while (this.cache.size > 24 || this.cachedCharacters > 150000) {
           const oldest = this.cache.keys().next().value!;
@@ -147,7 +165,7 @@ export class MarkdownRenderManager {
           this.cachedCharacters -= oldest.length;
         }
       }
-      latest.deliver('tree' in response ? response.tree : null, running.text);
+      latest.deliver(tree, running.text);
     }
     this.pump();
     this.scheduleIdleCleanup();

@@ -1,9 +1,10 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { MarkdownRenderManager } from './markdownRenderManager';
-import type { MarkdownRequest, MarkdownResponse, MarkdownTree } from './markdownProcessor';
+import { createMarkdownParser, parseMarkdown, type MarkdownRequest, type MarkdownResponse, type MarkdownTree } from './markdownProcessor';
 
 const tree: MarkdownTree = { type: 'root', children: [] };
 class FakeWorker {
+  parse = createMarkdownParser();
   onmessage: ((event: MessageEvent<MarkdownResponse>) => void) | null = null;
   onerror: ((event: ErrorEvent) => void) | null = null;
   onmessageerror: ((event: MessageEvent) => void) | null = null;
@@ -11,6 +12,13 @@ class FakeWorker {
   terminate = vi.fn();
   finish(index = this.postMessage.mock.calls.length - 1) {
     this.onmessage?.({ data: { id: this.postMessage.mock.calls[index][0].id, tree } } as MessageEvent<MarkdownResponse>);
+  }
+  parseLatest() {
+    const calls = this.postMessage.mock.calls;
+    const response = structuredClone(this.parse(calls[calls.length - 1][0]));
+    this.onmessage?.({ data: response } as MessageEvent<MarkdownResponse>);
+    if (!('tree' in response)) throw new Error('Markdown parser failed');
+    return response;
   }
 }
 let worker: FakeWorker;
@@ -26,6 +34,93 @@ afterEach(() => {
 });
 
 describe('Markdown worker coordination', () => {
+  it('连续追加只传回尾部，已完成的代码复用原节点，滚回仍拿到整条回答', () => {
+    const owner = Symbol();
+    const deliver = vi.fn();
+    const start = '```ts\nconst value = 42;\n```\n\n答';
+    manager.request(owner, start, deliver);
+    worker.parseLatest();
+    const first = deliver.mock.calls[0][0] as MarkdownTree;
+    manager.request(owner, start + '案', deliver);
+    const tail = worker.parseLatest();
+    expect(tail.reuse).toBe(2);
+    expect(tail.tree).toEqual(parseMarkdown('答案'));
+    const next = deliver.mock.calls[1][0] as MarkdownTree;
+    expect(next.children[0]).toBe(first.children[0]);
+    expect(next).toEqual(parseMarkdown(start + '案'));
+    manager.request(Symbol(), start + '案', deliver);
+    expect(deliver).toHaveBeenLastCalledWith(next, start + '案');
+    expect(worker.postMessage).toHaveBeenCalledTimes(2);
+  });
+
+  it('多个面板交替、取消、替换、重启线程后不借用其他快照的节点', () => {
+    const a = Symbol();
+    const b = Symbol();
+    const deliver = vi.fn();
+    const text = '开头\n\n结尾';
+    manager.request(a, text, deliver);
+    manager.request(b, text + 'B', deliver);
+    worker.parseLatest();
+    expect(worker.parseLatest().reuse).toBe(0);
+    manager.request(b, text + 'B追加', deliver)();
+    manager.request(a, text + 'B追加2', deliver);
+    worker.parseLatest();
+    expect(deliver).toHaveBeenCalledTimes(2);
+    expect(worker.parseLatest().reuse).toBe(0);
+    manager.request(a, '替换\n\n尾', deliver);
+    expect(worker.parseLatest().reuse).toBe(0);
+    vi.advanceTimersByTime(5000);
+    manager.request(a, '替换\n\n尾部', deliver);
+    expect(worker.parseLatest().reuse).toBe(0);
+    expect(deliver).toHaveBeenLastCalledWith(parseMarkdown('替换\n\n尾部'), '替换\n\n尾部');
+  });
+
+  it('同一条流的旧快照不挤掉其他已阅读消息的滚动缓存', () => {
+    manager.request(Symbol(), '已读', vi.fn());
+    worker.parseLatest();
+    const owner = Symbol();
+    for (let i = 1; i <= 30; i++) {
+      manager.request(owner, '开头\n\n' + '答'.repeat(i), vi.fn());
+      worker.parseLatest();
+    }
+    const remount = vi.fn();
+    manager.request(Symbol(), '已读', remount);
+    expect(remount).toHaveBeenCalledWith(parseMarkdown('已读'), '已读');
+  });
+
+  it('含行内 HTML 的节点不复用已被 react-markdown 转义的版本', () => {
+    const owner = Symbol();
+    const start = '示例 <b>原文</b>\n\n继续';
+    manager.request(owner, start, vi.fn());
+    worker.parseLatest();
+    manager.request(owner, start + '回答', vi.fn());
+    expect(worker.parseLatest().reuse).toBe(0);
+  });
+
+  it.each([
+    ['[文件][id]\n\n说明', '\n\n[id]', ': remote:/etc/config'],
+    ['脚注[^1]\n\n内容', '\n\n[^1]: 末尾', '\n\n    续行'],
+    ['示例\n\n```js\nconst a = 1;', '\n\nconst b = 2;', '\n```\n\n继续', '输出'],
+    ['列表\n\n- [x] 已做', '\n\n- [ ] 待做', '\n  - 子项', '\n\n    内容'],
+    ['表格\n\nA | B', '\n- | -', '\n1 | 2', '\n\n标题', '\n==='],
+    ['    缩进代码\n\n-', '\n<!--注释', '\n\n-->'],
+    ['正文\n\n<script>', '\n\nalert(1)', '</script>\n\n正常', '文本'],
+    ['\\(x\\)\n\n公式', '\n\n\\[y', '\\]', ' 尾部', '\n\n$$\nz', '\n$$'],
+    ['https://example.com/（说明）\n\n尾', '部', '\n\n更多'],
+    ['标题\r\n\r\n> 引用', '\r\n>\r\n> 继续', '\r\n\r\n完成'],
+    ['段落\n\n\uFEFF# 标题', '\n\n后文', '继续'],
+  ])('每次追加的中间结果和完整解析一致 %j', (...parts) => {
+    const owner = Symbol();
+    const deliver = vi.fn();
+    let text = '';
+    for (const part of parts) {
+      text += part;
+      manager.request(owner, text, deliver);
+      worker.parseLatest();
+      expect(deliver).toHaveBeenLastCalledWith(parseMarkdown(text), text);
+    }
+  });
+
   it('阅读已渲染的对话时释放空闲线程，短暂滚回仍命中缓存，久置后重新解析', () => {
     const first = vi.fn();
     manager.request(Symbol(), 'shown', first);
