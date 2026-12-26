@@ -143,12 +143,14 @@ pub(super) async fn upload_image_rows(
     device: &str,
     rows: &[(String, Vec<String>)],
     read: impl Fn(&str) -> Result<Vec<u8>, String>,
+    on_upload: impl FnOnce(),
     mut save: impl FnMut(&str, &str) -> Result<(), AppError>,
 ) -> Result<(), AppError> {
     // 普通图片至多并发后端允许的数量。密文累计到 8 MiB 就先发本批，
     // 避免一次把所有大图读进内存。最后一张可超过这个值，不限制单图大小。
     const WINDOW_BYTES: usize = 8 * 1024 * 1024;
     let parallel = backend.parallel_writes().max(1);
+    let mut on_upload = Some(on_upload);
     let mut images = image_paths(rows).peekable();
     let mut entries = Vec::new();
     while images.peek().is_some() {
@@ -174,6 +176,12 @@ pub(super) async fn upload_image_rows(
         }
 
         // 某一张失败也等其余 PUT 完整收尾。只登记已成功的，重试不用重传这些图片。
+        // 仅本机缺图、已上传或全部去重时，不报告上传。
+        if !batch.is_empty() {
+            if let Some(started) = on_upload.take() {
+                started();
+            }
+        }
         let writes = batch.into_iter().map(|(name, sealed)| async move {
             let result = backend.put(&blob_path(device, &name), &sealed).await;
             (name, result)
@@ -367,6 +375,7 @@ mod tests {
             "dev",
             &rows,
             read_image,
+            || {},
             |id, json| {
                 saved.push((
                     id.to_owned(),
@@ -424,6 +433,7 @@ mod tests {
             "dev",
             &rows,
             read_image,
+            || {},
             |id, _| {
                 saved.push(id.to_owned());
                 Ok(())
@@ -448,6 +458,7 @@ mod tests {
             "dev",
             &rows[1..],
             read_image,
+            || {},
             |id, json| {
                 assert_eq!(id, "second");
                 assert_eq!(

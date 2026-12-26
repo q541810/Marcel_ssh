@@ -2008,6 +2008,11 @@ export interface StreamStatus {
 export interface SyncStatus {
   enabled: boolean;
   state: SyncState;
+  /** 本轮当前阶段与开始时间。中途打开设置也能看到已等待多久。 */
+  activity?: {
+    phase: 'preparing' | 'uploading' | 'checking' | 'downloading' | 'applying';
+    startedAtMs: number;
+  };
   lastSyncAt: string | null;
   lastError: string | null;
   pendingCount: number;

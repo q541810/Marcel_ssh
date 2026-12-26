@@ -36,6 +36,24 @@ pub enum SyncState {
     NeedsConfirm,
 }
 
+/// 当前步骤仅供界面展示，不入同步账本。总量未知时不伪造百分比。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum SyncPhase {
+    Preparing,
+    Uploading,
+    Checking,
+    Downloading,
+    Applying,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SyncActivity {
+    pub phase: SyncPhase,
+    pub started_at_ms: u64,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HeldSummary {
     pub source: String,
@@ -63,6 +81,8 @@ pub struct StreamStatus {
 pub struct SyncStatus {
     pub enabled: bool,
     pub state: SyncState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub activity: Option<SyncActivity>,
     pub last_sync_at: Option<String>,
     pub last_error: Option<String>,
     pub pending_count: usize,
@@ -86,6 +106,7 @@ impl SyncStatus {
         SyncStatus {
             enabled: false,
             state: SyncState::Off,
+            activity: None,
             last_sync_at: None,
             last_error: None,
             pending_count: 0,
@@ -207,6 +228,7 @@ mod tests {
         let status = SyncStatus {
             enabled: true,
             state: SyncState::NeedsConfirm,
+            activity: None,
             remote_listening: true,
             last_sync_at: Some("2026-10-30T00:00:00Z".into()),
             last_error: None,

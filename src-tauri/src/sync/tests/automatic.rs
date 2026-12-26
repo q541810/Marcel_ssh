@@ -3,6 +3,91 @@
 use super::*;
 use crate::sync::backends::RemoteUpdates;
 
+#[tokio::test]
+async fn pending_images_show_uploading_while_the_blob_is_in_flight() {
+    use crate::sync::types::SyncPhase;
+    let backend = Arc::new(ProbingBackend::new(MemoryStorage::new(), 4));
+    let mut a = Dev::new_with_backend("A", backend.clone(), &new_clock(), Platform::Desktop).await;
+    a.create().await;
+    a.enable_conv_tier().await;
+    let id = a.new_chat("图片进度", 0);
+    crate::image_store::init(&std::env::temp_dir().join("marcel-test-images-sync"));
+    for (i, kind) in [RoundKind::Local, RoundKind::Full].into_iter().enumerate() {
+        let path = crate::image_store::save_image_bytes(&id, "image", i, &[i as u8]).unwrap();
+        let images = serde_json::to_string(&[path]).unwrap();
+        a.conv()
+            .save_message_with_images(
+                &id,
+                "user",
+                "图片",
+                "2026-01-02T00:00:00Z",
+                None,
+                None,
+                Some(&images),
+            )
+            .unwrap();
+        let events = a.events.clone();
+        events.statuses.lock().clear();
+        *backend.on_blob_put.lock() = Some(Box::new(move || {
+            let events = events.statuses.lock();
+            let current = events.last().expect("传图前必须报告阶段");
+            assert_eq!(current.state, SyncState::Syncing);
+            assert_eq!(current.activity.unwrap().phase, SyncPhase::Uploading);
+        }));
+        a.engine.run_round(kind).await.unwrap();
+        assert!(backend.on_blob_put.lock().is_none());
+        assert_eq!(
+            a.events.statuses.lock().last().unwrap().state,
+            SyncState::Idle
+        );
+    }
+    crate::image_store::delete_conversation_images(&id);
+}
+
+#[tokio::test]
+async fn sync_activity_distinguishes_checking_from_a_transfer_and_clears_on_error() {
+    let (mut a, mut b, cloud) = paired_and_synced().await;
+    // 加入时 A 还会合并 B 的初始配置。先让 B 接收完最后一次合并。
+    b.sync().await;
+    a.sync().await;
+    b.sync().await;
+    let phases = || {
+        b.events
+            .statuses
+            .lock()
+            .iter()
+            .filter_map(|s| {
+                let status = serde_json::to_value(s).unwrap();
+                if s.state != SyncState::Syncing {
+                    assert!(status["activity"].is_null());
+                    return None;
+                }
+                assert!(status["activity"]["startedAtMs"].is_u64());
+                Some(status["activity"]["phase"].as_str().unwrap().to_owned())
+            })
+            .collect::<Vec<_>>()
+    };
+    b.events.statuses.lock().clear();
+    b.engine.run_round(RoundKind::Full).await.unwrap();
+    let idle = phases();
+    assert_eq!(idle, ["preparing", "checking"]);
+    b.events.statuses.lock().clear();
+    a.add_conn("new-server", "new", "1.1.1.1", "root").await;
+    a.sync().await;
+    b.engine.run_round(RoundKind::Full).await.unwrap();
+    let changed = phases();
+    assert!(changed.iter().any(|p| p == "downloading"));
+    assert!(changed.iter().any(|p| p == "applying"));
+    b.events.statuses.lock().clear();
+    cloud.fail_next_n(
+        crate::sync::storage::StorageError::Network("断网".into()),
+        3,
+    );
+    assert!(b.engine.run_round(RoundKind::Full).await.is_err());
+    assert!(phases().iter().any(|p| p == "checking"));
+    assert_eq!(b.status().state, SyncState::Error);
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn remote_notices_only_wake_enabled_streams_and_stop_with_sync() {
     use crate::sync::store::StreamName;

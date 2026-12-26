@@ -27,6 +27,13 @@ function useNow(intervalMs: number): Date {
   return now;
 }
 
+function PhaseElapsed({ startedAtMs }: { startedAtMs: number }) {
+  const now = useNow(1000);
+  const seconds = Math.floor((now.getTime() - startedAtMs) / 1000);
+  if (seconds < 1) return null;
+  return <span className="text-meta font-normal tabular-nums text-fg-tertiary">已用 {seconds} 秒</span>;
+}
+
 function StatusBlock({ variant, status, now }: { variant: SyncVariant; status: SyncStatus; now: Date }) {
   const syncNow = useSyncStore((s) => s.syncNow);
   const syncingNow = useSyncStore((s) => s.syncingNow);
@@ -51,9 +58,12 @@ function StatusBlock({ variant, status, now }: { variant: SyncVariant; status: S
 
   return (
     <div className="space-y-3">
-      <div className="flex items-center gap-2 text-body font-medium text-fg" aria-live="polite">
+      <div className="flex flex-wrap items-center gap-2 text-body font-medium text-fg">
         <StatusDot tone={view.tone} />
-        <span>{view.title}</span>
+        <span aria-live="polite">{view.title}</span>
+        {status.state === 'syncing' && status.activity && (
+          <PhaseElapsed key={status.activity.startedAtMs} startedAtMs={status.activity.startedAtMs} />
+        )}
       </div>
       {view.detail && (
         <p className={`text-meta leading-relaxed ${view.tone === 'error' ? 'text-red-300' : 'text-fg-secondary'}`}>

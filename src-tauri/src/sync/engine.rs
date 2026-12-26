@@ -46,10 +46,11 @@ use super::store::{Cursor, LedgerFiles, StreamName};
 use super::streams::{
     seal_stream_file, BackendStreamRemote, ConfigStreamDriver, SnapshotApplied, StreamApplied,
     StreamDriver, StreamDriverContext, StreamDriverFactory, StreamFileKind, StreamProgress,
-    StreamSnapshotLayout,
+    StreamReporter, StreamSnapshotLayout, StreamUpdate,
 };
 use super::types::{
-    HeldSummary, JoinStrategy, StreamStatus, SyncCreateResult, SyncDevice, SyncState, SyncStatus,
+    HeldSummary, JoinStrategy, StreamStatus, SyncActivity, SyncCreateResult, SyncDevice, SyncPhase,
+    SyncState, SyncStatus,
 };
 use crate::config::connections::ConnectionStore;
 use crate::config::keychain::SecretSlot;
@@ -249,7 +250,6 @@ pub struct SyncEngine {
     dk: Option<DataKey>,
     needs_upgrade: bool,
     last_error: Option<String>,
-    syncing: bool,
     /// 上一次发布给前端的状态（没变就不再发）。
     last_published: Option<SyncStatus>,
     /// 加入同步时连接去重产生的 id 改写表（本机 id → 云端 id）。
@@ -305,7 +305,6 @@ impl SyncEngine {
             dk: None,
             needs_upgrade: false,
             last_error: None,
-            syncing: false,
             last_published: None,
             join_remap: BTreeMap::new(),
             stream_errors: BTreeMap::new(),
@@ -315,7 +314,7 @@ impl SyncEngine {
             follow_up: false,
             transferred: false,
         };
-        engine.refresh_view();
+        engine.refresh_view(engine.status());
         engine
     }
 
@@ -354,13 +353,22 @@ impl SyncEngine {
         }
     }
 
+    // 长操作由驱动直接更新共享视图。引擎也从这里取阶段，避免回调和轮次各计时一次。
+    fn activity(&self) -> Option<SyncActivity> {
+        self.view.status.read().activity
+    }
+
     pub fn status(&self) -> SyncStatus {
+        self.status_with_activity(self.activity())
+    }
+
+    fn status_with_activity(&self, activity: Option<SyncActivity>) -> SyncStatus {
         let l = &self.ledger;
         if !l.enabled() {
             return SyncStatus::off();
         }
         let held = self.held_summary();
-        let state = if self.syncing {
+        let state = if activity.is_some() {
             SyncState::Syncing
         } else if !held.is_empty() {
             SyncState::NeedsConfirm
@@ -371,32 +379,32 @@ impl SyncEngine {
         } else {
             SyncState::Idle
         };
+        // pending 会查对话库。每次推送只读一遍，合计和各档共用同一份结果。
+        let mut pending_count = held.iter().map(|h| h.count).sum::<usize>();
         let streams = StreamName::ALL
             .iter()
             .copied()
-            .map(|name| StreamStatus {
-                key: name.as_str().to_string(),
-                tier: tier_key(name.tier()).to_string(),
-                pending: self.stream_pending(name),
-                last_error: self.stream_errors.get(&name).cloned(),
-                progress: self.stream_progress.get(&name).cloned(),
+            .map(|name| {
+                let pending = self.stream_pending(name);
+                if l.st.stream_enabled(name) {
+                    pending_count += pending;
+                }
+                StreamStatus {
+                    key: name.as_str().to_string(),
+                    tier: tier_key(name.tier()).to_string(),
+                    pending,
+                    last_error: self.stream_errors.get(&name).cloned(),
+                    progress: self.stream_progress.get(&name).cloned(),
+                }
             })
             .collect();
-        // 配置流按 op 数；二、三期的流问各自的工厂（关着的流不数——它本来就不上传）。
-        let tier_pending: usize = StreamName::ALL
-            .iter()
-            .copied()
-            .filter(|n| *n != StreamName::Config && self.ledger.st.stream_enabled(*n))
-            .map(|n| self.stream_pending(n))
-            .sum();
         SyncStatus {
             enabled: true,
             state,
+            activity,
             last_sync_at: l.st.last_sync_at.clone(),
             last_error: self.last_error.clone(),
-            pending_count: l.outbox.len()
-                + tier_pending
-                + held.iter().map(|h| h.count).sum::<usize>(),
+            pending_count,
             device_id: Some(l.st.device_id.clone()),
             device_name: Some(l.st.device_name.clone()),
             storage: l.st.storage.clone(),
@@ -434,16 +442,23 @@ impl SyncEngine {
 
     /// 把状态 / 设备 / 存储配置同步给共享视图并（有变化时）通知前端。
     fn publish(&mut self) {
-        let status = self.status();
-        self.refresh_view();
-        if self.last_published.as_ref() != Some(&status) {
+        self.publish_activity(self.activity());
+    }
+
+    fn publish_activity(&mut self, activity: Option<SyncActivity>) {
+        let status = self.status_with_activity(activity);
+        // 纯图片上传可能只经回调发过忙碌状态，结束时也必须通知界面收起。
+        let changed =
+            self.last_published.as_ref() != Some(&status) || *self.view.status.read() != status;
+        self.refresh_view(status.clone());
+        if changed {
             self.deps.events.status(&status);
             self.last_published = Some(status);
         }
     }
 
-    fn refresh_view(&self) {
-        *self.view.status.write() = self.status();
+    fn refresh_view(&self, status: SyncStatus) {
+        *self.view.status.write() = status;
         *self.view.storage.write() = self.ledger.st.storage.clone();
         *self.view.devices.write() = self.device_list();
     }
@@ -491,10 +506,13 @@ impl SyncEngine {
         self.ledger.flush(&self.files)
     }
 
-    fn set_syncing(&mut self, on: bool) {
-        if self.syncing != on {
-            self.syncing = on;
-            self.publish();
+    fn set_phase(&mut self, phase: SyncPhase) {
+        if self.activity().map(|a| a.phase) != Some(phase) {
+            self.stream_progress.clear();
+            self.publish_activity(Some(SyncActivity {
+                phase,
+                started_at_ms: self.now_ms(),
+            }));
         }
     }
 
@@ -592,7 +610,7 @@ impl SyncEngine {
             return Ok(());
         }
         let result = self.round_inner(kind).await;
-        self.syncing = false;
+        self.stream_progress.clear();
         match &result {
             Ok(()) => {
                 self.last_error = None;
@@ -604,7 +622,7 @@ impl SyncEngine {
             Err(e) => self.last_error = Some(plain_error(e)),
         }
         let flushed = self.flush();
-        self.publish();
+        self.publish_activity(None);
         match (result, flushed) {
             (Err(e), _) => Err(e),
             (Ok(()), Err(e)) => Err(e),
@@ -629,6 +647,10 @@ impl SyncEngine {
         self.pending_segments.clear();
         self.follow_up = false;
         self.transferred = false;
+        // 纯本机轮次可能根本不碰网络，等有待传数据再通知界面。
+        if kind != RoundKind::Local {
+            self.set_phase(SyncPhase::Preparing);
+        }
         self.build_drivers(None);
 
         let enabled: Vec<StreamName> = StreamName::ALL
@@ -651,7 +673,6 @@ impl SyncEngine {
             }
         }
         self.ledger.flush(&self.files)?;
-        self.publish();
         if !failed.is_empty() && kind == RoundKind::Local {
             return Err(self.round_error(&enabled, &failed, &soft_errors));
         }
@@ -660,6 +681,9 @@ impl SyncEngine {
             return Ok(()); // 本机改动被扣下了 / 根本没有：不碰网络
         }
 
+        if self.has_pending_work() {
+            self.set_phase(SyncPhase::Uploading);
+        }
         let backend = self.ensure_backend()?;
         let dk = self.data_key()?;
         // 驱动是在拿到 DK / 后端之前构造的（`build_drivers`），这里补齐：不然需要 DK 的活
@@ -668,7 +692,6 @@ impl SyncEngine {
             driver.set_data_key(&dk);
             driver.set_backend(backend.clone());
         }
-        self.set_syncing(true);
 
         // 2. 上传：每条开着的流把自己的待上传队列写成段。
         for name in &enabled {
@@ -697,9 +720,17 @@ impl SyncEngine {
                 !failed.contains(n) && (*n == StreamName::Config || self.drivers.contains_key(n))
             })
             .collect();
+        self.set_phase(SyncPhase::Checking);
         let mut dirs = list_round(&backend, &self.ledger.st, &pulling, targets.as_ref()).await;
         for name in &pulling {
             let listings = dirs.remove(name).expect("拉取前已登记");
+            if listings
+                .iter()
+                .flatten()
+                .any(|files| files.snapshot.is_some() || !files.segments.is_empty())
+            {
+                self.set_phase(SyncPhase::Downloading);
+            }
             match self.pull_stream(*name, &backend, &dk, listings).await {
                 Ok(report) => {
                     self.transferred |= report.received;
@@ -730,6 +761,18 @@ impl SyncEngine {
             }
         }
         self.needs_upgrade = needs_upgrade;
+        self.stream_progress.clear();
+        if self
+            .activity()
+            .is_some_and(|a| a.phase == SyncPhase::Downloading)
+            || self
+                .deps
+                .adapters
+                .iter()
+                .any(|a| self.ledger.needs_apply(a.key()))
+        {
+            self.set_phase(SyncPhase::Applying);
+        }
 
         // 4. 落地：把已吸收的远端改动写进本机（配置流在自己的写者锁内先捕获再对齐）。
         //
@@ -897,23 +940,42 @@ impl SyncEngine {
     ///
     /// 为什么不走 `self.stream_progress`：一轮同步可能跑几分钟，等轮末 `publish()` 才更新的话
     /// 界面上的「正在同步对话 N / M」会一直停在 0，直到全部落完才跳到 N/N。
-    fn progress_reporter(&self) -> Arc<dyn Fn(StreamName, StreamProgress) + Send + Sync> {
+    fn progress_reporter(&self) -> StreamReporter {
         let view = self.view.clone();
         let events = self.deps.events.clone();
-        Arc::new(move |name: StreamName, p: StreamProgress| {
+        let now_ms = self.deps.now_ms.clone();
+        Arc::new(move |update| {
+            let (phase, progress) = match update {
+                StreamUpdate::Phase(phase) => (phase, None),
+                StreamUpdate::Progress(name, phase, p) => (phase, Some((name, p))),
+            };
             let status = {
                 let mut status = view.status.write();
-                match status.streams.iter_mut().find(|s| s.key == name.as_str()) {
-                    Some(stream) => stream.progress = Some(p),
-                    // 首轮同步时 `status.streams` 还可能是空的（还没 publish 过）：
-                    // 补一条最小条目，别让中途进度被吞掉。
-                    None => status.streams.push(crate::sync::types::StreamStatus {
-                        key: name.as_str().to_string(),
-                        tier: crate::sync::engine::tier_key(name.tier()).to_string(),
-                        pending: 0,
-                        last_error: None,
-                        progress: Some(p),
-                    }),
+                if status.activity.map(|a| a.phase) != Some(phase) {
+                    status.state = SyncState::Syncing;
+                    status.activity = Some(SyncActivity {
+                        phase,
+                        started_at_ms: now_ms(),
+                    });
+                    for stream in &mut status.streams {
+                        stream.progress = None;
+                    }
+                } else if progress.is_none() {
+                    return;
+                }
+                if let Some((name, p)) = progress {
+                    if let Some(stream) = status.streams.iter_mut().find(|s| s.key == name.as_str())
+                    {
+                        stream.progress = Some(p);
+                    } else {
+                        status.streams.push(StreamStatus {
+                            key: name.as_str().to_string(),
+                            tier: tier_key(name.tier()).to_string(),
+                            pending: 0,
+                            last_error: None,
+                            progress: Some(p),
+                        });
+                    }
                 }
                 status.clone()
             };
@@ -923,7 +985,11 @@ impl SyncEngine {
 
     fn report_progress(&mut self, name: StreamName, progress: StreamProgress) {
         self.stream_progress.insert(name, progress.clone());
-        (self.progress_reporter())(name, progress);
+        (self.progress_reporter())(StreamUpdate::Progress(
+            name,
+            SyncPhase::Downloading,
+            progress,
+        ));
     }
 
     fn config_driver(&mut self, dk: Option<DataKey>) -> ConfigStreamDriver<'_> {
@@ -971,6 +1037,10 @@ impl SyncEngine {
         backend: &Arc<dyn Backend>,
         dk: &DataKey,
     ) -> Result<(), AppError> {
+        // 落地过程中也可能产生需要补传的本机改动。
+        if self.activity().is_some() && self.has_pending_work() {
+            self.set_phase(SyncPhase::Uploading);
+        }
         if name == StreamName::Config {
             let mut driver = self.config_driver(Some(dk.clone()));
             let pending = driver.has_pending();
@@ -1064,6 +1134,7 @@ impl SyncEngine {
             } = listing.map_err(storage_err)?;
 
             if let Some(latest) = snapshot {
+                self.set_phase(SyncPhase::Downloading);
                 let remote =
                     BackendStreamRemote::new(backend.clone(), dk.clone(), device.clone(), name);
                 let outcome = self
@@ -2032,7 +2103,6 @@ impl SyncEngine {
         self.dk = None;
         self.needs_upgrade = false;
         self.last_error = None;
-        self.syncing = false;
         self.join_remap.clear();
         self.drivers.clear();
         self.pending_segments.clear();

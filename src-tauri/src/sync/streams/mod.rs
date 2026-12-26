@@ -109,6 +109,14 @@ pub enum SnapshotApplied {
     Unsupported,
 }
 
+/// 驱动在长操作中及时报告真实阶段或已落地的状态，不等整轮成功。
+pub enum StreamUpdate {
+    Phase(super::types::SyncPhase),
+    Progress(StreamName, super::types::SyncPhase, StreamProgress),
+}
+
+pub type StreamReporter = Arc<dyn Fn(StreamUpdate) + Send + Sync>;
+
 /// `sync_status.streams[].progress`（契约第 8 节）。
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -441,7 +449,7 @@ pub struct StreamDriverContext {
     pub now_ms: Arc<dyn Fn() -> u64 + Send + Sync>,
     /// 长操作（分包快照）中途报告进度。引擎给的是一个直接更新共享视图 + 发事件的闭包
     /// ——否则一轮同步跑几分钟，界面上的「正在同步对话 N / M」永远停在 0。
-    pub progress: Option<Arc<dyn Fn(StreamName, StreamProgress) + Send + Sync>>,
+    pub progress: Option<StreamReporter>,
 }
 
 impl std::fmt::Debug for StreamDriverContext {

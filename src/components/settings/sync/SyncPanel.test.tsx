@@ -233,6 +233,7 @@ afterEach(async () => {
   // 弹层退场 / 机密收起各有 ~400ms 的卸载兜底定时器，等它们走完再拆，免得在测试之外更新状态。
   await flush(450);
   act(() => root.unmount());
+  vi.useRealTimers();
   container.remove();
   document.body.innerHTML = '';
 });
@@ -460,6 +461,30 @@ describe.each<SyncVariant>(['desktop', 'mobile'])('SyncPanel（%s）', (variant)
       mount(variant);
       await flush();
     }
+
+    it('打开面板能看到远端检查已等多久，真正传输后切换阶段，完成即收起', async () => {
+      vi.useFakeTimers({ toFake: ['Date', 'setInterval', 'clearInterval'] });
+      const s = status({
+        state: 'syncing',
+        activity: { phase: 'checking', startedAtMs: Date.now() - 12_000 },
+      });
+      await mountEnabled(s);
+      expect(bodyText()).toContain('正在检查其他设备的更新');
+      expect(bodyText()).toContain('已用 12 秒');
+      expect(findButton('立即同步').disabled).toBe(true);
+      act(() => { vi.advanceTimersByTime(1000); });
+      expect(bodyText()).toContain('已用 13 秒');
+      act(() => {
+        useSyncStore.setState({
+          status: { ...s, activity: { phase: 'downloading', startedAtMs: Date.now() } },
+        });
+      });
+      expect(bodyText()).toContain('正在下载更新');
+      expect(bodyText()).not.toContain('已用 13 秒');
+      act(() => useSyncStore.setState({ status: status({ lastSyncAt: s.lastSyncAt }) }));
+      expect(bodyText()).not.toContain('正在下载更新');
+      expect(findButton('立即同步').disabled).toBe(false);
+    });
 
     it('SSH 仅在监听成功时显示主动通知，断线或旧版后端仍可正常同步', async () => {
       const s = status({ storage: { kind: 'sftp', connectionId: 'c1', root: 'sync' } });

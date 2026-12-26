@@ -3300,7 +3300,26 @@ async fn a_multipart_checkpoint_resumes_only_missing_parts_after_a_restart() {
 
     c.rebuild_engine("1.12.0", Vec::new());
     cloud.clear_calls();
+    c.events.statuses.lock().clear();
     c.sync().await;
+    let mut seen = Vec::new();
+    for status in c.events.statuses.lock().iter() {
+        for p in status.streams.iter().filter_map(|s| s.progress.as_ref()) {
+            let phase = match p.label.as_str() {
+                "正在校验对话快照" | "正在校验并写入对话" => {
+                    super::types::SyncPhase::Applying
+                }
+                "正在下载对话快照" => super::types::SyncPhase::Downloading,
+                _ => continue,
+            };
+            assert_eq!(status.activity.map(|a| a.phase), Some(phase), "{}", p.label);
+            seen.push(p.label.clone());
+        }
+    }
+    for label in ["正在校验对话快照", "正在下载对话快照", "正在校验并写入对话"]
+    {
+        assert!(seen.iter().any(|s| s == label), "{label}");
+    }
     // enable_tier 已经成功开关过，失败重试由自动 Full 轮负责；重复 enable 不会强制跑一轮。
     c.enable_conv_tier().await;
     let calls = cloud.calls();
@@ -3454,6 +3473,7 @@ struct ProbingBackend {
     max_lists: std::sync::atomic::AtomicUsize,
     updates: Option<tokio::sync::watch::Sender<super::backends::RemoteUpdates>>,
     batch: Mutex<Option<Vec<Vec<u8>>>>,
+    on_blob_put: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     /// 读它一律当不存在。
     swallowed: Mutex<Option<String>>,
 }
@@ -3468,6 +3488,7 @@ impl ProbingBackend {
             max_lists: std::sync::atomic::AtomicUsize::new(0),
             updates: None,
             batch: Mutex::new(None),
+            on_blob_put: Mutex::new(None),
             swallowed: Mutex::new(None),
         }
     }
@@ -3499,6 +3520,12 @@ impl SyncStorage for ProbingBackend {
         got
     }
     async fn put(&self, path: &str, bytes: &[u8]) -> Result<(), super::storage::StorageError> {
+        if path.contains("/blob/") {
+            tokio::task::yield_now().await;
+            if let Some(check) = self.on_blob_put.lock().take() {
+                check();
+            }
+        }
         self.inner.put(path, bytes).await
     }
     async fn delete(&self, path: &str) -> Result<(), super::storage::StorageError> {

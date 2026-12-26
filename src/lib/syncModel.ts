@@ -27,8 +27,16 @@ export interface SyncStatusView {
 /** 最近一次同步出错时，给出错原因配上「会自动重试」的安抚。 */
 const ERROR_FALLBACK = '同步没有成功，原因未知';
 
+const PHASE_TITLES: Record<NonNullable<SyncStatus['activity']>['phase'], string> = {
+  preparing: '正在检查本机改动…',
+  uploading: '正在上传本机改动…',
+  checking: '正在检查其他设备的更新…',
+  downloading: '正在下载更新…',
+  applying: '正在应用更新…',
+};
+
 export function describeSyncStatus(
-  status: Pick<SyncStatus, 'enabled' | 'state' | 'lastSyncAt' | 'lastError' | 'pendingCount'>,
+  status: Pick<SyncStatus, 'enabled' | 'state' | 'activity' | 'lastSyncAt' | 'lastError' | 'pendingCount'>,
   now: Date = new Date(),
 ): SyncStatusView {
   if (!status.enabled || status.state === 'off') {
@@ -36,7 +44,11 @@ export function describeSyncStatus(
   }
   switch (status.state) {
     case 'syncing':
-      return { tone: 'busy', title: '同步中…', detail: null };
+      return {
+        tone: 'busy',
+        title: (status.activity && PHASE_TITLES[status.activity.phase]) ?? '同步中…',
+        detail: null,
+      };
     case 'error':
       return {
         tone: 'error',

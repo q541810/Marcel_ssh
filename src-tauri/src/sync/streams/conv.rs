@@ -52,16 +52,17 @@ use super::super::rows::{
     RowMerge, RowOp, RowTable, SegmentMeta, DEFAULT_MAX_SEGMENT_BYTES,
 };
 use super::super::store::StreamState;
-use super::super::types::{HeldSummary, JoinStrategy};
+use super::super::types::{HeldSummary, JoinStrategy, SyncPhase};
 use super::{
     SnapshotApplied, SnapshotManifest, SnapshotManifestPart, SnapshotPublication, StreamApplied,
     StreamDriver, StreamDriverContext, StreamDriverFactory, StreamFileKind, StreamName,
-    StreamProgress, StreamRemote, StreamSnapshot, StreamSnapshotLayout,
+    StreamProgress, StreamRemote, StreamReporter, StreamSnapshot, StreamSnapshotLayout,
+    StreamUpdate,
 };
-use crate::image_store;
-use crate::data::{atomic_write, atomic_write_bytes};
 use crate::data::DataSourceId;
+use crate::data::{atomic_write, atomic_write_bytes};
 use crate::error::AppError;
+use crate::image_store;
 
 /// 写进段头的流名（契约第 6 节）。
 pub const CONV_STREAM: &str = "conv";
@@ -659,7 +660,7 @@ pub struct ConvStreamDriver {
     backend: Option<Arc<dyn crate::sync::backends::Backend>>,
     /// 长操作中途报告进度的出口（引擎经 `StreamDriverContext::progress` 注入）。
     /// 一轮同步可能跑几分钟，界面上的「正在同步对话 N / M」靠它中途刷新。
-    progress_reporter: Option<Arc<dyn Fn(StreamName, StreamProgress) + Send + Sync>>,
+    progress_reporter: Option<StreamReporter>,
     ui: Arc<RwLock<ConvUiState>>,
 }
 
@@ -835,6 +836,9 @@ impl ConvStreamDriver {
             }
         }
         let mut applied = RowApplied::default();
+        if !groups.is_empty() {
+            self.report_phase(SyncPhase::Applying);
+        }
         for (db_name, ops) in groups {
             let db = self.database(&db_name)?.clone();
             for op in &ops {
@@ -1254,12 +1258,10 @@ impl ConvStreamDriver {
             self.save_state()?;
         }
         let total = manifest.parts.len();
-        self.report_progress(StreamProgress::parts(
-            0,
-            total,
-            "正在校验对话快照",
-            Some((0, staged_bytes)),
-        ));
+        self.report_progress(
+            SyncPhase::Applying,
+            StreamProgress::parts(0, total, "正在校验对话快照", Some((0, staged_bytes))),
+        );
 
         // 重启后先复核磁盘中的包。即使上次写完密文、尚未来得及写 readyParts，也能安全复用。
         // 本轮保留校验时已经解析的行，避免整库重复解密、解压和解析。按包号排序，确保
@@ -1287,12 +1289,15 @@ impl ConvStreamDriver {
         self.save_state()?;
 
         if !missing.is_empty() {
-            self.report_progress(StreamProgress::parts(
-                verified.len(),
-                total,
-                "正在下载对话快照",
-                Some((received, staged_bytes)),
-            ));
+            self.report_progress(
+                SyncPhase::Downloading,
+                StreamProgress::parts(
+                    verified.len(),
+                    total,
+                    "正在下载对话快照",
+                    Some((received, staged_bytes)),
+                ),
+            );
         }
         let downloads = futures::stream::iter(missing.into_iter().map(|part| {
             let path = format!("{dir}/part-{:04}.msync", part.index);
@@ -1320,20 +1325,26 @@ impl ConvStreamDriver {
                 resume.ready_parts.insert(part.index);
             }
             self.save_state()?;
-            self.report_progress(StreamProgress::parts(
-                verified.len(),
-                total,
-                "正在下载对话快照",
-                Some((received, staged_bytes)),
-            ));
+            self.report_progress(
+                SyncPhase::Downloading,
+                StreamProgress::parts(
+                    verified.len(),
+                    total,
+                    "正在下载对话快照",
+                    Some((received, staged_bytes)),
+                ),
+            );
         }
 
-        self.report_progress(StreamProgress::parts(
-            0,
-            total,
-            "正在校验并写入对话",
-            Some((staged_bytes, staged_bytes)),
-        ));
+        self.report_progress(
+            SyncPhase::Applying,
+            StreamProgress::parts(
+                0,
+                total,
+                "正在校验并写入对话",
+                Some((staged_bytes, staged_bytes)),
+            ),
+        );
         let mut grouped: BTreeMap<String, Vec<RowOp>> = BTreeMap::new();
         for parsed in verified.into_values() {
             self.observe_ops(&parsed.ops);
@@ -1380,7 +1391,7 @@ impl ConvStreamDriver {
             Some((staged_bytes, staged_bytes)),
         );
         self.progress = Some(progress.clone());
-        self.report_progress(progress.clone());
+        self.report_progress(SyncPhase::Applying, progress.clone());
         Ok(SnapshotApplied::Complete(StreamApplied {
             changed: !changed_ids.is_empty(),
             conversation_ids: changed_ids,
@@ -1604,11 +1615,13 @@ impl StreamDriver for ConvStreamDriver {
         let mut changed_ids: Vec<String> = Vec::new();
         for part in part_order {
             let path = format!("{dir}/part-{part:04}.msync");
+            self.report_phase(SyncPhase::Downloading);
             let Some(bytes) = remote.get(&path).await? else {
                 return Err(AppError::Other(format!(
                     "对话快照缺少第 {part} 个分包，请让另一台设备重新同步一次。"
                 )));
             };
+            self.report_phase(SyncPhase::Applying);
             let plain = remote.open(StreamFileKind::SnapshotPart, index_seq, Some(part), &bytes)?;
             let applied = self.absorb_segment(&plain)?;
             self.landing.merge(&applied);
@@ -1634,7 +1647,7 @@ impl StreamDriver for ConvStreamDriver {
             };
             self.progress = Some(progress.clone());
             // 立刻推给引擎：前端要看到「正在同步对话 3 / 12」在涨。
-            self.report_progress(progress);
+            self.report_progress(SyncPhase::Applying, progress);
         }
 
         self.snapshot_finished = true;
@@ -1698,15 +1711,22 @@ impl ConvStreamDriver {
             &self.device,
             &rows,
             image_store::read_image_bytes,
+            || self.report_phase(SyncPhase::Uploading),
             |id, json| db.handle.set_synced_images(id, json),
         )
         .await
     }
 
     /// 中途报告进度（没有注入回调时什么都不做：测试里不需要）。
-    fn report_progress(&self, progress: StreamProgress) {
+    fn report_phase(&self, phase: SyncPhase) {
         if let Some(report) = &self.progress_reporter {
-            report(StreamName::Conv, progress);
+            report(StreamUpdate::Phase(phase));
+        }
+    }
+
+    fn report_progress(&self, phase: SyncPhase, progress: StreamProgress) {
+        if let Some(report) = &self.progress_reporter {
+            report(StreamUpdate::Progress(StreamName::Conv, phase, progress));
         }
     }
 }
