@@ -20,9 +20,8 @@ import {
   getStreamState,
   cleanupStreamState,
   setStreamState,
-  type StreamHandler,
 } from '@/stores/agentStreamHandlers';
-import type { AgentMessage, AgentTaskPlan, ToolResultPayload } from '@/lib/types';
+import type { AgentMessage, ToolResultPayload } from '@/lib/types';
 import { useConversationStore } from '@/stores/conversationStore';
 import { useTaskStore } from '@/stores/taskStore';
 import { createDefaultStreamHandler } from '@/stores/storeStreamAdapter';
@@ -1006,6 +1005,63 @@ describe('agentStreamHandlers', () => {
       expect(args?.mode).toBe('wide');
       expect(args?.fragment).toBe('<section><h1>CPU');
       expect(args?.__streaming).toBe(true);
+    });
+
+    it('预览不漏节流期间的内容，后到的标题和模式按原节奏显示，完成时释放游标', () => {
+      const handler = mockHandler({ [convId]: [] });
+      const id = 'preview';
+      const send = (argumentsDelta: string) =>
+        handleToolCallDelta(handler, taskId, convId, { type: 'toolCallDelta', id, argumentsDelta });
+      const args = () => handler._messages[convId][0].toolResult?.arguments;
+      const now = vi.spyOn(Date, 'now').mockReturnValue(1000);
+      try {
+        handleToolCallStart(handler, taskId, convId, { type: 'toolCallStart', id, name: 'render_html' });
+        send('{"fragment":"初');
+        const first = args();
+        expect(first).toEqual({ fragment: '初', __streaming: true });
+        const body = '长内容🙂'.repeat(100);
+        for (let i = 0; i < 200; i++) send(body);
+        send('\\u4f');
+        expect(args()).toBe(first);
+        now.mockReturnValue(1150);
+        send('60","title":"图');
+        const fragment = '初' + body.repeat(200) + '你';
+        expect(args()).toEqual({ fragment, title: '图', __streaming: true });
+        expect(first?.fragment).toBe('初');
+        now.mockReturnValue(1300);
+        send('表","mode":"wide"');
+        expect(args()).toEqual({ fragment, title: '图表', mode: 'wide', __streaming: true });
+        send('}');
+        expect(args()).toEqual({ fragment, title: '图表', mode: 'wide' });
+        expect(getStreamState(taskId).pendingToolCalls.get(id)?.building).toBeUndefined();
+      } finally {
+        now.mockRestore();
+      }
+    });
+
+    it('中途断线后重用调用 ID 不串预览，错误参数不再保留原串并由工具结果收尾', () => {
+      const handler = mockHandler({ [convId]: [] });
+      const id = 'preview';
+      const start = { type: 'toolCallStart', id, name: 'render_html' } as const;
+      const send = (argumentsDelta: string) =>
+        handleToolCallDelta(handler, taskId, convId, { type: 'toolCallDelta', id, argumentsDelta });
+      handleToolCallStart(handler, taskId, convId, start);
+      send('{"title":"旧","fragment":"中断\\u12');
+      const pending = getStreamState(taskId).pendingToolCalls;
+      handleRetrying(handler, taskId, convId, {
+        type: 'retrying', attempt: 2, maxAttempts: 3, delaySecs: 1, lastError: '断开', discardPartial: true,
+      });
+      expect(pending.size).toBe(0);
+      handleToolCallStart(handler, taskId, convId, start);
+      send('{"fragment":"新\\q"}');
+      send(' ');
+      expect(handler._messages[convId][0].toolResult?.arguments).toEqual({ fragment: '新q', __streaming: true });
+      expect(pending.get(id)?.building?.text).toBe('');
+      handleToolResult(handler, taskId, convId, '', makeToolResult({
+        toolCallId: id, toolName: start.name, arguments: { fragment: '定稿' },
+      }));
+      expect(pending.size).toBe(0);
+      expect(handler._messages[convId][0].toolResult?.arguments).toEqual({ fragment: '定稿' });
     });
 
     it('render_html: JSON 完整后走完整 parse，__streaming 标记消失', () => {

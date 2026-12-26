@@ -6,7 +6,7 @@
  * 这让「完整才 JSON.parse 一次」成为可能——否则每个 delta 都要对累计全文
  * parse 一次（Θ(B²)，长参数流式期间全是注定失败的 SyntaxError）。
  *
- * 状态机与上面的词法扫描共享同一套 JSON 规则；只跟踪结构性状态，
+ * 状态机与下面的预览字段扫描共享同一套 JSON 规则；只跟踪结构性状态，
  * 不产出内容。同一规则只此一处实现。
  */
 
@@ -31,8 +31,12 @@ export function createJsonStreamTracker(): JsonStreamTracker {
 
 /** 喂入一段新增字符（按 UTF-16 单元前进；结构性字符都是 ASCII）。 */
 export function feedJsonChunk(tracker: JsonStreamTracker, delta: string): void {
-  if (tracker.broken) return;
-  for (let i = 0; i < delta.length; i++) {
+  if (!tracker.broken) scanStructure(tracker, delta, 0, false);
+}
+
+/** 跳过未选中的一个字符串或容器时，在它的闭合位置立即交还游标。 */
+function scanStructure(tracker: JsonStreamTracker, delta: string, start: number, stopAtEnd: boolean): number {
+  for (let i = start; i < delta.length; i++) {
     const ch = delta[i];
     if (tracker.inString) {
       if (tracker.escape > 0) {
@@ -50,6 +54,7 @@ export function feedJsonChunk(tracker: JsonStreamTracker, delta: string): void {
         tracker.escape = 1;
       } else if (ch === '"') {
         tracker.inString = false;
+        if (stopAtEnd && tracker.depth === 0) return i + 1;
       }
       continue;
     }
@@ -60,13 +65,15 @@ export function feedJsonChunk(tracker: JsonStreamTracker, delta: string): void {
       tracker.depth++;
     } else if (ch === '}' || ch === ']') {
       tracker.depth--;
+      if (stopAtEnd && tracker.depth === 0) return i + 1;
       if (tracker.depth < 0) {
         tracker.broken = true;
-        return;
+        return i + 1;
       }
     }
     // 标量字面量/空白：不影响完整性
   }
+  return delta.length;
 }
 
 /** 累计文本是否已构成语法完整的 JSON 顶层值。 */
@@ -104,51 +111,100 @@ export function isJsonComplete(tracker: JsonStreamTracker): boolean {
  * 不做正则匹配）。
  */
 export function extractPartialStringField(buffer: string, field: string): string | null {
-  const len = buffer.length;
-  let i = 0;
+  const reader = new PartialStringFields([field]);
+  reader.push(buffer);
+  return reader.get(field);
+}
 
-  // 找到对象开头
-  while (i < len && buffer[i] !== '{') i++;
-  if (i >= len) return null;
-  i++;
+type FieldPhase = 'open' | 'key' | 'keyText' | 'colon' | 'value' | 'text' | 'scalar' | 'skip' | 'done';
 
-  // 顶层扫描循环：期待 "key" : value , ...
-  while (i < len) {
-    // 跳过空白与逗号
-    while (i < len && (buffer[i] === ',' || isWs(buffer[i]))) i++;
-    if (i >= len || buffer[i] === '}') return null;
-    if (buffer[i] !== '"') return null; // 非法/意外形态，放弃
+/**
+ * 每次工具调用独立的预览游标。分片只走一遍，同时提取所有指定的顶层字段。
+ * 只存目标字段、正在读的键和跨片转义，嵌套值不解码。定稿仍以 JSON.parse 为准。
+ */
+export class PartialStringFields {
+  private readonly wanted: Set<string>;
+  private readonly values = new Map<string, string>();
+  private phase: FieldPhase = 'open';
+  private key = '';
+  private carry = '';
+  private skip = createJsonStreamTracker();
 
-    // 读 key
-    const keyResult = readString(buffer, i);
-    if (keyResult.value === null && !keyResult.terminated) {
-      // key 本身被截断，无法判断
-      return null;
-    }
-    const key = keyResult.value;
-    i = keyResult.end;
-    if (!keyResult.terminated) return null;
-
-    // 冒号
-    while (i < len && isWs(buffer[i])) i++;
-    if (i >= len || buffer[i] !== ':') return null;
-    i++;
-    while (i < len && isWs(buffer[i])) i++;
-    if (i >= len) return null;
-
-    if (key === field) {
-      if (buffer[i] !== '"') return null; // 目标字段不是字符串
-      const val = readString(buffer, i);
-      // 无论是否闭合，都返回已解码部分（partial 语义）
-      return val.value ?? '';
-    }
-
-    // 跳过这个（非目标）值
-    const skipped = skipValue(buffer, i);
-    if (skipped === -1) return null; // 值被截断在中途，目标字段还没出现
-    i = skipped;
+  constructor(fields: readonly string[]) {
+    this.wanted = new Set(fields);
   }
-  return null;
+
+  get(field: string): string | null {
+    return this.values.get(field) ?? null;
+  }
+
+  push(delta: string): void {
+    const buffer = this.carry + delta;
+    this.carry = '';
+    let i = 0;
+    while (i < buffer.length) {
+      const c = buffer[i];
+      switch (this.phase) {
+        case 'open':
+          if (c === '{') this.phase = 'key';
+          i++;
+          break;
+        case 'key':
+          if (c === '"') {
+            this.phase = 'keyText';
+            this.key = '';
+          } else if (c !== ',' && !isWs(c)) {
+            this.phase = 'done';
+          }
+          i++;
+          break;
+        case 'keyText':
+        case 'text': {
+          const part = readString(buffer, i);
+          if (this.phase === 'keyText') this.key += part.value;
+          else this.values.set(this.key, (this.values.get(this.key) ?? '') + part.value);
+          if (!part.terminated) {
+            this.carry = buffer.slice(part.end);
+            return;
+          }
+          this.phase = this.phase === 'keyText' ? 'colon' : 'key';
+          i = part.end;
+          break;
+        }
+        case 'colon':
+          if (!isWs(c)) this.phase = c === ':' ? 'value' : 'done';
+          i++;
+          break;
+        case 'value':
+          if (isWs(c)) {
+            i++;
+            break;
+          }
+          // 预览只取第一次出现的同名字段，即便首次不是字符串。
+          if (this.wanted.delete(this.key) && c === '"') {
+            this.values.set(this.key, '');
+            this.phase = 'text';
+            i++;
+          } else if (c === '"' || c === '{' || c === '[') {
+            this.phase = 'skip';
+            this.skip = createJsonStreamTracker();
+          } else {
+            this.phase = 'scalar';
+          }
+          break;
+        case 'skip':
+          i = scanStructure(this.skip, buffer, i, true);
+          if (!this.skip.inString && this.skip.depth === 0) this.phase = 'key';
+          break;
+        case 'scalar':
+          if (c === ',' || c === '}' || isWs(c)) this.phase = 'key';
+          else i++;
+          break;
+        case 'done':
+          return;
+      }
+    }
+  }
 }
 
 function isWs(c: string): boolean {
@@ -156,16 +212,16 @@ function isWs(c: string): boolean {
 }
 
 /**
- * 从 `start`（指向开头引号）读取 JSON 字符串。
- * 返回解码后的值、扫描结束位置（闭合引号后一位，或缓冲区末尾）、是否闭合。
- * 尾部悬挂的不完整转义序列（如 `\` 或 `\u12`）被丢弃而不是报错。
+ * 从开头引号后一位或上一片的断点读取 JSON 字符串。
+ * 返回解码后的值、扫描结束位置（闭合引号后一位，或未消费的转义起点）、是否闭合。
+ * 尾部悬挂的不完整转义序列（如 `\` 或 `\u12`）留给下一个分片。
  */
 function readString(
   buffer: string,
   start: number,
-): { value: string | null; end: number; terminated: boolean } {
+): { value: string; end: number; terminated: boolean } {
   const len = buffer.length;
-  let i = start + 1; // 跳过开头引号
+  let i = start;
   let out = '';
   while (i < len) {
     const c = buffer[i];
@@ -173,7 +229,7 @@ function readString(
       return { value: out, end: i + 1, terminated: true };
     }
     if (c === '\\') {
-      if (i + 1 >= len) break; // 悬挂转义符，丢弃
+      if (i + 1 >= len) break; // 悬挂转义符
       const e = buffer[i + 1];
       switch (e) {
         case '"': out += '"'; i += 2; break;
@@ -186,8 +242,8 @@ function readString(
         case 't': out += '\t'; i += 2; break;
         case 'u': {
           if (i + 6 > len) {
-            // 不完整的 \uXXXX，丢弃尾部
-            return { value: out, end: len, terminated: false };
+            // 不完整的 \uXXXX，等待后续分片
+            return { value: out, end: i, terminated: false };
           }
           const hex = buffer.slice(i + 2, i + 6);
           const code = Number.parseInt(hex, 16);
@@ -207,50 +263,9 @@ function readString(
       }
       continue;
     }
-    out += c;
-    i++;
+    const from = i++;
+    while (i < len && buffer[i] !== '"' && buffer[i] !== '\\') i++;
+    out += buffer.slice(from, i);
   }
-  return { value: out, end: len, terminated: false };
-}
-
-/**
- * 跳过一个完整的 JSON 值（字符串/数字/对象/数组/字面量）。
- * 返回值结束后的位置；值被截断（缓冲区结束仍未闭合）返回 -1。
- */
-function skipValue(buffer: string, start: number): number {
-  const len = buffer.length;
-  const c = buffer[start];
-  if (c === '"') {
-    const r = readString(buffer, start);
-    return r.terminated ? r.end : -1;
-  }
-  if (c === '{' || c === '[') {
-    const open = c;
-    const close = open === '{' ? '}' : ']';
-    let depth = 0;
-    let i = start;
-    while (i < len) {
-      const ch = buffer[i];
-      if (ch === '"') {
-        const r = readString(buffer, i);
-        if (!r.terminated) return -1;
-        i = r.end;
-        continue;
-      }
-      if (ch === open || (ch === '{' || ch === '[')) depth++;
-      else if (ch === close || ch === '}' || ch === ']') {
-        depth--;
-        if (depth === 0) return i + 1;
-      }
-      i++;
-    }
-    return -1;
-  }
-  // 数字 / true / false / null：读到分隔符
-  let i = start;
-  while (i < len && buffer[i] !== ',' && buffer[i] !== '}' && !isWs(buffer[i])) i++;
-  // 截断的字面量无法与完整字面量区分（如 `tru`）；保守地认为
-  // 只有后面还出现了分隔符才算完整
-  if (i >= len) return -1;
-  return i;
+  return { value: out, end: i, terminated: false };
 }

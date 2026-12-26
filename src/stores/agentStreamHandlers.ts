@@ -7,8 +7,8 @@ import type {
   ModelApprovalDonePayload,
 } from '@/lib/types';
 import { applyCompactionSplice } from './messageConversion';
-import { extractPartialStringField, createJsonStreamTracker, feedJsonChunk, isJsonComplete, type JsonStreamTracker } from '@/lib/partialJson';
-import { toolPartialPreview } from '@/lib/toolCatalog';
+import { PartialStringFields, createJsonStreamTracker, feedJsonChunk, isJsonComplete, type JsonStreamTracker } from '@/lib/partialJson';
+import { toolPartialPreview, type PartialPreviewSpec } from '@/lib/toolCatalog';
 import { normalizeDisposition } from '@/lib/disposition';
 import { appendOutput, type StreamOutput } from '@/lib/liveOutputSegments';
 import { estimateTextTokens } from '@/lib/tokenUsage';
@@ -125,6 +125,7 @@ export function handleToolCallStart(
   loadingAssistantId = '',
 ) {
   const messageId = crypto.randomUUID();
+  const preview = toolPartialPreview(ev.name);
   const toolMessage: AgentMessage = {
     id: messageId,
     role: 'tool',
@@ -132,7 +133,7 @@ export function handleToolCallStart(
     timestamp: new Date().toISOString(),
     isExecuting: true,
     // 有流式预览的工具（render_html）本来就靠卡片实时展示撰写过程，不走气泡
-    isComposing: !toolPartialPreview(ev.name),
+    isComposing: !preview,
     toolResult: {
       toolName: ev.name,
       summary: '',
@@ -182,7 +183,16 @@ export function handleToolCallStart(
     const streamState = getStreamState(taskId);
     streamState.pendingToolCalls.set(ev.id, {
       messageId,
-      building: { text: '', tracker: createJsonStreamTracker(), failed: false, previewAt: 0 },
+      building: {
+        text: '',
+        tracker: createJsonStreamTracker(),
+        failed: false,
+        preview: preview && {
+          ...preview,
+          fields: new PartialStringFields([preview.primary, ...preview.companions]),
+          at: 0,
+        },
+      },
     });
     setStreamState(taskId, streamState);
 
@@ -208,12 +218,14 @@ export function handleToolCallDelta(
   // 完整参数已经交给卡片，迟到的空白或重传只记用量，不能重新打开预览。
   const { messageId: pendingMsgId, building } = call;
   if (!building) return;
-  building.text += ev.argumentsDelta;
 
   // 增量完整性追踪：只扫新增字符，语法完整才值得 JSON.parse 一次。
   // 旧实现在这里对每个 delta 全量 parse（Θ(B²)，长参数流式期间全是
   // 注定失败的 SyntaxError）；150ms 节流只护预览、护不了 parse。
-  if (!building.failed) feedJsonChunk(building.tracker, ev.argumentsDelta);
+  if (!building.failed) {
+    building.text += ev.argumentsDelta;
+    feedJsonChunk(building.tracker, ev.argumentsDelta);
+  }
 
   let parsed: Record<string, unknown> | null = null;
   if (!building.failed && isJsonComplete(building.tracker)) {
@@ -226,6 +238,8 @@ export function handleToolCallDelta(
     // 照常走，最终参数由 toolResult 权威收尾。
     if (parsed === null) {
       building.failed = true;
+      // 后续预览有自己的增量游标，解析失败后无需再保留原始 JSON。
+      building.text = '';
       settleComposing(handler, conversationId, pendingMsgId);
     } else {
       // 审批和命令输出仍需 messageId，原始 JSON 不需要等整轮任务结束才释放。
@@ -236,25 +250,25 @@ export function handleToolCallDelta(
   // 长字符串参数（render_html 的 fragment）在整个流式期间 JSON 都不完整，
   // 完整 parse 要到最后一刻才成功——卡片会一直空白，用户会以为死掉。
   // 对这类工具走 partial 提取：把已生成的字段前缀实时喂给预览卡片。
-  // 节流 ~120ms：delta 高速到达时避免每个 delta 都触发全量消息列表渲染
+  // 节流 150ms：delta 高速到达时避免每个 delta 都触发全量消息列表渲染
   //（最终完整参数由 parse 成功分支 / toolResult 兜底，不怕丢尾巴）。
   if (parsed === null) {
-    const preview = toolPartialPreview(
-      getPendingTool(handler, conversationId, pendingMsgId)?.toolName ?? '',
-    );
+    const preview = building.preview;
     if (!preview) return;
+    // 节流只限制发布，节流期间的分片（包括半截转义）仍要喂给预览。
+    preview.fields.push(ev.argumentsDelta);
 
     const now = Date.now();
     // Keep the message list responsive under providers that emit many tiny
     // argument deltas. The first delta is immediate; later updates are
     // leading-edge throttled and the settled tool result supplies the tail.
-    if (now - building.previewAt < 150) return;
-    const primary = extractPartialStringField(building.text, preview.primary);
+    if (now - preview.at < 150) return;
+    const primary = preview.fields.get(preview.primary);
     if (primary === null) return;
-    building.previewAt = now;
+    preview.at = now;
     const draft: Record<string, unknown> = {};
     for (const field of preview.companions) {
-      const value = extractPartialStringField(building.text, field);
+      const value = preview.fields.get(field);
       if (value !== null) draft[field] = value;
     }
     draft[preview.primary] = primary;
@@ -299,7 +313,12 @@ export function settleComposing(handler: StreamHandler, conversationId: string, 
 /** 参数、增量解析和预览节流共用单次调用的生命周期。不同任务可以使用相同的调用 ID。 */
 interface PendingToolCall {
   messageId: string;
-  building?: { text: string; tracker: JsonStreamTracker; failed: boolean; previewAt: number };
+  building?: {
+    text: string;
+    tracker: JsonStreamTracker;
+    failed: boolean;
+    preview?: PartialPreviewSpec & { fields: PartialStringFields; at: number };
+  };
 }
 
 /** 从消息列表反查 pending 工具消息。 */

@@ -1,5 +1,39 @@
 import { describe, expect, it } from 'vitest';
-import { extractPartialStringField } from './partialJson';
+import { extractPartialStringField, PartialStringFields } from './partialJson';
+
+describe('PartialStringFields', () => {
+  it('逐字符到达时只提取顶层字段，跨片键名、转义和代理对都能接上', () => {
+    const fields = new PartialStringFields(['fragment', 'mode', 'title']);
+    const parts: [string, string | null][] = [
+      ['{"other":[{"fragment":"假值"},["\\"}"]],"n":2,"x":true,', null],
+      ['"note":"\\"fragment\\": 干扰","f\\u0072agment": "', ''],
+      ['a\\u4f6', 'a'],
+      ['0\\', 'a你'],
+      ['n\\uD83D\\uDE42', 'a你\n🙂'],
+      ['\\"\\\\\\/\\b\\f\\r\\t"', 'a你\n🙂"\\/\b\f\r\t'],
+    ];
+    for (const [chunk, expected] of parts) {
+      for (const char of chunk.split('')) fields.push(char);
+      expect(fields.get('fragment')).toBe(expected);
+    }
+    expect(fields.get('note')).toBeNull();
+    fields.push(', "title": "后到');
+    expect(fields.get('title')).toBe('后到');
+    expect(fields.get('mode')).toBeNull();
+    fields.push('标题", "mode":"wide"}');
+    expect(fields.get('title')).toBe('后到标题');
+    expect(fields.get('mode')).toBe('wide');
+  });
+
+  it('预览以首次同名字段为准，遇到坏转义仍保留已能识别的内容', () => {
+    const fields = new PartialStringFields(['fragment', 'mode']);
+    fields.push('{"mode":false,"fragment":"a\\q\\uZZ');
+    expect(fields.get('fragment')).toBe('aq');
+    fields.push('ZZ","fragment":"覆盖","mode":"wide"}');
+    expect(fields.get('fragment')).toBe('aq\\uZZZZ');
+    expect(fields.get('mode')).toBeNull();
+  });
+});
 
 describe('extractPartialStringField', () => {
   it('完整 JSON 提取完整值', () => {
