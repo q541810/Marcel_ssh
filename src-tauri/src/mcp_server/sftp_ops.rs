@@ -199,12 +199,13 @@ impl SftpExecutor {
 
         let start = Instant::now();
 
-        // 高层会话只做 stat（判断是不是普通文件、拿总长度）
-        let sftp = self.ssh_manager.open_sftp(session_id).await?;
-        let metadata = sftp
-            .metadata(remote_path)
+        // 预检与并发读取共用本次下载的独占通道。
+        let (raw, read_chunk) = self.ssh_manager.open_sftp_raw_strict(session_id).await?;
+        let metadata = raw
+            .stat(remote_path)
             .await
-            .map_err(|e| AppError::Ssh(format!("获取远端文件信息失败: {}: {}", remote_path, e)))?;
+            .map_err(|e| AppError::Ssh(format!("获取远端文件信息失败: {}: {}", remote_path, e)))?
+            .attrs;
         if metadata.is_dir() {
             return Err(AppError::Ssh(format!(
                 "远端路径是目录，请使用文件夹下载: {}",
@@ -213,8 +214,6 @@ impl SftpExecutor {
         }
         let total = metadata.size;
 
-        // 数据面走独占裸会话（并发预取 READ），与面板/Agent 下载同一条道
-        let (raw, read_chunk) = self.ssh_manager.open_sftp_raw(session_id).await?;
         let raw = Arc::new(raw);
         let remote_handle = raw
             .open(

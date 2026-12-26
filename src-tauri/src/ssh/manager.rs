@@ -1115,7 +1115,20 @@ impl SshManager {
             guard.get(session_id).cloned()
         };
         let conn = conn.ok_or_else(|| AppError::Ssh(format!("会话不存在: {}", session_id)))?;
-        open_sftp_raw_on(&conn.handle).await
+        open_sftp_raw_on(&conn.handle, false).await
+    }
+
+    /// 在同一条独占会话上预检并下载。与原来预检用的 SftpSession::new 一致，
+    /// 服务端声明支持 limits 却协商失败时，必须在发出 STAT 前报错。
+    pub(crate) async fn open_sftp_raw_strict(
+        &self,
+        session_id: &str,
+    ) -> Result<(russh_sftp::client::RawSftpSession, u32), AppError> {
+        let conn = self
+            .get_connection(session_id)
+            .await
+            .ok_or_else(|| AppError::Ssh(format!("会话不存在: {}", session_id)))?;
+        open_sftp_raw_on(&conn.handle, true).await
     }
 
     /// 在这条连接的**共享元数据 SFTP 会话**上执行一次短操作（见 `sftp_shared`）。
@@ -1206,6 +1219,7 @@ async fn open_sftp_on(
 /// （`SftpSession::new_with_config` 的启动序列逐句对齐，见其源码）。
 async fn open_sftp_raw_on(
     handle: &TokioMutex<client::Handle<Client>>,
+    strict_limits: bool,
 ) -> Result<(russh_sftp::client::RawSftpSession, u32), AppError> {
     let channel = handle
         .lock()
@@ -1238,6 +1252,9 @@ async fn open_sftp_raw_on(
                     max_read_len = server_limits.max_read_len;
                 }
                 raw.set_limits(russh_sftp::client::rawsession::Limits::from(server_limits));
+            }
+            Err(e) if strict_limits => {
+                return Err(AppError::Ssh(format!("初始化 SFTP 会话失败: {}", e)));
             }
             Err(e) => {
                 // 协商失败只是拿不到服务器上限：按保守口径继续。
@@ -1611,7 +1628,9 @@ mod shared_sftp_tests {
 
     use russh::server::{self, Auth, Msg, Session};
     use russh::{Channel, ChannelId};
-    use russh_sftp::protocol::{Attrs, File, FileAttributes, Handle, Name, Status, StatusCode};
+    use russh_sftp::protocol::{
+        Attrs, Data, File, FileAttributes, Handle, Name, OpenFlags, Status, StatusCode, Version,
+    };
 
     use super::*;
 
@@ -1619,6 +1638,7 @@ mod shared_sftp_tests {
     struct Sshd {
         /// 服务器上累计开过的 SFTP 子系统通道数。
         sftp_channels: AtomicUsize,
+        reject_limits: std::sync::atomic::AtomicBool,
         /// 每条 SFTP 通道的关闭手柄（测试用来模拟对端把通道关掉）。
         closers: std::sync::Mutex<Vec<(server::Handle, ChannelId)>>,
     }
@@ -1661,17 +1681,24 @@ mod shared_sftp_tests {
                 .lock()
                 .unwrap()
                 .push((session.handle(), channel_id));
-            russh_sftp::server::run(channel.into_stream(), Fs::default()).await;
+            let fs = Fs {
+                reject_limits: self.sshd.reject_limits.load(Ordering::SeqCst),
+                ..Fs::default()
+            };
+            russh_sftp::server::run(channel.into_stream(), fs).await;
             Ok(())
         }
     }
 
-    /// 只会列目录的最小 SFTP 文件系统：`/` 下有 a.txt 和 sub，其它路径不存在。
+    /// 最小 SFTP 文件系统：`/` 下有 a.txt 和 sub，支持下载 a.txt。
     #[derive(Default)]
     struct Fs {
+        reject_limits: bool,
         next_handle: u32,
         drained: std::collections::HashSet<String>,
     }
+
+    const CONTENT: &[u8] = b"a\0b\xff";
 
     fn ok_status(id: u32) -> Status {
         Status {
@@ -1687,6 +1714,51 @@ mod shared_sftp_tests {
 
         fn unimplemented(&self) -> Self::Error {
             StatusCode::OpUnsupported
+        }
+
+        async fn init(
+            &mut self,
+            _: u32,
+            _: HashMap<String, String>,
+        ) -> Result<Version, StatusCode> {
+            let mut version = Version::new();
+            if self.reject_limits {
+                // 声明支持，但实际请求扩展时由 unimplemented 返回拒绝。
+                version
+                    .extensions
+                    .insert("limits@openssh.com".into(), "1".into());
+            }
+            Ok(version)
+        }
+
+        async fn open(
+            &mut self,
+            id: u32,
+            path: String,
+            flags: OpenFlags,
+            _: FileAttributes,
+        ) -> Result<Handle, StatusCode> {
+            if path != "/a.txt" || flags.bits() != OpenFlags::READ.bits() {
+                return Err(StatusCode::PermissionDenied);
+            }
+            Ok(Handle { id, handle: path })
+        }
+
+        async fn read(
+            &mut self,
+            id: u32,
+            _: String,
+            offset: u64,
+            len: u32,
+        ) -> Result<Data, StatusCode> {
+            let rest = CONTENT.get(offset as usize..).unwrap_or_default();
+            if rest.is_empty() {
+                return Err(StatusCode::Eof);
+            }
+            Ok(Data {
+                id,
+                data: rest[..rest.len().min(len as usize)].to_vec(),
+            })
         }
 
         async fn opendir(&mut self, id: u32, path: String) -> Result<Handle, Self::Error> {
@@ -1720,6 +1792,15 @@ mod shared_sftp_tests {
                 Ok(Attrs {
                     id,
                     attrs: FileAttributes::default(),
+                })
+            } else if path == "/a.txt" {
+                Ok(Attrs {
+                    id,
+                    attrs: FileAttributes {
+                        permissions: Some(0o100644),
+                        size: Some(CONTENT.len() as u64),
+                        ..FileAttributes::default()
+                    },
                 })
             } else {
                 Err(StatusCode::NoSuchFile)
@@ -1817,6 +1898,40 @@ mod shared_sftp_tests {
             })
             .await
             .expect("拿得到会话")
+    }
+
+    #[tokio::test]
+    async fn direct_download_uses_one_dedicated_channel_per_file() {
+        let (manager, sshd) = manager_with_sshd().await;
+        let executor = crate::mcp_server::sftp_ops::SftpExecutor::new(Arc::new(manager.clone()));
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("out");
+        let path = target.to_str().unwrap();
+
+        for count in 1..=2 {
+            let result = executor.download("s1", "/a.txt", path).await.unwrap();
+            assert_eq!(result.bytes_transferred, CONTENT.len() as u64);
+            assert_eq!(std::fs::read(path).unwrap(), CONTENT);
+            assert_eq!(sshd.sftp_channels.load(Ordering::SeqCst), count);
+        }
+        list_root(&manager).await.unwrap();
+        assert_eq!(sshd.sftp_channels.load(Ordering::SeqCst), 3);
+
+        let error = executor.download("s1", "/", path).await.unwrap_err();
+        assert!(error.to_string().contains("远端路径是目录"));
+        let error = executor.download("s1", "/missing", path).await.unwrap_err();
+        assert!(error.to_string().contains("获取远端文件信息失败: /missing"));
+        assert_eq!(std::fs::read(path).unwrap(), CONTENT);
+    }
+
+    #[tokio::test]
+    async fn download_preflight_still_fails_when_advertised_limits_are_rejected() {
+        let (manager, sshd) = manager_with_sshd().await;
+        sshd.reject_limits.store(true, Ordering::SeqCst);
+        let error = manager.open_sftp_raw_strict("s1").await.err().unwrap();
+        assert!(error.to_string().contains("初始化 SFTP 会话失败"));
+        // 已经过独立预检的下载仍可使用原来的保守分块策略。
+        assert!(manager.open_sftp_raw("s1").await.is_ok());
     }
 
     #[tokio::test]

@@ -797,12 +797,13 @@ pub async fn sftp_download_stream(
     let _cancel_registration = state.download_cancel.register(&download_id);
     let mut cancel_rx = _cancel_registration.receiver();
 
-    let sftp = state.ssh_manager.open_sftp(&session_id).await?;
-
-    let metadata = sftp
-        .metadata(&remote_path)
+    // 直存时，预检与并发读取共用本次下载的独占通道。
+    let (raw, read_chunk) = state.ssh_manager.open_sftp_raw_strict(&session_id).await?;
+    let metadata = raw
+        .stat(&remote_path)
         .await
-        .map_err(|e| AppError::Ssh(format!("获取文件信息失败: {}", e)))?;
+        .map_err(|e| AppError::Ssh(format!("获取文件信息失败: {}", e)))?
+        .attrs;
 
     if !metadata.is_regular() {
         return Err(AppError::Ssh("只能下载普通文件".into()));
@@ -812,6 +813,8 @@ pub async fn sftp_download_stream(
 
     #[cfg(target_os = "android")]
     if let Some(target) = other_endpoint(&session_id, &local_path, linux, peer).await? {
+        // 跨端传输要先解析设备，再由 DeviceFile 另开源通道。
+        drop(raw);
         return target
             .download(
                 &state.ssh_manager,
@@ -829,8 +832,6 @@ pub async fn sftp_download_stream(
     #[cfg(not(target_os = "android"))]
     reject_unsupported_linux(linux.map(|_| ()).or(peer.map(|_| ())))?;
 
-    // 数据面走独占的裸会话（并发预取 READ）；上面那条高层会话只干了 stat。
-    let (raw, read_chunk) = state.ssh_manager.open_sftp_raw(&session_id).await?;
     let raw = std::sync::Arc::new(raw);
     let remote_handle = raw
         .open(
