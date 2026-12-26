@@ -322,6 +322,66 @@ describe('agentStreamLifecycle', () => {
     });
   });
 
+  describe('命令输出合帧', () => {
+    const channel = 'agent://stream/task-1';
+    const start = (id: string, target = channel) => emit(target, { type: 'toolCallStart', id, name: 'bash' });
+    const output = (toolCallId: string, chunk: string, target = channel) =>
+      emit(target, { type: 'toolOutput', toolCallId, chunk });
+    const flush = () => rafCallbacks.splice(0).forEach((cb) => cb());
+    const messages = (id = 'conv-1') => useConversationStore.getState().messages[id];
+
+    it('已写完参数的并行命令只在每帧通知一次，历史插到前面后也按原卡片分别追加', async () => {
+      await attachStreamListener('task-1', 'conv-1', '');
+      for (const id of ['a', 'b']) {
+        start(id);
+        emit(channel, { type: 'toolCallDelta', id, argumentsDelta: '{}' });
+      }
+      let updates = 0;
+      const unsubscribe = useConversationStore.subscribe(() => { updates++; });
+      try {
+        output('a', '甲');
+        output('b', '乙');
+        output('a', '丙');
+        expect(updates).toBe(0);
+        flush();
+        expect(updates).toBe(1);
+        expect(messages().map((m) => m.toolResult?.result)).toEqual(['甲丙', '乙']);
+
+        output('a', '丁');
+        seedMessages('conv-1', [{ id: 'old', role: 'user', content: '历史', timestamp: '' }, ...messages()]);
+        updates = 0;
+        output('a', '戊');
+        flush();
+        expect(updates).toBe(1);
+        expect(messages().map((m) => m.toolResult?.result)).toEqual([undefined, '甲丙丁戊', '乙']);
+      } finally {
+        unsubscribe();
+        flush();
+      }
+    });
+
+    it('无参数工具在首段立即亮出卡片，另一会话同名调用和后来启动的工具也各自生效', async () => {
+      const other = 'agent://stream/sub-1';
+      await attachStreamListener('task-1', 'conv-1', '');
+      await attachStreamListener('sub-1', 'conv-2', '');
+      start('a');
+      start('a', other);
+      output('a', '甲');
+      expect(messages()[0].isComposing).toBe(false);
+      expect(messages('conv-2')[0].isComposing).toBe(true);
+      output('a', '乙', other);
+      expect(messages('conv-2')[0].isComposing).toBe(false);
+      flush();
+      start('b');
+      expect(messages()[1].isComposing).toBe(true);
+      output('b', '丙');
+      expect(messages()[1].isComposing).toBe(false);
+      flush();
+      expect(messages().map((m) => m.toolResult?.result)).toEqual(['甲', '丙']);
+      expect(messages('conv-2')[0].toolResult?.result).toBe('乙');
+    });
+  });
+
   describe('收尾前的最后一笔 flush', () => {
     it.each(['bash', 'local_bash'])('%s 中断时，已上屏和未上屏的页都在提示之前，快照也保留原文', async (name) => {
       seedTask();

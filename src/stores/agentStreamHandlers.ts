@@ -288,12 +288,12 @@ export function handleToolCallDelta(
  * 子 agent 启动 / 终态）收尾，保证工具一旦开始执行就一定看得到卡片。
  */
 export function settleComposing(handler: StreamHandler, conversationId: string, messageId?: string) {
-  handler.updateMessages(conversationId, (convMsgs) => {
-    if (!convMsgs.some((m) => m.isComposing && (!messageId || m.id === messageId))) return convMsgs;
-    return convMsgs.map((m) =>
-      m.isComposing && (!messageId || m.id === messageId) ? { ...m, isComposing: false } : m,
-    );
-  });
+  const matches = (m: AgentMessage) => m.isComposing && (!messageId || m.id === messageId);
+  // 即使 updater 返回原数组，调用 updateMessages 也会通知整个对话 store。
+  if (!handler.getMessages(conversationId).some(matches)) return;
+  handler.updateMessages(conversationId, (msgs) =>
+    msgs.map((m) => matches(m) ? { ...m, isComposing: false } : m),
+  );
 }
 
 /** 参数、增量解析和预览节流共用单次调用的生命周期。不同任务可以使用相同的调用 ID。 */
@@ -617,16 +617,17 @@ function flushPendingDeltas(
     const newMsgs = hasText
       ? convMsgs.filter((m) => !(m.role === 'system' && m.isRetrying))
       : [...convMsgs];
-    if (pendingToolOutput.size > 0) {
-      for (let i = 0; i < newMsgs.length; i++) {
-        const message = newMsgs[i];
-        const output = pendingToolOutput.get(message.id);
-        if (output && message.toolResult) {
-          newMsgs[i] = {
-            ...message,
-            toolResult: { ...message.toolResult, ...output },
-          };
-        }
+    // 执行中的工具通常在末尾。按消息 id 找齐本帧的卡片就停，翻页补历史也不会错位。
+    let remaining = pendingToolOutput.size;
+    for (let i = newMsgs.length - 1; i >= 0 && remaining > 0; i--) {
+      const message = newMsgs[i];
+      const output = pendingToolOutput.get(message.id);
+      if (output && message.toolResult) {
+        newMsgs[i] = {
+          ...message,
+          toolResult: { ...message.toolResult, ...output },
+        };
+        remaining--;
       }
     }
     if (!hasText) return newMsgs;

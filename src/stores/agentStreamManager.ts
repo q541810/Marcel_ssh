@@ -355,6 +355,9 @@ export async function attachStreamListener(taskId: string, conversationId: strin
     unlisten = null;
   });
 
+  // 只有 toolCallStart 会把卡片置为撰写中。每条流只在新工具出现后的首段
+  // 输出兜底收一次，避免长命令的每个分片都扫遍历史。
+  let outputStarted = false;
   const fn = await listen<LlmStreamEvent | ToolResultPayload>(
     `agent://stream/${taskId}`,
     (event) => {
@@ -418,12 +421,16 @@ export async function attachStreamListener(taskId: string, conversationId: strin
       }
 
       if (hasEventType(ev, 'toolCallStart')) {
+        outputStarted = false;
         handleToolCallStart(handler, taskId, conversationId, ev, loadingAssistantId);
         return;
       }
 
       if (hasEventType(ev, 'toolOutput')) {
-        settleComposing(handler, conversationId);
+        if (!outputStarted) {
+          outputStarted = true;
+          settleComposing(handler, conversationId);
+        }
         const outputEv = ev as unknown as { type: 'toolOutput'; toolCallId: string; chunk: string };
         handleToolOutput(handler, taskId, conversationId, outputEv.toolCallId, outputEv.chunk);
         return;
