@@ -1165,6 +1165,60 @@ fn child_op_before_parent_is_deferred_then_replayed() {
 }
 
 #[test]
+fn reinstall_indexes_deferred_children_and_parent_delete_only_drops_its_own() {
+    let c = installed();
+    // 模拟旧库里已有两条等父会话的消息，升级时补建局部索引。
+    c.execute("DROP INDEX idx_sync_clock_extra", []).unwrap();
+    let children = [("m1", "c1"), ("m2", "c2")].map(|(id, parent)| {
+        row_op(
+            "messages",
+            id,
+            900,
+            BTreeMap::from([
+                ("conversation_id".to_string(), json!(parent)),
+                ("role".to_string(), json!("user")),
+                ("content".to_string(), json!(id)),
+            ]),
+        )
+    });
+    assert_eq!(apply_ops(&c, &children, &no_aliases()).deferred, 2);
+    install(&c, TABLES).unwrap();
+    let pending_ids = || {
+        c.prepare(
+            "SELECT row_id FROM sync_row_clock INDEXED BY idx_sync_clock_extra
+             WHERE tbl = 'messages' AND extra_json IS NOT NULL ORDER BY row_id",
+        )
+        .unwrap()
+        .query_map([], |r| r.get::<_, String>(0))
+        .unwrap()
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .unwrap()
+    };
+    assert_eq!(pending_ids(), ["m1", "m2"]);
+    apply_ops(&c, &[tombstone("conversations", "c1", 1000)], &no_aliases());
+    assert_eq!(pending_ids(), ["m2"]);
+
+    let parent = row_op(
+        "conversations",
+        "c2",
+        800,
+        BTreeMap::from([
+            ("connection_id".to_string(), json!("srv1")),
+            ("title".to_string(), json!("parent")),
+        ]),
+    );
+    apply_ops(&c, &[parent], &no_aliases());
+    let content: String = c
+        .query_row("SELECT content FROM messages WHERE id='m2'", [], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    assert_eq!(content, "m2");
+    assert!(pending_ids().is_empty(), "补写成功后普通时钟不再进索引");
+    assert_eq!(pending_count(&c, TABLES).unwrap(), 0);
+}
+
+#[test]
 fn child_of_deleted_parent_is_orphan() {
     let c = installed();
     // 父行已墓碑：子行 op 永远没有归属

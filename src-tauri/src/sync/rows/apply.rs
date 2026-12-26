@@ -395,6 +395,12 @@ fn cascade_delete_children(
     Ok(any)
 }
 
+// 明写非空条件，让 SQLite 能选用 idx_sync_clock_extra。LIKE 仅初筛，仍要核对 JSON 键。
+const PENDING_FOR_TABLE: &str = "SELECT tbl, row_id, extra_json FROM sync_row_clock
+    WHERE tbl = ?1 AND extra_json IS NOT NULL AND extra_json LIKE '%__rowop%'";
+const PENDING_ALL: &str = "SELECT tbl, row_id, extra_json FROM sync_row_clock
+    WHERE extra_json IS NOT NULL AND extra_json LIKE '%__rowop%'";
+
 /// 父行被删时，清掉子表里「等这个父行」的暂存 op。
 fn drop_pending_children(
     conn: &Connection,
@@ -411,14 +417,11 @@ fn drop_pending_children(
         }
         let ids: Vec<String> = {
             let mut stmt = conn
-                .prepare(
-                    "SELECT row_id, extra_json FROM sync_row_clock
-                     WHERE tbl = ?1 AND extra_json LIKE '%__rowop%'",
-                )
+                .prepare(PENDING_FOR_TABLE)
                 .map_err(|e| sql_err("读取暂存子行失败", e))?;
             let rows = stmt
                 .query_map([child.name], |r| {
-                    Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?))
+                    Ok((r.get::<_, String>(1)?, r.get::<_, Option<String>>(2)?))
                 })
                 .map_err(|e| sql_err("读取暂存子行失败", e))?;
             let mut out = Vec::new();
@@ -729,15 +732,12 @@ fn replay_pending_for(
     let mut pending: Vec<RowOp> = Vec::new();
     {
         let sql = if only_table.is_empty() {
-            "SELECT tbl, row_id, extra_json FROM sync_row_clock WHERE extra_json LIKE '%__rowop%'"
-                .to_string()
+            PENDING_ALL
         } else {
-            "SELECT tbl, row_id, extra_json FROM sync_row_clock
-             WHERE tbl = ?1 AND extra_json LIKE '%__rowop%'"
-                .to_string()
+            PENDING_FOR_TABLE
         };
         let mut stmt = conn
-            .prepare(&sql)
+            .prepare(sql)
             .map_err(|e| sql_err("读取待重放的同步行失败", e))?;
         let map_row = |r: &rusqlite::Row<'_>| {
             Ok((
@@ -793,6 +793,19 @@ fn replay_pending_for(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pending_queries_use_sparse_clock_index() {
+        let conn = Connection::open_in_memory().unwrap();
+        super::super::install(&conn, &[]).unwrap();
+        for (sql, table) in [(PENDING_FOR_TABLE, Some("messages")), (PENDING_ALL, None)] {
+            let mut stmt = conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
+            let plan: String = stmt
+                .query_row(rusqlite::params_from_iter(table), |r| r.get(3))
+                .unwrap();
+            assert!(plan.contains("idx_sync_clock_extra"), "{plan}");
+        }
+    }
 
     #[test]
     fn conversation_field_matches_contract_table_list() {

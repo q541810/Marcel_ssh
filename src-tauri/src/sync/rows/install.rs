@@ -105,6 +105,16 @@ pub fn install_for_source(
             conn.execute_batch(&trigger_sql(table, suffix, event, source))?;
         }
     }
+
+    // 父行更新后要找暂存的子行。普通时钟的 extra_json 为 NULL，不必随历史一起扫描。
+    // 旧库首次打开时补建，失败仍保留上面装好的捕获触发器，重放查询可走原来的主键。
+    if let Err(e) = conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_sync_clock_extra
+         ON sync_row_clock(tbl, row_id) WHERE extra_json IS NOT NULL",
+        [],
+    ) {
+        log::warn!("创建同步扩展行索引失败，查找待重放行可能较慢：{e}");
+    }
     Ok(())
 }
 
