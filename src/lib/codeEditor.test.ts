@@ -1,4 +1,4 @@
-import { EditorState } from '@codemirror/state';
+import { ChangeSet, EditorState, Text } from '@codemirror/state';
 import { describe, expect, it } from 'vitest';
 import { detectLineSeparator, getFileExtension, readDocText } from './codeEditor';
 
@@ -32,5 +32,43 @@ describe('getFileExtension', () => {
   it('取小写扩展名，无扩展名返回空串', () => {
     expect(getFileExtension('A.JSON')).toBe('.json');
     expect(getFileExtension('Makefile')).toBe('');
+  });
+});
+
+// pnpm 的 @codemirror/state 补丁一次拼接多处修改。用公开的编辑接口核对行边界、
+// 撤销与重做，尤其不能把文档换行符之外的字面 \n 重新拆成两行。
+describe('批量替换', () => {
+  it('长行插入换行后可准确撤销和重做，跨树节点与多字节内容不变', () => {
+    const unit = 'INFO中文🌏';
+    const before = unit.repeat(1500);
+    const doc = Text.of([before]);
+    const replacements = Array.from({ length: 1500 }, (_, i) => ({
+      from: i * unit.length, to: i * unit.length + 4, insert: 'W\nRN',
+    }));
+    const changes = ChangeSet.of(replacements, doc.length);
+    const changed = changes.apply(doc);
+    expect(changed.lines).toBe(1501);
+    expect(changed.line(1025).text).toBe('RN中文🌏W');
+    expect(changed.toString()).toBe(before.replaceAll('INFO', 'W\nRN'));
+    const restored = changes.invert(doc).apply(changed);
+    expect(restored.eq(doc)).toBe(true);
+    expect(changes.apply(restored).eq(changed)).toBe(true);
+  });
+
+  it('相邻替换、首尾和整篇删除按原来的换行约定处理', () => {
+    const state = EditorState.create({
+      doc: 'ABCDE\r\nF\r\n', extensions: [EditorState.lineSeparator.of('\r\n')],
+    });
+    const next = state.update({ changes: [
+      { from: 0, to: 1, insert: 'W\nR' },
+      { from: 1, to: 2, insert: 'N\r\n' },
+      { from: 2, to: 4 },
+      { from: 6, to: 7, insert: '🌏' },
+      { from: state.doc.length, insert: '尾' },
+    ] }).state;
+    expect(next.doc.toJSON()).toEqual(['W\nRN', 'E', '🌏', '尾']);
+    expect(readDocText(next)).toBe('W\nRN\r\nE\r\n🌏\r\n尾');
+    const erased = ChangeSet.of(Array.from({ length: 9 }, (_, i) => ({ from: i, to: i + 1 })), 9);
+    expect(erased.apply(Text.of(['123456789'])).eq(Text.empty)).toBe(true);
   });
 });

@@ -1,0 +1,46 @@
+diff --git a/dist/index.js b/dist/index.js
+--- a/dist/index.js
++++ b/dist/index.js
+@@ -823,4 +823,19 @@
+         if (this.length != doc.length)
+             throw new RangeError("Applying change set to a document with the wrong length");
++        // Reuse the open edges from Text.replace, but only build the result once.
++        // Slicing a partially replaced long line can retain every intermediate string.
++        // A single replacement occupies at most three (length, inserted) pairs.
++        if (this.sections.length > 6) {
++            let parts = [], pos = 0;
++            iterChanges(this, (from, to, _fromB, _toB, text) => {
++                if (pos < from || !parts.length)
++                    doc.decompose(pos, from, parts, parts.length ? 3 : 2 /* Open.To */);
++                if (text.length)
++                    text.decompose(0, text.length, parts, 1 /* Open.From */ | 2 /* Open.To */);
++                pos = to;
++            }, true);
++            doc.decompose(pos, doc.length, parts, 1 /* Open.From */);
++            return TextNode.from(parts, this.newLength);
++        }
+         iterChanges(this, (fromA, toA, fromB, _toB, text) => doc = doc.replace(fromB, fromB + (toA - fromA), text), false);
+         return doc;
+diff --git a/dist/index.cjs b/dist/index.cjs
+--- a/dist/index.cjs
++++ b/dist/index.cjs
+@@ -826,4 +826,19 @@
+         if (this.length != doc.length)
+             throw new RangeError("Applying change set to a document with the wrong length");
++        // Reuse the open edges from Text.replace, but only build the result once.
++        // Slicing a partially replaced long line can retain every intermediate string.
++        // A single replacement occupies at most three (length, inserted) pairs.
++        if (this.sections.length > 6) {
++            let parts = [], pos = 0;
++            iterChanges(this, (from, to, _fromB, _toB, text) => {
++                if (pos < from || !parts.length)
++                    doc.decompose(pos, from, parts, parts.length ? 3 : 2 /* Open.To */);
++                if (text.length)
++                    text.decompose(0, text.length, parts, 1 /* Open.From */ | 2 /* Open.To */);
++                pos = to;
++            }, true);
++            doc.decompose(pos, doc.length, parts, 1 /* Open.From */);
++            return TextNode.from(parts, this.newLength);
++        }
+         iterChanges(this, (fromA, toA, fromB, _toB, text) => doc = doc.replace(fromB, fromB + (toA - fromA), text), false);
+         return doc;

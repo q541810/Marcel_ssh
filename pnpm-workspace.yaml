@@ -1,2 +1,5 @@
 allowBuilds:
   esbuild: true
+
+patchedDependencies:
+  '@codemirror/state@6.6.0': patches/codemirror-state-6.6.0.patch
