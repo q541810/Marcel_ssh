@@ -419,20 +419,29 @@ class TerminalInstanceManager {
         instance.renderer = null;
       });
     } catch (err) {
-      this.releaseRenderer(instance);
+      // 无 WebGL2 时，半初始化的插件已订阅选项。此时改光标会让旧终端进入图集缓存。
+      this.releaseRenderer(instance, false);
       instance.renderer = null;
       console.warn('Terminal renderer unavailable, using the default renderer:', err);
     }
   }
 
-  private releaseRenderer(instance: TerminalInstance) {
+  private releaseRenderer(instance: TerminalInstance, activated = true) {
     const renderer = instance.renderer;
     instance.renderer = undefined;
+    // addon-webgl 0.18 卸载时漏停闪烁计时器。重试成功替换仍有焦点的失败标签时，
+    // 它会一直引用旧画布。趁插件仍监听选项时停掉它，避免 blur 触发远端焦点报告。
+    const terminal = activated && renderer && !instance.surface ? instance.terminal : null;
+    const blink = terminal?.options.cursorBlink;
+    if (terminal && blink) terminal.options.cursorBlink = false;
     try {
       // xterm 插件自行撤掉画布、事件监听并恢复默认渲染器。
       renderer?.dispose();
     } catch {
       // Already disposed or failed to activate.
+    } finally {
+      // 后台释放画布或丢失 WebGL 上下文时，终端仍会继续使用。
+      if (terminal && blink) terminal.options.cursorBlink = true;
     }
   }
 

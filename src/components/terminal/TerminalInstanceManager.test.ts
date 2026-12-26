@@ -88,7 +88,9 @@ const h = vi.hoisted(() => {
     fit() {}
     dispose() {}
     clearTextureAtlas() {}
-    onContextLoss() {
+    loseContext?: () => void;
+    onContextLoss(listener: () => void) {
+      this.loseContext = listener;
       return { dispose() {} };
     }
   }
@@ -544,6 +546,51 @@ describe('定时扫描', () => {
     await mgr.wake('paused');
     await settle();
     expect(lastTerm().content).toBe('beforeafter');
+  });
+
+  it('WebGL 初始化失败时直接回退，不触发半初始化渲染器的光标选项监听', () => {
+    const inst = mgr.create('no-webgl');
+    const terminal = lastTerm();
+    const changed = vi.fn();
+    Object.defineProperty(terminal.options, 'cursorBlink', { get: () => true, set: changed });
+    vi.spyOn(terminal, 'loadAddon').mockImplementationOnce(() => {
+      throw new Error('WebGL2 not supported');
+    });
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    try {
+      mgr.setVisible('no-webgl', true);
+      expect(inst.renderer).toBeNull();
+      getTerminalSessionView()!.release('no-webgl');
+      expect(changed).not.toHaveBeenCalled();
+      expect(terminal.disposed).toBe(true);
+    } finally {
+      warn.mockRestore();
+    }
+  });
+
+  it('重试成功替换失败标签时，在卸载 WebGL 前停止旧终端的闪烁计时器', () => {
+    const inst = mgr.create('failed');
+    mgr.setVisible('failed', true);
+    const terminal = lastTerm();
+    let blinkAtDispose: unknown;
+    vi.spyOn(inst.renderer!, 'dispose').mockImplementation(() => {
+      blinkAtDispose = terminal.options.cursorBlink;
+    });
+    getTerminalSessionView()!.release('failed');
+    expect(blinkAtDispose).toBe(false);
+    expect(terminal.disposed).toBe(true);
+  });
+
+  it.each([true, false])('WebGL 丢失后保留原光标闪烁设置 %s', (blink) => {
+    const inst = mgr.create('front');
+    const terminal = lastTerm();
+    terminal.options.cursorBlink = blink;
+    mgr.setVisible('front', true);
+    if (!(inst.renderer instanceof h.Inert)) throw new Error('未挂载 WebGL');
+    inst.renderer.loseContext!();
+    expect(inst.renderer).toBeNull();
+    expect(inst.terminal).toBe(terminal);
+    expect(terminal.options.cursorBlink).toBe(blink);
   });
 
   it('长驻后台的全屏程序释放画布，切回复用原终端和输入通道', async () => {
