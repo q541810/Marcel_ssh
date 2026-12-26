@@ -11,9 +11,7 @@ use super::{is_task_cancelled, PersistedToolResult, MAX_CONCURRENT_TOOL_EXECUTIO
 use crate::agent::conversation_persister::ConversationPersister;
 use crate::agent::plan_handler::{handle_plan_tool_output, PlanToolOverride};
 use crate::agent::risk::Disposition;
-use crate::agent::tool_dispatcher::{
-    ApprovalPrefetch, ApprovalSlot, ToolDispatcher, ToolResultEvent,
-};
+use crate::agent::tool_dispatcher::{ApprovalPrefetch, ApprovalSlot, ToolDispatcher};
 use crate::agent::tools::{CommandHost, ToolContext, ToolRegistry};
 use crate::config::settings::AgentModeSettings;
 use crate::emit_event;
@@ -510,24 +508,7 @@ async fn execute_single_tool(
         }
 
         // Emit result to frontend
-        emit_event(
-            app,
-            event_name,
-            ToolResultEvent {
-                event_type: "toolResult".into(),
-                tool_call_id: tc.id.clone(),
-                tool_name: tc.name.clone(),
-                arguments: tc.arguments.clone(),
-                summary: exec.summary.clone(),
-                result: exec.output.clone(),
-                success: exec.success,
-                blocked: exec.blocked,
-                was_timeout: exec.was_timeout,
-                was_aborted: exec.was_aborted,
-                metadata: exec.metadata.clone(),
-                image_paths: exec.image_paths.clone(),
-            },
-        );
+        emit_event(app, event_name, &exec.event(tc));
     }
 
     let persisted = PersistedToolResult {

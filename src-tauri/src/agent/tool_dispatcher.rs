@@ -20,26 +20,23 @@ use crate::llm::provider::{LlmConfig, LlmMessage, ToolCall};
 use crate::llm::registry::NetPolicy;
 use crate::AppState;
 
-/// Event containing a tool call result, sent to the frontend.
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub(crate) struct ToolResultEvent {
-    #[serde(rename = "type")]
-    pub event_type: String,
-    pub tool_call_id: String,
-    pub tool_name: String,
-    pub arguments: serde_json::Value,
-    pub summary: String,
-    pub result: String,
-    pub success: bool,
-    pub blocked: bool,
-    pub was_timeout: bool,
-    #[serde(default)]
-    pub was_aborted: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub metadata: Option<serde_json::Value>,
+/// 事件同步序列化，直接借用随后还要交给对话的参数、正文和附件。
+#[derive(Serialize)]
+#[serde(tag = "type", rename = "toolResult", rename_all = "camelCase")]
+pub(crate) struct ToolResultEvent<'a> {
+    tool_call_id: &'a str,
+    tool_name: &'a str,
+    arguments: &'a serde_json::Value,
+    summary: &'a str,
+    result: &'a str,
+    success: bool,
+    blocked: bool,
+    was_timeout: bool,
+    was_aborted: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub image_paths: Option<Vec<String>>,
+    metadata: Option<&'a serde_json::Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    image_paths: Option<&'a [String]>,
 }
 
 /// Event emitted when model-based approval check starts.
@@ -88,6 +85,22 @@ pub(crate) struct DispatchResult {
 }
 
 impl DispatchResult {
+    pub(crate) fn event<'a>(&'a self, call: &'a ToolCall) -> ToolResultEvent<'a> {
+        ToolResultEvent {
+            tool_call_id: &call.id,
+            tool_name: &call.name,
+            arguments: &call.arguments,
+            summary: &self.summary,
+            result: &self.output,
+            success: self.success,
+            blocked: self.blocked,
+            was_timeout: self.was_timeout,
+            was_aborted: self.was_aborted,
+            metadata: self.metadata.as_ref(),
+            image_paths: self.image_paths.as_deref(),
+        }
+    }
+
     fn from_tool_output(o: ToolOutput, disposition: Disposition) -> Self {
         let was_timeout = o
             .metadata
@@ -1629,6 +1642,34 @@ mod tests {
     use super::*;
     use crate::agent::risk::{CustomRiskRule, RuleConfig};
     use std::collections::BTreeMap;
+
+    #[test]
+    fn tool_result_event_borrows_output_and_preserves_wire_format() {
+        let call = ToolCall {
+            id: "call-1".into(),
+            name: "read_file".into(),
+            arguments: serde_json::json!({"path": "中文.txt"}),
+        };
+        let mut result =
+            DispatchResult::from_tool_output(ToolOutput::ok("读取", "甲\n乙"), Disposition::Allow);
+        let event = result.event(&call);
+        assert!(std::ptr::eq(event.arguments, &call.arguments));
+        assert!(std::ptr::eq(event.result, result.output.as_str()));
+        assert_eq!(
+            serde_json::to_string(&event).unwrap(),
+            concat!(
+                r#"{"type":"toolResult","toolCallId":"call-1","toolName":"read_file","#,
+                r#""arguments":{"path":"中文.txt"},"summary":"读取","result":"甲\n乙","#,
+                r#""success":true,"blocked":false,"wasTimeout":false,"wasAborted":false}"#
+            )
+        );
+        result.metadata = Some(serde_json::json!({"pages": 2}));
+        result.image_paths = Some(vec!["1.png".into(), "2.png".into()]);
+        let event = result.event(&call);
+        let json = serde_json::to_value(&event).unwrap();
+        assert_eq!(json["metadata"], serde_json::json!({"pages": 2}));
+        assert_eq!(json["imagePaths"], serde_json::json!(["1.png", "2.png"]));
+    }
 
     fn default_settings() -> AgentModeSettings {
         AgentModeSettings {
