@@ -74,19 +74,35 @@ pub fn parse_tools_list(value: serde_json::Value) -> Result<Vec<McpToolInfo>, Ap
     Ok(result.tools)
 }
 
-pub fn flatten_tool_call_result(value: serde_json::Value) -> String {
-    let Some(content) = value.get("content").and_then(|v| v.as_array()) else {
+pub fn flatten_tool_call_result(mut value: serde_json::Value) -> String {
+    use serde_json::Value;
+
+    let Some(Value::Array(content)) = value.get_mut("content") else {
         return serde_json::to_string_pretty(&value).unwrap_or_else(|_| value.to_string());
     };
-    let mut parts = Vec::new();
-    for item in content {
-        if let Some(text) = item.get("text").and_then(|v| v.as_str()) {
-            parts.push(text.to_string());
+    // 单段结果直接交还响应中的字符串。非文本项保留原结构，仍按原样输出 JSON。
+    let content = std::mem::take(content);
+    drop(value);
+    let mut parts = content.into_iter().map(|mut item| {
+        if let Some(Value::String(text)) = item.get_mut("text") {
+            std::mem::take(text)
         } else {
-            parts.push(serde_json::to_string_pretty(item).unwrap_or_else(|_| item.to_string()));
+            serde_json::to_string_pretty(&item).unwrap_or_else(|_| item.to_string())
         }
+    });
+    let Some(mut result) = parts.next() else {
+        return String::new();
+    };
+    if parts.len() == 0 {
+        return result;
     }
-    parts.join("\n")
+    let rest: Vec<_> = parts.collect();
+    result.reserve_exact(rest.iter().map(|part| part.len() + 1).sum());
+    for part in rest {
+        result.push('\n');
+        result.push_str(&part);
+    }
+    result
 }
 
 #[cfg(test)]
@@ -108,6 +124,28 @@ mod tests {
             "content": [{ "type": "text", "text": "hello" }, { "type": "text", "text": "world" }]
         }));
         assert_eq!(text, "hello\nworld");
+    }
+
+    #[test]
+    fn single_text_result_reuses_the_received_string() {
+        let value = serde_json::json!({"content": [{"text": "一段中文🙂"}]});
+        let text = value["content"][0]["text"].as_str().unwrap().as_ptr();
+        let result = flatten_tool_call_result(value);
+        assert_eq!(result, "一段中文🙂");
+        assert_eq!(result.as_ptr(), text);
+    }
+
+    #[test]
+    fn flatten_keeps_empty_parts_and_error_text() {
+        assert_eq!(
+            flatten_tool_call_result(serde_json::json!({"content": []})),
+            ""
+        );
+        let value = serde_json::json!({
+            "isError": true,
+            "content": [{"text": ""}, {"text": "失败\n详情"}, {"text": ""}, {"text": ""}]
+        });
+        assert_eq!(flatten_tool_call_result(value), "\n失败\n详情\n\n");
     }
 
     #[test]
@@ -180,20 +218,32 @@ mod tests {
 
     #[test]
     fn flatten_no_content_falls_back_to_string() {
-        let text = flatten_tool_call_result(serde_json::json!({ "status": "ok" }));
-        assert!(text.contains("ok"));
+        for value in [
+            serde_json::json!({ "status": "ok" }),
+            serde_json::json!({ "content": "失败", "isError": true }),
+            serde_json::json!({ "content": null }),
+            serde_json::Value::Null,
+        ] {
+            let expected = serde_json::to_string_pretty(&value).unwrap();
+            assert_eq!(flatten_tool_call_result(value), expected);
+        }
     }
 
     #[test]
     fn flatten_mixed_content_items() {
-        let text = flatten_tool_call_result(serde_json::json!({
+        let value = serde_json::json!({
             "content": [
                 { "type": "text", "text": "a" },
                 { "type": "image", "data": "x" },
+                { "type": "other", "text": { "detail": "保留" } },
                 { "type": "text", "text": "b" }
             ]
-        }));
-        assert!(text.contains("a"));
-        assert!(text.contains("b"));
+        });
+        let image = serde_json::to_string_pretty(&value["content"][1]).unwrap();
+        let other = serde_json::to_string_pretty(&value["content"][2]).unwrap();
+        assert_eq!(
+            flatten_tool_call_result(value),
+            format!("a\n{image}\n{other}\nb")
+        );
     }
 }
