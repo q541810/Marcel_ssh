@@ -262,22 +262,32 @@ async fn read_error_body(response: reqwest::Response) -> String {
     }
 }
 
-/// 把流式原始字节追加进缓冲，取出所有**完整** SSE 行（不含行尾 `\r?\n`）。
+/// 取出所有**完整** SSE 行（不含行尾 `\r?\n`）。缓冲从空开始，只留上次的半行。
 ///
 /// chunk 边界可能落在多字节 UTF-8 字符中间；这里按字节找 `\n`
 /// （UTF-8 多字节序列的续字节均 ≥ 0x80，不可能含 `0x0A`），
 /// 只对完整行做解码，尾部半截字符留到下一 chunk。
 pub(crate) fn take_sse_lines(buffer: &mut Vec<u8>, chunk: &[u8]) -> Vec<String> {
-    buffer.extend_from_slice(chunk);
     let mut lines = Vec::new();
-    while let Some(idx) = buffer.iter().position(|&b| b == b'\n') {
-        let mut line_bytes: Vec<u8> = buffer.drain(..=idx).collect();
-        line_bytes.pop(); // 去掉 \n
-        if line_bytes.last() == Some(&b'\r') {
-            line_bytes.pop();
+    // 完成帧可能含整段工具参数。只扫描新字节，避免每次都从长行开头重找换行。
+    for part in chunk.split_inclusive(|&b| b == b'\n') {
+        let Some(line) = part.strip_suffix(b"\n") else {
+            buffer.extend_from_slice(part);
+            break;
+        };
+        if buffer.is_empty() {
+            let line = line.strip_suffix(b"\r").unwrap_or(line);
+            lines.push(String::from_utf8_lossy(line).into_owned());
+        } else {
+            // CR 和 LF 也可能分在两块。拼齐后将半行缓冲直接交给字符串。
+            buffer.extend_from_slice(line);
+            if buffer.last() == Some(&b'\r') {
+                buffer.pop();
+            }
+            let text = String::from_utf8(std::mem::take(buffer))
+                .unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned());
+            lines.push(text);
         }
-        // 完整行在 `\n` 处闭合，不可能切开多字节字符；lossy 仅作异常兜底
-        lines.push(String::from_utf8_lossy(&line_bytes).into_owned());
     }
     lines
 }
@@ -415,6 +425,40 @@ mod tests {
         let lines = take_sse_lines(&mut buf, b"data: partial");
         assert!(lines.is_empty());
         assert_eq!(buf, b"data: partial");
+    }
+
+    #[test]
+    fn sse_chunk_boundaries_preserve_lines_and_raw_tail() {
+        let mut bytes = "data: 中文🙂\r\n\r\n\n".as_bytes().to_vec();
+        bytes.extend_from_slice(b"bad:\xff\xe4\xbd\nx\r\r\ntail:\xf0\x9f");
+        for i in 0..=bytes.len() {
+            for j in i..=bytes.len() {
+                let mut buf = Vec::new();
+                let mut lines = Vec::new();
+                for chunk in [&bytes[..i], &bytes[i..j], &bytes[j..]] {
+                    lines.extend(take_sse_lines(&mut buf, chunk));
+                }
+                assert_eq!(
+                    lines,
+                    ["data: 中文🙂", "", "", "bad:\u{fffd}\u{fffd}", "x\r"]
+                );
+                assert_eq!(buf, b"tail:\xf0\x9f");
+            }
+        }
+    }
+
+    #[test]
+    fn long_sse_line_releases_buffer_before_next_event() {
+        let mut buf = Vec::new();
+        let chunk = [b'a'; 4096];
+        for _ in 0..64 {
+            assert!(take_sse_lines(&mut buf, &chunk).is_empty());
+        }
+        let lines = take_sse_lines(&mut buf, b"\r\n\ndata: next\n\nd");
+        assert_eq!(lines[0], "a".repeat(64 * chunk.len()));
+        assert_eq!(&lines[1..], ["", "data: next", ""]);
+        assert_eq!(buf, b"d");
+        assert!(buf.capacity() < chunk.len());
     }
 
     #[test]
