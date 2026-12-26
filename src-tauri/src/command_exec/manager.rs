@@ -1206,7 +1206,6 @@ impl CommandExecutionManager {
                         if changed.is_err() {
                             break;
                         }
-                        // 只是来了新输出（状态检查会把这一轮放过去，继续等）。
                     }
                 }
             }

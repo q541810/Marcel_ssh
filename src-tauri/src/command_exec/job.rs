@@ -11,9 +11,7 @@
 //! - 溢出文件本身有上限 [`MAX_SPILL_BYTES`]：命令产出超过它的部分**无处
 //!   可存**，回读时如实报 lossy，而不是拿内存尾巴冒充全量（见
 //!   [`OutputRead`]）。
-//! - `notify` watch 通道在每有新输出或状态迁移时递增总字节数，`job_output(wait=true)`
-//!   在它上面非忙等；但**只有作业结算**才结束等待，中途的新输出不会（语义见
-//!   manager 的 `job_output`）。
+//! - 仅在作业结算时通过 watch 唤醒等待方。输出仍逐段落盘和计数，等待到点也能读到最新进度。
 //!
 //! 安全约定：`JobInfo.command` 只存展示命令（截断），绝不存含 sudo
 //! 密码的实际执行命令；溢出文件内容为远端输出，路径在应用私有目录下。
@@ -426,7 +424,7 @@ pub(crate) struct JobInstance {
     /// 终止来源。仅结算为 Killed/断连失败时落值（首次结算者为准）；
     /// `None` = 尚未结算或旧数据/未知来源，展示层必须保持中性文案。
     pub(crate) cancel_reason: Option<CancelReason>,
-    /// 新输出/状态迁移通知（值 = total_bytes_written）。
+    /// 作业结算通知（值为结算时已收到的字节数）。
     pub notify_tx: watch::Sender<usize>,
     /// 结算通知是否已投递给所属 agent（等价 DSH 的 reported）。
     /// 置位后该作业不再产生新的「已完成」通知；agent 循环挂起消费与 `job_output`
@@ -569,7 +567,7 @@ impl JobInstance {
         }
     }
 
-    /// 追加一段输出：写溢出文件 + 进环形缓冲 + 通知等待方。
+    /// 逐段写入溢出文件和环形缓冲，同时更新字节数和最近输出时间。
     ///
     /// 溢出文件达 [`MAX_SPILL_BYTES`] 后停止写入并只记一次警告：内存尾巴
     /// 继续滚动（诊断价值集中在尾部），超出的部分回读时如实报 lossy。
@@ -605,7 +603,6 @@ impl JobInstance {
         self.total_bytes_written += bytes.len();
         self.info.total_output_bytes = self.total_bytes_written;
         self.last_output_at = Some(Instant::now());
-        let _ = self.notify_tx.send(self.total_bytes_written);
     }
 
     /// 仅用于作业发布前移交前台输出。空洞之后的数据不能再接到文件尾，
@@ -1072,6 +1069,25 @@ mod tests {
             read.invalid_utf8 |= next.invalid_utf8;
         }
         read
+    }
+
+    #[test]
+    fn only_settlement_wakes_waiters_while_output_stays_readable() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut job = instance("job_wait");
+        let mut waiter = job.notify_tx.subscribe();
+        let chunk = "构建中…\n";
+        for _ in 0..128 {
+            job.append_output(chunk.as_bytes(), temp.path());
+        }
+        assert!(!waiter.has_changed().unwrap());
+        let expected = chunk.repeat(128);
+        assert_eq!(collect_output(&job, 0).text, expected);
+        job.finalize(JobStatus::Completed);
+        assert!(waiter.has_changed().unwrap());
+        assert_eq!(*waiter.borrow_and_update(), expected.len());
+        job.finalize(JobStatus::Killed);
+        assert!(!waiter.has_changed().unwrap());
     }
 
     #[test]
