@@ -1215,6 +1215,20 @@ async fn open_sftp_on(
     Ok(inner)
 }
 
+/// 对齐 russh-sftp 的 File::poll_read。没有单独声明 READ 上限时，
+/// DATA 应答的 9 字节开销也要算进协商的包长。先限制到窗口块长再转 u32。
+fn sftp_read_chunk(limits: russh_sftp::client::rawsession::Limits) -> u32 {
+    let max_read = limits.read_len.unwrap_or_else(|| {
+        let local = u64::from(russh_sftp::client::Config::default().max_packet_len);
+        limits
+            .packet_len
+            .unwrap_or(local)
+            .min(local)
+            .saturating_sub(9)
+    });
+    max_read.min(128 * 1024) as u32
+}
+
 /// 与 [`open_sftp_on`] 同一条路，但构建裸会话并单独协商读块上限
 /// （`SftpSession::new_with_config` 的启动序列逐句对齐，见其源码）。
 async fn open_sftp_raw_on(
@@ -1238,9 +1252,7 @@ async fn open_sftp_raw_on(
         .init()
         .await
         .map_err(|e| AppError::Ssh(format!("初始化 SFTP 会话失败: {}", e)))?;
-    // fs::File 的读块口径：limits@openssh.com 的 read_len，否则 max_packet_len-9
-    // （russh-sftp Config 默认 262144）。
-    let mut max_read_len = 262144u64 - 9;
+    let mut limits = russh_sftp::client::rawsession::Limits::default();
     if version
         .extensions
         .get("limits@openssh.com")
@@ -1248,10 +1260,8 @@ async fn open_sftp_raw_on(
     {
         match raw.limits().await {
             Ok(server_limits) => {
-                if server_limits.max_read_len > 0 {
-                    max_read_len = server_limits.max_read_len;
-                }
-                raw.set_limits(russh_sftp::client::rawsession::Limits::from(server_limits));
+                limits = server_limits.into();
+                raw.set_limits(limits);
             }
             Err(e) if strict_limits => {
                 return Err(AppError::Ssh(format!("初始化 SFTP 会话失败: {}", e)));
@@ -1262,7 +1272,7 @@ async fn open_sftp_raw_on(
             }
         }
     }
-    Ok((raw, (max_read_len as u32).min(128 * 1024)))
+    Ok((raw, sftp_read_chunk(limits)))
 }
 
 /// 给刚创建的共享会话挂上空闲回收：闲置够久就释放服务器上的 `sftp-server` 进程
@@ -1922,6 +1932,26 @@ mod shared_sftp_tests {
         let error = executor.download("s1", "/missing", path).await.unwrap_err();
         assert!(error.to_string().contains("获取远端文件信息失败: /missing"));
         assert_eq!(std::fs::read(path).unwrap(), CONTENT);
+    }
+
+    #[test]
+    fn read_chunks_respect_negotiated_packet_size_without_truncating_large_limits() {
+        use russh_sftp::client::rawsession::Limits;
+
+        let chunk = |packet_len, read_len| {
+            sftp_read_chunk(Limits {
+                packet_len,
+                read_len,
+                ..Limits::default()
+            })
+        };
+        assert_eq!(chunk(None, None), 128 * 1024);
+        assert_eq!(chunk(Some(32768), None), 32768 - 9);
+        assert_eq!(chunk(Some(8), None), 0);
+        assert_eq!(chunk(Some(32768), Some(8192)), 8192);
+        assert_eq!(chunk(Some(1 << 32), None), 128 * 1024);
+        assert_eq!(chunk(None, Some(1 << 32)), 128 * 1024);
+        assert_eq!(chunk(None, Some((1 << 32) + 1)), 128 * 1024);
     }
 
     #[tokio::test]
