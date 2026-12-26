@@ -93,6 +93,67 @@ function actorRect(actor: HTMLElement, hit: HTMLElement): void {
 }
 
 describe('玛瑟尔活动区 DOM 接线', () => {
+  it('设置页重新开启吉祥物时，保活的隐藏会话不逐帧重试测量', async () => {
+    await act(async () => root.render(
+      <div style={{ display: 'none' }}>
+        {Array.from({ length: 5 }, (_, i) => (
+          <MascotPlayground key={i} conversationId={`c${i}`} visible={false} />
+        ))}
+      </div>,
+    ));
+    expect(host.querySelectorAll('[data-mascot-hit="body"]')).toHaveLength(5);
+    const reads = vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect');
+    // 模拟在设置页停留 10 秒，60Hz 屏幕。
+    for (let i = 1; i <= 600; i++) {
+      const pending = [...frameCallbacks.values()];
+      frameCallbacks.clear();
+      for (const callback of pending) callback(i * 1000 / 60);
+    }
+    expect(reads.mock.calls.length).toBe(0);
+    expect(frameCallbacks.size).toBe(0);
+  });
+
+  it('首帧布局尚未就绪时不轮询，尺寸可用后依然贴右并响应拖拽', async () => {
+    const { hit, actor, area } = await mount();
+    const pending = [...frameCallbacks.values()];
+    frameCallbacks.clear();
+    act(() => { for (const callback of pending) callback(16); });
+    expect(frameCallbacks.size).toBe(0);
+    layout(area, hit);
+    expect(actor.style.transform).toBe('translate3d(271.00px, 0.00px, 0)');
+    pointer(hit, 'pointerdown', 290, 10);
+    pointer(hit, 'pointermove', 220, 40);
+    expect(actor.style.transform).toBe('translate3d(201.00px, -22.00px, 0)');
+  });
+
+  it('切走后零尺寸通知不会把位置挤回左边，返回时重新启用待机跳跃', async () => {
+    const { hit, actor, area } = await mount();
+    layout(area, hit);
+    const initial = actor.style.transform;
+    await act(async () => root.render(<MascotPlayground conversationId="c1" visible={false} />));
+    Object.defineProperty(hit, 'offsetWidth', { configurable: true, get: () => 0 });
+    act(() => { resizeCallback?.([], {} as ResizeObserver); });
+    expect(frameCallbacks.size).toBe(0);
+    expect(actor.style.transform).toBe(initial);
+    const wander = vi.spyOn(window, 'setTimeout');
+    await act(async () => root.render(<MascotPlayground conversationId="c1" visible />));
+    layout(area, hit);
+    expect(actor.style.transform).toBe(initial);
+    expect(wander).toHaveBeenCalledWith(expect.any(Function), 2000);
+  });
+
+  it('隐藏期间收到尺寸通知不测量，恢复时即使没有新通知也按新宽度定位', async () => {
+    const { hit, actor, area } = await mount();
+    const hidden = vi.spyOn(document, 'hidden', 'get').mockReturnValue(true);
+    act(() => { document.dispatchEvent(new Event('visibilitychange')); });
+    layout(area, hit, 414);
+    expect(frameCallbacks.size).toBe(0);
+    expect(actor.style.transform).toBe('');
+    hidden.mockReturnValue(false);
+    act(() => { document.dispatchEvent(new Event('visibilitychange')); });
+    expect(actor.style.transform).toBe('translate3d(357.00px, 0.00px, 0)');
+  });
+
   it('真实身体热区与活动区共同确定初始位置和拖拽偏移', async () => {
     const { hit, actor, area } = await mount();
     expect(hit.style.touchAction).toBe('none');

@@ -38,7 +38,7 @@ export default function MascotPlaygroundView({ conversationId, visible, accessor
   const reducedMotion = useReducedMotion();
   const areaRef = useRef<HTMLDivElement>(null);
   const actorRef = useRef<HTMLDivElement>(null);
-  const engineRef = useRef<MascotPlayground | null>(null);
+  const syncRef = useRef<(() => void) | null>(null);
   const facingRef = useRef<1 | -1>(1);
   const draggingRef = useRef(false);
   const latest = useRef({ state, visible, reducedMotion, poke });
@@ -56,7 +56,6 @@ export default function MascotPlaygroundView({ conversationId, visible, accessor
       bodySize: { width: hit.offsetWidth, height: hit.offsetHeight },
       reducedMotion: latest.current.reducedMotion,
     });
-    engineRef.current = engine;
     // 按压 / 起跳弹簧归活动区：只有它知道这一次是点按还是拖拽。
     const bounce: LogoBounce = createLogoBounce(poseElement, () => latest.current.reducedMotion);
     let disposed = false;
@@ -67,8 +66,6 @@ export default function MascotPlaygroundView({ conversationId, visible, accessor
     let activePointer: number | null = null;
     let suppressClick = false;
     let measured = false;
-    let measureFrame = 0;
-    let geometryReady = false;
     let geometryKey = '';
     let bounds: MascotBounds = { minX: 0, maxX: 0, maxY: 0 };
 
@@ -119,18 +116,16 @@ export default function MascotPlaygroundView({ conversationId, visible, accessor
       }, 2000);
     };
     const measure = () => {
+      // 手机保活页可能在 display:none 时就挂载。等尺寸通知或页面恢复，不逐帧轮询，
+      // 也不让隐藏时的零尺寸把上次停留的位置挤到左边。
+      if (disposed || !pageVisible || !latest.current.visible || !hit.offsetWidth) return;
       // 只量静止布局：hit 本身会被 pose 缩放，actor 会随拖拽移动。
       // 从这两个正在动的矩形反推边界，会把位置误差越攒越大。
       const canvas = actor.querySelector('canvas');
       const areaRect = area.getBoundingClientRect();
       const canvasWidth = canvas ? Number.parseFloat(canvas.style.width) : 0;
       const canvasHeight = canvas ? Number.parseFloat(canvas.style.height) : 0;
-      if (!geometryReady && (!canvas || hit.offsetWidth === 0 || canvasWidth === 0)) {
-        if (!measureFrame) measureFrame = requestAnimationFrame(() => { measureFrame = 0; measure(); });
-        return;
-      }
-      if (!canvas) return;
-      geometryReady = true;
+      if (!canvasWidth || !canvasHeight) return;
       const key = `${areaRect.width}:${canvasWidth}:${canvasHeight}:${hit.offsetWidth}:${hit.offsetHeight}:${hit.offsetLeft}:${hit.offsetTop}`;
       if (key === geometryKey) return;
       geometryKey = key;
@@ -152,10 +147,20 @@ export default function MascotPlaygroundView({ conversationId, visible, accessor
       render();
     };
     const sync = () => {
+      pageVisible = !document.hidden;
       const active = pageVisible && latest.current.visible;
+      if (!active && activePointer !== null) {
+        engine.pointerCancel(activePointer, performance.now());
+        if (hit.hasPointerCapture(activePointer)) hit.releasePointerCapture(activePointer);
+        activePointer = null;
+        suppressClick = true;
+        bounce.release(0);
+        hit.style.cursor = '';
+      }
       engine.setEnabled(active, performance.now());
       engine.setReducedMotion(latest.current.reducedMotion);
       if (active) {
+        measure();
         wake();
         scheduleWander();
       } else {
@@ -216,18 +221,6 @@ export default function MascotPlaygroundView({ conversationId, visible, accessor
       event.preventDefault();
       event.stopPropagation();
     };
-    const visibility = () => {
-      pageVisible = !document.hidden;
-      if (!pageVisible && activePointer !== null) {
-        engine.pointerCancel(activePointer, performance.now());
-        activePointer = null;
-        suppressClick = true;
-        bounce.release(0);
-        hit.style.cursor = '';
-      }
-      sync();
-    };
-
     actor.style.position = 'absolute';
     actor.style.left = '0';
     actor.style.bottom = '0';
@@ -240,26 +233,26 @@ export default function MascotPlaygroundView({ conversationId, visible, accessor
     hit.addEventListener('pointerup', up);
     hit.addEventListener('pointercancel', cancel);
     hit.addEventListener('click', click, true);
-    document.addEventListener('visibilitychange', visibility);
+    syncRef.current = sync;
+    document.addEventListener('visibilitychange', sync);
     const observer = typeof ResizeObserver === 'undefined' ? null : new ResizeObserver(measure);
+    if (!observer) window.addEventListener('resize', measure);
     observer?.observe(area);
     observer?.observe(hit);
     // area 高度固定时窗口左右缩放不会触发它的 ResizeObserver；观察内容列才能跟上宽度。
     const column = area.parentElement;
     if (column) observer?.observe(column);
-    measure();
-    sync();
 
     return () => {
       disposed = true;
       engine.dispose();
-      engineRef.current = null;
+      syncRef.current = null;
       bounce.dispose();
       if (raf) cancelAnimationFrame(raf);
-      if (measureFrame) cancelAnimationFrame(measureFrame);
       window.clearTimeout(wanderTimer);
       observer?.disconnect();
-      document.removeEventListener('visibilitychange', visibility);
+      if (!observer) window.removeEventListener('resize', measure);
+      document.removeEventListener('visibilitychange', sync);
       hit.removeEventListener('pointerdown', down);
       hit.removeEventListener('pointermove', move);
       hit.removeEventListener('pointerup', up);
@@ -276,11 +269,9 @@ export default function MascotPlaygroundView({ conversationId, visible, accessor
   }, [ready]);
 
   useEffect(() => {
-    const engine = engineRef.current;
-    if (!engine) return;
-    engine.setEnabled(visible && !document.hidden, performance.now());
-    engine.setReducedMotion(reducedMotion);
-  }, [visible, reducedMotion]);
+    // 页签切换和应用前后台走同一套停表与恢复逻辑。
+    syncRef.current?.();
+  }, [ready, visible, reducedMotion]);
 
   return (
     <div className="pointer-events-none absolute inset-x-0 bottom-0 z-10 px-3">
