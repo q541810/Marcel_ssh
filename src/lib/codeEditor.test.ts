@@ -1,3 +1,4 @@
+import { SearchCursor } from '@codemirror/search';
 import { ChangeSet, EditorState, Text } from '@codemirror/state';
 import { describe, expect, it } from 'vitest';
 import { detectLineSeparator, getFileExtension, readDocText } from './codeEditor';
@@ -70,5 +71,26 @@ describe('批量替换', () => {
     expect(readDocText(next)).toBe('W\nRN\r\nE\r\n🌏\r\n尾');
     const erased = ChangeSet.of(Array.from({ length: 9 }, (_, i) => ({ from: i, to: i + 1 })), 9);
     expect(erased.apply(Text.of(['123456789'])).eq(Text.empty)).toBe(true);
+  });
+});
+
+describe('编辑器文字查找', () => {
+  it('ASCII 与兼容字符仍共用归一化规则，续查位置按原文记录', () => {
+    const doc = Text.of(['kKK', 'ﬃffi🌏中文']);
+    const matches = (query: string) => {
+      const cursor = new SearchCursor(doc, query, 0, doc.length, (text) => text.toLowerCase());
+      const results = [];
+      while (!cursor.next().done) {
+        const { from, to } = cursor.value;
+        results.push([from, to, doc.sliceString(from, to)]);
+      }
+      return results;
+    };
+    expect(matches('K')).toEqual([[0, 1, 'k'], [1, 2, 'K'], [2, 3, 'K']]);
+    expect(matches('K')).toEqual(matches('K'));
+    expect(matches('ffi')).toEqual([[4, 5, 'ﬃ'], [5, 8, 'ffi']]);
+    expect(matches('I🌏中')).toEqual([[7, 11, 'i🌏中']]);
+    expect(matches('k\nﬃ')).toEqual([[2, 5, 'K\nﬃ']]);
+    expect(matches('Kx')).toEqual([]);
   });
 });

@@ -5,6 +5,7 @@ settings:
   excludeLinksFromLockfile: false
 
 patchedDependencies:
+  '@codemirror/search@6.7.0': 359beaff60a8e33aa0437e617b8fcb1ca0ff4182a923d2aea65d71ccb633e207
   '@codemirror/state@6.6.0': c512fdf244f3d87eec5095c21c570cf39a40f6f3c2154f2bf52ab9ff57a443cf
 
 importers:
@@ -49,7 +50,7 @@ importers:
         version: 6.5.3
       '@codemirror/search':
         specifier: ^6.7.0
-        version: 6.7.0
+        version: 6.7.0(patch_hash=359beaff60a8e33aa0437e617b8fcb1ca0ff4182a923d2aea65d71ccb633e207)
       '@codemirror/state':
         specifier: ^6.6.0
         version: 6.6.0(patch_hash=c512fdf244f3d87eec5095c21c570cf39a40f6f3c2154f2bf52ab9ff57a443cf)
@@ -3043,7 +3044,7 @@ snapshots:
       '@codemirror/view': 6.43.0
       crelt: 1.0.6
 
-  '@codemirror/search@6.7.0':
+  '@codemirror/search@6.7.0(patch_hash=359beaff60a8e33aa0437e617b8fcb1ca0ff4182a923d2aea65d71ccb633e207)':
     dependencies:
       '@codemirror/state': 6.6.0(patch_hash=c512fdf244f3d87eec5095c21c570cf39a40f6f3c2154f2bf52ab9ff57a443cf)
       '@codemirror/view': 6.43.0

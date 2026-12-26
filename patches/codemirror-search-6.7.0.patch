@@ -1,0 +1,16 @@
+diff --git a/dist/index.js b/dist/index.js
+--- a/dist/index.js
++++ b/dist/index.js
+@@ -5,3 +5,3 @@
+ const basicNormalize = typeof String.prototype.normalize == "function"
+-    ? x => x.normalize("NFKD") : x => x;
++    ? x => (x.length == 1 && x.charCodeAt(0) < 128 ? x : x.normalize("NFKD")) : x => x;
+ /**
+diff --git a/dist/index.cjs b/dist/index.cjs
+--- a/dist/index.cjs
++++ b/dist/index.cjs
+@@ -7,3 +7,3 @@
+ const basicNormalize = typeof String.prototype.normalize == "function"
+-    ? x => x.normalize("NFKD") : x => x;
++    ? x => (x.length == 1 && x.charCodeAt(0) < 128 ? x : x.normalize("NFKD")) : x => x;
+ /**
