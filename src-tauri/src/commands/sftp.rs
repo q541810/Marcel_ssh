@@ -1,3 +1,4 @@
+use russh_sftp::client::error::Error as SftpError;
 use russh_sftp::protocol::OpenFlags;
 use serde::Serialize;
 use serde_json::json;
@@ -10,6 +11,7 @@ use crate::command_exec::{CancelReason, CommandSource, CommandTicket, SubmitOutc
 use crate::data::DataSourceId;
 use crate::emit_event;
 use crate::error::AppError;
+use crate::ssh::connection::SshManager;
 use crate::ssh::sftp_atomic::{
     commit_remote_temp_file, create_new_remote_file, has_utf8_bom, read_editable_file,
     remote_sidecar_path, MAX_READ_FILE_BYTES,
@@ -60,9 +62,9 @@ pub struct FileEntry {
     pub mode: u32,
 }
 
-// 下面四个短小的元数据命令（列目录 / 建目录 / 重命名 / 取 mtime）走连接上共享的
-// SFTP 会话（`SshManager::with_shared_sftp`），省掉每次现开通道的三个往返；传输与
-// 文件正文读写仍各自独占通道（`open_sftp`），互不挤占。
+// 列目录、建目录、删除单个文件、重命名、取 mtime 等短操作走共享的 SFTP 会话
+// （`SshManager::with_shared_sftp`），省掉每次现开通道的三个往返。递归删除、
+// 传输与文件正文读写仍各自独占通道（`open_sftp`），互不挤占。
 
 /// A user retry of an Agent transfer keeps the original file access policy.
 #[derive(serde::Deserialize)]
@@ -161,6 +163,18 @@ pub async fn sftp_mkdir(
         .map_err(|e| AppError::Ssh(format!("创建目录失败: {}", e)))
 }
 
+// 只发一条 REMOVE，保留原始错误供共享会话判断请求是否已经发出。
+async fn sftp_remove_file(
+    sftp: &russh_sftp::client::SftpSession,
+    path: &str,
+) -> Result<(), SftpError> {
+    sftp.remove_file(path).await
+}
+
+fn remove_file_error(error: SftpError) -> AppError {
+    AppError::Ssh(format!("删除文件失败: {error}"))
+}
+
 async fn sftp_remove_recursive(
     sftp: &russh_sftp::client::SftpSession,
     path: &str,
@@ -196,21 +210,21 @@ async fn sftp_remove_recursive(
             .await
             .map_err(|e| AppError::Ssh(format!("删除目录失败: {}", e)))?;
     } else {
-        sftp.remove_file(path)
+        sftp_remove_file(sftp, path)
             .await
-            .map_err(|e| AppError::Ssh(format!("删除文件失败: {}", e)))?;
+            .map_err(remove_file_error)?;
     }
     Ok(())
 }
 
-/// 删除远端文件或目录——SFTP 面板与 MCP server 共用的唯一实现。
+/// 递归删除入口，SFTP 面板与 MCP server 共用。
 ///
 /// 调用方说它是目录时，先用 LSTAT 问服务端（STAT 会跟随链接）再决定怎么删：
 /// - 是符号链接：降级成「删链接本身」，绝不走进链接目标递归；
 /// - 其实是普通文件：按文件删（调用方的 `is_dir` 只是列表给的标注，可能不准）；
 /// - LSTAT 失败：保留调用方的判断，让后面的操作报出真实原因。
 ///
-/// 两个入口都必须走这里。MCP 那边曾自己另抄一份递归删除：顶层不问 LSTAT，
+/// 两个入口发起递归删除都必须走这里。MCP 那边曾自己另抄一份递归删除：顶层不问 LSTAT，
 /// `sftp_delete(recursive=true)` 打到指向目录的链接上，会跟着链接进去删光目标。
 pub(crate) async fn sftp_remove_tree(
     sftp: &russh_sftp::client::SftpSession,
@@ -235,9 +249,27 @@ pub async fn sftp_remove(
     path: String,
     is_dir: bool,
 ) -> Result<(), AppError> {
-    let path = validate_sftp_remote_path(&path)?;
-    let sftp = state.ssh_manager.open_sftp(&session_id).await?;
-    sftp_remove_tree(&sftp, &path, is_dir).await
+    remove_entry(&state.ssh_manager, &session_id, &path, is_dir).await
+}
+
+async fn remove_entry(
+    ssh: &SshManager,
+    session_id: &str,
+    path: &str,
+    is_dir: bool,
+) -> Result<(), AppError> {
+    let path = validate_sftp_remote_path(path)?;
+    if is_dir {
+        // 递归中途断线时，前面的删除可能已经生效，不能重跑整棵树。
+        let sftp = ssh.open_sftp(session_id).await?;
+        return sftp_remove_tree(&sftp, &path, true).await;
+    }
+    let path = path.as_str();
+    ssh.with_shared_sftp(session_id, |sftp| async move {
+        sftp_remove_file(&sftp, path).await
+    })
+    .await?
+    .map_err(remove_file_error)
 }
 
 #[tauri::command]
@@ -1338,11 +1370,14 @@ pub async fn sftp_cancel_sysopen(
 mod tests {
     use super::{
         decode_file_content, encode_file_content, error_text, extract_failure_message,
-        is_system_path, sftp_remove_tree, AppError, MAX_PREVIEW_IMAGE_BYTES, MAX_READ_FILE_BYTES,
+        is_system_path, remove_entry, sftp_remove_tree, AppError, SshManager,
+        MAX_PREVIEW_IMAGE_BYTES, MAX_READ_FILE_BYTES,
     };
+    use crate::ssh::known_hosts::KnownHostsStore;
     use russh_sftp::client::SftpSession;
     use russh_sftp::protocol::{Attrs, File, FileAttributes, Handle, Name, Status, StatusCode};
     use russh_sftp::server;
+    use std::sync::{Arc, Mutex};
 
     /// 只记账、不碰真实文件系统的最小 SFTP 服务端，用来钉住递归删除的语义。
     ///
@@ -1478,7 +1513,11 @@ mod tests {
                 .unwrap()
                 .ops
                 .push(format!("remove {filename}"));
-            Ok(ok_status(id))
+            match filename.as_str() {
+                "/denied" => Err(StatusCode::PermissionDenied),
+                "/lost" => Err(StatusCode::ConnectionLost),
+                _ => Ok(ok_status(id)),
+            }
         }
 
         async fn rmdir(&mut self, id: u32, path: String) -> Result<Status, Self::Error> {
@@ -1495,6 +1534,68 @@ mod tests {
 
     fn ops(fs: &DeleteTreeFs) -> Vec<String> {
         fs.0.lock().unwrap().ops.clone()
+    }
+
+    #[tokio::test]
+    async fn remove_entry_reuses_one_channel_across_files_and_permission_errors() {
+        let ssh = SshManager::with_known_hosts(KnownHostsStore::in_memory());
+        let channels = Arc::new(Mutex::new(Vec::new()));
+        let fs = DeleteTreeFs::default();
+        let server = fs.clone();
+        ssh.register_loopback_sftp_session("s", move || server.clone(), channels.clone())
+            .await;
+
+        assert!(remove_entry(&ssh, "s", "/a/../b", false).await.is_err());
+        assert!(channels.lock().unwrap().is_empty());
+        remove_entry(&ssh, "s", "//first", false).await.unwrap();
+        let denied = remove_entry(&ssh, "s", "/denied", false).await.unwrap_err();
+        assert!(matches!(denied, AppError::Ssh(msg) if msg.starts_with("删除文件失败: ")));
+        remove_entry(&ssh, "s", "/last", false).await.unwrap();
+        assert_eq!(channels.lock().unwrap().len(), 1);
+        assert_eq!(
+            ops(&fs),
+            ["remove /first", "remove /denied", "remove /last"]
+        );
+
+        // 服务端已收到请求，连接丢失时只能让下一项重建，不能重发本项。
+        assert!(remove_entry(&ssh, "s", "/lost", false).await.is_err());
+        assert_eq!(channels.lock().unwrap().len(), 1);
+        remove_entry(&ssh, "s", "/next", false).await.unwrap();
+        assert_eq!(channels.lock().unwrap().len(), 2);
+        assert_eq!(&ops(&fs)[3..], ["remove /lost", "remove /next"]);
+    }
+
+    #[tokio::test]
+    async fn remove_entry_keeps_directories_dedicated_and_never_follows_links() {
+        let ssh = SshManager::with_known_hosts(KnownHostsStore::in_memory());
+        let channels = Arc::new(Mutex::new(Vec::new()));
+        let fs = DeleteTreeFs::following_symlinks();
+        let server = fs.clone();
+        ssh.register_loopback_sftp_session("s", move || server.clone(), channels.clone())
+            .await;
+
+        remove_entry(&ssh, "s", "/first", false).await.unwrap();
+        remove_entry(&ssh, "s", "/tree-link", true).await.unwrap();
+        assert_eq!(channels.lock().unwrap().len(), 2);
+        remove_entry(&ssh, "s", "/tree", true).await.unwrap();
+        assert_eq!(channels.lock().unwrap().len(), 3);
+        remove_entry(&ssh, "s", "/last", false).await.unwrap();
+        assert_eq!(channels.lock().unwrap().len(), 3);
+        assert_eq!(
+            ops(&fs),
+            [
+                "remove /first",
+                "remove /tree-link",
+                "opendir /tree",
+                "remove /tree/file.txt",
+                "remove /tree/link",
+                "opendir /tree/realdir",
+                "remove /tree/realdir/inside.txt",
+                "rmdir /tree/realdir",
+                "rmdir /tree",
+                "remove /last",
+            ]
+        );
     }
 
     /// READDIR 如实报出链接的服务端（OpenSSH 这类）：完整的一次递归删除长什么样。
