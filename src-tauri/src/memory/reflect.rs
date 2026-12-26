@@ -27,7 +27,7 @@ use serde_json::json;
 use tauri::Emitter;
 
 use crate::config::connections::SavedConnection;
-use crate::conversation_rows::{ConversationUsage, StoredMessage, COMPACTION_CARD_PREFIX};
+use crate::conversation_rows::ConversationUsage;
 use crate::llm::provider::LlmMessage;
 use crate::llm::streaming::{AttemptUsage, StreamEvent};
 use crate::AppState;
@@ -37,7 +37,7 @@ use super::model::{
     ScopeRef, Source, WriteOp,
 };
 use super::scope::{self, ScopeContext};
-use super::store::{ReflectionProgress, Rejection};
+use super::store::Rejection;
 
 /// 回合结束后多久没有新回合，算「告一段落」。
 pub const IDLE_DELAY: Duration = Duration::from_secs(10 * 60);
@@ -341,55 +341,6 @@ enum Outcome {
     Done { applied: usize, failed: usize },
 }
 
-/// 从全部消息里切出「待复盘的一段」：进度锚点之后、记忆库建立之后；压缩触发时
-/// 截到最新压缩卡之前。返回 (这一段, 段尾——下次的进度锚点)。
-pub(crate) fn pending_segment<'a>(
-    rows: &'a [StoredMessage],
-    progress: Option<&ReflectionProgress>,
-    store_created_at: Option<&str>,
-    up_to_latest_card: bool,
-) -> (Vec<&'a StoredMessage>, Option<&'a StoredMessage>) {
-    let start = match progress {
-        Some(p) => match rows.iter().position(|m| m.id == p.anchor_message_id) {
-            Some(i) => i + 1,
-            // 锚点那条被回滚删掉了：按时间续上。
-            None => rows
-                .iter()
-                .position(|m| m.created_at.to_rfc3339() > p.anchor_created_at)
-                .unwrap_or(rows.len()),
-        },
-        None => 0,
-    };
-    let end = if up_to_latest_card {
-        match rows
-            .iter()
-            .rposition(|m| m.content.starts_with(COMPACTION_CARD_PREFIX))
-        {
-            Some(i) => i,
-            None => return (Vec::new(), None),
-        }
-    } else {
-        rows.len()
-    };
-    if start >= end {
-        return (Vec::new(), None);
-    }
-    let window = &rows[start..end];
-    let tail = window
-        .iter()
-        .rev()
-        .find(|m| !m.content.starts_with(COMPACTION_CARD_PREFIX));
-    let created_floor = store_created_at
-        .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
-        .map(|t| t.with_timezone(&chrono::Utc));
-    let segment = window
-        .iter()
-        .filter(|m| !m.content.starts_with(COMPACTION_CARD_PREFIX))
-        .filter(|m| created_floor.map_or(true, |f| m.created_at >= f))
-        .collect();
-    (segment, tail)
-}
-
 fn truncate_chars(s: &str, max: usize) -> String {
     let n = s.chars().count();
     if n <= max {
@@ -415,23 +366,32 @@ struct PersistedResult {
     blocked: bool,
 }
 
-/// 把一段消息转写成复盘输入，顺带收集工具调用里出现过的 `host` 参数。
-pub(crate) fn build_transcript(segment: &[&StoredMessage]) -> (String, Vec<String>) {
-    let mut lines: Vec<String> = Vec::new();
-    let mut hosts: Vec<String> = Vec::new();
-    // 倒序转写到越过上限的那一行（等于上限时还不能判断是否需要省略提示）。
-    let mut n = 0;
-    let mut push = |line: String| {
-        n += line.chars().count() + usize::from(!lines.is_empty());
-        lines.push(line);
-        n > MAX_TRANSCRIPT_CHARS
-    };
-    let mut full = false;
-    for m in segment.iter().rev() {
-        if m.role == "assistant" {
-            if let Some(calls) = m
-                .tool_calls_json
-                .as_deref()
+/// 按数据库倒序逐条接收，不保留原始消息或整份对话。超出转写上限后仍收集早期主机。
+#[derive(Default)]
+pub(crate) struct Transcript {
+    lines: Vec<String>,
+    hosts: Vec<String>,
+    chars: usize,
+    has_user: bool,
+}
+
+impl Transcript {
+    fn push(&mut self, line: String) {
+        self.chars += line.chars().count() + usize::from(!self.lines.is_empty());
+        self.lines.push(line);
+    }
+
+    pub(crate) fn is_full(&self) -> bool {
+        self.chars > MAX_TRANSCRIPT_CHARS
+    }
+
+    pub(crate) fn push_earlier(&mut self, role: &str, content: &str, tool_calls: Option<&str>) {
+        self.has_user |= role == "user";
+        if role == "assistant" {
+            if let Some(calls) = tool_calls
+                // 较早的调用只需收集 host。没有这个键时跳过大参数的反序列化，
+                // 旧库若以 Unicode 转义写了键名，仍交给 JSON 解码器判断。
+                .filter(|j| !self.is_full() || j.contains(r#""host""#) || j.contains(r"\u"))
                 .and_then(|j| serde_json::from_str::<Vec<PersistedCall>>(j).ok())
             {
                 for c in calls.into_iter().rev() {
@@ -439,31 +399,29 @@ pub(crate) fn build_transcript(segment: &[&StoredMessage]) -> (String, Vec<Strin
                     if let Some(h) = c.arguments.get("host").and_then(|v| v.as_str()) {
                         let h = h.trim();
                         if !h.is_empty() {
-                            let host = match hosts.iter().position(|x| x == h) {
-                                Some(i) => hosts.remove(i),
+                            let host = match self.hosts.iter().position(|x| x == h) {
+                                Some(i) => self.hosts.remove(i),
                                 None => h.to_owned(),
                             };
-                            hosts.push(host);
+                            self.hosts.push(host);
                         }
                     }
-                    if !full {
+                    if !self.is_full() {
                         let args = truncate_chars(&c.arguments.to_string(), TOOL_ARGS_CHARS);
-                        full = push(format!("[agent 调用 {}] {args}", c.name));
+                        self.push(format!("[agent 调用 {}] {args}", c.name));
                     }
                 }
             }
         }
-        if full {
-            continue;
+        if self.is_full() {
+            return;
         }
-        let label = match m.role.as_str() {
+        let label = match role {
             "user" => "用户",
             "notice" => "系统告知",
-            "assistant" if !m.content.trim().is_empty() => "agent",
+            "assistant" if !content.trim().is_empty() => "agent",
             "tool" => {
-                let meta = m
-                    .tool_calls_json
-                    .as_deref()
+                let meta = tool_calls
                     .and_then(|j| serde_json::from_str::<PersistedResult>(j).ok());
                 let (name, status) = match &meta {
                     Some(r) if r.blocked => (r.name.as_str(), "被拦截"),
@@ -471,23 +429,26 @@ pub(crate) fn build_transcript(segment: &[&StoredMessage]) -> (String, Vec<Strin
                     Some(r) => (r.name.as_str(), "失败"),
                     None => ("工具", "结果"),
                 };
-                let output = truncate_chars(&m.content, TOOL_OUTPUT_CHARS);
-                full = push(format!("[{name} {status}] {output}"));
-                continue;
+                let output = truncate_chars(content, TOOL_OUTPUT_CHARS);
+                self.push(format!("[{name} {status}] {output}"));
+                return;
             }
-            _ => continue,
+            _ => return,
         };
-        let content = truncate_chars(&m.content, MESSAGE_CHARS);
-        full = push(format!("[{label}] {content}"));
+        let content = truncate_chars(content, MESSAGE_CHARS);
+        self.push(format!("[{label}] {content}"));
     }
-    hosts.reverse();
-    lines.reverse();
-    let mut text = lines.join("\n");
-    if n > MAX_TRANSCRIPT_CHARS {
-        let tail: String = text.chars().skip(n - MAX_TRANSCRIPT_CHARS).collect();
-        text = format!("（前面较早的部分已省略）\n{tail}");
+
+    pub(crate) fn finish(mut self) -> (String, Vec<String>) {
+        self.hosts.reverse();
+        self.lines.reverse();
+        let mut text = self.lines.join("\n");
+        if self.is_full() {
+            let tail: String = text.chars().skip(self.chars - MAX_TRANSCRIPT_CHARS).collect();
+            text = format!("（前面较早的部分已省略）\n{tail}");
+        }
+        (text, self.hosts)
     }
-    (text, hosts)
 }
 
 /// 复盘输入里的一台机器。
@@ -763,23 +724,20 @@ async fn reflect_inner(
         return Ok(Outcome::Skipped("会话还有任务在跑，等它收尾"));
     }
 
-    let rows = db
-        .load_messages(conversation_id)
-        .map_err(|e| e.to_string())?;
     let progress = store.progress(conversation_id).map_err(|e| e.to_string())?;
     let created = store.meta("store_created_at").map_err(|e| e.to_string())?;
-    let (segment, tail) = pending_segment(
-        &rows,
-        progress.as_ref(),
-        created.as_deref(),
-        trigger == Trigger::Compaction,
-    );
-    let Some(tail) = tail else {
+    let enabled = settings.enabled && settings.auto_reflect;
+    let Some((new_progress, segment)) = db
+        .read_pending_transcript(
+            conversation_id,
+            progress.as_ref(),
+            created.as_deref(),
+            trigger == Trigger::Compaction,
+            enabled,
+        )
+        .map_err(|e| e.to_string())?
+    else {
         return Ok(Outcome::Skipped("没有新消息"));
-    };
-    let new_progress = ReflectionProgress {
-        anchor_message_id: tail.id.clone(),
-        anchor_created_at: tail.created_at.to_rfc3339(),
     };
     let advance = |why: &'static str| -> Result<Outcome, String> {
         store
@@ -788,15 +746,13 @@ async fn reflect_inner(
         Ok(Outcome::Skipped(why))
     };
 
-    if !settings.enabled || !settings.auto_reflect {
+    if !enabled {
         return advance("后台复盘已关闭，只推进进度");
     }
-    if !segment.iter().any(|m| m.role == "user") {
+    if !segment.has_user {
         return advance("这一段太短，不值得复盘");
     }
-    let (transcript, host_refs) = build_transcript(&segment);
-    drop(segment);
-    drop(rows);
+    let (transcript, host_refs) = segment.finish();
     if transcript.chars().count() < MIN_TRANSCRIPT_CHARS {
         return advance("这一段太短，不值得复盘");
     }
@@ -915,7 +871,7 @@ pub(crate) async fn call_model(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use chrono::Utc;
+    use crate::conversation_rows::StoredMessage;
 
     fn row(
         id: &str,
@@ -940,71 +896,12 @@ mod tests {
         }
     }
 
-    #[test]
-    fn segment_starts_after_progress_and_skips_cards() {
-        let rows = vec![
-            row("1", "user", "a", 1, None),
-            row("2", "assistant", "b", 2, None),
-            row(
-                "3",
-                "system",
-                &format!("{COMPACTION_CARD_PREFIX}x"),
-                3,
-                None,
-            ),
-            row("4", "user", "c", 4, None),
-            row("5", "assistant", "d", 5, None),
-        ];
-        let p = ReflectionProgress {
-            anchor_message_id: "2".into(),
-            anchor_created_at: rows[1].created_at.to_rfc3339(),
-        };
-        let (seg, tail) = pending_segment(&rows, Some(&p), None, false);
-        assert_eq!(
-            seg.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(),
-            vec!["4", "5"]
-        );
-        assert_eq!(tail.unwrap().id, "5");
-
-        // 压缩触发：截到最新压缩卡之前
-        let (seg, tail) = pending_segment(&rows, None, None, true);
-        assert_eq!(
-            seg.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(),
-            vec!["1", "2"]
-        );
-        assert_eq!(tail.unwrap().id, "2");
-    }
-
-    #[test]
-    fn segment_falls_back_to_time_when_anchor_was_deleted() {
-        let rows = vec![
-            row("4", "user", "c", 4, None),
-            row("5", "assistant", "d", 5, None),
-        ];
-        let p = ReflectionProgress {
-            anchor_message_id: "gone".into(),
-            anchor_created_at: chrono::DateTime::<Utc>::from_timestamp(1_800_000_004, 0)
-                .unwrap()
-                .to_rfc3339(),
-        };
-        let (seg, _) = pending_segment(&rows, Some(&p), None, false);
-        assert_eq!(seg.len(), 1);
-        assert_eq!(seg[0].id, "5");
-    }
-
-    #[test]
-    fn segment_ignores_messages_before_store_creation() {
-        let rows = vec![
-            row("1", "user", "old", 1, None),
-            row("2", "user", "new", 100, None),
-        ];
-        let floor = chrono::DateTime::<Utc>::from_timestamp(1_800_000_050, 0)
-            .unwrap()
-            .to_rfc3339();
-        let (seg, tail) = pending_segment(&rows, None, Some(&floor), false);
-        assert_eq!(seg.len(), 1);
-        assert_eq!(seg[0].id, "2");
-        assert_eq!(tail.unwrap().id, "2", "进度照样推进到段尾");
+    fn build_transcript(rows: &[&StoredMessage]) -> (String, Vec<String>) {
+        let mut transcript = Transcript::default();
+        for m in rows.iter().rev() {
+            transcript.push_earlier(&m.role, &m.content, m.tool_calls_json.as_deref());
+        }
+        transcript.finish()
     }
 
     #[test]
@@ -1022,6 +919,22 @@ mod tests {
         assert!(text.contains("[agent 调用 bash]"));
         assert!(text.contains("[bash 失败] Job for x.service failed"));
         assert_eq!(hosts, vec!["db-01".to_string()]);
+    }
+
+    #[test]
+    fn omitted_calls_still_recognize_escaped_host_and_early_user() {
+        let mut transcript = Transcript::default();
+        transcript.push("长".repeat(MAX_TRANSCRIPT_CHARS + 1));
+        for call in [
+            r#"[{"name":"bash","arguments":{"command":"echo host"}}]"#,
+            r#"[{"name":"run","arguments":{"ho\u0073t":"web"}}]"#,
+            r#"[{"name":"bash","arguments":{"host":"db"}}]"#,
+        ] {
+            transcript.push_earlier("assistant", "", Some(call));
+        }
+        transcript.push_earlier("user", "开始", None);
+        assert!(transcript.has_user);
+        assert_eq!(transcript.finish().1, ["db", "web"]);
     }
 
     #[test]

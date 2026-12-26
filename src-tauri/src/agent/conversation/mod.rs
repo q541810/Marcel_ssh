@@ -15,6 +15,7 @@
 // - `plans.rs`         plan 与快照存取
 // - `fork.rs`          会话分叉（把某个回合边界之前的历史整份复制成独立会话）
 // - `recall.rs`        跨会话回忆（长期记忆：按机器检索历史会话、列最近活跃会话）
+// - `transcript.rs`    记忆复盘增量窗口和整理助手的转写读取
 // - `orphans.rs`       被删服务器的对话（删除时归档并记名字、孤儿分组、转移、跟随归档清理）
 //
 // 对外路径保持不变：全部 pub 类型在这里 re-export，`agent::conversation::X` 照旧。
@@ -31,6 +32,7 @@ mod paging;
 mod plans;
 mod sync_bridge;
 mod recall;
+mod transcript;
 mod search;
 mod usage;
 

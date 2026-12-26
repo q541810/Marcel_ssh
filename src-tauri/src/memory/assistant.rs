@@ -25,7 +25,7 @@ use super::model::{
     preview_content, BatchContext, Inject, Kind, MemoryItem, MemoryOpRecord, MemoryPatch,
     NewMemory, Scope, ScopeRef, Source, WriteOp,
 };
-use super::reflect::{build_transcript, emit_changed};
+use super::reflect::emit_changed;
 
 /// 一次请求最多几轮工具调用。
 const MAX_ROUNDS: usize = 16;
@@ -582,20 +582,16 @@ impl Ctx<'_> {
                     Ok(_) => return "找不到这个会话（或它是子对话）".into(),
                     Err(e) => return format!("读取失败：{e}"),
                 }
-                let rows = match db.load_messages(cid) {
-                    Ok(r) => r,
+                let text = match db.read_assistant_transcript(cid) {
+                    Ok(transcript) => transcript.finish().0,
                     Err(e) => return format!("读取失败：{e}"),
                 };
-                let refs: Vec<_> = rows.iter().collect();
-                let (text, _) = build_transcript(&refs);
-                let chars: Vec<char> = text.chars().collect();
-                let start = page * HISTORY_PAGE_CHARS;
-                if start >= chars.len() {
+                let mut chars = text.chars().skip(page.saturating_mul(HISTORY_PAGE_CHARS));
+                let mut out: String = chars.by_ref().take(HISTORY_PAGE_CHARS).collect();
+                if out.is_empty() {
                     return "没有更多内容了".into();
                 }
-                let end = (start + HISTORY_PAGE_CHARS).min(chars.len());
-                let mut out: String = chars[start..end].iter().collect();
-                if end < chars.len() {
+                if chars.next().is_some() {
                     out.push_str(&format!("\n\n（未完，next_page={}）", page + 1));
                 }
                 out
