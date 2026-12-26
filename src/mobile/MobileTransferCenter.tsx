@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { memo, useState } from 'react';
 import { ArrowDown, ArrowDownUp, ArrowUp, Check, CircleAlert, Loader2, Terminal, X } from 'lucide-react';
 import { save } from '@tauri-apps/plugin-dialog';
 import { viewPhoneDocument, withForegroundKeepAlive } from '@/lib/mobileBridge';
@@ -62,7 +62,8 @@ const label = {
 const action =
   'pressable hit-area rounded-lg px-2 py-1.5 text-meta font-medium text-indigo-400 active:bg-state-mid';
 
-function Item({ item }: { item: StoredTransferItem }) {
+// 其他文件的进度不影响本行。会话、Linux 可用性变化仍由行内订阅直接更新。
+const Item = memo(function Item({ item }: { item: StoredTransferItem }) {
   const session = useSessionStore((s) => resolveTransferTarget(item, s.sessions, s.activeSessionId));
   const title = useMobileSessions((s) => session && s.deck.tabs[session.id]);
   const targetIssue = useLinuxReconnectIssue(session);
@@ -277,7 +278,7 @@ function Item({ item }: { item: StoredTransferItem }) {
       </div>
     </li>
   );
-}
+});
 
 function TransferList() {
   const { items, order, clearFinished } = useTransferStore();

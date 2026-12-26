@@ -1,4 +1,4 @@
-import { useEffect } from 'react';
+import { memo, useEffect } from 'react';
 import { createPortal } from 'react-dom';
 import {
   ArrowUpFromLine,
@@ -66,7 +66,8 @@ function canCancel(item: StoredTransferItem): boolean {
   return !(item.kind === 'folder-upload' && item.phase === 'extracting');
 }
 
-function TransferRow({
+// updateItem 只替换目标条目，进度更新时其余排队和历史行可以直接复用。
+const TransferRow = memo(function TransferRow({
   item,
   onCancel,
   onRemove,
@@ -130,7 +131,7 @@ function TransferRow({
       )}
     </div>
   );
-}
+});
 
 interface Props {
   open: boolean;
