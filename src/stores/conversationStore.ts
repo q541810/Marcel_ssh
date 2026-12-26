@@ -1173,13 +1173,17 @@ export const useConversationStore = create<ConversationState>((set, get) => ({
         .map((c) => c.id);
 
       const newConversations: Record<string, AgentConversation> = { ...state.conversations };
-      const newMessages: Record<string, AgentMessage[]> = { ...state.messages };
+      // 列表只登记元数据。未打开和已回收的对话不建空数组，避免流式更新每帧复制整份历史列表。
+      let newMessages: Record<string, AgentMessage[]> | undefined;
       const byConnection = { ...state.activeConversationByConnection };
 
       for (const id of toRemove) {
         conversationModelVersions.delete(id);
         delete newConversations[id];
-        delete newMessages[id];
+        if (state.messages[id]) {
+          newMessages ??= { ...state.messages };
+          delete newMessages[id];
+        }
         if (byConnection[connectionId] === id) {
           delete byConnection[connectionId];
         }
@@ -1197,7 +1201,6 @@ export const useConversationStore = create<ConversationState>((set, get) => ({
             contextWindow: local.contextWindow,
           }
           : conv;
-        newMessages[conv.id] = state.messages[conv.id] ?? [];
       }
 
       // 仅当「当前 active 属于本 connection」时保留；跨 connection 的 active 不抢（由 syncActiveToConnection 切换）
@@ -1230,7 +1233,7 @@ export const useConversationStore = create<ConversationState>((set, get) => ({
 
       return {
         conversations: reorderByUpdatedAt(newConversations),
-        messages: newMessages,
+        messages: newMessages ?? state.messages,
         activeConversationId,
         activeConversationByConnection: byConnection,
       };
