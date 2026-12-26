@@ -421,6 +421,21 @@ impl ConversationDb {
         )
         .map_err(|e| ConversationError::SchemaError { source: e })?;
 
+        // 开轮清理遗留的 running、打开会话定位压缩卡都只查极少数行。两个条件
+        // 共用时间有序的部分索引，旧库补完 turn_state 后只需为它扫一次消息表。
+        // 索引只加速查询，创建失败仍可使用原有历史，下次打开库再试。
+        if let Err(e) = conn.execute(
+            &format!(
+                "CREATE INDEX IF NOT EXISTS idx_messages_turn_and_checkpoint
+                 ON messages(conversation_id, created_at)
+                 WHERE turn_state = '{}' OR role = 'system'",
+                crate::agent::task::TurnState::Running.as_str()
+            ),
+            [],
+        ) {
+            log::warn!("创建会话运行状态和压缩卡索引失败，继续使用原有索引：{e}");
+        }
+
         log::info!("Conversation database initialized at: {}", path_str);
 
         // 行同步的表清单（T1 的 `rows::install`）：建 changelog / 时钟表 + 连接级触发器。
@@ -983,6 +998,18 @@ mod tests {
 
         // 打开旧库：迁移必须成功、数据必须保留、新列必须可用
         let db = ConversationDb::new(&db_path).expect("old-schema db must open and migrate");
+        let partial: bool = db
+            .conn
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT partial FROM pragma_index_list('messages')
+                 WHERE name = 'idx_messages_turn_and_checkpoint'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(partial, "旧库迁移后应只为运行中消息和系统行建部分索引");
 
         let old_messages = db.load_messages("conv-old").expect("load old messages");
         assert_eq!(old_messages[0].content, "hello");
@@ -1239,6 +1266,39 @@ mod tests {
         assert!(!index_names(&db)
             .iter()
             .any(|n| n == "idx_messages_conversation"));
+    }
+
+    #[test]
+    fn stale_turns_and_checkpoint_share_index_without_changing_history_order() {
+        let db = create_test_db();
+        let (conv, archived, card, active) = test_support::seed_compacted_conversation(&db);
+        // 模拟同步或中断后卡片前后各留有一个未收尾的回合。
+        for id in [&archived[0], &active[0]] {
+            db.set_message_turn_state(id, TurnState::Running).unwrap();
+        }
+        let next = db
+            .save_message(&conv, "user", "继续", "2026-01-01T00:12:00Z", None, None)
+            .unwrap();
+        let before = db.load_messages(&conv).unwrap();
+        db.begin_turn_state(&conv, &next.id).unwrap();
+        let after = db.load_messages(&conv).unwrap();
+        assert!(before
+            .iter()
+            .map(|m| (&m.id, &m.created_at))
+            .eq(after.iter().map(|m| (&m.id, &m.created_at))));
+        for id in [&archived[0], &active[0]] {
+            let old = after.iter().find(|m| &m.id == id).unwrap();
+            assert_eq!(
+                old.turn_state.as_deref(),
+                Some(TurnState::Interrupted.as_str())
+            );
+        }
+        let page = db.load_active_display_messages(&conv, 10).unwrap();
+        assert_eq!(page.checkpoint_id, Some(card));
+        assert_eq!(
+            page.messages.last().unwrap().turn_state.as_deref(),
+            Some(TurnState::Running.as_str())
+        );
     }
 
     /// 砍掉冗余索引后，按会话取消息仍必须走索引（而不是退化成全表扫描）。
