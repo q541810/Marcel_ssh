@@ -14,8 +14,12 @@ export function virtualMessageSlots(
   // A disclosure's children must share normal flow. Independent absolute virtual
   // items use delayed ResizeObserver offsets and overlap during height animation.
   const owners = new Map<string, string>();
+  const turnByMember = new Map<string, number>();
   for (let index = 0; index < rows.length; index++) {
     const row = rows[index];
+    if (row.kind === 'turn') {
+      for (const message of row.segment.foldMembers) turnByMember.set(message.id, index);
+    }
     if (row.kind !== 'group') continue;
     for (let next = index + 1; next < rows.length; next++) {
       const child = rows[next];
@@ -23,12 +27,22 @@ export function virtualMessageSlots(
       owners.set(child.key, row.key);
     }
   }
-  for (const row of rows) {
-    if (row.kind !== 'turn') continue;
-    const members = new Set(row.segment.foldMembers.map((message) => `message:${message.id}`));
-    for (const child of rows) {
-      if (members.has(child.key) || (child.kind === 'group'
-        && child.messages.some((message) => members.has(`message:${message.id}`)))) owners.set(child.key, row.key);
+  // 回合优先于工具组。按成员查归属，避免流式更新时每个回合都重扫所有行。
+  // 补载或退出动画中若 id 重复，沿用按行顺序最后一个匹配回合覆盖的规则。
+  if (turnByMember.size) {
+    const turnByGroup = new Map<string, number>();
+    for (const row of rows) {
+      if (row.kind === 'message') {
+        const index = turnByMember.get(row.message.id);
+        if (index !== undefined) owners.set(row.key, rows[index].key);
+      } else if (row.kind === 'group') {
+        let latest = turnByGroup.get(row.key) ?? -1;
+        for (const message of row.messages) latest = Math.max(latest, turnByMember.get(message.id) ?? -1);
+        if (latest >= 0) {
+          turnByGroup.set(row.key, latest);
+          owners.set(row.key, rows[latest].key);
+        }
+      }
     }
   }
   const collections = new Map<string, MessageRow[]>();
