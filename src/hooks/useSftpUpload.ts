@@ -1,7 +1,9 @@
 import { transferLocation, type TransferEndpoint } from '@/lib/transferStatus';
 import { useCallback } from 'react';
 import { open } from '@tauri-apps/plugin-dialog';
-import { enqueueTransfer, createTransferId } from '@/stores/transferScheduler';
+import { enqueueTransfer, enqueueTransfers, createTransferId } from '@/stores/transferScheduler';
+import type { TransferItem } from '@/stores/transferStore';
+import { joinRemotePath } from '@/lib/sftpFileOpen';
 import { useSettingsStore } from '@/stores/settingsStore';
 import { withForegroundKeepAlive } from '@/lib/mobileBridge';
 
@@ -10,6 +12,28 @@ export type FolderUploadMode = 'folder' | 'flat';
 export interface PickedFolder {
   localPath: string;
   folderName: string;
+}
+
+function fileUpload(
+  sessionId: string,
+  localPath: string,
+  fileName: string,
+  remotePath: string,
+  endpoint?: TransferEndpoint,
+): TransferItem {
+  return {
+    id: createTransferId(),
+    kind: 'upload',
+    sessionId,
+    fileName,
+    localPath,
+    ...transferLocation(endpoint),
+    remotePath,
+    written: 0,
+    total: 0,
+    statusText: '排队中',
+    createdAt: Date.now(),
+  };
 }
 
 export function useSftpUpload(sessionId: string, remotePath: string) {
@@ -24,22 +48,18 @@ export function useSftpUpload(sessionId: string, remotePath: string) {
       onFinished?: () => void,
       endpoint?: TransferEndpoint,
     ) => {
-      enqueueTransfer(
-        {
-          id: createTransferId(),
-          kind: 'upload',
-          sessionId,
-          fileName,
-          localPath,
-          ...transferLocation(endpoint),
-          remotePath: targetPath,
-          written: 0,
-          total: 0,
-          statusText: '排队中',
-          createdAt: Date.now(),
-        },
-        onFinished,
-      );
+      enqueueTransfer(fileUpload(sessionId, localPath, fileName, targetPath, endpoint), onFinished);
+    },
+    [sessionId],
+  );
+
+  const uploadFiles = useCallback(
+    (paths: string[], destDir: string, onFinished?: () => void) => {
+      const batch = paths.map((localPath) => {
+        const fileName = localPath.split(/[/\\]/).pop() || 'upload';
+        return fileUpload(sessionId, localPath, fileName, joinRemotePath(destDir, fileName));
+      });
+      enqueueTransfers(batch, onFinished);
     },
     [sessionId],
   );
@@ -94,5 +114,5 @@ export function useSftpUpload(sessionId: string, remotePath: string) {
     [sessionId, remotePath],
   );
 
-  return { uploadFile, pickFolder, uploadFolder };
+  return { uploadFile, uploadFiles, pickFolder, uploadFolder };
 }

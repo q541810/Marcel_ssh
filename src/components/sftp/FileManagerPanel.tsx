@@ -460,7 +460,7 @@ export default function FileManagerPanel({ sessionId, connectionKey }: FileManag
     }
   };
 
-  const { uploadFile, pickFolder, uploadFolder: doUploadFolder } = useSftpUpload(sessionId, currentPath);
+  const { uploadFile, uploadFiles, pickFolder, uploadFolder: doUploadFolder } = useSftpUpload(sessionId, currentPath);
   const { startDownload } = useSftpDownload(sessionId);
 
   const treeCacheRef = useRef(treeCache);
@@ -493,6 +493,7 @@ export default function FileManagerPanel({ sessionId, connectionKey }: FileManag
     setPasteStatus,
     isPasting: () => pasteStatus != null,
     uploadFile,
+    uploadFiles,
     uploadFolder: doUploadFolder,
   });
 

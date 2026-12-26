@@ -48,6 +48,7 @@ export interface FileActionsDeps {
     targetPath: string,
     onFinished?: () => void,
   ) => void;
+  uploadFiles: (paths: string[], destDir: string, onFinished?: () => void) => void;
   uploadFolder: (
     localPath: string,
     folderName: string,
@@ -259,12 +260,9 @@ export function useFileActions(deps: FileActionsDeps) {
   /** 本机文件逐个上传进 destDir（拖入 / 多选）。 */
   const uploadPaths = useCallback((paths: string[], destDir: string) => {
     const d = depsRef.current;
-    for (const localPath of paths) {
-      const fileName = localPath.split(/[/\\]/).pop() || 'upload';
-      d.uploadFile(localPath, fileName, joinRemotePath(destDir, fileName), () => {
-        void d.refreshDir(destDir);
-      });
-    }
+    d.uploadFiles(paths, destDir, () => {
+      void d.refreshDir(destDir);
+    });
   }, []);
 
   const uploadFolderTo = useCallback(

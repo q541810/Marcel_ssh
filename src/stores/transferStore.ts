@@ -21,12 +21,30 @@ interface TransferCenterState {
   unreadErrorIds: string[];
 
   addItem: (item: TransferItem) => void;
+  addItems: (items: readonly TransferItem[]) => StoredTransferItem[];
+  failQueued: (ids: readonly string[], text: string, trimBefore?: string) => StoredTransferItem[];
   updateItem: (id: string, patch: Partial<StoredTransferItem>) => void;
   removeItem: (id: string) => void;
   clearFinished: () => void;
 }
 
-export const useTransferStore = create<TransferCenterState>((set) => ({
+type QueueState = Pick<TransferCenterState, 'items' | 'order' | 'unreadErrorIds'>;
+
+/** 入队时只保留最近的完成项。调用方已复制 items，可直接删除旧记录。 */
+function trimFinished(queue: QueueState, before?: string): QueueState {
+  const { items, order, unreadErrorIds } = queue;
+  const finished = order.filter((id) => id !== before && isFinished(items[id].status));
+  if (finished.length <= MAX_FINISHED_ITEMS) return queue;
+  const dropped = new Set(finished.slice(0, finished.length - MAX_FINISHED_ITEMS));
+  for (const id of dropped) delete items[id];
+  return {
+    items,
+    order: order.filter((id) => !dropped.has(id)),
+    unreadErrorIds: unreadErrorIds.filter((id) => !dropped.has(id)),
+  };
+}
+
+export const useTransferStore = create<TransferCenterState>((set, get) => ({
   items: {},
   order: [],
   open: false,
@@ -40,29 +58,49 @@ export const useTransferStore = create<TransferCenterState>((set) => ({
         : { open },
     ),
 
-  addItem: (item) =>
+  addItem: (item) => {
+    get().addItems([item]);
+  },
+
+  addItems: (batch) => {
+    const added: StoredTransferItem[] = [];
     set((state) => {
-      if (state.items[item.id]) return state;
-      let items: Record<string, StoredTransferItem> = {
-        ...state.items,
-        [item.id]: { ...item, status: 'queued' },
-      };
-      let order = [...state.order, item.id];
-      let unreadErrorIds = state.unreadErrorIds;
-      // 完成项超上限时裁剪最旧的完成项
-      const finishedIds = order.filter((id) => isFinished(items[id].status));
-      if (finishedIds.length > MAX_FINISHED_ITEMS) {
-        const toDrop = new Set(finishedIds.slice(0, finishedIds.length - MAX_FINISHED_ITEMS));
-        order = order.filter((id) => !toDrop.has(id));
-        items = Object.fromEntries(order.map((id) => [id, items[id]]));
-        if (unreadErrorIds.some((id) => toDrop.has(id))) {
-          unreadErrorIds = unreadErrorIds.filter((id) => !toDrop.has(id));
-        }
+      const items = { ...state.items };
+      const order = [...state.order];
+      for (const item of batch) {
+        if (items[item.id]) continue;
+        const next: StoredTransferItem = { ...item, status: 'queued' };
+        items[item.id] = next;
+        order.push(item.id);
+        added.push(next);
       }
-      return unreadErrorIds === state.unreadErrorIds
-        ? { items, order }
-        : { items, order, unreadErrorIds };
-    }),
+      if (!added.length) return state;
+      return trimFinished({ items, order, unreadErrorIds: state.unreadErrorIds });
+    });
+    return added;
+  },
+
+  // 断连一次处理所有受影响的排队项，保留每个终态供调度器逐条交回完成回调。
+  failQueued: (ids, statusText, trimBefore) => {
+    const failed: StoredTransferItem[] = [];
+    if (!ids.length) return failed;
+    set((state) => {
+      const items = { ...state.items };
+      const unreadErrorIds = state.open ? state.unreadErrorIds : [...state.unreadErrorIds];
+      const finishedAt = Date.now();
+      for (const id of ids) {
+        if (items[id]?.status !== 'queued') continue;
+        items[id] = { ...items[id], status: 'error', statusText, finishedAt };
+        failed.push(items[id]);
+        if (!state.open) unreadErrorIds.push(id);
+      }
+      if (!failed.length) return state;
+      const queue = { items, order: state.order, unreadErrorIds };
+      // 逐项入队时立即失败的前几项，在最后一项入队时也会参与裁剪。
+      return trimBefore === undefined ? queue : trimFinished(queue, trimBefore);
+    });
+    return failed;
+  },
 
   updateItem: (id, patch) =>
     set((state) => {

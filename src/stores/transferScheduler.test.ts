@@ -1,5 +1,7 @@
 import { describe, it, expect, beforeEach, vi } from 'vitest';
 
+vi.mock('./transferFlyAnimation', () => ({ flyToTransferCenter: vi.fn() }));
+
 vi.mock('@/lib/tauri', () => ({
   sftpUploadStream: vi.fn(),
   sftpUploadFolderStream: vi.fn(),
@@ -21,9 +23,11 @@ import {
   sftpCancelDownload,
 } from '@/lib/tauri';
 import { useSessionStore } from '@/stores/sessionStore';
+import { flyToTransferCenter } from './transferFlyAnimation';
 import { useTransferStore, type TransferItem } from '@/stores/transferStore';
 import {
   enqueueTransfer,
+  enqueueTransfers,
   cancelTransfer,
   initTransferScheduler,
   _resetForTests,
@@ -70,10 +74,86 @@ describe('transferScheduler', () => {
   beforeEach(() => {
     vi.clearAllMocks();
     _resetForTests();
-    useTransferStore.setState({ items: {}, order: [] });
+    useTransferStore.setState({ items: {}, order: [], unreadErrorIds: [], open: false });
     useSessionStore.setState({
       sessions: { s1: { id: 's1', status: 'connected' } },
     } as never);
+  });
+
+  it('同批只飞一次，紧接在旧任务后，单项取消和失败不打乱执行顺序', async () => {
+    const pending = deferredMock(sftpUploadStream as ReturnType<typeof vi.fn>);
+    const [first, a, b, c] = Array.from({ length: 4 }, () => makeItem());
+    const finished = vi.fn();
+    enqueueTransfer(first);
+    expect(flyToTransferCenter).toHaveBeenCalledWith('upload');
+    enqueueTransfers([a, b, c], finished);
+    expect(flyToTransferCenter).toHaveBeenCalledTimes(2);
+    expect(useTransferStore.getState().order).toEqual([first.id, a.id, b.id, c.id]);
+    expect(pending).toHaveLength(1);
+    cancelTransfer(b.id);
+    pending[0].resolve();
+    await flush();
+    expect(status(a.id)).toBe('active');
+    pending[1].reject(new Error('拒绝'));
+    await flush();
+    expect(status(c.id)).toBe('active');
+    useTransferStore.getState().updateItem(c.id, { status: 'done' });
+    pending[2].resolve();
+    await flush();
+    expect(finished.mock.calls.map(([item]) => [item.id, item.status])).toEqual([
+      [b.id, 'cancelled'], [a.id, 'error'], [c.id, 'done'],
+    ]);
+    expect(sftpUploadStream).toHaveBeenCalledTimes(3);
+  });
+
+  it('入队时会话已断开，整批立即交回，沿用逐项入队的完成记录裁剪', () => {
+    const batch = Array.from({ length: 3000 }, () => makeItem({ sessionId: 'gone' }));
+    const finished = vi.fn();
+    const changed = vi.fn();
+    const stop = useTransferStore.subscribe(changed);
+    try {
+      enqueueTransfers(batch, finished);
+    } finally {
+      stop();
+    }
+    expect(changed).toHaveBeenCalledTimes(2);
+    expect(sftpUploadStream).not.toHaveBeenCalled();
+    expect(finished.mock.calls.map(([item]) => item.id)).toEqual(batch.map((item) => item.id));
+    expect(finished.mock.calls.every(([item]) => item.status === 'error')).toBe(true);
+    const retained = batch.slice(-51).map((item) => item.id);
+    expect(useTransferStore.getState().order).toEqual(retained);
+    expect(useTransferStore.getState().unreadErrorIds).toEqual(retained);
+  });
+
+  it('断连批量收尾只影响排队项，运行项等后端，另一会话接着上传', async () => {
+    initTransferScheduler();
+    useSessionStore.setState({
+      sessions: { s1: { status: 'connected' }, s2: { status: 'connected' } },
+    } as never);
+    const pending = deferredMock(sftpUploadStream as ReturnType<typeof vi.fn>);
+    const batch = Array.from({ length: 101 }, () => makeItem());
+    const finished = vi.fn();
+    const other = makeItem({ sessionId: 's2' });
+    enqueueTransfers(batch, finished);
+    enqueueTransfer(other);
+    const changed = vi.fn();
+    const stop = useTransferStore.subscribe(changed);
+    try {
+      useSessionStore.setState({ sessions: { s2: { status: 'connected' } } } as never);
+    } finally {
+      stop();
+    }
+    expect(changed).toHaveBeenCalledTimes(1);
+    expect(finished).toHaveBeenCalledTimes(100);
+    expect(useTransferStore.getState().unreadErrorIds).toEqual(batch.slice(1).map((item) => item.id));
+    expect(status(batch[0].id)).toBe('active');
+    expect(status(other.id)).toBe('queued');
+    pending[0].reject(new Error('断开'));
+    await flush();
+    expect(finished).toHaveBeenCalledTimes(101);
+    expect(status(other.id)).toBe('active');
+    pending[1].resolve();
+    await flush();
   });
 
   it.each(['upload', 'download'] as const)('跨会话 %s 绑定两端原始会话，不随当前页面切换', async (kind) => {

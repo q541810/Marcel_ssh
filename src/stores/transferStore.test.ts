@@ -54,6 +54,42 @@ describe('transferStore', () => {
     expect(state.items[a.id].status).toBe('active');
   });
 
+  it('批量入队只发布一次，忽略已存在和批内重复的编号，旧快照保持不变', () => {
+    const [a, b, c] = Array.from({ length: 3 }, () => makeItem());
+    useTransferStore.getState().addItem(a);
+    useTransferStore.getState().updateItem(a.id, { status: 'active' });
+    const before = useTransferStore.getState();
+    const updates: string[][] = [];
+    const stop = useTransferStore.subscribe(({ order }) => updates.push(order));
+    try {
+      const added = before.addItems([a, b, { ...b, fileName: '重复' }, c]);
+      expect(added.map(({ id }) => id)).toEqual([b.id, c.id]);
+      expect(before.addItems([b])).toEqual([]);
+      expect(before.addItems([])).toEqual([]);
+    } finally {
+      stop();
+    }
+    expect(updates).toEqual([[a.id, b.id, c.id]]);
+    expect(before.order).toEqual([a.id]);
+    expect(before.items[b.id]).toBeUndefined();
+    expect(useTransferStore.getState().items[a.id]).toBe(before.items[a.id]);
+    expect(useTransferStore.getState().items[b.id].fileName).toBe(b.fileName);
+  });
+
+  it('批量断连不影响已取消项和传输中的项，面板打开时不累计未读', () => {
+    const [a, b, c] = Array.from({ length: 3 }, () => makeItem());
+    const store = useTransferStore.getState();
+    store.addItems([a, b, c]);
+    store.updateItem(a.id, { status: 'active' });
+    store.updateItem(b.id, { status: 'cancelled' });
+    store.setOpen(true);
+    const failed = store.failQueued([a.id, b.id, c.id, c.id], '断开');
+    expect(failed.map((item) => item.id)).toEqual([c.id]);
+    expect(useTransferStore.getState().unreadErrorIds).toEqual([]);
+    expect(useTransferStore.getState().items[a.id].status).toBe('active');
+    expect(useTransferStore.getState().items[b.id].status).toBe('cancelled');
+  });
+
   it('updateItem patches fields and no-ops on unknown id', () => {
     const a = makeItem();
     useTransferStore.getState().addItem(a);

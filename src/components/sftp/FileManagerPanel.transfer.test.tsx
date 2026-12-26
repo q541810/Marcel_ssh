@@ -3,6 +3,8 @@ import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { useTransferStore } from '@/stores/transferStore';
+import { useSessionStore } from '@/stores/sessionStore';
+import { _resetForTests } from '@/stores/transferScheduler';
 import type { SftpFileEntry } from '@/lib/types';
 import { FILE_MANAGER_PATH_MEMORY_STORAGE_KEY } from '@/lib/fileManagerPathMemory';
 
@@ -14,6 +16,7 @@ const mocks = vi.hoisted(() => ({
   sftpCleanupTempDir: vi.fn(async () => {}),
   /** 永不 resolve：转存入队后停在 active，便于断言条目状态 */
   sftpUploadFolderStream: vi.fn(() => new Promise<void>(() => {})),
+  sftpUploadStream: vi.fn(() => new Promise<void>(() => {})),
   uploadFile: vi.fn(),
   startDownload: vi.fn(),
   dropHandler: null as DropHandler | null,
@@ -41,7 +44,7 @@ vi.mock('@/lib/tauri', () => ({
   sftpCleanupTempDir: mocks.sftpCleanupTempDir,
   // transferScheduler 会被动态 import，用到的命令都要在 mock 里备齐
   sftpUploadFolderStream: mocks.sftpUploadFolderStream,
-  sftpUploadStream: vi.fn(() => new Promise<void>(() => {})),
+  sftpUploadStream: mocks.sftpUploadStream,
   sftpDownloadStream: vi.fn(() => new Promise<void>(() => {})),
   sftpCancelUpload: vi.fn(async () => {}),
   sftpCancelDownload: vi.fn(async () => {}),
@@ -65,9 +68,15 @@ vi.mock('@/hooks/useFileDrop', () => ({
     return { isDragging: false };
   },
 }));
-vi.mock('@/hooks/useSftpUpload', () => ({
-  useSftpUpload: () => ({ uploadFile: mocks.uploadFile, pickFolder: vi.fn(), uploadFolder: vi.fn() }),
-}));
+vi.mock('@/hooks/useSftpUpload', async (importOriginal) => {
+  const { useSftpUpload } = await importOriginal<typeof import('@/hooks/useSftpUpload')>();
+  return {
+    useSftpUpload: (sessionId: string, path: string) => ({
+      ...useSftpUpload(sessionId, path),
+      uploadFile: mocks.uploadFile,
+    }),
+  };
+});
 vi.mock('@/hooks/useSftpDownload', () => ({
   useSftpDownload: () => ({ startDownload: mocks.startDownload }),
 }));
@@ -79,6 +88,7 @@ vi.mock('@/stores/settingsStore', () => {
       fileManagerShowHidden: false,
       fileManagerTreeWidth: 200,
       fileManagerTreeUserHidden: false,
+      mobileBackgroundSettings: { keepAliveEnabled: false },
     },
     loaded: true,
     update: mocks.settingsUpdate,
@@ -126,13 +136,18 @@ beforeEach(() => {
   mocks.sftpListDir.mockReset();
   mocks.sftpPrepareDragUpload.mockReset();
   mocks.sftpCleanupTempDir.mockClear();
+  mocks.sftpUploadStream.mockClear();
   mocks.uploadFile.mockReset();
   mocks.startDownload.mockReset();
   mocks.dropHandler = null;
   mocks.sftpListDir.mockImplementation(async (_sessionId: string, path: string) =>
     path === '/' ? [dir('sub'), file('a.txt')] : [file('inner.txt')],
   );
-  useTransferStore.setState({ items: {}, order: [] });
+  _resetForTests();
+  useSessionStore.setState({
+    sessions: { 'sess-1': { id: 'sess-1', status: 'connected' } },
+  } as never);
+  useTransferStore.setState({ items: {}, order: [], unreadErrorIds: [] });
   host = document.createElement('div');
   document.body.appendChild(host);
   root = createRoot(host);
@@ -148,6 +163,30 @@ afterEach(async () => {
 });
 
 describe('FileManagerPanel 传输后的列表刷新', () => {
+  it('拖入多个文件后选择逐个上传，列表一次出现整批，先启动第一个文件', async () => {
+    await mountPanel();
+    const paths = ['C:\\文档\\甲.txt', 'D:/b.txt', 'D:/另一个/甲.txt'];
+    await act(async () => {
+      mocks.dropHandler!(paths);
+    });
+    const sizes: number[] = [];
+    const stop = useTransferStore.subscribe((state) => sizes.push(state.order.length));
+    try {
+      await act(async () => {
+        findButton('逐个上传')!.click();
+      });
+    } finally {
+      stop();
+    }
+    const { items, order } = useTransferStore.getState();
+    expect(sizes).toEqual([3, 3]);
+    expect(order.map((id) => items[id].localPath)).toEqual(paths);
+    expect(order.map((id) => items[id].remotePath)).toEqual(['/甲.txt', '/b.txt', '/甲.txt']);
+    expect(order.map((id) => items[id].status)).toEqual(['active', 'queued', 'queued']);
+    expect(mocks.sftpUploadStream).toHaveBeenCalledTimes(1);
+    expect(mocks.sftpUploadStream).toHaveBeenCalledWith('sess-1', '/甲.txt', paths[0], order[0]);
+  });
+
   it('上传完成回调不会用旧目录覆盖用户已导航到的目录', async () => {
     await mountPanel();
     expect(host.textContent).toContain('a.txt');
