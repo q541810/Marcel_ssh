@@ -85,15 +85,21 @@ export const useJobStore = create<JobState>((set, get) => ({
   readInterrupted: loadReadInterruptedJobs(),
 
   fetchJobs: async (sessionId?: string | null) => {
+    // 本机和远端台账一起恢复。按返回顺序合并，避免每行都复制整张表并通知订阅者。
+    const restored: Record<string, JobInfo> = Object.create(null);
     try {
       const rawList = await tauri.jobList(sessionId ?? null, null);
-      const list = Array.isArray(rawList) ? rawList : [];
-      for (const job of list) {
-        get().upsertJob(mapJob(job as unknown as Record<string, unknown>));
+      if (!Array.isArray(rawList)) return;
+      for (const raw of rawList) {
+        const job = mapJob(raw as unknown as Record<string, unknown>);
+        restored[job.jobId] = job;
       }
     } catch (e) {
-      // best-effort：拉取失败不阻塞启动/连接，事件监听仍会持续更新
+      // 保留已解析的作业，拉取失败不阻塞启动，事件监听仍会持续更新。
       console.warn('[jobStore] fetchJobs failed:', getErrorMessage(e));
+    }
+    if (Object.keys(restored).length) {
+      set((s) => ({ jobs: { ...s.jobs, ...restored } }));
     }
   },
 

@@ -54,6 +54,40 @@ describe('jobStore', () => {
     expect(jobs.job_2.status).toBe('completed');
   });
 
+  it('启动时一次合并本机和远端作业，保留拉取期间收到的其他作业', async () => {
+    const list = Array.from({ length: 500 }, (_, i) =>
+      rawJob({ job_id: (i % 2 ? 'local_job_' : 'job_') + i, status: 'interrupted' }),
+    );
+    list.push(rawJob({ job_id: 'job_0', status: 'completed', total_output_bytes: 123456 }));
+    jobList.mockResolvedValue(list);
+    const pending = useJobStore.getState().fetchJobs();
+    const live = {
+      jobId: 'job_new',
+      sessionId: 's',
+      command: 'echo 你好',
+      description: 'in flight',
+      startedAtMillis: 2000,
+      status: 'running' as const,
+      totalOutputBytes: 8,
+    };
+    useJobStore.getState().upsertJob(live);
+    const before = useJobStore.getState().jobs;
+    let updates = 0;
+    const off = useJobStore.subscribe(() => { updates++; });
+    try {
+      await pending;
+    } finally {
+      off();
+    }
+    const jobs = useJobStore.getState().jobs;
+    expect(Object.keys(before)).toEqual(['job_new']);
+    expect(Object.keys(jobs)).toHaveLength(501);
+    expect(jobs.job_new).toBe(before.job_new);
+    expect(jobs.job_0).toMatchObject({ status: 'completed', totalOutputBytes: 123456 });
+    expect(jobs.local_job_499.status).toBe('interrupted');
+    expect(updates).toBe(1);
+  });
+
   it('fetchJobs with sessionId passes it through', async () => {
     jobList.mockResolvedValue([rawJob({ job_id: 'job_1', session_id: 'sess_9' })]);
 
