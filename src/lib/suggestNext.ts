@@ -71,9 +71,11 @@ export function suggestionState(
   for (let i = at + 1; i < messages.length; i++) {
     const m = messages[i];
     if (m.role !== 'user') continue;
+    state = 'expired';
+    // 流式更新时卡片也会重查。只对指向本卡的回信重组正文，避免反复拼接无关附件。
+    if (m.userInput?.replyTo?.toolCallId !== toolCallId) continue;
     const reply = validateUserInput(m.content, m.userInput)?.replyTo;
     if (reply?.toolCallId === toolCallId) return 'answered';
-    state = 'expired';
   }
   return state;
 }

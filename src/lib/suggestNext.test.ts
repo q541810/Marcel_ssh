@@ -68,6 +68,22 @@ describe('suggestionState', () => {
   it('a reply to another card does not answer this one', () => {
     expect(suggestionState([tool('c1'), reply('c2', 'x', '好')], 'c1')).toBe('expired');
   });
+  it('does not reread attachments on ordinary messages or replies to other cards', () => {
+    let reads = 0;
+    const attachment = { id: 'f', name: 'log.txt', get content() { reads++; return 'log'; } };
+    const plain = { version: 1 as const, text: '看一下', textAttachments: [attachment] };
+    const other = { ...plain, replyTo: { toolCallId: 'c2', question: '继续吗？' } };
+    const messages = [tool('c1'), user(composeUserInput(plain), plain), user(composeUserInput(other), other)];
+    reads = 0;
+    expect(suggestionState(messages, 'c1')).toBe('expired');
+    expect(reads).toBe(0);
+  });
+  it('requires a valid reply even when the id matches and still checks later messages', () => {
+    const valid = reply('c1', '继续吗？', '好');
+    const messages = [tool('c1'), user('别的正文', valid.userInput)];
+    expect(suggestionState(messages, 'c1')).toBe('expired');
+    expect(suggestionState([...messages, valid], 'c1')).toBe('answered');
+  });
   it('ignores user messages from before the call', () => {
     expect(suggestionState([user('旧话'), tool('c1')], 'c1')).toBe('active');
   });
