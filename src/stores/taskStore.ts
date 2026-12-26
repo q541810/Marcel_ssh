@@ -18,6 +18,7 @@ import {
 } from "./agentStreamManager";
 import { flushLeftoverDeltas } from "./agentStreamHandlers";
 import { conversationIsBusy, useConversationStore } from "./conversationStore";
+import { pendingModelSelection } from "./conversationModels";
 import { resetAutoContinues } from "./wakeBudget";
 import { isTaskAlive, isTaskBusy } from "@/lib/agentStatus";
 import { useSettingsStore } from "./settingsStore";
@@ -357,6 +358,7 @@ export const useTaskStore = create<TaskState>((set, get) => ({
   ) => {
     const { mode } = get();
     const isJobNotice = options?.jobNotice === true;
+    const requestedImages = imageSources ?? [];
     const requestPrompt = options?.userInput && !isJobNotice
       ? composeUserInput(options.userInput)
       : prompt;
@@ -366,18 +368,11 @@ export const useTaskStore = create<TaskState>((set, get) => ({
     if (options?.userInput && !isJobNotice && !userInput) {
       throw new Error("附件内容无效，请检查后重新发送");
     }
-    const requestedImages = imageSources ?? [];
     if (requestedImages.length > MAX_ATTACH_IMAGES) {
       throw new Error(`最多可发送 ${MAX_ATTACH_IMAGES} 张图片，请移除多余图片`);
     }
     const conversationStore = useConversationStore.getState();
-    // 先按全局兜底模型判断能否附图（新会话 title 需要）；ensure 拿到真实
-    // 会话后按「会话记忆 → 全局最近使用」的生效模型再精算一次。
-    const settingsStore = useSettingsStore.getState();
-    const vision = currentVision(settingsStore.settings.llmRegistry);
-    const images = vision ? requestedImages : [];
-
-    const titleSeed = userInput?.text.trim() || userInput?.textAttachments[0]?.name || userInput?.skills?.[0]?.name || prompt.trim() || (images.length > 0 ? "[image]" : "");
+    const titleSeed = userInput?.text.trim() || userInput?.textAttachments[0]?.name || userInput?.skills?.[0]?.name || prompt.trim() || (requestedImages.length > 0 ? "[image]" : "");
     // 指定会话（自动继续）时不走 ensureConversation：它的选择依据是「当前
     // 活跃会话」，会给别的会话开轮时开错地方，并把界面切过去。
     const conversationId =
@@ -387,6 +382,9 @@ export const useTaskStore = create<TaskState>((set, get) => ({
         connectionId ?? "",
         titleSeed || "新会话",
       ));
+    // 选完模型立即发送时，只等本对话的选择写入，不等档位回读或全局设置落盘。
+    const selection = pendingModelSelection(conversationId);
+    if (selection) await selection.written;
     // 所有入口最终都经过这里，包括手动发送、排队、建议卡和后台作业唤醒。
     // ensureConversation 可能等过 IO，必须按最终会话再查一次，且在写图、追加消息之前。
     if (conversationIsBusy(conversationId)) {
@@ -395,11 +393,12 @@ export const useTaskStore = create<TaskState>((set, get) => ({
       });
     }
 
-    // 精算：当前会话实际生效模型的视觉能力（会话记忆 → 全局最近使用）
+    // 验图和发送用同一模型，保存图片或补历史期间的选择留给下一轮。
     const conv = useConversationStore.getState().conversations[conversationId];
+    const convModelId = selection ? selection.modelId : conv?.modelId ?? null;
     const effectiveVision = currentVision(
       useSettingsStore.getState().settings.llmRegistry,
-      conv?.modelId ?? null,
+      convModelId,
     );
     if (requestedImages.length > 0 && !effectiveVision) {
       const error = new Error("当前模型不支持图片，请更换模型或移除图片后发送");
@@ -533,9 +532,6 @@ export const useTaskStore = create<TaskState>((set, get) => ({
         attachPlanListener(taskId),
       ]);
       const historySnapshot = await conversationStore.prepareHistorySnapshot(conversationId);
-      // 会话级模型选择：当前 conversation 的 modelId（无 = 跟随全局默认）
-      const convModelId =
-        useConversationStore.getState().conversations[conversationId]?.modelId ?? null;
       await tauri.agentStartTask(
         sessionId,
         requestPrompt,

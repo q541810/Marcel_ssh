@@ -674,8 +674,9 @@ export async function agentAnswerQuestion(
 export async function agentCreateConversation(
   sessionId: string,
   title?: string,
+  modelId?: string | null,
 ): Promise<string> {
-  return invoke<string>("agent_create_conversation", { sessionId, title });
+  return invoke<string>("agent_create_conversation", { sessionId, title, modelId });
 }
 
 export async function agentRenameConversation(

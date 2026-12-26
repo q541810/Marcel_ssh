@@ -221,12 +221,11 @@ export default function MobileAgentHost({
 
   useEffect(() => {
     if (!ids?.configId || !ids?.sessionId) return;
-    // 首连由 useSessionLifecycle 分配未被其他标签占用的对话。切回时只恢复自己的绑定。
+    // 正在查看子对话时保留阅读位置，其他情况交给双端共用的标签恢复逻辑。
     const state = useConversationStore.getState();
     const bound = state.activeConversationBySession[ids.sessionId];
-    if (!bound) return;
     const active = state.activeConversationId && state.conversations[state.activeConversationId];
-    if (active && active.parentConversationId === bound) return;
+    if (bound && active && active.parentConversationId === bound) return;
     void syncActiveToConnection(ids.configId, ids.sessionId);
   }, [ids?.configId, ids?.sessionId, syncActiveToConnection]);
 
@@ -829,21 +828,21 @@ export default function MobileAgentHost({
                   : [];
               return (
                 <ReasoningEffortPicker
-                  key={`${activeConversationId}:${effModel?.id}`}
+                  key={`${draftConversationId}:${effModel?.id}`}
                   value={activeConversation?.reasoningEffort}
                   efforts={efforts}
                   modelName={modelLabel(effModel)}
                   registry={registry}
                   modelId={activeConversation?.modelId}
                   onModelChange={(modelId) => {
-                    if (!activeConversationId) return;
-                    void setConversationModel(activeConversationId, modelId);
+                    if (!draftConversationId) return;
+                    void setConversationModel(draftConversationId, modelId, showRollbackHint);
                   }}
                   onChange={(effort) => {
-                    if (!activeConversationId) return;
-                    return setConversationEffort(activeConversationId, effort);
+                    if (!draftConversationId) return;
+                    return setConversationEffort(draftConversationId, effort);
                   }}
-                  disabled={!canInteract || !ids || !activeConversationId}
+                  disabled={!canInteract || !ids || !draftConversationId}
                   compact
                 />
               );

@@ -62,14 +62,21 @@ pub async fn agent_create_conversation(
     state: State<'_, AppState>,
     session_id: String,
     title: Option<String>,
+    model_id: Option<String>,
 ) -> Result<String, AppError> {
     let connection_id = connection_id_for_session(state.inner(), &session_id).await?;
 
     let title = title.unwrap_or_else(|| "新会话".to_string());
+    let settings = state.settings.read().await;
     let conversation = state
         .conversation_db
         .create_conversation(&connection_id, &title)
         .map_err(|e| AppError::Agent(format!("Failed to create conversation: {}", e)))?;
+    state.session_models.write().created(
+        conversation.id.clone(),
+        model_id.as_deref(),
+        &settings.llm_registry,
+    );
     log::info!(
         "Created conversation: {} (connection={})",
         conversation.id,
@@ -84,20 +91,14 @@ pub async fn agent_create_conversation(
 /// 语义与前端 `effectiveModel`/`effectiveDefaultModel` 完全一致。
 fn effective_model_id(
     registry: &crate::llm::registry::LlmRegistry,
-    session_models: &std::collections::HashMap<String, String>,
+    session_models: &crate::llm::session_models::SessionModels,
     conv_id: &str,
 ) -> Option<String> {
-    if let Some(mid) = session_models.get(conv_id).filter(|s| !s.is_empty()) {
-        if registry.find_model(mid).is_some() {
-            return Some(mid.clone());
-        }
-    }
-    if !registry.last_used_model_id.is_empty() {
-        if registry.find_model(&registry.last_used_model_id).is_some() {
-            return Some(registry.last_used_model_id.clone());
-        }
-    }
-    registry.models.first().map(|m| m.id.clone())
+    session_models
+        .get(conv_id)
+        .and_then(|mid| registry.find_model(mid))
+        .or_else(|| registry.default_model())
+        .map(|m| m.id.clone())
 }
 
 /// 会话当前生效模型的思考档位：`session_efforts[conv][生效模型 id]`。
@@ -153,7 +154,7 @@ async fn overlay_session_model(state: &AppState, mut conv: Conversation) -> Conv
     let registry = &settings.llm_registry;
     let global_window = settings.agent_mode_settings.context_window;
     let mem = state.session_models.read();
-    let session_model_id = mem.get(&conv.id).filter(|s| !s.is_empty()).cloned();
+    let session_model_id = mem.get(&conv.id).cloned();
     let eff_model_id = effective_model_id(registry, &mem, &conv.id);
     drop(mem);
     let efforts = state.session_efforts.read();
@@ -196,7 +197,7 @@ async fn overlay_session_models(state: &AppState, convs: Vec<Conversation>) -> V
     let efforts = state.session_efforts.read();
     let mut out = Vec::with_capacity(convs.len());
     for mut c in convs {
-        let session_model_id = mem.get(&c.id).filter(|s| !s.is_empty()).cloned();
+        let session_model_id = mem.get(&c.id).cloned();
         let eff_model_id = effective_model_id(registry, &mem, &c.id);
         let effort = effort_for_model(&efforts, &c.id, eff_model_id.as_deref());
         c.model_id = session_model_id;
@@ -564,9 +565,11 @@ pub async fn agent_set_session_model(
     if !exists {
         return Err(AppError::Agent(format!("会话不存在: {}", conversation_id)));
     }
-    state.session_models.write().insert(
+    let settings = state.settings.read().await;
+    state.session_models.write().select(
         conversation_id.clone(),
-        model_id.clone().unwrap_or_default(),
+        model_id.clone(),
+        &settings.llm_registry,
     );
     log::info!(
         "Set session {} model override to {:?} (in-memory)",
@@ -1331,6 +1334,72 @@ pub async fn agent_load_plans_by_conversation(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "windows")]
+    #[tokio::test]
+    async fn inherited_models_survive_refresh_but_not_restart() {
+        use crate::llm::session_models::SessionModels;
+        use tauri::Manager;
+
+        let dir = tempfile::tempdir().unwrap();
+        let app = tauri::test::mock_app();
+        app.manage(crate::agent::agent_loop::isolated_test_state(dir.path()));
+        let state = app.state::<AppState>();
+        let mut settings = state.settings.read().await.clone();
+        let mut second = settings.llm_registry.models[0].clone();
+        let first = second.id.clone();
+        second.id = "second".into();
+        second.context_window = 32000;
+        settings.llm_registry.models.push(second);
+        state.settings.replace(settings.clone()).await.unwrap();
+        *state.session_models.write() = SessionModels::new(&settings.llm_registry);
+
+        let tab = "debug-session:models".to_string();
+        let a = agent_create_conversation(state.clone(), tab.clone(), None, None)
+            .await
+            .unwrap();
+        let b = agent_create_conversation(state.clone(), tab.clone(), None, None)
+            .await
+            .unwrap();
+        agent_set_session_model(state.clone(), b.clone(), Some("second".into()))
+            .await
+            .unwrap();
+        settings.llm_registry.last_used_model_id = "second".into();
+        state.settings.replace(settings.clone()).await.unwrap();
+        let c = agent_create_conversation(state.clone(), tab.clone(), None, None)
+            .await
+            .unwrap();
+        let list =
+            agent_list_conversations_by_connection(state.clone(), DEBUG_SERVER_ID.into(), None)
+                .await
+                .unwrap();
+        let rows = serde_json::to_value(list).unwrap();
+        for (id, expected) in [(&a, first.as_str()), (&b, "second"), (&c, "second")] {
+            let row = rows
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|r| r["id"] == *id)
+                .unwrap();
+            assert_eq!(row["modelId"], expected);
+            let detail = agent_get_conversation(state.clone(), id.clone())
+                .await
+                .unwrap();
+            assert_eq!(detail.model_id.as_deref(), Some(expected));
+            if expected == "second" {
+                assert_eq!(detail.context_window, Some(32000));
+            }
+            let stored = state.conversation_db.get_conversation(id).unwrap().unwrap();
+            assert!(stored.model_id.is_none());
+        }
+
+        *state.session_models.write() = SessionModels::new(&settings.llm_registry);
+        let after = agent_list_conversations(state, tab).await.unwrap();
+        assert_eq!(after.len(), 3);
+        assert!(after
+            .iter()
+            .all(|c| c.model_id.as_deref() == Some("second")));
+    }
 
     #[test]
     fn retention_days_are_clamped_to_the_decade_cap() {

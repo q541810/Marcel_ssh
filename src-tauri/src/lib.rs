@@ -125,11 +125,8 @@ pub struct AppState {
     pub ssh_manager: SshManager,
     pub agent_tasks: std::sync::Arc<PlRwLock<HashMap<String, AgentTask>>>,
     pub plans: std::sync::Arc<PlRwLock<HashMap<String, AgentTaskPlan>>>,
-    /// 会话级模型记忆（**仅内存**，不落盘）：conversation_id → llmRegistry
-    /// 模型条目 id（空串 = 无记忆，跟随全局最近使用）。
-    /// 取代旧版 SQLite `conversations.model_id` 的每会话持久化。
-    /// 启动时由 `take_persisted_model_ids` 一次性装载存量值。
-    pub session_models: std::sync::Arc<PlRwLock<HashMap<String, String>>>,
+    /// 旧对话从启动时的最近选择开始，新对话继承创建时的最近选择。只记在内存里。
+    pub session_models: std::sync::Arc<PlRwLock<llm::session_models::SessionModels>>,
     /// 会话级思考强度记忆（**仅内存**，不落盘）：conversation_id →
     /// { model_id → `reasoning_effort` 档位字符串 }。
     ///
@@ -453,10 +450,9 @@ impl AppState {
 
         let conversation_db = db_handle.expect("对话数据库初始化任务失败");
 
-        // 旧版每会话持久化的模型选择 → 内存映射（一次性装载并清空 DB 列）。
-        // 之后「会话 → 模型」只存内存，重启后由「全局最近使用」接管默认语义。
-        let session_models: std::sync::Arc<PlRwLock<HashMap<String, String>>> =
-            std::sync::Arc::new(PlRwLock::new(HashMap::new()));
+        let session_models = std::sync::Arc::new(PlRwLock::new(
+            llm::session_models::SessionModels::new(&settings.llm_registry),
+        ));
         // 会话级思考强度：按「会话 × 模型」双维记忆，**重启后记住**——
         // 存量从 `conversations.efforts_json` 列装载（每会话一张
         // {model_id → effort} JSON 映射），之后每次变更经 set 命令回写。
@@ -494,6 +490,7 @@ impl AppState {
         }
         match conversation_db.take_persisted_model_ids() {
             Ok(rows) if !rows.is_empty() => {
+                let count = rows.len();
                 {
                     let mut map = session_models.write();
                     for (conv_id, model_id) in rows {
@@ -502,7 +499,7 @@ impl AppState {
                 }
                 log::info!(
                     "已把 {} 个会话的旧模型选择迁移到内存映射（DB 列已清空）",
-                    session_models.read().len()
+                    count
                 );
             }
             Ok(_) => {}

@@ -8,6 +8,7 @@ import type {
 import * as tauri from '@/lib/tauri';
 import type { AgentCompactResult } from '@/lib/tauri';
 import { getErrorMessage } from '@/lib/errors';
+import { isDebugConnection, isDebugSession } from '@/lib/debugServer';
 import { validateUserInput } from '@/lib/userInput';
 import { createHistorySnapshot, type HistorySnapshot } from '@/lib/historySnapshot';
 import { messageMatchesId } from '@/lib/messageId';
@@ -21,6 +22,7 @@ import { useTurnFoldStore } from './turnFoldStore';
 import { draftConversationIdFor, draftKeyFor, useAgentDraftStore } from './agentDraftStore';
 import { useSettingsStore } from './settingsStore';
 import { effectiveModelId } from '@/lib/llmRegistry';
+import { createMainConversation, keepExistingModels, selectConversationModel } from './conversationModels';
 import { interruptNoticeKind, type InterruptNoticeKind } from '@/lib/toolCatalog';
 import { isTaskBusy } from '@/lib/agentStatus';
 import { withTailTurnState } from '@/lib/agentTurnFold';
@@ -47,6 +49,8 @@ export interface ConversationState {
   activeConversationByConnection: Record<string, string>;
   /** 每个 SSH session 独占绑定的活跃对话，切 SSH Tab 时精准恢复 */
   activeConversationBySession: Record<string, string>;
+  /** 归档或删除后失去绑定的标签，切回来时才补位。首连等待中的标签不在这里。 */
+  detachedSessions: ReadonlySet<string>;
   /** 每连接的归档会话缓存（按需加载；归档/恢复/永久删除时增量维护） */
   archivedConversations: Record<string, AgentConversation[]>;
   /** 归档列表的在飞标记（按连接） */
@@ -55,7 +59,8 @@ export interface ConversationState {
   addMessage: (message: AgentMessage) => void;
   clearMessages: () => void;
   newConversation: (sessionId: string, connectionId: string, focused?: () => boolean) => Promise<string>;
-  switchConversation: (conversationId: string, sessionId?: string) => Promise<void>;
+  /** 若加载期间对话已被其他标签接走，返回实际跳转到的标签 id。 */
+  switchConversation: (conversationId: string, sessionId?: string) => Promise<string | void>;
   loadConversation: (conversationId: string, sessionId?: string) => Promise<void>;
   /** 加载当前会话更早的归档历史消息并向前拼接入当前消息流 */
   loadEarlierHistory: (conversationId: string) => Promise<void>;
@@ -69,7 +74,7 @@ export interface ConversationState {
    * modelId 非空 = 固定本会话用该模型，**顺带更新全局「最近使用」并落盘**；
    * null = 清除本会话记忆，回落全局最近使用。
    */
-  setConversationModel: (conversationId: string, modelId: string | null) => Promise<void>;
+  setConversationModel: (conversationId: string, modelId: string | null, onWarning?: (message: string) => void) => Promise<void>;
   /**
    * 设置会话级思考强度（内存 + 落盘：后端 session_efforts +
    * conversations.efforts_json，**重启后记住**；本地 conv.reasoningEffort）。
@@ -174,17 +179,19 @@ function pickPreferredConversationId(
   conversations: Record<string, AgentConversation>,
   connectionId: string,
   rememberedId: string | undefined,
+  occupied?: ReadonlySet<string>,
 ): string | null {
   // 排除子agent对话：切 SSH tab 时不自动恢复进子对话
   if (
     rememberedId &&
+    !occupied?.has(rememberedId) &&
     conversations[rememberedId]?.connectionId === connectionId &&
     !conversations[rememberedId]?.parentConversationId
   ) {
     return rememberedId;
   }
   const sorted = Object.values(conversations)
-    .filter((c) => c.connectionId === connectionId && !c.parentConversationId)
+    .filter((c) => c.connectionId === connectionId && !c.parentConversationId && !occupied?.has(c.id))
     .sort((a, b) => new Date(b.updatedAt).getTime() - new Date(a.updatedAt).getTime());
   return sorted[0]?.id ?? null;
 }
@@ -221,6 +228,10 @@ export function conversationHistoryInFlight(id: string): boolean {
 let activeSelectionGeneration = 0;
 
 const conversationModelVersions = new Map<string, number>();
+
+function markModelChanged(id: string) {
+  conversationModelVersions.set(id, (conversationModelVersions.get(id) ?? 0) + 1);
+}
 
 /**
  * 用户中断时卡片追加的说明，按**工具声称的收尾语义**分三套
@@ -321,6 +332,211 @@ function reorderByUpdatedAt(convs: Record<string, AgentConversation>): Record<st
   return reordered;
 }
 
+/** 归档与删除都可能让一个标签失去对话。共用补位逻辑，加载后再核对归属。 */
+async function removeConversation(conversationId: string, operation: 'archive' | 'delete') {
+  const archive = operation === 'archive';
+  const get = useConversationStore.getState;
+  const set = useConversationStore.setState;
+  const before = get();
+  const selectionGeneration = activeSelectionGeneration;
+  const syncGeneration = syncActiveGeneration;
+  const belongsToRemoval = (id: string | null | undefined) => !!id && (
+    id === conversationId || before.conversations[id]?.parentConversationId === conversationId
+  );
+  // 只恢复真正失去当前绑定的在线标签；后台标签切回时才分配。
+  // manager 依赖 SSH/终端模块，按需加载以维持会话数据层本身的独立读取能力。
+  const recovery = belongsToRemoval(before.activeConversationId)
+    && Object.values(before.activeConversationBySession).some(belongsToRemoval)
+    ? await (async () => {
+      const [{ useSessionStore }, { sessionConversationBindingManager: manager }] = await Promise.all([
+        import('./sessionStore'), import('./sessionConversationBindingManager'),
+      ]);
+      const sessionState = useSessionStore.getState();
+      const sessionId = sessionState.activeSessionId;
+      const session = sessionId ? sessionState.sessions[sessionId] : undefined;
+      if (activeSelectionGeneration !== selectionGeneration || syncActiveGeneration !== syncGeneration
+        || get().activeConversationId !== before.activeConversationId) return null;
+      return sessionId && session?.status === 'connected' && session.configId
+        && belongsToRemoval(before.activeConversationBySession[sessionId])
+        && get().activeConversationBySession[sessionId] === before.activeConversationBySession[sessionId]
+        ? { sessionId, connectionId: session.configId, sessionStore: useSessionStore, manager }
+        : null;
+    })()
+    : null;
+  // 先落库，失败不动当前对话和绑定。归档保留模型、计划和草稿。
+  if (archive) await tauri.agentArchiveConversation(conversationId);
+  else await tauri.agentDeleteConversation(conversationId);
+  const archivedAt = new Date().toISOString();
+  const archived = archive ? before.conversations[conversationId] : undefined;
+  // 主对话与子对话一并移出默认列表。
+  // 在 set 之前从当前 map 快照收集（set 后子对话条目已不存在）。
+  const ids = [
+    conversationId,
+    ...Object.values(get().conversations)
+      .filter((c) => c.parentConversationId === conversationId)
+      .map((c) => c.id),
+  ];
+  set((state) => {
+    const conversations = { ...state.conversations };
+    const messages = { ...state.messages };
+    const historyCoverage = { ...state.historyCoverage };
+    const byConnection = { ...state.activeConversationByConnection };
+    const bySession = { ...state.activeConversationBySession };
+    const detached = new Set(state.detachedSessions);
+
+    for (const [sid, cid] of Object.entries(bySession)) {
+      if (ids.includes(cid)) {
+        delete bySession[sid];
+        detached.add(sid);
+      }
+    }
+
+    for (const id of ids) {
+      if (!archive) conversationModelVersions.delete(id);
+      const removed = conversations[id];
+      delete conversations[id];
+      delete messages[id];
+      delete historyCoverage[id];
+      if (removed && byConnection[removed.connectionId] === id) {
+        delete byConnection[removed.connectionId];
+      }
+    }
+    let nextActive = state.activeConversationId;
+    if (state.activeConversationId != null && ids.includes(state.activeConversationId)) {
+      const removed = state.conversations[conversationId];
+      nextActive = removed
+        ? pickPreferredConversationId(conversations, removed.connectionId, byConnection[removed.connectionId])
+        : Object.keys(conversations)[0] || null;
+      if (nextActive && removed) {
+        byConnection[removed.connectionId] = nextActive;
+      }
+    }
+    const list = archived && state.archivedConversations[archived.connectionId];
+    return {
+      detachedSessions: detached,
+      archivedConversations: archived && list
+        ? {
+            ...state.archivedConversations,
+            [archived.connectionId]: [
+              { ...archived, archivedAt, pinned: false },
+              ...list.filter((c) => c.id !== conversationId),
+            ],
+          }
+        : state.archivedConversations,
+      conversations,
+      messages,
+      historyCoverage,
+      activeConversationId: nextActive,
+      activeConversationBySession: bySession,
+      activeConversationByConnection: byConnection,
+    };
+  });
+  if (archive) {
+    useTaskStore.getState().clearConversationUnreadCompleted(conversationId);
+    // 未关联 SSH 标签的历史预览仍加载同连接的下一条。
+    const next = get().activeConversationId;
+    if (!recovery && belongsToRemoval(before.activeConversationId) && next
+      && activeSelectionGeneration === selectionGeneration && syncActiveGeneration === syncGeneration) {
+      await get().switchConversation(next);
+    }
+  } else {
+    for (const id of ids) {
+      useTaskStore.getState().clearPlansByConversation(id);
+      useTurnFoldStore.getState().clearConversation(id);
+      useAgentDraftStore.getState().discard(draftKeyFor(id, null));
+    }
+  }
+
+  if (!recovery || get().activeConversationBySession[recovery.sessionId]) return;
+  const expectedActive = get().activeConversationId;
+  const stillCurrent = () => {
+    const sessions = recovery.sessionStore.getState();
+    const currentSession = sessions.sessions[recovery.sessionId];
+    const state = get();
+    return activeSelectionGeneration === selectionGeneration
+      && syncActiveGeneration === syncGeneration
+      && sessions.activeSessionId === recovery.sessionId
+      && currentSession?.status === 'connected'
+      && currentSession.configId === recovery.connectionId
+      // 连续删除会让默认回退页再次变化；显式切换仍由上面的意图代际拦截。
+      && (state.activeConversationId === expectedActive
+        || (!!expectedActive && !state.conversations[expectedActive]))
+      && !state.activeConversationBySession[recovery.sessionId];
+  };
+  try {
+    while (stillCurrent()) {
+      const replacement = await recovery.manager.prepareReplacementAfterRemoval(
+        recovery.sessionId, recovery.connectionId, stillCurrent,
+      );
+      if (!replacement || !stillCurrent()) return;
+      const { conversation, created } = replacement;
+      const id = conversation.id;
+      // 与 syncActiveToSession 的热路径一致：已有缓存/在飞对话不重载，冷历史先拉齐。
+      const needsLoad = !created && !get().messages[id]?.length && !conversationIsBusy(id);
+      const [activeRes, storedPlans] = needsLoad
+        ? await Promise.all([
+          tauri.agentLoadActiveMessages(id),
+          tauri.agentLoadPlansByConversation(id),
+        ])
+        : [null, null];
+      if (!stillCurrent()) return;
+      if ((!created && !get().conversations[id])
+        || recovery.manager.getOccupiedConversationIds(recovery.sessionId).has(id)) {
+        continue; // 等待期间候选被删或被别的标签占用，按同一规则重新挑选。
+      }
+      const preserveLive = conversationIsBusy(id) || !!get().messages[id]?.length;
+      const loadedMessages = activeRes && !preserveLive
+        ? clearIntermediateReasoning(activeRes.messages.map(storedMessageToAgentMessage))
+        : null;
+      // 占用检查与提交之间没有 await，不会双重绑定，也不会覆盖后来产生的消息。
+      set((state) => ({
+        conversations: created && !state.conversations[id]
+          ? reorderByUpdatedAt({ ...state.conversations, [id]: conversation })
+          : state.conversations,
+        messages: loadedMessages || (created && !state.messages[id])
+          ? { ...state.messages, [id]: loadedMessages ?? [] }
+          : state.messages,
+        hasEarlierMessages: activeRes && !preserveLive
+          ? { ...state.hasEarlierMessages, [id]: activeRes.hasEarlier }
+          : state.hasEarlierMessages,
+        historyCoverage: activeRes && !preserveLive
+          ? {
+              ...state.historyCoverage,
+              [id]: coverageForDisplayResult(activeRes.activeTruncated),
+            }
+          : created && !state.messages[id]
+            ? { ...state.historyCoverage, [id]: 'complete' as const }
+            : state.historyCoverage,
+        activeConversationId: id,
+        activeConversationBySession: { ...state.activeConversationBySession, [recovery.sessionId]: id },
+        activeConversationByConnection: rememberActiveForConnection(
+          state.activeConversationByConnection, recovery.connectionId, id,
+        ),
+      }));
+      if (storedPlans && !preserveLive) useTaskStore.getState().loadPersistedPlans(id, storedPlans);
+      restoreRunningTaskForConversation(id);
+      useTaskStore.getState().clearConversationUnreadCompleted(id);
+      return;
+    }
+  } catch (error) {
+    // 操作已提交，恢复失败不能让全局历史页误判操作失败。
+    if (stillCurrent()) {
+      const state = get();
+      const draftConversationId = draftConversationIdFor({
+        activeConversationId: state.activeConversationId,
+        conversations: state.conversations,
+        activeConversationBySession: state.activeConversationBySession,
+        activeSessionId: recovery.sessionId,
+        activeConfigId: recovery.connectionId,
+      });
+      useAgentDraftStore.getState().setNotice(
+        draftKeyFor(draftConversationId, recovery.sessionId),
+        `会话已${archive ? '归档' : '删除'}，但自动打开会话失败：${getErrorMessage(error)}。请新建会话或从历史记录重新选择。`,
+      );
+    }
+  }
+}
+
 export const useConversationStore = create<ConversationState>((set, get) => ({
   conversations: {},
   messages: {},
@@ -329,6 +545,7 @@ export const useConversationStore = create<ConversationState>((set, get) => ({
   activeConversationId: null,
   activeConversationByConnection: {},
   activeConversationBySession: {},
+  detachedSessions: new Set(),
   archivedConversations: {},
   archivedLoading: {},
 
@@ -348,10 +565,12 @@ export const useConversationStore = create<ConversationState>((set, get) => ({
 
   unbindSessionConversation: (sessionId: string) => {
     set((state) => {
-      if (!state.activeConversationBySession[sessionId]) return state;
+      if (!state.activeConversationBySession[sessionId] && !state.detachedSessions.has(sessionId)) return state;
       const bySession = { ...state.activeConversationBySession };
       delete bySession[sessionId];
-      return { activeConversationBySession: bySession };
+      const detachedSessions = new Set(state.detachedSessions);
+      detachedSessions.delete(sessionId);
+      return { activeConversationBySession: bySession, detachedSessions };
     });
   },
 
@@ -376,19 +595,10 @@ export const useConversationStore = create<ConversationState>((set, get) => ({
   },
 
   newConversation: async (sessionId: string, connectionId: string, focused = () => true) => {
-    const id = await tauri.agentCreateConversation(sessionId);
-    const now = new Date().toISOString();
+    const conversation = await createMainConversation(sessionId, connectionId);
+    const { id } = conversation;
     set((state) => ({
-      conversations: {
-        ...state.conversations,
-        [id]: {
-          id,
-          connectionId,
-          title: '新会话',
-          createdAt: now,
-          updatedAt: now,
-        },
-      },
+      conversations: { ...state.conversations, [id]: conversation },
       messages: { ...state.messages, [id]: [] },
       historyCoverage: { ...state.historyCoverage, [id]: 'complete' },
       activeConversationId: focused() ? id : state.activeConversationId,
@@ -419,22 +629,25 @@ export const useConversationStore = create<ConversationState>((set, get) => ({
     // 压缩中的对话同理：进行中的压缩卡还没落库，重载会把它从 live store 里冲掉,
     // 用户切走再切回来就看不出这个会话正在压缩了。
     const running = conversationIsBusy(conversationId);
-    const [activeRes, storedPlans, meta] = await Promise.all([
+    const [activeRes, storedPlans, meta, bindings] = await Promise.all([
       running ? Promise.resolve(null) : tauri.agentLoadActiveMessages(conversationId),
       running ? Promise.resolve(null) : tauri.agentLoadPlansByConversation(conversationId),
       known ? Promise.resolve(null) : tauri.agentGetConversation(conversationId).catch(() => null),
+      sessionId ? import('./sessionConversationBindingManager') : null,
     ]);
     // 期间又点了别的对话（或另一个入口改了 active）：本次结果整份作废
     //（消息缓存也一并丢 —— 宁可下次重载，也不给「慢的那次」留覆盖的机会）。
     // 后面全是同步写，所以这一处校验够用。
     if (activeSelectionGeneration !== myGeneration) return;
+    const redirected = bindings?.sessionConversationBindingManager.focusOccupyingSession(conversationId, sessionId ?? null);
+    const targetSessionId = redirected ?? sessionId;
     const msgs: AgentMessage[] = running
       ? (get().messages[conversationId] ?? [])
       : clearIntermediateReasoning((activeRes?.messages ?? []).map(storedMessageToAgentMessage));
     set((state) => {
       const connectionId = state.conversations[conversationId]?.connectionId;
-      const bySession = sessionId
-        ? { ...state.activeConversationBySession, [sessionId]: conversationId }
+      const bySession = targetSessionId
+        ? { ...state.activeConversationBySession, [targetSessionId]: conversationId }
         : state.activeConversationBySession;
       return {
         conversations: meta ? { ...state.conversations, [meta.id]: meta } : state.conversations,
@@ -463,6 +676,7 @@ export const useConversationStore = create<ConversationState>((set, get) => ({
     restoreRunningTaskForConversation(conversationId);
     // 切入对话后，自动清除该对话的未读完成小绿点标记
     useTaskStore.getState().clearConversationUnreadCompleted(conversationId);
+    return redirected ?? undefined;
   },
 
   loadConversation: async (conversationId: string, sessionId?: string) => {
@@ -631,129 +845,13 @@ export const useConversationStore = create<ConversationState>((set, get) => ({
     }
   },
 
-  /**
-   * 归档会话（可恢复）。与删除的核心差别：不清 plan / 草稿 / 模型记忆，
-   * 只把它从默认列表收进归档。
-   *
-   * 当前打开的会话被归档时**先归档、成功后再切走**（复用 switchConversation，
-   * 而不是删除那套恢复循环）：归档是可逆的，没必要为它重建整段绑定恢复。
-   * 顺序很重要 —— 先切走再归档的话，后端拒绝（任务被 MCP 抢先跑起来等）时
-   * 用户已经被切走，会话却还在列表里，留下一个没人解释的中间态。
-   */
   archiveConversation: async (conversationId: string) => {
-    const before = get();
-    const target = before.conversations[conversationId];
-    if (!target) return;
-
-    // 主对话 + 子agent对话：与后端级联口径一致，任一在跑都不许归档
-    const ids = [
-      conversationId,
-      ...Object.values(before.conversations)
-        .filter((c) => c.parentConversationId === conversationId)
-        .map((c) => c.id),
-    ];
-    if (ids.some((id) => conversationIsBusy(id))) {
-      throw new Error('该会话正在运行，请先停止任务再归档');
-    }
-
-    // 先落库：失败就直接抛出，界面（当前会话 / 列表）一点不动。
-    await tauri.agentArchiveConversation(conversationId);
-
-    const archivedAt = new Date().toISOString();
-    const activeId = before.activeConversationId;
-    const activeWasArchived = !!activeId && ids.includes(activeId);
-    const sessionId = activeWasArchived
-      ? Object.entries(before.activeConversationBySession).find(
-          ([, cid]) => cid === activeId,
-        )?.[0] ?? null
-      : null;
-    const remaining: Record<string, AgentConversation> = {};
-    for (const [id, conv] of Object.entries(before.conversations)) {
-      if (!ids.includes(id)) remaining[id] = conv;
-    }
-    const replacement = activeWasArchived
-      ? pickPreferredConversationId(
-          remaining,
-          target.connectionId,
-          before.activeConversationByConnection[target.connectionId],
-        )
-      : null;
-
-    // 归档已成功，切走失败不能再回滚（库里已经归档了）；记下错误，等状态
-    // 收干净之后再抛给调用方，避免「归档成功但界面报失败」。
-    let switchError: unknown = null;
-    if (activeWasArchived) {
-      try {
-        if (replacement) {
-          await get().switchConversation(replacement, sessionId ?? undefined);
-        } else if (sessionId) {
-          // 没有可切的旧会话：新开一条，输入区不至于落空
-          await get().newConversation(sessionId, target.connectionId);
-        }
-      } catch (err) {
-        switchError = err;
-      }
-    }
-    set((state) => {
-      const conversations = { ...state.conversations };
-      const messages = { ...state.messages };
-      const historyCoverage = { ...state.historyCoverage };
-      for (const id of ids) {
-        delete conversations[id];
-        delete messages[id];
-        delete historyCoverage[id];
-      }
-      const bySession = { ...state.activeConversationBySession };
-      for (const [sid, cid] of Object.entries(bySession)) {
-        if (ids.includes(cid)) delete bySession[sid];
-      }
-      const byConnection = { ...state.activeConversationByConnection };
-      for (const [connId, cid] of Object.entries(byConnection)) {
-        if (ids.includes(cid)) delete byConnection[connId];
-      }
-
-      // 没有替代会话可切（也没绑定 SSH 会话）时，active 会指向已不在列表里的
-      // 会话；这里兜底清空，下次发送走 ensureConversation 自愈。
-      let activeConversationId = state.activeConversationId;
-      if (activeConversationId && ids.includes(activeConversationId)) {
-        // 切走失败时不要硬选一条没加载过消息的会话：清空 active，
-        // 下次发送走 ensureConversation 自愈。
-        activeConversationId = switchError
-          ? null
-          : pickPreferredConversationId(
-              conversations,
-              target.connectionId,
-              undefined,
-            );
-        if (activeConversationId) {
-          byConnection[target.connectionId] = activeConversationId;
-        }
-      }
-
-      const list = state.archivedConversations[target.connectionId];
-      const archivedItem: AgentConversation = { ...target, archivedAt, pinned: false };
-      const archivedConversations = list
-        ? {
-            ...state.archivedConversations,
-            [target.connectionId]: [
-              archivedItem,
-              ...list.filter((c) => c.id !== conversationId),
-            ],
-          }
-        : state.archivedConversations;
-
-      return {
-        conversations,
-        messages,
-        historyCoverage,
-        activeConversationId,
-        activeConversationBySession: bySession,
-        activeConversationByConnection: byConnection,
-        archivedConversations,
-      };
-    });
-    useTaskStore.getState().clearConversationUnreadCompleted(conversationId);
-    if (switchError) throw switchError;
+    const { conversations } = get();
+    if (!conversations[conversationId]) return;
+    const busy = Object.values(conversations).some((c) =>
+      (c.id === conversationId || c.parentConversationId === conversationId) && conversationIsBusy(c.id));
+    if (busy) throw new Error('该会话正在运行，请先停止任务再归档');
+    await removeConversation(conversationId, 'archive');
   },
 
   /** 恢复归档会话：拉回元数据并重新并入默认列表（不自动切过去）。 */
@@ -799,52 +897,18 @@ export const useConversationStore = create<ConversationState>((set, get) => ({
     return forked;
   },
 
-  setConversationModel: async (conversationId: string, modelId: string | null) => {
-    // 1) 写后端内存会话记忆（不落盘；后端路由据此 + list/get 会 overlay 回读）
-    await tauri.agentSetSessionModel(conversationId, modelId);
-    // 2) 本地 conv.modelId 同步（UI 读取点；load 时后端 overlay 也会带回来）
-    //    切模型后显示**新模型自己**记的思考档位：读后端 (会话, 新模型)
-    //    记忆并同步到 conv.reasoningEffort，避免残留旧模型的档位显示。
-    const effModelId = effectiveModelId(
-      useSettingsStore.getState().settings.llmRegistry,
-      modelId,
-    );
-    const effort = effModelId
-      ? await tauri.agentGetSessionEffort(conversationId, effModelId).catch(() => null)
-      : null;
-    set((state) => {
-      const conv = state.conversations[conversationId];
-      if (!conv) return state;
-      conversationModelVersions.set(
-        conversationId,
-        (conversationModelVersions.get(conversationId) ?? 0) + 1,
-      );
-      return {
-        conversations: {
-          ...state.conversations,
-          [conversationId]: {
-            ...conv,
-            modelId: modelId ?? null,
-            reasoningEffort: effort,
-          },
-        },
-      };
-    });
-    // 3) 用户在某会话切换模型 = 顺带成为全局最近使用（实时落盘 + 参与 sync）。
-    //    复用 settingsStore.update 完整保存链路（校验/持久化/字段级同步）。
-    //    仅当切到具体模型时更新；清除记忆(null)不改变全局最近使用。
-    if (modelId) {
-      const settingsStore = useSettingsStore.getState();
-      const reg = settingsStore.settings.llmRegistry;
-      if (reg && reg.lastUsedModelId !== modelId) {
-        settingsStore
-          .update({ llmRegistry: { ...reg, lastUsedModelId: modelId } })
-          .catch((err) => {
-            console.error('[conversationStore] persist lastUsedModelId failed', err);
-          });
-      }
-    }
-  },
+  setConversationModel: (conversationId, modelId, onWarning) =>
+    selectConversationModel(conversationId, modelId, (reasoningEffort) => {
+      set((state) => {
+        const conv = state.conversations[conversationId];
+        if (!conv) return state;
+        const conversations = { ...state.conversations };
+        keepExistingModels(conversations, conversationId, modelId, markModelChanged);
+        markModelChanged(conversationId);
+        conversations[conversationId] = { ...conv, modelId, reasoningEffort };
+        return { conversations };
+      });
+    }, onWarning),
 
   setConversationEffort: async (conversationId: string, reasoningEffort: string | null) => {
     // 档位归属当前生效模型（会话记忆 → 全局最近使用 → 首个），按
@@ -875,180 +939,7 @@ export const useConversationStore = create<ConversationState>((set, get) => ({
     });
   },
 
-  deleteConversation: async (conversationId: string) => {
-    const before = get();
-    const selectionGeneration = activeSelectionGeneration;
-    const syncGeneration = syncActiveGeneration;
-    const belongsToDeletion = (id: string | null | undefined) => !!id && (
-      id === conversationId || before.conversations[id]?.parentConversationId === conversationId
-    );
-    // 只恢复真正失去当前绑定的在线标签；离线历史和后台对话删除仍按原规则处理。
-    // manager 依赖 SSH/终端模块，按需加载以维持会话数据层本身的独立读取能力。
-    const recovery = belongsToDeletion(before.activeConversationId)
-      && Object.values(before.activeConversationBySession).some(belongsToDeletion)
-      ? await (async () => {
-        const [{ useSessionStore }, { sessionConversationBindingManager: manager }] = await Promise.all([
-          import('./sessionStore'), import('./sessionConversationBindingManager'),
-        ]);
-        const sessionState = useSessionStore.getState();
-        const sessionId = sessionState.activeSessionId;
-        const session = sessionId ? sessionState.sessions[sessionId] : undefined;
-        if (activeSelectionGeneration !== selectionGeneration || syncActiveGeneration !== syncGeneration
-          || get().activeConversationId !== before.activeConversationId) return null;
-        return sessionId && session?.status === 'connected' && session.configId
-          && belongsToDeletion(before.activeConversationBySession[sessionId])
-          && get().activeConversationBySession[sessionId] === before.activeConversationBySession[sessionId]
-          ? { sessionId, connectionId: session.configId, sessionStore: useSessionStore, manager }
-          : null;
-      })()
-      : null;
-    await tauri.agentDeleteConversation(conversationId);
-    // 级联：主对话 + 其全部子agent对话（后端已级联删 DB）。
-    // 在 set 之前从当前 map 快照收集（set 后子对话条目已不存在）。
-    const ids = [
-      conversationId,
-      ...Object.values(get().conversations)
-        .filter((c) => c.parentConversationId === conversationId)
-        .map((c) => c.id),
-    ];
-    set((state) => {
-      const conversations = { ...state.conversations };
-      const messages = { ...state.messages };
-      const historyCoverage = { ...state.historyCoverage };
-      const byConnection = { ...state.activeConversationByConnection };
-      const bySession = { ...state.activeConversationBySession };
-
-      for (const [sid, cid] of Object.entries(bySession)) {
-        if (ids.includes(cid)) {
-          delete bySession[sid];
-        }
-      }
-
-      for (const id of ids) {
-        conversationModelVersions.delete(id);
-        const removed = conversations[id];
-        delete conversations[id];
-        delete messages[id];
-        delete historyCoverage[id];
-        if (removed && byConnection[removed.connectionId] === id) {
-          delete byConnection[removed.connectionId];
-        }
-      }
-      let nextActive = state.activeConversationId;
-      if (state.activeConversationId != null && ids.includes(state.activeConversationId)) {
-        const removed = state.conversations[conversationId];
-        nextActive = removed
-          ? pickPreferredConversationId(conversations, removed.connectionId, byConnection[removed.connectionId])
-          : Object.keys(conversations)[0] || null;
-        if (nextActive && removed) {
-          byConnection[removed.connectionId] = nextActive;
-        }
-      }
-      return {
-        conversations,
-        messages,
-        historyCoverage,
-        activeConversationId: nextActive,
-        activeConversationBySession: bySession,
-        activeConversationByConnection: byConnection,
-      };
-    });
-    // 级联清理 taskStore 中这些 conversation 的 plans 和 tasks
-    for (const id of ids) {
-      useTaskStore.getState().clearPlansByConversation(id);
-      useTurnFoldStore.getState().clearConversation(id);
-      useAgentDraftStore.getState().discard(draftKeyFor(id, null));
-    }
-
-    if (!recovery || get().activeConversationBySession[recovery.sessionId]) return;
-    const expectedActive = get().activeConversationId;
-    const stillCurrent = () => {
-      const sessions = recovery.sessionStore.getState();
-      const currentSession = sessions.sessions[recovery.sessionId];
-      const state = get();
-      return activeSelectionGeneration === selectionGeneration
-        && syncActiveGeneration === syncGeneration
-        && sessions.activeSessionId === recovery.sessionId
-        && currentSession?.status === 'connected'
-        && currentSession.configId === recovery.connectionId
-        // 连续删除会让默认回退页再次变化；显式切换仍由上面的意图代际拦截。
-        && (state.activeConversationId === expectedActive
-          || (!!expectedActive && !state.conversations[expectedActive]))
-        && !state.activeConversationBySession[recovery.sessionId];
-    };
-    try {
-      while (stillCurrent()) {
-        const replacement = await recovery.manager.prepareReplacementAfterDeletion(
-          recovery.sessionId, recovery.connectionId, stillCurrent,
-        );
-        if (!replacement || !stillCurrent()) return;
-        const { conversation, created } = replacement;
-        const id = conversation.id;
-        // 与 syncActiveToSession 的热路径一致：已有缓存/在飞对话不重载，冷历史先拉齐。
-        const needsLoad = !created && !get().messages[id]?.length && !conversationIsBusy(id);
-        const [activeRes, storedPlans] = needsLoad
-          ? await Promise.all([
-            tauri.agentLoadActiveMessages(id),
-            tauri.agentLoadPlansByConversation(id),
-          ])
-          : [null, null];
-        if (!stillCurrent()) return;
-        if ((!created && !get().conversations[id])
-          || recovery.manager.getOccupiedConversationIds(recovery.sessionId).has(id)) {
-          continue; // 等待期间候选被删或被别的标签占用，按同一规则重新挑选。
-        }
-        const preserveLive = conversationIsBusy(id) || !!get().messages[id]?.length;
-        const loadedMessages = activeRes && !preserveLive
-          ? clearIntermediateReasoning(activeRes.messages.map(storedMessageToAgentMessage))
-          : null;
-        // 占用检查与提交之间没有 await，不会双重绑定，也不会覆盖后来产生的消息。
-        set((state) => ({
-          conversations: created && !state.conversations[id]
-            ? reorderByUpdatedAt({ ...state.conversations, [id]: conversation })
-            : state.conversations,
-          messages: loadedMessages || (created && !state.messages[id])
-            ? { ...state.messages, [id]: loadedMessages ?? [] }
-            : state.messages,
-          hasEarlierMessages: activeRes && !preserveLive
-            ? { ...state.hasEarlierMessages, [id]: activeRes.hasEarlier }
-            : state.hasEarlierMessages,
-          historyCoverage: activeRes && !preserveLive
-            ? {
-                ...state.historyCoverage,
-                [id]: coverageForDisplayResult(activeRes.activeTruncated),
-              }
-            : created && !state.messages[id]
-              ? { ...state.historyCoverage, [id]: 'complete' as const }
-              : state.historyCoverage,
-          activeConversationId: id,
-          activeConversationBySession: { ...state.activeConversationBySession, [recovery.sessionId]: id },
-          activeConversationByConnection: rememberActiveForConnection(
-            state.activeConversationByConnection, recovery.connectionId, id,
-          ),
-        }));
-        if (storedPlans && !preserveLive) useTaskStore.getState().loadPersistedPlans(id, storedPlans);
-        restoreRunningTaskForConversation(id);
-        useTaskStore.getState().clearConversationUnreadCompleted(id);
-        return;
-      }
-    } catch (error) {
-      // 删除已经提交；恢复失败不能让全局历史页把它误判成「没删掉」。
-      if (stillCurrent()) {
-        const state = get();
-        const draftConversationId = draftConversationIdFor({
-          activeConversationId: state.activeConversationId,
-          conversations: state.conversations,
-          activeConversationBySession: state.activeConversationBySession,
-          activeSessionId: recovery.sessionId,
-          activeConfigId: recovery.connectionId,
-        });
-        useAgentDraftStore.getState().setNotice(
-          draftKeyFor(draftConversationId, recovery.sessionId),
-          `会话已删除，但自动打开会话失败：${getErrorMessage(error)}。请新建会话或从历史记录重新选择。`,
-        );
-      }
-    }
-  },
+  deleteConversation: (conversationId) => removeConversation(conversationId, 'delete'),
 
   rollbackToMessage: async (conversationId: string, messageId: string) => {
     const hadConversation = !!get().conversations[conversationId];
@@ -1249,10 +1140,21 @@ export const useConversationStore = create<ConversationState>((set, get) => ({
 
   syncActiveToSession: async (sessionId: string, connectionId: string) => {
     const myGeneration = ++syncActiveGeneration;
-    const stillTarget = () => syncActiveGeneration === myGeneration;
+    const boundConvId = get().activeConversationBySession[sessionId];
+    // 面板可能先于连接成功回调挂载，甚至拿到临时标签 id。普通标签只恢复已有绑定，
+    // 首次分配统一由 sessionConversationBindingManager 排除被占用的对话。调试会话没有连接回调。
+    const stillTarget = () => syncActiveGeneration === myGeneration
+      && get().activeConversationBySession[sessionId] === boundConvId;
+    if (!boundConvId && !isDebugSession(sessionId) && !isDebugConnection(connectionId)) {
+      if (get().detachedSessions.has(sessionId)) {
+        const { sessionConversationBindingManager } = await import('./sessionConversationBindingManager');
+        if (stillTarget()) await sessionConversationBindingManager.onSessionReconnected(sessionId);
+      }
+      return;
+    }
 
     const restoreActiveTaskForConversation = (conversationId: string) => {
-      if (!stillTarget()) return;
+      if (syncActiveGeneration !== myGeneration || get().activeConversationBySession[sessionId] !== conversationId) return;
       restoreRunningTaskForConversation(conversationId);
     };
 
@@ -1284,44 +1186,17 @@ export const useConversationStore = create<ConversationState>((set, get) => ({
           conversationId,
         ),
       }));
-      return stillTarget();
+      return syncActiveGeneration === myGeneration;
     };
 
-    const state = get();
-    const boundConvId = state.activeConversationBySession[sessionId];
-
-    if (boundConvId && state.conversations[boundConvId]) {
-      // 本 session 已有绑定的对话
-      if (state.activeConversationId === boundConvId) {
-        restoreActiveTaskForConversation(boundConvId);
-        return;
-      }
-      const cached = state.messages[boundConvId];
-      if (cached?.length) {
-        if (!applyActive(boundConvId)) return;
-        restoreActiveTaskForConversation(boundConvId);
-        return;
-      }
-      // 活跃窗口加载（与 switchConversation 同源）：LLM 上下文本就只取最新
-      // 压缩卡之后的内容，归档按页翻；冷路径不再隐式全量拉归档。
-      const [activeRes, storedPlans] = await Promise.all([
-        tauri.agentLoadActiveMessages(boundConvId),
-        tauri.agentLoadPlansByConversation(boundConvId),
-      ]);
+    if (!boundConvId || !get().conversations[boundConvId]) {
+      await get().loadConnectionConversations(connectionId, stillTarget);
       if (!stillTarget()) return;
-      const msgs: AgentMessage[] = clearIntermediateReasoning(activeRes.messages.map(storedMessageToAgentMessage));
-      if (!applyActive(boundConvId, msgs, activeRes.hasEarlier, coverageForDisplayResult(activeRes.activeTruncated))) return;
-      useTaskStore.getState().loadPersistedPlans(boundConvId, storedPlans);
-      restoreActiveTaskForConversation(boundConvId);
-      return;
     }
 
-    // 若无明确 session 绑定，加载 connection 对话并回退到未被占用的 preferred 或新建
-    await get().loadConnectionConversations(connectionId);
-    if (!stillTarget()) return;
-
     const afterLoad = get();
-    const preferred = pickPreferredConversationId(
+    if (boundConvId && !afterLoad.conversations[boundConvId]) return;
+    const preferred = boundConvId ?? pickPreferredConversationId(
       afterLoad.conversations,
       connectionId,
       afterLoad.activeConversationByConnection[connectionId],
@@ -1336,6 +1211,11 @@ export const useConversationStore = create<ConversationState>((set, get) => ({
           useTaskStore.getState().clearActiveTask();
         }
       }
+      return;
+    }
+
+    if (boundConvId && afterLoad.activeConversationId === boundConvId) {
+      restoreActiveTaskForConversation(boundConvId);
       return;
     }
 
@@ -1463,11 +1343,15 @@ export const useConversationStore = create<ConversationState>((set, get) => ({
   },
 
   ensureConversation: async (sessionId: string, connectionId: string, fallbackTitle: string) => {
+    // 首次发送可能早于面板恢复。无论正在显示还是连接上次记住的对话，都须排除其他标签占用。
+    const { sessionConversationBindingManager } = await import('./sessionConversationBindingManager');
+    const occupied = sessionConversationBindingManager.getOccupiedConversationIds(sessionId);
     const { activeConversationId, conversations } = get();
     const activeConv = activeConversationId ? conversations[activeConversationId] : null;
     const activeMatches =
       !!activeConversationId &&
       !!activeConv &&
+      !occupied.has(activeConv.parentConversationId ?? activeConversationId) &&
       (!connectionId || activeConv.connectionId === connectionId);
 
     let conversationId: string;
@@ -1475,13 +1359,14 @@ export const useConversationStore = create<ConversationState>((set, get) => ({
     if (!activeMatches) {
       // 优先检查本 session 已有记忆
       const boundId = get().activeConversationBySession[sessionId];
-      const preferred = (boundId && conversations[boundId] && !conversations[boundId].parentConversationId)
+      const preferred = (boundId && !occupied.has(boundId) && conversations[boundId] && !conversations[boundId].parentConversationId)
         ? boundId
         : (connectionId
             ? pickPreferredConversationId(
                 conversations,
                 connectionId,
                 get().activeConversationByConnection[connectionId],
+                occupied,
               )
             : null);
 
@@ -1519,18 +1404,13 @@ export const useConversationStore = create<ConversationState>((set, get) => ({
         }
       } else {
         const newTitle = fallbackTitle.slice(0, 30);
-        const newId = await tauri.agentCreateConversation(sessionId, newTitle);
+        const conversation = await createMainConversation(sessionId, connectionId, newTitle);
+        const newId = conversation.id;
         conversationId = newId;
         set((state) => ({
           conversations: reorderByUpdatedAt({
             ...state.conversations,
-            [newId]: {
-              id: newId,
-              connectionId,
-              title: newTitle,
-              createdAt: new Date().toISOString(),
-              updatedAt: new Date().toISOString(),
-            },
+            [newId]: conversation,
           }),
           messages: { ...state.messages, [newId]: [] },
           historyCoverage: { ...state.historyCoverage, [newId]: 'complete' },

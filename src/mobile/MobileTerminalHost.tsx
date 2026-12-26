@@ -21,7 +21,6 @@ import { prepareLinuxConnection, useLinuxReconnectIssue, useLinuxStore } from '@
 import { canReconnectSession, resolveTerminalPanelMode } from './sessionUi';
 import { TerminalZoomHint } from '@/components/terminal/TerminalZoomHint';
 import { isDebugSession } from '@/lib/debugServer';
-import { useConversationStore } from '@/stores/conversationStore';
 import { sessionConversationBindingManager } from '@/stores/sessionConversationBindingManager';
 import { useMobileTerminals } from './useMobileTerminals';
 import { activateMobileSession, useMobileSessions } from './mobileSessions';
@@ -88,13 +87,8 @@ export default function MobileTerminalHost({ visible = true }: { visible?: boole
         return configId ? connections.find((c) => c.id === configId) : undefined;
       };
       return reconnect(sessionId, trust).then(() => {
-        const session = useSessionStore.getState().sessions[sessionId];
-        if (!session?.configId || session.status !== 'connected' || isDebugSession(sessionId)) return;
-        // 初次连接失败的标签尚未绑定对话。正常断线重连保留原来的对话、草稿和队列。
-        if (!useConversationStore.getState().activeConversationBySession[sessionId]) {
-          void sessionConversationBindingManager.onSessionConnected(session.configId, sessionId)
-            .catch(e => setIoError(getErrorMessage(e), sessionId));
-        }
+        void sessionConversationBindingManager.onSessionReconnected(sessionId)
+          .catch(e => setIoError(getErrorMessage(e), sessionId));
       }).catch((err) => {
         if (useSessionStore.getState().sessions[sessionId]?.linuxId) void useLinuxStore.getState().refresh();
         const mismatch = asHostKeyMismatch(parseAppError(err));

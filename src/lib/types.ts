@@ -1481,10 +1481,8 @@ export interface AgentConversation {
    */
   forkedFromId?: string;
   /**
-   * 会话级模型选择（llmRegistry 模型条目 id）。**仅作旧数据/快照遗留**：
-   * 新架构不落盘每会话模型，真正的会话记忆在内存
-   * （`sessionModels` store 层 / 后端 `agent_get_session_model`）。
-   * 缺省 = 跟随全局最近使用。
+   * 会话模型只记在内存。旧对话继承启动时的最近选择，新对话继承创建时的
+   * 最近选择，手动切换只替换本对话。缺省或模型已删除时才回落全局。
    */
   modelId?: string | null;
   /**

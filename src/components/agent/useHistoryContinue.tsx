@@ -73,8 +73,8 @@ export function useHistoryContinue(onOpened: (id: string) => void, open = true) 
           return;
         }
         mark(true);
-        const valid = () => {
-          const session = useSessionStore.getState().sessions[sessionId];
+        const valid = (id = sessionId) => {
+          const session = useSessionStore.getState().sessions[id];
           if (session?.configId !== host || session.status !== 'connected') {
             throw new Error('连接不可用，请重试');
           }
@@ -94,18 +94,21 @@ export function useHistoryContinue(onOpened: (id: string) => void, open = true) 
         if (!valid()) return;
         if (fresh && useSessionStore.getState().activeSessionId !== sessionId) return;
         const live = useConversationStore.getState();
+        let openedSessionId = sessionId;
         if (
           !fresh ||
           live.activeConversationId !== conv.id ||
           live.activeConversationBySession[sessionId] !== conv.id
         ) {
-          await bindings.selectOrJumpToConversation(conv.id, sessionId);
+          // 加载历史期间另一标签可能刚连上并接走这条对话，验证和关闭面板都跟随实际落点。
+          const result = await bindings.selectOrJumpToConversation(conv.id, sessionId);
+          openedSessionId = result.targetSessionId ?? sessionId;
         }
-        if (!valid()) return;
-        if (useConversationStore.getState().activeConversationBySession[sessionId] !== conv.id) {
+        if (!valid(openedSessionId)) return;
+        if (useConversationStore.getState().activeConversationBySession[openedSessionId] !== conv.id) {
           throw new Error('未能打开这条对话，请重试');
         }
-        onOpened(sessionId);
+        onOpened(openedSessionId);
       } catch (err) {
         fail(err);
       } finally {

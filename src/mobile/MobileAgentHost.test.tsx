@@ -3,6 +3,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { LOCAL_SESSION_SENTINEL } from '@/lib/toolCatalog';
+import { agentLoadActiveMessages, agentSetSessionModel, saveSettings } from '@/lib/tauri';
 import { useConversationStore } from '@/stores/conversationStore';
 import { useTaskStore } from '@/stores/taskStore';
 import { useJobStore } from '@/stores/jobStore';
@@ -20,6 +21,9 @@ vi.mock('@/lib/tauri', () => ({
   // 挂载时 `syncActiveToConnection` 会拉一次会话列表：后端列表接口本来就过滤
   // 子 agent 对话，这里给空列表即可（active 保持在本用例设定的子对话上）。
   agentListConversationsByConnection: vi.fn().mockResolvedValue([]),
+  agentSetSessionModel: vi.fn().mockResolvedValue(undefined),
+  agentGetSessionEffort: vi.fn().mockResolvedValue(null),
+  saveSettings: vi.fn().mockResolvedValue(undefined),
   agentLoadActiveMessages: vi.fn().mockResolvedValue({ messages: [], hasEarlier: false }),
   agentLoadPlansByConversation: vi.fn().mockResolvedValue([]),
   agentGetConversation: vi.fn().mockResolvedValue(null),
@@ -70,9 +74,6 @@ vi.mock('@/components/agent/AgentCommandMenu', async () => {
   return { default: forwardRef(() => null) };
 });
 vi.mock('@/components/agent/ModelPicker', () => ({ ModelPicker: () => null }));
-vi.mock('@/components/agent/ReasoningEffortPicker', () => ({
-  ReasoningEffortPicker: () => null,
-}));
 vi.mock('./MobileActiveAgentsSheet', () => ({ default: () => null }));
 vi.mock('./MobileApprovalSheet', () => ({ default: () => null }));
 vi.mock('./MobileChatHistorySheet', () => ({ default: () => null }));
@@ -172,6 +173,50 @@ afterEach(() => {
   act(() => root.unmount());
   host.remove();
   vi.unstubAllGlobals();
+});
+
+it.each([true, false])('切换加载期间不能改到上个标签的模型，选择后显示实际模型和保存结果（保存成功 %s）', async (saved) => {
+  const { settings } = useSettingsStore.getState();
+  useSettingsStore.setState({
+    loaded: true,
+    settings: { ...settings, llmRegistry: {
+      ...settings.llmRegistry,
+      channels: [{ id: 'channel', name: '渠道', baseUrl: '', enabled: true }],
+      models: ['A', 'B'].map((id) => ({ id, modelName: id, channelId: 'channel', vision: false })),
+      lastUsedModelId: 'A',
+    } },
+  });
+  const { sessions } = useSessionStore.getState();
+  useSessionStore.setState({ sessions: { ...sessions, first: { ...sessions.session, id: 'first' } } });
+  const base = { title: '对话', connectionId: 'connection', createdAt: TS, updatedAt: TS };
+  useConversationStore.setState({
+    activeConversationId: 'a',
+    activeConversationBySession: { first: 'a', session: 'b' },
+    conversations: { a: { ...base, id: 'a' }, b: { ...base, id: 'b' } },
+    messages: { a: [], b: [] },
+  });
+  let finish!: () => void;
+  vi.mocked(agentLoadActiveMessages).mockImplementationOnce(() => new Promise((resolve) => {
+    finish = () => resolve({ messages: [], hasEarlier: false, checkpointId: null });
+  }));
+  const picker = () => host.querySelector<HTMLButtonElement>('button[aria-label^="模型设置"]');
+  await render();
+  expect(useConversationStore.getState().activeConversationId).toBe('a');
+  expect(picker()?.disabled).toBe(true);
+  await act(async () => finish());
+  expect(useConversationStore.getState().activeConversationId).toBe('b');
+  expect(picker()?.disabled).toBe(false);
+  await act(async () => picker()!.click());
+  const second = Array.from(document.querySelectorAll<HTMLButtonElement>('[role="option"]'))
+    .find((option) => option.textContent === 'B');
+  if (!saved) vi.mocked(saveSettings).mockRejectedValueOnce({ kind: 'Io', message: '只读' });
+  await act(async () => second!.click());
+  expect(agentSetSessionModel).toHaveBeenCalledWith('b', 'B');
+  expect(picker()?.textContent).toBe('B');
+  expect(host.textContent?.includes('重启后可能恢复旧模型')).toBe(!saved);
+  await act(async () => { useSessionStore.setState({ activeSessionId: 'first' }); });
+  expect(useConversationStore.getState().activeConversationId).toBe('a');
+  expect(picker()?.textContent).toBe('A');
 });
 
 describe('移动端 Agent 空状态', () => {

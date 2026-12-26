@@ -31,6 +31,7 @@ vi.mock('@/lib/tauri', () => ({
   agentCreateConversation: vi.fn(),
   agentRenameConversation: vi.fn(),
   agentDeleteConversation: vi.fn(),
+  agentArchiveConversation: vi.fn(),
   agentTruncateConversation: vi.fn(),
   agentForkConversation: vi.fn(),
 }));
@@ -120,6 +121,93 @@ describe('SessionConversationBindingManager', () => {
       tasks: {},
       activeTaskId: null,
       unreadCompletedConversations: [],
+    });
+  });
+
+  it('初连失败后重试成功只分配空闲对话，普通重连保留绑定、不再加载', async () => {
+    seedDeletionRecovery(true);
+    const store = useConversationStore.getState();
+    store.unbindSessionConversation('sess-a');
+    const { conversations } = useConversationStore.getState();
+    vi.mocked(tauri.agentListConversationsByConnection).mockResolvedValueOnce([conversations['conv-b'], conversations['conv-free']]);
+    vi.mocked(tauri.agentLoadPlansByConversation).mockResolvedValue([]);
+    await sessionConversationBindingManager.onSessionReconnected('sess-a');
+    await sessionConversationBindingManager.onSessionReconnected('sess-b');
+    expect(tauri.agentListConversationsByConnection).toHaveBeenCalledOnce();
+    expect(useConversationStore.getState().activeConversationBySession).toEqual({
+      'sess-a': 'conv-free', 'sess-b': 'conv-b',
+    });
+    expect(useConversationStore.getState().activeConversationId).toBe('conv-free');
+  });
+
+  it('调试标签没有普通连接回调，面板仍能直接恢复其历史对话', async () => {
+    const connectionId = 'debug:msfakeserver';
+    vi.mocked(tauri.agentListConversationsByConnection).mockResolvedValueOnce([
+      { id: 'history', connectionId, title: '调试', createdAt: '', updatedAt: '' },
+    ]);
+    vi.mocked(tauri.agentLoadPlansByConversation).mockResolvedValue([]);
+    await useConversationStore.getState().syncActiveToConnection(connectionId, 'debug-session:1');
+    expect(useConversationStore.getState().activeConversationBySession['debug-session:1']).toBe('history');
+  });
+
+  it('归档当前对话自动补位时，不把另一个标签正在用的对话接过来', async () => {
+    seedDeletionRecovery(true);
+    await useConversationStore.getState().archiveConversation('conv-a');
+    expect(useConversationStore.getState().activeConversationBySession).toEqual({
+      'sess-a': 'conv-free', 'sess-b': 'conv-b',
+    });
+  });
+
+  it.each(['archiveConversation', 'deleteConversation'] as const)('后台标签的对话被移除后，切回再补位（%s）', async (remove) => {
+    seedDeletionRecovery(true);
+    vi.mocked(tauri.agentListConversationsByConnection).mockImplementation(async () =>
+      Object.values(useConversationStore.getState().conversations));
+    const store = useConversationStore.getState();
+    await store[remove]('conv-b');
+    expect(useConversationStore.getState().activeConversationId).toBe('conv-a');
+    expect(tauri.agentCreateConversation).not.toHaveBeenCalled();
+    useSessionStore.setState({ activeSessionId: 'sess-b' });
+    await store.syncActiveToConnection('conn-1', 'sess-b');
+    expect(useConversationStore.getState().activeConversationId).toBe('conv-free');
+    expect(useConversationStore.getState().activeConversationBySession).toEqual({
+      'sess-a': 'conv-a', 'sess-b': 'conv-free',
+    });
+  });
+
+  it.each(['归档', '手动选择'])('%s加载候选期间另一个标签已占用，不重复绑定', async (action) => {
+    seedDeletionRecovery(true);
+    const pending = deferred<Awaited<ReturnType<typeof tauri.agentLoadActiveMessages>>>();
+    vi.mocked(tauri.agentLoadActiveMessages).mockReturnValueOnce(pending.promise);
+    vi.mocked(tauri.agentCreateConversation).mockResolvedValue('replacement');
+    vi.mocked(tauri.agentListConversationsByConnection).mockImplementation(async () =>
+      Object.values(useConversationStore.getState().conversations).filter((conv) => action !== '归档' || conv.id !== 'conv-a'));
+    const store = useConversationStore.getState();
+    const selection = action === '归档'
+      ? store.archiveConversation('conv-a')
+      : sessionConversationBindingManager.selectOrJumpToConversation('conv-free', 'sess-a');
+    await vi.waitFor(() => expect(tauri.agentLoadActiveMessages).toHaveBeenCalledWith('conv-free'));
+    useSessionStore.setState((state) => ({ sessions: { ...state.sessions, 'sess-c': makeSession('sess-c') } }));
+    await sessionConversationBindingManager.onSessionConnected('conn-1', 'sess-c');
+    expect(useConversationStore.getState().activeConversationBySession['sess-c']).toBe('conv-free');
+    pending.resolve({ messages: [], hasEarlier: false, checkpointId: null });
+    const result = await selection;
+    expect(useConversationStore.getState().activeConversationBySession).toEqual({
+      'sess-a': action === '归档' ? 'replacement' : 'conv-a', 'sess-b': 'conv-b', 'sess-c': 'conv-free',
+    });
+    expect(useSessionStore.getState().activeSessionId).toBe(action === '归档' ? 'sess-a' : 'sess-c');
+    if (action === '手动选择') expect(result).toEqual({ switchedSession: true, targetSessionId: 'sess-c' });
+  });
+
+  it('首条消息在面板尚未显示对话时发送，也会跳过另一标签的对话', async () => {
+    seedDeletionRecovery(true);
+    useConversationStore.setState({
+      activeConversationBySession: { 'sess-b': 'conv-b' },
+      activeConversationId: null,
+      activeConversationByConnection: { 'conn-1': 'conv-b' },
+    });
+    await useConversationStore.getState().ensureConversation('sess-a', 'conn-1', '首次发送');
+    expect(useConversationStore.getState().activeConversationBySession).toEqual({
+      'sess-a': 'conv-a', 'sess-b': 'conv-b',
     });
   });
 
@@ -309,7 +397,7 @@ describe('SessionConversationBindingManager', () => {
 
       await useConversationStore.getState().deleteConversation('conv-a');
 
-      expect(tauri.agentCreateConversation).toHaveBeenCalledWith('sess-a');
+      expect(tauri.agentCreateConversation).toHaveBeenCalledWith('sess-a', undefined, null);
       const state = useConversationStore.getState();
       expect(state.activeConversationBySession).toEqual({ 'sess-a': 'conv-replacement', 'sess-b': 'conv-b' });
       expect(state.activeConversationId).toBe('conv-replacement');

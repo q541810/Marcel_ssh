@@ -534,8 +534,8 @@ export default function AgentPanel() {
           setInput={setInput}
           registry={registry}
           activeConversation={activeConversation}
-          activeConversationId={activeConversationId}
-          setConversationModel={setConversationModel}
+          activeConversationId={draftConversationId}
+          setConversationModel={(id, modelId) => setConversationModel(id, modelId, (text) => showNotice(text, true))}
           setConversationEffort={setConversationEffort}
           onSend={handleSend}
           onStop={handleStop}

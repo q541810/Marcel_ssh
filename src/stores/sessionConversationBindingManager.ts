@@ -2,9 +2,10 @@ import { useSessionStore } from './sessionStore';
 import { useConversationStore } from './conversationStore';
 import { useTaskStore, finalizeTaskLocally } from './taskStore';
 import { isTaskBusy } from '@/lib/agentStatus';
+import { isDebugConnection, isDebugSession } from '@/lib/debugServer';
 import { isLocalSessionId } from '@/lib/toolCatalog';
 import type { AgentConversation, Session } from '@/lib/types';
-import { agentCreateConversation } from '@/lib/tauri';
+import { createMainConversation } from './conversationModels';
 import type { ForkAnchorRef } from '@/lib/forkConversation';
 
 /**
@@ -97,7 +98,7 @@ class SessionConversationBindingManager {
     return occupied;
   }
 
-  /** 连接和删除后恢复共用同一条分配规则：同连接、主对话、未被别的标签占用（断线后仍可在原标签重连）。 */
+  /** 连接、归档和删除后恢复共用同一条分配规则：同连接、主对话、未被别的标签占用。 */
   private findAvailableConversation(connectionId: string, sessionId: string): AgentConversation | undefined {
     const occupiedIds = this.getOccupiedConversationIds(sessionId);
     return Object.values(useConversationStore.getState().conversations)
@@ -107,10 +108,10 @@ class SessionConversationBindingManager {
   }
 
   /**
-   * 删除后的恢复只准备候选，绝不顺带激活页面。
+   * 归档或删除后的恢复只准备候选，绝不顺带激活页面。
    * 调用方在消息就绪后核对选择意图和占用，再一次提交绑定及展示状态。
    */
-  public async prepareReplacementAfterDeletion(
+  public async prepareReplacementAfterRemoval(
     sessionId: string,
     connectionId: string,
     stillCurrent: () => boolean,
@@ -118,14 +119,18 @@ class SessionConversationBindingManager {
     if (!stillCurrent()) return null;
     const available = this.findAvailableConversation(connectionId, sessionId);
     if (available) return { conversation: available, created: false };
-    const id = await agentCreateConversation(sessionId);
+    const conversation = await createMainConversation(sessionId, connectionId);
     // 已发出的建库不能撤销；用户已切走时仅留下未激活的空历史，下次列表加载可见。
     if (!stillCurrent()) return null;
-    const now = new Date().toISOString();
-    return {
-      conversation: { id, connectionId, title: '新会话', createdAt: now, updatedAt: now },
-      created: true,
-    };
+    return { conversation, created: true };
+  }
+
+  /** 显式打开历史时，加载前和写入绑定前都核对一次，期间另一个标签可能刚刚连上。 */
+  public focusOccupyingSession(conversationId: string, currentSessionId: string | null): string | null {
+    const owner = this.findOccupyingSession(conversationId);
+    if (!owner || owner.sessionId === currentSessionId) return null;
+    useSessionStore.getState().setActiveSession(owner.sessionId);
+    return owner.sessionId;
   }
 
   /**
@@ -141,28 +146,13 @@ class SessionConversationBindingManager {
     conversationId: string,
     currentSessionId: string | null,
   ): Promise<{ switchedSession: boolean; targetSessionId: string | null }> {
-    const occupying = this.findOccupyingSession(conversationId);
-
-    if (occupying && occupying.sessionId !== currentSessionId) {
-      // 目标对话已被其他在线 Tab（如 A）占用：智能跳回 A 会话
-      const sessionStore = useSessionStore.getState();
-      sessionStore.setActiveSession(occupying.sessionId);
-
-      const convStore = useConversationStore.getState();
-      // 绑定先行：切 session 会立刻触发 AgentPanel 的 syncActiveToSession，
-      // 而它读的是这份绑定关系。晚写的话那条同步会按旧绑定自己挑一条对话，
-      // 并且它比本次切换更晚进入（代际更新）→ 用户点的这条会被丢掉。
-      convStore.bindConversationToSession(occupying.sessionId, conversationId);
-      await convStore.switchConversation(conversationId, occupying.sessionId);
-
-      return { switchedSession: true, targetSessionId: occupying.sessionId };
-    }
-
-    // 未被其他 Tab 占用：在当前 session 中正常切入
     const convStore = useConversationStore.getState();
-    await convStore.switchConversation(conversationId, currentSessionId ?? undefined);
-
-    return { switchedSession: false, targetSessionId: currentSessionId };
+    const owner = this.focusOccupyingSession(conversationId, currentSessionId);
+    // 先更新绑定，切换标签后面板会立即读取它。
+    if (owner) convStore.bindConversationToSession(owner, conversationId);
+    const redirected = await convStore.switchConversation(conversationId, owner ?? currentSessionId ?? undefined);
+    const targetSessionId = redirected ?? owner ?? currentSessionId;
+    return { switchedSession: targetSessionId !== currentSessionId, targetSessionId };
   }
 
   /**
@@ -253,6 +243,15 @@ class SessionConversationBindingManager {
     });
     this.opening.set(sessionId, result);
     return result;
+  }
+
+  /** 初次连接失败的标签重试成功后才分配对话。普通重连保留原对话、草稿和队列。 */
+  public async onSessionReconnected(sessionId: string): Promise<void> {
+    const session = useSessionStore.getState().sessions[sessionId];
+    if (!session?.configId || session.status !== 'connected') return;
+    if (isDebugConnection(session.configId) || isDebugSession(sessionId)) return;
+    if (useConversationStore.getState().activeConversationBySession[sessionId]) return;
+    await this.onSessionConnected(session.configId, sessionId);
   }
 
   private async bindConnected(connectionId: string, sessionId: string): Promise<string> {

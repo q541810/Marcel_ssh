@@ -1,5 +1,6 @@
 import { useState, type MouseEvent } from 'react';
 import { useSessionStore } from '@/stores/sessionStore';
+import { sessionConversationBindingManager } from '@/stores/sessionConversationBindingManager';
 import { useConnectionStore } from '@/stores/connectionStore';
 import { useTaskStore } from '@/stores/taskStore';
 import { getSessionAgentStatus } from '@/stores/agentStatusSelectors';
@@ -84,7 +85,10 @@ export default function TabBar() {
    */
   const runReconnect = (sessionId: string, trust = false): Promise<void> => {
     setReconnectNotice(null);
-    return reconnect(sessionId, trust).catch((err) => {
+    return reconnect(sessionId, trust).then(() => {
+      void sessionConversationBindingManager.onSessionReconnected(sessionId)
+        .catch((err) => setReconnectNotice(`已重连，但加载对话失败：${getErrorMessage(err)}`));
+    }).catch((err) => {
       const m = asHostKeyMismatch(parseAppError(err));
       if (m) {
         mismatch.prompt({

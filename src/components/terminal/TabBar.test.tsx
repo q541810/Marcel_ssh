@@ -22,6 +22,7 @@ const mocks = vi.hoisted(() => ({
   savePassphrase: vi.fn(),
   saveJumpPassword: vi.fn(),
   reconnect: vi.fn(),
+  onSessionReconnected: vi.fn().mockResolvedValue(undefined),
   prompt: vi.fn(),
   privacy: false,
   sessions: {} as Record<string, Session>,
@@ -53,6 +54,10 @@ vi.mock('@/stores/taskStore', () => ({
 
 vi.mock('@/hooks/useSessionLifecycle', () => ({
   useSessionLifecycle: () => ({ onDisconnected: vi.fn() }),
+}));
+
+vi.mock('@/stores/sessionConversationBindingManager', () => ({
+  sessionConversationBindingManager: { onSessionReconnected: mocks.onSessionReconnected },
 }));
 
 vi.mock('@/components/connection/useHostKeyMismatch', () => ({
@@ -135,7 +140,9 @@ describe('重连：存的那份密码被拒后换一份', () => {
     render();
     await clickReconnect();
     expect(mocks.prompt).toHaveBeenCalledOnce();
+    expect(mocks.onSessionReconnected).not.toHaveBeenCalled();
     await act(async () => mocks.prompt.mock.calls[0][0].onSubmit('new'));
+    expect(mocks.onSessionReconnected).toHaveBeenCalledWith('s1');
     expect(code === 'needs_password' ? mocks.savePassword : mocks.savePassphrase).toHaveBeenCalledWith('c1', 'new');
     expect(mocks.reconnect).toHaveBeenCalledTimes(2);
   });

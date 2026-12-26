@@ -322,7 +322,7 @@ describe('conversationStore', () => {
     const id = await useConversationStore.getState().ensureConversation('sess-b', 'conn-b', 'hello on B');
 
     expect(id).toBe('b-new');
-    expect(agentCreateConversation).toHaveBeenCalledWith('sess-b', 'hello on B');
+    expect(agentCreateConversation).toHaveBeenCalledWith('sess-b', 'hello on B', null);
     expect(useConversationStore.getState().activeConversationId).toBe('b-new');
     expect(useConversationStore.getState().conversations['b-new']?.connectionId).toBe('conn-b');
   });

@@ -95,6 +95,26 @@ it('同一台服务器已有多个标签时，回到对话所在标签，不覆�
   });
   expect(connect).not.toHaveBeenCalled();
 });
+it('打开历史期间目标对话被另一标签接走，按实际标签完成跳转，不误报失败', async () => {
+  useSessionStore.setState({ sessions: { a: session('a') }, activeSessionId: 'a' });
+  useConversationStore.setState({ activeConversationBySession: { a: 'other' } });
+  let finish!: () => void;
+  api.agentLoadActiveMessages.mockImplementationOnce(() => new Promise((resolve) => {
+    finish = () => resolve({ messages: [], hasEarlier: false });
+  }));
+  let pending!: Promise<void>;
+  await act(async () => { pending = action.resume(chat); });
+  await act(async () => {
+    useSessionStore.setState({ sessions: { a: session('a'), b: session('b') } });
+    await bindings.onSessionConnected('host', 'b');
+    finish();
+    await pending;
+  });
+  expect(action.error).toBeNull();
+  expect(action.busy).toBe(false);
+  expect(opened).toHaveBeenCalledWith('b');
+  expect(useConversationStore.getState().activeConversationBySession).toEqual({ a: 'other', b: 'wanted' });
+});
 it('离线归档记录先连接，连接成功后才恢复并指定原对话', async () => {
   connect.mockImplementationOnce(async () => {
     expect(api.agentUnarchiveConversation).not.toHaveBeenCalled();
