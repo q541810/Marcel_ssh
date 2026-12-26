@@ -63,15 +63,12 @@ class MobileBridge(private val activity: MainActivity) {
 
     /**
      * 发送 Agent 事件通知（审批/提问/任务完成/失败）。
-     * 通过 startService Intent 派发给 MarcelForegroundService，由 Service 直接调 NotificationManager，
-     * 不依赖 WebView JS 引擎活跃，前台后台均可靠。
-     *
      * @param id 通知 ID（同类型事件用相同 ID，后到的覆盖先到的）
      */
     @JavascriptInterface
     fun sendAgentNotification(id: Int, title: String, body: String) {
-        android.util.Log.i("MarcelBridge", "sendAgentNotification: id=$id title=$title")
-        MarcelForegroundService.notifyAgentEvent(activity, id, title, body)
+        if (!isNotificationPermissionGranted()) return
+        MarcelForegroundService.notifyAgentEvent(activity.applicationContext, id, title, body)
     }
 
     // ---------- 实时活动（状态栏胶囊 / 灵动岛 / 超级岛） ----------

@@ -34,30 +34,33 @@ class MarcelForegroundService : Service() {
         const val ACTION_START = "com.marcel.ssh.action.START"
         const val ACTION_UPDATE = "com.marcel.ssh.action.UPDATE"
         const val ACTION_STOP = "com.marcel.ssh.action.STOP"
-        const val ACTION_NOTIFY = "com.marcel.ssh.action.NOTIFY"
         const val ACTION_RESTORE = "com.marcel.ssh.action.RESTORE"
         const val EXTRA_TITLE = "title"
         const val EXTRA_BODY = "body"
-        const val EXTRA_NOTIFICATION_ID = "notification_id"
 
-        /**
-         * 发送 Agent 事件通知（审批/提问/完成/失败）。
-         * 通过 startService Intent 派发，Service 直接调 NotificationManager，
-         * 不依赖 WebView JS 引擎，前台后台均可靠。
-         *
-         * 注意：即使保活服务未启动，也可调用——Service 的 onStartCommand 会处理 NOTIFY action。
-         */
+        /** 直接发 Agent 事件通知，避免仅为发通知启动保活服务并持有 CPU 唤醒锁。 */
         fun notifyAgentEvent(context: Context, id: Int, title: String, body: String) {
-            createChannels(context)
-            val intent = Intent(context, MarcelForegroundService::class.java).apply {
-                action = ACTION_NOTIFY
-                putExtra(EXTRA_NOTIFICATION_ID, id)
-                putExtra(EXTRA_TITLE, title)
-                putExtra(EXTRA_BODY, body)
+            try {
+                createChannels(context)
+                val notification = NotificationCompat.Builder(context, CHANNEL_AGENT)
+                    .setContentTitle(title)
+                    .setContentText(body)
+                    .setStyle(NotificationCompat.BigTextStyle().bigText(body))
+                    .setSmallIcon(R.drawable.ic_notification)
+                    .setPriority(NotificationCompat.PRIORITY_HIGH)
+                    .setCategory(NotificationCompat.CATEGORY_MESSAGE)
+                    .setContentIntent(buildLaunchAppIntent(context))
+                    .setSound(null)
+                    // Android 8.0 起由通知通道控制振动，旧系统沿用此模式。
+                    .setVibrate(longArrayOf(0, 250, 250, 250))
+                    .setAutoCancel(true)
+                    .build()
+                NotificationManagerCompat.from(context).notify(id, notification)
+            } catch (e: SecurityException) {
+                android.util.Log.e("MarcelService", "notify 失败(权限): ${e.message}", e)
+            } catch (e: Exception) {
+                android.util.Log.e("MarcelService", "notify 失败: ${e.message}", e)
             }
-            // 用 startService 而非 startForegroundService：NOTIFY 不需要切前台状态
-            // （若服务已在运行，直接派发到 onStartCommand；若未运行，先创建再派发）
-            ContextCompat.startForegroundService(context, intent)
         }
 
         /**
@@ -163,18 +166,6 @@ class MarcelForegroundService : Service() {
                 stopSelf()
                 return START_NOT_STICKY
             }
-            ACTION_NOTIFY -> {
-                // Agent 事件通知：直接调 NotificationManager，不改变前台服务状态
-                val id = intent.getIntExtra(EXTRA_NOTIFICATION_ID, System.currentTimeMillis().toInt())
-                val title = intent.getStringExtra(EXTRA_TITLE) ?: "Marcel SSH"
-                val body = intent.getStringExtra(EXTRA_BODY) ?: ""
-                showAgentNotification(id, title, body)
-                // 若服务原本未启动（仅被调来发通知），发完即停，避免空跑
-                if (wakeLock?.isHeld != true) {
-                    stopSelf()
-                }
-                return START_NOT_STICKY
-            }
             ACTION_RESTORE -> {
                 // 常驻通知被移除（滑动/系统清理等）后的自愈：
                 // 前台服务通知一旦消失，系统会立即把服务降级为普通后台服务并可能杀掉，
@@ -192,35 +183,6 @@ class MarcelForegroundService : Service() {
             }
         }
         return START_STICKY
-    }
-
-    /**
-     * 发送 Agent 事件通知（走 CHANNEL_AGENT）。
-     * O+：振动/横幅由 channel（IMPORTANCE_HIGH + enableVibration(true)）控制，静音。
-     * O-：由 NotificationCompat 控制 —— setVibrate 提供振动模式，setPriority(HIGH) 弹横幅，setSound(null) 静音。
-     */
-    private fun showAgentNotification(id: Int, title: String, body: String) {
-        android.util.Log.i("MarcelService", "showAgentNotification: id=$id title=$title")
-        val notification = NotificationCompat.Builder(this, CHANNEL_AGENT)
-            .setContentTitle(title)
-            .setContentText(body)
-            .setStyle(NotificationCompat.BigTextStyle().bigText(body))
-            .setSmallIcon(R.drawable.ic_notification)
-            .setPriority(NotificationCompat.PRIORITY_HIGH)
-            .setCategory(NotificationCompat.CATEGORY_MESSAGE)
-            .setContentIntent(launchAppPendingIntent())
-            .setSound(null)
-            .setVibrate(longArrayOf(0, 250, 250, 250))
-            .setAutoCancel(true)
-            .build()
-        try {
-            NotificationManagerCompat.from(this).notify(id, notification)
-            android.util.Log.i("MarcelService", "notify 成功: id=$id")
-        } catch (e: SecurityException) {
-            android.util.Log.e("MarcelService", "notify 失败(权限): ${e.message}", e)
-        } catch (e: Exception) {
-            android.util.Log.e("MarcelService", "notify 失败: ${e.message}", e)
-        }
     }
 
     private fun buildNotification(title: String, body: String): Notification {
