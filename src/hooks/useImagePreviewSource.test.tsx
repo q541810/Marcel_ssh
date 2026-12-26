@@ -8,6 +8,7 @@ import type { ImagePreviewSource } from "@/lib/imagePreview";
 const native = vi.hoisted(() => ({
   listen: vi.fn(),
   preview: vi.fn<typeof import("@/lib/tauri").sftpPreviewImage>(),
+  cancel: vi.fn(async (_id: string) => {}),
   cleanup: vi.fn<typeof import("@/lib/tauri").sftpPreviewCleanup>(),
   convert: vi.fn<(path: string) => string>(),
   revoke: vi.fn(),
@@ -18,6 +19,7 @@ vi.mock("@tauri-apps/api/event", () => ({ listen: native.listen }));
 vi.mock("@tauri-apps/api/core", () => ({ convertFileSrc: native.convert }));
 vi.mock("@/lib/tauri", () => ({
   sftpPreviewImage: native.preview,
+  sftpCancelDownload: native.cancel,
   sftpPreviewCleanup: native.cleanup,
 }));
 
@@ -120,6 +122,7 @@ beforeEach(() => {
     .mockReset()
     .mockResolvedValue({ localPath: "/tmp/preview.png" });
   native.cleanup.mockReset().mockResolvedValue(undefined);
+  native.cancel.mockClear();
   native.convert.mockReset().mockImplementation((path) => `asset://${path}`);
   native.revoke.mockReset();
   container = document.createElement("div");
@@ -333,6 +336,7 @@ describe("useImagePreviewSource SFTP lifecycle", () => {
     await render(remoteA, { open: false });
     await unmount();
     expect(native.cleanup.mock.calls).toEqual([["/tmp/a.png"]]);
+    expect(native.cancel).not.toHaveBeenCalled();
     expect(native.revoke).not.toHaveBeenCalled();
   });
 
@@ -361,6 +365,7 @@ describe("useImagePreviewSource SFTP lifecycle", () => {
       else await unmount();
       await act(async () => ready!.resolve());
       expect(native.preview).not.toHaveBeenCalled();
+      expect(native.cancel).not.toHaveBeenCalled();
       expect(native.cleanup).not.toHaveBeenCalled();
       expect(subscriberCount(PROGRESS_EVENT)).toBe(0);
       expect(listeners[0].unsubscribe).toHaveBeenCalledTimes(1);
@@ -372,7 +377,10 @@ describe("useImagePreviewSource SFTP lifecycle", () => {
     const download = deferred<{ localPath: string }>();
     native.preview.mockReturnValue(download.promise);
     await render(remoteA);
+    const id = native.preview.mock.calls[0][2];
+    await emit(listeners[0], id, 10);
     await render(remoteA, { open: false });
+    expect(native.cancel.mock.calls).toEqual([[id]]);
     expect(subscriberCount(PROGRESS_EVENT)).toBe(0);
     await act(async () => download.resolve({ localPath: "/tmp/late.png" }));
     expect(latest).toMatchObject({
@@ -385,6 +393,57 @@ describe("useImagePreviewSource SFTP lifecycle", () => {
     expect(native.convert).not.toHaveBeenCalled();
     await unmount();
     expect(native.cleanup).toHaveBeenCalledTimes(1);
+    expect(native.cancel).toHaveBeenCalledTimes(1);
+  });
+
+  it("取消比登记早时补发一次，立刻重开同一张图不串进度或取消", async () => {
+    const previous = deferred<{ localPath: string }>();
+    const current = deferred<{ localPath: string }>();
+    native.preview.mockReturnValueOnce(previous.promise).mockReturnValueOnce(current.promise);
+    await render(remoteA);
+    const oldId = native.preview.mock.calls[0][2];
+    await render(remoteA, { open: false });
+    expect(native.cancel.mock.calls).toEqual([[oldId]]);
+    await render(remoteA);
+    const id = native.preview.mock.calls[1][2];
+    expect(id).not.toBe(oldId);
+    const listener = listeners[listeners.length - 1];
+    await emit(listener, id, 0, 0);
+    expect(latest.progress).toBeNull();
+    await emit(listener, id, 30);
+    await emit(listener, oldId, 0, 0);
+    await emit(listener, oldId, 42);
+    expect(native.cancel.mock.calls).toEqual([[oldId], [oldId]]);
+    expect(subscriberCount(PROGRESS_EVENT)).toBe(1);
+    await act(async () => previous.reject({ kind: "Cancelled", message: "已取消" }));
+    expect(latest.progress?.written).toBe(30);
+    expect(latest.error).toBeNull();
+    await act(async () => current.resolve({ localPath: "/tmp/new.png" }));
+    expect(latest.imageSrc).toBe("asset:///tmp/new.png");
+    expect(subscriberCount(PROGRESS_EVENT)).toBe(0);
+  });
+
+  it("退场发生在订阅返回之前，即便动画尚未结束也不启动下载", async () => {
+    ready = deferred<void>();
+    await render(remoteA);
+    await act(async () => latest.cancelPending());
+    await act(async () => ready!.resolve());
+    expect(native.preview).not.toHaveBeenCalled();
+    expect(native.cancel).not.toHaveBeenCalled();
+    expect(subscriberCount(PROGRESS_EVENT)).toBe(0);
+  });
+
+  it("没有收到登记事件便断线，取消失败也会解除监听且不影响重试", async () => {
+    const previous = deferred<{ localPath: string }>();
+    native.preview.mockReturnValueOnce(previous.promise);
+    native.cancel.mockRejectedValueOnce({ kind: "Ssh", message: "已离线" });
+    await render(remoteA);
+    await render(remoteA, { open: false });
+    await act(async () => previous.reject({ kind: "Ssh", message: "已离线" }));
+    expect(subscriberCount(PROGRESS_EVENT)).toBe(0);
+    expect(latest.error).toBeNull();
+    await render(remoteA);
+    expect(latest.imageSrc).toBe("asset:///tmp/preview.png");
   });
 
   it.each(["A", "B"])(
@@ -397,7 +456,9 @@ describe("useImagePreviewSource SFTP lifecycle", () => {
         .mockReturnValueOnce(b.promise);
       await render(remoteA);
       const aId = native.preview.mock.calls[0][2];
+      await emit(listeners[0], aId, 0, 0);
       await render(remoteB);
+      expect(native.cancel.mock.calls).toEqual([[aId]]);
       const bListener = listeners[1];
       await emit(bListener, aId, 90);
       expect(latest.progress).toBeNull();

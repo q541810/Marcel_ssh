@@ -8,12 +8,14 @@ import MobileImageViewer from './MobileImageViewer';
 
 const native = vi.hoisted(() => ({
   preview: vi.fn(),
+  cancel: vi.fn(async () => {}),
   cleanup: vi.fn(async () => {}),
   subscribe: vi.fn(),
 }));
 
 vi.mock('@/lib/tauri', () => ({
   sftpPreviewImage: native.preview,
+  sftpCancelDownload: native.cancel,
   sftpPreviewCleanup: native.cleanup,
 }));
 vi.mock('@tauri-apps/api/core', () => ({
@@ -331,6 +333,23 @@ describe('MobileImageViewer', () => {
     expect(vi.getTimerCount()).toBe(0);
     expect(resizes.size).toBe(0);
     textarea.remove();
+  });
+
+  it('系统返回开始就停下载，迟到成功不闪图，退场结束不重复取消', async () => {
+    let resolve!: (value: { localPath: string }) => void;
+    native.preview.mockReturnValue(new Promise((finish) => { resolve = finish; }));
+    await renderViewer({
+      source: { kind: 'sftp', sessionId: 'ssh', filePath: '/remote.png' },
+    });
+    await act(async () => expect(window.__marcelHandleBack?.()).toBe(true));
+    expect(native.cancel.mock.calls).toEqual([[native.preview.mock.calls[0][2]]]);
+    expect(onClose).not.toHaveBeenCalled();
+    await act(async () => resolve({ localPath: '/previews/late.png' }));
+    expect(document.querySelector('img')).toBeNull();
+    expect(native.cleanup.mock.calls).toEqual([['/previews/late.png']]);
+    await advance(450);
+    expect(onClose).toHaveBeenCalledOnce();
+    expect(native.cancel).toHaveBeenCalledOnce();
   });
 
   it('SFTP 进度保留，切到本地来源后迟到下载只回收自己的临时文件', async () => {

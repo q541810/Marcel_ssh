@@ -4,7 +4,7 @@ use serde_json::json;
 use std::path::Path;
 use std::time::Duration;
 use tauri::{AppHandle, Manager, State};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::AsyncWriteExt;
 
 use crate::command_exec::{CancelReason, CommandSource, CommandTicket, SubmitOutcome};
 use crate::data::DataSourceId;
@@ -27,11 +27,12 @@ use crate::AppState;
 mod sftp_folder_upload;
 #[path = "sftp_paste.rs"]
 mod sftp_paste;
+#[path = "sftp_preview.rs"]
+mod sftp_preview;
 #[path = "sftp_sysopen.rs"]
 mod sftp_sysopen;
 
 pub(crate) use sftp_sysopen::cleanup_session_sysopen;
-use sftp_sysopen::sanitize_sysopen_component;
 pub use sftp_sysopen::OpenWithSystemResult;
 
 /// 远端长任务（压缩 / 解压）的显式超时。
@@ -1167,13 +1168,7 @@ pub struct PreviewImageResult {
     pub local_path: String,
 }
 
-/// 下载远程图片到 `temp_dir/marcel-previews/{uuid}/{sanitized_filename}`，
-/// 供前端通过 `convertFileSrc` 转为 asset 协议 URL 后用 `<img>` 渲染。
-///
-/// - 50MB 硬上限，超限拒绝并提示用户走下载
-/// - 文件名取远端 basename 并做 sanitize，避免路径穿越
-/// - 不复用 sftp_download_stream 的进度/取消/原子落盘逻辑：预览场景无需弹保存对话框，
-///   临时文件失败可直接清理；如需进度可前端监听并按需扩展
+/// 预览用独占临时目录和自己的进度事件，与普通下载共用按 ID 取消的通道。
 #[tauri::command]
 pub async fn sftp_preview_image(
     app: AppHandle,
@@ -1200,114 +1195,63 @@ pub async fn sftp_preview_image(
         return Err(AppError::Ssh("远端文件名包含非法字符".into()));
     }
 
+    let registration = state
+        .download_cancel
+        .try_register(&preview_id)
+        .ok_or_else(|| AppError::Ssh("下载编号已在使用".into()))?;
+    let mut cancel = registration.receiver();
+    let progress = |written: u64, total: u64| {
+        emit_event(
+            &app,
+            "sftp-preview-progress",
+            json!({ "previewId": &preview_id, "written": written, "total": total }),
+        );
+    };
+    // 0/0 只确认已登记，关闭比登记先到时前端可补发取消。
+    progress(0, 0);
+    // SSH 通道握手须完整收尾，等待期间的取消会在第一个远程操作前生效。
     let sftp = state.ssh_manager.open_sftp(&session_id).await?;
+    let (remote, total) = tokio::select! {
+        biased;
+        _ = cancel.changed() => return Err(AppError::Cancelled("预览已取消".into())),
+        result = async {
+            let metadata = sftp
+                .metadata(&remote_path)
+                .await
+                .map_err(|e| AppError::Ssh(format!("读取文件信息失败: {}", e)))?;
+            if !metadata.is_regular() {
+                return Err(AppError::Ssh("只能预览普通文件".into()));
+            }
+            let total = metadata.len();
+            if total > MAX_PREVIEW_IMAGE_BYTES {
+                return Err(AppError::Ssh(format!(
+                    "图片过大 ({} MB)，预览上限为 {} MB，请使用下载功能",
+                    total / (1024 * 1024),
+                    MAX_PREVIEW_IMAGE_BYTES / (1024 * 1024)
+                )));
+            }
+            let remote = sftp
+                .open_with_flags(&remote_path, OpenFlags::READ)
+                .await
+                .map_err(|e| AppError::Ssh(format!("打开远程文件失败: {}", e)))?;
+            Ok((remote, total))
+        } => result?,
+    };
 
-    let metadata = sftp
-        .metadata(&remote_path)
-        .await
-        .map_err(|e| AppError::Ssh(format!("读取文件信息失败: {}", e)))?;
-    if !metadata.is_regular() {
-        return Err(AppError::Ssh("只能预览普通文件".into()));
-    }
-    let total = metadata.len();
-    if total > MAX_PREVIEW_IMAGE_BYTES {
-        return Err(AppError::Ssh(format!(
-            "图片过大 ({} MB)，预览上限为 {} MB，请使用下载功能",
-            total / (1024 * 1024),
-            MAX_PREVIEW_IMAGE_BYTES / (1024 * 1024)
-        )));
-    }
-
-    // 准备临时目录：app_data_dir/marcel-previews/{preview_id}/
-    // 用 APPDATA 而非 temp_dir，因为 Tauri assetProtocol 的 $TEMP 变量在某些情况下不被识别
     let app_data = app
         .path()
         .app_data_dir()
         .map_err(|e| AppError::Ssh(format!("获取 app_data_dir 失败: {}", e)))?;
     let temp_root = DataSourceId::Previews.path(&app_data);
-    std::fs::create_dir_all(&temp_root)
-        .map_err(|e| AppError::Ssh(format!("创建预览临时根目录失败: {}", e)))?;
-    let temp_dir = temp_root.join(&preview_id);
-    std::fs::create_dir_all(&temp_dir)
-        .map_err(|e| AppError::Ssh(format!("创建预览临时目录失败: {}", e)))?;
-
-    // 远端 basename 不能直接 join 本地临时目录：Linux 合法的 `s:1.png`、`a|b.png`
-    // 在 Windows 上是非法/会被解释成 NTFS 数据流的名字，可能把文件落到目录之外。
-    // 复用 sysopen 的同一套 sanitize（保留扩展名，便于 WebView 判断类型）。
-    let safe_basename = sanitize_sysopen_component(&remote_basename, "preview");
-    let local_path = temp_dir.join(&safe_basename);
-    let temp_part_path = format!("{}.part", local_path.to_string_lossy());
-
-    // 流式下载到 .part 文件，完成后 rename
-    let mut remote = sftp
-        .open_with_flags(&remote_path, OpenFlags::READ)
-        .await
-        .map_err(|e| AppError::Ssh(format!("打开远程文件失败: {}", e)))?;
-
-    let mut local = tokio::fs::File::create(&temp_part_path)
-        .await
-        .map_err(|e| AppError::Ssh(format!("创建本地临时文件失败: {}", e)))?;
-
-    let mut buf = vec![0u8; 131072];
-    let mut written: u64 = 0;
-
-    loop {
-        let n = remote
-            .read(&mut buf)
-            .await
-            .map_err(|e| AppError::Ssh(format!("读取远程文件失败: {}", e)))?;
-        if n == 0 {
-            break;
-        }
-        local
-            .write_all(&buf[..n])
-            .await
-            .map_err(|e| AppError::Ssh(format!("写入本地文件失败: {}", e)))?;
-        written += n as u64;
-
-        // 增长检测：实际写入一旦超过下载开始时的大小，说明源文件正在被
-        // 程序写入/追加，立即停止（否则会一路追着增长的 EOF 下不完）。
-        // 检查放在进度事件之前，避免 UI 闪现超 100% 的进度。
-        if written > total {
-            let _ = tokio::fs::remove_file(&temp_part_path).await;
-            return Err(AppError::Ssh(format!(
-                "下载后大小与预期不一致：预期 {} 字节，实际 {} 字节，可能有程序正在更改此文件",
-                total, written
-            )));
-        }
-
-        emit_event(
-            &app,
-            "sftp-preview-progress",
-            json!({
-                "previewId": &preview_id,
-                "written": written,
-                "total": total,
-            }),
-        );
-    }
-
-    drop(buf);
-    local
-        .flush()
-        .await
-        .map_err(|e| AppError::Ssh(format!("刷新本地文件失败: {}", e)))?;
-    drop(local);
-    drop(remote);
-
-    // 下载完整性收尾校验：写入少于下载开始时的大小才是中途真的断了
-    // （增长场景已在循环内拦截并报错，不会走到这里）。
-    if written < total {
-        let _ = tokio::fs::remove_file(&temp_part_path).await;
-        return Err(AppError::Ssh(format!(
-            "下载不完整：预期 {} 字节，实际 {} 字节",
-            total, written
-        )));
-    }
-
-    tokio::fs::rename(&temp_part_path, &local_path)
-        .await
-        .map_err(|e| AppError::Ssh(format!("保存预览文件失败: {}", e)))?;
+    let local_path = sftp_preview::download(
+        remote,
+        total,
+        &temp_root,
+        &remote_basename,
+        &mut cancel,
+        progress,
+    )
+    .await?;
 
     let local_path_str = local_path.to_string_lossy().to_string();
     log::info!(

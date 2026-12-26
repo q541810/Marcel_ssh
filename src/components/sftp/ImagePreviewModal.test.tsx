@@ -7,11 +7,13 @@ import ImagePreviewModal from './ImagePreviewModal';
 
 const native = vi.hoisted(() => ({
   read: vi.fn(),
+  cancel: vi.fn(async () => {}),
   cleanup: vi.fn(),
   subscribe: vi.fn(),
 }));
 vi.mock('@/lib/tauri', () => ({
   sftpPreviewImage: native.read,
+  sftpCancelDownload: native.cancel,
   sftpPreviewCleanup: native.cleanup,
 }));
 vi.mock('@/lib/tauriEvent', () => ({
@@ -102,6 +104,7 @@ beforeEach(() => {
   vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
   vi.useFakeTimers();
   native.read.mockReset();
+  native.cancel.mockClear();
   native.cleanup.mockReset().mockResolvedValue(undefined);
   native.subscribe.mockReset().mockResolvedValue(vi.fn());
   disconnect.mockReset();
@@ -267,6 +270,22 @@ describe('ImagePreviewModal 共享预览', () => {
     expect(document.activeElement).toBe(trigger);
   });
 
+  it('按 Escape 即取消进行中的预览，退出动画期间的取消回包不显示错误', async () => {
+    let reject!: (reason: unknown) => void;
+    native.read.mockReturnValue(new Promise((_, fail) => { reject = fail; }));
+    const { onClose } = await renderPreview({
+      source: { kind: 'sftp', sessionId: 'server', filePath: '/one.png' },
+    });
+    await key('Escape');
+    expect(native.cancel.mock.calls).toEqual([[native.read.mock.calls[0][2]]]);
+    expect(onClose).not.toHaveBeenCalled();
+    await act(async () => reject({ kind: 'Cancelled', message: '已取消' }));
+    expect(document.querySelector('[role="alert"]')).toBeNull();
+    await act(async () => vi.advanceTimersByTime(450));
+    expect(onClose).toHaveBeenCalledOnce();
+    expect(native.cancel).toHaveBeenCalledOnce();
+  });
+
   it('SFTP 来源仍显示原路径和下载进度，只回收下载的临时文件', async () => {
     let finish: (value: { localPath: string }) => void = () => {};
     native.read.mockReturnValue(
@@ -302,6 +321,9 @@ describe('ImagePreviewModal 共享预览', () => {
     expect(image().getAttribute('src')).toBe('asset://preview/one.png');
     await decoded();
     await click('关闭');
+    expect(image().getAttribute('src')).toBe('asset://preview/one.png');
+    expect(native.cleanup).not.toHaveBeenCalled();
+    expect(native.cancel).not.toHaveBeenCalled();
     await act(async () => vi.advanceTimersByTime(450));
     expect(native.cleanup).toHaveBeenCalledWith('preview/one.png');
     expect(disconnect).toHaveBeenCalled();

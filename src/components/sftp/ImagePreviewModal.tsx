@@ -48,7 +48,7 @@ export default function ImagePreviewModal({
   fileSize,
   onClose,
 }: ImagePreviewProps) {
-  const { loading, progress, error, imageSrc, status, unavailableKind, onImageError } =
+  const { loading, progress, error, imageSrc, status, unavailableKind, onImageError, cancelPending } =
     useImagePreviewSource({ open, source, fileSize });
   const [imgNaturalSize, setImgNaturalSize] = useState<{
     w: number;
@@ -66,7 +66,7 @@ export default function ImagePreviewModal({
     closing,
     requestClose,
     onAnimationEnd: onExitAnimationEnd,
-  } = useAnimatedClose(onClose);
+  } = useAnimatedClose(onClose, cancelPending);
   const imgRef = useRef<HTMLImageElement>(null);
   const dragStartRef = useRef<{
     x: number;

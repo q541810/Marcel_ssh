@@ -1,11 +1,11 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { convertFileSrc } from "@tauri-apps/api/core";
 import { MAX_PREVIEW_IMAGE_SIZE } from "@/lib/constants";
 import { getErrorMessage } from "@/lib/errors";
 import { blobToDataUrl } from "@/lib/imageAttach";
 import type { ImagePreviewSource } from "@/lib/imagePreview";
 import { formatSize } from "@/lib/sftp-helpers";
-import { sftpPreviewCleanup, sftpPreviewImage } from "@/lib/tauri";
+import { sftpCancelDownload, sftpPreviewCleanup, sftpPreviewImage } from "@/lib/tauri";
 import { subscribeTauriEventReady, type Unsubscribe } from "@/lib/tauriEvent";
 
 interface PreviewState {
@@ -66,7 +66,14 @@ export function useImagePreviewSource({
   open,
   source,
   fileSize,
-}: ImagePreviewSourceOptions): PreviewState & { status: ImagePreviewStatus; onImageError: () => void } {
+}: ImagePreviewSourceOptions): PreviewState & {
+  status: ImagePreviewStatus;
+  onImageError: () => void;
+  cancelPending: () => void;
+} {
+  // 退场开始便停止下载；已展示的文件仍留到动画结束、来源切换或卸载。
+  const pending = useRef<(() => void) | null>(null);
+  const cancelPending = useCallback(() => pending.current?.(), []);
   const kind = source.kind;
   const sessionId = source.kind === "sftp" ? source.sessionId : "";
   const filePath = source.kind === "sftp" ? source.filePath : "";
@@ -139,7 +146,10 @@ export function useImagePreviewSource({
     let cancelled = false;
     let localPath: string | null = null;
     let unsubscribeProgress: Unsubscribe | null = null;
-    const previewId = `${Date.now()}-${Math.random().toString(36).slice(2)}`;
+    const nonce = globalThis.crypto?.randomUUID?.() ?? `${Date.now()}-${Math.random().toString(36).slice(2)}`;
+    const previewId = `preview-${nonce}`;
+    let downloading = false;
+    let registered = false;
 
     const update = (changes: Partial<PreviewState>) => {
       if (cancelled) return;
@@ -154,6 +164,15 @@ export function useImagePreviewSource({
       unsubscribeProgress = null;
       unsubscribe?.();
     };
+    const cancelDownload = () => void sftpCancelDownload(previewId).catch(() => {});
+    const stop = () => {
+      if (cancelled) return;
+      cancelled = true;
+      if (downloading) cancelDownload();
+      // 两条 IPC 可能乱序。尚未确认后端登记时，留到本轮首个事件或请求结束。
+      if (!downloading || registered) stopProgress();
+    };
+    pending.current = stop;
     const cleanupLocal = async () => {
       const ownedPath = localPath;
       localPath = null;
@@ -171,7 +190,12 @@ export function useImagePreviewSource({
         unsubscribeProgress = await subscribeTauriEventReady<PreviewProgress>(
           "sftp-preview-progress",
           (payload) => {
-            if (payload.previewId === previewId) {
+            if (payload.previewId !== previewId) return;
+            registered = true;
+            if (cancelled) {
+              stopProgress();
+              if (downloading) cancelDownload();
+            } else if (payload.total > 0) {
               update({
                 progress: { written: payload.written, total: payload.total },
               });
@@ -180,6 +204,7 @@ export function useImagePreviewSource({
         );
         if (cancelled) return;
 
+        downloading = true;
         const downloaded = await sftpPreviewImage(
           request.sessionId,
           request.filePath,
@@ -188,6 +213,7 @@ export function useImagePreviewSource({
         // 每轮闭包只记录自己的路径，迟到的结果不会覆盖新图的资源归属。
         localPath = downloaded.localPath;
         if (cancelled) {
+          stopProgress();
           await cleanupLocal();
           return;
         }
@@ -201,14 +227,16 @@ export function useImagePreviewSource({
           unavailableKind: isRemoteUnavailable(message) ? 'remote' : 'other',
         });
       } finally {
+        downloading = false;
+        if (pending.current === stop) pending.current = null;
         // 包括「关闭发生在 await 订阅期间」和下载失败。
         stopProgress();
       }
     })();
 
     return () => {
-      cancelled = true;
-      stopProgress();
+      if (pending.current === stop) pending.current = null;
+      stop();
       void cleanupLocal();
     };
   }, [request, initialState]);
@@ -262,5 +290,5 @@ export function useImagePreviewSource({
         ? "unavailable"
         : "loading";
 
-  return { ...state, status, onImageError };
+  return { ...state, status, onImageError, cancelPending };
 }

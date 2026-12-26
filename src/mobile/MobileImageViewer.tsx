@@ -44,7 +44,7 @@ export default function MobileImageViewer({
   onClose,
   onCloseStart,
 }: ImagePreviewProps) {
-  const { imageSrc, loading, progress, error, status, unavailableKind, onImageError } =
+  const { imageSrc, loading, progress, error, status, unavailableKind, onImageError, cancelPending } =
     useImagePreviewSource({
       open,
       source,
@@ -69,7 +69,10 @@ export default function MobileImageViewer({
     closing,
     requestClose,
     onAnimationEnd: onExitAnimationEnd,
-  } = useAnimatedClose(onClose, onCloseStart);
+  } = useAnimatedClose(onClose, () => {
+    cancelPending();
+    onCloseStart?.();
+  });
 
   const viewRef = useRef(view);
   viewRef.current = view;
