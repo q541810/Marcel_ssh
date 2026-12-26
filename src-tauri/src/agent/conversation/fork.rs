@@ -102,15 +102,49 @@ fn retarget_plan_json(plan_json: &str, new_task_id: &str) -> String {
     serde_json::to_string(&value).unwrap_or_else(|_| plan_json.to_string())
 }
 
+/// 这里只为定位回合、图片和子对话引用读行。大字段由 copy_rows 在库内原样复制，
+/// 子对话本身不再查引用。保留列位和两种图片列，沿用 map_stored_message 的同步图片回退。
+fn load_fork_rows(
+    conn: &Connection,
+    conversation_id: &str,
+    need_child_refs: bool,
+) -> rusqlite::Result<Vec<StoredMessage>> {
+    let columns = MESSAGES_COLUMNS
+        .iter()
+        .map(|&column| match column {
+            "reasoning_content" | "user_input_json" | "provider_output_json" => "NULL",
+            "content" if !need_child_refs => "''",
+            "tool_calls_json" if !need_child_refs => "NULL",
+            other => other,
+        })
+        .collect::<Vec<_>>()
+        .join(", ");
+    let mut stmt = conn.prepare(&format!(
+        "SELECT {columns} FROM messages WHERE conversation_id = ?1
+         ORDER BY created_at ASC, rowid ASC"
+    ))?;
+    let rows = stmt.query_map([conversation_id], ConversationDb::map_stored_message)?;
+    rows.collect()
+}
+
+fn references_child(row: &StoredMessage, id: &str) -> bool {
+    row.content.contains(id)
+        || row
+            .tool_calls_json
+            .as_deref()
+            .is_some_and(|j| j.contains(id))
+}
+
 /// 逐行复制消息到新会话，返回 旧 id → 新 id。
 ///
 /// 用 `INSERT … SELECT` 在库内搬运，created_at / timestamp 等原样保留（与写库同源的
 /// 原始文本，不经 `DateTime` 往返）；列清单来自 [`MESSAGES_COLUMNS`]，将来加列自动跟着走。
-/// 只有 id、会话、图片路径、回合状态四列需要改写。
+/// 重建 id、会话、图片引用和回合状态，主会话里引用到子对话的行随即改指新 ID。
 fn copy_rows(
     conn: &Connection,
     new_conversation_id: &str,
     rows: &[StoredMessage],
+    child_ids: &[(&str, String)],
     copied_image_dirs: &mut Vec<String>,
 ) -> Result<HashMap<String, String>, ForkError> {
     let select_list = MESSAGES_COLUMNS
@@ -180,6 +214,23 @@ fn copy_rows(
             turn_state,
             m.id
         ])?;
+        // 同步按每行最后一次变更排序。必须在插下一行前改完当前行，否则被压末行
+        // 与压缩卡的 created_at 相同，另一台设备会把末行排在卡后，重新送入上下文。
+        if let Some(first) = child_ids.iter().position(|(id, _)| references_child(m, id)) {
+            let mut relink = conn.prepare_cached(
+                "UPDATE messages
+                 SET tool_calls_json = REPLACE(tool_calls_json, ?1, ?2),
+                     content = REPLACE(content, ?1, ?2)
+                 WHERE id = ?3 AND conversation_id = ?4
+                   AND (instr(content, ?1) > 0 OR instr(tool_calls_json, ?1) > 0)",
+            )?;
+            // 第一次替换后可能新增或消除其他 ID 的匹配，余下的按副本当前值判断。
+            for (old, new) in &child_ids[first..] {
+                if !old.is_empty() && !old.starts_with('\0') {
+                    relink.execute(params![old, new, new_id, new_conversation_id])?;
+                }
+            }
+        }
         id_map.insert(m.id.clone(), new_id);
     }
     Ok(id_map)
@@ -216,7 +267,21 @@ impl ConversationDb {
             return Err(ForkError::SubConversation);
         }
 
-        let messages = Self::query_stored_messages(&conn, source_id, None)?;
+        let tx = conn.transaction()?;
+        let mut children: Vec<(String, String, String, String, Option<String>)> = {
+            let mut stmt = tx.prepare(
+                "SELECT id, title, created_at, updated_at, sub_dispatch_json FROM conversations
+                 WHERE parent_conversation_id = ?1",
+            )?;
+            let rows = stmt
+                .query_map([source_id], |r| {
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            rows
+        };
+        // 没有子对话时，主会话也无需把正文和工具参数搬进内存。
+        let messages = load_fork_rows(&tx, source_id, !children.is_empty())?;
         let end = fork_end_index(&messages, anchor)?;
         if end == 0 {
             return Err(ForkError::Empty);
@@ -234,40 +299,25 @@ impl ConversationDb {
         let mut image_dirs: Vec<String> = Vec::new();
 
         let result = (|| -> Result<HashMap<String, String>, ForkError> {
-            let tx = conn.transaction()?;
             tx.execute(
                 "INSERT INTO conversations
                     (id, connection_id, title, created_at, updated_at, parent_conversation_id, forked_from_id)
                  VALUES (?1, ?2, ?3, ?4, ?4, NULL, ?5)",
                 params![new_id, connection_id, title, now_str, source_id],
             )?;
-            let id_map = copy_rows(&tx, &new_id, copied, &mut image_dirs)?;
-
             // 子对话：被复制的消息里引用到的才复制。必须深拷贝 —— 删来源会级联删掉它的
             // 子对话，共用的话分叉里的子 agent 卡片就全打不开了。
-            let children: Vec<(String, String, String, String, Option<String>)> = {
-                let mut stmt = tx.prepare(
-                    "SELECT id, title, created_at, updated_at, sub_dispatch_json FROM conversations
-                     WHERE parent_conversation_id = ?1",
-                )?;
-                let rows = stmt
-                    .query_map([source_id], |r| {
-                        Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
-                    })?
-                    .collect::<rusqlite::Result<Vec<_>>>()?;
-                rows
-            };
-            for (child_id, child_title, child_created, child_updated, child_dispatch) in children {
-                let referenced = copied.iter().any(|m| {
-                    m.content.contains(&child_id)
-                        || m.tool_calls_json
-                            .as_deref()
-                            .is_some_and(|j| j.contains(&child_id))
-                });
-                if !referenced {
-                    continue;
-                }
-                let new_child_id = Uuid::new_v4().to_string();
+            children.retain(|(id, ..)| copied.iter().any(|m| references_child(m, id)));
+            let child_ids: Vec<_> = children
+                .iter()
+                .map(|(id, ..)| (id.as_str(), Uuid::new_v4().to_string()))
+                .collect();
+            let id_map = copy_rows(&tx, &new_id, copied, &child_ids, &mut image_dirs)?;
+            for (
+                (child_id, child_title, child_created, child_updated, child_dispatch),
+                (_, new_child_id),
+            ) in children.iter().zip(&child_ids)
+            {
                 tx.execute(
                     "INSERT INTO conversations
                         (id, connection_id, title, created_at, updated_at, parent_conversation_id, sub_dispatch_json)
@@ -282,15 +332,8 @@ impl ConversationDb {
                         child_dispatch
                     ],
                 )?;
-                let child_rows = Self::query_stored_messages(&tx, &child_id, None)?;
-                copy_rows(&tx, &new_child_id, &child_rows, &mut image_dirs)?;
-                tx.execute(
-                    "UPDATE messages
-                     SET tool_calls_json = REPLACE(tool_calls_json, ?1, ?2),
-                         content = REPLACE(content, ?1, ?2)
-                     WHERE conversation_id = ?3",
-                    params![child_id, new_child_id, new_id],
-                )?;
+                let child_rows = load_fork_rows(&tx, child_id, false)?;
+                copy_rows(&tx, new_child_id, &child_rows, &[], &mut image_dirs)?;
             }
 
             // 计划：截止到分叉点的快照整串带过来（任务 id 重新发，plans 以 task_id 为主键），
@@ -617,14 +660,54 @@ mod tests {
     }
 
     #[test]
+    fn fork_lookup_skips_large_fields_without_losing_them_in_the_copy() {
+        let db = create_test_db();
+        let conv = db.create_conversation("conn_1", "投影").unwrap();
+        let calls = r#"[{"name":"write_file","arguments":{"content":"payload"}}]"#;
+        let ticket = r#"{"items":["opaque"]}"#;
+        let input = r#"{"textAttachments":[{"content":"payload"}]}"#;
+        let row = db
+            .save_message_with_user_input(
+                &conv.id,
+                "assistant",
+                "正文",
+                "2026-01-01T00:00:00Z",
+                Some(calls),
+                Some("推理"),
+                None,
+                Some(input),
+            )
+            .unwrap();
+        db.set_message_provider_output(&row.id, ticket).unwrap();
+        for need_refs in [false, true] {
+            let conn = db.conn.lock().unwrap();
+            let rows = load_fork_rows(&conn, &conv.id, need_refs).unwrap();
+            assert_eq!(rows[0].content, if need_refs { "正文" } else { "" });
+            assert_eq!(
+                rows[0].tool_calls_json.as_deref(),
+                need_refs.then_some(calls)
+            );
+            assert!(rows[0].reasoning_content.is_none());
+            assert!(rows[0].user_input_json.is_none());
+            assert!(rows[0].provider_output_json.is_none());
+        }
+        let out = db.fork_conversation(&conv.id, None, "分叉", false).unwrap();
+        let copied = db.load_messages(&out.conversation.id).unwrap();
+        assert_eq!(copied[0].content, row.content);
+        assert_eq!(copied[0].tool_calls_json, row.tool_calls_json);
+        assert_eq!(copied[0].reasoning_content, row.reasoning_content);
+        assert_eq!(copied[0].user_input_json, row.user_input_json);
+        assert_eq!(copied[0].provider_output_json.as_deref(), Some(ticket));
+    }
+
+    #[test]
     fn images_are_copied_so_deleting_the_source_keeps_the_fork_intact() {
         let _guard = crate::image_store::test_lock();
         let dir = tempfile::tempdir().unwrap();
         crate::image_store::init(dir.path());
         let db = create_test_db();
         let conv = db.create_conversation("conn_1", "带图").unwrap();
-        let rel =
-            crate::image_store::save_image_bytes(&conv.id, "m1", 0, b"fake-webp").unwrap();
+        let rel = crate::image_store::save_image_bytes(&conv.id, "m1", 0, b"fake-webp").unwrap();
         db.save_message_with_images(
             &conv.id,
             "user",
@@ -635,15 +718,25 @@ mod tests {
             Some(&serde_json::to_string(&vec![rel.clone()]).unwrap()),
         )
         .unwrap();
-        db.save_message(
-            &conv.id,
-            "assistant",
-            "看到了",
-            "2026-01-01T00:01:00Z",
-            None,
-            None,
-        )
-        .unwrap();
+        let synced = db
+            .save_message(
+                &conv.id,
+                "assistant",
+                "看到了",
+                "2026-01-01T00:01:00Z",
+                None,
+                None,
+            )
+            .unwrap();
+        let refs = serde_json::json!([{"rel": rel, "device": "A", "blob": "B"}]);
+        db.conn
+            .lock()
+            .unwrap()
+            .execute(
+                "UPDATE messages SET synced_images_json = ?1 WHERE id = ?2",
+                params![refs.to_string(), synced.id],
+            )
+            .unwrap();
 
         let out = db.fork_conversation(&conv.id, None, "t", false).unwrap();
         let forked = db.load_messages(&out.conversation.id).unwrap();
@@ -652,9 +745,15 @@ mod tests {
         assert_eq!(paths.len(), 1);
         assert_ne!(paths[0], rel);
         assert!(paths[0].starts_with(&out.conversation.id));
+        let synced_paths: Vec<String> =
+            serde_json::from_str(forked[1].image_paths_json.as_deref().unwrap()).unwrap();
+        assert_eq!(synced_paths.len(), 1);
+        assert!(synced_paths[0].starts_with(&out.conversation.id));
+        assert_ne!(paths, synced_paths);
 
         db.delete_conversation_cascade(&conv.id).unwrap();
         assert!(crate::image_store::read_image_data_url(&paths[0]).is_ok());
+        assert!(crate::image_store::read_image_data_url(&synced_paths[0]).is_ok());
         assert!(crate::image_store::read_image_data_url(&rel).is_err());
     }
 
@@ -729,6 +828,122 @@ mod tests {
         // 删来源（级联删子对话）后，分叉的子对话还在
         db.delete_conversation_cascade(&conv.id).unwrap();
         assert_eq!(db.load_messages(&new_sub_id).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn relinking_only_updates_matching_rows_inside_the_fork() {
+        let db = create_test_db();
+        let conv = db.create_conversation("conn_1", "主").unwrap();
+        // 历史 ID 不依赖 UUID 格式，% 和 _ 也必须按字面匹配。
+        for id in ["sub%a", "sub_b", "after"] {
+            let sub = db.create_sub_conversation("conn_1", id, &conv.id).unwrap();
+            db.conn
+                .lock()
+                .unwrap()
+                .execute(
+                    "UPDATE conversations SET id = ?1 WHERE id = ?2",
+                    params![id, sub.id],
+                )
+                .unwrap();
+        }
+        let save = |role, content, calls| {
+            db.save_message(&conv.id, role, content, "2026-01-01T00:00:00Z", calls, None)
+                .unwrap()
+        };
+        let anchor = save("user", "subXa subXb", None);
+        save("assistant", "sub%a / sub%a", Some(r#"{"id":"sub_b"}"#));
+        save("tool", "sub_b", None);
+        save("user", "after", None);
+
+        let out = db
+            .fork_conversation(&conv.id, Some(&AnchorRef::ById(&anchor.id)), "t", false)
+            .unwrap();
+        let children: HashMap<_, _> = db
+            .list_conversations("conn_1")
+            .unwrap()
+            .into_iter()
+            .filter(|c| c.parent_conversation_id.as_deref() == Some(out.conversation.id.as_str()))
+            .map(|c| (c.title, c.id))
+            .collect();
+        assert_eq!(children.len(), 2);
+        let a = &children["sub%a"];
+        let b = &children["sub_b"];
+        let rows = db.load_messages(&out.conversation.id).unwrap();
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows[0].content, "subXa subXb");
+        assert_eq!(rows[1].content, format!("{a} / {a}"));
+        assert_eq!(rows[1].tool_calls_json, Some(format!(r#"{{"id":"{b}"}}"#)));
+        assert_eq!(&rows[2].content, b);
+        assert_eq!(
+            db.load_messages(&conv.id).unwrap()[1].content,
+            "sub%a / sub%a"
+        );
+
+        let conn = db.conn.lock().unwrap();
+        let updates = |id: &str| {
+            conn.query_row(
+                "SELECT COUNT(*) FROM sync_changelog WHERE tbl = 'messages' AND row_id = ?1 AND op = 'u'",
+                [id],
+                |r| r.get::<_, i64>(0),
+            )
+            .unwrap()
+        };
+        assert_eq!(updates(&rows[0].id), 0);
+        assert_eq!(updates(&rows[1].id), 2);
+        assert_eq!(updates(&rows[2].id), 1);
+    }
+
+    #[test]
+    fn synced_fork_keeps_relinked_tool_before_its_compaction_card() {
+        use crate::agent::conversation_persister::COMPACTION_CARD_PREFIX;
+        use crate::sync::{core::hlc::HlcClock, rows::AliasMap};
+
+        let db = create_test_db();
+        let conv = db.create_conversation("conn_1", "主").unwrap();
+        let sub = db
+            .create_sub_conversation("conn_1", "子", &conv.id)
+            .unwrap();
+        let tail = db
+            .save_message(
+                &conv.id,
+                "tool",
+                &sub.id,
+                "2026-01-01T00:00:00Z",
+                None,
+                None,
+            )
+            .unwrap();
+        let card = format!("{COMPACTION_CARD_PREFIX}摘要");
+        db.commit_compaction(
+            &conv.id,
+            &[],
+            &card,
+            &tail.created_at.to_rfc3339(),
+            &tail.timestamp,
+        )
+        .unwrap();
+        let fork = db.fork_conversation(&conv.id, None, "分叉", false).unwrap();
+        let id = &fork.conversation.id;
+        let local = db.load_messages(id).unwrap();
+        assert_ne!(local[0].content, sub.id);
+        assert_eq!(local[0].created_at, local[1].created_at);
+
+        let peer = create_test_db();
+        let aliases = AliasMap::default();
+        let mut clock = HlcClock::new("A");
+        let captured = db
+            .sync_capture(&mut clock, "A", 1000, &aliases, false)
+            .unwrap();
+        for segment in captured.segments {
+            peer.sync_apply(&segment, &aliases).unwrap();
+        }
+        let synced = peer.load_messages(id).unwrap();
+        assert_eq!(synced.len(), 2);
+        assert_eq!(synced[0].id, local[0].id);
+        assert_eq!(synced[1].id, local[1].id);
+        let active = peer.load_active_messages(id).unwrap();
+        assert_eq!(active.messages.len(), 1);
+        assert_eq!(active.messages[0].content, card);
     }
 
     #[test]
