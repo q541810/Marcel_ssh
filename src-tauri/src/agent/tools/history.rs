@@ -15,6 +15,8 @@
 //! 本会话派发的、**已结束**的子对话。子代理之间不可互读，任何 agent 都读不到本
 //! 会话族之外的会话。
 
+use std::collections::VecDeque;
+
 use async_trait::async_trait;
 use serde::Deserialize;
 use serde_json::json;
@@ -392,27 +394,63 @@ fn role_label(role: &str) -> &'static str {
     }
 }
 
-/// 一条历史的正文：对齐用户在界面上能看到的东西（不含思考过程 —— 回复完成后
-/// 思考块就消失了，带上它就不叫"与用户所见一致"了）。
-fn render_body(m: &StoredMessage) -> String {
+/// 只拼接用户能看到的说明，不含思考。原文单独借用，超长锚点续读时不用
+/// 为了在前后加工具名或图片路径，先复制整份命令输出或文本附件。
+struct ReadBody<'a> {
+    prefix: String,
+    content: &'a str,
+    suffix: String,
+}
+
+impl ReadBody<'_> {
+    fn parts(&self) -> [&str; 3] {
+        [&self.prefix, self.content, &self.suffix]
+    }
+
+    /// 从指定字符开始追加一页，跨段共用同一份字节预算。返回续读偏移和总字符数。
+    fn append_page(&self, out: &mut String, offset: usize, mut remaining: usize) -> (usize, usize) {
+        let mut total = 0;
+        let mut end = offset;
+        for part in self.parts() {
+            let skip = offset.saturating_sub(total);
+            total += part.chars().count();
+            if remaining == 0 || offset >= total {
+                continue;
+            }
+            let suffix = part.chars().skip(skip);
+            for ch in suffix {
+                if ch.len_utf8() > remaining {
+                    // 放不下的字符属于下一页，不可跳过去接上后面的说明。
+                    remaining = 0;
+                    break;
+                }
+                out.push(ch);
+                remaining -= ch.len_utf8();
+                end += 1;
+            }
+        }
+        (end, total)
+    }
+}
+
+fn read_body(m: &StoredMessage) -> ReadBody<'_> {
+    let mut body = ReadBody {
+        prefix: String::new(),
+        content: &m.content,
+        suffix: String::new(),
+    };
     match m.role.as_str() {
         "user" => {
-            let mut body = m.content.clone();
             if let Some(images) = m.image_paths_json.as_deref() {
                 if let Ok(paths) = serde_json::from_str::<Vec<String>>(images) {
                     if !paths.is_empty() {
-                        body.push_str(&format!(
-                            "\n[用户附了 {} 张图片：{}]",
-                            paths.len(),
-                            paths.join(", ")
-                        ));
+                        body.suffix =
+                            format!("\n[用户附了 {} 张图片：{}]", paths.len(), paths.join(", "));
                     }
                 }
             }
-            body
         }
         "assistant" => {
-            let mut body = m.content.clone();
             if let Some(raw) = m.tool_calls_json.as_deref() {
                 if let Ok(calls) = serde_json::from_str::<Vec<PersistedAssistantCall>>(raw) {
                     let names: Vec<&str> = calls
@@ -421,38 +459,35 @@ fn render_body(m: &StoredMessage) -> String {
                         .filter(|n| !n.is_empty())
                         .collect();
                     if !names.is_empty() {
-                        body.push_str(&format!("\n[这条回复调用了工具：{}]", names.join(", ")));
+                        body.suffix = format!("\n[这条回复调用了工具：{}]", names.join(", "));
                     }
                 }
             }
-            body
         }
         "tool" => {
             let parsed = m
                 .tool_calls_json
                 .as_deref()
                 .and_then(|raw| serde_json::from_str::<PersistedToolRow>(raw).ok());
-            match parsed {
-                Some(row) => {
-                    let mut head = format!("工具：{}", row.name);
-                    if !row.summary.is_empty() {
-                        head.push_str(&format!("\n{}", row.summary));
-                    }
-                    format!("{head}\n输出：\n{}", m.content)
+            if let Some(row) = parsed {
+                body.prefix = format!("工具：{}", row.name);
+                if !row.summary.is_empty() {
+                    body.prefix.push('\n');
+                    body.prefix.push_str(&row.summary);
                 }
-                // 老数据没有结构化字段：原样给，不编
-                None => m.content.clone(),
+                body.prefix.push_str("\n输出：\n");
             }
         }
         "system" => {
-            if m.content.starts_with(COMPACTION_CARD_PREFIX) {
-                format!("压缩卡：\n{}", m.content)
+            body.prefix = if m.content.starts_with(COMPACTION_CARD_PREFIX) {
+                "压缩卡：\n".into()
             } else {
-                format!("系统提示：{}", m.content)
-            }
+                "系统提示：".into()
+            };
         }
-        _ => m.content.clone(),
+        _ => {}
     }
+    body
 }
 
 /// 一行的标题：相对锚点的位置 + 时间 + 角色 + id（末尾两条要 id，续读与检索都靠它）。
@@ -468,21 +503,6 @@ fn row_header(rel: i64, m: &StoredMessage) -> String {
         role_label(&m.role),
         m.id
     )
-}
-
-/// 从第 `from_char` 个字符起取一段，按**字节**上限截断且不切断字符。
-/// 返回 (片段, 取到的末尾字符下标)。
-fn slice_chars(s: &str, from_char: usize, max_bytes: usize) -> (String, usize) {
-    let mut out = String::new();
-    let mut end = from_char;
-    for (i, ch) in s.chars().enumerate().skip(from_char) {
-        if out.len() + ch.len_utf8() > max_bytes {
-            break;
-        }
-        out.push(ch);
-        end = i + 1;
-    }
-    (out, end)
 }
 
 /// 一次定向回读的渲染结果。
@@ -503,67 +523,58 @@ fn render_read(
     has_more_after: bool,
     budget: usize,
 ) -> RenderedRead {
-    let mut headers: Vec<String> = Vec::with_capacity(rows.len());
-    let mut bodies: Vec<String> = Vec::with_capacity(rows.len());
-    for (i, m) in rows.iter().enumerate() {
-        headers.push(row_header(i as i64 - anchor_idx as i64, m));
-        bodies.push(render_body(m));
-    }
-    let sizes: Vec<usize> = (0..rows.len())
-        .map(|i| headers[i].len() + bodies[i].len() + 2)
-        .collect();
-
-    // 先按预算收缩可见区间：只从"锚点之外"的两端削，锚点绝不会被削掉
-    let mut lo = 0usize;
-    let mut hi = rows.len();
-    let mut used: usize = sizes.iter().sum();
-    while used > budget && hi - lo > 1 {
-        let drop_front = lo < anchor_idx && (anchor_idx - lo) >= (hi - 1 - anchor_idx);
-        if drop_front {
-            used -= sizes[lo];
-            lo += 1;
-        } else if hi - 1 > anchor_idx {
-            used -= sizes[hi - 1];
-            hi -= 1;
+    // 原来从最远端裁，等距时先裁前面。反过来从锚点向外取，等距时先取后面。
+    // 第一条放不下就停，不能跳过它再挑短行，否则会改变原来的连续窗口。
+    let mut order: Vec<_> = (0..rows.len()).collect();
+    order.sort_unstable_by_key(|&i| (i.abs_diff(anchor_idx), i < anchor_idx));
+    let mut visible = VecDeque::new();
+    let mut lo = anchor_idx;
+    let mut used = 0;
+    for i in order {
+        let m = &rows[i];
+        if i != anchor_idx && m.content.len() > budget.saturating_sub(used) {
+            break;
+        }
+        let header = row_header(i as i64 - anchor_idx as i64, m);
+        let body = read_body(m);
+        let size = header.len() + body.parts().iter().map(|s| s.len()).sum::<usize>() + 2;
+        if i != anchor_idx && size > budget.saturating_sub(used) {
+            break;
+        }
+        if i < anchor_idx {
+            lo = i;
+            visible.push_front((header, body));
         } else {
+            visible.push_back((header, body));
+        }
+        used += size;
+        if used >= budget {
             break;
         }
     }
-
-    let mut out = String::new();
+    let hi = lo + visible.len();
+    let mut out = String::with_capacity(used.min(budget));
     let mut next_offset = None;
-    let mut rendered_len = 0usize;
-    for i in lo..hi {
-        let remaining = budget.saturating_sub(rendered_len);
-        let mut body = bodies[i].clone();
-        let is_anchor = i == anchor_idx;
-        if sizes[i] > remaining {
-            let start = if is_anchor { offset } else { 0 };
-            let (snippet, end) = slice_chars(&body, start, remaining.saturating_sub(160));
-            let total = body.chars().count();
-            body = if end >= total {
-                // 这一片就是剩下的全部：内容其实给全了，不该说"已截断"
-                snippet
-            } else if is_anchor {
+    for (header, body) in visible {
+        out.push_str(&header);
+        out.push('\n');
+        if used > budget {
+            // 只有锚点能单独超出预算。偏移按完整可见正文的字符数计算，含前后说明。
+            let (end, total) = body.append_page(&mut out, offset, budget.saturating_sub(160));
+            if end < total {
                 next_offset = Some(end);
-                format!(
-                    "{snippet}\n[本条过长：原文共 {total} 字符，这里给的是第 {}–{end} 字符；\
+                out.push_str(&format!(
+                    "\n[本条过长：原文共 {total} 字符，这里给的是第 {}–{end} 字符；\
                      用 offset={end} 继续读本条原文]",
-                    start + 1
-                )
-            } else {
-                format!(
-                    "{snippet}\n[本条过长：原文共 {total} 字符；用 anchor_id={} 单独读它]",
-                    rows[i].id
-                )
-            };
+                    offset + 1
+                ));
+            }
+        } else {
+            for part in body.parts() {
+                out.push_str(part);
+            }
         }
-        let block = format!("{}\n{}\n", headers[i], body);
-        rendered_len += block.len();
-        out.push_str(&block);
-        if rendered_len > budget {
-            break;
-        }
+        out.push('\n');
     }
 
     let mut notes: Vec<String> = Vec::new();
@@ -1393,6 +1404,7 @@ mod tests {
     /// 压缩卡 / 系统提示），且**不带思考过程**。
     #[test]
     fn render_body_matches_what_the_user_sees() {
+        let render_body = |m: &StoredMessage| read_body(m).parts().concat();
         let mut user = stored("m1", "user", "把 nginx 换掉");
         user.image_paths_json = Some(r#"["images/a.png","images/b.png"]"#.into());
         assert_eq!(
@@ -1471,6 +1483,69 @@ mod tests {
             "整体必须被截住，实际 {}",
             out.text.len()
         );
+    }
+
+    #[test]
+    fn render_read_keeps_the_same_contiguous_window_on_exact_byte_boundaries() {
+        let mut rows = vec![
+            stored("a", "user", "短"),
+            stored("b", "assistant", "锚点"),
+            stored("c", "user", "图🙂"),
+            stored("d", "tool", "后续"),
+        ];
+        rows[2].image_paths_json = Some(r#"["images/猫.webp"]"#.into());
+        let anchor = format!("{}\n锚点\n", row_header(0, &rows[1]));
+        let later = format!(
+            "{}\n图🙂\n[用户附了 1 张图片：images/猫.webp]\n",
+            row_header(1, &rows[2])
+        );
+        let budget = anchor.len() + later.len();
+        let exact = render_read(&rows, 1, 0, true, true, budget);
+        assert_eq!(
+            exact.text,
+            format!(
+                "{anchor}{later}（本次没读更早的 1 条；本次没读更晚的 1 条；\
+                 更早那边还有更多；更晚那边还有更多；用 anchor_id=b 往前继续读）\n"
+            )
+        );
+        // 只差一个字节也不能跳过较新的图片行，改塞另一侧更短的消息。
+        let short = render_read(&rows, 1, 0, false, false, budget - 1);
+        assert_eq!(
+            short.text,
+            format!(
+                "{anchor}（本次没读更早的 1 条；本次没读更晚的 2 条；用 anchor_id=b 往前继续读）\n"
+            )
+        );
+        assert_eq!(short.next_offset, None);
+    }
+
+    #[test]
+    fn render_read_pages_across_command_output_and_image_description_without_copying_content() {
+        let mut tool = stored("tool", "tool", &"中文🙂\r\n".repeat(200));
+        tool.tool_calls_json = Some(r#"{"name":"bash","summary":"$ echo '你好'"}"#.into());
+        let mut user = stored("user", "user", &"附件🙂\r\n".repeat(200));
+        user.image_paths_json = Some(r#"["images/a.webp","images/b.webp"]"#.into());
+        for row in [tool, user] {
+            let body = read_body(&row);
+            assert!(std::ptr::eq(body.content, row.content.as_str()));
+            let expected = body.parts().concat();
+            let mut offset = 0;
+            let mut actual = String::new();
+            loop {
+                let page = render_read(std::slice::from_ref(&row), 0, offset, false, false, 192);
+                let (_, text) = page.text.split_once('\n').unwrap();
+                let Some(next) = page.next_offset else {
+                    actual.push_str(text.strip_suffix('\n').unwrap());
+                    break;
+                };
+                let (snippet, _) = text.split_once("\n[本条过长：").unwrap();
+                actual.push_str(snippet);
+                assert!(next > offset);
+                assert_eq!(next, offset + snippet.chars().count());
+                offset = next;
+            }
+            assert_eq!(actual, expected);
+        }
     }
 
     /// 单条过长：截断 + 给 next_offset（用 offset 能读到余下的部分，不丢内容）。
