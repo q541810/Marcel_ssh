@@ -2,7 +2,7 @@
 import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
-import { diffLines } from 'diff';
+import { diffLines, lineDiff } from 'diff';
 import { MessageViewCacheContext, MessageViewIdContext, type MessageViewCache } from '@/hooks/messageViewState';
 import FileChangeView from './FileChangeView';
 import { editBlocks, parseHunks } from './editPreview';
@@ -213,4 +213,69 @@ it('整文件覆盖写入首次定位到实际变更，不停在原文的首行'
   rows[0].parentElement!.scrollTo = scroll;
   act(() => vi.advanceTimersByTime(50));
   expect(scroll).toHaveBeenCalledWith({ top: 94 * 24 + 12, behavior: 'smooth' });
+});
+
+it.each(['write_file', 'local_write_file'] as const)('%s 整段替换与原生 diff 一致，保留两侧行号、空白及末行', (name) => {
+  // 两个文件合计超过 16,000 字节时，后端分别截取每边的 16,000 字节，放进同一片段。
+  const large = name === 'local_write_file';
+  const pad = large ? 'x'.repeat(24) : '';
+  const left = ['', '   ', ...Array.from({ length: 256 }, (_, i) => pad + '旧🙂' + i + '\r'), '末行'];
+  const right = ['\t', ...Array.from({ length: 261 }, (_, i) => pad + ' 新 ' + i), '末行'];
+  const before = left.join('\n');
+  const after = right.join('\n') + '\n';
+  expect(diffLines(before, after)).toEqual([
+    { count: left.length, value: before, removed: true, added: false },
+    { count: right.length, value: after, removed: false, added: true },
+  ]);
+  const metadata = {
+    match_line_positions: [1], file_content: after, line_position: 1,
+    ...(large
+      ? { hunks: [{ startLine: 1, before, after }], truncated: true }
+      : { before, after, match_line_delta: right.length - left.length + 1 }),
+  };
+  const compare = vi.spyOn(lineDiff, 'diff');
+  try {
+    act(() => root.render(<FileChangeView toolName={name} arguments={{ content: after }} metadata={metadata} />));
+    expect(compare).not.toHaveBeenCalled();
+  } finally {
+    compare.mockRestore();
+  }
+  expect(host.textContent?.includes('内容较大，仅显示开头部分')).toBe(large);
+  const rows = host.querySelectorAll<HTMLElement>('[data-line], [data-after-line]');
+  expect(Array.from(rows, (row) => [
+    row.dataset.line, row.dataset.afterLine,
+    ...Array.from(row.querySelectorAll('.whitespace-pre'), (line) => line.textContent),
+  ])).toEqual(right.map((line, i) => i < left.length
+    ? [String(i + 1), String(i + 1), left[i], line]
+    : [undefined, String(i + 1), line]));
+});
+
+it('首行不同但中间有公共行时仍按原文定位两处，撤销和重新预览不沿用旧锚点', () => {
+  const common = Array.from({ length: 260 }, (_, i) => '保留' + i).join('\n');
+  const before = '旧头\n' + common + '\n旧尾';
+  const after = '新头\n' + common + '\n新尾';
+  const render = (text: string) => {
+    act(() => root.render(<FileChangeView toolName="edit_file" arguments={{}} metadata={{
+      before, after: text, match_line_positions: [1], match_line_delta: 0,
+    }} />));
+    const rows = host.querySelectorAll<HTMLElement>('[data-line]');
+    const scroll = vi.fn();
+    rows[0].parentElement!.scrollTo = scroll;
+    rows.forEach((el, i) => { el.getBoundingClientRect = () => new DOMRect(0, i * 24, 80, 24); });
+    act(() => vi.advanceTimersByTime(50));
+    return scroll;
+  };
+  const scroll = render(after);
+  const first = host.querySelector('[data-match="0"]');
+  expect(first?.getAttribute('data-line')).toBe('1');
+  go('下一处');
+  expect(host.querySelector('[data-match="1"]')?.getAttribute('data-line')).toBe('262');
+  expect(scroll).toHaveBeenLastCalledWith({ top: 261 * 24 + 12, behavior: 'smooth' });
+  go('上一处');
+  expect(host.querySelector('[data-match="0"]')).toBe(first);
+  expect(scroll).toHaveBeenLastCalledWith({ top: 12, behavior: 'smooth' });
+  render(before);
+  expect(host.querySelector('[data-match]')).toBeNull();
+  render(after);
+  expect(host.querySelectorAll('[data-match]')).toHaveLength(2);
 });

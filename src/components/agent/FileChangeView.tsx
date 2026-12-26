@@ -1,6 +1,6 @@
 import { memo, useRef, useEffect, useMemo, useCallback } from 'react';
 import { useMessageViewState } from '@/hooks/messageViewState';
-import { diffLines } from 'diff';
+import { diffLines, lineDiff } from 'diff';
 import { Virtualizer, type VirtualizerHandle } from 'virtua';
 import { editBlocks, parseHunks, type EditBlock } from './editPreview';
 
@@ -64,9 +64,40 @@ type DiffRow = {
   type: 'unchanged' | 'removed' | 'added';
 };
 
+const DISJOINT_CHECK_MIN_LINES = 256;
+
+function hasManyLines(text: string) {
+  if (text.length < DISJOINT_CHECK_MIN_LINES) return false;
+  let offset = 0;
+  for (let i = 1; i < DISJOINT_CHECK_MIN_LINES; i++) {
+    const end = text.indexOf('\n', offset);
+    if (end < 0) return false;
+    offset = end + 1;
+  }
+  return offset < text.length;
+}
+
+/** 整段覆盖可能有几千行完全不同的短文本，逐步尝试所有编辑距离会卡住审批。
+ * 只在两边都很长且首行不同的时候探测。用 diff 自己的默认分词（含行尾），
+ * 确认没有任何公共行时，结果必为一整段删除接一整段新增，仍走原来的配对。 */
+function lineChanges(oldText: string, newText: string) {
+  if (
+    hasManyLines(oldText) && hasManyLines(newText) &&
+    !newText.startsWith(oldText.slice(0, oldText.indexOf('\n') + 1))
+  ) {
+    const oldLines = new Set(lineDiff.tokenize(oldText, {}));
+    if (!lineDiff.tokenize(newText, {}).some((line) => oldLines.has(line))) {
+      return [
+        { value: oldText, removed: true, added: false },
+        { value: newText, removed: false, added: true },
+      ];
+    }
+  }
+  return diffLines(oldText, newText);
+}
 
 function buildDiffRows(oldText: string, newText: string): DiffRow[] {
-  const changes = diffLines(oldText, newText);
+  const changes = lineChanges(oldText, newText);
   const rows: DiffRow[] = [];
 
   let i = 0;
@@ -198,6 +229,28 @@ function DiffRowView({
     </div>
   );
 }
+
+/** 切换上一处 / 下一处时只更新导航，保留原文、选区与全部定位锚点。 */
+const FullDiffRows = memo(function FullDiffRows({
+  rows,
+  regionStarts,
+}: {
+  rows: DiffRow[];
+  regionStarts: number[];
+}) {
+  let leftLine = 1;
+  let rightLine = 1;
+  let nextRegion = 0;
+  return rows.map((row, i) => (
+    <DiffRowView
+      key={i}
+      row={row}
+      dataLine={row.left !== null ? leftLine++ : undefined}
+      afterLine={row.right !== null ? rightLine++ : undefined}
+      dataMatch={regionStarts[nextRegion] === i ? nextRegion++ : undefined}
+    />
+  ));
+});
 
 /** 行坐标分别推进，插入行不占用原文行号，删除行不占用新行号。 */
 function blockRows(block: EditBlock) {
@@ -459,10 +512,6 @@ function FileDiffView({ arguments: args, metadata }: Pick<Props, 'arguments' | '
 
   // ── Full before/after diff ──
   if (fullDiffRows && fullDiffRows.length > 0) {
-    let leftLine = 1;
-    let rightLine = 1;
-    let nextRegion = 0;
-
     return (
       <div className="border-t border-edge/50">
         {truncated && <TruncatedNote />}
@@ -478,20 +527,7 @@ function FileDiffView({ arguments: args, metadata }: Pick<Props, 'arguments' | '
           onGo={scrollToMatch}
         />
         <div ref={containerRef} className="overflow-auto max-h-64 w-full text-meta leading-relaxed">
-          {fullDiffRows.map((row, i) => {
-            const matchIdx = regionStarts[nextRegion] === i ? nextRegion++ : undefined;
-            const dataLine = row.left !== null ? leftLine++ : undefined;
-            const afterLine = row.right !== null ? rightLine++ : undefined;
-            return (
-              <DiffRowView
-                key={i}
-                row={row}
-                dataLine={dataLine}
-                afterLine={afterLine}
-                dataMatch={matchIdx}
-              />
-            );
-          })}
+          <FullDiffRows rows={fullDiffRows} regionStarts={regionStarts} />
         </div>
       </div>
     );
