@@ -21,7 +21,9 @@ use crate::ssh::known_hosts::{KnownHostsStore, VerifyOutcome};
 
 use super::client::Client;
 use super::session::{self, SessionCommand, SshConnection};
-use super::sftp_shared::{failed_before_send, session_unusable, Reap, SharedSlot, IDLE_EVICTION};
+use super::sftp_shared::{
+    failed_before_send, session_unusable, MetadataSession, Reap, SharedSlot, IDLE_EVICTION,
+};
 
 /// Configuration for establishing an SSH connection.
 ///
@@ -1139,13 +1141,13 @@ impl SshManager {
     /// 会话在请求发出**之前**就已失效（对端关了子系统通道、空闲回收的竞态）时，丢弃
     /// 它并换新会话重试一次；请求发出之后的失败不重试（结果未知），但会丢掉缓存。
     /// `op` 可能被调用两次，所以要能重入：把需要的数据在闭包里 clone。
-    pub async fn with_shared_sftp<T, F, Fut>(
+    pub(crate) async fn with_shared_sftp<T, F, Fut>(
         &self,
         session_id: &str,
         mut op: F,
     ) -> Result<Result<T, russh_sftp::client::error::Error>, AppError>
     where
-        F: FnMut(Arc<super::sftp_atomic::SftpSession>) -> Fut,
+        F: FnMut(Arc<MetadataSession>) -> Fut,
         Fut: std::future::Future<Output = Result<T, russh_sftp::client::error::Error>>,
     {
         let conn = self
@@ -1155,9 +1157,24 @@ impl SshManager {
 
         let mut retried = false;
         loop {
-            let lease = conn.sftp_meta.get_or_create(|| open_sftp_on(&conn)).await?;
+            let lease = conn
+                .sftp_meta
+                .get_or_create(|| async {
+                    // 和独占高层会话一样，声明了 limits 就必须协商成功。
+                    let (raw, _) = open_sftp_raw_on(&conn.handle, true).await?;
+                    Ok::<_, AppError>(MetadataSession::new(
+                        raw,
+                        #[cfg(target_os = "android")]
+                        conn.phone_mount.clone(),
+                    ))
+                })
+                .await?;
             if lease.created {
                 spawn_sftp_reaper(&conn, lease.epoch);
+            } else if !lease.value.reusable() {
+                // 取消列目录后，后台收尾也可能发现句柄无法关闭。
+                conn.sftp_meta.invalidate(lease.epoch).await;
+                continue;
             }
             match op(lease.value.clone()).await {
                 Ok(value) => return Ok(Ok(value)),
@@ -1962,6 +1979,20 @@ mod shared_sftp_tests {
         assert!(error.to_string().contains("初始化 SFTP 会话失败"));
         // 已经过独立预检的下载仍可使用原来的保守分块策略。
         assert!(manager.open_sftp_raw("s1").await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn shared_metadata_requires_advertised_limits_and_retries_setup_on_next_use() {
+        let (manager, sshd) = manager_with_sshd().await;
+        sshd.reject_limits.store(true, Ordering::SeqCst);
+        let error = manager
+            .with_shared_sftp("s1", |sftp| async move { sftp.metadata("/").await })
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("初始化 SFTP 会话失败"));
+        sshd.reject_limits.store(false, Ordering::SeqCst);
+        assert_eq!(list_root(&manager).await.unwrap(), ["a.txt", "sub"]);
+        assert_eq!(sshd.sftp_channels.load(Ordering::SeqCst), 2);
     }
 
     #[tokio::test]

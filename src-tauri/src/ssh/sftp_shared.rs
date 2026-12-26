@@ -32,16 +32,209 @@
 //! `MaxSessions` 10）。所以空闲 [`IDLE_EVICTION`] 之后自动回收，不长期占着。
 
 use std::future::Future;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
-use russh_sftp::client::error::Error as SftpError;
-use russh_sftp::protocol::StatusCode;
-use tokio::sync::Mutex;
+use russh_sftp::client::{error::Error as SftpError, RawSftpSession};
+use russh_sftp::protocol::{FileAttributes, StatusCode};
+use tokio::sync::{oneshot, Mutex};
 use tokio::time::Instant;
 
 /// 共享会话空闲多久后回收（释放服务器上的 `sftp-server` 进程与通道名额）。
 pub(crate) const IDLE_EVICTION: Duration = Duration::from_secs(180);
+
+/// 共享通道只暴露元数据操作。高层 SftpSession 不开放分页读取，也不能从它
+/// 取出裸会话，故直接复用独占下载的握手流程，但不暴露读写正文的能力。
+pub(crate) struct MetadataSession {
+    raw: RawSftpSession,
+    discard: AtomicBool,
+    #[cfg(target_os = "android")]
+    mount: Option<crate::linux_runtime::PhoneMount>,
+}
+
+pub(crate) struct MetadataEntry {
+    parent: Arc<str>,
+    name: String,
+    attrs: FileAttributes,
+}
+
+impl MetadataEntry {
+    pub(crate) fn into_parts(self) -> (String, FileAttributes) {
+        (self.name, self.attrs)
+    }
+
+    pub(crate) fn file_name(self) -> String {
+        self.name
+    }
+
+    pub(crate) fn metadata(&self) -> &FileAttributes {
+        &self.attrs
+    }
+
+    pub(crate) fn path(&self) -> String {
+        if self.parent.is_empty() || self.parent.ends_with('/') {
+            format!("{}{}", self.parent, self.name)
+        } else {
+            format!("{}/{}", self.parent, self.name)
+        }
+    }
+}
+
+type Directory = Vec<Vec<(String, FileAttributes)>>;
+
+impl MetadataSession {
+    pub(super) fn new(
+        raw: RawSftpSession,
+        #[cfg(target_os = "android")] mount: Option<crate::linux_runtime::PhoneMount>,
+    ) -> Self {
+        Self {
+            raw,
+            discard: AtomicBool::new(false),
+            #[cfg(target_os = "android")]
+            mount,
+        }
+    }
+
+    pub(super) fn reusable(&self) -> bool {
+        !self.discard.load(Ordering::Relaxed)
+    }
+
+    pub(crate) async fn read_dir(
+        self: &Arc<Self>,
+        path: impl Into<String>,
+    ) -> Result<impl Iterator<Item = MetadataEntry>, SftpError> {
+        let path = path.into();
+        let parent: Arc<str> = Arc::from(path.as_str());
+        // 即使调用方在 OPENDIR 等待回执时取消，也要拿到句柄并等 CLOSE 确认。
+        // 读完当前页即可停止，不把被取消的整个目录读完。
+        let (tx, rx) = oneshot::channel();
+        let session = self.clone();
+        tokio::spawn(async move {
+            session.read_pages(path, tx).await;
+        });
+        let entries = rx.await??;
+        Ok(entries
+            .into_iter()
+            .rev()
+            .flatten()
+            .map(move |(name, attrs)| MetadataEntry {
+                parent: parent.clone(),
+                name,
+                attrs,
+            }))
+    }
+
+    async fn read_pages(&self, path: String, tx: oneshot::Sender<Result<Directory, SftpError>>) {
+        if tx.is_closed() {
+            return;
+        }
+        let handle = match self.raw.opendir(path).await {
+            Ok(opened) => opened.handle,
+            Err(error) => {
+                if session_unusable(&error) {
+                    self.discard.store(true, Ordering::Relaxed);
+                }
+                let _ = tx.send(Err(error));
+                return;
+            }
+        };
+        let mut entries = Vec::new();
+        let result = loop {
+            if tx.is_closed() {
+                drop(entries);
+                break Ok(Vec::new());
+            }
+            match self.raw.readdir(&handle).await {
+                Ok(page) => {
+                    // russh-sftp 2.3 把新页拼到旧页前，每次都要搬动全部旧条目。
+                    // 按页保留，交付时只反转页序。消费完一页就能释放它的缓冲。
+                    let mut batch = Vec::with_capacity(page.files.len());
+                    batch.extend(page.files.into_iter().filter_map(|file| {
+                        (!matches!(file.filename.as_str(), "." | ".."))
+                            .then_some((file.filename, file.attrs))
+                    }));
+                    if !batch.is_empty() {
+                        entries.push(batch);
+                    }
+                }
+                Err(SftpError::Status(status)) if status.status_code == StatusCode::Eof => {
+                    break Ok(entries);
+                }
+                Err(error) => {
+                    drop(entries);
+                    if session_unusable(&error) {
+                        // READDIR 已经超时或断线时，先交还原错误，不能再让调用方等
+                        // 一次 CLOSE 超时。只关本次句柄，保留并发请求收尾的机会。
+                        self.discard.store(true, Ordering::Relaxed);
+                        let _ = tx.send(Err(error));
+                        let _ = self.raw.close(handle).await;
+                        return;
+                    }
+                    break Err(error);
+                }
+            }
+        };
+        let closed = self.raw.close(handle).await;
+        if closed.is_err() {
+            // 只有 CLOSE 成功，库才会扣减本地句柄计数。不要让坏计数一直占满名额，
+            // 也不强制关掉其他并发操作正在使用的通道。
+            self.discard.store(true, Ordering::Relaxed);
+        }
+        // 普通拒绝仍等 CLOSE 确认再返回，下一次访问可以立即复用句柄名额。
+        let _ = tx.send(result.and_then(|entries| closed.map(|_| entries)));
+    }
+
+    pub(crate) async fn metadata(
+        &self,
+        path: impl Into<String>,
+    ) -> Result<FileAttributes, SftpError> {
+        Ok(self.raw.stat(path).await?.attrs)
+    }
+
+    pub(crate) async fn symlink_metadata(
+        &self,
+        path: impl Into<String>,
+    ) -> Result<FileAttributes, SftpError> {
+        Ok(self.raw.lstat(path).await?.attrs)
+    }
+
+    pub(crate) async fn canonicalize(&self, path: impl Into<String>) -> Result<String, SftpError> {
+        self.raw
+            .realpath(path)
+            .await?
+            .files
+            .into_iter()
+            .next()
+            .map(|file| file.filename)
+            .ok_or_else(|| SftpError::UnexpectedBehavior("no file".into()))
+    }
+
+    pub(crate) async fn create_dir(&self, path: impl Into<String>) -> Result<(), SftpError> {
+        self.raw
+            .mkdir(path, FileAttributes::empty())
+            .await
+            .map(|_| ())
+    }
+
+    pub(crate) async fn remove_file(&self, path: impl Into<String>) -> Result<(), SftpError> {
+        self.raw.remove(path).await.map(|_| ())
+    }
+
+    pub(crate) async fn remove_dir(&self, path: impl Into<String>) -> Result<(), SftpError> {
+        self.raw.rmdir(path).await.map(|_| ())
+    }
+
+    pub(crate) async fn rename(&self, from: String, to: String) -> Result<(), SftpError> {
+        #[cfg(target_os = "android")]
+        if let Some(result) =
+            super::sftp_atomic::rename_on_mount(self.mount.as_ref(), &from, &to).await
+        {
+            return result;
+        }
+        self.raw.rename(from, to).await.map(|_| ())
+    }
+}
 
 struct Entry<T> {
     value: Arc<T>,
@@ -59,7 +252,7 @@ struct State<T> {
 /// 一个可按需创建、可失效、可空闲回收的共享值槽位。
 ///
 /// 泛型于被缓存的类型，只因为这样才能脱离真实 SFTP 服务器做单测；生产里恒为
-/// `SftpSession`。
+/// `MetadataSession`。
 pub(crate) struct SharedSlot<T> {
     state: Mutex<State<T>>,
 }
@@ -179,7 +372,7 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     use russh_sftp::client::SftpSession;
-    use russh_sftp::protocol::Attrs;
+    use russh_sftp::protocol::{Attrs, File, Handle, Name, Status};
     use russh_sftp::server;
 
     use super::*;
@@ -368,6 +561,186 @@ mod tests {
         let (client_io, server_io) = tokio::io::duplex(64 * 1024);
         server::run(server_io, handler).await;
         SftpSession::new(client_io).await.expect("SFTP 握手")
+    }
+
+    #[derive(Default)]
+    struct DirectoryServer {
+        page: usize,
+        closes: Arc<AtomicUsize>,
+        opening: Option<(oneshot::Sender<()>, oneshot::Receiver<()>)>,
+    }
+
+    impl server::Handler for DirectoryServer {
+        type Error = StatusCode;
+
+        fn unimplemented(&self) -> Self::Error {
+            StatusCode::OpUnsupported
+        }
+
+        async fn opendir(&mut self, id: u32, path: String) -> Result<Handle, StatusCode> {
+            if let Some((started, resume)) = self.opening.take() {
+                started.send(()).unwrap();
+                resume.await.unwrap();
+            }
+            self.page = 0;
+            Ok(Handle { id, handle: path })
+        }
+
+        async fn readdir(&mut self, id: u32, handle: String) -> Result<Name, StatusCode> {
+            self.page += 1;
+            let files = match self.page {
+                1 => vec![File::dummy("."), File::dummy("a"), File::dummy(".hidden")],
+                2 if handle == "/refused" => return Err(StatusCode::PermissionDenied),
+                2 if handle == "/stalled" => {
+                    tokio::time::sleep(Duration::from_millis(1500)).await;
+                    return Err(StatusCode::Eof);
+                }
+                2 => vec![],
+                3 => {
+                    let mut link = File::dummy("软链接");
+                    link.attrs.permissions = Some(0o120777);
+                    link.attrs.size = Some(17);
+                    vec![link, File::dummy(".."), File::dummy("b")]
+                }
+                4 => vec![File::dummy("A")],
+                _ => return Err(StatusCode::Eof),
+            };
+            Ok(Name { id, files })
+        }
+
+        async fn close(&mut self, id: u32, handle: String) -> Result<Status, StatusCode> {
+            self.closes.fetch_add(1, Ordering::SeqCst);
+            if handle == "/broken-close" {
+                return Err(StatusCode::Failure);
+            }
+            Ok(Status {
+                id,
+                status_code: StatusCode::Ok,
+                error_message: String::new(),
+                language_tag: String::new(),
+            })
+        }
+    }
+
+    async fn metadata_session(handler: DirectoryServer) -> Arc<MetadataSession> {
+        let (client, peer) = tokio::io::duplex(64 * 1024);
+        server::run(peer, handler).await;
+        let mut raw = RawSftpSession::new(client);
+        raw.init().await.unwrap();
+        raw.set_limits(russh_sftp::client::rawsession::Limits {
+            open_handles: Some(1),
+            ..Default::default()
+        });
+        Arc::new(MetadataSession::new(
+            raw,
+            #[cfg(target_os = "android")]
+            None,
+        ))
+    }
+
+    #[tokio::test]
+    async fn shared_listing_matches_high_level_page_order_paths_and_attributes() {
+        let old = connect(DirectoryServer::default()).await;
+        let shared = metadata_session(DirectoryServer::default()).await;
+        for path in ["", "/", "relative", "/trailing/"] {
+            let expected: Vec<_> = old
+                .read_dir(path)
+                .await
+                .unwrap()
+                .map(|e| {
+                    (
+                        e.path(),
+                        e.file_name(),
+                        e.metadata().permissions,
+                        e.metadata().size,
+                    )
+                })
+                .collect();
+            let result: Vec<_> = shared
+                .read_dir(path)
+                .await
+                .unwrap()
+                .map(|e| {
+                    let path = e.path();
+                    let (name, meta) = e.into_parts();
+                    (path, name, meta.permissions, meta.size)
+                })
+                .collect();
+            assert_eq!(result, expected);
+            assert_eq!(
+                result.iter().map(|e| e.1.as_str()).collect::<Vec<_>>(),
+                ["A", "软链接", "b", "a", ".hidden"]
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn refused_page_returns_no_partial_directory_and_releases_handle() {
+        let shared = metadata_session(DirectoryServer::default()).await;
+        let error = shared.read_dir("/refused").await.err().unwrap();
+        assert!(
+            matches!(error, SftpError::Status(s) if s.status_code == StatusCode::PermissionDenied)
+        );
+        assert!(shared.reusable());
+        assert_eq!(shared.read_dir("/").await.unwrap().count(), 5);
+        let error = shared.read_dir("/broken-close").await.err().unwrap();
+        assert!(matches!(error, SftpError::Status(s) if s.status_code == StatusCode::Failure));
+        assert!(!shared.reusable());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn timed_out_page_is_reported_before_close_and_other_requests_can_finish() {
+        let closes = Arc::new(AtomicUsize::new(0));
+        let shared = metadata_session(DirectoryServer {
+            closes: closes.clone(),
+            ..Default::default()
+        })
+        .await;
+        shared.raw.set_timeout(1);
+        let other = shared.clone();
+        let stat = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(750)).await;
+            other.metadata("/").await
+        });
+        let started = Instant::now();
+        let error = shared.read_dir("/stalled").await.err().unwrap();
+        assert!(matches!(error, SftpError::Timeout));
+        assert!(!shared.reusable());
+        assert!(
+            started.elapsed() < Duration::from_millis(1500),
+            "不能再等 CLOSE"
+        );
+        assert_eq!(closes.load(Ordering::SeqCst), 0);
+        // 服务器恢复时，同一会话上已经发出的 STAT 仍可收到服务端的正常答复。
+        assert!(
+            matches!(stat.await.unwrap(), Err(SftpError::Status(s)) if s.status_code == StatusCode::OpUnsupported)
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        assert_eq!(closes.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn cancelling_during_opendir_still_pairs_the_returned_handle_with_close() {
+        let (started, opened) = oneshot::channel();
+        let (resume, proceed) = oneshot::channel();
+        let closes = Arc::new(AtomicUsize::new(0));
+        let shared = metadata_session(DirectoryServer {
+            opening: Some((started, proceed)),
+            closes: closes.clone(),
+            ..Default::default()
+        })
+        .await;
+        let reader = shared.clone();
+        let task = tokio::spawn(async move {
+            let _ = reader.read_dir("/").await;
+        });
+        opened.await.unwrap();
+        task.abort();
+        assert!(task.await.unwrap_err().is_cancelled());
+        resume.send(()).unwrap();
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        assert_eq!(closes.load(Ordering::SeqCst), 1);
+        assert_eq!(shared.read_dir("/").await.unwrap().count(), 5);
     }
 
     #[tokio::test(start_paused = true)]

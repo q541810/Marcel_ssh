@@ -43,7 +43,7 @@ use crate::ssh::sftp_atomic::SftpSession;
 use async_trait::async_trait;
 use parking_lot::Mutex as PlMutex;
 use russh_sftp::client::error::Error as SftpError;
-use russh_sftp::protocol::{OpenFlags, StatusCode};
+use russh_sftp::protocol::{FileAttributes, OpenFlags, StatusCode};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::{oneshot, watch, Mutex, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use tokio::time::Instant;
@@ -53,7 +53,7 @@ use crate::config::connections::ConnectionStore;
 use crate::data::JsonStore;
 use crate::error::AppError;
 use crate::ssh::connection::SshManager;
-use crate::ssh::sftp_shared::session_unusable;
+use crate::ssh::sftp_shared::{session_unusable, MetadataSession};
 
 mod batch;
 mod notifications;
@@ -197,14 +197,17 @@ fn is_no_such_file(e: &SftpError) -> bool {
 /// `err` 是不是「路径不存在」。规范里是 `NoSuchFile`，但个别服务器把打开 / 列出不存在的路径报成
 /// 笼统的 `Failure`——所以非 `NoSuchFile` 的服务器拒绝要再 `lstat` 确认一次，真不存在才算不存在
 /// （没权限、会话坏了都不算，免得把真问题吞成「空目录」）。
-async fn confirmed_missing(sftp: &SftpSession, path: &str, err: &SftpError) -> bool {
+async fn confirmed_missing(
+    err: &SftpError,
+    lstat: impl Future<Output = Result<FileAttributes, SftpError>>,
+) -> bool {
     if is_no_such_file(err) {
         return true;
     }
     if session_unusable(err) {
         return false;
     }
-    matches!(sftp.symlink_metadata(path).await, Err(e) if is_no_such_file(&e))
+    matches!(lstat.await, Err(e) if is_no_such_file(&e))
 }
 
 /// SFTP 请求失败 → `Fail`。「会话不可用」的判据复用 `session_unusable`（`ssh::sftp_shared`，有
@@ -362,7 +365,9 @@ impl Session {
         tokio::spawn(async move {
             let (_permit, mut file) = match self.open_file(&sftp, &path, OpenFlags::READ).await {
                 Ok(f) => f,
-                Err(e) if confirmed_missing(&sftp, &path, &e).await => return Ok(None),
+                Err(e) if confirmed_missing(&e, sftp.symlink_metadata(&path)).await => {
+                    return Ok(None)
+                }
                 Err(e) => return Err(sftp_fail(e, "读取文件")),
             };
             let mut buf = Vec::with_capacity(
@@ -684,7 +689,7 @@ async fn commit_replace(sftp: &SftpSession, tmp: &str, target: &str) -> Result<(
 }
 
 /// 递归删除 `path`（文件 / 符号链接只删它本身，**不跟随链接**；目录连内容一起删）。不存在 = 成功。
-async fn remove_tree(sftp: &SftpSession, path: &str) -> Result<(), SftpError> {
+async fn remove_tree(sftp: &Arc<MetadataSession>, path: &str) -> Result<(), SftpError> {
     let meta = match sftp.symlink_metadata(path).await {
         Ok(m) => m,
         Err(e) if is_no_such_file(&e) => return Ok(()),
@@ -837,11 +842,10 @@ impl SyncStorage for SftpStorage {
                                     Ok(entries) => Ok(Some(
                                         entries
                                             .filter_map(|e| {
-                                                let name = e.file_name();
+                                                let (name, meta) = e.into_parts();
                                                 if is_hidden_name(&name) {
                                                     return None;
                                                 }
-                                                let meta = e.metadata();
                                                 let is_dir = meta.is_dir();
                                                 Some(RemoteEntry {
                                                     name,
@@ -856,7 +860,12 @@ impl SyncStorage for SftpStorage {
                                             .collect::<Vec<_>>(),
                                     )),
                                     // 目录不存在 → 空（规格约定）
-                                    Err(e) if confirmed_missing(&sftp, &abs, &e).await => Ok(None),
+                                    Err(e)
+                                        if confirmed_missing(&e, sftp.symlink_metadata(&abs))
+                                            .await =>
+                                    {
+                                        Ok(None)
+                                    }
                                     Err(e) => Err(e),
                                 }
                             }

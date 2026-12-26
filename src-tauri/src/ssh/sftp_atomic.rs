@@ -28,6 +28,21 @@ fn mounted_rename(from: &str, to: &str) -> bool {
 }
 
 #[cfg(target_os = "android")]
+pub(super) async fn rename_on_mount(
+    mount: Option<&crate::linux_runtime::PhoneMount>,
+    from: &str,
+    to: &str,
+) -> Option<Result<(), russh_sftp::client::error::Error>> {
+    let mount = mount.filter(|_| mounted_rename(from, to))?;
+    Some(
+        mount
+            .rename(from, to)
+            .await
+            .map_err(|e| russh_sftp::client::error::Error::UnexpectedBehavior(e.to_string())),
+    )
+}
+
+#[cfg(target_os = "android")]
 impl SftpSession {
     pub async fn rename(
         &self,
@@ -35,12 +50,8 @@ impl SftpSession {
         to: impl Into<String>,
     ) -> Result<(), russh_sftp::client::error::Error> {
         let (from, to) = (from.into(), to.into());
-        if let Some(mount) = &self.mount {
-            if mounted_rename(&from, &to) {
-                return mount.rename(&from, &to).await.map_err(|e| {
-                    russh_sftp::client::error::Error::UnexpectedBehavior(e.to_string())
-                });
-            }
+        if let Some(result) = rename_on_mount(self.mount.as_ref(), &from, &to).await {
+            return result;
         }
         self.inner.rename(from, to).await
     }

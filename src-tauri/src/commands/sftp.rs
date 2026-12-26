@@ -17,7 +17,8 @@ use crate::ssh::sftp_atomic::{
     MAX_READ_FILE_BYTES,
 };
 use crate::ssh::sftp_transfer::{
-    read_editor_contents, stream_download_single_file, stream_to_document, stream_upload_single_file,
+    read_editor_contents, stream_download_single_file, stream_to_document,
+    stream_upload_single_file,
 };
 use crate::util::{is_content_uri, shell_escape, validate_local_path, validate_sftp_remote_path};
 use crate::AppState;
@@ -126,12 +127,12 @@ pub async fn sftp_list_dir(
         .with_shared_sftp(&session_id, |sftp| {
             let path = path.clone();
             async move {
-                let mut dir = sftp.read_dir(&path).await?;
+                let dir = sftp.read_dir(&path).await?;
                 let mut entries = Vec::new();
-                while let Some(entry) = dir.next() {
-                    let metadata = entry.metadata();
+                for entry in dir {
+                    let (name, metadata) = entry.into_parts();
                     entries.push(FileEntry {
-                        name: entry.file_name(),
+                        name,
                         is_dir: metadata.is_dir(),
                         is_file: metadata.is_regular(),
                         is_symlink: metadata.is_symlink(),
@@ -161,14 +162,6 @@ pub async fn sftp_mkdir(
         })
         .await?
         .map_err(|e| AppError::Ssh(format!("创建目录失败: {}", e)))
-}
-
-// 只发一条 REMOVE，保留原始错误供共享会话判断请求是否已经发出。
-async fn sftp_remove_file(
-    sftp: &russh_sftp::client::SftpSession,
-    path: &str,
-) -> Result<(), SftpError> {
-    sftp.remove_file(path).await
 }
 
 fn remove_file_error(error: SftpError) -> AppError {
@@ -210,9 +203,7 @@ async fn sftp_remove_recursive(
             .await
             .map_err(|e| AppError::Ssh(format!("删除目录失败: {}", e)))?;
     } else {
-        sftp_remove_file(sftp, path)
-            .await
-            .map_err(remove_file_error)?;
+        sftp.remove_file(path).await.map_err(remove_file_error)?;
     }
     Ok(())
 }
@@ -265,9 +256,10 @@ async fn remove_entry(
         return sftp_remove_tree(&sftp, &path, true).await;
     }
     let path = path.as_str();
-    ssh.with_shared_sftp(session_id, |sftp| async move {
-        sftp_remove_file(&sftp, path).await
-    })
+    ssh.with_shared_sftp(
+        session_id,
+        |sftp| async move { sftp.remove_file(path).await },
+    )
     .await?
     .map_err(remove_file_error)
 }

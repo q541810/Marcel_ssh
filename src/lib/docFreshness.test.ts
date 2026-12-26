@@ -57,6 +57,10 @@ const STALE_PHRASES: { pattern: RegExp; current: string }[] = [
     current: '文件页的「下载」适用于服务器和 Debian。本机 Linux 也支持用其他应用直接打开普通文件。',
   },
   {
+    pattern: /粘贴和传输都使用.*sftp_atomic::SftpSession/,
+    current: '共享元数据会话和独占传输会话都通过 sftp_atomic 识别手机挂载并分流改名。',
+  },
+  {
     pattern: /手机共享文件须用 user_pick=true|不能操作远端服务器或直接访问手机共享存储|直接点「新建」仍然添加 SSH 连接|在服务器的文件页下载，选/,
     current: 'Android 可单独开启手机互传目录，其他手机文档仍由用户选择。文件页按位置复制，新建菜单可选本机 Linux。',
   },
