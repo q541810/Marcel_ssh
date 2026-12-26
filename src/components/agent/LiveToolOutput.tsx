@@ -1,6 +1,6 @@
-import { memo, useRef } from 'react';
+import { memo, useRef, type ReactElement } from 'react';
 import {
-  advanceSegments, emptySegments, type LiveSegments, type OutputPage,
+  advanceSegments, detach, emptySegments, SEGMENT_CHARS, type LiveSegments, type OutputPage,
 } from '@/lib/liveOutputSegments';
 import { highlightPlainText } from './historyHighlight';
 
@@ -9,8 +9,8 @@ import { highlightPlainText } from './historyHighlight';
  *
  * 文字原样、全量显示，和直接渲染 `{text}` 看起来一模一样（贴底跟随、上翻、选中复制
  * 都不变）；区别只在内部：输出按换行切成若干块，已封口的块被 memo 住不再重排，
- * 每帧只有最后一块跟着新输出增长。这样重排代价只跟「这一帧新到的量」有关，不再
- * 随已累计的总量线性变慢。分段规则与取舍见 `lib/liveOutputSegments.ts`。
+ * 每帧只有最后一块跟着新输出增长。极长的单行在显示时再切成行内片段，存储仍只
+ * 在换行后封页。分段规则与取舍见 `lib/liveOutputSegments.ts`。
  *
  * 已分页时 text 是活动尾段；收到整串文本时仍可在这里增量分段。
  */
@@ -30,23 +30,59 @@ function LiveToolOutput({ text, pages, searchKeyword }: {
   }
   const sealed = pages ?? segmentsRef.current.sealed;
   const tail = pages ? text : segmentsRef.current.tail;
-  return (
-    <>
-      {sealed.map((segment, index) => (
-        <SealedSegment key={index} page={segment} searchKeyword={searchKeyword} />
-      ))}
-      {tail !== '' && <span className="block">{highlightPlainText(tail, searchKeyword)}</span>}
-    </>
-  );
+  // 尾段收到换行成为封页后，复用原来的节点和其中已稳定的选区。
+  const segments = tail ? [...sealed, tail] : sealed;
+  return segments.map((segment, index) => (
+    <OutputSegment key={index} page={segment} searchKeyword={searchKeyword} />
+  ));
 }
 
-/** 已封口的一块：引用不变时 React 直接跳过。 */
-const SealedSegment = memo(function SealedSegment({ page, searchKeyword }: {
+/** 已封口的页引用不变时 React 直接跳过。 */
+const OutputSegment = memo(function OutputSegment({ page, searchKeyword }: {
   page: OutputPage | string;
   searchKeyword?: string;
 }) {
   const text = typeof page === 'string' ? page : page.read();
-  return <span className="block">{highlightPlainText(text, searchKeyword)}</span>;
+  // 搜索按整段匹配，关键词可以跨越任意行内分界。
+  return (
+    <span className="block">
+      {searchKeyword ? highlightPlainText(text, searchKeyword) : renderLongLine(text)}
+    </span>
+  );
 });
+
+function renderLongLine(text: string) {
+  if (text.length <= SEGMENT_CHARS) return text;
+  // 一页可能先有很多短行。仅最后那条超长行需要切分。
+  let boundary = text.lastIndexOf('\n', SEGMENT_CHARS - 1) + 1 + SEGMENT_CHARS;
+  const safePair = /[ -~\u4e00-\u9fff]{2}/g;
+  const parts: ReactElement[] = [];
+  let start = 0;
+  while (boundary < text.length) {
+    // 只在相邻可打印 ASCII / 基本汉字之间切，绕过组合符、连写文字、ZWJ 表情和 CRLF。
+    safePair.lastIndex = boundary - 1;
+    const match = safePair.exec(text);
+    if (!match) break;
+    const end = match.index + 1;
+    parts.push(<InlinePart key={start} text={text.slice(start, end)} index={parts.length} />);
+    start = end;
+    boundary = start + SEGMENT_CHARS;
+  }
+  if (!parts.length) return text;
+  parts.push(<InlinePart key={start} text={text.slice(start)} index={parts.length} />);
+  return parts;
+}
+
+function InlinePart({ text, index }: { text: string; index: number }) {
+  // React 会保留首次写入 DOM 的相同字符串。满片即使还在末尾也可能从此不变，
+  // 需当场脱离整串，每片只复制一次。不要 memo 这里的 slice 或把它放进依赖数组。
+  const stable = useRef('');
+  if (text.length < SEGMENT_CHARS) stable.current = '';
+  else if (stable.current !== text) stable.current = detach(text);
+  // Chromium 会把同字体的相邻 span 合起来重新排版。这里没有启用小型大写字母，
+  // 交替关闭其合成选项只隔离重排。保持 inline 让原生查找、选择和制表位跨片连续。
+  const style = index % 2 ? { fontSynthesisSmallCaps: 'none' as const } : undefined;
+  return <span style={style}>{stable.current || text}</span>;
+}
 
 export default LiveToolOutput;
