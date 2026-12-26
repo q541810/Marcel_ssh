@@ -143,6 +143,9 @@ function joinBackgroundText(terminal: XTerm): number | undefined {
 
 class TerminalInstanceManager {
   private instances = new Map<string, TerminalInstance>();
+  private webglReady = false;
+  // 探测成功后真正装插件仍可能失败。只跟踪这一个 xterm，不能沿用到休眠后的新实例。
+  private webglOptionsChanged = new WeakMap<XTerm, () => boolean>();
   private copyCallback: CopyCallback | null = null;
   private pasteConfirm: PasteConfirmState = null;
   private pasteConfirmListeners: PasteConfirmListener[] = [];
@@ -197,6 +200,7 @@ class TerminalInstanceManager {
       terminal.options.lineHeight = next.lineHeight ?? 1;
       terminal.options.fontFamily = next.fontFamily;
       terminal.options.theme = next.theme;
+      this.webglOptionsChanged.get(terminal)?.();
     }
   }
 
@@ -436,6 +440,37 @@ class TerminalInstanceManager {
     instance.mountDisposers.push(() => subscriptions.forEach((sub) => sub.dispose()));
   }
 
+  /**
+   * addon-webgl 0.18 在请求 WebGL2 之前就订阅选项，此时失败无法彻底卸载。
+   * 之后仅断线禁用输入就能让图集缓存和闪烁计时器留住整份回滚。
+   * 桌面首次挂载前用相同属性探测，立即释放，只记成功，后续终端仍可重试。
+   */
+  private createWebglRenderer(): WebglAddon | null {
+    if (!this.webglReady) {
+      const canvas = document.createElement('canvas');
+      canvas.width = canvas.height = 1;
+      const gl = canvas.getContext('webgl2', { antialias: false, depth: false });
+      if (!gl) return null;
+      gl.getExtension('WEBGL_lose_context')?.loseContext();
+      this.webglReady = true;
+    }
+    return new WebglAddon();
+  }
+
+  private trackFailedWebgl(instance: TerminalInstance, terminal: XTerm) {
+    // 除应用的输入和外观设置，远端也可以修改光标和换行模式。
+    const keys = [
+      'disableStdin', 'fontSize', 'lineHeight', 'fontFamily', 'theme',
+      'cursorBlink', 'cursorStyle', 'convertEol',
+    ] as const;
+    const initial = keys.map((key) => terminal.options[key]);
+    let changed = false;
+    const check = () => (changed ||= keys.some((key, i) => terminal.options[key] !== initial[i]));
+    this.webglOptionsChanged.set(terminal, check);
+    const parsed = terminal.onWriteParsed(check);
+    instance.mountDisposers.push(() => parsed.dispose());
+  }
+
   /** 画布跟随可见性，输入和输出跟随终端。后台唤醒消化积压时不创建画布。 */
   private ensureRenderer(instance: TerminalInstance) {
     const terminal = instance.terminal;
@@ -446,33 +481,41 @@ class TerminalInstanceManager {
       instance.backgroundJoiner = undefined;
     }
     try {
-      const renderer = instance.surface?.createRenderer() ?? new WebglAddon();
-      instance.renderer = renderer;
-      terminal.loadAddon(renderer);
-      renderer.onContextLoss?.(() => {
-        if (instance.renderer !== renderer) return;
-        this.releaseRenderer(instance);
-        instance.renderer = null;
-      });
-    } catch (err) {
-      // 无 WebGL2 时，半初始化的插件已订阅选项。此时改光标会让旧终端进入图集缓存。
-      this.releaseRenderer(instance, false);
-      instance.renderer = null;
-      if (joiner !== undefined) {
-        // 画布重装失败才会沿用后台 DOM。xterm 5.5 要等恢复可见后才重绘，
-        // 先让合绘文本沿用行的默认字距，避免首帧把整段宽度当成每个字的间距。
-        const spans = terminal.element?.querySelectorAll<HTMLElement>(
-          ':scope > .xterm-screen > .xterm-rows > div > span[style]',
-        );
-        spans?.forEach((span) => {
-          const text = span.firstChild;
-          if (text instanceof Text && text === span.lastChild && text.length > 1) {
-            span.style.removeProperty('letter-spacing');
-          }
+      const renderer = instance.surface ? instance.surface.createRenderer() : this.createWebglRenderer();
+      if (renderer) {
+        instance.renderer = renderer;
+        terminal.loadAddon(renderer);
+        renderer.onContextLoss?.(() => {
+          if (instance.renderer !== renderer) return;
+          if (!instance.surface) this.webglReady = false;
+          this.releaseRenderer(instance);
+          instance.renderer = null;
         });
-        terminal.refresh(0, terminal.rows - 1);
+        return;
       }
+    } catch (err) {
+      // 探测成功后也可能临时拿不到上下文。半初始化时不再改动光标选项。
+      if (!instance.surface) {
+        this.webglReady = false;
+        if (instance.renderer) this.trackFailedWebgl(instance, terminal);
+      }
+      this.releaseRenderer(instance, false);
       console.warn('Terminal renderer unavailable, using the default renderer:', err);
+    }
+    instance.renderer = null;
+    if (joiner !== undefined) {
+      // 画布重装失败才会沿用后台 DOM。xterm 5.5 要等恢复可见后才重绘，
+      // 先让合绘文本沿用行的默认字距，避免首帧把整段宽度当成每个字的间距。
+      const spans = terminal.element?.querySelectorAll<HTMLElement>(
+        ':scope > .xterm-screen > .xterm-rows > div > span[style]',
+      );
+      spans?.forEach((span) => {
+        const text = span.firstChild;
+        if (text instanceof Text && text === span.lastChild && text.length > 1) {
+          span.style.removeProperty('letter-spacing');
+        }
+      });
+      terminal.refresh(0, terminal.rows - 1);
     }
   }
 
@@ -518,6 +561,17 @@ class TerminalInstanceManager {
     instance.terminal = null;
     instance.fitAddon = null;
     instance.serializeAddon = null;
+    // 此时快照已完成、输入已解绑。改过选项的半初始化插件可能已经缓存了终端，
+    // 先停掉计时器并丢弃旧缓冲。未改过的不能碰，否则反而会把它放进图集缓存。
+    if (terminal && this.webglOptionsChanged.get(terminal)?.()) {
+      this.webglOptionsChanged.delete(terminal);
+      try {
+        terminal.options.cursorBlink = false;
+        terminal.reset();
+      } catch {
+        // 清理失败也要继续 dispose。
+      }
+    }
     try {
       terminal?.dispose();
     } catch {
@@ -875,6 +929,7 @@ class TerminalInstanceManager {
     if (!instance.terminal) return; // 休眠中：记下来，重建时恢复
     try {
       instance.terminal.options.disableStdin = instance.stdinDisabled;
+      this.webglOptionsChanged.get(instance.terminal)?.();
     } catch {
       // Instance may be mid-dispose
     }

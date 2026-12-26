@@ -78,6 +78,7 @@ const h = vi.hoisted(() => {
     onData() {
       return { dispose() {} };
     }
+    onWriteParsed = vi.fn((_listener: () => void) => ({ dispose: vi.fn() }));
     attachCustomKeyEventHandler() {}
     refresh() {}
     focus() {}
@@ -171,6 +172,13 @@ beforeEach(() => {
   FakeTerminal.all.length = 0;
   h.handlers.clear();
   h.unsubscribed.length = 0;
+  vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockReturnValue({
+    getExtension: () => null,
+  } as unknown as WebGL2RenderingContext);
+});
+
+afterEach(() => {
+  vi.mocked(HTMLCanvasElement.prototype.getContext).mockRestore();
 });
 
 describe('休眠', () => {
@@ -562,10 +570,58 @@ describe('定时扫描', () => {
     expect(lastTerm().content).toBe('beforeafter');
   });
 
+  it('WebGL2 不可用时跳过插件，失联重连保留原终端，新终端可重试且只探测到成功为止', async () => {
+    const first = mgr.create('first');
+    mgr.setVisible('first', true);
+    if (!(first.renderer instanceof h.Inert)) throw new Error('未挂载 WebGL');
+    first.renderer.loseContext!();
+    const loseContext = vi.fn();
+    const getExtension = vi.fn(() => ({ loseContext }));
+    const probe = vi.mocked(HTMLCanvasElement.prototype.getContext).mockClear()
+      .mockReturnValueOnce(null)
+      .mockReturnValueOnce({ getExtension } as unknown as WebGL2RenderingContext);
+
+    const inst = mgr.create('offline');
+    const terminal = lastTerm();
+    const load = vi.spyOn(terminal, 'loadAddon');
+    const reset = vi.spyOn(terminal, 'reset');
+    expect(probe).not.toHaveBeenCalled();
+    mgr.setVisible('offline', true);
+    mgr.showDisconnectBanner('offline', 'disconnected', '网络中断');
+    expect(terminal.options.disableStdin).toBe(true);
+    mgr.prepareReconnect('offline');
+    mgr.onReconnected('offline');
+    mgr.setVisible('offline', true);
+    await settle();
+    expect(inst.renderer).toBeNull();
+    expect(inst.terminal).toBe(terminal);
+    expect(terminal.options.disableStdin).toBe(false);
+    expect(terminal.content).toContain('网络中断');
+    expect(load).not.toHaveBeenCalled();
+    expect(probe).toHaveBeenCalledOnce();
+    mgr.destroy('offline');
+    expect(reset).not.toHaveBeenCalled();
+    expect(terminal.disposed).toBe(true);
+
+    const online = mgr.create('online');
+    const activate = vi.spyOn(lastTerm(), 'loadAddon');
+    mgr.setVisible('online', true);
+    expect(online.renderer).toBeInstanceOf(h.Inert);
+    expect(probe).toHaveBeenCalledWith('webgl2', { antialias: false, depth: false });
+    expect(probe.mock.contexts[1]).toMatchObject({ width: 1, height: 1 });
+    expect(getExtension).toHaveBeenCalledWith('WEBGL_lose_context');
+    expect(loseContext).toHaveBeenCalledOnce();
+    expect(loseContext.mock.invocationCallOrder[0]).toBeLessThan(activate.mock.invocationCallOrder[0]);
+    mgr.create('next');
+    mgr.setVisible('next', true);
+    expect(probe).toHaveBeenCalledTimes(2);
+  });
+
   it('WebGL 初始化失败时直接回退，不触发半初始化渲染器的光标选项监听', () => {
     const inst = mgr.create('no-webgl');
     const terminal = lastTerm();
     const changed = vi.fn();
+    const reset = vi.spyOn(terminal, 'reset');
     Object.defineProperty(terminal.options, 'cursorBlink', { get: () => true, set: changed });
     vi.spyOn(terminal, 'loadAddon').mockImplementationOnce(() => {
       throw new Error('WebGL2 not supported');
@@ -574,9 +630,66 @@ describe('定时扫描', () => {
     try {
       mgr.setVisible('no-webgl', true);
       expect(inst.renderer).toBeNull();
+      mgr.setStdinEnabled('no-webgl', true);
       getTerminalSessionView()!.release('no-webgl');
       expect(changed).not.toHaveBeenCalled();
+      expect(reset).not.toHaveBeenCalled();
       expect(terminal.disposed).toBe(true);
+      const probe = vi.mocked(HTMLCanvasElement.prototype.getContext).mockClear().mockReturnValueOnce(null);
+      const next = mgr.create('next');
+      mgr.setVisible('next', true);
+      expect(probe).toHaveBeenCalledOnce();
+      expect(next.renderer).toBeNull();
+    } finally {
+      warn.mockRestore();
+    }
+  });
+
+  it.each(['重连', '字号', '远端修改光标'])('WebGL 装配失败后%s，快照完成并解绑输入才清理旧回滚', async (change) => {
+    const id = 'fallback';
+    const inst = mgr.create(id);
+    const terminal = lastTerm();
+    const reset = vi.spyOn(terminal, 'reset');
+    const stopInput = vi.spyOn(inst.onDataDisposable!, 'dispose');
+    const fail = () => { throw new Error('context unavailable'); };
+    vi.spyOn(terminal, 'loadAddon').mockImplementationOnce(fail);
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    try {
+      mgr.setVisible(id, true);
+      emit(id, 'history');
+      if (change === '重连') {
+        mgr.prepareReconnect(id);
+        mgr.onReconnected(id);
+      } else if (change === '远端修改光标') {
+        terminal.options.cursorStyle = 'bar';
+        terminal.onWriteParsed.mock.calls[0][0]();
+        terminal.options.cursorStyle = 'block';
+      } else {
+        mgr.applyAppearance({
+          fontSize: Number(terminal.options.fontSize) + 1,
+          fontFamily: terminal.options.fontFamily as string,
+          theme: terminal.options.theme as object,
+        });
+      }
+      expect(reset).not.toHaveBeenCalled();
+      mgr.setVisible(id, false);
+      const sleep = mgr.hibernate(id);
+      emit(id, 'pending');
+      expect(await sleep).toBe(true);
+      expect(reset).toHaveBeenCalledOnce();
+      expect(terminal.onWriteParsed.mock.results[0].value.dispose).toHaveBeenCalledOnce();
+      expect(stopInput.mock.invocationCallOrder[0]).toBeLessThan(reset.mock.invocationCallOrder[0]);
+      expect(terminal.options.cursorBlink).toBe(false);
+      await mgr.wake(id);
+      const restored = lastTerm();
+      const resetRestored = vi.spyOn(restored, 'reset');
+      vi.spyOn(restored, 'loadAddon').mockImplementationOnce(fail);
+      mgr.setVisible(id, true);
+      await settle();
+      expect(restored.content).toBe('historypending');
+      expect(restored.options.cursorBlink).toBe(true);
+      mgr.destroy(id);
+      expect(resetRestored).not.toHaveBeenCalled();
     } finally {
       warn.mockRestore();
     }
@@ -750,6 +863,7 @@ describe('定时扫描', () => {
     const dispose = vi.fn();
     const createRenderer = vi.fn(() => ({ activate: vi.fn(), dispose, clearTextureAtlas: vi.fn() }));
     const inst = mgr.create('phone', { createRenderer, mount });
+    const probe = vi.mocked(HTMLCanvasElement.prototype.getContext);
     expect(createRenderer).not.toHaveBeenCalled();
     mgr.setVisible('phone', true);
     mgr.setVisible('phone', false);
@@ -762,6 +876,7 @@ describe('定时扫描', () => {
     expect(createRenderer).toHaveBeenCalledTimes(2);
     expect(lastTerm().deregisterCharacterJoiner).toHaveBeenCalledOnce();
     expect(mount).toHaveBeenCalledOnce();
+    expect(probe).not.toHaveBeenCalled();
     getTerminalSessionView()!.release('phone');
     expect(dispose).toHaveBeenCalledTimes(2);
     expect(cleanup).toHaveBeenCalledOnce();
