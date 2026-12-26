@@ -4,6 +4,8 @@ use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
 use std::collections::HashSet;
 
+use super::responses::ImageRequestBuffer;
+
 pub(super) type Key = [u8; 32];
 
 pub(super) fn digest(value: impl Serialize) -> Key {
@@ -181,11 +183,16 @@ impl Frame {
             options.insert("generate".into(), json!(false));
         }
         let count = items.len();
-        let payload = serde_json::to_string(&Create {
+        let create = Create {
             options: &options,
             input: items,
-        })
-        .expect("JSON request");
+        };
+        // 续传时旧图只参与前缀核对，不为未发送的历史预留空间。
+        let payload = match ImageRequestBuffer::for_input(tail) {
+            Some(buffer) => String::from_utf8(buffer.encode(&create).expect("JSON request"))
+                .expect("JSON is UTF-8"),
+            None => serde_json::to_string(&create).expect("JSON request"),
+        };
         Self {
             payload,
             delta: anchor.is_some(),
@@ -226,5 +233,40 @@ impl Frame {
             options: self.options,
             catalog: self.catalog,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_sent_images_reserve_space_but_all_images_still_affect_resume() {
+        let mut body = json!({
+            "model": "m", "stream": true, "store": false, "prompt_cache_key": "cache",
+            "input": [{"type":"function_call_output","call_id":"c","output":[
+                {"type":"input_image","image_url":"A".repeat(2 * 1024 * 1024)}
+            ]}]
+        });
+        let first = Frame::prepare(&body, None, false, false);
+        assert!(first.payload.capacity() < 3 * 1024 * 1024);
+        let previous = first.complete("first".into(), &[]);
+        let empty = Frame::prepare(&body, Some(&previous), false, false);
+        assert!(empty.delta && empty.payload.capacity() < 4096);
+        let sent: Value = serde_json::from_str(&empty.payload).unwrap();
+        assert_eq!(sent["input"], json!([]));
+        assert_eq!(sent["prompt_cache_key"], "cache");
+        assert_eq!(sent["previous_response_id"], "first");
+
+        // 同长度的图片变化也必须发完整请求。转义后的正文超出预留时仍逐字节保留。
+        body["input"][0]["output"][0]["image_url"] = Value::String("B".repeat(2 * 1024 * 1024));
+        body["input"].as_array_mut().unwrap().push(json!({
+            "role": "user", "content": "\n\"🙂\0".repeat(128 * 1024)
+        }));
+        let full = Frame::prepare(&body, Some(&previous), false, false);
+        assert!(!full.delta);
+        let sent: Value = serde_json::from_str(&full.payload).unwrap();
+        assert!(sent["input"] == body["input"]);
+        assert!(sent.get("previous_response_id").is_none());
     }
 }

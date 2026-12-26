@@ -166,7 +166,7 @@ impl OpenAiResponsesProvider {
                 body.as_object_mut().unwrap().remove("prompt_cache_key");
             }
         }
-        let bytes = match serde_json::to_vec(&body) {
+        let bytes = match http_body_bytes(&body) {
             Ok(bytes) => bytes,
             Err(e) => {
                 return (
@@ -319,7 +319,87 @@ pub(crate) fn build_request_body(
     drop_tickets: bool,
 ) -> Result<(Vec<u8>, TicketSources), serde_json::Error> {
     let (body, tickets) = request_plan(config, messages, tools, max_tokens, drop_tickets);
-    Ok((serde_json::to_vec(&body)?, tickets))
+    Ok((http_body_bytes(&body)?, tickets))
+}
+
+fn http_body_bytes(body: &Value) -> serde_json::Result<Vec<u8>> {
+    // extra_body 可能替换整个 input，按最终实际发送的内容估算。
+    let input = body["input"]
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or_default();
+    match ImageRequestBuffer::for_input(input) {
+        Some(buffer) => buffer.encode(body),
+        None => serde_json::to_vec(body),
+    }
+}
+
+/// 大图常由 JSON 编码器一次整段写入，紧跟的引号就会让普通 Vec 的容量翻倍。
+/// 只读取字符串长度，不扫描正文或另做一次编码。小请求仍走 serde_json 默认路径。
+pub(super) struct ImageRequestBuffer {
+    bytes: Vec<u8>,
+    images: usize,
+}
+
+impl ImageRequestBuffer {
+    pub(super) fn for_input(input: &[Value]) -> Option<Self> {
+        let mut images = 0;
+        let mut text = 0;
+        for item in input {
+            let content = item
+                .get("content")
+                .or_else(|| item.get("output"))
+                .or_else(|| item.get("arguments"))
+                .or_else(|| item.get("encrypted_content"));
+            match content {
+                Some(Value::String(s)) => text += s.len(),
+                Some(Value::Array(parts)) => {
+                    for part in parts {
+                        if let Some(url) = part.get("image_url").and_then(Value::as_str) {
+                            images += url.len();
+                        } else if let Some(s) = part.get("text").and_then(Value::as_str) {
+                            text += s.len();
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        // 预留少量空间给字段名、转义和工具定义。估算只影响分配，不限制请求大小。
+        (images >= 1024 * 1024).then(|| Self {
+            bytes: Vec::with_capacity(images + text + text / 4 + 256 * 1024),
+            images,
+        })
+    }
+
+    pub(super) fn encode(mut self, request: &impl serde::Serialize) -> serde_json::Result<Vec<u8>> {
+        serde_json::to_writer(&mut self, request)?;
+        Ok(self.bytes)
+    }
+}
+
+impl std::io::Write for ImageRequestBuffer {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.write_all(bytes)?;
+        Ok(bytes.len())
+    }
+
+    // JSON 编码器会为每处转义调用 write_all。内存写入总能整段追加，无需循环尝试短写。
+    #[inline]
+    fn write_all(&mut self, bytes: &[u8]) -> std::io::Result<()> {
+        // 大量转义时只让非图片的空间翻倍，图片越大，越要避免小步扩容反复搬动它。
+        let capacity = self.bytes.capacity();
+        if bytes.len() > capacity - self.bytes.len() {
+            let growth = (capacity - self.images).max(capacity / 8);
+            self.bytes.reserve_exact(bytes.len() + growth);
+        }
+        self.bytes.extend_from_slice(bytes);
+        Ok(())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
 }
 
 /// 同一份未裁剪的请求同时供 HTTP、WebSocket 和回程票修复使用。
@@ -1098,8 +1178,9 @@ mod tests {
         let _guard = crate::image_store::test_lock();
         let dir = tempfile::tempdir().unwrap();
         crate::image_store::init(dir.path());
-        let path =
-            crate::image_store::save_image_bytes("wire-images", "msg", 0, b"GIF89a").unwrap();
+        let mut gif = b"GIF89a".to_vec();
+        gif.resize(gif.len() + 3 * 256 * 1024, 0);
+        let path = crate::image_store::save_image_bytes("wire-images", "msg", 0, &gif).unwrap();
         let mut cfg = config();
         cfg.vision = true;
         let mut user = LlmMessage::user("看图");
@@ -1112,7 +1193,8 @@ mod tests {
         empty.role = LlmRole::Tool;
         empty.tool_call_id = Some("other".into());
         let messages = [user, ticketed_assistant(&cfg, "row"), tool, empty];
-        let image = json!({"type":"input_image","image_url":"data:image/gif;base64,R0lGODlh"});
+        let url = format!("data:image/gif;base64,R0lGODlh{}", "A".repeat(1024 * 1024));
+        let image = json!({"type":"input_image","image_url":url});
         for repair in [false, true] {
             let mut input = vec![json!({"role":"user", "content":[
                 {"type":"input_text","text":"看图"}, image
@@ -1137,8 +1219,10 @@ mod tests {
             );
             input.push(json!({"type":"function_call_output","call_id":"other","output":""}));
             let expected = json!({"model":cfg.model,"input":input,"stream":true,"store":false});
-            let (bytes, _) = build_request_body(&cfg, &messages, &[], None, repair).unwrap();
+            let (bytes, tickets) = build_request_body(&cfg, &messages, &[], None, repair).unwrap();
             assert!(bytes == serde_json::to_vec(&expected).unwrap());
+            assert_eq!(tickets.db_ids.is_empty(), repair);
+            assert!(bytes.capacity() < 3 * 1024 * 1024);
         }
         crate::image_store::delete_conversation_images("wire-images");
     }
