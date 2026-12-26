@@ -54,6 +54,8 @@ fn is_dead_session_error(err: &AppError) -> bool {
         || msg.contains("SSH 连接已断开")
 }
 
+type KeyedLocks = TokioMutex<HashMap<String, Arc<TokioMutex<()>>>>;
+
 /// 外部调用执行器
 pub struct ExternalExecutor {
     /// 连接表。GUI 内启动 MCP 服务时要直接复用 `AppState.connection_store` 那一份
@@ -73,10 +75,10 @@ pub struct ExternalExecutor {
     sessions: TokioMutex<HashMap<String, String>>,
     /// 每 connection_id 一把建连锁。并发请求不能在同一个连接上各握手一次：
     /// 后写覆盖先写会让前一条会话从缓存里消失，收尾时漏关。
-    session_locks: TokioMutex<HashMap<String, Arc<TokioMutex<()>>>>,
+    session_locks: KeyedLocks,
     /// 同目标传输锁：同一远端文件/同一本地落点不许并发提交，避免临时文件
     /// 清理与 rename/回滚互相破坏。不同目标仍可并行。
-    target_locks: TokioMutex<HashMap<String, Arc<TokioMutex<()>>>>,
+    target_locks: KeyedLocks,
     /// 临时连接（`create_connection` 建的）的凭据，**只在内存**。
     ///
     /// 刻意不写系统密钥链：临时连接的语义就是「随进程生灭」，
@@ -226,15 +228,21 @@ impl ExternalExecutor {
     /// 复用规则：缓存里有、且 `SshManager` 里那一代会话仍在 → 直接用；
     /// 否则重新握手。会话死亡不需要调用方感知，这里透明重建。
     async fn ensure_session(&self, connection_id: &str) -> Result<String, AppError> {
-        let connect_lock = {
-            self.session_locks
-                .lock()
-                .await
-                .entry(connection_id.to_string())
-                .or_insert_with(|| Arc::new(TokioMutex::new(())))
-                .clone()
-        };
-        let _connect_guard = connect_lock.lock().await;
+        self.ensure_session_with_cancellable_wait(connection_id, None)
+            .await
+    }
+
+    async fn ensure_session_with_cancellable_wait(
+        &self,
+        connection_id: &str,
+        mut cancel: Option<&mut watch::Receiver<bool>>,
+    ) -> Result<String, AppError> {
+        let _connect_guard = Self::keyed_guard(
+            &self.session_locks,
+            connection_id.to_string(),
+            cancel.as_deref_mut(),
+        )
+        .await?;
 
         // 拿到本连接的锁后二次检查：另一路并发请求可能刚建好。
         {
@@ -247,7 +255,10 @@ impl ExternalExecutor {
             }
         }
 
+        // 查缓存和取凭据也可能等待。握手一旦开始，必须等它完成并登记会话。
+        Self::check_cancelled(cancel.as_deref())?;
         let config = self.build_connection_config(connection_id).await?;
+        Self::check_cancelled(cancel.as_deref())?;
         let session_id = self.ssh_manager.connect_headless(config).await?;
 
         log::info!(
@@ -265,16 +276,36 @@ impl ExternalExecutor {
         Ok(session_id)
     }
 
-    async fn target_guard(&self, key: String) -> tokio::sync::OwnedMutexGuard<()> {
-        let lock = {
-            self.target_locks
-                .lock()
-                .await
-                .entry(key)
-                .or_insert_with(|| Arc::new(TokioMutex::new(())))
-                .clone()
+    fn check_cancelled(cancel: Option<&watch::Receiver<bool>>) -> Result<(), AppError> {
+        if cancel.is_some_and(|rx| *rx.borrow()) {
+            return Err(AppError::Cancelled("请求已取消".into()));
+        }
+        Ok(())
+    }
+
+    /// 只在排队时竞争取消信号，建连和写入各自负责收尾。
+    async fn keyed_guard(
+        locks: &KeyedLocks,
+        key: String,
+        cancel: Option<&mut watch::Receiver<bool>>,
+    ) -> Result<tokio::sync::OwnedMutexGuard<()>, AppError> {
+        let acquire = async {
+            let lock = locks.lock().await.entry(key).or_default().clone();
+            lock.lock_owned().await
         };
-        lock.lock_owned().await
+        let Some(cancel) = cancel else {
+            return Ok(acquire.await);
+        };
+        // 关停时晚登记的传输可能在首次轮询前就已取消。锁同时可用时也优先取消。
+        let guard = tokio::select! {
+            biased;
+            _ = cancel.wait_for(|cancelled| *cancelled) => {
+                return Err(AppError::Cancelled("请求已取消".into()));
+            }
+            guard = acquire => guard,
+        };
+        Self::check_cancelled(Some(cancel))?;
+        Ok(guard)
     }
 
     /// 只失效「仍然是刚才失败那一代」的缓存。两个请求同时发现旧会话死亡时，
@@ -759,13 +790,18 @@ impl ExternalExecutor {
         connection_id: &str,
         local_path: &str,
         remote_path: &str,
-        cancel: Option<watch::Receiver<bool>>,
+        mut cancel: Option<watch::Receiver<bool>>,
         on_progress: Option<&(dyn Fn(u64, u64) + Send + Sync)>,
     ) -> Result<TransferResult, AppError> {
-        let _target = self
-            .target_guard(format!("upload|{}|{}", connection_id, remote_path))
-            .await;
-        let session_id = self.ensure_session(connection_id).await?;
+        let _target = Self::keyed_guard(
+            &self.target_locks,
+            format!("upload|{}|{}", connection_id, remote_path),
+            cancel.as_mut(),
+        )
+        .await?;
+        let session_id = self
+            .ensure_session_with_cancellable_wait(connection_id, cancel.as_mut())
+            .await?;
         self.sftp_executor
             .upload_with_cancel(&session_id, local_path, remote_path, cancel, on_progress)
             .await
@@ -786,13 +822,18 @@ impl ExternalExecutor {
         connection_id: &str,
         remote_path: &str,
         local_path: &str,
-        cancel: Option<watch::Receiver<bool>>,
+        mut cancel: Option<watch::Receiver<bool>>,
         on_progress: Option<&(dyn Fn(u64, u64) + Send + Sync)>,
     ) -> Result<TransferResult, AppError> {
-        let _target = self
-            .target_guard(format!("download|{}|{}", connection_id, local_path))
-            .await;
-        let session_id = self.ensure_session(connection_id).await?;
+        let _target = Self::keyed_guard(
+            &self.target_locks,
+            format!("download|{}|{}", connection_id, local_path),
+            cancel.as_mut(),
+        )
+        .await?;
+        let session_id = self
+            .ensure_session_with_cancellable_wait(connection_id, cancel.as_mut())
+            .await?;
         self.sftp_executor
             .download_with_cancel(&session_id, remote_path, local_path, cancel, on_progress)
             .await
@@ -873,8 +914,7 @@ mod tests {
         assert!(err.to_string().contains("conn-7"));
     }
 
-    #[tokio::test]
-    async fn connection_exists_reflects_the_store() {
+    async fn executor_for_test() -> ExternalExecutor {
         let ssh = crate::SshManager::new();
         let dir = std::env::temp_dir().join(format!("marcel-exec-test-{}", uuid::Uuid::new_v4()));
         let exec_mgr = Arc::new(
@@ -886,7 +926,110 @@ mod tests {
             .await,
         );
         let store = JsonStore::new(&dir, ConnectionStore::new(), None);
-        let executor = ExternalExecutor::new(store.clone(), exec_mgr, Arc::new(ssh));
+        ExternalExecutor::new(store, exec_mgr, Arc::new(ssh))
+    }
+
+    #[tokio::test]
+    async fn queued_transfers_cancel_without_waiting_or_connecting() {
+        let executor = executor_for_test().await;
+        for upload in [true, false] {
+            let key = if upload {
+                "upload|missing|remote"
+            } else {
+                "download|missing|local"
+            };
+            let held = ExternalExecutor::keyed_guard(&executor.target_locks, key.into(), None)
+                .await
+                .unwrap();
+            let (tx, rx) = watch::channel(false);
+            let queued = async {
+                if upload {
+                    executor
+                        .sftp_upload_with_cancel("missing", "local", "remote", Some(rx), None)
+                        .await
+                } else {
+                    executor
+                        .sftp_download_with_cancel("missing", "remote", "local", Some(rx), None)
+                        .await
+                }
+            };
+            tokio::pin!(queued);
+            assert!(futures::poll!(&mut queued).is_pending());
+            tx.send(true).unwrap();
+            assert!(matches!(
+                futures::poll!(&mut queued),
+                std::task::Poll::Ready(Err(AppError::Cancelled(_)))
+            ));
+            assert!(executor.session_locks.lock().await.is_empty());
+
+            // 取消排队的这一份，不能提前放行同目标的下一份。
+            let next = ExternalExecutor::keyed_guard(&executor.target_locks, key.into(), None);
+            tokio::pin!(next);
+            assert!(futures::poll!(&mut next).is_pending());
+            drop(held);
+            assert!(matches!(
+                futures::poll!(&mut next),
+                std::task::Poll::Ready(Ok(_))
+            ));
+        }
+    }
+
+    #[tokio::test]
+    async fn cancelling_while_another_target_connects_releases_the_queued_target() {
+        let executor = executor_for_test().await;
+        let _connecting =
+            ExternalExecutor::keyed_guard(&executor.session_locks, "missing".into(), None)
+                .await
+                .unwrap();
+        let (tx, rx) = watch::channel(false);
+        let queued =
+            executor.sftp_download_with_cancel("missing", "other", "local", Some(rx), None);
+        tokio::pin!(queued);
+        assert!(futures::poll!(&mut queued).is_pending());
+        let target = executor.target_locks.lock().await["download|missing|local"].clone();
+        assert!(target.try_lock().is_err());
+        tx.send(true).unwrap();
+        assert!(matches!(
+            futures::poll!(&mut queued),
+            std::task::Poll::Ready(Err(AppError::Cancelled(_)))
+        ));
+        assert!(target.try_lock().is_ok());
+    }
+
+    #[tokio::test]
+    async fn cancellation_during_session_lookup_skips_connection_setup() {
+        let executor = executor_for_test().await;
+        let busy = executor.sessions.lock().await;
+        let (tx, rx) = watch::channel(false);
+        let queued = executor.sftp_upload_with_cancel("missing", "local", "remote", Some(rx), None);
+        tokio::pin!(queued);
+        assert!(futures::poll!(&mut queued).is_pending());
+        tx.send(true).unwrap();
+        drop(busy);
+        assert!(matches!(queued.await, Err(AppError::Cancelled(_))));
+        // 未取消时仍报告原始配置错误。
+        let err = executor
+            .sftp_upload("missing", "local", "remote")
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains(CONNECTION_NOT_FOUND_PREFIX));
+    }
+
+    #[tokio::test]
+    async fn already_cancelled_transfer_skips_even_an_available_target() {
+        let executor = executor_for_test().await;
+        // 关停时迟到的后台任务，首次轮询前就已收到取消信号。
+        let (_tx, rx) = watch::channel(true);
+        let result = executor
+            .sftp_download_with_cancel("missing", "remote", "local", Some(rx), None)
+            .await;
+        assert!(matches!(result, Err(AppError::Cancelled(_))));
+        assert!(executor.session_locks.lock().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn connection_exists_reflects_the_store() {
+        let executor = executor_for_test().await;
 
         // 空表：查不到
         assert!(!executor.connection_exists("nope").await);
@@ -914,18 +1057,7 @@ mod tests {
 
     #[tokio::test]
     async fn create_connection_rejects_bad_auth_method() {
-        let ssh = crate::SshManager::new();
-        let dir = std::env::temp_dir().join(format!("marcel-exec-test-{}", uuid::Uuid::new_v4()));
-        let exec_mgr = Arc::new(
-            CommandExecutionManager::new(
-                ssh.clone(),
-                dir.join("jobs_temp"),
-                dir.join("ledger.jsonl"),
-            )
-            .await,
-        );
-        let store = JsonStore::new(&dir, ConnectionStore::new(), None);
-        let executor = ExternalExecutor::new(store, exec_mgr, Arc::new(ssh));
+        let executor = executor_for_test().await;
 
         // 大小写在边界处归一：内部存 "Password"，外部只认小写 "password"
         let id = executor
