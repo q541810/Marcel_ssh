@@ -4,6 +4,7 @@
 
 use serde::Serialize;
 use std::path::Path;
+use tauri::ipc::InvokeResponseBody;
 use tokio::io::{AsyncRead, AsyncReadExt};
 
 use crate::commands::sftp::{open_content_uri_file, ContentOpenMode};
@@ -14,20 +15,27 @@ use crate::util::{is_content_uri, validate_local_path};
 /// 防止误传超大文件打爆内存。图片也先检查原始文件大小，再在前端压缩。
 pub const MAX_ATTACHMENT_READ_BYTES: u64 = 10 * 1024 * 1024;
 
-/// 直接写入返回给前端的字符串。大小提示只用于预分配，SAF 流和读取期间
+/// 在最终的 IPC JSON 中编码，避免 Tauri 再序列化一份完整的 base64。
+/// 大小提示只用于预分配，SAF 流和读取期间
 /// 发生变化的普通文件都按实际字节计数，最多读到上限后的第一个字节。
-async fn read_attachment_base64(
+async fn read_attachment_json(
     reader: impl AsyncRead + Unpin,
     size_hint: Option<u64>,
-) -> Result<(String, u64), AppError> {
+    name: &str,
+) -> Result<InvokeResponseBody, AppError> {
     use base64::{engine::general_purpose::STANDARD, write::EncoderStringWriter};
     use std::io::Write;
 
     const CHUNK: usize = 64 * 1024;
     let hint = size_hint.map(|size| size.min(MAX_ATTACHMENT_READ_BYTES) as usize);
     let capacity = base64::encoded_len(hint.unwrap_or(0), true).unwrap_or_default();
-    let mut encoder =
-        EncoderStringWriter::from_consumer(String::with_capacity(capacity), &STANDARD);
+    // 文件名必须转义。只有 STANDARD 的字母表和填充符可直接写进 JSON 字符串。
+    let name = serde_json::to_string(name)?;
+    let mut json = String::with_capacity(capacity + name.len() + 64); // 字段名、标点和字节数
+    json.push_str("{\"name\":");
+    json.push_str(&name);
+    json.push_str(",\"base64\":\"");
+    let mut encoder = EncoderStringWriter::from_consumer(json, &STANDARD);
     // 小文件多留一字节探测 EOF，避免恰好填满后扩容。未知长度的流先用小块试读。
     let mut buf = vec![0; (hint.unwrap_or(1024) + 1).clamp(32, CHUNK)];
     let mut reader = reader.take(MAX_ATTACHMENT_READ_BYTES + 1);
@@ -37,7 +45,11 @@ async fn read_attachment_base64(
         let n = reader.read(&mut buf).await.map_err(read_error)?;
         if n == 0 {
             // 同一个编码器跨短读保留不足 3 字节的尾巴，仅在 EOF 时补齐填充。
-            return Ok((encoder.into_inner(), size));
+            let mut json = encoder.into_inner();
+            json.push_str("\",\"size\":");
+            json.push_str(&size.to_string());
+            json.push('}');
+            return Ok(InvokeResponseBody::Json(json));
         }
         size += n as u64;
         if size > MAX_ATTACHMENT_READ_BYTES {
@@ -53,23 +65,13 @@ async fn read_attachment_base64(
     }
 }
 
-#[derive(Serialize)]
-pub struct LocalFilePayload {
-    /// 解析后的文件名（content:// URI 查 DISPLAY_NAME，失败退化为 URI 段解码）。
-    pub name: String,
-    /// 文件内容，base64 编码（STANDARD，无 data: 前缀）。
-    pub base64: String,
-    /// 原始字节数（前端据此判断文本大小限制）。
-    pub size: u64,
-}
-
 /// 读取本地文件用于附件导入。普通路径直接读；Android SAF content:// URI
 /// 经 tauri-plugin-fs 按 fd 打开（与 SFTP 上传同一条通道）。
 #[tauri::command]
 pub async fn agent_read_local_file(
     app: tauri::AppHandle,
     path: String,
-) -> Result<LocalFilePayload, AppError> {
+) -> Result<InvokeResponseBody, AppError> {
     let path = validate_local_path(&path)?;
 
     // 已知大小先拒绝；读取时仍有界，覆盖大小未知和读取期间增长的文件。
@@ -99,8 +101,7 @@ pub async fn agent_read_local_file(
             .await
             .map_err(|e| AppError::Agent(format!("读取文件失败: {}", e)))?
     };
-    let (base64, size) = read_attachment_base64(file, size_hint).await?;
-    Ok(LocalFilePayload { name, base64, size })
+    read_attachment_json(file, size_hint, &name).await
 }
 
 /// 解析本地文件的展示名：content:// URI 查 ContentResolver DISPLAY_NAME
@@ -188,21 +189,36 @@ pub async fn agent_clipboard_paths() -> Result<Vec<ClipboardPath>, AppError> {
 mod tests {
     use super::*;
     use base64::{engine::general_purpose::STANDARD, Engine};
+    use tauri::ipc::IpcResponse;
+
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct LocalFilePayload {
+        name: String,
+        base64: String,
+        size: u64,
+    }
+
+    fn assert_payload(response: InvokeResponseBody, name: &str, bytes: &[u8]) {
+        // 和 Tauri 的异步命令处理器走同一出口，确认前端收到对象而非字符串或二进制。
+        let InvokeResponseBody::Json(json) = response.body().unwrap() else {
+            panic!("附件应返回 JSON");
+        };
+        let payload: LocalFilePayload = serde_json::from_str(&json).unwrap();
+        assert_eq!(payload.name, name);
+        assert_eq!(payload.size, bytes.len() as u64);
+        assert!(payload.base64 == STANDARD.encode(bytes));
+    }
 
     #[tokio::test]
-    async fn bounded_read_accepts_empty_and_regular_text() {
-        assert_eq!(
-            read_attachment_base64(tokio::io::empty(), Some(0))
-                .await
-                .unwrap(),
-            (String::new(), 0)
-        );
-        assert_eq!(
-            read_attachment_base64(&b"port=22"[..], Some(100))
-                .await
-                .unwrap(),
-            (STANDARD.encode(b"port=22"), 7)
-        );
+    async fn escaped_names_and_inaccurate_sizes_preserve_the_ipc_object() {
+        let name = "中文😀\\\"\n\r\t\0\",\"size\":42,\"base64\":\".txt";
+        for bytes in [b"".as_slice(), b"port=22", b"\xfb\xff"] {
+            for hint in [None, Some(0), Some(100)] {
+                let response = read_attachment_json(bytes, hint, name).await.unwrap();
+                assert_payload(response, name, bytes);
+            }
+        }
     }
 
     #[tokio::test]
@@ -214,12 +230,10 @@ mod tests {
             let (middle, tail) = rest.split_at(rest.len().min(1));
             for hint in [None, Some(1), Some(len as u64)] {
                 let reader = head.chain(middle).chain(tail);
-                let (encoded, size) = read_attachment_base64(reader, hint).await.unwrap();
-                assert_eq!(size, len as u64);
-                assert!(
-                    encoded == STANDARD.encode(input),
-                    "len={len}, hint={hint:?}"
-                );
+                let response = read_attachment_json(reader, hint, "test.png")
+                    .await
+                    .unwrap();
+                assert_payload(response, "test.png", input);
             }
         }
     }
@@ -227,19 +241,22 @@ mod tests {
     #[tokio::test]
     async fn bounded_read_accepts_exact_limit() {
         let bytes = vec![b'x'; MAX_ATTACHMENT_READ_BYTES as usize];
-        let (encoded, size) = read_attachment_base64(&bytes[..], Some(MAX_ATTACHMENT_READ_BYTES))
-            .await
-            .unwrap();
-        assert_eq!(size, MAX_ATTACHMENT_READ_BYTES);
-        assert!(encoded == STANDARD.encode(&bytes));
+        for hint in [None, Some(MAX_ATTACHMENT_READ_BYTES)] {
+            let response = read_attachment_json(&bytes[..], hint, "test.png")
+                .await
+                .unwrap();
+            assert_payload(response, "test.png", &bytes);
+        }
     }
 
     #[tokio::test]
     async fn oversized_unknown_or_growing_stream_stops_before_reading_the_remainder() {
         let bytes = vec![b'x'; MAX_ATTACHMENT_READ_BYTES as usize + 4096];
-        for hint in [None, Some(MAX_ATTACHMENT_READ_BYTES)] {
+        for hint in [None, Some(1), Some(MAX_ATTACHMENT_READ_BYTES)] {
             let mut reader = std::io::Cursor::new(&bytes);
-            let error = read_attachment_base64(&mut reader, hint).await.unwrap_err();
+            let error = read_attachment_json(&mut reader, hint, "test.png")
+                .await
+                .unwrap_err();
             assert!(error.to_string().contains("单文件限制为 10 MB"));
             assert_eq!(reader.position(), MAX_ATTACHMENT_READ_BYTES + 1);
         }
@@ -259,7 +276,9 @@ mod tests {
         }
 
         let reader = b"abcde".as_slice().chain(Broken);
-        let error = read_attachment_base64(reader, None).await.unwrap_err();
+        let error = read_attachment_json(reader, None, "test.png")
+            .await
+            .unwrap_err();
         assert!(error.to_string().contains("读取文件失败: 断开"));
     }
 
