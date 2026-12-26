@@ -33,7 +33,9 @@ export function highlightMarkdown(query: string) {
   type Node = MarkdownTree['children'][number];
   const visit = (nodes: Node[]): Node[] =>
     nodes.flatMap((node): Node[] => {
-      if (node.type === 'text' && re) {
+      // ReactMarkdown 把原始 HTML 转义成可见文字。首次检索和追加后的检索
+      // 都按字面值匹配，不能依赖它在某次渲染中恰好把 raw 改写为了 text。
+      if ((node.type === 'text' || node.type === 'raw') && re) {
         return node.value
           .split(re)
           .map((value, i) =>

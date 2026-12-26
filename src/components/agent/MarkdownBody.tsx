@@ -67,10 +67,43 @@ function urlTransform(url: string): string {
   return /^(remote|local):/i.test(url.trim()) ? url : defaultUrlTransform(url);
 }
 
-/** Keep react-markdown's HTML escaping and URL filtering for worker-produced trees too. */
-const CompiledMarkdown = memo(function CompiledMarkdown({ tree, query }: { tree: MarkdownTree; query: string }) {
-  const plugins = useMemo<PluggableList>(() => [() => () => tree, ...(query ? [highlightMarkdown(query)] : [])], [tree, query]);
+type MarkdownPartProps = { nodes: MarkdownTree['children']; query: string };
+
+/** 引用相同才是 worker 确认过的稳定前缀。后文重写了引用链接等内容时，节点会换新。 */
+const MarkdownPart = memo(function MarkdownPart({ nodes, query }: MarkdownPartProps) {
+  const plugins = useMemo<PluggableList>(() => [
+    () => () => ({ type: 'root', children: nodes }),
+    ...(query ? [highlightMarkdown(query)] : []),
+  ], [nodes, query]);
   return <Markdown rehypePlugins={plugins} components={components} urlTransform={urlTransform} />;
+}, (a, b) => a.query === b.query && a.nodes.length === b.nodes.length
+  && a.nodes.every((node, i) => node === b.nodes[i]));
+
+// 只拆已解析的顶层节点，保持整篇语义和原有 HTML 转义、URL 过滤，不添加 DOM 容器。
+// 按顶层节点成批渲染。代码和表格还要算上高亮片段和表格行，长块在此处结束一批，
+// 短示例仍能与前后文合并，避免首屏为几十个小块各建一个 Markdown 处理器。
+const PART_SIZE = 128;
+const CompiledMarkdown = memo(function CompiledMarkdown({ tree, query }: { tree: MarkdownTree; query: string }) {
+  const parts = [];
+  const { children } = tree;
+  let start = 0;
+  let size = 0;
+  for (let i = 0; i < children.length; i++) {
+    const node = children[i];
+    size++;
+    if (node.type === 'element' && (node.tagName === 'pre' || node.tagName === 'table')) {
+      for (const child of node.children) {
+        if (child.type === 'element') size += child.children.length;
+      }
+    }
+    const end = i + 1;
+    if (end === children.length || size >= PART_SIZE) {
+      parts.push(<MarkdownPart key={start} nodes={children.slice(start, end)} query={query} />);
+      start = end;
+      size = 0;
+    }
+  }
+  return parts;
 });
 
 const SynchronousMarkdown = memo(function SynchronousMarkdown({ content, query }: { content: string; query: string }) {
