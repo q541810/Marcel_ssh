@@ -260,8 +260,16 @@ export function useFileActions(deps: FileActionsDeps) {
   /** 本机文件逐个上传进 destDir（拖入 / 多选）。 */
   const uploadPaths = useCallback((paths: string[], destDir: string) => {
     const d = depsRef.current;
+    // 断连或批量取消会同步交回多项。只合并这次拖入的同轮回调，
+    // 不等旧的目录请求结束，后续单项完成仍能请求最新列表。
+    let refreshQueued = false;
     d.uploadFiles(paths, destDir, () => {
-      void d.refreshDir(destDir);
+      if (refreshQueued) return;
+      refreshQueued = true;
+      queueMicrotask(() => {
+        refreshQueued = false;
+        void d.refreshDir(destDir);
+      });
     });
   }, []);
 

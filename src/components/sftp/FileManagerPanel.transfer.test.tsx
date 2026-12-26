@@ -4,7 +4,7 @@ import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { useTransferStore } from '@/stores/transferStore';
 import { useSessionStore } from '@/stores/sessionStore';
-import { _resetForTests } from '@/stores/transferScheduler';
+import { _resetForTests, cancelTransfer, initTransferScheduler } from '@/stores/transferScheduler';
 import type { SftpFileEntry } from '@/lib/types';
 import { FILE_MANAGER_PATH_MEMORY_STORAGE_KEY } from '@/lib/fileManagerPathMemory';
 
@@ -128,6 +128,22 @@ async function mountPanel() {
   await flush();
 }
 
+async function dropAsIndividualFiles(count: number) {
+  await act(async () => {
+    mocks.dropHandler!(Array.from({ length: count }, (_, i) => 'C:/tmp/file-' + i));
+  });
+  await act(async () => {
+    findButton('逐个上传')!.click();
+  });
+}
+
+function deferTwoUploads() {
+  const complete: Array<() => void> = [];
+  const wait = () => new Promise<void>((resolve) => complete.push(resolve));
+  mocks.sftpUploadStream.mockImplementationOnce(wait).mockImplementationOnce(wait);
+  return complete;
+}
+
 beforeEach(() => {
   vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
   // 目录记忆落在 localStorage：上一条用例点进子目录后，下一条会从那里起步而不是 `/`。
@@ -163,6 +179,74 @@ afterEach(async () => {
 });
 
 describe('FileManagerPanel 传输后的列表刷新', () => {
+  it('已断连时整批同步失败，只刷新一次目标目录', async () => {
+    await mountPanel();
+    useSessionStore.setState({ sessions: {} });
+    mocks.sftpListDir.mockClear();
+    await dropAsIndividualFiles(160);
+    expect(mocks.sftpUploadStream).not.toHaveBeenCalled();
+    expect(mocks.sftpListDir.mock.calls).toEqual([['sess-1', '/']]);
+  });
+
+  it('上一次刷新还未返回时，最后一项完成仍刷新，迟到的旧列表不覆盖新结果', async () => {
+    const complete = deferTwoUploads();
+    await mountPanel();
+    await dropAsIndividualFiles(2);
+    let oldListing!: (entries: SftpFileEntry[]) => void;
+    mocks.sftpListDir
+      .mockClear()
+      .mockImplementationOnce(() => new Promise<SftpFileEntry[]>((resolve) => { oldListing = resolve; }))
+      .mockResolvedValueOnce([file('file-0'), file('file-1')]);
+    await act(async () => { complete[0](); });
+    expect(mocks.sftpListDir).toHaveBeenCalledTimes(1);
+    await act(async () => { complete[1](); });
+    expect(mocks.sftpListDir).toHaveBeenCalledTimes(2);
+    expect(host.textContent).toContain('file-1');
+    await act(async () => { oldListing([file('file-0')]); });
+    expect(host.textContent).toContain('file-1');
+  });
+
+  it('断连时每批排队项各刷新一次，正在上传的文件稍后失败仍会刷新', async () => {
+    initTransferScheduler();
+    let reject!: (reason: Error) => void;
+    mocks.sftpUploadStream.mockImplementationOnce(() => new Promise<void>((_, fail) => {
+      reject = fail;
+    }));
+    await mountPanel();
+    await dropAsIndividualFiles(160);
+    await dropAsIndividualFiles(3);
+    mocks.sftpListDir.mockClear();
+    await act(async () => {
+      useSessionStore.setState({ sessions: {} });
+    });
+    expect(mocks.sftpListDir).toHaveBeenCalledTimes(2);
+    await act(async () => {
+      reject(new Error('连接已断开'));
+    });
+    expect(mocks.sftpListDir).toHaveBeenCalledTimes(3);
+  });
+
+  it('同批同时撤销多项只刷新一次，单项完成照常刷新，切换目录后不覆盖新列表', async () => {
+    const complete = deferTwoUploads();
+    await mountPanel();
+    await dropAsIndividualFiles(4);
+    const { order } = useTransferStore.getState();
+    mocks.sftpListDir.mockClear();
+    await act(async () => {
+      cancelTransfer(order[3]);
+      cancelTransfer(order[2]);
+    });
+    expect(mocks.sftpListDir).toHaveBeenCalledTimes(1);
+    await act(async () => { complete[0](); });
+    expect(mocks.sftpListDir).toHaveBeenCalledTimes(2);
+    await act(async () => {
+      findRow('sub')!.dispatchEvent(new MouseEvent('dblclick', { bubbles: true }));
+    });
+    await act(async () => { complete[1](); });
+    expect(mocks.sftpListDir.mock.calls.map(([, path]) => path)).toEqual(['/', '/', '/sub']);
+    expect(host.textContent).toContain('inner.txt');
+  });
+
   it('拖入多个文件后选择逐个上传，列表一次出现整批，先启动第一个文件', async () => {
     await mountPanel();
     const paths = ['C:\\文档\\甲.txt', 'D:/b.txt', 'D:/另一个/甲.txt'];
