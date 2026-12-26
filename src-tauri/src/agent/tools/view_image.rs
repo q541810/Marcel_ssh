@@ -4,7 +4,7 @@ use std::io::Cursor;
 use async_trait::async_trait;
 use image::{DynamicImage, ImageDecoder, ImageFormat, ImageReader, Limits};
 use serde_json::{json, Value};
-use tokio::io::AsyncReadExt;
+use tokio::io::{AsyncRead, AsyncReadExt};
 
 use super::{AgentTool, ToolContext, ToolOutput};
 use crate::agent::risk::Disposition;
@@ -97,19 +97,42 @@ async fn read_snapshot(ctx: &ToolContext, path: &str) -> Result<Snapshot, String
             .open_with_flags(path, russh_sftp::protocol::OpenFlags::READ)
             .await
             .map_err(|e| format!("无法打开图片：{e}"))?;
-        // 不能只信 stat，读取过程中远端文件也可能被替换或增长。
-        let mut bytes = Vec::new();
-        file.take(MAX_PREVIEW_IMAGE_BYTES + 1)
-            .read_to_end(&mut bytes)
-            .await
-            .map_err(|e| format!("图片读取中断：{e}"))?;
-        check_size(bytes.len() as u64)?;
-        bytes
+        read_image_bytes(file, meta.len()).await?
     };
     // 取消时即便阻塞任务仍在解码，也不会在后台留下图片文件。
     tokio::task::spawn_blocking(move || decode_snapshot(bytes))
         .await
         .map_err(|_| "处理图片失败".to_owned())?
+}
+
+async fn read_image_bytes(file: impl AsyncRead + Unpin, reported: u64) -> Result<Vec<u8>, String> {
+    // russh-sftp 按缓冲剩余空间发 READ。空 Vec 的 read_to_end 从 32 字节开始，
+    // 每次翻倍都多等一趟网络。先留至多一包，避免并发时按虚高的 stat 占满内存。
+    const PACKET: usize = 256 * 1024;
+    const LIMIT: usize = MAX_PREVIEW_IMAGE_BYTES as usize + 1;
+    let hint = (reported.min(MAX_PREVIEW_IMAGE_BYTES) as usize + 1).max(32);
+    let mut file = file.take(MAX_PREVIEW_IMAGE_BYTES + 1);
+    let mut bytes = Vec::new();
+    loop {
+        let capacity = bytes.capacity();
+        let spare = capacity - bytes.len();
+        // stat 只作提示，多留一字节探测 EOF。文件增长时继续读到实际末尾或超限。
+        if spare == 0 || (capacity < hint && spare < PACKET) {
+            let target = if capacity < hint { hint } else { LIMIT };
+            let next = (capacity * 2).max(PACKET).min(target);
+            bytes
+                .try_reserve_exact(next - bytes.len())
+                .map_err(|e| format!("图片读取中断：{e}"))?;
+        }
+        let n = file
+            .read_buf(&mut bytes)
+            .await
+            .map_err(|e| format!("图片读取中断：{e}"))?;
+        if n == 0 {
+            return Ok(bytes);
+        }
+        check_size(bytes.len() as u64)?;
+    }
 }
 
 fn check_size(size: u64) -> Result<(), String> {
@@ -240,6 +263,60 @@ fn decode_snapshot(bytes: Vec<u8>) -> Result<Snapshot, String> {
 mod tests {
     use super::*;
     use image::{codecs::gif::GifEncoder, Frame, Rgba, RgbaImage};
+
+    #[tokio::test]
+    async fn view_image_reads_full_packets_and_probes_eof_without_doubling() {
+        use std::{
+            pin::Pin,
+            task::{Context, Poll},
+        };
+        use tokio::io::ReadBuf;
+
+        struct Remote<'a> {
+            data: &'a [u8],
+            reads: usize,
+        }
+        impl AsyncRead for Remote<'_> {
+            fn poll_read(
+                mut self: Pin<&mut Self>,
+                _: &mut Context<'_>,
+                buf: &mut ReadBuf<'_>,
+            ) -> Poll<std::io::Result<()>> {
+                self.reads += 1;
+                let n = buf.remaining().min(256 * 1024).min(self.data.len());
+                buf.put_slice(&self.data[..n]);
+                self.data = &self.data[n..];
+                Poll::Ready(Ok(()))
+            }
+        }
+        for len in [64_000, 5 * 1024 * 1024] {
+            let data = vec![42; len];
+            let mut file = Remote {
+                data: &data,
+                reads: 0,
+            };
+            let actual = read_image_bytes(&mut file, len as u64).await.unwrap();
+            assert!(actual == data);
+            assert_eq!(file.reads, len.div_ceil(256 * 1024) + 1);
+            assert_eq!(actual.capacity(), len + 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn view_image_handles_short_reads_and_stale_size_hints() {
+        let source: Vec<u8> = (0..=255).cycle().take(512 * 1024 + 5).collect();
+        let (first, rest) = source.split_at(7);
+        for hint in [0, 7, 512 * 1024, MAX_PREVIEW_IMAGE_BYTES] {
+            let actual = read_image_bytes(first.chain(rest), hint).await.unwrap();
+            assert!(actual == source);
+            assert!(actual.capacity() <= 2 * source.len());
+        }
+        let empty = read_image_bytes(tokio::io::empty(), MAX_PREVIEW_IMAGE_BYTES)
+            .await
+            .unwrap();
+        assert!(empty.is_empty());
+        assert!(empty.capacity() <= 256 * 1024);
+    }
 
     #[test]
     fn view_image_decodes_by_content_and_bounds_output() {
