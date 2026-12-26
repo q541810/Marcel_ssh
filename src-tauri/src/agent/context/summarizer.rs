@@ -92,43 +92,51 @@ pub fn has_required_sections(text: &str) -> bool {
     REQUIRED_SECTIONS.iter().all(|s| text.contains(s))
 }
 
-/// `<analysis>` 剥离结果。
+/// 流式进度和最终校验共用的 `<analysis>` 剥离状态。
+#[derive(Default)]
 struct AnalysisStrip {
-    /// 剥掉分析块后的文本。
     text: String,
-    /// 是否遇到**未闭合**的开标签（给"为什么判为不完整"一个可读原因）。
+    /// 分析块未闭合时，后续内容全部丢弃，截断报错也据此提示原因。
     unterminated: bool,
+    /// 已匹配的开标签（块外）或闭标签（块内）前缀长度，允许跨片。
+    matched: usize,
 }
 
-/// 剥离实现：删除所有 `<analysis>…</analysis>` 区段；遇到未闭合的开标签时从该
-/// 处起**全部丢弃**（宁可让八段校验判不合格、放弃本次压缩，也不把分析文本当摘要
-/// 回注）。标签匹配忽略大小写（`to_ascii_lowercase` 只改 ASCII、不改变字节长度，
-/// 可用同一批索引切原串），模型偶发写成 `<Analysis>` 时同样剥得干净。
-fn strip_analysis_impl(raw: &str) -> AnalysisStrip {
-    let lower = raw.to_ascii_lowercase();
-    let mut text = String::with_capacity(raw.len());
-    let mut cursor = 0usize;
-    loop {
-        let Some(rel) = lower[cursor..].find(ANALYSIS_OPEN_TAG) else {
-            text.push_str(&raw[cursor..]);
-            return AnalysisStrip {
-                text,
-                unterminated: false,
+impl AnalysisStrip {
+    /// 只扫描新片，返回可见文本是否改变。未拼全的开标签和旧版一样暂时可见，
+    /// 补全时再撤回。因此去重只需比较可能变化的尾巴（最多一个标签前缀）。
+    fn append(&mut self, delta: &str) -> bool {
+        let stable = self.text.len() - if self.unterminated { 0 } else { self.matched };
+        let previous_tail = self.text[stable..].to_owned();
+        for ch in delta.chars() {
+            let tag = if self.unterminated {
+                ANALYSIS_CLOSE_TAG
+            } else {
+                self.text.push(ch);
+                ANALYSIS_OPEN_TAG
             };
-        };
-        let open = cursor + rel;
-        text.push_str(&raw[cursor..open]);
-        let after_open = open + ANALYSIS_OPEN_TAG.len();
-        match lower[after_open..].find(ANALYSIS_CLOSE_TAG) {
-            Some(rel_close) => cursor = after_open + rel_close + ANALYSIS_CLOSE_TAG.len(),
-            None => {
-                return AnalysisStrip {
-                    text,
-                    unterminated: true,
+            if ch.to_ascii_lowercase() != char::from(tag.as_bytes()[self.matched]) {
+                // 两个标签都只有首字符是 '<'，失配时最多保留这个新起点。
+                self.matched = usize::from(ch == '<');
+                continue;
+            }
+            self.matched += 1;
+            if self.matched == tag.len() {
+                if !self.unterminated {
+                    self.text.truncate(self.text.len() - tag.len());
                 }
+                self.unterminated = !self.unterminated;
+                self.matched = 0;
             }
         }
+        self.text[stable..] != previous_tail
     }
+}
+
+fn strip_analysis_impl(raw: &str) -> AnalysisStrip {
+    let mut strip = AnalysisStrip::default();
+    strip.append(raw);
+    strip
 }
 
 /// 剥离 `<analysis>` 预写块，返回可进回注 / 落库 / 展示的正文。
@@ -201,29 +209,18 @@ pub async fn summarize_with_llm(
 
     let resp = match progress {
         Some(progress) => {
-            // 累积缓冲：delta 追加，reset 清空（重试发起新一轮流之前由 sink 调用）。
-            // last = 上次推给前端的可见文本，用于分析段内的去重。
-            let acc: Mutex<String> = Mutex::new(String::new());
-            let last: Mutex<String> = Mutex::new(String::new());
+            let acc = Mutex::new(AnalysisStrip::default());
             let reset = || {
-                acc.lock().unwrap().clear();
-                last.lock().unwrap().clear();
+                *acc.lock().unwrap() = AnalysisStrip::default();
                 // 重试从头再来：先让前端清掉上一轮的文本，避免残留旧内容
                 progress("");
             };
             let delta = |text: &str| {
-                let mut buf = acc.lock().unwrap();
-                buf.push_str(text);
-                let visible = strip_analysis_blocks(&buf);
-                drop(buf);
-                {
-                    let mut last = last.lock().unwrap();
-                    if *last == visible {
-                        return;
-                    }
-                    last.clone_from(&visible);
+                let mut strip = acc.lock().unwrap();
+                if strip.append(text) {
+                    // 直接借给节流器，只有放行的进度事件才复制全文。
+                    progress(&strip.text);
                 }
-                progress(visible.as_str());
             };
             let sink = TextSink {
                 reset: &reset,
@@ -389,6 +386,43 @@ mod tests {
         // 只含部分章节（指令要求 never drop a section）→ 拒绝
         let partial = "## Primary Request and Intent\n- x\n\n## Next Step\n- y";
         assert!(!has_required_sections(partial));
+    }
+
+    #[test]
+    fn incremental_analysis_matches_full_rescan_and_deduplication() {
+        // 旧版按累计全文查找标签。切在任意两个字符边界，逐片核对内容和推送时机。
+        fn rescan(raw: &str) -> (String, bool) {
+            let lower = raw.to_ascii_lowercase();
+            let mut text = String::new();
+            let mut cursor = 0;
+            while let Some(open) = lower[cursor..].find(ANALYSIS_OPEN_TAG) {
+                text.push_str(&raw[cursor..cursor + open]);
+                cursor += open + ANALYSIS_OPEN_TAG.len();
+                let Some(close) = lower[cursor..].find(ANALYSIS_CLOSE_TAG) else {
+                    return (text, true);
+                };
+                cursor += close + ANALYSIS_CLOSE_TAG.len();
+            }
+            text.push_str(&raw[cursor..]);
+            (text, false)
+        }
+
+        let raw = "前<<AnaLysis>草稿</an</ANALYSIS><Ana🙂<analysis></analysis>文<analysis>未完";
+        let boundaries = raw.char_indices().map(|(i, _)| i).chain([raw.len()]);
+        for first in boundaries.clone() {
+            for second in boundaries.clone().filter(|i| *i >= first) {
+                let mut strip = AnalysisStrip::default();
+                let mut start = 0;
+                for end in [first, second, raw.len()] {
+                    let (expected, hidden) = rescan(&raw[..end]);
+                    let changed = expected != strip.text;
+                    assert_eq!(strip.append(&raw[start..end]), changed);
+                    assert_eq!(strip.text, expected);
+                    assert_eq!(strip.unterminated, hidden);
+                    start = end;
+                }
+            }
+        }
     }
 
     #[test]
