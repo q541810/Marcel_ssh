@@ -9,11 +9,11 @@
 //   命令安全由调用方自负其责。这一条是产品决策，不是遗漏——见
 //   `CommandSource::ExternalMcp` 与 `docs/mcp-server.md` 的安全说明。
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 use std::time::Duration;
 
-use parking_lot::RwLock;
+use parking_lot::{Mutex, RwLock};
 use serde::{Deserialize, Serialize};
 use tokio::sync::{watch, Mutex as TokioMutex};
 
@@ -54,7 +54,29 @@ fn is_dead_session_error(err: &AppError) -> bool {
         || msg.contains("SSH 连接已断开")
 }
 
-type KeyedLocks = TokioMutex<HashMap<String, Arc<TokioMutex<()>>>>;
+/// 只在查找和移除单个键时持有表锁。树节点随键释放，不保留历史并发峰值的桶。
+type KeyedLocks = Mutex<BTreeMap<Arc<String>, Arc<TokioMutex<()>>>>;
+
+struct KeyedGuard<'a> {
+    locks: &'a KeyedLocks,
+    key: Arc<String>,
+    held: Option<tokio::sync::OwnedMutexGuard<()>>,
+}
+
+impl Drop for KeyedGuard<'_> {
+    fn drop(&mut self) {
+        drop(self.held.take());
+        // 等待者（包括已获唤醒但还没继续执行的）和持有者各占一个强引用。
+        // 查表和克隆也在同一把表锁内，只有表本身还在引用时才能摘掉。
+        let mut locks = self.locks.lock();
+        if locks
+            .get(&self.key)
+            .is_some_and(|lock| Arc::strong_count(lock) == 1)
+        {
+            locks.remove(&self.key);
+        }
+    }
+}
 
 /// 外部调用执行器
 pub struct ExternalExecutor {
@@ -159,8 +181,8 @@ impl ExternalExecutor {
             sftp_executor,
             tasks,
             sessions: TokioMutex::new(HashMap::new()),
-            session_locks: TokioMutex::new(HashMap::new()),
-            target_locks: TokioMutex::new(HashMap::new()),
+            session_locks: KeyedLocks::default(),
+            target_locks: KeyedLocks::default(),
             temp_auth: RwLock::new(HashMap::new()),
         }
     }
@@ -284,14 +306,26 @@ impl ExternalExecutor {
     }
 
     /// 只在排队时竞争取消信号，建连和写入各自负责收尾。
-    async fn keyed_guard(
-        locks: &KeyedLocks,
+    async fn keyed_guard<'a>(
+        locks: &'a KeyedLocks,
         key: String,
         cancel: Option<&mut watch::Receiver<bool>>,
-    ) -> Result<tokio::sync::OwnedMutexGuard<()>, AppError> {
+    ) -> Result<KeyedGuard<'a>, AppError> {
         let acquire = async {
-            let lock = locks.lock().await.entry(key).or_default().clone();
-            lock.lock_owned().await
+            // 同一目标的等待者共享表中的路径和锁，排队期间不持表锁。
+            let (key, lock) = {
+                let mut table = locks.lock();
+                let entry = table.entry(Arc::new(key));
+                (entry.key().clone(), entry.or_default().clone())
+            };
+            // 排队前就登记，等待中被取消时也能清理最后一个引用。
+            let mut guard = KeyedGuard {
+                locks,
+                key,
+                held: None,
+            };
+            guard.held = Some(lock.lock_owned().await);
+            guard
         };
         let Some(cancel) = cancel else {
             return Ok(acquire.await);
@@ -960,7 +994,7 @@ mod tests {
                 futures::poll!(&mut queued),
                 std::task::Poll::Ready(Err(AppError::Cancelled(_)))
             ));
-            assert!(executor.session_locks.lock().await.is_empty());
+            assert!(executor.session_locks.lock().is_empty());
 
             // 取消排队的这一份，不能提前放行同目标的下一份。
             let next = ExternalExecutor::keyed_guard(&executor.target_locks, key.into(), None);
@@ -971,13 +1005,32 @@ mod tests {
                 futures::poll!(&mut next),
                 std::task::Poll::Ready(Ok(_))
             ));
+            assert!(executor.target_locks.lock().is_empty());
         }
+    }
+
+    #[tokio::test]
+    async fn handoff_keeps_the_waiter_ahead_and_cleans_up_abandoned_waits() {
+        let locks = KeyedLocks::default();
+        let request = || ExternalExecutor::keyed_guard(&locks, "shared".into(), None);
+        let held = request().await.unwrap();
+        let mut first = Box::pin(request());
+        assert!(futures::poll!(&mut first).is_pending());
+        drop(held);
+        // 已唤醒但尚未再次 poll 的等待者仍占着原来的锁，新请求不能另建锁插队。
+        let mut second = Box::pin(request());
+        assert!(futures::poll!(&mut second).is_pending());
+        let first = first.await.unwrap();
+        assert!(futures::poll!(&mut second).is_pending());
+        drop(first);
+        drop(second);
+        assert!(locks.lock().is_empty());
     }
 
     #[tokio::test]
     async fn cancelling_while_another_target_connects_releases_the_queued_target() {
         let executor = executor_for_test().await;
-        let _connecting =
+        let connecting =
             ExternalExecutor::keyed_guard(&executor.session_locks, "missing".into(), None)
                 .await
                 .unwrap();
@@ -986,14 +1039,81 @@ mod tests {
             executor.sftp_download_with_cancel("missing", "other", "local", Some(rx), None);
         tokio::pin!(queued);
         assert!(futures::poll!(&mut queued).is_pending());
-        let target = executor.target_locks.lock().await["download|missing|local"].clone();
-        assert!(target.try_lock().is_err());
+        assert!(
+            executor.target_locks.lock()[&"download|missing|local".to_owned()]
+                .try_lock()
+                .is_err()
+        );
+        // 另一台机器不受本次建连影响，能直接返回配置错误。
+        let err = executor
+            .sftp_download("other", "remote", "elsewhere")
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains(CONNECTION_NOT_FOUND_PREFIX));
+        drop(connecting);
+        // 建连锁刚刚释放，取消仍优先于已获唤醒的等待者。
         tx.send(true).unwrap();
         assert!(matches!(
             futures::poll!(&mut queued),
             std::task::Poll::Ready(Err(AppError::Cancelled(_)))
         ));
-        assert!(target.try_lock().is_ok());
+        assert!(executor.target_locks.lock().is_empty());
+        assert!(executor.session_locks.lock().is_empty());
+    }
+
+    #[tokio::test]
+    async fn shutdown_cancels_different_targets_queued_on_one_connection() {
+        use crate::mcp_server::tasks::{TaskKind, TaskSnapshot, TaskStatus};
+
+        let executor = Arc::new(executor_for_test().await);
+        let connecting =
+            ExternalExecutor::keyed_guard(&executor.session_locks, "missing".into(), None)
+                .await
+                .unwrap();
+        let tasks = executor.tasks();
+        for path in ["first", "second"] {
+            let snapshot = TaskSnapshot::new_managed(
+                path.into(),
+                TaskKind::Upload,
+                "missing".into(),
+                "connecting",
+                0,
+            );
+            let (handle, registration) = tasks.start_managed(snapshot).unwrap();
+            let (ready, queued) = tokio::sync::oneshot::channel();
+            let worker = executor.clone();
+            tasks
+                .track_worker(async move {
+                    let transfer = worker.sftp_upload_with_cancel(
+                        "missing",
+                        "local",
+                        path,
+                        Some(registration.receiver()),
+                        None,
+                    );
+                    tokio::pin!(transfer);
+                    assert!(futures::poll!(&mut transfer).is_pending());
+                    ready.send(()).unwrap();
+                    assert!(matches!(transfer.await, Err(AppError::Cancelled(_))));
+                    handle.cancelled(None);
+                })
+                .await;
+            queued.await.unwrap();
+        }
+        assert_eq!(executor.target_locks.lock().len(), 2);
+        tokio::time::timeout(Duration::from_secs(2), executor.shutdown())
+            .await
+            .unwrap();
+        for path in ["first", "second"] {
+            assert_eq!(
+                tasks.task_status(path).await.unwrap().status,
+                TaskStatus::Cancelled
+            );
+        }
+        assert!(executor.target_locks.lock().is_empty());
+        assert_eq!(executor.session_locks.lock().len(), 1);
+        drop(connecting);
+        assert!(executor.session_locks.lock().is_empty());
     }
 
     #[tokio::test]
@@ -1013,6 +1133,8 @@ mod tests {
             .await
             .unwrap_err();
         assert!(err.to_string().contains(CONNECTION_NOT_FOUND_PREFIX));
+        assert!(executor.target_locks.lock().is_empty());
+        assert!(executor.session_locks.lock().is_empty());
     }
 
     #[tokio::test]
@@ -1024,7 +1146,8 @@ mod tests {
             .sftp_download_with_cancel("missing", "remote", "local", Some(rx), None)
             .await;
         assert!(matches!(result, Err(AppError::Cancelled(_))));
-        assert!(executor.session_locks.lock().await.is_empty());
+        assert!(executor.session_locks.lock().is_empty());
+        assert!(executor.target_locks.lock().is_empty());
     }
 
     #[tokio::test]
