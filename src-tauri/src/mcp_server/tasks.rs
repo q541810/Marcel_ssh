@@ -132,7 +132,15 @@ struct TaskInner {
     session_connections: PlRwLock<HashMap<String, String>>,
     cancel: CancellationRegistry,
     command_exec: Arc<CommandExecutionManager>,
-    workers: tokio::sync::Mutex<JoinSet<()>>,
+    workers: parking_lot::Mutex<Workers>,
+    /// JoinSet 只唤醒最后一个等待者。多个 shutdown 串行，登记任务不取这把锁。
+    shutdown_lock: tokio::sync::Mutex<()>,
+}
+
+#[derive(Default)]
+struct Workers {
+    set: JoinSet<()>,
+    closing: bool,
 }
 
 /// 可克隆的 MCP 任务台账。
@@ -149,7 +157,8 @@ impl TaskManager {
                 session_connections: PlRwLock::new(HashMap::new()),
                 cancel: CancellationRegistry::default(),
                 command_exec,
-                workers: tokio::sync::Mutex::new(JoinSet::new()),
+                workers: parking_lot::Mutex::default(),
+                shutdown_lock: tokio::sync::Mutex::new(()),
             }),
         }
     }
@@ -171,9 +180,13 @@ impl TaskManager {
             return None;
         }
         let id = snapshot.task_id.clone();
+        let registration = self.inner.cancel.register(&id);
         tasks.insert(id.clone(), snapshot);
         drop(tasks);
-        let registration = self.inner.cancel.register(&id);
+        // 先登记再检查，和 shutdown 先置位再广播配对，避免漏掉迟到的传输。
+        if self.inner.workers.lock().closing {
+            self.inner.cancel.cancel(&id);
+        }
         Some((
             TaskHandle {
                 inner: self.inner.clone(),
@@ -189,9 +202,11 @@ impl TaskManager {
     where
         F: std::future::Future<Output = ()> + Send + 'static,
     {
-        let mut workers = self.inner.workers.lock().await;
-        while workers.try_join_next().is_some() {}
-        workers.spawn(future);
+        let mut workers = self.inner.workers.lock();
+        if !workers.closing {
+            while workers.set.try_join_next().is_some() {}
+        }
+        workers.set.spawn(future);
     }
 
     pub fn cancel_registered(&self, task_id: &str) -> bool {
@@ -291,10 +306,15 @@ impl TaskManager {
     /// 服务结束：取消自管任务并等待 worker 清理，再终止本服务发起的命令作业。
     /// 只碰带 MCP 标记的命令作业，不能误杀 GUI/内置 Agent 的作业。
     pub async fn shutdown(&self) {
+        let _shutdown = self.inner.shutdown_lock.lock().await;
+        self.inner.workers.lock().closing = true;
         self.inner.cancel.cancel_all();
-        let mut workers = self.inner.workers.lock().await;
-        while workers.join_next().await.is_some() {}
-        drop(workers);
+        // 入口已等完请求，但在途 remote_subagent 仍可能登记嵌套传输。
+        // 只在轮询时持锁，等待期间允许它把子任务放入同一集合，一并等到清理完。
+        while std::future::poll_fn(|cx| self.inner.workers.lock().set.poll_join_next(cx))
+            .await
+            .is_some()
+        {}
 
         let running = self
             .inner
@@ -627,7 +647,7 @@ mod tests {
                 .await;
             // 单线程运行时下，收到通知时上一个 worker 已经返回。
             finished.await.unwrap();
-            assert_eq!(manager.inner.workers.lock().await.len(), 1);
+            assert_eq!(manager.inner.workers.lock().set.len(), 1);
         }
         let tasks = manager.task_list(false).await;
         assert_eq!(tasks.len(), MAX_SETTLED_MANAGED_TASKS);
@@ -654,16 +674,84 @@ mod tests {
             })
             .await;
         manager.track_worker(async {}).await;
+        let mut shutdown = Box::pin(manager.shutdown());
+        assert!(futures::poll!(&mut shutdown).is_pending());
+        // 放弃第一次等待不能中止 worker。重新等待时，两个调用方都要等到收尾。
+        drop(shutdown);
+        let other = manager.clone();
+        let (ready, waiting) = tokio::sync::oneshot::channel();
+        let concurrent = tokio::spawn(async move {
+            let shutdown = other.shutdown();
+            tokio::pin!(shutdown);
+            assert!(futures::poll!(&mut shutdown).is_pending());
+            ready.send(()).unwrap();
+            shutdown.await;
+        });
+        waiting.await.unwrap();
         let shutdown = manager.shutdown();
         tokio::pin!(shutdown);
         assert!(futures::poll!(&mut shutdown).is_pending());
         release.send(()).unwrap();
-        shutdown.await;
+        tokio::time::timeout(Duration::from_secs(2), async {
+            shutdown.await;
+            concurrent.await.unwrap();
+        })
+        .await
+        .expect("两个关停请求都应在传输收尾后返回");
         assert_eq!(
             manager.task_status(&id).await.unwrap().status,
             TaskStatus::Cancelled
         );
-        assert!(manager.inner.workers.lock().await.is_empty());
+        assert!(manager.inner.workers.lock().set.is_empty());
+    }
+
+    #[tokio::test]
+    async fn shutdown_waits_for_nested_transfers_even_if_registered_after_cancellation() {
+        for late in [false, true] {
+            let manager = manager().await;
+            let (agent, registration) = manager.start_managed(snapshot(TaskKind::Agent)).unwrap();
+            let mut cancel = registration.receiver();
+            let nested = manager.clone();
+            let transfer = snapshot(TaskKind::Download);
+            let id = transfer.task_id.clone();
+            let early = (!late).then(|| nested.start_managed(transfer.clone()).unwrap());
+            let (started, cleaning) = tokio::sync::oneshot::channel();
+            let (release, cleanup) = tokio::sync::oneshot::channel();
+            manager
+                .track_worker(async move {
+                    let _registration = registration;
+                    // 模拟已通过取消检查，关停恰好抢在登记或启动传输之前。
+                    cancel.changed().await.unwrap();
+                    let (child, child_reg) =
+                        early.unwrap_or_else(|| nested.start_managed(transfer).unwrap());
+                    nested
+                        .track_worker(async move {
+                            assert!(*child_reg.receiver().borrow());
+                            started.send(()).unwrap();
+                            cleanup.await.unwrap();
+                            child.cancelled(None);
+                        })
+                        .await;
+                    agent.cancelled(None);
+                })
+                .await;
+            tokio::time::timeout(Duration::from_secs(2), async {
+                let shutdown = manager.shutdown();
+                tokio::pin!(shutdown);
+                assert!(futures::poll!(&mut shutdown).is_pending());
+                cleaning.await.unwrap();
+                assert!(futures::poll!(&mut shutdown).is_pending());
+                release.send(()).unwrap();
+                shutdown.await;
+            })
+            .await
+            .expect("关停与嵌套传输不能相互等待");
+            assert_eq!(
+                manager.task_status(&id).await.unwrap().status,
+                TaskStatus::Cancelled
+            );
+            assert!(manager.inner.workers.lock().set.is_empty());
+        }
     }
 
     #[tokio::test]
