@@ -441,7 +441,53 @@ pub(crate) struct JobInstance {
     pub(crate) before_spill_read: Option<std::sync::Arc<dyn Fn() + Send + Sync>>,
 }
 
+/// 移交尚未发布的输出时，连续写整批页只打开一次文件。借用保证句柄不能
+/// 跨作业、跨批次复用；不使用用户态缓冲，以免回读看不到已记账的字节。
+pub(super) struct ReplayWriter<'a> {
+    job: &'a mut JobInstance,
+    temp_dir: &'a std::path::Path,
+    file: Option<File>,
+}
+
+impl ReplayWriter<'_> {
+    pub(super) fn append(&mut self, bytes: &[u8]) {
+        self.job.append_part(bytes, self.temp_dir, &mut self.file);
+    }
+
+    pub(super) fn skip_unavailable(&mut self, bytes: usize) {
+        self.job.skip_unavailable(bytes);
+    }
+}
+
+impl Drop for ReplayWriter<'_> {
+    fn drop(&mut self) {
+        // 移交前文件若已被系统清掉，不能再把后续输出当作文件开头写入。
+        if self.file.take().is_none() {
+            return;
+        }
+        if self
+            .job
+            .spill_path()
+            .is_some_and(|p| matches!(p.try_exists(), Ok(false)))
+        {
+            self.job.spill_bytes = 0;
+            self.job.spill_abandoned = true;
+        }
+    }
+}
+
 impl JobInstance {
+    pub(super) fn replay_writer<'a>(
+        &'a mut self,
+        temp_dir: &'a std::path::Path,
+    ) -> ReplayWriter<'a> {
+        ReplayWriter {
+            job: self,
+            temp_dir,
+            file: None,
+        }
+    }
+
     pub fn new(
         job_id: String,
         exec_id: u64,
@@ -528,6 +574,11 @@ impl JobInstance {
     /// 溢出文件达 [`MAX_SPILL_BYTES`] 后停止写入并只记一次警告：内存尾巴
     /// 继续滚动（诊断价值集中在尾部），超出的部分回读时如实报 lossy。
     pub fn append_output(&mut self, bytes: &[u8], temp_dir: &std::path::Path) {
+        // 已发布的作业允许两次输出之间删除日志，不长期持有句柄。
+        self.append_part(bytes, temp_dir, &mut None);
+    }
+
+    fn append_part(&mut self, bytes: &[u8], temp_dir: &std::path::Path, file: &mut Option<File>) {
         if bytes.is_empty() {
             return;
         }
@@ -539,7 +590,7 @@ impl JobInstance {
             )));
         }
         if !self.spill_abandoned {
-            self.spill_bytes = self.write_spill(bytes);
+            self.spill_bytes = self.write_spill(bytes, file);
         }
 
         if let Some(tail) = self.packed_tail.take() {
@@ -569,7 +620,7 @@ impl JobInstance {
 
     /// 把一段输出追加进溢出文件，返回文件新增后的总字节数。达到上限或
     /// 写入失败时放弃溢出（后续只保留内存尾巴），并各自警告一次。
-    fn write_spill(&mut self, bytes: &[u8]) -> usize {
+    fn write_spill(&mut self, bytes: &[u8], file: &mut Option<File>) -> usize {
         let Some(path) = self.spill_path.as_deref() else {
             return self.spill_bytes;
         };
@@ -586,12 +637,16 @@ impl JobInstance {
         let remaining = MAX_SPILL_BYTES - self.spill_bytes;
         let to_write = &bytes[..bytes.len().min(remaining)];
         // 文件若在运行中被删除，不能从头重建：迟到的输出会被误读成偏移 0 的旧日志。
-        match OpenOptions::new()
-            .create(self.spill_bytes == 0)
-            .append(true)
-            .open(path)
-        {
-            Ok(mut file) => {
+        let output = match file {
+            Some(f) => Ok(f),
+            None => OpenOptions::new()
+                .create(self.spill_bytes == 0)
+                .append(true)
+                .open(path)
+                .map(|f| file.insert(f)),
+        };
+        match output {
+            Ok(file) => {
                 if let Err(e) = file.write_all(to_write) {
                     self.spill_abandoned = true;
                     log::warn!(

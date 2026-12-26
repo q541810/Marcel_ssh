@@ -90,26 +90,28 @@ impl Collected {
 
     /// 在阻塞线程中逐页回放，工作内存与输出总长无关。移交后只剩前缀和总长。
     fn replay(&mut self, job: &mut JobInstance, temp_dir: &Path) {
-        job.append_output(self.prefix.as_bytes(), temp_dir);
+        let mut writer = job.replay_writer(temp_dir);
+        writer.append(self.prefix.as_bytes());
         let mut scratch = Vec::new();
         for page in self.pages.drain(..) {
             match page {
-                Page::Plain(bytes) => job.append_output(&bytes, temp_dir),
+                Page::Plain(bytes) => writer.append(&bytes),
                 Page::Compressed(bytes) => {
                     scratch.clear();
                     let decoded = ZlibDecoder::new(&bytes[..])
                         .take((PAGE_BYTES + 1) as u64)
                         .read_to_end(&mut scratch);
                     if matches!(decoded, Ok(PAGE_BYTES)) {
-                        job.append_output(&scratch, temp_dir);
+                        writer.append(&scratch);
                     } else {
                         log::warn!("command_exec: 前台输出暂存页损坏，回读将报告缺失");
-                        job.skip_unavailable(PAGE_BYTES);
+                        writer.skip_unavailable(PAGE_BYTES);
                     }
                 }
             }
         }
-        job.append_output(&self.partial, temp_dir);
+        writer.append(&self.partial);
+        drop(writer);
         let gap = self.end - job.total_bytes_written - self.overflow.len();
         if gap > 0 {
             job.skip_unavailable(gap);
@@ -329,6 +331,53 @@ mod tests {
             assert_eq!(read.text, all[offset..read.next_offset]);
             offset = read.next_offset;
         }
+    }
+
+    #[test]
+    fn handoff_does_not_recreate_an_unlinked_log_or_close_the_gap() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut instance = job();
+        let mut writer = instance.replay_writer(dir.path());
+        writer.append(&vec![b'a'; MAX_RING_BUFFER_BYTES]);
+        let path = std::fs::read_dir(dir.path())
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
+        std::fs::remove_file(&path).unwrap();
+        writer.append("移交前".as_bytes());
+        drop(writer);
+        assert_eq!(instance.spill_bytes(), 0);
+        instance.append_output("移交后".as_bytes(), dir.path());
+        assert!(!path.exists());
+        let tail = instance.output_snapshot(MAX_RING_BUFFER_BYTES, 128).read();
+        assert_eq!(tail.text, "移交前移交后");
+        assert!(!tail.lossy);
+        let missing = instance.output_snapshot(0, 128).read();
+        assert_eq!(missing.skipped_bytes, "移交前移交后".len());
+    }
+
+    #[test]
+    fn handoff_keeps_the_gap_when_a_page_is_damaged() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut captured = Collected::new(0, 0);
+        let mut pending = Vec::new();
+        captured.push(&"x".repeat(PAGE_BYTES * 3 + 10), &mut pending);
+        captured.pages[1] = Page::Compressed(Box::from(&b"bad"[..]));
+        let mut instance = job();
+        captured.replay(&mut instance, dir.path());
+        assert_eq!(instance.spill_bytes(), PAGE_BYTES);
+        assert_eq!(
+            std::fs::metadata(instance.spill_path().unwrap())
+                .unwrap()
+                .len(),
+            PAGE_BYTES as u64
+        );
+        let tail = instance.output_snapshot(PAGE_BYTES, 50).read();
+        assert_eq!(tail.skipped_bytes, PAGE_BYTES);
+        assert_eq!(tail.text_start_offset, PAGE_BYTES * 2);
+        assert_eq!(tail.text, "x".repeat(50));
     }
 
     #[test]
