@@ -5,6 +5,8 @@ import { createRoot, type Root } from 'react-dom/client';
 import { MOBILE_SWITCH_TAB_EVENT, reportMobileTab } from '@/lib/mobileTabs';
 import type { SavedConnection, Session } from '@/lib/types';
 import { useSettingsStore } from '@/stores/settingsStore';
+import * as memoryApi from '@/lib/memoryApi';
+import { useMemoryStore } from '@/stores/memoryStore';
 
 (globalThis as Record<string, unknown>).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -89,6 +91,12 @@ vi.mock('@/components/connection/useHostKeyMismatch', () => ({
 }));
 
 vi.mock('@/hooks/usePrivacyMode', () => ({ usePrivacyMode: () => mocks.privacy }));
+vi.mock('@/lib/tauriEvent', () => ({ subscribeTauriEvent: () => () => {} }));
+vi.mock('@/lib/memoryApi', () => ({
+  memoryOverview: vi.fn(),
+  memorySummaries: vi.fn(async () => []),
+  memoryCountForConnection: vi.fn(async () => 0),
+}));
 
 // 新建/编辑连接的浮层与此处无关，渲染它只会把密钥库等依赖拖进来。
 vi.mock('@/mobile/MobileConnectionForm', () => ({ default: () => null }));
@@ -157,6 +165,24 @@ afterEach(() => {
   act(() => root?.unmount());
   container?.remove();
   document.body.innerHTML = '';
+});
+
+it('连接卡片只按主机取记忆条数，跨设备删除后入口消失', async () => {
+  const counts = vi.mocked(memoryApi.memorySummaries)
+    .mockResolvedValueOnce([
+      { scope: 'group', key: 'c1', count: 9, newCount: 0 },
+      { scope: 'host', key: 'c1', count: 2, newCount: 0 },
+    ])
+    .mockResolvedValueOnce([]);
+  render();
+  await act(async () => {});
+  const button = () => container.querySelector('[aria-label="生产机 的记忆（2 条）"]');
+  expect(button()).not.toBeNull();
+  await act(async () => useMemoryStore.getState().refreshFromBackend());
+  expect(button()).toBeNull();
+  expect(counts).toHaveBeenCalledTimes(2);
+  expect(memoryApi.memoryOverview).not.toHaveBeenCalled();
+  expect(useMemoryStore.getState().overview).toBeNull();
 });
 
 describe('SSH 连接后打开的页面', () => {

@@ -14,11 +14,20 @@ import type {
   MemoryWriteOp,
   ReflectionNote,
   ScopeRef,
+  ScopeSummary,
 } from "./memory";
 
 /** 记忆管理页：全部记忆 + 各作用域计数。 */
 export async function memoryOverview(): Promise<MemoryOverview> {
   return invoke<MemoryOverview>("memory_overview");
+}
+
+/** 连接列表只取计数。即使旧后端仍返回正文，也不把这次读取当成完整概览。 */
+export async function memorySummaries(): Promise<ScopeSummary[]> {
+  const { summaries } = await invoke<Pick<MemoryOverview, 'summaries'>>("memory_overview", {
+    summariesOnly: true,
+  });
+  return summaries;
 }
 
 /** 用户在管理页的一批增删改 / 置顶（全有或全无）。 */

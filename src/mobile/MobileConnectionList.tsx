@@ -80,12 +80,9 @@ export default function MobileConnectionList({
   const deleteTargetConversationCount = useConnectionConversationCount(deleteTarget?.id ?? null);
   const archiveRetentionDays = useSettingsStore((s) => s.settings.archiveRetentionDays ?? 30);
   // 各台机器有几条记忆：有的才给「这台机器的记忆」入口（行尾空间有限，没有就不占位）。
-  const memorySummaries = useMemoryStore((s) => s.overview?.summaries);
-  useEffect(() => {
-    void useMemoryStore.getState().loadOverview();
-  }, []);
-  const hostMemoryCount = (id: string) =>
-    memorySummaries?.find((x) => x.scope === 'host' && x.key === id)?.count ?? 0;
+  const hostCounts = useMemoryStore((s) => s.hostCounts);
+  useEffect(() => useMemoryStore.getState().watchHostCounts(), []);
+  const hostMemoryCount = (id: string) => hostCounts.get(id) ?? 0;
   const [renamingGroup, setRenamingGroup] = useState<string | null>(null);
   const [renameInput, setRenameInput] = useState('');
   // 折叠状态（key = 分组名）。读写与 key 常量统一走 lib/connectionGroups。

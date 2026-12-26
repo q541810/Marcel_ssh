@@ -15,7 +15,7 @@ use crate::memory::inject::{carried_tiers, Carried};
 use crate::memory::model::{BatchContext, MemoryOpRecord, ReflectionNote, WriteOp};
 use crate::memory::reflect::emit_changed;
 use crate::memory::store::{ScopeSummary, StoreError};
-use crate::memory::{MemoryItem, ScopeRef, Source};
+use crate::memory::{MemoryItem, MemoryStore, ScopeRef, Source};
 use crate::AppState;
 
 fn store_err(e: StoreError) -> AppError {
@@ -25,17 +25,31 @@ fn store_err(e: StoreError) -> AppError {
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct MemoryOverview {
-    pub items: Vec<MemoryItem>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub items: Option<Vec<MemoryItem>>,
     pub summaries: Vec<ScopeSummary>,
 }
 
-/// 管理页：全部记忆 + 各作用域计数（几百条的量级，前端自己筛）。
+/// 默认返回管理页的完整列表。连接页只需计数，跳过正文读取和序列化。
 #[tauri::command]
-pub async fn memory_overview(state: State<'_, AppState>) -> Result<MemoryOverview, AppError> {
-    let store = &state.memory.store;
+pub async fn memory_overview(
+    state: State<'_, AppState>,
+    summaries_only: Option<bool>,
+) -> Result<MemoryOverview, AppError> {
+    read_overview(&state.memory.store, summaries_only).map_err(store_err)
+}
+
+fn read_overview(
+    store: &MemoryStore,
+    summaries_only: Option<bool>,
+) -> Result<MemoryOverview, StoreError> {
     Ok(MemoryOverview {
-        items: store.list_all().map_err(store_err)?,
-        summaries: store.scope_summaries().map_err(store_err)?,
+        items: if summaries_only.unwrap_or(false) {
+            None
+        } else {
+            Some(store.list_all()?)
+        },
+        summaries: store.scope_summaries()?,
     })
 }
 
@@ -269,4 +283,31 @@ pub async fn memory_assistant_cancel(
     run_id: String,
 ) -> Result<bool, AppError> {
     Ok(state.memory.assistant.cancel(&run_id))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn memory_overview_omits_items_only_when_requested() {
+        let store = MemoryStore::in_memory();
+        let op: WriteOp = serde_json::from_value(serde_json::json!({
+            "op": "add", "scope": "host", "scopeKey": "server-a",
+            "kind": "fact", "title": "部署", "content": "机器的记忆正文"
+        }))
+        .unwrap();
+        store
+            .apply(&BatchContext::new(Source::User, None), &[op])
+            .unwrap();
+        let read = |only| serde_json::to_value(read_overview(&store, only).unwrap()).unwrap();
+        let counts = read(Some(true));
+        assert!(counts.get("items").is_none());
+        assert_eq!(counts["summaries"][0]["key"], "server-a");
+        assert_eq!(counts["summaries"][0]["count"], 1);
+        let full = read(None);
+        assert_eq!(full["summaries"], counts["summaries"]);
+        assert_eq!(full["items"][0]["content"], "机器的记忆正文");
+        assert_eq!(full, read(Some(false)));
+    }
 }

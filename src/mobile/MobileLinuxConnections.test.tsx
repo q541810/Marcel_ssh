@@ -21,7 +21,7 @@ vi.mock('@/hooks/useSessionLifecycle', () => ({
   useSessionLifecycle: () => ({ onConnected: vi.fn(async () => {}) }),
 }));
 vi.mock('@/stores/memoryStore', () => ({
-  useMemoryStore: Object.assign(() => undefined, { getState: () => ({ loadOverview: vi.fn() }) }),
+  useMemoryStore: Object.assign(() => new Map(), { getState: () => ({ watchHostCounts: vi.fn() }) }),
 }));
 
 const env: ipc.LinuxEnvironment = { id: 'a', name: 'Debian', phase: 'running' };

@@ -12,6 +12,7 @@ import {
   type ReflectionEvent,
   type ReflectionNote,
   type ScopeRef,
+  type ScopeSummary,
 } from '@/lib/memory';
 import { useTaskStore } from './taskStore';
 
@@ -25,6 +26,8 @@ import { useTaskStore } from './taskStore';
 interface MemoryState {
   overview: MemoryOverview | null;
   overviewError: string | null;
+  hostCounts: ReadonlyMap<string, number>;
+  watchHostCounts: () => () => void;
   /** 每次后端说「记忆变了」就 +1：Agent 面板的「记忆 N」等据此重取。 */
   revision: number;
   /** 会话 → 复盘提示行（加载过的会话才有键）。 */
@@ -58,12 +61,64 @@ interface MemoryState {
 
 let subscribed = false;
 let overviewWanted = false;
+let hostCountWatchers = 0;
+type OverviewRead = 'counts' | 'full';
 let overviewInflight: Promise<void> | null = null;
-let overviewAgain = false;
+let queuedRead: OverviewRead | null = null;
+
+/** 列表只关心主机条数。编辑正文、标为已读、刷新空库都不必重画所有连接。 */
+function hostCountsOf(previous: ReadonlyMap<string, number>, summaries: ScopeSummary[]) {
+  const counts = new Map<string, number>();
+  for (const entry of summaries) {
+    if (entry.scope === 'host') counts.set(entry.key, entry.count);
+  }
+  if (previous.size !== counts.size) return counts;
+  for (const [id, count] of counts) if (previous.get(id) !== count) return counts;
+  return previous;
+}
+
+/** 两种读取串行合并。请求途中有写入要再读一轮，即使前一轮失败也不能漏掉管理页的全文请求。 */
+function readOverview(kind: OverviewRead): Promise<void> {
+  if (overviewInflight) {
+    if (queuedRead !== 'full') queuedRead = kind;
+    return overviewInflight;
+  }
+  overviewInflight = (async () => {
+    try {
+      do {
+        queuedRead = null;
+        try {
+          const overview = kind === 'full' ? await memoryApi.memoryOverview() : null;
+          const summaries = overview ? overview.summaries : await memoryApi.memorySummaries();
+          useMemoryStore.setState((state) => {
+            const hostCounts = hostCountsOf(state.hostCounts, summaries);
+            if (overview) return { overview, overviewError: null, hostCounts };
+            return hostCounts === state.hostCounts ? state : { hostCounts };
+          });
+        } catch (e) {
+          // 计数失败保留上次的角标，重新打开列表或收到变更时重试，不影响管理页。
+          if (kind === 'full') {
+            useMemoryStore.setState({ overviewError: getErrorMessage(e) });
+            if (hostCountWatchers && !queuedRead) queuedRead = 'counts';
+          }
+        }
+        if (queuedRead) kind = queuedRead;
+      } while (queuedRead);
+    } finally {
+      overviewInflight = null;
+    }
+  })();
+  return overviewInflight;
+}
+
+function refreshOverview() {
+  if (overviewWanted) return readOverview('full');
+  if (hostCountWatchers > 0 || overviewInflight) return readOverview('counts');
+}
 
 function refreshAfterChange(get: () => MemoryState, conversationId: string | null) {
   const state = get();
-  if (overviewWanted) void state.loadOverview();
+  void refreshOverview();
   // 撤销会改提示行里的「已撤销」状态；只重拉加载过的会话。
   const convs = conversationId ? [conversationId] : Object.keys(state.notes);
   for (const id of convs) if (state.notes[id]) void state.loadNotes(id);
@@ -73,6 +128,14 @@ function refreshAfterChange(get: () => MemoryState, conversationId: string | nul
 export const useMemoryStore = create<MemoryState>((set, get) => ({
   overview: null,
   overviewError: null,
+  hostCounts: new Map(),
+  watchHostCounts: () => {
+    get().init();
+    hostCountWatchers++;
+    // 已经在读的完整概览也会填充计数。StrictMode 重挂载不多排一轮。
+    if (hostCountWatchers === 1 && !overviewInflight) void readOverview('counts');
+    return () => { hostCountWatchers--; };
+  },
   revision: 0,
   notes: {},
   batches: {},
@@ -107,8 +170,8 @@ export const useMemoryStore = create<MemoryState>((set, get) => ({
     set((s) => ({ revision: s.revision + 1 }));
     const state = get();
     const pending: Promise<void>[] = [];
-    // 管理页没打开过就不去付这份查询的钱（`overviewWanted` 由首次 loadOverview 置位）。
-    if (overviewWanted) pending.push(state.loadOverview());
+    const refresh = refreshOverview();
+    if (refresh) pending.push(refresh);
     // 只重拉已经加载过的会话提示行，不替没打开过的会话预取。
     for (const id of Object.keys(state.notes)) pending.push(state.loadNotes(id));
     for (const batchId of Object.keys(state.batches)) pending.push(state.loadBatch(batchId));
@@ -118,24 +181,7 @@ export const useMemoryStore = create<MemoryState>((set, get) => ({
   loadOverview: async () => {
     get().init();
     overviewWanted = true;
-    if (overviewInflight) {
-      overviewAgain = true;
-      return overviewInflight;
-    }
-    overviewInflight = (async () => {
-      try {
-        do {
-          overviewAgain = false;
-          const overview = await memoryApi.memoryOverview();
-          set({ overview, overviewError: null });
-        } while (overviewAgain);
-      } catch (e) {
-        set({ overviewError: getErrorMessage(e) });
-      } finally {
-        overviewInflight = null;
-      }
-    })();
-    return overviewInflight;
+    return readOverview('full');
   },
 
   loadNotes: async (conversationId) => {

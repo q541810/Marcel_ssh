@@ -21,7 +21,7 @@ vi.mock('@/lib/tauri', () => ipc);
 vi.mock('@/hooks/useSessionLifecycle', () => ({ useSessionLifecycle: () => ({}) }));
 vi.mock('@/hooks/usePrivacyMode', () => ({ usePrivacyMode: () => false }));
 vi.mock('@/stores/memoryStore', () => ({
-  useMemoryStore: Object.assign(() => undefined, { getState: () => ({ loadOverview: vi.fn() }) }),
+  useMemoryStore: Object.assign(() => new Map(), { getState: () => ({ watchHostCounts: vi.fn() }) }),
 }));
 
 let root: Root;
