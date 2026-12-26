@@ -329,6 +329,15 @@ async fn search_keenable(
         .map_err(|e| AppError::Agent(format!("{} request failed: {}", who, e)))?;
 
     let status = resp.status();
+    if status == reqwest::StatusCode::UNAUTHORIZED {
+        // 不透传鉴权响应正文，避免服务端回显凭据。免 Key 接口失败不能误报为 Key 损坏。
+        let hint = if keyless {
+            "本次使用免 Key 接口，未发送 API Key。请稍后重试，或在搜索设置中填写 Keenable API Key。"
+        } else {
+            "Keenable 未接受已保存的 API Key。请在搜索设置中重新填写，或清除后使用免 Key 接口。"
+        };
+        return Err(AppError::Agent(format!("{who} HTTP {status}：{hint}")));
+    }
     let body = resp
         .text()
         .await
@@ -723,6 +732,16 @@ Connection: close
             .expect_err("401");
         let msg = err.to_string();
         assert!(msg.contains("Keenable search HTTP 401"), "{msg}");
+        assert!(
+            msg.contains("已保存的") && msg.contains("重新填写"),
+            "{msg}"
+        );
+        assert!(!msg.contains("invalid key"));
+        let (public, _) = serve_once(401, r#"{"detail":"invalid key"}"#);
+        let err = search_keenable("http://127.0.0.1:1", &public, "", "q", 5)
+            .await
+            .expect_err("401");
+        assert!(err.to_string().contains("免 Key"));
     }
 
     #[tokio::test]

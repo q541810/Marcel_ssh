@@ -274,7 +274,7 @@ impl AppState {
                     ConnectionStore::load_from_path(&connections_file)
                 }),
                 tokio::task::spawn_blocking(move || {
-                    AppSettings::load_from_path(&settings_file)
+                    AppSettings::load_with_search_migration(&settings_file)
                 }),
                 // ConversationDb involves SQLite file I/O + schema migration.
                 tokio::task::spawn_blocking(move || -> ConversationDb {
@@ -348,7 +348,7 @@ impl AppState {
             }
         };
 
-        let mut settings = match settings_res {
+        let (mut settings, legacy_tavily) = match settings_res {
             Ok(Ok(s)) => s,
             Ok(Err(e)) => {
                 log::warn!("无法加载应用设置，使用默认值：{}", e);
@@ -365,7 +365,7 @@ impl AppState {
                 };
                 append_load_warning(&mut settings_warning, msg);
                 load_failures.push(DataSourceId::Settings);
-                AppSettings::default()
+                (AppSettings::default(), false)
             }
             Err(join_err) => {
                 log::warn!("应用设置加载任务失败：{}", join_err);
@@ -374,7 +374,7 @@ impl AppState {
                     format!("应用设置加载任务失败: {}。当前使用默认设置。", join_err),
                 );
                 load_failures.push(DataSourceId::Settings);
-                AppSettings::default()
+                (AppSettings::default(), false)
             }
         };
 
@@ -407,33 +407,24 @@ impl AppState {
             }
         }
 
-        // 自愈：归一化思考强度档位（trim + 丢空 + 去重）。旧数据可能携带首尾
-        // 空格档位，会令任务注入（原始值全等比较）匹配失败而被静默忽略；
-        // 启动时修一次并落盘，与「展示、持久化、注入」语义对齐。
-        // 搜索 Key 槽位迁移：旧版 Brave/Tavily/Keenable 共用 `web_search_api_key`，
-        // 现在拆成独立槽位。按当前选中的提供商把旧值复制过去（用户选了谁，
-        // 旧槽位里就是谁的 Key）。Brave 继续用旧槽位不动；Tavily/Keenable
-        // 复制到新槽位。不删旧槽位——用户可能切回 Brave。幂等：新槽位已有值则跳过。
-        {
+        // V1 只有 Tavily 需要从共用槽位搬迁。新版中 Keenable / Tavily 留空都表示
+        // 使用免 Key 入口，不能根据当前（也可能是同步来的）选择把 Brave 的 Key 填回去。
+        if legacy_tavily {
             use crate::config::keychain::{self, SecretSlot};
-            use crate::config::settings::WebSearchApiProvider;
-            let old = keychain::get(&SecretSlot::WebSearchApiKey).unwrap_or(None);
-            if let Some(key) = old {
-                let target = match settings.experimental_settings.web_search_v2.provider {
-                    WebSearchApiProvider::Tavily => Some(SecretSlot::TavilySearchApiKey),
-                    WebSearchApiProvider::Keenable => Some(SecretSlot::KeenableSearchApiKey),
-                    _ => None,
-                };
-                if let Some(slot) = target {
-                    let existing = keychain::get(&slot).unwrap_or(None);
-                    if existing.is_none() {
-                        if let Err(e) = keychain::set(&slot, &key) {
-                            log::warn!("搜索 Key 槽位迁移失败: {e}");
-                        } else {
-                            log::info!("已将旧搜索 Key 迁移到独立槽位（{:?}）", slot);
-                        }
+            let migrate = || -> Result<(), crate::error::AppError> {
+                if !keychain::has(&SecretSlot::TavilySearchApiKey)? {
+                    if let Some(key) =
+                        keychain::get(&SecretSlot::WebSearchApiKey)?.map(zeroize::Zeroizing::new)
+                    {
+                        keychain::set(&SecretSlot::TavilySearchApiKey, &key)?;
                     }
                 }
+                Ok(())
+            };
+            match migrate() {
+                // 回写 webSearchV2，以后用户清空 Key 后重启也不会再复制。
+                Ok(()) => settings_needs_save = true,
+                Err(e) => log::warn!("旧版 Tavily 搜索 Key 迁移失败: {e}"),
             }
         }
 

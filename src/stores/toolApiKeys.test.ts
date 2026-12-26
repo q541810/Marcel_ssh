@@ -1,6 +1,7 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 const tauriMock = vi.hoisted(() => ({
+  getSettings: vi.fn(),
   saveWebSearchApiKey: vi.fn(),
   deleteWebSearchApiKey: vi.fn(),
   saveTavilySearchApiKey: vi.fn(),
@@ -24,6 +25,7 @@ import { clearToolApiKey, saveToolApiKey, searchProviderKeySlot } from '@/stores
 beforeEach(() => {
   for (const fn of Object.values(tauriMock)) fn.mockReset().mockResolvedValue(undefined);
   useSettingsStore.setState({
+    loaded: true,
     hasWebSearchApiKey: false,
     hasTavilySearchApiKey: false,
     hasKeenableSearchApiKey: false,
@@ -46,6 +48,27 @@ describe('searchProviderKeySlot', () => {
 
   it('keeps a custom endpoint off every vendor slot so an official key can never be sent to it', () => {
     expect(searchProviderKeySlot('custom')).toBe('custom');
+  });
+});
+
+describe('同步刷新与本机 Key 操作', () => {
+  it.each([true, false])('慢刷新不能把操作后的已保存标记改回 %s', async (before) => {
+    useSettingsStore.setState({ hasKeenableSearchApiKey: before });
+    let finish!: () => void;
+    tauriMock.getSettings.mockImplementationOnce(() => new Promise((resolve) => {
+      finish = () => resolve({
+        settings: useSettingsStore.getState().settings,
+        hasApiKey: false,
+        hasKeenableSearchApiKey: before,
+      });
+    }));
+    const refresh = useSettingsStore.getState().refreshFromBackend();
+    await vi.waitFor(() => expect(tauriMock.getSettings).toHaveBeenCalled());
+    const edit = before ? clearToolApiKey('keenable') : saveToolApiKey('keenable', 'new');
+    await Promise.resolve();
+    finish();
+    await Promise.all([refresh, edit]);
+    expect(useSettingsStore.getState().hasKeenableSearchApiKey).toBe(!before);
   });
 });
 
@@ -123,12 +146,16 @@ describe('saveToolApiKey', () => {
     expect(useSettingsStore.getState().hasCustomFetchApiKey).toBe(false);
   });
 
-  it('ignores blanks and the masked placeholder, which blur events deliver untouched', async () => {
-    for (const slot of ['search', 'deepseek', 'custom', 'customFetch', 'tavilyFetch'] as const) {
+  it('ignores blanks, placeholders and partially erased masks for all providers', async () => {
+    for (const slot of ['search', 'tavily', 'keenable', 'deepseek', 'custom', 'customFetch', 'tavilyFetch'] as const) {
       expect(await saveToolApiKey(slot, '')).toBe(false);
       expect(await saveToolApiKey(slot, '   ')).toBe(false);
       expect(await saveToolApiKey(slot, '********')).toBe(false);
+      expect(await saveToolApiKey(slot, '*****')).toBe(false);
+      expect(await saveToolApiKey(slot, ' * ')).toBe(false);
     }
+    expect(tauriMock.saveKeenableSearchApiKey).not.toHaveBeenCalled();
+    expect(tauriMock.saveTavilySearchApiKey).not.toHaveBeenCalled();
     expect(tauriMock.saveWebSearchApiKey).not.toHaveBeenCalled();
     expect(tauriMock.saveDeepseekToolsApiKey).not.toHaveBeenCalled();
     expect(tauriMock.saveCustomSearchApiKey).not.toHaveBeenCalled();

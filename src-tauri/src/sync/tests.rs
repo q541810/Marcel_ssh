@@ -62,11 +62,17 @@ fn webdav() -> StorageConfig {
 struct TestEvents {
     applied: Mutex<Vec<String>>,
     statuses: Mutex<Vec<SyncStatus>>,
+    on_check: Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 
 impl SyncEvents for TestEvents {
     fn status(&self, status: &SyncStatus) {
         self.statuses.lock().push(status.clone());
+        if status.activity.map(|a| a.phase) == Some(super::types::SyncPhase::Checking) {
+            if let Some(edit) = self.on_check.lock().take() {
+                edit();
+            }
+        }
     }
     fn data_applied(&self, source: &str) {
         self.applied.lock().push(source.to_string());
@@ -2382,6 +2388,161 @@ async fn secret_merge_after_interrupted_pull_keeps_cloud_conflicts_and_uploads_l
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn failed_keenable_upload_cannot_undo_a_local_revert_after_restart() {
+    let (mut a, mut b, cloud) = pair_with_cloud_secret().await;
+    b.engine
+        .enable_tier("secret", true, JoinStrategy::Merge)
+        .await
+        .unwrap();
+    let slot = SecretSlot::KeenableSearchApiKey;
+    for original in [Some("working"), None] {
+        let write = |dev: &Dev, value: Option<&str>| match value {
+            Some(v) => dev.secrets.set(&slot, v).unwrap(),
+            None => dev.secrets.delete(&slot).unwrap(),
+        };
+        write(&a, original);
+        a.sync().await;
+        b.sync().await;
+        // 清除失败后填回同一把 Key，或填错后又清除。未发布的操作都不能在重启后生效。
+        write(&a, original.is_none().then_some("wrong"));
+        cloud.clear_calls();
+        cloud.fail_next_n(super::storage::StorageError::Network("断网".into()), 10);
+        assert!(a.engine.run_round(RoundKind::Local).await.is_err());
+        assert!(cloud
+            .calls()
+            .iter()
+            .any(|s| s.starts_with("put ") && s.contains("/sec/")));
+        cloud.clear_failures();
+        write(&a, original);
+        a.rebuild_engine_with_secrets();
+        a.sync().await;
+        b.sync().await;
+        for dev in [&a, &b] {
+            assert_eq!(dev.secrets.get(&slot).unwrap().as_deref(), original);
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn landed_keenable_notifies_settings_even_when_a_private_key_download_fails() {
+    let (mut a, mut b, cloud) = pair_with_cloud_secret().await;
+    b.engine
+        .enable_tier("secret", true, JoinStrategy::Merge)
+        .await
+        .unwrap();
+    let slot = SecretSlot::KeenableSearchApiKey;
+    a.secrets.set(&slot, "new").unwrap();
+    let pem = crate::ssh::key_store::tests_support::sample_key(None);
+    a.dir_key_store.import_text(&pem, "跳板机", None).unwrap();
+    a.sync().await;
+    let blob = cloud
+        .paths()
+        .into_iter()
+        .find(|p| p.contains("/blob/"))
+        .unwrap();
+    cloud.fail_path(&blob, super::storage::StorageError::Network("断网".into()));
+    b.events.applied.lock().clear();
+    assert!(b.engine.run_round(RoundKind::Full).await.is_err());
+    assert_eq!(b.secrets.get(&slot).unwrap().as_deref(), Some("new"));
+    assert!(b.events.applied.lock().iter().any(|s| s == "secrets"));
+    b.events.statuses.lock().clear();
+    b.sync().await;
+    assert!(b
+        .events
+        .statuses
+        .lock()
+        .iter()
+        .any(|s| { s.activity.map(|a| a.phase) == Some(super::types::SyncPhase::Applying) }));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn keenable_refilled_while_checking_reaches_the_peer_in_the_same_round() {
+    let (mut phone, mut pc, _) = pair_with_cloud_secret().await;
+    pc.engine
+        .enable_tier("secret", true, JoinStrategy::Merge)
+        .await
+        .unwrap();
+    let slot = SecretSlot::KeenableSearchApiKey;
+    phone.secrets.set(&slot, "old").unwrap();
+    phone.sync().await;
+    // 电脑已捕获到本机为空，刚开始检查对端时用户填好新值。
+    let local = pc.secrets.clone();
+    *pc.events.on_check.lock() = Some(Box::new(move || {
+        local.set(&SecretSlot::KeenableSearchApiKey, "new").unwrap();
+    }));
+    pc.sync().await;
+    assert_eq!(pc.secrets.get(&slot).unwrap().as_deref(), Some("new"));
+    phone.sync().await;
+    assert_eq!(phone.secrets.get(&slot).unwrap().as_deref(), Some("new"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn offline_phone_keenable_read_cannot_restore_a_replaced_key() {
+    let cloud = MemoryStorage::new();
+    let clock = new_clock();
+    let mut pc = Dev::new("PC", &cloud, &clock, Platform::Desktop).await;
+    let mut phone = Dev::new("Phone", &cloud, &clock, Platform::Android).await;
+    pc.rebuild_engine_with_secrets();
+    phone.rebuild_engine_with_secrets();
+    let (_, code) = pc.create().await;
+    phone.join_code(&code).await.unwrap();
+    let slot = SecretSlot::KeenableSearchApiKey;
+    pc.secrets.set(&slot, "old").unwrap();
+    for dev in [&mut pc, &mut phone] {
+        dev.engine
+            .enable_tier("secret", true, JoinStrategy::Merge)
+            .await
+            .unwrap();
+    }
+    pc.secrets.delete(&slot).unwrap();
+    pc.sync().await;
+    pc.secrets.set(&slot, "replacement").unwrap();
+    pc.sync().await;
+
+    // 手机离线时读到旧值。重启后仅使用搜索，不应把旧值发回去。
+    phone.rebuild_engine_with_secrets();
+    assert_eq!(phone.secrets.get(&slot).unwrap().as_deref(), Some("old"));
+    cloud.clear_calls();
+    phone.sync().await;
+    pc.sync().await;
+    assert!(!cloud
+        .calls()
+        .iter()
+        .any(|s| s.starts_with("put ") && s.contains("/sec/")));
+    for dev in [&pc, &phone] {
+        assert_eq!(
+            dev.secrets.get(&slot).unwrap().as_deref(),
+            Some("replacement")
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn keenable_changes_refresh_the_other_devices_key_status_only_on_landing() {
+    let (mut a, mut b, _) = pair_with_cloud_secret().await;
+    b.engine
+        .enable_tier("secret", true, JoinStrategy::Merge)
+        .await
+        .unwrap();
+    let slot = SecretSlot::KeenableSearchApiKey;
+    for value in [Some("old"), None, Some("replaced")] {
+        b.events.applied.lock().clear();
+        match value {
+            Some(s) => a.secrets.set(&slot, s).unwrap(),
+            None => a.secrets.delete(&slot).unwrap(),
+        }
+        a.sync().await;
+        b.sync().await;
+        b.sync().await;
+        assert_eq!(b.secrets.get(&slot).unwrap().as_deref(), value);
+        let brave = b.secrets.get(&SecretSlot::WebSearchApiKey).unwrap();
+        assert_eq!(brave.as_deref(), Some(A_SECRET));
+        let applied = b.events.applied.lock();
+        assert_eq!(applied.iter().filter(|s| *s == "secrets").count(), 1);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn first_capture_after_restart_preserves_a_changed_secret() {
     let (mut a, mut b, _) = pair_with_cloud_secret().await;
     let slot = SecretSlot::WebSearchApiKey;
@@ -2658,6 +2819,9 @@ async fn private_keys_sync_and_survive_a_restart() {
         b.dir_key_store.export_for_sync(&meta.id).is_none(),
         "A 删了以后 B 也要删"
     );
+    b.events.applied.lock().clear();
+    b.sync().await;
+    assert!(!b.events.applied.lock().iter().any(|s| s == "secrets"));
 }
 
 /// T7：私钥正文（含它的明文片段）不能以明文出现在磁盘上——本机库里要重新封装。

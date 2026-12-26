@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect } from 'react';
 import type {
   ExperimentalSettings,
   FetchApiProtocol,
@@ -33,13 +33,7 @@ import {
 } from '@/lib/webSearchProviders';
 import { useCustomSearchApi } from '@/hooks/useCustomSearchApi';
 import { useCustomFetchApi } from '@/hooks/useCustomFetchApi';
-import {
-  clearToolApiKey,
-  saveToolApiKey,
-  searchProviderKeySlot,
-  useHasToolApiKey,
-  type ToolApiKeySlot,
-} from '@/stores/toolApiKeys';
+import { searchProviderKeySlot, useToolApiKeyInput, type ToolApiKeySlot } from '@/stores/toolApiKeys';
 import { MobileChoiceGroup as ChoiceGroup } from '@/mobile/ui/MobileChoiceGroup';
 import { MobileSettingRow } from './MobileSettingRow';
 
@@ -125,34 +119,30 @@ export function selectMobileFetchMode(
 const KEY_INPUT_CLASS =
   'flex-1 rounded-lg field px-3 py-2.5 font-mono text-body text-fg';
 
-/** 联网工具的 API Key 输入框。已存时回显掩码；失焦即保存；Key 永不回传前端。 */
 function ToolApiKeyInput({ slot, placeholder }: { slot: ToolApiKeySlot; placeholder: string }) {
-  const hasKey = useHasToolApiKey(slot);
-  const [draft, setDraft] = useState('');
+  const { hasKey, input, clear, error } = useToolApiKeyInput(slot, placeholder);
 
   return (
-    <div className="mt-2 flex items-center gap-2">
-      <input
-        type="password"
-        value={draft || (hasKey ? '********' : '')}
-        onChange={(e) => setDraft(e.target.value)}
-        onBlur={() => {
-          void saveToolApiKey(slot, draft).then((saved) => saved && setDraft(''));
-        }}
-        placeholder={hasKey ? '已保存，输入新 Key 可覆盖' : placeholder}
-        autoComplete="off"
-        className={KEY_INPUT_CLASS}
-      />
-      {hasKey && (
-        <button
-          type="button"
-          onClick={() => void clearToolApiKey(slot).then((cleared) => cleared && setDraft(''))}
-          className="flex-shrink-0 rounded-lg bg-fill px-3 py-2.5 text-body text-fg active:bg-state-mid"
-        >
-          清除
-        </button>
-      )}
-    </div>
+    <>
+      <div className="mt-2 flex items-center gap-2">
+        <input
+          {...input}
+          type="password"
+          autoComplete="off"
+          className={`min-w-0 ${KEY_INPUT_CLASS}`}
+        />
+        {hasKey && (
+          <button
+            type="button"
+            onClick={clear}
+            className="flex-shrink-0 rounded-lg bg-fill px-3 py-2.5 text-body text-fg active:bg-state-mid"
+          >
+            清除
+          </button>
+        )}
+      </div>
+      {error && <p role="alert" className="mt-1 text-meta text-red-400">{error}</p>}
+    </>
   );
 }
 

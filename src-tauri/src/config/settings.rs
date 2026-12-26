@@ -1197,14 +1197,15 @@ impl AppSettings {
     /// - 其它组合 = 用户显式改过某一项 → 原样搬进 V2，不覆盖他的选择。
     ///
     /// 全新安装没有配置文件，直接落 `WebSearchV2::default()`。
-    pub fn migrate_web_search_v2_from_legacy(&mut self, raw: &str) {
+    /// 返回是否从明确选用 Tavily 的旧配置升级，供启动时一次性迁移旧 Key。
+    fn migrate_web_search_v2_from_legacy(&mut self, raw: &str) -> bool {
         let has_v2 = serde_json::from_str::<serde_json::Value>(raw)
             .ok()
             .and_then(|v| v.get("experimentalSettings").cloned())
             .and_then(|e| e.get("webSearchV2").map(|_| ()))
             .is_some();
         if has_v2 {
-            return;
+            return false;
         }
         let exp = &mut self.experimental_settings;
         let used_old_defaults = exp.web_search_mode == WebSearchMode::Browser
@@ -1217,6 +1218,7 @@ impl AppSettings {
                 provider: exp.web_search_api_provider,
             }
         };
+        exp.web_search_api_provider == WebSearchApiProvider::Tavily
     }
 
     /// 旧的共用名单 `commandList` → 白名单名单 / 自定义规则。
@@ -1295,17 +1297,26 @@ impl JsonPersistable for AppSettings {
     /// `migrate_update_mode_from_legacy`）。原始文本读不到时跳过迁移 ——
     /// 此时保持 serde 的默认值（自动更新），与旧版本行为一致。
     fn load_from_path(path: &std::path::Path) -> Result<Self, crate::error::AppError> {
+        Self::load_with_search_migration(path).map(|(settings, _)| settings)
+    }
+}
+
+impl AppSettings {
+    /// 只在本地启动时消费迁移标记。同步来的提供商选择不能触发密钥复制。
+    pub(crate) fn load_with_search_migration(
+        path: &std::path::Path,
+    ) -> Result<(Self, bool), crate::error::AppError> {
         // 与 `load_parsed` 同一套读取/解析语义，但原文只读一次（迁移判定还要
         // 用它判「字段是否显式存在」，原来为这一步把整个文件重读一遍）。
         if !path.exists() {
-            return Ok(Self::default());
+            return Ok((Self::default(), false));
         }
         let raw = std::fs::read_to_string(path)
             .map_err(|e| crate::error::AppError::Config(format!("读取配置文件失败: {}", e)))?;
         if raw.trim().is_empty() {
-            return Ok(Self::default());
+            return Ok((Self::default(), false));
         }
-        Self::parse_with_migrations(&raw)
+        Self::parse_with_search_migration(&raw)
     }
 }
 
@@ -1316,13 +1327,17 @@ impl AppSettings {
     /// **读配置文件与跨设备同步落地共用这一个入口**——同步落地出来的 JSON 也要走完全一样的
     /// 迁移，否则「从文件读」和「从云端合并」会得到不同的设置。
     pub fn parse_with_migrations(raw: &str) -> Result<Self, crate::error::AppError> {
+        Self::parse_with_search_migration(raw).map(|(settings, _)| settings)
+    }
+
+    fn parse_with_search_migration(raw: &str) -> Result<(Self, bool), crate::error::AppError> {
         let mut parsed: Self = serde_json::from_str(raw)
             .map_err(|e| crate::error::AppError::Config(format!("解析配置文件失败: {}", e)))?;
         parsed.migrate_update_mode_from_legacy(raw);
         parsed.migrate_tool_approval_from_legacy(raw);
         parsed.migrate_command_list_from_legacy(raw);
-        parsed.migrate_web_search_v2_from_legacy(raw);
-        Ok(parsed)
+        let legacy_tavily = parsed.migrate_web_search_v2_from_legacy(raw);
+        Ok((parsed, legacy_tavily))
     }
 
     /// [`Self::parse_with_migrations`] 的 JSON 值版本（同步落地用）。
@@ -1690,8 +1705,27 @@ mod tests {
         assert_eq!(s.http_fetch_mode, HttpFetchMode::Browser);
     }
 
+    #[test]
+    fn keenable_never_inherits_a_brave_key_and_tavily_only_migrates_once() {
+        for raw in [
+            r#"{}"#,
+            r#"{"experimentalSettings":{"webSearchApiProvider":"brave"}}"#,
+            r#"{"experimentalSettings":{"webSearchV2":{"mode":"api","provider":"keenable"}}}"#,
+            r#"{"experimentalSettings":{"webSearchApiProvider":"tavily","webSearchV2":{"mode":"api","provider":"keenable"}}}"#,
+        ] {
+            let (_, migrate) = AppSettings::parse_with_search_migration(raw).unwrap();
+            assert!(!migrate);
+        }
+        let legacy = r#"{"experimentalSettings":{"webSearchApiProvider":"tavily"}}"#;
+        let (settings, migrate) = AppSettings::parse_with_search_migration(legacy).unwrap();
+        assert!(migrate);
+        let saved = serde_json::to_string(&settings).unwrap();
+        let (_, migrate_again) = AppSettings::parse_with_search_migration(&saved).unwrap();
+        assert!(!migrate_again);
+    }
+
     /// 旧配置没有 `webSearchV2` 时的两条路：
-    /// - V1 就是老默认（browser + brave）→ 用新默认（api + keepenable）；
+    /// - V1 就是老默认（browser + brave）→ 用新默认（api + keenable）；
     /// - 改过任何一项 → 原样搬进 V2，不覆盖他的选择。
     #[test]
     fn web_search_v2_switches_only_users_who_kept_the_old_defaults() {

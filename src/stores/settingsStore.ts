@@ -315,14 +315,14 @@ function hydrateSettings(fromDisk: AppSettings): AppSettings {
 }
 
 /**
- * 设置读写的串行队列（保存与同步后刷新共用）。
+ * 设置读写的串行队列（加载、保存、工具 Key 写入和同步后刷新共用）。
  *
  * 没有它：两次几乎同时的 `update` 各自拿同一份旧设置合并，后完成的整份覆盖先完成的
  * （丢更新）；同步刷新夹在一次在途保存中间，则会被保存完成后的 `set` 盖回旧值。
  * 空闲时 job 同步开跑（不多等一个微任务），排队时接在上一个之后；上一个失败不影响下一个。
  */
 let writeTail: Promise<void> | null = null;
-function serialize<T>(job: () => Promise<T>): Promise<T> {
+export function serializeSettings<T>(job: () => Promise<T>): Promise<T> {
   const run = writeTail ? writeTail.then(job) : job();
   const settled = run.then(
     () => undefined,
@@ -371,40 +371,41 @@ export const useSettingsStore = create<SettingsState>((set, get) => ({
     setNotificationVolume(merged.notificationSettings?.notificationVolume ?? 70);
   },
 
-  load: async (force = false) => {
-    if (get().loaded && !force) return;
-    try {
-      const resp = await tauri.getSettings();
-      const merged = hydrateSettings(resp.settings);
-      set({
-        settings: merged,
-        loaded: true,
-        hasApiKey: resp.hasApiKey,
-        hasWebSearchApiKey: resp.hasWebSearchApiKey ?? false,
-        hasTavilySearchApiKey: resp.hasTavilySearchApiKey ?? false,
-        hasKeenableSearchApiKey: resp.hasKeenableSearchApiKey ?? false,
-        hasDeepseekToolsApiKey: resp.hasDeepseekToolsApiKey ?? false,
-        hasCustomSearchApiKey: resp.hasCustomSearchApiKey ?? false,
-        hasCustomFetchApiKey: resp.hasCustomFetchApiKey ?? false,
-        hasTavilyFetchApiKey: resp.hasTavilyFetchApiKey ?? false,
-        hasJevApiKey: resp.hasJevApiKey ?? false,
-        channelKeyStatus: toKeyStatusMap(resp.channelKeyStatus),
-        warning: resp.warning ?? null,
-      });
-      setNotificationVolume(merged.notificationSettings?.notificationVolume ?? 70);
-    } catch (err) {
-      console.error('加载设置失败:', err);
-      set({ loaded: false });
-      throw err;
-    }
-  },
+  load: (force = false) =>
+    serializeSettings(async () => {
+      if (get().loaded && !force) return;
+      try {
+        const resp = await tauri.getSettings();
+        const merged = hydrateSettings(resp.settings);
+        set({
+          settings: merged,
+          loaded: true,
+          hasApiKey: resp.hasApiKey,
+          hasWebSearchApiKey: resp.hasWebSearchApiKey ?? false,
+          hasTavilySearchApiKey: resp.hasTavilySearchApiKey ?? false,
+          hasKeenableSearchApiKey: resp.hasKeenableSearchApiKey ?? false,
+          hasDeepseekToolsApiKey: resp.hasDeepseekToolsApiKey ?? false,
+          hasCustomSearchApiKey: resp.hasCustomSearchApiKey ?? false,
+          hasCustomFetchApiKey: resp.hasCustomFetchApiKey ?? false,
+          hasTavilyFetchApiKey: resp.hasTavilyFetchApiKey ?? false,
+          hasJevApiKey: resp.hasJevApiKey ?? false,
+          channelKeyStatus: toKeyStatusMap(resp.channelKeyStatus),
+          warning: resp.warning ?? null,
+        });
+        setNotificationVolume(merged.notificationSettings?.notificationVolume ?? 70);
+      } catch (err) {
+        console.error('加载设置失败:', err);
+        set({ loaded: false });
+        throw err;
+      }
+    }),
 
   save: async (settings: AppSettings, base?: AppSettings) => {
     if (!get().loaded) {
       console.warn('[settingsStore] save() blocked — settings not loaded yet');
       return;
     }
-    await serialize(async () => {
+    await serializeSettings(async () => {
       // 排到队里再取「最新」：前面的保存 / 同步刷新可能已经改过 store。
       const next = base ? threeWayMerge(base, settings, get().settings) : settings;
       await tauri.saveSettings(next);
@@ -418,10 +419,10 @@ export const useSettingsStore = create<SettingsState>((set, get) => ({
       return;
     }
     // base = 调用方此刻看到的设置；mine = 调用方想要的结果。
-    // 真正落盘时再拿最新值做合并（见 serialize 的说明）。
+    // 真正落盘时再拿最新值做合并（见 serializeSettings 的说明）。
     const base = get().settings;
     const mine = { ...base, ...patch };
-    await serialize(async () => {
+    await serializeSettings(async () => {
       const next = threeWayMerge(base, mine, get().settings);
       await tauri.saveSettings(next);
       set({ settings: next, preview: null });
@@ -429,7 +430,7 @@ export const useSettingsStore = create<SettingsState>((set, get) => ({
   },
 
   refreshFromBackend: () =>
-    serialize(async () => {
+    serializeSettings(async () => {
       if (!get().loaded) return;
       try {
         const resp = await tauri.getSettings();

@@ -566,8 +566,16 @@ fn notify_if_secret(slot: &SecretSlot) {
 // 平台分流（桌面 keyring / Android）全在上面的 `store_impl`，这里只管「槽位 → 账号名」。
 // 错误信息只带槽位的中文名与底层错误，**绝不带机密本身**。
 
+/// 同步落地需要在同一个临界区里复核本机值并调用 set / delete。
+/// 只包同步的系统调用，不跨网络请求或 await 持有。
+pub(crate) fn write_guard() -> parking_lot::ReentrantMutexGuard<'static, ()> {
+    static WRITES: parking_lot::ReentrantMutex<()> = parking_lot::ReentrantMutex::new(());
+    WRITES.lock()
+}
+
 /// 把机密写进槽位（已有则覆盖）。
 pub fn set(slot: &SecretSlot, secret: &str) -> Result<(), AppError> {
+    let _write = write_guard();
     let entry = store_impl::entry(SERVICE, &slot.account())
         .map_err(|e| AppError::Config(format!("密钥链初始化失败：{}", e)))?;
     entry
@@ -588,6 +596,7 @@ pub fn get(slot: &SecretSlot) -> Result<Option<String>, AppError> {
 
 /// 删除槽位里的机密；本来就没有视为成功。
 pub fn delete(slot: &SecretSlot) -> Result<(), AppError> {
+    let _write = write_guard();
     let entry = store_impl::entry(SERVICE, &slot.account())
         .map_err(|e| AppError::Config(format!("密钥链初始化失败：{}", e)))?;
     store_impl::delete_if_exists(&entry)
@@ -604,7 +613,7 @@ pub fn delete(slot: &SecretSlot) -> Result<(), AppError> {
 /// 要把出错当作「没有」的地方（设置页 / 启动快照的 `hasXxx` 标记）自己 `unwrap_or(false)`，
 /// 要把错误弹给用户的地方（`config_has_password` 等命令）直接 `?`。
 pub fn has(slot: &SecretSlot) -> Result<bool, AppError> {
-    get(slot).map(|secret| secret.is_some())
+    get(slot).map(|secret| secret.map(zeroize::Zeroizing::new).is_some())
 }
 
 // ── 孤儿渠道密钥清理 ─────────────────────────────────────────────────────────
@@ -717,18 +726,20 @@ pub fn purge_orphan_channel_secrets(known_channel_ids: &[String]) -> Result<usiz
 ///
 /// 一次成组的同步系统调用（每个槽位一次密钥链读取）：异步上下文里最好放进
 /// `spawn_blocking`。读失败一律按「没有」算——与改造前 `.ok().flatten().is_some()` 一致。
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct FeatureKeyFlags {
     /// 旧版单配置 Key 是否还在（`SecretSlot::LegacyLlmApiKey`）。
+    #[serde(skip)]
     pub legacy_llm_api_key: bool,
-    pub web_search_api_key: bool,
-    pub tavily_search_api_key: bool,
-    pub keenable_search_api_key: bool,
-    pub deepseek_tools_api_key: bool,
-    pub custom_search_api_key: bool,
-    pub custom_fetch_api_key: bool,
-    pub tavily_fetch_api_key: bool,
-    pub jev_api_key: bool,
+    pub has_web_search_api_key: bool,
+    pub has_tavily_search_api_key: bool,
+    pub has_keenable_search_api_key: bool,
+    pub has_deepseek_tools_api_key: bool,
+    pub has_custom_search_api_key: bool,
+    pub has_custom_fetch_api_key: bool,
+    pub has_tavily_fetch_api_key: bool,
+    pub has_jev_api_key: bool,
 }
 
 impl FeatureKeyFlags {
@@ -736,14 +747,14 @@ impl FeatureKeyFlags {
         let present = |slot: SecretSlot| has(&slot).unwrap_or(false);
         FeatureKeyFlags {
             legacy_llm_api_key: present(SecretSlot::LegacyLlmApiKey),
-            web_search_api_key: present(SecretSlot::WebSearchApiKey),
-            tavily_search_api_key: present(SecretSlot::TavilySearchApiKey),
-            keenable_search_api_key: present(SecretSlot::KeenableSearchApiKey),
-            deepseek_tools_api_key: present(SecretSlot::DeepseekToolsApiKey),
-            custom_search_api_key: present(SecretSlot::CustomSearchApiKey),
-            custom_fetch_api_key: present(SecretSlot::CustomFetchApiKey),
-            tavily_fetch_api_key: present(SecretSlot::TavilyFetchApiKey),
-            jev_api_key: present(SecretSlot::JevApiKey),
+            has_web_search_api_key: present(SecretSlot::WebSearchApiKey),
+            has_tavily_search_api_key: present(SecretSlot::TavilySearchApiKey),
+            has_keenable_search_api_key: present(SecretSlot::KeenableSearchApiKey),
+            has_deepseek_tools_api_key: present(SecretSlot::DeepseekToolsApiKey),
+            has_custom_search_api_key: present(SecretSlot::CustomSearchApiKey),
+            has_custom_fetch_api_key: present(SecretSlot::CustomFetchApiKey),
+            has_tavily_fetch_api_key: present(SecretSlot::TavilyFetchApiKey),
+            has_jev_api_key: present(SecretSlot::JevApiKey),
         }
     }
 }

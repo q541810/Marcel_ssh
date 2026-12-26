@@ -946,6 +946,10 @@ impl SyncEngine {
         let now_ms = self.deps.now_ms.clone();
         Arc::new(move |update| {
             let (phase, progress) = match update {
+                StreamUpdate::SecretsChanged => {
+                    events.data_applied("secrets");
+                    return;
+                }
                 StreamUpdate::Phase(phase) => (phase, None),
                 StreamUpdate::Progress(name, phase, p) => (phase, Some((name, p))),
             };

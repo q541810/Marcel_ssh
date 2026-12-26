@@ -1,4 +1,4 @@
-import { useState, useEffect } from 'react';
+import { useEffect } from 'react';
 import { Check } from 'lucide-react';
 import type {
   ExperimentalSettings,
@@ -36,13 +36,7 @@ import {
 } from '@/lib/webSearchProviders';
 import { useCustomSearchApi } from '@/hooks/useCustomSearchApi';
 import { useCustomFetchApi } from '@/hooks/useCustomFetchApi';
-import {
-  clearToolApiKey,
-  saveToolApiKey,
-  searchProviderKeySlot,
-  useHasToolApiKey,
-  type ToolApiKeySlot,
-} from '@/stores/toolApiKeys';
+import { searchProviderKeySlot, useToolApiKeyInput, type ToolApiKeySlot } from '@/stores/toolApiKeys';
 
 /** 多机操控的机器集合复选。数据源 = 已保存连接；勾选结果直接进
  *  `experimentalSettings.multiHostConnectionIds`（与后端白名单同一份）。 */
@@ -118,34 +112,26 @@ function MachinePicker({
   );
 }
 
-/** 联网工具的 API Key 输入框。已存时回显掩码；失焦即保存；Key 永不回传前端。 */
 function ToolApiKeyInput({ slot, placeholder }: { slot: ToolApiKeySlot; placeholder: string }) {
-  const hasKey = useHasToolApiKey(slot);
-  const [draft, setDraft] = useState('');
+  const { hasKey, input, clear, error } = useToolApiKeyInput(slot, placeholder);
 
   return (
-    <div className="flex-1 flex gap-2 items-center">
-      <input
-        type="password"
-        value={draft || (hasKey ? '********' : '')}
-        onChange={(e) => setDraft(e.target.value)}
-        onBlur={() => {
-          void saveToolApiKey(slot, draft).then((saved) => saved && setDraft(''));
-        }}
-        placeholder={hasKey ? '已保存，输入新 Key 可覆盖' : placeholder}
-        autoComplete="off"
-        className="flex-1 rounded-lg field px-3 py-2 text-body font-mono text-fg"
-      />
-      {hasKey && (
-        <Button
-          variant="secondary"
-          size="sm"
-          onClick={() => void clearToolApiKey(slot).then((cleared) => cleared && setDraft(''))}
-        >
-          清除
-        </Button>
-      )}
-    </div>
+    <>
+      <div className="flex-1 flex gap-2 items-center">
+        <input
+          {...input}
+          type="password"
+          autoComplete="off"
+          className="min-w-0 flex-1 rounded-lg field px-3 py-2 text-body font-mono text-fg"
+        />
+        {hasKey && (
+          <Button type="button" variant="secondary" size="sm" onClick={clear}>
+            清除
+          </Button>
+        )}
+      </div>
+      {error && <p role="alert" className="mt-1 text-meta text-red-400">{error}</p>}
+    </>
   );
 }
 

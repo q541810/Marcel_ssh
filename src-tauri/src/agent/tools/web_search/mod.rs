@@ -282,7 +282,9 @@ async fn run_search(
             .map(SearchAttempt::direct)
             .map_err(|e| e.to_string()),
         WebSearchMode::Api => {
-            let key = search_api_key(api_target.provider).map_err(|e| e.to_string())?;
+            let key = zeroize::Zeroizing::new(
+                search_api_key(api_target.provider).map_err(|e| e.to_string())?,
+            );
             api::search(api_target, &key, query, max_results)
                 .await
                 .map(SearchAttempt::direct)

@@ -1,5 +1,6 @@
+import { useRef, useState, type ChangeEvent } from 'react';
 import * as tauri from '@/lib/tauri';
-import { useSettingsStore } from '@/stores/settingsStore';
+import { serializeSettings, useSettingsStore } from '@/stores/settingsStore';
 import type { WebSearchApiProvider } from '@/lib/types';
 
 /**
@@ -58,72 +59,112 @@ export function useHasToolApiKey(slot: ToolApiKeySlot): boolean {
   });
 }
 
-/**
- * 保存输入框里的 Key。空白或回显用的掩码占位（`********`）不算输入，原样忽略——
- * 失焦事件会在用户没改任何东西时也触发，不能把掩码写进密钥链。
- * 返回是否真的写入了。
- */
+/** 空白、旧版掩码和退格后剩下的星号都不能覆盖已保存的 Key。 */
 export async function saveToolApiKey(slot: ToolApiKeySlot, raw: string): Promise<boolean> {
   const trimmed = raw.trim();
-  if (!trimmed || trimmed.includes('******')) return false;
-  try {
-    if (slot === 'tavily') {
-      await tauri.saveTavilySearchApiKey(trimmed);
-      useSettingsStore.setState({ hasTavilySearchApiKey: true });
-    } else if (slot === 'keenable') {
-      await tauri.saveKeenableSearchApiKey(trimmed);
-      useSettingsStore.setState({ hasKeenableSearchApiKey: true });
-    } else if (slot === 'deepseek') {
-      await tauri.saveDeepseekToolsApiKey(trimmed);
-      useSettingsStore.setState({ hasDeepseekToolsApiKey: true });
-    } else if (slot === 'customFetch') {
-      await tauri.saveCustomFetchApiKey(trimmed);
-      useSettingsStore.setState({ hasCustomFetchApiKey: true });
-    } else if (slot === 'tavilyFetch') {
-      await tauri.saveTavilyFetchApiKey(trimmed);
-      useSettingsStore.setState({ hasTavilyFetchApiKey: true });
-    } else if (slot === 'custom') {
-      await tauri.saveCustomSearchApiKey(trimmed);
-      useSettingsStore.setState({ hasCustomSearchApiKey: true });
-    } else {
-      await tauri.saveWebSearchApiKey(trimmed);
-      useSettingsStore.setState({ hasWebSearchApiKey: true });
+  if (!trimmed || /^\*+$/.test(trimmed) || trimmed.includes('******')) return false;
+  return serializeSettings(async () => {
+    try {
+      if (slot === 'tavily') {
+        await tauri.saveTavilySearchApiKey(trimmed);
+        useSettingsStore.setState({ hasTavilySearchApiKey: true });
+      } else if (slot === 'keenable') {
+        await tauri.saveKeenableSearchApiKey(trimmed);
+        useSettingsStore.setState({ hasKeenableSearchApiKey: true });
+      } else if (slot === 'deepseek') {
+        await tauri.saveDeepseekToolsApiKey(trimmed);
+        useSettingsStore.setState({ hasDeepseekToolsApiKey: true });
+      } else if (slot === 'customFetch') {
+        await tauri.saveCustomFetchApiKey(trimmed);
+        useSettingsStore.setState({ hasCustomFetchApiKey: true });
+      } else if (slot === 'tavilyFetch') {
+        await tauri.saveTavilyFetchApiKey(trimmed);
+        useSettingsStore.setState({ hasTavilyFetchApiKey: true });
+      } else if (slot === 'custom') {
+        await tauri.saveCustomSearchApiKey(trimmed);
+        useSettingsStore.setState({ hasCustomSearchApiKey: true });
+      } else {
+        await tauri.saveWebSearchApiKey(trimmed);
+        useSettingsStore.setState({ hasWebSearchApiKey: true });
+      }
+      return true;
+    } catch {
+      // 不打印或回显可能包含输入内容的密钥链错误，交给输入框提示。
+      return false;
     }
-    return true;
-  } catch (err) {
-    console.error('保存 API Key 失败:', err);
-    return false;
-  }
+  });
 }
 
 /** 清除该槽位的 Key。返回是否真的清除了。 */
 export async function clearToolApiKey(slot: ToolApiKeySlot): Promise<boolean> {
-  try {
-    if (slot === 'tavily') {
-      await tauri.deleteTavilySearchApiKey();
-      useSettingsStore.setState({ hasTavilySearchApiKey: false });
-    } else if (slot === 'keenable') {
-      await tauri.deleteKeenableSearchApiKey();
-      useSettingsStore.setState({ hasKeenableSearchApiKey: false });
-    } else if (slot === 'deepseek') {
-      await tauri.deleteDeepseekToolsApiKey();
-      useSettingsStore.setState({ hasDeepseekToolsApiKey: false });
-    } else if (slot === 'customFetch') {
-      await tauri.deleteCustomFetchApiKey();
-      useSettingsStore.setState({ hasCustomFetchApiKey: false });
-    } else if (slot === 'tavilyFetch') {
-      await tauri.deleteTavilyFetchApiKey();
-      useSettingsStore.setState({ hasTavilyFetchApiKey: false });
-    } else if (slot === 'custom') {
-      await tauri.deleteCustomSearchApiKey();
-      useSettingsStore.setState({ hasCustomSearchApiKey: false });
-    } else {
-      await tauri.deleteWebSearchApiKey();
-      useSettingsStore.setState({ hasWebSearchApiKey: false });
+  return serializeSettings(async () => {
+    try {
+      if (slot === 'tavily') {
+        await tauri.deleteTavilySearchApiKey();
+        useSettingsStore.setState({ hasTavilySearchApiKey: false });
+      } else if (slot === 'keenable') {
+        await tauri.deleteKeenableSearchApiKey();
+        useSettingsStore.setState({ hasKeenableSearchApiKey: false });
+      } else if (slot === 'deepseek') {
+        await tauri.deleteDeepseekToolsApiKey();
+        useSettingsStore.setState({ hasDeepseekToolsApiKey: false });
+      } else if (slot === 'customFetch') {
+        await tauri.deleteCustomFetchApiKey();
+        useSettingsStore.setState({ hasCustomFetchApiKey: false });
+      } else if (slot === 'tavilyFetch') {
+        await tauri.deleteTavilyFetchApiKey();
+        useSettingsStore.setState({ hasTavilyFetchApiKey: false });
+      } else if (slot === 'custom') {
+        await tauri.deleteCustomSearchApiKey();
+        useSettingsStore.setState({ hasCustomSearchApiKey: false });
+      } else {
+        await tauri.deleteWebSearchApiKey();
+        useSettingsStore.setState({ hasWebSearchApiKey: false });
+      }
+      return true;
+    } catch {
+      return false;
     }
-    return true;
-  } catch (err) {
-    console.error('清除 API Key 失败:', err);
-    return false;
+  });
+}
+
+/** 桌面和手机共用。已保存状态只放在提示文字里，输入框里只有用户这次输入的内容。 */
+export function useToolApiKeyInput(slot: ToolApiKeySlot, placeholder: string) {
+  const hasKey = useHasToolApiKey(slot);
+  const [draft, setDraft] = useState('');
+  const [error, setError] = useState('');
+  const revision = useRef(0);
+
+  async function commit(clear: boolean) {
+    if (!clear && !draft.trim()) {
+      setDraft('');
+      return;
+    }
+    const current = ++revision.current;
+    if (clear) setDraft('');
+    setError('');
+    // 保存、清除和同步刷新共用设置队列。延迟返回的旧状态不能盖掉后一次操作。
+    const success = await (clear ? clearToolApiKey(slot) : saveToolApiKey(slot, draft));
+    // 写入期间用户可能已经开始输入下一把 Key。
+    if (current !== revision.current) return;
+    if (success) setDraft('');
+    else setError(clear ? '清除失败，请重试' : '保存失败，请检查 API Key 后重试');
   }
+
+  return {
+    hasKey,
+    error,
+    clear: () => void commit(true),
+    input: {
+      value: draft,
+      placeholder: hasKey ? '已保存，输入新 Key 可覆盖' : placeholder,
+      'aria-invalid': !!error,
+      onChange: (event: ChangeEvent<HTMLInputElement>) => {
+        revision.current++;
+        setError('');
+        setDraft(event.target.value);
+      },
+      onBlur: () => void commit(false),
+    },
+  };
 }

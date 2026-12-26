@@ -16,29 +16,9 @@ pub struct AppBootstrapData {
     pub settings: AppSettings,
     /// 密钥链中是否已存储 LLM API Key（多渠道下 = 任一渠道有 key）
     pub has_api_key: bool,
-    /// 密钥链中是否已存储 Web Search API Key
-    pub has_web_search_api_key: bool,
-    /// 密钥链中是否已存储 Tavily 搜索 API Key（空 = keyless）
-    pub has_tavily_search_api_key: bool,
-    /// 密钥链中是否已存储 Keenable 搜索 API Key
-    pub has_keenable_search_api_key: bool,
-    /// 密钥链中是否已存储 DeepSeek 工具类 API Key（搜索 + 网页获取共用）
-    ///
-    /// 与 `has_jev_api_key` 同理：启动快照是前端读到真值的唯一路径，漏发会让设置页
-    /// 误报「还没配 Key」。
-    pub has_deepseek_tools_api_key: bool,
-    /// 密钥链中是否已存储「自定义搜索 API」的 Key（同样只有启动快照这一条读取路径）
-    pub has_custom_search_api_key: bool,
-    /// 密钥链中是否已存储「自定义网页获取」的 Key（同上，只有启动快照这一条读取路径）
-    pub has_custom_fetch_api_key: bool,
-    /// 密钥链中是否已存储「Tavily 网页获取」的 Key（同上，只有启动快照这一条读取路径）
-    pub has_tavily_fetch_api_key: bool,
-    /// 密钥链中是否已存储 TypeSafe（Jev）API Key
-    ///
-    /// 与 `has_web_search_api_key` 成对：前端只在启动快照这一条路上 hydrate 设置
-    /// （随后 `settingsStore.load()` 因 `loaded` 已置真而短路），所以这里漏发就等于
-    /// 整个会话都读不到真值——设置页会误报「还没配 Key」，并藏起清除按钮。
-    pub has_jev_api_key: bool,
+    /// 与设置刷新共用同一组布尔标记，绝不返回密钥本身。
+    #[serde(flatten)]
+    pub feature_keys: keychain::FeatureKeyFlags,
     /// 各渠道密钥是否存在（多渠道模型服务）
     #[serde(default)]
     pub channel_key_status: Vec<crate::commands::settings::ChannelKeyStatus>,
@@ -75,14 +55,6 @@ pub async fn app_get_bootstrap(state: State<'_, AppState>) -> Result<AppBootstra
         .map_err(|e| AppError::Other(format!("密钥链探测任务失败: {}", e)))?
     };
     let (has_api_key, flags) = key_flags;
-    let has_web_search_api_key = flags.web_search_api_key;
-    let has_tavily_search_api_key = flags.tavily_search_api_key;
-    let has_keenable_search_api_key = flags.keenable_search_api_key;
-    let has_deepseek_tools_api_key = flags.deepseek_tools_api_key;
-    let has_custom_search_api_key = flags.custom_search_api_key;
-    let has_custom_fetch_api_key = flags.custom_fetch_api_key;
-    let has_tavily_fetch_api_key = flags.tavily_fetch_api_key;
-    let has_jev_api_key = flags.jev_api_key;
     let settings_warning = state.settings_warning.write().take();
 
     let connections = state.connection_store.read().await.get_all().to_vec();
@@ -91,14 +63,7 @@ pub async fn app_get_bootstrap(state: State<'_, AppState>) -> Result<AppBootstra
     Ok(AppBootstrapData {
         settings,
         has_api_key,
-        has_web_search_api_key,
-        has_tavily_search_api_key,
-        has_keenable_search_api_key,
-        has_deepseek_tools_api_key,
-        has_custom_search_api_key,
-        has_custom_fetch_api_key,
-        has_tavily_fetch_api_key,
-        has_jev_api_key,
+        feature_keys: flags,
         channel_key_status,
         settings_warning,
         connections,

@@ -113,6 +113,7 @@ pub enum SnapshotApplied {
 pub enum StreamUpdate {
     Phase(super::types::SyncPhase),
     Progress(StreamName, super::types::SyncPhase, StreamProgress),
+    SecretsChanged,
 }
 
 pub type StreamReporter = Arc<dyn Fn(StreamUpdate) + Send + Sync>;

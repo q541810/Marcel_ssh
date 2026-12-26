@@ -29,26 +29,9 @@ pub struct SettingsResponse {
     /// 兼容旧字段：新版本以 `channelKeyStatus` 为准。
     #[serde(default)]
     pub has_api_key: bool,
-    /// True if a web search API key is stored in the keychain.
-    #[serde(default)]
-    pub has_web_search_api_key: bool,
-    /// True if the DeepSeek tools API key (web search + web fetch) is stored in the keychain.
-    #[serde(default)]
-    pub has_deepseek_tools_api_key: bool,
-    /// True if the custom search API key is stored in the keychain.
-    #[serde(default)]
-    pub has_custom_search_api_key: bool,
-    /// True if the custom fetch API key is stored in the keychain.
-    #[serde(default)]
-    pub has_custom_fetch_api_key: bool,
-    /// True if the Tavily fetch API key is stored in the keychain.
-    #[serde(default)]
-    pub has_tavily_fetch_api_key: bool,
-    /// True if a TypeSafe (Jev) API key is stored in the keychain.
-    /// 前端据此决定「命令审批引擎 = Jev」时是否提示去填 Key，避免只显示一个
-    /// 空输入框让人猜。原始 Key 永不回传 WebView。
-    #[serde(default)]
-    pub has_jev_api_key: bool,
+    /// 与启动快照共用，机密同步后也能正确显示各服务的 Key 状态。
+    #[serde(flatten)]
+    pub feature_keys: keychain::FeatureKeyFlags,
     /// 每个渠道的密钥是否存在（多渠道模型服务）。
     #[serde(default)]
     pub channel_key_status: Vec<ChannelKeyStatus>,
@@ -90,24 +73,13 @@ pub async fn config_get_settings(state: State<'_, AppState>) -> Result<SettingsR
     // 这里的 `has_api_key` 只看旧版单配置 Key（渠道维度另走 `channel_key_status`）。
     let flags = keychain::FeatureKeyFlags::probe();
     let has_api_key = flags.legacy_llm_api_key;
-    let has_web_search_api_key = flags.web_search_api_key;
-    let has_deepseek_tools_api_key = flags.deepseek_tools_api_key;
-    let has_custom_search_api_key = flags.custom_search_api_key;
-    let has_custom_fetch_api_key = flags.custom_fetch_api_key;
-    let has_tavily_fetch_api_key = flags.tavily_fetch_api_key;
-    let has_jev_api_key = flags.jev_api_key;
     let channel_key_status = compute_channel_key_status(&settings);
     // Take the warning so the user only sees it once (after a single load).
     let warning = state.settings_warning.write().take();
     Ok(SettingsResponse {
         settings,
         has_api_key,
-        has_web_search_api_key,
-        has_deepseek_tools_api_key,
-        has_custom_search_api_key,
-        has_custom_fetch_api_key,
-        has_tavily_fetch_api_key,
-        has_jev_api_key,
+        feature_keys: flags,
         channel_key_status,
         warning,
     })
@@ -321,6 +293,26 @@ pub async fn llm_list_models(
 mod tests {
     use super::*;
     use tokio::runtime::Runtime;
+
+    #[test]
+    fn keenable_and_tavily_flags_survive_settings_refresh() {
+        let response = SettingsResponse {
+            settings: AppSettings::default(),
+            has_api_key: false,
+            feature_keys: keychain::FeatureKeyFlags {
+                has_keenable_search_api_key: true,
+                has_tavily_search_api_key: true,
+                ..Default::default()
+            },
+            channel_key_status: vec![],
+            warning: None,
+        };
+        let value = serde_json::to_value(response).unwrap();
+        assert_eq!(value["hasKeenableSearchApiKey"], true);
+        assert_eq!(value["hasTavilySearchApiKey"], true);
+        assert_eq!(value["hasWebSearchApiKey"], false);
+        assert!(value.get("legacyLlmApiKey").is_none());
+    }
 
     /// 设置的**有效默认值**锚点。**故意不放在 `config/settings.rs` 里。**
     ///
