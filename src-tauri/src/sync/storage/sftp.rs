@@ -321,7 +321,7 @@ fn sidecar(path: &str, label: &str) -> Result<String, Fail> {
 
 struct Session {
     id: String,
-    /// 只有本次连接实际成功启动过监听，才尝试同样的 Python 环境批量读密文。
+    /// 仅在本连接的监听握手成功后，才借同一 Python 环境查询对话增量或批量读密文。
     batch_ready: std::sync::atomic::AtomicBool,
     /// 解析后的 root 绝对路径。
     root: String,

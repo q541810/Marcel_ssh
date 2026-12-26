@@ -172,9 +172,17 @@ impl PeerFiles {
                 _ => {}
             }
         }
-        if let Some(latest) = snapshot {
-            segments.retain(|(seq, _)| *seq > latest);
-        }
+        Self::ordered(device, cursor, snapshot, segments)
+    }
+
+    fn ordered(
+        device: String,
+        cursor: Cursor,
+        snapshot: Option<u64>,
+        mut segments: Vec<(u64, u64)>,
+    ) -> Self {
+        let after = snapshot.unwrap_or(cursor.seg);
+        segments.retain(|(seq, _)| *seq > after);
         segments.sort_unstable_by_key(|&(seq, _)| seq);
         segments.dedup_by_key(|(seq, _)| *seq);
         Self {
@@ -259,6 +267,19 @@ pub(super) async fn list_round(
                     );
                 }
             }
+            // 对话历史可累积成上万段。已有基线的设备不再取快照，允许后端只列
+            // 游标后的段。查询失败仍走原目录，首次加入必须能看到完整的检查点。
+            if stream == StreamName::Conv && cursor.initialized {
+                if let Some(segments) = backend
+                    .conversation_segments_since(&device, cursor.seg)
+                    .await
+                {
+                    return (
+                        stream,
+                        Ok(PeerFiles::ordered(device, cursor, None, segments)),
+                    );
+                }
+            }
             let files = backend
                 .list(&stream.remote_dir(&device))
                 .await
@@ -271,4 +292,96 @@ pub(super) async fn list_round(
         result.entry(stream).or_default().push(files);
     }
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::sync::storage::{MemoryStorage, SyncStorage};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[derive(Default)]
+    struct Probe {
+        storage: MemoryStorage,
+        scans: AtomicUsize,
+    }
+
+    #[async_trait::async_trait]
+    impl SyncStorage for Probe {
+        async fn list(&self, dir: &str) -> Result<Vec<RemoteEntry>, StorageError> {
+            self.storage.list(dir).await
+        }
+        async fn get(&self, _: &str) -> Result<Option<Vec<u8>>, StorageError> {
+            unreachable!()
+        }
+        async fn put(&self, _: &str, _: &[u8]) -> Result<(), StorageError> {
+            unreachable!()
+        }
+        async fn delete(&self, _: &str) -> Result<(), StorageError> {
+            unreachable!()
+        }
+        async fn probe(&self) -> Result<(), StorageError> {
+            unreachable!()
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl Backend for Probe {
+        async fn conversation_segments_since(
+            &self,
+            device: &str,
+            after: u64,
+        ) -> Option<Vec<(u64, u64)>> {
+            assert_eq!((device, after), ("peer", 9734));
+            match self.scans.fetch_add(1, Ordering::SeqCst) {
+                0 => Some(vec![(9742, 5), (9736, 3), (9736, 3)]),
+                1 => Some(vec![]),
+                _ => None, // 加速不可用，原来的列表必须接手。
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn existing_conv_peers_can_skip_history_but_never_cache_or_skip_first_snapshot() {
+        let probe = Arc::new(Probe::default());
+        let backend: Arc<dyn Backend> = probe.clone();
+        let cloud = &probe.storage;
+        let mut state = PersistedState::default();
+        let conv = StreamName::Conv;
+        for seq in 1..=9734 {
+            cloud.insert(&format!("devices/peer/conv/seg-{seq:012}.msync"), b"x");
+        }
+        cloud.insert("devices/peer/conv/seg-000000009736.msync", b"abc");
+        cloud.insert("devices/peer/conv/seg-000000009742.msync", b"abcde");
+        cloud.insert(
+            "devices/peer/conv/checkpoint-000000009740/manifest.msync",
+            b"x",
+        );
+
+        let mut first = list_round(&backend, &state, &[conv], None).await;
+        let files = first.remove(&conv).unwrap().pop().unwrap().unwrap();
+        assert_eq!(files.snapshot, Some(9740));
+        assert_eq!(files.segments, [(9742, 5)]);
+        let mut progress = state.stream(conv);
+        progress.cursors.insert("peer".into(), Cursor::at(9734));
+        state.set_stream(conv, progress);
+
+        for round in 0..3 {
+            cloud.clear_calls();
+            let mut dirs = list_round(&backend, &state, StreamName::ALL, None).await;
+            let files = dirs.remove(&conv).unwrap().pop().unwrap().unwrap();
+            assert_eq!(files.cursor, Cursor::at(9734));
+            assert_eq!(files.snapshot, None);
+            if round == 1 {
+                assert!(files.segments.is_empty());
+            } else {
+                assert_eq!(files.segments, [(9736, 3), (9742, 5)]);
+            }
+            let calls = cloud.calls();
+            assert!(calls.contains(&"list devices/peer".into()));
+            assert!(calls.contains(&"list devices/peer/sec".into()));
+            assert_eq!(calls.contains(&"list devices/peer/conv".into()), round == 2);
+        }
+        assert_eq!(probe.scans.load(Ordering::SeqCst), 3);
+    }
 }

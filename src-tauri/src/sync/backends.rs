@@ -65,6 +65,16 @@ impl RemoteUpdates {
 /// 同步存储及可选能力。
 #[async_trait]
 pub trait Backend: SyncStorage {
+    /// 已建立对话基线时，只需列出游标后的增量（序号、密文字节数）。
+    /// 必须是完整列表，不能截断、推断序号连续或跨轮复用。返回 None 时照常列整个目录。
+    async fn conversation_segments_since(
+        &self,
+        _device: &str,
+        _after: u64,
+    ) -> Option<Vec<(u64, u64)>> {
+        None
+    }
+
     /// 可选的只读捷径。只交出按请求顺序排列的整批密文，无法确认时由原读取路径接手。
     async fn segment_batch(
         &self,
@@ -98,6 +108,14 @@ impl Backend for WebDavStorage {}
 
 #[async_trait]
 impl Backend for SftpStorage {
+    async fn conversation_segments_since(
+        &self,
+        device: &str,
+        after: u64,
+    ) -> Option<Vec<(u64, u64)>> {
+        self.list_conv_segments(device, after).await
+    }
+
     async fn segment_batch(
         &self,
         stream: StreamName,
