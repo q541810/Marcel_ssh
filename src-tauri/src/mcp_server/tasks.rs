@@ -183,12 +183,15 @@ impl TaskManager {
         ))
     }
 
-    /// 把一个已经 spawn 的 worker 收进统一收尾表。
+    /// 启动并跟踪 worker。JoinSet 会保留已完成的任务，借下次启动回收，
+    /// 在途任务仍由 shutdown 等待，任务结果由独立的快照保留。
     pub async fn track_worker<F>(&self, future: F)
     where
         F: std::future::Future<Output = ()> + Send + 'static,
     {
-        self.inner.workers.lock().await.spawn(future);
+        let mut workers = self.inner.workers.lock().await;
+        while workers.try_join_next().is_some() {}
+        workers.spawn(future);
     }
 
     pub fn cancel_registered(&self, task_id: &str) -> bool {
@@ -603,6 +606,64 @@ mod tests {
             "connecting",
             now_millis(),
         )
+    }
+
+    #[tokio::test]
+    async fn starting_workers_reaps_finished_transfers_but_keeps_their_results() {
+        let manager = manager().await;
+        for i in 0..=MAX_SETTLED_MANAGED_TASKS {
+            let (handle, registration) = manager.start_managed(snapshot(TaskKind::Upload)).unwrap();
+            let (done, finished) = tokio::sync::oneshot::channel();
+            manager
+                .track_worker(async move {
+                    let _registration = registration;
+                    if i % 2 == 0 {
+                        handle.complete(true, None);
+                    } else {
+                        handle.fail("io error");
+                    }
+                    let _ = done.send(());
+                })
+                .await;
+            // 单线程运行时下，收到通知时上一个 worker 已经返回。
+            finished.await.unwrap();
+            assert_eq!(manager.inner.workers.lock().await.len(), 1);
+        }
+        let tasks = manager.task_list(false).await;
+        assert_eq!(tasks.len(), MAX_SETTLED_MANAGED_TASKS);
+        assert!(tasks.iter().any(|task| task.target_committed == Some(true)));
+        assert!(tasks
+            .iter()
+            .any(|task| task.error.as_deref() == Some("io error")));
+    }
+
+    #[tokio::test]
+    async fn starting_another_worker_keeps_in_flight_transfer_until_shutdown_cleanup() {
+        let manager = manager().await;
+        let (handle, registration) = manager.start_managed(snapshot(TaskKind::Download)).unwrap();
+        let id = handle.task_id().to_owned();
+        let mut cancel = registration.receiver();
+        let (release, cleanup) = tokio::sync::oneshot::channel();
+        manager
+            .track_worker(async move {
+                let _registration = registration;
+                cancel.changed().await.unwrap();
+                assert!(*cancel.borrow());
+                cleanup.await.unwrap();
+                handle.cancelled(None);
+            })
+            .await;
+        manager.track_worker(async {}).await;
+        let shutdown = manager.shutdown();
+        tokio::pin!(shutdown);
+        assert!(futures::poll!(&mut shutdown).is_pending());
+        release.send(()).unwrap();
+        shutdown.await;
+        assert_eq!(
+            manager.task_status(&id).await.unwrap().status,
+            TaskStatus::Cancelled
+        );
+        assert!(manager.inner.workers.lock().await.is_empty());
     }
 
     #[tokio::test]
