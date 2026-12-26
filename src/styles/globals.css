@@ -1280,12 +1280,15 @@ button,
 .marcel-code-block {
   margin: 0.25rem 0;
   /* 代码很短时也撑出一张像样的卡片，顶栏左右两端才有东西可平衡（窄屏不超出消息列） */
-  min-width: 15rem;
+  min-width: min(15rem, 100%);
   max-width: 100%;
   border: 1px solid var(--color-edge);
   border-radius: 0.5rem;
   background-color: var(--color-zinc-900);
-  overflow: hidden;
+  /* 整块共用一个横向滚动区，手指从顶栏或代码留白起滑也能滚动。 */
+  overflow-x: auto;
+  overflow-y: hidden;
+  overscroll-behavior-x: contain;
 }
 html[data-marcel-theme='light'] .marcel-code-block {
   background-color: var(--color-zinc-800);
@@ -1297,6 +1300,8 @@ html[data-marcel-theme='light'] .marcel-code-block {
   margin-bottom: 0;
 }
 .marcel-code-bar {
+  position: sticky;
+  left: 0;
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -1310,10 +1315,26 @@ html[data-marcel-theme='light'] .marcel-code-block {
   -webkit-user-select: none;
 }
 .marcel-code-block > pre {
+  width: max-content;
+  min-width: 100%;
+  overflow: visible;
   margin: 0;
   border: 0;
   border-radius: 0;
   background-color: transparent;
+}
+/* 取消 highlight.js 自带的内层滚动区，长行由外框统一滚动。 */
+.marcel-code-block > pre > code.hljs {
+  overflow: visible;
+}
+.marcel-code-block[data-scrollable] :is(.marcel-code-bar, pre) {
+  cursor: grab;
+}
+.marcel-code-block[data-scrollable] pre > code {
+  cursor: text;
+}
+.marcel-code-block[data-dragging] {
+  cursor: grabbing;
 }
 .marcel-code-copy {
   display: inline-flex;

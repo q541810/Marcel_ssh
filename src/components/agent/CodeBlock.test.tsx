@@ -83,3 +83,47 @@ it('keeps the button inside the bar, never over the code', async () => {
   expect(button()!.closest('pre')).toBeNull();
   expect(button()!.closest('.marcel-code-bar')).not.toBeNull();
 });
+
+function pointer(target: Element, type: string, clientX: number, options: PointerEventInit = {}) {
+  const event = new PointerEvent(type, {
+    bubbles: true, cancelable: true, pointerType: 'mouse', pointerId: 1, clientX, ...options,
+  });
+  target.dispatchEvent(event);
+  return event;
+}
+
+function mockOverflow() {
+  const block = host.querySelector<HTMLDivElement>('.marcel-code-block')!;
+  Object.defineProperties(block, { clientWidth: { value: 300 }, scrollWidth: { value: 800 } });
+  block.setPointerCapture = vi.fn();
+  return block;
+}
+
+it('pans the block from the header and padding, stopping when capture is lost', async () => {
+  await render('```ts\nconst x = 1;\n```');
+  const block = mockOverflow();
+  pointer(block.querySelector('.marcel-code-bar span')!, 'pointerdown', 200);
+  expect(block.setPointerCapture).toHaveBeenCalledWith(1);
+  pointer(block, 'pointermove', 110);
+  expect(block.scrollLeft).toBe(90);
+  pointer(block, 'lostpointercapture', 110);
+  pointer(block, 'pointermove', 50);
+  expect(block.scrollLeft).toBe(90);
+  pointer(block.querySelector('pre')!, 'pointerdown', 100);
+  pointer(block, 'pointermove', 150);
+  expect(block.scrollLeft).toBe(40);
+});
+
+it('leaves selection, copy, touch and the native scrollbar alone, supporting Alt-drag on text', async () => {
+  await render('```ts\nconst x = 1;\n```');
+  const block = mockOverflow();
+  const code = block.querySelector('code span')!;
+  for (const target of [code, button()!.querySelector('svg')!, block]) {
+    expect(pointer(target, 'pointerdown', 200).defaultPrevented).toBe(false);
+  }
+  expect(pointer(block.querySelector('pre')!, 'pointerdown', 200, { pointerType: 'touch' }).defaultPrevented).toBe(false);
+  expect(block.setPointerCapture).not.toHaveBeenCalled();
+  pointer(code, 'pointerdown', 200, { altKey: true });
+  pointer(block, 'pointermove', 100);
+  expect(block.scrollLeft).toBe(100);
+});
