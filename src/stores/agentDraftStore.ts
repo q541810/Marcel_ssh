@@ -6,6 +6,7 @@ import type {
   UserTextAttachment,
 } from "@/lib/types";
 import { getErrorMessage } from "@/lib/errors";
+import { fileBaseName, isAbsoluteLocalPath } from "@/lib/fileLink";
 import {
   MAX_ATTACHMENTS,
   MAX_ATTACHMENT_READ_BYTES,
@@ -13,6 +14,7 @@ import {
   attachmentTooLargeMessage,
   blobToText,
   classifyAttachment,
+  isImageFileName,
   decodeTextBytes,
   prepareAttachment,
   readLocalAttachment,
@@ -24,24 +26,12 @@ import {
   deletePersistedImagePaths,
   imagePreviewUrl,
   revokePendingImages,
-  type ImagePayload,
 } from "@/lib/imageAttach";
 import { agentDeleteMessageImage, agentReadMessageImage, type ClipboardPath } from "@/lib/tauri";
 
-export interface AttachmentItem {
-  id: string;
-  name: string;
-  kind: "image" | "text";
-  localKind?: UserTextAttachment["localKind"];
-  status: "loading" | "ready" | "error";
-  size?: number;
-  error?: string;
-  content?: string;
-  previewUrl?: string;
-  blob?: Blob;
-  dataUrl?: string;
-  persistedPath?: string;
-}
+import { buildDraftPayload, type AttachmentItem, type DetachedDraft } from "./agentDraftPayload";
+
+export { draftImageArgs, draftUserInput, type AttachmentItem, type DetachedDraft } from "./agentDraftPayload";
 
 export interface AgentDraft {
   text: string;
@@ -111,41 +101,18 @@ export interface DraftSendOutcome {
   notice?: string;
 }
 
-/**
- * 从草稿里**脱离**出来的纯数据（发送队列条目持有它）。
- *
- * 与 `DraftSendSnapshot` 的区别：快照与一次在途发送同寿命（占 `sending` 计数、资源归快照所有），
- * 而排队可能等好几分钟——不能让输入区一直显示「正在发送」。脱离时回收预览 URL，
- * 保留原图数据和已落盘的图路径。路径在出队发送成功后
- * 才由 `startTask` 的 replaceImagePaths 回收，出队前删条目由队列自己回收。
- */
-export interface DetachedDraft {
-  text: string;
-  images: (ImagePayload & { id: string; name: string; size?: number; persistedPath?: string })[];
-  textAttachments: UserTextAttachment[];
-  skills: UserSkillRef[];
-  userInput: UserInputMetadata;
-}
-
-/** 直发和出队共用，图片内容与要替换的旧路径分别交给 startTask。 */
-export function draftImageArgs(draft: DetachedDraft): [Array<Blob | string>, string[]] {
-  return [
-    draft.images.map((item) => item.blob ?? item.dataUrl),
-    draft.images.flatMap((item) => item.persistedPath ? [item.persistedPath] : []),
-  ];
-}
-
 export interface RestoreDraftMessage {
   text: string;
   textAttachments?: UserTextAttachment[];
   skills?: UserSkillRef[];
   imagePaths?: string[];
+  imageOriginalPaths?: UserInputMetadata["imageOriginalPaths"];
 }
 
 type AttachmentSource =
   | { kind: "file"; file: File }
   | { kind: "path"; path: string }
-  | { kind: "saved-image"; path: string; name: string };
+  | { kind: "saved-image"; path: string; name: string; originalPath?: string };
 
 interface AttachmentResource {
   id: string;
@@ -361,9 +328,12 @@ async function readResource(resource: AttachmentResource): Promise<void> {
         return;
       }
       resource.previewUrl = image.previewUrl;
+      // Web File 通常没有路径，不能从文件名或预览地址推断原件位置。
+      const path = source.kind === "path" ? source.path : "path" in source.file ? source.file.path : undefined;
       if (
         patchCurrent(resource, generation, {
           ...image,
+          originalPath: isAbsoluteLocalPath(path) ? path : undefined,
           status: "ready",
           error: undefined,
         })
@@ -461,6 +431,7 @@ async function importSources(
       status: error ? "error" : "loading",
       error,
       size: source.kind === "file" ? source.file.size : undefined,
+      originalPath: source.kind === "saved-image" ? source.originalPath : undefined,
       persistedPath: resource.persistedPath,
     });
     if (!error) {
@@ -501,8 +472,8 @@ export function draftSendBlockedReason(
   const images = draft.attachments.filter((item) => item.kind === "image");
   if (images.length > MAX_ATTACH_IMAGES)
     return `最多发送 ${MAX_ATTACH_IMAGES} 张图片，请移除多余图片`;
-  if (images.length > 0 && !visionEnabled)
-    return "当前模型不支持图片，请切换支持图片的模型或移除图片";
+  if (!visionEnabled && images.some((item) => !item.originalPath))
+    return "当前模型不支持图片，请切换模型或移除没有本机路径的图片";
   if (
     draft.attachments.some((item) =>
       item.kind === "image" ? !item.blob && !item.dataUrl : item.content === undefined,
@@ -568,7 +539,11 @@ export const useAgentDraftStore = create<AgentDraftState>((set, get) => ({
       files.map((file) => ({ kind: "file", file })),
     ),
   importReferences: (key, entries) =>
-    importSources(key, entries.map((entry) => ({ ...entry, kind: "reference" }))),
+    importSources(key, entries.map((entry) =>
+      !entry.isDirectory && isImageFileName(entry.name)
+        ? { kind: "path", path: entry.path }
+        : { ...entry, kind: "reference" },
+    )),
   importPaths: (key, paths) =>
     importSources(
       key,
@@ -693,39 +668,11 @@ export const useAgentDraftStore = create<AgentDraftState>((set, get) => ({
     )
       return null;
     const items = draft.attachments.map((item) => ({ ...item }));
-    const textAttachments: UserTextAttachment[] = items
-      .filter((item) => item.kind === "text")
-      .map((item) => ({
-        id: item.id,
-        name: item.name,
-        content: item.content!,
-        ...(item.localKind ? { localKind: item.localKind } : {}),
-        size: item.size,
-      }));
     const snapshot: DraftSendSnapshot = {
       id: crypto.randomUUID(),
       draftKey: key,
-      text: draft.text,
       items,
-      images: items
-        .filter((item) => item.kind === "image")
-        .map((item) => ({
-          id: item.id,
-          name: item.name,
-          size: item.size,
-          ...(item.blob ? { blob: item.blob } : { dataUrl: item.dataUrl! }),
-          persistedPath: item.persistedPath,
-        })),
-      textAttachments,
-      skills: draft.skills.map((skill) => ({ ...skill })),
-      userInput: {
-        version: 1,
-        text: draft.text,
-        textAttachments,
-        ...(draft.skills.length > 0
-          ? { skills: draft.skills.map((skill) => ({ ...skill })) }
-          : {}),
-      },
+      ...buildDraftPayload(draft.text, items, draft.skills),
     };
     snapshots.set(snapshot.id, snapshot);
     for (const item of items) {
@@ -807,9 +754,13 @@ export const useAgentDraftStore = create<AgentDraftState>((set, get) => ({
     if (message.imagePaths?.length) {
       await importSources(
         key,
-        message.imagePaths.map((path, index) => ({
-          kind: "saved-image", path, name: `图片 ${index + 1}`,
-        })),
+        message.imagePaths.map((path, index) => {
+          const originalPath = message.imageOriginalPaths?.[index] ?? undefined;
+          return {
+            kind: "saved-image", path, originalPath,
+            name: originalPath ? fileBaseName(originalPath) : `图片 ${index + 1}`,
+          };
+        }),
         true,
       );
     }
@@ -832,7 +783,7 @@ export const useAgentDraftStore = create<AgentDraftState>((set, get) => ({
     };
   },
   restoreDetached: (key, detached) => {
-    const images: AttachmentItem[] = detached.images.map((image) => {
+    const images: AttachmentItem[] = detached.images.map((image, index) => {
       const id = crypto.randomUUID();
       const previewUrl = image.blob ? imagePreviewUrl(image.blob) : image.dataUrl;
       resources.set(id, {
@@ -846,6 +797,7 @@ export const useAgentDraftStore = create<AgentDraftState>((set, get) => ({
       return {
         ...image,
         id,
+        originalPath: detached.userInput.imageOriginalPaths?.[index] ?? undefined,
         kind: "image",
         status: "ready",
         previewUrl,

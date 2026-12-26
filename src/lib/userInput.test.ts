@@ -55,6 +55,24 @@ describe('user input metadata', () => {
     expect(validateUserInput(composeUserInput(input).trim(), input)).toBeUndefined();
   });
 
+  it('keeps image positions across mixed screenshots and identical basenames without changing user text', () => {
+    const paths = ['D:\\设计 稿\\a.png', null, '/home/me/a.png', '\\\\server\\share\\a.png'];
+    const mixed = { ...input, imageOriginalPaths: paths };
+    const prompt = composeUserInput(mixed);
+    expect(prompt).toContain('图片 1：本机原始路径：D:\\设计 稿\\a.png');
+    expect(prompt).toContain('图片 2：无本机路径');
+    expect(prompt).toContain('图片 3：本机原始路径：/home/me/a.png');
+    const restored = validateUserInput(prompt, JSON.parse(JSON.stringify(mixed)), paths.length);
+    expect(restored).toEqual(mixed);
+    expect(validateUserInput(prompt, mixed, 2)).toBeUndefined();
+    expect(validateUserInput(prompt, { ...mixed, imageOriginalPaths: [...paths].reverse() })).toBeUndefined();
+  });
+
+  it.each(['images/c/cache.webp', 'content://docs/123', 'blob:test', 'https://example.org/a.png', ''])('never treats %s as an original path', (path) => {
+    const invalid = { ...input, imageOriginalPaths: [path] };
+    expect(validateUserInput(composeUserInput(invalid), invalid, 1)).toBeUndefined();
+  });
+
   it('allows a metadata-bearing plain message without manufacturing attachments', () => {
     const plain: UserInputMetadata = { version: 1, text: '保留原文\n', textAttachments: [] };
     expect(composeUserInput(plain)).toBe(plain.text);

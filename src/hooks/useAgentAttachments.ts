@@ -23,7 +23,7 @@ import {
 } from "@/stores/agentDraftStore";
 
 interface UseAgentAttachmentsArgs {
-  /** 桌面端粘贴系统文件时只引用本机路径。 */
+  /** 桌面端优先取系统路径；图片读入快照，其余文件和文件夹只引用路径。 */
   pasteLocalPaths?: boolean;
   conversationId: string | null;
   sessionId: string | null;
@@ -255,6 +255,7 @@ export function useAgentAttachments({
 
   return {
     draftKey,
+    visionEnabled,
     /** 草稿所属会话（发送队列按它分桶）；首次建会话前为 null。 */
     conversationId,
     draft,

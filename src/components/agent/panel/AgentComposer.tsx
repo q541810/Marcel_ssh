@@ -5,6 +5,7 @@ import { effectiveModel, modelLabel, modelReasoningEfforts } from "@/lib/llmRegi
 import type { AgentConversation, AgentMode, LlmRegistry, SessionStatus, Skill } from "@/lib/types";
 import { AgentDraft, AgentTextarea } from "../AgentDraft";
 import { useAgentInputMaxHeight } from "@/hooks/useViewportSize";
+import { useFileDrop } from "@/hooks/useFileDrop";
 import AgentCommandMenu, {
   type AgentCommandMenuHandle,
 } from "../AgentCommandMenu";
@@ -90,6 +91,9 @@ export function AgentComposer({
   } = attachments;
   const selectedSkillIds = attachments.skills.map((skill) => skill.skillId);
   const composerRef = useRef<HTMLDivElement>(null);
+  const { isDragging } = useFileDrop(
+    attachments.handleAttachmentPaths, canInteract, undefined, composerRef,
+  );
   const inputMaxHeight = useAgentInputMaxHeight(composerRef);
   const forceReasoningEffortPicker = useDebugStore(
     (s) => s.forceReasoningEffortPicker,
@@ -124,7 +128,7 @@ export function AgentComposer({
       <DraftAttachments attachments={attachments} />
       <div
         className={`agent-input relative rounded-xl bg-surface-raised border transition-colors focus-within:border-indigo-500 ${
-          dragOver
+          dragOver || isDragging
             ? "border-indigo-400 ring-1 ring-indigo-500/40"
             : "border-edge"
         }`}

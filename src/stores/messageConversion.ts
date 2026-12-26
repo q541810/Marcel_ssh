@@ -293,7 +293,7 @@ export function storedMessageToAgentMessage(m: StoredMessage): AgentMessage {
 
   if (m.role === 'user' && m.userInputJson) {
     try {
-      base.userInput = validateUserInput(m.content, JSON.parse(m.userInputJson));
+      base.userInput = validateUserInput(m.content, JSON.parse(m.userInputJson), base.imagePaths?.length ?? 0);
     } catch {
       // 无可靠附件结构：仍展示完整 content，不改写旧消息。
     }

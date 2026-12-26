@@ -192,7 +192,12 @@ function AgentMessage({
       <div className="group flex justify-end my-1">
         <div className="flex min-w-0 max-w-[80%] flex-col items-end">
           {(images.length > 0 || (userInput?.textAttachments.length ?? 0) > 0) && (
-            <UserMessageAttachments files={userInput?.textAttachments ?? []} imagePaths={images} mobile={alwaysShowActions} />
+            <UserMessageAttachments
+              files={userInput?.textAttachments ?? []}
+              imagePaths={images}
+              imageOriginalPaths={userInput?.imageOriginalPaths}
+              mobile={alwaysShowActions}
+            />
           )}
           {!searchKeyword?.trim() && (userInput?.skills?.length ?? 0) > 0 && (
             <div className="mb-1.5 max-w-full">

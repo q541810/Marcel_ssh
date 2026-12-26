@@ -86,7 +86,9 @@ function AttachmentCard({
           ? "内容暂不可用"
           : item.localKind
             ? `${item.localKind === "directory" ? "文件夹" : "文件"} · 仅路径`
-            : `${item.kind === "image" ? "图片" : "文本"}${hasSize ? ` · ${formatSize(item.size!)}` : ""}`;
+            : item.originalPath
+              ? "图片 · 含本机路径"
+              : `${item.kind === "image" ? "图片" : "文本"}${hasSize ? ` · ${formatSize(item.size!)}` : ""}`;
   const actionClass = `inline-flex shrink-0 items-center justify-center rounded-lg text-fg-secondary transition-colors hover:bg-state-mid hover:text-fg active:bg-state-mid focus-visible:outline-offset-[-2px] ${mobile ? "h-12 w-12" : "h-9 w-8"}`;
 
   return (
@@ -103,7 +105,7 @@ function AttachmentCard({
         aria-haspopup="dialog"
         data-attachment-preview={item.id}
         className="flex min-h-14 min-w-0 flex-1 items-center gap-2 px-2.5 py-2 text-left transition-colors enabled:hover:bg-state-soft enabled:active:bg-state-soft disabled:cursor-default focus-visible:outline-offset-[-2px]"
-        title={item.localKind ? item.content : canPreview ? `预览 ${name}` : `${name}：${detail}`}
+        title={item.originalPath ?? (item.localKind ? item.content : canPreview ? `预览 ${name}` : `${name}：${detail}`)}
       >
         <span
           className={`flex h-8 w-8 shrink-0 items-center justify-center rounded-md ${item.status === "error" ? "text-red-300" : "bg-surface-raised text-fg-secondary"}`}
@@ -159,8 +161,7 @@ export default function AttachmentStrip({
   visionEnabled = true,
 }: AttachmentStripProps) {
   if (items.length === 0) return null;
-  const unsupportedImages =
-    !visionEnabled && items.some((item) => item.kind === "image");
+  const images = items.filter((item) => item.kind === "image");
   return (
     <div className="min-w-0 max-w-full">
       <ul
@@ -178,9 +179,11 @@ export default function AttachmentStrip({
           />
         ))}
       </ul>
-      {unsupportedImages && (
+      {!visionEnabled && images.length > 0 && (
         <p role="status" className="mt-1 text-meta leading-relaxed text-fg-secondary">
-          当前模型不支持图片，请更换支持图片的模型或移除图片后发送。
+          {images.every((item) => item.originalPath)
+            ? "当前模型不支持图片，仅发送本机路径。"
+            : "当前模型不支持图片，请切换模型或移除没有本机路径的图片。"}
         </p>
       )}
     </div>

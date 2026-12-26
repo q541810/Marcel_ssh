@@ -469,15 +469,39 @@ describe("useAgentAttachments 双端交互适配", () => {
     expect(useAgentDraftStore.getState().getDraft(key).attachments[0].content).toBe(folder.path);
   });
 
-  it("桌面截图继续作为图片附件，复制的图片文件只给路径", async () => {
+  it("桌面复制的图片保留原件和快照；截图没有路径，混发时不能只发部分图片", async () => {
     await render(args({ pasteLocalPaths: true }));
     const image = new File(["png"], "image.png", { type: "image/png" });
     mocks.paths.mockResolvedValueOnce([{ name: "image.png", path: "/image.png", isDirectory: false }]).mockResolvedValueOnce([]);
     await act(async () => latest.handlePaste(desktopPaste(image)));
     expect(latest.text).toBe("");
-    expect(latest.items[0]).toMatchObject({ localKind: "file", content: "/image.png" });
+    expect(latest.items[0]).toMatchObject({ kind: "image", originalPath: "/image.png", status: "ready" });
+    expect(mocks.read).toHaveBeenCalledWith("/image.png");
     await act(async () => latest.handlePaste(desktopPaste(image)));
     expect(latest.items[1].kind).toBe("image");
+    expect(latest.items[1].originalPath).toBeUndefined();
+    await render(args({ pasteLocalPaths: true, visionEnabled: false }));
+    expect(latest.takeSendSnapshot()).toBeNull();
+    expect(latest.takeDetachedDraft()).toBeNull();
+    await render(args({ pasteLocalPaths: true }));
+    act(() => {
+      const queued = latest.takeDetachedDraft()!;
+      expect(queued.userInput.imageOriginalPaths).toEqual(["/image.png", null]);
+      expect(queued.textAttachments).toEqual([]);
+      useAgentDraftStore.getState().restoreDetached(latest.draftKey, queued);
+    });
+    expect(latest.items.map((item) => item.originalPath)).toEqual(["/image.png", undefined]);
+    act(() => latest.remove(latest.items[1].id));
+    await render(args({ pasteLocalPaths: true, visionEnabled: false }));
+    expect(latest.sendBlockedReason).toBeNull();
+  });
+
+  it("目录即使以图片扩展名结尾也只引用路径", async () => {
+    await render(args({ pasteLocalPaths: true }));
+    mocks.paths.mockResolvedValue([{ name: "photos.png", path: "/photos.png", isDirectory: true }]);
+    await act(async () => latest.handlePaste(desktopPaste()));
+    expect(latest.items[0]).toMatchObject({ localKind: "directory", content: "/photos.png" });
+    expect(mocks.read).not.toHaveBeenCalled();
   });
 
   it("普通文本粘贴不接管，移动端文件粘贴进入附件而不修改文本", async () => {

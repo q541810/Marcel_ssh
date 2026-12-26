@@ -16,6 +16,7 @@ import {
 import {
   beginDraftImport,
   draftImageArgs,
+  draftUserInput,
   draftImportTarget,
   endDraftImport,
   draftKeyFor,
@@ -102,10 +103,7 @@ export function useAgentDraftActions({
         ...draftImageArgs(snapshot),
         {
           conversationId: conversationId ?? undefined,
-          userInput:
-            snapshot.textAttachments.length > 0 || snapshot.skills.length > 0
-              ? snapshot.userInput
-              : undefined,
+          userInput: draftUserInput(snapshot),
         },
       );
       const targetId =
@@ -160,6 +158,7 @@ export function useAgentDraftActions({
         await useAgentDraftStore.getState().restoreMessage(targetKey, {
           text: result.prompt,
           textAttachments: result.userInput?.textAttachments,
+          imageOriginalPaths: result.userInput?.imageOriginalPaths,
           skills: result.userInput?.skills,
           imagePaths: result.imagePaths?.length
             ? result.imagePaths

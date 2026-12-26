@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { act } from 'react';
+import { act, useRef } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
@@ -36,12 +36,15 @@ let root: Root;
 function Harness({
   onDrop,
   enabled = true,
+  scoped = false,
 }: {
   onDrop: (paths: string[], position?: DropPosition) => void;
   enabled?: boolean;
+  scoped?: boolean;
 }) {
-  const { isDragging } = useFileDrop(onDrop, enabled);
-  return <output>{isDragging ? 'dragging' : 'idle'}</output>;
+  const ref = useRef<HTMLOutputElement>(null);
+  const { isDragging } = useFileDrop(onDrop, enabled, undefined, scoped ? ref : undefined);
+  return <output ref={ref}>{isDragging ? 'dragging' : 'idle'}</output>;
 }
 
 function emit(eventName: string, payload: unknown) {
@@ -124,6 +127,7 @@ describe('useFileDrop', () => {
     });
     expect(first).not.toHaveBeenCalled();
     expect(second).toHaveBeenCalledWith(['/tmp/x'], undefined);
+    expect(second).toHaveBeenCalledOnce();
 
     await act(async () => {
       root.render(<Harness onDrop={first} />);
@@ -135,6 +139,38 @@ describe('useFileDrop', () => {
     });
     expect(subscriberCount('tauri://drag-drop')).toBe(0);
     expect(unlistenCalls).toBeGreaterThan(0);
+  });
+
+  it('输入区和上传区并存时只命中一处，按 CSS 坐标切换高亮和落点', async () => {
+    const composer = vi.fn();
+    const upload = vi.fn();
+    vi.stubGlobal('devicePixelRatio', 2);
+    await act(async () => root.render(<>
+      <Harness onDrop={composer} scoped />
+      <Harness onDrop={upload} />
+    </>));
+    const previous = Object.getOwnPropertyDescriptor(document, 'elementFromPoint');
+    Object.defineProperty(document, 'elementFromPoint', {
+      configurable: true, value: (x: number) => host.children[x < 50 ? 0 : 1],
+    });
+    try {
+      const inside = { position: { x: 80, y: 40 }, paths: ['D:/folder/x.png'] };
+      const outside = { ...inside, position: { x: 120, y: 40 } };
+      act(() => emit('tauri://drag-enter', outside));
+      expect(host.textContent).toBe('idledragging');
+      act(() => emit('tauri://drag-over', inside));
+      expect(host.textContent).toBe('draggingidle');
+      act(() => emit('tauri://drag-drop', inside));
+      expect(host.textContent).toBe('idleidle');
+      expect(composer).toHaveBeenCalledWith(inside.paths, { x: 40, y: 20 });
+      expect(upload).not.toHaveBeenCalled();
+      act(() => emit('tauri://drag-drop', outside));
+      expect(upload).toHaveBeenCalledOnce();
+      expect(composer).toHaveBeenCalledOnce();
+    } finally {
+      if (previous) Object.defineProperty(document, 'elementFromPoint', previous);
+      else Reflect.deleteProperty(document, 'elementFromPoint');
+    }
   });
 
   it('注册失败只记日志、不产生未捕获 rejection，重新挂载会重试', async () => {

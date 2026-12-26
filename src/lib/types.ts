@@ -547,6 +547,8 @@ export interface UserInputMetadata {
   version: 1;
   text: string;
   textAttachments: UserTextAttachment[];
+  /** 按图片快照顺序保留原件绝对路径；无路径处填 null，旧消息和纯截图不带该字段。 */
+  imageOriginalPaths?: (string | null)[];
   /** 手动引用的 skill；旧消息没有该字段。 */
   skills?: UserSkillRef[];
   /** 这条消息是对 agent 某张「小建议卡片」（`suggest_next`）的回信；普通消息没有该字段。 */

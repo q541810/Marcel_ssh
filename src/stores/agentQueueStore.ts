@@ -20,13 +20,13 @@
  */
 
 import { create } from "zustand";
-import type { UserInputMetadata } from "@/lib/types";
 import { deletePersistedImagePaths } from "@/lib/imageAttach";
 import { agentDeleteMessageImage } from "@/lib/tauri";
 import { getErrorMessage } from "@/lib/errors";
 import { isTaskBusy } from "@/lib/agentStatus";
 import {
   draftImageArgs,
+  draftUserInput,
   draftKeyFor,
   useAgentDraftStore,
   type DetachedDraft,
@@ -197,12 +197,6 @@ async function resolveTarget(
   };
 }
 
-function userInputOf(draft: DetachedDraft): UserInputMetadata | undefined {
-  return draft.textAttachments.length > 0 || draft.skills.length > 0
-    ? draft.userInput
-    : undefined;
-}
-
 /**
  * 尝试发出某会话队首的一条。不满足条件（暂停 / 会话忙 / 队列空）就什么都不做——
  * 下一次回合结束或用户点「继续」会再来。幂等，随便调。
@@ -239,7 +233,7 @@ export async function drainQueue(conversationId: string): Promise<void> {
         draft.text,
         target.connectionId,
         ...draftImageArgs(draft),
-        { conversationId, userInput: userInputOf(draft) },
+        { conversationId, userInput: draftUserInput(draft) },
       );
     } catch (error) {
       const committed =

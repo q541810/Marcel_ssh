@@ -1,5 +1,6 @@
 import type { AgentMode, UserInputMetadata, UserReplyRef, UserSkillRef, UserTextAttachment } from './types';
 import { wrapTextAttachment } from './attachmentAttach';
+import { isAbsoluteLocalPath } from './fileLink';
 
 /** 手动引用的 skill 在模型输入里的包裹形式（与文本附件同为「正文之后的段落」）。 */
 export function wrapSkillRef(name: string, content: string): string {
@@ -24,6 +25,10 @@ export function composeUserInput(input: UserInputMetadata): string {
         ? `\n\n===== 本机${file.localKind === 'directory' ? '文件夹' : '文件'}（仅路径）: ${file.name} =====\n${file.content}`
         : wrapTextAttachment(file.name, file.content))
       .join('')
+    // [image] 与请求层的占位符一致。每张图占一个编号，截图也不挤占下一张图的路径。
+    + (input.imageOriginalPaths ?? [])
+      .map((path, index) => `\n\n[image] 图片 ${index + 1}：${path ? `本机原始路径：${path}` : '无本机路径'}`)
+      .join('')
     + (input.skills ?? [])
       .map((skill) => wrapSkillRef(skill.name, skill.content))
       .join('');
@@ -40,6 +45,7 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 export function validateUserInput(
   content: string,
   value: unknown,
+  imageCount?: number,
 ): UserInputMetadata | undefined {
   if (!isRecord(value) || value.version !== 1 || typeof value.text !== 'string'
     || !Array.isArray(value.textAttachments)) return undefined;
@@ -61,6 +67,16 @@ export function validateUserInput(
       ...(file.localKind ? { localKind: file.localKind } : {}),
       ...(file.size !== undefined ? { size: file.size } : {}),
     });
+  }
+  let imageOriginalPaths: (string | null)[] | undefined;
+  if (value.imageOriginalPaths !== undefined) {
+    if (!Array.isArray(value.imageOriginalPaths)
+      || (imageCount !== undefined && value.imageOriginalPaths.length !== imageCount)) return undefined;
+    imageOriginalPaths = [];
+    for (const path of value.imageOriginalPaths) {
+      if (path !== null && !isAbsoluteLocalPath(path)) return undefined;
+      imageOriginalPaths.push(path);
+    }
   }
   const skills: UserSkillRef[] = [];
   if (value.skills !== undefined) {
@@ -91,6 +107,7 @@ export function validateUserInput(
     version: 1,
     text: value.text,
     textAttachments,
+    ...(imageOriginalPaths ? { imageOriginalPaths } : {}),
     ...(skills.length > 0 ? { skills } : {}),
     ...(replyTo ? { replyTo } : {}),
   };

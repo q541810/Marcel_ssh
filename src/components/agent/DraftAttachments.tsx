@@ -25,6 +25,7 @@ export default function DraftAttachments({ attachments, mobile = false }: Props)
         <AttachmentStrip
           items={attachments.items}
           mobile={mobile}
+          visionEnabled={blockedReason ? undefined : attachments.visionEnabled}
           onPreview={(id) => setPreview({ draftKey: attachments.draftKey, id })}
           onRemove={attachments.remove}
           onRetry={(id) => { void attachments.retry(id); }}

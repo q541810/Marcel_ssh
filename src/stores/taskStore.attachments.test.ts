@@ -334,6 +334,20 @@ describe('taskStore 附件发送', () => {
     expect(useTaskStore.getState().tasks).toEqual({});
   });
 
+  it('出队时无视觉且混有截图，不能靠另一张图的路径通过检查', async () => {
+    const conversation = useConversationStore.getState().conversations[conversationId];
+    useConversationStore.setState({
+      conversations: { [conversationId]: { ...conversation, modelId: 'text-model' } },
+    });
+    const userInput = { ...makeUserInput(), imageOriginalPaths: ['/home/test/a.png', null] };
+    await expect(useTaskStore.getState().startTask(
+      sessionId, userInput.text, connectionId, [imageDataUrl, imageDataUrl], undefined, { conversationId, userInput },
+    )).rejects.toThrow('当前模型不支持图片');
+    expect(agentSaveMessageImages).not.toHaveBeenCalled();
+    expect(agentStartTask).not.toHaveBeenCalled();
+    expect(messages()).toEqual([]);
+  });
+
   it('超过五张图片时拒绝整次发送，不截断用户选中的图片', async () => {
     seedPreviousMessages();
 

@@ -634,11 +634,17 @@ describe.each([
     await closePreview(platform);
   });
 
-  it("模型没有视觉能力时图片保留在草稿并阻止发送，换模型后同一附件可用", async () => {
+  it("没有可用路径的图片在无视觉时保留草稿并阻止发送，换模型后同一附件可用", async () => {
     setVision(false);
     await mount(Host);
     await typeQuestion("看看这张截图");
-    await chooseFiles([filePath(platform, "screen.png")]);
+    if (platform === "mobile") {
+      await chooseFiles([filePath(platform, "screen.png")]);
+    } else {
+      await act(async () => useAgentDraftStore.getState().importFiles(DRAFT, [
+        new File(["screenshot"], "screen.png", { type: "image/png" }),
+      ]));
+    }
     await waitForReady(1);
     const imageId = draft().attachments[0].id;
     expect(draft().attachments[0].kind).toBe("image");
@@ -652,6 +658,70 @@ describe.each([
     expect(button("发送").disabled).toBe(false);
     expect(draft().attachments[0].id).toBe(imageId);
     expect(textarea().value).toBe("看看这张截图");
+  });
+
+  it("有原件的图片可单独发送：随模型切换提示，历史中保留快照，撤回不重读原件", async () => {
+    const path = filePath("desktop", "screen.png");
+    await mount(Host);
+    await chooseFiles([path]);
+    await waitForReady(1);
+    expect(button("预览 screen.png").title).toBe(path);
+    expect(host.textContent).toContain("含本机路径");
+    await act(async () => setVision(false));
+    expect(host.textContent).toContain("仅发送本机路径");
+    expect(button("发送").disabled).toBe(false);
+    await click("发送");
+    await act(async () => vi.waitFor(() => expect(native.startTask).toHaveBeenCalledOnce()));
+    const [, prompt, , , history, , , , metadata] = native.startTask.mock.calls[0];
+    expect(prompt.split(path)).toHaveLength(2);
+    expect(prompt).not.toContain("sent/image.webp");
+    expect(metadata).toEqual({ version: 1, text: "", textAttachments: [], imageOriginalPaths: [path] });
+    expect(history.entries.at(-2).message).toMatchObject({
+      content: prompt, imagePaths: [`${CONVERSATION}/sent/image.webp`],
+    });
+    expect(native.saveImages).toHaveBeenCalledOnce();
+    const sent = useConversationStore.getState().messages[CONVERSATION].find((m) => m.role === "user")!;
+    const bubble = host.querySelector(`[data-message-id="${sent.id}"]`)!;
+    expect(bubble.textContent).not.toContain(path);
+    expect(button("预览 screen.png", bubble).title).toBe(path);
+    await act(async () => {
+      for (const taskId of Object.keys(useTaskStore.getState().tasks)) cleanupTaskListeners(taskId);
+      useTaskStore.setState({ tasks: {}, activeTaskId: null });
+    });
+    await act(async () => bubble.querySelector<HTMLButtonElement>('button[title="撤回到这条消息"]')!.click());
+    await waitForReady(1);
+    expect(draft().attachments[0]).toMatchObject({
+      name: "screen.png", originalPath: path, persistedPath: `${CONVERSATION}/sent/image.webp`,
+    });
+    expect(native.readFile).toHaveBeenCalledOnce();
+    expect(button("发送").disabled).toBe(false);
+    await act(async () => setVision(true));
+    expect(host.textContent).not.toContain("仅发送本机路径");
+    await click("发送");
+    await act(async () => vi.waitFor(() => expect(native.startTask).toHaveBeenCalledTimes(2)));
+    expect(native.startTask.mock.calls[1][1]).toBe(prompt);
+    expect(native.saveImages.mock.calls[1][2]).toEqual([IMAGE_DATA]);
+    expect(native.deleteImage).not.toHaveBeenCalledWith(path);
+  });
+
+  it("排队后切到无视觉模型，路径随快照出队，不暂停也不重读原件", async () => {
+    const path = filePath("desktop", "screen.png");
+    startRunning();
+    await mount(Host);
+    await chooseFiles([path]);
+    await waitForReady(1);
+    await click("加入队列");
+    await act(async () => {
+      setVision(false);
+      useTaskStore.setState({ tasks: {}, activeTaskId: null });
+      await drainQueue(CONVERSATION);
+    });
+    expect(useAgentQueueStore.getState().paused[CONVERSATION]).toBeUndefined();
+    expect(native.startTask).toHaveBeenCalledOnce();
+    expect(native.startTask.mock.calls[0][1]).toContain(path);
+    expect(native.startTask.mock.calls[0][8].imageOriginalPaths).toEqual([path]);
+    expect(native.readFile).toHaveBeenCalledOnce();
+    expect(native.saveImages).toHaveBeenCalledOnce();
   });
 
   it("撤回含文件与图片的历史消息，恢复原提问与两个可操作附件", async () => {

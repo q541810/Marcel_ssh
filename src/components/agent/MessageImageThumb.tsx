@@ -9,6 +9,7 @@ interface Props {
   onRemove?: () => void;
   onPreview?: (src: string) => void;
   label?: string;
+  title?: string;
   fit?: 'cover' | 'contain';
 }
 
@@ -20,6 +21,7 @@ export default function MessageImageThumb({
   onRemove,
   onPreview,
   label = '图片',
+  title,
   fit = 'cover',
 }: Props) {
   const [src, setSrc] = useState<string | null>(null);
@@ -49,7 +51,7 @@ export default function MessageImageThumb({
         role="img"
         aria-label={`${label}无法显示`}
         className={`flex items-center justify-center rounded-md bg-surface-raised text-caption text-fg-tertiary ${className}`}
-        title="图片缺失或无法读取"
+        title={title ? `图片缺失或无法读取：${title}` : '图片缺失或无法读取'}
       >
         图片不可用
       </div>
@@ -69,6 +71,7 @@ export default function MessageImageThumb({
           type="button"
           onClick={() => onPreview(src)}
           aria-label={`预览 ${label}`}
+          title={title}
           aria-haspopup="dialog"
           className="pressable h-full w-full rounded-md focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-indigo-400"
         >

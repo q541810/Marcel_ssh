@@ -100,7 +100,8 @@ pub(crate) fn build_request_content(m: &LlmMessage, send_images: bool) -> Reques
     }
 
     let mut parts = Vec::with_capacity(paths.len() + 1);
-    for rel in paths {
+    let mut missing = Vec::new();
+    for (index, rel) in paths.iter().enumerate() {
         match image_data_url(rel) {
             Ok(url) => {
                 parts.push(RequestContentPart {
@@ -110,6 +111,7 @@ pub(crate) fn build_request_content(m: &LlmMessage, send_images: bool) -> Reques
                 });
             }
             Err(e) => {
+                missing.push(index + 1);
                 log::warn!("Failed to load image for LLM request ({}): {}", rel, e);
             }
         }
@@ -118,12 +120,25 @@ pub(crate) fn build_request_content(m: &LlmMessage, send_images: bool) -> Reques
     if parts.is_empty() {
         return unavailable(content.into_owned());
     }
+    let mut content = content.into_owned();
+    // 路径按原附件顺序编号。部分缓存缺失时只在本次请求标注对应关系，不改写历史。
+    if !tool && !missing.is_empty() {
+        let mut sent = 0;
+        for number in 1..=paths.len() {
+            if missing.contains(&number) {
+                content.push_str(&format!("\n图片 {number}：快照缺失，未附图。"));
+            } else {
+                sent += 1;
+                content.push_str(&format!("\n图片 {number}：对应下方第 {sent} 张图。"));
+            }
+        }
+    }
     if !content.is_empty() {
         parts.insert(
             0,
             RequestContentPart {
                 part_type: "text",
-                text: Some(content.into_owned()),
+                text: Some(content),
                 image_url: None,
             },
         );

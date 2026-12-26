@@ -87,7 +87,10 @@ function trimTrailingSeparators(path: string): string {
   return trimmed;
 }
 
-const LOCAL_ABSOLUTE = /^(?:[A-Za-z]:[\\/]|\/|\\\\)/;
+/** 只认本机文件系统绝对路径，不能把相对缓存名或系统文档 URI 当成原件地址。 */
+export function isAbsoluteLocalPath(path: unknown): path is string {
+  return typeof path === 'string' && /^(?:[A-Za-z]:[\\/]|\/|\\\\)/.test(path);
+}
 
 /**
  * 解析 agent 输出里的文件链接。只认两种协议，其余（含 http）一律返回 null，
@@ -135,7 +138,7 @@ export function parseFileLink(href: string | null | undefined): FileRef | null {
   // local: `local:C:/x`、`local:/C:/x`、`local:///C:/x`、`local:/home/u/x`
   let decoded = safeDecode(rest);
   decoded = decoded.replace(/^\/{1,3}(?=[A-Za-z]:[\\/])/, '');
-  if (!LOCAL_ABSOLUTE.test(decoded)) return null;
+  if (!isAbsoluteLocalPath(decoded)) return null;
   return {
     side: 'local',
     host: null,
@@ -331,7 +334,7 @@ function stringArg(args: Record<string, unknown> | undefined, key: string): stri
 function refFrom(side: FileSide, host: string | null, rawPath: string | null): FileRef | null {
   if (!rawPath) return null;
   if (side === 'remote' && !rawPath.startsWith('/')) return null;
-  if (side === 'local' && !LOCAL_ABSOLUTE.test(rawPath)) return null;
+  if (side === 'local' && !isAbsoluteLocalPath(rawPath)) return null;
   return {
     side,
     host: side === 'remote' ? host : null,

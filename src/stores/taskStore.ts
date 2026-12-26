@@ -363,7 +363,7 @@ export const useTaskStore = create<TaskState>((set, get) => ({
       ? composeUserInput(options.userInput)
       : prompt;
     const userInput = !isJobNotice
-      ? validateUserInput(requestPrompt, options?.userInput)
+      ? validateUserInput(requestPrompt, options?.userInput, requestedImages.length)
       : undefined;
     if (options?.userInput && !isJobNotice && !userInput) {
       throw new Error("附件内容无效，请检查后重新发送");
@@ -400,7 +400,8 @@ export const useTaskStore = create<TaskState>((set, get) => ({
       useSettingsStore.getState().settings.llmRegistry,
       convModelId,
     );
-    if (requestedImages.length > 0 && !effectiveVision) {
+    // 即使本轮只发路径，也要把快照留在本机历史。请求层按当次模型决定是否读取图像。
+    if (requestedImages.length > 0 && !effectiveVision && !userInput?.imageOriginalPaths?.every(Boolean)) {
       const error = new Error("当前模型不支持图片，请更换模型或移除图片后发送");
       Object.assign(error, { conversationId });
       throw error;

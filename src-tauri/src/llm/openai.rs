@@ -1119,6 +1119,34 @@ mod vision_request_tests {
     }
 
     #[test]
+    fn local_image_path_survives_vision_switch_without_sending_the_cache_path() {
+        let _lock = crate::image_store::test_lock();
+        let rel = save_real_image("c", "local_source", 0);
+        let prompt = "检查图片\n\n[image] 图片 1：本机原始路径：D:/fixtures/screen.png";
+        let msgs = [user_with_images(prompt, &[&rel])];
+        for vision in [true, false, true] {
+            let cfg = config_with_vision(vision);
+            let chat = build_request_body(&cfg, &msgs, &[], true);
+            let (bytes, _) =
+                crate::llm::responses::build_request_body(&cfg, &msgs, &[], None, false).unwrap();
+            let responses: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            let chat = &messages_of(&chat)[0]["content"];
+            let responses = &responses["input"][0]["content"];
+            if vision {
+                assert_eq!(chat[0]["text"], prompt);
+                assert_eq!(responses[0]["text"], prompt);
+                let url = chat[1]["image_url"]["url"].as_str().unwrap();
+                assert!(url.starts_with("data:image/"));
+                assert_eq!(responses[1]["image_url"], url);
+            } else {
+                assert_eq!(chat, prompt);
+                assert_eq!(responses, prompt);
+            }
+        }
+        assert_eq!(msgs[0].image_paths.as_ref().unwrap()[0], rel);
+    }
+
+    #[test]
     fn vision_on_all_image_turns_keep_images() {
         let _lock = crate::image_store::test_lock();
         let cfg = config_with_vision(true);
@@ -1185,6 +1213,32 @@ mod vision_request_tests {
             content.contains("[image]"),
             "missing files must degrade: {content}"
         );
+    }
+
+    #[test]
+    fn missing_first_snapshot_preserves_original_image_numbers_in_both_protocols() {
+        let _lock = crate::image_store::test_lock();
+        let cfg = config_with_vision(true);
+        let rel = save_real_image("c", "second_source", 0);
+        let prompt = "[image] 图片 1：本机原始路径：/a.png\n\n[image] 图片 2：本机原始路径：/b.png";
+        let msgs = [user_with_images(prompt, &["c/missing.webp", &rel])];
+        let chat = build_request_body(&cfg, &msgs, &[], true);
+        let (bytes, _) =
+            crate::llm::responses::build_request_body(&cfg, &msgs, &[], None, false).unwrap();
+        let responses: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        for parts in [
+            &messages_of(&chat)[0]["content"],
+            &responses["input"][0]["content"],
+        ] {
+            assert_eq!(parts.as_array().unwrap().len(), 2);
+            let text = parts[0]["text"].as_str().unwrap();
+            assert!(text.starts_with(prompt));
+            assert!(text.contains("图片 1：快照缺失，未附图"));
+            assert!(text.contains("图片 2：对应下方第 1 张图"));
+            assert!(!text.contains(".webp"));
+            assert!(parts[1].get("image_url").is_some());
+        }
+        assert_eq!(msgs[0].content, prompt);
     }
 
     #[test]
