@@ -4,6 +4,7 @@ use russh::client;
 use russh::{Channel, ChannelMsg};
 use tauri::AppHandle;
 use tokio::sync::mpsc;
+use tokio::time::Instant;
 
 use super::client::Client;
 use crate::emit_event;
@@ -72,46 +73,61 @@ fn emit_output(app: &AppHandle, event_name: &str, text: &str) {
 const OUTPUT_BATCH_WINDOW: std::time::Duration = std::time::Duration::from_millis(10);
 /// 单条合并事件的大小上限：攒满即提前发出（窗口保持，重负荷流继续攒下一批）。
 const OUTPUT_BATCH_BYTES: usize = 256 * 1024;
+/// 刷屏期间复用缓冲，空闲后释放大块分配，小回显不额外唤醒驱动。
+const OUTPUT_RECLAIM_BYTES: usize = 32 * 1024;
+const OUTPUT_RECLAIM_DELAY: std::time::Duration = std::time::Duration::from_secs(2);
 
-/// 微批缓冲的尾货整条发出；空缓冲不发事件。
-fn flush_pending(app: &AppHandle, event_name: &str, pending: &mut String) {
-    if !pending.is_empty() {
-        emit_event(app, event_name, pending.as_str());
-        pending.clear();
-    }
+#[derive(Default)]
+struct OutputBatch {
+    pending: String,
+    deadline: Option<Instant>,
+    reclaim_at: Option<Instant>,
 }
 
-/// 把一段已解码的输出并入微批。解码仍逐包原位进行（`Utf8Carry` 语义不变），
-/// 合批只发生在解码之后的字符串层面。
-fn batch_output(
-    app: &AppHandle,
-    event_name: &str,
-    text: &str,
-    pending: &mut String,
-    batch_deadline: &mut Option<tokio::time::Instant>,
-) {
-    if text.is_empty() {
-        return;
-    }
-    match batch_deadline {
-        None => {
-            emit_event(app, event_name, text);
-            *batch_deadline = Some(tokio::time::Instant::now() + OUTPUT_BATCH_WINDOW);
+impl OutputBatch {
+    fn push(&mut self, app: &AppHandle, event_name: &str, text: &str) {
+        if text.is_empty() {
+            return;
         }
-        Some(_) => {
-            pending.push_str(text);
-            if pending.len() >= OUTPUT_BATCH_BYTES {
-                flush_pending(app, event_name, pending);
+        // 首包立即发，只记窗口截止时间。没有第二包就不必为关闭空窗口唤醒一次。
+        if self.pending.is_empty() && self.deadline.is_none_or(|at| Instant::now() >= at) {
+            emit_event(app, event_name, text);
+            self.deadline = Some(Instant::now() + OUTPUT_BATCH_WINDOW);
+            return;
+        }
+        self.pending.push_str(text);
+        if self.pending.len() >= OUTPUT_BATCH_BYTES {
+            self.flush(app, event_name);
+        }
+    }
+
+    fn flush(&mut self, app: &AppHandle, event_name: &str) {
+        if !self.pending.is_empty() {
+            emit_event(app, event_name, self.pending.as_str());
+            self.pending.clear();
+            if self.pending.capacity() >= OUTPUT_RECLAIM_BYTES {
+                self.reclaim_at = Some(Instant::now() + OUTPUT_RECLAIM_DELAY);
             }
         }
     }
-}
 
-/// select! 的定时臂：未开窗时永不算就绪（`std::future::pending` 不占定时器）。
-async fn batch_deadline_wait(deadline: Option<tokio::time::Instant>) {
-    match deadline {
-        Some(d) => tokio::time::sleep_until(d).await,
-        None => std::future::pending::<()>().await,
+    fn wake_at(&self) -> Option<Instant> {
+        if self.pending.is_empty() {
+            self.reclaim_at
+        } else {
+            self.deadline
+        }
+    }
+
+    fn on_timer(&mut self, app: &AppHandle, event_name: &str) {
+        if self.pending.is_empty() {
+            // 只回收分配，不能影响刚刚由首包开启的新窗口。
+            self.pending = String::new();
+            self.reclaim_at = None;
+        } else {
+            self.flush(app, event_name);
+            self.deadline = None;
+        }
     }
 }
 
@@ -139,22 +155,29 @@ pub(crate) async fn drive_session<H: client::Handler>(
     let mut stderr_decoder = Utf8Carry::default();
     // 输出微批状态：stdout / stderr 解码后的文本按到达顺序共用一条缓冲
     // （两路本就转发到同一事件流，共用缓冲天然保序）。
-    let mut pending = String::new();
-    let mut batch_deadline: Option<tokio::time::Instant> = None;
+    let mut batch = OutputBatch::default();
+    // 每个连接复用一个定时器，同一批内逐包 select 不重复注册、注销。
+    let mut timer = std::pin::pin!(tokio::time::sleep(OUTPUT_BATCH_WINDOW));
     // 移动端只有拿到真实会话 id 后才能挂上 WebView 输出监听。先让通道
     // 自身做背压，仍可响应调整窗口和断开，不另存一份终端历史。
     let mut attached = !wait_for_output;
     let reason = loop {
+        let wake_at = batch.wake_at();
+        if let Some(at) = wake_at {
+            if timer.deadline() != at {
+                timer.as_mut().reset(at);
+            }
+        }
         tokio::select! {
             // Incoming data from the SSH server
             msg = channel.wait(), if attached => {
                 match msg {
                     Some(ChannelMsg::Data { data }) => {
-                        batch_output(&app, &event_name, &stdout_decoder.decode(&data), &mut pending, &mut batch_deadline);
+                        batch.push(&app, &event_name, &stdout_decoder.decode(&data));
                     }
                     Some(ChannelMsg::ExtendedData { data, .. }) => {
                         // stderr — forward to same stream
-                        batch_output(&app, &event_name, &stderr_decoder.decode(&data), &mut pending, &mut batch_deadline);
+                        batch.push(&app, &event_name, &stderr_decoder.decode(&data));
                     }
                     Some(ChannelMsg::Eof) | Some(ChannelMsg::Close) => {
                         log::info!("SSH session {} closed by remote", session_id);
@@ -204,15 +227,13 @@ pub(crate) async fn drive_session<H: client::Handler>(
                 }
             }
 
-            // 微批窗口到期：把攒下的尾货发出去并解除窗口
-            _ = batch_deadline_wait(batch_deadline) => {
-                flush_pending(&app, &event_name, &mut pending);
-                batch_deadline = None;
+            _ = &mut timer, if wake_at.is_some() => {
+                batch.on_timer(&app, &event_name);
             }
         }
     };
     // 断开前缓冲里还压着未发的尾货，先发出去再走解码器收尾——不能丢字。
-    flush_pending(&app, &event_name, &mut pending);
+    batch.flush(&app, &event_name);
     // 流结束时解码器里若还留着半截前缀，按 lossy 交出去而不是吞掉。
     emit_output(&app, &event_name, &stdout_decoder.flush());
     emit_output(&app, &event_name, &stderr_decoder.flush());
@@ -392,18 +413,27 @@ mod tests {
                 vec!["first".to_string(), "-second-third".to_string()],
                 "窗口内的包必须合并成一条事件且不丢不重"
             );
+            // 孤立回显没有等待中的定时器。静默后首包仍须立即发，随后再用同一个定时器。
+            peer.data(&b"single"[..]).await.unwrap();
+            tokio::time::sleep(OUTPUT_BATCH_WINDOW * 2).await;
+            peer.data(&b"again"[..]).await.unwrap();
+            peer.data(&b"-last"[..]).await.unwrap();
+            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+            assert_eq!(&events.lock()[2..], &["single", "again"]);
+            tokio::time::sleep(OUTPUT_BATCH_WINDOW).await;
+            assert_eq!(&events.lock()[2..], &["single", "again", "-last"]);
             peer.eof().await.unwrap();
             driver.await.unwrap();
             // 断开后没有多出来的事件
             assert_eq!(
-                events.lock().clone(),
-                vec!["first".to_string(), "-second-third".to_string()]
+                events.lock().as_slice(),
+                &["first", "-second-third", "single", "again", "-last"]
             );
         });
     }
 
     /// 合批缓冲攒满大小上限时立即发出，不等窗口到期，且窗口保持（后续包继续攒）。
-    /// 直接钉 `batch_output` 的状态机：russh 会把大写入拆成多个通道包，
+    /// 直接钉 `OutputBatch` 的状态机：russh 会把大写入拆成多个通道包，
     /// 走回环集成测的话上限边界对不上一个确定的事件切分。
     #[test]
     fn batch_buffer_flushes_early_when_size_cap_reached() {
@@ -419,39 +449,59 @@ mod tests {
         });
 
         let ev = "ssh://output/cap-test";
-        let mut pending = String::new();
-        let mut deadline = None;
+        let mut batch = OutputBatch::default();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .start_paused(true)
+            .build()
+            .unwrap();
+        let _guard = runtime.enter();
 
         // 空闲首包：立即发 + 开窗
-        batch_output(&app.handle(), ev, "head", &mut pending, &mut deadline);
-        assert!(deadline.is_some(), "首包必须开窗");
+        batch.push(app.handle(), ev, "head");
+        let deadline = batch.deadline.expect("首包必须开窗");
+        assert_eq!(batch.wake_at(), None, "首包已经发出，不应定时空唤醒");
         assert_eq!(events.lock().clone(), vec!["head".to_string()]);
 
         // 攒到「上限减一」：还差一字节，不提前发
-        batch_output(
-            &app.handle(),
-            ev,
-            &"x".repeat(OUTPUT_BATCH_BYTES - 1),
-            &mut pending,
-            &mut deadline,
-        );
+        batch.push(app.handle(), ev, &"x".repeat(OUTPUT_BATCH_BYTES - 1));
+        assert_eq!(batch.wake_at(), Some(deadline));
         assert_eq!(events.lock().len(), 1, "未达上限不得提前发，仍攒在缓冲里");
 
         // 再进一段跨过上限：整条缓冲立即发出，窗口保持
         let over = format!("{}yyy", "x".repeat(OUTPUT_BATCH_BYTES - 1));
-        batch_output(&app.handle(), ev, "yyy", &mut pending, &mut deadline);
+        batch.push(app.handle(), ev, "yyy");
         assert_eq!(
             events.lock().clone(),
             vec!["head".to_string(), over],
             "攒满上限必须整条立即发出、内容一字不差"
         );
-        assert!(deadline.is_some(), "上限触发的发送不得关窗，重负荷流继续攒");
+        assert_eq!(batch.deadline, Some(deadline), "上限触发的发送不得关窗");
+        assert_eq!(batch.wake_at(), Some(Instant::now() + OUTPUT_RECLAIM_DELAY));
 
-        // 窗口内后续包继续进缓冲，由 flush_pending 交出
-        batch_output(&app.handle(), ev, "tail", &mut pending, &mut deadline);
+        // 窗口内又有待发内容，优先按原定时间发出，不能被回收计时推迟。
+        batch.push(app.handle(), ev, "tail");
+        assert_eq!(batch.wake_at(), Some(deadline));
         assert_eq!(events.lock().len(), 2, "窗口内的后续包不得各自成事件");
-        flush_pending(&app.handle(), ev, &mut pending);
-        assert_eq!(events.lock()[2], "tail", "尾货由 flush_pending 整条交出");
+        runtime.block_on(tokio::time::advance(OUTPUT_BATCH_WINDOW));
+        batch.on_timer(app.handle(), ev);
+        assert_eq!(events.lock()[2], "tail");
+        assert!(batch.pending.capacity() >= OUTPUT_BATCH_BYTES);
+
+        // 回收计时和新窗口可能交错。首包立即发出，回收不应关闭新窗口。
+        runtime.block_on(tokio::time::advance(OUTPUT_RECLAIM_DELAY));
+        batch.push(app.handle(), ev, "next");
+        let next = batch.deadline;
+        batch.on_timer(app.handle(), ev);
+        assert_eq!(batch.pending.capacity(), 0);
+        assert_eq!(batch.wake_at(), None);
+        assert_eq!(batch.deadline, next);
+        batch.push(app.handle(), ev, "more");
+        assert_eq!(batch.wake_at(), next);
+        runtime.block_on(tokio::time::advance(OUTPUT_BATCH_WINDOW));
+        batch.on_timer(app.handle(), ev);
+        assert_eq!(&events.lock()[3..], &["next", "more"]);
+        assert_eq!(batch.wake_at(), None);
     }
 
     /// 断开发生在批缓冲非空时：缓冲尾货必须先于断开原因事件发出，不丢字。
