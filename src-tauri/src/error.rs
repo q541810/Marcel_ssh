@@ -41,6 +41,8 @@ pub enum AppError {
     Agent(String),
     #[error("{0}")]
     ConversationBusy(String),
+    #[error("{0}")]
+    PluginConflict(String),
     #[error("LLM error: {0}")]
     Llm(String),
     #[error("Config error: {0}")]
@@ -136,6 +138,7 @@ impl Serialize for AppError {
                     AppError::Sftp { .. } => "Sftp",
                     AppError::Agent(_) => "Agent",
                     AppError::ConversationBusy(_) => "ConversationBusy",
+                    AppError::PluginConflict(_) => "PluginConflict",
                     AppError::Llm(_) => "Llm",
                     AppError::Config(_) => "Config",
                     AppError::Update(_) => "Update",

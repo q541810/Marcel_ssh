@@ -146,7 +146,7 @@ fn collect(config: &Path, data: &Path, cache: &Path) -> StorageUsage {
         };
         let path = source.path(root);
         let mut bytes = measure(&path, &mut usage.partial);
-        if matches!(source, Conversations | Memory) {
+        if matches!(source, Conversations | Memory | PluginRegistry) {
             for suffix in ["-wal", "-shm", "-journal"] {
                 let mut sidecar = path.as_os_str().to_owned();
                 sidecar.push(suffix);
@@ -177,6 +177,7 @@ fn collect(config: &Path, data: &Path, cache: &Path) -> StorageUsage {
             | Connections
             | QuickCommands
             | Skills
+            | PluginRegistry
             | McpServers
             | KnownHosts
             | KeyStore => usage.settings += bytes,
@@ -262,6 +263,11 @@ mod tests {
         fs::write(config.path().join("unrelated"), b"other").unwrap();
         fs::write(DataSourceId::Conversations.path(config.path()), b"12").unwrap();
         fs::write(config.path().join("conversations.db-wal"), b"1234").unwrap();
+        let registry = DataSourceId::PluginRegistry.path(config.path());
+        fs::write(&registry, b"12345").unwrap();
+        let mut journal = registry.into_os_string();
+        journal.push("-journal");
+        fs::write(journal, b"67").unwrap();
         for (id, base) in [
             (DataSourceId::Previews, data.path()),
             (DataSourceId::UpdateCache, cache.path()),
@@ -276,10 +282,10 @@ mod tests {
         assert_eq!(usage.conversations, 6);
         assert_eq!(usage.previews, 1);
         assert_eq!(usage.updates, 1);
-        assert_eq!(usage.settings, 0);
+        assert_eq!(usage.settings, 7);
         assert_eq!(usage.folders.len(), 3);
         assert_eq!(usage.folders[0].path, config.path());
-        assert_eq!(usage.folders[0].bytes, 9);
+        assert_eq!(usage.folders[0].bytes, 16);
         assert_eq!(usage.folders[1].bytes, 1);
         assert_eq!(usage.folders[2].bytes, 1);
         assert!(!usage.partial);

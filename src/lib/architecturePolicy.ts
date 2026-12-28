@@ -185,6 +185,14 @@ export const ARCHITECTURE: Record<Side, SidePolicy> = {
         layer: 1,
       },
       {
+        id: 'plugins',
+        about: '插件 V2 本机管理器：兼容检查、版本和授权、可中断的 WASM 运行环境',
+        roots: [`${B}/plugins`],
+        layer: 1,
+        facade: true,
+        requires: ['core', 'data'],
+      },
+      {
         id: 'skills',
         about: '用户 Skill 的发现与加载',
         roots: [`${B}/skills`],

@@ -1,0 +1,16 @@
+{
+  "formatVersion": 1,
+  "id": "example.model-go",
+  "name": "模型请求示例",
+  "version": "1.0.0",
+  "description": "把输入的文字转换成流式对话请求，或列出演示模型。仅在本机生成 JSON。",
+  "api": "^2.0",
+  "runtime": "wasm32-wasip1",
+  "platforms": ["windows", "android"],
+  "permissions": { "required": [], "optional": [] },
+  "actions": [
+    { "id": "request", "name": "生成对话请求", "op": 1 },
+    { "id": "models", "name": "列出模型", "op": 2 }
+  ],
+  "bufferBytes": 262144
+}

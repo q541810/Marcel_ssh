@@ -18,6 +18,9 @@ import { ToolCapabilitiesSection } from './ToolCapabilitiesSection';
 import { TransferSection } from './TransferSection';
 import { SyncSection } from './SyncSection';
 import { McpServerSection } from './McpServerSection';
+import { PluginSection } from './PluginSection';
+import Modal from '@/components/ui/Modal';
+import Select from '@/components/ui/Select';
 import {
   getSettingsCategoryLabel,
   SETTINGS_CATEGORIES,
@@ -104,6 +107,17 @@ export function SettingsContent({ activeCategory, searchQuery, onNavigate }: Set
     { id: 'settings-memory', element: <MemorySection /> },
     { id: 'settings-memory-manage', element: <MemoryManageSection /> },
     { id: 'settings-experimental', element: <ToolCapabilitiesSection /> },
+    {
+      id: 'settings-plugins',
+      element: (
+        <PluginSection
+          desktop
+          active={visibleSections.includes('settings-plugins')}
+          Sheet={Modal}
+          Picker={Select}
+        />
+      ),
+    },
     { id: 'settings-mcp-server', element: <McpServerSection /> },
     { id: 'settings-transfer', element: <TransferSection /> },
     { id: 'settings-sync', element: <SyncSection /> },

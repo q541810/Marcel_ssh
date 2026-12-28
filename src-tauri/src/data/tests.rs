@@ -91,6 +91,7 @@ fn registry_snapshot_pins_paths_and_tiers() {
             BaseDir::Config,
         ),
         (Skills, "skills.json", File, Config, BaseDir::Config),
+        (PluginRegistry, "plugins-v2.db", File, Local, BaseDir::Config),
         (
             McpServers,
             "mcp_servers.json",

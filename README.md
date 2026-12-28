@@ -159,6 +159,14 @@ Windows 的本机工具操作电脑。Android 的本机工具操作手机上的 
 
 两端都可以从 GitHub 导入 **Skills**，把常用的部署流程、检查清单交给 Agent 按需使用。
 
+## 本机插件
+
+在 Windows 和 Android 的 **设置 → 工具与扩展 → 本机插件** 里导入 `.marcel-plugin` 或 `.zip` 文件。核对来源和权限后，点击 **安装并启用 → 试运行**。手机直接运行插件，无需另装 APK、Linux 环境或连接电脑。
+
+当前可以手动运行文本操作，使用 [Go 和 Rust 示例](examples/plugins/README.md) 验证请求转换、临时记忆和本机授权。插件包与授权留在当前设备。此入口尚未接入真实模型、长期记忆或 SSH。只安装可信文件，试运行时请勿输入密码、令牌或私钥。
+
+[开发说明](docs/plugin-development.md) · [插件接口与兼容性](docs/plugin-api.md)
+
 ## 交流与反馈
 
 **QQ 交流群 1101255501** · [提交 GitHub Issue](https://github.com/q541810/Marcel_ssh/issues)

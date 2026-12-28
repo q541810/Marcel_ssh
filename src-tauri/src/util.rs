@@ -91,8 +91,8 @@ pub(crate) enum ContentOpenMode {
 /// 通过 tauri-plugin-fs 的 `FsExt::fs().open()` 打开 content:// URI。
 /// Android 上底层走 ContentResolver.openAssetFileDescriptor 拿真实 fd，
 /// 返回 std::fs::File；这里用 spawn_blocking 包 JNI 往返，再转 tokio File。
-pub(crate) async fn open_content_uri_file(
-    app: &tauri::AppHandle,
+pub(crate) async fn open_content_uri_file<R: tauri::Runtime>(
+    app: &tauri::AppHandle<R>,
     uri: String,
     mode: ContentOpenMode,
 ) -> Result<tokio::fs::File, AppError> {

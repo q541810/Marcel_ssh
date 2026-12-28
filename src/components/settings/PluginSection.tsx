@@ -1,0 +1,241 @@
+import { useEffect, useRef, useState } from 'react';
+import { FileUp, RotateCw } from 'lucide-react';
+import Button from '@/components/ui/Button';
+import { getErrorMessage } from '@/lib/errors';
+import { choosePlugin, inspectPlugin, listPlugins, type InstalledPlugin } from '@/lib/localPlugins';
+import { MobileSettingRow } from '@/mobile/settings/MobileSettingRow';
+import { Card, SettingItem } from './helpers';
+import { PluginDialog, type PluginControls, type PluginView } from './PluginDialog';
+import { usePluginRequest } from './usePluginRequest';
+
+type Props = PluginControls & {
+  desktop?: boolean;
+  active?: boolean;
+  keepAlive?: boolean;
+};
+
+/** 桌面搜索会挂载所有设置项来建立索引。只有本段可见才读本机插件清单。 */
+export function PluginSection({ desktop = false, active = true, keepAlive = false, Sheet, Picker }: Props) {
+  const [plugins, setPlugins] = useState<InstalledPlugin[]>([]);
+  const [loading, setLoading] = useState(true);
+  const [picking, setPicking] = useState(false);
+  const [refresh, setRefresh] = useState(0);
+  const [error, setError] = useState('');
+  const inspect = usePluginRequest(setError, active);
+  const [notice, setNotice] = useState('');
+  const [session, setSession] = useState<{ id: number; view: PluginView } | null>(null);
+  const [open, setOpen] = useState(false);
+  const activeRequest = useRef<AbortController | null>(null);
+
+  useEffect(() => {
+    if (!active) {
+      setSession(null);
+      setOpen(false);
+      setError('');
+      setNotice('');
+      return;
+    }
+    const token = new AbortController();
+    activeRequest.current = token;
+    setLoading(true);
+    setPicking(false);
+    setOpen(false);
+    listPlugins()
+      .then((items) => {
+        if (!token.signal.aborted) setPlugins(items);
+      })
+      .catch((err) => {
+        if (!token.signal.aborted) setError(getErrorMessage(err));
+      })
+      .finally(() => {
+        if (!token.signal.aborted) setLoading(false);
+      });
+    return () => token.abort();
+  }, [active, refresh]);
+
+  const show = (next: PluginView) => {
+    inspect.clear();
+    setNotice('');
+    setError('');
+    setSession((prev) => ({ id: (prev?.id ?? 0) + 1, view: next }));
+    setOpen(true);
+  };
+
+  const pick = async () => {
+    const token = activeRequest.current;
+    if (!token || token.signal.aborted) return;
+    setPicking(true);
+    inspect.clear();
+    setError('');
+    setNotice('');
+    try {
+      const path = await choosePlugin(!desktop, keepAlive);
+      // 用户可能在系统选择器打开期间已离开设置。此时不再读取文件。
+      if (!path || token.signal.aborted) return;
+      void inspect.run(
+        (id) => inspectPlugin(path, id),
+        (preview) => show({ kind: 'install', path, preview }),
+      );
+    } catch (err) {
+      if (!token.signal.aborted) setError(getErrorMessage(err));
+    } finally {
+      if (!token.signal.aborted) setPicking(false);
+    }
+  };
+
+  const locked = loading || picking || open || inspect.busy;
+  const size = desktop ? 'md' : 'sm';
+  const importButton = inspect.busy ? (
+    <Button
+      variant="secondary"
+      className="hit-area"
+      size={size}
+      disabled={inspect.cancelling}
+      onClick={inspect.cancel}
+    >
+      {inspect.cancelling ? '正在取消…' : '取消检查'}
+    </Button>
+  ) : (
+    <Button
+      variant="secondary"
+      className="hit-area"
+      size={size}
+      disabled={locked}
+      loading={picking}
+      onClick={pick}
+    >
+      {!picking && <FileUp size={15} aria-hidden />}
+      {picking ? '选择中…' : '导入插件'}
+    </Button>
+  );
+  const description = '支持 .marcel-plugin 和 .zip 文件，插件和授权仅保存在此设备。';
+  const items = (
+    <>
+      {(loading || error || notice) && (
+        <div className="flex items-center justify-between gap-3 py-3 text-meta">
+          {error ? (
+            <p role="alert" className="wrap-anywhere text-red-500">{error}</p>
+          ) : (
+            <p role="status" className="wrap-anywhere text-fg-secondary">
+              {loading ? '正在读取插件…' : notice}
+            </p>
+          )}
+          {error && (
+            <Button
+              size="sm"
+              variant="ghost"
+              className="hit-area"
+              disabled={locked}
+              onClick={() => {
+                setError('');
+                setRefresh((n) => n + 1);
+              }}
+            >
+              <RotateCw size={14} aria-hidden />
+              刷新列表
+            </Button>
+          )}
+        </div>
+      )}
+      {(inspect.busy || inspect.feedback) && (
+        <div className="py-3 text-meta wrap-anywhere">
+          {inspect.feedback?.error
+            ? <p role="alert" className="text-red-500">{inspect.feedback.message}</p>
+            : <p role="status" className="text-fg-secondary">
+                {inspect.feedback?.message ?? '正在检查插件包…'}
+              </p>}
+        </div>
+      )}
+      {plugins.map((plugin) => {
+        const { manifest, enabled, problem } = plugin;
+        return (
+          <div key={manifest.id} className="flex flex-wrap items-center gap-3 py-3">
+            <div className="min-w-0 flex-1 basis-32 wrap-anywhere">
+              <p className="text-body font-medium text-fg">
+                {manifest.name} <span className="text-meta font-normal text-fg-secondary">{manifest.version}</span>
+              </p>
+              <p className="mt-0.5 text-meta text-fg-secondary">
+                {plugin.needsRegrant ? '待授权' : problem ? '不可用' : enabled ? '已启用' : '已停用'} · <bdi>{manifest.id}</bdi>
+              </p>
+              {problem && <p className="mt-1 text-meta text-red-500">{problem}</p>}
+            </div>
+            <div className="ml-auto flex gap-2">
+              {enabled && !problem && (
+                <Button
+                  variant="secondary"
+                  className="hit-area"
+                  size={size}
+                  disabled={locked}
+                  onClick={() => show({ kind: 'run', plugin })}
+                >
+                  试运行
+                </Button>
+              )}
+              <Button
+                variant="secondary"
+                className="hit-area"
+                size={size}
+                disabled={locked}
+                onClick={() => show({ kind: 'manage', plugin })}
+              >
+                {plugin.needsRegrant ? '重新授权' : !enabled && !problem ? '启用与管理' : '管理'}
+              </Button>
+            </div>
+          </div>
+        );
+      })}
+    </>
+  );
+
+  return (
+    <>
+      {desktop ? (
+        <Card id="settings-plugins" title="本机插件">
+          <SettingItem
+            id="plugin-import"
+            sectionId="settings-plugins"
+            label="从文件安装"
+            description={description}
+            keywords={['本机插件', 'WASM', 'WebAssembly', 'plugin', '授权', '回退', '试运行']}
+            density="compact"
+          >
+            {importButton}
+          </SettingItem>
+          {items}
+        </Card>
+      ) : (
+        <section>
+          <h2 className="mb-2 px-1 text-meta font-medium text-fg-tertiary">本机插件</h2>
+          <div className="divide-y divide-edge-subtle">
+            <MobileSettingRow label="从文件安装" description={description} trailing={importButton} />
+            {items}
+          </div>
+        </section>
+      )}
+      {active && session && (
+        <PluginDialog
+          key={session.id}
+          Sheet={Sheet}
+          Picker={Picker}
+          view={session.view}
+          open={open}
+          onClose={() => setOpen(false)}
+          onChanged={(id, next, message) => {
+            setPlugins((prev) => {
+              if (!next) return prev.filter((p) => p.manifest.id !== id);
+              if (!prev.some((p) => p.manifest.id === id)) return [next, ...prev];
+              return prev.map((p) => p.manifest.id === id ? next : p);
+            });
+            setNotice(message);
+            setOpen(false);
+          }}
+          onConflict={(message) => {
+            setOpen(false);
+            setError(message);
+            setRefresh((n) => n + 1);
+          }}
+        />
+      )}
+    </>
+  );
+}

@@ -1,0 +1,17 @@
+{
+  "formatVersion": 1,
+  "id": "example.memory-rust",
+  "name": "临时记忆示例",
+  "version": "1.0.0",
+  "description": "先写入一段话，再输入关键词检索。内容仅在当前插件实例中保留，实例释放时会丢失。",
+  "api": "^2.0",
+  "runtime": "wasm32-wasip1",
+  "platforms": ["windows", "android"],
+  "permissions": { "required": [], "optional": ["host.info"] },
+  "actions": [
+    { "id": "remember", "name": "写入临时记忆", "op": 1 },
+    { "id": "search", "name": "按关键词检索", "op": 2 },
+    { "id": "environment", "name": "查看运行环境", "op": 3 }
+  ],
+  "bufferBytes": 262144
+}

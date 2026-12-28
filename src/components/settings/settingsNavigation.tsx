@@ -31,6 +31,7 @@ export const SETTINGS_SECTION_SPAN: Record<string, SettingsSectionSpan> = {
   // 作用域目录 + 列表 + 整理助手，窄了列表就挤成一条缝
   'settings-memory-manage': 'full',
   'settings-experimental': 'half',
+  'settings-plugins': 'full',
   // 含 JSON 配置片段，需要整行宽度才不会被折断成看不懂的样子
   'settings-mcp-server': 'full',
   'settings-transfer': 'half',
@@ -57,7 +58,7 @@ const DESKTOP_PAGE_LAYOUT: Record<SettingsPageId, { icon: React.ReactNode; secti
   },
   tools: {
     icon: <Wrench className="w-4 h-4" />,
-    sections: ['settings-experimental', 'settings-mcp-server'],
+    sections: ['settings-experimental', 'settings-plugins', 'settings-mcp-server'],
   },
   appearance: {
     icon: <Monitor className="w-4 h-4" />,

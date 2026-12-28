@@ -1,0 +1,274 @@
+//! 安装、重启和更新共用同一份清单约束。包解析不执行插件，实际 WASM
+//! 的导入、导出和资源需求还须由 runtime 复核。
+mod archive;
+
+#[cfg(test)]
+mod tests;
+
+use std::collections::HashSet;
+
+use semver::{Version, VersionReq};
+use serde::{Deserialize, Serialize};
+
+use crate::plugins::{PluginError, Result};
+
+pub use archive::{digest, parse, Package, MAX_PACKAGE_BYTES};
+
+pub const API_VERSION: &str = "2.0.0";
+pub const HOST_INFO: &str = "host.info";
+pub const MAX_BUFFER_BYTES: usize = 1024 * 1024;
+
+const FORMAT_VERSION: u32 = 1;
+const PLATFORMS: &[&str] = &["windows", "android", "macos", "linux", "ios"];
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Manifest {
+    pub format_version: u32,
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub description: String,
+    pub version: String,
+    pub api: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub app: Option<String>,
+    pub runtime: String,
+    pub platforms: Vec<String>,
+    pub permissions: Permissions,
+    pub actions: Vec<Action>,
+    pub buffer_bytes: u32,
+    pub module_sha256: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Permissions {
+    pub required: Vec<String>,
+    pub optional: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Action {
+    pub id: String,
+    pub name: String,
+    pub op: u32,
+}
+
+fn invalid(message: &str) -> PluginError {
+    PluginError::Invalid(message.into())
+}
+
+fn incompatible(message: &str) -> PluginError {
+    PluginError::Incompatible(message.into())
+}
+
+fn identifier(id: &str) -> bool {
+    id.as_bytes().first().is_some_and(u8::is_ascii_lowercase)
+        && id.as_bytes().last().is_some_and(u8::is_ascii_alphanumeric)
+        && id.bytes().all(|b| {
+            b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'.' | b'_' | b'-')
+        })
+}
+
+// 授权页要能辨认名称，禁止用控制字符把版本号、权限等文字倒排或另起一行。
+// 保留普通的 RTL 文字、表情符号、组合字符，说明文字允许分段。
+fn safe_text(text: &str, multiline: bool) -> bool {
+    text.chars().all(|c| {
+        if multiline && matches!(c, '\r' | '\n' | '\t') {
+            return true;
+        }
+        !c.is_control()
+            && !matches!(c, '\u{061c}' | '\u{200b}' | '\u{200e}' | '\u{200f}'
+            | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{feff}')
+    })
+}
+
+fn label(text: &str) -> bool {
+    safe_text(text, false)
+        && text.chars().any(|c| {
+            !c.is_whitespace() && !matches!(c, '\u{200c}' | '\u{200d}' | '\u{fe00}'..='\u{fe0f}')
+        })
+}
+
+impl Manifest {
+    /// 已安装的包每次也按当前平台和版本检查。不能把保存的可用状态当成授权。
+    pub fn check(&self) -> Result<()> {
+        self.check_for(Device::CURRENT).map(|_| ())
+    }
+
+    pub fn check_grants(&self, grants: &[String]) -> Result<()> {
+        self.check()?;
+        let mut granted = HashSet::new();
+        for key in grants {
+            if !granted.insert(key) {
+                return Err(PluginError::Denied("同一项权限不能重复授予".into()));
+            }
+            if !Device::CURRENT.permissions.contains(&key.as_str()) {
+                return Err(PluginError::Denied("当前设备不支持此项权限".into()));
+            }
+            if !self.permissions.required.contains(key) && !self.permissions.optional.contains(key)
+            {
+                return Err(PluginError::Denied("插件未声明此项权限".into()));
+            }
+        }
+        if self
+            .permissions
+            .required
+            .iter()
+            .any(|permission| !granted.contains(permission))
+        {
+            return Err(PluginError::Denied("尚未同意插件运行所需的权限".into()));
+        }
+        Ok(())
+    }
+
+    fn check_for(&self, target: Device<'_>) -> Result<Version> {
+        if self.format_version != FORMAT_VERSION {
+            return Err(incompatible("当前应用不支持这种插件清单格式"));
+        }
+        if !identifier(&self.id) || !label(&self.name) || !safe_text(&self.description, true) {
+            return Err(invalid("请检查插件标识、名称和说明"));
+        }
+        let version =
+            Version::parse(&self.version).map_err(|_| invalid("插件版本须使用完整的语义版本号"))?;
+        let api = VersionReq::parse(&self.api).map_err(|_| invalid("插件接口版本范围无效"))?;
+        let app = self
+            .app
+            .as_deref()
+            .map(VersionReq::parse)
+            .transpose()
+            .map_err(|_| invalid("应用版本范围无效"))?;
+        if self.module_sha256.len() != 64
+            || !self
+                .module_sha256
+                .bytes()
+                .all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'))
+        {
+            return Err(invalid("插件模块的 SHA-256 需要 64 位小写十六进制摘要"));
+        }
+        let mut platforms = HashSet::new();
+        if self.platforms.is_empty()
+            || self
+                .platforms
+                .iter()
+                .any(|p| !PLATFORMS.contains(&p.as_str()) || !platforms.insert(p.as_str()))
+        {
+            return Err(invalid("插件必须声明支持的平台，且不能有未知或重复的平台"));
+        }
+        let mut keys = HashSet::new();
+        if self
+            .permissions
+            .required
+            .iter()
+            .chain(&self.permissions.optional)
+            .any(|key| {
+                key.is_empty() || !key.bytes().all(|b| b.is_ascii_graphic()) || !keys.insert(key)
+            })
+        {
+            return Err(invalid("请检查插件权限名，必需和可选权限不能重复"));
+        }
+        let (mut ids, mut ops) = (HashSet::new(), HashSet::new());
+        if self.actions.is_empty()
+            || self.actions.iter().any(|action| {
+                !identifier(&action.id)
+                    || !label(&action.name)
+                    || !ids.insert(&action.id)
+                    || action.op == 0
+                    || !ops.insert(action.op)
+            })
+        {
+            return Err(invalid("插件至少需要一个有效操作，操作标识和编号不能重复"));
+        }
+        if !(1..=MAX_BUFFER_BYTES as u32).contains(&self.buffer_bytes) {
+            return Err(PluginError::Limit(format!(
+                "插件缓冲区必须为 1 至 {MAX_BUFFER_BYTES} 字节"
+            )));
+        }
+
+        if self.runtime != "wasm32-wasip1" {
+            return Err(incompatible(
+                "此插件需要的运行环境不受支持，请选择 wasm32-wasip1 包",
+            ));
+        }
+        if !platforms.contains(target.platform) {
+            return Err(incompatible(&format!(
+                "此插件仅支持 {}，请选择适合本机的版本",
+                self.platforms.join("、")
+            )));
+        }
+        if !Version::parse(target.api).is_ok_and(|v| api.matches(&v)) {
+            return Err(incompatible("插件接口版本不兼容，请检查插件和应用版本"));
+        }
+        if app.is_some_and(|req| !Version::parse(target.app).is_ok_and(|v| req.matches(&v))) {
+            return Err(incompatible("当前 Marcel 版本不在插件支持范围内"));
+        }
+        if self
+            .permissions
+            .required
+            .iter()
+            .any(|key| !target.permissions.contains(&key.as_str()))
+        {
+            return Err(incompatible("当前设备不支持插件要求的必需权限"));
+        }
+        Ok(version)
+    }
+}
+
+/// 下载前使用来自可信索引的清单和撤回状态，保留索引对应关系供调用方取包。
+/// 下载完成后仍要核验来源、实际包摘要、清单及模块，不能用选择结果代替验包。
+#[derive(Debug, Clone, Copy)]
+pub struct Release<'a> {
+    pub manifest: &'a Manifest,
+    pub withdrawn: bool,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct Device<'a> {
+    pub platform: &'a str,
+    pub api: &'a str,
+    pub app: &'a str,
+    pub permissions: &'a [&'a str],
+}
+
+impl Device<'static> {
+    pub const CURRENT: Self = Self {
+        platform: std::env::consts::OS,
+        api: API_VERSION,
+        app: env!("CARGO_PKG_VERSION"),
+        permissions: &[HOST_INFO],
+    };
+}
+
+impl Device<'_> {
+    /// 自动选择稳定版。过滤后先按版本优先级，再倾向只为当前平台提供的包。
+    /// 仅构建元数据不同视为同版。重装、降级、预发行版仅允许用户手动确认。
+    pub fn select_compatible(
+        self,
+        id: &str,
+        releases: &[Release<'_>],
+        installed: Option<&Version>,
+    ) -> Option<usize> {
+        releases
+            .iter()
+            .enumerate()
+            .filter_map(|(i, release)| {
+                let m = release.manifest;
+                if release.withdrawn || m.id != id {
+                    return None;
+                }
+                let version = m.check_for(self).ok()?;
+                if !version.pre.is_empty()
+                    || installed.is_some_and(|v| !version.cmp_precedence(v).is_gt())
+                {
+                    return None;
+                }
+                Some((i, version, m.platforms.len() == 1))
+            })
+            .max_by(|(_, a, a_specific), (_, b, b_specific)| {
+                a.cmp_precedence(b).then(a_specific.cmp(b_specific))
+            })
+            .map(|(i, _, _)| i)
+    }
+}

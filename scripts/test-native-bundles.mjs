@@ -14,6 +14,8 @@ for (const platform of ['windows', 'android']) {
   const names = output.map((item) => item.fileName);
   assert.equal(hasModule('App.tsx'), !mobile, platform + ' 桌面入口');
   assert.equal(hasModule('mobile/App.tsx'), mobile, platform + ' 手机入口');
+  assert.ok(hasModule('components/settings/PluginSection.tsx'), platform + ' 缺少本机插件入口');
+  assert.ok(hasModule('lib/localPlugins.ts'), platform + ' 缺少本机插件调用');
   assert.equal(hasModule('mobile/MobileQrScanner.tsx'), mobile, platform + ' 扫码页');
   assert.equal(names.some((name) => name.includes('qrReader.worker')), mobile, platform + ' 扫码线程');
   assert.equal(
@@ -23,5 +25,5 @@ for (const platform of ['windows', 'android']) {
   );
   assert.ok(names.some((name) => /KaTeX_.*\.woff2$/.test(name)), platform + ' 缺少公式字体');
   assert.ok(!names.some((name) => /KaTeX_.*\.(woff|ttf)$/.test(name)), platform + ' 带有重复公式字体');
-  log(platform + ' 平台入口、扫码资源和公式字体检查通过');
+  log(platform + ' 平台入口、本机插件、扫码资源和公式字体检查通过');
 }

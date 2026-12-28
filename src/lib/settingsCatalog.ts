@@ -72,7 +72,7 @@ export const SETTINGS_PAGES: readonly SettingsPage[] = [
   {
     id: 'tools',
     title: '工具与扩展',
-    description: '联网搜索、技能与 MCP 服务',
+    description: '联网搜索、本机插件、技能与 MCP 服务',
     group: 'ai',
     aliases: ['工具能力', 'Agent 工具', 'MCP', '技能', 'Skill'],
   },

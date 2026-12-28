@@ -24,6 +24,7 @@ pub mod mcp_server;
 pub mod memory;
 pub mod multi_host;
 pub mod notification;
+pub mod plugins;
 pub mod port_forward;
 mod prompts;
 pub(crate) mod conversation_rows;
@@ -917,6 +918,8 @@ pub fn run() {
             let app_state = init_rt.block_on(AppState::new(config_dir));
             drop(init_rt);
 
+            // 插件只服务于本机交互入口。启动不读插件包，不创建实例，不向 MCP 暴露管理接口。
+            app.manage(plugins::PluginManager::new(&app_state.config_dir));
             app.manage(app_state);
             // 端口转发管理器：独立托管（不进 AppState），只有转发命令与 ssh_disconnect 用它
             app.manage(crate::port_forward::PortForwardManager::new());
@@ -1088,6 +1091,12 @@ pub fn run() {
             commands::app_ready,
             commands::app_bootstrap::app_get_bootstrap,
             commands::mobile_set_app_foreground,
+            commands::plugins::plugin_list,
+            commands::plugins::plugin_inspect,
+            commands::plugins::plugin_install,
+            commands::plugins::plugin_change,
+            commands::plugins::plugin_run,
+            commands::plugins::plugin_cancel,
             commands::linux::linux_package,
             commands::linux::linux_control,
             commands::linux::linux_phone_folders,
@@ -1309,6 +1318,11 @@ pub fn run() {
         .build(tauri::generate_context!())
         .expect("Fatal: failed to start Tauri application")
         .run(|app, event| {
+            if let tauri::RunEvent::Exit = event {
+                if let Some(manager) = app.try_state::<plugins::PluginManager>() {
+                    manager.shutdown();
+                }
+            }
             // 应用完全退出且有待装更新包时，延迟静默运行 NSIS 安装器
             // （/S 静默 /UPDATE 更新模式 /R 装完自动重启应用）。用户正常
             // 关闭应用即完成无感升级；「立即安装」也走这一路径。

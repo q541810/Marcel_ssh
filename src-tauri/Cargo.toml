@@ -57,6 +57,11 @@ url = "2"
 percent-encoding = "2"
 dirs = "^5"
 semver = "^1"
+# 插件 V2 只解释运行经过验证的核心 WASM。移动端和桌面端都不生成原生代码。
+# 禁用默认特性会一并关掉 auto-dispatch。显式使用循环分派，不依赖编译器尾调用优化。
+wasmi = { version = "=2.0.6", default-features = false, features = ["std", "validate", "portable-dispatch"] }
+wasmparser = { version = "0.228", default-features = false, features = ["std"] }
+getrandom = "0.2"
 handlebars = "6"
 # sysopen 文件监视（替代轮询）：保存即感知，低 CPU。纯 Rust + 平台 binding，桌面/Android 均可编译。
 notify = "6"
@@ -131,6 +136,7 @@ ndk-context = "0.1"
 windows-sys = { version = "0.61", features = ["Win32_UI_WindowsAndMessaging", "Win32_UI_Input_KeyboardAndMouse"] }
 
 [dev-dependencies]
+wat = "=1.228.0"
 tauri = { version = "^2", features = ["test"] }
 # 测试用 tokio 暂停时钟（#[tokio::test(start_paused = true)]），
 # 让「首字超时」这类按秒计的兜底路径可以即时触发而不用真实等待。

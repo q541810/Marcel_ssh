@@ -1,0 +1,195 @@
+//! V2 包使用普通单卷 ZIP，仅在内存读取两个定名文件。
+//! 文件内容、路径和底层解码错误均不写日志，也不作为错误消息拼给调用方。
+
+use std::io::{Cursor, Read};
+
+use sha2::{Digest, Sha256};
+use zip::{CompressionMethod, ZipArchive};
+
+use super::{incompatible, invalid, Manifest, FORMAT_VERSION};
+use crate::plugins::{PluginError, Result};
+
+const MANIFEST: &str = "manifest.json";
+const MODULE: &str = "plugin.wasm";
+
+pub const MAX_PACKAGE_BYTES: usize = 16 * 1024 * 1024;
+const MAX_MANIFEST_BYTES: usize = 64 * 1024;
+
+#[derive(Debug)]
+pub struct Package {
+    pub manifest: Manifest,
+    pub wasm: Vec<u8>,
+    pub digest: String,
+}
+
+pub fn digest(bytes: &[u8]) -> String {
+    format!("{:x}", Sha256::digest(bytes))
+}
+
+fn broken() -> PluginError {
+    invalid("插件包不完整或 ZIP 格式有误，请重新获取插件包")
+}
+
+fn layout_error() -> PluginError {
+    invalid("插件包应只包含根目录下的 manifest.json 和 plugin.wasm 各一份")
+}
+
+// zip 2 用文件名构建索引，同名的记录会被覆盖。先看 ZIP 目录尾的原始条目数，
+// 再核验库解析出的数量。小包不需要分卷或 ZIP64。ZIP 注释最长 65535 字节。
+fn directory_range(bytes: &[u8]) -> Result<std::ops::Range<usize>> {
+    const END: usize = 22;
+    let start = bytes.len().saturating_sub(END + u16::MAX as usize);
+    let end = start
+        + bytes[start..]
+            .windows(END)
+            .rposition(|w| w.starts_with(b"PK\x05\x06"))
+            .ok_or_else(broken)?;
+    let tail = &bytes[end..];
+    let comment_len = u16::from_le_bytes([tail[20], tail[21]]) as usize;
+    let size = u32::from_le_bytes([tail[12], tail[13], tail[14], tail[15]]) as u64;
+    let offset = u32::from_le_bytes([tail[16], tail[17], tail[18], tail[19]]) as u64;
+    if tail[4..8] != [0; 4] || offset + size != end as u64 || tail.len() != END + comment_len {
+        return Err(broken());
+    }
+    if tail[8..12] != [2, 0, 2, 0] {
+        return Err(layout_error());
+    }
+    Ok(offset as usize..end)
+}
+
+type Archive<'a> = ZipArchive<Cursor<&'a [u8]>>;
+
+fn open(bytes: &[u8]) -> Result<Archive<'_>> {
+    if bytes.len() > MAX_PACKAGE_BYTES {
+        return Err(PluginError::Limit("插件包超过 16 MiB".into()));
+    }
+    let directory = directory_range(bytes)?;
+    let mut archive = ZipArchive::new(Cursor::new(bytes)).map_err(|_| broken())?;
+    if archive.offset() != 0
+        || archive.central_directory_start() != directory.start as u64
+        || archive.len() != 2
+    {
+        return Err(layout_error());
+    }
+    // 在初始化任何解压器前排除非常规文件、额外压缩算法和冲突的文件名。
+    let mut ranges = [(0, 0); 2];
+    let mut next_record = directory.start;
+    for (index, range) in ranges.iter_mut().enumerate() {
+        let file = archive.by_index_raw(index).map_err(|_| broken())?;
+        if !matches!(file.name(), MANIFEST | MODULE)
+            || file.name_raw() != file.name().as_bytes()
+            || !file.is_file()
+            || !matches!(file.unix_mode().unwrap_or(0) & 0o170000, 0 | 0o100000)
+        {
+            return Err(layout_error());
+        }
+        if file.encrypted()
+            || !matches!(
+                file.compression(),
+                CompressionMethod::Stored | CompressionMethod::Deflated
+            )
+        {
+            return Err(invalid(
+                "请使用未加密的普通 ZIP 插件包，压缩方式为存储或 Deflate",
+            ));
+        }
+        // zip 的目录名可能与本地文件头不同。拒绝两种解包器会读到不同名字、
+        // 加密标志或压缩方式的包。目录所占字节数必须恰好对应两条记录。
+        let local = bytes
+            .get(file.header_start() as usize..)
+            .ok_or_else(broken)?;
+        let central = bytes.get(next_record..directory.end).ok_or_else(broken)?;
+        if file.central_header_start() != next_record as u64
+            || central.len() < 46
+            || local.get(6..10) != central.get(8..12)
+        {
+            return Err(broken());
+        }
+        let field_len = |at: usize| u16::from_le_bytes([central[at], central[at + 1]]) as usize;
+        next_record += 46 + field_len(28) + field_len(30) + field_len(32);
+        for (header, len_at, name_at) in [(local, 26, 30), (central, 28, 46)] {
+            let name = file.name_raw();
+            if header.get(len_at..len_at + 2) != Some(&(name.len() as u16).to_le_bytes())
+                || header.get(name_at..name_at + name.len()) != Some(name)
+            {
+                return Err(layout_error());
+            }
+        }
+        *range = (
+            file.header_start(),
+            file.data_start()
+                .checked_add(file.compressed_size())
+                .ok_or_else(broken)?,
+        );
+    }
+    ranges.sort_unstable();
+    let [(first, end), (second, last)] = ranges;
+    // 流式 ZIP 作者可在数据之后附 12 或 16 字节的数据描述符。
+    let adjacent = |start: u64, end: u64| matches!(start.checked_sub(end), Some(0 | 12 | 16));
+    if next_record != directory.end
+        || first != 0
+        || !adjacent(second, end)
+        || !adjacent(directory.start as u64, last)
+    {
+        return Err(broken());
+    }
+    Ok(archive)
+}
+
+fn read_entry(archive: &mut Archive<'_>, name: &str, limit: usize) -> Result<Vec<u8>> {
+    let mut file = archive.by_name(name).map_err(|_| broken())?;
+    if file.size() > limit as u64 {
+        return Err(PluginError::Limit(format!(
+            "{name} 解压后不能超过 {} KiB",
+            limit / 1024
+        )));
+    }
+    // 只读声明长度，并多探测一个字节，既验证 EOF 时的 CRC，又阻止虚报大小的压缩包。
+    let mut bytes = vec![0; file.size() as usize];
+    file.read_exact(&mut bytes).map_err(|_| broken())?;
+    if file.read(&mut [0u8; 1]).map_err(|_| broken())? != 0 {
+        return Err(broken());
+    }
+    Ok(bytes)
+}
+
+fn read_manifest(bytes: &[u8]) -> Result<Manifest> {
+    let bytes = bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(bytes);
+    let bad_json =
+        |_: serde_json::Error| invalid("插件清单格式有误，请检查必填项、未知字段或重复字段");
+    // serde 的结构体反序列化也接受按字段排序的数组。对外的清单格式必须是命名对象。
+    // 最终仍从原文反序列化，避免 Value 丢掉重复的键。
+    let json: serde_json::Value = serde_json::from_slice(bytes).map_err(bad_json)?;
+    if json
+        .get("formatVersion")
+        .and_then(|v| v.as_u64())
+        .is_some_and(|n| n != u64::from(FORMAT_VERSION))
+    {
+        return Err(incompatible("当前应用不支持这种插件清单格式"));
+    }
+    if !json["permissions"].is_object()
+        || json.get("app").is_some_and(|v| !v.is_string())
+        || !json["actions"]
+            .as_array()
+            .is_some_and(|v| v.iter().all(serde_json::Value::is_object))
+    {
+        return Err(invalid("请检查插件清单的权限、操作和应用版本范围"));
+    }
+    let manifest: Manifest = serde_json::from_slice(bytes).map_err(bad_json)?;
+    manifest.check()?;
+    Ok(manifest)
+}
+
+pub fn parse(bytes: &[u8]) -> Result<Package> {
+    let mut archive = open(bytes)?;
+    let manifest = read_manifest(&read_entry(&mut archive, MANIFEST, MAX_MANIFEST_BYTES)?)?;
+    let wasm = read_entry(&mut archive, MODULE, MAX_PACKAGE_BYTES)?;
+    if wasm.is_empty() || digest(&wasm) != manifest.module_sha256 {
+        return Err(invalid("插件模块缺失或内容与清单不符，请重新获取插件包"));
+    }
+    Ok(Package {
+        manifest,
+        wasm,
+        digest: digest(bytes),
+    })
+}

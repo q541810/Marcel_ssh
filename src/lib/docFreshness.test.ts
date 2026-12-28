@@ -25,6 +25,10 @@ const DOCS = import.meta.glob(
 
 const STALE_PHRASES: { pattern: RegExp; current: string }[] = [
   {
+    pattern: /plugin_guarded_handler!|plugins\/ipc\/commandRegistry\.ts|插件市场不是页|插件窗口清理挂|重扫插件|插件 `kind=ssh`/,
+    current: '本机插件从设置的「工具与扩展」进入。宿主管理命令通过 tauri::generate_handler! 登记，WASM 没有窗口、通用 IPC 或 SSH 接口。',
+  },
+  {
     pattern: /图片必须 `image_store::copy_image` 真复制/,
     current: '分叉时复制已缓存的图片。若有未缓存图片，整组同步引用按原序号改写到新会话，不能跳过缺图。',
   },

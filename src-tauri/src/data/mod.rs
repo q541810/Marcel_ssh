@@ -106,6 +106,8 @@ data_sources! {
     QuickCommands,
     /// `skills.json`：用户与内置 skill。
     Skills,
+    /// 插件安装包、回退版本和本设备授权，不跨设备复制代码或授权。
+    PluginRegistry,
     /// `mcp_servers.json`：MCP client 的服务器配置。
     McpServers,
     /// `known_hosts.json`：SSH 主机密钥指纹（TOFU）。
@@ -185,6 +187,13 @@ impl DataSourceId {
                 rel_path: "skills.json",
                 kind: File,
                 describe: "用户自建 skill 与内置 skill 的启用状态",
+            },
+            DataSourceId::PluginRegistry => SourceSpec {
+                tier: Local,
+                base: BaseDir::Config,
+                rel_path: "plugins-v2.db",
+                kind: File,
+                describe: "本机插件包、先前版本、启用状态与设备授权",
             },
             DataSourceId::McpServers => SourceSpec {
                 tier: Config,
@@ -341,6 +350,7 @@ impl DataSourceId {
             DataSourceId::McpServers => Some("mcpServers"),
             DataSourceId::KnownHosts => Some("knownHosts"),
             DataSourceId::ChannelSettingsLock
+            | DataSourceId::PluginRegistry
             | DataSourceId::TavilySearchMigration
             | DataSourceId::KeyStore
             | DataSourceId::Conversations
