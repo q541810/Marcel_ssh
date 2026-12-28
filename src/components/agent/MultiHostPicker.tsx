@@ -5,7 +5,7 @@ import { useSettingsStore, DEFAULT_EXPERIMENTAL_SETTINGS } from '@/stores/settin
 import { useConnectionStore } from '@/stores/connectionStore';
 import { useSessionStore } from '@/stores/sessionStore';
 import { usePrivacyMode } from '@/hooks/usePrivacyMode';
-import { formatConnLabel } from '@/lib/privacy';
+import { formatConnLabel, formatSessionAddress, sessionHost } from '@/lib/privacy';
 import { useAnimatedPresence } from '@/hooks/useAnimatedPresence';
 
 /**
@@ -50,13 +50,7 @@ export default function MultiHostPicker() {
     maxHeight: number;
   } | null>(null);
 
-  // 当前会话所在机器：已保存连接（configId → connection），临时连接无名字。
-  const currentConn = useMemo(() => {
-    if (!activeSession?.configId) return null;
-    return (
-      connections.find((c) => c.id === activeSession.configId) ?? null
-    );
-  }, [activeSession?.configId, connections]);
+  const currentConn = sessionHost(activeSession, connections);
 
   // 展示/计数用集合：剔除当前机 id（当前机在顶部锁定区，不参与集合数据）。
   const selected = useMemo(
@@ -152,7 +146,7 @@ export default function MultiHostPicker() {
   );
 
   const isCurrentOnline = activeSession?.status === 'connected';
-  const currentLabel = currentConn?.name ?? activeSession?.connectionId ?? '';
+  const currentLabel = currentConn?.name || (activeSession ? formatSessionAddress(activeSession, privacyMode) : '');
   const disabled = !currentLabel;
 
   return (

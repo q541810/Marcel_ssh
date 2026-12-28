@@ -1,6 +1,6 @@
 import { create } from "zustand";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
-import type { Session, ConnectionConfig, RemotePlatform } from "@/lib/types";
+import type { Session, ConnectionConfig, RemotePlatform, SshTarget } from "@/lib/types";
 import * as tauri from "@/lib/tauri";
 import { getErrorMessage } from "@/lib/errors";
 import { formatConnLabel } from "@/lib/privacy";
@@ -108,16 +108,27 @@ function identifyRemotePlatform(
 // 重连会沿用 id、openingId 和 createdAt，不能靠它们判断异步结果是否还属于这条连接。
 // 状态事件和 reconnect 完成可能先后通知同一次成功，只有进入 connected 才换代。
 let lastConnectionEpoch = 0;
-function connectedSession(session: Session): Session {
+function connectedSession(session: Session, target?: SshTarget): Session {
   if (session.status === 'connected') return session;
-  return { ...session, status: 'connected', errorMessage: undefined, connectionEpoch: ++lastConnectionEpoch };
+  return {
+    ...session,
+    ...(target && {
+      sshTarget: target,
+      connectionId: formatConnLabel(
+        target.username, target.host, target.port, useSettingsStore.getState().settings.privacyMode ?? false,
+      ),
+    }),
+    status: 'connected',
+    errorMessage: undefined,
+    connectionEpoch: ++lastConnectionEpoch,
+  };
 }
 
 /** 同时打开多个标签时，较晚返回的连接只能替换自己的占位，不能夺走当前标签。 */
 async function connectSession(
   configId: string | undefined,
   connectionId: string,
-  open: () => Promise<string>,
+  open: () => Promise<{ sessionId: string; target?: SshTarget }>,
   linuxId?: string,
 ): Promise<string> {
   const store = useSessionStore;
@@ -137,8 +148,9 @@ async function connectSession(
     activeSessionId: tempId,
   }));
   let sessionId: string;
+  let target: SshTarget | undefined;
   try {
-    sessionId = await open();
+    ({ sessionId, target } = await open());
   } catch (err) {
     store.getState().updateSessionStatus(tempId, 'error', getErrorMessage(err));
     throw err;
@@ -150,7 +162,7 @@ async function connectSession(
   store.setState((state) => ({
     sessions: Object.fromEntries(
       Object.entries(state.sessions).map(([id, current]) =>
-        id === tempId ? [sessionId, connectedSession({ ...current, id: sessionId })] : [id, current],
+        id === tempId ? [sessionId, connectedSession({ ...current, id: sessionId }, target)] : [id, current],
       ),
     ),
     activeSessionId: state.activeSessionId === tempId ? sessionId : state.activeSessionId,
@@ -167,7 +179,9 @@ export const useSessionStore = create<SessionState>((set, get) => ({
   activeSessionId: null,
 
   connectLinux: (env) =>
-    connectSession(`linux:${env.id}`, env.name, () => tauri.linuxConnect(env.id), env.id),
+    connectSession(`linux:${env.id}`, env.name, async () => ({
+      sessionId: await tauri.linuxConnect(env.id),
+    }), env.id),
 
   connectDebugServer: () => {
     const existing = Object.values(get().sessions).find((session) =>
@@ -245,6 +259,7 @@ export const useSessionStore = create<SessionState>((set, get) => ({
     tauri.forgetRemoteOs(sessionId);
 
     try {
+      let target: SshTarget | undefined;
       if (session.linuxId) {
         // A restored label can outlive a recreated WebView while its native channel is still alive.
         const alreadyOpen =
@@ -252,7 +267,9 @@ export const useSessionStore = create<SessionState>((set, get) => ({
           (await tauri.sshListSessions().catch((): string[] => [])).includes(sessionId);
         if (!get().sessions[sessionId]) return;
         if (!alreadyOpen) await tauri.linuxConnect(session.linuxId, sessionId);
-      } else await tauri.sshReconnect(sessionId, connectionId, trustNewHostKey);
+      } else {
+        target = await tauri.sshReconnect(sessionId, connectionId, trustNewHostKey);
+      }
       if (!get().sessions[sessionId]) {
         await tauri.sshDisconnect(sessionId).catch(() => {});
         return;
@@ -271,7 +288,7 @@ export const useSessionStore = create<SessionState>((set, get) => ({
           sessions: {
             ...state.sessions,
             [sessionId]: {
-              ...connectedSession(existing),
+              ...connectedSession(existing, target),
               ...(session.linuxId && {remotePlatform:"linux" as const}),
             },
           },
@@ -444,6 +461,9 @@ async function attachSessionStatusListener(sessionId: string) {
       if (!parsed) return;
       const store = useSessionStore.getState();
       if (parsed.status === "connected") {
+        // 旧监听器可能先于重连命令收到 connected。等命令返回实际目标再一起开放输入。
+        const session = store.sessions[sessionId];
+        if (session?.status === 'connecting' && !session.linuxId) return;
         store.updateSessionStatus(sessionId, "connected");
         identifyRemotePlatform(sessionId, store.sessions[sessionId]?.configId);
       } else if (parsed.status === "disconnected") {

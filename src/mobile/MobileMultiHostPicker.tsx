@@ -4,7 +4,7 @@ import { useSettingsStore, DEFAULT_EXPERIMENTAL_SETTINGS } from '@/stores/settin
 import { useConnectionStore } from '@/stores/connectionStore';
 import { useSessionStore } from '@/stores/sessionStore';
 import { usePrivacyMode } from '@/hooks/usePrivacyMode';
-import { formatConnLabel } from '@/lib/privacy';
+import { formatConnLabel, formatSessionAddress, sessionHost } from '@/lib/privacy';
 import MobileSheet from './ui/MobileSheet';
 
 /**
@@ -32,10 +32,7 @@ export default function MobileMultiHostPicker({
   // 隐私模式：机器清单里的 user@host:port 也要脱敏（与连接列表同一口径）
   const privacyMode = usePrivacyMode();
 
-  const currentConn = useMemo(() => {
-    if (!activeSession?.configId) return null;
-    return connections.find((c) => c.id === activeSession.configId) ?? null;
-  }, [activeSession?.configId, connections]);
+  const currentConn = sessionHost(activeSession, connections);
 
   const selected = useMemo(
     () =>
@@ -76,7 +73,7 @@ export default function MobileMultiHostPicker({
     [connections, activeSession?.configId],
   );
 
-  const currentLabel = currentConn?.name ?? activeSession?.connectionId ?? '';
+  const currentLabel = currentConn?.name || (activeSession ? formatSessionAddress(activeSession, privacyMode) : '');
   const isCurrentOnline = activeSession?.status === 'connected';
   const buttonDisabled = disabled || !currentLabel;
 

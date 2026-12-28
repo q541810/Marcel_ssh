@@ -14,6 +14,7 @@ import { isPasswordRejected } from '@/lib/privateKey';
 import { recoverConnectionAuth } from '@/lib/connectionAuth';
 import StatusDot from '@/components/connection/StatusDot';
 import { MonoHostToggle } from '@/components/layout/MonoWorkspace';
+import { formatSessionAddress, sessionHost } from '@/lib/privacy';
 import { RefreshCw, X, Terminal } from 'lucide-react';
 import RemotePlatformBadge from '@/components/connection/RemotePlatformBadge';
 import type { SavedConnection } from '@/lib/types';
@@ -50,8 +51,7 @@ export default function TabBar() {
   }
 
   const baseLabelOf = (session: (typeof sessionList)[number]) => {
-    const saved = session.configId ? connections.find((c) => c.id === session.configId) : null;
-    return saved?.name || session.connectionId || '未命名';
+    return sessionHost(session, connections)?.name || formatSessionAddress(session, privacyMode) || '未命名';
   };
 
   /** 这条会话对应的已保存连接；拿不到就没法就地补密码（记录被删 / 列表还没载入）。 */
@@ -251,7 +251,7 @@ export default function TabBar() {
           </div>
         </div>
         {activeSessionId && sessions[activeSessionId]?.status === 'connected' &&
-          savedConnectionOf(activeSessionId) && <MonoHostToggle />}
+          sessions[activeSessionId].configId && sessions[activeSessionId].sshTarget && <MonoHostToggle />}
       </div>
       {mismatch.Modal}
       {PasswordPromptEl}

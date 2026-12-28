@@ -49,6 +49,7 @@ import FileEntryRows, { type FileEntryRowsHandle } from '@/components/sftp/FileE
 import { cdInTerminal } from '@/stores/fileNav';
 import { useFileNavStore } from '@/stores/fileNavStore';
 import { useConnectionStore } from '@/stores/connectionStore';
+import { usePrivacyMode } from '@/hooks/usePrivacyMode';
 import { isDebugSession } from '@/lib/debugServer';
 import { loadRememberedPath, rememberPath } from '@/lib/fileManagerPathMemory';
 import { resolveHomeFallback } from '@/lib/sftpHomeFallback';
@@ -132,6 +133,7 @@ export default function MobileFilesHost({
     return id && !isDebugSession(id) ? (s.sessions[id] ?? null) : null;
   });
   const connections = useConnectionStore((s) => s.connections);
+  const privacyMode = usePrivacyMode();
   const rowsRef = useRef<FileEntryRowsHandle>(null);
   const tab = useMobileSessions((s) => (activeSession ? s.deck.tabs[activeSession.id] : undefined));
   const ids = resolveFilesSessionIds(activeSession);
@@ -931,7 +933,7 @@ export default function MobileFilesHost({
           <p className="text-body text-fg-tertiary">{linuxIssue ? '请在本机 Linux 中查看或打开其他环境。' : copy.body}</p>
           {activeSession && (
             <p className="text-meta text-fg-disabled">
-              {sessionTitle(activeSession, connections, tab)} · {sessionStatusLabel(activeSession.status)}
+              {sessionTitle(activeSession, connections, tab, privacyMode)} · {sessionStatusLabel(activeSession.status)}
             </p>
           )}
           {activeSession && canReconnectSession(activeSession) && (
@@ -947,7 +949,7 @@ export default function MobileFilesHost({
     </>);
   }
 
-  const hostLabel = activeSession ? sessionTitle(activeSession, connections, tab) : '文件';
+  const hostLabel = activeSession ? sessionTitle(activeSession, connections, tab, privacyMode) : '文件';
   const listLoadingMode = filesListLoadingMode(loading, entries.length);
 
   return (<>
@@ -1176,7 +1178,7 @@ export default function MobileFilesHost({
             className="flex max-w-[55%] flex-shrink-0 items-center gap-1 rounded-lg px-2.5 py-1.5 text-caption font-medium text-indigo-300 active:bg-state-soft hit-area"
           >
             <ArrowLeft className="h-3.5 w-3.5" aria-hidden />
-            <span className="truncate">返回{origin ? sessionTitle(origin, connections, originTab) : RETURN_TAB_LABEL[returnTrip.tab]}</span>
+            <span className="truncate">返回{origin ? sessionTitle(origin, connections, originTab, privacyMode) : RETURN_TAB_LABEL[returnTrip.tab]}</span>
           </button>
           <span className="min-w-0 flex-1 truncate text-caption text-fg-tertiary">
             已定位到 {returnTrip.name}

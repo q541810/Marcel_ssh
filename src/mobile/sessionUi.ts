@@ -1,5 +1,6 @@
 import type { LinuxEnvironment } from '@/lib/tauri';
-import type { Session, SessionStatus } from '@/lib/types';
+import type { SavedConnection, Session, SessionStatus } from '@/lib/types';
+import { formatSessionAddress, sessionHost } from '@/lib/privacy';
 
 export type TerminalPanelMode =
   | 'list'
@@ -67,18 +68,14 @@ export function sessionStatusLabel(status: SessionStatus): string {
   }
 }
 
-/** Prefer the saved connection's friendly name; fall back to the user@host label. */
+/** 只有保存项仍指向当前目标时，才使用保存项的最新名称。 */
 export function resolveSessionDisplayName(
   session: Session | null | undefined,
-  connections: ReadonlyArray<{ id: string; name: string }>,
+  connections: readonly SavedConnection[],
+  privacyMode: boolean,
 ): string {
   if (!session) return '';
-  if (session.configId) {
-    const conn = connections.find((c) => c.id === session.configId);
-    const name = conn?.name.trim();
-    if (name) return name;
-  }
-  return session.connectionId;
+  return sessionHost(session, connections)?.name?.trim() || formatSessionAddress(session, privacyMode);
 }
 
 /** 标签按创建顺序编号；拖动和关闭其它标签不会改变已显示的编号。 */
@@ -127,11 +124,12 @@ export function reconcileTabs(previous: SessionDeck, sessions: Record<string, Se
 
 export function sessionTitle(
   session: Session,
-  connections: ReadonlyArray<{ id: string; name: string }>,
-  tab?: MobileTabInfo,
+  connections: readonly SavedConnection[],
+  tab: MobileTabInfo | undefined,
+  privacyMode: boolean,
 ) {
   if (tab?.label) return tab.label;
-  const label = resolveSessionDisplayName(session, connections);
+  const label = resolveSessionDisplayName(session, connections, privacyMode);
   return tab && tab.ordinal > 1 ? `${label} · ${tab.ordinal}` : label;
 }
 

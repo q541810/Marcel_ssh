@@ -5,6 +5,7 @@ import { useTaskStore } from '@/stores/taskStore';
 import { useJobStore } from '@/stores/jobStore';
 import { useSessionStore } from '@/stores/sessionStore';
 import { useConnectionStore } from '@/stores/connectionStore';
+import { usePrivacyMode } from '@/hooks/usePrivacyMode';
 import { useConversationStore } from '@/stores/conversationStore';
 import { sessionConversationBindingManager } from '@/stores/sessionConversationBindingManager';
 import { getTaskVisualStatus, getListedTasks } from '@/stores/agentStatusSelectors';
@@ -36,6 +37,7 @@ export const AgentTasksDrawer: React.FC<AgentTasksDrawerProps> = ({ open, onClos
   const killJob = useJobStore((s) => s.killJob);
   const sessions = useSessionStore((s) => s.sessions);
   const connections = useConnectionStore((s) => s.connections);
+  const privacyMode = usePrivacyMode();
   const conversations = useConversationStore((s) => s.conversations);
   const setActiveSession = useSessionStore((s) => s.setActiveSession);
   const activeConversationId = useConversationStore((s) => s.activeConversationId);
@@ -66,7 +68,7 @@ export const AgentTasksDrawer: React.FC<AgentTasksDrawerProps> = ({ open, onClos
 
   // 会话标签与跳转守卫：两端（移动端 MobileActiveAgentsSheet）共用
   // `lib/taskCenterLabels`，含幽灵会话反查与哨兵值特判。
-  const catalog: TaskCenterCatalog = { sessions, connections, conversations, tasks };
+  const catalog: TaskCenterCatalog = { sessions, connections, conversations, tasks, privacyMode };
 
   const getConversationTitle = (task: AgentTask) => {
     const conv = conversations[task.conversationId];

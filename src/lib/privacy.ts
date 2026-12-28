@@ -11,6 +11,9 @@
  * 这样旁观者既看不出 IP 段，也猜不出常用端口。
  */
 
+import type { SavedConnection, Session, SshTarget } from './types';
+import { isDebugSession } from './debugServer';
+
 export const MASKED_HOST = '***';
 export const MASKED_PORT = '****';
 
@@ -45,6 +48,29 @@ export function formatConnLabel(
     return `${username}@${MASKED_HOST}:${MASKED_PORT}`;
   }
   return `${username}@${host}:${port}`;
+}
+
+/** 已连接的目标只认后端握手结果。显示时再套用当前隐私设置。 */
+export function formatSessionAddress(session: Session, privacyMode: boolean): string {
+  const target = session.sshTarget;
+  if (target) return formatConnLabel(target.username, target.host, target.port, privacyMode);
+  // 首次握手失败时只有发起时的标签，可能带有开启隐私模式前的地址。
+  if (privacyMode && !session.linuxId && !isDebugSession(session.id)) return `${MASKED_HOST}:${MASKED_PORT}`;
+  return session.connectionId;
+}
+
+/** 同一目标可以改名、换组；保存项改成了另一台机器或被删后，只用握手时的快照。 */
+export function sessionHost(
+  session: Session | null | undefined,
+  connections: readonly SavedConnection[],
+): (SshTarget & { group?: string }) | undefined {
+  if (!session?.configId || session.linuxId) return undefined;
+  const saved = connections.find((c) => c.id === session.configId);
+  const target = session.sshTarget;
+  if (!target) return saved;
+  return saved?.host === target.host && saved.port === target.port && saved.username === target.username
+    ? saved
+    : target;
 }
 
 /** 审批 / 提问交互所在会话的标签；没有 SSH 目标（本机交互、会话已断开）时显示「SSH 会话」。 */

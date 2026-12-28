@@ -8,6 +8,7 @@ import { useTaskStore } from '@/stores/taskStore';
 import { useJobStore } from '@/stores/jobStore';
 import { useSessionStore } from '@/stores/sessionStore';
 import { useConnectionStore } from '@/stores/connectionStore';
+import { usePrivacyMode } from '@/hooks/usePrivacyMode';
 import { useConversationStore } from '@/stores/conversationStore';
 import { sessionConversationBindingManager } from '@/stores/sessionConversationBindingManager';
 import { getTaskVisualStatus, getListedTasks } from '@/stores/agentStatusSelectors';
@@ -50,6 +51,7 @@ export default function MobileActiveAgentsSheet({
   const killJob = useJobStore((s) => s.killJob);
   const sessions = useSessionStore((s) => s.sessions);
   const connections = useConnectionStore((s) => s.connections);
+  const privacyMode = usePrivacyMode();
   const conversations = useConversationStore((s) => s.conversations);
   const setActiveSession = useSessionStore((s) => s.setActiveSession);
   const activeConversationId = useConversationStore((s) => s.activeConversationId);
@@ -76,14 +78,14 @@ export default function MobileActiveAgentsSheet({
 
   // 会话标签与跳转守卫：与桌面 AgentTasksDrawer 共用 `lib/taskCenterLabels`
   // （含幽灵会话反查、哨兵值特判），同一份逻辑、同一套措辞。
-  const catalog: TaskCenterCatalog = { sessions, connections, conversations, tasks };
+  const catalog: TaskCenterCatalog = { sessions, connections, conversations, tasks, privacyMode };
   const tabs = useMobileSessions((s) => s.deck.tabs);
   const environments = useLinuxStore((s) => s.runtime?.environments);
   const bindings = useConversationStore((s) => s.activeConversationBySession);
   function displaySession(id: string, fallback: string) {
     const guest = environments?.find((env) => id === `device:linux:${env.id}`);
     if (guest) return `本机 · ${guest.name}`;
-    if (sessions[id]) return sessionTitle(sessions[id], connections, tabs[id]);
+    if (sessions[id]) return sessionTitle(sessions[id], connections, tabs[id], privacyMode);
     return fallback;
   }
 

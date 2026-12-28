@@ -1,6 +1,7 @@
 import { useRef, type ReactNode } from 'react';
 import { ChevronDown } from 'lucide-react';
 import { useConnectionStore } from '@/stores/connectionStore';
+import { usePrivacyMode } from '@/hooks/usePrivacyMode';
 import { useSessionStore } from '@/stores/sessionStore';
 import { sessionTitle } from './sessionUi';
 import { selectMobileSession, useMobileSessions } from './mobileSessions';
@@ -41,6 +42,7 @@ export default function MobileSessionSwitcher({
   const count = useMobileSessions((s) => s.deck.order.length);
   const show = useMobileSessions((s) => s.show);
   const suppress = useRef(false);
+  const privacyMode = usePrivacyMode();
 
   function finish(commit: boolean) {
     const box = mask.current;
@@ -95,7 +97,7 @@ export default function MobileSessionSwitcher({
         const distance = next ? Math.min(Math.abs(delta), width) : Math.min(24, Math.abs(delta) * 0.2);
         state.target = distance > Math.min(56, width * 0.36) ? next?.id : undefined;
         neighbor.current.textContent = next
-          ? sessionTitle(next, useConnectionStore.getState().connections, tabs[next.id])
+          ? sessionTitle(next, useConnectionStore.getState().connections, tabs[next.id], privacyMode)
           : '';
         neighbor.current.style.left = delta < 0 ? '100%' : '-100%';
         mask.current.style.transform = `translateX(${distance * Math.sign(delta)}px)`;

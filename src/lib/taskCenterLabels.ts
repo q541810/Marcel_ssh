@@ -12,6 +12,7 @@ import type {
   Session,
 } from '@/lib/types';
 import { isLocalSessionId } from '@/lib/toolCatalog';
+import { formatSessionAddress, sessionHost } from '@/lib/privacy';
 
 /** 本机子任务和后台跨机子任务没有自己的可见标签，跳到派发任务的父标签。 */
 export function taskOriginSessionId(
@@ -31,19 +32,18 @@ export function taskOriginSessionId(
 export interface TaskCenterCatalog {
   sessions: Record<string, Session>;
   connections: SavedConnection[];
+  privacyMode: boolean;
   conversations: Record<string, AgentConversation>;
   tasks: Record<string, AgentTask>;
 }
 
-/** 会话在 store 里时的显示名：连接名（按 configId 反查）> connectionId > 会话 id。 */
+/** 会话在 store 里时优先使用当前主机的名字，没有名字则显示按隐私设置处理过的地址。 */
 function sessionDisplayLabel(
   session: Session,
-  connections: SavedConnection[],
+  { connections, privacyMode }: Pick<TaskCenterCatalog, 'connections' | 'privacyMode'>,
 ): string {
-  const conn = session.configId
-    ? connections.find((c) => c.id === session.configId)
-    : null;
-  return conn?.name || session.connectionId || session.id;
+  const conn = sessionHost(session, connections);
+  return conn?.name || formatSessionAddress(session, privacyMode) || session.id;
 }
 
 /**
@@ -77,7 +77,7 @@ export function getSessionLabel(
     if (connFromConv) return `${connFromConv.name}（自动连接）`;
     return '自动连接的目标机';
   }
-  return sessionDisplayLabel(session, connections);
+  return sessionDisplayLabel(session, catalog);
 }
 
 /**
@@ -91,13 +91,13 @@ export function getSessionLabel(
  * 关闭」，用户会以为它废了。
  */
 export function getJobSessionLabel(
-  catalog: Pick<TaskCenterCatalog, 'sessions' | 'connections'>,
+  catalog: Pick<TaskCenterCatalog, 'sessions' | 'connections' | 'privacyMode'>,
   sessionId: string,
 ): string {
   if (isLocalSessionId(sessionId)) return '本机';
   const session = catalog.sessions[sessionId];
   if (!session) return `${sessionId}（该任务对应会话已关闭）`;
-  return sessionDisplayLabel(session, catalog.connections);
+  return sessionDisplayLabel(session, catalog);
 }
 
 /**

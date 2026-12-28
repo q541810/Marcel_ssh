@@ -38,6 +38,10 @@ function makeConfig(): ConnectionConfig {
   };
 }
 
+function connected(sessionId: string): tauri.ConnectedSshSession {
+  return { sessionId, target: { username: 'root', host: 'example.test', port: 22 } };
+}
+
 describe('sessionStore', () => {
   beforeEach(() => {
     vi.clearAllMocks();
@@ -75,7 +79,7 @@ describe('sessionStore', () => {
       focus: vi.fn(),
     });
     try {
-      sshConnect.mockResolvedValueOnce('real');
+      sshConnect.mockResolvedValueOnce(connected('real'));
       vi.mocked(tauri.sshListSessions).mockResolvedValueOnce(['real']);
       const opening = useSessionStore.getState().connect(makeConfig());
       const slot = useSessionStore.getState().activeSessionId;
@@ -136,6 +140,7 @@ describe('sessionStore', () => {
       remotePlatform: 'linux',
       status: 'connected',
     });
+    expect(sessions.first.sshTarget).toBeUndefined();
     await api.disconnect('first');
     await api.disconnect('second');
   });
@@ -304,7 +309,7 @@ describe('sessionStore', () => {
     });
 
     it('连接成功后自动把远端系统写进会话', async () => {
-      sshConnect.mockResolvedValueOnce('session-win');
+      sshConnect.mockResolvedValueOnce(connected('session-win'));
       vi.mocked(tauri.sshListSessions).mockResolvedValueOnce(['session-win']);
       vi.mocked(tauri.detectRemoteOs).mockResolvedValueOnce('windows');
 
@@ -323,7 +328,7 @@ describe('sessionStore', () => {
       const config = { ...makeConfig(), connectionId: 'conn-1' };
       await expect(useSessionStore.getState().connect(config)).rejects.toBe('先失败');
 
-      sshConnect.mockResolvedValueOnce('session-real');
+      sshConnect.mockResolvedValueOnce(connected('session-real'));
       // 连接成功后会拉一次会话快照做对齐：后端要认得这个新会话
       vi.mocked(tauri.sshListSessions).mockResolvedValueOnce(['session-real']);
       await useSessionStore.getState().connect(config);

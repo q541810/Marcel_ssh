@@ -34,6 +34,7 @@ import type {
   MessageWindowResult,
   AppBootstrapData,
   ConnectionConfig,
+  SshTarget,
   SavedConnection,
   StoredKeyMeta,
   KeyOriginStatus,
@@ -178,8 +179,13 @@ export function linuxConnect(id: string, sessionId?: string) {
   return invoke<string>("linux_connect", { id, sessionId });
 }
 
-export async function sshConnect(config: ConnectionConfig): Promise<string> {
-  return invoke<string>("ssh_connect", { config });
+export interface ConnectedSshSession {
+  sessionId: string;
+  target: SshTarget;
+}
+
+export async function sshConnect(config: ConnectionConfig): Promise<ConnectedSshSession> {
+  return invoke<ConnectedSshSession>("ssh_connect", { config });
 }
 
 export async function sshDisconnect(sessionId: string): Promise<void> {
@@ -1072,8 +1078,8 @@ export async function hasPassword(connectionId: string): Promise<boolean> {
 export async function connectWithSavedPassword(
   connectionId: string,
   trustNewHostKey = false,
-): Promise<string> {
-  return invoke<string>("ssh_connect_with_saved_password", {
+): Promise<ConnectedSshSession> {
+  return invoke<ConnectedSshSession>("ssh_connect_with_saved_password", {
     connectionId,
     trustNewHostKey,
   });
@@ -1082,8 +1088,8 @@ export async function connectWithSavedPassword(
 export async function connectWithSavedPassphrase(
   connectionId: string,
   trustNewHostKey = false,
-): Promise<string> {
-  return invoke<string>("ssh_connect_with_saved_passphrase", {
+): Promise<ConnectedSshSession> {
+  return invoke<ConnectedSshSession>("ssh_connect_with_saved_passphrase", {
     connectionId,
     trustNewHostKey,
   });
@@ -1107,8 +1113,8 @@ export async function sshReconnect(
   sessionId: string,
   connectionId: string,
   trustNewHostKey = false,
-): Promise<void> {
-  return invoke("ssh_reconnect", { sessionId, connectionId, trustNewHostKey });
+): Promise<SshTarget> {
+  return invoke<SshTarget>("ssh_reconnect", { sessionId, connectionId, trustNewHostKey });
 }
 
 export async function savePassphrase(

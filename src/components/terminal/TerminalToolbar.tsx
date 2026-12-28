@@ -1,4 +1,6 @@
 import { useSessionStore } from '@/stores/sessionStore';
+import { usePrivacyMode } from '@/hooks/usePrivacyMode';
+import { formatSessionAddress } from '@/lib/privacy';
 import { useTaskStore } from '@/stores/taskStore';
 import { AGENT_MODES } from '@/lib/constants';
 import type { AgentMode } from '@/lib/types';
@@ -6,6 +8,7 @@ import type { AgentMode } from '@/lib/types';
 export default function TerminalToolbar() {
   const activeSessionId = useSessionStore((s) => s.activeSessionId);
   const sessions = useSessionStore((s) => s.sessions);
+  const privacyMode = usePrivacyMode();
   const mode = useTaskStore((s) => s.mode);
   const setMode = useTaskStore((s) => s.setMode);
 
@@ -19,7 +22,7 @@ export default function TerminalToolbar() {
           <>
             <span className="text-fg-secondary">已连接到：</span>
             <span className="text-fg font-mono">
-              {activeSession.connectionId}
+              {formatSessionAddress(activeSession, privacyMode)}
             </span>
           </>
         ) : (

@@ -12,6 +12,7 @@ import type { SftpFileEntry } from '@/lib/types';
 import { isFilePeer, linuxShortcuts } from './filesUi';
 import type { LinuxEnvironment } from '@/lib/tauri';
 import { useConnectionStore } from '@/stores/connectionStore';
+import { usePrivacyMode } from '@/hooks/usePrivacyMode';
 import { useSessionStore } from '@/stores/sessionStore';
 import { useLinuxStore } from '@/stores/linuxStore';
 import { useMobileSessions } from './mobileSessions';
@@ -55,13 +56,14 @@ export default function MobileTransferPicker({
   const runtime = useLinuxStore((s) => s.runtime);
   const sessions = useSessionStore((s) => s.sessions);
   const connections = useConnectionStore((s) => s.connections);
+  const privacyMode = usePrivacyMode();
   const tabs = useMobileSessions((s) => s.deck.tabs);
   const allowed = runtime?.state === 'ready';
   const { folders, error, refresh } = usePhoneFolders(allowed);
   const current = sessions[sessionId];
   const here = runtime?.environments?.find((env) => env.id === current?.linuxId);
   const peers = Object.values(sessions).filter((s) => isFilePeer(s, sessionId));
-  const title = current && sessionTitle(current, connections, tabs[sessionId]);
+  const title = current && sessionTitle(current, connections, tabs[sessionId], privacyMode);
   const at = (name: string) => <span className="min-w-0 flex-1 truncate">{name}</span>;
   const chevron = <ChevronRight size={16} className="shrink-0 text-fg-tertiary" />;
   const selectSession = (id: string) => {
@@ -179,7 +181,7 @@ export default function MobileTransferPicker({
           })}
           {peers.length > 0 && <p className={subtitle}>已连接的服务器</p>}
           {peers.map((s) => {
-            const name = sessionTitle(s, connections, tabs[s.id]);
+            const name = sessionTitle(s, connections, tabs[s.id], privacyMode);
             return (
               <button
                 key={s.id}

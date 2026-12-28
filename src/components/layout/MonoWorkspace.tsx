@@ -6,7 +6,7 @@ import { useSessionStore } from '@/stores/sessionStore';
 import { useSettingsStore } from '@/stores/settingsStore';
 import { useConversationStore } from '@/stores/conversationStore';
 import { usePrivacyMode } from '@/hooks/usePrivacyMode';
-import { formatConnLabel } from '@/lib/privacy';
+import { formatSessionAddress, sessionHost } from '@/lib/privacy';
 import { requestOpenAgentPanel } from '@/lib/agentPanelNav';
 import { getErrorMessage } from '@/lib/errors';
 import { getUiThemePreset, MONO_THEME_PRESETS } from '@/lib/uiTheme';
@@ -109,14 +109,14 @@ export function MonoHostToggle() {
 
 export function MonoBanner({ session }: { session: Session }) {
   const privacy = usePrivacyMode();
-  const conn = useConnectionStore((s) => s.connections.find((c) => c.id === session.configId));
+  const conn = useConnectionStore((s) => sessionHost(session, s.connections));
   const { enabled, expanded } = useHostInfo();
-  if (!enabled || !expanded || !conn) return null;
+  if (!enabled || !expanded || !conn || !session.sshTarget) return null;
   return (
     <div className="mono-banner">
       <div>
-        <strong>{conn.name}</strong>
-        <span>{formatConnLabel(conn.username, conn.host, conn.port, privacy)}</span>
+        <strong>{conn.name || 'SSH 会话'}</strong>
+        <span>{formatSessionAddress(session, privacy)}</span>
       </div>
       <Ridge />
     </div>

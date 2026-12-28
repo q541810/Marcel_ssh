@@ -16,6 +16,7 @@ import { AgentStatusIndicator } from "@/components/agent/AgentStatusIndicator";
 import MobileActiveAgentsSheet from "./MobileActiveAgentsSheet";
 import { useAnimatedPresence } from "@/hooks/useAnimatedPresence";
 import { useConnectionStore } from "@/stores/connectionStore";
+import { usePrivacyMode } from "@/hooks/usePrivacyMode";
 import { useSessionStore } from "@/stores/sessionStore";
 import {
   useConversationStore,
@@ -108,6 +109,7 @@ export default function MobileAgentHost({
     return id ? (s.sessions[id] ?? null) : null;
   });
   const connections = useConnectionStore((s) => s.connections);
+  const privacyMode = usePrivacyMode();
   const linuxIssue = useLinuxReconnectIssue(activeSession);
   const ids = resolveAgentIds(activeSession);
   /** Connected + bound saved connection — required for conversation/task IPC. */
@@ -399,7 +401,7 @@ export default function MobileAgentHost({
   }, [commandMenuOpen, setInputDraft, visible]);
 
   const tab = useMobileSessions((s) => (activeSession ? s.deck.tabs[activeSession.id] : undefined));
-  const hostLabel = activeSession ? sessionTitle(activeSession, connections, tab) : '智能助手';
+  const hostLabel = activeSession ? sessionTitle(activeSession, connections, tab, privacyMode) : '智能助手';
   const statusText = activeSession
     ? sessionStatusLabel(activeSession.status) + (activeSession.linuxId ? " · 本机 Linux" : "")
     : "无会话";

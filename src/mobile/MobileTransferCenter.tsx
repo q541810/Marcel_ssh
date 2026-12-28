@@ -12,6 +12,7 @@ import { availableLinux, useLinuxReconnectIssue, useLinuxStore } from '@/stores/
 import { useSettingsStore } from '@/stores/settingsStore';
 import { useSessionStore } from '@/stores/sessionStore';
 import { useConnectionStore } from '@/stores/connectionStore';
+import { usePrivacyMode } from '@/hooks/usePrivacyMode';
 import { useTaskStore } from '@/stores/taskStore';
 import { sessionConversationBindingManager } from '@/stores/sessionConversationBindingManager';
 import {
@@ -70,11 +71,12 @@ const Item = memo(function Item({ item }: { item: StoredTransferItem }) {
   const sourceId = item.originSessionId || item.sessionId;
   const source = useSessionStore((s) => s.sessions[sourceId]);
   const connections = useConnectionStore((s) => s.connections);
+  const privacyMode = usePrivacyMode();
   const active = session?.status === 'connected';
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   const server =
-    item.targetHostLabel || (session ? sessionTitle(session, connections, title) : '会话已关闭');
+    item.targetHostLabel || (session ? sessionTitle(session, connections, title, privacyMode) : '会话已关闭');
   const linux = useLinuxStore(
     (s) => item.linux && availableLinux(s.runtime).find((e) => e.id === item.linux?.linuxId),
   );

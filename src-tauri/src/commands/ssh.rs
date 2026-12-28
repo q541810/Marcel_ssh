@@ -34,7 +34,46 @@ pub fn ssh_respond_credential(
     }
 }
 
-/// Establish a new SSH connection. Returns the session ID.
+/// 只把本次握手使用的目标和显示名交给终端，不序列化认证信息或跳板配置。
+#[derive(serde::Serialize)]
+pub struct SshTarget {
+    username: String,
+    host: String,
+    port: u16,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    name: Option<String>,
+}
+
+impl SshTarget {
+    fn new(config: &ConnectionConfig, name: Option<String>) -> Self {
+        Self {
+            username: config.username.clone(),
+            host: config.host.clone(),
+            port: config.port,
+            name,
+        }
+    }
+}
+
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ConnectedSshSession {
+    session_id: String,
+    target: SshTarget,
+}
+
+async fn open_session(
+    state: &AppState,
+    app: AppHandle,
+    config: ConnectionConfig,
+    name: Option<String>,
+) -> Result<ConnectedSshSession, AppError> {
+    let target = SshTarget::new(&config, name);
+    let session_id = state.ssh_manager.connect(config, app).await?;
+    Ok(ConnectedSshSession { session_id, target })
+}
+
+/// Establish a new SSH connection. Returns the session ID and connected target.
 ///
 /// On success, the backend spawns a background task that emits
 /// `ssh://output/{session_id}` events with terminal data and
@@ -48,19 +87,27 @@ pub async fn ssh_connect(
     app: AppHandle,
     state: State<'_, AppState>,
     mut config: ConnectionConfig,
-) -> Result<String, AppError> {
-    if config.jump.is_none() {
-        if let Some(ref connection_id) = config.connection_id {
-            let saved = {
-                let store = state.connection_store.read().await;
-                store.get_by_id(connection_id).cloned()
-            };
-            if let Some(saved) = saved {
+) -> Result<ConnectedSshSession, AppError> {
+    let mut name = None;
+    if let Some(ref connection_id) = config.connection_id {
+        let saved = {
+            let store = state.connection_store.read().await;
+            store.get_by_id(connection_id).cloned()
+        };
+        if let Some(saved) = saved {
+            if config.jump.is_none() {
                 config.jump = build_jump_config(&saved, connection_id, &config.auth_method)?;
+            }
+            // 输入密码期间保存项可能已改成另一台主机，不能把新名字贴到旧目标上。
+            if saved.host == config.host
+                && saved.port == config.port
+                && saved.username == config.username
+            {
+                name = Some(saved.name);
             }
         }
     }
-    state.ssh_manager.connect(config, app).await
+    open_session(&state, app, config, name).await
 }
 
 /// Disconnect an active SSH session.
@@ -248,7 +295,7 @@ pub async fn ssh_connect_with_saved_password(
     state: State<'_, AppState>,
     connection_id: String,
     trust_new_host_key: Option<bool>,
-) -> Result<String, AppError> {
+) -> Result<ConnectedSshSession, AppError> {
     let saved = {
         let store = state.connection_store.read().await;
         store
@@ -273,7 +320,7 @@ pub async fn ssh_connect_with_saved_password(
         jump,
     };
 
-    state.ssh_manager.connect(config, app).await
+    open_session(&state, app, config, Some(saved.name)).await
 }
 
 /// 使用已保存的私钥 passphrase 连接 SSH。passphrase 在 Rust 侧从系统密钥链读取
@@ -288,7 +335,7 @@ pub async fn ssh_connect_with_saved_passphrase(
     state: State<'_, AppState>,
     connection_id: String,
     trust_new_host_key: Option<bool>,
-) -> Result<String, AppError> {
+) -> Result<ConnectedSshSession, AppError> {
     let saved = {
         let store = state.connection_store.read().await;
         store
@@ -316,7 +363,7 @@ pub async fn ssh_connect_with_saved_passphrase(
         jump,
     };
 
-    state.ssh_manager.connect(config, app).await
+    open_session(&state, app, config, Some(saved.name)).await
 }
 
 /// 用已保存的密码重连一个已有 session。
@@ -330,7 +377,7 @@ pub async fn ssh_reconnect(
     session_id: String,
     connection_id: String,
     trust_new_host_key: Option<bool>,
-) -> Result<(), AppError> {
+) -> Result<SshTarget, AppError> {
     let saved = {
         let store = state.connection_store.read().await;
         store
@@ -342,5 +389,36 @@ pub async fn ssh_reconnect(
     let config =
         build_saved_connection_config(&saved, &connection_id, trust_new_host_key.unwrap_or(false))?;
 
-    state.ssh_manager.reconnect(session_id, config, app).await
+    let target = SshTarget::new(&config, Some(saved.name));
+    state.ssh_manager.reconnect(session_id, config, app).await?;
+    Ok(target)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn connected_session_reports_only_the_target_not_the_jump_or_credentials() {
+        let config: ConnectionConfig = serde_json::from_value(json!({
+            "username": "demo", "host": "target.test", "port": 2022,
+            "authMethod": { "type": "Password", "password": "test-password" },
+            "jump": {
+                "username": "jump", "host": "proxy.test", "port": 22,
+                "authMethod": { "type": "PrivateKey", "passphrase": "test-passphrase" }
+            }
+        }))
+        .unwrap();
+        let result = ConnectedSshSession {
+            session_id: "session-1".into(),
+            target: SshTarget::new(&config, Some("测试机".into())),
+        };
+        assert_eq!(
+            serde_json::to_value(result).unwrap(),
+            json!({
+                "sessionId": "session-1",
+                "target": { "username": "demo", "host": "target.test", "port": 2022, "name": "测试机" }
+            })
+        );
+    }
 }

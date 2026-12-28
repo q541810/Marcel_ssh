@@ -4,6 +4,8 @@ import { ArrowLeftRight, RefreshCw, Settings2, X } from 'lucide-react';
 import PortForwardView from '@/components/terminal/PortForwardView';
 import MobileSheet from './ui/MobileSheet';
 import type { Session } from '@/lib/types';
+import { usePrivacyMode } from '@/hooks/usePrivacyMode';
+import { formatSessionAddress } from '@/lib/privacy';
 import { useConnectionStore } from '@/stores/connectionStore';
 import { useTaskStore } from '@/stores/taskStore';
 import { getSessionAgentStatus } from '@/stores/agentStatusSelectors';
@@ -30,6 +32,7 @@ export default function MobileSessionHeader({
   onReconnect,
 }: MobileSessionHeaderProps) {
   const [forwardOpen, setForwardOpen] = useState(false);
+  const privacy = usePrivacyMode();
   const connections = useConnectionStore((s) => s.connections);
   const tasks = useTaskStore((s) => s.tasks);
   const unreadCompletedConversations = useTaskStore(
@@ -40,7 +43,7 @@ export default function MobileSessionHeader({
   const linuxIssue = useLinuxReconnectIssue(session);
   if (!session) return null;
 
-  const displayName = sessionTitle(session, connections, tab);
+  const displayName = sessionTitle(session, connections, tab, privacy);
 
   const statusColor =
     session.status === 'connected'
@@ -73,7 +76,7 @@ export default function MobileSessionHeader({
           {sessionStatusLabel(session.status)}
           <span className="text-fg-disabled">
             {' '}
-            · {session.linuxId ? '本机 Linux' : session.connectionId}
+            · {session.linuxId ? '本机 Linux' : formatSessionAddress(session, privacy)}
           </span>
         </span>
       </MobileSessionSwitcher>

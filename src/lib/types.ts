@@ -312,6 +312,9 @@ export interface KeyOriginStatus {
 
 // Session types
 
+/** 仅包含已连接的 SSH 目标及当时匹配的保存名称，不含认证或跳板信息。 */
+export type SshTarget = Pick<ConnectionConfig, 'username' | 'host' | 'port'> & { name?: string };
+
 export interface Session {
   id: string;
   /** 同一标签可复用 id 重连；每次真正连上线都会分配新的本地代次。 */
@@ -320,6 +323,8 @@ export interface Session {
   openingId?: string;
   /** Only assigned by the signed local transport. Never inferred from a saved host. */
   linuxId?: string;
+  /** 保存项可以随时被编辑，终端只在连接或重连成功时更新目标。 */
+  sshTarget?: SshTarget;
   connectionId: string;
   status: SessionStatus;
   createdAt: string;

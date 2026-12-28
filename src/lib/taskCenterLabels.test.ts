@@ -64,6 +64,7 @@ function emptyCatalog(overrides: Partial<TaskCenterCatalog> = {}): TaskCenterCat
   return {
     sessions: {},
     connections: [],
+    privacyMode: false,
     conversations: {},
     tasks: {},
     ...overrides,
@@ -86,6 +87,22 @@ describe('taskCenterLabels · getSessionLabel（Agent 任务卡片）', () => {
       connections: [connection()],
     });
     expect(getSessionLabel(catalog, agentTask())).toBe('生产机');
+  });
+
+  it('保存项换了端口，任务与作业保留当前目标并按隐私设置显示', () => {
+    const catalog = emptyCatalog({
+      sessions: {
+        'session-1': session({
+          configId: 'conn-1',
+          connectionId: 'deploy@10.0.0.2:2022',
+          sshTarget: { host: '10.0.0.2', port: 2022, username: 'deploy' },
+        }),
+      },
+      connections: [connection()],
+    });
+    expect(getSessionLabel(catalog, agentTask())).toBe('deploy@10.0.0.2:2022');
+    catalog.privacyMode = true;
+    expect(getJobSessionLabel(catalog, 'session-1')).toBe('deploy@***:****');
   });
 
   it('configId 反查不到连接 / 没有 configId → 回落 session.connectionId', () => {

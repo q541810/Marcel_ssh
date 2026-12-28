@@ -122,13 +122,29 @@ describe('sessionStatusLabel', () => {
 });
 
 describe('同机多标签', () => {
+  it('无名称时按当前隐私开关显示握手目标，旧标签不能泄漏地址', () => {
+    const current = session({
+      id: 'live', status: 'connected', connectionId: 'demo@***:****',
+      sshTarget: { username: 'demo', host: 'demo.test', port: 2022 },
+    });
+    expect(sessionTitle(current, [], undefined, false)).toBe('demo@demo.test:2022');
+    expect(sessionTitle(current, [], undefined, true)).toBe('demo@***:****');
+    const failed = session({ id: 'failed', status: 'error', connectionId: 'demo@demo.test:2022' });
+    expect(sessionTitle(failed, [], undefined, true)).toBe('***:****');
+    expect(sessionTitle(failed, [], undefined, false)).toBe('demo@demo.test:2022');
+    const linux = session({ id: 'local', status: 'connected', linuxId: 'a', connectionId: 'Debian' });
+    const debug = session({ id: 'debug-session:x', status: 'connected', connectionId: 'msfakeserver' });
+    expect(sessionTitle(linux, [], undefined, true)).toBe('Debian');
+    expect(sessionTitle(debug, [], undefined, true)).toBe('msfakeserver');
+  });
+
   it('标签序号独立于拖动顺序，重连与关闭相邻标签不重置现场', () => {
     const a = session({ id: 'a', configId: 'web', status: 'connected' });
     const b = { ...a, id: 'b' };
     const c = { ...a, id: 'c', configId: 'db' };
     const deck = reconcileTabs({ order: [], tabs: {} }, { a, b, c });
-    const hosts = [{ id: 'web', name: 'Web' }];
-    expect(sessionTitle(b, hosts, deck.tabs.b)).toBe('Web · 2');
+    const hosts = [{ id: 'web', name: 'Web', host: 'host', port: 22, username: 'user', authMethod: 'Password' }];
+    expect(sessionTitle(b, hosts, deck.tabs.b, false)).toBe('Web · 2');
     expect(deck.tabs.c.ordinal).toBe(1);
     deck.tabs.b.page = 'files';
     deck.order = ['c', 'b', 'a'];
@@ -137,6 +153,6 @@ describe('同机多标签', () => {
     expect(next.tabs.b).toEqual({ ordinal: 2, page: 'files' });
     expect(next.tabs.a).toBeUndefined();
     expect(reconcileTabs(next, { a, b, c }).tabs.a.ordinal).toBe(1);
-    expect(sessionTitle(b, hosts, { ...next.tabs.b, label: '看日志' })).toBe('看日志');
+    expect(sessionTitle(b, hosts, { ...next.tabs.b, label: '看日志' }, true)).toBe('看日志');
   });
 });

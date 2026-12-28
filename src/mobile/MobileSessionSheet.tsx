@@ -12,6 +12,8 @@ import {
   X,
 } from 'lucide-react';
 import { useSessionLifecycle } from '@/hooks/useSessionLifecycle';
+import { usePrivacyMode } from '@/hooks/usePrivacyMode';
+import { formatSessionAddress } from '@/lib/privacy';
 import { isTaskBusy } from '@/lib/agentStatus';
 import { isDebugSession } from '@/lib/debugServer';
 import { requestMobileTab } from '@/lib/mobileTabs';
@@ -74,7 +76,7 @@ function closeConsequences(id: string, forwards: number | null) {
   ].filter(Boolean);
 }
 
-function Summary({ session }: { session: Session }) {
+function Summary({ session, privacy }: { session: Session; privacy: boolean }) {
   const tasks = useTaskStore((s) => s.tasks);
   const linuxIssue = useLinuxReconnectIssue(session);
   const unread = useTaskStore((s) => s.unreadCompletedConversations);
@@ -93,7 +95,7 @@ function Summary({ session }: { session: Session }) {
             ? title
             : session.linuxId
               ? 'Debian · PRoot'
-              : session.connectionId;
+              : formatSessionAddress(session, privacy);
   return (
     <span className="flex min-w-0 items-center gap-1 text-caption text-fg-tertiary">
       <AgentStatusIndicator status={state} size="xs" />
@@ -110,6 +112,7 @@ export default function MobileSessionSheet({ onReconnect }: { onReconnect: (id: 
   const sessions = useSessionStore((s) => s.sessions);
   const active = useSessionStore((s) => s.activeSessionId);
   const connections = useConnectionStore((s) => s.connections);
+  const privacy = usePrivacyMode();
   const { onDisconnected } = useSessionLifecycle();
   const [options, setOptions] = useState<string>();
   const [rename, setRename] = useState<string>();
@@ -125,7 +128,7 @@ export default function MobileSessionSheet({ onReconnect }: { onReconnect: (id: 
       close();
       window.dispatchEvent(new Event('mobile:leave-connections'));
     });
-  const name = (s: Session) => sessionTitle(s, connections, deck.tabs[s.id]);
+  const name = (s: Session) => sessionTitle(s, connections, deck.tabs[s.id], privacy);
   const filter = panel?.connection;
   const shown = deck.order.filter((id) => sessions[id] && (!filter || sessions[id].configId === filter));
   const drag = useLongPressDrag({ orderedIds: deck.order, onCommit: reorder });
@@ -261,7 +264,7 @@ export default function MobileSessionSheet({ onReconnect }: { onReconnect: (id: 
                   )}
                   <span className="min-w-0 flex-1">
                     <span className="block truncate text-body font-medium text-fg">{name(session)}</span>
-                    <Summary session={session} />
+                    <Summary session={session} privacy={privacy} />
                   </span>
                   {session.linuxId && <span className="text-caption text-fg-tertiary">本机</span>}
                   {id === active && <Check size={16} className="shrink-0 text-indigo-400" />}

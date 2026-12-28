@@ -30,7 +30,10 @@ vi.mock('@/stores/connectionStore', () => ({
 vi.mock('@/stores/sessionStore', () => ({
   useSessionStore: (selector: (s: Record<string, unknown>) => unknown) =>
     selector({
-      sessions: { s1: { id: 's1', configId: 'c1', connectionId: 'c1', status: 'connected' } },
+      sessions: { s1: {
+        id: 's1', configId: 'c1', connectionId: 'root@10.0.0.1:22', status: 'connected',
+        sshTarget: { name: '生产机', username: 'root', host: '10.0.0.1', port: 22 },
+      } },
       activeSessionId: 's1',
     }),
 }));
@@ -107,6 +110,23 @@ describe('移动端多机目标清单的隐私模式', () => {
 
     expect(document.body.textContent).toContain('root@10.0.0.1:22');
     expect(document.body.textContent).toContain('deploy@db.internal:2222');
+  });
+
+  it('保存项已换机时，当前机器显示已连接的目标，其他可勾选主机不受影响', async () => {
+    mocks.connections = [{ ...CURRENT, name: '新主机', host: 'new.test', port: 9999 }, OTHER];
+    await openPicker();
+    expect(document.body.textContent).toContain('root@10.0.0.1:22');
+    expect(document.body.textContent).not.toContain('new.test');
+    expect(document.body.textContent).not.toContain('新主机');
+    expect(document.body.textContent).toContain('deploy@db.internal:2222');
+  });
+
+  it('在线时删除保存项，隐私模式下当前机器仍脱敏', async () => {
+    mocks.connections = [OTHER];
+    mocks.privacy = true;
+    await openPicker();
+    expect(document.body.textContent).toContain('root@***:****');
+    expect(document.body.textContent).not.toContain('10.0.0.1');
   });
 
   it('开启时主机与端口都脱敏，且不泄漏真实值', async () => {

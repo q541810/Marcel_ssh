@@ -75,7 +75,8 @@ beforeEach(async () => {
   localStorage.removeItem('marcel:terminalActiveTab');
   vi.mocked(invoke).mockImplementation(async (method, args) => {
     if (method === 'ssh_list_sessions') return ['a', 'b'];
-    if (method === 'ssh_reconnect' || method === 'ssh_disconnect') return;
+    if (method === 'ssh_reconnect') return { username: 'demo', host: 'a.test', port: 22 };
+    if (method === 'ssh_disconnect') return;
     if (method !== 'ssh_exec') throw new Error(`未模拟的 IPC：${method}`);
     const { command, sessionId } = args as { command: string; sessionId: string };
     switch (command) {
