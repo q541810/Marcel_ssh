@@ -27,8 +27,10 @@ internal object DocumentSharing {
         fun mounted(path: String) = isMount(mounts, path)
     }
 
-    private fun isMount(mounts: List<String>, path: String) =
-        mounts.any { path == it || path.startsWith("$it/") }
+    fun mountAt(mounts: List<String>, path: String) =
+        mounts.find { path == it || path.startsWith("$it/") }
+
+    private fun isMount(mounts: List<String>, path: String) = mountAt(mounts, path) != null
 
     // The Android provider sees the underlying rootfs, never what PRoot binds
     // over it. Don't let a user edit an invisible mount point by mistake.

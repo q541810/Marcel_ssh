@@ -36,14 +36,15 @@ internal object ViewFiles {
 
     fun prepare(context: Context, guest: JSONObject, root: File, path: String): String {
         SharedFiles.validate(path)
-        val mount = DocumentSharing.mounts(guest).find { path == it || path.startsWith("$it/") }
+        val mounts = DocumentSharing.mounts(guest)
+        val mount = DocumentSharing.mountAt(mounts, path)
         require(mount == null || mount == PhoneMount.DESTINATION) { "系统虚拟目录中的文件无法用其他应用打开" }
         val base = if (mount == null) root else PhoneMount.folder(context)
         val relative = if (mount == null) path else path.removePrefix(mount)
         val name = relative.substringAfterLast('/')
         val descriptor = try {
             SharedFiles.at(base, relative.substringBeforeLast('/').ifEmpty { "/" }).use { dir ->
-                dir.open(name, dir.metadata(name).st_ino, "r", main) {}
+                dir.openForView(name, root.takeIf { mount == null }, mounts)
             }
         } catch (_: Exception) {
             error("无法读取这个文件，请检查文件是否仍然存在，或从实际目录打开普通文件")

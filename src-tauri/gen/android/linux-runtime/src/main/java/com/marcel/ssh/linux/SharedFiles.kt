@@ -22,6 +22,7 @@ internal class SharedFiles private constructor(private val dir: ParcelFileDescri
 
     companion object {
         private val safeOpen = O_CLOEXEC or O_NOFOLLOW or O_NONBLOCK
+        private val prootMarker = Regex("""\.l2s\.[^/]+[0-9]{4}""")
 
         fun validName(s: String) = s.isNotBlank() && s != "." && s != ".." &&
             '/' !in s && '\u0000' !in s && !s.startsWith(".l2s.") && s.toByteArray().decodeToString() == s
@@ -57,8 +58,9 @@ internal class SharedFiles private constructor(private val dir: ParcelFileDescri
             }
         }
 
-        fun transferable(info: StructStat) = S_ISDIR(info.st_mode) ||
-            (S_ISREG(info.st_mode) && info.st_nlink == 1L)
+        private fun singleFile(info: StructStat) = S_ISREG(info.st_mode) && info.st_nlink == 1L
+
+        fun transferable(info: StructStat) = S_ISDIR(info.st_mode) || singleFile(info)
     }
 
     private fun child(name: String): File {
@@ -144,6 +146,30 @@ internal class SharedFiles private constructor(private val dir: ParcelFileDescri
         }
     }
 
+    // OpenSSH commits an upload with link + unlink. PRoot still represents the
+    // remaining name as file -> .l2s.<stem>NNNN -> .l2s.<stem>NNNN.0001.
+    // Decode only this single-link layout for one-off guest views. Never follow
+    // either link, or expose its backing names through persistent folder grants.
+    fun openForView(name: String, guestRoot: File?, mounts: List<String>): ParcelFileDescriptor {
+        val file = child(name)
+        val info = Os.lstat(file.path)
+        if (guestRoot == null || !S_ISLNK(info.st_mode)) return openRegular(file, info, O_RDONLY)
+
+        val link = Os.readlink(file.path)
+        require(link.startsWith("${guestRoot.path}/"))
+        val marker = link.substringAfterLast('/')
+        require(prootMarker.matches(marker))
+        // Moving the visible name doesn't move the backing pair. Walk its
+        // directory from the same guest root, pinning each component again.
+        val parent = link.removePrefix(guestRoot.path).substringBeforeLast('/').ifEmpty { "/" }
+        require(DocumentSharing.mountAt(mounts, parent) == null)
+        return at(guestRoot, parent).use { dir ->
+            require(Os.readlink(File(dir.pinned, marker).path) == "$link.0001")
+            val data = File(dir.pinned, "$marker.0001")
+            openRegular(data, Os.lstat(data.path), O_RDONLY)
+        }
+    }
+
     fun open(name: String, inode: Long, mode: String, handler: Handler, closed: () -> Unit): ParcelFileDescriptor {
         val flags = when (mode) {
             "r" -> O_RDONLY
@@ -151,19 +177,26 @@ internal class SharedFiles private constructor(private val dir: ParcelFileDescri
             "rw", "rwt" -> O_RDWR
             else -> throw FileNotFoundException("不支持的文件打开方式")
         }
-        val before = metadata(name)
-        if (!S_ISREG(before.st_mode) || before.st_ino != inode) throw FileNotFoundException("原文件已更换")
-        val fd = Os.open(child(name).path, flags or safeOpen, 0)
+        val file = child(name)
+        val before = Os.lstat(file.path)
+        if (before.st_ino != inode) throw FileNotFoundException("原文件已更换")
+        val opened = openRegular(file, before, flags)
+        if (mode == "r") return opened
+        // Truncate only after validating the opened fd, never the path.
+        return opened.use {
+            ParcelFileDescriptor.open(File("/proc/self/fd/${it.fd}"),
+                ParcelFileDescriptor.parseMode(mode), handler) { closed() }
+        }
+    }
+
+    private fun openRegular(file: File, before: StructStat, flags: Int): ParcelFileDescriptor {
+        if (!singleFile(before)) throw FileNotFoundException("目标不是普通文件")
+        val fd = Os.open(file.path, flags or safeOpen, 0)
         try {
             val actual = Os.fstat(fd)
-            if (actual.st_dev != before.st_dev || actual.st_ino != inode ||
-                !S_ISREG(actual.st_mode) || actual.st_nlink != 1L) throw FileNotFoundException("原文件已更换")
-            if (mode == "r") return ParcelFileDescriptor.dup(fd)
-            // Truncate only after validating the opened fd, never the path.
-            return ParcelFileDescriptor.dup(fd).use {
-                ParcelFileDescriptor.open(File("/proc/self/fd/${it.fd}"),
-                    ParcelFileDescriptor.parseMode(mode), handler) { closed() }
-            }
+            if (actual.st_dev != before.st_dev || actual.st_ino != before.st_ino ||
+                !singleFile(actual)) throw FileNotFoundException("原文件已更换")
+            return ParcelFileDescriptor.dup(fd)
         } finally {
             Os.close(fd)
         }

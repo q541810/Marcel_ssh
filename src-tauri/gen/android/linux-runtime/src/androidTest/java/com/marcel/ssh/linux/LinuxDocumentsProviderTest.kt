@@ -86,6 +86,88 @@ class LinuxDocumentsProviderTest {
     }
 
     @Test
+    fun directViewOfSftpUploadUsesTheVisibleNameAndPinsTheVideo() {
+        // OpenSSH's non-overwriting RENAME links the upload and unlinks the temp
+        // file. PRoot keeps both .l2s hops even with only one name left.
+        val video = File(root, "root/clip.mp4")
+        val marker = File(root, "root/.l2s..clip.mp4.marcel-upload-${UUID.randomUUID()}0001")
+        val data = File(marker.path + ".0001").apply { writeText("video") }
+        Os.symlink(data.path, marker.path)
+        Os.symlink(marker.path, video.path)
+        fun view(path: String) = ViewFiles.prepare(app, guests.item(id), root, path)
+
+        val key = view("/root/clip.mp4")
+        try {
+            ViewFiles.claim(key)
+            val intent = ViewFiles.viewIntent(key)
+            assertEquals("video/mp4", intent.type)
+            assertEquals(Intent.FLAG_GRANT_READ_URI_PERMISSION, intent.flags)
+            assertEquals("clip.mp4", ViewFiles.info(key)!!.name)
+            assertEquals(data.length(), ViewFiles.info(key)!!.size)
+            check(video.renameTo(File(shared, "moved.mp4")))
+            assertTrue(children(folder()).isEmpty())
+            ViewFiles.release(view("/root/Shared/moved.mp4"))
+            check(data.renameTo(File(root, "root/old")))
+            data.writeText("replacement")
+            val target = checkNotNull(intent.data)
+            assertEquals("video", resolver.openInputStream(target)!!.bufferedReader().use { it.readText() })
+            assertNull(runCatching { resolver.openOutputStream(target)?.use {} }.getOrNull())
+        } finally {
+            ViewFiles.release(key)
+        }
+        assertEquals("replacement", data.readText())
+    }
+
+    @Test
+    fun directViewRejectsForgedOrSharedProotLinks() {
+        val video = File(root, "root/clip.mp4")
+        val marker = File(root, "root/.l2s.clip0001")
+        val data = File(marker.path + ".0001")
+        val other = File(root, "root/private").apply { writeText("private") }
+        fun reject(path: String) {
+            val result = runCatching { ViewFiles.prepare(app, guests.item(id), root, path) }
+            result.getOrNull()?.let(ViewFiles::release)
+            assertTrue(path, result.isFailure)
+        }
+        fun rejectLink(first: File, second: File) {
+            Os.symlink(first.path, video.path)
+            Os.symlink(second.path, first.path)
+            try {
+                reject("/root/clip.mp4")
+            } finally {
+                Os.remove(first.path)
+                Os.remove(video.path)
+            }
+        }
+        rejectLink(marker, other)
+        rejectLink(marker, File(marker.path + ".0002").apply { writeText("shared") })
+        Os.symlink(other.path, data.path)
+        rejectLink(marker, data)
+        Os.remove(data.path)
+        data.writeText("data")
+        Os.symlink(data.path, marker.path)
+        reject("/root/${data.name}")
+        reject("/root/${marker.name}")
+        Os.remove(marker.path)
+        Os.symlink(File(root, "root").path, File(root, "alias").path)
+        for (parent in listOf("root/../root", "alias")) {
+            val link = File(root, "$parent/${marker.name}")
+            rejectLink(link, File(link.path + ".0001"))
+        }
+        for (dir in listOf(File(root, "proc"), File(root.parentFile, "${id}-other"))) {
+            check(dir.mkdir())
+            val shadow = File(dir, marker.name)
+            val hidden = File(shadow.path + ".0001").apply { writeText("hidden") }
+            try {
+                rejectLink(shadow, hidden)
+            } finally {
+                hidden.delete()
+                dir.delete()
+            }
+        }
+    }
+
+    @Test
     fun directViewRejectsLinksMountShadowsAndNonFiles() {
         val file = File(root, "root/a").apply { writeText("data") }
         Os.symlink(file.path, File(root, "root/link").path)
