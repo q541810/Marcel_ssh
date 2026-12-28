@@ -1540,7 +1540,7 @@ impl StreamDriver for ConvStreamDriver {
         self.apply_segment(plain).await
     }
 
-    async fn land(&mut self) -> Result<StreamApplied, AppError> {
+    async fn land(&mut self, _settings_ready: bool) -> Result<StreamApplied, AppError> {
         self.land_inner()
     }
 

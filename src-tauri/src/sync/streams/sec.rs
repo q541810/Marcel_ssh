@@ -12,17 +12,17 @@
 //!
 //! 机密值的生命周期：读出来就套 `Zeroizing`；只在构建段 JSON 的那一刻存在；写完立刻丢。
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, Zeroizing};
 
 use super::super::core::crypto::{aad_tag, DataKey};
 use super::super::core::format;
-use super::super::core::{Hlc, HlcClock};
+use super::super::core::{Hlc, HlcClock, Op};
 use super::super::store::{StreamName, StreamState};
 use super::super::types::{JoinStrategy, SyncPhase};
 use super::super::{secret_baseline::SecretBaseline, secrets::SyncSecretStore};
@@ -712,11 +712,15 @@ impl SecretStreamDriver {
     /// 把镜像里「本机认识、且与基线不同」的项落地到密钥链（含本机升级后才认识的槽位）。
     ///
     /// 只在实际写入时抑制广播，避免把用户同时修改的 Key 也静音。
-    fn land_mirror(&self, mirror: &SecretMirror) -> Result<Vec<String>, AppError> {
+    fn land_mirror(
+        &self,
+        mirror: &SecretMirror,
+        settings_ready: bool,
+    ) -> Result<Vec<String>, AppError> {
         let mut baseline = SecretBaseline::load(&self.config_dir)?;
         let mut landed = Vec::new();
 
-        let result = self.apply_slots(mirror, &mut baseline, &mut landed);
+        let result = self.apply_slots(mirror, settings_ready, &mut baseline, &mut landed);
         if !landed.is_empty() {
             // 其余槽位或私钥即使失败，已写入的 Key 也已生效。先通知并保存成功部分，
             // 下次不能把它误认为用户刚编辑过的值。
@@ -730,6 +734,7 @@ impl SecretStreamDriver {
     fn apply_slots(
         &self,
         mirror: &SecretMirror,
+        settings_ready: bool,
         baseline: &mut SecretBaseline,
         landed: &mut Vec<String>,
     ) -> Result<(), AppError> {
@@ -749,6 +754,11 @@ impl SecretStreamDriver {
                 Some(value) if baseline.matches(account, value.as_str()) => continue,
                 None if !known => continue,
                 _ => {}
+            }
+            // 地址可能还停在旧配置。新值留在加密镜像中，不动基线，下一轮即使没有
+            // 新机密段也会重新落地。删除不会把凭据发给旧地址，照常执行。
+            if !settings_ready && entry.value.is_some() && channel_id(&slot).is_some() {
+                continue;
             }
             // 捕获后基线为空也是明确状态。若拉取期间刚填了 Key，先留给随后
             // 的二次捕获上传，不能让刚收到的旧值覆盖它。复核和写入之间不放行本机写者。
@@ -776,6 +786,13 @@ impl SecretStreamDriver {
             }
         }
         Ok(())
+    }
+}
+
+fn channel_id(slot: &SecretSlot) -> Option<&str> {
+    match slot {
+        SecretSlot::LlmChannel(id) | SecretSlot::LlmChannelHeaders(id) => Some(id),
+        _ => None,
     }
 }
 
@@ -810,6 +827,39 @@ impl StreamDriver for SecretStreamDriver {
         let (key_ops, key_baseline) = self.capture_keys().await?;
         ops.extend(key_ops);
         self.stage_capture(ops, key_baseline)
+    }
+
+    fn defer_unpublished_channels(
+        &mut self,
+        pending_config: &[Op],
+        segments: &mut Vec<Vec<u8>>,
+    ) -> Result<(), AppError> {
+        let blocked: BTreeSet<_> = pending_config
+            .iter()
+            .filter(|op| op.source == "settings")
+            .filter_map(|op| super::config::channel_endpoint(&op.path))
+            .collect();
+        if blocked.is_empty() {
+            return Ok(());
+        }
+        let count = self.pending_ops.len();
+        self.pending_ops.retain(|op| {
+            let SecretOp::Set { account, .. } = op else {
+                return true;
+            };
+            let slot = SecretSlot::from_account(account, &self.catalog);
+            slot.as_ref()
+                .and_then(channel_id)
+                .is_none_or(|id| !blocked.contains(id))
+        });
+        if count != self.pending_ops.len() {
+            // 重新封包时也要从待确认操作中排除这些项，否则上传后会错误推进基线。
+            segments.zeroize();
+            let ops = std::mem::take(&mut self.pending_ops);
+            let keys = std::mem::take(&mut self.pending_key_baseline);
+            *segments = self.stage_capture(ops, keys)?;
+        }
+        Ok(())
     }
 
     async fn ack_capture(&mut self) -> Result<(), AppError> {
@@ -920,7 +970,7 @@ impl StreamDriver for SecretStreamDriver {
         })
     }
 
-    async fn land(&mut self) -> Result<StreamApplied, AppError> {
+    async fn land(&mut self, settings_ready: bool) -> Result<StreamApplied, AppError> {
         let mirror = SecretMirror::load(&self.config_dir, self.dk.as_ref());
         if self.state.merge_pending {
             // 所有对端都读完了。只让本机独有的项参加落地后的捕获，云端删除也算冲突。
@@ -937,7 +987,7 @@ impl StreamDriver for SecretStreamDriver {
             }
             baseline.save()?;
         }
-        let slots = self.land_mirror(&mirror)?;
+        let slots = self.land_mirror(&mirror, settings_ready)?;
         // 私钥：从 blob 拉正文，用本机主密钥重新加密后写进本机库。
         let keys = self.land_keys(&mirror).await?;
         if slots.is_empty() && !keys.is_empty() {
@@ -1207,7 +1257,7 @@ mod tests {
             },
             &catalog(),
         );
-        let landed = d.land_mirror(&mirror).unwrap();
+        let landed = d.land_mirror(&mirror, true).unwrap();
         assert!(landed.is_empty(), "本机不认识的槽位不该落地");
         assert!(secrets.is_empty(), "密钥链里不能出现它");
         // 但镜像里还在
@@ -1233,7 +1283,7 @@ mod tests {
             },
             &catalog(),
         );
-        let landed = d.land_mirror(&mirror).unwrap();
+        let landed = d.land_mirror(&mirror, true).unwrap();
         assert_eq!(landed, vec!["llm_channel_ch1".to_string()]);
         assert_eq!(
             secrets
@@ -1243,7 +1293,7 @@ mod tests {
             Some("from-other-device")
         );
         // 落地过之后基线认得它：再落一次不会重复写
-        let again = d.land_mirror(&mirror).unwrap();
+        let again = d.land_mirror(&mirror, true).unwrap();
         assert!(again.is_empty(), "已经落地过的不该重复写");
     }
 
@@ -1269,7 +1319,7 @@ mod tests {
             },
             &catalog(),
         );
-        assert!(d.land_mirror(&mirror).unwrap().is_empty());
+        assert!(d.land_mirror(&mirror, true).unwrap().is_empty());
         assert_eq!(secrets.get(&slot).unwrap().as_deref(), Some("just-entered"));
         assert_eq!(d.diff_against_baseline().unwrap().len(), 1);
     }
@@ -1298,7 +1348,7 @@ mod tests {
             },
             &catalog(),
         );
-        assert!(d.land_mirror(&mirror).unwrap().is_empty());
+        assert!(d.land_mirror(&mirror, true).unwrap().is_empty());
         assert_eq!(secrets.get(&slot).unwrap().as_deref(), Some("during"));
         assert_eq!(d.diff_against_baseline().unwrap().len(), 1);
     }
@@ -1399,7 +1449,7 @@ mod tests {
             },
         );
 
-        let landed = d.land_mirror(&mirror).unwrap();
+        let landed = d.land_mirror(&mirror, true).unwrap();
         assert_eq!(landed, vec!["web_search_api_key".to_string()]);
         assert_eq!(
             secrets.get(&SecretSlot::KeyStoreMaster).unwrap().as_deref(),
@@ -1415,7 +1465,7 @@ mod tests {
         );
         // 本机槽位为空时也不能导入其他设备的主密钥。
         secrets.delete(&SecretSlot::KeyStoreMaster).unwrap();
-        assert!(d.land_mirror(&mirror).unwrap().is_empty());
+        assert!(d.land_mirror(&mirror, true).unwrap().is_empty());
         assert!(secrets.get(&SecretSlot::KeyStoreMaster).unwrap().is_none());
         assert!(
             !SecretBaseline::load(tmp.path())

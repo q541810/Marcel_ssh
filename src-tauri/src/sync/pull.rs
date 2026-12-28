@@ -17,10 +17,18 @@ use super::store::{Cursor, PersistedState, StreamName};
 pub(super) struct PullReport {
     pub needs_upgrade: bool,
     pub soft_errors: Vec<String>,
+    /// 文件列出后又读不到（例如对端正在压缩）。正常等下轮，但不能当作已追平。
+    pub missing_file: bool,
     /// 只在完整读完一片、后面还有段时连发。读到一半出错不能对着坏文件空转。
     pub follow_up: bool,
     /// 确实吸收了快照或增量，空目录、缺文件和不认识的格式都不算。
     pub received: bool,
+}
+
+impl PullReport {
+    pub fn is_complete(&self) -> bool {
+        !self.missing_file && !self.follow_up && !self.needs_upgrade && self.soft_errors.is_empty()
+    }
 }
 
 pub(super) type PeerListings = Vec<Result<PeerFiles, StorageError>>;
@@ -83,11 +91,17 @@ type Directories = BTreeMap<StreamName, BTreeSet<String>>;
 #[derive(Default)]
 pub(super) struct RemotePull {
     full: bool,
+    /// 渠道地址与凭据同轮检查。对话仍然只查通知对应的目录。
+    pub check_channels: bool,
     dirs: Directories,
     segments: BTreeMap<(StreamName, String), (u64, u64)>,
 }
 
 impl RemotePull {
+    pub fn config_or_secret_changed(&self) -> bool {
+        self.dirs.contains_key(&StreamName::Config) || self.dirs.contains_key(&StreamName::Sec)
+    }
+
     pub fn observe(
         &mut self,
         state: &PersistedState,
@@ -215,6 +229,7 @@ pub(super) async fn list_round(
     let mut peers = None;
     let mut requests = Vec::new();
     for &stream in streams {
+        let targets = targets.filter(|pull| !pull.check_channels || stream == StreamName::Conv);
         let listings = result.entry(stream).or_insert_with(Vec::new);
         if targets.is_none() && peers.is_none() {
             match backend.list(DEVICES_DIR).await {

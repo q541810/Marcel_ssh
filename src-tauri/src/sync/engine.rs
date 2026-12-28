@@ -151,6 +151,8 @@ pub enum RoundKind {
 pub enum ApplyMode {
     /// 常规落地：锁内先捕获本机改动。
     Normal,
+    /// 同常规落地，但关联的机密尚未追平，已有渠道暂不改址。
+    DeferEndpoints,
     /// 配置损坏恢复：不捕获（捕获到的只是「全变成默认值」），直接用镜像整份恢复。
     Restore,
     /// 加入同步：本机数据按 [`JoinStrategy`] 并入镜像（默认以 `Hlc::zero_for` 并入、云端赢），再整份落地。
@@ -636,7 +638,7 @@ impl SyncEngine {
 
     async fn round_inner(&mut self, kind: RoundKind) -> Result<(), AppError> {
         // 本机上传不消费远端通知。异常、升级和首次机密合并必须让所有设备参与检查。
-        let targets = match kind {
+        let mut targets = match kind {
             RoundKind::Local => None,
             RoundKind::Remote if !self.needs_upgrade && self.last_error.is_none() => {
                 std::mem::take(&mut self.remote_pull).targets(&self.ledger.st)
@@ -715,7 +717,8 @@ impl SyncEngine {
             };
         }
 
-        let mut defer_secret_merge = false;
+        let mut config_complete = false;
+        let mut secrets_complete = false;
         // 3. 各条流共用一次设备发现，目录并发读，吸收和记账仍按原顺序逐条进行。
         let pulling: Vec<_> = enabled
             .iter()
@@ -725,6 +728,15 @@ impl SyncEngine {
             })
             .collect();
         self.set_phase(SyncPhase::Checking);
+        if let Some(pull) = &mut targets {
+            // 两条通知可能分开到达。只查其中一边，会把新地址和旧凭据（或反过来）配在一起。
+            if self.drivers.contains_key(&StreamName::Sec)
+                && (pull.config_or_secret_changed() || self.ledger.needs_apply("settings"))
+            {
+                let settings = self.deps.settings.read().await;
+                pull.check_channels = !settings.llm_registry.channels.is_empty();
+            }
+        }
         let mut dirs = list_round(&backend, &self.ledger.st, &pulling, targets.as_ref()).await;
         for name in &pulling {
             let listings = dirs.remove(name).expect("拉取前已登记");
@@ -738,10 +750,11 @@ impl SyncEngine {
             match self.pull_stream(*name, &backend, &dk, listings).await {
                 Ok(report) => {
                     self.transferred |= report.received;
-                    if *name == StreamName::Sec && self.ledger.st.stream(*name).merge_pending {
-                        defer_secret_merge = report.follow_up
-                            || report.needs_upgrade
-                            || !report.soft_errors.is_empty();
+                    if *name == StreamName::Config {
+                        config_complete = targets.as_ref().is_none_or(|t| t.check_channels)
+                            && report.is_complete();
+                    } else if *name == StreamName::Sec {
+                        secrets_complete = report.is_complete();
                     }
                     needs_upgrade |= report.needs_upgrade;
                     self.follow_up |= report.follow_up;
@@ -787,10 +800,18 @@ impl SyncEngine {
             if failed.contains(name) {
                 continue;
             }
-            if *name == StreamName::Sec && defer_secret_merge {
+            if *name == StreamName::Sec
+                && !secrets_complete
+                && self.ledger.st.stream(*name).merge_pending
+            {
                 continue;
             }
-            match self.land_stream(*name).await {
+            let channels_ready = !self.drivers.contains_key(&StreamName::Sec)
+                || (config_complete && secrets_complete && !failed.contains(&StreamName::Config));
+            match self
+                .land_stream(*name, channels_ready)
+                .await
+            {
                 Ok(apply_errors) => {
                     if !apply_errors.is_empty() {
                         self.stream_errors.insert(*name, apply_errors.join("；"));
@@ -810,24 +831,17 @@ impl SyncEngine {
 
         // 5. 落地时锁内的再次捕获可能产生了新 op：配置流在 `apply_pending` 的写者锁里已经
         //    捕获进 outbox（直接上传即可）；conv / sec 的驱动没有「写者锁内捕获」这一步，
-        //    所以再捕获一次再上传。
+        //    所以再捕获一次再上传。与首次上传一样，先发布地址，再发布渠道凭据。
         for name in &enabled {
-            if failed.contains(name) || *name == StreamName::Config {
+            if failed.contains(name) {
                 continue;
             }
-            if let Err(e) = self.capture_stream(*name).await {
-                self.note_stream_error(*name, &e);
-                failed.insert(*name);
-                continue;
-            }
-            if let Err(e) = self.upload_stream(*name, &backend, &dk).await {
-                self.note_stream_error(*name, &e);
-                failed.insert(*name);
-            }
-        }
-        for name in &enabled {
-            if failed.contains(name) || *name != StreamName::Config {
-                continue;
+            if *name != StreamName::Config {
+                if let Err(e) = self.capture_stream(*name).await {
+                    self.note_stream_error(*name, &e);
+                    failed.insert(*name);
+                    continue;
+                }
             }
             if let Err(e) = self.upload_stream(*name, &backend, &dk).await {
                 self.note_stream_error(*name, &e);
@@ -1056,7 +1070,12 @@ impl SyncEngine {
             self.transferred |= pending;
             return Ok(());
         }
-        let segments = self.pending_segments.remove(&name).unwrap_or_default();
+        let mut segments = self.pending_segments.remove(&name).unwrap_or_default();
+        if !segments.is_empty() && !self.ledger.outbox.is_empty() {
+            if let Some(driver) = self.drivers.get_mut(&name) {
+                driver.defer_unpublished_channels(&self.ledger.outbox, &mut segments)?;
+            }
+        }
         if segments.is_empty() {
             return Ok(());
         }
@@ -1230,10 +1249,12 @@ impl SyncEngine {
             let mut last_reported = 0usize;
             while let Some(item) = downloads.try_next().await? {
                 let Some((seq, bytes, plain)) = item else {
+                    report.missing_file = true;
                     if self.ledger.st.stream(name).merge_pending {
-                        report
-                            .soft_errors
-                            .push(format!("等待「{device}」的机密数据写入完成"));
+                        report.soft_errors.push(format!(
+                            "等待「{device}」的{}数据写入完成",
+                            stream_label(name)
+                        ));
                     }
                     break; // 列出来又读不到（对方正在写）：下一轮重新列
                 };
@@ -1290,16 +1311,22 @@ impl SyncEngine {
     }
 
     /// 把已吸收的远端改动落地。返回「软错误」清单（配置流里某个源落地失败但其它源照常）。
-    async fn land_stream(&mut self, name: StreamName) -> Result<Vec<String>, AppError> {
+    async fn land_stream(
+        &mut self,
+        name: StreamName,
+        channels_ready: bool,
+    ) -> Result<Vec<String>, AppError> {
         if name == StreamName::Config {
             let dk = self.data_key()?;
             let mut driver = self.config_driver(Some(dk));
-            return Ok(driver.apply_pending().await);
+            return Ok(driver.apply_pending(channels_ready).await);
         }
         let Some(driver) = self.drivers.get_mut(&name) else {
             return Ok(Vec::new());
         };
-        let applied: StreamApplied = driver.land().await?;
+        // 配置先落地。只看 settings 的提交结果，其他源写入失败不影响渠道。
+        let settings_ready = channels_ready && !self.ledger.needs_apply("settings");
+        let applied: StreamApplied = driver.land(settings_ready).await?;
         let mut st = self.ledger.st.stream(name);
         if st.applied {
             self.record_stream_applied(name, &applied);
@@ -1535,7 +1562,7 @@ impl SyncEngine {
         };
         let errors = {
             let mut driver = self.config_driver(Some(dk));
-            driver.apply_pending().await
+            driver.apply_pending(true).await
         };
         self.needs_upgrade = report.needs_upgrade;
         self.flush().expect("flush");

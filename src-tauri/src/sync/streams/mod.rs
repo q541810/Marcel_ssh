@@ -313,6 +313,16 @@ pub trait StreamDriver: Send + Sync {
     /// 递增并写进账本）。驱动要把序号写进明文 JSON 里——这样段的身份（AAD、文件名、内容自称
     /// 的 seq）始终一致。
     async fn capture(&mut self) -> Result<Vec<Vec<u8>>, AppError>;
+
+    /// 配置上传后仍有未发布的地址时，连同依赖它的凭据一起留待重试。
+    fn defer_unpublished_channels(
+        &mut self,
+        _pending_config: &[super::core::Op],
+        _segments: &mut Vec<Vec<u8>>,
+    ) -> Result<(), AppError> {
+        Ok(())
+    }
+
     async fn ack_capture(&mut self) -> Result<(), AppError> {
         Ok(())
     }
@@ -346,7 +356,8 @@ pub trait StreamDriver: Send + Sync {
     }
 
     /// 把已吸收的远端改动写进本机数据。引擎在拉取完所有设备后调用一次。
-    async fn land(&mut self) -> Result<StreamApplied, AppError> {
+    /// 依赖渠道地址的新凭据只在本轮完整检查配置并成功落地设置后应用。
+    async fn land(&mut self, _settings_ready: bool) -> Result<StreamApplied, AppError> {
         Ok(StreamApplied::default())
     }
 

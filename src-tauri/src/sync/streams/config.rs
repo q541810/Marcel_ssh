@@ -51,6 +51,18 @@ use crate::error::AppError;
 /// 一个增量段最多装多少条 op（超过的拆成多个段，免得单个文件大到传不动）。与一期相同。
 pub const MAX_OPS_PER_SEGMENT: usize = 4000;
 
+/// 渠道地址在普通配置里按 id、字段同步。
+pub(super) fn channel_endpoint(path: &[Seg]) -> Option<&str> {
+    match path {
+        [Seg::Key(registry), Seg::Key(list), Seg::Id { id }, Seg::Key(field)]
+            if registry == "llmRegistry" && list == "channels" && field == "baseUrl" =>
+        {
+            Some(id)
+        }
+        _ => None,
+    }
+}
+
 pub enum PullError {
     /// 网络 / 认证 / 权限：整轮失败，退避重试。
     Hard(AppError),
@@ -279,6 +291,7 @@ impl<'a> ConfigStreamDriver<'a> {
                 .await
                 .map_err(|e| PullError::Hard(storage_err(e)))?
             else {
+                report.missing_file = true;
                 return Ok(()); // 列出来又读不到（对方正在压缩）：下一轮重新列
             };
             let dk = self
@@ -312,6 +325,7 @@ impl<'a> ConfigStreamDriver<'a> {
         futures::pin_mut!(downloads);
         while let Some((seq, result)) = downloads.next().await {
             let Some((_, decoded)) = result.map_err(|e| PullError::Hard(storage_err(e)))? else {
+                report.missing_file = true;
                 return Ok(());
             };
             let seg = decoded.map_err(|e| self.classify(device, e))?;
@@ -328,7 +342,7 @@ impl<'a> ConfigStreamDriver<'a> {
     // ═══════════════════════════════════════════════════════════════════
 
     /// 对所有需要落地的源落地。返回各源的错误文案（落地失败不影响别的源）。
-    pub async fn apply_pending(&mut self) -> Vec<String> {
+    pub async fn apply_pending(&mut self, channels_ready: bool) -> Vec<String> {
         let mut errors = Vec::new();
         let adapters = self.deps.adapters.clone();
         for adapter in adapters {
@@ -338,6 +352,8 @@ impl<'a> ConfigStreamDriver<'a> {
             }
             let mode = if self.ledger.is_restoring(key) {
                 ApplyMode::Restore
+            } else if !channels_ready && key == "settings" {
+                ApplyMode::DeferEndpoints
             } else {
                 ApplyMode::Normal
             };
@@ -377,6 +393,7 @@ impl<'a> ConfigStreamDriver<'a> {
         #[derive(Default)]
         struct Scratch {
             dedupe: Vec<(String, String)>,
+            deferred_endpoint: bool,
             warnings: Vec<GuardWarning>,
             /// 加入同步时本机引用改写的落点（sync 路径 → 改写后的值）。落地之后要再确认一次。
             ref_fixes: Vec<(Path, Value)>,
@@ -393,7 +410,7 @@ impl<'a> ConfigStreamDriver<'a> {
                 .update(Box::new(move |current: &Value| {
                     let mut doc = current.clone();
                     match mode {
-                        ApplyMode::Normal => {
+                        ApplyMode::Normal | ApplyMode::DeferEndpoints => {
                             // 防抖窗口里的本机改动：落地之前先捕获，否则会被镜像里的旧值盖回去
                             ledger.capture_into(key, rules, platform, wall, current)?;
                         }
@@ -456,14 +473,26 @@ impl<'a> ConfigStreamDriver<'a> {
                     };
                     ledger.dirty.state = true;
 
+                    // 机密未追平时，旧凭据也不能先换到新地址。只暂缓已有渠道的改址，
+                    // 新增、删除和其他配置照常落地，保留待落地标记供下轮重新对齐。
+                    let visible = mirror.visible();
+                    if mode == ApplyMode::DeferEndpoints {
+                        let count = affected.len();
+                        affected.retain(|path| {
+                            channel_endpoint(path).is_none()
+                                || !visible.contains_key(path)
+                                || docedit::get_leaf(&doc, path).is_none()
+                        });
+                        scratch.deferred_endpoint = affected.len() != count;
+                    }
+
                     // 扣下的大量删除：这些元素在镜像里还活着，但本机已经删了，别把它们写回来
                     let held = ledger.held_paths(key);
                     if !held.is_empty() {
                         affected.retain(|p| !held.iter().any(|h| p.starts_with(h)));
                     }
                     // 来源特有的安全过滤（known_hosts 的指纹冲突）
-                    scratch.warnings =
-                        adapter_ref.guard_affected(&doc, &mirror.visible(), &mut affected);
+                    scratch.warnings = adapter_ref.guard_affected(&doc, &visible, &mut affected);
 
                     let mut new_doc = if affected.is_empty() {
                         doc.clone()
@@ -520,7 +549,7 @@ impl<'a> ConfigStreamDriver<'a> {
 
         // 提交成功（或确认无需改动）才推进基线与落地标记
         self.ledger.set_baseline(key, json.clone());
-        self.ledger.set_applied(key, true);
+        self.ledger.set_applied(key, !scratch.deferred_endpoint);
         self.ledger.set_needs_restore(key, false);
         self.ledger.dirty.mirrors.insert(key.to_string());
 
@@ -794,8 +823,8 @@ impl<'a> StreamDriver for ConfigStreamDriver<'a> {
         }))
     }
 
-    async fn land(&mut self) -> Result<StreamApplied, AppError> {
-        let errors = self.apply_pending().await;
+    async fn land(&mut self, settings_ready: bool) -> Result<StreamApplied, AppError> {
+        let errors = self.apply_pending(settings_ready).await;
         if errors.is_empty() {
             Ok(StreamApplied {
                 changed: true,
