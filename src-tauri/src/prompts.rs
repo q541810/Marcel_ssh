@@ -51,8 +51,6 @@ pub(crate) fn build_agent_registry() -> Handlebars<'static> {
     let _ = reg.register_template_string("子agent", include_str!("../templates/agent/子agent.hbs"));
     let _ =
         reg.register_template_string("用户指令", include_str!("../templates/agent/用户指令.hbs"));
-    let _ =
-        reg.register_template_string("插件指令", include_str!("../templates/agent/插件指令.hbs"));
     let _ = reg.register_template_string("多机", include_str!("../templates/agent/多机.hbs"));
     // 系统指令类片段：不经 render_agent_prompt 组装，由各自的调用点用
     // `render_fragment` 渲染（子 agent 约束、压缩指令与前言、技能平台说明、

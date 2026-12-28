@@ -31,7 +31,6 @@ const categories = {
   images: ['图片附件', 'attachments'],
   memory: ['长期记忆', 'memory'],
   previews: ['SFTP 预览缓存', 'other'],
-  plugins: ['插件与插件数据', 'other'],
   sync: ['同步数据', 'other'],
   updates: ['更新安装包', 'other'],
   temporary: ['任务与临时文件', 'other'],
@@ -183,7 +182,6 @@ function UsageChart({
     memory: ['管理记忆', 'memory'],
     sync: ['同步设置', 'sync'],
     updates: ['查看更新', 'about'],
-    plugins: desktop ? ['管理插件', 'tools'] : undefined,
   };
   if (!stats.total) return null;
   return (

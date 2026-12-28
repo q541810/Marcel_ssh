@@ -4,19 +4,11 @@ import Modal from '@/components/ui/Modal';
 import Button from '@/components/ui/Button';
 import { openExternalLink } from '@/lib/externalLinks';
 import { useSettingsStore } from '@/stores/settingsStore';
-import {
-  dismissStarPrompt,
-  maybeShowStarPromptOnInstall,
-  maybeShowStarPromptOnLaunch,
-} from '@/lib/starPrompt';
+import { dismissStarPrompt, maybeShowStarPromptOnLaunch } from '@/lib/starPrompt';
 
 const REPO_URL = 'https://github.com/q541810/Marcel_ssh';
 
-/** 市场页「一键安装」成功后派发，触发 Star 弹窗判定（见 StarPromptModal）。 */
-export const STAR_PROMPT_INSTALL_EVENT = 'marcel:star-prompt-install';
-
-/** 桌面端 Star 请求弹窗：挂载时按启动计数判定一次；市场安装成功事件
- *  （STAR_PROMPT_INSTALL_EVENT）触发安装点判定。未完成引导时不弹。 */
+/** 桌面端 Star 请求弹窗，完成引导后按启动次数判断是否显示。 */
 export default function StarPromptModal() {
   const [open, setOpen] = useState(false);
   const settingsLoaded = useSettingsStore((s) => s.loaded);
@@ -29,14 +21,6 @@ export default function StarPromptModal() {
       setOpen(true);
     }
   }, [settingsLoaded, hasCompletedOnboarding]);
-
-  useEffect(() => {
-    const onInstall = () => {
-      if (maybeShowStarPromptOnInstall()) setOpen(true);
-    };
-    window.addEventListener(STAR_PROMPT_INSTALL_EVENT, onInstall);
-    return () => window.removeEventListener(STAR_PROMPT_INSTALL_EVENT, onInstall);
-  }, []);
 
   const handleStar = () => {
     dismissStarPrompt();

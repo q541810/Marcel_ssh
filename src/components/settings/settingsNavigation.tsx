@@ -38,7 +38,6 @@ export const SETTINGS_SECTION_SPAN: Record<string, SettingsSectionSpan> = {
   'settings-sync': 'full',
   'settings-storage': 'full',
   'settings-about': 'half',
-  'settings-plugins': 'full',
 };
 
 /** 桌面端每一页的图标与分区组合；页本身的定义（名字 / 分组 / 顺序）在 `lib/settingsCatalog`。 */
@@ -58,7 +57,7 @@ const DESKTOP_PAGE_LAYOUT: Record<SettingsPageId, { icon: React.ReactNode; secti
   },
   tools: {
     icon: <Wrench className="w-4 h-4" />,
-    sections: ['settings-experimental', 'settings-mcp-server', 'settings-plugins'],
+    sections: ['settings-experimental', 'settings-mcp-server'],
   },
   appearance: {
     icon: <Monitor className="w-4 h-4" />,

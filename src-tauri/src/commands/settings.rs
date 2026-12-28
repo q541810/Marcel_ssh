@@ -113,7 +113,7 @@ pub async fn config_save_settings(
     // 与 JsonStore 一样，调用方取消不能把写盘或失败回滚留在半途。
     let store = state.settings.clone();
     let config_dir = state.config_dir.clone();
-    let (previous, snapshot) = tokio::spawn(async move {
+    let (previous_update_mode, update_mode) = tokio::spawn(async move {
         let mut update = store.begin_update().await;
         let previous = std::mem::replace(update.candidate_mut(), candidate);
         // 只改地址也要等旧地址读者结束，避免紧接着另存新 Key 时被旧快照读走。
@@ -169,59 +169,19 @@ pub async fn config_save_settings(
                 let _ = keychain::delete(&SecretSlot::LlmChannelHeaders(old.id.clone()));
             }
         }
-        Ok((previous, snapshot))
+        Ok((previous.update_mode, snapshot.update_mode))
     })
     .await
     .map_err(|e| AppError::Config(format!("设置保存任务失败：{e}")))??;
-    let previous_update_mode = previous.update_mode;
-    let previous_disabled_plugins = previous.disabled_plugins;
 
     // 更新方式变了 → 让更新器立刻按新模式行事：切到「关闭」要停掉进行中的
     // 下载并收回提示，从「关闭」切回来要马上检查一次（否则用户刚打开开关还要
     // 等最多 4 小时，看起来像没生效）。
-    if snapshot.update_mode != previous_update_mode {
-        crate::updater::on_update_mode_changed(&app, previous_update_mode, snapshot.update_mode);
+    if update_mode != previous_update_mode {
+        crate::updater::on_update_mode_changed(&app, previous_update_mode, update_mode);
     }
-
-    // Settings changes (enable/disable plugin, authorized capabilities) may
-    // affect the plugin registry. Reload and emit so the frontend can
-    // diff-refresh webviews/injections without a nuke-and-rebuild.
-    sync_plugin_registry_on_save(
-        &app,
-        &state.plugin_registry,
-        &state.config_dir,
-        &previous_disabled_plugins,
-        &snapshot,
-    )
-    .await;
 
     Ok(())
-}
-
-/// 保存设置后的插件注册表同步。
-///
-/// `registry.reload` 从 settings 实际只读 `disabled_plugins`（其余输入是扫盘
-/// 结果与应用版本；能力授权在每个插件命令执行时实时读 settings，不依赖
-/// reload）。该字段没变就整段跳过——字号、面板高度这类高频保存不再拖着
-/// 扫盘 + `plugin-registry-changed` 广播全链路跑一遍。启停插件的保存照旧
-/// 即时重扫生效。
-async fn sync_plugin_registry_on_save(
-    app: &tauri::AppHandle,
-    registry: &crate::plugins::registry::SharedPluginRegistry,
-    config_dir: &std::path::Path,
-    previous_disabled_plugins: &[String],
-    next_settings: &AppSettings,
-) {
-    if next_settings.disabled_plugins == previous_disabled_plugins {
-        return;
-    }
-    let app_version = app.package_info().version.to_string();
-    let diff = {
-        let mut reg = registry.write().await;
-        reg.reload(config_dir, next_settings, &app_version).await
-    };
-    use tauri::Emitter;
-    let _ = app.emit("plugin-registry-changed", &diff);
 }
 
 /// Validate a candidate list of user-defined protected paths.
@@ -440,70 +400,5 @@ mod tests {
     #[test]
     fn accepts_empty_list() {
         assert!(validate(vec![]).is_ok());
-    }
-
-    /// 保存设置后的注册表同步：`disabled_plugins` 没动（字号/面板高度这类
-    /// 高频保存）必须整段跳过——不扫盘、不发 `plugin-registry-changed`；
-    /// 动了才重扫并广播（启停插件即时生效）。
-    #[test]
-    fn plugin_registry_sync_gates_on_disabled_plugins_only() {
-        use parking_lot::Mutex;
-        use std::sync::Arc;
-        use tauri::Listener;
-        use tempfile::TempDir;
-
-        let rt = Runtime::new().unwrap();
-        rt.block_on(async {
-            let app = crate::test_app_builder()
-                .build(tauri::test::mock_context(tauri::test::noop_assets()))
-                .expect("windowless Tauri host");
-            let emitted: Arc<Mutex<usize>> = Arc::default();
-            let captured = emitted.clone();
-            app.listen("plugin-registry-changed", move |_| {
-                *captured.lock() += 1;
-            });
-
-            let registry = crate::plugins::registry::new_shared();
-            let dir = TempDir::new().expect("temp dir");
-            let base = AppSettings::default();
-
-            // 无关字段随便改：字体、面板高度——不触发重扫/广播
-            let mut unrelated = base.clone();
-            unrelated.font_family = "另一套字体".into();
-            unrelated.panel_height = 480;
-            sync_plugin_registry_on_save(
-                &app.handle(),
-                &registry,
-                dir.path(),
-                &base.disabled_plugins,
-                &unrelated,
-            )
-            .await;
-            assert_eq!(*emitted.lock(), 0, "未动 disabled_plugins 不得重扫或广播");
-
-            // 动了 disabled_plugins：重扫并广播一次
-            let mut toggled = base.clone();
-            toggled.disabled_plugins.push("some-plugin".into());
-            sync_plugin_registry_on_save(
-                &app.handle(),
-                &registry,
-                dir.path(),
-                &base.disabled_plugins,
-                &toggled,
-            )
-            .await;
-            assert_eq!(*emitted.lock(), 1, "动了 disabled_plugins 必须重扫并广播");
-
-            // 再次保存且字段已稳定（以库内上一份为准）：不重复广播
-            sync_plugin_registry_on_save(
-                &app.handle(),
-                &registry,
-                dir.path(),
-                &toggled.disabled_plugins,
-                &toggled,
-            )
-            .await;
-            assert_eq!(*emitted.lock(), 1, "字段未再变化不得重复广播");
-        });
     }
 }

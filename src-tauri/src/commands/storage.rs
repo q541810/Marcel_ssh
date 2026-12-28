@@ -25,7 +25,6 @@ pub struct StorageUsage {
     conversations: u64,
     images: u64,
     memory: u64,
-    plugins: u64,
     sync: u64,
     previews: u64,
     updates: u64,
@@ -93,7 +92,7 @@ fn linux_usage(response: &serde_json::Value) -> LinuxUsage {
     }
 }
 
-// 只读元数据。插件目录可能包含指向应用外的链接或 Windows 目录联接。
+// 只读元数据。数据目录可能包含指向应用外的链接或 Windows 目录联接。
 fn measure(root: &Path, partial: &mut bool) -> u64 {
     let mut pending = vec![root.to_owned()];
     let mut total = 0;
@@ -168,7 +167,6 @@ fn collect(config: &Path, data: &Path, cache: &Path) -> StorageUsage {
             Conversations => usage.conversations += bytes,
             Images => usage.images += bytes,
             Memory => usage.memory += bytes,
-            Plugins => usage.plugins += bytes,
             SyncState => usage.sync += bytes,
             Previews => usage.previews += bytes,
             UpdateCache | LinuxPackageCache => usage.updates += bytes,

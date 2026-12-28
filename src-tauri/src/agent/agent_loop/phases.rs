@@ -392,8 +392,9 @@ pub(super) async fn request_round_reply(
                         Some(StreamEvent::ToolCallDelta { id, arguments_delta }) => {
                             pending = push_delta(&app_fwd, &evn, pending, PendingDelta::ToolArguments { id, arguments: arguments_delta }, &mut batch_deadline);
                         }
+                        // 原始用量已由 attempts 收集，界面只接收写库后的 ContextUsage。
                         // provider 的错误只代表这次请求（可能还会重试），不等于任务终态。
-                        Some(StreamEvent::Error { .. } | StreamEvent::Done | StreamEvent::Cancelled
+                        Some(StreamEvent::Usage { .. } | StreamEvent::Error { .. } | StreamEvent::Done | StreamEvent::Cancelled
                             | StreamEvent::AwaitingParent { .. }) => {
                             flush_delta_batch(&app_fwd, &evn, pending.take(), &mut batch_deadline);
                         }

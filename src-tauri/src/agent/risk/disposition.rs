@@ -8,9 +8,7 @@ use serde::{Deserialize, Serialize};
 ///
 /// 它取代了旧的五档严重度（`ReadOnly` / `LowRisk` / `Moderate` / `HighRisk` /
 /// `Destructive`）。旧那套算出来没有任何决策读它，只当了个 UI 标签；四档才是
-/// 决策本身。老值靠下面的 `alias` 继续能读进来，三处历史数据都不用迁移：
-/// SQLite 里 `tool_calls_json` 的历史记录、已安装插件 manifest 里的 `riskLevel`、
-/// 以及早先版本前端收到过的字符串。
+/// 决策本身。老值靠下面的 `alias` 继续能读进来，SQLite 里的历史记录无需迁移。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum Disposition {
     /// 正常放行。

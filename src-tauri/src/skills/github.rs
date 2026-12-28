@@ -1,7 +1,7 @@
 //! 从 GitHub 地址引入 skill —— 纯解析部分。
 //!
 //! 这里只做 URL → (owner, repo, 子路径) 的解析，不碰网络；下载与归档抽取由
-//! 命令层复用 `commands::market`（镜像 / 代理兜底 / 大小上限）与
+//! `skills::download`（镜像 / 代理兜底 / 大小上限）与
 //! `skills::parser`（仓库 archive 的子树解析）完成。拆开是为了让解析逻辑
 //! 可以脱离网络单测。
 

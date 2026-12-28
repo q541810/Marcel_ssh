@@ -76,7 +76,7 @@ impl fmt::Debug for WebDavStorage {
     }
 }
 
-/// 项目惯例的 HTTP 客户端（沿用 `commands/market`、`mcp/client` 的建法）：默认走系统代理（桌面
+/// 项目惯例的 HTTP 客户端（沿用 `mcp/client` 的建法）：默认走系统代理（桌面
 /// 的 `system-proxy` feature；Android 没有）、TLS 后端按平台由 Cargo 特性决定，这里不另起一套。
 /// 与它们不同的只有一点：**不跟随重定向**——WebDAV 的 PROPFIND / MKCOL 被 301 改成 GET 就静悄悄
 /// 错了，不如把「地址被重定向到哪」明明白白告诉用户。

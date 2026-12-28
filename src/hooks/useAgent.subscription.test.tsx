@@ -12,7 +12,6 @@ import { useSessionStore } from '@/stores/sessionStore';
 import { useUpdateStore } from '@/stores/updateStore';
 import { createDefaultStreamHandler } from '@/stores/storeStreamAdapter';
 import { cleanupStreamState, handleCancelled, handleTextDelta } from '@/stores/agentStreamHandlers';
-import { bus } from '@/plugins/injection/bus';
 import { agentLoadActiveMessages, agentStopTask, installUpdateNow } from '@/lib/tauri';
 import type { AgentConversation, AgentTask, AgentTaskPlan, ContextUsageEvent } from '@/lib/types';
 import PlanList from '@/components/agent/PlanList';
@@ -319,10 +318,8 @@ describe('Agent 订阅隔离（真实 store + stream + React 挂载）', () => {
     expect(agent.mode).toBe('plan');
   });
 
-  it('任务状态与切换立即更新，停止调用当前任务，活动桥仍只发布 running', async () => {
-    const activity = vi.spyOn(bus, 'emit');
+  it('任务状态与切换立即更新，停止调用当前任务', async () => {
     await mount(<AgentConsumer />);
-    expect(activity).toHaveBeenLastCalledWith('ui://agent-activity', { running: true });
     await act(async () => { stream.updateTaskStatus(currentTaskId, 'waiting_approval'); });
     expect(agent.activeTask?.status).toBe('waiting_approval');
     expect(agent.isRunning).toBe(true);
@@ -332,12 +329,10 @@ describe('Agent 订阅隔离（真实 store + stream + React 挂载）', () => {
     expect(agentStopTask).toHaveBeenCalledWith(backgroundTaskId);
     expect(agent.isRunning).toBe(true);
     expect(agent.isStopping).toBe(true);
-    expect(activity).toHaveBeenLastCalledWith('ui://agent-activity', { running: true });
     await act(async () => { handleCancelled(stream, backgroundTaskId, BACKGROUND, ''); });
     expect(agent.activeTask?.status).toBe('cancelled');
     expect(agent.isRunning).toBe(false);
     expect(agent.isStopping).toBe(false);
-    expect(activity).toHaveBeenLastCalledWith('ui://agent-activity', { running: false });
   });
 
   it('停止失败时双端共用入口显示错误，停止按钮仍可重试', async () => {

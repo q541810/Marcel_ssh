@@ -213,8 +213,8 @@ struct ResolvedDisposition {
 struct CallFacts<'t> {
     tool: std::sync::Arc<dyn AgentTool>,
     semantics: Option<ToolSemantics>,
-    /// 命令文本（命令类工具才有；插件 `kind=ssh` 是渲染后的）。
-    command: Option<String>,
+    /// 命令类工具从参数里取得的命令文本。
+    command: Option<&'t str>,
     path: Option<&'t str>,
     path_write: PathWrite,
     plan: ResolvedDisposition,
@@ -480,11 +480,10 @@ impl ToolDispatcher {
             path_write,
             plan,
             auto_force_approval,
-        } = match self.resolve_call(tc, ctx).await {
+        } = match self.resolve_call(tc, ctx) {
             Ok(facts) => facts,
             Err(early) => return early,
         };
-        let command = command.as_deref();
         let declares_command = command.is_some();
         let effective_disposition = plan.effective_disposition;
 
@@ -606,7 +605,8 @@ impl ToolDispatcher {
     /// 单独提出来，是因为模型审批预取（[`Self::prefetch_approval`]）必须和真正
     /// 执行时**用同一套判据**决定「这条调用要不要过模型审批、拿什么去审」——
     /// 两边各写一份，迟早会出现「预取审了 A、执行时审的是 B」。
-    async fn resolve_call<'t>(
+    #[allow(clippy::result_large_err)]
+    fn resolve_call<'t>(
         &self,
         tc: &'t ToolCall,
         ctx: &ToolContext,
@@ -631,19 +631,12 @@ impl ToolDispatcher {
         }
         // 参数语义来自内置工具声明表（`tools/mod.rs` 的 BUILTIN_TOOLS_*）：
         // 哪个参数键是命令、哪个是路径、会不会写路径。
-        // 动态工具（skill / 插件 / MCP）没有条目 → 走通用路径。
+        // 动态工具（skill / MCP）没有条目 → 走通用路径。
         let semantics = self.registry.semantics(&tc.name);
-        // 命令文本有两个来源：内置工具从声明的参数键里取；动态工具（插件
-        // `kind=ssh`）的命令要先渲染模板才成型，所以问工具自己。
-        // 两个来源都没有，就不是命令类工具。
-        let command = match semantics
+        let command = semantics
             .and_then(|s| s.command_arg)
             .and_then(|key| tc.arguments.get(key))
-            .and_then(|v| v.as_str())
-        {
-            Some(c) => Some(c.to_string()),
-            None => tool.rendered_command(&tc.arguments, ctx).await,
-        };
+            .and_then(|v| v.as_str());
         let declares_command = command.is_some();
         let path = semantics
             .and_then(|s| s.path_arg)
@@ -656,7 +649,7 @@ impl ToolDispatcher {
             tc,
             tool.as_ref(),
             ctx,
-            command.as_deref(),
+            command,
             declares_command,
             path,
             path_write,
@@ -725,10 +718,10 @@ impl ToolDispatcher {
         let Some(approver) = self.approver.as_deref() else {
             return;
         };
-        let Ok(facts) = self.resolve_call(tc, ctx).await else {
+        let Ok(facts) = self.resolve_call(tc, ctx) else {
             return;
         };
-        let Some(command) = facts.command.as_deref() else {
+        let Some(command) = facts.command else {
             return;
         };
         if facts.tool.validate_arguments(&tc.arguments).is_err() {
@@ -760,7 +753,7 @@ impl ToolDispatcher {
     /// 纯提取自 `dispatch`（原 393-444 行）：参数就是原来的捕获变量，判定顺序、
     /// 档位文案与错误路径逐字节保持。
     #[allow(clippy::too_many_arguments)]
-    #[allow(clippy::result_large_err)] // 与 plugin_tool 同口径：DispatchResult 本身就大
+    #[allow(clippy::result_large_err)]
     fn resolve_call_disposition(
         &self,
         tc: &ToolCall,
@@ -799,7 +792,7 @@ impl ToolDispatcher {
         // 「请求审批」不抬高档位（它只让 Agent / Plan 下多问一次，见
         // `needs_human_confirmation` 的 `tool_level_asks`）；「强制审批」「直接拒绝」
         // 要进档位，Auto 的强制审批开关与 Deny 的短路才认得到它。
-        // 命令类工具（bash、插件 `kind=ssh`）不读这张表：它们的审批完全由命令规则与
+        // 命令类工具不读这张表：它们的审批完全由命令规则与
         // 命令确认方式决定，设置页里 bash 那一行是只读的、指向命令规则。
         if !declares_command {
             if let Some(level) = self.agent_settings.tool_approval_level(&tc.name) {
@@ -809,10 +802,7 @@ impl ToolDispatcher {
 
         // 直接拒绝：不执行、不弹窗，把原因回给模型（它得知道踩的是哪一步才改得回来）。
         //
-        // 判据是**最终档位**，不是"命令文本算出来的档位"：插件 manifest 里声明
-        // `Deny` 的工具（`kind=local` 没有命令文本）同样必须拦在这里。以前只看
-        // `command_decision`，那种工具会落到"需要确认"，于是弹窗上写着「直接拒绝」
-        // 却带着一个能批准它的按钮。
+        // 检查最终档位，确保不带命令文本的工具也能被拒绝。
         if effective_disposition == Disposition::Deny {
             let reason = command_decision
                 .as_ref()
@@ -1351,21 +1341,9 @@ fn protected_path_level(
 
 /// 一次工具调用的最终处置档位 —— **三个来源按严取一**。
 ///
-///   1. `command_disposition` —— 命令文本算出来的档位（内置工具的命令参数、插件
-///      `kind=ssh` 渲染出的命令；`None` = 这个工具没有命令文本）
+///   1. `command_disposition` —— 命令文本算出来的档位（没有命令时为 `None`）
 ///   2. `protected_path_write` —— 写路径类工具写到受保护路径 → 强制审批
-///   3. `declared` —— 工具自己声明的档位（插件 manifest 的 `riskLevel`、各工具实现）
-///
-/// 必须是**取最严**，不能是"有命令文本就用命令文本"：
-///
-/// - 插件对自己的命令最清楚，manifest 里声明 `ForceApproval` / `Deny` 是作者在提要求
-///   （两份插件文档都是这么承诺的）。以前命令文本会**顶掉**声明值，于是 `kind=ssh`
-///   工具声明的档位成了死代码 —— 关掉「逐条确认」后声明了强制审批的命令会静默执行。
-/// - 反过来声明 `Allow` 也压不住命令文本的判定：插件不能靠一句声明把自己的危险命令
-///   说成安全。
-///
-/// 抽成纯函数是为了能单测：`dispatch` 依赖 SSH 会话与 `AppHandle`，跑不起来，而这
-/// 里正是"声明的档位到底有没有被读"最容易悄悄退化的地方。
+///   3. `declared` —— 工具自己声明的档位
 pub(crate) fn resolve_disposition(
     command_disposition: Option<Disposition>,
     declared: Disposition,
@@ -1543,12 +1521,12 @@ pub(crate) fn rejection_message(reason: Option<&str>) -> String {
 /// （把 Auto 分支改回只看 `requires_default_approval`，这里会立刻变红）。
 ///
 /// 判据是**最终档位**（`resolve_disposition` 的产物），不是命令文本单独算出来的
-/// 那份：`command_decision` 的入参里没有插件 manifest 声明，所以「声明了强制审批
+/// 那份：`command_decision` 的入参里没有工具声明，所以「声明了强制审批
 /// + 命令文本只算放行」这种组合在 `d.requires_confirmation` 上是 `false`，只看它
 /// 就等于把声明整条丢掉。
 ///
 /// **Auto 默认不问，但可被 `auto_mode_force_approval` 打开一道窄门**：打开后只有
-/// `ForceApproval` 档（系统级命令、受保护路径、插件/MCP 声明）会征求人工确认；
+/// `ForceApproval` 档（系统级命令、受保护路径、工具声明）会征求人工确认；
 /// `Approval` / `Allow` 仍不弹。Plan 因未开审批而折成的 Auto **不继承**这道门
 /// （判据看调用方传入的原始模式，见函数内的 `was_auto`）。
 /// 不在这里的是 `Deny`：`dispatch` 在调用本函数之前已把「最终档位 = 直接拒绝」
@@ -2056,15 +2034,7 @@ mod tests {
         ));
     }
 
-    /// **回归：插件声明的强制审批曾被弹窗判定整条丢弃。**
-    ///
-    /// `decide_command` 的入参里没有 manifest 声明，所以声明了 `ForceApproval` 的插件
-    /// 工具算出来仍是「命令文本只算放行」；这里以前在 `Some(d)` 分支只看
-    /// `d.requires_confirmation`，于是 Agent 模式关掉「逐条确认」之后，那条声明的强制
-    /// 审批命令**不弹窗直接执行**（只有 `Deny` 靠更早的短路侥幸逃过）。这条测试打的
-    /// 就是那一跳：允许放行的命令判定 + 强制审批声明。
-    ///
-    /// Auto 下这条声明也**不**弹窗 —— 那是 Auto 的定义（全自主），不是这一跳的回归。
+    /// 只看命令文本会忽略工具自己声明的强制审批。
     #[test]
     fn declared_force_approval_reaches_the_prompt_in_agent_mode() {
         let mut s = default_settings();
@@ -2076,17 +2046,17 @@ mod tests {
         assert_eq!(d.disposition, Disposition::Allow, "命令文本算放行");
         assert!(!d.requires_confirmation, "命令文本本身不要求确认");
 
-        // 插件 manifest 声明 ForceApproval（`kind=ssh` 工具）→ 最终档位取严。
+        // 工具声明 ForceApproval，最终档位取严。
         let effective = resolve_disposition(Some(d.disposition), Disposition::ForceApproval, false);
         assert_eq!(effective, Disposition::ForceApproval);
 
         assert!(
             needs_human_confirmation(&AgentMode::Agent, Some(&d), effective, false, &s, false),
-            "Agent 下插件声明的强制审批必须弹窗"
+            "Agent 下工具声明的强制审批必须弹窗"
         );
         assert!(
             !needs_human_confirmation(&AgentMode::Auto, Some(&d), effective, false, &s, false),
-            "Auto 下插件声明的强制审批也不问"
+            "Auto 下工具声明的强制审批也不问"
         );
     }
 
@@ -2459,19 +2429,14 @@ mod tests {
 
     // ──────────── resolve_disposition：声明的档位必须被读到 ────────────
 
-    /// **回归：插件 `kind=ssh` 声明的档位曾被命令文本顶掉。**
-    ///
-    /// `rendered_command()` 对所有 ssh 工具返回 `Some(渲染后的命令)`，于是
-    /// "有命令文本"这一支恒成立、`tool.disposition()` 再也不被读 —— manifest 里
-    /// 声明 `ForceApproval` 的工具在关掉「逐条确认」后会静默执行。两个来源取严
-    /// 才把它救回来。
+    /// 工具声明的档位是下限。
     #[test]
     fn a_declared_force_approval_survives_a_benign_command() {
         // 命令文本只算到 Allow（`top -bn1` 是只读查询），声明是强制审批 → 取强制审批。
         assert_eq!(
             resolve_disposition(Some(Disposition::Allow), Disposition::ForceApproval, false),
             Disposition::ForceApproval,
-            "插件声明的强制审批不能被命令文本顶掉"
+            "工具声明的强制审批不能被命令文本顶掉"
         );
         // 声明 Deny 同理（文档承诺「不执行」）。
         assert_eq!(
@@ -2480,8 +2445,7 @@ mod tests {
         );
     }
 
-    /// 反过来：声明 `Allow` 压不住命令文本里的灾难判定 —— 插件不能靠声明把自己
-    /// 的危险命令说成安全。
+    /// 工具声明 Allow 不能降低命令文本的风险判定。
     #[test]
     fn a_declared_allow_cannot_downgrade_the_command_text() {
         assert_eq!(

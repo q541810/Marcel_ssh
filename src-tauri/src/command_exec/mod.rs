@@ -3,7 +3,7 @@
 //! 分层架构（借鉴「组合优于继承」的语音系统设计）：
 //!
 //! ```text
-//! 调用方（commands/ssh.rs、commands/sftp.rs、ToolContext、plugin_api.rs）
+//! 调用方（commands/ssh.rs、commands/sftp.rs、ToolContext）
 //!    │  构造 CommandTicket —— 只声明意图（哪个会话、什么命令、怎么展示、
 //!    │  超时多久、是否可取消、是否流式）
 //!    ▼

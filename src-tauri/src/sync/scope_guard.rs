@@ -92,11 +92,6 @@ fn settings_sample() -> Value {
     exp_obj.insert("enabledTools".into(), serde_json::json!(["shell"]));
     exp_obj.insert("disabledTools".into(), serde_json::json!([]));
     obj.insert("customProtectedPaths".into(), serde_json::json!(["/etc"]));
-    obj.insert("disabledPlugins".into(), serde_json::json!(["p1"]));
-    obj.insert(
-        "authorizedCapabilities".into(),
-        serde_json::json!(["ssh.list"]),
-    );
     obj.insert(
         "workspaceLayout".into(),
         serde_json::json!({"sizes": [1, 2], "activeTab": "files"}),

@@ -134,7 +134,7 @@ describe('virtual message row model', () => {
   });
 
   it.each([3, 5, 12])('groups all %i mixed tools across sequential dispatches in history and live view', (count) => {
-    const names = ['bash', 'write_file', 'create_plan', 'update_plan_item', 'mcp.custom', 'plugin.custom'];
+    const names = ['bash', 'write_file', 'create_plan', 'update_plan_item', 'mcp.custom', 'read_file'];
     const history = Array.from({ length: count }, (_, i) => [
       { ...message(`dispatch${i}`), content: '', reasoningContent: 'archived thought',
         toolCalls: [{ id: `call${i}`, name: names[i % names.length], arguments: {}, disposition: 'Allow' as const }] },

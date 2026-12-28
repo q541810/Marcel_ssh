@@ -353,7 +353,7 @@ fn scripted_production_loop_view_image_roundtrip() {
             .ssh_manager
             .register_loopback_sftp_session(CARD_SESSION, move || file.clone(), Default::default())
             .await;
-        let (events, listener) = capture_events(&app);
+        let events = crate::record_test_events(app.handle());
         let manager = AgentManager::new(state.clone());
         let db = &state.conversation_db;
         let id = db
@@ -469,7 +469,6 @@ fn scripted_production_loop_view_image_roundtrip() {
         db.delete_conversation(&id).unwrap();
         assert!(crate::image_store::read_image_bytes(&paths[0]).is_err());
         assert!(!responses(true).to_string().contains("data:image"));
-        app.unlisten(listener);
     });
     drop(runtime);
     #[allow(deprecated)]

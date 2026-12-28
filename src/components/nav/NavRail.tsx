@@ -9,23 +9,11 @@ import {
   selectUnreadErrorCount,
 } from '@/stores/transferStore';
 import { registerTransferTarget } from '@/stores/transferFlyAnimation';
-import type { ViewIcon } from '@/lib/types';
 import { WORKSPACE_LAYOUT_LIMITS } from '@/lib/workspaceLayout';
 
 interface Props {
   activeId: string;
   onChange: (id: string) => void;
-}
-
-function renderIcon(icon: ViewIcon): ReactNode {
-  if (icon.kind === 'react') return icon.node;
-  if (icon.kind === 'svg') {
-    return <img src={icon.path} alt="" className="w-5 h-5" />;
-  }
-  if (icon.kind === 'img') {
-    return <img src={icon.src} alt="" className="w-5 h-5" />;
-  }
-  return null;
 }
 
 function NavButton({
@@ -98,7 +86,7 @@ export default function NavRail({ activeId, onChange }: Props) {
           <NavButton
             key={p.id}
             title={p.title}
-            icon={renderIcon(p.icon)}
+            icon={p.icon}
             active={activeId === p.id}
             onClick={() => onChange(p.id)}
           />
@@ -124,7 +112,7 @@ export default function NavRail({ activeId, onChange }: Props) {
           <NavButton
             key={p.id}
             title={p.title}
-            icon={renderIcon(p.icon)}
+            icon={p.icon}
             active={activeId === p.id}
             onClick={() => onChange(p.id)}
           />

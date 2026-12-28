@@ -21,7 +21,6 @@
 //! | 子agent 派发 | `templates/agent/子agent.hbs` | 注册了声明 `Subagent` 段的工具（当前是 `subagent`）；其中「web_search 噪音大、默认派子agent」一段另需 `WebSearch` 在册且搜索方式非 API（`WebSearchNoisy` 标记，`manager` 按设置插入） | system prompt |
 //! | 用户附加指令 | `templates/agent/用户指令.hbs` | 设置为非空（上限 2000 字） | system prompt |
 //! | 长期记忆 | `templates/agent/记忆.hbs`（含 partial `templates/memory/记忆准则.hbs`） | 记忆开启：主 agent 恒注入（会话冻结快照）；子 agent 只读版、且有条目才注入 | system prompt（`memory::inject` 渲染，经 `AgentPromptVars.memory_section` 原样拼入） |
-//! | 插件扩展指令 | `templates/agent/插件指令.hbs` | 有插件 `systemPromptSection` | system prompt |
 //! | 记忆复盘 | `templates/memory/复盘.hbs`（含 `记忆准则`） | 后台复盘开启且一段对话告一段落 | 复盘专用 LLM 调用（`memory::reflect`） |
 //! | 记忆整理助手 | `templates/memory/整理助手.hbs`（含 `记忆准则`） | 记忆管理页对话框 | 整理助手专用 LLM 调用（`memory::assistant`） |
 //! | 压缩前言 / 压缩指令 | `templates/context/压缩前言.hbs`、`压缩指令.hbs` | 每次上下文压缩 | 摘要专用 LLM 调用（带常规请求同一份 tools schema） |
@@ -47,7 +46,6 @@
 //! 不在此表的模型可见文本，各有其归属，别往这里搬：
 //! 工具怎么用 → 各工具自己的 `description()`（`agent/tools/*.rs`）；
 //! 技能正文 → `builtin_skills/*.md`，调用 `skill_*` 工具时才进上下文（渐进披露）；
-//! 插件工具描述 → 插件 `plugin.json`；
 //! 运行时状态消息（后台作业结算/超时提醒、plan 上下文、工具结果与错误）→ 随触发点就近留在 Rust，
 //! 它们带插值、每轮重建，不是行为规则，搬进模板只会更难维护。
 //!
@@ -123,7 +121,6 @@ use crate::error::AppError;
 pub(crate) struct AgentPromptVars {
     pub session_id: String,
     pub user_prompt: String,
-    pub plugin_sections: Vec<String>,
     /// 已渲染好的「长期记忆」段（`memory::inject` 产出，主任务是会话冻结快照）。
     /// 空串 = 不注入（记忆关闭 / 子 agent 无可读条目）。
     pub memory_section: String,
@@ -188,13 +185,11 @@ impl TemplateManager {
         extra_sections: &[String],
     ) -> Result<String, AppError> {
         let reg = crate::prompts::agent_registry();
-        let plugin_joined = vars.plugin_sections.join("\n\n");
         let plan_mode = *mode == AgentMode::Plan;
         let ctx = json!({
             "session_id": &vars.session_id,
             "android": cfg!(target_os="android"),
             "user_prompt": &vars.user_prompt,
-            "plugin_sections": plugin_joined,
             // 「运行模式」段的当前档声明；Plan 留空（规划模式段自己声明）。
             "current_mode": match mode {
                 AgentMode::Plan => "",
@@ -257,9 +252,6 @@ impl TemplateManager {
         if !vars.memory_section.trim().is_empty() {
             parts.push(vars.memory_section.clone());
         }
-        if !vars.plugin_sections.is_empty() {
-            parts.push(render("插件指令"));
-        }
 
         // 段间分隔统一在这里生成：模板文件首尾的空行不参与语义，渲染失败的
         // 空段也不会留下空档。这样就不存在“少留一个空行两段粘在一起”这种
@@ -271,7 +263,6 @@ impl TemplateManager {
             .collect::<Vec<_>>()
             .join("\n\n"))
     }
-
 }
 
 #[cfg(test)]
@@ -342,7 +333,6 @@ mod tests {
         let vars = AgentPromptVars {
             session_id: "session-1".into(),
             user_prompt: String::new(),
-            plugin_sections: vec![],
             memory_section: String::new(),
         };
         let prompt = build(&vars, false, &[], false);
@@ -350,7 +340,6 @@ mod tests {
         assert!(!prompt.contains("web_search"));
         assert!(!prompt.contains("http_get"));
         assert!(!prompt.contains("skill_"));
-        assert!(!prompt.contains("插件扩展指令"));
         assert!(!prompt.contains("Plan 模式"));
         assert!(!prompt.contains("子agent 派发"));
     }
@@ -360,7 +349,6 @@ mod tests {
         let vars = AgentPromptVars {
             session_id: "s1".into(),
             user_prompt: String::new(),
-            plugin_sections: vec![],
             memory_section: String::new(),
         };
         let prompt = build(
@@ -381,7 +369,6 @@ mod tests {
         let vars = AgentPromptVars {
             session_id: "s1".into(),
             user_prompt: String::new(),
-            plugin_sections: vec![],
             memory_section: String::new(),
         };
         for audience in [
@@ -413,7 +400,6 @@ mod tests {
         let vars = AgentPromptVars {
             session_id: "s1".into(),
             user_prompt: String::new(),
-            plugin_sections: vec![],
             memory_section: String::new(),
         };
         let prompt = build(&vars, false, &[], true);
@@ -428,7 +414,6 @@ mod tests {
         let vars = AgentPromptVars {
             session_id: "s1".into(),
             user_prompt: String::new(),
-            plugin_sections: vec![],
             memory_section: String::new(),
         };
         let prompt = build(&vars, false, &[], false);
@@ -444,7 +429,6 @@ mod tests {
         let vars = AgentPromptVars {
             session_id: "s1".into(),
             user_prompt: String::new(),
-            plugin_sections: vec![],
             memory_section: String::new(),
         };
 
@@ -483,7 +467,6 @@ mod tests {
         let vars = AgentPromptVars {
             session_id: "s1".into(),
             user_prompt: String::new(),
-            plugin_sections: vec![],
             memory_section: String::new(),
         };
         let prompt = build(&vars, false, &[], false);
@@ -520,7 +503,6 @@ mod tests {
         let vars = AgentPromptVars {
             session_id: "s1".into(),
             user_prompt: String::new(),
-            plugin_sections: vec![],
             memory_section: String::new(),
         };
 
@@ -550,7 +532,6 @@ mod tests {
         let vars = AgentPromptVars {
             session_id: "s1".into(),
             user_prompt: String::new(),
-            plugin_sections: vec![],
             memory_section: String::new(),
         };
 
@@ -586,7 +567,6 @@ mod tests {
         let vars = AgentPromptVars {
             session_id: "s1".into(),
             user_prompt: String::new(),
-            plugin_sections: vec![],
             memory_section: String::new(),
         };
 
@@ -619,7 +599,6 @@ mod tests {
         let vars = AgentPromptVars {
             session_id: "s1".into(),
             user_prompt: "USER_MARKER".into(),
-            plugin_sections: vec!["PLUGIN_MARKER".into()],
             memory_section: String::new(),
         };
         let minimal = build(&vars, false, &[], false);
@@ -825,7 +804,6 @@ mod tests {
         let vars = AgentPromptVars {
             session_id: "s1".into(),
             user_prompt: String::new(),
-            plugin_sections: vec![],
             memory_section: String::new(),
         };
         let prompt = build(
@@ -851,7 +829,6 @@ mod tests {
         let vars = AgentPromptVars {
             session_id: "s1".into(),
             user_prompt: String::new(),
-            plugin_sections: vec![],
             memory_section: String::new(),
         };
         // API 模式：有 web_search，但没有噪音标记。
@@ -878,7 +855,6 @@ mod tests {
         let vars = AgentPromptVars {
             session_id: "s1".into(),
             user_prompt: String::new(),
-            plugin_sections: vec![],
             memory_section: String::new(),
         };
         let prompt = build(&vars, false, &[], false);
@@ -886,62 +862,10 @@ mod tests {
     }
 
     #[test]
-    fn prompt_with_empty_plugin_sections_omits_section() {
-        let vars = AgentPromptVars {
-            session_id: "s1".into(),
-            user_prompt: String::new(),
-            plugin_sections: vec![],
-            memory_section: String::new(),
-        };
-        let prompt = build(&vars, false, &[], false);
-        assert!(!prompt.contains("插件扩展指令"));
-    }
-
-    #[test]
-    fn prompt_appends_single_plugin_section() {
-        let vars = AgentPromptVars {
-            session_id: "s1".into(),
-            user_prompt: String::new(),
-            plugin_sections: vec!["记住用户偏好".into()],
-            memory_section: String::new(),
-        };
-        let prompt = build(&vars, false, &[], false);
-        assert!(prompt.contains("插件扩展指令"));
-        assert!(prompt.contains("记住用户偏好"));
-    }
-
-    #[test]
-    fn prompt_appends_multiple_plugin_sections_separated_by_blank_line() {
-        let vars = AgentPromptVars {
-            session_id: "s1".into(),
-            user_prompt: String::new(),
-            plugin_sections: vec!["插件A 指令".into(), "插件B 指令".into()],
-            memory_section: String::new(),
-        };
-        let prompt = build(&vars, false, &[], false);
-        assert!(prompt.contains("插件A 指令\n\n插件B 指令"));
-    }
-
-    #[test]
-    fn prompt_plugin_section_appears_after_user_section() {
-        let vars = AgentPromptVars {
-            session_id: "s1".into(),
-            user_prompt: "USER_MARKER".into(),
-            plugin_sections: vec!["PLUGIN_MARKER".into()],
-            memory_section: String::new(),
-        };
-        let prompt = build(&vars, false, &[], false);
-        let user_pos = prompt.find("USER_MARKER").unwrap();
-        let plugin_pos = prompt.find("PLUGIN_MARKER").unwrap();
-        assert!(user_pos < plugin_pos);
-    }
-
-    #[test]
     fn prompt_extra_sections_are_composed_into_output() {
         let vars = AgentPromptVars {
             session_id: "s1".into(),
             user_prompt: String::new(),
-            plugin_sections: vec![],
             memory_section: String::new(),
         };
         let extras = vec!["EXTRA_MARKER_A".to_string(), "EXTRA_MARKER_B".to_string()];
@@ -1090,14 +1014,13 @@ mod tests {
         let vars = AgentPromptVars {
             session_id: "s<1>&\"'".into(),
             user_prompt: SPECIAL.into(),
-            plugin_sections: vec![SPECIAL.into()],
             memory_section: String::new(),
         };
         let prompt = build(&vars, false, &[], false);
         assert_eq!(
             prompt.matches(SPECIAL).count(),
-            2,
-            "用户指令与插件指令里的特殊字符应原样保留"
+            1,
+            "用户指令里的特殊字符应原样保留"
         );
         assert!(!prompt.contains("&lt;") && !prompt.contains("&quot;"));
         assert!(!prompt.contains("&#x27;") && !prompt.contains("&#x3D;"));
@@ -1120,7 +1043,7 @@ mod tests {
         let b = crate::prompts::agent_registry() as *const _;
         assert_eq!(a, b, "注册表必须是进程级单例");
         let fresh = crate::prompts::build_agent_registry();
-        let ctx = json!({ "session_id": "s", "user_prompt": "p", "plugin_sections": "" });
+        let ctx = json!({ "session_id": "s", "user_prompt": "p" });
         for name in ["角色", "沟通", "多机"] {
             let from_cache = crate::prompts::agent_registry()
                 .render(name, &ctx)

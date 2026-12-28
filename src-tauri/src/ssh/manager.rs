@@ -910,7 +910,7 @@ impl SshManager {
 
     /// List active session IDs（用户可见的会话）。
     ///
-    /// **不含无头会话**（MCP 无头连接、跨设备同步的 SFTP 连接）：这个列表是前端与插件 API
+    /// **不含无头会话**（MCP 无头连接、跨设备同步的 SFTP 连接）：这个列表是前端
     /// 回答「现在开着哪些终端」用的，后台连接不该混进去。要看全部连接用 `get_connection`
     /// 按 id 查，或 `sessions_for_connection`。
     pub async fn list_sessions(&self) -> Vec<String> {
@@ -1900,8 +1900,7 @@ mod shared_sftp_tests {
         );
     }
 
-    /// 对外的会话列表（前端 / 插件 API 用）不含无头会话：跨设备同步的 SFTP 连接、MCP 无头连接
-    /// 都是后台连接，混进「现在开着哪些终端」只会误导插件的 `session.active`。
+    /// 只列出有终端的会话，隐藏同步和 MCP 建立的后台连接。
     /// 无头会话本身仍然在册，按 id 取连接照常可用（同步的 SFTP 读写靠它）。
     #[tokio::test]
     async fn list_sessions_hides_headless_sessions_but_keeps_them_registered() {

@@ -57,7 +57,7 @@ describe('settingsNavigation', () => {
     expect(allSections).toContain('settings-transfer');
     expect(allSections).toContain('settings-about');
     expect(allSections).toContain('settings-agent-limits');
-    expect(allSections).toContain('settings-plugins');
+    expect(SETTINGS_CATEGORY_SECTIONS.tools).toEqual(['settings-experimental', 'settings-mcp-server']);
   });
 
   it('Agent 页顺序：安全与审批 → 用户附加指令 → 执行限制', () => {

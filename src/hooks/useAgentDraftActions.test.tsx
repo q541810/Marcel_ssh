@@ -20,7 +20,6 @@ const mocks = vi.hoisted(() => ({
     vi.fn<typeof import("@/lib/tauri").agentDeleteConversation>(),
   compress: vi.fn(),
   revoke: vi.fn(),
-  onSend: vi.fn(),
   onRollback: vi.fn(),
 }));
 
@@ -115,7 +114,6 @@ function Harness({ scope }: { scope: Scope }) {
     ...scope,
     canInteract: true,
     userJustSentRef,
-    onSend: mocks.onSend,
     onRollback: mocks.onRollback,
   });
   latest = { actions, attachments, userJustSentRef };
@@ -322,7 +320,6 @@ describe("useAgentDraftActions 的异步归属与恢复", () => {
     expect(latest.actions.sending).toBe(false);
     expect(latest.userJustSentRef.current).toBe(false);
     expect(mocks.revoke).not.toHaveBeenCalled();
-    expect(mocks.onSend).toHaveBeenCalledOnce();
   });
 
   it("发送等待期间切换会话，失败只恢复到发起发送的 owner", async () => {

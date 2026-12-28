@@ -313,7 +313,7 @@ describe('FileManagerPanel 目录记忆', () => {
     await flush();
     expect(host.textContent).toContain('inner.txt');
 
-    // 每切一次目录就 settings.update 会序列化 + fsync + 重扫插件目录 + 广播设置变更。
+    // 每切一次目录就 settings.update 会序列化 + fsync + 广播设置变更。
     expect(mocks.settingsUpdate).not.toHaveBeenCalled();
     const stored = JSON.parse(
       localStorage.getItem(FILE_MANAGER_PATH_MEMORY_STORAGE_KEY) ?? '{}',

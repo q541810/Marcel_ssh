@@ -25,8 +25,6 @@ use super::core::{ItemFilter, Scope, ScopeRules};
 /// - `fileManagerPath` `fileManagerPaths`：文件管理器记住的目录（旧版遗留，只读兜底）；
 /// - `hasCompletedOnboarding`：引导走到哪了是这台设备的事；
 /// - `updateMode` `autoUpdate`：更新方式（桌面静默安装 / 手机下载安装器）两端语义不同，各自决定；
-/// - `disabledPlugins` `authorizedCapabilities` `disableAllInjections`：插件本体在各设备分别安装，
-///   启停与授权、「安全模式」都只对本机的插件有意义；
 /// - `llmConfig`：旧版单配置遗留，迁移后恒为空；
 /// - `mobileBackgroundSettings`：Android 前台服务保活（耗电、常驻通知），**每台设备自己决定**
 ///   （代码注释明确写着「设备本地行为」；两部手机不该因为其中一部打开了保活而互相影响）；
@@ -53,9 +51,6 @@ pub static SETTINGS_RULES: ScopeRules = ScopeRules {
         ("hasCompletedOnboarding", Scope::Local),
         ("updateMode", Scope::Local),
         ("autoUpdate", Scope::Local),
-        ("disabledPlugins", Scope::Local),
-        ("authorizedCapabilities", Scope::Local),
-        ("disableAllInjections", Scope::Local),
         ("llmConfig", Scope::Local),
         ("mobileBackgroundSettings", Scope::Local),
         ("mobileTabAfterConnect", Scope::Local),

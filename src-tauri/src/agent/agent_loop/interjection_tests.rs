@@ -85,7 +85,7 @@ async fn exercise(app: &tauri::App<tauri::Wry>, dir: &Path) {
             let _ = tx.send(id.into());
         }
     });
-    let (events, event_listener) = capture_events(app);
+    let events = crate::record_test_events(app.handle());
     let create = || {
         state
             .conversation_db
@@ -288,5 +288,4 @@ async fn exercise(app: &tauri::App<tauri::Wry>, dir: &Path) {
     ));
     assert!(change("limit", "at-limit", false).await.unwrap());
     app.unlisten(listener);
-    app.unlisten(event_listener);
 }

@@ -158,9 +158,6 @@ const DEFAULT_SETTINGS: AppSettings = {
   customRiskRules: defaultCustomRiskRules(),
   commandTimeoutSecs: 180,
   hasCompletedOnboarding: false,
-  disabledPlugins: [],
-  authorizedCapabilities: {},
-  disableAllInjections: false,
 };
 
 interface SettingsState {

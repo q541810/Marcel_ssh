@@ -10,22 +10,11 @@ pub mod fonts;
 pub mod job;
 pub mod keychain;
 pub mod linux;
-pub mod market;
 pub mod mcp;
 /// MCP **server**（对外服务）的设置命令，与上面的 `mcp`（client）方向相反。
 /// 桌面与 Android 共用（Android 只有 HTTP 接入，stdio 配置不提供）。
 pub mod mcp_server;
 pub mod memory;
-pub mod plugin;
-pub mod plugin_api;
-pub mod plugin_fs;
-pub mod plugin_http;
-pub mod plugin_install;
-pub mod plugin_menu;
-pub mod plugin_notification;
-pub mod plugin_uri;
-pub mod plugin_webview;
-pub mod plugin_window;
 pub mod port_forward;
 pub mod quick_command;
 pub mod settings;

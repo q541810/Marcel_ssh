@@ -18,7 +18,7 @@
 //! GUI 连接同一条路，带 PTY），主机密钥照常校验（调度器把靶机指纹交进来预先登记）。
 //! 刻意不同的只有三处，每处都是「评测环境里没有真人、没有用户本机」的直接后果：
 //!
-//! 1. **配置是全新的空目录**：没有用户的长期记忆、附加指令、插件、技能、MCP。
+//! 1. **配置是全新的空目录**：没有用户的长期记忆、附加指令、技能、MCP。
 //!    否则测出来的是某个人的个人配置，不是这个版本。要测某项设置，用 job 的
 //!    `settingsPatch` 显式打开。
 //! 2. **审批与提问自动应答**：所有「等用户回应」都经 `AgentInteractionManager`
@@ -416,7 +416,6 @@ async fn eval_state(
         task_cancel: Default::default(),
         upload_cancel: Default::default(),
         download_cancel: Default::default(),
-        plugin_install_cancel: Default::default(),
         skill_import_cancel: Default::default(),
         conversation_activity: Default::default(),
         command_exec,
@@ -424,7 +423,6 @@ async fn eval_state(
         sysopen_watchers: Default::default(),
         sysopen_active_paths: Default::default(),
         settings_warning: Arc::new(RwLock::new(None)),
-        plugin_registry: crate::plugins::registry::new_shared(),
         multi_host_targets: Default::default(),
         agent_transfer_mutex: Default::default(),
         agent_transfer_by_task: Default::default(),
@@ -737,15 +735,7 @@ fn run_job() {
             }
         };
 
-        // 事件总线镜像：数流事件类型（同 scripted_tests 的订阅方式）。
-        let events: Arc<Mutex<Vec<Value>>> = Arc::default();
-        let captured = events.clone();
-        crate::set_plugin_event_subscribers(1);
-        let event_listener = app.listen("plugin://events", move |event| {
-            if let Ok(value) = serde_json::from_str::<Value>(event.payload()) {
-                captured.lock().push(value);
-            }
-        });
+        let events = crate::record_test_events(app.handle());
 
         // 交互事件进通道，由一个任务按序应答（listener 回调里不做阻塞操作）。
         let (tx, mut rx) = mpsc::unbounded_channel::<Value>();
@@ -858,7 +848,6 @@ fn run_job() {
         }
 
         app.unlisten(interaction_listener);
-        app.unlisten(event_listener);
         responder.abort();
         let _ = state.ssh_manager.disconnect(&session_id).await;
     });

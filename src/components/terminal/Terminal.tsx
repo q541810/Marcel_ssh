@@ -1,11 +1,10 @@
-import { useRef, useEffect, useLayoutEffect, useState, useMemo } from 'react';
+import { useRef, useEffect, useLayoutEffect, useState } from 'react';
 import { MonoBanner } from '@/components/layout/MonoWorkspace';
 import { sshSendInput } from '@/lib/tauri';
-import { BOTTOM_TABS, DEFAULT_TERMINAL_COLORS, type BottomTab } from '@/lib/constants';
+import { DEFAULT_TERMINAL_COLORS } from '@/lib/constants';
 import { buildTerminalFontFamily } from '@/lib/terminalFont';
 import { useSettingsStore } from '@/stores/settingsStore';
 import { useSessionStore } from '@/stores/sessionStore';
-import { useViewStore, byMount } from '@/stores/viewStore';
 import QuickCommandPanel from './QuickCommandPanel';
 import ProcessPanel from './ProcessPanel';
 import NetworkPanel from './NetworkPanel';
@@ -14,8 +13,6 @@ import PortForwardPanel from './PortForwardPanel';
 import FileManagerPanel from '../sftp/FileManagerPanel';
 import BottomTabBar from './BottomTabBar';
 import PasteConfirmDialog from './PasteConfirmDialog';
-import PluginWebviewSlot from '@/plugins/PluginWebviewSlot';
-import { usePluginStore } from '@/stores/pluginStore';
 import { useClipboardHandler } from '@/hooks/useClipboardHandler';
 import { useTerminalBottomPanel } from './useTerminalBottomPanel';
 import { terminalInstanceManager } from './TerminalInstanceManager';
@@ -63,30 +60,6 @@ export default function Terminal() {
   } = useTerminalBottomPanel();
 
   const { handleCopy } = useClipboardHandler();
-
-  const providers = useViewStore((s) => s.providers);
-  const pluginRefreshKey = usePluginStore((s) => s.refreshKey);
-  const pluginBottomProviders = useMemo(() => byMount(providers, 'bottom'), [providers]);
-  const pluginBottomTabs: BottomTab[] = useMemo(
-    () =>
-      pluginBottomProviders.map((p) => ({
-        id: `plugin:${p.id}`,
-        icon: 'M12 2L2 7l10 5 10-5-10-5zM2 17l10 5 10-5M2 12l10 5 10-5',
-        label: p.title,
-      })),
-    [pluginBottomProviders],
-  );
-  const allTabs = useMemo(() => [...BOTTOM_TABS, ...pluginBottomTabs], [pluginBottomTabs]);
-  const activePluginView = useMemo(
-    () => pluginBottomProviders.find((p) => `plugin:${p.id}` === activeTab) ?? null,
-    [pluginBottomProviders, activeTab],
-  );
-
-  useEffect(() => {
-    if (activeTab?.startsWith('plugin:') && !activePluginView) {
-      setActiveTab(null);
-    }
-  }, [activeTab, activePluginView, setActiveTab]);
 
   const fontSize = preview?.fontSize ?? storeSettings.fontSize;
   const fontFamily = preview?.fontFamily ?? storeSettings.fontFamily;
@@ -388,12 +361,9 @@ export default function Terminal() {
                   connectionKey={activeSession.configId ?? activeSession.connectionId}
                 />
               )}
-              {activePluginView && activeTab === `plugin:${activePluginView.id}` && (
-                <PluginWebviewSlot key={`${activePluginView.id}-${pluginRefreshKey}`} provider={activePluginView} />
-              )}
             </div>
           </div>
-          <BottomTabBar activeTab={activeTab} onTabChange={setActiveTab} tabs={allTabs} />
+          <BottomTabBar activeTab={activeTab} onTabChange={setActiveTab} />
         </div>
       )}
 

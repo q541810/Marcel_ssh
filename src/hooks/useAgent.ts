@@ -1,10 +1,9 @@
-import { useCallback, useEffect, useMemo } from 'react';
+import { useCallback, useMemo } from 'react';
 import { useShallow } from 'zustand/react/shallow';
 import { useTaskStore, type StartTaskOptions } from '@/stores/taskStore';
 import { useConversationStore } from '@/stores/conversationStore';
 import { useSessionStore } from '@/stores/sessionStore';
 import { draftConversationIdFor, draftKeyFor, EMPTY_DRAFT, useAgentDraftStore } from '@/stores/agentDraftStore';
-import { bus } from '@/plugins/injection/bus';
 import { isTaskBusy } from '@/lib/agentStatus';
 import { conversationUsageView } from '@/lib/tokenUsage';
 import { getErrorMessage } from '@/lib/errors';
@@ -84,16 +83,6 @@ export function useAgent({ subscribeMessages = true, subscribeDraft = true } = {
 
   const isRunning = activeTask ? isTaskBusy(activeTask.status) : false;
   const isStopping = isRunning && activeTask?.stopping === true;
-
-  // ── Plugin agent-activity bridge ─────────────────────────────────────
-  // Emits `ui://agent-activity` (running bool only — never task content) so
-  // plugins (e.g. a desktop pet) can mirror the main UI's run indicator
-  // (the red stop button). Same source as the button: task status is
-  // non-terminal (planning / executing / waiting_approval). Fires on
-  // mount and whenever the running state changes.
-  useEffect(() => {
-    bus.emit('ui://agent-activity', { running: isRunning });
-  }, [isRunning]);
 
   const sendPrompt = useCallback(
     async (

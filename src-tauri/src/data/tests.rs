@@ -118,7 +118,6 @@ fn registry_snapshot_pins_paths_and_tiers() {
         (JobLedger, "jobs.json", File, Local, BaseDir::Config),
         (JobsTemp, "jobs_temp", Dir, Local, BaseDir::Config),
         (LocalCommand, "local_command", Dir, Local, BaseDir::Config),
-        (Plugins, "plugins", Dir, Local, BaseDir::Config),
         (Previews, "marcel-previews", Dir, Local, BaseDir::AppData),
         (SysopenTemp, "marcel-sysopen", Dir, Local, BaseDir::AppData),
         (UpdateCache, "update", Dir, Local, BaseDir::AppCache),
@@ -235,7 +234,7 @@ const BASE_DIR_NAMES: &[&str] = &[
 
 /// 临时目录下的**固定名字**位置：`temp_dir().join("…")`，字面量紧跟着括号。
 ///
-/// 带 `format!` 的唯一名（压缩暂存、拖拽中转、插件解压）每次运行都是新目录、用完即弃，
+/// 带 `format!` 的唯一名（压缩暂存、拖拽中转）每次运行都是新目录、用完即弃，
 /// 不算落盘位置；固定名字会跨次运行留存，和配置目录里的一份数据没有区别，同样要有人认领。
 const TEMP_DIR_FIXED_NAME_PATTERNS: &[&str] = &["temp_dir().join(\"", "temp_dir.join(\""];
 
@@ -514,7 +513,7 @@ fn census_detector_catches_the_usual_forms() {
     );
     // 经 state / 别的前缀
     assert_eq!(
-        find_violations("let a = 1;\nlet p = state.config_dir.join(\"plugins\");"),
+        find_violations("let a = 1;\nlet p = state.config_dir.join(\"example\");"),
         vec![2]
     );
     // 方法形态（`app_config_dir()` 里含 `config_dir()`）

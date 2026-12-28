@@ -11,7 +11,6 @@
 //! [`ToolContext`] and the rest is pure logic.
 
 use std::collections::HashMap;
-use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -47,7 +46,6 @@ pub mod local_file_ops;
 // 桌面走本机文件系统。Android 只经绑定的 Linux 通道或系统文档选择器。
 #[cfg(desktop)]
 pub mod local_fs;
-pub mod local_handlers;
 // 本机子 agent 的派发工具只在本机环境可用时提供。
 #[cfg(any(desktop, target_os = "android"))]
 pub mod local_subagent;
@@ -55,7 +53,6 @@ pub mod mcp;
 pub mod memory;
 pub mod open_cloud_page;
 pub mod plan;
-pub mod plugin_tool;
 pub mod question;
 pub mod render_html;
 pub mod search;
@@ -71,27 +68,6 @@ pub mod web_result;
 pub mod web_search;
 
 // ───────────────────────── Public types ─────────────────────────
-
-/// A kernel-registered local handler invoked by plugin tools that declare
-/// `kind: "local"`. Implementations live in [`local_handlers`] and are
-/// registered once at app startup; plugins reference them by name (e.g.
-/// `"fs.read"`, `"fs.append"`) without being able to register their own.
-///
-/// The handler receives the tool parameters (already substituted with
-/// context variables) and the live [`ToolContext`]. It returns a JSON
-/// value that [`PluginAgentTool`] wraps into a [`ToolOutput`].
-///
-/// Capability checks happen *before* the handler is called (in
-/// [`PluginAgentTool::execute`]), so the handler itself can assume the
-/// calling plugin has declared the required capability.
-#[async_trait]
-pub trait LocalHandler: Send + Sync {
-    async fn call(
-        &self,
-        params: serde_json::Value,
-        ctx: &ToolContext,
-    ) -> Result<serde_json::Value, AppError>;
-}
 
 /// Output from a tool execution.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -150,9 +126,6 @@ pub struct ToolContext {
     pub ssh: SshManager,
     pub session_id: String,
     pub app_handle: AppHandle,
-    /// Application config directory. Used by local handlers (e.g. `fs.read`)
-    /// to resolve plugin-relative paths.
-    pub config_dir: PathBuf,
     pub tool_call_id: Option<String>,
     pub event_name: Option<String>,
     /// 当前所属的 agent task id（agent_loop 构造时注入）。
@@ -161,9 +134,6 @@ pub struct ToolContext {
     /// 可选的安全策略：设置后，需要风险评估的工具（如 `bash`）遵循它，
     /// 而不是回落到 [`crate::agent::risk::RiskAssessor::default`]。
     pub policy: Option<Arc<crate::agent::risk::SecurityPolicy>>,
-    /// Kernel-registered local handlers, keyed by name (e.g. `"fs.read"`).
-    /// Shared via `Arc` so the context can be cloned cheaply per tool call.
-    pub local_handlers: Arc<HashMap<String, Arc<dyn LocalHandler>>>,
     /// 命令执行统一管理器。生产路径由 agent_loop 注入；所有 exec* 辅助
     /// 方法优先经它执行（登记记录 + 断连级联取消 + 后台作业）。仅测试
     /// 场景为 None（回退到 SshManager 兼容 shim，行为一致但不登记）。
@@ -326,12 +296,10 @@ impl ToolContext {
             ssh,
             session_id: session_id.into(),
             app_handle,
-            config_dir: PathBuf::new(),
             tool_call_id: None,
             event_name: None,
             task_id: None,
             policy: None,
-            local_handlers: Arc::new(HashMap::new()),
             command_exec: None,
             target_host_label: None,
             conversation_id: Some(conversation_id.into()),
@@ -394,23 +362,6 @@ impl ToolContext {
         self
     }
 
-    /// Attach the application config directory (used by local handlers for
-    /// plugin-relative path resolution).
-    pub fn with_config_dir(mut self, dir: PathBuf) -> Self {
-        self.config_dir = dir;
-        self
-    }
-
-    /// Attach the local handler registry (built once at app startup and shared
-    /// across all tool calls).
-    pub fn with_local_handlers(
-        mut self,
-        handlers: Arc<HashMap<String, Arc<dyn LocalHandler>>>,
-    ) -> Self {
-        self.local_handlers = handlers;
-        self
-    }
-
     /// Attach the unified command execution manager (builder-style).
     /// agent_loop 在生产路径注入；未注入时 exec* 回退到 SshManager
     /// 兼容 shim（仅测试场景）。
@@ -420,7 +371,7 @@ impl ToolContext {
     }
 
     /// 派生一个「执行目标」不同的工具上下文（多机操控换机执行）。
-    /// 事件通道 / 工具调用 id / 任务 id / 安全策略 / 本地处理器全部保留，
+    /// 事件通道 / 工具调用 id / 任务 id / 安全策略全部保留，
     /// 仅替换 SSH 会话——工具换机执行时，审批与流式输出仍回到原任务的
     /// 事件通道，风险评估策略与取消归属也不变。
     pub fn fork_for(&self, session_id: impl Into<String>) -> Self {
@@ -750,7 +701,7 @@ pub struct ExecTicketOutcome {
 /// 用户中断 / 超时都只是「停止等待」，进程可能还活着，收尾得由模型自己做；
 /// 而收尾手段取决于进程在哪（服务器 `ps`/`kill`，还是本机 `Get-Process`/`Stop-Process`）。
 /// 所以中断文案按这个枚举分档（`agent_loop::tool_exec::interruption_notice`），
-/// 而不是按工具名匹配——插件 `kind=ssh` 工具同样在服务器上起进程，不该被漏掉。
+/// 而不是按工具名匹配。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CommandHost {
     /// 经 SSH 通道在远端服务器上执行。
@@ -786,21 +737,6 @@ pub trait AgentTool: Send + Sync {
     /// 它只是**基线**：命令类工具的真实档位由 dispatcher 按命令文本现算，写路径类
     /// 工具写到受保护路径时会抬到强制审批。
     fn disposition(&self) -> Disposition;
-
-    /// 本工具**即将执行的命令文本**，供风险评估与命令名单使用。默认 `None`。
-    ///
-    /// 内置工具都不需要实现它 —— 声明了 [`ToolSemantics::command_arg`] 的（目前是
-    /// `bash`）由 dispatcher 直接从参数里取。这个是给**动态工具**用的：插件
-    /// `kind=ssh` 的命令要先渲染模板才成型，参数里没有现成的字符串，于是它曾经
-    /// 完全绕过命令名单、自己评一次就执行 —— 两份判定并存，而且那份只用等号比
-    /// 「强制审批」，把更狠的「直接拒绝」漏了过去。
-    async fn rendered_command(
-        &self,
-        _params: &serde_json::Value,
-        _ctx: &ToolContext,
-    ) -> Option<String> {
-        None
-    }
 
     /// **本机侧问题**：这个工具的目标（`semantics.path_arg` 指的那个路径）现在存在吗？
     ///
@@ -899,8 +835,7 @@ pub struct ToolRegistry {
     #[cfg(target_os = "android")]
     pub(crate) linux: Option<crate::linux_runtime::Environment>,
     tools: HashMap<String, Arc<dyn AgentTool>>,
-    local_handlers: HashMap<String, Arc<dyn LocalHandler>>,
-    /// 内置工具的参数语义，按名字索引。动态工具（skill / 插件 / MCP 工具）没有
+    /// 内置工具的参数语义，按名字索引。动态工具（skill / MCP 工具）没有
     /// 条目 —— 它们在 dispatcher 里一律走通用路径，风险取 `AgentTool::disposition()`。
     builtin_semantics: HashMap<String, ToolSemantics>,
 }
@@ -1764,7 +1699,6 @@ impl ToolRegistry {
             #[cfg(target_os = "android")]
             linux: None,
             tools: HashMap::new(),
-            local_handlers: HashMap::new(),
             builtin_semantics: HashMap::new(),
         }
     }
@@ -1792,7 +1726,7 @@ impl ToolRegistry {
         self.register(tool);
     }
 
-    /// 查内置工具的参数语义。动态工具（skill / 插件 / MCP）返回 `None`，
+    /// 查内置工具的参数语义。动态工具（skill / MCP）返回 `None`，
     /// dispatcher 据此走通用路径。
     pub fn semantics(&self, name: &str) -> Option<ToolSemantics> {
         self.builtin_semantics.get(name).copied()
@@ -1808,26 +1742,6 @@ impl ToolRegistry {
     /// sub-agents). Missing name is a no-op.
     pub fn remove(&mut self, name: &str) {
         self.tools.remove(name);
-    }
-
-    /// Register a local handler by name. Plugins reference handlers by name
-    /// via `kind: "local"` + `handler: "<name>"` in their manifest.
-    /// Handlers are registered once at app startup; plugins cannot register
-    /// their own (this is a deliberate security boundary).
-    pub fn register_local_handler(&mut self, name: &str, handler: Arc<dyn LocalHandler>) {
-        self.local_handlers.insert(name.to_string(), handler);
-    }
-
-    /// Look up a local handler by name. Returns a cloned `Arc` so the caller
-    /// can invoke it without holding a borrow on the registry.
-    pub fn get_local_handler(&self, name: &str) -> Option<Arc<dyn LocalHandler>> {
-        self.local_handlers.get(name).cloned()
-    }
-
-    /// Snapshot the local handlers into a shared `Arc<HashMap>` suitable for
-    /// attaching to a [`ToolContext`] via [`ToolContext::with_local_handlers`].
-    pub fn local_handlers_arc(&self) -> Arc<HashMap<String, Arc<dyn LocalHandler>>> {
-        Arc::new(self.local_handlers.clone())
     }
 
     /// Look up a tool by name.
@@ -1869,8 +1783,7 @@ impl ToolRegistry {
 
     /// 从声明表构建 registry。
     ///
-    /// skills 在最后注册（渐进披露）；插件本地处理器不在这里，见
-    /// [`Self::build_mut_for_mode`]。
+    /// skills 在最后注册（渐进披露）。
     fn build_from_specs(
         mode: RegistryMode,
         audience: ToolAudience,
@@ -1907,27 +1820,18 @@ impl ToolRegistry {
         )
     }
 
-    /// Agent / Auto 模式的 registry + 插件本地处理器。
-    ///
-    /// 这是 Agent/Auto 的唯一构建入口：生产路径需要 `kind: "local"` 处理器，
-    /// 而「不加本地处理器」的变体没有任何调用方，故不再单独提供。
+    /// Agent / Auto 模式的 registry。
     pub fn build_mut_for_mode(
         audience: ToolAudience,
         enabled_skills: &[crate::skills::store::Skill],
         experimental_settings: &ExperimentalSettings,
     ) -> Self {
-        let mut registry = Self::build_from_specs(
+        Self::build_from_specs(
             RegistryMode::Execute,
             audience,
             enabled_skills,
             experimental_settings,
-        );
-        // Register the 6 generic local handlers (fs.read/fs.write/fs.append/
-        // session.info/connection.info/host_port) so any plugin tool declaring
-        // `kind: "local"` + `handler: "<name>"` can invoke them. Without this
-        // call, plugin local tools would always fail with "handler 未注册".
-        local_handlers::register_default_handlers(&mut registry);
-        registry
+        )
     }
 
     /// 默认设置下的完整内置工具集（主任务视角）。
@@ -2243,7 +2147,7 @@ mod tests {
             "Plan/Sub 应保留 read_history（子代理要能回读主 agent 派发它时的上下文）"
         );
 
-        // Agent/Auto：读写执行 + 计划编排 + 云控制台；插件本地处理器随之注册。
+        // Agent/Auto：读写执行 + 计划编排 + 云控制台。
         let exec_main = ToolRegistry::build_mut_for_mode(ToolAudience::Main, &[], &on);
         for name in [
             "bash",
@@ -2267,10 +2171,6 @@ mod tests {
         ] {
             assert!(exec_main.get(name).is_some(), "Execute/Main 应含 {}", name);
         }
-        assert!(
-            exec_main.get_local_handler("fs.read").is_some(),
-            "build_mut_for_mode 必须注册插件本地处理器"
-        );
 
         // Execute 子 agent 拿不到任何编排工具。
         let exec_sub = ToolRegistry::build_mut_for_mode(ToolAudience::Sub, &[], &on);
@@ -2931,7 +2831,7 @@ mod tests {
 
     #[test]
     fn validate_arguments_defaults_to_passing_for_tools_that_do_not_opt_in() {
-        // 预检是 **opt-in** 的：没实现它的工具（含插件工具、动态工具）行为必须零变化。
+        // 预检是 **opt-in** 的：没实现它的工具（含动态工具）行为必须零变化。
         // 这条同时是"别把预检越权扩大成全局参数校验"的护栏。
         let r = ToolRegistry::with_builtins();
         for name in [
@@ -2958,47 +2858,5 @@ mod tests {
                 .is_err(),
             "bash 应声明预检，缺 description 时在弹审批之前就被拦下"
         );
-    }
-
-    // ── Local handler registry tests (Task 2.4) ──
-
-    /// A trivial LocalHandler that echoes back the `echo` field of its params.
-    struct EchoHandler;
-    #[async_trait]
-    impl LocalHandler for EchoHandler {
-        async fn call(
-            &self,
-            params: serde_json::Value,
-            _ctx: &ToolContext,
-        ) -> Result<serde_json::Value, AppError> {
-            Ok(params)
-        }
-    }
-
-    #[test]
-    fn register_local_handler_then_lookup_succeeds() {
-        let mut r = ToolRegistry::new();
-        r.register_local_handler("echo", Arc::new(EchoHandler));
-        assert!(r.get_local_handler("echo").is_some());
-    }
-
-    #[test]
-    fn get_local_handler_returns_none_for_unregistered() {
-        let r = ToolRegistry::new();
-        assert!(r.get_local_handler("nope").is_none());
-    }
-
-    #[test]
-    fn local_handlers_arc_snapshots_current_handlers() {
-        let mut r = ToolRegistry::new();
-        r.register_local_handler("echo", Arc::new(EchoHandler));
-        let snapshot = r.local_handlers_arc();
-        assert!(snapshot.contains_key("echo"));
-
-        // Registering another handler after snapshot does not affect the snapshot
-        // (it was cloned into a fresh Arc<HashMap>).
-        r.register_local_handler("echo2", Arc::new(EchoHandler));
-        assert!(!snapshot.contains_key("echo2"));
-        assert!(r.local_handlers_arc().contains_key("echo2"));
     }
 }

@@ -5,7 +5,7 @@ import { describe, it, expect } from 'vitest';
  * 没装 @types/node，测试里不引 node API，用 vite 的 raw glob 读文件）。
  *
  *   Rust 侧 `#[tauri::command]` 标注的函数名
- *   ↔ `lib.rs` 里 `plugin_guarded_handler![…]`（包着 `generate_handler!`）登记的路径末段
+ *   ↔ `lib.rs` 里 `tauri::generate_handler![…]` 登记的路径末段
  *   ↔ 前端各处 `invoke('名字', …)` 的字面量
  *
  * 三处都是手写字符串，编译器一个都不管：写错一个名字要等运行时才发现。
@@ -13,7 +13,7 @@ import { describe, it, expect } from 'vitest';
  *   1. 每个 `#[tauri::command]` 后面都解析得出函数名（解析器失灵时宁可判红，不许静默漏数）
  *   2. 前端调用的名字，Rust 都定义了
  *   3. Rust 定义的命令与登记的命令完全一致（两个方向）
- *   4. 定义了却没有任何调用方的命令，必须有人认领：要么在插件命令注册表里，要么在下面的
+ *   4. 定义了却没有任何调用方的命令，必须有人认领：需要在下面的
  *      `KNOWN_UNUSED` 里写明原因
  */
 const RUST = import.meta.glob('/src-tauri/src/**/*.rs', {
@@ -82,11 +82,11 @@ function collectRustSide() {
   return { defined, unparsed, attributes };
 }
 
-// ── Rust：`plugin_guarded_handler![…]` 登记表 ─────────────────────────────────
+// ── Rust：`tauri::generate_handler![…]` 登记表 ─────────────────────────────────
 
 function registeredCommandNames(libRs: string): Set<string> {
-  const start = libRs.indexOf('plugin_guarded_handler![');
-  if (start < 0) throw new Error('lib.rs 里找不到 plugin_guarded_handler![ … ]');
+  const start = libRs.indexOf('tauri::generate_handler![');
+  if (start < 0) throw new Error('lib.rs 里找不到 tauri::generate_handler![ … ]');
   const end = libRs.indexOf('])', start);
   const names = new Set<string>();
   for (const m of libRs.slice(start, end).matchAll(/\bcommands(?:::[a-z_][a-z0-9_]*)*::([a-z_][a-z0-9_]*)/g)) {
@@ -161,26 +161,15 @@ function invokedCommandNames(src: string): { name: string; offset: number }[] {
   return found;
 }
 
-// ── 插件命令注册表：插件经 `invoke(req.cmd)` 动态调用，前端不会出现字面量调用 ────
-
-function pluginBridgeCommandNames(): Set<string> {
-  const src = FRONTEND['/src/plugins/ipc/commandRegistry.ts'] ?? '';
-  const names = new Set<string>();
-  for (const table of src.matchAll(/Record<string, string> = \{([\s\S]*?)\n\};/g)) {
-    for (const m of table[1].matchAll(/:\s*'([a-z_][a-z0-9_]*)'/g)) names.add(m[1]);
-  }
-  return names;
-}
-
 /**
  * 定义了、登记了、却没有任何调用方的命令，在这里写明为什么还留着。
  * 删掉命令时要把对应条目一起删（测试会反过来查这张表有没有过期条目）。
  */
 const KNOWN_UNUSED: Record<string, string> = {
   mcp_call_tool:
-    '2026-12-01 核对：TS、插件命令注册表、测试、文档里都没有调用方。候选删除，待确认。',
+    '2026-12-01 核对：TS、测试、文档里都没有调用方。候选删除，待确认。',
   ssh_exec_long:
-    '2026-12-01 核对：前端、插件注册表、测试都没有调用方——长任务都走 sftp_compress_archive / 作业 API，' +
+    '2026-12-01 核对：前端、测试都没有调用方——长任务都走 sftp_compress_archive / 作业 API，' +
     '只剩 ssh_exec_long_cancel 还在用。旧事件协议的残留，候选删除，待确认。',
 };
 
@@ -196,7 +185,6 @@ describe('Tauri 命令名三方对账：Rust 定义 ↔ generate_handler 登记 
       invoked.set(name, [...(invoked.get(name) ?? []), { name, file, line: lineOf(src, offset) }]);
     }
   }
-  const bridge = pluginBridgeCommandNames();
   const difference = (a: Set<string> | Map<string, Site[]>, b: Set<string> | Map<string, Site[]>) =>
     [...a.keys()].filter((k) => !b.has(k)).sort();
   const asSet = (m: Map<string, Site[]>) => new Set(m.keys());
@@ -207,7 +195,6 @@ describe('Tauri 命令名三方对账：Rust 定义 ↔ generate_handler 登记 
     expect(rust.defined.size).toBeGreaterThanOrEqual(MIN_NAMES);
     expect(registered.size).toBeGreaterThanOrEqual(MIN_NAMES);
     expect(invoked.size).toBeGreaterThanOrEqual(MIN_NAMES);
-    expect(bridge.size).toBeGreaterThan(0);
   });
 
   it('前端调用的每个命令，Rust 都定义了', () => {
@@ -224,7 +211,7 @@ describe('Tauri 命令名三方对账：Rust 定义 ↔ generate_handler 登记 
     const definedNotRegistered = difference(rust.defined, registered);
     expect(
       definedNotRegistered,
-      `定义了但没登记进 lib.rs 的 plugin_guarded_handler![…]（运行时 invoke 会报 command not found）：\n  ${fmt(
+      `定义了但没登记进 lib.rs 的 tauri::generate_handler![…]（运行时 invoke 会报 command not found）：\n  ${fmt(
         definedNotRegistered.flatMap((n) => rust.defined.get(n) ?? []),
       )}`,
     ).toEqual([]);
@@ -236,11 +223,11 @@ describe('Tauri 命令名三方对账：Rust 定义 ↔ generate_handler 登记 
   });
 
   it('每个命令都有调用方，或者有人认领', () => {
-    const called = new Set([...asSet(invoked), ...bridge]);
+    const called = asSet(invoked);
     const orphans = difference(rust.defined, called).filter((n) => !(n in KNOWN_UNUSED));
     expect(
       orphans,
-      `这些命令定义了却没有任何调用方（前端没 invoke、插件注册表里也没有）：\n  ${fmt(
+      `这些命令定义了却没有任何调用方（前端没 invoke）：\n  ${fmt(
         orphans.flatMap((n) => rust.defined.get(n) ?? []),
       )}\n  要么接上调用方，要么登记进本文件的 KNOWN_UNUSED 并写明原因`,
     ).toEqual([]);

@@ -24,8 +24,6 @@ vi.mock('./TerminalInstanceManager', () => ({
     setStdinEnabled: vi.fn(),
   },
 }));
-vi.mock('@/stores/pluginStore', () => ({ usePluginStore: () => 0 }));
-vi.mock('@/plugins/PluginWebviewSlot', () => ({ default: () => null }));
 vi.mock('../sftp/FileManagerPanel', () => ({ default: () => null }));
 vi.mock('@/hooks/useSessionLifecycle', () => ({ useSessionLifecycle: () => ({}) }));
 vi.mock('@/components/connection/useHostKeyMismatch', () => ({ useHostKeyMismatch: () => ({}) }));

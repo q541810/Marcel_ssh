@@ -10,7 +10,6 @@ import AgentCommandMenu, {
   type AgentCommandMenuHandle,
 } from "../AgentCommandMenu";
 import { ReasoningEffortPicker } from "../ReasoningEffortPicker";
-import { notifyInputTyping } from "./inputActivity";
 import type { AgentAttachments } from "@/hooks/useAgentAttachments";
 import DraftAttachments from "../DraftAttachments";
 import DraftSkillChips from "../DraftSkillChips";
@@ -154,7 +153,6 @@ export function AgentComposer({
           ref={inputRef}
           rows={1}
           maxHeight={inputMaxHeight}
-          onTyping={notifyInputTyping}
           onKeyDown={onKeyDown}
           onPaste={handlePaste}
           placeholder={

@@ -433,7 +433,6 @@ fn isolated_state_with(
         task_cancel: Default::default(),
         upload_cancel: Default::default(),
         download_cancel: Default::default(),
-        plugin_install_cancel: Default::default(),
         skill_import_cancel: Default::default(),
         conversation_activity: Default::default(),
         command_exec,
@@ -441,7 +440,6 @@ fn isolated_state_with(
         sysopen_watchers: Default::default(),
         sysopen_active_paths: Default::default(),
         settings_warning: Arc::new(RwLock::new(None)),
-        plugin_registry: crate::plugins::registry::new_shared(),
         multi_host_targets: Default::default(),
         agent_transfer_mutex: Default::default(),
         agent_transfer_by_task: Default::default(),
@@ -618,16 +616,7 @@ fn scripted_production_loop_roundtrip_reload_and_approval_cancel() {
                 interjection: Default::default(),
             },
         );
-        let events: Arc<Mutex<Vec<Value>>> = Arc::default();
-        let captured = events.clone();
-        // 本测试架靠 plugin://events 镜像捕获事件总线，等同一个插件订阅者：
-        // 登记 1 让 `emit_event` 保持镜像开启（生产里由前端 eventFanout 上报）。
-        crate::set_plugin_event_subscribers(1);
-        let event_listener = app.listen("plugin://events", move |event| {
-            captured
-                .lock()
-                .push(serde_json::from_str(event.payload()).expect("event JSON"));
-        });
+        let events = crate::record_test_events(app.handle());
         let manager = AgentManager::new(state.clone());
         let conversation = state
             .conversation_db
@@ -782,9 +771,8 @@ fn scripted_production_loop_roundtrip_reload_and_approval_cancel() {
                 && event["data"]["type"] == "done"));
         model.assert_consumed();
         app.unlisten(approval_listener);
-        app.unlisten(event_listener);
     });
-    // 三个 AgentTaskHandle 已 join、两个 listener 已 unlisten，block_on 内所有
+    // 三个 AgentTaskHandle 已 join、审批 listener 已 unlisten，block_on 内所有
     // AppState 借用/克隆已离开作用域；关闭 runtime 还会收掉 finalize_task 派生的
     // 清理任务和脚本模型 server，确保卸载时没有任何后台任务再借用托管状态。
     drop(runtime);
@@ -835,19 +823,6 @@ fn build_scenario() -> Scenario {
         .build()
         .unwrap();
     Scenario { dir, app, runtime }
-}
-
-fn capture_events(app: &tauri::App<tauri::Wry>) -> (Arc<Mutex<Vec<Value>>>, tauri::EventId) {
-    let events: Arc<Mutex<Vec<Value>>> = Arc::default();
-    let captured = events.clone();
-    // 同 spawn 路径：测试架就是 plugin://events 的订阅者，登记 1 保持镜像开启。
-    crate::set_plugin_event_subscribers(1);
-    let listener = app.listen("plugin://events", move |event| {
-        captured
-            .lock()
-            .push(serde_json::from_str(event.payload()).expect("event JSON"));
-    });
-    (events, listener)
 }
 
 /// 与前端重载同一契约的快照：只冻结顺序、原始字段与落库引用（含旧行为里的
@@ -1033,7 +1008,7 @@ fn scripted_start_task_reuses_attachment_prompt_once_and_persists_original() {
     dir.close().unwrap();
 }
 
-/// 把组装卡在真实的插件注册表读锁上，精确覆盖任务尚未入表的窗口，不靠 sleep。
+/// 在读取设置时暂停组装，精确覆盖任务尚未入表的窗口，不靠 sleep。
 #[test]
 fn scripted_production_loop_reserves_before_start_and_releases_before_terminal_event() {
     let Scenario { dir, app, runtime } = build_scenario();
@@ -1069,7 +1044,11 @@ fn scripted_production_loop_reserves_before_start_and_releases_before_terminal_e
                 None,
             )
         };
-        let block = state.plugin_registry.write().await;
+        // 先持读锁，再排一位写者。Tokio RwLock 的公平队列会让后续读者等待，
+        // 包括 agent 组装时读取设置。写者只 poll 一次就暂停，不实际改动设置。
+        let read = state.settings.read().await;
+        let mut block = Box::pin(state.settings.mutate_transient(|_| ()));
+        assert!(futures::poll!(&mut block).is_pending());
         {
             let mut abandoned = Box::pin(start("abandoned"));
             assert!(futures::poll!(&mut abandoned).is_pending());
@@ -1125,6 +1104,7 @@ fn scripted_production_loop_reserves_before_start_and_releases_before_terminal_e
         stop_task_cascade(app.handle(), &state, "stop-before-register").await;
         assert!(state.conversation_activity.is_busy(&id));
         drop(block);
+        drop(read);
         starting.await.unwrap();
         let (anchor, next) = tokio::time::timeout(DEADLINE, rx.recv())
             .await
@@ -1162,7 +1142,7 @@ fn scripted_production_loop_stop_covers_subagent_registering_after_parent_cancel
             .conversation_db
             .create_sub_conversation("scripted-connection", "late child", &parent.id)
             .unwrap();
-        let (events, listener) = capture_events(&app);
+        let events = crate::record_test_events(app.handle());
 
         // 子工具已准备好派发，但尚未进入 spawn 的登记步骤；此刻停止只能在表里找到父任务。
         let spec = local_spec("late-child", &child.id, "不应开始执行", AgentMode::Auto);
@@ -1189,7 +1169,6 @@ fn scripted_production_loop_stop_covers_subagent_registering_after_parent_cancel
             event["event"] == "agent://stream/late-child" && event["data"]["type"] == "cancelled"
         }));
         model.assert_consumed();
-        app.unlisten(listener);
     });
     drop(runtime);
     #[allow(deprecated)]
@@ -1509,7 +1488,7 @@ fn scripted_production_loop_manual_compaction_roundtrip() {
             .agent_tasks
             .write()
             .insert("scripted-parent".into(), parent_task_fixture("scripted-parent", &parent.id));
-        let (events, event_listener) = capture_events(&app);
+        let events = crate::record_test_events(app.handle());
         let manager = AgentManager::new(state.clone());
         let conversation = state
             .conversation_db
@@ -1651,7 +1630,6 @@ fn scripted_production_loop_manual_compaction_roundtrip() {
             ));
         }
         model.assert_consumed();
-        app.unlisten(event_listener);
     });
     drop(runtime);
     #[allow(deprecated)]
@@ -1845,7 +1823,7 @@ fn scripted_production_loop_pressure_compaction_via_real_anchor() {
             "scripted-parent".into(),
             parent_task_fixture("scripted-parent", &parent.id),
         );
-        let (events, event_listener) = capture_events(&app);
+        let events = crate::record_test_events(app.handle());
         let manager = AgentManager::new(state.clone());
         let conversation = state
             .conversation_db
@@ -1911,9 +1889,10 @@ fn scripted_production_loop_pressure_compaction_via_real_anchor() {
                 "compactionStart(trigger=pressure) 必须实时转发"
             );
             assert!(events_contain(&events, stream, "compactionDone"));
+            assert!(events_contain(&events, stream, "contextUsage"));
+            assert!(!events_contain(&events, stream, "usage"));
         }
         model.assert_consumed();
-        app.unlisten(event_listener);
     });
     drop(runtime);
     #[allow(deprecated)]
@@ -2112,7 +2091,7 @@ fn scripted_production_loop_stream_failures_keep_history_clean() {
             .agent_tasks
             .write()
             .insert("scripted-parent".into(), parent_task_fixture("scripted-parent", &parent.id));
-        let (events, event_listener) = capture_events(&app);
+        let events = crate::record_test_events(app.handle());
         let manager = AgentManager::new(state.clone());
 
         // ── a. Probing 500 → 重试原样重发同一段历史 ──
@@ -2313,7 +2292,6 @@ fn scripted_production_loop_stream_failures_keep_history_clean() {
         assert_eq!(rows[1].content, SILENCE_FINAL);
 
         model.assert_consumed();
-        app.unlisten(event_listener);
     });
     drop(runtime);
     #[allow(deprecated)]
@@ -2466,7 +2444,7 @@ fn scripted_production_loop_persistence_failure_degrades_safely() {
             .agent_tasks
             .write()
             .insert("scripted-parent".into(), parent_task_fixture("scripted-parent", &parent.id));
-        let (events, event_listener) = capture_events(&app);
+        let events = crate::record_test_events(app.handle());
         let manager = AgentManager::new(state.clone());
         let conversation = state
             .conversation_db
@@ -2652,7 +2630,6 @@ fn scripted_production_loop_persistence_failure_degrades_safely() {
         assert_eq!(rows[4].turn_state.as_deref(), Some("completed"));
 
         model.assert_consumed();
-        app.unlisten(event_listener);
     });
     drop(runtime);
     #[allow(deprecated)]
@@ -2788,7 +2765,7 @@ fn scripted_production_loop_approval_paths() {
             "scripted-parent".into(),
             parent_task_fixture("scripted-parent", &parent.id),
         );
-        let (events, event_listener) = capture_events(&app);
+        let events = crate::record_test_events(app.handle());
         let (interaction_tx, mut interaction_rx) = mpsc::unbounded_channel::<Value>();
         let interaction_listener = app.listen(AGENT_INTERACTION_EVENT, move |event| {
             let _ = interaction_tx
@@ -2946,7 +2923,6 @@ fn scripted_production_loop_approval_paths() {
 
         model.assert_consumed();
         app.unlisten(interaction_listener);
-        app.unlisten(event_listener);
     });
     drop(runtime);
     #[allow(deprecated)]
@@ -3089,7 +3065,7 @@ fn scripted_production_loop_multi_tool_round_and_reload_closure() {
             "scripted-parent".into(),
             parent_task_fixture("scripted-parent", &parent.id),
         );
-        let (events, event_listener) = capture_events(&app);
+        let events = crate::record_test_events(app.handle());
         let manager = AgentManager::new(state.clone());
         let conversation = state
             .conversation_db
@@ -3173,7 +3149,6 @@ fn scripted_production_loop_multi_tool_round_and_reload_closure() {
         ));
 
         model.assert_consumed();
-        app.unlisten(event_listener);
     });
     drop(runtime);
     #[allow(deprecated)]
@@ -3533,7 +3508,7 @@ fn scripted_production_loop_plan_rebuild_only_supplies_missing_context() {
             .ssh_manager
             .register_loopback_session(CARD_SESSION)
             .await;
-        let (events, listener) = capture_events(&app);
+        let events = crate::record_test_events(app.handle());
         let manager = AgentManager::new(state.clone());
         let db = &state.conversation_db;
         let conv = db
@@ -3557,7 +3532,6 @@ fn scripted_production_loop_plan_rebuild_only_supplies_missing_context() {
             }),
             "纯工具轮必须能关联到已存助手行"
         );
-        app.unlisten(listener);
         let mut next = main_spec("scripted-plan-continue", &conv.id, RELOAD_PROMPT);
         next.history = db
             .resolve_llm_history(&conv.id, &snapshot_from_rows(&rows))
@@ -3607,7 +3581,7 @@ fn scripted_production_loop_plan_completion_reminds_final_summary() {
                 .lock()
                 .push(serde_json::from_str(event.payload()).unwrap());
         });
-        let (stream_events, stream_listener) = capture_events(&app);
+        let stream_events = crate::record_test_events(app.handle());
         let complete_first = json!({"item_id": "1", "status": "completed"});
         let deleted = json!({"item_id": "2", "status": "completed"});
         let complete_last = json!({"item_id": "3", "status": "completed"});
@@ -3777,7 +3751,6 @@ fn scripted_production_loop_plan_completion_reminds_final_summary() {
         model.assert_no_errors();
         assert_eq!(result.as_deref(), Some(PLAN_FINAL));
         app.unlisten(listener);
-        app.unlisten(stream_listener);
         let snapshots = events.lock().clone();
         assert_eq!(snapshots[0]["type"], "plan-created");
         assert_eq!(
@@ -3912,7 +3885,7 @@ fn scripted_production_loop_suggest_card_ends_turn_without_extra_request() {
             .ssh_manager
             .register_loopback_session(CARD_SESSION)
             .await;
-        let (events, event_listener) = capture_events(&app);
+        let events = crate::record_test_events(app.handle());
         let manager = AgentManager::new(state.clone());
         let conversation = state
             .conversation_db
@@ -3968,7 +3941,6 @@ fn scripted_production_loop_suggest_card_ends_turn_without_extra_request() {
         assert_eq!(result.as_deref(), Some(CARD_RETRY_FINAL));
 
         model.assert_consumed();
-        app.unlisten(event_listener);
     });
     drop(runtime);
     #[allow(deprecated)]
@@ -4124,7 +4096,7 @@ fn scripted_production_loop_subagent_parent_window_excludes_archived() {
             .write()
             .insert("scripted-parent".into(), parent_task_fixture("scripted-parent", &parent_conv.id));
         let manager = AgentManager::new(state.clone());
-        let (events, event_listener) = capture_events(&app);
+        let events = crate::record_test_events(app.handle());
 
         // ── 派发：上界在此刻冻结 ──
         let child_conv = state
@@ -4198,7 +4170,6 @@ fn scripted_production_loop_subagent_parent_window_excludes_archived() {
         ));
 
         model.assert_consumed();
-        app.unlisten(event_listener);
     });
     drop(runtime);
     #[allow(deprecated)]
@@ -4211,7 +4182,7 @@ fn scripted_production_loop_subagent_parent_window_excludes_archived() {
 }
 
 /// 真实计时：一个永远不应答的 MCP 服务器，不能拖住主任务的启动，也不能连带
-/// 卡住插件注册表的写者。
+/// 卡住 MCP 配置的写者。
 ///
 /// 全程真实：真实 `AgentManager::spawn`、真实 `McpClient`（reqwest）对着一个
 /// 接受连接却从不回话的本机 TCP 端口、真实 SQLite；模型端是脚本。
@@ -4318,13 +4289,16 @@ fn hanging_mcp_server_does_not_delay_task_start() {
             .create_conversation("scripted-connection", "first")
             .unwrap();
         let t0 = Instant::now();
-        // 同时探测插件注册表：任务启动期间，安装 / 启停这类写者能不能拿到锁。
+        // MCP 网络请求不应长时间占用服务器配置的读锁。
         let probe = async {
             tokio::time::sleep(Duration::from_millis(500)).await;
             let asked = Instant::now();
-            let got = tokio::time::timeout(Duration::from_secs(45), state.plugin_registry.write())
-                .await
-                .is_ok();
+            let got = tokio::time::timeout(
+                Duration::from_secs(45),
+                state.mcp_store.mutate_transient(|_| ()),
+            )
+            .await
+            .is_ok();
             (got, asked.elapsed())
         };
         let (spawned, (lock_got, lock_wait)) = tokio::join!(
@@ -4341,7 +4315,7 @@ fn hanging_mcp_server_does_not_delay_task_start() {
         println!("  spawn 返回耗时        : {:?}", spawn_returned);
         println!("  模型收到第一次请求    : {:?}", first_request);
         println!(
-            "  插件注册表写锁等待    : {:?}（拿到={}）",
+            "  MCP 配置写锁等待    : {:?}（拿到={}）",
             lock_wait, lock_got
         );
         println!("  任务结果              : {:?}", result);
@@ -4384,7 +4358,7 @@ fn hanging_mcp_server_does_not_delay_task_start() {
         );
         assert!(
             lock_got && lock_wait < Duration::from_secs(1),
-            "任务启动期间插件注册表写锁被占了 {:?}",
+            "任务启动期间 MCP 配置写锁被占了 {:?}",
             lock_wait
         );
         assert!(
@@ -4488,7 +4462,7 @@ fn scripted_production_loop_subagent_hands_back_and_resumes_as_an_ordinary_follo
         let state = isolated_state(dir.path(), &model.base_url, exec.clone());
         app.manage(state.clone());
         let manager = AgentManager::new(state.clone());
-        let (events, event_listener) = capture_events(&app);
+        let events = crate::record_test_events(app.handle());
 
         let parent = state
             .conversation_db
@@ -4585,7 +4559,6 @@ fn scripted_production_loop_subagent_hands_back_and_resumes_as_an_ordinary_follo
         );
 
         model.assert_consumed();
-        app.unlisten(event_listener);
     });
     drop(runtime);
     #[allow(deprecated)]
@@ -4639,7 +4612,7 @@ fn scripted_production_loop_hand_back_ends_the_round_after_sibling_calls_run() {
         let state = isolated_state(dir.path(), &model.base_url, exec.clone());
         app.manage(state.clone());
         let manager = AgentManager::new(state.clone());
-        let (events, event_listener) = capture_events(&app);
+        let events = crate::record_test_events(app.handle());
 
         let parent = state
             .conversation_db
@@ -4703,8 +4676,6 @@ fn scripted_production_loop_hand_back_ends_the_round_after_sibling_calls_run() {
         assert_eq!(rows[3].content, REPORT);
         assert!(rows[3].tool_calls_json.is_none());
         assert_eq!(rows[0].turn_state.as_deref(), Some("awaiting_parent"));
-
-        app.unlisten(event_listener);
     });
     drop(runtime);
     #[allow(deprecated)]
@@ -4974,7 +4945,7 @@ fn scripted_production_loop_model_approvals_run_in_parallel() {
             "scripted-parent".into(),
             parent_task_fixture("scripted-parent", &parent.id),
         );
-        let (events, event_listener) = capture_events(&app);
+        let events = crate::record_test_events(app.handle());
         let manager = AgentManager::new(state.clone());
         let conversation = state
             .conversation_db
@@ -5040,8 +5011,6 @@ fn scripted_production_loop_model_approvals_run_in_parallel() {
                 "{id} 被审了不止一次"
             );
         }
-
-        app.unlisten(event_listener);
     });
     drop(runtime);
     #[allow(deprecated)]

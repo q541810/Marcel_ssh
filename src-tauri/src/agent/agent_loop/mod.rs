@@ -370,9 +370,6 @@ pub(crate) struct LoopContext {
     /// Watch channel receiver for cancellation signals.
     /// When the value changes to `true`, the LLM call in progress should be aborted.
     pub cancel_rx: tokio::sync::watch::Receiver<bool>,
-    /// Application config dir. Passed to `ToolContext` so plugin local handlers
-    /// (fs.read/fs.write/fs.append) can resolve plugin-relative paths.
-    pub config_dir: std::path::PathBuf,
     /// 子agent（subagent 工具派发的调研任务）标记：跳过系统通知，
     /// 避免子agent完成/失败与主任务的通知叠加打扰用户。
     pub is_subtask: bool,
@@ -422,7 +419,6 @@ pub(super) async fn run_agent_loop(
         conversation_id,
         conv_db,
         mut cancel_rx,
-        config_dir,
         is_subtask,
         local_side,
         prompt_origin,
@@ -648,7 +644,6 @@ pub(super) async fn run_agent_loop(
             &ssh,
             &dispatcher,
             &registry,
-            &config_dir,
             &mut messages,
             &persister,
             local_side,

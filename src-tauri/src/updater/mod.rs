@@ -1090,7 +1090,7 @@ fn installer_file_name(version: &str) -> String {
 
 /// `pending.json` 里的 `file_name` 是否可信。
 ///
-/// `pending.json` 与安装包同处用户可写的更新缓存目录（插件/同权限进程可改写），
+/// `pending.json` 与安装包同处用户可写的更新缓存目录（同权限进程可改写），
 /// 恢复时若直接 `dir.join(file_name)`，一条 `../...` 就能把读写删指向目录之外。
 /// 因此要求它逐字等于由版本号在本地推导出的名字，且不含路径分隔符或 `..` ——
 /// 只比「相等」不够：版本号本身可能带这些字符，推导名会原样带上。
@@ -1186,7 +1186,7 @@ fn decode_wrapped_pubkey() -> Result<String, String> {
 /// 恢复待装包时的校验（与下载路径同一套规则）。
 ///
 /// sha256 只能证明「文件与 pending.json 自述一致」，而 pending.json 与安装包
-/// 都在用户（以及本应用插件）可写的缓存目录里 —— 只信它自带的 sha256 等于
+/// 都在用户可写的缓存目录里 —— 只信它自带的 sha256 等于
 /// 自证。因此 Windows 必须用内置公钥重新验签：攻击者可以换文件、换元数据，
 /// 但签不出一个能过公钥的包。
 fn verify_pending_bytes(bytes: &[u8], meta: &PendingUpdateMeta) -> bool {

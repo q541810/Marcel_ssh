@@ -1,14 +1,5 @@
-//! 取消信号注册表 —— 「id → 取消信号」这套容器在 AppState 里被抄了 4 遍。
-//!
-//! Agent 任务 / SFTP 上传 / SFTP 下载 / 插件安装各有一张取消表，四处的类型
-//! **逐字相同**（`Arc<PlRwLock<HashMap<String, watch::Sender<bool>>>>`），
-//! 「注册 → 建 Drop guard → 取消时 remove + send」这套动作也各抄一遍，连 Drop
-//! guard 都有两份逐字相同的实现（`TransferCancelGuard` / `InstallCancelGuard`，
-//! 后者注释里还写着「参照前者」）。改一次取消语义（加取消原因、加超时、加级联）
-//! 就要同时改四处，漏一处就是某一路取消静默失效。
-//!
-//! 这个模块**只统一容器**，不碰各自的业务状态机：四者的语义差别很大（任务终态、
-//! 传输清理 `.part`/sidecar、插件安装回滚），强行合并会造出假抽象。
+//! Agent 任务、SFTP 传输和 Skill 导入共用的取消信号注册表。
+//! 各调用方仍自行处理取消后的业务状态与资源清理。
 //!
 //! 两条不变量：
 //!
@@ -57,7 +48,7 @@ impl CancellationRegistry {
     /// 注意 `#[must_use]` 只拦「裸调用后丢弃」这一种写法：`let _ = reg.register(..)`
     /// 是**显式**丢弃，rustc 一声不吭（实测过），而它同样是立刻 Drop。别把这条
     /// 属性当成完整保证 —— 真正的保证是调用点写对了（`manager.rs` 把它 move 进
-    /// spawn 的 future，扫描各 sfcp/plugin 站点用命名绑定 `_cancel_registration`）。
+    /// spawn 的 future，扫描各 SFTP/Skill 站点用命名绑定 `_cancel_registration`）。
     #[must_use = "Registration 一旦被丢弃就会立刻注销，取消信号随之失效"]
     pub fn register(&self, id: &str) -> Registration {
         let (tx, rx) = watch::channel(false);

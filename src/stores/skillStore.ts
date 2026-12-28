@@ -2,7 +2,6 @@ import { create } from 'zustand';
 import type { ParsedSkill, Skill, SkillDiscovery, SkillResource } from '@/lib/types';
 import * as tauri from '@/lib/tauri';
 import { getErrorMessage } from '@/lib/errors';
-import { useMarketStore } from './marketStore';
 
 interface SkillState {
   skills: Skill[];
@@ -28,7 +27,7 @@ interface SkillState {
   toggleSkill: (id: string) => Promise<void>;
   deleteSkill: (id: string) => Promise<void>;
   reorderSkills: (orderedIds: string[]) => Promise<void>;
-  /** 列出 GitHub 仓库里的 skill（走市场配置的镜像）。失败时抛错，由调用方展示。 */
+  /** 列出 GitHub 仓库里的 skill。失败时抛错，由调用方展示。 */
   discoverFromUrl: (url: string, importId?: string) => Promise<SkillDiscovery>;
   /** 从 GitHub 拉取并解析指定 skill（不入库）。失败时抛错，由调用方展示。 */
   importFromUrl: (url: string, subpath?: string, importId?: string) => Promise<ParsedSkill>;
@@ -119,13 +118,8 @@ export const useSkillStore = create<SkillState>((set, get) => ({
   },
 
   discoverFromUrl: (url, importId) =>
-    tauri.skillDiscoverFromUrl(url, useMarketStore.getState().sourceUrl || undefined, importId),
+    tauri.skillDiscoverFromUrl(url, importId),
 
   importFromUrl: (url, subpath, importId) =>
-    tauri.skillImportFromUrl(
-      url,
-      subpath,
-      useMarketStore.getState().sourceUrl || undefined,
-      importId,
-    ),
+    tauri.skillImportFromUrl(url, subpath, importId),
 }));

@@ -33,7 +33,7 @@ vi.mock('react-markdown', async (importOriginal) => {
   } };
 });
 
-// 只隔离原生边界与本场景未操作的周边面板，避免加载 xterm/插件窗口。
+// 只隔离原生边界与本场景未操作的周边面板，避免加载 xterm。
 vi.mock('@/lib/tauri', () => ({
   agentDeleteMessageImage: vi.fn().mockResolvedValue(undefined),
   agentTruncateConversation: vi.fn().mockResolvedValue({

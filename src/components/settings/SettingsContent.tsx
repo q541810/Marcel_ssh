@@ -1,10 +1,8 @@
 import { useLayoutEffect, useMemo, useRef } from 'react';
 import { useSearchRegistry } from './helpers';
-import { ChevronLeft } from 'lucide-react';
 import { AgentLimitsSection, AgentPolicySection } from './AgentPolicySection';
 import { RiskRulesPage } from './RiskRulesPage';
 import { useRiskRuleFocusStore } from '@/stores/riskRuleFocusStore';
-import { useMarketPageStore } from '@/stores/marketPageStore';
 import { AgentSystemPromptSection } from './AgentSystemPromptSection';
 import AboutSection from './AboutSection';
 import ChatHistoryModal from './ChatHistoryModal';
@@ -20,8 +18,6 @@ import { ToolCapabilitiesSection } from './ToolCapabilitiesSection';
 import { TransferSection } from './TransferSection';
 import { SyncSection } from './SyncSection';
 import { McpServerSection } from './McpServerSection';
-import { PluginSection } from './PluginSection';
-import { MarketSection } from '@/components/market/MarketSection';
 import {
   getSettingsCategoryLabel,
   SETTINGS_CATEGORIES,
@@ -81,9 +77,6 @@ export function SettingsContent({ activeCategory, searchQuery, onNavigate }: Set
     const container = scrollRef.current;
     if (!container) return;
     container.scrollTop = 0;
-    if (activeCategory === 'tools') {
-      container.querySelector('#settings-plugins')?.scrollIntoView({ block: 'start' });
-    }
   }, [activeCategory, isSearching]);
   const mainScrollTop = useRef(0);
   const wasRulesPage = useRef(false);
@@ -97,30 +90,6 @@ export function SettingsContent({ activeCategory, searchQuery, onNavigate }: Set
     }
     wasRulesPage.current = showRulesPage;
   }, [showRulesPage]);
-
-  // 插件市场二级页：挂在「工具与扩展」下面（入口在「插件」卡片里）。市场是浏览型界面，
-  // 不走设置项的 section grid 框架，全宽渲染；搜索时不进，换分类即退出。
-  const marketOpen = useMarketPageStore((s) => s.open);
-  const closeMarketPage = useMarketPageStore((s) => s.closePage);
-  if (marketOpen && activeCategory === 'tools' && !isSearching) {
-    return (
-      <div className="flex min-w-0 flex-1 flex-col overflow-hidden bg-surface">
-        <div className="flex-shrink-0 border-b border-edge-subtle px-4 py-2">
-          <button
-            type="button"
-            onClick={closeMarketPage}
-            className="inline-flex items-center gap-1 rounded-lg px-2 py-1 text-body text-fg-secondary transition-colors hover:bg-state-soft/60 hover:text-fg"
-          >
-            <ChevronLeft className="h-4 w-4" />
-            返回{getSettingsCategoryLabel('tools')}
-          </button>
-        </div>
-        <div className="min-h-0 flex-1 overflow-hidden">
-          <MarketSection />
-        </div>
-      </div>
-    );
-  }
 
   const allSections = [
     { id: 'settings-theme', element: <ThemeSection /> },
@@ -153,7 +122,6 @@ export function SettingsContent({ activeCategory, searchQuery, onNavigate }: Set
       ),
     },
     { id: 'settings-about', element: <AboutSection /> },
-    { id: 'settings-plugins', element: <PluginSection /> },
   ];
   // 搜索时渲染全部 Section（隐藏不匹配的），确保所有 SettingItem 注册到搜索索引；
   // 非搜索时只渲染当前分类，零额外开销。

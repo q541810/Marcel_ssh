@@ -1032,15 +1032,7 @@ pub async fn sftp_upload_folder_stream(
 }
 
 /// 递归复制本地目录（拖拽上传的暂存复制）。
-///
-/// 注意：`commands/plugin_install.rs` 里有一个**同名但不同语义**的实现
-/// （`std::io::Result<()>` 版本），两者存在实质差异，不能盲目合并去重：
-/// - 本实现跳过符号链接、只复制普通文件——拖拽的目录里可能有指向任意位置的
-///   链接，顺藤摸瓜复制会拖进无关内容甚至敏感数据；
-/// - plugin_install 版本不跳链接（`fs::copy` 跟随复制内容），服务于解压后的
-///   插件目录跨卷 rename 失败时的回退复制。
-///
-/// 改任何一边之前先确认另一边的场景是否适用。
+/// 跳过符号链接，只复制普通文件，防止带入目录外的敏感数据。
 fn copy_dir_recursive(src: &Path, dest: &Path) -> Result<(), AppError> {
     std::fs::create_dir_all(dest)
         .map_err(|e| AppError::Ssh(format!("创建目录失败 {}: {}", dest.display(), e)))?;

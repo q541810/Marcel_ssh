@@ -31,7 +31,6 @@ import AgentTranscript from "./AgentTranscript";
 import { isCommandDraft } from "./agentCommandEntries";
 import PlanList from "./PlanList";
 import type { AgentCommandMenuHandle } from "./AgentCommandMenu";
-import { notifyInputStopped } from "./panel/inputActivity";
 import { useAgentAttachments } from "@/hooks/useAgentAttachments";
 import { useAgentDraftActions } from "@/hooks/useAgentDraftActions";
 import { EMPTY_DRAFT, useAgentDraftStore } from "@/stores/agentDraftStore";
@@ -346,7 +345,6 @@ export default function AgentPanel() {
     canInteract,
     userJustSentRef,
     onRollback: showRollbackNotice,
-    onSend: notifyInputStopped,
   });
 
   const handleCopyMessage = useCallback(async (message: AgentMessage) => {

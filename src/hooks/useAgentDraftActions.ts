@@ -32,7 +32,6 @@ interface Args {
   canInteract: boolean;
   userJustSentRef: MutableRefObject<boolean>;
   onRollback?: (removedCount: number) => void;
-  onSend?: () => void;
 }
 
 /** 两端共用发送快照与撤回恢复；异步结果始终回到发起操作的草稿。 */
@@ -44,7 +43,6 @@ export function useAgentDraftActions({
   canInteract,
   userJustSentRef,
   onRollback,
-  onSend,
 }: Args) {
   const sending = useAgentDraftStore((s) => !!s.sending[attachments.draftKey]);
   const latestSendIdRef = useRef<string | null>(null);
@@ -57,7 +55,6 @@ export function useAgentDraftActions({
   const enqueue = useCallback((targetConversationId: string, targetSessionId: string, insert: boolean) => {
     const detached = attachments.takeDetachedDraft();
     if (!detached) return;
-    onSend?.();
     const queued = useAgentQueueStore.getState().enqueue({
       conversationId: targetConversationId,
       sessionId: targetSessionId,
@@ -75,7 +72,7 @@ export function useAgentDraftActions({
     }
     // 入队与回合结束之间可能刚好错过了空窗；空闲且未暂停时由它立刻发出（忙则无事发生）。
     void drainQueue(targetConversationId);
-  }, [attachments, connectionId, onSend]);
+  }, [attachments, connectionId]);
 
   const send = useCallback(async (insert = false) => {
     if (!canInteract || !sessionId) return;
@@ -94,7 +91,6 @@ export function useAgentDraftActions({
     if (!snapshot) return;
     latestSendIdRef.current = snapshot.id;
     userJustSentRef.current = true;
-    onSend?.();
     try {
       const taskId = await useTaskStore.getState().startTask(
         sessionId,
@@ -140,7 +136,6 @@ export function useAgentDraftActions({
     conversationId,
     canInteract,
     userJustSentRef,
-    onSend,
     enqueue,
   ]);
 

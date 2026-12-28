@@ -1,10 +1,14 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import type { MouseEvent as ReactMouseEvent } from 'react';
 import { useSettingsStore } from '@/stores/settingsStore';
-import { OPEN_BOTTOM_TAB_EVENT, registerBottomPanelHost } from '@/lib/bottomPanelNav';
+import {
+  BOTTOM_TAB_STORAGE_KEY,
+  OPEN_BOTTOM_TAB_EVENT,
+  isBottomTab,
+  registerBottomPanelHost,
+} from '@/lib/bottomPanelNav';
 
 const PANEL_RATIO_KEY = 'marcel:panelHeightRatio';
-const ACTIVE_TAB_KEY = 'marcel:terminalActiveTab';
 const MIN_PANEL_HEIGHT = 100;
 const MAX_PANEL_HEIGHT = 500;
 const RESIZE_SETTLE_MS = 120;
@@ -32,7 +36,8 @@ export function useTerminalBottomPanel() {
 
   const [activeTab, setActiveTabRaw] = useState<string | null>(() => {
     try {
-      return localStorage.getItem(ACTIVE_TAB_KEY);
+      const saved = localStorage.getItem(BOTTOM_TAB_STORAGE_KEY);
+      return isBottomTab(saved) ? saved : null;
     } catch {
       return null;
     }
@@ -46,9 +51,9 @@ export function useTerminalBottomPanel() {
     setActiveTabRaw(tab);
     try {
       if (tab) {
-        localStorage.setItem(ACTIVE_TAB_KEY, tab);
+        localStorage.setItem(BOTTOM_TAB_STORAGE_KEY, tab);
       } else {
-        localStorage.removeItem(ACTIVE_TAB_KEY);
+        localStorage.removeItem(BOTTOM_TAB_STORAGE_KEY);
       }
     } catch {
       // localStorage can be unavailable in restricted WebView contexts.
@@ -62,7 +67,7 @@ export function useTerminalBottomPanel() {
     const unregister = registerBottomPanelHost();
     const onOpenTab = (event: Event) => {
       const tab = (event as CustomEvent<{ tab?: unknown }>).detail?.tab;
-      if (typeof tab === 'string' && tab) setActiveTab(tab);
+      if (isBottomTab(tab)) setActiveTab(tab);
     };
     window.addEventListener(OPEN_BOTTOM_TAB_EVENT, onOpenTab);
     return () => {

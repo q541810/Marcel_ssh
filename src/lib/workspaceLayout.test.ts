@@ -567,11 +567,7 @@ describe('侧栏收起补间期间的内容层宽度', () => {
   });
 
   it('收起补间途中给内容宽，落定之后才归零', () => {
-    const base = {
-      contentWidth: 280,
-      asideWidth: 0,
-      hostsPluginWebview: false,
-    };
+    const base = { contentWidth: 280 };
 
     // 刚开始收：aside 已经在窄，内容层还得按 280 排版（否则标题被挤成一字一行）
     expect(resolveSidebarInnerWidth({ ...base, sidebarOpen: false, collapseSettled: false })).toBe(280);
@@ -580,25 +576,5 @@ describe('侧栏收起补间期间的内容层宽度', () => {
     // 开着的时候永远是内容宽，补间状态无关
     expect(resolveSidebarInnerWidth({ ...base, sidebarOpen: true, collapseSettled: false })).toBe(280);
     expect(resolveSidebarInnerWidth({ ...base, sidebarOpen: true, collapseSettled: true })).toBe(280);
-  });
-
-  it('承载插件原生 WebView 时，内容层必须跟 aside 同步（CSS 裁不到 WebView）', () => {
-    const base = {
-      contentWidth: 280,
-      hostsPluginWebview: true,
-    };
-
-    // 收起途中 aside 在变窄：内容层跟着变，WebView 量出来的尺寸才不会浮在界面上
-    expect(
-      resolveSidebarInnerWidth({ ...base, sidebarOpen: false, collapseSettled: false, asideWidth: 180 }),
-    ).toBe(180);
-    // 收干净之后两边都是 0
-    expect(
-      resolveSidebarInnerWidth({ ...base, sidebarOpen: false, collapseSettled: true, asideWidth: 0 }),
-    ).toBe(0);
-    // 开着的时候两边同宽
-    expect(
-      resolveSidebarInnerWidth({ ...base, sidebarOpen: true, collapseSettled: false, asideWidth: 280 }),
-    ).toBe(280);
   });
 });

@@ -2,9 +2,9 @@ use base64::Engine;
 use serde::Serialize;
 use tauri::{AppHandle, State};
 
-use crate::commands::market::{download_first_with_progress, zip_urls_for_branch};
 use crate::emit_event;
 use crate::error::AppError;
+use crate::skills::download::{download_first_with_progress, zip_urls_for_branch};
 use crate::skills::github::parse_skill_url;
 use crate::skills::parser::{
     discover_repo_skills, process_md, process_repo_archive, process_zip, validate_resources,
@@ -66,7 +66,7 @@ struct CachedArchive {
 static ARCHIVE_CACHE: tokio::sync::Mutex<Option<CachedArchive>> =
     tokio::sync::Mutex::const_new(None);
 
-/// 下载仓库 archive（复用市场镜像 / 代理兜底 / 大小上限），带短时缓存与进度。
+/// 下载仓库 archive（内置镜像 / 代理兜底 / 大小上限），带短时缓存与进度。
 ///
 /// 进度经 `skill-import-progress` 事件（`importId` / `received` / `total`）推送，
 /// 用户可经 `skill_import_cancel(import_id)` 中断（返回 `Cancelled`）。命中缓存时
@@ -76,15 +76,13 @@ async fn download_repo_archive(
     app: &AppHandle,
     state: &AppState,
     src: &crate::skills::github::SkillSource,
-    mirror: Option<&str>,
     import_id: Option<&str>,
 ) -> Result<std::sync::Arc<Vec<u8>>, AppError> {
     let key = format!(
-        "{}|{}|{}|{}",
+        "{}|{}|{}",
         src.owner,
         src.repo,
-        src.branch.as_deref().unwrap_or(""),
-        mirror.unwrap_or("")
+        src.branch.as_deref().unwrap_or("")
     );
     let mut guard = ARCHIVE_CACHE.lock().await;
     if let Some(c) = guard.as_ref() {
@@ -100,7 +98,7 @@ async fn download_repo_archive(
         .map(|r| r.receiver())
         .unwrap_or(idle_rx);
 
-    let urls = zip_urls_for_branch(&src.owner, &src.repo, src.branch.as_deref(), mirror);
+    let urls = zip_urls_for_branch(&src.owner, &src.repo, src.branch.as_deref());
     let app_for_emit = app.clone();
     let id_for_emit = import_id.map(str::to_string);
     let on_progress = move |received: u64, total: u64| {
@@ -139,12 +137,10 @@ pub async fn skill_discover_from_url(
     app: AppHandle,
     state: State<'_, AppState>,
     url: String,
-    mirror: Option<String>,
     import_id: Option<String>,
 ) -> Result<SkillDiscovery, AppError> {
     let src = parse_skill_url(&url)?;
-    let bytes =
-        download_repo_archive(&app, &state, &src, mirror.as_deref(), import_id.as_deref()).await?;
+    let bytes = download_repo_archive(&app, &state, &src, import_id.as_deref()).await?;
     let all = discover_repo_skills(&bytes).map_err(AppError::Config)?;
 
     // 地址指向子目录时，只在该子树内找
@@ -178,13 +174,11 @@ pub async fn skill_import_from_url(
     state: State<'_, AppState>,
     url: String,
     subpath: Option<String>,
-    mirror: Option<String>,
     import_id: Option<String>,
 ) -> Result<ParsedSkill, AppError> {
     let src = parse_skill_url(&url)?;
     let target = subpath.or_else(|| src.subpath.clone()).unwrap_or_default();
-    let bytes =
-        download_repo_archive(&app, &state, &src, mirror.as_deref(), import_id.as_deref()).await?;
+    let bytes = download_repo_archive(&app, &state, &src, import_id.as_deref()).await?;
     process_repo_archive(&bytes, &target).map_err(AppError::Config)
 }
 

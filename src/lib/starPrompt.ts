@@ -1,5 +1,5 @@
 /** Star 弹窗触发控制：每周最多一次、可永久忽略、启动计数每 N 次尝试一次。
- *  纯函数 + localStorage（与 marketStore 同款 try/catch 模式），桌面/移动端共享。 */
+ *  纯函数 + localStorage，桌面/移动端共享。 */
 
 const IGNORED_KEY = 'marcel.starPrompt.ignored';
 const LAST_SHOWN_KEY = 'marcel.starPrompt.lastShown';
@@ -52,11 +52,6 @@ function shouldShowNow(): boolean {
   if (read(LAST_SHOWN_KEY) === undefined) return false;
   markShown();
   return true;
-}
-
-/** 安装成功后的触发点（市场页「一键安装」成功时调用）。 */
-export function maybeShowStarPromptOnInstall(): boolean {
-  return shouldShowNow();
 }
 
 /** 启动触发点：每 LAUNCH_THRESHOLD 次启动尝试一次；尝试后计数归零，

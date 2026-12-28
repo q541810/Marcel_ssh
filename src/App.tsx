@@ -31,8 +31,6 @@ import { useUiTheme } from '@/hooks/useUiTheme';
 import { useUiFont } from '@/hooks/useUiFont';
 import { useTaskStore } from '@/stores/taskStore';
 import { useSkillStore } from '@/stores/skillStore';
-import { usePluginStore } from '@/stores/pluginStore';
-import { useMarketStore } from '@/stores/marketStore';
 import { useJobStore } from '@/stores/jobStore';
 import { useViewStore, byMount } from '@/stores/viewStore';
 import { attachTransferListeners, detachTransferListeners } from '@/stores/sftpTransferManager';
@@ -59,10 +57,6 @@ import {
 } from '@/lib/workspaceLayout';
 import SplitHandle from '@/components/layout/SplitHandle';
 import { registerBuiltinViews } from '@/components/layout/builtinViews';
-import PluginWebviewSlot from '@/plugins/PluginWebviewSlot';
-import { initPluginIpc } from '@/plugins/pluginIpc';
-import { ensurePluginRegistryListener } from '@/stores/pluginStore';
-import { initRegionBridge, notifyNavChange } from '@/plugins/injection';
 import { hydrateBootstrapData } from '@/stores/bootstrap';
 
 const lazyCache = new Map<string, LazyExoticComponent<ComponentType>>();
@@ -171,10 +165,6 @@ export default function App() {
   const updateSettings = useSettingsStore((s) => s.update);
   const setAgentMode = useTaskStore((s) => s.setMode);
   const fetchSkills = useSkillStore((s) => s.fetchSkills);
-  const fetchPlugins = usePluginStore((s) => s.fetchPlugins);
-  const syncInjections = usePluginStore((s) => s.syncInjections);
-  const rehydrateInjections = usePluginStore((s) => s.rehydrateInjections);
-  const pluginRefreshKey = usePluginStore((s) => s.refreshKey);
 
   const sidebarRequested = workspaceLayout?.sidebarOpen ?? DEFAULT_WORKSPACE_LAYOUT.sidebarOpen;
   const agentPanelOpen = workspaceLayout?.agentOpen ?? DEFAULT_WORKSPACE_LAYOUT.agentOpen;
@@ -184,9 +174,6 @@ export default function App() {
    */
   const dockPanel = dockPanelOf(workspaceLayout);
   const agentPrimary = dockPanel === 'terminal';
-  const disabledPlugins = useSettingsStore((s) => s.settings.disabledPlugins);
-  const disableAllInjections = useSettingsStore((s) => s.settings.disableAllInjections);
-  const authorizedCapabilities = useSettingsStore((s) => s.settings.authorizedCapabilities);
   const centerProviders = useMemo(() => byMount(providers, 'center'), [providers]);
   const agentProviders = useMemo(() => byMount(providers, 'agent'), [providers]);
   const activeProvider = useMemo(
@@ -194,13 +181,9 @@ export default function App() {
     [providers, activeId],
   );
   const isExclusive = activeProvider?.exclusive ?? false;
-  // sidebar: 跟随当前激活的 NavRail 项，插件可用（需设置 navGroup 才能出现在导航栏）
   const sidebarProvider =
     !isExclusive && activeProvider?.mount === 'sidebar' ? activeProvider : null;
-  // center: 非 exclusive 时固定取 order 最小者，builtin.terminal(order=10, 不可禁用) 常驻，插件实际无法使用
   const centerProvider = isExclusive ? activeProvider : centerProviders[0];
-  // agent: 固定取 order 最小者，builtin.agent(order=10, 不可禁用) 常驻，
-  // 插件 agent 视图必须 order<10 才能显示（同时顶掉内置 Agent 面板），实际不可用
   const agentProvider = isExclusive ? null : agentProviders[0];
   // 布局求解、拖动和导航排版都以实际可见状态为准，切换视图时保留用户的开合偏好。
   const sidebarOpen = sidebarRequested && sidebarProvider !== null;
@@ -208,7 +191,6 @@ export default function App() {
   const dockProvider = agentPrimary ? centerProviders[0] : agentProvider;
   const effectiveAgentPanelOpen = agentPanelOpen && !isExclusive && dockProvider !== null;
   const [dockMounted, setAgentPanelMounted] = useState(effectiveAgentPanelOpen);
-  const dockWasUnmountedRef = useRef(!effectiveAgentPanelOpen);
 
   useEffect(() => {
     attachTransferListeners();
@@ -263,18 +245,6 @@ export default function App() {
       dockUnmountTimeoutRef.current = null;
     }, AGENT_PANEL_COLLAPSE_MS);
   }, [effectiveAgentPanelOpen]);
-
-  useEffect(() => {
-    if (!dockMounted) return;
-    if (!dockWasUnmountedRef.current) return;
-    dockWasUnmountedRef.current = false;
-    rehydrateInjections();
-  }, [dockMounted, rehydrateInjections]);
-
-  useEffect(() => {
-    if (dockMounted) return;
-    dockWasUnmountedRef.current = true;
-  }, [dockMounted]);
 
   useEffect(() => {
     const el = mainRowRef.current;
@@ -354,18 +324,14 @@ export default function App() {
     return () => clearTimeout(timer);
   }, [sidebarOpen]);
   /**
-   * 内容层真正该有的宽度 —— 规则本身在 `resolveSidebarInnerWidth`（含两条约束的成因）。
+   * 内容层真正该有的宽度 —— 规则本身在 `resolveSidebarInnerWidth`。
    * 直写 DOM 的手势路径也调它，两边口径必须一致，否则侧栏收起落定后再拖一下 dock，
    * 内容层会被重新撑开、把收起的侧栏内容顶到主区域上。
    */
-  const sidebarHostsPluginWebview =
-    sidebarProvider !== null && sidebarProvider.pluginId !== 'builtin';
   const sidebarInnerWidth = resolveSidebarInnerWidth({
     sidebarOpen,
     collapseSettled: sidebarCollapseSettled,
     contentWidth: sidebarContentWidth,
-    asideWidth: sidebarWidth,
-    hostsPluginWebview: sidebarHostsPluginWebview,
   });
   const dockWidth = resolvedLayout.dockWidth;
   const dockVisible = effectiveAgentPanelOpen && dockWidth > 0;
@@ -506,8 +472,6 @@ export default function App() {
       sidebarOpen: session.sidebarOpen,
       collapseSettled: sidebarCollapseSettled,
       contentWidth: sidebarContentWidth,
-      asideWidth: layout.sidebarWidth,
-      hostsPluginWebview: sidebarHostsPluginWebview,
     });
     session.baseCurrent = base;
     session.touchedOverride = true;
@@ -522,7 +486,7 @@ export default function App() {
       isExclusive: session.isExclusive,
     };
     applyDragWidths(layout, sidebarInnerWidth);
-  }, [applyDragWidths, sidebarCollapseSettled, sidebarHostsPluginWebview]);
+  }, [applyDragWidths, sidebarCollapseSettled]);
 
   const startPanelResize = useCallback(
     (side: PanelSide, e: React.PointerEvent<HTMLDivElement>) => {
@@ -662,8 +626,6 @@ export default function App() {
         sidebarOpen,
         collapseSettled: sidebarCollapseSettled,
         contentWidth: sidebarContentWidth,
-        asideWidth: solved.sidebarWidth,
-        hostsPluginWebview: sidebarHostsPluginWebview,
       });
       liveOverrideRef.current = {
         side,
@@ -700,7 +662,6 @@ export default function App() {
       layoutWidth,
       sidebarBounds,
       sidebarCollapseSettled,
-      sidebarHostsPluginWebview,
       sidebarOpen,
       workspaceLayout,
     ],
@@ -784,41 +745,6 @@ export default function App() {
     hydrateBootstrapData().catch(err => {
       console.error('Failed to hydrate bootstrap data:', err);
     });
-    initPluginIpc().catch(err => {
-      console.error('Failed to init plugin IPC:', err);
-    });
-    initRegionBridge();
-    // 插件市场后台检查更新（不阻塞启动）
-    void useMarketStore.getState().fetch().catch(() => {});
-    // 订阅是同步幂等的（守卫同步生效），返回值必须接：卸载时退订，
-    // StrictMode 第二轮挂载会重新注册。
-    return ensurePluginRegistryListener();
-  }, []);
-
-  // 设置加载完成、或 disabledPlugins 变化时再拉插件并对齐 viewStore。
-  // 覆盖：启动竞态、设置页保存禁用、错误页「禁用」等路径。
-  useEffect(() => {
-    if (!settingsLoaded) return;
-    fetchPlugins().catch(err => {
-      console.error('Failed to load plugins:', err);
-    });
-  }, [settingsLoaded, disabledPlugins, fetchPlugins]);
-
-  // Reconcile content-script injections when capability authorization / safe-mode
-  // toggle changes. fetchPlugins already syncs on enablement changes.
-  useEffect(() => {
-    if (!settingsLoaded) return;
-    syncInjections();
-  }, [syncInjections, settingsLoaded, disableAllInjections, authorizedCapabilities]);
-
-  // Emit a UI nav-change event to content scripts when the active view
-  // switches. Also fire once on mount so late-loaded plugins learn the
-  // initial view.
-  const activeIdRef = useRef(activeId);
-  activeIdRef.current = activeId;
-  useEffect(() => {
-    notifyNavChange(null, activeId);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
   // 归档清理：等设置加载完成后再跑（天数来自设置）。0 = 永不清理。
@@ -856,7 +782,6 @@ export default function App() {
   const handleNavChange = (id: string) => {
     if (id !== activeId) {
       setActiveId(id);
-      notifyNavChange(activeId, id);
     }
     // 收起后点当前导航项也能重新展开侧栏。
     const p = providers.find((x) => x.id === id);
@@ -873,11 +798,7 @@ export default function App() {
    *  「Agent 占主区域」时它留在 Agent 上方（主区域顶条），不跟终端进 dock。 */
   const terminalBody = (
     <main className="flex-1 flex flex-col min-w-0 overflow-hidden">
-      {centerProvider && centerProvider.pluginId !== 'builtin' ? (
-        <PluginWebviewSlot key={`${centerProvider.id}-${pluginRefreshKey}`} provider={centerProvider} />
-      ) : (
-        <Suspense fallback={null}>{CenterView && <CenterView />}</Suspense>
-      )}
+      <Suspense fallback={null}>{CenterView && <CenterView />}</Suspense>
     </main>
   );
 
@@ -890,12 +811,7 @@ export default function App() {
   );
 
   /** Agent 面板内容（挂载点 agent）。 */
-  const agentPane =
-    agentProvider && agentProvider.pluginId !== 'builtin' ? (
-      <PluginWebviewSlot key={`${agentProvider.id}-${pluginRefreshKey}`} provider={agentProvider} />
-    ) : (
-      AgentView && <AgentView />
-    );
+  const agentPane = AgentView && <AgentView />;
 
   return (
     <div className="relative">
@@ -939,9 +855,7 @@ export default function App() {
                 看着像被碾过。裁切交给 aside 自己的 overflow-hidden，补间落定后内容层再收回 0。
               */}
               <div ref={sidebarInnerRef} style={{ width: `${sidebarInnerWidth}px`, height: '100%' }}>
-                {sidebarProvider && sidebarProvider.pluginId !== 'builtin' ? (
-                  <PluginWebviewSlot key={`${sidebarProvider.id}-${pluginRefreshKey}`} provider={sidebarProvider} />
-                ) : SidebarView ? (
+                {SidebarView ? (
                   <Suspense fallback={null}>
                     <SidebarView />
                   </Suspense>
@@ -974,10 +888,7 @@ export default function App() {
             终端主体换到右侧固定栏。标签栏不跟着走：它恒驻主区域顶条（此时在
             Agent 上方），dock 里只停终端本体——dock 合上（终端没显示）时标签栏
             照样在：只要还有 SSH 会话，这里就是唯一能看见/切换/重连它们的地方
-            （没有会话时 TabBar 自己返回 null）。区域名跟随**逻辑面板**而不是物理左右
-            （center = 终端那一份视图 / agent = Agent 面板）：挂载点本身就是逻辑的
-            （builtin.terminal 的 mount 就是 center），插件按区域名注入时不会因为
-            用户换了布局而漂到另一边。
+            （没有会话时 TabBar 自己返回 null）。区域名跟着面板走，使布局切换后主题样式仍然生效。
           */}
           <div
             data-region={agentPrimary ? 'agent' : 'center'}
@@ -985,13 +896,9 @@ export default function App() {
           >
             {isExclusive ? (
               <div className="flex-1 flex flex-col min-w-0 overflow-hidden bg-surface animate-settings-workspace-enter">
-                {centerProvider && centerProvider.pluginId !== 'builtin' ? (
-                  <PluginWebviewSlot key={`${centerProvider.id}-${pluginRefreshKey}`} provider={centerProvider} />
-                ) : (
-                  <Suspense fallback={<div className="flex-1 bg-surface" />}>
-                    {CenterView && <CenterView />}
-                  </Suspense>
-                )}
+                <Suspense fallback={<div className="flex-1 bg-surface" />}>
+                  {CenterView && <CenterView />}
+                </Suspense>
               </div>
             ) : agentPrimary ? (
               <>
@@ -1059,12 +966,6 @@ export default function App() {
       <StarPromptModal />
       <GlobalInteractionOverlay />
       <QuitGuard />
-
-      {/* Shared overlay container for content-script plugins. Fixed, full
-          screen, no pointer events by default; plugins opt-in via
-          marcel.overlay.create(). Children are tagged data-plugin-id for
-          cleanup on deactivation. */}
-      <div id="marcel-overlays" style={{ position: 'fixed', inset: '0', pointerEvents: 'none', zIndex: 99998 }} />
 
       <OnboardingWizard
         open={showOnboarding}

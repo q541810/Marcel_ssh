@@ -4,7 +4,7 @@ import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { useTerminalBottomPanel } from './useTerminalBottomPanel';
 import { useSettingsStore } from '@/stores/settingsStore';
-import { isBottomPanelMounted, requestBottomTab } from '@/lib/bottomPanelNav';
+import { BOTTOM_TAB_STORAGE_KEY, isBottomPanelMounted, requestBottomTab } from '@/lib/bottomPanelNav';
 
 (globalThis as Record<string, unknown>).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -130,6 +130,19 @@ describe('useTerminalBottomPanel 落库门控', () => {
 });
 
 describe('useTerminalBottomPanel 响应「请求切到某个标签」', () => {
+  it('升级后忽略已移除的标签，保留可用的底栏选择', () => {
+    localStorage.setItem(BOTTOM_TAB_STORAGE_KEY, 'obsolete-tab');
+    act(() => root.render(<Host key="restore" />));
+    expect(latest!.activeTab).toBeNull();
+    expect(latest!.displayTab).toBeNull();
+
+    act(() => requestBottomTab('process'));
+    act(() => requestBottomTab('obsolete-tab'));
+    act(() => root.render(<Host key="restore-again" />));
+    expect(latest!.activeTab).toBe('process');
+    expect(latest!.displayTab).toBe('process');
+  });
+
   it('底栏收着时：展开并切到请求的标签，且登记为在场宿主', () => {
     expect(latest!.activeTab).toBeNull();
     expect(isBottomPanelMounted()).toBe(true);

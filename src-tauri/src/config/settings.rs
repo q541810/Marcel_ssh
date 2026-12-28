@@ -229,9 +229,8 @@ pub struct AgentModeSettings {
     #[serde(default)]
     pub context_window: u64,
     /// When true, `Disposition::ForceApproval` in Auto mode still opens the
-    /// human-approval dialog (system-level commands, protected paths, plugin
-    /// declarations…). Default false: Auto is fully autonomous, including
-    /// force-approval cases.
+    /// human-approval dialog for system-level commands and protected paths.
+    /// Default false: Auto is fully autonomous, including force-approval cases.
     #[serde(default)]
     pub auto_mode_force_approval: bool,
     /// 用户给**某个工具**定的审批档位（键 = 工具名，`local_` 前缀的本机工具与远端
@@ -1026,19 +1025,6 @@ pub struct AppSettings {
     /// Whether the user has completed the onboarding wizard.
     #[serde(default)]
     pub has_completed_onboarding: bool,
-    /// Disabled plugin IDs. Plugins listed here are scanned but not loaded.
-    #[serde(default)]
-    pub disabled_plugins: Vec<String>,
-    /// Per-plugin authorized capability IDs. If a plugin is not in the map,
-    /// all declared capabilities are authorized (backward compatible).
-    /// If a plugin IS in the map, only the listed capabilities are authorized.
-    #[serde(default)]
-    pub authorized_capabilities: HashMap<String, Vec<String>>,
-    /// Safe-mode switch: when true, skip all content-script injections on
-    /// startup. Used to recover from a plugin whose injected JS hangs the
-    /// main window.
-    #[serde(default)]
-    pub disable_all_injections: bool,
     /// 折叠「已完成且过程较长」的回合（前端 `ConversationDisplaySection`）。
     /// 后端不读它，只负责持久化 —— 但**必须有这个字段**，否则前端写进来会被
     /// serde 静默丢弃、重启即失效。
@@ -1139,9 +1125,6 @@ impl Default for AppSettings {
             command_timeout_secs: default_command_timeout(),
             archive_retention_days: default_archive_retention_days(),
             has_completed_onboarding: false,
-            disabled_plugins: vec![],
-            authorized_capabilities: HashMap::new(),
-            disable_all_injections: false,
             fold_completed_turns: true,
             privacy_mode: false,
             show_mascot: true,
@@ -2075,50 +2058,23 @@ mod tests {
     }
 
     #[test]
-    fn disabled_plugins_defaults_to_empty() {
-        let s = AppSettings::default();
-        assert!(s.disabled_plugins.is_empty());
-    }
-
-    #[test]
-    fn disabled_plugins_roundtrip() {
-        let mut settings = AppSettings::default();
-        settings.disabled_plugins = vec!["plug-a".into(), "plug-b".into()];
-        let json = serde_json::to_string(&settings).expect("serialize");
-        let parsed: AppSettings = serde_json::from_str(&json).expect("deserialize");
-        assert_eq!(parsed.disabled_plugins, vec!["plug-a", "plug-b"]);
-    }
-
-    #[test]
-    fn disabled_plugins_loads_missing_as_empty() {
-        let json = "{\"fontSize\": 14}";
-        let parsed: AppSettings =
-            serde_json::from_str(json).expect("missing disabledPlugins should load");
-        assert!(parsed.disabled_plugins.is_empty());
-    }
-
-    #[test]
-    fn disable_all_injections_defaults_false() {
-        let s = AppSettings::default();
-        assert!(!s.disable_all_injections);
-    }
-
-    #[test]
-    fn disable_all_injections_loads_missing_as_false() {
-        let json = "{\"fontSize\": 14}";
-        let parsed: AppSettings =
-            serde_json::from_str(json).expect("missing disableAllInjections should load");
-        assert!(!parsed.disable_all_injections);
-    }
-
-    #[test]
-    fn disable_all_injections_roundtrip() {
-        let mut settings = AppSettings::default();
-        settings.disable_all_injections = true;
-        let json = serde_json::to_string(&settings).expect("serialize");
-        assert!(json.contains("\"disableAllInjections\":true"));
-        let parsed: AppSettings = serde_json::from_str(&json).expect("deserialize");
-        assert!(parsed.disable_all_injections);
+    fn retired_extensions_do_not_affect_settings_on_upgrade() {
+        let old = serde_json::json!({
+            "fontSize": 16,
+            "disabledPlugins": ["old"],
+            "authorizedCapabilities": {"old": ["ssh.exec"]},
+            "disableAllInjections": true
+        });
+        let parsed: AppSettings = serde_json::from_value(old).expect("load existing settings");
+        assert_eq!(parsed.font_size, 16);
+        let saved = serde_json::to_value(parsed).unwrap();
+        for key in [
+            "disabledPlugins",
+            "authorizedCapabilities",
+            "disableAllInjections",
+        ] {
+            assert!(saved.get(key).is_none());
+        }
     }
 
     /// 长期记忆：总开关默认开、后台复盘默认关；已经保存过开关状态的配置照旧。

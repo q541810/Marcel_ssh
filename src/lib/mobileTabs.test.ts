@@ -29,7 +29,7 @@ describe('mobile tabs', () => {
     expect(isMobileTab('agent')).toBe(true);
     expect(isMobileTab('files')).toBe(true);
     expect(isMobileTab('settings')).toBe(true);
-    expect(isMobileTab('plugins')).toBe(false);
+    expect(isMobileTab('unknown')).toBe(false);
     expect(isMobileTab('unknown')).toBe(false);
   });
 });

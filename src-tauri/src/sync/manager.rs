@@ -109,7 +109,6 @@ impl TauriEvents {
 impl SyncEvents for TauriEvents {
     fn status(&self, status: &SyncStatus) {
         use tauri::Emitter;
-        // 直接 `emit`，不走 `emit_event`：状态里有存储地址 / 账号，不该镜像给插件事件总线。
         if let Some(app) = self.app.read().as_ref() {
             let _ = app.emit("sync-status", status);
         }

@@ -2,13 +2,11 @@
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import type { ReloadDiff } from "@/lib/types";
 import { useDebugStore } from "@/stores/debugStore";
 import DebugPage from "./DebugPage";
 
 const mocks = vi.hoisted(() => ({
   addDebugServer: vi.fn(),
-  pluginReload: vi.fn<() => Promise<ReloadDiff>>(),
   viewSetActiveId: vi.fn(),
   connections: [] as Array<{ id: string }>,
 }));
@@ -21,9 +19,6 @@ vi.mock("@/stores/connectionStore", () => ({
 vi.mock("@/stores/viewStore", () => ({
   useViewStore: { getState: () => ({ setActiveId: mocks.viewSetActiveId }) },
 }));
-vi.mock("@/lib/tauri", () => ({
-  pluginReload: mocks.pluginReload,
-}));
 
 let host: HTMLDivElement;
 let root: Root;
@@ -32,11 +27,6 @@ beforeEach(() => {
   vi.resetAllMocks();
   vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
   vi.useFakeTimers();
-  mocks.pluginReload.mockResolvedValue({
-    allIds: ["plugin-a", "plugin-b"],
-    changed: ["plugin-a", "plugin-b"],
-    removed: ["plugin-old"],
-  });
   mocks.connections = [];
   localStorage.removeItem("marcel.debug.lightMode");
   localStorage.removeItem("marcel.debug.67Mode");
@@ -61,14 +51,6 @@ afterEach(() => {
 
 async function render() {
   await act(async () => root.render(<DebugPage />));
-}
-
-function buttonWithText(text: string): HTMLButtonElement {
-  const button = Array.from(host.querySelectorAll("button")).find((candidate) =>
-    candidate.textContent?.includes(text),
-  );
-  expect(button).toBeTruthy();
-  return button!;
 }
 
 function checkboxWithText(text: string): HTMLInputElement {
@@ -197,49 +179,5 @@ describe("DebugPage", () => {
     expect(localStorage.getItem("marcel.debug.67TokenLimit")).toBe("2400");
     expect(localStorage.getItem("marcel.debug.67Speed")).toBe("12");
     expect(localStorage.getItem("marcel.debug.67Thinking")).toBe("1");
-  });
-
-  it("reloads plugins and reports changed and removed plugin counts", async () => {
-    await render();
-    await act(async () => buttonWithText("尝试热重载插件").click());
-
-    expect(mocks.pluginReload).toHaveBeenCalledTimes(1);
-    expect(host.textContent).toContain("变更 2 个");
-    expect(host.textContent).toContain("移除 1 个");
-    expect(buttonWithText("尝试热重载插件").disabled).toBe(false);
-  });
-
-  it("disables plugin reload and prevents duplicate requests while it is pending", async () => {
-    let finishReload!: (diff: ReloadDiff) => void;
-    mocks.pluginReload.mockImplementationOnce(() => new Promise<ReloadDiff>((resolve) => {
-      finishReload = resolve;
-    }));
-    await render();
-    const button = buttonWithText("尝试热重载插件");
-    act(() => button.click());
-
-    expect(button.disabled).toBe(true);
-    expect(button.textContent).toContain("正在尝试热重载");
-    act(() => button.click());
-    expect(mocks.pluginReload).toHaveBeenCalledTimes(1);
-
-    await act(async () => finishReload({ allIds: [], changed: [], removed: [] }));
-    expect(button.disabled).toBe(false);
-    expect(host.textContent).toContain("变更 0 个");
-  });
-
-  it("reports a plugin reload failure and allows another attempt", async () => {
-    mocks.pluginReload.mockRejectedValueOnce(new Error("Plugin scan failed"));
-    await render();
-    const button = buttonWithText("尝试热重载插件");
-    await act(async () => button.click());
-
-    expect(host.textContent).toContain("插件热重载失败");
-    expect(button.disabled).toBe(false);
-
-    await act(async () => button.click());
-    expect(mocks.pluginReload).toHaveBeenCalledTimes(2);
-    expect(host.textContent).toContain("变更 2 个");
-    expect(host.textContent).not.toContain("插件热重载失败");
   });
 });

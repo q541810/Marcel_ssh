@@ -227,7 +227,9 @@ describe('架构门卫', () => {
     expect(GRAPH.files.length).toBeGreaterThan(1100);
     expect(GRAPH.production.length).toBeGreaterThan(800);
     expect(GRAPH.references.filter((r) => r.from.endsWith('.rs')).length).toBeGreaterThan(2500);
-    expect(EDGES.size).toBeGreaterThan(200);
+    expect(EDGES.size).toBeGreaterThan(190);
+    expect(EDGES.has(edgeKey('backend', 'commands', 'skills'))).toBe(true);
+    expect(EDGES.has(edgeKey('frontend', 'components', 'stores'))).toBe(true);
   });
 
   it('清单自洽：id 不重复、层号有效、根目录下还有文件、引用到的模块都存在', () => {

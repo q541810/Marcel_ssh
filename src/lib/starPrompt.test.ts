@@ -1,11 +1,10 @@
 import { beforeEach, afterEach, describe, expect, it, vi } from 'vitest';
 import {
   dismissStarPrompt,
-  maybeShowStarPromptOnInstall,
   maybeShowStarPromptOnLaunch,
 } from '@/lib/starPrompt';
 
-// Node 测试环境无 localStorage —— 提供内存 stub（与 marketStore.test.ts 同款）。
+// Node 测试环境无 localStorage —— 提供内存 stub。
 const storage = new Map<string, string>();
 Object.defineProperty(globalThis, 'localStorage', {
   value: {
@@ -30,21 +29,15 @@ describe('starPrompt', () => {
     vi.restoreAllMocks();
   });
 
-  it('首次安装触发返回 true，冷却期内不重复弹', () => {
-    expect(maybeShowStarPromptOnInstall()).toBe(true);
-    expect(maybeShowStarPromptOnInstall()).toBe(false);
+  it('一周冷却期内达到启动次数也不会重复弹出', () => {
+    storage.set('marcel.starPrompt.lastShown', String(daysAgo(1)));
+    for (let i = 0; i < 7; i++) {
+      expect(maybeShowStarPromptOnLaunch()).toBe(false);
+    }
   });
 
-  it('一周冷却期过后可再次弹出', () => {
-    expect(maybeShowStarPromptOnInstall()).toBe(true);
-    // 把上次弹窗时间改为 8 天前
-    storage.set('marcel.starPrompt.lastShown', String(daysAgo(8)));
-    expect(maybeShowStarPromptOnInstall()).toBe(true);
-  });
-
-  it('忽略后永不弹出（install 与 launch 均不弹）', () => {
+  it('忽略后永不弹出', () => {
     dismissStarPrompt();
-    expect(maybeShowStarPromptOnInstall()).toBe(false);
     // launch 计数达标也不弹
     for (let i = 0; i < 8; i++) {
       expect(maybeShowStarPromptOnLaunch()).toBe(false);
@@ -85,7 +78,6 @@ describe('starPrompt', () => {
       throw new Error('denied');
     };
     try {
-      expect(maybeShowStarPromptOnInstall()).toBe(false);
       expect(maybeShowStarPromptOnLaunch()).toBe(false);
     } finally {
       ls.getItem = origGetItem;

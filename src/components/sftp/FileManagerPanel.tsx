@@ -253,7 +253,7 @@ export default function FileManagerPanel({ sessionId, connectionKey }: FileManag
   }, [currentPath, loadDirectory]);
 
   // 目录记忆走 localStorage（同步、不广播），不再经 settings.update 整份落盘：
-  // 每切一次目录就序列化 + fsync + 重扫插件目录 + 广播设置变更，还会让订阅整份
+  // 每切一次目录就序列化 + fsync + 广播设置变更，还会让订阅整份
   // settings 的本面板再整表重渲染一次。settings 尚未载入时不写，免得把旧记忆冲成 `/`。
   useEffect(() => {
     if (!settingsLoaded) return;

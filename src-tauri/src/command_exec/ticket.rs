@@ -44,14 +44,12 @@ pub enum CancelReason {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CommandSource {
-    /// 用户侧直接执行（ProcessPanel / NetworkPanel / 插件经授权的 `ssh.exec`）。
+    /// 用户侧直接执行（ProcessPanel / NetworkPanel）。
     User,
     /// 系统内部长任务（压缩 / 解压 / 快速删除等由产品功能构造的命令）。
     SystemTask,
     /// Agent `bash` 工具（原 `bash`，已过风险评估与审批）。
     Agent,
-    /// 插件系统后端路由的命令执行。
-    Plugin,
     /// 外部 MCP client 调用（绕过风险评估，外部 agent 自负其责）。
     ExternalMcp,
 }
@@ -88,7 +86,7 @@ pub struct CommandTicket {
     /// command 被重写时必须通过 [`CommandTicket::display_as`] 显式指定。
     pub display_command: String,
     pub source: CommandSource,
-    /// 允许应用弹 sudo 密码框。插件直接调用、系统轮询等须显式启用；
+    /// 允许应用弹 sudo 密码框。系统轮询等须显式启用；
     /// 外部 MCP 保持 false，只在无界面时自动使用当前连接已有的凭据。
     pub interactive_sudo: bool,
     pub(crate) auth_wait: super::auth_wait::AuthWait,

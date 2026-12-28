@@ -12,10 +12,7 @@ type ExitAnimationEnd = (e?: { target?: unknown; currentTarget?: unknown }) => v
 interface PageProps {
   /** Page content (header / body / footer), laid out in a column flexbox. */
   children: ReactNode;
-  /**
-   * Plugin mount point / debugging hook, e.g. `mobile-file-editor`.
-   * Mirrors the `data-region` contract used by src/plugins/injection.
-   */
+  /** 页面标识，供样式和测试定位，如 mobile-file-editor。 */
   region: string;
   /** Extra classes for the root, mainly the background (default zinc-950). */
   className?: string;

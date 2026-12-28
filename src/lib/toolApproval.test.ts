@@ -27,9 +27,9 @@ describe('toolApproval', () => {
       listedTools({
         write_file: 'Approval',
         edit_file: 'Deny',
-        zz_plugin: 'Approval',
+        zz_unknown: 'Approval',
       }),
-    ).toEqual(['edit_file', 'write_file', 'zz_plugin']);
+    ).toEqual(['edit_file', 'write_file', 'zz_unknown']);
   });
 
   it('bash is never an entry of the table: it is shown separately and read-only', () => {

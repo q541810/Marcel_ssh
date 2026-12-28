@@ -2,8 +2,7 @@
 //!
 //! 职责边界（manager 而非纯功能）：
 //! - **组装**：从 [`AgentSpec`]（声明式描述）派生出 provider / registry /
-//!   messages，收敛 Plan / Agent / Auto 三种模式在工具集、system prompt、
-//!   插件段上的差异。
+//!   messages，收敛 Plan / Agent / Auto 三种模式在工具集与 system prompt 上的差异。
 //! - **生命周期**：注册 [`AgentTask`]、spawn [`run_agent_loop`]、统一终态
 //!   更新、取消信号清理与 panic 兜底。
 //!
@@ -30,9 +29,7 @@ use crate::agent::system_prompt::build_system_prompt;
 use crate::agent::task::{AgentMode, AgentStatus, AgentTask, AgentTaskPlan, TurnState};
 use crate::agent::templates::TemplateManager;
 use crate::agent::tools::subagent::{resolve_subagent_candidates, SubagentModelCandidate};
-use crate::agent::tools::{
-    mcp::register_mcp_tools, plugin_tool::register_plugin_tools, subagent, ToolRegistry,
-};
+use crate::agent::tools::{mcp::register_mcp_tools, subagent, ToolRegistry};
 use crate::config::keychain::{self, SecretSlot};
 use crate::config::settings::{CommandApprovalEngine, ExperimentalSettings};
 use crate::error::AppError;
@@ -42,18 +39,11 @@ use crate::llm::provider::{LlmConfig, LlmMessage, LlmRole, ToolDefinition};
 use crate::llm::registry::LlmRegistry;
 use crate::mcp::manager::StartupTools;
 use crate::mcp::store::McpServerConfig;
-use crate::plugins::context::{apply_to_string, SessionContext};
-use crate::plugins::manifest::PluginManifest;
-use crate::plugins::registry::PluginRegistry;
-use crate::ssh::connection::SessionInfo;
 use crate::AppState;
 
 /// 任务启动时，对"从没发现过工具"的 MCP 服务器最多等多久。已有缓存（成功或失败）
 /// 的服务器一律不等。
 const MCP_STARTUP_WAIT: std::time::Duration = std::time::Duration::from_secs(3);
-
-/// 单个插件贡献的 system prompt 段的最大字符数。
-const PLUGIN_SECTION_MAX_CHARS: usize = 2000;
 
 /// 一个 agent 实例的角色。
 #[derive(Debug, Clone, PartialEq)]
@@ -72,7 +62,7 @@ pub enum AgentRole {
 
 impl AgentRole {
     /// 是不是子 agent（`Sub` 与 `LocalSub` 都是：跳过完成通知、不进对话列表的
-    /// 「主任务」语义、插件 / MCP / 多机一律不加载）。
+    /// 「主任务」语义、MCP / 多机一律不加载）。
     fn is_subtask(&self) -> bool {
         matches!(self, AgentRole::Sub { .. } | AgentRole::LocalSub { .. })
     }
@@ -547,7 +537,6 @@ impl AgentManager {
                 settings.llm_registry.clone(),
             )
         };
-        let plugin_manifests = self.state.plugin_registry.read().await.enabled_manifests();
         let registry = self
             .build_registry(
                 &AgentRole::Main,
@@ -557,7 +546,6 @@ impl AgentManager {
                 &enabled_skills,
                 &enabled_mcp_servers,
                 &experimental_settings,
-                &plugin_manifests,
                 &llm_registry,
                 vision,
             )
@@ -767,20 +755,6 @@ impl AgentManager {
         } else {
             None
         };
-        // 插件注册表的读锁只覆盖"取快照"这一小段：下面组装工具集要等 MCP 服务器，
-        // 那是网络往返，不能拿着锁等（异步读写锁里，排队的写者会把后来的读者也
-        // 一并挡住，插件安装 / 启停会跟着卡）。
-        let (plugin_manifests, plugin_sections) = {
-            let guard = self.state.plugin_registry.read().await;
-            let sections = collect_plugin_sections(
-                &guard,
-                &self.state.ssh_manager,
-                &spec.session_id,
-                &spec.mode,
-            )
-            .await;
-            (guard.enabled_manifests(), sections)
-        };
         let registry = self
             .build_registry(
                 &spec.role,
@@ -790,7 +764,6 @@ impl AgentManager {
                 &enabled_skills,
                 &enabled_mcp_servers,
                 &experimental_settings,
-                &plugin_manifests,
                 &llm_registry,
                 resolved.config.vision,
             )
@@ -859,7 +832,6 @@ impl AgentManager {
             // 与首次派发走同一条路）。
             spec.prompt,
             &agent_settings.system_prompt,
-            &plugin_sections,
             &spec.mode,
             audience_of(&spec.role),
             &prompt_extra,
@@ -993,7 +965,6 @@ impl AgentManager {
             conversation_id: spec.conversation_id.clone(),
             conv_db: self.state.conversation_db.clone(),
             cancel_rx: cancel_registration.receiver(),
-            config_dir: self.state.config_dir.clone(),
             is_subtask: spec.role.is_subtask(),
             // 本机子 agent：目标机器是用户自己这台电脑 —— agent loop 据此把
             // `ToolContext` 挂上 `AppState.local_command_exec` 并置 `local_side`。
@@ -1067,10 +1038,10 @@ impl AgentManager {
         Ok(AgentTaskHandle { task_id, join })
     }
 
-    /// 按模式派生工具集（含插件/MCP 注册）。
+    /// 按模式派生工具集（含 MCP 注册）。
     ///
     /// 「谁能拿到哪些内置工具」的收敛发生在 [`build_role_registry`]（角色 × 模式 +
-    /// 本机收窄）；这里只负责**主任务的生态**：插件工具与 MCP 工具。
+    /// 本机收窄）；这里为主任务注册 MCP 工具。
     async fn build_registry(
         &self,
         role: &AgentRole,
@@ -1079,7 +1050,6 @@ impl AgentManager {
         enabled_skills: &[crate::skills::store::Skill],
         enabled_mcp_servers: &[McpServerConfig],
         experimental_settings: &ExperimentalSettings,
-        plugin_manifests: &[PluginManifest],
         llm_registry: &LlmRegistry,
         vision: bool,
     ) -> Arc<ToolRegistry> {
@@ -1090,22 +1060,13 @@ impl AgentManager {
             experimental_settings,
             &resolve_subagent_candidates(llm_registry),
         );
-        // 子 agent 只携带核心读写工具，不加载插件生态，也不去刷新 MCP
-        // server（省一次无谓连接）—— 与只读 Plan 子 agent 一致，提示词里
-        // 的工具列表不会说谎。主任务（role=Main）插件/MCP 全套保留。
-        //
-        // 本机子 agent 是 `is_subtask()`：这条门控天然把它挡在外面（它拿不到插件
-        // 与 MCP 工具，也就没有任何绕过本机工具集的路径）。
-        //
+        // 子 agent 只携带核心工具，不连接 MCP 服务器。
         // 「子 agent 没有 subagent / plan 三件套」这一条不在本处删减：
         // 它由工具声明表的 `ToolRoles::MainOnly` 表达，见
         // `tools/mod.rs` 的 `BUILTIN_TOOLS_COMMON`。
         #[cfg(target_os = "android")]
         registry.bind_linux(linux);
         if !role.is_subtask() {
-            for m in plugin_manifests {
-                register_plugin_tools(&mut registry, &m.id, &m.agent_tools);
-            }
             // MCP 工具：用上次发现的缓存，不为慢 / 连不上的服务器拖住任务启动
             // （详见 `McpManager::tools_for_startup`）。各服务器并行问，互不拖累。
             let mut set = tokio::task::JoinSet::new();
@@ -1214,9 +1175,7 @@ fn audience_of(role: &AgentRole) -> crate::agent::tools::ToolAudience {
 
 /// 按「角色 × 模式」派生 registry（含本机子 agent 的收窄）。
 ///
-/// 抽成自由函数便于单测：`build_registry` 还要注册插件 / MCP 工具，那种依赖整个
-/// `AppState` 与真实的 PluginRegistry，测不了；而「本机子 agent 的工具集必须没有
-/// 远端语义工具」正是最需要钉住的那条。
+/// 抽成自由函数可单测本机子 agent 的工具集，无需准备 MCP 服务器与 AppState。
 ///
 /// 收窄只对本机角色发生：`ToolRegistry::remove` 按名字剔（清单与理由见
 /// [`crate::agent::tools::LOCAL_SUB_EXCLUDED_TOOLS`]）——`roles` 这一维表达不了
@@ -1413,58 +1372,6 @@ pub(crate) fn apply_reasoning_effort(
     }
 }
 
-fn apply_section_context_variables(
-    s: &str,
-    info: Option<&SessionInfo>,
-    session_id: &str,
-) -> String {
-    match info {
-        Some(i) => apply_to_string(s, &SessionContext::from_session(i, session_id)),
-        None => {
-            log::warn!("无法获取会话上下文，systemPromptSection 中的上下文变量替换为空字符串");
-            apply_to_string(s, &SessionContext::empty(session_id))
-        }
-    }
-}
-
-async fn collect_plugin_sections(
-    registry: &PluginRegistry,
-    ssh: &crate::ssh::connection::SshManager,
-    session_id: &str,
-    mode: &AgentMode,
-) -> Vec<String> {
-    if matches!(mode, AgentMode::Plan) {
-        return Vec::new();
-    }
-    let session_info = ssh.get_session_info(session_id).await;
-    let mut sections = Vec::new();
-    for entry in registry.enabled_manifests() {
-        if entry.system_prompt_section.is_none() {
-            continue;
-        }
-        let content = match registry.section_for(&entry.id) {
-            Some(c) => c.to_string(),
-            None => continue,
-        };
-        let substituted =
-            apply_section_context_variables(&content, session_info.as_ref(), session_id);
-        let char_count = substituted.chars().count();
-        let truncated: String = if char_count > PLUGIN_SECTION_MAX_CHARS {
-            log::warn!(
-                "插件 {} systemPromptSection 超过 {} 字符（{}），已截断",
-                entry.id,
-                PLUGIN_SECTION_MAX_CHARS,
-                char_count
-            );
-            substituted.chars().take(PLUGIN_SECTION_MAX_CHARS).collect()
-        } else {
-            substituted
-        };
-        sections.push(truncated);
-    }
-    sections
-}
-
 /// 给主 agent 的用户消息标上发送时刻（模型在请求里看到的时间标记，见 `LlmMessage::sent_at`）。
 ///
 /// 历史里的用户 / 告知消息已带着各自的落库时刻（`project_llm_history`）；本轮 prompt 的
@@ -1511,7 +1418,6 @@ fn build_agent_messages(
     history: Vec<LlmMessage>,
     prompt: Option<String>,
     agent_system_prompt: &str,
-    plugin_sections: &[String],
     mode: &AgentMode,
     audience: crate::agent::tools::ToolAudience,
     extra_sections: &[String],
@@ -1538,7 +1444,6 @@ fn build_agent_messages(
         has_skills,
         &tool_sections,
         agent_system_prompt,
-        plugin_sections,
         mode,
         audience,
         extra_sections,
@@ -2238,7 +2143,7 @@ mod tests {
         );
     }
 
-    /// 子 agent 语义（看护站：完成通知 / 插件 / MCP / 多机一律按「子」处理）。
+    /// 子 agent 语义（看护站：完成通知 / MCP / 多机一律按「子」处理）。
     #[test]
     fn local_sub_is_a_subtask_with_a_parent() {
         let role = AgentRole::LocalSub {

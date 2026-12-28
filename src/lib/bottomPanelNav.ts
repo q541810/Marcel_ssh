@@ -1,3 +1,5 @@
+import { BOTTOM_TABS } from './constants';
+
 /**
  * 请求桌面终端底栏切到某个标签（文件管理、进程…），收着就先展开。
  *
@@ -31,7 +33,12 @@ export function isBottomPanelMounted(): boolean {
   return mountedHosts > 0;
 }
 
+export function isBottomTab(id: unknown): id is string {
+  return BOTTOM_TABS.some((tab) => tab.id === id);
+}
+
 export function requestBottomTab(tab: string): void {
+  if (!isBottomTab(tab)) return;
   try {
     localStorage.setItem(BOTTOM_TAB_STORAGE_KEY, tab);
   } catch {

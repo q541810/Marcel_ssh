@@ -3,7 +3,7 @@
  * MobileFilesHost 共用，**目录记忆的唯一来源**）。
  *
  * 为什么不放进 AppSettings：它是**视图状态**，不是用户设置，而且每切一次目录就
- * 写一次。走 `settings.update` 要把整份设置序列化、fsync、重扫插件目录、广播
+ * 写一次。走 `settings.update` 要把整份设置序列化、fsync、广播
  * 「设置已变更」，之后订阅整份 settings 的组件（含文件管理器自己）还会整表重渲染
  * 一次——只为记一个路径。localStorage 是同步、本机、零广播的，足够。
  *

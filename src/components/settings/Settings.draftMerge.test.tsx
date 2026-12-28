@@ -12,10 +12,6 @@ vi.mock('@/lib/tauri', () => ({
   saveSettings: vi.fn(),
 }));
 
-vi.mock('@/stores/pluginStore', () => ({
-  usePluginStore: { getState: () => ({ fetchPlugins: () => Promise.resolve() }) },
-}));
-
 const probe = vi.hoisted(() => ({
   actions: null as null | {
     settings: AppSettings;

@@ -124,8 +124,6 @@ data_sources! {
     JobsTemp,
     /// `local_command/`：本机命令执行器自己的一整套（台账 + 溢出目录）。
     LocalCommand,
-    /// `plugins/`：已安装的插件本体。
-    Plugins,
     /// `marcel-previews/`：SFTP 图片预览的临时下载目录。
     Previews,
     /// `marcel-sysopen/`：「用系统方式打开」的本地临时副本。
@@ -256,14 +254,6 @@ impl DataSourceId {
                 kind: Dir,
                 describe: "本机命令执行器的台账与溢出文件（只属于这台电脑）",
             },
-            // 插件本体在各设备从市场装，不随同步搬运。
-            DataSourceId::Plugins => SourceSpec {
-                tier: Local,
-                base: BaseDir::Config,
-                rel_path: "plugins",
-                kind: Dir,
-                describe: "已安装的插件（本体与插件自己的数据，各设备分别安装）",
-            },
             DataSourceId::Previews => SourceSpec {
                 tier: Local,
                 base: BaseDir::AppData,
@@ -359,7 +349,6 @@ impl DataSourceId {
             | DataSourceId::JobLedger
             | DataSourceId::JobsTemp
             | DataSourceId::LocalCommand
-            | DataSourceId::Plugins
             | DataSourceId::Previews
             | DataSourceId::SysopenTemp
             | DataSourceId::UpdateCache

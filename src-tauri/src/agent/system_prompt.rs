@@ -16,7 +16,6 @@ pub(crate) fn build_system_prompt(
     has_skills: bool,
     tool_sections: &BTreeSet<PromptSection>,
     user_prompt: &str,
-    plugin_sections: &[String],
     mode: &AgentMode,
     audience: ToolAudience,
     extra_sections: &[String],
@@ -25,7 +24,6 @@ pub(crate) fn build_system_prompt(
     let vars = AgentPromptVars {
         session_id: session_id.to_string(),
         user_prompt: user_prompt.to_string(),
-        plugin_sections: plugin_sections.to_vec(),
         memory_section: memory_section.to_string(),
     };
     template_manager.render_agent_prompt(
@@ -44,13 +42,7 @@ mod tests {
 
     /// 测试用：`sections` 是「需要提示词段的工具」对应的段集合（真实调用方由
     /// 工具声明表推导，见 `tools::prompt_section_of`）。
-    fn build(
-        skills: bool,
-        sections: &[PromptSection],
-        user: &str,
-        plugins: &[String],
-        mode: AgentMode,
-    ) -> String {
+    fn build(skills: bool, sections: &[PromptSection], user: &str, mode: AgentMode) -> String {
         let tool_sections: BTreeSet<PromptSection> = sections.iter().copied().collect();
         build_system_prompt(
             &TemplateManager,
@@ -58,7 +50,6 @@ mod tests {
             skills,
             &tool_sections,
             user,
-            plugins,
             &mode,
             ToolAudience::Main,
             &[],
@@ -69,11 +60,10 @@ mod tests {
 
     #[test]
     fn prompt_omits_disabled_tool_hints() {
-        let prompt = build(false, &[], "", &[], AgentMode::Agent);
+        let prompt = build(false, &[], "", AgentMode::Agent);
         assert!(!prompt.contains("web_search"));
         assert!(!prompt.contains("http_get"));
         assert!(!prompt.contains("skill_"));
-        assert!(!prompt.contains("插件扩展指令"));
         assert!(!prompt.contains("Plan 模式"));
         assert!(!prompt.contains("子agent 派发"));
     }
@@ -84,7 +74,6 @@ mod tests {
             true,
             &[PromptSection::WebSearch, PromptSection::Subagent],
             "",
-            &[],
             AgentMode::Agent,
         );
         assert!(prompt.contains("web_search"));
@@ -95,19 +84,19 @@ mod tests {
 
     #[test]
     fn prompt_includes_plan_section_when_plan_mode() {
-        let prompt = build(false, &[], "", &[], AgentMode::Plan);
+        let prompt = build(false, &[], "", AgentMode::Plan);
         assert!(prompt.contains("Plan 模式"));
         assert!(prompt.contains("write_file"));
     }
 
     #[test]
     fn prompt_tells_the_model_which_exec_mode_it_is_in() {
-        let auto = build(false, &[], "", &[], AgentMode::Auto);
+        let auto = build(false, &[], "", AgentMode::Auto);
         assert!(auto.contains("当前处于 **AUTO 模式**"));
         assert!(auto.contains("不要为了「让操作有人审批」建议切到 Agent"));
         assert!(!auto.contains("## Plan 模式"));
 
-        let agent = build(false, &[], "", &[], AgentMode::Agent);
+        let agent = build(false, &[], "", AgentMode::Agent);
         assert!(agent.contains("当前处于 **Agent 模式**"));
         assert!(agent.contains("不要建议切到你已经在的模式"));
         assert!(!agent.contains("## Plan 模式"));
@@ -121,7 +110,7 @@ mod tests {
     /// （作业跑完会**再开一轮**交回、真被挡住才自己 wait），这里就红。
     #[test]
     fn job_section_matches_the_no_longer_held_turn_semantics() {
-        let prompt = build(false, &[], "", &[], AgentMode::Agent);
+        let prompt = build(false, &[], "", AgentMode::Agent);
         assert!(
             !prompt.contains("系统会等你处理完"),
             "旧文案承诺了系统会替模型等作业 —— 回合早就不再被作业持住了"
@@ -138,52 +127,15 @@ mod tests {
 
     #[test]
     fn prompt_omits_plan_section_when_not_plan_mode() {
-        let prompt = build(false, &[], "", &[], AgentMode::Agent);
+        let prompt = build(false, &[], "", AgentMode::Agent);
         assert!(!prompt.contains("Plan 模式"));
     }
 
     #[test]
     fn prompt_subagent_section_when_subagent_tool_present() {
-        let prompt = build(false, &[PromptSection::Subagent], "", &[], AgentMode::Agent);
+        let prompt = build(false, &[PromptSection::Subagent], "", AgentMode::Agent);
         assert!(prompt.contains("子agent 派发"));
         assert!(prompt.contains("subagent"));
-    }
-
-    #[test]
-    fn prompt_with_empty_plugin_sections_omits_section() {
-        let prompt = build(false, &[], "", &[], AgentMode::Agent);
-        assert!(!prompt.contains("插件扩展指令"));
-    }
-
-    #[test]
-    fn prompt_appends_single_plugin_section() {
-        let sections = vec!["记住用户偏好".to_string()];
-        let prompt = build(false, &[], "", &sections, AgentMode::Agent);
-        assert!(prompt.contains("插件扩展指令"));
-        assert!(prompt.contains("记住用户偏好"));
-    }
-
-    #[test]
-    fn prompt_appends_multiple_plugin_sections_separated_by_blank_line() {
-        let sections = vec!["插件A 指令".to_string(), "插件B 指令".to_string()];
-        let prompt = build(false, &[], "", &sections, AgentMode::Agent);
-        assert!(prompt.contains("插件A 指令\n\n插件B 指令"));
-    }
-
-    #[test]
-    fn prompt_plugin_section_appears_after_user_section() {
-        let sections = vec!["PLUGIN_MARKER".to_string()];
-        let prompt = build(false, &[], "USER_MARKER", &sections, AgentMode::Agent);
-        let user_pos = prompt.find("USER_MARKER").unwrap();
-        let plugin_pos = prompt.find("PLUGIN_MARKER").unwrap();
-        assert!(user_pos < plugin_pos);
-    }
-
-    #[test]
-    fn prompt_with_empty_string_section_still_joins() {
-        let sections = vec!["".to_string()];
-        let prompt = build(false, &[], "", &sections, AgentMode::Agent);
-        assert!(prompt.contains("插件扩展指令"));
     }
 
     /// 用户附加指令**不设字数上限**：写了多长就原样注入多长。
@@ -194,11 +146,11 @@ mod tests {
     #[test]
     fn user_prompt_is_injected_verbatim_without_a_cap() {
         let long = "字".repeat(20_000);
-        let prompt = build(false, &[], &long, &[], AgentMode::Agent);
+        let prompt = build(false, &[], &long, AgentMode::Agent);
         assert!(prompt.contains(&long));
 
         let short = "记住用中文回复".to_string();
-        let prompt = build(false, &[], &short, &[], AgentMode::Agent);
+        let prompt = build(false, &[], &short, AgentMode::Agent);
         assert!(prompt.contains("记住用中文回复"));
     }
 }

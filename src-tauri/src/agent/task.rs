@@ -7,7 +7,7 @@ pub enum AgentMode {
     /// Plan mode — AI may invoke a limited set of read-oriented tools
     /// (read_file, list_directory, search_files, system_info, connection_info,
     /// bash, ask_user, web_search, http_get, skills) to research
-    /// and plan. No write/edit/create tools. Plugin and MCP tools are not
+    /// and plan. No write/edit/create tools. MCP tools are not
     /// registered. Command execution is silent like `Auto` unless the user turns
     /// on `plan_mode_requires_approval` — see
     /// `tool_dispatcher::effective_approval_mode`.

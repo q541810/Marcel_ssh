@@ -516,13 +516,6 @@ export async function attachStreamListener(taskId: string, conversationId: strin
         return;
       }
 
-      if (hasEventType(ev, 'usage')) {
-        // provider 报的**单轮原始用量**：只透传给插件（`plugin://events`），
-        // 不再进界面统计。界面的数字来自 `contextUsage`（后端写库后的会话累计）
-        // —— 两条路各算一遍，迟早会漂。
-        return;
-      }
-
       if (hasEventType(ev, 'contextUsage')) {
         // 本轮模型输出已结束：还没写完标记的（无参数工具）此刻必须亮出卡片
         settleComposing(handler, conversationId);

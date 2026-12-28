@@ -71,13 +71,6 @@ import type {
   SftpFileEntry,
   ModelInfo,
   ChannelKeyStatus,
-  PluginManifest,
-  PluginHttpRequest,
-  PluginHttpResponse,
-  ReloadDiff,
-  MarketIndex,
-  MarketDetail,
-  PluginInstallResult,
   TruncateConversationResult,
   JobInfo,
   RemotePlatform,
@@ -1545,16 +1538,13 @@ export async function importSkillFile(
   return invoke<ParsedSkill>("import_skill_file", { fileData, fileName });
 }
 
-/** 列出 GitHub 仓库（或其中某个子目录）里的所有 skill，供多选导入。
- *  `mirror` 为空时后端使用内置镜像。 */
+/** 列出 GitHub 仓库（或其中某个子目录）里的所有 skill，供多选导入。 */
 export async function skillDiscoverFromUrl(
   url: string,
-  mirror?: string,
   importId?: string,
 ): Promise<SkillDiscovery> {
   return invoke<SkillDiscovery>("skill_discover_from_url", {
     url,
-    mirror: mirror ?? null,
     importId: importId ?? null,
   });
 }
@@ -1564,13 +1554,11 @@ export async function skillDiscoverFromUrl(
 export async function skillImportFromUrl(
   url: string,
   subpath?: string,
-  mirror?: string,
   importId?: string,
 ): Promise<ParsedSkill> {
   return invoke<ParsedSkill>("skill_import_from_url", {
     url,
     subpath: subpath ?? null,
-    mirror: mirror ?? null,
     importId: importId ?? null,
   });
 }
@@ -1866,7 +1854,6 @@ export interface StorageUsage {
   conversations: number;
   images: number;
   memory: number;
-  plugins: number;
   sync: number;
   previews: number;
   updates: number;
@@ -1961,149 +1948,6 @@ export async function sftpCompressArchive(
 /** 取消正在运行的 ssh_exec_long / sftp_compress_archive 任务。 */
 export async function sshExecLongCancel(taskId: string): Promise<void> {
   return invoke("ssh_exec_long_cancel", { taskId });
-}
-
-// Plugin webview commands
-
-export async function pluginWebviewCreate(
-  label: string,
-  pluginId: string,
-  entry: string,
-  x: number,
-  y: number,
-  width: number,
-  height: number,
-): Promise<void> {
-  return invoke("plugin_webview_create", {
-    params: { label, pluginId, entry, x, y, width, height },
-  });
-}
-
-export async function pluginWebviewSetBounds(
-  label: string,
-  x: number,
-  y: number,
-  width: number,
-  height: number,
-): Promise<void> {
-  return invoke("plugin_webview_set_bounds", { label, x, y, width, height });
-}
-
-export async function pluginWebviewClose(label: string): Promise<void> {
-  return invoke("plugin_webview_close", { label });
-}
-
-export async function pluginList(): Promise<PluginManifest[]> {
-  return invoke<PluginManifest[]>("plugin_list");
-}
-
-/** Fetch the command→capability map from the Rust single source of truth.
- *  Used by `pluginIpc.ts` to build `COMMAND_TO_CAPABILITY` at init time. */
-export async function pluginCapabilityMap(): Promise<Record<string, string>> {
-  return invoke<Record<string, string>>("plugin_capability_map");
-}
-
-/** Trigger a registry reload on the backend. Returns the diff so the caller
- *  can react to per-plugin changes (destroy/recreate only changed webviews +
- *  injections). The backend also emits `plugin-registry-changed` separately. */
-export async function pluginReload(): Promise<ReloadDiff> {
-  return invoke<ReloadDiff>("plugin_reload");
-}
-
-export async function getPluginDir(): Promise<string> {
-  return invoke<string>("get_plugin_dir");
-}
-
-export async function openPluginDir(): Promise<void> {
-  return invoke("open_plugin_dir");
-}
-
-export async function pluginFsRead(
-  pluginId: string,
-  path: string,
-): Promise<string> {
-  return invoke<string>("plugin_fs_read", { pluginId, path });
-}
-
-export async function pluginFsWrite(
-  pluginId: string,
-  path: string,
-  content: string,
-): Promise<void> {
-  return invoke("plugin_fs_write", { pluginId, path, content });
-}
-
-export async function pluginHttpRequest(
-  request: PluginHttpRequest,
-): Promise<PluginHttpResponse> {
-  return invoke<PluginHttpResponse>("plugin_http_request", { request });
-}
-
-export async function pluginSendNotification(
-  pluginId: string,
-  title: string,
-  body: string,
-): Promise<void> {
-  return invoke("plugin_send_notification", { pluginId, title, body });
-}
-
-/** Fetch the plugin market index. `indexUrl` carries the user-configured
- *  GitHub mirror (empty = built-in defaults: jsDelivr index + raw fallback). */
-export async function marketList(indexUrl?: string): Promise<MarketIndex> {
-  return invoke<MarketIndex>("market_list", { indexUrl: indexUrl ?? null });
-}
-
-/** Fetch a plugin's plugin.json + README from its GitHub repo, routed
- *  through the configured mirror (empty = built-in defaults). */
-export async function marketDetail(
-  repoUrl: string,
-  mirror?: string,
-): Promise<MarketDetail> {
-  return invoke<MarketDetail>("market_detail", {
-    repoUrl,
-    mirror: mirror ?? null,
-  });
-}
-
-/** One-click install: download the plugin archive (mirror-first), extract it
- *  into the plugins directory. Takes effect after an app restart. Progress is
- *  pushed via `plugin-install-progress` events keyed by `installId`; the task
- *  can be aborted via `pluginInstallCancel(installId)`. */
-export async function pluginInstall(
-  repoUrl: string,
-  installId: string,
-  mirror?: string,
-): Promise<PluginInstallResult> {
-  return invoke<PluginInstallResult>("plugin_install", {
-    repoUrl,
-    installId,
-    mirror: mirror ?? null,
-  });
-}
-
-/** Abort a running plugin install (download or extraction). */
-export async function pluginInstallCancel(installId: string): Promise<void> {
-  return invoke("plugin_install_cancel", { installId });
-}
-
-/** Update an installed plugin (mirror-first, preserve user data). */
-export async function pluginUpdate(
-  repoUrl: string,
-  installId: string,
-  mirror?: string,
-  pluginId?: string,
-): Promise<PluginInstallResult> {
-  return invoke<PluginInstallResult>("plugin_update", {
-    repoUrl,
-    pluginId: pluginId ?? null,
-    installId,
-    mirror: mirror ?? null,
-  });
-}
-
-/** Remove an installed plugin (directory + settings residue). */
-export async function pluginUninstall(pluginId: string): Promise<void> {
-  return invoke("plugin_uninstall", { pluginId });
 }
 
 // ───── 跨设备同步（命令契约见 scratch/sync/phase1-spec.md 4.9）─────

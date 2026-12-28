@@ -223,9 +223,9 @@ describe('toolCatalog 表结构', () => {
 });
 
 describe('toolDisplayName / 分组判定', () => {
-  it('未登记的工具原样显示名字（插件、MCP、还没配图标的内置工具）', () => {
-    expect(toolDisplayName('some_plugin_tool')).toEqual({
-      display: 'some_plugin_tool',
+  it('未登记的工具原样显示名字（MCP、还没配图标的内置工具）', () => {
+    expect(toolDisplayName('some_unknown_tool')).toEqual({
+      display: 'some_unknown_tool',
       isSkill: false,
     });
     expect(toolDisplayName('x')).toEqual({ display: 'x', isSkill: false });
@@ -253,7 +253,7 @@ describe('toolDisplayName / 分组判定', () => {
 
   it('图标回退到默认齿轮', () => {
     expect(toolIconPaths('bash')).not.toBe(DEFAULT_ICON_PATHS);
-    expect(toolIconPaths('some_plugin_tool')).toBe(DEFAULT_ICON_PATHS);
+    expect(toolIconPaths('some_unknown_tool')).toBe(DEFAULT_ICON_PATHS);
   });
 
   it('同类动作共用同一个图标（write_file / edit_file 都是改文件内容）', () => {

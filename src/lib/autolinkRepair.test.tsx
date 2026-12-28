@@ -11,8 +11,8 @@ function compiled(text: string) {
   return renderToStaticMarkup(<Markdown rehypePlugins={[() => () => tree]} />);
 }
 
-/** react-markdown 直接挂修复插件（市场详情面板的路径）渲染出的 HTML。 */
-function marketStyle(text: string) {
+/** react-markdown 直接挂修复插件渲染出的 HTML。 */
+function directRender(text: string) {
   return renderToStaticMarkup(
     <Markdown remarkPlugins={[remarkGfm, remarkRepairCjkAutolinks]}>{text}</Markdown>,
   );
@@ -139,10 +139,10 @@ describe('修复 GFM 字面自动链接吞全角标点', () => {
       '见 www.example.com/（说明）',
       '!https://example.com/（说明）',
       '| 地址 |\n| --- |\n| https://example.com/（说明） |',
-      // 数学用例不进 parity：worker 路径返回的 HAST 已烘焙 katex，而市场路径
+      // 数学用例不进 parity：worker 路径返回的 HAST 已烘焙 katex，而直渲路径
       // 本来就不挂 katex——这个差异与本修复无关，由 markdownProcessor.test 锁。
     ]) {
-      expect(compiled(text), text).toBe(marketStyle(text));
+      expect(compiled(text), text).toBe(directRender(text));
     }
   });
 });

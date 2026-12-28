@@ -16,7 +16,7 @@ export function isDeliveredToolResult(message: AgentMessage): boolean {
     && !message.toolResult.blocked;
 }
 
-/** Keep raw names and first-seen order, including unknown plugin/MCP tools. */
+/** Keep raw names and first-seen order, including unknown tools and MCP tools. */
 export function summarizeToolCalls(messages: readonly AgentMessage[]): ToolCallCount[] {
   const counts = new Map<string, number>();
   for (const message of messages) {

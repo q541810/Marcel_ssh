@@ -58,7 +58,7 @@ export const DEFAULT_FONT_SIZE = 14;
 export const DEFAULT_FONT_FAMILY = 'JetBrains Mono, Fira Code, Consolas, "Microsoft YaHei", monospace';
 
 export const AGENT_MODES: { value: AgentMode; label: string; description: string }[] = [
-  { value: 'plan', label: 'Plan', description: '计划模式，AI 可调用只读类工具做研究和规划，不可写文件，不注册插件/MCP 工具；bash 默认不弹审批（可在设置里打开）' },
+  { value: 'plan', label: 'Plan', description: '计划模式，AI 可调用只读类工具做研究和规划，不可写文件，不注册MCP 工具；bash 默认不弹审批（可在设置里打开）' },
   { value: 'agent', label: 'Agent', description: 'AI 可调用工具；命中风险规则的命令按档位先问你（直接拒绝的不执行），没命中规则的命令问不问取决于设置里的「命令确认方式」' },
   { value: 'auto', label: 'Auto', description: 'AI 自主规划并执行所有工具调用，默认全程不请求确认（灾难性写法仍会被直接拒绝）；可在设置中要求强制审批档（系统级命令、受保护路径等）仍人工确认' },
 ];

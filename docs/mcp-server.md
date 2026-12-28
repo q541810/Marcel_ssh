@@ -537,7 +537,7 @@ stdio 客户端在本机启动 Marcel，通过进程间的管道通信。HTTP �
 ### 审计
 
 所有外部调用都走统一的 `command_exec` 管理器，命令来源标记为 `ExternalMcp`
-（区别于 `User` / `Agent` / `Plugin` / `SystemTask`）。
+（区别于 `User` / `Agent` / `SystemTask`）。
 
 无头模式**没有进程面板**（那是 GUI 的东西），所以这条标记的下游是日志与执行记录：
 后台作业台账落在 `%TEMP%/marcel-ssh-mcp/ledger.jsonl`。

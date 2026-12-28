@@ -62,10 +62,6 @@ pnpm tauri android build --debug --apk --target aarch64 --split-per-abi
 
 评测台让 Marcel Agent 在全新的 Docker 测试环境中完成任务并自动判卷。评测会调用你配置的模型，可能产生费用。配置模型、比较两轮结果和编写新题的方法见[评测台使用教程](evals/README.md)。
 
-## 开发插件
-
-从[插件开发指南](docs/plugin-development.md)开始，接口和字段见[插件 API 参考](docs/plugin-api.md)。要分享插件，请前往[插件市场仓库](https://github.com/q541810/marcel-ssh-plugins)。
-
 ## 使用 AI 工具发布版本
 
 版本号、构建、打标签和上传安装包的流程见 `release` skill。发布前，请确认所用工具已加载对应文件。

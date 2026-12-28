@@ -1,7 +1,6 @@
-import { useCallback, useEffect, useState, useSyncExternalStore } from "react";
-import { Activity, AlertTriangle, ArrowLeft, ArrowRight, Binary, Bug, Check, Eye, FlaskConical, Plus, PlugZap, Server, SlidersHorizontal, Sun } from "lucide-react";
+import { useEffect, useState, useSyncExternalStore } from "react";
+import { Activity, AlertTriangle, ArrowLeft, ArrowRight, Binary, Bug, Check, Eye, FlaskConical, Plus, Server, SlidersHorizontal, Sun } from "lucide-react";
 import { isDebugConnection } from "@/lib/debugServer";
-import * as tauri from "@/lib/tauri";
 import ErrorScreen from "@/components/layout/ErrorScreen";
 import { useConnectionStore } from "@/stores/connectionStore";
 import { useViewStore } from "@/stores/viewStore";
@@ -282,8 +281,6 @@ export default function DebugPage({ onBack, onShowServers }: DebugPageProps) {
   const setDebug67Speed = useDebugStore((state) => state.setDebug67Speed);
   const debug67Thinking = useDebugStore((state) => state.debug67Thinking);
   const setDebug67Thinking = useDebugStore((state) => state.setDebug67Thinking);
-  const [pluginReloading, setPluginReloading] = useState(false);
-  const [pluginReloadStatus, setPluginReloadStatus] = useState<string | null>(null);
   const [errorPreviewOpen, setErrorPreviewOpen] = useState(false);
 
   // 预览覆盖层支持 Escape 退出（与关闭按钮等价）。
@@ -299,22 +296,6 @@ export default function DebugPage({ onBack, onShowServers }: DebugPageProps) {
     useViewStore.getState().setActiveId("builtin.settings");
   const fallbackServers = () =>
     useViewStore.getState().setActiveId("builtin.sessions");
-
-  const reloadPlugins = useCallback(async () => {
-    if (pluginReloading) return;
-    setPluginReloading(true);
-    setPluginReloadStatus(null);
-    try {
-      const diff = await tauri.pluginReload();
-      setPluginReloadStatus(
-        `已尝试热重载插件：变更 ${diff.changed.length} 个，移除 ${diff.removed.length} 个。`,
-      );
-    } catch {
-      setPluginReloadStatus("插件热重载失败，请查看日志后重试。");
-    } finally {
-      setPluginReloading(false);
-    }
-  }, [pluginReloading]);
 
   return (
     <main
@@ -414,29 +395,6 @@ export default function DebugPage({ onBack, onShowServers }: DebugPageProps) {
             <span>强制显示思考强度滑条</span>
           </label>
           <p className="mt-2 text-meta leading-5 text-fg-tertiary">未声明的档位仅用于界面调试，模型可能不会应用该设置。</p>
-        </section>
-
-        <section
-          className="mt-4 rounded-xl border border-edge-subtle bg-surface-sunken/50 p-4"
-          aria-labelledby="debug-plugin-title"
-        >
-          <div className="flex items-start gap-3">
-            <PlugZap className="mt-1 h-5 w-5 shrink-0 text-fg-secondary" aria-hidden="true" />
-            <div className="min-w-0">
-              <h2 id="debug-plugin-title" className="text-body font-medium text-fg">插件</h2>
-              <p className="mt-1 text-body leading-6 text-fg-secondary">重新扫描插件目录并尝试应用插件注册表变化。</p>
-            </div>
-          </div>
-          <button
-            type="button"
-            onClick={() => void reloadPlugins()}
-            disabled={pluginReloading}
-            className="mt-4 flex min-h-10 items-center gap-2 rounded-lg border border-edge bg-fill px-3 py-2 text-body font-medium text-fg transition-colors hover:bg-fill-strong focus-visible:outline-2 focus-visible:outline-indigo-400 disabled:cursor-wait disabled:opacity-60"
-          >
-            <PlugZap className="h-4 w-4" aria-hidden="true" />
-            {pluginReloading ? "正在尝试热重载…" : "尝试热重载插件"}
-          </button>
-          <p className="mt-2 min-h-5 text-meta leading-5 text-fg-secondary" role="status">{pluginReloadStatus}</p>
         </section>
 
         <section

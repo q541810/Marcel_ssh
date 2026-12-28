@@ -21,7 +21,6 @@ const sample: StorageUsage = {
   conversations: 1024,
   previews: 1024,
   memory: 0,
-  plugins: 0,
   sync: 0,
   updates: 0,
   temporary: 0,
@@ -75,7 +74,7 @@ describe('设备存储', () => {
       ...sample,
       sync: 512,
       memory: 512,
-      plugins: 1024,
+      updates: 1024,
     });
     await render();
     expect(host.querySelector('[aria-live=polite]')?.textContent).toContain('6.0 KB');
@@ -88,8 +87,8 @@ describe('设备存储', () => {
     expect(host.querySelector('ul')).toBeNull();
     await click('占用明细');
     expect(host.querySelector('li')?.textContent).toContain('图片附件');
-    await click('管理插件');
-    expect(navigate).toHaveBeenCalledWith('tools');
+    await click('查看更新');
+    expect(navigate).toHaveBeenCalledWith('about');
   });
 
   it.each([true, false])('明细展开和收起都有动画，收起途中能重新打开（桌面 %s）', async (desktop) => {

@@ -3,8 +3,7 @@ pub mod agent;
 pub(crate) mod android_native;
 #[cfg(any(target_os = "android", test))]
 pub(crate) mod linux_runtime;
-// 取消信号注册表：Agent 任务 / SFTP 上传 / SFTP 下载 / 插件安装四张取消表
-// 的统一容器（此前是同一个类型抄 4 遍 + 两份逐字相同的 Drop guard）。
+// Agent 任务、SFTP 传输和 Skill 导入共用的取消信号注册表。
 pub mod cancel;
 // 「owner → 子资源 id」记账：owner 终态时整体取走回收（多机自动拉起的会话 /
 // Agent 传输）。注册与清理的竞态由收尾标记关掉，见模块注释。
@@ -25,7 +24,6 @@ pub mod mcp_server;
 pub mod memory;
 pub mod multi_host;
 pub mod notification;
-pub mod plugins;
 pub mod port_forward;
 mod prompts;
 pub(crate) mod conversation_rows;
@@ -74,44 +72,24 @@ use crate::skills::store::SkillStore;
 use crate::ssh::connection::SshManager;
 use crate::ssh::known_hosts::KnownHostsStore;
 
-/// 前端插件事件订阅总数（主 webview 的 `eventFanout` 在订阅集每次变化时
-/// 经 `plugin_events_report_subscribers` 命令上报，页面初始化也会报一次现值）。
-/// `plugin://events` 的唯一消费者就是主 webview 的 fanout（插件窗口收的是
-/// 它二次分发的 `plugin-event-<id>`），所以归零 = 无人监听。
-static PLUGIN_EVENT_SUBSCRIBERS: std::sync::atomic::AtomicUsize =
-    std::sync::atomic::AtomicUsize::new(0);
+/// 测试和评测需要汇总多个动态任务通道，记录只属于当前测试实例。
+#[cfg(test)]
+type TestEvents = std::sync::Arc<parking_lot::Mutex<Vec<serde_json::Value>>>;
 
-/// 记录前端当前插件事件订阅总数；0 = 关闭 `plugin://events` 镜像。
-pub fn set_plugin_event_subscribers(count: usize) {
-    PLUGIN_EVENT_SUBSCRIBERS.store(count, std::sync::atomic::Ordering::Relaxed);
+#[cfg(test)]
+pub(crate) fn record_test_events(app: &AppHandle) -> TestEvents {
+    let events = TestEvents::default();
+    assert!(app.manage(events.clone()));
+    events
 }
 
-/// 发射事件到原始通道 + plugin://events 通道
-/// 插件系统通过监听 plugin://events 接收所有应用事件；
-/// 无插件订阅时只发原通道——镜像那份要多一次 JSON 包装 + 全 webview 广播，
-/// 终端刷屏类高频事件下是白付的（见 PLUGIN_EVENT_SUBSCRIBERS 门控）。
 pub fn emit_event<S: serde::Serialize + Clone>(app: &AppHandle, event: &str, payload: S) {
-    let mirror = PLUGIN_EVENT_SUBSCRIBERS.load(std::sync::atomic::Ordering::Relaxed) > 0;
-    emit_event_with_mirror(app, event, payload, mirror);
-}
-
-/// `emit_event` 的镜像开关直通实现：测试钉「镜像关 = 原通道照发、镜像开 = 照发
-/// plugin://events」时不经全局计数，不干扰并行用例的事件捕获。
-fn emit_event_with_mirror<S: serde::Serialize + Clone>(
-    app: &AppHandle,
-    event: &str,
-    payload: S,
-    mirror: bool,
-) {
     let _ = app.emit(event, &payload);
-    if mirror {
-        let _ = app.emit(
-            "plugin://events",
-            serde_json::json!({
-                "event": event,
-                "data": payload,
-            }),
-        );
+    #[cfg(test)]
+    if let Some(events) = app.try_state::<TestEvents>() {
+        events
+            .lock()
+            .push(serde_json::json!({ "event": event, "data": payload }));
     }
 }
 
@@ -159,14 +137,12 @@ pub struct AppState {
     pub upload_cancel: crate::cancel::CancellationRegistry,
     /// SFTP 下载的取消信号（download_id → 取消通道）。
     pub download_cancel: crate::cancel::CancellationRegistry,
-    /// 插件安装的取消信号（install_id → 取消通道）。
-    pub plugin_install_cancel: crate::cancel::CancellationRegistry,
     /// GitHub 导入 skill 的下载取消信号（import_id → 取消通道）。
     pub skill_import_cancel: crate::cancel::CancellationRegistry,
     /// 从准备历史到回合写完，共享同一个会话占用判据（含手动压缩）。
     pub(crate) conversation_activity: crate::agent::activity::ConversationActivity,
     /// 命令执行统一管理器：所有 SSH 命令执行（用户直发 / 系统长任务 /
-    /// Agent 工具 / 插件）的唯一入口，集中管理执行记录、取消注册表
+    /// Agent 工具）的唯一入口，集中管理执行记录、取消注册表
     /// （取代旧的 long_exec_cancel_senders）、断连级联取消与后台作业
     /// （环形缓冲 + 溢出文件 + 非忙等读取）。
     pub command_exec: crate::command_exec::CommandExecutionManager,
@@ -194,10 +170,6 @@ pub struct AppState {
     /// up). Surfaced to the frontend via `config_get_settings` so it can show a
     /// notification.
     pub settings_warning: std::sync::Arc<PlRwLock<Option<String>>>,
-    /// Plugin registry: single source of truth for plugin manifests + state.
-    /// Reloads on startup and whenever settings change (enable/disable plugin,
-    /// authorized capabilities). Emits `plugin-registry-changed` after reload.
-    pub plugin_registry: crate::plugins::registry::SharedPluginRegistry,
     /// 自动拉起的多机会话由发起任务和借用任务共同记账。所有任务及作业都
     /// 结束后断开，登记时在资源锁内检查任务状态。用户手动连接不登记。
     pub multi_host_targets: crate::child_resources::ChildResources,
@@ -786,7 +758,6 @@ impl AppState {
             task_cancel: crate::cancel::CancellationRegistry::new(),
             upload_cancel: crate::cancel::CancellationRegistry::new(),
             download_cancel: crate::cancel::CancellationRegistry::new(),
-            plugin_install_cancel: crate::cancel::CancellationRegistry::new(),
             skill_import_cancel: crate::cancel::CancellationRegistry::new(),
             conversation_activity,
             command_exec,
@@ -794,7 +765,6 @@ impl AppState {
             sysopen_watchers: std::sync::Arc::new(PlRwLock::new(HashMap::new())),
             sysopen_active_paths: std::sync::Arc::new(PlRwLock::new(HashMap::new())),
             settings_warning: std::sync::Arc::new(PlRwLock::new(settings_warning)),
-            plugin_registry: crate::plugins::registry::new_shared(),
             multi_host_targets: crate::child_resources::ChildResources::new(),
             agent_transfer_mutex: std::sync::Arc::new(tokio::sync::Mutex::new(())),
             agent_transfer_by_task: crate::child_resources::ChildResources::new(),
@@ -891,20 +861,6 @@ fn append_load_warning(slot: &mut Option<String>, msg: String) {
     }
 }
 
-/// 包住 `tauri::generate_handler!`：所有 IPC 请求先过插件调用守卫，再交给
-/// 原来的命令分发。插件页面与主窗口共用 IPC，而 Tauri v2 不会对 app 自定义
-/// 命令做 ACL，所以调用者判定必须在统一入口做（见 `plugins::guard`）。
-macro_rules! plugin_guarded_handler {
-    ($($command:path),* $(,)?) => {
-        |__guarded_invoke| {
-            crate::plugins::guard::dispatch(
-                __guarded_invoke,
-                ::tauri::generate_handler![$($command),*],
-            )
-        }
-    };
-}
-
 /// Build and run the Tauri application.
 ///
 /// `mobile_entry_point` generates the JNI entry symbol Android needs to boot
@@ -916,7 +872,7 @@ pub fn run() {
 
     let builder = tauri::Builder::default();
 
-    // 单实例：配置目录（会话库、设置、known_hosts、插件注册表）与无感更新的
+    // 单实例：配置目录（会话库、设置、known_hosts）与无感更新的
     // 「退出即装」都假定只有一个进程在用，多开会互相覆盖。第二次启动只把已运行
     // 实例的主窗口拉回前台，自己退出。必须最先注册（官方要求，否则第二个实例
     // 可能已经开始读写配置）。仅桌面发布版：开发版不拦，免得本机装着发布版时
@@ -941,24 +897,6 @@ pub fn run() {
         .plugin(tauri_plugin_clipboard_manager::init())
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_fs::init())
-        .register_uri_scheme_protocol("plugin", |app, request| {
-            crate::commands::plugin_uri::handle_plugin_uri(app, request)
-        })
-        .on_window_event(|window, event| {
-            // 主窗口真正销毁时同步关闭所有插件独立窗口：Tauri 只在最后一个窗口
-            // 关闭后退出应用，悬浮的插件窗口（如桌宠）不关会挡住应用退出。
-            //
-            // 挂在 `Destroyed` 而不是 `CloseRequested`：前端的退出确认
-            // （`QuitGuard`，还有任务在跑时拦住关闭并询问）可能把这次关闭否决掉，
-            // 而 `CloseRequested` 是在前端有机会否决**之前**触发的 —— 挂在那里，
-            // 用户点了「继续使用」之后插件窗口（桌宠等）已经被提前关光了。
-            #[cfg(desktop)]
-            if window.label() == "main" {
-                if let tauri::WindowEvent::Destroyed = event {
-                    crate::commands::plugin_window::close_all_plugin_windows(&window.app_handle());
-                }
-            }
-        })
         .setup(|app| {
             let config_dir = app
                 .path()
@@ -982,31 +920,6 @@ pub fn run() {
             app.manage(app_state);
             // 端口转发管理器：独立托管（不进 AppState），只有转发命令与 ssh_disconnect 用它
             app.manage(crate::port_forward::PortForwardManager::new());
-
-            // Load plugin manifests into the registry. Failure degrades to an
-            // empty registry + log; the app still starts so the user can fix
-            // the problem (e.g. bad plugin manifest) via the settings UI.
-            {
-                let state = app.state::<AppState>();
-                let config_dir = state.config_dir.clone();
-                let registry = state.plugin_registry.clone();
-                let settings = state.settings.blocking_read().clone();
-                let app_handle = app.handle().clone();
-                tauri::async_runtime::spawn(async move {
-                    let app_version = app_handle.package_info().version.to_string();
-                    let diff = {
-                        let mut reg = registry.write().await;
-                        reg.reload(&config_dir, &settings, &app_version).await
-                    };
-                    log::info!(
-                        "插件注册表已加载: {} 个插件, {} 个变更",
-                        diff.all_ids.len(),
-                        diff.changed.len()
-                    );
-                    use tauri::Emitter;
-                    let _ = app_handle.emit("plugin-registry-changed", &diff);
-                });
-            }
 
             // Background: refresh MCP tools for enabled servers without blocking startup.
             let mcp_manager = app.state::<AppState>().mcp_manager.clone();
@@ -1171,7 +1084,7 @@ pub fn run() {
 
             Ok(())
         })
-        .invoke_handler(plugin_guarded_handler![
+        .invoke_handler(tauri::generate_handler![
             commands::app_ready,
             commands::app_bootstrap::app_get_bootstrap,
             commands::mobile_set_app_foreground,
@@ -1293,8 +1206,6 @@ pub fn run() {
             commands::keychain::config_save_jump_password,
             commands::keychain::config_has_jump_password,
             commands::keychain::config_delete_jump_password,
-            commands::market::market_list,
-            commands::market::market_detail,
             commands::keychain::config_save_jump_passphrase,
             commands::keychain::config_has_jump_passphrase,
             commands::keychain::config_delete_jump_passphrase,
@@ -1377,36 +1288,6 @@ pub fn run() {
             commands::sftp::sftp_preview_cleanup,
             commands::sftp::sftp_open_with_system,
             commands::sftp::sftp_cancel_sysopen,
-            commands::plugin_webview::plugin_webview_create,
-            commands::plugin_webview::plugin_webview_set_bounds,
-            commands::plugin_webview::plugin_webview_close,
-            commands::plugin_window::plugin_window_create,
-            commands::plugin_window::plugin_window_show,
-            commands::plugin_window::plugin_window_hide,
-            commands::plugin_window::plugin_window_close,
-            commands::plugin_window::plugin_window_focus,
-            commands::plugin_window::plugin_window_set_position,
-            commands::plugin_window::plugin_window_set_size,
-            commands::plugin_window::plugin_window_set_always_on_top,
-            commands::plugin_window::plugin_window_set_ignore_cursor_events,
-            commands::plugin_menu::plugin_menu_register,
-            commands::plugin_menu::plugin_menu_update,
-            commands::plugin_menu::plugin_menu_unregister,
-            commands::plugin_menu::plugin_menu_popup,
-            commands::plugin::plugin_list,
-            commands::plugin::plugin_capability_map,
-            commands::plugin::plugin_reload,
-            commands::plugin::plugin_events_report_subscribers,
-            commands::plugin::get_plugin_dir,
-            commands::plugin::open_plugin_dir,
-            commands::plugin_install::plugin_install,
-            commands::plugin_install::plugin_update,
-            commands::plugin_install::plugin_uninstall,
-            commands::plugin_install::plugin_install_cancel,
-            commands::plugin_fs::plugin_fs_read,
-            commands::plugin_fs::plugin_fs_write,
-            commands::plugin_http::plugin_http_request,
-            commands::plugin_notification::plugin_send_notification,
             // 跨设备同步
             commands::sync::sync_get_status,
             commands::sync::sync_test_storage,
@@ -1544,56 +1425,5 @@ mod config_backup_tests {
             "两条警告都必须保留: {}",
             text
         );
-    }
-}
-
-#[cfg(test)]
-mod emit_event_tests {
-    use std::sync::Arc;
-
-    use parking_lot::Mutex;
-    use tauri::Listener;
-
-    use super::emit_event_with_mirror;
-
-    /// 镜像关 = 原通道照发、`plugin://events` 不发；镜像开 = 两条都发。
-    /// 直测 `emit_event_with_mirror` 而不是拨全局计数：计数拨 0 会关掉并行
-    /// 跑的 scripted_tests（靠 plugin://events 捕获事件总线）的镜像，制造 flake；
-    /// 全局计数与命令的接线由 scripted 测试架的 `set_plugin_event_subscribers(1)`
-    /// 真实使用覆盖。
-    #[test]
-    fn plugin_mirror_is_gated_on_the_mirror_flag() {
-        let app = crate::test_app_builder()
-            .build(tauri::test::mock_context(tauri::test::noop_assets()))
-            .expect("windowless Tauri host");
-        let raw: Arc<Mutex<Vec<String>>> = Arc::default();
-        let mirrored: Arc<Mutex<Vec<String>>> = Arc::default();
-        let raw_cap = raw.clone();
-        let mirror_cap = mirrored.clone();
-        app.listen("unit://gated", move |e| {
-            raw_cap.lock().push(e.payload().to_string())
-        });
-        app.listen("plugin://events", move |e| {
-            mirror_cap.lock().push(e.payload().to_string())
-        });
-
-        emit_event_with_mirror(&app.handle(), "unit://gated", "quiet", false);
-        assert_eq!(raw.lock().len(), 1, "原通道必须始终照发");
-        assert!(
-            mirrored.lock().is_empty(),
-            "镜像关闭时不得发 plugin://events"
-        );
-
-        emit_event_with_mirror(&app.handle(), "unit://gated", "listening", true);
-        assert_eq!(raw.lock().len(), 2, "原通道不受镜像开关影响");
-        {
-            let got = mirrored.lock();
-            assert_eq!(got.len(), 1, "镜像开启时必须照发 plugin://events");
-            assert!(
-                got[0].contains("unit://gated") && got[0].contains("listening"),
-                "镜像载荷应带事件名与数据: {}",
-                got[0]
-            );
-        }
     }
 }

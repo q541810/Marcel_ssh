@@ -191,12 +191,6 @@ export const ARCHITECTURE: Record<Side, SidePolicy> = {
         layer: 1,
       },
       {
-        id: 'plugins',
-        about: '插件系统宿主：清单、能力、安装与运行',
-        roots: [`${B}/plugins`],
-        layer: 1,
-      },
-      {
         id: 'memory',
         about: '长期记忆：存取、注入、复盘',
         roots: [`${B}/memory`],
@@ -299,7 +293,7 @@ export const ARCHITECTURE: Record<Side, SidePolicy> = {
     deepAccess: [
       { module: 'sync', file: `${B}/data/legacy.rs`, note: '同步启动时调 `cleanup_legacy_sync_files` 清理旧版同步文件' },
       { module: 'agent.tools', file: `${B}/command_exec/executor.rs`, note: '工具声明表用 `timeout_preview`' },
-      { module: 'commands', file: `${B}/command_exec/executor.rs`, note: 'plugin_api / ssh 两个命令用 `timeout_preview`' },
+      { module: 'commands', file: `${B}/command_exec/executor.rs`, note: 'ssh 命令用 `timeout_preview`' },
       { module: 'ssh', file: `${B}/command_exec/executor.rs`, note: 'ssh/manager.rs 用 `run_raw` / `ExecOutcome` / `timeout_preview`' },
       { module: 'agent.conversation', file: `${B}/sync/rows/apply.rs`, note: '会话库经 `sync::rows::apply` 套用按行同步的差异' },
       { module: 'memory', file: `${B}/sync/rows/apply.rs`, note: '记忆库经 `sync::rows::apply` 套用按行同步的差异' },
@@ -315,7 +309,7 @@ export const ARCHITECTURE: Record<Side, SidePolicy> = {
     layers: [
       { name: '基座', note: '平台能力差异收在这一处，谁都可以用' },
       { name: 'lib', note: '领域逻辑的唯一来源：与后端通信、错误、导航、工具目录' },
-      { name: '状态', note: 'store 与插件通道' },
+      { name: '状态', note: 'store' },
       { name: 'hooks', note: 'React hooks' },
       { name: '界面', note: '桌面与移动端组件' },
     ],
@@ -323,7 +317,6 @@ export const ARCHITECTURE: Record<Side, SidePolicy> = {
       { id: 'platform', about: '平台服务：桌面 / 移动的能力差异', roots: [`${W}/platform`], layer: 0 },
       { id: 'lib', about: '各领域唯一来源：与后端通信、错误、导航、工具目录', roots: [`${W}/lib`], layer: 1 },
       { id: 'stores', about: 'zustand 状态仓', roots: [`${W}/stores`], layer: 2 },
-      { id: 'plugins', about: '插件 IPC、注入运行时与内置视图', roots: [`${W}/plugins`], layer: 2 },
       { id: 'hooks', about: 'React hooks', roots: [`${W}/hooks`], layer: 3 },
       { id: 'components', about: '桌面界面组件', roots: [`${W}/components`], layer: 4 },
       { id: 'mobile', about: '移动端界面、桥接与返回键', roots: [`${W}/mobile`], layer: 4 },

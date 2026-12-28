@@ -204,7 +204,7 @@ export function createRemoteScrollForwarder(
       });
       residual = plan.residual;
       for (const init of plan.events) {
-        // bubbles: false —— 合成事件只喂给 xterm 自己的监听，不惊动上层（宿主/插件）的
+        // bubbles: false —— 合成事件只喂给 xterm 自己的监听，不惊动上层的
         // wheel 监听。xterm 挂在 .xterm 元素上，直接派发到它身上即可。
         element.dispatchEvent(new WheelEvent('wheel', { ...init, bubbles: false, cancelable: true }));
       }

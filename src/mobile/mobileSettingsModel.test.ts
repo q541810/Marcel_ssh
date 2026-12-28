@@ -50,8 +50,6 @@ describe('MOBILE_SETTINGS_CATEGORIES', () => {
     expect(isMobileSettingsCategoryId('agent')).toBe(true);
     expect(isMobileSettingsCategoryId('notification')).toBe(true);
     // 手机没有的页 / 已合并的旧 id 应被拒绝
-    expect(isMobileSettingsCategoryId('plugins')).toBe(false);
-    expect(isMobileSettingsCategoryId('market')).toBe(false);
     expect(isMobileSettingsCategoryId('llm')).toBe(false);
     expect(isMobileSettingsCategoryId('agent-policy')).toBe(false);
     expect(isMobileSettingsCategoryId('agent-tools')).toBe(false);

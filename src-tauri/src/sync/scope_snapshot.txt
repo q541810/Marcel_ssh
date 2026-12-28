@@ -57,7 +57,6 @@ settings	agentModeSettings / autoApprove	shared
 settings	agentModeSettings / maxToolRounds	shared
 settings	agentModeSettings / systemPromptAppend	shared
 settings	archiveRetentionDays	shared
-settings	authorizedCapabilities	local
 settings	autoUpdate	local
 settings	commandTimeoutSecs	shared
 settings	conversationImagesMode	shared
@@ -71,8 +70,6 @@ settings	customRiskRules / * / level	shared
 settings	customRiskRules / * / message	shared
 settings	customRiskRules / * / name	shared
 settings	defaultAgentMode	shared
-settings	disableAllInjections	local
-settings	disabledPlugins	local
 settings	experimentalSettings / disabledTools	shared
 settings	experimentalSettings / enableCloudPage	shared
 settings	experimentalSettings / enableHtmlRender	shared

@@ -49,7 +49,6 @@ struct RoundEnv<'a> {
     ssh: &'a SshManager,
     dispatcher: &'a ToolDispatcher,
     registry: &'a ToolRegistry,
-    config_dir: &'a std::path::Path,
     local_side: bool,
     agent_settings: &'a std::sync::Arc<AgentModeSettings>,
 }
@@ -115,7 +114,6 @@ pub(super) async fn execute_tool_batches(
     ssh: &SshManager,
     dispatcher: &ToolDispatcher,
     registry: &ToolRegistry,
-    config_dir: &std::path::Path,
     messages: &mut Vec<LlmMessage>,
     persister: &ConversationPersister,
     local_side: bool,
@@ -132,7 +130,6 @@ pub(super) async fn execute_tool_batches(
         ssh,
         dispatcher,
         registry,
-        config_dir,
         local_side,
         agent_settings: agent_settings_snapshot,
     };
@@ -364,8 +361,6 @@ async fn build_tool_ctx(env: &RoundEnv<'_>, tc: &ToolCall) -> ToolContext {
     .with_task_id(env.task_id)
     .with_tool_call_id(&tc.id)
     .with_event_name(env.event_name)
-    .with_config_dir(env.config_dir.to_path_buf())
-    .with_local_handlers(env.registry.local_handlers_arc())
     .with_agent_mode_settings(env.agent_settings.clone());
     // 命令执行管理器按**任务的目标机器**分流：本机子 agent 挂本机管理器并置
     // `local_side`（`local_bash` 的最后一道闸门，见 `ToolContext::with_local_side`），

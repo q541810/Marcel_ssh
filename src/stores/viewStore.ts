@@ -8,7 +8,6 @@ interface ViewState {
   activeId: string;
   setActiveId: (id: string) => void;
   register: (p: ViewProvider) => void;
-  unregister: (pluginId: string) => void;
 }
 
 export const useViewStore = create<ViewState>((set) => ({
@@ -23,10 +22,6 @@ export const useViewStore = create<ViewState>((set) => ({
       next[idx] = p;
       return { providers: next };
     }),
-  unregister: (pluginId) =>
-    set((state) => ({
-      providers: state.providers.filter((p) => p.pluginId !== pluginId),
-    })),
 }));
 
 export function byMount(providers: ViewProvider[], m: MountPoint): ViewProvider[] {
