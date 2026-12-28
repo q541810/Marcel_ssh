@@ -225,6 +225,32 @@ where
     }
 }
 
+/// 初始值 User 只是占位；只有 watch 发生变化才按取消收尾。
+pub(super) async fn wait_cancel(cancel: Option<&watch::Receiver<CancelReason>>) -> CancelReason {
+    let Some(rx) = cancel else {
+        return std::future::pending().await;
+    };
+    let _ = rx.clone().changed().await;
+    *rx.borrow()
+}
+
+/// 等待连接锁或打开通道时可能已经停止。发送 exec 前优先处理取消，
+/// 发送队列拥堵时也能撤回尚未入队的请求。取消时由这里关闭尚未使用的通道。
+pub(super) async fn send_exec(
+    channel: &mut Channel<russh::client::Msg>,
+    command: &str,
+    cancel: Option<&watch::Receiver<CancelReason>>,
+) -> Result<Option<CancelReason>, russh::Error> {
+    tokio::select! {
+        biased;
+        reason = wait_cancel(cancel) => {
+            graceful_close(channel).await;
+            Ok(Some(reason))
+        }
+        sent = channel.exec(true, command.as_bytes()) => sent.map(|_| None),
+    }
+}
+
 /// 前台收集返回值；后台交给回调，输出只由作业缓冲保存。
 pub(crate) trait OutputSink: Send {
     type Output;
@@ -296,10 +322,12 @@ pub(crate) async fn run_raw<O: OutputSink>(
         .await
         .map_err(|e| AppError::Ssh(format!("打开 exec 通道失败: {}", e)))?;
 
-    channel
-        .exec(true, command.as_bytes())
+    if let Some(reason) = send_exec(&mut channel, command, cancel)
         .await
-        .map_err(|e| AppError::Ssh(format!("执行命令失败: {}", e)))?;
+        .map_err(|e| AppError::Ssh(format!("执行命令失败: {}", e)))?
+    {
+        return Ok(ExecOutcome::Cancelled { reason });
+    }
 
     let result = read_channel(&mut channel, deadline, streaming, output, cancel).await;
     if result.is_err() {
@@ -361,16 +389,7 @@ where
         tokio::select! {
             biased;
             // 取消优先：与超时同级处理，宽限关闭后再返回。
-            _ = async {
-                match cancel {
-                    // watch::Receiver 可克隆：克隆体订阅同一通道，仅供本臂等待
-                    Some(rx) => rx.clone().changed().await,
-                    None => std::future::pending().await,
-                }
-            } => {
-                let reason = cancel
-                    .map(|rx| *rx.borrow())
-                    .unwrap_or(CancelReason::User);
+            reason = wait_cancel(cancel) => {
                 // 与本机传输同口径：取消可能正好落在多字节字符中间，先把已收到的
                 // 半截前缀交付，免得悄悄吞掉。
                 flush_decoders(&mut output, &mut stdout_decoder, &mut stderr_decoder, streaming);

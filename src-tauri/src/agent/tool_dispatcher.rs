@@ -85,6 +85,15 @@ pub(crate) struct DispatchResult {
 }
 
 impl DispatchResult {
+    fn cancelled_before_start(disposition: Disposition) -> Self {
+        let mut result = Self::from_tool_output(
+            ToolOutput::fail("已取消，未执行", "[任务已停止，本次工具调用未执行]"),
+            disposition,
+        );
+        result.was_aborted = true;
+        result
+    }
+
     pub(crate) fn event<'a>(&'a self, call: &'a ToolCall) -> ToolResultEvent<'a> {
         ToolResultEvent {
             tool_call_id: &call.id,
@@ -554,11 +563,15 @@ impl ToolDispatcher {
             return blocked;
         }
 
-        set_task_status(
+        // 人审放行、模型现判和预取命中都经过这道检查。停止先拿到任务锁时，
+        // 不允许把已停止的任务切回执行态，更不能再调用工具。
+        if !set_task_status(
             &self.state,
             &self.task_id,
             crate::agent::task::AgentStatus::Executing,
-        );
+        ) {
+            return DispatchResult::cancelled_before_start(effective_disposition);
+        }
         match tool.execute(tc.arguments.clone(), ctx).await {
             Ok(out) => {
                 // 带路径参数的工具成功即记账：模型刚读过，或刚写入/改过的文件
@@ -1011,7 +1024,17 @@ impl ToolDispatcher {
             },
         );
 
-        let judgement = match approver.evaluate(cmd, recent_messages).await {
+        // 现判与并行预取共用这里。只中断审批，已开始的工具仍走自己的清理流程。
+        let result = tokio::select! {
+            biased;
+            () = crate::agent::tools::task_cancelled(ctx) => {
+                return ModelVerdict::Blocked(DispatchResult::cancelled_before_start(
+                    effective_disposition,
+                ));
+            }
+            result = approver.evaluate(cmd, recent_messages) => result,
+        };
+        let judgement = match result {
             Ok(judgement) => judgement,
             Err(e) => {
                 let err_msg = e.to_string();
@@ -1169,11 +1192,15 @@ impl ToolDispatcher {
                 }
             }
 
-            set_task_status(
+            if !set_task_status(
                 &self.state,
                 &self.task_id,
                 crate::agent::task::AgentStatus::WaitingApproval,
-            );
+            ) {
+                return Err(DispatchResult::cancelled_before_start(
+                    effective_disposition,
+                ));
+            }
             // 受保护路径这一层没有 `command_decision`（写文件类工具不走命令文本），
             // 它自己的理由与规则 id 在这里补上；否则弹窗只剩「强制审批」一个标签。
             let protected_reason =
@@ -1218,11 +1245,15 @@ impl ToolDispatcher {
                     rule_ids,
                 )
                 .await;
-            set_task_status(
+            if !set_task_status(
                 &self.state,
                 &self.task_id,
                 crate::agent::task::AgentStatus::Executing,
-            );
+            ) {
+                return Err(DispatchResult::cancelled_before_start(
+                    effective_disposition,
+                ));
+            }
             if !answer.approved {
                 // 命令类工具的摘要用 `$ cmd`（用户看到的是被拒的那条命令），
                 // 其余用工具名。
@@ -1242,12 +1273,16 @@ impl ToolDispatcher {
     }
 }
 
-fn set_task_status(state: &AppState, task_id: &str, status: crate::agent::task::AgentStatus) {
-    if let Some(task) = state.agent_tasks.write().get_mut(task_id) {
-        // 吸收规则在 `AgentTask::transition_to` 里：已取消的任务不接受后续写入
-        // （用户点了停止之后，正在跑的工具不该把状态推回 Executing）。
-        task.transition_to(status);
-    }
+fn set_task_status(
+    state: &AppState,
+    task_id: &str,
+    status: crate::agent::task::AgentStatus,
+) -> bool {
+    state
+        .agent_tasks
+        .write()
+        .get_mut(task_id)
+        .is_some_and(|task| task.status.is_running() && task.transition_to(status))
 }
 
 /// read-before-edit：目标路径是否已被本任务成功读取（归一化比较）。

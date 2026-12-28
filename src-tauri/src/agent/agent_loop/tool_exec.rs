@@ -478,17 +478,18 @@ async fn execute_single_tool(
             task_id,
             tc.name
         );
-        exec.was_aborted = true;
         for path in exec.image_paths.take().into_iter().flatten() {
             let _ = crate::image_store::delete_image(&path);
         }
-        let notice = interruption_notice(env.registry.get(&tc.name).and_then(|t| t.command_host()));
-        if exec.output.is_empty() {
-            exec.output = notice;
-        } else {
-            exec.output.push_str("\n\n");
-            exec.output.push_str(&notice);
+        // 调度器已经确认未执行时，不要误报为关闭了通道、进程可能还在运行。
+        if !exec.was_aborted {
+            let host = env.registry.get(&tc.name).and_then(|t| t.command_host());
+            if !exec.output.is_empty() {
+                exec.output.push_str("\n\n");
+            }
+            exec.output.push_str(&interruption_notice(host));
         }
+        exec.was_aborted = true;
         exec.success = false;
         exec.summary = format!("{} (aborted)", tc.name);
     } else {

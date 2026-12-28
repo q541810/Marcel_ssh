@@ -312,7 +312,24 @@ impl AgentInteractionManager {
             rule_ids,
         };
 
+        let state = app.state::<crate::AppState>();
+        let (ns, privacy_mode) = {
+            let settings = state.settings.read().await;
+            (
+                settings.notification_settings.flags(),
+                settings.privacy_mode,
+            )
+        };
         let is_head = {
+            // 名称与设置读取可能跨过一次停止。持有任务读锁直到入队完成，让停止
+            // 要么能清掉本次审批，要么先改任务状态，避免留下无人会回答的弹窗。
+            let tasks = state.agent_tasks.read();
+            if !tasks
+                .get(&task_id)
+                .is_some_and(|task| task.status.is_running())
+            {
+                return ApprovalAnswer::rejected(None);
+            }
             let mut inner = self.inner.write();
             let queued = QueuedInteraction {
                 interaction_id: interaction_id.clone(),
@@ -334,14 +351,6 @@ impl AgentInteractionManager {
 
         // 发送系统通知
         {
-            let state = app.state::<crate::AppState>();
-            let (ns, privacy_mode) = {
-                let settings = state.settings.read().await;
-                (
-                    settings.notification_settings.flags(),
-                    settings.privacy_mode,
-                )
-            };
             let disposition_label = risk.label();
             let body = format!(
                 "[{}] 工具: {}\n处置: {}\n点击查看详情",

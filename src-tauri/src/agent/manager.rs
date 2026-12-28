@@ -324,9 +324,8 @@ pub(crate) fn collect_descendant_tasks(
 /// - 用户点停止按钮或强制插入；
 /// - SSH 会话断开观察者（见 [`stop_tasks_for_disconnected_session`]）。
 ///
-/// 一次停止含四件事：任务收成 `Cancelled`（吸收态、幂等）、解除挂起的审批 /
-/// 提问、置位取消信号（中断在飞的 LLM 调用），以及连带停掉该任务名下的远端与
-/// 本机命令及后台作业。
+/// 任务收成 `Cancelled`（吸收态、幂等）、解除挂起的审批 / 提问、置位取消信号
+/// （中断在飞的 LLM 调用），并取消任务名下的传输、远端和本机命令及后台作业。
 ///
 /// 返回本次涉及的 task id 个数（含后代，以及「不在册」时那枚墓碑），供调用方记日志。
 pub(crate) async fn stop_task_cascade(app: &AppHandle, state: &AppState, task_id: &str) -> usize {
@@ -388,11 +387,15 @@ pub(crate) async fn stop_task_cascade(app: &AppHandle, state: &AppState, task_id
 
     // 解除挂起交互：经 AgentInteractionManager 取消并在队列中淘汰，通知前端更新
     for tid in &tasks_to_cancel {
+        state.task_cancel.cancel(tid);
         state.agent_interaction.cancel_task_interactions(app, tid);
     }
 
     for tid in &tasks_to_cancel {
-        state.task_cancel.cancel(tid);
+        // 工具返回后才会走 finalize_task。排队和传输中的工具现在就要收到取消。
+        crate::agent::transfer::cancel_task_transfers(state, tid).await;
+    }
+    for tid in &tasks_to_cancel {
         // bash 以 Agent task_id 注册到统一命令 manager；任务停止属级联
         // 取消 → Task，与界面直接取消（User）、Agent job_kill（Agent）
         // 区分，job_output 的终止来源文案据此渲染。

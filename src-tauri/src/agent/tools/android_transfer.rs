@@ -235,11 +235,7 @@ async fn run(ctx: &ToolContext, params: Value, upload: bool) -> Result<ToolOutpu
         },
     );
     let result = async {
-        let _permit = tokio::select! {
-            permit=transfer::acquire_mutex(&state)=>permit,
-            _=cancel.changed()=>return Err(AppError::Cancelled("传输已取消".into())),
-        };
-        crate::ssh::sftp_transfer::check_cancelled(&cancel, "传输已取消")?;
+        let _permit = transfer::acquire_mutex(&state, &mut cancel).await?;
         match source {
             Some(mut src) => {
                 stream_upload_single_file(

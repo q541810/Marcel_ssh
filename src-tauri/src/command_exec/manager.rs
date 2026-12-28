@@ -657,6 +657,12 @@ impl CommandExecutionManager {
         // 是 biased 且取消优先的，取消后会宽限关闭通道再返回——
         // 「取消 = 停止等待并关闭通道」这一语义在本层闭环；远端进程是否
         // 随之结束不由我们决定（见 executor 模块注释）。
+        if ticket.task_cancelled() {
+            guard.finalize(ExecutionStatus::Killed).await;
+            return SubmitOutcome::Cancelled {
+                reason: CancelReason::Task,
+            };
+        }
         let exec = self.inner.transport.exec(&ticket, app, Some(&cancel_rx));
         tokio::pin!(exec);
         let raw = match external_cancel.as_mut() {
@@ -792,6 +798,11 @@ impl CommandExecutionManager {
             Arc::new(move |chunk: &str| sink.push(chunk))
         };
         let mut handle = tokio::spawn(async move {
+            if transport_ticket.task_cancelled() {
+                return Ok(ExecOutcome::Cancelled {
+                    reason: CancelReason::Task,
+                });
+            }
             transport
                 .exec_observable(
                     &transport_ticket,
@@ -1953,10 +1964,16 @@ async fn run_background_worker(
 
     // 取消信号直达 executor（见 submit_opt）：kill / 任务取消 / 断连级联
     // 都会触发通道的宽限关闭，然后以 Cancelled 结算。
-    let outcome = inner
-        .transport
-        .exec_observable(&ticket, app.as_ref(), sink, Some(&cancel_rx))
-        .await;
+    let outcome = if ticket.task_cancelled() {
+        Ok(ExecOutcome::Cancelled {
+            reason: CancelReason::Task,
+        })
+    } else {
+        inner
+            .transport
+            .exec_observable(&ticket, app.as_ref(), sink, Some(&cancel_rx))
+            .await
+    };
 
     settle_job(inner, app, instance, guard, outcome).await;
 }

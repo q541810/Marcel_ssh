@@ -62,25 +62,34 @@ pub fn new_transfer_id() -> String {
     format!("{}{}", AGENT_TRANSFER_ID_PREFIX, uuid::Uuid::new_v4())
 }
 
-/// 拿 Agent 传输互斥锁：同一时刻只跑一个 Agent 传输。
-/// guard 由调用方持有到传输结束。
-pub async fn acquire_mutex(state: &AppState) -> tokio::sync::MutexGuard<'_, ()> {
-    state.agent_transfer_mutex.lock().await
+/// 两端都允许排队时取消。若取消与拿到锁同时发生，不能启动传输。
+pub async fn acquire_mutex<'a>(
+    state: &'a AppState,
+    cancel: &mut tokio::sync::watch::Receiver<bool>,
+) -> Result<tokio::sync::MutexGuard<'a, ()>, AppError> {
+    let permit = tokio::select! {
+        biased;
+        _ = cancel.changed() => return Err(AppError::Cancelled("传输已取消".into())),
+        permit = state.agent_transfer_mutex.lock() => permit,
+    };
+    crate::ssh::sftp_transfer::check_cancelled(cancel, "传输已取消")?;
+    Ok(permit)
 }
 
 /// 记账：task_id → 传输 id（级联取消用）。
 ///
-/// 返回 `false` = **这个 task_id 已经被收尾过**（`cancel_task_transfers` 先跑了）：
-/// 表里刻意没有落这一条，调用方必须当场放弃这次传输 —— 之后没有任何人会取消它。
-///
-/// 什么时候真会碰上：`run_agent_loop` 用 `join_all` 等工具返回、而 `take_all`
-/// 只在 `finalize_task`（loop 返回之后）里跑，所以**同一个任务正常执行期间不会**
-/// 走到这里；真实触发是「同一个 task_id 被并发 spawn 两次」（前端重发/重试）或
-/// 工具 panic 跳过了收尾清理。属于防御分支，不是热路径。
+/// 在选择文件或建连期间任务可能已被停止。持有记账锁时复核任务，确保先登记的
+/// 传输会被停止操作取走，晚登记的返回 false，即使任务记录已被剪掉也不能补登记。
 pub async fn register_transfer(state: &AppState, task_id: &str, transfer_id: &str) -> bool {
     state
         .agent_transfer_by_task
-        .register(task_id, transfer_id)
+        .register_while(task_id, transfer_id, false, || {
+            state
+                .agent_tasks
+                .read()
+                .get(task_id)
+                .is_some_and(|task| task.status.is_running())
+        })
         .await
 }
 

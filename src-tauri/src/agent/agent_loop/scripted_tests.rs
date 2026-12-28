@@ -13,6 +13,9 @@ mod view_image_tests;
 #[path = "interjection_tests.rs"]
 mod interjection_tests;
 
+#[path = "cancellation_tests.rs"]
+mod cancellation_tests;
+
 #[path = "hand_back_tests.rs"]
 mod hand_back_tests;
 

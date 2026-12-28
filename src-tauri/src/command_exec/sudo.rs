@@ -145,19 +145,13 @@ fn forget_password(conn: &SshConnection, username: &str) {
     }
 }
 
-async fn open(conn: &SshConnection, command: &str) -> Result<SshChannel, AppError> {
-    let channel = conn
-        .handle
+async fn open(conn: &SshConnection) -> Result<SshChannel, AppError> {
+    conn.handle
         .lock()
         .await
         .channel_open_session()
         .await
-        .map_err(remote_error)?;
-    channel
-        .exec(true, command.as_bytes())
-        .await
-        .map_err(remote_error)?;
-    Ok(channel)
+        .map_err(remote_error)
 }
 
 fn wrapped_command(command: &str, dir: &str) -> String {
@@ -215,12 +209,18 @@ pub(crate) async fn run<O: OutputSink>(
         shell_words::quote(&bridge),
         shell_words::quote(&dir)
     );
-    let mut control = open(&conn, &bootstrap).await?;
+    let mut control = open(&conn).await?;
+    if let Some(reason) = executor::send_exec(&mut control, &bootstrap, cancel)
+        .await
+        .map_err(remote_error)?
+    {
+        return Ok(ExecOutcome::Cancelled { reason });
+    }
     let ready = tokio::select! {
         biased;
-        _ = async { match cancel { Some(rx) => { let _ = rx.clone().changed().await; }, None => std::future::pending().await } } => {
+        reason = executor::wait_cancel(cancel) => {
             executor::graceful_close(&mut control).await;
-            return Ok(ExecOutcome::Cancelled { reason: cancel.map(|rx| *rx.borrow()).unwrap_or(CancelReason::User) });
+            return Ok(ExecOutcome::Cancelled { reason });
         }
         ready = tokio::time::timeout(Duration::from_secs(15), read_ready(&mut control)) => ready,
     };
@@ -236,7 +236,7 @@ pub(crate) async fn run<O: OutputSink>(
         }
     };
     let command = wrapped_command(&ticket.command, &dir);
-    let mut channel = match open(&conn, &command).await {
+    let mut channel = match open(&conn).await {
         Ok(channel) => channel,
         Err(error) => {
             let _ = control.eof().await;
@@ -244,6 +244,18 @@ pub(crate) async fn run<O: OutputSink>(
             return Err(error);
         }
     };
+    match executor::send_exec(&mut channel, &command, cancel).await {
+        Ok(None) => {}
+        Ok(Some(reason)) => {
+            executor::graceful_close(&mut control).await;
+            return Ok(ExecOutcome::Cancelled { reason });
+        }
+        Err(error) => {
+            let _ = control.eof().await;
+            let _ = control.close().await;
+            return Err(remote_error(error));
+        }
+    }
     let (stop_tx, stop_rx) = watch::channel(false);
     let worker = {
         let conn = conn.clone();
@@ -414,10 +426,12 @@ async fn answer(
 ) -> Result<(), AppError> {
     // Open the writer first so dropping/closing SSH also releases the remote askpass reader.
     let path = format!("{dir}/reply-{}", request.pid);
-    let mut closing = ReplyChannel(Some(
-        open(conn, &format!("cat > {}", shell_words::quote(&path))).await?,
-    ));
+    let mut closing = ReplyChannel(Some(open(conn).await?));
     let reply = closing.0.as_mut().expect("reply channel is open");
+    reply
+        .exec(true, format!("cat > {}", shell_words::quote(&path)))
+        .await
+        .map_err(remote_error)?;
     let outcome = async {
         let headless_mcp = ticket.source == CommandSource::ExternalMcp && app.is_none();
         if rejected {
@@ -560,6 +574,89 @@ mod tests {
     fn external_ticket() -> CommandTicket {
         CommandTicket::new("s1", "sudo id", CommandSource::ExternalMcp)
             .timeout(Duration::from_secs(10))
+    }
+
+    async fn expect_close(mut channel: Channel<russh::server::Msg>) {
+        while let Some(message) = channel.wait().await {
+            if matches!(message, ChannelMsg::Eof | ChannelMsg::Close) {
+                let _ = channel.close().await;
+                return;
+            }
+        }
+        panic!("没有收到通道关闭请求");
+    }
+
+    #[tokio::test]
+    async fn cancel_before_exec_while_waiting_for_ssh_handle() {
+        use super::executor::{ExecTransport, SshExecTransport};
+        for command in ["echo probe", "sudo id"] {
+            let (ssh, connection, mut channels, mut commands) = headless_connection(None).await;
+            let transport = SshExecTransport { ssh };
+            let ticket = CommandTicket::new("s1", command, CommandSource::Agent);
+            let (tx, rx) = watch::channel(CancelReason::User);
+            let lock = connection.handle.lock().await;
+            let pending = transport.exec(&ticket, None, Some(&rx));
+            tokio::pin!(pending);
+            assert!(futures::poll!(&mut pending).is_pending());
+            tx.send(CancelReason::Task).unwrap();
+            drop(lock);
+            let (result, ()) = tokio::time::timeout(Duration::from_secs(5), async {
+                tokio::join!(pending, async {
+                    expect_close(channels.recv().await.unwrap()).await;
+                })
+            })
+            .await
+            .unwrap();
+            assert!(matches!(
+                result.unwrap(),
+                ExecOutcome::Cancelled {
+                    reason: CancelReason::Task
+                }
+            ));
+            assert!(commands.try_recv().is_err(), "停止后发送了 {command}");
+        }
+    }
+
+    #[tokio::test]
+    async fn cancel_before_exec_after_sudo_bridge_ready() {
+        let (ssh, connection, mut channels, mut commands) = headless_connection(None).await;
+        let ticket = CommandTicket::new("s1", "sudo id", CommandSource::Agent);
+        let (tx, rx) = watch::channel(CancelReason::User);
+        let pending = run(&ssh, &ticket, None, String::new(), Some(&rx));
+        tokio::pin!(pending);
+        let server = async {
+            // 初始 User 不是取消，允许先启动桥接。阻塞下一次开通道，再发 READY。
+            let (control, _) = next_exec(&mut channels, &mut commands).await;
+            let lock = connection.handle.lock().await;
+            assert_eq!(tx.receiver_count(), 2);
+            control
+                .data(&b"READY 2f746d702f7375646f2d74657374\n"[..])
+                .await
+                .unwrap();
+            // 等 READY 阶段的取消订阅退出，确保测试命中原命令的开通道阶段。
+            while tx.receiver_count() > 1 {
+                tokio::task::yield_now().await;
+            }
+            tx.send(CancelReason::Task).unwrap();
+            drop(lock);
+            expect_close(channels.recv().await.unwrap()).await;
+            expect_close(control).await;
+            assert!(
+                commands.try_recv().is_err(),
+                "停止后发送了包装好的 sudo 命令"
+            );
+        };
+        let (result, ()) = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(pending, server)
+        })
+        .await
+        .unwrap();
+        assert!(matches!(
+            result.unwrap(),
+            ExecOutcome::Cancelled {
+                reason: CancelReason::Task
+            }
+        ));
     }
 
     #[tokio::test]

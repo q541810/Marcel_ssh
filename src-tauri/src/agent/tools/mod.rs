@@ -206,6 +206,28 @@ pub struct ToolContext {
     pub agent_mode_settings: Option<Arc<crate::config::settings::AgentModeSettings>>,
 }
 
+/// 先订阅，再查任务状态。停止会先将任务标记为已取消，再移除并触发信号。
+/// 如此即使停止发生在订阅之前，也不会把「信号已被移除」误当作可以继续。
+fn task_cancel_signal(
+    ctx: &ToolContext,
+) -> Result<Option<tokio::sync::watch::Receiver<bool>>, AppError> {
+    use tauri::Manager;
+    let Some(task_id) = ctx.task_id.as_deref() else {
+        return Ok(None);
+    };
+    let state = ctx.app_handle.state::<crate::AppState>();
+    let signal = state.task_cancel.subscribe(task_id);
+    if state
+        .agent_tasks
+        .read()
+        .get(task_id)
+        .is_some_and(|task| task.status.is_cancelled())
+    {
+        return Err(AppError::Cancelled("任务已取消".into()));
+    }
+    Ok(signal)
+}
+
 /// 所属任务被取消时结束的 future。
 ///
 /// `job_output(wait=true)` 一等就是几分钟。停止级联只终止被停任务**自己名下**的
@@ -215,18 +237,15 @@ pub struct ToolContext {
 /// 信号被置位（已取消）与发送端被丢弃（任务收尾）都算结束。没有可听的信号时
 /// （没有任务上下文，或这个任务不在取消登记表里）**永不结束**：这种情况只是
 /// 「听不到取消」，不代表任务已被取消——把它当成已取消，会让不登记的调用路径
-/// 每次读取都被误判成取消。任务真的在调用前就被取消时，循环在派发工具之前就
-/// 已经拦下了（`execute_single_tool`）。
-async fn task_cancelled(ctx: &ToolContext) {
-    use tauri::Manager;
-    let Some(task_id) = ctx.task_id.as_deref() else {
-        return std::future::pending::<()>().await;
+/// 每次读取都被误判成取消。
+pub(super) async fn task_cancelled(ctx: &ToolContext) {
+    match task_cancel_signal(ctx) {
+        Err(_) => (),
+        Ok(None) => std::future::pending::<()>().await,
+        Ok(Some(mut rx)) => {
+            let _ = rx.changed().await;
+        }
     };
-    let state = ctx.app_handle.state::<crate::AppState>();
-    let Some(mut rx) = state.task_cancel.subscribe(task_id) else {
-        return std::future::pending::<()>().await;
-    };
-    let _ = rx.changed().await;
 }
 
 impl ToolContext {
@@ -275,10 +294,11 @@ impl ToolContext {
         }
     }
 
-    fn prepare_remote_ticket(
+    fn prepare_ticket(
         &self,
         mut ticket: crate::command_exec::CommandTicket,
-    ) -> crate::command_exec::CommandTicket {
+    ) -> Result<crate::command_exec::CommandTicket, AppError> {
+        ticket.task_cancel = task_cancel_signal(self)?;
         if !self.local_side {
             ticket.interactive_sudo = true;
             if ticket.task_id.is_none() {
@@ -291,7 +311,7 @@ impl ToolContext {
                     .or_else(|| self.conversation_id.clone());
             }
         }
-        ticket
+        Ok(ticket)
     }
     /// `conversation_id` 是**必填**参数而不是可选 builder：工具拿不到"我在哪个
     /// 会话里"就只能报错（回读历史全靠它）。放进构造函数，漏注入是**编译错误**
@@ -440,7 +460,7 @@ impl ToolContext {
             AppError::Agent("command_exec manager not configured".into())
         })?;
         Self::map_finished(
-            mgr.submit(&self.app_handle, self.prepare_remote_ticket(ticket))
+            mgr.submit(&self.app_handle, self.prepare_ticket(ticket)?)
                 .await,
         )
     }
@@ -496,7 +516,7 @@ impl ToolContext {
             .ok_or_else(|| AppError::Agent("command_exec manager not configured".into()))?;
         mgr.submit_background(
             Some(&self.app_handle),
-            self.prepare_remote_ticket(ticket),
+            self.prepare_ticket(ticket)?,
             description,
         )
         .await
@@ -513,7 +533,7 @@ impl ToolContext {
             )
             .timeout(Duration::from_secs(120));
             match mgr
-                .submit(&self.app_handle, self.prepare_remote_ticket(ticket))
+                .submit(&self.app_handle, self.prepare_ticket(ticket)?)
                 .await
             {
                 crate::command_exec::SubmitOutcome::Completed { output, .. } => return Ok(output),
@@ -646,7 +666,7 @@ impl ToolContext {
         match mgr
             .submit_detachable(
                 Some(&self.app_handle),
-                self.prepare_remote_ticket(ticket),
+                self.prepare_ticket(ticket)?,
                 description,
             )
             .await

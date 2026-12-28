@@ -1133,7 +1133,13 @@ async fn upload_execute(
         );
         return Ok(ToolOutput::fail("upload_file", "任务已结束，未开始传输。"));
     }
-    let _mutex = crate::agent::transfer::acquire_mutex(&state).await;
+    let _mutex = match crate::agent::transfer::acquire_mutex(&state, &mut cancel_rx).await {
+        Ok(guard) => guard,
+        Err(e) => {
+            crate::agent::transfer::cancel_transfer_record(&state, &transfer_id).await;
+            return Ok(ToolOutput::fail("upload_file", e.to_string()));
+        }
+    };
 
     // 通知前端创建传输中心条目（source=agent）。
     crate::agent::transfer::emit_start(
@@ -1555,7 +1561,14 @@ async fn download_execute(
             "任务已结束，未开始传输。",
         ));
     }
-    let _mutex = crate::agent::transfer::acquire_mutex(&state).await;
+    let _mutex = match crate::agent::transfer::acquire_mutex(&state, &mut cancel_rx).await {
+        Ok(guard) => guard,
+        Err(e) => {
+            crate::agent::transfer::cancel_transfer_record(&state, &transfer_id).await;
+            let _ = raw.close(&remote_handle).await;
+            return Ok(ToolOutput::fail("download_file", e.to_string()));
+        }
+    };
 
     // 通知前端创建传输中心条目（source=agent）。
     crate::agent::transfer::emit_start(

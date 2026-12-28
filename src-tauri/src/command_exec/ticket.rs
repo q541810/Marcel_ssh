@@ -95,6 +95,8 @@ pub struct CommandTicket {
     pub timeout: Duration,
     /// 可取消标识：同时是取消注册表的键（`ssh_exec_long_cancel(task_id)`）。
     pub task_id: Option<String>,
+    /// 仅 Agent 工具携带。提交到执行器前即已订阅，覆盖命令还没登记的取消窗口。
+    pub(crate) task_cancel: Option<tokio::sync::watch::Receiver<bool>>,
     /// 后台作业的归属对话（用户视角的那次对话；子 agent 派发的作业算在
     /// 派它的父对话名下）。这是唯一跨应用重启仍然有效的归属键——
     /// `session_id` 是每次连接新生成的 UUID，`task_id` 每次任务新生成，
@@ -123,11 +125,17 @@ impl CommandTicket {
             auth_wait: Default::default(),
             timeout: DEFAULT_EXEC_TIMEOUT,
             task_id: None,
+            task_cancel: None,
             owner_conversation_id: None,
             streaming: None,
             detachable_preview: None,
             cancelled_message: "命令已取消".to_string(),
         }
+    }
+
+    /// 登记到执行表后、实际启动前检查。正常收尾只关闭信号，仍允许后台作业启动。
+    pub(crate) fn task_cancelled(&self) -> bool {
+        self.task_cancel.as_ref().is_some_and(|rx| *rx.borrow())
     }
 
     pub fn interactive_sudo(mut self, enabled: bool) -> Self {
