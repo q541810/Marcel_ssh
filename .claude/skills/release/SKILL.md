@@ -111,7 +111,7 @@ gh release list
 
 ### 3. 更新版本号
 
-修改以下文件中的版本号。**全局共享一个版本号**：每次发布 bump 一次，与本次发布几个平台无关（例如只发安卓也 bump 一次，下版桌面从 `0.8.1` 直接到 `0.8.3` 是正常现象）：
+桌面和安卓**主应用共享一个版本号**，每次发布 bump 一次，与本次发布几个平台无关（例如只发安卓也 bump 一次，下版桌面从 `0.8.1` 直接到 `0.8.3` 是正常现象）。本机 Linux 组件独立计版，见第 5.1 步。
 
 | 文件                          | 字段                          |
 | --------------------------- | --------------------------- |
@@ -246,35 +246,44 @@ $apk = "src-tauri\gen\android\app\build\outputs\apk\universal\release\app-univer
 - 还有一条 keep 规则不能删：`MainActivity.installUpdateApk` / `networkMetered` 是被 Rust 用 JNI 按「名字 + 签名」反射调用的，靠 `gen/android/app/proguard-rules.pro` 里的 `-keep` 规则保留。release 构建会把没有 keep 规则的非 native 方法整个删掉（不是改名）：release 包点「立即安装」直接失败、Wi-Fi 下也不再自动后台下载，而 debug 包复现不出来——本步构建后那条 `mapping.txt` 检查就是查它。
 - 用户在系统安装界面确认安装时，系统会顺手校验「签名一致 + versionCode 递增」，这两个前提由上面的 keystore 与版本号规则共同保证。
 
-### 5.1 构建 Android 本机 Linux 运行组件（本版包含本机 Linux 时必须执行）
+### 5.1 核对 Android 本机 Linux 组件（仅发布新组件时构建）
 
-本机 Linux 不是主 APK 内置功能。它由独立的 `com.marcel.ssh.linux` 组件 APK 提供，主应用只负责下载、安装和连接。安卓发布若包含本机 Linux，必须同时构建、签名、上传组件 APK，并更新仓库根目录的 `linux-runtime.json`，否则应用里会有入口但没有可下载组件。
+主应用从仓库根目录的 `linux-runtime.json` 选择独立组件 `com.marcel.ssh.linux`。先按目标架构核对已有条目和主应用的协议范围。
+
+- **组件没变且仍兼容**时保留原清单、原下载地址和旧 Release 资产，跳过本节构建和第 9.1 步。主应用换 tag 不需要重发组件。
+- **首次发布或组件有变**时，先在 `src-tauri/gen/android/linux-runtime/` 中设置 `Cargo.toml` 的三段式包版本（即 `versionName`）和 `build.gradle.kts` 的 `versionCode`。升级时两者都要递增，`versionCode` 必须高于该架构所有已发布的 `code`。协议不再兼容时也要发布兼容新主应用的组件，并保留旧版下载项。
+- 同一 `abi` 和 `code` 只能复用完全相同的条目。即使只换下载地址或镜像，`manifest.py` 也会拒绝合并。需迁移地址时优先恢复原链接，确需换址则按组件升级流程发新包。
+
+构建使用 `cargo build --locked`。先同步组件自己的 `Cargo.lock`，第 7 步一起提交。组件和主 APK 必须使用同一正式签名。
 
 ```powershell
+$runtime = "src-tauri\gen\android\linux-runtime"
+cargo metadata --manifest-path "$runtime\Cargo.toml" --format-version 1 | Out-Null
+if ($LASTEXITCODE -ne 0) { throw "组件依赖检查失败" }
 $env:ANDROID_HOME="$env:LOCALAPPDATA\Android\Sdk"
 $env:NDK_HOME="$env:LOCALAPPDATA\Android\Sdk\ndk\27.0.12077973"
 & src-tauri\gen\android\gradlew.bat --project-dir src-tauri\gen\android `
   "-PmarcelLinuxAbi=arm64-v8a" :linux-runtime:assembleRelease
+if ($LASTEXITCODE -ne 0) { throw "组件构建失败" }
 ```
 
-产物路径：
-
-- `src-tauri/gen/android/linux-runtime/build/arm64-v8a/outputs/apk/release/linux-runtime-release.apk`
-
-将产物复制为带版本和架构的名称后上传，例如 `Marcel-Linux_1.1.1_arm64.apk`。组件必须使用与主 APK 相同的正式 keystore 签名。上传后用实际资产名生成清单：
+在仓库根目录检查两个 APK 并按组件实际版本复制产物。`--inspect` 只做本地检查，正式清单等第 8 步创建 Release、第 9.1 步上传并核对资产后再生成。
 
 ```powershell
-$component = "src-tauri\gen\android\linux-runtime\build\arm64-v8a\outputs\apk\release\Marcel-Linux_{component_version}_arm64.apk"
-$host = "src-tauri\gen\android\app\build\outputs\apk\universal\release\app-universal-release.apk"
-python src-tauri\gen\android\linux-runtime\manifest.py $component `
-  --host $host `
-  --url "https://github.com/q541810/Marcel_ssh/releases/download/v{version}/Marcel-Linux_{component_version}_arm64.apk" `
-  --mirror "https://fastgit.cc/https://github.com/q541810/Marcel_ssh/releases/download/v{version}/Marcel-Linux_{component_version}_arm64.apk" `
-  --mirror "https://ghfast.top/https://github.com/q541810/Marcel_ssh/releases/download/v{version}/Marcel-Linux_{component_version}_arm64.apk" `
-  --mirror "https://gh-proxy.com/https://github.com/q541810/Marcel_ssh/releases/download/v{version}/Marcel-Linux_{component_version}_arm64.apk"
+$runtime = "src-tauri\gen\android\linux-runtime"
+$apkDir = "$runtime\build\arm64-v8a\outputs\apk\release"
+$hostApk = "src-tauri\gen\android\app\build\outputs\apk\universal\release\app-universal-release.apk"
+$info = python "$runtime\manifest.py" "$apkDir\linux-runtime-release.apk" --inspect --host $hostApk
+if ($LASTEXITCODE -ne 0) { throw "组件检查失败" }
+$info = $info | ConvertFrom-Json -ErrorAction Stop
+$base = Get-Content -LiteralPath linux-runtime.json -Raw -Encoding UTF8 | ConvertFrom-Json -ErrorAction Stop
+if ($info.abi -ne "arm64-v8a" -or ($base.packages | Where-Object { $_.abi -eq $info.abi -and $_.code -ge $info.code })) {
+  throw "请核对组件架构和 versionCode，未变的组件直接复用原清单"
+}
+$assetName = "Marcel-Linux_$($info.version)_arm64.apk"
+$component = Join-Path $apkDir $assetName
+Copy-Item -LiteralPath "$apkDir\linux-runtime-release.apk" -Destination $component -ErrorAction Stop
 ```
-
-该命令输出的 JSON 要写回 `linux-runtime.json`。正式清单至少要有 `abi`、组件 `version`/`code`、协议范围、`sha256`、`size`、`installer_url` 和可用镜像。不要把调试组件写进清单。发布后核对组件直链返回 HTTP 200，并确认主应用能从清单看到该架构的组件。
 
 ### 6. 拟定release描述
 
@@ -346,6 +355,32 @@ gh release upload v{version} "src-tauri\gen\android\app\build\outputs\apk\univer
 
 > **先上传、再填 `latest.json` 的资产字段**（顺序反了就得像 v1.6.0 那次一样补一个 commit 改 URL）。**上传后必须核对真实资产名**：`gh release upload` 的 `路径#目标名` 重命名在部分 shell 下**不会生效**（实测 PowerShell 里会静默按原文件名上传，APK 就叫 `app-universal-release.apk`）。上传完立刻 `gh release view v{version} --json assets` 看实际名字，`latest.json` 的 `installer_url` **按核对后的真实文件名**拼；名字对不上 = 客户端下载 404、更新直接失败。Windows 安装包经 gh 上传后空格会变成点（`Marcel.SSH_{version}_x64-setup.exe`），照实写进 URL 即可；要保留 `Marcel-SSH_...apk` 这种名字，就先把文件本地复制成目标名再上传。
 
+### 9.1 上传新 Linux 组件并更新清单（仅第 5.1 步构建了新组件时）
+
+在同一个 PowerShell 会话中执行以下两段命令。若已换终端，先设置 `ANDROID_HOME` 并重跑第 5.1 步的 APK 检查和复制命令，恢复变量。把 `{version}` 换成第 8 步的主应用发布版本。上传失败时先检查已有资产，不要覆盖已发布的组件。
+
+```powershell
+$tag = "v{version}"
+gh release upload $tag $component
+if ($LASTEXITCODE -ne 0) { throw "组件上传失败" }
+gh release view $tag --json assets
+```
+
+核对真实资产名与 `$assetName` 一致，直链返回 HTTP 200，下载文件的 SHA-256 和字节数与本地组件一致，再生成清单。去掉不可用的镜像。正式生成时不要带 `--inspect`，脚本会拒绝调试包并比对两个 APK 的证书。
+
+```powershell
+$url = "https://github.com/q541810/Marcel_ssh/releases/download/$tag/$assetName"
+$manifest = python "$runtime\manifest.py" $component --host $hostApk --url $url `
+  --mirror "https://fastgit.cc/$url" --mirror "https://ghfast.top/$url" --mirror "https://gh-proxy.com/$url"
+if ($LASTEXITCODE -ne 0 -or !$manifest) { throw "清单生成失败，保留原文件" }
+$json = ($manifest -join "`n") + "`n"
+$null = $json | ConvertFrom-Json -ErrorAction Stop
+[IO.File]::WriteAllText((Resolve-Path -LiteralPath linux-runtime.json).Path, $json, [Text.UTF8Encoding]::new($false))
+git diff -- linux-runtime.json
+```
+
+脚本需要先读取原清单，不能用 `> linux-runtime.json` 直接重定向。核对新增条目的架构、版本、安装版本号、协议范围、校验值、大小和下载地址，保留其他架构和旧协议的条目。将核对后的 `linux-runtime.json` 提交并推送到 `main`，沿用第 7 步的 tag。
+
 ### 10. 发布后强制验证
 
 发布完成后必须逐项核对，防止平台字段与资产不一致：
@@ -356,6 +391,7 @@ gh release upload v{version} "src-tauri\gen\android\app\build\outputs\apk\univer
 - [ ] `latest.json` 带上了本版的更新说明：发布桌面 → 顶层 `notes`；发布安卓 → `android.notes`；内容与 GitHub Release 描述一致，未发布平台的 `notes` 未被改动（`node scripts/update-test-source.mjs` 起本地假更新源，可在开发版里看一眼应用内的显示效果）
 - [ ] 发布桌面时：`installer_url` 可直接下载（HTTP 200），`sha256` 与实际 exe 的 `Get-FileHash` 一致，`size` 与 exe 字节数一致
 - [ ] 发布安卓时：`android.installer_url` 可直接下载（HTTP 200），`android.sha256` / `android.size` 与 APK 一致；**不是**写到了顶层
+- [ ] 安卓支持本机 Linux 时，在未安装组件的兼容设备上确认能下载正确版本。发布新组件时再从旧版验证升级，复用组件时确认原链接可用且已装最新版的设备不会重复提示。
 - [ ] 发布桌面时：真机验证无感链路——上一个版本客户端等检查（或设置页手动「检查更新」→「后台下载」）→ 标题栏药丸出现并显示进度 → 下载完成后正常退出应用 → 安装器静默运行（**自然退出不自动重启应用**，手动打开后版本号 = 新版本）；再验证药丸气泡「立即安装」→ 退出安装后**自动重启**到新版本；顺带确认药丸「稍后」文案说明了「退出时仍会自动安装」
 - [ ] 发布安卓时：真机验证无感链路——上一个版本客户端在 Wi-Fi 下等自动检查（或设置页「检查更新」→「后台下载」）→ 顶部出现细进度条 → 下载完成后弹出「新版本已就绪」浮层 → 点「立即安装」→ 系统安装界面确认 → 重启后版本号 = 新版本；再验证移动数据下**不**自动下载、点「后台下载」可以手动下载；首次安装前应出现「安装未知应用」授权引导
 - [ ] 在桌面端和安卓真机上分别验证：各手动点一次“检查更新”，确认只有发布了新版的平台提示有更新
