@@ -1981,7 +1981,8 @@ fn local_row_writes_publish_identity_only_and_remote_apply_does_not_echo() {
         extra: None,
         del: false,
     }];
-    db.sync_apply_checkpoint(&ops, &no_aliases()).unwrap();
+    db.sync_apply_checkpoint(&ops, &no_aliases(), false)
+        .unwrap();
     assert_eq!(
         db.sync_pending_count().unwrap(),
         before + 1,

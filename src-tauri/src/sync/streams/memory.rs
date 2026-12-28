@@ -168,13 +168,30 @@ impl ConvDbHandle for MemoryHandle {
         self.store.sync_ack(watermark)
     }
 
+    fn prepare_join(
+        &self,
+        upload_local: bool,
+        device: &str,
+    ) -> Result<crate::sync::rows::RestoreSources, AppError> {
+        if upload_local {
+            Ok(Default::default())
+        } else {
+            self.store.sync_prepare_cloud_join(MEMORY_TABLES, device)
+        }
+    }
+
     fn apply(&self, ops: &[u8], aliases: &AliasMap) -> Result<RowApplied, AppError> {
         self.store.sync_apply(ops, aliases, MEMORY_TABLES)
     }
 
-    fn apply_ops(&self, ops: &[RowOp], aliases: &AliasMap) -> Result<RowApplied, AppError> {
+    fn apply_ops(
+        &self,
+        ops: &[RowOp],
+        aliases: &AliasMap,
+        rejoining: bool,
+    ) -> Result<RowApplied, AppError> {
         self.store
-            .sync_apply_checkpoint(ops, aliases, MEMORY_TABLES)
+            .sync_apply_checkpoint(ops, aliases, MEMORY_TABLES, rejoining)
     }
 
     fn export_all(&self, device: &str, aliases: &AliasMap) -> Result<Vec<Vec<u8>>, AppError> {

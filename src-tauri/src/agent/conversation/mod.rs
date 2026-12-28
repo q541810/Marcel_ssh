@@ -546,14 +546,16 @@ impl ConversationDb {
         &self,
         ops: &[crate::sync::rows::RowOp],
         aliases: &crate::sync::rows::AliasMap,
+        rejoining: bool,
     ) -> Result<crate::sync::rows::RowApplied, crate::error::AppError> {
         let conn = self.conn.lock().unwrap();
         crate::sync::rows::in_savepoint(&conn, "sync_conv_checkpoint", || {
-            crate::sync::rows::apply_ops(
+            crate::sync::rows::apply_ops_with_hook(
                 &conn,
                 crate::sync::streams::CONV_TABLES,
                 ops,
                 aliases,
+                &crate::sync::rows::StreamApply { rejoining },
             )
         })
     }

@@ -24,8 +24,7 @@ use crate::data::DataSourceId;
 
 /// 触发器定义的版本。**表清单变了就 +1**（加表、删表、换主键）。
 ///
-/// 加列可以不升：触发器只记「哪一行变了」，不记列。但为了少一类「为什么线上库还是旧行为」
-/// 的问题，加列也建议顺手 +1（重建是幂等的、几乎零成本）。
+/// 加共享列时也建议 +1。更新触发器按当前的列清单记录实际改动的列名。
 pub const ROW_TABLE_VERSION: u32 = 1;
 
 /// 落地抑制表的名字（建在 `temp` 库里，连接私有）。
@@ -68,7 +67,9 @@ pub fn install_for_source(
             seq INTEGER PRIMARY KEY AUTOINCREMENT,
             tbl TEXT NOT NULL,
             row_id TEXT NOT NULL,
-            op TEXT NOT NULL
+            op TEXT NOT NULL,
+            before_hlc TEXT,
+            changed_columns TEXT
         );
         CREATE INDEX IF NOT EXISTS idx_sync_changelog_row ON sync_changelog(tbl, row_id);
 
@@ -80,6 +81,7 @@ pub fn install_for_source(
             hlc TEXT NOT NULL,
             deleted INTEGER NOT NULL DEFAULT 0,
             extra_json TEXT,
+            reapply INTEGER NOT NULL DEFAULT 0,
             PRIMARY KEY (tbl, row_id)
         );
 
@@ -88,6 +90,21 @@ pub fn install_for_source(
         ",
         applying = quote_ident(APPLYING_TABLE),
     ))?;
+
+    // 旧库升级：标记只在重新选择云端优先时设置。正常捕获和落地都会把它清掉。
+    for (table, column, ty) in [
+        ("sync_row_clock", "reapply", "INTEGER NOT NULL DEFAULT 0"),
+        ("sync_changelog", "before_hlc", "TEXT"),
+        ("sync_changelog", "changed_columns", "TEXT"),
+    ] {
+        if !conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info(?1) WHERE name=?2)",
+            [table, column],
+            |r| r.get::<_, bool>(0),
+        )? {
+            conn.execute(&format!("ALTER TABLE {table} ADD COLUMN {column} {ty}"), [])?;
+        }
+    }
 
     // 上次进程崩在 apply 中间时这里可能还留着一行；不清掉的话本机之后所有写入都不会被捕获。
     // （temp 表本来随进程消失，但同进程里换连接池 / install 重入时仍可能残留。）
@@ -153,8 +170,7 @@ fn drop_stale_triggers(conn: &Connection) -> Result<(), rusqlite::Error> {
 /// 三个要点：
 /// - `row_id` 取 `NEW.<pk>` / `OLD.<pk>`（稳定 id），**不能**用 `rowid`：自增 rowid 跨设备
 ///   没有任何意义，两边会把不同的行当成同一行。
-/// - 动作里只写「哪张表、哪一行、什么操作」：内容由 `capture` 上传时再读当前值，
-///   一次事务里改十次也只留十条很小的记录。
+/// - 修改时记录上次同步版本和改动过的共享列名，标题和正文都不复制。
 /// - `WHEN NOT EXISTS (SELECT 1 FROM temp.sync_applying)`：落地期间不记录，否则每台设备都会
 ///   把别人的改动再捕获一遍，两边来回弹。
 fn trigger_sql(
@@ -189,13 +205,36 @@ fn trigger_sql(
     } else {
         ""
     };
+    let before_hlc = if event == "UPDATE" {
+        format!(
+            "(SELECT hlc FROM sync_row_clock WHERE tbl={} AND row_id={row_id} AND deleted=0)",
+            quote_literal(table.name)
+        )
+    } else {
+        "NULL".to_string()
+    };
+    // 用列清单生成比较表达式。IS NOT 也能识别从 NULL 到非空（例如归档）的变化。
+    let changed_columns = if event == "UPDATE" && matches!(table.merge, super::RowMerge::Lww) {
+        let names = table
+            .shared_columns()
+            .filter(|name| *name != table.pk)
+            .map(|name| {
+                let col = quote_ident(name);
+                let label = quote_literal(name);
+                format!("CASE WHEN OLD.{col} IS NOT NEW.{col} THEN {label} END")
+            })
+            .collect::<Vec<_>>();
+        format!("json_array({})", names.join(","))
+    } else {
+        "NULL".to_string()
+    };
     format!(
         "
         CREATE TEMP TRIGGER {name} AFTER {event} ON {table}
         WHEN NOT EXISTS (SELECT 1 FROM temp.{applying}){skip_when_empty}
         BEGIN
-            INSERT INTO sync_changelog(tbl, row_id, op)
-            VALUES ({table_lit}, {row_id}, '{op}');
+            INSERT INTO sync_changelog(tbl, row_id, op, before_hlc, changed_columns)
+            VALUES ({table_lit}, {row_id}, '{op}', {before_hlc}, {changed_columns});
             {notify_sql}
         END;
         ",
@@ -257,6 +296,30 @@ mod tests {
             count, 3,
             "触发器必须建在 temp 库里（要引用 temp.sync_applying）"
         );
+    }
+
+    #[test]
+    fn old_row_clocks_keep_their_versions_and_tombstones_after_upgrade() {
+        let c = conn();
+        c.execute_batch(
+            "CREATE TABLE demo(id TEXT PRIMARY KEY);
+             CREATE TABLE sync_row_clock (
+                tbl TEXT NOT NULL, row_id TEXT NOT NULL, hlc TEXT NOT NULL,
+                deleted INTEGER NOT NULL DEFAULT 0, extra_json TEXT, PRIMARY KEY (tbl, row_id)
+             );
+             INSERT INTO sync_row_clock VALUES ('demo', 'a', 'old-version', 1, NULL);",
+        )
+        .unwrap();
+        install(&c, TABLES).unwrap();
+        install(&c, TABLES).unwrap();
+        let row: (String, bool, bool) = c
+            .query_row(
+                "SELECT hlc, deleted, reapply FROM sync_row_clock",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(row, ("old-version".into(), true, false));
     }
 
     #[test]

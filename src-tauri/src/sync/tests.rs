@@ -11,6 +11,8 @@
 mod automatic;
 mod channel_secrets;
 mod checkpoint_reads;
+mod conversation_join;
+mod conversation_rejoin_review;
 mod live;
 mod segment_batches;
 

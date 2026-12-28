@@ -46,7 +46,11 @@ impl ConvDbHandle for ConversationHandle {
         self.db.sync_ack(watermark)
     }
 
-    fn prepare_join(&self, upload_local: bool) -> Result<(), AppError> {
+    fn prepare_join(
+        &self,
+        upload_local: bool,
+        device: &str,
+    ) -> Result<crate::sync::rows::RestoreSources, AppError> {
         use crate::sync::rows;
         let conn = self.db.conn.lock().unwrap();
         rows::in_savepoint(&conn, "prepare_conv_join", || {
@@ -61,11 +65,11 @@ impl ConvDbHandle for ConversationHandle {
                 };
                 conn.execute(sql, [])
                     .map_err(|e| AppError::Other(format!("初始化图片同步失败：{e}")))?;
-                if !upload_local {
-                    rows::ack(&conn, i64::MAX)
-                        .map_err(|e| AppError::Other(format!("初始化对话同步失败：{e}")))?;
+                if upload_local {
+                    Ok(Default::default())
+                } else {
+                    rows::prepare_cloud_join(&conn, crate::sync::streams::CONV_TABLES, device)
                 }
-                Ok(())
             })
         })
     }
@@ -74,8 +78,13 @@ impl ConvDbHandle for ConversationHandle {
         self.db.sync_apply(ops, aliases)
     }
 
-    fn apply_ops(&self, ops: &[RowOp], aliases: &AliasMap) -> Result<RowApplied, AppError> {
-        self.db.sync_apply_checkpoint(ops, aliases)
+    fn apply_ops(
+        &self,
+        ops: &[RowOp],
+        aliases: &AliasMap,
+        rejoining: bool,
+    ) -> Result<RowApplied, AppError> {
+        self.db.sync_apply_checkpoint(ops, aliases, rejoining)
     }
 
     fn export_all(&self, device: &str, aliases: &AliasMap) -> Result<Vec<Vec<u8>>, AppError> {

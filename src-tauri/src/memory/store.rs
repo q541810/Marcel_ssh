@@ -2130,6 +2130,15 @@ impl MemoryStore {
             .map_err(|e| crate::error::AppError::Other(format!("记忆库同步操作失败：{e}")))
     }
 
+    pub(crate) fn sync_prepare_cloud_join(
+        &self,
+        tables: &'static [crate::sync::rows::RowTable],
+        device: &str,
+    ) -> Result<crate::sync::rows::RestoreSources, crate::error::AppError> {
+        let conn = self.conn.lock().unwrap();
+        crate::sync::rows::prepare_cloud_join(&conn, tables, device)
+    }
+
     /// 落地一段行 op。
     pub fn sync_apply(
         &self,
@@ -2147,10 +2156,17 @@ impl MemoryStore {
         ops: &[crate::sync::rows::RowOp],
         aliases: &crate::sync::rows::AliasMap,
         tables: &'static [crate::sync::rows::RowTable],
+        rejoining: bool,
     ) -> Result<crate::sync::rows::RowApplied, crate::error::AppError> {
         let conn = self.conn.lock().unwrap();
         crate::sync::rows::in_savepoint(&conn, "sync_memory_checkpoint", || {
-            crate::sync::rows::apply_ops(&conn, tables, ops, aliases)
+            crate::sync::rows::apply_ops_with_hook(
+                &conn,
+                tables,
+                ops,
+                aliases,
+                &crate::sync::rows::StreamApply { rejoining },
+            )
         })
     }
 

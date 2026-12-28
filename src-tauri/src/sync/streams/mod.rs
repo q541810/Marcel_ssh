@@ -306,6 +306,10 @@ pub trait StreamDriver: Send + Sync {
 
     fn set_state(&mut self, _state: super::store::StreamState) {}
 
+    fn has_deferred_rows(&self) -> bool {
+        false
+    }
+
     /// 捕获本机改动，返回待上传的明文段（已序列化 JSON，每段 ≤ 1 MB）。
     /// 返回空 = 没有改动。**上传成功、账本落盘之后**引擎才调 `ack_capture`。
     ///

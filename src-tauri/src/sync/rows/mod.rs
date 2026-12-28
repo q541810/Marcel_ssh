@@ -51,9 +51,11 @@ mod tests;
 
 pub use apply::{
     apply, apply_ops, apply_ops_with_hook, apply_with_hook, parse_segment_ops, replay_unknown,
-    NoHook, RowApplyHook,
+    NoHook, RowApplyHook, StreamApply,
 };
-pub use capture::{ack, capture, capture_with, pending_count, CaptureOptions};
+pub use capture::{
+    ack, capture, capture_with, pending_count, prepare_cloud_join, CaptureOptions, RestoreSources,
+};
 pub use export::{export_all, export_all_with, for_each_checkpoint_op, ExportOptions};
 pub use install::{install, install_for_source, ROW_TABLE_VERSION};
 

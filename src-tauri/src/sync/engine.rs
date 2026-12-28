@@ -42,7 +42,7 @@ use super::rows::AliasMap;
 use super::secrets::SyncSecretStore;
 use super::sources::SourceAdapter;
 use super::storage::{StorageConfig, StorageError};
-use super::store::{Cursor, LedgerFiles, StreamName};
+use super::store::{ConvUpload, Cursor, LedgerFiles, StreamName};
 use super::streams::{
     seal_stream_file, BackendStreamRemote, ConfigStreamDriver, SnapshotApplied, StreamApplied,
     StreamDriver, StreamDriverContext, StreamDriverFactory, StreamFileKind, StreamProgress,
@@ -432,7 +432,10 @@ impl SyncEngine {
                 return n;
             }
         }
-        self.pending_segments.get(&name).map(Vec::len).unwrap_or(0)
+        let segments = self.pending_segments.get(&name).map(Vec::len).unwrap_or(0);
+        segments.max(usize::from(
+            name == StreamName::Conv && self.ledger.st.stream(name).conv_upload.is_some(),
+        ))
     }
 
     /// 各条流扣住等确认的大量删除。配置流在账本里，二、三期的流在各自工厂里。
@@ -692,6 +695,10 @@ impl SyncEngine {
         }
         let backend = self.ensure_backend()?;
         let dk = self.data_key()?;
+        // 关闭时网络可能不可用。后续整轮只代为清理本机未提交的目录，不捕获或上传对话。
+        if kind == RoundKind::Full && !self.ledger.st.tiers.conversation {
+            self.retry_discard_checkpoint().await;
+        }
         // 驱动是在拿到 DK / 后端之前构造的（`build_drivers`），这里补齐：不然需要 DK 的活
         // （私钥落地、图片下载）在重启后的第一轮会被静默跳过。
         for driver in self.drivers.values_mut() {
@@ -719,6 +726,7 @@ impl SyncEngine {
 
         let mut config_complete = false;
         let mut secrets_complete = false;
+        let mut conversations_complete = false;
         // 3. 各条流共用一次设备发现，目录并发读，吸收和记账仍按原顺序逐条进行。
         let pulling: Vec<_> = enabled
             .iter()
@@ -755,6 +763,8 @@ impl SyncEngine {
                             && report.is_complete();
                     } else if *name == StreamName::Sec {
                         secrets_complete = report.is_complete();
+                    } else if *name == StreamName::Conv {
+                        conversations_complete = targets.is_none() && report.is_complete();
                     }
                     needs_upgrade |= report.needs_upgrade;
                     self.follow_up |= report.follow_up;
@@ -809,7 +819,7 @@ impl SyncEngine {
             let channels_ready = !self.drivers.contains_key(&StreamName::Sec)
                 || (config_complete && secrets_complete && !failed.contains(&StreamName::Config));
             match self
-                .land_stream(*name, channels_ready)
+                .land_stream(*name, channels_ready, conversations_complete)
                 .await
             {
                 Ok(apply_errors) => {
@@ -1025,12 +1035,92 @@ impl SyncEngine {
         )
     }
 
+    /// 只撤回本机没有提交的半包。清单发布后即使确认丢失也不能删除，读端可能正在使用。
+    async fn discard_unpublished_checkpoint(&mut self, seq: u64) -> Result<(), AppError> {
+        let backend = self.ensure_backend()?;
+        let dir = format::committed_snapshot_dir(&self.ledger.st.device_id, seq);
+        if backend
+            .get(&format!("{dir}/manifest.msync"))
+            .await
+            .map_err(storage_err)?
+            .is_none()
+        {
+            let entries = backend.list(&dir).await.map_err(storage_err)?;
+            // 首包写入失败后可能只剩空目录或隐藏的临时文件。目录不存在也算删除成功。
+            if !entries.iter().any(|entry| entry.name == "manifest.msync") {
+                backend.delete(&dir).await.map_err(storage_err)?;
+            }
+        }
+        let mut st = self.ledger.st.stream(StreamName::Conv);
+        st.abandoned_checkpoint = None;
+        self.ledger.st.set_stream(StreamName::Conv, st);
+        self.ledger.dirty.state = true;
+        self.flush()
+    }
+
+    async fn retry_discard_checkpoint(&mut self) {
+        if let Some(seq) = self.ledger.st.stream(StreamName::Conv).abandoned_checkpoint {
+            if let Err(error) = self.discard_unpublished_checkpoint(seq).await {
+                log::warn!(
+                    "同步：清理未提交的对话检查点失败，稍后重试：{}",
+                    plain_error(&error)
+                );
+            }
+        }
+    }
+
+    /// 全量导出不在增量队列里。断线后先补完用户要求的首次上传，再按常规捕获期间的改动。
+    async fn resume_conv_upload(&mut self, stage: ConvUpload) -> Result<(), AppError> {
+        let name = StreamName::Conv;
+        self.set_phase(SyncPhase::Uploading);
+        let backend = self.ensure_backend()?;
+        let dk = self.data_key()?;
+        let driver = self
+            .drivers
+            .get_mut(&name)
+            .ok_or_else(|| AppError::Other("无法初始化对话同步".into()))?;
+        driver.set_data_key(&dk);
+        driver.set_backend(backend.clone());
+        if stage == ConvUpload::Segments {
+            let segments = driver.export_full_for_join(JoinStrategy::Merge).await?;
+            self.pending_segments.insert(name, segments);
+            self.upload_stream(name, &backend, &dk).await?;
+            self.set_conv_upload(Some(ConvUpload::Checkpoint))?;
+        }
+        self.compact_stream(name, &backend, &dk, true).await?;
+        self.set_conv_upload(None)
+    }
+
+    fn set_conv_upload(&mut self, stage: Option<ConvUpload>) -> Result<(), AppError> {
+        let name = StreamName::Conv;
+        let mut st = self.ledger.st.stream(name);
+        st.conv_upload = stage;
+        if let Some(driver) = self.drivers.get_mut(&name) {
+            driver.set_state(st.clone());
+        }
+        self.ledger.st.set_stream(name, st);
+        self.ledger.dirty.state = true;
+        self.flush()
+    }
+
     async fn capture_stream(&mut self, name: StreamName) -> Result<(), AppError> {
         if name == StreamName::Config {
             // 捕获不需要数据密钥：密钥链一时不可用也要先把本机改动记进账本。
             let mut driver = self.config_driver(None);
             driver.phase_capture().await?;
             return Ok(());
+        }
+        if name == StreamName::Conv {
+            if let Some(seq) = self.ledger.st.stream(name).abandoned_checkpoint {
+                self.discard_unpublished_checkpoint(seq).await?;
+            }
+            // 续聊会更新整行会话，云端版本尚未确认时不能把关闭期间的标题传回去。
+            if self.ledger.st.stream(name).merge_pending {
+                return Ok(());
+            }
+            if let Some(stage) = self.ledger.st.stream(name).conv_upload {
+                self.resume_conv_upload(stage).await?;
+            }
         }
         // 重启后第一轮也必须先解锁机密镜像，否则上传成功后旧镜像会把新值写回去。
         if name == StreamName::Sec {
@@ -1135,7 +1225,10 @@ impl SyncEngine {
             };
             backend.put_ordered(files, &mut before_publish).await?;
         }
-        driver.ack_capture().await?;
+        // 首次导出只有存活行，不可确认之前捕获失败的增量（可能含删除）。
+        if self.ledger.st.stream(name).conv_upload.is_none() {
+            driver.ack_capture().await?;
+        }
         self.ledger.flush(&self.files)
     }
 
@@ -1301,7 +1394,13 @@ impl SyncEngine {
                 report.follow_up = true;
             }
             report.received |= processed > 0;
-            if total == 0 && !cursor.initialized {
+            if name == StreamName::Conv && device == self.ledger.st.device_id && processed == total
+            {
+                let mut st = self.ledger.st.stream(name);
+                st.cursors.remove(&device);
+                self.ledger.st.set_stream(name, st);
+                self.ledger.dirty.state = true;
+            } else if total == 0 && !cursor.initialized {
                 // 第一次看到空目录也算建立了基线。临时空列表或只剩快照不能把旧游标退回 0。
                 self.set_stream_cursor(name, &device, Cursor::at(0));
             }
@@ -1315,6 +1414,7 @@ impl SyncEngine {
         &mut self,
         name: StreamName,
         channels_ready: bool,
+        conversations_complete: bool,
     ) -> Result<Vec<String>, AppError> {
         if name == StreamName::Config {
             let dk = self.data_key()?;
@@ -1328,7 +1428,11 @@ impl SyncEngine {
         let settings_ready = channels_ready && !self.ledger.needs_apply("settings");
         let applied: StreamApplied = driver.land(settings_ready).await?;
         let mut st = self.ledger.st.stream(name);
-        if st.applied {
+        if st.applied
+            || (name == StreamName::Conv
+                && st.merge_pending
+                && (!conversations_complete || driver.has_deferred_rows()))
+        {
             self.record_stream_applied(name, &applied);
             return Ok(Vec::new());
         }
@@ -1362,6 +1466,10 @@ impl SyncEngine {
         };
         let st = self.ledger.st.stream(name);
         let Some(snapshot) = driver.make_snapshot().await? else {
+            // 上次已经开始发布，重试前用户删光了本机记录，此时也不能留下半包。
+            if st.conv_upload == Some(ConvUpload::Checkpoint) && st.seq > 0 {
+                self.discard_unpublished_checkpoint(st.seq).await?;
+            }
             return Ok(());
         };
         let seq = st.seq;
@@ -1604,7 +1712,28 @@ impl SyncEngine {
             SyncTier::Secret => StreamName::Sec,
             _ => unreachable!(),
         };
+        if name == StreamName::Conv && self.ledger.st.stream(name).conv_upload.is_some() {
+            if enabled && strategy != JoinStrategy::Cloud {
+                return self.run_round(RoundKind::Full).await;
+            }
+            // 上传中断后可以直接改选云端优先。即使新的准备步骤失败，也不能再自动上传。
+            let mut st = self.ledger.st.stream(name);
+            if st.conv_upload == Some(ConvUpload::Checkpoint) {
+                st.abandoned_checkpoint = Some(st.seq);
+                self.ledger.st.set_stream(name, st);
+            }
+            self.ledger.st.tiers.conversation = false;
+            self.set_conv_upload(None)?;
+            self.publish();
+            if !enabled {
+                self.retry_discard_checkpoint().await;
+                return Ok(());
+            }
+        }
         let joining = enabled && !self.ledger.st.tier_enabled(tier);
+        if enabled && !joining && name == StreamName::Conv && !self.ledger.st.stream(name).applied {
+            return self.run_round(RoundKind::Full).await;
+        }
         // 本机排队的旧改动处理完，才能打开开关。准备失败时后续轮次仍然跳过这条流。
         let prepared = if joining {
             let backend = self.ensure_backend()?;
@@ -1614,10 +1743,21 @@ impl SyncEngine {
                 .drivers
                 .get_mut(&name)
                 .ok_or_else(|| AppError::Other(format!("无法初始化{}同步", stream_label(name))))?;
-            let segments = driver.export_full_for_join(strategy).await?;
-            let mut st = self.ledger.st.stream(name);
+            let upload_conv = name == StreamName::Conv && strategy != JoinStrategy::Cloud;
+            let segments = if upload_conv {
+                // 和断线重试共用捕获前的上传入口，先让开关和未完成标记一起落盘。
+                Vec::new()
+            } else {
+                driver.export_full_for_join(strategy).await?
+            };
+            let mut st = driver.state();
             st.applied = false;
-            st.merge_pending = name == StreamName::Sec && strategy == JoinStrategy::Merge;
+            if name == StreamName::Sec {
+                st.merge_pending = strategy == JoinStrategy::Merge;
+            } else if upload_conv {
+                st.merge_pending = false;
+            }
+            st.conv_upload = upload_conv.then_some(ConvUpload::Segments);
             self.ledger.st.set_stream(name, st);
             Some((backend, dk, segments))
         } else {
@@ -1634,13 +1774,11 @@ impl SyncEngine {
         let Some((backend, dk, segments)) = prepared else {
             return Ok(());
         };
-        self.pending_segments.insert(name, segments);
-        self.upload_stream(name, &backend, &dk).await?;
-        if name == StreamName::Conv && strategy != JoinStrategy::Cloud {
-            // 检查点包含整库，以云端为准时也必须跳过。
-            self.compact_stream(name, &backend, &dk, true).await?;
+        if !segments.is_empty() {
+            self.pending_segments.insert(name, segments);
+            self.upload_stream(name, &backend, &dk).await?;
+            self.flush()?;
         }
-        self.flush()?;
         // 再跑一轮完整同步：拉取别人的数据并落地。
         self.run_round(RoundKind::Full).await
     }

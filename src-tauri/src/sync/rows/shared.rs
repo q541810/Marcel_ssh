@@ -73,6 +73,7 @@ pub(super) fn json_to_sql(v: &Value) -> SqlValue {
 pub(super) struct ClockRow {
     pub hlc: Hlc,
     pub deleted: bool,
+    pub reapply: i64,
     /// 本机不认识的列。删除时清空（行都没了，留着这些值只会让下一次重建的行带上旧字段）。
     pub extra: BTreeMap<String, Value>,
 }
@@ -90,20 +91,20 @@ pub(super) fn read_clock(
 ) -> Result<Option<ClockRow>, AppError> {
     let row = conn
         .query_row(
-            "SELECT hlc, deleted, extra_json FROM sync_row_clock WHERE tbl = ?1 AND row_id = ?2",
+            "SELECT hlc, deleted, extra_json, reapply FROM sync_row_clock WHERE tbl = ?1 AND row_id = ?2",
             params![table, row_id],
             |row| {
                 let hlc_text: String = row.get(0)?;
                 let hlc = parse_hlc_column(&hlc_text)?;
                 let deleted: i64 = row.get(1)?;
                 let extra_text: Option<String> = row.get(2)?;
-                Ok((hlc, deleted != 0, extra_text))
+                Ok((hlc, deleted != 0, extra_text, row.get::<_, i64>(3)?))
             },
         )
         .optional()
         .map_err(|e| sql_err("读取行时钟失败", e))?;
 
-    let Some((hlc, deleted, extra_text)) = row else {
+    let Some((hlc, deleted, extra_text, reapply)) = row else {
         return Ok(None);
     };
     // extra_json 是本机自己写的；真损坏了也不能让整条同步卡死，当作没有额外列继续。
@@ -113,6 +114,7 @@ pub(super) fn read_clock(
     Ok(Some(ClockRow {
         hlc,
         deleted,
+        reapply,
         extra,
     }))
 }
@@ -142,6 +144,7 @@ pub(super) fn write_clock(
          ON CONFLICT(tbl, row_id) DO UPDATE SET
              hlc = excluded.hlc,
              deleted = excluded.deleted,
+             reapply = 0,
              extra_json = excluded.extra_json",
         params![table, row_id, hlc_text, i64::from(deleted), extra_text],
     )

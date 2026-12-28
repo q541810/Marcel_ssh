@@ -301,6 +301,84 @@ pub fn ack(conn: &Connection, watermark: i64) -> Result<(), rusqlite::Error> {
     Ok(())
 }
 
+#[derive(Default)]
+pub struct RestoreSources {
+    pub peers: BTreeSet<String>,
+    /// 旧版队列或只做过全量导出的行缺少改动前的版本，不能只相信最近一次捕获的设备。
+    pub unknown: bool,
+}
+
+pub(super) const REAPPLY_UNKNOWN: i64 = 2;
+
+/// 云端优先：在丢弃旧队列的同一事务内记下哪些已同步行需要复核。保留原时钟、未知列和
+/// 删除标记，防止重读历史时旧版本先写回来。新建的私有行没有时钟，不需要重读任何对端。
+pub fn prepare_cloud_join(
+    conn: &Connection,
+    tables: &'static [RowTable],
+    device: &str,
+) -> Result<RestoreSources, AppError> {
+    super::in_savepoint(conn, "sync_cloud_join", || {
+        let mut sources = RestoreSources::default();
+        for table in tables {
+            // 按进度合并的表只允许前进。
+            if !matches!(table.merge, super::RowMerge::Lww) {
+                continue;
+            }
+            conn.execute(
+                "UPDATE sync_row_clock SET reapply=CASE WHEN (
+                     SELECT before_hlc FROM sync_changelog AS l
+                     WHERE l.tbl=?1 AND l.row_id=sync_row_clock.row_id
+                     ORDER BY seq LIMIT 1
+                 ) IS NULL THEN ?2 ELSE 1 END, hlc=COALESCE((
+                     SELECT before_hlc FROM sync_changelog AS l
+                     WHERE l.tbl=?1 AND l.row_id=sync_row_clock.row_id
+                     ORDER BY seq LIMIT 1
+                 ), hlc)
+                 WHERE tbl=?1 AND deleted=0 AND row_id IN (
+                     SELECT row_id FROM sync_changelog WHERE tbl=?1 AND op!='d'
+                     AND seq IN (SELECT MAX(seq) FROM sync_changelog WHERE tbl=?1 GROUP BY row_id)
+                 )",
+                rusqlite::params![table.name, REAPPLY_UNKNOWN],
+            )
+            .map_err(|e| sql_err("标记待恢复的同步行失败", e))?;
+            // 仅通过首次全量上传过的旧记录没有行时钟。后续单独编辑它时，原版在本机目录。
+            let exported_only: bool = conn
+                .query_row(
+                    "SELECT EXISTS(
+                         SELECT 1 FROM sync_changelog AS l
+                         WHERE l.tbl=?1 AND NOT EXISTS (
+                             SELECT 1 FROM sync_row_clock WHERE tbl=l.tbl AND row_id=l.row_id
+                         ) GROUP BY l.row_id HAVING SUM(l.op IN ('i', 'd'))=0
+                     )",
+                    [table.name],
+                    |r| r.get(0),
+                )
+                .map_err(|e| sql_err("检查已上传的旧记录失败", e))?;
+            if exported_only {
+                sources.peers.insert(device.to_string());
+            }
+        }
+        // 上次准备或写账本中断时，队列可能已经清掉，仍然要能找回这些设备。
+        let mut stmt = conn
+            .prepare("SELECT hlc, reapply FROM sync_row_clock WHERE reapply!=0 AND deleted=0")
+            .map_err(|e| sql_err("检查待恢复的同步行失败", e))?;
+        let clocks = stmt
+            .query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+            })
+            .map_err(|e| sql_err("检查待恢复的同步行失败", e))?;
+        for clock in clocks {
+            let (clock, kind) = clock.map_err(|e| sql_err("检查待恢复的同步行失败", e))?;
+            sources.unknown |= kind == REAPPLY_UNKNOWN;
+            let hlc: super::Hlc = serde_json::from_str(&clock)
+                .map_err(|e| AppError::Other(format!("读取待恢复行时钟失败：{e}")))?;
+            sources.peers.insert(hlc.device);
+        }
+        ack(conn, i64::MAX).map_err(|e| sql_err("清除加入前的同步队列失败", e))?;
+        Ok(sources)
+    })
+}
+
 /// 按字节切段。
 ///
 /// 长度是**逐字节精确**算出来的：段长 = 空段 JSON 的长度 + Σ（每条 op 的 JSON 长度）

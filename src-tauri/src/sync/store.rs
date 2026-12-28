@@ -85,6 +85,14 @@ impl StreamName {
     }
 }
 
+/// 首次上传对话时只记录还差哪一步。明文段从本机库重新导出，不写进账本。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ConvUpload {
+    Segments,
+    Checkpoint,
+}
+
 /// 一条流自己的进度。配置流沿用 [`PersistedState`] 顶层的 `seq` / `cursors` /
 /// `segs_since_snapshot`（一期不动）；conv / sec 存在 `streams` 里。
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -95,8 +103,13 @@ pub struct StreamState {
     pub segs_since_snapshot: u32,
     /// 这条流的镜像是否已经落地过（首次开启该档时为 false，落地一次后置 true）。
     pub applied: bool,
-    /// 首次合并机密时，完整拉取并落地之前禁止上传。断线重启也要保留这个约束。
+    /// 首次合并机密或复核对话时，完整拉取并落地之前禁止上传。断线重启也要保留这个约束。
     pub merge_pending: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub conv_upload: Option<ConvUpload>,
+    /// 用户取消首次上传后，仍须移除本机没有发布清单的目录，否则新设备会一直等它。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub abandoned_checkpoint: Option<u64>,
 }
 
 /// 同步源 key 能不能安全拼进文件名：1–64 个 `[A-Za-z0-9_-]`。
@@ -243,6 +256,8 @@ impl PersistedState {
                 segs_since_snapshot: self.segs_since_snapshot,
                 applied: true,
                 merge_pending: false,
+                conv_upload: None,
+                abandoned_checkpoint: None,
             },
             StreamName::Conv | StreamName::Sec => {
                 self.streams.get(name.as_str()).cloned().unwrap_or_default()

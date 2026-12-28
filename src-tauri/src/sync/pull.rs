@@ -138,7 +138,11 @@ impl RemotePull {
     }
 
     pub fn targets(self, state: &PersistedState) -> Option<Self> {
-        if self.full || self.dirs.is_empty() || state.stream(StreamName::Sec).merge_pending {
+        if self.full
+            || self.dirs.is_empty()
+            || state.stream(StreamName::Sec).merge_pending
+            || (state.tiers.conversation && state.stream(StreamName::Conv).merge_pending)
+        {
             return None;
         }
         Some(self)
@@ -255,6 +259,13 @@ pub(super) async fn list_round(
             continue;
         };
         let progress = state.stream(stream);
+        // 云端优先重开时，最后一次上传旧版本的也可能是本机。仅在显式登记的这次
+        // 复核中读取本机目录，仍走相同的验密、切片和进度持久化。
+        if stream == StreamName::Conv && targets.is_none() {
+            if let Some(cursor) = progress.cursors.get(&state.device_id) {
+                requests.push((stream, state.device_id.clone(), cursor.clone(), None));
+            }
+        }
         for device in selected {
             let cursor = progress.cursors.get(device).cloned().unwrap_or_default();
             let hint = targets.and_then(|pull| pull.segments.get(&(stream, device.clone())));

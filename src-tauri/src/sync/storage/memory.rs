@@ -66,13 +66,22 @@ impl MemoryStorage {
         self.shared.lock().files.remove(&key);
     }
 
-    /// 让指定路径的读取失败，其它请求照常。用于快照中途断网而不是整轮都断。
+    /// 让指定路径的下一次读取失败，其它请求照常。
     pub fn fail_path(&self, path: &str, err: StorageError) {
         let key = rel_segments(path).expect("合法路径").join("/");
         self.shared
             .lock()
             .path_failures
-            .insert(key, std::collections::VecDeque::from([err]));
+            .insert(format!("get {key}"), VecDeque::from([err]));
+    }
+
+    /// 发布前会先检查目标是否存在，故障只打在后面的写入上。
+    pub fn fail_put(&self, path: &str, err: StorageError) {
+        let key = rel_segments(path).expect("合法路径").join("/");
+        self.shared
+            .lock()
+            .path_failures
+            .insert(format!("put {key}"), VecDeque::from([err]));
     }
 
     pub fn peek(&self, path: &str) -> Option<Vec<u8>> {
@@ -101,6 +110,21 @@ impl MemoryStorage {
         s.calls.push(what);
         match s.failures.pop_front() {
             Some(e) => Err(e),
+            None => Ok(()),
+        }
+    }
+
+    fn enter_file(&self, op: &str, key: &str) -> Result<(), StorageError> {
+        let call = format!("{op} {key}");
+        self.enter(call.clone())?;
+        match self
+            .shared
+            .lock()
+            .path_failures
+            .get_mut(&call)
+            .and_then(VecDeque::pop_front)
+        {
+            Some(err) => Err(err),
             None => Ok(()),
         }
     }
@@ -149,16 +173,7 @@ impl SyncStorage for MemoryStorage {
 
     async fn get(&self, path: &str) -> Result<Option<Vec<u8>>, StorageError> {
         let key = rel_segments(path)?.join("/");
-        self.enter(format!("get {key}"))?;
-        if let Some(err) = self
-            .shared
-            .lock()
-            .path_failures
-            .get_mut(&key)
-            .and_then(VecDeque::pop_front)
-        {
-            return Err(err);
-        }
+        self.enter_file("get", &key)?;
         Ok(self.shared.lock().files.get(&key).cloned())
     }
 
@@ -167,7 +182,7 @@ impl SyncStorage for MemoryStorage {
         if key.is_empty() {
             return Err(StorageError::Other("同步路径不能为空".into()));
         }
-        self.enter(format!("put {key}"))?;
+        self.enter_file("put", &key)?;
         self.shared.lock().files.insert(key, bytes.to_vec());
         Ok(())
     }

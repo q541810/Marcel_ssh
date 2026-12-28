@@ -34,10 +34,15 @@ use super::{AliasMap, ColumnScope, ParsedSegment, RowApplied, RowMerge, RowOp, R
 
 /// 落地过程中的扩展点。默认实现什么都不做。
 ///
-/// 只提供「即将删除某一行」一个点：业务侧需要清理的数据（会话的图片桶）都挂在被删的行下面，
-/// 在 SQL 删掉它之前读出来最省事。它运行在 apply 的事务里，此时捕获已被抑制，回调里的写入
+/// 业务侧需要清理的数据（会话的图片桶）都挂在被删的行下面，在 SQL 删掉它之前读出来最省事。
+/// 它运行在 apply 的事务里，此时捕获已被抑制，回调里的写入
 /// 不会产生上传。
 pub trait RowApplyHook {
+    /// 云端优先重开期间，已清理旧队列，剩余事件均来自用户新操作。
+    fn rejoining(&self) -> bool {
+        false
+    }
+
     fn before_row_delete(
         &self,
         conn: &Connection,
@@ -53,6 +58,16 @@ pub trait RowApplyHook {
 pub struct NoHook;
 
 impl RowApplyHook for NoHook {}
+
+pub struct StreamApply {
+    pub rejoining: bool,
+}
+
+impl RowApplyHook for StreamApply {
+    fn rejoining(&self) -> bool {
+        self.rejoining
+    }
+}
 
 /// 落地一段行 op（`ops_json` 是段明文的完整 JSON）。
 pub fn apply(
@@ -244,11 +259,42 @@ fn apply_one(
 ) -> Result<Outcome, AppError> {
     let clock = read_clock(conn, table.name, &op.id)?;
 
-    if !accept(conn, table, op, clock.as_ref())? {
+    if !accept(conn, table, op, clock.as_ref(), hook.rejoining())? {
         return Ok(Outcome::Rejected);
     }
 
     let mut incoming = incoming_columns(table, op, aliases);
+
+    if hook.rejoining() && !op.del {
+        // 第一段落地后行时钟就会更新。整次复核完成前都要检查新操作，不能只看行标记。
+        let mut stmt = conn
+            .prepare_cached("SELECT changed_columns FROM sync_changelog WHERE tbl=?1 AND row_id=?2")
+            .map_err(|e| sql_err("检查重开后的本机编辑失败", e))?;
+        let changes = stmt
+            .query_map(rusqlite::params![table.name, op.id], |r| {
+                r.get::<_, Option<String>>(0)
+            })
+            .map_err(|e| sql_err("检查重开后的本机编辑失败", e))?;
+        for change in changes {
+            let Some(json) = change.map_err(|e| sql_err("检查重开后的本机编辑失败", e))?
+            else {
+                // 新建、删除或无法拆分的变动，整行保留。
+                return Ok(Outcome::Rejected);
+            };
+            let names: Vec<Option<&str>> = serde_json::from_str(&json)
+                .map_err(|e| AppError::Other(format!("读取本机改动列失败：{e}")))?;
+            for name in names.into_iter().flatten() {
+                // 归档会同时取消置顶。重开后操作过其中一项，就保留本机的整组状态，
+                // 否则另一列即使本机值没变，也可能被旧段合成「已归档且置顶」。
+                if table.name == "conversations" && matches!(name, "archived_at" | "pinned") {
+                    incoming.remove("archived_at");
+                    incoming.remove("pinned");
+                } else {
+                    incoming.remove(name);
+                }
+            }
+        }
+    }
 
     // `LatestBy` 的比较列一定要写进去（部分列 op 可能只带了别的字段）。
     if let RowMerge::LatestBy(col) = table.merge {
@@ -466,6 +512,7 @@ fn accept(
     table: &RowTable,
     op: &RowOp,
     clock: Option<&ClockRow>,
+    rejoining: bool,
 ) -> Result<bool, AppError> {
     match table.merge {
         RowMerge::Lww => {
@@ -489,6 +536,9 @@ fn accept(
                 // 本机从没见过这一行：没有可比的东西，接受。
                 None => true,
                 Some(c) if c.deleted => false,
+                // 旧队列没有改动前时钟时，先接受第一份，再照常比新旧。
+                Some(c) if rejoining && c.reapply == super::capture::REAPPLY_UNKNOWN => true,
+                Some(c) if rejoining && c.reapply != 0 && op.hlc == c.hlc => true,
                 Some(c) => op.hlc > c.hlc,
             })
         }

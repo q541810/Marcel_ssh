@@ -313,15 +313,19 @@ pub trait ConvDbHandle: Send + Sync {
     ) -> Result<CapturedRows, AppError>;
     fn ack(&self, watermark: i64) -> Result<(), AppError>;
 
-    /// 仅丢弃加入时已经排队的改动，之后的本机编辑照常同步。
-    fn prepare_join(&self, upload_local: bool) -> Result<(), AppError> {
-        if !upload_local {
-            self.ack(i64::MAX)?;
-        }
-        Ok(())
-    }
+    /// 仅处理加入时已经排队的改动，返回需要复核旧版本的来源设备。
+    fn prepare_join(
+        &self,
+        upload_local: bool,
+        device: &str,
+    ) -> Result<rows::RestoreSources, AppError>;
     fn apply(&self, ops: &[u8], aliases: &AliasMap) -> Result<RowApplied, AppError>;
-    fn apply_ops(&self, ops: &[RowOp], aliases: &AliasMap) -> Result<RowApplied, AppError>;
+    fn apply_ops(
+        &self,
+        ops: &[RowOp],
+        aliases: &AliasMap,
+        rejoining: bool,
+    ) -> Result<RowApplied, AppError>;
     fn export_all(&self, device: &str, aliases: &AliasMap) -> Result<Vec<Vec<u8>>, AppError>;
     /// 检查点直接逐行打包，普通首次加入保持零时钟存活行语义。
     fn for_each_checkpoint_op(
@@ -810,7 +814,9 @@ impl ConvStreamDriver {
                 }
             }
             // parse_segment 已校验版本和类型。保留本段事务边界，直接交出筛过的行。
-            applied = db.handle.apply_ops(&pass, &self.aliases)?;
+            applied = db
+                .handle
+                .apply_ops(&pass, &self.aliases, self.state.merge_pending)?;
         }
         self.save_state()?;
         Ok(applied)
@@ -846,7 +852,10 @@ impl ConvStreamDriver {
                     self.deleted.insert(op.id.clone());
                 }
             }
-            applied.merge(db.handle.apply_ops(&ops, &self.aliases)?);
+            applied.merge(
+                db.handle
+                    .apply_ops(&ops, &self.aliases, self.state.merge_pending)?,
+            );
         }
         self.persisted.deferred = remaining;
         self.save_state()?;
@@ -1373,7 +1382,9 @@ impl ConvStreamDriver {
                     pass.push(op);
                 }
             }
-            let applied = db.handle.apply_ops(&pass, &self.aliases)?;
+            let applied = db
+                .handle
+                .apply_ops(&pass, &self.aliases, self.state.merge_pending)?;
             self.landing.merge(&applied);
             for id in applied.conversation_ids {
                 if !changed_ids.contains(&id) {
@@ -1414,6 +1425,10 @@ impl StreamDriver for ConvStreamDriver {
 
     fn set_state(&mut self, state: StreamState) {
         self.state = state;
+    }
+
+    fn has_deferred_rows(&self) -> bool {
+        !self.persisted.deferred.is_empty()
     }
 
     fn set_data_key(&mut self, dk: &DataKey) {
@@ -1505,7 +1520,20 @@ impl StreamDriver for ConvStreamDriver {
     ) -> Result<Vec<Vec<u8>>, AppError> {
         let upload_local = strategy != JoinStrategy::Cloud;
         for db in &self.databases {
-            db.handle.prepare_join(upload_local)?;
+            let mut sources = db.handle.prepare_join(upload_local, &self.device)?;
+            if sources.unknown {
+                self.state.cursors.clear();
+                sources.peers.insert(self.device.clone());
+            }
+            for peer in sources.peers {
+                self.state.merge_pending = true;
+                // 只使涉及本机旧改动的来源游标失效。其它设备仍从原位置读增量。
+                if peer == self.device && self.state.seq > 0 {
+                    self.state.cursors.insert(peer, Default::default());
+                } else {
+                    self.state.cursors.remove(&peer);
+                }
+            }
         }
         if upload_local {
             return self.export_full().await;
