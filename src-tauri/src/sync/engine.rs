@@ -27,7 +27,7 @@ use futures::{StreamExt, TryStreamExt};
 use parking_lot::{Mutex, RwLock};
 use zeroize::Zeroizing;
 
-use super::backends::{Backend, BackendFactory, RemoteUpdates};
+use super::backends::{Backend, BackendFactory, ConnectionControl, RemoteUpdates};
 use super::core::crypto::{self, DataKey, FileKind, RecoveryKey};
 use super::core::format::{
     self, decode_sync_code, encode_snapshot, encode_sync_code, file_path, is_valid_device_id,
@@ -63,8 +63,8 @@ use crate::ssh::known_hosts::KnownHostsStore;
 pub const COMPACT_AFTER_SEGS: u32 = 50;
 /// 一轮里每路并发读最多带多少段：一轮吸收的增量段数 = 并发数 × 这个值（SFTP 开 16 路 = 1024 段）。
 ///
-/// 为什么要留「段数」这道切片，而不是只按字节封顶：一轮跑到一半不能被打断，用户这边的命令
-/// （比如「把对话档关掉」）要等这一轮结束才被处理，所以一轮必须有界。按「每路 64 段」折算，
+/// 为什么要留「段数」这道切片，而不是只按字节封顶：停止同步能打断等待建连，但已开始的写入
+/// 和本轮进度记账仍须收尾，排队的命令才能执行，所以一轮必须有界。按「每路 64 段」折算，
 /// 无论后端开几路，一轮都有 64 个「并发读」轮次，墙钟时间不超过旧实现（256 段、2 路）的一半。
 /// 拉满这一片之后对端还有剩余时，下一轮紧接着来，不等周期计时（[`SyncEngine::take_follow_up`]）。
 pub(super) const SEGMENTS_PER_READ_SLOT: usize = 64;
@@ -117,6 +117,7 @@ pub struct SyncDeps {
 
 /// 命令层 / 界面读得到的共享视图（不用等引擎空闲）。
 pub struct SharedView {
+    pub(super) connections: Arc<ConnectionControl>,
     pub status: RwLock<SyncStatus>,
     pub devices: RwLock<Vec<SyncDevice>>,
     pub history: Mutex<HistoryStore>,
@@ -127,6 +128,7 @@ pub struct SharedView {
 impl SharedView {
     pub fn new(history: HistoryStore) -> Self {
         Self {
+            connections: Arc::default(),
             status: RwLock::new(SyncStatus::off()),
             devices: RwLock::new(Vec::new()),
             history: Mutex::new(history),
@@ -536,6 +538,7 @@ impl SyncEngine {
     }
 
     fn attach_backend(&mut self, storage: StorageConfig, backend: Arc<dyn Backend>) {
+        backend.set_connection_control(self.view.connections.clone());
         self.remote = backend.subscribe(&self.ledger.st.device_id);
         self.observed = RemoteUpdates::default();
         self.remote_pull = RemotePull::default();
@@ -609,6 +612,7 @@ impl SyncEngine {
         if !self.ledger.enabled() {
             return Ok(());
         }
+        let _round = self.view.connections.begin_round();
         let result = self.round_inner(kind).await;
         self.stream_progress.clear();
         match &result {
@@ -1894,6 +1898,9 @@ impl SyncEngine {
             .build(&storage, secret.as_deref().map(|s| s.as_str()))
             .map_err(storage_err)?;
 
+        // 加入时尚未正式挂载后端，但首次拉取也要遵守同一轮的重连规则。
+        backend.set_connection_control(self.view.connections.clone());
+        let _round = self.view.connections.begin_round();
         // ── 读 meta、解出数据密钥 ──
         let Some(meta_bytes) = backend.get(META_FILE).await.map_err(storage_err)? else {
             backend.close().await;

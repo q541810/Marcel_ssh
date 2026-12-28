@@ -23,7 +23,7 @@ use tokio::sync::{broadcast, mpsc, oneshot};
 use tokio::time::Instant;
 use zeroize::Zeroizing;
 
-use super::backends::ProductionBackends;
+use super::backends::{ProductionBackends, StopRequest};
 use super::core::path::{split_platform_prefix, PrefixKind};
 use super::core::{wall_clock_ms, Platform, RecoveryKey, Seg};
 use super::docedit;
@@ -85,6 +85,7 @@ enum Cmd {
     },
     Disable {
         wipe_remote: bool,
+        stop: StopRequest,
         reply: Reply<()>,
     },
 }
@@ -512,8 +513,12 @@ impl SyncManager {
     }
 
     pub async fn disable(&self, wipe_remote: bool) -> Result<(), AppError> {
-        self.request(|reply| Cmd::Disable { wipe_remote, reply })
-            .await
+        self.request(|reply| Cmd::Disable {
+            wipe_remote,
+            stop: self.inner.view.connections.request_stop(),
+            reply,
+        })
+        .await
     }
 
     /// 撤销一条同步记录：把该处改回旧值。**走一次本机写入**——成功落盘后经总线广播，同步引擎
@@ -806,7 +811,13 @@ async fn handle_cmd(engine: &mut SyncEngine, sched: &mut Scheduler, cmd: Cmd) {
             }
             let _ = reply.send(result);
         }
-        Cmd::Disable { wipe_remote, reply } => {
+        Cmd::Disable {
+            wipe_remote,
+            stop,
+            reply,
+        } => {
+            // 本轮已落盘，解除本次停止信号。明确勾选删除云端时允许为删除操作单独建连。
+            drop(stop);
             let result = engine.disable(wipe_remote).await;
             sched.reset(engine.enabled(), Instant::now());
             let _ = reply.send(result);

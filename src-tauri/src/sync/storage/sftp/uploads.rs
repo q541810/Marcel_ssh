@@ -157,7 +157,7 @@ impl SftpStorage {
                 return Err(match error {
                     Fail::Err(e) => e,
                     Fail::Dead(msg) => {
-                        self.inner.drop_session(&window.session.id).await;
+                        self.inner.drop_session(&window.session.id, None).await;
                         StorageError::Network(format!("与 SFTP 服务器的连接中断了：{msg}"))
                     }
                 }

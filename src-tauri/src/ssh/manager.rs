@@ -511,15 +511,14 @@ impl SshManager {
             sftp_meta: SharedSlot::new(),
         });
 
-        self.connections
-            .write()
-            .await
-            .insert(session_id.clone(), connection);
-
         // 记录激活顺序（队尾 = 最近激活）。多机目标解析「取最近激活在线会话」
         // 依赖它；重复激活同一会话不重复入队（保持队内唯一）。
+        // 与 latest_active_session_for_connection 同序拿锁。登记后不再 await，避免建连
+        // 被停止或超时打断时，无头会话已经在册、调用方却还没拿到可供关闭的 id。
         {
+            let mut connections = self.connections.write().await;
             let mut order = self.activation_order.write().await;
+            connections.insert(session_id.clone(), connection);
             order.retain(|sid| sid != &session_id);
             order.push_back(session_id.clone());
         }

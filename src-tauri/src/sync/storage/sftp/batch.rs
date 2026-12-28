@@ -102,6 +102,9 @@ impl SftpStorage {
         let _flight = InFlight::new(inner);
         // 只借当前同步连接。绝不为加速尝试一次额外登录，也不对仅允许 SFTP 的机器探测 exec。
         let session = inner.state.lock().await.session.borrow().clone()?;
+        if *inner.control.lock().stopping.borrow() != 0 {
+            return None;
+        }
         let dir = join_abs(&session.root, &stream.remote_dir(device));
         let fetch = async {
             let conn = inner.ssh.get_connection(&session.id).await?;

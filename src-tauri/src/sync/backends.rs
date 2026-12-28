@@ -5,9 +5,10 @@
 //! `MemoryStorage`。
 
 use std::collections::BTreeMap;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock, Weak};
 
 use async_trait::async_trait;
+use parking_lot::Mutex;
 use tokio::sync::watch;
 
 use super::storage::{
@@ -17,6 +18,46 @@ use super::store::StreamName;
 use crate::config::connections::ConnectionStore;
 use crate::data::JsonStore;
 use crate::ssh::connection::SshManager;
+
+/// 由同一台设备的同步引擎和连接共用。只在本轮内记住建连失败，文件错误不影响别的请求。
+#[derive(Default)]
+pub struct ConnectionControl {
+    pub(super) stopping: watch::Sender<usize>,
+    failure: Mutex<Weak<OnceLock<StorageError>>>,
+}
+
+impl ConnectionControl {
+    /// 轮次由引擎串行执行。最后一个强引用随轮次释放，手动重试、独立命令都能重新连接。
+    pub(super) fn begin_round(&self) -> Arc<OnceLock<StorageError>> {
+        let failure = Arc::new(OnceLock::new());
+        *self.failure.lock() = Arc::downgrade(&failure);
+        failure
+    }
+
+    pub(super) fn failure(&self) -> Option<StorageError> {
+        self.failure.lock().upgrade()?.get().cloned()
+    }
+
+    pub(super) fn record_failure(&self, error: &StorageError) {
+        if let Some(failure) = self.failure.lock().upgrade() {
+            let _ = failure.set(error.clone());
+        }
+    }
+
+    pub(super) fn request_stop(&self) -> StopRequest {
+        self.stopping.send_modify(|n| *n += 1);
+        StopRequest(self.stopping.clone())
+    }
+}
+
+/// 跟随停止命令排队。并发停止、调用方放弃等待或队列关闭都不能遗留或提前撤销信号。
+pub(super) struct StopRequest(watch::Sender<usize>);
+
+impl Drop for StopRequest {
+    fn drop(&mut self) {
+        self.0.send_modify(|n| *n -= 1);
+    }
+}
 
 /// 仅供唤醒。watch 会合并消息，每个目录单独计数，忙时也不会丢掉其他设备的变化。
 #[derive(Clone, Debug, Default)]
@@ -65,6 +106,9 @@ impl RemoteUpdates {
 /// 同步存储及可选能力。
 #[async_trait]
 pub trait Backend: SyncStorage {
+    /// 只有需要自行建连的后端使用。独立的「测试连接」不接入同步轮次。
+    fn set_connection_control(&self, _control: Arc<ConnectionControl>) {}
+
     /// 已建立对话基线时，只需列出游标后的增量（序号、密文字节数）。
     /// 必须是完整列表，不能截断、推断序号连续或跨轮复用。返回 None 时照常列整个目录。
     async fn conversation_segments_since(
@@ -108,6 +152,10 @@ impl Backend for WebDavStorage {}
 
 #[async_trait]
 impl Backend for SftpStorage {
+    fn set_connection_control(&self, control: Arc<ConnectionControl>) {
+        self.bind_control(control);
+    }
+
     async fn conversation_segments_since(
         &self,
         device: &str,

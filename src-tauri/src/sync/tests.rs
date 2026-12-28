@@ -1796,6 +1796,42 @@ async fn no_secret_ever_lands_in_the_ledger_history_status_or_errors() {
 // 状态机 / 退避 / actor
 // ═══════════════════════════════════════════════════════════════════════
 
+/// 给 SFTP 回环测试接上真正的同步命令队列、三档驱动和内存密钥链。定时器不抢手动轮次。
+pub(super) async fn start_sftp_actor(
+    backend: Arc<dyn super::backends::Backend>,
+) -> (TempDir, SyncManager, JsonStore<AppSettings>) {
+    let dev = Dev::new_with_backend("ssh", backend, &new_clock(), Platform::Desktop).await;
+    dev.add_conn("conn-1", "同步存储", "sync.test", "tester")
+        .await;
+    let manager = SyncManager::with_deps(
+        dev.deps_with_secrets("1.12.0", Vec::new()),
+        dev.bus.clone(),
+        None,
+    );
+    let delay = Duration::from_secs(300);
+    let timing = Timing {
+        active: delay,
+        periodic: delay,
+        debounce: delay,
+        debounce_max: delay,
+        backoff_min: delay,
+        ..Timing::default()
+    };
+    tokio::spawn(manager.take_actor(timing).unwrap());
+    let storage = StorageConfig::Sftp {
+        connection_id: "conn-1".into(),
+        root: "marcel-sync".into(),
+    };
+    manager.create(storage, None).await.unwrap();
+    for tier in ["conversation", "secret"] {
+        manager
+            .set_tier(tier.into(), true, JoinStrategy::Cloud)
+            .await
+            .unwrap();
+    }
+    (dev.dir, manager, dev.settings)
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn network_failure_sets_error_state_and_progress_survives() {
     let (mut a, mut b, cloud) = paired_and_synced().await;

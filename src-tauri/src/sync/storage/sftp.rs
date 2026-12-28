@@ -54,8 +54,10 @@ use crate::data::JsonStore;
 use crate::error::AppError;
 use crate::ssh::connection::SshManager;
 use crate::ssh::sftp_shared::{session_unusable, MetadataSession};
+use crate::sync::backends::ConnectionControl;
 
 mod batch;
+mod connect;
 mod notifications;
 mod uploads;
 
@@ -411,6 +413,7 @@ struct State {
 struct Inner {
     ssh: SshManager,
     connector: Arc<dyn SftpConnector>,
+    control: PlMutex<Arc<ConnectionControl>>,
     connection_id: String,
     root_cfg: String,
     state: Mutex<State>,
@@ -452,6 +455,10 @@ impl Inner {
     /// 取得（必要时建立）会话。持着状态锁建连：并发的调用排队等同一次建连，不各开一条。
     async fn session(self: &Arc<Self>) -> Result<Arc<Session>, StorageError> {
         let mut st = self.state.lock().await;
+        let control = self.control.lock().clone();
+        if *control.stopping.borrow() != 0 {
+            return Err(connect::stopping());
+        }
         let current = st.session.borrow().clone();
         if let Some(s) = current {
             if self.ssh.get_connection(&s.id).await.is_some() {
@@ -462,48 +469,13 @@ impl Inner {
             st.session.send_replace(None);
         }
 
-        let sid = match tokio::time::timeout(
-            CONNECT_TIMEOUT,
-            self.connector.connect(&self.connection_id),
-        )
-        .await
-        {
-            Ok(Ok(sid)) => sid,
-            Ok(Err(e)) => return Err(map_connect_error(e)),
-            Err(_) => {
-                return Err(StorageError::Network(
-                    "连接 SFTP 服务器超时（30 秒），请检查服务器是否在线、网络是否通畅。".into(),
-                ))
-            }
-        };
-
-        // 家目录：同时验证「SFTP 子系统可用」。拿不到就不留这条连接。
-        let home = match self
-            .ssh
-            .with_shared_sftp(&sid, |sftp| async move { sftp.canonicalize(".").await })
+        if let Some(error) = control.failure() {
+            return Err(error);
+        }
+        let (sid, home) = self
+            .connect(control.stopping.subscribe())
             .await
-        {
-            Ok(Ok(home)) => home,
-            Ok(Err(e)) => {
-                self.ssh.disconnect_headless(&sid).await;
-                return Err(match sftp_fail(e, "读取家目录") {
-                    Fail::Dead(m) => {
-                        StorageError::Network(format!("与 SFTP 服务器的连接中断了：{m}"))
-                    }
-                    Fail::Err(e) => e,
-                });
-            }
-            Err(e) => {
-                self.ssh.disconnect_headless(&sid).await;
-                return Err(StorageError::Other(format!(
-                    "这台服务器没有开启 SFTP 服务，或者账号不允许使用 SFTP，无法用来同步。（{}）",
-                    match e {
-                        AppError::Ssh(m) => m,
-                        other => other.to_string(),
-                    }
-                )));
-            }
-        };
+            .inspect_err(|e| control.record_failure(e))?;
 
         let root = resolve_root(&home, &self.root_cfg);
         *self.resolved.lock() = Some(root.clone());
@@ -561,10 +533,13 @@ impl Inner {
     }
 
     /// 摘掉出了问题的会话并关闭它（只摘 id 对得上的，不误伤别人刚建好的新会话）。
-    async fn drop_session(&self, sid: &str) {
+    async fn drop_session(&self, sid: &str, exhausted: Option<&StorageError>) {
         {
             let st = self.state.lock().await;
             if st.session.borrow().as_ref().is_some_and(|s| s.id == sid) {
+                if let Some(e) = exhausted {
+                    self.control.lock().record_failure(e);
+                }
                 st.session.send_replace(None);
             }
         }
@@ -592,11 +567,14 @@ impl Inner {
                     return Err(e);
                 }
                 Err(Fail::Dead(msg)) => {
-                    self.drop_session(&session.id).await;
-                    if retried {
-                        return Err(StorageError::Network(format!(
+                    let exhausted = retried.then(|| {
+                        StorageError::Network(format!(
                             "与 SFTP 服务器的连接中断了，重连后仍然失败：{msg}"
-                        )));
+                        ))
+                    });
+                    self.drop_session(&session.id, exhausted.as_ref()).await;
+                    if let Some(error) = exhausted {
+                        return Err(error);
                     }
                     retried = true;
                     log::info!("[同步] SFTP 存储连接已失效（{msg}），重连后重试一次");
@@ -752,6 +730,7 @@ impl SftpStorage {
             inner: Arc::new(Inner {
                 ssh,
                 connector,
+                control: PlMutex::default(),
                 connection_id: connection_id.to_string(),
                 root_cfg: root.to_string(),
                 state: Mutex::new(State {
@@ -784,6 +763,10 @@ impl SftpStorage {
             return Ok(root);
         }
         Ok(self.inner.session().await?.root.clone())
+    }
+
+    pub(crate) fn bind_control(&self, control: Arc<ConnectionControl>) {
+        *self.inner.control.lock() = control;
     }
 
     /// 立刻断开连接（同步停止、改了存储位置时调用）。之后再用会自动重连。

@@ -174,6 +174,8 @@ struct FsState {
     fail_read_once: bool,
     pause_read_once: Option<Arc<tokio::sync::Notify>>,
     pause_write_once: Option<Arc<tokio::sync::Notify>>,
+    pause_home_once: Option<Arc<tokio::sync::Notify>>,
+    disconnect_in_peer_dirs: bool,
 }
 
 type SharedFs = Arc<PlMutex<FsState>>;
@@ -197,6 +199,8 @@ fn new_fs() -> SharedFs {
         fail_read_once: false,
         pause_read_once: None,
         pause_write_once: None,
+        pause_home_once: None,
+        disconnect_in_peer_dirs: false,
     }))
 }
 
@@ -309,6 +313,11 @@ impl russh_sftp::server::Handler for MemFs {
     }
 
     async fn realpath(&mut self, id: u32, path: String) -> Result<Name, Self::Error> {
+        let stalled = self.fs.lock().pause_home_once.take();
+        if let Some(started) = stalled {
+            started.notify_one();
+            return std::future::pending().await;
+        }
         Ok(Name {
             id,
             files: vec![File::dummy(Self::norm(&path))],
@@ -319,6 +328,9 @@ impl russh_sftp::server::Handler for MemFs {
         let p = Self::norm(&path);
         {
             let st = self.fs.lock();
+            if st.disconnect_in_peer_dirs && p.contains("/devices/") {
+                return Err(StatusCode::ConnectionLost);
+            }
             match st.nodes.get(&p) {
                 Some(Node::Dir) => {}
                 Some(_) => return Err(StatusCode::Failure),
@@ -567,6 +579,9 @@ struct LoopbackConnector {
     ssh: SshManager,
     fs: SharedFs,
     connects: AtomicUsize,
+    attempts: AtomicUsize,
+    offline: std::sync::atomic::AtomicBool,
+    reconnecting: tokio::sync::Notify,
     closers: Arc<std::sync::Mutex<Vec<(russh::server::Handle, russh::ChannelId)>>>,
     /// 排队的连接失败（先进先出），用来测错误映射。
     failures: PlMutex<Vec<AppError>>,
@@ -576,6 +591,11 @@ struct LoopbackConnector {
 impl SftpConnector for LoopbackConnector {
     async fn connect(&self, connection_id: &str) -> Result<String, AppError> {
         assert_eq!(connection_id, "conn-1", "适配器应当用配置里的连接 id");
+        self.attempts.fetch_add(1, Ordering::SeqCst);
+        if self.offline.load(Ordering::SeqCst) {
+            self.reconnecting.notify_one();
+            return std::future::pending().await;
+        }
         if let Some(e) = {
             let mut f = self.failures.lock();
             if f.is_empty() {
@@ -614,6 +634,9 @@ fn rig(root: &str) -> Rig {
         ssh: ssh.clone(),
         fs: fs.clone(),
         connects: AtomicUsize::new(0),
+        attempts: AtomicUsize::new(0),
+        offline: Default::default(),
+        reconnecting: Default::default(),
         closers: Arc::new(std::sync::Mutex::new(Vec::new())),
         failures: PlMutex::new(Vec::new()),
     });
@@ -633,6 +656,165 @@ fn names_under(fs: &SharedFs, prefix: &str) -> Vec<String> {
         .filter(|k| k.starts_with(prefix))
         .cloned()
         .collect()
+}
+
+impl Rig {
+    fn disconnect_after_device_discovery(&self) {
+        let mut fs = self.fs.lock();
+        for _ in 0..3 {
+            let id = crate::sync::core::format::new_device_id();
+            fs.nodes
+                .insert(format!("{HOME}/marcel-sync/devices/{id}"), Node::Dir);
+        }
+        fs.disconnect_in_peer_dirs = true;
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn sync_round_shares_one_reconnect_timeout_for_all_devices_and_streams() {
+    use crate::sync::backends::Backend;
+    use crate::sync::pull::list_round;
+    use crate::sync::store::{PersistedState, StreamName};
+
+    let r = rig("marcel-sync");
+    let backend: Arc<dyn Backend> = Arc::new(r.storage.clone());
+    let control = Arc::new(ConnectionControl::default());
+    backend.set_connection_control(control.clone());
+    backend.put("devices/marker", b"ok").await.unwrap();
+    r.disconnect_after_device_discovery();
+    r.connector.offline.store(true, Ordering::SeqCst);
+    let round = control.begin_round();
+    let state = PersistedState::default();
+    let listed = tokio::time::timeout(
+        CONNECT_TIMEOUT + Duration::from_secs(1),
+        list_round(&backend, &state, StreamName::ALL, None),
+    )
+    .await
+    .expect("同一轮不应为后续目录重复等 30 秒");
+    assert_eq!(listed.len(), 3);
+    for files in listed.values() {
+        assert_eq!(files.len(), 3);
+        assert!(files
+            .iter()
+            .all(|e| matches!(e, Err(StorageError::Network(msg)) if msg.contains("超时"))));
+    }
+    assert!(backend.get("devices/marker").await.is_err());
+    assert!(backend.put("next", b"no").await.is_err());
+    assert_eq!(r.connector.attempts.load(Ordering::SeqCst), 2);
+    drop(round);
+    r.connector.offline.store(false, Ordering::SeqCst);
+    r.fs.lock().disconnect_in_peer_dirs = false;
+    let _next = control.begin_round();
+    assert_eq!(backend.get("devices/marker").await.unwrap().unwrap(), b"ok");
+    assert_eq!(r.connector.attempts.load(Ordering::SeqCst), 3);
+}
+
+#[tokio::test]
+async fn sync_round_file_refusal_does_not_block_transparent_reconnect() {
+    let r = rig("marcel-sync");
+    let control = Arc::new(ConnectionControl::default());
+    r.storage.bind_control(control.clone());
+    let _round = control.begin_round();
+    r.storage.put("ok", b"stored").await.unwrap();
+    r.fs.lock().deny_writes_under = Some(format!("{HOME}/marcel-sync/restricted"));
+    assert!(matches!(
+        r.storage.put("restricted/file", b"x").await,
+        Err(StorageError::Permission(_))
+    ));
+    r.ssh.disconnect_headless("loopback-1").await;
+    assert_eq!(r.storage.get("ok").await.unwrap().unwrap(), b"stored");
+    assert_eq!(r.connector.attempts.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn sync_round_stop_interrupts_reconnect_and_queued_retry_keeps_committed_upload() {
+    let r = rig("marcel-sync");
+    let (_dir, manager, settings) =
+        crate::sync::tests::start_sftp_actor(Arc::new(r.storage.clone())).await;
+    let device = manager.status().device_id.unwrap();
+    let prefix = format!("{HOME}/marcel-sync/devices/{device}/seg-");
+    let before = names_under(&r.fs, &prefix).len();
+    settings
+        .mutate(|s| {
+            s.font_size = 23;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    r.disconnect_after_device_discovery();
+    r.connector.offline.store(true, Ordering::SeqCst);
+    let m = manager.clone();
+    let sync = tokio::spawn(async move { m.sync_now().await });
+    tokio::time::timeout(Duration::from_secs(5), r.connector.reconnecting.notified())
+        .await
+        .expect("读完设备列表后断线，等待重连");
+    assert_eq!(names_under(&r.fs, &prefix).len(), before + 1);
+    // 手动重试已排在停止前，即使它创建自己的轮次，也不能在停止请求排队时重新登录。
+    let mut retry = Box::pin(manager.sync_now());
+    assert!(futures::poll!(&mut retry).is_pending());
+    tokio::time::timeout(Duration::from_secs(5), manager.disable(false))
+        .await
+        .expect("停止不应等待 SSH 建连超时")
+        .unwrap();
+    assert!(sync.await.unwrap().is_err());
+    assert!(retry.await.is_err());
+    assert!(!manager.status().enabled);
+    assert_eq!(r.connector.attempts.load(Ordering::SeqCst), 2);
+    assert_eq!(settings.read().await.font_size, 23);
+    assert_eq!(names_under(&r.fs, &prefix).len(), before + 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn sync_round_auth_error_can_retry_manually_and_wipe_uses_its_own_connection() {
+    let r = rig("marcel-sync");
+    let (_dir, manager, _settings) =
+        crate::sync::tests::start_sftp_actor(Arc::new(r.storage.clone())).await;
+    let reject = || AppError::KeyAuth {
+        code: KeyAuthCode::Rejected,
+        message: "认证失败：本轮拒绝".into(),
+    };
+    r.disconnect_after_device_discovery();
+    r.connector.failures.lock().push(reject());
+    let error = manager.sync_now().await.unwrap_err();
+    assert!(error.to_string().contains("本轮拒绝"), "{error}");
+    assert_eq!(r.connector.attempts.load(Ordering::SeqCst), 2);
+    r.fs.lock().disconnect_in_peer_dirs = false;
+    manager.sync_now().await.unwrap();
+    assert_eq!(r.connector.attempts.load(Ordering::SeqCst), 3);
+    assert!(manager.status().last_error.is_none());
+    r.storage.close().await;
+    r.connector.failures.lock().push(reject());
+    assert!(manager.disable(true).await.is_err());
+    assert!(manager.status().enabled);
+    manager.disable(true).await.unwrap();
+    assert!(!manager.status().enabled);
+    assert!(names_under(&r.fs, &format!("{HOME}/marcel-sync/devices")).is_empty());
+    assert_eq!(r.connector.attempts.load(Ordering::SeqCst), 5);
+}
+
+#[tokio::test(start_paused = true)]
+async fn sync_round_stop_during_home_lookup_releases_registered_ssh_session() {
+    let r = rig("marcel-sync");
+    let control = Arc::new(ConnectionControl::default());
+    r.storage.bind_control(control.clone());
+    let started = Arc::new(tokio::sync::Notify::new());
+    r.fs.lock().pause_home_once = Some(started.clone());
+    let storage = r.storage.clone();
+    let list = tokio::spawn(async move { storage.list("").await });
+    tokio::time::timeout(Duration::from_secs(5), started.notified())
+        .await
+        .unwrap();
+    assert!(r.ssh.get_connection("loopback-1").await.is_some());
+    let stop = control.request_stop();
+    let err = tokio::time::timeout(Duration::from_secs(1), list)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap_err();
+    assert!(err.to_string().contains("停止同步"));
+    assert!(r.ssh.get_connection("loopback-1").await.is_none());
+    drop(stop);
+    r.storage.list("").await.unwrap();
 }
 
 // ── 端到端 ───────────────────────────────────────────────────────────────

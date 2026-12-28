@@ -85,6 +85,10 @@ const STALE_PHRASES: { pattern: RegExp; current: string }[] = [
     current: '本机改动停下 150 毫秒后上传。SSH 通知合并 50 毫秒后优先检查变化目录，保留定时完整检查。',
   },
   {
+    pattern: /轮跑到一半不能被打断，用户命令要等它结束/,
+    current: '停止 SSH 同步可中止等待建连，已经提交的进度仍会记录。',
+  },
+  {
     pattern: /记忆只保存在本机|机密本期不参与同步/,
     current: '对话与记忆、机密都可以单独开启同步，默认关闭。',
   },
