@@ -1,4 +1,4 @@
-//! 会话跨任务复用同一条连接。只在签出/归还时持锁，网络 IO 和预热都在锁外。
+//! 同一会话按模型复用连接。只在签出/归还时持锁，网络 IO 和预热都在锁外。
 use std::{collections::HashMap, future::Future, sync::LazyLock, time::Duration};
 
 use futures::{SinkExt, StreamExt};
@@ -8,7 +8,7 @@ use tokio_tungstenite::{tungstenite::Message, WebSocketStream};
 
 use super::responses_ws_frame::{Key, Previous};
 
-const MAX_CONNECTIONS: usize = 16;
+pub(super) const MAX_CONNECTIONS: usize = 16;
 const IDLE: Duration = Duration::from_secs(300);
 const COOLDOWN: Duration = Duration::from_secs(300);
 
@@ -22,16 +22,25 @@ pub(super) struct Connection {
 #[derive(Clone, Copy, Hash, PartialEq, Eq)]
 pub(super) enum Feature {
     Upgrade,
+    Model,
     Lite,
     Prewarm,
+}
+
+#[derive(Clone, Copy, Hash, PartialEq, Eq)]
+pub(super) struct ConnectionKey {
+    pub lane: Key,  // 会话和用途
+    pub route: Key, // 含 lane、地址、凭据和渠道选项
+    pub model: Key, // 含 route 和最终请求模型
 }
 
 type Pickup = oneshot::Sender<Connection>;
 
 enum Slot {
-    Busy,
+    Busy {
+        retired: bool,
+    },
     Parked {
-        route: Key,
         since: Instant,
         pickup: oneshot::Sender<Pickup>,
     },
@@ -39,21 +48,24 @@ enum Slot {
 
 #[derive(Default)]
 struct Pool {
-    slots: HashMap<Key, Slot>,
+    slots: HashMap<ConnectionKey, Slot>,
     cooldowns: HashMap<(Feature, Key), Instant>,
 }
 
 static POOL: LazyLock<Mutex<Pool>> = LazyLock::new(Default::default);
 
 pub(super) fn cooling(feature: Feature, key: Key) -> bool {
-    POOL.lock()
-        .cooldowns
-        .get(&(feature, key))
-        .is_some_and(|until| *until > Instant::now())
+    POOL.lock().cooling(feature, key)
 }
 
 pub(super) fn defer(feature: Feature, key: Key) {
     let mut pool = POOL.lock();
+    // 等 HTTP 响应头时，同模型可能已经重新握手。检查和写入必须在同一把锁里。
+    if feature == Feature::Model
+        && (pool.slots.keys().any(|id| id.model == key) || pool.cooling(feature, key))
+    {
+        return;
+    }
     pool.cooldowns.retain(|_, until| *until > Instant::now());
     if pool.cooldowns.len() >= MAX_CONNECTIONS * 4 {
         let oldest = pool
@@ -69,59 +81,71 @@ pub(super) fn defer(feature: Feature, key: Key) {
         .insert((feature, key), Instant::now() + COOLDOWN);
 }
 
+impl Pool {
+    fn cooling(&self, feature: Feature, key: Key) -> bool {
+        self.cooldowns
+            .get(&(feature, key))
+            .is_some_and(|until| *until > Instant::now())
+    }
+
+    fn checkout(&mut self, key: ConnectionKey) -> Option<(Lease, Option<Slot>)> {
+        // 同一路由的模型互不抢占。身份变更时清掉整组旧连接，包括尚未就绪的预热。
+        let mut busy = false;
+        self.slots.retain(|id, slot| {
+            let changed = id.lane == key.lane && id.route != key.route;
+            match slot {
+                Slot::Parked { pickup, .. } => !changed && !pickup.is_closed(),
+                Slot::Busy { retired } => {
+                    // 旧请求可正常收尾，但不允许把旧凭据下的连接再放回来。
+                    *retired |= changed;
+                    busy |= changed || *id == key;
+                    true
+                }
+            }
+        });
+        if busy
+            || self.cooling(Feature::Model, key.model)
+            || self.cooling(Feature::Upgrade, key.model)
+        {
+            return None;
+        }
+        if !self.slots.contains_key(&key) && self.slots.len() >= MAX_CONNECTIONS {
+            let oldest = self
+                .slots
+                .iter()
+                .filter_map(|(id, slot)| match slot {
+                    Slot::Parked { since, .. } => Some((*id, *since)),
+                    Slot::Busy { .. } => None,
+                })
+                .min_by_key(|(_, since)| *since)?
+                .0;
+            self.slots.remove(&oldest);
+        }
+        let parked = self.slots.insert(key, Slot::Busy { retired: false });
+        Some((Lease { key, held: true }, parked))
+    }
+}
+
 /// 前台独占连接。manager 取消会直接 drop 请求 future，未完成的连接和基线不会归还。
 pub(super) struct Lease {
-    lane: Key,
-    route: Key,
+    key: ConnectionKey,
     held: bool,
 }
 
 impl Drop for Lease {
     fn drop(&mut self) {
         if self.held {
-            POOL.lock().slots.remove(&self.lane);
+            POOL.lock().slots.remove(&self.key);
         }
     }
 }
 
 impl Lease {
-    pub async fn acquire(lane: Key, route: Key) -> Option<(Self, Option<Connection>)> {
-        let parked = {
-            let mut pool = POOL.lock();
-            let slots = &mut pool.slots;
-            if matches!(slots.get(&lane), Some(Slot::Busy)) {
-                return None;
-            }
-            slots.retain(
-                |_, slot| !matches!(slot, Slot::Parked { pickup, .. } if pickup.is_closed()),
-            );
-            if !slots.contains_key(&lane) && slots.len() >= MAX_CONNECTIONS {
-                let oldest = slots
-                    .iter()
-                    .filter_map(|(key, slot)| match slot {
-                        Slot::Parked { since, .. } => Some((*key, *since)),
-                        Slot::Busy => None,
-                    })
-                    .min_by_key(|(_, since)| *since)?
-                    .0;
-                slots.remove(&oldest);
-            }
-            slots.insert(lane, Slot::Busy)
-        };
-        let lease = Self {
-            lane,
-            route,
-            held: true,
-        };
+    pub async fn acquire(key: ConnectionKey) -> Option<(Self, Option<Connection>)> {
+        let (lease, parked) = POOL.lock().checkout(key)?;
         let mut conn = None;
-        // 切换密钥、模型或地址后，旧任务的后台连接随发送端释放而终止。
-        if let Some(Slot::Parked {
-            route: old,
-            pickup,
-            since,
-        }) = parked
-        {
-            if old == route && since.elapsed() < IDLE {
+        if let Some(Slot::Parked { pickup, since }) = parked {
+            if since.elapsed() < IDLE {
                 let (tx, rx) = oneshot::channel();
                 if pickup.send(tx).is_ok() {
                     conn = rx.await.ok();
@@ -134,15 +158,17 @@ impl Lease {
     /// 预热未就绪时前台取走名额，新请求不等待预热。旧任务没有写回连接池的权限。
     pub fn park(mut self, prepare: impl Future<Output = Option<Connection>> + Send + 'static) {
         let (pickup, mut requested) = oneshot::channel::<Pickup>();
-        POOL.lock().slots.insert(
-            self.lane,
-            Slot::Parked {
-                route: self.route,
+        {
+            let mut pool = POOL.lock();
+            let Some(slot @ Slot::Busy { retired: false }) = pool.slots.get_mut(&self.key) else {
+                return;
+            };
+            *slot = Slot::Parked {
                 since: Instant::now(),
                 pickup,
-            },
-        );
-        self.held = false;
+            };
+            self.held = false;
+        }
         tokio::spawn(async move {
             let mut conn = tokio::select! {
                 biased;

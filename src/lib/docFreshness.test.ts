@@ -37,6 +37,10 @@ const STALE_PHRASES: { pattern: RegExp; current: string }[] = [
     current: '已有对话记住启动或新建时继承的模型，手选只改当前对话，重启后重新统一。',
   },
   {
+    pattern: /首事件明确拒绝续传或 Lite 时可回退完整 HTTP/,
+    current: '同一渠道按模型保留连接。首事件明确拒绝模型分配也可回退一次完整 HTTP，收到 2xx 后仅该会话和路由的当前模型冷却。',
+  },
+  {
     pattern: /Responses 永远无状态|不发 .previous_response_id. \/ conversation|回程票被拒 → 丢票重发一次」是唯一例外|每轮重新生成的 plan 上下文|调用方每轮重新生成的临时注入|非 tool 行不携带 toolCallId/,
     current: 'Responses 可在同一条连接上续传，明确拒绝时可回退 HTTP。任务内的计划变化随工具结果追加。',
   },

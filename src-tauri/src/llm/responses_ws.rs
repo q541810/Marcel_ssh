@@ -32,7 +32,7 @@ use super::{
     responses_replay::{assistant_replay, is_encrypted_rejection},
     responses_stream::ResponsesStream,
     responses_ws_frame::{digest, eligible, Frame, Key},
-    responses_ws_pool::{cooling, defer, Connection, Feature, Lease},
+    responses_ws_pool::{cooling, defer, Connection, ConnectionKey, Feature, Lease},
     stream_common::TextSink,
     streaming::StreamEvent,
     transport::LlmHttp,
@@ -42,6 +42,19 @@ const ROTATE_AFTER: Duration = Duration::from_secs(55 * 60);
 const BETA: &str = "responses_websockets=2026-02-06";
 type Outcome = (Result<LlmMessage, LlmError>, RequestPhase);
 
+pub(super) enum HttpFallback {
+    Standard,
+    ModelUnavailable(Key),
+}
+
+impl HttpFallback {
+    pub fn accepted(self) {
+        if let Self::ModelUnavailable(key) = self {
+            defer(Feature::Model, key);
+        }
+    }
+}
+
 pub(super) fn cache_key(agent: &AgentStream) -> String {
     // 对话身份无需发送原始 ID。主任务与子任务、分叉和不同渠道互不借用。
     let key = digest((&agent.channel_id, &agent.conversation_id, agent.subtask));
@@ -49,9 +62,8 @@ pub(super) fn cache_key(agent: &AgentStream) -> String {
 }
 
 struct Route {
-    lane: Key,
+    key: ConnectionKey,
     channel: Key,
-    identity: Key,
     url: String,
     headers: HeaderMap,
 }
@@ -67,14 +79,13 @@ impl Route {
             &config.api_key,
             &config.extra_headers,
         ));
-        let identity = digest((
+        let route = digest((lane, channel, &body["prompt_cache_key"], agent.options));
+        // 网关可能把连接锁到首轮模型。以合并 extra_body 后实际发出的模型为准。
+        let key = ConnectionKey {
             lane,
-            channel,
-            &config.model,
-            &body["model"],
-            &body["prompt_cache_key"],
-            agent.options,
-        ));
+            route,
+            model: digest((route, &body["model"])),
+        };
         let mut headers = http.build_headers().ok()?;
         // 自定义 Host 是渠道路由的一部分。和 HTTP 一样，只有未指定时才让 reqwest 从 URL 生成。
         for name in [
@@ -98,9 +109,8 @@ impl Route {
             headers.append("openai-beta", HeaderValue::from_static(BETA));
         }
         Some(Self {
-            lane,
+            key,
             channel,
-            identity,
             url,
             headers,
         })
@@ -238,6 +248,7 @@ enum Rejected {
     Lifetime,
     Previous,
     Lite,
+    ModelUnavailable,
     Ticket,
     CacheKey,
     Http { status: u16, detail: &'static str },
@@ -258,6 +269,18 @@ fn rejection(event: &Value, frame: &Frame, original: &Value) -> Option<Rejected>
     let param = error["param"].as_str().unwrap_or_default();
     let code = error["code"].as_str().unwrap_or_default();
     match code {
+        // New API 可以先完成握手，再发现该模型没有 WS 渠道。普通 503 和已经
+        // 分配给响应的错误都不能证明尚未生成，不在适配器中补发。
+        "model_not_found"
+            if event["type"] == "error"
+                && event["status"] == 503
+                && error["type"] == "new_api_error"
+                && event["response"].is_null()
+                && event["response_id"].is_null()
+                && error["response_id"].is_null() =>
+        {
+            Some(Rejected::ModelUnavailable)
+        }
         "websocket_connection_limit_reached" => Some(Rejected::Lifetime),
         "unsupported_parameter" if param == "prompt_cache_key" => Some(Rejected::CacheKey),
         "previous_response_not_found" if frame.delta => Some(Rejected::Previous),
@@ -393,15 +416,14 @@ pub(super) async fn try_stream(
     body: &mut Value,
     tx: &mpsc::UnboundedSender<StreamEvent>,
     sink: Option<TextSink<'_>>,
-) -> Option<Outcome> {
+) -> Result<Outcome, HttpFallback> {
     if !eligible(body) {
-        return None;
+        return Err(HttpFallback::Standard);
     }
-    let route = Route::new(http, agent, body)?;
-    let (lease, mut available) = Lease::acquire(route.lane, route.identity).await?;
-    if cooling(Feature::Upgrade, route.identity) {
-        return None;
-    }
+    let route = Route::new(http, agent, body).ok_or(HttpFallback::Standard)?;
+    let (lease, mut available) = Lease::acquire(route.key)
+        .await
+        .ok_or(HttpFallback::Standard)?;
     let lite = agent.options.lite_tools && !cooling(Feature::Lite, route.channel);
     let mut renewed = false;
     'connect: loop {
@@ -410,15 +432,15 @@ pub(super) async fn try_stream(
             None => match route.connect().await {
                 Some(c) => c,
                 None => {
-                    defer(Feature::Upgrade, route.identity);
+                    defer(Feature::Upgrade, route.key.model);
                     log::debug!("Responses WS 握手失败，改走 HTTP");
-                    return None;
+                    return Err(HttpFallback::Standard);
                 }
             },
         };
         let mut frame = Frame::prepare(body, conn.previous.take().as_ref(), lite, false);
         if too_large(&conn, &frame) {
-            return None;
+            return Err(HttpFallback::Standard);
         }
         let mut phase = RequestPhase::Probing;
         let mut state = ResponsesStream::new();
@@ -449,8 +471,8 @@ pub(super) async fn try_stream(
             let event = match received {
                 Ok(event) => event,
                 Err(e) => {
-                    defer(Feature::Upgrade, route.identity);
-                    return Some((Err(e), phase));
+                    defer(Feature::Upgrade, route.key.model);
+                    return Ok((Err(e), phase));
                 }
             };
             if first {
@@ -466,11 +488,15 @@ pub(super) async fn try_stream(
                     }
                     Some(Rejected::Lite) => {
                         defer(Feature::Lite, route.channel);
-                        return None;
+                        return Err(HttpFallback::Standard);
+                    }
+                    Some(Rejected::ModelUnavailable) => {
+                        log::debug!("Responses WS 无可用模型渠道，改走 HTTP");
+                        return Err(HttpFallback::ModelUnavailable(route.key.model));
                     }
                     Some(Rejected::Ticket) => {
                         // 复用 Responses 现有的作废、去票和一次修复流程，不把含密文的上游原文带入日志。
-                        return Some((
+                        return Ok((
                             Err(LlmError::HttpStatus {
                                 status: 400,
                                 body: json!({"error":{"code":"invalid_encrypted_content"}})
@@ -480,12 +506,12 @@ pub(super) async fn try_stream(
                         ));
                     }
                     Some(Rejected::CacheKey | Rejected::Lifetime) => {
-                        defer(Feature::Upgrade, route.identity);
-                        return None;
+                        defer(Feature::Upgrade, route.key.model);
+                        return Err(HttpFallback::Standard);
                     }
-                    Some(Rejected::Previous) => return None,
+                    Some(Rejected::Previous) => return Err(HttpFallback::Standard),
                     Some(Rejected::Http { status, detail }) => {
-                        return Some((
+                        return Ok((
                             Err(LlmError::HttpStatus {
                                 status,
                                 body: detail.into(),
@@ -506,7 +532,7 @@ pub(super) async fn try_stream(
             }
             let id = completed_id(&event, created.as_deref());
             if let Err(e) = state.feed_event(event, tx, sink) {
-                return Some((Err(e), phase));
+                return Ok((Err(e), phase));
             }
             if !state.is_terminal() {
                 continue;
@@ -531,7 +557,7 @@ pub(super) async fn try_stream(
                     }
                 }
             }
-            return Some((result, phase));
+            return Ok((result, phase));
         }
     }
 }

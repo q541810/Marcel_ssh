@@ -39,6 +39,7 @@ use crate::llm::responses_replay::{
     AssistantReplay, ReplayItem, DEFAULT_BASE_URL, ENCRYPTED_REASONING_INCLUDE,
 };
 use crate::llm::responses_stream::ResponsesStream;
+use crate::llm::responses_ws::{self, HttpFallback};
 use crate::llm::stream_common::{
     build_request_content, prefix_demoted_system_notice, RequestContent, TextSink,
 };
@@ -151,17 +152,19 @@ impl OpenAiResponsesProvider {
         messages_len: usize,
         repair: bool,
     ) -> (Result<LlmMessage, LlmError>, RequestPhase) {
+        let mut fallback = HttpFallback::Standard;
         if let Some(agent) = agent.filter(|a| !repair && !a.conversation_id.is_empty()) {
             // 严格的 HTTP 网关可能拒收新增字段。回退时只撤销 Marcel 临时注入的缓存键。
             let injected = body.get("prompt_cache_key").is_none();
             if injected {
-                body["prompt_cache_key"] = Value::String(super::responses_ws::cache_key(agent));
+                body["prompt_cache_key"] = Value::String(responses_ws::cache_key(agent));
             }
-            if let Some(result) =
-                super::responses_ws::try_stream(&self.http, agent, &mut body, event_tx, sink).await
+            fallback = match responses_ws::try_stream(&self.http, agent, &mut body, event_tx, sink)
+                .await
             {
-                return result;
-            }
+                Ok(result) => return result,
+                Err(reason) => reason,
+            };
             if injected {
                 body.as_object_mut().unwrap().remove("prompt_cache_key");
             }
@@ -176,34 +179,26 @@ impl OpenAiResponsesProvider {
             }
         };
         drop(body);
-        self.stream_once(
-            &self.http.url("/responses"),
-            bytes,
-            event_tx,
-            sink,
-            messages_len,
-        )
-        .await
-    }
-
-    /// 发一次请求并把流读完。终态事件一到就停，不等对端关连接。
-    async fn stream_once(
-        &self,
-        url: &str,
-        body_bytes: Vec<u8>,
-        event_tx: &mpsc::UnboundedSender<StreamEvent>,
-        sink: Option<TextSink<'_>>,
-        messages_len: usize,
-    ) -> (Result<LlmMessage, LlmError>, RequestPhase) {
         let response = match self
             .http
-            .post_for_stream(url, body_bytes, messages_len)
+            .post_for_stream(&self.http.url("/responses"), bytes, messages_len)
             .await
         {
             Ok(resp) => resp,
             Err(err) => return (Err(err), RequestPhase::Probing),
         };
+        // HTTP 也拒绝时无法判断是否只有 WS 缺少渠道。收到 2xx 才记录模型冷却。
+        fallback.accepted();
+        self.read_stream(response, event_tx, sink).await
+    }
 
+    /// 终态事件一到就停，不等对端关连接。
+    async fn read_stream(
+        &self,
+        response: reqwest::Response,
+        event_tx: &mpsc::UnboundedSender<StreamEvent>,
+        sink: Option<TextSink<'_>>,
+    ) -> (Result<LlmMessage, LlmError>, RequestPhase) {
         let mut state = ResponsesStream::new();
         let mut buffer = Vec::<u8>::new();
         let mut stream = response.bytes_stream();
