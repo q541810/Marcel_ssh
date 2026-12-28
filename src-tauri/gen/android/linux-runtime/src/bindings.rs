@@ -189,10 +189,7 @@ pub extern "system" fn Java_com_marcel_ssh_linux_LinuxService_nativeImage(
         let root = PathBuf::from(input(&mut env, &root)?);
         let action = input(&mut env, &action)?;
         if action == "delete" {
-            if root.try_exists()? {
-                std::fs::remove_dir_all(&root)?;
-            }
-            return Ok(());
+            return crate::removal::remove(&root);
         }
         let mut file = file.ok_or_else(|| io::Error::other("未选择文件"))?;
         match action.as_str() {
