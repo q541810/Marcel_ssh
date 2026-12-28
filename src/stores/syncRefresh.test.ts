@@ -7,6 +7,7 @@ import { useQuickCommandStore } from '@/stores/quickCommandStore';
 import { useSkillStore } from '@/stores/skillStore';
 import { useMcpStore } from '@/stores/mcpStore';
 import { useConversationStore } from '@/stores/conversationStore';
+import { useSessionStore } from '@/stores/sessionStore';
 import { useMemoryStore } from '@/stores/memoryStore';
 import { useTaskStore } from '@/stores/taskStore';
 import {
@@ -27,6 +28,7 @@ vi.mock('@/lib/tauri', () => ({
   agentLoadActiveMessages: vi.fn(),
   agentLoadPlansByConversation: vi.fn(),
   agentGetConversation: vi.fn(),
+  agentCreateConversation: vi.fn(),
 }));
 
 vi.mock('@/lib/memoryApi', () => ({
@@ -82,6 +84,9 @@ describe('同步源 → 刷新函数表', () => {
     vi.mocked(tauri.agentLoadActiveMessages).mockReset().mockResolvedValue({ messages: [], hasEarlier: false });
     vi.mocked(tauri.agentLoadPlansByConversation).mockReset().mockResolvedValue([]);
     vi.mocked(tauri.agentGetConversation).mockReset().mockResolvedValue(conversation());
+    vi.mocked(tauri.agentCreateConversation).mockReset().mockResolvedValue('created');
+    useSessionStore.setState({ sessions: {}, activeSessionId: null });
+    useTaskStore.setState(useTaskStore.getInitialState());
     vi.mocked(memoryApi.memoryOverview).mockReset().mockResolvedValue({
       items: [],
       summaries: [],
@@ -92,6 +97,7 @@ describe('同步源 → 刷新函数表', () => {
       preview: null,
     });
     useConversationStore.setState({
+      ...useConversationStore.getInitialState(),
       conversations: { 'conv-1': conversation() },
       // 有一条已加载的消息：`loadConnectionConversations` 只在「当前对话没有消息缓存」时才顺手
       // 读一次，这里先填上，免得它的兜底行为混进「同步落地要不要重读」的断言里。
@@ -210,6 +216,117 @@ describe('同步源 → 刷新函数表', () => {
       await handleSyncDataApplied('conversations', ['conv-gone']);
       expect(load).not.toHaveBeenCalled();
       expect(useConversationStore.getState().conversations['conv-1']).toBeUndefined();
+    });
+
+    function seedTabs() {
+      const connOne = conversation();
+      const other = conversation({ id: 'other', connectionId: 'c2' });
+      const occupied = conversation({ id: 'occupied' });
+      const free = conversation({ id: 'free', updatedAt: '2026-01-01T00:00:00Z' });
+      const session = (id: string, configId: string) => ({
+        id, configId, createdAt: '', connectionId: id, status: 'connected' as const,
+      });
+      useSessionStore.setState({
+        sessions: { a: session('a', 'c1'), b: session('b', 'c2'), c: session('c', 'c1') },
+        activeSessionId: 'b',
+      });
+      useConversationStore.setState({
+        conversations: { 'conv-1': connOne, other, occupied, free },
+        activeConversationByConnection: { c1: 'conv-1', c2: 'other' },
+        activeConversationBySession: { a: 'conv-1', b: 'other', c: 'occupied' },
+        activeConversationId: 'other',
+        messages: { other: [{ id: 'b-message' } as never] },
+      });
+      vi.mocked(tauri.agentListConversationsByConnection).mockImplementation(async (id) =>
+        id === 'c1' ? [occupied, free] : [other]);
+      return { connOne, other, occupied, free };
+    }
+
+    it('对端归档或删除后台标签绑定的对话，留在当前主机，切回时只补选空闲历史', async () => {
+      seedTabs();
+      await handleSyncDataApplied('conversations', ['conv-1']);
+      const state = useConversationStore.getState();
+      expect(state.activeConversationId).toBe('other');
+      expect(state.activeConversationBySession).toEqual({ b: 'other', c: 'occupied' });
+      expect(tauri.agentCreateConversation).not.toHaveBeenCalled();
+      useSessionStore.getState().setActiveSession('a');
+      await state.syncActiveToConnection('c1', 'a');
+      expect(useConversationStore.getState().activeConversationId).toBe('free');
+      expect(useConversationStore.getState().activeConversationBySession).toEqual({
+        a: 'free', b: 'other', c: 'occupied',
+      });
+      expect(tauri.agentLoadActiveMessages).toHaveBeenCalledWith('free');
+    });
+
+    it('当前标签绑定被同步移除且没有空闲历史，自动新建，不抢同主机另一标签的对话', async () => {
+      const { other, occupied } = seedTabs();
+      useSessionStore.setState({ activeSessionId: 'a' });
+      useConversationStore.setState({ activeConversationId: 'conv-1' });
+      vi.mocked(tauri.agentListConversationsByConnection).mockImplementation(async (id) =>
+        id === 'c1' ? [occupied] : [other]);
+      await handleSyncDataApplied('conversations', ['conv-1']);
+      expect(useConversationStore.getState().activeConversationId).toBe('created');
+      expect(useConversationStore.getState().activeConversationBySession).toEqual({
+        a: 'created', b: 'other', c: 'occupied',
+      });
+      expect(tauri.agentCreateConversation).toHaveBeenCalledTimes(1);
+    });
+
+    it('对端移除正在查看的子对话所属主对话，补选读取中切到另一台主机，不抢回来', async () => {
+      seedTabs();
+      useSessionStore.setState({ activeSessionId: 'a' });
+      const child = conversation({ id: 'child', parentConversationId: 'conv-1' });
+      useConversationStore.setState((s) => ({
+        conversations: { ...s.conversations, child },
+        activeConversationId: 'child',
+      }));
+      let finish!: () => void;
+      vi.mocked(tauri.agentLoadActiveMessages).mockImplementationOnce(() => new Promise((resolve) => {
+        finish = () => resolve({ messages: [], hasEarlier: false });
+      }));
+      const refresh = handleSyncDataApplied('conversations', ['conv-1']);
+      await vi.waitFor(() => expect(tauri.agentLoadActiveMessages).toHaveBeenCalledWith('free'));
+      useSessionStore.getState().setActiveSession('b');
+      await useConversationStore.getState().syncActiveToConnection('c2', 'b');
+      finish();
+      await refresh;
+      const state = useConversationStore.getState();
+      expect(state.activeConversationId).toBe('other');
+      expect(state.activeConversationBySession).toEqual({ b: 'other', c: 'occupied' });
+      expect(state.conversations.child).toBeUndefined();
+      expect(state.messages.free).toBeUndefined();
+    });
+
+    it('子对话被列表过滤、消息只加载了一页和还没有元数据的绑定都不能当作已删除', async () => {
+      const { connOne, other, occupied } = seedTabs();
+      const child = conversation({ id: 'child', parentConversationId: 'conv-1' });
+      useConversationStore.setState((s) => ({
+        conversations: { ...s.conversations, child },
+        historyCoverage: { 'conv-1': 'partial' },
+        hasEarlierMessages: { 'conv-1': true },
+        activeConversationBySession: { ...s.activeConversationBySession, d: 'unknown' },
+      }));
+      vi.mocked(tauri.agentListConversationsByConnection).mockImplementation(async (id) =>
+        id === 'c1' ? [connOne, occupied] : [other]);
+      await handleSyncDataApplied('conversations', ['conv-1']);
+      const state = useConversationStore.getState();
+      expect(state.activeConversationBySession).toEqual({
+        a: 'conv-1', b: 'other', c: 'occupied', d: 'unknown',
+      });
+      expect(state.hasEarlierMessages['conv-1']).toBe(true);
+      expect(state.historyCoverage['conv-1']).toBe('partial');
+      expect(state.conversations.child).toBe(child);
+    });
+
+    it('列表读取时刚新建并绑定的对话，不属于旧快照能确认的移除项', async () => {
+      seedTabs();
+      const refresh = handleSyncDataApplied('conversations', ['conv-1']);
+      const fresh = conversation({ id: 'fresh' });
+      useConversationStore.setState((s) => ({ conversations: { ...s.conversations, fresh } }));
+      useConversationStore.getState().bindConversationToSession('a', 'fresh');
+      await refresh;
+      expect(useConversationStore.getState().conversations.fresh).toBe(fresh);
+      expect(useConversationStore.getState().activeConversationBySession.a).toBe('fresh');
     });
   });
 

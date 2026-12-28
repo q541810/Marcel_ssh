@@ -58,11 +58,11 @@ function Browser({ open, onClose, fromAgent = false }: Props) {
   const renameTarget = useHistory((s) => s.renameTarget);
   const renameInput = useHistory((s) => s.renameInput);
   const { cancelRename, setRenameInput } = useHistory.getState();
+  const [closing, setClosing] = useState(false);
   const action = useHistoryContinue((id) => {
     onClose();
     activateMobileSession(id, 'agent');
-  }, open);
-  const [closing, setClosing] = useState(false);
+  }, open && !closing);
   const back = () => {
     action.clearError();
     setClosing(true);

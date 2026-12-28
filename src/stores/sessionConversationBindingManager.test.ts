@@ -306,8 +306,7 @@ describe('SessionConversationBindingManager', () => {
       'sess-b',
     );
 
-    expect(result.switchedSession).toBe(true);
-    expect(result.targetSessionId).toBe('sess-a');
+    expect(result).toEqual({ switchedSession: true, targetSessionId: 'sess-a' });
     expect(useSessionStore.getState().activeSessionId).toBe('sess-a');
     expect(useConversationStore.getState().activeConversationId).toBe('conv-n');
   });
@@ -338,19 +337,17 @@ describe('SessionConversationBindingManager', () => {
       activeConversationBySession: { 'sess-a': 'conv-n' },
     });
 
-    (tauri.agentListConversationsByConnection as any).mockResolvedValue([
-      {
-        id: 'conv-n',
-        connectionId: 'conn-1',
-        title: 'Conv N',
-        createdAt: '',
-        updatedAt: '2026-01-01',
-      },
-    ]);
-    (tauri.agentCreateConversation as any).mockResolvedValue('conv-b-fresh');
+    // 创建返回时已落库，紧随其后的完整连接列表也包含这条新对话。
+    const existing = useConversationStore.getState().conversations['conv-n'];
+    const created = { ...existing, id: 'conv-b-fresh', title: '新会话' };
+    vi.mocked(tauri.agentListConversationsByConnection)
+      .mockResolvedValueOnce([existing])
+      .mockResolvedValueOnce([created, existing]);
+    vi.mocked(tauri.agentCreateConversation).mockResolvedValue('conv-b-fresh');
 
     const allocatedId = await sessionConversationBindingManager.onSessionConnected('conn-1', 'sess-b');
     expect(allocatedId).toBe('conv-b-fresh');
+    expect(useConversationStore.getState().conversations[allocatedId]).toBeDefined();
     expect(useConversationStore.getState().activeConversationBySession['sess-b']).toBe('conv-b-fresh');
     expect(useConversationStore.getState().activeConversationBySession['sess-a']).toBe('conv-n');
   });

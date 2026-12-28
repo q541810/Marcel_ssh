@@ -140,18 +140,23 @@ class SessionConversationBindingManager {
    * - 若目标 conversation 未被任何其他 Session 占用：
    *   → 在当前 Session 中打开该对话并记录绑定。
    *
-   * @returns { switchedSession: boolean, targetSessionId: string | null }
+   * 加载期间选择已过期则返回 null，不能用标签已有的绑定推断本次打开成功。
    */
   public async selectOrJumpToConversation(
     conversationId: string,
     currentSessionId: string | null,
-  ): Promise<{ switchedSession: boolean; targetSessionId: string | null }> {
+    stillCurrent?: () => boolean,
+  ): Promise<{ switchedSession: boolean; targetSessionId: string | null } | null> {
     const convStore = useConversationStore.getState();
-    const owner = this.focusOccupyingSession(conversationId, currentSessionId);
+    // 可取消的历史预览等加载完再切标签，取消时不能留下提前写入的绑定。
+    const owner = stillCurrent ? null : this.focusOccupyingSession(conversationId, currentSessionId);
     // 先更新绑定，切换标签后面板会立即读取它。
     if (owner) convStore.bindConversationToSession(owner, conversationId);
-    const redirected = await convStore.switchConversation(conversationId, owner ?? currentSessionId ?? undefined);
-    const targetSessionId = redirected ?? owner ?? currentSessionId;
+    const selected = await convStore.switchConversation(
+      conversationId, owner ?? currentSessionId ?? undefined, stillCurrent,
+    );
+    if (!selected) return null;
+    const { targetSessionId } = selected;
     return { switchedSession: targetSessionId !== currentSessionId, targetSessionId };
   }
 

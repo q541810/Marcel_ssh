@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { useLayoutEffect, useRef, useState } from 'react';
 import { useConnectWithPassword } from '@/components/connection/useConnectWithPassword';
 import { useHostKeyMismatch } from '@/components/connection/useHostKeyMismatch';
 import { useSessionLifecycle } from '@/hooks/useSessionLifecycle';
@@ -36,7 +36,7 @@ export function useHistoryContinue(onOpened: (id: string) => void, open = true) 
   const revision = useRef<symbol | null>(null);
   const running = useRef(false);
   // 授权或连接期间退出预览、换了结果时，迟到的完成回调不能把用户带回旧对话。
-  useEffect(() => {
+  useLayoutEffect(() => {
     setBusy(false);
     setError(null);
     return () => {
@@ -49,7 +49,8 @@ export function useHistoryContinue(onOpened: (id: string) => void, open = true) 
     if (!open || running.current) return;
     const version = Symbol();
     revision.current = version;
-    const current = () => version === revision.current;
+    const current = () => version === revision.current
+      && useConversationHistoryStore.getState().selectedConvId === selectedId;
     const mark = (value: boolean) => {
       if (current()) {
         running.current = value;
@@ -74,11 +75,12 @@ export function useHistoryContinue(onOpened: (id: string) => void, open = true) 
         }
         mark(true);
         const valid = (id = sessionId) => {
+          if (!current()) return false;
           const session = useSessionStore.getState().sessions[id];
           if (session?.configId !== host || session.status !== 'connected') {
             throw new Error('连接不可用，请重试');
           }
-          return current();
+          return true;
         };
         if (!valid()) return;
         if (conv.archivedAt)
@@ -101,7 +103,10 @@ export function useHistoryContinue(onOpened: (id: string) => void, open = true) 
           live.activeConversationBySession[sessionId] !== conv.id
         ) {
           // 加载历史期间另一标签可能刚连上并接走这条对话，验证和关闭面板都跟随实际落点。
-          const result = await bindings.selectOrJumpToConversation(conv.id, sessionId);
+          const result = await bindings.selectOrJumpToConversation(conv.id, sessionId, () =>
+            valid(bindings.findOccupyingSession(conv.id)?.sessionId),
+          );
+          if (!result) return;
           openedSessionId = result.targetSessionId ?? sessionId;
         }
         if (!valid(openedSessionId)) return;

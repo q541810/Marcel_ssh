@@ -63,7 +63,9 @@ async function refreshConversations(conversationIds: readonly string[]): Promise
   }
   // 逐个连接刷新列表：别的设备新建 / 改名 / 置顶 / 删除的会话都要出现在 Agent 面板里。
   for (const connectionId of connectionIds) {
-    await useConversationStore.getState().loadConnectionConversations(connectionId);
+    // 后台刷新只合并列表，避免当前对话刚被移除时，另一台主机趁空位抢走页面。
+    // 失效绑定由列表加载器按标签补位，当前对话是否需要重读由下方统一判断。
+    await useConversationStore.getState().loadConnectionConversations(connectionId, () => false);
   }
 
   // 历史记录弹层已经加载过这条连接时，把它的索引也一起刷新（没打开就不必付这份查询）。

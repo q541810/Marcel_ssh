@@ -14,6 +14,8 @@ const tauriMock = vi.hoisted(() => ({
   agentLoadMessageWindow: vi.fn(),
   agentGetConversation: vi.fn(),
   agentLoadConversation: vi.fn(),
+  agentLoadActiveMessages: vi.fn(),
+  agentLoadPlansByConversation: vi.fn(),
   agentSetConversationPinned: vi.fn(),
   agentRenameConversation: vi.fn(),
   agentArchiveConversation: vi.fn(),
@@ -106,6 +108,7 @@ beforeEach(() => {
     renameInput: '',
   });
   useConversationStore.setState({
+    ...useConversationStore.getInitialState(),
     activeConversationId: 'current',
     conversations: { current: archivedConv({ id: 'current', archivedAt: undefined }) },
     archivedConversations: { 'conn-1': [archivedConv()] },
@@ -202,6 +205,30 @@ it('历史搜索能打开当前对话的匹配消息，返回后保留结果', a
   expect(document.querySelector<HTMLInputElement>('input')?.value).toBe('部署');
   expect(findButton('部署记录')).toBeDefined();
   expect(tauriMock.agentSearchConversations).toHaveBeenCalledTimes(1);
+});
+
+it('点返回开始退出详情后，继续对话的读取即使在动画结束前返回也不再生效', async () => {
+  const wanted = archivedConv({ id: 'wanted', archivedAt: null });
+  tauriMock.agentListConversationsByConnection.mockResolvedValueOnce([wanted]);
+  tauriMock.agentGetConversation.mockResolvedValue(wanted);
+  tauriMock.agentLoadActiveMessages.mockResolvedValueOnce({ messages: [], hasEarlier: false });
+  tauriMock.agentLoadPlansByConversation.mockResolvedValue([]);
+  let finish!: () => void;
+  tauriMock.agentLoadActiveMessages.mockImplementationOnce(() => new Promise((resolve) => {
+    finish = () => resolve({ messages: [], hasEarlier: false });
+  }));
+  useConversationStore.getState().bindConversationToSession('a', 'current');
+  await renderSheet();
+  await click(findButton('srv'));
+  await click(findButton('旧会话'));
+  await click(findButton('继续对话'));
+  expect(tauriMock.agentLoadActiveMessages).toHaveBeenCalledTimes(2);
+  const back = document.querySelectorAll<HTMLButtonElement>('button[aria-label="返回"]');
+  await click(back[back.length - 1]);
+  expect(useConversationHistoryStore.getState().selectedConvId).toBe('wanted');
+  await act(async () => finish());
+  expect(useConversationStore.getState().activeConversationId).toBe('current');
+  expect(useConversationStore.getState().activeConversationBySession.a).toBe('current');
 });
 
 it('没有活动标签时按时间合并会话，机器名只作标注，无需先展开机器', async () => {
