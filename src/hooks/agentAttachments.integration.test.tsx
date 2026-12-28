@@ -29,6 +29,7 @@ import type {
 
 const native = vi.hoisted(() => ({
   open: vi.fn(),
+  clipboardPaths: vi.fn(),
   fileName: vi.fn(),
   readFile: vi.fn(),
   readImage: vi.fn(),
@@ -47,6 +48,7 @@ const native = vi.hoisted(() => ({
 // Keep the real hosts, transcript, hooks, stores and attachment codecs. Only
 // native I/O, browser graphics and unrelated panels are substituted below.
 vi.mock("@/lib/tauri", () => ({
+  agentClipboardPaths: native.clipboardPaths,
   agentGetLocalFileName: native.fileName,
   agentReadLocalFile: native.readFile,
   agentReadMessageImage: native.readImage,
@@ -445,6 +447,56 @@ describe.each([
           prompt: "前一轮", mode: "agent", status: "executing", createdAt: TIME,
         },
       },
+    });
+  }
+
+  if (platform === "desktop") {
+    it.each(["发送", "加入队列", "插入"])("粘贴文件后立即%s，查到路径前不会单独发出文字", async (action) => {
+      if (action !== "发送") startRunning();
+      await mount(Host);
+      await typeQuestion(QUESTION);
+      const folder = { path: "D:/fixtures", name: "fixtures", isDirectory: true };
+      const lookup = deferred<(typeof folder)[]>();
+      native.clipboardPaths.mockReturnValueOnce(lookup.promise);
+      if (action === "插入") native.requestInterjection.mockResolvedValueOnce(true);
+      const input = textarea();
+      await act(async () => {
+        Simulate.paste(input, {
+          clipboardData: { items: [{ kind: "file", getAsFile: () => null }] } as unknown as DataTransfer,
+        });
+        // 回车不经按钮，旧按钮也可能还没来得及重绘。
+        if (action === "插入") button(action).click();
+        else Simulate.keyDown(input, { key: "Enter" });
+      });
+      expect(native.clipboardPaths).toHaveBeenCalledOnce();
+      expect(native.startTask).not.toHaveBeenCalled();
+      expect(native.requestInterjection).not.toHaveBeenCalled();
+      expect(useAgentQueueStore.getState().items[CONVERSATION]).toBeUndefined();
+      expect(input.value).toBe(QUESTION);
+      expect(host.textContent).toContain("附件正在读取");
+      if (action === "发送") expect(button(action).disabled).toBe(true);
+      else expect(host.querySelector("[data-queue-actions]")).toBeNull();
+
+      await act(async () => lookup.resolve([folder]));
+      await waitForReady(1);
+      await click(action);
+      const expected = {
+        text: QUESTION,
+        textAttachments: [{ name: folder.name, content: folder.path, localKind: "directory" }],
+      };
+      if (action === "发送") {
+        expect(native.startTask).toHaveBeenCalledOnce();
+        expect(native.startTask.mock.calls[0][8]).toMatchObject(expected);
+      } else {
+        const queue = useAgentQueueStore.getState().items[CONVERSATION];
+        expect(queue).toHaveLength(1);
+        expect(queue[0].draft.userInput).toMatchObject(expected);
+        if (action === "插入") {
+          expect(native.requestInterjection).toHaveBeenCalledOnce();
+          expect(native.requestInterjection.mock.calls[0][0].userInput).toMatchObject(expected);
+        }
+      }
+      expect(draft()).toMatchObject({ text: "", attachments: [] });
     });
   }
 

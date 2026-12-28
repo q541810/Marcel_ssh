@@ -5,7 +5,6 @@ import {
   isAttachmentDialogCancelled,
 } from "@/lib/attachmentAttach";
 import { getErrorMessage } from "@/lib/errors";
-import { agentClipboardPaths } from "@/lib/tauri";
 import type { UserSkillRef } from "@/lib/types";
 import { withForegroundKeepAlive } from "@/lib/mobileBridge";
 import { useSettingsStore } from "@/stores/settingsStore";
@@ -175,27 +174,7 @@ export function useAgentAttachments({
       // 文件夹可能没有可用的 File，甚至只收到空的 paste 事件。
       if (items.length && !items.some((item) => item.kind === "file")) return;
       event.preventDefault();
-      const importId = beginDraftImport(draftKey);
-      try {
-        const paths = await agentClipboardPaths();
-        const key = draftImportTarget(importId);
-        if (!key) return;
-        const store = useAgentDraftStore.getState();
-        if (!paths.length) {
-          if (files.length && files.every((file) => file.type.startsWith("image/"))) {
-            await store.importFiles(key, files);
-          } else if (items.length) {
-            store.setNotice(key, "无法获取本机路径，请在文件管理器中复制文件或文件夹后再粘贴");
-          }
-          return;
-        }
-        await store.importReferences(key, paths);
-      } catch (error) {
-        const key = draftImportTarget(importId);
-        if (key) useAgentDraftStore.getState().setNotice(key, getErrorMessage(error));
-      } finally {
-        endDraftImport(importId);
-      }
+      return useAgentDraftStore.getState().importClipboard(draftKey, files, items.length > 0);
     },
     [canInteract, draftKey, handleFileObjects, pasteLocalPaths],
   );

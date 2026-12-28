@@ -1,5 +1,6 @@
 // @vitest-environment jsdom
 import { act } from "react";
+import { MAX_ATTACHMENTS } from "@/lib/attachmentAttach";
 import { composeUserInput, validateUserInput } from "@/lib/userInput";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -460,13 +461,159 @@ describe("useAgentAttachments 双端交互适配", () => {
     const key = latest.draftKey;
     const pending = deferred<(typeof folder)[]>();
     mocks.paths.mockReturnValue(pending.promise);
-    const paste = latest.handlePaste(desktopPaste());
+    let paste!: Promise<void>;
+    act(() => { paste = latest.handlePaste(desktopPaste()); });
+    expect(latest.importing).toBe(true);
     await render(args({ conversationId: "two", pasteLocalPaths: true }));
+    expect(latest.importing).toBe(false);
+    expect(latest.sendBlockedReason).toBeNull();
     pending.resolve([folder]);
     await act(async () => paste);
     expect(latest.text).toBe("");
     expect(latest.items).toHaveLength(0);
     expect(useAgentDraftStore.getState().getDraft(key).attachments[0].content).toBe(folder.path);
+  });
+
+  it("两次粘贴随首次建会话迁移，后一次先返回时仍保序并拦住直发和排队", async () => {
+    await render(args({ conversationId: null, pasteLocalPaths: true }));
+    const pending = deferred<(typeof folder)[]>();
+    const second = { ...folder, name: "second", path: "D:/second" };
+    mocks.paths.mockReturnValueOnce(pending.promise).mockResolvedValueOnce([second]);
+    let first!: Promise<void>;
+    await act(async () => {
+      latest.setText("看这两个目录");
+      first = latest.handlePaste(desktopPaste());
+      await latest.handlePaste(desktopPaste());
+    });
+    await render(args({ pasteLocalPaths: true }));
+    expect(latest.importing).toBe(true);
+    expect(latest.takeSendSnapshot()).toBeNull();
+    expect(latest.takeDetachedDraft()).toBeNull();
+    await act(async () => {
+      pending.resolve([folder]);
+      await first;
+    });
+    expect(latest.items.map((item) => item.content)).toEqual([folder.path, second.path]);
+    expect(latest.text).toBe("看这两个目录");
+    expect(latest.sendBlockedReason).toBeNull();
+  });
+
+  it.each(["移除", "清空", "删除会话"])("%s后迟到的粘贴不能写进新草稿", async (action) => {
+    await render(args({ pasteLocalPaths: true }));
+    const pending = deferred<(typeof folder)[]>();
+    mocks.paths.mockReturnValueOnce(pending.promise);
+    let paste!: Promise<void>;
+    act(() => { paste = latest.handlePaste(desktopPaste()); });
+    act(() => {
+      if (action === "移除") latest.remove(latest.items[0].id);
+      else if (action === "清空") latest.clear();
+      else useAgentDraftStore.getState().discard(latest.draftKey);
+      latest.setText("新输入");
+    });
+    expect(latest.sendBlockedReason).toBeNull();
+    await act(async () => {
+      if (action === "清空") pending.reject({ kind: "Agent", message: "剪贴板已关闭" });
+      else pending.resolve([folder]);
+      await paste;
+    });
+    expect(latest.draft).toMatchObject({ text: "新输入", attachments: [], notice: null });
+  });
+
+  it("查路径失败保留文字并提示，重试粘贴能正常发送", async () => {
+    await render(args({ pasteLocalPaths: true }));
+    mocks.paths.mockRejectedValueOnce({ kind: "Agent", message: "剪贴板忙" }).mockResolvedValueOnce([folder]);
+    await act(async () => {
+      latest.setText("看这里");
+      await latest.handlePaste(desktopPaste());
+    });
+    expect(latest.draft).toMatchObject({ text: "看这里", attachments: [], notice: "剪贴板忙" });
+    expect(latest.sendBlockedReason).toBeNull();
+    await act(async () => latest.handlePaste(desktopPaste()));
+    act(() => {
+      const snapshot = latest.takeSendSnapshot()!;
+      expect(snapshot).toMatchObject({ text: "看这里", textAttachments: [{ content: folder.path }] });
+      latest.finishSend(snapshot, { status: "committed" });
+    });
+  });
+
+  it.each(["失败先返回", "成功先返回", "两批都成功", "超限后失败"])("并发粘贴不挤占真实附件名额，%s时有明确提示", async (order) => {
+    await render(args({ pasteLocalPaths: true }));
+    const entries = Array.from({ length: MAX_ATTACHMENTS }, (_, i) => ({
+      ...folder, name: String(i), path: `D:/${i}`,
+    }));
+    const batch = deferred<(typeof folder)[]>();
+    const extra = deferred<(typeof folder)[]>();
+    mocks.paths.mockReturnValueOnce(batch.promise).mockReturnValueOnce(extra.promise);
+    let first!: Promise<void>;
+    let second!: Promise<void>;
+    await act(async () => {
+      first = latest.handlePaste(desktopPaste());
+      second = latest.handlePaste(desktopPaste());
+      if (order === "失败先返回") {
+        extra.resolve([]);
+        await second;
+      }
+      batch.resolve(order === "超限后失败" ? [...entries, folder] : entries);
+      await first;
+    });
+    if (order !== "失败先返回") {
+      expect(latest.importing).toBe(true);
+      if (order !== "超限后失败") expect(latest.notice).toBeNull();
+      await act(async () => {
+        extra.resolve(order === "两批都成功" ? [folder] : []);
+        await second;
+      });
+    }
+    expect(latest.items.map((item) => item.content)).toEqual(entries.map((entry) => entry.path));
+    expect(latest.notice).toContain(order === "两批都成功" ? "已忽略 1 个" : "无法获取本机路径");
+    if (order === "超限后失败") expect(latest.notice).toContain("已忽略 1 个");
+    expect(latest.sendBlockedReason).toBeNull();
+  });
+
+  it("取消仍在查询的第二批粘贴，保留第一批的超限提示", async () => {
+    await render(args({ pasteLocalPaths: true }));
+    const extra = deferred<(typeof folder)[]>();
+    mocks.paths.mockResolvedValueOnce(Array(MAX_ATTACHMENTS + 1).fill(folder)).mockReturnValueOnce(extra.promise);
+    let second!: Promise<void>;
+    await act(async () => {
+      const first = latest.handlePaste(desktopPaste());
+      second = latest.handlePaste(desktopPaste());
+      await first;
+    });
+    const notice = latest.notice;
+    expect(notice).toContain("已忽略 1 个");
+    act(() => latest.remove(latest.items.find((item) => item.status === "loading")!.id));
+    expect(latest.notice).toBe(notice);
+    await act(async () => {
+      extra.resolve([]);
+      await second;
+    });
+    expect(latest.items).toHaveLength(MAX_ATTACHMENTS);
+    expect(latest.notice).toBe(notice);
+    act(() => latest.remove(latest.items[0].id));
+    expect(latest.notice).toBeNull();
+  });
+
+  it("桌面截图查不到路径后，压缩结束前继续阻止直发和排队", async () => {
+    await render(args({ pasteLocalPaths: true }));
+    const pending = deferred<{ blob: Blob; previewUrl: string }>();
+    const image = new File(["png"], "image.png", { type: "image/png" });
+    mocks.paths.mockResolvedValueOnce([]);
+    mocks.compress.mockReturnValueOnce(pending.promise);
+    let paste!: Promise<void>;
+    await act(async () => {
+      latest.setText("看这张截图");
+      paste = latest.handlePaste(desktopPaste(image));
+    });
+    expect(latest.items).toMatchObject([{ kind: "image", status: "loading" }]);
+    expect(latest.takeSendSnapshot()).toBeNull();
+    expect(latest.takeDetachedDraft()).toBeNull();
+    await act(async () => {
+      pending.resolve({ blob: image, previewUrl: "blob:screen" });
+      await paste;
+    });
+    expect(latest.sendBlockedReason).toBeNull();
+    expect(latest.items[0]).toMatchObject({ status: "ready", blob: image });
   });
 
   it("桌面复制的图片保留原件和快照；截图没有路径，混发时不能只发部分图片", async () => {

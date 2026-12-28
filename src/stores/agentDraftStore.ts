@@ -27,7 +27,7 @@ import {
   imagePreviewUrl,
   revokePendingImages,
 } from "@/lib/imageAttach";
-import { agentDeleteMessageImage, agentReadMessageImage, type ClipboardPath } from "@/lib/tauri";
+import { agentClipboardPaths, agentDeleteMessageImage, agentReadMessageImage, type ClipboardPath } from "@/lib/tauri";
 
 import { buildDraftPayload, type AttachmentItem, type DetachedDraft } from "./agentDraftPayload";
 
@@ -110,9 +110,12 @@ export interface RestoreDraftMessage {
 }
 
 type AttachmentSource =
+  | { kind: "clipboard"; files: File[]; hasItems: boolean }
   | { kind: "file"; file: File }
   | { kind: "path"; path: string }
   | { kind: "saved-image"; path: string; name: string; originalPath?: string };
+
+type ImportSource = AttachmentSource | ({ kind: "reference" } & ClipboardPath);
 
 interface AttachmentResource {
   id: string;
@@ -135,7 +138,7 @@ interface AgentDraftState {
   addSkill: (key: string, skill: Omit<UserSkillRef, "id">) => void;
   removeSkill: (key: string, id: string) => void;
   importFiles: (key: string, files: File[]) => Promise<void>;
-  importReferences: (key: string, entries: ClipboardPath[]) => Promise<void>;
+  importClipboard: (key: string, files: File[], hasItems: boolean) => Promise<void>;
   importPaths: (key: string, paths: string[]) => Promise<void>;
   remove: (key: string, id: string) => void;
   retry: (key: string, id: string) => Promise<void>;
@@ -250,11 +253,40 @@ function checkImageCapacity(resource: AttachmentResource): void {
     );
 }
 
+/** 有路径的图片读取原件，其他文件只引用路径。截图可能只有 WebView 提供的像素。 */
+async function clipboardSources(files: File[], hasItems: boolean): Promise<ImportSource[]> {
+  const paths = await agentClipboardPaths();
+  if (paths.length) {
+    return paths.map((entry) =>
+      !entry.isDirectory && isImageFileName(entry.name)
+        ? { kind: "path", path: entry.path }
+        : { ...entry, kind: "reference" },
+    );
+  }
+  if (files.length && files.every((file) => file.type.startsWith("image/"))) {
+    return files.map((file) => ({ kind: "file", file }));
+  }
+  if (hasItems) throw new Error("无法获取本机路径，请在文件管理器中复制文件或文件夹后再粘贴");
+  return [];
+}
+
 /** 每次异步落点检查资源身份和代次；清理/重试不会被迟到结果复活。 */
 async function readResource(resource: AttachmentResource): Promise<void> {
   const generation = ++resource.generation;
   const source = resource.source;
   if (!source) return;
+  // 路径查询本身就是附件读取。沿用同一个可移除的占位，查完一次性换成整批文件。
+  if (source.kind === "clipboard") {
+    let entries: ImportSource[] = [];
+    let notice: string | undefined;
+    try {
+      entries = await clipboardSources(source.files, source.hasItems);
+    } catch (error) {
+      notice = getErrorMessage(error);
+    }
+    if (!isCurrent(resource, generation)) return;
+    return importSources(resource.draftKey, entries, { replace: resource, notice });
+  }
   try {
     if (source.kind === "saved-image") {
       checkImageCapacity(resource);
@@ -362,6 +394,7 @@ async function readResource(resource: AttachmentResource): Promise<void> {
 }
 
 function sourceName(source: AttachmentSource): string {
+  if (source.kind === "clipboard") return "剪贴板文件";
   if (source.kind === "saved-image") return source.name;
   return source.kind === "file"
     ? source.file.name
@@ -374,20 +407,34 @@ function readyText(key: string, file: Omit<UserTextAttachment, "id">): Attachmen
   return { ...file, id, kind: "text", status: "ready" };
 }
 
-/** 同步创建占位再开始任何读取。后续批次能立即看到本批次占用的容量。 */
+/** 同步占位再读取，查询卡原位替换成整批文件，避免中途出现可以发送的空档。 */
 async function importSources(
   key: string,
-  sources: (AttachmentSource | ({ kind: "reference" } & ClipboardPath))[],
-  restoring = false,
+  sources: ImportSource[],
+  { restoring, replace, notice }: {
+    restoring?: boolean;
+    replace?: AttachmentResource;
+    notice?: string;
+  } = {},
 ): Promise<void> {
-  if (sources.length === 0) return;
+  if (!sources.length && !replace) return;
   const draft = useAgentDraftStore.getState().getDraft(key);
+  const attachments = [...draft.attachments];
+  let index = attachments.length;
+  if (replace) {
+    index = attachments.findIndex((item) => item.id === replace.id);
+    if (index < 0) return;
+    attachments.splice(index, 1);
+    releaseResource(replace);
+  }
+  // 查询卡只标记整批粘贴的位置。查到的实际文件才占名额，包含读取中和失败的文件。
+  const files = attachments.filter((item) => resources.get(item.id)?.source?.kind !== "clipboard");
   // 恢复已存在的消息不能因为新草稿占了容量就丢掉原附件；超限由发送门控说明。
-  const room = restoring
+  const room = restoring || sources[0]?.kind === "clipboard"
     ? sources.length
-    : Math.max(0, MAX_ATTACHMENTS - draft.attachments.length);
+    : Math.max(0, MAX_ATTACHMENTS - files.length);
   const accepted = sources.slice(0, room);
-  let imageCount = draft.attachments.filter(
+  let imageCount = files.filter(
     (item) => item.kind === "image" && item.status !== "error",
   ).length;
   const items: AttachmentItem[] = [];
@@ -439,13 +486,15 @@ async function importSources(
       if (kind === "image") imageCount++;
     }
   }
+  attachments.splice(index, 0, ...items);
+  const feedback = sources.length > room
+    ? `最多添加 ${MAX_ATTACHMENTS} 个附件，已忽略 ${sources.length - room} 个`
+    : notice;
   updateDraft(key, (current) => ({
     ...current,
-    attachments: [...current.attachments, ...items],
-    notice:
-      sources.length > room
-        ? `最多添加 ${MAX_ATTACHMENTS} 个附件，已忽略 ${sources.length - room} 个`
-        : null,
+    attachments,
+    // 迟到的查询结果不能抹掉另一批文件被忽略或查找失败的提示。
+    notice: [replace && current.notice, feedback].filter(Boolean).join("。") || null,
   }));
   // 等待读取时只保留资源表，避免整个批次的原始 File 跟着最后一项等。
   return readPending(pending);
@@ -538,12 +587,8 @@ export const useAgentDraftStore = create<AgentDraftState>((set, get) => ({
       key,
       files.map((file) => ({ kind: "file", file })),
     ),
-  importReferences: (key, entries) =>
-    importSources(key, entries.map((entry) =>
-      !entry.isDirectory && isImageFileName(entry.name)
-        ? { kind: "path", path: entry.path }
-        : { ...entry, kind: "reference" },
-    )),
+  importClipboard: (key, files, hasItems) =>
+    importSources(key, [{ kind: "clipboard", files, hasItems }]),
   importPaths: (key, paths) =>
     importSources(
       key,
@@ -553,10 +598,11 @@ export const useAgentDraftStore = create<AgentDraftState>((set, get) => ({
     const resource = resources.get(id);
     if (!resource || resource.draftKey !== key || resource.owner !== "draft")
       return;
+    const cancellingLookup = resource.source?.kind === "clipboard";
     releaseResource(resource);
     updateDraft(key, (draft) => ({
       ...draft,
-      notice: null,
+      notice: cancellingLookup ? draft.notice : null,
       attachments: draft.attachments.filter((item) => item.id !== id),
     }));
   },
@@ -761,7 +807,7 @@ export const useAgentDraftStore = create<AgentDraftState>((set, get) => ({
             name: originalPath ? fileBaseName(originalPath) : `图片 ${index + 1}`,
           };
         }),
-        true,
+        { restoring: true },
       );
     }
   },
