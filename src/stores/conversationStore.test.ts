@@ -94,9 +94,8 @@ describe('conversationStore', () => {
       activeConversationId: null,
       activeConversationByConnection: {},
     });
-    // 压缩占位不跨用例残留（漏解锁的用例会在这里被清掉，而不是把下一个用例
-    // 拖成"会话永远忙"的假失败）
-    useTaskStore.setState({ compacting: {} });
+    // 其他用例模拟的运行任务和压缩不能占着当前用例的会话。
+    useTaskStore.setState({ compacting: {}, tasks: {}, activeTaskId: null });
   });
 
   function makeMessage(overrides: Partial<AgentMessage> = {}): AgentMessage {
@@ -1707,6 +1706,85 @@ describe('conversationStore', () => {
       expect(get().messages['conv-1'].map((m) => m.id)).toEqual(['previous']);
       expect(get().hasEarlierMessages['conv-1']).toBe(true);
       expect(get().historyCoverage['conv-1']).toBe('partial');
+    });
+
+    it('从翻页开始到持久化返回，撤回只占用自己的对话，出错后可以重新操作', async () => {
+      seedArchivedConversation();
+      const get = useConversationStore.getState;
+      let finish!: () => void;
+      agentLoadEarlierMessages.mockReturnValueOnce(new Promise((resolve) => {
+        finish = () => resolve({ messages: [storedMsg('previous', '前文')], hasMore: true });
+      }));
+      let fail!: () => void;
+      agentTruncateConversation.mockReturnValueOnce(new Promise((_, reject) => {
+        fail = () => reject(new Error('数据库忙'));
+      }));
+      const rollback = get().rollbackToMessage('conv-1', 'anchor');
+      expect(conversationIsBusy('conv-1')).toBe(true);
+      expect(conversationIsBusy('conv-2')).toBe(false);
+      await expect(get().rollbackToMessage('conv-1', 'anchor')).rejects.toThrow('撤回');
+      await get().switchConversation('conv-1');
+      await get().loadConversation('conv-1');
+      expect(agentLoadActiveMessages).not.toHaveBeenCalled();
+      expect(get().hasEarlierMessages['conv-1']).toBe(true);
+      finish();
+      await vi.waitFor(() => expect(agentTruncateConversation).toHaveBeenCalledOnce());
+      expect(conversationIsBusy('conv-1')).toBe(true);
+      fail();
+      await expect(rollback).rejects.toThrow('数据库忙');
+      expect(conversationIsBusy('conv-1')).toBe(false);
+      expect(get().messages['conv-1'].map((m) => m.id)).toEqual(['previous', 'anchor']);
+      agentTruncateConversation.mockResolvedValueOnce({ deletedMessages: 1 });
+      await get().rollbackToMessage('conv-1', 'anchor');
+      expect(get().messages['conv-1'].map((m) => m.id)).toEqual(['previous']);
+    });
+
+    it('翻页失败不截掉页首，保留原消息和下次重试的游标', async () => {
+      seedArchivedConversation();
+      const get = useConversationStore.getState;
+      agentLoadEarlierMessages.mockRejectedValueOnce(new Error('离线'));
+      const log = vi.spyOn(console, 'error').mockImplementation(() => {});
+      try {
+        await expect(get().rollbackToMessage('conv-1', 'anchor')).rejects.toThrow('加载更早的消息');
+      } finally {
+        log.mockRestore();
+      }
+      expect(conversationIsBusy('conv-1')).toBe(false);
+      expect(agentTruncateConversation).not.toHaveBeenCalled();
+      expect(get().messages['conv-1'][0].dbId).toBe('anchor');
+      expect(get().hasEarlierMessages['conv-1']).toBe(true);
+    });
+
+    it('撤回翻页时若历史尾部已更新，即使对话现在空闲也不截断后来的消息', async () => {
+      seedArchivedConversation();
+      const get = useConversationStore.getState;
+      agentLoadEarlierMessages.mockResolvedValueOnce({ messages: [storedMsg('previous', '前文')], hasMore: false });
+      const rollback = get().rollbackToMessage('conv-1', 'anchor');
+      get().appendMessages('conv-1', [makeMessage({ id: 'later' })]);
+      await expect(rollback).rejects.toThrow('会话有新消息');
+      expect(agentTruncateConversation).not.toHaveBeenCalled();
+      expect(get().messages['conv-1'].map((m) => m.id)).toEqual(['previous', 'anchor', 'later']);
+    });
+
+    it.each(['switchConversation', 'loadConversation'] as const)('%s 在撤回前发起，晚到的历史不会复原已撤回消息或重置游标', async (load) => {
+      seedArchivedConversation();
+      const get = useConversationStore.getState;
+      const plans = vi.spyOn(useTaskStore.getState(), 'loadPersistedPlans');
+      let finish!: () => void;
+      agentLoadActiveMessages.mockReturnValueOnce(new Promise((resolve) => {
+        finish = () => resolve({ messages: [storedMsg('anchor', '旧消息')], hasEarlier: false });
+      }));
+      const loading = get()[load]('conv-1');
+      agentLoadEarlierMessages.mockResolvedValueOnce({ messages: [storedMsg('previous', '前文')], hasMore: true });
+      agentTruncateConversation.mockResolvedValueOnce({ deletedMessages: 1 });
+      await get().rollbackToMessage('conv-1', 'anchor');
+      finish();
+      await loading;
+      expect(get().messages['conv-1'].map((m) => m.id)).toEqual(['previous']);
+      expect(get().hasEarlierMessages['conv-1']).toBe(true);
+      expect(get().historyCoverage['conv-1']).toBe('partial');
+      expect(plans).not.toHaveBeenCalled();
+      plans.mockRestore();
     });
 
     it.each([true, false])('撤回期间重载对话，按数据库身份定位，不会重复截断（仍有目标 %s）', async (stillPresent) => {

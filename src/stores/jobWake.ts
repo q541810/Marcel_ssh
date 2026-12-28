@@ -32,19 +32,21 @@
  */
 
 import * as tauri from '@/lib/tauri';
+import { parseAppError } from '@/lib/errors';
 import { subscribeTauriEvent, type Unsubscribe } from '@/lib/tauriEvent';
 import type { JobInfo } from '@/lib/types';
 import { isLocalSessionId } from '@/lib/toolCatalog';
 import {
   conversationIsBusy,
+  retryAfterRollback,
   useConversationStore,
 } from './conversationStore';
 import { mapJob, useJobStore } from './jobStore';
 import { useTaskStore } from './taskStore';
 import { canAutoContinue, spendAutoContinue } from './wakeBudget';
 
-/** 正在为某会话开轮（防同一条会话并发开出两轮）。 */
-const waking = new Set<string>();
+/** 查询开始后新到的事件可能不在这次结果里。按会话合并，保留本机和不同 SSH 来源供补查。 */
+const waking = new Map<string, Set<string>>();
 
 /** 作业是不是「跑完了」（还在跑就没有结局可交）。 */
 function isSettled(job: JobInfo): boolean {
@@ -52,8 +54,12 @@ function isSettled(job: JobInfo): boolean {
 }
 
 /** 不只在收到终态时看停止意图，稍后的作业事件和回前台补扫也得遵守。 */
-function canWake(conversationId: string): boolean {
-  if (conversationIsBusy(conversationId) || !canAutoContinue(conversationId)) return false;
+function canWake(conversationId: string, sessionId: string): boolean {
+  if (conversationIsBusy(conversationId)) {
+    retryAfterRollback(conversationId, () => maybeContinueForConversation(conversationId, sessionId));
+    return false;
+  }
+  if (!canAutoContinue(conversationId)) return false;
   const { conversations, messages } = useConversationStore.getState();
   if (!conversations[conversationId] || !messages[conversationId]?.length) return false;
   // task 按开轮顺序登记，更新状态不改变顺序。只看最近一次真实任务，不让老的
@@ -106,7 +112,13 @@ export async function maybeContinueForConversation(
   conversationId: string,
   sessionId: string,
 ): Promise<void> {
-  if (!conversationId || !sessionId || waking.has(conversationId) || !canWake(conversationId)) return;
+  if (!conversationId || !sessionId) return;
+  const pending = waking.get(conversationId);
+  if (pending) {
+    pending.add(sessionId);
+    return;
+  }
+  if (!canWake(conversationId, sessionId)) return;
 
   // 本机作业 / 本机子任务在这里落回「它归属的那条对话绑定的真会话」；解析不出
   // 来就直接不唤醒（不伪造会话）。
@@ -119,7 +131,7 @@ export async function maybeContinueForConversation(
   ]);
   const readySession = () => {
     const session = useSessionStore.getState().sessions[wakeSessionId];
-    if (session?.status !== 'connected' || !canWake(conversationId)) return null;
+    if (session?.status !== 'connected' || !canWake(conversationId, sessionId)) return null;
     // 上一轮自然结束时，用户已经排好的消息优先；它收尾时会再检查待交付通知。
     const queue = useAgentQueueStore.getState();
     if (queue.items[conversationId]?.length && !queue.paused[conversationId]) return null;
@@ -129,7 +141,8 @@ export async function maybeContinueForConversation(
   // 同一对话的本机、远端作业共用一份通知。先确定能用的会话，避免已断开的旧
   // 作业挡住有效作业；随后同步查重、占位，再读通知，直到确认完毕才释放。
   if (waking.has(conversationId) || !readySession()) return;
-  waking.add(conversationId);
+  const retries = new Set<string>();
+  waking.set(conversationId, retries);
   try {
     let notice: tauri.JobNotice | null;
     try {
@@ -162,9 +175,15 @@ export async function maybeContinueForConversation(
     }
   } catch (err) {
     // 开轮失败：不确认、不花额度 —— 结局仍待播报，用户下次开口时模型会知道。
+    // startTask 可能还在等模型选择写入，此时撞上撤回也要在释放后复查。
+    if (parseAppError(err).kind === 'ConversationBusy') {
+      retryAfterRollback(conversationId, () => maybeContinueForConversation(conversationId, sessionId));
+    }
     console.warn('[jobWake] 自动继续开轮失败，结局保留待播报', err);
   } finally {
     waking.delete(conversationId);
+    // 从入口重走连接、队列和停止检查。开轮成功且仍在运行时由它的收尾负责。
+    for (const source of retries) void maybeContinueForConversation(conversationId, source);
   }
 }
 

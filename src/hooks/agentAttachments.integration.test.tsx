@@ -37,6 +37,7 @@ const native = vi.hoisted(() => ({
   saveImages: vi.fn(),
   startTask: vi.fn(),
   loadFullActiveMessages: vi.fn(),
+  loadEarlierMessages: vi.fn(),
   truncate: vi.fn(),
   getConnections: vi.fn(),
   listen: vi.fn(),
@@ -54,6 +55,7 @@ vi.mock("@/lib/tauri", () => ({
   agentStartTask: native.startTask,
   // 发任务前补齐完整活跃段；这些用例的会话没有落库历史。
   agentLoadFullActiveMessages: native.loadFullActiveMessages,
+  agentLoadEarlierMessages: native.loadEarlierMessages,
   agentTruncateConversation: native.truncate,
   getConnections: native.getConnections,
 }));
@@ -270,6 +272,10 @@ beforeEach(() => {
     configurable: true,
     value: vi.fn(),
   });
+  Object.defineProperty(HTMLElement.prototype, "scrollBy", {
+    configurable: true,
+    value: vi.fn(),
+  });
   Object.defineProperty(HTMLElement.prototype, "scrollIntoView", {
     configurable: true,
     value: vi.fn(),
@@ -412,6 +418,7 @@ afterEach(async () => {
   resetBackHandlers();
   host.remove();
   delete (HTMLElement.prototype as Partial<HTMLElement>).scrollTo;
+  delete (HTMLElement.prototype as Partial<HTMLElement>).scrollBy;
   delete (HTMLElement.prototype as Partial<HTMLElement>).scrollIntoView;
   if (createUrlDescriptor)
     Object.defineProperty(URL, "createObjectURL", createUrlDescriptor);
@@ -721,6 +728,45 @@ describe.each([
     expect(native.startTask.mock.calls[0][1]).toContain(path);
     expect(native.startTask.mock.calls[0][8].imageOriginalPaths).toEqual([path]);
     expect(native.readFile).toHaveBeenCalledOnce();
+    expect(native.saveImages).toHaveBeenCalledOnce();
+  });
+
+  it("撤回页首消息期间点击发送，保留新的文字和附件，翻页后恢复原问题", async () => {
+    const page = deferred<unknown>();
+    native.loadEarlierMessages.mockReturnValueOnce(page.promise);
+    useConversationStore.setState({
+      messages: {
+        [CONVERSATION]: [
+          { id: "anchor", dbId: "anchor", role: "user", content: "原问题", timestamp: TIME },
+        ],
+      },
+      hasEarlierMessages: { [CONVERSATION]: true },
+      historyCoverage: { [CONVERSATION]: "complete" },
+    });
+    await mount(Host);
+    await act(async () => host.querySelector<HTMLButtonElement>('button[title="撤回到这条消息"]')!.click());
+    expect(native.loadEarlierMessages).toHaveBeenCalledOnce();
+    await typeQuestion(QUESTION);
+    await chooseFiles([filePath(platform, "screen.png")]);
+    await waitForReady(1);
+    const image = draft().attachments[0];
+    await click("发送");
+    const notice = draft().notice;
+    await act(async () => page.resolve({
+      messages: [{ id: "previous", role: "user", content: "前文", createdAt: TIME }],
+      hasMore: false,
+    }));
+    expect(native.startTask).not.toHaveBeenCalled();
+    expect(native.saveImages).not.toHaveBeenCalled();
+    expect(notice).toContain("正在撤回");
+    expect(native.truncate).toHaveBeenCalledOnce();
+    expect(conversationIsBusy(CONVERSATION)).toBe(false);
+    expect(draft().text).toBe(`原问题\n\n${QUESTION}`);
+    expect(draft().attachments[0].blob).toBe(image.blob);
+    expect(useConversationStore.getState().messages[CONVERSATION].map((m) => m.id)).toEqual(["previous"]);
+    await click("发送");
+    await act(async () => vi.waitFor(() => expect(native.startTask).toHaveBeenCalledOnce()));
+    expect(native.startTask.mock.calls[0][1]).toContain(QUESTION);
     expect(native.saveImages).toHaveBeenCalledOnce();
   });
 

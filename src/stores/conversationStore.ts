@@ -205,7 +205,36 @@ const EARLIER_PAGE_SIZE = MESSAGE_PAGE_SIZE;
 
 /** 滚动和撤回查找历史共用同一个翻页请求，等待前一页真正并入消息后再找下一页。 */
 const earlierLoadsInFlight = new Map<string, Promise<void>>();
-const truncationsInFlight = new Set<string>();
+type RetryAfterRollback = (conversationId: string) => void;
+const truncationsInFlight = new Map<string, Set<RetryAfterRollback>>();
+
+/** 撤回没有任务终态事件，出队和后台通知若撞上它，结束时要按最新状态重新判断。 */
+export function retryAfterRollback(conversationId: string, retry: RetryAfterRollback): boolean {
+  const retries = truncationsInFlight.get(conversationId);
+  if (!retries) return false;
+  retries.add(retry);
+  return true;
+}
+
+function exclusiveRollback(rollback: ConversationState['rollbackToMessage']): ConversationState['rollbackToMessage'] {
+  return async (conversationId, messageId) => {
+    if (conversationIsBusy(conversationId)) throw new Error('会话正忙，请稍后再撤回');
+    const retries = new Set<RetryAfterRollback>();
+    truncationsInFlight.set(conversationId, retries);
+    try {
+      return await rollback(conversationId, messageId);
+    } finally {
+      truncationsInFlight.delete(conversationId);
+      for (const retry of retries) queueMicrotask(() => retry(conversationId));
+    }
+  };
+}
+
+/** 重载后临时 id 可能已换成落库 id。 */
+function sameMessage(current: AgentMessage, previous: AgentMessage): boolean {
+  return messageMatchesId(current, previous.id)
+    || (!!previous.dbId && messageMatchesId(current, previous.dbId));
+}
 
 /** 翻页游标和撤回目标提交前都不能被闲置回收裁掉。 */
 export function conversationHistoryInFlight(id: string): boolean {
@@ -279,8 +308,12 @@ export function conversationIsCompacting(conversationId: string): boolean {
   return !!useTaskStore.getState().compacting[conversationId];
 }
 
+export function conversationIsRollingBack(conversationId: string): boolean {
+  return truncationsInFlight.has(conversationId);
+}
+
 /**
- * 该对话此刻**能不能被写入** —— 发送前保存图片、运行任务、手动压缩期间均独占。
+ * 该对话此刻**能不能被写入** —— 发送前保存图片、运行任务、手动压缩、撤回期间均独占。
  *
  * 这是唯一入口：任何「往这个对话写消息 / 改写它的历史」的动作（发送、`/` 命令
  * 菜单、撤回回滚、后台作业自动继续、再压一次）都必须问它，而不是自己挑一个
@@ -292,6 +325,11 @@ export function conversationIsCompacting(conversationId: string): boolean {
  * 前端还要照顾附件准备、队列和草稿，冲突时保留尚未提交的输入。
  */
 export function conversationIsBusy(conversationId: string): boolean {
+  return conversationIsRollingBack(conversationId) || conversationHasActiveWork(conversationId);
+}
+
+/** 撤回自己已占用对话，翻页后仍要独立核对任务和压缩。 */
+function conversationHasActiveWork(conversationId: string): boolean {
   return (
     isPreparingTaskImages(conversationId) ||
     conversationIsCompacting(conversationId) ||
@@ -941,9 +979,10 @@ export const useConversationStore = create<ConversationState>((set, get) => ({
 
   deleteConversation: (conversationId) => removeConversation(conversationId, 'delete'),
 
-  rollbackToMessage: async (conversationId: string, messageId: string) => {
+  rollbackToMessage: exclusiveRollback(async (conversationId, messageId) => {
     const hadConversation = !!get().conversations[conversationId];
     let msgs = get().messages[conversationId] || [];
+    const previousTail = msgs[msgs.length - 1];
     let index = msgs.findIndex((m) => messageMatchesId(m, messageId));
     // 目标不在当前活跃切片中：逐页补齐更早历史再寻找（归档现在是真分页，
     // 一次补页未必能覆盖目标所在位置）
@@ -954,7 +993,13 @@ export const useConversationStore = create<ConversationState>((set, get) => ({
       await get().loadEarlierHistory(conversationId);
       msgs = get().messages[conversationId] || [];
       index = msgs.findIndex((m) => messageMatchesId(m, messageId));
-      if (msgs[0]?.dbId === cursor) break; // 读取失败或空页，不能原地循环
+      if (msgs[0]?.dbId === cursor) {
+        // 翻页失败时截掉页首就再也没有游标可重试。真正的空页会清掉 hasEarlier。
+        if (index === 0 && get().hasEarlierMessages[conversationId]) {
+          throw new Error('未能加载更早的消息，请稍后再撤回');
+        }
+        break;
+      }
     }
     if (index < 0) {
       throw new Error('消息不存在');
@@ -965,14 +1010,16 @@ export const useConversationStore = create<ConversationState>((set, get) => ({
       throw new Error('只能撤回用户消息');
     }
 
-    const removedCount = msgs.length - index;
-    truncationsInFlight.add(conversationId);
-    let truncateResult;
-    try {
-      truncateResult = await tauri.agentTruncateConversation(conversationId, target.timestamp);
-    } finally {
-      truncationsInFlight.delete(conversationId);
+    if (conversationHasActiveWork(conversationId)) {
+      throw new Error('会话正忙，请稍后再撤回');
     }
+    // 补页只会向前追加。若尾部已变，即使新任务已经结束，也不能按旧时间截断。
+    const tail = msgs[msgs.length - 1];
+    if (previousTail && !sameMessage(tail, previousTail)) {
+      throw new Error('会话有新消息，请确认后再撤回');
+    }
+    const removedCount = msgs.length - index;
+    const truncateResult = await tauri.agentTruncateConversation(conversationId, target.timestamp);
 
     // 删除或断线清理过的缓存不能被迟到结果重建；草稿是否仍可恢复由其 owner 判定。
     // 只依据明确的「存在 → 移除」，兼容只有消息缓存的旧调用。
@@ -981,9 +1028,7 @@ export const useConversationStore = create<ConversationState>((set, get) => ({
         // 后端截断期间可能向前翻了页，也可能重开对话把临时 id 换成了落库 id。
         // 只按同一条消息重新定位；新窗口已经没有它时不能按旧下标再截一次。
         const current = state.messages[conversationId];
-        const cut = current?.findIndex((row) =>
-          messageMatchesId(row, target.id) || (!!target.dbId && messageMatchesId(row, target.dbId)),
-        );
+        const cut = current?.findIndex((row) => sameMessage(row, target));
         if (cut == null || cut < 0) return state;
         const remaining = current.slice(0, cut);
         // 撤回到压缩卡之前时，尚未翻到的归档重新成为活跃历史。
@@ -1013,7 +1058,7 @@ export const useConversationStore = create<ConversationState>((set, get) => ({
       imagePaths: target.imagePaths ?? [],
       ...(userInput ? { userInput } : {}),
     };
-  },
+  }),
 
   clearConnectionConversations: (connectionId: string) => {
     const convs = get().conversations;

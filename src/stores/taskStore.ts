@@ -17,7 +17,7 @@ import {
   cleanupTaskListeners,
 } from "./agentStreamManager";
 import { flushLeftoverDeltas } from "./agentStreamHandlers";
-import { conversationIsBusy, useConversationStore } from "./conversationStore";
+import { conversationIsBusy, conversationIsRollingBack, useConversationStore } from "./conversationStore";
 import { pendingModelSelection } from "./conversationModels";
 import { resetAutoContinues } from "./wakeBudget";
 import { isTaskAlive, isTaskBusy } from "@/lib/agentStatus";
@@ -388,7 +388,10 @@ export const useTaskStore = create<TaskState>((set, get) => ({
     // 所有入口最终都经过这里，包括手动发送、排队、建议卡和后台作业唤醒。
     // ensureConversation 可能等过 IO，必须按最终会话再查一次，且在写图、追加消息之前。
     if (conversationIsBusy(conversationId)) {
-      throw Object.assign(new Error("该会话正在运行任务或压缩上下文，请稍后重试"), {
+      const message = conversationIsRollingBack(conversationId)
+        ? "正在撤回消息，请稍后重试"
+        : "该会话正在运行任务或压缩上下文，请稍后重试";
+      throw Object.assign(new Error(message), {
         kind: "ConversationBusy", conversationId,
       });
     }

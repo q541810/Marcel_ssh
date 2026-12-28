@@ -22,7 +22,7 @@
 import { create } from "zustand";
 import { deletePersistedImagePaths } from "@/lib/imageAttach";
 import { agentDeleteMessageImage } from "@/lib/tauri";
-import { getErrorMessage } from "@/lib/errors";
+import { getErrorMessage, parseAppError } from "@/lib/errors";
 import { isTaskBusy } from "@/lib/agentStatus";
 import {
   draftImageArgs,
@@ -31,7 +31,7 @@ import {
   useAgentDraftStore,
   type DetachedDraft,
 } from "./agentDraftStore";
-import { conversationIsBusy, useConversationStore } from "./conversationStore";
+import { conversationIsBusy, retryAfterRollback, useConversationStore } from "./conversationStore";
 import { useTaskStore } from "./taskStore";
 
 /** 每个会话最多排几条（图片都在内存里，别让队列无限长大）。 */
@@ -169,6 +169,13 @@ export const useAgentQueueStore = create<QueueState>((set, get) => ({
 
 /** 正在出队的会话（防同一会话并发开出两轮）。 */
 const draining = new Set<string>();
+const drainAgain = new Set<string>();
+
+function waitToDrain(conversationId: string): boolean {
+  if (!conversationIsBusy(conversationId)) return false;
+  retryAfterRollback(conversationId, drainQueue);
+  return true;
+}
 
 /**
  * 找出队用的 SSH 会话：入队时那条还在线就用它；否则按对话当前的绑定找
@@ -202,10 +209,14 @@ async function resolveTarget(
  * 下一次回合结束或用户点「继续」会再来。幂等，随便调。
  */
 export async function drainQueue(conversationId: string): Promise<void> {
-  if (draining.has(conversationId)) return;
+  if (draining.has(conversationId)) {
+    // 旧的开轮命令可能比该任务终态更晚返回，也可能在解析连接时手动换了队首。
+    drainAgain.add(conversationId);
+    return;
+  }
   const initial = useAgentQueueStore.getState();
   if (initial.paused[conversationId] || !initial.items[conversationId]?.length) return;
-  if (conversationIsBusy(conversationId)) return;
+  if (waitToDrain(conversationId)) return;
 
   draining.add(conversationId);
   try {
@@ -216,7 +227,7 @@ export async function drainQueue(conversationId: string): Promise<void> {
     if (
       now.items[conversationId]?.[0]?.id !== head.id ||
       now.paused[conversationId] ||
-      conversationIsBusy(conversationId)
+      waitToDrain(conversationId)
     ) {
       return;
     }
@@ -243,6 +254,8 @@ export async function drainQueue(conversationId: string): Promise<void> {
         useAgentQueueStore.setState((state) => ({
           items: { ...state.items, [conversationId]: [head, ...(state.items[conversationId] ?? [])] },
         }));
+        // 已摘下队首但仍在等模型切换时，撤回也可能先拿到会话。
+        if (parseAppError(error).kind === "ConversationBusy" && retryAfterRollback(conversationId, drainQueue)) return;
       } else {
         reclaimImages([head]);
       }
@@ -250,6 +263,7 @@ export async function drainQueue(conversationId: string): Promise<void> {
     }
   } finally {
     draining.delete(conversationId);
+    if (drainAgain.delete(conversationId)) void drainQueue(conversationId);
   }
 }
 
