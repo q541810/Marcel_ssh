@@ -1,4 +1,6 @@
-@import "tailwindcss";
+/* 只从桌面和手机共用的 src 及入口 HTML 收集类名，避免遍历仓库里的构建产物和临时工作树。 */
+@import "tailwindcss" source("../");
+@source "../../index.html";
 @import "./mono.css";
 @import "./mono-settings.css";
 @import "./mono-mobile.css";

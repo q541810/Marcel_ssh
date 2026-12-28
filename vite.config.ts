@@ -106,8 +106,9 @@ export default defineConfig(({ command, mode }) => ({
       overlay: false,
     },
     watch: {
-      // Reduce file watching overhead
-      ignored: ['**/node_modules/**', '**/src-tauri/**'],
+      // scratch 里有整份临时工作树和 HTML 预览。只排除本项目的临时目录，
+      // 既避免启动时遍历，也避免保存预览时把正在调试的窗口整页刷新。
+      ignored: ["**/node_modules/**", "**/src-tauri/**", resolve(__dirname, "scratch/**")],
     },
   },
 
