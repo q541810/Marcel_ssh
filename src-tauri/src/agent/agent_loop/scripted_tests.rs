@@ -10,6 +10,9 @@
 #[path = "view_image_tests.rs"]
 mod view_image_tests;
 
+#[path = "interjection_tests.rs"]
+mod interjection_tests;
+
 #[path = "hand_back_tests.rs"]
 mod hand_back_tests;
 
@@ -609,6 +612,7 @@ fn scripted_production_loop_roundtrip_reload_and_approval_cancel() {
                 parent_history_upto: None,
                 failure: None,
                 handed_back: false,
+                interjection: Default::default(),
             },
         );
         let events: Arc<Mutex<Vec<Value>>> = Arc::default();
@@ -927,6 +931,7 @@ fn parent_task_fixture(task_id: &str, conversation_id: &str) -> AgentTask {
         parent_history_upto: None,
         failure: None,
         handed_back: false,
+        interjection: Default::default(),
     }
 }
 

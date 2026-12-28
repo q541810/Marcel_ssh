@@ -118,6 +118,22 @@ describe('SendControlButton 三态（停止 / 取消压缩 / 发送）', () => {
     expect(container.querySelectorAll('button')).toHaveLength(1);
   });
 
+  it('有可发送内容时可以直接插入，停止与普通排队仍各自独立', async () => {
+    const h = handlers();
+    const onInsert = vi.fn();
+    await render({
+      isRunning: true, isCompacting: false, disabled: false, canQueue: true,
+      conversationId: 'insert-direct', onInsert, ...h,
+    });
+    const click = (name: string) => container.querySelector<HTMLButtonElement>(`[aria-label="${name}"]`)!.click();
+    await act(async () => click('插入'));
+    expect(onInsert).toHaveBeenCalledOnce();
+    expect(h.onSend).not.toHaveBeenCalled();
+    expect(h.onStop).not.toHaveBeenCalled();
+    await act(async () => click('加入队列'));
+    expect(h.onSend).toHaveBeenCalledOnce();
+  });
+
   it('空闲且禁用：点击无效果（空内容或未连接）', async () => {
     const h = handlers();
     const button = await render({ isRunning: false, isCompacting: false, disabled: true, ...h });

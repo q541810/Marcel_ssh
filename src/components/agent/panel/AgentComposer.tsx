@@ -50,6 +50,7 @@ type AgentComposerProps = {
     reasoningEffort: string | null,
   ) => Promise<void>;
   onSend: () => void;
+  onInsert?: () => void;
   onStop: () => void;
   onCancelCompaction: () => void;
 };
@@ -78,6 +79,7 @@ export function AgentComposer({
   setConversationModel,
   setConversationEffort,
   onSend,
+  onInsert,
   onStop,
   onCancelCompaction,
 }: AgentComposerProps) {
@@ -160,7 +162,7 @@ export function AgentComposer({
               ? "正在连接服务器..."
               : canInteract
                 ? isRunning
-                  ? "任务进行中，回车可先排队，完成后自动发送..."
+                  ? "补充消息，回车加入队列…"
                   : "描述您想要做的事情，输入 / 可查看命令..."
                 : "请先连接到服务器..."
           }
@@ -230,6 +232,8 @@ export function AgentComposer({
               (!hasContent || !!attachments.sendBlockedReason || !canInteract)
             }
             onSend={onSend}
+            onInsert={onInsert}
+            conversationId={attachments.conversationId}
             onStop={onStop}
             onCancelCompaction={onCancelCompaction}
           />

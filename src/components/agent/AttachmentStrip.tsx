@@ -182,7 +182,7 @@ export default function AttachmentStrip({
       {!visionEnabled && images.length > 0 && (
         <p role="status" className="mt-1 text-meta leading-relaxed text-fg-secondary">
           {images.every((item) => item.originalPath)
-            ? "当前模型不支持图片，仅发送本机路径。"
+            ? "当前模型不支持图片，本次仅发送本机路径。后续使用视觉模型时可看到历史图片。"
             : "当前模型不支持图片，请切换模型或移除没有本机路径的图片。"}
         </p>
       )}

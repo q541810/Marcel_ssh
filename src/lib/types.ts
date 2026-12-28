@@ -511,6 +511,8 @@ export interface AgentTask {
   prompt: string;
   mode: AgentMode;
   status: AgentStatus;
+  /** 监听与开轮请求尚未就绪，期间的插话需要等后端登记。 */
+  starting?: boolean;
   /** 前端已请求停止；保留到任务结束，队列与自动继续先让路。 */
   stopRequested?: boolean;
   /** 正在等待取消终态；请求失败时复位，保留停止入口供重试。 */
@@ -554,6 +556,8 @@ export interface UserInputMetadata {
   textAttachments: UserTextAttachment[];
   /** 按图片快照顺序保留原件绝对路径；无路径处填 null，旧消息和纯截图不带该字段。 */
   imageOriginalPaths?: (string | null)[];
+  /** 点击发送时承诺本轮只给模型路径。留存的图片仍可在以后使用视觉模型时作为历史。 */
+  imagePathsOnlyThisTurn?: true;
   /** 手动引用的 skill；旧消息没有该字段。 */
   skills?: UserSkillRef[];
   /** 这条消息是对 agent 某张「小建议卡片」（`suggest_next`）的回信；普通消息没有该字段。 */
@@ -1273,6 +1277,8 @@ export interface ContextUsageEvent {
 }
 
 export type LlmStreamEvent =
+  | { type: 'interjectionApplied'; requestId: string; dbId: string; timestamp: string; imagePaths: string[] }
+  | { type: 'interjectionForced'; requestId: string }
   | { type: 'textDelta'; text: string }
   | { type: 'thinkingDelta'; text: string }
   | { type: 'toolCallStart'; id: string; name: string }

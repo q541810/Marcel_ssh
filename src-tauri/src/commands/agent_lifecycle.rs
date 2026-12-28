@@ -69,6 +69,75 @@ pub async fn agent_start_task(
     Ok(handle.task_id)
 }
 
+/// 只向指定主任务登记，不提前写入消息，也不取消正在进行的操作。
+#[tauri::command]
+pub async fn agent_request_interjection(
+    state: State<'_, AppState>,
+    task_id: String,
+    conversation_id: String,
+    request_id: String,
+    prompt: String,
+    user_input: Option<serde_json::Value>,
+    images_base64: Vec<String>,
+) -> Result<bool, AppError> {
+    let matches = |task: &crate::agent::task::AgentTask| {
+        task.parent_task_id.is_none()
+            && task.conversation_id == conversation_id
+            && task.status.is_running()
+    };
+    if !state.agent_tasks.read().get(&task_id).is_some_and(matches) {
+        return Ok(false);
+    }
+    if prompt.trim().is_empty() && images_base64.is_empty() {
+        return Err(AppError::Agent("不能插入空消息".into()));
+    }
+    let image_paths = super::agent_conversation::agent_save_message_images(
+        conversation_id.clone(),
+        Uuid::new_v4().to_string(),
+        images_base64,
+    )
+    .await?;
+    let input = crate::agent::interjection::Pending {
+        id: request_id,
+        prompt,
+        user_input,
+        image_paths,
+        committed: Default::default(),
+    };
+    let mut tasks = state.agent_tasks.write();
+    let Some(task) = tasks.get_mut(&task_id).filter(|task| matches(task)) else {
+        return Ok(false);
+    };
+    task.interjection.schedule(input)?;
+    Ok(true)
+}
+
+/// 只有仍待发送的同一次请求可撤销或强制。写入和强制只能有一个拿到它。
+#[tauri::command]
+pub async fn agent_change_interjection(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    task_id: String,
+    request_id: String,
+    force: bool,
+) -> Result<bool, AppError> {
+    let pending = state
+        .agent_tasks
+        .write()
+        .get_mut(&task_id)
+        .and_then(|task| {
+            crate::agent::interjection::InterjectionSlot::withdraw(task, &request_id, force)
+        });
+    if pending.is_none() {
+        return Ok(false);
+    }
+    drop(pending);
+    if force {
+        crate::agent::manager::stop_task_cascade(&app, state.inner(), &task_id).await;
+    }
+    Ok(true)
+}
+
 /// 停止一个任务及其全部子 agent。
 ///
 /// 整段停止语义只有一份实现（[`crate::agent::manager::stop_task_cascade`]）：

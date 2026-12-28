@@ -282,6 +282,8 @@ pub struct AgentTask {
     /// 「已交回（未完成）」。正常完成 / 失败 / 取消恒为 `false`。
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub handed_back: bool,
+    #[serde(skip)]
+    pub(crate) interjection: super::interjection::InterjectionSlot,
 }
 
 impl AgentTask {
@@ -323,6 +325,7 @@ mod tests {
             parent_history_upto: None,
             failure: None,
             handed_back: false,
+            interjection: Default::default(),
         }
     }
 

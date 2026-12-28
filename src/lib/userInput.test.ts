@@ -79,6 +79,16 @@ describe('user input metadata', () => {
     expect(validateUserInput(plain.text, plain)).toEqual(plain);
   });
 
+  it('keeps this turn’s path-only choice and rejects missing paths instead of dropping the choice', () => {
+    const limited: UserInputMetadata = {
+      ...input, imageOriginalPaths: ['/home/me/a.png'], imagePathsOnlyThisTurn: true,
+    };
+    const prompt = composeUserInput(limited);
+    expect(validateUserInput(prompt, limited, 1)).toEqual(limited);
+    const missing = { ...limited, imageOriginalPaths: [null] };
+    expect(validateUserInput(composeUserInput(missing), missing, 1)).toBeUndefined();
+  });
+
   it('composes skills after text and files, and validates round-trip', () => {
     const withSkills: UserInputMetadata = {
       ...input,

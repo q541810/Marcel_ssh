@@ -1203,6 +1203,8 @@ pub fn run() {
             commands::ssh_keys::ssh_key_origin_status,
             commands::ssh_keys::ssh_key_refresh_from_origin,
             commands::agent_lifecycle::agent_start_task,
+            commands::agent_lifecycle::agent_request_interjection,
+            commands::agent_lifecycle::agent_change_interjection,
             commands::agent_lifecycle::agent_stop_task,
             commands::agent_attachment::agent_read_local_file,
             commands::agent_attachment::agent_get_local_file_name,

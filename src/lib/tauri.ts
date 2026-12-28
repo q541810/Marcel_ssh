@@ -608,6 +608,21 @@ export async function agentClipboardPaths(): Promise<ClipboardPath[]> {
   return invoke<ClipboardPath[]>("agent_clipboard_paths");
 }
 
+export function agentRequestInterjection(input: {
+  taskId: string;
+  conversationId: string;
+  requestId: string;
+  prompt: string;
+  userInput?: UserInputMetadata;
+  imagesBase64: string[];
+}): Promise<boolean> {
+  return invoke<boolean>("agent_request_interjection", input);
+}
+
+export function agentChangeInterjection(taskId: string, requestId: string, force: boolean): Promise<boolean> {
+  return invoke<boolean>("agent_change_interjection", { taskId, requestId, force });
+}
+
 export async function agentStopTask(taskId: string): Promise<void> {
   return invoke("agent_stop_task", { taskId });
 }

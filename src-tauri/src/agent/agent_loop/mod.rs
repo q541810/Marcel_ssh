@@ -438,7 +438,7 @@ pub(super) async fn run_agent_loop(
 
     // 回合准备：唤醒轮标记、persister 构建、db_id_known
     // 回填、标题更新与回合锚点落库。
-    let (persister, is_notice_turn, turn_anchor_id) = prepare_turn(
+    let (persister, mut is_notice_turn, turn_anchor_id) = prepare_turn(
         conv_db,
         &conversation_id,
         prompt_origin,
@@ -533,6 +533,7 @@ pub(super) async fn run_agent_loop(
             &mut cancel_rx,
             &mut overflow_retries,
             &mut pressure_anchor,
+            &mut is_notice_turn,
             is_subtask,
             &agent_settings,
         )
@@ -572,6 +573,10 @@ pub(super) async fn run_agent_loop(
         } else {
             None
         };
+        let finish_policy = phases::FinishPolicy {
+            is_notice_turn,
+            can_continue: round + 1 < max_rounds,
+        };
         let tool_calls = assistant_msg.tool_calls.clone().unwrap_or_default();
         if tool_calls.is_empty() {
             // 这一轮没有别的调用：交回的内容就是最终回复。
@@ -588,7 +593,7 @@ pub(super) async fn run_agent_loop(
                 &mut messages,
                 &persister,
                 &mut empty_reply_retries,
-                is_notice_turn,
+                finish_policy,
                 truncated,
                 assistant_msg,
                 hand_back.as_ref(),
@@ -677,7 +682,7 @@ pub(super) async fn run_agent_loop(
                 &mut messages,
                 &persister,
                 &mut empty_reply_retries,
-                is_notice_turn,
+                finish_policy,
                 false,
                 LlmMessage::assistant(hand_back.report.clone()),
                 Some(hand_back),
@@ -697,7 +702,7 @@ pub(super) async fn run_agent_loop(
                 &task_id,
                 &mut messages,
                 &persister,
-                is_notice_turn,
+                finish_policy,
                 conclusion,
                 None,
             )

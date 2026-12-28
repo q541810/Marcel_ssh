@@ -54,7 +54,7 @@ export function useAgentDraftActions({
    * 这一轮自然结束后由 `agentQueueStore` 自动发出。队列非空时哪怕恰好撞上空窗也进队尾，
    * 保持先进先出。手动压缩期间照旧不可发送（压缩卡会盖住期间写入的消息）。
    */
-  const enqueue = useCallback((targetConversationId: string, targetSessionId: string) => {
+  const enqueue = useCallback((targetConversationId: string, targetSessionId: string, insert: boolean) => {
     const detached = attachments.takeDetachedDraft();
     if (!detached) return;
     onSend?.();
@@ -63,7 +63,7 @@ export function useAgentDraftActions({
       sessionId: targetSessionId,
       connectionId,
       draft: detached,
-    });
+    }, insert);
     if (!queued) {
       const drafts = useAgentDraftStore.getState();
       drafts.restoreDetached(attachments.draftKey, detached);
@@ -77,7 +77,7 @@ export function useAgentDraftActions({
     void drainQueue(targetConversationId);
   }, [attachments, connectionId, onSend]);
 
-  const send = useCallback(async () => {
+  const send = useCallback(async (insert = false) => {
     if (!canInteract || !sessionId) return;
     if (conversationId) {
       if (conversationIsCompacting(conversationId)) return;
@@ -86,7 +86,7 @@ export function useAgentDraftActions({
         conversationHasRunningTask(conversationId) ||
         (!!queue.items[conversationId]?.length && !queue.paused[conversationId])
       ) {
-        enqueue(conversationId, sessionId);
+        enqueue(conversationId, sessionId, insert);
         return;
       }
     }

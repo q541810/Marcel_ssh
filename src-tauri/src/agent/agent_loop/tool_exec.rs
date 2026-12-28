@@ -451,9 +451,25 @@ async fn execute_single_tool(
         };
     }
 
-    let mut exec = dispatcher
-        .dispatch(tc, &tool_ctx, event_name, messages, prefetch)
-        .await;
+    // 在拿到并发许可后、真正派发前检查。已经在执行或等待审批的调用照常返回，
+    // 尚未开始的调用给出明确结果，不能让 user 行割开工具调用和结果。
+    let mut exec = if crate::agent::interjection::reserve(state, task_id) {
+        crate::agent::tool_dispatcher::DispatchResult {
+            summary: "有新消息，暂未执行".into(),
+            output: "用户插入了新消息，本次调用尚未执行。请结合新消息判断是否仍需执行。".into(),
+            success: false,
+            blocked: false,
+            was_timeout: false,
+            was_aborted: false,
+            metadata: None,
+            image_paths: None,
+            disposition: Disposition::Allow,
+        }
+    } else {
+        dispatcher
+            .dispatch(tc, &tool_ctx, event_name, messages, prefetch)
+            .await
+    };
 
     let cancelled_after = is_task_cancelled(state, task_id);
     if cancelled_after {

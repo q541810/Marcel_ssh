@@ -28,8 +28,8 @@ import {
   DEBUG_67_DEFAULT_TOKEN_LIMIT,
 } from "./debugStore";
 import { estimateTextTokens, usageFromContextEvent } from "@/lib/tokenUsage";
-import { composeUserInput, validateUserInput } from "@/lib/userInput";
-import { blobToDataUrl, deletePersistedImagePaths, MAX_ATTACH_IMAGES } from "@/lib/imageAttach";
+import { deletePersistedImagePaths } from "@/lib/imageAttach";
+import { prepareAgentInput, encodeAgentImages } from "./agentDraftPayload";
 
 export interface StartTaskOptions {
   conversationId?: string;
@@ -359,18 +359,9 @@ export const useTaskStore = create<TaskState>((set, get) => ({
     const { mode } = get();
     const isJobNotice = options?.jobNotice === true;
     const requestedImages = imageSources ?? [];
-    const requestPrompt = options?.userInput && !isJobNotice
-      ? composeUserInput(options.userInput)
-      : prompt;
-    const userInput = !isJobNotice
-      ? validateUserInput(requestPrompt, options?.userInput, requestedImages.length)
-      : undefined;
-    if (options?.userInput && !isJobNotice && !userInput) {
-      throw new Error("附件内容无效，请检查后重新发送");
-    }
-    if (requestedImages.length > MAX_ATTACH_IMAGES) {
-      throw new Error(`最多可发送 ${MAX_ATTACH_IMAGES} 张图片，请移除多余图片`);
-    }
+    const { prompt: requestPrompt, userInput } = prepareAgentInput(
+      prompt, isJobNotice ? undefined : options?.userInput, requestedImages.length,
+    );
     const conversationStore = useConversationStore.getState();
     const titleSeed = userInput?.text.trim() || userInput?.textAttachments[0]?.name || userInput?.skills?.[0]?.name || prompt.trim() || (requestedImages.length > 0 ? "[image]" : "");
     // 指定会话（自动继续）时不走 ensureConversation：它的选择依据是「当前
@@ -415,10 +406,7 @@ export const useTaskStore = create<TaskState>((set, get) => ({
       preparingTaskImages.add(conversationId);
       try {
         // 占用会话后再逐张读取，失败时不发部分图片，也不把临时字符串带回草稿。
-        const dataUrls: string[] = [];
-        for (const image of requestedImages) {
-          dataUrls.push(typeof image === "string" ? image : await blobToDataUrl(image));
-        }
+        const dataUrls = await encodeAgentImages(requestedImages);
         imagePaths = await tauri.agentSaveMessageImages(
           conversationId,
           userMessageId,
@@ -486,6 +474,7 @@ export const useTaskStore = create<TaskState>((set, get) => ({
       prompt: requestPrompt,
       mode,
       status: "planning",
+      starting: !debugState.debug67Mode,
       localOnly: debugState.debug67Mode,
       hasPlan: false,
       createdAt: new Date().toISOString(),
@@ -605,6 +594,11 @@ export const useTaskStore = create<TaskState>((set, get) => ({
       throw e;
     }
 
+    set((state) => {
+      const current = state.tasks[taskId];
+      if (!current?.starting) return state;
+      return { tasks: { ...state.tasks, [taskId]: { ...current, starting: false } } };
+    });
     commitInput();
     return taskId;
   },

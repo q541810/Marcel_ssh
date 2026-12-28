@@ -8,6 +8,7 @@ import { EMPTY_DRAFT, useAgentDraftStore } from "@/stores/agentDraftStore";
 import DraftAttachments from "@/components/agent/DraftAttachments";
 import DraftSkillChips from "@/components/agent/DraftSkillChips";
 import AgentQueueTray from "@/components/agent/AgentQueueTray";
+import { QueueSendActions } from "@/components/agent/QueueSendActions";
 import { ForkOriginBar } from "@/components/agent/panel/ForkOriginBar";
 import { useTaskStore } from "@/stores/taskStore";
 import { useJobStore } from "@/stores/jobStore";
@@ -747,19 +748,19 @@ export default function MobileAgentHost({
                   : !ids
                     ? "请从连接列表重新连接…"
                     : isRunning
-                      ? "任务进行中，可先排队，完成后自动发送…"
+                      ? "给当前任务补充消息…"
                       : "描述您想要做的事情，输入 / 可查看命令…"
               }
               disabled={!canInteract || !ids}
               className="w-full min-h-[2.5rem] resize-none overflow-y-auto bg-transparent px-3.5 pt-3 pb-1 text-body text-fg placeholder:text-fg-tertiary outline-none focus:outline-none focus-visible:outline-none disabled:opacity-50"
             />
-            <div className="flex items-center px-1.5 pb-1.5">
+            <div className="group/toolbar flex items-center px-1.5 pb-1.5">
               {/* 附件按钮：图片/文本文件导入 */}
               <button
                 type="button"
                 onClick={() => void attachments.handleAttach()}
                 disabled={!canInteract || !ids}
-                className="flex h-11 w-11 flex-shrink-0 items-center justify-center -ml-0.5 text-fg-secondary active:text-fg active:bg-state-soft rounded-full pressable disabled:opacity-40"
+                className="hit-area flex h-8 w-8 flex-shrink-0 items-center justify-center text-fg-secondary active:text-fg active:bg-state-soft rounded-full pressable disabled:opacity-40"
                 title="添加图片或文本文件"
                 aria-label="添加图片或文本文件"
               >
@@ -773,7 +774,7 @@ export default function MobileAgentHost({
                   title={currentModeInfo.description}
                 >
                   {currentModeInfo.label}
-                  <ChevronDown className="h-3 w-3" />
+                  <ChevronDown className="h-3 w-3 max-[360px]:group-has-[[data-queue-actions]]/toolbar:hidden" />
                 </button>
               {modeOpen && (
                 <div
@@ -849,14 +850,14 @@ export default function MobileAgentHost({
                 />
               );
             })()}
-            <div className="flex-1 min-w-2" />
+            <div className="flex-1" />
             {/* 上下文占用环：与桌面端同一个组件（未配置窗口时不画弧）。
                 放在输入框行、发送键左侧 —— 手机顶栏已经很挤，且这里拇指够得着。
                 点开是底部面板，明细与桌面弹层共用同一份字段表。 */}
             <button
               type="button"
               onClick={() => setUsageSheetOpen(true)}
-              className="mr-0.5 flex h-9 w-9 flex-shrink-0 items-center justify-center rounded-lg text-fg-secondary pressable active:bg-state-soft"
+              className="hit-area mr-0.5 flex h-8 w-8 flex-shrink-0 items-center justify-center rounded-lg text-fg-secondary pressable active:bg-state-soft"
               title={
                 meter.percent != null
                   ? `上下文占用 ${formatPercent(meter.percent)}%`
@@ -868,7 +869,7 @@ export default function MobileAgentHost({
             >
               <ContextMeterRing percent={meter.percent} size={18} />
             </button>
-            {/* 三态（与桌面同款）：任务运行中 = 停止（红）；正在压缩上下文 =
+            {/* 三态（与桌面同款）：任务运行中 = 停止；正在压缩上下文 =
                 取消压缩（紫，压缩不能暂停，这是它唯一的出路）；否则 = 发送。 */}
             <AgentDraft draftKey={draftKey}>
               {(sendDraft) => (
@@ -885,12 +886,12 @@ export default function MobileAgentHost({
               disabled={!isRunning && !isCompacting && (sending || !!attachments.sendBlockedReason || !(!!ids && canSendAgentPrompt(
                 activeSession, conversationBusy, sendDraft, attachments.items.length > 0 || attachments.skills.length > 0,
               )))}
-              className={`mr-0.5 flex h-9 w-9 flex-shrink-0 items-center justify-center rounded-lg text-white pressable disabled:opacity-40 ${
+              className={`hit-area mr-0.5 flex h-8 w-8 flex-shrink-0 items-center justify-center rounded-full pressable disabled:opacity-40 ${
                 isRunning
-                  ? "bg-red-600 active:bg-red-500"
+                  ? "bg-fill-soft text-fg active:bg-fill"
                   : isCompacting
-                    ? "bg-violet-600 active:bg-violet-500"
-                    : "bg-indigo-600 active:bg-indigo-500"
+                    ? "bg-violet-600 text-white active:bg-violet-500"
+                    : "bg-indigo-600 text-white active:bg-indigo-500"
               }`}
               title={isRunning ? (isStopping ? "正在停止，点击可重试" : "停止") : isCompacting ? "取消压缩" : "发送"}
               aria-label={isRunning ? (isStopping ? "正在停止，点击可重试" : "停止") : isCompacting ? "取消压缩" : "发送"}
@@ -899,7 +900,7 @@ export default function MobileAgentHost({
                 isStopping ? (
                   <Loader2 className="h-4 w-4 animate-spin motion-reduce:animate-none" />
                 ) : (
-                  <Square className="h-4 w-4 fill-current" />
+                  <Square className="size-3.5 fill-current" />
                 )
               ) : isCompacting ? (
                 <X className="h-4 w-4" />
@@ -907,20 +908,16 @@ export default function MobileAgentHost({
                 <ArrowUp className="h-[18px] w-[18px]" />
               )}
             </button>
-            {/* 运行中且已输入：停止键留在原处，右侧主位给「加入队列」（与桌面同款；
-                停止在左、队列在右，误点队列无害、误点停止会中断长任务）。 */}
+            {/* 与桌面共用插入和排队。停止保留在左，右侧主位给排队。 */}
             {isRunning && !sending && !attachments.sendBlockedReason && !!ids && canSendAgentPrompt(
               activeSession, isCompacting, sendDraft, attachments.items.length > 0 || attachments.skills.length > 0,
             ) && (
-              <button
-                type="button"
-                onClick={() => void handleSend()}
-                className="mr-0.5 flex h-9 w-9 flex-shrink-0 items-center justify-center rounded-lg bg-indigo-600 text-white pressable active:bg-indigo-500"
-                title="加入队列（当前任务完成后自动发送）"
-                aria-label="加入队列"
-              >
-                <ArrowUp className="h-[18px] w-[18px]" />
-              </button>
+              <QueueSendActions
+                mobile
+                conversationId={attachments.conversationId}
+                onSend={() => void handleSend()}
+                onInsert={isStopping ? undefined : () => void handleSend(true)}
+              />
             )}
               </>
               )}

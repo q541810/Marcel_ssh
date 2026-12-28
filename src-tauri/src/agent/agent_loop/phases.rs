@@ -265,6 +265,7 @@ pub(super) async fn request_round_reply(
     mut cancel_rx: &mut tokio::sync::watch::Receiver<bool>,
     overflow_retries: &mut usize,
     pressure_anchor: &mut Option<u64>,
+    is_notice_turn: &mut bool,
     is_subtask: bool,
     agent_settings: &AgentModeSettings,
 ) -> RoundOutcome {
@@ -339,6 +340,15 @@ pub(super) async fn request_round_reply(
         .await
     {
         return RoundOutcome::Stop(LoopOutcome::Cancelled);
+    }
+
+    // 在压缩结束后、请求发出前接纳插话。上一轮的输出、工具及其结果都已完整入库。
+    if !is_subtask {
+        match crate::agent::interjection::deliver(state, app, event_name, task_id, messages) {
+            Ok(true) => *is_notice_turn = false,
+            Ok(false) => {}
+            Err(outcome) => return RoundOutcome::Stop(outcome),
+        }
     }
 
     // 这一轮请求的上下文构成估算（system / 工具 schema / 对话消息）。
@@ -559,6 +569,12 @@ pub(super) enum TextReplyOutcome {
     Stop(LoopOutcome),
 }
 
+#[derive(Clone, Copy)]
+pub(super) struct FinishPolicy {
+    pub is_notice_turn: bool,
+    pub can_continue: bool,
+}
+
 /// 无工具调用的回复处置与自然结束守卫（原 `run_agent_loop` 的
 /// `if tool_calls.is_empty()` 分支，原样搬出）：截断丢弃 / 哑火补问 /
 /// 有正文落库 → 作业结算告知注入 → 计划收尾提醒 → 取消兜底 / 完成收尾。
@@ -574,7 +590,7 @@ pub(super) async fn finish_text_reply(
     messages: &mut Vec<LlmMessage>,
     persister: &ConversationPersister,
     empty_reply_retries: &mut usize,
-    is_notice_turn: bool,
+    policy: FinishPolicy,
     truncated: bool,
     assistant_msg: LlmMessage,
     hand_back: Option<&HandBack>,
@@ -676,7 +692,7 @@ pub(super) async fn finish_text_reply(
         task_id,
         messages,
         persister,
-        is_notice_turn,
+        policy,
         cleaned_content,
         hand_back,
     )
@@ -695,7 +711,7 @@ pub(super) async fn finish_turn(
     task_id: &str,
     messages: &mut Vec<LlmMessage>,
     persister: &ConversationPersister,
-    is_notice_turn: bool,
+    policy: FinishPolicy,
     final_text: String,
     hand_back: Option<&HandBack>,
 ) -> TextReplyOutcome {
@@ -735,8 +751,14 @@ pub(super) async fn finish_turn(
         return TextReplyOutcome::Continue;
     }
 
+    // 最后一次请求已给出完整结论时正常收尾，选中的消息由队列开新任务。
+    // 不能为了插话让已完成的任务撞上轮数上限。
+    if policy.can_continue && crate::agent::interjection::reserve(state, task_id) {
+        return TextReplyOutcome::Continue;
+    }
+
     // (b) 结束前再看一眼计划：还有非终态项就先把模型叫回来收尾。
-    if !is_notice_turn {
+    if !policy.is_notice_turn {
         if let Some(reminder) = plan_finish_reminder(state, task_id) {
             log::info!(
                 "Agent {} plan has unfinished items; asking the model to wrap up",

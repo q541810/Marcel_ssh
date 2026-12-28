@@ -78,6 +78,10 @@ export function validateUserInput(
       imageOriginalPaths.push(path);
     }
   }
+  if (value.imagePathsOnlyThisTurn !== undefined &&
+      (value.imagePathsOnlyThisTurn !== true || !imageOriginalPaths?.length || !imageOriginalPaths.every(Boolean))) {
+    return undefined;
+  }
   const skills: UserSkillRef[] = [];
   if (value.skills !== undefined) {
     if (!Array.isArray(value.skills)) return undefined;
@@ -108,6 +112,7 @@ export function validateUserInput(
     text: value.text,
     textAttachments,
     ...(imageOriginalPaths ? { imageOriginalPaths } : {}),
+    ...(value.imagePathsOnlyThisTurn ? { imagePathsOnlyThisTurn: true } : {}),
     ...(skills.length > 0 ? { skills } : {}),
     ...(replyTo ? { replyTo } : {}),
   };

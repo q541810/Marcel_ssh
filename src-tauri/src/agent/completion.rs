@@ -14,6 +14,7 @@ pub(super) enum LoopOutcome {
         report: String,
     },
     Cancelled,
+    Forced(String),
     Failed {
         message: String,
         notification: Option<String>,
@@ -40,12 +41,13 @@ impl LoopOutcome {
     pub(super) fn record(&mut self, task: &mut AgentTask) {
         task.transition_to(match self {
             Self::Completed(_) | Self::HandedBack { .. } => AgentStatus::Completed,
-            Self::Cancelled => AgentStatus::Cancelled,
+            Self::Cancelled | Self::Forced(_) => AgentStatus::Cancelled,
             Self::Failed { .. } => AgentStatus::Failed,
         });
         // 停止可能刚好落在最后一次检查和此处之间。后续的事件和 join 也必须尊重它。
+        let forced = task.interjection.finish();
         if task.status.is_cancelled() {
-            *self = Self::Cancelled;
+            *self = forced.map_or(Self::Cancelled, Self::Forced);
         }
         task.handed_back = matches!(self, Self::HandedBack { .. });
         task.failure = match self {
@@ -91,6 +93,10 @@ impl LoopOutcome {
             }
             Self::Cancelled => {
                 send(StreamEvent::Cancelled);
+                None
+            }
+            Self::Forced(request_id) => {
+                send(StreamEvent::InterjectionForced { request_id });
                 None
             }
             Self::Failed {

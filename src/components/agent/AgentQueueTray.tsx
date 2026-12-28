@@ -1,4 +1,16 @@
-import { Paperclip, Pencil, X } from "lucide-react";
+import { useState } from "react";
+import {
+  ChevronDown,
+  CornerDownLeft,
+  ListOrdered,
+  LoaderCircle,
+  Paperclip,
+  PauseCircle,
+  Pencil,
+  Undo2,
+  X,
+  Zap,
+} from "lucide-react";
 import {
   EMPTY_QUEUE,
   queuePauseText,
@@ -9,7 +21,6 @@ import {
 interface Props {
   conversationId: string | null;
   mobile?: boolean;
-  /** 消息被取回输入区之后（桌面用来把焦点还给输入框）。 */
   onPulledBack?: () => void;
 }
 
@@ -18,124 +29,236 @@ function previewOf(message: QueuedMessage): string {
   if (text) return text;
   const skill = message.draft.skills[0]?.name;
   if (skill) return `使用 Skill：${skill}`;
+  return message.draft.textAttachments[0]?.name ?? message.draft.images[0]?.name ?? "（空消息）";
+}
+
+function Preview({ message }: { message: QueuedMessage }) {
+  const { draft } = message;
+  const extra = draft.images.length + draft.textAttachments.length;
   return (
-    message.draft.textAttachments[0]?.name ?? message.draft.images[0]?.name ?? "（空消息）"
+    <>
+      <span
+        className="min-w-0 flex-1 break-words text-balance text-body text-fg line-clamp-2"
+        title={draft.text || undefined}
+      >
+        {draft.userInput.imagePathsOnlyThisTurn && "图片仅发路径 · "}
+        {previewOf(message)}
+      </span>
+      {extra > 0 && (
+        <span className="flex shrink-0 items-center gap-0.5 text-caption text-fg-secondary">
+          <Paperclip aria-hidden className="size-3" />
+          {extra}
+        </span>
+      )}
+    </>
   );
 }
 
-function attachmentCount(message: QueuedMessage): number {
-  return message.draft.images.length + message.draft.textAttachments.length;
+const action =
+  "pressable inline-flex shrink-0 items-center justify-center gap-1 rounded-full text-meta font-medium transition-colors duration-120";
+const neutral = "text-fg-secondary hover:bg-fill-soft hover:text-fg active:bg-fill";
+const warning = "text-red-300";
+const statusLabels = {
+  preparing: "正在准备插话…",
+  waiting: "当前操作完成后发送，强制插入会中断任务",
+  reserved: "已为插话留出下一步，无法撤回",
+  withdrawing: "正在撤销插话…",
+  forcing: "正在中断当前任务…",
+  forced: "正在发送…",
+};
+
+function PendingRow({
+  entry,
+  mobile,
+  stopping,
+}: {
+  entry: QueuedMessage;
+  mobile: boolean;
+  stopping: boolean;
+}) {
+  const { conversationId, id, interjection } = entry;
+  if (!interjection) return null;
+  const waiting = interjection.phase === "waiting";
+  const button = mobile ? "hit-area h-8 px-2.5" : "h-7 px-2.5";
+  const { changeInsert } = useAgentQueueStore.getState();
+  return (
+    <div className="card-reveal px-3.5 py-2.5">
+      <div className="flex min-w-0 items-center gap-2">
+        <LoaderCircle
+          aria-hidden
+          className="size-4 shrink-0 animate-spin text-fg-secondary motion-reduce:animate-none"
+        />
+        <Preview message={entry} />
+      </div>
+      <div className="mt-1 flex flex-wrap items-center gap-x-1 gap-y-1">
+        <span className="mr-auto pl-6 text-balance text-meta text-fg-secondary" role="status">
+          {stopping ? "尚未确认撤回，消息仍可能送达" : statusLabels[interjection.phase]}
+        </span>
+        {(waiting || interjection.phase === "reserved") && (
+          <div className={`ml-auto flex items-center gap-1 ${mobile ? "py-1" : ""}`}>
+            {waiting && (
+              <button
+                type="button"
+                onClick={() => void changeInsert(conversationId, id, false)}
+                className={`${action} ${button} ${neutral}`}
+              >
+                <Undo2 className="size-3.5" aria-hidden />
+                改回排队
+              </button>
+            )}
+            {!stopping && (
+              <button
+                type="button"
+                onClick={() => void changeInsert(conversationId, id, true)}
+                title="中断当前任务及其子任务，立即发送这条消息"
+                className={`${action} ${button} ${warning} bg-red-500/10 hover:bg-red-500/15 active:bg-red-500/20`}
+              >
+                <Zap className="size-3.5" aria-hidden />
+                强制插入
+              </button>
+            )}
+          </div>
+        )}
+      </div>
+      {entry.insertError && (
+        <p role="alert" className={`mt-1 break-words text-meta ${warning}`}>
+          {entry.insertError}
+        </p>
+      )}
+    </div>
+  );
 }
 
-/**
- * 输入区上方的发送队列：任务运行期间排好的消息，当前这一轮自然结束后依次自动发出。
- *
- * 队列的规则与暂停语义见 `agentQueueStore` 顶部注释；这里只负责把它**说清楚**——
- * 用户必须一眼看出「这些话还没发、什么时候发、为什么停了、怎么办」。
- */
+/** 插话单独置顶，始终可见。长队列只滚动消息列表，给输入框和对话留空间。 */
 export default function AgentQueueTray({ conversationId, mobile = false, onPulledBack }: Props) {
   const items = useAgentQueueStore((s) =>
     conversationId ? (s.items[conversationId] ?? EMPTY_QUEUE) : EMPTY_QUEUE,
   );
-  const paused = useAgentQueueStore((s) =>
-    conversationId ? s.paused[conversationId] : undefined,
-  );
+  const paused = useAgentQueueStore((s) => (conversationId ? s.paused[conversationId] : undefined));
+  const [collapsedFor, setCollapsedFor] = useState<string | null>(null);
   if (!conversationId || items.length === 0) return null;
 
   const store = useAgentQueueStore.getState();
-  // 触控目标 ≥44px；桌面指针精确，行可以紧凑。
-  const iconButton = mobile
-    ? "h-11 w-11 active:bg-state-mid/70"
-    : "h-8 w-8 hover:bg-state-mid/60 active:bg-state-mid";
+  const pending = items.find((m) => m.interjection);
+  const queued = pending ? items.filter((m) => m !== pending) : items;
+  const collapsed = collapsedFor === conversationId && !paused;
+  const iconButton = `${action} ${neutral} ${mobile ? "hit-area size-8" : "size-7"}`;
+  const textButton = `${action} ${mobile ? "hit-area h-8 px-2.5" : "h-7 px-2.5"}`;
 
   return (
     <section
       aria-label="待发送队列"
-      className="mb-2 min-w-0 overflow-hidden rounded-xl border border-edge/70 bg-surface-raised/50"
+      className="mb-2 min-w-0 rounded-2xl bg-fill-soft [&:has(+.agent-input)]:-mb-5 [&:has(+.agent-input)]:pb-5"
     >
+      {pending && <PendingRow entry={pending} mobile={mobile} stopping={!!paused} />}
       {paused ? (
         <div
           role="status"
-          className="flex min-w-0 items-center gap-2 border-b border-amber-800/40 bg-amber-950/50 px-3 py-1.5 text-meta text-amber-200"
+          className="flex flex-wrap items-center gap-x-1 gap-y-1 border-b border-field-edge px-3 py-2"
         >
-          <span className="min-w-0 flex-1 leading-relaxed">{queuePauseText(paused)}</span>
-          <button
-            type="button"
-            onClick={() => store.resume(conversationId)}
-            className={`shrink-0 rounded-md px-2 font-medium text-amber-100 pressable hover:bg-amber-900/40 ${
-              mobile ? "h-11" : "h-7"
-            }`}
-          >
-            继续发送
-          </button>
-          <button
-            type="button"
-            onClick={() => store.clear(conversationId)}
-            className={`shrink-0 rounded-md px-2 text-amber-300/80 pressable hover:bg-amber-900/40 ${
-              mobile ? "h-11" : "h-7"
-            }`}
-          >
-            清空
-          </button>
+          <PauseCircle aria-hidden className="mr-1 size-4 shrink-0 text-fg-secondary" />
+          <span className="mr-auto min-w-0 flex-1 basis-32 break-words text-meta text-fg-secondary">
+            {queuePauseText(paused)}
+          </span>
+          {!pending && (
+            <div className="ml-auto flex gap-1">
+              <button
+                type="button"
+                onClick={() => store.resume(conversationId)}
+                className={`${textButton} bg-fg text-surface`}
+              >
+                继续发送
+              </button>
+              <button
+                type="button"
+                onClick={() => store.clear(conversationId)}
+                className={`${textButton} ${neutral}`}
+              >
+                清空
+              </button>
+            </div>
+          )}
         </div>
       ) : (
-        <div className="flex items-center gap-2 px-3 pt-1.5 text-caption text-fg-secondary">
-          <span className="font-medium text-fg-secondary">待发送 {items.length} 条</span>
-          <span className="min-w-0 truncate">当前任务完成后依次发出</span>
-        </div>
+        queued.length > 0 && (
+          <button
+            type="button"
+            aria-expanded={!collapsed}
+            onClick={() => setCollapsedFor(collapsed ? null : conversationId)}
+            className={`flex w-full items-center gap-2 px-3.5 text-meta text-fg-secondary hover:text-fg ${pending ? "border-t border-field-edge" : ""} ${mobile ? "py-3" : "py-2.5"}`}
+          >
+            <ListOrdered className="size-4 shrink-0" aria-hidden />
+            <span className="shrink-0 font-medium text-fg">
+              待发送{" "}
+              <span className="inline-flex min-w-4 justify-center rounded-full bg-fill px-1 text-caption tabular-nums">
+                {queued.length}
+              </span>{" "}
+              <span className="sr-only">条</span>
+            </span>
+            <span className="min-w-0 truncate text-caption">当前任务完成后依次发出</span>
+            <ChevronDown
+              aria-hidden
+              className={`ml-auto size-4 shrink-0 motion-safe:transition-transform ${collapsed ? "-rotate-90" : ""}`}
+            />
+          </button>
+        )
       )}
-      <ul className="min-w-0 divide-y divide-edge/40">
-        {items.map((message, index) => {
-          const extra = attachmentCount(message);
-          return (
-            <li
-              key={message.id}
-              className="card-reveal flex min-w-0 items-center gap-1 pl-3 pr-1"
-            >
-              <span
-                aria-hidden="true"
-                className="w-4 shrink-0 text-center text-caption tabular-nums text-fg-tertiary"
-              >
-                {index + 1}
-              </span>
-              <span
-                className={`min-w-0 flex-1 truncate text-read text-fg ${
-                  mobile ? "py-3" : "py-1.5"
-                }`}
-                title={message.draft.text || undefined}
-              >
-                {previewOf(message)}
-              </span>
-              {extra > 0 && (
-                <span className="flex shrink-0 items-center gap-0.5 text-caption text-fg-secondary">
-                  <Paperclip aria-hidden="true" className="h-3 w-3" />
-                  {extra}
+      {!collapsed && queued.length > 0 && (
+        <ul className="mx-3 max-h-[min(24dvh,12rem)] overflow-y-auto overscroll-contain border-t border-field-edge py-1">
+          {queued.map((message, index) => (
+            <li key={message.id} className="card-reveal">
+              <div className={`flex min-w-0 items-center gap-2 ${mobile ? "py-1.5" : "py-1"}`}>
+                <span
+                  aria-hidden
+                  className="w-4 shrink-0 text-center text-meta tabular-nums text-fg-tertiary"
+                >
+                  {index + 1}
                 </span>
+                <Preview message={message} />
+                <div className={`flex shrink-0 items-center ${mobile ? "gap-3" : "gap-0.5"}`}>
+                  {!paused && !pending && (
+                    <button
+                      type="button"
+                      aria-label={`插入第 ${index + 1} 条`}
+                      title="当前操作完成后立即插入"
+                      onClick={() => void store.insert(conversationId, message.id)}
+                      className={`${textButton} bg-surface text-fg shadow-xs hover:bg-surface-raised active:bg-fill-strong`}
+                    >
+                      <CornerDownLeft className="size-3.5" aria-hidden />
+                      插入
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    aria-label={`取回第 ${index + 1} 条到输入框编辑`}
+                    title="取回到输入框编辑"
+                    onClick={() => {
+                      if (store.pullBack(conversationId, message.id)) onPulledBack?.();
+                    }}
+                    className={iconButton}
+                  >
+                    <Pencil aria-hidden className="size-3.5" />
+                  </button>
+                  <button
+                    type="button"
+                    aria-label={`移除第 ${index + 1} 条`}
+                    title="移除"
+                    onClick={() => store.remove(conversationId, message.id)}
+                    className={iconButton}
+                  >
+                    <X aria-hidden className="size-4" />
+                  </button>
+                </div>
+              </div>
+              {message.insertError && (
+                <p role="alert" className={`pb-2 pl-6 text-meta ${warning}`}>
+                  未插入，仍在队列中。{message.insertError}
+                </p>
               )}
-              <button
-                type="button"
-                aria-label={`取回第 ${index + 1} 条到输入框编辑`}
-                title="取回到输入框编辑"
-                onClick={() => {
-                  if (store.pullBack(conversationId, message.id)) onPulledBack?.();
-                }}
-                className={`flex shrink-0 items-center justify-center rounded-lg text-fg-secondary transition-transform duration-100 hover:text-fg ${iconButton}`}
-              >
-                <Pencil aria-hidden="true" className="h-3.5 w-3.5" />
-              </button>
-              <button
-                type="button"
-                aria-label={`移除第 ${index + 1} 条`}
-                title="移除"
-                onClick={() => store.remove(conversationId, message.id)}
-                className={`flex shrink-0 items-center justify-center rounded-lg text-fg-secondary transition-transform duration-100 hover:text-red-300 ${iconButton}`}
-              >
-                <X aria-hidden="true" className="h-4 w-4" />
-              </button>
             </li>
-          );
-        })}
-      </ul>
+          ))}
+        </ul>
+      )}
     </section>
   );
 }

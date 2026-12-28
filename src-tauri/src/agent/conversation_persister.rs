@@ -20,6 +20,11 @@ pub use crate::conversation_rows::COMPACTION_CARD_PREFIX;
 /// 的回合边界判定）——改这里必须同步那两处。
 pub const ROLE_NOTICE: &str = "notice";
 
+/// 只约束这次新输入，历史重放仍由后续任务自己的模型决定是否附图。
+pub(super) fn image_paths_only_this_turn(user_input: Option<&serde_json::Value>) -> bool {
+    user_input.is_some_and(|input| input["imagePathsOnlyThisTurn"] == true)
+}
+
 /// 这一轮 prompt 是谁产生的 —— 决定它落库时的 role，也就是它在会话里的身份。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum PromptOrigin {
@@ -134,7 +139,11 @@ impl ConversationPersister {
                     serde_json::to_string(paths).ok()
                 }
             });
-            // 展示协议只有前端的一份 compose/validate；后端原样持久化，模型仍读 content。
+            // 普通开轮、插话共用此处。历史和前端回执保留快照，但当前任务的每一次
+            // 模型请求（含重试、压缩）只看到正文中的原件路径。写库失败也不能放宽。
+            if image_paths_only_this_turn(user_input) {
+                messages[idx].image_paths = None;
+            }
             let user_input_json = user_input
                 .filter(|_| self.prompt_origin.is_user_input())
                 .and_then(|input| serde_json::to_string(input).ok());
@@ -472,6 +481,46 @@ mod tests {
             .expect("rollback");
         persister.end_turn(&anchor, TurnState::Completed);
         assert!(db.load_messages(&conv.id).expect("load").is_empty());
+    }
+
+    #[test]
+    fn paths_only_this_turn_keeps_cached_images_out_of_requests_even_if_saving_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("cached-images.db");
+        let db = std::sync::Arc::new(ConversationDb::new(&path).unwrap());
+        let conv = db.create_conversation("conn", "仅路径").unwrap();
+        let persister = ConversationPersister::new(db.clone(), conv.id.clone());
+        let input = serde_json::json!({
+            "imageOriginalPaths": ["/tmp/a.png"], "imagePathsOnlyThisTurn": true
+        });
+        let with_image = || {
+            let mut msg = LlmMessage::user("[image] 图片 1：本机原始路径：/tmp/a.png");
+            msg.image_paths = Some(vec!["conv/cache.webp".into()]);
+            msg
+        };
+        let mut messages = [with_image(), LlmMessage::assistant("收到"), with_image()];
+        persister.begin_turn(&mut messages, Some(&input)).unwrap();
+        assert!(messages[0].image_paths.is_some());
+        let rows = db.load_messages(&conv.id).unwrap();
+        assert_eq!(
+            rows[0].image_paths_json.as_deref(),
+            Some(r#"["conv/cache.webp"]"#)
+        );
+        assert!(
+            messages[2].image_paths.is_none(),
+            "重载历史不能改变执行中的请求"
+        );
+
+        rusqlite::Connection::open(path)
+            .unwrap()
+            .execute_batch(
+                "CREATE TRIGGER reject_insert BEFORE INSERT ON messages
+                BEGIN SELECT RAISE(ABORT, 'write failed'); END;",
+            )
+            .unwrap();
+        let mut retry = [with_image()];
+        assert!(persister.begin_turn(&mut retry, Some(&input)).is_none());
+        assert!(retry[0].image_paths.is_none());
     }
 
     #[test]

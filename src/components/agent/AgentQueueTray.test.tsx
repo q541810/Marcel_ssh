@@ -83,6 +83,22 @@ describe('AgentQueueTray', () => {
     expect(useAgentQueueStore.getState().items[CONV].map((m) => m.draft.text)).toEqual(['乙']);
   });
 
+  it.each([false, true])('折叠普通队列后仍能看到等待中的话和强制入口 mobile=%s', async (mobile) => {
+    enqueue('普通任务');
+    enqueue('请优先检查日志');
+    const [first, second] = useAgentQueueStore.getState().items[CONV];
+    useAgentQueueStore.setState({ items: { [CONV]: [
+      first, { ...second, interjection: { taskId: 't', requestId: 'r', phase: 'waiting' } },
+    ] } });
+    await render({ mobile });
+    await act(async () => container.querySelector<HTMLButtonElement>('button[aria-expanded]')!.click());
+    expect(container.textContent).not.toContain('普通任务');
+    expect(container.textContent).toContain('请优先检查日志');
+    expect(container.textContent).toContain('强制插入会中断任务');
+    expect(container.textContent).toContain('改回排队');
+    expect(container.querySelector('[title^="中断当前任务"]')?.textContent).toBe('强制插入');
+  });
+
   it('取回按钮把内容放回输入草稿并通知宿主聚焦', async () => {
     enqueue('要改的话');
     const onPulledBack = vi.fn();

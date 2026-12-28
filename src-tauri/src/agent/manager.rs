@@ -128,7 +128,7 @@ pub struct AgentSpec {
     /// （落库 role，见 [`PromptOrigin`]）与「算不算用户输入」（自动继续的预算
     /// 只由用户输入重置）。主任务由 IPC 给，子任务恒为用户输入。
     pub prompt_origin: PromptOrigin,
-    /// 用户输入与文本附件的展示快照，仅保存到本轮 user 行，不参与模型消息拼装。
+    /// 本轮用户输入的展示快照和图片仅发路径的约定。模型正文仍取自 prompt。
     pub user_input: Option<serde_json::Value>,
     /// 审批语义覆盖：`None` = 跟随自身 `mode`（Plan 模式默认与 Auto 一样不弹
     /// 人审，除非设置了 `plan_mode_requires_approval`）；`Some(Auto)` = 命令执行
@@ -320,8 +320,8 @@ pub(crate) fn collect_descendant_tasks(
 
 /// 停止一个任务及其全部后代 —— **「点停止」的唯一实现**。
 ///
-/// 两个触发入口共用它，保证两条路径上的停止语义逐项一致：
-/// - `agent_stop_task` 命令（用户点停止按钮）；
+/// 以下入口共用它，保证停止语义逐项一致：
+/// - 用户点停止按钮或强制插入；
 /// - SSH 会话断开观察者（见 [`stop_tasks_for_disconnected_session`]）。
 ///
 /// 一次停止含四件事：任务收成 `Cancelled`（吸收态、幂等）、解除挂起的审批 /
@@ -907,6 +907,7 @@ impl AgentManager {
                 parent_history_upto,
                 failure: None,
                 handed_back: false,
+                interjection: super::interjection::InterjectionSlot::new(resolved.config.vision),
             };
             let mut tasks = self.state.agent_tasks.write();
             // 子工具的准备/组装可能跨过父任务的停止。与级联停止共用同一把锁，
@@ -1760,6 +1761,7 @@ mod tests {
             parent_history_upto: None,
             failure: None,
             handed_back: false,
+            interjection: Default::default(),
         }
     }
 

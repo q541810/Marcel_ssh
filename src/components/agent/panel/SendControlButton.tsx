@@ -1,19 +1,22 @@
 import { ArrowUp, Loader2, Square, X } from 'lucide-react';
+import { QueueSendActions } from '../QueueSendActions';
 
 type SendControlButtonProps = {
   isRunning: boolean;
   isStopping?: boolean;
   isCompacting: boolean;
   disabled: boolean;
-  /** 任务运行中且输入区有内容：在停止键旁多出「加入队列」键。 */
+  /** 任务运行中且有输入时，在停止键旁显示插入和排队。 */
   canQueue?: boolean;
   onSend: () => void;
+  onInsert?: () => void;
+  conversationId?: string | null;
   onStop: () => void;
   onCancelCompaction: () => void;
 };
 
-/** 发送 / 停止 / 取消压缩 三态按钮（右下角），运行中有输入时旁边多一个「加入队列」。
- *  三态：任务运行中 = 停止（红）；正在压缩上下文 = 取消压缩（紫，
+/** 发送 / 停止 / 取消压缩 三态按钮（右下角）。
+ *  三态：任务运行中 = 停止；正在压缩上下文 = 取消压缩（紫，
  *  压缩不能暂停，这是它唯一的出路）；否则 = 发送。
  *  压缩时发送键不能只是「禁用」：那会让用户干等几十秒。
  *
@@ -27,6 +30,8 @@ export function SendControlButton({
   disabled,
   canQueue = false,
   onSend,
+  onInsert,
+  conversationId,
   onStop,
   onCancelCompaction,
 }: SendControlButtonProps) {
@@ -46,7 +51,7 @@ export function SendControlButton({
               flex-shrink-0 w-8 h-8 mr-0.5 flex items-center justify-center rounded-lg transition-colors duration-120 pressable
               ${
                 isRunning
-                  ? "bg-red-600 hover:bg-red-500 text-white"
+                  ? "!rounded-full bg-fill-soft text-fg hover:bg-fill"
                   : isCompacting
                     ? "bg-violet-600 hover:bg-violet-500 text-white"
                     : "bg-indigo-600 hover:bg-indigo-500 text-white disabled:bg-state-mid disabled:text-fg-tertiary disabled:cursor-not-allowed"
@@ -59,7 +64,7 @@ export function SendControlButton({
         isStopping ? (
           <Loader2 size={16} className="animate-spin motion-reduce:animate-none" />
         ) : (
-          <Square size={16} className="fill-current" />
+          <Square size={13} className="fill-current" />
         )
       ) : isCompacting ? (
         <X size={16} strokeWidth={1.5} />
@@ -68,15 +73,11 @@ export function SendControlButton({
       )}
     </button>
     {isRunning && canQueue && (
-      <button
-        type="button"
-        onClick={onSend}
-        className="flex-shrink-0 w-8 h-8 mr-0.5 flex items-center justify-center rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white transition-colors duration-120 pressable"
-        title="加入队列（当前任务完成后自动发送）"
-        aria-label="加入队列"
-      >
-        <ArrowUp size={18} strokeWidth={1.5} />
-      </button>
+      <QueueSendActions
+        conversationId={conversationId}
+        onSend={onSend}
+        onInsert={isStopping ? undefined : onInsert}
+      />
     )}
     </>
   );

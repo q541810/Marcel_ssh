@@ -672,7 +672,7 @@ export const useAgentDraftStore = create<AgentDraftState>((set, get) => ({
       id: crypto.randomUUID(),
       draftKey: key,
       items,
-      ...buildDraftPayload(draft.text, items, draft.skills),
+      ...buildDraftPayload(draft.text, items, draft.skills, visionEnabled),
     };
     snapshots.set(snapshot.id, snapshot);
     for (const item of items) {

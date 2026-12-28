@@ -40,6 +40,7 @@ import {
 import { createDefaultStreamHandler } from './storeStreamAdapter';
 import { storedMessageToAgentMessage, clearIntermediateReasoning } from './messageConversion';
 import { onTurnFinished } from './jobWake';
+import { applyInterjection } from './agentQueueStore';
 import * as tauri from '@/lib/tauri';
 
 // ---------------------------------------------------------------------------
@@ -361,6 +362,7 @@ export async function attachStreamListener(taskId: string, conversationId: strin
   const fn = await listen<LlmStreamEvent | ToolResultPayload>(
     `agent://stream/${taskId}`,
     (event) => {
+      if (disposed) return;
       const ev = event.payload;
 
       if (isToolResultPayload(ev)) {
@@ -442,6 +444,15 @@ export async function attachStreamListener(taskId: string, conversationId: strin
         return;
       }
 
+      if (ev.type === 'interjectionApplied') {
+        // 先把旧气泡的最后一个字和工具输出刷完，下一段 delta 必须新开气泡。
+        applyInterjection(conversationId, taskId, ev, () => {
+          settleComposing(handler, conversationId);
+          cleanupStreamState(taskId);
+        });
+        return;
+      }
+
       if (hasEventType(ev, 'done')) {
         settleComposing(handler, conversationId);
         handleDone(handler, taskId, conversationId, loadingAssistantId);
@@ -450,7 +461,8 @@ export async function attachStreamListener(taskId: string, conversationId: strin
         return;
       }
 
-      if (hasEventType(ev, 'cancelled')) {
+      if (ev.type === 'interjectionForced' || hasEventType(ev, 'cancelled')) {
+        if (ev.type === 'interjectionForced') applyInterjection(conversationId, taskId, ev);
         settleComposing(handler, conversationId);
         // 取消终止（后端取消路径）：**不能**走 handleDone——那会把在飞的工具
         // 卡片当成"没跑完的调用"删掉、把回合写成 completed 进而折叠。

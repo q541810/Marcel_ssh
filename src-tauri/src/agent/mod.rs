@@ -6,6 +6,7 @@ pub mod context;
 pub mod conversation;
 pub mod conversation_persister;
 pub mod interaction;
+pub(crate) mod interjection;
 pub mod jev_approval;
 pub mod manager;
 pub(crate) mod message_images;

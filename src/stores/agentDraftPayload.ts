@@ -1,4 +1,5 @@
-import type { ImagePayload } from "@/lib/imageAttach";
+import { blobToDataUrl, MAX_ATTACH_IMAGES, type ImagePayload } from "@/lib/imageAttach";
+import { composeUserInput, validateUserInput } from "@/lib/userInput";
 import type { UserInputMetadata, UserSkillRef, UserTextAttachment } from "@/lib/types";
 
 export interface AttachmentItem {
@@ -18,6 +19,25 @@ export interface AttachmentItem {
   persistedPath?: string;
 }
 
+/** 直发、出队和运行中插话必须使用相同的正文、附件与校验口径。 */
+export function prepareAgentInput(text: string, metadata: UserInputMetadata | undefined, imageCount: number) {
+  const prompt = metadata ? composeUserInput(metadata) : text;
+  const userInput = validateUserInput(prompt, metadata, imageCount);
+  if (metadata && !userInput) throw new Error("附件内容无效，请检查后重新发送");
+  if (imageCount > MAX_ATTACH_IMAGES) {
+    throw new Error(`最多可发送 ${MAX_ATTACH_IMAGES} 张图片，请移除多余图片`);
+  }
+  return { prompt, userInput };
+}
+
+export async function encodeAgentImages(images: Array<Blob | string>): Promise<string[]> {
+  const dataUrls: string[] = [];
+  for (const image of images) {
+    dataUrls.push(typeof image === "string" ? image : await blobToDataUrl(image));
+  }
+  return dataUrls;
+}
+
 /**
  * 直发和排队共用的纯数据，不持有预览 URL 或在途发送锁。
  * 队列持有旧缓存直到出队成功交给 startTask 替换，或删除条目时自行回收。
@@ -35,6 +55,7 @@ export function buildDraftPayload(
   text: string,
   items: readonly AttachmentItem[],
   skills: readonly UserSkillRef[],
+  visionEnabled: boolean,
 ): DetachedDraft {
   const textAttachments = items
     .filter((item) => item.kind === "text")
@@ -64,6 +85,8 @@ export function buildDraftPayload(
       text,
       textAttachments,
       ...(imageOriginalPaths.some(Boolean) ? { imageOriginalPaths } : {}),
+      // 接手插话的任务或出队时的模型可能支持视觉，但不能扩大输入区已承诺的发送范围。
+      ...(!visionEnabled && images.length ? { imagePathsOnlyThisTurn: true } : {}),
       ...(skillRefs.length ? { skills: skillRefs } : {}),
     },
   };

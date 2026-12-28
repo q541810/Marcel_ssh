@@ -36,6 +36,7 @@ const native = vi.hoisted(() => ({
   deleteImage: vi.fn(),
   saveImages: vi.fn(),
   startTask: vi.fn(),
+  requestInterjection: vi.fn(),
   loadFullActiveMessages: vi.fn(),
   loadEarlierMessages: vi.fn(),
   truncate: vi.fn(),
@@ -53,6 +54,7 @@ vi.mock("@/lib/tauri", () => ({
   agentDeleteMessageImage: native.deleteImage,
   agentSaveMessageImages: native.saveImages,
   agentStartTask: native.startTask,
+  agentRequestInterjection: native.requestInterjection,
   // 发任务前补齐完整活跃段；这些用例的会话没有落库历史。
   agentLoadFullActiveMessages: native.loadFullActiveMessages,
   agentLoadEarlierMessages: native.loadEarlierMessages,
@@ -682,7 +684,9 @@ describe.each([
     const [, prompt, , , history, , , , metadata] = native.startTask.mock.calls[0];
     expect(prompt.split(path)).toHaveLength(2);
     expect(prompt).not.toContain("sent/image.webp");
-    expect(metadata).toEqual({ version: 1, text: "", textAttachments: [], imageOriginalPaths: [path] });
+    expect(metadata).toEqual({
+      version: 1, text: "", textAttachments: [], imageOriginalPaths: [path], imagePathsOnlyThisTurn: true,
+    });
     expect(history.entries.at(-2).message).toMatchObject({
       content: prompt, imagePaths: [`${CONVERSATION}/sent/image.webp`],
     });
@@ -707,8 +711,36 @@ describe.each([
     await click("发送");
     await act(async () => vi.waitFor(() => expect(native.startTask).toHaveBeenCalledTimes(2)));
     expect(native.startTask.mock.calls[1][1]).toBe(prompt);
+    expect(native.startTask.mock.calls[1][8]).not.toHaveProperty("imagePathsOnlyThisTurn");
     expect(native.saveImages.mock.calls[1][2]).toEqual([IMAGE_DATA]);
     expect(native.deleteImage).not.toHaveBeenCalledWith(path);
+  });
+
+  it.each(["插入", "加入队列"])("改选无视觉模型后点%s，插话仍遵守输入区的仅路径提示", async (action) => {
+    const path = filePath("desktop", "screen.png");
+    native.requestInterjection.mockResolvedValueOnce(true);
+    startRunning();
+    await mount(Host);
+    await chooseFiles([path]);
+    await waitForReady(1);
+    await act(async () => setVision(false));
+    expect(host.textContent).toContain("仅发送本机路径");
+    await click(action);
+    if (action === "加入队列") {
+      await act(async () => setVision(true));
+      expect(host.textContent).toContain("图片仅发路径");
+      await click("插入第 1 条");
+    }
+    await act(async () => vi.waitFor(() => expect(native.requestInterjection).toHaveBeenCalledOnce()));
+    const [request] = native.requestInterjection.mock.calls[0];
+    expect(request).toMatchObject({
+      taskId: "running",
+      userInput: { imageOriginalPaths: [path], imagePathsOnlyThisTurn: true },
+    });
+    expect(request.prompt).toContain(path);
+    expect(request.imagesBase64).toHaveLength(1); // 本机保存历史快照
+    expect(host.textContent).toContain("图片仅发路径");
+    expect(native.startTask).not.toHaveBeenCalled();
   });
 
   it("排队后切到无视觉模型，路径随快照出队，不暂停也不重读原件", async () => {

@@ -31,6 +31,15 @@ pub enum StreamEvent {
     /// 为它落了「已中断」的 tool 行），`completed` 还会让回合折叠成立即把过程收成
     /// 一行控制条（过程卡片从界面上消失，而模型侧其实仍看得到）。
     Cancelled,
+    /// 已落库的插话。正文和展示元数据直接复用前端保留的快照。
+    InterjectionApplied {
+        request_id: String,
+        db_id: String,
+        timestamp: String,
+        image_paths: Vec<String>,
+    },
+    /// 与取消相同的终态，只有发起强制插入的那条消息可以继续发送。
+    InterjectionForced { request_id: String },
     /// 子 agent 用 `hand_back` 把情况交回主 agent：这一轮**以交回收尾**——任务没做完，
     /// 等主 agent 用 `continue_id` 续派（不是自然结束、不是取消、不是失败）。
     ///

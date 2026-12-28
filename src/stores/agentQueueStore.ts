@@ -7,21 +7,24 @@
  * 用户切到别的对话/标签后，这条队列照样按时发出。
  *
  * 规矩（改动前先读）：
- * 1. **只在回合「自然结束」（completed）后自动发下一条。** 用户点了停止、任务出错、连接断开
+ * 1. **普通队列只在回合「自然结束」（completed）后自动发下一条。** 用户点了停止、任务出错、连接断开
  *    都意味着「这条路走不通/用户想改主意」，此时自动灌入排好的话是在替用户做决定——
  *    改为**暂停**，条目原样保留，由用户在队列条上点「继续」或清掉。
- * 2. **同一会话 FIFO。** 队列非空且未暂停时，新消息哪怕恰好撞上空窗也进队尾，不插队。
+ * 2. **同一会话 FIFO。** 只有手动选择的那条可以插入。普通插话在原任务内写入，
+ *    强制插入凭匹配的终态回执开新任务。停止、断连或旧请求均不能授权重开。
  * 3. **出队先摘后发**：发送失败（没写进对话）放回队首并暂停，绝不静默丢用户写的话；
  *    失败发生在 `start_task` 阶段（消息已进对话）视为已发出。
- * 4. 模式取**发出那一刻**的当前模式、模型取会话当前设置（排队期间用户改了就按新的来），
- *    与「现在发」一致，不在入队时冻结。
+ * 4. 新开任务时读取当下的模式和模型。插入现有任务时沿用它正在使用的模式和模型。
  * 5. 只存内存：应用重启后队列清空（图片动辄数 MB，且重启后连接也要重连，续发没有意义）。
  *    入队时给过用户的承诺只有「这一轮结束后发」，不是「无论如何都发」。
  */
 
 import { create } from "zustand";
 import { deletePersistedImagePaths } from "@/lib/imageAttach";
-import { agentDeleteMessageImage } from "@/lib/tauri";
+import { agentChangeInterjection, agentDeleteMessageImage, agentRequestInterjection } from "@/lib/tauri";
+import type { AgentTask, LlmStreamEvent } from "@/lib/types";
+import { encodeAgentImages, prepareAgentInput } from "./agentDraftPayload";
+import { resetAutoContinues } from "./wakeBudget";
 import { getErrorMessage, parseAppError } from "@/lib/errors";
 import { isTaskBusy } from "@/lib/agentStatus";
 import {
@@ -43,6 +46,12 @@ export type QueuePauseReason =
   | { kind: "disconnected" }
   | { kind: "startFailed"; detail: string };
 
+interface Interjection {
+  taskId: string;
+  requestId: string;
+  phase: "preparing" | "waiting" | "reserved" | "withdrawing" | "forcing" | "forced";
+}
+
 export interface QueuedMessage {
   id: string;
   conversationId: string;
@@ -52,6 +61,8 @@ export interface QueuedMessage {
   connectionId?: string;
   draft: DetachedDraft;
   createdAt: number;
+  interjection?: Interjection;
+  insertError?: string;
 }
 
 /** 暂停横幅的文案（桌面与移动端共用）。 */
@@ -72,7 +83,9 @@ interface QueueState {
   items: Record<string, QueuedMessage[]>;
   paused: Record<string, QueuePauseReason>;
   /** 入队；已满返回 false（调用方须把草稿放回去）。 */
-  enqueue: (message: Omit<QueuedMessage, "id" | "createdAt">) => boolean;
+  enqueue: (message: Omit<QueuedMessage, "id" | "createdAt" | "interjection" | "insertError">, insert?: boolean) => boolean;
+  insert: (conversationId: string, id: string) => Promise<void>;
+  changeInsert: (conversationId: string, id: string, force: boolean) => Promise<void>;
   /** 删掉一条并回收它的落盘图片。 */
   remove: (conversationId: string, id: string) => void;
   /** 清空整个会话的队列（并回收落盘图片、解除暂停）。 */
@@ -121,7 +134,7 @@ function pauseQueue(conversationId: string, reason: QueuePauseReason): void {
 export const useAgentQueueStore = create<QueueState>((set, get) => ({
   items: {},
   paused: {},
-  enqueue: (message) => {
+  enqueue: (message, insert) => {
     const list = get().items[message.conversationId] ?? EMPTY_QUEUE;
     if (list.length >= MAX_QUEUED_MESSAGES) return false;
     const entry: QueuedMessage = {
@@ -130,11 +143,14 @@ export const useAgentQueueStore = create<QueueState>((set, get) => ({
       createdAt: Date.now(),
     };
     setItems(message.conversationId, (current) => [...current, entry]);
+    if (insert) void get().insert(message.conversationId, entry.id);
     return true;
   },
+  insert: requestInsert,
+  changeInsert,
   remove: (conversationId, id) => {
     const target = get().items[conversationId]?.find((m) => m.id === id);
-    if (!target) return;
+    if (!target || target.interjection) return;
     setItems(conversationId, (list) => list.filter((m) => m.id !== id));
     reclaimImages([target]);
   },
@@ -146,7 +162,7 @@ export const useAgentQueueStore = create<QueueState>((set, get) => ({
   },
   pullBack: (conversationId, id) => {
     const target = get().items[conversationId]?.find((m) => m.id === id);
-    if (!target) return false;
+    if (!target || target.interjection) return false;
     // 落盘图的所有权随之回到草稿（草稿资源会在发送成功后回收），这里只摘条目、不删文件。
     setItems(conversationId, (list) => list.filter((m) => m.id !== id));
     useAgentDraftStore
@@ -164,6 +180,161 @@ export const useAgentQueueStore = create<QueueState>((set, get) => ({
     void drainQueue(conversationId);
   },
 }));
+
+// ── 插话 ────────────────────────────────────────────────────────────────
+
+function pendingFor(conversationId: string, taskId: string, requestId?: string) {
+  return useAgentQueueStore.getState().items[conversationId]?.find(({ interjection: p }) =>
+    p?.taskId === taskId && (requestId === undefined || p.requestId === requestId),
+  );
+}
+
+function updateInsert(message: QueuedMessage, interjection?: Interjection, insertError?: string) {
+  // 对象身份同时校验了请求和阶段。较晚到达的命令响应不能覆盖已消费/撤销的消息。
+  setItems(message.conversationId, (list) =>
+    list.map((m) => m === message ? { ...m, interjection, insertError } : m),
+  );
+}
+
+function promote(message: QueuedMessage) {
+  setItems(message.conversationId, (list) => [
+    { ...message, interjection: undefined, insertError: undefined },
+    ...list.filter((m) => m.id !== message.id),
+  ]);
+}
+
+function waitForRegistration(taskId: string) {
+  const task = useTaskStore.getState().tasks[taskId];
+  if (!task?.starting || task.stopRequested || !isTaskBusy(task.status)) return;
+  return new Promise<void>((resolve) => {
+    const unsubscribe = useTaskStore.subscribe(({ tasks }) => {
+      if (tasks[taskId]?.starting && isTaskBusy(tasks[taskId].status) && !tasks[taskId].stopRequested) return;
+      unsubscribe();
+      resolve();
+    });
+  });
+}
+
+async function requestInsert(conversationId: string, id: string) {
+  const { items, paused } = useAgentQueueStore.getState();
+  const list = items[conversationId];
+  const message = list?.find((m) => m.id === id);
+  if (!message || paused[conversationId] || list.some((m) => m.interjection)) return;
+  const task = Object.values(useTaskStore.getState().tasks).find((t) =>
+    t.conversationId === conversationId && !t.parentTaskId && t.sessionId && isTaskBusy(t.status),
+  );
+  if (!task) {
+    promote(message);
+    void drainQueue(conversationId);
+    return;
+  }
+  if (task.stopRequested) {
+    pauseQueue(conversationId, { kind: "stopped" });
+    return;
+  }
+  const taskId = task.id;
+  const requestId = crypto.randomUUID();
+  const pending: Interjection = { requestId, taskId, phase: "preparing" };
+  updateInsert(message, pending);
+  const current = () => pendingFor(conversationId, taskId, requestId);
+  try {
+    if (task.localOnly) throw new Error("本地模拟任务仅支持排队");
+    const { draft } = message;
+    const input = prepareAgentInput(draft.text, draftUserInput(draft), draft.images.length);
+    const imagesBase64 = await encodeAgentImages(draftImageArgs(draft)[0]);
+    await waitForRegistration(taskId);
+    const running = useTaskStore.getState().tasks[taskId];
+    const ready = current();
+    if (!ready || !running || !isTaskBusy(running.status)) return;
+    if (running.stopRequested) {
+      updateInsert(ready);
+      return;
+    }
+    const accepted = await agentRequestInterjection({
+      taskId, conversationId, requestId, ...input, imagesBase64,
+    });
+    // 任务已在收尾时让终态订阅接手，不能抢先开新一轮。
+    const entry = current();
+    if (entry && accepted) {
+      updateInsert(entry, { ...pending, phase: "waiting" });
+      if (useTaskStore.getState().tasks[taskId]?.stopRequested) {
+        await changeInsert(conversationId, id, false);
+      }
+    }
+  } catch (error) {
+    const entry = current();
+    if (entry) updateInsert(entry, undefined, getErrorMessage(error));
+  }
+}
+
+async function changeInsert(conversationId: string, id: string, force: boolean) {
+  const entry = useAgentQueueStore.getState().items[conversationId]?.find((m) => m.id === id);
+  const pending = entry?.interjection;
+  if (!entry || !pending || (pending.phase !== "waiting" && !(force && pending.phase === "reserved"))) return;
+  const { taskId, requestId } = pending;
+  if (force && useTaskStore.getState().tasks[taskId]?.stopRequested) return;
+  updateInsert(entry, { ...pending, phase: force ? "forcing" : "withdrawing" });
+  try {
+    const withdrawn = await agentChangeInterjection(taskId, requestId, force);
+    const current = pendingFor(conversationId, taskId, requestId);
+    if (current && !force) {
+      updateInsert(current, withdrawn ? undefined : { ...pending, phase: "reserved" });
+    }
+    // 已被原任务接走，或正在强制停止，两种情况一律等流回执。
+  } catch (error) {
+    const current = pendingFor(conversationId, taskId, requestId);
+    if (current) updateInsert(current, pending, getErrorMessage(error));
+  }
+}
+
+/** 只处理本任务本次插话的回执。消息与下一轮骨架先落在正确对话里，再交回队列。 */
+export function applyInterjection(
+  conversationId: string,
+  taskId: string,
+  event: Extract<LlmStreamEvent, { type: "interjectionApplied" | "interjectionForced" }>,
+  flushPrevious?: () => void,
+) {
+  const entry = pendingFor(conversationId, taskId, event.requestId);
+  if (!entry?.interjection) return;
+  if (event.type === "interjectionForced") {
+    updateInsert(entry, { ...entry.interjection, phase: "forced" });
+    return;
+  }
+  flushPrevious?.();
+  const { draft } = entry;
+  const { prompt, userInput } = prepareAgentInput(draft.text, draftUserInput(draft), draft.images.length);
+  const conversation = useConversationStore.getState();
+  conversation.markTailTurnState(conversationId, "completed");
+  conversation.updateConversationMessages(conversationId, (messages) =>
+    messages.filter((m) => !m.isLoading && !m.isRetrying).map((m) =>
+      m.isThinking ? { ...m, isThinking: false } : m,
+    ),
+  );
+  // 和普通发送一样更新最近会话顺序，后台对话中送达也不改变当前选中项。
+  conversation.appendMessages(conversationId, [
+    {
+      id: entry.id, dbId: event.dbId, role: "user", content: prompt, userInput,
+      timestamp: event.timestamp, imagePaths: event.imagePaths.length ? event.imagePaths : undefined,
+    },
+    { id: crypto.randomUUID(), role: "assistant", content: "", timestamp: event.timestamp, isLoading: true },
+  ]);
+  resetAutoContinues(conversationId);
+  setItems(conversationId, (list) => list.filter((m) => m.id !== entry.id));
+  reclaimImages([entry]);
+}
+
+function finishInsert(task: AgentTask): boolean {
+  const entry = pendingFor(task.conversationId, task.id);
+  if (!entry?.interjection) return false;
+  const forced = task.status === "cancelled" && entry.interjection.phase === "forced";
+  if (!task.stopRequested && (forced || (task.status === "completed" && entry.interjection.phase !== "withdrawing"))) {
+    // 已赶不上这一轮的最后一次请求，或收到了强制插入终态。
+    promote(entry);
+    return true;
+  }
+  updateInsert(entry);
+  return false;
+}
 
 // ── 出队 ────────────────────────────────────────────────────────────────
 
@@ -280,6 +451,13 @@ export function initAgentQueue(): () => void {
   const unsubTasks = useTaskStore.subscribe((state, prev) => {
     if (state.tasks === prev.tasks) return;
     const queues = useAgentQueueStore.getState().items;
+    for (const list of Object.values(queues)) {
+      const entry = list.find((m) => m.interjection && !state.tasks[m.interjection.taskId]);
+      if (entry) {
+        updateInsert(entry);
+        pauseQueue(entry.conversationId, { kind: "failed" });
+      }
+    }
     for (const [id, task] of Object.entries(state.tasks)) {
       const before = prev.tasks[id];
       // 子 agent 在自己的子对话里跑；sessionId 为空是重启恢复的占位任务。
@@ -287,10 +465,14 @@ export function initAgentQueue(): () => void {
       if (!queues[task.conversationId]?.length) continue;
       if (task.stopRequested && !before?.stopRequested) {
         pauseQueue(task.conversationId, { kind: "stopped" });
+        // 普通停止也撤回尚未被接走的插话。停止请求未送达时仍以撤回回执为准。
+        const entry = pendingFor(task.conversationId, task.id);
+        if (entry) void changeInsert(task.conversationId, entry.id, false);
         continue;
       }
       if (!before || !isTaskBusy(before.status) || isTaskBusy(task.status)) continue;
-      if (task.status === "completed" && !task.stopRequested) {
+      const sendSelected = finishInsert(task);
+      if (sendSelected || (task.status === "completed" && !task.stopRequested)) {
         // 推迟到本次事件的同步收尾（清标记、拆通道、落回合状态）全部做完再开下一轮。
         const conversationId = task.conversationId;
         setTimeout(() => void drainQueue(conversationId), 0);

@@ -10,7 +10,13 @@ const { listenMock, agentStartTask, agentDeleteMessageImage, agentStopTask } = v
 }));
 
 vi.mock('@tauri-apps/api/event', () => ({ listen: listenMock }));
+const { agentRequestInterjection, agentChangeInterjection } = vi.hoisted(() => ({
+  agentRequestInterjection: vi.fn(),
+  agentChangeInterjection: vi.fn(),
+}));
 vi.mock('@/lib/tauri', () => ({
+  agentRequestInterjection,
+  agentChangeInterjection,
   agentStartTask,
   agentStopTask,
   agentDeleteMessageImage,
@@ -35,6 +41,9 @@ import { draftKeyFor, resetAgentDrafts, useAgentDraftStore } from '@/stores/agen
 import { useConversationStore } from '@/stores/conversationStore';
 import { useSessionStore } from '@/stores/sessionStore';
 import { useTaskStore } from '@/stores/taskStore';
+import { attachStreamListener, cleanupTaskListeners } from './agentStreamManager';
+import { useSettingsStore } from './settingsStore';
+import { createModel } from '@/lib/llmRegistry';
 import type { AgentTask } from '@/lib/types';
 import type { DetachedDraft } from '@/stores/agentDraftStore';
 
@@ -121,6 +130,8 @@ beforeEach(() => {
   listenMock.mockResolvedValue(() => {});
   agentStartTask.mockResolvedValue(undefined);
   agentStopTask.mockResolvedValue(undefined);
+  agentRequestInterjection.mockResolvedValue(true);
+  agentChangeInterjection.mockResolvedValue(true);
   agentDeleteMessageImage.mockResolvedValue(undefined);
   useAgentQueueStore.setState({ items: {}, paused: {} });
   useTaskStore.setState({ tasks: {}, activeTaskId: null, compacting: {} });
@@ -131,6 +142,210 @@ beforeEach(() => {
 });
 
 afterEach(() => detach());
+
+describe('运行中插话', () => {
+  const originalSettings = useSettingsStore.getState().settings;
+  const store = () => useAgentQueueStore.getState();
+  const items = () => store().items[CONV] ?? [];
+  const selected = () => items()[1];
+  const insert = () => store().insert(CONV, selected().id);
+  const change = (force: boolean) => store().changeInsert(CONV, selected().id, force);
+  let emit: (payload: object) => void;
+
+  beforeEach(async () => {
+    // 强制插入会通过正常开轮入口再次校验模型视觉能力。
+    useSettingsStore.setState(({ settings }) => ({
+      settings: { ...settings, llmRegistry: { ...settings.llmRegistry, models: [
+        { ...createModel('fixture', 'vision'), vision: true },
+      ] } },
+    }));
+    seedRunningTask();
+    await attachStreamListener('task-1', CONV, 'loader');
+    const callback = listenMock.mock.calls[0][1];
+    emit = (payload) => callback({ payload });
+    queue('仍然排队');
+    queue('先做这个', {
+      images: [{ id: 'i', name: '图.png', dataUrl: 'data:image/png;base64,AA==', persistedPath: 'old.webp' }],
+    });
+  });
+  afterEach(() => {
+    cleanupTaskListeners('task-1');
+    useSettingsStore.setState({ settings: originalSettings });
+  });
+
+  it('保留输出尾字、图片和下一段回复，匹配落库事件后才移除，原任务继续跑', async () => {
+    emit({ type: 'textDelta', text: '原回复尾字' });
+    await insert();
+    expect(agentRequestInterjection).toHaveBeenCalledWith(expect.objectContaining({
+      taskId: 'task-1', prompt: '先做这个', imagesBase64: ['data:image/png;base64,AA=='],
+    }));
+    expect(selected().interjection?.phase).toBe('waiting');
+    expect(agentDeleteMessageImage).not.toHaveBeenCalled();
+    const requestId = selected().interjection!.requestId;
+    const applied = { type: 'interjectionApplied', requestId, timestamp: new Date().toISOString(), dbId: 'db', imagePaths: ['new.webp'] };
+    emit(applied);
+    emit({ type: 'textDelta', text: '新回' });
+    emit(applied);
+    emit({ type: 'textDelta', text: '复' });
+    expect(useTaskStore.getState().tasks['task-1'].status).toBe('executing');
+    expect(agentStopTask).not.toHaveBeenCalled();
+    expect(agentStartTask).not.toHaveBeenCalled();
+    expect(items().map((m) => m.draft.text)).toEqual(['仍然排队']);
+    expect(agentDeleteMessageImage).toHaveBeenCalledWith('old.webp');
+    cleanupTaskListeners('task-1');
+    const messages = useConversationStore.getState().messages[CONV];
+    expect(messages.map((m) => m.content)).toEqual(['开头', '原回复尾字', '先做这个', '新回复']);
+    expect(messages[2]).toMatchObject({ role: 'user', dbId: 'db', imagePaths: ['new.webp'] });
+  });
+
+  it('改回排队保留原顺序，再插入使用新请求，不接受旧的强制回执', async () => {
+    await insert();
+    const requestId = selected().interjection!.requestId;
+    await change(false);
+    expect(selected().interjection).toBeUndefined();
+    await insert();
+    expect(selected().interjection!.requestId).not.toBe(requestId);
+    emit({ type: 'interjectionForced', requestId });
+    expect(store().paused[CONV]?.kind).toBe('stopped');
+    expect(items().map((m) => m.draft.text)).toEqual(['仍然排队', '先做这个']);
+  });
+
+  it('切走后插话送达，原会话更新最近时间，当前会话不跳转', async () => {
+    await insert();
+    const requestId = selected().interjection!.requestId;
+    const oldTime = '2020-01-01T00:00:00.000Z';
+    useConversationStore.setState(({ conversations }) => ({
+      activeConversationId: 'other',
+      conversations: { ...conversations, [CONV]: { ...conversations[CONV], updatedAt: oldTime } },
+    }));
+    emit({ type: 'interjectionApplied', requestId, timestamp: new Date().toISOString(), dbId: 'db', imagePaths: ['new.webp'] });
+    const state = useConversationStore.getState();
+    expect(state.activeConversationId).toBe('other');
+    expect(state.conversations[CONV].updatedAt).not.toBe(oldTime);
+    const messages = state.messages[CONV];
+    expect(messages[messages.length - 2]?.content).toBe('先做这个');
+  });
+
+  it('强制命令返回后仍等旧任务退出，仅发送指定条目一次', async () => {
+    await insert();
+    const requestId = selected().interjection!.requestId;
+    await Promise.all([change(true), change(true)]);
+    expect(agentChangeInterjection).toHaveBeenCalledTimes(1);
+    expect(agentChangeInterjection).toHaveBeenCalledWith('task-1', requestId, true);
+    expect(agentStartTask).not.toHaveBeenCalled();
+    emit({ type: 'interjectionForced', requestId });
+    await vi.waitFor(() => expect(agentStartTask).toHaveBeenCalledTimes(1));
+    expect(agentStartTask.mock.calls[0][1]).toBe('先做这个');
+    expect(items().map((m) => m.draft.text)).toEqual(['仍然排队']);
+    cleanupTaskListeners(useTaskStore.getState().activeTaskId!);
+  });
+
+  it.each(['强制插入', '任务自然完成'])('%s后换视觉模型开新任务，保留本次仅路径约定及本机缓存', async (reason) => {
+    store().remove(CONV, selected().id);
+    const draft = useAgentDraftStore.getState();
+    const key = draftKeyFor(CONV, SESSION);
+    draft.restoreDetached(key, detached('检查', {
+      images: [{ id: 'p', name: '图.png', dataUrl: 'data:image/png;base64,AA==', persistedPath: 'old.webp' }],
+      userInput: { version: 1, text: '检查', textAttachments: [], imageOriginalPaths: ['/tmp/图.png'] },
+    }));
+    store().enqueue({ conversationId: CONV, sessionId: SESSION, draft: draft.takeDetachedDraft(key, false)! });
+    await insert();
+    const requestId = selected().interjection!.requestId;
+    if (reason === '强制插入') {
+      await change(true);
+      emit({ type: 'interjectionForced', requestId });
+    } else {
+      emit({ type: 'done' });
+    }
+    await vi.waitFor(() => expect(agentStartTask).toHaveBeenCalledOnce());
+    const [, prompt, , , history, , , , metadata] = agentStartTask.mock.calls[0];
+    expect(prompt).toContain('/tmp/图.png');
+    expect(metadata).toMatchObject({ imageOriginalPaths: ['/tmp/图.png'], imagePathsOnlyThisTurn: true });
+    expect(history.entries.at(-2).message.imagePaths).toEqual(['/saved/new.webp']);
+    cleanupTaskListeners(useTaskStore.getState().activeTaskId!);
+  });
+
+  it('已让出下一步不能改回排队，仍可强制结束未完成的并发调用', async () => {
+    await insert();
+    agentChangeInterjection.mockResolvedValueOnce(false);
+    await change(false);
+    expect(selected().interjection?.phase).toBe('reserved');
+    await change(true);
+    expect(agentChangeInterjection).toHaveBeenLastCalledWith('task-1', selected().interjection!.requestId, true);
+  });
+
+  it('普通停止优先于强制插入，即使迟到的强制回执匹配也不自动发送', async () => {
+    await insert();
+    const requestId = selected().interjection!.requestId;
+    await change(true);
+    await useTaskStore.getState().stopTask('task-1');
+    emit({ type: 'interjectionForced', requestId });
+    await settle();
+    expect(agentStartTask).not.toHaveBeenCalled();
+    expect(store().paused[CONV]?.kind).toBe('stopped');
+    expect(selected().interjection).toBeUndefined();
+  });
+
+  it('普通停止未送达时仍撤回待插入消息，不丢弃原附件', async () => {
+    await insert();
+    const requestId = selected().interjection!.requestId;
+    agentStopTask.mockRejectedValueOnce(new Error('断开'));
+    await expect(useTaskStore.getState().stopTask('task-1')).rejects.toThrow('断开');
+    expect(agentChangeInterjection).toHaveBeenCalledWith('task-1', requestId, false);
+    expect(selected().interjection).toBeUndefined();
+    expect(store().paused[CONV]?.kind).toBe('stopped');
+    expect(agentDeleteMessageImage).not.toHaveBeenCalled();
+  });
+
+  it('启动阶段直接插话会等后端登记，再按原对话发送', async () => {
+    useTaskStore.setState(({ tasks }) => ({ tasks: { 'task-1': { ...tasks['task-1'], starting: true } } }));
+    store().enqueue({ conversationId: CONV, sessionId: SESSION, draft: detached('马上插入') }, true);
+    await settle();
+    expect(agentRequestInterjection).not.toHaveBeenCalled();
+    useConversationStore.setState({ activeConversationId: 'other' });
+    useTaskStore.setState(({ tasks }) => ({ tasks: { 'task-1': { ...tasks['task-1'], starting: false } } }));
+    await vi.waitFor(() => expect(agentRequestInterjection).toHaveBeenCalledWith(expect.objectContaining({
+      conversationId: CONV, prompt: '马上插入', taskId: 'task-1',
+    })));
+  });
+
+  it('刚好自然完成时优先发送选中的一条，登记命令迟到不会重发', async () => {
+    let resolve!: (value: boolean) => void;
+    agentRequestInterjection.mockReturnValueOnce(new Promise<boolean>((ok) => { resolve = ok; }));
+    const pending = insert();
+    await vi.waitFor(() => expect(agentRequestInterjection).toHaveBeenCalled());
+    emit({ type: 'done' });
+    await vi.waitFor(() => expect(agentStartTask).toHaveBeenCalledTimes(1));
+    resolve(false);
+    await pending;
+    expect(agentStartTask.mock.calls[0][1]).toBe('先做这个');
+    expect(items().map((m) => m.draft.text)).toEqual(['仍然排队']);
+    cleanupTaskListeners(useTaskStore.getState().activeTaskId!);
+  });
+
+  it('改回排队时任务刚好完成，按原顺序发送，不等撤回回执', async () => {
+    await insert();
+    let resolve!: (value: boolean) => void;
+    agentChangeInterjection.mockReturnValueOnce(new Promise<boolean>((ok) => { resolve = ok; }));
+    const changing = change(false);
+    emit({ type: 'done' });
+    await vi.waitFor(() => expect(agentStartTask).toHaveBeenCalledTimes(1));
+    resolve(true);
+    await changing;
+    expect(agentStartTask.mock.calls[0][1]).toBe('仍然排队');
+    expect(items().map((m) => m.draft.text)).toEqual(['先做这个']);
+    expect(items()[0].interjection).toBeUndefined();
+    cleanupTaskListeners(useTaskStore.getState().activeTaskId!);
+  });
+
+  it('后端拒绝插入时保留原附件和排队位置，显示实际原因', async () => {
+    agentRequestInterjection.mockRejectedValueOnce({ kind: 'Agent', message: '模型不支持图片' });
+    await insert();
+    expect(selected().insertError).toBe('模型不支持图片');
+    expect(selected().interjection).toBeUndefined();
+    expect(agentDeleteMessageImage).not.toHaveBeenCalled();
+  });
+});
 
 describe('发送队列：自然结束后自动发', () => {
   it('任务 completed 后发出队首，队列清空', async () => {
