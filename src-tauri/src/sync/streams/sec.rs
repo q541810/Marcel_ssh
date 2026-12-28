@@ -666,8 +666,11 @@ impl SecretStreamDriver {
         for (key_id, entry) in mirror.keys() {
             match (&entry.meta, &entry.blob) {
                 (Some(meta), Some(blob)) => {
-                    if self.key_store.has(key_id) {
-                        continue; // 本机已有：不覆盖（可能是用户自己换过的一把）
+                    // 重新开启时会按本机现状重建基线。基线里有、现在却没了，
+                    // 说明用户在开启后或本轮拉取期间删除了它，留给二次捕获发布删除。
+                    // 本机仍有的也不覆盖，用户可能已经换过这把私钥。
+                    if baseline.key_knows(key_id) || self.key_store.has(key_id) {
+                        continue;
                     }
                     self.report(StreamUpdate::Phase(SyncPhase::Downloading));
                     let Some(bytes) =

@@ -2861,6 +2861,83 @@ async fn private_keys_sync_and_survive_a_restart() {
     assert!(!b.events.applied.lock().iter().any(|s| s == "secrets"));
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn private_key_deleted_after_interrupted_merge_stays_deleted_on_both_devices() {
+    let (mut a, mut b, cloud) = pair_with_cloud_secret().await;
+    let pem = crate::ssh::key_store::tests_support::sample_key(None);
+    let key = a.dir_key_store.import_text(&pem, "跳板机", None).unwrap();
+    a.sync().await;
+    b.engine
+        .enable_tier("secret", true, JoinStrategy::Merge)
+        .await
+        .unwrap();
+    assert!(b.key_store.has(&key.id));
+
+    // 开关关闭期间本机缺少这把钥匙，重新合并仍应接收云端的内容。
+    b.engine
+        .enable_tier("secret", false, JoinStrategy::Merge)
+        .await
+        .unwrap();
+    b.key_store.delete_from_sync(&key.id).unwrap();
+    b.engine
+        .enable_tier("secret", true, JoinStrategy::Merge)
+        .await
+        .unwrap();
+    assert!(b.key_store.has(&key.id));
+
+    // 再次打开后首轮拉取断网。这时用户确认删除，重试不能把它当作加入时就缺少。
+    b.engine
+        .enable_tier("secret", false, JoinStrategy::Merge)
+        .await
+        .unwrap();
+    cloud.fail_next_n(super::storage::StorageError::Network("断网".into()), 10);
+    assert!(b
+        .engine
+        .enable_tier("secret", true, JoinStrategy::Merge)
+        .await
+        .is_err());
+    let state = b.engine.ledger.st.stream(super::store::StreamName::Sec);
+    assert!(state.merge_pending);
+    b.key_store.delete_from_sync(&key.id).unwrap();
+    cloud.clear_failures();
+    cloud.clear_calls();
+    b.sync().await;
+    assert!(!b.key_store.has(&key.id), "重试恢复了刚删除的私钥");
+    assert!(!cloud
+        .calls()
+        .iter()
+        .any(|s| s.starts_with("get ") && s.contains("/blob/")));
+    a.sync().await;
+    assert!(!a.key_store.has(&key.id), "删除没有传到另一台设备");
+    b.rebuild_engine_with_secrets();
+    b.sync().await;
+    assert!(!b.key_store.has(&key.id));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn private_key_deleted_while_checking_reaches_the_peer_in_the_same_round() {
+    let (mut a, mut b, _) = pair_with_cloud_secret().await;
+    let pem = crate::ssh::key_store::tests_support::sample_key(None);
+    let key = a.dir_key_store.import_text(&pem, "跳板机", None).unwrap();
+    a.sync().await;
+    b.engine
+        .enable_tier("secret", true, JoinStrategy::Merge)
+        .await
+        .unwrap();
+    assert!(b.key_store.has(&key.id));
+
+    // 常规同步已经完成第一遍捕获。用户此刻删除，应在本轮落地后的第二遍捕获传出。
+    let store = b.key_store.clone();
+    let id = key.id.clone();
+    *b.events.on_check.lock() = Some(Box::new(move || {
+        store.delete_from_sync(&id).unwrap();
+    }));
+    b.sync().await;
+    assert!(!b.key_store.has(&key.id));
+    a.sync().await;
+    assert!(!a.key_store.has(&key.id));
+}
+
 /// T7：私钥正文（含它的明文片段）不能以明文出现在磁盘上——本机库里要重新封装。
 #[tokio::test(flavor = "multi_thread")]
 async fn synced_private_keys_never_land_in_plaintext_on_disk() {
