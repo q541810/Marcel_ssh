@@ -86,7 +86,7 @@ export class PanelTransition {
     const terminal = instance.terminal;
     const container = instance.container;
     const fitAddon = instance.fitAddon;
-    if (!terminal || !fitAddon || delta === 0) return false;
+    if (instance.sleep || !terminal || !fitAddon || delta === 0) return false;
     if (typeof container.animate !== 'function') return false;
 
     const screen = terminal.element?.querySelector<HTMLElement>('.xterm-screen');
@@ -152,8 +152,8 @@ export class PanelTransition {
       state.animation.cancel();
     }
     const { instance } = state;
-    // 休眠或已销毁的终端没有 xterm 可 fit，唤醒 / 重建时会自己 fit。
-    if (instance.terminal && instance.fitAddon) {
+    // 快照重放中已有 xterm，但要保留原尺寸，等唤醒后再 fit。
+    if (!instance.sleep && instance.terminal && instance.fitAddon) {
       // 塌缩（窗口最小化）时不 fit，见 terminalFitGuard。
       if (isUsableFitSize(instance.fitAddon.proposeDimensions())) instance.fitAddon.fit();
       state.onSettled(instance);

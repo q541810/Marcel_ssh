@@ -36,6 +36,11 @@ const LOG_WINDOW_LINES = 32;
 // eslint-disable-next-line no-control-regex
 const OTHER_CONTROLS = /(?!\t|\r\n|\n|\x1b\[[0-9;:]*m)\p{Cc}/u;
 
+/** 不论如何进入休眠，都只延后解析已知无需应答的日志文本。半截指令也立即唤醒。 */
+export function isPassiveOutput(text: string): boolean {
+  return !OTHER_CONTROLS.test(text);
+}
+
 /** 只记后台流量和换行边界，不另存终端文本。 */
 export class BackgroundLog {
   private windowStart = -Infinity;
@@ -57,7 +62,7 @@ export class BackgroundLog {
       for (let i = text.indexOf('\n'); i >= 0; i = text.indexOf('\n', i + 1)) {
         if (++this.lines > LOG_WINDOW_LINES) break;
       }
-      if (this.lines <= LOG_WINDOW_LINES && !OTHER_CONTROLS.test(text)) {
+      if (this.lines <= LOG_WINDOW_LINES && isPassiveOutput(text)) {
         this.slowSince ??= now;
         this.lastLineAt = text.endsWith('\n') ? now : -Infinity;
         return true;

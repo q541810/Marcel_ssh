@@ -19,37 +19,17 @@ import {
   HIBERNATE_SWEEP_MS,
   RELEASE_RENDERER_AFTER_MS,
   PendingOutput,
+  isPassiveOutput,
   packSnapshot,
   shouldHibernate,
   unpackSnapshot,
-  type PackedSnapshot,
 } from '@/lib/terminalHibernation';
 import { isUsableFitSize } from '@/lib/terminalFitGuard';
 import { registerTerminalSessionView, type TerminalDisconnectKind } from '@/lib/terminalSessionView';
 import { useSettingsStore } from '@/stores/settingsStore';
 import { attachClickLocate } from './terminalClickLocate';
+import { flushForSnapshot, replayTerminalOutput, type SleepState } from './terminalSnapshot';
 import { DEBUG_SERVER_PROMPT, isDebugSession } from '@/lib/debugServer';
-
-/**
- * 休眠中的终端。xterm 实例已释放，整份缓冲（含颜色与回滚）以序列化快照的形式
- * 留在内存里；休眠期间到达的输出排在 `pending`，唤醒时接在快照之后写回。
- */
-interface SleepState {
-  cols: number;
-  rows: number;
-  /**
-   * 休眠前视口顶端的缓冲行号。`null` = 本来就贴着底部（还原后自然跟随新输出）。
-   * 用户滚上去看历史时记下它，唤醒后滚回同一处。
-   */
-  viewportY: number | null;
-  pending: PendingOutput;
-  /** 低速日志进入休眠后继续观察，突然刷屏或进入交互程序时恢复解析。 */
-  log?: BackgroundLog;
-  resumeRequested: boolean;
-  /** 序列化文本；gzip 完成前用它，完成后置 null。 */
-  text: string | null;
-  packed: PackedSnapshot | null;
-}
 
 interface TerminalRenderer extends ITerminalAddon {
   clearTextureAtlas(): void;
@@ -108,9 +88,6 @@ export interface TerminalAppearance {
   fontFamily: string;
   theme: ITheme;
 }
-
-/** 冻结流程等待 xterm 解析完积压写入的上限；超时就放弃这次休眠。 */
-const FLUSH_TIMEOUT_MS = 1500;
 
 /** xterm 5.5 滚屏会经选区刷新重绘隐藏 DOM，display:none 下逐字测宽又无法命中缓存。 */
 function joinBackgroundText(terminal: XTerm): number | undefined {
@@ -245,7 +222,7 @@ class TerminalInstanceManager {
     // SSH output listener。订阅原语的取消函数是**同步**返回的，所以 destroy()
     // 一定拿得到它；旧写法在 `await listen` 之后才赋值给 instance，destroy 早于
     // resolve（切标签页切得够快就会发生）时这条监听就没人生效回收。
-    // 订阅跟着容器走、不跟着 xterm 实例走：休眠期间输出照样收，只是排队不解析。
+    // 订阅跟着容器走，休眠期间仍能接收输出，遇到控制序列可及时唤醒。
     this.listenOutput(instance);
 
     this.instances.set(sessionId, instance);
@@ -593,10 +570,13 @@ class TerminalInstanceManager {
   private deliver(instance: TerminalInstance, text: string) {
     instance.lastActivityAt = Date.now();
     const sleep = instance.sleep;
-    if (sleep) {
+    if (sleep && !sleep.replayingPending) {
       sleep.pending.push(text);
       if (sleep.resumeRequested) return;
-      if (sleep.pending.needsWake || sleep.log?.observe(text, instance.lastActivityAt) === false) {
+      if (
+        sleep.pending.needsWake ||
+        !(sleep.log?.observe(text, instance.lastActivityAt) ?? isPassiveOutput(text))
+      ) {
         sleep.resumeRequested = true;
         // 写屏障还没结束时直接放弃冻结，避免刚压完又解压。
         if (!instance.terminal) void this.wake(instance.id);
@@ -664,14 +644,15 @@ class TerminalInstanceManager {
    */
   fit(instance: TerminalInstance): boolean {
     const fitAddon = instance.fitAddon;
-    if (!fitAddon || !instance.terminal) return false;
+    // 字体就绪、尺寸监听、切换会话都可能在快照尚未解析时触发。
+    if (!fitAddon || !instance.terminal || instance.sleep) return false;
     if (!isUsableFitSize(fitAddon.proposeDimensions())) return false;
     fitAddon.fit();
     return true;
   }
 
   resizeRemoteIfChanged(instance: TerminalInstance) {
-    if (isDebugSession(instance.id)) return;
+    if (instance.sleep || isDebugSession(instance.id)) return;
     const terminal = instance.terminal;
     if (!terminal) return;
     const cols = terminal.cols;
@@ -725,19 +706,7 @@ class TerminalInstanceManager {
     };
     instance.sleep = sleep;
 
-    // 空写入是屏障：回调触发时，它之前入队的数据都已解析进缓冲。
-    const flushed = await new Promise<boolean>((resolve) => {
-      const timer = setTimeout(() => resolve(false), FLUSH_TIMEOUT_MS);
-      try {
-        terminal.write('', () => {
-          clearTimeout(timer);
-          resolve(true);
-        });
-      } catch {
-        clearTimeout(timer);
-        resolve(false);
-      }
-    });
+    const flushed = await flushForSnapshot(terminal, sleep);
 
     const stillOurs =
       this.instances.get(instance.id) === instance &&
@@ -747,8 +716,7 @@ class TerminalInstanceManager {
 
     // 先前入队的切屏或滚动区指令到此才保证已解析，必须重新检查快照条件。
     if (!flushed || sleep.resumeRequested || !this.canSnapshot(instance, terminal)) {
-      this.abortFreeze(instance, terminal, sleep);
-      return false;
+      return this.abortFreeze(instance, terminal, sleep);
     }
 
     // 屏障已过，缓冲是最终状态：此刻的视口位置才是要保留的那个。
@@ -760,8 +728,7 @@ class TerminalInstanceManager {
       text = serializeAddon.serialize();
     } catch (err) {
       console.warn('Terminal snapshot failed, keeping the terminal awake:', err);
-      this.abortFreeze(instance, terminal, sleep);
-      return false;
+      return this.abortFreeze(instance, terminal, sleep);
     }
 
     this.unmountTerminal(instance);
@@ -782,10 +749,11 @@ class TerminalInstanceManager {
     return !terminal.hasSelection();
   }
 
-  /** 放弃这次冻结：把排队的输出按序写回，终端原样继续。 */
-  private abortFreeze(instance: TerminalInstance, terminal: XTerm, sleep: SleepState) {
-    instance.sleep = null;
-    for (const chunk of sleep.pending.take()) terminal.write(chunk);
+  /** 放弃冻结时，切回前台的 wake 同样要等积压解析完成，避免过早重排。 */
+  private async abortFreeze(instance: TerminalInstance, terminal: XTerm, sleep: SleepState) {
+    await replayTerminalOutput(terminal, sleep);
+    if (instance.sleep === sleep) instance.sleep = null;
+    return false;
   }
 
   /** 休眠中则重建 xterm 并还原；醒着则什么都不做。可重复、可并发调用。 */
@@ -805,6 +773,7 @@ class TerminalInstanceManager {
   private async restore(instance: TerminalInstance): Promise<void> {
     const sleep = instance.sleep;
     if (!sleep) return;
+    sleep.resumeRequested = true;
 
     let snapshot = sleep.text ?? '';
     if (sleep.text === null && sleep.packed) {
@@ -818,20 +787,9 @@ class TerminalInstanceManager {
     }
     if (this.instances.get(instance.id) !== instance || instance.sleep !== sleep) return;
 
-    // 从这里到清休眠标记之间不能有 await：解压期间到的输出都在 pending 里，
-    // 同一个 tick 内排空并清标记，之后的输出直接写进新实例，顺序不会乱。
     const terminal = this.mountTerminal(instance, { cols: sleep.cols, rows: sleep.rows });
-    // 快照解析完的瞬间滚回休眠前的位置，排在它后面的休眠期输出再进来时，xterm 会
-    // 当作"用户正在看历史"处理——视口留在原处，缓冲写满被裁掉旧行时也跟着修正，
-    // 和这个终端从没休眠过的行为一致。贴底的终端不用管，它本来就跟随新输出。
-    const viewportY = sleep.viewportY;
-    if (snapshot) {
-      terminal.write(
-        snapshot,
-        viewportY === null ? undefined : () => terminal.scrollToLine(viewportY),
-      );
-    }
-    for (const chunk of sleep.pending.take()) terminal.write(chunk);
+    await replayTerminalOutput(terminal, sleep, snapshot);
+    if (this.instances.get(instance.id) !== instance || instance.sleep !== sleep) return;
     instance.sleep = null;
     instance.backgroundLog = undefined;
     instance.lastActivityAt = Date.now();
@@ -892,6 +850,7 @@ class TerminalInstanceManager {
     if (instance.unlistenOutput) {
       instance.unlistenOutput();
     }
+    instance.sleep?.cancelWrite?.();
     this.unmountTerminal(instance);
     instance.sleep = null;
     instance.container.remove();
@@ -919,7 +878,7 @@ class TerminalInstanceManager {
     const instance = this.instances.get(sessionId);
     if (!instance) return;
     instance.lastActivityAt = Date.now();
-    if (instance.sleep) {
+    if (instance.sleep && !instance.sleep.replayingPending) {
       instance.sleep.pending.push(text);
       return;
     }

@@ -1,6 +1,7 @@
 // @vitest-environment jsdom
 import { Terminal } from '@xterm/xterm';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { sshSendInput } from '@/lib/tauri';
 import { terminalInstanceManager as manager } from './TerminalInstanceManager';
 
 // 使用真实 xterm、解析器与 SerializeAddon，只跳过画布和远端连接。
@@ -39,11 +40,51 @@ function screen(term: Terminal) {
 }
 
 beforeEach(() => {
+  vi.mocked(sshSendInput).mockClear();
+  vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockReturnValue(null);
   vi.spyOn(Terminal.prototype, 'open').mockImplementation(() => {});
 });
 afterEach(() => {
   manager.destroyAll();
   vi.restoreAllMocks();
+});
+
+describe('静默休眠时的终端查询', () => {
+  it('小回滚静默休眠遇到 C1 查询立即唤醒，不重复应答', async () => {
+    const session = manager.create('log');
+    send('hello');
+    await manager.sweepIdle(Date.now() + 61_000);
+    expect(session.terminal).toBeNull();
+    send('\x9b6n');
+    await vi.waitFor(() => expect(sshSendInput).toHaveBeenCalled());
+    manager.setVisible('log', true);
+    await manager.wake('log');
+    await write(session.terminal!);
+    expect(vi.mocked(sshSendInput).mock.calls).toEqual([['log', '\x1b[1;6R']]);
+  });
+
+  it('查询在冻结屏障内到达时，交给原终端继续解析', async () => {
+    const session = manager.create('log');
+    const terminal = session.terminal!;
+    send('hello');
+    const freezing = manager.hibernate('log');
+    send('\x1b');
+    send('[6n');
+    expect(await freezing).toBe(false);
+    await write(terminal);
+    expect(session.terminal).toBe(terminal);
+    expect(vi.mocked(sshSendInput).mock.calls).toEqual([['log', '\x1b[1;6R']]);
+  });
+
+  it('查询首段已经入队，不能在两个分块之间冻结丢掉解析状态', async () => {
+    const terminal = manager.create('log').terminal!;
+    send('hello\x1b[6');
+    expect(await manager.hibernate('log')).toBe(false);
+    send('n');
+    await write(terminal);
+    expect(vi.mocked(sshSendInput).mock.calls).toEqual([['log', '\x1b[1;6R']]);
+    expect(await manager.hibernate('log')).toBe(true);
+  });
 });
 
 describe('普通屏幕自定义滚动区', () => {

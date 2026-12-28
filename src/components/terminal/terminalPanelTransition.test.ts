@@ -64,6 +64,20 @@ describe('PanelTransition', () => {
     vi.unstubAllGlobals();
   });
 
+  it('快照恢复期间底栏动画不提前扩行，已开始的过渡也不会在此时 fit', () => {
+    const { instance, terminal, fit } = makeInstance(20, {
+      type: 'normal', cursorY: 19, baseY: 30, viewportY: 30,
+    });
+    const t = new PanelTransition();
+    const onSettled = vi.fn();
+    expect(t.run({ instance, delta: 100, onSettled })).toBe(true);
+    instance.sleep = {} as NonNullable<TerminalInstance['sleep']>;
+    expect(t.run({ instance, delta: -100, onSettled })).toBe(false);
+    expect(terminal.resize).not.toHaveBeenCalled();
+    expect(fit).not.toHaveBeenCalled();
+    expect(onSettled).not.toHaveBeenCalled();
+  });
+
   it('展开且满屏：推迟缩行，位移到 -scroll*cell，收尾 fit 一次', () => {
     // 20 行满屏，光标在最后一行；面板展开 100px → 终端区 400→300 → 15 行，上滚 5 行
     const { instance, terminal, fit, container, animations } = makeInstance(20, {

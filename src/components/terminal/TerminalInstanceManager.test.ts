@@ -256,7 +256,7 @@ describe('休眠', () => {
     expect(FakeTerminal.all.length).toBe(before + 1);
   });
 
-  it('解压期间到达的输出不丢（排队后在重建的同一个 tick 排空）', async () => {
+  it('解压期间到达的输出在快照解析后按序补齐', async () => {
     const inst = await backgroundSession('s1', 'AAA');
     await mgr.hibernate('s1');
     await vi.waitFor(() => expect(inst.sleep?.packed).not.toBeNull());
@@ -360,17 +360,11 @@ describe('不该休眠的情形', () => {
 
   it('冻结途中被销毁：不抛错，也不复活', async () => {
     await backgroundSession('s1', 'AAA');
-    // 销毁后的 xterm 不会再回调屏障；靠超时兜底，用假计时器跳过等待。
-    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
-    try {
-      const freezing = mgr.hibernate('s1');
-      mgr.destroy('s1');
-      await vi.advanceTimersByTimeAsync(2000);
-      expect(await freezing).toBe(false);
-      expect(mgr.has('s1')).toBe(false);
-    } finally {
-      vi.useRealTimers();
-    }
+    // 销毁后的 xterm 不会再回调屏障，销毁操作主动结束等待。
+    const freezing = mgr.hibernate('s1');
+    mgr.destroy('s1');
+    expect(await freezing).toBe(false);
+    expect(mgr.has('s1')).toBe(false);
   });
 });
 
