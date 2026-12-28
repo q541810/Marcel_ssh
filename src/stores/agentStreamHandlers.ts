@@ -8,10 +8,11 @@ import type {
 } from '@/lib/types';
 import { applyCompactionSplice } from './messageConversion';
 import { PartialStringFields, createJsonStreamTracker, feedJsonChunk, isJsonComplete, type JsonStreamTracker } from '@/lib/partialJson';
-import { toolPartialPreview, type PartialPreviewSpec } from '@/lib/toolCatalog';
+import { isHandBackTool, toolPartialPreview, type PartialPreviewSpec } from '@/lib/toolCatalog';
 import { normalizeDisposition } from '@/lib/disposition';
 import { appendOutput, type StreamOutput } from '@/lib/liveOutputSegments';
 import { estimateTextTokens } from '@/lib/tokenUsage';
+import { hasAssistantContent, isTurnStart } from '@/lib/agentTurnFold';
 import { useConversationStore } from './conversationStore';
 import { useTaskStore } from './taskStore';
 
@@ -868,7 +869,7 @@ export function handleCancelled(
  *
  * 落库和收尾在后端走的就是「执行完成」那条链路，所以这里要做的只是把界面摆成
  * 重载后会看到的样子，再标明「没做完」：
- * 1. 流式阶段画出的那张 `hand_back` 调用卡换成交回的内容——它就是这一轮的最终回复
+ * 1. 撤掉本轮的 `hand_back` 调用卡，在同批其它工具之后追加交回的内容
  *    （后端不会为它发正文 delta，内容由事件带来；这次调用本身不落库）；
  * 2. 任务记 `awaiting_parent`（任务中心标「已交回」；不是 busy，不占席位），回合收尾状态
  *    写 `awaiting_parent`（不折叠）；
@@ -883,42 +884,44 @@ export function handleAwaitingParent(
   ev: { toolCallId: string; report: string },
 ) {
   flushPendingDeltas(handler, taskId, conversationId, loadingAssistantId);
-  settleComposing(handler, conversationId);
-
+  const pending = getStreamState(taskId).pendingToolCalls;
+  const pendingId = pending.get(ev.toolCallId)?.messageId;
+  pending.delete(ev.toolCallId);
   handler.updateTaskStatus(taskId, 'awaiting_parent');
   useConversationStore.getState().markTailTurnState(conversationId, 'awaiting_parent');
 
-  let replaced = false;
-  handler.updateMessages(conversationId, (convMsgs) =>
-    convMsgs
-      .flatMap((m): AgentMessage[] => {
-        if (m.role === 'tool' && m.toolResult?.toolCallId === ev.toolCallId) {
-          replaced = true;
-          return [{ ...m, role: 'assistant', content: ev.report, isExecuting: false, isComposing: false, toolResult: undefined }];
-        }
-        return [m];
-      })
-      .filter((m) => {
-        if (m.role === 'assistant' && m.isLoading) return false;
-        if (m.role === 'assistant' && m.content === '' && !m.toolCall && !m.toolCalls?.length
-        && !m.reasoningContent && !m.reasoningDisplay) return false;
-        if (m.role === 'system' && m.isRetrying) return false;
-        return true;
-      })
-      .map((m) => (m.role === 'assistant' && m.isThinking ? { ...m, isThinking: false } : m)),
-  );
-  // 流式阶段没来得及画出那张调用卡（事件丢了或晚到）：交回的内容仍然要作为最终回复出现。
-  if (!replaced) {
-    handler.updateMessages(conversationId, (convMsgs) => [
-      ...convMsgs,
-      {
-        id: `hand-back-${ev.toolCallId}`,
-        role: 'assistant',
-        content: ev.report,
-        timestamp: new Date().toISOString(),
-      },
-    ]);
-  }
+  handler.updateMessages(conversationId, (convMsgs) => {
+    // 网关可能跨轮复用调用编号。优先认本任务登记的消息 id，缺映射时只在
+    // 尾回合找最后一张仍在执行的交回卡，绝不替换已落定的工具结果。
+    let card: AgentMessage | undefined;
+    let start = convMsgs.length;
+    while (start > 0 && !isTurnStart(convMsgs[start - 1])) {
+      const m = convMsgs[--start];
+      if (
+        !card && m.role === 'tool' && m.isExecuting &&
+        m.toolResult && isHandBackTool(m.toolResult.toolName) && m.toolResult.toolCallId === ev.toolCallId &&
+        (!pendingId || m.id === pendingId)
+      ) {
+        card = m;
+      }
+    }
+    const messages = convMsgs.slice(0, start);
+    for (let i = start; i < convMsgs.length; i++) {
+      const m = convMsgs[i];
+      if (m === card || (m.role === 'system' && m.isRetrying)) continue;
+      if (m.role === 'assistant' && (m.isLoading || !hasAssistantContent(m))) continue;
+      messages.push(m.isThinking || m.isComposing ? { ...m, isThinking: false, isComposing: false } : m);
+    }
+    messages.push({
+      id: card?.id ?? crypto.randomUUID(),
+      role: 'assistant',
+      content: ev.report,
+      timestamp: new Date().toISOString(),
+      isExecuting: false,
+      isComposing: false,
+    });
+    return messages;
+  });
 }
 
 export function handleError(

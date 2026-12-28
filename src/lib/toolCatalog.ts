@@ -83,6 +83,8 @@ export interface ToolPresentation {
   readonly web?: boolean;
   /** 派发子 agent：卡片据此提供「查看调研过程」入口、标注读写模式。 */
   readonly subagent?: boolean;
+  /** 子 agent 交回未完成任务，收到 awaitingParent 时移除这张执行中卡片。 */
+  readonly handBack?: boolean;
   readonly payload?: ToolPayload;
   /**
    * 审批面板的参数区呈现方式。缺省 = 原始 JSON。
@@ -430,10 +432,11 @@ export const TOOL_CATALOG: readonly ToolPresentation[] = [
   {
     // 子 agent 把情况交回主 agent（任务没做完；子 agent 自己没有 ask_user）。这次调用
     // 不会落库：agent loop 拦下它，把内容当作这一轮的最终回复——流式阶段只会短暂出现
-    // 一张执行中的卡，收到 `awaitingParent` 事件就撤掉。这里只管图标与显示名。
+    // 一张执行中的卡，收到 `awaitingParent` 事件就撤掉。
     // `ask_parent` 是它改名前的旧工具名（老会话里的记录还用这个名字，内容在 question 里）。
     name: 'hand_back',
     aliases: ['ask_parent'],
+    handBack: true,
     label: '交回主 Agent',
     iconPaths: ICON_QUESTION,
     preview: (args) => clip(asArgString(args.report) || asArgString(args.question) || ''),
@@ -639,6 +642,10 @@ export function isExplorationTool(toolName: string): boolean {
 /** 派发子 agent 的工具（现名 subagent；兼容旧历史消息的 task）。 */
 export function isSubagentTool(toolName: string): boolean {
   return toolSpec(toolName)?.subagent === true;
+}
+
+export function isHandBackTool(toolName: string): boolean {
+  return toolSpec(toolName)?.handBack === true;
 }
 
 /** 产出用户直接消费的交付物（如可视化图表）——回合过程折叠时豁免。 */

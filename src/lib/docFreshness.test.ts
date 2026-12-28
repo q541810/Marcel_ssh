@@ -33,6 +33,10 @@ const STALE_PHRASES: { pattern: RegExp; current: string }[] = [
     current: '仅本机明确选用 Tavily 的旧配置会启动迁移。失败按本机标记重试，用户或同步改动 Brave 或 Tavily 的搜索密钥后停止重试。',
   },
   {
+    pattern: /只是标题写成「子agent已交回|流式阶段那张 `hand_back` 调用卡换成交回的内容/,
+    current: '本机和远端子 Agent 交回时，主模型收到的工具正文标明未完成和 continue_id。实时显示只移除本轮交回卡，在同批工具后追加报告。',
+  },
+  {
     pattern: /`api_key` 这类不进序列化的字段要生效|预热.*回填到渠道配置/,
     current: '渠道 Key 在密钥链模块中预热，设置快照不持有凭据。',
   },

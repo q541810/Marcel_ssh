@@ -9,6 +9,7 @@ import {
   interruptNoticeKind,
   isDeliverableTool,
   isExplorationTool,
+  isHandBackTool,
   isLocalExecutionTool,
   isLocalSessionId,
   isPlanTool,
@@ -292,6 +293,9 @@ describe('toolDisplayName / 分组判定', () => {
     expect(isSubagentTool('subagent')).toBe(true);
     expect(isSubagentTool('task')).toBe(true);
     expect(isSubagentTool('bash')).toBe(false);
+    expect(isHandBackTool('hand_back')).toBe(true);
+    expect(isHandBackTool('ask_parent')).toBe(true);
+    expect(isHandBackTool('subagent')).toBe(false);
   });
 
   it('交付物标志只登记给产出用户可见产物的工具（回合折叠豁免）', () => {

@@ -389,7 +389,7 @@ pub(crate) fn unknown_model_note(label: &str) -> String {
 pub(super) fn continue_id_schema() -> serde_json::Value {
     json!({
         "type": "string",
-        "description": "Optional. Continue an EARLIER subagent (finished, failed or cancelled) instead of starting a fresh one: pass the `continue_id` shown at the end of that subagent's result. The subagent resumes in its existing conversation with its full context (everything it already read and did), and `prompt` becomes your follow-up message to it — so keep `prompt` short and don't repeat the original task. Use it to ask a follow-up question without making it re-read everything, or to resume a subagent that died from a transient error instead of starting over. Its mode and machine stay as originally dispatched (`mode` / `host` are ignored). Only one run per subagent at a time. If the subagent PAUSED to ask you a question (its result says so), `prompt` is your ANSWER to that question instead — it resumes right where it stopped."
+        "description": "Optional. To continue an earlier subagent, pass the `continue_id` included in its result. The subagent resumes in its existing conversation with its full context (everything it already read and did), and `prompt` becomes your follow-up message to it — so keep `prompt` short and don't repeat the original task. Use it to ask a follow-up question without making it re-read everything, or to resume a subagent that died from a transient error instead of starting over. Its mode and machine stay as originally dispatched (`mode` / `host` are ignored). Only one run per subagent at a time. If the subagent handed back unfinished work, put the next instructions in `prompt`."
     })
 }
 
@@ -417,7 +417,7 @@ pub(super) fn failure_detail(state: &AppState, sub_task_id: &str) -> String {
     format_failure_detail(reason.as_deref())
 }
 
-/// 附在每种结果（完成 / 交回 / 失败 / 取消 / 空结论）末尾的一行，让模型知道怎么接着用它。
+/// 附在完成 / 失败 / 取消 / 空结论末尾的续派提示。交回时改用正文开头的未完成标记。
 pub(super) fn continue_hint(sub_conversation_id: &str) -> String {
     format!(
         "\n\n如需追问，或让它接着做（含失败/被取消后继续），用 continue_id=\"{sub_conversation_id}\" 再派发：它保留全部上下文，prompt 只需写追加的指令。"
@@ -426,10 +426,8 @@ pub(super) fn continue_hint(sub_conversation_id: &str) -> String {
 
 /// 子 agent 这次是不是以 `hand_back` 交回收场的（任务没做完，等主 agent 续派）。
 ///
-/// 标记由 agent loop 收尾时写到任务上（`phases.rs` 的 `finish_turn`），与
-/// `AgentTask::failure` 同一手法：loop 写任务，`subagent` / `local_subagent` 读出
-/// 交回主 agent。交回走的本来就是「执行完成」那条链路（同一次 `join`、同一个
-/// `SubagentOutcome::Report`），差别只在结果标题与 metadata 的这一处标记。
+/// manager 收尾时写到任务上。交回与完成走同一个 `SubagentOutcome::Report`，
+/// 两侧工具据此同步标记主模型的工具正文与前端的标题、metadata。
 pub(super) fn was_handed_back(state: &AppState, sub_task_id: &str) -> bool {
     state
         .agent_tasks
@@ -443,8 +441,27 @@ pub(super) fn was_handed_back(state: &AppState, sub_task_id: &str) -> bool {
 pub(super) const SUBAGENT_HAND_BACK_KIND: &str = "subagentHandBack";
 
 /// 给交回的结果 metadata 打上标记（纯函数，`subagent` / `local_subagent` 共用）。
-pub(super) fn mark_handed_back(meta: &mut serde_json::Value) {
+fn mark_handed_back(meta: &mut serde_json::Value) {
     meta["kind"] = json!(SUBAGENT_HAND_BACK_KIND);
+}
+
+/// 主模型只收到工具正文，不能靠标题或 metadata 区分交回和完成。
+/// 两种派发共用同一份结果，交回标记和续派编号放在报告前，长报告截断也保留。
+pub(super) fn prepare_subagent_report(
+    text: &str,
+    sub_conversation_id: &str,
+    handed_back: bool,
+    meta: &mut serde_json::Value,
+) -> (&'static str, String) {
+    let report = truncate_chars(text, MAX_TASK_OUTPUT_CHARS);
+    if handed_back {
+        mark_handed_back(meta);
+        let status = "已交回（未完成）";
+        let output = format!("{status}，续派用 continue_id=\"{sub_conversation_id}\"\n\n{report}");
+        (status, output)
+    } else {
+        ("完成", report + &continue_hint(sub_conversation_id))
+    }
 }
 
 /// 工具入参里的 `continue_id`（trim 后非空才算传了）。
@@ -717,14 +734,15 @@ const BASE_DESCRIPTION: &str =
          allowed when the CURRENT parent task is in Agent/Auto mode — Plan-mode \
          parents can only spawn read-only research subagents (use \"plan\").\n\
          \n\
-         CONTINUING a subagent: every result ends with a `continue_id`. Pass it back \
+         CONTINUING a subagent: the result includes a `continue_id`. Pass it back \
          (with a short follow-up `prompt`) to resume that subagent in its existing \
          conversation with its full context — it does not re-read what it already \
          read. Use it for follow-up questions, and to pick up a subagent that failed \
          or was cancelled (e.g. a transient LLM error) instead of starting over. Its \
-         mode and machine stay as originally dispatched.
-\n         
-\n         A subagent may PAUSE to ask you a question (the result says so and shows the \n         question): it is not finished. Answer through the same `continue_id`, with the \n         answer as `prompt`.";
+         mode and machine stay as originally dispatched.\n\
+         \n\
+         If the subagent hands back unfinished work, use the same `continue_id` \
+         with the next instructions in `prompt`.";
 
 #[async_trait]
 impl AgentTool for SubagentTool {
@@ -1218,14 +1236,6 @@ impl AgentTool for SubagentTool {
 
         match classify_subagent_result(result, &status) {
             SubagentOutcome::Report(text) => {
-                let output = format!(
-                    "{}{}",
-                    truncate_chars(&text, MAX_TASK_OUTPUT_CHARS),
-                    continue_hint(&sub_conversation_id)
-                );
-                // 子 agent 以 `hand_back` 交回：与正常完成是同一条链路（同一次 join、
-                // 同一个 Report），只在标题与 metadata 上标明「没做完」，主 agent 才不会
-                // 把交回的内容当成最终结果。
                 let handed_back = was_handed_back(&state, &sub_task_id);
                 if handed_back {
                     log::info!("Subtask {} handed the task back to the parent", sub_task_id);
@@ -1241,15 +1251,8 @@ impl AgentTool for SubagentTool {
                     "subConversationId": sub_conversation_id,
                     "status": "completed",
                 }));
-                if handed_back {
-                    // 前端契约：时间线卡据此把这一项显示成「已交回」而不是「完成」。
-                    mark_handed_back(&mut meta);
-                }
-                let outcome = if handed_back {
-                    "已交回（未完成）"
-                } else {
-                    "完成"
-                };
+                let (outcome, output) =
+                    prepare_subagent_report(&text, &sub_conversation_id, handed_back, &mut meta);
                 Ok(ToolOutput::ok(
                     format!("子agent{outcome}：{description}{model_note}"),
                     output,

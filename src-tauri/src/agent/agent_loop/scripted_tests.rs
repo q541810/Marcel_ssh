@@ -10,6 +10,9 @@
 #[path = "view_image_tests.rs"]
 mod view_image_tests;
 
+#[path = "hand_back_tests.rs"]
+mod hand_back_tests;
+
 use std::collections::{HashMap, VecDeque};
 use std::path::Path;
 use std::sync::Arc;

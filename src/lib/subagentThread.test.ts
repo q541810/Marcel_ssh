@@ -17,7 +17,7 @@ import { subagentDisplayTitle } from '@/stores/subagentNav';
 const ts = '2026-11-01T00:00:00Z';
 const SUB = 'sub-conv-1';
 const REPORT = '缺依赖装不上，需要你决定用哪个源。';
-/** 后端附在每种结果末尾的续派提示。 */
+/** 旧会话在结果末尾附续派提示。 */
 const HINT = `\n\n如需追问，或让它接着做（含失败/被取消后继续），用 continue_id="${SUB}" 再派发：它保留全部上下文，prompt 只需写追加的指令。`;
 
 const user = (id: string): AgentMessage => ({ id, role: 'user', content: id, timestamp: ts });
@@ -43,7 +43,7 @@ function toolRow(
 function dispatch(id: string, metadata?: Record<string, unknown>, over: Partial<AgentMessage> = {}, name = 'subagent'): AgentMessage {
   return toolRow(id, name, { description: '查日志', prompt: '去查 nginx 日志' }, '子任务结果', metadata, over);
 }
-/** 子 agent 交回：结果标题与内容都来自后端的完成分支，只多了 metadata 上的 kind。 */
+/** 沿用旧格式覆盖历史会话，新格式另测。 */
 const handed = (id: string, report = REPORT, name = 'subagent'): AgentMessage =>
   toolRow(
     id,
@@ -69,6 +69,13 @@ const cont = (
 const done = { subTaskId: 't', subConversationId: SUB, status: 'completed' };
 
 describe('deriveSubagentMessages 分组', () => {
+  it.each(['subagent', 'local_subagent'])('%s 交回时间线只展示原报告，主模型提示不进入正文', (name) => {
+    const row = handed('d', REPORT, name);
+    row.toolResult!.result = `已交回（未完成），续派用 continue_id="${SUB}"\n\n${REPORT}`;
+    expect(handBackOf(row)).toEqual({ report: REPORT });
+    expect(row.toolResult!.result).toContain('已交回（未完成）');
+  });
+
   it('单次派发（没有交回、没有续派）原样返回，工具卡不受影响', () => {
     const m = [user('u'), dispatch('d1', done), text('a')];
     const r = deriveSubagentMessages(m, { tailActive: false });

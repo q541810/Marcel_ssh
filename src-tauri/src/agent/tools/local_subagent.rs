@@ -49,8 +49,8 @@ use crate::agent::task::{AgentMode, AgentStatus};
 use crate::agent::templates::TemplateManager;
 use crate::agent::tools::subagent::{
     classify_subagent_result, continue_hint, continue_id_schema, failure_detail,
-    lookup_model_choice, lookup_reasoning_effort, mark_handed_back, model_param_schema,
-    optional_continue_id, reasoning_effort_param_schema, render_model_selection_section,
+    lookup_model_choice, lookup_reasoning_effort, model_param_schema, optional_continue_id,
+    prepare_subagent_report, reasoning_effort_param_schema, render_model_selection_section,
     render_reasoning_effort_section, resolve_effort_outcome, resolved_sub_model_label,
     truncate_chars, unknown_model_note, validate_continue_target, was_handed_back, ContinueTarget,
     ModelChoiceLookup, SubTaskStartEvent, SubagentModelCandidate, SubagentOutcome,
@@ -60,10 +60,6 @@ use crate::config::settings::AgentModeSettings;
 use crate::emit_event;
 use crate::error::AppError;
 use crate::AppState;
-
-/// 子 agent 结果回传给父 agent 的最大字符数（与 `subagent` 同值：完整过程保留在
-/// 子对话里）。
-const MAX_TASK_OUTPUT_CHARS: usize = 8000;
 
 /// 本机子任务的会话哨兵值。
 ///
@@ -190,7 +186,7 @@ impl Default for LocalSubagentTool {
 /// 无候选配置时的工具描述（与引入子agent 模型候选前逐字节一致）。
 #[cfg(target_os = "android")]
 const BASE_DESCRIPTION: &str =
-    "Delegate a complete task to an isolated subagent in the Debian environment bound to this task on the user's Android device. It can inspect Linux files, run Bash, work with archives and manage processes here. It cannot use server tools or browse the phone's shared storage. Use absolute Linux paths (home /root). Dispatch requests user approval except in Auto. Use mode='plan' for read-only research (default) or 'agent' to modify files, install packages or start services (Agent/Auto parents only). Provide a self-contained prompt. The report includes a continue_id for follow-ups in the same environment and mode, including answering a paused agent.";
+    "Delegate a complete task to an isolated subagent in the Debian environment bound to this task on the user's Android device. It can inspect Linux files, run Bash, work with archives and manage processes here. It cannot use server tools or browse the phone's shared storage. Use absolute Linux paths (home /root). Dispatch requests user approval except in Auto. Use mode='plan' for read-only research (default) or 'agent' to modify files, install packages or start services (Agent/Auto parents only). Provide a self-contained prompt. The report includes a `continue_id` for follow-ups in the same environment and mode. If the subagent hands back unfinished work, use the same `continue_id` with the next instructions in `prompt`.";
 #[cfg(not(target_os = "android"))]
 const BASE_DESCRIPTION: &str =
     "Dispatch an isolated subagent that works on **this computer** — the machine \
@@ -241,16 +237,15 @@ const BASE_DESCRIPTION: &str =
          into your reply, do not echo the process. Its full process stays viewable in \
          its own conversation (open it from the subagent card).\n\
          \n\
-         CONTINUING a subagent: every result ends with a `continue_id`. Pass it back \
+         CONTINUING a subagent: the result includes a `continue_id`. Pass it back \
          (with a short follow-up `prompt`) to resume that subagent in its existing \
          conversation with its full context — it does not re-read what it already \
          read. Use it for follow-up questions, and to pick up a subagent that failed \
          or was cancelled (e.g. a transient LLM error) instead of starting over. Its \
          mode stays as originally dispatched; the approval gate above still applies.\n\
          \n\
-         A subagent may PAUSE to ask you a question (the result says so and shows the \
-         question): it is not finished. Answer through the same `continue_id`, with the \
-         answer as `prompt`.";
+         If the subagent hands back unfinished work, use the same `continue_id` \
+         with the next instructions in `prompt`.";
 
 #[async_trait]
 impl AgentTool for LocalSubagentTool {
@@ -803,13 +798,6 @@ impl AgentTool for LocalSubagentTool {
 
         match classify_subagent_result(result, &status) {
             SubagentOutcome::Report(text) => {
-                let output = format!(
-                    "{}{}",
-                    truncate_chars(&text, MAX_TASK_OUTPUT_CHARS),
-                    continue_hint(&sub_conversation_id)
-                );
-                // 子 agent 以 `hand_back` 交回：与 `subagent` 同一套——同一条完成链路，
-                // 只在标题与 metadata 上标明「没做完」。
                 let handed_back = was_handed_back(&state, &sub_task_id);
                 if handed_back {
                     log::info!(
@@ -828,14 +816,8 @@ impl AgentTool for LocalSubagentTool {
                     "subConversationId": sub_conversation_id,
                     "status": "completed",
                 }));
-                if handed_back {
-                    mark_handed_back(&mut meta);
-                }
-                let outcome = if handed_back {
-                    "已交回（未完成）"
-                } else {
-                    "完成"
-                };
+                let (outcome, output) =
+                    prepare_subagent_report(&text, &sub_conversation_id, handed_back, &mut meta);
                 Ok(ToolOutput::ok(
                     format!("本机子agent{outcome}：{description}{model_note}"),
                     output,

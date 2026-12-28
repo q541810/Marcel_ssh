@@ -4,7 +4,7 @@
  * 背景：子 agent 做不下去时用 `hand_back` 把情况交回主 agent，主 agent 决定下一步，并用
  * `continue_id` 续派它接着干。交回在后端走的就是「执行完成」那条链路——主 agent 那次
  * `subagent` / `local_subagent` 调用照常返回，只是结果 metadata 带
- * `{ kind: 'subagentHandBack', subConversationId }`，交回的内容就是工具结果本身。
+ * `{ kind: 'subagentHandBack', subConversationId }`，正文给主模型标明未完成与续派编号。
  *
  * 分组口径只看结构：子对话 id（结果 metadata → 参数 `continue_id`），live 与重载后一致。
  * 首次派发处汇总「派活 → 交回 → 续派 → 完成」，子对话的「回到主对话」仍指向这里。
@@ -73,8 +73,9 @@ export function subConversationIdOf(message: AgentMessage): string {
   return str(message.toolResult.arguments?.continue_id).trim();
 }
 
-/** 后端附在每种结果末尾的续派提示；时间线里只展示交回的内容本身。 */
-const CONTINUE_HINT = /\n\n如需追问，或让它接着做[^\n]*$/;
+/** 交回正文首行的状态与续派编号仅供主模型使用。旧会话的续派提示在末尾。 */
+const HAND_BACK_HEADER = /^已交回（未完成），续派用 continue_id="[^"\n]+"\n\n/;
+const LEGACY_CONTINUE_HINT = /\n\n如需追问，或让它接着做[^\n]*$/;
 
 /**
  * 这次结果是子 agent 的交回（任务没做完）；不是则 null。
@@ -85,7 +86,9 @@ export function handBackOf(message: AgentMessage): { report: string } | null {
   const tr = message.toolResult;
   const meta = tr?.metadata;
   if (!tr || !meta || meta.kind !== SUBAGENT_HAND_BACK_KIND) return null;
-  return { report: str(tr.result).replace(CONTINUE_HINT, '').trim() };
+  const result = str(tr.result);
+  const hint = HAND_BACK_HEADER.test(result) ? HAND_BACK_HEADER : LEGACY_CONTINUE_HINT;
+  return { report: result.replace(hint, '').trim() };
 }
 
 function outcomeOf(message: AgentMessage): OutcomeState {

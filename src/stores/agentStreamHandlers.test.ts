@@ -1640,6 +1640,58 @@ describe('agentStreamHandlers', () => {
       expect(last.content).toBe(REPORT);
     });
 
+    it('网关复用上一轮命令的调用编号，交回只移除本轮调用卡，报告在同批工具之后', () => {
+      seed();
+      const handler = createDefaultStreamHandler();
+      handler.updateMessages(convId, (messages) => messages.slice(0, 1));
+      const start = (id: string, name: string) =>
+        handleToolCallStart(handler, taskId, convId, { type: 'toolCallStart', id, name });
+      const save = (role: string, dbId: string, toolCallId?: string) =>
+        handleMessageSaved(handler, taskId, convId, {
+          type: 'messageSaved', conversationId: convId, role, dbId, toolCallId,
+        });
+      start('1', 'bash');
+      save('assistant', 'a-old', '1');
+      handleToolResult(handler, taskId, convId, 'skel', makeToolResult({
+        toolCallId: '1', toolName: 'bash', result: '旧命令输出',
+      }));
+      save('tool', 't-old', '1');
+      const oldCard = msgs().find((m) => m.dbId === 't-old')!;
+      start('1', 'hand_back');
+      const handBackId = getStreamState(taskId).pendingToolCalls.get('1')!.messageId;
+      start('2', 'job_list');
+      save('assistant', 'a-next', '2');
+      handleToolResult(handler, taskId, convId, 'skel', makeToolResult({
+        toolCallId: '2', toolName: 'job_list', result: '当前作业',
+      }));
+      save('tool', 't-next', '2');
+      save('assistant', 'a-report');
+      handleAwaitingParent(handler, taskId, convId, 'skel', { toolCallId: '1', report: REPORT });
+
+      expect(msgs().find((m) => m.dbId === 't-old')).toBe(oldCard);
+      expect(msgs().slice(0, -1).map((m) => m.dbId ?? m.id)).toEqual([
+        'u1', 'a-old', 't-old', 'a-next', 't-next',
+      ]);
+      expect(msgs()[5]).toMatchObject({ id: handBackId, role: 'assistant', content: REPORT });
+      expect(msgs().filter((m) => m.content === REPORT)).toHaveLength(1);
+      expect(getStreamState(taskId).pendingToolCalls.has('1')).toBe(false);
+    });
+
+    it('新回合漏掉调用开始事件，不改动旧回合中同编号的交回卡或复用旧回复 id', () => {
+      seed();
+      const handler = createDefaultStreamHandler();
+      handler.updateMessages(convId, (messages) => [
+        ...messages.slice(0, -1),
+        { id: 'hand-back-hb-1', role: 'assistant', content: '旧交回', timestamp: '' },
+        { id: 'u2', role: 'user', content: '继续', timestamp: '' },
+      ]);
+      handleAwaitingParent(handler, taskId, convId, 'skel', { toolCallId: 'hb-1', report: REPORT });
+      expect(msgs()[3].toolResult?.toolName).toBe('hand_back');
+      expect(msgs()[4].content).toBe('旧交回');
+      expect(msgs()[6]).toMatchObject({ role: 'assistant', content: REPORT });
+      expect(new Set(msgs().map((m) => m.id)).size).toBe(msgs().length);
+    });
+
     it('任务记 awaiting_parent（不占席位）；回合写 awaiting_parent，不折叠、不是 completed', () => {
       seed();
       handleAwaitingParent(createDefaultStreamHandler(), taskId, convId, 'skel', { toolCallId: 'hb-1', report: REPORT });
