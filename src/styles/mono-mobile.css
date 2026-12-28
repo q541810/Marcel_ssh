@@ -198,6 +198,21 @@ html[data-marcel-platform='mobile'] {
     border-radius: 20px;
     padding: 12px 16px;
   }
+  /* 仅长截图期间。保留浮件挂载和滚动条宽度，防止正文重排或小人重置。 */
+  & [data-agent-capture] ~ * {
+    visibility: hidden;
+  }
+  & [data-agent-capture] {
+    scrollbar-color: transparent transparent;
+  }
+  & [data-agent-capture]::-webkit-scrollbar-thumb {
+    background: transparent;
+  }
+  /* 小米逐屏拼接可能多收进输入框上沿，保留原尺寸并去掉这条接缝。 */
+  & [data-region='mobile-agent']:has([data-agent-capture='xiaomi']) .mono-phone-input .agent-input {
+    border-color: transparent;
+    box-shadow: none;
+  }
   & [data-region='mobile-agent'] :is(table, td, th) {
     font-size: 13px;
   }

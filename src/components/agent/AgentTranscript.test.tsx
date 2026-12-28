@@ -81,6 +81,118 @@ async function resizeContent() {
   });
 }
 describe('transcript follow ownership', () => {
+  it('手机长截图只在开始后暂停跟随，结束回到原段落，切换会话后旧请求失效', async () => {
+    const show = async (id = 'a', visible = true) => {
+      await act(async () => root.render(<AgentTranscript {...props} mobile visible={visible} conversationId={id} />));
+    };
+    await show();
+    const node = geometry();
+    vi.spyOn(node, 'getBoundingClientRect').mockReturnValue(new DOMRect(0, 60, 390, 200));
+    await userScroll(node, 210);
+    const api = window.__marcelAgentCapture!;
+    const target = api.search()!;
+    expect(target).toMatchObject({ top: 60, bottom: 260 });
+    expect(node.hasAttribute('data-agent-capture')).toBe(false);
+    expect(node.scrollTop).toBe(210);
+    await act(async () => {
+      api.start(target.target, 1);
+      api.move(1, 200, 400);
+      node.dispatchEvent(new Event('scroll'));
+    });
+    expect(node.scrollTop).toBe(410);
+    expect(node.dataset.agentCapture).toBe('android');
+    await act(async () => messages('a', 'new text'));
+    expect(host.textContent).toContain('first');
+    await resizeContent();
+    expect(node.scrollTop).toBe(410);
+    await act(async () => { api.end(1); });
+    expect(node.scrollTop).toBe(210);
+    expect(node.hasAttribute('data-agent-capture')).toBe(false);
+    expect(host.textContent).toContain('new text');
+    expect(host.querySelector('[aria-label="回到底部"]')).not.toBeNull();
+
+    await act(async () => { api.start(target.target, 2); });
+    await act(async () => messages('b', 'second'));
+    await show('b');
+    expect(node.hasAttribute('data-agent-capture')).toBe(false);
+    expect(host.textContent).toContain('second');
+    expect(api.move(2, 0, 100)).toBeNull();
+    expect(window.__marcelAgentCapture!.start(target.target, 3)).toBeNull();
+    await show('b', false);
+    expect(window.__marcelAgentCapture).toBeUndefined();
+  });
+
+  it('只从底部上翻 40px 后截图，还原产生的滚动不能让新回复把用户拽回底部', async () => {
+    await act(async () => root.render(<AgentTranscript {...props} mobile />));
+    const node = geometry();
+    vi.spyOn(node, 'getBoundingClientRect').mockReturnValue(new DOMRect(0, 60, 390, 200));
+    await userScroll(node, 800);
+    await userScroll(node, 760);
+    expect(host.querySelector('[aria-label="回到底部"]')).not.toBeNull();
+    const api = window.__marcelAgentCapture!;
+    await act(async () => {
+      api.start(api.search()!.target, 3);
+      api.move(3, -200, 0);
+      node.dispatchEvent(new Event('scroll'));
+    });
+    await act(async () => { api.end(3); });
+    await act(async () => { node.dispatchEvent(new Event('scroll')); });
+    expect(host.querySelector('[aria-label="回到底部"]')).not.toBeNull();
+    Object.defineProperty(node, 'scrollHeight', { configurable: true, value: 1300 });
+    await act(async () => messages('a', 'more'));
+    await resizeContent();
+    expect(node.scrollTop).toBe(760);
+    await userScroll(node, 1100);
+    expect(host.querySelector('[aria-label="回到底部"]')).toBeNull();
+  });
+
+  it('长截图中途任务完成，等截图结束再移除运行条、显示完整回复', async () => {
+    useTaskStore.setState({ tasks: {
+      t: { id: 't', sessionId: 's', conversationId: 'a', status: 'executing', mode: 'agent', prompt: '', createdAt: '' },
+    } });
+    await act(async () => root.render(<AgentTranscript {...props} mobile />));
+    const node = geometry();
+    vi.spyOn(node, 'getBoundingClientRect').mockReturnValue(new DOMRect(0, 60, 390, 200));
+    const api = window.__marcelAgentCapture!;
+    await act(async () => { api.xiaomi(); });
+    await act(async () => {
+      useTaskStore.getState().updateTaskStatus('t', 'completed');
+      messages('a', 'complete');
+    });
+    expect(host.textContent).toContain('任务运行中');
+    expect(host.textContent).toContain('first');
+    await act(async () => { api.finishXiaomi(); });
+    expect(host.textContent).not.toContain('任务运行中');
+    expect(host.textContent).toContain('complete');
+  });
+
+  it('手机普通触摸、滚动和回到底部照常工作，小米连续截图才临时收起浮件', async () => {
+    await act(async () => root.render(<AgentTranscript {...props} mobile />));
+    const node = geometry();
+    vi.spyOn(node, 'getBoundingClientRect').mockReturnValue(new DOMRect(0, 60, 390, 200));
+    await act(async () => {
+      node.dispatchEvent(new Event('touchstart'));
+      node.scrollTop = 240;
+      node.dispatchEvent(new Event('scroll'));
+    });
+    expect(node.hasAttribute('data-agent-capture')).toBe(false);
+    const api = window.__marcelAgentCapture!;
+    await act(async () => {
+      api.xiaomi();
+      node.scrollTop = 600;
+      node.dispatchEvent(new Event('scroll'));
+      api.xiaomi();
+    });
+    expect(node.dataset.agentCapture).toBe('xiaomi');
+    await act(async () => { api.finishXiaomi(); });
+    expect(node.scrollTop).toBe(240);
+    expect(node.hasAttribute('data-agent-capture')).toBe(false);
+    const scrollTo = vi.fn();
+    node.scrollTo = scrollTo;
+    await act(async () => host.querySelector<HTMLButtonElement>('[aria-label="回到底部"]')!.click());
+    expect(scrollTo).toHaveBeenCalledWith({ top: 1000, behavior: 'smooth' });
+  });
+
   it('断开时只有明确绑定的只读会话保留消息，未绑定时仍显示空状态', async () => {
     await act(async () =>
       root.render(<AgentTranscript {...props} canInteract={false} mobile readOnly />),

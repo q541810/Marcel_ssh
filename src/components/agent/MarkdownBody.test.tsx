@@ -6,7 +6,7 @@ import MarkdownBody from './MarkdownBody';
 import { markdownRenderManager } from '@/lib/markdownRenderManager';
 import { parseMarkdown, type MarkdownTree } from '@/lib/markdownProcessor';
 import { copyText } from '@/lib/copyText';
-import { MarkdownVisibility } from './markdownVisibility';
+import { MarkdownCapture, MarkdownVisibility } from './markdownVisibility';
 
 vi.mock('@/lib/markdownRenderManager', () => ({
   markdownRenderManager: { request: vi.fn(() => vi.fn()) },
@@ -114,6 +114,24 @@ it('shows text immediately, then keeps parsed content while the next prefix is p
   expect(host.querySelector('p')?.textContent).toBe('first');
   await deliver('first next');
   expect(host.textContent).toBe('first next');
+});
+it('系统长截图不会把新挂载的 Markdown 原文占位截进去，已排好的消息保持原节点', async () => {
+  const source = '## 第四段';
+  const update = async (capture: boolean) => {
+    await act(async () => root.render(
+      <MarkdownCapture.Provider value={capture}><MarkdownBody content={source} /></MarkdownCapture.Provider>,
+    ));
+  };
+  await update(false);
+  expect(host.textContent).toBe(source);
+  await update(true);
+  expect(host.querySelector('h2')?.textContent).toBe('第四段');
+  await deliver(source, parseMarkdown(source));
+  const heading = host.querySelector('h2');
+  expect(heading).not.toBeNull();
+  await update(false);
+  await update(true);
+  expect(host.querySelector('h2')).toBe(heading);
 });
 it('does not show the old parsed answer after replacement', async () => {
   await render('old');

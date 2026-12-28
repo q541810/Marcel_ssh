@@ -33,6 +33,7 @@ import java.io.File
 
 class MainActivity : TauriActivity() {
   private var webViewRef: WebView? = null
+  private var stopScrollCapture: (() -> Unit)? = null
   /** Last IME height (physical px) pushed to the page — skip no-op updates. */
   private var lastImeBottomPx: Int = -1
   /** Last system navigation bar height (physical px) pushed to the page. */
@@ -309,6 +310,21 @@ class MainActivity : TauriActivity() {
     // @JavascriptInterface 注解的方法，用于前台保活服务与 Agent 通知
     webView.addJavascriptInterface(mobileBridge, "AndroidBridge")
 
+    // 等窗口挂载后登记长截图，独立于输入法和导航栏监听。
+    webView.post {
+      if (webViewRef !== webView || isDestroyed || !webView.isAttachedToWindow) return@post
+      stopScrollCapture?.invoke()
+      val xiaomi = if (XiaomiFocus.isXiaomi()) XiaomiScrollCapture(webView) else null
+      val stopXiaomi = xiaomi?.install()
+      val stopAndroid = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+        runCatching { AgentScrollCapture(webView, xiaomi).install(window) }.getOrNull()
+      } else null
+      stopScrollCapture = {
+        stopXiaomi?.invoke()
+        stopAndroid?.invoke()
+      }
+    }
+
     // With enableEdgeToEdge the system no longer shrinks the window for the
     // soft keyboard (adjustResize only dispatches WindowInsets). We do NOT
     // resize the WebView either: that would lift the bottom tab bar with the
@@ -428,6 +444,8 @@ class MainActivity : TauriActivity() {
   }
 
   override fun onDestroy() {
+    stopScrollCapture?.invoke()
+    stopScrollCapture = null
     phoneFolders.close()
     foregroundLink.close()
     stopWatchingLinux?.invoke()

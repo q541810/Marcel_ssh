@@ -8,6 +8,7 @@ import {
   clearUserGesture, isGestureActive, isNearBottom, isUpwardScroll, markUserGesture,
 } from '@/lib/agentScroll';
 import { isTurnStart, segmentTurns } from '@/lib/agentTurnFold';
+import { isAgentCaptureScroll, type CaptureAnchor } from '@/lib/agentScrollCapture';
 import { messageMatchesId } from '@/lib/messageId';
 import { isTaskBusy } from '@/lib/agentStatus';
 import { retainRecent } from '@/lib/retainedViews';
@@ -76,6 +77,8 @@ interface Props {
   foldTurns?: boolean;
   /** Standalone lists own following; live AgentTranscript explicitly opts out. */
   enableStickyFollow?: boolean;
+  /** 系统长截图期间保留起点行，便于在行高修正后还原原来的阅读位置。 */
+  capture?: (CaptureAnchor & { tailActive: boolean }) | null;
   onManualLayout?: () => void;
   listRef?: RefObject<AgentMessageListHandle | null>;
   /**
@@ -142,10 +145,10 @@ function DedicatedViewRetention({
 function MessageList({
   messages: sourceMessages, conversationId = '', rollbackDisabled = false, onRollback, onCopy, onCopyText, onFork, messagesEndRef,
   highlightMessageId = null, matchedMessageIds, searchKeyword, alwaysShowActions = false,
-  foldTurns: foldTurnsProp, enableStickyFollow = true, listRef, onManualLayout, maxRetainedViews,
+  foldTurns: foldTurnsProp, enableStickyFollow = true, listRef, onManualLayout, maxRetainedViews, capture,
 }: Props) {
   const visible = useContext(MarkdownVisibility);
-  const tailActive = useTaskStore((s) => Object.values(s.tasks).some(
+  const tailActive = useTaskStore((s) => capture?.tailActive ?? Object.values(s.tasks).some(
     (t) => t.conversationId === conversationId && !!t.sessionId && isTaskBusy(t.status),
   ));
   // 首次派发处汇总时间线，每次续派保留自己的行和消息 id。
@@ -248,7 +251,8 @@ function MessageList({
   const [loadError, setLoadError] = useState<string | null>(null);
   const loadErrorRef = useRef<string | null>(null);
   const loadEarlier = useCallback(async () => {
-    if (!visible || locatingMatch || !canLoad || loading.current || loadErrorRef.current) return;
+    if (!visible || locatingMatch || !canLoad || loading.current || loadErrorRef.current ||
+      scrollRef.current?.hasAttribute('data-agent-capture')) return;
     if (start > 0) {
       const node = scrollRef.current;
       if (!virtual && node) snapshot.current = { top: node.scrollTop, height: node.scrollHeight };
@@ -346,7 +350,7 @@ function MessageList({
     const observer = virtual ? new ResizeObserver(measure) : null;
     observer?.observe(node);
     const onScroll = () => {
-      if (!visible) return;
+      if (!visible || isAgentCaptureScroll(node)) return;
       const movedUp = isUpwardScroll(node.scrollTop, node.scrollHeight, lastScroll.current);
       lastScroll.current = { top: node.scrollTop, height: node.scrollHeight };
       // 用户没动过滚动：这次 scroll 是我们自己的贴底 / 虚拟列表的尺寸修正，别改跟随状态。
@@ -525,7 +529,7 @@ function MessageList({
       || row.message.compaction?.status === 'running'
     );
     return held.has(row.key) || retained.has(row.key) || active || exiting.has(row.key) || entering.has(row.key)
-      || foldAnchorKey === row.key;
+      || foldAnchorKey === row.key || capture?.row === row.key;
     }) ? [index] : [];
   })];
   const lastHighlight = useRef<string | null>(null);

@@ -90,7 +90,9 @@ const INTERACTIVE = 'button, a, input, textarea, select, [role="button"]';
  * 挂在容器上（内滚盒子自己挂一份，外层容器也会收到冒泡的 wheel）。
  */
 export function bindUserScrollIntent(node: HTMLElement, intent: ScrollIntent): () => void {
-  const mark = () => markUserGesture(intent);
+  const mark = () => {
+    if (!node.hasAttribute('data-agent-capture')) markUserGesture(intent);
+  };
   const pointer = (event: Event) => {
     // 点折叠箭头 / 按钮是「我在读」，不是滚动：手势不算，但跟随状态由调用方另行接管。
     if ((event.target as Element | null)?.closest?.(INTERACTIVE)) return;

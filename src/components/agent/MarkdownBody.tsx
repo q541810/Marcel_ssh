@@ -7,7 +7,7 @@ import { normalizeMathDelimiters } from '@/lib/mathDelimiters';
 import { markdownRenderManager } from '@/lib/markdownRenderManager';
 import type { MarkdownTree } from '@/lib/markdownProcessor';
 import { openExternalLink } from '@/lib/externalLinks';
-import { MarkdownVisibility } from './markdownVisibility';
+import { MarkdownCapture, MarkdownVisibility } from './markdownVisibility';
 import { inlineCodeFileRef, parseFileLink } from '@/lib/fileLink';
 import CodeBlock from './CodeBlock';
 import FileLinkChip from './FileLinkChip';
@@ -119,6 +119,7 @@ const SynchronousMarkdown = memo(function SynchronousMarkdown({ content, query }
  */
 export default memo(function MarkdownBody({ content, sync = false, searchKeyword = '' }: { content: string; sync?: boolean; searchKeyword?: string }) {
   const visible = useContext(MarkdownVisibility);
+  const capturing = useContext(MarkdownCapture);
   const owner = useRef(Symbol('markdown'));
   const [rendered, setRendered] = useState<{ tree: MarkdownTree; source: string } | null>(null);
   const [fallback, setFallback] = useState(() => typeof Worker === 'undefined');
@@ -130,10 +131,12 @@ export default memo(function MarkdownBody({ content, sync = false, searchKeyword
     });
   }, [content, fallback, sync, visible]);
 
-  if (fallback || sync) {
+  // 长截图会迅速翻到刚挂载的消息。仅替代尚未排版的原文占位，已渲染的代码块等保留节点和横向位置。
+  const ready = rendered && content.startsWith(rendered.source);
+  if (fallback || sync || (capturing && !ready)) {
     return <SynchronousMarkdown content={content} query={searchKeyword} />;
   }
-  return rendered && content.startsWith(rendered.source)
+  return ready
     ? <CompiledMarkdown tree={rendered.tree} query={searchKeyword} />
     : <div className="whitespace-pre-wrap">{highlightPlainText(content, searchKeyword)}</div>;
 });

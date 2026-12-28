@@ -9,8 +9,10 @@ import { MOBILE_MAX_RETAINED_VIEWS } from '@/lib/retainedViews';
 import type { AgentMessage } from '@/lib/types';
 import AgentMessageList, { type AgentMessageListHandle } from './AgentMessageList';
 import AgentRunStatus, { useConversationLoopRunning } from './AgentRunStatus';
-import { MarkdownVisibility } from './markdownVisibility';
+import { MarkdownCapture, MarkdownVisibility } from './markdownVisibility';
 import { useAgentScrollIntent } from '@/hooks/useAgentScrollIntent';
+import { useIsomorphicLayoutEffect } from '@/hooks/useStickyFollow';
+import { installAgentScrollCapture, isAgentCaptureScroll, type CaptureAnchor } from '@/lib/agentScrollCapture';
 import { JUMP_TTL_MS, useMessageJumpStore } from '@/stores/messageJumpStore';
 import { resolveJumpRequest } from '@/lib/jumpResolve';
 import SubagentAwaitingNotice from './SubagentAwaitingNotice';
@@ -45,12 +47,17 @@ export default memo(function AgentTranscript({
   onRollback, onCopy, onCopyText, onFork, emptyState, mobile = false, visible = true,
 }: Props) {
   const snapshot = useRef(EMPTY_MESSAGES);
+  const [session, setSession] = useState<(CaptureAnchor & { conversationId: string | null; tailActive: boolean }) | null>(null);
+  const capture = session?.conversationId === conversationId ? session : null;
   const messages = useConversationStore((s) =>
-    visible ? (conversationId ? s.messages[conversationId] ?? EMPTY_MESSAGES : EMPTY_MESSAGES) : snapshot.current,
+    visible && !capture ? (conversationId ? s.messages[conversationId] ?? EMPTY_MESSAGES : EMPTY_MESSAGES) : snapshot.current,
   );
   snapshot.current = messages;
   // 隐藏页不挂运行条，切回来直接读最新计数，避免后台持续刷新和重播数字动画。
-  const loopRunning = useConversationLoopRunning(visible ? conversationId : null);
+  const running = useConversationLoopRunning(visible ? conversationId : null);
+  const loopRunning = capture?.tailActive ?? running;
+  const runningRef = useRef(running);
+  runningRef.current = running;
   const containerRef = useRef<HTMLDivElement>(null);
   const intent = useAgentScrollIntent(containerRef, visible);
   const contentRef = useRef<HTMLDivElement>(null);
@@ -64,12 +71,19 @@ export default memo(function AgentTranscript({
   // 有消息时玛瑟尔坐在消息区右下角；空白页（没消息 / 用不了助手）由 emptyState 里的大图负责
   const readable = canInteract || (readOnly && !!conversationId);
   const perched = showMascot && canInteract && !!conversationId && messages.length > 0;
+  const capturable = mobile && visible && readable && !!conversationId && messages.length > 0;
+  useIsomorphicLayoutEffect(() => {
+    if (!capturable || !containerRef.current) return;
+    return installAgentScrollCapture(containerRef.current, (anchor) => {
+      setSession(anchor && { ...anchor, conversationId, tailActive: runningRef.current });
+    });
+  }, [capturable, conversationId]);
 
   // 跳转请求的执行方：请求属于本对话、本面板可见时，解析目标消息并交给列表句柄。
   // 对话还没切过来 / 消息还没载入时请求留在 store 里，messages 变化时重试；过期丢弃。
   const jumpRequest = useMessageJumpStore((s) => s.request);
   useEffect(() => {
-    if (!jumpRequest || !visible || !readable) return;
+    if (!jumpRequest || !visible || !readable || capture) return;
     if (jumpRequest.conversationId !== conversationId) return;
     const settle = () => useMessageJumpStore.getState().settle(jumpRequest.seq);
     if (Date.now() - jumpRequest.requestedAt > JUMP_TTL_MS) { settle(); return; }
@@ -80,7 +94,7 @@ export default memo(function AgentTranscript({
       return () => clearTimeout(timer);
     }
     if (listRef.current?.jumpToMessage(target.id)) settle();
-  }, [jumpRequest, visible, readable, conversationId, messages]);
+  }, [jumpRequest, visible, readable, conversationId, messages, capture]);
 
   const jumpScope = useMemo<MessageJumpScope | null>(
     () => (conversationId ? { conversationId } : null),
@@ -99,7 +113,7 @@ export default memo(function AgentTranscript({
    * 它也**不替用户认领「在底部」**：贴底状态只由用户自己滑回去或显式要求来恢复。
    */
   const follow = useCallback(() => {
-    if (isGestureActive(intent)) return;
+    if (isGestureActive(intent) || containerRef.current?.hasAttribute('data-agent-capture')) return;
     if (listRef.current) listRef.current.followBottom();
     else if (containerRef.current) containerRef.current.scrollTop = containerRef.current.scrollHeight;
   }, [intent]);
@@ -142,6 +156,7 @@ export default memo(function AgentTranscript({
     // 中间帧；若再套一层 rAF，每次内容变高/变矮（折叠动画、流式、拖宽）都会先画出一帧
     // 偏离底部的画面，下一帧再拉回，表现为上下抖动。
     const observer = new ResizeObserver(() => {
+      if (containerRef.current?.hasAttribute('data-agent-capture')) return;
       if (nearBottomRef.current) follow();
       else if (containerRef.current) {
         const node = containerRef.current;
@@ -160,7 +175,7 @@ export default memo(function AgentTranscript({
         className={`h-full min-h-0 overflow-y-auto overflow-x-hidden p-3 [container-type:inline-size] ${mobile ? 'overscroll-contain' : ''}`}
         onScroll={() => {
           const node = containerRef.current;
-          if (!node || !visible) return;
+          if (!node || !visible || isAgentCaptureScroll(node)) return;
           let near = isNearBottom(node.scrollTop, node.clientHeight, node.scrollHeight);
           const movedUp = isUpwardScroll(node.scrollTop, node.scrollHeight, lastScroll.current);
           lastScroll.current = { top: node.scrollTop, height: node.scrollHeight };
@@ -179,6 +194,7 @@ export default memo(function AgentTranscript({
           {(!readable || messages.length === 0) && emptyState}
           {readable && (
             <MarkdownVisibility.Provider value={visible}>
+            <MarkdownCapture.Provider value={!!capture}>
             <MessageJumpContext.Provider value={jumpScope}>
             <AgentMessageList
               listRef={listRef}
@@ -192,9 +208,11 @@ export default memo(function AgentTranscript({
               alwaysShowActions={mobile}
               maxRetainedViews={mobile ? MOBILE_MAX_RETAINED_VIEWS : undefined}
               enableStickyFollow={false}
+              capture={capture}
               onManualLayout={onManualLayout}
             />
             </MessageJumpContext.Provider>
+            </MarkdownCapture.Provider>
             </MarkdownVisibility.Provider>
           )}
           {canInteract && loopRunning && conversationId && <AgentRunStatus conversationId={conversationId} />}
