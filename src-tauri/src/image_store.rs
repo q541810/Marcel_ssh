@@ -107,10 +107,8 @@ pub fn save_image_base64(
 /// 目录不存在会建；已存在就覆盖（内容寻址的 blob 保证同名同内容，覆盖是幂等的）。
 pub fn save_bytes_from_sync(rel: &str, bytes: &[u8]) -> Result<(), String> {
     let path = resolve_relative(rel)?;
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent).map_err(|e| format!("create image dir: {e}"))?;
-    }
-    std::fs::write(&path, bytes).map_err(|e| format!("write image: {e}"))
+    // 缩略图、撤回和草稿都直接读本地文件，只能让完整内容对读者可见。
+    crate::data::atomic_write_bytes(&path, bytes).map_err(|e| format!("write image: {e}"))
 }
 
 /// 读图片原始字节（上传到同步 blob 用）。

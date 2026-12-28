@@ -1640,8 +1640,8 @@ impl SyncEngine {
 
     /// 按需拉一块同步来的图片（懒加载）。
     ///
-    /// 只在**对话档开着 + 已开启同步**时工作；本机没有该文件、或对端已经删了，都返回 `Ok(None)`
-    /// ——调用方据此给用户一句人话（「图片在另一台设备上，暂时取不到」），不要当成错误。
+    /// 只在对话档和同步都开着时工作。另一台设备离线分叉后，分支里的图片
+    /// 可能来自本机此前上传的文件。图片和私钥共用 blob 目录，必须核对图片格式。
     pub async fn fetch_blob(
         &mut self,
         device: &str,
@@ -1650,12 +1650,25 @@ impl SyncEngine {
         if !self.ledger.enabled() || !self.ledger.st.tier_enabled(SyncTier::Conversation) {
             return Ok(None);
         }
-        if !is_valid_device_id(device) || device == self.ledger.st.device_id {
+        if !is_valid_device_id(device) {
             return Ok(None);
         }
         let backend = self.ensure_backend()?;
         let dk = self.data_key()?;
-        crate::sync::blob::download_blob(&backend, &dk, device, name).await
+        let Some(mut bytes) = crate::sync::blob::download_blob(&backend, &dk, device, name).await?
+        else {
+            return Ok(None);
+        };
+        let valid = image::ImageReader::new(std::io::Cursor::new(&bytes))
+            .with_guessed_format()
+            .ok()
+            .and_then(|reader| reader.into_dimensions().ok())
+            .is_some_and(|(w, h)| w > 0 && h > 0);
+        if !valid {
+            zeroize::Zeroize::zeroize(&mut bytes);
+            return Err(AppError::Other("同步图片格式无效。".into()));
+        }
+        Ok(Some(bytes))
     }
 
     /// 测试专用：跳过「捕获」，直接拉取并落地——模拟「防抖窗口里本机刚改了东西、还没被捕获，

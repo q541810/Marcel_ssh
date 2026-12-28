@@ -50,6 +50,8 @@ mod conv_scope_guard;
 mod scope_guard;
 #[cfg(test)]
 mod tests;
+#[cfg(all(test, target_os = "windows"))]
+pub(crate) use tests::with_synced_image_fork;
 
 pub use manager::{SyncManager, SyncWiring};
 pub use streams::StreamProgress;

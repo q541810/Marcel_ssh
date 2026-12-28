@@ -8,6 +8,7 @@ pub mod conversation_persister;
 pub mod interaction;
 pub mod jev_approval;
 pub mod manager;
+pub(crate) mod message_images;
 pub mod model_approval;
 pub mod plan_handler;
 pub mod risk;

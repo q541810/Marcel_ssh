@@ -647,18 +647,34 @@ impl ConversationDb {
         &self,
         rel: &str,
     ) -> Result<Option<(String, String)>, crate::error::AppError> {
+        self.sync_image_for_message(None, rel)
+    }
+
+    /// 续聊已有消息 ID，按主键索引精确查找，不为每张缺图遍历整个会话。
+    pub(crate) fn sync_image_for_message(
+        &self,
+        message: Option<&str>,
+        rel: &str,
+    ) -> Result<Option<(String, String)>, crate::error::AppError> {
         let Some((owner, _)) = rel.split_once('/') else {
             return Ok(None);
         };
+        let sql = if message.is_some() {
+            "SELECT synced_images_json FROM messages WHERE id = ?2
+             AND (conversation_id = ?1) IS TRUE AND synced_images_json IS NOT NULL"
+        } else {
+            "SELECT synced_images_json FROM messages WHERE conversation_id = ?1
+             AND synced_images_json IS NOT NULL"
+        };
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn
-            .prepare(
-                "SELECT synced_images_json FROM messages WHERE conversation_id = ?1
-                 AND synced_images_json IS NOT NULL",
-            )
+            .prepare_cached(sql)
             .map_err(|e| crate::error::AppError::Other(format!("查图片同步信息失败：{e}")))?;
+        let params = std::iter::once(owner).chain(message);
         let rows = stmt
-            .query_map([owner], |r| r.get::<_, String>(0))
+            .query_map(rusqlite::params_from_iter(params), |r| {
+                r.get::<_, String>(0)
+            })
             .map_err(|e| crate::error::AppError::Other(format!("查图片同步信息失败：{e}")))?;
         for json in rows.flatten() {
             for (path, device, blob) in messages::synced_images(owner, &json) {

@@ -12,7 +12,7 @@
 //! - 无 durable 锁：单任务单循环天然互斥；手动压缩有 busy 守卫（运行中拒绝）。
 //! - 可见性：生命周期事件（开始/进度/完成/跳过）经 `on_event` 回调**实时**
 //!   回报，由调用方负责发前端事件与落库；同时收集进 `CompactionRun.events`
-//!   供日志。本模块自身无副作用（除 LLM 摘要调用与 messages 变更）。
+//!   供日志。正式摘要请求只为选定区间补齐视觉模型需要的图片缓存。
 //! - 定位：`tail_db_id` = 被压区间末条消息的 `db_id`（历史由后端快照投影
 //!   保留前端可定位的 id、运行中消息由 `save_msg` 回填）。区间收缩保证
 //!   末条必有 id；前端/后端按 id 精确插卡，**无指纹、无数数**。
@@ -411,6 +411,7 @@ fn anchor_after_prune(anchor: Option<u64>, saved: usize) -> usize {
 pub async fn compact_if_needed(
     msgs: &mut Vec<LlmMessage>,
     manager: &LlmManager,
+    images: Option<(&crate::AppState, &str)>,
     tools: &ToolSchema,
     context_window: u64,
     pressure_anchor: Option<u64>,
@@ -545,6 +546,7 @@ pub async fn compact_if_needed(
             match compact_region(
                 msgs,
                 manager,
+                images,
                 &range,
                 tools,
                 cancel_rx,
@@ -700,6 +702,7 @@ pub async fn compact_if_needed(
                 match compact_region(
                     msgs,
                     manager,
+                    images,
                     &range,
                     tools,
                     cancel_rx,
@@ -784,6 +787,7 @@ pub async fn compact_if_needed(
 async fn compact_region(
     msgs: &mut Vec<LlmMessage>,
     manager: &LlmManager,
+    images: Option<(&crate::AppState, &str)>,
     range: &region::RangeSelection,
     tools: &ToolSchema,
     cancel_rx: &mut watch::Receiver<bool>,
@@ -796,6 +800,22 @@ async fn compact_region(
         on_event,
         CompactionEvent::SummarizingStart { trigger },
     );
+
+    // 已通过收益、预算、配对、锚点检查。只补摘要实际要看的区间，保留的尾部
+    // 交给常规请求按自己的模型能力处理。降级重试只会收窄区间，无需重新下载。
+    if let Some((state, conversation)) = images {
+        if !crate::agent::message_images::prepare_history_images(
+            state,
+            conversation,
+            &msgs[range.start..=range.end],
+            manager.config(),
+            cancel_rx,
+        )
+        .await
+        {
+            return Err("已取消".into());
+        }
+    }
 
     // 摘要调用**不**复用会话 system 提示：msl 的会话 system 是中文人格设定
     // （"你是玛瑟尔 SSH…中文优先"），与英文压缩指令冲突，会把摘要模型带偏成

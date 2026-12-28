@@ -242,6 +242,16 @@ impl LlmMessage {
         }
     }
 
+    /// 取图和两种协议组装请求共用同一条规则。
+    pub(crate) fn can_attach_images(&self) -> bool {
+        self.role == LlmRole::User
+            || (self.role == LlmRole::Tool
+                && self
+                    .tool_call_id
+                    .as_deref()
+                    .is_some_and(|id| !id.is_empty()))
+    }
+
     /// 发给模型的文本：`sent_at` 有值的用户消息在正文前补一行时间标记，其余原样。
     /// 请求体构建（`stream_common::build_request_content`，两种协议共用）是唯一调用方——标记不进内存
     /// 里的 `content`，也就不会被落库或显示。
@@ -358,6 +368,12 @@ pub struct LlmConfig {
     /// 这些头里经常带令牌。解析配置时由 `build_resolved` 读出来塞进来。
     #[serde(default)]
     pub extra_headers: std::collections::BTreeMap<String, String>,
+}
+
+impl LlmConfig {
+    pub(crate) fn first_byte_timeout(&self) -> std::time::Duration {
+        std::time::Duration::from_secs(self.first_byte_timeout_secs.clamp(20, 250))
+    }
 }
 
 fn default_provider() -> ProviderType {

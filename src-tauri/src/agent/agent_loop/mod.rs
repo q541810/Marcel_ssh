@@ -520,6 +520,7 @@ pub(super) async fn run_agent_loop(
         // 门控、压力压缩、流式请求、用量记账与错误/溢出处置。
         let assistant_msg = match request_round_reply(
             &state,
+            round == 0,
             &app,
             &event_name,
             &task_id,

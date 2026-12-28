@@ -25,6 +25,10 @@ const DOCS = import.meta.glob(
 
 const STALE_PHRASES: { pattern: RegExp; current: string }[] = [
   {
+    pattern: /图片必须 `image_store::copy_image` 真复制/,
+    current: '分叉时复制已缓存的图片。若有未缓存图片，整组同步引用按原序号改写到新会话，不能跳过缺图。',
+  },
+  {
     pattern: /才允许从旧共用槽位一次性迁移到空的 Tavily 槽位/,
     current: '仅本机明确选用 Tavily 的旧配置会启动迁移。失败按本机标记重试，用户或同步改动 Brave 或 Tavily 的搜索密钥后停止重试。',
   },

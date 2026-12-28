@@ -17,7 +17,7 @@ use chrono::{DateTime, Utc};
 use rusqlite::{params, Connection};
 use uuid::Uuid;
 
-use super::messages::{StoredMessage, MESSAGES_COLUMNS};
+use super::messages::{synced_images, StoredMessage, MESSAGES_COLUMNS};
 use super::model::Conversation;
 use super::usage::ConversationUsage;
 use super::ConversationDb;
@@ -35,6 +35,10 @@ pub enum ForkError {
     TailBusy,
     #[error("这个位置之前没有可以复制的消息")]
     Empty,
+    #[error("分叉未完成。{timestamp} 的第 {number} 张图片无法复制，也没有完整的同步副本。请检查图片和存储空间，或从更早的回合分叉。")]
+    ImageUnavailable { timestamp: String, number: usize },
+    #[error("分叉未完成。{timestamp} 的第 {number} 张图片复制失败，请检查存储空间后重试。")]
+    ImageCopy { timestamp: String, number: usize },
     #[error("分叉失败：{0}")]
     Db(#[from] rusqlite::Error),
 }
@@ -135,6 +139,69 @@ fn references_child(row: &StoredMessage, id: &str) -> bool {
             .is_some_and(|j| j.contains(id))
 }
 
+/// 有缓存的图片真复制。整条消息都复制成功时按本机新消息上传。
+/// 否则保留整组下载引用，只改分支的桶和文件名。不能把缺图过滤掉再给下一张补号。
+fn copy_row_images(
+    conn: &Connection,
+    row: &StoredMessage,
+    conversation: &str,
+    message: &str,
+    copied_dirs: &mut Vec<String>,
+) -> Result<(Option<String>, Option<String>), ForkError> {
+    let Some(paths) = row
+        .image_paths_json
+        .as_deref()
+        .and_then(|j| serde_json::from_str::<Vec<String>>(j).ok())
+        .filter(|paths| !paths.is_empty())
+    else {
+        return Ok((None, None));
+    };
+    if !copied_dirs.iter().any(|dir| dir == conversation) {
+        copied_dirs.push(conversation.to_owned());
+    }
+    let mut destinations = Vec::with_capacity(paths.len());
+    let mut missing = None;
+    for (index, path) in paths.iter().enumerate() {
+        // 只有源文件未缓存才能退回同步引用。复制一旦开始，写入失败必须回滚整桶。
+        let copy_error = |_| ForkError::ImageCopy {
+            timestamp: row.timestamp.clone(),
+            number: index + 1,
+        };
+        let rel = if crate::image_store::absolute_path(path)
+            .map_err(copy_error)?
+            .is_file()
+        {
+            crate::image_store::copy_image(path, conversation, message, index)
+                .map_err(copy_error)?
+        } else {
+            missing.get_or_insert(index);
+            crate::image_store::relative_path(conversation, message, index)
+        };
+        destinations.push(rel);
+    }
+    let Some(index) = missing else {
+        return Ok((Some(serde_json::json!(destinations).to_string()), None));
+    };
+    let refs: Option<String> = conn
+        .prepare_cached("SELECT synced_images_json FROM messages WHERE id = ?1")?
+        .query_row([&row.id], |r| r.get(0))?;
+    let refs: HashMap<_, _> = synced_images(&row.conversation_id, refs.as_deref().unwrap_or(""))
+        .map(|(path, device, blob)| (path, (device, blob)))
+        .collect();
+    let mut rewritten = Vec::with_capacity(paths.len());
+    for (path, rel) in paths.iter().zip(destinations) {
+        let Some((device, blob)) = refs.get(path.as_str()) else {
+            // 本地文件丢失且没有可独立恢复的整组引用。事务回滚，不留下错位的分支。
+            return Err(ForkError::ImageUnavailable {
+                timestamp: row.timestamp.clone(),
+                number: index + 1,
+            });
+        };
+        rewritten.push(serde_json::json!({"rel": rel, "device": device, "blob": blob}));
+    }
+    Ok((None, Some(serde_json::Value::Array(rewritten).to_string())))
+}
+
 /// 逐行复制消息到新会话，返回 旧 id → 新 id。
 ///
 /// 用 `INSERT … SELECT` 在库内搬运，created_at / timestamp 等原样保留（与写库同源的
@@ -153,8 +220,7 @@ fn copy_rows(
             "id" => "?1",
             "conversation_id" => "?2",
             "image_paths_json" => "?3",
-            // 分叉图片改了会话桶和文件名，必须按新路径登记同步引用。
-            "synced_images_json" => "NULL",
+            "synced_images_json" => "?6",
             "turn_state" => "?4",
             other => other,
         })
@@ -170,36 +236,8 @@ fn copy_rows(
     for m in rows {
         let new_id = Uuid::new_v4().to_string();
 
-        // 图片按会话分桶、删会话整桶删，所以必须真复制。源文件已经丢了的图跳过
-        // （原会话里它本来就是裂的）。
-        let mut new_images: Vec<String> = Vec::new();
-        if let Some(paths) = m
-            .image_paths_json
-            .as_deref()
-            .and_then(|j| serde_json::from_str::<Vec<String>>(j).ok())
-        {
-            for path in paths {
-                match crate::image_store::copy_image(
-                    &path,
-                    new_conversation_id,
-                    &new_id,
-                    new_images.len(),
-                ) {
-                    Ok(rel) => {
-                        if !copied_image_dirs.iter().any(|d| d == new_conversation_id) {
-                            copied_image_dirs.push(new_conversation_id.to_string());
-                        }
-                        new_images.push(rel);
-                    }
-                    Err(e) => log::warn!("分叉时复制图片 {path} 失败，已跳过：{e}"),
-                }
-            }
-        }
-        let new_images_json = if new_images.is_empty() {
-            None
-        } else {
-            serde_json::to_string(&new_images).ok()
-        };
+        let (new_images_json, synced_images_json) =
+            copy_row_images(conn, m, new_conversation_id, &new_id, copied_image_dirs)?;
 
         // 没有任务在跑这条副本：`running` 只可能是来源遗留的崩溃痕迹，按「中断」带过来。
         let turn_state = match m.turn_state.as_deref() {
@@ -212,7 +250,8 @@ fn copy_rows(
             new_conversation_id,
             new_images_json,
             turn_state,
-            m.id
+            m.id,
+            synced_images_json
         ])?;
         // 同步按每行最后一次变更排序。必须在插下一行前改完当前行，否则被压末行
         // 与压缩卡的 created_at 相同，另一台设备会把末行排在卡后，重新送入上下文。
@@ -698,6 +737,56 @@ mod tests {
         assert_eq!(copied[0].reasoning_content, row.reasoning_content);
         assert_eq!(copied[0].user_input_json, row.user_input_json);
         assert_eq!(copied[0].provider_output_json.as_deref(), Some(ticket));
+    }
+
+    #[test]
+    fn synced_history_images_missing_local_file_rolls_back_only_the_incomplete_branch() {
+        use crate::image_store;
+
+        let _guard = image_store::test_lock();
+        let dir = tempfile::tempdir().unwrap();
+        image_store::init(dir.path());
+        let db = create_test_db();
+        let id = db.create_conversation("conn", "原会话").unwrap().id;
+        let anchor = db
+            .save_message(&id, "user", "开始", "2026-01-01T00:00:00Z", None, None)
+            .unwrap();
+        let missing = image_store::relative_path(&id, "user", 0);
+        let second = image_store::save_image_bytes(&id, "user", 1, b"second").unwrap();
+        let pictures = serde_json::json!([missing, second]);
+        let row = db
+            .save_message_with_images(
+                &id,
+                "user",
+                "第 2 张",
+                "2026-01-01T00:01:00Z",
+                None,
+                None,
+                Some(&pictures.to_string()),
+            )
+            .unwrap();
+        assert!(matches!(
+            db.fork_conversation(&id, None, "缺图", false),
+            Err(ForkError::ImageUnavailable { number: 1, .. })
+        ));
+        // 有完整的远端引用，但已缓存文件为空导致复制失败。不能当作未下载而提交。
+        let refs = serde_json::json!([
+            {"rel": missing, "device": "peer", "blob": "a".repeat(64)},
+            {"rel": second, "device": "peer", "blob": "b".repeat(64)},
+        ]);
+        db.sync_set_images(&row.id, &refs.to_string()).unwrap();
+        std::fs::write(image_store::absolute_path(&missing).unwrap(), b"").unwrap();
+        assert!(matches!(
+            db.fork_conversation(&id, None, "复制失败", false),
+            Err(ForkError::ImageCopy { number: 1, .. })
+        ));
+        assert_eq!(db.list_all_conversation_ids().unwrap(), [id.clone()]);
+        assert_eq!(image_store::read_image_bytes(&second).unwrap(), b"second");
+        let ok = db
+            .fork_conversation(&id, Some(&AnchorRef::ById(&anchor.id)), "更早", false)
+            .unwrap();
+        assert_eq!(db.load_messages(&ok.conversation.id).unwrap().len(), 1);
+        db.delete_conversation(&id).unwrap();
     }
 
     #[test]

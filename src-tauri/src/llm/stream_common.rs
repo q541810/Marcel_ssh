@@ -86,16 +86,17 @@ pub(crate) fn build_request_content(m: &LlmMessage, send_images: bool) -> Reques
         return RequestContent::Text(content.into_owned());
     };
 
-    let tool =
-        m.role == LlmRole::Tool && m.tool_call_id.as_deref().is_some_and(|id| !id.is_empty());
+    let tool = m.role == LlmRole::Tool && m.can_attach_images();
     let unavailable = |mut text: String| {
         append_image_placeholders(&mut text, paths.len());
         if tool {
             text.push_str(" (image unavailable; no visual content provided)");
+        } else if send_images && m.role == LlmRole::User {
+            text.push_str("\n图片快照缺失，未附图。");
         }
         RequestContent::Text(text)
     };
-    if !send_images || !(m.role == LlmRole::User || tool) {
+    if !send_images || !m.can_attach_images() {
         return unavailable(content.into_owned());
     }
 
@@ -122,10 +123,11 @@ pub(crate) fn build_request_content(m: &LlmMessage, send_images: bool) -> Reques
     }
     let mut content = content.into_owned();
     // 路径按原附件顺序编号。部分缓存缺失时只在本次请求标注对应关系，不改写历史。
-    if !tool && !missing.is_empty() {
+    if !missing.is_empty() {
+        let mut missing = missing.into_iter().peekable();
         let mut sent = 0;
         for number in 1..=paths.len() {
-            if missing.contains(&number) {
+            if missing.next_if_eq(&number).is_some() {
                 content.push_str(&format!("\n图片 {number}：快照缺失，未附图。"));
             } else {
                 sent += 1;

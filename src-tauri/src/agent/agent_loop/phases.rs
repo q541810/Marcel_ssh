@@ -252,6 +252,7 @@ pub(super) fn restore_plan_context(
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn request_round_reply(
     state: &AppState,
+    first_round: bool,
     app: &AppHandle,
     event_name: &str,
     task_id: &str,
@@ -291,6 +292,7 @@ pub(super) async fn request_round_reply(
     let run = crate::agent::context::compact_if_needed(
         messages,
         compact_manager,
+        Some((state, conversation_id)),
         tools,
         agent_settings.context_window,
         *pressure_anchor,
@@ -323,6 +325,20 @@ pub(super) async fn request_round_reply(
     if run.outcome.is_some() {
         restore_plan_context(state, task_id, messages);
         tools = task_tools.tools_for_round(is_subtask, &persister.conv_db, conversation_id);
+    }
+
+    // 只为压缩后仍要发送的历史补图。本轮新图片已落盘，后续工具轮和重试不再扫描。
+    if first_round
+        && !crate::agent::message_images::prepare_history_images(
+            state,
+            conversation_id,
+            messages,
+            llm_manager.config(),
+            cancel_rx,
+        )
+        .await
+    {
+        return RoundOutcome::Stop(LoopOutcome::Cancelled);
     }
 
     // 这一轮请求的上下文构成估算（system / 工具 schema / 对话消息）。
@@ -482,6 +498,7 @@ pub(super) async fn request_round_reply(
                 let run = crate::agent::context::compact_if_needed(
                     messages,
                     compact_manager,
+                    Some((state, conversation_id)),
                     tools,
                     agent_settings.context_window,
                     *pressure_anchor,

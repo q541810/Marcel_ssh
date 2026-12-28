@@ -49,7 +49,7 @@ impl LlmHttp {
 
     /// 首字超时（秒，20–250 夹取）。
     pub(crate) fn first_byte_timeout(&self) -> Duration {
-        Duration::from_secs(self.config.first_byte_timeout_secs.clamp(20, 250))
+        self.config.first_byte_timeout()
     }
 
     pub(super) fn build_headers(&self) -> Result<HeaderMap, LlmError> {

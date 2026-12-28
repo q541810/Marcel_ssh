@@ -124,6 +124,7 @@ pub async fn agent_compact_conversation(
     let run = crate::agent::context::compact_if_needed(
         &mut messages,
         &llm_manager,
+        Some((state.inner(), &conversation_id)),
         &tools,
         0,    // context_window 仅 pressure 触发使用，Manual 跳过阈值
         None, // pressure 锚点仅 pressure 触发使用

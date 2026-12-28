@@ -4,6 +4,7 @@ use tauri::State;
 use crate::agent::conversation::{
     AnchorRef, Conversation, ConversationSearchResult, ForkError, HistoryConversation, HistorySearch,
 };
+use crate::agent::message_images::ensure_synced_image;
 use crate::agent::task::AgentTaskPlan;
 use crate::error::AppError;
 use crate::AppState;
@@ -893,30 +894,10 @@ pub async fn agent_read_message_image(
 
 /// 历史缩略图和撤回恢复共用同步服务取图，不连接原 SSH 主机。
 async fn fetch_synced_image(state: &AppState, relative_path: &str) -> Result<(), AppError> {
-    let Some((device, blob)) = state
-        .conversation_db
-        .sync_blob_ref_for(relative_path)
-        .map_err(|e| AppError::Agent(format!("查询图片同步信息失败: {e}")))?
-    else {
-        return Err(AppError::Agent(
-            "这张图片在本地找不到了（可能已被删除）。".into(),
-        ));
-    };
-    let Some(bytes) = state.sync.fetch_blob(device, blob).await? else {
-        return Err(AppError::Agent(
-            "图片在另一台设备上，暂时取不到（那台设备可能已关闭同步或删掉了它）。".into(),
-        ));
-    };
-    // 网络等待期间对话可能已被撤回或删除。
-    if state
-        .conversation_db
-        .sync_blob_ref_for(relative_path)?
-        .is_none()
-    {
-        return Err(AppError::Agent("图片已删除".into()));
-    }
-    crate::image_store::save_bytes_from_sync(relative_path, &bytes)
-        .map_err(|e| AppError::Agent(format!("保存同步来的图片失败: {e}")))
+    ensure_synced_image(state, relative_path, |device, blob| {
+        state.sync.fetch_blob(device, blob)
+    })
+    .await
 }
 
 /// Delete a single persisted message image by relative path (idempotent).

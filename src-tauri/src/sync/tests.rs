@@ -3137,6 +3137,131 @@ async fn deleting_a_conversation_replicates_one_tombstone_and_clears_the_image_b
     }
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn synced_history_images_require_enabled_tier_and_valid_image_content() {
+    let (mut a, mut b, cloud) = paired_and_synced().await;
+    a.enable_conv_tier().await;
+    let _lock = lock_sync_test_images();
+    let id = a.new_chat("格式检查", 0);
+    let path = crate::image_store::save_image_bytes(&id, "broken", 0, b"not a picture").unwrap();
+    a.conv()
+        .save_message_with_images(
+            &id,
+            "user",
+            "损坏的快照",
+            "2026-01-01T00:00:00Z",
+            None,
+            None,
+            Some(&json!([path]).to_string()),
+        )
+        .unwrap();
+    a.sync().await;
+    let (device, blob) = a.conv().sync_blob_ref_for(&path).unwrap().unwrap();
+    cloud.clear_calls();
+    assert!(b.engine.fetch_blob(&device, &blob).await.unwrap().is_none());
+    assert!(a
+        .engine
+        .fetch_blob("../invalid", &blob)
+        .await
+        .unwrap()
+        .is_none());
+    assert!(cloud.calls().is_empty());
+    assert!(a.engine.fetch_blob(&device, &blob).await.is_err());
+    b.enable_conv_tier().await;
+    assert!(b.engine.fetch_blob(&device, &blob).await.is_err());
+    crate::image_store::delete_conversation_images(&id);
+}
+
+/// 给生产 Agent 测试提供真实的跨设备历史。调用方持有图片测试锁。
+#[cfg(target_os = "windows")]
+pub(crate) async fn with_synced_image_fork(
+    pictures: &[Vec<u8>],
+    check: impl std::ops::AsyncFnOnce(
+        SyncManager,
+        Arc<crate::agent::conversation::ConversationDb>,
+        MemoryStorage,
+        String,
+    ),
+) -> TempDir {
+    use crate::image_store;
+
+    let (mut a, mut b, cloud) = paired_and_synced().await;
+    a.enable_conv_tier().await;
+    b.enable_conv_tier().await;
+    let id = a.new_chat("图片对比", 0);
+    let paths: Vec<_> = pictures
+        .iter()
+        .enumerate()
+        .map(|(i, bytes)| image_store::save_image_bytes(&id, "photo", i, bytes).unwrap())
+        .collect();
+    a.conv()
+        .save_message_with_images(
+            &id,
+            "user",
+            "比较图片 1 和图片 2",
+            "2026-01-01T00:01:00Z",
+            None,
+            None,
+            Some(&json!(&paths[..2]).to_string()),
+        )
+        .unwrap();
+    a.conv()
+        .save_message_with_images(
+            &id,
+            "tool",
+            "查看参考图",
+            "2026-01-01T00:02:00Z",
+            Some(r#"{"id":"reference","name":"view_image","arguments":{"path":"/reference.png"}}"#),
+            None,
+            Some(&json!([paths[2]]).to_string()),
+        )
+        .unwrap();
+    a.sync().await;
+    b.sync().await;
+    // 进程共用一个图片根，删本地缓存来模拟 B 只预览过第二张、从未展开过看图卡片。
+    image_store::delete_image(&paths[0]).unwrap();
+    image_store::delete_image(&paths[2]).unwrap();
+    let fork = b
+        .conv()
+        .fork_conversation(&id, None, "分支", false)
+        .unwrap()
+        .conversation
+        .id;
+    let rows = b.conv().load_messages(&fork).unwrap();
+    let copied: Vec<String> =
+        serde_json::from_str(rows[0].image_paths_json.as_deref().unwrap()).unwrap();
+    assert_eq!(copied.len(), 2);
+    assert!(copied[0].ends_with("_0.webp"));
+    assert!(copied[1].ends_with("_1.webp"));
+    assert_eq!(
+        image_store::read_image_bytes(&copied[1]).unwrap(),
+        pictures[1]
+    );
+    assert!(b.conv().sync_pending_images().unwrap().is_empty());
+    b.sync().await;
+    a.sync().await;
+    a.conv().delete_conversation_cascade(&id).unwrap();
+    a.sync().await;
+    b.sync().await;
+    assert!(!b.conv_exists(&id));
+    // 分叉到达原设备 A 时仍可按新路径下载此前自己上传的正文。
+    let (device, blob) = a.conv().sync_blob_ref_for(&copied[0]).unwrap().unwrap();
+    assert_eq!(a.status().device_id.as_ref(), Some(&device));
+    assert_eq!(
+        a.engine.fetch_blob(&device, &blob).await.unwrap().as_ref(),
+        Some(&pictures[0])
+    );
+    let sync = manager_over(&mut b);
+    let worker = tokio::spawn(sync.take_actor(Timing::default()).unwrap());
+    cloud.clear_calls();
+    check(sync, b.conversation_db.clone(), cloud, fork.clone()).await;
+    worker.abort();
+    let _ = worker.await;
+    image_store::delete_conversation_images(&fork);
+    // 调用方先关闭运行时、卸载 Tauri 状态，才能删除仍被 SQLite 打开的数据库。
+    b.dir
+}
+
 /// A 分叉一段对话 → B 也有，且 `forked_from_id` 正确。
 #[tokio::test(flavor = "multi_thread")]
 async fn forked_conversations_replicate_with_their_source_pointer() {

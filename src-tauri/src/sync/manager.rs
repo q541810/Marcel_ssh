@@ -753,7 +753,10 @@ async fn handle_cmd(engine: &mut SyncEngine, sched: &mut Scheduler, cmd: Cmd) {
             name,
             reply,
         } => {
-            let _ = reply.send(engine.fetch_blob(&device, &name).await);
+            // 取图可能排在整轮同步后。续聊已经停止或超时就不再发请求。
+            if !reply.is_closed() {
+                let _ = reply.send(engine.fetch_blob(&device, &name).await);
+            }
         }
         Cmd::SyncNow(reply) => {
             sched.mark_ready();
