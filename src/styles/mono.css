@@ -375,7 +375,7 @@ html[data-marcel-platform] {
   }
 }
 
-/* 导航始终独占一列，展开和收起只改变旁边的连接面板。 */
+/* 展开时由侧栏决定列宽，导航在底部自然占高。收起时只留原来的窄导航。 */
 html[data-marcel-platform='desktop'] {
   & header:has(.mono-logo) {
     height: 40px;
@@ -405,14 +405,26 @@ html[data-marcel-platform='desktop'] {
     background: var(--color-surface-sunken);
   }
   & .mono-rail-wrap {
-    display: flex;
+    display: grid;
+    grid-template-rows: minmax(0, 1fr) auto;
     flex: none;
     align-self: stretch;
     min-width: 0;
+    background: var(--color-surface-sunken);
+  }
+  & .mono-rail-wrap > aside {
+    grid-area: 1 / 1;
+    min-height: 0;
+    background: var(--color-surface-sunken);
+  }
+  & .mono-rail-wrap[data-expanded='false'] > aside {
+    visibility: hidden;
   }
   & .mono-rail-wrap > nav {
+    grid-area: 1 / 1;
+    justify-self: start;
+    contain: inline-size;
     display: flex;
-    flex: none;
     flex-direction: column;
     align-items: stretch;
     justify-content: space-between;
@@ -478,6 +490,57 @@ html[data-marcel-platform='desktop'] {
     right: 4px;
     bottom: auto;
   }
+  & .mono-rail-wrap[data-expanded='true'] > nav {
+    grid-row: 2;
+    justify-self: stretch;
+    justify-content: flex-start;
+    height: auto;
+    max-height: 45vh;
+    padding: 8px 12px 10px;
+    gap: 5px;
+
+    & button > :is(svg, img) {
+      flex: none;
+      width: 17px;
+      height: 17px;
+      stroke-width: 1.6;
+    }
+    & > div:first-child {
+      flex-direction: row;
+      overflow-x: auto;
+      scrollbar-width: none;
+
+      & button {
+        flex: 1 0 40px;
+        width: auto;
+        height: 32px;
+      }
+      & .mono-nav-name {
+        display: none;
+      }
+    }
+    & > div:nth-child(2) {
+      gap: 1px;
+
+      & button {
+        flex-direction: row;
+        justify-content: flex-start;
+        height: 35px;
+        padding: 0 12px;
+        gap: 12px;
+      }
+      & button:where(:not([aria-pressed='true'])) {
+        color: var(--color-fg);
+      }
+      & .mono-nav-name {
+        font-size: var(--text-body);
+      }
+      & .badge-pop-in {
+        position: static;
+        margin-left: auto;
+      }
+    }
+  }
   & .mono-host-row {
     --host-gap: 11px;
     gap: var(--host-gap);
@@ -537,9 +600,6 @@ html[data-marcel-platform='desktop'] {
     & .mono-rail-wrap > nav button {
       transition: none;
     }
-  }
-  & .mono-rail-wrap > aside {
-    background: var(--color-surface-sunken);
   }
   & [data-region='terminal'] {
     background: var(--color-surface);

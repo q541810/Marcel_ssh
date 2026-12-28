@@ -176,7 +176,7 @@ export default function App() {
   const rehydrateInjections = usePluginStore((s) => s.rehydrateInjections);
   const pluginRefreshKey = usePluginStore((s) => s.refreshKey);
 
-  const sidebarOpen = workspaceLayout?.sidebarOpen ?? DEFAULT_WORKSPACE_LAYOUT.sidebarOpen;
+  const sidebarRequested = workspaceLayout?.sidebarOpen ?? DEFAULT_WORKSPACE_LAYOUT.sidebarOpen;
   const agentPanelOpen = workspaceLayout?.agentOpen ?? DEFAULT_WORKSPACE_LAYOUT.agentOpen;
   /**
    * 右侧固定栏（dock）现在停谁：默认 Agent 面板；开启「Agent 占主区域」后与终端互换，
@@ -202,7 +202,8 @@ export default function App() {
   // agent: 固定取 order 最小者，builtin.agent(order=10, 不可禁用) 常驻，
   // 插件 agent 视图必须 order<10 才能显示（同时顶掉内置 Agent 面板），实际不可用
   const agentProvider = isExclusive ? null : agentProviders[0];
-  const effectiveSidebarOpen = sidebarOpen && !isExclusive && sidebarProvider !== null;
+  // 布局求解、拖动和导航排版都以实际可见状态为准，切换视图时保留用户的开合偏好。
+  const sidebarOpen = sidebarRequested && sidebarProvider !== null;
   // dock 里停谁由 agentPrimary 决定：停终端时它永远在（终端是常驻中心视图）
   const dockProvider = agentPrimary ? centerProviders[0] : agentProvider;
   const effectiveAgentPanelOpen = agentPanelOpen && !isExclusive && dockProvider !== null;
@@ -340,9 +341,9 @@ export default function App() {
    * （`transition: none`），transitionend 就不会来了。时长与 aside 的补间同源。
    * 落定后内容层才收回 0（见 `resolveSidebarInnerWidth`），补间途中一直撑在内容宽度上。
    */
-  const [sidebarCollapseSettled, setSidebarCollapseSettled] = useState(!effectiveSidebarOpen);
+  const [sidebarCollapseSettled, setSidebarCollapseSettled] = useState(!sidebarOpen);
   useEffect(() => {
-    if (effectiveSidebarOpen) {
+    if (sidebarOpen) {
       setSidebarCollapseSettled(false);
       return;
     }
@@ -351,7 +352,7 @@ export default function App() {
       SETTINGS_LEFT_PANEL_COLLAPSE_MS,
     );
     return () => clearTimeout(timer);
-  }, [effectiveSidebarOpen]);
+  }, [sidebarOpen]);
   /**
    * 内容层真正该有的宽度 —— 规则本身在 `resolveSidebarInnerWidth`（含两条约束的成因）。
    * 直写 DOM 的手势路径也调它，两边口径必须一致，否则侧栏收起落定后再拖一下 dock，
@@ -360,7 +361,7 @@ export default function App() {
   const sidebarHostsPluginWebview =
     sidebarProvider !== null && sidebarProvider.pluginId !== 'builtin';
   const sidebarInnerWidth = resolveSidebarInnerWidth({
-    sidebarOpen: effectiveSidebarOpen,
+    sidebarOpen,
     collapseSettled: sidebarCollapseSettled,
     contentWidth: sidebarContentWidth,
     asideWidth: sidebarWidth,
@@ -427,7 +428,7 @@ export default function App() {
   }, []);
 
   const handleToggleSidebar = () => {
-    persistWorkspaceLayout({ sidebarOpen: !sidebarOpen });
+    persistWorkspaceLayout({ sidebarOpen: !sidebarRequested });
   };
 
   const handleToggleAgentPanel = () => {
@@ -658,7 +659,7 @@ export default function App() {
         agentOpen: agentPanelOpen,
       });
       const sidebarInnerWidth = resolveSidebarInnerWidth({
-        sidebarOpen: effectiveSidebarOpen,
+        sidebarOpen,
         collapseSettled: sidebarCollapseSettled,
         contentWidth: sidebarContentWidth,
         asideWidth: solved.sidebarWidth,
@@ -695,7 +696,6 @@ export default function App() {
       applyDragWidths,
       commitPanelBase,
       dockBounds,
-      effectiveSidebarOpen,
       isExclusive,
       layoutWidth,
       sidebarBounds,
@@ -742,7 +742,7 @@ export default function App() {
     if (override) {
       if (
         override.containerWidth !== mainRowWidthRef.current ||
-        override.sidebarOpen !== effectiveSidebarOpen ||
+        override.sidebarOpen !== sidebarOpen ||
         override.agentOpen !== effectiveAgentPanelOpen ||
         override.isExclusive !== isExclusive
       ) {
@@ -860,7 +860,7 @@ export default function App() {
     }
     // 收起后点当前导航项也能重新展开侧栏。
     const p = providers.find((x) => x.id === id);
-    if (p && p.mount === 'sidebar' && !sidebarOpen) {
+    if (p && p.mount === 'sidebar' && !sidebarRequested) {
       persistWorkspaceLayout({ sidebarOpen: true });
     }
   };
@@ -920,16 +920,14 @@ export default function App() {
                 : ''
           }`}
         >
-          <div className="mono-rail-wrap">
-            <NavRail activeId={activeId} onChange={handleNavChange} />
-
+          <div className="mono-rail-wrap" data-expanded={sidebarOpen}>
             <aside
               ref={sidebarAsideRef}
               data-region="sidebar"
               className="layout-contained flex-shrink-0 bg-surface border-edge-subtle overflow-hidden"
               style={{
-                width: effectiveSidebarOpen ? `${sidebarWidth}px` : '0rem',
-                borderRightWidth: effectiveSidebarOpen ? '1px' : '0px',
+                width: `${sidebarWidth}px`,
+                borderRightWidth: sidebarOpen ? '1px' : '0px',
                 transition: isResizing || isWindowResizing
                   ? 'none'
                   : `width ${SETTINGS_LEFT_PANEL_COLLAPSE_MS}ms cubic-bezier(0.16, 1, 0.3, 1), border-right-width ${SETTINGS_LEFT_PANEL_COLLAPSE_MS}ms cubic-bezier(0.16, 1, 0.3, 1)`,
@@ -950,9 +948,10 @@ export default function App() {
                 ) : null}
               </div>
             </aside>
+            <NavRail activeId={activeId} onChange={handleNavChange} />
           </div>
 
-          {effectiveSidebarOpen && (
+          {sidebarOpen && (
             <SplitHandle
               label="调整侧边栏宽度"
               value={sidebarWidth}

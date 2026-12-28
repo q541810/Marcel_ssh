@@ -92,7 +92,7 @@ export default function NavRail({ activeId, onChange }: Props) {
   }, []);
 
   return (
-    <nav aria-label="主导航" style={{ width: WORKSPACE_LAYOUT_LIMITS.navWidth }}>
+    <nav aria-label="主导航" style={{ minWidth: WORKSPACE_LAYOUT_LIMITS.navWidth }}>
       <div>
         {topItems.map((p) => (
           <NavButton

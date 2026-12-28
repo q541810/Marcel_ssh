@@ -127,6 +127,7 @@ export function defaultBaseWidthOf(
 }
 
 export function resolveWorkspaceScale(containerWidth: number): number {
+  // 保持原有基准宽度的换算，开合左栏时不要连带缩放右栏。
   const availableWidth = Math.max(1, containerWidth - WORKSPACE_LAYOUT_LIMITS.navWidth);
   return clamp(
     Math.pow(availableWidth / WORKSPACE_LAYOUT_LIMITS.referenceWidth, 0.35),
@@ -225,8 +226,12 @@ export function resolveWorkspaceLayout({
   isExclusive = false,
 }: ResolveWorkspaceLayoutInput): ResolvedWorkspaceLayout {
   const layout = normalizeWorkspaceLayout(settings);
-  const availableWidth = Math.max(0, containerWidth - WORKSPACE_LAYOUT_LIMITS.navWidth);
   const effectiveSidebarOpen = !isExclusive && (sidebarOpen ?? layout.sidebarOpen);
+  // 展开时导航在侧栏底部，只有收起时才单独占宽。
+  const availableWidth = Math.max(
+    0,
+    containerWidth - (effectiveSidebarOpen ? 0 : WORKSPACE_LAYOUT_LIMITS.navWidth),
+  );
   const effectiveDockOpen = !isExclusive && (agentOpen ?? layout.agentOpen);
   const dockLimits = WORKSPACE_LAYOUT_LIMITS.dock;
   const dockBaseWidth = layout.agentPrimary ? layout.terminalBaseWidth : layout.agentBaseWidth;

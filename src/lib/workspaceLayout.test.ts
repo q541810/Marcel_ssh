@@ -21,7 +21,15 @@ describe('workspaceLayout', () => {
     expect(layout.sidebarWidth).toBeGreaterThanOrEqual(WORKSPACE_LAYOUT_LIMITS.sidebar.min);
     expect(layout.dockWidth).toBeGreaterThanOrEqual(WORKSPACE_LAYOUT_LIMITS.dock.min);
     expect(layout.mainWidth).toBeGreaterThanOrEqual(WORKSPACE_LAYOUT_LIMITS.main.min);
-    expect(layout.sidebarWidth + layout.mainWidth + layout.dockWidth).toBe(1200 - WORKSPACE_LAYOUT_LIMITS.navWidth);
+    expect(layout.sidebarWidth + layout.mainWidth + layout.dockWidth).toBe(1200);
+  });
+
+  it('展开时导航和连接共用一列，收起时只保留窄导航，右栏宽度不变', () => {
+    const input = { containerWidth: 1600, settings: DEFAULT_WORKSPACE_LAYOUT };
+    const open = resolveWorkspaceLayout({ ...input, sidebarOpen: true });
+    const closed = resolveWorkspaceLayout({ ...input, sidebarOpen: false });
+    expect(closed.dockWidth).toBe(open.dockWidth);
+    expect(closed.mainWidth - open.mainWidth).toBe(open.sidebarWidth - WORKSPACE_LAYOUT_LIMITS.navWidth);
   });
 
   it('lets side columns grow on wide screens', () => {
@@ -37,13 +45,12 @@ describe('workspaceLayout', () => {
 
     expect(layout.sidebarWidth).toBe(WORKSPACE_LAYOUT_LIMITS.sidebar.min);
     expect(layout.dockWidth).toBe(0);
-    expect(layout.mainWidth).toBe(900 - WORKSPACE_LAYOUT_LIMITS.navWidth - layout.sidebarWidth);
+    expect(layout.mainWidth).toBe(900 - layout.sidebarWidth);
   });
 
   it('keeps the agent panel usable until there is no compact room', () => {
     const enoughForCompactAgent = resolveWorkspaceLayout({
       containerWidth:
-        WORKSPACE_LAYOUT_LIMITS.navWidth +
         WORKSPACE_LAYOUT_LIMITS.main.min +
         WORKSPACE_LAYOUT_LIMITS.sidebar.min +
         WORKSPACE_LAYOUT_LIMITS.dock.compactMin,
@@ -51,7 +58,6 @@ describe('workspaceLayout', () => {
     });
     const notEnoughForCompactAgent = resolveWorkspaceLayout({
       containerWidth:
-        WORKSPACE_LAYOUT_LIMITS.navWidth +
         WORKSPACE_LAYOUT_LIMITS.main.min +
         WORKSPACE_LAYOUT_LIMITS.sidebar.min +
         WORKSPACE_LAYOUT_LIMITS.dock.compactMin - 1,
@@ -486,7 +492,7 @@ describe('终端与 Agent 互换位置', () => {
       expect(swap.sidebarWidth).toBeLessThanOrEqual(WORKSPACE_LAYOUT_LIMITS.sidebar.max);
       expect(swap.dockWidth).toBeGreaterThanOrEqual(WORKSPACE_LAYOUT_LIMITS.dock.min);
       expect(swap.mainWidth).toBeGreaterThanOrEqual(WORKSPACE_LAYOUT_LIMITS.main.min);
-      expect(swap.sidebarWidth + swap.mainWidth + swap.dockWidth).toBe(containerWidth - WORKSPACE_LAYOUT_LIMITS.navWidth);
+      expect(swap.sidebarWidth + swap.mainWidth + swap.dockWidth).toBe(containerWidth);
     }
   });
 });
