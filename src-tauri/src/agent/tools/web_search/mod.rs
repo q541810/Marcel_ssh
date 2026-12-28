@@ -185,7 +185,8 @@ impl AgentTool for WebSearchTool {
             None => return Ok(ToolOutput::fail("web_search", "missing 'query' parameter")),
         };
 
-        let (mode, api_target, endpoint) = resolve_search_config(ctx).await;
+        let state = ctx.app_handle.try_state::<crate::AppState>();
+        let (mode, api_target, endpoint) = resolve_search_config(state.as_deref()).await;
 
         match run_search(
             mode,
@@ -193,7 +194,7 @@ impl AgentTool for WebSearchTool {
             endpoint,
             &query,
             max_results,
-            &ctx.config_dir,
+            state.as_ref().map(|state| state.config_dir.as_path()),
         )
         .await
         {
@@ -227,14 +228,14 @@ impl SearchAttempt {
 }
 
 async fn resolve_search_config(
-    ctx: &ToolContext,
+    state: Option<&crate::AppState>,
 ) -> (WebSearchMode, ApiSearchTarget, WebSearchEndpoint) {
     // Mobile (Android) 无法启动本地 Chrome/Edge 走 CDP：Browser 模式必然失败，
     // 因此按用户设置解析后把 Browser 降级为裸 Bing HTML 抓取（html）模式；
     // Api 模式（Brave/Tavily/DeepSeek 纯 HTTP）在手机上完全可用，直接生效。
     #[cfg(mobile)]
     {
-        if let Some(state) = ctx.app_handle.try_state::<crate::AppState>() {
+        if let Some(state) = state {
             let settings = state.settings.read().await;
             let exp = &settings.experimental_settings;
             let mode = match exp.web_search_v2.mode {
@@ -253,7 +254,7 @@ async fn resolve_search_config(
     #[cfg(desktop)]
     {
         // Prefer live app settings when available.
-        if let Some(state) = ctx.app_handle.try_state::<crate::AppState>() {
+        if let Some(state) = state {
             let settings = state.settings.read().await;
             let exp = &settings.experimental_settings;
             return (
@@ -283,7 +284,7 @@ async fn run_search(
     endpoint: WebSearchEndpoint,
     query: &str,
     max_results: usize,
-    config_dir: &std::path::Path,
+    config_dir: Option<&std::path::Path>,
 ) -> Result<SearchAttempt, String> {
     match mode {
         WebSearchMode::Browser => run_browser_search(endpoint, query, max_results).await,
@@ -309,10 +310,13 @@ async fn run_search(
 /// endpoint has its own too. A key is only ever sent to the vendor it belongs to.
 fn search_api_key(
     provider: WebSearchApiProvider,
-    config_dir: &std::path::Path,
+    config_dir: Option<&std::path::Path>,
 ) -> Result<String, AppError> {
     let stored = match provider {
         WebSearchApiProvider::Brave => {
+            // 旧搜索槽可能仍由 Tavily 占用，不能靠当前工作目录推断迁移状态。
+            let config_dir = config_dir
+                .ok_or_else(|| AppError::Config("无法确认 Brave 搜索密钥的迁移状态".into()))?;
             crate::config::tavily_migration::brave_key(config_dir, keychain::get)?
         }
         WebSearchApiProvider::Tavily => keychain::get(&SecretSlot::TavilySearchApiKey)?,
@@ -1034,15 +1038,34 @@ mod tests {
     }
 
     #[tokio::test]
-    #[ignore = "依赖本机 keychain 为空；本机已存 Key 时会发真实网络请求。空 Key 报错行为由 api.rs 的 api_brave_mode_requires_key / api_tavily_mode_requires_key 确定性覆盖"]
-    async fn run_search_api_mode_fails_without_key() {
+    async fn missing_app_state_uses_search_without_credentials() {
+        let (mode, _, _) = resolve_search_config(None).await;
+        #[cfg(desktop)]
+        assert_eq!(mode, WebSearchMode::Browser);
+        #[cfg(mobile)]
+        assert_eq!(mode, WebSearchMode::Html);
+        assert!(matches!(
+            search_api_key(WebSearchApiProvider::Brave, None),
+            Err(AppError::Config(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn brave_search_respects_retained_tavily_slot_in_supplied_directory() {
+        // 旧槽仍归 Tavily 时，Brave 无可用密钥，不读取真实密钥链或发起请求。
+        let dir = tempfile::tempdir().unwrap();
+        let marker = crate::data::DataSourceId::TavilySearchMigration.path(dir.path());
+        std::fs::write(marker, "retained").unwrap();
         let err = run_search(
             WebSearchMode::Api,
-            &ApiSearchTarget::default(),
+            &ApiSearchTarget {
+                provider: WebSearchApiProvider::Brave,
+                ..Default::default()
+            },
             WebSearchEndpoint::Cn,
             "q",
             3,
-            std::path::Path::new(""),
+            Some(dir.path()),
         )
         .await
         .expect_err("no key");
