@@ -461,8 +461,8 @@ html[data-marcel-theme='light'] .prose.marcel-prose :not(pre) > code {
 }
 
 /* ── 主题切换过渡 ──
-   applyUiTheme 用 View Transitions 做「从点击处扩散」的圆形揭开：旧页面快照垫底不动，
-   新页面被羽化边缘的圆形遮罩推开（半径由 WAAPI 驱动 --marcel-reveal-r，起点是
+   applyUiTheme 用 View Transitions 做「从点击处扩散」的圆形揭开。桌面显示新图，
+   手机从旧图中挖出同一个圆（半径由 WAAPI 驱动 --marcel-reveal-r，起点是
    applyUiTheme 写在 <html> 上的 --marcel-reveal-x/y）。羽化带宽 80px，与 uiTheme.ts
    的 REVEAL_FEATHER_PX 一致。不逐元素过渡（继承色会错拍、摘类时被掐断）。
    pointer-events:none 让揭开期间页面照常可点。「减少动态效果」时 applyUiTheme 根本不发起过渡。 */
@@ -482,17 +482,24 @@ html[data-marcel-theme='light'] .prose.marcel-prose :not(pre) > code {
   mix-blend-mode: normal;
 }
 
-::view-transition-new(root) {
-  -webkit-mask-image: radial-gradient(
+html[data-theme-live] {
+  view-transition-name: none;
+}
+
+html[data-marcel-platform='mobile']::view-transition-old(root) {
+  --reveal-inside: transparent;
+  --reveal-outside: #000;
+}
+
+::view-transition-new(root),
+html[data-marcel-platform='mobile']::view-transition-old(root) {
+  --reveal-mask: radial-gradient(
     circle at var(--marcel-reveal-x, 50%) var(--marcel-reveal-y, 50%),
-    #000 calc(var(--marcel-reveal-r) - 80px),
-    transparent var(--marcel-reveal-r)
+    var(--reveal-inside, #000) calc(var(--marcel-reveal-r) - 80px),
+    var(--reveal-outside, transparent) var(--marcel-reveal-r)
   );
-  mask-image: radial-gradient(
-    circle at var(--marcel-reveal-x, 50%) var(--marcel-reveal-y, 50%),
-    #000 calc(var(--marcel-reveal-r) - 80px),
-    transparent var(--marcel-reveal-r)
-  );
+  -webkit-mask-image: var(--reveal-mask);
+  mask-image: var(--reveal-mask);
 }
 
 /* Spring keyframes for toggle/button animations */

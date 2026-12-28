@@ -403,7 +403,7 @@ describe("applyUiTheme", () => {
     expect(localStorage.getItem("marcel.uiTheme.cache")).toBeTruthy();
   });
 
-  describe("主题切换过渡（整页淡入）", () => {
+  describe("主题切换过渡（圆形揭开）", () => {
     const doc = document as unknown as { startViewTransition?: unknown };
     let started: Array<() => void>;
     beforeEach(() => {
@@ -425,23 +425,120 @@ describe("applyUiTheme", () => {
       zones: { ...getUiThemePreset("daylight")!.zones },
     };
 
-    it("手机在任意预设间切换都不截断底栏拖动", () => {
-      document.documentElement.dataset.marcelPlatform = "mobile";
-      try {
-        applyUiTheme(dark, false);
-        for (const preset of UI_THEME_PRESETS) {
-          applyUiTheme({ presetId: preset.id, zones: preset.zones });
-          expect(document.documentElement.dataset.marcelPreset).toBe(preset.id);
-          expect(document.documentElement.dataset.marcelTheme).toBe(preset.scheme);
-        }
-        expect(started).toHaveLength(0);
-      } finally {
-        delete document.documentElement.dataset.marcelPlatform;
+    describe("手机圆形揭开", () => {
+      const root = document.documentElement;
+      const press = () =>
+        window.dispatchEvent(
+          new MouseEvent("pointerdown", { clientX: 36, clientY: 182 }),
+        );
+      const animate = vi.fn();
+      let transitions: ReturnType<typeof mockReveal>[];
+
+      function mockReveal() {
+        let finish!: () => void;
+        const finished = new Promise<void>((resolve) => {
+          finish = resolve;
+        });
+        return {
+          ready: Promise.resolve(),
+          finished,
+          finish,
+          skipTransition: vi.fn(finish),
+        };
       }
+
+      beforeEach(() => {
+        root.dataset.marcelPlatform = "mobile";
+        transitions = [];
+        doc.startViewTransition = (update: () => void) => {
+          started.push(update);
+          const transition = mockReveal();
+          transitions.push(transition);
+          return transition;
+        };
+        Object.defineProperty(root, "animate", {
+          configurable: true,
+          value: animate.mockClear(),
+        });
+        applyUiTheme(dark, false);
+      });
+
+      afterEach(() => {
+        press();
+        delete root.dataset.marcelPlatform;
+        Reflect.deleteProperty(root, "animate");
+        vi.unstubAllGlobals();
+      });
+
+      it("从手指落点擦掉旧画面，露出可直接操作的新页面", async () => {
+        press();
+        applyUiTheme(light);
+        expect(root.dataset.themeLive).toBeUndefined();
+        expect(root.dataset.marcelTheme).toBe("dark");
+        started[0]();
+        await transitions[0].ready;
+        expect(root.dataset.marcelTheme).toBe("light");
+        expect(root.dataset.themeLive).toBe("");
+        expect(root.style.getPropertyValue("--marcel-reveal-x")).toBe("36px");
+        expect(root.style.getPropertyValue("--marcel-reveal-y")).toBe("182px");
+        expect(animate).toHaveBeenCalledWith(
+          expect.objectContaining({
+            "--marcel-reveal-r": ["0px", expect.any(String)],
+          }),
+          expect.objectContaining({
+            duration: 750,
+            pseudoElement: "::view-transition-old(root)",
+          }),
+        );
+        transitions[0].finish();
+        await transitions[0].finished;
+        expect(root.dataset.themeLive).toBeUndefined();
+      });
+
+      it("下一次按下即结束揭开，旧动画结束不能清掉新的过渡", async () => {
+        applyUiTheme(light);
+        started[0]();
+        press();
+        expect(transitions[0].skipTransition).toHaveBeenCalledOnce();
+        expect(root.dataset.themeLive).toBeUndefined();
+        applyUiTheme(dark);
+        started[1]();
+        await transitions[0].finished;
+        expect(root.dataset.themeLive).toBe("");
+        expect(root.dataset.marcelTheme).toBe("dark");
+        expect(animate).toHaveBeenCalledTimes(1);
+      });
+
+      it("连续切换所有预设（含同明暗）都能从上一次的结果揭开", async () => {
+        for (const preset of UI_THEME_PRESETS) {
+          if (root.dataset.marcelPreset === preset.id) continue;
+          const index = started.length;
+          applyUiTheme({ presetId: preset.id, zones: preset.zones });
+          started[index]();
+          const transition = transitions[index];
+          await transition.ready;
+          expect(root.dataset.marcelPreset).toBe(preset.id);
+          expect(root.dataset.marcelTheme).toBe(preset.scheme);
+          expect(animate).toHaveBeenCalledTimes(index + 1);
+          transition.finish();
+          await transition.finished;
+        }
+      });
+
+      it("减少动态效果或旧 WebView 直接切换", () => {
+        vi.stubGlobal("matchMedia", () => ({ matches: true }));
+        applyUiTheme(light);
+        expect(root.dataset.marcelTheme).toBe("light");
+        vi.stubGlobal("matchMedia", () => ({ matches: false }));
+        delete doc.startViewTransition;
+        applyUiTheme(dark);
+        expect(root.dataset.marcelTheme).toBe("dark");
+        expect(started).toHaveLength(0);
+      });
     });
 
-    it("首次应用与 animate=false 不淡入；预设/明暗变了才淡入，且 DOM 写入发生在回调里", () => {
-      applyUiTheme(dark, false); // 建立基线（启动首帧同款），不淡入
+    it("启动时直接落位，切换预设时才在过渡回调里写入 DOM", () => {
+      applyUiTheme(dark, false);
       expect(started).toHaveLength(0);
       applyUiTheme(light, true);
       expect(started).toHaveLength(1);

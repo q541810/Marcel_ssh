@@ -895,8 +895,8 @@ export function onUiThemeChrome(
 }
 
 /* ── 主题切换过渡 ──
-   从点击处向外扩散的圆形揭开（View Transitions）：旧页面快照垫底不动，新页面被一个
-   羽化边缘的圆形遮罩从触发点（鼠标/手指落点）推开。动效锚定在用户刚点的那个预设上，
+   从点击处向外扩散的圆形揭开（View Transitions）：桌面逐渐显示新画面，手机逐渐擦掉
+   旧画面，让新页面保留触摸响应。动效锚定在用户刚点的那个预设上，
    一眼看得出「是我点的这下换的」；遮罩半径是注册过的 CSS 属性（globals.css），
    羽化边缘靠 mask 渐变实现，WAAPI 直接驱动半径。
    不能改回「给所有元素挂 transition: color」——文字色是继承来的，父元素每渐变一帧
@@ -914,12 +914,29 @@ const REVEAL_FEATHER_PX = 80;
 /** 点击到主题应用之间的最长间隔：超过说明不是这次点击触发的（键盘、系统切换、启动同步）。 */
 const REVEAL_ORIGIN_MAX_AGE_MS = 1500;
 
+let mobileReveal: ViewTransition | undefined;
+
+function clearMobileReveal(transition: ViewTransition) {
+  if (mobileReveal !== transition) return;
+  mobileReveal = undefined;
+  delete document.documentElement.dataset.themeLive;
+}
+
+function interruptMobileReveal() {
+  if (!mobileReveal) return;
+  const previous = mobileReveal;
+  clearMobileReveal(previous);
+  previous.skipTransition();
+}
+
 let lastPointer: { x: number; y: number; at: number } | null = null;
 if (typeof window !== "undefined") {
   window.addEventListener(
     "pointerdown",
     (e) => {
       lastPointer = { x: e.clientX, y: e.clientY, at: performance.now() };
+      // 新手势优先，旧图不能盖住正在跟手移动的底栏。
+      interruptMobileReveal();
     },
     { capture: true, passive: true },
   );
@@ -983,7 +1000,19 @@ function startRevealTransition(
   const { x, y } = revealOrigin();
   root.style.setProperty("--marcel-reveal-x", `${x}px`);
   root.style.setProperty("--marcel-reveal-y", `${y}px`);
-  const transition = doc.startViewTransition!(update);
+  const mobile = root.dataset.marcelPlatform === "mobile";
+  interruptMobileReveal();
+  // 新旧页面都被捕获时，Chromium 会把底栏的 pointerdown 派给 html。
+  // 手机只保留旧图，快照回调中让新页面退出捕获，反向遮罩露出可交互的实景。
+  const transition = doc.startViewTransition!(() => {
+    if (mobile && mobileReveal === transition) root.dataset.themeLive = "";
+    update();
+  });
+  if (mobile) {
+    mobileReveal = transition;
+    const clear = () => clearMobileReveal(transition);
+    transition.finished.then(clear, clear);
+  }
   const maxR =
     Math.hypot(
       Math.max(x, window.innerWidth - x),
@@ -991,13 +1020,16 @@ function startRevealTransition(
     ) + REVEAL_FEATHER_PX;
   transition.ready
     ?.then(() => {
+      if (mobile && mobileReveal !== transition) return;
       root.animate(
         { "--marcel-reveal-r": ["0px", `${maxR}px`] },
         {
           duration: REVEAL_MS,
           easing: REVEAL_EASING,
           fill: "both",
-          pseudoElement: "::view-transition-new(root)",
+          pseudoElement: mobile
+            ? "::view-transition-old(root)"
+            : "::view-transition-new(root)",
         },
       );
     })
@@ -1038,11 +1070,9 @@ function writeThemeToDom(theme: UiThemeSettings): void {
   for (const listener of [...themeWriteListeners]) listener();
 }
 
-/** DOM 应用：写变量、切 color-scheme、同步 data-marcel-theme（终端配色联动读它）。
- *  `animate` 控制是否允许整页淡入：启动首帧与早期缓存应用传 false（不欢迎开机动画）。
- *  即使 animate=true，也只在预设或明暗变了时才淡入——自定义里拖颜色要的是即时反馈，
- *  不是每改一下都淡一次（淡入期间的后续写入会实时出现在「新页面」层里）；
- *  真正揭开前会清掉选区（见 clearSelectionsBeforeReveal）。 */
+/** 写入主题变量、color-scheme 和 data-marcel-theme。
+ *  启动和读取早期缓存时传 animate=false。之后只在切换到另一个预设时圆形揭开，
+ *  自定义拖色即时生效。揭开前先清掉选区（见 clearSelectionsBeforeReveal）。 */
 export function applyUiTheme(theme: UiThemeSettings, animate = true): void {
   if (typeof document === "undefined") return;
   latestTheme = theme;
@@ -1066,15 +1096,7 @@ export function applyUiTheme(theme: UiThemeSettings, animate = true): void {
   const reduceMotion =
     typeof window.matchMedia === "function" &&
     window.matchMedia("(prefers-reduced-motion: reduce)").matches;
-  // 整页快照揭开期间 Chromium 会把手势派发给 html。手机统一用局部过渡，保持底栏可拖动。
-  const liveMobile = document.documentElement.dataset.marcelPlatform === "mobile";
-  if (
-    animate &&
-    changed &&
-    !reduceMotion &&
-    !liveMobile &&
-    doc.startViewTransition
-  ) {
+  if (animate && changed && !reduceMotion && doc.startViewTransition) {
     clearSelectionsBeforeReveal();
     startRevealTransition(doc, () => {
       if (latestTheme) writeThemeToDom(latestTheme);
