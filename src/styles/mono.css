@@ -131,8 +131,7 @@ html[data-marcel-platform] {
   & .mono-history button:hover {
     background: var(--color-fill-soft);
   }
-  & .mono-tabs,
-  .mono-agent-head {
+  & .mono-agent-head {
     height: 54px;
     flex-shrink: 0;
     border-bottom: 1px solid var(--color-edge-subtle);
@@ -140,20 +139,6 @@ html[data-marcel-platform] {
     padding: 0 16px;
     gap: 5px;
     background: var(--color-surface);
-  }
-  & .mono-tabs .group {
-    border-radius: 11px;
-    height: 36px;
-    padding-inline: 13px;
-    font-size: 13px;
-  }
-  & .mono-tabs .group.bg-surface {
-    background: var(--color-surface-raised);
-    font-weight: 550;
-    box-shadow: var(--shadow-raised);
-  }
-  & .mono-tabs .status-dot[data-status='connected'] {
-    display: none;
   }
   & [data-region='terminal'] {
     container: terminal / size;
@@ -295,7 +280,8 @@ html[data-marcel-platform] {
     text-wrap: balance;
   }
   & .mono-tab-line {
-    height: 54px;
+    /* 多会话出现横向滚动条时允许自然增高，避免裁切关闭和重连按钮。 */
+    min-height: 32px;
     display: flex;
     flex: none;
     align-items: center;
@@ -305,21 +291,46 @@ html[data-marcel-platform] {
   }
   & .mono-tabs {
     flex: 1;
-    border: 0;
-    padding: 8px 14px;
+    min-width: 0;
+    align-items: center;
+    padding: 2px 8px;
+    background: transparent;
     scrollbar-width: thin;
+  }
+  & .mono-tabs > div {
+    flex: none;
+    align-items: center;
+    gap: 3px;
+  }
+  & .mono-tabs .group {
+    height: 26px;
+    padding-inline: 9px 5px;
+    gap: 5px;
+    border-radius: 7px;
+    font-size: 13px;
+  }
+  & .mono-tabs .mono-host-icon {
+    width: 14px;
+    height: 14px;
+  }
+  & .mono-tabs .group.bg-surface {
+    background: var(--color-fill-soft);
+    font-weight: 550;
+  }
+  & .mono-tabs .status-dot[data-status='connected'] {
+    display: none;
   }
   & .mono-host-trigger {
     flex: none;
     display: inline-flex;
     align-items: center;
     gap: 6px;
-    height: 34px;
-    padding: 8px 11px;
-    margin-right: 14px;
+    height: 26px;
+    padding: 0 8px;
+    margin-right: 8px;
     border: 1px solid transparent;
     background: var(--color-fill-soft);
-    border-radius: 10px;
+    border-radius: 7px;
     font-size: 12px;
     color: var(--color-fg-secondary);
   }
@@ -335,10 +346,6 @@ html[data-marcel-platform] {
     .mono-workspace:not(:has([data-region='terminal'][data-tools-open='false']))
     .mono-host-trigger {
     display: none;
-  }
-  & .mono-tabs > div {
-    align-items: center;
-    gap: 6px;
   }
   & .mono-font-preview {
     filter: grayscale(1);
