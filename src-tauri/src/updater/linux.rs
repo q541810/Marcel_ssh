@@ -1,7 +1,9 @@
 //! Separately versioned, optional APK. Only enrolled devices participate in
 //! automatic checks. Linux and the SSH application never share pending files.
 use crate::commands::update::{pick_assets, LatestRelease};
-use serde_json::Value;
+use crate::error::AppError;
+use serde_json::{json, Value};
+use std::path::Path;
 
 #[derive(Debug)]
 struct Candidate {
@@ -55,11 +57,53 @@ fn select(sources: &[Value], device: &Value) -> Option<Candidate> {
         .max_by_key(|c| c.code)
 }
 
-// 后台轮询尊重用户的暂停，手动继续才复用已完成的分段。
-// 未安装或需要先升级主应用的设备不请求组件清单。
-fn automatic_check_allowed(device: &Value, previous: &Value) -> bool {
+fn is_enrolled(device: &Value) -> bool {
     matches!(device["state"].as_str(), Some("ready" | "runtimeUpdate"))
-        && previous["phase"] != "paused"
+}
+
+// .ranges 只记录已完成的分段，旧版本断网、进程退出甚至刚开始下载时都可能留下它。
+// 主动暂停单独保存在同一个组件缓存目录，首段还没开始也能记住。
+fn interrupted_download(
+    dir: &Path,
+    candidate: &Candidate,
+    user_pause: bool,
+    error: Option<String>,
+) -> Result<Value, AppError> {
+    if !user_pause {
+        return match error {
+            Some(e) => Err(AppError::Update(e)),
+            None => Ok(json!({"phase":"idle"})), // 自动下载策略改变
+        };
+    }
+    // 网络错误和用户点按可能同时到达，保留明确的暂停意图。
+    std::fs::write(dir.join("paused"), candidate.code.to_string())?;
+    Ok(json!({"phase":"paused","code":candidate.code,"version":candidate.release.version}))
+}
+
+fn clear_pause(dir: &Path) -> std::io::Result<()> {
+    match std::fs::remove_file(dir.join("paused")) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        result => result,
+    }
+}
+
+fn recovered_download(dir: &Path, device: &Value) -> Value {
+    if let Some(code) = std::fs::read_to_string(dir.join("paused"))
+        .ok()
+        .and_then(|s| s.parse::<u64>().ok())
+    {
+        // 用户在系统安装器里自行装了这个或更新的版本。不要让旧暂停卡住之后的更新。
+        let installed = is_enrolled(device) || device["state"] == "hostUpdate";
+        if !installed || device["code"].as_u64().unwrap_or(0) < code {
+            return json!({"phase":"paused","code":code});
+        }
+        let _ = clear_pause(dir);
+    }
+    json!({"phase":"idle"})
+}
+
+fn keep_cached(cached: &Value, action: &str) -> bool {
+    cached["phase"] == "ready" || (cached["phase"] == "paused" && action != "download")
 }
 
 #[cfg(target_os = "android")]
@@ -71,7 +115,10 @@ mod android {
         fetch_package, install, DataSourceId, DownloadEnv, DownloadOutcome, PendingInstall,
         UpdateMode,
     };
-    use super::{select, Candidate};
+    use super::{
+        clear_pause, interrupted_download, is_enrolled, keep_cached, recovered_download, select,
+        Candidate,
+    };
     use crate::{
         commands::{
             sftp::{open_content_uri_file, ContentOpenMode},
@@ -88,8 +135,8 @@ mod android {
     use tauri::{AppHandle, Emitter, Manager};
 
     static ACTIVE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-    static CANCEL: AtomicBool = AtomicBool::new(false);
-    static AUTOMATIC: AtomicBool = AtomicBool::new(false);
+    static USER_PAUSE: AtomicBool = AtomicBool::new(false);
+    static STOP_AUTOMATIC: AtomicBool = AtomicBool::new(false);
     static VIEW: parking_lot::Mutex<Value> = parking_lot::Mutex::new(Value::Null);
 
     fn publish(app: &AppHandle, value: Value) -> Value {
@@ -99,9 +146,7 @@ mod android {
     }
 
     pub fn stop_automatic() {
-        if AUTOMATIC.load(Ordering::Acquire) {
-            CANCEL.store(true, Ordering::Release);
-        }
+        STOP_AUTOMATIC.store(true, Ordering::Release);
     }
 
     pub fn schedule(app: &AppHandle, mode: UpdateMode) {
@@ -153,15 +198,7 @@ mod android {
             }
             let _ = std::fs::remove_file(apk);
         }
-        if let Ok(files) = dir.read_dir() {
-            if files
-                .flatten()
-                .any(|f| f.path().extension().is_some_and(|x| x == "ranges"))
-            {
-                return json!({"phase":"paused"});
-            }
-        }
-        idle()
+        recovered_download(dir, device)
     }
 
     async fn find(device: &Value) -> Result<Option<Candidate>, AppError> {
@@ -203,6 +240,7 @@ mod android {
         std::fs::rename(source, dir.join("runtime.apk"))?;
         // 手动导入成功后不再留下旧分段，避免装完又显示“继续下载”。
         clear_parts(dir, None);
+        let _ = clear_pause(dir);
         Ok(ready(&info))
     }
 
@@ -243,16 +281,20 @@ mod android {
             on_cancelled: &|| {},
             verify_pubkey: None,
             cancel: &|| {
-                CANCEL.load(Ordering::Acquire)
-                    || (automatic && !super::super::auto_download_allowed_now(app))
+                USER_PAUSE.load(Ordering::Acquire)
+                    || (automatic
+                        && (STOP_AUTOMATIC.load(Ordering::Acquire)
+                            || !super::super::auto_download_allowed_now(app)))
             },
         };
-        match fetch_package(&env, release, key, true)
-            .await
-            .map_err(AppError::Update)?
-        {
-            DownloadOutcome::Cancelled => Ok(json!({"phase":"paused","version":release.version})),
-            DownloadOutcome::Done(path) => save(app, dir, &path, Some(candidate)).await,
+        match fetch_package(&env, release, key, true).await {
+            Ok(DownloadOutcome::Done(path)) => save(app, dir, &path, Some(candidate)).await,
+            interrupted => interrupted_download(
+                dir,
+                candidate,
+                USER_PAUSE.load(Ordering::Acquire),
+                interrupted.err(),
+            ),
         }
     }
 
@@ -264,18 +306,16 @@ mod android {
     ) -> Result<Value, AppError> {
         let device = request(json!({"action":"status"})).await?;
         let dir = directory(app)?;
-        let enrolled = matches!(device["state"].as_str(), Some("ready" | "runtimeUpdate"));
-        if mode.is_some() && !super::automatic_check_allowed(&device, &current()) {
+        let enrolled = is_enrolled(&device);
+        if mode.is_some() && !enrolled {
             return Ok(current());
         }
         if action == "status" {
             let previous = current();
-            if matches!(
-                previous["phase"].as_str(),
-                Some("available" | "failed" | "paused")
-            ) && previous["code"]
-                .as_u64()
-                .is_none_or(|n| n > device["code"].as_u64().unwrap_or(0))
+            if matches!(previous["phase"].as_str(), Some("available" | "failed"))
+                && previous["code"]
+                    .as_u64()
+                    .is_none_or(|n| n > device["code"].as_u64().unwrap_or(0))
             {
                 return Ok(previous);
             }
@@ -319,8 +359,12 @@ mod android {
             return save(app, &dir, &path, None).await;
         }
         let cached = recover(&dir, &device).await;
-        if cached["phase"] == "ready" || (mode.is_some() && cached["phase"] == "paused") {
+        if keep_cached(&cached, action) {
             return Ok(cached);
+        }
+        if action == "download" {
+            // 已点「继续下载」。即便这次获取清单就断网，下次也可以再次自动尝试。
+            clear_pause(&dir)?;
         }
         if mode.is_none() {
             publish(app, json!({"phase":"checking"}));
@@ -354,14 +398,18 @@ mod android {
             }
             return Err(AppError::Update("组件操作进行中，请稍候".into()));
         };
-        CANCEL.store(false, Ordering::Release);
-        AUTOMATIC.store(mode.is_some(), Ordering::Release);
+        USER_PAUSE.store(false, Ordering::Release);
+        STOP_AUTOMATIC.store(false, Ordering::Release);
         let result = run(app, action, uri, mode).await;
-        AUTOMATIC.store(false, Ordering::Release);
         match result {
             Ok(view) => Ok(publish(app, view)),
             Err(e) => {
-                if action != "install" && (mode.is_none() || VIEW.lock()["phase"] == "downloading")
+                if action != "install"
+                    && (mode.is_none()
+                        || matches!(
+                            VIEW.lock()["phase"].as_str(),
+                            Some("downloading" | "verifying")
+                        ))
                 {
                     publish(app, json!({"phase":"failed","message":e.to_string()}));
                 }
@@ -377,7 +425,9 @@ mod android {
     ) -> Result<Value, AppError> {
         match action.as_str() {
             "pause" => {
-                CANCEL.store(true, Ordering::Release);
+                if VIEW.lock()["phase"] == "downloading" {
+                    USER_PAUSE.store(true, Ordering::Release);
+                }
                 Ok(current())
             }
             "status" | "check" | "download" | "import" | "install" => {
@@ -393,23 +443,86 @@ mod tests {
     use super::*;
     use serde_json::json;
     #[test]
-    fn never_request_packages_for_non_users_or_when_paused() {
-        for state in ["missing", "untrusted", "unsupported", "hostUpdate"] {
-            assert!(!automatic_check_allowed(
-                &json!({"state":state}),
-                &Value::Null
-            ));
+    fn never_request_packages_automatically_for_non_users() {
+        for state in [
+            "missing",
+            "untrusted",
+            "unsupported",
+            "hostUpdate",
+            "unreachable",
+        ] {
+            assert!(!is_enrolled(&json!({"state":state})));
         }
-        let device = json!({"state":"ready"});
-        assert!(!automatic_check_allowed(
-            &device,
-            &json!({"phase":"paused"})
-        ));
-        assert!(automatic_check_allowed(&device, &json!({"phase":"idle"})));
-        assert!(automatic_check_allowed(
-            &json!({"state":"runtimeUpdate"}),
-            &Value::Null
-        ));
+        assert!(is_enrolled(&json!({"state":"ready"})));
+        assert!(is_enrolled(&json!({"state":"runtimeUpdate"})));
+    }
+
+    fn candidate() -> Candidate {
+        let device = json!({"abi":"arm64-v8a","hostMin":1,"hostMax":1,"code":4});
+        select(&[json!({"schema":1,"packages":[item(5)]})], &device).unwrap()
+    }
+
+    #[test]
+    fn failed_download_or_legacy_ranges_do_not_block_the_next_check() {
+        let cache = tempfile::tempdir().unwrap();
+        let dir = cache.path();
+        let device = json!({"state":"ready","code":4});
+        let candidate = candidate();
+        let part = dir.join(format!("{}.part", "a".repeat(64)));
+        std::fs::write(&part, [0u8; 250]).unwrap();
+        for ranges in ["", "0-99\n"] {
+            std::fs::write(part.with_extension("ranges"), ranges).unwrap();
+            assert!(interrupted_download(dir, &candidate, false, Some("断网".into())).is_err());
+            assert_eq!(
+                interrupted_download(dir, &candidate, false, None).unwrap()["phase"],
+                "idle"
+            );
+            let cached = recovered_download(dir, &device);
+            assert!(!keep_cached(&cached, "check"));
+            assert!(!keep_cached(&cached, "download"));
+            assert_eq!(
+                std::fs::read_to_string(part.with_extension("ranges")).unwrap(),
+                ranges
+            );
+            assert!(part.exists());
+        }
+    }
+
+    #[test]
+    fn explicit_pause_survives_restart_and_resume_keeps_the_completed_ranges() {
+        let cache = tempfile::tempdir().unwrap();
+        let dir = cache.path();
+        let device = json!({"state":"ready","code":4});
+        let candidate = candidate();
+        // Even a pause during source discovery, before creating the map, persists.
+        assert_eq!(
+            interrupted_download(dir, &candidate, true, None).unwrap()["phase"],
+            "paused"
+        );
+        let cached = recovered_download(dir, &device);
+        assert!(keep_cached(&cached, "check"));
+        assert!(!keep_cached(&cached, "download"));
+        let ranges = dir.join(format!("{}.ranges", "a".repeat(64)));
+        std::fs::write(&ranges, "0-99\n").unwrap();
+        clear_pause(dir).unwrap();
+        assert!(!keep_cached(&recovered_download(dir, &device), "check"));
+        assert_eq!(std::fs::read_to_string(ranges).unwrap(), "0-99\n");
+        assert!(keep_cached(&json!({"phase":"ready"}), "download"));
+    }
+
+    #[test]
+    fn only_an_installed_signed_upgrade_retires_the_old_pause() {
+        let cache = tempfile::tempdir().unwrap();
+        let dir = cache.path();
+        let device = json!({"state":"ready","code":4});
+        interrupted_download(dir, &candidate(), true, Some("断网".into())).unwrap();
+        for state in ["missing", "untrusted"] {
+            let snapshot = json!({"state":state,"code":6});
+            assert!(keep_cached(&recovered_download(dir, &snapshot), "check"));
+        }
+        let upgraded = json!({"state":"ready","code":5});
+        assert!(!keep_cached(&recovered_download(dir, &upgraded), "check"));
+        assert!(!keep_cached(&recovered_download(dir, &device), "check"));
     }
     fn item(code: u64) -> Value {
         json!({"abi":"arm64-v8a","version":"1.2.3","code":code,"minProtocol":1,"maxProtocol":2,

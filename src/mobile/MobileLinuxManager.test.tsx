@@ -104,6 +104,27 @@ it('选授权范围时组件失联，保留移除入口并收起新增选项', a
   expect(phoneFolders).toHaveBeenCalledTimes(1);
 });
 
+it('手动暂停后可以继续，下载失败后仍能重新检查和下载更新', async () => {
+  vi.mocked(linuxControl).mockResolvedValue({ state: 'ready', environments: [] });
+  vi.mocked(linuxPackage)
+    .mockResolvedValueOnce({ phase: 'downloading', total: 10, downloaded: 5 })
+    .mockResolvedValueOnce({ phase: 'paused' })
+    .mockResolvedValueOnce({ phase: 'failed', message: '网络中断' })
+    .mockResolvedValueOnce({ phase: 'available', version: '1.1.1' })
+    .mockResolvedValueOnce({ phase: 'ready', version: '1.1.1' });
+  await render();
+  await tap('暂停');
+  await tap('继续下载');
+  expect(node.textContent).toContain('网络中断');
+  expect(node.textContent).not.toContain('继续下载');
+  await tap('检查组件更新');
+  await tap('下载更新');
+  expect(node.textContent).toContain('立即安装');
+  expect(vi.mocked(linuxPackage).mock.calls.map(([action]) => action)).toEqual([
+    'status', 'pause', 'download', 'check', 'download',
+  ]);
+});
+
 it('旧组件仍可使用，按实际支持的功能提示更新以启用共享', async () => {
   const runtime: LinuxRuntime = {
     state: 'ready', version: '1.0.1', capabilities: ['sftp'], environments: [],
