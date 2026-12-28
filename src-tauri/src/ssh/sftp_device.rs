@@ -37,6 +37,42 @@ pub(crate) fn linux_path(raw: &str, agent: bool) -> Result<String, AppError> {
     Ok(path)
 }
 
+pub(crate) struct Source {
+    pub reader: Box<dyn tokio::io::AsyncRead + Send + Unpin>,
+    pub size: u64,
+    pub known: bool,
+}
+
+pub(super) async fn sftp_source(
+    sftp: &russh_sftp::client::SftpSession,
+    path: &str,
+    agent: bool,
+    label: &str,
+) -> Result<Source, AppError> {
+    let real = sftp
+        .canonicalize(path)
+        .await
+        .map_err(|_| AppError::Ssh(format!("在「{label}」里找不到 {path}")))?;
+    let real = linux_path(&real, agent)?;
+    let meta = sftp
+        .symlink_metadata(&real)
+        .await
+        .map_err(|e| AppError::Ssh(format!("无法读取「{label}」的文件信息，{e}")))?;
+    if !meta.is_regular() {
+        return Err(AppError::Ssh("只能上传普通文件".into()));
+    }
+    let file = sftp
+        .open(&real)
+        .await
+        .map_err(|e| AppError::Ssh(format!("无法打开「{label}」的文件，{e}")))?;
+    Ok(Source {
+        reader: Box::new(file),
+        // SFTP 允许只返回文件类型。明确报告的 0 仍要参与增长检测。
+        size: meta.size.unwrap_or_default(),
+        known: meta.size.is_some(),
+    })
+}
+
 #[cfg(target_os = "android")]
 pub(crate) use mobile::*;
 
@@ -48,10 +84,11 @@ mod mobile {
         linux_runtime::Environment,
         ssh::{
             connection::SshManager,
-            sftp_atomic::{
-                commit_resolved_temp_file, remote_parent_path, remote_sidecar_path, SftpSession,
+            sftp_atomic::{remote_parent_path, remote_sidecar_path, SftpSession},
+            sftp_transfer::{
+                check_cancelled, commit_download_temp_file, stream_remote_to_writer,
+                stream_to_document,
             },
-            sftp_transfer::{check_cancelled, stream_remote_to_writer, stream_to_document},
         },
         util::{is_content_uri, open_content_uri_file, ContentOpenMode},
     };
@@ -60,10 +97,7 @@ mod mobile {
         protocol::{OpenFlags, StatusCode},
     };
     use tauri::AppHandle;
-    use tokio::{
-        io::{AsyncRead, AsyncWriteExt},
-        sync::watch::Receiver,
-    };
+    use tokio::{io::AsyncWriteExt, sync::watch::Receiver};
 
     pub(crate) enum FileHost {
         Linux(Environment),
@@ -93,11 +127,6 @@ mod mobile {
             agent: bool,
         },
         Document(String),
-    }
-    pub(crate) struct Source {
-        pub reader: Box<dyn AsyncRead + Send + Unpin>,
-        pub size: u64,
-        pub known: bool,
     }
     impl DeviceFile {
         pub(crate) fn linux(guest: Environment, path: &str, agent: bool) -> Result<Self, AppError> {
@@ -144,26 +173,7 @@ mod mobile {
                 Self::Sftp { host, path, agent } => {
                     let (id, label) = host.session(ssh).await?;
                     let sftp = ssh.open_sftp(&id).await?;
-                    let real = sftp
-                        .canonicalize(path)
-                        .await
-                        .map_err(|_| AppError::Ssh(format!("在「{label}」里找不到 {path}")))?;
-                    let real = linux_path(&real, *agent)?;
-                    let meta = sftp.symlink_metadata(&real).await.map_err(|e| {
-                        AppError::Ssh(format!("无法读取「{label}」的文件信息，{e}"))
-                    })?;
-                    if !meta.is_regular() {
-                        return Err(AppError::Ssh("只能上传普通文件".into()));
-                    }
-                    let file = sftp
-                        .open(&real)
-                        .await
-                        .map_err(|e| AppError::Ssh(format!("无法打开「{label}」的文件，{e}")))?;
-                    Ok(Source {
-                        reader: Box::new(file),
-                        size: meta.len(),
-                        known: true,
-                    })
+                    sftp_source(&sftp, path, *agent, &label).await
                 }
             }
         }
@@ -228,7 +238,7 @@ mod mobile {
                             .await
                             .map_err(|e| AppError::Ssh(format!("保存文件失败，{e}")))?;
                         check_cancelled(cancel, "下载已取消")?;
-                        commit_resolved_temp_file(&sftp, &temp, &target, overwrite).await?;
+                        commit_download_temp_file(&sftp, &temp, &target, overwrite, cancel).await?;
                         Ok(written)
                     }
                     .await;

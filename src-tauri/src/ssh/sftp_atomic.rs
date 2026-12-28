@@ -207,7 +207,7 @@ async fn restore_remote_permissions(
 }
 
 /// 把临时远端文件原子提交到目标路径（可覆盖或拒绝覆盖已有）。
-/// `pub(crate)`：Agent 传输工具复用（上传走临时文件 + 原子提交）。
+/// 编辑器与 Agent 写入走整段提交，传输任务在目标检查与改名之间另有取消点。
 pub(crate) async fn commit_remote_temp_file(
     sftp: &SftpSession,
     temp_path: &str,
@@ -215,63 +215,84 @@ pub(crate) async fn commit_remote_temp_file(
     allow_replace: bool,
 ) -> Result<(), AppError> {
     let target = resolve_commit_target(sftp, target_path).await?;
-    commit_resolved_temp_file(sftp, temp_path, &target, allow_replace).await
+    let result = async {
+        let existing = check_commit_target(sftp, &target, allow_replace).await?;
+        commit_checked_temp_file(sftp, temp_path, &target, existing).await
+    }
+    .await;
+    if result.is_err() {
+        let _ = sftp.remove_file(temp_path).await;
+    }
+    result
 }
 
-/// 不跟随末端链接。调用者已审查目标，用于禁止符号链接的下载。
-pub(crate) async fn commit_resolved_temp_file(
+/// 上传在发出 RENAME 前仍可取消，因此先单独完成可中断的目标检查。
+pub(super) async fn prepare_upload_target(
     sftp: &SftpSession,
-    temp_path: &str,
+    target_path: &str,
+) -> Result<String, AppError> {
+    let target = resolve_commit_target(sftp, target_path).await?;
+    check_commit_target(sftp, &target, false).await?;
+    Ok(target)
+}
+
+pub(super) async fn check_commit_target(
+    sftp: &SftpSession,
     target: &str,
     allow_replace: bool,
-) -> Result<(), AppError> {
-    let target = target.to_owned();
-
-    let existing = sftp.symlink_metadata(&target).await.ok();
+) -> Result<Option<russh_sftp::protocol::FileAttributes>, AppError> {
+    let existing = sftp.symlink_metadata(target).await.ok();
     if existing.as_ref().is_some_and(|m| m.is_symlink()) {
-        let _ = sftp.remove_file(temp_path).await;
         return Err(AppError::Ssh("目标路径是符号链接，已取消写入".into()));
     }
     if let Some(meta) = &existing {
         if meta.is_dir() {
-            let _ = sftp.remove_file(temp_path).await;
             return Err(AppError::Ssh("目标路径已存在同名目录".into()));
         }
         if !allow_replace {
-            let _ = sftp.remove_file(temp_path).await;
             return Err(AppError::Ssh(
                 "远程文件已存在，请先删除或重命名再上传".into(),
             ));
         }
     }
-    let preserve_mode = existing.as_ref().and_then(|meta| meta.permissions);
+    Ok(existing)
+}
 
-    if existing.is_none() {
-        // 目标原先不存在：无权限位可还原；提交失败也要删 sidecar
-        //（其余失败路径都删，这里曾漏掉导致失败后残留隐藏临时文件）。
-        return match sftp.rename(temp_path, &target).await {
-            Ok(()) => Ok(()),
-            Err(e) => {
-                let _ = sftp.remove_file(temp_path).await;
-                Err(AppError::Ssh(format!("提交远程文件失败: {}", e)))
-            }
-        };
-    }
+/// 目标不存在时只发一次 RENAME，失败由持有临时文件的调用方清理。
+pub(super) async fn commit_new_file(
+    sftp: &SftpSession,
+    temp_path: &str,
+    target: &str,
+) -> Result<(), AppError> {
+    sftp.rename(temp_path, target)
+        .await
+        .map_err(|e| AppError::Ssh(format!("提交远程文件失败: {}", e)))
+}
 
-    let backup_path = remote_sidecar_path(&target, "backup")?;
-    if let Err(e) = sftp.rename(&target, &backup_path).await {
-        let _ = sftp.remove_file(temp_path).await;
+/// 目标检查已完成。第一次改名可能会移走原文件，此后必须完成提交或回滚。
+/// 失败时由持有临时文件的调用方清理。
+pub(super) async fn commit_checked_temp_file(
+    sftp: &SftpSession,
+    temp_path: &str,
+    target: &str,
+    existing: Option<russh_sftp::protocol::FileAttributes>,
+) -> Result<(), AppError> {
+    let Some(existing) = existing else {
+        return commit_new_file(sftp, temp_path, target).await;
+    };
+
+    let backup_path = remote_sidecar_path(target, "backup")?;
+    if let Err(e) = sftp.rename(target, &backup_path).await {
         return Err(AppError::Ssh(format!("备份远程文件失败: {}", e)));
     }
 
-    if let Err(e) = sftp.rename(temp_path, &target).await {
-        let _ = sftp.rename(&backup_path, &target).await;
-        let _ = sftp.remove_file(temp_path).await;
+    if let Err(e) = sftp.rename(temp_path, target).await {
+        let _ = sftp.rename(&backup_path, target).await;
         return Err(AppError::Ssh(format!("提交远程文件失败: {}", e)));
     }
 
     let _ = sftp.remove_file(&backup_path).await;
-    restore_remote_permissions(sftp, &target, preserve_mode).await;
+    restore_remote_permissions(sftp, target, existing.permissions).await;
     Ok(())
 }
 

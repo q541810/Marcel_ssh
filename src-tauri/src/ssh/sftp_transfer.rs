@@ -9,7 +9,8 @@ use tauri::AppHandle;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use super::sftp_atomic::{
-    commit_remote_temp_file, remote_parent_path, remote_sidecar_path, MAX_READ_FILE_BYTES,
+    commit_new_file, prepare_upload_target, remote_parent_path, remote_sidecar_path,
+    MAX_READ_FILE_BYTES,
 };
 use crate::emit_event;
 use crate::error::AppError;
@@ -623,6 +624,26 @@ pub(crate) fn check_cancelled(
     }
 }
 
+/// 跨端下载不跟随末端链接。目标检查可取消，第一次改名发出后以提交结果为准。
+#[cfg(any(target_os = "android", test))]
+pub(super) async fn commit_download_temp_file(
+    sftp: &super::sftp_atomic::SftpSession,
+    temp_path: &str,
+    target: &str,
+    overwrite: bool,
+    cancel: &mut tokio::sync::watch::Receiver<bool>,
+) -> Result<(), AppError> {
+    use super::sftp_atomic::{check_commit_target, commit_checked_temp_file};
+
+    let existing = tokio::select! {
+        biased;
+        _ = cancel.changed() => return Err(AppError::Cancelled("下载已取消".into())),
+        result = check_commit_target(sftp, target, overwrite) => result?,
+    };
+    check_cancelled(cancel, "下载已取消")?;
+    commit_checked_temp_file(sftp, temp_path, target, existing).await
+}
+
 /// 创建上传 sidecar 失败时补查目标目录：部分服务器会把「目录存在但不可写」
 /// 也回成 No such file，只透传这一句无法判断下一步该怎么处理。
 async fn upload_open_error(
@@ -641,6 +662,33 @@ async fn upload_open_error(
         Err(stat_error) => format!("目标目录 {parent} 不存在或当前不可访问（{stat_error}）"),
     };
     AppError::Ssh(format!("打开远程文件失败：{error}；{detail}"))
+}
+
+// 取消或失败后，关闭文件和删除临时文件各有一次短暂的收尾机会。
+const UPLOAD_CLEANUP_STEP: Duration = Duration::from_secs(1);
+
+async fn close_upload_writer(
+    mut file: russh_sftp::client::fs::File,
+    copy_result: Result<(), AppError>,
+    cancel_rx: &mut tokio::sync::watch::Receiver<bool>,
+) -> Result<(), AppError> {
+    // Windows 服务端要求 CLOSE 确认后才能改名或删除。成功路径必须拿到确认。
+    let close = file.shutdown();
+    tokio::pin!(close);
+    let error = match copy_result {
+        Ok(()) => tokio::select! {
+            biased;
+            _ = cancel_rx.changed() => AppError::Cancelled("上传已取消".into()),
+            result = &mut close => {
+                return result.map_err(|e| AppError::Ssh(format!("关闭远程文件失败: {e}")));
+            }
+        },
+        Err(error) => error,
+    };
+    // russh-sftp 的 shutdown 会先等未确认的 WRITE，断线时这些应答可能永远不到。
+    // 沿用同一个关闭请求，超时就释放句柄，不让收尾阻塞后续传输或盖掉原始错误。
+    let _ = tokio::time::timeout(UPLOAD_CLEANUP_STEP, close).await;
+    Err(error)
 }
 
 /// 单文件流式上传的**共享实现**：本地文件 → 远端 sidecar 临时文件 → 原子提交。
@@ -663,6 +711,7 @@ pub(crate) async fn stream_upload_single_file(
     cancel_rx: &mut tokio::sync::watch::Receiver<bool>,
     on_progress: Option<&(dyn Fn(u64, u64) + Send + Sync)>,
 ) -> Result<(), AppError> {
+    check_cancelled(cancel_rx, "上传已取消")?;
     let temp_remote_path = remote_sidecar_path(remote_path, "upload")?;
 
     let remote_file = sftp
@@ -674,7 +723,13 @@ pub(crate) async fn stream_upload_single_file(
 
     let mut remote_file = match remote_file {
         Ok(file) => file,
-        Err(error) => return Err(upload_open_error(sftp, remote_path, error).await),
+        Err(error) => {
+            return tokio::select! {
+                biased;
+                _ = cancel_rx.changed() => Err(AppError::Cancelled("上传已取消".into())),
+                error = upload_open_error(sftp, remote_path, error) => Err(error),
+            };
+        }
     };
 
     let mut buf = vec![0u8; 131072];
@@ -696,11 +751,13 @@ pub(crate) async fn stream_upload_single_file(
                 break;
             }
 
+            // write_all 和 flush 都可能连续等多个 WRITE 确认，不能给整批设超时。
             tokio::select! {
-                result = tokio::io::AsyncWriteExt::write_all(&mut remote_file, &buf[..n]) => {
-                    result.map_err(|e| AppError::Ssh(format!("写入远程文件失败: {}", e)))?;
-                }
+                biased;
                 _ = cancel_rx.changed() => return Err(AppError::Cancelled("上传已取消".into())),
+                result = remote_file.write_all(&buf[..n]) => {
+                    result.map_err(|e| AppError::Ssh(format!("写入远程文件失败: {e}")))?;
+                }
             }
 
             written += n as u64;
@@ -731,41 +788,39 @@ pub(crate) async fn stream_upload_single_file(
             }
         }
 
-        tokio::select! {
-            result = remote_file.flush() => {
-                result.map_err(|e| AppError::Ssh(format!("刷新远程文件失败: {}", e)))?;
-            }
-            _ = cancel_rx.changed() => return Err(AppError::Cancelled("上传已取消".into())),
+        if size_known && written != total {
+            return Err(AppError::Ssh(format!(
+                "上传不完整：预期 {} 字节，实际上传 {} 字节",
+                total, written
+            )));
         }
-
-        Ok(())
+        tokio::select! {
+            biased;
+            _ = cancel_rx.changed() => Err(AppError::Cancelled("上传已取消".into())),
+            result = remote_file.flush() => {
+                result.map_err(|e| AppError::Ssh(format!("刷新远程文件失败: {e}")))
+            }
+        }
     }
     .await;
 
-    // SFTP FLUSH 只同步内容，不会释放文件。等 CLOSE 返回再重命名或清理，
-    // 否则 Windows 服务端会拒绝提交，取消时还会留下临时文件。
-    let close = remote_file
-        .shutdown()
-        .await
-        .map_err(|e| AppError::Ssh(format!("关闭远程文件失败: {}", e)));
-    if let Err(e) = result.and(close) {
-        let _ = sftp.remove_file(&temp_remote_path).await;
+    let result = async {
+        close_upload_writer(remote_file, result, cancel_rx).await?;
+        let target = tokio::select! {
+            biased;
+            _ = cancel_rx.changed() => return Err(AppError::Cancelled("上传已取消".into())),
+            target = prepare_upload_target(sftp, remote_path) => target?,
+        };
+        // RENAME 一旦发出就必须以其实际结果为准，不能把已提交的文件报成取消。
+        check_cancelled(cancel_rx, "上传已取消")?;
+        commit_new_file(sftp, &temp_remote_path, &target).await
+    }
+    .await;
+    if let Err(e) = result {
+        let _ =
+            tokio::time::timeout(UPLOAD_CLEANUP_STEP, sftp.remove_file(&temp_remote_path)).await;
         return Err(e);
     }
-
-    if size_known && written != total {
-        let _ = sftp.remove_file(&temp_remote_path).await;
-        return Err(AppError::Ssh(format!(
-            "上传不完整：预期 {} 字节，实际上传 {} 字节",
-            total, written
-        )));
-    }
-
-    if let Err(e) = check_cancelled(cancel_rx, "上传已取消") {
-        let _ = sftp.remove_file(&temp_remote_path).await;
-        return Err(e);
-    }
-    commit_remote_temp_file(sftp, &temp_remote_path, remote_path, false).await?;
 
     if let Some(app) = app {
         emit_event(app, "sftp-upload-done", json!({ "uploadId": upload_id }));
@@ -780,14 +835,44 @@ mod tests {
         commit_local_download, new_download_temp, progress_due, upload_open_error, Duration,
         PROGRESS_MIN_BYTES, PROGRESS_MIN_INTERVAL,
     };
+    use crate::ssh::sftp_device::{sftp_source, Source};
     use russh_sftp::client::error::Error as SftpError;
     use russh_sftp::client::SftpSession;
     use russh_sftp::protocol::{Attrs, FileAttributes, Handle, OpenFlags, Status, StatusCode};
     use russh_sftp::server;
 
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum Step {
+        Write,
+        Close,
+        Check,
+        Rename,
+        Remove,
+    }
+
     #[derive(Default)]
     struct ExclusiveWriter {
         open: bool,
+        existing: bool,
+        cancel: Option<(Step, tokio::sync::watch::Sender<bool>)>,
+        stall: Option<Step>,
+        write_delay: Duration,
+        steps: std::sync::Arc<std::sync::Mutex<Vec<Step>>>,
+    }
+
+    impl ExclusiveWriter {
+        async fn received(&mut self, step: Step) {
+            self.steps.lock().unwrap().push(step);
+            if let Some((when, tx)) = &self.cancel {
+                if *when == step {
+                    tx.send(true).unwrap();
+                }
+            }
+            if self.stall == Some(step) {
+                // 服务端收到了真实请求，但永远不回包。WRITE 应答不会自行超时。
+                std::future::pending::<()>().await;
+            }
+        }
     }
 
     impl server::Handler for ExclusiveWriter {
@@ -815,19 +900,41 @@ mod tests {
             _: u64,
             _: Vec<u8>,
         ) -> Result<Status, Self::Error> {
+            self.received(Step::Write).await;
+            if !self.write_delay.is_zero() {
+                tokio::time::sleep(self.write_delay).await;
+            }
             Ok(success(id))
         }
         async fn close(&mut self, id: u32, _: String) -> Result<Status, Self::Error> {
+            self.received(Step::Close).await;
             self.open = false;
             Ok(success(id))
         }
-        async fn lstat(&mut self, _: u32, _: String) -> Result<Attrs, Self::Error> {
+        async fn lstat(&mut self, id: u32, _: String) -> Result<Attrs, Self::Error> {
+            self.received(Step::Check).await;
+            if self.existing {
+                return Ok(Attrs {
+                    id,
+                    attrs: FileAttributes::empty(),
+                });
+            }
             Err(StatusCode::NoSuchFile)
         }
         async fn rename(&mut self, id: u32, _: String, _: String) -> Result<Status, Self::Error> {
+            self.received(Step::Rename).await;
             if self.open {
                 return Err(StatusCode::PermissionDenied);
             }
+            Ok(success(id))
+        }
+        async fn remove(&mut self, id: u32, path: String) -> Result<Status, Self::Error> {
+            assert!(!self.open);
+            assert!(
+                path.starts_with("/.file.txt.marcel-upload-")
+                    || path.starts_with("/.file.txt.marcel-backup-")
+            );
+            self.received(Step::Remove).await;
             Ok(success(id))
         }
     }
@@ -841,31 +948,257 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn upload_closes_writer_before_rename_on_exclusive_servers() {
+    async fn upload_with_mock(
+        cancel: Option<Step>,
+        stall: Option<Step>,
+        total: u64,
+    ) -> (Result<(), super::AppError>, Vec<Step>) {
+        let source = Source {
+            reader: Box::new(&b"abc"[..]),
+            size: total,
+            known: true,
+        };
+        upload_source_with_mock(cancel, stall, source).await
+    }
+
+    async fn upload_source_with_mock(
+        cancel: Option<Step>,
+        stall: Option<Step>,
+        mut source: Source,
+    ) -> (Result<(), super::AppError>, Vec<Step>) {
+        let (tx, mut rx) = tokio::sync::watch::channel(false);
+        let writer = ExclusiveWriter {
+            cancel: cancel.map(|step| (step, tx.clone())),
+            stall,
+            ..Default::default()
+        };
+        let steps = writer.steps.clone();
         let (client_io, server_io) = tokio::io::duplex(64 * 1024);
-        server::run(server_io, ExclusiveWriter::default()).await;
+        server::run(server_io, writer).await;
         let sftp = SftpSession::new(client_io).await.unwrap();
         #[cfg(target_os = "android")]
         let sftp = super::super::sftp_atomic::SftpSession {
             inner: sftp,
             mount: None,
         };
-        let (_cancel, mut rx) = tokio::sync::watch::channel(false);
-        let mut input = &b"abc"[..];
-        super::stream_upload_single_file(
+        let result = super::stream_upload_single_file(
             None,
             &sftp,
-            &mut input,
-            3,
-            true,
+            &mut source.reader,
+            source.size,
+            source.known,
             "/file.txt",
             "upload",
             &mut rx,
             None,
         )
+        .await;
+        let seen = steps.lock().unwrap().clone();
+        (result, seen)
+    }
+
+    #[tokio::test]
+    async fn upload_closes_writer_before_rename_on_exclusive_servers() {
+        let (result, _) = upload_with_mock(None, None, 3).await;
+        result.unwrap();
+    }
+
+    #[tokio::test]
+    async fn device_upload_distinguishes_missing_size_from_empty_and_changed_files() {
+        for (path, bytes, expected_error) in [
+            ("/missing-size", b"hello".as_slice(), None),
+            ("/zero", b"", None),
+            ("/zero", b"hello", Some("预期 0 字节")),
+            ("/five", b"hello", None),
+            ("/five", b"hi", Some("上传不完整")),
+        ] {
+            let (client, peer) = tokio::io::duplex(64 * 1024);
+            let reader = ShortReader {
+                bytes: bytes.to_vec(),
+                empty_instead_of_eof: false,
+            };
+            server::run(peer, reader).await;
+            let sftp = SftpSession::new(client).await.unwrap();
+            let source = sftp_source(&sftp, path, false, "所选会话").await.unwrap();
+            let (result, steps) = upload_source_with_mock(None, None, source).await;
+            if let Some(message) = expected_error {
+                assert!(result.unwrap_err().to_string().contains(message));
+                assert_eq!(steps.last(), Some(&Step::Remove));
+                assert!(!steps.contains(&Step::Rename));
+            } else {
+                result.unwrap();
+                assert_eq!(steps.contains(&Step::Write), !bytes.is_empty());
+                assert_eq!(steps.last(), Some(&Step::Rename));
+            }
+        }
+    }
+
+    async fn upload_with_slow_acks(
+        config: russh_sftp::client::Config,
+        len: usize,
+        write_delay: Duration,
+    ) -> (Duration, usize) {
+        let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+        let writer = ExclusiveWriter {
+            write_delay,
+            ..Default::default()
+        };
+        let steps = writer.steps.clone();
+        server::run(server_io, writer).await;
+        let sftp = SftpSession::new_with_config(client_io, config)
+            .await
+            .unwrap();
+        #[cfg(target_os = "android")]
+        let sftp = super::super::sftp_atomic::SftpSession {
+            inner: sftp,
+            mount: None,
+        };
+        let (_tx, mut rx) = tokio::sync::watch::channel(false);
+        let bytes = vec![7u8; len];
+        let start = tokio::time::Instant::now();
+        super::stream_upload_single_file(
+            None,
+            &sftp,
+            &mut bytes.as_slice(),
+            bytes.len() as u64,
+            true,
+            "/file.txt",
+            "slow",
+            &mut rx,
+            None,
+        )
         .await
         .unwrap();
+        let writes = steps
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|&&s| s == Step::Write)
+            .count();
+        (start.elapsed(), writes)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn upload_keeps_making_progress_across_slow_short_writes() {
+        // 单次 write_all 会被切成很多小包，即使前面的确认一直在到也可能耗时很久。
+        let config = russh_sftp::client::Config {
+            max_packet_len: 1024,
+            ..Default::default()
+        };
+        let (elapsed, _) = upload_with_slow_acks(config, 64 * 1024, Duration::from_secs(3)).await;
+        assert!(elapsed > Duration::from_secs(120));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn upload_flush_waits_for_every_ack_in_a_slow_final_batch() {
+        // 最后一批 8 个 WRITE 都能入队，flush 每 12 秒等到一个确认，合计 96 秒。
+        let (elapsed, writes) =
+            upload_with_slow_acks(Default::default(), 8 * 128 * 1024, Duration::from_secs(12))
+                .await;
+        assert_eq!(writes, 8);
+        assert!(elapsed >= Duration::from_secs(96));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn upload_cancellation_bounds_unacknowledged_writes_close_and_remove() {
+        use Step::*;
+        for (cancel, stall) in [(Write, Write), (Close, Close), (Close, Remove)] {
+            let (result, steps) = tokio::time::timeout(
+                Duration::from_secs(3),
+                upload_with_mock(Some(cancel), Some(stall), 3),
+            )
+            .await
+            .expect("取消不能一直等服务器确认");
+            assert!(matches!(result, Err(super::AppError::Cancelled(_))));
+            assert!(steps.contains(&stall));
+            assert!(!steps.contains(&Rename));
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn upload_failure_keeps_its_reason_when_write_ack_is_lost() {
+        let (result, steps) = tokio::time::timeout(
+            Duration::from_secs(3),
+            upload_with_mock(None, Some(Step::Write), 4),
+        )
+        .await
+        .expect("本地文件已变短，不再阻塞等待写入");
+        assert!(result.unwrap_err().to_string().contains("上传不完整"));
+        assert_eq!(steps, [Step::Write]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn upload_refuses_to_commit_if_close_is_unconfirmed() {
+        let (result, steps) = tokio::time::timeout(
+            Duration::from_secs(15),
+            upload_with_mock(None, Some(Step::Close), 3),
+        )
+        .await
+        .expect("等待 CLOSE 应服从会话请求超时");
+        assert!(result.unwrap_err().to_string().contains("关闭远程文件失败"));
+        assert_eq!(steps, [Step::Write, Step::Close]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn upload_cancellation_before_rename_cleans_up_but_never_undoes_commit() {
+        use Step::*;
+        for cancel in [Close, Check] {
+            let (result, steps) = upload_with_mock(Some(cancel), None, 3).await;
+            assert!(matches!(result, Err(super::AppError::Cancelled(_))));
+            assert_eq!(steps.last(), Some(&Remove));
+            assert!(!steps.contains(&Rename));
+        }
+
+        let (result, steps) = upload_with_mock(Some(Rename), None, 3).await;
+        result.unwrap();
+        assert_eq!(steps.last(), Some(&Rename));
+    }
+
+    #[tokio::test]
+    async fn device_download_cancels_until_first_rename_then_completes_commit() {
+        use Step::*;
+        for existing in [false, true] {
+            for cancel in [Check, Rename] {
+                let (tx, mut rx) = tokio::sync::watch::channel(false);
+                let writer = ExclusiveWriter {
+                    existing,
+                    cancel: Some((cancel, tx)),
+                    ..Default::default()
+                };
+                let steps = writer.steps.clone();
+                let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+                server::run(server_io, writer).await;
+                let sftp = SftpSession::new(client_io).await.unwrap();
+                #[cfg(target_os = "android")]
+                let sftp = super::super::sftp_atomic::SftpSession {
+                    inner: sftp,
+                    mount: None,
+                };
+                super::check_cancelled(&rx, "下载已取消").unwrap();
+                let result = super::commit_download_temp_file(
+                    &sftp,
+                    "/.temp",
+                    "/file.txt",
+                    existing,
+                    &mut rx,
+                )
+                .await;
+                let seen = steps.lock().unwrap().clone();
+                assert!(*rx.borrow());
+                if cancel == Check {
+                    assert!(matches!(result, Err(super::AppError::Cancelled(_))));
+                    assert_eq!(seen, [Check]);
+                } else {
+                    result.unwrap();
+                    if existing {
+                        // 首次改名是备份，仍要提交新文件并移除备份。
+                        assert_eq!(seen, [Check, Rename, Rename, Remove]);
+                    } else {
+                        assert_eq!(seen, [Check, Rename]);
+                    }
+                }
+            }
+        }
     }
 
     struct DirectoryState {
@@ -984,6 +1317,27 @@ mod tests {
         type Error = StatusCode;
         fn unimplemented(&self) -> StatusCode {
             StatusCode::OpUnsupported
+        }
+        async fn realpath(
+            &mut self,
+            id: u32,
+            path: String,
+        ) -> Result<russh_sftp::protocol::Name, StatusCode> {
+            Ok(russh_sftp::protocol::Name {
+                id,
+                files: vec![russh_sftp::protocol::File::dummy(path)],
+            })
+        }
+        async fn lstat(&mut self, id: u32, path: String) -> Result<Attrs, StatusCode> {
+            let mut attrs = FileAttributes::empty();
+            attrs.set_regular(true);
+            attrs.size = match path.as_str() {
+                "/missing-size" => None,
+                "/zero" => Some(0),
+                "/five" => Some(5),
+                _ => return Err(StatusCode::NoSuchFile),
+            };
+            Ok(Attrs { id, attrs })
         }
         async fn open(
             &mut self,
