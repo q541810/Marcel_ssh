@@ -63,7 +63,7 @@ export function machineContextNow(conversationId: string | null | undefined): Ma
 }
 
 export function resolveMachineNow(
-  ref: Pick<FileRef, 'side' | 'host' | 'linuxId'>,
+  ref: FileRef,
   conversationId: string | null | undefined,
 ): MachineResolution {
   return resolveFileMachine(ref, machineContextNow(conversationId));

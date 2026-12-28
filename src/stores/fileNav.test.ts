@@ -27,7 +27,7 @@ vi.mock('@/stores/sessionConversationBindingManager', () => ({
   sessionConversationBindingManager: { findOccupyingSession: () => null },
 }));
 
-import { canShowFileManager, cdInTerminal, runFileAction } from '@/stores/fileNav';
+import { canShowFileManager, cdInTerminal, runDefaultFileAction, runFileAction } from '@/stores/fileNav';
 import { sendCdToTerminal } from '@/lib/fileShellActions';
 import { registerTerminalSessionView } from '@/lib/terminalSessionView';
 import { registerBottomPanelHost, OPEN_BOTTOM_TAB_EVENT } from '@/lib/bottomPanelNav';
@@ -35,9 +35,10 @@ import { OPEN_AGENT_PANEL_EVENT } from '@/lib/agentPanelNav';
 import { reportMobileTab, MOBILE_SWITCH_TAB_EVENT, type MobileTabId } from '@/lib/mobileTabs';
 import { useSettingsStore } from '@/stores/settingsStore';
 import { useSessionStore } from '@/stores/sessionStore';
+import { useLinuxStore } from '@/stores/linuxStore';
 import { useConnectionStore } from '@/stores/connectionStore';
 import { useFileNavStore } from '@/stores/fileNavStore';
-import type { FileRef } from '@/lib/fileLink';
+import { parseFileLink, type FileRef } from '@/lib/fileLink';
 
 const REF: FileRef = { side: 'remote', host: 'web', path: '/srv/app/a.md' };
 
@@ -130,6 +131,27 @@ describe('canShowFileManager（桌面）', () => {
 });
 
 describe('runFileAction 递交到文件管理器', () => {
+  it('手机仅有一个 Debian 时点击桌面本机路径，提示回原设备且不连接、不切换会话', async () => {
+    mocks.mobile = true;
+    useLinuxStore.setState({
+      runtime: { state: 'ready', environments: [{ id: 'guest', name: 'Debian', phase: 'stopped' }] },
+    });
+    useSessionStore.setState({ activeSessionId: 's1' });
+    const connect = vi.spyOn(useSessionStore.getState(), 'connectLinux').mockRejectedValue(new Error('不应连接'));
+    try {
+      await runDefaultFileAction(parseFileLink('local:///C:/Users/me/a.md')!);
+      expect(connect).not.toHaveBeenCalled();
+      expect(useFileNavStore.getState().notice?.text).toContain('原设备');
+      expect(useFileNavStore.getState().chooseLinux).toBeUndefined();
+      expect(useSessionStore.getState().activeSessionId).toBe('s1');
+      expect(mocks.sftpListDir).not.toHaveBeenCalled();
+      expect(events).toEqual([]);
+    } finally {
+      connect.mockRestore();
+      useLinuxStore.setState(useLinuxStore.getInitialState(), true);
+    }
+  });
+
   it('桌面底栏在场：切会话、请求切到文件管理标签、待办进信箱；不必请出右侧栏', async () => {
     const unregister = registerBottomPanelHost();
     await runFileAction('reveal', REF);

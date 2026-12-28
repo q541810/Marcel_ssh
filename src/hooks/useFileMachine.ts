@@ -20,7 +20,7 @@ import { useSessionStore } from '@/stores/sessionStore';
  * 链接据此启用或禁用。点击时 `fileNav` 会再解析一次，这里只负责「现在能不能点」和 tooltip 文案。
  */
 export function useFileMachine(
-  ref: Pick<FileRef, 'side' | 'host' | 'linuxId'>,
+  ref: FileRef,
   conversationId: string | null | undefined,
 ): MachineResolution {
   const runtime = useLinuxStore((s) => s.runtime);
@@ -38,7 +38,7 @@ export function useFileMachine(
         linux: availableLinux(runtime),
       }),
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [ref.side, ref.host, ref.linuxId, conversationId, sessions, connections, bindings, runtime],
+    [ref.side, ref.host, ref.linuxId, ref.path, conversationId, sessions, connections, bindings, runtime],
   );
 }
 

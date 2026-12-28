@@ -179,7 +179,7 @@ describe('resolveFileMachine', () => {
         guest: { id: 'guest', status: 'connected' as const, configId: 'linux:b', createdAt: '' },
       },
     };
-    const file = { side: 'local' as const, host: null, linuxId: 'b' };
+    const file = { side: 'local' as const, host: null, linuxId: 'b', path: '/home/me/a.txt' };
     expect(resolveFileMachine(file, phone)).toEqual({
       ok: true,
       sessionId: 'guest',
@@ -198,21 +198,64 @@ describe('resolveFileMachine', () => {
     expect(resolveFileMachine(file, ctx(null))).toMatchObject({ ok: false });
   });
 
+  it.each(['//root/a.txt', '/C:/cache/log.txt'])('仅在工具结果明确给出 Linux 环境时按原路径打开 %s', (path) => {
+    const phone = { ...ctx(null), mobile: true, linux: [{ id: 'a', name: 'Debian' }] };
+    const [file] = toolFileRefs('local_read_file', { path }, { path, linux_id: 'a' });
+    expect(file.path).toBe(path);
+    expect(resolveFileMachine(file, phone)).toMatchObject({ ok: true, linuxId: 'a' });
+    expect(resolveFileMachine({ ...file, linuxId: 'lost' }, phone)).toMatchObject({ ok: false });
+    const [unmarked] = toolFileRefs('local_read_file', { path });
+    expect(resolveFileMachine(unmarked, phone)).toMatchObject({ ok: false });
+  });
+
+  it.each(['C:/cache/log.txt', 'D:\\data\\a.txt', '\\\\host\\share\\a.txt'])(
+    '即使结果带 Linux 标识也不在手机打开 Windows 路径 %s',
+    (path) => {
+      const [file] = toolFileRefs('local_read_file', { path }, { linux_id: 'a' });
+      const phone = { ...ctx(null), mobile: true, linux: [{ id: 'a', name: 'Debian' }] };
+      expect(resolveFileMachine(file, phone)).toMatchObject({ ok: false, reason: expect.stringContaining('原设备') });
+    },
+  );
+
+  it.each([
+    'local:C:/Users/me/a.txt',
+    'local:///d:%5Cdata%5Ca.txt',
+    'local:\\\\host\\share\\a.txt',
+    'local://host/share/a.txt',
+  ])('手机不为桌面路径 %s 复用已绑定的 Debian，也不提示选环境', (href) => {
+    const file = parseFileLink(href)!;
+    const phone: MachineContext = {
+      ...ctx('guest'),
+      mobile: true,
+      linux: [{ id: 'a', name: 'Debian' }, { id: 'b', name: '工作环境' }],
+      sessions: { guest: { id: 'guest', status: 'connected', configId: 'linux:a', createdAt: '' } },
+    };
+    expect(resolveFileMachine(file, phone)).toMatchObject({ ok: false, reason: expect.stringContaining('原设备') });
+    expect(resolveFileMachine(file, { ...phone, boundSessionId: null })).toMatchObject({ ok: false });
+    expect(resolveFileMachine(file, ctx(null))).toMatchObject({ ok: true, label: '本机' });
+  });
+
+  const remote = { side: 'remote' as const, host: null, path: '/tmp/a.txt' };
   it('uses the bound session when no host is given', () => {
-    expect(resolveFileMachine({ side: 'remote', host: null }, ctx('s1'))).toMatchObject({ ok: true, sessionId: 's1' });
-    expect(resolveFileMachine({ side: 'remote', host: null }, ctx(null))).toMatchObject({ ok: false });
-    expect(resolveFileMachine({ side: 'remote', host: null }, ctx('s3'))).toMatchObject({ ok: false });
+    expect(resolveFileMachine(remote, ctx('s1'))).toMatchObject({ ok: true, sessionId: 's1' });
+    expect(resolveFileMachine(remote, ctx(null))).toMatchObject({ ok: false });
+    expect(resolveFileMachine(remote, ctx('s3'))).toMatchObject({ ok: false });
   });
   it('matches host by name with :n disambiguation, and never falls back to another machine', () => {
     expect(findConnectionByHost(connections, 'web')?.id).toBe('c1');
     expect(findConnectionByHost(connections, 'web:1')?.id).toBe('c2');
-    expect(resolveFileMachine({ side: 'remote', host: 'web:1' }, ctx('s1'))).toMatchObject({ ok: true, sessionId: 's2' });
-    expect(resolveFileMachine({ side: 'remote', host: 'db' }, ctx('s1'))).toMatchObject({ ok: false });
-    expect(resolveFileMachine({ side: 'remote', host: 'nope' }, ctx('s1'))).toMatchObject({ ok: false });
+    expect(resolveFileMachine({ ...remote, host: 'web:1' }, ctx('s1'))).toMatchObject({ ok: true, sessionId: 's2' });
+    expect(resolveFileMachine({ ...remote, host: 'db' }, ctx('s1'))).toMatchObject({ ok: false });
+    expect(resolveFileMachine({ ...remote, host: 'nope' }, ctx('s1'))).toMatchObject({ ok: false });
   });
-  it('local paths need the desktop', () => {
-    expect(resolveFileMachine({ side: 'local', host: null }, ctx(null))).toMatchObject({ ok: true, sessionId: null });
-    expect(resolveFileMachine({ side: 'local', host: null }, { ...ctx(null), mobile: true })).toMatchObject({ ok: false });
+  it('本机 Linux 路径仍能自动选中唯一可用环境', () => {
+    const file = parseFileLink('local:/home/me/a.txt')!;
+    const phone = { ...ctx(null), mobile: true };
+    expect(resolveFileMachine(file, ctx(null))).toMatchObject({ ok: true, sessionId: null });
+    expect(resolveFileMachine(file, phone)).toMatchObject({ ok: false });
+    expect(resolveFileMachine(file, { ...phone, linux: [{ id: 'a', name: 'Debian' }] })).toMatchObject({
+      ok: true, linuxId: 'a', sessionId: null,
+    });
   });
 });
 

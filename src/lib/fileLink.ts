@@ -398,7 +398,7 @@ export interface MachineContext {
   boundSessionId: string | null;
   sessions: Record<string, Pick<Session, 'id' | 'status' | 'configId' | 'createdAt'>>;
   connections: ReadonlyArray<Pick<SavedConnection, 'id' | 'name'>>;
-  /** 手机：本机路径不可用。 */
+  /** 手机的本机路径仅能交给本机 Linux 环境。 */
   mobile?: boolean;
   linux?: ReadonlyArray<{ id: string; name: string }>;
 }
@@ -422,11 +422,13 @@ export function findConnectionByHost(
  * 把引用落到一个**在线会话**上。解析不出来给出人话原因（做成禁用链接的 tooltip）：
  * 机器不对就是不对，绝不退而求其次去别的机器上打开同一个路径。
  */
-export function resolveFileMachine(
-  ref: Pick<FileRef, 'side' | 'host' | 'linuxId'>,
-  ctx: MachineContext,
-): MachineResolution {
+export function resolveFileMachine(ref: FileRef, ctx: MachineContext): MachineResolution {
   if (ref.side === 'local') {
+    // 工具结果明确标出 Linux 环境时，//root 和 /C:/cache 都可以是合法的 Linux 目录。
+    // 裸盘符和反斜杠 UNC 不以 / 开头，即使带环境标识也不能交给 Debian。
+    const knownLinuxPath = ref.linuxId && ref.path.startsWith('/');
+    if (ctx.mobile && !knownLinuxPath && /^(?:\/*[A-Za-z]:[\\/]|\\\\|\/\/[^/])/.test(ref.path))
+      return { ok: false, reason: '这是 Windows 本机路径，请在原设备上打开' };
     if (ref.linuxId && !ctx.mobile)
       return { ok: false, reason: '这是手机上本机 Linux 的文件，请在原设备上打开' };
     if (ctx.mobile && (ref.linuxId || ctx.linux?.length)) {
