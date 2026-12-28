@@ -25,6 +25,10 @@ const DOCS = import.meta.glob(
 
 const STALE_PHRASES: { pattern: RegExp; current: string }[] = [
   {
+    pattern: /才允许从旧共用槽位一次性迁移到空的 Tavily 槽位/,
+    current: '仅本机明确选用 Tavily 的旧配置会启动迁移。失败按本机标记重试，用户或同步改动 Brave 或 Tavily 的搜索密钥后停止重试。',
+  },
+  {
     pattern: /`api_key` 这类不进序列化的字段要生效|预热.*回填到渠道配置/,
     current: '渠道 Key 在密钥链模块中预热，设置快照不持有凭据。',
   },

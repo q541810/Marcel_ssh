@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 
 /// 一份落在配置目录里的 JSON 配置。
 ///
-/// **只管「读」**：读文件 + 解析 + 迁移。**写盘的唯一出口是
+/// 读文件、解析和迁移，必要时在覆盖旧配置前确认迁移状态已保存。**写盘的唯一出口是
 /// [`crate::data::JsonStore`]**——这个 trait 刻意没有 `save_to_path`，除了
 /// `JsonStore` 没人能把这几份文件存下来（编译期保证）。原因是以后的同步引擎要求
 /// 「每次写盘都串行化、都广播」，散在各处的 `clone → 改 → save → 换回` 做不到。
@@ -21,6 +21,11 @@ pub trait JsonPersistable: Sized + Serialize + for<'de> Deserialize<'de> + Defau
 
     fn default_file(config_dir: &Path) -> PathBuf {
         Self::SOURCE.path(config_dir)
+    }
+
+    /// 由 JsonStore 在写者锁内、替换旧文件前调用。失败时保留原配置。
+    fn before_persist(_path: &Path) -> Result<(), AppError> {
+        Ok(())
     }
 
     /// 只做「读文件 + serde 解析」，**不含任何迁移/归一化**。

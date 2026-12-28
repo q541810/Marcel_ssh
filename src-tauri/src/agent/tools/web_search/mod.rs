@@ -187,7 +187,16 @@ impl AgentTool for WebSearchTool {
 
         let (mode, api_target, endpoint) = resolve_search_config(ctx).await;
 
-        match run_search(mode, &api_target, endpoint, &query, max_results).await {
+        match run_search(
+            mode,
+            &api_target,
+            endpoint,
+            &query,
+            max_results,
+            &ctx.config_dir,
+        )
+        .await
+        {
             Ok(attempt) => Ok(format_outcome(&query, mode, attempt)),
             Err(message) => Ok(ToolOutput::fail(
                 format!("web_search '{}'", query),
@@ -274,6 +283,7 @@ async fn run_search(
     endpoint: WebSearchEndpoint,
     query: &str,
     max_results: usize,
+    config_dir: &std::path::Path,
 ) -> Result<SearchAttempt, String> {
     match mode {
         WebSearchMode::Browser => run_browser_search(endpoint, query, max_results).await,
@@ -283,7 +293,7 @@ async fn run_search(
             .map_err(|e| e.to_string()),
         WebSearchMode::Api => {
             let key = zeroize::Zeroizing::new(
-                search_api_key(api_target.provider).map_err(|e| e.to_string())?,
+                search_api_key(api_target.provider, config_dir).map_err(|e| e.to_string())?,
             );
             api::search(api_target, &key, query, max_results)
                 .await
@@ -297,9 +307,14 @@ async fn run_search(
 ///
 /// Each vendor has its own slot. DeepSeek shares its search/fetch key; the custom
 /// endpoint has its own too. A key is only ever sent to the vendor it belongs to.
-fn search_api_key(provider: WebSearchApiProvider) -> Result<String, AppError> {
+fn search_api_key(
+    provider: WebSearchApiProvider,
+    config_dir: &std::path::Path,
+) -> Result<String, AppError> {
     let stored = match provider {
-        WebSearchApiProvider::Brave => keychain::get(&SecretSlot::WebSearchApiKey)?,
+        WebSearchApiProvider::Brave => {
+            crate::config::tavily_migration::brave_key(config_dir, keychain::get)?
+        }
         WebSearchApiProvider::Tavily => keychain::get(&SecretSlot::TavilySearchApiKey)?,
         WebSearchApiProvider::Keenable => keychain::get(&SecretSlot::KeenableSearchApiKey)?,
         WebSearchApiProvider::Deepseek => keychain::get(&SecretSlot::DeepseekToolsApiKey)?,
@@ -1027,6 +1042,7 @@ mod tests {
             WebSearchEndpoint::Cn,
             "q",
             3,
+            std::path::Path::new(""),
         )
         .await
         .expect_err("no key");

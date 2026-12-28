@@ -201,9 +201,12 @@ impl<T: JsonPersistable + Clone + Send + Sync + 'static> JsonStore<T> {
         };
         if !unchanged {
             let path = self.path.clone();
-            tokio::task::spawn_blocking(move || write_text(&path, &after))
-                .await
-                .map_err(|e| AppError::Config(format!("配置写盘线程异常: {}", e)))??;
+            tokio::task::spawn_blocking(move || {
+                T::before_persist(&path)?;
+                write_text(&path, &after)
+            })
+            .await
+            .map_err(|e| AppError::Config(format!("配置写盘线程异常: {}", e)))??;
         }
         // 没变化也要换入：内存里有不进序列化的字段，候选值上的更新得生效。
         *self.data.write().await = candidate;

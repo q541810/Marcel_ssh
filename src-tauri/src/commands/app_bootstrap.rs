@@ -41,12 +41,13 @@ pub async fn app_get_bootstrap(state: State<'_, AppState>) -> Result<AppBootstra
     // ——`has_api_key` 复用 `channel_key_status` 的结果（旧实现同一段路读两遍）。
     let (channel_key_status, key_flags) = {
         let settings = settings.clone();
+        let config_dir = state.config_dir.clone();
         tokio::task::spawn_blocking(move || {
             let channel_key_status =
                 crate::commands::settings::compute_channel_key_status(&settings);
             // 各功能 Key 的有无由槽位表统一探测（`FeatureKeyFlags`），这里只负责把它们
             // 映射成前端契约里的字段；`has_api_key` 是「任一渠道有 Key，或旧版单配置 Key 还在」。
-            let flags = keychain::FeatureKeyFlags::probe();
+            let flags = keychain::FeatureKeyFlags::probe(&config_dir);
             let has_api_key =
                 channel_key_status.iter().any(|s| s.has_key) || flags.legacy_llm_api_key;
             (channel_key_status, (has_api_key, flags))

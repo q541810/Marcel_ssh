@@ -411,24 +411,20 @@ impl AppState {
             }
         }
 
-        // V1 只有 Tavily 需要从共用槽位搬迁。新版中 Keenable / Tavily 留空都表示
-        // 使用免 Key 入口，不能根据当前（也可能是同步来的）选择把 Brave 的 Key 填回去。
-        if legacy_tavily {
-            use crate::config::keychain::{self, SecretSlot};
-            let migrate = || -> Result<(), crate::error::AppError> {
-                if !keychain::has(&SecretSlot::TavilySearchApiKey)? {
-                    if let Some(key) =
-                        keychain::get(&SecretSlot::WebSearchApiKey)?.map(zeroize::Zeroizing::new)
-                    {
-                        keychain::set(&SecretSlot::TavilySearchApiKey, &key)?;
-                    }
-                }
-                Ok(())
-            };
-            match migrate() {
-                // 回写 webSearchV2，以后用户清空 Key 后重启也不会再复制。
-                Ok(()) => settings_needs_save = true,
-                Err(e) => log::warn!("旧版 Tavily 搜索 Key 迁移失败: {e}"),
+        // 新版空槽保持为空。只迁移本机 V1 的 Tavily，或重试本机上次未完成的迁移。
+        match crate::config::tavily_migration::migrate(
+            &config_dir,
+            legacy_tavily,
+            crate::config::keychain::get,
+            crate::config::keychain::set,
+        ) {
+            Ok(()) => settings_needs_save |= legacy_tavily,
+            Err(_) => {
+                log::warn!("旧版 Tavily 搜索密钥迁移未完成");
+                append_load_warning(
+                    &mut settings_warning,
+                    "旧版 Tavily 搜索密钥迁移未完成，搜索可能使用免 Key 额度。请重启重试或在设置中重新填写。".into(),
+                );
             }
         }
 

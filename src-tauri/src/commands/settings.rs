@@ -79,7 +79,7 @@ pub async fn config_get_settings(state: State<'_, AppState>) -> Result<SettingsR
     let settings = state.settings.read().await.clone();
     // 各功能 Key 的有无由槽位表统一探测，字段名 / 语义与改造前一致：
     // 这里的 `has_api_key` 只看旧版单配置 Key（渠道维度另走 `channel_key_status`）。
-    let flags = keychain::FeatureKeyFlags::probe();
+    let flags = keychain::FeatureKeyFlags::probe(&state.config_dir);
     let has_api_key = flags.legacy_llm_api_key;
     let channel_key_status = compute_channel_key_status(&settings);
     // Take the warning so the user only sees it once (after a single load).

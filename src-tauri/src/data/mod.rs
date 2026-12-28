@@ -98,6 +98,8 @@ data_sources! {
     Settings,
     /// 主应用保存渠道和独立 MCP 进程读取渠道共用的本机空锁文件。
     ChannelSettingsLock,
+    /// 本机旧版搜索 Key 迁移状态及旧槽归属，不含密钥。
+    TavilySearchMigration,
     /// `connections.json`：已保存的 SSH 连接。
     Connections,
     /// `quick_commands.json`：快捷指令。
@@ -157,6 +159,13 @@ impl DataSourceId {
                 rel_path: "channel-settings.lock",
                 kind: File,
                 describe: "模型渠道跨进程读写锁（空文件）",
+            },
+            DataSourceId::TavilySearchMigration => SourceSpec {
+                tier: Local,
+                base: BaseDir::Config,
+                rel_path: "tavily-search.migration",
+                kind: File,
+                describe: "旧版 Tavily 搜索密钥迁移状态",
             },
             DataSourceId::Connections => SourceSpec {
                 tier: Config,
@@ -342,6 +351,7 @@ impl DataSourceId {
             DataSourceId::McpServers => Some("mcpServers"),
             DataSourceId::KnownHosts => Some("knownHosts"),
             DataSourceId::ChannelSettingsLock
+            | DataSourceId::TavilySearchMigration
             | DataSourceId::KeyStore
             | DataSourceId::Conversations
             | DataSourceId::Images

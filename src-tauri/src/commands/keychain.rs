@@ -163,33 +163,51 @@ pub async fn config_save_llm_channel_headers(
     keychain::set(&SecretSlot::LlmChannelHeaders(channel_id), &json)
 }
 
+fn edit_search_api_key(
+    state: &crate::AppState,
+    slot: SecretSlot,
+    value: Option<String>,
+) -> Result<(), AppError> {
+    let value = value.map(zeroize::Zeroizing::new);
+    crate::config::tavily_migration::with_key_change(&state.config_dir, &slot, || match value {
+        Some(key) => keychain::set(&slot, &key),
+        None => keychain::delete(&slot),
+    })
+}
+
 /// Save the web search API key to the system keychain.
 #[tauri::command]
-pub async fn config_save_web_search_api_key(api_key: String) -> Result<(), AppError> {
-    keychain::set(&SecretSlot::WebSearchApiKey, &api_key)?;
-    Ok(())
+pub async fn config_save_web_search_api_key(
+    state: tauri::State<'_, crate::AppState>,
+    api_key: String,
+) -> Result<(), AppError> {
+    edit_search_api_key(&state, SecretSlot::WebSearchApiKey, Some(api_key))
 }
 
 /// Remove the web search API key from the system keychain.
 #[tauri::command]
-pub async fn config_delete_web_search_api_key() -> Result<(), AppError> {
-    keychain::delete(&SecretSlot::WebSearchApiKey)?;
-    Ok(())
+pub async fn config_delete_web_search_api_key(
+    state: tauri::State<'_, crate::AppState>,
+) -> Result<(), AppError> {
+    edit_search_api_key(&state, SecretSlot::WebSearchApiKey, None)
 }
 
 /// Save the Tavily search API key to the system keychain.
 /// 留空 = 走官方 keyless 免 Key 额度。原始 Key 永不回传 WebView。
 #[tauri::command]
-pub async fn config_save_tavily_search_api_key(api_key: String) -> Result<(), AppError> {
-    keychain::set(&SecretSlot::TavilySearchApiKey, &api_key)?;
-    Ok(())
+pub async fn config_save_tavily_search_api_key(
+    state: tauri::State<'_, crate::AppState>,
+    api_key: String,
+) -> Result<(), AppError> {
+    edit_search_api_key(&state, SecretSlot::TavilySearchApiKey, Some(api_key))
 }
 
 /// Remove the Tavily search API key from the system keychain.
 #[tauri::command]
-pub async fn config_delete_tavily_search_api_key() -> Result<(), AppError> {
-    keychain::delete(&SecretSlot::TavilySearchApiKey)?;
-    Ok(())
+pub async fn config_delete_tavily_search_api_key(
+    state: tauri::State<'_, crate::AppState>,
+) -> Result<(), AppError> {
+    edit_search_api_key(&state, SecretSlot::TavilySearchApiKey, None)
 }
 
 /// Save the Keenable search API key to the system keychain.

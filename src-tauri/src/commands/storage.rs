@@ -175,6 +175,7 @@ fn collect(config: &Path, data: &Path, cache: &Path) -> StorageUsage {
             SysopenTemp | JobsTemp | JobLedger | LocalCommand => usage.temporary += bytes,
             Settings
             | ChannelSettingsLock
+            | TavilySearchMigration
             | Connections
             | QuickCommands
             | Skills

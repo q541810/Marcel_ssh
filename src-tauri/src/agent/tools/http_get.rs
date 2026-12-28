@@ -584,6 +584,12 @@ struct RemoteFetcher {
     format: OutputFormat,
 }
 
+impl Drop for RemoteFetcher {
+    fn drop(&mut self) {
+        zeroize::Zeroize::zeroize(&mut self.api_key);
+    }
+}
+
 impl RemoteFetcher {
     /// How request errors refer to the service.
     fn name(&self) -> &'static str {
@@ -639,14 +645,7 @@ fn tavily_fetcher(
     format: OutputFormat,
     search_provider: WebSearchApiProvider,
 ) -> Result<RemoteFetcher, AppError> {
-    let own = keychain::get(&SecretSlot::TavilyFetchApiKey)?;
-    // Only worth reading when it could be used; never touch the shared slot for Brave.
-    let shared = if search_provider == WebSearchApiProvider::Tavily {
-        keychain::get(&SecretSlot::WebSearchApiKey)?
-    } else {
-        None
-    };
-    let api_key = pick_tavily_fetch_key(own, shared, search_provider).ok_or_else(|| {
+    let api_key = pick_tavily_fetch_key(search_provider, keychain::get)?.ok_or_else(|| {
         AppError::Agent(
             "Tavily API key is not configured for page fetch; set it in Settings → Agent tools"
                 .into(),
@@ -661,23 +660,25 @@ fn tavily_fetcher(
     })
 }
 
-/// The key Tavily Extract is called with: its own slot wins; otherwise the Tavily
-/// *search* key, but only while Tavily is the search provider. The shared search slot
-/// holds whichever vendor's key was saved last, so with Brave selected it is Brave's key
-/// and must never be sent to Tavily.
+/// Only Tavily's dedicated search key can stand in for its page-fetch key.
+/// The old shared slot now belongs to Brave, even while Tavily is selected.
 fn pick_tavily_fetch_key(
-    own: Option<String>,
-    shared_search: Option<String>,
     search_provider: WebSearchApiProvider,
-) -> Option<String> {
-    let usable = |key: Option<String>| key.map(|k| k.trim().to_string()).filter(|k| !k.is_empty());
-    usable(own).or_else(|| {
-        if search_provider == WebSearchApiProvider::Tavily {
-            usable(shared_search)
-        } else {
-            None
-        }
-    })
+    get: impl Fn(&SecretSlot) -> Result<Option<String>, AppError>,
+) -> Result<Option<String>, AppError> {
+    let read = |slot| {
+        get(&slot).map(|value| {
+            value
+                .map(zeroize::Zeroizing::new)
+                .map(|key| key.trim().to_owned())
+                .filter(|key| !key.is_empty())
+        })
+    };
+    let own = read(SecretSlot::TavilyFetchApiKey)?;
+    if own.is_some() || search_provider != WebSearchApiProvider::Tavily {
+        return Ok(own);
+    }
+    read(SecretSlot::TavilySearchApiKey)
 }
 
 /// Same, through the user's own service. A bad address or an unreadable key is a
@@ -2652,39 +2653,36 @@ mod tests {
         );
     }
 
-    /// The shared search slot holds whichever vendor's key was saved last, so with Brave
-    /// as the search provider it is Brave's key and must never reach Tavily.
     #[test]
     fn tavily_fetch_key_never_borrows_a_brave_key() {
-        let key = |s: &str| Some(s.to_string());
         use WebSearchApiProvider::{Brave, Custom, Deepseek, Keenable, Tavily};
 
-        // Its own slot always wins.
         for provider in [Brave, Tavily, Deepseek, Keenable, Custom] {
+            let own = pick_tavily_fetch_key(provider, |slot| {
+                assert_eq!(slot, &SecretSlot::TavilyFetchApiKey);
+                Ok(Some(" own ".into()))
+            })
+            .unwrap();
+            assert_eq!(own.as_deref(), Some("own"));
+
+            let fallback = pick_tavily_fetch_key(provider, |slot| match slot {
+                SecretSlot::TavilyFetchApiKey => Ok(Some("  ".into())),
+                SecretSlot::TavilySearchApiKey if provider == Tavily => Ok(Some(" search ".into())),
+                _ => panic!("unexpected slot {slot:?} for {provider:?}"),
+            })
+            .unwrap();
             assert_eq!(
-                pick_tavily_fetch_key(key(" own "), key("shared"), provider),
-                key("own"),
-                "{provider:?}"
+                fallback.as_deref(),
+                (provider == Tavily).then_some("search")
             );
         }
-        // Shared slot only while Tavily is the search provider.
-        assert_eq!(
-            pick_tavily_fetch_key(None, key("shared"), Tavily),
-            key("shared")
-        );
-        for provider in [Brave, Deepseek, Keenable, Custom] {
-            assert_eq!(
-                pick_tavily_fetch_key(None, key("shared"), provider),
-                None,
-                "{provider:?} must not lend its key to Tavily"
-            );
-        }
-        // Blank values do not count as keys.
-        assert_eq!(
-            pick_tavily_fetch_key(key("  "), key("shared"), Tavily),
-            key("shared")
-        );
-        assert_eq!(pick_tavily_fetch_key(key(""), key(" "), Tavily), None);
+        let cleared = pick_tavily_fetch_key(Tavily, |slot| match slot {
+            SecretSlot::TavilyFetchApiKey => Ok(None),
+            SecretSlot::TavilySearchApiKey => Ok(Some(" ".into())),
+            _ => panic!("must never read {slot:?}"),
+        })
+        .unwrap();
+        assert_eq!(cleared, None);
     }
 
     /// Serve one canned reply and hand back the raw request (headers + body).

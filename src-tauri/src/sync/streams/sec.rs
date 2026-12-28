@@ -580,7 +580,7 @@ impl SecretStreamDriver {
         for slot in SecretSlot::enumerable_slots(&self.catalog) {
             // `keys:master` 等槽位是 `SyncTier::Local`（设备绑定，注释原话「绝不进机密同步」）：
             // 机密流必须按分档过滤，否则会把主密钥上传并在对端覆盖，导致对端私钥全部解不开。
-            if slot.tier() != SyncTier::Secret {
+            if !self.should_export_slot(&slot) {
                 continue;
             }
             let account = slot.account().into_owned();
@@ -606,6 +606,15 @@ impl SecretStreamDriver {
             }
         }
         Ok(ops)
+    }
+
+    /// 保留的旧 Tavily 原槽不能被当成 Brave 的新值，也不能误发成删除。
+    /// 加入时只记录真实槽位的基线，后续同步仍可用它复核是否被本机改过。
+    fn should_export_slot(&self, slot: &SecretSlot) -> bool {
+        slot.tier() == SyncTier::Secret
+            && !(slot == &SecretSlot::WebSearchApiKey
+                && crate::config::tavily_migration::retained_source(&self.config_dir)
+                    .unwrap_or(true))
     }
 
     fn report(&self, update: StreamUpdate) {
@@ -755,7 +764,14 @@ impl SecretStreamDriver {
             let known = baseline.knows(account);
             match &entry.value {
                 Some(value) if baseline.matches(account, value.as_str()) => continue,
-                None if !known => continue,
+                None if !known => {
+                    // 首次追平时可能只剩 Tavily 的删除记录。本机没有要删的 Key，
+                    // 但必须停止旧版迁移，否则下次启动会重新填回并上传。
+                    if slot == SecretSlot::TavilySearchApiKey {
+                        crate::config::tavily_migration::observe_clear(&self.config_dir)?;
+                    }
+                    continue;
+                }
                 _ => {}
             }
             // 地址可能还停在旧配置。新值留在加密镜像中，不动基线，下一轮即使没有
@@ -768,25 +784,39 @@ impl SecretStreamDriver {
             self.report(StreamUpdate::Phase(SyncPhase::Applying));
             let _write = crate::config::keychain::write_guard();
             let current = self.secrets.get(&slot)?.map(Zeroizing::new);
-            if current
-                .as_ref()
-                .map_or(known, |v| !baseline.matches(account, v.as_str()))
+            // 旧值仍在原槽，未记入基线时也不算本机新填的 Brave Key。
+            // 旧客户端同步回来的同一把 Key 不能反过来改变它的归属。
+            let retained = slot == SecretSlot::WebSearchApiKey
+                && crate::config::tavily_migration::retained_source(&self.config_dir)?;
+            if retained {
+                // 对端删除 Brave 也不应删掉本机仍待迁移的 Tavily 旧值。
+                let Some(remote) = &entry.value else { continue };
+                if current
+                    .as_ref()
+                    .is_some_and(|old| remote.as_str() == old.as_str())
+                {
+                    continue;
+                }
+            }
+            if (!retained || known)
+                && current
+                    .as_ref()
+                    .map_or(known, |v| !baseline.matches(account, v.as_str()))
             {
                 continue;
             }
             let _suppress = CaptureSuppression::new();
+            crate::config::tavily_migration::with_key_change(&self.config_dir, &slot, || {
+                match &entry.value {
+                    Some(value) => self.secrets.set(&slot, value.as_str()),
+                    None => self.secrets.delete(&slot),
+                }
+            })?;
             match &entry.value {
-                Some(value) => {
-                    self.secrets.set(&slot, value.as_str())?;
-                    baseline.upsert(account, value.as_str());
-                    landed.push(account.clone());
-                }
-                None => {
-                    self.secrets.delete(&slot)?;
-                    baseline.remove(account);
-                    landed.push(account.clone());
-                }
+                Some(value) => baseline.upsert(account, value.as_str()),
+                None => baseline.remove(account),
             }
+            landed.push(account.clone());
         }
         Ok(())
     }
@@ -925,7 +955,7 @@ impl StreamDriver for SecretStreamDriver {
         for slot in SecretSlot::enumerable_slots(&self.catalog) {
             // `keys:master` 等槽位是 `SyncTier::Local`（设备绑定，「绝不进机密同步」）：
             // 首次开启机密档会走这条全量导出，不过滤就会把主密钥上传，对端落地即覆盖。
-            if slot.tier() != SyncTier::Secret {
+            if !self.should_export_slot(&slot) {
                 continue;
             }
             let account = slot.account().into_owned();
@@ -1325,6 +1355,134 @@ mod tests {
         assert!(d.land_mirror(&mirror, true).unwrap().is_empty());
         assert_eq!(secrets.get(&slot).unwrap().as_deref(), Some("just-entered"));
         assert_eq!(d.diff_against_baseline().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn synced_brave_key_cannot_be_retried_as_legacy_tavily() {
+        let tmp = tempfile::tempdir().unwrap();
+        let secrets = Arc::new(MemorySecrets::new());
+        let d = driver(tmp.path(), secrets.clone());
+        let slot = SecretSlot::WebSearchApiKey;
+        secrets.set(&slot, "old-search").unwrap();
+        let result = crate::config::tavily_migration::migrate(
+            tmp.path(),
+            true,
+            |s| secrets.get(s),
+            |_, _| Err(AppError::Config("模拟密钥写入失败".into())),
+        );
+        assert!(result.is_err());
+        // 旧客户端同步过同一把旧值，即使本机还没有基线也不能把它转为 Brave Key。
+        let mut mirror = SecretMirror::load(tmp.path(), None);
+        mirror.merge(
+            &SecretOp::Set {
+                account: slot.account().into_owned(),
+                hlc: Hlc {
+                    ms: 1,
+                    counter: 0,
+                    device: "other".into(),
+                },
+                value: ZeroizingString::new("old-search"),
+            },
+            &catalog(),
+        );
+        assert!(d.land_mirror(&mirror, true).unwrap().is_empty());
+        assert!(crate::config::tavily_migration::retained_source(tmp.path()).unwrap());
+        let mut baseline = SecretBaseline::load(tmp.path()).unwrap();
+        baseline.upsert(&slot.account(), "old-search");
+        baseline.save().unwrap();
+        mirror.merge(
+            &SecretOp::Set {
+                account: slot.account().into_owned(),
+                hlc: Hlc {
+                    ms: 2,
+                    counter: 0,
+                    device: "other".into(),
+                },
+                value: ZeroizingString::new("new-brave"),
+            },
+            &catalog(),
+        );
+        assert_eq!(d.land_mirror(&mirror, true).unwrap().len(), 1);
+        crate::config::tavily_migration::migrate(
+            tmp.path(),
+            false,
+            |s| secrets.get(s),
+            |s, value| secrets.set(s, value),
+        )
+        .unwrap();
+        assert_eq!(secrets.get(&slot).unwrap().as_deref(), Some("new-brave"));
+        assert!(!crate::config::tavily_migration::retained_source(tmp.path()).unwrap());
+        assert!(secrets
+            .get(&SecretSlot::TavilySearchApiKey)
+            .unwrap()
+            .is_none());
+    }
+
+    #[tokio::test]
+    async fn only_tavily_tombstone_cancels_pending_copy_into_an_empty_untracked_slot() {
+        let target = SecretSlot::TavilySearchApiKey;
+        for deleted in [
+            target.clone(),
+            SecretSlot::WebSearchApiKey,
+            SecretSlot::KeenableSearchApiKey,
+        ] {
+            let tmp = tempfile::tempdir().unwrap();
+            let secrets = Arc::new(MemorySecrets::new());
+            secrets
+                .set(&SecretSlot::WebSearchApiKey, "old-search")
+                .unwrap();
+            let result = crate::config::tavily_migration::migrate(
+                tmp.path(),
+                true,
+                |s| secrets.get(s),
+                |_, _| Err(AppError::Config("模拟密钥写入失败".into())),
+            );
+            assert!(result.is_err());
+            let mut d =
+                driver(tmp.path(), secrets.clone()).with_data_key(DataKey::generate().unwrap());
+            d.state.merge_pending = true;
+            let mut baseline = SecretBaseline::load(tmp.path()).unwrap();
+            baseline.upsert(&SecretSlot::WebSearchApiKey.account(), "old-search");
+            baseline.save().unwrap();
+            // 本机从未写入目标槽，另一端上传的最终状态只有一次删除。
+            let segment = d
+                .encode_one(&[SecretOp::Del {
+                    account: deleted.account().into_owned(),
+                    hlc: Hlc {
+                        ms: 2,
+                        counter: 0,
+                        device: "other".into(),
+                    },
+                }])
+                .unwrap();
+            assert!(d.apply_segment(&segment).await.unwrap().changed);
+            assert!(!d.land(true).await.unwrap().changed);
+            assert!(!d.land(true).await.unwrap().changed);
+
+            crate::config::tavily_migration::migrate(
+                tmp.path(),
+                false,
+                |s| secrets.get(s),
+                |s, value| secrets.set(s, value),
+            )
+            .unwrap();
+            let should_copy = deleted != target;
+            assert_eq!(
+                secrets.get(&target).unwrap().as_deref(),
+                should_copy.then_some("old-search")
+            );
+            let mut next = driver(tmp.path(), secrets.clone());
+            let changes = next.diff_against_baseline().unwrap();
+            assert_eq!(
+                changes.len(),
+                usize::from(should_copy),
+                "旧槽不能冒充 Brave 上传"
+            );
+            assert_eq!(
+                changes.iter().any(|op| matches!(op, SecretOp::Set { account, .. } if account == target.account().as_ref())),
+                should_copy
+            );
+        }
     }
 
     #[test]

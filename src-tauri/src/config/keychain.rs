@@ -1031,11 +1031,15 @@ pub struct FeatureKeyFlags {
 }
 
 impl FeatureKeyFlags {
-    pub fn probe() -> Self {
+    pub fn probe(config_dir: &Path) -> Self {
         let present = |slot: SecretSlot| has(&slot).unwrap_or(false);
         FeatureKeyFlags {
             legacy_llm_api_key: present(SecretSlot::LegacyLlmApiKey),
-            has_web_search_api_key: present(SecretSlot::WebSearchApiKey),
+            has_web_search_api_key: super::tavily_migration::brave_key(config_dir, get)
+                .ok()
+                .flatten()
+                .map(Zeroizing::new)
+                .is_some(),
             has_tavily_search_api_key: present(SecretSlot::TavilySearchApiKey),
             has_keenable_search_api_key: present(SecretSlot::KeenableSearchApiKey),
             has_deepseek_tools_api_key: present(SecretSlot::DeepseekToolsApiKey),
