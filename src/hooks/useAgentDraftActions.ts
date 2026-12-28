@@ -155,19 +155,36 @@ export function useAgentDraftActions({
           .rollbackToMessage(conversationId, message.id);
         const targetKey = draftImportTarget(importId);
         if (!targetKey) return;
+        const imagePaths = result.imagePaths?.length
+          ? result.imagePaths
+          : message.imagePaths;
         await useAgentDraftStore.getState().restoreMessage(targetKey, {
           text: result.prompt,
           textAttachments: result.userInput?.textAttachments,
           imageOriginalPaths: result.userInput?.imageOriginalPaths,
           skills: result.userInput?.skills,
-          imagePaths: result.imagePaths?.length
-            ? result.imagePaths
-            : message.imagePaths,
+          imagePaths,
         });
+        const restoredKey = draftImportTarget(importId);
+        if (!restoredKey) return;
+        // 草稿按项保留失败的图片供重试，批次完成不保证每张图都已恢复。
+        const drafts = useAgentDraftStore.getState();
         if (
-          draftImportTarget(importId) &&
-          useConversationStore.getState().activeConversationId ===
-            conversationId
+          drafts.getDraft(restoredKey).attachments.some(
+            (item) =>
+              item.status === "error" &&
+              item.persistedPath &&
+              imagePaths?.includes(item.persistedPath),
+          )
+        ) {
+          drafts.setNotice(
+            restoredKey,
+            "消息已撤回，部分图片未恢复，请重试或重新添加。",
+          );
+          return;
+        }
+        if (
+          useConversationStore.getState().activeConversationId === conversationId
         ) {
           onRollback?.(result.removedCount);
         }

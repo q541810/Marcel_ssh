@@ -920,10 +920,44 @@ pub async fn agent_truncate_conversation(
     conversation_id: String,
     from_timestamp: String,
 ) -> Result<TruncateConversationResult, AppError> {
+    truncate_conversation(&state, conversation_id, from_timestamp, |device, blob| {
+        state.sync.fetch_blob(device, blob)
+    })
+    .await
+}
+
+async fn truncate_conversation<Fut>(
+    state: &AppState,
+    conversation_id: String,
+    from_timestamp: String,
+    fetch: impl Fn(String, String) -> Fut,
+) -> Result<TruncateConversationResult, AppError>
+where
+    Fut: std::future::Future<Output = Result<Option<Vec<u8>>, AppError>>,
+{
+    // 取图期间不能让新任务写入即将截断的范围。这里只持会话占用，不跨网络等待持数据库锁。
+    let _permit = state.conversation_activity.try_turn(&conversation_id)?;
+    let images = state
+        .conversation_db
+        .rollback_synced_images(&conversation_id, &from_timestamp)
+        .map_err(|e| AppError::Agent(format!("查询撤回图片失败：{e}")))?;
+    if let Some(pending) = &images {
+        // 截断后同步引用也会消失。先把目标消息的图片留在本机，草稿仍只读一次数据。
+        for path in &pending.paths {
+            ensure_synced_image(state, path, &fetch)
+                .await
+                .map_err(|e| {
+                    AppError::Other(format!("未能取回同步图片，已保留原消息，请稍后再试。{e}"))
+                })?;
+        }
+    }
     let deleted = state
         .conversation_db
-        .delete_messages_from_timestamp(&conversation_id, &from_timestamp)
-        .map_err(|e| AppError::Agent(format!("Failed to truncate conversation: {}", e)))?;
+        .truncate_if_unchanged(&conversation_id, &from_timestamp, images.as_ref())
+        .map_err(|e| AppError::Agent(format!("Failed to truncate conversation: {}", e)))?
+        .ok_or_else(|| {
+            AppError::Other("取图期间会话有新变化，消息已保留，请刷新后再撤回。".into())
+        })?;
 
     let mut task_ids_to_clear: std::collections::HashSet<String> = state
         .conversation_db
@@ -998,7 +1032,7 @@ pub async fn agent_truncate_conversation(
                     e
                 );
                 if has_any_snapshot {
-                    clear_conversation_plans(&state, &conversation_id, &task_ids_to_clear);
+                    clear_conversation_plans(state, &conversation_id, &task_ids_to_clear);
                     let _ = state
                         .conversation_db
                         .delete_plan_snapshots_from(&conversation_id, &from_timestamp);
@@ -1010,7 +1044,7 @@ pub async fn agent_truncate_conversation(
         },
         None if has_any_snapshot => {
             // 有快照体系，但截断点之前没有 → plan 全是该 user 消息之后产生的，应清空
-            clear_conversation_plans(&state, &conversation_id, &task_ids_to_clear);
+            clear_conversation_plans(state, &conversation_id, &task_ids_to_clear);
             let _ = state
                 .conversation_db
                 .delete_plan_snapshots_from(&conversation_id, &from_timestamp);
@@ -1312,6 +1346,10 @@ pub async fn agent_load_plans_by_conversation(
     }
     Ok(plans)
 }
+#[cfg(all(test, target_os = "windows"))]
+#[path = "agent_rollback_tests.rs"]
+mod rollback_tests;
+
 #[cfg(test)]
 mod tests {
     use super::*;

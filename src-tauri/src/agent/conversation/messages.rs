@@ -183,6 +183,12 @@ fn synced_image_paths(conversation: &str, refs: &str) -> Option<String> {
     }
 }
 
+/// 取图前的撤回范围。同步允许在忙碌的会话上新增消息，不能只靠会话占用。
+pub(crate) struct RollbackImages {
+    pub(crate) paths: Vec<String>,
+    message_ids: Vec<String>,
+}
+
 impl ConversationDb {
     pub fn load_messages(&self, conversation_id: &str) -> RusqliteResult<Vec<StoredMessage>> {
         let conn = self.conn.lock().unwrap();
@@ -755,63 +761,102 @@ impl ConversationDb {
         Ok(rows > 0)
     }
 
+    /// 与截断时保留图片的目标一致，只看第一条 user。必须先定位再判断来源，
+    /// 否则撤回纯文字时也会去下载后面即将丢弃的图片。本机行沿用原有的草稿逐项恢复。
+    pub(crate) fn rollback_synced_images(
+        &self,
+        conversation_id: &str,
+        from_timestamp: &str,
+    ) -> RusqliteResult<Option<RollbackImages>> {
+        let conn = self.conn.lock().unwrap();
+        let refs = conn
+            .query_row(
+                "SELECT CASE WHEN image_paths_json IS NULL THEN synced_images_json END
+                 FROM messages WHERE conversation_id = ?1 AND timestamp >= ?2 AND role = 'user'
+                 ORDER BY timestamp ASC, rowid ASC LIMIT 1",
+                (conversation_id, from_timestamp),
+                |row| row.get::<_, Option<String>>(0),
+            )
+            .optional()?
+            .flatten();
+        let Some(refs) = refs else {
+            return Ok(None);
+        };
+        let paths: Vec<_> = synced_images(conversation_id, &refs)
+            .map(|(path, _, _)| path.to_owned())
+            .collect();
+        if paths.is_empty() {
+            return Ok(None);
+        }
+        let mut stmt = conn.prepare(
+            "SELECT id FROM messages WHERE conversation_id = ?1 AND timestamp >= ?2
+             ORDER BY timestamp ASC, rowid ASC",
+        )?;
+        let message_ids = stmt
+            .query_map((conversation_id, from_timestamp), |row| row.get(0))?
+            .collect::<RusqliteResult<_>>()?;
+        Ok(Some(RollbackImages { paths, message_ids }))
+    }
+
     pub fn delete_messages_from_timestamp(
         &self,
         conversation_id: &str,
         from_timestamp: &str,
     ) -> RusqliteResult<usize> {
-        // 截断前收集磁盘图：保留「回撤目标」那条 user 的图（前端要恢复到输入框），
-        // 其余被删消息的图全部回收，避免孤儿文件。
-        let paths_to_delete: Vec<String> = {
-            let conn = self.conn.lock().unwrap();
-            let mut stmt = conn.prepare(
-                "SELECT role, image_paths_json, synced_images_json FROM messages
+        self.truncate_if_unchanged(conversation_id, from_timestamp, None)?
+            .ok_or(rusqlite::Error::QueryReturnedNoRows)
+    }
+
+    /// 与删消息同一事务核对取图前的范围。返回 None 表示等待期间消息有变化，未做任何删除。
+    pub(crate) fn truncate_if_unchanged(
+        &self,
+        conversation_id: &str,
+        from_timestamp: &str,
+        pending: Option<&RollbackImages>,
+    ) -> RusqliteResult<Option<usize>> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        let mut paths_to_delete = Vec::new();
+        {
+            let mut stmt = tx.prepare(
+                "SELECT id, role, image_paths_json, synced_images_json FROM messages
                  WHERE conversation_id = ?1 AND timestamp >= ?2
                  ORDER BY timestamp ASC, rowid ASC",
             )?;
-            let rows: Vec<(String, Option<String>)> = stmt
-                .query_map((conversation_id, from_timestamp), |row| {
-                    let paths = row.get::<_, Option<String>>(1)?.or_else(|| {
-                        synced_image_paths(conversation_id, &row.get::<_, String>(2).ok()?)
-                    });
-                    Ok((row.get(0)?, paths))
-                })?
-                .filter_map(|r| r.ok())
-                .collect();
-
+            let mut rows = stmt.query((conversation_id, from_timestamp))?;
+            let mut expected = pending.map(|batch| batch.message_ids.iter());
             let mut keep_first_user_images = true;
-            let mut to_delete = Vec::new();
-            for (role, image_json) in rows {
-                let is_rollback_target = keep_first_user_images && role == "user";
-                if is_rollback_target {
+            while let Some(row) = rows.next()? {
+                if let Some(ids) = &mut expected {
+                    if ids.next() != Some(&row.get::<_, String>(0)?) {
+                        return Ok(None);
+                    }
+                }
+                // 首条 user 的图片留给草稿，其余被删消息的图在事务提交后回收。
+                if keep_first_user_images && row.get::<_, String>(1)? == "user" {
                     keep_first_user_images = false;
                     continue;
                 }
-                if role == "user" {
-                    keep_first_user_images = false;
-                }
+                let image_json = row.get::<_, Option<String>>(2)?.or_else(|| {
+                    synced_image_paths(conversation_id, &row.get::<_, String>(3).ok()?)
+                });
                 if let Some(json) = image_json {
                     if let Ok(paths) = serde_json::from_str::<Vec<String>>(&json) {
-                        to_delete.extend(paths);
+                        paths_to_delete.extend(paths);
                     }
                 }
             }
-            to_delete
-        };
-
-        // 删消息与顶会话同事务（见 `touch_at`）；磁盘图的回收放在提交之后——
-        // 事务回滚时行还在，图就不能先删。
-        let deleted = {
-            let mut conn = self.conn.lock().unwrap();
-            let tx = conn.transaction()?;
-            let deleted = tx.execute(
-                "DELETE FROM messages WHERE conversation_id = ?1 AND timestamp >= ?2",
-                (conversation_id, from_timestamp),
-            )?;
-            Self::touch_at(&tx, conversation_id, &Utc::now().to_rfc3339())?;
-            tx.commit()?;
-            deleted
-        };
+            if expected.is_some_and(|ids| ids.len() != 0) {
+                return Ok(None);
+            }
+        }
+        let deleted = tx.execute(
+            "DELETE FROM messages WHERE conversation_id = ?1 AND timestamp >= ?2",
+            (conversation_id, from_timestamp),
+        )?;
+        Self::touch_at(&tx, conversation_id, &Utc::now().to_rfc3339())?;
+        tx.commit()?;
+        drop(conn);
 
         // 撤回语义（原文全保留，无归档）：
         // 目标在压缩卡之前 → 卡片（timestamp = span 末行 ≥ 目标）被截断删除 = 解压；
@@ -821,7 +866,7 @@ impl ConversationDb {
             let _ = crate::image_store::delete_image(&path);
         }
 
-        Ok(deleted)
+        Ok(Some(deleted))
     }
 
     /// 替换会话的全部消息（删除旧的 + 插入新的）。

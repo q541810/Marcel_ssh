@@ -524,6 +524,56 @@ describe("useAgentDraftActions 的异步归属与恢复", () => {
     expect(mocks.deleteImage).not.toHaveBeenCalled();
   });
 
+  it("同步图未取到时保留对话与草稿，重试撤回成功才读图并提示", async () => {
+    await render();
+    const target = seedHistory();
+    await seedDraft(firstKey, "原草稿", false);
+    const messages =
+      useConversationStore.getState().messages[firstScope.conversationId!];
+    mocks.truncate.mockRejectedValueOnce({
+      kind: "Other",
+      message: "未能取回同步图片，已保留原消息，请稍后再试。",
+    });
+    await act(async () => latest.actions.rollback(target));
+    expect(
+      useConversationStore.getState().messages[firstScope.conversationId!],
+    ).toBe(messages);
+    expect(draft().text).toBe("原草稿");
+    expect(draft().attachments).toHaveLength(1);
+    expect(draft().notice).toContain("已保留原消息");
+    expect(mocks.readImage).not.toHaveBeenCalled();
+    expect(mocks.onRollback).not.toHaveBeenCalled();
+
+    await act(async () => latest.actions.rollback(target));
+    expect(mocks.readImage).toHaveBeenCalledOnce();
+    expect(draft().attachments[2]).toMatchObject({
+      status: "ready",
+      persistedPath: previousImagePath,
+    });
+    expect(draft().notice).toBeNull();
+    expect(mocks.onRollback).toHaveBeenCalledWith(2);
+  });
+
+  it("本地旧图读取失败时保留重试入口，不能提示附件已全部恢复", async () => {
+    await render();
+    const target = seedHistory();
+    mocks.readImage.mockRejectedValueOnce({
+      kind: "Agent",
+      message: "本地图片不存在",
+    });
+    await act(async () => latest.actions.rollback(target));
+    expect(draft().text).toBe("历史问题");
+    const image = draft().attachments.find(
+      (item) => item.persistedPath === previousImagePath,
+    )!;
+    expect(image).toMatchObject({ status: "error", error: "本地图片不存在" });
+    expect(mocks.onRollback).not.toHaveBeenCalled();
+    expect(draft().notice).toContain("部分图片未恢复");
+    await act(async () => latest.attachments.retry(image.id));
+    expect(draft().attachments[1].status).toBe("ready");
+    expect(draft().notice).toBeNull();
+  });
+
   it("撤回等待期间切会话，历史和草稿只改变原 owner，不向新会话播通知", async () => {
     await render();
     const target = seedHistory();
