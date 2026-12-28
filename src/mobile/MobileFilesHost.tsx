@@ -1026,7 +1026,7 @@ export default function MobileFilesHost({
         </div>
 
         <div className="flex min-w-0 items-center gap-1">
-          {hasLocations && <button
+          {(hasLocations || runtime?.hasPhoneFolders) && <button
             type="button"
             aria-label="切换文件位置"
             className="pressable hit-area shrink-0 rounded-lg bg-fill px-2.5 py-1.5 text-caption text-fg"

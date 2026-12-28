@@ -1,17 +1,21 @@
 // @vitest-environment jsdom
-import { act } from 'react';
+import { act, type ReactNode } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
-import { linuxControl, linuxPackage, type LinuxRuntime } from '@/lib/tauri';
+import { linuxControl, linuxPackage, phoneFolders, type LinuxRuntime } from '@/lib/tauri';
 import { useLinuxStore, defaultLinux, availableLinux } from '@/stores/linuxStore';
 import { MobileLinuxManager } from './MobileLinuxManager';
 
 vi.mock('@/lib/tauri', () => ({
   linuxControl: vi.fn(),
   linuxPackage: vi.fn(),
+  phoneFolders: vi.fn(),
 }));
 vi.mock('./useMobileConnect', () => ({ useMobileConnect: () => ({}) }));
-vi.mock('./ui/MobileSheet', () => ({ default: () => null }));
+vi.mock('./ui/MobileSheet', () => ({
+  default: ({ open, children }: { open: boolean; children: ReactNode }) =>
+    open ? children : null,
+}));
 
 const blocked: LinuxRuntime = {
   state: 'unreachable',
@@ -50,7 +54,7 @@ it('无法后台连接时仅展示手动入口，用户点按后再打开组件�
   expect(linuxControl).toHaveBeenCalledTimes(1);
   expect(linuxControl).toHaveBeenCalledWith({ action: 'status' });
   expect(node.textContent).toContain('组件已安装，尚未连接');
-  expect(node.textContent).not.toMatch(/下载运行组件|卸载运行组件|创建 Debian 环境/);
+  expect(node.textContent).not.toMatch(/下载运行组件|卸载运行组件|创建 Debian 环境|常用手机文件夹/);
   expect(defaultLinux(blocked)).toBeUndefined();
   expect(availableLinux(blocked)).toEqual([]);
   vi.mocked(linuxControl).mockResolvedValue({ state: 'ready', environments: [] });
@@ -58,6 +62,46 @@ it('无法后台连接时仅展示手动入口，用户点按后再打开组件�
   expect(linuxControl).toHaveBeenLastCalledWith({ action: 'activate' });
   expect(node.textContent).toContain('创建 Debian 环境');
   expect(node.textContent).not.toContain('打开并连接');
+});
+
+it('组件失联仍能列出和移除已有授权，不会启动组件或开放新增入口', async () => {
+  vi.mocked(linuxControl).mockResolvedValue({ ...blocked, hasPhoneFolders: true });
+  vi.mocked(phoneFolders)
+    .mockResolvedValueOnce({
+      folders: [{ id: 'tree-1', name: '报表', available: true, writable: false }],
+    })
+    .mockResolvedValueOnce(undefined)
+    .mockResolvedValueOnce({ folders: [] });
+  await render();
+  expect(phoneFolders).not.toHaveBeenCalled();
+  await tap('常用手机文件夹');
+  expect(phoneFolders).toHaveBeenCalledWith({ op: 'list' });
+  expect(node.textContent).not.toContain('添加手机文件夹');
+  const remove = node.querySelector<HTMLButtonElement>('button[aria-label="移除 报表"]');
+  expect(remove).toBeTruthy();
+  await act(async () => remove?.click());
+  expect(phoneFolders).toHaveBeenCalledTimes(1);
+  await tap('移除授权');
+  expect(phoneFolders).toHaveBeenNthCalledWith(2, { op: 'forget', id: 'tree-1' });
+  expect(phoneFolders).toHaveBeenLastCalledWith({ op: 'list' });
+  expect(node.textContent).toContain('已移除授权，手机里的文件仍然保留');
+  expect(node.textContent).toContain('没有已授权的文件夹');
+  expect(linuxControl).toHaveBeenCalledTimes(1);
+});
+
+it('选授权范围时组件失联，保留移除入口并收起新增选项', async () => {
+  vi.mocked(linuxControl).mockResolvedValue({ state: 'ready', environments: [] });
+  vi.mocked(phoneFolders).mockResolvedValue({
+    folders: [{ id: 'tree-1', name: '报表', available: true, writable: false }],
+  });
+  await render();
+  await tap('常用手机文件夹');
+  await tap('添加手机文件夹');
+  expect(node.textContent).toContain('读取并保存文件');
+  act(() => useLinuxStore.setState({ runtime: { ...blocked, hasPhoneFolders: true } }));
+  expect(node.textContent).not.toContain('读取并保存文件');
+  expect(node.querySelector('button[aria-label="移除 报表"]')).toBeTruthy();
+  expect(phoneFolders).toHaveBeenCalledTimes(1);
 });
 
 it('旧组件仍可使用，按实际支持的功能提示更新以启用共享', async () => {

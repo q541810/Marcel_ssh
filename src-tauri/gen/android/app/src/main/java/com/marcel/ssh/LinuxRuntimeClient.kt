@@ -105,12 +105,19 @@ internal class LinuxRuntimeClient(
 
     fun request(input: JSONObject): JSONObject {
         val action = input.getString("action")
+        val result = execute(input, action)
+        // Only the final handshake tells us whether the guest is usable. Host
+        // grants can still be revoked after a failed bind or protocol mismatch.
+        if ((action == "status" || action == "activate") &&
+            result.optString("state") != "ready" && phoneFolders.hasGrants()) {
+            result.put("hasPhoneFolders", true)
+        }
+        return result
+    }
+
+    private fun execute(input: JSONObject, action: String): JSONObject {
         if (action == "verify") return verify(input.getString("path"))
         val status = describe(installed())
-        // When the companion is removed, keep an exit for revoking host-owned permissions.
-        if (action == "status" && status.optString("state") != "ready" && phoneFolders.hasGrants()) {
-            status.put("hasPhoneFolders", true)
-        }
         if (action == "phoneFolders") {
             // Phone grants are held only by the host. Do not open a guest or
             // forward document names/URIs to the other APK.
@@ -155,7 +162,11 @@ internal class LinuxRuntimeClient(
     }
 
     private fun exchange(binder: IBinder, status: JSONObject, input: JSONObject, action: String): JSONObject {
-        val state = call(binder, JSONObject().put("action", "status"), null)
+        val state = try {
+            call(binder, JSONObject().put("action", "status"), null)
+        } catch (_: RemoteException) {
+            throw ConnectionFailure("Marcel Linux 在连接时退出。")
+        }
         val protocol = minOf(state.getInt("maxProtocol"), Wire.MAX)
         val features = state.getJSONArray("capabilities")
         val supported = (0 until features.length()).map { features.getString(it) }

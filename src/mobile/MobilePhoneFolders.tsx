@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { Folder, FolderPlus, MinusCircle } from 'lucide-react';
 import { getErrorMessage } from '@/lib/errors';
 import { withForegroundKeepAlive } from '@/lib/mobileBridge';
@@ -25,8 +25,12 @@ export default function MobilePhoneFolders({
   const [busy, setBusy] = useState(false);
   const [issue, setIssue] = useState('');
   const [message, setMessage] = useState('');
+  useEffect(() => {
+    if (revokeOnly) setAdding(false);
+  }, [revokeOnly]);
+
   async function change(request: { op: 'add'; writable: boolean } | { op: 'forget'; id: string }) {
-    if (busy) return;
+    if (busy || (request.op === 'add' && revokeOnly)) return;
     setIssue('');
     setMessage('');
     setAdding(false);

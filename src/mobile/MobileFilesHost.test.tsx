@@ -877,6 +877,16 @@ describe('浏览其他会话的文件', () => {
     await click(findButton('返回当前会话'));
   });
 
+  it('组件失联且只有一个 SSH 会话时，从位置仍能管理已有手机授权', async () => {
+    mocks.linuxControl.mockResolvedValue({ state: 'unreachable', hasPhoneFolders: true });
+    await mountFilesTab();
+    await click(findByLabel('切换文件位置'));
+    await click(findBodyButton('管理手机文件夹'));
+    expect(document.body.textContent).toContain('仍可移除手机文件夹授权');
+    expect(document.body.textContent).not.toContain('添加手机文件夹');
+    expect(mocks.enqueueTransfer).not.toHaveBeenCalled();
+  });
+
   it('切换位置只切文件，原来的终端与目录保持不变', async () => {
     localStorage.setItem(FILE_MANAGER_PATH_MEMORY_STORAGE_KEY, JSON.stringify({byConnection:{'cfg-2':'/srv'}}));
     useSessionStore.setState({

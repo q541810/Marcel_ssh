@@ -71,6 +71,10 @@ export default function MobileTransferPicker({
     onSession?.(id);
   };
   const phoneAvailable = folders.filter((f) => f.available);
+  // 失联时「位置」只保留撤销授权入口，不把目录当作传输目标。
+  const canManagePhone = allowed
+    ? browse || error || folders.some((f) => !f.available)
+    : browse && runtime?.hasPhoneFolders;
   const selectedPeerGone =
     location?.kind === 'peer' && !peers.some((s) => s.id === location.peer.peerId);
   const selectedEnvGone =
@@ -148,10 +152,10 @@ export default function MobileTransferPicker({
               {error}
             </p>
           )}
-          {allowed && (browse || error || folders.some((f) => !f.available)) && (
+          {canManagePhone && (
             <button type="button" className={row} onClick={() => setManage('phone')}>
               <FolderCog size={18} className="text-sky-400" />
-              {at(folders.length ? '管理手机文件夹' : '添加手机文件夹')}
+              {at(!allowed || folders.length ? '管理手机文件夹' : '添加手机文件夹')}
               {chevron}
             </button>
           )}
@@ -206,6 +210,7 @@ export default function MobileTransferPicker({
       </MobileSheet>
       {manage === 'phone' && (
         <MobilePhoneFolders
+          revokeOnly={!allowed}
           onClose={() => {
             setManage(undefined);
             void refresh();
