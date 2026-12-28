@@ -173,7 +173,13 @@ fn collect(config: &Path, data: &Path, cache: &Path) -> StorageUsage {
             Previews => usage.previews += bytes,
             UpdateCache | LinuxPackageCache => usage.updates += bytes,
             SysopenTemp | JobsTemp | JobLedger | LocalCommand => usage.temporary += bytes,
-            Settings | Connections | QuickCommands | Skills | McpServers | KnownHosts
+            Settings
+            | ChannelSettingsLock
+            | Connections
+            | QuickCommands
+            | Skills
+            | McpServers
+            | KnownHosts
             | KeyStore => usage.settings += bytes,
             Secrets => unreachable!(),
         }

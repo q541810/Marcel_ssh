@@ -27,10 +27,9 @@ use std::time::Duration;
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use tokio::sync::Mutex as TokioMutex;
 
-use crate::data::JsonPersistable;
 use crate::config::settings::AppSettings;
+use crate::data::JsonPersistable;
 use crate::error::AppError;
 use crate::llm::manager::LlmManager;
 use crate::llm::provider::{LlmMessage, LlmRole, ToolDefinition};
@@ -114,6 +113,18 @@ pub struct AgentTaskResult {
     pub error: Option<String>,
 }
 
+impl AgentTaskResult {
+    fn cancelled(message: String) -> Self {
+        Self {
+            status: "cancelled".into(),
+            result: String::new(),
+            steps: Vec::new(),
+            tool_calls: 0,
+            error: Some(message),
+        }
+    }
+}
+
 /// 无头 agent 任务的执行者。
 ///
 /// 由 [`ToolRegistry`] 持有（`Arc`），自己反持一个 `Weak<ToolRegistry>` 用来
@@ -123,11 +134,6 @@ pub struct AgentTaskRunner {
     executor: Arc<ExternalExecutor>,
     config_dir: PathBuf,
     registry: Weak<ToolRegistry>,
-    /// LLM 客户端缓存：按需构造，构造失败不缓存（下次调用会重试）。
-    ///
-    /// **按需**而不是启动时构造，是因为没配模型的用户仍然该能用
-    /// `ssh_execute` / `sftp_*`——不能让「没配 LLM」把整个 MCP server 拖死。
-    llm: TokioMutex<Option<Arc<LlmManager>>>,
     memory: Option<SharedMemory>,
     app_state: Option<crate::AppState>,
 }
@@ -144,21 +150,9 @@ impl AgentTaskRunner {
             executor,
             config_dir,
             registry,
-            llm: TokioMutex::new(None),
             memory,
             app_state,
         }
-    }
-
-    /// 取（必要时构造）LLM 客户端。
-    async fn llm(&self) -> Result<Arc<LlmManager>, AppError> {
-        let mut guard = self.llm.lock().await;
-        if let Some(existing) = guard.as_ref() {
-            return Ok(existing.clone());
-        }
-        let built = Arc::new(build_headless_llm(&self.config_dir).await?);
-        *guard = Some(built.clone());
-        Ok(built)
     }
 
     /// 执行一次委派任务（MCP 工具 `remote_subagent` 的入口）。
@@ -201,17 +195,37 @@ impl AgentTaskRunner {
             .unwrap_or(DEFAULT_MAX_STEPS)
             .clamp(1, 200);
 
+        let cancelled = || {
+            cancel.as_ref().is_some_and(|rx| *rx.borrow()).then(|| {
+                ToolCallResult::text(json_string(&AgentTaskResult::cancelled(
+                    "remote_subagent 已取消".into(),
+                )))
+            })
+        };
+        if let Some(result) = cancelled() {
+            return Ok(result);
+        }
         // 连接先验证一遍：与其让模型白跑两轮才发现连接写错了，不如当场拒绝。
         // 这里曾经只调了 `list_connections()`（它几乎不可能失败），等于没校验，
         // 注释却在承诺「当场拒绝」——现在真的查这个 id 在不在册。
-        if !self.executor.connection_exists(&connection_id).await {
+        let exists = self.executor.connection_exists(&connection_id).await;
+        if let Some(result) = cancelled() {
+            return Ok(result);
+        }
+        if !exists {
             return Err(McpError::invalid_params(format!(
                 "连接不存在：{}。先用 list_connections 确认可用的 connection_id。",
                 connection_id
             )));
         }
 
-        let llm = match self.llm().await {
+        // 客户端持有本次任务的凭据。新委派重新解析，以便跟进主进程的渠道变更。
+        let initialized = build_headless_llm(&self.config_dir).await;
+        // 等待读锁或读取凭据时收到取消，初始化错误不能把已取消任务记成失败。
+        if let Some(result) = cancelled() {
+            return Ok(result);
+        }
+        let llm = match initialized {
             Ok(llm) => llm,
             Err(e) => {
                 // 没配模型不是「工具用错了」，而是一个可解释的失败结果——
@@ -222,10 +236,7 @@ impl AgentTaskRunner {
                     result: String::new(),
                     steps: Vec::new(),
                     tool_calls: 0,
-                    error: Some(format!(
-                        "无法初始化 LLM：{}。请先在 Marcel SSH 设置里配置模型渠道与 API Key。",
-                        e
-                    )),
+                    error: Some(format!("无法初始化 LLM：{e}")),
                 };
                 return Ok(ToolCallResult::text(json_string(&result)));
             }
@@ -240,25 +251,13 @@ impl AgentTaskRunner {
 
         let outcome = tokio::time::timeout(
             Duration::from_secs(timeout_secs),
-            self.run_loop(
-                llm.as_ref(),
-                &connection_id,
-                &task,
-                max_steps,
-                cancel.clone(),
-            ),
+            self.run_loop(&llm, &connection_id, &task, max_steps, cancel.clone()),
         )
         .await;
 
         let result = match outcome {
             Ok(Ok(result)) => result,
-            Ok(Err(AppError::Cancelled(message))) => AgentTaskResult {
-                status: "cancelled".into(),
-                result: String::new(),
-                steps: Vec::new(),
-                tool_calls: 0,
-                error: Some(message),
-            },
+            Ok(Err(AppError::Cancelled(message))) => AgentTaskResult::cancelled(message),
             Ok(Err(e)) => AgentTaskResult {
                 status: "failed".into(),
                 result: String::new(),
@@ -426,46 +425,16 @@ impl AgentTaskRunner {
 
 /// 无头引导一个 LLM 客户端：`settings.json` + 系统密钥链，**不依赖 `AppState`**。
 ///
-/// 与 GUI 启动路径（`lib.rs` 里的渠道 key 预热）同规则：设置文件里渠道的
-/// `api_key` 通常是空的，真正的密钥在系统密钥链里，按渠道 id 取。
+/// 只读本次委派使用的渠道，文件与密钥链读取都移到阻塞线程。
 pub async fn build_headless_llm(config_dir: &Path) -> Result<LlmManager, AppError> {
-    let settings_file = AppSettings::default_file(config_dir);
-
-    let mut settings =
-        tokio::task::spawn_blocking(move || AppSettings::load_from_path(&settings_file))
-            .await
-            .map_err(|e| AppError::Config(format!("加载设置任务失败：{}", e)))??;
-
-    // 先收集 id 再逐个回填：密钥链读取是阻塞调用，要 spawn_blocking，
-    // 而 `&mut settings` 不能跨 await 持有。
-    let channel_ids: Vec<String> = settings
-        .llm_registry
-        .channels
-        .iter()
-        .map(|c| c.id.clone())
-        .collect();
-
-    let mut fetched: Vec<Option<String>> = Vec::with_capacity(channel_ids.len());
-    for id in channel_ids {
-        let key = tokio::task::spawn_blocking(move || {
-            crate::config::keychain::get(&crate::config::keychain::SecretSlot::LlmChannel(id))
-        })
-        .await
-        .ok()
-        .and_then(|res| res.ok())
-        .flatten();
-        fetched.push(key);
-    }
-
-    for (channel, key) in settings.llm_registry.channels.iter_mut().zip(fetched) {
-        if channel.api_key.is_empty() {
-            if let Some(key) = key {
-                channel.api_key = key;
-            }
-        }
-    }
-
-    let resolved = settings.llm_registry.resolve_default()?;
+    let config_dir = config_dir.to_owned();
+    let resolved = tokio::task::spawn_blocking(move || {
+        let _channel_lock = crate::config::keychain::channel_read_lock(&config_dir)?;
+        let settings = AppSettings::load_from_path(&AppSettings::default_file(&config_dir))?;
+        settings.llm_registry.resolve_default()
+    })
+    .await
+    .map_err(|e| AppError::Config(format!("加载设置任务失败：{}", e)))??;
     LlmManager::new(resolved.config)
 }
 
@@ -755,6 +724,41 @@ mod tests {
             .expect("new_with_agent_tasks 应带 runner")
             .clone();
         (registry, runner, executor, ssh)
+    }
+
+    #[tokio::test]
+    async fn channel_keys_cancellation_during_initialization_wins_over_failure() {
+        let (_registry, runner, executor, _) = test_runner().await;
+        let id = executor
+            .create_connection(
+                "等待渠道配置",
+                "127.0.0.1",
+                22,
+                "tester",
+                "password",
+                Some("test-only"),
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        let writer = crate::config::keychain::channel_change_lock(&runner.config_dir).unwrap();
+        let (send, cancel) = tokio::sync::watch::channel(false);
+        let mut running = std::pin::pin!(runner.run_with_cancel(
+            serde_json::json!({"connection_id": id, "task": "test"}),
+            Some(cancel),
+        ));
+        assert!(
+            tokio::time::timeout(Duration::from_millis(30), &mut running)
+                .await
+                .is_err()
+        );
+        send.send(true).unwrap();
+        drop(writer);
+        // 空配置会让初始化失败，在这里不应读真实密钥链或执行模型请求。
+        let result = running.await.unwrap();
+        let result: AgentTaskResult = serde_json::from_str(&content_text(&result)).unwrap();
+        assert_eq!(result.status, "cancelled");
     }
 
     #[tokio::test]

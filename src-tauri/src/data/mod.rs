@@ -96,6 +96,8 @@ macro_rules! data_sources {
 data_sources! {
     /// `settings.json`：应用设置。
     Settings,
+    /// 主应用保存渠道和独立 MCP 进程读取渠道共用的本机空锁文件。
+    ChannelSettingsLock,
     /// `connections.json`：已保存的 SSH 连接。
     Connections,
     /// `quick_commands.json`：快捷指令。
@@ -148,6 +150,13 @@ impl DataSourceId {
                 rel_path: "settings.json",
                 kind: File,
                 describe: "应用设置（外观、终端、Agent、模型服务渠道等）",
+            },
+            DataSourceId::ChannelSettingsLock => SourceSpec {
+                tier: Local,
+                base: BaseDir::Config,
+                rel_path: "channel-settings.lock",
+                kind: File,
+                describe: "模型渠道跨进程读写锁（空文件）",
             },
             DataSourceId::Connections => SourceSpec {
                 tier: Config,
@@ -332,7 +341,8 @@ impl DataSourceId {
             DataSourceId::Skills => Some("skills"),
             DataSourceId::McpServers => Some("mcpServers"),
             DataSourceId::KnownHosts => Some("knownHosts"),
-            DataSourceId::KeyStore
+            DataSourceId::ChannelSettingsLock
+            | DataSourceId::KeyStore
             | DataSourceId::Conversations
             | DataSourceId::Images
             | DataSourceId::Memory

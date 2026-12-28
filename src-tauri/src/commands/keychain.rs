@@ -108,8 +108,8 @@ pub async fn config_save_llm_channel_api_key(
     channel_id: String,
     api_key: String,
 ) -> Result<(), AppError> {
-    keychain::set(&SecretSlot::LlmChannel(channel_id), &api_key)?;
-    Ok(())
+    let api_key = zeroize::Zeroizing::new(api_key);
+    keychain::set(&SecretSlot::LlmChannel(channel_id), &api_key)
 }
 
 // config_get_llm_api_key 已移除。前端通过 SettingsResponse.channelKeyStatus
@@ -117,29 +117,10 @@ pub async fn config_save_llm_channel_api_key(
 
 /// Remove a per-channel LLM API key from the system keychain.
 ///
-/// 同时清掉内存里的旧 key：只删密钥链的话，本次运行期间渠道仍会拿内存里的
-/// key 继续请求，用户会以为「删了但没用」。
+/// 密钥链删除成功时同一处清除缓存，和机密同步落地走同一路径。
 #[tauri::command]
-pub async fn config_delete_llm_channel_api_key(
-    state: tauri::State<'_, crate::AppState>,
-    channel_id: String,
-) -> Result<(), AppError> {
-    keychain::delete(&SecretSlot::LlmChannel(channel_id.clone()))?;
-    state
-        .settings
-        .mutate(move |settings| {
-            if let Some(channel) = settings
-                .llm_registry
-                .channels
-                .iter_mut()
-                .find(|c| c.id == channel_id)
-            {
-                channel.api_key.clear();
-            }
-            Ok(())
-        })
-        .await?;
-    Ok(())
+pub async fn config_delete_llm_channel_api_key(channel_id: String) -> Result<(), AppError> {
+    keychain::delete(&SecretSlot::LlmChannel(channel_id))
 }
 
 /// 读取某渠道的自定义请求头（键 → 值）。没有任何自定义头时返回空 map。

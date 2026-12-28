@@ -105,6 +105,38 @@ describe('Settings 草稿与同步落地的改动合并', () => {
     });
   }
 
+  it('保存后清除草稿已提交的 Key，下一次修改不会重新提交旧凭据', async () => {
+    const registry = useSettingsStore.getState().settings.llmRegistry;
+    const channel = { id: 'one', name: '示例', enabled: true, baseUrl: 'https://example.invalid', apiKey: 'fake-first' };
+    act(() => probe.actions?.update({ llmRegistry: { ...registry, channels: [channel] } }));
+    await clickSave();
+    expect(saveSettings.mock.calls[0][0].llmRegistry.channels[0].apiKey).toBe('fake-first');
+    expect(probe.dirty).toBe(false);
+    expect(probe.actions?.settings.llmRegistry.channels[0]).not.toHaveProperty('apiKey');
+    act(() => probe.actions?.update({ fontSize: 21 }));
+    await clickSave();
+    expect(saveSettings.mock.calls[1][0].llmRegistry.channels[0]).not.toHaveProperty('apiKey');
+  });
+
+  it('保存尚未返回时新输入的 Key 仍可再次保存', async () => {
+    const registry = useSettingsStore.getState().settings.llmRegistry;
+    const edit = (apiKey: string) => {
+      const channel = { id: 'one', name: '示例', enabled: true, baseUrl: 'https://example.invalid', apiKey };
+      act(() => probe.actions?.update({ llmRegistry: { ...registry, channels: [channel] } }));
+    };
+    let finish!: () => void;
+    saveSettings.mockImplementationOnce(() => new Promise<void>((resolve) => { finish = resolve; }));
+    edit('fake-first');
+    await clickSave();
+    edit('fake-second');
+    await act(async () => { finish(); });
+    expect(probe.dirty).toBe(true);
+    expect(probe.actions?.settings.llmRegistry.channels[0].apiKey).toBe('fake-second');
+    await clickSave();
+    expect(saveSettings.mock.calls[1][0].llmRegistry.channels[0].apiKey).toBe('fake-second');
+    expect(probe.dirty).toBe(false);
+  });
+
   it('远端改了 A、用户改了 B：草稿先跟进 A，保存后两边都在', async () => {
     act(() => probe.actions?.update({ fontSize: 22 }));
     expect(probe.dirty).toBe(true);

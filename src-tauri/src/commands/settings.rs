@@ -48,15 +48,23 @@ fn is_masked_key(key: &str) -> bool {
     key == "sk-******" || key.contains("******") || key.chars().all(|c| c == '*') || key == "sk-"
 }
 
-/// 计算每个渠道的密钥状态（内存优先，缺失时读 keychain）。
+fn changes_channel_endpoint(previous: &AppSettings, candidate: &AppSettings) -> bool {
+    candidate.llm_registry.channels.iter().any(|channel| {
+        previous
+            .llm_registry
+            .find_channel(&channel.id)
+            .is_some_and(|old| old.base_url.trim() != channel.base_url.trim())
+    })
+}
+
+/// 与实际任务共用渠道凭据来源，只向前端传是否已保存。
 pub fn compute_channel_key_status(settings: &AppSettings) -> Vec<ChannelKeyStatus> {
     settings
         .llm_registry
         .channels
         .iter()
         .map(|c| {
-            let has_key = !c.api_key.is_empty()
-                || keychain::has(&SecretSlot::LlmChannel(c.id.clone())).unwrap_or(false);
+            let has_key = keychain::has_channel_key(&c.id, &c.base_url);
             ChannelKeyStatus {
                 channel_id: c.id.clone(),
                 has_key,
@@ -90,7 +98,7 @@ pub async fn config_get_settings(state: State<'_, AppState>) -> Result<SettingsR
 /// 多渠道模型服务：
 /// - 各渠道 API Key 独立存入系统密钥链（account = `llm_channel_{id}`），
 ///   `ChannelConfig.api_key` 不落盘（`skip_serializing`）；
-/// - 前端回传掩码/空值时保留旧内存 key；
+/// - 前端回传掩码/空值时不改密钥链，设置快照不持有渠道 Key；
 /// - 被删除渠道的密钥从 keychain 清理，避免孤儿条目。
 #[tauri::command]
 pub async fn config_save_settings(
@@ -102,54 +110,71 @@ pub async fn config_save_settings(
     // 「保存」和「同步来的」两条路径得到的设置满足同样的不变量。
     let mut candidate = settings;
     normalize_settings_for_save(&mut candidate)?;
-    let (previous_update_mode, previous_disabled_plugins) = {
-        let store = state.settings.read().await;
-        (store.update_mode, store.disabled_plugins.clone())
-    };
-
-    // 密钥链写入：每个渠道独立。掩码/空值 = 保留旧 key（不写）。
-    {
-        let store = state.settings.read().await;
-        for channel in &mut candidate.llm_registry.channels {
-            if !channel.api_key.is_empty() && !is_masked_key(&channel.api_key) {
-                keychain::set(
-                    &SecretSlot::LlmChannel(channel.id.clone()),
-                    &channel.api_key,
-                )?;
-                log::info!("已将渠道 [{}] 的 API Key 保存到密钥链", channel.name);
-            } else if channel.api_key.is_empty() || is_masked_key(&channel.api_key) {
-                // 保留内存旧 key（若存在）；api_key 不落盘，掩码值只在内存停留
-                if let Some(old) = store
-                    .llm_registry
-                    .channels
-                    .iter()
-                    .find(|c| c.id == channel.id)
-                {
-                    if !old.api_key.is_empty() {
-                        channel.api_key = old.api_key.clone();
+    // 与 JsonStore 一样，调用方取消不能把写盘或失败回滚留在半途。
+    let store = state.settings.clone();
+    let config_dir = state.config_dir.clone();
+    let (previous, snapshot) = tokio::spawn(async move {
+        let mut update = store.begin_update().await;
+        let previous = std::mem::replace(update.candidate_mut(), candidate);
+        // 只改地址也要等旧地址读者结束，避免紧接着另存新 Key 时被旧快照读走。
+        let _channel_lock = if changes_channel_endpoint(&previous, update.candidate()) {
+            Some(
+                tokio::task::spawn_blocking(move || keychain::channel_change_lock(&config_dir))
+                    .await
+                    .map_err(|e| AppError::Config(format!("渠道配置锁任务失败：{e}")))??,
+            )
+        } else {
+            None
+        };
+        let mut changes = Vec::new();
+        let result = async {
+            for channel in &mut update.candidate_mut().llm_registry.channels {
+                let input = zeroize::Zeroizing::new(std::mem::take(&mut channel.api_key));
+                if input.is_empty() || is_masked_key(&input) {
+                    continue;
+                }
+                match previous.llm_registry.find_channel(&channel.id) {
+                    Some(old) if old.base_url.trim() != channel.base_url.trim() => {
+                        changes.push(keychain::replace_channel_endpoint(
+                            &channel.id,
+                            &old.base_url,
+                            &channel.base_url,
+                            input,
+                        )?);
                     }
+                    _ => keychain::save_channel_key(&channel.id, &channel.base_url, &input)?,
                 }
             }
+            let snapshot = update.candidate().clone();
+            update.commit().await?;
+            Ok::<_, AppError>(snapshot)
         }
-        // 清理被删除渠道的密钥链条目
-        for old in &store.llm_registry.channels {
-            if !candidate
-                .llm_registry
-                .channels
-                .iter()
-                .any(|c| c.id == old.id)
-            {
+        .await;
+        let snapshot = match result {
+            Ok(snapshot) => snapshot,
+            Err(error) => {
+                for change in changes.into_iter().rev() {
+                    if let Err(e) = keychain::restore_channel_endpoint(change) {
+                        log::error!("恢复渠道密钥失败：{e}");
+                    }
+                }
+                return Err(error);
+            }
+        };
+        for old in &previous.llm_registry.channels {
+            if let Some(new) = snapshot.llm_registry.find_channel(&old.id) {
+                keychain::move_channel_endpoint(&old.id, &old.base_url, &new.base_url);
+            } else {
                 let _ = keychain::delete(&SecretSlot::LlmChannel(old.id.clone()));
-                // 自定义请求头是独立槽位，不跟着 API Key 一起删就会留下孤儿条目
                 let _ = keychain::delete(&SecretSlot::LlmChannelHeaders(old.id.clone()));
             }
         }
-    }
-
-    // 先持久化候选快照，成功后才提交内存；写盘失败保持旧状态（`replace` 保证）。
-    // 没变化时不写盘（但候选值照常换入内存：渠道 `api_key` 等不进序列化的字段要生效）。
-    let snapshot = candidate.clone();
-    state.settings.replace(candidate).await?;
+        Ok((previous, snapshot))
+    })
+    .await
+    .map_err(|e| AppError::Config(format!("设置保存任务失败：{e}")))??;
+    let previous_update_mode = previous.update_mode;
+    let previous_disabled_plugins = previous.disabled_plugins;
 
     // 更新方式变了 → 让更新器立刻按新模式行事：切到「关闭」要停掉进行中的
     // 下载并收回提示，从「关闭」切回来要马上检查一次（否则用户刚打开开关还要
@@ -248,24 +273,15 @@ pub async fn llm_list_models(
         ));
     }
 
+    // 只有不带渠道的旧调用才允许用旧单配置凭据。渠道 Key 已清空时不能借用旧 Key。
     let resolved_key = match api_key {
-        Some(k) if !k.is_empty() && !is_masked_key(&k) => k,
-        _ => match channel_id.as_deref().and_then(|id| {
-            keychain::get(&SecretSlot::LlmChannel(id.to_string()))
-                .ok()
-                .flatten()
-        }) {
-            Some(k) => k,
-            None => match keychain::get(&SecretSlot::LegacyLlmApiKey)? {
-                Some(k) => k,
-                None => {
-                    return Err(AppError::Llm(
-                        "未配置 API Key，请先在设置中输入 API Key".into(),
-                    ))
-                }
-            },
+        Some(k) if !k.is_empty() && !is_masked_key(&k) => Some(k),
+        _ => match channel_id {
+            Some(id) => keychain::channel_key(&id, &base_url)?,
+            None => keychain::get(&SecretSlot::LegacyLlmApiKey)?,
         },
-    };
+    }
+    .ok_or_else(|| AppError::Llm("未配置 API Key，请先在设置中输入 API Key".into()))?;
 
     // Minimal config: model/retry fields are unused by list_models,
     // but LlmConfig requires them. Empty/zero values are harmless here.
@@ -293,6 +309,41 @@ pub async fn llm_list_models(
 mod tests {
     use super::*;
     use tokio::runtime::Runtime;
+
+    #[test]
+    fn channel_keys_lock_for_existing_address_changes_including_separate_saves() {
+        let settings = |url: &str, key: &str| {
+            let mut settings = AppSettings::default();
+            settings
+                .llm_registry
+                .channels
+                .push(crate::llm::registry::ChannelConfig {
+                    id: "a".to_owned(),
+                    base_url: url.to_owned(),
+                    api_key: key.to_owned(),
+                    ..Default::default()
+                });
+            settings
+        };
+        let old = settings("first", "");
+        assert!(!changes_channel_endpoint(&old, &old));
+        assert!(!changes_channel_endpoint(&old, &settings("first", "new")));
+        let moved = settings("second", "");
+        assert!(changes_channel_endpoint(&old, &moved));
+        assert!(!changes_channel_endpoint(
+            &moved,
+            &settings("second", "new")
+        ));
+        assert!(changes_channel_endpoint(
+            &old,
+            &settings("second", "sk-******")
+        ));
+        assert!(!changes_channel_endpoint(
+            &AppSettings::default(),
+            &settings("first", "new")
+        ));
+        assert!(changes_channel_endpoint(&old, &settings("second", "new")));
+    }
 
     #[test]
     fn keenable_and_tavily_flags_survive_settings_refresh() {

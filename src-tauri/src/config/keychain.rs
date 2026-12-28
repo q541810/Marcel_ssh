@@ -1,5 +1,11 @@
 use std::borrow::Cow;
-use std::sync::{Mutex, OnceLock};
+use std::collections::HashMap;
+use std::fs::{File, TryLockError};
+use std::path::Path;
+use std::sync::{LazyLock, Mutex, OnceLock};
+use std::time::{Duration, Instant};
+
+use zeroize::Zeroizing;
 
 use crate::data::{DataChangeBus, DataSourceId, SyncTier};
 use crate::error::AppError;
@@ -114,7 +120,7 @@ pub enum SecretSlot {
     /// 旧版单配置的 LLM API Key（账号 `llm_api_key`）。
     ///
     /// 多渠道改造后不再写入，也**不删**（兼容旧版回滚）：仍被读取的地方是旧配置迁移
-    /// （`llm::registry::migrate_legacy_settings`）与设置页拉模型列表的兜底。
+    /// （`llm::registry::migrate_legacy_settings`）与未指定渠道的旧版模型列表调用。
     LegacyLlmApiKey,
     /// 某个模型渠道的 API Key（账号 `llm_channel_{渠道 id}`）。多渠道下每个渠道独立存放。
     LlmChannel(String),
@@ -555,7 +561,9 @@ fn should_broadcast(slot: &SecretSlot, suppress_depth: usize) -> bool {
     suppress_depth == 0 && slot.tier() == SyncTier::Secret
 }
 
-fn notify_if_secret(slot: &SecretSlot) {
+fn after_write(slot: &SecretSlot, value: Option<&str>) {
+    // 远端落地只抑制广播，不能跳过本机缓存更新。此处仍持有 write_guard。
+    CHANNEL_KEYS.changed(slot, value);
     if should_broadcast(slot, suppress_depth()) {
         publish_secret_change();
     }
@@ -573,6 +581,276 @@ pub(crate) fn write_guard() -> parking_lot::ReentrantMutexGuard<'static, ()> {
     WRITES.lock()
 }
 
+/// 独立 MCP 进程不能共享内存中的地址校验。锁文件始终为空，关文件即释放锁。
+/// 不锁 settings.json 本身，配置提交会原子替换它。只在阻塞线程调用。
+fn open_channel_lock(config_dir: &Path) -> Result<File, AppError> {
+    let path = DataSourceId::ChannelSettingsLock.path(config_dir);
+    std::fs::create_dir_all(config_dir)
+        .and_then(|()| {
+            File::options()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .open(path)
+        })
+        .map_err(|e| AppError::Config(format!("无法打开渠道配置锁：{e}")))
+}
+
+fn lock_channel_file(
+    file: File,
+    attempt: fn(&File) -> Result<(), TryLockError>,
+    timeout: Duration,
+) -> Result<File, AppError> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        match attempt(&file) {
+            Ok(()) => return Ok(file),
+            Err(TryLockError::WouldBlock) => {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    return Err(AppError::Config("渠道配置正在更新，请稍后重试".into()));
+                }
+                std::thread::sleep(remaining.min(Duration::from_millis(20)));
+            }
+            Err(TryLockError::Error(e)) => {
+                return Err(AppError::Config(format!("无法锁定渠道配置：{e}")));
+            }
+        }
+    }
+}
+
+// 到时直接结束阻塞线程中的重试，不能只取消外层 future 而让系统锁一直等下去。
+const CHANNEL_LOCK_TIMEOUT: Duration = Duration::from_secs(1);
+
+pub(crate) fn channel_change_lock(config_dir: &Path) -> Result<File, AppError> {
+    lock_channel_file(
+        open_channel_lock(config_dir)?,
+        File::try_lock,
+        CHANNEL_LOCK_TIMEOUT,
+    )
+}
+
+pub(crate) fn channel_read_lock(config_dir: &Path) -> Result<File, AppError> {
+    lock_channel_file(
+        open_channel_lock(config_dir)?,
+        File::try_lock_shared,
+        CHANNEL_LOCK_TIMEOUT,
+    )
+}
+
+/// 仅供模型请求和设置页使用。密钥同步的捕获、复核始终通过 get 读真实槽位。
+/// 缓存只在启动预热和成功写入时更新，不随设置快照复制。替换和删除时清零旧值。
+#[derive(Default)]
+struct ChannelKeys {
+    keys: parking_lot::RwLock<HashMap<String, Zeroizing<String>>>,
+    // 地址变化时，旧注册表快照不能用同名渠道刚换上的新 Key。
+    endpoints: parking_lot::RwLock<HashMap<String, String>>,
+}
+
+static CHANNEL_KEYS: LazyLock<ChannelKeys> = LazyLock::new(Default::default);
+
+impl ChannelKeys {
+    fn take_initial(&self, id: &str, input: &mut String) {
+        if !input.is_empty() {
+            self.keys
+                .write()
+                .insert(id.to_owned(), Zeroizing::new(std::mem::take(input)));
+        }
+    }
+
+    fn changed(&self, slot: &SecretSlot, value: Option<&str>) {
+        if let SecretSlot::LlmChannel(id) = slot {
+            let mut keys = self.keys.write();
+            if let Some(value) = value.filter(|s| !s.is_empty()) {
+                keys.insert(id.clone(), Zeroizing::new(value.to_owned()));
+            } else {
+                keys.remove(id);
+            }
+        }
+    }
+
+    fn read(
+        &self,
+        id: &str,
+        load: impl FnOnce(&SecretSlot) -> Result<Option<String>, AppError>,
+    ) -> Result<Option<Zeroizing<String>>, AppError> {
+        if let Some(key) = self.keys.read().get(id) {
+            return Ok(Some(key.clone()));
+        }
+        // 未命中时和写入串行，普通读取不回填。独立 MCP 进程也能读到主进程的新值。
+        let _write = write_guard();
+        if let Some(key) = self.keys.read().get(id) {
+            return Ok(Some(key.clone()));
+        }
+        Ok(load(&SecretSlot::LlmChannel(id.to_owned()))?
+            .map(Zeroizing::new)
+            .filter(|key| !key.is_empty()))
+    }
+
+    fn prewarm(
+        &self,
+        id: &str,
+        load: impl FnOnce(&SecretSlot) -> Result<Option<String>, AppError>,
+    ) {
+        // 读取和回填与 set/delete 串行，不跨 await。迁移已有临时值时不覆盖。
+        let _write = write_guard();
+        if self.keys.read().contains_key(id) {
+            return;
+        }
+        if let Ok(Some(mut key)) = load(&SecretSlot::LlmChannel(id.to_owned())) {
+            self.take_initial(id, &mut key);
+        }
+    }
+
+    fn read_for_endpoint(
+        &self,
+        id: &str,
+        url: &str,
+        load: impl FnOnce(&SecretSlot) -> Result<Option<String>, AppError>,
+    ) -> Result<Option<String>, AppError> {
+        let _write = write_guard();
+        if self
+            .endpoints
+            .read()
+            .get(id)
+            .is_some_and(|expected| expected != url.trim())
+        {
+            return Err(AppError::Llm("渠道地址已变更，请重试".into()));
+        }
+        Ok(self
+            .read(id, load)?
+            .map(|mut key| std::mem::take(&mut *key)))
+    }
+
+    fn save_for_endpoint(
+        &self,
+        id: &str,
+        url: &str,
+        value: &str,
+        save: impl FnOnce(&SecretSlot, &str) -> Result<(), AppError>,
+    ) -> Result<(), AppError> {
+        // 只有明确指定地址的输入才重新绑定。普通同步写入不替用户认领地址。
+        let _write = write_guard();
+        save(&SecretSlot::LlmChannel(id.to_owned()), value)?;
+        self.endpoints
+            .write()
+            .insert(id.to_owned(), url.trim().to_owned());
+        Ok(())
+    }
+
+    fn move_endpoint(&self, id: &str, old: &str, new: &str) {
+        if old.trim() != new.trim() {
+            let _write = write_guard();
+            let mut endpoints = self.endpoints.write();
+            if endpoints.get(id).is_none_or(|url| url == old.trim()) {
+                endpoints.insert(id.to_owned(), new.trim().to_owned());
+            }
+        }
+    }
+
+    fn replace_endpoint(
+        &self,
+        id: &str,
+        old_url: &str,
+        new_url: &str,
+        value: Zeroizing<String>,
+        load: impl FnOnce(&SecretSlot) -> Result<Option<String>, AppError>,
+        save: impl FnOnce(&SecretSlot, &str) -> Result<(), AppError>,
+    ) -> Result<ChannelKeyChange, AppError> {
+        let _write = write_guard();
+        let slot = SecretSlot::LlmChannel(id.to_owned());
+        let previous = load(&slot)?.map(Zeroizing::new);
+        let cached = self.keys.read().get(id).cloned();
+        self.save_for_endpoint(id, new_url, &value, save)?;
+        Ok(ChannelKeyChange {
+            id: id.to_owned(),
+            old_url: old_url.trim().to_owned(),
+            new_url: new_url.trim().to_owned(),
+            previous,
+            cached,
+            value,
+        })
+    }
+
+    fn restore(
+        &self,
+        change: ChannelKeyChange,
+        save: impl FnOnce(&SecretSlot, Option<&str>) -> Result<(), AppError>,
+    ) -> Result<(), AppError> {
+        let _write = write_guard();
+        // 写盘期间同步或本机可能又改了凭据，不能回滚掉别人的新值。
+        if self.endpoints.read().get(&change.id) != Some(&change.new_url)
+            || self.keys.read().get(&change.id) != Some(&change.value)
+        {
+            return Ok(());
+        }
+        let slot = SecretSlot::LlmChannel(change.id.clone());
+        save(&slot, change.previous.as_ref().map(|key| key.as_str()))?;
+        if let Some(cached) = change.cached {
+            self.keys.write().insert(change.id.clone(), cached);
+        }
+        self.endpoints.write().insert(change.id, change.old_url);
+        Ok(())
+    }
+}
+
+/// 地址和 Key 一起改时，系统密钥链先写，配置提交失败则恢复。敏感值不进日志或设置。
+pub(crate) struct ChannelKeyChange {
+    id: String,
+    old_url: String,
+    new_url: String,
+    previous: Option<Zeroizing<String>>,
+    cached: Option<Zeroizing<String>>,
+    value: Zeroizing<String>,
+}
+
+pub(crate) fn replace_channel_endpoint(
+    id: &str,
+    old_url: &str,
+    new_url: &str,
+    value: Zeroizing<String>,
+) -> Result<ChannelKeyChange, AppError> {
+    CHANNEL_KEYS.replace_endpoint(id, old_url, new_url, value, get, set)
+}
+
+pub(crate) fn restore_channel_endpoint(change: ChannelKeyChange) -> Result<(), AppError> {
+    CHANNEL_KEYS.restore(change, |slot, previous| match previous {
+        Some(key) => set(slot, key),
+        None => delete(slot),
+    })
+}
+
+pub(crate) fn channel_key(id: &str, url: &str) -> Result<Option<String>, AppError> {
+    CHANNEL_KEYS.read_for_endpoint(id, url, get)
+}
+
+pub(crate) fn save_channel_key(id: &str, url: &str, value: &str) -> Result<(), AppError> {
+    CHANNEL_KEYS.save_for_endpoint(id, url, value, set)
+}
+
+/// 仅改地址，沿用同一把 Key。迟到的提交不能覆盖后续已经绑定的新地址。
+pub(crate) fn move_channel_endpoint(id: &str, old: &str, new: &str) {
+    CHANNEL_KEYS.move_endpoint(id, old, new);
+}
+
+pub(crate) fn has_channel_key(id: &str, url: &str) -> bool {
+    channel_key(id, url)
+        .ok()
+        .flatten()
+        .map(Zeroizing::new)
+        .is_some()
+}
+
+pub(crate) fn prewarm_channel_key(id: &str) {
+    CHANNEL_KEYS.prewarm(id, get);
+}
+
+/// 旧配置或环境变量可能自带临时 Key。仅在启动装入设置前调用，不自动持久化。
+pub(crate) fn take_initial_channel_key(id: &str, input: &mut String) {
+    CHANNEL_KEYS.take_initial(id, input);
+}
+
 /// 把机密写进槽位（已有则覆盖）。
 pub fn set(slot: &SecretSlot, secret: &str) -> Result<(), AppError> {
     let _write = write_guard();
@@ -582,7 +860,7 @@ pub fn set(slot: &SecretSlot, secret: &str) -> Result<(), AppError> {
         .set_password(secret)
         .map_err(|e| AppError::Config(format!("保存{}到密钥链失败：{}", slot.describe(), e)))?;
     // 写成功之后才广播：写失败时密钥链没变，订阅方不该被叫醒。
-    notify_if_secret(slot);
+    after_write(slot, Some(secret));
     Ok(())
 }
 
@@ -603,7 +881,7 @@ pub fn delete(slot: &SecretSlot) -> Result<(), AppError> {
         .map_err(|e| AppError::Config(format!("删除{}失败：{}", slot.describe(), e)))?;
     // 本来就没有时也广播一次：多发一条「机密变了」只会换来一次空的全量比对（无副作用），
     // 而漏发会让一次真实删除等下一轮才被发现——两边代价不对称，选保守的这边。
-    notify_if_secret(slot);
+    after_write(slot, None);
     Ok(())
 }
 
@@ -713,7 +991,17 @@ pub fn purge_orphan_channel_secrets(known_channel_ids: &[String]) -> Result<usiz
                 .collect();
         let mut removed = 0usize;
         for (account, entry) in &named {
-            if orphans.contains(account.as_str()) && entry.delete_credential().is_ok() {
+            if !orphans.contains(account.as_str()) {
+                continue;
+            }
+            let _write = write_guard();
+            if entry.delete_credential().is_ok() {
+                if let Some(id) = account
+                    .strip_prefix("llm_channel_")
+                    .filter(|id| is_uuid_like(id))
+                {
+                    CHANNEL_KEYS.changed(&SecretSlot::LlmChannel(id.to_owned()), None);
+                }
                 removed += 1;
             }
         }
@@ -759,13 +1047,233 @@ impl FeatureKeyFlags {
     }
 }
 
-// 这里的测试**只测纯函数**（账号名 / 分档 / 唯一性），绝不调用 `get/set/delete/has`：
+// 只测纯函数与独立内存缓存，绝不调用真实系统的 `get/set/delete/has`：
 // 以前出过单元测试误删本机系统密钥链里真实条目的事故。
 #[cfg(test)]
 mod tests {
     use std::collections::HashSet;
 
     use super::*;
+
+    #[test]
+    fn channel_keys_busy_reader_and_writer_stop_trying_after_timeout() {
+        let directory = tempfile::tempdir().unwrap();
+        let dir = directory.path();
+        let assert_timeout = |attempt: fn(&File) -> Result<(), TryLockError>| {
+            let result = lock_channel_file(
+                open_channel_lock(dir).unwrap(),
+                attempt,
+                Duration::from_millis(25),
+            );
+            assert!(
+                matches!(result, Err(AppError::Config(message)) if message.contains("正在更新，请稍后重试"))
+            );
+        };
+        let writer = channel_change_lock(dir).unwrap();
+        assert_timeout(File::try_lock_shared);
+        drop(writer);
+        let reader = channel_read_lock(dir).unwrap();
+        assert_timeout(File::try_lock);
+        drop(reader);
+        // 超时的读写方都已退出，没有后台排队的锁再抢占文件。
+        open_channel_lock(dir).unwrap().try_lock().unwrap();
+    }
+
+    #[test]
+    fn channel_keys_read_lock_waits_for_commit_or_rollback() {
+        let directory = tempfile::tempdir().unwrap();
+        let dir = directory.path();
+        for commit in [true, false] {
+            let writer = channel_change_lock(dir).unwrap();
+            let probe = open_channel_lock(dir).unwrap();
+            assert!(matches!(
+                probe.try_lock_shared(),
+                Err(std::fs::TryLockError::WouldBlock)
+            ));
+            // 两个独立文件句柄，模拟主应用刚写完新 Key，独立 MCP 进程此时开始读取。
+            let pair = Mutex::new(("old", "second"));
+            std::thread::scope(|scope| {
+                let reader = scope.spawn(|| {
+                    let _reader = channel_read_lock(dir).unwrap();
+                    *pair.lock().unwrap()
+                });
+                let expected = if commit {
+                    ("new", "second")
+                } else {
+                    ("old", "first")
+                };
+                *pair.lock().unwrap() = expected;
+                drop(writer);
+                assert_eq!(reader.join().unwrap(), expected);
+            });
+        }
+        let reader = channel_read_lock(dir).unwrap();
+        let another = open_channel_lock(dir).unwrap();
+        another.try_lock_shared().unwrap();
+        assert!(matches!(
+            open_channel_lock(dir).unwrap().try_lock(),
+            Err(std::fs::TryLockError::WouldBlock)
+        ));
+        assert_eq!(reader.metadata().unwrap().len(), 0);
+    }
+
+    #[test]
+    fn channel_keys_follow_replacement_and_deletion_without_other_slot_changes() {
+        let keys = ChannelKeys::default();
+        let slot = SecretSlot::LlmChannel("a".into());
+        keys.prewarm("a", |_| Ok(Some("first".into())));
+        keys.prewarm("b", |_| Ok(Some("other".into())));
+        let cached = |id| {
+            keys.read(id, |_| panic!("命中缓存应跳过系统读取"))
+                .unwrap()
+                .unwrap()
+        };
+        assert_eq!(cached("a").as_str(), "first");
+        keys.changed(&slot, Some("second"));
+        keys.changed(&SecretSlot::LlmChannelHeaders("a".into()), None);
+        assert_eq!(cached("a").as_str(), "second");
+        keys.changed(&slot, None);
+        assert!(keys.read("a", |_| Ok(None)).unwrap().is_none());
+        assert_eq!(cached("b").as_str(), "other");
+    }
+
+    #[test]
+    fn channel_keys_first_save_and_url_only_changes_keep_a_valid_channel() {
+        let keys = ChannelKeys::default();
+        let read = |url| keys.read_for_endpoint("a", url, |_| Ok(None));
+        assert_eq!(read("first").unwrap(), None);
+        keys.save_for_endpoint("a", "first", "value", |slot, key| {
+            keys.changed(slot, Some(key));
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(read("first").unwrap().as_deref(), Some("value"));
+        keys.move_endpoint("a", "first", "second");
+        assert!(read("first").is_err());
+        assert_eq!(read("second").unwrap().as_deref(), Some("value"));
+        let failed = keys.save_for_endpoint("a", "third", "new", |_, _| {
+            Err(AppError::Config("模拟写入失败".into()))
+        });
+        assert!(failed.is_err());
+        assert_eq!(read("second").unwrap().as_deref(), Some("value"));
+        assert!(read("third").is_err());
+    }
+
+    #[test]
+    fn channel_keys_old_snapshot_cannot_use_replaced_endpoint_key() {
+        let keys = ChannelKeys::default();
+        let read = |url| keys.read_for_endpoint("a", url, |_| Ok(None));
+        keys.prewarm("a", |_| Ok(Some("first".into())));
+        let change = keys
+            .replace_endpoint(
+                "a",
+                "https://old.invalid",
+                "https://new.invalid",
+                Zeroizing::new("second".to_owned()),
+                |_| Ok(Some("first".into())),
+                |slot, key| {
+                    keys.changed(slot, Some(key));
+                    Ok(())
+                },
+            )
+            .unwrap();
+        assert!(read("https://old.invalid").is_err());
+        assert_eq!(
+            read("https://new.invalid").unwrap().as_deref(),
+            Some("second")
+        );
+        // 写盘失败或后续渠道写入失败，原渠道恢复旧凭据。
+        keys.restore(change, |slot, key| {
+            assert_eq!(key, Some("first"));
+            keys.changed(slot, key);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(
+            read("https://old.invalid").unwrap().as_deref(),
+            Some("first")
+        );
+        assert!(read("https://new.invalid").is_err());
+    }
+
+    #[test]
+    fn channel_keys_failed_switch_does_not_overwrite_a_later_secret() {
+        let keys = ChannelKeys::default();
+        let change = keys
+            .replace_endpoint(
+                "a",
+                "old",
+                "new",
+                Zeroizing::new("second".to_owned()),
+                |_| Ok(None),
+                |slot, key| {
+                    keys.changed(slot, Some(key));
+                    Ok(())
+                },
+            )
+            .unwrap();
+        keys.changed(&SecretSlot::LlmChannel("a".into()), Some("third"));
+        keys.restore(change, |_, _| panic!("不能覆盖刚同步的新值"))
+            .unwrap();
+        assert_eq!(
+            keys.read("a", |_| Ok(None)).unwrap().unwrap().as_str(),
+            "third"
+        );
+        let read = |url| keys.read_for_endpoint("a", url, |_| Ok(None));
+        assert!(read("old").is_err(), "未知归属的同步值不能伴随旧地址发送");
+        keys.save_for_endpoint("a", "old", "confirmed", |slot, key| {
+            keys.changed(slot, Some(key));
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(read("old").unwrap().as_deref(), Some("confirmed"));
+        assert!(read("new").is_err());
+    }
+
+    #[test]
+    fn channel_keys_do_not_cache_misses_failures_or_headless_reads() {
+        let keys = ChannelKeys::default();
+        keys.prewarm("a", |_| Err(AppError::Config("模拟读取失败".into())));
+        keys.prewarm("a", |_| Ok(None));
+        keys.prewarm("a", |_| Ok(Some(String::new())));
+        let old = keys.read("a", |_| Ok(Some("old".into()))).unwrap().unwrap();
+        assert_eq!(old.as_str(), "old");
+        let fresh = keys.read("a", |_| Ok(Some("new".into()))).unwrap().unwrap();
+        assert_eq!(fresh.as_str(), "new");
+    }
+
+    #[test]
+    fn channel_keys_legacy_input_leaves_settings_and_can_be_replaced() {
+        let keys = ChannelKeys::default();
+        let mut temporary = "temporary".to_owned();
+        keys.take_initial("a", &mut temporary);
+        assert!(temporary.is_empty());
+        keys.prewarm("a", |_| panic!("启动预热不能覆盖旧配置的显式输入"));
+        let current = || keys.read("a", |_| Ok(None)).unwrap();
+        assert_eq!(current().unwrap().as_str(), "temporary");
+        keys.changed(&SecretSlot::LlmChannel("a".into()), Some("synced"));
+        assert_eq!(current().unwrap().as_str(), "synced");
+        keys.changed(&SecretSlot::LlmChannel("a".into()), None);
+        assert!(current().is_none());
+    }
+
+    #[test]
+    fn channel_keys_prewarm_cannot_reinsert_a_deleted_key() {
+        let keys = ChannelKeys::default();
+        let started = std::sync::Barrier::new(2);
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                keys.prewarm("a", |_| {
+                    started.wait();
+                    Ok(Some("old".to_owned()))
+                });
+            });
+            started.wait();
+            let _write = write_guard();
+            keys.changed(&SecretSlot::LlmChannel("a".into()), None);
+        });
+        assert!(keys.read("a", |_| Ok(None)).unwrap().is_none());
+    }
 
     /// 每个变体的样本：不带参数的取 `fixed_slots()`，带参数的各给一个。
     /// 新增变体后上面 `account()` 等 `match` 先编译不过，补完回到这里再补样本与快照。

@@ -253,6 +253,23 @@ function toKeyStatusMap(list: ChannelKeyStatus[] | undefined): Record<string, bo
   return map;
 }
 
+/** Key 只随用户这次保存提交。保留保存期间又编辑过的新值，绝不让旧值随普通设置重发。 */
+export function clearSubmittedChannelKeys(current: AppSettings, submitted = current): AppSettings {
+  const registry = current.llmRegistry;
+  if (!registry.channels.some((channel) => channel.apiKey !== undefined)) return current;
+  const channels = registry.channels.map((channel) => {
+    if (channel.apiKey === undefined) return channel;
+    if (current !== submitted &&
+        submitted.llmRegistry.channels.find((item) => item.id === channel.id)?.apiKey !== channel.apiKey) {
+      return channel;
+    }
+    const clean = { ...channel };
+    delete clean.apiKey;
+    return clean;
+  });
+  return { ...current, llmRegistry: { ...registry, channels } };
+}
+
 /** 剥掉已删除/废弃的 experimental 字段（旧配置残留不落盘）。
  *  显式 delete 而非解构：enableMultiHost 已从类型删除，解构会让未用变量
  *  触发 lint；delete 对类型外键也安全（运行时旧配置可能仍带着它）。 */
@@ -409,7 +426,7 @@ export const useSettingsStore = create<SettingsState>((set, get) => ({
       // 排到队里再取「最新」：前面的保存 / 同步刷新可能已经改过 store。
       const next = base ? threeWayMerge(base, settings, get().settings) : settings;
       await tauri.saveSettings(next);
-      set({ settings: next, preview: null });
+      set({ settings: clearSubmittedChannelKeys(next), preview: null });
     });
   },
 
@@ -425,7 +442,7 @@ export const useSettingsStore = create<SettingsState>((set, get) => ({
     await serializeSettings(async () => {
       const next = threeWayMerge(base, mine, get().settings);
       await tauri.saveSettings(next);
-      set({ settings: next, preview: null });
+      set({ settings: clearSubmittedChannelKeys(next), preview: null });
     });
   },
 

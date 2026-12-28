@@ -91,8 +91,7 @@ pub trait SyncDoc: JsonPersistable + Clone + Send + Sync + 'static {
 
     /// 把合并后的 JSON 变回 `Self`：走与读配置文件**同一套**迁移 / 归一化 / 校验。
     ///
-    /// `current` 是当前内存里的值——不进序列化的内存字段（例如渠道的 `api_key`）从它沿用，
-    /// 否则一次同步落地就会把本机已经读进内存的密钥清空。
+    /// 普通配置不能夹带渠道 Key，渠道机密由密钥链独立管理。
     fn from_sync_json(v: Value, current: &Self) -> Result<Self, AppError>;
 }
 
@@ -117,21 +116,13 @@ impl SyncDoc for AppSettings {
         &scopes::SETTINGS_RULES
     }
 
-    fn from_sync_json(v: Value, current: &Self) -> Result<Self, AppError> {
+    fn from_sync_json(v: Value, _current: &Self) -> Result<Self, AppError> {
         let mut next = AppSettings::from_json_value(&v)?;
-        // 渠道的 API Key 只在内存里（`skip_serializing`），合并出来的 JSON 里不会有：沿用本机已有的。
-        for channel in &mut next.llm_registry.channels {
-            if let Some(old) = current
-                .llm_registry
-                .channels
-                .iter()
-                .find(|c| c.id == channel.id)
-            {
-                channel.api_key = old.api_key.clone();
-            }
-        }
         // 与「保存设置」同一个函数：迁移、去重、归一化、校验。
         crate::config::normalize_settings_for_save(&mut next)?;
+        for channel in &mut next.llm_registry.channels {
+            zeroize::Zeroize::zeroize(&mut channel.api_key);
+        }
         Ok(next)
     }
 }
@@ -334,19 +325,25 @@ pub struct SettingsPostApply {
 #[async_trait]
 impl PostApply for SettingsPostApply {
     async fn run(&self, before: &Value, after: &Value) {
-        let channel_ids = |doc: &Value| -> Vec<String> {
+        let channels = |doc: &Value| -> BTreeMap<String, String> {
             doc.pointer("/llmRegistry/channels")
                 .and_then(Value::as_array)
                 .map(|a| {
                     a.iter()
-                        .filter_map(|e| e.get("id").and_then(Value::as_str).map(str::to_string))
+                        .filter_map(|e| {
+                            let id = e.get("id")?.as_str()?;
+                            let url = e.get("baseUrl").and_then(Value::as_str).unwrap_or_default();
+                            Some((id.to_owned(), url.to_owned()))
+                        })
                         .collect()
                 })
                 .unwrap_or_default()
         };
-        let kept: std::collections::HashSet<String> = channel_ids(after).into_iter().collect();
-        for id in channel_ids(before) {
-            if !kept.contains(&id) {
+        let kept = channels(after);
+        for (id, old) in channels(before) {
+            if let Some(new) = kept.get(&id) {
+                crate::config::keychain::move_channel_endpoint(&id, &old, new);
+            } else {
                 let _ = self.secrets.delete(&SecretSlot::LlmChannel(id));
             }
         }
@@ -526,6 +523,25 @@ pub fn build_adapters(
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn ordinary_settings_sync_cannot_reintroduce_channel_keys() {
+        let doc = json!({
+            "llmConfig": null,
+            "llmRegistry": { "channels": [{
+                "id": "a", "name": "test", "baseUrl": "https://example.invalid", "apiKey": "stale"
+            }] }
+        });
+        let current = AppSettings::from_json_value(&doc).unwrap();
+        let mut incoming = doc;
+        incoming["llmRegistry"]["channels"][0]["apiKey"] = json!("foreign");
+        let next = AppSettings::from_sync_json(incoming, &current).unwrap();
+        assert!(next.llm_registry.channels[0].api_key.is_empty());
+        assert!(serde_json::to_value(next)
+            .unwrap()
+            .pointer("/llmRegistry/channels/0/apiKey")
+            .is_none());
+    }
 
     fn visible(entries: &[(&str, &str, &str)]) -> BTreeMap<Path, Value> {
         let mut m = BTreeMap::new();

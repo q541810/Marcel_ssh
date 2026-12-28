@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
-import { useSettingsStore } from '@/stores/settingsStore';
+import { clearSubmittedChannelKeys, useSettingsStore } from '@/stores/settingsStore';
 import { usePluginStore } from '@/stores/pluginStore';
 import { useSettingsNavStore } from '@/stores/settingsNavStore';
 import { useRiskRuleFocusStore } from '@/stores/riskRuleFocusStore';
@@ -147,6 +147,8 @@ export default function Settings() {
       // 带上草稿的出发点：只把用户在草稿里真正改过的字段合并到最新设置上再保存，
       // 不会把保存前一刻刚同步来的别的设备的改动改回去。
       await storeSave(draft, lastSyncedStoreRef.current ?? undefined);
+      // 三方合并会保留草稿里的输入。只清掉此次已经提交的 Key，后续编辑仍留在草稿中。
+      setDraft((current) => current && clearSubmittedChannelKeys(current, draft));
       setSavedNotice('已保存');
       clearTimeout(savedNoticeTimerRef.current);
       savedNoticeTimerRef.current = setTimeout(() => setSavedNotice(null), 2000);

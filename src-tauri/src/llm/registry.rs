@@ -145,8 +145,7 @@ pub struct ChannelConfig {
     pub name: String,
     /// API Base URL，如 `https://api.deepseek.com/v1`。必填（拒绝空值）。
     pub base_url: String,
-    /// API Key。**仅内存持有**，序列化被跳过（同 `LlmConfig.api_key`），
-    /// 持久化走系统密钥链（account = `llm_channel_{id}`）。
+    /// 仅供保存时传入、旧配置迁移和评测等临时配置使用。应用设置快照不缓存 Key。
     #[serde(skip_serializing, default)]
     pub api_key: String,
     /// 是否启用。禁用的渠道不可被任何槽位解析到。
@@ -442,12 +441,12 @@ impl LlmRegistry {
         }
         // 接口协议：按渠道配置选适配器；不认识的值在 from_config_value 里回落默认。
         let api_protocol = ApiProtocol::from_config_value(&channel.api_protocol);
-        // API Key：内存（预热/迁移回填）优先，缺失时兜底读 keychain。
+        // 评测等临时注册表可直接传入 Key。应用任务每次解析都取当前渠道凭据。
         let api_key = if !channel.api_key.is_empty() {
             channel.api_key.clone()
         } else {
-            match keychain::get(&SecretSlot::LlmChannel(channel.id.clone()))? {
-                Some(k) => k,
+            match keychain::channel_key(&channel.id, &channel.base_url)? {
+                Some(key) => key,
                 None => {
                     return Err(AppError::Llm(format!(
                         "渠道 \"{}\" 尚未配置 API Key，请前往设置填写",
@@ -790,7 +789,7 @@ impl LlmRegistry {
 /// 2. `AgentModeSettings.model_approval_model`（旧审核模型名字符串）→ 审核槽位。
 ///
 /// API Key 处理：迁移出的渠道若内存 key 为空，从旧 keychain 条目
-/// `llm_api_key` 搬运到渠道条目 `llm_channel_{id}` 并回填内存。
+/// `llm_api_key` 搬运到渠道条目 `llm_channel_{id}`，不再回填设置快照。
 /// 旧 keychain 条目**保留**（兼容旧版回滚与旧版同步通道，惰性无害）。
 pub fn migrate_legacy_settings(settings: &mut AppSettings) -> bool {
     let mut changed = false;
@@ -818,7 +817,7 @@ pub fn migrate_legacy_settings(settings: &mut AppSettings) -> bool {
                 id: channel_id.clone(),
                 name: "默认渠道".into(),
                 base_url,
-                api_key: legacy.api_key.clone(),
+                api_key: legacy.api_key,
                 enabled: true,
                 api_protocol: String::new(),
                 responses_ws: Default::default(),
@@ -903,8 +902,8 @@ pub fn migrate_legacy_settings(settings: &mut AppSettings) -> bool {
         let channel_id = settings.llm_registry.channels[0].id.clone();
         if settings.llm_registry.channels[0].api_key.is_empty() {
             if let Ok(Some(key)) = keychain::get(&SecretSlot::LegacyLlmApiKey) {
+                let key = zeroize::Zeroizing::new(key);
                 if keychain::set(&SecretSlot::LlmChannel(channel_id.clone()), &key).is_ok() {
-                    settings.llm_registry.channels[0].api_key = key;
                     log::info!("已从旧 keychain 条目迁移 API Key 到渠道 {}", channel_id);
                 }
             }

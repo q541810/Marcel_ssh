@@ -11,7 +11,7 @@
 //!   拿写锁（这是 bdeef3a 想要的效果，同时没有丢写）；
 //! - **先落盘成功才提交内存**：写盘失败内存保持旧值，调用方拿到 `Err`，与旧行为一致；
 //! - **没变化就不写盘、不广播**：序列化结果前后相同时只把候选值换入内存（内存里有些字段
-//!   本来就不进序列化，例如渠道的 `api_key`，它们的更新仍然要生效），但不碰磁盘；
+//!   本来就不进序列化，它们的更新仍然要生效），但不碰磁盘；
 //! - **落盘 + 换入 + 广播整段不受调用方取消影响**：它跑在一个独立任务里，调用方的 future
 //!   中途被丢弃（例如 HTTP 客户端断开）也不会出现「盘上是新值、内存是旧值」。
 //!
@@ -205,7 +205,7 @@ impl<T: JsonPersistable + Clone + Send + Sync + 'static> JsonStore<T> {
                 .await
                 .map_err(|e| AppError::Config(format!("配置写盘线程异常: {}", e)))??;
         }
-        // 没变化也要换入：内存里有不进序列化的字段（如渠道 api_key），候选值上的更新得生效。
+        // 没变化也要换入：内存里有不进序列化的字段，候选值上的更新得生效。
         *self.data.write().await = candidate;
         Ok(!unchanged)
     }
@@ -360,7 +360,7 @@ mod tests {
         assert!(rx.try_recv().is_err(), "没变化不得广播");
     }
 
-    /// 序列化不可见的内存字段（渠道 api_key 这类）：没变化不写盘，但更新必须生效。
+    /// 序列化不可见的内存字段：没变化不写盘，但更新必须生效。
     #[tokio::test(flavor = "multi_thread")]
     async fn memory_only_fields_are_swapped_in_without_touching_disk() {
         let dir = temp_dir("mem-only");

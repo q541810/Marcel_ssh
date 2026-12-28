@@ -25,6 +25,10 @@ const DOCS = import.meta.glob(
 
 const STALE_PHRASES: { pattern: RegExp; current: string }[] = [
   {
+    pattern: /`api_key` 这类不进序列化的字段要生效|预热.*回填到渠道配置/,
+    current: '渠道 Key 在密钥链模块中预热，设置快照不持有凭据。',
+  },
+  {
     pattern: /从未切过的会话.{0,10}自动跟随全局最后一次选择|未手动选过模型的对话跟随全局最近使用/,
     current: '已有对话记住启动或新建时继承的模型，手选只改当前对话，重启后重新统一。',
   },

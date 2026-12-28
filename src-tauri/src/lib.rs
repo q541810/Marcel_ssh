@@ -390,6 +390,10 @@ impl AppState {
             log::info!("旧版 LLM 单配置已迁移为多渠道多模型注册表");
             settings_needs_save = true;
         }
+        // 旧版临时输入也只放在密钥链模块的渠道缓存里，不能随设置快照留存。
+        for channel in &mut settings.llm_registry.channels {
+            crate::config::keychain::take_initial_channel_key(&channel.id, &mut channel.api_key);
+        }
 
         // 自愈：清理注册表里同 id 重复的模型条目（历史「保存渠道」合并 bug 的
         // 遗留数据，UI 表现为同一模型出现两次）。有改动则立即落盘修复。
@@ -1051,34 +1055,12 @@ pub fn run() {
                             .map(|c| c.id.clone())
                             .collect()
                     };
-                    for id in channel_ids {
-                        let id_owned = id.clone();
-                        let key_res = tokio::task::spawn_blocking(move || {
-                            crate::config::keychain::get(
-                                &crate::config::keychain::SecretSlot::LlmChannel(id_owned),
-                            )
-                        })
-                        .await;
-                        if let Ok(Ok(Some(key))) = key_res {
-                            // `api_key` 不进序列化（skip_serializing），所以这一步走
-                            // `mutate` 只会换入内存、**不会写盘也不会广播**。
-                            let _ = settings_arc
-                                .mutate(|settings| {
-                                    if let Some(channel) = settings
-                                        .llm_registry
-                                        .channels
-                                        .iter_mut()
-                                        .find(|c| c.id == id)
-                                    {
-                                        if channel.api_key.is_empty() {
-                                            channel.api_key = key;
-                                        }
-                                    }
-                                    Ok(())
-                                })
-                                .await;
+                    let _ = tokio::task::spawn_blocking(move || {
+                        for id in channel_ids {
+                            crate::config::keychain::prewarm_channel_key(&id);
                         }
-                    }
+                    })
+                    .await;
                     log::info!("已后台异步预热各渠道 LLM API Key");
 
                     // 预热之后顺手清孤儿：密钥链里没有对应渠道的 `llm_channel_*` 条目。

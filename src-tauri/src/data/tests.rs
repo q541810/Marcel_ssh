@@ -63,6 +63,13 @@ fn registry_snapshot_pins_paths_and_tiers() {
     let table: &[(DataSourceId, &str, SourceKind, SyncTier, BaseDir)] = &[
         (Settings, "settings.json", File, Config, BaseDir::Config),
         (
+            ChannelSettingsLock,
+            "channel-settings.lock",
+            File,
+            Local,
+            BaseDir::Config,
+        ),
+        (
             Connections,
             "connections.json",
             File,

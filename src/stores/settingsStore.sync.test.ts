@@ -38,6 +38,30 @@ describe('settingsStore 与跨设备同步', () => {
     }));
   });
 
+  it.each(['save', 'update'] as const)('%s 只提交一次渠道 Key，普通设置保存不会覆盖刚同步来的凭据', async (method) => {
+    const store = useSettingsStore.getState();
+    const channel = { id: 'one', name: '示例', enabled: true, baseUrl: 'https://example.invalid', apiKey: 'fake-local' };
+    const llmRegistry = { ...store.settings.llmRegistry, channels: [channel] };
+    if (method === 'save') {
+      await store.save({ ...store.settings, llmRegistry }, store.settings);
+    } else {
+      await store.update({ llmRegistry });
+    }
+    expect(lastSaved().llmRegistry.channels[0].apiKey).toBe('fake-local');
+    expect(useSettingsStore.getState().settings.llmRegistry.channels[0]).not.toHaveProperty('apiKey');
+    // 机密同步已落地，刷新事件还没到。此时修改别的设置不能重写 Key。
+    await store.update({ fontSize: 22 });
+    expect(lastSaved().llmRegistry.channels[0]).not.toHaveProperty('apiKey');
+    getSettings.mockResolvedValueOnce({
+      settings: lastSaved(),
+      hasApiKey: false,
+      channelKeyStatus: [{ channelId: channel.id, hasKey: false }],
+    });
+    useSettingsStore.setState({ channelKeyStatus: { one: true } });
+    await store.refreshFromBackend();
+    expect(useSettingsStore.getState().channelKeyStatus.one).toBe(false);
+  });
+
   describe('refreshFromBackend', () => {
     it('把后端的新值读进 store，并保留进行中的 preview', async () => {
       useSettingsStore.getState().setPreview({ fontSize: 30 });
