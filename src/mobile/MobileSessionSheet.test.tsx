@@ -6,6 +6,8 @@ import * as tauri from '@/lib/tauri';
 import { useConversationStore } from '@/stores/conversationStore';
 import { useSessionStore } from '@/stores/sessionStore';
 import { useSettingsStore } from '@/stores/settingsStore';
+import { enqueueTransfer, initTransferScheduler } from '@/stores/transferScheduler';
+import { useTransferStore } from '@/stores/transferStore';
 import MobileSessionSheet from './MobileSessionSheet';
 import { useMobileSessions, watchMobileSessions } from './mobileSessions';
 
@@ -34,6 +36,7 @@ afterEach(() => {
   detach();
   useSessionStore.setState(useSessionStore.getInitialState(), true);
   useMobileSessions.setState(useMobileSessions.getInitialState(), true);
+  useTransferStore.setState(useTransferStore.getInitialState(), true);
   useConversationStore.setState(useConversationStore.getInitialState(), true);
   useSettingsStore.setState(useSettingsStore.getInitialState(), true);
   vi.restoreAllMocks();
@@ -73,4 +76,58 @@ it('连接后开启隐私模式，切换器的地址立即脱敏，标签名和�
   expect(document.body.textContent).toContain('排查日志');
   expect(document.body.textContent).not.toContain('alice@');
   await act(async () => useSessionStore.getState().disconnect('a'));
+});
+
+it.each([
+  ['a', '保留会话'],
+  ['b', '保留会话'],
+  ['b', '仍然关闭'],
+])('跨机传输排队时关闭 %s，确认提示后选择「%s」', async (id, action) => {
+  initTransferScheduler();
+  useSessionStore.setState({
+    sessions: Object.fromEntries(
+      ['a', 'b', 'c'].map((key) => [
+        key,
+        { id: key, connectionId: key, createdAt: '', status: 'connected' },
+      ]),
+    ),
+    activeSessionId: 'c',
+  });
+  const file = {
+    kind: 'download' as const,
+    fileName: 'x',
+    localPath: '/x',
+    remotePath: '/x',
+    total: 1,
+    written: 0,
+    createdAt: 1,
+    statusText: '',
+  };
+  const copy = { ...file, sessionId: 'a', peer: { peerId: 'b', peerName: '乙机' } };
+  const transfer = useTransferStore.getState();
+  transfer.addItems([
+    { ...file, id: 'busy', sessionId: 'c' },
+    { ...copy, id: 'old' },
+  ]);
+  transfer.updateItem('busy', { status: 'active' });
+  transfer.updateItem('old', { status: 'done' });
+  enqueueTransfer({ ...copy, id: 'copy' });
+  openSheet();
+  act(() => document.querySelector<HTMLButtonElement>(`[aria-label="管理 ${id}"]`)!.click());
+  const click = (text: string) =>
+    [...document.querySelectorAll('button')].find((b) => b.textContent === text)!.click();
+  await act(async () => click('关闭会话'));
+  expect(document.body.textContent).toContain('1 项文件传输将中断');
+  expect(tauri.sshDisconnect).not.toHaveBeenCalled();
+  await act(async () => click(action));
+  const { items } = useTransferStore.getState();
+  if (action === '保留会话') {
+    expect(tauri.sshDisconnect).not.toHaveBeenCalled();
+    expect(items.copy.status).toBe('queued');
+  } else {
+    expect(tauri.sshDisconnect).toHaveBeenCalledWith(id);
+    expect(items.copy.status).toBe('error');
+  }
+  expect(items.busy.status).toBe('active');
+  expect(items.old.status).toBe('done');
 });

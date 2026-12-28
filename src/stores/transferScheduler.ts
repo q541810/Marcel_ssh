@@ -7,6 +7,7 @@ import {
   sftpCancelSysopen,
 } from '@/lib/tauri';
 import { getErrorMessage } from '@/lib/sftp-helpers';
+import { transferSessionIds } from '@/lib/transferStatus';
 import { useSessionStore } from './sessionStore';
 import { flyToTransferCenter } from './transferFlyAnimation';
 import {
@@ -54,7 +55,7 @@ function isSessionAlive(sessionId: string): boolean {
 }
 
 function isDisconnected(item: TransferItem): boolean {
-  return !isSessionAlive(item.sessionId) || (!!item.peer && !isSessionAlive(item.peer.peerId));
+  return !transferSessionIds(item).every(isSessionAlive);
 }
 
 function notifyFinished(id: string, item: StoredTransferItem | undefined) {

@@ -69,6 +69,11 @@ export interface TransferItem {
   taskId?: string;
 }
 
+/** 调度与关闭提醒都按传输绑定的原会话判断，跨机复制依赖两端标签。 */
+export function transferSessionIds(item: TransferItem): string[] {
+  return item.peer ? [item.sessionId, item.peer.peerId] : [item.sessionId];
+}
+
 /** A cross-host task can use a background channel without a visible tab.
  * Resolve by saved id only. An open original tab owns its reconnect even if
  * another tab on the same host is online. */

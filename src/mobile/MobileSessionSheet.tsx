@@ -18,7 +18,7 @@ import { isTaskBusy } from '@/lib/agentStatus';
 import { isDebugSession } from '@/lib/debugServer';
 import { requestMobileTab } from '@/lib/mobileTabs';
 import { portForwardList } from '@/lib/tauri';
-import { isFinished } from '@/lib/transferStatus';
+import { isFinished, transferSessionIds } from '@/lib/transferStatus';
 import type { Session } from '@/lib/types';
 import { useConnectionStore } from '@/stores/connectionStore';
 import { useConversationStore } from '@/stores/conversationStore';
@@ -46,7 +46,7 @@ function closeConsequences(id: string, forwards: number | null) {
     (t) => t.sessionId === id && !t.parentTaskId && isTaskBusy(t.status),
   );
   const transfers = Object.values(useTransferStore.getState().items).filter(
-    (t) => t.sessionId === id && !isFinished(t.status),
+    (t) => !isFinished(t.status) && transferSessionIds(t).includes(id),
   );
   const jobs = Object.values(useJobStore.getState().jobs).filter(
     (j) => j.sessionId === id && j.status === 'running',
