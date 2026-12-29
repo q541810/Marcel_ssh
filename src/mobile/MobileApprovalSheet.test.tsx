@@ -53,6 +53,39 @@ it('查看远程图片前展示来源路径和图片去向', () => {
   expect(document.querySelector('img')).toBeNull();
 });
 
+it('网页服务只提示插件会收到公开网址，不把模型的额外参数当作远端执行目标', () => {
+  const args = { urls: ['https://example.test/docs'], host: '业务字段', offset: 8 };
+  render(true, {
+    ...TOOL_CALL, name: 'http_get', arguments: args, metadata: {
+      kind: 'pluginApproval', pluginId: 'example.web', pluginName: '网页助手', pluginVersion: '1.0.0',
+      toolName: '网页读取', toolId: 'webFetch', storage: false, filesRead: false, filesWrite: false,
+      routes: [{ method: 'POST', endpoint: 'https://service.test/read', useAccount: false }],
+    },
+  });
+  expect(document.body.textContent).toContain('通过检查的公开网址会逐条发送给插件');
+  expect(document.body.textContent).toContain('本次工具参数');
+  expect(document.body.textContent).not.toContain('使用插件当前账号');
+  expect(document.body.textContent).not.toContain('非当前会话');
+  expect(JSON.parse(document.querySelector('pre')!.textContent!)).toEqual(args);
+});
+
+it('插件审批逐字展示宿主保留的大整数 ID，仍会转义方向控制符', () => {
+  const id = '18446744073709551615';
+  const argumentsJson = '{\n  "event_id": ' + id + ',\n  "title": "查阅\u202e记录"\n}';
+  const args = JSON.parse(argumentsJson);
+  // WebView 已将 u64 误舍入，审批显示不能再从这个对象拼回去。
+  expect(JSON.stringify(args)).not.toContain(id);
+  render(true, {
+    ...TOOL_CALL, name: 'plugin__org_events__read__0011223344556677', arguments: args,
+    metadata: {
+      kind: 'pluginApproval', pluginId: 'org.events', pluginName: '日程', pluginVersion: '1.0.0',
+      toolName: '查看记录', toolId: 'read', storage: true, filesRead: false, filesWrite: false,
+      routes: [], argumentsJson,
+    },
+  });
+  expect(document.querySelector('pre')?.textContent).toBe(argumentsJson.replace('\u202e', '\\u202e'));
+});
+
 function render(
   withRejectAndStop = true,
   toolCall: ToolCallInfo = TOOL_CALL,

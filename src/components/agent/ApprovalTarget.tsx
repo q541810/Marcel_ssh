@@ -11,6 +11,7 @@ import { Monitor, Server } from 'lucide-react';
  */
 export function ApprovalTarget({
   targetHost,
+  targetIsContext,
   isLocalTool,
   isLocalSubagent,
   localLabel,
@@ -20,6 +21,8 @@ export function ApprovalTarget({
   localLabel?: string;
   /** 命令带 host = 跨机执行；空串 = 当前会话。 */
   targetHost: string;
+  /** 本机服务可以按机器选记忆范围；这时不会在该机器上执行命令。 */
+  targetIsContext?: boolean;
   /** 本机工具（运行 Marcel SSH 的这台电脑）。 */
   isLocalTool: boolean;
   isLocalSubagent: boolean;
@@ -32,7 +35,9 @@ export function ApprovalTarget({
         <div className="flex items-start gap-2 text-fg-secondary">
           <Server className="mt-[3px] h-3.5 w-3.5 shrink-0 text-fg-tertiary" aria-hidden />
           <span className="min-w-0 break-words">
-            在 <span className="font-semibold text-amber-300">{targetHost}</span> 上执行
+            {targetIsContext ? '关联机器 ' : '在 '}
+            <span className="font-semibold text-amber-300">{targetHost}</span>
+            {!targetIsContext && ' 上执行'}
             <span className="text-fg-tertiary"> · 非当前会话</span>
           </span>
         </div>

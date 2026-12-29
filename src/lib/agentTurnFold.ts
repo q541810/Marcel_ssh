@@ -12,8 +12,8 @@
  * - 计数口径（只数最终答案之前）：toolCallCount = tool 消息条数；
  *   messageCount = 有回复内容的 assistant 消息数（含 thinking/含 tool_calls）；
  *   subagentCount = 本回合子任务数，同一子对话的多次续派只算一次。
- * - 交付物豁免：成功的「交付物型」工具调用（`toolCatalog` 声明 `deliverable` 的，
- *   现为 render_html 可视化图表）不是过程 —— 不计入 toolCallCount（也不占
+ * - 交付物豁免：`isDeliveredToolResult` 识别成功的 render_html 图表和带附件的插件结果。
+ *   交付物不计入 toolCallCount（也不占
  *   TOOL_FOLD_MIN 阈值），折叠态下仍恒渲染（`TurnSegment.deliverableMembers`）；
  *   失败 / 被拦的调用照旧算过程。
  * - 带「小建议卡片」的结论（`isSuggestCarrier`）算答案：`suggest_next` 的调用和结论文字在同一

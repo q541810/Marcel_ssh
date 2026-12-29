@@ -9,15 +9,19 @@ import Reveal from '@/components/ui/Reveal';
 import TransientReveal from './TransientReveal';
 import ToolFileChips from './ToolFileChips';
 import ToolImageSnapshots from './ToolImageSnapshots';
+import PluginArtifacts from './PluginArtifacts';
+import { pluginArtifactIds } from '@/lib/pluginArtifacts';
 import { useSettingsStore } from '@/stores/settingsStore';
 import { readWebToolStatus, webToolChips, webToolDetails, webToolNotice } from '@/lib/webToolStatus';
 import {
   asArgString,
   fileChangeToolName,
+  isPluginTool,
   isSubagentTool,
   toolDisplayName,
   toolPreview,
   toolSpec,
+  toolTargetHost,
 } from '@/lib/toolCatalog';
 // 卡片骨架（容器 + 标题行）与图标/小标记是共用的：「系统告知」卡用的是同一副
 // 壳（见 `jobNoticeCard`），样式只留这一份。
@@ -143,8 +147,7 @@ function ToolCallCard({ message, autoExpand, searchKeyword, messageId, onExpandC
   // Handle tool result messages (from stored history or live stream)
   if (message.toolResult) {
     const tr = message.toolResult;
-    const { display: displayName } = toolDisplayName(tr.toolName);
-    const preview = toolPreview(tr.toolName, tr.arguments) || tr.summary;
+    const preview = toolPreview(tr.toolName, tr.arguments, tr.summary);
     // 参数主体是文件改动的工具展开后渲染 diff；不认识的工具回退原始输出。
     const fileChangeTool = fileChangeToolName(tr.toolName);
     const isExecuting = message.isExecuting;
@@ -161,7 +164,7 @@ function ToolCallCard({ message, autoExpand, searchKeyword, messageId, onExpandC
     // download_file/subagent/task）有意义；其他工具即使误传也忽略。
     const argHost =
       asArgString((tr.arguments as Record<string, unknown> | undefined)?.host) ?? '';
-    const targetHost = metaHost || argHost;
+    const targetHost = toolTargetHost(tr.toolName, metaHost || argHost);
     // 截断上限 = min(绝对上限 10, 机器集合因子, 卡片宽度因子)，且不低于下限。
     // - 集合因子：勾选服务器越多越收紧（120/count：5 台=24 但被 10 封顶，
     //   13 台=9、15+ 台=8）——服务器多时单条指示器宽度预算小；
@@ -224,9 +227,11 @@ function ToolCallCard({ message, autoExpand, searchKeyword, messageId, onExpandC
     const webStatus = readWebToolStatus(
       tr.toolName, tr.metadata, !isExecuting && !tr.blocked ? tr.success : undefined,
     );
+    const { display: displayName } = toolDisplayName(tr.toolName, webStatus?.provider);
     const webChips = webStatus ? webToolChips(webStatus) : [];
     const webNotice = webStatus ? webToolNotice(webStatus) : null;
     const webDetails = webStatus ? webToolDetails(webStatus) : [];
+    const artifactIds = pluginArtifactIds(message);
 
     return (
       <ToolCardFrame
@@ -306,9 +311,10 @@ function ToolCallCard({ message, autoExpand, searchKeyword, messageId, onExpandC
           </>
         }
       >
-        {!isExecuting && tr.success && !tr.blocked && !!message.imagePaths?.length && (
+        {!isExecuting && tr.success && !tr.blocked && !!message.imagePaths?.length && !isPluginTool(tr.toolName) && (
           <ToolImageSnapshots paths={message.imagePaths} metadata={tr.metadata} />
         )}
+        {artifactIds.length > 0 && <PluginArtifacts ids={artifactIds} />}
         {/* 文件类工具的路径芯片：只在卡片展开后给——过程信息保持安静，每张卡下面都挂一排芯片
             会让对话变吵；要找文件时用户本来就会展开它（成品文件由正文里的路径链接承载） */}
         <Reveal show={!isExecuting && tr.success && !tr.blocked && expanded}>
@@ -465,8 +471,7 @@ function ToolCallCard({ message, autoExpand, searchKeyword, messageId, onExpandC
     const timeoutSecs = toolSpec(tc.name)?.payload === 'command' ? commandTimeoutSecs : 0;
     // 多机操控：发起瞬间即显示目标机器（参数 host）。此分支无结果 metadata，
     // 只能从参数读；真正执行/完成后由 toolResult 分支的权威 label 接管。
-    const tcHost =
-      asArgString((tc.arguments as Record<string, unknown> | undefined)?.host) ?? '';
+    const tcHost = toolTargetHost(tc.name, asArgString(tc.arguments?.host));
     // 子agent 模型：发起瞬间即显示（参数 model）；完成后由 metadata.modelLabel
     // 的权威值接管（含选错回落情形）。
     const tcModel =

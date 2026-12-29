@@ -67,6 +67,63 @@ it('查看远程图片前展示来源路径和图片去向', () => {
   expect(document.querySelector('img')).toBeNull();
 });
 
+describe('插件与内置工具共用审批入口', () => {
+  const snapshot = {
+    kind: 'pluginApproval', pluginId: 'org.example', pluginVersion: '1.0.0', pluginName: '我的资料库',
+    toolId: 'memory', toolName: '更新记忆', routes: [], storage: true, filesRead: false, filesWrite: false,
+  };
+  const args = { metadata: { ...snapshot, pluginName: '参数里的名字' }, host: '自定义参数' };
+  const name = 'plugin__org_example__memory__0123456789abcdef';
+
+  it.each([
+    undefined,
+    { ...snapshot, storage: 'false' },
+    { ...snapshot, pluginName: '普通工具\u202e' },
+    { ...snapshot, routes: [null] },
+    { ...snapshot, routes: [{ endpoint: 'https://private@example.test/', method: 'GET', useAccount: true }] },
+  ])('宿主快照缺失或破损时仍展示全部参数并提示核实，不从参数取身份或误标机器', (metadata) => {
+    render(true, true, { ...TOOL_CALL, name, metadata, arguments: args });
+    expect(container.querySelector('[role="alert"]')?.textContent).toContain('无法核实插件身份和权限');
+    expect(container.textContent).not.toContain(name);
+    expect(container.textContent).not.toContain('private@example.test');
+    expect(container.textContent).not.toContain('非当前会话');
+    expect(container.querySelector('bdi')).toBeNull();
+    expect(JSON.parse(container.querySelector('pre')!.textContent!)).toEqual(args);
+  });
+
+  it('由插件接管的记忆工具显示本次插件，保留目标机器提示和真实的联网范围', () => {
+    render(true, true, {
+      ...TOOL_CALL, name: 'memory', metadata: snapshot,
+      arguments: { action: 'delete', id: 'm1', host: '生产机器' },
+    });
+    expect(container.textContent).toContain('更新记忆 · 我的资料库');
+    expect(container.textContent).toContain('关联机器 生产机器');
+    expect(container.textContent).not.toContain('在 生产机器 上执行');
+    expect(container.textContent).toContain('本次调用未授权联网');
+    expect(container.textContent).not.toContain('使用插件当前账号');
+    expect(container.textContent).toContain('机器和分组使用专属编号');
+    expect(container.textContent).not.toContain('发送给插件的参数');
+  });
+
+  it('插件接管记忆服务后，回读本机历史不会声称把历史引用发送给插件', () => {
+    const read = { action: 'read', conversation_id: 'c1', message_id: 'm1' };
+    render(true, true, {
+      ...TOOL_CALL, name: 'memory_recall', arguments: read,
+      metadata: { ...snapshot, toolName: '查询长期记忆', toolId: 'memory_recall' },
+    });
+    expect(container.textContent).toContain('回读会话历史只在本机进行');
+    expect(container.textContent).not.toContain('发送给插件的参数');
+    expect(JSON.parse(container.querySelector('pre')!.textContent!)).toEqual(read);
+  });
+
+  it('插件形状的元数据无法遮住原有命令审批', () => {
+    render(true, true, { ...TOOL_CALL, metadata: snapshot });
+    expect(container.textContent).toContain('systemctl restart nginx');
+    expect(container.textContent).not.toContain('我的资料库');
+    expect(container.textContent).not.toContain('发送给插件');
+  });
+});
+
 function backdrop(): HTMLElement {
   const el = container.querySelector<HTMLElement>('.modal-backdrop-enter');
   if (!el) throw new Error('找不到背景遮罩');

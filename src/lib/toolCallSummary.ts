@@ -1,6 +1,7 @@
 import type { AgentMessage } from './types';
-import { isDeliverableTool } from './toolCatalog';
+import { isDeliverableTool, isPluginTool, toolLabel } from './toolCatalog';
 import { threadSummaryLabel } from './subagentThread';
+import { pluginArtifactIds } from './pluginArtifacts';
 
 export interface ToolCallCount {
   toolName: string;
@@ -11,12 +12,12 @@ export interface ToolCallCount {
 export function isDeliveredToolResult(message: AgentMessage): boolean {
   return message.role === 'tool'
     && !!message.toolResult
-    && isDeliverableTool(message.toolResult.toolName)
     && message.toolResult.success
-    && !message.toolResult.blocked;
+    && !message.toolResult.blocked
+    && (isDeliverableTool(message.toolResult.toolName) || pluginArtifactIds(message).length > 0);
 }
 
-/** Keep raw names and first-seen order, including unknown tools and MCP tools. */
+/** Keep first-seen order and raw names except for opaque plugin registrations. */
 export function summarizeToolCalls(messages: readonly AgentMessage[]): ToolCallCount[] {
   const counts = new Map<string, number>();
   for (const message of messages) {
@@ -24,8 +25,9 @@ export function summarizeToolCalls(messages: readonly AgentMessage[]): ToolCallC
       || isDeliveredToolResult(message)) continue;
     // 续派有独立的原位记录，工具组摘要只计首次派发处的时间线卡。
     if (message.subagentContinuation) continue;
-    const name = threadSummaryLabel(message.subagentThread) ?? message.toolResult.toolName;
-    if (typeof name !== 'string' || !name.trim()) continue;
+    const raw = threadSummaryLabel(message.subagentThread) ?? message.toolResult.toolName;
+    if (typeof raw !== 'string' || !raw.trim()) continue;
+    const name = isPluginTool(raw) ? toolLabel(raw) : raw;
     counts.set(name, (counts.get(name) ?? 0) + 1);
   }
   return Array.from(counts, ([toolName, count]) => ({ toolName, count }));

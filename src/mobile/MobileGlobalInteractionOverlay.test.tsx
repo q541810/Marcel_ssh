@@ -177,6 +177,34 @@ function minimize() {
   });
 }
 
+it('手机生图审批标明收费风险、提供方和写入范围，保留完整提示词，浮动条能辨认服务', () => {
+  const args = { prompt: '白鸽飞过群山'.repeat(220) + '，右边有松树', size: '1024x1024' };
+  mocks.interaction = localApproval({
+    approval: {
+      toolCallId: 'draw-call', toolName: 'generate_image', arguments: args, disposition: 'Approval',
+      metadata: {
+        kind: 'pluginApproval', pluginId: 'org.example.art', pluginName: '画室', pluginVersion: '1.2.3',
+        toolId: 'imageGeneration', toolName: '生成图片', filesRead: false, filesWrite: true,
+        storage: false, routes: [{ method: 'POST', endpoint: 'https://example.test/draw', useAccount: true }],
+      },
+    },
+  });
+  render();
+  const text = document.body.textContent!;
+  expect(text).toContain('消耗服务额度或产生费用');
+  expect(text).toContain('生成图片 · 画室');
+  expect(text).toContain('org.example.art · 1.2.3 / imageGeneration');
+  expect(text).toContain('https://example.test/draw · 使用插件当前账号');
+  expect(text).toContain('可在对话中生成附件');
+  expect(text).not.toContain('本次手动选择的文件');
+  expect(text).not.toContain('非当前会话');
+  expect(JSON.parse(document.querySelector('pre')!.textContent!)).toEqual(args);
+  minimize();
+  expect(mocks.approve).not.toHaveBeenCalled();
+  expect(document.body.textContent).toContain('插件 画室 / 生成图片');
+  expect(document.body.textContent).not.toContain('generate_image');
+});
+
 /**
  * 隐私模式：提问 / 审批面板与收起后的浮动条都显示会话地址，必须跟着隐私开关走
  * （以前后端把 `user@真实IP:端口` 拼成字符串直接下发，面板原样显示、脱敏不生效）。

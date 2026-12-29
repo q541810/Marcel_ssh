@@ -6,6 +6,7 @@ import { Maximize2, Check, X, ShieldAlert, HelpCircle, KeyRound } from 'lucide-r
 import { registerCapsuleTarget } from '@/stores/capsuleFlyAnimation';
 import { usePrivacyMode } from '@/hooks/usePrivacyMode';
 import { formatInteractionSessionLabel } from '@/lib/privacy';
+import { ApprovalToolName } from './PluginApproval';
 
 interface InteractionFloatingCapsuleProps {
   interaction: ActiveInteractionPayload;
@@ -37,7 +38,6 @@ export const InteractionFloatingCapsule: React.FC<InteractionFloatingCapsuleProp
   const isApproval = interaction.kind === 'approval' && interaction.approval;
   const isCredential = interaction.kind === 'credential';
 
-  const toolName = interaction.approval?.toolName;
   const disposition = interaction.approval?.disposition;
   const questionCount = interaction.question?.questions.length ?? 0;
 
@@ -63,7 +63,9 @@ export const InteractionFloatingCapsule: React.FC<InteractionFloatingCapsuleProp
         <div className="min-w-0 flex-1 pr-1">
           <div className="flex items-center gap-2 mb-0.5">
             <span className="text-meta font-semibold text-fg truncate max-w-[200px]">
-              {isApproval ? `需要批准：${toolName}` : isCredential ? '等待输入 sudo 密码' : `回答提问 (${questionCount} 项)`}
+              {isApproval
+                ? <>需要批准：<ApprovalToolName name={isApproval.toolName} metadata={isApproval.metadata} /></>
+                : isCredential ? '等待输入 sudo 密码' : `回答提问 (${questionCount} 项)`}
             </span>
             {disposition && (
               <Badge variant={disposition} size="sm">

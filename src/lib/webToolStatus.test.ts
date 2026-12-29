@@ -39,6 +39,7 @@ describe('backendLabel', () => {
     expect(backendLabel('deepseek')).toBe('DeepSeek 抓取');
     expect(backendLabel('tavily')).toBe('Tavily 抓取');
     expect(backendLabel('custom')).toBe('自定义抓取服务');
+    expect(backendLabel('plugin')).toBe('本机插件');
   });
 
   it('passes unknown backends through rather than showing nothing', () => {
@@ -48,6 +49,17 @@ describe('backendLabel', () => {
 });
 
 describe('readWebToolStatus', () => {
+  it.each(['web_search', 'http_get'])('shows %s plugin calls without a fallback', (tool) => {
+    const status = readWebToolStatus(tool, {
+      provider: 'plugin',
+      requested_mode: 'plugin',
+      success: 1,
+      failed: 0,
+    });
+    expect(status).toMatchObject({ provider: 'plugin', requestedMode: 'plugin', degraded: false });
+    expect(status?.fallback).toBeUndefined();
+  });
+
   it('ignores tools that have no backend semantics', () => {
     expect(readWebToolStatus('bash', { provider: 'browser' })).toBeNull();
   });

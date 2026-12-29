@@ -8,6 +8,13 @@ function tool(toolName: string, extra: Partial<AgentMessage> = {}): AgentMessage
 }
 
 describe('tool call summaries', () => {
+  it('折叠标题汇总插件调用次数，不暴露内部注册名', () => {
+    expect(toolCallSummaryLabel([
+      tool('plugin__org_example__draw__abcd0123abcd0123'), tool('bash'),
+      tool('plugin__another__list__1234abcd1234abcd'), tool('generate_image'),
+    ])).toBe('执行插件工具*2,bash,生成图片');
+  });
+
   it('lists distinct tool names in first-seen order, with *n after names that ran more than once', () => {
     expect(toolCallSummaryLabel([
       tool('edit'), tool('write'), tool('edit'), tool('bash'), tool('write'),

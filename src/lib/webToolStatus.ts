@@ -83,6 +83,7 @@ const BACKEND_LABELS: Record<string, string> = {
   deepseek: 'DeepSeek 抓取',
   tavily: 'Tavily 抓取',
   custom: '自定义抓取服务',
+  plugin: '本机插件',
 };
 
 /** 后端展示名；未知取值原样返回（便于将来加后端时不会显示成空白）。 */
@@ -159,7 +160,7 @@ export function isWebTool(toolName: string): boolean {
  *
  * 手机端没有本机浏览器可走 CDP，后端的 `resolve_search_config` / `resolve_fetch_mode`
  * 会把设置里的 `browser` 落到裸抓上。这不是降级：用户在手机上**无从选择**本机浏览器
- * （`MobileAgentToolsSection` 只提供裸抓与 API），而 Android 全新安装的默认值就是
+ * （`MobileAgentToolsSection` 的内置方式只有裸抓与 API），而 Android 全新安装的默认值就是
  * `browser`，于是每次搜索都会顶着「已降级 / 设置要求：本机浏览器」的标记，提示用户去改
  * 一个他改不了的设置。这里把它归为「平台本来就提供不了」，由显式 `fallback` 负责真正的
  * 降级判定。

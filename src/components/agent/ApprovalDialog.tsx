@@ -7,14 +7,17 @@ import FileChangeView from './FileChangeView';
 import { ApprovalWhy } from './ApprovalWhy';
 import { ApprovalTarget } from './ApprovalTarget';
 import { ApprovalOrigin } from './ApprovalOrigin';
+import { PluginApproval } from './PluginApproval';
 import { ApprovalRejectButton } from './ApprovalRejectButton';
 import { cleanExecuteCommandArgs, omitShownHost } from './argumentFormat';
 import {
   asArgString,
   fileChangeToolName,
   isLocalExecutionTool,
+  isPluginApproval,
   isSubagentTool,
   toolSpec,
+  toolTargetHost,
 } from '@/lib/toolCatalog';
 
 interface Props {
@@ -121,14 +124,12 @@ export default function ApprovalDialog({
   const diffTool =
     toolSpec(toolCall.name)?.approvalView === 'diff' ? fileChangeToolName(toolCall.name) : null;
   const isPromptApproval = toolSpec(toolCall.name)?.approvalView === 'prompt';
+  const pluginApproval = isPluginApproval(toolCall.name, toolCall.metadata);
   const isExecuteCommand = toolSpec(toolCall.name)?.payload === 'command';
   const path = typeof toolCall.arguments?.path === 'string' ? toolCall.arguments.path : '';
   const cleanedCmd = isExecuteCommand ? cleanExecuteCommandArgs(toolCall.arguments) : null;
   // 多机操控：命令带 host = 跨机执行，审批必须醒目提示目标机器（安全护栏）。
-  const targetHost =
-    typeof toolCall.arguments?.host === 'string' && toolCall.arguments.host.trim()
-      ? toolCall.arguments.host.trim()
-      : '';
+  const targetHost = toolTargetHost(toolCall.name, toolCall.arguments?.host).trim();
   // 本机工具（`local_*`）：动的是用户自己这台电脑，审批必须点明。判据是**工具名**
   // （catalog 的 `localExecution` 声明），不是参数 —— 参数由模型生成，可以伪造，
   // 拿参数判断「在哪台机器上执行」等于让执行者自己申报。
@@ -238,11 +239,14 @@ export default function ApprovalDialog({
           <ApprovalTarget
             notice={toolSpec(toolCall.name)?.approvalNotice}
             targetHost={targetHost}
+            targetIsContext={pluginApproval}
             isLocalTool={isLocalTool}
             isLocalSubagent={isLocalSubagent}
           />
 
-          {diffTool ? (
+          {pluginApproval ? (
+            <PluginApproval toolCall={toolCall} />
+          ) : diffTool ? (
             <div className="space-y-2">
               {toolNameLine}
               <div className="rounded-lg border border-edge overflow-hidden bg-surface">

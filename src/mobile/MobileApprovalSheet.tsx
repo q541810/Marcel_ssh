@@ -6,6 +6,7 @@ import FileChangeView from '@/components/agent/FileChangeView';
 import { ApprovalWhy } from '@/components/agent/ApprovalWhy';
 import { ApprovalTarget } from '@/components/agent/ApprovalTarget';
 import { ApprovalOrigin } from '@/components/agent/ApprovalOrigin';
+import { PluginApproval } from '@/components/agent/PluginApproval';
 import { ApprovalRejectButton } from '@/components/agent/ApprovalRejectButton';
 import MobileSheet from './ui/MobileSheet';
 import { cleanExecuteCommandArgs, omitShownHost } from '@/components/agent/argumentFormat';
@@ -13,8 +14,10 @@ import {
   asArgString,
   fileChangeToolName,
   isLocalExecutionTool,
+  isPluginApproval,
   isSubagentTool,
   toolSpec,
+  toolTargetHost,
 } from '@/lib/toolCatalog';
 
 interface MobileApprovalSheetProps {
@@ -72,15 +75,13 @@ export default function MobileApprovalSheet({
   const spec = toolSpec(toolCall.name);
   const diffTool = spec?.approvalView === 'diff' ? fileChangeToolName(toolCall.name) : null;
   const isPromptApproval = spec?.approvalView === 'prompt';
+  const pluginApproval = isPluginApproval(toolCall.name, toolCall.metadata);
   const isExecuteCommand = spec?.payload === 'command';
   const path =
     typeof toolCall.arguments?.path === 'string' ? toolCall.arguments.path : '';
   const cleanedCmd = isExecuteCommand ? cleanExecuteCommandArgs(toolCall.arguments) : null;
   // 多机操控：命令带 host = 跨机执行，审批必须醒目提示目标机器（安全护栏）。
-  const targetHost =
-    typeof toolCall.arguments?.host === 'string' && toolCall.arguments.host.trim()
-      ? toolCall.arguments.host.trim()
-      : '';
+  const targetHost = toolTargetHost(toolCall.name, toolCall.arguments?.host).trim();
   // 执行目标只来自工具声明和后端记录的本机环境。
   const endpoint = toolCall.metadata?.linuxEnvironment as { name?: unknown; phoneMounted?: unknown } | undefined;
   const linuxLabel = typeof endpoint?.name === 'string' ? `本机 · ${endpoint.name}` : '本机 Linux';
@@ -200,6 +201,7 @@ export default function MobileApprovalSheet({
         <ApprovalTarget
           notice={spec?.approvalNotice}
           targetHost={targetHost}
+          targetIsContext={pluginApproval}
           isLocalTool={isLocalTool}
           isLocalSubagent={isLocalSubagent}
           localLabel={linuxLabel}
@@ -211,7 +213,9 @@ export default function MobileApprovalSheet({
               : '此路径位于手机互传目录，文件由开启挂载的环境共用。'}
           </p>
         )}
-        {transfer ? (
+        {pluginApproval ? (
+          <PluginApproval toolCall={toolCall} />
+        ) : transfer ? (
           <TransferApproval
             download={transfer === 'download'}
             toolCall={toolCall}

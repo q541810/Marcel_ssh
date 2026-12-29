@@ -24,6 +24,16 @@ import type { AgentMessage } from '@/lib/types';
 import { appendOutput, SEGMENT_CHARS } from '@/lib/liveOutputSegments';
 import ToolCallCard from '@/components/agent/ToolCallCard';
 import { TRANSIENT_REVEAL_DELAY_MS } from '@/components/agent/TransientReveal';
+import {
+  cleanupStreamState,
+  flushLeftoverDeltas,
+  handleToolCallDelta,
+  handleToolCallStart,
+  handleToolOutput,
+  handleToolResult,
+} from '@/stores/agentStreamHandlers';
+import { mockHandler } from '@/stores/streamHandlerMock';
+import { storedMessageToAgentMessage } from '@/stores/messageConversion';
 
 vi.mock('@/stores/settingsStore', () => ({
   useSettingsStore: (selector?: (s: unknown) => unknown) =>
@@ -111,6 +121,73 @@ function advance(ms: number) {
 const panel = () => container?.querySelector<HTMLElement>('.transient-reveal') ?? null;
 
 describe('执行中实时输出的出入场', () => {
+  it('插件调用按调用 id 显示进度，结束和历史回放以宿主摘要为准，不把 host 参数当作服务器', () => {
+    const handler = mockHandler();
+    const task = 'plugin-progress';
+    const conversation = 'plugin-conversation';
+    const name = 'plugin__org_example__lookup__0123456789abcdef';
+    const id = 'tool-1';
+    const args = { host: '自定义参数', pluginName: '伪造来源' };
+    const summary = '插件 词典 / 查词';
+    const result = '查询完成';
+    const current = () => handler.getMessages(conversation).find((m) => m.toolResult?.toolCallId === id)!;
+    try {
+      handleToolCallStart(handler, task, conversation, { type: 'toolCallStart', id, name });
+      handleToolCallDelta(handler, task, conversation, {
+        type: 'toolCallDelta', id, argumentsDelta: JSON.stringify(args),
+      });
+      handleToolOutput(handler, task, conversation, id, '正在调用插件 词典 / 查词\n');
+      handleToolOutput(handler, task, conversation, id, '插件进度 52% · 正在处理\n');
+      handleToolOutput(handler, task, conversation, 'other', '另一条进度\n');
+      handleToolOutput(handler, task, conversation, id, '插件进度 · 收尾\n');
+      flushLeftoverDeltas(task);
+      const card = mount(current());
+      advance(TRANSIENT_REVEAL_DELAY_MS);
+      expect(card.textContent).toContain('插件工具');
+      expect(card.textContent).not.toContain(name);
+      expect(card.textContent).not.toContain('伪造来源');
+      expect(card.querySelector('[title^="目标机器"]')).toBeNull();
+      expect(panel()?.querySelector('pre')?.textContent).toBe(
+        '正在调用插件 词典 / 查词\n插件进度 52% · 正在处理\n插件进度 · 收尾\n',
+      );
+      handleToolResult(handler, task, conversation, '', {
+        type: 'toolResult', toolName: name, toolCallId: id, arguments: args,
+        summary, result, success: true, blocked: false,
+      });
+      rerender(current());
+      act(() => Simulate.animationEnd(panel()!));
+      expect(card.textContent).toContain(summary);
+      expect(card.textContent).not.toContain('插件进度');
+      expect(current().toolResult?.result).toBe(result);
+      const replay = storedMessageToAgentMessage({
+        id: 'saved', role: 'tool', conversationId: conversation, content: result,
+        timestamp: current().timestamp, createdAt: current().timestamp,
+        toolCallsJson: JSON.stringify({ id, name, arguments: args, summary, success: true, blocked: false }),
+      });
+      rerender(replay);
+      expect(card.textContent).toContain(summary);
+      expect(card.textContent).not.toContain(name);
+      expect(card.querySelector('[title^="目标机器"]')).toBeNull();
+      rerender({
+        ...replay, toolResult: {
+          ...replay.toolResult!, summary: name, success: false, blocked: true, result: '用户已拒绝',
+        },
+      });
+      expect(card.textContent).toContain('插件工具');
+      expect(card.textContent).not.toContain(name);
+      expect(card.querySelector('[title*="plugin__"]')).toBeNull();
+      rerender({
+        ...replay, role: 'assistant', toolResult: undefined, isExecuting: true,
+        toolCall: { id, name, arguments: args, disposition: 'ForceApproval' },
+      });
+      expect(card.textContent).toContain('插件工具');
+      expect(card.textContent).not.toContain(name);
+      expect(card.querySelector('[title^="目标机器"]')).toBeNull();
+    } finally {
+      cleanupStreamState(task);
+    }
+  });
+
   it('超长单行在实时展示和结束后展开时都由输出区横滚，保留完整原文', () => {
     const line = 'x'.repeat(SEGMENT_CHARS * 2) + '末尾';
     const card = mount(bash(line, true));

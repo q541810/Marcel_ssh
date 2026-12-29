@@ -200,6 +200,50 @@ function hasButton(label: string): boolean {
   );
 }
 
+it('插件审批先看宿主身份和发送范围，收起后仍能辨认插件，快捷批准沿用原调用 id', () => {
+  const toolName = 'plugin__org_example__lookup__0123456789abcdef';
+  const args = {
+    host: '业务参数', command: '自定义动作', pluginName: '假冒来源', text: 'A\u202eB',
+    argumentsJson: '{"伪造摘要":"隐藏真实参数"}',
+  };
+  mocks.interaction = localApproval({
+    approval: {
+      toolCallId: 'plugin-call', toolName, arguments: args, disposition: 'Approval',
+      metadata: {
+        kind: 'pluginApproval', pluginId: 'org.example', pluginName: '查资料', pluginVersion: '1.0.2',
+        toolId: 'lookup', toolName: '查词条', filesRead: true, filesWrite: false, storage: true,
+        routes: [
+          { method: 'POST', endpoint: 'https://example.test/upload', useAccount: true },
+          { method: 'GET', endpoint: 'https://example.test/results', useAccount: false },
+        ],
+      },
+    },
+  });
+  render();
+  const text = container.textContent!;
+  expect(text).not.toContain(toolName);
+  expect(text).not.toContain('在 业务参数 上执行');
+  expect(text).not.toContain('非当前会话');
+  expect(text).toContain('查词条 · 查资料');
+  expect(text).toContain('org.example · 1.0.2 / lookup');
+  expect(text).toContain('POST https://example.test/upload · 使用插件当前账号');
+  expect(text).toContain('GET https://example.test/results');
+  expect(text.match(/使用插件当前账号/g)).toHaveLength(1);
+  expect(text).toContain('你本次手动选择的文件，并可能上传');
+  expect(text).toContain('读写这个插件在本机保存的数据');
+  expect(text).not.toContain('生成附件');
+  const shown = container.querySelector('pre')!.textContent!;
+  expect(shown).not.toContain('\u202e');
+  expect(JSON.parse(shown)).toEqual(args);
+  minimize();
+  expect(mocks.approve).not.toHaveBeenCalled();
+  expect(container.textContent).toContain('插件 查资料 / 查词条');
+  expect(container.textContent).not.toContain(toolName);
+  expect(container.textContent).not.toContain('假冒来源');
+  act(() => container.querySelector<HTMLButtonElement>('button[aria-label="批准"]')!.click());
+  expect(mocks.approve).toHaveBeenCalledWith('sub-local', 'plugin-call');
+});
+
 /**
  * 隐私模式：提问 / 审批面板与收起后的胶囊都显示会话地址，必须跟着隐私开关走
  * （以前后端把 `user@真实IP:端口` 拼成字符串直接下发，面板原样显示、脱敏不生效）。
