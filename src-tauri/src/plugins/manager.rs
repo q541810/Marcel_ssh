@@ -6,6 +6,7 @@ use std::time::{Duration, Instant};
 use tokio::sync::Semaphore;
 
 use super::execution::{Execution, Slot, Target, Ticket};
+use super::model::GuestSession;
 use super::package::{self, MAX_BUFFER_BYTES};
 use super::registry::{Registry, Update};
 use super::runtime::{self, Guest};
@@ -200,18 +201,30 @@ impl PluginManager {
         let lane = ticket.serialize().await?;
         let mut slot = ticket.wait(self.execution.reserve(Some(&key))).await?;
         let db = self.registry.clone();
+        let target = key.clone();
+        let start = Instant::now();
+        let current = ticket.wait(blocking(move || enabled(&db, &target))).await?;
+        let op = current
+            .manifest
+            .actions
+            .iter()
+            .find(|a| a.id == action)
+            .ok_or_else(|| PluginError::Denied("插件未声明这项操作".into()))?
+            .op;
+        let db = self.registry.clone();
+        if current.manifest.services.is_some() {
+            // 允许操作间持久化的只有显式授权的存储。跨账号不能复用 WASM 内存。
+            let session = GuestSession::load(db, current, ticket, slot).await?;
+            let (output, memory_bytes) = session.manual(op, &input).await?;
+            return Ok(RunResult {
+                output,
+                memory_bytes,
+                elapsed_ms: start.elapsed().as_secs_f64() * 1000.0,
+            });
+        }
         blocking(move || {
             let _lane = lane;
-            let start = Instant::now();
             ticket.check()?;
-            let current = enabled(&db, &key)?;
-            let op = current
-                .manifest
-                .actions
-                .iter()
-                .find(|a| a.id == action)
-                .ok_or_else(|| PluginError::Denied("插件未声明这项操作".into()))?
-                .op;
             let mut guest = match slot.cached.take() {
                 Some(guest) => guest,
                 None => {

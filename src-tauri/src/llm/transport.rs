@@ -11,6 +11,7 @@ use zeroize::Zeroizing;
 
 use crate::llm::error::{format_reqwest_error, is_context_overflow_error, LlmError};
 use crate::llm::provider::LlmConfig;
+use crate::plugins::{plugin_http_client, AccountCredential};
 
 /// 一个模型可用的服务接入点：持有配置与连接池。两种协议各建一个，互不共享状态。
 pub(crate) struct LlmHttp {
@@ -60,40 +61,29 @@ impl LlmHttp {
         Ok(headers)
     }
 
-    /// 模型插件只能转换 JSON。目的地址来自已授权的清单，鉴权由宿主按修订填入。
+    /// 目的地址来自已授权的清单，鉴权由宿主按修订填入。
     /// 不继承普通渠道的任何请求头，也不允许通过跳转将会话转交给另一个地址。
     pub(crate) async fn post_plugin_stream(
         url: &str,
-        key: Option<&str>,
+        credential: Option<&AccountCredential>,
         body_bytes: Vec<u8>,
         timeout: Duration,
     ) -> Result<reqwest::Response, LlmError> {
-        if !crate::plugins::valid_model_endpoint(url) {
-            return Err(LlmError::Config("模型插件的服务地址无效".into()));
+        // 与插件其他网络操作共用相同的地址、重定向和请求头检查。
+        let client = plugin_http_client(url).map_err(|e| LlmError::Config(e.to_string()))?;
+        let mut headers = json_headers(None)?;
+        if let Some(credential) = credential {
+            let (name, value) = credential
+                .http_header()
+                .map_err(|e| LlmError::Config(e.to_string()))?;
+            headers.insert(name, value);
         }
-        if key.is_some_and(|value| value.trim().is_empty()) {
-            return Err(LlmError::Config("请先在本机插件中设置密钥".into()));
-        }
-        let mut builder = reqwest::Client::builder()
-            .redirect(reqwest::redirect::Policy::none())
-            .retry(reqwest::retry::never());
-        // 清单只允许回环 IP 使用明文 HTTP。不能让系统代理收到本机请求。
-        if url
-            .get(..5)
-            .is_some_and(|s| s.eq_ignore_ascii_case("http:"))
-        {
-            builder = builder.no_proxy();
-        }
-        let client = builder
-            .build()
-            .map_err(|_| LlmError::Config("模型插件的 HTTP 客户端初始化失败".into()))?;
-        let mut response =
-            post_until_headers(&client, url, json_headers(key)?, body_bytes, timeout)
-                .await
-                .map_err(|_| LlmError::Timeout {
-                    detail: format!("首字超时（{}s 内未收到模型响应）", timeout.as_secs()),
-                })?
-                .map_err(|_| LlmError::Network("无法连接模型插件指定的服务".into()))?;
+        let mut response = post_until_headers(&client, url, headers, body_bytes, timeout)
+            .await
+            .map_err(|_| LlmError::Timeout {
+                detail: format!("首字超时（{}s 内未收到模型响应）", timeout.as_secs()),
+            })?
+            .map_err(|_| LlmError::Network("无法连接模型插件指定的服务".into()))?;
         let status = response.status();
         if !status.is_success() {
             // 服务可能回显密钥和输入。只能交回状态码和宿主固定文案。
@@ -462,6 +452,14 @@ mod tests {
     use super::*;
     use reqwest::header::{AUTHORIZATION, CONTENT_TYPE};
 
+    fn credential(header: &str, prefix: &str, key: &str) -> AccountCredential {
+        AccountCredential {
+            header: header.into(),
+            prefix: prefix.into(),
+            secret: Zeroizing::new(key.into()),
+        }
+    }
+
     #[test]
     fn plugin_models_preserve_metadata_and_reject_invalid_ids_without_echoing_input() {
         let models = parse_plugin_models(
@@ -580,10 +578,11 @@ mod tests {
         let headers = json_headers(Some("private-token")).unwrap();
         assert!(headers[AUTHORIZATION].is_sensitive());
         assert!(!format!("{headers:?}").contains("private-token"));
+        let key = credential("Authorization", "Bearer ", "private-token");
         for (path, expected) in [("private", 307), ("failed", 429)] {
             let err = LlmHttp::post_plugin_stream(
                 &format!("{url}/{path}"),
-                Some("private-token"),
+                Some(&key),
                 BODY.as_bytes().to_vec(),
                 timeout,
             )
@@ -591,6 +590,55 @@ mod tests {
             .unwrap_err();
             assert!(matches!(err, LlmError::HttpStatus { status, .. } if status == expected));
             assert!(!format!("{err:?}").contains("private"));
+            assert!(!err.to_string().contains(&url));
+        }
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn plugin_account_post_sends_exactly_one_sensitive_header_and_reports_only_status() {
+        use axum::{body::Bytes, http::StatusCode, routing::post, Router};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let router = Router::new()
+            .route(
+                "/custom",
+                post(|headers: HeaderMap, body: Bytes| async move {
+                    assert_eq!(headers.get_all("x-api-key").iter().count(), 1);
+                    assert_eq!(headers["x-api-key"], "local-account-token");
+                    assert_eq!(headers.get_all(CONTENT_TYPE).iter().count(), 1);
+                    assert_eq!(headers[CONTENT_TYPE], "application/json");
+                    assert!(!headers.contains_key(AUTHORIZATION));
+                    assert_eq!(body.as_ref(), b"{}");
+                    (StatusCode::UNAUTHORIZED, "local-account-token")
+                }),
+            )
+            .route(
+                "/prefix",
+                post(|headers: HeaderMap| async move {
+                    assert_eq!(headers.get_all(AUTHORIZATION).iter().count(), 1);
+                    assert_eq!(headers[AUTHORIZATION], "Token local-account-token");
+                    assert!(!headers.contains_key("x-api-key"));
+                    (StatusCode::FORBIDDEN, "local-account-token")
+                }),
+            );
+        let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        for (path, name, prefix, expected) in [
+            ("custom", "X-Api-Key", "", 401),
+            ("prefix", "Authorization", "Token ", 403),
+        ] {
+            let account = credential(name, prefix, "local-account-token");
+            assert!(account.http_header().unwrap().1.is_sensitive());
+            let err = LlmHttp::post_plugin_stream(
+                &format!("{url}/{path}"),
+                Some(&account),
+                b"{}".to_vec(),
+                Duration::from_secs(5),
+            )
+            .await
+            .unwrap_err();
+            assert!(matches!(err, LlmError::HttpStatus { status, .. } if status == expected));
+            assert!(!format!("{err:?}").contains("local-account-token"));
             assert!(!err.to_string().contains(&url));
         }
         server.abort();
@@ -618,6 +666,7 @@ mod tests {
                 (StatusCode::TOO_MANY_REQUESTS, "private-body: context_length_exceeded")
             }));
         let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        let key = credential("Authorization", "Bearer ", "private-token");
         for (path, expected, overflow) in [
             ("code", 400, true),
             ("text", 413, true),
@@ -627,7 +676,7 @@ mod tests {
         ] {
             let err = LlmHttp::post_plugin_stream(
                 &format!("{url}/{path}"),
-                Some("private-token"),
+                Some(&key),
                 b"{}".to_vec(),
                 Duration::from_secs(5),
             )
@@ -667,10 +716,26 @@ mod tests {
         let timeout = Duration::from_millis(50);
         for (endpoint, key) in [
             (format!("{url}?private=1"), None),
-            (url.clone(), Some("private\r\ninjected: 1")),
-            (url.clone(), Some(" ")),
+            (
+                url.clone(),
+                Some(credential(
+                    "Authorization",
+                    "Bearer ",
+                    "private\r\ninjected: 1",
+                )),
+            ),
+            (
+                url.clone(),
+                Some(credential("Authorization", "Bearer ", " ")),
+            ),
+            (url.clone(), Some(credential("Host", "", "private"))),
+            (url.clone(), Some(credential("Content-Type", "", "private"))),
+            (
+                url.clone(),
+                Some(credential("X-Api-Key", "prefix\r\n", "private")),
+            ),
         ] {
-            let err = LlmHttp::post_plugin_stream(&endpoint, key, b"{}".to_vec(), timeout)
+            let err = LlmHttp::post_plugin_stream(&endpoint, key.as_ref(), b"{}".to_vec(), timeout)
                 .await
                 .unwrap_err();
             assert!(matches!(err, LlmError::Config(_)));

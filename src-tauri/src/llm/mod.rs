@@ -30,5 +30,30 @@ fn plugin_host() -> Option<PluginManager> {
     PLUGIN_HOST.read().clone()
 }
 
+/// 模型选择器绑定打开时用户看到的插件修订。请求编号仅供本机取消。
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct PluginListRequest {
+    revision: String,
+    request_id: String,
+}
+
+pub(crate) async fn list_plugin_models_at(
+    config: provider::LlmConfig,
+    request: PluginListRequest,
+) -> Result<Vec<transport::ModelInfo>, crate::error::AppError> {
+    if config.provider_type != provider::ProviderType::Plugin
+        || !config.api_key.is_empty()
+        || !config.extra_headers.is_empty()
+    {
+        return Err(crate::error::AppError::Config(
+            "本机插件模型列表不能使用普通渠道或其凭据".into(),
+        ));
+    }
+    Ok(plugin::PluginProvider::new(config)
+        .list_models_for(Some(request))
+        .await?)
+}
+
 #[cfg(test)]
 mod plugin_integration_tests;

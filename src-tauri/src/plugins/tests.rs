@@ -4,6 +4,7 @@ use uuid::Uuid;
 use zip::{write::SimpleFileOptions, ZipWriter};
 
 mod model_sessions;
+mod service_sessions;
 
 fn request() -> String {
     Uuid::new_v4().to_string()
@@ -13,7 +14,7 @@ fn bundle(id: &str, version: &str, code: &str) -> Vec<u8> {
     bundle_with(id, version, code, |_| {})
 }
 
-pub(super) fn bundle_with(
+pub(crate) fn bundle_with(
     id: &str,
     version: &str,
     code: &str,

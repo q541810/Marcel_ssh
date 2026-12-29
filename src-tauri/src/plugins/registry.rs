@@ -1,9 +1,10 @@
 //! 当前包、上一包、清单与授权同事务切换。清单在列表里单独读取，不为打开
 //! 设置页解压所有包。只有冷加载和切换版本才读取包体并重新核验。
+use std::fs::{File, TryLockError};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use parking_lot::Mutex;
+use parking_lot::{Mutex, MutexGuard};
 use rusqlite::{params, Connection, OptionalExtension, Row, TransactionBehavior};
 use uuid::Uuid;
 
@@ -11,13 +12,17 @@ use crate::data::DataSourceId;
 
 use super::execution::Ticket;
 use super::package::{self, Package, Permissions};
-use super::{Change, Installed, Manifest, PluginError, Result, MAX_PACKAGE_BYTES};
+use super::{
+    accounts, storage, Change, Installed, Manifest, PluginError, Result, MAX_PACKAGE_BYTES,
+};
 
 pub(super) struct Registry {
     path: PathBuf,
+    credentials_lock: PathBuf,
     db: Mutex<Option<Connection>>,
     /// 保存新密钥与清理孤立修订互斥，不占用数据库锁等系统密钥链。
-    pub(super) key_changes: Mutex<()>,
+    key_changes: Mutex<()>,
+    pub(super) refreshes: accounts::Refreshes,
 }
 
 pub(super) enum Update<'a> {
@@ -45,16 +50,80 @@ impl Registry {
     pub fn new(base: &Path) -> Self {
         Self {
             path: DataSourceId::PluginRegistry.path(base),
+            credentials_lock: DataSourceId::PluginCredentialsLock.path(base),
             db: Mutex::new(None),
             key_changes: Mutex::new(()),
+            refreshes: Default::default(),
         }
+    }
+
+    // 开发版和正式版可共用一个配置目录。进程内先取 key_changes，再锁本机空文件，
+    // 随后才允许登记新槽和提交。系统密钥链操作和网络请求都不能持有 SQLite 锁。
+    fn credential_file(&self, timeout: Duration) -> Result<File> {
+        let file = File::options()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&self.credentials_lock)
+            .map_err(|_| PluginError::Storage)?;
+        crate::config::keychain::lock_file_with_timeout(
+            file,
+            crate::config::keychain::try_write_lock,
+            timeout,
+        )
+        .map_err(|error| match error {
+            TryLockError::WouldBlock => {
+                PluginError::Runtime("另一进程正在更新插件凭据，请稍后重试".into())
+            }
+            TryLockError::Error(_) => PluginError::Storage,
+        })
+    }
+
+    pub(super) fn lock_credentials(&self) -> Result<(File, MutexGuard<'_, ()>)> {
+        let guard = self.key_changes.lock();
+        Ok((self.credential_file(Duration::from_secs(1))?, guard))
+    }
+
+    pub(super) fn with_credential_write<T>(&self, change: impl FnOnce() -> Result<T>) -> Result<T> {
+        let _guard = self.lock_credentials()?;
+        let result = change();
+        self.cleanup_credentials_locked();
+        result
+    }
+
+    // 当前操作可能已持锁，其他进程也可能正准备写凭据。列表、停用、卸载不用等，
+    // 下次再回收。未用过插件凭据时不创建锁文件。
+    pub(super) fn retry_key_cleanup(&self) {
+        let Some(_local) = self.key_changes.try_lock() else {
+            return;
+        };
+        let registered = self.with_db(|db| {
+            Ok(db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM model_key_slots) OR EXISTS(SELECT 1 FROM plugin_account_slots)",
+                [], |row| row.get::<_, bool>(0),
+            )?)
+        });
+        if !matches!(registered, Ok(true)) {
+            return;
+        }
+        let Ok(_file) = self.credential_file(Duration::ZERO) else {
+            return;
+        };
+        // 上面的查询只决定是否要取锁。必须在拿锁后重新找出已经失去归属的槽。
+        self.cleanup_credentials_locked();
+    }
+
+    fn cleanup_credentials_locked(&self) {
+        self.cleanup_model_keys_locked();
+        self.cleanup_accounts_locked();
     }
 
     // 调用方已在阻塞线程。启动、SSH、无头 MCP 都不需要打开插件库。
     pub(super) fn with_db<T>(&self, f: impl FnOnce(&mut Connection) -> Result<T>) -> Result<T> {
         let mut guard = self.db.lock();
         if guard.is_none() {
-            let db = Connection::open(&self.path)?;
+            let mut db = Connection::open(&self.path)?;
             db.busy_timeout(Duration::from_secs(2))?;
             let version: i64 = db.pragma_query_value(None, "user_version", |r| r.get(0))?;
             match version {
@@ -83,10 +152,15 @@ impl Registry {
                     ))
                 }
             }
-            // 只记需要清理的本机修订。兼容现有库，不依赖各平台能枚举密钥链。
-            db.execute_batch(
+            // 新增表与清理触发器一起安装。旧客户端仍可管理自己的包，
+            // 在旧版本里卸载或换包也要撤销新版本保存的账号。
+            let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            tx.execute_batch(
                 "CREATE TABLE IF NOT EXISTS model_key_slots(revision TEXT PRIMARY KEY NOT NULL);",
             )?;
+            accounts::init(&tx)?;
+            storage::init(&tx)?;
+            tx.commit()?;
             *guard = Some(db);
         }
         f(guard.as_mut().ok_or(PluginError::Storage)?)
@@ -96,9 +170,17 @@ impl Registry {
         self.retry_key_cleanup();
         let mut entries: Vec<Installed> = self.with_db(|db| {
             // 与本机列表新增时的顺序一致。更新和授权保留原行，重启后位置不跳。
-            let mut stmt = db.prepare(&format!("{SUMMARY} ORDER BY rowid DESC"))?;
-            let rows = stmt.query_map([], summary)?;
-            Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+            let tx = db.transaction()?;
+            let mut entries = {
+                let mut stmt = tx.prepare(&format!("{SUMMARY} ORDER BY rowid DESC"))?;
+                let rows = stmt.query_map([], summary)?;
+                rows.collect::<rusqlite::Result<Vec<_>>>()?
+            };
+            for entry in &mut entries {
+                storage::populate(&tx, entry, false)?;
+            }
+            tx.commit()?;
+            Ok(entries)
         })?;
         for entry in &mut entries {
             entry.probe_model_key();
@@ -115,7 +197,12 @@ impl Registry {
     }
 
     pub fn current(&self, id: &str) -> Result<Option<Installed>> {
-        self.with_db(|db| current(db, id))
+        self.with_db(|db| {
+            let tx = db.transaction()?;
+            let item = current(&tx, id)?;
+            tx.commit()?;
+            Ok(item)
+        })
     }
 
     /// 数据库锁只用于取出指定修订，校验和运行 WASM 期间其他插件不会被阻塞。
@@ -220,7 +307,8 @@ impl Registry {
             if count != 1 {
                 return Err(PluginError::Conflict);
             }
-            let installed = current(&tx, id)?;
+            accounts::revoke(&tx, id)?;
+            let installed = read_current(&tx, id, true)?;
             ticket.before_commit()?;
             tx.commit()?;
             if let Some(rev) = expected {
@@ -228,10 +316,39 @@ impl Registry {
             }
             Ok(installed)
         })?;
-        if let Some(rev) = expected {
-            self.retire_key(rev);
-        }
+        self.retry_key_cleanup();
         Ok(installed)
+    }
+
+    /// 用户修改设置、清除数据或管理账号时换修订，保留其余账号。
+    /// 与换包共用提交及撤销边界，不能让旧会话越过这个边界继续写入。
+    pub(super) fn mutate_services(
+        &self,
+        id: &str,
+        revision: &str,
+        mut ticket: Ticket,
+        apply: impl FnOnce(&Connection, &Installed) -> Result<()>,
+    ) -> Result<Installed> {
+        self.with_db(|db| {
+            ticket.check()?;
+            let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let item = active_services(&tx, id, revision)?;
+            apply(&tx, &item)?;
+            let next = Uuid::new_v4().to_string();
+            accounts::advance(&tx, id, revision, &next)?;
+            if tx.execute(
+                "UPDATE plugins SET revision=?3 WHERE id=?1 AND revision=?2",
+                params![id, revision, next],
+            )? != 1
+            {
+                return Err(PluginError::Conflict);
+            }
+            let installed = active_services(&tx, id, &next)?;
+            ticket.before_commit()?;
+            tx.commit()?;
+            ticket.invalidate(id, revision);
+            Ok(installed)
+        })
     }
 }
 
@@ -239,10 +356,31 @@ fn encode(value: &impl serde::Serialize) -> Result<String> {
     serde_json::to_string(value).map_err(|_| PluginError::Storage)
 }
 
-fn current(db: &Connection, id: &str) -> Result<Option<Installed>> {
-    Ok(db
+pub(super) fn current(db: &Connection, id: &str) -> Result<Option<Installed>> {
+    read_current(db, id, false)
+}
+
+fn read_current(db: &Connection, id: &str, reauthorizing: bool) -> Result<Option<Installed>> {
+    let mut item = db
         .query_row(&format!("{SUMMARY} WHERE id=?1"), [id], summary)
-        .optional()?)
+        .optional()?;
+    if let Some(entry) = &mut item {
+        storage::populate(db, entry, reauthorizing)?;
+    }
+    Ok(item)
+}
+
+pub(super) fn active_services(db: &Connection, id: &str, revision: &str) -> Result<Installed> {
+    let item = current(db, id)?
+        .filter(|item| item.revision == revision)
+        .ok_or(PluginError::Conflict)?;
+    if let Some(problem) = &item.problem {
+        return Err(PluginError::Incompatible(problem.clone()));
+    }
+    if item.services.is_none() {
+        return Err(PluginError::Denied("此插件未启用或未声明本机服务".into()));
+    }
+    Ok(item)
 }
 
 fn summary(row: &Row<'_>) -> rusqlite::Result<Installed> {
@@ -278,6 +416,7 @@ fn summary(row: &Row<'_>) -> rusqlite::Result<Installed> {
     };
     Ok(Installed {
         manifest,
+        services: None,
         revision: row.get(1)?,
         enabled,
         grants: if enabled && problem.is_none() {
@@ -314,6 +453,7 @@ fn unavailable(id: String) -> Manifest {
         },
         actions: vec![],
         model_provider: None,
+        services: None,
         buffer_bytes: 0,
         module_sha256: String::new(),
     }

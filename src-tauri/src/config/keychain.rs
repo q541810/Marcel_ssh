@@ -131,6 +131,8 @@ pub enum SecretSlot {
     LlmChannelHeaders(String),
     /// 模型插件的本机 Bearer 凭据。修订由宿主随机生成，授权变化后绝不复用。
     PluginModelKey(uuid::Uuid),
+    /// 插件本机账号的一份凭据。访问令牌和刷新令牌各用独立的随机槽，长令牌分片保存。
+    PluginAccountKey(uuid::Uuid, usize),
     /// Brave 网页搜索的 Key（账号 `web_search_api_key`，历史账号名不变）。
     ///
     /// 独立槽位，不借给 Tavily / Keenable / DeepSeek / 自定义地址。
@@ -213,6 +215,8 @@ impl SecretSlot {
     fn service(&self) -> &'static str {
         if matches!(self, Self::PluginModelKey(_)) {
             "com.marcel.ssh.plugin-model"
+        } else if matches!(self, Self::PluginAccountKey(..)) {
+            "com.marcel.ssh.plugin-account"
         } else {
             SERVICE
         }
@@ -225,6 +229,9 @@ impl SecretSlot {
             SecretSlot::LlmChannel(id) => Cow::Owned(format!("llm_channel_{}", id)),
             SecretSlot::LlmChannelHeaders(id) => Cow::Owned(format!("llm_channel_headers_{}", id)),
             SecretSlot::PluginModelKey(revision) => Cow::Owned(format!("model:{revision}")),
+            SecretSlot::PluginAccountKey(slot, part) => {
+                Cow::Owned(format!("account:{slot}:{part}"))
+            }
             SecretSlot::WebSearchApiKey => Cow::Borrowed("web_search_api_key"),
             SecretSlot::TavilySearchApiKey => Cow::Borrowed("tavily_search_api_key"),
             SecretSlot::KeenableSearchApiKey => Cow::Borrowed("keenable_search_api_key"),
@@ -273,6 +280,7 @@ impl SecretSlot {
             | SecretSlot::SudoPassword(_) => SyncTier::Secret,
             // 同步自己的密钥与旧版遗留：都只对这台设备有意义，绝不进机密同步。
             SecretSlot::PluginModelKey(_)
+            | SecretSlot::PluginAccountKey(..)
             | SecretSlot::KeyStoreMaster
             | SecretSlot::SyncDataKey
             | SecretSlot::SyncRecoveryKey
@@ -292,6 +300,7 @@ impl SecretSlot {
             SecretSlot::LlmChannel(_) => "渠道 API Key",
             SecretSlot::LlmChannelHeaders(_) => "渠道自定义请求头",
             SecretSlot::PluginModelKey(_) => "本机模型插件密钥",
+            SecretSlot::PluginAccountKey(..) => "本机插件账号凭据",
             SecretSlot::WebSearchApiKey => "Brave 搜索 API Key",
             SecretSlot::TavilySearchApiKey => "Tavily 搜索 API Key",
             SecretSlot::KeenableSearchApiKey => "Keenable 搜索 API Key",
@@ -616,6 +625,43 @@ fn lock_channel_file(
     attempt: fn(&File) -> Result<(), TryLockError>,
     timeout: Duration,
 ) -> Result<File, AppError> {
+    lock_file_with_timeout(file, attempt, timeout).map_err(|err| match err {
+        TryLockError::WouldBlock => AppError::Config("渠道配置正在更新，请稍后重试".into()),
+        TryLockError::Error(e) => AppError::Config(format!("无法锁定渠道配置：{e}")),
+    })
+}
+
+// Android 的 std::fs::File::try_lock 和 try_lock_shared 返回 Unsupported。
+// 通过现有 fs4 调系统非阻塞 flock，锁定失败时仍拒绝读写，绝不降级为无锁。
+#[cfg(target_os = "android")]
+fn android_lock_error(error: std::io::Error) -> TryLockError {
+    if error.kind() == std::io::ErrorKind::WouldBlock {
+        TryLockError::WouldBlock
+    } else {
+        TryLockError::Error(error)
+    }
+}
+
+pub(crate) fn try_write_lock(file: &File) -> Result<(), TryLockError> {
+    #[cfg(target_os = "android")]
+    return fs4::FileExt::try_lock_exclusive(file).map_err(android_lock_error);
+    #[cfg(not(target_os = "android"))]
+    file.try_lock()
+}
+
+fn try_read_lock(file: &File) -> Result<(), TryLockError> {
+    #[cfg(target_os = "android")]
+    return fs4::FileExt::try_lock_shared(file).map_err(android_lock_error);
+    #[cfg(not(target_os = "android"))]
+    file.try_lock_shared()
+}
+
+/// 渠道配置与插件凭据分别使用各自的本机空文件，只共享限时等待逻辑。
+pub(crate) fn lock_file_with_timeout(
+    file: File,
+    attempt: fn(&File) -> Result<(), TryLockError>,
+    timeout: Duration,
+) -> Result<File, TryLockError> {
     let deadline = Instant::now() + timeout;
     loop {
         match attempt(&file) {
@@ -623,13 +669,11 @@ fn lock_channel_file(
             Err(TryLockError::WouldBlock) => {
                 let remaining = deadline.saturating_duration_since(Instant::now());
                 if remaining.is_zero() {
-                    return Err(AppError::Config("渠道配置正在更新，请稍后重试".into()));
+                    return Err(TryLockError::WouldBlock);
                 }
                 std::thread::sleep(remaining.min(Duration::from_millis(20)));
             }
-            Err(TryLockError::Error(e)) => {
-                return Err(AppError::Config(format!("无法锁定渠道配置：{e}")));
-            }
+            Err(error) => return Err(error),
         }
     }
 }
@@ -640,7 +684,7 @@ const CHANNEL_LOCK_TIMEOUT: Duration = Duration::from_secs(1);
 pub(crate) fn channel_change_lock(config_dir: &Path) -> Result<File, AppError> {
     lock_channel_file(
         open_channel_lock(config_dir)?,
-        File::try_lock,
+        try_write_lock,
         CHANNEL_LOCK_TIMEOUT,
     )
 }
@@ -648,7 +692,7 @@ pub(crate) fn channel_change_lock(config_dir: &Path) -> Result<File, AppError> {
 pub(crate) fn channel_read_lock(config_dir: &Path) -> Result<File, AppError> {
     lock_channel_file(
         open_channel_lock(config_dir)?,
-        File::try_lock_shared,
+        try_read_lock,
         CHANNEL_LOCK_TIMEOUT,
     )
 }
@@ -1088,13 +1132,13 @@ mod tests {
             );
         };
         let writer = channel_change_lock(dir).unwrap();
-        assert_timeout(File::try_lock_shared);
+        assert_timeout(try_read_lock);
         drop(writer);
         let reader = channel_read_lock(dir).unwrap();
-        assert_timeout(File::try_lock);
+        assert_timeout(try_write_lock);
         drop(reader);
         // 超时的读写方都已退出，没有后台排队的锁再抢占文件。
-        open_channel_lock(dir).unwrap().try_lock().unwrap();
+        try_write_lock(&open_channel_lock(dir).unwrap()).unwrap();
     }
 
     #[test]
@@ -1105,7 +1149,7 @@ mod tests {
             let writer = channel_change_lock(dir).unwrap();
             let probe = open_channel_lock(dir).unwrap();
             assert!(matches!(
-                probe.try_lock_shared(),
+                try_read_lock(&probe),
                 Err(std::fs::TryLockError::WouldBlock)
             ));
             // 两个独立文件句柄，模拟主应用刚写完新 Key，独立 MCP 进程此时开始读取。
@@ -1127,9 +1171,9 @@ mod tests {
         }
         let reader = channel_read_lock(dir).unwrap();
         let another = open_channel_lock(dir).unwrap();
-        another.try_lock_shared().unwrap();
+        try_read_lock(&another).unwrap();
         assert!(matches!(
-            open_channel_lock(dir).unwrap().try_lock(),
+            try_write_lock(&open_channel_lock(dir).unwrap()),
             Err(std::fs::TryLockError::WouldBlock)
         ));
         assert_eq!(reader.metadata().unwrap().len(), 0);
@@ -1300,6 +1344,7 @@ mod tests {
         v.push(SecretSlot::LlmChannel("c1".into()));
         v.push(SecretSlot::LlmChannelHeaders("c1".into()));
         v.push(SecretSlot::PluginModelKey(uuid::Uuid::nil()));
+        v.push(SecretSlot::PluginAccountKey(uuid::Uuid::nil(), 0));
         v.push(SecretSlot::SshPassword("c1".into()));
         v.push(SecretSlot::SshKeyPassphrase("c1".into()));
         v.push(SecretSlot::JumpPassword("c1".into()));
@@ -1319,6 +1364,10 @@ mod tests {
             (
                 SecretSlot::PluginModelKey(uuid::Uuid::nil()),
                 "model:00000000-0000-0000-0000-000000000000",
+            ),
+            (
+                SecretSlot::PluginAccountKey(uuid::Uuid::nil(), 0),
+                "account:00000000-0000-0000-0000-000000000000:0",
             ),
             (SecretSlot::LlmChannel("c1".into()), "llm_channel_c1"),
             (
@@ -1478,22 +1527,37 @@ mod tests {
     }
 
     #[test]
-    fn model_plugin_key_is_not_a_channel_or_connection_credential() {
-        let plugin = SecretSlot::PluginModelKey(uuid::Uuid::nil());
-        assert_eq!(plugin.service(), "com.marcel.ssh.plugin-model");
-        assert_eq!(plugin.tier(), SyncTier::Local);
-        assert!(!should_broadcast(&plugin, 0));
-        let catalog = SecretSlotCatalog {
-            connection_ids: vec![plugin.account().into_owned()],
-            channel_ids: vec![plugin.account().into_owned()],
-            mcp_ids: vec![],
-        };
-        for ordinary in SecretSlot::enumerable_slots(&catalog) {
-            assert_eq!(ordinary.service(), "com.marcel.ssh");
-            assert_ne!(ordinary, plugin);
+    fn plugin_keys_are_not_channel_or_connection_credentials() {
+        let id = uuid::Uuid::nil();
+        for (plugin, service) in [
+            (
+                SecretSlot::PluginModelKey(id),
+                "com.marcel.ssh.plugin-model",
+            ),
+            (
+                SecretSlot::PluginAccountKey(id, 0),
+                "com.marcel.ssh.plugin-account",
+            ),
+        ] {
+            assert_eq!(plugin.service(), service);
+            assert_eq!(plugin.tier(), SyncTier::Local);
+            assert!(!should_broadcast(&plugin, 0));
+            let catalog = SecretSlotCatalog {
+                connection_ids: vec![plugin.account().into_owned()],
+                channel_ids: vec![plugin.account().into_owned()],
+                mcp_ids: vec![],
+            };
+            for ordinary in SecretSlot::enumerable_slots(&catalog) {
+                assert_eq!(ordinary.service(), "com.marcel.ssh");
+                assert_ne!(ordinary, plugin);
+            }
+            let collision = SecretSlot::from_account(&plugin.account(), &catalog).unwrap();
+            assert_ne!(collision.service(), plugin.service());
         }
-        let collision = SecretSlot::from_account(&plugin.account(), &catalog).unwrap();
-        assert_ne!(collision.service(), plugin.service());
+        assert_ne!(
+            SecretSlot::PluginAccountKey(id, 0).account(),
+            SecretSlot::PluginAccountKey(id, 1).account()
+        );
     }
 
     #[test]
@@ -1502,6 +1566,7 @@ mod tests {
             let local = matches!(
                 slot,
                 SecretSlot::PluginModelKey(_)
+                    | SecretSlot::PluginAccountKey(..)
                     | SecretSlot::KeyStoreMaster
                     | SecretSlot::SyncDataKey
                     | SecretSlot::SyncRecoveryKey
@@ -1580,6 +1645,7 @@ mod tests {
                 | SecretSlot::LegacySyncServerUrl => true,
                 SecretSlot::LlmChannel(_)
                 | SecretSlot::PluginModelKey(_)
+                | SecretSlot::PluginAccountKey(..)
                 | SecretSlot::LlmChannelHeaders(_)
                 | SecretSlot::McpHeaders(_)
                 | SecretSlot::SshPassword(_)
@@ -1607,7 +1673,10 @@ mod tests {
         };
         for slot in all_samples() {
             let account = slot.account().into_owned();
-            if matches!(slot, SecretSlot::PluginModelKey(_)) {
+            if matches!(
+                slot,
+                SecretSlot::PluginModelKey(_) | SecretSlot::PluginAccountKey(..)
+            ) {
                 assert_eq!(SecretSlot::from_account(&account, &catalog), None);
                 continue;
             }

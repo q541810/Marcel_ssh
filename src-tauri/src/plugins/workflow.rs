@@ -1,0 +1,271 @@
+//! 声明 services 后，每次操作由同一独占实例与宿主轮流执行。插件只能选择已授权
+//! 的路由或本机存储操作；请求目标、身份和设置在进入这次调用时就已绑定。
+mod http;
+#[cfg(test)]
+mod tests;
+
+pub(crate) use http::plugin_http_client;
+
+use std::sync::Arc;
+
+use serde::{Deserialize, Deserializer, Serialize};
+use serde_json::{value::RawValue, Map, Value};
+use tokio::sync::watch;
+use zeroize::Zeroizing;
+
+use super::execution::Target;
+use super::manager::blocking;
+use super::model::GuestSession;
+use super::registry::Registry;
+use super::storage::Storage;
+use super::{
+    AccountCredential, Installed, ModelAuth, PluginError, Result, Services, ACCOUNT_USE,
+    STORAGE_LOCAL,
+};
+
+// 限制一次调用能触发的外部操作次数。第 32 次回调后仍允许交回最终结果。
+const MAX_OPERATIONS: usize = 32;
+
+pub(super) struct Workflow {
+    registry: Arc<Registry>,
+    target: Target,
+    services: Services,
+    grants: Vec<String>,
+    settings: Map<String, Value>,
+    active_account: Option<String>,
+    needs_login: bool,
+    model_request: Option<(u32, ModelAuth)>,
+    capacity: usize,
+}
+
+/// 清单预检、设置保存和实际调用都按同一份封装计算所需缓冲区。模型输入直接
+/// 借用已有 JSON 文本，避免先展开整个对话，也保留工具参数中的大整数精度。
+pub(super) fn initial_input(
+    settings: &Map<String, Value>,
+    account_id: Option<&str>,
+    grants: &[String],
+    input: impl Serialize,
+) -> Result<String> {
+    #[derive(Serialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Input<'a, T> {
+        input: T,
+        settings: &'a Map<String, Value>,
+        account_id: Option<&'a str>,
+        grants: &'a [String],
+    }
+    serde_json::to_string(&Input {
+        input,
+        settings,
+        account_id,
+        grants,
+    })
+    .map_err(|_| PluginError::Runtime("无法准备插件输入".into()))
+}
+
+// 外部标记枚举要求恰好一个操作，包括重复的同名字段也不能被静默覆盖。
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+enum Step<'a> {
+    Result(#[serde(borrow)] &'a RawValue),
+    UseOriginalRequest(bool),
+    Http(#[serde(borrow)] &'a RawValue),
+    Storage(#[serde(borrow)] &'a RawValue),
+}
+
+// 字段缺失与显式 null 不等价。例如 GET 不能有 body，POST 可以发送 JSON null。
+fn present<'de, D, T>(de: D) -> std::result::Result<Option<T>, D::Error>
+where
+    D: Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    T::deserialize(de).map(Some)
+}
+
+fn bad_step() -> PluginError {
+    PluginError::Runtime("插件服务步骤无效，请检查插件版本和返回格式".into())
+}
+
+// serde 也允许按字段顺序传数组，这里所有操作都必须显式命名字段。
+fn object<'a, T: Deserialize<'a>>(text: &'a str) -> Result<T> {
+    if !text.trim_start().starts_with('{') {
+        return Err(bad_step());
+    }
+    serde_json::from_str(text).map_err(|_| bad_step())
+}
+
+fn active(cancel: &watch::Receiver<bool>) -> Result<()> {
+    if *cancel.borrow() || cancel.has_changed().is_err() {
+        return Err(PluginError::Cancelled);
+    }
+    Ok(())
+}
+
+impl Workflow {
+    /// 仅在管理器核对了包体与清单、登记了撤销票据后构建。后续写入、凭据读取
+    /// 都由注册表在各自的事务内再次核对本机修订和所选账号。
+    pub(super) fn new(registry: Arc<Registry>, item: &Installed) -> Result<Self> {
+        if !item.enabled || item.needs_regrant || item.problem.is_some() {
+            return Err(PluginError::Denied("请先启用插件并确认授权".into()));
+        }
+        item.manifest.check_grants(&item.grants)?;
+        let services = item
+            .manifest
+            .services
+            .as_ref()
+            .ok_or(PluginError::Conflict)?;
+        let state = item.services.as_ref().ok_or(PluginError::Conflict)?;
+        let needs_login = match &state.active_account {
+            Some(id) if services.accounts.is_some() => {
+                state
+                    .accounts
+                    .iter()
+                    .find(|account| account.id == *id)
+                    .ok_or(PluginError::Conflict)?
+                    .needs_login
+            }
+            Some(_) => return Err(PluginError::Conflict),
+            None => false,
+        };
+        Ok(Self {
+            registry,
+            target: Target {
+                id: item.manifest.id.clone(),
+                revision: item.revision.clone(),
+            },
+            services: services.clone(),
+            grants: item.grants.clone(),
+            settings: services.resolve_settings(&state.settings)?,
+            active_account: state.active_account.clone(),
+            needs_login,
+            model_request: item
+                .manifest
+                .model_provider
+                .as_ref()
+                .map(|model| (model.request_op, model.auth)),
+            capacity: item.manifest.buffer_bytes as usize,
+        })
+    }
+
+    fn require(&self, permission: &str, name: &str) -> Result<()> {
+        if !self.grants.iter().any(|grant| grant == permission) {
+            return Err(PluginError::Denied(format!(
+                "插件尚未获得「{name}」权限，请在「本机插件」中检查授权"
+            )));
+        }
+        Ok(())
+    }
+
+    fn account_id(&self) -> Result<&str> {
+        self.require(ACCOUNT_USE, "使用账号")?;
+        if self.needs_login {
+            return Err(PluginError::Denied(
+                "插件账号已失效，请在「本机插件」中重新登录或更换账号".into(),
+            ));
+        }
+        self.active_account
+            .as_deref()
+            .ok_or_else(|| PluginError::Denied("请先在「本机插件」中为此插件添加并选择账号".into()))
+    }
+
+    pub(super) async fn credential(&self) -> Result<AccountCredential> {
+        let id = self.account_id()?;
+        let spec = self
+            .services
+            .accounts
+            .as_ref()
+            .ok_or(PluginError::Conflict)?;
+        let secret = self
+            .registry
+            .account_secret(&self.target.id, &self.target.revision, id)
+            .await?;
+        Ok(AccountCredential {
+            header: spec.header.clone(),
+            prefix: spec.prefix.clone(),
+            secret,
+        })
+    }
+
+    pub(super) async fn rejected(&self, access: &str) -> Result<()> {
+        let account = self.account_id()?.to_owned();
+        let registry = self.registry.clone();
+        let target = self.target.clone();
+        let access = Zeroizing::new(access.to_owned());
+        blocking(move || registry.reject_account(&target.id, &target.revision, &account, &access))
+            .await
+    }
+
+    fn start(&self, op: u32, input: &str, manual: bool) -> Result<String> {
+        // 图片等内容可能远大于插件缓冲区。在解析或复制前就拒绝过大的请求。
+        self.check_size(input)?;
+        let account = self.active_account.as_deref();
+        if manual {
+            return initial_input(&self.settings, account, &self.grants, input);
+        }
+        // 发消息前确认身份，避免未登录时插件先取得对话。列模型和手动操作可能
+        // 完全离线，等它们实际选择需要账号的路由时再检查。
+        if self.model_request == Some((op, ModelAuth::Account)) {
+            self.account_id()?;
+        }
+        let body: &RawValue = object(input)?;
+        initial_input(&self.settings, account, &self.grants, body)
+    }
+
+    fn check_size(&self, input: &str) -> Result<()> {
+        if input.len() > self.capacity {
+            return Err(PluginError::Limit("输入超过插件声明的缓冲区容量".into()));
+        }
+        Ok(())
+    }
+
+    pub(super) async fn execute(
+        &self,
+        guest: &mut GuestSession,
+        op: u32,
+        input: &str,
+        manual: bool,
+    ) -> Result<String> {
+        let cancel = guest.cancel_receiver();
+        let mut next = Zeroizing::new(self.start(op, input, manual)?);
+        for index in 0..=MAX_OPERATIONS {
+            active(&cancel)?;
+            self.check_size(&next)?;
+            let output = Zeroizing::new(guest.call(op, &next).await?);
+            drop(next);
+            active(&cancel)?;
+            next = Zeroizing::new(match object::<Step>(&output)? {
+                Step::Result(raw) if manual => {
+                    return serde_json::from_str(raw.get()).map_err(|_| bad_step())
+                }
+                Step::Result(raw) if raw.get().starts_with('{') => return Ok(raw.get().to_owned()),
+                // 仅可复用宿主最初生成并在 start 中核验过的聊天请求。不能取当前
+                // 步骤的回包，更不能把账号标识、授权和插件设置发送给模型服务。
+                Step::UseOriginalRequest(true)
+                    if !manual && self.model_request.is_some_and(|(request, _)| request == op) =>
+                {
+                    return Ok(input.to_owned())
+                }
+                Step::Result(_) | Step::UseOriginalRequest(_) => return Err(bad_step()),
+                _ if index == MAX_OPERATIONS => break,
+                Step::Http(raw) => self.http(object(raw.get())?, &cancel).await?,
+                Step::Storage(raw) => self.storage(object(raw.get())?, cancel.clone()).await?,
+            });
+        }
+        Err(PluginError::Limit(
+            "插件连续请求的服务步骤过多，已停止本次操作".into(),
+        ))
+    }
+
+    async fn storage(&self, step: Storage, cancel: watch::Receiver<bool>) -> Result<String> {
+        self.require(STORAGE_LOCAL, "本机存储")?;
+        let registry = self.registry.clone();
+        let target = self.target.clone();
+        let account = self.active_account.clone();
+        blocking(move || {
+            registry.storage(&target, account.as_deref(), step, &|| {
+                active(&cancel).is_err()
+            })
+        })
+        .await
+    }
+}

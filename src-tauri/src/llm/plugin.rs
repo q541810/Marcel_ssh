@@ -1,5 +1,5 @@
-//! 本机插件提供一种模型协议。插件只转换单次请求的正文和响应事件。
-//! 网络、凭据、超时仍由 Marcel 管理，工具仍由 Agent 在整轮成功后按原流程派发。
+//! 本机插件可转换模型请求和响应，或在列模型、准备请求时调用已授权的服务。
+//! 网络、凭据、超时由 Marcel 管理，工具仍由 Agent 在整轮成功后按原流程派发。
 use std::collections::HashSet;
 use std::future::Future;
 use std::sync::OnceLock;
@@ -17,7 +17,10 @@ use super::registry::plugin_channel_id;
 use super::stream_common::TextSink;
 use super::streaming::StreamEvent;
 use super::transport::{parse_plugin_models, take_plugin_sse_lines, LlmHttp, ModelInfo};
-use crate::plugins::{model_key, ModelAuth, ModelSession, PluginError, PluginManager};
+use super::PluginListRequest;
+use crate::plugins::{
+    model_key, AccountCredential, ModelAuth, ModelSession, PluginError, PluginManager,
+};
 
 mod guard;
 use guard::StreamGuard;
@@ -47,16 +50,24 @@ impl PluginProvider {
         }
     }
 
-    async fn session(&self) -> Result<ModelSession, LlmError> {
+    async fn session(&self, request: Option<PluginListRequest>) -> Result<ModelSession, LlmError> {
         let host = self.host.as_ref().ok_or_else(|| {
             LlmError::Config("当前进程未加载本机插件，请在 Marcel 中使用插件模型".into())
         })?;
         let id = plugin_channel_id(self.config.base_url.as_deref().unwrap_or_default())
             .map_err(|_| LlmError::Config("本机插件渠道地址无效，请重新选择插件".into()))?;
-        let session = host
-            .start_model(id, self.revision.get().map(String::as_str))
-            .await
-            .map_err(plugin_error)?;
+        let pinned = self.revision.get().map(String::as_str);
+        let session = match request {
+            Some(request) => {
+                if pinned.is_some_and(|r| r != request.revision) {
+                    return Err(plugin_error(PluginError::Conflict));
+                }
+                host.start_model_at(id, &request.revision, request.request_id)
+                    .await
+            }
+            None => host.start_model(id, pinned).await,
+        }
+        .map_err(plugin_error)?;
         // 两次并发首次调用可能都未传 expected_revision，读取期间又恰逢换包。
         let revision = self.revision.get_or_init(|| session.revision().to_owned());
         if revision != session.revision() {
@@ -64,16 +75,37 @@ impl PluginProvider {
         }
         Ok(session)
     }
+
+    pub(super) async fn list_models_for(
+        &self,
+        request: Option<PluginListRequest>,
+    ) -> Result<Vec<ModelInfo>, LlmError> {
+        let mut session = self.session(request).await?;
+        // 旧版在本地列模型。新版如需查询服务，仍由同一修订的工作流处理。
+        while_active(session.cancel_receiver(), async {
+            let raw = session.models().await.map_err(plugin_error)?;
+            parse_plugin_models(&raw)
+        })
+        .await
+    }
 }
 
 fn plugin_error(error: PluginError) -> LlmError {
     match error {
         PluginError::Cancelled => LlmError::Cancelled,
         PluginError::Conflict => {
-            LlmError::Config("模型插件或授权已变更，请确认本机插件状态后重新发送".into())
+            LlmError::Config("模型插件或授权已变更，请确认本机插件状态后重试".into())
         }
         // PluginError 由宿主产生，不含插件原始输出、输入或底层系统错误。
         other => LlmError::Config(other.to_string()),
+    }
+}
+
+fn bearer(secret: Zeroizing<String>) -> AccountCredential {
+    AccountCredential {
+        header: "Authorization".into(),
+        prefix: "Bearer ".into(),
+        secret,
     }
 }
 
@@ -84,8 +116,8 @@ fn check_active(cancel: &watch::Receiver<bool>) -> Result<(), LlmError> {
     Ok(())
 }
 
-// 用户停止由 LlmManager 负责。此处只监听安装修订撤销，连正在等待响应头、
-// 等待下一块数据的网络请求都应立即结束。销毁 Future 会一起释放实例和连接。
+// 用户停止聊天由 LlmManager 负责。关闭模型选择器或撤销安装修订会通过插件票据
+// 立即结束等待中的请求。销毁 Future 会一起释放实例和连接。
 async fn while_active<T>(
     mut cancel: watch::Receiver<bool>,
     work: impl Future<Output = Result<T, LlmError>>,
@@ -105,13 +137,7 @@ async fn while_active<T>(
 #[async_trait::async_trait]
 impl LlmProvider for PluginProvider {
     async fn list_models(&self) -> Result<Vec<ModelInfo>, LlmError> {
-        let mut session = self.session().await?;
-        // 列模型不联网，也不需要读取专属密钥。
-        while_active(session.cancel_receiver(), async {
-            let raw = session.models().await.map_err(plugin_error)?;
-            parse_plugin_models(&raw)
-        })
-        .await
+        self.list_models_for(None).await
     }
 
     async fn execute_stream(
@@ -123,21 +149,23 @@ impl LlmProvider for PluginProvider {
         max_tokens: Option<u32>,
     ) -> (Result<LlmMessage, LlmError>, RequestPhase) {
         let mut phase = RequestPhase::Probing;
-        let mut session = match self.session().await {
+        let mut session = match self.session(None).await {
             Ok(session) => session,
             Err(error) => return (Err(error), phase),
         };
         let cancel = session.cancel_receiver();
         let result = while_active(cancel.clone(), async {
-            let key = match session.provider().auth {
-                ModelAuth::None => None,
+            // 旧版插件仍在转换之前检查本机密钥，缺失时不向插件交出请求正文。
+            let auth = session.provider().auth;
+            let mut credential = match auth {
+                ModelAuth::None | ModelAuth::Account => None,
                 ModelAuth::Bearer => {
                     let revision = session.revision().to_owned();
                     let value = tokio::task::spawn_blocking(move || model_key(&revision))
                         .await
                         .map_err(|_| LlmError::Config("读取本机插件密钥失败，请重试".into()))?
                         .map_err(plugin_error)?;
-                    Some(value)
+                    Some(bearer(value))
                 }
             };
             let body = {
@@ -157,16 +185,35 @@ impl LlmProvider for PluginProvider {
                 let body = session.request(text).await.map_err(plugin_error)?;
                 validate_body(body)?
             };
+            // 多步转换可能触发令牌刷新。只在最终发包前取同一修订、同一账号的最新凭据。
+            if auth == ModelAuth::Account {
+                check_active(&cancel)?;
+                credential = Some(session.credential().await.map_err(plugin_error)?);
+            }
             check_active(&cancel)?;
             let timeout = self.config.first_byte_timeout();
             let response = LlmHttp::post_plugin_stream(
                 &session.provider().endpoint,
-                key.as_ref().map(|value| value.as_str()),
+                credential.as_ref(),
                 body,
                 timeout,
             )
-            .await?;
-            let mut guard = StreamGuard::new(key);
+            .await;
+            // 只标记本次真正被拒绝的令牌。是否重试由 LlmManager 决定，不能自动换账号重发。
+            if let (ModelAuth::Account, Some(sent), Err(LlmError::HttpStatus { status: 401, .. })) =
+                (auth, &credential, &response)
+            {
+                check_active(&cancel)?;
+                session.rejected(&sent.secret).await.map_err(plugin_error)?;
+                return Err(LlmError::HttpStatus {
+                    status: 401,
+                    body:
+                        "当前账号验证失败，请重试。若仍失败，请在「本机插件」中重新登录或更新密钥"
+                            .into(),
+                });
+            }
+            let response = response?;
+            let mut guard = StreamGuard::new(credential);
             let mut output = ChatOutput::default();
             let mut buffer = Vec::new();
             let mut stream = response.bytes_stream();
@@ -192,7 +239,7 @@ impl LlmProvider for PluginProvider {
                         output.push(chunk, event_tx, sink);
                     }
                     if event.done {
-                        return finish_model(output);
+                        return finish_model(output, &guard);
                     }
                 }
             }
@@ -238,7 +285,7 @@ fn decode_event(raw: &str) -> Result<ModelEvent, LlmError> {
     serde_json::from_str(raw).map_err(|_| invalid())
 }
 
-fn finish_model(output: ChatOutput) -> Result<LlmMessage, LlmError> {
+fn finish_model(output: ChatOutput, guard: &StreamGuard) -> Result<LlmMessage, LlmError> {
     // 原 Chat 兼容逻辑会跳过无 ID 调用，参数不完整则保留原串。
     // 插件只在显式 done 后交回完整的一批调用，不能默默执行剩余的一部分。
     let expected = output.tool_count();
@@ -259,6 +306,9 @@ fn finish_model(output: ChatOutput) -> Result<LlmMessage, LlmError> {
         return Err(LlmError::ParseError(
             "模型插件的工具调用不完整，已停止此次调用".into(),
         ));
+    }
+    for call in calls {
+        guard.check_arguments(&call.arguments)?;
     }
     Ok(message)
 }

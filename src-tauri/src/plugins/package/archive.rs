@@ -6,7 +6,7 @@ use std::io::{Cursor, Read};
 use sha2::{Digest, Sha256};
 use zip::{CompressionMethod, ZipArchive};
 
-use super::{incompatible, invalid, Device, Manifest, FORMAT_VERSION};
+use super::{incompatible, invalid, Device, Manifest, Services, FORMAT_VERSION};
 use crate::plugins::{PluginError, Result};
 
 const MANIFEST: &str = "manifest.json";
@@ -174,6 +174,7 @@ fn read_manifest(bytes: &[u8]) -> Result<Manifest> {
             api,
             json["app"].as_str(),
             json.get("modelProvider").is_some(),
+            json.get("services").is_some(),
         )?;
     }
     if !json["permissions"].is_object()
@@ -186,9 +187,12 @@ fn read_manifest(bytes: &[u8]) -> Result<Manifest> {
         || json
             .get("modelProvider")
             .is_some_and(|model| !model.is_object() || !model["auth"].is_string())
+        || json
+            .get("services")
+            .is_some_and(|services| !Services::named_fields(services))
     {
         return Err(invalid(
-            "请检查插件清单的权限、操作、模型服务和应用版本范围",
+            "请检查插件清单的权限、操作、服务声明和应用版本范围",
         ));
     }
     let manifest: Manifest = serde_json::from_slice(bytes).map_err(bad_json)?;

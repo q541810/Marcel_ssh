@@ -87,31 +87,27 @@ impl PluginManager {
         let ticket = self.execution.start(Uuid::new_v4().to_string(), None)?;
         let db = self.registry.clone();
         blocking(move || {
-            // 并发提交同一个管理页时，等前一个写完再检查修订，避免重复读包和写槽。
-            let _guard = db.key_changes.lock();
-            ticket.check()?;
-            let current = db
-                .current(&id)?
-                .filter(|item| item.revision == revision)
-                .ok_or(PluginError::Conflict)?;
-            current.check_key_access()?;
-            let next = Uuid::new_v4();
-            // 清除无需能读取旧密钥，也无需旧包仍然完好。
-            if let Some(value) = &key {
-                validate_key(value)?;
-                db.package(&id, &revision, false)?;
-            }
-            ticket.check()?;
-            if let Some(value) = &key {
-                db.prepare_key(next, value)?;
-            }
-            let published = db
-                .publish(&id, Some(&revision), Update::ModelKey(next), &[], ticket)
-                .and_then(|value| value.ok_or(PluginError::Storage));
-            if published.is_err() && key.is_some() {
-                db.retire_key(&next.to_string());
-            }
-            published
+            db.with_credential_write(|| {
+                // 并发提交同一个管理页时，等前一个写完再检查修订，避免重复读包和写槽。
+                ticket.check()?;
+                let current = db
+                    .current(&id)?
+                    .filter(|item| item.revision == revision)
+                    .ok_or(PluginError::Conflict)?;
+                current.check_key_access()?;
+                let next = Uuid::new_v4();
+                // 清除无需能读取旧密钥，也无需旧包仍然完好。
+                if let Some(value) = &key {
+                    validate_key(value)?;
+                    db.package(&id, &revision, false)?;
+                }
+                ticket.check()?;
+                if let Some(value) = &key {
+                    db.prepare_key(next, value)?;
+                }
+                db.publish(&id, Some(&revision), Update::ModelKey(next), &[], ticket)?
+                    .ok_or(PluginError::Storage)
+            })
         })
         .await
     }
@@ -129,7 +125,6 @@ impl Registry {
             Ok(())
         })?;
         if vault::set(&SecretSlot::PluginModelKey(next), key).is_err() {
-            self.retire_key(&next.to_string());
             return Err(PluginError::Runtime(
                 "无法保存模型插件密钥，请检查系统密钥链后重试".into(),
             ));
@@ -139,7 +134,7 @@ impl Registry {
 
     /// 在数据库提交并撤销旧会话之后清理。系统暂时不可用时保留待清理的
     /// 修订号，绝不把已提交的停用、卸载或换包误报成失败。
-    pub(super) fn retire_key(&self, revision: &str) {
+    fn retire_key(&self, revision: &str) {
         let unused = self.with_db(|db| {
             Ok(db.query_row(
                 "SELECT EXISTS(SELECT 1 FROM model_key_slots WHERE revision=?1
@@ -159,10 +154,7 @@ impl Registry {
         }
     }
 
-    pub(super) fn retry_key_cleanup(&self) {
-        let Some(_guard) = self.key_changes.try_lock() else {
-            return;
-        };
+    pub(super) fn cleanup_model_keys_locked(&self) {
         let stale = self.with_db(|db| {
             let mut stmt = db.prepare(
                 "SELECT revision FROM model_key_slots EXCEPT SELECT revision FROM plugins",
@@ -181,7 +173,7 @@ impl Registry {
 // 所有插件测试（含阻塞线程、模拟 IPC、模型请求）均使用内存假密钥链。
 // 键是随机修订，测试并行执行时不会互相覆盖。
 #[cfg(test)]
-mod vault {
+pub(super) mod vault {
     use super::{SecretSlot, Zeroizing};
     use parking_lot::Mutex;
     use std::collections::{HashMap, HashSet};
@@ -511,10 +503,17 @@ mod tests {
         assert_eq!(slots(&m), 1);
         let abandoned = Uuid::new_v4();
         {
-            let _guard = m.registry.key_changes.lock();
+            let _guard = m.registry.lock_credentials().unwrap();
             m.registry.prepare_key(abandoned, "unpublished").unwrap();
             m.registry.retry_key_cleanup();
             assert_eq!(slots(&m), 2);
+            let other = PluginManager::new(dir.path());
+            assert_eq!(other.registry.list().unwrap().len(), 1);
+            assert_eq!(slots(&other), 2);
+            assert_eq!(
+                model_key(&abandoned.to_string()).unwrap().as_str(),
+                "unpublished"
+            );
         }
         // 模拟进程在新槽写好、修订尚未切换时退出。
         drop(m);

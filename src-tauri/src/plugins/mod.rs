@@ -1,13 +1,19 @@
 //! 本机插件。只有在用户确认包与权限之后才初始化 WASM，插件不获得 Tauri、
 //! SSH、文件系统或应用状态的句柄。每次调用都绑定具体安装修订，不能由同名新包接手。
+mod accounts;
+mod configure;
 mod credentials;
 mod execution;
 mod manager;
 mod model;
+mod oauth;
 mod package;
 mod registry;
 mod runtime;
+mod storage;
+mod workflow;
 
+pub use configure::ServiceChange;
 pub(crate) use credentials::model_key;
 pub use manager::PluginManager;
 pub(crate) use model::ModelSession;
@@ -15,9 +21,11 @@ pub(crate) use package::{
     identifier as valid_plugin_id, label as valid_label, valid_model_endpoint, MAX_BUFFER_BYTES,
 };
 pub use package::{
-    Action, Device, Manifest, ModelAuth, ModelProvider, Permissions, Release, MAX_PACKAGE_BYTES,
-    MODEL_PROVIDER,
+    AccountSpec, Action, Device, Manifest, ModelAuth, ModelProvider, OAuthSpec, Permissions,
+    Release, ServiceRoute, Services, SettingField, SettingKind, ACCOUNT_USE, MAX_PACKAGE_BYTES,
+    MODEL_PROVIDER, STORAGE_LOCAL,
 };
+pub(crate) use workflow::plugin_http_client;
 
 use serde::{Deserialize, Serialize};
 
@@ -58,8 +66,35 @@ pub struct Installed {
     pub has_model_key: bool,
     /// 有本机凭据记录，但系统密钥链暂时无法确认。仍允许撤销该修订。
     pub model_key_unavailable: bool,
+    /// 仅本机已启用、授权有效的服务插件提供。绝不包含密钥、令牌或系统槽位。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub services: Option<ServiceState>,
     pub previous: Option<Manifest>,
     pub problem: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ServiceState {
+    pub settings: serde_json::Map<String, serde_json::Value>,
+    pub accounts: Vec<AccountInfo>,
+    pub active_account: Option<String>,
+    pub has_data: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AccountInfo {
+    pub id: String,
+    pub label: String,
+    pub needs_login: bool,
+}
+
+/// 只允许宿主在发送已授权的 HTTP 请求时使用，不参与日志或序列化。
+pub(crate) struct AccountCredential {
+    pub header: String,
+    pub prefix: String,
+    pub secret: zeroize::Zeroizing<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -91,3 +126,6 @@ pub struct RunResult {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+pub(crate) use tests::bundle_with as test_plugin_bundle;

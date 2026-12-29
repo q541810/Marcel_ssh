@@ -8,6 +8,7 @@ use crate::error::AppError;
 use crate::llm::manager::LlmManager;
 use crate::llm::openai::ModelInfo;
 use crate::llm::provider::LlmConfig;
+use crate::llm::PluginListRequest;
 use crate::AppState;
 
 /// 单个渠道的密钥链状态（仅布尔，绝不回传密钥本身）。
@@ -213,14 +214,15 @@ pub async fn config_validate_custom_protected_paths(paths: Vec<String>) -> Resul
     Ok(())
 }
 
-/// 取草稿指向的模型列表。普通渠道用自己的凭据访问 /models，模型插件只在本机
-/// 执行模型列表操作。已保存的渠道不允许通过草稿切换类型或改绑另一插件。
+/// 普通渠道用自己的凭据访问 /models，模型插件可通过已授权的路由获取列表。
+/// 已保存的渠道不允许通过草稿切换类型或改绑另一插件。
 #[tauri::command]
 pub async fn llm_list_models(
     state: State<'_, AppState>,
     channel_id: Option<String>,
     base_url: Option<String>,
     api_key: Option<String>,
+    plugin_request: Option<PluginListRequest>,
 ) -> Result<Vec<ModelInfo>, AppError> {
     let saved = match channel_id.as_deref() {
         Some(id) => state
@@ -232,7 +234,16 @@ pub async fn llm_list_models(
             .cloned(),
         None => None,
     };
-    let config = model_list_config(saved.as_ref(), channel_id.as_deref(), base_url, api_key)?;
+    let config = model_list_config(
+        saved.as_ref(),
+        channel_id.as_deref(),
+        base_url,
+        api_key,
+        plugin_request.as_ref(),
+    )?;
+    if let Some(request) = plugin_request {
+        return crate::llm::list_plugin_models_at(config, request).await;
+    }
     LlmManager::new(config)?.list_models().await
 }
 
@@ -241,6 +252,7 @@ fn model_list_config(
     channel_id: Option<&str>,
     base_url: Option<String>,
     api_key: Option<String>,
+    plugin_request: Option<&PluginListRequest>,
 ) -> Result<LlmConfig, AppError> {
     use crate::llm::provider::ProviderType;
     use crate::llm::registry::{is_plugin_url, plugin_channel_id};
@@ -261,6 +273,12 @@ fn model_list_config(
     let plugin = if is_plugin_url(base_url) {
         Some(plugin_channel_id(&raw_url)?)
     } else {
+        // 在任何密钥链读取前拒绝混用插件请求和普通渠道。
+        if plugin_request.is_some() {
+            return Err(AppError::Config(
+                "普通渠道不能使用本机插件的列表请求".into(),
+            ));
+        }
         None
     };
     if let Some(channel) = saved {
@@ -317,6 +335,52 @@ mod tests {
     use tokio::runtime::Runtime;
 
     #[test]
+    fn cancellable_list_request_requires_a_matching_plugin_channel() {
+        let request: PluginListRequest =
+            serde_json::from_str(r#"{"revision":"selected","requestId":"picker"}"#).unwrap();
+        for invalid in [
+            r#"{"revision":"selected"}"#,
+            r#"{"requestId":"picker"}"#,
+            r#"{"revision":"selected","requestId":"picker","endpoint":"https://other.invalid"}"#,
+        ] {
+            assert!(serde_json::from_str::<PluginListRequest>(invalid).is_err());
+        }
+        let plugin = ChannelConfig {
+            id: "saved".into(),
+            api_protocol: "plugin".into(),
+            base_url: "https://marcel-plugin.invalid/bound".into(),
+            ..Default::default()
+        };
+        let http = ChannelConfig {
+            id: "ordinary".into(),
+            base_url: "https://service.example/v1".into(),
+            ..Default::default()
+        };
+        let config = |saved: Option<&ChannelConfig>, url: &str, key: Option<&str>| {
+            model_list_config(
+                saved,
+                saved.map(|channel| channel.id.as_str()),
+                Some(url.to_owned()),
+                key.map(str::to_owned),
+                Some(&request),
+            )
+        };
+        for stored in [Some(&plugin), None] {
+            assert_eq!(
+                config(stored, &plugin.base_url, None)
+                    .unwrap()
+                    .provider_type,
+                ProviderType::Plugin
+            );
+            assert!(config(stored, &plugin.base_url, Some("ordinary")).is_err());
+            assert!(config(stored, &http.base_url, Some("draft")).is_err());
+        }
+        assert!(config(Some(&plugin), "https://marcel-plugin.invalid/other", None).is_err());
+        assert!(config(Some(&http), &plugin.base_url, None).is_err());
+        assert!(config(Some(&http), &http.base_url, Some("draft")).is_err());
+    }
+
+    #[test]
     fn list_models_routes_new_and_saved_plugin_channels_without_a_key() {
         let plugin = ChannelConfig {
             id: "test-local".into(),
@@ -329,15 +393,21 @@ mod tests {
             (None, Some("new-channel")),
             (Some(&plugin), Some(plugin.id.as_str())),
         ] {
-            let cfg = model_list_config(stored, id, Some(plugin.base_url.clone()), None).unwrap();
+            let cfg =
+                model_list_config(stored, id, Some(plugin.base_url.clone()), None, None).unwrap();
             assert_eq!(cfg.provider_type, ProviderType::Plugin);
             assert!(cfg.api_key.is_empty());
             assert!(cfg.extra_headers.is_empty());
             assert_eq!(cfg.base_url.as_deref(), Some(plugin.base_url.as_str()));
         }
         for key in ["sk-******", "ordinary-key"] {
-            let result =
-                model_list_config(None, None, Some(plugin.base_url.clone()), Some(key.into()));
+            let result = model_list_config(
+                None,
+                None,
+                Some(plugin.base_url.clone()),
+                Some(key.into()),
+                None,
+            );
             assert!(matches!(result, Err(AppError::Config(_))));
         }
         let mut settings = AppSettings::default();
@@ -366,8 +436,13 @@ mod tests {
             (&plugin, "https://marcel-plugin.invalid/one/../example"),
             (&plugin, "http://marcel-plugin.invalid/example"),
         ] {
-            let result =
-                model_list_config(Some(stored), Some(&stored.id), Some(draft.into()), None);
+            let result = model_list_config(
+                Some(stored),
+                Some(&stored.id),
+                Some(draft.into()),
+                None,
+                None,
+            );
             assert!(matches!(result, Err(AppError::Config(_))));
         }
         let mut malformed = plugin.clone();
@@ -376,6 +451,7 @@ mod tests {
             Some(&malformed),
             Some(&plugin.id),
             Some(plugin.base_url.clone()),
+            None,
             None,
         )
         .is_err());
@@ -386,12 +462,13 @@ mod tests {
             Some(&http.id),
             Some(" https://new.example/v1 ".into()),
             Some("draft".into()),
+            None,
         )
         .unwrap();
         assert_eq!(cfg.provider_type, ProviderType::OpenAI);
         assert_eq!(cfg.base_url.as_deref(), Some("https://new.example/v1"));
         assert_eq!(cfg.api_key, "draft");
-        assert!(model_list_config(None, Some("removed"), Some(http.base_url), None).is_err());
+        assert!(model_list_config(None, Some("removed"), Some(http.base_url), None, None).is_err());
     }
 
     #[test]

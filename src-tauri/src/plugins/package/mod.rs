@@ -1,7 +1,10 @@
 //! 安装、重启和更新共用同一份清单约束。包解析不执行插件，实际 WASM
 //! 的导入、导出和资源需求还须由 runtime 复核。
 mod archive;
+mod services;
 
+#[cfg(test)]
+mod service_tests;
 #[cfg(test)]
 mod tests;
 
@@ -13,10 +16,17 @@ use serde::{Deserialize, Serialize};
 use crate::plugins::{PluginError, Result};
 
 pub use archive::{digest, parse, Package, MAX_PACKAGE_BYTES};
+pub(crate) use services::valid_account_header;
+pub use services::{AccountSpec, OAuthSpec, ServiceRoute, Services, SettingField, SettingKind};
 
-pub const API_VERSION: &str = "2.1.0";
+pub const API_VERSION: &str = "2.2.0";
 pub const HOST_INFO: &str = "host.info";
 pub const MODEL_PROVIDER: &str = "model.provider";
+pub const ACCOUNT_USE: &str = "account.use";
+pub const STORAGE_LOCAL: &str = "storage.local";
+const NETWORK_PREFIX: &str = "network:";
+// 只描述宿主支持按路由授权。插件必须逐条声明，不能申请通配符。
+const NETWORK_ALL: &str = "network:*";
 pub const MAX_BUFFER_BYTES: usize = 1024 * 1024;
 
 const FORMAT_VERSION: u32 = 1;
@@ -41,6 +51,8 @@ pub struct Manifest {
     pub actions: Vec<Action>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model_provider: Option<ModelProvider>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub services: Option<Services>,
     pub buffer_bytes: u32,
     pub module_sha256: String,
 }
@@ -75,6 +87,7 @@ pub struct ModelProvider {
 pub enum ModelAuth {
     None,
     Bearer,
+    Account,
 }
 
 fn invalid(message: &str) -> PluginError {
@@ -166,7 +179,7 @@ impl Manifest {
             if !granted.insert(key) {
                 return Err(PluginError::Denied("同一项权限不能重复授予".into()));
             }
-            if !Device::CURRENT.permissions.contains(&key.as_str()) {
+            if !Device::CURRENT.supports_permission(key, self) {
                 return Err(PluginError::Denied("当前设备不支持此项权限".into()));
             }
             if !self.permissions.required.contains(key) && !self.permissions.optional.contains(key)
@@ -198,6 +211,7 @@ impl Manifest {
             &self.api,
             self.app.as_deref(),
             self.model_provider.is_some(),
+            self.services.is_some(),
         )?;
         if self.module_sha256.len() != 64
             || !self
@@ -228,17 +242,9 @@ impl Manifest {
         {
             return Err(invalid("请检查插件权限名，必需和可选权限不能重复"));
         }
-        let required = self
+        if !self
             .permissions
-            .required
-            .iter()
-            .any(|p| p == MODEL_PROVIDER);
-        if self.model_provider.is_some() != required
-            || self
-                .permissions
-                .optional
-                .iter()
-                .any(|p| p == MODEL_PROVIDER)
+            .matches_declaration(MODEL_PROVIDER, self.model_provider.is_some())
         {
             return Err(invalid(
                 "提供模型服务须同时声明 modelProvider 和必需权限 model.provider",
@@ -276,6 +282,7 @@ impl Manifest {
                 "插件缓冲区必须为 1 至 {MAX_BUFFER_BYTES} 字节"
             )));
         }
+        self.check_services()?;
 
         if self.runtime != "wasm32-wasip1" {
             return Err(incompatible(
@@ -292,11 +299,19 @@ impl Manifest {
             .permissions
             .required
             .iter()
-            .any(|key| !target.permissions.contains(&key.as_str()))
+            .any(|key| !target.supports_permission(key, self))
         {
             return Err(incompatible("当前设备不支持插件要求的必需权限"));
         }
         Ok(version)
+    }
+}
+
+impl Permissions {
+    /// 绑定特定声明的权限只能出现在必需列表，缺少声明时不能申请。
+    fn matches_declaration(&self, name: &str, declared: bool) -> bool {
+        self.required.iter().any(|p| p == name) == declared
+            && !self.optional.iter().any(|p| p == name)
     }
 }
 
@@ -321,20 +336,45 @@ impl Device<'static> {
         platform: std::env::consts::OS,
         api: API_VERSION,
         app: env!("CARGO_PKG_VERSION"),
-        permissions: &[HOST_INFO, MODEL_PROVIDER],
+        permissions: &[
+            HOST_INFO,
+            MODEL_PROVIDER,
+            ACCOUNT_USE,
+            STORAGE_LOCAL,
+            NETWORK_ALL,
+        ],
     };
 }
 
 impl Device<'_> {
-    fn check_versions(self, api: &str, app: Option<&str>, provider: bool) -> Result<()> {
+    fn supports_permission(self, key: &str, manifest: &Manifest) -> bool {
+        // 旧包可提前列出未知可选权限。宿主升级后不能让它们自动变为可授予。
+        if manifest.services.is_none()
+            && (matches!(key, ACCOUNT_USE | STORAGE_LOCAL) || key.starts_with(NETWORK_PREFIX))
+        {
+            return false;
+        }
+        self.permissions.contains(&key)
+            || (key.starts_with(NETWORK_PREFIX) && self.permissions.contains(&NETWORK_ALL))
+    }
+
+    fn check_versions(
+        self,
+        api: &str,
+        app: Option<&str>,
+        provider: bool,
+        services: bool,
+    ) -> Result<()> {
         let api = VersionReq::parse(api).map_err(|_| invalid("插件接口版本范围无效"))?;
         let app = app
             .map(VersionReq::parse)
             .transpose()
             .map_err(|_| invalid("应用版本范围无效"))?;
-        if !Version::parse(self.api)
-            .is_ok_and(|v| api.matches(&v) && (!provider || v >= Version::new(2, 1, 0)))
-        {
+        if !Version::parse(self.api).is_ok_and(|v| {
+            api.matches(&v)
+                && (!provider || v >= Version::new(2, 1, 0))
+                && (!services || v >= Version::new(2, 2, 0))
+        }) {
             return Err(incompatible(&format!(
                 "插件与当前接口 {} 不兼容，请检查 Marcel 更新或选择兼容的插件版本",
                 self.api

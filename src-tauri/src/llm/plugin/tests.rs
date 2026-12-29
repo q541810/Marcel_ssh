@@ -90,7 +90,7 @@ fn model_output_uses_chat_deltas_text_sink_usage_and_sparse_tools_in_index_order
         output.push(chunk, &tx, Some(sink));
     }
     assert_eq!(output.tool_count(), 2);
-    let message = finish_model(output).unwrap();
+    let message = finish_model(output, &guard).unwrap();
     assert_eq!(message.content, "你好🌏");
     assert_eq!(message.reasoning_content.as_deref(), Some("先检查"));
     assert_eq!(message.finish_reason.as_deref(), Some("tool_calls"));
@@ -114,6 +114,7 @@ fn model_output_uses_chat_deltas_text_sink_usage_and_sparse_tools_in_index_order
 #[test]
 fn incomplete_mixed_or_duplicated_tools_never_dispatch_a_partial_batch() {
     let (tx, _rx) = mpsc::unbounded_channel();
+    let guard = StreamGuard::new(None);
     for tail in [
         tool(1, "", "list", "{}"),
         tool(1, "z", "", "{}"),
@@ -128,18 +129,18 @@ fn incomplete_mixed_or_duplicated_tools_never_dispatch_a_partial_batch() {
             &tx,
             None,
         );
-        assert!(finish_model(output).is_err());
+        assert!(finish_model(output, &guard).is_err());
     }
     for reason in ["length", "content_filter"] {
         let mut output = ChatOutput::default();
         let frame = json!({"choices":[{"delta":{"tool_calls":[tool(0, "a", "read","{}")]},"finish_reason":reason}]});
         output.push(serde_json::from_value(frame).unwrap(), &tx, None);
-        assert!(finish_model(output).is_err());
+        assert!(finish_model(output, &guard).is_err());
     }
     let mut output = ChatOutput::default();
     let missing = json!({"choices":[{"finish_reason":"tool_calls"}]});
     output.push(serde_json::from_value(missing).unwrap(), &tx, None);
-    assert!(finish_model(output).is_err());
+    assert!(finish_model(output, &guard).is_err());
 }
 
 #[test]
@@ -164,7 +165,7 @@ fn guard_rejects_ambiguous_reply_or_interleaved_tool_identity() {
 }
 
 fn guarded() -> StreamGuard {
-    StreamGuard::new(Some(Zeroizing::new("abcabcxyz".into())))
+    StreamGuard::new(Some(bearer(Zeroizing::new("abcabcxyz".into()))))
 }
 
 #[test]
@@ -194,11 +195,120 @@ fn credential_checks_span_frames_even_when_delta_streams_are_interleaved() {
 
 #[test]
 fn short_placeholder_token_only_matches_the_bearer_header() {
-    let mut guard = StreamGuard::new(Some(Zeroizing::new("a".into())));
+    let mut guard = StreamGuard::new(Some(bearer(Zeroizing::new("a".into()))));
     guard.check_input("alpha").unwrap();
+    guard
+        .check_input(r#"{"choices":[{"delta":{"content":"a"}}]}"#)
+        .unwrap();
+    guard
+        .check_input(r#"{"meta":"\u4e2d","choices":[{"delta":{"content":"a"}}]}"#)
+        .unwrap();
     guard.check_chunk(&chunk(json!({"content":"a"}))).unwrap();
+    guard
+        .check_chunk(&chunk(
+            json!({"tool_calls":[tool(0, "id", "demo", r#"{"name":"\u0061"}"#)]}),
+        ))
+        .unwrap();
+    guard.check_arguments(&json!({"name":"a"})).unwrap();
+    assert!(guard.check_arguments(&json!({"name":"Bearer a"})).is_err());
+    assert!(guard.check_input(r#"{"text":"Bearer \u0061"}"#).is_err());
     guard.check_input("Bearer ").unwrap();
     assert!(guard.check_input("a").is_err());
+}
+
+fn account_guard(prefix: &str, secret: &str) -> StreamGuard {
+    StreamGuard::new(Some(AccountCredential {
+        header: "X-Api-Key".into(),
+        prefix: prefix.into(),
+        secret: Zeroizing::new(secret.into()),
+    }))
+}
+
+#[test]
+fn reflected_credentials_are_caught_at_any_split_between_three_events() {
+    for (key, prefix, token) in [
+        ("abc", "", "x-api-key: abc"),
+        ("a", "Token ", "Token a"),
+        ("abcabacacabaca", "", "abcabacacabaca"),
+    ] {
+        for first in 0..token.len() {
+            for second in first..token.len() {
+                let mut guard = account_guard(prefix, key);
+                guard.check_input(&token[..first]).unwrap();
+                guard.check_input(&token[first..second]).unwrap();
+                assert!(guard.check_input(&token[second..]).is_err());
+            }
+        }
+    }
+}
+
+#[test]
+fn stream_guard_checks_custom_headers_and_json_escapes_before_wasm() {
+    let mut guard = account_guard("", "local-test-key");
+    guard.check_input("local-te").unwrap();
+    let error = guard.check_input("st-key").unwrap_err();
+    assert!(!format!("{error:?}").contains("local-test-key"));
+    let escaped = r#"{"meta":[{"token":"local-test-\u006bey"}]}"#;
+    assert!(account_guard("", "local-test-key")
+        .check_input(escaped)
+        .is_err());
+    let duplicated = r#"{"token":"local-test-\u006bey","token":"ignored"}"#;
+    assert!(account_guard("", "local-test-key")
+        .check_input(duplicated)
+        .is_err());
+
+    let mut prefixed = account_guard("Token ", "abc");
+    prefixed.check_input("abc").unwrap();
+    prefixed.check_input("Token a").unwrap();
+    assert!(prefixed.check_input("bc").is_err());
+    let mut bare = account_guard("", "abc");
+    bare.check_input(r#"{"text":"abc is a prefix"}"#).unwrap();
+    bare.check_input("X-Api-Key: a").unwrap();
+    assert!(bare.check_input("bc").is_err());
+    assert!(account_guard("", "abc").check_input("abc").is_err());
+    assert!(account_guard("", "abc")
+        .check_input("x-api-key: abc")
+        .is_err());
+    account_guard("", "abc")
+        .check_input("x-api-key: ABC")
+        .unwrap();
+    assert!(account_guard("", "abc")
+        .check_input(r#"{"x-api-key":"abc"}"#)
+        .is_err());
+}
+
+#[test]
+fn final_tool_check_catches_credentials_only_visible_after_json_decoding() {
+    let mut guard = account_guard("", "local-test-key");
+    let mut output = ChatOutput::default();
+    let (tx, _rx) = mpsc::unbounded_channel();
+    for args in [r#"{"path":"local-test-\u00"#, r#"6bey"}"#] {
+        let frame = chunk(json!({"tool_calls":[tool(0, "id", "demo", args)]}));
+        guard.check_chunk(&frame).unwrap();
+        output.push(frame, &tx, None);
+    }
+    let err = finish_model(output, &guard).unwrap_err();
+    assert!(err.to_string().contains("鉴权信息"));
+    assert!(!format!("{err:?}").contains("local-test-key"));
+}
+
+#[test]
+fn stream_guard_rejects_interleaved_account_key_in_tool_arguments() {
+    let mut guard = account_guard("Private ", "local-test-key");
+    guard
+        .check_chunk(&chunk(json!({
+            "tool_calls":[tool(0,"call-a","run","local-"),tool(1,"call-b","run","test-key")]
+        })))
+        .unwrap();
+    guard
+        .check_chunk(&chunk(json!({"content":"普通字样"})))
+        .unwrap();
+    let error = guard
+        .check_chunk(&chunk(json!({
+            "tool_calls":[tool(0,"call-a","run","test-key")]
+        })))
+        .unwrap_err();
+    assert!(!error.to_string().contains("local-test-key"));
 }
 
 #[tokio::test]
@@ -236,4 +346,127 @@ async fn revocations_cancel_waits_and_late_results_without_hiding_guest_errors()
     })
     .await;
     assert!(matches!(failure, Err(LlmError::Config(message)) if message == "超时"));
+}
+
+fn catalog_bundle(endpoint: &str) -> Vec<u8> {
+    let query = r#"{"http":{"route":"models"}}"#;
+    let answer = r#"{"result":{"data":[{"id":"catalog-model"}]}}"#;
+    let program = format!(
+        r#"(data (i32.const 8192) {query:?})
+           (data (i32.const 16384) {answer:?})
+           (func (export "run") (param i32 i32) (result i32)
+             global.get $count i32.const 48 i32.eq if
+               i32.const 49 global.set $count
+               i32.const 0 i32.const 8192 i32.const {q} memory.copy
+               i32.const {q} return
+             end
+             i32.const 0 i32.const 16384 i32.const {a} memory.copy
+             i32.const {a})"#,
+        q = query.len(),
+        a = answer.len(),
+    );
+    crate::plugins::test_plugin_bundle("test.catalog", "1.0.0", &program, |m| {
+        m["api"] = json!("^2.2");
+        m["actions"] = json!([]);
+        m["permissions"] = json!({"required":["model.provider","network:models"], "optional":[]});
+        m["modelProvider"] = json!({
+            "endpoint":format!("{endpoint}/chat"), "auth":"none",
+            "modelsOp":1, "requestOp":2, "eventOp":3
+        });
+        m["services"] = json!({"routes":[{
+            "id":"models","name":"模型目录","method":"GET","endpoint":format!("{endpoint}/models")
+        }]});
+    })
+}
+
+#[tokio::test]
+async fn closing_model_picker_aborts_the_network_wait_and_next_list_can_finish() {
+    use crate::llm::provider::ProviderType;
+    use std::io::ErrorKind;
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+    use tokio::net::{TcpListener, TcpStream};
+    use tokio::time::timeout;
+
+    async fn accept_query(listener: &TcpListener) -> TcpStream {
+        let (stream, _) = listener.accept().await.unwrap();
+        let mut reader = BufReader::new(stream);
+        let mut line = String::new();
+        reader.read_line(&mut line).await.unwrap();
+        assert_eq!(line, "GET /models HTTP/1.1\r\n");
+        while line != "\r\n" {
+            line.clear();
+            assert_ne!(reader.read_line(&mut line).await.unwrap(), 0);
+        }
+        reader.into_inner()
+    }
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let package = catalog_bundle(&format!("http://{}", listener.local_addr().unwrap()));
+    let dir = tempfile::tempdir().unwrap();
+    let host = PluginManager::new(dir.path());
+    let preview = host
+        .inspect(async { Ok(package.clone()) }, "inspect".into())
+        .await
+        .unwrap();
+    let item = host
+        .install(
+            async { Ok(package) },
+            preview.digest,
+            None,
+            preview.manifest.permissions.required,
+            "install".into(),
+        )
+        .await
+        .unwrap();
+    let query = |revision: &str, request_id: &str| {
+        let config = LlmConfig {
+            provider_type: ProviderType::Plugin,
+            base_url: Some("https://marcel-plugin.invalid/test.catalog".into()),
+            ..LlmConfig::default()
+        };
+        let provider = PluginProvider::with_host(config, host.clone());
+        let request = PluginListRequest {
+            revision: revision.into(),
+            request_id: request_id.into(),
+        };
+        tokio::spawn(async move { provider.list_models_for(Some(request)).await })
+    };
+    let limit = Duration::from_secs(10);
+    assert!(matches!(
+        timeout(limit, query("stale", "wrong"))
+            .await
+            .unwrap()
+            .unwrap(),
+        Err(LlmError::Config(_))
+    ));
+    let first = query(&item.revision, "first");
+    let mut waiting = timeout(limit, accept_query(&listener)).await.unwrap();
+    assert!(host.cancel("first"));
+    assert!(matches!(
+        timeout(limit, first).await.unwrap().unwrap(),
+        Err(LlmError::Cancelled)
+    ));
+    assert!(!host.cancel("first"));
+    // 不向客户端写入任何响应，验证真实连接已被丢弃，不只是前端隐藏了结果。
+    let closed = timeout(limit, waiting.read(&mut [0])).await.unwrap();
+    assert!(
+        matches!(closed, Ok(0))
+            || closed.is_err_and(|e| matches!(
+                e.kind(),
+                ErrorKind::ConnectionReset | ErrorKind::ConnectionAborted
+            ))
+    );
+
+    let retry = query(&item.revision, "second");
+    let mut fresh = timeout(limit, accept_query(&listener)).await.unwrap();
+    fresh
+        .write_all(
+            b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nContent-Type: application/json\r\n\r\n{}",
+        )
+        .await
+        .unwrap();
+    let models = timeout(limit, retry).await.unwrap().unwrap().unwrap();
+    assert_eq!(models[0].id, "catalog-model");
+    assert!(!host.cancel("second"));
+    host.shutdown();
 }

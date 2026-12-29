@@ -178,6 +178,7 @@ fn collect(config: &Path, data: &Path, cache: &Path) -> StorageUsage {
             | QuickCommands
             | Skills
             | PluginRegistry
+            | PluginCredentialsLock
             | McpServers
             | KnownHosts
             | KeyStore => usage.settings += bytes,

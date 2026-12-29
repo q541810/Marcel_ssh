@@ -108,6 +108,8 @@ data_sources! {
     Skills,
     /// 插件安装包、回退版本和本设备授权，不跨设备复制代码或授权。
     PluginRegistry,
+    /// 本机插件凭据写入、替换与回收的跨进程互斥锁，不保存账号或密钥。
+    PluginCredentialsLock,
     /// `mcp_servers.json`：MCP client 的服务器配置。
     McpServers,
     /// `known_hosts.json`：SSH 主机密钥指纹（TOFU）。
@@ -193,7 +195,14 @@ impl DataSourceId {
                 base: BaseDir::Config,
                 rel_path: "plugins-v2.db",
                 kind: File,
-                describe: "本机插件包、先前版本、启用状态与设备授权",
+                describe: "本机插件包、先前版本、设备授权、账号信息与插件数据",
+            },
+            DataSourceId::PluginCredentialsLock => SourceSpec {
+                tier: Local,
+                base: BaseDir::Config,
+                rel_path: "plugin-credentials.lock",
+                kind: File,
+                describe: "插件凭据跨进程写入与回收锁（空文件）",
             },
             DataSourceId::McpServers => SourceSpec {
                 tier: Config,
@@ -351,6 +360,7 @@ impl DataSourceId {
             DataSourceId::KnownHosts => Some("knownHosts"),
             DataSourceId::ChannelSettingsLock
             | DataSourceId::PluginRegistry
+            | DataSourceId::PluginCredentialsLock
             | DataSourceId::TavilySearchMigration
             | DataSourceId::KeyStore
             | DataSourceId::Conversations

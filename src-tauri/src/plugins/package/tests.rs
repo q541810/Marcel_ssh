@@ -7,7 +7,7 @@ use super::*;
 
 const MODULE: &[u8] = b"\0asm\x01\0\0\0";
 
-fn manifest() -> Manifest {
+pub(super) fn manifest() -> Manifest {
     serde_json::from_value(json!({
         "formatVersion": 1,
         "id": "demo.echo",
@@ -35,7 +35,7 @@ fn zip(entries: &[(&str, &[u8])], method: CompressionMethod) -> Vec<u8> {
     writer.finish().unwrap().into_inner()
 }
 
-fn archive(json: &[u8]) -> Vec<u8> {
+pub(super) fn archive(json: &[u8]) -> Vec<u8> {
     zip(
         &[("manifest.json", json), ("plugin.wasm", MODULE)],
         CompressionMethod::Deflated,
@@ -330,7 +330,7 @@ fn required_optional_undeclared_and_duplicate_grants_do_not_interchange() {
     assert!(matches!(m.check(), Err(PluginError::Incompatible(_))));
 }
 
-fn provider_manifest() -> Manifest {
+pub(super) fn provider_manifest() -> Manifest {
     let mut m = manifest();
     m.permissions.required.push(MODEL_PROVIDER.into());
     m.model_provider = Some(ModelProvider {
