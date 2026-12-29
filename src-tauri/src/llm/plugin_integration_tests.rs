@@ -2,6 +2,9 @@
 use super::manager::LlmManager;
 use super::registry::{ChannelConfig, LlmRegistry, ModelEntry};
 
+#[cfg(target_os = "windows")]
+mod accounts;
+
 fn registry() -> LlmRegistry {
     let mut reg = LlmRegistry::default();
     reg.channels.push(ChannelConfig {

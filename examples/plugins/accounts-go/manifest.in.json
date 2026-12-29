@@ -1,0 +1,59 @@
+{
+  "formatVersion": 1,
+  "id": "example.accounts-go",
+  "name": "Go 账号与额度示例",
+  "version": "1.0.0",
+  "description": "连接本机模拟服务，登录后列出模型、对话和查询剩余额度。仅供测试，请勿使用真实账号。",
+  "api": "^2.2",
+  "runtime": "wasm32-wasip1",
+  "platforms": ["windows", "android"],
+  "permissions": {
+    "required": ["model.provider", "account.use", "network:models"],
+    "optional": ["network:quota", "storage.local"]
+  },
+  "services": {
+    "accounts": {
+      "header": "X-Api-Key",
+      "prefix": "",
+      "oauth": {
+        "authorizationEndpoint": "http://127.0.0.1:18189/authorize",
+        "tokenEndpoint": "http://127.0.0.1:18189/token",
+        "clientId": "marcel-public",
+        "scopes": ["models"]
+      }
+    },
+    "routes": [
+      {
+        "id": "models",
+        "name": "模型目录",
+        "endpoint": "http://127.0.0.1:18189/models",
+        "method": "GET",
+        "useAccount": true
+      },
+      {
+        "id": "quota",
+        "name": "查询余额",
+        "endpoint": "http://127.0.0.1:18189/quota",
+        "method": "POST",
+        "useAccount": true
+      }
+    ],
+    "settings": [
+      { "id": "nickname", "label": "昵称", "kind": "text", "default": "" },
+      { "id": "details", "label": "显示查询详情", "kind": "toggle", "default": true },
+      { "id": "region", "label": "区域", "kind": "select", "options": ["east", "west"], "default": "east" }
+    ]
+  },
+  "actions": [
+    { "id": "quota", "name": "查看余额", "op": 4 },
+    { "id": "history", "name": "上次查询结果", "op": 5 }
+  ],
+  "modelProvider": {
+    "endpoint": "http://127.0.0.1:18189/v1/chat/completions",
+    "auth": "account",
+    "modelsOp": 1,
+    "requestOp": 2,
+    "eventOp": 3
+  },
+  "bufferBytes": 1048576
+}

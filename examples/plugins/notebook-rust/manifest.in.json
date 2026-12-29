@@ -1,0 +1,23 @@
+{
+  "formatVersion": 1,
+  "id": "example.notebook-rust",
+  "name": "离线便签",
+  "version": "1.0.0",
+  "description": "工作、生活各留一张便签。在插件设置里切换页，内容仅保存在本机。",
+  "api": "^2.2",
+  "runtime": "wasm32-wasip1",
+  "platforms": ["windows", "android"],
+  "permissions": { "required": ["storage.local"], "optional": [] },
+  "services": {
+    "settings": [
+      { "id": "page", "label": "便签页", "kind": "select", "options": ["工作", "生活"], "default": "工作" },
+      { "id": "title", "label": "写入时添加的标题（可选）", "kind": "text", "default": "" }
+    ]
+  },
+  "actions": [
+    { "id": "write", "name": "写入便签（覆盖本页）", "op": 1 },
+    { "id": "read", "name": "读取本页便签", "op": 2 },
+    { "id": "delete", "name": "删除本页便签", "op": 3 }
+  ],
+  "bufferBytes": 1048576
+}

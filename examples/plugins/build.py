@@ -6,6 +6,7 @@ import ipaddress
 import json
 import os
 from pathlib import Path
+from shutil import copyfile
 import subprocess
 from tempfile import TemporaryDirectory
 from urllib.parse import urlsplit
@@ -13,8 +14,8 @@ from zipfile import ZIP_DEFLATED, ZipFile, ZipInfo
 
 
 ROOT = Path(__file__).resolve().parent
-OUT = ROOT.parents[1] / "scratch" / "v2-p1" / "samples"
-PROVIDER_OUT = ROOT.parents[1] / "scratch" / "v2-p2"
+SCRATCH = ROOT.parents[1] / "scratch"
+OUT = SCRATCH / "v2-p1" / "samples"
 
 
 def build_go(source, target, test, model=None):
@@ -48,6 +49,18 @@ def build_rust(source, target, test):
     )
 
 
+def build_notebook(source, target, test):
+    artifacts = target.parent / "notebook-target"
+    flags = ["--locked", "--target-dir", artifacts, "--jobs", "2"]
+    if test:
+        subprocess.run(["cargo", "test", *flags], cwd=source, check=True)
+    subprocess.run(
+        ["cargo", "build", *flags, "--release", "--target", "wasm32-wasip1"],
+        cwd=source, check=True,
+    )
+    copyfile(artifacts / "wasm32-wasip1" / "release" / "notebook_rust.wasm", target)
+
+
 def package(manifest, wasm, output):
     manifest = dict(manifest, moduleSha256=hashlib.sha256(wasm).hexdigest())
     metadata = json.dumps(manifest, ensure_ascii=False, indent=2).encode("utf-8")
@@ -75,7 +88,13 @@ def endpoint(value):
 
 
 if __name__ == "__main__":
-    builders = {"model-go": build_go, "memory-rust": build_rust, "provider-go": build_go}
+    builders = {
+        "model-go": (build_go, OUT),
+        "memory-rust": (build_rust, OUT),
+        "provider-go": (build_go, SCRATCH / "v2-p2"),
+        "accounts-go": (build_go, SCRATCH / "v2-p3"),
+        "notebook-rust": (build_notebook, SCRATCH / "v2-p3"),
+    }
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("example", choices=builders, nargs="?")
     parser.add_argument("--test", action="store_true", help="打包前运行本机单元测试")
@@ -92,7 +111,7 @@ if __name__ == "__main__":
         parser.error("请填写非空的模型名称，不含首尾空白或控制字符")
     for name in [args.example] if args.example else builders:
         directory = ROOT / name
-        output = PROVIDER_OUT if name == "provider-go" else OUT
+        build, output = builders[name]
         output.mkdir(parents=True, exist_ok=True)
         stem = name + ("-custom" if custom else "")
         module = output / f"{stem}.wasm"
@@ -104,5 +123,5 @@ if __name__ == "__main__":
                 template["modelProvider"]["auth"] = args.auth
             build_go(directory, module, args.test, args.model)
         else:
-            builders[name](directory, module, args.test)
+            build(directory, module, args.test)
         package(template, module.read_bytes(), output / f"{stem}.marcel-plugin")

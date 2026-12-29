@@ -6,6 +6,8 @@ import (
 	"strings"
 	"unicode/utf8"
 	"unsafe"
+
+	"example.com/marcel/provider/chat"
 )
 
 // 构建时可用 --model 更改本地列出的模型。实际请求使用用户在 Marcel 中选择的名称。
@@ -33,7 +35,7 @@ func run(op, n uint32) int32 {
 	case 2:
 		out = request(in)
 	case 3:
-		out = event(in)
+		out = chat.Event(in)
 	}
 	if len(out) == 0 || len(out) > len(buffer) {
 		return -1
@@ -74,23 +76,4 @@ func encode(fields map[string]json.RawMessage) []byte {
 		return nil
 	}
 	return bytes.TrimSpace(out.Bytes())
-}
-
-// Marcel 已经切好 SSE 事件。不能在 finish_reason 处收尾，后面可能还有用量帧。
-func event(in []byte) []byte {
-	data := bytes.TrimSpace(in)
-	if bytes.Equal(data, []byte("[DONE]")) {
-		return []byte(`{"done":true}`)
-	}
-	var frame struct {
-		Choices []json.RawMessage `json:"choices"`
-		Error   json.RawMessage   `json:"error"`
-	}
-	if json.Unmarshal(data, &frame) != nil || frame.Choices == nil ||
-		(frame.Error != nil && !bytes.Equal(frame.Error, []byte("null"))) {
-		return nil
-	}
-	// 保留中文、思考、工具参数片段和 usage。各片段由 Marcel 按顺序合并。
-	out := append([]byte(`{"chunks":[`), data...)
-	return append(out, ']', '}')
 }

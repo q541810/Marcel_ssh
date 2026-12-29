@@ -1,12 +1,14 @@
 # 本机插件示例
 
-每个示例都能把同一份文件导入 Windows 和 Android。手机只需要 Marcel 和插件包。构建、单元测试和列出示例模型都在本机完成。
+每个示例都能把同一份文件导入 Windows 和 Android。手机运行插件只需要 Marcel 和插件包。构建和单元测试都在本机完成。登录、获取在线模型列表和对话还需要相应服务可用。
 
 | 示例 | 使用位置 | 需要联网吗 |
 | --- | --- | --- |
 | [Go 请求示例](model-go/main.go) | 本机插件 → 试运行 | 无需联网，只生成请求文本 |
 | [Rust 临时记忆](memory-rust/lib.rs) | 本机插件 → 试运行 | 无需联网，检索当前实例里的笔记 |
 | [Go 模型渠道](provider-go/main.go) | 模型 → 添加渠道 | 发送对话时由 Marcel 访问指定服务，可能计费 |
+| [Go 账号与额度](accounts-go/main.go) | 本机插件 → 插件设置、试运行，以及模型 → 添加渠道 | 登录、列模型、查额度和对话访问本机模拟服务。读取上次结果无需联网 |
+| [Rust 离线便签](notebook-rust/lib.rs) | 本机插件 → 插件设置、试运行 | 无需联网，重启 Marcel 后仍可读取本机便签 |
 
 ## 构建
 
@@ -17,6 +19,7 @@
 ```sh
 python examples/plugins/build.py model-go --test
 python examples/plugins/build.py provider-go --test
+python examples/plugins/build.py accounts-go --test
 ```
 
 **Rust 稳定版**
@@ -24,11 +27,14 @@ python examples/plugins/build.py provider-go --test
 ```sh
 rustup target add wasm32-wasip1
 python examples/plugins/build.py memory-rust --test
+python examples/plugins/build.py notebook-rust --test
 ```
+
+`memory-rust` 直接用 rustc 编译。`notebook-rust` 使用 Cargo 和独立的 [Cargo.lock](notebook-rust/Cargo.lock) 构建，首次构建可能需要下载 `serde_json` 等依赖。运行插件时无需安装 Rust 或连接服务。
 
 两个工具链都已安装时，运行 `python examples/plugins/build.py --test` 即可构建全部示例。`--test` 会先执行对应的本机单元测试。若系统使用 `python3` 命令，请相应替换。
 
-`model-go` 和 `memory-rust` 输出到 `scratch/v2-p1/samples/`，`provider-go` 输出到 `scratch/v2-p2/`。把需要的 `.marcel-plugin` 文件复制到手机即可。若文件选择器只显示 ZIP，可以将后缀改成 `.zip`，无需解压。
+`model-go` 和 `memory-rust` 输出到 `scratch/v2-p1/samples/`，`provider-go` 输出到 `scratch/v2-p2/`，`accounts-go` 和 `notebook-rust` 输出到 `scratch/v2-p3/`。把需要的 `.marcel-plugin` 文件复制到手机即可。若文件选择器只显示 ZIP，可以将后缀改成 `.zip`，无需解压。
 
 ## 离线试运行
 
@@ -42,12 +48,28 @@ python examples/plugins/build.py memory-rust --test
 | Rust | 按关键词检索 | 周三          | 找到刚才写入的内容                                   |
 | Rust | 查看运行环境 | 留空          | 拒绝可选权限时提示未授权，允许后返回平台、架构及版本 |
 
-Rust 示例把笔记保存在当前 WASM 实例中。请在写入后立即检索，空关键词会列出全部笔记。修改授权、停用、重启或回收实例会清空这些临时数据。写入和检索均无需授予 `host.info`。
+`memory-rust` 把笔记保存在当前 WASM 实例中。请在写入后立即检索，空关键词会列出全部笔记。修改授权、停用、重启或回收实例会清空这些临时数据。写入和检索均无需授予 `host.info`。
 
-在 Windows 上构建完两个离线示例后，还可以用 Marcel 的实际运行环境自动检查这两份包的安装、调用、中文传递、授权和状态清理。测试使用临时目录，不会改动已安装的插件。
+在 Windows 上构建完 `model-go` 和 `memory-rust` 后，还可以用 Marcel 的实际运行环境自动检查这两份包的安装、调用、中文传递、授权和状态清理。测试使用临时目录，不会改动已安装的插件。
 
 ```sh
 cargo test --manifest-path src-tauri/Cargo.toml --lib real_wasi_examples_through_plugin_manager -- --ignored
+```
+
+## 分页保存离线便签
+
+需要支持插件接口 2.2 的 Marcel。导入 `scratch/v2-p3/notebook-rust.marcel-plugin`，只需授权本机存储。每页保存一张便签，只在这台设备上使用。请勿填入密码或其他机密。
+
+1. 打开「离线便签 → 插件设置」，选择「工作」，标题可填「本周安排」，点「保存设置」。
+2. 在下方的「插件操作」里选择「写入便签（覆盖本页）」，输入两行正文，例如「周三开会 📅」和「带上会议记录」，点「运行」。再次写入会替换本页原有内容，空白输入不会覆盖。
+3. 把便签页切换到「生活」，清空标题并保存设置。选择「读取本页便签」，留空运行，首次会提示暂无便签。可在这里写入购物清单。
+4. 重启 Marcel，切回「工作」并保存设置，再读本页。应显示写入时的标题与两行正文。标题设置影响之后的写入，修改它不会改动已有便签。
+5. 「删除本页便签」只清空已保存设置中选中的页。「插件设置 → 清除数据」或卸载会清空全部便签。更换插件包后，数据按包的文件摘要隔离。
+
+在 Windows 上构建示例后，可以让 Marcel 在临时目录实际安装插件并验证换页、重启读取、删除和停用。
+
+```sh
+cargo test --manifest-path src-tauri/Cargo.toml --lib notebook_rust_over_restart -- --ignored
 ```
 
 ## 接入模型渠道
@@ -76,6 +98,36 @@ cargo test --manifest-path src-tauri/Cargo.toml --lib model_channel_go_plugin_ov
 ```
 
 示例保留消息、模型名和工具定义，开启 `stream` 与 `stream_options.include_usage`。服务应发送 Chat Completions 格式的 SSE 增量，再用 `data: [DONE]` 收尾。插件会保留工具参数片段与最后的用量帧。仅收到 `finish_reason` 就断开仍视为未完成。单个请求或事件连同转换结果各自须能放入 1 MiB 缓冲区。
+
+## 登录账号、查询额度与保存结果
+
+`accounts-go` 需要支持插件接口 2.2 的 Marcel。[清单](accounts-go/manifest.in.json)默认只访问设备自身的 `127.0.0.1:18189`。包里没有服务端，请勿在测试页面输入真实账号信息。没有启动模拟服务时，登录会失败。普通网络服务请使用 HTTPS 地址。
+
+只想验证示例时，在 Windows 构建示例后运行下面的集成测试。测试会临时占用本机 18189 端口，结束后释放。
+
+```sh
+python examples/plugins/build.py accounts-go --test
+cargo test --manifest-path src-tauri/Cargo.toml --locked --lib accounts_go_over_loopback -- --ignored --test-threads=1
+```
+
+如果已有兼容的测试服务，也可手动体验。
+
+1. 导入 `accounts-go.marcel-plugin` 并核对账号授权页、令牌地址、模型目录、对话地址与可选的查询余额地址。要试完整流程，请同时允许查询余额与本机存储。
+2. 从本机插件的「插件设置」添加账号，填写本机别名，并在浏览器中授权。Marcel 使用授权码和 PKCE 登录，向资源接口添加 `X-Api-Key` 头。插件只接收本机账号标识。换账号后，下一次查询和对话使用新账号。
+3. 在「试运行」选择「查看余额」，输入框留空即可。切换区域会改变下次查询的参数，昵称和显示详情只影响本机结果。拒绝查询余额权限后不会请求此接口。拒绝本机存储时仍可查额度，但无法查看历史。
+4. 重启 Marcel，运行「上次查询结果」。该操作只读取当前账号上次的额度、区域与累计查询次数。切到没有查询过的账号，会提示无记录。
+5. 在「设置 → 模型」添加本机插件渠道，选择「Go 账号与额度示例」并获取模型。选择测试模型后保存，再从 Agent 中发送消息。
+
+### 对接自己的服务
+
+| 接口 | 示例约定 |
+| --- | --- |
+| `/authorize`、`/token` | OAuth 公共客户端 `marcel-public`，作用域 `models`，支持 PKCE S256 和动态回环地址 `http://127.0.0.1:<端口>/oauth/callback` |
+| `GET /models` | 返回 `{"data":[{"id":"marcel-test"}]}`，插件仅保留模型标识 |
+| `POST /quota` | 请求 `{"region":"east"}` 或 `{"region":"west"}`，返回 `{"remaining":42}`。示例只使用非负整数额度 |
+| `POST /v1/chat/completions` | 使用上面的流式 Chat Completions 约定 |
+
+替换清单中的地址、客户端标识、作用域和鉴权头后重新构建。请勿填入客户端机密或用户凭据。查看[查询实现](accounts-go/quota.go)可了解如何用同一操作接收 HTTP 与存储结果。账号示例的模型服务兼容 Chat Completions，准备请求时返回 `{"useOriginalRequest":true}`，由 Marcel 复用原请求。需要改写请求体时可参考[独立模型示例](provider-go/main.go)并将转换好的对象放入 `result`。两个示例复用[流式事件转换](provider-go/chat/chat.go)。单独复制账号示例源码时，请保留相邻的 `provider-go` 目录，或修改 [go.mod](accounts-go/go.mod) 的本地路径。分发时只需一个插件包。
 
 ## 修改示例
 
