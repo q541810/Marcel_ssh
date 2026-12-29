@@ -11,6 +11,7 @@ import { PartialStringFields, createJsonStreamTracker, feedJsonChunk, isJsonComp
 import { isHandBackTool, toolPartialPreview, type PartialPreviewSpec } from '@/lib/toolCatalog';
 import { normalizeDisposition } from '@/lib/disposition';
 import { appendOutput, type StreamOutput } from '@/lib/liveOutputSegments';
+import { formatAgentStreamError } from '@/lib/errors';
 import { estimateTextTokens } from '@/lib/tokenUsage';
 import { hasAssistantContent, isTurnStart } from '@/lib/agentTurnFold';
 import { useConversationStore } from './conversationStore';
@@ -964,7 +965,7 @@ export function handleError(
       {
         id: crypto.randomUUID(),
         role: 'system',
-        content: `LLM 错误：${errEv.message}`,
+        content: formatAgentStreamError(errEv.message),
         timestamp: new Date().toISOString(),
       },
     ];

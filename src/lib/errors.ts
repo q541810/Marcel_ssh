@@ -18,6 +18,16 @@ export function getErrorMessage(err: unknown): string {
   }
 }
 
+/** Agent 终态流事件只传一条字符串，可能同时带 AppError 和模型错误的标题。
+ * 仅去掉开头的外层标题，服务端状态码、正文和换行原样保留。 */
+export function formatAgentStreamError(message: string): string {
+  if (message.startsWith('Config error: ')) return `配置错误：${message.slice('Config error: '.length)}`;
+  const detail = message.replace(/^LLM error: /, '');
+  return detail.startsWith('LLM ') || detail.startsWith('模型服务')
+    ? detail
+    : `LLM 错误：${detail}`;
+}
+
 export interface ParsedAppError {
   kind: string;
   message: string;

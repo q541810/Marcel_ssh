@@ -627,6 +627,18 @@ describe('agentStreamHandlers', () => {
   });
 
   describe('handleError', () => {
+    it.each([
+      ['LLM error: LLM 网络连接失败: 模型流在插件确认结束前断开', 'LLM 网络连接失败: 模型流在插件确认结束前断开'],
+      ['LLM error: LLM 返回错误 429: server said LLM error: busy', 'LLM 返回错误 429: server said LLM error: busy'],
+      ['LLM error: 模型服务在响应途中报错 [quota]: 无余额', '模型服务在响应途中报错 [quota]: 无余额'],
+      ['Config error: 请先设置插件密钥', '配置错误：请先设置插件密钥'],
+      ['网络中断', 'LLM 错误：网络中断'],
+    ])('终态错误只保留一层标题并保留原始原因 %s', (message, expected) => {
+      const handler = mockHandler({ [convId]: [] });
+      handleError(handler, taskId, convId, 'loading-err', { type: 'error', message });
+      expect(handler._messages[convId]).toMatchObject([{ role: 'system', content: expected }]);
+    });
+
     it('把尾回合标成 failed —— 出错停的回合不折叠（错误提示不会被折叠吞掉）', () => {
       useConversationStore.setState({
         messages: {
