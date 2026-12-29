@@ -1,13 +1,15 @@
-//! LLM 请求的 HTTP 传输层：所有协议（chat/completions、responses）共用的
+//! LLM 请求的 HTTP 传输层：所有协议（chat/completions、responses、本机插件）共用的
 //! HTTP 客户端、鉴权与自定义请求头、首字超时、按行切 SSE、`/models` 列表。
 //!
 //! 协议适配器只管「请求体长什么样、流式事件怎么翻译」，发请求这件事只在这里。
+use std::borrow::Cow;
 use std::time::Duration;
 
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue, AUTHORIZATION, CONTENT_TYPE};
 use serde::{Deserialize, Serialize};
+use zeroize::Zeroizing;
 
-use crate::llm::error::{format_reqwest_error, LlmError};
+use crate::llm::error::{format_reqwest_error, is_context_overflow_error, LlmError};
 use crate::llm::provider::LlmConfig;
 
 /// 一个模型可用的服务接入点：持有配置与连接池。两种协议各建一个，互不共享状态。
@@ -53,14 +55,63 @@ impl LlmHttp {
     }
 
     pub(super) fn build_headers(&self) -> Result<HeaderMap, LlmError> {
-        let mut headers = HeaderMap::new();
-        headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
-        let auth = format!("Bearer {}", self.config.api_key);
-        let auth_header = HeaderValue::from_str(&auth)
-            .map_err(|e| LlmError::Config(format!("API key 含非法字符: {}", e)))?;
-        headers.insert(AUTHORIZATION, auth_header);
+        let mut headers = json_headers(Some(&self.config.api_key))?;
         apply_extra_headers(&mut headers, &self.config.extra_headers);
         Ok(headers)
+    }
+
+    /// 模型插件只能转换 JSON。目的地址来自已授权的清单，鉴权由宿主按修订填入。
+    /// 不继承普通渠道的任何请求头，也不允许通过跳转将会话转交给另一个地址。
+    pub(crate) async fn post_plugin_stream(
+        url: &str,
+        key: Option<&str>,
+        body_bytes: Vec<u8>,
+        timeout: Duration,
+    ) -> Result<reqwest::Response, LlmError> {
+        if !crate::plugins::valid_model_endpoint(url) {
+            return Err(LlmError::Config("模型插件的服务地址无效".into()));
+        }
+        if key.is_some_and(|value| value.trim().is_empty()) {
+            return Err(LlmError::Config("请先在本机插件中设置密钥".into()));
+        }
+        let mut builder = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .retry(reqwest::retry::never());
+        // 清单只允许回环 IP 使用明文 HTTP。不能让系统代理收到本机请求。
+        if url
+            .get(..5)
+            .is_some_and(|s| s.eq_ignore_ascii_case("http:"))
+        {
+            builder = builder.no_proxy();
+        }
+        let client = builder
+            .build()
+            .map_err(|_| LlmError::Config("模型插件的 HTTP 客户端初始化失败".into()))?;
+        let mut response =
+            post_until_headers(&client, url, json_headers(key)?, body_bytes, timeout)
+                .await
+                .map_err(|_| LlmError::Timeout {
+                    detail: format!("首字超时（{}s 内未收到模型响应）", timeout.as_secs()),
+                })?
+                .map_err(|_| LlmError::Network("无法连接模型插件指定的服务".into()))?;
+        let status = response.status();
+        if !status.is_success() {
+            // 服务可能回显密钥和输入。只能交回状态码和宿主固定文案。
+            let reason = match status.as_u16() {
+                300..=399 => "模型插件不允许重定向，请使用服务的最终地址",
+                400 | 413 | 422 if plugin_context_overflow(&mut response, timeout).await => {
+                    "模型输入超出上下文窗口（context_length_exceeded）"
+                }
+                401 | 403 => "模型服务拒绝访问，请检查本机插件的密钥与账号权限",
+                429 => "模型服务请求过于频繁或额度不足",
+                _ => "模型服务未接受本次请求",
+            };
+            return Err(LlmError::HttpStatus {
+                status: status.as_u16(),
+                body: reason.into(),
+            });
+        }
+        Ok(response)
     }
 
     /// POST 请求体并等到响应头返回。**不覆盖 body**：流式响应体不受这里的时间限制。
@@ -87,17 +138,12 @@ impl LlmHttp {
             messages_len
         );
 
-        let first_byte_timeout = self.first_byte_timeout();
-
-        // 只包「等响应头」这一段——reqwest 的逐请求 .timeout() 会连 body 一起覆盖，
-        // 这里必须用 tokio timeout 把 .send() 单独圈住，流式 body 不受限。
-        let sent = tokio::time::timeout(
-            first_byte_timeout,
-            self.client
-                .post(url)
-                .headers(self.build_headers()?)
-                .body(body_bytes)
-                .send(),
+        let sent = post_until_headers(
+            &self.client,
+            url,
+            self.build_headers()?,
+            body_bytes,
+            self.first_byte_timeout(),
         )
         .await;
 
@@ -163,19 +209,71 @@ impl LlmHttp {
             .await
             .map_err(|e| LlmError::ParseError(format!("解析模型列表响应失败: {}", e)))?;
 
-        let models: Vec<ModelInfo> = resp
-            .data
-            .into_iter()
-            .map(|entry| ModelInfo {
-                id: entry.id,
-                owned_by: entry.owned_by,
-                created: entry.created,
-            })
-            .collect();
+        let models = resp.into_models();
 
         log::info!("LLM 列出模型: 获取到 {} 个模型", models.len());
         Ok(models)
     }
+}
+
+const PLUGIN_ERROR_LIMIT: usize = 16 * 1024;
+
+/// 脱敏前保留 Agent 自动压缩所需的信号。整个探测共用一段短时限，读取失败、
+/// 超时或超出预算均按原 HTTP 错误处理，不把服务端的原文或底层错误传出去。
+async fn plugin_context_overflow(response: &mut reqwest::Response, timeout: Duration) -> bool {
+    tokio::time::timeout(timeout.min(Duration::from_secs(1)), async {
+        let mut body = Zeroizing::new(Vec::with_capacity(PLUGIN_ERROR_LIMIT));
+        loop {
+            match response.chunk().await {
+                Ok(Some(part)) if part.len() <= PLUGIN_ERROR_LIMIT - body.len() => {
+                    body.extend_from_slice(&part);
+                }
+                Ok(None) => break,
+                _ => return false,
+            }
+        }
+        // 结构化错误只检查服务端的错误字段，避免回显的用户输入误触发压缩。
+        if let Ok(value) = serde_json::from_slice::<serde_json::Value>(&body) {
+            [&value, &value["error"]].into_iter().any(|err| {
+                err.as_str().is_some_and(is_context_overflow_error)
+                    || ["code", "type", "message", "detail"]
+                        .into_iter()
+                        .any(|key| err[key].as_str().is_some_and(is_context_overflow_error))
+            })
+        } else {
+            std::str::from_utf8(&body).is_ok_and(is_context_overflow_error)
+        }
+    })
+    .await
+    .unwrap_or(false)
+}
+
+fn json_headers(key: Option<&str>) -> Result<HeaderMap, LlmError> {
+    let mut headers = HeaderMap::new();
+    headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+    if let Some(key) = key {
+        let auth = Zeroizing::new(format!("Bearer {key}"));
+        let mut header = HeaderValue::from_str(&auth)
+            .map_err(|e| LlmError::Config(format!("API key 含非法字符: {}", e)))?;
+        header.set_sensitive(true);
+        headers.insert(AUTHORIZATION, header);
+    }
+    Ok(headers)
+}
+
+/// 只限制等待响应头，不设置会覆盖整个流式响应的 reqwest 总超时。
+async fn post_until_headers(
+    client: &reqwest::Client,
+    url: &str,
+    headers: HeaderMap,
+    body_bytes: Vec<u8>,
+    timeout: Duration,
+) -> Result<reqwest::Result<reqwest::Response>, tokio::time::error::Elapsed> {
+    tokio::time::timeout(
+        timeout,
+        client.post(url).headers(headers).body(body_bytes).send(),
+    )
+    .await
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -200,6 +298,35 @@ struct ModelEntry {
     owned_by: Option<String>,
     #[serde(default)]
     created: Option<i64>,
+}
+
+impl ModelsResponse {
+    fn into_models(self) -> Vec<ModelInfo> {
+        self.data
+            .into_iter()
+            .map(|entry| ModelInfo {
+                id: entry.id,
+                owned_by: entry.owned_by,
+                created: entry.created,
+            })
+            .collect()
+    }
+}
+
+/// 模型列表由本机 WASM 返回，不能把解析错误中夹带的原文送到前端。
+pub(crate) fn parse_plugin_models(raw: &str) -> Result<Vec<ModelInfo>, LlmError> {
+    let response: ModelsResponse = serde_json::from_str(raw)
+        .map_err(|_| LlmError::ParseError("模型插件返回的列表格式无效".into()))?;
+    let mut ids = std::collections::HashSet::new();
+    for entry in &response.data {
+        let id = entry.id.as_str();
+        if id.trim() != id || !crate::plugins::valid_label(id) || !ids.insert(id) {
+            return Err(LlmError::ParseError(
+                "模型插件返回的模型标识无效或重复".into(),
+            ));
+        }
+    }
+    Ok(response.into_models())
 }
 
 /// 渠道自定义请求头并入请求。`insert` 语义：同名覆盖上一次的值，不会多出一条。
@@ -268,34 +395,294 @@ async fn read_error_body(response: reqwest::Response) -> String {
 /// （UTF-8 多字节序列的续字节均 ≥ 0x80，不可能含 `0x0A`），
 /// 只对完整行做解码，尾部半截字符留到下一 chunk。
 pub(crate) fn take_sse_lines(buffer: &mut Vec<u8>, chunk: &[u8]) -> Vec<String> {
-    let mut lines = Vec::new();
-    // 完成帧可能含整段工具参数。只扫描新字节，避免每次都从长行开头重找换行。
+    sse_lines(buffer, chunk)
+        .map(|line| match line {
+            Cow::Borrowed(bytes) => String::from_utf8_lossy(bytes).into_owned(),
+            Cow::Owned(bytes) => String::from_utf8(bytes)
+                .unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned()),
+        })
+        .collect()
+}
+
+/// 插件接收严格 UTF-8。拼接之前检查长行，即使服务一直不发换行也不会无限累积。
+pub(crate) fn take_plugin_sse_lines(
+    buffer: &mut Vec<u8>,
+    chunk: &[u8],
+) -> Result<Vec<String>, LlmError> {
+    const LIMIT: usize = crate::plugins::MAX_BUFFER_BYTES + b"data: ".len();
+    let mut pending = buffer.len();
     for part in chunk.split_inclusive(|&b| b == b'\n') {
-        let Some(line) = part.strip_suffix(b"\n") else {
-            buffer.extend_from_slice(part);
-            break;
-        };
-        if buffer.is_empty() {
-            let line = line.strip_suffix(b"\r").unwrap_or(line);
-            lines.push(String::from_utf8_lossy(line).into_owned());
+        let line = part.strip_suffix(b"\n").unwrap_or(part);
+        // 行末的 CR 可与 LF 被分到两个 chunk。下一段若不是 LF，CR 仍计入长度。
+        let cr = if line.is_empty() && pending != 0 {
+            buffer.ends_with(b"\r")
         } else {
-            // CR 和 LF 也可能分在两块。拼齐后将半行缓冲直接交给字符串。
-            buffer.extend_from_slice(line);
-            if buffer.last() == Some(&b'\r') {
-                buffer.pop();
-            }
-            let text = String::from_utf8(std::mem::take(buffer))
-                .unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned());
-            lines.push(text);
+            line.ends_with(b"\r")
+        };
+        if pending.saturating_add(line.len()) > LIMIT + usize::from(cr) {
+            return Err(LlmError::ParseError("模型插件收到的单行数据过长".into()));
         }
+        pending = 0;
     }
-    lines
+    sse_lines(buffer, chunk)
+        .map(|line| {
+            String::from_utf8(line.into_owned())
+                .map_err(|_| LlmError::ParseError("模型插件收到无效的 UTF-8 数据".into()))
+        })
+        .collect()
+}
+
+fn sse_lines<'a>(
+    buffer: &'a mut Vec<u8>,
+    chunk: &'a [u8],
+) -> impl Iterator<Item = Cow<'a, [u8]>> + 'a {
+    // 完成帧可能含整段工具参数。只扫描新字节，避免每次都从长行开头重找换行。
+    chunk
+        .split_inclusive(|&b| b == b'\n')
+        .filter_map(move |part| {
+            let Some(line) = part.strip_suffix(b"\n") else {
+                buffer.extend_from_slice(part);
+                return None;
+            };
+            if buffer.is_empty() {
+                Some(Cow::Borrowed(line.strip_suffix(b"\r").unwrap_or(line)))
+            } else {
+                // CR 和 LF 也可能分在两块。拼齐后将半行缓冲直接交给字符串。
+                buffer.extend_from_slice(line);
+                if buffer.last() == Some(&b'\r') {
+                    buffer.pop();
+                }
+                Some(Cow::Owned(std::mem::take(buffer)))
+            }
+        })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use reqwest::header::{AUTHORIZATION, CONTENT_TYPE};
+
+    #[test]
+    fn plugin_models_preserve_metadata_and_reject_invalid_ids_without_echoing_input() {
+        let models = parse_plugin_models(
+            r#"{"data":[{"id":"provider/模型-A","owned_by":"test","created":33},{"id":"B"}]}"#,
+        )
+        .unwrap();
+        assert_eq!(models[0].id, "provider/模型-A");
+        assert_eq!(models[0].owned_by.as_deref(), Some("test"));
+        assert_eq!(models[0].created, Some(33));
+        assert_eq!(models[1].id, "B");
+        assert!(models[1].owned_by.is_none());
+        assert!(parse_plugin_models(r#"{"data":[]}"#).unwrap().is_empty());
+        for malformed in [
+            r#"{"data":"private"}"#,
+            r#"{"data":[{"id":" "} ]}"#,
+            r#"{"data":[{"id":"private\nname"}]}"#,
+            r#"{"data":[{"id":"private\u202ename"}]}"#,
+            r#"{"data":[{"id":"private"},{"id":"private"}]}"#,
+        ] {
+            let error = parse_plugin_models(malformed).unwrap_err();
+            assert!(!error.to_string().contains("private"));
+        }
+    }
+
+    #[test]
+    fn plugin_sse_decodes_complete_lines_only_and_fails_closed_on_bad_utf8() {
+        let source = "data: 中文🎉\r\n\r\ndata: [DONE]\n";
+        for i in 0..=source.len() {
+            let (first, second) = source.as_bytes().split_at(i);
+            let mut buf = Vec::new();
+            let mut lines = take_plugin_sse_lines(&mut buf, first).unwrap();
+            lines.extend(take_plugin_sse_lines(&mut buf, second).unwrap());
+            assert_eq!(lines, ["data: 中文🎉", "", "data: [DONE]"]);
+            assert!(buf.is_empty());
+        }
+        let mut buf = Vec::new();
+        assert!(take_plugin_sse_lines(&mut buf, b"data: private\xe4")
+            .unwrap()
+            .is_empty());
+        let err = take_plugin_sse_lines(&mut buf, b"\n").unwrap_err();
+        assert!(!err.to_string().contains("private"));
+        // 旧协议仍允许非法字节替换为 U+FFFD。
+        assert_eq!(
+            take_sse_lines(&mut Vec::new(), b"bad:\xff\n"),
+            ["bad:\u{fffd}"]
+        );
+    }
+
+    #[test]
+    fn plugin_sse_limit_applies_per_line_before_buffering_and_allows_split_crlf() {
+        let payload = vec![b'a'; crate::plugins::MAX_BUFFER_BYTES];
+        let line = [b"data: ".as_slice(), &payload].concat();
+        let mut buf = Vec::new();
+        assert!(take_plugin_sse_lines(&mut buf, &line).unwrap().is_empty());
+        assert!(take_plugin_sse_lines(&mut buf, b"\r").unwrap().is_empty());
+        let second = [b"\n".as_slice(), &line, b"\r\n"].concat();
+        let lines = take_plugin_sse_lines(&mut buf, &second).unwrap();
+        assert_eq!(lines.len(), 2);
+        assert_eq!(lines[0].as_bytes(), line);
+        assert_eq!(lines[1].as_bytes(), line);
+        assert!(buf.is_empty());
+        let mut buf = line;
+        let len = buf.len();
+        assert!(take_plugin_sse_lines(&mut buf, b"x").is_err());
+        assert_eq!(buf.len(), len);
+        assert!(take_plugin_sse_lines(&mut buf, b"\r").is_ok());
+        assert!(take_plugin_sse_lines(&mut buf, b"x\n").is_err());
+    }
+
+    #[tokio::test]
+    async fn plugin_post_only_sends_its_own_credentials_and_never_follows_redirects() {
+        use axum::{body::Bytes, http::StatusCode, routing::post, Router};
+        const BODY: &str = r#"{"model":"测试","stream":true}"#;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let router = Router::new()
+            .route(
+                "/public",
+                post(|headers: HeaderMap, body: Bytes| async move {
+                    assert_eq!(body.as_ref(), BODY.as_bytes());
+                    assert_eq!(headers[CONTENT_TYPE], "application/json");
+                    assert!(!headers.contains_key(AUTHORIZATION));
+                    StatusCode::OK
+                }),
+            )
+            .route(
+                "/private",
+                post(|headers: HeaderMap, body: Bytes| async move {
+                    assert_eq!(body.as_ref(), BODY.as_bytes());
+                    assert_eq!(headers[AUTHORIZATION], "Bearer private-token");
+                    assert_eq!(headers.get_all(CONTENT_TYPE).iter().count(), 1);
+                    assert!(!headers.contains_key("x-api-key"));
+                    (
+                        StatusCode::TEMPORARY_REDIRECT,
+                        [("location", "/other-private")],
+                        "private-body",
+                    )
+                }),
+            )
+            .route(
+                "/failed",
+                post(|| async { (StatusCode::TOO_MANY_REQUESTS, "private-body") }),
+            )
+            .fallback(|| async { StatusCode::OK });
+        let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        let timeout = Duration::from_secs(5);
+        let response = LlmHttp::post_plugin_stream(
+            &format!("{url}/public"),
+            None,
+            BODY.as_bytes().to_vec(),
+            timeout,
+        )
+        .await
+        .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let headers = json_headers(Some("private-token")).unwrap();
+        assert!(headers[AUTHORIZATION].is_sensitive());
+        assert!(!format!("{headers:?}").contains("private-token"));
+        for (path, expected) in [("private", 307), ("failed", 429)] {
+            let err = LlmHttp::post_plugin_stream(
+                &format!("{url}/{path}"),
+                Some("private-token"),
+                BODY.as_bytes().to_vec(),
+                timeout,
+            )
+            .await
+            .unwrap_err();
+            assert!(matches!(err, LlmError::HttpStatus { status, .. } if status == expected));
+            assert!(!format!("{err:?}").contains("private"));
+            assert!(!err.to_string().contains(&url));
+        }
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn plugin_context_overflow_preserves_only_the_recovery_signal() {
+        use axum::{http::StatusCode, routing::post, Router};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let router = Router::new()
+            .route("/code", post(|| async {
+                (StatusCode::BAD_REQUEST, r#"{"error":{"code":"context_length_exceeded","message":"Bearer private-token"}}"#)
+            }))
+            .route("/text", post(|| async {
+                (StatusCode::PAYLOAD_TOO_LARGE, "private-body: too many tokens")
+            }))
+            .route("/message", post(|| async {
+                (StatusCode::UNPROCESSABLE_ENTITY, r#"{"error":"invalid","message":"Maximum context length: private-body"}"#)
+            }))
+            .route("/invalid", post(|| async {
+                (StatusCode::BAD_REQUEST, r#"{"error":{"message":"private-body"},"input":"too many tokens"}"#)
+            }))
+            .route("/limited", post(|| async {
+                (StatusCode::TOO_MANY_REQUESTS, "private-body: context_length_exceeded")
+            }));
+        let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        for (path, expected, overflow) in [
+            ("code", 400, true),
+            ("text", 413, true),
+            ("message", 422, true),
+            ("invalid", 400, false),
+            ("limited", 429, false),
+        ] {
+            let err = LlmHttp::post_plugin_stream(
+                &format!("{url}/{path}"),
+                Some("private-token"),
+                b"{}".to_vec(),
+                Duration::from_secs(5),
+            )
+            .await
+            .unwrap_err();
+            assert!(matches!(err, LlmError::HttpStatus { status, .. } if status == expected));
+            assert!(!format!("{err:?}").contains("private"));
+            let message = crate::error::AppError::from(err).to_string();
+            assert!(!message.contains(&url) && !message.contains("private"));
+            assert_eq!(is_context_overflow_error(&message), overflow, "{path}");
+        }
+        server.abort();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn plugin_context_overflow_bounds_bytes_and_wait_time() {
+        use axum::http::Response;
+        use futures::stream;
+        let timeout = Duration::from_secs(60);
+        let split = stream::iter([Ok::<_, std::io::Error>("context_length_"), Ok("exceeded")]);
+        let mut response = Response::new(reqwest::Body::wrap_stream(split)).into();
+        assert!(plugin_context_overflow(&mut response, timeout).await);
+        let oversized = format!("{}token limit", "x".repeat(PLUGIN_ERROR_LIMIT));
+        let mut response = Response::new(oversized).into();
+        assert!(!plugin_context_overflow(&mut response, timeout).await);
+        let stalled = stream::pending::<Result<&'static str, std::io::Error>>();
+        let mut response = Response::new(reqwest::Body::wrap_stream(stalled)).into();
+        let started = tokio::time::Instant::now();
+        assert!(!plugin_context_overflow(&mut response, timeout).await);
+        assert!(started.elapsed() <= Duration::from_secs(2));
+    }
+
+    #[tokio::test]
+    async fn plugin_rejects_bad_request_metadata_and_times_out_without_disclosing_url() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/private", listener.local_addr().unwrap());
+        let timeout = Duration::from_millis(50);
+        for (endpoint, key) in [
+            (format!("{url}?private=1"), None),
+            (url.clone(), Some("private\r\ninjected: 1")),
+            (url.clone(), Some(" ")),
+        ] {
+            let err = LlmHttp::post_plugin_stream(&endpoint, key, b"{}".to_vec(), timeout)
+                .await
+                .unwrap_err();
+            assert!(matches!(err, LlmError::Config(_)));
+            assert!(!err.to_string().contains("private"));
+        }
+        // 回环监听但不发响应头，等待超时由宿主管理。
+        let err = LlmHttp::post_plugin_stream(&url, None, b"{}".to_vec(), timeout)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, LlmError::Timeout { .. }));
+        assert!(!err.to_string().contains("private"));
+    }
 
     fn map(pairs: &[(&str, &str)]) -> std::collections::BTreeMap<String, String> {
         pairs

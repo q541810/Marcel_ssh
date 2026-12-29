@@ -1,0 +1,528 @@
+//! 插件模型密钥绑定本机授权修订。密钥链与 SQLite 无法共用一个事务，
+//! 所以先写新槽，确认修订后再切换；提交失败不能破坏旧槽。
+use uuid::Uuid;
+use zeroize::Zeroizing;
+
+#[cfg(not(test))]
+use crate::config::keychain as vault;
+use crate::config::keychain::SecretSlot;
+
+use super::manager::blocking;
+use super::registry::{Registry, Update};
+use super::{Installed, ModelAuth, PluginError, PluginManager, Result, MODEL_PROVIDER};
+
+fn slot(revision: &str) -> Result<SecretSlot> {
+    Uuid::parse_str(revision)
+        .ok()
+        .filter(|id| id.to_string() == revision)
+        .map(SecretSlot::PluginModelKey)
+        .ok_or(PluginError::Conflict)
+}
+
+fn validate_key(key: &str) -> Result<()> {
+    if key.is_empty() || !key.bytes().all(|b| b.is_ascii_graphic()) {
+        return Err(PluginError::Invalid(
+            "请只填写密钥本身，不要包含空格、换行或 Bearer 前缀".into(),
+        ));
+    }
+    Ok(())
+}
+
+/// 仅供宿主模型传输层使用。调用方持有此修订的授权会话，取消时丢弃请求。
+pub(crate) fn model_key(revision: &str) -> Result<Zeroizing<String>> {
+    let key = vault::get(&slot(revision)?)
+        .map_err(|_| PluginError::Runtime("无法读取本机模型插件密钥，请检查系统密钥链".into()))?
+        .map(Zeroizing::new)
+        .ok_or_else(|| {
+            PluginError::Denied("请先在「本机插件」中打开此插件的管理页，设置模型密钥".into())
+        })?;
+    validate_key(&key)?;
+    Ok(key)
+}
+
+impl Installed {
+    fn uses_model_key(&self) -> bool {
+        self.enabled
+            && self.problem.is_none()
+            && self.grants.iter().any(|grant| grant == MODEL_PROVIDER)
+            && self
+                .manifest
+                .model_provider
+                .as_ref()
+                .is_some_and(|model| model.auth == ModelAuth::Bearer)
+    }
+
+    pub(super) fn check_key_access(&self) -> Result<()> {
+        if !self.uses_model_key() {
+            return Err(PluginError::Denied(
+                "仅已启用并获授权的 Bearer 模型插件可以设置密钥".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// 只在给用户展示列表或覆盖预览时探测，不阻塞每次插件调用。
+    pub(super) fn probe_model_key(&mut self) {
+        // 从未设置或刚清除时没有登记，不应因系统密钥链锁定而误报。
+        let status = if self.has_model_key && self.uses_model_key() {
+            slot(&self.revision)
+                .ok()
+                .and_then(|key| vault::has(&key).ok())
+        } else {
+            Some(false)
+        };
+        self.has_model_key = status.unwrap_or(false);
+        self.model_key_unavailable = status.is_none();
+    }
+}
+
+impl PluginManager {
+    pub(crate) async fn set_model_key(
+        &self,
+        id: String,
+        revision: String,
+        key: Option<String>,
+    ) -> Result<Installed> {
+        let key = key.map(Zeroizing::new);
+        let ticket = self.execution.start(Uuid::new_v4().to_string(), None)?;
+        let db = self.registry.clone();
+        blocking(move || {
+            // 并发提交同一个管理页时，等前一个写完再检查修订，避免重复读包和写槽。
+            let _guard = db.key_changes.lock();
+            ticket.check()?;
+            let current = db
+                .current(&id)?
+                .filter(|item| item.revision == revision)
+                .ok_or(PluginError::Conflict)?;
+            current.check_key_access()?;
+            let next = Uuid::new_v4();
+            // 清除无需能读取旧密钥，也无需旧包仍然完好。
+            if let Some(value) = &key {
+                validate_key(value)?;
+                db.package(&id, &revision, false)?;
+            }
+            ticket.check()?;
+            if let Some(value) = &key {
+                db.prepare_key(next, value)?;
+            }
+            let published = db
+                .publish(&id, Some(&revision), Update::ModelKey(next), &[], ticket)
+                .and_then(|value| value.ok_or(PluginError::Storage));
+            if published.is_err() && key.is_some() {
+                db.retire_key(&next.to_string());
+            }
+            published
+        })
+        .await
+    }
+}
+
+impl Registry {
+    /// 在写入系统凭据前先记下随机槽位。即使保存中途进程退出，下次打开列表
+    /// 也能清理没发布的槽位；已发布的修订不在清理范围内。
+    fn prepare_key(&self, next: Uuid, key: &str) -> Result<()> {
+        self.with_db(|db| {
+            db.execute(
+                "INSERT INTO model_key_slots VALUES (?1)",
+                [next.to_string()],
+            )?;
+            Ok(())
+        })?;
+        if vault::set(&SecretSlot::PluginModelKey(next), key).is_err() {
+            self.retire_key(&next.to_string());
+            return Err(PluginError::Runtime(
+                "无法保存模型插件密钥，请检查系统密钥链后重试".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// 在数据库提交并撤销旧会话之后清理。系统暂时不可用时保留待清理的
+    /// 修订号，绝不把已提交的停用、卸载或换包误报成失败。
+    pub(super) fn retire_key(&self, revision: &str) {
+        let unused = self.with_db(|db| {
+            Ok(db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM model_key_slots WHERE revision=?1
+                 AND NOT EXISTS(SELECT 1 FROM plugins WHERE revision=?1))",
+                [revision],
+                |row| row.get::<_, bool>(0),
+            )?)
+        });
+        if !matches!(unused, Ok(true)) {
+            return;
+        }
+        if slot(revision).is_ok_and(|key| vault::delete(&key).is_ok()) {
+            let _ = self.with_db(|db| {
+                db.execute("DELETE FROM model_key_slots WHERE revision=?1", [revision])?;
+                Ok(())
+            });
+        }
+    }
+
+    pub(super) fn retry_key_cleanup(&self) {
+        let Some(_guard) = self.key_changes.try_lock() else {
+            return;
+        };
+        let stale = self.with_db(|db| {
+            let mut stmt = db.prepare(
+                "SELECT revision FROM model_key_slots EXCEPT SELECT revision FROM plugins",
+            )?;
+            let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+            Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+        });
+        if let Ok(revisions) = stale {
+            for revision in revisions {
+                self.retire_key(&revision);
+            }
+        }
+    }
+}
+
+// 所有插件测试（含阻塞线程、模拟 IPC、模型请求）均使用内存假密钥链。
+// 键是随机修订，测试并行执行时不会互相覆盖。
+#[cfg(test)]
+mod vault {
+    use super::{SecretSlot, Zeroizing};
+    use parking_lot::Mutex;
+    use std::collections::{HashMap, HashSet};
+    use std::sync::LazyLock;
+
+    static KEYS: LazyLock<Mutex<HashMap<SecretSlot, Zeroizing<String>>>> =
+        LazyLock::new(Mutex::default);
+    static FAIL_READ: LazyLock<Mutex<HashSet<SecretSlot>>> = LazyLock::new(Mutex::default);
+    static FAIL_DELETE: LazyLock<Mutex<HashSet<SecretSlot>>> = LazyLock::new(Mutex::default);
+    pub const FAIL_WRITE: &str = "test-write-failure";
+
+    pub fn get(slot: &SecretSlot) -> Result<Option<String>, ()> {
+        if FAIL_READ.lock().remove(slot) {
+            return Err(());
+        }
+        Ok(KEYS.lock().get(slot).map(|key| key.as_str().to_owned()))
+    }
+
+    pub fn has(slot: &SecretSlot) -> Result<bool, ()> {
+        get(slot).map(|value| value.map(Zeroizing::new).is_some())
+    }
+
+    pub fn fail_next_read(slot: SecretSlot) {
+        FAIL_READ.lock().insert(slot);
+    }
+
+    pub fn set(slot: &SecretSlot, key: &str) -> Result<(), ()> {
+        if key == FAIL_WRITE {
+            return Err(());
+        }
+        KEYS.lock()
+            .insert(slot.clone(), Zeroizing::new(key.to_owned()));
+        Ok(())
+    }
+
+    pub fn fail_next_delete(slot: SecretSlot) {
+        FAIL_DELETE.lock().insert(slot);
+    }
+
+    pub fn delete(slot: &SecretSlot) -> Result<(), ()> {
+        if FAIL_DELETE.lock().remove(slot) {
+            return Err(());
+        }
+        KEYS.lock().remove(slot);
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::plugins::tests::{bundle_with, ECHO};
+    use crate::plugins::Change;
+    use serde_json::json;
+
+    const ID: &str = "test.model-key";
+    const SECRET: &str = "synthetic-test-secret-never-serialize";
+
+    async fn install(manager: &PluginManager, version: &str, auth: &str) -> Installed {
+        let bytes = bundle_with(ID, version, ECHO, |manifest| {
+            manifest["api"] = json!("^2.1");
+            manifest["modelProvider"] = json!({
+                "endpoint":"https://example.invalid/test", "auth":auth,
+                "modelsOp":2, "requestOp":3, "eventOp":4
+            });
+            manifest["permissions"]["required"] = json!([MODEL_PROVIDER]);
+        });
+        let preview = manager
+            .inspect(async { Ok(bytes.clone()) }, "inspect".into())
+            .await
+            .unwrap();
+        if let Some(old) = &preview.current {
+            assert_eq!(old.has_model_key, model_key(&old.revision).is_ok());
+        }
+        manager
+            .install(
+                async { Ok(bytes) },
+                preview.digest,
+                preview.current.map(|current| current.revision),
+                vec![MODEL_PROVIDER.into()],
+                "install".into(),
+            )
+            .await
+            .unwrap()
+    }
+
+    async fn set(
+        manager: &PluginManager,
+        item: &Installed,
+        key: Option<&str>,
+    ) -> Result<Installed> {
+        manager
+            .set_model_key(ID.into(), item.revision.clone(), key.map(str::to_owned))
+            .await
+    }
+
+    async fn change(manager: &PluginManager, item: &Installed, op: Change) -> Option<Installed> {
+        let grants = match op {
+            Change::Enable | Change::Rollback => vec![MODEL_PROVIDER.into()],
+            Change::Remove | Change::Disable => vec![],
+        };
+        manager
+            .change(
+                ID.into(),
+                item.revision.clone(),
+                op,
+                grants,
+                "change".into(),
+            )
+            .await
+            .unwrap()
+    }
+
+    fn slots(manager: &PluginManager) -> usize {
+        manager
+            .registry
+            .with_db(|db| {
+                Ok(db.query_row("SELECT COUNT(*) FROM model_key_slots", [], |r| r.get(0))?)
+            })
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn changing_credentials_revokes_an_in_flight_session_and_never_echoes_the_key() {
+        let dir = tempfile::tempdir().unwrap();
+        let m = PluginManager::new(dir.path());
+        let item = install(&m, "1.0.0", "bearer").await;
+        assert!(!item.has_model_key);
+        let first = set(&m, &item, Some(SECRET)).await.unwrap();
+        assert_ne!(first.revision, item.revision);
+        assert!(first.has_model_key);
+        assert_eq!(model_key(&first.revision).unwrap().as_str(), SECRET);
+        assert!(m.list().await.unwrap()[0].has_model_key);
+        let encoded = serde_json::to_string(&first).unwrap();
+        assert!(!encoded.contains(SECRET));
+        let file = crate::data::DataSourceId::PluginRegistry.path(dir.path());
+        assert!(!std::fs::read(file)
+            .unwrap()
+            .windows(SECRET.len())
+            .any(|w| w == SECRET.as_bytes()));
+        let mut session = m.start_model(ID, Some(&first.revision)).await.unwrap();
+        let cancelled = session.cancel_receiver();
+        let replaced = set(&m, &first, Some("second")).await.unwrap();
+        assert!(*cancelled.borrow());
+        assert!(session.models().await.is_err());
+        assert!(model_key(&first.revision).is_err());
+        assert_eq!(model_key(&replaced.revision).unwrap().as_str(), "second");
+        assert!(matches!(
+            set(&m, &first, None).await,
+            Err(PluginError::Conflict)
+        ));
+        let cleared = set(&m, &replaced, None).await.unwrap();
+        assert!(!cleared.has_model_key);
+        assert!(model_key(&replaced.revision).is_err());
+        assert!(model_key(&cleared.revision).is_err());
+        assert_eq!(slots(&m), 0);
+    }
+
+    #[tokio::test]
+    async fn unreadable_key_is_distinct_from_missing_and_can_be_retried_or_revoked() {
+        let dir = tempfile::tempdir().unwrap();
+        let m = PluginManager::new(dir.path());
+        let item = install(&m, "1.0.0", "bearer").await;
+        let empty = slot(&item.revision).unwrap();
+        vault::fail_next_read(empty.clone());
+        let fresh = m.list().await.unwrap().remove(0);
+        assert!(!fresh.has_model_key && !fresh.model_key_unavailable);
+        assert!(vault::has(&empty).is_err(), "未登记的槽位不访问密钥链");
+
+        let saved = set(&m, &item, Some(SECRET)).await.unwrap();
+        let old = slot(&saved.revision).unwrap();
+        vault::fail_next_read(old.clone());
+        let locked = m.list().await.unwrap().remove(0);
+        assert!(locked.enabled && locked.problem.is_none());
+        assert!(!locked.has_model_key && locked.model_key_unavailable);
+        let json = serde_json::to_value(&locked).unwrap();
+        assert_eq!(json["modelKeyUnavailable"], true);
+        assert!(!json.to_string().contains(SECRET));
+        vault::fail_next_read(old.clone());
+        let preview = m.registry.inspect_current(ID).unwrap().unwrap();
+        assert!(preview.model_key_unavailable);
+        vault::fail_next_read(old.clone());
+        assert!(matches!(
+            model_key(&saved.revision),
+            Err(PluginError::Runtime(_))
+        ));
+        let recovered = m.list().await.unwrap().remove(0);
+        assert_eq!(recovered.revision, saved.revision);
+        assert!(recovered.has_model_key && !recovered.model_key_unavailable);
+
+        // 读取和物理删除均失败时，清除操作仍先撤销旧修订，恢复后再清理槽位。
+        vault::fail_next_read(old.clone());
+        let locked = m.list().await.unwrap().remove(0);
+        vault::fail_next_delete(old.clone());
+        let cleared = set(&m, &locked, None).await.unwrap();
+        assert!(!cleared.has_model_key && !cleared.model_key_unavailable);
+        assert_ne!(cleared.revision, saved.revision);
+        assert!(matches!(
+            m.start_model(ID, Some(&saved.revision)).await,
+            Err(PluginError::Conflict)
+        ));
+        let refreshed = m.list().await.unwrap().remove(0);
+        assert!(!refreshed.has_model_key && !refreshed.model_key_unavailable);
+        assert!(!vault::has(&old).unwrap());
+    }
+
+    #[tokio::test]
+    async fn package_and_grant_changes_never_reuse_a_previous_key() {
+        let dir = tempfile::tempdir().unwrap();
+        let m = PluginManager::new(dir.path());
+        let item = install(&m, "1.0.0", "bearer").await;
+        let first = set(&m, &item, Some(SECRET)).await.unwrap();
+        let mut current = install(&m, "2.0.0", "bearer").await;
+        assert!(model_key(&first.revision).is_err());
+        for action in [
+            Change::Rollback,
+            Change::Enable,
+            Change::Disable,
+            Change::Remove,
+        ] {
+            assert!(!current.has_model_key);
+            let keyed = set(&m, &current, Some(SECRET)).await.unwrap();
+            let next = change(&m, &keyed, action).await;
+            assert!(model_key(&keyed.revision).is_err());
+            assert_eq!(slots(&m), 0);
+            let Some(new) = next else {
+                assert_eq!(action, Change::Remove);
+                break;
+            };
+            assert!(!new.has_model_key);
+            current = if action == Change::Disable {
+                assert!(matches!(
+                    set(&m, &new, Some(SECRET)).await,
+                    Err(PluginError::Denied(_))
+                ));
+                change(&m, &new, Change::Enable).await.unwrap()
+            } else {
+                new
+            };
+        }
+        let no_auth = install(&m, "3.0.0", "none").await;
+        assert!(matches!(
+            set(&m, &no_auth, Some(SECRET)).await,
+            Err(PluginError::Denied(_))
+        ));
+        assert_eq!(slots(&m), 0);
+    }
+
+    #[tokio::test]
+    async fn failed_keychain_and_database_writes_leave_previous_revision_usable() {
+        let dir = tempfile::tempdir().unwrap();
+        let m = PluginManager::new(dir.path());
+        let item = install(&m, "1.0.0", "bearer").await;
+        let saved = set(&m, &item, Some(SECRET)).await.unwrap();
+        for bad in [
+            "",
+            "token\r\nX-Other: injected",
+            "Bearer key",
+            vault::FAIL_WRITE,
+        ] {
+            let err = set(&m, &saved, Some(bad)).await.unwrap_err();
+            assert!(!err.to_string().contains(vault::FAIL_WRITE));
+            assert_eq!(slots(&m), 1);
+        }
+        m.registry
+            .with_db(|db| {
+                db.execute_batch(
+                    "CREATE TRIGGER fail_key BEFORE UPDATE ON plugins
+                              BEGIN SELECT RAISE(ABORT,'test'); END;",
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        for key in [None, Some("new")] {
+            assert!(matches!(
+                set(&m, &saved, key).await,
+                Err(PluginError::Storage)
+            ));
+            assert_eq!(slots(&m), 1);
+        }
+        drop(m);
+        let m = PluginManager::new(dir.path());
+        let restored = m.list().await.unwrap().remove(0);
+        assert_eq!(restored.revision, saved.revision);
+        assert!(restored.has_model_key);
+        assert_eq!(model_key(&restored.revision).unwrap().as_str(), SECRET);
+        change(&m, &restored, Change::Remove).await;
+        assert_eq!(slots(&m), 0);
+    }
+
+    #[tokio::test]
+    async fn failed_physical_delete_cannot_authorize_the_old_revision_and_is_retried() {
+        let dir = tempfile::tempdir().unwrap();
+        let m = PluginManager::new(dir.path());
+        let item = install(&m, "1.0.0", "bearer").await;
+        let saved = set(&m, &item, Some(SECRET)).await.unwrap();
+        let old = slot(&saved.revision).unwrap();
+        vault::fail_next_delete(old.clone());
+        let cleared = set(&m, &saved, None).await.unwrap();
+        assert!(!cleared.has_model_key);
+        assert!(vault::has(&old).unwrap());
+        assert!(matches!(
+            m.start_model(ID, Some(&saved.revision)).await,
+            Err(PluginError::Conflict)
+        ));
+        assert!(model_key(&cleared.revision).is_err());
+        assert_eq!(slots(&m), 1);
+        assert!(!m.list().await.unwrap()[0].has_model_key);
+        assert!(!vault::has(&old).unwrap());
+        assert_eq!(slots(&m), 0);
+    }
+
+    #[tokio::test]
+    async fn competing_saves_publish_only_one_slot_and_cleanup_skips_an_unfinished_save() {
+        let dir = tempfile::tempdir().unwrap();
+        let m = PluginManager::new(dir.path());
+        let item = install(&m, "1.0.0", "bearer").await;
+        let (a, b) = tokio::join!(
+            set(&m, &item, Some("first")),
+            set(&m, &item, Some("second"))
+        );
+        let (current, expected) = match (a, b) {
+            (Ok(winner), Err(PluginError::Conflict)) => (winner, "first"),
+            (Err(PluginError::Conflict), Ok(winner)) => (winner, "second"),
+            other => panic!("unexpected save result {other:?}"),
+        };
+        assert_eq!(slots(&m), 1);
+        let abandoned = Uuid::new_v4();
+        {
+            let _guard = m.registry.key_changes.lock();
+            m.registry.prepare_key(abandoned, "unpublished").unwrap();
+            m.registry.retry_key_cleanup();
+            assert_eq!(slots(&m), 2);
+        }
+        // 模拟进程在新槽写好、修订尚未切换时退出。
+        drop(m);
+        let m = PluginManager::new(dir.path());
+        let item = m.list().await.unwrap().remove(0);
+        assert_eq!(slots(&m), 1);
+        assert!(model_key(&abandoned.to_string()).is_err());
+        assert_eq!(model_key(&current.revision).unwrap().as_str(), expected);
+        change(&m, &item, Change::Remove).await;
+    }
+}

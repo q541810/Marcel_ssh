@@ -341,13 +341,21 @@ input[type='range'].reasoning-effort-slider:disabled {
   padding-top: 0;
 }
 .reasoning-effort-model-channel {
+  overflow-wrap: anywhere;
   padding: 5px 5px 2px;
   color: var(--color-zinc-500);
   font-size: 9px;
   text-transform: uppercase;
   letter-spacing: 0.04em;
 }
+.reasoning-effort-model-issue {
+  margin: 0 5px 2px;
+  font-size: 11px;
+  color: var(--color-zinc-400);
+  overflow-wrap: anywhere;
+}
 .reasoning-effort-model-option {
+  overflow-wrap: anywhere;
   display: flex;
   width: 100%;
   align-items: center;

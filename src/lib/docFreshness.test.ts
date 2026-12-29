@@ -25,6 +25,10 @@ const DOCS = import.meta.glob(
 
 const STALE_PHRASES: { pattern: RegExp; current: string }[] = [
   {
+    pattern: /目前唯一可申请的额外权限|此入口尚未接入真实模型|模型渠道、长期记忆、SSH 工具和生图服务还没有向插件开放|插件接口 2\.0\.0\*\*。应用版本/,
+    current: '插件接口 2.1 支持手动操作和模型渠道。model.provider 只在用户授权后生效，联网与鉴权由宿主负责。',
+  },
+  {
     pattern: /plugin_guarded_handler!|plugins\/ipc\/commandRegistry\.ts|插件市场不是页|插件窗口清理挂|重扫插件|插件 `kind=ssh`/,
     current: '本机插件从设置的「工具与扩展」进入。宿主管理命令通过 tauri::generate_handler! 登记，WASM 没有窗口、通用 IPC 或 SSH 接口。',
   },

@@ -433,6 +433,8 @@ pub enum ProviderType {
     /// OpenAI Responses 接口（`{base}/responses`）。
     #[serde(rename = "openai-responses")]
     OpenAiResponses,
+    /// 本机已授权的模型插件，目标地址与凭据由宿主按安装修订读取。
+    Plugin,
 }
 
 /// Tool definition passed to the LLM for function calling.

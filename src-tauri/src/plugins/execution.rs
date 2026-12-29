@@ -192,8 +192,19 @@ impl Execution {
 }
 
 impl Ticket {
+    pub fn receiver(&self) -> watch::Receiver<bool> {
+        self.rx.clone()
+    }
+
+    /// 模型适配器以丢弃请求 Future 响应取消。后台任务只能持有接收端，
+    /// 保证 Future 中的登记凭据释放后，仍在解释执行的实例能观察到通道关闭。
+    pub fn cancel_probe(&self) -> impl Fn() -> bool + Send + 'static {
+        let rx = self.receiver();
+        move || cancelled(&rx)
+    }
+
     pub fn cancelled(&self) -> bool {
-        *self.rx.borrow() || self.rx.has_changed().is_err()
+        cancelled(&self.rx)
     }
 
     pub fn check(&self) -> Result<()> {
@@ -259,6 +270,10 @@ impl Ticket {
         }
         Ok(())
     }
+}
+
+fn cancelled(rx: &watch::Receiver<bool>) -> bool {
+    *rx.borrow() || rx.has_changed().is_err()
 }
 
 impl Drop for Ticket {

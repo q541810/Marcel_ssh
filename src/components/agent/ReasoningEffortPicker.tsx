@@ -3,7 +3,8 @@ import { createPortal } from 'react-dom';
 import { ChevronDown, ChevronRight, RotateCcw, SlidersHorizontal } from 'lucide-react';
 import { useAnimatedPresence } from '@/hooks/useAnimatedPresence';
 import type { LlmRegistry } from '@/lib/types';
-import { effectiveDefaultModel, modelLabel } from '@/lib/llmRegistry';
+import { effectiveDefaultModel, isPluginChannel, modelLabel } from '@/lib/llmRegistry';
+import { pluginChannelStatus, useModelPlugins } from '@/lib/useModelPlugins';
 import './ReasoningEffortPicker.css';
 
 const EFFORT_LABELS: Record<string, string> = {
@@ -66,6 +67,7 @@ export function ReasoningEffortPicker({
   const id = useId();
   const hasModelSettings = Boolean(registry && onModelChange);
   const isOpen = open && !disabled && (efforts.length > 0 || hasModelSettings);
+  const catalog = useModelPlugins(Boolean(isOpen && modelListOpen && registry?.channels.some(isPluginChannel)));
   const presence = useAnimatedPresence(isOpen);
   const [pos, setPos] = useState<{
     top?: number;
@@ -295,9 +297,15 @@ export function ReasoningEffortPicker({
               {registry.channels.map((channel) => {
                 const models = registry.models.filter((model) => model.channelId === channel.id);
                 if (models.length === 0) return null;
+                const plugin = isPluginChannel(channel) ? pluginChannelStatus(channel, catalog) : null;
                 return (
                   <div key={channel.id}>
-                    <div className="reasoning-effort-model-channel">{channel.name}</div>
+                    <div className="reasoning-effort-model-channel">
+                      {channel.name}{plugin && ' · 本机插件'}
+                    </div>
+                    {plugin?.issue && (
+                      <p role="status" className="reasoning-effort-model-issue">{plugin.issue}</p>
+                    )}
                     {models.map((model) => {
                       const active = model.id === effectiveModel?.id;
                       return (
@@ -306,7 +314,7 @@ export function ReasoningEffortPicker({
                           type="button"
                           role="option"
                           aria-selected={active}
-                          disabled={!channel.enabled || saving}
+                          disabled={!channel.enabled || !!plugin?.issue || saving}
                           className={`reasoning-effort-model-option${active ? ' is-active' : ''}`}
                           onClick={() => {
                             onModelChange(model.id);

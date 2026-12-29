@@ -3,11 +3,22 @@ use std::io::{Cursor, Write};
 use uuid::Uuid;
 use zip::{write::SimpleFileOptions, ZipWriter};
 
+mod model_sessions;
+
 fn request() -> String {
     Uuid::new_v4().to_string()
 }
 
 fn bundle(id: &str, version: &str, code: &str) -> Vec<u8> {
+    bundle_with(id, version, code, |_| {})
+}
+
+pub(super) fn bundle_with(
+    id: &str,
+    version: &str,
+    code: &str,
+    customize: impl FnOnce(&mut serde_json::Value),
+) -> Vec<u8> {
     let wasm = wat::parse_str(format!(
         r#"(module
         (memory (export "memory") 1)
@@ -17,13 +28,14 @@ fn bundle(id: &str, version: &str, code: &str) -> Vec<u8> {
     )"#
     ))
     .unwrap();
-    let manifest = serde_json::json!({
+    let mut manifest = serde_json::json!({
         "formatVersion":1, "id":id, "version":version, "name":"本机测试",
         "platforms":[std::env::consts::OS], "runtime":"wasm32-wasip1", "api":"^2.0",
         "actions":[{"id":"execute","name":"运行","op":1}],
         "permissions":{"required":[],"optional":["host.info"]},
         "bufferBytes": 4096, "moduleSha256":package::digest(&wasm)
     });
+    customize(&mut manifest);
     let mut archive = ZipWriter::new(Cursor::new(Vec::new()));
     for (name, bytes) in [
         ("manifest.json", manifest.to_string().into_bytes()),
@@ -37,7 +49,7 @@ fn bundle(id: &str, version: &str, code: &str) -> Vec<u8> {
     archive.finish().unwrap().into_inner()
 }
 
-const ECHO: &str = r#"(func (export "run") (param i32 i32) (result i32) local.get 1)"#;
+pub(super) const ECHO: &str = r#"(func (export "run") (param i32 i32) (result i32) local.get 1)"#;
 const COUNT: &str = r#"(func (export "run") (param i32 i32) (result i32)
     global.get $count i32.const 1 i32.add global.set $count
     i32.const 0 global.get $count i32.store8 i32.const 1)"#;
@@ -45,6 +57,14 @@ const LOOP: &str = r#"(func (export "run") (param i32 i32) (result i32)
     (loop br 0) unreachable)"#;
 
 async fn install(manager: &PluginManager, bytes: &[u8]) -> Result<Installed> {
+    install_with_grants(manager, bytes, vec![]).await
+}
+
+async fn install_with_grants(
+    manager: &PluginManager,
+    bytes: &[u8],
+    grants: Vec<String>,
+) -> Result<Installed> {
     let preview = manager
         .inspect(async { Ok(bytes.to_vec()) }, request())
         .await?;
@@ -53,7 +73,7 @@ async fn install(manager: &PluginManager, bytes: &[u8]) -> Result<Installed> {
             async { Ok(bytes.to_vec()) },
             preview.digest,
             preview.current.map(|p| p.revision),
-            vec![],
+            grants,
             request(),
         )
         .await

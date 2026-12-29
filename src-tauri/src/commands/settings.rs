@@ -64,7 +64,10 @@ pub fn compute_channel_key_status(settings: &AppSettings) -> Vec<ChannelKeyStatu
         .channels
         .iter()
         .map(|c| {
-            let has_key = keychain::has_channel_key(&c.id, &c.base_url);
+            // 插件授权单独保存在本机，不能把同名普通渠道的凭据算给它。
+            let has_key = !c.is_plugin()
+                && settings.llm_registry.model_channel(&c.id).is_ok()
+                && keychain::has_channel_key(&c.id, &c.base_url);
             ChannelKeyStatus {
                 channel_id: c.id.clone(),
                 has_key,
@@ -116,6 +119,7 @@ pub async fn config_save_settings(
     let (previous_update_mode, update_mode) = tokio::spawn(async move {
         let mut update = store.begin_update().await;
         let previous = std::mem::replace(update.candidate_mut(), candidate);
+        update.candidate().check_plugin_bindings(&previous)?;
         // 只改地址也要等旧地址读者结束，避免紧接着另存新 Key 时被旧快照读走。
         let _channel_lock = if changes_channel_endpoint(&previous, update.candidate()) {
             Some(
@@ -130,7 +134,7 @@ pub async fn config_save_settings(
         let result = async {
             for channel in &mut update.candidate_mut().llm_registry.channels {
                 let input = zeroize::Zeroizing::new(std::mem::take(&mut channel.api_key));
-                if input.is_empty() || is_masked_key(&input) {
+                if channel.is_plugin() || input.is_empty() || is_masked_key(&input) {
                     continue;
                 }
                 match previous.llm_registry.find_channel(&channel.id) {
@@ -162,6 +166,9 @@ pub async fn config_save_settings(
             }
         };
         for old in &previous.llm_registry.channels {
+            if old.is_plugin() {
+                continue;
+            }
             if let Some(new) = snapshot.llm_registry.find_channel(&old.id) {
                 keychain::move_channel_endpoint(&old.id, &old.base_url, &new.base_url);
             } else {
@@ -206,22 +213,40 @@ pub async fn config_validate_custom_protected_paths(paths: Vec<String>) -> Resul
     Ok(())
 }
 
-/// Fetch the list of available models from the configured OpenAI-compatible
-/// provider. The frontend passes the current draft `channelId` / `baseUrl` /
-/// `apiKey` so the request reflects what the user sees, not what was last
-/// persisted. When the API key is empty or masked (the frontend never receives
-/// the real key back), we fall back to that channel's keychain entry — this
-/// covers the common case where the key was already saved and the user is just
-/// re-opening settings.
-///
-/// Base URL 必填：空/空白直接拒绝（不回落 OpenAI 默认端点，避免连错服务）。
+/// 取草稿指向的模型列表。普通渠道用自己的凭据访问 /models，模型插件只在本机
+/// 执行模型列表操作。已保存的渠道不允许通过草稿切换类型或改绑另一插件。
 #[tauri::command]
 pub async fn llm_list_models(
+    state: State<'_, AppState>,
     channel_id: Option<String>,
     base_url: Option<String>,
     api_key: Option<String>,
 ) -> Result<Vec<ModelInfo>, AppError> {
-    let base_url = base_url.map(|s| s.trim().to_string()).unwrap_or_default();
+    let saved = match channel_id.as_deref() {
+        Some(id) => state
+            .settings
+            .read()
+            .await
+            .llm_registry
+            .model_channel(id)?
+            .cloned(),
+        None => None,
+    };
+    let config = model_list_config(saved.as_ref(), channel_id.as_deref(), base_url, api_key)?;
+    LlmManager::new(config)?.list_models().await
+}
+
+fn model_list_config(
+    saved: Option<&crate::llm::registry::ChannelConfig>,
+    channel_id: Option<&str>,
+    base_url: Option<String>,
+    api_key: Option<String>,
+) -> Result<LlmConfig, AppError> {
+    use crate::llm::provider::ProviderType;
+    use crate::llm::registry::{is_plugin_url, plugin_channel_id};
+    let raw_url = base_url.unwrap_or_default();
+    let base_url = raw_url.trim();
+    let mut input = zeroize::Zeroizing::new(api_key.unwrap_or_default());
     if base_url.is_empty() {
         return Err(AppError::Config(
             "请先填写 Base URL 再获取模型列表（空 URL 无法确定接入哪个服务）".into(),
@@ -233,23 +258,45 @@ pub async fn llm_list_models(
         ));
     }
 
-    // 只有不带渠道的旧调用才允许用旧单配置凭据。渠道 Key 已清空时不能借用旧 Key。
-    let resolved_key = match api_key {
-        Some(k) if !k.is_empty() && !is_masked_key(&k) => Some(k),
-        _ => match channel_id {
-            Some(id) => keychain::channel_key(&id, &base_url)?,
-            None => keychain::get(&SecretSlot::LegacyLlmApiKey)?,
-        },
+    let plugin = if is_plugin_url(base_url) {
+        Some(plugin_channel_id(&raw_url)?)
+    } else {
+        None
+    };
+    if let Some(channel) = saved {
+        if channel.plugin_id()? != plugin {
+            return Err(AppError::Config(
+                "渠道来源已变化，请重新打开渠道设置".into(),
+            ));
+        }
     }
-    .ok_or_else(|| AppError::Llm("未配置 API Key，请先在设置中输入 API Key".into()))?;
+    let (provider_type, resolved_key) = if plugin.is_some() {
+        if !input.is_empty() {
+            return Err(AppError::Config("获取本机插件模型列表无需 API Key".into()));
+        }
+        (ProviderType::Plugin, String::new())
+    } else {
+        // 只有不带渠道的旧调用才允许用旧单配置凭据。新建或已删除的渠道不能借用孤儿密钥。
+        let key = if !input.is_empty() && !is_masked_key(&input) {
+            Some(std::mem::take(&mut *input))
+        } else {
+            match channel_id {
+                Some(id) if saved.is_some() => keychain::channel_key(id, base_url)?,
+                Some(_) => None,
+                None => keychain::get(&SecretSlot::LegacyLlmApiKey)?,
+            }
+        }
+        .ok_or_else(|| AppError::Llm("未配置 API Key，请先在设置中输入 API Key".into()))?;
+        (ProviderType::OpenAI, key)
+    };
 
     // Minimal config: model/retry fields are unused by list_models,
     // but LlmConfig requires them. Empty/zero values are harmless here.
-    let config = LlmConfig {
-        provider_type: crate::llm::provider::ProviderType::OpenAI,
+    Ok(LlmConfig {
+        provider_type,
         api_key: resolved_key,
         model: String::new(),
-        base_url: Some(base_url),
+        base_url: Some(base_url.to_owned()),
         max_retries: 0,
         retry_delay_secs: 0.0,
         retry_http_statuses: String::new(),
@@ -259,16 +306,93 @@ pub async fn llm_list_models(
         extra_body: None,
         demote_non_leading_system: false,
         extra_headers: Default::default(),
-    };
-
-    let llm_manager = LlmManager::new(config)?;
-    llm_manager.list_models().await
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::llm::provider::ProviderType;
+    use crate::llm::registry::ChannelConfig;
     use tokio::runtime::Runtime;
+
+    #[test]
+    fn list_models_routes_new_and_saved_plugin_channels_without_a_key() {
+        let plugin = ChannelConfig {
+            id: "test-local".into(),
+            api_protocol: "plugin".into(),
+            base_url: "https://marcel-plugin.invalid/example".into(),
+            ..Default::default()
+        };
+        for (stored, id) in [
+            (None, None),
+            (None, Some("new-channel")),
+            (Some(&plugin), Some(plugin.id.as_str())),
+        ] {
+            let cfg = model_list_config(stored, id, Some(plugin.base_url.clone()), None).unwrap();
+            assert_eq!(cfg.provider_type, ProviderType::Plugin);
+            assert!(cfg.api_key.is_empty());
+            assert!(cfg.extra_headers.is_empty());
+            assert_eq!(cfg.base_url.as_deref(), Some(plugin.base_url.as_str()));
+        }
+        for key in ["sk-******", "ordinary-key"] {
+            let result =
+                model_list_config(None, None, Some(plugin.base_url.clone()), Some(key.into()));
+            assert!(matches!(result, Err(AppError::Config(_))));
+        }
+        let mut settings = AppSettings::default();
+        settings.llm_registry.channels.push(plugin);
+        assert!(!compute_channel_key_status(&settings)[0].has_key);
+    }
+
+    #[test]
+    fn list_models_rejects_rebinding_or_missing_markers_before_reading_channel_keys() {
+        let plugin = ChannelConfig {
+            id: "test-local".into(),
+            api_protocol: "plugin".into(),
+            base_url: "https://marcel-plugin.invalid/example".into(),
+            ..Default::default()
+        };
+        let http = ChannelConfig {
+            id: "test-http".into(),
+            base_url: "https://service.example/v1".into(),
+            ..Default::default()
+        };
+        for (stored, draft) in [
+            (&http, plugin.base_url.as_str()),
+            (&plugin, http.base_url.as_str()),
+            (&plugin, ""),
+            (&plugin, "https://marcel-plugin.invalid/other"),
+            (&plugin, "https://marcel-plugin.invalid/one/../example"),
+            (&plugin, "http://marcel-plugin.invalid/example"),
+        ] {
+            let result =
+                model_list_config(Some(stored), Some(&stored.id), Some(draft.into()), None);
+            assert!(matches!(result, Err(AppError::Config(_))));
+        }
+        let mut malformed = plugin.clone();
+        malformed.api_protocol = "chat-completions".into();
+        assert!(model_list_config(
+            Some(&malformed),
+            Some(&plugin.id),
+            Some(plugin.base_url.clone()),
+            None,
+        )
+        .is_err());
+
+        // 普通渠道改地址、带新 Key 拉列表仍走普通请求。
+        let cfg = model_list_config(
+            Some(&http),
+            Some(&http.id),
+            Some(" https://new.example/v1 ".into()),
+            Some("draft".into()),
+        )
+        .unwrap();
+        assert_eq!(cfg.provider_type, ProviderType::OpenAI);
+        assert_eq!(cfg.base_url.as_deref(), Some("https://new.example/v1"));
+        assert_eq!(cfg.api_key, "draft");
+        assert!(model_list_config(None, Some("removed"), Some(http.base_url), None).is_err());
+    }
 
     #[test]
     fn channel_keys_lock_for_existing_address_changes_including_separate_saves() {

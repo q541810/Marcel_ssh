@@ -5,7 +5,12 @@ import Toggle from '@/components/ui/Toggle';
 import {
   changePlugin,
   installPlugin,
+  isModelPluginEnabled,
+  MODEL_KEY_UNAVAILABLE,
+  MODEL_PROVIDER_PERMISSION,
   runPlugin,
+  setPluginModelKey,
+  type EnabledModelPlugin,
   type InstalledPlugin,
   type PluginChange,
   type PluginManifest,
@@ -13,6 +18,7 @@ import {
   type PluginResult,
 } from '@/lib/localPlugins';
 import { formatSize } from '@/lib/sftp-helpers';
+import { ModelEndpoint, PluginModelDisclosure } from './PluginModelDisclosure';
 import { usePluginRequest } from './usePluginRequest';
 
 /** 弹层和操作选择器由各端提供。内容、权限选择和调用流程完全共用。 */
@@ -82,12 +88,18 @@ function Permissions({
   return (
     <section aria-label="插件权限" className="space-y-2">
       <h3 className="text-body font-medium text-fg">{required.length ? '插件权限' : '可选权限'}</h3>
-      {required.map((id) => (
-        <div key={id} className="flex items-center justify-between gap-3 text-body text-fg">
-          <span>{permissionLabel(id) ?? id}</span>
-          <span className="shrink-0 text-meta text-fg-secondary">必需</span>
-        </div>
-      ))}
+      {required.map((id) => {
+        const provider = id === MODEL_PROVIDER_PERMISSION && manifest.modelProvider;
+        return (
+          <div key={id} className="space-y-2">
+            <div className="flex items-center justify-between gap-3 text-body text-fg">
+              <span>{provider ? '提供模型服务' : permissionLabel(id) ?? id}</span>
+              <span className="shrink-0 text-meta text-fg-secondary">必需</span>
+            </div>
+            {provider && <PluginModelDisclosure provider={provider} />}
+          </div>
+        );
+      })}
       {optional.map((id) => {
         const name = permissionLabel(id);
         return (
@@ -219,16 +231,107 @@ function RunForm({ plugin, Picker, request }: {
   );
 }
 
+type KeyMode = 'setKey' | 'clearKey';
+const keyPattern = /^[!-~]+$/;
+
+function ModelKeyForm({ plugin, mode, open, request, onCancel, onChanged }: {
+  plugin: EnabledModelPlugin;
+  mode: KeyMode;
+  open: boolean;
+  request: ReturnType<typeof usePluginRequest>;
+  onCancel: () => void;
+  onChanged: DialogProps['onChanged'];
+}) {
+  const { manifest } = plugin;
+  const clearing = mode === 'clearKey';
+  const input = useRef<HTMLInputElement>(null);
+  const [status, setStatus] = useState<'empty' | 'invalid' | 'ready'>('empty');
+  // 密钥只留在密码输入框里。取消、切换页面、关闭动画开始或提交时立即清空。
+  useLayoutEffect(() => {
+    const field = input.current;
+    return () => { if (field) field.value = ''; };
+  }, [open]);
+
+  const submit = () => {
+    const key = clearing ? null : input.current?.value.trim();
+    if (!clearing && (!key || !keyPattern.test(key))) return;
+    if (input.current) input.current.value = '';
+    setStatus('empty');
+    void request.run(
+      () => setPluginModelKey(plugin, key ?? null),
+      (next) => onChanged(manifest.id, next, manifest.name + (clearing ? ' 已清除密钥' : ' 已保存密钥')),
+      { cancellable: false },
+    );
+  };
+  return (
+    <>
+      <div className="space-y-1">
+        <h3 className="text-title text-fg">{manifest.name}</h3>
+        <p className="text-meta text-fg-secondary">{manifest.id} · {manifest.version}</p>
+      </div>
+      <p className="text-meta text-fg-secondary">
+        密钥仅保存在本机。请确认信任接收密钥的服务。
+        <ModelEndpoint endpoint={manifest.modelProvider.endpoint} />
+      </p>
+      {clearing ? (
+        <p className="text-body text-fg">
+          清除后，使用本插件的渠道都将停止请求。重新设置密钥即可恢复。
+          {plugin.modelKeyUnavailable && '若设备暂时无法删除密钥，会立即撤销旧密钥的使用权限，下次读取插件列表时重试删除。'}
+        </p>
+      ) : (
+        <div className="space-y-2">
+          <label className="block text-body text-fg">
+            模型密钥
+            <input
+              ref={input}
+              type="password"
+              autoComplete="off"
+              autoCapitalize="none"
+              spellCheck={false}
+              placeholder="输入密钥，无需 Bearer 前缀"
+              aria-invalid={status === 'invalid'}
+              className="field mt-1.5 w-full min-w-0 rounded-lg px-3 py-2 text-body text-fg"
+              onChange={(e) => {
+                request.clear();
+                const value = e.target.value.trim();
+                setStatus(!value ? 'empty' : keyPattern.test(value) ? 'ready' : 'invalid');
+              }}
+            />
+          </label>
+          {status === 'invalid' && (
+            <p role="alert" className="text-meta text-red-500">请仅填写密钥本身，不包含空格、中文或 Bearer 前缀。</p>
+          )}
+          <p className="text-meta text-fg-secondary">
+            保存后立即生效，正在使用此插件的请求会中止。停用、更新、回退或重新授权后需重新填写。
+          </p>
+        </div>
+      )}
+      <div className="flex flex-wrap justify-end gap-2">
+        <Button variant="secondary" className="hit-area" onClick={onCancel}>取消</Button>
+        <Button
+          variant={clearing ? 'danger' : 'primary'}
+          className="hit-area"
+          loading={request.busy}
+          disabled={!clearing && status !== 'ready'}
+          onClick={submit}
+        >
+          {clearing ? '确认清除' : '保存密钥'}
+        </Button>
+      </div>
+    </>
+  );
+}
+
 export function PluginDialog({
   view, open, Sheet, Picker, onClose, onChanged, onConflict,
 }: DialogProps) {
   const request = usePluginRequest(onConflict);
   const current = view.kind === 'install' ? view.preview.current : view.plugin;
-  const [mode, setMode] = useState<PluginView['kind'] | 'rollback' | 'remove'>(view.kind);
+  const [mode, setMode] = useState<PluginView['kind'] | 'rollback' | 'remove' | KeyMode>(view.kind);
   const contentRef = useRef<HTMLDivElement>(null);
   // 确认页沿用管理弹层，避免从底部按钮进入时错过插件名和版本。
   useLayoutEffect(() => {
-    if (mode === 'rollback' || mode === 'remove') {
+    if (mode === 'rollback' || mode === 'remove' || mode === 'setKey' || mode === 'clearKey') {
       contentRef.current?.scrollIntoView?.({ block: 'start' });
     }
   }, [mode]);
@@ -238,6 +341,11 @@ export function PluginDialog({
   const digest = view.kind === 'install' ? view.preview.digest : rollback ? undefined : view.plugin.digest;
   const managing = mode === 'manage' && current?.enabled;
   const editing = managing && !current.needsRegrant;
+  const keyPlugin = current && isModelPluginEnabled(current) && current.manifest.modelProvider.auth === 'bearer'
+    ? current : null;
+  const keyRecorded = current?.hasModelKey || current?.modelKeyUnavailable;
+  const keyAction = keyRecorded ? '更换密钥' : '设置密钥';
+  const changingKey = mode === 'setKey' || mode === 'clearKey';
   const [draft, setDraft] = useState(() =>
     editing ? current.grants : manifest.permissions.required,
   );
@@ -264,6 +372,8 @@ export function PluginDialog({
     manage: '管理插件',
     rollback: '确认回退',
     remove: '卸载插件',
+    setKey: keyAction,
+    clearKey: '清除密钥',
   }[mode];
   const primary = mode === 'install'
     ? current ? '替换并启用' : actionLabels.install
@@ -284,10 +394,20 @@ export function PluginDialog({
         <fieldset disabled={!open || request.busy} className="min-w-0 space-y-4">
           {view.kind === 'run' ? (
             <RunForm plugin={view.plugin} Picker={Picker} request={request} />
+          ) : changingKey && keyPlugin ? (
+            <ModelKeyForm
+              plugin={keyPlugin}
+              mode={mode}
+              open={open}
+              request={request}
+              onCancel={goBack}
+              onChanged={onChanged}
+            />
           ) : mode === 'remove' ? (
             <>
               <p className="text-body text-fg">
                 将从此设备删除「{manifest.name}」及其保留的旧版本，同时撤销授权。原始安装文件不受影响。
+                {keyRecorded && '本机保存的模型密钥也会清除。'}
               </p>
               <p className="text-meta text-fg-secondary">{manifest.id} · {manifest.version}</p>
               <div className="flex justify-end gap-2">
@@ -310,6 +430,14 @@ export function PluginDialog({
                         {current.manifest.version} → {manifest.version}，请重新核对权限。
                       </p>
                     )}
+                    {current?.manifest.modelProvider &&
+                      current.manifest.modelProvider.endpoint !== manifest.modelProvider?.endpoint && (
+                        <p>
+                          {manifest.modelProvider ? '模型请求地址将更改，原地址为' : '此版本不再提供模型服务。原地址为'}
+                          <ModelEndpoint endpoint={current.manifest.modelProvider.endpoint} />
+                        </p>
+                      )}
+                    {keyRecorded && <p>确认后会清除当前模型密钥，旧版密钥不会恢复。</p>}
                     <p>本地插件未经签名验证。请确认文件来源可信后再启用。</p>
                   </div>
                 </div>
@@ -322,10 +450,50 @@ export function PluginDialog({
                   onChange={rollback ? setPreviousDraft : setDraft}
                 />
               )}
+              {managing && keyPlugin && (
+                <section className="space-y-2">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className="mr-auto text-body text-fg">
+                      {keyPlugin.modelKeyUnavailable ? MODEL_KEY_UNAVAILABLE :
+                        keyPlugin.hasModelKey ? '密钥已保存' : '尚未设置密钥'}
+                    </span>
+                    {keyRecorded && (
+                      <Button
+                        variant="ghost"
+                        className="hit-area"
+                        disabled={changed}
+                        onClick={() => { request.clear(); setMode('clearKey'); }}
+                      >
+                        清除密钥
+                      </Button>
+                    )}
+                    <Button
+                      variant="secondary"
+                      className="hit-area"
+                      disabled={changed}
+                      onClick={() => { request.clear(); setMode('setKey'); }}
+                    >
+                      {keyAction}
+                    </Button>
+                  </div>
+                  {changed && (
+                    <p className="text-meta text-fg-secondary">
+                      {keyRecorded && '保存权限会清除当前模型密钥。'}
+                      请先保存或还原权限更改，再管理密钥。
+                    </p>
+                  )}
+                </section>
+              )}
               {managing && (
                 <p className="text-meta text-fg-secondary">
-                  {changed ? '保存权限或停用都会清除当前插件的临时状态。' : '停用会清除临时状态。'}
-                  {current.grants.length > 0 && '停用还会撤销全部权限。'}
+                  {current.manifest.modelProvider?.auth === 'bearer' ? (
+                    '停用会撤销授权。停用、更新、回退或重新授权会清除模型密钥和临时状态。'
+                  ) : (
+                    <>
+                      {changed ? '保存权限或停用都会清除当前插件的临时状态。' : '停用会清除临时状态。'}
+                      {current.grants.length > 0 && '停用还会撤销全部权限。'}
+                    </>
+                  )}
                 </p>
               )}
               <div className="flex flex-wrap justify-end gap-2">
@@ -383,7 +551,7 @@ export function PluginDialog({
             {request.feedback.message}
           </p>
         )}
-        {request.busy && (
+        {request.busy && !changingKey && (
           <div className="flex items-center justify-between gap-3">
             <p role="status" className="text-meta text-fg-secondary">
               {request.cancelling ? '正在取消…' : '正在处理…'}

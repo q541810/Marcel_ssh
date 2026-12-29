@@ -105,10 +105,16 @@ pub async fn config_delete_jump_passphrase(connection_id: String) -> Result<(), 
 /// 多渠道模型服务：每个渠道独立密钥，account = `llm_channel_{channel_id}`。
 #[tauri::command]
 pub async fn config_save_llm_channel_api_key(
+    state: tauri::State<'_, crate::AppState>,
     channel_id: String,
     api_key: String,
 ) -> Result<(), AppError> {
     let api_key = zeroize::Zeroizing::new(api_key);
+    state
+        .settings
+        .read()
+        .await
+        .check_ordinary_credentials(&channel_id)?;
     keychain::set(&SecretSlot::LlmChannel(channel_id), &api_key)
 }
 
@@ -119,7 +125,15 @@ pub async fn config_save_llm_channel_api_key(
 ///
 /// 密钥链删除成功时同一处清除缓存，和机密同步落地走同一路径。
 #[tauri::command]
-pub async fn config_delete_llm_channel_api_key(channel_id: String) -> Result<(), AppError> {
+pub async fn config_delete_llm_channel_api_key(
+    state: tauri::State<'_, crate::AppState>,
+    channel_id: String,
+) -> Result<(), AppError> {
+    state
+        .settings
+        .read()
+        .await
+        .check_ordinary_credentials(&channel_id)?;
     keychain::delete(&SecretSlot::LlmChannel(channel_id))
 }
 
@@ -129,8 +143,14 @@ pub async fn config_delete_llm_channel_api_key(channel_id: String) -> Result<(),
 /// `x-opencode-session` 这类非机密指纹头。真正机密的东西（API Key）不走这里。
 #[tauri::command]
 pub async fn config_get_llm_channel_headers(
+    state: tauri::State<'_, crate::AppState>,
     channel_id: String,
 ) -> Result<std::collections::BTreeMap<String, String>, AppError> {
+    state
+        .settings
+        .read()
+        .await
+        .check_ordinary_credentials(&channel_id)?;
     let Some(json) = keychain::get(&SecretSlot::LlmChannelHeaders(channel_id.clone()))? else {
         return Ok(Default::default());
     };
@@ -151,9 +171,15 @@ pub async fn config_get_llm_channel_headers(
 /// 保存某渠道的自定义请求头。传空 map 等于清空（删掉密钥链条目）。
 #[tauri::command]
 pub async fn config_save_llm_channel_headers(
+    state: tauri::State<'_, crate::AppState>,
     channel_id: String,
     headers: std::collections::BTreeMap<String, String>,
 ) -> Result<(), AppError> {
+    state
+        .settings
+        .read()
+        .await
+        .check_ordinary_credentials(&channel_id)?;
     if headers.is_empty() {
         keychain::delete(&SecretSlot::LlmChannelHeaders(channel_id))?;
         return Ok(());

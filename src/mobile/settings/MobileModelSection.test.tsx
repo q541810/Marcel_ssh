@@ -2,11 +2,16 @@
 import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { invoke } from '@tauri-apps/api/core';
 import type { AppSettings } from '@/lib/types';
-import { emptyRegistry } from '@/lib/llmRegistry';
+import { createModel, emptyRegistry, modelOptionsByChannel, pluginChannelUrl } from '@/lib/llmRegistry';
+import { getLlmChannelHeaders, llmListModels, saveLlmChannelHeaders } from '@/lib/tauri';
+import { changePlugin, setPluginModelKey } from '@/lib/localPlugins';
+import { modelPlugin } from '@/lib/modelPlugin.test-fixture';
 import { SettingsActionsProvider } from '@/hooks/SettingsActionsContext';
 import { MobileModelSection } from './MobileModelSection';
 
+vi.mock('@tauri-apps/api/core', () => ({ invoke: vi.fn() }));
 vi.mock('@/lib/tauri', () => ({
   llmListModels: vi.fn(async () => [{ id: 'kimi-k3' }, { id: 'openai/gpt-6-luna:latest' }]),
   getLlmChannelHeaders: vi.fn(async () => ({})),
@@ -16,6 +21,8 @@ vi.mock('@/lib/tauri', () => ({
 let root: Root;
 let host: HTMLDivElement;
 beforeEach(() => {
+  vi.clearAllMocks();
+  vi.mocked(invoke).mockReset();
   vi.useFakeTimers();
   vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
   vi.stubGlobal('ResizeObserver', class { observe() {} unobserve() {} disconnect() {} });
@@ -31,24 +38,172 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 
+async function renderSection(registry = emptyRegistry()) {
+  const updates: Partial<AppSettings>[] = [];
+  await act(async () => root.render(
+    <SettingsActionsProvider value={{
+      settings: { llmRegistry: registry } as AppSettings,
+      update: (patch) => updates.push(patch),
+      setPreview: () => {}, saving: false, saveError: null, validationErrors: [],
+      registerValidator: () => () => {}, clearValidationErrors: () => {},
+    }}>
+      <MobileModelSection />
+    </SettingsActionsProvider>,
+  ));
+  return updates;
+}
+
+describe('Android 本机插件渠道', () => {
+  const plugin = modelPlugin();
+  const ipc = vi.mocked(invoke);
+  const channel = {
+    id: 'from-desktop', name: '桌面同步渠道', enabled: true,
+    apiProtocol: 'plugin', baseUrl: pluginChannelUrl(plugin.manifest.id),
+  };
+  const model = createModel(channel.id, 'synced-model');
+  const synced = () => ({
+    ...emptyRegistry(), channels: [channel], models: [model], lastUsedModelId: model.id,
+  });
+  const button = (label: string) => [...document.querySelectorAll('button')].find((el) => el.textContent === label)!;
+  const channelRow = () => [...document.querySelectorAll('button')].find((el) => el.textContent?.includes(channel.name))!;
+  const picker = () => document.querySelector<HTMLButtonElement>('button[aria-label^="模型插件"]');
+  const click = async (target: string | HTMLButtonElement) => {
+    await act(async () => (typeof target === 'string' ? button(target) : target).click());
+    await act(async () => { vi.advanceTimersByTime(450); });
+  };
+  const closeTop = () => {
+    const buttons = [...document.querySelectorAll('button')].filter((el) => el.textContent === '关闭');
+    return click(buttons[buttons.length - 1]);
+  };
+  function noDirectCredentials() {
+    expect(getLlmChannelHeaders).not.toHaveBeenCalled();
+    expect(saveLlmChannelHeaders).not.toHaveBeenCalled();
+    expect(document.querySelector('input[type="password"]')).toBeNull();
+    expect(document.body.textContent).not.toContain('自定义请求头');
+    expect(document.body.textContent).not.toContain('marcel-plugin.invalid');
+  }
+
+  it('从已安装的授权插件列出模型，无密钥也可与同名普通模型并列保存', async () => {
+    ipc.mockResolvedValue([plugin, { ...modelPlugin('disabled', '已停用'), enabled: false }]);
+    const registry = emptyRegistry();
+    registry.channels.push({ id: 'direct', name: '直连', enabled: true, baseUrl: 'https://direct.example.com' });
+    registry.models.push(createModel('direct', 'kimi-k3'));
+    registry.lastUsedModelId = registry.models[0].id;
+    const updates = await renderSection(registry);
+    await click('+ 添加渠道');
+    await click('本机插件');
+    expect(button('保存渠道').disabled).toBe(true);
+    await click(picker()!);
+    const options = [...document.querySelectorAll<HTMLButtonElement>('[role="radiogroup"][aria-label="模型插件"] [role="radio"]')];
+    expect(options.map((el) => el.textContent)).toEqual(['本机示例local.demo']);
+    await click(options[0]);
+    expect(document.body.textContent).toContain('请先设置插件密钥');
+    expect(document.querySelector('bdi')?.textContent).toBe(plugin.manifest.modelProvider?.endpoint);
+    expect(document.body.textContent).toContain('系统提示');
+    await click('获取列表');
+    await click('kimi-k3');
+    await click('保存');
+    expect(updates).toEqual([]);
+    await click('保存渠道');
+    const saved = updates[updates.length - 1].llmRegistry!;
+    const added = saved.channels[1];
+    expect(added).toEqual({ ...channel, id: expect.any(String), name: plugin.manifest.name });
+    expect(llmListModels).toHaveBeenCalledWith(added.id, channel.baseUrl, null);
+    expect(saved.models[1]).toMatchObject({ channelId: added.id, modelName: 'kimi-k3' });
+    expect(modelOptionsByChannel(saved).map((g) => g.label)).toEqual(['直连', plugin.manifest.name]);
+    expect(saved.lastUsedModelId).toBe(registry.lastUsedModelId);
+    noDirectCredentials();
+  });
+
+  it('未安装时渠道列表明确告知原因，允许保留配置，取消编辑和停用渠道都不会跨端借用凭据', async () => {
+    ipc.mockResolvedValue([]);
+    const updates = await renderSection(synced());
+    expect(channelRow().textContent).toContain('本机未安装该插件');
+    await click(channelRow());
+    expect(document.body.textContent).toContain('synced-model');
+    expect(button('获取列表').disabled).toBe(true);
+    expect(picker()).toBeNull();
+    expect(document.querySelector('[aria-label="渠道来源"]')).toBeNull();
+    const enabled = () => document.querySelector<HTMLButtonElement>('button[aria-label="启用渠道"]')!;
+    await click(enabled());
+    await click('关闭');
+    expect(updates).toEqual([]);
+    await click(channelRow());
+    expect(enabled().getAttribute('aria-checked')).toBe('true');
+    await click(enabled());
+    await click('保存渠道');
+    expect(updates[updates.length - 1]?.llmRegistry).toMatchObject({
+      channels: [{ ...channel, enabled: false }], models: [model], lastUsedModelId: model.id,
+    });
+    expect(llmListModels).not.toHaveBeenCalled();
+    noDirectCredentials();
+  });
+
+  it('模型请求出错时可以重试，关掉列表后返回的结果不会自动进入草稿', async () => {
+    ipc.mockResolvedValue([plugin]);
+    const updates = await renderSection(synced());
+    let finish!: (models: { id: string }[]) => void;
+    vi.mocked(llmListModels)
+      .mockRejectedValueOnce({ kind: 'PluginError', message: '暂时无法读取模型' })
+      .mockReturnValueOnce(new Promise((resolve) => { finish = resolve; }));
+    await click(channelRow());
+    await click('获取列表');
+    expect(document.body.textContent).toContain('暂时无法读取模型');
+    await click('重试');
+    expect(llmListModels).toHaveBeenCalledTimes(2);
+    await closeTop();
+    await act(async () => finish([{ id: 'late-model' }]));
+    expect(document.body.textContent).not.toContain('late-model');
+    await click('保存渠道');
+    expect(updates[updates.length - 1]?.llmRegistry?.models).toEqual([model]);
+    noDirectCredentials();
+  });
+
+  it('关闭并重开弹层只排队一次，列表返回后再次获取会刷新，密钥更新时不复用旧修订', async () => {
+    ipc.mockResolvedValue([plugin]);
+    const updates = await renderSection(synced());
+    let finish!: (models: { id: string }[]) => void;
+    vi.mocked(llmListModels).mockReturnValueOnce(new Promise((resolve) => { finish = resolve; }));
+    await click(channelRow());
+    await click('获取列表');
+    expect(document.body.textContent).toContain('正在读取插件模型');
+    await closeTop();
+    await closeTop();
+    await click(channelRow());
+    await click('获取列表');
+    expect(llmListModels).toHaveBeenCalledOnce();
+    await act(async () => finish([{ id: 'shared-result' }]));
+    expect(document.body.textContent).toContain('shared-result');
+    await closeTop();
+    vi.mocked(llmListModels).mockReturnValueOnce(new Promise((resolve) => { finish = resolve; }));
+    await click('获取列表');
+    expect(llmListModels).toHaveBeenCalledTimes(2);
+    const keyed = { ...plugin, revision: 'two', hasModelKey: true };
+    ipc.mockResolvedValueOnce(keyed).mockResolvedValue([keyed]);
+    await act(async () => { await setPluginModelKey(plugin, 'test-value'); });
+    expect(llmListModels).toHaveBeenCalledTimes(3);
+    expect(channelRow().textContent).toContain('插件已就绪');
+    await act(async () => finish([{ id: 'old-revision' }]));
+    expect(document.body.textContent).not.toContain('old-revision');
+    expect(document.body.textContent).toContain('kimi-k3');
+    const disabled = { ...keyed, enabled: false };
+    ipc.mockResolvedValueOnce(disabled).mockResolvedValue([disabled]);
+    await act(async () => { await changePlugin(keyed, 'disable', [], 'disable'); });
+    expect(channelRow().textContent).toContain('插件已停用');
+    expect(document.body.textContent).not.toContain('kimi-k3');
+    expect(updates).toEqual([]);
+    noDirectCredentials();
+  });
+});
+
 describe('Android 新增模型自动填充', () => {
   it.each([
     { apiProtocol: 'chat-completions', modelName: 'kimi-k3', contextWindow: 1_048_576, reasoningEfforts: ['low', 'high', 'max'] },
     { apiProtocol: 'responses', modelName: 'openai/gpt-6-luna:latest', contextWindow: 1_050_000, reasoningEfforts: ['none', 'low', 'medium', 'high', 'xhigh', 'max'] },
   ] as const)('$apiProtocol 从模型列表预选时立即填表', async ({ apiProtocol, modelName, contextWindow, reasoningEfforts }) => {
-    const updates: Partial<AppSettings>[] = [];
     const registry = emptyRegistry();
     registry.channels.push({ id: 'channel', name: '测试渠道', baseUrl: 'https://example.com/v1', enabled: true, apiProtocol });
-    await act(async () => root.render(
-      <SettingsActionsProvider value={{
-        settings: { llmRegistry: registry } as AppSettings,
-        update: (patch) => updates.push(patch),
-        setPreview: () => {}, saving: false, saveError: null, validationErrors: [],
-        registerValidator: () => () => {}, clearValidationErrors: () => {},
-      }}>
-        <MobileModelSection />
-      </SettingsActionsProvider>,
-    ));
+    const updates = await renderSection(registry);
     await act(async () => [...document.body.querySelectorAll('button')].find((el) => el.textContent?.includes('测试渠道'))!.click());
     await act(async () => [...document.body.querySelectorAll('button')].find((el) => el.textContent === '获取列表')!.click());
     await act(async () => { await Promise.resolve(); });
@@ -67,19 +222,9 @@ describe('Android 新增模型自动填充', () => {
 
 describe('渠道接口协议', () => {
   it('手机端可把渠道切到 Responses，保存后写进设置；默认协议在渠道列表里不打标', async () => {
-    const updates: Partial<AppSettings>[] = [];
     const registry = emptyRegistry();
     registry.channels.push({ id: 'channel', name: 'OpenAI', baseUrl: 'https://api.openai.com/v1', enabled: true });
-    await act(async () => root.render(
-      <SettingsActionsProvider value={{
-        settings: { llmRegistry: registry } as AppSettings,
-        update: (patch) => updates.push(patch),
-        setPreview: () => {}, saving: false, saveError: null, validationErrors: [],
-        registerValidator: () => () => {}, clearValidationErrors: () => {},
-      }}>
-        <MobileModelSection />
-      </SettingsActionsProvider>,
-    ));
+    const updates = await renderSection(registry);
     // 渠道列表：默认的 Chat Completions 不打标，界面上不出现「Responses」字样
     expect(document.body.textContent).not.toContain('Responses');
 

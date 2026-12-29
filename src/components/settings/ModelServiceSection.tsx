@@ -10,6 +10,8 @@ import { ValidatedInput } from './ValidatedInput';
 import { useSettingsActions } from '@/hooks/SettingsActionsContext';
 import { contextWindowHint } from '@/lib/contextWindowHints';
 import ChannelEditModal from './ChannelEditModal';
+import { PluginChannelSummary } from './ChannelFields';
+import { pluginChannelStatus, useModelPlugins } from '@/lib/useModelPlugins';
 import { validateRetryHttpStatuses } from '@/lib/llmParams';
 import {
   modelsOfChannel,
@@ -21,6 +23,7 @@ import {
   shiftChannel,
   findModel,
   modelReasoningEfforts,
+  isPluginChannel,
   API_PROTOCOL_RESPONSES,
   channelApiProtocol,
 } from '@/lib/llmRegistry';
@@ -36,6 +39,7 @@ export function ModelServiceSection() {
 
   // llmRegistry.ts 的权威 emptyRegistry（不再手抄第 4 份空注册表字面量）
   const registry: LlmRegistry = settings.llmRegistry ?? emptyRegistry();
+  const catalog = useModelPlugins(registry.channels.some(isPluginChannel));
   const slots: ModelSlots = registry.slots;
   const netPolicy: NetPolicy = registry.netPolicy;
 
@@ -349,7 +353,7 @@ export function ModelServiceSection() {
           <div>
             <div className="text-body font-medium text-fg">渠道</div>
             <div className="text-meta text-fg-tertiary mt-1">
-              OpenAI 兼容接入点（OpenRouter / DeepSeek / 硅基流动 / Ollama / OpenAI 官方等）
+              直接连接模型服务或使用本机插件
             </div>
           </div>
           <Button size="sm" onClick={() => setChannelEditor({ open: true })}>
@@ -360,13 +364,14 @@ export function ModelServiceSection() {
         {registry.channels.length === 0 ? (
           <div className="rounded-xl border border-dashed border-edge-subtle py-8 text-center">
             <p className="text-body text-fg-tertiary">还没有渠道。点击「添加渠道」接入第一个模型服务。</p>
-            <p className="text-meta text-fg-disabled mt-1">API Key 加密保存在系统密钥链，不会落盘。</p>
+            <p className="text-meta text-fg-disabled mt-1">密钥由系统密钥链保管，插件无法读取。</p>
           </div>
         ) : (
           <ul className="divide-y divide-edge-subtle overflow-hidden rounded-xl border border-edge-subtle">
             {registry.channels.map((ch, idx) => {
               const models = modelsOfChannel(registry, ch.id);
-              const hasKey = channelKeyStatus[ch.id] ?? !!ch.apiKey;
+              const plugin = isPluginChannel(ch) ? pluginChannelStatus(ch, catalog) : null;
+              const hasKey = !plugin && (channelKeyStatus[ch.id] ?? !!ch.apiKey);
               const isFirst = idx === 0;
               const isLast = idx === registry.channels.length - 1;
               return (
@@ -403,18 +408,22 @@ export function ModelServiceSection() {
                         </span>
                       )}
                       {/* 默认协议（Chat Completions）不打标，免得每行都挂着同样的标签 */}
-                      {channelApiProtocol(ch) === API_PROTOCOL_RESPONSES && (
+                      {!plugin && channelApiProtocol(ch) === API_PROTOCOL_RESPONSES && (
                         <span className="text-caption px-2 py-0.5 rounded bg-fill-soft text-fg-secondary">
                           Responses
                         </span>
                       )}
                     </div>
-                    <div className="text-meta text-fg-tertiary font-mono truncate mt-1">
-                      {ch.baseUrl || <span className="text-amber-500/80">未填写 Base URL</span>}
-                    </div>
-                    <div className="text-caption text-fg-disabled mt-1">
-                      {models.length} 个模型 · {hasKey ? '已配置密钥' : '未配置密钥'}
-                    </div>
+                    {plugin ? <PluginChannelSummary status={plugin} count={models.length} /> : (
+                      <>
+                        <div className="text-meta text-fg-tertiary font-mono truncate mt-1">
+                          {ch.baseUrl || <span className="text-amber-500/80">未填写 Base URL</span>}
+                        </div>
+                        <div className="text-caption text-fg-disabled mt-1">
+                          {models.length} 个模型 · {hasKey ? '已配置密钥' : '未配置密钥'}
+                        </div>
+                      </>
+                    )}
                   </div>
                   <button
                     type="button"

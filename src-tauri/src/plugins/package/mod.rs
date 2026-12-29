@@ -14,8 +14,9 @@ use crate::plugins::{PluginError, Result};
 
 pub use archive::{digest, parse, Package, MAX_PACKAGE_BYTES};
 
-pub const API_VERSION: &str = "2.0.0";
+pub const API_VERSION: &str = "2.1.0";
 pub const HOST_INFO: &str = "host.info";
+pub const MODEL_PROVIDER: &str = "model.provider";
 pub const MAX_BUFFER_BYTES: usize = 1024 * 1024;
 
 const FORMAT_VERSION: u32 = 1;
@@ -36,7 +37,10 @@ pub struct Manifest {
     pub runtime: String,
     pub platforms: Vec<String>,
     pub permissions: Permissions,
+    #[serde(default)]
     pub actions: Vec<Action>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_provider: Option<ModelProvider>,
     pub buffer_bytes: u32,
     pub module_sha256: String,
 }
@@ -56,6 +60,23 @@ pub struct Action {
     pub op: u32,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ModelProvider {
+    pub endpoint: String,
+    pub auth: ModelAuth,
+    pub models_op: u32,
+    pub request_op: u32,
+    pub event_op: u32,
+}
+
+#[derive(Debug, Copy, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ModelAuth {
+    None,
+    Bearer,
+}
+
 fn invalid(message: &str) -> PluginError {
     PluginError::Invalid(message.into())
 }
@@ -64,12 +85,52 @@ fn incompatible(message: &str) -> PluginError {
     PluginError::Incompatible(message.into())
 }
 
-fn identifier(id: &str) -> bool {
+pub(crate) fn identifier(id: &str) -> bool {
     id.as_bytes().first().is_some_and(u8::is_ascii_lowercase)
         && id.as_bytes().last().is_some_and(u8::is_ascii_alphanumeric)
         && id.bytes().all(|b| {
             b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'.' | b'_' | b'-')
         })
+}
+
+/// 清单、版本索引和实际发包共用。地址按授权时的原文展示，不能容许 URL
+/// 解析器静默改写主机或路径。允许域名大小写、显式默认端口和省略根路径。
+pub(crate) fn valid_model_endpoint(endpoint: &str) -> bool {
+    let Ok(url) = url::Url::parse(endpoint) else {
+        return false;
+    };
+    let Some((scheme, rest)) = endpoint.split_once("://") else {
+        return false;
+    };
+    let Some(host) = url.host_str() else {
+        return false;
+    };
+    let (authority, path) = rest.split_once('/').unwrap_or((rest, ""));
+    if !scheme.eq_ignore_ascii_case(url.scheme())
+        || url.query().is_some()
+        || url.fragment().is_some()
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || !(authority.eq_ignore_ascii_case(host)
+            || url
+                .port_or_known_default()
+                .is_some_and(|port| authority.eq_ignore_ascii_case(&format!("{host}:{port}"))))
+        || url.path().strip_prefix('/') != Some(path)
+        || !percent_encoding::percent_decode_str(path)
+            .decode_utf8()
+            .is_ok_and(|text| safe_text(&text, false))
+    {
+        return false;
+    }
+    match url.scheme() {
+        "https" => true,
+        "http" => match url.host() {
+            Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+            Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+            _ => false,
+        },
+        _ => false,
+    }
 }
 
 // 授权页要能辨认名称，禁止用控制字符把版本号、权限等文字倒排或另起一行。
@@ -85,7 +146,7 @@ fn safe_text(text: &str, multiline: bool) -> bool {
     })
 }
 
-fn label(text: &str) -> bool {
+pub(crate) fn label(text: &str) -> bool {
     safe_text(text, false)
         && text.chars().any(|c| {
             !c.is_whitespace() && !matches!(c, '\u{200c}' | '\u{200d}' | '\u{fe00}'..='\u{fe0f}')
@@ -133,13 +194,11 @@ impl Manifest {
         }
         let version =
             Version::parse(&self.version).map_err(|_| invalid("插件版本须使用完整的语义版本号"))?;
-        let api = VersionReq::parse(&self.api).map_err(|_| invalid("插件接口版本范围无效"))?;
-        let app = self
-            .app
-            .as_deref()
-            .map(VersionReq::parse)
-            .transpose()
-            .map_err(|_| invalid("应用版本范围无效"))?;
+        target.check_versions(
+            &self.api,
+            self.app.as_deref(),
+            self.model_provider.is_some(),
+        )?;
         if self.module_sha256.len() != 64
             || !self
                 .module_sha256
@@ -169,8 +228,24 @@ impl Manifest {
         {
             return Err(invalid("请检查插件权限名，必需和可选权限不能重复"));
         }
+        let required = self
+            .permissions
+            .required
+            .iter()
+            .any(|p| p == MODEL_PROVIDER);
+        if self.model_provider.is_some() != required
+            || self
+                .permissions
+                .optional
+                .iter()
+                .any(|p| p == MODEL_PROVIDER)
+        {
+            return Err(invalid(
+                "提供模型服务须同时声明 modelProvider 和必需权限 model.provider",
+            ));
+        }
         let (mut ids, mut ops) = (HashSet::new(), HashSet::new());
-        if self.actions.is_empty()
+        if (self.actions.is_empty() && self.model_provider.is_none())
             || self.actions.iter().any(|action| {
                 !identifier(&action.id)
                     || !label(&action.name)
@@ -179,7 +254,22 @@ impl Manifest {
                     || !ops.insert(action.op)
             })
         {
-            return Err(invalid("插件至少需要一个有效操作，操作标识和编号不能重复"));
+            return Err(invalid("请提供有效操作或模型服务，操作标识和编号不能重复"));
+        }
+        if let Some(model) = &self.model_provider {
+            if !valid_model_endpoint(&model.endpoint) {
+                return Err(invalid(
+                    "请填写规范的 HTTPS 模型地址，不含账号、查询或片段。仅本机回环 IP 可使用 HTTP",
+                ));
+            }
+            if [model.models_op, model.request_op, model.event_op]
+                .into_iter()
+                .any(|op| op == 0 || !ops.insert(op))
+            {
+                return Err(invalid(
+                    "模型操作编号须非零、互不重复，且不能与手动操作重复",
+                ));
+            }
         }
         if !(1..=MAX_BUFFER_BYTES as u32).contains(&self.buffer_bytes) {
             return Err(PluginError::Limit(format!(
@@ -197,12 +287,6 @@ impl Manifest {
                 "此插件仅支持 {}，请选择适合本机的版本",
                 self.platforms.join("、")
             )));
-        }
-        if !Version::parse(target.api).is_ok_and(|v| api.matches(&v)) {
-            return Err(incompatible("插件接口版本不兼容，请检查插件和应用版本"));
-        }
-        if app.is_some_and(|req| !Version::parse(target.app).is_ok_and(|v| req.matches(&v))) {
-            return Err(incompatible("当前 Marcel 版本不在插件支持范围内"));
         }
         if self
             .permissions
@@ -237,11 +321,34 @@ impl Device<'static> {
         platform: std::env::consts::OS,
         api: API_VERSION,
         app: env!("CARGO_PKG_VERSION"),
-        permissions: &[HOST_INFO],
+        permissions: &[HOST_INFO, MODEL_PROVIDER],
     };
 }
 
 impl Device<'_> {
+    fn check_versions(self, api: &str, app: Option<&str>, provider: bool) -> Result<()> {
+        let api = VersionReq::parse(api).map_err(|_| invalid("插件接口版本范围无效"))?;
+        let app = app
+            .map(VersionReq::parse)
+            .transpose()
+            .map_err(|_| invalid("应用版本范围无效"))?;
+        if !Version::parse(self.api)
+            .is_ok_and(|v| api.matches(&v) && (!provider || v >= Version::new(2, 1, 0)))
+        {
+            return Err(incompatible(&format!(
+                "插件与当前接口 {} 不兼容，请检查 Marcel 更新或选择兼容的插件版本",
+                self.api
+            )));
+        }
+        if app.is_some_and(|req| !Version::parse(self.app).is_ok_and(|v| req.matches(&v))) {
+            return Err(incompatible(&format!(
+                "插件不支持当前 Marcel {}，请检查应用更新或选择兼容的插件版本",
+                self.app
+            )));
+        }
+        Ok(())
+    }
+
     /// 自动选择稳定版。过滤后先按版本优先级，再倾向只为当前平台提供的包。
     /// 仅构建元数据不同视为同版。重装、降级、预发行版仅允许用户手动确认。
     pub fn select_compatible(

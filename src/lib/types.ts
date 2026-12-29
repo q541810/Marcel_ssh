@@ -639,9 +639,10 @@ export interface NetPolicy {
 
 /**
  * 渠道的接口协议（与后端 `llm::registry::ApiProtocol` 同值）。
- * `chat-completions` = OpenAI 兼容接口（默认）；`responses` = OpenAI 的新接口。
+ * `chat-completions` = OpenAI 兼容接口（默认）；`responses` = OpenAI 的新接口；
+ * `plugin` 由用户在本机启用的插件提供，不能按普通接口发送。
  */
-export type ApiProtocol = 'chat-completions' | 'responses';
+export type ApiProtocol = 'chat-completions' | 'responses' | 'plugin';
 
 export interface ResponsesWsOptions {
   liteTools?: boolean;
@@ -654,7 +655,7 @@ export interface ChannelConfig {
   id: string;
   /** 展示名称，如「DeepSeek 官方」「硅基流动」。 */
   name: string;
-  /** API Base URL，如 `https://api.deepseek.com/v1`。必填（拒绝空值）。 */
+  /** 普通渠道的 API 地址。插件渠道只存插件标识对应的保留地址。 */
   baseUrl: string;
   /** API Key。仅内存持有，不落盘（keychain 按渠道独立存储）。 */
   apiKey?: string;

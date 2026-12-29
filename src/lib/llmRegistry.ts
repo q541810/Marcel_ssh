@@ -16,14 +16,45 @@ import type {
 /** 接口协议的取值（与后端 `llm::registry::ApiProtocol::as_str` 同值）。 */
 export const API_PROTOCOL_CHAT: ApiProtocol = 'chat-completions';
 export const API_PROTOCOL_RESPONSES: ApiProtocol = 'responses';
+export const API_PROTOCOL_PLUGIN: ApiProtocol = 'plugin';
+
+// 老客户端只接受 HTTP(S) 渠道配置。保留地址只用作本地绑定标识，不是真实服务地址。
+const PLUGIN_HOST = 'marcel-plugin.invalid';
+const PLUGIN_PREFIX = `https://${PLUGIN_HOST}/`;
+
+export function pluginChannelUrl(id: string): string {
+  return PLUGIN_PREFIX + id;
+}
+
+export function pluginChannelId(baseUrl: string | null | undefined): string | null {
+  // 与后端 plugin_channel_id 一样按原字符串核对，拒绝空白、端口、转义和路径归一化。
+  if (!baseUrl?.startsWith(PLUGIN_PREFIX)) return null;
+  const id = baseUrl.slice(PLUGIN_PREFIX.length);
+  return /^[a-z](?:[a-z0-9._-]*[a-z0-9])?$/.test(id) ? id : null;
+}
+
+export function isPluginAddress(baseUrl: string | null | undefined): boolean {
+  if (!baseUrl) return false;
+  try {
+    return new URL(baseUrl).hostname.replace(/\.+$/, '').toLowerCase() === PLUGIN_HOST;
+  } catch {
+    return false;
+  }
+}
+
+/** 只要一边命中就隔离普通渠道凭据，实际使用还需核对协议与插件标识。 */
+export function isPluginChannel(channel: ChannelConfig | undefined): boolean {
+  return channelApiProtocol(channel) === API_PROTOCOL_PLUGIN || isPluginAddress(channel?.baseUrl);
+}
 
 /**
  * 渠道实际使用的协议：**缺失或不认识的值一律当 Chat Completions**（与后端
  * `ApiProtocol::from_config_value` 同口径——渠道配置跨设备同步，别的设备可能用更新的
  * 版本写来新的取值）。界面与提交都走这里，别在别处比较字面量。
  */
-export function channelApiProtocol(channel: ChannelConfig | undefined): ApiProtocol {
+export function channelApiProtocol(channel: Pick<ChannelConfig, 'apiProtocol'> | undefined): ApiProtocol {
   const protocol = channel?.apiProtocol?.trim();
+  if (protocol === API_PROTOCOL_PLUGIN) return API_PROTOCOL_PLUGIN;
   return protocol === API_PROTOCOL_RESPONSES
     ? API_PROTOCOL_RESPONSES
     : API_PROTOCOL_CHAT;
@@ -53,12 +84,14 @@ export const API_PROTOCOL_OPTIONS: ApiProtocolOption[] = [
 
 /** 该协议接在 Base URL 后面的路径（后端 `LlmHttp::url` 拼的是同一段）。 */
 export function apiProtocolPath(protocol: ApiProtocol): string {
+  if (protocol === API_PROTOCOL_PLUGIN) return '';
   return protocol === API_PROTOCOL_RESPONSES ? '/responses' : '/chat/completions';
 }
 
 /** 给人看的完整请求地址：Base URL 去掉末尾斜杠 + 协议路径。
  *  「协议」这个词太抽象，界面上直接让人看到请求会发到哪。 */
 export function apiProtocolEndpoint(baseUrl: string, protocol: ApiProtocol): string {
+  if (protocol === API_PROTOCOL_PLUGIN || isPluginAddress(baseUrl)) return '';
   return baseUrl.trim().replace(/\/+$/, '') + apiProtocolPath(protocol);
 }
 

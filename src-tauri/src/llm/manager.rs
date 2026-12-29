@@ -37,7 +37,7 @@ pub fn is_effectively_empty_response(msg: &LlmMessage) -> bool {
 /// LLM Manager — 负责整个应用的 LLM 请求生命周期、连接池复用、统一取消信号控制、流状态管理与错误重试调度。
 ///
 /// 它只认 [`LlmProvider`] 这个插槽，不知道请求最终走的是哪种协议：重试、取消、
-/// 哑火判定对 chat/completions 与 responses 一视同仁，协议差异全在适配器里。
+/// 哑火判定对各适配器一视同仁，协议差异全在适配器里。
 #[derive(Clone)]
 pub struct LlmManager {
     config: LlmConfig,
@@ -48,10 +48,23 @@ pub struct LlmManager {
 
 /// 按配置里的协议选适配器——**协议差异唯一的分叉点**，加新协议在这里接一行。
 fn build_provider(config: &LlmConfig) -> Result<Box<dyn LlmProvider>, AppError> {
+    // 也覆盖不经渠道注册表直接构造 LlmConfig 的入口。保留地址不可发给 HTTP。
+    super::registry::check_plugin_route(
+        config.base_url.as_deref().unwrap_or_default(),
+        config.provider_type == ProviderType::Plugin,
+    )?;
     match config.provider_type {
         ProviderType::OpenAI => Ok(Box::new(OpenAiProvider::new(config.clone())?)),
         ProviderType::OpenAiResponses => {
             Ok(Box::new(OpenAiResponsesProvider::new(config.clone())?))
+        }
+        ProviderType::Plugin => {
+            if !config.api_key.is_empty() || !config.extra_headers.is_empty() {
+                return Err(AppError::Config(
+                    "本机插件不能使用普通渠道的 API Key 或自定义请求头".into(),
+                ));
+            }
+            Ok(Box::new(super::plugin::PluginProvider::new(config.clone())))
         }
     }
 }
@@ -347,6 +360,31 @@ mod tests {
         let config = LlmConfig::default();
         let manager = LlmManager::new(config);
         assert!(manager.is_ok());
+    }
+
+    #[test]
+    fn model_plugin_config_never_uses_http_routing_or_channel_credentials() {
+        let mut config = LlmConfig {
+            provider_type: ProviderType::Plugin,
+            base_url: Some("https://marcel-plugin.invalid/example".into()),
+            api_key: String::new(),
+            ..Default::default()
+        };
+        // 主机/插件暂不可用不能使构造器失败而触发总结、审批等辅助槽位的回退。
+        assert!(LlmManager::new(config.clone()).is_ok());
+        config.extra_headers.insert("x-test".into(), "test".into());
+        assert!(LlmManager::new(config.clone()).is_err());
+        config.extra_headers.clear();
+        config.api_key = "ordinary-key".into();
+        assert!(LlmManager::new(config.clone()).is_err());
+        config.provider_type = ProviderType::OpenAI;
+        assert!(LlmManager::new(config.clone()).is_err());
+        config.provider_type = ProviderType::OpenAiResponses;
+        assert!(LlmManager::new(config.clone()).is_err());
+        config.provider_type = ProviderType::Plugin;
+        config.api_key.clear();
+        config.base_url = Some("https://service.example/v1".into());
+        assert!(LlmManager::new(config).is_err());
     }
 
     #[test]

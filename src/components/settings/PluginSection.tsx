@@ -2,7 +2,16 @@ import { useEffect, useRef, useState } from 'react';
 import { FileUp, RotateCw } from 'lucide-react';
 import Button from '@/components/ui/Button';
 import { getErrorMessage } from '@/lib/errors';
-import { choosePlugin, inspectPlugin, listPlugins, type InstalledPlugin } from '@/lib/localPlugins';
+import {
+  choosePlugin,
+  inspectPlugin,
+  isModelPluginEnabled,
+  listPlugins,
+  MODEL_KEY_UNAVAILABLE,
+  publishPluginList,
+  type InstalledPlugin,
+} from '@/lib/localPlugins';
+import { getSettingsPage } from '@/lib/settingsCatalog';
 import { MobileSettingRow } from '@/mobile/settings/MobileSettingRow';
 import { Card, SettingItem } from './helpers';
 import { PluginDialog, type PluginControls, type PluginView } from './PluginDialog';
@@ -42,7 +51,9 @@ export function PluginSection({ desktop = false, active = true, keepAlive = fals
     setOpen(false);
     listPlugins()
       .then((items) => {
-        if (!token.signal.aborted) setPlugins(items);
+        if (token.signal.aborted) return;
+        setPlugins(items);
+        if (refresh) publishPluginList(items);
       })
       .catch((err) => {
         if (!token.signal.aborted) setError(getErrorMessage(err));
@@ -84,6 +95,7 @@ export function PluginSection({ desktop = false, active = true, keepAlive = fals
   };
 
   const locked = loading || picking || open || inspect.busy;
+  const hasUnreadableKey = plugins.some((plugin) => plugin.modelKeyUnavailable);
   const size = desktop ? 'md' : 'sm';
   const importButton = inspect.busy ? (
     <Button
@@ -111,16 +123,16 @@ export function PluginSection({ desktop = false, active = true, keepAlive = fals
   const description = '支持 .marcel-plugin 和 .zip 文件，插件和授权仅保存在此设备。';
   const items = (
     <>
-      {(loading || error || notice) && (
+      {(loading || error || notice || hasUnreadableKey) && (
         <div className="flex items-center justify-between gap-3 py-3 text-meta">
           {error ? (
             <p role="alert" className="wrap-anywhere text-red-500">{error}</p>
           ) : (
             <p role="status" className="wrap-anywhere text-fg-secondary">
-              {loading ? '正在读取插件…' : notice}
+              {loading ? '正在读取插件…' : notice || '请检查设备密钥存储后刷新列表。'}
             </p>
           )}
-          {error && (
+          {(error || hasUnreadableKey) && (
             <Button
               size="sm"
               variant="ghost"
@@ -128,6 +140,7 @@ export function PluginSection({ desktop = false, active = true, keepAlive = fals
               disabled={locked}
               onClick={() => {
                 setError('');
+                setNotice('');
                 setRefresh((n) => n + 1);
               }}
             >
@@ -158,9 +171,17 @@ export function PluginSection({ desktop = false, active = true, keepAlive = fals
                 {plugin.needsRegrant ? '待授权' : problem ? '不可用' : enabled ? '已启用' : '已停用'} · <bdi>{manifest.id}</bdi>
               </p>
               {problem && <p className="mt-1 text-meta text-red-500">{problem}</p>}
+              {isModelPluginEnabled(plugin) && (
+                <p className="mt-1 text-meta text-fg-secondary">
+                  {plugin.modelKeyUnavailable ? MODEL_KEY_UNAVAILABLE + '。' :
+                    plugin.manifest.modelProvider.auth === 'bearer' && !plugin.hasModelKey &&
+                      '使用模型前，请在「管理」中设置密钥。'}
+                  在设置的「{getSettingsPage('model')?.title}」页添加渠道，选择「本机插件」。
+                </p>
+              )}
             </div>
             <div className="ml-auto flex gap-2">
-              {enabled && !problem && (
+              {enabled && !problem && !plugin.needsRegrant && manifest.actions.length > 0 && (
                 <Button
                   variant="secondary"
                   className="hit-area"
@@ -196,7 +217,7 @@ export function PluginSection({ desktop = false, active = true, keepAlive = fals
             sectionId="settings-plugins"
             label="从文件安装"
             description={description}
-            keywords={['本机插件', 'WASM', 'WebAssembly', 'plugin', '授权', '回退', '试运行']}
+            keywords={['本机插件', 'WASM', 'WebAssembly', 'plugin', '授权', '回退', '试运行', '模型插件', '模型密钥']}
             density="compact"
           >
             {importButton}

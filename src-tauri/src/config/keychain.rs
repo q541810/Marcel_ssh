@@ -10,8 +10,7 @@ use zeroize::Zeroizing;
 use crate::data::{DataChangeBus, DataSourceId, SyncTier};
 use crate::error::AppError;
 
-/// Service name used in the system keychain. All entries for this app are scoped
-/// under this service to avoid colliding with other apps.
+/// 既有凭据的系统服务名，不能变更。模型插件使用独立服务名，见 SecretSlot::service。
 const SERVICE: &str = "com.marcel.ssh";
 
 // ── Android ──────────────────────────────────────────────────────────────────
@@ -130,6 +129,8 @@ pub enum SecretSlot {
     /// 理由和 `McpHeaders` 一样——这些头里经常就是令牌（`x-opencode-session` 之类），
     /// 不能明文躺在 `settings.json` 里跟着同步上云。
     LlmChannelHeaders(String),
+    /// 模型插件的本机 Bearer 凭据。修订由宿主随机生成，授权变化后绝不复用。
+    PluginModelKey(uuid::Uuid),
     /// Brave 网页搜索的 Key（账号 `web_search_api_key`，历史账号名不变）。
     ///
     /// 独立槽位，不借给 Tavily / Keenable / DeepSeek / 自定义地址。
@@ -207,12 +208,23 @@ pub enum SecretSlot {
 }
 
 impl SecretSlot {
-    /// 系统密钥链里的账号名（`SERVICE` 下的 user 字段）。**逐字不可改**，见类型文档。
+    /// SSH 密码的历史账号名直接使用连接 id。分开服务名，即使导入同名连接，
+    /// 也无法借用或覆盖插件的凭据，更不能让它经由连接的机密流离开本机。
+    fn service(&self) -> &'static str {
+        if matches!(self, Self::PluginModelKey(_)) {
+            "com.marcel.ssh.plugin-model"
+        } else {
+            SERVICE
+        }
+    }
+
+    /// 系统密钥链里的账号名（`service()` 下的 user 字段）。**逐字不可改**，见类型文档。
     pub fn account(&self) -> Cow<'static, str> {
         match self {
             SecretSlot::LegacyLlmApiKey => Cow::Borrowed("llm_api_key"),
             SecretSlot::LlmChannel(id) => Cow::Owned(format!("llm_channel_{}", id)),
             SecretSlot::LlmChannelHeaders(id) => Cow::Owned(format!("llm_channel_headers_{}", id)),
+            SecretSlot::PluginModelKey(revision) => Cow::Owned(format!("model:{revision}")),
             SecretSlot::WebSearchApiKey => Cow::Borrowed("web_search_api_key"),
             SecretSlot::TavilySearchApiKey => Cow::Borrowed("tavily_search_api_key"),
             SecretSlot::KeenableSearchApiKey => Cow::Borrowed("keenable_search_api_key"),
@@ -239,7 +251,7 @@ impl SecretSlot {
     }
 
     /// 同步分档：用户的各种 Key / 密码是 [`SyncTier::Secret`]（机密同步的单独开关管它）；
-    /// 设备绑定的主密钥是 [`SyncTier::Local`]（永不同步）。
+    /// 设备绑定的主密钥、插件授权和同步自身凭据是 [`SyncTier::Local`]（永不同步）。
     pub fn tier(&self) -> SyncTier {
         match self {
             SecretSlot::LegacyLlmApiKey
@@ -260,7 +272,8 @@ impl SecretSlot {
             | SecretSlot::JumpKeyPassphrase(_)
             | SecretSlot::SudoPassword(_) => SyncTier::Secret,
             // 同步自己的密钥与旧版遗留：都只对这台设备有意义，绝不进机密同步。
-            SecretSlot::KeyStoreMaster
+            SecretSlot::PluginModelKey(_)
+            | SecretSlot::KeyStoreMaster
             | SecretSlot::SyncDataKey
             | SecretSlot::SyncRecoveryKey
             | SecretSlot::SyncStoragePassword
@@ -278,6 +291,7 @@ impl SecretSlot {
             SecretSlot::LegacyLlmApiKey => "旧版 LLM API Key",
             SecretSlot::LlmChannel(_) => "渠道 API Key",
             SecretSlot::LlmChannelHeaders(_) => "渠道自定义请求头",
+            SecretSlot::PluginModelKey(_) => "本机模型插件密钥",
             SecretSlot::WebSearchApiKey => "Brave 搜索 API Key",
             SecretSlot::TavilySearchApiKey => "Tavily 搜索 API Key",
             SecretSlot::KeenableSearchApiKey => "Keenable 搜索 API Key",
@@ -854,7 +868,7 @@ pub(crate) fn take_initial_channel_key(id: &str, input: &mut String) {
 /// 把机密写进槽位（已有则覆盖）。
 pub fn set(slot: &SecretSlot, secret: &str) -> Result<(), AppError> {
     let _write = write_guard();
-    let entry = store_impl::entry(SERVICE, &slot.account())
+    let entry = store_impl::entry(slot.service(), &slot.account())
         .map_err(|e| AppError::Config(format!("密钥链初始化失败：{}", e)))?;
     entry
         .set_password(secret)
@@ -866,7 +880,7 @@ pub fn set(slot: &SecretSlot, secret: &str) -> Result<(), AppError> {
 
 /// 读槽位里的机密；没存过返回 `Ok(None)`。
 pub fn get(slot: &SecretSlot) -> Result<Option<String>, AppError> {
-    let entry = store_impl::entry(SERVICE, &slot.account())
+    let entry = store_impl::entry(slot.service(), &slot.account())
         .map_err(|e| AppError::Config(format!("密钥链初始化失败：{}", e)))?;
     store_impl::get_optional_password(&entry)
         .map_err(|e| AppError::Config(format!("读取{}失败：{}", slot.describe(), e)))
@@ -875,7 +889,7 @@ pub fn get(slot: &SecretSlot) -> Result<Option<String>, AppError> {
 /// 删除槽位里的机密；本来就没有视为成功。
 pub fn delete(slot: &SecretSlot) -> Result<(), AppError> {
     let _write = write_guard();
-    let entry = store_impl::entry(SERVICE, &slot.account())
+    let entry = store_impl::entry(slot.service(), &slot.account())
         .map_err(|e| AppError::Config(format!("密钥链初始化失败：{}", e)))?;
     store_impl::delete_if_exists(&entry)
         .map_err(|e| AppError::Config(format!("删除{}失败：{}", slot.describe(), e)))?;
@@ -1285,6 +1299,7 @@ mod tests {
         let mut v = SecretSlot::fixed_slots();
         v.push(SecretSlot::LlmChannel("c1".into()));
         v.push(SecretSlot::LlmChannelHeaders("c1".into()));
+        v.push(SecretSlot::PluginModelKey(uuid::Uuid::nil()));
         v.push(SecretSlot::SshPassword("c1".into()));
         v.push(SecretSlot::SshKeyPassphrase("c1".into()));
         v.push(SecretSlot::JumpPassword("c1".into()));
@@ -1301,6 +1316,10 @@ mod tests {
         // 全部写死成字面量（不用 format! 复刻实现），这样改了实现里的格式串这里必红
         let snapshot: Vec<(SecretSlot, &str)> = vec![
             (SecretSlot::LegacyLlmApiKey, "llm_api_key"),
+            (
+                SecretSlot::PluginModelKey(uuid::Uuid::nil()),
+                "model:00000000-0000-0000-0000-000000000000",
+            ),
             (SecretSlot::LlmChannel("c1".into()), "llm_channel_c1"),
             (
                 SecretSlot::LlmChannelHeaders("c1".into()),
@@ -1459,11 +1478,31 @@ mod tests {
     }
 
     #[test]
+    fn model_plugin_key_is_not_a_channel_or_connection_credential() {
+        let plugin = SecretSlot::PluginModelKey(uuid::Uuid::nil());
+        assert_eq!(plugin.service(), "com.marcel.ssh.plugin-model");
+        assert_eq!(plugin.tier(), SyncTier::Local);
+        assert!(!should_broadcast(&plugin, 0));
+        let catalog = SecretSlotCatalog {
+            connection_ids: vec![plugin.account().into_owned()],
+            channel_ids: vec![plugin.account().into_owned()],
+            mcp_ids: vec![],
+        };
+        for ordinary in SecretSlot::enumerable_slots(&catalog) {
+            assert_eq!(ordinary.service(), "com.marcel.ssh");
+            assert_ne!(ordinary, plugin);
+        }
+        let collision = SecretSlot::from_account(&plugin.account(), &catalog).unwrap();
+        assert_ne!(collision.service(), plugin.service());
+    }
+
+    #[test]
     fn every_other_slot_is_secret_tier() {
         for slot in all_samples() {
             let local = matches!(
                 slot,
-                SecretSlot::KeyStoreMaster
+                SecretSlot::PluginModelKey(_)
+                    | SecretSlot::KeyStoreMaster
                     | SecretSlot::SyncDataKey
                     | SecretSlot::SyncRecoveryKey
                     | SecretSlot::SyncStoragePassword
@@ -1540,6 +1579,7 @@ mod tests {
                 | SecretSlot::LegacySyncDeviceId
                 | SecretSlot::LegacySyncServerUrl => true,
                 SecretSlot::LlmChannel(_)
+                | SecretSlot::PluginModelKey(_)
                 | SecretSlot::LlmChannelHeaders(_)
                 | SecretSlot::McpHeaders(_)
                 | SecretSlot::SshPassword(_)
@@ -1557,7 +1597,7 @@ mod tests {
         }
     }
 
-    /// 每个样本槽位的账号名都能反查回自己（机密流落地时只有账号名）。
+    /// 主服务的样本账号能反查回自己。插件专用服务没有机密流落地入口。
     #[test]
     fn every_sample_account_round_trips_through_from_account() {
         let catalog = SecretSlotCatalog {
@@ -1567,6 +1607,10 @@ mod tests {
         };
         for slot in all_samples() {
             let account = slot.account().into_owned();
+            if matches!(slot, SecretSlot::PluginModelKey(_)) {
+                assert_eq!(SecretSlot::from_account(&account, &catalog), None);
+                continue;
+            }
             assert_eq!(
                 SecretSlot::from_account(&account, &catalog),
                 Some(slot.clone()),

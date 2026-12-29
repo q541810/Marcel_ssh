@@ -1,14 +1,13 @@
-import { useEffect, useState } from 'react';
+import { useState } from 'react';
 import { useModelRecommendation } from '@/lib/useModelRecommendation';
 import { RECOMMENDED_FIELD_LABELS, type RecommendedField } from '@/lib/modelCatalog';
 import { ChevronDown, ChevronUp, Loader2 } from 'lucide-react';
 import { useSettingsStore } from '@/stores/settingsStore';
-import type { AgentModeSettings, ApiProtocol, ChannelConfig, LlmRegistry, ModelEntry, ModelInfo, NetPolicy, SubagentModelChoice } from '@/lib/types';
-import { llmListModels, getLlmChannelHeaders, saveLlmChannelHeaders, deleteLlmChannelApiKey } from '@/lib/tauri';
-import ResponsesAdvancedSettings from '@/components/settings/ResponsesAdvancedSettings';
-import HeaderPairEditor from '@/components/settings/HeaderPairEditor';
-import { type HeaderPair, headersToPairs, pairsToHeaders } from '@/lib/channelHeaders';
-import { getErrorMessage } from '@/lib/errors';
+import type { AgentModeSettings, ApiProtocol, ChannelConfig, LlmRegistry, ModelEntry, NetPolicy, SubagentModelChoice } from '@/lib/types';
+import ChannelFields, { PluginChannelSummary } from '@/components/settings/ChannelFields';
+import { useChannelEditor } from '@/components/settings/useChannelEditor';
+import { useChannelModelList } from '@/components/settings/useChannelModelList';
+import { pluginChannelStatus, useModelPlugins } from '@/lib/useModelPlugins';
 import Toggle from '@/components/ui/Toggle';
 import { useSettingsActions } from '@/hooks/SettingsActionsContext';
 import { contextWindowHint } from '@/lib/contextWindowHints';
@@ -20,7 +19,6 @@ import {
   createModel,
   emptyRegistry,
   removeChannel,
-  duplicateChannelName,
   duplicateModelName,
   mergeChannelModels,
   modelOptionsByChannel,
@@ -28,9 +26,8 @@ import {
   shiftChannel,
   findModel,
   modelReasoningEfforts,
-  API_PROTOCOL_OPTIONS,
+  isPluginChannel,
   API_PROTOCOL_RESPONSES,
-  apiProtocolEndpoint,
   channelApiProtocol,
 } from '@/lib/llmRegistry';
 import MobileSheet from '../ui/MobileSheet';
@@ -450,131 +447,17 @@ function MobileChannelEditorSheet({
   onSaveChannel: (channel: ChannelConfig, models: ModelEntry[]) => void;
   onDeleteChannel: (channel: ChannelConfig) => void;
 }) {
-  const isNew = !channel;
-  // 父组件用 key 强制重挂载，因此这里直接用 props 作为初始值
-  const [draftChannelId] = useState(channel?.id ?? crypto.randomUUID());
-  const [localModels, setLocalModels] = useState<ModelEntry[]>(
-    channel ? modelsOfChannel(registry, channel.id) : [],
-  );
-  const [name, setName] = useState(channel?.name ?? '');
-  const [baseUrl, setBaseUrl] = useState(channel?.baseUrl ?? '');
-  const [enabled, setEnabled] = useState(channel?.enabled ?? true);
-  // 这个接入点说哪种协议（缺失 / 不认识的值 = 默认的 Chat Completions）
-  const [apiProtocol, setApiProtocol] = useState<ApiProtocol>(channelApiProtocol(channel));
-  const [responsesWs, setResponsesWs] = useState(channel?.responsesWs ?? {});
-  const [apiKeyInput, setApiKeyInput] = useState('');
-  // 用户点了「清除」：保存渠道时才真正删掉已存密钥，取消不生效。
-  const [clearKey, setClearKey] = useState(false);
-  const [error, setError] = useState<string | null>(null);
-  const [confirmDelete, setConfirmDelete] = useState(false);
-  // 自定义请求头草稿（存密钥链，不在 registry 里，挂载时异步读一次）
-  const [headerPairs, setHeaderPairs] = useState<HeaderPair[]>([]);
-
-  const [modelEditor, setModelEditor] = useState<{ open: boolean; initial?: ModelEntry; preset?: string }>({
-    open: false,
-  });
-  const [fetchOpen, setFetchOpen] = useState(false);
-  const [fetchLoading, setFetchLoading] = useState(false);
-  const [fetchError, setFetchError] = useState<string | null>(null);
-  const [fetchedModels, setFetchedModels] = useState<ModelInfo[]>([]);
-  const [fetchFilter, setFetchFilter] = useState('');
-
-  // 自定义请求头存在密钥链里，不在 registry 里，挂载时异步读一次。
-  useEffect(() => {
-    if (!channel) return;
-    let alive = true;
-    getLlmChannelHeaders(channel.id)
-      .then((headers) => {
-        if (alive) setHeaderPairs(headersToPairs(headers ?? {}));
-      })
-      .catch((err) => {
-        console.warn('读取渠道自定义请求头失败:', getErrorMessage(err));
-      });
-    return () => {
-      alive = false;
-    };
-  }, [channel]);
-
-  const models = localModels;
-
-  const handleSave = async () => {
-    const trimmed = name.trim();
-    if (!trimmed) {
-      setError('渠道名称不能为空');
-      return;
-    }
-    const dup = duplicateChannelName(registry, trimmed, channel?.id);
-    if (dup) {
-      setError(`渠道名「${dup}」已存在`);
-      return;
-    }
-    const trimmedUrl = baseUrl.trim();
-    if (!trimmedUrl) {
-      setError('Base URL 不能为空，请填写 OpenAI 兼容端点');
-      return;
-    }
-    if (!/^https?:\/\//.test(trimmedUrl)) {
-      setError('Base URL 须以 http:// 或 https:// 开头');
-      return;
-    }
-    const next: ChannelConfig = {
-      ...(channel ?? { id: draftChannelId, apiKey: '' }),
-      name: trimmed,
-      baseUrl: trimmedUrl,
-      enabled,
-      apiProtocol,
-      responsesWs,
-    };
-    const newKey = apiKeyInput.trim();
-    if (newKey) {
-      next.apiKey = newKey;
-      useSettingsStore.setState((s) => ({
-        channelKeyStatus: { ...s.channelKeyStatus, [next.id]: true },
-      }));
-    } else if (clearKey && hasKey) {
-      // 显式清除：先删密钥链（后端同时清内存），失败就中止保存，避免「以为删了」。
-      try {
-        await deleteLlmChannelApiKey(next.id);
-      } catch (err) {
-        setError(`删除已保存的密钥失败：${getErrorMessage(err)}`);
-        return;
-      }
-      next.apiKey = '';
-      useSettingsStore.setState((s) => ({
-        channelKeyStatus: { ...s.channelKeyStatus, [next.id]: false },
-      }));
-    }
-    // 自定义请求头存密钥链（不进 registry）；失败只记日志，不阻断渠道保存。
-    saveLlmChannelHeaders(next.id, pairsToHeaders(headerPairs)).catch((err) => {
-      console.error('保存自定义请求头失败:', getErrorMessage(err));
-    });
-    onSaveChannel(next, localModels);
-    onClose();
-  };
-
-  const fetchModels = async () => {
-    setFetchLoading(true);
-    setFetchError(null);
-    try {
-      const list = await llmListModels(
-        channel?.id ?? draftChannelId,
-        baseUrl.trim() || null,
-        apiKeyInput.trim() || null,
-      );
-      list.sort((a, b) => a.id.localeCompare(b.id));
-      setFetchedModels(list);
-    } catch (err) {
-      setFetchError(getErrorMessage(err));
-    } finally {
-      setFetchLoading(false);
-    }
-  };
-
-  const filterText = fetchFilter.trim().toLowerCase();
-  const filtered =
-    filterText === ''
-      ? fetchedModels
-      : fetchedModels.filter((m) => m.id.toLowerCase().includes(filterText));
+  const editor = useChannelEditor({ open, channel, registry, hasKey, onSave: onSaveChannel, onClose });
+  const {
+    draft, draftChannelId, setLocalModels, modelEditor, setModelEditor,
+    fetchOpen, setFetchOpen, canFetch, error, isNew, pluginMode,
+    confirmDelete, setConfirmDelete, handleSave,
+  } = editor;
+  const { models, apiProtocol } = draft;
+  const {
+    loading: fetchLoading, error: fetchError, models: fetchedModels, filtered, retry,
+    filter: fetchFilter, setFilter: setFetchFilter, fetchingLabel, emptyLabel,
+  } = useChannelModelList(editor);
 
   const handleModelSaved = (model: ModelEntry) => {
     setLocalModels((prev) => {
@@ -586,100 +469,7 @@ function MobileChannelEditorSheet({
   return (
     <MobileSheet open={open} onClose={onClose} title={isNew ? '添加渠道' : `编辑渠道`}>
       <div className="space-y-3 px-4 pb-4">
-        <div>
-          <label className="mb-1 block text-meta text-fg-secondary">渠道名称 *</label>
-          <input
-            type="text"
-            value={name}
-            onChange={(e) => {
-              setName(e.target.value);
-              setError(null);
-            }}
-            placeholder="DeepSeek 官方 / 硅基流动 / Ollama 本地"
-            className={inputClass}
-          />
-        </div>
-        <div>
-          <label className="mb-1 block text-meta text-fg-secondary">Base URL</label>
-          <input
-            type="text"
-            value={baseUrl}
-            onChange={(e) => setBaseUrl(e.target.value)}
-            placeholder="https://api.deepseek.com/v1（必填）"
-            autoCapitalize="off"
-            autoCorrect="off"
-            spellCheck={false}
-            className={inputClass}
-          />
-        </div>
-        <div>
-          <label className="mb-1 block text-meta text-fg-secondary">接口协议</label>
-          <MobileSelect
-            ariaLabel="接口协议"
-            title="选择接口协议"
-            value={apiProtocol}
-            onChange={setApiProtocol}
-            options={API_PROTOCOL_OPTIONS}
-            className={inputClass}
-          />
-          <p className="mt-1 text-caption text-fg-tertiary">
-            请求发到 <span className="font-mono">{apiProtocolEndpoint(baseUrl, apiProtocol)}</span>
-          </p>
-        </div>
-        <div>
-          <label className="mb-1 block text-meta text-fg-secondary">API Key</label>
-          <input
-            type="password"
-            value={apiKeyInput}
-            onChange={(e) => {
-              setApiKeyInput(e.target.value);
-              setClearKey(false);
-            }}
-            placeholder={hasKey ? '已保存密钥，输入新 Key 可覆盖' : '输入 API Key（加密保存在本设备）'}
-            autoComplete="off"
-            className={inputClass}
-          />
-          {hasKey && !apiKeyInput && (
-            clearKey ? (
-              <p className="mt-1 flex items-center gap-2 text-caption text-amber-400">
-                保存后将删除已保存的密钥。
-                <button
-                  type="button"
-                  onClick={() => setClearKey(false)}
-                  className="rounded px-1.5 py-0.5 text-caption text-fg-secondary active:bg-state-soft hit-area"
-                >
-                  撤销
-                </button>
-              </p>
-            ) : (
-              <p className="mt-1 flex items-center gap-2 text-caption text-fg-tertiary">
-                已保存密钥（加密保存在本设备），留空不改动。
-                <button
-                  type="button"
-                  onClick={() => setClearKey(true)}
-                  className="rounded px-1.5 py-0.5 text-caption text-red-400 active:bg-state-soft hit-area"
-                >
-                  清除
-                </button>
-              </p>
-            )
-          )}
-        </div>
-
-        <div className="flex items-center justify-between">
-          <div>
-            <div className="text-body text-fg">启用渠道</div>
-            <div className="text-caption text-fg-tertiary">禁用后该渠道所有模型不可用</div>
-          </div>
-          <Toggle checked={enabled} onChange={setEnabled} />
-        </div>
-
-        <ResponsesAdvancedSettings
-          protocol={apiProtocol}
-          value={responsesWs}
-          onChange={setResponsesWs}
-        />
-        <HeaderPairEditor pairs={headerPairs} onChange={setHeaderPairs} />
+        <ChannelFields editor={editor} Picker={MobileSelect} mobile />
 
         {/* 模型列表 */}
         <div className="rounded-xl border border-edge-subtle bg-surface/40 px-3 py-3">
@@ -690,12 +480,9 @@ function MobileChannelEditorSheet({
             <div className="flex gap-2">
               <button
                 type="button"
-                onClick={() => {
-                  setFetchOpen(true);
-                  setFetchFilter('');
-                  void fetchModels();
-                }}
-                className="rounded-lg bg-state-mid px-3 py-1.5 text-caption text-fg active:bg-state-mid hit-area"
+                disabled={!canFetch}
+                onClick={() => setFetchOpen(true)}
+                className="rounded-lg bg-fill px-3 py-1.5 text-caption text-fg active:bg-state-mid disabled:opacity-40 hit-area"
               >
                 获取列表
               </button>
@@ -710,7 +497,7 @@ function MobileChannelEditorSheet({
           </div>
           {models.length === 0 ? (
             <p className="py-3 text-center text-meta text-fg-tertiary">
-              还没有模型。可「获取列表」从供应商拉取，或手动添加。
+              {pluginMode ? '可从插件获取模型列表，也可以手动添加。' : '还没有模型。可「获取列表」从供应商拉取，或手动添加。'}
             </p>
           ) : (
             <div className="divide-y divide-edge-subtle">
@@ -764,7 +551,8 @@ function MobileChannelEditorSheet({
           <button
             type="button"
             onClick={handleSave}
-            className="flex-1 rounded-lg bg-indigo-600 px-4 py-2.5 text-body font-medium text-white active:bg-indigo-500"
+            disabled={isNew && pluginMode && !canFetch}
+            className="flex-1 rounded-lg bg-indigo-600 px-4 py-2.5 text-body font-medium text-white active:bg-indigo-500 disabled:opacity-40"
           >
             保存渠道
           </button>
@@ -777,7 +565,7 @@ function MobileChannelEditorSheet({
         open={modelEditor.open}
         onClose={() => setModelEditor({ open: false })}
         title={modelEditor.initial ? '编辑模型' : '添加模型'}
-        registry={{ ...registry, models: localModels }}
+        registry={{ ...registry, models }}
         channelId={draftChannelId}
         apiProtocol={apiProtocol}
         initial={modelEditor.initial}
@@ -788,7 +576,6 @@ function MobileChannelEditorSheet({
         }}
       />
 
-      {/* 从 /models 拉取选择 */}
       <MobileSheet open={fetchOpen} onClose={() => setFetchOpen(false)} title="获取模型列表">
         <div className="space-y-2 px-4 pb-4">
           <input
@@ -804,7 +591,7 @@ function MobileChannelEditorSheet({
           {fetchLoading && (
             <div className="flex items-center justify-center gap-2 py-8 text-body text-fg-tertiary">
               <Loader2 className="h-4 w-4 animate-spin" />
-              正在从供应商获取…
+              {fetchingLabel}
             </div>
           )}
           {!fetchLoading && fetchError && (
@@ -812,7 +599,7 @@ function MobileChannelEditorSheet({
               <p className="break-words text-body text-red-400">{fetchError}</p>
               <button
                 type="button"
-                onClick={() => void fetchModels()}
+                onClick={retry}
                 className="w-full rounded-lg bg-fill px-3 py-2.5 text-body text-fg active:bg-state-mid"
               >
                 重试
@@ -821,7 +608,7 @@ function MobileChannelEditorSheet({
           )}
           {!fetchLoading && !fetchError && filtered.length === 0 && (
             <p className="py-8 text-center text-body text-fg-tertiary">
-              {fetchedModels.length === 0 ? '供应商未返回任何模型' : '无匹配模型'}
+              {fetchedModels.length === 0 ? emptyLabel : '无匹配模型'}
             </p>
           )}
           {!fetchLoading && !fetchError && filtered.length > 0 && (
@@ -854,6 +641,7 @@ export function MobileModelSection() {
   const channelKeyStatus = useSettingsStore((s) => s.channelKeyStatus);
 
   const registry: LlmRegistry = settings.llmRegistry ?? emptyRegistry();
+  const catalog = useModelPlugins(registry.channels.some(isPluginChannel));
   const slots = registry.slots;
   const netPolicy: NetPolicy = registry.netPolicy;
 
@@ -1151,27 +939,28 @@ export function MobileModelSection() {
           <div>
             <div className="text-body font-medium text-fg">渠道</div>
             <div className="mt-0.5 text-meta leading-relaxed text-fg-tertiary">
-              OpenAI 兼容接入点（DeepSeek / 硅基流动 / Ollama / OpenRouter 等）
+              直接连接模型服务或使用本机插件
             </div>
           </div>
           <button
             type="button"
             onClick={() => setChannelEditor({ open: true })}
-            className="rounded-lg bg-indigo-600 px-3 py-2 text-body font-medium text-white active:bg-indigo-500"
+            className="hit-area shrink-0 rounded-lg bg-indigo-600 px-3 py-2 text-body font-medium text-white active:bg-indigo-500"
           >
-            + 添加
+            + 添加渠道
           </button>
         </div>
 
         {registry.channels.length === 0 ? (
           <p className="py-4 text-center text-body text-fg-tertiary">
-            还没有渠道，点击「添加」接入第一个模型服务
+            还没有渠道，点击「添加渠道」接入第一个模型服务
           </p>
         ) : (
           <div className="mt-2 divide-y divide-edge-subtle">
             {registry.channels.map((ch, idx) => {
               const models = modelsOfChannel(registry, ch.id);
-              const hasKey = channelKeyStatus[ch.id] ?? !!ch.apiKey;
+              const plugin = isPluginChannel(ch) ? pluginChannelStatus(ch, catalog) : null;
+              const hasKey = !plugin && (channelKeyStatus[ch.id] ?? !!ch.apiKey);
               const isFirst = idx === 0;
               const isLast = idx === registry.channels.length - 1;
               return (
@@ -1191,18 +980,22 @@ export function MobileModelSection() {
                           </span>
                         )}
                         {/* 默认协议（Chat Completions）不打标，免得每行都挂着同样的标签 */}
-                        {channelApiProtocol(ch) === API_PROTOCOL_RESPONSES && (
+                        {!plugin && channelApiProtocol(ch) === API_PROTOCOL_RESPONSES && (
                           <span className="rounded bg-fill-soft px-1.5 py-0.5 text-caption text-fg-secondary">
                             Responses
                           </span>
                         )}
                       </div>
-                      <div className="mt-0.5 truncate font-mono text-meta text-fg-tertiary">
-                        {ch.baseUrl || <span className="text-amber-500/80">未填写 Base URL</span>}
-                      </div>
-                      <div className="mt-0.5 text-caption text-fg-disabled">
-                        {models.length} 个模型 · {hasKey ? '已配置密钥' : '未配置密钥'}
-                      </div>
+                      {plugin ? <PluginChannelSummary status={plugin} count={models.length} /> : (
+                        <>
+                          <div className="mt-0.5 truncate font-mono text-meta text-fg-tertiary">
+                            {ch.baseUrl || <span className="text-amber-500/80">未填写 Base URL</span>}
+                          </div>
+                          <div className="mt-0.5 text-caption text-fg-disabled">
+                            {models.length} 个模型 · {hasKey ? '已配置密钥' : '未配置密钥'}
+                          </div>
+                        </>
+                      )}
                     </div>
                     <ChevronDown className="h-4 w-4 flex-shrink-0 rotate-[-90deg] text-fg-disabled" />
                   </button>

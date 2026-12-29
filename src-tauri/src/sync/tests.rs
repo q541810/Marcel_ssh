@@ -305,14 +305,7 @@ impl Dev {
                             .collect()
                     }),
                     channel_ids: futures::executor::block_on(async {
-                        settings
-                            .read()
-                            .await
-                            .llm_registry
-                            .channels
-                            .iter()
-                            .map(|c| c.id.clone())
-                            .collect()
+                        settings.read().await.ordinary_channel_ids()
                     }),
                     mcp_ids: futures::executor::block_on(async {
                         mcp.read()

@@ -9,7 +9,15 @@ import Select from '@/components/ui/Select';
 import MobileSheet from '@/mobile/ui/MobileSheet';
 import MobileSelect from '@/mobile/ui/MobileSelect';
 import { resetBackHandlers } from '@/lib/backHandler';
-import type { InstalledPlugin, PluginManifest, PluginResult } from '@/lib/localPlugins';
+import { pluginChannelUrl } from '@/lib/llmRegistry';
+import { pluginChannelStatus, useModelPlugins } from '@/lib/useModelPlugins';
+import {
+  isModelPluginEnabled,
+  subscribePluginChanges,
+  type InstalledPlugin,
+  type PluginManifest,
+  type PluginResult,
+} from '@/lib/localPlugins';
 import { PluginSection } from './PluginSection';
 import { SearchRegistryProvider, useSearchRegistry } from './helpers';
 
@@ -45,6 +53,27 @@ const plugin: InstalledPlugin = {
   problem: null,
   previous: null,
 };
+const provider = {
+  endpoint: 'https://models.example.com/api/v1/chat/completions',
+  auth: 'bearer',
+  modelsOp: 11,
+  requestOp: 12,
+  eventOp: 13,
+} as const;
+const modelPlugin: InstalledPlugin = {
+  ...plugin,
+  manifest: {
+    ...manifest,
+    id: 'demo.models',
+    name: '模型示例',
+    api: '^2.1',
+    actions: [],
+    permissions: { required: ['model.provider'], optional: ['host.info'] },
+    modelProvider: provider,
+  },
+  grants: ['model.provider'],
+  hasModelKey: false,
+};
 const ipc = vi.mocked(invoke);
 const pick = vi.mocked(open);
 let host: HTMLDivElement;
@@ -73,7 +102,16 @@ function SearchProbe() {
   return <output>{items.flatMap((item) => item.keywords ?? []).join(',')}</output>;
 }
 
-async function render({ mobile = false, active = true } = {}) {
+function ModelStatusProbe() {
+  const catalog = useModelPlugins(true);
+  const status = pluginChannelStatus(
+    { apiProtocol: 'plugin', baseUrl: pluginChannelUrl(modelPlugin.manifest.id) },
+    catalog,
+  );
+  return <span data-model-status>{status.issue ?? '可用'}</span>;
+}
+
+async function render({ mobile = false, active = true, observeModelStatus = false } = {}) {
   await act(async () => {
     root.render(
       <SearchRegistryProvider>
@@ -83,6 +121,7 @@ async function render({ mobile = false, active = true } = {}) {
           Sheet={mobile ? MobileSheet : Modal}
           Picker={mobile ? MobileSelect : Select}
         />
+        {observeModelStatus && <ModelStatusProbe />}
         <SearchProbe />
       </SearchRegistryProvider>,
     );
@@ -109,6 +148,20 @@ async function input(text: string) {
   });
 }
 
+function keyField() {
+  return document.querySelector<HTMLInputElement>('input[type="password"]');
+}
+
+async function enterKey(value: string) {
+  const field = keyField()!;
+  const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!;
+  await act(async () => {
+    setter.call(field, value);
+    field.dispatchEvent(new Event('input', { bubbles: true }));
+  });
+  return field;
+}
+
 function deferred<T>() {
   let resolve!: (value: T) => void;
   let reject!: (reason: unknown) => void;
@@ -117,6 +170,261 @@ function deferred<T>() {
 }
 
 describe('本机插件设置', () => {
+  it.each([false, true])('安装模型插件前说明将处理的数据、审批和确切目标，不以试运行替代接入（手机 %s）', async (mobile) => {
+    pick.mockResolvedValueOnce('provider.zip');
+    ipc.mockResolvedValueOnce([]).mockResolvedValueOnce({
+      manifest: modelPlugin.manifest, digest: modelPlugin.digest, current: null, downgrade: false,
+    }).mockResolvedValueOnce(modelPlugin);
+    await render({ mobile });
+    await click('导入插件');
+    const sheet = document.querySelector('[role=dialog]')!;
+    expect(sheet.textContent).toContain('提供模型服务');
+    expect(sheet.textContent).toContain('必需');
+    expect(sheet.querySelector('bdi')?.textContent).toBe(provider.endpoint);
+    expect(sheet.querySelector('details')?.textContent).not.toContain(provider.endpoint);
+    for (const text of ['对话历史', '系统提示', '工具结果', '图片', '命令审批', '摘要', 'Bearer', '插件无法读取密钥']) {
+      expect(sheet.textContent).toContain(text);
+    }
+    expect(keyField()).toBeNull();
+    expect(ipc).toHaveBeenCalledTimes(2);
+    await click('安装并启用');
+    expect(ipc).toHaveBeenLastCalledWith('plugin_install', {
+      path: 'provider.zip', digest: modelPlugin.digest, expectedRevision: null,
+      grants: ['model.provider'], requestId: expect.any(String),
+    });
+    expect(button('试运行')).toBeUndefined();
+    expect(host.textContent).toContain('「管理」中设置密钥');
+    expect(isModelPluginEnabled(modelPlugin)).toBe(true);
+  });
+
+  it('免密模型插件直接引导添加渠道，兼有手动操作的插件仍可试运行', async () => {
+    ipc.mockResolvedValueOnce([{
+      ...modelPlugin, manifest: {
+        ...modelPlugin.manifest,
+        modelProvider: { ...provider, auth: 'none' }, actions: manifest.actions,
+      },
+    }]);
+    await render({ mobile: true });
+    expect(host.textContent).toContain('添加渠道');
+    expect(button('试运行')).toBeDefined();
+    await click('管理');
+    expect(document.body.textContent).toContain('不会附加密钥');
+    expect(button('设置密钥')).toBeUndefined();
+    expect(keyField()).toBeNull();
+  });
+
+  it.each([false, true])('独立设置及二次确认清除密钥，提交时清空输入，使用新修订（手机 %s）', async (mobile) => {
+    const saved = deferred<InstalledPlugin>();
+    const changed = vi.fn();
+    const unsubscribe = subscribePluginChanges(changed);
+    try {
+      ipc.mockResolvedValueOnce([modelPlugin]).mockReturnValueOnce(saved.promise)
+        .mockResolvedValueOnce({ ...modelPlugin, revision: 'r3' });
+      await render({ mobile });
+      await click('管理');
+      await click('设置密钥');
+      expect(document.querySelector('[role=dialog]')!.textContent).toContain(provider.endpoint);
+      expect(keyField()!.value).toBe('');
+      expect(keyField()!.autocomplete).toBe('off');
+      expect(button('保存密钥')!.disabled).toBe(true);
+      await enterKey('Bearer fake');
+      expect(button('保存密钥')!.disabled).toBe(true);
+      expect(document.querySelector('[role=alert]')?.textContent).toContain('Bearer 前缀');
+      const field = await enterKey(' demo-token ');
+      await click('保存密钥');
+      expect(field.value).toBe('');
+      expect(document.body.innerHTML).not.toContain('demo-token');
+      expect(button('取消操作')).toBeUndefined();
+      expect(changed).not.toHaveBeenCalled();
+      expect(ipc.mock.calls).toEqual([
+        ['plugin_list'],
+        ['plugin_set_model_key', { id: 'demo.models', revision: 'r1', key: 'demo-token' }],
+      ]);
+      await act(async () => saved.resolve({ ...modelPlugin, revision: 'r2', hasModelKey: true }));
+      expect(changed).toHaveBeenCalledTimes(1);
+      expect(host.textContent).toContain('已保存密钥');
+      expect(host.textContent).toContain('添加渠道');
+      await click('管理');
+      expect(document.body.textContent).toContain('密钥已保存');
+      expect(document.body.textContent).toContain('停用、更新、回退或重新授权会清除模型密钥');
+      await click('更换密钥');
+      expect(keyField()!.value).toBe('');
+      const draft = await enterKey('never-submitted');
+      await click('取消');
+      expect(draft.value).toBe('');
+      await click('清除密钥');
+      expect(ipc).toHaveBeenCalledTimes(2);
+      await click('取消');
+      await click('清除密钥');
+      await click('确认清除');
+      expect(ipc).toHaveBeenLastCalledWith('plugin_set_model_key', {
+        id: 'demo.models', revision: 'r2', key: null,
+      });
+      expect(changed).toHaveBeenCalledTimes(2);
+      expect(host.textContent).toContain('已清除密钥');
+    } finally {
+      unsubscribe();
+    }
+  });
+
+  it.each([false, true])('密钥暂时不可读仍能列模型、换密钥和确认清除（手机 %s）', async (mobile) => {
+    const locked = { ...modelPlugin, modelKeyUnavailable: true };
+    const status = pluginChannelStatus(
+      { apiProtocol: 'plugin', baseUrl: pluginChannelUrl(locked.manifest.id) },
+      { plugins: [locked], error: null },
+    );
+    expect(status).toMatchObject({ canList: true, issue: '暂时无法读取插件密钥' });
+    ipc.mockResolvedValueOnce([locked]).mockResolvedValueOnce({ ...modelPlugin, revision: 'r2' });
+    await render({ mobile });
+    expect(host.textContent).toContain('暂时无法读取插件密钥');
+    expect(host.textContent).not.toContain('请在「管理」中设置密钥');
+    await click('管理');
+    const dialog = document.querySelector('[role=dialog]')!;
+    expect(dialog.textContent).toContain('暂时无法读取插件密钥');
+    expect(dialog.textContent).not.toContain('尚未设置密钥');
+    await click('更换密钥');
+    expect(keyField()?.value).toBe('');
+    await click('取消');
+    await click('清除密钥');
+    expect(dialog.textContent).toContain('立即撤销旧密钥的使用权限');
+    expect(ipc.mock.calls).toEqual([['plugin_list']]);
+    await click('确认清除');
+    expect(ipc).toHaveBeenLastCalledWith('plugin_set_model_key', {
+      id: locked.manifest.id, revision: locked.revision, key: null,
+    });
+    expect(host.textContent).toContain('已清除密钥');
+    expect(host.textContent).not.toContain('暂时无法读取插件密钥');
+    expect(button('刷新列表')).toBeUndefined();
+  });
+
+  it.each([false, true])('系统密钥存储恢复后可直接刷新，保留已有密钥（手机 %s）', async (mobile) => {
+    ipc.mockResolvedValueOnce([{ ...modelPlugin, modelKeyUnavailable: true }])
+      .mockResolvedValueOnce([{ ...modelPlugin, hasModelKey: true }]);
+    await render({ mobile });
+    await click('刷新列表');
+    expect(host.textContent).not.toContain('暂时无法读取插件密钥');
+    expect(button('刷新列表')).toBeUndefined();
+    await click('管理');
+    expect(document.querySelector('[role=dialog]')!.textContent).toContain('密钥已保存');
+    expect(ipc.mock.calls).toEqual([['plugin_list'], ['plugin_list']]);
+  });
+
+  it('刷新会同步常驻模型页，旧的密钥状态晚到也不能覆盖新结果', async () => {
+    const locked = { ...modelPlugin, modelKeyUnavailable: true };
+    const stale = deferred<InstalledPlugin[]>();
+    ipc.mockResolvedValueOnce([locked]).mockReturnValueOnce(stale.promise)
+      .mockResolvedValueOnce([{ ...modelPlugin, hasModelKey: true }]);
+    await render({ observeModelStatus: true });
+    const status = host.querySelector('[data-model-status]')!;
+    expect(status.textContent).toContain('正在检查');
+    await click('刷新列表');
+    expect(status.textContent).toBe('可用');
+    await act(async () => stale.resolve([locked]));
+    expect(status.textContent).toBe('可用');
+    expect(ipc.mock.calls).toEqual([['plugin_list'], ['plugin_list'], ['plugin_list']]);
+  });
+
+  it('密钥失败时不回显请求参数，旧修订失效时关闭并刷新，旧草稿不沿用', async () => {
+    const secret = 'mock-plugin-key';
+    ipc.mockResolvedValueOnce([modelPlugin])
+      .mockRejectedValueOnce({ kind: 'Other', message: 'bad key: ' + secret })
+      .mockRejectedValueOnce({ kind: 'PluginConflict', message: 'conflict: ' + secret })
+      .mockResolvedValueOnce([{ ...modelPlugin, revision: 'r2', enabled: false, grants: [] }]);
+    await render();
+    await click('管理');
+    await click('设置密钥');
+    await enterKey(secret);
+    await click('保存密钥');
+    expect(keyField()!.value).toBe('');
+    expect(document.body.innerHTML).not.toContain(secret);
+    expect(document.body.textContent).toContain('无法保存密钥');
+    await enterKey(secret);
+    await click('保存密钥');
+    expect(ipc).toHaveBeenLastCalledWith('plugin_list');
+    expect(host.textContent).toContain('插件已更改');
+    expect(button('启用与管理')).toBeDefined();
+    expect(document.body.innerHTML).not.toContain(secret);
+  });
+
+  it('手机返回时立即清除未提交的密钥，重新打开时无旧值', async () => {
+    ipc.mockResolvedValueOnce([modelPlugin]);
+    await render({ mobile: true });
+    await click('管理');
+    await click('设置密钥');
+    const field = await enterKey('discard-this');
+    await act(async () => { window.__marcelHandleBack!(); });
+    expect(field.value).toBe('');
+    await click('管理');
+    await click('设置密钥');
+    expect(keyField()!.value).toBe('');
+    expect(ipc.mock.calls).toEqual([['plugin_list']]);
+  });
+
+  it('正确处理不可取消的密钥链操作，退出页面时丢弃迟到的反馈', async () => {
+    const saved = deferred<InstalledPlugin>();
+    ipc.mockResolvedValueOnce([modelPlugin]).mockReturnValueOnce(saved.promise);
+    await render({ mobile: true });
+    await click('管理');
+    await click('设置密钥');
+    await enterKey('demo-key');
+    await click('保存密钥');
+    await act(async () => { window.__marcelHandleBack!(); });
+    expect(button('管理')!.disabled).toBe(true);
+    await render({ active: false, mobile: true });
+    expect(ipc).toHaveBeenCalledTimes(2);
+    ipc.mockResolvedValueOnce([]);
+    await render({ mobile: true });
+    await act(async () => saved.resolve({ ...modelPlugin, revision: 'r2', hasModelKey: true }));
+    expect(host.textContent).not.toContain('已保存密钥');
+    expect(button('管理')).toBeUndefined();
+  });
+
+  it('有权限更改时先处理权限，替换和回退前提示目标变化与密钥清除', async () => {
+    const previous = {
+      ...modelPlugin.manifest, version: '0.9.0',
+      modelProvider: { ...provider, endpoint: 'https://old.example.com/chat' },
+    };
+    const current = { ...modelPlugin, previous, hasModelKey: true };
+    pick.mockResolvedValueOnce('new.zip');
+    ipc.mockResolvedValueOnce([current]).mockResolvedValueOnce({
+      current, manifest, digest: plugin.digest, downgrade: false,
+    });
+    await render();
+    await click('管理');
+    await act(async () => document.querySelector<HTMLButtonElement>('[role=switch]')!.click());
+    expect(button('更换密钥')!.disabled).toBe(true);
+    expect(button('清除密钥')!.disabled).toBe(true);
+    expect(document.body.textContent).toContain('保存权限会清除当前模型密钥');
+    await click('回退版本');
+    expect(document.body.textContent).toContain('会清除当前模型密钥');
+    expect(document.body.textContent).toContain(previous.modelProvider.endpoint);
+    expect(document.body.textContent).toContain(provider.endpoint);
+    expect(button('更换密钥')).toBeUndefined();
+    await click('取消');
+    expect(button('保存权限')).toBeDefined();
+    await act(async () => document.querySelector<HTMLButtonElement>('[aria-label=关闭]')!.click());
+    await click('导入插件');
+    expect(document.body.textContent).toContain('此版本不再提供模型服务');
+    expect(document.body.textContent).toContain('会清除当前模型密钥');
+  });
+
+  it.each([
+    { enabled: false, grants: [] },
+    { problem: '不兼容' },
+    { problem: '待授权', needsRegrant: true },
+    { grants: [] },
+  ])('不能凭模型声明或密钥状态伪造启用授权 %j', async (overrides) => {
+    const unavailable = { ...modelPlugin, hasModelKey: true, ...overrides };
+    expect(isModelPluginEnabled(unavailable)).toBe(false);
+    ipc.mockResolvedValueOnce([unavailable]);
+    await render();
+    expect(host.textContent).not.toContain('添加渠道');
+    await click(unavailable.needsRegrant ? '重新授权' : !unavailable.enabled ? '启用与管理' : '管理');
+    expect(keyField()).toBeNull();
+    expect(button('设置密钥')).toBeUndefined();
+    expect(button('更换密钥')).toBeUndefined();
+  });
+
   it('桌面搜索可发现本机插件，分区隐藏时不读列表，取消选文件不发起校验', async () => {
     await render({ active: false });
     expect(host.querySelector('output')!.textContent).toContain('本机插件');

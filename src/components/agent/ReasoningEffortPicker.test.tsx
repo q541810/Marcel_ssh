@@ -3,6 +3,12 @@ import { act, useState, type ComponentProps } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { ReasoningEffortPicker } from './ReasoningEffortPicker';
+import { invoke } from '@tauri-apps/api/core';
+
+vi.mock('@tauri-apps/api/core', async (importOriginal) => ({
+  ...await importOriginal<typeof import('@tauri-apps/api/core')>(),
+  invoke: vi.fn(),
+}));
 
 type PickerProps = ComponentProps<typeof ReasoningEffortPicker>;
 type HarnessProps = Omit<PickerProps, 'value'> & { initialValue?: string | null };
@@ -337,6 +343,42 @@ describe('ReasoningEffortPicker', () => {
     expect(slider().getAttribute('aria-valuetext')).toBe('最高');
     expect(dialog().classList.contains('reasoning-effort-ultra')).toBe(true);
     expect(dialog().querySelector('.reasoning-effort-stars')).not.toBeNull();
+  });
+
+  it('keeps the selected plugin visible when the package is missing without selecting another model', async () => {
+    vi.mocked(invoke).mockResolvedValueOnce([]);
+    const onModelChange = vi.fn();
+    await renderPicker({
+      efforts: [],
+      modelId: 'chosen',
+      onModelChange,
+      registry: {
+        channels: [
+          { id: 'p', name: '本地', apiProtocol: 'plugin', baseUrl: 'https://marcel-plugin.invalid/example.demo', enabled: true },
+          { id: 'a', name: '普通', baseUrl: 'https://example.invalid', enabled: true },
+        ],
+        models: [
+          { id: 'chosen', channelId: 'p', modelName: '插件模型', reasoningEfforts: [] },
+          { id: 'other', channelId: 'a', modelName: '普通模型', reasoningEfforts: [] },
+        ],
+        slots: { modelApprovalModelId: '', summarizerModelId: '' },
+        netPolicy: {
+          maxRetries: 1, retryDelaySecs: 5, retryHttpStatuses: '408',
+          firstByteTimeoutSecs: 60, retryOnTimeout: true,
+        },
+      },
+    });
+    expect(invoke).not.toHaveBeenCalled();
+    await click(trigger());
+    expect(invoke).toHaveBeenCalledWith('plugin_list');
+    const [selected, other] = dialog().querySelectorAll<HTMLButtonElement>('[role="option"]');
+    expect(selected.getAttribute('aria-selected')).toBe('true');
+    expect(selected.disabled).toBe(true);
+    expect(dialog().textContent).toContain('本机未安装该插件');
+    expect(onModelChange).not.toHaveBeenCalled();
+    expect(other.disabled).toBe(false);
+    await click(other);
+    expect(onModelChange).toHaveBeenCalledWith('other');
   });
 
   it('keeps the model-settings entry visible and opens model choices when efforts are unavailable', async () => {

@@ -2,9 +2,8 @@
 //!
 //! 架构定位：把原来「单渠道单模型」的 `LlmConfig` 提升为三层模型：
 //!
-//! - **渠道 (Channel)**：一个 OpenAI 兼容的服务接入点（OpenRouter / DeepSeek /
-//!   硅基流动 / Ollama / OpenAI 官方等）。渠道持有 Base URL（必填）与 API Key
-//!   （密钥链 per-channel 存储）。
+//! - **渠道 (Channel)**：普通服务接入点持有 Base URL 与渠道密钥。本机模型插件渠道
+//!   只记录插件标识，服务地址与独立授权由本机插件管理器提供。
 //! - **模型 (ModelEntry)**：渠道下的一个具体模型。持有模型名、展示名、
 //!   vision、上下文窗口（0 = 回落全局）、extra_body。采样参数（如
 //!   temperature）不由模型持有：请求体默认不带，需要时写进 extra_body。
@@ -92,6 +91,8 @@ pub enum ApiProtocol {
     /// OpenAI Responses（`/responses`）：OpenAI 的新接口；GPT-5.4 起的推理模型带
     /// 思考强度调工具、GPT-6 Astra / 6.1 Sol 调工具，只有它支持。
     Responses,
+    /// 本机插件。渠道只保存按插件标识拼成的占位地址，不可用于 HTTP 请求。
+    Plugin,
 }
 
 impl ApiProtocol {
@@ -99,6 +100,7 @@ impl ApiProtocol {
         match self {
             Self::ChatCompletions => "chat-completions",
             Self::Responses => "responses",
+            Self::Plugin => "plugin",
         }
     }
 
@@ -106,6 +108,7 @@ impl ApiProtocol {
         match raw {
             "chat-completions" => Some(Self::ChatCompletions),
             "responses" => Some(Self::Responses),
+            "plugin" => Some(Self::Plugin),
             _ => None,
         }
     }
@@ -131,11 +134,46 @@ impl ApiProtocol {
         match self {
             Self::ChatCompletions => ProviderType::OpenAI,
             Self::Responses => ProviderType::OpenAiResponses,
+            Self::Plugin => ProviderType::Plugin,
         }
     }
 }
 
-/// 一个模型服务的接入点（渠道）：OpenAI 兼容的 Chat Completions，或 OpenAI 的 Responses。
+// 旧客户端会把陌生协议当 Chat，且设置校验要求 http(s)。这里只同步保留域下的
+// 插件标识，旧客户端得不到真实目的地址，也没有可供回落使用的普通渠道密钥。
+const PLUGIN_CHANNEL_HOST: &str = "marcel-plugin.invalid";
+
+pub(crate) fn is_plugin_url(url: &str) -> bool {
+    url::Url::parse(url).is_ok_and(|parsed| {
+        parsed.host_str().is_some_and(|host| {
+            host.trim_end_matches('.')
+                .eq_ignore_ascii_case(PLUGIN_CHANNEL_HOST)
+        })
+    })
+}
+
+pub(crate) fn plugin_channel_id(url: &str) -> Result<&str, AppError> {
+    // ID 取自原串。不接受经路径归一化、去端口、解码转义后才匹配的地址。
+    url.strip_prefix("https://")
+        .and_then(|s| s.strip_prefix(PLUGIN_CHANNEL_HOST))
+        .and_then(|s| s.strip_prefix('/'))
+        .filter(|id| crate::plugins::valid_plugin_id(id))
+        .ok_or_else(|| AppError::Config("本机插件渠道地址无效，请重新选择插件".into()))
+}
+
+pub(super) fn check_plugin_route(url: &str, plugin: bool) -> Result<Option<&str>, AppError> {
+    if plugin {
+        return plugin_channel_id(url).map(Some);
+    }
+    if is_plugin_url(url) {
+        return Err(AppError::Config(
+            "本机插件渠道不能使用普通接口协议，请重新选择插件".into(),
+        ));
+    }
+    Ok(None)
+}
+
+/// 一个模型服务的接入点（渠道）。
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase", default)]
 pub struct ChannelConfig {
@@ -159,6 +197,26 @@ pub struct ChannelConfig {
     #[serde(default)]
     pub api_protocol: String,
     pub responses_ws: ResponsesWsOptions,
+}
+
+impl ChannelConfig {
+    /// 即使同步中只收到一边的标记，也不能读取或写入普通渠道凭据。
+    pub(crate) fn is_plugin(&self) -> bool {
+        self.api_protocol.trim() == ApiProtocol::Plugin.as_str() || is_plugin_url(&self.base_url)
+    }
+
+    pub(crate) fn plugin_id(&self) -> Result<Option<&str>, AppError> {
+        let id = check_plugin_route(
+            &self.base_url,
+            self.api_protocol.trim() == ApiProtocol::Plugin.as_str(),
+        )?;
+        if id.is_some() && !self.api_key.is_empty() {
+            return Err(AppError::Config(
+                "请在本机插件的管理页设置密钥，插件渠道不能填写普通 API Key".into(),
+            ));
+        }
+        Ok(id)
+    }
 }
 
 #[derive(Debug, Default, Clone, Copy, Serialize, Deserialize, PartialEq)]
@@ -334,6 +392,21 @@ impl LlmRegistry {
         self.channels.iter().find(|c| c.id == id)
     }
 
+    /// 同一 ID 若既像普通渠道又像插件，绝不能因列表顺序不同而向另一服务发请求。
+    /// 普通渠道之间的历史重复记录仍沿用 find_channel 的首项行为。
+    pub(crate) fn model_channel(&self, id: &str) -> Result<Option<&ChannelConfig>, AppError> {
+        let mut matches = self.channels.iter().filter(|c| c.id == id);
+        let Some(first) = matches.next() else {
+            return Ok(None);
+        };
+        if matches.any(|other| first.is_plugin() || other.is_plugin()) {
+            return Err(AppError::Config(
+                "本机插件渠道的 ID 与其他渠道重复，请重新添加渠道".into(),
+            ));
+        }
+        Ok(Some(first))
+    }
+
     pub fn find_model(&self, id: &str) -> Option<&ModelEntry> {
         self.models.iter().find(|m| m.id == id)
     }
@@ -420,7 +493,7 @@ impl LlmRegistry {
     }
 
     fn build_resolved(&self, model: &ModelEntry) -> Result<ResolvedModel, AppError> {
-        let channel = self.find_channel(&model.channel_id).ok_or_else(|| {
+        let channel = self.model_channel(&model.channel_id)?.ok_or_else(|| {
             AppError::Llm(format!(
                 "模型 \"{}\" 所属渠道不存在，请检查模型服务设置",
                 self.model_label(model)
@@ -439,10 +512,14 @@ impl LlmRegistry {
                 channel.name
             )));
         }
-        // 接口协议：按渠道配置选适配器；不认识的值在 from_config_value 里回落默认。
+        // 先核对本机插件的两项标记。这里只解析路由，安装、授权与修订由插件适配器
+        // 在真正调用时复查，避免本机插件暂不可用触发辅助模型向主模型回退。
+        let plugin = channel.plugin_id()?.is_some();
         let api_protocol = ApiProtocol::from_config_value(&channel.api_protocol);
         // 评测等临时注册表可直接传入 Key。应用任务每次解析都取当前渠道凭据。
-        let api_key = if !channel.api_key.is_empty() {
+        let api_key = if plugin {
+            String::new()
+        } else if !channel.api_key.is_empty() {
             channel.api_key.clone()
         } else {
             match keychain::channel_key(&channel.id, &channel.base_url)? {
@@ -458,7 +535,9 @@ impl LlmRegistry {
         // 自定义请求头：读密钥链（account = llm_channel_headers_{id}）。
         // 读失败不阻断请求——头是可选的增强，缺了照常能聊；解析失败也只是记一条
         // warn 后按「没有自定义头」走，不能让一段坏 JSON 把整个渠道锁死。
-        let extra_headers =
+        let extra_headers = if plugin {
+            Default::default()
+        } else {
             match keychain::get(&keychain::SecretSlot::LlmChannelHeaders(channel.id.clone())) {
                 Ok(Some(json)) => match serde_json::from_str(&json) {
                     Ok(map) => map,
@@ -480,7 +559,8 @@ impl LlmRegistry {
                     );
                     Default::default()
                 }
-            };
+            }
+        };
         let config = LlmConfig {
             provider_type: api_protocol.provider_type(),
             api_key,
@@ -500,7 +580,11 @@ impl LlmRegistry {
         Ok(ResolvedModel {
             config,
             channel_id: channel.id.clone(),
-            responses_ws: channel.responses_ws,
+            responses_ws: if plugin {
+                ResponsesWsOptions::default()
+            } else {
+                channel.responses_ws
+            },
             context_window: model.context_window,
             model_id: model.id.clone(),
             display_label: self.model_label(model),
@@ -662,13 +746,18 @@ impl LlmRegistry {
     /// 槽位指向存在模型、全局网络策略参数合法、模型 ID 全局唯一。
     /// `config_save_settings` 在落盘前调用。
     pub fn validate(&self) -> Result<(), AppError> {
+        let mut channel_ids = std::collections::HashSet::new();
         for channel in &self.channels {
             if channel.id.trim().is_empty() {
                 return Err(AppError::Config("渠道 ID 不能为空".into()));
             }
+            if !channel_ids.insert(channel.id.as_str()) {
+                self.model_channel(&channel.id)?;
+            }
             if channel.name.trim().is_empty() {
                 return Err(AppError::Config("渠道名称不能为空".into()));
             }
+            channel.plugin_id()?;
             let url = channel.base_url.trim();
             if url.is_empty() {
                 return Err(AppError::Config(format!(
@@ -712,8 +801,6 @@ impl LlmRegistry {
             ));
         }
 
-        let channel_ids: std::collections::HashSet<&str> =
-            self.channels.iter().map(|c| c.id.as_str()).collect();
         let mut seen_model_ids: std::collections::HashSet<&str> = std::collections::HashSet::new();
         for model in &self.models {
             if model.id.trim().is_empty() {
@@ -797,7 +884,13 @@ pub fn migrate_legacy_settings(settings: &mut AppSettings) -> bool {
 
     // 1. 旧 llmConfig → 注册表（仅当尚无任何渠道，避免覆盖已有配置）
     if let Some(legacy) = settings.llm_config.take() {
-        if settings.llm_registry.channels.is_empty() {
+        // 旧单配置没有插件语义。不能向这样的地址迁移旧密钥，或把它改写成默认 HTTP 渠道。
+        if legacy.provider_type == ProviderType::Plugin
+            || legacy.base_url.as_deref().is_some_and(is_plugin_url)
+        {
+            drop(zeroize::Zeroizing::new(legacy.api_key));
+            log::warn!("旧版 llmConfig 不能绑定本机插件，请在模型服务中重新添加渠道");
+        } else if settings.llm_registry.channels.is_empty() {
             let channel_id = uuid::Uuid::new_v4().to_string();
             let model_id = uuid::Uuid::new_v4().to_string();
             // 旧配置可能没有 base_url（空 = 当时默认 OpenAI 官方端点）；
@@ -1195,6 +1288,24 @@ mod tests {
     }
 
     #[test]
+    fn legacy_configuration_never_migrates_a_plugin_marker_to_http() {
+        for (provider_type, url) in [
+            (ProviderType::Plugin, "https://service.example/v1"),
+            (ProviderType::OpenAI, "https://marcel-plugin.invalid/local"),
+        ] {
+            let mut settings = AppSettings::default();
+            let legacy = settings.llm_config.as_mut().unwrap();
+            legacy.provider_type = provider_type;
+            legacy.base_url = Some(url.to_owned());
+            legacy.api_key = "test-only".into();
+            assert!(migrate_legacy_settings(&mut settings));
+            assert!(settings.llm_config.is_none());
+            assert!(settings.llm_registry.channels.is_empty());
+            assert!(settings.llm_registry.models.is_empty());
+        }
+    }
+
+    #[test]
     fn migration_keeps_existing_registry_untouched() {
         let mut settings = AppSettings::default();
         settings.llm_registry = sample_registry();
@@ -1353,6 +1464,96 @@ mod tests {
             ApiProtocol::from_config_value(&parsed.channels[0].api_protocol),
             ApiProtocol::ChatCompletions
         );
+    }
+
+    #[test]
+    fn plugin_routes_survive_sync_without_a_local_install_or_channel_credentials() {
+        let mut r = sample_registry();
+        let url = "https://marcel-plugin.invalid/example..adapter_go-2";
+        r.channels[0].api_key.clear();
+        r.channels[0].base_url = url.into();
+        r.channels[0].api_protocol = "plugin".into();
+        r.channels[0].responses_ws.prewarm = true;
+        r.net_policy.max_retries = 3;
+        let raw = serde_json::to_string(&r).unwrap();
+        assert!(raw.contains(r#""apiProtocol":"plugin""#));
+        assert!(!raw.contains("apiKey"));
+        let saved: LlmRegistry = serde_json::from_str(&raw).unwrap();
+        saved.validate().unwrap();
+        assert_eq!(
+            saved.channels[0].plugin_id().unwrap(),
+            Some("example..adapter_go-2")
+        );
+        for resolved in [
+            saved.resolve_default().unwrap(),
+            saved.resolve_slot("m-2").unwrap(),
+            saved.resolve_override("deepseek-chat").unwrap(),
+            saved.resolve_model("m-1").unwrap(),
+        ] {
+            assert_eq!(resolved.config.provider_type, ProviderType::Plugin);
+            assert_eq!(resolved.config.base_url.as_deref(), Some(url));
+            assert_eq!(resolved.config.max_retries, 3);
+            assert!(resolved.config.api_key.is_empty());
+            assert!(resolved.config.extra_headers.is_empty());
+            assert_eq!(resolved.responses_ws, ResponsesWsOptions::default());
+        }
+    }
+
+    #[test]
+    fn plugin_route_requires_a_canonical_address_and_the_matching_protocol() {
+        for (protocol, url) in [
+            ("plugin", "https://service.example/v1"),
+            ("plugin", "http://marcel-plugin.invalid/example"),
+            ("plugin", "https://marcel-plugin.invalid/"),
+            ("plugin", "https://marcel-plugin.invalid/A"),
+            ("plugin", "https://marcel-plugin.invalid/example?other"),
+            ("plugin", "https://marcel-plugin.invalid/x/../example"),
+            ("plugin", "https://marcel-plugin.invalid/%65xample"),
+            ("plugin", "https://marcel-plugin.invalid/example/"),
+            ("plugin", "https://user@marcel-plugin.invalid/example"),
+            ("plugin", "https://marcel-plugin.invalid:443/example"),
+            ("plugin", "https://marcel-plugin.invalid/example "),
+            ("", "https://marcel-plugin.invalid/example"),
+            ("responses", "https://MARCEL-plugin.invalid.:443/example"),
+            ("future", "https://%6darcel-plugin.invalid/example"),
+        ] {
+            let mut r = sample_registry();
+            let channel = &mut r.channels[0];
+            channel.api_key.clear();
+            channel.api_protocol = protocol.into();
+            channel.base_url = url.into();
+            assert!(channel.is_plugin(), "{protocol} {url}");
+            assert!(r.validate().is_err(), "{protocol} {url}");
+            assert!(matches!(r.resolve_default(), Err(AppError::Config(_))));
+        }
+        let mut r = sample_registry();
+        r.channels[0].api_protocol = "plugin".into();
+        r.channels[0].base_url = "https://marcel-plugin.invalid/example".into();
+        // 即使保留了内存里的普通渠道 Key，也不允许带着它切换到插件。
+        assert!(r.validate().is_err());
+        assert!(matches!(r.resolve_default(), Err(AppError::Config(_))));
+        assert!(!is_plugin_url(
+            "https://service.example/marcel-plugin.invalid"
+        ));
+    }
+
+    #[test]
+    fn plugin_channel_id_collisions_cannot_be_resolved_by_order() {
+        let mut r = sample_registry();
+        let mut duplicate = r.channels[0].clone();
+        duplicate.name = "Another".into();
+        r.channels.push(duplicate);
+        // 普通渠道之间的历史重复记录仍可保存。
+        r.validate().unwrap();
+        assert_eq!(r.model_channel("ch-1").unwrap().unwrap().name, "DeepSeek");
+        r.channels[1].api_key.clear();
+        r.channels[1].api_protocol = "plugin".into();
+        r.channels[1].base_url = "https://marcel-plugin.invalid/example".into();
+        for _ in 0..2 {
+            assert!(r.validate().is_err());
+            assert!(r.resolve_default().is_err());
+            r.channels.reverse();
+        }
     }
 
     #[test]

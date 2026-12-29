@@ -1,3 +1,5 @@
+use std::collections::BTreeMap;
+
 use futures::StreamExt;
 use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc;
@@ -68,10 +70,7 @@ impl OpenAiProvider {
             Err(err) => return (Err(err), RequestPhase::Probing),
         };
 
-        let mut accumulated_text = String::new();
-        let mut accumulated_reasoning = String::new();
-        let mut tool_calls: Vec<PartialToolCall> = Vec::new();
-        let mut finish_reason: Option<String> = None;
+        let mut output = ChatOutput::default();
         let mut buffer = Vec::<u8>::new();
         let mut consecutive_parse_errors: u32 = 0;
         let mut stream = response.bytes_stream();
@@ -135,26 +134,7 @@ impl OpenAiProvider {
                 match serde_json::from_str::<ChatChunk>(payload) {
                     Ok(chunk) => {
                         consecutive_parse_errors = 0;
-                        let text_before = accumulated_text.len();
-                        process_chunk(
-                            &chunk,
-                            &mut accumulated_text,
-                            &mut accumulated_reasoning,
-                            &mut tool_calls,
-                            &mut finish_reason,
-                            event_tx,
-                        );
-                        if let Some(s) = sink {
-                            let delta = &accumulated_text[text_before..];
-                            if !delta.is_empty() {
-                                (s.delta)(delta);
-                            }
-                        }
-                        if let Some(usage) = chunk.usage {
-                            let _ = event_tx.send(StreamEvent::Usage {
-                                usage: TokenUsage::from(usage),
-                            });
-                        }
+                        output.push(chunk, event_tx, sink);
                     }
                     Err(e) => {
                         consecutive_parse_errors += 1;
@@ -177,18 +157,7 @@ impl OpenAiProvider {
             }
         }
 
-        (
-            Ok(assemble_final_message(
-                accumulated_text,
-                accumulated_reasoning,
-                tool_calls
-                    .into_iter()
-                    .filter_map(|tc| tc.into_tool_call())
-                    .collect(),
-                finish_reason,
-            )),
-            phase,
-        )
+        (Ok(output.finish()), phase)
     }
 
     /// Fetch the list of available models from the provider's `/models` endpoint.
@@ -216,11 +185,67 @@ impl crate::llm::provider::LlmProvider for OpenAiProvider {
     }
 }
 
+/// Chat 和模型插件共用增量、摘要进度、用量与最终消息的组装。
+/// 工具按索引顺序输出。只存实际到达的调用，避免按不可信的最大索引分配内存。
+#[derive(Default)]
+pub(super) struct ChatOutput {
+    text: String,
+    reasoning: String,
+    tools: BTreeMap<u32, PartialToolCall>,
+    finish_reason: Option<String>,
+}
+
+impl ChatOutput {
+    pub(super) fn push(
+        &mut self,
+        chunk: ChatChunk,
+        event_tx: &mpsc::UnboundedSender<StreamEvent>,
+        sink: Option<TextSink<'_>>,
+    ) {
+        let before = self.text.len();
+        process_chunk(
+            &chunk,
+            &mut self.text,
+            &mut self.reasoning,
+            &mut self.tools,
+            &mut self.finish_reason,
+            event_tx,
+        );
+        if let Some(s) = sink {
+            let delta = &self.text[before..];
+            if !delta.is_empty() {
+                (s.delta)(delta);
+            }
+        }
+        if let Some(usage) = chunk.usage {
+            let _ = event_tx.send(StreamEvent::Usage {
+                usage: TokenUsage::from(usage),
+            });
+        }
+    }
+
+    pub(super) fn tool_count(&self) -> usize {
+        self.tools.len()
+    }
+
+    pub(super) fn finish(self) -> LlmMessage {
+        assemble_final_message(
+            self.text,
+            self.reasoning,
+            self.tools
+                .into_values()
+                .filter_map(PartialToolCall::into_tool_call)
+                .collect(),
+            self.finish_reason,
+        )
+    }
+}
+
 fn process_chunk(
     chunk: &ChatChunk,
     accumulated_text: &mut String,
     accumulated_reasoning: &mut String,
-    tool_calls: &mut Vec<PartialToolCall>,
+    tool_calls: &mut BTreeMap<u32, PartialToolCall>,
     finish_reason: &mut Option<String>,
     event_tx: &mpsc::UnboundedSender<StreamEvent>,
 ) {
@@ -253,11 +278,8 @@ fn process_chunk(
             }
             if let Some(ref tcs) = delta.tool_calls {
                 for delta_tc in tcs {
-                    let idx = delta_tc.index.unwrap_or(0) as usize;
-                    while tool_calls.len() <= idx {
-                        tool_calls.push(PartialToolCall::default());
-                    }
-                    tool_calls[idx].apply_delta(
+                    let idx = delta_tc.index.unwrap_or(0);
+                    tool_calls.entry(idx).or_default().apply_delta(
                         DeltaToolCallParts {
                             id: delta_tc.id.as_deref(),
                             name: delta_tc.function.as_ref().and_then(|f| f.name.as_deref()),
@@ -495,7 +517,7 @@ fn build_request_tools(tools: &[ToolDefinition]) -> Option<Vec<RequestTool>> {
 /// preserve_order，字段序与经 `Value` 的路径逐字节一致，有 wire 测试钉住）；
 /// 有 extra_body 时仍走 `Value` 合并。省掉的是无自定义 body 场景下的第二次
 /// 整体序列化与 `Value` 树分配。
-fn build_request_body_bytes_with_max_tokens(
+pub(super) fn build_request_body_bytes_with_max_tokens(
     config: &LlmConfig,
     messages: &[LlmMessage],
     tools: &[ToolDefinition],
@@ -551,8 +573,11 @@ fn value_type_name(v: &serde_json::Value) -> &'static str {
 }
 
 #[derive(Debug, Deserialize)]
-struct ChatChunk {
-    choices: Vec<ChunkChoice>,
+pub(super) struct ChatChunk {
+    pub(super) choices: Vec<ChunkChoice>,
+    // 部分服务即使发送错误也附上空 choices。无需保留错误正文。
+    #[serde(default)]
+    pub(super) error: Option<serde::de::IgnoredAny>,
     #[serde(default)]
     usage: Option<ChunkUsage>,
 }
@@ -668,35 +693,38 @@ mod usage_cache_tests {
 }
 
 #[derive(Debug, Deserialize)]
-struct ChunkChoice {
-    delta: Option<ChunkDelta>,
-    finish_reason: Option<String>,
+pub(super) struct ChunkChoice {
+    // 普通 Chat 兼容路径忽略这个可选字段。模型插件在交给共用组装逻辑前
+    // 还要核对每一帧属于同一个候选，不能混合两位候选的工具参数。
+    pub(super) index: Option<serde_json::Value>,
+    pub(super) delta: Option<ChunkDelta>,
+    pub(super) finish_reason: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
-struct ChunkDelta {
-    content: Option<String>,
+pub(super) struct ChunkDelta {
+    pub(super) content: Option<String>,
     /// OpenAI / DeepSeek 官方流式思考字段名（`delta.reasoning_content`）。
-    reasoning_content: Option<String>,
+    pub(super) reasoning_content: Option<String>,
     /// 部分 OpenAI 兼容网关/转发（如 neopig → deepseek）把思考字段命名为
     /// `delta.reasoning`（非流式响应里对应 `message.reasoning`）。serde 默认
     /// 丢弃未知字段，不兼容会导致「模型实际在思考（usage 计费含
     /// reasoning_tokens）但思考内容全部丢失、UI 永不显示」。
-    reasoning: Option<String>,
-    tool_calls: Option<Vec<DeltaToolCall>>,
+    pub(super) reasoning: Option<String>,
+    pub(super) tool_calls: Option<Vec<DeltaToolCall>>,
 }
 
 #[derive(Debug, Deserialize)]
-struct DeltaToolCall {
-    index: Option<u32>,
-    id: Option<String>,
-    function: Option<DeltaFunction>,
+pub(super) struct DeltaToolCall {
+    pub(super) index: Option<u32>,
+    pub(super) id: Option<String>,
+    pub(super) function: Option<DeltaFunction>,
 }
 
 #[derive(Debug, Deserialize)]
-struct DeltaFunction {
-    name: Option<String>,
-    arguments: Option<String>,
+pub(super) struct DeltaFunction {
+    pub(super) name: Option<String>,
+    pub(super) arguments: Option<String>,
 }
 
 #[cfg(test)]
@@ -766,7 +794,7 @@ mod build_request_body_tests {
     fn process_chunk_reads_official_reasoning_content() {
         let mut text = String::new();
         let mut reasoning = String::new();
-        let mut tool_calls: Vec<PartialToolCall> = Vec::new();
+        let mut tool_calls = BTreeMap::new();
         let mut finish: Option<String> = None;
         let (_tx, _rx) = mpsc::unbounded_channel();
         let chunk: ChatChunk = serde_json::from_str(
@@ -792,7 +820,7 @@ mod build_request_body_tests {
     fn process_chunk_reads_alias_reasoning_field() {
         let mut text = String::new();
         let mut reasoning = String::new();
-        let mut tool_calls: Vec<PartialToolCall> = Vec::new();
+        let mut tool_calls = BTreeMap::new();
         let mut finish: Option<String> = None;
         let (_tx, _rx) = mpsc::unbounded_channel();
         let chunk: ChatChunk = serde_json::from_str(
@@ -817,7 +845,7 @@ mod build_request_body_tests {
     fn process_chunk_prefers_official_over_alias() {
         let mut text = String::new();
         let mut reasoning = String::new();
-        let mut tool_calls: Vec<PartialToolCall> = Vec::new();
+        let mut tool_calls = BTreeMap::new();
         let mut finish: Option<String> = None;
         let (_tx, _rx) = mpsc::unbounded_channel();
         let chunk: ChatChunk = serde_json::from_str(
@@ -1500,7 +1528,7 @@ mod partial_tool_call_tests {
         ];
         let mut text = String::new();
         let mut reasoning = String::new();
-        let mut tool_calls: Vec<PartialToolCall> = Vec::new();
+        let mut tool_calls = BTreeMap::new();
         let mut finish: Option<String> = None;
         for payload in payloads {
             let chunk: ChatChunk = serde_json::from_str(payload).expect("parse chunk");
@@ -1533,7 +1561,7 @@ mod partial_tool_call_tests {
             "参数增量必须排在 start 之后: {events:?}"
         );
         let call = tool_calls
-            .into_iter()
+            .into_values()
             .next()
             .and_then(PartialToolCall::into_tool_call)
             .expect("call");

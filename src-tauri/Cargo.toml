@@ -146,6 +146,10 @@ tokio = { version = "^1", features = ["test-util"] }
 default = ["custom-protocol"]
 custom-protocol = ["tauri/custom-protocol"]
 
+# 调试版也优化 WASM 的解释循环，避免正常的模型请求因解释器开销耗尽执行预算。
+[profile.dev.package.wasmi]
+opt-level = 3
+
 [profile.release]
 strip = true
 lto = true

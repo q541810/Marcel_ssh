@@ -16,11 +16,19 @@ import {
   shiftChannel,
   API_PROTOCOL_CHAT,
   API_PROTOCOL_OPTIONS,
+  API_PROTOCOL_PLUGIN,
   API_PROTOCOL_RESPONSES,
   apiProtocolEndpoint,
   channelApiProtocol,
+  isPluginAddress,
+  isPluginChannel,
+  modelOptionsByChannel,
+  pluginChannelId,
+  pluginChannelUrl,
 } from './llmRegistry';
 import type { ChannelConfig, LlmRegistry, ModelEntry } from './types';
+import { modelPlugin } from './modelPlugin.test-fixture';
+import { pluginChannelStatus } from './useModelPlugins';
 
 function regWithTwoModels(): LlmRegistry {
   const r = emptyRegistry();
@@ -95,6 +103,80 @@ describe('llmRegistry model routing (session memory → lastUsed → first)', ()
     expect(next.models).toHaveLength(0);
     expect(next.lastUsedModelId).toBe('');
     expect(next.slots).toEqual(emptySlots());
+  });
+});
+
+describe('本机模型插件跨端绑定', () => {
+  const baseUrl = pluginChannelUrl('local.demo');
+  const channel: ChannelConfig = {
+    id: 'plugin-channel', name: '本地模型', enabled: true, apiProtocol: 'plugin', baseUrl,
+  };
+
+  it('严格识别未被改写的插件标识，直接连接协议菜单不提供插件', () => {
+    expect(channelApiProtocol({ apiProtocol: ' plugin ' })).toBe(API_PROTOCOL_PLUGIN);
+    expect(API_PROTOCOL_OPTIONS.map((o) => o.value)).not.toContain(API_PROTOCOL_PLUGIN);
+    expect(baseUrl).toBe('https://marcel-plugin.invalid/local.demo');
+    for (const id of ['a', 'local.demo', 'model-a_b.c1']) {
+      expect(pluginChannelId(pluginChannelUrl(id))).toBe(id);
+    }
+    for (const id of ['', 'A', '1a', '_a', 'a.', 'a-', 'a_', 'a/b', 'a?b', 'a#b', 'a%2Eb', '../a', 'a ']) {
+      expect(pluginChannelId(pluginChannelUrl(id))).toBeNull();
+    }
+    expect(isPluginAddress('https://marcel-plugin.invalid.example.com/a')).toBe(false);
+    expect(isPluginAddress('https://example.com/marcel-plugin.invalid')).toBe(false);
+  });
+
+  it('协议或保留地址单边命中时隔离直连密钥，禁止按普通服务展示或列模型', () => {
+    const catalog = { plugins: [modelPlugin()], error: null };
+    for (const url of [
+      'https://MARCEL-PLUGIN.invalid/local.demo',
+      'http://marcel-plugin.invalid/local.demo',
+      'https://marcel-plugin.invalid.:443/local.demo',
+      'https://marcel-plugin.invalid/old/../local.demo',
+      ' ' + baseUrl,
+    ]) {
+      expect(isPluginAddress(url)).toBe(true);
+      expect(pluginChannelId(url)).toBeNull();
+      expect(pluginChannelStatus({ ...channel, baseUrl: url }, catalog).canList).toBe(false);
+    }
+    for (const ch of [
+      { ...channel, apiProtocol: undefined },
+      { ...channel, apiProtocol: 'responses' },
+      { ...channel, baseUrl: 'https://direct.example.com' },
+    ]) {
+      expect(isPluginChannel(ch)).toBe(true);
+      expect(apiProtocolEndpoint(ch.baseUrl, channelApiProtocol(ch))).toBe('');
+      expect(pluginChannelStatus(ch, catalog)).toMatchObject({
+        canList: false, issue: '插件绑定无效，请重新添加渠道',
+      });
+    }
+  });
+
+  it('保留跨端所选模型，按本机安装、授权、版本和密钥分别显示可用状态', () => {
+    const plugin = modelPlugin();
+    const registry = regWithTwoModels();
+    const model = createModel(channel.id, registry.models[0].modelName);
+    const next = mergeChannelModels(registry, channel, [model]);
+    expect(modelOptionsByChannel(next).map(({ label }) => label)).toEqual(['DeepSeek', channel.name]);
+    expect(effectiveModel(next, model.id)).toBe(model);
+    expect(effectiveDefaultModel(next)).toBe(model);
+    const status = (patch: Partial<typeof plugin>) =>
+      pluginChannelStatus(channel, { plugins: [{ ...plugin, ...patch }], error: null });
+    expect(pluginChannelStatus(channel, { plugins: [], error: null })).toMatchObject({
+      canList: false, issue: '本机未安装该插件',
+    });
+    expect(status({ enabled: false })).toMatchObject({ canList: false, issue: '插件已停用' });
+    expect(status({ problem: '插件与本机版本不兼容' })).toMatchObject({ canList: false, issue: '插件与本机版本不兼容' });
+    expect(status({ needsRegrant: true })).toMatchObject({ canList: false, issue: '插件需要重新授权' });
+    expect(status({ grants: [] })).toMatchObject({ canList: false, issue: '插件需要重新授权' });
+    expect(status({ manifest: { ...plugin.manifest, modelProvider: null } })).toMatchObject({
+      canList: false, issue: '当前插件版本不提供模型',
+    });
+    expect(status({})).toMatchObject({ canList: true, issue: '请先设置插件密钥' });
+    expect(status({ hasModelKey: true })).toMatchObject({ canList: true, issue: null });
+    expect(status({
+      manifest: { ...plugin.manifest, modelProvider: { ...plugin.manifest.modelProvider!, auth: 'none' } },
+    })).toMatchObject({ canList: true, issue: null });
   });
 });
 
@@ -205,7 +287,6 @@ describe('mergeChannelModels (fix: no more same-id duplication on channel save)'
 
   it('heals pre-existing same-id duplicates while saving (keep last occurrence)', () => {
     const r = regWithTwoModels();
-    const chId = r.channels[0].id;
     // 历史 bug 遗留：store 里已有同 id 重复
     const edited = { ...r.models[0], modelName: 'deepseek-chat-edited' };
     const corrupt: LlmRegistry = {

@@ -2,26 +2,34 @@
 
 import argparse
 import hashlib
+import ipaddress
 import json
 import os
 from pathlib import Path
 import subprocess
 from tempfile import TemporaryDirectory
+from urllib.parse import urlsplit
 from zipfile import ZIP_DEFLATED, ZipFile, ZipInfo
 
 
 ROOT = Path(__file__).resolve().parent
 OUT = ROOT.parents[1] / "scratch" / "v2-p1" / "samples"
+PROVIDER_OUT = ROOT.parents[1] / "scratch" / "v2-p2"
 
 
-def build_go(source, target, test):
+def build_go(source, target, test, model=None):
     env = dict(os.environ, GOWORK="off")
+    flags = "-ldflags=-s -w"
+    if model is not None:
+        # -X 覆盖模块内的本地列表。JSON 转义后再保护 Go 链接器的单引号边界。
+        models = json.dumps({"data": [{"id": model}]}, separators=(",", ":"))
+        flags += " -X 'main.modelsJSON=" + models.replace("'", r"\u0027") + "'"
     if test:
-        subprocess.run(["go", "test", "."], cwd=source, env=env, check=True)
+        subprocess.run(["go", "test", flags, "."], cwd=source, env=env, check=True)
     env.update(GOOS="wasip1", GOARCH="wasm", CGO_ENABLED="0")
     subprocess.run(
         ["go", "build", "-buildmode=c-shared", "-buildvcs=false", "-trimpath",
-         "-ldflags=-s -w", "-o", target, "."],
+         flags, "-o", target, "."],
         cwd=source, env=env, check=True,
     )
 
@@ -50,16 +58,51 @@ def package(manifest, wasm, output):
     print(output)
 
 
+def endpoint(value):
+    # 构建前先拦下明显含凭据或使用公网明文 HTTP 的地址。安装时由 Marcel 再完整校验。
+    try:
+        parts = urlsplit(value)
+        if parts.hostname and parts.username is None and parts.port != 0 and not any(
+            c.isspace() or not c.isprintable() or c in "?#\\" for c in value
+        ):
+            if parts.scheme == "https" or (
+                parts.scheme == "http" and ipaddress.ip_address(parts.hostname).is_loopback
+            ):
+                return value
+    except ValueError:
+        pass
+    raise argparse.ArgumentTypeError("请使用 HTTPS 或回环 IP 的 HTTP 地址，不含账号、查询或片段")
+
+
 if __name__ == "__main__":
-    builders = {"model-go": build_go, "memory-rust": build_rust}
+    builders = {"model-go": build_go, "memory-rust": build_rust, "provider-go": build_go}
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("example", choices=builders, nargs="?")
     parser.add_argument("--test", action="store_true", help="打包前运行本机单元测试")
+    parser.add_argument("--endpoint", type=endpoint, help="provider-go 的完整对话请求地址")
+    parser.add_argument("--auth", choices=["bearer", "none"], help="provider-go 的鉴权方式")
+    parser.add_argument("--model", help="provider-go 在本机列出的模型名称")
     args = parser.parse_args()
-    OUT.mkdir(parents=True, exist_ok=True)
+    custom = any(v is not None for v in (args.endpoint, args.auth, args.model))
+    if custom and args.example != "provider-go":
+        parser.error("自定义模型选项仅用于 provider-go 示例")
+    if args.model is not None and (
+        not args.model.strip() or args.model != args.model.strip() or not args.model.isprintable()
+    ):
+        parser.error("请填写非空的模型名称，不含首尾空白或控制字符")
     for name in [args.example] if args.example else builders:
         directory = ROOT / name
-        module = OUT / f"{name}.wasm"
-        builders[name](directory, module, args.test)
+        output = PROVIDER_OUT if name == "provider-go" else OUT
+        output.mkdir(parents=True, exist_ok=True)
+        stem = name + ("-custom" if custom else "")
+        module = output / f"{stem}.wasm"
         template = json.loads((directory / "manifest.in.json").read_text(encoding="utf-8"))
-        package(template, module.read_bytes(), OUT / f"{name}.marcel-plugin")
+        if custom:
+            if args.endpoint:
+                template["modelProvider"]["endpoint"] = args.endpoint
+            if args.auth:
+                template["modelProvider"]["auth"] = args.auth
+            build_go(directory, module, args.test, args.model)
+        else:
+            builders[name](directory, module, args.test)
+        package(template, module.read_bytes(), output / f"{stem}.marcel-plugin")

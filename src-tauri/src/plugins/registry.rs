@@ -16,6 +16,8 @@ use super::{Change, Installed, Manifest, PluginError, Result, MAX_PACKAGE_BYTES}
 pub(super) struct Registry {
     path: PathBuf,
     db: Mutex<Option<Connection>>,
+    /// 保存新密钥与清理孤立修订互斥，不占用数据库锁等系统密钥链。
+    pub(super) key_changes: Mutex<()>,
 }
 
 pub(super) enum Update<'a> {
@@ -24,6 +26,8 @@ pub(super) enum Update<'a> {
         archive: &'a [u8],
     },
     Change(Change),
+    /// 只有新修订号进入插件库，明文由凭据层在提交前写入专属槽位。
+    ModelKey(Uuid),
 }
 
 impl From<rusqlite::Error> for PluginError {
@@ -33,7 +37,8 @@ impl From<rusqlite::Error> for PluginError {
     }
 }
 
-const SUMMARY: &str = "SELECT id,revision,enabled,grants,manifest,digest,previous_manifest
+const SUMMARY: &str = "SELECT id,revision,enabled,grants,manifest,digest,previous_manifest,
+                       EXISTS(SELECT 1 FROM model_key_slots WHERE revision=plugins.revision)
                        FROM plugins";
 
 impl Registry {
@@ -41,11 +46,12 @@ impl Registry {
         Self {
             path: DataSourceId::PluginRegistry.path(base),
             db: Mutex::new(None),
+            key_changes: Mutex::new(()),
         }
     }
 
     // 调用方已在阻塞线程。启动、SSH、无头 MCP 都不需要打开插件库。
-    fn with_db<T>(&self, f: impl FnOnce(&mut Connection) -> Result<T>) -> Result<T> {
+    pub(super) fn with_db<T>(&self, f: impl FnOnce(&mut Connection) -> Result<T>) -> Result<T> {
         let mut guard = self.db.lock();
         if guard.is_none() {
             let db = Connection::open(&self.path)?;
@@ -77,18 +83,35 @@ impl Registry {
                     ))
                 }
             }
+            // 只记需要清理的本机修订。兼容现有库，不依赖各平台能枚举密钥链。
+            db.execute_batch(
+                "CREATE TABLE IF NOT EXISTS model_key_slots(revision TEXT PRIMARY KEY NOT NULL);",
+            )?;
             *guard = Some(db);
         }
         f(guard.as_mut().ok_or(PluginError::Storage)?)
     }
 
     pub fn list(&self) -> Result<Vec<Installed>> {
-        self.with_db(|db| {
+        self.retry_key_cleanup();
+        let mut entries: Vec<Installed> = self.with_db(|db| {
             // 与本机列表新增时的顺序一致。更新和授权保留原行，重启后位置不跳。
             let mut stmt = db.prepare(&format!("{SUMMARY} ORDER BY rowid DESC"))?;
             let rows = stmt.query_map([], summary)?;
-            Ok(rows.collect::<rusqlite::Result<_>>()?)
-        })
+            Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+        })?;
+        for entry in &mut entries {
+            entry.probe_model_key();
+        }
+        Ok(entries)
+    }
+
+    pub fn inspect_current(&self, id: &str) -> Result<Option<Installed>> {
+        let mut current = self.current(id)?;
+        if let Some(entry) = &mut current {
+            entry.probe_model_key();
+        }
+        Ok(current)
     }
 
     pub fn current(&self, id: &str) -> Result<Option<Installed>> {
@@ -133,7 +156,7 @@ impl Registry {
         grants: &[String],
         mut ticket: Ticket,
     ) -> Result<Option<Installed>> {
-        self.with_db(|db| {
+        let installed = self.with_db(|db| {
             ticket.check()?;
             let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
             let actual: Option<String> = tx
@@ -142,9 +165,20 @@ impl Registry {
             if actual.as_deref() != expected {
                 return Err(PluginError::Conflict);
             }
-            let revision = Uuid::new_v4().to_string();
+            let revision = match &update {
+                Update::ModelKey(next) => next.to_string(),
+                _ => Uuid::new_v4().to_string(),
+            };
             let permissions = encode(&grants)?;
             let count = match update {
+                Update::ModelKey(_) => {
+                    let entry = current(&tx, id)?.ok_or(PluginError::Conflict)?;
+                    entry.check_key_access()?;
+                    tx.execute(
+                        "UPDATE plugins SET revision=?2 WHERE id=?1",
+                        params![id, revision],
+                    )?
+                }
                 Update::Install { package, archive } => {
                     // 原样重装时保留上一个不同版本。授权永远来自本次确认。
                     tx.execute(
@@ -193,7 +227,11 @@ impl Registry {
                 ticket.invalidate(id, rev);
             }
             Ok(installed)
-        })
+        })?;
+        if let Some(rev) = expected {
+            self.retire_key(rev);
+        }
+        Ok(installed)
     }
 }
 
@@ -248,6 +286,9 @@ fn summary(row: &Row<'_>) -> rusqlite::Result<Installed> {
             vec![]
         },
         needs_regrant,
+        // 从同一份快照取得凭据登记。列表与替换预览在释放数据库锁后另行确认可读性。
+        has_model_key: row.get(7)?,
+        model_key_unavailable: false,
         digest: row.get(5)?,
         previous,
         problem,
@@ -272,6 +313,7 @@ fn unavailable(id: String) -> Manifest {
             optional: vec![],
         },
         actions: vec![],
+        model_provider: None,
         buffer_bytes: 0,
         module_sha256: String::new(),
     }

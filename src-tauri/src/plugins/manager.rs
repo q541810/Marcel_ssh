@@ -15,8 +15,8 @@ use super::{Change, Installed, PluginError, Preview, Result, RunResult};
 /// 用户确认启用时试启动一次，直到第一次实际调用才保留可复用的实例。
 #[derive(Clone)]
 pub struct PluginManager {
-    registry: Arc<Registry>,
-    execution: Arc<Execution>,
+    pub(super) registry: Arc<Registry>,
+    pub(super) execution: Arc<Execution>,
     reader: Arc<Semaphore>,
 }
 
@@ -83,7 +83,7 @@ impl PluginManager {
             let pkg = package::parse(&bytes)?;
             ticket.check()?;
             runtime::validate(&pkg.wasm, &pkg.manifest)?;
-            let current = db.current(&pkg.manifest.id)?;
+            let current = db.inspect_current(&pkg.manifest.id)?;
             let downgrade = current.as_ref().is_some_and(|old| {
                 match (
                     Version::parse(&pkg.manifest.version),
@@ -204,16 +204,7 @@ impl PluginManager {
             let _lane = lane;
             let start = Instant::now();
             ticket.check()?;
-            let current = db
-                .current(&key.id)?
-                .filter(|p| p.revision == key.revision)
-                .ok_or(PluginError::Conflict)?;
-            if !current.enabled {
-                return Err(PluginError::Denied("插件已停用，请先启用".into()));
-            }
-            if let Some(reason) = current.problem {
-                return Err(PluginError::Incompatible(reason));
-            }
+            let current = enabled(&db, &key)?;
             let op = current
                 .manifest
                 .actions
@@ -249,9 +240,26 @@ impl PluginManager {
     }
 }
 
+/// 登记撤销目标之后复查，不能让在途请求套用新修订的权限或清单。
+pub(super) fn enabled(db: &Registry, key: &Target) -> Result<Installed> {
+    let current = db
+        .current(&key.id)?
+        .filter(|p| p.revision == key.revision)
+        .ok_or(PluginError::Conflict)?;
+    if !current.enabled {
+        return Err(PluginError::Denied("插件已停用，请先启用".into()));
+    }
+    if let Some(reason) = &current.problem {
+        return Err(PluginError::Incompatible(reason.clone()));
+    }
+    Ok(current)
+}
+
 // 解析、编译、运行和 SQLite 都不占用异步工作线程。阻塞任务异常退出时
 // 让票据与实例随栈释放，不能将用户输入或插件异常原文带到 WebView。
-async fn blocking<T: Send + 'static>(f: impl FnOnce() -> Result<T> + Send + 'static) -> Result<T> {
+pub(super) async fn blocking<T: Send + 'static>(
+    f: impl FnOnce() -> Result<T> + Send + 'static,
+) -> Result<T> {
     tokio::task::spawn_blocking(f)
         .await
         .map_err(|_| PluginError::Runtime("插件任务意外结束，请重试".into()))?

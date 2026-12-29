@@ -1,13 +1,23 @@
 //! 本机插件。只有在用户确认包与权限之后才初始化 WASM，插件不获得 Tauri、
 //! SSH、文件系统或应用状态的句柄。每次调用都绑定具体安装修订，不能由同名新包接手。
+mod credentials;
 mod execution;
 mod manager;
+mod model;
 mod package;
 mod registry;
 mod runtime;
 
+pub(crate) use credentials::model_key;
 pub use manager::PluginManager;
-pub use package::{Action, Device, Manifest, Permissions, Release, MAX_PACKAGE_BYTES};
+pub(crate) use model::ModelSession;
+pub(crate) use package::{
+    identifier as valid_plugin_id, label as valid_label, valid_model_endpoint, MAX_BUFFER_BYTES,
+};
+pub use package::{
+    Action, Device, Manifest, ModelAuth, ModelProvider, Permissions, Release, MAX_PACKAGE_BYTES,
+    MODEL_PROVIDER,
+};
 
 use serde::{Deserialize, Serialize};
 
@@ -44,6 +54,10 @@ pub struct Installed {
     pub grants: Vec<String>,
     /// 清单可用，只有本机授权需要重新确认。
     pub needs_regrant: bool,
+    /// 仅表示本机是否有当前授权的专属凭据，绝不返回原值或占位串。
+    pub has_model_key: bool,
+    /// 有本机凭据记录，但系统密钥链暂时无法确认。仍允许撤销该修订。
+    pub model_key_unavailable: bool,
     pub previous: Option<Manifest>,
     pub problem: Option<String>,
 }

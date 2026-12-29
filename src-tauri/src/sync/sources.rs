@@ -116,10 +116,12 @@ impl SyncDoc for AppSettings {
         &scopes::SETTINGS_RULES
     }
 
-    fn from_sync_json(v: Value, _current: &Self) -> Result<Self, AppError> {
+    fn from_sync_json(v: Value, current: &Self) -> Result<Self, AppError> {
         let mut next = AppSettings::from_json_value(&v)?;
+        next.repair_legacy_plugin_protocols(Some(current));
         // 与「保存设置」同一个函数：迁移、去重、归一化、校验。
         crate::config::normalize_settings_for_save(&mut next)?;
+        next.check_plugin_bindings(current)?;
         for channel in &mut next.llm_registry.channels {
             zeroize::Zeroize::zeroize(&mut channel.api_key);
         }
@@ -333,6 +335,9 @@ impl PostApply for SettingsPostApply {
                         .filter_map(|e| {
                             let id = e.get("id")?.as_str()?;
                             let url = e.get("baseUrl").and_then(Value::as_str).unwrap_or_default();
+                            if crate::llm::registry::is_plugin_url(url) {
+                                return None;
+                            }
                             Some((id.to_owned(), url.to_owned()))
                         })
                         .collect()
@@ -523,6 +528,52 @@ pub fn build_adapters(
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn sync_can_keep_a_model_plugin_without_installing_it_or_changing_its_binding() {
+        let mut doc = json!({
+            "llmRegistry": { "channels": [{
+                "id":"a", "name":"model", "apiProtocol":"plugin",
+                "baseUrl":"https://marcel-plugin.invalid/example.demo"
+            }] }
+        });
+        let settings = AppSettings::from_sync_json(doc.clone(), &AppSettings::default()).unwrap();
+        assert!(settings.ordinary_channel_ids().is_empty());
+        assert!(AppSettings::from_sync_json(doc.clone(), &settings).is_ok());
+        let channel = &mut doc["llmRegistry"]["channels"][0];
+        channel["apiProtocol"] = json!("chat-completions");
+        channel["baseUrl"] = json!("https://example.invalid/v1");
+        assert!(AppSettings::from_sync_json(doc, &settings).is_err());
+    }
+
+    #[test]
+    fn editing_a_plugin_name_on_an_old_client_cannot_redirect_or_activate_a_channel() {
+        let mut doc = json!({
+            "llmRegistry": { "channels": [{
+                "id":"a", "name":"model", "apiProtocol":"plugin", "enabled":true,
+                "baseUrl":"https://marcel-plugin.invalid/example.demo"
+            }] }
+        });
+        let empty = AppSettings::default();
+        let mut current = AppSettings::from_sync_json(doc.clone(), &empty).unwrap();
+        doc["llmRegistry"]["channels"][0]["name"] = json!("旧版改名");
+        doc["llmRegistry"]["channels"][0]["apiProtocol"] = json!("chat-completions");
+        let renamed = AppSettings::from_sync_json(doc.clone(), &current).unwrap();
+        let channel = &renamed.llm_registry.channels[0];
+        assert_eq!(channel.name, "旧版改名");
+        assert_eq!(channel.plugin_id().unwrap(), Some("example.demo"));
+        assert!(channel.enabled);
+        current.llm_registry.channels[0].enabled = false;
+        for previous in [&current, &empty] {
+            let repaired = AppSettings::from_sync_json(doc.clone(), previous).unwrap();
+            assert!(!repaired.llm_registry.channels[0].enabled);
+        }
+        doc["llmRegistry"]["channels"][0]["baseUrl"] =
+            json!("https://marcel-plugin.invalid/example.other");
+        assert!(AppSettings::from_sync_json(doc.clone(), &current).is_err());
+        doc["llmRegistry"]["channels"][0]["apiKey"] = json!("synthetic");
+        assert!(AppSettings::from_sync_json(doc, &empty).is_err());
+    }
 
     #[test]
     fn ordinary_settings_sync_cannot_reintroduce_channel_keys() {

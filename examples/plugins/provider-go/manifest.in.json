@@ -1,0 +1,20 @@
+{
+  "formatVersion": 1,
+  "id": "example.provider-go",
+  "name": "Go 模型渠道示例",
+  "version": "1.0.0",
+  "description": "为 Chat Completions 接口开启流式输出和用量统计。模型列表在本机生成，实际对话由 Marcel 发往下方地址。",
+  "api": "^2.1",
+  "runtime": "wasm32-wasip1",
+  "platforms": ["windows", "android"],
+  "permissions": { "required": ["model.provider"], "optional": [] },
+  "actions": [],
+  "modelProvider": {
+    "endpoint": "https://api.openai.com/v1/chat/completions",
+    "auth": "bearer",
+    "modelsOp": 1,
+    "requestOp": 2,
+    "eventOp": 3
+  },
+  "bufferBytes": 1048576
+}

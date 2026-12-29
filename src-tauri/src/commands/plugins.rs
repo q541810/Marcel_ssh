@@ -120,6 +120,16 @@ pub async fn plugin_change(
 }
 
 #[tauri::command]
+pub async fn plugin_set_model_key(
+    manager: State<'_, PluginManager>,
+    id: String,
+    revision: String,
+    key: Option<String>,
+) -> Result<Installed, AppError> {
+    Ok(manager.set_model_key(id, revision, key).await?)
+}
+
+#[tauri::command]
 pub async fn plugin_run(
     manager: State<'_, PluginManager>,
     id: String,
@@ -177,7 +187,7 @@ mod ipc_tests {
 
     /// 用最小的权限探针走一遍真实 ZIP、文件路径、Tauri 参数反序列化和返回值。
     /// 不读应用目录，不使用正在运行的窗口或 WebView。
-    fn fixture(path: &std::path::Path) {
+    fn fixture(path: &std::path::Path, with_model: bool) {
         let wasm = wat::parse_str(
             r#"(module
             (import "marcel_v1" "host_info" (func $info (param i32 i32) (result i32)))
@@ -188,13 +198,21 @@ mod ipc_tests {
         )"#,
         )
         .unwrap();
-        let manifest = json!({
+        let mut manifest = json!({
             "formatVersion":1,"id":"env.test","name":"权限探针","version":"1.0.0",
             "api":"^2.0","runtime":"wasm32-wasip1","platforms":[std::env::consts::OS],
             "permissions":{"required":["host.info"],"optional":[]},
             "actions":[{"id":"info","name":"环境","op":1}],
             "bufferBytes":256,"moduleSha256":format!("{:x}",Sha256::digest(&wasm)),
         });
+        if with_model {
+            manifest["api"] = json!("^2.1");
+            manifest["permissions"]["required"] = json!(["host.info", "model.provider"]);
+            manifest["modelProvider"] = json!({
+                "endpoint":"https://example.invalid/test","auth":"bearer",
+                "modelsOp":2,"requestOp":3,"eventOp":4
+            });
+        }
         let mut zip = zip::ZipWriter::new(std::fs::File::create(path).unwrap());
         let opts = zip::write::SimpleFileOptions::default();
         zip.start_file("manifest.json", opts).unwrap();
@@ -208,7 +226,7 @@ mod ipc_tests {
     fn local_zip_through_tauri_enforces_grant_and_revision() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("环境 插件.marcel-plugin");
-        fixture(&path);
+        fixture(&path, false);
         let app = mock_builder()
             .manage(PluginManager::new(dir.path()))
             .invoke_handler(tauri::generate_handler![
@@ -216,6 +234,7 @@ mod ipc_tests {
                 plugin_inspect,
                 plugin_install,
                 plugin_change,
+                plugin_set_model_key,
                 plugin_run,
                 plugin_cancel
             ])
@@ -249,6 +268,14 @@ mod ipc_tests {
         install["grants"] = json!(["host.info"]);
         let entry = call("plugin_install", install.clone()).unwrap();
         assert_eq!(entry["needsRegrant"], false);
+        assert_eq!(entry["hasModelKey"], false);
+        let set_key = |item: &Value, key: Option<&str>| {
+            call(
+                "plugin_set_model_key",
+                json!({"id":"env.test","revision":item["revision"],"key":key}),
+            )
+        };
+        assert!(set_key(&entry, Some("unused-test-key")).is_err());
         assert_eq!(
             call("plugin_install", install).unwrap_err()["kind"],
             "PluginConflict"
@@ -281,5 +308,30 @@ mod ipc_tests {
         )
         .unwrap()
         .is_null());
+
+        // 同名重新导入后，凭据只允许写入已经授权的当前模型修订。
+        fixture(&path, true);
+        let preview = call("plugin_inspect", json!({"path":path,"requestId":"inspect"})).unwrap();
+        let model = call(
+            "plugin_install",
+            json!({"path":path,"requestId":"install","digest":preview["digest"],
+            "expectedRevision":null,"grants":["host.info","model.provider"]}),
+        )
+        .unwrap();
+        let dummy = "ipc-synthetic-model-token";
+        let saved = set_key(&model, Some(dummy)).unwrap();
+        assert_eq!(saved["hasModelKey"], true);
+        assert_ne!(model["revision"], saved["revision"]);
+        assert!(!saved.to_string().contains(dummy));
+        assert!(!call("plugin_list", json!({}))
+            .unwrap()
+            .to_string()
+            .contains(dummy));
+        let conflict = set_key(&model, Some(dummy)).unwrap_err();
+        assert_eq!(conflict["kind"], "PluginConflict");
+        assert!(!conflict.to_string().contains(dummy));
+        let cleared = set_key(&saved, None).unwrap();
+        assert_eq!(cleared["hasModelKey"], false);
+        assert_ne!(saved["revision"], cleared["revision"]);
     }
 }

@@ -139,7 +139,7 @@ export const ARCHITECTURE: Record<Side, SidePolicy> = {
         about: '模型渠道与流式请求',
         roots: [`${B}/llm`],
         layer: 1,
-        requires: ['config', 'core', 'image_store'],
+        requires: ['config', 'core', 'image_store', 'plugins'],
       },
       {
         id: 'linux_runtime',
@@ -186,11 +186,11 @@ export const ARCHITECTURE: Record<Side, SidePolicy> = {
       },
       {
         id: 'plugins',
-        about: '插件 V2 本机管理器：兼容检查、版本和授权、可中断的 WASM 运行环境',
+        about: '本机插件的兼容检查、安装授权、独立凭据和可中断的 WASM 实例',
         roots: [`${B}/plugins`],
         layer: 1,
         facade: true,
-        requires: ['core', 'data'],
+        requires: ['config', 'core', 'data'],
       },
       {
         id: 'skills',

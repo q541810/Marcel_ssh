@@ -435,6 +435,13 @@ pub async fn build_headless_llm(config_dir: &Path) -> Result<LlmManager, AppErro
     })
     .await
     .map_err(|e| AppError::Config(format!("加载设置任务失败：{}", e)))??;
+    // 本机模型授权只面向用户在应用里使用的模型。即使 MCP 和 GUI 同进程，
+    // 外部委派也不能借用这一份授权，更不能改发其他模型。
+    if resolved.config.provider_type == crate::llm::provider::ProviderType::Plugin {
+        return Err(AppError::Config(
+            "外部 MCP 委派不能使用本机模型插件，请在 Marcel 中选择普通渠道模型".into(),
+        ));
+    }
     LlmManager::new(resolved.config)
 }
 
@@ -552,6 +559,34 @@ fn json_string<T: Serialize>(value: &T) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn remote_subagent_cannot_use_a_gui_model_plugin_or_fall_back() {
+        use crate::llm::registry::{ChannelConfig, ModelEntry};
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut settings = AppSettings::default();
+        let registry = &mut settings.llm_registry;
+        registry.channels.push(ChannelConfig {
+            id: "source".into(),
+            name: "本机".into(),
+            api_protocol: "plugin".into(),
+            base_url: "https://marcel-plugin.invalid/example.model".into(),
+            ..Default::default()
+        });
+        registry.models.push(ModelEntry {
+            id: "selected".into(),
+            channel_id: "source".into(),
+            model_name: "fixture".into(),
+            ..Default::default()
+        });
+        crate::data::JsonStore::new(dir.path(), settings, None)
+            .save_current()
+            .await
+            .unwrap();
+        let error = build_headless_llm(dir.path()).await.err().unwrap();
+        assert!(error.to_string().contains("外部 MCP 委派"));
+    }
 
     #[test]
     fn system_prompt_pins_connection_and_warns_about_stateless_shell() {

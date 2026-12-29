@@ -355,7 +355,7 @@ impl AppState {
         // 多渠道多模型注册表（默认渠道 + 单模型 + 槽位绑定），API Key 从旧
         // keychain 条目搬入渠道条目。迁移幂等，无旧配置时不做任何改动。
         //
-        // 下面三段启动期自愈各自只改内存里的 `settings` 并记一笔「要回写」，等
+        // 下面各段启动期自愈各自只改内存里的 `settings` 并记一笔「要回写」，等
         // `JsonStore` 建好后统一 `save_current()` 落一次盘（旧版是每段各写一次，
         // 终态相同）。
         let mut settings_needs_save = false;
@@ -363,9 +363,17 @@ impl AppState {
             log::info!("旧版 LLM 单配置已迁移为多渠道多模型注册表");
             settings_needs_save = true;
         }
+        settings_needs_save |= settings.repair_legacy_plugin_protocols(None);
         // 旧版临时输入也只放在密钥链模块的渠道缓存里，不能随设置快照留存。
         for channel in &mut settings.llm_registry.channels {
-            crate::config::keychain::take_initial_channel_key(&channel.id, &mut channel.api_key);
+            if channel.is_plugin() {
+                zeroize::Zeroize::zeroize(&mut channel.api_key);
+            } else {
+                crate::config::keychain::take_initial_channel_key(
+                    &channel.id,
+                    &mut channel.api_key,
+                );
+            }
         }
 
         // 自愈：清理注册表里同 id 重复的模型条目（历史「保存渠道」合并 bug 的
@@ -706,14 +714,7 @@ impl AppState {
                                 .iter()
                                 .map(|c| c.id.clone())
                                 .collect();
-                            catalog.channel_ids = settings
-                                .read()
-                                .await
-                                .llm_registry
-                                .channels
-                                .iter()
-                                .map(|c| c.id.clone())
-                                .collect();
+                            catalog.channel_ids = settings.read().await.ordinary_channel_ids();
                             catalog.mcp_ids = mcp_servers
                                 .read()
                                 .await
@@ -919,7 +920,9 @@ pub fn run() {
             drop(init_rt);
 
             // 插件只服务于本机交互入口。启动不读插件包，不创建实例，不向 MCP 暴露管理接口。
-            app.manage(plugins::PluginManager::new(&app_state.config_dir));
+            let plugins = plugins::PluginManager::new(&app_state.config_dir);
+            llm::bind_plugin_host(Some(plugins.clone()));
+            app.manage(plugins);
             app.manage(app_state);
             // 端口转发管理器：独立托管（不进 AppState），只有转发命令与 ssh_disconnect 用它
             app.manage(crate::port_forward::PortForwardManager::new());
@@ -958,15 +961,7 @@ pub fn run() {
             {
                 let settings_arc = app.state::<AppState>().settings.clone();
                 tauri::async_runtime::spawn(async move {
-                    let channel_ids: Vec<String> = {
-                        let settings = settings_arc.read().await;
-                        settings
-                            .llm_registry
-                            .channels
-                            .iter()
-                            .map(|c| c.id.clone())
-                            .collect()
-                    };
+                    let channel_ids = settings_arc.read().await.ordinary_channel_ids();
                     let _ = tokio::task::spawn_blocking(move || {
                         for id in channel_ids {
                             crate::config::keychain::prewarm_channel_key(&id);
@@ -1095,6 +1090,7 @@ pub fn run() {
             commands::plugins::plugin_inspect,
             commands::plugins::plugin_install,
             commands::plugins::plugin_change,
+            commands::plugins::plugin_set_model_key,
             commands::plugins::plugin_run,
             commands::plugins::plugin_cancel,
             commands::linux::linux_package,
@@ -1319,6 +1315,7 @@ pub fn run() {
         .expect("Fatal: failed to start Tauri application")
         .run(|app, event| {
             if let tauri::RunEvent::Exit = event {
+                llm::bind_plugin_host(None);
                 if let Some(manager) = app.try_state::<plugins::PluginManager>() {
                     manager.shutdown();
                 }

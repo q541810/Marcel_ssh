@@ -6,7 +6,7 @@ use std::io::{Cursor, Read};
 use sha2::{Digest, Sha256};
 use zip::{CompressionMethod, ZipArchive};
 
-use super::{incompatible, invalid, Manifest, FORMAT_VERSION};
+use super::{incompatible, invalid, Device, Manifest, FORMAT_VERSION};
 use crate::plugins::{PluginError, Result};
 
 const MANIFEST: &str = "manifest.json";
@@ -167,13 +167,29 @@ fn read_manifest(bytes: &[u8]) -> Result<Manifest> {
     {
         return Err(incompatible("当前应用不支持这种插件清单格式"));
     }
+    // 新接口通常会带来旧应用不认识的字段。优先提示版本不兼容，避免让
+    // 用户误以为文件损坏。这里只会提前拒绝，不能跳过后面的原文校验。
+    if let Some(api) = json["api"].as_str() {
+        Device::CURRENT.check_versions(
+            api,
+            json["app"].as_str(),
+            json.get("modelProvider").is_some(),
+        )?;
+    }
     if !json["permissions"].is_object()
         || json.get("app").is_some_and(|v| !v.is_string())
-        || !json["actions"]
-            .as_array()
-            .is_some_and(|v| v.iter().all(serde_json::Value::is_object))
+        || json.get("actions").is_some_and(|actions| {
+            !actions
+                .as_array()
+                .is_some_and(|v| v.iter().all(serde_json::Value::is_object))
+        })
+        || json
+            .get("modelProvider")
+            .is_some_and(|model| !model.is_object() || !model["auth"].is_string())
     {
-        return Err(invalid("请检查插件清单的权限、操作和应用版本范围"));
+        return Err(invalid(
+            "请检查插件清单的权限、操作、模型服务和应用版本范围",
+        ));
     }
     let manifest: Manifest = serde_json::from_slice(bytes).map_err(bad_json)?;
     manifest.check()?;
