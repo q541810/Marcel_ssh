@@ -1,0 +1,193 @@
+//! 扩展入口、权限与操作编号由清单一一绑定，校验后才可被宿主发现。
+use std::collections::HashSet;
+
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+use super::{
+    has_visible_text, identifier, invalid, label, parameters, safe_text, Permissions, Result,
+    Services,
+};
+
+pub const FILES_READ: &str = "files.read";
+pub const FILES_WRITE: &str = "files.write";
+pub(super) const TOOL_ALL: &str = "tool:*";
+pub(super) const PROVIDER_ALL: &str = "provider:*";
+pub(super) const HOOK_ALL: &str = "hook:*";
+
+/// 通配符仅用于描述宿主能力。清单和实际授权都必须点名具体入口。
+pub(super) fn permission_group(key: &str) -> Option<&'static str> {
+    match key {
+        FILES_READ => Some(FILES_READ),
+        FILES_WRITE => Some(FILES_WRITE),
+        _ if key.starts_with("tool:") => Some(TOOL_ALL),
+        _ if key.starts_with("provider:") => Some(PROVIDER_ALL),
+        _ if key.starts_with("hook:") => Some(HOOK_ALL),
+        _ => None,
+    }
+}
+
+macro_rules! extension_keys {
+    ($name:ident { $($variant:ident => $key:literal),+ $(,)? }) => {
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+        pub enum $name {
+            $(#[serde(rename = $key)] $variant,)+
+        }
+
+        impl $name {
+            pub const ALL: [Self; [$($key),+].len()] = [$(Self::$variant,)+];
+
+            pub const fn as_str(self) -> &'static str {
+                match self { $(Self::$variant => $key,)+ }
+            }
+        }
+    }
+}
+
+extension_keys!(ProviderKind {
+    Memory => "memory",
+    WebSearch => "webSearch",
+    WebFetch => "webFetch",
+    ImageGeneration => "imageGeneration",
+});
+
+extension_keys!(HookEvent {
+    UserMessage => "userMessage",
+    BeforeModel => "beforeModel",
+    BeforeTool => "beforeTool",
+    AfterTool => "afterTool",
+    TaskFinished => "taskFinished",
+    ConversationEnd => "conversationEnd",
+});
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct PluginTool {
+    pub id: String,
+    pub name: String,
+    pub description: String,
+    #[serde(deserialize_with = "parameters::read")]
+    pub parameters: Value,
+    pub op: u32,
+}
+
+impl PluginTool {
+    pub fn permission(&self) -> String {
+        format!("tool:{}", self.id)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ServiceProvider {
+    pub kind: ProviderKind,
+    pub op: u32,
+}
+
+impl ServiceProvider {
+    pub fn permission(&self) -> String {
+        format!("provider:{}", self.kind.as_str())
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct HookSpec {
+    pub event: HookEvent,
+    pub op: u32,
+}
+
+impl HookSpec {
+    pub fn permission(&self) -> String {
+        format!("hook:{}", self.event.as_str())
+    }
+}
+
+impl Services {
+    const EXTENSION_FIELDS: [(&str, Option<&str>); 3] = [
+        ("tools", None),
+        ("providers", Some("kind")),
+        ("hooks", Some("event")),
+    ];
+
+    pub(in crate::plugins) fn has_extensions(&self) -> bool {
+        !(self.tools.is_empty() && self.providers.is_empty() && self.hooks.is_empty())
+    }
+
+    pub(super) fn extension_fields_named(json: &Value) -> bool {
+        Self::EXTENSION_FIELDS.into_iter().all(|(key, tag)| {
+            json.get(key).is_none_or(|v| {
+                v.as_array().is_some_and(|items| {
+                    items.iter().all(|entry| {
+                        entry.is_object() && tag.is_none_or(|name| entry[name].is_string())
+                    })
+                })
+            })
+        })
+    }
+
+    /// 三类列表若都没有实际内容，转成索引清单时显式空数组也会被省略。
+    pub(super) fn only_empty_extension_fields(json: &Value) -> bool {
+        let mut fields = Self::EXTENSION_FIELDS
+            .into_iter()
+            .filter_map(|(key, _)| json.get(key))
+            .peekable();
+        fields.peek().is_some() && fields.all(|v| v.as_array().is_some_and(Vec::is_empty))
+    }
+
+    pub(super) fn check_extensions(
+        &self,
+        permissions: &Permissions,
+        ops: &mut HashSet<u32>,
+    ) -> Result<()> {
+        for t in &self.tools {
+            if !identifier(&t.id)
+                || !label(&t.name)
+                || !safe_text(&t.description, true)
+                || !has_visible_text(&t.description)
+            {
+                return Err(invalid("请检查插件工具的标识、名称和说明"));
+            }
+            parameters::check(&t.parameters)?;
+        }
+
+        let mut declared: HashSet<&str> = permissions
+            .required
+            .iter()
+            .chain(&permissions.optional)
+            .map(String::as_str)
+            .filter(|key| permission_group(key).is_some())
+            .collect();
+        let entries = self
+            .tools
+            .iter()
+            .map(|t| (t.op, t.permission()))
+            .chain(self.providers.iter().map(|p| (p.op, p.permission())))
+            .chain(self.hooks.iter().map(|h| (h.op, h.permission())));
+        for (op, key) in entries {
+            if op == 0 || !ops.insert(op) {
+                return Err(invalid("扩展操作编号不能为零或与包内其他操作重复"));
+            }
+            if !declared.remove(key.as_str()) {
+                return Err(invalid(
+                    "每个工具、服务提供方和钩子都须有唯一声明和对应的权限",
+                ));
+            }
+        }
+        if !self.tools.is_empty()
+            || self
+                .providers
+                .iter()
+                .any(|p| p.kind == ProviderKind::ImageGeneration)
+        {
+            declared.remove(FILES_READ);
+            declared.remove(FILES_WRITE);
+        }
+        if !declared.is_empty() {
+            return Err(invalid(
+                "扩展权限缺少对应入口，只有工具和生图服务可申请文件权限",
+            ));
+        }
+        Ok(())
+    }
+}

@@ -13,7 +13,8 @@ use crate::data::DataSourceId;
 use super::execution::Ticket;
 use super::package::{self, Package, Permissions};
 use super::{
-    accounts, storage, Change, Installed, Manifest, PluginError, Result, MAX_PACKAGE_BYTES,
+    accounts, artifacts, bindings, storage, Change, HookEvent, Installed, Manifest, PluginError,
+    Result, MAX_PACKAGE_BYTES,
 };
 
 pub(super) struct Registry {
@@ -125,12 +126,17 @@ impl Registry {
         if guard.is_none() {
             let mut db = Connection::open(&self.path)?;
             db.busy_timeout(Duration::from_secs(2))?;
-            let version: i64 = db.pragma_query_value(None, "user_version", |r| r.get(0))?;
+            // 空库的 auto_vacuum 必须在事务前设定。开发版和正式版可能同时首读
+            // 插件快照，在拿到写锁后重新检查版本，避免重复建表或改写新版库。
+            let empty = db.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))? == 0;
+            if empty {
+                db.execute_batch("PRAGMA auto_vacuum = FULL;")?;
+            }
+            let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let version: i64 = tx.pragma_query_value(None, "user_version", |r| r.get(0))?;
             match version {
-                0 => db.execute_batch(
-                    "PRAGMA auto_vacuum = FULL;
-                     BEGIN IMMEDIATE;
-                     CREATE TABLE plugins(
+                0 => tx.execute_batch(
+                    "CREATE TABLE plugins(
                         id TEXT PRIMARY KEY NOT NULL,
                         revision TEXT NOT NULL,
                         enabled INTEGER NOT NULL,
@@ -142,8 +148,7 @@ impl Registry {
                         previous_manifest TEXT,
                         previous_archive BLOB
                      );
-                     PRAGMA user_version = 1;
-                     COMMIT;",
+                     PRAGMA user_version = 1;",
                 )?,
                 1 => {}
                 _ => {
@@ -154,16 +159,55 @@ impl Registry {
             }
             // 新增表与清理触发器一起安装。旧客户端仍可管理自己的包，
             // 在旧版本里卸载或换包也要撤销新版本保存的账号。
-            let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
             tx.execute_batch(
                 "CREATE TABLE IF NOT EXISTS model_key_slots(revision TEXT PRIMARY KEY NOT NULL);",
             )?;
             accounts::init(&tx)?;
             storage::init(&tx)?;
+            bindings::init(&tx)?;
+            artifacts::init(&tx)?;
             tx.commit()?;
             *guard = Some(db);
         }
         f(guard.as_mut().ok_or(PluginError::Storage)?)
+    }
+
+    /// 构建一轮 Agent 可用工具时只读声明与授权。一次读事务固定工具、
+    /// Hooks 和服务选择，不为无关的模型探测密钥链或读取所有插件的本地数据。
+    pub(super) fn extension_snapshot(
+        &self,
+    ) -> Result<(Vec<Installed>, Vec<super::ProviderBinding>)> {
+        self.with_db(|db| {
+            let tx = db.transaction()?;
+            let items = {
+                let mut stmt = tx.prepare(&format!("{SUMMARY} ORDER BY id"))?;
+                let mut rows = stmt.query([])?;
+                let mut items = Vec::new();
+                while let Some(row) = rows.next()? {
+                    let mut item = summary(row)?;
+                    if !item.enabled {
+                        continue;
+                    }
+                    if item
+                        .manifest
+                        .services
+                        .as_ref()
+                        .is_some_and(|s| s.has_extensions())
+                    {
+                        storage::populate(&tx, &mut item, false)?;
+                    }
+                    if item.services_available() {
+                        items.push(item);
+                    } else if item.problem.is_some() {
+                        check_unavailable_hooks(row, &item)?;
+                    }
+                }
+                items
+            };
+            let bindings = bindings::all(&tx, Some(&items))?;
+            tx.commit()?;
+            Ok((items, bindings))
+        })
     }
 
     pub fn list(&self) -> Result<Vec<Installed>> {
@@ -206,7 +250,12 @@ impl Registry {
     }
 
     /// 数据库锁只用于取出指定修订，校验和运行 WASM 期间其他插件不会被阻塞。
-    pub fn package(&self, id: &str, revision: &str, previous: bool) -> Result<Package> {
+    fn stored_package(
+        &self,
+        id: &str,
+        revision: &str,
+        previous: bool,
+    ) -> Result<(String, String, Vec<u8>)> {
         let select = if previous {
             "SELECT previous_digest, previous_manifest, previous_archive FROM plugins
              WHERE id=?1 AND revision=?2 AND length(previous_archive)<=?3"
@@ -214,13 +263,33 @@ impl Registry {
             "SELECT digest, manifest, archive FROM plugins
              WHERE id=?1 AND revision=?2 AND length(archive)<=?3"
         };
-        let (digest, metadata, archive): (String, String, Vec<u8>) = self.with_db(|db| {
+        self.with_db(|db| {
             db.query_row(select, params![id, revision, MAX_PACKAGE_BYTES], |row| {
                 Ok((row.get(0)?, row.get(1)?, row.get(2)?))
             })
             .optional()?
             .ok_or(PluginError::Conflict)
-        })?;
+        })
+    }
+
+    /// 已编译的程序只对原始包有效。热调用也重新取本机记录，验证整个压缩包、
+    /// 清单和修订；设置、权限和账号始终来自本次调用。
+    pub fn recheck_package(&self, current: &Installed) -> Result<()> {
+        let (digest, metadata, archive) =
+            self.stored_package(&current.manifest.id, &current.revision, false)?;
+        if digest != current.digest
+            || digest != package::digest(&archive)
+            || serde_json::from_str::<Manifest>(&metadata).as_ref().ok() != Some(&current.manifest)
+        {
+            return Err(PluginError::Invalid(
+                "本机插件包与安装记录不符，请重新导入".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    pub fn package(&self, id: &str, revision: &str, previous: bool) -> Result<Package> {
+        let (digest, metadata, archive) = self.stored_package(id, revision, previous)?;
         let pkg = package::parse(&archive)?;
         if digest != pkg.digest
             || pkg.manifest.id != id
@@ -336,6 +405,7 @@ impl Registry {
             apply(&tx, &item)?;
             let next = Uuid::new_v4().to_string();
             accounts::advance(&tx, id, revision, &next)?;
+            bindings::advance(&tx, &item, &next)?;
             if tx.execute(
                 "UPDATE plugins SET revision=?3 WHERE id=?1 AND revision=?2",
                 params![id, revision, next],
@@ -383,12 +453,53 @@ pub(super) fn active_services(db: &Connection, id: &str, revision: &str) -> Resu
     Ok(item)
 }
 
+fn stored_grants(row: &Row<'_>) -> Option<Vec<String>> {
+    serde_json::from_slice(row.get_ref(3).ok()?.as_bytes().ok()?).ok()
+}
+
+/// 仅在构建任务快照时检查。清单不兼容或设置损坏时，summary 和 populate
+/// 都会清空可用授权；此时仍须查看同一行保存的原授权，避免跳过用户的保护。
+/// 授权行本身不可读时，只能从已启用的必需权限确认，不能把可选声明当成授权。
+fn check_unavailable_hooks(row: &Row<'_>, item: &Installed) -> Result<()> {
+    let original = stored_grants(row);
+    let grants = original
+        .as_deref()
+        .unwrap_or(&item.manifest.permissions.required);
+    for event in HookEvent::ALL {
+        let check = match event {
+            HookEvent::UserMessage => "用户消息检查",
+            HookEvent::BeforeModel => "模型请求前的检查",
+            HookEvent::BeforeTool => "工具执行前的检查",
+            HookEvent::AfterTool | HookEvent::TaskFinished | HookEvent::ConversationEnd => continue,
+        };
+        if grants
+            .iter()
+            .any(|key| key.strip_prefix("hook:") == Some(event.as_str()))
+        {
+            let id = if package::identifier(&item.manifest.id) {
+                item.manifest.id.as_str()
+            } else {
+                "标识损坏"
+            };
+            let repair = if item.needs_regrant {
+                "重新授权"
+            } else {
+                "导入兼容版本"
+            };
+            return Err(PluginError::Denied(format!(
+                "插件「{id}」的{check}不可用，已停止本次任务。请在「本机插件」中{repair}或停用该插件后重试。"
+            )));
+        }
+    }
+    Ok(())
+}
+
 fn summary(row: &Row<'_>) -> rusqlite::Result<Installed> {
     let id: String = row.get(0)?;
     let enabled: bool = row.get(2)?;
     // 先取原始字节再解码，损坏的 UTF-8 与损坏的 JSON 同样只影响本条记录。
     let field = |index: usize| row.get_ref(index).ok().and_then(|v| v.as_bytes().ok());
-    let grants = serde_json::from_slice::<Vec<String>>(field(3).unwrap_or_default());
+    let grants = stored_grants(row);
     let manifest = serde_json::from_slice::<Manifest>(field(4).unwrap_or_default());
     let previous = field(6)
         .and_then(|text| serde_json::from_slice::<Manifest>(text).ok())
@@ -406,9 +517,9 @@ fn summary(row: &Row<'_>) -> rusqlite::Result<Installed> {
     };
     let needs_regrant = status.is_ok()
         && enabled
-        && !grants
+        && grants
             .as_ref()
-            .is_ok_and(|keys| manifest.check_grants(keys).is_ok());
+            .is_none_or(|keys| manifest.check_grants(keys).is_err());
     let problem = if needs_regrant {
         Some("本机授权记录无效，请重新授权".into())
     } else {

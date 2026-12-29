@@ -186,7 +186,7 @@ export const ARCHITECTURE: Record<Side, SidePolicy> = {
       },
       {
         id: 'plugins',
-        about: '本机插件的兼容检查、安装授权、账号与存储、受控网络请求和可中断的 WASM 实例',
+        about: '本机插件的兼容与授权、工具和服务选择、账号与存储、文件交付、受控网络和可中断的 WASM 实例',
         roots: [`${B}/plugins`],
         layer: 1,
         facade: true,

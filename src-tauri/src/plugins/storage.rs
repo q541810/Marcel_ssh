@@ -210,6 +210,7 @@ impl Registry {
         target: &Target,
         account_id: Option<&str>,
         step: Storage,
+        authority: Option<&super::extensions::Authority>,
         cancelled: &dyn Fn() -> bool,
     ) -> Result<String> {
         let key = match &step {
@@ -227,6 +228,9 @@ impl Registry {
             let tx = db.transaction_with_behavior(behavior)?;
             if cancelled() {
                 return Err(PluginError::Cancelled);
+            }
+            if let Some(authority) = authority {
+                authority.check(&tx)?;
             }
             let item = active_services(&tx, &target.id, &target.revision)?;
             if !item.grants.iter().any(|grant| grant == STORAGE_LOCAL) {

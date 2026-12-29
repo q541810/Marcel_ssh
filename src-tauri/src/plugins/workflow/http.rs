@@ -1,26 +1,45 @@
 //! 插件只能引用清单里的固定路由。OAuth、模型流和多步 JSON 都使用同一套
 //! 目标与鉴权头检查。响应头、错误原文和任何底层网络错误均不进入插件或界面。
+use std::borrow::Cow;
 use std::time::Duration;
 
-use reqwest::header::{HeaderName, HeaderValue, ACCEPT, CONTENT_TYPE};
+use reqwest::header::{HeaderName, HeaderValue, ACCEPT, CONTENT_LENGTH, CONTENT_TYPE};
 use reqwest::{Client, Response, StatusCode};
 use serde::{Deserialize, Serialize};
 use serde_json::{value::RawValue, Value};
 use tokio::sync::watch;
 use zeroize::Zeroizing;
 
-use super::{active, bad_step, present, AccountCredential, PluginError, Result, Workflow};
+use super::{
+    active, bad_step, present, AccountCredential, Authority, PluginError, Result, Workflow,
+};
+use crate::plugins::manager::blocking;
 use crate::plugins::package::{valid_account_header, valid_model_endpoint};
+use crate::plugins::PluginFile;
 
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+const TRANSFER_TIMEOUT: Duration = Duration::from_secs(300);
+
+/// 文件传输可能要等待服务端生成结果，JSON 内嵌文件也按传输计时。
+pub(in crate::plugins) enum RequestMode {
+    Json,
+    Transfer { binary: bool },
+}
 
 pub(crate) fn plugin_http_client(endpoint: &str) -> Result<Client> {
+    build_client(endpoint, None)
+}
+
+fn build_client(endpoint: &str, connect_timeout: Option<Duration>) -> Result<Client> {
     if !valid_model_endpoint(endpoint) {
         return Err(PluginError::Invalid("插件服务地址无效".into()));
     }
     let mut builder = Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .retry(reqwest::retry::never());
+    if let Some(limit) = connect_timeout {
+        builder = builder.connect_timeout(limit);
+    }
     // 禁止将本机请求交给系统代理，尤其是允许明文 HTTP 的回环地址。
     let url =
         url::Url::parse(endpoint).map_err(|_| PluginError::Invalid("插件服务地址无效".into()))?;
@@ -37,6 +56,19 @@ pub(crate) fn plugin_http_client(endpoint: &str) -> Result<Client> {
 }
 
 impl AccountCredential {
+    pub(in crate::plugins) fn short_placeholder(&self) -> bool {
+        self.secret.len() < 8
+    }
+
+    pub(in crate::plugins) fn prefixed_placeholder(&self) -> Option<Zeroizing<String>> {
+        (self.short_placeholder() && !self.prefix.is_empty())
+            .then(|| Zeroizing::new(format!("{}{}", self.prefix, self.secret.as_str())))
+    }
+
+    pub(in crate::plugins) fn reflected() -> PluginError {
+        PluginError::Denied("插件服务回显了鉴权信息，已停止接收".into())
+    }
+
     pub(crate) fn http_header(&self) -> Result<(HeaderName, HeaderValue)> {
         let invalid = || PluginError::Invalid("插件鉴权信息无效，请检查账号或密钥".into());
         if !valid_account_header(&self.header, &self.prefix)
@@ -57,10 +89,9 @@ impl AccountCredential {
     /// 没有方案前缀时检查独立字段与带头名的回显，避免把所有 data 当作 a。
     fn echo_matcher(&self) -> impl Fn(&str) -> bool + '_ {
         let key = self.secret.as_str();
-        let prefixed = (key.len() < 8 && !self.prefix.is_empty())
-            .then(|| Zeroizing::new(format!("{}{key}", self.prefix)));
+        let prefixed = self.prefixed_placeholder();
         move |text| {
-            if key.len() >= 8 {
+            if !self.short_placeholder() {
                 return text.contains(key);
             }
             if let Some(value) = &prefixed {
@@ -97,24 +128,30 @@ impl AccountCredential {
     // 交给插件的是原始 JSON。以 JSON 解析器逐个读取字符串，避免先转 Value 后
     // 覆盖重复键，漏掉较早的字段。普通长令牌且没有转义时只需一次全文匹配。
     pub(crate) fn check_body(&self, body: &RawValue) -> Result<()> {
-        let reflected = || PluginError::Denied("插件服务回显了鉴权信息，已停止接收".into());
+        // 媒体服务中单个 Base64 字段可达数 MiB；无转义时借用响应原文。
+        #[derive(Deserialize)]
+        struct Text<'a>(#[serde(borrow)] Cow<'a, str>);
+
         let matches = self.echo_matcher();
         let mut rest = body.get();
         if matches(rest) {
-            return Err(reflected());
+            return Err(Self::reflected());
         }
-        if self.secret.len() >= 8 && !rest.contains('\\') {
+        if !self.short_placeholder() && !rest.contains('\\') {
             return Ok(());
         }
         while let Some(start) = rest.find('"') {
             let mut strings =
-                serde_json::Deserializer::from_str(&rest[start..]).into_iter::<String>();
-            let text = strings
+                serde_json::Deserializer::from_str(&rest[start..]).into_iter::<Text>();
+            let Text(text) = strings
                 .next()
                 .and_then(|value| value.ok())
                 .ok_or_else(bad_body)?;
-            if matches(&Zeroizing::new(text)) {
-                return Err(reflected());
+            if match text {
+                Cow::Borrowed(value) => matches(value),
+                Cow::Owned(value) => matches(&Zeroizing::new(value)),
+            } {
+                return Err(Self::reflected());
             }
             rest = &rest[start + strings.byte_offset()..];
         }
@@ -130,26 +167,73 @@ pub(super) struct Http<'a> {
     body: Option<&'a RawValue>,
 }
 
+/// 仅供宿主内部消费。文件下载和普通 JSON 一起经过路由授权、鉴权和状态检查。
+pub(in crate::plugins) struct HttpReply {
+    route: String,
+    capacity: usize,
+    response: Response,
+    pub(in crate::plugins) credential: Option<AccountCredential>,
+}
+
 impl Workflow {
     pub(super) async fn http(
         &self,
         step: Http<'_>,
         cancel: &watch::Receiver<bool>,
+        authority: Option<&Authority>,
     ) -> Result<String> {
+        self.request_http(
+            &step.route,
+            step.body,
+            None,
+            RequestMode::Json,
+            cancel,
+            authority,
+        )
+        .await?
+        .json(cancel)
+        .await
+    }
+
+    pub(in crate::plugins) async fn request_http(
+        &self,
+        route_id: &str,
+        body: Option<&RawValue>,
+        input: Option<&PluginFile>,
+        mode: RequestMode,
+        cancel: &watch::Receiver<bool>,
+        authority: Option<&Authority>,
+    ) -> Result<HttpReply> {
+        active(cancel)?;
         let route = self
             .services
             .routes
             .iter()
-            .find(|route| route.id == step.route)
+            .find(|route| route.id == route_id)
             .ok_or_else(|| PluginError::Denied("插件未声明这条网络路由".into()))?;
         self.require(&route.permission(), &route.name)?;
-        let client = plugin_http_client(&route.endpoint)?;
-        let mut request = match (route.method.as_str(), step.body) {
-            ("GET", None) => client.get(&route.endpoint),
-            ("POST", Some(body)) => client
+        let (accept, timeout) = match mode {
+            RequestMode::Json => ("application/json", REQUEST_TIMEOUT),
+            RequestMode::Transfer { binary: false } => ("application/json", TRANSFER_TIMEOUT),
+            RequestMode::Transfer { binary: true } => ("*/*", TRANSFER_TIMEOUT),
+        };
+        let client = build_client(&route.endpoint, Some(REQUEST_TIMEOUT))?;
+        let mut request = match (route.method.as_str(), body, input) {
+            ("GET", None, None) => client.get(&route.endpoint),
+            ("POST", Some(body), None) => client
                 .post(&route.endpoint)
                 .header(CONTENT_TYPE, "application/json")
                 .body(body.get().to_owned()),
+            ("POST", None, Some(input)) => {
+                // 来自本次调用的私有、只读副本，文件名和原始选择器路径均不外传。
+                let work = input.clone();
+                let file = blocking(move || work.reopen()).await?;
+                client
+                    .post(&route.endpoint)
+                    .header(CONTENT_TYPE, input.mime.as_str())
+                    .header(CONTENT_LENGTH, input.size)
+                    .body(tokio::fs::File::from_std(file))
+            }
             _ => return Err(bad_step()),
         };
         active(cancel)?;
@@ -161,13 +245,14 @@ impl Workflow {
         } else {
             None
         };
+        // 打开上传文件、等待账号刷新期间，另一份 Marcel 可能已切换服务。
+        // 发送前再核对一次选择和插件修订，不能只在收到回包后丢弃旧结果。
+        if let Some(authority) = authority {
+            authority.verify().await?;
+        }
         active(cancel)?;
-        let response = request
-            .header(ACCEPT, "application/json")
-            .timeout(REQUEST_TIMEOUT)
-            .send()
-            .await
-            .map_err(network_error)?;
+        let send = request.header(ACCEPT, accept).timeout(timeout).send();
+        let response = network(send, cancel).await?;
         active(cancel)?;
         let status = response.status();
         if !status.is_success() {
@@ -177,9 +262,76 @@ impl Workflow {
             }
             return Err(status_error(status));
         }
-        let bytes = read_body(response, self.capacity).await?;
+        Ok(HttpReply {
+            route: route.id.clone(),
+            capacity: self.capacity,
+            response,
+            credential,
+        })
+    }
+}
+
+impl HttpReply {
+    pub(in crate::plugins) fn content_length(&self) -> Option<u64> {
+        self.response.content_length()
+    }
+
+    pub(in crate::plugins) async fn next_chunk(
+        &mut self,
+        cancel: &watch::Receiver<bool>,
+    ) -> Result<Option<impl AsRef<[u8]> + 'static>> {
         active(cancel)?;
-        response_input(&route.id, status.as_u16(), &bytes, credential.as_ref())
+        let chunk = network(self.response.chunk(), cancel).await?;
+        active(cancel)?;
+        Ok(chunk)
+    }
+
+    pub(in crate::plugins) async fn read_bounded(
+        &mut self,
+        capacity: usize,
+        limit: fn() -> PluginError,
+        cancel: &watch::Receiver<bool>,
+    ) -> Result<Zeroizing<Vec<u8>>> {
+        if self
+            .content_length()
+            .is_some_and(|len| len > capacity as u64)
+        {
+            return Err(limit());
+        }
+        let mut bytes = Zeroizing::new(Vec::new());
+        while let Some(chunk) = self.next_chunk(cancel).await? {
+            // 解压后的实际字节数也受限。不能按未验证的 Content-Length 预分配。
+            let chunk = chunk.as_ref();
+            if chunk.len() > capacity - bytes.len() {
+                return Err(limit());
+            }
+            let needed = bytes.len() + chunk.len();
+            if bytes.capacity() < needed {
+                let extra = needed.next_power_of_two().min(capacity) - bytes.len();
+                bytes.try_reserve_exact(extra).map_err(|_| limit())?;
+            }
+            bytes.extend_from_slice(chunk);
+        }
+        Ok(bytes)
+    }
+
+    pub(in crate::plugins) async fn json(
+        mut self,
+        cancel: &watch::Receiver<bool>,
+    ) -> Result<String> {
+        let bytes = self
+            .read_bounded(
+                self.capacity,
+                || PluginError::Limit("插件服务响应超过插件声明的缓冲区容量".into()),
+                cancel,
+            )
+            .await?;
+        response_input(
+            &self.route,
+            self.response.status().as_u16(),
+            &bytes,
+            self.credential.as_ref(),
+        )
     }
 }
 
@@ -187,9 +339,21 @@ fn bad_body() -> PluginError {
     PluginError::Runtime("插件服务未返回有效的 JSON 数据".into())
 }
 
+async fn network<T>(
+    request: impl std::future::Future<Output = reqwest::Result<T>>,
+    cancel: &watch::Receiver<bool>,
+) -> Result<T> {
+    let mut stop = cancel.clone();
+    tokio::select! {
+        biased;
+        _ = stop.wait_for(|cancelled| *cancelled) => Err(PluginError::Cancelled),
+        result = request => result.map_err(network_error),
+    }
+}
+
 fn network_error(error: reqwest::Error) -> PluginError {
     if error.is_timeout() {
-        PluginError::Runtime("插件网络请求超时，请稍后重试".into())
+        PluginError::Runtime("插件网络请求超时，服务可能已经处理，请先核对结果再重试".into())
     } else {
         PluginError::Runtime("插件网络请求失败，请检查网络和服务地址".into())
     }
@@ -203,25 +367,6 @@ fn status_error(status: StatusCode) -> PluginError {
         _ => "插件服务未接受本次请求",
     };
     PluginError::Runtime(format!("{reason}（HTTP {}）", status.as_u16()))
-}
-
-async fn read_body(mut response: Response, capacity: usize) -> Result<Zeroizing<Vec<u8>>> {
-    let limit = || PluginError::Limit("插件服务响应超过插件声明的缓冲区容量".into());
-    if response
-        .content_length()
-        .is_some_and(|len| len > capacity as u64)
-    {
-        return Err(limit());
-    }
-    let mut bytes = Zeroizing::new(Vec::new());
-    while let Some(chunk) = response.chunk().await.map_err(network_error)? {
-        // 解压后的实际字节数也受限。只对完整的响应做一次 UTF-8 与 JSON 校验。
-        if chunk.len() > capacity - bytes.len() {
-            return Err(limit());
-        }
-        bytes.extend_from_slice(&chunk);
-    }
-    Ok(bytes)
 }
 
 fn response_input(

@@ -1855,6 +1855,7 @@ export interface StorageFolder {
 export interface StorageUsage {
   conversations: number;
   images: number;
+  pluginArtifacts: number;
   memory: number;
   sync: number;
   previews: number;

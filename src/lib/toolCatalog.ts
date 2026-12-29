@@ -69,6 +69,8 @@ export interface ToolPresentation {
   readonly aliases?: readonly string[];
   /** 卡片标题行 / plan 状态行显示的名字；缺省显示规范名。 */
   readonly label?: string;
+  /** 插件提供该服务时，窄屏卡片还要清楚显示来源和参数。旧记录沿用原名。 */
+  readonly pluginLabel?: string;
   /** 标题图标：一组 SVG `path` 的 `d`，由 `ToolIcon` 用统一的描边 svg 包裹。 */
   readonly iconPaths?: readonly string[];
   readonly group?: ToolGroup;
@@ -109,9 +111,12 @@ export interface ToolPresentation {
    * 可能发现「这条指令其实是在让子 agent 干别的事」。截断 / 折叠 / 只给摘要的
    * 呈现会把这唯一的检查点抹掉，所以这里是长文本块 + 可滚动，不做任何截断。
    */
-  readonly approvalView?: 'diff' | 'prompt';
+  // plugin 只能由插件提供，provider 也可能是内置服务，需看本次审批的宿主快照。
+  readonly approvalView?: 'diff' | 'prompt' | 'plugin' | 'provider';
   /** 两端在批准前展示的额外数据去向说明。 */
   readonly approvalNotice?: string;
+  /** 接管内置服务的插件只收取宿主整理后的字段，原始工具参数另列。 */
+  readonly pluginInputNotice?: string;
 
   /** 文件传输的方向，用于审批时展示两端和完成后定位文件。 */
   readonly transfer?: 'upload' | 'download';
@@ -128,12 +133,11 @@ export interface ToolPresentation {
    */
   readonly localExecution?: boolean;
   /**
-   * 输出通过 `toolOutput` 事件流式到达前端（后端 `command_exec` ticket 上的
-   * `.streaming(...)`）。
+   * 输出通过 `toolOutput` 事件流式到达前端（命令输出或插件进度）。
    *
    * ⚠️ 这是**后端事实的前端镜像**，没有任何跨语言护栏：真值在
-   * `src-tauri/src/agent/tools/bash.rs` 与 `local_bash.rs` 的
-   * `ticket.streaming(...)` 调用点。**给别的工具接上 streaming 时，要回来给那一
+   * `src-tauri/src/agent/tools/` 的命令和插件实现。
+   * **给别的工具接上 streaming 时，要回来给那一
    * 行加 `streamsOutput: true`**。
    *
    * 它**只描述传输事实，不决定用户中断时的文案** —— 那是
@@ -152,7 +156,7 @@ export interface ToolPresentation {
    * - `'local'`：本机命令（`local_bash`）——「已停止等待本机命令…本机进程不保证
    *   已结束」，并指路本机自己的收尾手段（`Get-Process` / `Stop-Process -Id`、
    *   `ps` / `pgrep` + `kill`）：本机没有 sshd 替用户回收进程。
-   * - `'generic'`：其余工具（非流式）——「已停止等待结果；工具可能已执行完成」。
+   * - `'generic'`：其余工具（含插件）——「已停止等待结果；工具可能已执行完成」。
    *
    * 为什么与 `streamsOutput` 分开：前者是传输事实，这里说的是「用户按下停止那
    * 一刻，那条命令 / 进程实际处于什么状态」。两者对 `local_bash` 就不同：
@@ -203,6 +207,11 @@ function asStrArray(v: unknown): string[] | undefined {
 /** 动态工具族前缀：`skill_<名字>`，名字由用户的 skill 列表决定，不是静态行。 */
 export const SKILL_TOOL_PREFIX = 'skill_';
 
+// 注册名含截断过的 ID 和防撞后缀，不能反推插件身份。名称由宿主审批快照和结果摘要提供。
+const PLUGIN_TOOL_PREFIX = 'plugin__';
+// 绑定到插件的服务也可通过 toolOutput 发进度，不套用命令的停止提示。
+const PLUGIN_PROGRESS = { streamsOutput: true, interruptNotice: 'generic' } as const;
+
 // ── 图标路径（`d` 的集合） ──
 const ICON_LINK = [
   'M13.828 10.172a4 4 0 00-5.656 0l-4 4a4 4 0 105.656 5.656l1.102-1.101m-.758-4.899a4 4 0 005.656 0l4-4a4 4 0 00-5.656-5.656l-1.1 1.1',
@@ -239,6 +248,11 @@ const ICON_GLOBE_DOWNLOAD = [
   'M3.6 9h16.8M3.6 15h16.8',
   'M12 3a15.3 15.3 0 014 9 15.3 15.3 0 01-4 9 15.3 15.3 0 01-4-9 15.3 15.3 0 014-9z',
   'M12 21v4',
+];
+const ICON_PLUGIN = ['M8 3v5m8-5v5M5 8h14v3a7 7 0 0 1-14 0ZM12 18v4'];
+const ICON_IMAGE = [
+  'M5 3h14a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2Z',
+  'M3 17l5-5 4 4 4-5 5 5M10 8a1.5 1.5 0 1 1-3 0 1.5 1.5 0 0 1 3 0',
 ];
 const ICON_CHART = [
   'M9 19v-6a2 2 0 00-2-2H5a2 2 0 00-2 2v6a2 2 0 002 2h2a2 2 0 002-2zm0 0V9a2 2 0 012-2h2a2 2 0 012 2v10m-6 0a2 2 0 002 2h2a2 2 0 002-2m0 0V5a2 2 0 012-2h2a2 2 0 012 2v14a2 2 0 01-2 2h-2a2 2 0 01-2-2z',
@@ -311,12 +325,17 @@ export const TOOL_CATALOG: readonly ToolPresentation[] = [
     name: 'view_image',
     label: '查看图片',
     payload: 'image',
-    iconPaths: [
-      'M5 3h14a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2Z',
-      'M3 17l5-5 4 4 4-5 5 5M10 8a1.5 1.5 0 1 1-3 0 1.5 1.5 0 0 1 3 0',
-    ],
+    iconPaths: ICON_IMAGE,
     preview: pathPreview,
     approvalNotice: '将读取远程图片，把快照发给当前模型服务商，并随对话保存。快照沿用对话的图片同步设置。',
+  },
+  {
+    name: 'generate_image',
+    label: '生成图片',
+    iconPaths: ICON_IMAGE,
+    approvalView: 'plugin',
+    approvalNotice: '生成图片可能消耗服务额度或产生费用。',
+    ...PLUGIN_PROGRESS,
   },
   {
     name: 'read_file',
@@ -383,6 +402,10 @@ export const TOOL_CATALOG: readonly ToolPresentation[] = [
   },
   {
     name: 'web_search',
+    pluginLabel: '搜索',
+    approvalView: 'provider',
+    pluginInputNotice: '插件会收到搜索词和请求的结果数量。',
+    ...PLUGIN_PROGRESS,
     iconPaths: ICON_GLOBE_SEARCH,
     group: 'exploration',
     web: true,
@@ -390,6 +413,10 @@ export const TOOL_CATALOG: readonly ToolPresentation[] = [
   },
   {
     name: 'http_get',
+    pluginLabel: '读网页',
+    approvalView: 'provider',
+    pluginInputNotice: '通过检查的公开网址会逐条发送给插件。',
+    ...PLUGIN_PROGRESS,
     iconPaths: ICON_GLOBE_DOWNLOAD,
     group: 'exploration',
     web: true,
@@ -462,6 +489,9 @@ export const TOOL_CATALOG: readonly ToolPresentation[] = [
     // 可撤销 / 编辑）。**不是 deliverable**：它和别的工具调用一样是过程，连续几次并进
     // 同一个工具分组、回合折叠时一起收起 —— 单独豁免只会让一串记忆卡堆在对话里。
     name: 'memory',
+    approvalView: 'provider',
+    pluginInputNotice: '插件会收到本次记忆操作所需的内容和可访问范围。机器和分组使用专属编号。',
+    ...PLUGIN_PROGRESS,
     label: '记忆',
     iconPaths: ICON_BOOKMARK,
     preview: (args) => {
@@ -475,15 +505,20 @@ export const TOOL_CATALOG: readonly ToolPresentation[] = [
     // 搜记忆 + 这台机器以前的会话。与 read_history 同理，**不进 exploration 分组**：
     // 「agent 去翻了以前的事」要让用户看得见。
     name: 'memory_recall',
+    approvalView: 'provider',
+    pluginInputNotice: '检索时向插件发送关键词或记录编号及可访问范围。回读会话历史只在本机进行。',
+    ...PLUGIN_PROGRESS,
     label: '回忆',
     iconPaths: ICON_RECALL,
     preview: (args) => {
+      if (asArgString(args.action) === 'get') return '按编号取回';
       if (asArgString(args.action) === 'read') {
         const before = Number(args.before ?? 3) || 0;
         const after = Number(args.after ?? 3) || 0;
         return `回读 ${before + after + 1} 条`;
       }
-      return `「${clip(asArgString(args.query) ?? '')}」`;
+      const query = asArgString(args.query)?.trim();
+      return query ? `「${clip(query)}」` : '';
     },
   },
   // ── 记忆整理助手（`memory/assistant.rs`）的工具：不在主 agent 的工具集里，对话视图直接
@@ -623,7 +658,33 @@ const BY_NAME: ReadonlyMap<string, ToolPresentation> = (() => {
 
 /** 取工具的呈现规格；未登记的工具返回 `undefined`（调用方走默认呈现）。 */
 export function toolSpec(toolName: string): ToolPresentation | undefined {
+  if (typeof toolName === 'string' && toolName.startsWith(PLUGIN_TOOL_PREFIX)) {
+    return {
+      name: toolName,
+      label: '插件工具',
+      iconPaths: ICON_PLUGIN,
+      approvalView: 'plugin',
+      ...PLUGIN_PROGRESS,
+    };
+  }
   return BY_NAME.get(toolName);
+}
+
+/** 这类工具只能由插件提供，包括有独立名称的生图服务。 */
+export function isPluginTool(toolName: string): boolean {
+  return toolSpec(toolName)?.approvalView === 'plugin';
+}
+
+/** 插件自定义参数和网页工具里的 host 不代表 SSH 目标。记忆服务仍按 host 选机器。 */
+export function toolTargetHost(toolName: string, host: unknown): string {
+  const spec = toolSpec(toolName);
+  return spec?.approvalView === 'plugin' || spec?.web || typeof host !== 'string' ? '' : host;
+}
+
+/** 可替换服务只在宿主明确给出插件审批快照时使用插件视图。 */
+export function isPluginApproval(toolName: string, metadata?: Record<string, unknown>): boolean {
+  const view = toolSpec(toolName)?.approvalView;
+  return view === 'plugin' || (view === 'provider' && metadata?.kind === 'pluginApproval');
 }
 
 /** 是否属于某个折叠分组（模块私有：外面只用下面两个具名谓词）。 */
@@ -763,20 +824,25 @@ export function toolLabel(toolName: string): string {
  *
  * `isSkill` 单独返回供调用方识别来源；skill 与其他工具共用轻量工具行。
  */
-export function toolDisplayName(toolName: string): { display: string; isSkill: boolean } {
+export function toolDisplayName(toolName: string, provider?: string): { display: string; isSkill: boolean } {
   if (isSkillTool(toolName)) {
     return { display: `SKILL ${toolName.slice(SKILL_TOOL_PREFIX.length)}`, isSkill: true };
   }
-  return { display: toolLabel(toolName), isSkill: false };
+  const compact = provider === 'plugin' ? toolSpec(toolName)?.pluginLabel : undefined;
+  return { display: compact ?? toolLabel(toolName), isSkill: false };
 }
 
-/** 标题行预览（命令 / 路径 / 查询词…）。未登记或无参数时返回空串。 */
+/** 标题行优先显示命令、路径、查询词等。其余情况显示宿主摘要。 */
 export function toolPreview(
   toolName: string,
   args: Record<string, unknown> | undefined,
+  summary = '',
 ): string {
-  if (!args) return '';
-  // skill 只显示名字，参数没有可预览的主体。
-  if (isSkillTool(toolName)) return '';
-  return toolSpec(toolName)?.preview?.(args) ?? '';
+  const spec = toolSpec(toolName);
+  const preview = args && !isSkillTool(toolName) ? spec?.preview?.(args) : undefined;
+  if (preview) return preview;
+  if (typeof summary !== 'string') return '';
+  // 拒绝、参数不合格或工具失效时，分派器可能只返回注册名或注册名加错误后缀。
+  if (spec?.approvalView === 'plugin' && summary.startsWith(toolName)) return '';
+  return summary;
 }

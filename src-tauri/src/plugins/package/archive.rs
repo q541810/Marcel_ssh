@@ -170,12 +170,21 @@ fn read_manifest(bytes: &[u8]) -> Result<Manifest> {
     // 新接口通常会带来旧应用不认识的字段。优先提示版本不兼容，避免让
     // 用户误以为文件损坏。这里只会提前拒绝，不能跳过后面的原文校验。
     if let Some(api) = json["api"].as_str() {
-        Device::CURRENT.check_versions(
+        // 各能力实际要求的接口下限统一在 Manifest::check_for 里复核。
+        let range = Device::CURRENT.check_versions(
             api,
             json["app"].as_str(),
-            json.get("modelProvider").is_some(),
-            json.get("services").is_some(),
+            semver::Version::new(2, 0, 0),
         )?;
+        // 2.2 不认识扩展字段，哪怕只是空数组。已知范围包含当前稳定版，
+        // 再检查 2.2 的最大补丁版本即可覆盖 >=2.2.5 等跨版本区间。
+        if Services::only_empty_extension_fields(&json["services"])
+            && range.matches(&semver::Version::new(2, 2, u64::MAX))
+        {
+            return Err(invalid(
+                "兼容 2.2 时请省略空的 tools、providers 和 hooks 列表，或把 api 下限设为 2.3",
+            ));
+        }
     }
     if !json["permissions"].is_object()
         || json.get("app").is_some_and(|v| !v.is_string())

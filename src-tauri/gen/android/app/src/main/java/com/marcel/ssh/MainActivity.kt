@@ -4,6 +4,7 @@ import android.Manifest
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
+import android.content.ClipData
 import android.content.Intent
 import android.graphics.Color
 import android.graphics.drawable.ColorDrawable
@@ -30,6 +31,8 @@ import androidx.core.view.WindowCompat
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsCompat
 import java.io.File
+import java.util.concurrent.FutureTask
+import java.util.concurrent.TimeUnit
 
 class MainActivity : TauriActivity() {
   private var webViewRef: WebView? = null
@@ -597,6 +600,49 @@ class MainActivity : TauriActivity() {
     } catch (e: Exception) {
       Log.w(TAG, "networkMetered 查询失败: ${e.message}")
       "unknown"
+    }
+  }
+
+  fun pickPluginDocument(save: String): String = try {
+    phoneFolders.pickPluginDocument(save)
+  } catch (_: Exception) {
+    "error"
+  }
+
+  /** 只接受 Rust 放进本次分享目录的副本，不能借此转发其他内部文件或任意 URI。 */
+  fun sharePluginArtifact(payload: String): String {
+    return try {
+      val request = org.json.JSONObject(payload)
+      val root = File(cacheDir.canonicalFile, "plugin-shares")
+      val file = File(request.getString("path")).canonicalFile
+      val folder = file.parentFile ?: return "error"
+      if (folder.parentFile != root || !folder.name.startsWith("share-") || !file.isFile) {
+        return "error"
+      }
+      val uri = FileProvider.getUriForFile(this, "$packageName.fileprovider", file)
+      val send = Intent(Intent.ACTION_SEND).apply {
+        type = request.optString("mediaType").ifBlank {
+          contentResolver.getType(uri) ?: "application/octet-stream"
+        }
+        clipData = ClipData.newRawUri(file.name, uri)
+        putExtra(Intent.EXTRA_STREAM, uri)
+        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+      }
+      // JNI 从工作线程进入，等系统面板实际启动后再向 Rust 报告成功。
+      val launch = FutureTask<String> {
+        if (isFinishing || isDestroyed) "error" else {
+          startActivity(Intent.createChooser(send, "分享附件"))
+          "started"
+        }
+      }
+      runOnUiThread(launch)
+      try {
+        launch.get(10, TimeUnit.SECONDS)
+      } finally {
+        launch.cancel(false)
+      }
+    } catch (_: Exception) {
+      "error"
     }
   }
 

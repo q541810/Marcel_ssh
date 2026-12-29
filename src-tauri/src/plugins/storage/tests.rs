@@ -121,7 +121,7 @@ fn call(manager: &PluginManager, item: &Installed, step: Storage) -> Result<Valu
         .and_then(|s| s.active_account.as_deref());
     let body = manager
         .registry
-        .storage(&target(item), selected, step, &|| false)?;
+        .storage(&target(item), selected, step, None, &|| false)?;
     let parsed: Value = serde_json::from_str(&body).unwrap();
     assert!(parsed["storage"].get("value").is_some());
     Ok(parsed["storage"]["value"].clone())
@@ -290,7 +290,7 @@ async fn account_switch_and_removal_isolate_values_and_downgrading_cannot_revive
     assert!(matches!(
         manager
             .registry
-            .storage(&target(&b), Some(&a_id), get("x"), &|| false),
+            .storage(&target(&b), Some(&a_id), get("x"), None, &|| false),
         Err(PluginError::Conflict)
     ));
     call(&manager, &b, set("x", "乙的值")).unwrap();
@@ -365,7 +365,7 @@ async fn failed_or_cancelled_writes_do_not_revoke_or_change_the_previous_state()
     assert!(matches!(
         manager
             .registry
-            .storage(&target(&item), None, set("x", "cancelled"), &|| {
+            .storage(&target(&item), None, set("x", "cancelled"), None, &|| {
                 checked.replace(true)
             }),
         Err(PluginError::Cancelled)

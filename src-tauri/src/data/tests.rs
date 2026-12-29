@@ -106,6 +106,14 @@ fn registry_snapshot_pins_paths_and_tiers() {
             BaseDir::Config,
         ),
         (
+            PluginArtifacts,
+            "plugin-artifacts",
+            Dir,
+            Local,
+            BaseDir::Config,
+        ),
+        (PluginShares, "plugin-shares", Dir, Local, BaseDir::AppCache),
+        (
             McpServers,
             "mcp_servers.json",
             File,

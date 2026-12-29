@@ -1,0 +1,289 @@
+// @vitest-environment jsdom
+import { act } from 'react';
+import { createRoot, type Root } from 'react-dom/client';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { invoke } from '@tauri-apps/api/core';
+import Modal from '@/components/ui/Modal';
+import Select from '@/components/ui/Select';
+import MobileSheet from '@/mobile/ui/MobileSheet';
+import MobileSelect from '@/mobile/ui/MobileSelect';
+import { resetBackHandlers } from '@/lib/backHandler';
+import {
+  providerLabels,
+  publishPluginList,
+  subscribePluginChanges,
+  type InstalledPlugin,
+  type ProviderBinding,
+  type ProviderKind,
+} from '@/lib/localPlugins';
+import { SearchRegistryProvider } from './helpers';
+import { PluginProviderPicker, PluginProviderReset } from './PluginProviderPicker';
+import { PluginSection } from './PluginSection';
+
+vi.mock('@tauri-apps/api/core', () => ({ invoke: vi.fn() }));
+vi.mock('@tauri-apps/plugin-dialog', () => ({ open: vi.fn() }));
+(globalThis as Record<string, unknown>).IS_REACT_ACT_ENVIRONMENT = true;
+
+const kinds = Object.keys(providerLabels) as ProviderKind[];
+const endpoint = 'https://api.example.com/' + 'a'.repeat(260);
+const granted = [...kinds.map((kind) => 'provider:' + kind), 'network:write', 'storage.local', 'files.read', 'files.write'];
+const plugin: InstalledPlugin = {
+  manifest: {
+    id: 'demo.services', name: '本机服务', description: '', version: '1.0.0', api: '^2.3', formatVersion: 1,
+    platforms: ['windows', 'android'], runtime: 'wasm32-wasip1', bufferBytes: 8, moduleSha256: 'a'.repeat(64),
+    actions: [], permissions: { required: [], optional: [...granted, 'network:hidden'] },
+    services: {
+      routes: [
+        { id: 'write', name: '写入', endpoint, method: 'POST', useAccount: false },
+        { id: 'hidden', name: '未授权', endpoint: 'https://hidden.example.com', method: 'GET', useAccount: false },
+      ],
+      settings: [], providers: kinds.map((kind, index) => ({ kind, op: 1 + index })),
+    },
+  },
+  services: { activeAccount: null, settings: {}, accounts: [], hasData: false },
+  grants: granted, enabled: true, revision: 'r1', digest: 'b'.repeat(64), problem: null, needsRegrant: false, previous: null,
+};
+
+function defaults(): ProviderBinding[] {
+  return kinds.map((kind) => ({ kind, pluginId: null, name: null, revision: null, changedAt: 0, selection: '' }));
+}
+function selected(kind: ProviderKind, revision: string | null, selection: string) {
+  return defaults().map((row) => row.kind === kind ? {
+    ...row, pluginId: plugin.manifest.id, name: plugin.manifest.name, revision, selection, changedAt: 123,
+  } : row);
+}
+const ipc = vi.mocked(invoke);
+let plugins: InstalledPlugin[];
+let bindings: ProviderBinding[];
+let host: HTMLDivElement;
+let root: Root;
+const write = vi.fn<(args: unknown) => Promise<ProviderBinding[]>>();
+const observe = vi.fn<(row: ProviderBinding | null) => void>();
+const originalScroll = HTMLElement.prototype.scrollIntoView;
+
+beforeEach(() => {
+  plugins = [plugin];
+  bindings = defaults();
+  ipc.mockImplementation(async (cmd, args) => {
+    if (cmd === 'plugin_list') return plugins;
+    if (cmd === 'plugin_providers') return bindings;
+    if (cmd === 'plugin_select_provider') return write(args);
+    throw new Error('未预期的命令 ' + cmd);
+  });
+  host = document.createElement('div');
+  document.body.append(host);
+  root = createRoot(host);
+  HTMLElement.prototype.scrollIntoView = vi.fn();
+  vi.stubGlobal('ResizeObserver', class {
+    observe() {}
+    disconnect() {}
+  });
+});
+
+afterEach(() => {
+  act(() => root.unmount());
+  host.remove();
+  resetBackHandlers();
+  HTMLElement.prototype.scrollIntoView = originalScroll;
+  vi.unstubAllGlobals();
+  vi.resetAllMocks();
+});
+
+async function render(mobile: boolean, memory = false, active = true) {
+  const Picker = mobile ? MobileSelect : Select;
+  await act(async () => root.render(
+    <SearchRegistryProvider>
+      {memory
+        ? <PluginProviderPicker kind="memory" Picker={Picker} active={active} onBinding={observe} />
+        : <PluginSection Picker={Picker} Sheet={mobile ? MobileSheet : Modal} desktop={!mobile} active={active} />}
+    </SearchRegistryProvider>,
+  ));
+}
+
+async function click(text: string) {
+  const button = Array.from(host.querySelectorAll('button')).find((node) => node.textContent === text);
+  expect(button, text).toBeDefined();
+  await act(async () => button!.click());
+}
+
+async function choose(kind: ProviderKind, match: string) {
+  const trigger = host.querySelector<HTMLButtonElement>(`button[aria-label^="${providerLabels[kind]}提供方"]`)!;
+  await act(async () => trigger.click());
+  // 上一个列表可能仍在退出动画中。
+  const menus = document.querySelectorAll(`[role=listbox]:not(.dropdown-exit),[role=radiogroup][aria-label="${providerLabels[kind]}提供方"]`);
+  const choices = [...menus[menus.length - 1].querySelectorAll<HTMLElement>('[role=option],[role=radio]')];
+  const choice = choices.find((el) => el.textContent?.includes(match));
+  expect(choice, match).toBeDefined();
+  await act(async () => {
+    if (choice!.matches('[role=radio]')) choice!.click();
+    else choice!.dispatchEvent(new MouseEvent('pointerdown', { bubbles: true }));
+  });
+  return choices.map((el) => el.textContent);
+}
+
+describe('服务提供方', () => {
+  it('工具设置切回内置无需读取清单，修订变化取消旧确认，冲突只刷新不自动重试', async () => {
+    const conflict = vi.fn();
+    const reset = async (revision: string | null, selection: string) => {
+      const row = selected('webFetch', revision, selection).find((item) => item.kind === 'webFetch')!;
+      await act(async () => root.render(<PluginProviderReset binding={row} onConflict={conflict} />));
+    };
+    await reset('r1', 'old');
+    await click('切回内置');
+    expect(host.textContent).toContain('将网页获取从「本机服务」切换为「内置服务」');
+    await reset(null, 'old');
+    expect(host.textContent).not.toContain('确认切换');
+    await click('切回内置');
+    await click('取消');
+    expect(ipc).not.toHaveBeenCalled();
+    write.mockRejectedValueOnce({ kind: 'PluginConflict', message: '当前选择已变化' });
+    await click('切回内置');
+    await click('确认切换');
+    expect(conflict).toHaveBeenCalledOnce();
+    expect(host.textContent).toContain('当前选择已变化');
+    expect(ipc.mock.calls).toEqual([['plugin_select_provider', { kind: 'webFetch', selection: 'old', target: null }]]);
+  });
+
+  it('桌面搜索同时展示记忆页和插件页只读一份插件清单', async () => {
+    await act(async () => root.render(
+      <SearchRegistryProvider>
+        <PluginProviderPicker kind="memory" Picker={Select} />
+        <PluginSection desktop Picker={Select} Sheet={Modal} />
+      </SearchRegistryProvider>,
+    ));
+    expect(ipc.mock.calls.filter(([cmd]) => cmd === 'plugin_list')).toHaveLength(1);
+    expect(host.querySelectorAll('[aria-label="长期记忆提供方"]')).toHaveLength(2);
+    expect(write).not.toHaveBeenCalled();
+  });
+
+  it.each([false, true])('启用和授权后仍需明确选择，确认前显示准确目的地与本机写入（手机 %s）', async (mobile) => {
+    const changed = vi.fn();
+    const stop = subscribePluginChanges(changed);
+    try {
+      plugins.push(...[
+        { enabled: false }, { needsRegrant: true }, { problem: '接口不兼容' }, { grants: [] }, { services: null },
+      ].map((overrides, i) => ({
+        ...plugin, manifest: { ...plugin.manifest, id: 'disabled.' + i }, ...overrides,
+      })));
+      await render(mobile);
+      expect(ipc.mock.calls.map(([cmd]) => cmd)).toEqual(['plugin_list', 'plugin_providers']);
+      expect(host.textContent).toContain('仅在此设备生效');
+      expect(host.textContent).toContain('不使用');
+      for (const label of Object.values(providerLabels)) expect(host.textContent).toContain(label);
+      const choices = await choose('imageGeneration', plugin.manifest.id);
+      expect(choices).toHaveLength(2);
+      expect(host.textContent).toContain('可能消耗额度');
+      expect(host.textContent).toContain('文件内容可能上传');
+      expect(host.textContent).toContain('生成的附件保存在本机');
+      expect(host.textContent).toContain(endpoint);
+      expect(host.textContent).not.toContain('hidden.example.com');
+      expect(host.textContent).toContain('服务端写入');
+      expect(host.textContent).toContain('不会自动迁移');
+      await click('取消');
+      expect(write).not.toHaveBeenCalled();
+      await choose('webSearch', plugin.manifest.id);
+      expect(host.textContent).toContain('搜索词');
+      expect(host.textContent).not.toContain('文件内容可能上传');
+      expect(write).not.toHaveBeenCalled();
+      write.mockResolvedValueOnce(selected('webSearch', 'r1', 'selected'));
+      await click('确认切换');
+      expect(write).toHaveBeenCalledOnce();
+      expect(write).toHaveBeenLastCalledWith({ kind: 'webSearch', selection: '', target: { id: 'demo.services', revision: 'r1' } });
+      expect(changed).toHaveBeenCalledOnce();
+      expect(host.textContent).toContain('联网搜索已切换为「本机服务」');
+      expect(ipc.mock.calls.map(([cmd]) => cmd)).toEqual(['plugin_list', 'plugin_providers', 'plugin_select_provider']);
+    } finally {
+      stop();
+    }
+  });
+
+  it.each([false, true])('已卸载也能看到失效服务并显式恢复内置，切换不安装或启用（手机 %s）', async (mobile) => {
+    plugins = [];
+    bindings = selected('webFetch', null, 'missing');
+    await render(mobile);
+    expect(host.textContent).toContain('不会自动切回内置服务');
+    expect(host.textContent).toContain('demo.services');
+    expect(write).not.toHaveBeenCalled();
+    await choose('webFetch', '内置服务');
+    write.mockResolvedValueOnce(defaults());
+    await click('确认切换');
+    expect(write).toHaveBeenCalledWith({ kind: 'webFetch', selection: 'missing', target: null });
+    expect(host.textContent).toContain('网页获取已切换为「内置服务」');
+    expect(host.textContent).not.toContain('已失效');
+  });
+
+  it('同一标识重装后必须重新选择，新修订与旧选择令牌一起提交', async () => {
+    bindings = selected('memory', null, 'old');
+    await render(true, true, false);
+    expect(ipc).not.toHaveBeenCalled();
+    await render(true, true);
+    expect(observe).toHaveBeenLastCalledWith(expect.objectContaining({ selection: 'old', revision: null }));
+    expect(host.textContent).not.toContain('图片生成');
+    expect(host.textContent).toContain('原选择已失效');
+    await choose('memory', plugin.manifest.id);
+    expect(host.textContent).toContain('重新选择「本机服务」提供长期记忆');
+    expect(host.textContent).toContain('内置记忆不会自动导入');
+    expect(write).not.toHaveBeenCalled();
+    write.mockResolvedValueOnce(selected('memory', 'r1', 'new'));
+    await click('确认切换');
+    expect(write).toHaveBeenCalledWith({ kind: 'memory', selection: 'old', target: { id: 'demo.services', revision: 'r1' } });
+    expect(observe).toHaveBeenLastCalledWith(expect.objectContaining({ selection: 'new', revision: 'r1' }));
+    await render(true, true, false);
+    expect(observe).toHaveBeenLastCalledWith(null);
+  });
+
+  it('记忆设置只使用最新清单，权限改变会清掉未确认的选择，冲突后重读且不自动重试', async () => {
+    await render(false, true);
+    await choose('memory', plugin.manifest.id);
+    await act(async () => publishPluginList([{ ...plugin, grants: [] }]));
+    expect(host.textContent).not.toContain('确认切换');
+    expect(host.textContent).toContain('授予');
+    expect(ipc.mock.calls.filter(([cmd]) => cmd === 'plugin_list')).toHaveLength(1);
+    await act(async () => publishPluginList([plugin]));
+    await choose('memory', plugin.manifest.id);
+    write.mockRejectedValueOnce({ kind: 'PluginConflict', message: '服务已更改，请重新选择' });
+    plugins = [{ ...plugin, revision: 'r2' }];
+    bindings = selected('memory', null, 'conflict');
+    await click('确认切换');
+    expect(host.textContent).toContain('服务已更改，请重新选择');
+    expect(host.textContent).toContain('原选择已失效');
+    expect(write).toHaveBeenCalledOnce();
+    await choose('memory', plugin.manifest.id);
+    write.mockResolvedValueOnce(selected('memory', 'r2', 'done'));
+    await click('确认切换');
+    expect(write).toHaveBeenLastCalledWith({ kind: 'memory', selection: 'conflict', target: { id: 'demo.services', revision: 'r2' } });
+  });
+
+  it('隐藏后丢弃晚到的读取，重新进入可在失败后重试', async () => {
+    let resolve!: (value: ProviderBinding[]) => void;
+    ipc.mockReturnValueOnce(new Promise((ok) => { resolve = ok; }));
+    await render(true, true);
+    await render(true, true, false);
+    ipc.mockRejectedValueOnce({ kind: 'Other', message: '读取服务失败' });
+    await render(true, true);
+    await act(async () => resolve(selected('memory', 'r1', 'stale')));
+    expect(host.textContent).toContain('读取服务失败');
+    expect(observe).toHaveBeenLastCalledWith(null);
+    await click('重新读取');
+    expect(host.textContent).toContain('内置服务');
+    expect(observe).toHaveBeenLastCalledWith(expect.objectContaining({ pluginId: null }));
+  });
+
+  it('连按确认只提交一次，保存失败保留明确选择并可重试，成功前不切换服务', async () => {
+    let reject!: (err: unknown) => void;
+    write.mockReturnValueOnce(new Promise((_, fail) => { reject = fail; }));
+    await render(false, true);
+    await choose('memory', plugin.manifest.id);
+    const confirm = [...host.querySelectorAll('button')].find((node) => node.textContent === '确认切换')!;
+    await act(async () => { confirm.click(); confirm.click(); });
+    expect(write).toHaveBeenCalledOnce();
+    expect(confirm.disabled).toBe(true);
+    expect(observe).toHaveBeenLastCalledWith(expect.objectContaining({ pluginId: null }));
+    await act(async () => reject({ kind: 'Other', message: '无法保存服务选择' }));
+    expect(host.querySelector('[role=alert]')?.textContent).toContain('无法保存服务选择');
+    expect(observe).toHaveBeenLastCalledWith(expect.objectContaining({ pluginId: null }));
+    write.mockResolvedValueOnce(selected('memory', 'r1', 'saved'));
+    await click('确认切换');
+    expect(observe).toHaveBeenLastCalledWith(expect.objectContaining({ selection: 'saved' }));
+  });
+});

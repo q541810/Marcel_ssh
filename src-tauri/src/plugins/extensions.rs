@@ -1,0 +1,340 @@
+//! 任务持有发现插件时的修订与服务选择。每次真正交出数据前，宿主按同一
+//! 份清单重新定位操作和权限，不能从插件、模型或前端直接传入操作码。
+use std::{future::Future, pin::Pin, sync::Arc, time::Duration};
+
+use serde::Deserialize;
+use serde_json::{value::RawValue, Value};
+use uuid::Uuid;
+use zeroize::Zeroizing;
+
+use super::{
+    execution::{Target, Ticket},
+    manager::{blocking, enabled},
+    media::Media,
+    model::GuestSession,
+    workflow::{bad_step, object},
+    HookEvent, Installed, PluginError, PluginFile, PluginManager, ProviderBinding, ProviderKind,
+    Result,
+};
+
+#[derive(Clone, Debug)]
+pub struct ExtensionTarget {
+    pub id: String,
+    pub revision: String,
+    pub selection: Option<String>,
+}
+
+impl From<&Installed> for ExtensionTarget {
+    fn from(item: &Installed) -> Self {
+        Self {
+            id: item.manifest.id.clone(),
+            revision: item.revision.clone(),
+            selection: None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub enum ExtensionCall<'a> {
+    Tool(&'a str),
+    Provider(ProviderKind),
+    Hook(HookEvent),
+}
+
+pub type FilePicker =
+    Arc<dyn Fn() -> Pin<Box<dyn Future<Output = Result<PluginFile>> + Send>> + Send + Sync>;
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Progress {
+    pub message: String,
+    pub percent: Option<u8>,
+}
+
+#[derive(Default)]
+pub struct ExtensionContext {
+    pub progress: Option<Arc<dyn Fn(Progress) + Send + Sync>>,
+    pub files: Vec<PluginFile>,
+    pub pick: Option<FilePicker>,
+}
+
+pub struct ExtensionOutput {
+    pub result: Value,
+    pub files: Vec<PluginFile>,
+}
+
+/// 两个桌面进程可以共用本机库。进程内票据负责即时取消；在每个服务步骤和
+/// 结果交付的边界另查持久选择，避免另一个进程已切换，旧操作却继续读写。
+#[derive(Clone)]
+pub(super) struct Authority {
+    registry: Arc<super::registry::Registry>,
+    target: ExtensionTarget,
+    kind: Option<ProviderKind>,
+}
+
+impl Authority {
+    pub(super) fn check(&self, db: &rusqlite::Connection) -> Result<()> {
+        let current = db.query_row(
+            "SELECT EXISTS(
+                SELECT 1 FROM plugins p WHERE p.id=?1 AND p.revision=?2 AND p.enabled=1
+                AND (?3 IS NULL OR EXISTS(
+                    SELECT 1 FROM plugin_provider_bindings b
+                    WHERE b.kind=?3 AND b.selection=?4 AND b.plugin_id=p.id
+                    AND b.revision=p.revision AND b.digest=p.digest)))",
+            rusqlite::params![
+                self.target.id,
+                self.target.revision,
+                self.kind.map(ProviderKind::as_str),
+                self.target.selection
+            ],
+            |row| row.get::<_, bool>(0),
+        )?;
+        if current {
+            Ok(())
+        } else {
+            Err(PluginError::Conflict)
+        }
+    }
+
+    pub(super) async fn verify(&self) -> Result<()> {
+        let this = self.clone();
+        blocking(move || this.registry.with_db(|db| this.check(db))).await
+    }
+}
+
+pub(super) struct ExtensionIo {
+    pub(super) authority: Authority,
+    progress: Option<Arc<dyn Fn(Progress) + Send + Sync>>,
+    media: Option<Media>,
+}
+
+impl ExtensionIo {
+    pub(super) fn progress(&self, raw: &RawValue) -> Result<String> {
+        let progress: Progress = object(raw.get())?;
+        if !super::valid_label(&progress.message)
+            || progress.percent.is_some_and(|value| value > 100)
+        {
+            return Err(bad_step());
+        }
+        if let Some(send) = &self.progress {
+            send(progress);
+        }
+        Ok(r#"{"progress":true}"#.into())
+    }
+
+    /// 等待服务生成媒体等异步结果时让出线程；外层同时监听任务、授权与选择的撤销。
+    pub(super) async fn wait(raw: &RawValue) -> Result<String> {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Wait {
+            milliseconds: u64,
+        }
+        let Wait { milliseconds } = object(raw.get())?;
+        if !(1..=30_000).contains(&milliseconds) {
+            return Err(bad_step());
+        }
+        tokio::time::sleep(Duration::from_millis(milliseconds)).await;
+        Ok(r#"{"wait":true}"#.into())
+    }
+
+    pub(super) fn media(&mut self) -> Result<&mut Media> {
+        self.media
+            .as_mut()
+            .ok_or_else(|| PluginError::Denied("此操作不能使用文件".into()))
+    }
+
+    pub(super) fn finish(self, raw: &str) -> Result<ExtensionOutput> {
+        let mut de = serde_json::Deserializer::from_str(raw);
+        let mut result = super::package::read_unique_value(&mut de).map_err(|_| bad_step())?;
+        de.end().map_err(|_| bad_step())?;
+        let files = if let Some(media) = self.media {
+            let files = media.finish(&mut result)?;
+            let body = result.as_object().ok_or_else(bad_step)?;
+            if body.keys().any(|key| key != "text")
+                || body.get("text").is_some_and(|value| !value.is_string())
+                || (files.is_empty()
+                    && body
+                        .get("text")
+                        .and_then(Value::as_str)
+                        .is_none_or(|text| text.trim().is_empty()))
+            {
+                return Err(bad_step());
+            }
+            files
+        } else {
+            if result.get("files").is_some() {
+                return Err(bad_step());
+            }
+            Vec::new()
+        };
+        Ok(ExtensionOutput { result, files })
+    }
+}
+
+impl ExtensionCall<'_> {
+    fn supports_media(self) -> bool {
+        matches!(
+            self,
+            Self::Tool(_) | Self::Provider(ProviderKind::ImageGeneration)
+        )
+    }
+
+    fn operation(self, item: &Installed, input: Option<&Value>) -> Result<u32> {
+        let unknown = || PluginError::Denied("此插件未声明所请求的扩展".into());
+        let services = item.manifest.services.as_ref().ok_or_else(unknown)?;
+        let (op, permission) = match self {
+            Self::Tool(id) => {
+                let tool = services
+                    .tools
+                    .iter()
+                    .find(|tool| tool.id == id)
+                    .ok_or_else(unknown)?;
+                if let Some(input) = input {
+                    tool.validate_arguments(input.get("arguments").unwrap_or(&Value::Null))
+                        .map_err(PluginError::Invalid)?;
+                }
+                (tool.op, tool.permission())
+            }
+            Self::Provider(kind) => {
+                let provider = services
+                    .providers
+                    .iter()
+                    .find(|p| p.kind == kind)
+                    .ok_or_else(unknown)?;
+                (provider.op, provider.permission())
+            }
+            Self::Hook(event) => {
+                let hook = services
+                    .hooks
+                    .iter()
+                    .find(|h| h.event == event)
+                    .ok_or_else(unknown)?;
+                (hook.op, hook.permission())
+            }
+        };
+        if !item.services_available() || !item.grants.contains(&permission) {
+            return Err(PluginError::Denied(
+                "请先在「本机插件」中授权这项扩展".into(),
+            ));
+        }
+        Ok(op)
+    }
+}
+
+impl PluginManager {
+    pub(crate) async fn extension_snapshot(
+        &self,
+    ) -> Result<(Vec<Installed>, Vec<ProviderBinding>)> {
+        let db = self.registry.clone();
+        blocking(move || db.extension_snapshot()).await
+    }
+
+    /// 附件交付可能比插件调用更久。交付时再次确认审批对应的修订、服务选择仍有效。
+    pub(crate) async fn verify_extension_target(
+        &self,
+        target: &ExtensionTarget,
+        call: ExtensionCall<'_>,
+    ) -> Result<()> {
+        let mut guard = self.extension_guard(target, call).await?;
+        let (mut ticket, item) = self.extension_item(target).await?;
+        call.operation(&item, None)?;
+        ticket.before_commit()?;
+        if let Some(guard) = guard.as_mut() {
+            guard.before_commit()?;
+        }
+        Ok(())
+    }
+
+    async fn extension_guard(
+        &self,
+        target: &ExtensionTarget,
+        call: ExtensionCall<'_>,
+    ) -> Result<Option<Ticket>> {
+        match call {
+            ExtensionCall::Provider(kind) => Ok(Some(self.provider_guard(kind, target).await?)),
+            _ if target.selection.is_some() => Err(PluginError::Conflict),
+            _ => Ok(None),
+        }
+    }
+
+    async fn extension_item(&self, target: &ExtensionTarget) -> Result<(Ticket, Installed)> {
+        let key = Target {
+            id: target.id.clone(),
+            revision: target.revision.clone(),
+        };
+        let ticket = self
+            .execution
+            .start(Uuid::new_v4().to_string(), Some(key.clone()))?;
+        let db = self.registry.clone();
+        let item = ticket.wait(blocking(move || enabled(&db, &key))).await?;
+        Ok((ticket, item))
+    }
+
+    pub async fn invoke_extension(
+        &self,
+        target: &ExtensionTarget,
+        call: ExtensionCall<'_>,
+        mut input: Value,
+        mut context: ExtensionContext,
+    ) -> Result<ExtensionOutput> {
+        if !input.is_object() || input.get("files").is_some() {
+            return Err(PluginError::Invalid(
+                "插件输入必须为对象，文件只能由宿主提供".into(),
+            ));
+        }
+        let guard = self.extension_guard(target, call).await?;
+        let run = async {
+            let (ticket, item) = self.extension_item(target).await?;
+            let op = call.operation(&item, Some(&input))?;
+            // 记忆服务可以对同一条本机记录先读再写。排队发生在占用实例之前，
+            // 只串行同一修订的记忆操作，不阻塞其他插件、模型请求或取消。
+            let _lane = if matches!(call, ExtensionCall::Provider(ProviderKind::Memory)) {
+                Some(ticket.serialize().await?)
+            } else {
+                None
+            };
+            let media = if call.supports_media() {
+                let media = Media::new(self.clone(), &mut context, &item.grants)?;
+                let descriptors = media.inputs();
+                if !descriptors.is_empty() {
+                    input["files"] = Value::Array(descriptors);
+                }
+                Some(media)
+            } else if !context.files.is_empty() || context.pick.is_some() {
+                return Err(PluginError::Denied("此操作不能使用文件".into()));
+            } else {
+                None
+            };
+            let authority = Authority {
+                registry: self.registry.clone(),
+                target: target.clone(),
+                kind: if let ExtensionCall::Provider(kind) = call {
+                    Some(kind)
+                } else {
+                    None
+                },
+            };
+            let io = ExtensionIo {
+                authority,
+                progress: context.progress,
+                media,
+            };
+            let key = Target {
+                id: target.id.clone(),
+                revision: target.revision.clone(),
+            };
+            let slot = ticket.wait(self.execution.reserve_extension(&key)).await?;
+            let guest = GuestSession::load(self.registry.clone(), item, ticket, slot).await?;
+            let encoded = Zeroizing::new(input.to_string());
+            guest.extension(op, &encoded, io).await
+        };
+        match guard {
+            Some(mut guard) => {
+                let output = guard.wait(run).await?;
+                guard.before_commit()?;
+                Ok(output)
+            }
+            None => run.await,
+        }
+    }
+}

@@ -24,6 +24,7 @@ struct StorageFolder {
 pub struct StorageUsage {
     conversations: u64,
     images: u64,
+    plugin_artifacts: u64,
     memory: u64,
     sync: u64,
     previews: u64,
@@ -166,11 +167,14 @@ fn collect(config: &Path, data: &Path, cache: &Path) -> StorageUsage {
         match source {
             Conversations => usage.conversations += bytes,
             Images => usage.images += bytes,
+            PluginArtifacts => usage.plugin_artifacts += bytes,
             Memory => usage.memory += bytes,
             SyncState => usage.sync += bytes,
             Previews => usage.previews += bytes,
             UpdateCache | LinuxPackageCache => usage.updates += bytes,
-            SysopenTemp | JobsTemp | JobLedger | LocalCommand => usage.temporary += bytes,
+            SysopenTemp | JobsTemp | JobLedger | LocalCommand | PluginShares => {
+                usage.temporary += bytes
+            }
             Settings
             | ChannelSettingsLock
             | TavilySearchMigration

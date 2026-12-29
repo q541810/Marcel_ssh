@@ -1,0 +1,532 @@
+use serde_json::{json, Value};
+
+use super::tests::{archive, manifest, provider_manifest};
+use super::*;
+
+fn bundle() -> Value {
+    let mut m = serde_json::to_value(manifest()).unwrap();
+    m.as_object_mut().unwrap().remove("actions");
+    m["api"] = json!("^2.3");
+    m["permissions"] = json!({
+        "required":["tool:lookup","provider:memory"],
+        "optional":["hook:beforeTool","files.read","files.write"]
+    });
+    m["services"] = json!({
+        "tools":[{"id":"lookup", "name":"查数据", "description":"查询资料",
+            "parameters":{"type":"object","properties":{"query":{"type":"string"}},"required":["query"]}, "op":10}],
+        "providers":[{"kind":"memory","op":11}],
+        "hooks":[{"event":"beforeTool","op":12}]
+    });
+    m
+}
+
+fn read(json: &Value) -> Result<Manifest> {
+    Ok(parse(&archive(json.to_string().as_bytes()))?.manifest)
+}
+
+#[test]
+fn extensions_are_independently_granted_without_model_or_action() {
+    let m = read(&bundle()).unwrap();
+    assert!(m.model_provider.is_none() && m.actions.is_empty());
+    let s = m.services.as_ref().unwrap();
+    assert_eq!(s.tools[0].permission(), "tool:lookup");
+    assert_eq!(s.providers[0].permission(), "provider:memory");
+    assert_eq!(s.hooks[0].permission(), "hook:beforeTool");
+    let required = &m.permissions.required;
+    assert!(m.check_grants(required).is_ok());
+    assert!(m.check_grants(&required[..1]).is_err());
+    let mut grants = required.clone();
+    grants.extend(m.permissions.optional.clone());
+    assert!(m.check_grants(&grants).is_ok());
+    for extra in [
+        "tool:*",
+        "tool:other",
+        "provider:webSearch",
+        "hook:afterTool",
+    ] {
+        let mut bad = grants.clone();
+        bad.push(extra.into());
+        assert!(m.check_grants(&bad).is_err(), "{extra}");
+    }
+}
+
+#[test]
+fn single_optional_extension_and_files_only_for_tool_or_image_generation() {
+    for (group, key, value) in [
+        (
+            "tools",
+            "tool:lookup",
+            bundle()["services"]["tools"][0].clone(),
+        ),
+        (
+            "providers",
+            "provider:memory",
+            json!({"kind":"memory","op":10}),
+        ),
+        (
+            "providers",
+            "provider:webSearch",
+            json!({"kind":"webSearch","op":10}),
+        ),
+        (
+            "providers",
+            "provider:webFetch",
+            json!({"kind":"webFetch","op":10}),
+        ),
+        (
+            "providers",
+            "provider:imageGeneration",
+            json!({"kind":"imageGeneration","op":10}),
+        ),
+        (
+            "hooks",
+            "hook:userMessage",
+            json!({"event":"userMessage","op":10}),
+        ),
+        (
+            "hooks",
+            "hook:beforeModel",
+            json!({"event":"beforeModel","op":10}),
+        ),
+        (
+            "hooks",
+            "hook:beforeTool",
+            json!({"event":"beforeTool","op":10}),
+        ),
+        (
+            "hooks",
+            "hook:afterTool",
+            json!({"event":"afterTool","op":10}),
+        ),
+        (
+            "hooks",
+            "hook:taskFinished",
+            json!({"event":"taskFinished","op":10}),
+        ),
+        (
+            "hooks",
+            "hook:conversationEnd",
+            json!({"event":"conversationEnd","op":10}),
+        ),
+    ] {
+        let mut json = bundle();
+        json["services"] = json!({group:[value]});
+        json["permissions"] = json!({"required":[],"optional":[key]});
+        let m = read(&json).unwrap();
+        assert!(m.check_grants(&[]).is_ok(), "{key}");
+        assert!(m.check_grants(&[key.into()]).is_ok(), "{key}");
+        assert_eq!(
+            serde_json::to_value(m).unwrap()["services"][group],
+            json["services"][group]
+        );
+        for permission in [FILES_READ, FILES_WRITE] {
+            for scope in ["required", "optional"] {
+                let mut with_file = json.clone();
+                with_file["permissions"][scope]
+                    .as_array_mut()
+                    .unwrap()
+                    .push(json!(permission));
+                assert_eq!(
+                    read(&with_file).is_ok(),
+                    matches!(key, "tool:lookup" | "provider:imageGeneration"),
+                    "{key} {scope} {permission}"
+                );
+            }
+        }
+    }
+    for kind in ProviderKind::ALL {
+        assert_eq!(serde_json::to_value(kind).unwrap(), kind.as_str());
+    }
+    for event in HookEvent::ALL {
+        assert_eq!(serde_json::to_value(event).unwrap(), event.as_str());
+    }
+}
+
+#[test]
+fn old_packages_do_not_gain_future_permissions_when_the_host_updates() {
+    for mut m in [
+        manifest(),
+        provider_manifest(),
+        Manifest {
+            services: Some(Services::default()),
+            ..manifest()
+        },
+    ] {
+        for key in [
+            "tool:lookup",
+            "hook:beforeModel",
+            "provider:memory",
+            FILES_READ,
+            FILES_WRITE,
+        ] {
+            m.permissions.optional.push(key.into());
+            let loaded = read(&serde_json::to_value(&m).unwrap()).unwrap();
+            assert_eq!(loaded, m);
+            assert!(loaded.check_grants(&m.permissions.required).is_ok());
+            let mut grants = m.permissions.required.clone();
+            grants.push(key.into());
+            assert!(matches!(
+                loaded.check_grants(&grants),
+                Err(PluginError::Denied(_))
+            ));
+            let mut required = m.clone();
+            required.permissions.optional.pop();
+            required.permissions.required.push(key.into());
+            assert!(matches!(
+                required.check(),
+                Err(PluginError::Incompatible(_))
+            ));
+        }
+        let json = serde_json::to_value(&m).unwrap();
+        for key in ["tools", "providers", "hooks"] {
+            assert!(json["services"].get(key).is_none());
+        }
+    }
+    let mut empty = bundle();
+    empty["services"] = json!({"tools":[],"providers":[],"hooks":[]});
+    empty["permissions"] = json!({"required":[],"optional":[]});
+    assert!(matches!(read(&empty), Err(PluginError::Invalid(_))));
+}
+
+#[test]
+fn extensions_must_be_named_known_and_unambiguous() {
+    for (path, bad) in [
+        ("/services/tools", json!(null)),
+        (
+            "/services/tools/0",
+            json!(["lookup","工具","查询",{"type":"object"},10]),
+        ),
+        ("/services/providers/0", json!(["memory", 11])),
+        ("/services/providers/0/kind", json!({"memory":null})),
+        ("/services/providers/0/kind", json!("video")),
+        ("/services/hooks/0", json!(["beforeTool", 12])),
+        ("/services/hooks/0/event", json!({"beforeTool":null})),
+        ("/services/hooks/0/event", json!("afterModel")),
+        ("/services/tools/0/name", json!(" ")),
+        ("/services/tools/0/description", json!("\n\t")),
+        ("/services/tools/0/description", json!("\u{202e}伪装")),
+        ("/services/tools/0/id", json!("../local_bash")),
+        ("/permissions/required/0", json!("tool:*")),
+        ("/permissions/required/1", json!("provider:Memory")),
+        ("/permissions/optional/0", json!("hook:beforetool")),
+        ("/permissions/optional/1", json!("provider:memory")),
+        ("/permissions/optional/2", json!("tool:missing")),
+    ] {
+        let mut m = bundle();
+        *m.pointer_mut(path).unwrap() = bad;
+        assert!(
+            matches!(read(&m), Err(PluginError::Invalid(_))),
+            "{path} {m}"
+        );
+    }
+    for group in ["tools", "providers", "hooks"] {
+        let mut unknown = bundle();
+        unknown["services"][group][0]["unknown"] = json!(false);
+        assert!(matches!(read(&unknown), Err(PluginError::Invalid(_))));
+        let mut duplicate = bundle();
+        let mut extra = duplicate["services"][group][0].clone();
+        extra["op"] = json!(20);
+        duplicate["services"][group]
+            .as_array_mut()
+            .unwrap()
+            .push(extra);
+        assert!(matches!(read(&duplicate), Err(PluginError::Invalid(_))));
+    }
+    let text = bundle().to_string();
+    for (needle, replacement) in [
+        (
+            r#""query":{"type":"string"}"#,
+            r#""query":{},"query":{"type":"string"}"#,
+        ),
+        (r#""type":"object""#, r#""type":"array","type":"object""#),
+        (
+            r#""event":"beforeTool""#,
+            r#""event":"userMessage","event":"beforeTool""#,
+        ),
+    ] {
+        let repeated = text.replace(needle, replacement);
+        assert_ne!(text, repeated);
+        assert!(matches!(
+            parse(&archive(repeated.as_bytes())),
+            Err(PluginError::Invalid(_))
+        ));
+    }
+}
+
+#[test]
+fn op_numbers_are_global_to_the_entire_bundle() {
+    let mut m = provider_manifest();
+    m.model_provider.as_mut().unwrap().auth = ModelAuth::None;
+    let extensions = read(&bundle()).unwrap();
+    m.services = extensions.services;
+    m.permissions
+        .required
+        .extend(extensions.permissions.required);
+    m.permissions
+        .optional
+        .extend(extensions.permissions.optional);
+    let json = serde_json::to_value(&m).unwrap();
+    assert!(read(&json).is_ok());
+    for group in ["tools", "providers", "hooks"] {
+        for op in [0, 1, 2, 3, 4, 10, 11, 12] {
+            let mut bad = json.clone();
+            if bad["services"][group][0]["op"] == op {
+                continue;
+            }
+            bad["services"][group][0]["op"] = json!(op);
+            assert!(
+                matches!(read(&bad), Err(PluginError::Invalid(_))),
+                "{group} {op}"
+            );
+        }
+    }
+}
+
+#[test]
+fn download_filters_extensions_by_platform_api_fields_and_required_permissions() {
+    let mut old = manifest();
+    old.platforms = vec!["windows".into(), "android".into()];
+    let mut modern = read(&bundle()).unwrap();
+    modern.api = "^2".into();
+    modern.platforms = old.platforms.clone();
+    modern.version = "2.0.0".into();
+    let mut mobile = modern.clone();
+    mobile.version = "3.0.0".into();
+    mobile.platforms = vec!["android".into()];
+    let mut malformed = mobile.clone();
+    malformed.version = "4.0.0".into();
+    malformed.services.as_mut().unwrap().tools[0].parameters["unknown"] = json!(true);
+    let mut future = mobile.clone();
+    future.api = "^2.4".into();
+    future.version = "5.0.0".into();
+    let releases = [&old, &modern, &mobile, &malformed, &future].map(|manifest| Release {
+        manifest,
+        withdrawn: false,
+    });
+    let android = Device {
+        platform: "android",
+        ..Device::CURRENT
+    };
+    let windows = Device {
+        platform: "windows",
+        ..Device::CURRENT
+    };
+    let current = Device {
+        permissions: &["tool:lookup", "provider:memory"],
+        ..android
+    };
+    assert_eq!(android.select_compatible(&old.id, &releases, None), Some(2));
+    assert_eq!(current.select_compatible(&old.id, &releases, None), Some(2));
+    assert_eq!(windows.select_compatible(&old.id, &releases, None), Some(1));
+    for restricted in [
+        Device {
+            api: "2.2.9",
+            ..android
+        },
+        Device {
+            api: "2.2.0",
+            ..windows
+        },
+        Device {
+            permissions: &["tool:lookup"],
+            ..windows
+        },
+        Device {
+            permissions: &["provider:memory", "tool:other"],
+            ..android
+        },
+    ] {
+        assert_eq!(
+            restricted.select_compatible(&old.id, &releases, None),
+            Some(0)
+        );
+        assert_eq!(
+            restricted.select_compatible(&old.id, &releases, Some(&Version::new(1, 0, 0))),
+            None
+        );
+    }
+    let mut future = bundle();
+    future["api"] = json!("^2.4");
+    future["services"]["unknown"] = json!(true);
+    assert!(matches!(read(&future), Err(PluginError::Incompatible(_))));
+}
+
+#[test]
+fn invalid_schema_is_rejected_before_approval_and_never_fetches_a_reference() {
+    for bad in [
+        json!(null),
+        json!(true),
+        json!([]),
+        json!({}),
+        json!({"type":"string"}),
+        json!({"type":["object","array"]}),
+        json!({"type":"object","properties":[]}),
+        json!({"type":"object","properties":{"q":{"type":"text"}}}),
+        json!({"type":"object","properties":{"q":{"type":[]}}}),
+        json!({"type":"object","properties":{"q":{"type":["number","number"]}}}),
+        json!({"type":"object","required":"q"}),
+        json!({"type":"object","required":["q","q"]}),
+        json!({"type":"object","required":[1]}),
+        json!({"type":"object","additionalProperties":1}),
+        json!({"type":"object","anyOf":[]}),
+        json!({"type":"object","oneOf":[null]}),
+        json!({"type":"object","items":{"enum":[]}}),
+        json!({"type":"object","items":{"minLength":-1}}),
+        json!({"type":"object","properties":{"q":{"maximum":"10"}}}),
+        json!({"type":"object","properties":{"q":{"pattern":"[abc]"}}}),
+        json!({"type":"object","properties":{"q":{"$ref":"https://example.invalid/schema"}}}),
+        json!({"type":"object","items":{"$ref":"#"}}),
+    ] {
+        let mut m = bundle();
+        m["services"]["tools"][0]["parameters"] = bad.clone();
+        assert!(matches!(read(&m), Err(PluginError::Invalid(_))), "{bad}");
+    }
+}
+
+#[test]
+fn arguments_are_checked_against_the_advertised_schema_without_echoing_inputs() {
+    let mut m = bundle();
+    m["services"]["tools"][0]["parameters"] = json!({
+        "type":"object",
+        "description":"带条件查询",
+        "properties":{
+            "query":{"type":"string","minLength":1,"maxLength":2, "examples":["🙂"]},
+            "bucket":{"type":["integer","null"],"minimum":1,"exclusiveMaximum":4, "default":null},
+            "filters":{"type":"array","minItems":1,"maxItems":2,
+                "items":{"oneOf":[{"const":"all"},{"type":"object","required":["name"],"additionalProperties":{"enum":["A","B"]}}]}},
+            "flag":{"type":"boolean"},
+            "level":{"allOf":[{"type":"number","exclusiveMinimum":0},{"maximum":1.5}]},
+            "code":{"anyOf":[{"const":true},{"const":{"value":[1,null]}}]},
+            "forbidden":{"not":{"type":"string"}},
+            "id":{"type":"integer","maximum":9007199254740992u64}
+        },
+        "required":["query"],
+        "additionalProperties":false,
+        "minProperties":1,
+        "maxProperties":6
+    });
+    let tool = &read(&m).unwrap().services.unwrap().tools[0];
+    for args in [
+        json!({"query":"汉🙂","bucket":1,"filters":["all",{"name":"A"}],"flag":false,"level":1.5,"code":true}),
+        json!({"query":"🙂","bucket":null,"code":{"value":[1.0,null]},"level":0.5,"forbidden":false}),
+        json!({"query":"q","bucket":3.0,"id":9007199254740992u64}),
+    ] {
+        assert!(tool.validate_arguments(&args).is_ok(), "{args}");
+    }
+    for args in [
+        json!(null),
+        json!(["q"]),
+        json!({}),
+        json!({"query":""}),
+        json!({"query":"不应回显的输入"}),
+        json!({"query":1}),
+        json!({"query":"q","extra":"不应回显的输入"}),
+        json!({"query":"q","bucket":0}),
+        json!({"query":"q","bucket":4}),
+        json!({"query":"q","bucket":1.5}),
+        json!({"query":"q","filters":[]}),
+        json!({"query":"q","filters":["all","all","all"]}),
+        json!({"query":"q","filters":[{"name":"C"}]}),
+        json!({"query":"q","filters":[{}]}),
+        json!({"query":"q","filters":["unknown"]}),
+        json!({"query":"q","flag":0}),
+        json!({"query":"q","level":0}),
+        json!({"query":"q","level":1.6}),
+        json!({"query":"q","code":{"value":[true,null]}}),
+        json!({"query":"q","forbidden":"text"}),
+        json!({"query":"q","id":9007199254740993u64}),
+        json!({"query":"q","bucket":1,"filters":["all"],"flag":true,"level":1,"code":true,"id":1}),
+    ] {
+        let error = tool
+            .validate_arguments(&args)
+            .expect_err(&format!("unexpectedly accepted {args}"));
+        assert!(!error.contains("不应回显"));
+    }
+}
+
+#[test]
+fn validation_work_cannot_be_multiplied_by_nested_alternatives_or_inverted_by_not() {
+    let mut m = bundle();
+    let repeated = vec![json!({"minLength": 1}); 150];
+    m["services"]["tools"][0]["parameters"] = json!({
+        "type":"object",
+        "properties":{"text":{"anyOf":[{"not":{"allOf":repeated}}, true]}}
+    });
+    let tool = &read(&m).unwrap().services.unwrap().tools[0];
+    assert!(tool.validate_arguments(&json!({"text":"普通输入"})).is_ok());
+    let error = tool
+        .validate_arguments(&json!({"text":"x".repeat(128 * 1024)}))
+        .unwrap_err();
+    assert!(error.contains("过于复杂"));
+}
+
+#[test]
+fn raw_bundle_cannot_hide_a_2_3_field_in_an_older_compatible_index_entry() {
+    let old = Device {
+        api: "2.2.7",
+        ..Device::CURRENT
+    };
+    let selectable = |m: &Manifest| {
+        old.select_compatible(
+            &m.id,
+            &[Release {
+                manifest: m,
+                withdrawn: false,
+            }],
+            None,
+        )
+        .is_some()
+    };
+    for fields in [
+        json!({"tools":[]}),
+        json!({"providers":[]}),
+        json!({"hooks":[]}),
+        json!({"tools":[],"providers":[],"hooks":[]}),
+    ] {
+        let mut m = serde_json::to_value(manifest()).unwrap();
+        m["services"] = fields;
+        for api in ["^2", "^2.2", ">=2.2.5, <3"] {
+            m["api"] = json!(api);
+            assert!(matches!(read(&m), Err(PluginError::Invalid(_))), "{m}");
+        }
+        m["api"] = json!("^2.3");
+        assert!(!selectable(&read(&m).unwrap()));
+        m["api"] = json!("^2.2");
+        m["services"] = json!({"routes":[],"settings":[]});
+        assert!(selectable(&read(&m).unwrap()));
+    }
+    // 有真实扩展时，清单自身已经保留了 2.3 的要求，其他列表留空没有歧义。
+    let mut m = bundle();
+    m["api"] = json!("^2");
+    m["services"]["hooks"] = json!([]);
+    m["permissions"]["optional"] = json!([]);
+    assert!(!selectable(&read(&m).unwrap()));
+}
+
+#[test]
+fn granted_tools_need_space_for_the_arguments_envelope_even_with_empty_arguments() {
+    let mut m = bundle();
+    m["services"] = json!({"tools":[{
+        "id":"a", "name":"工具", "description":"不需参数", "parameters":{"type":"object"}, "op":1
+    }]});
+    m["permissions"] = json!({"required":["tool:a"],"optional":[]});
+    let grants = vec!["tool:a".into()];
+    let settings = serde_json::Map::new();
+    let minimal =
+        crate::plugins::workflow::initial_input(&settings, None, &grants, json!({"arguments":{}}))
+            .unwrap();
+    m["bufferBytes"] = json!(minimal.len());
+    let tool = read(&m).unwrap();
+    tool.check_settings_size(&settings, &grants).unwrap();
+    m["bufferBytes"] = json!(minimal.len() - 1);
+    assert!(matches!(read(&m), Err(PluginError::Limit(_))));
+    // 可选工具未授权时保留原有开销，不能因为它无法装下就禁用其他入口。
+    m["permissions"] = json!({"required":[],"optional":["tool:a"]});
+    m["actions"] = json!([{"id":"echo","name":"手动","op":2}]);
+    let optional = read(&m).unwrap();
+    optional.check_settings_size(&settings, &[]).unwrap();
+    assert!(matches!(
+        optional.check_settings_size(&settings, &grants),
+        Err(PluginError::Limit(_))
+    ));
+}

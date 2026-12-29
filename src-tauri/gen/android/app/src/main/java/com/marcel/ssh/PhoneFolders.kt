@@ -144,14 +144,30 @@ internal class PhoneFolders(private val activity: MainActivity) {
         val grant = found.single()
         val save = input.optString("save")
         check(save.isEmpty() || grant.isWritePermission) { "此手机文件夹只允许读取" }
-        val intent = Intent(if (save.isEmpty()) Intent.ACTION_OPEN_DOCUMENT else Intent.ACTION_CREATE_DOCUMENT)
-        intent.addCategory(Intent.CATEGORY_OPENABLE)
-        intent.type = if (save.isEmpty()) "*/*" else mime(save)
-        if (save.isNotEmpty()) intent.putExtra(Intent.EXTRA_TITLE, save)
+        val intent = documentIntent(save)
         if (Build.VERSION.SDK_INT >= 26) intent.putExtra(DocumentsContract.EXTRA_INITIAL_URI, doc(grant))
         val selected = launch(intent)?.data ?: return JSONObject().put("cancelled", true)
         check(selected.scheme == "content") { "手机文件不可用" }
         return JSONObject().put("uri", selected.toString())
+    }
+
+    // 仅供宿主的 JNI 调用。不接受书签、路径、URI 或任意 Intent，也不持久保存授权。
+    fun pickPluginDocument(save: String): String {
+        val result = launch(documentIntent(save)) ?: return "cancelled"
+        val uri = result.data ?: return "invalid"
+        val access = if (save.isEmpty()) read else write
+        if (uri.scheme != "content" || uri.authority.isNullOrBlank() ||
+            uri.authority == "${activity.packageName}.fileprovider" ||
+            result.flags and access == 0) return "invalid"
+        return uri.toString()
+    }
+
+    private fun documentIntent(save: String): Intent {
+        val intent = Intent(if (save.isEmpty()) Intent.ACTION_OPEN_DOCUMENT else Intent.ACTION_CREATE_DOCUMENT)
+        intent.addCategory(Intent.CATEGORY_OPENABLE)
+        intent.type = if (save.isEmpty()) "*/*" else mime(save)
+        if (save.isNotEmpty()) intent.putExtra(Intent.EXTRA_TITLE, save)
+        return intent
     }
 
     private fun mime(name: String): String = MimeTypeMap.getSingleton()

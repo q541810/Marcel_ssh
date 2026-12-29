@@ -29,7 +29,8 @@
         "enable": true,
         "scope": [
           "$APPDATA/marcel-previews/**/*",
-          "$APPCONFIG/images/**/*"
+          "$APPCONFIG/images/**/*",
+          "$APPCONFIG/plugin-artifacts/preview/*"
         ]
       }
     }

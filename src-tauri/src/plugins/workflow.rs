@@ -5,6 +5,7 @@ mod http;
 mod tests;
 
 pub(crate) use http::plugin_http_client;
+pub(super) use http::RequestMode;
 
 use std::sync::Arc;
 
@@ -14,6 +15,7 @@ use tokio::sync::watch;
 use zeroize::Zeroizing;
 
 use super::execution::Target;
+use super::extensions::{Authority, ExtensionIo};
 use super::manager::blocking;
 use super::model::GuestSession;
 use super::registry::Registry;
@@ -71,10 +73,14 @@ enum Step<'a> {
     UseOriginalRequest(bool),
     Http(#[serde(borrow)] &'a RawValue),
     Storage(#[serde(borrow)] &'a RawValue),
+    Progress(#[serde(borrow)] &'a RawValue),
+    Wait(#[serde(borrow)] &'a RawValue),
+    File(#[serde(borrow)] &'a RawValue),
+    Transfer(#[serde(borrow)] &'a RawValue),
 }
 
 // 字段缺失与显式 null 不等价。例如 GET 不能有 body，POST 可以发送 JSON null。
-fn present<'de, D, T>(de: D) -> std::result::Result<Option<T>, D::Error>
+pub(super) fn present<'de, D, T>(de: D) -> std::result::Result<Option<T>, D::Error>
 where
     D: Deserializer<'de>,
     T: Deserialize<'de>,
@@ -82,19 +88,19 @@ where
     T::deserialize(de).map(Some)
 }
 
-fn bad_step() -> PluginError {
+pub(super) fn bad_step() -> PluginError {
     PluginError::Runtime("插件服务步骤无效，请检查插件版本和返回格式".into())
 }
 
 // serde 也允许按字段顺序传数组，这里所有操作都必须显式命名字段。
-fn object<'a, T: Deserialize<'a>>(text: &'a str) -> Result<T> {
+pub(super) fn object<'a, T: Deserialize<'a>>(text: &'a str) -> Result<T> {
     if !text.trim_start().starts_with('{') {
         return Err(bad_step());
     }
     serde_json::from_str(text).map_err(|_| bad_step())
 }
 
-fn active(cancel: &watch::Receiver<bool>) -> Result<()> {
+pub(super) fn active(cancel: &watch::Receiver<bool>) -> Result<()> {
     if *cancel.borrow() || cancel.has_changed().is_err() {
         return Err(PluginError::Cancelled);
     }
@@ -225,7 +231,19 @@ impl Workflow {
         input: &str,
         manual: bool,
     ) -> Result<String> {
+        self.run(guest, op, input, manual, None).await
+    }
+
+    pub(super) async fn run(
+        &self,
+        guest: &mut GuestSession,
+        op: u32,
+        input: &str,
+        manual: bool,
+        mut extension: Option<&mut ExtensionIo>,
+    ) -> Result<String> {
         let cancel = guest.cancel_receiver();
+        let authority = extension.as_ref().map(|io| io.authority.clone());
         let mut next = Zeroizing::new(self.start(op, input, manual)?);
         for index in 0..=MAX_OPERATIONS {
             active(&cancel)?;
@@ -233,7 +251,15 @@ impl Workflow {
             let output = Zeroizing::new(guest.call(op, &next).await?);
             drop(next);
             active(&cancel)?;
-            next = Zeroizing::new(match object::<Step>(&output)? {
+            let step = object::<Step>(&output)?;
+            if let Some(authority) = &authority {
+                // 存储在写事务内检查，避免检查后到写入前被别的窗口切换服务。
+                if !matches!(step, Step::Storage(_)) {
+                    authority.verify().await?;
+                    active(&cancel)?;
+                }
+            }
+            next = Zeroizing::new(match step {
                 Step::Result(raw) if manual => {
                     return serde_json::from_str(raw.get()).map_err(|_| bad_step())
                 }
@@ -247,8 +273,35 @@ impl Workflow {
                 }
                 Step::Result(_) | Step::UseOriginalRequest(_) => return Err(bad_step()),
                 _ if index == MAX_OPERATIONS => break,
-                Step::Http(raw) => self.http(object(raw.get())?, &cancel).await?,
-                Step::Storage(raw) => self.storage(object(raw.get())?, cancel.clone()).await?,
+                Step::Http(raw) => {
+                    self.http(object(raw.get())?, &cancel, authority.as_ref())
+                        .await?
+                }
+                Step::Storage(raw) => {
+                    self.storage(object(raw.get())?, cancel.clone(), authority.clone())
+                        .await?
+                }
+                // 新步骤仅在已授权的扩展调用中开放。管理页操作、模型转换
+                // 都不持有媒体或交互能力，即使同一个包另有工具入口。
+                Step::Progress(raw) => extension.as_ref().ok_or_else(bad_step)?.progress(raw)?,
+                Step::Wait(raw) if extension.is_some() => ExtensionIo::wait(raw).await?,
+                Step::Wait(_) => return Err(bad_step()),
+                Step::File(raw) => {
+                    extension
+                        .as_mut()
+                        .ok_or_else(bad_step)?
+                        .media()?
+                        .file(raw)
+                        .await?
+                }
+                Step::Transfer(raw) => {
+                    extension
+                        .as_mut()
+                        .ok_or_else(bad_step)?
+                        .media()?
+                        .transfer(self, raw, &cancel, authority.as_ref())
+                        .await?
+                }
             });
         }
         Err(PluginError::Limit(
@@ -256,15 +309,24 @@ impl Workflow {
         ))
     }
 
-    async fn storage(&self, step: Storage, cancel: watch::Receiver<bool>) -> Result<String> {
+    async fn storage(
+        &self,
+        step: Storage,
+        cancel: watch::Receiver<bool>,
+        authority: Option<Authority>,
+    ) -> Result<String> {
         self.require(STORAGE_LOCAL, "本机存储")?;
         let registry = self.registry.clone();
         let target = self.target.clone();
         let account = self.active_account.clone();
         blocking(move || {
-            registry.storage(&target, account.as_deref(), step, &|| {
-                active(&cancel).is_err()
-            })
+            registry.storage(
+                &target,
+                account.as_deref(),
+                step,
+                authority.as_ref(),
+                &|| active(&cancel).is_err(),
+            )
         })
         .await
     }

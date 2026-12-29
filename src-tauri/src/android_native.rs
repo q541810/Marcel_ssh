@@ -193,3 +193,12 @@ pub(crate) fn document_output(uri: &str) -> Option<(std::fs::File, DocumentClose
     }
     result.ok().flatten()
 }
+
+/// 只向系统分享面板交付当前附件的缓存副本，不对 WebView 增加原生桥接入口。
+pub(crate) fn share_plugin_artifact(path: &std::path::Path, media_type: &str) -> bool {
+    let Some(path) = path.to_str() else {
+        return false;
+    };
+    let request = serde_json::json!({"path": path, "mediaType": media_type}).to_string();
+    call_activity("sharePluginArtifact", Some(&request)).is_ok_and(|result| result == "started")
+}

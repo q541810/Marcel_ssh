@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::Semaphore;
 
-use super::execution::{Execution, Slot, Target, Ticket};
+use super::execution::{Execution, Idle, Slot, Target, Ticket};
 use super::model::GuestSession;
 use super::package::{self, MAX_BUFFER_BYTES};
 use super::registry::{Registry, Update};
@@ -18,6 +18,8 @@ use super::{Change, Installed, PluginError, Preview, Result, RunResult};
 pub struct PluginManager {
     pub(super) registry: Arc<Registry>,
     pub(super) execution: Arc<Execution>,
+    pub(super) artifacts_dir: Arc<std::path::PathBuf>,
+    pub(super) artifact_work: Arc<super::artifacts::ArtifactWork>,
     reader: Arc<Semaphore>,
 }
 
@@ -26,6 +28,8 @@ impl PluginManager {
         Self {
             registry: Arc::new(Registry::new(config_dir)),
             execution: Execution::new(),
+            artifact_work: Arc::default(),
+            artifacts_dir: Arc::new(crate::data::DataSourceId::PluginArtifacts.path(config_dir)),
             reader: Arc::new(Semaphore::new(1)),
         }
     }
@@ -226,7 +230,8 @@ impl PluginManager {
             let _lane = lane;
             ticket.check()?;
             let mut guest = match slot.cached.take() {
-                Some(guest) => guest,
+                Some(Idle::Manual(guest)) => *guest,
+                Some(Idle::Program(_)) => return Err(PluginError::Conflict),
                 None => {
                     let pkg = db.package(&key.id, &key.revision, false)?;
                     ticket.check()?;
@@ -237,7 +242,7 @@ impl PluginManager {
             };
             let output = guest.call(op, &input, &|| ticket.cancelled())?;
             let memory_bytes = guest.memory_bytes();
-            ticket.complete(key, guest, slot)?;
+            ticket.complete(slot, Idle::Manual(Box::new(guest)))?;
             Ok(RunResult {
                 output,
                 memory_bytes,

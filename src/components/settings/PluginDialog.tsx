@@ -42,7 +42,7 @@ export interface PluginControls {
     value: string;
     onChange: (value: string) => void;
     ariaLabel: string;
-    options: { value: string; label: string }[];
+    options: { value: string; label: string; hint?: string; disabled?: boolean }[];
     disabled: boolean;
   }>;
 }
@@ -313,6 +313,8 @@ function PluginEditor({
   const hiddenAccounts = current?.enabled && !current.services &&
     (current.manifest.services?.accounts || current.manifest.formatVersion === 0);
   const hasAccounts = !!(current?.services?.accounts.length || hiddenAccounts);
+  const providerWarning = !!current?.manifest.services?.providers?.length &&
+    '如果已选为服务提供方，原选择将失效。请回到「服务提供方」重新选择。';
   const accountWarning = hiddenAccounts
     ? '如已保存账号，将一并移除本机账号、凭据和账号数据。回退不会恢复账号。'
     : '将从本机移除此插件的全部账号、凭据和账号数据。回退不会恢复账号。';
@@ -480,6 +482,7 @@ function PluginEditor({
               <p className="text-body text-fg">
                 {mode === 'regrant' ? '更改' : '停用'}「{manifest.name}」{mode === 'regrant' && '的权限'}会中止正在进行的请求。
                 {accountWarning}
+                {providerWarning}
               </p>
               <div className="flex justify-end gap-2">
                 <Button variant="secondary" className="hit-area" onClick={goBack}>取消</Button>
@@ -498,6 +501,7 @@ function PluginEditor({
                 将从此设备删除「{manifest.name}」及其保留的旧版本，同时撤销授权。原始安装文件不受影响。
                 {keyRecorded && '本机保存的模型密钥也会清除。'}
                 {(hiddenAccounts || manifest.services || current?.previous?.services) && '插件的账号、凭据、设置和本机数据也会删除。'}
+                {providerWarning}
               </p>
               <p className="text-meta text-fg-secondary">{manifest.id} · {manifest.version}</p>
               <div className="flex justify-end gap-2">
@@ -529,6 +533,7 @@ function PluginEditor({
                       )}
                     {keyRecorded && <p>确认后会清除当前模型密钥，旧版密钥不会恢复。</p>}
                     {hasAccounts && <p>{accountWarning}</p>}
+                    {providerWarning && <p>{providerWarning}</p>}
                     <p>本地插件未经签名验证。请确认文件来源可信后再启用。</p>
                   </div>
                 </div>
@@ -608,6 +613,7 @@ function PluginEditor({
                       {current.grants.length > 0 && '停用还会撤销全部权限。'}
                     </>
                   )}
+                  {providerWarning && '停用或保存权限后，如果已选为服务提供方，需要重新选择。'}
                 </p>
               )}
               <div className="flex flex-wrap justify-end gap-2">

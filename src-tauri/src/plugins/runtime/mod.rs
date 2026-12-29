@@ -7,7 +7,10 @@ mod limits;
 mod tests;
 
 use self::imports::Host;
-use crate::plugins::{package::Manifest, PluginError, Result};
+use crate::plugins::{
+    package::{Manifest, Package},
+    PluginError, Result,
+};
 use std::time::{Duration, Instant};
 use wasmi::{
     Config, Engine, ExternType, Linker, Memory, Module, Store, TrapCode, TypedFunc,
@@ -29,6 +32,32 @@ pub struct Guest {
     run: TypedFunc<(u32, u32), i32>,
 }
 
+/// 可复用部分只含从已核验的包得到的程序和清单。不能保存调用方的凭据、
+/// 宿主函数、实例、执行栈或线性内存。
+pub(super) struct Program {
+    pub manifest: Manifest,
+    pub digest: String,
+    module: Module,
+}
+
+impl Program {
+    pub fn compile(pkg: Package) -> Result<Self> {
+        Ok(Self {
+            module: compile(&pkg.wasm, 0)?,
+            manifest: pkg.manifest,
+            digest: pkg.digest,
+        })
+    }
+
+    pub fn instantiate(&self, grants: &[String], cancel: &dyn Fn() -> bool) -> Result<Guest> {
+        self.manifest.check_grants(grants)?;
+        if cancel() {
+            return Err(PluginError::Cancelled);
+        }
+        Guest::instantiate(self.module.clone(), &self.manifest, grants, cancel)
+    }
+}
+
 struct Prepared {
     module: Module,
     linker: Linker<Host>,
@@ -39,7 +68,7 @@ fn invalid_abi() -> PluginError {
     PluginError::Incompatible("请按 Marcel 插件接口导出 memory、buf 和 run，并检查函数签名".into())
 }
 
-fn prepare(wasm: &[u8], manifest: &Manifest, grants: &[String]) -> Result<Prepared> {
+fn compile(wasm: &[u8], cached_stacks: usize) -> Result<Module> {
     limits::preflight(wasm)?;
     let mut config = Config::default();
     config
@@ -49,12 +78,15 @@ fn prepare(wasm: &[u8], manifest: &Manifest, grants: &[String]) -> Result<Prepar
         .wasm_multi_memory(false)
         // 实例化只接受简单初始化表达式；计算放在可中断的 _initialize 内。
         .wasm_extended_const(false)
-        .set_max_cached_stacks(1);
+        .set_max_cached_stacks(cached_stacks);
     let engine = Engine::new(&config);
     // 保持 Wasmi 默认的即时验证、按需翻译。预览不能触发客体的初始化代码。
-    let module = Module::new(&engine, wasm)
-        .map_err(|_| PluginError::Invalid("WASM 校验失败，文件损坏或使用了不支持的特性".into()))?;
-    let mut store = Store::new(&engine, Host::new(grants));
+    Module::new(&engine, wasm)
+        .map_err(|_| PluginError::Invalid("WASM 校验失败，文件损坏或使用了不支持的特性".into()))
+}
+
+fn prepare(module: Module, manifest: &Manifest, grants: &[String]) -> Result<Prepared> {
+    let mut store = Store::new(module.engine(), Host::new(grants));
     store.limiter(|host| &mut host.limits);
     let linker = imports::link(&module, manifest, &mut store)?;
 
@@ -79,7 +111,7 @@ fn prepare(wasm: &[u8], manifest: &Manifest, grants: &[String]) -> Result<Prepar
 
 pub fn validate(wasm: &[u8], manifest: &Manifest) -> Result<()> {
     manifest.check()?;
-    prepare(wasm, manifest, &[]).map(|_| ())
+    prepare(compile(wasm, 1)?, manifest, &[]).map(|_| ())
 }
 
 fn execution_error(err: wasmi::Error) -> PluginError {
@@ -145,11 +177,20 @@ impl Guest {
         if cancel() {
             return Err(PluginError::Cancelled);
         }
+        Self::instantiate(compile(wasm, 1)?, manifest, grants, cancel)
+    }
+
+    fn instantiate(
+        module: Module,
+        manifest: &Manifest,
+        grants: &[String],
+        cancel: &dyn Fn() -> bool,
+    ) -> Result<Self> {
         let Prepared {
             module,
             linker,
             mut store,
-        } = prepare(wasm, manifest, grants)?;
+        } = prepare(module, manifest, grants)?;
         let deadline = Instant::now() + INIT_TIME;
         checkpoint(cancel, deadline)?;
         // 禁用 start 段，实例化只布局内存和表。所有客体入口都经分段执行。

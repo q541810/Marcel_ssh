@@ -921,6 +921,7 @@ pub fn run() {
 
             // 插件只服务于本机交互入口。启动不读插件包，不创建实例，不向 MCP 暴露管理接口。
             let plugins = plugins::PluginManager::new(&app_state.config_dir);
+            commands::plugin_files::cleanup_after_restart(app.handle(), plugins.clone());
             llm::bind_plugin_host(Some(plugins.clone()));
             app.manage(plugins);
             app.manage(app_state);
@@ -1087,6 +1088,13 @@ pub fn run() {
             commands::app_bootstrap::app_get_bootstrap,
             commands::mobile_set_app_foreground,
             commands::plugins::plugin_list,
+            commands::plugins::plugin_providers,
+            commands::plugins::plugin_select_provider,
+            commands::plugin_files::plugin_artifact_list,
+            commands::plugin_files::plugin_artifact_info,
+            commands::plugin_files::plugin_artifact_save,
+            commands::plugin_files::plugin_artifact_share,
+            commands::plugin_files::plugin_artifact_remove,
             commands::plugins::plugin_inspect,
             commands::plugins::plugin_install,
             commands::plugins::plugin_change,

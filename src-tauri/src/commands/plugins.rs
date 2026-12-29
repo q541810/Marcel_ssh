@@ -6,8 +6,8 @@ use tokio::io::{AsyncRead, AsyncReadExt};
 
 use crate::error::AppError;
 use crate::plugins::{
-    Change, Installed, PluginError, PluginManager, Preview, RunResult, ServiceChange,
-    MAX_PACKAGE_BYTES,
+    Change, ExtensionTarget, Installed, PluginError, PluginManager, Preview, ProviderBinding,
+    ProviderKind, RunResult, ServiceChange, MAX_PACKAGE_BYTES,
 };
 use crate::util::{is_content_uri, open_content_uri_file, validate_local_path, ContentOpenMode};
 
@@ -72,6 +72,35 @@ async fn read_package<R: tauri::Runtime>(
 #[tauri::command]
 pub async fn plugin_list(manager: State<'_, PluginManager>) -> Result<Vec<Installed>, AppError> {
     Ok(manager.list().await?)
+}
+
+#[tauri::command]
+pub async fn plugin_providers(
+    manager: State<'_, PluginManager>,
+) -> Result<Vec<ProviderBinding>, AppError> {
+    Ok(manager.provider_bindings().await?)
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProviderTarget {
+    id: String,
+    revision: String,
+}
+
+#[tauri::command]
+pub async fn plugin_select_provider(
+    manager: State<'_, PluginManager>,
+    kind: ProviderKind,
+    selection: String,
+    target: Option<ProviderTarget>,
+) -> Result<Vec<ProviderBinding>, AppError> {
+    let target = target.map(|t| ExtensionTarget {
+        id: t.id,
+        revision: t.revision,
+        selection: None,
+    });
+    Ok(manager.select_provider(kind, selection, target).await?)
 }
 
 #[tauri::command]

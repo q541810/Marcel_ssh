@@ -1,10 +1,15 @@
 //! 本机插件。只有在用户确认包与权限之后才初始化 WASM，插件不获得 Tauri、
 //! SSH、文件系统或应用状态的句柄。每次调用都绑定具体安装修订，不能由同名新包接手。
 mod accounts;
+mod artifacts;
+mod bindings;
 mod configure;
 mod credentials;
 mod execution;
+mod extensions;
+mod file_picker;
 mod manager;
+mod media;
 mod model;
 mod oauth;
 mod package;
@@ -13,16 +18,23 @@ mod runtime;
 mod storage;
 mod workflow;
 
+pub use artifacts::{PluginArtifact, PluginFile, MAX_PLUGIN_FILE_BYTES};
+pub use bindings::ProviderBinding;
 pub use configure::ServiceChange;
 pub(crate) use credentials::model_key;
+pub use extensions::{
+    ExtensionCall, ExtensionContext, ExtensionOutput, ExtensionTarget, FilePicker, Progress,
+};
+pub(crate) use file_picker::{pick_artifact_destination, pick_file, FileRecipient};
 pub use manager::PluginManager;
 pub(crate) use model::ModelSession;
 pub(crate) use package::{
     identifier as valid_plugin_id, label as valid_label, valid_model_endpoint, MAX_BUFFER_BYTES,
 };
 pub use package::{
-    AccountSpec, Action, Device, Manifest, ModelAuth, ModelProvider, OAuthSpec, Permissions,
-    Release, ServiceRoute, Services, SettingField, SettingKind, ACCOUNT_USE, MAX_PACKAGE_BYTES,
+    AccountSpec, Action, Device, HookEvent, HookSpec, Manifest, ModelAuth, ModelProvider,
+    OAuthSpec, Permissions, PluginTool, ProviderKind, Release, ServiceProvider, ServiceRoute,
+    Services, SettingField, SettingKind, ACCOUNT_USE, FILES_READ, FILES_WRITE, MAX_PACKAGE_BYTES,
     MODEL_PROVIDER, STORAGE_LOCAL,
 };
 pub(crate) use workflow::plugin_http_client;

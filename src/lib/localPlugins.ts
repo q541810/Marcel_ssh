@@ -7,6 +7,8 @@ export const MODEL_PROVIDER_PERMISSION = 'model.provider';
 export const MODEL_KEY_UNAVAILABLE = '暂时无法读取插件密钥';
 export const ACCOUNT_USE = 'account.use';
 export const STORAGE_LOCAL = 'storage.local';
+export const FILES_READ = 'files.read';
+export const FILES_WRITE = 'files.write';
 export const pluginKeyPattern = /^[!-~]+$/;
 
 export interface OAuthSpec {
@@ -39,10 +41,50 @@ export interface SettingField {
   default: string | boolean;
 }
 
+export interface PluginTool {
+  id: string;
+  name: string;
+  description: string;
+  parameters: Record<string, unknown>;
+  op: number;
+}
+
+export type ProviderKind = 'memory' | 'webSearch' | 'webFetch' | 'imageGeneration';
+export const providerLabels: Record<ProviderKind, string> = {
+  memory: '长期记忆',
+  webSearch: '联网搜索',
+  webFetch: '网页获取',
+  imageGeneration: '图片生成',
+};
+
+export interface ServiceProvider {
+  kind: ProviderKind;
+  op: number;
+}
+
+export interface ProviderBinding {
+  kind: ProviderKind;
+  selection: string;
+  pluginId: string | null;
+  name: string | null;
+  /** 已选插件的修订为空表示选择失效。必须手动重选，不能用同名插件自动顶替。 */
+  revision: string | null;
+  changedAt: number;
+}
+
+export type HookEvent = 'userMessage' | 'beforeModel' | 'beforeTool' | 'afterTool' | 'taskFinished' | 'conversationEnd';
+export interface HookSpec {
+  event: HookEvent;
+  op: number;
+}
+
 export interface Services {
   accounts?: AccountSpec | null;
   routes: ServiceRoute[];
   settings: SettingField[];
+  tools?: PluginTool[];
+  providers?: ServiceProvider[];
+  hooks?: HookSpec[];
 }
 
 /** 账号原文凭据不会随列表返回，账号标识和别名只用于本机管理。 */
@@ -140,6 +182,22 @@ export function pluginActionOptions({ actions }: PluginManifest) {
 }
 
 export const routePermission = (route: ServiceRoute) => `network:${route.id}`;
+export const toolPermission = (tool: PluginTool) => `tool:${tool.id}`;
+export const providerPermission = (kind: ProviderKind) => `provider:${kind}`;
+export const hookPermission = (hook: HookSpec) => `hook:${hook.event}`;
+
+/** 旧包可能预留同名可选权限。只有实际声明的扩展才允许授权。 */
+export function supportsPluginFiles(services: Services) {
+  return !!(services.tools?.length ||
+    services.providers?.some(({ kind }) => kind === 'imageGeneration'));
+}
+
+export function canProvide(plugin: InstalledPlugin, kind: ProviderKind) {
+  const { manifest, grants } = plugin;
+  return !!(plugin.enabled && !plugin.problem && !plugin.needsRegrant && plugin.services &&
+    manifest.services?.providers?.some((item) => item.kind === kind) &&
+    grants.includes(providerPermission(kind)));
+}
 
 export function grantedRoutes(manifest: PluginManifest, grants: string[]) {
   return manifest.services?.routes.filter((route) => grants.includes(routePermission(route))) ?? [];
@@ -185,6 +243,17 @@ export interface PluginResult {
 
 export const listPlugins = () => invoke<InstalledPlugin[]>('plugin_list');
 
+// 桌面搜索可能在一轮渲染中同时打开记忆与插件设置。只合并这一轮的读取，
+// 下一次刷新即使上个请求未返回也必须读新清单，避免复用已撤销的授权。
+let settingsList: Promise<InstalledPlugin[]> | undefined;
+export function listSettingsPlugins() {
+  if (!settingsList) {
+    settingsList = listPlugins();
+    queueMicrotask(() => { settingsList = undefined; });
+  }
+  return settingsList;
+}
+
 // 桌面设置页会保留已挂载的模型分区。宿主确认写入后通知它重读，手动刷新时
 // 共享这一次读取的结果，避免再触发系统密钥链弹窗。通知不含凭据或草稿。
 const changes = new EventTarget();
@@ -203,6 +272,17 @@ function notifyChange<T>(result: T): T {
   changes.dispatchEvent(new Event('change'));
   return result;
 }
+
+export const pluginProviders = () => invoke<ProviderBinding[]>('plugin_providers');
+
+/** 只提交确认时看到的选择和插件修订。切换不隐式安装、启用或修改权限。 */
+export const pluginSelectProvider = (
+  kind: ProviderKind,
+  selection: string,
+  target: { id: string; revision: string } | null,
+) => invoke<ProviderBinding[]>('plugin_select_provider', {
+  kind, selection, target: target && { id: target.id, revision: target.revision },
+}).then(notifyChange);
 
 /** 手机的系统文件选择器可能无法按自定义扩展名筛选，原样保留 SAF URI。
  * 不在 WebView 读入或缓存插件字节，安装时宿主会重新读文件并核对摘要。 */

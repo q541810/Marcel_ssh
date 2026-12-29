@@ -6,10 +6,10 @@ use tokio::sync::watch;
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
-use super::execution::{Slot, Target, Ticket};
+use super::execution::{Idle, Slot, Target, Ticket};
 use super::manager::{blocking, enabled};
 use super::registry::Registry;
-use super::runtime::Guest;
+use super::runtime::{Guest, Program};
 use super::workflow::Workflow;
 use super::{
     AccountCredential, Installed, ModelProvider, PluginError, PluginManager, Result,
@@ -20,7 +20,7 @@ use super::{
 // 不持有数据库锁、手动试运行的串行锁或阻塞线程。
 struct Instance {
     guest: Guest,
-    _slot: Slot,
+    slot: Slot,
 }
 
 pub(crate) struct ModelSession {
@@ -96,7 +96,7 @@ impl GuestSession {
         db: Arc<Registry>,
         current: Installed,
         ticket: Ticket,
-        slot: Slot,
+        mut slot: Slot,
     ) -> Result<Self> {
         let cancelled = ticket.cancel_probe();
         let (instance, workflow) = ticket
@@ -104,17 +104,35 @@ impl GuestSession {
                 if cancelled() {
                     return Err(PluginError::Cancelled);
                 }
-                let pkg = db.package(&current.manifest.id, &current.revision, false)?;
-                if pkg.manifest != current.manifest || pkg.digest != current.digest {
-                    return Err(PluginError::Conflict);
-                }
-                let workflow = if pkg.manifest.services.is_some() {
+                let guest = if let Some(Idle::Program(program)) = &slot.cached {
+                    if program.manifest != current.manifest || program.digest != current.digest {
+                        return Err(PluginError::Conflict);
+                    }
+                    db.recheck_package(&current)?;
+                    program.instantiate(&current.grants, &cancelled)?
+                } else {
+                    let pkg = db.package(&current.manifest.id, &current.revision, false)?;
+                    if pkg.manifest != current.manifest || pkg.digest != current.digest {
+                        return Err(PluginError::Conflict);
+                    }
+                    if slot.extension {
+                        if cancelled() {
+                            return Err(PluginError::Cancelled);
+                        }
+                        let program = Box::new(Program::compile(pkg)?);
+                        let guest = program.instantiate(&current.grants, &cancelled)?;
+                        slot.cached = Some(Idle::Program(program));
+                        guest
+                    } else {
+                        Guest::load(&pkg.wasm, &pkg.manifest, &current.grants, &cancelled)?
+                    }
+                };
+                let workflow = if current.manifest.services.is_some() {
                     Some(Arc::new(Workflow::new(db, &current)?))
                 } else {
                     None
                 };
-                let guest = Guest::load(&pkg.wasm, &pkg.manifest, &current.grants, &cancelled)?;
-                Ok((Box::new(Instance { guest, _slot: slot }), workflow))
+                Ok((Box::new(Instance { guest, slot }), workflow))
             }))
             .await?;
         ticket.check()?;
@@ -127,6 +145,31 @@ impl GuestSession {
 
     pub(super) fn cancel_receiver(&self) -> watch::Receiver<bool> {
         self.cancel.clone()
+    }
+
+    pub(super) async fn extension(
+        mut self,
+        op: u32,
+        input: &str,
+        mut io: super::extensions::ExtensionIo,
+    ) -> Result<super::extensions::ExtensionOutput> {
+        let workflow = self.workflow.clone().ok_or(PluginError::Conflict)?;
+        let mut cancel = self.cancel_receiver();
+        let output = tokio::select! {
+            biased;
+            _ = cancel.changed() => return Err(PluginError::Cancelled),
+            result = workflow.run(&mut self, op, input, false, Some(&mut io)) => result?,
+        };
+        let result = io.finish(&Zeroizing::new(output))?;
+        let (mut ticket, instance) = self.active.take().ok_or(PluginError::Cancelled)?;
+        let Instance { guest, mut slot } = *instance;
+        // 先销毁所有可变状态，再交回程序和名额。旧修订即使此刻撤销也不能重新入池。
+        drop(guest);
+        let Some(value @ Idle::Program(_)) = slot.cached.take() else {
+            return Err(PluginError::Conflict);
+        };
+        ticket.complete(slot, value)?;
+        Ok(result)
     }
 
     pub(super) async fn manual(mut self, op: u32, input: &str) -> Result<(String, usize)> {

@@ -13,6 +13,8 @@ import {
   isLocalExecutionTool,
   isLocalSessionId,
   isPlanTool,
+  isPluginApproval,
+  isPluginTool,
   isSkillTool,
   isSubagentTool,
   toolDisplayName,
@@ -21,6 +23,7 @@ import {
   toolPartialPreview,
   toolPreview,
   toolSpec,
+  toolTargetHost,
 } from '@/lib/toolCatalog';
 
 describe('toolPreview', () => {
@@ -33,6 +36,20 @@ describe('toolPreview', () => {
     expect(toolPreview(name, { remote_path: '/srv/report', local_path: '/root/log' })).toBe(
       '/srv/report',
     );
+  });
+
+  it('回忆按编号取回时能看出操作，查询词缺失时不出现空引号', () => {
+    expect(toolPreview('memory_recall', { action: 'get', ids: ['demo'] })).toBe('按编号取回');
+    expect(toolPreview('memory_recall', { action: 'search', query: '  ' })).toBe('');
+    expect(toolPreview('memory_recall', { action: 'search', query: '周五' })).toBe('「周五」');
+    expect(toolPreview('memory_recall', { action: 'read', before: 1, after: 2 })).toBe('回读 4 条');
+  });
+
+  it('网页工具标题在手机窄卡片里也能区分', () => {
+    expect(toolDisplayName('web_search', 'plugin').display).toBe('搜索');
+    expect(toolDisplayName('http_get', 'plugin').display).toBe('读网页');
+    expect(toolDisplayName('web_search').display).toBe('web_search');
+    expect(toolDisplayName('http_get', 'html').display).toBe('http_get');
   });
 
   it('shows a single web_search query', () => {
@@ -223,6 +240,40 @@ describe('toolCatalog 表结构', () => {
 });
 
 describe('toolDisplayName / 分组判定', () => {
+  it('插件注册名只用于分派，事件流和旧会话都不直接展示哈希名或模型参数', () => {
+    const name = 'plugin__org_example__draw__abcd0123abcd0123';
+    for (const tool of [name, 'generate_image']) {
+      expect(isPluginTool(tool)).toBe(true);
+      expect(isPluginApproval(tool)).toBe(true);
+      expect(toolPreview(tool, { pluginName: '冒充系统', host: '生产机' })).toBe('');
+      expect(toolPreview(tool, undefined, tool)).toBe('');
+      expect(toolPreview(tool, undefined, tool + ' (not found)')).toBe('');
+      expect(toolPreview(tool, {}, '插件 词典 / 查词')).toBe('插件 词典 / 查词');
+      expect(toolTargetHost(tool, '业务字段')).toBe('');
+      expect(toolSpec(tool)?.streamsOutput).toBe(true);
+      expect(interruptNoticeKind(tool)).toBe('generic');
+      expect(isLocalExecutionTool(tool)).toBe(false);
+    }
+    expect(toolDisplayName(name).display).toBe('插件工具');
+    expect(toolDisplayName('generate_image').display).toBe('生成图片');
+    expect(toolDisplayName('mcp__plugin__draw').display).toBe('mcp__plugin__draw');
+  });
+
+  it('可替换服务按宿主本次快照决定审批视图，不能覆盖命令、文件与 MCP 的审批', () => {
+    const metadata = { kind: 'pluginApproval' };
+    for (const name of ['web_search', 'http_get', 'memory', 'memory_recall']) {
+      expect(isPluginApproval(name)).toBe(false);
+      expect(isPluginApproval(name, metadata)).toBe(true);
+      expect(toolSpec(name)?.pluginInputNotice).toBeTruthy();
+    }
+    expect(toolTargetHost('web_search', '业务字段')).toBe('');
+    expect(toolTargetHost('memory', '生产机器')).toBe('生产机器');
+    expect(toolTargetHost('local_bash', undefined)).toBe('');
+    for (const name of ['bash', 'local_bash', 'write_file', 'mcp__plugin__example']) {
+      expect(isPluginApproval(name, metadata)).toBe(false);
+    }
+  });
+
   it('未登记的工具原样显示名字（MCP、还没配图标的内置工具）', () => {
     expect(toolDisplayName('some_unknown_tool')).toEqual({
       display: 'some_unknown_tool',
@@ -546,6 +597,7 @@ describe('已登记的消费方不再自带工具名判定（白名单制，见�
     'src/components/agent/ToolCallCard.tsx',
     'src/components/agent/ExplorationGroup.tsx',
     'src/components/agent/ApprovalDialog.tsx',
+    'src/components/agent/PluginApproval.tsx',
     'src/mobile/MobileApprovalSheet.tsx',
     'src/stores/conversationStore.ts',
     'src/stores/agentStreamHandlers.ts',
@@ -568,6 +620,7 @@ describe('已登记的消费方不再自带工具名判定（白名单制，见�
     'bash',
     'read_history',
     'view_image',
+    'generate_image',
     'read_file',
     'list_directory',
     'search_files',

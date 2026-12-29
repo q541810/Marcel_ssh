@@ -440,14 +440,17 @@ async fn route_authentication_is_scoped_and_only_successful_json_reaches_the_gue
     let workflow = Workflow::new(manager.registry.clone(), &item).unwrap();
     let (_keep, rx) = watch::channel(false);
     let private = r#"{"route":"private","body":null}"#;
-    let result = workflow.http(object(private).unwrap(), &rx).await.unwrap();
+    let result = workflow
+        .http(object(private).unwrap(), &rx, None)
+        .await
+        .unwrap();
     let parsed: Value = serde_json::from_str(&result).unwrap();
     assert_eq!(
         parsed,
         json!({"response":{"route":"private","status":200,"body":{"value":"你🎉"}}})
     );
     let public = workflow
-        .http(object(r#"{"route":"public"}"#).unwrap(), &rx)
+        .http(object(r#"{"route":"public"}"#).unwrap(), &rx, None)
         .await
         .unwrap();
     assert_eq!(
@@ -465,7 +468,7 @@ async fn route_authentication_is_scoped_and_only_successful_json_reaches_the_gue
     ] {
         let step = private.replace("null", &body.to_string());
         let err = workflow
-            .http(object(&step).unwrap(), &rx)
+            .http(object(&step).unwrap(), &rx, None)
             .await
             .unwrap_err();
         let message = err.to_string();
@@ -532,4 +535,127 @@ async fn cancellation_and_revocation_interrupt_an_unanswered_request_before_the_
     )
     .await;
     assert!(!fresh.services.unwrap().has_data);
+}
+
+// 令牌刷新时，另一份 Marcel 选择了「不使用」。不能等到回包才拒绝，
+// /private 一旦收到请求可能已经产生了费用。
+#[tokio::test]
+async fn provider_switched_during_refresh_cannot_send_json_or_file_requests() {
+    use crate::plugins::{accounts::AccountEdit, oauth::Tokens, ExtensionCall, ProviderKind};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let transfer = r#"{"transfer":{"route":"private","body":null,"output":{"name":"reply.txt"}}}"#;
+    for step in [PRIVATE, transfer] {
+        let dir = tempfile::tempdir().unwrap();
+        let manager = PluginManager::new(dir.path());
+        let other = PluginManager::new(dir.path());
+        let kind = ProviderKind::ImageGeneration;
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let calls = Arc::new(AtomicUsize::new(0));
+        let counter = calls.clone();
+        let router = Router::new()
+            .route(
+                "/token",
+                post(move || async move {
+                    let selected = other.provider_binding(kind).await.unwrap();
+                    assert_eq!(selected.plugin_id.as_deref(), Some(ID));
+                    other
+                        .select_provider(kind, selected.selection, None)
+                        .await
+                        .unwrap();
+                    json!({"access_token":"synthetic-rotated","expires_in":3600}).to_string()
+                }),
+            )
+            .route(
+                "/private",
+                post(move || async move {
+                    counter.fetch_add(1, Ordering::SeqCst);
+                    "{}"
+                }),
+            );
+        let task = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        let code = script(&[step, r#"{"result":{"text":"ok"}}"#]);
+        let grants = [
+            "account.use",
+            "network:private",
+            "provider:imageGeneration",
+            "files.write",
+        ];
+        let package = bundle_with(ID, "1.0.0", &code, |m| {
+            m["api"] = json!("^2.3");
+            m["permissions"] = json!({"required":grants,"optional":[]});
+            m["services"] = json!({
+                "accounts":{"oauth":{
+                    "authorizationEndpoint":format!("{base}/authorize"),
+                    "tokenEndpoint":format!("{base}/token"),
+                    "clientId":"public-client","scopes":["draw"]
+                }},
+                "routes":[{"id":"private","name":"生成","endpoint":format!("{base}/private"),
+                    "method":"POST","useAccount":true}],
+                "providers":[{"kind":"imageGeneration","op":2}]
+            });
+        });
+        let digest = crate::plugins::package::digest(&package);
+        let item = manager
+            .install(
+                async { Ok(package) },
+                digest,
+                None,
+                grants.into_iter().map(str::to_owned).collect(),
+                "install".into(),
+            )
+            .await
+            .unwrap();
+        let ticket = manager.execution.start("login".into(), None).unwrap();
+        let signed = manager
+            .registry
+            .edit_account(
+                ID,
+                &item.revision,
+                ticket,
+                AccountEdit::Login {
+                    label: "测试".into(),
+                    tokens: Tokens {
+                        access: Zeroizing::new(KEY.into()),
+                        refresh: Some(Zeroizing::new("synthetic-refresh".into())),
+                        expires_at: Some(1),
+                    },
+                },
+            )
+            .unwrap();
+
+        // 用户主动重选后使用已刷新的令牌，只有新的调用能到达端点。
+        for first in [true, false] {
+            let current = manager.provider_binding(kind).await.unwrap();
+            assert!(current.plugin_id.is_none());
+            let selected = manager
+                .select_provider(kind, current.selection, Some((&signed).into()))
+                .await
+                .unwrap()
+                .into_iter()
+                .find(|binding| binding.kind == kind)
+                .unwrap();
+            let result = timeout(
+                Duration::from_secs(10),
+                manager.invoke_extension(
+                    &selected.target().unwrap(),
+                    ExtensionCall::Provider(kind),
+                    json!({"prompt":"test"}),
+                    Default::default(),
+                ),
+            )
+            .await
+            .unwrap();
+            if first {
+                assert!(matches!(result, Err(PluginError::Conflict)), "{step}");
+                assert_eq!(calls.load(Ordering::SeqCst), 0, "{step}");
+            } else {
+                assert_eq!(result.unwrap().result["text"], "ok");
+                assert_eq!(calls.load(Ordering::SeqCst), 1);
+            }
+        }
+        task.abort();
+        let _ = task.await;
+    }
 }

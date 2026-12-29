@@ -361,6 +361,7 @@ async fn only_a_rejected_current_key_can_be_replaced_with_the_same_alias() {
                 key: "fixture".into(),
                 value: "cache".into(),
             },
+            None,
             &|| false,
         )
         .unwrap();

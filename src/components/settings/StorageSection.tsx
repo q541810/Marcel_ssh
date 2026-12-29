@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useId, useState, type ComponentType, type ReactNode } from 'react';
+import { useCallback, useEffect, useId, useRef, useState, type ComponentType, type ReactNode } from 'react';
 import { ChevronRight, FolderOpen, RefreshCw } from 'lucide-react';
 import Button from '@/components/ui/Button';
 import Reveal from '@/components/ui/Reveal';
@@ -6,6 +6,7 @@ import { usePrivacyMode } from '@/hooks/usePrivacyMode';
 import { APP_NAME } from '@/lib/constants';
 import { getErrorMessage } from '@/lib/errors';
 import { formatSize } from '@/lib/sftp-helpers';
+import { onPluginArtifactRemoved } from '@/lib/pluginArtifacts';
 import {
   deviceStorageUsage,
   revealLocalPath,
@@ -16,10 +17,12 @@ import {
 import type { SettingsPageId } from '@/lib/settingsCatalog';
 import { MobileSettingRow } from '@/mobile/settings/MobileSettingRow';
 import { Card, SettingItem } from './helpers';
+import PluginArtifactManager from './PluginArtifactManager';
 
 const groups = {
   chat: ['聊天记录', 'bg-indigo-500'],
   attachments: ['图片附件', 'bg-sky-500'],
+  pluginArtifacts: ['插件附件', 'bg-violet-500'],
   memory: ['长期记忆', 'bg-emerald-500'],
   linux: ['本机 Linux', 'bg-amber-500'],
   other: ['其他', 'bg-fg-tertiary/60'],
@@ -29,6 +32,7 @@ type Category = Exclude<keyof StorageUsage, 'partial' | 'folders' | 'linuxStatus
 const categories = {
   conversations: ['聊天记录', 'chat'],
   images: ['图片附件', 'attachments'],
+  pluginArtifacts: ['本机插件附件', 'pluginArtifacts'],
   memory: ['长期记忆', 'memory'],
   previews: ['SFTP 预览缓存', 'other'],
   sync: ['同步数据', 'other'],
@@ -157,6 +161,7 @@ function summarize(usage: StorageUsage) {
     .sort((a, b) => usage[b] - usage[a]);
   const segments = (Object.keys(groups) as (keyof typeof groups)[])
     .filter((group) => group !== 'linux' || usage.linux > 0)
+    .filter((group) => group !== 'pluginArtifacts' || usage.pluginArtifacts > 0)
     .map((group) => {
       const [label, color] = groups[group];
       const bytes = rows.reduce((sum, key) => (categories[key][1] === group ? sum + usage[key] : sum), 0);
@@ -184,6 +189,9 @@ function UsageChart({
     updates: ['查看更新', 'about'],
   };
   if (!stats.total) return null;
+  const columns = stats.segments.length === 6
+    ? '@xl:grid-cols-3 @3xl:grid-cols-6'
+    : stats.segments.length === 5 ? '@xl:grid-cols-5' : '@xl:grid-cols-4';
   return (
     <>
       <div aria-hidden className="mt-3 flex h-2 overflow-hidden rounded-full bg-fill">
@@ -192,7 +200,7 @@ function UsageChart({
         ))}
       </div>
       <dl
-        className={`mt-3 grid grid-cols-2 gap-x-5 gap-y-2 text-meta ${usage.linux > 0 ? '@xl:grid-cols-5' : '@xl:grid-cols-4'}`}
+        className={`mt-3 grid grid-cols-2 gap-x-5 gap-y-2 text-meta ${columns}`}
       >
         {stats.segments.map(({ label, color, bytes }) => (
           <div key={label} className="flex flex-wrap items-center gap-x-2">
@@ -263,33 +271,47 @@ export function StorageSection({ History, onNavigate, desktop = false, active = 
   const [usage, setUsage] = useState<StorageUsage>();
   const [busy, setBusy] = useState(true);
   const [history, setHistory] = useState(false);
+  const [artifacts, setArtifacts] = useState(false);
   const [message, setMessage] = useState('');
   const [error, setError] = useState('');
+  const lastScan = useRef(0);
+  const cleaning = useRef<Promise<void> | null>(null);
   const refresh = useCallback(async (clean = false) => {
+    const scan = ++lastScan.current;
     setBusy(true);
     setError('');
     setMessage('');
     try {
-      if (clean) await sftpPreviewCleanup();
+      // 清缓存期间也可能收到附件删除通知。共用清理任务，最后触发的扫描接管反馈。
+      if (clean && !cleaning.current) {
+        cleaning.current = sftpPreviewCleanup().finally(() => { cleaning.current = null; });
+      }
+      const cleanup = cleaning.current;
+      if (cleanup) await cleanup;
+      if (lastScan.current !== scan) return;
       const next = await deviceStorageUsage();
+      if (lastScan.current !== scan) return;
       setUsage(next);
-      if (clean)
+      if (cleanup)
         setMessage(
           next.previews || next.partial ? '部分文件可能仍在使用，请稍后刷新查看。' : '预览缓存已清理',
         );
     } catch (err) {
-      setError(getErrorMessage(err));
+      if (lastScan.current === scan) setError(getErrorMessage(err));
     } finally {
-      setBusy(false);
+      if (lastScan.current === scan) setBusy(false);
     }
   }, []);
 
   // 桌面搜索会挂载全部设置行来登记关键词。只在本分区可见时扫描本机文件。
   useEffect(() => {
-    if (active) void refresh();
+    if (!active) return;
+    void refresh();
+    return onPluginArtifactRemoved(() => void refresh());
   }, [active, refresh]);
 
   const size = desktop ? 'md' : 'lg';
+  const artifactSize = usage?.pluginArtifacts;
   const stats = usage && summarize(usage);
   const total = stats
     ? `${APP_NAME} 已使用 ${formatSize(stats.total)}`
@@ -354,6 +376,16 @@ export function StorageSection({ History, onNavigate, desktop = false, active = 
         </StorageRow>
         <StorageRow
           desktop={desktop}
+          id="storage-plugin-artifacts"
+          label="本机插件附件"
+          description={`${artifactSize != null ? `占用 ${formatSize(artifactSize)}。` : ''}删除对话或卸载插件后，附件仍保留在本机。`}
+        >
+          <Button variant="secondary" size={size} aria-haspopup="dialog" onClick={() => setArtifacts(true)}>
+            管理附件
+          </Button>
+        </StorageRow>
+        <StorageRow
+          desktop={desktop}
           id="storage-preview-cache"
           label="SFTP 预览缓存"
           description={message || previewHint(usage)}
@@ -371,6 +403,9 @@ export function StorageSection({ History, onNavigate, desktop = false, active = 
       </StorageGroup>
 
       {usage && <FolderList folders={usage.folders} desktop={desktop} />}
+      {active && (
+        <PluginArtifactManager desktop={desktop} open={artifacts} onClose={() => setArtifacts(false)} />
+      )}
       {active && (
         <History
           open={history}

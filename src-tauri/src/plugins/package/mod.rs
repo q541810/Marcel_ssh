@@ -1,8 +1,12 @@
 //! 安装、重启和更新共用同一份清单约束。包解析不执行插件，实际 WASM
 //! 的导入、导出和资源需求还须由 runtime 复核。
 mod archive;
+mod extensions;
+mod parameters;
 mod services;
 
+#[cfg(test)]
+mod extension_tests;
 #[cfg(test)]
 mod service_tests;
 #[cfg(test)]
@@ -16,10 +20,14 @@ use serde::{Deserialize, Serialize};
 use crate::plugins::{PluginError, Result};
 
 pub use archive::{digest, parse, Package, MAX_PACKAGE_BYTES};
+pub use extensions::{
+    HookEvent, HookSpec, PluginTool, ProviderKind, ServiceProvider, FILES_READ, FILES_WRITE,
+};
+pub(super) use parameters::read as read_unique_value;
 pub(crate) use services::valid_account_header;
 pub use services::{AccountSpec, OAuthSpec, ServiceRoute, Services, SettingField, SettingKind};
 
-pub const API_VERSION: &str = "2.2.0";
+pub const API_VERSION: &str = "2.3.0";
 pub const HOST_INFO: &str = "host.info";
 pub const MODEL_PROVIDER: &str = "model.provider";
 pub const ACCOUNT_USE: &str = "account.use";
@@ -160,10 +168,13 @@ fn safe_text(text: &str, multiline: bool) -> bool {
 }
 
 pub(crate) fn label(text: &str) -> bool {
-    safe_text(text, false)
-        && text.chars().any(|c| {
-            !c.is_whitespace() && !matches!(c, '\u{200c}' | '\u{200d}' | '\u{fe00}'..='\u{fe0f}')
-        })
+    safe_text(text, false) && has_visible_text(text)
+}
+
+fn has_visible_text(text: &str) -> bool {
+    text.chars().any(|c| {
+        !c.is_whitespace() && !matches!(c, '\u{200c}' | '\u{200d}' | '\u{fe00}'..='\u{fe0f}')
+    })
 }
 
 impl Manifest {
@@ -207,12 +218,18 @@ impl Manifest {
         }
         let version =
             Version::parse(&self.version).map_err(|_| invalid("插件版本须使用完整的语义版本号"))?;
-        target.check_versions(
-            &self.api,
-            self.app.as_deref(),
-            self.model_provider.is_some(),
-            self.services.is_some(),
-        )?;
+        // 索引中的 api 可能宽至 ^2，仍需按实际声明筛掉缺少相应能力的宿主。
+        let extensions = self.services.as_ref().filter(|s| s.has_extensions());
+        let minimum = if extensions.is_some() {
+            Version::new(2, 3, 0)
+        } else if self.services.is_some() {
+            Version::new(2, 2, 0)
+        } else if self.model_provider.is_some() {
+            Version::new(2, 1, 0)
+        } else {
+            Version::new(2, 0, 0)
+        };
+        target.check_versions(&self.api, self.app.as_deref(), minimum)?;
         if self.module_sha256.len() != 64
             || !self
                 .module_sha256
@@ -251,16 +268,21 @@ impl Manifest {
             ));
         }
         let (mut ids, mut ops) = (HashSet::new(), HashSet::new());
-        if (self.actions.is_empty() && self.model_provider.is_none())
-            || self.actions.iter().any(|action| {
-                !identifier(&action.id)
-                    || !label(&action.name)
-                    || !ids.insert(&action.id)
-                    || action.op == 0
-                    || !ops.insert(action.op)
-            })
-        {
-            return Err(invalid("请提供有效操作或模型服务，操作标识和编号不能重复"));
+        if self.actions.is_empty() && self.model_provider.is_none() && extensions.is_none() {
+            return Err(invalid(
+                "插件须提供手动操作、模型服务、工具、服务提供方或钩子",
+            ));
+        }
+        if self.actions.iter().any(|action| {
+            !identifier(&action.id)
+                || !label(&action.name)
+                || !ids.insert(&action.id)
+                || action.op == 0
+                || !ops.insert(action.op)
+        }) {
+            return Err(invalid(
+                "请检查手动操作的名称、标识和编号，标识和编号不能重复",
+            ));
         }
         if let Some(model) = &self.model_provider {
             if !valid_model_endpoint(&model.endpoint) {
@@ -283,6 +305,9 @@ impl Manifest {
             )));
         }
         self.check_services()?;
+        if let Some(services) = extensions {
+            services.check_extensions(&self.permissions, &mut ops)?;
+        }
 
         if self.runtime != "wasm32-wasip1" {
             return Err(incompatible(
@@ -308,7 +333,7 @@ impl Manifest {
 }
 
 impl Permissions {
-    /// 绑定特定声明的权限只能出现在必需列表，缺少声明时不能申请。
+    /// 模型和账号权限只能出现在必需列表，缺少相应声明时不能申请。
     fn matches_declaration(&self, name: &str, declared: bool) -> bool {
         self.required.iter().any(|p| p == name) == declared
             && !self.optional.iter().any(|p| p == name)
@@ -342,6 +367,11 @@ impl Device<'static> {
             ACCOUNT_USE,
             STORAGE_LOCAL,
             NETWORK_ALL,
+            extensions::TOOL_ALL,
+            extensions::PROVIDER_ALL,
+            extensions::HOOK_ALL,
+            FILES_READ,
+            FILES_WRITE,
         ],
     };
 }
@@ -354,27 +384,24 @@ impl Device<'_> {
         {
             return false;
         }
+        if let Some(group) = extensions::permission_group(key) {
+            return manifest
+                .services
+                .as_ref()
+                .is_some_and(Services::has_extensions)
+                && (self.permissions.contains(&key) || self.permissions.contains(&group));
+        }
         self.permissions.contains(&key)
             || (key.starts_with(NETWORK_PREFIX) && self.permissions.contains(&NETWORK_ALL))
     }
 
-    fn check_versions(
-        self,
-        api: &str,
-        app: Option<&str>,
-        provider: bool,
-        services: bool,
-    ) -> Result<()> {
+    fn check_versions(self, api: &str, app: Option<&str>, minimum: Version) -> Result<VersionReq> {
         let api = VersionReq::parse(api).map_err(|_| invalid("插件接口版本范围无效"))?;
         let app = app
             .map(VersionReq::parse)
             .transpose()
             .map_err(|_| invalid("应用版本范围无效"))?;
-        if !Version::parse(self.api).is_ok_and(|v| {
-            api.matches(&v)
-                && (!provider || v >= Version::new(2, 1, 0))
-                && (!services || v >= Version::new(2, 2, 0))
-        }) {
+        if !Version::parse(self.api).is_ok_and(|v| api.matches(&v) && v >= minimum) {
             return Err(incompatible(&format!(
                 "插件与当前接口 {} 不兼容，请检查 Marcel 更新或选择兼容的插件版本",
                 self.api
@@ -386,7 +413,7 @@ impl Device<'_> {
                 self.app
             )));
         }
-        Ok(())
+        Ok(api)
     }
 
     /// 自动选择稳定版。过滤后先按版本优先级，再倾向只为当前平台提供的包。

@@ -100,9 +100,9 @@ export const SETTINGS_PAGES: readonly SettingsPage[] = [
   {
     id: 'storage',
     title: '设备存储',
-    description: '空间占用、聊天记录管理与缓存清理',
+    description: '空间占用、聊天记录管理、插件附件与缓存清理',
     group: 'app',
-    aliases: ['存储空间', '空间占用', '存储位置', '文件夹', '本地文件', '清理缓存', '磁盘占用'],
+    aliases: ['存储空间', '空间占用', '存储位置', '文件夹', '本地文件', '清理缓存', '磁盘占用', '本机插件附件', '管理附件'],
   },
   {
     id: 'about',

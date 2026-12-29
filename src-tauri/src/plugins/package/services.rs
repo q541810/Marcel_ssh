@@ -6,8 +6,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 use super::{
-    identifier, invalid, label, valid_model_endpoint, Manifest, ModelAuth, PluginError, Result,
-    ACCOUNT_USE, NETWORK_PREFIX,
+    identifier, invalid, label, valid_model_endpoint, HookSpec, Manifest, ModelAuth, PluginError,
+    PluginTool, Result, ServiceProvider, ACCOUNT_USE, NETWORK_PREFIX,
 };
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -19,6 +19,13 @@ pub struct Services {
     pub routes: Vec<ServiceRoute>,
     #[serde(default)]
     pub settings: Vec<SettingField>,
+    // 空数组不写回旧版的本机清单，否则 2.2 回读时会因未知字段停用原包。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tools: Vec<PluginTool>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub providers: Vec<ServiceProvider>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub hooks: Vec<HookSpec>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -114,6 +121,7 @@ impl Services {
     /// 原始清单中的嵌套字段也必须有名字，缺省值只能由省略该字段触发。
     pub(super) fn named_fields(json: &Value) -> bool {
         json.is_object()
+            && Self::extension_fields_named(json)
             && json
                 .get("accounts")
                 .is_none_or(|a| a.is_object() && a.get("oauth").is_none_or(Value::is_object))
@@ -236,7 +244,7 @@ impl Manifest {
     }
 
     /// 下载前检查默认设置和必需授权，保存和启用时再核对用户实际选择。
-    /// 空文本和空对象编码后都是两个字节。有账号时须能装下一个本机 UUID。
+    /// 有账号时须能装下一个本机 UUID。工具调用还必须有 arguments 对象。
     pub(in crate::plugins) fn check_settings_size(
         &self,
         settings: &Map<String, Value>,
@@ -249,8 +257,19 @@ impl Manifest {
             .accounts
             .as_ref()
             .map(|_| uuid::Uuid::nil().to_string());
+        // 使用已授权入口中最长的最低协议开销。手动操作的空文本与其他服务的
+        // 空对象都只占两个字节。实际参数和附件仍由执行时按完整输入复核。
+        let body = if services
+            .tools
+            .iter()
+            .any(|tool| grants.contains(&tool.permission()))
+        {
+            serde_json::json!({"arguments": {}})
+        } else {
+            Value::Object(Map::new())
+        };
         let input =
-            crate::plugins::workflow::initial_input(settings, account_id.as_deref(), grants, "")?;
+            crate::plugins::workflow::initial_input(settings, account_id.as_deref(), grants, body)?;
         if input.len() > self.buffer_bytes as usize {
             return Err(PluginError::Limit(format!(
                 "插件缓冲区过小，当前设置和授权至少需要 {} 字节",

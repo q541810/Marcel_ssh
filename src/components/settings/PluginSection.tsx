@@ -6,18 +6,22 @@ import {
   activePluginAccount,
   canConfigureServices,
   choosePlugin,
+  hookPermission,
   inspectPlugin,
   isModelPluginEnabled,
-  listPlugins,
+  listSettingsPlugins,
   MODEL_KEY_UNAVAILABLE,
   pluginAccountIssue,
+  providerLabels,
   publishPluginList,
+  toolPermission,
   type InstalledPlugin,
 } from '@/lib/localPlugins';
 import { getSettingsPage } from '@/lib/settingsCatalog';
 import { MobileSettingRow } from '@/mobile/settings/MobileSettingRow';
 import { Card, SettingItem } from './helpers';
 import { PluginDialog, type PluginControls, type PluginView } from './PluginDialog';
+import { PluginProviderPicker } from './PluginProviderPicker';
 import { usePluginRequest } from './usePluginRequest';
 
 type Props = PluginControls & {
@@ -41,6 +45,7 @@ export function PluginSection({ desktop = false, active = true, keepAlive = fals
 
   useEffect(() => {
     if (!active) {
+      setLoading(true);
       setSession(null);
       setOpen(false);
       setError('');
@@ -52,7 +57,7 @@ export function PluginSection({ desktop = false, active = true, keepAlive = fals
     setLoading(true);
     setPicking(false);
     setOpen(false);
-    listPlugins()
+    listSettingsPlugins()
       .then((items) => {
         if (token.signal.aborted) return;
         setPlugins(items);
@@ -98,6 +103,11 @@ export function PluginSection({ desktop = false, active = true, keepAlive = fals
   };
 
   const locked = loading || picking || open || inspect.busy;
+  const onConflict = (message: string) => {
+    setOpen(false);
+    setError(message);
+    setRefresh((n) => n + 1);
+  };
   const hasUnreadableKey = plugins.some((plugin) => plugin.modelKeyUnavailable);
   const size = desktop ? 'md' : 'sm';
   const importButton = inspect.busy ? (
@@ -167,6 +177,12 @@ export function PluginSection({ desktop = false, active = true, keepAlive = fals
         const configurable = canConfigureServices(plugin);
         const account = configurable && activePluginAccount(plugin);
         const issue = configurable && pluginAccountIssue(plugin);
+        const tools = manifest.services?.tools;
+        const hooks = manifest.services?.hooks;
+        const providers = manifest.services?.providers;
+        const authorized = enabled && !problem && !plugin.needsRegrant && !!plugin.services;
+        const toolCount = authorized ? tools?.filter((item) => plugin.grants.includes(toolPermission(item))).length : 0;
+        const hookCount = authorized ? hooks?.filter((item) => plugin.grants.includes(hookPermission(item))).length : 0;
         return (
           <div key={manifest.id} className="flex flex-wrap items-center gap-3 py-3">
             <div className="min-w-0 flex-1 basis-32 wrap-anywhere">
@@ -177,6 +193,20 @@ export function PluginSection({ desktop = false, active = true, keepAlive = fals
                 {plugin.needsRegrant ? '待授权' : problem ? '不可用' : enabled ? '已启用' : '已停用'} · <bdi>{manifest.id}</bdi>
               </p>
               {problem && <p className="mt-1 text-meta text-red-500">{problem}</p>}
+              {!!tools?.length && (
+                <p className="mt-1 text-meta text-fg-secondary">
+                  Agent 工具 · 已授权 {toolCount}/{tools.length}
+                  {!toolCount && authorized && '，可在「管理」中授权。'}
+                </p>
+              )}
+              {!!hooks?.length && (
+                <p className="mt-1 text-meta text-fg-secondary">自动运行 · 已授权 {hookCount}/{hooks.length} 个事件</p>
+              )}
+              {!!providers?.length && (
+                <p className="mt-1 text-meta text-fg-secondary">
+                  可在下方「服务提供方」中管理{providers.map(({ kind }) => providerLabels[kind]).join('、')}。
+                </p>
+              )}
               {issue ? (
                 <p className="mt-1 text-meta text-amber-500">{issue}。</p>
               ) : account ? (
@@ -227,6 +257,13 @@ export function PluginSection({ desktop = false, active = true, keepAlive = fals
           </div>
         );
       })}
+      <PluginProviderPicker
+        Picker={Picker}
+        plugins={plugins}
+        active={active && !loading}
+        disabled={locked}
+        onConflict={onConflict}
+      />
     </>
   );
 
@@ -239,7 +276,8 @@ export function PluginSection({ desktop = false, active = true, keepAlive = fals
             sectionId="settings-plugins"
             label="从文件安装"
             description={description}
-            keywords={['本机插件', 'WASM', 'WebAssembly', 'plugin', '授权', '回退', '试运行', '模型插件', '模型密钥', '插件设置', '插件账号', 'OAuth']}
+            keywords={['本机插件', 'WASM', 'WebAssembly', 'plugin', '授权', '回退', '试运行', '模型插件', '模型密钥', '插件设置', '插件账号', 'OAuth',
+              'Agent 工具', '服务提供方', '生图', '自动运行', 'Hooks', ...Object.values(providerLabels)]}
             density="compact"
           >
             {importButton}
@@ -286,11 +324,7 @@ export function PluginSection({ desktop = false, active = true, keepAlive = fals
             setNotice(message);
             setOpen(false);
           }}
-          onConflict={(message) => {
-            setOpen(false);
-            setError(message);
-            setRefresh((n) => n + 1);
-          }}
+          onConflict={onConflict}
         />
       )}
     </>

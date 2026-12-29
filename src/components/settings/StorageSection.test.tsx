@@ -18,6 +18,7 @@ vi.mock('@/hooks/usePrivacyMode', () => ({ usePrivacyMode: privacy }));
 
 const sample: StorageUsage = {
   images: 2048,
+  pluginArtifacts: 0,
   conversations: 1024,
   previews: 1024,
   memory: 0,
@@ -120,7 +121,7 @@ describe('设备存储', () => {
 
   it('桌面搜索登记管理项，隐藏时不扫描文件', async () => {
     await render(true, false);
-    expect(host.querySelector('output')?.textContent).toBe('聊天记录管理,SFTP 预览缓存');
+    expect(host.querySelector('output')?.textContent).toBe('聊天记录管理,本机插件附件,SFTP 预览缓存');
     expect(deviceStorageUsage).not.toHaveBeenCalled();
   });
 
@@ -143,6 +144,7 @@ describe('设备存储', () => {
   });
 
   it('清理预览后重新统计', async () => {
+    vi.mocked(sftpPreviewCleanup).mockResolvedValueOnce(undefined);
     vi.mocked(deviceStorageUsage)
       .mockResolvedValueOnce(sample)
       .mockResolvedValueOnce({ ...sample, previews: 0 });
@@ -181,6 +183,20 @@ describe('设备存储', () => {
     expect(linux?.nextElementSibling?.textContent).toBe('8.0 KB');
     await click('占用明细');
     expect(host.querySelector('li')?.textContent).toContain('本机 Linux 环境');
+  });
+
+  it.each([true, false])('插件附件与聊天图片各算一次，删除对话不等于清空附件（桌面 %s）', async (desktop) => {
+    vi.mocked(deviceStorageUsage).mockResolvedValue({ ...sample, pluginArtifacts: 3072, linux: 8192 });
+    await render(desktop);
+    expect(host.textContent).toContain('已使用 15.0 KB');
+    expect(host.textContent).toContain('占用 3.0 KB。删除对话或卸载插件后，附件仍保留在本机');
+    expect(button('管理附件')).toBeDefined();
+    const amounts = Object.fromEntries(Array.from(host.querySelectorAll('dt'))
+      .map((dt) => [dt.textContent, dt.nextElementSibling?.textContent]));
+    expect(amounts['图片附件']).toBe('2.0 KB');
+    expect(amounts['插件附件']).toBe('3.0 KB');
+    await click('占用明细');
+    expect(host.querySelector('ul')?.textContent).toContain('本机插件附件3.0 KB');
   });
 
   it('旧组件标注上次统计值，连接失败后仍显示本体用量', async () => {

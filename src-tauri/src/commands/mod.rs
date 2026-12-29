@@ -15,6 +15,7 @@ pub mod mcp;
 /// 桌面与 Android 共用（Android 只有 HTTP 接入，stdio 配置不提供）。
 pub mod mcp_server;
 pub mod memory;
+pub mod plugin_files;
 pub mod plugins;
 pub mod port_forward;
 pub mod quick_command;

@@ -11,7 +11,10 @@ use tokio::time::Instant;
 
 use crate::cancel::{CancellationRegistry, Registration};
 
-use super::{runtime::Guest, PluginError, Result};
+use super::{
+    runtime::{Guest, Program},
+    PluginError, Result,
+};
 
 const IDLE: Duration = Duration::from_secs(60);
 // 资源预算针对同时在内存中的实例，不限制用户安装或启用的插件个数。
@@ -23,9 +26,15 @@ pub(super) struct Target {
     pub revision: String,
 }
 
+// 旧版手动操作可以跨调用保存临时状态。扩展只能留下不含实例的程序。
+pub(super) enum Idle {
+    Manual(Box<Guest>),
+    Program(Box<Program>),
+}
+
 struct Cached {
     key: Target,
-    guest: Guest,
+    value: Idle,
     since: Instant,
 }
 
@@ -37,6 +46,8 @@ struct State {
     checked_out: usize,
     idle: VecDeque<Cached>,
     reaping: bool,
+    #[cfg(test)]
+    program_hits: usize,
 }
 
 struct Pending {
@@ -55,7 +66,8 @@ pub(super) struct Execution {
 pub(super) struct Slot {
     _permit: OwnedSemaphorePermit,
     owner: Option<Arc<Execution>>,
-    pub cached: Option<Guest>,
+    pub cached: Option<Idle>,
+    pub extension: bool,
 }
 
 impl Drop for Slot {
@@ -137,6 +149,14 @@ impl Execution {
     }
 
     pub async fn reserve(self: &Arc<Self>, key: Option<&Target>) -> Result<Slot> {
+        self.checkout(key, false).await
+    }
+
+    pub async fn reserve_extension(self: &Arc<Self>, key: &Target) -> Result<Slot> {
+        self.checkout(Some(key), true).await
+    }
+
+    async fn checkout(self: &Arc<Self>, key: Option<&Target>, extension: bool) -> Result<Slot> {
         let permit = self
             .capacity
             .clone()
@@ -150,9 +170,17 @@ impl Execution {
         let cached = state
             .idle
             .iter()
-            .position(|v| Some(&v.key) == key && v.since.elapsed() < IDLE)
+            .position(|v| {
+                Some(&v.key) == key
+                    && matches!(v.value, Idle::Program(_)) == extension
+                    && v.since.elapsed() < IDLE
+            })
             .and_then(|i| state.idle.remove(i))
-            .map(|v| v.guest);
+            .map(|v| v.value);
+        #[cfg(test)]
+        if matches!(cached, Some(Idle::Program(_))) {
+            state.program_hits += 1;
+        }
         // 即将加载的新实例优先占用名额，先回收最久没用的空闲实例。
         // 不能用信号量剩余数：并发调用可能已领名额、还没进这把锁取走自己的实例。
         state.checked_out += 1;
@@ -161,6 +189,7 @@ impl Execution {
         Ok(Slot {
             _permit: permit,
             cached,
+            extension,
             owner: Some(self.clone()),
         })
     }
@@ -187,7 +216,27 @@ impl Execution {
     #[cfg(test)]
     pub fn counts(&self) -> (usize, usize) {
         let state = self.state.lock();
-        (state.requests.len(), state.idle.len())
+        let guests = state
+            .idle
+            .iter()
+            .filter(|v| matches!(v.value, Idle::Manual(_)))
+            .count();
+        (state.requests.len(), guests)
+    }
+
+    #[cfg(test)]
+    pub fn program_hits(&self) -> usize {
+        self.state.lock().program_hits
+    }
+
+    #[cfg(test)]
+    pub fn idle_programs(&self) -> usize {
+        self.state
+            .lock()
+            .idle
+            .iter()
+            .filter(|v| matches!(v.value, Idle::Program(_)))
+            .count()
     }
 }
 
@@ -250,18 +299,25 @@ impl Ticket {
         }
     }
 
-    /// 成功才能交还实例。取消、异常、中断或掉出作用域均销毁这次实例。
-    pub fn complete(&mut self, key: Target, guest: Guest, mut slot: Slot) -> Result<()> {
+    /// 取消、异常、中断或掉出作用域都不能把内容送回缓存。
+    // 提前返回时也要先释放 value，再释放名额。形参按逆序析构。
+    pub fn complete(&mut self, mut slot: Slot, value: Idle) -> Result<()> {
         let mut state = self.owner.state.lock();
         self.check()?;
-        state.requests.remove(&self.id);
+        let key = state
+            .requests
+            .remove(&self.id)
+            .and_then(|request| request.target)
+            .ok_or(PluginError::Conflict)?;
         self.finished = true;
+        // 同一修订可并行运行多项扩展，结束后至多留一份程序。
+        state.idle.retain(|v| v.key != key);
         // 与交还实例同步归还计数，出错路径由 Slot::drop 兜底。
         state.checked_out -= 1;
         slot.owner = None;
         state.idle.push_front(Cached {
             key,
-            guest,
+            value,
             since: Instant::now(),
         });
         if !state.reaping {

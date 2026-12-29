@@ -2,7 +2,7 @@
 import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { invoke } from '@tauri-apps/api/core';
+import type { invoke } from '@tauri-apps/api/core';
 import { open } from '@tauri-apps/plugin-dialog';
 import Modal from '@/components/ui/Modal';
 import Select from '@/components/ui/Select';
@@ -18,11 +18,18 @@ import {
   type InstalledPlugin,
   type PluginManifest,
   type PluginResult,
+  type ProviderBinding,
 } from '@/lib/localPlugins';
 import { PluginSection } from './PluginSection';
 import { SearchRegistryProvider, useSearchRegistry } from './helpers';
 
-vi.mock('@tauri-apps/api/core', () => ({ invoke: vi.fn() }));
+const { ipc, providers } = vi.hoisted(() => ({
+  ipc: vi.fn<typeof invoke>(),
+  providers: vi.fn<() => Promise<ProviderBinding[]>>(),
+}));
+vi.mock('@tauri-apps/api/core', () => ({
+  invoke: (...args: Parameters<typeof invoke>) => args[0] === 'plugin_providers' ? providers() : ipc(...args),
+}));
 vi.mock('@tauri-apps/plugin-dialog', () => ({ open: vi.fn() }));
 (globalThis as Record<string, unknown>).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -75,12 +82,12 @@ const modelPlugin: InstalledPlugin = {
   grants: ['model.provider'],
   hasModelKey: false,
 };
-const ipc = vi.mocked(invoke);
 const pick = vi.mocked(open);
 let host: HTMLDivElement;
 let root: Root;
 
 beforeEach(() => {
+  providers.mockResolvedValue([]);
   host = document.createElement('div');
   document.body.append(host);
   root = createRoot(host);
@@ -175,6 +182,72 @@ function deferred<T>() {
 }
 
 describe('本机插件设置', () => {
+  it.each([false, true])('仅有扩展的包逐项授权，展示网络、工具、自动触发和文件风险（手机 %s）', async (mobile) => {
+    const extension: PluginManifest = {
+      ...manifest, api: '^2.3', actions: [],
+      services: {
+        routes: [{ id: 'send', method: 'POST', endpoint: 'https://api.example.com/record', name: '提交', useAccount: false }],
+        settings: [],
+        tools: [
+          { id: 'lookup', name: '查询', description: '查询资料', parameters: { type: 'object' }, op: 1 },
+          { id: 'check', name: '查询', description: '查询状态', parameters: { type: 'object' }, op: 2 },
+        ],
+        providers: [{ kind: 'memory', op: 3 }],
+        hooks: [{ event: 'beforeTool', op: 4 }, { event: 'userMessage', op: 5 }],
+      },
+      permissions: {
+        required: ['tool:lookup', 'network:send'],
+        optional: ['tool:check', 'provider:memory', 'hook:beforeTool', 'hook:userMessage', 'files.read', 'files.write'],
+      },
+    };
+    pick.mockResolvedValueOnce('tools.zip');
+    ipc.mockResolvedValueOnce([]).mockResolvedValueOnce({
+      manifest: extension, digest: plugin.digest, current: null, downgrade: false,
+    });
+    const grants = ['tool:lookup', 'network:send', 'tool:check', 'files.read', 'provider:memory', 'hook:beforeTool'];
+    ipc.mockResolvedValueOnce({
+      ...plugin, manifest: extension, grants,
+      services: { accounts: [], activeAccount: null, settings: {}, hasData: false },
+    });
+    await render({ mobile });
+    await click('导入插件');
+    const dialog = document.querySelector('[role=dialog]')!;
+    for (const explanation of [
+      'Agent 工具 · 查询 · lookup', '查询资料', '审批规则', '可能上传到已授权的服务',
+      '不能指定设备路径', '服务端写入', 'https://api.example.com/record', '手动选用后生效',
+      '无需逐次确认', '读取工具名和参数', '改写记录和发给模型的正文',
+    ]) expect(dialog.textContent).toContain(explanation);
+    const switches = [...dialog.querySelectorAll<HTMLButtonElement>('[role=switch]')];
+    expect(switches).toHaveLength(6);
+    expect(switches.every((item) => item.getAttribute('aria-checked') === 'false')).toBe(true);
+    for (const name of ['Agent 工具 · 查询 · check', '读取你选择的文件', '提供服务 · 长期记忆', '自动运行 · 执行工具前']) {
+      await act(async () => switches.find((item) => item.getAttribute('aria-label') === name)!.click());
+    }
+    await click('安装并启用');
+    expect(ipc).toHaveBeenLastCalledWith('plugin_install', {
+      path: 'tools.zip', digest: plugin.digest, expectedRevision: null, grants, requestId: expect.any(String),
+    });
+    expect(ipc.mock.calls.map(([cmd]) => cmd)).toEqual(['plugin_list', 'plugin_inspect', 'plugin_install']);
+    expect(host.textContent).toContain('Agent 工具 · 已授权 2/2');
+    expect(host.textContent).toContain('自动运行 · 已授权 1/2');
+    expect(button('试运行')).toBeUndefined();
+    await click('管理');
+    expect(document.querySelector('[role=dialog]')?.textContent).toContain('需要重新选择');
+  });
+
+  it('旧服务插件预留的扩展权限均不可授予', async () => {
+    const old = {
+      ...manifest, api: '^2.2', services: { settings: [], routes: [] },
+      permissions: { required: [], optional: ['tool:read', 'provider:webFetch', 'hook:afterTool', 'files.read', 'files.write'] },
+    };
+    ipc.mockResolvedValueOnce([{ ...plugin, manifest: old, enabled: false }]);
+    await render();
+    await click('启用与管理');
+    const dialog = document.querySelector('[role=dialog]')!;
+    expect(dialog.querySelector('[role=switch]')).toBeNull();
+    expect(dialog.textContent?.match(/当前版本不支持/g)).toHaveLength(5);
+  });
+
   it.each([false, true])('安装模型插件前说明将处理的数据、审批和确切目标，不以试运行替代接入（手机 %s）', async (mobile) => {
     pick.mockResolvedValueOnce('provider.zip');
     ipc.mockResolvedValueOnce([]).mockResolvedValueOnce({
@@ -434,6 +507,7 @@ describe('本机插件设置', () => {
     await render({ active: false });
     expect(host.querySelector('output')!.textContent).toContain('本机插件');
     expect(ipc).not.toHaveBeenCalled();
+    expect(providers).not.toHaveBeenCalled();
     ipc.mockResolvedValueOnce([]);
     await render();
     pick.mockResolvedValueOnce(null);
@@ -442,6 +516,7 @@ describe('本机插件设置', () => {
       filters: [{ name: 'Marcel 插件', extensions: ['marcel-plugin', 'zip'] }],
     }));
     expect(ipc.mock.calls).toEqual([['plugin_list']]);
+    expect(providers).toHaveBeenCalledOnce();
     expect(document.querySelector('[role=dialog]')).toBeNull();
   });
 
