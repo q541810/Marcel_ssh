@@ -480,8 +480,11 @@ html[data-marcel-platform='mobile'] {
   & :is(.mono-phone-sheet, .mono-phone-connections) button.bg-indigo-600 {
     border-radius: 22px;
     corner-shape: round;
-    color: var(--color-surface);
-    background: var(--color-fg);
+    /* 未填账号或设置未改动时，保留 Button 的禁用色。 */
+    &:enabled {
+      color: var(--color-surface);
+      background: var(--color-fg);
+    }
   }
   & .mono-phone-sheet > div:first-child > div:first-child {
     padding-top: 12px;

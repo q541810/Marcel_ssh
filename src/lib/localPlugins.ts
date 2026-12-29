@@ -5,10 +5,71 @@ import { withForegroundKeepAlive } from './mobileBridge';
 
 export const MODEL_PROVIDER_PERMISSION = 'model.provider';
 export const MODEL_KEY_UNAVAILABLE = '暂时无法读取插件密钥';
+export const ACCOUNT_USE = 'account.use';
+export const STORAGE_LOCAL = 'storage.local';
+export const pluginKeyPattern = /^[!-~]+$/;
+
+export interface OAuthSpec {
+  authorizationEndpoint: string;
+  tokenEndpoint: string;
+  issuer?: string | null;
+  clientId: string;
+  scopes: string[];
+}
+
+export interface AccountSpec {
+  header: string;
+  prefix: string;
+  oauth?: OAuthSpec | null;
+}
+
+export interface ServiceRoute {
+  id: string;
+  name: string;
+  endpoint: string;
+  method: 'GET' | 'POST';
+  useAccount: boolean;
+}
+
+export interface SettingField {
+  id: string;
+  label: string;
+  kind: 'text' | 'toggle' | 'select';
+  options: string[];
+  default: string | boolean;
+}
+
+export interface Services {
+  accounts?: AccountSpec | null;
+  routes: ServiceRoute[];
+  settings: SettingField[];
+}
+
+/** 账号原文凭据不会随列表返回，账号标识和别名只用于本机管理。 */
+export interface AccountInfo {
+  id: string;
+  label: string;
+  needsLogin: boolean;
+}
+
+export type SettingValues = Record<string, string | boolean>;
+
+export interface ServiceState {
+  settings: SettingValues;
+  accounts: AccountInfo[];
+  activeAccount: string | null;
+  hasData: boolean;
+}
+
+export type ServiceChange =
+  | { type: 'settings'; values: SettingValues }
+  | { type: 'clearData' }
+  | { type: 'addKey'; label: string; key: string }
+  | { type: 'selectAccount' | 'removeAccount'; accountId: string };
 
 export interface PluginModelProvider {
   endpoint: string;
-  auth: 'none' | 'bearer';
+  auth: 'none' | 'bearer' | 'account';
   modelsOp: number;
   requestOp: number;
   eventOp: number;
@@ -28,6 +89,7 @@ export interface PluginManifest {
   permissions: { required: string[]; optional: string[] };
   actions: { id: string; name: string; op: number }[];
   modelProvider?: PluginModelProvider | null;
+  services?: Services | null;
   bufferBytes: number;
   moduleSha256: string;
 }
@@ -39,6 +101,7 @@ export interface InstalledPlugin {
   enabled: boolean;
   grants: string[];
   needsRegrant: boolean;
+  services?: ServiceState | null;
   hasModelKey?: boolean;
   /** 本机仍有密钥登记，但系统读取失败。保留撤销入口，不能提示从未设置。 */
   modelKeyUnavailable?: boolean;
@@ -50,12 +113,59 @@ export type EnabledModelPlugin = InstalledPlugin & {
   manifest: PluginManifest & { modelProvider: PluginModelProvider };
 };
 
-/** 是否能在本机列模型。密钥只在实际向服务发请求时使用。 */
+/** 凭据缺失时仍允许列模型。只有插件实际请求需要账号的服务时才会要求登录。 */
 export function isModelPluginEnabled(plugin: InstalledPlugin): plugin is EnabledModelPlugin {
   return plugin.enabled && !plugin.problem && !plugin.needsRegrant &&
     !!plugin.manifest.modelProvider &&
+    (!plugin.manifest.services || !!plugin.services) &&
+    (plugin.manifest.modelProvider.auth !== 'account' || !!plugin.manifest.services?.accounts) &&
+    (!plugin.manifest.services?.accounts || plugin.grants.includes(ACCOUNT_USE)) &&
     plugin.manifest.permissions.required.includes(MODEL_PROVIDER_PERMISSION) &&
     plugin.grants.includes(MODEL_PROVIDER_PERMISSION);
+}
+
+export function canConfigureServices(plugin: InstalledPlugin) {
+  const spec = plugin.manifest.services;
+  return !!(plugin.enabled && !plugin.problem && !plugin.needsRegrant && spec && plugin.services &&
+    (!spec.accounts || plugin.grants.includes(ACCOUNT_USE)) &&
+    (spec.accounts || spec.settings.length || plugin.manifest.actions.length ||
+      plugin.services.hasData || plugin.grants.includes(STORAGE_LOCAL)));
+}
+
+export function pluginActionOptions({ actions }: PluginManifest) {
+  const distinguish = new Set(actions.map(({ name }) => name)).size !== actions.length;
+  return actions.map(({ id, name }) => ({
+    value: id, label: distinguish ? `${name} · ${id}` : name,
+  }));
+}
+
+export const routePermission = (route: ServiceRoute) => `network:${route.id}`;
+
+export function grantedRoutes(manifest: PluginManifest, grants: string[]) {
+  return manifest.services?.routes.filter((route) => grants.includes(routePermission(route))) ?? [];
+}
+
+export function activePluginAccount(plugin: InstalledPlugin) {
+  const state = plugin.services;
+  return state?.accounts.find(({ id }) => state.activeAccount === id);
+}
+
+/** 未授予的可选服务不触发登录提示。账号按整个插件选取，不跟随渠道同步。 */
+export function pluginAccountIssue(plugin: InstalledPlugin): string | null {
+  const { manifest, grants } = plugin;
+  const accounts = manifest.services?.accounts;
+  if (!accounts || !grants.includes(ACCOUNT_USE)) return null;
+  if (manifest.modelProvider?.auth !== 'account' &&
+      !grantedRoutes(manifest, grants).some((route) => route.useAccount)) return null;
+  const current = activePluginAccount(plugin);
+  const saved = plugin.services?.accounts ?? [];
+  if (current?.needsLogin || (saved.length && saved.every((account) => account.needsLogin))) {
+    const alternative = saved.some((account) => !account.needsLogin) ? '或切换账号' : '';
+    return (accounts.oauth ? '账号已失效，请在「插件设置」重新登录' : '密钥已失效，请在「插件设置」更换密钥') + alternative;
+  }
+  if (current) return null;
+  if (saved.length) return '请在「插件设置」选择可用账号';
+  return accounts.oauth ? '请在「插件设置」登录账号' : '请在「插件设置」添加账号密钥';
 }
 
 export interface PluginPreview {
@@ -151,6 +261,31 @@ export async function setPluginModelKey(plugin: InstalledPlugin, key: string | n
   }
 }
 
+export async function configurePlugin(plugin: InstalledPlugin, change: ServiceChange, requestId: string) {
+  try {
+    return notifyChange(await invoke<InstalledPlugin>('plugin_configure', {
+      ...target(plugin), change, requestId,
+    }));
+  } catch (err) {
+    if (change.type !== 'addKey') throw err;
+    // IPC 本身的错误可能包含序列化的参数，只保留供界面分流的错误类型。
+    const { kind } = parseAppError(err);
+    if (kind === 'PluginConflict') throw { kind, message: '插件已更改，请重新打开管理页。' };
+    if (kind === 'Cancelled') throw { kind, message: '已取消' };
+    throw new Error('无法保存账号密钥，请检查别名和设备密钥存储后重试。');
+  }
+}
+
+/** 手机跳出应用时沿用文件选择器的临时保活。授权网址和浏览器回调均由宿主处理。 */
+export const loginPlugin = (
+  plugin: InstalledPlugin,
+  label: string,
+  requestId: string,
+  keepAlive: boolean,
+) => withForegroundKeepAlive(keepAlive, () =>
+  invoke<InstalledPlugin>('plugin_login', { ...target(plugin), label, requestId }),
+).then(notifyChange);
+
 export const runPlugin = (
   plugin: InstalledPlugin,
   action: string,
@@ -158,5 +293,31 @@ export const runPlugin = (
   requestId: string,
 ) => invoke<PluginResult>('plugin_run', { ...target(plugin), action, input, requestId });
 
-export const cancelPluginRequest = (requestId: string) =>
-  invoke<boolean>('plugin_cancel', { requestId });
+/** 取消可能早于宿主登记请求，也可能晚于原操作提交。只在未找到且原请求
+ * 尚未结束时重试同一编号。操作最终是否成功仍以原请求为准。 */
+export function cancelPendingPluginRequest(
+  requestId: string,
+  request: Promise<unknown>,
+  onError?: (error: unknown) => void,
+) {
+  let settled = false;
+  let interval = 25;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const finish = () => {
+    settled = true;
+    clearTimeout(timer);
+  };
+  void request.then(finish, finish);
+  async function cancel() {
+    if (settled) return;
+    try {
+      if (await invoke<boolean>('plugin_cancel', { requestId }) || settled) return;
+    } catch (error) {
+      if (!settled) onError?.(error);
+      return;
+    }
+    timer = setTimeout(cancel, interval);
+    interval = Math.min(interval * 2, 500);
+  }
+  void cancel();
+}

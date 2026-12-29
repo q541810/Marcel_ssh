@@ -3,11 +3,14 @@ import { FileUp, RotateCw } from 'lucide-react';
 import Button from '@/components/ui/Button';
 import { getErrorMessage } from '@/lib/errors';
 import {
+  activePluginAccount,
+  canConfigureServices,
   choosePlugin,
   inspectPlugin,
   isModelPluginEnabled,
   listPlugins,
   MODEL_KEY_UNAVAILABLE,
+  pluginAccountIssue,
   publishPluginList,
   type InstalledPlugin,
 } from '@/lib/localPlugins';
@@ -161,6 +164,9 @@ export function PluginSection({ desktop = false, active = true, keepAlive = fals
       )}
       {plugins.map((plugin) => {
         const { manifest, enabled, problem } = plugin;
+        const configurable = canConfigureServices(plugin);
+        const account = configurable && activePluginAccount(plugin);
+        const issue = configurable && pluginAccountIssue(plugin);
         return (
           <div key={manifest.id} className="flex flex-wrap items-center gap-3 py-3">
             <div className="min-w-0 flex-1 basis-32 wrap-anywhere">
@@ -171,6 +177,11 @@ export function PluginSection({ desktop = false, active = true, keepAlive = fals
                 {plugin.needsRegrant ? '待授权' : problem ? '不可用' : enabled ? '已启用' : '已停用'} · <bdi>{manifest.id}</bdi>
               </p>
               {problem && <p className="mt-1 text-meta text-red-500">{problem}</p>}
+              {issue ? (
+                <p className="mt-1 text-meta text-amber-500">{issue}。</p>
+              ) : account ? (
+                <p className="mt-1 text-meta text-fg-secondary">当前账号 <bdi>{account.label}</bdi></p>
+              ) : null}
               {isModelPluginEnabled(plugin) && (
                 <p className="mt-1 text-meta text-fg-secondary">
                   {plugin.modelKeyUnavailable ? MODEL_KEY_UNAVAILABLE + '。' :
@@ -180,7 +191,18 @@ export function PluginSection({ desktop = false, active = true, keepAlive = fals
                 </p>
               )}
             </div>
-            <div className="ml-auto flex gap-2">
+            <div className="ml-auto flex flex-wrap justify-end gap-2">
+              {configurable && (
+                <Button
+                  variant={issue ? 'primary' : 'secondary'}
+                  className="hit-area"
+                  size={size}
+                  disabled={locked}
+                  onClick={() => show({ kind: 'services', plugin })}
+                >
+                  插件设置
+                </Button>
+              )}
               {enabled && !problem && !plugin.needsRegrant && manifest.actions.length > 0 && (
                 <Button
                   variant="secondary"
@@ -217,7 +239,7 @@ export function PluginSection({ desktop = false, active = true, keepAlive = fals
             sectionId="settings-plugins"
             label="从文件安装"
             description={description}
-            keywords={['本机插件', 'WASM', 'WebAssembly', 'plugin', '授权', '回退', '试运行', '模型插件', '模型密钥']}
+            keywords={['本机插件', 'WASM', 'WebAssembly', 'plugin', '授权', '回退', '试运行', '模型插件', '模型密钥', '插件设置', '插件账号', 'OAuth']}
             density="compact"
           >
             {importButton}
@@ -238,9 +260,23 @@ export function PluginSection({ desktop = false, active = true, keepAlive = fals
           key={session.id}
           Sheet={Sheet}
           Picker={Picker}
+          keepAlive={keepAlive}
           view={session.view}
           open={open}
-          onClose={() => setOpen(false)}
+          onClose={(ran) => {
+            setOpen(false);
+            // 已提交的存储操作不会因后续失败或取消而回滚，账号也可能在运行中失效。
+            if (ran && session.view.kind === 'run' && session.view.plugin.services) setRefresh((n) => n + 1);
+          }}
+          onServiceChange={(before, next) => {
+            // 登录完成和关闭可同时发生。已提交结果只更新对应修订，不能重开旧弹层。
+            const matches = (item: InstalledPlugin) =>
+              item.manifest.id === before.manifest.id && item.revision === before.revision;
+            setPlugins((prev) => prev.map((item) => matches(item) ? next : item));
+            setSession((prev) => prev === session && prev.view.kind !== 'install' && matches(prev.view.plugin)
+              ? { ...prev, view: { ...prev.view, plugin: next } }
+              : prev);
+          }}
           onChanged={(id, next, message) => {
             setPlugins((prev) => {
               if (!next) return prev.filter((p) => p.manifest.id !== id);

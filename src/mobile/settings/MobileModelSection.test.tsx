@@ -7,7 +7,7 @@ import type { AppSettings } from '@/lib/types';
 import { createModel, emptyRegistry, modelOptionsByChannel, pluginChannelUrl } from '@/lib/llmRegistry';
 import { getLlmChannelHeaders, llmListModels, saveLlmChannelHeaders } from '@/lib/tauri';
 import { changePlugin, setPluginModelKey } from '@/lib/localPlugins';
-import { modelPlugin } from '@/lib/modelPlugin.test-fixture';
+import { accountPlugin, modelPlugin } from '@/lib/modelPlugin.test-fixture';
 import { SettingsActionsProvider } from '@/hooks/SettingsActionsContext';
 import { MobileModelSection } from './MobileModelSection';
 
@@ -192,6 +192,29 @@ describe('Android 本机插件渠道', () => {
     expect(channelRow().textContent).toContain('插件已停用');
     expect(document.body.textContent).not.toContain('kimi-k3');
     expect(updates).toEqual([]);
+    noDirectCredentials();
+  });
+
+  it('关闭会联网的插件目录时撤销请求，重新打开不会复用旧任务', async () => {
+    const current = accountPlugin();
+    ipc.mockResolvedValue([current]);
+    await renderSection(synced());
+    await click(channelRow());
+    expect(document.body.textContent).toContain('https://models.example.com/catalog');
+    expect(document.body.textContent).not.toContain('https://usage.example.com/quota');
+    let finish!: (models: { id: string }[]) => void;
+    vi.mocked(llmListModels).mockReturnValueOnce(new Promise((resolve) => { finish = resolve; }));
+    await click('获取列表');
+    const args = vi.mocked(llmListModels).mock.calls[0][3]!;
+    expect(args).toEqual({ revision: current.revision, requestId: expect.any(String) });
+    ipc.mockResolvedValueOnce(true);
+    await closeTop();
+    expect(ipc).toHaveBeenLastCalledWith('plugin_cancel', { requestId: args.requestId });
+    await click('获取列表');
+    expect(vi.mocked(llmListModels).mock.calls[1][3]?.requestId).not.toBe(args.requestId);
+    await act(async () => finish([{ id: 'old-account' }]));
+    expect(document.body.textContent).toContain('kimi-k3');
+    expect(document.body.textContent).not.toContain('old-account');
     noDirectCredentials();
   });
 });

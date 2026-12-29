@@ -1091,6 +1091,8 @@ pub fn run() {
             commands::plugins::plugin_install,
             commands::plugins::plugin_change,
             commands::plugins::plugin_set_model_key,
+            commands::plugins::plugin_configure,
+            commands::plugins::plugin_login,
             commands::plugins::plugin_run,
             commands::plugins::plugin_cancel,
             commands::linux::linux_package,

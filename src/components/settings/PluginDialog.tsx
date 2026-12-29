@@ -1,24 +1,32 @@
 import { useLayoutEffect, useRef, useState, type ComponentType, type ReactNode } from 'react';
 import { ShieldAlert } from 'lucide-react';
 import Button from '@/components/ui/Button';
-import Toggle from '@/components/ui/Toggle';
+import { parseAppError } from '@/lib/errors';
 import {
+  canConfigureServices,
   changePlugin,
+  configurePlugin,
   installPlugin,
   isModelPluginEnabled,
+  listPlugins,
+  loginPlugin,
   MODEL_KEY_UNAVAILABLE,
-  MODEL_PROVIDER_PERMISSION,
-  runPlugin,
+  pluginAccountIssue,
+  pluginActionOptions,
+  pluginKeyPattern,
+  publishPluginList,
   setPluginModelKey,
   type EnabledModelPlugin,
   type InstalledPlugin,
   type PluginChange,
   type PluginManifest,
   type PluginPreview,
-  type PluginResult,
+  type ServiceChange,
 } from '@/lib/localPlugins';
-import { formatSize } from '@/lib/sftp-helpers';
-import { ModelEndpoint, PluginModelDisclosure } from './PluginModelDisclosure';
+import { ModelEndpoint } from './PluginModelDisclosure';
+import { PluginPermissions } from './PluginPermissions';
+import { PluginRunForm } from './PluginRunForm';
+import { PluginServices } from './PluginServices';
 import { usePluginRequest } from './usePluginRequest';
 
 /** 弹层和操作选择器由各端提供。内容、权限选择和调用流程完全共用。 */
@@ -39,14 +47,18 @@ export interface PluginControls {
   }>;
 }
 
-export type PluginView =
+type ManagementView =
   | { kind: 'install'; path: string; preview: PluginPreview }
-  | { kind: 'manage' | 'run'; plugin: InstalledPlugin };
+  | { kind: 'manage' | 'services'; plugin: InstalledPlugin };
+
+export type PluginView = ManagementView | { kind: 'run'; plugin: InstalledPlugin };
 
 interface DialogProps extends PluginControls {
   view: PluginView;
   open: boolean;
-  onClose: () => void;
+  keepAlive: boolean;
+  onClose: (ran?: boolean) => void;
+  onServiceChange: (before: InstalledPlugin, next: InstalledPlugin) => void;
   onChanged: (id: string, next: InstalledPlugin | null, message: string) => void;
   onConflict: (message: string) => void;
 }
@@ -67,72 +79,6 @@ const successLabels = {
   rollback: '已回退并启用',
 };
 
-function permissionLabel(id: string) {
-  if (id === 'host.info') return '读取系统类型、处理器架构和 Marcel 版本';
-  return null;
-}
-
-function Permissions({
-  manifest,
-  grants,
-  onChange,
-}: {
-  manifest: PluginManifest;
-  grants: string[];
-  onChange: (grants: string[]) => void;
-}) {
-  const { required, optional } = manifest.permissions;
-  if (!required.length && !optional.length) {
-    return <p className="text-meta text-fg-secondary">此插件无需额外权限。</p>;
-  }
-  return (
-    <section aria-label="插件权限" className="space-y-2">
-      <h3 className="text-body font-medium text-fg">{required.length ? '插件权限' : '可选权限'}</h3>
-      {required.map((id) => {
-        const provider = id === MODEL_PROVIDER_PERMISSION && manifest.modelProvider;
-        return (
-          <div key={id} className="space-y-2">
-            <div className="flex items-center justify-between gap-3 text-body text-fg">
-              <span>{provider ? '提供模型服务' : permissionLabel(id) ?? id}</span>
-              <span className="shrink-0 text-meta text-fg-secondary">必需</span>
-            </div>
-            {provider && <PluginModelDisclosure provider={provider} />}
-          </div>
-        );
-      })}
-      {optional.map((id) => {
-        const name = permissionLabel(id);
-        return (
-          <div key={id} className="flex items-center justify-between gap-3 py-1 text-body text-fg">
-            <span>
-              {name ?? id}
-              {required.length > 0 && <span className="ml-1 whitespace-nowrap text-meta text-fg-secondary">可选</span>}
-            </span>
-            {name ? (
-              <Toggle
-                ariaLabel={name}
-                checked={grants.includes(id)}
-                onChange={(checked) => onChange(
-                  checked ? [...grants, id] : grants.filter((item) => item !== id),
-                )}
-              />
-            ) : (
-              <span className="shrink-0 text-meta text-fg-tertiary">当前版本不支持</span>
-            )}
-          </div>
-        );
-      })}
-    </section>
-  );
-}
-
-function actionOptions({ actions }: PluginManifest) {
-  const distinguish = new Set(actions.map(({ name }) => name)).size !== actions.length;
-  return actions.map(({ id, name }) => ({
-    value: id, label: distinguish ? `${name} · ${id}` : name,
-  }));
-}
-
 function Identity({ manifest, digest }: { manifest: PluginManifest; digest?: string }) {
   return (
     <div className="space-y-1">
@@ -142,7 +88,7 @@ function Identity({ manifest, digest }: { manifest: PluginManifest; digest?: str
       <details className="pt-1 text-meta text-fg-secondary">
         <summary className="cursor-pointer py-1 focus-ring">查看操作、兼容范围和文件摘要</summary>
         {manifest.actions.length > 0 && (
-          <p>可用操作 {actionOptions(manifest).map(({ label }) => label).join('、')}</p>
+          <p>可用操作 {pluginActionOptions(manifest).map(({ label }) => label).join('、')}</p>
         )}
         <p>适用平台 {manifest.platforms.join('、')}</p>
         <p>插件接口 {manifest.api} · {manifest.runtime}</p>
@@ -155,84 +101,7 @@ function Identity({ manifest, digest }: { manifest: PluginManifest; digest?: str
   );
 }
 
-function RunForm({ plugin, Picker, request }: {
-  plugin: InstalledPlugin;
-  Picker: PluginControls['Picker'];
-  request: ReturnType<typeof usePluginRequest>;
-}) {
-  const { manifest } = plugin;
-  const [action, setAction] = useState(manifest.actions[0].id);
-  const [input, setInput] = useState('');
-  const [result, setResult] = useState<PluginResult | null>(null);
-  const tooLarge = input.length > manifest.bufferBytes ||
-    new TextEncoder().encode(input).byteLength > manifest.bufferBytes;
-  const clearResult = () => {
-    setResult(null);
-    request.clear();
-  };
-  return (
-    <>
-      <div>
-        <h3 className="text-title text-fg">{manifest.name}</h3>
-        <p className="mt-0.5 text-meta text-fg-secondary">{manifest.id} · {manifest.version}</p>
-      </div>
-      <Picker
-        ariaLabel="选择插件操作"
-        options={actionOptions(manifest)}
-        value={action}
-        onChange={(next) => { clearResult(); setAction(next); }}
-        disabled={request.busy}
-      />
-      <div className="space-y-2">
-        <textarea
-          className="field w-full resize-y rounded-lg px-3 py-2 text-body text-fg"
-          aria-label="试运行输入"
-          aria-invalid={tooLarge}
-          spellCheck={false}
-          autoComplete="off"
-          placeholder="输入要交给插件的文本，可留空"
-          rows={4}
-          value={input}
-          onChange={(e) => { clearResult(); setInput(e.target.value); }}
-        />
-        {tooLarge && (
-          <p role="alert" className="text-meta text-red-500">
-            输入超过此插件的上限 {manifest.bufferBytes} 字节，请缩短后再试。
-          </p>
-        )}
-        <p className="text-meta text-fg-secondary">
-          仅在本机试运行，临时状态可能随时释放。请勿输入密码或密钥。
-        </p>
-      </div>
-      <div className="flex justify-end">
-        <Button
-          className="hit-area"
-          disabled={tooLarge}
-          loading={request.busy}
-          onClick={() => {
-            setResult(null);
-            void request.run((id) => runPlugin(plugin, action, input, id), setResult);
-          }}
-        >
-          {request.busy ? '运行中…' : '运行'}
-        </Button>
-      </div>
-      {result && (
-        <div className="space-y-2">
-          <p role="status" className="text-meta text-fg-secondary">
-            已完成 · {result.elapsedMs.toFixed(2)} ms · 线性内存 {formatSize(result.memoryBytes)}
-          </p>
-          <pre className="max-h-56 select-text overflow-auto overscroll-contain whitespace-pre-wrap rounded-lg bg-fill-soft p-3 text-body text-fg">
-            {result.output || '插件未返回文本'}
-          </pre>
-        </div>
-      )}
-    </>
-  );
-}
-
 type KeyMode = 'setKey' | 'clearKey';
-const keyPattern = /^[!-~]+$/;
 
 function ModelKeyForm({ plugin, mode, open, request, onCancel, onChanged }: {
   plugin: EnabledModelPlugin;
@@ -254,7 +123,7 @@ function ModelKeyForm({ plugin, mode, open, request, onCancel, onChanged }: {
 
   const submit = () => {
     const key = clearing ? null : input.current?.value.trim();
-    if (!clearing && (!key || !keyPattern.test(key))) return;
+    if (!clearing && (!key || !pluginKeyPattern.test(key))) return;
     if (input.current) input.current.value = '';
     setStatus('empty');
     void request.run(
@@ -294,7 +163,7 @@ function ModelKeyForm({ plugin, mode, open, request, onCancel, onChanged }: {
               onChange={(e) => {
                 request.clear();
                 const value = e.target.value.trim();
-                setStatus(!value ? 'empty' : keyPattern.test(value) ? 'ready' : 'invalid');
+                setStatus(!value ? 'empty' : pluginKeyPattern.test(value) ? 'ready' : 'invalid');
               }}
             />
           </label>
@@ -322,16 +191,110 @@ function ModelKeyForm({ plugin, mode, open, request, onCancel, onChanged }: {
   );
 }
 
-export function PluginDialog({
-  view, open, Sheet, Picker, onClose, onChanged, onConflict,
-}: DialogProps) {
-  const request = usePluginRequest(onConflict);
+const serviceSuccess: Record<ServiceChange['type'], string> = {
+  addKey: '已添加账号',
+  selectAccount: '已切换账号',
+  removeAccount: '已移除账号',
+  settings: '已保存设置',
+  clearData: '已清除插件数据',
+};
+
+function endsServiceRequest(error: unknown) {
+  const { kind } = parseAppError(error);
+  return kind === 'Cancelled' || kind === 'PluginConflict';
+}
+
+function RequestFeedback({ request, showProgress }: {
+  request: ReturnType<typeof usePluginRequest>;
+  showProgress: boolean;
+}) {
+  const { feedback, busy, login, cancelling, cancel } = request;
+  if (!feedback && !(busy && showProgress)) return null;
+  return (
+    <div className="space-y-2">
+      {feedback && (
+        <p
+          role={feedback.error ? 'alert' : 'status'}
+          className={feedback.error ? 'text-meta text-red-500' : 'text-meta text-fg-secondary'}
+        >
+          {feedback.message}
+        </p>
+      )}
+      {busy && showProgress && (
+        <div className="flex items-center justify-between gap-3">
+          <p role="status" className="text-meta text-fg-secondary">
+            {cancelling ? '正在取消…' : login
+              ? '请在浏览器完成授权后返回。最多等待 5 分钟，关闭此页会取消登录。'
+              : request.cancellable ? '正在处理…' : '正在刷新插件状态…'}
+          </p>
+          {request.cancellable && (
+            <Button variant="secondary" className="hit-area" disabled={cancelling} onClick={cancel}>
+              {login ? '取消登录' : '取消操作'}
+            </Button>
+          )}
+        </div>
+      )}
+    </div>
+  );
+}
+
+function PluginRunDialog({
+  plugin, open, Sheet, Picker, initialAction, onClose, onConflict,
+}: PluginControls & {
+  plugin: InstalledPlugin;
+  initialAction?: string;
+  open: boolean;
+  onClose: (ran: boolean) => void;
+  onConflict: DialogProps['onConflict'];
+}) {
+  const request = usePluginRequest(onConflict, open);
+  const ran = useRef(false);
+  return (
+    <Sheet
+      open={open}
+      title={initialAction ? '插件操作' : '试运行'}
+      dismissible={!request.busy}
+      onClose={() => onClose(ran.current)}
+    >
+      <div className="space-y-3 px-4 pb-4 wrap-anywhere">
+        {(request.feedback || request.busy) && (
+          <div className="sticky top-0 z-10 rounded-lg bg-surface-raised p-3">
+            <RequestFeedback request={request} showProgress />
+          </div>
+        )}
+        <fieldset disabled={!open || request.busy} className="min-w-0 space-y-4">
+          <PluginRunForm
+            plugin={plugin}
+            Picker={Picker}
+            request={request}
+            initialAction={initialAction}
+            onRun={() => { ran.current = true; }}
+          />
+        </fieldset>
+      </div>
+    </Sheet>
+  );
+}
+
+export function PluginDialog(props: DialogProps) {
+  if (props.view.kind === 'run') {
+    return <PluginRunDialog {...props} plugin={props.view.plugin} />;
+  }
+  return <PluginEditor {...props} view={props.view} />;
+}
+
+function PluginEditor({
+  view, open, Sheet, Picker, keepAlive, onClose: dismiss, onChanged, onServiceChange, onConflict,
+}: Omit<DialogProps, 'view'> & { view: ManagementView }) {
+  const onClose = () => dismiss();
+  const request = usePluginRequest(onConflict, open);
   const current = view.kind === 'install' ? view.preview.current : view.plugin;
-  const [mode, setMode] = useState<PluginView['kind'] | 'rollback' | 'remove' | KeyMode>(view.kind);
+  const [mode, setMode] = useState<ManagementView['kind'] | 'rollback' | 'remove' | 'regrant' | 'deactivate' | KeyMode>(view.kind);
+  const [operation, setOperation] = useState<{ id: string; seq: number; open: boolean } | null>(null);
   const contentRef = useRef<HTMLDivElement>(null);
   // 确认页沿用管理弹层，避免从底部按钮进入时错过插件名和版本。
   useLayoutEffect(() => {
-    if (mode === 'rollback' || mode === 'remove' || mode === 'setKey' || mode === 'clearKey') {
+    if (mode !== 'manage' && mode !== 'install') {
       contentRef.current?.scrollIntoView?.({ block: 'start' });
     }
   }, [mode]);
@@ -346,6 +309,13 @@ export function PluginDialog({
   const keyRecorded = current?.hasModelKey || current?.modelKeyUnavailable;
   const keyAction = keyRecorded ? '更换密钥' : '设置密钥';
   const changingKey = mode === 'setKey' || mode === 'clearKey';
+  const configuring = mode === 'services';
+  const hiddenAccounts = current?.enabled && !current.services &&
+    (current.manifest.services?.accounts || current.manifest.formatVersion === 0);
+  const hasAccounts = !!(current?.services?.accounts.length || hiddenAccounts);
+  const accountWarning = hiddenAccounts
+    ? '如已保存账号，将一并移除本机账号、凭据和账号数据。回退不会恢复账号。'
+    : '将从本机移除此插件的全部账号、凭据和账号数据。回退不会恢复账号。';
   const [draft, setDraft] = useState(() =>
     editing ? current.grants : manifest.permissions.required,
   );
@@ -355,7 +325,12 @@ export function PluginDialog({
   const downgrade = view.kind === 'install' && view.preview.downgrade;
   const submit = (change: PluginChange | 'install') => {
     const selected = change === 'disable' || change === 'remove' ? [] : grants;
-    const label = change === 'enable' && editing ? '已更新权限' : successLabels[change];
+    if (hasAccounts && managing && (change === 'enable' || change === 'disable')) {
+      request.clear();
+      setMode(change === 'enable' ? 'regrant' : 'deactivate');
+      return;
+    }
+    const label = change === 'enable' && (editing || mode === 'regrant') ? '已更新权限' : successLabels[change];
     const done = (next: InstalledPlugin | null) =>
       onChanged(manifest.id, next, `${manifest.name} ${manifest.version} ${label}`);
     if (change === 'install') {
@@ -368,10 +343,12 @@ export function PluginDialog({
   };
   const title = {
     install: current ? '确认替换插件' : '确认安装插件',
-    run: '试运行',
     manage: '管理插件',
     rollback: '确认回退',
     remove: '卸载插件',
+    services: '插件设置',
+    regrant: '确认更改权限',
+    deactivate: '确认停用插件',
     setKey: keyAction,
     clearKey: '清除密钥',
   }[mode];
@@ -387,13 +364,108 @@ export function PluginDialog({
     request.clear();
     setMode('manage');
   };
+  // 操作可能写入数据，账号也可能在设置页打开期间失效。只更新同一修订的摘要，
+  // 不切换账号或重建设置表单。由 request.run 在确认弹层仍有效后调用。
+  const applySummary = (before: InstalledPlugin, items: InstalledPlugin[]) => {
+    const next = items.find((item) => item.manifest.id === before.manifest.id);
+    if (!next || next.revision !== before.revision || !next.services) {
+      throw { kind: 'PluginConflict', message: '插件已更改，请重新打开插件设置。' };
+    }
+    onServiceChange(before, next);
+    publishPluginList(items);
+  };
+  const configure = (before: InstalledPlugin, change: ServiceChange) => request.run(
+    async (id) => {
+      try {
+        return { updated: await configurePlugin(before, change, id) };
+      } catch (error) {
+        if (change.type !== 'selectAccount' || endsServiceRequest(error)) throw error;
+        // 切换失败时账号可能已过期，重读以立即提供同名重登入口。读取失败仍保留切换原因。
+        const items = await listPlugins().catch((readError) => {
+          throw endsServiceRequest(readError) ? readError : error;
+        });
+        return { items, error };
+      }
+    },
+    (result) => {
+      if (result.items) {
+        applySummary(before, result.items);
+        throw result.error;
+      }
+      onServiceChange(before, result.updated);
+    },
+    { success: serviceSuccess[change.type] },
+  );
+  const closeOperation = (ran: boolean) => {
+    setOperation((previous) => previous && { ...previous, open: false });
+    if (!ran || !current) return;
+    void request.run(listPlugins, (items) => applySummary(current, items), { cancellable: false });
+  };
 
   return (
-    <Sheet open={open} title={title} onClose={onClose} dismissible={!request.busy}>
+    <Sheet open={open} title={title} onClose={onClose} dismissible={!request.busy || request.login}>
       <div ref={contentRef} className="space-y-3 px-4 pb-4 wrap-anywhere">
-        <fieldset disabled={!open || request.busy} className="min-w-0 space-y-4">
-          {view.kind === 'run' ? (
-            <RunForm plugin={view.plugin} Picker={Picker} request={request} />
+        {configuring && (request.busy || request.feedback) && (
+          <div className="sticky top-0 z-10 rounded-lg bg-surface-raised p-3">
+            <RequestFeedback request={request} showProgress />
+          </div>
+        )}
+        <fieldset
+          disabled={!open || request.busy || operation?.open}
+          className="min-w-0 space-y-4"
+          onChange={configuring ? request.clear : undefined}
+        >
+          {configuring && current ? (
+            <>
+              <p className="text-body font-medium text-fg">
+                {manifest.name} <span className="text-meta font-normal text-fg-secondary">{manifest.version}</span>
+              </p>
+              <PluginServices
+                key={current.digest}
+                plugin={current}
+                Picker={Picker}
+                open={open}
+                busy={request.busy}
+                onDraftChange={request.clear}
+                onConfigure={(change) => configure(current, change)}
+                onLogin={(label) => request.run(
+                  // 关闭会取消浏览器回调。若宿主已提交，仍把新的本机修订交回列表。
+                  (id) => loginPlugin(current, label, id, keepAlive).then((next) => onServiceChange(current, next)),
+                  () => {},
+                  { login: true, success: '已登录' },
+                )}
+              />
+              {manifest.actions.length > 0 && (
+                <section className="space-y-2" aria-label="插件操作">
+                  <h3 className="text-body font-medium text-fg">插件操作</h3>
+                  <p className="text-meta text-fg-secondary">选择操作后可核对输入，再使用已保存的设置运行。</p>
+                  <div className="flex flex-wrap gap-2">
+                    {pluginActionOptions(manifest).map(({ value, label }) => (
+                      <Button
+                        key={value}
+                        className="hit-area max-w-full"
+                        variant="secondary"
+                        onClick={() => {
+                          request.clear();
+                          setOperation((prev) => ({ id: value, seq: (prev?.seq ?? 0) + 1, open: true }));
+                        }}
+                      >
+                        <span className="truncate">{label}</span>
+                      </Button>
+                    ))}
+                  </div>
+                </section>
+              )}
+              <div className="flex justify-end">
+                <Button
+                  variant="secondary"
+                  className="hit-area"
+                  onClick={view.kind === 'services' ? onClose : goBack}
+                >
+                  {view.kind === 'services' ? '返回插件列表' : '返回管理'}
+                </Button>
+              </div>
+            </>
           ) : changingKey && keyPlugin ? (
             <ModelKeyForm
               plugin={keyPlugin}
@@ -403,11 +475,29 @@ export function PluginDialog({
               onCancel={goBack}
               onChanged={onChanged}
             />
+          ) : mode === 'regrant' || mode === 'deactivate' ? (
+            <>
+              <p className="text-body text-fg">
+                {mode === 'regrant' ? '更改' : '停用'}「{manifest.name}」{mode === 'regrant' && '的权限'}会中止正在进行的请求。
+                {accountWarning}
+              </p>
+              <div className="flex justify-end gap-2">
+                <Button variant="secondary" className="hit-area" onClick={goBack}>取消</Button>
+                <Button
+                  variant="danger"
+                  className="hit-area"
+                  onClick={() => submit(mode === 'regrant' ? 'enable' : 'disable')}
+                >
+                  {mode === 'regrant' ? '保存并移除账号' : '确认停用'}
+                </Button>
+              </div>
+            </>
           ) : mode === 'remove' ? (
             <>
               <p className="text-body text-fg">
                 将从此设备删除「{manifest.name}」及其保留的旧版本，同时撤销授权。原始安装文件不受影响。
                 {keyRecorded && '本机保存的模型密钥也会清除。'}
+                {(hiddenAccounts || manifest.services || current?.previous?.services) && '插件的账号、凭据、设置和本机数据也会删除。'}
               </p>
               <p className="text-meta text-fg-secondary">{manifest.id} · {manifest.version}</p>
               <div className="flex justify-end gap-2">
@@ -438,13 +528,32 @@ export function PluginDialog({
                         </p>
                       )}
                     {keyRecorded && <p>确认后会清除当前模型密钥，旧版密钥不会恢复。</p>}
+                    {hasAccounts && <p>{accountWarning}</p>}
                     <p>本地插件未经签名验证。请确认文件来源可信后再启用。</p>
                   </div>
                 </div>
               )}
               {mode === 'manage' && current?.problem && <p className="text-meta text-red-500">{current.problem}</p>}
+              {managing && canConfigureServices(current) && (
+                <section className="space-y-2">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <span className="text-meta text-fg-secondary">
+                      {pluginAccountIssue(current) ?? (hasAccounts ? '管理账号和设置' : '管理此插件的本机配置')}
+                    </span>
+                    <Button
+                      variant="secondary"
+                      className="hit-area"
+                      disabled={changed}
+                      onClick={() => { request.clear(); setMode('services'); }}
+                    >
+                      插件设置
+                    </Button>
+                  </div>
+                  {changed && <p className="text-meta text-fg-secondary">请先保存或还原权限更改，再打开插件设置。</p>}
+                </section>
+              )}
               {canConfigure && (
-                <Permissions
+                <PluginPermissions
                   manifest={manifest}
                   grants={grants}
                   onChange={rollback ? setPreviousDraft : setDraft}
@@ -488,6 +597,11 @@ export function PluginDialog({
                 <p className="text-meta text-fg-secondary">
                   {current.manifest.modelProvider?.auth === 'bearer' ? (
                     '停用会撤销授权。停用、更新、回退或重新授权会清除模型密钥和临时状态。'
+                  ) : current.manifest.services ? (
+                    <>
+                      停用会撤销授权。保存权限或停用都会中止当前请求。
+                      {current.manifest.services.accounts && '停用、更新、回退或重新授权会移除本机保存的账号、凭据和账号数据。'}
+                    </>
                   ) : (
                     <>
                       {changed ? '保存权限或停用都会清除当前插件的临时状态。' : '停用会清除临时状态。'}
@@ -543,28 +657,18 @@ export function PluginDialog({
             </>
           )}
         </fieldset>
-        {request.feedback && (
-          <p
-            role={request.feedback.error ? 'alert' : 'status'}
-            className={request.feedback.error ? 'text-meta text-red-500' : 'text-meta text-fg-secondary'}
-          >
-            {request.feedback.message}
-          </p>
-        )}
-        {request.busy && !changingKey && (
-          <div className="flex items-center justify-between gap-3">
-            <p role="status" className="text-meta text-fg-secondary">
-              {request.cancelling ? '正在取消…' : '正在处理…'}
-            </p>
-            <Button
-              variant="secondary"
-              className="hit-area"
-              disabled={request.cancelling}
-              onClick={request.cancel}
-            >
-              取消操作
-            </Button>
-          </div>
+        {!configuring && <RequestFeedback request={request} showProgress={!changingKey} />}
+        {configuring && current && operation && (
+          <PluginRunDialog
+            key={operation.seq}
+            Sheet={Sheet}
+            Picker={Picker}
+            open={open && operation.open}
+            plugin={current}
+            initialAction={operation.id}
+            onClose={closeOperation}
+            onConflict={onConflict}
+          />
         )}
       </div>
     </Sheet>

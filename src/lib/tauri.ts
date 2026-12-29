@@ -1485,11 +1485,13 @@ export async function llmListModels(
   channelId?: string | null,
   baseUrl?: string | null,
   apiKey?: string | null,
+  pluginRequest?: { revision: string; requestId: string },
 ): Promise<ModelInfo[]> {
   return invoke<ModelInfo[]>("llm_list_models", {
     channelId: channelId ?? null,
     baseUrl: baseUrl ?? null,
-    apiKey: apiKey ?? null,
+    apiKey: pluginRequest ? null : apiKey ?? null,
+    ...(pluginRequest && { pluginRequest }),
   });
 }
 

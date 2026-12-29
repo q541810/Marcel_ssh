@@ -1,11 +1,13 @@
 //! 本机文件选择器 → Rust 检查 → 展示清单 → 重读并核对 → 试启动 → 原子安装。
 //! 只返回清单和手动试运行的文本，不把可执行字节、路径或系统凭据传给插件。
 use tauri::{AppHandle, State};
+use tauri_plugin_opener::OpenerExt;
 use tokio::io::{AsyncRead, AsyncReadExt};
 
 use crate::error::AppError;
 use crate::plugins::{
-    Change, Installed, PluginError, PluginManager, Preview, RunResult, MAX_PACKAGE_BYTES,
+    Change, Installed, PluginError, PluginManager, Preview, RunResult, ServiceChange,
+    MAX_PACKAGE_BYTES,
 };
 use crate::util::{is_content_uri, open_content_uri_file, validate_local_path, ContentOpenMode};
 
@@ -130,6 +132,36 @@ pub async fn plugin_set_model_key(
 }
 
 #[tauri::command]
+pub async fn plugin_configure(
+    manager: State<'_, PluginManager>,
+    id: String,
+    revision: String,
+    change: ServiceChange,
+    request_id: String,
+) -> Result<Installed, AppError> {
+    Ok(manager.configure(id, revision, change, request_id).await?)
+}
+
+#[tauri::command]
+pub async fn plugin_login<R: tauri::Runtime>(
+    app: AppHandle<R>,
+    manager: State<'_, PluginManager>,
+    id: String,
+    revision: String,
+    label: String,
+    request_id: String,
+) -> Result<Installed, AppError> {
+    // 网址由验过包的宿主构造。WebView 和 WASM 都不能传入跳转地址或接收授权码。
+    Ok(manager
+        .login(id, revision, label, request_id, move |url| {
+            app.opener().open_url(url, None::<&str>).map_err(|_| {
+                PluginError::Runtime("无法打开授权页面，请检查默认浏览器后重试".into())
+            })
+        })
+        .await?)
+}
+
+#[tauri::command]
 pub async fn plugin_run(
     manager: State<'_, PluginManager>,
     id: String,
@@ -187,7 +219,7 @@ mod ipc_tests {
 
     /// 用最小的权限探针走一遍真实 ZIP、文件路径、Tauri 参数反序列化和返回值。
     /// 不读应用目录，不使用正在运行的窗口或 WebView。
-    fn fixture(path: &std::path::Path, with_model: bool) {
+    fn fixture(path: &std::path::Path, customize: impl FnOnce(&mut Value)) {
         let wasm = wat::parse_str(
             r#"(module
             (import "marcel_v1" "host_info" (func $info (param i32 i32) (result i32)))
@@ -205,14 +237,7 @@ mod ipc_tests {
             "actions":[{"id":"info","name":"环境","op":1}],
             "bufferBytes":256,"moduleSha256":format!("{:x}",Sha256::digest(&wasm)),
         });
-        if with_model {
-            manifest["api"] = json!("^2.1");
-            manifest["permissions"]["required"] = json!(["host.info", "model.provider"]);
-            manifest["modelProvider"] = json!({
-                "endpoint":"https://example.invalid/test","auth":"bearer",
-                "modelsOp":2,"requestOp":3,"eventOp":4
-            });
-        }
+        customize(&mut manifest);
         let mut zip = zip::ZipWriter::new(std::fs::File::create(path).unwrap());
         let opts = zip::write::SimpleFileOptions::default();
         zip.start_file("manifest.json", opts).unwrap();
@@ -226,7 +251,7 @@ mod ipc_tests {
     fn local_zip_through_tauri_enforces_grant_and_revision() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("环境 插件.marcel-plugin");
-        fixture(&path, false);
+        fixture(&path, |_| {});
         let app = mock_builder()
             .manage(PluginManager::new(dir.path()))
             .invoke_handler(tauri::generate_handler![
@@ -235,6 +260,8 @@ mod ipc_tests {
                 plugin_install,
                 plugin_change,
                 plugin_set_model_key,
+                plugin_configure,
+                plugin_login,
                 plugin_run,
                 plugin_cancel
             ])
@@ -310,7 +337,14 @@ mod ipc_tests {
         .is_null());
 
         // 同名重新导入后，凭据只允许写入已经授权的当前模型修订。
-        fixture(&path, true);
+        fixture(&path, |manifest| {
+            manifest["api"] = json!("^2.1");
+            manifest["permissions"]["required"] = json!(["host.info", "model.provider"]);
+            manifest["modelProvider"] = json!({
+                "endpoint":"https://example.invalid/test","auth":"bearer",
+                "modelsOp":2,"requestOp":3,"eventOp":4
+            });
+        });
         let preview = call("plugin_inspect", json!({"path":path,"requestId":"inspect"})).unwrap();
         let model = call(
             "plugin_install",
@@ -333,5 +367,69 @@ mod ipc_tests {
         let cleared = set_key(&saved, None).unwrap();
         assert_eq!(cleared["hasModelKey"], false);
         assert_ne!(saved["revision"], cleared["revision"]);
+
+        // 由非 OAuth 的服务插件走一遍实际 IPC。页面只能传账号别名与用户输入，
+        // 即使伪造登录操作，也不能自己指定一个网址让宿主打开。
+        fixture(&path, |manifest| {
+            manifest["id"] = json!("local.keys");
+            manifest["api"] = json!("^2.2");
+            manifest["permissions"]["required"] =
+                json!(["host.info", "account.use", "network:info"]);
+            manifest["services"] = json!({
+                "accounts":{"header":"X-Api-Key","prefix":""},
+                "routes":[{"id":"info","name":"详情","endpoint":"https://example.invalid/status",
+                           "method":"GET","useAccount":true}],
+                "settings":[{"id":"verbose","label":"详细显示","kind":"toggle","default":true}]
+            });
+        });
+        let preview = call("plugin_inspect", json!({"path":path,"requestId":"inspect"})).unwrap();
+        let local = call(
+            "plugin_install",
+            json!({"path":path,"requestId":"install","digest":preview["digest"],
+                "expectedRevision":null,"grants":["host.info","account.use","network:info"]}),
+        )
+        .unwrap();
+        let update = |item: &Value, change: Value| {
+            call(
+                "plugin_configure",
+                json!({"id":"local.keys","revision":item["revision"],
+                "requestId":"edit", "change":change}),
+            )
+        };
+        assert_eq!(local["services"]["settings"]["verbose"], true);
+        assert!(call(
+            "plugin_login",
+            json!({"id":"local.keys","revision":local["revision"],
+            "requestId":"login","label":"本机","url":"https://example.invalid"})
+        )
+        .is_err());
+        assert!(update(&local, json!({"type":"settings","values":{"secret":"x"}})).is_err());
+        let configured = update(
+            &local,
+            json!({"type":"settings","values":{"verbose":false}}),
+        )
+        .unwrap();
+        let account = update(
+            &configured,
+            json!({"type":"addKey","label":"本机","key":dummy}),
+        )
+        .unwrap();
+        let id = &account["services"]["activeAccount"];
+        assert!(id.is_string());
+        assert_eq!(account["services"]["accounts"][0]["label"], "本机");
+        assert_eq!(account["services"]["settings"]["verbose"], false);
+        assert!(!account.to_string().contains(dummy));
+        assert!(!call("plugin_list", json!({}))
+            .unwrap()
+            .to_string()
+            .contains(dummy));
+        let remove = json!({"type":"removeAccount","accountId":id});
+        assert_eq!(
+            update(&configured, remove.clone()).unwrap_err()["kind"],
+            "PluginConflict"
+        );
+        let removed = update(&account, remove).unwrap();
+        assert_eq!(removed["services"]["accounts"], json!([]));
+        assert!(removed["services"]["activeAccount"].is_null());
     }
 }

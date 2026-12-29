@@ -6,7 +6,7 @@ import { invoke } from '@tauri-apps/api/core';
 import type { ChannelConfig, LlmRegistry, ModelEntry } from '@/lib/types';
 import { createModel, emptyRegistry, pluginChannelUrl } from '@/lib/llmRegistry';
 import { changePlugin, installPlugin, publishPluginList, setPluginModelKey } from '@/lib/localPlugins';
-import { modelPlugin } from '@/lib/modelPlugin.test-fixture';
+import { accountPlugin, modelPlugin } from '@/lib/modelPlugin.test-fixture';
 import { getLlmChannelHeaders, llmListModels, saveLlmChannelHeaders } from '@/lib/tauri';
 import ChannelEditModal from './ChannelEditModal';
 
@@ -359,6 +359,57 @@ describe('桌面本机模型插件渠道', () => {
     expect(document.body.textContent).toContain('此设备已保存密钥');
     expect(document.body.textContent).not.toContain('暂时无法读取插件密钥');
     expect(ipc).toHaveBeenCalledOnce();
+    noDirectCredentials();
+  });
+
+  it('仅披露已允许的额外服务。目录拒绝凭据后更新账号提示，不自动重发请求', async () => {
+    const current = accountPlugin();
+    const expired = {
+      ...current, services: {
+        ...current.services!, accounts: current.services!.accounts.map((account) => ({ ...account, needsLogin: true })),
+      },
+    };
+    ipc.mockResolvedValueOnce([current]).mockResolvedValueOnce([expired]);
+    await edit(channel);
+    expect(document.body.textContent).toContain('https://models.example.com/catalog');
+    expect(document.body.textContent).not.toContain('https://usage.example.com/quota');
+    expect(document.body.textContent).toContain('当前账号 个人');
+    expect(document.body.textContent).not.toContain('Bearer');
+    vi.mocked(llmListModels).mockRejectedValueOnce({ kind: 'Other', message: '目录无法验证当前账号' });
+    await click('获取模型列表');
+    expect(llmListModels).toHaveBeenCalledWith(channel.id, channel.baseUrl, null, {
+      revision: current.revision, requestId: expect.any(String),
+    });
+    expect(llmListModels).toHaveBeenCalledOnce();
+    expect(ipc.mock.calls).toEqual([['plugin_list'], ['plugin_list']]);
+    expect(document.body.textContent).toContain('目录无法验证当前账号');
+    expect(document.body.textContent).toContain('请在「插件设置」重新登录');
+    await click('重试');
+    expect(llmListModels).toHaveBeenCalledTimes(2);
+    expect(document.body.textContent).toContain('local-chat');
+    noDirectCredentials();
+  });
+
+  it.each([false, true])('换包或切换账号后不自动向新服务发起目录请求（原先可联网 %s）', async (services) => {
+    const original = services ? accountPlugin() : modelPlugin();
+    const changed = { ...accountPlugin(), revision: 'updated' };
+    ipc.mockResolvedValue([original]);
+    await edit(channel);
+    let finish!: (models: { id: string }[]) => void;
+    vi.mocked(llmListModels).mockReturnValueOnce(new Promise((resolve) => { finish = resolve; }));
+    await click('获取模型列表');
+    if (services) ipc.mockResolvedValueOnce(true);
+    await act(async () => publishPluginList([changed]));
+    await act(async () => finish([{ id: 'stale' }]));
+    expect(document.body.textContent).toContain('请核对服务后重试');
+    expect(document.body.textContent).not.toContain('stale');
+    expect(llmListModels).toHaveBeenCalledOnce();
+    expect(ipc.mock.calls.filter(([cmd]) => cmd === 'plugin_cancel')).toHaveLength(services ? 1 : 0);
+    await click('重试');
+    expect(llmListModels).toHaveBeenLastCalledWith(channel.id, channel.baseUrl, null, {
+      revision: changed.revision, requestId: expect.any(String),
+    });
+    expect(document.body.textContent).toContain('local-chat');
     noDirectCredentials();
   });
 

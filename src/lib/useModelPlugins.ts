@@ -5,6 +5,8 @@ import {
   isModelPluginEnabled,
   listPlugins,
   MODEL_KEY_UNAVAILABLE,
+  pluginAccountIssue,
+  publishPluginList,
   subscribePluginChanges,
   type InstalledPlugin,
 } from './localPlugins';
@@ -21,20 +23,25 @@ const pending: ModelPlugins = { plugins: null, error: null };
 export function useModelPlugins(active: boolean) {
   const [catalog, setCatalog] = useState(pending);
   const pendingRequest = useRef<symbol | null>(null);
-  const reload = useCallback(() => {
+  const read = useCallback((background: boolean) => {
     if (!active) return;
     const id = Symbol();
     pendingRequest.current = id;
-    setCatalog(pending);
+    if (!background) setCatalog(pending);
     void listPlugins().then(
       (plugins) => {
-        if (pendingRequest.current === id) setCatalog({ plugins, error: null });
+        if (pendingRequest.current !== id) return;
+        if (background) publishPluginList(plugins);
+        else setCatalog({ plugins, error: null });
       },
       (err) => {
-        if (pendingRequest.current === id) setCatalog({ plugins: null, error: getErrorMessage(err) });
+        if (!background && pendingRequest.current === id) setCatalog({ plugins: null, error: getErrorMessage(err) });
       },
     );
   }, [active]);
+  const reload = useCallback(() => read(false), [read]);
+  // 服务拒绝凭据后重读本机状态，保留原始报错，不在后台重发网络请求。
+  const recheckAccount = useCallback(() => read(true), [read]);
   useEffect(() => {
     if (!active) {
       setCatalog(pending);
@@ -51,7 +58,7 @@ export function useModelPlugins(active: boolean) {
       unsubscribe();
     };
   }, [active, reload]);
-  return useMemo(() => ({ ...catalog, reload }), [catalog, reload]);
+  return useMemo(() => ({ ...catalog, reload, recheckAccount }), [catalog, reload, recheckAccount]);
 }
 
 interface PluginChannelStatus {
@@ -61,7 +68,7 @@ interface PluginChannelStatus {
   canList: boolean;
 }
 
-/** 原渠道和模型仍保留在设置里。列模型完全在本机完成，只有发起对话才会用到密钥。 */
+/** 原渠道和模型仍保留在设置里。缺少凭据时允许列模型，具体服务是否需要账号由宿主逐次检查。 */
 export function pluginChannelStatus(
   channel: Pick<ChannelConfig, 'apiProtocol' | 'baseUrl'>,
   { plugins, error }: ModelPlugins,
@@ -81,6 +88,9 @@ export function pluginChannelStatus(
   if (!plugin.manifest.modelProvider) return unavailable('当前插件版本不提供模型');
   if (!isModelPluginEnabled(plugin)) return unavailable('插件需要重新授权');
   if (plugin.modelKeyUnavailable) return { label, plugin, issue: MODEL_KEY_UNAVAILABLE, canList: true };
-  const needsKey = plugin.manifest.modelProvider.auth === 'bearer' && !plugin.hasModelKey;
-  return { label, plugin, issue: needsKey ? '请先设置插件密钥' : null, canList: true };
+  const { auth } = plugin.manifest.modelProvider;
+  // 只有模型端点本身的凭据要求能够阻止选择模型。额外服务可能只用于某个手动操作。
+  const issue = auth === 'account' ? pluginAccountIssue(plugin)
+    : auth === 'bearer' && !plugin.hasModelKey ? '请先设置插件密钥' : null;
+  return { label, plugin, issue, canList: true };
 }

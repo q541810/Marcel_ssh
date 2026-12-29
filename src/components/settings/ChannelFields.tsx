@@ -92,6 +92,7 @@ function PluginBinding({ editor, Picker }: Props) {
       {target && (
         <PluginModelDisclosure
           provider={target}
+          plugin={plugin}
           hasModelKey={status?.canList && !plugin?.modelKeyUnavailable ? plugin?.hasModelKey : undefined}
         />
       )}

@@ -10,6 +10,7 @@ import MobileSheet from '@/mobile/ui/MobileSheet';
 import MobileSelect from '@/mobile/ui/MobileSelect';
 import { resetBackHandlers } from '@/lib/backHandler';
 import { pluginChannelUrl } from '@/lib/llmRegistry';
+import { accountPlugin } from '@/lib/modelPlugin.test-fixture';
 import { pluginChannelStatus, useModelPlugins } from '@/lib/useModelPlugins';
 import {
   isModelPluginEnabled,
@@ -154,12 +155,16 @@ function keyField() {
 
 async function enterKey(value: string) {
   const field = keyField()!;
+  await enterValue(field, value);
+  return field;
+}
+
+async function enterValue(field: HTMLInputElement, value: string) {
   const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!;
   await act(async () => {
     setter.call(field, value);
     field.dispatchEvent(new Event('input', { bubbles: true }));
   });
-  return field;
 }
 
 function deferred<T>() {
@@ -718,5 +723,453 @@ describe('本机插件设置', () => {
     await act(async () => { run.resolve({ output: '过期结果', elapsedMs: 1, memoryBytes: 2 }); });
     expect(document.body.textContent).not.toContain('过期结果');
     expect(button('试运行')).toBeUndefined();
+  });
+});
+
+describe('插件服务与账号入口', () => {
+  const logged = accountPlugin(modelPlugin.manifest.id);
+  const loggedOut: InstalledPlugin = {
+    ...logged, services: { ...logged.services!, accounts: [], activeAccount: null },
+  };
+  const alias = () => document.querySelector<HTMLInputElement>('[aria-label=插件账号] input:not([type=password])')!;
+  const sheet = () => document.querySelector<HTMLElement>('[role=dialog]')!;
+  const toggle = async (index: number) => act(async () =>
+    sheet().querySelectorAll<HTMLButtonElement>('[role=switch]')[index].click());
+
+  it.each([false, true])('逐项披露授权和换令牌地址，未勾选的服务不会在登录时取得凭据（手机 %s）', async (mobile) => {
+    const { manifest, digest, grants } = loggedOut;
+    const installed = { ...loggedOut, grants: [...grants, 'storage.local'] };
+    pick.mockResolvedValueOnce('service.zip');
+    ipc.mockResolvedValueOnce([]).mockResolvedValueOnce({
+      manifest, digest, current: null, downgrade: false,
+    }).mockResolvedValueOnce(installed);
+    await render({ mobile });
+    await click('导入插件');
+    const preview = sheet().textContent;
+    for (const expected of [
+      'https://login.example.com/authorize', 'https://login.example.com/tenant', 'https://token.example.com/token',
+      '公开配置', 'marcel-public', 'models、usage', 'X-Api-Key', '使用当前账号', 'https://models.example.com/v1/chat',
+      'GET', 'https://models.example.com/catalog', 'POST', 'https://usage.example.com/quota', '在本机保存和读取数据',
+    ]) expect(preview).toContain(expected);
+    expect(preview).not.toContain('Bearer');
+    const choices = sheet().querySelectorAll('[role=switch]');
+    expect(choices).toHaveLength(2);
+    for (const choice of choices) expect(choice.getAttribute('aria-checked')).toBe('false');
+    await toggle(0);
+    await toggle(1);
+    await toggle(0);
+    await click('安装并启用');
+    expect(ipc).toHaveBeenLastCalledWith('plugin_install', {
+      path: 'service.zip', digest, expectedRevision: null, grants: installed.grants, requestId: expect.any(String),
+    });
+    expect(host.textContent).toContain('请在「插件设置」登录账号');
+    await click('插件设置');
+    expect(sheet().textContent).toContain('https://models.example.com/v1/chat');
+    expect(sheet().textContent).toContain('https://models.example.com/catalog');
+    expect(sheet().textContent).not.toContain('https://usage.example.com/quota');
+    expect(sheet().textContent).toContain('涉及不同来源');
+    expect(ipc).toHaveBeenCalledTimes(3);
+  });
+
+  it('旧版清单预留服务权限时不显示可授权开关或账号入口', async () => {
+    ipc.mockResolvedValueOnce([{
+      ...plugin, manifest: { ...manifest, permissions: { required: [], optional: ['storage.local', 'network:q', 'account.use'] } },
+    }]);
+    await render();
+    expect(button('插件设置')).toBeUndefined();
+    await click('管理');
+    expect(sheet().querySelectorAll('[role=switch]')).toHaveLength(0);
+    expect(sheet().textContent).toContain('当前版本不支持');
+  });
+
+  it.each([false, true])('设置保存后切换开关或恢复默认，立即清除已保存提示（手机 %s）', async (mobile) => {
+    const original: InstalledPlugin = {
+      ...plugin,
+      manifest: {
+        ...manifest, api: '^2.2', bufferBytes: 4096, permissions: { required: [], optional: [] },
+        services: {
+          routes: [],
+          settings: [{ id: 'details', label: '显示详情', default: false, kind: 'toggle', options: [] }],
+        },
+      },
+      services: { accounts: [], activeAccount: null, settings: { details: false }, hasData: false },
+    };
+    const saved = { ...original, revision: 'two', services: { ...original.services, settings: { details: true } } };
+    ipc.mockResolvedValueOnce([original]).mockResolvedValueOnce(saved);
+    await render({ mobile });
+    await click('插件设置');
+    await toggle(0);
+    await click('保存设置');
+    expect(sheet().textContent).toContain('已保存设置');
+    await toggle(0);
+    expect(sheet().textContent).not.toContain('已保存设置');
+    expect(sheet().textContent).toContain('有未保存的修改');
+    await click('撤销修改');
+    await click('恢复默认');
+    expect(sheet().textContent).not.toContain('已保存设置');
+    expect(sheet().textContent).toContain('有未保存的修改');
+  });
+
+  it('只有单独服务需要登录时，未登录仍可选择免密模型', async () => {
+    const mixed: InstalledPlugin = {
+      ...loggedOut, manifest: {
+        ...loggedOut.manifest, modelProvider: { ...loggedOut.manifest.modelProvider!, auth: 'none' },
+      },
+    };
+    ipc.mockResolvedValue([mixed]);
+    await render({ observeModelStatus: true });
+    expect(host.textContent).toContain('请在「插件设置」登录账号');
+    expect(host.querySelector('[data-model-status]')!.textContent).toBe('可用');
+  });
+
+  it.each([false, true])('登录可取消和重试，切换账号和保存设置均使用刚返回的修订（手机 %s）', async (mobile) => {
+    const first = deferred<InstalledPlugin>();
+    const next = { ...logged, revision: 'two' };
+    const second = {
+      ...logged, revision: 'three', services: {
+        ...logged.services!, activeAccount: 'acct-b',
+        accounts: [...logged.services!.accounts, { id: 'acct-b', label: '工作', needsLogin: false }],
+      },
+    };
+    ipc.mockResolvedValueOnce([loggedOut]).mockResolvedValueOnce([loggedOut]);
+    await render({ mobile, observeModelStatus: true });
+    expect(host.querySelector('[data-model-status]')!.textContent).toContain('登录账号');
+    await click('插件设置');
+    await enterValue(alias(), ' 个人 ');
+    ipc.mockReturnValueOnce(first.promise).mockResolvedValueOnce(true);
+    await click('在浏览器登录');
+    const requestId = (ipc.mock.calls[2][1] as { requestId: string }).requestId;
+    expect(ipc).toHaveBeenLastCalledWith('plugin_login', {
+      id: loggedOut.manifest.id, revision: loggedOut.revision, label: '个人', requestId,
+    });
+    expect(sheet().textContent).toContain('请在浏览器完成授权');
+    expect(alias().disabled).toBe(true);
+    await click('取消登录');
+    await click('取消登录');
+    expect(ipc.mock.calls.slice(3)).toEqual([['plugin_cancel', { requestId }]]);
+    await act(async () => first.reject({ kind: 'Cancelled', message: '取消' }));
+    expect(alias().value).toBe(' 个人 ');
+    expect(sheet().textContent).toContain('已取消');
+    ipc.mockResolvedValueOnce(next).mockResolvedValueOnce([next]);
+    await click('在浏览器登录');
+    expect(ipc.mock.calls[4][1]).toMatchObject({ requestId: expect.not.stringMatching(requestId) });
+    expect(host.querySelector('[data-model-status]')!.textContent).toBe('可用');
+    expect(sheet().textContent).toContain('已登录');
+    await click('添加账号');
+    await enterValue(alias(), '工作');
+    ipc.mockResolvedValueOnce(second).mockResolvedValueOnce([second]);
+    await click('在浏览器登录');
+    expect(ipc.mock.calls[6][1]).toMatchObject({ revision: 'two', label: '工作' });
+    expect(host.textContent).toContain('当前账号 工作');
+    const selected = {
+      ...second, revision: 'four', services: { ...second.services, activeAccount: 'acct-a' },
+    };
+    ipc.mockResolvedValueOnce(selected).mockResolvedValueOnce([selected]);
+    await click('切换');
+    expect(ipc.mock.calls[8]).toEqual(['plugin_configure', {
+      id: logged.manifest.id, revision: 'three', requestId: expect.any(String),
+      change: { type: 'selectAccount', accountId: 'acct-a' },
+    }]);
+    await input('昵称🌍');
+    const saved = {
+      ...selected, revision: 'five', services: { ...selected.services, settings: { nickname: '昵称🌍' } },
+    };
+    ipc.mockResolvedValueOnce(saved).mockResolvedValueOnce([saved]);
+    await click('保存设置');
+    expect(ipc.mock.calls[10]).toEqual(['plugin_configure', {
+      id: logged.manifest.id, revision: 'four', requestId: expect.any(String),
+      change: { type: 'settings', values: saved.services.settings },
+    }]);
+    expect(sheet().textContent).toContain('已保存设置');
+    await click('返回插件列表');
+    await click('试运行');
+    expect(sheet().textContent).toContain('当前账号 个人');
+    expect(sheet().textContent).not.toContain('仅在本机试运行');
+    expect(sheet().textContent).toContain('https://models.example.com/catalog');
+    expect(sheet().textContent).not.toContain('https://usage.example.com/quota');
+    ipc.mockResolvedValueOnce({ output: 'ok', elapsedMs: 5, memoryBytes: 65536 });
+    await click('运行');
+    expect(ipc).toHaveBeenLastCalledWith('plugin_run', expect.objectContaining({ revision: 'five' }));
+  });
+
+  const activeWork = {
+    ...logged, services: {
+      ...logged.services!, activeAccount: 'acct-b',
+      accounts: [...logged.services!.accounts, { id: 'acct-b', label: '工作', needsLogin: false }],
+    },
+  };
+
+  it.each([false, true])('切换时目标账号刚失效，保留原账号、错误和设置草稿，可直接同名重登（手机 %s）', async (mobile) => {
+    const expired = {
+      ...activeWork, services: {
+        ...activeWork.services,
+        accounts: activeWork.services.accounts.map((account) => ({ ...account, needsLogin: account.id === 'acct-a' })),
+      },
+    };
+    const message = '此账号登录已失效，请重新登录后使用。';
+    ipc.mockResolvedValueOnce([activeWork]).mockRejectedValueOnce({ kind: 'Other', message })
+      .mockResolvedValueOnce([expired]);
+    await render({ mobile });
+    await click('插件设置');
+    await input('尚未保存的昵称');
+    await click('切换');
+    expect(ipc.mock.calls.map(([command]) => command)).toEqual(['plugin_list', 'plugin_configure', 'plugin_list']);
+    expect(sheet().querySelector('[role=alert]')?.textContent).toBe(message);
+    expect(sheet().textContent).toContain('工作当前账号');
+    expect(host.textContent).toContain('当前账号 工作');
+    expect(button('切换')).toBeUndefined();
+    expect(sheet().querySelector('textarea')!.value).toBe('尚未保存的昵称');
+    await click('重新登录');
+    expect(alias().value).toBe('个人');
+    expect(button('在浏览器登录')!.disabled).toBe(false);
+    expect(sheet().textContent).toContain('替换同名失效账号');
+    expect(ipc).toHaveBeenCalledTimes(3);
+  });
+
+  it('取消切换不重读账号，修订冲突只走既有关闭与刷新流程', async () => {
+    ipc.mockResolvedValueOnce([activeWork])
+      .mockRejectedValueOnce({ kind: 'Cancelled', message: '用户取消' })
+      .mockRejectedValueOnce({ kind: 'PluginConflict', message: '插件已被其他操作更新' })
+      .mockResolvedValueOnce([{ ...activeWork, revision: 'other' }]);
+    await render();
+    await click('插件设置');
+    await click('切换');
+    expect(ipc).toHaveBeenCalledTimes(2);
+    expect(sheet().textContent).toContain('已取消');
+    await click('切换');
+    expect(ipc).toHaveBeenCalledTimes(4);
+    expect(ipc).toHaveBeenLastCalledWith('plugin_list');
+    expect(host.textContent).toContain('插件已被其他操作更新');
+    expect(button('插件设置')!.disabled).toBe(false);
+  });
+
+  it('切换失败后重读状态也失败时，仍显示切换失败的原始原因', async () => {
+    ipc.mockResolvedValueOnce([activeWork])
+      .mockRejectedValueOnce({ kind: 'Other', message: '账号登录失效，请重新登录' })
+      .mockRejectedValueOnce({ kind: 'Other', message: '读取摘要失败' });
+    await render();
+    await click('插件设置');
+    await click('切换');
+    expect(ipc).toHaveBeenCalledTimes(3);
+    expect(sheet().querySelector('[role=alert]')?.textContent).toBe('账号登录失效，请重新登录');
+    expect(sheet().textContent).toContain('工作当前账号');
+  });
+
+  it('快速取消早于登录登记时，只需一次点击并始终取消同一请求', async () => {
+    const login = deferred<InstalledPlugin>();
+    ipc.mockResolvedValueOnce([loggedOut]).mockReturnValueOnce(login.promise)
+      .mockResolvedValueOnce(false).mockResolvedValueOnce(true);
+    await render();
+    await click('插件设置');
+    await enterValue(alias(), '个人');
+    await click('在浏览器登录');
+    const { requestId } = ipc.mock.calls[1][1] as { requestId: string };
+    vi.useFakeTimers();
+    try {
+      await click('取消登录');
+      expect(button('取消登录')!.disabled).toBe(true);
+      await act(() => vi.advanceTimersByTimeAsync(1000));
+      expect(ipc.mock.calls.slice(2)).toEqual([
+        ['plugin_cancel', { requestId }], ['plugin_cancel', { requestId }],
+      ]);
+      await act(async () => login.reject({ kind: 'Cancelled', message: '取消' }));
+      expect(sheet().textContent).toContain('已取消');
+      expect(button('在浏览器登录')!.disabled).toBe(false);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('手机返回会取消在途登录并释放临时保活，已提交结果仍能更新列表', async () => {
+    const login = deferred<InstalledPlugin>();
+    const startForegroundService = vi.fn();
+    const stopForegroundService = vi.fn();
+    vi.stubGlobal('AndroidBridge', { startForegroundService, stopForegroundService, setBackIntercept: vi.fn() });
+    ipc.mockResolvedValueOnce([loggedOut]).mockReturnValueOnce(login.promise).mockResolvedValueOnce(true);
+    await render({ mobile: true });
+    await click('插件设置');
+    await enterValue(alias(), '个人');
+    await click('在浏览器登录');
+    expect(startForegroundService).toHaveBeenCalledOnce();
+    expect(stopForegroundService).not.toHaveBeenCalled();
+    const args = ipc.mock.calls[1][1] as { requestId: string };
+    await act(async () => { window.__marcelHandleBack!(); });
+    expect(ipc).toHaveBeenLastCalledWith('plugin_cancel', { requestId: args.requestId });
+    expect(button('插件设置')!.disabled).toBe(false);
+    await act(async () => login.resolve({ ...logged, revision: 'two' }));
+    expect(stopForegroundService).toHaveBeenCalledOnce();
+    expect(host.textContent).toContain('当前账号 个人');
+    expect(button('插件设置')!.disabled).toBe(false);
+    await click('插件设置');
+    expect(sheet().textContent).toContain('个人当前账号');
+  });
+
+  it('手动添加密钥只提交一次，错误和冲突消息均不会回显密钥', async () => {
+    const manual: InstalledPlugin = {
+      ...loggedOut, manifest: {
+        ...loggedOut.manifest, services: {
+          ...loggedOut.manifest.services!, accounts: { header: 'Authorization', prefix: 'Token ' },
+        },
+      },
+    };
+    const secret = 'fake-test-only';
+    ipc.mockResolvedValueOnce([manual])
+      .mockRejectedValueOnce({ kind: 'Other', message: secret })
+      .mockRejectedValueOnce({ kind: 'PluginConflict', message: secret })
+      .mockResolvedValueOnce([{ ...manual, revision: 'updated' }]);
+    await render();
+    await click('管理');
+    await act(async () => {
+      [...sheet().querySelectorAll('button')].find((el) => el.textContent === '插件设置')!.click();
+    });
+    expect(sheet().textContent).toContain('Token ');
+    await enterValue(alias(), '个人');
+    const field = await enterKey(secret);
+    await click('保存密钥');
+    expect(ipc.mock.calls[1]).toEqual(['plugin_configure', {
+      id: logged.manifest.id, revision: manual.revision, requestId: expect.any(String),
+      change: { type: 'addKey', key: secret, label: '个人' },
+    }]);
+    expect(field.value).toBe('');
+    expect(document.body.innerHTML).not.toContain(secret);
+    expect(sheet().textContent).toContain('无法保存账号密钥');
+    await enterKey(secret);
+    await click('保存密钥');
+    expect(ipc).toHaveBeenLastCalledWith('plugin_list');
+    expect(host.textContent).toContain('插件已更改');
+    expect(document.body.innerHTML).not.toContain(secret);
+  });
+
+  it('已登录时修改权限或停用必须再次确认，取消后保留授权草稿', async () => {
+    ipc.mockResolvedValueOnce([logged]);
+    await render();
+    await click('管理');
+    await toggle(0);
+    await click('保存权限');
+    expect(sheet().textContent).toContain('全部账号、凭据和账号数据');
+    await click('取消');
+    await click('停用插件');
+    expect(button('确认停用')).toBeDefined();
+    await click('取消');
+    expect(ipc).toHaveBeenCalledTimes(1);
+    const accepted = [...logged.grants, 'network:quota'];
+    ipc.mockResolvedValueOnce({ ...loggedOut, grants: accepted, revision: 'two' });
+    await click('保存权限');
+    await click('保存并移除账号');
+    expect(ipc).toHaveBeenLastCalledWith('plugin_change', expect.objectContaining({
+      id: logged.manifest.id, revision: logged.revision, change: 'enable', grants: accepted,
+    }));
+    expect(host.textContent).toContain('请在「插件设置」登录账号');
+  });
+
+  it('更新后版本不兼容导致账号状态不可见，仍提示回退、停用或换包会删除账号数据', async () => {
+    const current = {
+      ...logged, services: null, grants: [], previous: manifest, problem: '当前版本不兼容',
+    };
+    ipc.mockResolvedValueOnce([current]).mockResolvedValueOnce({
+      manifest, digest: 'new-digest', current, downgrade: false,
+    });
+    pick.mockResolvedValueOnce('provider.zip');
+    await render({ mobile: true });
+    expect(button('插件设置')).toBeUndefined();
+    await click('管理');
+    await click('回退版本');
+    expect(sheet().textContent).toContain('如已保存账号');
+    await click('取消');
+    await click('停用插件');
+    expect(sheet().textContent).toContain('如已保存账号');
+    await act(async () => { window.__marcelHandleBack!(); });
+    await click('导入插件');
+    expect(sheet().textContent).toContain('如已保存账号');
+    expect(ipc.mock.calls.map(([cmd]) => cmd)).toEqual(['plugin_list', 'plugin_inspect']);
+  });
+
+  it('试运行结束后重新读取持久化数据和过期状态，关闭后可清除已撤权的旧数据', async () => {
+    const refreshed = {
+      ...logged, services: {
+        ...logged.services!, accounts: logged.services!.accounts.map((a) => ({ ...a, needsLogin: true })),
+        hasData: true,
+      },
+    };
+    ipc.mockResolvedValueOnce([logged])
+      .mockRejectedValueOnce({ kind: 'Other', message: '登录已失效' })
+      .mockResolvedValueOnce([refreshed])
+      .mockResolvedValueOnce({ ...logged, revision: 'two' });
+    await render({ mobile: true });
+    await click('试运行');
+    await click('运行');
+    await act(async () => { window.__marcelHandleBack!(); });
+    expect(host.textContent).toContain('请在「插件设置」重新登录');
+    await click('插件设置');
+    expect(button('重新登录')).toBeDefined();
+    await click('清除数据');
+    await click('确认清除');
+    expect(ipc).toHaveBeenLastCalledWith('plugin_configure', {
+      id: logged.manifest.id, revision: logged.revision, requestId: expect.any(String),
+      change: { type: 'clearData' },
+    });
+    expect(sheet().textContent).toContain('已清除插件数据');
+  });
+
+  it.each([false, true])('插件操作预选、确认、取消、重试和返回，保留设置草稿并更新存储状态（手机 %s）', async (mobile) => {
+    const item = {
+      ...logged,
+      grants: [...logged.grants, 'storage.local'],
+      manifest: {
+        ...logged.manifest,
+        actions: [...logged.manifest.actions, { id: 'recall', name: '查看上次结果', op: 5 }],
+      },
+    };
+    const running = deferred<PluginResult>();
+    const refreshed = { ...item, services: { ...item.services!, hasData: true } };
+    const back = async () => act(async () => {
+      if (mobile) window.__marcelHandleBack!();
+      else document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+    });
+    ipc.mockResolvedValueOnce([item]).mockReturnValueOnce(running.promise)
+      .mockResolvedValueOnce(true)
+      .mockResolvedValueOnce({ output: '记录 42', elapsedMs: 2, memoryBytes: 1024 })
+      .mockResolvedValueOnce([refreshed]);
+    await render({ mobile });
+    await click('插件设置');
+    await input('尚未保存');
+    const settings = sheet().querySelector('textarea')!;
+    expect(sheet().textContent).toContain('暂无数据');
+    await click('查询额度');
+    expect(document.querySelectorAll('[role=dialog]')).toHaveLength(2);
+    await back();
+    expect(settings.value).toBe('尚未保存');
+    expect(ipc).toHaveBeenCalledOnce();
+    await click('查看上次结果');
+    const dialogs = document.querySelectorAll('[role=dialog]');
+    const operation = dialogs[dialogs.length - 1];
+    expect(operation.textContent).toContain('查看上次结果');
+    expect(operation.textContent).toContain('未保存的修改不会参与本次运行');
+    expect(operation.textContent).not.toContain('尚未保存');
+    expect(ipc).toHaveBeenCalledOnce();
+    const field = operation.querySelector('textarea')!;
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!.call(field, '操作参数');
+      field.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    await click('运行');
+    const args = ipc.mock.calls[1][1] as { requestId: string };
+    expect(args).toEqual({
+      id: item.manifest.id, revision: item.revision, action: 'recall', input: '操作参数', requestId: expect.any(String),
+    });
+    await click('取消操作');
+    expect(ipc).toHaveBeenLastCalledWith('plugin_cancel', { requestId: args.requestId });
+    await act(async () => running.reject({ kind: 'Cancelled', message: '取消' }));
+    expect(field.value).toBe('操作参数');
+    await click('运行');
+    expect(operation.textContent).toContain('记录 42');
+    await back();
+    expect(ipc).toHaveBeenLastCalledWith('plugin_list');
+    expect(button('清除数据')).toBeDefined();
+    expect(settings.value).toBe('尚未保存');
+    expect(settings.matches(':disabled')).toBe(false);
+    expect(sheet().textContent).toContain('有未保存的修改');
+    await back();
+    expect(button('插件设置')!.disabled).toBe(false);
   });
 });

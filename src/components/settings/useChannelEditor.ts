@@ -180,7 +180,7 @@ export function useChannelEditor({ open, channel, registry, hasKey, onSave, onCl
 
   return {
     draft, setDraft, draftChannelId, setLocalModels, modelEditor, setModelEditor,
-    fetchOpen, setFetchOpen, canFetch, error, setError, confirmDelete, setConfirmDelete, handleSave,
+    fetchOpen: open && fetchOpen, setFetchOpen, canFetch, error, setError, confirmDelete, setConfirmDelete, handleSave,
     isNew: !channel, pluginMode, catalog, status, reserved, switchSource,
     // 插件来源的调用方拿不到普通渠道的 Key 或请求头草稿。
     apiKeyInput: pluginMode ? '' : apiKeyInput,
