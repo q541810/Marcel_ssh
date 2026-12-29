@@ -7,6 +7,9 @@
 //! 本模块由 Windows 测试配置挂载；历史投影本身的跨平台契约另有独立测试。
 //! 运行：`cargo test --lib scripted_production_loop -- --nocapture`。
 
+#[path = "plugin_tests.rs"]
+mod plugin_tests;
+
 #[path = "view_image_tests.rs"]
 mod view_image_tests;
 
@@ -1076,6 +1079,7 @@ fn scripted_production_loop_reserves_before_start_and_releases_before_terminal_e
         .await;
         assert!(matches!(compact, Err(AppError::ConversationBusy(_))));
         let fallback = crate::commands::agent_conversation::agent_save_user_message(
+            app.handle().clone(),
             app.state::<AppState>(),
             id.clone(),
             "未发送的输入".into(),

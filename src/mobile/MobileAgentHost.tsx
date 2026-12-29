@@ -605,13 +605,7 @@ export default function MobileAgentHost({
             <Bookmark className="h-4 w-4 flex-shrink-0 text-fg-secondary" aria-hidden />
             <span className="min-w-0 flex-1 text-fg">这段对话带着的记忆</span>
             <span className="text-meta text-fg-tertiary">
-              {!canInteract
-                ? "连接后可查看"
-                : injectedMemories.data
-                  ? injectedMemories.data.enabled
-                    ? `${injectedMemories.data.items.length} 条`
-                    : "已关闭"
-                  : ""}
+              {!canInteract ? "连接后可查看" : injectedMemories.indicator.label}
             </span>
             <ChevronRight className="h-4 w-4 flex-shrink-0 text-fg-disabled" aria-hidden />
           </button>
@@ -627,6 +621,7 @@ export default function MobileAgentHost({
           <InjectedMemoryList
             data={injectedMemories.data}
             error={injectedMemories.error}
+            onRetry={injectedMemories.retry}
             focus={activeSession?.configId ? { scope: "host", key: activeSession.configId } : undefined}
             mobile
             onNavigate={() => setMemorySheetOpen(false)}

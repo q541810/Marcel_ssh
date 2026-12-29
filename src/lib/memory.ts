@@ -10,6 +10,7 @@
  * 写入一律经后端（`memory_apply` 等命令），前端不自己拼库里的状态。
  */
 import type { ConversationUsage, SavedConnection } from './types';
+import type { ProviderBinding } from './localPlugins';
 
 export type MemoryScope = 'user' | 'group' | 'host';
 export type MemoryKind = 'preference' | 'fact' | 'lesson' | 'change';
@@ -145,6 +146,10 @@ export interface MemoryOverview {
 export type Carried = MemoryInject;
 
 export interface InjectedMemories {
+  /** 插件模式只返回本机选择，不预取插件内容，也不展示内置库的条目。 */
+  provider?: ProviderBinding | null;
+  /** 读取选择失败或读取时发生切换，空列表不代表没有记忆。 */
+  providerUnavailable?: boolean;
   items: MemoryItem[];
   /** 对话已开始、注入内容已冻结；`false` = 列的是「开始时会带上的」。 */
   frozen: boolean;

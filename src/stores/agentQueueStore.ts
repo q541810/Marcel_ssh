@@ -23,6 +23,7 @@ import { create } from "zustand";
 import { deletePersistedImagePaths } from "@/lib/imageAttach";
 import { agentChangeInterjection, agentDeleteMessageImage, agentRequestInterjection } from "@/lib/tauri";
 import type { AgentTask, LlmStreamEvent } from "@/lib/types";
+import { rewrittenUserInput } from "@/lib/userInput";
 import { encodeAgentImages, prepareAgentInput } from "./agentDraftPayload";
 import { resetAutoContinues } from "./wakeBudget";
 import { getErrorMessage, parseAppError } from "@/lib/errors";
@@ -50,6 +51,7 @@ interface Interjection {
   taskId: string;
   requestId: string;
   phase: "preparing" | "waiting" | "reserved" | "withdrawing" | "forcing" | "forced";
+  rewrittenText?: string;
 }
 
 export interface QueuedMessage {
@@ -191,9 +193,19 @@ function pendingFor(conversationId: string, taskId: string, requestId?: string) 
 
 function updateInsert(message: QueuedMessage, interjection?: Interjection, insertError?: string) {
   // 对象身份同时校验了请求和阶段。较晚到达的命令响应不能覆盖已消费/撤销的消息。
+  const current = message.interjection;
+  if (interjection && current?.requestId === interjection.requestId && current.rewrittenText !== undefined) {
+    interjection = { ...interjection, rewrittenText: current.rewrittenText };
+  }
   setItems(message.conversationId, (list) =>
     list.map((m) => m === message ? { ...m, interjection, insertError } : m),
   );
+}
+
+/** 改写不是送达回执。只给同一请求暂存正文，撤销、失败、强制重开都保留原草稿。 */
+export function noteInterjectionRewrite(conversationId: string, taskId: string, requestId: string, text: string) {
+  const entry = pendingFor(conversationId, taskId, requestId);
+  if (entry?.interjection) updateInsert(entry, { ...entry.interjection, rewrittenText: text });
 }
 
 function promote(message: QueuedMessage) {
@@ -303,6 +315,9 @@ export function applyInterjection(
   flushPrevious?.();
   const { draft } = entry;
   const { prompt, userInput } = prepareAgentInput(draft.text, draftUserInput(draft), draft.images.length);
+  const input = entry.interjection.rewrittenText === undefined
+    ? { content: prompt, userInput }
+    : rewrittenUserInput(entry.interjection.rewrittenText, userInput);
   const conversation = useConversationStore.getState();
   conversation.markTailTurnState(conversationId, "completed");
   conversation.updateConversationMessages(conversationId, (messages) =>
@@ -313,7 +328,7 @@ export function applyInterjection(
   // 和普通发送一样更新最近会话顺序，后台对话中送达也不改变当前选中项。
   conversation.appendMessages(conversationId, [
     {
-      id: entry.id, dbId: event.dbId, role: "user", content: prompt, userInput,
+      id: entry.id, dbId: event.dbId, role: "user", ...input,
       timestamp: event.timestamp, imagePaths: event.imagePaths.length ? event.imagePaths : undefined,
     },
     { id: crypto.randomUUID(), role: "assistant", content: "", timestamp: event.timestamp, isLoading: true },
@@ -415,7 +430,16 @@ export async function drainQueue(conversationId: string): Promise<void> {
         draft.text,
         target.connectionId,
         ...draftImageArgs(draft),
-        { conversationId, userInput: draftUserInput(draft) },
+        {
+          conversationId,
+          userInput: draftUserInput(draft),
+          onInputRejected() {
+            // 启动成功时原缓存已交还。重试只复用队列原来持有的图片字节。
+            const images = draft.images.map((image) => ({ ...image, persistedPath: undefined }));
+            // 终态订阅统一决定暂停或强制插话重开，提前暂停会挡住用户指定的那一条。
+            setItems(conversationId, (list) => [{ ...head, draft: { ...draft, images } }, ...list]);
+          },
+        },
       );
     } catch (error) {
       const committed =

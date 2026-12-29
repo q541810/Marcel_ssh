@@ -85,7 +85,11 @@ impl ConversationPersister {
     }
 
     /// Auto-update conversation title from the first user message if title is still default or empty.
-    pub fn update_title_from_first_user_msg(&self, messages: &[LlmMessage]) {
+    pub fn update_title_from_first_user_msg(
+        &self,
+        messages: &[LlmMessage],
+        user_input: Option<&serde_json::Value>,
+    ) {
         // 先检查当前会话标题，如果不是默认名（如 "新会话" 或空），说明已经被设置过或用户自定义过，不覆盖
         if let Ok(Some(conv)) = self.conv_db.get_conversation(&self.conversation_id) {
             let trimmed = conv.title.trim();
@@ -94,15 +98,32 @@ impl ConversationPersister {
             }
         }
 
-        if let Some(msg) = messages
-            .iter()
-            .find(|m| m.role == LlmRole::User && (!m.content.is_empty() || m.image_paths.is_some()))
-        {
-            let title = if msg.content.is_empty() {
-                "[image]".to_string()
+        if let Some(index) = messages.iter().position(|m| {
+            m.role == LlmRole::User && (!m.content.is_empty() || m.image_paths.is_some())
+        }) {
+            // 只有首条恰为本轮输入时才可用它的元数据。标题不应取卡片引用、
+            // Skill 全文、文本附件正文或本机原图路径，也不能预先保存插件改写前的原文。
+            let input = user_input.filter(|_| index + 1 == messages.len());
+            let seed = if let Some(input) = input {
+                [
+                    input["text"].as_str(),
+                    input["textAttachments"][0]["name"].as_str(),
+                    input["skills"][0]["name"].as_str(),
+                ]
+                .into_iter()
+                .flatten()
+                .map(str::trim)
+                .find(|value| !value.is_empty())
+                .unwrap_or("[image]")
             } else {
-                msg.content.chars().take(30).collect::<String>()
+                let plain = messages[index].content.trim();
+                if plain.is_empty() {
+                    "[image]"
+                } else {
+                    plain
+                }
             };
+            let title = seed.chars().take(30).collect::<String>();
             let _ = self
                 .conv_db
                 .update_conversation_title(&self.conversation_id, &title);
@@ -844,6 +865,40 @@ mod tests {
     }
 
     #[test]
+    fn first_title_uses_checked_body_without_quoted_text_or_files() {
+        let db = std::sync::Arc::new(ConversationDb::in_memory().unwrap());
+        for (input, expected) in [
+            (
+                serde_json::json!({"text":"  改写后  ", "pluginRewritten":true}),
+                "改写后",
+            ),
+            (
+                serde_json::json!({"text":"", "textAttachments":[{"name":"说明.txt","content":"正文"}]}),
+                "说明.txt",
+            ),
+            (
+                serde_json::json!({"text":"", "skills":[{"name":"调研"}]}),
+                "调研",
+            ),
+            (
+                serde_json::json!({"text":"", "imageOriginalPaths":["/private/image.png"]}),
+                "[image]",
+            ),
+        ] {
+            let conv = db.create_conversation("host", "新会话").unwrap();
+            let persister = ConversationPersister::new(db.clone(), conv.id.clone());
+            persister.update_title_from_first_user_msg(
+                &[LlmMessage::user("卡片引用及文件信息")],
+                Some(&input),
+            );
+            assert_eq!(
+                db.get_conversation(&conv.id).unwrap().unwrap().title,
+                expected
+            );
+        }
+    }
+
+    #[test]
     fn update_title_from_first_user_msg_only_updates_when_default() {
         let db = std::sync::Arc::new(ConversationDb::in_memory().expect("db"));
         let conv = db.create_conversation("conn_1", "新会话").expect("create");
@@ -855,12 +910,15 @@ mod tests {
             LlmMessage::user("第二句话，不应该覆盖会话名"),
         ];
 
-        persister.update_title_from_first_user_msg(&messages);
+        persister.update_title_from_first_user_msg(
+            &messages,
+            Some(&serde_json::json!({"text":"最后一条"})),
+        );
         let loaded = db.get_conversation(&conv.id).unwrap().unwrap();
         assert_eq!(loaded.title, "第一句话，应该作为会话名");
 
         // 再次触发（包含更多用户消息），标题保持第一句，不会被最后一句覆盖
-        persister.update_title_from_first_user_msg(&messages);
+        persister.update_title_from_first_user_msg(&messages, None);
         let loaded2 = db.get_conversation(&conv.id).unwrap().unwrap();
         assert_eq!(loaded2.title, "第一句话，应该作为会话名");
     }

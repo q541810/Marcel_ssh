@@ -826,6 +826,7 @@ pub async fn agent_save_message_images(
 /// Persist a user message (e.g. after images saved but agent_start_task failed).
 #[tauri::command]
 pub async fn agent_save_user_message(
+    app: tauri::AppHandle,
     state: State<'_, AppState>,
     conversation_id: String,
     content: String,
@@ -838,6 +839,18 @@ pub async fn agent_save_user_message(
     }
     // 启动失败后的补写也会移动队尾，不能插到另一轮任务或压缩中间。
     let _permit = state.conversation_activity.try_turn(&conversation_id)?;
+    // 启动未成功时还没有通过正文检查，补写原文会让下一次请求以历史形式带上它。
+    use tauri::Manager;
+    if let Some(host) = app.try_state::<crate::plugins::PluginManager>() {
+        let unsafe_input = || AppError::Agent("无法验证插件改写，本次输入未保存".into());
+        let (installed, _) = host
+            .extension_snapshot()
+            .await
+            .map_err(|_| unsafe_input())?;
+        if crate::agent::hooks::PluginHooks::new(&host, &installed).checks_user_message() {
+            return Err(unsafe_input());
+        }
+    }
     let image_paths_json = image_paths
         .as_ref()
         .filter(|p| !p.is_empty())

@@ -472,7 +472,7 @@ struct ToolOutput<'a> {
     chunk: &'a str,
 }
 
-pub(super) fn emit_output(app: &AppHandle, event_name: &str, stream_id: &str, chunk: &str) {
+pub(crate) fn emit_output(app: &AppHandle, event_name: &str, stream_id: &str, chunk: &str) {
     emit_event(
         app,
         event_name,

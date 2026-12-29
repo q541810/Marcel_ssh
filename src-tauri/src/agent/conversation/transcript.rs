@@ -47,13 +47,44 @@ fn resume_after(
     Ok(last)
 }
 
+/// 切回内置时，上一轮的工具结果、助手答复可能还在生成。只认新一轮的
+/// user / notice 锚点，不能从晚到的输出或落在回合中间的压缩卡开始。
+fn first_turn_since(
+    conn: &Connection,
+    cid: &str,
+    since: DateTime<Utc>,
+) -> Result<Option<(String, i64)>> {
+    // 用日期下界走 idx_messages_conv_time。为历史库的 RFC3339 时区偏移
+    // 多留一天，精确时刻仍在统一转成 UTC 后比较。
+    let earliest = since
+        .date_naive()
+        .pred_opt()
+        .map(|d| d.to_string())
+        .unwrap_or_default();
+    let mut stmt = conn.prepare(
+        "SELECT created_at, rowid FROM messages
+         WHERE conversation_id = ?1 AND created_at >= ?2 AND role IN ('user', 'notice')
+         ORDER BY created_at, rowid",
+    )?;
+    let mut rows = stmt.query(params![cid, earliest])?;
+    while let Some(row) = rows.next()? {
+        let raw = row.get_ref(0)?.as_str()?;
+        if parse_created_at(raw) >= since {
+            return Ok(Some((raw.to_owned(), row.get(1)?)));
+        }
+    }
+    Ok(None)
+}
+
 impl ConversationDb {
     /// 进度推进到本段最后一条非压缩卡，即使尚未建立记忆库或复盘开关关闭。
+    /// 本机切换服务的边界同时限制正文和进度，不能替其他设备跳过旧回合。
     pub(crate) fn read_pending_transcript(
         &self,
         cid: &str,
         progress: Option<&ReflectionProgress>,
         store_created_at: Option<&str>,
+        builtin_since: Option<DateTime<Utc>>,
         up_to_latest_card: bool,
         enabled: bool,
     ) -> Result<Option<(ReflectionProgress, Transcript)>> {
@@ -62,15 +93,26 @@ impl ConversationDb {
             .map(|t| t.with_timezone(&Utc));
         let conn = self.conn.lock().unwrap();
         let tx = conn.unchecked_transaction()?;
-        let after = match progress {
+        let mut after = match progress {
             Some(p) => resume_after(&tx, cid, p)?,
             None => None,
         };
-        let bound = if after.is_some() {
+        let mut bound = if after.is_some() {
             "AND (created_at, rowid) > (?2, ?3)"
         } else {
             ""
         };
+        if let Some(since) = builtin_since {
+            let Some(first) = first_turn_since(&tx, cid, since)? else {
+                return Ok(None);
+            };
+            // 正常增量仍从进度的下一行开始。进度已越过首个锚点时保留本轮
+            // 尚未复盘的后半段（例如压缩完成后），也不重复读那条锚点。
+            if after.as_ref().is_none_or(|prior| prior < &first) {
+                after = Some(first);
+                bound = "AND (created_at, rowid) >= (?2, ?3)";
+            }
+        }
         let fields = if enabled {
             ", role, tool_calls_json"
         } else {
@@ -99,6 +141,10 @@ impl ConversationDb {
             }
 
             let created = parse_created_at(row.get_ref(1)?.as_str()?);
+            // 混合时区的历史库里，索引里的顺序可能与 UTC 先后不同。
+            if builtin_since.is_some_and(|since| created < since) {
+                continue;
+            }
             if tail.is_none() {
                 tail = Some(ReflectionProgress {
                     anchor_message_id: row.get(0)?,
@@ -152,7 +198,7 @@ mod tests {
         let db = create_test_db();
         let (cid, archived, _, active) = seed_compacted_conversation(&db);
         let (p, prior) = db
-            .read_pending_transcript(&cid, None, None, true, true)
+            .read_pending_transcript(&cid, None, None, None, true, true)
             .unwrap()
             .unwrap();
         assert_eq!(p.anchor_message_id, archived[2]);
@@ -161,11 +207,11 @@ mod tests {
         assert!(!prior.contains("配置如下"));
         assert!(!prior.contains(COMPACTION_CARD_PREFIX));
         assert!(db
-            .read_pending_transcript(&cid, Some(&p), None, true, true)
+            .read_pending_transcript(&cid, Some(&p), None, None, true, true)
             .unwrap()
             .is_none());
         let (end, rest) = db
-            .read_pending_transcript(&cid, Some(&p), None, false, true)
+            .read_pending_transcript(&cid, Some(&p), None, None, false, true)
             .unwrap()
             .unwrap();
         assert_eq!(end.anchor_message_id, active[1]);
@@ -174,11 +220,11 @@ mod tests {
             "[用户] 现在看一下 caddy 的配置\n[agent] 配置如下……"
         );
         assert!(db
-            .read_pending_transcript(&cid, Some(&end), None, false, true)
+            .read_pending_transcript(&cid, Some(&end), None, None, false, true)
             .unwrap()
             .is_none());
         let (skipped, empty) = db
-            .read_pending_transcript(&cid, None, None, false, false)
+            .read_pending_transcript(&cid, None, None, None, false, false)
             .unwrap()
             .unwrap();
         assert_eq!(skipped, end);
@@ -205,7 +251,7 @@ mod tests {
         };
         let read = |p: &ReflectionProgress, floor: Option<&str>| {
             let (end, segment) = db
-                .read_pending_transcript(&cid, Some(p), floor, false, true)
+                .read_pending_transcript(&cid, Some(p), floor, None, false, true)
                 .unwrap()
                 .unwrap();
             assert_eq!(end.anchor_message_id, "new");
@@ -218,9 +264,79 @@ mod tests {
         p.anchor_message_id = "gone".into();
         assert_eq!(read(&p, None), "[用户] new");
         assert!(db
-            .read_pending_transcript(&cid, None, None, true, true)
+            .read_pending_transcript(&cid, None, None, None, true, true)
             .unwrap()
             .is_none());
+    }
+
+    #[test]
+    fn switch_excludes_late_outputs_and_preserves_incremental_compaction() {
+        let db = create_test_db();
+        let cid = db.create_conversation("s", "switch").unwrap().id;
+        let since = "2026-01-01T00:00:00.001Z".parse::<DateTime<Utc>>().unwrap();
+        let old = "2025-12-31T23:00:00.000-01:00";
+        let now = "2025-12-31T23:00:00.001-01:00";
+        let insert = |id: &str, role: &str, text: &str, time: &str, calls: Option<&str>| {
+            db.conn.lock().unwrap().execute(
+                "INSERT INTO messages (id, conversation_id, role, content, timestamp, created_at, tool_calls_json)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?5, ?6)",
+                params![id, cid, role, text, time, calls],
+            ).unwrap();
+        };
+        insert("before", "user", "旧轮", old, None);
+        // 原始字符串排在新轮之后，换算成 UTC 则早于切换，不能成为尾部进度。
+        insert(
+            "offset",
+            "user",
+            "另一时区的旧轮",
+            "2026-01-01T08:00:00.000999+08:00",
+            None,
+        );
+        insert(
+            "late",
+            "assistant",
+            "迟到的旧轮答复",
+            now,
+            Some(r#"[{"name":"bash","arguments":{"host":"old-host"}}]"#),
+        );
+        insert("result", "tool", "旧结果", now, None);
+        for enabled in [false, true] {
+            assert!(
+                db.read_pending_transcript(&cid, None, None, Some(since), false, enabled)
+                    .unwrap()
+                    .is_none(),
+                "切换后的悬空输出不能推进进度"
+            );
+        }
+        // 同刻的旧输出与新锚点按 rowid 区分。notice 和 user 都能独立开轮。
+        insert("notice", "notice", "新告知", now, None);
+        insert("card", "system", COMPACTION_CARD_PREFIX, now, None);
+        insert("rest", "assistant", "压缩后的正常续答", now, None);
+        insert("new", "user", "新用户", now, None);
+        let (progress, before_card) = db
+            .read_pending_transcript(&cid, None, None, Some(since), true, true)
+            .unwrap()
+            .unwrap();
+        assert_eq!(progress.anchor_message_id, "notice");
+        assert_eq!(before_card.finish(), ("[系统告知] 新告知".into(), vec![]));
+        let (tail, rest) = db
+            .read_pending_transcript(&cid, Some(&progress), None, Some(since), false, true)
+            .unwrap()
+            .unwrap();
+        assert_eq!(tail.anchor_message_id, "new");
+        assert_eq!(rest.finish().0, "[agent] 压缩后的正常续答\n[用户] 新用户");
+        let (_, fresh) = db
+            .read_pending_transcript(
+                &cid,
+                None,
+                Some("2026-01-01T00:00:01Z"),
+                Some(since),
+                false,
+                true,
+            )
+            .unwrap()
+            .unwrap();
+        assert!(fresh.finish().0.is_empty(), "更晚的建库时间仍然生效");
     }
 
     #[test]
@@ -244,7 +360,7 @@ mod tests {
                 .unwrap();
         }
         let (_, pending) = db
-            .read_pending_transcript(&cid, None, None, false, true)
+            .read_pending_transcript(&cid, None, None, None, false, true)
             .unwrap()
             .unwrap();
         let (text, hosts) = pending.finish();

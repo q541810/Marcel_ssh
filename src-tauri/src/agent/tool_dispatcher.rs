@@ -73,6 +73,8 @@ struct ModelApprovalDoneEvent {
 
 /// Result of executing a single tool call (UI/event view).
 pub(crate) struct DispatchResult {
+    /// 仅工具入口实际返回后标记。预检失败、审批拒绝和插话让路都不属于执行。
+    pub(super) executed: bool,
     pub summary: String,
     pub output: String,
     pub success: bool,
@@ -118,6 +120,7 @@ impl DispatchResult {
             .and_then(|v| v.as_bool())
             .unwrap_or(false);
         Self {
+            executed: false,
             summary: o.summary,
             output: o.output,
             success: o.success,
@@ -135,6 +138,7 @@ impl DispatchResult {
         disposition: Disposition,
     ) -> Self {
         Self {
+            executed: false,
             summary: summary.into(),
             output: format!("BLOCKED: {}", reason.into()),
             success: false,
@@ -148,6 +152,7 @@ impl DispatchResult {
     }
     fn unknown(name: &str) -> Self {
         Self {
+            executed: false,
             summary: format!("{} (not found)", name),
             output: format!("没有这个tool: {}", name),
             success: false,
@@ -271,6 +276,7 @@ impl ApprovalPrefetch {
 /// Dispatches tool calls through the registry with mode-aware security policy.
 pub(crate) struct ToolDispatcher {
     mode: AgentMode,
+    hooks: crate::agent::hooks::PluginHooks,
     /// 审批判定实际使用的模式：`Some(m)` 覆盖 `mode`，`None` = 跟随 `mode`。
     /// Auto 父任务派发的只读调研子 agent 传 `Some(Auto)`：子 agent 自身是
     /// Plan（只读工具集），但命令确认语义按父任务 Auto 静默放行（不弹人审，
@@ -304,6 +310,7 @@ impl ToolDispatcher {
         llm_manager: std::sync::Arc<LlmManager>,
         approval_cfg: Option<LlmConfig>,
         jev_cfg: Option<JevConfig>,
+        hooks: crate::agent::hooks::PluginHooks,
     ) -> Self {
         let enable = agent_settings.enable_model_command_approval;
         // 审批提示词是否按「Plan 模式只读」渲染：取决于本任务实际工具
@@ -339,6 +346,7 @@ impl ToolDispatcher {
         };
         Self {
             mode,
+            hooks,
             approval_mode,
             agent_settings,
             task_id,
@@ -562,6 +570,21 @@ impl ToolDispatcher {
             return blocked;
         }
 
+        // 已通过所有审批的真实调用才可交给插件。只能拒绝，参数与审批时逐字一致。
+        if self.hooks.checks_tools() {
+            tokio::select! {
+                biased;
+                () = crate::agent::tools::task_cancelled(ctx) => {
+                    return DispatchResult::cancelled_before_start(effective_disposition);
+                }
+                decision = self.hooks.before_tool(tc) => {
+                    if let Err(reason) = decision {
+                        return DispatchResult::blocked("插件已拦截", reason, effective_disposition);
+                    }
+                }
+            }
+        }
+
         // 人审放行、模型现判和预取命中都经过这道检查。停止先拿到任务锁时，
         // 不允许把已停止的任务切回执行态，更不能再调用工具。
         if !set_task_status(
@@ -571,31 +594,31 @@ impl ToolDispatcher {
         ) {
             return DispatchResult::cancelled_before_start(effective_disposition);
         }
-        match tool.execute(tc.arguments.clone(), ctx).await {
-            Ok(out) => {
-                // 带路径参数的工具成功即记账：模型刚读过，或刚写入/改过的文件
-                // 内容都在其上下文中，等价于「已观察」。后续 edit_file 与
-                // write_file 的写前检查以此集合为准。
-                if out.success {
-                    if let Some(path) = path {
-                        self.read_files
-                            .write()
-                            .insert(crate::agent::risk::normalize_path(path));
-                    }
-                }
-                DispatchResult::from_tool_output(out, effective_disposition)
+        let out = tool
+            .execute(tc.arguments.clone(), ctx)
+            .await
+            .unwrap_or_else(|e| {
+                ToolOutput::fail(format!("{} (error)", tc.name), format!("tool error: {e}"))
+            });
+        // 带路径参数的工具成功即记账：模型刚读过，或刚写入/改过的文件
+        // 内容都在其上下文中，等价于「已观察」。后续 edit_file 与
+        // write_file 的写前检查以此集合为准。
+        if out.success {
+            if let Some(path) = path {
+                self.read_files
+                    .write()
+                    .insert(crate::agent::risk::normalize_path(path));
             }
-            Err(e) => DispatchResult {
-                summary: format!("{} (error)", tc.name),
-                output: format!("tool error: {}", e),
-                success: false,
-                blocked: false,
-                was_timeout: false,
-                was_aborted: false,
-                metadata: None,
-                image_paths: None,
-                disposition: effective_disposition,
-            },
+        }
+        let mut result = DispatchResult::from_tool_output(out, effective_disposition);
+        result.executed = true;
+        result
+    }
+
+    /// 计划更新和取消仍可能纠正结果，观察者只接收最终成败。
+    pub(super) fn notify_tool_result(&self, call: &ToolCall, result: &DispatchResult) {
+        if result.executed {
+            self.hooks.after_tool(&call.name, result.success);
         }
     }
 
@@ -618,6 +641,7 @@ impl ToolDispatcher {
         #[cfg(test)]
         if let Some(reason) = crate::eval_runner::host_side_block(&tc.name) {
             return Err(DispatchResult {
+                executed: false,
                 summary: format!("{} (eval: host side unavailable)", tc.name),
                 output: reason,
                 success: false,
@@ -1139,7 +1163,17 @@ impl ToolDispatcher {
             final_needs_confirm,
             auto_force_approval,
         ) {
-            let mut approval_metadata: Option<serde_json::Value> = None;
+            let mut approval_metadata = tool.approval_metadata();
+            // WebView 的 number 会舍入大整数。审批必须展示真正将交给插件的对象 ID。
+            if let Some(metadata) = approval_metadata.as_mut() {
+                if metadata.get("kind").and_then(serde_json::Value::as_str)
+                    == Some("pluginApproval")
+                {
+                    if let Ok(text) = serde_json::to_string_pretty(&tc.arguments) {
+                        metadata["argumentsJson"] = serde_json::Value::String(text);
+                    }
+                }
+            }
 
             // 需要预演的工具（远端 `edit_file` / `write_file` 与本机 `local_*`）
             // 先做一次预读 + 校验再问用户：会让 execute() 失败的调用不该打开审批
@@ -1168,6 +1202,7 @@ impl ToolDispatcher {
                     Ok(meta) => approval_metadata = Some(meta),
                     Err(e) => {
                         return Err(DispatchResult {
+                            executed: false,
                             summary: e.summary,
                             output: e.message,
                             success: false,

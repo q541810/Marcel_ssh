@@ -5,8 +5,12 @@
 //! `templates/memory/记忆准则.hbs`（系统提示词的记忆段会带上它），这里的描述只讲参数与
 //! 机制，不复述准则。
 //!
-//! 写入不弹审批：记忆只作用于应用内（`ToolSide::App`），每次写入都在对话里出一张可撤销
-//! 的卡片（前端 `toolViews` 的 `memory` 条目，数据来自本工具的 metadata）。
+//! 内置写入不弹审批，每次写入都在对话里出一张可撤销的卡片。用户选择的插件服务另走
+//! 插件审批，沿用工具参数和本机历史查询，不能生成内置记忆的操作日志或撤销凭据。
+
+mod plugin;
+
+pub(crate) use plugin::{plugin_memory_section, register_memory_provider};
 
 use std::collections::HashSet;
 
@@ -25,6 +29,7 @@ use crate::memory::model::{
 };
 use crate::memory::reflect::emit_changed;
 use crate::memory::scope::{self, ScopeContext};
+use crate::plugins::{PluginManager, ProviderBinding};
 use crate::AppState;
 
 const RECALL_MEMORY_LIMIT: usize = 20;
@@ -189,6 +194,16 @@ impl AgentTool for MemoryTool {
     }
 
     async fn execute(&self, params: Value, ctx: &ToolContext) -> Result<ToolOutput, AppError> {
+        Self::write_builtin(params, ctx, None).await
+    }
+}
+
+impl MemoryTool {
+    async fn write_builtin(
+        params: Value,
+        ctx: &ToolContext,
+        guard: Option<(&PluginManager, &ProviderBinding)>,
+    ) -> Result<ToolOutput, AppError> {
         let state: AppState = ctx.app_handle.state::<AppState>().inner().clone();
         if !state.settings.read().await.memory_settings.enabled {
             return Ok(ToolOutput::fail(
@@ -332,7 +347,16 @@ impl AgentTool for MemoryTool {
         }
 
         let batch = BatchContext::new(Source::Agent, conversation_id.clone());
-        match state.memory.store.apply(&batch, std::slice::from_ref(&op)) {
+        // 切换与实际落库必须串行。这里不发送事件，避免持有选择锁时重入插件管理器。
+        let apply = || state.memory.store.apply(&batch, std::slice::from_ref(&op));
+        let result = match guard {
+            None => apply(),
+            Some((host, binding)) => match host.commit_builtin(binding, apply) {
+                Ok(result) => result,
+                Err(error) => return Ok(ToolOutput::fail("内置记忆：未写入", error.to_string())),
+            },
+        };
+        match result {
             Ok(mut records) => {
                 let rec = records.remove(0);
                 let item = rec.after.as_ref().or(rec.before.as_ref());
@@ -452,10 +476,6 @@ impl AgentTool for MemoryRecallTool {
             Ok(t) => t,
             Err(e) => return Ok(ToolOutput::fail("回忆：机器不可用", e)),
         };
-        let own_conversation = ctx
-            .owner_conversation_id
-            .clone()
-            .or_else(|| ctx.conversation_id.clone());
         match str_arg(&params, "action").unwrap_or("search") {
             "read" => Ok(read_history(&state, ctx, &target, &params).await),
             "get" => Ok(get_entries(&state, ctx, &params).await),
@@ -468,19 +488,6 @@ impl AgentTool for MemoryRecallTool {
                     .store
                     .search(&target.scopes(), query, RECALL_MEMORY_LIMIT)
                     .unwrap_or_default();
-                let terms: Vec<String> = query.split_whitespace().map(String::from).collect();
-                let hits = match &target.connection_id {
-                    Some(cid) => state
-                        .conversation_db
-                        .search_connections_history(
-                            std::slice::from_ref(cid),
-                            &terms,
-                            own_conversation.as_deref(),
-                            RECALL_HISTORY_LIMIT,
-                        )
-                        .unwrap_or_default(),
-                    None => Vec::new(),
-                };
                 let mut out = String::new();
                 out.push_str(&format!("## 记忆（{} 条）\n", memories.len()));
                 if memories.is_empty() {
@@ -498,30 +505,9 @@ impl AgentTool for MemoryRecallTool {
                         tags_of(m, &target, truncated)
                     ));
                 }
-                out.push_str(&format!(
-                    "\n## 这台机器以前的会话（{} 处命中）\n",
-                    hits.len()
-                ));
-                if hits.is_empty() {
-                    out.push_str("（没有命中）\n");
-                }
-                for h in &hits {
-                    out.push_str(&format!(
-                        "- {} 「{}」 conversation_id={} message_id={} [{}] {}\n",
-                        h.created_at.get(..10).unwrap_or(&h.created_at),
-                        h.conversation_title,
-                        h.conversation_id,
-                        h.message_id,
-                        h.role,
-                        h.snippet
-                    ));
-                }
+                let hits = append_history(&state, ctx, &target, query, &mut out);
                 Ok(ToolOutput::ok(
-                    format!(
-                        "回忆「{query}」：{} 条记忆，{} 处历史",
-                        memories.len(),
-                        hits.len()
-                    ),
+                    format!("回忆「{query}」：{} 条记忆，{hits} 处历史", memories.len()),
                     out,
                 ))
             }
@@ -531,6 +517,52 @@ impl AgentTool for MemoryRecallTool {
             )),
         }
     }
+}
+
+/// 历史由宿主在记忆服务返回后追加。无论选哪套记忆，都不把会话片段交给服务。
+fn append_history(
+    state: &AppState,
+    ctx: &ToolContext,
+    target: &ScopeContext,
+    query: &str,
+    out: &mut String,
+) -> usize {
+    let own_conversation = ctx
+        .owner_conversation_id
+        .as_deref()
+        .or(ctx.conversation_id.as_deref());
+    let terms: Vec<String> = query.split_whitespace().map(String::from).collect();
+    let hits = match &target.connection_id {
+        Some(cid) => state
+            .conversation_db
+            .search_connections_history(
+                std::slice::from_ref(cid),
+                &terms,
+                own_conversation,
+                RECALL_HISTORY_LIMIT,
+            )
+            .unwrap_or_default(),
+        None => Vec::new(),
+    };
+    out.push_str(&format!(
+        "\n## 这台机器以前的会话（{} 处命中）\n",
+        hits.len()
+    ));
+    if hits.is_empty() {
+        out.push_str("（没有命中）\n");
+    }
+    for h in &hits {
+        out.push_str(&format!(
+            "- {} 「{}」 conversation_id={} message_id={} [{}] {}\n",
+            h.created_at.get(..10).unwrap_or(&h.created_at),
+            h.conversation_title,
+            h.conversation_id,
+            h.message_id,
+            h.role,
+            h.snippet
+        ));
+    }
+    hits.len()
 }
 
 /// `ids`：数组，或逗号 / 空格隔开的字符串；也认单数的 `id`（模型手滑时不至于白跑一趟）。

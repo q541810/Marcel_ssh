@@ -274,6 +274,20 @@ describe('taskStore 附件发送', () => {
     expect(useTaskStore.getState().taskOutputByConversation[conversationId]).toBeUndefined();
   });
 
+  it('宿主阻止未经插件处理的失败补写，撤下原文和新图，旧输入仍可重试', async () => {
+    seedPreviousMessages();
+    agentStartTask.mockRejectedValueOnce({ kind: 'Agent', message: '模型不可用' });
+    agentSaveUserMessage.mockRejectedValueOnce({ kind: 'Agent', message: '尚未处理用户消息' });
+    const error = await useTaskStore.getState().startTask(
+      sessionId, '不应落库', connectionId, [imageDataUrl], ['old.webp'], { conversationId },
+    ).catch((reason: unknown) => reason);
+    expect(error).toMatchObject({ kind: 'Agent', message: '模型不可用', conversationId });
+    expect(error).not.toHaveProperty('stage');
+    expect(agentDeleteMessageImage.mock.calls).toEqual([[savedImagePaths[0]]]);
+    expect(messages()).toEqual(previousMessages);
+    expect(JSON.stringify(useConversationStore.getState().snapshotHistory(conversationId))).not.toContain('不应落库');
+  });
+
   it('任务启动失败补存完整正文、图片和元数据，并返回会话与失败阶段', async () => {
     agentStartTask.mockRejectedValue({ kind: 'Other', message: '后端启动失败' });
     const userInput = makeUserInput();

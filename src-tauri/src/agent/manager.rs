@@ -25,6 +25,7 @@ use crate::agent::agent_loop::{run_agent_loop, LoopContext};
 use crate::agent::completion::LoopOutcome;
 use crate::agent::context::meter::ToolSchema;
 use crate::agent::conversation_persister::{ConversationPersister, PromptOrigin};
+use crate::agent::extensions::{prepare_memory, TaskExtensions};
 use crate::agent::system_prompt::build_system_prompt;
 use crate::agent::task::{AgentMode, AgentStatus, AgentTask, AgentTaskPlan, TurnState};
 use crate::agent::templates::TemplateManager;
@@ -537,6 +538,11 @@ impl AgentManager {
                 settings.llm_registry.clone(),
             )
         };
+        // 手动压缩只构建同源工具定义，不运行 WASM 或触发任何事件。
+        let extensions = match self.state.memory.app() {
+            Some(app) => TaskExtensions::load(app, true).await.ok().flatten(),
+            None => None,
+        };
         let registry = self
             .build_registry(
                 &AgentRole::Main,
@@ -548,6 +554,7 @@ impl AgentManager {
                 &experimental_settings,
                 &llm_registry,
                 vision,
+                extensions.as_ref(),
             )
             .await;
         let expose = self
@@ -755,6 +762,15 @@ impl AgentManager {
         } else {
             None
         };
+        let extensions = TaskExtensions::load(
+            app,
+            spec.role == AgentRole::Main && spec.prompt_origin.is_user_input(),
+        )
+        .await?;
+        let hooks = extensions
+            .as_ref()
+            .map(|ext| ext.hooks(spec.role == AgentRole::Main))
+            .unwrap_or_default();
         let registry = self
             .build_registry(
                 &spec.role,
@@ -766,6 +782,7 @@ impl AgentManager {
                 &experimental_settings,
                 &llm_registry,
                 resolved.config.vision,
+                extensions.as_ref(),
             )
             .await;
         let tools = build_definitions(&registry, &spec.mode);
@@ -811,16 +828,14 @@ impl AgentManager {
         //     前缀缓存不被打穿）；子 agent 取目标机器的只读版（本机子 agent 的哨兵
         //     会话不在 SSH 管理器里，自然只剩全局）。记忆关闭时为空串。
         let memory_scope = crate::memory::scope::for_session(&self.state, &spec.session_id).await;
-        let memory_section = if spec.role == AgentRole::Main {
-            crate::memory::inject::section_for_main(
-                &self.state,
-                &spec.conversation_id,
-                &memory_scope,
-            )
-            .await
-        } else {
-            crate::memory::inject::section_for_sub(&self.state, &memory_scope).await
-        };
+        let (memory_section, plugin_memory) = prepare_memory(
+            extensions.as_ref(),
+            &self.state,
+            &spec.conversation_id,
+            &memory_scope,
+            spec.role.is_subtask(),
+        )
+        .await?;
 
         // ── 5. 组装 messages（含角色约束段统一拼装） ──
         let messages = build_agent_messages(
@@ -836,7 +851,11 @@ impl AgentManager {
             audience_of(&spec.role),
             &prompt_extra,
             // 手机端的 Browser 会在搜索时降级成 Html，同样属于噪音档，所以只认「不是 Api」。
-            experimental_settings.web_search_v2.mode != crate::config::settings::WebSearchMode::Api,
+            !extensions
+                .as_ref()
+                .is_some_and(TaskExtensions::custom_search)
+                && experimental_settings.web_search_v2.mode
+                    != crate::config::settings::WebSearchMode::Api,
             &memory_section,
         )?;
 
@@ -970,6 +989,8 @@ impl AgentManager {
             // `ToolContext` 挂上 `AppState.local_command_exec` 并置 `local_side`。
             local_side: spec.role.is_local_side(),
             prompt_origin: spec.prompt_origin,
+            plugin_memory,
+            hooks: hooks.clone(),
             user_input: spec.user_input,
         };
 
@@ -1018,12 +1039,16 @@ impl AgentManager {
             // 长期记忆：这一轮结束，挂空闲定时器（一段时间没有新回合 = 告一段落，
             // 后台复盘；停止 / 失败的回合同样复盘——教训往往就在那里）。
             if let Some((conversation_id, connection_id, session_id)) = &reflect_hook {
-                state_cleanup.memory.reflector.on_turn_finished(
-                    &state_cleanup,
-                    conversation_id,
-                    connection_id,
-                    session_id,
-                );
+                state_cleanup
+                    .memory
+                    .reflector
+                    .on_turn_finished_with_callback(
+                        &state_cleanup,
+                        conversation_id,
+                        connection_id,
+                        session_id,
+                        hooks.finish(&outcome),
+                    );
             }
             drop(cancel_registration);
             drop(permit);
@@ -1052,6 +1077,7 @@ impl AgentManager {
         experimental_settings: &ExperimentalSettings,
         llm_registry: &LlmRegistry,
         vision: bool,
+        extensions: Option<&TaskExtensions>,
     ) -> Arc<ToolRegistry> {
         let mut registry = build_role_registry(
             role,
@@ -1096,6 +1122,9 @@ impl AgentManager {
             for name in crate::agent::tools::MEMORY_TOOLS {
                 registry.remove(name);
             }
+        }
+        if let Some(extensions) = extensions {
+            extensions.register(&mut registry, mode);
         }
         registry.apply_vision(vision);
         Arc::new(registry)

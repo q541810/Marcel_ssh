@@ -18,6 +18,7 @@ async function sendReply(
   toolCallId: string,
   question: string,
   text: string,
+  onInputRejected: () => void,
   switchedTo?: AgentMode,
 ): Promise<void> {
   const bound = sessionConversationBindingManager.findOccupyingSession(conversationId);
@@ -32,6 +33,11 @@ async function sendReply(
     [],
     {
       conversationId,
+      onInputAccepted() {
+        const current = useTaskStore.getState();
+        if (switchedTo && current.mode === switchedTo) current.setMode(switchedTo);
+      },
+      onInputRejected,
       userInput: { version: 1, text, textAttachments: [], replyTo: { toolCallId, question, ...(switchedTo ? { switchedTo } : {}) } },
     },
   );
@@ -83,13 +89,19 @@ function SuggestionCard({ message }: ToolViewProps) {
     const task = useTaskStore.getState();
     const before = task.mode;
     const switchTo = option.mode && option.mode !== before ? option.mode : undefined;
-    try {
-      if (switchTo) task.setMode(switchTo);
-      await sendReply(conversationId, toolCallId, suggestion.question, option.text, switchTo);
-    } catch (e) {
-      if (switchTo) useTaskStore.getState().setMode(before);
-      setError(getErrorMessage(e));
+    const undo = () => {
+      // 插件仍在检查时用户可能手动切过模式。只退回本张卡片切换的那次。
+      const current = useTaskStore.getState();
+      if (switchTo && current.mode === switchTo) current.setMode(before, { temporary: true });
       setSending(false);
+    };
+    try {
+      // 先让这次任务使用目标模式，输入获准前不把它保存成应用默认值。
+      if (switchTo) task.setMode(switchTo, { temporary: true });
+      await sendReply(conversationId, toolCallId, suggestion.question, option.text, undo, switchTo);
+    } catch (e) {
+      undo();
+      setError(getErrorMessage(e));
     }
   };
 

@@ -15,6 +15,7 @@ import {
 import { INNER_FOLLOW_THRESHOLD_PX } from '@/lib/agentScroll';
 import { parseJobNotice } from '@/lib/jobNotice';
 import { useJobStore } from '@/stores/jobStore';
+import { openMemorySettings } from '@/stores/memoryNav';
 import { ToolCardFrame, type ToolCardTone } from './toolCardChrome';
 import Reveal from '@/components/ui/Reveal';
 import ReasoningCard from './ReasoningCard';
@@ -217,6 +218,21 @@ function AgentMessage({
               {highlightPlainText(displayContent, searchKeyword)}
             </div>
           ) : null}
+          {userInput?.pluginRewritten && (
+            <span className="mt-1 text-caption text-fg-tertiary">插件已改写</span>
+          )}
+          {message.pluginMemoryUnavailable && (
+            <div role="status" className="mt-1 flex flex-wrap items-center justify-end gap-x-2 text-meta text-fg-secondary">
+              <span>本轮未加载插件记忆</span>
+              <button
+                type="button"
+                className="hit-area pressable focus-ring rounded-md py-1 text-indigo-400"
+                onClick={() => openMemorySettings()}
+              >
+                检查记忆设置
+              </button>
+            </div>
+          )}
           <div
             className={`mt-1 flex w-max max-w-full items-center justify-end gap-2 text-caption text-fg-tertiary transition duration-200 ease-standard focus-within:opacity-100 focus-within:translate-y-0 ${
               alwaysShowActions

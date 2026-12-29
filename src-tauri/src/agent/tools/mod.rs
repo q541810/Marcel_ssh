@@ -53,6 +53,8 @@ pub mod mcp;
 pub mod memory;
 pub mod open_cloud_page;
 pub mod plan;
+pub mod plugin;
+pub mod plugin_web;
 pub mod question;
 pub mod render_html;
 pub mod search;
@@ -774,6 +776,11 @@ pub trait AgentTool: Send + Sync {
     /// External tools may request approval even when their coarse risk appears low.
     fn requires_approval_by_default(&self) -> bool {
         false
+    }
+
+    /// 从注册时绑定的可信宿主信息生成审批说明，不接收模型参数或插件的返回值。
+    fn approval_metadata(&self) -> Option<serde_json::Value> {
+        None
     }
 
     /// 参数预检：**在弹审批之前**跑一遍，返回 `Err(给模型看的一句话)` 表示这次调用

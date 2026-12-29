@@ -113,12 +113,14 @@ pub(super) fn reserve(state: &AppState, task_id: &str) -> bool {
 }
 
 /// 下一次模型请求前在原任务中开启新一轮，保留工具历史、计划、审批策略和后台作业。
-pub(super) fn deliver(
+pub(super) async fn deliver(
     state: &AppState,
     app: &tauri::AppHandle,
     event_name: &str,
     task_id: &str,
     messages: &mut Vec<LlmMessage>,
+    hooks: &super::hooks::PluginHooks,
+    cancel: &mut tokio::sync::watch::Receiver<bool>,
 ) -> Result<bool, LoopOutcome> {
     let (pending, conversation_id) = {
         let mut tasks = state.agent_tasks.write();
@@ -134,9 +136,9 @@ pub(super) fn deliver(
         (pending, task.conversation_id.clone())
     };
     let mut input = pending;
-    let prompt = match Arc::get_mut(&mut input) {
-        Some(input) => std::mem::take(&mut input.prompt),
-        None => input.prompt.clone(),
+    let (prompt, mut metadata) = match Arc::get_mut(&mut input) {
+        Some(input) => (std::mem::take(&mut input.prompt), input.user_input.take()),
+        None => (input.prompt.clone(), input.user_input.clone()),
     };
     let mut msg = LlmMessage::user(prompt);
     let now = chrono::Utc::now();
@@ -144,15 +146,21 @@ pub(super) fn deliver(
     if !input.image_paths.is_empty() {
         msg.image_paths = Some(input.image_paths.clone());
     }
-    let persister = ConversationPersister::new(state.conversation_db.clone(), conversation_id);
-    let Some(db_id) =
-        persister.begin_turn(std::slice::from_mut(&mut msg), input.user_input.as_ref())
+    // 任务锁已释放。失败时不广播出队回执，原稿和原图仍由前端队列保管。
+    let checked = hooks
+        .user_message(std::slice::from_mut(&mut msg), &mut metadata, cancel)
+        .await?;
+    let persister =
+        ConversationPersister::new(state.conversation_db.clone(), conversation_id.clone());
+    let Some(db_id) = persister.begin_turn(std::slice::from_mut(&mut msg), metadata.as_ref())
     else {
         return Err(LoopOutcome::failed(
             "插话未能写入对话，消息已保留在队列中".into(),
         ));
     };
     input.committed.store(true, Ordering::Relaxed);
+    let rewritten = hooks.accept(checked);
+    state.memory.reflector.on_user_accepted(&conversation_id);
     msg.db_id_known = true;
     messages.push(msg);
     let previous = state
@@ -162,6 +170,15 @@ pub(super) fn deliver(
         .and_then(|task| task.turn_anchor_id.replace(db_id.clone()));
     if let Some(anchor) = previous {
         persister.end_turn(&anchor, TurnState::Completed);
+    }
+    if let Some(text) = rewritten {
+        super::hooks::emit_change(
+            app,
+            event_name,
+            &conversation_id,
+            Some(&input.id),
+            Some(&text),
+        );
     }
     emit_event(
         app,

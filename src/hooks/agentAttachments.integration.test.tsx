@@ -19,6 +19,8 @@ import { useSettingsStore } from "@/stores/settingsStore";
 import { useJobStore } from "@/stores/jobStore";
 import { useDebugStore } from "@/stores/debugStore";
 import { cleanupTaskListeners } from "@/stores/agentStreamManager";
+import { storedMessageToAgentMessage } from "@/stores/messageConversion";
+import * as memoryNav from "@/stores/memoryNav";
 import { resetBackHandlers } from "@/lib/backHandler";
 import { createModel } from "@/lib/llmRegistry";
 import type {
@@ -57,6 +59,7 @@ vi.mock("@/lib/tauri", () => ({
   agentSaveMessageImages: native.saveImages,
   agentStartTask: native.startTask,
   agentRequestInterjection: native.requestInterjection,
+  jobPendingNotice: vi.fn().mockResolvedValue(null),
   // 发任务前补齐完整活跃段；这些用例的会话没有落库历史。
   agentLoadFullActiveMessages: native.loadFullActiveMessages,
   agentLoadEarlierMessages: native.loadEarlierMessages,
@@ -438,6 +441,12 @@ describe.each([
   ["desktop", AgentPanel],
   ["mobile", MobileAgentHost],
 ] as const)("%s 附件完整用户流程", (platform, Host) => {
+  function sentInput() {
+    const taskId = native.startTask.mock.calls[0][5] as string;
+    const listener = native.listen.mock.calls.find(([channel]) => channel === `agent://stream/${taskId}`)![1];
+    return { taskId, emit: (payload: object) => listener({ payload }) };
+  }
+
   function startRunning() {
     useTaskStore.setState({
       activeTaskId: "running",
@@ -499,6 +508,162 @@ describe.each([
       expect(draft()).toMatchObject({ text: "", attachments: [] });
     });
   }
+
+  it("改写在消息气泡和重开历史中可见，图片和附件保留，后续快照不带原文", async () => {
+    await mount(Host);
+    await typeQuestion(QUESTION);
+    await chooseFiles([filePath(platform, "config.log"), filePath(platform, "screen.png")]);
+    await waitForReady(2);
+    await click("发送");
+    await act(async () => vi.waitFor(() => expect(native.startTask).toHaveBeenCalledOnce()));
+    const { taskId, emit } = sentInput();
+    const text = "用插件处理后的提问";
+    const change = { type: "pluginUserMessage", conversationId: CONVERSATION, requestId: null, text };
+    await act(async () => emit({ ...change, conversationId: "其他对话" }));
+    expect(host.textContent).toContain(QUESTION);
+    await act(async () => {
+      emit(change);
+      emit({ type: "messageSaved", role: "user", dbId: "saved", conversationId: CONVERSATION });
+      emit({ ...change, text: null }); // 迟到或重复的事件不能改动已确认的消息
+    });
+    expect(host.textContent).toContain(text);
+    expect(host.textContent).toContain("插件已改写");
+    expect(host.textContent).not.toContain(QUESTION);
+    const conversation = useConversationStore.getState();
+    const message = conversation.messages[CONVERSATION].find((m) => m.dbId === "saved")!;
+    expect(message).toMatchObject({
+      userInput: { text, pluginRewritten: true, textAttachments: [{ content: FILE_BODY }] },
+      imagePaths: [`${CONVERSATION}/sent/image.webp`],
+    });
+    expect(message.content).toContain(FILE_BODY);
+    expect(useTaskStore.getState().tasks[taskId].prompt).toBe(message.content);
+    expect(JSON.stringify(conversation.snapshotHistory(CONVERSATION))).not.toContain(QUESTION);
+    expect(conversation.conversations[CONVERSATION].title).toBe("附件测试");
+    const reloaded = storedMessageToAgentMessage({
+      id: "saved", role: "user", conversationId: CONVERSATION, content: message.content,
+      createdAt: TIME, timestamp: TIME, userInputJson: JSON.stringify(message.userInput),
+      imagePathsJson: JSON.stringify(message.imagePaths),
+    });
+    await act(async () => {
+      emit({ type: "done" });
+      conversation.updateConversationMessages(CONVERSATION, () => [reloaded]);
+    });
+    expect(host.textContent).toContain("插件已改写");
+    expect(host.textContent).toContain(text);
+    expect(host.textContent).not.toContain(QUESTION);
+    expect(native.deleteImage).not.toHaveBeenCalled();
+  });
+
+  it("发送前被插件拦下，退还草稿、保留后写的字，不污染上一轮或下一次请求", async () => {
+    const previous: AgentMessage = {
+      id: "old", dbId: "old", role: "user", content: "已完成", turnState: "completed", timestamp: TIME,
+    };
+    useConversationStore.setState({
+      messages: { [CONVERSATION]: [previous] }, historyCoverage: { [CONVERSATION]: "complete" },
+    });
+    await mount(Host);
+    await typeQuestion(QUESTION);
+    await chooseFiles([filePath(platform, "config.log"), filePath(platform, "screen.png")]);
+    await waitForReady(2);
+    const blob = draft().attachments.find((a) => a.kind === "image")!.blob;
+    await click("发送");
+    await act(async () => vi.waitFor(() => expect(native.startTask).toHaveBeenCalledOnce()));
+    await typeQuestion("补充");
+    const { taskId, emit } = sentInput();
+    const rejected = { type: "pluginUserMessage", conversationId: CONVERSATION, requestId: null, text: null };
+    await act(async () => {
+      emit(rejected);
+      emit(rejected);
+      emit({ type: "error", message: "插件已拦截本次操作" });
+    });
+    const conversation = useConversationStore.getState();
+    expect(conversation.messages[CONVERSATION]).toEqual([previous]);
+    expect(JSON.stringify(conversation.snapshotHistory(CONVERSATION))).not.toContain(QUESTION);
+    expect(useTaskStore.getState().tasks[taskId]).toMatchObject({ status: "failed", prompt: "" });
+    expect(host.textContent).toContain("插件已拦截本次操作");
+    expect(textarea().value).toBe(`${QUESTION}\n\n补充`);
+    expect(draft().attachments).toHaveLength(2);
+    expect(draft().attachments.find((a) => a.kind === "image")!.blob).toBe(blob);
+    expect(draft().attachments.find((a) => a.kind === "text")!.content).toBe(FILE_BODY);
+    expect(native.deleteImage.mock.calls).toEqual([[`${CONVERSATION}/sent/image.webp`]]);
+    expect(native.readImage).not.toHaveBeenCalled();
+  });
+
+  it.each(["拦截", "手动切换后拦截", "放行", "改写"])("建议卡回信只在放行后记住目标模式，保留手写草稿（%s）", async (outcome) => {
+    useTaskStore.setState({ mode: "plan" });
+    const update = vi.fn(async () => {});
+    useSettingsStore.setState(({ settings }) => ({
+      settings: { ...settings, defaultAgentMode: "plan" }, loaded: true, update,
+    }));
+    useConversationStore.setState({
+      historyCoverage: { [CONVERSATION]: "complete" },
+      messages: { [CONVERSATION]: [{
+        id: "suggestion", role: "tool", content: "", timestamp: TIME,
+        toolResult: {
+          toolName: "suggest_next", toolCallId: "suggest-1", summary: "", result: "", success: true, blocked: false,
+          arguments: { question: "接着执行吗？", options: [{ text: "按计划执行", mode: "auto" }, "暂时不做"] },
+        },
+      }] },
+    });
+    await mount(Host);
+    await typeQuestion("自己另写的话");
+    const pick = () => host.querySelector<HTMLButtonElement>('[data-testid="suggestion-card"] button')!;
+    expect(pick().disabled).toBe(false);
+    await act(async () => pick().click());
+    const { emit } = sentInput();
+    expect(useTaskStore.getState().mode).toBe("auto");
+    expect(update).not.toHaveBeenCalledWith({ defaultAgentMode: "auto" });
+    if (outcome === "放行" || outcome === "改写") {
+      await act(async () => {
+        if (outcome === "改写") {
+          emit({ type: "pluginUserMessage", conversationId: CONVERSATION, requestId: null, text: "改写后执行" });
+        }
+        emit({ type: "messageSaved", role: "user", dbId: "saved", conversationId: CONVERSATION });
+      });
+      expect(update).toHaveBeenCalledWith({ defaultAgentMode: "auto" });
+      expect(update).toHaveBeenCalledOnce();
+      expect(textarea().value).toBe("自己另写的话");
+      return;
+    }
+    const switchAgain = outcome === "手动切换后拦截";
+    await act(async () => {
+      if (switchAgain) useTaskStore.getState().setMode("agent");
+      emit({ type: "pluginUserMessage", conversationId: CONVERSATION, requestId: null, text: null });
+      emit({ type: "error", message: "插件未放行" });
+    });
+    expect(useTaskStore.getState().mode).toBe(switchAgain ? "agent" : "plan");
+    expect(update).not.toHaveBeenCalledWith({ defaultAgentMode: "auto" });
+    expect(textarea().value).toBe("自己另写的话");
+    expect(pick().disabled).toBe(false);
+    expect(host.textContent).toContain("插件未放行");
+  });
+
+  it("未加载插件记忆只提示一次，可从该轮检查设置，消息仍继续发送", async () => {
+    const open = vi.spyOn(memoryNav, "openMemorySettings").mockImplementation(() => {});
+    await mount(Host);
+    await typeQuestion(QUESTION);
+    await click("发送");
+    const { emit } = sentInput();
+    const warning = { type: "pluginMemoryUnavailable", conversationId: CONVERSATION };
+    await act(async () => {
+      emit({ type: "messageSaved", role: "user", dbId: "saved", conversationId: CONVERSATION });
+      emit({ ...warning, conversationId: "其他会话" });
+    });
+    expect(host.textContent).not.toContain("本轮未加载插件记忆");
+    await act(async () => {
+      emit(warning);
+      emit(warning);
+      emit({ type: "textDelta", text: "继续回答" });
+      emit({ type: "done" });
+    });
+    expect(host.textContent?.match(/本轮未加载插件记忆/g)).toHaveLength(1);
+    expect(host.textContent).toContain("继续回答");
+    const button = Array.from(host.querySelectorAll("button")).find((b) => b.textContent === "检查记忆设置");
+    await act(async () => button!.click());
+    expect(open).toHaveBeenCalledOnce();
+    const snapshot = useConversationStore.getState().snapshotHistory(CONVERSATION);
+    expect(JSON.stringify(snapshot)).not.toMatch(/未加载插件记忆|pluginMemoryUnavailable/);
+  });
 
   it("大图预览失败才读取原 Blob，临时结果不写回草稿", async () => {
     const loaded = deferred<void>();

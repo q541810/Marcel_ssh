@@ -16,6 +16,11 @@ for (const platform of ['windows', 'android']) {
   assert.equal(hasModule('mobile/App.tsx'), mobile, platform + ' 手机入口');
   assert.ok(hasModule('components/settings/PluginSection.tsx'), platform + ' 缺少本机插件入口');
   assert.ok(hasModule('lib/localPlugins.ts'), platform + ' 缺少本机插件调用');
+  assert.ok(hasModule('components/agent/PluginApproval.tsx'), platform + ' 缺少插件审批');
+  assert.ok(hasModule('components/agent/PluginArtifacts.tsx'), platform + ' 缺少插件附件展示');
+  assert.ok(hasModule('components/settings/PluginArtifactManager.tsx'), platform + ' 缺少本机附件管理');
+  assert.ok(hasModule('components/settings/PluginProviderPicker.tsx'), platform + ' 缺少插件服务选择');
+  assert.ok(hasModule('stores/agentInputReceipt.ts'), platform + ' 缺少发送前检查回执');
   assert.ok(hasModule('lib/useModelPlugins.ts'), platform + ' 缺少模型插件状态');
   assert.ok(hasModule('components/settings/ChannelFields.tsx'), platform + ' 缺少模型渠道配置');
   assert.equal(hasModule('mobile/MobileQrScanner.tsx'), mobile, platform + ' 扫码页');

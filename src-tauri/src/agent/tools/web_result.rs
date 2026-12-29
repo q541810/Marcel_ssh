@@ -172,6 +172,8 @@ pub enum WebBackend {
     Tavily,
     /// The user's own page-fetch service (DeepSeek or Tavily wire format).
     Custom,
+    /// Explicitly selected local plugin, with the host enforcing its network grants.
+    Plugin,
     /// More than one backend served the same batched request.
     Mixed,
 }
@@ -185,6 +187,7 @@ impl WebBackend {
             Self::Deepseek => DEEPSEEK_BACKEND,
             Self::Tavily => TAVILY_BACKEND,
             Self::Custom => CUSTOM_BACKEND,
+            Self::Plugin => "plugin",
             Self::Mixed => "mixed",
         }
     }
@@ -421,6 +424,7 @@ mod tests {
         assert_eq!(WebBackend::Api.label(), "api");
         assert_eq!(WebBackend::Deepseek.label(), "deepseek");
         assert_eq!(WebBackend::Tavily.label(), "tavily");
+        assert_eq!(WebBackend::Plugin.label(), "plugin");
         assert_eq!(WebBackend::Mixed.label(), "mixed");
     }
 

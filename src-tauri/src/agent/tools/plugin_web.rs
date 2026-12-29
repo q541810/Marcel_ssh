@@ -1,0 +1,408 @@
+//! 按任务固定搜索和网页读取的服务版本。只替换已经暴露的内置工具，沿用其参数、
+//! 输出和审批入口。已选服务不可用时保留失败入口，防止把数据改发到其它渠道。
+use std::sync::Arc;
+
+use async_trait::async_trait;
+use serde::Deserialize;
+use serde_json::{json, Value};
+
+use super::plugin::{extension_context, PluginAccess};
+use super::web_result::WebBackend;
+use super::{
+    http_get, task_cancelled, web_search, AgentTool, ToolContext, ToolOutput, ToolRegistry,
+};
+use crate::agent::risk::Disposition;
+use crate::error::AppError;
+use crate::plugins::{
+    ExtensionCall, Installed, PluginError, PluginManager, ProviderBinding, ProviderKind,
+};
+
+const UNAVAILABLE: &str = "已选的网页服务插件不可用，请在本机插件设置中重新选择或切回内置服务";
+const UNSAFE_URL: &str =
+    "网页插件只能接收公开的 HTTP(S) 地址，不能发送内网地址、登录凭据或敏感链接";
+const BAD_RESULTS: &str = "搜索插件返回的结果格式不正确，或包含不安全的链接";
+const BAD_PAGE: &str = "网页读取插件未返回有效的标题和正文";
+
+pub(crate) fn register_web_providers(
+    registry: &mut ToolRegistry,
+    host: &PluginManager,
+    installed: &[Installed],
+    bindings: &[ProviderBinding],
+) {
+    for (name, kind, label) in [
+        ("web_search", ProviderKind::WebSearch, "联网搜索"),
+        ("http_get", ProviderKind::WebFetch, "网页读取"),
+    ] {
+        let Some(binding) = bindings.iter().find(|binding| binding.kind == kind) else {
+            continue;
+        };
+        let Some(original) = registry.get(name) else {
+            continue;
+        };
+        registry.register(Arc::new(PluginWebTool {
+            host: host.clone(),
+            original,
+            binding: binding.clone(),
+            label,
+            access: PluginAccess::provider(installed, binding, kind),
+        }));
+    }
+}
+
+pub(super) struct PluginWebTool {
+    host: PluginManager,
+    original: Arc<dyn AgentTool>,
+    binding: ProviderBinding,
+    label: &'static str,
+    access: Option<PluginAccess>,
+}
+
+#[async_trait]
+impl AgentTool for PluginWebTool {
+    fn name(&self) -> &str {
+        self.original.name()
+    }
+
+    fn description(&self) -> &str {
+        if self.binding.plugin_id.is_none() {
+            return self.original.description();
+        }
+        match self.binding.kind {
+            ProviderKind::WebSearch => "使用本机选中的搜索插件搜索互联网。每次只传一个 query，返回标题、片段和公开网址。用 http_get 阅读网页。不要发送密钥、私有网址或登录凭据。",
+            _ => "使用本机选中的网页插件读取公开网页。传 url 或批量 urls。长文可按单个 URL 的 offset 和 chunk_size 继续读取。不要发送内网、登录凭据或敏感链接。",
+        }
+    }
+
+    fn parameters_schema(&self) -> Value {
+        self.original.parameters_schema()
+    }
+
+    fn disposition(&self) -> Disposition {
+        if self.binding.plugin_id.is_some() {
+            Disposition::ForceApproval
+        } else {
+            self.original.disposition()
+        }
+    }
+
+    fn requires_approval_by_default(&self) -> bool {
+        self.binding.plugin_id.is_some() || self.original.requires_approval_by_default()
+    }
+
+    fn approval_metadata(&self) -> Option<Value> {
+        self.access
+            .as_ref()
+            .map(|access| access.approval_metadata(self.binding.kind.as_str(), self.label))
+    }
+
+    fn validate_arguments(&self, params: &Value) -> Result<(), String> {
+        self.original.validate_arguments(params)?;
+        if self.binding.plugin_id.is_none() {
+            return Ok(());
+        }
+        self.access.as_ref().ok_or(UNAVAILABLE)?;
+        match self.binding.kind {
+            ProviderKind::WebSearch => {
+                search_request(params)?;
+            }
+            _ => {
+                let urls = http_get::request_urls(params)?;
+                if !urls.iter().any(|url| public_url(url).is_some()) {
+                    return Err(UNSAFE_URL.to_owned());
+                }
+            }
+        }
+        Ok(())
+    }
+
+    async fn execute(&self, params: Value, ctx: &ToolContext) -> Result<ToolOutput, AppError> {
+        if self.binding.plugin_id.is_none() {
+            let original = self.original.execute(params, ctx);
+            return match self.host.while_builtin(&self.binding, original).await {
+                Ok(result) => result,
+                Err(PluginError::Cancelled) => Err(AppError::Cancelled(self.label.into())),
+                Err(error) => Ok(ToolOutput::fail(self.label, error.to_string())),
+            };
+        }
+        if self.access.is_none() {
+            return Ok(self.failure(UNAVAILABLE.to_owned()));
+        }
+        let run = async {
+            match self.binding.kind {
+                ProviderKind::WebSearch => self.search(&params, ctx).await,
+                _ => http_get::HttpGetTool::execute_request(params, ctx, Some(self)).await,
+            }
+        };
+        tokio::select! {
+            biased;
+            () = task_cancelled(ctx) => Err(AppError::Cancelled(self.label.into())),
+            result = run => result,
+        }
+    }
+}
+
+impl PluginWebTool {
+    fn failure(&self, message: String) -> ToolOutput {
+        let source = WebBackend::Plugin.label();
+        ToolOutput::fail(format!("{} · 本机插件", self.label), message).with_metadata(
+            json!({"provider":source, "requested_mode":source, "success":0, "failed":1}),
+        )
+    }
+
+    async fn invoke(&self, input: Value, ctx: &ToolContext) -> crate::plugins::Result<Value> {
+        let access = self
+            .access
+            .as_ref()
+            .ok_or_else(|| PluginError::Denied(UNAVAILABLE.into()))?;
+        let output = self
+            .host
+            .invoke_extension(
+                &access.target,
+                ExtensionCall::Provider(self.binding.kind),
+                input,
+                extension_context(ctx),
+            )
+            .await?;
+        if !output.files.is_empty() {
+            return Err(PluginError::Denied("网页服务不能返回文件".into()));
+        }
+        Ok(output.result)
+    }
+
+    async fn search(&self, params: &Value, ctx: &ToolContext) -> Result<ToolOutput, AppError> {
+        let (query, count) = match search_request(params) {
+            Ok(request) => request,
+            Err(error) => return Ok(self.failure(error.to_owned())),
+        };
+        let output = match self.invoke(json!({"query":query,"count":count}), ctx).await {
+            Ok(reply) => search_output(&query, count, reply)
+                .unwrap_or_else(|message| self.failure(message.to_owned())),
+            Err(PluginError::Cancelled) => return Err(AppError::Cancelled(self.label.into())),
+            Err(error) => self.failure(error.to_string()),
+        };
+        Ok(output)
+    }
+
+    /// 单页内容错误不影响其它页面。取消、切换、撤权等服务级错误终止整批。
+    pub(super) async fn fetch_page(
+        &self,
+        raw: &str,
+        ctx: &ToolContext,
+    ) -> Result<Result<PluginPage, AppError>, AppError> {
+        let Some(url) = public_url(raw) else {
+            return Ok(Err(AppError::Agent(UNSAFE_URL.to_owned())));
+        };
+        match self.invoke(json!({"url":url}), ctx).await {
+            Ok(reply) => Ok(parse_page(url, reply)),
+            Err(PluginError::Cancelled) => Err(AppError::Cancelled(self.label.into())),
+            Err(
+                error @ (PluginError::Conflict | PluginError::Denied(_) | PluginError::Storage),
+            ) => Err(AppError::Agent(error.to_string())),
+            Err(error) => Ok(Err(AppError::Agent(error.to_string()))),
+        }
+    }
+}
+
+/// 搜索词或工具参数原样外发时，普通锚点可以保留，登录回调中的令牌必须拦截。
+fn public_address(value: &str) -> bool {
+    checked_address(value, false).is_some()
+}
+
+/// 使用与内置远程抓取相同的内网判定。只交出规范化的目标，不传片段中的登录
+/// 回调内容。额外检查常见签名和令牌参数，包括百分号编码后的参数名。
+fn public_url(raw: &str) -> Option<String> {
+    checked_address(raw, true).map(|parsed| parsed.to_string())
+}
+
+fn checked_address(raw: &str, strip_fragment: bool) -> Option<url::Url> {
+    let (scheme, rest) = raw.split_once("://")?;
+    let authority = rest.split(['/', '?', '#']).next()?;
+    if !(scheme.eq_ignore_ascii_case("https") || scheme.eq_ignore_ascii_case("http"))
+        || authority.is_empty()
+        || authority.contains('@')
+        || raw.chars().any(|c| c.is_control() || c == '\\')
+    {
+        return None;
+    }
+    let mut parsed = url::Url::parse(raw).ok()?;
+    if strip_fragment {
+        parsed.set_fragment(None);
+    }
+    safe_page_url(&parsed, 0).then_some(parsed)
+}
+
+fn sensitive_parameter(key: &str) -> bool {
+    let key = key.to_ascii_lowercase().replace(['-', '_'], "");
+    matches!(
+        key.as_str(),
+        "auth"
+            | "authorization"
+            | "credential"
+            | "key"
+            | "apikey"
+            | "password"
+            | "passwd"
+            | "secret"
+            | "clientsecret"
+            | "session"
+            | "sessionid"
+            | "signature"
+            | "sig"
+            | "xamzsignature"
+            | "xgoogsignature"
+            | "xamzcredential"
+            | "xgoogcredential"
+    ) || key.ends_with("token")
+}
+
+/// 登录跳转可能把整个回调地址放进另一个 URL 的参数。识别参数名和完整的
+/// 地址值，不对公开搜索词做敏感词匹配。嵌套片段无法在不改变外层签名的情况下移除。
+fn safe_page_url(parsed: &url::Url, depth: usize) -> bool {
+    if depth > 3 || http_get::is_private_url(parsed) {
+        return false;
+    }
+    if let Some(fragment) = parsed.fragment() {
+        let params = fragment
+            .split_once('?')
+            .map_or(fragment, |(_, query)| query);
+        if params.contains('=')
+            && url::form_urlencoded::parse(params.as_bytes())
+                .any(|(name, _)| name.eq_ignore_ascii_case("code") || sensitive_parameter(&name))
+        {
+            return false;
+        }
+    }
+    // 普通公开查询也常用 code 表示编号。回调、授权流程或嵌套地址中的 code 按凭据处理。
+    let path = parsed.path().to_ascii_lowercase();
+    let callback = depth > 0
+        || ["callback", "oauth", "login", "authorize"]
+            .iter()
+            .any(|part| path.contains(part))
+        || parsed
+            .query_pairs()
+            .any(|(key, _)| key.eq_ignore_ascii_case("state"));
+    parsed.query_pairs().all(|(name, value)| {
+        !(sensitive_parameter(&name) || callback && name.eq_ignore_ascii_case("code"))
+            && safe_query_value(parsed, &value, depth)
+    })
+}
+
+fn safe_query_value(base: &url::Url, value: &str, depth: usize) -> bool {
+    // query_pairs 已解码一层。部分登录页会再对回调做一次或两次 URL 编码。
+    let mut value = std::borrow::Cow::Borrowed(value.trim());
+    for round in 0..=2 {
+        let address = value.starts_with('/')
+            || value.starts_with('?')
+            || value.split_once("://").is_some_and(|(scheme, _)| {
+                scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https")
+            });
+        if address {
+            return !value.contains('\\')
+                && base
+                    .join(&value)
+                    .is_ok_and(|nested| safe_page_url(&nested, depth + 1));
+        }
+        if !value.contains('%') {
+            return true;
+        }
+        if round == 2 {
+            let prefix = value.to_ascii_lowercase();
+            return !(prefix.starts_with("http%") || prefix.starts_with("https%"));
+        }
+        match percent_encoding::percent_decode_str(&value).decode_utf8() {
+            Ok(std::borrow::Cow::Owned(decoded)) => value = std::borrow::Cow::Owned(decoded),
+            _ => return true,
+        }
+    }
+    true
+}
+
+/// 搜索词和工具参数里可能直接粘贴私网链接、登录回调，或连续出现多个 URL。
+/// 各段只解析一次，避免长字符串被反复从每个地址起点一直解析到结尾。
+pub(crate) fn contains_private_address(value: &str) -> bool {
+    for word in
+        value.split(|c: char| c.is_whitespace() || matches!(c, '\'' | '"' | '\u{0060}' | '<' | '>'))
+    {
+        if !word.contains("://") {
+            continue;
+        }
+        let lower = word.to_ascii_lowercase();
+        let mut starts = lower
+            .match_indices("http")
+            .filter_map(|(i, _)| {
+                let tail = &lower[i..];
+                (tail.starts_with("http://") || tail.starts_with("https://")).then_some(i)
+            })
+            .peekable();
+        while let Some(start) = starts.next() {
+            let end = starts.peek().copied().unwrap_or(word.len());
+            let url = word[start..end].trim_end_matches([',', ';', ')', '}', '，', '。', '）']);
+            if !public_address(url) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn search_request(params: &Value) -> Result<(String, usize), &'static str> {
+    let (query, count) = web_search::search_params(params)?;
+    if contains_private_address(&query) {
+        return Err(UNSAFE_URL);
+    }
+    Ok((query, count))
+}
+
+#[derive(Deserialize)]
+struct SearchReply {
+    results: Vec<SearchHit>,
+}
+
+#[derive(Deserialize)]
+struct SearchHit {
+    title: String,
+    url: String,
+    snippet: String,
+}
+
+fn search_output(query: &str, count: usize, reply: Value) -> Result<ToolOutput, &'static str> {
+    let reply: SearchReply = serde_json::from_value(reply).map_err(|_| BAD_RESULTS)?;
+    let results = reply
+        .results
+        .into_iter()
+        .take(count)
+        .map(|hit| {
+            Ok(web_search::SearchResult {
+                title: hit.title,
+                url: public_url(&hit.url).ok_or(BAD_RESULTS)?,
+                snippet: hit.snippet,
+                date: None,
+            })
+        })
+        .collect::<Result<_, &'static str>>()?;
+    Ok(web_search::plugin_output(query, results))
+}
+
+pub(super) struct PluginPage {
+    pub url: String,
+    pub title: String,
+    pub text: String,
+}
+
+fn parse_page(url: String, reply: Value) -> Result<PluginPage, AppError> {
+    #[derive(Deserialize)]
+    struct PageReply {
+        title: String,
+        text: String,
+    }
+    let page: PageReply =
+        serde_json::from_value(reply).map_err(|_| AppError::Agent(BAD_PAGE.into()))?;
+    Ok(PluginPage {
+        url,
+        title: page.title,
+        text: page.text,
+    })
+}
+
+#[cfg(test)]
+mod tests;

@@ -240,7 +240,7 @@ export default function MobileSettings({
               {shownCategory === 'model' && <MobileModelSection />}
               {shownCategory === 'agent' && <MobileAgentPolicySection />}
               {shownCategory === 'tools' && <MobileToolsPage />}
-              {shownCategory === 'memory' && <MobileMemorySection />}
+              {shownCategory === 'memory' && <MobileMemorySection active={visible && activeCategory === 'memory'} />}
               {shownCategory === 'notification' && <MobileNotificationBackgroundSection />}
               {shownCategory === 'sync' && <MobileSyncSection />}
               {shownCategory === 'linux' && <MobileLinuxManager />}

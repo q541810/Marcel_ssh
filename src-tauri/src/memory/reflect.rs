@@ -14,6 +14,7 @@
 //! - **每条消息只复盘一次**：`reflection_progress` 记到哪条，下次从它之后开始；
 //! - **记忆库建立之前的消息不复盘**（功能上线前的旧会话不自动补——想补用整理助手）；
 //! - **开关关着时触发照走，但只推进进度、不调模型**：再打开时不会补旧账；
+//! - **改用插件时连同步进度也不推进**：切回内置后只看从切回时刻起的消息；
 //! - 全局同一时刻只跑一个复盘；同一会话不并发；有任务在跑的会话（压缩触发除外）先不复盘；
 //! - 只复盘主对话；压缩卡不进复盘输入；
 //! - 失败安静放弃：进度不动，下次时机到了再试。
@@ -39,6 +40,9 @@ use super::model::{
 use super::scope::{self, ScopeContext};
 use super::store::Rejection;
 
+mod provider;
+pub(crate) use provider::MemoryProvider;
+
 /// 回合结束后多久没有新回合，算「告一段落」。
 pub const IDLE_DELAY: Duration = Duration::from_secs(10 * 60);
 /// 启动补复盘只看最近这么多天的会话。
@@ -54,6 +58,7 @@ const TOOL_ARGS_CHARS: usize = 300;
 const TOOL_OUTPUT_CHARS: usize = 600;
 /// 一次复盘最多采纳几个操作（防模型一次刷屏）。
 const MAX_OPS: usize = 10;
+const PROVIDER_CHANGED: &str = "本机记忆服务已切换或不可用";
 
 pub const EVENT_REFLECTION: &str = "memory-reflection";
 pub const EVENT_CHANGED: &str = "memory-changed";
@@ -71,8 +76,20 @@ struct Pending {
     connection_id: String,
     /// 挂定时器时这段对话所在的 SSH 会话：它断开（用户关了标签）就立即复盘。
     session_id: String,
-    generation: u64,
+    /// None 表示上轮定时器已暂停，等待新用户消息获准或后台任务收尾。
+    generation: Option<u64>,
     abort: tokio::task::AbortHandle,
+    /// 最近一次已接纳的用户回合。静默唤醒和被拒的输入不能覆盖它。
+    on_end: Option<Box<dyn FnOnce() + Send + 'static>>,
+}
+
+impl Pending {
+    /// 已在锁内认领了这次触发。在锁外通知，且不受内置记忆开关或复盘结果影响。
+    fn notify_end(self) {
+        if let Some(on_end) = self.on_end {
+            on_end();
+        }
+    }
 }
 
 #[derive(Default)]
@@ -151,30 +168,28 @@ impl Reflector {
         conversation_id: &str,
         connection_id: Option<&str>,
     ) {
-        let mut fire: Vec<String> = Vec::new();
-        {
+        let fire = {
             let mut inner = self.lock();
-            if let Some(p) = inner.pending.remove(conversation_id) {
+            let previous = inner.pending.remove(conversation_id);
+            let fire = inner
+                .pending
+                .extract_if(|_, p| Some(p.connection_id.as_str()) == connection_id)
+                .collect();
+            if let Some(mut p) = previous {
                 p.abort.abort();
-            }
-            if let Some(cid) = connection_id {
-                let others: Vec<String> = inner
-                    .pending
-                    .iter()
-                    .filter(|(_, p)| p.connection_id == cid)
-                    .map(|(k, _)| k.clone())
-                    .collect();
-                for k in others {
-                    if let Some(p) = inner.pending.remove(&k) {
-                        p.abort.abort();
-                        fire.push(k);
-                    }
+                if p.on_end.is_some() {
+                    p.generation = None;
+                    inner.pending.insert(conversation_id.to_string(), p);
                 }
             }
-        }
-        for conv in fire {
-            spawn_reflect(state.clone(), conv, Trigger::SameHostActivity);
-        }
+            fire
+        };
+        Self::fire_now(state, fire);
+    }
+
+    /// 新一轮用户正文已通过检查（含插话），现在才真正替代上一轮回调。
+    pub fn on_user_accepted(&self, conversation_id: &str) {
+        self.forget(conversation_id);
     }
 
     /// 主任务收尾：挂一个空闲定时器。
@@ -185,39 +200,64 @@ impl Reflector {
         connection_id: &str,
         session_id: &str,
     ) {
+        self.on_turn_finished_with_callback(
+            state,
+            conversation_id,
+            connection_id,
+            session_id,
+            None,
+        );
+    }
+
+    /// 仅主会话收尾由调用者附带结束通知。压缩和启动补跑只做复盘。
+    pub fn on_turn_finished_with_callback(
+        &self,
+        state: &AppState,
+        conversation_id: &str,
+        connection_id: &str,
+        session_id: &str,
+        on_end: Option<Box<dyn FnOnce() + Send + 'static>>,
+    ) {
         let mut inner = self.lock();
         inner.next_generation += 1;
         let generation = inner.next_generation;
-        if let Some(old) = inner.pending.remove(conversation_id) {
-            old.abort.abort();
-        }
         let st = state.clone();
         let conv = conversation_id.to_string();
         let handle = tokio::spawn(async move {
             tokio::time::sleep(IDLE_DELAY).await;
-            let still_mine = {
+            let pending = {
                 let mut inner = st.memory.reflector.lock();
                 match inner.pending.get(&conv) {
-                    Some(p) if p.generation == generation => {
-                        inner.pending.remove(&conv);
-                        true
-                    }
-                    _ => false,
+                    Some(p) if p.generation == Some(generation) => inner.pending.remove(&conv),
+                    _ => None,
                 }
             };
-            if still_mine {
+            if let Some(p) = pending {
+                p.notify_end();
                 reflect(st, conv, Trigger::Idle).await;
             }
         });
-        inner.pending.insert(
+        let on_end = on_end.or_else(|| {
+            inner
+                .pending
+                .get_mut(conversation_id)
+                .filter(|p| p.generation.is_none())
+                .and_then(|p| p.on_end.take())
+        });
+        let old = inner.pending.insert(
             conversation_id.to_string(),
             Pending {
                 connection_id: connection_id.to_string(),
                 session_id: session_id.to_string(),
-                generation,
+                generation: Some(generation),
                 abort: handle.abort_handle(),
+                on_end,
             },
         );
+        drop(inner);
+        if let Some(old) = old {
+            old.abort.abort();
+        }
     }
 
     /// SSH 会话断开（用户关了标签 / 掉线）：挂在它上面的定时器立即触发。
@@ -225,31 +265,26 @@ impl Reflector {
     /// 断连观察者拿到的只有 session id（会话此时可能已从表里摘掉，查不到连接），
     /// 所以按挂定时器时记下的 session id 匹配。
     pub fn on_session_closed(&self, state: &AppState, session_id: &str) {
-        let fire: Vec<String> = {
-            let mut inner = self.lock();
-            let keys: Vec<String> = inner
-                .pending
-                .iter()
-                .filter(|(_, p)| p.session_id == session_id)
-                .map(|(k, _)| k.clone())
-                .collect();
-            keys.into_iter()
-                .filter_map(|k| {
-                    inner.pending.remove(&k).map(|p| {
-                        p.abort.abort();
-                        k
-                    })
-                })
-                .collect()
-        };
-        for conv in fire {
+        let fire = self
+            .lock()
+            .pending
+            .extract_if(|_, p| p.session_id == session_id)
+            .collect();
+        Self::fire_now(state, fire);
+    }
+
+    fn fire_now(state: &AppState, fire: Vec<(String, Pending)>) {
+        for (conv, p) in fire {
+            p.abort.abort();
+            p.notify_end();
             spawn_reflect(state.clone(), conv, Trigger::SameHostActivity);
         }
     }
 
     /// 会话被删：挂着的定时器作废。
     pub fn forget(&self, conversation_id: &str) {
-        if let Some(p) = self.lock().pending.remove(conversation_id) {
+        let pending = self.lock().pending.remove(conversation_id);
+        if let Some(p) = pending {
             p.abort.abort();
         }
     }
@@ -285,6 +320,12 @@ pub fn spawn_catch_up(state: AppState) {
     tokio::spawn(async move {
         // 让启动先忙完自己的事。
         tokio::time::sleep(Duration::from_secs(30)).await;
+        if !matches!(
+            MemoryProvider::current(&state).await,
+            Some(MemoryProvider::Builtin(_))
+        ) {
+            return;
+        }
         let since = chrono::Utc::now() - chrono::Duration::days(CATCH_UP_DAYS);
         let convs = match state
             .conversation_db
@@ -421,8 +462,7 @@ impl Transcript {
             "notice" => "系统告知",
             "assistant" if !content.trim().is_empty() => "agent",
             "tool" => {
-                let meta = tool_calls
-                    .and_then(|j| serde_json::from_str::<PersistedResult>(j).ok());
+                let meta = tool_calls.and_then(|j| serde_json::from_str::<PersistedResult>(j).ok());
                 let (name, status) = match &meta {
                     Some(r) if r.blocked => (r.name.as_str(), "被拦截"),
                     Some(r) if r.success => (r.name.as_str(), "成功"),
@@ -444,7 +484,10 @@ impl Transcript {
         self.lines.reverse();
         let mut text = self.lines.join("\n");
         if self.is_full() {
-            let tail: String = text.chars().skip(self.chars - MAX_TRANSCRIPT_CHARS).collect();
+            let tail: String = text
+                .chars()
+                .skip(self.chars - MAX_TRANSCRIPT_CHARS)
+                .collect();
             text = format!("（前面较早的部分已省略）\n{tail}");
         }
         (text, self.hosts)
@@ -709,6 +752,10 @@ async fn reflect_inner(
     conversation_id: &str,
     trigger: Trigger,
 ) -> Result<Outcome, String> {
+    let Some(MemoryProvider::Builtin(memory)) = MemoryProvider::current(state).await else {
+        // 复盘进度会同步，不能像「关闭后台复盘」那样推进另一台设备的进度。
+        return Ok(Outcome::Skipped(PROVIDER_CHANGED));
+    };
     let settings = state.settings.read().await.memory_settings.clone();
     let db = state.conversation_db.clone();
     let store = state.memory.store.clone();
@@ -732,6 +779,7 @@ async fn reflect_inner(
             conversation_id,
             progress.as_ref(),
             created.as_deref(),
+            memory.since,
             trigger == Trigger::Compaction,
             enabled,
         )
@@ -740,9 +788,11 @@ async fn reflect_inner(
         return Ok(Outcome::Skipped("没有新消息"));
     };
     let advance = |why: &'static str| -> Result<Outcome, String> {
-        store
-            .set_progress(conversation_id, &new_progress)
-            .map_err(|e| e.to_string())?;
+        let Some(write) = memory.commit(|| store.set_progress(conversation_id, &new_progress))
+        else {
+            return Ok(Outcome::Skipped(PROVIDER_CHANGED));
+        };
+        write.map_err(|e| e.to_string())?;
         Ok(Outcome::Skipped(why))
     };
 
@@ -780,11 +830,15 @@ async fn reflect_inner(
     let today = chrono::Local::now().format("%Y-%m-%d").to_string();
     let user = build_user_message(&transcript, &machines, &existing, &rejections, &today);
     drop(transcript);
-    let (reply, usage) = call_model(
-        &manager,
-        vec![LlmMessage::system(system), LlmMessage::user(user)],
-    )
-    .await;
+    let Some((reply, usage)) = memory
+        .run(call_model(
+            &manager,
+            vec![LlmMessage::system(system), LlmMessage::user(user)],
+        ))
+        .await
+    else {
+        return Ok(Outcome::Skipped(PROVIDER_CHANGED));
+    };
 
     // 复盘失败也可能有已上报的用量；只有对话本身的请求能更新占用环。
     let usage_now = db
@@ -796,31 +850,28 @@ async fn reflect_inner(
     let anchor = &new_progress.anchor_message_id;
     let (ops, dropped) = parse_ops(&reply, &machines, &existing, conversation_id, anchor)?;
     let ctx_batch = BatchContext::new(Source::Reflection, Some(conversation_id.to_string()));
-    let (records, failures) = if ops.is_empty() {
-        (Vec::new(), Vec::new())
-    } else {
-        store
-            .apply_lenient(&ctx_batch, &ops)
-            .map_err(|e| e.to_string())?
+    let Some(write) = memory.commit(|| {
+        let (records, failures) = if ops.is_empty() {
+            (Vec::new(), Vec::new())
+        } else {
+            store.apply_lenient(&ctx_batch, &ops)?
+        };
+        store.set_progress(conversation_id, &new_progress)?;
+        let intro = store.claim_once(INTRO_KEY).unwrap_or(false);
+        let note = if !records.is_empty() || intro {
+            let batch = (!records.is_empty()).then_some(ctx_batch.batch_id.as_str());
+            Some(store.add_note(conversation_id, anchor, batch, intro)?)
+        } else {
+            None
+        };
+        Ok::<_, super::store::StoreError>((records.len(), failures, note))
+    }) else {
+        return Ok(Outcome::Skipped(PROVIDER_CHANGED));
     };
+    let (applied, failures, note) = write.map_err(|e| e.to_string())?;
     for f in &failures {
         log::debug!("复盘的一个操作被拒：{f}");
     }
-    store
-        .set_progress(conversation_id, &new_progress)
-        .map_err(|e| e.to_string())?;
-
-    let intro = store.claim_once(INTRO_KEY).unwrap_or(false);
-    let note = if !records.is_empty() || intro {
-        let batch = (!records.is_empty()).then_some(ctx_batch.batch_id.as_str());
-        Some(
-            store
-                .add_note(conversation_id, anchor, batch, intro)
-                .map_err(|e| e.to_string())?,
-        )
-    } else {
-        None
-    };
     if note.is_some() || usage_now.is_some() {
         if let Some(app) = state.memory.app() {
             let _ = app.emit(
@@ -833,11 +884,11 @@ async fn reflect_inner(
             );
         }
     }
-    if !records.is_empty() {
+    if applied > 0 {
         emit_changed(state, Source::Reflection, Some(conversation_id));
     }
     Ok(Outcome::Done {
-        applied: records.len(),
+        applied,
         failed: dropped + failures.len(),
     })
 }
@@ -867,6 +918,9 @@ pub(crate) async fn call_model(
     };
     (reply, usage)
 }
+
+#[cfg(test)]
+mod provider_tests;
 
 #[cfg(test)]
 mod tests {

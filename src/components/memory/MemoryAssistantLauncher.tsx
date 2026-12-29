@@ -8,6 +8,7 @@ import { useMemoryAssistantStore } from '@/stores/memoryAssistantStore';
 import { useAssistantModel } from './useAssistantModel';
 import MemoryAssistantPanel from './MemoryAssistantPanel';
 import { assistantSuggestions } from './assistantSuggestions';
+import { assistantTitle } from './useMemoryProviderSettings';
 
 interface Props {
   /** 管理页当前筛到的作用域：助手默认围绕它整理。 */
@@ -79,13 +80,13 @@ export default function MemoryAssistantLauncher({ focus, mobile = false }: Props
         <MobileSheet
           open={open}
           onClose={() => setOpen(false)}
-          title="整理助手"
+          title={assistantTitle}
           maxHeightClassName="h-[min(85dvh,calc(100dvh-var(--ime-bottom,0px)))]"
         >
           <MemoryAssistantPanel focus={focus} mobile />
         </MobileSheet>
       ) : (
-        <Modal open={open} onClose={() => setOpen(false)} title="整理助手" size="xl" contentClassName="!max-w-2xl">
+        <Modal open={open} onClose={() => setOpen(false)} title={assistantTitle} size="xl" contentClassName="!max-w-2xl">
           <MemoryAssistantPanel focus={focus} />
         </Modal>
       )}

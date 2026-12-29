@@ -34,6 +34,18 @@ export function composeUserInput(input: UserInputMetadata): string {
       .join('');
 }
 
+/** 改写只触及正文。附件、引用与「仅路径」约定始终沿用发送时的快照。 */
+export function rewrittenUserInput(text: string, previous?: UserInputMetadata) {
+  const userInput: UserInputMetadata = {
+    ...previous,
+    version: 1,
+    text,
+    textAttachments: previous?.textAttachments ?? [],
+    pluginRewritten: true,
+  };
+  return { content: composeUserInput(userInput), userInput };
+}
+
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
@@ -111,6 +123,7 @@ export function validateUserInput(
     version: 1,
     text: value.text,
     textAttachments,
+    ...(value.pluginRewritten === true ? { pluginRewritten: true } : {}),
     ...(imageOriginalPaths ? { imageOriginalPaths } : {}),
     ...(value.imagePathsOnlyThisTurn ? { imagePathsOnlyThisTurn: true } : {}),
     ...(skills.length > 0 ? { skills } : {}),

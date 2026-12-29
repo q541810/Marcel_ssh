@@ -13,9 +13,10 @@ use crate::error::AppError;
 use crate::memory::assistant::{AssistantReply, AssistantTurn};
 use crate::memory::inject::{carried_tiers, Carried};
 use crate::memory::model::{BatchContext, MemoryOpRecord, ReflectionNote, WriteOp};
-use crate::memory::reflect::emit_changed;
+use crate::memory::reflect::{emit_changed, MemoryProvider};
 use crate::memory::store::{ScopeSummary, StoreError};
 use crate::memory::{MemoryItem, MemoryStore, ScopeRef, Source};
+use crate::plugins::ProviderBinding;
 use crate::AppState;
 
 fn store_err(e: StoreError) -> AppError {
@@ -126,7 +127,7 @@ pub async fn memory_reflection_notes(
         .map_err(store_err)
 }
 
-#[derive(Serialize)]
+#[derive(Default, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct InjectedMemories {
     /// 这段对话带着的记忆（仍存在的那些）。
@@ -148,6 +149,11 @@ pub struct InjectedMemories {
     /// 来管——这个数字摆在弹层里，涨得离谱时去管理页把条目改成仅标题或删掉。
     pub section_chars: usize,
     pub enabled: bool,
+    /// 给面板说明当前选择。已选插件即使失效也不展示旧的内置快照。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub provider: Option<ProviderBinding>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub provider_unavailable: bool,
 }
 
 /// Agent 面板「本会话带了 N 条记忆」：告诉用户这次到底让模型看到了什么。
@@ -157,16 +163,48 @@ pub async fn memory_conversation_injected(
     conversation_id: Option<String>,
     session_id: Option<String>,
 ) -> Result<InjectedMemories, AppError> {
-    let enabled = state.settings.read().await.memory_settings.enabled;
+    if !state.settings.read().await.memory_settings.enabled {
+        return Ok(InjectedMemories::default());
+    }
+    let unavailable = || {
+        Ok(InjectedMemories {
+            enabled: true,
+            provider_unavailable: true,
+            ..Default::default()
+        })
+    };
+    match MemoryProvider::current(state.inner()).await {
+        Some(MemoryProvider::Plugin(binding)) => Ok(InjectedMemories {
+            enabled: true,
+            provider: Some(binding),
+            ..Default::default()
+        }),
+        Some(MemoryProvider::Builtin(memory)) => memory
+            .run(read_builtin_injected(
+                state.inner(),
+                conversation_id.as_deref(),
+                session_id.as_deref(),
+            ))
+            .await
+            .unwrap_or_else(unavailable),
+        None => unavailable(),
+    }
+}
+
+async fn read_builtin_injected(
+    state: &AppState,
+    conversation_id: Option<&str>,
+    session_id: Option<&str>,
+) -> Result<InjectedMemories, AppError> {
     let store = &state.memory.store;
-    let ctx = match session_id.as_deref() {
-        Some(sid) => crate::memory::scope::for_session(state.inner(), sid).await,
+    let ctx = match session_id {
+        Some(sid) => crate::memory::scope::for_session(state, sid).await,
         None => crate::memory::scope::ScopeContext::global_only(),
     };
     let visible = store.list_scopes(&ctx.scopes()).map_err(store_err)?;
     let total = store.list_all().map_err(store_err)?.len();
     let elsewhere = total.saturating_sub(visible.len());
-    if let Some(cid) = conversation_id.as_deref() {
+    if let Some(cid) = conversation_id {
         let snap = store.snapshot(cid).map_err(store_err)?;
         // 快照已经不能原样用了（手动改过记忆 / 换了分组 / 缓存早就冷了）：下一轮会重渲染，
         // 所以这里列的是「下一轮会带上的」，不是那份旧快照——否则管理页里明明有，这里还写「没有」。
@@ -196,7 +234,8 @@ pub async fn memory_conversation_injected(
                 elsewhere,
                 section_chars: snap.content.chars().count(),
                 carried,
-                enabled,
+                enabled: true,
+                ..Default::default()
             });
         }
     }
@@ -215,7 +254,8 @@ pub async fn memory_conversation_injected(
         elsewhere,
         section_chars: rendered.section.chars().count(),
         carried,
-        enabled,
+        enabled: true,
+        ..Default::default()
     })
 }
 

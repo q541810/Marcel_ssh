@@ -41,6 +41,7 @@ pub(crate) mod sudo;
 mod sudo_script;
 mod ticket;
 
+pub(crate) use executor::emit_output as emit_tool_output;
 pub use executor::ExecExit;
 #[cfg(target_os = "android")]
 pub(crate) use executor::SshExecTransport;

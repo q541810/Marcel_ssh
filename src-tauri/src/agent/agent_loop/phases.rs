@@ -170,7 +170,7 @@ pub(super) fn prepare_turn(
     // 本回合锚点（begin_turn 刚落库的 user 行）紧随其后广播 messageSaved，
     // 前端同样拿得到 id——所以回填循环放在 begin_turn **之后**，锚点一并置
     // known；否则单回合长任务的整个可压区间都无已知锚点，pressure 压缩必跳过。
-    persister.update_title_from_first_user_msg(messages);
+    persister.update_title_from_first_user_msg(messages, user_input.as_ref());
     // 回合锚点：落库 user 消息并把这一行标成 running（崩溃时它就是「没收尾」
     // 的持久证据）。行 id 记到任务上——收尾在 `manager::finalize_task` 里，
     // 那里只能从任务记录拿锚点。写失败/无 user 行 → None，本回合不记录状态。
@@ -268,6 +268,7 @@ pub(super) async fn request_round_reply(
     is_notice_turn: &mut bool,
     is_subtask: bool,
     agent_settings: &AgentModeSettings,
+    hooks: &crate::agent::hooks::PluginHooks,
 ) -> RoundOutcome {
     if is_task_cancelled(state, task_id) {
         log::info!("Agent task {} cancelled, stopping loop", task_id);
@@ -344,11 +345,23 @@ pub(super) async fn request_round_reply(
 
     // 在压缩结束后、请求发出前接纳插话。上一轮的输出、工具及其结果都已完整入库。
     if !is_subtask {
-        match crate::agent::interjection::deliver(state, app, event_name, task_id, messages) {
+        match crate::agent::interjection::deliver(
+            state, app, event_name, task_id, messages, hooks, cancel_rx,
+        )
+        .await
+        {
             Ok(true) => *is_notice_turn = false,
             Ok(false) => {}
             Err(outcome) => return RoundOutcome::Stop(outcome),
         }
+    }
+
+    // 临时参考资料只给本次主模型请求及其底层重试，不落库、不交给审批或摘要模型。
+    let history_len = messages.len();
+    match hooks.before_model(cancel_rx).await {
+        Ok(Some(context)) => messages.push(context),
+        Ok(None) => {}
+        Err(outcome) => return RoundOutcome::Stop(outcome),
     }
 
     // 这一轮请求的上下文构成估算（system / 工具 schema / 对话消息）。
@@ -436,6 +449,7 @@ pub(super) async fn request_round_reply(
             &mut invalidated_provider_outputs,
         )
         .await;
+    messages.truncate(history_len);
     drop(tx);
     let attempts = forwarder.await.unwrap_or_else(|err| {
         log::warn!("LLM 流事件转发异常，未能收集本轮用量: {}", err);

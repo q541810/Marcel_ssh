@@ -30,7 +30,7 @@ export interface UndoOffer {
  * 删除不弹确认框：所有写入都有操作日志，误删了点「撤销」就回来 —— 比每次都问
  * 「确定吗」更不打断，也更不会被习惯性点掉。
  */
-export function useMemoryManager() {
+export function useMemoryManager(active: boolean) {
   const overview = useMemoryStore((s) => s.overview);
   const loadError = useMemoryStore((s) => s.overviewError);
   const pendingFocus = useMemoryStore((s) => s.pendingFocus);
@@ -40,17 +40,22 @@ export function useMemoryManager() {
   const [undo, setUndo] = useState<UndoOffer | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
 
+  // 搜索「插件」时桌面也会挂载这段来建索引，别提前读取内置库或清掉未读标记。
+  // 首次可见后，后续变更由 memoryStore 的订阅负责，不必在每次切回手机设置时重读。
+  const requested = useRef(false);
   useEffect(() => {
+    if (!active || requested.current) return;
+    requested.current = true;
     void useMemoryStore.getState().loadOverview();
-  }, []);
+  }, [active]);
 
   // 别处要求「打开并定位到某个作用域」（连接右键「这台机器的记忆」）：消费一次。
   useEffect(() => {
-    if (pendingFocus === undefined) return;
+    if (!active || pendingFocus === undefined) return;
     setFilter(pendingFocus ? { kind: 'scope', ref: pendingFocus } : { kind: 'all' });
     setQuery('');
     useMemoryStore.getState().setPendingFocus(undefined);
-  }, [pendingFocus]);
+  }, [active, pendingFocus]);
 
   const directory = useMemo(
     () => buildScopeDirectory(overview?.summaries ?? [], connections),
@@ -68,8 +73,9 @@ export function useMemoryManager() {
   // 「新」标记：这次打开看到过的，离开页面时清掉（看的时候还亮着，免得一眼没看清就没了）。
   const seen = useRef(new Set<string>());
   useEffect(() => {
+    if (!active) return;
     for (const m of items) if (m.isNew) seen.current.add(m.id);
-  }, [items]);
+  }, [active, items]);
   useEffect(
     () => () => {
       const ids = [...seen.current];

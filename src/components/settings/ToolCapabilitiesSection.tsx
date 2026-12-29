@@ -13,6 +13,7 @@ import Button from '@/components/ui/Button';
 import Toggle from '@/components/ui/Toggle';
 import Select from '@/components/ui/Select';
 import { Card, SettingItem } from './helpers';
+import { useWebToolProviders } from './useWebToolProviders';
 import { useSettingsActions } from '@/hooks/SettingsActionsContext';
 import { DEFAULT_EXPERIMENTAL_SETTINGS } from '@/stores/settingsStore';
 import { useConnectionStore } from '@/stores/connectionStore';
@@ -135,7 +136,7 @@ function ToolApiKeyInput({ slot, placeholder }: { slot: ToolApiKeySlot; placehol
   );
 }
 
-export function ToolCapabilitiesSection() {
+export function ToolCapabilitiesSection({ active = true }: { active?: boolean }) {
   const { settings, update } = useSettingsActions();
 
   const experimental: ExperimentalSettings = {
@@ -153,6 +154,7 @@ export function ToolCapabilitiesSection() {
   const apiProvider = webSearch.provider;
   const searchEndpoint = experimental.webSearchEndpoint ?? 'cn';
   const httpFetchMode = experimental.httpFetchMode ?? 'browser';
+  const provider = useWebToolProviders(active && (experimental.enableWebSearch || experimental.enableHttpFetch));
 
   const searchKeySlot = searchProviderKeySlot(apiProvider);
   const customForm = useCustomSearchApi(
@@ -183,8 +185,20 @@ export function ToolCapabilitiesSection() {
         />
       </SettingItem>
 
+      {experimental.enableWebSearch && provider.search && (
+        <SettingItem
+          id="exp-websearch-provider"
+          label="搜索方式"
+          sectionId="settings-experimental"
+          keywords={['联网搜索', '插件', '内置服务']}
+          fullWidth
+        >
+          {provider.search}
+        </SettingItem>
+      )}
+      {/* 保留内置项的搜索索引和输入草稿，避免搜索命中后因切换提供方而反复卸载分区。 */}
       {experimental.enableWebSearch && (
-        <>
+        <div hidden={!!provider.search} className="divide-y divide-edge-subtle">
           <SettingItem
             id="exp-websearch-mode"
             label="搜索方式"
@@ -326,7 +340,7 @@ export function ToolCapabilitiesSection() {
               </SettingItem>
             </>
           )}
-        </>
+        </div>
       )}
 
       <SettingItem
@@ -342,8 +356,19 @@ export function ToolCapabilitiesSection() {
         />
       </SettingItem>
 
+      {experimental.enableHttpFetch && provider.fetch && (
+        <SettingItem
+          id="exp-httpfetch-provider"
+          label="获取方式"
+          sectionId="settings-experimental"
+          keywords={['网页获取', '插件', '内置服务']}
+          fullWidth
+        >
+          {provider.fetch}
+        </SettingItem>
+      )}
       {experimental.enableHttpFetch && (
-        <>
+        <div hidden={!!provider.fetch} className="divide-y divide-edge-subtle">
           <SettingItem
             id="exp-httpfetch-mode"
             label="获取方式"
@@ -459,7 +484,7 @@ export function ToolCapabilitiesSection() {
               </SettingItem>
             </>
           )}
-        </>
+        </div>
       )}
 
       <SettingItem

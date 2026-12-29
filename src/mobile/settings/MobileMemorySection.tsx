@@ -4,6 +4,15 @@ import Toggle from '@/components/ui/Toggle';
 import MemoryEditDialog from '@/components/memory/MemoryEditDialog';
 import MemoryAssistantLauncher from '@/components/memory/MemoryAssistantLauncher';
 import { filterKey, useMemoryManager, type MemoryManager } from '@/components/memory/useMemoryManager';
+import {
+  assistantTitle,
+  emptyLibraryHint,
+  manageTitle,
+  memoryModelHint,
+  memoryProviderField,
+  reflectionHint,
+  useMemoryProviderSettings,
+} from '@/components/memory/useMemoryProviderSettings';
 import { useSettingsActions } from '@/hooks/SettingsActionsContext';
 import { emptyRegistry, modelFullLabel } from '@/lib/llmRegistry';
 import {
@@ -22,17 +31,20 @@ import type { LlmRegistry, MemorySettings } from '@/lib/types';
 import { DEFAULT_MEMORY_SETTINGS } from '@/stores/settingsStore';
 import { useConnectionStore } from '@/stores/connectionStore';
 import MobileSheet from '../ui/MobileSheet';
+import MobileSelect from '../ui/MobileSelect';
 import { MobileSettingRow } from './MobileSettingRow';
 import { MobileModelPickerSheet } from './MobileModelSection';
 import { MemoryAccessControl } from '@/components/settings/MemoryAccessControl';
+import { PluginProviderPicker } from '@/components/settings/PluginProviderPicker';
 
 /** 手机端「记忆」：开关与记忆模型、整理助手、记忆管理（与桌面 `MemorySection` 同一套逻辑）。 */
-export function MobileMemorySection() {
+export function MobileMemorySection({ active = true }: { active?: boolean }) {
   const { settings, update } = useSettingsActions();
   const ms: MemorySettings = settings.memorySettings ?? DEFAULT_MEMORY_SETTINGS;
+  const { setBinding, reflection } = useMemoryProviderSettings(ms);
   const registry: LlmRegistry = settings.llmRegistry ?? emptyRegistry();
   const [modelPicker, setModelPicker] = useState(false);
-  const manager = useMemoryManager();
+  const manager = useMemoryManager(active);
   const setMs = (patch: Partial<MemorySettings>) => update({ memorySettings: { ...ms, ...patch } });
   const memoryModelId = registry.slots.memoryModelId ?? '';
 
@@ -41,16 +53,19 @@ export function MobileMemorySection() {
       <MobileSettingRow
         label="启用长期记忆"
         description="关闭后对话不再带上记忆，Agent 也不能记新的；已有的记忆保留"
-        trailing={<Toggle checked={ms.enabled} onChange={(v) => setMs({ enabled: v })} />}
+        trailing={<Toggle ariaLabel="启用长期记忆" checked={ms.enabled} onChange={(v) => setMs({ enabled: v })} />}
       />
+      <MobileSettingRow {...memoryProviderField}>
+        <PluginProviderPicker kind="memory" Picker={MobileSelect} active={active} onBinding={setBinding} />
+      </MobileSettingRow>
       <MobileSettingRow
         label="后台复盘"
-        description="对话停下 10 分钟、连接断开或上下文压缩时，回顾刚才的对话把值得记住的记下来（在对话里列出，可撤销）。默认关闭：每次是一次额外的模型调用，计入该会话的用量"
-        trailing={<Toggle checked={ms.autoReflect} disabled={!ms.enabled} onChange={(v) => setMs({ autoReflect: v })} />}
+        description={reflectionHint}
+        trailing={<Toggle {...reflection} onChange={(v) => setMs({ autoReflect: v })} />}
       />
       <MobileSettingRow
         label="记忆模型"
-        description="后台复盘用的模型，留空 = 跟随会话正在用的模型。用便宜的小模型就够"
+        description={memoryModelHint}
       >
         <button
           type="button"
@@ -64,7 +79,7 @@ export function MobileMemorySection() {
 
       <MobileSettingRow
         label="外部 MCP 客户端"
-        description="外部 Agent 可查询这台设备上的相关记忆。默认只读；开放写入后，改动可在下方记忆管理中撤销。仅对本设备生效"
+        description="外部 Agent 可查询本设备的内置记忆库。默认只读，允许写入后，改动可在下方记忆管理中撤销。"
       >
         <MemoryAccessControl
           mobile
@@ -77,7 +92,7 @@ export function MobileMemorySection() {
 
       <MobileSettingRow
         label="MCP 远程子 Agent"
-        description="remote_subagent 自动带上目标机器的重点记忆；默认可读写，把验证过的新经验记回同一个记忆库"
+        description="remote_subagent 使用内置记忆库，自动带上目标机器的重点记忆。默认可读写。"
       >
         <MemoryAccessControl
           mobile
@@ -88,7 +103,7 @@ export function MobileMemorySection() {
         />
       </MobileSettingRow>
 
-      <SectionTitle title="整理助手" />
+      <SectionTitle title={assistantTitle} />
       <div className="rounded-xl border border-edge-subtle bg-surface px-3 py-3">
         <MemoryAssistantLauncher focus={manager.focus} mobile />
       </div>
@@ -142,7 +157,7 @@ function MobileManage({ manager }: { manager: MemoryManager }) {
   return (
     <>
       <SectionTitle
-        title="记忆管理"
+        title={manageTitle}
         action={
           <button
             type="button"
@@ -205,7 +220,7 @@ function MobileManage({ manager }: { manager: MemoryManager }) {
         <p className="px-2 py-8 text-center text-body leading-relaxed text-fg-tertiary">
           {manager.query.trim()
             ? `没有匹配「${manager.query.trim()}」的记忆`
-            : '这里还没有记忆。和 Agent 聊的时候它会记下值得记住的东西；也可以点「新增」手动写，或者让整理助手从以前的会话里整理。'}
+            : emptyLibraryHint}
         </p>
       ) : (
         <ul className="flex flex-col gap-2">

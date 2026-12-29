@@ -35,6 +35,10 @@ export interface StartTaskOptions {
   conversationId?: string;
   jobNotice?: boolean;
   userInput?: UserInputMetadata;
+  /** 用户消息通过发送前检查，可以提交与它一起做的选择。 */
+  onInputAccepted?: () => void;
+  /** 任务已启动但输入未获确认时，由来源恢复队列、选项等状态。缺省恢复至草稿。 */
+  onInputRejected?: () => void;
 }
 
 /** 一个会话的 token 用量读数（实时事件写进来，重启后由会话数据兜底）。 */
@@ -134,7 +138,7 @@ export interface TaskState {
     options?: StartTaskOptions,
   ) => Promise<string>;
   stopTask: (taskId: string) => Promise<void>;
-  setMode: (mode: AgentMode) => void;
+  setMode: (mode: AgentMode, options?: { temporary: boolean }) => void;
   updateTaskStatus: (taskId: string, status: AgentTask["status"]) => void;
   setPlan: (taskId: string, plan: AgentTaskPlan) => void;
   getActivePlan: () => AgentTaskPlan | null;
@@ -315,11 +319,11 @@ export function finalizeTaskLocally(
     // 先补齐这一帧还没上屏的尾行，再追加中断提示，最后才拆通道。
     flushLeftoverDeltas(id);
     convStore.markAbortedToolFlags(task.conversationId);
-    cleanupTaskListeners(id);
+    const unsent = cleanupTaskListeners(id)?.disconnect();
     convStore.clearAllAssistantFlags(task.conversationId);
     // 本地收尾会拆通道，后续 Cancelled 事件未必能收到，重试提示也在这里清理。
     convStore.clearRetryingFlags(task.conversationId);
-    convStore.markTailTurnState(task.conversationId, status);
+    if (!unsent) convStore.markTailTurnState(task.conversationId, status);
   }
 
   if (runningIds.length === 0) return runningIds;
@@ -363,7 +367,6 @@ export const useTaskStore = create<TaskState>((set, get) => ({
       prompt, isJobNotice ? undefined : options?.userInput, requestedImages.length,
     );
     const conversationStore = useConversationStore.getState();
-    const titleSeed = userInput?.text.trim() || userInput?.textAttachments[0]?.name || userInput?.skills?.[0]?.name || prompt.trim() || (requestedImages.length > 0 ? "[image]" : "");
     // 指定会话（自动继续）时不走 ensureConversation：它的选择依据是「当前
     // 活跃会话」，会给别的会话开轮时开错地方，并把界面切过去。
     const conversationId =
@@ -371,7 +374,8 @@ export const useTaskStore = create<TaskState>((set, get) => ({
       (await conversationStore.ensureConversation(
         sessionId,
         connectionId ?? "",
-        titleSeed || "新会话",
+        // 首条正文可能被插件改写或拒绝，回执之前不能把原文存成标题。
+        "新会话",
       ));
     // 选完模型立即发送时，只等本对话的选择写入，不等档位回读或全局设置落盘。
     const selection = pendingModelSelection(conversationId);
@@ -499,6 +503,7 @@ export const useTaskStore = create<TaskState>((set, get) => ({
     }));
 
     if (task.localOnly) {
+      options?.onInputAccepted?.();
       commitInput();
       // Keep the task visible as running while the local simulator streams.
       // No listeners or backend command are created in this branch.
@@ -521,10 +526,21 @@ export const useTaskStore = create<TaskState>((set, get) => ({
 
     try {
       await Promise.all([
-        attachStreamListener(taskId, conversationId, loadingAssistantId),
+        attachStreamListener(taskId, conversationId, loadingAssistantId, isJobNotice ? undefined : {
+          id: userMessageId, images: requestedImages, undoMessages,
+          onInputAccepted: options?.onInputAccepted,
+          onInputRejected: options?.onInputRejected,
+        }),
         attachPlanListener(taskId),
       ]);
       const historySnapshot = await conversationStore.prepareHistorySnapshot(conversationId);
+      // 等待原生监听或补历史期间断连，通道已拆且该次输入已经退还，不能再提交。
+      const current = get().tasks[taskId];
+      if (!current || !isTaskBusy(current.status)) {
+        if (isJobNotice) throw new Error("任务已停止，后台作业通知尚未送达");
+        commitInput();
+        return taskId;
+      }
       await tauri.agentStartTask(
         sessionId,
         requestPrompt,
@@ -538,10 +554,16 @@ export const useTaskStore = create<TaskState>((set, get) => ({
       );
     } catch (err) {
       cleanupTaskListeners(taskId);
+      const current = get().tasks[taskId];
+      if (!isJobNotice && (!current || !isTaskBusy(current.status))) {
+        commitInput();
+        return taskId;
+      }
       let failure = parseAppError(err);
       // 保留原有兜底：普通启动失败仍补存用户输入。通知不是用户发言；占用冲突
       // 也不能补写，否则会把未被接受的消息插进另一轮（或压缩卡）里面。
-      if (!isJobNotice && failure.kind !== "ConversationBusy") {
+      let rollback = isJobNotice || failure.kind === "ConversationBusy";
+      if (!rollback) {
         try {
           await tauri.agentSaveUserMessage(
             conversationId,
@@ -552,11 +574,11 @@ export const useTaskStore = create<TaskState>((set, get) => ({
           );
         } catch (persistErr) {
           const persistence = parseAppError(persistErr);
+          // 插件处理尚未完成时宿主会拒绝补写。未落库的原文不能留在下一轮历史。
+          rollback = true;
           if (persistence.kind === "ConversationBusy") failure = persistence;
-          else console.warn("Failed to persist user message after start_task error:", persistErr);
         }
       }
-      const rollback = isJobNotice || failure.kind === "ConversationBusy";
       set((state) => {
         const tasks = { ...state.tasks };
         delete tasks[taskId];
@@ -638,8 +660,9 @@ export const useTaskStore = create<TaskState>((set, get) => ({
 
 
 
-  setMode: (mode: AgentMode) => {
+  setMode: (mode, options) => {
     set({ mode });
+    if (options?.temporary) return;
     const settingsStore = useSettingsStore.getState();
     if (
       settingsStore.loaded &&

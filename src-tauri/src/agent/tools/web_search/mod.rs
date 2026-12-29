@@ -26,7 +26,7 @@ use tauri::Manager;
 
 use crate::agent::risk::Disposition;
 use crate::agent::tools::browser_cdp;
-use crate::agent::tools::web_result::{detect_challenge, FallbackNote};
+use crate::agent::tools::web_result::{detect_challenge, FallbackNote, WebBackend};
 use crate::agent::tools::{truncate_output, AgentTool, ToolContext, ToolOutput};
 use crate::config::keychain::{self, SecretSlot};
 use crate::config::settings::{WebSearchApiProvider, WebSearchEndpoint, WebSearchMode};
@@ -63,7 +63,8 @@ pub mod urlencoding {
     }
 }
 
-use types::{Interception, SearchOutcome, SearchResult};
+pub(super) use types::SearchResult;
+use types::{Interception, SearchOutcome};
 
 pub(crate) const BROWSER_PROVIDER: &str = "browser";
 pub(crate) const HTML_PROVIDER: &str = "html";
@@ -105,6 +106,27 @@ const HTML_ATTEMPT_BUDGET: Duration = Duration::from_secs(25);
 const RETRY_BACKOFF: Duration = Duration::from_millis(300);
 
 pub struct WebSearchTool;
+
+/// Both paths accept exactly one query and share the same result budget.
+pub(super) fn search_params(params: &serde_json::Value) -> Result<(String, usize), &'static str> {
+    if params.get("queries").is_some() {
+        return Err(
+            "'queries' is no longer supported; call web_search once per query using 'query'",
+        );
+    }
+    let query = params
+        .get("query")
+        .and_then(|v| v.as_str())
+        .map(normalize_query)
+        .filter(|q| !q.is_empty())
+        .ok_or("missing 'query' parameter")?;
+    let max_results = params
+        .get("max_results")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(MAX_RESULTS as u64)
+        .clamp(1, 10) as usize;
+    Ok((query, max_results))
+}
 
 impl WebSearchTool {
     pub fn new() -> Self {
@@ -162,27 +184,9 @@ impl AgentTool for WebSearchTool {
         params: serde_json::Value,
         ctx: &ToolContext,
     ) -> Result<ToolOutput, AppError> {
-        let max_results = params
-            .get("max_results")
-            .and_then(|v| v.as_u64())
-            .unwrap_or(MAX_RESULTS as u64)
-            .clamp(1, 10) as usize;
-
-        if params.get("queries").is_some() {
-            return Ok(ToolOutput::fail(
-                "web_search",
-                "'queries' is no longer supported; call web_search once per query using 'query'",
-            ));
-        }
-
-        let query = match params
-            .get("query")
-            .and_then(|v| v.as_str())
-            .map(normalize_query)
-            .filter(|q| !q.is_empty())
-        {
-            Some(q) => q,
-            None => return Ok(ToolOutput::fail("web_search", "missing 'query' parameter")),
+        let (query, max_results) = match search_params(&params) {
+            Ok(request) => request,
+            Err(error) => return Ok(ToolOutput::fail("web_search", error)),
         };
 
         let state = ctx.app_handle.try_state::<crate::AppState>();
@@ -472,6 +476,23 @@ fn format_outcome(
     requested_mode: WebSearchMode,
     attempt: SearchAttempt,
 ) -> ToolOutput {
+    format_search(query, mode_label(requested_mode), attempt)
+}
+
+pub(super) fn plugin_output(query: &str, results: Vec<SearchResult>) -> ToolOutput {
+    let provider = WebBackend::Plugin.label();
+    format_search(
+        query,
+        provider,
+        SearchAttempt::direct(SearchOutcome {
+            provider,
+            results,
+            interception: None,
+        }),
+    )
+}
+
+fn format_search(query: &str, requested_mode: &str, attempt: SearchAttempt) -> ToolOutput {
     let SearchAttempt {
         outcome,
         fallback,
@@ -489,7 +510,7 @@ fn format_outcome(
         .unwrap_or_default();
     let mut metadata = json!({
         "provider": provider,
-        "requested_mode": mode_label(requested_mode),
+        "requested_mode": requested_mode,
         "queries": 1,
         "total_results": results.len(),
         "results": search_result_metadata(query, &results),

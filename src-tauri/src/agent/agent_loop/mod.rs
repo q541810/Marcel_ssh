@@ -384,6 +384,8 @@ pub(crate) struct LoopContext {
     /// 以及这一轮是不是「唤醒轮」（唤醒轮不触发计划收尾提醒——那个标记按
     /// 任务算，唤醒一次就重来一遍，会把模型念烦）。
     pub prompt_origin: PromptOrigin,
+    pub hooks: crate::agent::hooks::PluginHooks,
+    pub plugin_memory: Option<crate::agent::extensions::PluginMemory>,
     pub user_input: Option<serde_json::Value>,
 }
 
@@ -422,7 +424,9 @@ pub(super) async fn run_agent_loop(
         is_subtask,
         local_side,
         prompt_origin,
-        user_input,
+        hooks,
+        plugin_memory,
+        mut user_input,
     } = ctx;
 
     // 组装期间发生的断开可能早于任务登记。登记后再复核一次，仍走正常的取消
@@ -430,6 +434,28 @@ pub(super) async fn run_agent_loop(
     if !local_side && !ssh.is_connected(&session_id).await {
         log::info!("Agent task {task_id} 的 SSH 会话 {session_id} 已断开，按停止收场");
         crate::agent::manager::request_cancel(&state, &task_id);
+    }
+
+    // 在标题、历史和压缩读取正文之前完成改写。拒绝时撤回前端乐观消息，
+    // 避免下一轮把未通过检查的原文当成历史再发出。
+    if !is_subtask && prompt_origin.is_user_input() {
+        use crate::agent::hooks::emit_change;
+        match hooks
+            .user_message(&mut messages, &mut user_input, &mut cancel_rx)
+            .await
+        {
+            Ok(checked) => {
+                let rewritten = hooks.accept(checked);
+                state.memory.reflector.on_user_accepted(&conversation_id);
+                if let Some(text) = rewritten {
+                    emit_change(&app, &event_name, &conversation_id, None, Some(&text));
+                }
+            }
+            Err(outcome) => {
+                emit_change(&app, &event_name, &conversation_id, None, None);
+                return outcome;
+            }
+        }
     }
 
     // 回合准备：唤醒轮标记、persister 构建、db_id_known
@@ -457,6 +483,24 @@ pub(super) async fn run_agent_loop(
         );
     }
 
+    if let Some(memory) = plugin_memory {
+        if let Err(error) = memory.inject(&state, &mut messages, &mut cancel_rx).await {
+            if matches!(error, crate::error::AppError::Cancelled(_)) || *cancel_rx.borrow() {
+                return LoopOutcome::Cancelled;
+            }
+            // 记忆是参考资料。读取失败仍能聊天，绝不改读内置库或向模型披露错误详情。
+            if !is_subtask && !is_notice_turn {
+                crate::emit_event(
+                    &app,
+                    &event_name,
+                    serde_json::json!({
+                        "type": "pluginMemoryUnavailable",
+                        "conversationId": conversation_id,
+                    }),
+                );
+            }
+        }
+    }
     let max_rounds = agent_settings.max_tool_rounds.max(10);
     // 上下文超限恢复预算：每成功一轮重置（对齐 DSH maxOverflowRetries 语义）
     let mut overflow_retries = 0usize;
@@ -498,6 +542,7 @@ pub(super) async fn run_agent_loop(
         llm_manager.clone(),
         approval_cfg,
         jev_cfg,
+        hooks.clone(),
     );
 
     // 设置快照的共享句柄：dispatcher 的审批判定用的是上面那份 `agent_settings.clone()`
@@ -532,6 +577,7 @@ pub(super) async fn run_agent_loop(
             &mut is_notice_turn,
             is_subtask,
             &agent_settings,
+            &hooks,
         )
         .await
         {

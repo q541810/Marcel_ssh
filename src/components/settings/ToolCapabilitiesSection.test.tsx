@@ -2,11 +2,13 @@
 import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { invoke } from '@tauri-apps/api/core';
 import { SettingsActionsProvider } from '@/hooks/SettingsActionsContext';
+import { publishPluginList, type ProviderBinding } from '@/lib/localPlugins';
 import type { WebSearchApiProvider } from '@/lib/types';
 import { MobileAgentToolsSection } from '@/mobile/settings/MobileAgentToolsSection';
 import { DEFAULT_EXPERIMENTAL_SETTINGS, useSettingsStore } from '@/stores/settingsStore';
-import { SearchRegistryProvider } from './helpers';
+import { SearchRegistryProvider, useSearchRegistry } from './helpers';
 import { ToolCapabilitiesSection } from './ToolCapabilitiesSection';
 
 (globalThis as Record<string, unknown>).IS_REACT_ACT_ENVIRONMENT = true;
@@ -17,6 +19,7 @@ const api = vi.hoisted(() => ({
   saveTavilySearchApiKey: vi.fn(),
 }));
 vi.mock('@/lib/tauri', () => api);
+vi.mock('@tauri-apps/api/core', () => ({ invoke: vi.fn() }));
 vi.mock('@/stores/connectionStore', () => ({
   useConnectionStore: (select: (s: unknown) => unknown) =>
     select({ connections: [], fetchConnections: vi.fn() }),
@@ -24,11 +27,22 @@ vi.mock('@/stores/connectionStore', () => ({
 
 let host: HTMLDivElement;
 let root: Root;
+const ipc = vi.mocked(invoke);
+const builtin = (kind: 'webSearch' | 'webFetch'): ProviderBinding => ({
+  kind, selection: '', pluginId: null, name: null, revision: null, changedAt: 0,
+});
+const selected: ProviderBinding = {
+  ...builtin('webSearch'), pluginId: 'demo.web', name: '离线搜索', revision: 'r1', selection: 'search-1',
+};
+const expired: ProviderBinding = {
+  ...builtin('webFetch'), pluginId: 'demo.reader', name: '网页助手', selection: 'fetch-1',
+};
 
 beforeEach(() => {
   host = document.createElement('div');
   document.body.appendChild(host);
   root = createRoot(host);
+  ipc.mockReset().mockResolvedValue([builtin('webSearch'), builtin('webFetch')]);
   useSettingsStore.setState({ hasKeenableSearchApiKey: true, hasTavilySearchApiKey: false });
   for (const fn of Object.values(api)) fn.mockReset().mockResolvedValue(undefined);
 });
@@ -45,6 +59,122 @@ function change(input: HTMLInputElement, value: string) {
     input.dispatchEvent(new Event('input', { bubbles: true }));
   });
 }
+
+function visibleText() {
+  const clone = host.cloneNode(true) as HTMLDivElement;
+  clone.querySelectorAll('[hidden]').forEach((element) => element.remove());
+  return clone.textContent;
+}
+
+async function click(text: string) {
+  const button = Array.from(host.querySelectorAll('button')).find((item) => item.textContent === text);
+  expect(button, text).toBeDefined();
+  await act(async () => button!.click());
+}
+
+function SearchIndexProbe() {
+  const { items } = useSearchRegistry();
+  return <span hidden data-index={items.map(({ id }) => id).join(' ')} />;
+}
+
+async function renderProviders(Section: typeof ToolCapabilitiesSection | typeof MobileAgentToolsSection, active = true) {
+  const update = vi.fn();
+  const value = {
+    settings: {
+      ...useSettingsStore.getState().settings,
+      experimentalSettings: {
+        ...DEFAULT_EXPERIMENTAL_SETTINGS,
+        enableWebSearch: true,
+        enableHttpFetch: true,
+        webSearchV2: { mode: 'api' as const, provider: 'keenable' as const },
+        httpFetchMode: 'custom' as const,
+      },
+    },
+    update,
+    setPreview: vi.fn(),
+    saving: false,
+    saveError: null,
+    validationErrors: [],
+    registerValidator: () => () => {},
+    clearValidationErrors: vi.fn(),
+  };
+  await act(async () => {
+    root.render(
+      <SettingsActionsProvider value={value}>
+        <SearchRegistryProvider>
+          <Section active={active} />
+          <SearchIndexProbe />
+        </SearchRegistryProvider>
+      </SettingsActionsProvider>,
+    );
+  });
+  return update;
+}
+
+it('桌面隐藏分区只登记搜索索引，不读本机插件或丢弃原配置项', async () => {
+  await renderProviders(ToolCapabilitiesSection, false);
+  expect(ipc).not.toHaveBeenCalled();
+  const index = host.querySelector('[data-index]')?.getAttribute('data-index');
+  expect(index).toContain('exp-websearch-mode');
+  expect(index).toContain('exp-httpfetch-mode');
+});
+
+describe.each([
+  ['桌面', ToolCapabilitiesSection],
+  ['手机', MobileAgentToolsSection],
+] as const)('%s网页服务选择', (_, Section) => {
+  it('明确选中与失效状态，确认后只切回一项，保留原方式、Key 和开关', async () => {
+    let rows = [selected, expired];
+    ipc.mockImplementation(async (command) => {
+      if (command === 'plugin_select_provider') rows = [builtin('webSearch'), expired];
+      return rows;
+    });
+    const update = await renderProviders(Section);
+    expect(ipc).toHaveBeenCalledTimes(1);
+    expect(visibleText()).toContain('当前使用插件「离线搜索」');
+    expect(visibleText()).toContain('插件「网页助手」已失效');
+    expect(visibleText()).toContain('内置配置已保留，切回后生效');
+    expect(visibleText()).not.toContain('搜索 API 提供商');
+    expect(visibleText()).not.toContain('降级');
+    await click('切回内置');
+    await click('取消');
+    expect(ipc).toHaveBeenCalledTimes(1);
+    await click('切回内置');
+    await click('确认切换');
+    expect(ipc).toHaveBeenCalledWith('plugin_select_provider', {
+      kind: 'webSearch', selection: 'search-1', target: null,
+    });
+    expect(visibleText()).toContain('搜索 API 提供商');
+    expect(visibleText()).toContain('插件「网页助手」已失效');
+    expect(host.querySelector<HTMLInputElement>('input[type=password]')?.placeholder).toContain('已保存');
+    expect(update).not.toHaveBeenCalled();
+    expect(api.deleteKeenableSearchApiKey).not.toHaveBeenCalled();
+  });
+
+  it('其他设置切换后忽略先前未完成的读取', async () => {
+    let resolve!: (value: ProviderBinding[]) => void;
+    ipc.mockReturnValueOnce(new Promise<ProviderBinding[]>((done) => { resolve = done; }));
+    await renderProviders(Section);
+    expect(visibleText()).toContain('正在读取本机服务');
+    expect(visibleText()).not.toContain('降级');
+    ipc.mockResolvedValueOnce([selected, expired]);
+    await act(async () => publishPluginList([]));
+    await act(async () => resolve([builtin('webSearch'), builtin('webFetch')]));
+    expect(visibleText()).toContain('离线搜索');
+    expect(visibleText()).toContain('网页助手');
+    expect(visibleText()).not.toContain('降级');
+  });
+
+  it('读取失败不宣称使用内置方式，允许重试', async () => {
+    ipc.mockRejectedValueOnce({ kind: 'Storage', message: '数据库不可用' });
+    await renderProviders(Section);
+    expect(visibleText()).toContain('数据库不可用');
+    expect(visibleText()).not.toContain('降级');
+    await click('重新读取');
+    expect(visibleText()).toContain('搜索 API 提供商');
+    expect(visibleText()).not.toContain('数据库不可用');
+  });
+});
 
 describe.each([
   ['桌面', ToolCapabilitiesSection],

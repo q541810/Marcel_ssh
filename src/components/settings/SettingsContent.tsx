@@ -104,9 +104,9 @@ export function SettingsContent({ activeCategory, searchQuery, onNavigate }: Set
     { id: 'settings-agent-limits', element: <AgentLimitsSection /> },
     { id: 'settings-notification', element: <NotificationSection /> },
     { id: 'settings-conversations', element: <ConversationArchiveSection /> },
-    { id: 'settings-memory', element: <MemorySection /> },
-    { id: 'settings-memory-manage', element: <MemoryManageSection /> },
-    { id: 'settings-experimental', element: <ToolCapabilitiesSection /> },
+    { id: 'settings-memory', element: <MemorySection active={visibleSections.includes('settings-memory')} /> },
+    { id: 'settings-memory-manage', element: <MemoryManageSection active={visibleSections.includes('settings-memory-manage')} /> },
+    { id: 'settings-experimental', element: <ToolCapabilitiesSection active={visibleSections.includes('settings-experimental')} /> },
     {
       id: 'settings-plugins',
       element: (

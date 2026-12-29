@@ -378,6 +378,8 @@ export interface UserInputMetadata {
   version: 1;
   text: string;
   textAttachments: UserTextAttachment[];
+  /** 本次实际发送的是经用户授权的插件改写的正文，不在历史保存原文。 */
+  pluginRewritten?: true;
   /** 按图片快照顺序保留原件绝对路径；无路径处填 null，旧消息和纯截图不带该字段。 */
   imageOriginalPaths?: (string | null)[];
   /** 点击发送时承诺本轮只给模型路径。留存的图片仍可在以后使用视觉模型时作为历史。 */
@@ -459,6 +461,8 @@ export interface AgentMessage {
   imagePaths?: string[];
   /** 仅 user 消息使用；读取时须校验它能无损重组为 content。 */
   userInput?: UserInputMetadata;
+  /** 仅本轮显示，不进入历史快照。 */
+  pluginMemoryUnavailable?: true;
   /** Current retry attempt number (1-based) for isRetrying messages */
   retryAttempt?: number;
   /** Max retry attempts for isRetrying messages */
@@ -1081,6 +1085,8 @@ export interface ContextUsageEvent {
 }
 
 export type LlmStreamEvent =
+  | { type: 'pluginUserMessage'; conversationId: string; requestId: string | null; text: string | null }
+  | { type: 'pluginMemoryUnavailable'; conversationId: string }
   | { type: 'interjectionApplied'; requestId: string; dbId: string; timestamp: string; imagePaths: string[] }
   | { type: 'interjectionForced'; requestId: string }
   | { type: 'textDelta'; text: string }

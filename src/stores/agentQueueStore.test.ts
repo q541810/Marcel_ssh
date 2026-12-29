@@ -40,7 +40,7 @@ import {
 import { draftKeyFor, resetAgentDrafts, useAgentDraftStore } from '@/stores/agentDraftStore';
 import { useConversationStore } from '@/stores/conversationStore';
 import { useSessionStore } from '@/stores/sessionStore';
-import { useTaskStore } from '@/stores/taskStore';
+import { finalizeTaskLocally, useTaskStore } from '@/stores/taskStore';
 import { attachStreamListener, cleanupTaskListeners } from './agentStreamManager';
 import { useSettingsStore } from './settingsStore';
 import { createModel } from '@/lib/llmRegistry';
@@ -208,6 +208,31 @@ describe('运行中插话', () => {
     emit({ type: 'interjectionForced', requestId });
     expect(store().paused[CONV]?.kind).toBe('stopped');
     expect(items().map((m) => m.draft.text)).toEqual(['仍然排队', '先做这个']);
+  });
+
+  it('插话改写只修正同一次送达的正文，撤销、旧请求、其它对话都不能串入', async () => {
+    await insert();
+    const earlier = selected().interjection!.requestId;
+    const rewrite = { type: 'pluginUserMessage', conversationId: CONV, requestId: earlier, text: '旧改写' };
+    emit(rewrite);
+    expect(selected().draft.text).toBe('先做这个');
+    await change(false);
+    await insert();
+    const requestId = selected().interjection!.requestId;
+    emit(rewrite);
+    emit({ ...rewrite, requestId, conversationId: '其他会话' });
+    expect(selected().interjection?.rewrittenText).toBeUndefined();
+    emit({ ...rewrite, requestId, text: '正式改写' });
+    expect(selected().draft.text).toBe('先做这个');
+    emit({ type: 'interjectionApplied', requestId, timestamp: new Date().toISOString(), dbId: 'db', imagePaths: ['new.webp'] });
+    expect(items().map((entry) => entry.draft.text)).toEqual(['仍然排队']);
+    const conversation = useConversationStore.getState();
+    expect(conversation.messages[CONV].find((m) => m.dbId === 'db')).toMatchObject({
+      content: '正式改写',
+      userInput: { pluginRewritten: true, text: '正式改写', textAttachments: [] },
+      imagePaths: ['new.webp'],
+    });
+    expect(JSON.stringify(conversation.snapshotHistory(CONV))).not.toContain('先做这个');
   });
 
   it('切走后插话送达，原会话更新最近时间，当前会话不跳转', async () => {
@@ -390,7 +415,87 @@ describe('发送队列：自然结束后自动发', () => {
   });
 });
 
+describe('送往插件的用户输入', () => {
+  it('首条标题等待落库且只用最终正文，保留建议卡引用、Skill 和附件原样', async () => {
+    useConversationStore.setState(({ conversations }) => ({
+      conversations: { ...conversations, [CONV]: { ...conversations[CONV], title: '新会话' } },
+      messages: { [CONV]: [] },
+      historyCoverage: { [CONV]: 'complete' },
+    }));
+    const userInput = {
+      version: 1 as const,
+      text: '待改写正文',
+      replyTo: { toolCallId: 'suggest-1', question: '改写前的提议', switchedTo: 'agent' as const },
+      textAttachments: [{ id: 'f', name: '文件', content: '附件正文' }],
+      skills: [{ id: 's', skillId: 'skill', name: '技能', content: '指令' }],
+    };
+    const taskId = await useTaskStore.getState().startTask(SESSION, userInput.text, 'cfg-1', [], [], { userInput });
+    const send = listenMock.mock.calls.find(([name]) => name === `agent://stream/${taskId}`)![1];
+    const state = () => useConversationStore.getState();
+    expect(state().conversations[CONV].title).toBe('新会话');
+    const text = '图🌍'.repeat(16);
+    send({ payload: { type: 'pluginUserMessage', conversationId: CONV, requestId: null, text } });
+    send({ payload: { type: 'messageSaved', role: 'user', dbId: 'saved', conversationId: CONV } });
+    expect(state().conversations[CONV].title).toBe('图🌍'.repeat(15));
+    const message = state().messages[CONV][0];
+    expect(message.userInput).toEqual({ ...userInput, text, pluginRewritten: true });
+    expect(message.content).toContain('改写前的提议');
+    expect(message.content).toContain('附件正文');
+    expect(message.content).toContain('指令');
+    expect(message.content).not.toContain(userInput.text);
+    cleanupTaskListeners(taskId);
+  });
+});
+
 describe('发送队列：停止 / 出错 / 断连 → 暂停而不是替用户做主', () => {
+  it('首条输入尚未处理便强制插话，只重开用户选中的一条，上轮保持完成', async () => {
+    const history = useConversationStore.getState().messages[CONV];
+    history[0].turnState = 'completed';
+    queue('待处理的原队首');
+    queue('强制插入');
+    queue('其余条目');
+    await drainQueue(CONV);
+    const taskId = agentStartTask.mock.calls[0][5];
+    const send = listenMock.mock.calls.find(([name]) => name === `agent://stream/${taskId}`)![1];
+    const store = () => useAgentQueueStore.getState();
+    const selected = store().items[CONV][0];
+    await store().insert(CONV, selected.id);
+    await store().changeInsert(CONV, selected.id, true);
+    const requestId = store().items[CONV][0].interjection!.requestId;
+    send({ payload: { type: 'pluginUserMessage', conversationId: CONV, requestId: null, text: null } });
+    send({ payload: { type: 'interjectionForced', requestId } });
+    await vi.waitFor(() => expect(agentStartTask).toHaveBeenCalledTimes(2));
+    expect(agentStartTask.mock.calls[1][1]).toBe('强制插入');
+    expect(store().items[CONV].map((entry) => entry.draft.text)).toEqual(['待处理的原队首', '其余条目']);
+    const messages = useConversationStore.getState().messages[CONV];
+    expect(messages[0].turnState).toBe('completed');
+    expect(messages.some((message) => message.content === '待处理的原队首')).toBe(false);
+    cleanupTaskListeners(agentStartTask.mock.calls[1][5]);
+  });
+
+  it.each(['error', 'cancelled', 'disconnect'])('插件回执前 %s，退回原队首并保留上一回合状态', async (outcome) => {
+    queue('未放行');
+    queue('下一条');
+    const before = useConversationStore.getState().messages[CONV];
+    await drainQueue(CONV);
+    const taskId = agentStartTask.mock.calls[0][5];
+    const send = listenMock.mock.calls.find(([name]) => name === `agent://stream/${taskId}`)![1];
+    if (outcome === 'disconnect') {
+      finalizeTaskLocally(taskId, 'cancelled');
+    } else {
+      send({ payload: { type: 'pluginUserMessage', conversationId: CONV, requestId: null, text: null } });
+      send({ payload: { type: outcome, message: '未放行' } });
+    }
+    send({ payload: { type: 'done' } }); // 已拆通道，迟到的成功事件不能重新出队
+    const state = useAgentQueueStore.getState();
+    expect(state.items[CONV].map((entry) => entry.draft.text)).toEqual(['未放行', '下一条']);
+    expect(state.paused[CONV]).toBeDefined();
+    expect(useConversationStore.getState().messages[CONV]).toEqual(before);
+    expect(useAgentDraftStore.getState().getDraft(draftKeyFor(CONV, SESSION)).text).toBe('');
+    await drainQueue(CONV);
+    expect(agentStartTask).toHaveBeenCalledTimes(1);
+  });
+
   it('停止请求尚未返回就自然完成，也不自动发出下一条消息', async () => {
     seedRunningTask();
     queue('排着的');

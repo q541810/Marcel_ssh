@@ -21,7 +21,7 @@
 //!   2. Call `http_get` with multiple URLs at once to read them all
 
 use async_trait::async_trait;
-use futures::future::join_all;
+use futures::future::{join_all, try_join_all};
 use reqwest::header::CONTENT_TYPE;
 use reqwest::Client;
 use scraper::{Html, Selector};
@@ -34,15 +34,17 @@ use tauri::Manager;
 use crate::agent::risk::Disposition;
 use crate::agent::tools::browser_cdp;
 use crate::agent::tools::deepseek_api;
+use crate::agent::tools::plugin_web::PluginWebTool;
 use crate::agent::tools::web_result::{
     is_blank_content, is_bot_block, truncate_error_body, FallbackNote, WebBackend,
 };
-use crate::agent::tools::{truncate_output, AgentTool, ToolContext, ToolOutput};
+use crate::agent::tools::{AgentTool, ToolContext, ToolOutput};
 use crate::config::keychain::{self, SecretSlot};
 use crate::config::settings::{
     CustomFetchApi, FetchApiProtocol, HttpFetchMode, WebSearchApiProvider,
 };
 use crate::error::AppError;
+use crate::util::{format_truncated, output_cut};
 
 const MAX_OUTPUT_BYTES: usize = 24_000;
 const TIMEOUT_SECS: u64 = 20;
@@ -96,6 +98,27 @@ impl Default for HttpGetTool {
     fn default() -> Self {
         Self::new()
     }
+}
+
+pub(super) fn request_urls(params: &serde_json::Value) -> Result<Vec<&str>, &'static str> {
+    let single_url = params.get("url").and_then(|v| v.as_str()).map(str::trim);
+    let url_array = params.get("urls").and_then(|v| v.as_array());
+    let urls: Vec<&str> = match (single_url, url_array) {
+        (Some(url), _) if !url.is_empty() => vec![url],
+        (_, Some(arr)) => arr
+            .iter()
+            .filter_map(|v| v.as_str().map(str::trim))
+            .filter(|u| !u.is_empty())
+            .collect(),
+        _ => return Err("missing 'url' or 'urls' parameter"),
+    };
+    if urls.is_empty() {
+        return Err("no valid URLs provided");
+    }
+    if urls.len() > 1 && params.get("offset").and_then(|v| v.as_u64()).unwrap_or(0) > 0 {
+        return Err("offset pagination is only supported with a single 'url', not 'urls'");
+    }
+    Ok(urls)
 }
 
 #[async_trait]
@@ -173,6 +196,16 @@ impl AgentTool for HttpGetTool {
         params: serde_json::Value,
         ctx: &ToolContext,
     ) -> Result<ToolOutput, AppError> {
+        Self::execute_request(params, ctx, None).await
+    }
+}
+
+impl HttpGetTool {
+    pub(super) async fn execute_request(
+        params: serde_json::Value,
+        ctx: &ToolContext,
+        plugin: Option<&PluginWebTool>,
+    ) -> Result<ToolOutput, AppError> {
         let chunk_size = params
             .get("chunk_size")
             .or_else(|| params.get("max_length"))
@@ -186,75 +219,68 @@ impl AgentTool for HttpGetTool {
             .unwrap_or(true);
         let format = parse_output_format(params.get("format").and_then(|v| v.as_str()));
 
-        // Determine if single or batch mode
-        let single_url = params.get("url").and_then(|v| v.as_str()).map(str::trim);
-        let url_array = params.get("urls").and_then(|v| v.as_array());
-
-        let urls_to_fetch: Vec<&str> = match (single_url, url_array) {
-            (Some(url), _) if !url.is_empty() => vec![url],
-            (_, Some(arr)) => arr
-                .iter()
-                .filter_map(|v| v.as_str().map(str::trim))
-                .filter(|u| !u.is_empty())
-                .collect(),
-            _ => {
-                return Ok(ToolOutput::fail(
-                    "http_get",
-                    "missing 'url' or 'urls' parameter",
-                ));
-            }
+        let urls_to_fetch = match request_urls(&params) {
+            Ok(urls) => urls,
+            Err(message) => return Ok(ToolOutput::fail("http_get", message)),
         };
-
-        if urls_to_fetch.is_empty() {
-            return Ok(ToolOutput::fail("http_get", "no valid URLs provided"));
-        }
-
-        if urls_to_fetch.len() > 1 && offset > 0 {
-            return Ok(ToolOutput::fail(
-                "http_get",
-                "offset pagination is only supported with a single 'url', not 'urls'",
-            ));
-        }
-
-        // Validate all URLs
-        for url in &urls_to_fetch {
-            if !url.starts_with("http://") && !url.starts_with("https://") {
-                return Ok(ToolOutput::fail(
-                    "http_get",
-                    format!("invalid URL '{}': must start with http:// or https://", url),
-                ));
-            }
-        }
-
-        let mode = resolve_fetch_mode(ctx).await;
         // Batch mode treats chunk_size as a per-page limit. The final combined
         // output still has a safety cap to avoid flooding the model context.
         let combined_output_limit = chunk_size
             .saturating_mul(urls_to_fetch.len().max(1))
             .min(96_000);
 
-        let owned: Vec<String> = urls_to_fetch.iter().map(|u| (*u).to_string()).collect();
-        let batch = match mode {
-            HttpFetchMode::Browser => fetch_all_browser(&owned, format).await,
-            HttpFetchMode::Deepseek => fetch_all_deepseek(&owned, format).await,
-            HttpFetchMode::Tavily => {
-                let search_provider = resolve_search_provider(ctx).await;
-                fetch_all_tavily(&owned, format, search_provider).await
+        let (requested_mode, provider, fallback, builtin) = if plugin.is_some() {
+            let backend = WebBackend::Plugin.label();
+            (backend, backend, None, Vec::new())
+        } else {
+            for url in &urls_to_fetch {
+                if !url.starts_with("http://") && !url.starts_with("https://") {
+                    return Ok(ToolOutput::fail(
+                        "http_get",
+                        format!("invalid URL '{}': must start with http:// or https://", url),
+                    ));
+                }
             }
-            HttpFetchMode::Custom => {
-                let config = resolve_custom_fetch(ctx).await;
-                fetch_all_custom(&owned, format, &config).await
-            }
-            HttpFetchMode::Html => FetchBatch {
-                results: fetch_all_html(&urls_to_fetch, format).await,
-                fallback: None,
-            },
+            let mode = resolve_fetch_mode(ctx).await;
+            let owned: Vec<String> = urls_to_fetch.iter().map(|u| (*u).to_string()).collect();
+            let (requested, batch) = match mode {
+                HttpFetchMode::Browser => {
+                    (WebBackend::Browser, fetch_all_browser(&owned, format).await)
+                }
+                HttpFetchMode::Deepseek => (
+                    WebBackend::Deepseek,
+                    fetch_all_deepseek(&owned, format).await,
+                ),
+                HttpFetchMode::Tavily => {
+                    let search_provider = resolve_search_provider(ctx).await;
+                    (
+                        WebBackend::Tavily,
+                        fetch_all_tavily(&owned, format, search_provider).await,
+                    )
+                }
+                HttpFetchMode::Custom => {
+                    let config = resolve_custom_fetch(ctx).await;
+                    (
+                        WebBackend::Custom,
+                        fetch_all_custom(&owned, format, &config).await,
+                    )
+                }
+                HttpFetchMode::Html => (
+                    WebBackend::Html,
+                    FetchBatch {
+                        results: fetch_all_html(&urls_to_fetch, format).await,
+                        fallback: None,
+                    },
+                ),
+            };
+            let provider = batch.provider();
+            (requested.label(), provider, batch.fallback, batch.results)
         };
-        let provider = batch.provider();
-        let FetchBatch { results, fallback } = batch;
+        let mut builtin = builtin.into_iter();
+        let mut pending = Vec::new().into_iter();
 
         // Build combined output
-        let mut sections = Vec::new();
+        let mut sections = PageText::new(combined_output_limit);
         let mut total_source_bytes = 0;
         let mut total_content_bytes = 0;
         let mut success_count = 0;
@@ -262,10 +288,26 @@ impl AgentTool for HttpGetTool {
         let mut blocked_count = 0;
         let mut pages_metadata = Vec::new();
 
-        for (i, (url, result)) in urls_to_fetch.iter().zip(results.iter()).enumerate() {
+        for (i, url) in urls_to_fetch.iter().enumerate() {
+            let result = if let Some(plugin) = plugin {
+                // 每次只给插件一个 URL，按工具声明最多并发 5 页，实例数另由设备预算控制。
+                if pending.len() == 0 {
+                    let mut calls = Vec::with_capacity(5);
+                    for &raw in urls_to_fetch[i..].iter().take(5) {
+                        calls.push(fetch_plugin_chunk(plugin, raw, ctx, offset, chunk_size));
+                    }
+                    pending = try_join_all(calls).await?.into_iter();
+                }
+                pending.next()
+            } else {
+                builtin
+                    .next()
+                    .map(|result| result.map(|page| cut_page(page, offset, chunk_size)))
+            }
+            .ok_or_else(|| AppError::Agent("网页结果不完整".into()))?;
             let domain = extract_domain(url);
             match result {
-                Ok(page) => {
+                Ok((page, chunk)) => {
                     // A verification interstitial is a failed fetch, not a page.
                     if page.http_error || page.challenge.is_some() {
                         fail_count += 1;
@@ -277,11 +319,8 @@ impl AgentTool for HttpGetTool {
                     }
                     total_source_bytes += page.source_bytes;
                     total_content_bytes += page.markdown_bytes;
-                    let page_offset = if urls_to_fetch.len() == 1 { offset } else { 0 };
-                    let page_chunk_size = chunk_size;
-                    let chunk = make_chunk(&page.content, page_offset, page_chunk_size);
-                    pages_metadata.push(page_metadata(page, &chunk));
-                    let rendered = format_page_output(page, &chunk, include_metadata);
+                    pages_metadata.push(page_metadata(&page, &chunk));
+                    let rendered = format_page_output(&page, &chunk, include_metadata);
                     if urls_to_fetch.len() > 1 {
                         sections.push(format!(
                             "## Page {}/{}: {}\n\n{}",
@@ -313,8 +352,7 @@ impl AgentTool for HttpGetTool {
             }
         }
 
-        let combined = sections.join("\n\n");
-        let output = truncate_output(combined, combined_output_limit);
+        let output = sections.finish();
 
         let hint = "\n\n---\nTip: This page may contain links. Use `http_get` again with any URL to get its full content.";
         let final_output = format!("{}{}", output, hint);
@@ -347,13 +385,7 @@ impl AgentTool for HttpGetTool {
             // An expected file download uses HTTP without being a degradation.
             // Explicit evidence overrides legacy provider-mismatch inference.
             "degraded": fallback.is_some(),
-            "requested_mode": match mode {
-                HttpFetchMode::Browser => WebBackend::Browser.label(),
-                HttpFetchMode::Html => WebBackend::Html.label(),
-                HttpFetchMode::Deepseek => WebBackend::Deepseek.label(),
-                HttpFetchMode::Tavily => WebBackend::Tavily.label(),
-                HttpFetchMode::Custom => WebBackend::Custom.label(),
-            },
+            "requested_mode": requested_mode,
             "urls_fetched": urls_to_fetch.len(),
             "success": success_count,
             "failed": fail_count,
@@ -399,6 +431,68 @@ impl AgentTool for HttpGetTool {
         }
 
         Ok(ToolOutput::ok(summary, final_output).with_metadata(metadata))
+    }
+}
+
+fn cut_page(mut page: FetchedPage, offset: usize, chunk_size: usize) -> (FetchedPage, PageChunk) {
+    let chunk = make_chunk(&page.content, offset, chunk_size);
+    // 只让选中的片段和统计进入有序队列。慢页面排在最前也不囤积其它页的原文。
+    page.content = String::new();
+    (page, chunk)
+}
+
+async fn fetch_plugin_chunk(
+    plugin: &PluginWebTool,
+    raw: &str,
+    ctx: &ToolContext,
+    offset: usize,
+    chunk_size: usize,
+) -> Result<Result<(FetchedPage, PageChunk), AppError>, AppError> {
+    let result = plugin.fetch_page(raw, ctx).await?;
+    Ok(result.map(|page| {
+        let page = remote_page(
+            &page.url,
+            Some(page.title),
+            page.text,
+            WebBackend::Plugin,
+            "text/plain",
+        );
+        cut_page(page, offset, chunk_size)
+    }))
+}
+
+/// Equivalent to joining with two newlines and truncating once, without storing
+/// pages outside the model's output budget. Count the full UTF-8 byte length.
+struct PageText {
+    prefix: String,
+    limit: usize,
+    bytes: usize,
+}
+
+impl PageText {
+    fn new(limit: usize) -> Self {
+        Self {
+            prefix: String::new(),
+            limit,
+            bytes: 0,
+        }
+    }
+
+    fn push(&mut self, section: String) {
+        let separator = if self.bytes == 0 { "" } else { "\n\n" };
+        for text in [separator, section.as_str()] {
+            let cut = output_cut(text, self.limit.saturating_sub(self.bytes));
+            self.prefix.push_str(&text[..cut]);
+            self.bytes = self.bytes.saturating_add(text.len());
+        }
+    }
+
+    fn finish(self) -> String {
+        if self.bytes > self.limit {
+            format_truncated(&self.prefix, self.bytes)
+        } else {
+            self.prefix
+        }
     }
 }
 
@@ -1015,6 +1109,10 @@ pub(crate) fn is_private_target(target: &str) -> bool {
     let Ok(parsed) = url::Url::parse(target) else {
         return true;
     };
+    is_private_url(&parsed)
+}
+
+pub(super) fn is_private_url(parsed: &url::Url) -> bool {
     if !matches!(parsed.scheme(), "http" | "https")
         || !parsed.username().is_empty()
         || parsed.password().is_some()
@@ -1065,7 +1163,7 @@ fn is_private_v4(ip: Ipv4Addr) -> bool {
 }
 
 fn is_private_v6(ip: Ipv6Addr) -> bool {
-    if let Some(v4) = ip.to_ipv4_mapped() {
+    if let Some(v4) = ip.to_ipv4() {
         return is_private_v4(v4);
     }
     let seg = ip.segments();
@@ -1206,6 +1304,9 @@ fn status_text_for(status: Option<u16>, backend: WebBackend) -> String {
         }
         None if backend == WebBackend::Custom => {
             "page status not reported (fetched by the custom fetch service)".to_string()
+        }
+        None if backend == WebBackend::Plugin => {
+            "page status not reported (fetched by the selected plugin)".to_string()
         }
         None => "no HTTP response (browser)".to_string(),
     }
@@ -1644,12 +1745,12 @@ fn cleanup_markdown(markdown: &str) -> String {
 }
 
 fn extract_domain(url: &str) -> String {
-    url.trim_start_matches("https://")
-        .trim_start_matches("http://")
-        .split('/')
-        .next()
-        .unwrap_or(url)
-        .to_string()
+    // Do not copy userinfo or query credentials into page headers and failure summaries.
+    url::Url::parse(url)
+        .ok()
+        .filter(url::Url::has_host)
+        .map(|parsed| parsed[url::Position::BeforeHost..url::Position::AfterPort].to_owned())
+        .unwrap_or_else(|| "unknown".to_owned())
 }
 
 fn format_bytes(bytes: usize) -> String {
@@ -1731,9 +1832,47 @@ mod tests {
     }
 
     #[test]
+    fn ordered_queue_releases_the_original_page_before_the_next_page_finishes() {
+        let body = "文".repeat(240_000);
+        let (page, chunk) = cut_page(fetched(&body), 300, 24_000);
+        assert_eq!(page.content.capacity(), 0);
+        assert_eq!(chunk.content.len(), 24_000);
+        assert_eq!(chunk.next_offset, Some(24_300));
+        assert_eq!(page.markdown_bytes, body.len());
+        assert_eq!(chunk.total_bytes, body.len());
+        assert_eq!(page_metadata(&page, &chunk)["source_bytes"], body.len());
+    }
+
+    #[test]
+    fn page_text_budget_preserves_the_joined_utf8_prefix_and_counts_dropped_pages() {
+        let pages = [
+            "一".repeat(20_000),
+            "🙂".repeat(15_000),
+            "tail".repeat(24_000),
+        ];
+        let original = pages.join("\n\n");
+        for limit in [2, 60_001, 60_003, 96_000, original.len()] {
+            let mut text = PageText::new(limit);
+            for page in &pages {
+                text.push(page.clone());
+                assert!(text.prefix.len() <= limit);
+            }
+            assert_eq!(
+                text.finish(),
+                crate::util::truncate_output(original.clone(), limit)
+            );
+        }
+    }
+
+    #[test]
     fn extract_domain_works() {
         assert_eq!(extract_domain("https://example.com/page"), "example.com");
         assert_eq!(extract_domain("http://foo.bar/baz/qux"), "foo.bar");
+        assert_eq!(
+            extract_domain("https://u:p@example.com?token=abc"),
+            "example.com"
+        );
+        assert_eq!(extract_domain("http://localhost:9000/?x"), "localhost:9000");
     }
 
     #[test]
@@ -2278,6 +2417,7 @@ mod tests {
             "http://[fd00::1]/",
             "http://[fe80::1]/",
             "http://[::ffff:192.168.0.1]/",
+            "http://[::127.0.0.1]/",
             "http://nas/",
             "http://router.local/",
             "http://grafana.internal/",

@@ -303,7 +303,7 @@ export default function MemoryEditDialog({ open, onClose, item, defaultScope, on
     </div>
   );
 
-  const heading = item ? '编辑记忆' : '新增记忆';
+  const heading = item ? '编辑内置记忆' : '新增内置记忆';
 
   if (mobile) {
     return (

@@ -5,6 +5,15 @@ import Toggle from '@/components/ui/Toggle';
 import MemoryEditDialog from '@/components/memory/MemoryEditDialog';
 import MemoryAssistantLauncher from '@/components/memory/MemoryAssistantLauncher';
 import { filterKey, useMemoryManager, type MemoryManager } from '@/components/memory/useMemoryManager';
+import {
+  assistantTitle,
+  emptyLibraryHint,
+  manageTitle,
+  memoryModelHint,
+  memoryProviderField,
+  reflectionHint,
+  useMemoryProviderSettings,
+} from '@/components/memory/useMemoryProviderSettings';
 import { emptyRegistry, modelOptionsByChannel } from '@/lib/llmRegistry';
 import {
   KIND_LABELS,
@@ -23,15 +32,17 @@ import { DEFAULT_MEMORY_SETTINGS } from '@/stores/settingsStore';
 import { useConnectionStore } from '@/stores/connectionStore';
 import { Card, SettingItem, useSearchRegistry } from './helpers';
 import { MemoryAccessControl } from './MemoryAccessControl';
+import { PluginProviderPicker } from './PluginProviderPicker';
 import { useSettingsActions } from '@/hooks/SettingsActionsContext';
 
 const SECTION = 'settings-memory';
 const MANAGE_SECTION = 'settings-memory-manage';
 
-/** 开关与记忆模型（随设置页的「保存」生效）。 */
-export function MemorySection() {
+/** 记忆库选择即时生效，其余偏好随设置页的「保存」生效。 */
+export function MemorySection({ active = true }: { active?: boolean }) {
   const { settings, update } = useSettingsActions();
   const ms: MemorySettings = settings.memorySettings ?? DEFAULT_MEMORY_SETTINGS;
+  const { setBinding, reflection } = useMemoryProviderSettings(ms);
   const registry: LlmRegistry = settings.llmRegistry ?? emptyRegistry();
   const slotOptions = useMemo(
     () => [{ value: '', label: '跟随会话使用的模型' }, ...modelOptionsByChannel(registry)],
@@ -52,21 +63,30 @@ export function MemorySection() {
         sectionId={SECTION}
         keywords={['记忆', 'memory', '长期记忆', '开关']}
       >
-        <Toggle checked={ms.enabled} onChange={(v) => setMs({ enabled: v })} />
+        <Toggle ariaLabel="启用长期记忆" checked={ms.enabled} onChange={(v) => setMs({ enabled: v })} />
+      </SettingItem>
+      <SettingItem
+        id="memory-provider"
+        {...memoryProviderField}
+        sectionId={SECTION}
+        keywords={['记忆', 'memory', '插件', '服务提供方', '内置']}
+        fullWidth
+      >
+        <PluginProviderPicker kind="memory" Picker={Select} active={active} onBinding={setBinding} />
       </SettingItem>
       <SettingItem
         id="memory-auto-reflect"
         label="后台复盘"
-        description="对话停下 10 分钟、连接断开或上下文压缩时，用记忆模型回顾刚才的对话，把值得记住的记下来（在对话里列出，可撤销）。默认关闭：每次是一次额外的模型调用，花费计入该会话的用量"
+        description={reflectionHint}
         sectionId={SECTION}
         keywords={['记忆', '复盘', 'reflection', '后台', 'token', '用量']}
       >
-        <Toggle checked={ms.autoReflect} disabled={!ms.enabled} onChange={(v) => setMs({ autoReflect: v })} />
+        <Toggle {...reflection} onChange={(v) => setMs({ autoReflect: v })} />
       </SettingItem>
       <SettingItem
         id="memory-model"
         label="记忆模型"
-        description="后台复盘用的模型，留空 = 跟随会话正在用的模型。用便宜的小模型就够"
+        description={memoryModelHint}
         sectionId={SECTION}
         keywords={['记忆', '模型', 'memory', 'model', '复盘', '整理助手']}
       >
@@ -81,7 +101,7 @@ export function MemorySection() {
       <SettingItem
         id="memory-mcp-access"
         label="外部 MCP 客户端"
-        description="Claude Code、ZCode 等通过 MCP 查询这台设备上的相关记忆。默认只读；可读写时，外部改动会标为「MCP Agent」，可在记忆管理页撤销。仅对本设备生效"
+        description="Claude Code、ZCode 等通过 MCP 访问本设备的内置记忆库。默认只读，允许写入后，改动会标为「MCP Agent」，可在记忆管理中撤销。"
         sectionId={SECTION}
         keywords={['MCP', '共享记忆', '外部 Agent', '只读', '读写', 'Claude Code', 'ZCode']}
       >
@@ -95,7 +115,7 @@ export function MemorySection() {
       <SettingItem
         id="memory-mcp-subagent-access"
         label="MCP 远程子 Agent"
-        description="remote_subagent 执行任务时自动带上目标机器的重点记忆，并可按需搜索。默认可读写，把验证过的新经验记回同一个记忆库"
+        description="remote_subagent 使用内置记忆库，自动带上目标机器的重点记忆，并可按需搜索。默认可读写。"
         sectionId={SECTION}
         keywords={['MCP', 'remote_subagent', '子 Agent', '自动注入', '共享经验']}
       >
@@ -111,14 +131,14 @@ export function MemorySection() {
 }
 
 /** 整理助手 + 记忆管理（即时生效，不走「保存」：这是数据，不是设置）。 */
-export function MemoryManageSection() {
-  const manager = useMemoryManager();
+export function MemoryManageSection({ active = true }: { active?: boolean }) {
+  const manager = useMemoryManager(active);
   const { register, unregister } = useSearchRegistry();
   useEffect(() => {
     register({
       id: 'memory-manage',
-      label: '记忆管理',
-      description: '查看、编辑、置顶、删除记忆；每条可以选整条带给 Agent 还是只带标题；整理助手一句话批量整理',
+      label: manageTitle,
+      description: '查看、编辑、置顶、删除内置记忆，也可以让整理助手批量整理',
       keywords: ['记忆', 'memory', '整理', '助手', '删除', '编辑', '仅标题', '全文'],
       sectionId: MANAGE_SECTION,
     });
@@ -127,12 +147,12 @@ export function MemoryManageSection() {
 
   return (
     <div id={MANAGE_SECTION} className="space-y-6">
-      <Card title="整理助手" description="一句话让它批量整理：合并重复、删掉过时的、从以前的会话里补记">
+      <Card title={assistantTitle} description="合并重复记录、删掉过时的内容，或从以前的会话里补记。">
         <div className="px-6 py-4">
           <MemoryAssistantLauncher focus={manager.focus} />
         </div>
       </Card>
-      <Card title="记忆管理" description="Agent、后台复盘和整理助手记下的东西都在这里；改动下一轮对话就生效">
+      <Card title={manageTitle} description="这里的改动只影响内置记忆库。使用内置记忆时，改动从下一轮对话生效。">
         <ManageBody manager={manager} />
       </Card>
     </div>
@@ -351,9 +371,7 @@ function EmptyList({ manager }: { manager: MemoryManager }) {
   return (
     <div className="py-10 text-center text-body leading-relaxed text-fg-secondary">
       <Brain size={24} strokeWidth={1.5} className="mx-auto mb-2 text-fg-tertiary" />
-      这里还没有记忆。
-      <br />
-      和 Agent 聊的时候它会记下值得长期记住的东西；也可以点「新增」手动写，或者让上面的整理助手从以前的会话里整理。
+      {emptyLibraryHint}
     </div>
   );
 }

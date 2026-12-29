@@ -20,8 +20,8 @@
 //! | 规划模式 | `templates/agent/规划模式.hbs` | Plan 模式 | system prompt |
 //! | 子agent 派发 | `templates/agent/子agent.hbs` | 注册了声明 `Subagent` 段的工具（当前是 `subagent`）；其中「web_search 噪音大、默认派子agent」一段另需 `WebSearch` 在册且搜索方式非 API（`WebSearchNoisy` 标记，`manager` 按设置插入） | system prompt |
 //! | 用户附加指令 | `templates/agent/用户指令.hbs` | 设置为非空（上限 2000 字） | system prompt |
-//! | 长期记忆 | `templates/agent/记忆.hbs`（含 partial `templates/memory/记忆准则.hbs`） | 记忆开启：主 agent 恒注入（会话冻结快照）；子 agent 只读版、且有条目才注入 | system prompt（`memory::inject` 渲染，经 `AgentPromptVars.memory_section` 原样拼入） |
-//! | 记忆复盘 | `templates/memory/复盘.hbs`（含 `记忆准则`） | 后台复盘开启且一段对话告一段落 | 复盘专用 LLM 调用（`memory::reflect`） |
+//! | 长期记忆 | `templates/agent/记忆.hbs`（含 partial `templates/memory/记忆准则.hbs`） | 记忆开启且服务可用，子 agent 只读且有条目才注入 | system prompt（内置 `memory::inject` 冻结主会话快照，插件由 `tools::memory::plugin_memory_section` 按轮渲染，统一经 `TemplateManager::append_memory` 原样拼入） |
+//! | 记忆复盘 | `templates/memory/复盘.hbs`（含 `记忆准则`） | 使用内置记忆、后台复盘开启且一段对话告一段落 | 复盘专用 LLM 调用（`memory::reflect`） |
 //! | 记忆整理助手 | `templates/memory/整理助手.hbs`（含 `记忆准则`） | 记忆管理页对话框 | 整理助手专用 LLM 调用（`memory::assistant`） |
 //! | 压缩前言 / 压缩指令 | `templates/context/压缩前言.hbs`、`压缩指令.hbs` | 每次上下文压缩 | 摘要专用 LLM 调用（带常规请求同一份 tools schema） |
 //! | 技能平台说明 | `templates/skill/平台说明.hbs` | 调用内置 skill | skill 工具结果 |
@@ -31,7 +31,7 @@
 //! | 命令审批（Jev） | `templates/approval/审批Jev.hbs` | 启用模型审批 + 引擎选 Jev + 用户未自定义 | Jev 的 `instructions`（不走 chat） |
 //!
 //! 「压缩前言」之前的段由 `render_agent_prompt` 组装（「长期记忆」例外地先由
-//! `memory::inject` 渲染、冻结，再原样拼入）；其余各自在调用点用 `render_fragment`
+//! 当前记忆服务渲染，再原样拼入）；其余各自在调用点用 `render_fragment`
 //! 渲染（它们不是同一个 LLM 调用，或不属于 system prompt）。
 //!
 //! **注册表与「片段 / 审批 / 多机段」渲染的实现在根层 `src/prompts.rs`**（记忆、多机
@@ -108,7 +108,7 @@
 //!   - 前端经 `agent_default_approval_prompt`（chat）/ `agent_default_jev_prompt`（Jev）取用，
 //!     不再自带副本
 //!
-//! 段落之间的分隔由本文件统一生成（见 `render_agent_prompt` 的 join），
+//! 段落之间的分隔由本文件统一生成（见 `TemplateManager::SECTION_GAP`），
 //! 模板文件首尾的空行没有语义，不必维护。
 
 use serde_json::json;
@@ -121,8 +121,7 @@ use crate::error::AppError;
 pub(crate) struct AgentPromptVars {
     pub session_id: String,
     pub user_prompt: String,
-    /// 已渲染好的「长期记忆」段（`memory::inject` 产出，主任务是会话冻结快照）。
-    /// 空串 = 不注入（记忆关闭 / 子 agent 无可读条目）。
+    /// 已渲染好的内置「长期记忆」段。插件记忆等任务登记取消后才读取，此处传空串。
     pub memory_section: String,
 }
 
@@ -160,6 +159,21 @@ impl TemplateManager {
 }
 
 impl TemplateManager {
+    const SECTION_GAP: &'static str = "\n\n";
+
+    /// 记忆排在用户附加指令之后。插件在任务可取消后才提供这一段，与内置共用拼装规则。
+    /// 已渲染内容原样拼入，避免破坏内置快照的前缀缓存或再次解释插件文本。
+    pub(crate) fn append_memory(prompt: &mut String, section: &str) {
+        let section = section.trim();
+        if section.is_empty() {
+            return;
+        }
+        if !prompt.is_empty() {
+            prompt.push_str(Self::SECTION_GAP);
+        }
+        prompt.push_str(section);
+    }
+
     /// Render the full agent system prompt by composing applicable template
     /// fragments in order. Conditions (`has_skills`, …) are evaluated by the
     /// caller — only applicable fragments are included.
@@ -245,23 +259,18 @@ impl TemplateManager {
         if !vars.user_prompt.is_empty() {
             parts.push(render("用户指令"));
         }
-        // 长期记忆：排在用户附加指令之后 —— 用户定的规矩权威、不会自己变，学来的
-        // 记忆可能出错、会过期，冲突时以前者为准（记忆段自己也写明了这一点）。
-        // 内容是已经渲染好并冻结的会话快照（见 `memory::inject`），这里原样拼入，
-        // 不再经模板：同一段对话里它必须逐字节不变，前缀缓存才不会被打穿。
-        if !vars.memory_section.trim().is_empty() {
-            parts.push(vars.memory_section.clone());
-        }
 
         // 段间分隔统一在这里生成：模板文件首尾的空行不参与语义，渲染失败的
         // 空段也不会留下空档。这样就不存在“少留一个空行两段粘在一起”这种
         // 只在模型侧显形的静默问题。
-        Ok(parts
+        let mut prompt = parts
             .iter()
             .map(|p| p.trim())
             .filter(|p| !p.is_empty())
             .collect::<Vec<_>>()
-            .join("\n\n"))
+            .join(Self::SECTION_GAP);
+        Self::append_memory(&mut prompt, &vars.memory_section);
+        Ok(prompt)
     }
 }
 
@@ -326,6 +335,30 @@ mod tests {
         TemplateManager
             .render_agent_prompt(vars, skills, &tool_sections, &mode, audience, &[])
             .unwrap()
+    }
+
+    #[test]
+    fn delayed_memory_uses_the_same_separator_and_never_re_evaluates_templates() {
+        let mut vars = AgentPromptVars {
+            session_id: "session-1".into(),
+            user_prompt: "用户追加内容".into(),
+            memory_section: String::new(),
+        };
+        let base = build(&vars, false, &[], false);
+        for section in ["", " \n ", "\n  ## 记忆\n\n{{user_prompt}}\n "] {
+            let mut delayed = base.clone();
+            TemplateManager::append_memory(&mut delayed, section);
+            vars.memory_section = section.into();
+            assert_eq!(build(&vars, false, &[], false), delayed);
+            if section.trim().is_empty() {
+                assert_eq!(delayed, base);
+            } else {
+                assert_eq!(delayed, format!("{base}\n\n{}", section.trim()));
+            }
+        }
+        let mut empty = String::new();
+        TemplateManager::append_memory(&mut empty, "\n 独立内容 \n");
+        assert_eq!(empty, "独立内容");
     }
 
     #[test]
@@ -1045,9 +1078,7 @@ mod tests {
         let fresh = crate::prompts::build_agent_registry();
         let ctx = json!({ "session_id": "s", "user_prompt": "p" });
         for name in ["角色", "沟通", "多机"] {
-            let from_cache = crate::prompts::agent_registry()
-                .render(name, &ctx)
-                .unwrap();
+            let from_cache = crate::prompts::agent_registry().render(name, &ctx).unwrap();
             let from_fresh = fresh.render(name, &ctx).unwrap();
             assert_eq!(from_cache, from_fresh, "模板 {name} 的产物不得因缓存而变");
         }

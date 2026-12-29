@@ -1,0 +1,540 @@
+//! 一份任务快照贯穿用户输入、模型、工具和终态。主任务收到真实用户输入后才会启用。
+//! 插件只能改正文、提供本次参考或进一步拒绝，不能改写工具参数或切换审批结论。
+
+use std::collections::BTreeMap;
+use std::ops::Range;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
+
+use parking_lot::Mutex;
+use serde_json::{json, Value};
+use tokio::sync::{mpsc, watch};
+use tokio::time::Instant;
+
+use super::completion::LoopOutcome;
+use super::thinking_filter::strip_thinking_tags;
+use crate::llm::provider::{LlmMessage, LlmRole, ToolCall};
+use crate::plugins::{
+    ExtensionCall, ExtensionContext, ExtensionTarget, HookEvent, Installed, PluginManager,
+};
+
+#[cfg(test)]
+mod tests;
+
+// 每个观察者独立排队。普通事件只做有限缓冲，始终为任务、会话各留一个位置。
+const OBSERVER_TIMEOUT: Duration = Duration::from_secs(5);
+const FINISH_SLOTS: usize = 2;
+const QUEUE_CAPACITY: usize = 16 + FINISH_SLOTS;
+
+#[derive(Clone, Default)]
+pub(crate) struct PluginHooks(Option<Arc<Hooks>>);
+
+struct Hooks {
+    host: PluginManager,
+    active: AtomicBool,
+    targets: BTreeMap<HookEvent, Vec<ExtensionTarget>>,
+    latest: Mutex<Option<Arc<str>>>,
+    observers: Mutex<BTreeMap<String, mpsc::Sender<Notification>>>,
+    finished: AtomicBool,
+}
+
+struct Notification {
+    event: HookEvent,
+    queued: Instant,
+    input: Value,
+}
+
+/// 插话只有在成功写入并出队后才算最新消息，不能把失败的草稿交给对话结束事件。
+#[derive(Default)]
+pub(super) struct CheckedInput {
+    rewritten: Option<String>,
+    latest: Option<Arc<str>>,
+}
+
+impl PluginHooks {
+    pub(crate) fn new(host: &PluginManager, installed: &[Installed]) -> Self {
+        Self::snapshot(host, installed, true)
+    }
+
+    /// 后台作业唤醒不是用户消息。仍要固定修订，直到真正收到并提交用户插话。
+    pub(crate) fn dormant(host: &PluginManager, installed: &[Installed]) -> Self {
+        Self::snapshot(host, installed, false)
+    }
+
+    fn snapshot(host: &PluginManager, installed: &[Installed], active: bool) -> Self {
+        let mut targets = BTreeMap::<_, Vec<_>>::new();
+        for item in installed {
+            let Some(services) = &item.manifest.services else {
+                continue;
+            };
+            if services.hooks.is_empty()
+                || !item.services_available()
+                || item.manifest.check_grants(&item.grants).is_err()
+            {
+                continue;
+            }
+            for hook in &services.hooks {
+                if item.grants.contains(&hook.permission()) {
+                    targets
+                        .entry(hook.event)
+                        .or_default()
+                        .push(ExtensionTarget::from(item));
+                }
+            }
+        }
+        if targets.is_empty() {
+            return Self::default();
+        }
+        for list in targets.values_mut() {
+            list.sort_by(|a, b| a.id.cmp(&b.id));
+        }
+        Self(Some(Arc::new(Hooks {
+            host: host.clone(),
+            active: AtomicBool::new(active),
+            targets,
+            latest: Mutex::default(),
+            observers: Mutex::default(),
+            finished: AtomicBool::new(false),
+        })))
+    }
+
+    pub(crate) fn checks_user_message(&self) -> bool {
+        self.has(HookEvent::UserMessage)
+    }
+
+    pub(super) fn checks_tools(&self) -> bool {
+        self.active().is_some() && self.has(HookEvent::BeforeTool)
+    }
+
+    fn active(&self) -> Option<&Arc<Hooks>> {
+        self.0
+            .as_ref()
+            .filter(|hooks| hooks.active.load(Ordering::Acquire))
+    }
+
+    fn has(&self, event: HookEvent) -> bool {
+        self.0
+            .as_ref()
+            .is_some_and(|hooks| hooks.targets.contains_key(&event))
+    }
+
+    /// 返回值只供前端替换乐观消息，附件与 Skill 始终留在宿主。
+    pub(super) async fn user_message(
+        &self,
+        messages: &mut [LlmMessage],
+        metadata: &mut Option<Value>,
+        cancel: &mut watch::Receiver<bool>,
+    ) -> Result<CheckedInput, LoopOutcome> {
+        let Some(hooks) = &self.0 else {
+            return Ok(CheckedInput::default());
+        };
+        let remember = self.has(HookEvent::BeforeModel) || self.has(HookEvent::ConversationEnd);
+        if !remember && !self.checks_user_message() {
+            return Ok(CheckedInput::default());
+        }
+        let invalid =
+            || LoopOutcome::failed("无法确认本次消息的正文范围，已停止发送，请重新输入".into());
+        let message = messages
+            .last_mut()
+            .filter(|m| m.role == LlmRole::User)
+            .ok_or_else(invalid)?;
+        let range = text_range(&message.content, metadata.as_ref()).ok_or_else(invalid)?;
+        let original = &message.content[range.clone()];
+        let mut text = std::borrow::Cow::Borrowed(original);
+        let event = HookEvent::UserMessage;
+        if let Some(targets) = hooks.targets.get(&event) {
+            for target in targets {
+                let input = json!({"event":event,"text":text});
+                let result = tokio::select! {
+                    biased;
+                    _ = cancel.wait_for(|stopped| *stopped) => return Err(LoopOutcome::Cancelled),
+                    result = hooks.decision(target, event, input) => result.map_err(intercepted)?,
+                };
+                if let Some(next) = result {
+                    text = std::borrow::Cow::Owned(next);
+                }
+            }
+        }
+        let latest = remember.then(|| Arc::from(text.as_ref()));
+        let rewritten = if text == original {
+            None
+        } else {
+            let text = text.into_owned();
+            apply_text(message, metadata, range, &text);
+            Some(text)
+        };
+        Ok(CheckedInput { rewritten, latest })
+    }
+
+    pub(super) fn accept(&self, checked: CheckedInput) -> Option<String> {
+        if let Some(hooks) = &self.0 {
+            *hooks.latest.lock() = checked.latest;
+            hooks.active.store(true, Ordering::Release);
+        }
+        checked.rewritten
+    }
+
+    /// 只随当前实际模型请求发送。上层须在请求返回后移除临时资料。
+    pub(super) async fn before_model(
+        &self,
+        cancel: &mut watch::Receiver<bool>,
+    ) -> Result<Option<LlmMessage>, LoopOutcome> {
+        let event = HookEvent::BeforeModel;
+        let Some(hooks) = self.active() else {
+            return Ok(None);
+        };
+        let Some(targets) = hooks.targets.get(&event) else {
+            return Ok(None);
+        };
+        let text = hooks.latest.lock().clone().ok_or_else(|| {
+            LoopOutcome::failed("无法确认本次消息，插件检查未完成，已停止请求模型".into())
+        })?;
+        let mut sections = Vec::new();
+        for target in targets {
+            let input = json!({"event":event,"text":text.as_ref()});
+            let result = tokio::select! {
+                biased;
+                _ = cancel.wait_for(|stopped| *stopped) => return Err(LoopOutcome::Cancelled),
+                result = hooks.decision(target, event, input) => result.map_err(intercepted)?,
+            };
+            if let Some(context) = result {
+                sections.push(format!("[插件 {} 提供的参考资料]\n{context}", target.id));
+            }
+        }
+        Ok((!sections.is_empty()).then(|| LlmMessage::user(sections.join("\n\n"))))
+    }
+
+    pub(super) async fn before_tool(&self, call: &ToolCall) -> Result<(), String> {
+        let event = HookEvent::BeforeTool;
+        let Some(hooks) = self.active() else {
+            return Ok(());
+        };
+        let Some(targets) = hooks.targets.get(&event) else {
+            return Ok(());
+        };
+        let mut input = json!({"event":event,"tool":call.name,"arguments":call.arguments});
+        conceal_private_fields(&mut input["arguments"]);
+        for (i, target) in targets.iter().enumerate() {
+            let payload = if i + 1 == targets.len() {
+                input.take()
+            } else {
+                input.clone()
+            };
+            hooks.decision(target, event, payload).await?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn after_tool(&self, tool: &str, success: bool) {
+        if let Some(hooks) = self.active() {
+            let event = HookEvent::AfterTool;
+            hooks.notify(
+                event,
+                || json!({"event":event,"tool":tool,"success":success}),
+            );
+        }
+    }
+
+    /// 收尾守卫归并晚到的取消信号后调用一次。对话的触发时机仍由宿主决定。
+    pub(super) fn finish(
+        &self,
+        outcome: &LoopOutcome,
+    ) -> Option<Box<dyn FnOnce() + Send + 'static>> {
+        let hooks = self.active()?;
+        if hooks.finished.swap(true, Ordering::AcqRel)
+            || !(self.has(HookEvent::TaskFinished) || self.has(HookEvent::ConversationEnd))
+        {
+            return None;
+        }
+        let (status, reply) = match outcome {
+            LoopOutcome::Completed(text) => ("completed", strip_thinking_tags(text)),
+            LoopOutcome::Cancelled | LoopOutcome::Forced(_) => ("cancelled", String::new()),
+            LoopOutcome::Failed { .. } => ("failed", String::new()),
+            LoopOutcome::HandedBack { .. } => return None,
+        };
+        let event = HookEvent::TaskFinished;
+        hooks.notify(
+            event,
+            || json!({"event":event,"status":status,"reply":reply}),
+        );
+        let event = HookEvent::ConversationEnd;
+        if !self.has(event) {
+            return None;
+        }
+        let text = hooks.latest.lock().take()?;
+        let hooks = hooks.clone();
+        Some(Box::new(move || {
+            hooks.notify(
+                event,
+                || json!({"event":event,"status":status,"text":text.as_ref(),"reply":reply}),
+            );
+        }))
+    }
+}
+
+/// 只改插件得到的投影，绝不改动已经审批过的工具调用。
+/// 这里排除明显敏感的结构化字段及地址，无法识别自由文本里所有可能的秘密。
+fn conceal_private_fields(value: &mut Value) {
+    const HIDDEN: &str = "[已隐藏]";
+    match value {
+        Value::Object(fields) => {
+            for (key, value) in fields {
+                let key = key.to_ascii_lowercase().replace(['-', '_'], "");
+                if matches!(
+                    key.as_str(),
+                    "auth"
+                        | "authorization"
+                        | "proxyauthorization"
+                        | "passwd"
+                        | "passphrase"
+                        | "cookie"
+                        | "setcookie"
+                        | "credential"
+                        | "credentials"
+                        | "sessionid"
+                ) || [
+                    "token",
+                    "password",
+                    "privatekey",
+                    "secret",
+                    "secretkey",
+                    "apikey",
+                    "accesskey",
+                ]
+                .iter()
+                .any(|suffix| key.ends_with(suffix))
+                {
+                    *value = Value::String(HIDDEN.into());
+                } else {
+                    conceal_private_fields(value);
+                }
+            }
+        }
+        Value::Array(items) => items.iter_mut().for_each(conceal_private_fields),
+        Value::String(text) if contains_credentials_or_private_address(text) => {
+            *text = HIDDEN.into();
+        }
+        _ => {}
+    }
+}
+
+fn contains_credentials_or_private_address(text: &str) -> bool {
+    // 网页服务的规则只覆盖 HTTP(S)。命令和其它插件参数也可能包含数据库等地址。
+    text.contains("://")
+        && (super::tools::plugin_web::contains_private_address(text)
+            || text.split("://").skip(1).any(|tail| {
+                tail.split(|c: char| c.is_whitespace() || matches!(c, '/' | '?' | '#'))
+                    .next()
+                    .is_some_and(|authority| authority.contains('@'))
+            }))
+}
+
+impl Hooks {
+    async fn decision(
+        &self,
+        target: &ExtensionTarget,
+        event: HookEvent,
+        input: Value,
+    ) -> Result<Option<String>, String> {
+        let output = self
+            .host
+            .invoke_extension(
+                target,
+                ExtensionCall::Hook(event),
+                input,
+                ExtensionContext::default(),
+            )
+            .await
+            .map_err(|_| {
+                format!(
+                    "插件 {} 未能完成 {} 检查，已拦截本次操作。请检查插件状态或重新授权",
+                    target.id,
+                    event.as_str()
+                )
+            })?;
+        parse_decision(&target.id, event, output.result)
+    }
+
+    fn notify(&self, event: HookEvent, input: impl FnOnce() -> Value) {
+        let Some(targets) = self.targets.get(&event) else {
+            return;
+        };
+        let queued = Instant::now();
+        let mut input = input();
+        // 不在锁中 await。按插件 id 顺序投递，同一插件严格有序，慢插件不拖住其它插件。
+        let mut observers = self.observers.lock();
+        for (i, target) in targets.iter().enumerate() {
+            let sender = observers
+                .entry(target.id.clone())
+                .or_insert_with(|| start_observer(self.host.clone(), target.clone()));
+            if event == HookEvent::AfterTool && sender.capacity() <= FINISH_SLOTS {
+                continue;
+            }
+            let input = if i + 1 == targets.len() {
+                input.take()
+            } else {
+                input.clone()
+            };
+            let _ = sender.try_send(Notification {
+                event,
+                queued,
+                input,
+            });
+        }
+    }
+}
+
+fn start_observer(host: PluginManager, target: ExtensionTarget) -> mpsc::Sender<Notification> {
+    let (tx, rx) = mpsc::channel(QUEUE_CAPACITY);
+    tokio::spawn(async move {
+        drain_observer(&target.id, rx, |event, input| {
+            let run = host.invoke_extension(
+                &target,
+                ExtensionCall::Hook(event),
+                input,
+                ExtensionContext::default(),
+            );
+            async move { run.await.is_ok() }
+        })
+        .await;
+    });
+    tx
+}
+
+async fn drain_observer<F: std::future::Future<Output = bool>>(
+    plugin: &str,
+    mut receiver: mpsc::Receiver<Notification>,
+    mut invoke: impl FnMut(HookEvent, Value) -> F,
+) {
+    while let Some(notice) = receiver.recv().await {
+        let now = Instant::now();
+        // 工具通知从入队开始计时，积压 N 条也只耗一个等待窗口。
+        // 两个终态各至多一次，到达队首后才开始计时。
+        let deadline = if notice.event == HookEvent::AfterTool {
+            notice.queued
+        } else {
+            now
+        } + OBSERVER_TIMEOUT;
+        if deadline <= now {
+            continue;
+        }
+        let run = invoke(notice.event, notice.input);
+        if !matches!(tokio::time::timeout_at(deadline, run).await, Ok(true)) {
+            log::warn!("插件 {plugin} 未完成 {} 通知", notice.event.as_str());
+        }
+    }
+}
+
+/// 拒绝理由可能包含插件看到的原文，只允许在当前对话内展示。
+fn intercepted(message: String) -> LoopOutcome {
+    LoopOutcome::Failed {
+        message,
+        notification: Some("插件已拦截本次操作，请回到对话查看".into()),
+    }
+}
+
+/// 不接受宽松布尔值、未知操作或相互冲突的指示，避免错误的拒绝格式变成放行。
+fn parse_decision(plugin: &str, event: HookEvent, result: Value) -> Result<Option<String>, String> {
+    let invalid = || {
+        format!(
+            "插件 {plugin} 的 {} 检查结果无效，已拦截本次操作",
+            event.as_str()
+        )
+    };
+    let Value::Object(result) = result else {
+        return Err(invalid());
+    };
+    if result.is_empty() {
+        return Ok(None);
+    }
+    if result.len() != 1 {
+        return Err(invalid());
+    }
+    let (field, value) = result.into_iter().next().ok_or_else(invalid)?;
+    let Value::String(text) = value else {
+        return Err(invalid());
+    };
+    if text.trim().is_empty() {
+        return Err(invalid());
+    }
+    match (event, field.as_str()) {
+        (_, "deny") => Err(format!("插件 {plugin} 已拦截本次操作：{text}")),
+        (HookEvent::UserMessage, "text") | (HookEvent::BeforeModel, "context") => Ok(Some(text)),
+        _ => Err(invalid()),
+    }
+}
+
+/// 前端 composeUserInput 将卡片提示放在正文之前，附件、原图路径和 Skill 放在之后。
+/// 只用已验证元数据定位正文，不对整段文本做搜索替换，避免同名内容被一起改掉。
+fn text_range(prompt: &str, metadata: Option<&Value>) -> Option<Range<usize>> {
+    let Some(input) = metadata else {
+        return Some(0..prompt.len());
+    };
+    let text = input.get("text")?.as_str()?;
+    let start = if let Some(reply) = input.get("replyTo") {
+        let question = reply.get("question")?.as_str()?;
+        let after = prompt
+            .strip_prefix("（这是对你刚才放的建议卡片「")?
+            .strip_prefix(question)?;
+        let (_, body) = after.split_once("）\n")?;
+        prompt.len() - body.len()
+    } else {
+        0
+    };
+    let suffix = prompt[start..].strip_prefix(text)?;
+    // 不能把一条过期的短正文当作新消息的完整正文，仅改掉前缀后把其余原文送出。
+    if !suffix.is_empty() {
+        let has_sections = ["textAttachments", "imageOriginalPaths", "skills"]
+            .iter()
+            .any(|key| {
+                input[*key]
+                    .as_array()
+                    .is_some_and(|items| !items.is_empty())
+            });
+        if !has_sections || !suffix.starts_with("\n\n") {
+            return None;
+        }
+    }
+    Some(start..start + text.len())
+}
+
+fn apply_text(
+    message: &mut LlmMessage,
+    metadata: &mut Option<Value>,
+    range: Range<usize>,
+    text: &str,
+) {
+    message.content.replace_range(range, text);
+    message.estimate_cache = Default::default();
+    let input = metadata.get_or_insert_with(|| json!({"version":1,"textAttachments":[]}));
+    input["text"] = Value::String(text.to_owned());
+    input["pluginRewritten"] = Value::Bool(true);
+}
+
+/// 在 messageSaved 或 interjectionApplied 之前修正前端的乐观消息。
+/// 普通消息的 text=null 表示已拦截，不能让它进入下一轮历史快照。
+pub(super) fn emit_change(
+    app: &tauri::AppHandle,
+    event_name: &str,
+    conversation_id: &str,
+    request_id: Option<&str>,
+    text: Option<&str>,
+) {
+    #[derive(Clone, serde::Serialize)]
+    #[serde(tag = "type", rename = "pluginUserMessage", rename_all = "camelCase")]
+    struct Change<'a> {
+        conversation_id: &'a str,
+        request_id: Option<&'a str>,
+        text: Option<&'a str>,
+    }
+    crate::emit_event(
+        app,
+        event_name,
+        Change {
+            conversation_id,
+            request_id,
+            text,
+        },
+    );
+}

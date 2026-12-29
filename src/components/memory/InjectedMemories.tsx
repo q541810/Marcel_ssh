@@ -7,6 +7,7 @@ import { GROUP_PREVIEW, groupInjected, type InjectedGroup } from './injectedGrou
 interface ListProps {
   data: InjectedMemories | null;
   error: string | null;
+  onRetry?: () => void;
   /** 「管理记忆」跳到这台机器的作用域。 */
   focus?: ScopeRef;
   mobile?: boolean;
@@ -22,17 +23,44 @@ interface ListProps {
  * 顶上一行报体积（共几条、多少字、全文几条、仅标题几条）：记忆段没有字数预算、带多少全看
  * 各条的档位，体积只能靠看得见来管——涨得离谱时去管理页把条目改成仅标题或删掉。
  */
-export function InjectedMemoryList({ data, error, focus, mobile = false, onNavigate }: ListProps) {
+export function InjectedMemoryList({ data, error, onRetry, focus, mobile = false, onNavigate }: ListProps) {
   const connections = useConnectionStore((s) => s.connections);
-  const groups = useMemo(() => groupInjected(data), [data]);
+  const groups = useMemo(() => groupInjected(data?.provider?.pluginId ? null : data), [data]);
 
-  if (error) return <p className="text-red-400">{error}</p>;
+  if (error) {
+    return (
+      <div className="flex flex-col gap-2">
+        <p role="alert" className="text-red-400">{error}</p>
+        {onRetry && (
+          <button type="button" className="hit-area self-start rounded-lg py-1 text-indigo-300 pressable focus-ring" onClick={onRetry}>
+            重新读取
+          </button>
+        )}
+      </div>
+    );
+  }
   if (!data) return <p className="text-fg-tertiary">读取中…</p>;
   if (!data.enabled) {
     return (
       <div className="flex flex-col gap-2">
         <p className="leading-relaxed text-fg-secondary">长期记忆已关闭，对话不会带上任何记忆，Agent 也不会再记新的。</p>
         <ManageLink focus={focus} mobile={mobile} onNavigate={onNavigate} label="去打开" />
+      </div>
+    );
+  }
+  if (data.provider?.pluginId) {
+    const { name, pluginId, revision } = data.provider;
+    return (
+      <div className="flex flex-col gap-2 leading-relaxed text-fg-secondary">
+        <p className="line-clamp-2 wrap-anywhere text-fg" title={name || pluginId}>
+          记忆插件「<bdi>{name || pluginId}</bdi>」
+        </p>
+        {revision ? (
+          <p>Agent 在对话时向插件读取记忆。打开这里不会调用插件，也不会显示内置记忆。</p>
+        ) : (
+          <p role="alert" className="text-amber-500">插件已失效，不会自动切回内置记忆库。请在记忆设置里重新选择。</p>
+        )}
+        <ManageLink mobile={mobile} onNavigate={onNavigate} label="记忆设置" />
       </div>
     );
   }

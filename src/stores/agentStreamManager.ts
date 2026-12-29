@@ -40,14 +40,15 @@ import {
 import { createDefaultStreamHandler } from './storeStreamAdapter';
 import { storedMessageToAgentMessage, clearIntermediateReasoning } from './messageConversion';
 import { onTurnFinished } from './jobWake';
-import { applyInterjection } from './agentQueueStore';
+import { applyInterjection, noteInterjectionRewrite } from './agentQueueStore';
+import { createInputReceipt, type PendingAgentInput } from './agentInputReceipt';
 import * as tauri from '@/lib/tauri';
 
 // ---------------------------------------------------------------------------
 // Listener maps
 // ---------------------------------------------------------------------------
 
-const streamListeners: Map<string, UnlistenFn> = new Map();
+const streamListeners = new Map<string, { dispose: UnlistenFn; input: ReturnType<typeof createInputReceipt> }>();
 const planListeners: Map<string, UnlistenFn> = new Map();
 const streamHandlers: Map<string, StreamHandler> = new Map();
 
@@ -317,11 +318,11 @@ export function extractSubTaskMeta(ev: ToolResultPayload): SubTaskResultMetadata
 // Public API
 // ---------------------------------------------------------------------------
 
-/** Clear all listeners and stream state for a task */
+/** 回收任务监听。提前断线的调用方还要处理尚未送达的用户输入。 */
 export function cleanupTaskListeners(taskId: string) {
-  const streamFn = streamListeners.get(taskId);
-  if (streamFn) {
-    streamFn();
+  const stream = streamListeners.get(taskId);
+  if (stream) {
+    stream.dispose();
     streamListeners.delete(taskId);
   }
   const planFn = planListeners.get(taskId);
@@ -332,9 +333,15 @@ export function cleanupTaskListeners(taskId: string) {
   streamHandlers.delete(taskId);
   // 收尾前的最后一笔 flush 在 cleanupStreamState 里（所有收尾路径都经过它）。
   cleanupStreamState(taskId);
+  return stream?.input;
 }
 
-export async function attachStreamListener(taskId: string, conversationId: string, loadingAssistantId: string) {
+export async function attachStreamListener(
+  taskId: string,
+  conversationId: string,
+  loadingAssistantId: string,
+  pending?: PendingAgentInput,
+) {
   if (streamListeners.has(taskId)) return;
 
   const handler = createDefaultStreamHandler();
@@ -350,10 +357,14 @@ export async function attachStreamListener(taskId: string, conversationId: strin
   // 调用方（startTask）依赖「订阅已就绪」才去发会立刻产生事件的后端命令。
   let unlisten: UnlistenFn | null = null;
   let disposed = false;
-  streamListeners.set(taskId, () => {
-    disposed = true;
-    unlisten?.();
-    unlisten = null;
+  const input = createInputReceipt(taskId, conversationId, loadingAssistantId, pending);
+  streamListeners.set(taskId, {
+    input,
+    dispose() {
+      disposed = true;
+      unlisten?.();
+      unlisten = null;
+    },
   });
 
   // 只有 toolCallStart 会把卡片置为撰写中。每条流只在新工具出现后的首段
@@ -444,12 +455,34 @@ export async function attachStreamListener(taskId: string, conversationId: strin
         return;
       }
 
+      if (ev.type === 'pluginMemoryUnavailable') {
+        if (ev.conversationId === conversationId) input.memoryUnavailable();
+        return;
+      }
+
+      if (ev.type === 'pluginUserMessage') {
+        if (ev.conversationId !== conversationId) return;
+        if (ev.requestId == null) input.receive(ev.text);
+        else if (ev.text !== null) noteInterjectionRewrite(conversationId, taskId, ev.requestId, ev.text);
+        return;
+      }
+
       if (ev.type === 'interjectionApplied') {
         // 先把旧气泡的最后一个字和工具输出刷完，下一段 delta 必须新开气泡。
         applyInterjection(conversationId, taskId, ev, () => {
           settleComposing(handler, conversationId);
           cleanupStreamState(taskId);
         });
+        return;
+      }
+
+      // 拒绝发生在回合开始之前。留下的最后一条用户消息属于上一轮，不能改它的终态。
+      if ((ev.type === 'error' || ev.type === 'cancelled' || ev.type === 'interjectionForced') && input.finishRejection(
+        ev.type === 'error' ? `未发送：${ev.message}` : '已取消发送，输入已保留',
+      )) {
+        if (ev.type === 'interjectionForced') applyInterjection(conversationId, taskId, ev);
+        handler.updateTaskStatus(taskId, ev.type === 'error' ? 'failed' : 'cancelled');
+        cleanupTaskListeners(taskId);
         return;
       }
 
@@ -512,7 +545,9 @@ export async function attachStreamListener(taskId: string, conversationId: strin
       }
 
       if (hasEventType(ev, 'messageSaved')) {
-        handleMessageSaved(handler, taskId, conversationId, ev as unknown as MessageSavedEvent);
+        const saved = ev as unknown as MessageSavedEvent;
+        handleMessageSaved(handler, taskId, conversationId, saved);
+        if (saved.conversationId === conversationId && saved.role === 'user') input.saved();
         return;
       }
 

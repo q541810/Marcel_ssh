@@ -10,6 +10,7 @@ import type {
   WebSearchV2,
 } from '@/lib/types';
 import Toggle from '@/components/ui/Toggle';
+import { useWebToolProviders } from '@/components/settings/useWebToolProviders';
 import { useSettingsActions } from '@/hooks/SettingsActionsContext';
 import { DEFAULT_EXPERIMENTAL_SETTINGS } from '@/stores/settingsStore';
 import { useConnectionStore } from '@/stores/connectionStore';
@@ -173,6 +174,8 @@ export function MobileAgentToolsSection() {
   const isApiMode = resolveMobileSearchMode(storedMode) === 'api';
   const apiProvider: WebSearchApiProvider = webSearch.provider;
   const syncedBrowser = isSyncedBrowserMode(storedMode);
+  const provider = useWebToolProviders(experimental.enableWebSearch || experimental.enableHttpFetch);
+  const builtinSearch = experimental.enableWebSearch && !provider.search;
 
   const selectSearchMode = (mode: 'html' | 'api') => {
     const patch = selectMobileSearchMode(webSearch, mode);
@@ -218,10 +221,15 @@ export function MobileAgentToolsSection() {
         }
       />
 
-      {experimental.enableWebSearch && (
+      {experimental.enableWebSearch && provider.search && (
+        <MobileSettingRow label="搜索方式">
+          <div className="mt-2">{provider.search}</div>
+        </MobileSettingRow>
+      )}
+      {builtinSearch && (
         <MobileSettingRow
           label="搜索方式"
-          description="手机端无法启动本机浏览器，仅支持裸抓与搜索 API。桌面端若本机浏览器失败，会自动重试后降级为裸抓，并在结果中标注「已降级」"
+          description="手机上的内置搜索支持裸抓 Bing HTML 和搜索 API。也可以在「本机插件」中选择搜索插件。"
         >
           <ChoiceGroup
             options={SEARCH_MODE_OPTIONS}
@@ -237,7 +245,7 @@ export function MobileAgentToolsSection() {
         </MobileSettingRow>
       )}
 
-      {experimental.enableWebSearch && !isApiMode && (
+      {builtinSearch && !isApiMode && (
         <MobileSettingRow
           label="搜索端点"
           description="裸抓 / 浏览器模式使用的 Bing 域名"
@@ -252,7 +260,7 @@ export function MobileAgentToolsSection() {
         </MobileSettingRow>
       )}
 
-      {experimental.enableWebSearch && isApiMode && (
+      {builtinSearch && isApiMode && (
         <>
           <MobileSettingRow label="搜索 API 提供商" description="独立搜索引擎 HTTP API（非 OpenAI 格式）">
             <ChoiceGroup
@@ -344,7 +352,7 @@ export function MobileAgentToolsSection() {
 
       <MobileSettingRow
         label="网页获取"
-        description="允许 Agent 使用 http_get 工具获取网页内容；手机端没有本机浏览器，默认用裸 HTTP 抓取"
+        description="允许 Agent 使用 http_get 工具获取网页内容"
         trailing={
           <Toggle
             checked={experimental.enableHttpFetch}
@@ -353,7 +361,12 @@ export function MobileAgentToolsSection() {
         }
       />
 
-      {experimental.enableHttpFetch && (
+      {experimental.enableHttpFetch && provider.fetch && (
+        <MobileSettingRow label="获取方式">
+          <div className="mt-2">{provider.fetch}</div>
+        </MobileSettingRow>
+      )}
+      {experimental.enableHttpFetch && !provider.fetch && (
         <>
           <MobileSettingRow
             label="获取方式"

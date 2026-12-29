@@ -450,6 +450,7 @@ async fn execute_single_tool(
     // 尚未开始的调用给出明确结果，不能让 user 行割开工具调用和结果。
     let mut exec = if crate::agent::interjection::reserve(state, task_id) {
         crate::agent::tool_dispatcher::DispatchResult {
+            executed: false,
             summary: "有新消息，暂未执行".into(),
             output: "用户插入了新消息，本次调用尚未执行。请结合新消息判断是否仍需执行。".into(),
             success: false,
@@ -473,6 +474,15 @@ async fn execute_single_tool(
             task_id,
             tc.name
         );
+        if crate::agent::tools::plugin::discard_cancelled_artifacts(
+            &tc.name,
+            &mut exec.metadata,
+            app,
+        )
+        .await
+        {
+            exec.output.clear();
+        }
         for path in exec.image_paths.take().into_iter().flatten() {
             let _ = crate::image_store::delete_image(&path);
         }
@@ -523,6 +533,7 @@ async fn execute_single_tool(
         emit_event(app, event_name, &exec.event(tc));
     }
 
+    dispatcher.notify_tool_result(tc, &exec);
     let persisted = PersistedToolResult {
         id: tc.id.clone(),
         name: tc.name.clone(),
