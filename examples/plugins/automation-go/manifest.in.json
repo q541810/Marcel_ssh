@@ -1,0 +1,42 @@
+{
+  "formatVersion": 1,
+  "id": "example.automation-go",
+  "name": "Go 离线助手",
+  "version": "1.0.0",
+  "description": "演示改写 DEMO-PRIVATE、补充 /brief 提示、拦截示例工具调用和查询离线资料。允许本机存储后可查看工具、任务和对话的最近状态。",
+  "api": "^2.3",
+  "runtime": "wasm32-wasip1",
+  "platforms": ["windows", "android"],
+  "permissions": {
+    "required": [],
+    "optional": [
+      "hook:userMessage",
+      "hook:beforeModel",
+      "hook:beforeTool",
+      "hook:afterTool",
+      "hook:taskFinished",
+      "hook:conversationEnd",
+      "provider:webSearch",
+      "provider:webFetch",
+      "storage.local"
+    ]
+  },
+  "actions": [
+    { "id": "status", "name": "查看最近状态", "op": 9 }
+  ],
+  "services": {
+    "hooks": [
+      { "event": "userMessage", "op": 1 },
+      { "event": "beforeModel", "op": 2 },
+      { "event": "beforeTool", "op": 3 },
+      { "event": "afterTool", "op": 4 },
+      { "event": "taskFinished", "op": 5 },
+      { "event": "conversationEnd", "op": 6 }
+    ],
+    "providers": [
+      { "kind": "webSearch", "op": 7 },
+      { "kind": "webFetch", "op": 8 }
+    ]
+  },
+  "bufferBytes": 1048576
+}

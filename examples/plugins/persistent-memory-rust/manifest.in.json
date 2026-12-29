@@ -1,0 +1,15 @@
+{
+  "formatVersion": 1,
+  "id": "example.persistent-memory-rust",
+  "name": "离线长期记忆",
+  "version": "1.0.0",
+  "description": "在本机按全局、分组和机器保存 Agent 记忆。重启后可继续使用，查询结果和带入的记忆会发给当前模型。",
+  "api": "^2.3",
+  "runtime": "wasm32-wasip1",
+  "platforms": ["windows", "android"],
+  "permissions": { "required": ["provider:memory", "storage.local"], "optional": [] },
+  "services": {
+    "providers": [{ "kind": "memory", "op": 1 }]
+  },
+  "bufferBytes": 1048576
+}

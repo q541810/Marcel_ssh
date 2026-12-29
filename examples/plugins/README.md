@@ -9,6 +9,10 @@
 | [Go 模型渠道](provider-go/main.go) | 模型 → 添加渠道 | 发送对话时由 Marcel 访问指定服务，可能计费 |
 | [Go 账号与额度](accounts-go/main.go) | 本机插件 → 插件设置、试运行，以及模型 → 添加渠道 | 登录、列模型、查额度和对话访问本机模拟服务。读取上次结果无需联网 |
 | [Rust 离线便签](notebook-rust/lib.rs) | 本机插件 → 插件设置、试运行 | 无需联网，重启 Marcel 后仍可读取本机便签 |
+| [Rust 离线小工坊](studio-rust/README.md) | Agent 统计文字、手选文件生成报告、图片生成 | 本机程序按提示词绘制山湖图，不调用生成式模型 |
+| [Rust 图片服务](image-service-rust/README.md) | 本机插件 → 插件设置、图片生成 | 由宿主向指定地址发送提示词，需自行配置可信服务和账号，调用可能计费 |
+| [Rust 离线长期记忆](persistent-memory-rust/README.md) | 设置 → 记忆 → Agent 使用的记忆库 | 离线保存、检索和注入 |
+| [Go 离线助手](automation-go/main.go) | 发送前处理、工具检查、任务完成、联网搜索和网页获取 | 仅查询内置示例资料，不请求外网 |
 
 ## 构建
 
@@ -20,6 +24,7 @@
 python examples/plugins/build.py model-go --test
 python examples/plugins/build.py provider-go --test
 python examples/plugins/build.py accounts-go --test
+python examples/plugins/build.py automation-go --test
 ```
 
 **Rust 稳定版**
@@ -28,13 +33,16 @@ python examples/plugins/build.py accounts-go --test
 rustup target add wasm32-wasip1
 python examples/plugins/build.py memory-rust --test
 python examples/plugins/build.py notebook-rust --test
+python examples/plugins/build.py studio-rust --test
+python examples/plugins/build.py persistent-memory-rust --test
+python examples/plugins/build.py image-service-rust --test
 ```
 
-`memory-rust` 直接用 rustc 编译。`notebook-rust` 使用 Cargo 和独立的 [Cargo.lock](notebook-rust/Cargo.lock) 构建，首次构建可能需要下载 `serde_json` 等依赖。运行插件时无需安装 Rust 或连接服务。
+`memory-rust` 直接用 rustc 编译。其余 Rust 示例都使用 Cargo 和各自的 Cargo.lock 构建，首次构建可能需要下载 `serde_json` 等依赖。运行插件时无需安装 Rust。离线示例无需外部服务。
 
 两个工具链都已安装时，运行 `python examples/plugins/build.py --test` 即可构建全部示例。`--test` 会先执行对应的本机单元测试。若系统使用 `python3` 命令，请相应替换。
 
-`model-go` 和 `memory-rust` 输出到 `scratch/v2-p1/samples/`，`provider-go` 输出到 `scratch/v2-p2/`，`accounts-go` 和 `notebook-rust` 输出到 `scratch/v2-p3/`。把需要的 `.marcel-plugin` 文件复制到手机即可。若文件选择器只显示 ZIP，可以将后缀改成 `.zip`，无需解压。
+`model-go` 和 `memory-rust` 输出到 `scratch/v2-p1/samples/`，`provider-go` 输出到 `scratch/v2-p2/`，`accounts-go` 和 `notebook-rust` 输出到 `scratch/v2-p3/`。`studio-rust`、`image-service-rust`、`persistent-memory-rust` 和 `automation-go` 输出到 `scratch/v2-p4/`。把需要的 `.marcel-plugin` 文件复制到手机即可。若文件选择器只显示 ZIP，可以将后缀改成 `.zip`，无需解压。
 
 ## 离线试运行
 
@@ -128,6 +136,24 @@ cargo test --manifest-path src-tauri/Cargo.toml --locked --lib accounts_go_over_
 | `POST /v1/chat/completions` | 使用上面的流式 Chat Completions 约定 |
 
 替换清单中的地址、客户端标识、作用域和鉴权头后重新构建。请勿填入客户端机密或用户凭据。查看[查询实现](accounts-go/quota.go)可了解如何用同一操作接收 HTTP 与存储结果。账号示例的模型服务兼容 Chat Completions，准备请求时返回 `{"useOriginalRequest":true}`，由 Marcel 复用原请求。需要改写请求体时可参考[独立模型示例](provider-go/main.go)并将转换好的对象放入 `result`。两个示例复用[流式事件转换](provider-go/chat/chat.go)。单独复制账号示例源码时，请保留相邻的 `provider-go` 目录，或修改 [go.mod](accounts-go/go.mod) 的本地路径。分发时只需一个插件包。
+
+## 在对话里试用工具和服务
+
+使用插件接口 2.3 的客户端，在「本机插件」中分别导入希望试用的包。下面三个示例本身可以离线工作。让 Agent 调用示例工具仍需要可用的模型和会话。模型会自行选择工具，建议新开一轮并明确要求使用指定工具。
+
+1. **离线小工坊**　允许统计文字，要求 Agent 统计一段中文。授权文件读写和文件报告工具后，可要求它给出手选文件的大小报告。要体验生图，请允许图片生成、文件写入，并将「图片生成」切到该插件。
+2. **离线长期记忆**　选择该插件，开启记忆。让 Agent 记住一个测试偏好，在同一范围的新会话中确认。切回内置可以重新看到原有记忆。示例数据由插件管理，卸载前请先保留需要的内容。
+3. **Go 离线助手**　只授权「发送前」对应的事件，发送 `DEMO-PRIVATE`，检查正文是否改为 `[已隐藏]`。这条规则只用于演示。再分别授权和选择联网搜索、网页获取，搜索「插件」和读取 `https://example.com/marcel/plugins`，结果来自包里的演示资料。
+
+### 接入自己的图片服务
+
+[图片服务示例](image-service-rust/README.md) 演示单独实现同一个图片生成接口。它把提示词和可选尺寸交给你指定的服务，生成的 PNG 作为本机附件交付。默认地址仅占位。请先核对服务支持的格式及费用，构建时换成可信地址和模型，密钥在安装后通过「插件设置」填写。
+
+```sh
+python examples/plugins/build.py image-service-rust --test --endpoint https://example.invalid/v1/images/generations --model image-model
+```
+
+将生成的 `scratch/v2-p4/image-service-rust-custom.marcel-plugin` 导入任一支持的设备，在「服务提供方」切换「图片生成」。切换后，原来小工坊提供的文字统计和文件报告仍然可用。
 
 ## 修改示例
 

@@ -1,0 +1,43 @@
+{
+  "formatVersion": 1,
+  "id": "example.studio-rust",
+  "name": "离线小工坊",
+  "version": "1.0.0",
+  "description": "统计字词、手选文件生成大小报告，或在本机用程序绘制山湖风景 PNG。绘图不使用 AI，插件无需联网。",
+  "api": "^2.3",
+  "runtime": "wasm32-wasip1",
+  "platforms": ["windows", "android"],
+  "permissions": {
+    "required": ["tool:text-stats"],
+    "optional": ["tool:file-report", "provider:imageGeneration", "files.read", "files.write"]
+  },
+  "services": {
+    "tools": [
+      {
+        "id": "text-stats",
+        "name": "统计字词",
+        "description": "统计文本中的非空白字符、汉字和其他词数，估算阅读时间。只返回统计值。",
+        "parameters": {
+          "type": "object",
+          "properties": {
+            "text": { "type": "string", "description": "待统计的文本" }
+          },
+          "required": ["text"],
+          "additionalProperties": false
+        },
+        "op": 1
+      },
+      {
+        "id": "file-report",
+        "name": "文件大小报告",
+        "description": "请用户通过系统选择器手选一个文件。只返回文件名和大小，另附 TXT 报告，不读取正文。无需提供路径。",
+        "parameters": { "type": "object", "properties": {}, "additionalProperties": false },
+        "op": 3
+      }
+    ],
+    "providers": [
+      { "kind": "imageGeneration", "op": 2 }
+    ]
+  },
+  "bufferBytes": 1048576
+}

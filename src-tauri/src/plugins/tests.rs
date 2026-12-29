@@ -3,6 +3,7 @@ use std::io::{Cursor, Write};
 use uuid::Uuid;
 use zip::{write::SimpleFileOptions, ZipWriter};
 
+mod extension_examples;
 mod extension_sessions;
 mod model_sessions;
 mod service_sessions;
@@ -38,6 +39,10 @@ pub(crate) fn bundle_with(
         "bufferBytes": 4096, "moduleSha256":package::digest(&wasm)
     });
     customize(&mut manifest);
+    archive_with(manifest, wasm)
+}
+
+fn archive_with(manifest: serde_json::Value, wasm: Vec<u8>) -> Vec<u8> {
     let mut archive = ZipWriter::new(Cursor::new(Vec::new()));
     for (name, bytes) in [
         ("manifest.json", manifest.to_string().into_bytes()),

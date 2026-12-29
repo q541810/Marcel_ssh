@@ -1,0 +1,32 @@
+{
+  "formatVersion": 1,
+  "id": "example.image-service-rust",
+  "name": "在线图片生成",
+  "version": "1.0.0",
+  "description": "通过固定的图片服务生成 PNG。宿主会将提示词、模型和可选尺寸发给所选账号对应的服务，可能产生费用。",
+  "api": "^2.3",
+  "runtime": "wasm32-wasip1",
+  "platforms": ["windows", "android"],
+  "permissions": {
+    "required": ["provider:imageGeneration", "account.use", "network:generate", "files.write"],
+    "optional": []
+  },
+  "services": {
+    "providers": [{ "kind": "imageGeneration", "op": 1 }],
+    "accounts": { "header": "Authorization", "prefix": "Bearer " },
+    "routes": [
+      {
+        "id": "generate",
+        "name": "生成图片",
+        "endpoint": "https://example.invalid/v1/images/generations",
+        "method": "POST",
+        "useAccount": true
+      }
+    ],
+    "settings": [
+      { "id": "model", "label": "图片模型（必填）", "kind": "text", "default": "image-model" },
+      { "id": "explicit-base64", "label": "显式请求 Base64 图片（response_format）", "kind": "toggle", "default": false }
+    ]
+  },
+  "bufferBytes": 1048576
+}

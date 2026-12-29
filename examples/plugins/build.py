@@ -49,8 +49,8 @@ def build_rust(source, target, test):
     )
 
 
-def build_notebook(source, target, test):
-    artifacts = target.parent / "notebook-target"
+def build_cargo(source, target, test):
+    artifacts = target.parent / (source.name.removesuffix("-rust") + "-target")
     flags = ["--locked", "--target-dir", artifacts, "--jobs", "2"]
     if test:
         subprocess.run(["cargo", "test", *flags], cwd=source, check=True)
@@ -58,7 +58,7 @@ def build_notebook(source, target, test):
         ["cargo", "build", *flags, "--release", "--target", "wasm32-wasip1"],
         cwd=source, check=True,
     )
-    copyfile(artifacts / "wasm32-wasip1" / "release" / "notebook_rust.wasm", target)
+    copyfile(artifacts / "wasm32-wasip1" / "release" / (source.name.replace("-", "_") + ".wasm"), target)
 
 
 def package(manifest, wasm, output):
@@ -93,18 +93,24 @@ if __name__ == "__main__":
         "memory-rust": (build_rust, OUT),
         "provider-go": (build_go, SCRATCH / "v2-p2"),
         "accounts-go": (build_go, SCRATCH / "v2-p3"),
-        "notebook-rust": (build_notebook, SCRATCH / "v2-p3"),
+        "notebook-rust": (build_cargo, SCRATCH / "v2-p3"),
+        "studio-rust": (build_cargo, SCRATCH / "v2-p4"),
+        "persistent-memory-rust": (build_cargo, SCRATCH / "v2-p4"),
+        "automation-go": (build_go, SCRATCH / "v2-p4"),
+        "image-service-rust": (build_cargo, SCRATCH / "v2-p4"),
     }
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("example", choices=builders, nargs="?")
     parser.add_argument("--test", action="store_true", help="打包前运行本机单元测试")
-    parser.add_argument("--endpoint", type=endpoint, help="provider-go 的完整对话请求地址")
+    parser.add_argument("--endpoint", type=endpoint, help="完整的对话请求地址（provider-go）或图片生成地址（image-service-rust）")
     parser.add_argument("--auth", choices=["bearer", "none"], help="provider-go 的鉴权方式")
-    parser.add_argument("--model", help="provider-go 在本机列出的模型名称")
+    parser.add_argument("--model", help="provider-go 列出的模型或 image-service-rust 的默认图片模型")
     args = parser.parse_args()
     custom = any(v is not None for v in (args.endpoint, args.auth, args.model))
-    if custom and args.example != "provider-go":
-        parser.error("自定义模型选项仅用于 provider-go 示例")
+    if custom and args.example not in ("provider-go", "image-service-rust"):
+        parser.error("自定义服务选项仅用于 provider-go 和 image-service-rust 示例")
+    if args.auth is not None and args.example != "provider-go":
+        parser.error("--auth 仅适用于 provider-go。图片服务使用宿主管理的账号")
     if args.model is not None and (
         not args.model.strip() or args.model != args.model.strip() or not args.model.isprintable()
     ):
@@ -116,7 +122,15 @@ if __name__ == "__main__":
         stem = name + ("-custom" if custom else "")
         module = output / f"{stem}.wasm"
         template = json.loads((directory / "manifest.in.json").read_text(encoding="utf-8"))
-        if custom:
+        if custom and name == "image-service-rust":
+            services = template["services"]
+            if args.endpoint:
+                route = next(r for r in services["routes"] if r["id"] == "generate")
+                route["endpoint"] = args.endpoint
+            if args.model:
+                model = next(s for s in services["settings"] if s["id"] == "model")
+                model["default"] = args.model
+        if custom and name == "provider-go":
             if args.endpoint:
                 template["modelProvider"]["endpoint"] = args.endpoint
             if args.auth:
