@@ -498,10 +498,13 @@ function PluginEditor({
           ) : mode === 'remove' ? (
             <>
               <p className="text-body text-fg">
-                将从此设备删除「{manifest.name}」及其保留的旧版本，同时撤销授权。原始安装文件不受影响。
+                将从此设备删除「{manifest.name}」及保留的旧版本，并撤销授权。
                 {keyRecorded && '本机保存的模型密钥也会清除。'}
-                {(hiddenAccounts || manifest.services || current?.previous?.services) && '插件的账号、凭据、设置和本机数据也会删除。'}
+                {(hiddenAccounts || manifest.services || current?.previous?.services) && '插件的账号、凭据、设置和内部数据也会删除。'}
                 {providerWarning}
+              </p>
+              <p className="text-body text-fg">
+                原始安装文件和已生成的附件会保留。可在「设备存储 → 本机插件附件」中移除附件。
               </p>
               <p className="text-meta text-fg-secondary">{manifest.id} · {manifest.version}</p>
               <div className="flex justify-end gap-2">

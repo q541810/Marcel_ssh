@@ -233,6 +233,12 @@ describe('本机插件设置', () => {
     expect(button('试运行')).toBeUndefined();
     await click('管理');
     expect(document.querySelector('[role=dialog]')?.textContent).toContain('需要重新选择');
+    await click('卸载');
+    const warning = document.querySelector('[role=dialog]')!.textContent;
+    expect(warning).toContain('原始安装文件和已生成的附件会保留');
+    expect(warning).toContain('设备存储 → 本机插件附件');
+    await click('取消');
+    expect(ipc).toHaveBeenCalledTimes(3);
   });
 
   it('旧服务插件预留的扩展权限均不可授予', async () => {

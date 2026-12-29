@@ -29,6 +29,10 @@ const STALE_PHRASES: { pattern: RegExp; current: string }[] = [
     current: '插件接口 2.3 可声明 Agent 工具、服务提供方和事件，按设备授权。插件附件与可视化图表均可在折叠后保留。',
   },
   {
+    pattern: /卸载清除全部本机插件数据/,
+    current: '卸载清除插件自身的数据，原始安装文件和已交付的附件会保留。附件由用户在设备存储中单独管理。',
+  },
+  {
     pattern: /plugin_guarded_handler!|plugins\/ipc\/commandRegistry\.ts|插件市场不是页|插件窗口清理挂|重扫插件|插件 `kind=ssh`/,
     current: '本机插件从设置的「工具与扩展」进入。宿主管理命令通过 tauri::generate_handler! 登记，WASM 没有窗口、通用 IPC 或 SSH 接口。',
   },
