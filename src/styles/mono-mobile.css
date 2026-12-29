@@ -29,7 +29,7 @@ html[data-marcel-platform='mobile'] {
   & .mono-phone-head {
     background: var(--color-surface);
     gap: 5px;
-    padding: max(9px, env(safe-area-inset-top, 0px)) 12px 9px 18px !important;
+    padding: max(9px, var(--safe-top)) 12px 9px 18px !important;
     min-height: 58px;
     border-bottom-color: color-mix(in srgb, var(--color-edge-subtle) 60%, transparent);
   }
@@ -321,7 +321,7 @@ html[data-marcel-platform='mobile'] {
 html[data-marcel-platform='mobile'] {
   & .mono-pref-header {
     border: 0;
-    padding: max(14px, env(safe-area-inset-top, 0px)) 21px 12px !important;
+    padding: max(14px, var(--safe-top)) 21px 12px !important;
   }
   & .mono-pref-header h1,
   & .mono-phone-connections > header h1 {
@@ -336,7 +336,7 @@ html[data-marcel-platform='mobile'] {
   & .mono-mobile-prefs .mono-phone-art {
     position: absolute;
     right: 16px;
-    top: max(5px, env(safe-area-inset-top, 0px));
+    top: max(5px, var(--safe-top));
     width: 33%;
     height: 46px;
     opacity: 0.82;
@@ -391,7 +391,7 @@ html[data-marcel-platform='mobile'] {
     align-items: center;
     justify-content: center;
     min-height: 54px;
-    padding: max(12px, env(safe-area-inset-top, 0px)) 72px 12px !important;
+    padding: max(12px, var(--safe-top)) 72px 12px !important;
     border-bottom: 1px solid var(--color-edge-subtle);
   }
   & .mono-pref-detail .mono-pref-header button {
@@ -477,7 +477,8 @@ html[data-marcel-platform='mobile'] {
     font-size: 16px;
     font-weight: 510;
   }
-  & :is(.mono-phone-sheet, .mono-phone-connections) button.bg-indigo-600 {
+  /* 操作按钮反色，开关沿用设置页的主题色，避免深色模式下滑块和轨道同为白色。 */
+  & :is(.mono-phone-sheet, .mono-phone-connections) button.bg-indigo-600:not([role='switch']) {
     border-radius: 22px;
     corner-shape: round;
     /* 未填账号或设置未改动时，保留 Button 的禁用色。 */
@@ -517,7 +518,7 @@ html[data-marcel-platform='mobile'] {
 @container phone-term (height < 530px) {
   html[data-marcel-platform='mobile'] {
     & .mono-phone-head {
-      padding-block: max(5px, env(safe-area-inset-top, 0px)) 5px !important;
+      padding-block: max(5px, var(--safe-top)) 5px !important;
       min-height: 54px;
     }
     & .mono-session-title > span > span:first-child > span:first-child {

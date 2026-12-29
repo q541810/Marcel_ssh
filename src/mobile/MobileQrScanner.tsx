@@ -228,7 +228,7 @@ function ScannerContent({
 
       <div
         className="pointer-events-none absolute inset-x-0 top-0 flex items-center bg-gradient-to-b from-black/60 to-transparent px-4 pb-8 landscape:gap-3"
-        style={{ paddingTop: 'max(1rem, env(safe-area-inset-top, 0px))' }}
+        style={{ paddingTop: 'max(1rem, var(--safe-top))' }}
       >
         <button
           type="button"

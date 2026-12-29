@@ -57,7 +57,7 @@ export default function MobileSessionHeader({
   return (
     <header
       className="mono-phone-head relative flex flex-shrink-0 items-center gap-2 border-b border-edge-subtle bg-surface-sunken px-3 py-2"
-      style={{ paddingTop: 'max(0.5rem, env(safe-area-inset-top, 0px))' }}
+      style={{ paddingTop: 'max(0.5rem, var(--safe-top))' }}
     >
       <MobileSessionSwitcher
         title={displayName}

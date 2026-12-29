@@ -25,7 +25,7 @@ interface AndroidBridgeRaw {
   isNotificationPermissionGranted(): boolean;
   /** 异步弹出系统权限对话框，结果通过 window.__marcelNotificationPermissionResult 回调 */
   requestNotificationPermission(): void;
-  /** "ime,nav"（CSS 长度）；旧版 APK 没有这个方法，调用前必须判空 */
+  /** CSS 长度 "ime,nav,top"。旧版只返回前两项，或没有这个方法。 */
   getInsetBottoms?(): string;
   /** 外框底色（#RRGGBB）+ 是否浅色主题：原生据此设系统栏图标明暗与窗口底色，并记下供下次冷启动用。旧版 APK 没有 */
   setSystemChrome?(background: string, light: boolean): void;
@@ -58,7 +58,7 @@ export function isAndroidBridgeAvailable(): boolean {
 }
 
 /**
- * 把原生当前的键盘 / 导航栏高度写进 `--ime-bottom` / `--nav-bar-bottom`。
+ * 在页面载入后同步键盘、导航栏和顶部安全区的当前值。
  *
  * 原生侧只在 insets 变化时推送，而页面载入前推过去的值会随旧文档丢掉；三键导航下导航栏
  * 高度恒定、不会再变，页面就一直拿不到值，底栏被导航键盖住。所以页面载入后自己拉一次。
@@ -67,10 +67,11 @@ export function syncSystemInsets(): void {
   try {
     const raw = window.AndroidBridge?.getInsetBottoms?.();
     if (!raw) return;
-    const [ime, nav] = raw.split(',');
+    const [ime, nav, top] = raw.split(',');
     const style = document.documentElement.style;
     if (ime) style.setProperty('--ime-bottom', ime);
     if (nav) style.setProperty('--nav-bar-bottom', nav);
+    if (top) style.setProperty('--status-bar-top', top);
   } catch (e) {
     console.warn('[mobileBridge] syncSystemInsets failed:', e);
   }

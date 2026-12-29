@@ -241,7 +241,7 @@ export default function MobileConnectionList({
   return (
     <div
       className="mono-phone-connections flex h-full min-h-0 flex-col bg-surface-sunken"
-      style={{ paddingTop: 'env(safe-area-inset-top, 0px)' }}
+      style={{ paddingTop: 'var(--safe-top)' }}
     >
       <header className="flex-shrink-0 border-b border-edge-subtle px-4 py-3">
         {onBack && (

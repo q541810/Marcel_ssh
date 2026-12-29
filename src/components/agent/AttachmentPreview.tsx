@@ -182,7 +182,7 @@ function PreviewDialog({
         className="flex shrink-0 items-center gap-3 border-b border-edge px-4 py-2"
         style={
           mobile
-            ? { paddingTop: "max(0.5rem, env(safe-area-inset-top, 0px))" }
+            ? { paddingTop: "max(0.5rem, var(--safe-top))" }
             : undefined
         }
       >

@@ -153,15 +153,21 @@ export default function MobileImageViewer({
     const el = containerRef.current;
     const nat = naturalRef.current;
     if (!el || !nat) return 1;
-    const rect = el.getBoundingClientRect();
-    return fitScale(nat.w, nat.h, rect.width, rect.height, rotationRef.current);
+    // 页面从卡片展开时，屏幕上的矩形还在缩放，布局已是全屏大小。
+    // 只改 transform 不会再次触发 ResizeObserver，不能用那一帧的矩形适配。
+    return fitScale(
+      nat.w,
+      nat.h,
+      el.clientWidth,
+      el.clientHeight,
+      rotationRef.current,
+    );
   }, []);
 
   const clampView = useCallback((v: ZoomView): ZoomView => {
     const el = containerRef.current;
     const nat = naturalRef.current;
     if (!el || !nat) return v;
-    const rect = el.getBoundingClientRect();
     const rotated = rotationRef.current % 180 !== 0;
     const w = rotated ? nat.h : nat.w;
     const h = rotated ? nat.w : nat.h;
@@ -170,8 +176,8 @@ export default function MobileImageViewer({
       v.translateY,
       w,
       h,
-      rect.width,
-      rect.height,
+      el.clientWidth,
+      el.clientHeight,
       v.scale,
     );
     return { scale: v.scale, translateX: x, translateY: y };
@@ -209,8 +215,7 @@ export default function MobileImageViewer({
     if (!open || !el || !naturalSize || typeof ResizeObserver === 'undefined')
       return;
     const observer = new ResizeObserver(() => {
-      const rect = el.getBoundingClientRect();
-      if (rect.width <= 0 || rect.height <= 0) return;
+      if (el.clientWidth <= 0 || el.clientHeight <= 0) return;
       const wasFit =
         Math.abs(viewRef.current.scale - lastFitRef.current) < 0.001;
       const fit = currentFitScale();
@@ -252,24 +257,11 @@ export default function MobileImageViewer({
 
   const handleRotate = useCallback(() => {
     if (!naturalRef.current) return;
-    clearGesture();
     const next = (rotationRef.current + 90) % 360;
     rotationRef.current = next;
     setRotation(next);
-    // Refit against the new rotation immediately (refs are already updated).
-    const el = containerRef.current;
-    const nat = naturalRef.current;
-    if (el && nat) {
-      const rect = el.getBoundingClientRect();
-      const fit = fitScale(nat.w, nat.h, rect.width, rect.height, next);
-      lastFitRef.current = fit;
-      updateView({
-        scale: fit,
-        translateX: 0,
-        translateY: 0,
-      });
-    }
-  }, [clearGesture, updateView]);
+    applyFit();
+  }, [applyFit]);
 
   const handleTouchStart = useCallback(
     (e: React.TouchEvent) => {
@@ -300,9 +292,8 @@ export default function MobileImageViewer({
     (e: React.TouchEvent) => {
       const el = containerRef.current;
       if (!el || !naturalRef.current) return;
-      const rect = el.getBoundingClientRect();
-
       if (e.touches.length === 2 && pinchStartRef.current) {
+        const rect = el.getBoundingClientRect();
         movedRef.current = true;
         const p = pinchOf(
           { x: e.touches[0].clientX, y: e.touches[0].clientY },
@@ -565,7 +556,7 @@ export default function MobileImageViewer({
             <div
               className="absolute inset-x-0 top-0 flex items-center gap-2 bg-gradient-to-b from-black/85 to-transparent px-3 pb-6"
               style={{
-                paddingTop: 'max(0.5rem, env(safe-area-inset-top, 0px))',
+                paddingTop: 'max(0.5rem, var(--safe-top))',
               }}
             >
               <div className="min-w-0 flex-1">

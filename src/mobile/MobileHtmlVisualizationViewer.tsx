@@ -53,7 +53,7 @@ export default function MobileHtmlVisualizationViewer({
     >
       <header
         className="flex flex-shrink-0 items-center gap-1 px-1 pb-1"
-        style={{ paddingTop: 'max(0.25rem, env(safe-area-inset-top, 0px))' }}
+        style={{ paddingTop: 'max(0.25rem, var(--safe-top))' }}
       >
         <button
           type="button"

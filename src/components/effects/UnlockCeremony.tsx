@@ -145,7 +145,7 @@ export default function UnlockCeremony({ anchor, onCannon, onDone }: Props) {
 
   // 横幅落在视口顶部（像系统通知横幅）：图标和鹈鹕都在页面上半部，放中间会盖住主角；
   // 手机上让出刘海 / 状态栏
-  const bannerTop = 'calc(env(safe-area-inset-top, 0px) + 12px)';
+  const bannerTop = 'calc(var(--safe-top) + 12px)';
 
   return createPortal(
     <>

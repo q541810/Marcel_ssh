@@ -241,9 +241,12 @@ describe("AttachmentPreview", () => {
     const stage = document.querySelector<HTMLDivElement>(
       '[aria-label="图片预览"]',
     )!;
-    vi.spyOn(stage, "getBoundingClientRect").mockReturnValue(
-      new DOMRect(0, 0, 600, 400),
-    );
+    const viewport = new DOMRect(0, 0, 600, 400);
+    Object.defineProperties(stage, {
+      clientWidth: { value: viewport.width },
+      clientHeight: { value: viewport.height },
+    });
+    vi.spyOn(stage, "getBoundingClientRect").mockReturnValue(viewport);
     const image = document.querySelector("img")!;
     Object.defineProperty(image, "naturalWidth", { value: 1200 });
     Object.defineProperty(image, "naturalHeight", { value: 800 });

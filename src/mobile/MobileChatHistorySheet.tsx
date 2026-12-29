@@ -99,7 +99,7 @@ function Browser({ open, onClose, fromAgent = false }: Props) {
     <>
       <div
         className="relative flex-1 min-h-0"
-        style={{ marginTop: 'env(safe-area-inset-top, 0px)' }}
+        style={{ marginTop: 'var(--safe-top)' }}
       >
         <div className="absolute inset-0 flex flex-col bg-surface-sunken" ref={underlay}>
           <Header title="聊天历史记录" back={onClose} />

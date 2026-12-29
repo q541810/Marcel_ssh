@@ -925,7 +925,7 @@ export default function MobileFilesHost({
         {errorBanner('top')}
         <div
           className="flex flex-1 flex-col items-center justify-center gap-2 px-6 text-center"
-          style={{ paddingTop: 'max(1rem, env(safe-area-inset-top, 0px))' }}
+          style={{ paddingTop: 'max(1rem, var(--safe-top))' }}
         >
           <SessionCountButton />
           <TransferCenterButton hideIfEmpty/>
@@ -960,7 +960,7 @@ export default function MobileFilesHost({
     >
       <header
         className="flex flex-shrink-0 flex-col gap-2 border-b border-edge-subtle bg-surface-sunken px-3 py-2"
-        style={{ paddingTop: 'max(0.5rem, env(safe-area-inset-top, 0px))' }}
+        style={{ paddingTop: 'max(0.5rem, var(--safe-top))' }}
       >
         <div className="mono-phone-head flex items-center gap-2">
           <MobileSessionSwitcher title={hostLabel}>

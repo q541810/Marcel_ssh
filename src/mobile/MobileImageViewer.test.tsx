@@ -58,6 +58,10 @@ function Harness({
 
 async function renderViewer(props: Partial<ImagePreviewProps> = {}) {
   await act(async () => root.render(<Harness {...props} />));
+  Object.defineProperties(stage(), {
+    clientWidth: { configurable: true, get: () => viewport.width },
+    clientHeight: { configurable: true, get: () => viewport.height },
+  });
 }
 
 function button(name: string) {
@@ -296,6 +300,21 @@ describe('MobileImageViewer', () => {
     await advance(450);
     expect(onClose).toHaveBeenCalledOnce();
     expect(document.querySelector('[role="dialog"]')).toBeNull();
+  });
+
+  it('从卡片展开期间解码的本机图片按全屏布局适配，动画结束不用等额外的 resize', async () => {
+    viewport = new DOMRect(0, 0, 432, 936);
+    await renderViewer({ fileName: 'landscape.png' });
+    // 首次绘制和 ResizeObserver 回调都发生在父级缩放动画尚未结束时。
+    const bounds = vi.spyOn(stage(), 'getBoundingClientRect');
+    bounds.mockReturnValue(new DOMRect(30, 240, 100, 217));
+    await loadImage(384, 240);
+    await act(async () => resizes.forEach((notify) => notify()));
+
+    bounds.mockReturnValue(viewport);
+    await advance(600);
+    expect(scale()).toBe('100%');
+    expect(image().style.transform).toContain('translate(0px, 0px) scale(1)');
   });
 
   it('横竖屏变化重新适应窗口，用户放大后只校准边界', async () => {

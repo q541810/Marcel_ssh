@@ -98,11 +98,13 @@ class MobileBridge(private val activity: MainActivity) {
     // ---------- 系统栏 insets ----------
 
     /**
-     * 当前键盘 / 导航栏底部高度，格式 "ime,nav"（CSS 长度，如 "0px,48px"）。
+     * 键盘与导航栏底边距、状态栏与屏幕缺口的上边距，格式 "ime,nav,top"（CSS 长度）。
+     * 保留原方法名及前两项顺序，旧页面只取前两项。
      * 页面（重）载入后主动拉一次：原生推送的值可能落在被丢弃的旧文档上。
      */
     @JavascriptInterface
-    fun getInsetBottoms(): String = "${activity.imeBottomCss},${activity.navBottomCss}"
+    fun getInsetBottoms(): String =
+        "${activity.imeBottomCss},${activity.navBottomCss},${activity.statusTopCss}"
 
     // ---------- 预见式返回 ----------
 

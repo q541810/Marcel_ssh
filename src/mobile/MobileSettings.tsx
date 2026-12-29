@@ -274,7 +274,7 @@ export default function MobileSettings({
         open={debugOpen && visible}
         onBack={() => setDebugOpen(false)}
       >
-        <div className="flex min-h-0 flex-1 flex-col" style={{ paddingTop: 'env(safe-area-inset-top, 0px)' }}>
+        <div className="flex min-h-0 flex-1 flex-col" style={{ paddingTop: 'var(--safe-top)' }}>
           <DebugPage
             onBack={() => setDebugOpen(false)}
             onShowServers={() => {
@@ -303,7 +303,7 @@ function SettingsHeader({
   return (
     <header
       className="mono-pref-header flex-shrink-0 border-b border-edge-subtle px-3 py-3"
-      style={{ paddingTop: 'max(0.75rem, env(safe-area-inset-top, 0px))' }}
+      style={{ paddingTop: 'max(0.75rem, var(--safe-top))' }}
     >
       {backLabel && onBack ? (
         <button

@@ -46,6 +46,7 @@ class MainActivity : TauriActivity() {
    */
   @Volatile var imeBottomCss: String = "0px"
   @Volatile var navBottomCss: String = "0px"
+  @Volatile var statusTopCss: String = "0px"
 
   /** 注入 WebView 的原生桥接对象（window.AndroidBridge）。 */
   private val mobileBridge by lazy { MobileBridge(this) }
@@ -346,16 +347,30 @@ class MainActivity : TauriActivity() {
     // forwards status bar / nav bar / cutout insets to env(safe-area-inset-*).
     webView.post {
       val parent = webView.parent as? ViewGroup ?: return@post
+      fun cssInset(px: Int): String {
+        // CSS px = physical px / density (matches WebView viewport units).
+        val density = webView.resources.displayMetrics.density
+        val cssPx = if (density > 0f) px / density else px.toFloat()
+        return if (cssPx == cssPx.toInt().toFloat()) "${cssPx.toInt()}px" else "${cssPx}px"
+      }
       ViewCompat.setOnApplyWindowInsetsListener(parent) { _, insets ->
+        // 部分 WebView 不把透明状态栏高度计入安全区。旋转或隐藏时允许回到 0，
+        // 屏幕缺口仍要避让。两者占用同一段空间，按系统合并后的上边距计算。
+        val top = insets.getInsets(
+          WindowInsetsCompat.Type.statusBars() or WindowInsetsCompat.Type.displayCutout(),
+        ).top
+        val topCss = cssInset(top)
+        if (topCss != statusTopCss) {
+          statusTopCss = topCss
+          webView.evaluateJavascript(
+            "document.documentElement.style.setProperty('--status-bar-top','$topCss')",
+            null,
+          )
+        }
         val imeBottom = insets.getInsets(WindowInsetsCompat.Type.ime()).bottom
         if (imeBottom != lastImeBottomPx) {
           lastImeBottomPx = imeBottom
-          // CSS px = physical px / density (matches WebView viewport units).
-          val density = webView.resources.displayMetrics.density
-          val cssPx = if (density > 0f) imeBottom / density else imeBottom.toFloat()
-          // toString() on a clean integer when possible avoids long floats.
-          val cssValue =
-            if (cssPx == cssPx.toInt().toFloat()) "${cssPx.toInt()}px" else "${cssPx}px"
+          val cssValue = cssInset(imeBottom)
           imeBottomCss = cssValue
           webView.evaluateJavascript(
             "document.documentElement.style.setProperty('--ime-bottom','$cssValue')",
@@ -366,11 +381,7 @@ class MainActivity : TauriActivity() {
           insets.getInsets(WindowInsetsCompat.Type.navigationBars()).bottom
         if (navBottom != lastNavBottomPx) {
           lastNavBottomPx = navBottom
-          val density = webView.resources.displayMetrics.density
-          val cssPx =
-            if (density > 0f) navBottom / density else navBottom.toFloat()
-          val cssValue =
-            if (cssPx == cssPx.toInt().toFloat()) "${cssPx.toInt()}px" else "${cssPx}px"
+          val cssValue = cssInset(navBottom)
           navBottomCss = cssValue
           webView.evaluateJavascript(
             "document.documentElement.style.setProperty('--nav-bar-bottom','$cssValue')",

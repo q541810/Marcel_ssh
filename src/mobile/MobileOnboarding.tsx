@@ -188,7 +188,7 @@ export default function MobileOnboarding({
         {step > 0 && (
           <header
             className="flex flex-shrink-0 items-center justify-between px-3 py-2"
-            style={{ paddingTop: 'max(0.5rem, env(safe-area-inset-top, 0px))' }}
+            style={{ paddingTop: 'max(0.5rem, var(--safe-top))' }}
           >
             <button
               type="button"
