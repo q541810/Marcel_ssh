@@ -919,7 +919,8 @@ pub fn run() {
             let app_state = init_rt.block_on(AppState::new(config_dir));
             drop(init_rt);
 
-            // 插件只服务于本机交互入口。启动不读插件包，不创建实例，不向 MCP 暴露管理接口。
+            // 插件只服务于本机交互入口。界面启动时按授权核对包和清单，
+            // 不初始化 WASM 实例，不向 MCP 暴露管理接口。
             let plugins = plugins::PluginManager::new(&app_state.config_dir);
             commands::plugin_files::cleanup_after_restart(app.handle(), plugins.clone());
             llm::bind_plugin_host(Some(plugins.clone()));
@@ -1088,6 +1089,8 @@ pub fn run() {
             commands::app_bootstrap::app_get_bootstrap,
             commands::mobile_set_app_foreground,
             commands::plugins::plugin_list,
+            commands::plugins::plugin_ui_list,
+            commands::plugins::plugin_ui_service_state,
             commands::plugins::plugin_providers,
             commands::plugins::plugin_select_provider,
             commands::plugin_files::plugin_artifact_list,
@@ -1102,6 +1105,7 @@ pub fn run() {
             commands::plugins::plugin_configure,
             commands::plugins::plugin_login,
             commands::plugins::plugin_run,
+            commands::plugins::plugin_ui_run,
             commands::plugins::plugin_cancel,
             commands::linux::linux_package,
             commands::linux::linux_control,

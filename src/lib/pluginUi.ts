@@ -1,0 +1,65 @@
+/** 仅宿主解释的声明。插件无法取得 React、DOM、应用 store 或 IPC。 */
+export type UiContext = Readonly<Record<string, string | number | boolean>>;
+export type UiValues = Record<string, string | boolean>;
+export type UiPresentation = 'dialog' | 'panel' | 'page' | 'float';
+export type UiMode = 'add' | 'wrap' | 'replace';
+export type UiNode =
+  | { kind: 'stack' | 'row'; children: UiNode[] }
+  | { kind: 'title' | 'text' | 'badge' | 'code'; text: string }
+  | { kind: 'input'; id: string; label: string; placeholder?: string; initial?: string; multiline?: boolean }
+  | { kind: 'toggle'; id: string; label: string; initial?: boolean }
+  | { kind: 'select'; id: string; label: string; options: string[]; initial?: string }
+  | { kind: 'button'; label: string; action: string; input?: string }
+  | { kind: 'open'; label: string }
+  | { kind: 'slot'; id: string }
+  | { kind: 'source'; path?: string; format?: 'text' | 'code' | 'badge' }
+  | { kind: 'content' | 'output' }
+  | { kind: 'progress'; label: string; value: string };
+
+export interface UiWebPage {
+  html: string;
+  css?: string;
+  script?: string;
+  actions?: string[];
+}
+
+export interface UiContribution {
+  id: string;
+  slot: string;
+  label: string;
+  platforms?: string[];
+  mode?: UiMode;
+  order?: number;
+  key?: string;
+  shortcut?: string;
+  presentation?: UiPresentation;
+  inline?: UiNode;
+  view?: UiNode;
+  web?: UiWebPage;
+}
+
+/** 经过本机平台、修订及逐项授权检查的 UI 快照，无账号与设置。 */
+export interface UiRegistration {
+  pluginId: string;
+  pluginName: string;
+  revision: string;
+  contribution: UiContribution;
+}
+
+export interface UiEntry extends UiRegistration {
+  id: string;
+  label: string;
+  shortcutLabel?: string;
+  context: UiContext;
+  open: () => void;
+}
+
+export function uiPermission(id: string) {
+  return 'ui:' + id;
+}
+
+/** 原生包按宿主平台过滤。预览、测试和未注入目标的开发环境采用各自默认平台。 */
+export function pluginPlatform(mobile: boolean): string {
+  return import.meta.env.TAURI_ENV_PLATFORM || import.meta.env.TAURI_PLATFORM ||
+    (mobile ? 'android' : 'windows');
+}

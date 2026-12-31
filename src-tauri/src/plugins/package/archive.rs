@@ -1,4 +1,4 @@
-//! V2 包使用普通单卷 ZIP，仅在内存读取两个定名文件。
+//! V2 包使用普通单卷 ZIP。只在内存读取清单，以及非纯界面包的 WASM 模块。
 //! 文件内容、路径和底层解码错误均不写日志，也不作为错误消息拼给调用方。
 
 use std::io::{Cursor, Read};
@@ -6,7 +6,9 @@ use std::io::{Cursor, Read};
 use sha2::{Digest, Sha256};
 use zip::{CompressionMethod, ZipArchive};
 
-use super::{incompatible, invalid, Device, Manifest, Services, FORMAT_VERSION};
+use super::{
+    incompatible, invalid, ui, Device, Manifest, Services, FORMAT_VERSION, RUNTIME_UI, RUNTIME_WASM,
+};
 use crate::plugins::{PluginError, Result};
 
 const MANIFEST: &str = "manifest.json";
@@ -31,12 +33,12 @@ fn broken() -> PluginError {
 }
 
 fn layout_error() -> PluginError {
-    invalid("插件包应只包含根目录下的 manifest.json 和 plugin.wasm 各一份")
+    invalid("纯界面包只放 manifest.json，WASM 包另加 plugin.wasm，两者都放在根目录")
 }
 
 // zip 2 用文件名构建索引，同名的记录会被覆盖。先看 ZIP 目录尾的原始条目数，
 // 再核验库解析出的数量。小包不需要分卷或 ZIP64。ZIP 注释最长 65535 字节。
-fn directory_range(bytes: &[u8]) -> Result<std::ops::Range<usize>> {
+fn directory_range(bytes: &[u8]) -> Result<(std::ops::Range<usize>, usize)> {
     const END: usize = 22;
     let start = bytes.len().saturating_sub(END + u16::MAX as usize);
     let end = start
@@ -51,10 +53,11 @@ fn directory_range(bytes: &[u8]) -> Result<std::ops::Range<usize>> {
     if tail[4..8] != [0; 4] || offset + size != end as u64 || tail.len() != END + comment_len {
         return Err(broken());
     }
-    if tail[8..12] != [2, 0, 2, 0] {
+    let entries = u16::from_le_bytes([tail[10], tail[11]]) as usize;
+    if !(1..=2).contains(&entries) || tail[8..10] != tail[10..12] {
         return Err(layout_error());
     }
-    Ok(offset as usize..end)
+    Ok((offset as usize..end, entries))
 }
 
 type Archive<'a> = ZipArchive<Cursor<&'a [u8]>>;
@@ -63,20 +66,21 @@ fn open(bytes: &[u8]) -> Result<Archive<'_>> {
     if bytes.len() > MAX_PACKAGE_BYTES {
         return Err(PluginError::Limit("插件包超过 16 MiB".into()));
     }
-    let directory = directory_range(bytes)?;
+    let (directory, entries) = directory_range(bytes)?;
     let mut archive = ZipArchive::new(Cursor::new(bytes)).map_err(|_| broken())?;
     if archive.offset() != 0
         || archive.central_directory_start() != directory.start as u64
-        || archive.len() != 2
+        || archive.len() != entries
     {
         return Err(layout_error());
     }
     // 在初始化任何解压器前排除非常规文件、额外压缩算法和冲突的文件名。
     let mut ranges = [(0, 0); 2];
+    let ranges = &mut ranges[..entries];
     let mut next_record = directory.start;
     for (index, range) in ranges.iter_mut().enumerate() {
         let file = archive.by_index_raw(index).map_err(|_| broken())?;
-        if !matches!(file.name(), MANIFEST | MODULE)
+        if !matches!((entries, file.name()), (_, MANIFEST) | (2, MODULE))
             || file.name_raw() != file.name().as_bytes()
             || !file.is_file()
             || !matches!(file.unix_mode().unwrap_or(0) & 0o170000, 0 | 0o100000)
@@ -94,7 +98,7 @@ fn open(bytes: &[u8]) -> Result<Archive<'_>> {
             ));
         }
         // zip 的目录名可能与本地文件头不同。拒绝两种解包器会读到不同名字、
-        // 加密标志或压缩方式的包。目录所占字节数必须恰好对应两条记录。
+        // 加密标志或压缩方式的包。目录所占字节数必须恰好对应声明的记录。
         let local = bytes
             .get(file.header_start() as usize..)
             .ok_or_else(broken)?;
@@ -123,14 +127,15 @@ fn open(bytes: &[u8]) -> Result<Archive<'_>> {
         );
     }
     ranges.sort_unstable();
-    let [(first, end), (second, last)] = ranges;
-    // 流式 ZIP 作者可在数据之后附 12 或 16 字节的数据描述符。
-    let adjacent = |start: u64, end: u64| matches!(start.checked_sub(end), Some(0 | 12 | 16));
-    if next_record != directory.end
-        || first != 0
-        || !adjacent(second, end)
-        || !adjacent(directory.start as u64, last)
-    {
+    // 每个文件数据的终点必须紧邻下一个文件头或主目录，流式 ZIP 可附数据描述符。
+    let mut next = directory.start as u64;
+    for &(start, end) in ranges.iter().rev() {
+        if !matches!(next.checked_sub(end), Some(0 | 12 | 16)) {
+            return Err(broken());
+        }
+        next = start;
+    }
+    if next_record != directory.end || next != 0 {
         return Err(broken());
     }
     Ok(archive)
@@ -176,6 +181,16 @@ fn read_manifest(bytes: &[u8]) -> Result<Manifest> {
             json["app"].as_str(),
             semver::Version::new(2, 0, 0),
         )?;
+        if json
+            .get("ui")
+            .and_then(|v| v.as_array())
+            .is_some_and(Vec::is_empty)
+            && range.matches(&semver::Version::new(2, 3, u64::MAX))
+        {
+            return Err(invalid(
+                "兼容 2.3 时请省略空的 ui 列表，或把 api 下限设为 2.4",
+            ));
+        }
         // 2.2 不认识扩展字段，哪怕只是空数组。已知范围包含当前稳定版，
         // 再检查 2.2 的最大补丁版本即可覆盖 >=2.2.5 等跨版本区间。
         if Services::only_empty_extension_fields(&json["services"])
@@ -186,7 +201,18 @@ fn read_manifest(bytes: &[u8]) -> Result<Manifest> {
             ));
         }
     }
+    if json["runtime"] == RUNTIME_UI
+        && (json.get("bufferBytes").is_some() || json.get("moduleSha256").is_some())
+    {
+        return Err(invalid("纯界面清单请省略 bufferBytes 和 moduleSha256"));
+    }
+    if json["runtime"] == RUNTIME_WASM
+        && (json.get("bufferBytes").is_none() || json.get("moduleSha256").is_none())
+    {
+        return Err(invalid("WASM 插件必须声明 bufferBytes 和 moduleSha256"));
+    }
     if !json["permissions"].is_object()
+        || json.get("ui").is_some_and(|ui| !ui::named_fields(ui))
         || json.get("app").is_some_and(|v| !v.is_string())
         || json.get("actions").is_some_and(|actions| {
             !actions
@@ -201,7 +227,7 @@ fn read_manifest(bytes: &[u8]) -> Result<Manifest> {
             .is_some_and(|services| !Services::named_fields(services))
     {
         return Err(invalid(
-            "请检查插件清单的权限、操作、服务声明和应用版本范围",
+            "请检查插件清单的权限、操作、服务、界面声明和应用版本范围",
         ));
     }
     let manifest: Manifest = serde_json::from_slice(bytes).map_err(bad_json)?;
@@ -209,13 +235,31 @@ fn read_manifest(bytes: &[u8]) -> Result<Manifest> {
     Ok(manifest)
 }
 
+fn checked_manifest(archive: &mut Archive<'_>) -> Result<Manifest> {
+    let manifest = read_manifest(&read_entry(archive, MANIFEST, MAX_MANIFEST_BYTES)?)?;
+    if manifest.is_ui_only() != (archive.len() == 1) {
+        return Err(layout_error());
+    }
+    Ok(manifest)
+}
+
+/// 刷新界面时由注册表核对安装包摘要，再从包内复核声明，不解压 WASM。
+pub(in crate::plugins) fn read_ui_manifest(bytes: &[u8]) -> Result<Manifest> {
+    checked_manifest(&mut open(bytes)?)
+}
+
 pub fn parse(bytes: &[u8]) -> Result<Package> {
     let mut archive = open(bytes)?;
-    let manifest = read_manifest(&read_entry(&mut archive, MANIFEST, MAX_MANIFEST_BYTES)?)?;
-    let wasm = read_entry(&mut archive, MODULE, MAX_PACKAGE_BYTES)?;
-    if wasm.is_empty() || digest(&wasm) != manifest.module_sha256 {
-        return Err(invalid("插件模块缺失或内容与清单不符，请重新获取插件包"));
-    }
+    let manifest = checked_manifest(&mut archive)?;
+    let wasm = if manifest.is_ui_only() {
+        Vec::new()
+    } else {
+        let wasm = read_entry(&mut archive, MODULE, MAX_PACKAGE_BYTES)?;
+        if wasm.is_empty() || digest(&wasm) != manifest.module_sha256 {
+            return Err(invalid("插件模块缺失或内容与清单不符，请重新获取插件包"));
+        }
+        wasm
+    };
     Ok(Package {
         manifest,
         wasm,

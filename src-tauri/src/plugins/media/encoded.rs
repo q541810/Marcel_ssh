@@ -11,7 +11,7 @@ use tokio::sync::watch;
 use zeroize::Zeroizing;
 
 use super::{active, bad_base64, bad_step, quota, EchoGuard, PluginError, Result};
-use crate::plugins::AccountCredential;
+use crate::plugins::{package::valid_pointer, AccountCredential};
 
 // 手机端限制的是解压后的整个 JSON。二进制响应不需要驻留在内存中，不受此限制。
 pub(super) const MAX_JSON: usize = 16 * 1024 * 1024;
@@ -24,14 +24,8 @@ pub(super) fn too_large() -> PluginError {
 }
 
 pub(super) fn check_pointer(path: &str) -> Result<()> {
-    if !path.is_empty() && !path.starts_with('/') {
+    if !valid_pointer(path) {
         return Err(bad_step());
-    }
-    let mut bytes = path.bytes();
-    while let Some(ch) = bytes.next() {
-        if ch == b'~' && !matches!(bytes.next(), Some(b'0' | b'1')) {
-            return Err(bad_step());
-        }
     }
     Ok(())
 }

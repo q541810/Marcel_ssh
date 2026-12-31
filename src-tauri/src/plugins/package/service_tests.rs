@@ -431,7 +431,7 @@ fn compatibility_selection_requires_services_support_even_with_broad_manifest_ap
         );
     }
     let mut future = account_manifest();
-    future["api"] = json!("^2.4");
+    future["api"] = json!("^999.0");
     future["services"]["future"] = json!(1);
     assert!(matches!(read(&future), Err(PluginError::Incompatible(_))));
 }

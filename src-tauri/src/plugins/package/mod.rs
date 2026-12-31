@@ -4,6 +4,8 @@ mod archive;
 mod extensions;
 mod parameters;
 mod services;
+mod ui;
+mod ui_nodes;
 
 #[cfg(test)]
 mod extension_tests;
@@ -11,6 +13,10 @@ mod extension_tests;
 mod service_tests;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod ui_archive_tests;
+#[cfg(test)]
+mod ui_tests;
 
 use std::collections::HashSet;
 
@@ -19,6 +25,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::plugins::{PluginError, Result};
 
+pub(super) use archive::read_ui_manifest;
 pub use archive::{digest, parse, Package, MAX_PACKAGE_BYTES};
 pub use extensions::{
     HookEvent, HookSpec, PluginTool, ProviderKind, ServiceProvider, FILES_READ, FILES_WRITE,
@@ -26,8 +33,9 @@ pub use extensions::{
 pub(super) use parameters::read as read_unique_value;
 pub(crate) use services::valid_account_header;
 pub use services::{AccountSpec, OAuthSpec, ServiceRoute, Services, SettingField, SettingKind};
+pub use ui::{UiContribution, UiWebPage};
 
-pub const API_VERSION: &str = "2.3.0";
+pub const API_VERSION: &str = "2.4.0";
 pub const HOST_INFO: &str = "host.info";
 pub const MODEL_PROVIDER: &str = "model.provider";
 pub const ACCOUNT_USE: &str = "account.use";
@@ -38,6 +46,8 @@ const NETWORK_ALL: &str = "network:*";
 pub const MAX_BUFFER_BYTES: usize = 1024 * 1024;
 
 const FORMAT_VERSION: u32 = 1;
+const RUNTIME_UI: &str = "ui";
+const RUNTIME_WASM: &str = "wasm32-wasip1";
 const PLATFORMS: &[&str] = &["windows", "android", "macos", "linux", "ios"];
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -61,7 +71,14 @@ pub struct Manifest {
     pub model_provider: Option<ModelProvider>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub services: Option<Services>,
+    // 不把新字段写进旧包的本机清单，保证回退应用后仍能识别。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ui: Vec<UiContribution>,
+    // 轻量界面包没有 WASM。归一化后的本机记录保留零和空串，外部清单在
+    // archive::read_manifest 中按 runtime 区分字段的缺省和显式填写。
+    #[serde(default)]
     pub buffer_bytes: u32,
+    #[serde(default)]
     pub module_sha256: String,
 }
 
@@ -112,6 +129,20 @@ pub(crate) fn identifier(id: &str) -> bool {
         && id.bytes().all(|b| {
             b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'.' | b'_' | b'-')
         })
+}
+
+// 预览原文和媒体提取共用 RFC 6901，校验路径本身，不假设字段或下标存在。
+pub(in crate::plugins) fn valid_pointer(path: &str) -> bool {
+    if !path.is_empty() && !path.starts_with('/') {
+        return false;
+    }
+    let mut bytes = path.bytes();
+    while let Some(ch) = bytes.next() {
+        if ch == b'~' && !matches!(bytes.next(), Some(b'0' | b'1')) {
+            return false;
+        }
+    }
+    true
 }
 
 /// 清单、版本索引和实际发包共用。地址按授权时的原文展示，不能容许 URL
@@ -178,6 +209,52 @@ fn has_visible_text(text: &str) -> bool {
 }
 
 impl Manifest {
+    pub fn is_ui_only(&self) -> bool {
+        self.runtime == RUNTIME_UI
+    }
+
+    fn check_runtime(&self) -> Result<()> {
+        if self.is_ui_only() {
+            if self.ui.is_empty()
+                || !self.actions.is_empty()
+                || self.services.is_some()
+                || self.model_provider.is_some()
+                || self.buffer_bytes != 0
+                || !self.module_sha256.is_empty()
+                || self
+                    .permissions
+                    .required
+                    .iter()
+                    .chain(&self.permissions.optional)
+                    .any(|key| !key.starts_with(ui::UI_PREFIX))
+            {
+                return Err(invalid(
+                    "纯界面插件须提供界面入口，只能声明对应的 ui:<id> 权限，不能包含 WASM 功能",
+                ));
+            }
+            return Ok(());
+        }
+        if self.runtime != RUNTIME_WASM {
+            return Err(incompatible(
+                "此插件需要的运行环境不受支持，请选择 wasm32-wasip1 或 ui 包",
+            ));
+        }
+        if self.module_sha256.len() != 64
+            || !self
+                .module_sha256
+                .bytes()
+                .all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'))
+        {
+            return Err(invalid("插件模块的 SHA-256 需要 64 位小写十六进制摘要"));
+        }
+        if !(1..=MAX_BUFFER_BYTES as u32).contains(&self.buffer_bytes) {
+            return Err(PluginError::Limit(format!(
+                "插件缓冲区必须为 1 至 {MAX_BUFFER_BYTES} 字节"
+            )));
+        }
+        Ok(())
+    }
+
     /// 已安装的包每次也按当前平台和版本检查。不能把保存的可用状态当成授权。
     pub fn check(&self) -> Result<()> {
         self.check_for(Device::CURRENT).map(|_| ())
@@ -220,7 +297,9 @@ impl Manifest {
             Version::parse(&self.version).map_err(|_| invalid("插件版本须使用完整的语义版本号"))?;
         // 索引中的 api 可能宽至 ^2，仍需按实际声明筛掉缺少相应能力的宿主。
         let extensions = self.services.as_ref().filter(|s| s.has_extensions());
-        let minimum = if extensions.is_some() {
+        let minimum = if self.is_ui_only() || !self.ui.is_empty() {
+            Version::new(2, 4, 0)
+        } else if extensions.is_some() {
             Version::new(2, 3, 0)
         } else if self.services.is_some() {
             Version::new(2, 2, 0)
@@ -230,14 +309,7 @@ impl Manifest {
             Version::new(2, 0, 0)
         };
         target.check_versions(&self.api, self.app.as_deref(), minimum)?;
-        if self.module_sha256.len() != 64
-            || !self
-                .module_sha256
-                .bytes()
-                .all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'))
-        {
-            return Err(invalid("插件模块的 SHA-256 需要 64 位小写十六进制摘要"));
-        }
+        self.check_runtime()?;
         let mut platforms = HashSet::new();
         if self.platforms.is_empty()
             || self
@@ -268,9 +340,11 @@ impl Manifest {
             ));
         }
         let (mut ids, mut ops) = (HashSet::new(), HashSet::new());
-        if self.actions.is_empty() && self.model_provider.is_none() && extensions.is_none() {
+        let needs_ui_entry =
+            self.actions.is_empty() && self.model_provider.is_none() && extensions.is_none();
+        if needs_ui_entry && self.ui.is_empty() {
             return Err(invalid(
-                "插件须提供手动操作、模型服务、工具、服务提供方或钩子",
+                "插件须提供手动操作、模型服务、工具、服务提供方、钩子或界面入口",
             ));
         }
         if self.actions.iter().any(|action| {
@@ -299,26 +373,25 @@ impl Manifest {
                 ));
             }
         }
-        if !(1..=MAX_BUFFER_BYTES as u32).contains(&self.buffer_bytes) {
-            return Err(PluginError::Limit(format!(
-                "插件缓冲区必须为 1 至 {MAX_BUFFER_BYTES} 字节"
-            )));
-        }
         self.check_services()?;
         if let Some(services) = extensions {
             services.check_extensions(&self.permissions, &mut ops)?;
         }
+        self.check_ui()?;
 
-        if self.runtime != "wasm32-wasip1" {
-            return Err(incompatible(
-                "此插件需要的运行环境不受支持，请选择 wasm32-wasip1 包",
-            ));
-        }
         if !platforms.contains(target.platform) {
             return Err(incompatible(&format!(
                 "此插件仅支持 {}，请选择适合本机的版本",
                 self.platforms.join("、")
             )));
+        }
+        if needs_ui_entry
+            && !self
+                .ui
+                .iter()
+                .any(|entry| target.supports_permission(&entry.permission(), self))
+        {
+            return Err(incompatible("此插件在当前设备上没有可用的界面入口"));
         }
         if self
             .permissions
@@ -372,6 +445,7 @@ impl Device<'static> {
             extensions::HOOK_ALL,
             FILES_READ,
             FILES_WRITE,
+            ui::UI_ALL,
         ],
     };
 }
@@ -379,6 +453,13 @@ impl Device<'static> {
 impl Device<'_> {
     fn supports_permission(self, key: &str, manifest: &Manifest) -> bool {
         // 旧包可提前列出未知可选权限。宿主升级后不能让它们自动变为可授予。
+        if let Some(id) = key.strip_prefix(ui::UI_PREFIX) {
+            return (self.permissions.contains(&key) || self.permissions.contains(&ui::UI_ALL))
+                && manifest
+                    .ui
+                    .iter()
+                    .any(|entry| entry.id == id && entry.supports(self.platform));
+        }
         if manifest.services.is_none()
             && (matches!(key, ACCOUNT_USE | STORAGE_LOCAL) || key.starts_with(NETWORK_PREFIX))
         {

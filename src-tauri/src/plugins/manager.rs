@@ -7,13 +7,13 @@ use tokio::sync::Semaphore;
 
 use super::execution::{Execution, Idle, Slot, Target, Ticket};
 use super::model::GuestSession;
-use super::package::{self, MAX_BUFFER_BYTES};
+use super::package::{self, Package, MAX_BUFFER_BYTES};
 use super::registry::{Registry, Update};
 use super::runtime::{self, Guest};
 use super::{Change, Installed, PluginError, Preview, Result, RunResult};
 
 /// 一个应用一个管理器。安装包仅本机保存。列表和预检不运行任何插件，
-/// 用户确认启用时试启动一次，直到第一次实际调用才保留可复用的实例。
+/// 带 WASM 的包经用户确认启用时才试启动，纯界面包不初始化任何模块。
 #[derive(Clone)]
 pub struct PluginManager {
     pub(super) registry: Arc<Registry>,
@@ -87,7 +87,9 @@ impl PluginManager {
             ticket.check()?;
             let pkg = package::parse(&bytes)?;
             ticket.check()?;
-            runtime::validate(&pkg.wasm, &pkg.manifest)?;
+            if !pkg.manifest.is_ui_only() {
+                runtime::validate(&pkg.wasm, &pkg.manifest)?;
+            }
             let current = db.inspect_current(&pkg.manifest.id)?;
             let downgrade = current.as_ref().is_some_and(|old| {
                 match (
@@ -131,10 +133,7 @@ impl PluginManager {
             if db.current(id)?.map(|p| p.revision) != expected_revision {
                 return Err(PluginError::Conflict);
             }
-            pkg.manifest.check_grants(&grants)?;
-            ticket.check()?;
-            // 只在确认后试启动。失败不可留下半安装的记录，试运行内存也不复用。
-            Guest::load(&pkg.wasm, &pkg.manifest, &grants, &|| ticket.cancelled())?;
+            check_activation(&pkg, &grants, &ticket)?;
             db.publish(
                 id,
                 expected_revision.as_deref(),
@@ -172,9 +171,7 @@ impl PluginManager {
             ticket.check()?;
             if let Some(_slot) = slot {
                 let pkg = db.package(&id, &revision, change == Change::Rollback)?;
-                pkg.manifest.check_grants(&grants)?;
-                ticket.check()?;
-                Guest::load(&pkg.wasm, &pkg.manifest, &grants, &|| ticket.cancelled())?;
+                check_activation(&pkg, &grants, &ticket)?;
             }
             db.publish(
                 &id,
@@ -187,8 +184,7 @@ impl PluginManager {
         .await
     }
 
-    /// 只有本机用户手动输入的文本会交给插件。调用方选择公开动作名，不能直接
-    /// 指定 WASM 操作码，也不能提供或覆盖授权。此入口不接收 Agent/SSH 上下文。
+    /// 设置页的试运行只接收用户输入的文本，不能指定 WASM 操作码或覆盖授权。
     pub async fn run(
         &self,
         id: String,
@@ -197,10 +193,43 @@ impl PluginManager {
         input: String,
         request_id: String,
     ) -> Result<RunResult> {
+        self.run_action(Target { id, revision }, None, action, input, request_id)
+            .await
+    }
+
+    /// 由宿主界面选中一个入口。它可以引用公开动作，但不能借机调用同包的其他动作。
+    pub async fn run_ui(
+        &self,
+        id: String,
+        revision: String,
+        contribution_id: String,
+        action: String,
+        input: String,
+        request_id: String,
+    ) -> Result<RunResult> {
+        self.run_action(
+            Target { id, revision },
+            Some(contribution_id),
+            action,
+            input,
+            request_id,
+        )
+        .await
+    }
+
+    // 两个入口共用同一串行队列、取消信号、实例和运行预算。必须在登记请求和
+    // 等待空位后检查这次授权，不能先用渲染时的快照验权再另开一次请求。
+    async fn run_action(
+        &self,
+        key: Target,
+        contribution_id: Option<String>,
+        action: String,
+        input: String,
+        request_id: String,
+    ) -> Result<RunResult> {
         if input.len() > MAX_BUFFER_BYTES {
             return Err(PluginError::Limit("输入超过插件接口的最大缓冲区".into()));
         }
-        let key = Target { id, revision };
         let mut ticket = self.execution.start(request_id, Some(key.clone()))?;
         let lane = ticket.serialize().await?;
         let mut slot = ticket.wait(self.execution.reserve(Some(&key))).await?;
@@ -208,6 +237,9 @@ impl PluginManager {
         let target = key.clone();
         let start = Instant::now();
         let current = ticket.wait(blocking(move || enabled(&db, &target))).await?;
+        if let Some(id) = contribution_id {
+            current.check_ui_action(&id, &action)?;
+        }
         let op = current
             .manifest
             .actions
@@ -233,8 +265,14 @@ impl PluginManager {
                 Some(Idle::Manual(guest)) => *guest,
                 Some(Idle::Program(_)) => return Err(PluginError::Conflict),
                 None => {
-                    let pkg = db.package(&key.id, &key.revision, false)?;
+                    // 等待读库时可能刚好停用或换包。本进程已撤销的请求应当显示
+                    // 已取消，只有从未收到撤销信号的旧修订才提示用户重新确认。
+                    let pkg = db.package(&key.id, &key.revision, false);
                     ticket.check()?;
+                    let pkg = pkg?;
+                    if pkg.manifest != current.manifest || pkg.digest != current.digest {
+                        return Err(PluginError::Conflict);
+                    }
                     Guest::load(&pkg.wasm, &pkg.manifest, &current.grants, &|| {
                         ticket.cancelled()
                     })?
@@ -256,6 +294,17 @@ impl PluginManager {
     pub(super) fn counts(&self) -> (usize, usize) {
         self.execution.counts()
     }
+}
+
+/// 安装、重新授权与回退共用。纯界面包同样要校验设备和权限，只有声明了
+/// WASM 运行时才试启动，避免漏掉缺少模块或空模块的损坏包。
+fn check_activation(pkg: &Package, grants: &[String], ticket: &Ticket) -> Result<()> {
+    pkg.manifest.check_grants(grants)?;
+    ticket.check()?;
+    if !pkg.manifest.is_ui_only() {
+        Guest::load(&pkg.wasm, &pkg.manifest, grants, &|| ticket.cancelled())?;
+    }
+    Ok(())
 }
 
 /// 登记撤销目标之后复查，不能让在途请求套用新修订的权限或清单。

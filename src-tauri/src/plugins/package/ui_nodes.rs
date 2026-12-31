@@ -1,0 +1,458 @@
+//! 声明树由宿主渲染。只沿容器的 children 寻找按钮，文本、模板和子位置
+//! 都不能给当前插件增加可调用的操作。安装校验和运行时查找使用同一条遍历路径。
+use std::collections::HashSet;
+
+use serde_json::Value;
+
+use super::{
+    has_visible_text, identifier, invalid, label, safe_text, valid_pointer, Action, Result,
+    UiContribution,
+};
+
+// 清单解析已限制总字节数和 JSON 嵌套层数。这里用显式栈避免占用手机线程栈。
+fn nodes(root: &Value) -> impl Iterator<Item = &Value> {
+    let mut pending = vec![root];
+    std::iter::from_fn(move || {
+        let node = pending.pop()?;
+        if matches!(node["kind"].as_str(), Some("stack" | "row")) {
+            if let Some(children) = node["children"].as_array() {
+                pending.extend(children.iter().rev());
+            }
+        }
+        Some(node)
+    })
+}
+
+pub(super) fn has_action(root: &Value, action: &str) -> bool {
+    nodes(root).any(|node| node["kind"] == "button" && node["action"].as_str() == Some(action))
+}
+
+pub(super) fn check_nodes(c: &UiContribution, kind: &str, actions: &[Action]) -> Result<()> {
+    let page = c.view.is_some() || c.web.is_some();
+    match kind {
+        "entry" if c.inline.is_some() || !page => {
+            return Err(invalid(
+                "此界面位置只支持打开 view 或 web 页面，不能声明 inline",
+            ));
+        }
+        "content" | "label" if c.inline.is_none() => {
+            return Err(invalid("替换或包裹界面时须声明 inline 节点"));
+        }
+        "list" if c.inline.is_none() && !page => {
+            return Err(invalid("界面入口须提供 inline、view 或 web"));
+        }
+        _ => {}
+    }
+
+    if let Some(root) = &c.inline {
+        let tree = check_tree(root, actions, kind == "label")?;
+        if c.mode.as_deref() == Some("wrap") {
+            if tree.content != 1 {
+                return Err(invalid("包裹界面时须在 inline 中用一个 content 保留原内容"));
+            }
+        } else if tree.content != 0 {
+            return Err(invalid("只有包裹界面的 inline 可以使用 content"));
+        }
+        if tree.opens && !page {
+            return Err(invalid("open 按钮须有对应的 view 或 web 页面"));
+        }
+        if page && !tree.opens {
+            return Err(invalid(
+                "请在 inline 中添加 open 按钮，便于在手机和电脑上打开页面",
+            ));
+        }
+        if tree.source && !matches!(c.slot.as_str(), "agent.message.body" | "agent.tool.body") {
+            return Err(invalid("只有消息正文和工具卡片内容的 inline 可使用 source"));
+        }
+    }
+    if let Some(root) = &c.view {
+        let tree = check_tree(root, actions, false)?;
+        if tree.content != 0 || tree.opens || tree.source {
+            return Err(invalid("view 页面不能引用宿主原内容或再次打开自身"));
+        }
+    }
+    Ok(())
+}
+
+#[derive(Default)]
+struct Tree {
+    content: usize,
+    opens: bool,
+    source: bool,
+}
+
+fn text(value: &Value) -> bool {
+    value.as_str().is_some_and(|s| safe_text(s, true))
+}
+
+fn check_tree(root: &Value, actions: &[Action], label_only: bool) -> Result<Tree> {
+    let mut tree = Tree::default();
+    let mut fields = HashSet::new();
+    let mut slots = HashSet::new();
+    for node in nodes(root) {
+        let Some(kind) = node["kind"].as_str() else {
+            return Err(invalid("界面节点必须是带有 kind 的对象"));
+        };
+        if label_only
+            && !matches!(
+                kind,
+                "stack" | "row" | "text" | "title" | "badge" | "code" | "content"
+            )
+        {
+            return Err(invalid(
+                "模型名称只能放文字、布局和原内容，不能添加交互控件",
+            ));
+        }
+        let allowed: &[&str] = match kind {
+            "stack" | "row" => {
+                if node["children"].as_array().is_none_or(Vec::is_empty) {
+                    return Err(invalid("界面布局的 children 须为非空节点数组"));
+                }
+                &["children"]
+            }
+            "title" | "text" | "badge" | "code" => {
+                if !text(&node["text"]) || !node["text"].as_str().is_some_and(has_visible_text) {
+                    return Err(invalid(
+                        "请检查界面文字节点的 text，不能留空或含有方向控制符",
+                    ));
+                }
+                &["text"]
+            }
+            "button" => {
+                if !node["action"]
+                    .as_str()
+                    .is_some_and(|id| actions.iter().any(|a| a.id == id))
+                {
+                    return Err(invalid("界面按钮的 action 须引用本插件已声明的手动操作"));
+                }
+                if !node.get("input").is_none_or(text) {
+                    return Err(invalid("界面按钮的 input 须为文本"));
+                }
+                &["label", "action", "input"]
+            }
+            "input" | "toggle" | "select" => {
+                if !node["id"]
+                    .as_str()
+                    .is_some_and(|id| identifier(id) && fields.insert(id))
+                {
+                    return Err(invalid("请检查表单字段 id，同一表单中的标识不能重复"));
+                }
+                check_field(node, kind)?
+            }
+            "open" => {
+                tree.opens = true;
+                &["label"]
+            }
+            "slot" => {
+                if !node["id"]
+                    .as_str()
+                    .is_some_and(|id| identifier(id) && slots.insert(id))
+                {
+                    return Err(invalid("请检查子位置 id，同一界面中的子位置标识不能重复"));
+                }
+                &["id"]
+            }
+            "content" => {
+                tree.content += 1;
+                &[]
+            }
+            "source" => {
+                tree.source = true;
+                if !node
+                    .get("path")
+                    .is_none_or(|p| p.as_str().is_some_and(valid_pointer))
+                {
+                    return Err(invalid(
+                        "source 的 path 须为 JSON Pointer，非空时以 / 开头，转义用 ~0 或 ~1",
+                    ));
+                }
+                if !node
+                    .get("format")
+                    .is_none_or(|f| matches!(f.as_str(), Some("text" | "code" | "badge")))
+                {
+                    return Err(invalid("source 仅支持 text、code 或 badge 格式"));
+                }
+                &["path", "format"]
+            }
+            "output" => &[],
+            "progress" => {
+                if !node["value"].as_str().is_some_and(label) {
+                    return Err(invalid("进度条的 value 须为非空文本或模板"));
+                }
+                &["label", "value"]
+            }
+            _ => return Err(invalid("此插件界面使用了当前接口不支持的节点")),
+        };
+        if allowed.contains(&"label") && !node["label"].as_str().is_some_and(label) {
+            return Err(invalid("界面控件须有非空的单行 label"));
+        }
+        if node.as_object().is_some_and(|obj| {
+            obj.keys()
+                .any(|key| key != "kind" && !allowed.contains(&key.as_str()))
+        }) {
+            return Err(invalid("界面节点包含不支持的字段，请核对 kind 和对应属性"));
+        }
+    }
+    Ok(tree)
+}
+
+fn check_field(node: &Value, kind: &str) -> Result<&'static [&'static str]> {
+    let initial = node.get("initial");
+    match kind {
+        "input" => {
+            if !initial.is_none_or(text)
+                || !node.get("placeholder").is_none_or(text)
+                || !node.get("multiline").is_none_or(Value::is_boolean)
+            {
+                return Err(invalid("输入框的初值和提示须为文本，multiline 须为布尔值"));
+            }
+            Ok(&["id", "label", "placeholder", "initial", "multiline"])
+        }
+        "toggle" => {
+            if !initial.is_none_or(Value::is_boolean) {
+                return Err(invalid("开关的 initial 须为布尔值"));
+            }
+            Ok(&["id", "label", "initial"])
+        }
+        _ => {
+            let mut options = HashSet::new();
+            if !node["options"].as_array().is_some_and(|items| {
+                !items.is_empty()
+                    && items
+                        .iter()
+                        .all(|v| v.as_str().is_some_and(|s| label(s) && options.insert(s)))
+            }) || !initial.is_none_or(|v| v.as_str().is_some_and(|s| options.contains(s)))
+            {
+                return Err(invalid("下拉框选项须为不重复的非空文字，初值须在选项中"));
+            }
+            Ok(&["id", "label", "options", "initial"])
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::{json, Value};
+
+    use super::super::{
+        parse,
+        tests::{archive, manifest},
+    };
+    use super::has_action;
+
+    fn package_json(slot: &str, mut declaration: Value) -> String {
+        let mut package = serde_json::to_value(manifest()).unwrap();
+        declaration["slot"] = json!(slot);
+        declaration["id"] = json!("demo");
+        declaration["label"] = json!("演示");
+        package["api"] = json!("^2.4");
+        package["permissions"]["required"] = json!(["ui:demo"]);
+        package["ui"] = json!([declaration]);
+        package.to_string()
+    }
+
+    fn accepts(slot: &str, declaration: Value) -> bool {
+        parse(&archive(package_json(slot, declaration).as_bytes())).is_ok()
+    }
+
+    #[test]
+    fn inline_and_view_are_separate_forms_with_scoped_buttons() {
+        let input = json!({"kind":"input","id":"work.topic","label":"主题",
+                           "multiline":true,"initial":"一\n二","placeholder":"写点什么"});
+        let inline = json!({"kind":"row","children":[input,{"kind":"open","label":"展开"}]});
+        let page = json!({"kind":"stack","children":[
+            {"kind":"title","text":"示例"},
+            input,
+            {"kind":"toggle","id":"enabled","label":"记录","initial":false},
+            {"kind":"select","id":"style","label":"样式","options":["大","小"],"initial":"小"},
+            {"kind":"row","children":[
+                {"kind":"button","label":"提交","action":"echo","input":"{{values.work.topic}}"},
+                {"kind":"progress","label":"完成比例","value":"{{result.percent}}"}
+            ]},
+            {"kind":"slot","id":"other"},
+            {"kind":"code","text":"{{output}}"},
+            {"kind":"output"}
+        ]});
+        assert!(accepts(
+            "agent.input.left",
+            json!({"inline":inline,"view":page})
+        ));
+        assert!(has_action(&page, "echo"));
+        assert!(!has_action(&inline, "echo"));
+        assert!(!has_action(&page, "other"));
+        assert!(!has_action(&page, "ech"));
+        // 未识别节点下的伪造按钮，或文字中的同名字段，都不构成操作声明。
+        let hidden = json!({"kind":"text","action":"echo","children":[
+            {"kind":"button","label":"提交","action":"echo"}
+        ]});
+        assert!(!has_action(&hidden, "echo"));
+    }
+
+    #[test]
+    fn wraps_exactly_one_host_node_and_keeps_the_model_button_noninteractive() {
+        let content = json!({"kind":"content"});
+        let text = json!({"kind":"badge","text":"{{context.model}}"});
+        let row = |children: Value| json!({"kind":"row","children":children});
+        let wrap = |inline: Value| json!({"mode":"wrap","inline":inline});
+        let model = "agent.model.label";
+        assert!(accepts(model, wrap(row(json!([text, content])))));
+        assert!(accepts(model, json!({"mode":"replace","inline":text})));
+        assert!(!accepts(model, wrap(text.clone())));
+        assert!(!accepts(model, wrap(row(json!([content, content])))));
+        assert!(!accepts(model, json!({"mode":"replace","inline":content})));
+        assert!(!accepts(model, json!({"mode":"replace","view":text})));
+        let action = json!({"kind":"button","label":"执行","action":"echo"});
+        let action_wrap = wrap(row(json!([content, action])));
+        assert!(accepts("agent.message.body", action_wrap.clone()));
+        assert!(!accepts(model, action_wrap));
+        assert!(!accepts(
+            model,
+            wrap(row(json!([content,{"kind":"slot","id":"x"}])))
+        ));
+    }
+
+    #[test]
+    fn pages_have_an_entry_and_cannot_reopen_themselves() {
+        let text = json!({"kind":"text","text":"示例"});
+        let open = json!({"kind":"open","label":"打开"});
+        let menu = "terminal.menu";
+        let list = "app.status";
+        assert!(accepts(menu, json!({"view":text})));
+        assert!(!accepts(menu, json!({"inline":open,"view":text})));
+        assert!(!accepts(menu, json!({"view":open})));
+        assert!(!accepts(menu, json!({"view":{"kind":"content"}})));
+        assert!(!accepts(list, json!({})));
+        assert!(!accepts(list, json!({"inline":{"kind":"content"}})));
+        assert!(!accepts(list, json!({"inline":open})));
+        assert!(!accepts(list, json!({"inline":text,"view":text})));
+        assert!(!accepts(
+            list,
+            json!({"inline":text,"view":text,"shortcut":"Alt+J"})
+        ));
+        assert!(accepts(
+            list,
+            json!({"inline":open,"view":text,"shortcut":"Alt+J"})
+        ));
+        assert!(accepts(
+            list,
+            json!({"inline":open,"web":{"html":"<b>示例</b>"}})
+        ));
+    }
+
+    #[test]
+    fn local_source_is_only_available_inline_on_message_and_tool_bodies() {
+        let source = json!({"kind":"source","format":"badge","path":"/菜单/0/~01~1"});
+        let replace = |node: Value| json!({"mode":"replace","inline":node});
+        for slot in ["agent.tool.body", "agent.message.body"] {
+            assert!(accepts(slot, replace(source.clone())));
+            assert!(accepts(slot, replace(json!({"kind":"source"}))));
+            assert!(accepts(
+                slot,
+                replace(json!({"kind":"source","path":"","format":"text"}))
+            ));
+            assert!(accepts(
+                slot,
+                replace(json!({"kind":"source","path":"/","format":"code"}))
+            ));
+            assert!(!accepts(
+                slot,
+                json!({
+                    "mode":"replace","inline":{"kind":"open","label":"打开"},
+                    "view":{"kind":"stack","children":[source]}
+                })
+            ));
+        }
+        for slot in ["files.preview", "agent.model.label"] {
+            assert!(!accepts(slot, replace(source.clone())));
+        }
+        for slot in [
+            "app.status",
+            "agent.tool.after",
+            "agent.message.after",
+            "plugin:other:body",
+        ] {
+            assert!(!accepts(slot, json!({"inline":source})));
+        }
+        for path in [
+            json!(null),
+            json!(42),
+            json!("field"),
+            json!("/~"),
+            json!("/x~2y"),
+            json!("#/field"),
+        ] {
+            assert!(!accepts(
+                "agent.tool.body",
+                replace(json!({"kind":"source","path":path}))
+            ));
+        }
+        for node in [
+            json!({"kind":"source","format":"html"}),
+            json!({"kind":"source","format":null}),
+            json!({"kind":"source","action":"echo"}),
+            json!({"kind":"source","children":[{"kind":"button","label":"提交","action":"echo"}]}),
+        ] {
+            assert!(!has_action(&node, "echo"));
+            assert!(!accepts("agent.tool.body", replace(node)));
+        }
+    }
+
+    #[test]
+    fn rejects_ambiguous_or_malformed_nested_fields() {
+        let select = |options: Value| {
+            json!({"kind":"select","label":"选择","id":"name",
+            "options":options,"initial":"一"})
+        };
+        for node in [
+            json!(null),
+            json!(["badge", "演示"]),
+            json!({"kind":"row","children":[]}),
+            json!({"kind":"stack","children":{}}),
+            json!({"kind":"unknown"}),
+            json!({"kind":"text","text":"\u{200b}"}),
+            json!({"kind":"output","html":"额外字段"}),
+            json!({"kind":"progress","label":"进度","value":20}),
+            json!({"kind":"button","label":"确定","action":"unknown"}),
+            json!({"kind":"button","label":"确定","action":"echo","input":null}),
+            json!({"kind":"button","label":"确定\n取消","action":"echo"}),
+            json!({"kind":"toggle","label":"是否","id":"yes","initial":1}),
+            json!({"kind":"input","label":"输入","id":"__proto__"}),
+            json!({"kind":"input","label":"输入","id":"name","multiline":"true"}),
+            json!({"kind":"input","label":"输入","id":"name","placeholder":null}),
+            select(json!([])),
+            select(json!(["一", "一"])),
+            select(json!(["二"])),
+            json!({"kind":"row","children":[
+                {"kind":"slot","id":"tools"},{"kind":"slot","id":"tools"}]}),
+            json!({"kind":"stack","children":[
+                {"kind":"input","id":"name","label":"输入"},
+                {"kind":"row","children":[{"kind":"toggle","id":"name","label":"是否"}]}]}),
+        ] {
+            let view = json!({"kind":"row","children":[node]});
+            assert!(!accepts("app.workspace", json!({"view":view})), "{node}");
+        }
+    }
+
+    #[test]
+    fn raw_json_cannot_hide_an_earlier_action_or_exceed_the_parser_depth() {
+        let package = package_json(
+            "app.workspace",
+            json!({"view":{"kind":"button","label":"提交","action":"echo"}}),
+        );
+        assert!(parse(&archive(package.as_bytes())).is_ok());
+        let duplicate =
+            package.replace(r#""action":"echo""#, r#""action":"hidden","action":"echo""#);
+        assert!(parse(&archive(duplicate.as_bytes())).is_err());
+        let template = package_json("app.workspace", json!({"view":"tree"}));
+        let too_deep = template.replace(
+            r#""tree""#,
+            &format!(
+                "{}{}{}",
+                r#"{"kind":"stack","children":["#.repeat(128),
+                r#"{"kind":"output"}"#,
+                "]}".repeat(128)
+            ),
+        );
+        assert!(parse(&archive(too_deep.as_bytes())).is_err());
+    }
+}

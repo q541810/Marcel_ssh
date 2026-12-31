@@ -16,6 +16,7 @@ mod package;
 mod registry;
 mod runtime;
 mod storage;
+mod ui;
 mod workflow;
 
 pub use artifacts::{PluginArtifact, PluginFile, MAX_PLUGIN_FILE_BYTES};
@@ -34,9 +35,10 @@ pub(crate) use package::{
 pub use package::{
     AccountSpec, Action, Device, HookEvent, HookSpec, Manifest, ModelAuth, ModelProvider,
     OAuthSpec, Permissions, PluginTool, ProviderKind, Release, ServiceProvider, ServiceRoute,
-    Services, SettingField, SettingKind, ACCOUNT_USE, FILES_READ, FILES_WRITE, MAX_PACKAGE_BYTES,
-    MODEL_PROVIDER, STORAGE_LOCAL,
+    Services, SettingField, SettingKind, UiContribution, UiWebPage, ACCOUNT_USE, FILES_READ,
+    FILES_WRITE, MAX_PACKAGE_BYTES, MODEL_PROVIDER, STORAGE_LOCAL,
 };
+pub use ui::UiRegistration;
 pub(crate) use workflow::plugin_http_client;
 
 use serde::{Deserialize, Serialize};

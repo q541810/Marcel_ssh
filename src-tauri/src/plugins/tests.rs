@@ -7,6 +7,8 @@ mod extension_examples;
 mod extension_sessions;
 mod model_sessions;
 mod service_sessions;
+mod ui_only;
+mod ui_sessions;
 
 fn request() -> String {
     Uuid::new_v4().to_string()

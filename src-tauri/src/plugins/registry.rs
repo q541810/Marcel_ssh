@@ -1,5 +1,5 @@
-//! 当前包、上一包、清单与授权同事务切换。清单在列表里单独读取，不为打开
-//! 设置页解压所有包。只有冷加载和切换版本才读取包体并重新核验。
+//! 当前包、上一包、清单与授权同事务切换。设置列表单独读取清单，向宿主发布
+//! 界面时核对包和清单，但不解压 WASM。冷加载和切换版本时完整验包。
 use std::fs::{File, TryLockError};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -120,7 +120,7 @@ impl Registry {
         self.cleanup_accounts_locked();
     }
 
-    // 调用方已在阻塞线程。启动、SSH、无头 MCP 都不需要打开插件库。
+    // 调用方已在阻塞线程。仅启动 SSH、无头 MCP 不需要打开插件库。
     pub(super) fn with_db<T>(&self, f: impl FnOnce(&mut Connection) -> Result<T>) -> Result<T> {
         let mut guard = self.db.lock();
         if guard.is_none() {
@@ -207,6 +207,38 @@ impl Registry {
             let bindings = bindings::all(&tx, Some(&items))?;
             tx.commit()?;
             Ok((items, bindings))
+        })
+    }
+
+    /// 主界面启动与插件授权变化时读取。未装过插件的设备不建库，不为界面
+    /// 触发凭据探测或清理，也不解压或初始化任何 WASM 模块。
+    pub(super) fn ui_snapshot(&self) -> Result<Vec<super::UiRegistration>> {
+        if !self.path.try_exists().map_err(|_| PluginError::Storage)? {
+            return Ok(Vec::new());
+        }
+        self.with_db(|db| {
+            let tx = db.transaction()?;
+            let mut entries = Vec::new();
+            {
+                let mut stmt = tx.prepare(&format!("{SUMMARY} WHERE enabled=1 ORDER BY id"))?;
+                let mut rows = stmt.query([])?;
+                while let Some(row) = rows.next()? {
+                    // 某一行的损坏字段不影响其余插件；数据库本身的读取错误照常上报。
+                    let Ok(mut item) = summary(row) else {
+                        continue;
+                    };
+                    if item.granted_ui().next().is_none() {
+                        continue;
+                    }
+                    // 服务记录损坏时与管理页一致，停止显示相关入口，等待重新授权。
+                    storage::populate(&tx, &mut item, false)?;
+                    if item.problem.is_none() && ui_archive_matches(&tx, &item)? {
+                        entries.extend(item.ui_registrations());
+                    }
+                }
+            }
+            tx.commit()?;
+            Ok(entries)
         })
     }
 
@@ -422,6 +454,26 @@ impl Registry {
     }
 }
 
+/// 界面声明可能包含脚本。仅检查库内清单的结构不足以确认它来自已安装的包。
+/// 同一读事务逐包借用 SQLite 的字节，核对整包摘要，仅解压根目录清单。
+fn ui_archive_matches(db: &Connection, item: &Installed) -> Result<bool> {
+    let matches = db
+        .query_row(
+            "SELECT archive FROM plugins WHERE id=?1 AND revision=?2 AND length(archive)<=?3",
+            params![item.manifest.id, item.revision, MAX_PACKAGE_BYTES],
+            |row| {
+                let rusqlite::types::ValueRef::Blob(bytes) = row.get_ref(0)? else {
+                    return Ok(false);
+                };
+                Ok(package::digest(bytes) == item.digest
+                    && package::read_ui_manifest(bytes)
+                        .is_ok_and(|manifest| manifest == item.manifest))
+            },
+        )
+        .optional()?;
+    Ok(matches.unwrap_or(false))
+}
+
 fn encode(value: &impl serde::Serialize) -> Result<String> {
     serde_json::to_string(value).map_err(|_| PluginError::Storage)
 }
@@ -565,6 +617,7 @@ fn unavailable(id: String) -> Manifest {
         actions: vec![],
         model_provider: None,
         services: None,
+        ui: vec![],
         buffer_bytes: 0,
         module_sha256: String::new(),
     }

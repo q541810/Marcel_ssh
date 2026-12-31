@@ -297,7 +297,7 @@ fn download_filters_extensions_by_platform_api_fields_and_required_permissions()
     malformed.version = "4.0.0".into();
     malformed.services.as_mut().unwrap().tools[0].parameters["unknown"] = json!(true);
     let mut future = mobile.clone();
-    future.api = "^2.4".into();
+    future.api = "^999.0".into();
     future.version = "5.0.0".into();
     let releases = [&old, &modern, &mobile, &malformed, &future].map(|manifest| Release {
         manifest,
@@ -346,7 +346,7 @@ fn download_filters_extensions_by_platform_api_fields_and_required_permissions()
         );
     }
     let mut future = bundle();
-    future["api"] = json!("^2.4");
+    future["api"] = json!("^999.0");
     future["services"]["unknown"] = json!(true);
     assert!(matches!(read(&future), Err(PluginError::Incompatible(_))));
 }

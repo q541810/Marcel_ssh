@@ -24,7 +24,7 @@ pub(super) fn manifest() -> Manifest {
     .unwrap()
 }
 
-fn zip(entries: &[(&str, &[u8])], method: CompressionMethod) -> Vec<u8> {
+pub(super) fn zip(entries: &[(&str, &[u8])], method: CompressionMethod) -> Vec<u8> {
     let mut writer = ZipWriter::new(Cursor::new(Vec::new()));
     writer.set_comment("插件".to_string());
     let options = SimpleFileOptions::default().compression_method(method);

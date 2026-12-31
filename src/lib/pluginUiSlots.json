@@ -1,0 +1,20 @@
+{
+  "agent.input.left": {"label":"输入框左侧","kind":"list","keyed":false},
+  "agent.input.right": {"label":"输入框右侧","kind":"list","keyed":false},
+  "agent.model.label": {"label":"模型选择器名称","kind":"label","keyed":false},
+  "agent.message.after": {"label":"消息尾部","kind":"list","keyed":true},
+  "agent.message.body": {"label":"消息正文","kind":"content","keyed":true},
+  "agent.tool.after": {"label":"工具卡片尾部","kind":"list","keyed":true},
+  "agent.tool.body": {"label":"工具卡片内容","kind":"content","keyed":true},
+  "terminal.toolbar": {"label":"终端工具栏","kind":"list","keyed":false},
+  "terminal.tab": {"label":"终端标签","kind":"entry","keyed":false},
+  "terminal.menu": {"label":"终端操作菜单","kind":"entry","keyed":false},
+  "files.menu": {"label":"文件操作菜单","kind":"entry","keyed":true},
+  "files.preview": {"label":"文件预览","kind":"content","keyed":true},
+  "settings.page": {"label":"设置页","kind":"entry","keyed":false},
+  "app.sidebar": {"label":"侧边栏","kind":"entry","keyed":false},
+  "app.status": {"label":"状态栏","kind":"list","keyed":false},
+  "app.workspace": {"label":"工作台","kind":"entry","keyed":false},
+  "app.floating": {"label":"浮动入口","kind":"entry","keyed":false},
+  "app.command": {"label":"命令面板","kind":"entry","keyed":false}
+}

@@ -1,5 +1,5 @@
 //! 本机文件选择器 → Rust 检查 → 展示清单 → 重读并核对 → 试启动 → 原子安装。
-//! 只返回清单和手动试运行的文本，不把可执行字节、路径或系统凭据传给插件。
+//! 常驻界面只拿到已授权的入口和操作结果，不把 WASM 字节、路径或系统凭据交给界面。
 use tauri::{AppHandle, State};
 use tauri_plugin_opener::OpenerExt;
 use tokio::io::{AsyncRead, AsyncReadExt};
@@ -7,7 +7,7 @@ use tokio::io::{AsyncRead, AsyncReadExt};
 use crate::error::AppError;
 use crate::plugins::{
     Change, ExtensionTarget, Installed, PluginError, PluginManager, Preview, ProviderBinding,
-    ProviderKind, RunResult, ServiceChange, MAX_PACKAGE_BYTES,
+    ProviderKind, RunResult, ServiceChange, ServiceState, UiRegistration, MAX_PACKAGE_BYTES,
 };
 use crate::util::{is_content_uri, open_content_uri_file, validate_local_path, ContentOpenMode};
 
@@ -72,6 +72,31 @@ async fn read_package<R: tauri::Runtime>(
 #[tauri::command]
 pub async fn plugin_list(manager: State<'_, PluginManager>) -> Result<Vec<Installed>, AppError> {
     Ok(manager.list().await?)
+}
+
+#[tauri::command]
+pub async fn plugin_ui_list(
+    manager: State<'_, PluginManager>,
+) -> Result<Vec<UiRegistration>, AppError> {
+    let mut entries = manager.ui_list().await?;
+    // 只把发给渲染器的工具匹配键换成 Agent 实际使用的名称，清单与授权页保留
+    // 作者填写的稳定标识。名称匹配不赋予调用该工具或读取其参数、结果的权限。
+    for entry in &mut entries {
+        let ui = &mut entry.contribution;
+        if let Some((plugin, tool)) = ui.plugin_tool_key() {
+            ui.key = Some(crate::agent::tools::plugin::plugin_tool_name(plugin, tool));
+        }
+    }
+    Ok(entries)
+}
+
+#[tauri::command]
+pub async fn plugin_ui_service_state(
+    manager: State<'_, PluginManager>,
+    id: String,
+    revision: String,
+) -> Result<ServiceState, AppError> {
+    Ok(manager.ui_service_state(id, revision).await?)
 }
 
 #[tauri::command]
@@ -203,6 +228,21 @@ pub async fn plugin_run(
 }
 
 #[tauri::command]
+pub async fn plugin_ui_run(
+    manager: State<'_, PluginManager>,
+    id: String,
+    revision: String,
+    contribution_id: String,
+    action: String,
+    input: String,
+    request_id: String,
+) -> Result<RunResult, AppError> {
+    Ok(manager
+        .run_ui(id, revision, contribution_id, action, input, request_id)
+        .await?)
+}
+
+#[tauri::command]
 pub fn plugin_cancel(manager: State<'_, PluginManager>, request_id: String) -> bool {
     manager.cancel(&request_id)
 }
@@ -280,11 +320,20 @@ mod ipc_tests {
     fn local_zip_through_tauri_enforces_grant_and_revision() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("环境 插件.marcel-plugin");
-        fixture(&path, |_| {});
+        let tool_key = "plugin:sample.studio:count";
+        fixture(&path, |manifest| {
+            manifest["api"] = json!("^2.4");
+            manifest["permissions"]["optional"] = json!(["ui:details"]);
+            manifest["ui"] = json!([{
+                "slot":"agent.tool.after","key":tool_key,"id":"details","label":"查看详情",
+                "view":{"kind":"button","label":"查看环境","action":"info"}
+            }]);
+        });
         let app = mock_builder()
             .manage(PluginManager::new(dir.path()))
             .invoke_handler(tauri::generate_handler![
                 plugin_list,
+                plugin_ui_list,
                 plugin_inspect,
                 plugin_install,
                 plugin_change,
@@ -292,6 +341,7 @@ mod ipc_tests {
                 plugin_configure,
                 plugin_login,
                 plugin_run,
+                plugin_ui_run,
                 plugin_cancel
             ])
             .build(mock_context(noop_assets()))
@@ -321,7 +371,7 @@ mod ipc_tests {
             "expectedRevision":null,"grants":[]});
         assert!(call("plugin_install", install.clone()).is_err());
         assert_eq!(call("plugin_list", json!({})).unwrap(), json!([]));
-        install["grants"] = json!(["host.info"]);
+        install["grants"] = json!(["host.info", "ui:details"]);
         let entry = call("plugin_install", install.clone()).unwrap();
         assert_eq!(entry["needsRegrant"], false);
         assert_eq!(entry["hasModelKey"], false);
@@ -342,6 +392,21 @@ mod ipc_tests {
         let info: Value = serde_json::from_str(result["output"].as_str().unwrap()).unwrap();
         assert_eq!(info["platform"], std::env::consts::OS);
         assert_eq!(result["memoryBytes"], 65536);
+        let ui = call("plugin_ui_list", json!({})).unwrap();
+        assert_eq!(ui.as_array().unwrap().len(), 1);
+        assert_eq!(ui[0]["pluginId"], "env.test");
+        assert_eq!(ui[0]["pluginName"], "权限探针");
+        assert_eq!(ui[0]["revision"], entry["revision"]);
+        assert_eq!(entry["manifest"]["ui"][0]["key"], tool_key);
+        assert_eq!(
+            ui[0]["contribution"]["key"],
+            crate::agent::tools::plugin::plugin_tool_name("sample.studio", "count")
+        );
+        assert!(call("plugin_ui_run", run.clone()).is_err());
+        let mut ui_run = run.clone();
+        ui_run["contributionId"] = json!("details");
+        let invoked = call("plugin_ui_run", ui_run.clone()).unwrap();
+        assert_eq!(invoked["output"], result["output"]);
         assert_eq!(
             call("plugin_cancel", json!({"requestId":"run"})).unwrap(),
             false
@@ -353,6 +418,11 @@ mod ipc_tests {
         )
         .unwrap();
         assert_eq!(disabled["grants"], json!([]));
+        assert_eq!(call("plugin_ui_list", json!({})).unwrap(), json!([]));
+        assert_eq!(
+            call("plugin_ui_run", ui_run).unwrap_err()["kind"],
+            "PluginConflict"
+        );
         assert_eq!(
             call("plugin_run", run).unwrap_err()["kind"],
             "PluginConflict"

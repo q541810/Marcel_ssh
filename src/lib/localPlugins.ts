@@ -2,6 +2,7 @@ import { invoke } from '@tauri-apps/api/core';
 import { open } from '@tauri-apps/plugin-dialog';
 import { parseAppError } from './errors';
 import { withForegroundKeepAlive } from './mobileBridge';
+import type { UiContribution, UiRegistration } from './pluginUi';
 
 export const MODEL_PROVIDER_PERMISSION = 'model.provider';
 export const MODEL_KEY_UNAVAILABLE = '暂时无法读取插件密钥';
@@ -130,6 +131,7 @@ export interface PluginManifest {
   platforms: string[];
   permissions: { required: string[]; optional: string[] };
   actions: { id: string; name: string; op: number }[];
+  ui?: UiContribution[];
   modelProvider?: PluginModelProvider | null;
   services?: Services | null;
   bufferBytes: number;
@@ -242,6 +244,40 @@ export interface PluginResult {
 }
 
 export const listPlugins = () => invoke<InstalledPlugin[]>('plugin_list');
+
+/** 常驻界面只需要授权后的入口。此处不取完整清单、账号、设置或密钥状态。 */
+export const listPluginUi = () => invoke<UiRegistration[]>('plugin_ui_list');
+
+type UiTarget = { id: string; revision: string };
+
+// 只通知当前可见的插件设置区。操作可能已提交多步中的一部分，即使最终失败或取消。
+// 不广播插件清单变化，避免一次按钮点击触发其他界面重读密钥、重建入口。
+const uiActions = new EventTarget();
+
+export function subscribePluginUiActions(listener: (target: UiTarget) => void) {
+  const handle = (event: Event) => listener((event as CustomEvent<UiTarget>).detail);
+  uiActions.addEventListener('settled', handle);
+  return () => uiActions.removeEventListener('settled', handle);
+}
+
+export const pluginUiServiceState = ({ id, revision }: UiTarget) =>
+  invoke<ServiceState>('plugin_ui_service_state', { id, revision });
+
+export async function runPluginUi(
+  entry: UiRegistration,
+  action: string,
+  input: string,
+  requestId: string,
+) {
+  const target = { id: entry.pluginId, revision: entry.revision };
+  try {
+    return await invoke<PluginResult>('plugin_ui_run', {
+      ...target, contributionId: entry.contribution.id, action, input, requestId,
+    });
+  } finally {
+    uiActions.dispatchEvent(new CustomEvent('settled', { detail: target }));
+  }
+}
 
 // 桌面搜索可能在一轮渲染中同时打开记忆与插件设置。只合并这一轮的读取，
 // 下一次刷新即使上个请求未返回也必须读新清单，避免复用已撤销的授权。
