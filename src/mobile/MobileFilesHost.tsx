@@ -4,7 +4,6 @@ import { TransferCenterButton } from './MobileTransferCenter';
 import { useFileRefresh } from './useFileRefresh';
 import { useLinuxStore, availableLinux, linuxReconnectIssue } from '@/stores/linuxStore';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { open } from '@tauri-apps/plugin-dialog';
 import { writeText } from '@tauri-apps/plugin-clipboard-manager';
 import { copyText } from '@/lib/copyText';
 import { ArrowLeft, Loader2, MoreVertical, Eye, EyeOff, RefreshCw, Plus as AddFileIcon, Upload as UploadIcon, ListChecks } from 'lucide-react';
@@ -28,10 +27,8 @@ import { useTransferStore, selectActiveOf } from '@/stores/transferStore';
 import { cancelTransfer } from '@/stores/transferScheduler';
 import { archiveStem, isArchiveFile } from '@/lib/constants';
 import {
-  isContentUri,
   sftpExtractArchive,
   sftpListDir,
-  sftpLocalFileName,
   sftpMkdir,
   sftpRemove,
   sftpRemoveViaShell,
@@ -47,6 +44,8 @@ import { decideOpen, type OpenIntent } from '@/lib/sftpFileOpen';
 import { openLinuxFile } from './openLinuxFile';
 import FileEntryRows, { type FileEntryRowsHandle } from '@/components/sftp/FileEntryRows';
 import { SftpPluginMenu } from '@/components/sftp/SftpPluginSlots';
+import { useSftpPluginHost } from '@/components/sftp/useSftpPluginHost';
+import { selectUploadFile } from '@/components/sftp/selectUploadFile';
 import { cdInTerminal } from '@/stores/fileNav';
 import { useFileNavStore } from '@/stores/fileNavStore';
 import { useConnectionStore } from '@/stores/connectionStore';
@@ -57,7 +56,6 @@ import { resolveHomeFallback } from '@/lib/sftpHomeFallback';
 import { requestMobileTab, type MobileTabId } from '@/lib/mobileTabs';
 import { useSessionStore } from '@/stores/sessionStore';
 import { useSettingsStore } from '@/stores/settingsStore';
-import { withForegroundKeepAlive } from '@/lib/mobileBridge';
 import {
   batchDeleteProgressText,
   canOpenEntry,
@@ -682,28 +680,9 @@ export default function MobileFilesHost({
         await startDownload(download, joinRemotePath(dir, download.name), undefined, selection);
         return;
       }
-      const filePaths =
-        selection?.path ??
-        (await withForegroundKeepAlive(keepAliveEnabled, () =>
-          open({ multiple: false, title: '选择文件' }),
-        ));
-      if (!filePaths) return;
-      const localPath = Array.isArray(filePaths) ? filePaths[0] : filePaths;
-      const fileName =
-        selection?.name ??
-        (isContentUri(localPath)
-          ? await sftpLocalFileName(localPath)
-          : localPath.split(/[/\\]/).pop() || 'upload');
-      if (
-        !fileName ||
-        /[/\\]/.test(fileName) ||
-        fileName.includes('\0') ||
-        fileName === '.' ||
-        fileName === '..'
-      ) {
-        setError('文件名包含无效字符，请重命名后再试');
-        return;
-      }
+      const picked = await selectUploadFile(keepAliveEnabled, selection);
+      if (!picked) return;
+      const { localPath, fileName } = picked;
       uploadFile(
         localPath,
         fileName,
@@ -899,6 +878,15 @@ export default function MobileFilesHost({
     </div>
   ) : null;
 
+  const filePlugins = useSftpPluginHost({
+    sessionId, currentPath, visible: visible && pathReady && emptyReason === 'ready',
+    entries, loadedPath, previewFile, editorOpen: !!editorFile,
+    startDownload, uploadFile, keepAliveEnabled,
+    openFile: (file) => {
+      setActionOpen(false);
+      openFileByPath(file.path, file);
+    },
+  });
   const editor = activeSession && editorFile && (
     <MobileFileEditor
       open={!!editorFile}
@@ -1317,6 +1305,7 @@ export default function MobileFilesHost({
               <SftpPluginMenu
                 entry={soleSelected}
                 variant="selection"
+                host={filePlugins.forEntry(soleSelected)}
                 onClose={exitSelectMode}
                 onMore={() => showActions(soleSelected)}
               />
@@ -1423,7 +1412,8 @@ export default function MobileFilesHost({
       >
         {actionEntry && (
           <div className="flex flex-col gap-2 px-4 pb-4">
-            <SftpPluginMenu key={actionEntry.name} entry={actionEntry} variant="sheet" onClose={() => setActionOpen(false)} />
+            <SftpPluginMenu key={actionEntry.name} entry={actionEntry} variant="sheet"
+              host={actionOpen ? filePlugins.forEntry(actionEntry) : undefined} onClose={() => setActionOpen(false)} />
             {actionDecision?.kind === 'refuse' ? (
               <p className="px-1 text-meta text-fg-secondary">{actionDecision.message}</p>
             ) : (
@@ -1852,11 +1842,15 @@ export default function MobileFilesHost({
         <MobileImageViewer
           key={`${sessionId}:${previewFile.path}`}
           open={!!previewFile}
+          fileHost={filePlugins.forPreview}
           source={{ kind: 'sftp', sessionId, filePath: previewFile.path }}
           fileName={previewFile.name}
           fileSize={previewFile.size}
           onClose={() => setPreviewFile(null)}
-          onCloseStart={handleViewerCloseStart}
+          onCloseStart={() => {
+            filePlugins.closePreview();
+            handleViewerCloseStart();
+          }}
         />
       )}
     </div>

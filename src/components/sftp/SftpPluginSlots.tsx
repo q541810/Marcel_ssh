@@ -4,11 +4,13 @@ import { PluginSlot } from '@/components/plugins/PluginSlot';
 import { usePluginEntries } from '@/components/plugins/pluginUiRuntime';
 import { formatSize } from '@/lib/sftp-helpers';
 import { decideOpen } from '@/lib/sftpFileOpen';
+import type { PluginHost } from '@/lib/pluginHost';
 import type { SftpFileEntry } from '@/lib/types';
 import { filePluginInfo } from './fileActionModel';
 
 type MenuProps = {
   entry: SftpFileEntry;
+  host?: PluginHost;
   onClose: () => void;
 } & (
   | { variant: 'desktop' | 'sheet' }
@@ -17,11 +19,11 @@ type MenuProps = {
 
 /** 只在单项操作处挂载，列表滚动时每一行无需订阅插件变化。 */
 export function SftpPluginMenu(props: MenuProps) {
-  const { entry, onClose, variant } = props;
+  const { entry, onClose, variant, host } = props;
   const info = filePluginInfo(entry.name, entry.is_dir, entry.size);
   const { slotKey, context } = info;
-  const actions = usePluginEntries('files.menu', slotKey, context);
-  const previews = usePluginEntries('files.preview', slotKey, context);
+  const actions = usePluginEntries('files.menu', slotKey, context, host);
+  const previews = usePluginEntries('files.preview', slotKey, context, host);
   // 图片使用实际的预览画布。其他文件只展示信息，不接管编辑器，也不在打开菜单时读文件。
   const showInfo = previews.length > 0 && (entry.is_dir || decideOpen(entry.name, entry.size).kind !== 'preview');
   if (!actions.length && !showInfo) return null;
@@ -62,7 +64,7 @@ export function SftpPluginMenu(props: MenuProps) {
             <span className="shrink-0">文件信息预览</span>
             {wrapperNames && <span className="truncate">· {wrapperNames}</span>}
           </div>
-          <PluginSlot name="files.preview" {...info}>
+          <PluginSlot name="files.preview" {...info} host={host}>
             <span>
               {entry.is_dir ? '文件夹' : slotKey ? `.${slotKey}` : '无扩展名'}
               {typeof context.size === 'number' && ` · ${formatSize(context.size)}`}
@@ -95,12 +97,14 @@ export function SftpPluginMenu(props: MenuProps) {
 /** Agent 本地附件也复用图片查看器，但不属于文件管理器，不能挂载 SFTP 插件。 */
 export function SftpImagePreviewSlot({
   sftp,
+  host,
   fileName,
   fileSize,
   mobileControls = false,
   children,
 }: {
   sftp: boolean;
+  host?: PluginHost;
   fileName: string;
   fileSize?: number;
   mobileControls?: boolean;
@@ -115,6 +119,7 @@ export function SftpImagePreviewSlot({
   return (
     <PluginSlot
       name="files.preview"
+      host={host}
       {...info}
       className={`overflow-auto bg-surface text-fg [&_[data-image-canvas]]:min-h-[min(36vh,12rem)] [&_[data-image-canvas]]:min-w-[min(36vw,12rem)] ${
         mobileControls ? 'mobile-image-plugin-frame' : ''

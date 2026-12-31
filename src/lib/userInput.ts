@@ -1,16 +1,35 @@
 import type { AgentMode, UserInputMetadata, UserReplyRef, UserSkillRef, UserTextAttachment } from './types';
-import { wrapTextAttachment } from './attachmentAttach';
 import { isAbsoluteLocalPath } from './fileLink';
+
+const sectionPrefixes = {
+  attachment: '===== 文件名: ',
+  file: '===== 本机文件（仅路径）: ',
+  directory: '===== 本机文件夹（仅路径）: ',
+  skill: '===== 用户指定使用的 Skill: ',
+  image: '[image] 图片 ',
+  reply: '（这是对你刚才放的建议卡片「',
+};
+const markers = Object.values(sectionPrefixes);
+
+/** 仅检查无元数据的历史消息能否当作纯正文分享。绝不按标记拆分正文或恢复附件。 */
+export function hasUserInputSection(content: string): boolean {
+  return markers.some((prefix) => content.startsWith(prefix) || content.includes('\n' + prefix));
+}
+
+/** 旧版会把这一段直接拼到输入框里，没有独立的附件元数据。 */
+export function wrapTextAttachment(name: string, content: string): string {
+  return `\n\n${sectionPrefixes.attachment}${name} =====\n${content}`;
+}
 
 /** 手动引用的 skill 在模型输入里的包裹形式（与文本附件同为「正文之后的段落」）。 */
 export function wrapSkillRef(name: string, content: string): string {
-  return `\n\n===== 用户指定使用的 Skill: ${name} =====\n${content}`;
+  return `\n\n${sectionPrefixes.skill}${name} =====\n${content}`;
 }
 
 /** 回信给模型看的开头：交代这是对哪张建议卡片的回复（模型不一定还记得自己问了什么）。 */
 export function wrapReplyNote(question: string, switchedTo?: AgentMode): string {
   const switched = switchedTo ? `；用户点选时已把运行模式切换为 ${MODE_NAMES[switchedTo]} 模式` : '';
-  return `（这是对你刚才放的建议卡片「${question}」的回复${switched}）
+  return `${sectionPrefixes.reply}${question}」的回复${switched}）
 `;
 }
 
@@ -22,12 +41,12 @@ export function composeUserInput(input: UserInputMetadata): string {
     + input.text
     + input.textAttachments
       .map((file) => file.localKind
-        ? `\n\n===== 本机${file.localKind === 'directory' ? '文件夹' : '文件'}（仅路径）: ${file.name} =====\n${file.content}`
+        ? `\n\n${sectionPrefixes[file.localKind]}${file.name} =====\n${file.content}`
         : wrapTextAttachment(file.name, file.content))
       .join('')
     // [image] 与请求层的占位符一致。每张图占一个编号，截图也不挤占下一张图的路径。
     + (input.imageOriginalPaths ?? [])
-      .map((path, index) => `\n\n[image] 图片 ${index + 1}：${path ? `本机原始路径：${path}` : '无本机路径'}`)
+      .map((path, index) => `\n\n${sectionPrefixes.image}${index + 1}：${path ? `本机原始路径：${path}` : '无本机路径'}`)
       .join('')
     + (input.skills ?? [])
       .map((skill) => wrapSkillRef(skill.name, skill.content))

@@ -32,6 +32,8 @@ interface Props {
   withSummary?: (plugin: InstalledPlugin) => InstalledPlugin;
   onConflict?: (message: string) => void;
   onBinding?: (binding: ProviderBinding | null) => void;
+  /** 与选择器共享同次读取的授权信息，避免单独查清单时撞上切换或换包。 */
+  onResolved?: (binding: ProviderBinding | null, plugin?: InstalledPlugin, error?: string) => void;
 }
 
 interface Snapshot {
@@ -51,7 +53,7 @@ function ProviderAccess({ kind, plugin }: { kind: ProviderKind; plugin: Installe
       <p className="text-fg">
         <bdi>{plugin.manifest.name}</bdi> · <bdi>{plugin.manifest.id}</bdi> · {plugin.manifest.version}
       </p>
-      <p><ProviderDisclosure kind={kind} /></p>
+      <p><ProviderDisclosure kind={kind} grants={plugin.grants} /></p>
       {kind === 'imageGeneration' && (
         <>
           {plugin.grants.includes(FILES_READ) && <p>可读取你为本次调用手选的文件。{!!routes.length && '文件内容可能上传到以下服务。'}</p>}
@@ -232,7 +234,7 @@ function ProviderRow({ binding, plugins, Picker, disabled, showLabel, draft, set
 
 /** 插件页和独立记忆设置共用。仅在用户确认后提交绑定，绝不按候选顺序自动选择。 */
 export function PluginProviderPicker({
-  Picker, kind, active = true, disabled, plugins, onConflict, onBinding, withSummary,
+  Picker, kind, active = true, disabled, plugins, onConflict, onBinding, onResolved, withSummary,
 }: Props) {
   const [snapshot, setSnapshot] = useState<Snapshot | null>(null);
   const [draft, setDraft] = useState<{ kind: ProviderKind; target: InstalledPlugin | null } | null>(null);
@@ -283,6 +285,14 @@ export function PluginProviderPicker({
 
   const selected = active && snapshot?.bindings.find((row) => row.kind === kind);
   useEffect(() => { onBinding?.(selected || null); }, [selected, onBinding]);
+  useEffect(() => () => onResolved?.(null), [onResolved]);
+  useEffect(() => {
+    if (!onResolved) return;
+    const plugin = selected && selected.pluginId ? snapshot?.plugins.find((item) =>
+      item.manifest.id === selected.pluginId && item.revision === selected.revision &&
+      canProvide(item, selected.kind)) : undefined;
+    onResolved(selected || null, plugin, active ? failure : undefined);
+  }, [active, selected, snapshot, failure, onResolved]);
 
   const confirm = async (binding: ProviderBinding, target: InstalledPlugin | null) => {
     if (request.current || !active || disabled || !snapshot) return;

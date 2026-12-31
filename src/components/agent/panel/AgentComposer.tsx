@@ -44,6 +44,7 @@ type AgentComposerProps = {
   setConversationModel: (
     conversationId: string,
     modelId: string | null,
+    scope?: 'conversationOnly',
   ) => Promise<void>;
   setConversationEffort: (
     conversationId: string,
@@ -185,7 +186,8 @@ export function AgentComposer({
             <Plus className="w-[18px] h-[18px]" strokeWidth={1.5} />
           </button>
           {/* Mode selector — 空间不足时可收缩，文案窄时优先让位 */}
-          <ModeSelector mode={mode} setMode={setMode} />
+          <ModeSelector mode={mode} setMode={setMode}
+            profileSession={{ conversationId: activeConversationId, registry, setConversationModel }} />
 
           {/* 模型设置：模型切换与思考强度合并为一个入口。 */}
           {(() => {

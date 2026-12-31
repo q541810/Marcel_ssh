@@ -2,6 +2,8 @@ import { highlightPlainText } from './historyHighlight';
 import { Check, ChevronDown, Copy, Undo2 } from 'lucide-react';
 import { memo, useMemo, useState, useEffect, useRef, type ReactNode } from 'react';
 import { PluginSlot } from '@/components/plugins/PluginSlot';
+import type { PluginHost } from '@/lib/pluginHost';
+import { useMessageActions } from './agentPluginContext';
 import type { AgentMessage as AgentMessageType } from '@/lib/types';
 import UserMessageAttachments from './UserMessageAttachments';
 import SkillChips from './SkillChips';
@@ -140,9 +142,10 @@ function RetryIndicator({ message }: { message: AgentMessageType }) {
 
 /** 只交出普通正文的显示位置。命中全文检索时，原文和高亮必须仍能看见。 */
 function MessageText({
-  role, sourceText, searchKeyword, children,
+  role, sourceText, searchKeyword, children, host,
 }: {
   role: 'user' | 'assistant';
+  host?: PluginHost;
   sourceText?: string;
   searchKeyword?: string;
   children: ReactNode;
@@ -151,6 +154,7 @@ function MessageText({
   return (
     <PluginSlot
       name="agent.message.body"
+      host={host}
       slotKey={role}
       context={{ role }}
       sourceText={sourceText}
@@ -161,10 +165,14 @@ function MessageText({
   );
 }
 
-const MessageAfter = memo(function MessageAfter({ role }: { role: 'user' | 'assistant' }) {
+const MessageAfter = memo(function MessageAfter({ role, host }: {
+  role: 'user' | 'assistant';
+  host?: PluginHost;
+}) {
   return (
     <PluginSlot
       name="agent.message.after"
+      host={host}
       slotKey={role}
       context={{ role }}
       className={`mt-1 flex max-w-full flex-wrap items-center gap-1.5 ${role === 'user' ? 'justify-end' : ''}`}
@@ -185,6 +193,7 @@ function AgentMessage({
     (s) => s.settings.hideThinkingDisplay,
   );
   const [copied, setCopied] = useState(false);
+  const host = useMessageActions(message);
 
   const handleCopy = () => {
     onCopy?.(message);
@@ -251,7 +260,8 @@ function AgentMessage({
           {displayContent ? (
             <MessageText
               role="user"
-              sourceText={message.userInput ? userInput?.text : displayContent}
+              host={host}
+              sourceText={message.userInput || message.userInputUnverified ? userInput?.text : displayContent}
               searchKeyword={searchKeyword}
             >
               <div className="mono-bubble max-w-full rounded-xl bg-surface-raised px-3 py-2 text-read text-fg whitespace-pre-wrap [overflow-wrap:anywhere]">
@@ -274,7 +284,7 @@ function AgentMessage({
               </button>
             </div>
           )}
-          <MessageAfter role="user" />
+          <MessageAfter role="user" host={host} />
           <div
             className={`mt-1 flex w-max max-w-full items-center justify-end gap-2 text-caption text-fg-tertiary transition duration-200 ease-standard focus-within:opacity-100 focus-within:translate-y-0 ${
               alwaysShowActions
@@ -372,12 +382,12 @@ function AgentMessage({
           )
         ) : (
           <>
-            <MessageText role="assistant" sourceText={message.content} searchKeyword={searchKeyword}>
+            <MessageText role="assistant" host={host} sourceText={message.content} searchKeyword={searchKeyword}>
               <div className={MARKDOWN_CLASS}>
                 <MarkdownBody key={message.id} content={message.content} searchKeyword={searchKeyword} />
               </div>
             </MessageText>
-            <MessageAfter role="assistant" />
+            <MessageAfter role="assistant" host={host} />
           </>
         )}
       </div>

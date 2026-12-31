@@ -1,9 +1,12 @@
+import type { ReactNode } from 'react';
 import Toggle from '@/components/ui/Toggle';
+import { canShareFiles, hasExchange } from '@/lib/pluginExchange';
 import type { UiContribution } from '@/lib/pluginUi';
 import { formatPluginShortcut } from '@/lib/pluginUiShortcuts';
 import {
   ACCOUNT_USE,
   FILES_READ,
+  FILES_SHARE,
   FILES_WRITE,
   hookPermission,
   MODEL_PROVIDER_PERMISSION,
@@ -18,7 +21,9 @@ import {
   type ProviderKind,
 } from '@/lib/localPlugins';
 import { PluginAccountDisclosure, PluginModelDisclosure, RouteDisclosure } from './PluginModelDisclosure';
-import { uiActions, uiPlatforms, uiPosition, type pluginUiPermissions } from './pluginUiPermissions';
+import {
+  uiActions, uiPlatforms, uiPosition, type pluginHostPermissions, type pluginUiPermissions,
+} from './pluginUiPermissions';
 
 const providerAccess: Record<ProviderKind, string> = {
   memory: '可向 Agent 提供记忆内容，处理查询和新增、修改、删除记忆的请求。内置记忆不会自动导入。',
@@ -27,8 +32,13 @@ const providerAccess: Record<ProviderKind, string> = {
   imageGeneration: '接收绘图描述和尺寸。调用图片服务可能消耗额度或产生费用。',
 };
 
-export function ProviderDisclosure({ kind }: { kind: ProviderKind }) {
-  return <>{providerAccess[kind]}</>;
+export function ProviderDisclosure({ kind, grants }: { kind: ProviderKind; grants?: string[] }) {
+  return (
+    <>
+      {providerAccess[kind]}
+      {kind === 'memory' && grants?.map((key) => memoryAccess.get(key)?.[1])}
+    </>
+  );
 }
 
 const hooks: Record<HookEvent, [string, string]> = {
@@ -40,6 +50,37 @@ const hooks: Record<HookEvent, [string, string]> = {
   conversationEnd: ['会话结束时', '空闲、在同一机器的另一对话发起任务或断开时，读取最近的用户消息、任务状态和最终公开回复。'],
 };
 
+const memoryAccess = new Map<string, [string, string]>([
+  ['memory.manage', ['管理与迁移记忆', '允许在记忆管理和整理助手中查看、更改插件记忆，并在你选择迁移时接收已有记忆。']],
+  ['memory.reflect', ['后台复盘记忆', '允许后台复盘自动向此插件写入记忆，内容可能包括对话中的敏感信息。']],
+  ['memory.external', ['对外提供记忆', '允许已获准的外部 MCP 客户端通过 Marcel 访问此插件的记忆，仍受设备上的读写设置限制。']],
+]);
+
+function dependency(id: string) {
+  if (id === FILES_SHARE) return { id: FILES_READ, label: '读取文件' };
+  if (memoryAccess.has(id)) return { id: providerPermission('memory'), label: '提供服务 · 长期记忆' };
+  return null;
+}
+
+function exchangePermission(manifest: PluginManifest, id: string) {
+  const services = manifest.services;
+  if (!services) return null;
+  const entries = [
+    [services.provides, 'provide', '提供能力', '其他插件可在你选择后交给本插件处理数据，并取得返回结果。'],
+    [services.requires, 'require', '调用能力', '你选择提供方后，本插件可将输入交给对方处理。'],
+    [services.publishes, 'publish', '发布事件', '本插件可自动把事件内容交给你选择的订阅插件。'],
+    [services.subscribes, 'subscribe', '订阅事件', '你选择事件来源后，本插件可自动收到事件内容并运行。'],
+  ] as const;
+  for (const [items, prefix, action, detail] of entries) {
+    const item = items?.find((entry) => prefix + ':' + entry.id === id);
+    if (item) return {
+      label: `${action} · ${item.name} · ${item.id}`,
+      detail: <p className="text-meta text-fg-secondary">接口版本 <bdi>{item.version}</bdi>。{detail}</p>,
+    };
+  }
+  return null;
+}
+
 function permissionInfo(manifest: PluginManifest, id: string) {
   if (id === 'host.info') return { label: '读取系统类型、处理器架构和 Marcel 版本' };
   if (id === MODEL_PROVIDER_PERMISSION && manifest.modelProvider) {
@@ -47,6 +88,12 @@ function permissionInfo(manifest: PluginManifest, id: string) {
   }
   const { services } = manifest;
   if (!services) return null;
+  const exchange = exchangePermission(manifest, id);
+  if (exchange) return exchange;
+  const memory = memoryAccess.get(id);
+  if (memory && services.providers?.some(({ kind }) => kind === 'memory')) {
+    return { label: memory[0], detail: <p className="text-meta text-fg-secondary">{memory[1]}</p> };
+  }
   if (id === ACCOUNT_USE && services.accounts) {
     return { label: '使用插件账号', detail: <PluginAccountDisclosure manifest={manifest} /> };
   }
@@ -65,17 +112,32 @@ function permissionInfo(manifest: PluginManifest, id: string) {
   }
   if (supportsPluginFiles(services)) {
     if (id === FILES_READ) return {
-      label: '读取你选择的文件',
+      label: hasExchange(services) ? '读取文件' : '读取你选择的文件',
       detail: (
         <p className="text-meta text-fg-secondary">
-          工具或图片服务只能读取你为本次调用手动选择的文件。
+          {hasExchange(services) ? '可读取本次调用中由你选择或其他插件交给它的文件。'
+            : '工具或图片服务只能读取你为本次调用手动选择的文件。'}
           {!!services.routes.length && '文件内容可能上传到已授权的服务。'}
         </p>
       ),
     };
     if (id === FILES_WRITE) return {
       label: '在本机生成文件',
-      detail: <p className="text-meta text-fg-secondary">工具或图片服务可把结果保存为对话附件，占用本机空间。插件不能指定设备路径。</p>,
+      detail: (
+        <p className="text-meta text-fg-secondary">
+          {hasExchange(services) ? '可生成工作文件，提供能力时还可将结果文件交给调用方。'
+            : '工具或图片服务可把结果保存为对话附件，占用本机空间。'}
+          插件不能指定设备路径。
+        </p>
+      ),
+    };
+    if (id === FILES_SHARE && canShareFiles(services)) return {
+      label: '向协作插件转交文件',
+      detail: (
+        <p className="text-meta text-fg-secondary">
+          可将本次调用中的文件交给你选择的提供方或事件订阅者。对方可能把内容上传到其获准访问的服务。
+        </p>
+      ),
     };
   }
   const provider = services.providers?.find((item) => providerPermission(item.kind) === id);
@@ -143,12 +205,14 @@ export function PluginPermissions({
   grants,
   platform,
   ui,
+  host,
   onChange,
 }: {
   manifest: PluginManifest;
   grants: string[];
   platform: string;
   ui: ReturnType<typeof pluginUiPermissions>;
+  host: ReturnType<typeof pluginHostPermissions>;
   onChange: (grants: string[]) => void;
 }) {
   const { required, optional } = manifest.permissions;
@@ -178,6 +242,11 @@ export function PluginPermissions({
           Agent 可按当前审批规则调用已授权的工具。插件会收到调用参数，可能包含对话内容。
         </p>
       )}
+      {hasExchange(manifest.services) && (
+        <p className="text-meta text-fg-secondary">
+          在本机插件列表的「插件协作」中选择后生效。对方可按自己的权限保存或转发数据。未选齐必需项时无法使用依赖它的操作。
+        </p>
+      )}
       {ui.size > 0 && (
         <p className="text-meta text-fg-secondary">
           插件可按位置获得模型名、工具名、文件类型等信息。界面授权不提供消息原文或文件内容。
@@ -189,11 +258,21 @@ export function PluginPermissions({
       )}
       {[...required, ...optional].map((id) => {
         const entry = ui.get(id);
-        const info = entry ? {
+        const operation = host.get(id);
+        const info: { label: string; detail?: ReactNode } | null = entry ? {
           label: `界面 · ${uiPosition(entry.item)} · ${entry.item.label}`,
           detail: <UiDisclosure item={entry.item} manifest={manifest} platform={platform} />,
+        } : operation ? {
+          label: '应用操作 · ' + operation.label,
+          detail: operation.supported && (
+            <p className="text-meta text-fg-secondary">
+              由你点击「<bdi>{[...operation.entries].join('」、「')}</bdi>」中的按钮触发。返回内容可能交给本插件处理。
+            </p>
+          ),
         } : permissionInfo(manifest, id);
         const mandatory = required.includes(id);
+        const depends = info && dependency(id);
+        const missing = depends && !grants.includes(depends.id);
         return (
           <div key={id} className="space-y-1">
             <div className="flex items-center justify-between gap-3 text-body text-fg">
@@ -201,7 +280,7 @@ export function PluginPermissions({
                 <span dir="auto">{info?.label ?? id}</span>
                 {!mandatory && required.length > 0 && <span className="ml-1 whitespace-nowrap text-meta text-fg-secondary">可选</span>}
               </span>
-              {entry && !entry.supported ? (
+              {(entry && !entry.supported) || (operation && !operation.supported) ? (
                 <span className="shrink-0 text-meta text-fg-tertiary">本机不支持</span>
               ) : mandatory ? (
                 <span className="shrink-0 text-meta text-fg-secondary">必需</span>
@@ -209,8 +288,9 @@ export function PluginPermissions({
                 <Toggle
                   ariaLabel={info.label}
                   checked={grants.includes(id)}
+                  disabled={!!missing}
                   onChange={(checked) => onChange(
-                    checked ? [...grants, id] : grants.filter((item) => item !== id),
+                    checked ? [...grants, id] : grants.filter((item) => item !== id && dependency(item)?.id !== id),
                   )}
                 />
               ) : (
@@ -218,6 +298,7 @@ export function PluginPermissions({
               )}
             </div>
             {info?.detail}
+            {missing && <p className="text-meta text-fg-secondary">请先允许「{depends.label}」。</p>}
           </div>
         );
       })}

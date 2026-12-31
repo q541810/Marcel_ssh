@@ -11,14 +11,22 @@ export function useSftpDownload(sessionId: string) {
     (s) => s.settings.mobileBackgroundSettings.keepAliveEnabled,
   );
   const startDownload = useCallback(
-    async (entry: SftpFileEntry, remotePath: string, onFinished?: () => void, endpoint?: TransferEndpoint & { path: string; name?: string }) => {
+    async (
+      entry: Pick<SftpFileEntry, 'name' | 'size'>,
+      remotePath: string,
+      onFinished?: () => void,
+      endpoint?: TransferEndpoint & { path: string; name?: string },
+      beforeQueue?: () => Promise<void>,
+    ) => {
       const savePath = endpoint?.path ?? await withForegroundKeepAlive(keepAliveEnabled, () =>
         save({
           defaultPath: entry.name,
           title: '下载',
         }),
       );
-      if (!savePath) return;
+      if (!savePath) return false;
+      // 系统选择器可能停留很久。入队之前让发起方复核原目标与本次授权。
+      if (beforeQueue) await beforeQueue();
 
       enqueueTransfer(
         {
@@ -36,6 +44,7 @@ export function useSftpDownload(sessionId: string) {
         },
         onFinished,
       );
+      return true;
     },
     [sessionId, keepAliveEnabled],
   );

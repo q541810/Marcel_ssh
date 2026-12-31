@@ -75,10 +75,13 @@ export interface ConversationState {
   setConversationPinned: (conversationId: string, pinned: boolean) => Promise<void>;
   /**
    * 设置会话级模型（**仅内存**：后端 session_models + 本地 conv.modelId）。
-   * modelId 非空 = 固定本会话用该模型，**顺带更新全局「最近使用」并落盘**；
+   * modelId 非空 = 固定本会话用该模型，默认更新全局「最近使用」并落盘。
+   * conversationOnly = 仅写当前会话，不改最近选择和其他会话。
    * null = 清除本会话记忆，回落全局最近使用。
    */
-  setConversationModel: (conversationId: string, modelId: string | null, onWarning?: (message: string) => void) => Promise<void>;
+  setConversationModel: (
+    conversationId: string, modelId: string | null, onWarning?: (message: string) => void, scope?: 'conversationOnly',
+  ) => Promise<void>;
   /**
    * 设置会话级思考强度（内存 + 落盘：后端 session_efforts +
    * conversations.efforts_json，**重启后记住**；本地 conv.reasoningEffort）。
@@ -935,18 +938,18 @@ export const useConversationStore = create<ConversationState>((set, get) => ({
     return forked;
   },
 
-  setConversationModel: (conversationId, modelId, onWarning) =>
+  setConversationModel: (conversationId, modelId, onWarning, scope) =>
     selectConversationModel(conversationId, modelId, (reasoningEffort) => {
       set((state) => {
         const conv = state.conversations[conversationId];
         if (!conv) return state;
         const conversations = { ...state.conversations };
-        keepExistingModels(conversations, conversationId, modelId, markModelChanged);
+        if (scope !== 'conversationOnly') keepExistingModels(conversations, conversationId, modelId, markModelChanged);
         markModelChanged(conversationId);
         conversations[conversationId] = { ...conv, modelId, reasoningEffort };
         return { conversations };
       });
-    }, onWarning),
+    }, onWarning, scope),
 
   setConversationEffort: async (conversationId: string, reasoningEffort: string | null) => {
     // 档位归属当前生效模型（会话记忆 → 全局最近使用 → 首个），按

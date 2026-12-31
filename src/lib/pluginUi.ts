@@ -1,3 +1,5 @@
+import type { HostOperation } from './pluginHost';
+
 /** 仅宿主解释的声明。插件无法取得 React、DOM、应用 store 或 IPC。 */
 export type UiContext = Readonly<Record<string, string | number | boolean>>;
 export type UiValues = Record<string, string | boolean>;
@@ -10,6 +12,7 @@ export type UiNode =
   | { kind: 'toggle'; id: string; label: string; initial?: boolean }
   | { kind: 'select'; id: string; label: string; options: string[]; initial?: string }
   | { kind: 'button'; label: string; action: string; input?: string }
+  | { kind: 'host'; label: string; operation: HostOperation; input?: string; field?: string }
   | { kind: 'open'; label: string }
   | { kind: 'slot'; id: string }
   | { kind: 'source'; path?: string; format?: 'text' | 'code' | 'badge' }
@@ -44,6 +47,8 @@ export interface UiRegistration {
   pluginName: string;
   revision: string;
   contribution: UiContribution;
+  /** 当前入口实际获准的宿主操作。旧版和未授权的入口上省略。 */
+  hostOperations?: string[];
 }
 
 export interface UiEntry extends UiRegistration {

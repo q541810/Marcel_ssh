@@ -18,6 +18,9 @@ import type { StoredTransferItem } from '@/stores/transferStore';
 };
 
 const mocks = vi.hoisted(() => ({
+  invoke: vi.fn(),
+  pickUpload: vi.fn(),
+  uploadFile: vi.fn(),
   sftpListDir: vi.fn(),
   sftpHomeDir: vi.fn(),
   sftpRename: vi.fn(async () => {}),
@@ -54,12 +57,15 @@ vi.mock('@/lib/tauri', () => ({
 
 // 只保留真实的 MobileFilesHost（被测层）与 App 的返回键兜底；其余宿主/浮层与本
 // 用例无关，抹平成空组件，避免把整套 store 依赖拖进来。
-vi.mock('@tauri-apps/plugin-dialog', () => ({ open: vi.fn(async () => null), save: mocks.save }));
+vi.mock('@tauri-apps/api/core', async (original) => ({
+  ...await original<typeof import('@tauri-apps/api/core')>(), invoke: mocks.invoke,
+}));
+vi.mock('@tauri-apps/plugin-dialog', () => ({ open: mocks.pickUpload, save: mocks.save }));
 vi.mock('@tauri-apps/plugin-clipboard-manager', () => ({
   writeText: mocks.writeText,
 }));
 vi.mock('@/hooks/useSftpUpload', () => ({
-  useSftpUpload: () => ({ uploadFile: vi.fn() }),
+  useSftpUpload: () => ({ uploadFile: mocks.uploadFile }),
 }));
 vi.mock('@/stores/transferScheduler', () => ({
   cancelTransfer: vi.fn(),
@@ -266,6 +272,9 @@ async function putTransfer(
 }
 
 beforeEach(() => {
+  mocks.invoke.mockReset().mockResolvedValue(undefined);
+  mocks.pickUpload.mockReset().mockResolvedValue(null);
+  mocks.uploadFile.mockReset();
   mocks.sftpListDir.mockReset();
   mocks.sftpListDir.mockResolvedValue([DIR, FILE]);
   mocks.sftpHomeDir.mockReset();
@@ -690,6 +699,99 @@ describe('长按单选的文件和目录操作', () => {
     });
     await act(async () => {});
   }
+
+  async function openFilePlugin(entry: SftpFileEntry, fromMenu = false) {
+    vi.spyOn(localPlugins, 'listPluginUi').mockResolvedValue([{
+      pluginId: 'test.files', pluginName: '文件助手', revision: 'r4',
+      hostOperations: ['files.upload', 'files.download', 'files.preview'],
+      contribution: {
+        id: 'send', slot: 'files.menu', label: '文件处理',
+        view: { kind: 'stack', children: [
+          { kind: 'host', operation: 'files.upload', label: '发送' },
+          { kind: 'host', operation: 'files.download', label: '取回' },
+          { kind: 'host', operation: 'files.preview', label: '查看内容' },
+        ] },
+      },
+    }]);
+    await act(async () => root.render(<PluginUiProvider mobile><MobileApp /></PluginUiProvider>));
+    await switchTab('文件');
+    if (fromMenu) {
+      await click(findByLabel(entry.name + ' 的更多操作'));
+    } else {
+      await longPress(entry);
+    }
+    await act(async () => {
+      findBodyButton('文件处理').click();
+      await import('./MobilePluginShell');
+    });
+    expect(container.textContent).not.toContain('已选 1 个');
+  }
+
+  it('手机行尾菜单上传使用系统文档名和手选文件夹，插件看不到手机 URI', async () => {
+    mocks.pickUpload.mockResolvedValue('content://private/42');
+    await openFilePlugin(DIR, true);
+    await click(findBodyButton('申请上传文件'));
+    expect(document.querySelector('[data-plugin-host-prompt]')?.textContent).toContain('docs');
+    expect(mocks.pickUpload).not.toHaveBeenCalled();
+    await click(findBodyButton('允许一次'));
+    expect(mocks.pickUpload).toHaveBeenCalledOnce();
+    expect(mocks.uploadFile).toHaveBeenCalledWith('content://private/42', 'x', '/home/user/docs/x', undefined);
+    expect(document.body.textContent).not.toContain('content://private');
+    expect(document.body.textContent).toContain('上传已加入传输中心');
+  });
+
+  it('目录上的插件不能直接打开或下载整棵目录', async () => {
+    await openFilePlugin(DIR);
+    for (const label of ['申请下载文件', '打开文件预览']) {
+      await click(findBodyButton(label));
+      expect(document.querySelector('[data-plugin-host-prompt]')).toBeNull();
+      expect(document.body.textContent).toContain('请选择普通文件');
+    }
+    expect(mocks.save).not.toHaveBeenCalled();
+    expect(mocks.enqueueTransfer).not.toHaveBeenCalled();
+    expect(container.querySelector('[data-editor-path]')).toBeNull();
+  });
+
+  it.each(['允许', '切页', '重连', '返回', '撤权', '取消'])('手机长按文件经插件下载，选择保存位置后%s', async (result) => {
+    let finish!: (path: string | null) => void;
+    mocks.save.mockReturnValue(new Promise<string | null>((done) => { finish = done; }));
+    await openFilePlugin(FILE);
+    await click(findBodyButton('申请下载文件'));
+    expect(mocks.save).not.toHaveBeenCalled();
+    await click(findBodyButton('允许一次'));
+    expect(mocks.save).toHaveBeenCalledWith({ title: '下载', defaultPath: FILE.name });
+    if (result === '切页') await switchTab('终端');
+    if (result === '返回') await act(async () => {
+      expect(window.__marcelHandleBack?.()).toBe(true);
+    });
+    if (result === '重连') await act(async () => {
+      useSessionStore.setState({ sessions: { s1: { ...SESSION, connectionEpoch: 2 } } });
+    });
+    if (result === '撤权') mocks.invoke.mockImplementation(async (cmd) => {
+      if (cmd === 'plugin_ui_check_host') throw { kind: 'PluginConflict', message: '插件已更改' };
+    });
+    await act(async () => finish(result === '取消' ? null : 'content://private/89'));
+    if (result === '允许') {
+      expect(mocks.enqueueTransfer).toHaveBeenCalledOnce();
+      expect(mocks.enqueueTransfer.mock.calls[0][0]).toMatchObject({
+        sessionId: 's1', fileName: FILE.name, remotePath: '/home/user/a.txt', localPath: 'content://private/89',
+      });
+      expect(document.body.textContent).toContain('下载已加入传输中心');
+    } else {
+      expect(mocks.enqueueTransfer).not.toHaveBeenCalled();
+    }
+    expect(document.body.textContent).not.toContain('content://private');
+  });
+
+  it('手机插件文本预览交由原编辑器处理，不向插件提供文件内容', async () => {
+    await openFilePlugin(FILE);
+    await click(findBodyButton('打开文件预览'));
+    expect(container.querySelector('[data-editor-path]')).toBeNull();
+    await click(findBodyButton('允许一次'));
+    expect(container.querySelector('[data-editor-path]')?.getAttribute('data-editor-path')).toBe('/home/user/a.txt');
+    expect(mocks.enqueueTransfer).not.toHaveBeenCalled();
+    expect(mocks.sftpWriteFile).not.toHaveBeenCalled();
+  });
 
   it('长按与行尾菜单共用单项插件，打开信息卡不下载文件，多选时收回入口', async () => {
     const owner = { pluginId: 'example.files', pluginName: '文件助手', revision: 'r1' };

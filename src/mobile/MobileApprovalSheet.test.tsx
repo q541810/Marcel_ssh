@@ -69,6 +69,21 @@ it('网页服务只提示插件会收到公开网址，不把模型的额外参�
   expect(JSON.parse(document.querySelector('pre')!.textContent!)).toEqual(args);
 });
 
+it('转交文件和直接联网的授权同时可见', () => {
+  render(true, {
+    ...TOOL_CALL, name: 'plugin__org_photo__scan__0011223344556677', arguments: {},
+    metadata: {
+      kind: 'pluginApproval', pluginId: 'org.photo', pluginName: '图片助手', pluginVersion: '1.0.0',
+      toolName: '识别文字', toolId: 'scan', storage: false, filesRead: true, filesWrite: false,
+      handoff: 'files', routes: [{ method: 'POST', endpoint: 'https://service.test/scan', useAccount: false }],
+    },
+  });
+  expect(document.body.textContent).toContain('可将数据和文件交给已关联的其他插件');
+  expect(document.body.textContent).toContain('接收方可能保存或上传');
+  expect(document.body.textContent).toContain('https://service.test/scan');
+  expect(document.body.textContent).toContain('本次手动选择的文件');
+});
+
 it('插件审批逐字展示宿主保留的大整数 ID，仍会转义方向控制符', () => {
   const id = '18446744073709551615';
   const argumentsJson = '{\n  "event_id": ' + id + ',\n  "title": "查阅\u202e记录"\n}';

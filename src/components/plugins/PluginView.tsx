@@ -4,8 +4,10 @@ import Button from '@/components/ui/Button';
 import Select from '@/components/ui/Select';
 import Toggle from '@/components/ui/Toggle';
 import type { UiContext, UiNode } from '@/lib/pluginUi';
+import { hostOperationLabels as labels, type HostOperation } from '@/lib/pluginHost';
 import { useMessagePluginState } from '@/hooks/messagePluginState';
-import { actionInput, inspectView, parseResult, viewTemplate } from './pluginViewModel';
+import { actionInput, inspectView, parseResult, referencesResult, viewTemplate } from './pluginViewModel';
+import type { HostButtons } from './usePluginHostAction';
 
 interface Props {
   cacheKey?: string;
@@ -15,6 +17,9 @@ interface Props {
   resultVersion?: number;
   busy: boolean;
   run: (action: string, input: string) => void;
+  host?: HostButtons;
+  outputResult?: (text: string, origin: HostOperation) => void;
+  outputOrigin?: HostOperation;
   open: () => void;
   renderSlot: (id: string) => ReactNode;
   renderSource?: (node: Extract<UiNode, { kind: 'source' }>) => ReactNode;
@@ -30,11 +35,16 @@ const compactLabel = 'max-w-[36%] shrink-0 truncate text-fg-secondary';
 const compactPicker = 'min-w-0 flex-1 [&_.field]:h-8 [&_.field]:min-h-0 [&_.field]:gap-1 [&_.field]:px-1.5 [&_.field]:py-0 [&_.field]:text-meta';
 const singleText = 'block min-w-0 max-w-full truncate';
 
+// 写入成功后 output 是回执。再次点击不能把「已替换草稿文字」当成用户要写入的内容。
+const writes = new Set<HostOperation>([
+  'draft.insert', 'draft.replace', 'chat.send', 'memory.add', 'terminal.insert', 'terminal.execute',
+]);
+
 /** 组件只接收宿主已校验的声明。表单仅在本视图内保留，入口或修订改变时由管理器换 key。
  * 原始内容与子位置分别委托宿主渲染，不进入模板或操作参数。 */
 export function PluginView({
   node, context, output, resultVersion = 0, busy, run, open, renderSlot, renderSource,
-  cacheKey, content, compact, singleLine, Picker = Select,
+  cacheKey, content, compact, singleLine, host, outputResult, outputOrigin, Picker = Select,
 }: Props) {
   const { defaults, contentPath } = useMemo(() => inspectView(node), [node]);
   const [values, setValues] = useMessagePluginState(cacheKey, 'values', defaults);
@@ -54,15 +64,21 @@ export function PluginView({
     setValues((previous) => ({ ...previous, [id]: value }));
   }
 
-  function submit(button: Extract<UiNode, { kind: 'button' | 'open' }>) {
+  function submit(button: Extract<UiNode, { kind: 'button' | 'open' | 'host' }>) {
     if (busy) return;
     if (button.kind === 'open') {
       open();
       return;
     }
-    const input = actionInput(button.input, bindings);
+    const input = actionInput(button.kind === 'host' ? button.input ?? '' : button.input, bindings);
     setTooLarge(input === null);
-    if (input !== null) run(button.action, input);
+    if (input === null) return;
+    if (button.kind === 'host') {
+      host?.run(button.operation, input, (value) => {
+        if (button.field) update(button.field, value);
+        else outputResult?.(value, button.operation);
+      });
+    } else run(button.action, input);
   }
 
   function render(item: UiNode, inRow = false): ReactNode {
@@ -177,6 +193,28 @@ export function PluginView({
             <span className={compact ? compactLabel : undefined} title={compact ? label : undefined}>{label}</span>
             {compact ? <span className={compactPicker}>{picker}</span> : picker}
           </Group>
+        );
+      }
+      case 'host': {
+        const operation = labels[item.operation];
+        const label = text(item.label);
+        let disabled = host ? host.unavailable(item.operation) : '当前位置不可用';
+        if (!disabled && referencesResult(item.input)) {
+          if (!output) disabled = '等待操作结果';
+          else if (staleVersion === resultVersion) disabled = '请先重新运行';
+          else if (outputOrigin === item.operation && writes.has(item.operation)) disabled = '请先取得新结果';
+        }
+        return (
+          <span className="inline-flex min-w-0 max-w-full flex-col gap-1">
+            <Button type="button" size={compact ? 'sm' : 'lg'} variant="secondary"
+              className="hit-area w-fit max-w-full" disabled={busy || !!disabled}
+              title={operation}
+              onClick={(event) => { event.stopPropagation(); submit(item); }}>
+              <span className="max-w-full shrink-0 truncate">{operation}</span>
+              {label && label !== operation && <bdi className="truncate text-meta text-fg-secondary">· {label}</bdi>}
+            </Button>
+            {disabled && <span className="text-meta text-fg-tertiary">{disabled}</span>}
+          </span>
         );
       }
       case 'button':

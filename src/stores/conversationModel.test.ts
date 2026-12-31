@@ -213,6 +213,31 @@ describe('conversation model isolation', () => {
     expect(useConversationStore.getState().conversations.a.modelId).toBe('model-2');
   });
 
+  it('组合切换只修改当前对话，写入期间和完成后新建仍沿用手选模型', async () => {
+    let finish!: () => void;
+    agentSetSessionModel.mockReturnValueOnce(new Promise<void>((resolve) => { finish = resolve; }));
+    agentGetSessionEffort.mockResolvedValueOnce('high');
+    agentCreateConversation.mockResolvedValueOnce('c').mockResolvedValueOnce('d');
+    const store = useConversationStore.getState();
+    const change = store.setConversationModel('b', 'model-2', undefined, 'conversationOnly');
+    try {
+      await store.ensureConversation('third', 'conn-2', '切换中');
+    } finally {
+      finish();
+      await change;
+    }
+    await store.ensureConversation('fourth', 'conn-3', '切换后');
+    expect(agentCreateConversation.mock.calls).toEqual([
+      ['third', '切换中', 'model-1'], ['fourth', '切换后', 'model-1'],
+    ]);
+    expect(agentSetSessionModel).toHaveBeenCalledWith('b', 'model-2');
+    expect(useConversationStore.getState().conversations.b).toMatchObject({ modelId: 'model-2', reasoningEffort: 'high' });
+    expect(useConversationStore.getState().conversations.a.modelId).toBeNull();
+    expect(useSettingsStore.getState().update).not.toHaveBeenCalled();
+    await store.setConversationModel('b', 'model-2');
+    expect(useSettingsStore.getState().settings.llmRegistry.lastUsedModelId).toBe('model-2');
+  });
+
   it('最近选择还在保存时，首次发送自动创建的对话也继承最新模型', async () => {
     let finish!: () => void;
     const pending = new Promise<void>((resolve) => { finish = resolve; });

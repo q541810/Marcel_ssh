@@ -59,8 +59,10 @@ export async function selectConversationModel(
   modelId: string | null,
   apply: (effort: string | null) => void,
   onWarning?: (message: string) => void,
+  scope?: 'conversationOnly',
 ) {
-  const choice = modelId ? { id: modelId } : null;
+  // 组合指定的模型仅在选用时写入当前会话，写入过程中也不能被新建的会话继承。
+  const choice = modelId && scope !== 'conversationOnly' ? { id: modelId } : null;
   if (choice) latestChoice = choice;
   // 只串行同一对话的写入。读档位可以并行，迟到的结果不得盖掉下一次点选。
   const previous = modelWrites.get(conversationId);

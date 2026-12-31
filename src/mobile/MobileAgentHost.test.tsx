@@ -3,6 +3,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { listPluginUi } from '@/lib/localPlugins';
+import * as localPlugins from '@/lib/localPlugins';
+import * as profiles from '@/lib/pluginProfiles';
 import { PluginUiProvider } from '@/components/plugins/PluginUiProvider';
 import { LOCAL_SESSION_SENTINEL } from '@/lib/toolCatalog';
 import { agentLoadActiveMessages, agentSetSessionModel, saveSettings } from '@/lib/tauri';
@@ -211,7 +213,7 @@ it('手机输入区的插件保留软键盘换行和发送键，进入只读子�
   expect(subConversationBarText()).toContain('返回主对话');
 });
 
-it.each([true, false])('切换加载期间不能改到上个标签的模型，选择后显示实际模型和保存结果（保存成功 %s）', async (saved) => {
+function setupModelPicker() {
   const { settings } = useSettingsStore.getState();
   useSettingsStore.setState({
     loaded: true,
@@ -222,6 +224,56 @@ it.each([true, false])('切换加载期间不能改到上个标签的模型，�
       lastUsedModelId: 'A',
     } },
   });
+}
+
+it('手机模式菜单只切换当前对话的组合和模型，返回先收编辑层，再收组合列表', async () => {
+  setupModelPicker();
+  const state = {
+    profiles: [{ ...profiles.newProfile(), id: 'ops', name: '巡检', modelId: 'B', revision: 'rev', problem: null, inUse: 0 }],
+    activeId: null, selection: '',
+  };
+  const list = vi.spyOn(profiles, 'listProfiles').mockResolvedValue(state);
+  const save = vi.spyOn(profiles, 'changeProfile').mockResolvedValue({ ...state, activeId: 'ops', selection: 's' });
+  const catalog = vi.spyOn(localPlugins, 'listSettingsPlugins').mockResolvedValue([]);
+  try {
+    useConversationStore.setState({
+      activeConversationId: 'main',
+      activeConversationBySession: { session: 'main' },
+      conversations: {
+        main: { id: 'main', title: '当前对话', connectionId: 'connection', createdAt: TS, updatedAt: TS },
+      },
+      messages: { main: [] },
+    });
+    await render();
+    expect(list).not.toHaveBeenCalled();
+    const mode = [...host.querySelectorAll('button')].find((button) =>
+      /^(Agent|Plan|Auto)$/.test(button.textContent ?? ''));
+    await act(async () => mode!.click());
+    expect(list).toHaveBeenCalledWith('main');
+    expect(catalog).not.toHaveBeenCalled();
+    await act(async () => host.querySelector<HTMLButtonElement>('[aria-label="插件组合"]')!.click());
+    await act(async () => document.querySelector<HTMLButtonElement>('[aria-label="选用组合 巡检"]')!.click());
+    expect(save).toHaveBeenCalledWith('main', { op: 'select', id: 'ops', revision: 'rev', selection: '' });
+    expect(agentSetSessionModel).toHaveBeenCalledWith('main', 'B');
+    expect(host.querySelector('[aria-label^="模型设置"]')?.textContent).toBe('B');
+    expect(useSettingsStore.getState().settings.llmRegistry.lastUsedModelId).toBe('A');
+    const create = [...document.querySelectorAll('button')].find((b) => b.textContent === '新建组合');
+    await act(async () => create!.click());
+    const drawers = () => document.querySelectorAll('[role="dialog"]:not(.mobile-sheet-exit)').length;
+    expect(drawers()).toBe(2);
+    await act(async () => { window.__marcelHandleBack?.(); });
+    expect(drawers()).toBe(1);
+    await act(async () => { window.__marcelHandleBack?.(); });
+    expect(drawers()).toBe(0);
+  } finally {
+    list.mockRestore();
+    save.mockRestore();
+    catalog.mockRestore();
+  }
+});
+
+it.each([true, false])('切换加载期间不能改到上个标签的模型，选择后显示实际模型和保存结果（保存成功 %s）', async (saved) => {
+  setupModelPicker();
   const { sessions } = useSessionStore.getState();
   useSessionStore.setState({ sessions: { ...sessions, first: { ...sessions.session, id: 'first' } } });
   const base = { title: '对话', connectionId: 'connection', createdAt: TS, updatedAt: TS };

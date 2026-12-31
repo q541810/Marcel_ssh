@@ -5,9 +5,10 @@ import {
   buildUiRegistry, emptyUiContext, hasPage, sameUiRegistry, uiToken, type UiRegistry,
 } from '@/lib/pluginUiRegistry';
 import { getErrorMessage } from '@/lib/errors';
-import { emptyRegistry, PluginUiRuntime, type PluginPage } from './pluginUiRuntime';
+import { emptyRegistry, hostKey, PluginUiRuntime, type PluginPage } from './pluginUiRuntime';
 import { PluginPageContent } from './PluginSlot';
 import { usePluginShortcuts } from './usePluginShortcuts';
+import { PluginHostPrompts } from './PluginHostPrompts';
 
 const DesktopShell = import.meta.env.MARCEL_BUNDLED_PLATFORM === 'mobile'
   ? null : lazy(() => import('./DesktopPluginShell'));
@@ -26,12 +27,12 @@ const defaultPresentation: Record<string, UiPresentation> = {
 };
 
 function live(page: PluginPage, registry: UiRegistry) {
-  return registry.byToken.has(uiToken(page.entry)) &&
+  return !page.host?.signal?.aborted && registry.byToken.has(uiToken(page.entry)) &&
     page.parents.every((p) => registry.byToken.has(uiToken(p)));
 }
 
 function pageKey(page: PluginPage) {
-  return JSON.stringify([uiToken(page.entry), page.context, ...page.parents.map(uiToken)]);
+  return JSON.stringify([uiToken(page.entry), page.context, hostKey(page.host), ...page.parents.map(uiToken)]);
 }
 
 function presentation(page: PluginPage) {
@@ -63,6 +64,15 @@ export function PluginUiProvider({ mobile, children }: { mobile: boolean; childr
   const sequence = useRef(0);
   const current = useRef(registry);
   useLayoutEffect(() => { current.current = registry; }, [registry]);
+  // 菜单打开页面后自身会卸载。目标由对应的会话或文件面板持有，连尚未加载完的页面也随它关闭。
+  useLayoutEffect(() => {
+    const signals = new Set(pages.flatMap((page) => page.host?.signal ? [page.host.signal] : []));
+    if (!signals.size) return;
+    const prune = () => setPages((stack) => stack.filter((page) => !page.host?.signal?.aborted));
+    if ([...signals].some((signal) => signal.aborted)) prune();
+    signals.forEach((signal) => signal.addEventListener('abort', prune));
+    return () => signals.forEach((signal) => signal.removeEventListener('abort', prune));
+  }, [pages]);
   const platform = pluginPlatform(mobile);
 
   const reload = useCallback(() => {
@@ -123,25 +133,27 @@ export function PluginUiProvider({ mobile, children }: { mobile: boolean; childr
   usePluginShortcuts(registry.all, openShortcut, !mobile && pages.length === 0);
 
   return (
-    <PluginUiRuntime.Provider value={context}>
-      {children}
-      {!mobile && DesktopFloat && registry.find('app.floating').length > 0 && (
-        <Suspense fallback={null}><DesktopFloat /></Suspense>
-      )}
-      {pages.map((page, index) => live(page, registry) && (
-        <Suspense key={pageKey(page)} fallback={null}>
-          <Page mobile={mobile} page={page} front={index === pages.length - 1}
-            onActivate={() => activate(page)}
-            onDismiss={() => setPages((stack) => stack.filter((item) => item !== page))} />
-        </Suspense>
-      ))}
-      {error && (
-        <div role="alert" className="fixed inset-x-4 bottom-6 z-30 mx-auto flex max-w-lg items-center gap-2 rounded-xl border border-edge bg-surface px-3 py-2 text-body text-fg shadow-lg">
-          <span className="min-w-0 flex-1 break-words">未能加载插件界面 · {error}</span>
-          <button type="button" className="focus-ring text-indigo-400" onClick={reload}>重试</button>
-          <button type="button" className="focus-ring text-fg-secondary" onClick={() => setError(undefined)}>关闭</button>
-        </div>
-      )}
-    </PluginUiRuntime.Provider>
+    <PluginHostPrompts mobile={mobile}>
+      <PluginUiRuntime.Provider value={context}>
+        {children}
+        {!mobile && DesktopFloat && registry.find('app.floating').length > 0 && (
+          <Suspense fallback={null}><DesktopFloat /></Suspense>
+        )}
+        {pages.map((page, index) => live(page, registry) && (
+          <Suspense key={pageKey(page)} fallback={null}>
+            <Page mobile={mobile} page={page} front={index === pages.length - 1}
+              onActivate={() => activate(page)}
+              onDismiss={() => setPages((stack) => stack.filter((item) => item !== page))} />
+          </Suspense>
+        ))}
+        {error && (
+          <div role="alert" className="fixed inset-x-4 bottom-6 z-30 mx-auto flex max-w-lg items-center gap-2 rounded-xl border border-edge bg-surface px-3 py-2 text-body text-fg shadow-lg">
+            <span className="min-w-0 flex-1 break-words">未能加载插件界面 · {error}</span>
+            <button type="button" className="focus-ring text-indigo-400" onClick={reload}>重试</button>
+            <button type="button" className="focus-ring text-fg-secondary" onClick={() => setError(undefined)}>关闭</button>
+          </div>
+        )}
+      </PluginUiRuntime.Provider>
+    </PluginHostPrompts>
   );
 }

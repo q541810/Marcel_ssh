@@ -23,6 +23,7 @@ describe('storedMessageToAgentMessage', () => {
       expect(result.id).toBe('msg-1');
       expect(result.role).toBe('user');
       expect(result.content).toBe('Hello world');
+      expect(result.userInputUnverified).toBeUndefined();
       expect(result.timestamp).toBe('2024-01-01T00:00:00Z');
       expect(result.toolCall).toBeUndefined();
       expect(result.toolResult).toBeUndefined();
@@ -52,6 +53,7 @@ describe('storedMessageToAgentMessage', () => {
         content, userInputJson: JSON.stringify(userInput), imagePathsJson: '["images/one.png"]',
       }));
       expect(message.userInput).toEqual(userInput);
+      expect(message.userInputUnverified).toBeUndefined();
       expect(message.content).toBe(content);
       expect(message.imagePaths).toEqual(['images/one.png']);
     });
@@ -60,7 +62,36 @@ describe('storedMessageToAgentMessage', () => {
       JSON.stringify({ ...userInput, text: '别的内容' })])('keeps old or corrupt rows intact: %s', (userInputJson) => {
       const message = storedMessageToAgentMessage(createStoredMessage({ content, userInputJson }));
       expect(message.userInput).toBeUndefined();
+      expect(message.userInputUnverified).toBe(true);
       expect(message.content).toBe(content);
+    });
+
+    it('缺失元数据时只标记附加段落，保留原文，不解析或隐藏旧消息', () => {
+      const base = { version: 1 as const, text: '我的输入', textAttachments: [] };
+      const file = { id: 'file', name: '文件', content: '/private/path' };
+      for (const input of [
+        userInput,
+        { ...base, textAttachments: [{ ...file, localKind: 'file' as const }] },
+        { ...base, textAttachments: [{ ...file, localKind: 'directory' as const }] },
+        { ...base, imageOriginalPaths: ['/private/image.png'] },
+        { ...base, skills: [{ id: 's', skillId: 's', name: 'skill', content: '原指令' }] },
+        { ...base, replyTo: { toolCallId: 'q', question: '问题' } },
+      ]) {
+        const content = composeUserInput(input);
+        const message = storedMessageToAgentMessage(createStoredMessage({ content }));
+        expect(message.userInputUnverified).toBe(true);
+        expect(message.userInput).toBeUndefined();
+        expect(message.content).toBe(content);
+      }
+    });
+
+    it('有可核对的元数据时，正文里直接写分隔符仍可视为普通文字', () => {
+      const input = { ...userInput, text: content, textAttachments: [] };
+      const message = storedMessageToAgentMessage(createStoredMessage({
+        content, userInputJson: JSON.stringify(input),
+      }));
+      expect(message.userInput?.text).toBe(content);
+      expect(message.userInputUnverified).toBeUndefined();
     });
 
     it('does not attach user presentation metadata to assistant or notice messages', () => {
@@ -69,6 +100,7 @@ describe('storedMessageToAgentMessage', () => {
           role, content, userInputJson: JSON.stringify(userInput),
         }));
         expect(message.userInput).toBeUndefined();
+        expect(message.userInputUnverified).toBeUndefined();
         expect(message.content).toBe(content);
       }
     });

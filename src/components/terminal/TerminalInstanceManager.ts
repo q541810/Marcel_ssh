@@ -977,6 +977,10 @@ registerTerminalSessionView({
   showDisconnectBanner: (id, kind, detail) => terminalInstanceManager.showDisconnectBanner(id, kind, detail),
   setStdinEnabled: (id, enabled) => terminalInstanceManager.setStdinEnabled(id, enabled),
   isAlternateScreen: (id) => terminalInstanceManager.get(id)?.terminal?.buffer.active.type === 'alternate',
+  selection: (id) => {
+    const instance = terminalInstanceManager.get(id);
+    return instance?.visible ? instance.terminal?.getSelection() : undefined;
+  },
   focus: (id) => {
     const instance = terminalInstanceManager.get(id);
     if (!instance?.surface) instance?.terminal?.focus();

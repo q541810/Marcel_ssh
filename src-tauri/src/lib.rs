@@ -954,6 +954,7 @@ pub fn run() {
             commands::plugin_files::cleanup_after_restart(app.handle(), plugins.clone());
             llm::bind_plugin_host(Some(plugins.clone()));
             app.manage(plugins);
+            app.manage(commands::plugin_terminal::TerminalApprovals::default());
             app.manage(app_state);
             // 端口转发管理器：独立托管（不进 AppState），只有转发命令与 ssh_disconnect 用它
             app.manage(crate::port_forward::PortForwardManager::new());
@@ -1122,6 +1123,15 @@ pub fn run() {
             commands::mobile_set_app_foreground,
             commands::plugins::plugin_list,
             commands::plugins::plugin_ui_list,
+            commands::plugins::plugin_ui_check_host,
+            commands::plugin_host::plugin_agent_host_operation,
+            commands::plugin_host::plugin_agent_host_target,
+            commands::plugin_terminal::plugin_terminal_prepare,
+            commands::plugin_terminal::plugin_terminal_execute,
+            commands::plugins::plugin_exchange_list,
+            commands::plugins::plugin_exchange_select,
+            commands::plugins::plugin_profiles,
+            commands::plugins::plugin_profile_change,
             commands::plugins::plugin_ui_service_state,
             commands::plugins::plugin_providers,
             commands::plugins::plugin_select_provider,

@@ -79,6 +79,7 @@ function ImageDialog({
 export default function MobileImageViewer({
   open,
   source,
+  fileHost,
   fileName,
   fileSize,
   onClose,
@@ -488,6 +489,7 @@ export default function MobileImageViewer({
         {/* Keep the existing touch canvas; source loading is shared with desktop. */}
         <SftpImagePreviewSlot
           sftp={source.kind === 'sftp' && status === 'ready'}
+          host={fileHost}
           fileName={fileName}
           fileSize={fileSize}
           mobileControls={chromeVisible}

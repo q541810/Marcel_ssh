@@ -45,9 +45,11 @@ const INITIAL_STATE: ViewState = {
 export default function ImagePreviewModal({
   open,
   source,
+  fileHost,
   fileName,
   fileSize,
   onClose,
+  onCloseStart,
 }: ImagePreviewProps) {
   const { loading, progress, error, imageSrc, status, unavailableKind, onImageError, cancelPending } =
     useImagePreviewSource({ open, source, fileSize });
@@ -67,7 +69,10 @@ export default function ImagePreviewModal({
     closing,
     requestClose,
     onAnimationEnd: onExitAnimationEnd,
-  } = useAnimatedClose(onClose, cancelPending);
+  } = useAnimatedClose(onClose, () => {
+    cancelPending();
+    onCloseStart?.();
+  });
   const imgRef = useRef<HTMLImageElement>(null);
   const dragStartRef = useRef<{
     x: number;
@@ -468,6 +473,7 @@ export default function ImagePreviewModal({
         {/* 图片画布 */}
         <SftpImagePreviewSlot
           sftp={source.kind === 'sftp' && status === 'ready'}
+          host={fileHost}
           fileName={fileName}
           fileSize={fileSize}
         >

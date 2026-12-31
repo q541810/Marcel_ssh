@@ -1,4 +1,5 @@
 import { pluginActionOptions, type PluginManifest } from '@/lib/localPlugins';
+import { hostOperationLabels, supportsHostOperationAt } from '@/lib/pluginHost';
 import { uiPermission, type UiContribution, type UiNode } from '@/lib/pluginUi';
 import slots from '@/lib/pluginUiSlots.json';
 
@@ -33,16 +34,45 @@ export function uiPosition({ slot, mode, key }: UiContribution) {
   return `${where}（${match}）`;
 }
 
-export function uiActions(item: UiContribution, manifest: PluginManifest) {
-  const ids = new Set(item.web?.actions);
+function visitButtons(item: UiContribution, callback: (node: UiNode) => void) {
   const visit = (node?: UiNode) => {
-    if (node?.kind === 'button') ids.add(node.action);
+    if (!node) return;
+    callback(node);
     // 回退版本的内容在提交前才由宿主重新校验。
-    if ((node?.kind === 'row' || node?.kind === 'stack') && Array.isArray(node.children)) {
+    if ((node.kind === 'row' || node.kind === 'stack') && Array.isArray(node.children)) {
       node.children.forEach(visit);
     }
   };
   visit(item.inline);
   visit(item.view);
+}
+
+export function uiActions(item: UiContribution, manifest: PluginManifest) {
+  const ids = new Set(item.web?.actions);
+  visitButtons(item, (node) => {
+    if (node.kind === 'button') ids.add(node.action);
+  });
   return ids.size ? pluginActionOptions(manifest).filter(({ value }) => ids.has(value)) : [];
+}
+
+const hostLabels = new Map<string, string>(Object.entries(hostOperationLabels));
+
+/** 分享同一操作权限的多个入口中至少有一个适配本机。预留权限和页面脚本都不算入口。 */
+export function pluginHostPermissions(ui: ReturnType<typeof pluginUiPermissions>) {
+  const result = new Map<string, { label: string; supported: boolean; entries: Set<string> }>();
+  for (const { item, supported } of ui.values()) {
+    visitButtons(item, (node) => {
+      if (node.kind !== 'host') return;
+      const label = hostLabels.get(node.operation);
+      if (!label) return;
+      const id = 'host:' + node.operation;
+      const info = result.get(id) ?? { label, supported: false, entries: new Set<string>() };
+      if (supported && supportsHostOperationAt(item.slot, node.operation)) {
+        info.supported = true;
+        info.entries.add(item.label);
+      }
+      result.set(id, info);
+    });
+  }
+  return result;
 }

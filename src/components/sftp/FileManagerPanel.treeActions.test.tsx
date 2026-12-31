@@ -4,6 +4,7 @@ import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { PluginUiProvider } from '@/components/plugins/PluginUiProvider';
 import * as localPlugins from '@/lib/localPlugins';
+import { useSessionStore } from '@/stores/sessionStore';
 
 (globalThis as Record<string, unknown>).IS_REACT_ACT_ENVIRONMENT = true;
 (globalThis as Record<string, unknown>).ResizeObserver = class {
@@ -13,6 +14,9 @@ import * as localPlugins from '@/lib/localPlugins';
 };
 
 const mocks = vi.hoisted(() => ({
+  invoke: vi.fn(),
+  open: vi.fn(),
+  uploadFile: vi.fn(),
   sftpListDir: vi.fn(),
   sftpHomeDir: vi.fn(),
   sftpRemove: vi.fn(),
@@ -27,7 +31,10 @@ vi.mock('@/components/terminal/TerminalInstanceManager', () => ({
 }));
 // jsdom 没有真实布局。给文件面板足够宽度，确保这些动作都走可见的目录树。
 vi.mock('@/hooks/useContainerWidth', () => ({ useContainerWidth: () => 900 }));
-vi.mock('@tauri-apps/plugin-dialog', () => ({ open: vi.fn(), save: vi.fn() }));
+vi.mock('@tauri-apps/api/core', async (original) => ({
+  ...await original<typeof import('@tauri-apps/api/core')>(), invoke: mocks.invoke,
+}));
+vi.mock('@tauri-apps/plugin-dialog', () => ({ open: mocks.open, save: vi.fn() }));
 vi.mock('@tauri-apps/plugin-fs', () => ({ stat: vi.fn() }));
 vi.mock('@/lib/tauri', () => ({
   sftpListDir: mocks.sftpListDir,
@@ -45,7 +52,7 @@ vi.mock('@/lib/fileShellActions', () => ({
   sendCdToTerminal: mocks.sendCdToTerminal,
 }));
 vi.mock('@/hooks/useSftpUpload', () => ({
-  useSftpUpload: () => ({ uploadFile: vi.fn(), pickFolder: vi.fn(), uploadFolder: vi.fn() }),
+  useSftpUpload: () => ({ uploadFile: mocks.uploadFile, pickFolder: vi.fn(), uploadFolder: vi.fn() }),
 }));
 vi.mock('@/hooks/useSftpDownload', () => ({
   useSftpDownload: () => ({ startDownload: vi.fn() }),
@@ -134,6 +141,10 @@ async function clickMenu(label: string) {
 
 beforeEach(() => {
   localStorage.clear();
+  const session = { id: 'sess-1', status: 'connected' as const, connectionId: 'user@host:22', createdAt: '2026-01-01' };
+  useSessionStore.setState({ sessions: {
+    'sess-1': session, 'private-session': { ...session, id: 'private-session' },
+  } });
   Object.values(mocks).forEach((m) => m.mockReset());
   mocks.sftpListDir.mockImplementation(async (_s: string, path: string) =>
     path === '/' ? [dir('etc'), dir('srv')] : [],
@@ -155,6 +166,92 @@ afterEach(() => {
 });
 
 describe('桌面目录树：右键菜单与共享动作', () => {
+  async function confirmHost() {
+    const prompt = document.querySelector('[data-plugin-host-prompt]')!;
+    const allow = [...prompt.querySelectorAll('button')].find((b) => b.textContent === '允许一次')!;
+    await act(async () => {
+      // 在 portal 确认时按下鼠标不能被文件右键菜单当作点了外面。
+      allow.dispatchEvent(new MouseEvent('mousedown', { bubbles: true }));
+      allow.click();
+    });
+  }
+
+  it('文件信息卡经确认后才获得单个文件名，传给插件的结果不含路径或服务器', async () => {
+    const file = { ...dir('账本.TXT'), is_dir: false, is_file: true, size: 234 };
+    mocks.sftpListDir.mockResolvedValue([file]);
+    vi.spyOn(localPlugins, 'listPluginUi').mockResolvedValue([{
+      pluginId: 'test.files', pluginName: '文件助手', revision: 'r3', hostOperations: ['files.selection'],
+      contribution: {
+        id: 'pick', slot: 'files.preview', key: 'txt', label: '核对', mode: 'wrap',
+        inline: { kind: 'stack', children: [
+          { kind: 'content' }, { kind: 'host', operation: 'files.selection', label: '取文件信息' },
+          { kind: 'output' },
+        ] },
+      },
+    }]);
+    await act(async () => root.render(
+      <PluginUiProvider mobile={false}>
+        <FileManagerPanel sessionId="private-session" connectionKey="private-host" />
+      </PluginUiProvider>,
+    ));
+    await enterPath('/private/secret');
+    const row = container.querySelector<HTMLElement>('[data-file-name="账本.TXT"]')!;
+    await act(async () => {
+      row.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true }));
+    });
+    const card = document.querySelector('[data-sftp-plugin-preview]')!;
+    expect(card.textContent).not.toContain('账本');
+    await act(async () => card.querySelector<HTMLButtonElement>('button[title="获取所选文件信息"]')!.click());
+    expect(document.querySelector('[data-plugin-host-prompt]')?.textContent).toContain('账本.TXT');
+    expect(card.textContent).not.toContain('账本');
+    await confirmHost();
+    expect(mocks.invoke).toHaveBeenCalledWith('plugin_ui_check_host', {
+      id: 'test.files', revision: 'r3', entry: 'pick', operation: 'files.selection',
+    });
+    expect(card.isConnected).toBe(true);
+    expect(JSON.parse(card.querySelector('[role="status"]')!.textContent!)).toEqual({
+      name: '账本.TXT', extension: 'txt', isDirectory: false, size: 234,
+    });
+    expect(JSON.stringify(mocks.invoke.mock.calls)).not.toContain('private');
+  });
+
+  it.each([false, true])('目录树插件只上传到手选目录，系统选择期间切目录 = %s', async (navigate) => {
+    let send!: (file: string) => void;
+    mocks.open.mockReturnValue(new Promise<string>((done) => { send = done; }));
+    vi.spyOn(localPlugins, 'listPluginUi').mockResolvedValue([{
+      pluginId: 'test.files', pluginName: '文件助手', revision: 'r3', hostOperations: ['files.upload'],
+      contribution: {
+        id: 'send', slot: 'files.menu', key: 'folder', label: '传送',
+        view: { kind: 'host', operation: 'files.upload', label: '发往这里' },
+      },
+    }]);
+    await act(async () => root.render(
+      <PluginUiProvider mobile={false}>
+        <FileManagerPanel sessionId="sess-1" connectionKey="conn-1" />
+      </PluginUiProvider>,
+    ));
+    await rightClick('/etc');
+    await act(async () => {
+      await clickMenu('传送插件 · 文件助手');
+      await import('@/components/plugins/DesktopPluginShell');
+    });
+    await act(async () => document.querySelector<HTMLButtonElement>('button[title="申请上传文件"]')!.click());
+    expect(mocks.open).not.toHaveBeenCalled();
+    expect(document.querySelector('[data-plugin-host-prompt]')?.textContent).toContain('etc');
+    await confirmHost();
+    expect(mocks.open).toHaveBeenCalledOnce();
+    if (navigate) await enterPath('/srv');
+    await act(async () => send('C:/private/plan.txt'));
+    if (navigate) {
+      expect(mocks.uploadFile).not.toHaveBeenCalled();
+    } else {
+      expect(mocks.uploadFile).toHaveBeenCalledWith('C:/private/plan.txt', 'plan.txt', '/etc/plan.txt', expect.any(Function));
+      expect(mocks.invoke.mock.calls.filter(([name]) => name === 'plugin_ui_check_host').length).toBeGreaterThan(1);
+      expect(document.body.textContent).toContain('上传已加入传输中心');
+    }
+    expect(document.body.textContent).not.toContain('C:/private');
+  });
+
   it('按单项类型开放文件和目录操作，信息卡只使用大小与扩展名，停用后原菜单可用', async () => {
     const owner = { pluginId: 'example.files', pluginName: '文件助手', revision: 'r1' };
     const list = vi.spyOn(localPlugins, 'listPluginUi').mockResolvedValue([

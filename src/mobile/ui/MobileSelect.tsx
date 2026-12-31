@@ -69,7 +69,11 @@ export default function MobileSelect<T extends string>({
         </span>
         <ChevronDown className="h-3.5 w-3.5 flex-shrink-0 opacity-70" />
       </button>
-      <MobileSheet open={open} onClose={() => setOpen(false)} title={title ?? ariaLabel}>
+      <MobileSheet
+        open={open}
+        onClose={() => setOpen(false)}
+        title={<span className="line-clamp-2 wrap-anywhere">{title ?? ariaLabel}</span>}
+      >
         <div role="radiogroup" aria-label={ariaLabel} className="px-2 pb-3">
           {options.map((o) => {
             const selected = o.value === value;
@@ -97,7 +101,7 @@ export default function MobileSelect<T extends string>({
                     )}
                   </span>
                   {o.hint && (
-                    <span className="mt-0.5 block text-meta leading-relaxed text-fg-tertiary">
+                    <span className="mt-0.5 block text-meta leading-relaxed text-fg-tertiary wrap-anywhere">
                       {o.hint}
                     </span>
                   )}

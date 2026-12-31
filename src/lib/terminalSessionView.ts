@@ -6,6 +6,8 @@ export interface TerminalSessionView {
   showDisconnectBanner(sessionId: string, kind: TerminalDisconnectKind, detail: string): void;
   setStdinEnabled(sessionId: string, enabled: boolean): void;
   isAlternateScreen(sessionId: string): boolean;
+  /** 只读当前可见终端的选区，不能拿回整屏、回滚区或休眠快照。 */
+  selection?(sessionId: string): string | undefined;
   focus(sessionId: string): void;
 }
 

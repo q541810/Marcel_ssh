@@ -76,6 +76,12 @@ export function joinRemotePath(parent: string, name: string): string {
 
 export type OpenFileKind = 'image' | 'text' | 'binary';
 
+/** SFTP 列目录按 lstat 返回，指向普通文件的软链接也允许尝试打开或下载。
+ * 实际目标由后端再次检查。目录、设备与管道不进入文件选择流程。 */
+export function canOpenEntry(entry: SftpFileEntry): boolean {
+  return !entry.is_dir && (entry.is_file || entry.is_symlink);
+}
+
 /** Image open/preview by extension (desktop isPreviewableImage / IMAGE_EXTENSIONS). */
 export function isImageFileName(name: string): boolean {
   return isPreviewableImage(name);

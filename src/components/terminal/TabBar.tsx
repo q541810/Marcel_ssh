@@ -6,6 +6,7 @@ import { useTaskStore } from '@/stores/taskStore';
 import { getSessionAgentStatus } from '@/stores/agentStatusSelectors';
 import { AgentStatusIndicator } from '@/components/agent/AgentStatusIndicator';
 import { PluginSlot } from '@/components/plugins/PluginSlot';
+import { useTerminalPluginHost } from './useTerminalPluginHost';
 import { useSessionLifecycle } from '@/hooks/useSessionLifecycle';
 import { useHostKeyMismatch } from '@/components/connection/useHostKeyMismatch';
 import { useConnectWithPassword } from '@/components/connection/useConnectWithPassword';
@@ -21,6 +22,7 @@ import RemotePlatformBadge from '@/components/connection/RemotePlatformBadge';
 import type { SavedConnection } from '@/lib/types';
 
 export default function TabBar() {
+  const host = useTerminalPluginHost('terminal.tab');
   const sessions = useSessionStore((s) => s.sessions);
   const activeSessionId = useSessionStore((s) => s.activeSessionId);
   const setActiveSession = useSessionStore((s) => s.setActiveSession);
@@ -249,7 +251,7 @@ export default function TabBar() {
                 </div>
               );
             })}
-            <PluginSlot name="terminal.tab" className="flex shrink-0 items-center gap-1 self-center [&>*]:max-w-[85vw]" />
+            <PluginSlot name="terminal.tab" host={host} className="flex shrink-0 items-center gap-1 self-center [&>*]:max-w-[85vw]" />
           </div>
         </div>
         {activeSessionId && sessions[activeSessionId]?.status === 'connected' &&

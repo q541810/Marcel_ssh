@@ -1,5 +1,5 @@
 import { useCallback, useRef } from 'react';
-import { open } from '@tauri-apps/plugin-dialog';
+import { selectUploadFile } from './selectUploadFile';
 import {
   sftpMkdir,
   sftpRemove,
@@ -245,10 +245,9 @@ export function useFileActions(deps: FileActionsDeps) {
   const pickAndUpload = useCallback(async (destDir: string) => {
     const d = depsRef.current;
     try {
-      const picked = await open({ multiple: false, title: '选择文件' });
+      const picked = await selectUploadFile();
       if (!picked) return;
-      const localPath = Array.isArray(picked) ? picked[0] : picked;
-      const fileName = localPath.split(/[/\\]/).pop() || 'upload';
+      const { localPath, fileName } = picked;
       d.uploadFile(localPath, fileName, joinRemotePath(destDir, fileName), () => {
         void d.refreshDir(destDir);
       });

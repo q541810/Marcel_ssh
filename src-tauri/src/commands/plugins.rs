@@ -6,8 +6,9 @@ use tokio::io::{AsyncRead, AsyncReadExt};
 
 use crate::error::AppError;
 use crate::plugins::{
-    Change, ExtensionTarget, Installed, PluginError, PluginManager, Preview, ProviderBinding,
-    ProviderKind, RunResult, ServiceChange, ServiceState, UiRegistration, MAX_PACKAGE_BYTES,
+    Change, ExchangeBinding, ExchangeChange, ExtensionTarget, Installed, PluginError,
+    PluginManager, Preview, ProfileChange, ProfileState, ProviderBinding, ProviderKind, RunResult,
+    ServiceChange, ServiceState, UiRegistration, MAX_PACKAGE_BYTES,
 };
 use crate::util::{is_content_uri, open_content_uri_file, validate_local_path, ContentOpenMode};
 
@@ -88,6 +89,51 @@ pub async fn plugin_ui_list(
         }
     }
     Ok(entries)
+}
+
+#[tauri::command]
+pub async fn plugin_ui_check_host(
+    manager: State<'_, PluginManager>,
+    id: String,
+    revision: String,
+    entry: String,
+    operation: String,
+) -> Result<(), AppError> {
+    Ok(manager
+        .check_ui_host(id, revision, entry, operation)
+        .await?)
+}
+
+#[tauri::command]
+pub async fn plugin_profiles(
+    manager: State<'_, PluginManager>,
+    conversation_id: String,
+) -> Result<ProfileState, AppError> {
+    Ok(manager.profiles(conversation_id).await?)
+}
+
+#[tauri::command]
+pub async fn plugin_profile_change(
+    manager: State<'_, PluginManager>,
+    conversation_id: String,
+    change: ProfileChange,
+) -> Result<ProfileState, AppError> {
+    Ok(manager.change_profile(conversation_id, change).await?)
+}
+
+#[tauri::command]
+pub async fn plugin_exchange_list(
+    manager: State<'_, PluginManager>,
+) -> Result<Vec<ExchangeBinding>, AppError> {
+    Ok(manager.exchange_bindings().await?)
+}
+
+#[tauri::command]
+pub async fn plugin_exchange_select(
+    manager: State<'_, PluginManager>,
+    change: ExchangeChange,
+) -> Result<Vec<ExchangeBinding>, AppError> {
+    Ok(manager.select_exchange(change).await?)
 }
 
 #[tauri::command]

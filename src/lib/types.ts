@@ -461,6 +461,8 @@ export interface AgentMessage {
   imagePaths?: string[];
   /** 仅 user 消息使用；读取时须校验它能无损重组为 content。 */
   userInput?: UserInputMetadata;
+  /** 仅展示原文，不可把包含未知附加内容的历史输入当作纯正文交给插件。 */
+  userInputUnverified?: true;
   /** 仅本轮显示，不进入历史快照。 */
   pluginMemoryUnavailable?: true;
   /** Current retry attempt number (1-based) for isRetrying messages */

@@ -108,6 +108,35 @@ afterEach(() => {
 });
 
 describe("useAgentAttachments 双端交互适配", () => {
+  it("插件选择文件后撤销授权，不能再导入，原生附件按钮仍可用", async () => {
+    await render();
+    const verify = vi.fn(async () => { throw new Error("授权已撤销"); });
+    mocks.open.mockResolvedValueOnce(["/private.txt"]);
+    await act(async () => {
+      await expect(latest.pickAttachments(verify)).rejects.toThrow("授权已撤销");
+    });
+    expect(verify).toHaveBeenCalledWith();
+    expect(mocks.read).not.toHaveBeenCalled();
+    expect(latest.items).toHaveLength(0);
+    mocks.open.mockResolvedValueOnce(["/notes.txt"]);
+    await act(async () => latest.handleAttach());
+    expect(latest.items[0]?.name).toBe("notes.txt");
+  });
+
+  it("插件选择器取消或回程校验时草稿已清空，不导入文件", async () => {
+    await render();
+    const verify = vi.fn(async () => latest.clear());
+    await act(async () => {
+      expect(await latest.pickAttachments(verify)).toBe(false);
+      expect(verify).not.toHaveBeenCalled();
+      mocks.open.mockResolvedValueOnce(["/notes.txt"]);
+      expect(await latest.pickAttachments(verify)).toBe(false);
+    });
+    expect(verify).toHaveBeenCalledOnce();
+    expect(mocks.read).not.toHaveBeenCalled();
+    expect(latest.items).toHaveLength(0);
+  });
+
   it("会话同步期间可以编辑和导入，但门控解除前不消费发送快照", async () => {
     const reason = "正在同步会话，请稍候";
     await render(args({ sendUnavailableReason: reason }));

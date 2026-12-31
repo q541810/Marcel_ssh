@@ -360,6 +360,7 @@ export default function Terminal() {
                 <FileManagerPanel
                   key={activeSessionId}
                   sessionId={activeSessionId}
+                  visible={activeTab === 'file-manager'}
                   connectionKey={activeSession.configId ?? activeSession.connectionId}
                 />
               )}

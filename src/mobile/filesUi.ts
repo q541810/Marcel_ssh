@@ -7,6 +7,7 @@ import type { StoredTransferItem, TransferKind } from '@/stores/transferStore';
 // 列表排序 / 路径拼接 / 打开方式判定 / 压缩目标路径与桌面共用同一份实现，
 // 已晋升到 @/lib/sftpFileOpen；这里 re-export 保持 mobile 内部 import 路径不破。
 export {
+  canOpenEntry,
   sortFileEntries,
   joinRemotePath,
   isImageFileName,
@@ -120,19 +121,6 @@ export function filesListLoadingMode(
 ): FilesListLoadingMode {
   if (!loading) return 'none';
   return entryCount === 0 ? 'empty' : 'overlay';
-}
-
-/**
- * 条目能否被「打开」（预览 / 编辑）。
- *
- * 后端 list_dir 的 `is_file` 是 `is_regular()`，而 readdir 走 lstat 语义 ——
- * 软链接即使指向普通文件也是 `is_file=false, is_symlink=true`。列表却按
- * `!is_dir` 把它渲染成文件，只按 `is_file` 判定就会得到一个点了没反应的
- * 死按钮（桌面 handleNavigate 同样只认 is_dir / is_file，这里不再对齐它的沉默，
- * 直接按「非目录即可尝试打开」，真正的目录/超大文件由后端明确报错兜底）。
- */
-export function canOpenEntry(entry: SftpFileEntry): boolean {
-  return !entry.is_dir && (entry.is_file || entry.is_symlink);
 }
 
 /** 列表副标题：目录 / 软链接 / 普通文件大小。 */

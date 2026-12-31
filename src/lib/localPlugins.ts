@@ -2,6 +2,7 @@ import { invoke } from '@tauri-apps/api/core';
 import { open } from '@tauri-apps/plugin-dialog';
 import { parseAppError } from './errors';
 import { withForegroundKeepAlive } from './mobileBridge';
+import { hasExchange, type ExchangeServices } from './pluginExchange';
 import type { UiContribution, UiRegistration } from './pluginUi';
 
 export const MODEL_PROVIDER_PERMISSION = 'model.provider';
@@ -10,6 +11,7 @@ export const ACCOUNT_USE = 'account.use';
 export const STORAGE_LOCAL = 'storage.local';
 export const FILES_READ = 'files.read';
 export const FILES_WRITE = 'files.write';
+export const FILES_SHARE = 'files.share';
 export const pluginKeyPattern = /^[!-~]+$/;
 
 export interface OAuthSpec {
@@ -79,7 +81,7 @@ export interface HookSpec {
   op: number;
 }
 
-export interface Services {
+export interface Services extends ExchangeServices {
   accounts?: AccountSpec | null;
   routes: ServiceRoute[];
   settings: SettingField[];
@@ -190,7 +192,7 @@ export const hookPermission = (hook: HookSpec) => `hook:${hook.event}`;
 
 /** 旧包可能预留同名可选权限。只有实际声明的扩展才允许授权。 */
 export function supportsPluginFiles(services: Services) {
-  return !!(services.tools?.length ||
+  return !!(hasExchange(services) || services.tools?.length ||
     services.providers?.some(({ kind }) => kind === 'imageGeneration'));
 }
 
@@ -263,6 +265,13 @@ export function subscribePluginUiActions(listener: (target: UiTarget) => void) {
 export const pluginUiServiceState = ({ id, revision }: UiTarget) =>
   invoke<ServiceState>('plugin_ui_service_state', { id, revision });
 
+/** 只核验操作身份。草稿、消息、终端选区等输入留在对应界面。 */
+export function checkPluginUiHost(entry: UiRegistration, operation: string) {
+  return invoke<void>('plugin_ui_check_host', {
+    id: entry.pluginId, revision: entry.revision, entry: entry.contribution.id, operation,
+  });
+}
+
 export async function runPluginUi(
   entry: UiRegistration,
   action: string,
@@ -300,12 +309,12 @@ export function subscribePluginChanges(listener: (plugins?: InstalledPlugin[]) =
   return () => changes.removeEventListener('change', handle);
 }
 
-export function publishPluginList(plugins: InstalledPlugin[]) {
-  changes.dispatchEvent(new CustomEvent('change', { detail: plugins }));
+export function publishPluginList(plugins?: InstalledPlugin[]) {
+  changes.dispatchEvent(plugins ? new CustomEvent('change', { detail: plugins }) : new Event('change'));
 }
 
 function notifyChange<T>(result: T): T {
-  changes.dispatchEvent(new Event('change'));
+  publishPluginList();
   return result;
 }
 

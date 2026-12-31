@@ -14,6 +14,7 @@ type PluginApprovalMetadata = {
   storage: boolean;
   filesRead: boolean;
   filesWrite: boolean;
+  handoff?: 'data' | 'files';
 };
 
 // 对齐宿主的清单标签校验。保留正常的双向文本和表情组合字符。
@@ -40,6 +41,8 @@ function hasSnapshot(value?: ToolCallInfo['metadata']): value is PluginApprovalM
   return value?.kind === 'pluginApproval' &&
     [value.pluginId, value.pluginName, value.pluginVersion, value.toolId, value.toolName].every(singleLine) &&
     typeof value.storage === 'boolean' && typeof value.filesRead === 'boolean' &&
+    (value.handoff === undefined || value.handoff === 'data' ||
+      (value.handoff === 'files' && value.filesRead)) &&
     typeof value.filesWrite === 'boolean' && Array.isArray(value.routes) &&
     value.routes.every((route) => route && (route.method === 'GET' || route.method === 'POST') &&
       readableEndpoint(route.endpoint) && typeof route.useAccount === 'boolean');
@@ -53,7 +56,7 @@ export function ApprovalToolName({ name, metadata }: Pick<ToolCallInfo, 'name' |
 }
 
 function PluginPermissions({ snapshot }: { snapshot: PluginApprovalMetadata }) {
-  const { routes, storage, filesRead, filesWrite } = snapshot;
+  const { routes, storage, filesRead, filesWrite, handoff } = snapshot;
   const canUpload = routes.some((route) => route.method === 'POST');
   return (
     <div className="space-y-1 text-meta leading-relaxed text-fg-secondary">
@@ -69,7 +72,15 @@ function PluginPermissions({ snapshot }: { snapshot: PluginApprovalMetadata }) {
             ))}
           </ul>
         </>
-      ) : <p>本次调用未授权联网。</p>}
+      ) : !handoff && <p>本次调用未授权联网。</p>}
+      {handoff && (
+        <p className="text-amber-300">
+          {handoff === 'files'
+            ? '可将数据和文件交给已关联的其他插件。'
+            : '可将数据发给已关联的其他插件。'}
+          接收方可能保存或上传这些内容。
+        </p>
+      )}
       {filesRead && (
         <p>{canUpload
           ? '可读取你本次手动选择的文件，并可能上传到上述服务。'

@@ -3,13 +3,15 @@ import {
 } from 'react';
 import { Puzzle } from 'lucide-react';
 import { runPluginUi } from '@/lib/localPlugins';
+import type { HostOperation, PluginHost } from '@/lib/pluginHost';
 import type { UiContext, UiEntry, UiNode, UiRegistration } from '@/lib/pluginUi';
 import {
   composeUi, emptyUiContext, hasPage, planUiChildren, uiHasOutput, uiToken,
 } from '@/lib/pluginUiRegistry';
 import { usePluginRequest } from '@/components/settings/usePluginRequest';
 import { useMessagePluginRun, useMessagePluginState } from '@/hooks/messagePluginState';
-import { PluginUiRuntime, usePluginEntries, type PluginPage } from './pluginUiRuntime';
+import { hostKey, PluginUiRuntime, usePluginEntries, type PluginPage } from './pluginUiRuntime';
+import { usePluginHostAction } from './usePluginHostAction';
 import { PluginView } from './PluginView';
 import { sourceRenderer, type SourceText } from './PluginSource';
 
@@ -54,26 +56,38 @@ interface Presentation extends PluginPage {
   sourceText?: SourceText;
 }
 
+interface ViewResult {
+  output: string;
+  resultVersion: number;
+  operation?: HostOperation;
+}
+
 /** 一份声明一个请求生命周期。取消、退出、换修订、停用都走原有的宿主票据。 */
-function Surface({ entry, context, parents, node, page, active = true, content, fallback, sourceText, plan }: Presentation) {
+function Surface({ entry, context, parents, host, node, page, active = true, content, fallback, sourceText, plan }: Presentation) {
   const runtime = useContext(PluginUiRuntime);
   const c = entry.contribution;
-  const cacheKey = [...parents, entry].map(uiToken).join('/');
-  const [{ output, resultVersion }, setResult] = useMessagePluginState(cacheKey, 'output', { output: '', resultVersion: 0 });
+  // 有宿主操作的表单可能含用户刚授权读取的内容，不能留在虚拟列表缓存里。
+  const cacheKey = entry.hostOperations?.length ? undefined : [...parents, entry].map(uiToken).join('/');
+  const [{ output, resultVersion, operation }, setResult] =
+    useMessagePluginState<ViewResult>(cacheKey, 'output', { output: '', resultVersion: 0 });
   const [conflict, setConflict] = useState(false);
-  const request = usePluginRequest(() => { setConflict(true); runtime.reload(); }, active, cacheKey);
-  useMessagePluginRun(request.busy);
+  const onConflict = () => { setConflict(true); runtime.reload(); };
+  const request = usePluginRequest(onConflict, active, cacheKey);
+  const controls = usePluginHostAction(entry, host, active && !conflict, request.clear, onConflict);
+  useMessagePluginRun(request.busy || controls.busy);
   const renderSource = useMemo(() => node && sourceRenderer(node, sourceText), [node, sourceText]);
   const children = useMemo(() => plan ?? (node && planUiChildren(runtime.registry, entry, node, parents)),
     [plan, runtime.registry, entry, node, parents]);
   const web = page ? c.web : undefined;
   const compact = !page && compactSlots.has(c.slot);
-  const busy = request.busy || !active || conflict;
-  const open = () => runtime.show({ entry, context, parents });
+  const busy = request.busy || controls.busy || !active || conflict;
+  const open = () => runtime.show({ entry, context, parents, host });
+  const outputResult = (text: string, origin?: HostOperation) =>
+    setResult((prev) => ({ output: text, resultVersion: prev.resultVersion + 1, operation: origin }));
   function run(action: string, input: string) {
     if (busy || (web && !web.actions?.includes(action))) return;
-    void request.run((id) => runPluginUi(entry, action, input, id), (result) =>
-      setResult((prev) => ({ output: result.output, resultVersion: prev.resultVersion + 1 })));
+    controls.clear();
+    void request.run((id) => runPluginUi(entry, action, input, id), (result) => outputResult(result.output));
   }
   function renderSlot(id: string) {
     const contributions = children?.get(entry)?.get(id);
@@ -92,20 +106,21 @@ function Surface({ entry, context, parents, node, page, active = true, content, 
         </Suspense>
       ) : node && (
         <PluginView cacheKey={cacheKey} node={node} context={context} run={run} output={output} resultVersion={resultVersion} busy={busy}
+          host={controls} outputResult={outputResult} outputOrigin={operation}
           open={open} renderSlot={renderSlot} content={content} compact={compact}
           singleLine={!page && c.slot === 'agent.model.label'}
           renderSource={renderSource} Picker={runtime.Picker} />
       )}
-      {request.busy && (
+      {(request.busy || (controls.busy && !controls.confirming)) && (
         <span role="status" className="inline-flex items-center gap-2 text-meta text-fg-secondary">
-          {request.cancelling ? '正在取消…' : '运行中…'}
-          <button type="button" className="focus-ring underline" disabled={request.cancelling}
-            onClick={request.cancel}>取消</button>
+          {request.cancelling || controls.cancelling ? '正在取消…' : '运行中…'}
+          <button type="button" className="focus-ring underline" disabled={request.cancelling || controls.cancelling}
+            onClick={request.busy ? request.cancel : controls.cancel}>取消</button>
         </span>
       )}
-      {(conflict || request.feedback) && (
+      {(conflict || request.feedback || controls.feedback) && (
         <span role="status" className="whitespace-pre-wrap break-words text-meta text-fg-secondary">
-          {conflict ? '插件已更改，请重新打开。' : request.feedback?.message}
+          {conflict ? '插件已更改，请重新打开。' : controls.feedback || request.feedback?.message}
         </span>
       )}
       {node && output && !uiHasOutput(node) && (
@@ -125,7 +140,7 @@ function Inline(props: Presentation) {
     return (
       <button type="button" data-plugin-ui-inline title={name} aria-label={name} disabled={!active}
         className={`pressable focus-ring inline-flex max-w-full shrink-0 items-center gap-1.5 rounded-lg bg-fill px-2.5 text-meta font-medium text-fg hover:bg-fill-strong ${mobile ? 'min-h-9' : 'min-h-7'}`}
-        onClick={(event) => { event.stopPropagation(); show({ entry, context, parents }); }}
+        onClick={(event) => { event.stopPropagation(); show({ entry, context, parents, host: props.host }); }}
         onKeyDown={(event) => { if (event.key !== 'Escape') event.stopPropagation(); }}>
         <Puzzle size={14} aria-hidden className="shrink-0 text-fg-secondary" />
         <span className="truncate">{c.label}</span>
@@ -166,13 +181,14 @@ interface SlotProps {
   name: string;
   slotKey?: string;
   context?: UiContext;
+  host?: PluginHost;
   sourceText?: SourceText;
   children?: ReactNode;
   className?: string;
   as?: 'span' | 'div';
 }
 
-function MountedSlot({ name, entries, sourceText, children, className, as: Group = 'div' }:
+function MountedSlot({ name, entries, sourceText, host, children, className, as: Group = 'div' }:
   SlotProps & { entries: UiEntry[] }) {
   const [original, setOriginal] = useState(false);
   const { replacement, wraps, additions } = composeUi(entries);
@@ -180,12 +196,12 @@ function MountedSlot({ name, entries, sourceText, children, className, as: Group
   if (!original) {
     if (replacement) {
       tree = <Inline key={uiToken(replacement)} entry={replacement} context={replacement.context}
-        parents={noParents} sourceText={sourceText} fallback={children} />;
+        parents={noParents} host={host} sourceText={sourceText} fallback={children} />;
     }
     for (let i = wraps.length - 1; i >= 0; --i) {
       const wrap = wraps[i];
       tree = <Inline key={uiToken(wrap)} entry={wrap} context={wrap.context}
-        parents={noParents} content={tree} fallback={tree} sourceText={sourceText} />;
+        parents={noParents} host={host} content={tree} fallback={tree} sourceText={sourceText} />;
     }
   }
   const modelLabel = name === 'agent.model.label';
@@ -202,7 +218,7 @@ function MountedSlot({ name, entries, sourceText, children, className, as: Group
       )}
       {tree}
       {additions.map((item) => (
-        <Inline key={uiToken(item)} entry={item} context={item.context} parents={noParents} />
+        <Inline key={uiToken(item)} entry={item} context={item.context} parents={noParents} host={host} />
       ))}
     </Group>
   );
@@ -210,7 +226,7 @@ function MountedSlot({ name, entries, sourceText, children, className, as: Group
 
 /** 没装插件时不多加 DOM。替换只作用于这一段，用户仍能查看宿主的原始内容。 */
 export function PluginSlot(props: SlotProps) {
-  const entries = usePluginEntries(props.name, props.slotKey, props.context);
+  const entries = usePluginEntries(props.name, props.slotKey, props.context, props.host);
   if (!entries.length) return props.children ?? null;
-  return <MountedSlot key={props.name + ':' + (props.slotKey ?? '')} entries={entries} {...props} />;
+  return <MountedSlot key={JSON.stringify([props.name, props.slotKey, hostKey(props.host)])} entries={entries} {...props} />;
 }

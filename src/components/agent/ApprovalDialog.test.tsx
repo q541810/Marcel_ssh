@@ -78,6 +78,8 @@ describe('插件与内置工具共用审批入口', () => {
   it.each([
     undefined,
     { ...snapshot, storage: 'false' },
+    { ...snapshot, handoff: 'files' },
+    { ...snapshot, handoff: 'anything' },
     { ...snapshot, pluginName: '普通工具\u202e' },
     { ...snapshot, routes: [null] },
     { ...snapshot, routes: [{ endpoint: 'https://private@example.test/', method: 'GET', useAccount: true }] },
@@ -89,6 +91,17 @@ describe('插件与内置工具共用审批入口', () => {
     expect(container.textContent).not.toContain('非当前会话');
     expect(container.querySelector('bdi')).toBeNull();
     expect(JSON.parse(container.querySelector('pre')!.textContent!)).toEqual(args);
+  });
+
+  it('仅有跨插件调用时仍告知数据去向，不声称本次调用一定离线', () => {
+    render(true, true, {
+      ...TOOL_CALL, name, metadata: { ...snapshot, handoff: 'data' },
+      arguments: { handoff: 'files' },
+    });
+    expect(container.textContent).toContain('可将数据发给已关联的其他插件');
+    expect(container.textContent).toContain('接收方可能保存或上传');
+    expect(container.textContent).not.toContain('数据和文件');
+    expect(container.textContent).not.toContain('本次调用未授权联网');
   });
 
   it('由插件接管的记忆工具显示本次插件，保留目标机器提示和真实的联网范围', () => {

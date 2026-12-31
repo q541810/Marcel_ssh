@@ -38,6 +38,7 @@ import { useFileTree } from '@/hooks/useFileTree';
 import FileEditorModal from './FileEditorModal';
 import ImagePreviewModal from './ImagePreviewModal';
 import { SftpPluginMenu } from './SftpPluginSlots';
+import { useSftpPluginHost } from './useSftpPluginHost';
 import { useFolderPluginItems } from './useFolderPluginItems';
 import CompressModal from './CompressModal';
 import { useFileClipboardStore } from '@/stores/fileClipboardStore';
@@ -57,9 +58,10 @@ import { resolveTreeDropTarget, type TreeDropTarget } from './fileTreeDrop';
 interface FileManagerPanelProps {
   sessionId: string;
   connectionKey: string;
+  visible?: boolean;
 }
 
-export default function FileManagerPanel({ sessionId, connectionKey }: FileManagerPanelProps) {
+export default function FileManagerPanel({ sessionId, connectionKey, visible }: FileManagerPanelProps) {
   // 订阅收窄到真正参与渲染的两个字段：订阅整份 settings 时，字号手势的
   // preview tick、主题切换等任何设置更新都会把整张文件表重渲染一遍。
   // 只在初始化读一次的字段（旧版路径记忆、显示隐藏的初值、树宽初值）改
@@ -93,7 +95,6 @@ export default function FileManagerPanel({ sessionId, connectionKey }: FileManag
   const [menuTargets, setMenuTargets] = useState<SftpFileEntry[]>([]);
   /** 目录树右键菜单：锚点 + 被指的目录。 */
   const [treeMenu, setTreeMenu] = useState<{ x: number; y: number; target: FileTarget } | null>(null);
-  const folderPluginItems = useFolderPluginItems();
   const [menuPos, setMenuPos] = useState<{ x: number; y: number }>({ x: 0, y: 0 });
   const [deleteConfirm, setDeleteConfirm] = useState<FileTarget[]>([]);
   const [selected, setSelected] = useState<Set<string>>(new Set());
@@ -252,6 +253,8 @@ export default function FileManagerPanel({ sessionId, connectionKey }: FileManag
 
   useEffect(() => {
     loadDirectory(currentPath, false);
+    setMenuEntry(null);
+    setMenuTargets([]);
     setSelected(new Set());
     setFocusedName(null);
   }, [currentPath, loadDirectory]);
@@ -267,6 +270,7 @@ export default function FileManagerPanel({ sessionId, connectionKey }: FileManag
   useEffect(() => {
     const handleClickOutside = (e: MouseEvent) => {
       if (menuRef.current && !menuRef.current.contains(e.target as Node)) {
+        if (e.target instanceof Element && e.target.closest('[data-plugin-host-prompt]')) return;
         // 插件信息卡的下拉选项通过 portal 呈现，点选时仍属于当前菜单。
         if (e.target instanceof Element && e.target.closest('[role="listbox"]') &&
             menuRef.current.querySelector('[data-plugin-ui-picker] [aria-expanded="true"]')) return;
@@ -509,6 +513,16 @@ export default function FileManagerPanel({ sessionId, connectionKey }: FileManag
     setMenuTargets([]);
   };
   useEscapeLayer(menuEntry !== null && menuTargets.length > 0, closeMenu);
+
+  const filePlugins = useSftpPluginHost({
+    sessionId, currentPath, visible, entries, loadedPath, previewFile, editorOpen: !!editorFile,
+    startDownload, uploadFile, onUploaded: refreshDir,
+    openFile: ({ path, name, size }) => {
+      closeMenu();
+      openFileByPath(path, name, size);
+    },
+  });
+  const folderPluginItems = useFolderPluginItems(treeMenu ? filePlugins.forFolder(treeMenu.target) : undefined);
 
   const entriesToTargets = (list: SftpFileEntry[]) =>
     list.map((e) => targetFromEntry(currentPath, e));
@@ -1226,7 +1240,8 @@ export default function FileManagerPanel({ sessionId, connectionKey }: FileManag
         >
           {menuTargets.length === 1 ? (
             <>
-              <SftpPluginMenu key={menuEntry.name} entry={menuEntry} variant="desktop" onClose={closeMenu} />
+              <SftpPluginMenu key={menuEntry.name} entry={menuEntry} variant="desktop"
+                host={filePlugins.forEntry(menuEntry)} onClose={closeMenu} />
               {menuEntry.is_dir && (
                 <>
                   <button
@@ -1480,9 +1495,11 @@ export default function FileManagerPanel({ sessionId, connectionKey }: FileManag
         <ImagePreviewModal
           key={`${sessionId}:${previewFile.path}`}
           open={!!previewFile}
+          fileHost={filePlugins.forPreview}
           source={{ kind: 'sftp', sessionId, filePath: previewFile.path }}
           fileName={previewFile.name}
           fileSize={previewFile.size}
+          onCloseStart={filePlugins.closePreview}
           onClose={() => setPreviewFile(null)}
         />
       )}

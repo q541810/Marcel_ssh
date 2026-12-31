@@ -118,43 +118,53 @@ export function useAgentAttachments({
     [draftKey],
   );
 
-  const handleAttach = useCallback(async () => {
-    if (!canInteract || pickerOpen.current) return;
+  const pickAttachments = useCallback(async (beforeImport?: () => Promise<void>) => {
+    if (!canInteract || pickerOpen.current) return false;
     pickerOpen.current = true;
     const importId = beginDraftImport(draftKey);
     let selected: string | string[] | null;
     let targetKey: string | null = null;
     try {
       // manager 记录归属：普通切会话保持原草稿，首次建会话跟随迁移。
-      selected = await withForegroundKeepAlive(keepAliveEnabled, () =>
-        open({
-          multiple: true,
-          title: "添加图片和文件",
-          filters: ATTACH_FILE_PICKER_FILTERS,
-        }),
-      );
-    } catch (error) {
-      const errorTargetKey = draftImportTarget(importId);
-      if (errorTargetKey && !isAttachmentDialogCancelled(error)) {
-        useAgentDraftStore
-          .getState()
-          .setNotice(
-            errorTargetKey,
-            `打开文件选择器失败：${getErrorMessage(error)}`,
-          );
+      try {
+        selected = await withForegroundKeepAlive(keepAliveEnabled, () =>
+          open({
+            multiple: true,
+            title: "添加图片和文件",
+            filters: ATTACH_FILE_PICKER_FILTERS,
+          }),
+        );
+      } catch (error) {
+        const errorTargetKey = draftImportTarget(importId);
+        if (errorTargetKey && !isAttachmentDialogCancelled(error)) {
+          useAgentDraftStore
+            .getState()
+            .setNotice(
+              errorTargetKey,
+              `打开文件选择器失败：${getErrorMessage(error)}`,
+            );
+        }
+        return false;
       }
-      return;
-    } finally {
+      if (!selected?.length || !draftImportTarget(importId)) return false;
+      // 插件的授权可能在系统选择器停留期间被撤销。校验回调拿不到路径。
+      if (beforeImport) await beforeImport();
       targetKey = draftImportTarget(importId);
+    } finally {
       endDraftImport(importId);
       pickerOpen.current = false;
     }
     // 选择器关闭后再导入；旧导入完成时不能解开后一次选择器的锁。
-    if (!selected || !targetKey) return;
+    if (!targetKey) return false;
     await useAgentDraftStore
       .getState()
       .importPaths(targetKey, Array.isArray(selected) ? selected : [selected]);
+    return true;
   }, [canInteract, draftKey, keepAliveEnabled]);
+
+  const handleAttach = useCallback(async () => {
+    await pickAttachments();
+  }, [pickAttachments]);
 
   const handlePaste = useCallback(
     async (event: React.ClipboardEvent<HTMLTextAreaElement>) => {
@@ -262,6 +272,7 @@ export function useAgentAttachments({
     clear,
     dismissNotice,
     handleAttach,
+    pickAttachments,
     handlePaste,
     handleDragOver,
     handleDragLeave,

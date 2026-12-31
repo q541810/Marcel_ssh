@@ -1,6 +1,6 @@
 import type { StoredMessage, AgentMessage } from '@/lib/types';
 import { normalizeDisposition } from '@/lib/disposition';
-import { validateUserInput } from '@/lib/userInput';
+import { hasUserInputSection, validateUserInput } from '@/lib/userInput';
 
 // ───────────────────────── Conversion Strategies ─────────────────────────
 
@@ -291,12 +291,16 @@ export function storedMessageToAgentMessage(m: StoredMessage): AgentMessage {
     turnState: m.turnState ?? undefined,
   };
 
-  if (m.role === 'user' && m.userInputJson) {
+  if (m.role === 'user' && m.userInputJson != null) {
     try {
       base.userInput = validateUserInput(m.content, JSON.parse(m.userInputJson), base.imagePaths?.length ?? 0);
     } catch {
       // 无可靠附件结构：仍展示完整 content，不改写旧消息。
     }
+    if (!base.userInput) base.userInputUnverified = true;
+  } else if (m.role === 'user' && hasUserInputSection(m.content)) {
+    // 早期附件直接追加在输入框里，不能确定哪些文字是用户输入的。
+    base.userInputUnverified = true;
   }
 
   // 压缩摘要落库消息：还原为 CompactionCard 展示（done 卡，默认展开摘要）

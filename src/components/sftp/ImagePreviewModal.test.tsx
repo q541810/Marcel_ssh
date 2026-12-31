@@ -141,6 +141,46 @@ afterEach(() => {
 });
 
 describe('ImagePreviewModal 共享预览', () => {
+  it('SFTP 图片里的文件操作先交宿主确认，Escape 只收起确认层', async () => {
+    native.read.mockResolvedValue({ localPath: 'preview/remote.png' });
+    const download = vi.fn(() => '已提交');
+    const onClose = vi.fn();
+    const onCloseStart = vi.fn();
+    vi.spyOn(localPlugins, 'listPluginUi').mockResolvedValue([{
+      pluginId: 'example.files', pluginName: '文件助手', revision: 'r1', hostOperations: ['files.download'],
+      contribution: {
+        id: 'preview', slot: 'files.preview', mode: 'wrap', key: 'png', label: '图片工具',
+        inline: { kind: 'stack', children: [
+          { kind: 'content' }, { kind: 'host', operation: 'files.download', label: '保存到本机' },
+        ] },
+      },
+    }]);
+    await act(async () => root.render(
+      <PluginUiProvider mobile={false}>
+        <Harness options={{
+          source: { kind: 'sftp', sessionId: 'private-session', filePath: '/private/file.png' },
+          fileName: 'file.png', fileSize: 1024,
+          fileHost: { key: 'current', actions: { 'files.download': download } },
+          onCloseStart,
+        }} onClose={onClose} />
+      </PluginUiProvider>,
+    ));
+    await decoded();
+    await act(async () => document.querySelector<HTMLButtonElement>('button[title="申请下载文件"]')!.click());
+    const prompt = document.querySelector('[data-plugin-host-prompt]')!;
+    expect(prompt.contains(document.activeElement)).toBe(true);
+    await key('Escape');
+    await act(async () => vi.advanceTimersByTime(450));
+    expect(prompt.isConnected).toBe(false);
+    expect(download).not.toHaveBeenCalled();
+    expect(onCloseStart).not.toHaveBeenCalled();
+    expect(onClose).not.toHaveBeenCalled();
+    expect(image()).toBeTruthy();
+    await click('关闭');
+    expect(onCloseStart).toHaveBeenCalledOnce();
+    expect(onClose).not.toHaveBeenCalled();
+  });
+
   it('SFTP 插件可以包裹画布，输入框与插件弹窗不触发图片快捷键或把预览一并关闭', async () => {
     native.read.mockResolvedValue({ localPath: 'preview/remote.png' });
     vi.spyOn(localPlugins, 'listPluginUi').mockResolvedValue([{

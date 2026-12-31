@@ -28,6 +28,7 @@ import type { AgentMessage, Skill } from "@/lib/types";
 import { expandSkillForInput } from "@/lib/skillInvocation";
 import ChatHistoryModal, { ConversationFind } from "@/components/settings/ChatHistoryModal";
 import AgentTranscript from "./AgentTranscript";
+import { AgentPluginScope } from "./AgentPluginScope";
 import { isCommandDraft } from "./agentCommandEntries";
 import PlanList from "./PlanList";
 import type { AgentCommandMenuHandle } from "./AgentCommandMenu";
@@ -440,6 +441,8 @@ export default function AgentPanel() {
         />
       )}
 
+      <AgentPluginScope session={activeSession} enabled={canInteract && !isSubConversation}
+        attachments={attachments} inputRef={inputRef} userJustSentRef={userJustSentRef}>
       {/* Messages */}
       <AgentTranscript
         conversationId={activeConversationId}
@@ -533,7 +536,7 @@ export default function AgentPanel() {
           registry={registry}
           activeConversation={activeConversation}
           activeConversationId={draftConversationId}
-          setConversationModel={(id, modelId) => setConversationModel(id, modelId, (text) => showNotice(text, true))}
+          setConversationModel={(id, modelId, scope) => setConversationModel(id, modelId, (text) => showNotice(text, true), scope)}
           setConversationEffort={setConversationEffort}
           onSend={() => void handleSend()}
           onInsert={() => void handleSend(true)}
@@ -542,6 +545,7 @@ export default function AgentPanel() {
         />
       )}
 
+      </AgentPluginScope>
       {findOrigin && canFind &&
         <ConversationFind key={activeConversationId} onClose={closeFind} />}
       <ChatHistoryModal fromAgent open={showHistoryModal}

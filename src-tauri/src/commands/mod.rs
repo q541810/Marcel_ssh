@@ -16,6 +16,8 @@ pub mod mcp;
 pub mod mcp_server;
 pub mod memory;
 pub mod plugin_files;
+pub mod plugin_host;
+pub mod plugin_terminal;
 pub mod plugins;
 pub mod port_forward;
 pub mod quick_command;

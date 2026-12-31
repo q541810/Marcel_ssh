@@ -307,10 +307,7 @@ export async function blobToText(blob: Blob): Promise<string> {
   return decodeTextBytes(new Uint8Array(buffer));
 }
 
-/** 将文本文件包装成带文件名标记的输入框内容。 */
-export function wrapTextAttachment(name: string, content: string): string {
-  return `\n\n===== 文件名: ${name} =====\n${content}`;
-}
+export { wrapTextAttachment } from "./userInput";
 
 /** 读取本地文件（含 Android SAF content://），经后端 agent_read_local_file。 */
 export async function readLocalAttachment(

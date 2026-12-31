@@ -1,0 +1,302 @@
+// @vitest-environment jsdom
+import { act } from 'react';
+import { createRoot, type Root } from 'react-dom/client';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import type { invoke } from '@tauri-apps/api/core';
+import { ModeSelector } from '@/components/agent/panel/ModeSelector';
+import MobileSheet from '@/mobile/ui/MobileSheet';
+import MobileSelect from '@/mobile/ui/MobileSelect';
+import { resetBackHandlers } from '@/lib/backHandler';
+import { emptyRegistry, pluginChannelUrl } from '@/lib/llmRegistry';
+import { accountPlugin } from '@/lib/modelPlugin.test-fixture';
+import { publishPluginList, type InstalledPlugin } from '@/lib/localPlugins';
+import type { ExchangeBinding } from '@/lib/pluginExchange';
+import type { LlmRegistry } from '@/lib/types';
+import { newProfile, type PluginProfile, type ProfileState } from '@/lib/pluginProfiles';
+import { PluginProfiles } from './PluginProfiles';
+
+const { ipc } = vi.hoisted(() => ({ ipc: vi.fn<typeof invoke>() }));
+vi.mock('@tauri-apps/api/core', () => ({ invoke: ipc }));
+vi.mock('@tauri-apps/plugin-dialog', () => ({ open: vi.fn() }));
+
+const originalScroll = HTMLElement.prototype.scrollIntoView;
+const registry: LlmRegistry = {
+  ...emptyRegistry(),
+  channels: [{ id: 'c', name: '本机模型', baseUrl: 'http://127.0.0.1', enabled: true }],
+  models: [{ id: 'm', channelId: 'c', modelName: '测试模型' }],
+};
+const installed = accountPlugin('example.memory', '外部记忆');
+installed.manifest.services!.providers = [{ kind: 'memory', op: 5 }];
+installed.grants.push('provider:memory');
+const member = { id: 'example.memory', name: '外部记忆', revision: installed.revision };
+const saved: PluginProfile = {
+  ...newProfile(), id: 'p', revision: 'r1', name: '日常', plugins: [member],
+  modelId: 'm', inUse: 1, problem: null,
+};
+const model = vi.fn<(conversationId: string, modelId: string, scope: 'conversationOnly') => Promise<void>>();
+const write = vi.fn<() => Promise<ProfileState>>();
+let profiles: ProfileState;
+let plugins: InstalledPlugin[];
+let bindings: ExchangeBinding[];
+let root: Root;
+let container: HTMLDivElement;
+
+beforeEach(() => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  vi.stubGlobal('ResizeObserver', class { observe() {} disconnect() {} });
+  HTMLElement.prototype.scrollIntoView = vi.fn();
+  profiles = { profiles: [saved], activeId: null, selection: 's1' };
+  plugins = [installed];
+  bindings = [];
+  model.mockResolvedValue(undefined);
+  ipc.mockImplementation(async (cmd) => {
+    switch (cmd) {
+      case 'plugin_profiles': return profiles;
+      case 'plugin_list': return plugins;
+      case 'plugin_exchange_list': return bindings;
+      case 'plugin_profile_change': return write();
+      default: throw new Error('意外调用 ' + cmd);
+    }
+  });
+  container = document.createElement('div');
+  document.body.append(container);
+  root = createRoot(container);
+});
+
+afterEach(() => {
+  act(() => root.unmount());
+  container.remove();
+  resetBackHandlers();
+  HTMLElement.prototype.scrollIntoView = originalScroll;
+  vi.unstubAllGlobals();
+  vi.resetAllMocks();
+});
+
+async function render(mobile: boolean, conversationId = '对话一', models = registry) {
+  const props = { conversationId, registry: models, setConversationModel: model };
+  await act(async () => root.render(mobile
+    ? <PluginProfiles key={conversationId} {...props} open Sheet={MobileSheet} Picker={MobileSelect} onClose={vi.fn()} />
+    : <ModeSelector mode="agent" setMode={vi.fn()} profileSession={props} />,
+  ));
+}
+
+function button(name: string) {
+  const result = Array.from(document.querySelectorAll('button'))
+    .find((node) => node.getAttribute('aria-label') === name || node.textContent === name);
+  expect(result, name).toBeDefined();
+  return result!;
+}
+
+async function click(name: string) {
+  const node = button(name);
+  await act(async () => node.click());
+}
+
+async function open(mobile: boolean, models = registry) {
+  await render(mobile, '对话一', models);
+  if (!mobile) {
+    // 由实际桌面输入区的模式菜单进入，未进入组合页时不读取密钥状态。
+    await click('Agent');
+    expect(ipc).not.toHaveBeenCalledWith('plugin_list');
+    await click('插件组合');
+  }
+}
+
+async function pick(label: string, text: string) {
+  const trigger = document.querySelector<HTMLButtonElement>('button[aria-label^="' + label + '"]');
+  await act(async () => trigger!.click());
+  const popovers = document.querySelectorAll('[role=listbox]:not(.dropdown-exit),[role=radiogroup]');
+  const options = [...popovers[popovers.length - 1].querySelectorAll<HTMLElement>('[role=option],[role=radio]')];
+  const choice = options.find((node) => node.textContent?.includes(text));
+  expect(choice, text).toBeDefined();
+  await act(async () => {
+    if (choice!.matches('[role=radio]')) choice!.click();
+    else choice!.dispatchEvent(new MouseEvent('pointerdown', { bubbles: true }));
+  });
+}
+
+describe.each([false, true])('会话插件组合 手机=%s', (mobile) => {
+  it('新建组合明确选择插件、服务和模型，先保存再应用，只改变此对话', async () => {
+    profiles = { ...profiles, profiles: [] };
+    await open(mobile);
+    await click('新建组合');
+    const input = document.querySelector<HTMLInputElement>('input[placeholder]')!;
+    act(() => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(input, ' 日常 ');
+      input.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    await click('外部记忆 · example.memory');
+    await pick('长期记忆', '外部记忆');
+    await pick('组合模型', '测试模型');
+    const providers = saved.providers.map(({ kind }) => ({
+      kind, pluginId: kind === 'memory' ? member.id : null,
+    }));
+    const first = { ...profiles, profiles: [{ ...saved, providers }] };
+    write.mockResolvedValueOnce(first);
+    await click('保存组合');
+    expect(ipc).toHaveBeenCalledWith('plugin_profile_change', {
+      conversationId: '对话一',
+      change: { op: 'save', profile: {
+        id: null, name: '日常', modelId: 'm', revision: null, providers,
+        plugins: [{ id: member.id, revision: member.revision }],
+      } },
+    });
+    expect(model).not.toHaveBeenCalled();
+    write.mockResolvedValueOnce({ ...first, activeId: 'p', selection: 's2' });
+    await click('选用组合 日常');
+    expect(ipc).toHaveBeenLastCalledWith('plugin_profile_change', {
+      conversationId: '对话一', change: { op: 'select', id: 'p', revision: 'r1', selection: 's1' },
+    });
+    expect(model).toHaveBeenCalledWith('对话一', 'm', 'conversationOnly');
+    expect(document.body.textContent).toContain('已选用「日常」');
+    write.mockResolvedValueOnce(first);
+    await click('恢复全局');
+    expect(ipc).toHaveBeenLastCalledWith('plugin_profile_change', {
+      conversationId: '对话一', change: { op: 'select', id: null, revision: null, selection: 's2' },
+    });
+    expect(model).toHaveBeenCalledTimes(1);
+  });
+
+  it('同名重装不能顶替失效修订，必须重新选中才能更新组合', async () => {
+    profiles = { ...profiles, profiles: [{ ...saved, plugins: [{ ...member, revision: null }] }] };
+    await open(mobile);
+    expect(button('选用组合 日常').disabled).toBe(true);
+    await click('编辑组合 日常');
+    expect(button('保存组合').disabled).toBe(true);
+    expect(button('外部记忆 · example.memory').getAttribute('aria-checked')).toBe('false');
+    await click('外部记忆 · example.memory');
+    expect(button('保存组合').disabled).toBe(false);
+    plugins = [{ ...installed, revision: '下一修订' }];
+    await act(async () => publishPluginList(plugins));
+    expect(button('保存组合').disabled).toBe(true);
+    await click('取消');
+    expect(write).not.toHaveBeenCalled();
+  });
+
+  it('未授权扩展不出现在可选清单，允许显式保存空组合关闭 Agent 扩展', async () => {
+    plugins = [{ ...installed, grants: installed.grants.filter((grant) => grant !== 'provider:memory') }];
+    await open(mobile);
+    await click('编辑组合 日常');
+    expect(document.querySelector('[role=checkbox]')).toBeNull();
+    expect(button('保存组合').disabled).toBe(true);
+    await click('移除失效插件 外部记忆');
+    write.mockResolvedValueOnce({ ...profiles, profiles: [{ ...saved, plugins: [] }] });
+    await click('保存组合');
+    expect(write).toHaveBeenCalledOnce();
+    expect(ipc).toHaveBeenLastCalledWith('plugin_profile_change', {
+      conversationId: '对话一',
+      change: { op: 'save', profile: { id: 'p', revision: 'r1', name: '日常', plugins: [], providers: saved.providers, modelId: 'm' } },
+    });
+    expect(model).not.toHaveBeenCalled();
+  });
+
+  it('缺少协作方时明确提示加入，未授权、停用或缺失的模型不会冒用其他模型', async () => {
+    const dependency = accountPlugin('translator', '翻译工具');
+    dependency.manifest.services!.provides = [{ id: 'text.translate', name: '翻译', op: 8, version: '1.0.0' }];
+    dependency.grants.push('provide:text.translate');
+    const consumer = structuredClone(installed);
+    consumer.manifest.services!.requires = [{ id: 'text.translate', name: '翻译', version: '^1' }];
+    consumer.grants.push('require:text.translate');
+    plugins = [consumer, dependency];
+    bindings = [{
+      id: 'text.translate', name: '翻译', kind: 'capability', version: '^1', required: true, granted: true,
+      consumerId: member.id, consumerName: member.name, consumerRevision: installed.revision, selection: 'bind',
+      providerName: '翻译工具', pluginId: 'translator', revision: dependency.revision,
+      waitingForDependencies: false, candidates: [], problem: null,
+    }];
+    const models = {
+      ...registry,
+      channels: [{ ...registry.channels[0], baseUrl: pluginChannelUrl('missing'), apiProtocol: 'plugin' }],
+    };
+    await open(mobile, models);
+    expect(document.body.textContent).toContain('请把「翻译工具」加入组合');
+    await click('编辑组合 日常');
+    await click('翻译工具 · translator');
+    expect(document.body.textContent).toContain('本机未安装该插件');
+    expect(button('保存组合').disabled).toBe(true);
+    expect(write).not.toHaveBeenCalled();
+  });
+
+  it('只切换模型的组合也要检查渠道的必需协作方，修复后不强制加入 Agent 组合', async () => {
+    const channel = accountPlugin('local.model', '本机问答');
+    channel.manifest.services!.requires = [{ id: 'text.translate', name: '翻译', version: '^1' }];
+    channel.grants.push('require:text.translate');
+    profiles = { ...profiles, profiles: [{ ...saved, plugins: [] }] };
+    plugins = [channel];
+    bindings = [{
+      id: 'text.translate', name: '翻译', kind: 'capability', version: '^1', required: true, granted: true,
+      consumerId: 'local.model', consumerName: '本机问答', consumerRevision: channel.revision, selection: 'bind',
+      providerName: '翻译工具', pluginId: 'translator', revision: null,
+      waitingForDependencies: true, candidates: [], problem: '所选插件缺少必需依赖',
+    }];
+    await open(mobile, {
+      ...registry,
+      channels: [{ ...registry.channels[0], baseUrl: pluginChannelUrl('local.model'), apiProtocol: 'plugin' }],
+    });
+    expect(document.body.textContent).toContain('模型插件「本机问答」需要「翻译」');
+    expect(button('选用组合 日常').disabled).toBe(true);
+    bindings = [{ ...bindings[0], revision: 'ok', waitingForDependencies: false, problem: null }];
+    await act(async () => publishPluginList(plugins));
+    expect(button('选用组合 日常').disabled).toBe(false);
+    expect(model).not.toHaveBeenCalled();
+  });
+
+  it('删除使用中的组合必须确认解绑范围，取消不提交', async () => {
+    profiles = { ...profiles, activeId: 'p' };
+    await open(mobile);
+    await click('编辑组合 日常');
+    await click('删除组合');
+    expect(document.body.textContent).toContain('1 个对话将恢复全局');
+    await click('取消');
+    expect(write).not.toHaveBeenCalled();
+    await click('删除组合');
+    write.mockResolvedValueOnce({ profiles: [], activeId: null, selection: 's2' });
+    await click('恢复全局并删除');
+    expect(ipc).toHaveBeenLastCalledWith('plugin_profile_change', {
+      conversationId: '对话一', change: { op: 'remove', id: 'p', revision: 'r1', detach: true },
+    });
+    expect(model).not.toHaveBeenCalled();
+  });
+
+  it('切换对话后，上一对话的选用响应不能替新对话改模型', async () => {
+    let finish!: (value: ProfileState) => void;
+    write.mockImplementationOnce(() => new Promise((resolve) => { finish = resolve; }));
+    await open(mobile);
+    const apply = button('选用组合 日常');
+    await act(async () => { apply.click(); apply.click(); });
+    expect(write).toHaveBeenCalledTimes(1);
+    await render(mobile, '对话二');
+    await act(async () => finish({ ...profiles, activeId: 'p' }));
+    expect(model).not.toHaveBeenCalled();
+  });
+
+  it('组合选用过程中插件被替换，明确提示模型未切换，保留本次选择结果', async () => {
+    let finish!: (value: ProfileState) => void;
+    write.mockImplementationOnce(() => new Promise((resolve) => { finish = resolve; }));
+    await open(mobile);
+    await click('选用组合 日常');
+    profiles = { ...profiles, activeId: 'p' };
+    await act(async () => {
+      publishPluginList(plugins);
+      finish(profiles);
+    });
+    expect(document.body.textContent).toContain('组合已切换，模型未更改');
+    expect(document.body.textContent).toContain('当前组合');
+    expect(model).not.toHaveBeenCalled();
+  });
+
+  it('组合写入和模型切换的错误分别展示，冲突不会自动重试', async () => {
+    write.mockRejectedValueOnce({ kind: 'PluginConflict', message: '本机选择过期' });
+    await open(mobile);
+    await click('选用组合 日常');
+    expect(document.body.textContent).toContain('请核对后重新选择');
+    expect(write).toHaveBeenCalledTimes(1);
+    expect(model).not.toHaveBeenCalled();
+    write.mockResolvedValueOnce({ ...profiles, activeId: 'p' });
+    model.mockRejectedValueOnce({ kind: 'Io', message: '模型写入失败' });
+    await click('选用组合 日常');
+    expect(document.body.textContent).toContain('组合已切换，模型切换失败');
+    expect(document.body.textContent).toContain('模型写入失败');
+    expect(document.body.textContent).not.toContain('[object Object]');
+  });
+});

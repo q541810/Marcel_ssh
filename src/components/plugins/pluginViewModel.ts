@@ -60,12 +60,22 @@ interface Bindings {
 
 // 与 WASM 共享缓冲区上限相同。更小的实际 bufferBytes 由宿主按本次修订核对。
 const MAX_INPUT_BYTES = 1024 * 1024;
+const expression = /\{\{\s*(context|values|result|output)(?:\.([^\s{}]+))?\s*\}\}/g;
+
+/** 用同一套模板语法阻止用户把过期结果写入草稿或提交给其他服务。 */
+export function referencesResult(input?: string) {
+  if (!input) return false;
+  for (const [, name] of input.matchAll(expression)) {
+    if (name === 'output' || name === 'result') return true;
+  }
+  return false;
+}
 
 /** 一次替换，不求值也不再解析插入的字符串。只在 JSON 结果中按点分层，
  * 表单 ID 本身允许带点。累计检查展开量，避免一份 1 MiB 回包被模板复制几千次。 */
 export function viewTemplate(data: Bindings, remaining = MAX_INPUT_BYTES * 4) {
   return (source: string) => source.replace(
-    /\{\{\s*(context|values|result|output)(?:\.([^\s{}]+))?\s*\}\}/g,
+    expression,
     (_, name: keyof Bindings, path?: string) => {
       let value: unknown = data[name];
       if (path) value = name === 'result' ? readResultPath(value, path) : readField(value, path);

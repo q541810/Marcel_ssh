@@ -26,8 +26,10 @@ import { getSettingsPage } from '@/lib/settingsCatalog';
 import { MobileSettingRow } from '@/mobile/settings/MobileSettingRow';
 import { Card, SettingItem } from './helpers';
 import { PluginDialog, type PluginControls, type PluginView } from './PluginDialog';
+import { PluginExchangePicker } from './PluginExchangePicker';
 import { PluginProviderPicker } from './PluginProviderPicker';
 import { pluginUiPermissions } from './pluginUiPermissions';
+import { usePluginExchange } from './usePluginExchange';
 import { usePluginRequest } from './usePluginRequest';
 
 type Props = PluginControls & {
@@ -141,12 +143,18 @@ export function PluginSection({ desktop = false, active = true, keepAlive = fals
     }
   };
 
-  const locked = loading || picking || open || inspect.busy;
+  const refreshList = () => {
+    setError('');
+    setNotice('');
+    setRefresh((n) => n + 1);
+  };
   const onConflict = (message: string) => {
     setOpen(false);
     setError(message);
     setRefresh((n) => n + 1);
   };
+  const exchange = usePluginExchange(plugins, active && !loading, onConflict, withSummary);
+  const locked = loading || picking || open || inspect.busy || exchange.busy;
   const hasUnreadableKey = plugins.some((plugin) => plugin.modelKeyUnavailable);
   const size = desktop ? 'md' : 'sm';
   const importButton = inspect.busy ? (
@@ -190,11 +198,7 @@ export function PluginSection({ desktop = false, active = true, keepAlive = fals
               variant="ghost"
               className="hit-area"
               disabled={locked}
-              onClick={() => {
-                setError('');
-                setNotice('');
-                setRefresh((n) => n + 1);
-              }}
+              onClick={refreshList}
             >
               <RotateCw size={14} aria-hidden />
               刷新列表
@@ -255,6 +259,7 @@ export function PluginSection({ desktop = false, active = true, keepAlive = fals
         const hooks = manifest.services?.hooks;
         const providers = manifest.services?.providers;
         const ready = enabled && !problem && !plugin.needsRegrant;
+        const incomplete = exchange.incomplete.has(manifest.id);
         const authorized = ready && !!plugin.services;
         const ui = [...pluginUiPermissions(manifest, platform)].filter(([, item]) => item.supported);
         const uiCount = ready ? ui.filter(([id]) => plugin.grants.includes(id)).length : 0;
@@ -267,7 +272,8 @@ export function PluginSection({ desktop = false, active = true, keepAlive = fals
                 {manifest.name} <span className="text-meta font-normal text-fg-secondary">{manifest.version}</span>
               </p>
               <p className="mt-0.5 text-meta text-fg-secondary">
-                {plugin.needsRegrant ? '待授权' : problem ? '不可用' : enabled ? '已启用' : '已停用'} · <bdi>{manifest.id}</bdi>
+                {plugin.needsRegrant ? '待授权' : problem ? '不可用' : !enabled ? '已停用'
+                  : incomplete ? '待配置' : '已启用'} · <bdi>{manifest.id}</bdi>
               </p>
               {problem && <p className="mt-1 text-meta text-red-500">{problem}</p>}
               {!!ui.length && (
@@ -321,7 +327,7 @@ export function PluginSection({ desktop = false, active = true, keepAlive = fals
                   variant="secondary"
                   className="hit-area"
                   size={size}
-                  disabled={locked}
+                  disabled={locked || incomplete}
                   onClick={() => show({ kind: 'run', plugin: original })}
                 >
                   试运行
@@ -337,6 +343,14 @@ export function PluginSection({ desktop = false, active = true, keepAlive = fals
                 {plugin.needsRegrant ? '重新授权' : !enabled && !problem ? '启用与管理' : '管理'}
               </Button>
             </div>
+            <PluginExchangePicker
+              plugin={plugin}
+              Picker={Picker}
+              exchange={exchange}
+              disabled={locked}
+              withSummary={withSummary}
+              onRefresh={refreshList}
+            />
           </div>
         );
       })}
@@ -361,7 +375,8 @@ export function PluginSection({ desktop = false, active = true, keepAlive = fals
             label="从文件安装"
             description={description}
             keywords={['本机插件', 'WASM', 'WebAssembly', 'plugin', '授权', '回退', '试运行', '模型插件', '模型密钥', '插件设置', '插件账号', '界面扩展', '插件页面', 'OAuth',
-              'Agent 工具', '服务提供方', '生图', '自动运行', 'Hooks', ...Object.values(providerLabels)]}
+              'Agent 工具', '服务提供方', '生图', '自动运行', 'Hooks', '插件协作', '插件依赖', '订阅事件', '应用操作',
+              ...Object.values(providerLabels)]}
             density="compact"
           >
             {importButton}

@@ -65,6 +65,14 @@ export function buildUiRegistry(snapshot: readonly UiRegistration[], platform: s
 }
 export type UiRegistry = ReturnType<typeof buildUiRegistry>;
 
+/** 页面跳转只能打开同一安装修订的另一个独立入口。不能绕过父入口直达子插件。 */
+export function ownPluginPage(registry: UiRegistry, entry: UiRegistration, id: string) {
+  const target = registry.byToken.get(entry.pluginId + ':' + id + ':' + entry.revision);
+  return target && target.pluginId === entry.pluginId && target.contribution.id === id &&
+    target.contribution.id !== entry.contribution.id && !target.contribution.slot.startsWith('plugin:') &&
+    target.revision === entry.revision && hasPage(target) ? target : undefined;
+}
+
 export function sameUiRegistry(a: UiRegistry, b: UiRegistry) {
   return a.all.length === b.all.length && a.all.every((item, i) => uiToken(item) === uiToken(b.all[i]));
 }

@@ -7,6 +7,7 @@ import type { Session } from '@/lib/types';
 import { useSessionStore } from '@/stores/sessionStore';
 import { terminalInstanceManager } from './TerminalInstanceManager';
 import { systemPanelKey } from './useSystemPanelSnapshot';
+import { useTerminalPluginHost } from './useTerminalPluginHost';
 
 interface MenuProps {
   surface: RefObject<HTMLDivElement | null>;
@@ -15,7 +16,8 @@ interface MenuProps {
 
 /** 只在有授权入口时接管右键。标签切换、停用或撤权即卸下菜单和监听。 */
 export default function TerminalPluginMenu(props: MenuProps) {
-  const entries = usePluginEntries('terminal.menu');
+  const host = useTerminalPluginHost('terminal.menu');
+  const entries = usePluginEntries('terminal.menu', undefined, undefined, host);
   if (!entries.length) return null;
   // 新修订不能在旧菜单的同一位置接手用户已按下的选择。
   const identity = JSON.stringify([systemPanelKey(props.session), ...entries.map(uiToken)]);

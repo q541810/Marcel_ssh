@@ -2,14 +2,16 @@ import { useState } from 'react';
 import { Ellipsis } from 'lucide-react';
 import { usePluginEntries } from '@/components/plugins/pluginUiRuntime';
 import { PluginWorkbench } from '@/components/plugins/PluginWorkbench';
+import { useTerminalPluginHost } from '@/components/terminal/useTerminalPluginHost';
 import type { UiEntry } from '@/lib/pluginUi';
 import { uiToken } from '@/lib/pluginUiRegistry';
 import MobileSheet from './ui/MobileSheet';
 
 /** 手机长按保留给终端选词。标签栏入口和右键菜单都能从会话头部点开。 */
 export default function MobileTerminalPluginMenu({ connected }: { connected: boolean }) {
-  const tabs = usePluginEntries('terminal.tab');
-  const menu = usePluginEntries('terminal.menu');
+  const host = useTerminalPluginHost('terminal.tab', 'terminal.menu');
+  const tabs = usePluginEntries('terminal.tab', undefined, undefined, connected ? host : undefined);
+  const menu = usePluginEntries('terminal.menu', undefined, undefined, connected ? host : undefined);
   const groups = [
     { title: '终端标签', entries: tabs },
     { title: '终端操作', entries: connected ? menu : [] },

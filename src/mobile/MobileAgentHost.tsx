@@ -40,6 +40,7 @@ import { expandSkillForInput } from "@/lib/skillInvocation";
 import MobileSessionTranscript from "./MobileSessionTranscript";
 import { AgentDraft, AgentTextarea } from "@/components/agent/AgentDraft";
 import { AgentInputPlugins } from "@/components/agent/AgentInputPlugins";
+import { AgentPluginScope } from "@/components/agent/AgentPluginScope";
 import { useAgentInputMaxHeight } from "@/hooks/useViewportSize";
 import { isCommandDraft } from "@/components/agent/agentCommandEntries";
 import PlanList from "@/components/agent/PlanList";
@@ -57,6 +58,8 @@ import { registerBackHandler } from "@/lib/backHandler";
 import MobileChatHistorySheet from "./MobileChatHistorySheet";
 import MobileMultiHostPicker from "./MobileMultiHostPicker";
 import MobileSheet from "./ui/MobileSheet";
+import MobileSelect from "./ui/MobileSelect";
+import { usePluginProfiles } from "@/components/plugins/usePluginProfiles";
 import { InjectedMemoryList } from "@/components/memory/InjectedMemories";
 import { useInjectedMemories } from "@/components/memory/useInjectedMemories";
 import {
@@ -402,6 +405,16 @@ export default function MobileAgentHost({
     return registerBackHandler(() => setInputDraft(""));
   }, [commandMenuOpen, setInputDraft, visible]);
 
+  const profiles = usePluginProfiles({
+    conversationId: visible && ids && !viewingChild ? draftConversationId : null,
+    registry,
+    setConversationModel: (id, modelId, scope) => setConversationModel(id, modelId, showRollbackHint, scope),
+  }, { Sheet: MobileSheet, Picker: MobileSelect }, () => setModeOpen(false));
+  useEffect(() => {
+    if (!modeOpen || !visible) return;
+    return registerBackHandler(() => setModeOpen(false));
+  }, [modeOpen, visible]);
+
   const tab = useMobileSessions((s) => (activeSession ? s.deck.tabs[activeSession.id] : undefined));
   const hostLabel = activeSession ? sessionTitle(activeSession, connections, tab, privacyMode) : '智能助手';
   const statusText = activeSession
@@ -535,6 +548,8 @@ export default function MobileAgentHost({
           </button>
         </div>
       )}
+      <AgentPluginScope session={activeSession} enabled={visible && canInteract && !isSubConversation}
+        attachments={attachments} inputRef={inputRef} userJustSentRef={userJustSentRef}>
       <MobileSessionTranscript
         sessionId={activeSession?.id}
         conversationId={ids ? (viewingChild ? activeConversationId : draftConversationId) : null}
@@ -784,39 +799,43 @@ export default function MobileAgentHost({
               {modePresence.mounted && (
                 <div
                   onAnimationEnd={modePresence.onAnimationEnd}
-                  className={`absolute bottom-full left-0 z-30 mb-2 w-56 rounded-xl border border-edge bg-surface-raised py-1 shadow-overlay ${
+                  className={`absolute flex flex-col bottom-full left-0 z-30 mb-2 w-56 max-w-[calc(100vw-5rem)] max-h-[max(7rem,min(60dvh,calc(100dvh-var(--ime-bottom,0px)-8rem)))] rounded-xl surface-glass p-1 ${
                     modePresence.phase === "exit"
                       ? "mobile-popover-exit"
                       : "mobile-popover-enter"
                   }`}
                 >
-                  {AGENT_MODES.map((m) => {
-                    const active = m.value === mode;
-                    return (
-                      <button
-                        key={m.value}
-                        type="button"
-                        onClick={() => {
-                          setMode(m.value as AgentMode);
-                          setModeOpen(false);
-                        }}
-                        className={`w-full px-3 py-2 text-left text-body ${
-                          active
-                            ? "bg-indigo-600/20 text-indigo-200"
-                            : "text-fg active:bg-state-mid"
-                        }`}
-                      >
-                        <div className="font-semibold">
-                          {m.label}
-                        </div>
-                        <div className="mt-0.5 text-caption text-fg-secondary">
-                          {m.description}
-                        </div>
-                      </button>
-                    );
-                  })}
+                  <div className="min-h-0 overflow-y-auto">
+                    {AGENT_MODES.map((m) => {
+                      const active = m.value === mode;
+                      return (
+                        <button
+                          key={m.value}
+                          type="button"
+                          onClick={() => {
+                            setMode(m.value as AgentMode);
+                            setModeOpen(false);
+                          }}
+                          className={`w-full rounded-lg px-3 py-2 text-left text-body ${
+                            active
+                              ? "bg-indigo-600/20 text-indigo-200"
+                              : "text-fg active:bg-state-mid"
+                          }`}
+                        >
+                          <div className="font-semibold">
+                            {m.label}
+                          </div>
+                          <div className="mt-0.5 text-caption text-fg-secondary">
+                            {m.description}
+                          </div>
+                        </button>
+                      );
+                    })}
+                  </div>
+                  {profiles.option}
                 </div>
               )}
+              {profiles.panel}
             </div>
             {/* 模型设置：模型切换与思考强度合并为一个紧凑入口。 */}
             {(() => {
@@ -924,6 +943,7 @@ export default function MobileAgentHost({
           </div>
         </div>
       )}
+      </AgentPluginScope>
     </div>
   );
 }
