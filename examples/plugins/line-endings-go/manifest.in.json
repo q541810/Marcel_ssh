@@ -1,0 +1,22 @@
+{
+  "formatVersion": 1,
+  "id": "example.line-endings-go",
+  "name": "换行报告服务",
+  "version": "1.0.0",
+  "description": "离线检查 UTF-8 文件开头 64 KiB 的换行格式。只在报告里写入统计数字和检查范围。",
+  "api": "^2.5",
+  "runtime": "wasm32-wasip1",
+  "platforms": ["windows", "android"],
+  "permissions": { "required": ["provide:text.line-endings", "files.read", "files.write"], "optional": [] },
+  "services": {
+    "provides": [{
+      "id": "text.line-endings", "name": "换行报告", "version": "1.0.0", "op": 1,
+      "parameters": { "type": "object", "properties": {}, "additionalProperties": false },
+      "returns": {
+        "type": "object", "properties": { "summary": { "type": "string", "minLength": 1 } },
+        "required": ["summary"], "additionalProperties": false
+      }
+    }]
+  },
+  "bufferBytes": 1048576
+}

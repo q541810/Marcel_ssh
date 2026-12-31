@@ -1,0 +1,43 @@
+{
+  "formatVersion": 1,
+  "id": "example.checklist-rust",
+  "name": "待办清单",
+  "version": "1.0.0",
+  "description": "将多行文字整理成 Markdown 待办清单。请先在插件协作中选择分行服务，预览后可替换草稿。",
+  "api": "^2.5",
+  "runtime": "wasm32-wasip1",
+  "platforms": ["windows", "android"],
+  "permissions": {
+    "required": ["ui:checklist", "require:text.lines"],
+    "optional": ["host:draft.read", "host:draft.replace", "publish:text.checklist"]
+  },
+  "actions": [{ "id": "format", "name": "生成清单", "op": 1 }],
+  "services": {
+    "requires": [{ "id": "text.lines", "name": "整理分行", "version": "^1" }],
+    "publishes": [{
+      "id": "text.checklist", "name": "已生成清单", "version": "1.0.0",
+      "parameters": {
+        "type": "object", "properties": { "count": { "type": "integer", "minimum": 1 } },
+        "required": ["count"], "additionalProperties": false
+      }
+    }]
+  },
+  "ui": [{
+    "id": "checklist",
+    "slot": "agent.input.left",
+    "label": "清单",
+    "presentation": "dialog",
+    "view": {
+      "kind": "stack",
+      "children": [
+        { "kind": "host", "operation": "draft.read", "label": "读取当前草稿", "field": "body" },
+        { "kind": "input", "id": "body", "label": "每行一项", "multiline": true, "placeholder": "检查备份\n查看磁盘用量" },
+        { "kind": "button", "action": "format", "label": "生成清单", "input": "{{values.body}}" },
+        { "kind": "output" },
+        { "kind": "host", "operation": "draft.replace", "label": "替换当前草稿", "input": "{{output}}" },
+        { "kind": "text", "text": "生成时会把上方文字交给选定的分行服务。替换草稿后仍需手动发送。" }
+      ]
+    }
+  }],
+  "bufferBytes": 1048576
+}

@@ -1,0 +1,29 @@
+{
+  "formatVersion": 1,
+  "id": "example.tally-rust",
+  "name": "清单统计",
+  "version": "1.0.0",
+  "description": "统计本设备收到的清单次数和总项数。只记录数字，不读取清单正文。",
+  "api": "^2.5",
+  "runtime": "wasm32-wasip1",
+  "platforms": ["windows", "android"],
+  "permissions": { "required": ["storage.local", "ui:tally"], "optional": ["subscribe:text.checklist"] },
+  "actions": [{ "id": "show", "name": "查看统计", "op": 1 }],
+  "services": {
+    "subscribes": [{ "id": "text.checklist", "name": "已生成清单", "version": "^1", "op": 2 }]
+  },
+  "ui": [{
+    "id": "tally",
+    "slot": "app.workspace",
+    "label": "清单统计",
+    "view": {
+      "kind": "stack",
+      "children": [
+        { "kind": "text", "text": "在插件协作里选择清单来源后，每生成一次清单就会计数。这里只保存次数和项数。" },
+        { "kind": "button", "label": "查看统计", "action": "show", "input": "" },
+        { "kind": "output" }
+      ]
+    }
+  }],
+  "bufferBytes": 1048576
+}

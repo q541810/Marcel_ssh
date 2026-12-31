@@ -17,6 +17,7 @@ ROOT = Path(__file__).resolve().parent
 SCRATCH = ROOT.parents[1] / "scratch"
 OUT = SCRATCH / "v2-p1" / "samples"
 UI_PACKAGES = SCRATCH / "v2-p5" / "packages"
+EXCHANGE_PACKAGES = SCRATCH / "v2-p6" / "packages"
 
 
 def build_go(source, target, test, model=None):
@@ -122,6 +123,13 @@ if __name__ == "__main__":
         "mode-rust": (build_rust, UI_PACKAGES),
         "text-meter-go": (build_go, UI_PACKAGES),
         "timestamp-ui": (None, UI_PACKAGES),
+        "quick-note-ui": (None, EXCHANGE_PACKAGES),
+        "checklist-rust": (build_cargo, EXCHANGE_PACKAGES),
+        "lines-rust": (build_cargo, EXCHANGE_PACKAGES),
+        "unique-go": (build_go, EXCHANGE_PACKAGES),
+        "tally-rust": (build_cargo, EXCHANGE_PACKAGES),
+        "file-audit-rust": (build_cargo, EXCHANGE_PACKAGES),
+        "line-endings-go": (build_go, EXCHANGE_PACKAGES),
     }
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("example", choices=builders, nargs="?")
@@ -148,7 +156,10 @@ if __name__ == "__main__":
         if build is None:
             package_ui(directory, archive, args.test)
             continue
-        module = output / f"{stem}.wasm"
+        # 组合示例可以把整个 packages 目录复制到手机，编译产物单独保存。
+        build_dir = output.parent / "build" if output == EXCHANGE_PACKAGES else output
+        build_dir.mkdir(parents=True, exist_ok=True)
+        module = build_dir / f"{stem}.wasm"
         template = json.loads((directory / "manifest.in.json").read_text(encoding="utf-8"))
         if (directory / "page.html").is_file():
             # 同一份本地页面用于工作台、终端和另一插件发布的子位置。

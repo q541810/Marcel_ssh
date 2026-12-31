@@ -3,6 +3,9 @@
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
+mod write;
+use write::{Mutation, Source};
+
 const CAP: usize = 1024 * 1024;
 const KEY: &str = "memory.v1";
 const MISSING: &str = "在当前范围找不到这条记忆，请先搜索确认编号。";
@@ -54,7 +57,13 @@ enum Inject {
     Title,
 }
 
+// 旧条目没有版本、来源、置顶和时间。读取时补默认值，不单独改写用户数据。
+fn first_version() -> i64 {
+    1
+}
+
 #[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct Entry {
     id: String,
     scope: Scope,
@@ -62,6 +71,16 @@ struct Entry {
     title: String,
     content: String,
     inject: Inject,
+    #[serde(default)]
+    pinned: bool,
+    #[serde(default = "first_version")]
+    version: i64,
+    #[serde(default)]
+    source: Source,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    created_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    updated_at: Option<String>,
 }
 
 impl Entry {
@@ -69,7 +88,7 @@ impl Entry {
     fn normalize(&mut self) -> Result<(), String> {
         self.title = self.title.trim().to_owned();
         self.content = self.content.trim().to_owned();
-        if self.kind == Kind::Preference {
+        if self.pinned || self.kind == Kind::Preference {
             self.inject = Inject::Full;
         }
         if self.title.is_empty() || self.title.chars().count() > 60 {
@@ -82,7 +101,7 @@ impl Entry {
         };
         if self.content.is_empty() || self.content.chars().count() > limit {
             return Err(format!(
-                "当前带入方式要求正文为 1 到 {limit} 字。偏好始终带入全文。"
+                "当前带入方式要求正文为 1 到 {limit} 字。置顶和偏好始终带入全文。"
             ));
         }
         Ok(())
@@ -149,17 +168,53 @@ enum Action {
     Delete {
         id: String,
     },
+    List {
+        offset: usize,
+        limit: usize,
+    },
+    Apply {
+        source: Source,
+        now: String,
+        ops: Vec<Mutation>,
+    },
 }
 
-fn new_id(entries: &[Entry]) -> Result<String, String> {
-    // 不向模型暴露作用域键，清空存储后也避免旧编号指向新记录。
-    let mut bytes = [0; 8];
-    getrandom::getrandom(&mut bytes).map_err(|_| "暂时无法生成编号，请重试。")?;
-    let id = format!("m{:016x}", u64::from_le_bytes(bytes));
-    if entries.iter().any(|e| e.id == id) {
-        return Err("编号冲突，请重试。".into());
+impl Request {
+    fn check(&self, grants: &[Value]) -> Result<(), String> {
+        let granted = |p: &str| grants.iter().any(|v| v == p);
+        if !granted("provider:memory") || !granted("storage.local") {
+            return Err("请授权记忆服务和本机存储。".into());
+        }
+        if self.scopes.is_empty() || !self.scopes.iter().all(Scope::valid) {
+            return Err("缺少有效的记忆范围。".into());
+        }
+        match &self.action {
+            Action::List { limit, .. } => {
+                // 具体入口由宿主检查，插件不需要得知调用者的会话或机器标识。
+                if !["memory.manage", "memory.reflect", "memory.external"]
+                    .into_iter()
+                    .any(granted)
+                {
+                    return Err("尚未授权结构化记忆读取。".into());
+                }
+                if !(1..=32).contains(limit) {
+                    return Err("请每次列出 1 到 32 条记忆。".into());
+                }
+            }
+            Action::Search { .. } | Action::Get { .. } | Action::Inject => {}
+            _ if self.read_only => return Err("当前任务对记忆只读。".into()),
+            Action::Apply { source, now, ops } => {
+                if !source.permission().is_some_and(granted) {
+                    return Err("未授权该来源批量修改记忆。".into());
+                }
+                if now.trim().is_empty() || ops.is_empty() {
+                    return Err("请提供写入时间和要执行的记忆操作。".into());
+                }
+            }
+            _ => {}
+        }
+        Ok(())
     }
-    Ok(id)
 }
 
 fn search(entries: &[Entry], scopes: &[Scope], query: &str) -> Result<String, String> {
@@ -192,19 +247,33 @@ fn search(entries: &[Entry], scopes: &[Scope], query: &str) -> Result<String, St
 }
 
 enum Reply {
-    Text(String),
-    Save(String),
+    Read(Value),
+    Save(Value),
+}
+
+impl Reply {
+    fn text(text: String) -> Self {
+        Self::Read(json!({"text":text}))
+    }
 }
 
 fn apply(request: Request, entries: &mut Vec<Entry>) -> Result<Reply, String> {
     let Request { scopes, action, .. } = request;
-    let locate = |id: &str| {
-        entries
-            .iter()
-            .position(|e| e.id == id && scopes.contains(&e.scope))
-            .ok_or(MISSING)
-    };
-    let (verb, mut entry) = match action {
+    let mutation = match action {
+        Action::List { offset, limit } => {
+            let mut visible = entries
+                .iter()
+                .rev()
+                .filter(|e| scopes.contains(&e.scope))
+                .skip(offset);
+            let items: Vec<_> = visible.by_ref().take(limit).collect();
+            return Ok(Reply::Read(
+                json!({"items":items,"more":visible.next().is_some()}),
+            ));
+        }
+        Action::Apply { source, now, ops } => {
+            return write::batch(entries, &scopes, source, &now, ops);
+        }
         Action::Inject => {
             let lines: Vec<_> = entries
                 .iter()
@@ -212,44 +281,43 @@ fn apply(request: Request, entries: &mut Vec<Entry>) -> Result<Reply, String> {
                 .filter(|e| scopes.contains(&e.scope))
                 .map(|e| e.render(e.inject == Inject::Full))
                 .collect();
-            return Ok(Reply::Text(lines.join("\n")));
+            return Ok(Reply::text(lines.join("\n")));
         }
-        Action::Search { query } => return search(entries, &scopes, &query).map(Reply::Text),
+        Action::Search { query } => return search(entries, &scopes, &query).map(Reply::text),
         Action::Get { ids } => {
             if ids.is_empty() || ids.len() > 5 {
                 return Err("请一次指定 1 到 5 条记忆的编号。".into());
             }
             let mut lines = Vec::new();
             for id in ids {
-                match locate(&id) {
-                    Ok(index) => lines.push(entries[index].render(true)),
-                    Err(_) => lines.push(MISSING.to_owned()),
+                match entries
+                    .iter()
+                    .find(|e| e.id == id && scopes.contains(&e.scope))
+                {
+                    Some(entry) => lines.push(entry.render(true)),
+                    None => lines.push(MISSING.to_owned()),
                 }
             }
-            return Ok(Reply::Text(lines.join("\n")));
+            return Ok(Reply::text(lines.join("\n")));
         }
-        Action::Delete { id } => {
-            let index = locate(&id)?;
-            entries.remove(index);
-            return Ok(Reply::Save(format!("已删除 [{id}]。")));
-        }
+        Action::Delete { id } => Mutation::Delete {
+            id,
+            expected_version: None,
+        },
         Action::Add {
             scope,
             kind,
             title,
             content,
             inject,
-        } => (
-            "新增",
-            Entry {
-                id: new_id(entries)?,
-                scope,
-                kind,
-                title,
-                content,
-                inject,
-            },
-        ),
+        } => Mutation::Add {
+            scope,
+            kind,
+            title,
+            content,
+            inject,
+            pinned: false,
+        },
         Action::Update {
             id,
             scope,
@@ -257,38 +325,18 @@ fn apply(request: Request, entries: &mut Vec<Entry>) -> Result<Reply, String> {
             title,
             content,
             inject,
-        } => {
-            let index = locate(&id)?;
-            let old = entries.remove(index);
-            (
-                "更新",
-                Entry {
-                    id,
-                    scope: scope.unwrap_or(old.scope),
-                    kind: kind.unwrap_or(old.kind),
-                    title: title.unwrap_or(old.title),
-                    content: content.unwrap_or(old.content),
-                    inject: inject.unwrap_or(old.inject),
-                },
-            )
-        }
+        } => Mutation::Update {
+            id,
+            scope,
+            kind,
+            title,
+            content,
+            inject,
+            pinned: None,
+            expected_version: None,
+        },
     };
-    if !scopes.contains(&entry.scope) {
-        return Err("目标范围不属于当前机器或分组。".into());
-    }
-    entry.normalize()?;
-    if let Some(existing) = entries
-        .iter()
-        .find(|e| e.scope == entry.scope && e.title == entry.title)
-    {
-        return Err(format!(
-            "此范围已有同名记忆 [{}]，请按编号更新。",
-            existing.id
-        ));
-    }
-    let text = format!("已{verb}{}记忆 [{}]。", entry.scope.label(), entry.id);
-    entries.push(entry);
-    Ok(Reply::Save(text))
+    write::agent(entries, &scopes, mutation)
 }
 
 // 一次调用独享一个实例，只有宿主存储能跨调用保留。整份小型记忆库用一个键，
@@ -300,7 +348,7 @@ enum Stage {
     Loading(Request),
     Saving {
         value: String,
-        text: String,
+        result: Value,
     },
 }
 
@@ -308,26 +356,9 @@ impl Stage {
     fn step(&mut self, mut message: Value) -> Result<Value, String> {
         let before = std::mem::take(self);
         if matches!(before, Self::Start) {
-            let grants = message["grants"].as_array().ok_or("缺少授权信息。")?;
-            if !["provider:memory", "storage.local"]
-                .iter()
-                .all(|p| grants.iter().any(|v| v == p))
-            {
-                return Err("请授权记忆服务和本机存储。".into());
-            }
             let request: Request = serde_json::from_value(message["input"].take())
                 .map_err(|_| "请检查记忆操作名称和参数。")?;
-            if request.scopes.is_empty() || !request.scopes.iter().all(Scope::valid) {
-                return Err("缺少有效的记忆范围。".into());
-            }
-            if request.read_only
-                && matches!(
-                    request.action,
-                    Action::Add { .. } | Action::Update { .. } | Action::Delete { .. }
-                )
-            {
-                return Err("当前任务对记忆只读。".into());
-            }
+            request.check(message["grants"].as_array().ok_or("缺少授权信息。")?)?;
             *self = Self::Loading(request);
             return Ok(json!({"storage":{"op":"get","key":KEY}}));
         }
@@ -337,7 +368,7 @@ impl Stage {
             return Err("收到不匹配的记忆存储回复。".into());
         }
         let data = storage.get("value").ok_or("记忆存储回复不完整。")?;
-        let text = match before {
+        let result = match before {
             Self::Loading(request) => {
                 let mut entries = match data {
                     Value::Null => Vec::new(),
@@ -347,20 +378,20 @@ impl Stage {
                     _ => return Err("记忆存储回复格式错误。".into()),
                 };
                 match apply(request, &mut entries)? {
-                    Reply::Text(text) => text,
-                    Reply::Save(text) => {
+                    Reply::Read(result) => result,
+                    Reply::Save(result) => {
                         let value =
                             serde_json::to_string(&entries).map_err(|_| "无法保存记忆。")?;
                         let write = json!({"storage":{"op":"set","key":KEY,"value":value}});
-                        *self = Self::Saving { value, text };
+                        *self = Self::Saving { value, result };
                         return Ok(write);
                     }
                 }
             }
-            Self::Saving { value, text } if data == &value => text,
+            Self::Saving { value, result } if data == &value => result,
             _ => return Err("未能确认写入，请重新查询。".into()),
         };
-        Ok(json!({"result":{"text":text}}))
+        Ok(json!({"result":result}))
     }
 }
 

@@ -1,0 +1,29 @@
+{
+  "formatVersion": 1,
+  "id": "example.lines-rust",
+  "name": "分行整理",
+  "version": "1.0.0",
+  "description": "去掉空行和每行首尾的空白。可以接入另一个插件，将重复的行合并。",
+  "api": "^2.5",
+  "runtime": "wasm32-wasip1",
+  "platforms": ["windows", "android"],
+  "permissions": { "required": ["provide:text.lines"], "optional": ["require:text.unique"] },
+  "actions": [{ "id": "clean", "name": "整理分行", "op": 1 }],
+  "services": {
+    "provides": [
+      {
+        "id": "text.lines", "name": "整理分行", "version": "1.0.0", "op": 2,
+        "parameters": {
+          "type": "object", "properties": { "text": { "type": "string" } },
+          "required": ["text"], "additionalProperties": false
+        },
+        "returns": {
+          "type": "object", "properties": { "text": { "type": "string" } },
+          "required": ["text"], "additionalProperties": false
+        }
+      }
+    ],
+    "requires": [{ "id": "text.unique", "name": "逐行去重", "version": "^1" }]
+  },
+  "bufferBytes": 1048576
+}

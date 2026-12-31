@@ -1,0 +1,34 @@
+{
+  "formatVersion": 1,
+  "id": "example.quick-note-ui",
+  "name": "随手记",
+  "version": "1.0.0",
+  "description": "在一条消息下摘记要点，确认后添加到当前机器的记忆。也可把笔记或原文放入草稿。",
+  "api": "^2.5",
+  "runtime": "ui",
+  "platforms": ["windows", "android"],
+  "permissions": {
+    "required": ["ui:note", "host:memory.add"],
+    "optional": ["host:chat.read", "host:draft.insert", "host:chat.quote"]
+  },
+  "ui": [{
+    "id": "note",
+    "slot": "agent.message.after",
+    "label": "随手记",
+    "presentation": "dialog",
+    "view": {
+      "kind": "stack",
+      "children": [
+        { "kind": "host", "label": "读取当前消息", "operation": "chat.read", "field": "body" },
+        { "kind": "input", "id": "body", "multiline": true, "label": "笔记", "placeholder": "直接写要点，或读取这条消息后编辑" },
+        { "kind": "row", "children": [
+          { "kind": "host", "label": "添加记忆", "operation": "memory.add", "input": "{{values.body}}" },
+          { "kind": "host", "label": "插入草稿", "operation": "draft.insert", "input": "{{values.body}}" }
+        ] },
+        { "kind": "output" },
+        { "kind": "text", "text": "添加记忆和插入草稿使用上方笔记。引用会把原消息放进草稿，仍需手动发送。" },
+        { "kind": "host", "label": "引用消息到草稿", "operation": "chat.quote" }
+      ]
+    }
+  }]
+}

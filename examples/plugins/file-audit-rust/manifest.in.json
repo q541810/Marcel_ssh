@@ -1,0 +1,26 @@
+{
+  "formatVersion": 1,
+  "id": "example.file-audit-rust",
+  "name": "换行检查",
+  "version": "1.0.0",
+  "description": "将示例文本或你手选的文件交给选定的换行报告服务。查看 Linux 脚本是否混入 Windows 换行。",
+  "api": "^2.5",
+  "runtime": "wasm32-wasip1",
+  "platforms": ["windows", "android"],
+  "permissions": {
+    "required": ["require:text.line-endings", "files.read", "files.share", "files.write"],
+    "optional": ["tool:line-endings"]
+  },
+  "actions": [{ "id": "sample", "name": "检查输入文本，留空使用混合样本", "op": 1 }],
+  "services": {
+    "requires": [{ "id": "text.line-endings", "name": "换行报告", "version": "^1" }],
+    "tools": [{
+      "id": "line-endings",
+      "name": "检查文件换行",
+      "description": "用户手选一个 UTF-8 文件，交给用户选定的服务分析 LF、CRLF 和 CR。返回统计和报告附件。无需提供路径。",
+      "parameters": { "type": "object", "properties": {}, "additionalProperties": false },
+      "op": 2
+    }]
+  },
+  "bufferBytes": 1048576
+}

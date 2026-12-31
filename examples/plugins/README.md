@@ -11,12 +11,19 @@
 | [Rust 离线便签](notebook-rust/lib.rs) | 本机插件 → 插件设置、试运行 | 无需联网，重启 Marcel 后仍可读取本机便签 |
 | [Rust 离线小工坊](studio-rust/README.md) | Agent 统计文字、手选文件生成报告、图片生成 | 本机程序按提示词绘制山湖图，不调用生成式模型 |
 | [Rust 图片服务](image-service-rust/README.md) | 本机插件 → 插件设置、图片生成 | 由宿主向指定地址发送提示词，需自行配置可信服务和账号，调用可能计费 |
-| [Rust 离线长期记忆](persistent-memory-rust/README.md) | 设置 → 记忆 → Agent 使用的记忆库 | 离线保存、检索和注入 |
+| [Rust 离线长期记忆](persistent-memory-rust/README.md) | 设置 → 记忆 → 默认记忆库 | 离线保存、检索和注入 |
 | [Go 离线助手](automation-go/main.go) | 发送前处理、工具检查、任务完成、联网搜索和网页获取 | 仅查询内置示例资料，不请求外网 |
 | [Rust 传输估算](transfer-rust/manifest.in.json) | 工作台、ZIP 文件信息预览 | 本机换算大小、速率和传输时间 |
 | [Rust 权限换算](mode-rust/page.js) | 工作台、传输估算页、终端 | 本机点选权限位，不执行命令 |
 | [Go 文本计数](text-meter-go/manifest.in.json) | Agent 输入框左侧、模型选择器、字词统计工具卡 | 本机统计手动粘贴的文字 |
 | [时间戳换算](timestamp-ui/manifest.json) | 工作台 | 单文件离线页面，按 UTC 和 UTC+8 双向换算 |
+| [随手记](quick-note-ui/manifest.json) | 用户或助手消息下方 | 纯界面插件，不自行联网。若使用第三方记忆库，先核对接收方 |
+| [Rust 待办清单](checklist-rust/manifest.in.json) | Agent 输入框左侧、试运行 | 调用本机选定的分行服务，预览清单后可替换草稿 |
+| [Rust 分行整理](lines-rust/lib.rs) | 插件协作、试运行 | 去掉空行和首尾空白，也可转给去重服务 |
+| [Go 逐行去重](unique-go/main.go) | 插件协作、试运行 | 保留每一行首次出现的位置，也可直接提供分行服务 |
+| [Rust 清单统计](tally-rust/lib.rs) | 工作台、试运行 | 订阅清单事件，只在本机存储次数和项数 |
+| [Rust 换行检查](file-audit-rust/lib.rs) | 试运行、Agent 工具 | 将样本文本或手选文件交给选定的报告服务 |
+| [Go 换行报告服务](line-endings-go/main.go) | 插件协作 | 检查文件开头的换行格式，生成 TXT 报告 |
 
 ## 构建
 
@@ -24,10 +31,11 @@
 
 **单文件界面**
 
-直接把 [timestamp-ui/manifest.json](timestamp-ui/manifest.json) 压缩为 ZIP 即可导入。打开压缩包应当直接看到这一个文件，不带外层目录。网页布局、样式和脚本都在这份清单中，无需安装编译器或提供 WASM。也可以用下面的命令生成同样结构的插件包并检查内容。
+把 [时间戳换算](timestamp-ui/manifest.json) 或[随手记](quick-note-ui/manifest.json) 的 `manifest.json` 单独压缩为 ZIP 即可导入。打开压缩包应当直接看到这一个文件，不带外层目录。无需安装编译器或提供 WASM。也可以用下面的命令分别生成插件包并检查内容。
 
 ```sh
 python examples/plugins/build.py timestamp-ui --test
+python examples/plugins/build.py quick-note-ui --test
 ```
 
 **Go 1.24 及以上**
@@ -38,6 +46,8 @@ python examples/plugins/build.py provider-go --test
 python examples/plugins/build.py accounts-go --test
 python examples/plugins/build.py automation-go --test
 python examples/plugins/build.py text-meter-go --test
+python examples/plugins/build.py unique-go --test
+python examples/plugins/build.py line-endings-go --test
 ```
 
 **Rust 稳定版**
@@ -51,6 +61,10 @@ python examples/plugins/build.py persistent-memory-rust --test
 python examples/plugins/build.py image-service-rust --test
 python examples/plugins/build.py transfer-rust --test
 python examples/plugins/build.py mode-rust --test
+python examples/plugins/build.py checklist-rust --test
+python examples/plugins/build.py lines-rust --test
+python examples/plugins/build.py tally-rust --test
+python examples/plugins/build.py file-audit-rust --test
 ```
 
 `memory-rust`、`transfer-rust`、`mode-rust` 直接用 rustc 编译。其余 Rust 示例都使用 Cargo 和各自的 Cargo.lock 构建，首次构建可能需要下载 `serde_json` 等依赖。运行插件时无需安装 Rust。离线示例无需外部服务。
@@ -58,6 +72,55 @@ python examples/plugins/build.py mode-rust --test
 两个工具链都已安装时，运行 `python examples/plugins/build.py --test` 即可构建全部示例。`--test` 会运行对应的本机单元测试，单文件界面只校验打包结果。若系统使用 `python3` 命令，请相应替换。
 
 `model-go` 和 `memory-rust` 输出到 `scratch/v2-p1/samples/`，`provider-go` 输出到 `scratch/v2-p2/`，`accounts-go` 和 `notebook-rust` 输出到 `scratch/v2-p3/`。`studio-rust`、`image-service-rust`、`persistent-memory-rust` 和 `automation-go` 输出到 `scratch/v2-p4/`。把需要的 `.marcel-plugin` 文件复制到手机即可。若文件选择器只显示 ZIP，可以将后缀改成 `.zip`，无需解压。
+
+## 在消息下随手记
+
+导入 `scratch/v2-p6/packages/quick-note-ui.marcel-plugin`，需要接口 2.5。只授予必需权限就能手动写笔记并添加记忆。读取消息、插入草稿和引用原文可以分别授权。
+
+1. 在已连接的主对话中，点一条用户或助手消息下方的 **随手记**。打开页面不会自动读取正文。
+2. 在 **笔记** 里直接写要点，或点 **读取当前消息**，确认后用这条消息的正文填入笔记，再自行编辑。重新读取会替换刚才的编辑。
+3. 要留给以后使用，先开启记忆。点 **添加记忆**，核对接收的记忆库和文字，再确认写入当前机器范围。选择第三方记忆库时，文字会交给相应插件。
+4. 要继续讨论，点 **插入草稿** 放入编辑后的笔记，或点 **引用消息到草稿** 附上原消息。引用无需先读取正文。两项操作都不会替你发送消息。
+
+## 在本机组合插件
+
+以下六个示例需要插件接口 2.5。插件包在 `scratch/v2-p6/packages/`，只需将要用的 `.marcel-plugin` 文件导入设备。手机和电脑分别授权、分别选择服务，两个设备可以选不同实现。六个示例都不请求联网权限。若换用其他作者的服务，请核对会接收数据的插件和它能访问的站点。
+
+### 把多行草稿整理成待办清单
+
+1. 导入 **分行整理** 和 **待办清单**。想直接读写草稿，在待办清单中允许读取、替换草稿。只用必需权限也可以粘贴内容并预览。
+2. 在 **本机插件 → 待办清单 → 插件协作**，将 **整理分行** 选为 **分行整理**，核对后点 **确认选择**。未选服务时无法生成清单。
+3. 在 Agent 输入框左侧点 **清单**，点 **读取当前草稿** 或粘贴下方文字。点 **生成清单** 后预览三条待办，空行会被去掉。也可在待办清单的 **试运行** 里直接输入文字。
+
+```text
+苹果
+
+苹果
+梨 🍐
+```
+
+4. 想合并重复项，导入 **逐行去重**，允许分行整理调用 **逐行去重**。在分行整理的 **插件协作** 中选定它。再生成一次，预览中应当只剩两项。检查后点 **替换当前草稿**，消息仍待你手动发送。
+
+```markdown
+- [ ] 苹果
+- [ ] 梨 🍐
+```
+
+5. 想统计用量，允许待办清单发布 **已生成清单**，再导入 **清单统计** 并授权订阅该事件。在清单统计的 **插件协作** 里选 **待办清单** 作为来源。如果改过权限，请重新核对之前的选择。再生成一次上面的清单，在 **插件工作台 → 清单统计 → 查看统计** 中确认首次记录为「已整理 1 次，共 2 项」。只生成预览也会计数，事件中只有项数。
+
+可以让 **逐行去重** 直接接手分行服务。授权它提供 **整理分行并去重** 后，在 **待办清单** 里更换 **整理分行** 的提供方。停用被选中的插件后，需手动改选可用实现。
+
+两种分行服务都接收和返回 `{"text":"…"}`。待办清单调用 `text.lines`，分行整理按本次可用的服务决定是否继续调用 `text.unique`。待办清单用 `resume` 让出当前实例，手机可以在有限的运行名额里完成三层协作。发布 `text.checklist` 时只传 `{"count":2}`，原清单留在发起方的续接状态里。
+
+### 检查脚本文件的换行
+
+1. 导入 **换行报告服务** 和 **换行检查**。在换行检查的 **插件协作** 里选 **换行报告服务**。
+2. 点换行检查的 **试运行**，输入留空，用内置的混合换行样本。结果应为「换行混用 · LF 1 · CRLF 1 · CR 1」。也可输入自己的文本。手动操作只展示统计。
+3. 要检查设备上的文件，另行允许 **检查文件换行** 工具，重新核对服务选择。让 Agent 调用该工具，从系统选择器里选一份 UTF-8 文本。文件交给选中的服务，工具将统计写入回复并附上 `line-endings.txt`。Agent 对话仍需可用的模型。
+
+工具通过 `files` 转交本次文件的句柄。示例服务仅统计前 64 KiB 内开始的换行，边界处会多读一个字节来判断是否为 CRLF。大文件的结果会标识取样范围，报告不包含文件正文。自行更换服务时请注意，获得句柄的服务可以读取文件其余内容。
+
+单独复制这四个 Rust 协作示例的源码时，记得一并复制上级目录的 [exchange_wasm.rs](exchange_wasm.rs)，其中只有共用的缓冲区和 WASM 调用入口。使用编译好的插件无需复制源码。
 
 ## 在界面上使用插件
 
@@ -173,10 +236,10 @@ cargo test --manifest-path src-tauri/Cargo.toml --locked --lib accounts_go_over_
 
 ## 在对话里试用工具和服务
 
-使用插件接口 2.3 的客户端，在「本机插件」中分别导入希望试用的包。下面三个示例本身可以离线工作。让 Agent 调用示例工具仍需要可用的模型和会话。模型会自行选择工具，建议新开一轮并明确要求使用指定工具。
+离线小工坊和 Go 离线助手需要插件接口 2.3，当前的离线长期记忆示例需要 2.5。在「本机插件」中分别导入希望试用的包。下面三个示例本身可以离线工作。让 Agent 调用示例工具仍需要可用的模型和会话。模型会自行选择工具，建议新开一轮并明确要求使用指定工具。
 
 1. **离线小工坊**　允许统计文字，要求 Agent 统计一段中文。授权文件读写和文件报告工具后，可要求它给出手选文件的大小报告。要体验生图，请允许图片生成、文件写入，并将「图片生成」切到该插件。
-2. **离线长期记忆**　选择该插件，开启记忆。让 Agent 记住一个测试偏好，在同一范围的新会话中确认。切回内置可以重新看到原有记忆。示例数据由插件管理，卸载前请先保留需要的内容。
+2. **离线长期记忆**　选择该插件，开启记忆。让 Agent 记住一个测试偏好，在同一范围的新会话中确认。管理、后台复盘和外部访问可按需授权，详见[记忆示例](persistent-memory-rust/README.md)。切回内置可以重新看到原有记忆。示例数据由插件管理，卸载前请先保留需要的内容。
 3. **Go 离线助手**　只授权「发送前」对应的事件，发送 `DEMO-PRIVATE`，检查正文是否改为 `[已隐藏]`。这条规则只用于演示。再分别授权和选择联网搜索、网页获取，搜索「插件」和读取 `https://example.com/marcel/plugins`，结果来自包里的演示资料。
 
 ### 接入自己的图片服务

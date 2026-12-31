@@ -1,0 +1,39 @@
+{
+  "formatVersion": 1,
+  "id": "example.unique-go",
+  "name": "逐行去重",
+  "version": "1.0.0",
+  "description": "保留第一处出现的行和原本顺序。也可以直接作为分行服务使用。",
+  "api": "^2.5",
+  "runtime": "wasm32-wasip1",
+  "platforms": ["windows", "android"],
+  "permissions": { "required": ["provide:text.unique"], "optional": ["provide:text.lines"] },
+  "actions": [{ "id": "unique", "name": "逐行去重", "op": 1 }],
+  "services": {
+    "provides": [
+      {
+        "id": "text.unique", "name": "逐行去重", "version": "1.0.0", "op": 2,
+        "parameters": {
+          "type": "object", "properties": { "text": { "type": "string" } },
+          "required": ["text"], "additionalProperties": false
+        },
+        "returns": {
+          "type": "object", "properties": { "text": { "type": "string" } },
+          "required": ["text"], "additionalProperties": false
+        }
+      },
+      {
+        "id": "text.lines", "name": "整理分行并去重", "version": "1.0.0", "op": 3,
+        "parameters": {
+          "type": "object", "properties": { "text": { "type": "string" } },
+          "required": ["text"], "additionalProperties": false
+        },
+        "returns": {
+          "type": "object", "properties": { "text": { "type": "string" } },
+          "required": ["text"], "additionalProperties": false
+        }
+      }
+    ]
+  },
+  "bufferBytes": 1048576
+}
