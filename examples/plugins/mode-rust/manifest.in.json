@@ -1,0 +1,50 @@
+{
+  "formatVersion": 1,
+  "id": "example.mode-rust",
+  "name": "权限换算",
+  "version": "1.0.0",
+  "description": "点选读、写、执行位，查看 Linux 八进制权限及含义。只在本机计算，不执行命令，不改文件。",
+  "api": "^2.4",
+  "runtime": "wasm32-wasip1",
+  "platforms": ["windows", "android"],
+  "permissions": {
+    "required": ["ui:matrix"],
+    "optional": ["ui:tools", "ui:windows", "ui:android"]
+  },
+  "actions": [
+    { "id": "explain", "name": "解释权限", "op": 1 }
+  ],
+  "ui": [
+    {
+      "id": "matrix",
+      "slot": "app.workspace",
+      "label": "权限换算",
+      "presentation": "dialog",
+      "web": { "html": "", "actions": ["explain"] }
+    },
+    {
+      "id": "tools",
+      "slot": "plugin:example.transfer-rust:tools",
+      "label": "权限换算",
+      "presentation": "dialog",
+      "web": { "html": "", "actions": ["explain"] }
+    },
+    {
+      "id": "windows",
+      "platforms": ["windows"],
+      "slot": "terminal.menu",
+      "label": "权限换算",
+      "presentation": "float",
+      "web": { "html": "", "actions": ["explain"] }
+    },
+    {
+      "id": "android",
+      "platforms": ["android"],
+      "slot": "terminal.toolbar",
+      "label": "权限换算",
+      "presentation": "dialog",
+      "web": { "html": "", "actions": ["explain"] }
+    }
+  ],
+  "bufferBytes": 65536
+}

@@ -1,0 +1,17 @@
+<main>
+  <div class="headline">
+    <div>
+      <p>八进制权限</p>
+      <h1>{{mode}}</h1>
+    </div>
+    <code>{{symbols}}</code>
+  </div>
+  <div class="presets">{{presets}}</div>
+  <div class="matrix">
+    <span></span><span>读取</span><span>写入</span><span>执行</span>
+    {{rows}}
+  </div>
+  <button class="explain" data-action="explain" data-input="{{mode}}">解释权限</button>
+  {{details}}
+  <p class="hint">只换算普通文件的权限位，不会修改文件。</p>
+</main>

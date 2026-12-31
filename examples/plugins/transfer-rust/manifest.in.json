@@ -1,0 +1,62 @@
+{
+  "formatVersion": 1,
+  "id": "example.transfer-rust",
+  "name": "传输估算",
+  "version": "1.0.0",
+  "description": "按文件大小和速率估算传输时间。可在 ZIP 文件菜单中直接用字节数计算，不读取文件内容。",
+  "api": "^2.4",
+  "runtime": "wasm32-wasip1",
+  "platforms": ["windows", "android"],
+  "permissions": { "required": ["ui:estimate"], "optional": ["ui:zip"] },
+  "actions": [
+    { "id": "duration", "name": "估算用时", "op": 1 }
+  ],
+  "ui": [
+    {
+      "id": "estimate",
+      "slot": "app.workspace",
+      "label": "传输估算",
+      "presentation": "panel",
+      "shortcut": "Alt+J",
+      "view": {
+        "kind": "stack",
+        "children": [
+          {
+            "kind": "row",
+            "children": [
+              { "kind": "input", "id": "size", "label": "文件大小", "initial": "100" },
+              { "kind": "select", "id": "unit", "label": "大小单位", "options": ["MiB", "GiB", "MB", "GB"], "initial": "MiB" }
+            ]
+          },
+          {
+            "kind": "row",
+            "children": [
+              { "kind": "input", "id": "rate", "label": "传输速率", "initial": "20" },
+              { "kind": "select", "id": "speed", "label": "速率单位", "options": ["Mbps", "MiB/s", "MB/s", "KiB/s"], "initial": "Mbps" }
+            ]
+          },
+          { "kind": "button", "label": "估算用时", "action": "duration", "input": "{{values.size}} {{values.unit}} {{values.rate}} {{values.speed}}" },
+          { "kind": "output" },
+          { "kind": "text", "text": "按匀速传输计算，未计入握手与重试时间。" },
+          { "kind": "slot", "id": "tools" }
+        ]
+      }
+    },
+    {
+      "id": "zip",
+      "slot": "files.preview",
+      "key": "zip",
+      "mode": "replace",
+      "label": "ZIP 传输时间",
+      "inline": {
+        "kind": "stack",
+        "children": [
+          { "kind": "text", "text": "ZIP · {{context.size}} 字节" },
+          { "kind": "button", "label": "按 20 Mbps 估算", "action": "duration", "input": "{{context.size}} B 20 Mbps" },
+          { "kind": "output" }
+        ]
+      }
+    }
+  ],
+  "bufferBytes": 65536
+}

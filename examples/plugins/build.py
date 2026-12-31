@@ -16,6 +16,7 @@ from zipfile import ZIP_DEFLATED, ZipFile, ZipInfo
 ROOT = Path(__file__).resolve().parent
 SCRATCH = ROOT.parents[1] / "scratch"
 OUT = SCRATCH / "v2-p1" / "samples"
+UI_PACKAGES = SCRATCH / "v2-p5" / "packages"
 
 
 def build_go(source, target, test, model=None):
@@ -38,7 +39,7 @@ def build_go(source, target, test, model=None):
 def build_rust(source, target, test):
     rustc = ["rustc", "--edition=2021", "lib.rs"]
     if test:
-        with TemporaryDirectory(dir=OUT) as directory:
+        with TemporaryDirectory(dir=target.parent) as directory:
             binary = Path(directory) / ("tests.exe" if os.name == "nt" else "tests")
             subprocess.run([*rustc, "--test", "-o", binary], cwd=source, check=True)
             subprocess.run([binary], check=True)
@@ -61,14 +62,33 @@ def build_cargo(source, target, test):
     copyfile(artifacts / "wasm32-wasip1" / "release" / (source.name.replace("-", "_") + ".wasm"), target)
 
 
-def package(manifest, wasm, output):
-    manifest = dict(manifest, moduleSha256=hashlib.sha256(wasm).hexdigest())
-    metadata = json.dumps(manifest, ensure_ascii=False, indent=2).encode("utf-8")
+def write_archive(metadata, output, wasm=None):
+    if len(metadata) > 64 * 1024:
+        raise ValueError("清单超过 64 KiB，请精简声明或页面资源")
     # 固定 ZIP 时间戳，同一组输入重复打包不会仅因构建时间不同而改变摘要。
     with ZipFile(output, "w") as archive:
         archive.writestr(ZipInfo("manifest.json"), metadata, compress_type=ZIP_DEFLATED)
-        archive.writestr(ZipInfo("plugin.wasm"), wasm, compress_type=ZIP_DEFLATED)
+        if wasm is not None:
+            archive.writestr(ZipInfo("plugin.wasm"), wasm, compress_type=ZIP_DEFLATED)
     print(output)
+
+
+def package(manifest, wasm, output):
+    manifest = dict(manifest, moduleSha256=hashlib.sha256(wasm).hexdigest())
+    metadata = json.dumps(manifest, ensure_ascii=False, indent=2).encode("utf-8")
+    write_archive(metadata, output, wasm)
+
+
+def package_ui(source, output, test):
+    # 只复制作者的原始清单。用系统 ZIP 工具压缩该文件也能得到相同的包结构。
+    metadata = (source / "manifest.json").read_bytes()
+    if json.loads(metadata.decode("utf-8")).get("runtime") != "ui":
+        raise ValueError("单文件示例需要声明 runtime 为 ui")
+    write_archive(metadata, output)
+    if test:
+        with ZipFile(output) as archive:
+            if archive.namelist() != ["manifest.json"] or archive.read("manifest.json") != metadata:
+                raise ValueError("纯界面包应只包含未改动的 manifest.json")
 
 
 def endpoint(value):
@@ -98,10 +118,14 @@ if __name__ == "__main__":
         "persistent-memory-rust": (build_cargo, SCRATCH / "v2-p4"),
         "automation-go": (build_go, SCRATCH / "v2-p4"),
         "image-service-rust": (build_cargo, SCRATCH / "v2-p4"),
+        "transfer-rust": (build_rust, UI_PACKAGES),
+        "mode-rust": (build_rust, UI_PACKAGES),
+        "text-meter-go": (build_go, UI_PACKAGES),
+        "timestamp-ui": (None, UI_PACKAGES),
     }
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("example", choices=builders, nargs="?")
-    parser.add_argument("--test", action="store_true", help="打包前运行本机单元测试")
+    parser.add_argument("--test", action="store_true", help="运行本机单元测试或校验单文件包")
     parser.add_argument("--endpoint", type=endpoint, help="完整的对话请求地址（provider-go）或图片生成地址（image-service-rust）")
     parser.add_argument("--auth", choices=["bearer", "none"], help="provider-go 的鉴权方式")
     parser.add_argument("--model", help="provider-go 列出的模型或 image-service-rust 的默认图片模型")
@@ -120,8 +144,23 @@ if __name__ == "__main__":
         build, output = builders[name]
         output.mkdir(parents=True, exist_ok=True)
         stem = name + ("-custom" if custom else "")
+        archive = output / f"{stem}.marcel-plugin"
+        if build is None:
+            package_ui(directory, archive, args.test)
+            continue
         module = output / f"{stem}.wasm"
         template = json.loads((directory / "manifest.in.json").read_text(encoding="utf-8"))
+        if (directory / "page.html").is_file():
+            # 同一份本地页面用于工作台、终端和另一插件发布的子位置。
+            # 资源在构建时嵌入清单，安装包中无需额外文件或网页服务。
+            page = {
+                field: (directory / f"page.{suffix}").read_text(encoding="utf-8")
+                for field, suffix in (("html", "html"), ("css", "css"), ("script", "js"))
+                if (directory / f"page.{suffix}").is_file()
+            }
+            for entry in template.get("ui", []):
+                if "web" in entry and not entry["web"].get("html"):
+                    entry["web"].update(page)
         if custom and name == "image-service-rust":
             services = template["services"]
             if args.endpoint:
@@ -138,4 +177,4 @@ if __name__ == "__main__":
             build_go(directory, module, args.test, args.model)
         else:
             build(directory, module, args.test)
-        package(template, module.read_bytes(), output / f"{stem}.marcel-plugin")
+        package(template, module.read_bytes(), archive)

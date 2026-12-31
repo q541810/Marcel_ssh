@@ -13,10 +13,22 @@
 | [Rust 图片服务](image-service-rust/README.md) | 本机插件 → 插件设置、图片生成 | 由宿主向指定地址发送提示词，需自行配置可信服务和账号，调用可能计费 |
 | [Rust 离线长期记忆](persistent-memory-rust/README.md) | 设置 → 记忆 → Agent 使用的记忆库 | 离线保存、检索和注入 |
 | [Go 离线助手](automation-go/main.go) | 发送前处理、工具检查、任务完成、联网搜索和网页获取 | 仅查询内置示例资料，不请求外网 |
+| [Rust 传输估算](transfer-rust/manifest.in.json) | 工作台、ZIP 文件信息预览 | 本机换算大小、速率和传输时间 |
+| [Rust 权限换算](mode-rust/page.js) | 工作台、传输估算页、终端 | 本机点选权限位，不执行命令 |
+| [Go 文本计数](text-meter-go/manifest.in.json) | Agent 输入框左侧、模型选择器、字词统计工具卡 | 本机统计手动粘贴的文字 |
+| [时间戳换算](timestamp-ui/manifest.json) | 工作台 | 单文件离线页面，按 UTC 和 UTC+8 双向换算 |
 
 ## 构建
 
 在仓库根目录执行。脚本只依赖 Python 3.9 以上的标准库。可单独构建任一示例，只需安装对应的工具链。
+
+**单文件界面**
+
+直接把 [timestamp-ui/manifest.json](timestamp-ui/manifest.json) 压缩为 ZIP 即可导入。打开压缩包应当直接看到这一个文件，不带外层目录。网页布局、样式和脚本都在这份清单中，无需安装编译器或提供 WASM。也可以用下面的命令生成同样结构的插件包并检查内容。
+
+```sh
+python examples/plugins/build.py timestamp-ui --test
+```
 
 **Go 1.24 及以上**
 
@@ -25,6 +37,7 @@ python examples/plugins/build.py model-go --test
 python examples/plugins/build.py provider-go --test
 python examples/plugins/build.py accounts-go --test
 python examples/plugins/build.py automation-go --test
+python examples/plugins/build.py text-meter-go --test
 ```
 
 **Rust 稳定版**
@@ -36,13 +49,34 @@ python examples/plugins/build.py notebook-rust --test
 python examples/plugins/build.py studio-rust --test
 python examples/plugins/build.py persistent-memory-rust --test
 python examples/plugins/build.py image-service-rust --test
+python examples/plugins/build.py transfer-rust --test
+python examples/plugins/build.py mode-rust --test
 ```
 
-`memory-rust` 直接用 rustc 编译。其余 Rust 示例都使用 Cargo 和各自的 Cargo.lock 构建，首次构建可能需要下载 `serde_json` 等依赖。运行插件时无需安装 Rust。离线示例无需外部服务。
+`memory-rust`、`transfer-rust`、`mode-rust` 直接用 rustc 编译。其余 Rust 示例都使用 Cargo 和各自的 Cargo.lock 构建，首次构建可能需要下载 `serde_json` 等依赖。运行插件时无需安装 Rust。离线示例无需外部服务。
 
-两个工具链都已安装时，运行 `python examples/plugins/build.py --test` 即可构建全部示例。`--test` 会先执行对应的本机单元测试。若系统使用 `python3` 命令，请相应替换。
+两个工具链都已安装时，运行 `python examples/plugins/build.py --test` 即可构建全部示例。`--test` 会运行对应的本机单元测试，单文件界面只校验打包结果。若系统使用 `python3` 命令，请相应替换。
 
 `model-go` 和 `memory-rust` 输出到 `scratch/v2-p1/samples/`，`provider-go` 输出到 `scratch/v2-p2/`，`accounts-go` 和 `notebook-rust` 输出到 `scratch/v2-p3/`。`studio-rust`、`image-service-rust`、`persistent-memory-rust` 和 `automation-go` 输出到 `scratch/v2-p4/`。把需要的 `.marcel-plugin` 文件复制到手机即可。若文件选择器只显示 ZIP，可以将后缀改成 `.zip`，无需解压。
+
+## 在界面上使用插件
+
+这四个示例使用插件接口 2.4，输出到 `scratch/v2-p5/packages/`。在「设置 → 工具与扩展 → 本机插件」导入同名的 `.marcel-plugin` 文件。只给必需权限就能单独使用，每个可选入口可以分开授权。
+
+1. **传输估算**　打开工作台中的「传输估算」。保留默认的 100 MiB 与 20 Mbps，点「估算用时」得到「约 42 秒」。将大小单位改为 MB 后重新估算，结果是「约 40 秒」。桌面也可以用 `Alt+J` 打开。表单把四个值拼成文本传给 [Rust 函数](transfer-rust/lib.rs)，管理页试运行可以直接输入 `100 MiB 20 Mbps`。
+2. **权限换算**　从工作台打开，默认显示 `644`。点「所有者」一行的「执行」格，变成 `744`。点「解释权限」查看 `rwxr--r--` 及三组权限的文字说明。点击 `600`、`644` 或 `755` 可直接切换常用组合。只换算普通文件的低九位权限。
+3. **文本计数**　打开 Agent 输入框左侧的「字数」，粘贴 `你好 🌏`，点「统计」得到 4 个字符、3 个非空白字符、11 字节和 1 行。无需发送消息。字符按 Unicode 码点计数，结果不能直接用来估算模型费用。
+4. **时间戳换算**　从工作台打开，保留默认的 `1704067200` 秒，点「换算时间」。UTC 显示 `2024-01-01 00:00:00`，UTC+8 显示当天 `08:00:00`。将后一个日期时间按 UTC+8 输入，点「换算时间戳」得到 `1704067200` 秒和 `1704067200000` 毫秒。两个时区按固定偏移计算，设备所在时区不影响结果。
+
+| 可选入口 | 体验 |
+| --- | --- |
+| 传输估算 → ZIP 传输时间 | 桌面右键 ZIP 文件，或在手机点文件行尾的更多操作。信息卡改为 ZIP 大小和「按 20 Mbps 估算」按钮。插件只用字节数，不读文件内容和路径 |
+| 权限换算 → 传输估算页的子位置 | 同时启用两个插件，在「传输估算」下方点「权限换算」。停用传输估算后，权限换算仍可从工作台进入 |
+| 权限换算 → 终端 | Windows 在终端右键菜单打开浮窗，Android 从终端工具栏打开。安装时只选本机对应的入口 |
+| 文本计数 → 在当前模型名前加标签 | 模型名称旁出现「模型」标记。原名称仍保留，点击照常选择模型 |
+| 文本计数 → 离线小工坊的字词统计卡片 | 启用「离线小工坊」后让 Agent 用它统计字词。展开成功的工具卡即可看到「字词与阅读时长」和换行显示的原结果。宿主用 `source` 在本地渲染，结果不会传给计数插件的 WASM |
+
+开发时可以对照 [传输估算清单](transfer-rust/manifest.in.json) 和 [权限换算清单](mode-rust/manifest.in.json)。前一个在表单中留出 `tools`，后一个用 `plugin:example.transfer-rust:tools` 加入此处。两者不共享输入和结果。自由页的 [布局](mode-rust/page.html)、[样式](mode-rust/page.css) 和 [交互](mode-rust/page.js) 在构建时写进清单的 `web`。点选权限位只更新页面，点「解释权限」才调用 [WASM](mode-rust/lib.rs)。
 
 ## 离线试运行
 
@@ -157,8 +191,8 @@ python examples/plugins/build.py image-service-rust --test --endpoint https://ex
 
 ## 修改示例
 
-- 修改 `manifest.in.json` 中的插件标识、版本、操作或平台列表。只支持手机时，可将 `platforms` 改为 `["android"]`。分发自己的插件请使用独立的标识。
+- 修改 `manifest.in.json` 中的插件标识、版本、操作或平台列表。单文件界面直接修改 `manifest.json`，重新压缩即可。只支持手机时，可将 `platforms` 改为 `["android"]`，并去掉不再适用的入口和权限。分发自己的插件请使用独立的标识。
 - 修改代码时保持操作编号和缓冲区字节数与清单一致。每次运行都从同一缓冲区读取输入、写回结果，返回 UTF-8 字节长度。负数表示调用失败。
-- 重新运行脚本。脚本把实际模块的 SHA-256 写入清单，再把 `manifest.json` 和 `plugin.wasm` 放到 ZIP 根目录。摘要用于检查内容是否一致，不证明发布者身份。
+- 对带有 WASM 的示例重新运行脚本。脚本把实际模块的 SHA-256 写入清单，再把 `manifest.json` 和 `plugin.wasm` 放到 ZIP 根目录。摘要用于检查内容是否一致，不证明发布者身份。
 
 详见 [插件接口](../../docs/plugin-api.md) 和 [开发说明](../../docs/plugin-development.md)。

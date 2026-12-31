@@ -1,0 +1,59 @@
+{
+  "formatVersion": 1,
+  "id": "example.text-meter-go",
+  "name": "文本计数",
+  "version": "1.0.0",
+  "description": "在对话旁统计手动粘贴的文本。可标注当前模型，并把离线小工坊的字词统计结果排成阅读卡片。",
+  "api": "^2.4",
+  "runtime": "wasm32-wasip1",
+  "platforms": ["windows", "android"],
+  "permissions": { "required": ["ui:meter"], "optional": ["ui:model", "ui:stats"] },
+  "actions": [
+    { "id": "count", "name": "统计字符、字节和行数", "op": 1 }
+  ],
+  "ui": [
+    {
+      "id": "meter",
+      "slot": "agent.input.left",
+      "label": "字数",
+      "presentation": "dialog",
+      "view": {
+        "kind": "stack",
+        "children": [
+          { "kind": "input", "id": "body", "multiline": true, "label": "要统计的文本", "placeholder": "粘贴文字，仅在本机统计" },
+          { "kind": "button", "label": "统计", "action": "count", "input": "{{values.body}}" },
+          { "kind": "output" },
+          { "kind": "text", "text": "字符按 Unicode 码点计数，字节按 UTF-8 计算。模型用量以服务方为准。" }
+        ]
+      }
+    },
+    {
+      "id": "model",
+      "slot": "agent.model.label",
+      "mode": "wrap",
+      "label": "在当前模型名前加标签",
+      "inline": {
+        "kind": "row",
+        "children": [
+          { "kind": "badge", "text": "模型" },
+          { "kind": "content" }
+        ]
+      }
+    },
+    {
+      "id": "stats",
+      "slot": "agent.tool.body",
+      "key": "plugin:example.studio-rust:text-stats",
+      "mode": "replace",
+      "label": "离线小工坊的字词统计卡片",
+      "inline": {
+        "kind": "stack",
+        "children": [
+          { "kind": "badge", "text": "字词与阅读时长" },
+          { "kind": "source", "format": "text" }
+        ]
+      }
+    }
+  ],
+  "bufferBytes": 1048576
+}
