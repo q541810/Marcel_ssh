@@ -25,6 +25,10 @@ const DOCS = import.meta.glob(
 
 const STALE_PHRASES: { pattern: RegExp; current: string }[] = [
   {
+    pattern: /点击左上角 \+ 新建会话/,
+    current: '电脑点助手顶部的「+」新建会话，手机点「新对话」。',
+  },
+  {
     pattern: /原始消息和工具输出只由宿主展示|界面本身拿不到聊天正文|没有任何位置会把终端输出|文件步骤仅对插件工具和图片生成开放/,
     current: '插件界面只有通过授权的宿主按钮和用户确认，才能接收指定输入。文件可以经单独授权转交本次调用的句柄。',
   },

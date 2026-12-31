@@ -484,7 +484,7 @@ export default function AgentPanel() {
           {canInteract && !activeConversationId && (
             <div className={`text-center text-fg-tertiary text-read ${emptyTextGap}`}>
               <p>暂无会话。</p>
-              <p className="mt-1">点击左上角 + 新建会话。</p>
+              <p className="mt-1">点助手顶部的「+」新建会话，或从历史记录中打开。</p>
             </div>
           )}
           {canInteract && activeConversationId && (
