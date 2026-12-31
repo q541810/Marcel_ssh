@@ -16,7 +16,7 @@ use std::sync::Arc;
 
 use crate::command_exec::CommandExecutionManager;
 use crate::config::connections::ConnectionStore;
-use crate::config::APP_IDENTIFIER;
+use crate::config::PROFILE_IDENTIFIER;
 use crate::data::JsonPersistable;
 use crate::data::JsonStore;
 use crate::mcp_server::stdio_transport;
@@ -248,7 +248,7 @@ fn default_config_dir() -> PathBuf {
         std::env::var("APPDATA")
             .map(PathBuf::from)
             .unwrap_or_else(|_| PathBuf::from("."))
-            .join(APP_IDENTIFIER)
+            .join(PROFILE_IDENTIFIER)
     }
 
     #[cfg(target_os = "macos")]
@@ -258,7 +258,7 @@ fn default_config_dir() -> PathBuf {
             .unwrap_or_else(|_| PathBuf::from("."))
             .join("Library")
             .join("Application Support")
-            .join(APP_IDENTIFIER)
+            .join(PROFILE_IDENTIFIER)
     }
 
     #[cfg(target_os = "linux")]
@@ -266,19 +266,19 @@ fn default_config_dir() -> PathBuf {
         // XDG_CONFIG_HOME 优先，未设则 ~/.config
         if let Ok(xdg) = std::env::var("XDG_CONFIG_HOME") {
             if !xdg.is_empty() {
-                return PathBuf::from(xdg).join(APP_IDENTIFIER);
+                return PathBuf::from(xdg).join(PROFILE_IDENTIFIER);
             }
         }
         std::env::var("HOME")
             .map(PathBuf::from)
             .unwrap_or_else(|_| PathBuf::from("."))
             .join(".config")
-            .join(APP_IDENTIFIER)
+            .join(PROFILE_IDENTIFIER)
     }
 
     #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
     {
-        PathBuf::from(".").join(APP_IDENTIFIER)
+        PathBuf::from(".").join(PROFILE_IDENTIFIER)
     }
 }
 
@@ -304,8 +304,8 @@ mod tests {
         if dir != PathBuf::from(".") {
             assert_eq!(
                 dir.file_name().and_then(|n| n.to_str()),
-                Some(APP_IDENTIFIER),
-                "配置目录必须以 identifier 结尾（与 tauri.conf.json 对齐）"
+                Some(PROFILE_IDENTIFIER),
+                "配置目录必须与图形界面的存储标识对齐"
             );
         }
     }
@@ -313,7 +313,7 @@ mod tests {
     #[test]
     fn identifier_matches_tauri_conf() {
         let context = crate::app_context();
-        assert_eq!(context.config().identifier, APP_IDENTIFIER);
+        assert_eq!(context.config().identifier, crate::config::APP_IDENTIFIER);
     }
 
     #[test]

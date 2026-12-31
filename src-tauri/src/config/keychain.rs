@@ -1473,7 +1473,7 @@ mod tests {
     #[test]
     fn plugin_keys_are_not_channel_or_connection_credentials() {
         let id = uuid::Uuid::nil();
-        if crate::config::APP_IDENTIFIER == "com.marcel.ssh" {
+        if crate::config::PROFILE_IDENTIFIER == "com.marcel.ssh" {
             assert_eq!(SERVICE, "com.marcel.ssh");
         } else {
             assert!(SERVICE.starts_with("marcel-profile-"));

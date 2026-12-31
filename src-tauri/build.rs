@@ -1,3 +1,6 @@
+#[path = "src/config/profile.rs"]
+mod profile;
+
 /// The GUI, standalone MCP process and credential store must agree even
 /// when a build uses a different Tauri identifier and has no runtime env.
 fn emit_app_identity() {
@@ -19,14 +22,10 @@ fn emit_app_identity() {
                 .bytes()
                 .all(|c| c.is_ascii_alphanumeric() || b".-".contains(&c))
     );
-    // Keep the original service names byte-for-byte. Encode any other id
-    // so that it can never alias a production service or a plugin suffix.
-    let service = if id == "com.marcel.ssh" {
-        id.to_owned()
-    } else {
-        let hex: String = id.bytes().map(|b| format!("{b:02x}")).collect();
-        format!("marcel-profile-{hex}")
-    };
+    let debug = std::env::var("PROFILE").is_ok_and(|name| name == "debug");
+    let (profile, service) = profile::storage_identity(id, debug);
+    println!("cargo:rerun-if-changed=src/config/profile.rs");
+    println!("cargo:rustc-env=MARCEL_PROFILE_IDENTIFIER={profile}");
     println!("cargo:rerun-if-env-changed=TAURI_CONFIG");
     println!("cargo:rustc-env=MARCEL_APP_IDENTIFIER={id}");
     println!("cargo:rustc-env=MARCEL_KEYCHAIN_SERVICE={service}");

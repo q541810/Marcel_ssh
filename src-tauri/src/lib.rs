@@ -931,7 +931,7 @@ pub fn run() {
             if app.config().identifier != config::APP_IDENTIFIER {
                 return Err("应用标识与凭据存储不一致，已停止初始化".into());
             }
-            let config_dir = app.path().app_config_dir()?;
+            let config_dir = config::profile_dir(app.path().app_config_dir()?);
 
             log::info!("App config directory: {}", config_dir.display());
             // Create a short-lived runtime to drive
