@@ -2,7 +2,7 @@
 
 从接口 **2.4** 起，一个插件包可以改动现有界面，也可以打开自己的工具页。先选用户会用到它的位置，再选呈现方式。表单和按钮可直接用宿主控件。需要自定义排版和交互时，可以在独立页面使用 HTML、CSS 和 JavaScript。
 
-只做界面或在页面中处理数据，用 `runtime: "ui"` 就足够。需要 Go、Rust 手动操作或已授权的服务时，选择 `runtime: "wasm32-wasip1"`，在清单旁放入 `plugin.wasm`。两种包的清单都包含界面源码，最多 64 KiB。完整包格式见[本机插件接口](plugin-api.md#插件包)。
+只做界面或在页面中处理数据，用 `runtime: "ui"` 就足够。从接口 **2.5** 起，纯界面包也能通过[宿主操作按钮](#宿主操作按钮)让用户选择草稿、引用消息或申请文件传输。需要 Go、Rust 手动操作、自己的网络路由或[跨插件调用](plugin-composition.md)时，选择 `runtime: "wasm32-wasip1"`，在清单旁放入 `plugin.wasm`。两种包的清单都包含界面源码，最多 64 KiB。完整包格式见[本机插件接口](plugin-api.md#插件包)。
 
 ## 只用一个清单做插件
 
@@ -31,7 +31,7 @@
 }
 ```
 
-纯界面包至少提供一个 `ui` 入口，只申请 `ui:<id>` 权限。省略 `actions`、`services`、`modelProvider`、`bufferBytes` 和 `moduleSha256`。也可把上面的 `web` 换成 `"view": {"kind":"text","text":"你好"}`，完全不写脚本。更完整的双向换算示例见[时间戳换算](../examples/plugins/timestamp-ui/manifest.json)。
+纯界面包至少提供一个 `ui` 入口，申请对应的 `ui:<id>` 权限。只有声明宿主操作按钮时才需要额外的 `host:<operation>` 权限。省略 `actions`、`services`、`modelProvider`、`bufferBytes` 和 `moduleSha256`。也可把上面的 `web` 换成 `"view": {"kind":"text","text":"你好"}`，完全不写脚本。更完整的双向换算示例见[时间戳换算](../examples/plugins/timestamp-ui/manifest.json)。
 
 ## 给已有操作加一个页面
 
@@ -86,7 +86,7 @@
 
 - 消息填 `user` 或 `assistant`。工具填实际工具名，如 `web_search`。插件工具用稳定标识 `plugin:<插件标识>:<工具标识>`，不用猜宿主生成的名称。
 - 文件填不带点的小写扩展名，如 `zip`，目录填 `folder`。图片预览位置是图片画布，其他文件或目录使用单项操作菜单中的信息卡。不会因此读入文件或接管编辑器。
-- 搜索时宿主保留可定位的原文。工具审批、错误提示、附件和系统操作都由宿主保留。没有任何位置会把终端输出、会话凭据、文件名、路径或聊天草稿传给界面。
+- 搜索时宿主保留可定位的原文。工具审批、错误提示、附件和系统操作都由宿主管理。`context` 不包含终端输出、会话凭据、文件名、路径或聊天草稿。要取一条消息、当前草稿、终端选区或所选文件名，需用户在对应位置点击并确认[宿主操作](#宿主操作按钮)。
 
 ### 添加、包裹和替换
 
@@ -126,6 +126,7 @@
 | `toggle` | `id`、`label`，可选布尔值 `initial`，默认关闭 |
 | `select` | `id`、`label`、`options` 非空单行字符串数组，选项不重复。`initial` 须在选项中，默认首项 |
 | `button` | `label`、`action` 和可选的 `input` 文本。仅供 WASM 包点击运行已声明的手动操作 |
+| `host` | `label`、`operation`，可选 `input` 和 `field`。用户点击后由 Marcel 处理，[操作列表](#宿主操作按钮)适用于两种包 |
 | `open` | `label`，仅用于 `inline`，点击打开本入口的页面 |
 | `output` | 显示最近一次操作返回的文本。省略时，宿主在这棵控件树末尾附上非空结果 |
 | `progress` | `label` 和字符串 `value`，按 0 到 100 的百分比显示，如 `"{{result.percent}}"` |
@@ -137,18 +138,109 @@
 `text`、控件的 `label`、输入提示 `placeholder`、按钮的 `input` 和进度条的 `value` 可用双花括号插值。初值和下拉选项按原样显示。
 
 - `{{values.size}}` 读取表单字段，`{{context.size}}` 读取当前位置提供的大小。两者的点号后面是完整字段名。
-- `{{output}}` 是手动操作返回的原文。`{{result}}` 是将原文按 JSON 解析得到的值，解析失败时使用原文。`{{result.items.0.title}}` 可读第一项的标题，找不到字段时显示空文本。
-- 省略 `button.input` 时传入 `{"context":{…},"values":{…}}` 对应的 JSON **字符串**。填 `""` 则传空字符串。自定义模板按文本替换，不会自动为字符串加 JSON 转义。声明了 `services` 时，这段字符串仍放在[多步操作](plugin-api.md#多步操作)首轮的 `input` 里。
+- `{{output}}` 是最近写入结果区的文本。`{{result}}` 是将原文按 JSON 解析得到的值，解析失败时使用原文。`{{result.items.0.title}}` 可读第一项的标题，找不到字段时显示空文本。
+- 省略 `button.input` 时，传入包含位置数据和表单值的 JSON **字符串**，例如 `{"context":{},"values":{"size":"100"}}`。填 `""` 则传空字符串。自定义模板按文本替换，不会自动为字符串加 JSON 转义。声明了 `services` 时，这段字符串仍放在[多步操作](plugin-api.md#多步操作)首轮的 `input` 里。
 
-表单输入修改后，宿主会标明当前显示的是上次的结果。操作失败或取消时保留上次成功结果，便于下一步继续引用。对话中滚动离开正在运行的插件行不会取消操作。表单和结果按消息和插件修订临时保留在当前视图，缓存容量有限，离开视图或换包后不保证恢复。
+表单输入修改后，宿主会标明当前显示的是上次的结果。操作失败或取消时保留上次成功结果，方便核对。对话中滚动离开正在运行的插件行不会取消操作。表单和结果按消息和插件修订临时保留在当前视图，缓存容量有限，离开视图或换包后不保证恢复。
 
-### 就地展示结果字段
+## 宿主操作按钮
 
-只在 `agent.message.body`、`agent.tool.body` 的 `inline` 中，可用 `{"kind":"source","path":"/details/count","format":"badge"}` 显示 JSON 正文里的计数。`path` 用 JSON Pointer，`~0` 代表 `~`，`~1` 代表 `/`。省略或留空取全文，字段取不到时保留原内容。`format` 可选 `text`、`code` 或 `badge`。正文和字段仅由宿主就地渲染，不能插进模板或按钮参数，也不会交给脚本、WASM 和子位置。
+例如做一个草稿编辑器。连接成功后，在对话输入区点 **修改草稿**，确认读取后编辑文字，确认替换后仍由用户决定是否发送。下面是可独立压缩安装的 `manifest.json`。
+
+```json
+{
+  "formatVersion": 1,
+  "id": "example.draft-ui",
+  "name": "草稿编辑器",
+  "version": "1.0.0",
+  "api": "^2.5",
+  "runtime": "ui",
+  "platforms": ["windows", "android"],
+  "permissions": {
+    "required": ["ui:edit", "host:draft.read", "host:draft.replace"],
+    "optional": []
+  },
+  "ui": [{
+    "id": "edit",
+    "slot": "agent.input.left",
+    "label": "修改草稿",
+    "view": {
+      "kind": "stack",
+      "children": [
+        {"kind":"host","operation":"draft.read","label":"读取当前草稿","field":"body"},
+        {"kind":"input","id":"body","label":"编辑内容","multiline":true},
+        {"kind":"host","operation":"draft.replace","label":"替换当前草稿","input":"{{values.body}}"}
+      ]
+    }
+  }]
+}
+```
+
+### 参数、授权和返回值
+
+- 每个 `operation` 对应一项 `host:<operation>`，多个按钮可共用同一权限。还须授予所在入口的 `ui:<id>`。只在一端出现的操作通常放在 `permissions.optional`，以免另一端无法安装。
+- 必需操作在本机至少要有一个能提供操作对象的入口。例如电脑把 `draft.read` 放在输入区，手机只放在工作台，手机就不能安装该版本。若改为可选，手机仍可安装，读取草稿的开关和按钮不可用。暂时没有终端选区、任务或连接不影响安装。
+- `host` 可放在允许按钮的 `inline` 或 `view` 中。用户亲自点击后，Marcel 展示实际操作，需要确认时还会显示操作对象或参数。取消确认不会改写表单。按钮不可用时，请核对授权、所在位置及连接状态。切换会话、目录或文件后，应从新位置重新打开。
+- `input` 是传给宿主的**字符串**，默认空串。可使用上面的[模板](#让按钮处理输入)。引用 `{{output}}` 或 `{{result.*}}` 时先得到有效结果，修改输入后须重新计算。
+- 结果默认进入 `output`。指定 `field` 时，只写入当前控件树内该 `id` 的文本输入框，可再用 `{{values.body}}` 传给手动操作。表中注明 JSON 的结果也是文本，写到 `output` 后可用 `{{result.name}}` 等读取字段。无特别标注的写操作返回状态提示。
+- 写操作使用 `{{output}}` 或 `{{result.*}}` 时，不能再次把自身刚返回的状态提示当作输入。比如用整理结果替换草稿后，先生成新结果，再次点击才会替换。
+- 脚本、WASM 和子位置都不能代替用户触发按钮。打开其他页面也不会把当前的会话、文件、表单或操作权限传过去。需要传给另一个插件时，按[插件协作](plugin-composition.md)明确声明数据去向。
+
+### 对话操作
+
+在已连接且可交互的主对话中，从输入区 `agent.input.left`、`agent.input.right` 或消息 `agent.message.body`、`agent.message.after` 使用。下表单独注明只限某一类位置的操作。
+
+| `operation` | `input` | 用途和结果 |
+| --- | --- | --- |
+| `draft.read` | 留空 | 返回当前草稿纯文本，不含附件或技能 |
+| `draft.insert` | 非空文本 | 在光标处插入文字，有选区时插到末端，不删除已选文字 |
+| `draft.replace` | 文本 | 替换草稿正文，保留附件和技能 |
+| `draft.attach` | 留空 | 打开系统选择器，把所选附件加入草稿。插件得不到文件名、路径或内容 |
+| `chat.read` | 留空 | 只限消息位置。确认后返回这一条用户或助手正文，不含附件、技能、思考和工具输出 |
+| `chat.quote` | 留空 | 只限消息位置。将这条消息引用到草稿，正文不回传 |
+| `chat.send` | 非空纯文本 | 在已建对话提交这段文字，不附带当前草稿。排队时使用出队时的模型和模式，提交成功不代表收到了回复 |
+| `task.status` | 留空 | 返回 JSON，如 `{"status":"executing","stopping":false,"completed":1,"total":3}`。后两项是已完成计划数和总计划数，无计划时均为零 |
+| `task.cancel` | 留空 | 请求停止点击时的主任务，不会改为停止后来启动的任务 |
+| `model.list` | 留空 | 已建对话可用。返回本机已启用渠道的模型列表，如 `[{"name":"示例模型","current":true}]`，不联网，不含地址和凭据 |
+| `model.ask` | 非空纯文本 | 已建对话可用。用当前模型单独询问，返回公开回复，不附对话历史、附件、工具或用户配置的 `extra_body`。可能产生费用 |
+| `memory.search` | 非空关键词 | 已建对话可用。在当前记忆库的全局、分组和机器范围查询，返回文本 |
+| `memory.add` | 记忆正文 | 已建对话可用。写入当前机器范围，首行前 60 字作为标题。超过 600 字仅注入标题，正文最多 2000 字 |
+
+读取或写入记忆前，请在确认窗口核对当前对话使用的记忆库。切换组合、记忆插件或账号后，先前的确认失效，需要重新发起操作。当前记忆库不可用时，Marcel 不会把内容改发给其他记忆库。
+
+### 终端和文件操作
+
+终端操作从在线终端的 `terminal.toolbar`、`terminal.tab`、`terminal.menu` 使用。SFTP 操作从当前所选项的 `files.menu`、`files.preview` 使用。文件操作不接受主机或路径参数。
+
+| `operation` | `input` | 用途和结果 |
+| --- | --- | --- |
+| `terminal.selection` | 留空 | 确认后只返回当前选中的终端文字 |
+| `terminal.insert` | 命令文本 | 打开宿主编辑框供核对和复制，返回复制状态。不会把命令写进交互终端，也不会将修改内容交给插件。执行命令须单独使用 `terminal.execute` 按钮 |
+| `terminal.execute` | 命令文本 | 经命令风险规则检查，直接拒绝的命令不能执行，其他命令均须用户确认。返回执行状态或退出码，不回传命令输出 |
+| `files.selection` | 留空 | 返回单项信息，如 `{"name":"a.txt","extension":"txt","isDirectory":false,"size":120}`。目录省略大小，不含路径 |
+| `files.preview` | 留空 | 按现有打开规则显示图片或文本编辑器，不把内容交给插件 |
+| `files.upload` | 留空 | 用户选择本机文件，上传到所选目录。选中普通文件时上传到其所在目录 |
+| `files.download` | 留空 | 下载选中的普通文件，由用户选择保存位置 |
+
+运行命令会使用独立 SSH 通道，不继承当前终端的工作目录和环境，也不会代填 sudo 密码。命令可以包含换行和制表符，不能含其他控制字符或双向控制符。上传下载返回是否进入队列，完成情况在**传输中心**查看。取消等待无法撤回已提交的远端操作。
+
+### 页面和菜单
+
+以下三项可放在任何支持按钮的位置。工作台、设置、工具卡片和插件发布的子位置只支持这三项宿主操作，不会继承其他入口的对话、终端或文件。
+
+| `operation` | `input` | 用途和结果 |
+| --- | --- | --- |
+| `ui.open` | 同插件的另一个入口 `id` | 打开本机已授权且有页面的入口，不能跳到 `plugin:` 子位置。不改变结果和表单 |
+| `ui.menu` | 非空 JSON 数组文本，如 `["今天",{"label":"明天","value":"tomorrow"}]` | 每项可为非空字符串或含 `label` 和 `value` 的对象。选中时返回该字符串或 `value`，不会自动执行下一步 |
+| `ui.notify` | 非空文本 | 显示应用内通知，不改变结果和表单 |
+
+## 就地展示结果字段
+
+只在 `agent.message.body`、`agent.tool.body` 的 `inline` 中，可用 `{"kind":"source","path":"/details/count","format":"badge"}` 显示 JSON 正文里的计数。`path` 用 JSON Pointer，`~0` 代表 `~`，`~1` 代表 `/`。省略或留空取全文，字段取不到时保留原内容。`format` 可选 `text`、`code` 或 `badge`。`source` 只在原位置展示内容，不能将它插进模板或按钮参数，也不会交给脚本、WASM 和子位置。要将某条普通消息正文填入表单，须另行使用 `chat.read`，由用户确认。工具输出没有这个操作。
 
 例如[文本计数](../examples/plugins/text-meter-go/manifest.in.json)将 `key` 写成 `plugin:example.studio-rust:text-stats`。授权它的字词统计卡片后，展开[离线小工坊](../examples/plugins/studio-rust/README.md)的成功统计结果，即可看到新排版。点 **查看原内容** 可以核对原结果。
 
-### 在自己的页面开放子位置
+## 在自己的页面开放子位置
 
 例如 `example.transfer-rust` 在页面底部放入 `{"kind":"slot","id":"tools"}`。另一个插件可以把入口的 `slot` 写成 `plugin:example.transfer-rust:tools`。两边分别安装、分别授权。父页面未显示时，子位置也不会出现。子插件拿不到父页面的表单、操作结果或授权。同一个根节点下，每个入口只展开一次，避免两个插件相互嵌套时反复显示。参考[权限换算](../examples/plugins/mode-rust/manifest.in.json)。
 
