@@ -1,7 +1,8 @@
 use serde::Serialize;
 use tauri::State;
 
-use crate::config::keychain::{self, SecretSlot};
+use crate::config::channel_credentials::{self, is_masked_key, ChannelEdit, ExpectedChannel};
+use crate::config::keychain;
 use crate::config::normalize_settings_for_save;
 use crate::config::settings::AppSettings;
 use crate::error::AppError;
@@ -11,12 +12,15 @@ use crate::llm::provider::LlmConfig;
 use crate::llm::PluginListRequest;
 use crate::AppState;
 
-/// 单个渠道的密钥链状态（仅布尔，绝不回传密钥本身）。
+/// 单个渠道的密钥链状态（有无和本机变更版本，绝不回传密钥本身）。
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ChannelKeyStatus {
     pub channel_id: String,
     pub has_key: bool,
+    pub credential_version: u64,
+    pub need_confirm_key: bool,
+    pub need_confirm_headers: bool,
 }
 
 /// Response type for `config_get_settings`.
@@ -26,7 +30,7 @@ pub struct ChannelKeyStatus {
 pub struct SettingsResponse {
     /// Application settings (api keys are excluded from serialization).
     pub settings: AppSettings,
-    /// True if the legacy single API key is still stored in the keychain.
+    /// 当前任一普通模型渠道有可用密钥。
     /// 兼容旧字段：新版本以 `channelKeyStatus` 为准。
     #[serde(default)]
     pub has_api_key: bool,
@@ -42,24 +46,9 @@ pub struct SettingsResponse {
     pub warning: Option<String>,
 }
 
-/// Check if the given API key looks like a masked placeholder.
-/// Front-end displays "sk-******" when a key exists in the keychain but
-/// is not sent to the frontend (for security).
-fn is_masked_key(key: &str) -> bool {
-    key == "sk-******" || key.contains("******") || key.chars().all(|c| c == '*') || key == "sk-"
-}
-
-fn changes_channel_endpoint(previous: &AppSettings, candidate: &AppSettings) -> bool {
-    candidate.llm_registry.channels.iter().any(|channel| {
-        previous
-            .llm_registry
-            .find_channel(&channel.id)
-            .is_some_and(|old| old.base_url.trim() != channel.base_url.trim())
-    })
-}
-
-/// 与实际任务共用渠道凭据来源，只向前端传是否已保存。
+/// 与实际任务共用渠道凭据来源，状态和版本在同一把锁下读取。
 pub fn compute_channel_key_status(settings: &AppSettings) -> Vec<ChannelKeyStatus> {
+    let _guard = keychain::write_guard();
     settings
         .llm_registry
         .channels
@@ -69,9 +58,17 @@ pub fn compute_channel_key_status(settings: &AppSettings) -> Vec<ChannelKeyStatu
             let has_key = !c.is_plugin()
                 && settings.llm_registry.model_channel(&c.id).is_ok()
                 && keychain::has_channel_key(&c.id, &c.base_url);
+            let [need_confirm_key, need_confirm_headers] = if c.is_plugin() {
+                [false; 2]
+            } else {
+                keychain::channel_confirmation(&c.id)
+            };
             ChannelKeyStatus {
+                need_confirm_key,
+                need_confirm_headers,
                 channel_id: c.id.clone(),
                 has_key,
+                credential_version: keychain::channel_credential_version(&c.id),
             }
         })
         .collect()
@@ -81,11 +78,9 @@ pub fn compute_channel_key_status(settings: &AppSettings) -> Vec<ChannelKeyStatu
 #[tauri::command]
 pub async fn config_get_settings(state: State<'_, AppState>) -> Result<SettingsResponse, AppError> {
     let settings = state.settings.read().await.clone();
-    // 各功能 Key 的有无由槽位表统一探测，字段名 / 语义与改造前一致：
-    // 这里的 `has_api_key` 只看旧版单配置 Key（渠道维度另走 `channel_key_status`）。
     let flags = keychain::FeatureKeyFlags::probe(&state.config_dir);
-    let has_api_key = flags.legacy_llm_api_key;
     let channel_key_status = compute_channel_key_status(&settings);
+    let has_api_key = channel_key_status.iter().any(|s| s.has_key);
     // Take the warning so the user only sees it once (after a single load).
     let warning = state.settings_warning.write().take();
     Ok(SettingsResponse {
@@ -97,90 +92,37 @@ pub async fn config_get_settings(state: State<'_, AppState>) -> Result<SettingsR
     })
 }
 
-/// Save updated application settings. Persists to disk.
-///
-/// 多渠道模型服务：
-/// - 各渠道 API Key 独立存入系统密钥链（account = `llm_channel_{id}`），
-///   `ChannelConfig.api_key` 不落盘（`skip_serializing`）；
-/// - 前端回传掩码/空值时不改密钥链，设置快照不持有渠道 Key；
-/// - 被删除渠道的密钥从 keychain 清理，避免孤儿条目。
+/// 只读取本机任务的状态，不探测凭据内容。后续变化经 channel-credentials-pending 发出。
 #[tauri::command]
-pub async fn config_save_settings(
+pub fn config_channel_credentials_pending(state: State<'_, AppState>) -> bool {
+    state
+        .channel_credentials_pending
+        .load(std::sync::atomic::Ordering::Acquire)
+}
+
+/// 保存时同时核对渠道快照、明确删除意图和本次录入的凭据。
+#[tauri::command]
+pub(crate) async fn config_save_settings(
     app: tauri::AppHandle,
     state: State<'_, AppState>,
     settings: AppSettings,
-) -> Result<(), AppError> {
-    // 去重 / 归一化 / 校验：与跨设备同步落地共用同一个函数（`normalize_settings_for_save`），
-    // 「保存」和「同步来的」两条路径得到的设置满足同样的不变量。
+    expected_channels: Vec<ExpectedChannel>,
+    removed_channel_ids: Option<Vec<String>>,
+    channel_credentials: Option<Vec<ChannelEdit>>,
+) -> Result<Vec<ChannelKeyStatus>, AppError> {
     let mut candidate = settings;
     normalize_settings_for_save(&mut candidate)?;
-    // 与 JsonStore 一样，调用方取消不能把写盘或失败回滚留在半途。
-    let store = state.settings.clone();
-    let config_dir = state.config_dir.clone();
-    let (previous_update_mode, update_mode) = tokio::spawn(async move {
-        let mut update = store.begin_update().await;
-        let previous = std::mem::replace(update.candidate_mut(), candidate);
-        update.candidate().check_plugin_bindings(&previous)?;
-        // 只改地址也要等旧地址读者结束，避免紧接着另存新 Key 时被旧快照读走。
-        let _channel_lock = if changes_channel_endpoint(&previous, update.candidate()) {
-            Some(
-                tokio::task::spawn_blocking(move || keychain::channel_change_lock(&config_dir))
-                    .await
-                    .map_err(|e| AppError::Config(format!("渠道配置锁任务失败：{e}")))??,
-            )
-        } else {
-            None
-        };
-        let mut changes = Vec::new();
-        let result = async {
-            for channel in &mut update.candidate_mut().llm_registry.channels {
-                let input = zeroize::Zeroizing::new(std::mem::take(&mut channel.api_key));
-                if channel.is_plugin() || input.is_empty() || is_masked_key(&input) {
-                    continue;
-                }
-                match previous.llm_registry.find_channel(&channel.id) {
-                    Some(old) if old.base_url.trim() != channel.base_url.trim() => {
-                        changes.push(keychain::replace_channel_endpoint(
-                            &channel.id,
-                            &old.base_url,
-                            &channel.base_url,
-                            input,
-                        )?);
-                    }
-                    _ => keychain::save_channel_key(&channel.id, &channel.base_url, &input)?,
-                }
-            }
-            let snapshot = update.candidate().clone();
-            update.commit().await?;
-            Ok::<_, AppError>(snapshot)
-        }
-        .await;
-        let snapshot = match result {
-            Ok(snapshot) => snapshot,
-            Err(error) => {
-                for change in changes.into_iter().rev() {
-                    if let Err(e) = keychain::restore_channel_endpoint(change) {
-                        log::error!("恢复渠道密钥失败：{e}");
-                    }
-                }
-                return Err(error);
-            }
-        };
-        for old in &previous.llm_registry.channels {
-            if old.is_plugin() {
-                continue;
-            }
-            if let Some(new) = snapshot.llm_registry.find_channel(&old.id) {
-                keychain::move_channel_endpoint(&old.id, &old.base_url, &new.base_url);
-            } else {
-                let _ = keychain::delete(&SecretSlot::LlmChannel(old.id.clone()));
-                let _ = keychain::delete(&SecretSlot::LlmChannelHeaders(old.id.clone()));
-            }
-        }
-        Ok((previous.update_mode, snapshot.update_mode))
-    })
-    .await
-    .map_err(|e| AppError::Config(format!("设置保存任务失败：{e}")))??;
+    let mut update = state.settings.begin_update().await;
+    let previous_update_mode = update.candidate().update_mode;
+    let update_mode = candidate.update_mode;
+    *update.candidate_mut() = candidate;
+    channel_credentials::save(
+        update,
+        expected_channels,
+        removed_channel_ids.unwrap_or_default(),
+        channel_credentials.unwrap_or_default(),
+    )
+    .await?;
 
     // 更新方式变了 → 让更新器立刻按新模式行事：切到「关闭」要停掉进行中的
     // 下载并收回提示，从「关闭」切回来要马上检查一次（否则用户刚打开开关还要
@@ -189,7 +131,7 @@ pub async fn config_save_settings(
         crate::updater::on_update_mode_changed(&app, previous_update_mode, update_mode);
     }
 
-    Ok(())
+    Ok(compute_channel_key_status(&*state.settings.read().await))
 }
 
 /// Validate a candidate list of user-defined protected paths.
@@ -294,14 +236,21 @@ fn model_list_config(
         }
         (ProviderType::Plugin, String::new())
     } else {
-        // 只有不带渠道的旧调用才允许用旧单配置凭据。新建或已删除的渠道不能借用孤儿密钥。
+        // 只允许已保存且地址一致的普通渠道复用原凭据。
         let key = if !input.is_empty() && !is_masked_key(&input) {
             Some(std::mem::take(&mut *input))
         } else {
             match channel_id {
-                Some(id) if saved.is_some() => keychain::channel_key(id, base_url)?,
-                Some(_) => None,
-                None => keychain::get(&SecretSlot::LegacyLlmApiKey)?,
+                Some(id) if saved.is_some_and(|channel| channel.base_url.trim() == base_url) => {
+                    keychain::channel_key(id, base_url)?
+                }
+                Some(_) if saved.is_some() => {
+                    return Err(AppError::Config(
+                        "渠道地址已更改，请输入新密钥或先保存渠道再获取模型列表".into(),
+                    ))
+                }
+                // 无已保存的渠道和地址归属时，只接受用户本次明确输入的凭据。
+                Some(_) | None => None,
             }
         }
         .ok_or_else(|| AppError::Llm("未配置 API Key，请先在设置中输入 API Key".into()))?;
@@ -472,38 +421,22 @@ mod tests {
     }
 
     #[test]
-    fn channel_keys_lock_for_existing_address_changes_including_separate_saves() {
-        let settings = |url: &str, key: &str| {
-            let mut settings = AppSettings::default();
-            settings
-                .llm_registry
-                .channels
-                .push(crate::llm::registry::ChannelConfig {
-                    id: "a".to_owned(),
-                    base_url: url.to_owned(),
-                    api_key: key.to_owned(),
-                    ..Default::default()
-                });
-            settings
+    fn model_list_never_uses_saved_key_at_an_unsaved_address() {
+        let saved = ChannelConfig {
+            id: "new-address-channel".into(),
+            base_url: "https://old.example/v1".into(),
+            ..Default::default()
         };
-        let old = settings("first", "");
-        assert!(!changes_channel_endpoint(&old, &old));
-        assert!(!changes_channel_endpoint(&old, &settings("first", "new")));
-        let moved = settings("second", "");
-        assert!(changes_channel_endpoint(&old, &moved));
-        assert!(!changes_channel_endpoint(
-            &moved,
-            &settings("second", "new")
-        ));
-        assert!(changes_channel_endpoint(
-            &old,
-            &settings("second", "sk-******")
-        ));
-        assert!(!changes_channel_endpoint(
-            &AppSettings::default(),
-            &settings("first", "new")
-        ));
-        assert!(changes_channel_endpoint(&old, &settings("second", "new")));
+        for input in [None, Some("sk-******".to_owned())] {
+            let result = model_list_config(
+                Some(&saved),
+                Some(&saved.id),
+                Some("https://new.example/v1".into()),
+                input,
+                None,
+            );
+            assert!(matches!(result, Err(AppError::Config(_))));
+        }
     }
 
     #[test]

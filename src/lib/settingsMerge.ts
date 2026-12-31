@@ -79,11 +79,10 @@ export function threeWayMerge<T>(base: T, mine: T, latest: T): T {
 
 type IdItem = Record<string, unknown> & { id: string };
 
-/** 非空、且每一项都是带字符串 `id` 的对象（与后端 id 映射的判定一致；空数组按普通数组算）。 */
+/** 另一侧或基线仍有 id 时，空列表代表删掉全部旧条目，不能覆盖对端刚新增的条目。 */
 function isIdList(v: unknown): v is IdItem[] {
   return (
     Array.isArray(v) &&
-    v.length > 0 &&
     v.every((item) => isPlainObject(item) && typeof item.id === 'string')
   );
 }

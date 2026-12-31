@@ -15,7 +15,19 @@
 
 use serde_json::Value;
 
-use super::core::{ItemFilter, Scope, ScopeRules};
+use super::core::{ItemFilter, Scope, ScopeRules, Seg};
+
+/// 只承认删除了渠道本身的标记。删除某个字段、整个列表缺失都不算。
+pub(in crate::sync) fn channel_element(path: &[Seg]) -> Option<&str> {
+    match path {
+        [Seg::Key(registry), Seg::Key(list), Seg::Id { id }]
+            if registry == "llmRegistry" && list == "channels" && !id.trim().is_empty() =>
+        {
+            Some(id)
+        }
+        _ => None,
+    }
+}
 
 /// `settings.json`。
 ///

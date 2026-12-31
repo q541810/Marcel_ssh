@@ -1,4 +1,6 @@
 import { useState, type ComponentType } from 'react';
+import { useSettingsStore } from '@/stores/settingsStore';
+import type { ChannelCredentialDraft } from '@/lib/channelCredentials';
 import SegmentedControl from '@/components/ui/SegmentedControl';
 import Toggle from '@/components/ui/Toggle';
 import { API_PROTOCOL_OPTIONS, apiProtocolEndpoint, pluginChannelId } from '@/lib/llmRegistry';
@@ -30,6 +32,27 @@ const sources = [
 
 const labelClass = 'mb-1 block text-meta text-fg-secondary';
 const inputClass = 'w-full min-w-0 rounded-lg field px-3 py-2 text-body font-mono text-fg';
+
+/** 电脑暂存后仍要保存设置，手机则等待后端返回已确认的状态。 */
+export function ChannelCredentialSummary({ id, hasKey, pending }: {
+  id: string;
+  hasKey: boolean;
+  pending?: ChannelCredentialDraft;
+}) {
+  const recovery = useSettingsStore((s) => s.channelRecovery[id]);
+  const currentVersion = useSettingsStore((s) => s.channelCredentialVersions[id] ?? 0);
+  if (recovery) {
+    if (pending?.credentialVersion !== undefined && pending.credentialVersion !== currentVersion) {
+      return <span className="text-amber-500">凭据已变化，请撤销草稿后重新确认</span>;
+    }
+    const ready = (!recovery.needConfirmKey || pending?.apiKey || pending?.clearApiKey)
+      && (!recovery.needConfirmHeaders || pending?.headers !== undefined);
+    return <span className="text-amber-500">{ready ? '凭据待保存' : '凭据待确认'}</span>;
+  }
+  if (pending?.apiKey) return '密钥待保存';
+  if (pending?.clearApiKey) return '密钥待清除';
+  return hasKey ? '已配置密钥' : '未配置密钥';
+}
 
 /** 两端渠道列表共用。保留地址不应在人能看到或复制的位置冒充模型服务地址。 */
 export function PluginChannelSummary({
@@ -101,8 +124,11 @@ function PluginBinding({ editor, Picker }: Props) {
 }
 
 function DirectFields({ editor, Picker, mobile }: Props) {
-  const { draft, setDraft, hasKey, apiKeyInput, setApiKeyInput, clearKey, setClearKey, reserved } = editor;
+  const { draft, setDraft, hasKey, apiKeyInput, setApiKeyInput, clearKey, setClearKey, reserved, needConfirmKey } = editor;
   const [showKey, setShowKey] = useState(false);
+  const keyPlaceholder = needConfirmKey ? '请重新输入 API Key'
+    : editor.needConfirmHeaders ? '密钥留空保留原状'
+      : hasKey ? '已保存密钥，输入新 Key 可覆盖' : '输入 API Key（加密保存在本设备）';
   return (
     <>
       <div>
@@ -146,8 +172,9 @@ function DirectFields({ editor, Picker, mobile }: Props) {
             onChange={(e) => {
               setApiKeyInput(e.target.value);
               setClearKey(false);
+              if (needConfirmKey) editor.setError(null);
             }}
-            placeholder={hasKey ? '已保存密钥，输入新 Key 可覆盖' : '输入 API Key（加密保存在本设备）'}
+            placeholder={keyPlaceholder}
             autoComplete="off"
             className={`${inputClass} flex-1`}
           />
@@ -161,15 +188,18 @@ function DirectFields({ editor, Picker, mobile }: Props) {
             </button>
           )}
         </div>
-        {hasKey && !apiKeyInput && (
+        {(hasKey || needConfirmKey) && !apiKeyInput && (
           <p className={`mt-1 flex items-center gap-2 text-caption ${clearKey ? 'text-amber-400' : 'text-fg-tertiary'}`}>
-            {clearKey ? '保存后将删除已保存的密钥。' : '已保存密钥（加密保存在本设备），留空不改动。'}
+            {clearKey ? '保存后将清空本渠道的密钥。' : needConfirmKey ? '不使用密钥时可手动清空。' : '已保存密钥（加密保存在本设备），留空不改动。'}
             <button
               type="button"
-              onClick={() => setClearKey(!clearKey)}
+              onClick={() => {
+                setClearKey(!clearKey);
+                if (needConfirmKey) editor.setError(null);
+              }}
               className={`hit-area shrink-0 rounded px-1.5 py-0.5 transition-colors hover:bg-state-soft ${clearKey ? 'text-fg-secondary' : 'text-red-400'}`}
             >
-              {clearKey ? '撤销' : '清除'}
+              {clearKey ? '撤销' : needConfirmKey ? '清空密钥' : '清除'}
             </button>
           </p>
         )}
@@ -183,6 +213,17 @@ export default function ChannelFields(props: Props) {
   const { draft, setDraft, setError, isNew, pluginMode, switchSource } = editor;
   return (
     <div className="space-y-3">
+      {(editor.needConfirmKey || editor.needConfirmHeaders) && (
+        <div role="alert" className="rounded-lg border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-meta text-amber-500">
+          暂时无法确认凭据是否适用于当前地址，已暂停使用和同步这些凭据。请先核对服务地址。
+          {editor.recoveryConflict ?? (
+            <>
+              {editor.needConfirmKey && '请重新输入 API Key，或明确清空密钥。'}
+              {editor.needConfirmHeaders && '请核对下方的自定义请求头，确认无误后保存渠道。'}
+            </>
+          )}
+        </div>
+      )}
       {isNew && (
         <div className={mobile ? '[&_button]:hit-area [&_button]:py-1 [&_button]:h-auto' : ''}>
           <SegmentedControl
@@ -228,7 +269,23 @@ export default function ChannelFields(props: Props) {
             value={draft.responsesWs}
             onChange={(responsesWs) => setDraft({ ...draft, responsesWs })}
           />
-          <HeaderPairEditor pairs={editor.headerPairs} onChange={editor.setHeaderPairs} />
+          {editor.headerState === 'ready' ? (
+            <HeaderPairEditor
+              key={editor.needConfirmHeaders ? 'confirm' : 'normal'}
+              pairs={editor.headerPairs}
+              onChange={editor.setHeaderPairs}
+              verify={editor.needConfirmHeaders}
+            />
+          ) : editor.headerState === 'loading' ? (
+            <p className="text-meta text-fg-tertiary" role="status">正在读取自定义请求头…</p>
+          ) : (
+            <div className="flex items-center justify-between gap-3 text-meta">
+              <span role="alert" className="text-amber-500">自定义请求头读取失败。保存其他设置会保留原值。</span>
+              <button type="button" className="shrink-0 rounded-lg bg-fill px-3 py-2 text-fg" onClick={editor.retryHeaders}>
+                重试读取
+              </button>
+            </div>
+          )}
         </>
       )}
     </div>

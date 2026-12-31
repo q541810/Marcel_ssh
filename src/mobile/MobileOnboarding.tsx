@@ -1,7 +1,6 @@
 import { useCallback, useMemo, useState } from 'react';
 import { Bot, ChevronLeft, Folder, Terminal } from 'lucide-react';
 import { APP_LOGO, APP_NAME } from '@/lib/constants';
-import type { AppSettings } from '@/lib/types';
 import { useAnimatedClose } from '@/hooks/useAnimatedPresence';
 import { useSettingsStore } from '@/stores/settingsStore';
 import {
@@ -141,9 +140,8 @@ export default function MobileOnboarding({
   const actionsValue = useMemo(
     () => ({
       settings,
-      update: (patch: Partial<AppSettings>) => {
-        void persist(patch);
-      },
+      // 与桌面引导一样，保留渠道凭据参数和保存结果，失败时可在原编辑器重试。
+      update: persist,
       setPreview: () => {},
       saving: false,
       saveError: null as string | null,
@@ -160,8 +158,8 @@ export default function MobileOnboarding({
   const finish = useCallback(async () => {
     try {
       await persist({ hasCompletedOnboarding: true });
-    } catch (err) {
-      console.error('Failed to save onboarding status:', err);
+    } catch {
+      console.error('保存新手引导完成状态失败');
     }
     requestClose();
   }, [persist, requestClose]);

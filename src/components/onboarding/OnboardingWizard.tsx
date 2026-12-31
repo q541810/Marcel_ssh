@@ -146,7 +146,7 @@ export default function OnboardingWizard({ open, onComplete }: OnboardingWizardP
 
   // 被复用方：设置页的 ModelServiceSection / AgentPolicySection 内部用
   // SettingsActionsContext（draft 模式），所以外层提供 Provider 接入 store。
-  // 点击导航按钮时调用 persist() 持久化到后端，替代"保存"按钮的职责。
+  // 渠道编辑器会等 persist() 完成再关窗，保存失败可留在原处重试。
   const providerValue = {
     settings: fullSettings,
     update: persist,
@@ -162,8 +162,8 @@ export default function OnboardingWizard({ open, onComplete }: OnboardingWizardP
   const finish = useCallback(async () => {
     try {
       await persist({ hasCompletedOnboarding: true });
-    } catch (err) {
-      console.error('Failed to save onboarding status:', err);
+    } catch {
+      console.error('保存新手引导完成状态失败');
     }
     onComplete();
   }, [persist, onComplete]);

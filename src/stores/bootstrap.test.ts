@@ -49,7 +49,7 @@ describe('hydrateBootstrapData', () => {
       hasCustomFetchApiKey: true,
       hasTavilyFetchApiKey: false,
       hasJevApiKey: true,
-      channelKeyStatus: [],
+      channelKeyStatus: [{ channelId: 'one', hasKey: true, credentialVersion: 3, needConfirmKey: true }],
       connections: [],
       skills: [],
     });
@@ -57,6 +57,9 @@ describe('hydrateBootstrapData', () => {
     await hydrateBootstrapData();
 
     const state = useSettingsStore.getState();
+    expect(state.channelKeyStatus.one).toBe(true);
+    expect(state.channelCredentialVersions.one).toBe(3);
+    expect(state.channelRecovery.one).toEqual({ needConfirmKey: true, needConfirmHeaders: false });
     expect(state.hasJevApiKey).toBe(true);
     expect(state.hasWebSearchApiKey).toBe(true);
     // 启动快照是它的唯一来源：漏转发会让设置页把已配的 DeepSeek Key 显示成没配。

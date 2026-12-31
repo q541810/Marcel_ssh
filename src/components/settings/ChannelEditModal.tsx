@@ -2,7 +2,8 @@ import Modal from '@/components/ui/Modal';
 import Button from '@/components/ui/Button';
 import Select from '@/components/ui/Select';
 import ChannelFields from './ChannelFields';
-import { useChannelEditor } from './useChannelEditor';
+import { useChannelEditor, type ChannelEditActions } from './useChannelEditor';
+import type { ChannelCredentialDraft } from '@/lib/channelCredentials';
 import ModelListModal from './ModelListModal';
 import ModelEditModal, { type ModelDraft } from './ModelEditModal';
 import type { ChannelConfig, LlmRegistry, ModelEntry } from '@/lib/types';
@@ -21,9 +22,11 @@ interface Props {
   /** 该渠道的密钥是否存在（掩码占位显示用）。 */
   channelHasKey: boolean;
   /** 保存渠道 + 该渠道的模型列表（本地草稿，一次性提交，避免孤儿模型）。 */
-  onSave: (channel: ChannelConfig, models: ModelEntry[]) => void;
+  onSave: ChannelEditActions['onSave'];
+  pending?: ChannelCredentialDraft;
+  persisted?: boolean;
   /** 级联删除渠道（含其模型与密钥）。 */
-  onDelete: (channel: ChannelConfig) => void;
+  onDelete: Required<ChannelEditActions>['onDelete'];
 }
 
 export default function ChannelEditModal({
@@ -32,16 +35,21 @@ export default function ChannelEditModal({
   channel,
   registry,
   channelHasKey,
+  pending,
+  persisted,
   onSave,
   onDelete,
 }: Props) {
-  const editor = useChannelEditor({ open, channel, registry, hasKey: channelHasKey, onSave, onClose });
+  const editor = useChannelEditor({
+    open, channel, registry, hasKey: channelHasKey, onSave, onDelete, onClose, pending, persisted,
+  });
   const {
     draft, draftChannelId, setLocalModels, modelEditor, setModelEditor,
     canFetch, setFetchOpen, error: localError, setError: setLocalError,
-    isNew, pluginMode, confirmDelete, setConfirmDelete, handleSave,
+    isNew, pluginMode, confirmDelete, handleDelete, handleSave, saving,
   } = editor;
   const models = draft.models;
+  const notice = localError ?? editor.deleteNotice;
 
   const handleSaveModel = (m: ModelDraft) => {
     const dup = duplicateModelName(
@@ -88,25 +96,15 @@ export default function ChannelEditModal({
     setLocalModels((prev) => prev.filter((m) => m.id !== model.id));
   };
 
-  const handleDeleteChannel = () => {
-    if (!channel) return;
-    if (!confirmDelete) {
-      setConfirmDelete(true);
-      return;
-    }
-    onDelete(channel);
-    onClose();
-  };
-
   return (
     <Modal
       open={open}
-      onClose={onClose}
+      onClose={() => { if (!saving) onClose(); }}
       title={isNew ? '添加渠道' : `编辑渠道：${channel?.name}`}
       size="lg"
       contentClassName="[&>div>h2]:truncate"
     >
-      <div className="flex max-h-[min(80dvh,calc(100dvh-6rem))] flex-col">
+      <fieldset disabled={saving} className="flex min-w-0 max-h-[min(80dvh,calc(100dvh-6rem))] flex-col">
         <div className="min-h-0 space-y-5 overflow-y-auto px-5 py-4">
           <ChannelFields editor={editor} Picker={Select} />
 
@@ -174,10 +172,10 @@ export default function ChannelEditModal({
         </div>
 
         {/* 只滚动表单。窄窗口里选完插件、添加模型后仍能直接保存。 */}
-        {localError && <p role="alert" className="px-5 pb-2 text-body text-red-400 wrap-anywhere">{localError}</p>}
+        {notice && <p role="alert" className="px-5 pb-2 text-body text-red-400 wrap-anywhere">{notice}</p>}
         <div className="flex shrink-0 items-center justify-between gap-2 border-t border-edge-subtle px-5 py-3">
           {!isNew ? (
-            <Button variant="danger" size="sm" onClick={handleDeleteChannel}>
+            <Button variant="danger" size="sm" onClick={handleDelete}>
               {confirmDelete ? '确认删除渠道？' : '删除渠道'}
             </Button>
           ) : (
@@ -185,10 +183,10 @@ export default function ChannelEditModal({
           )}
           <div className="flex gap-2">
             <Button variant="secondary" onClick={onClose}>取消</Button>
-            <Button disabled={isNew && pluginMode && !canFetch} onClick={handleSave}>保存渠道</Button>
+            <Button disabled={saving || (isNew && pluginMode && !canFetch)} onClick={handleSave}>保存渠道</Button>
           </div>
         </div>
-      </div>
+      </fieldset>
 
       {/* 模型编辑弹窗 */}
       <ModelEditModal

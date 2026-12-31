@@ -71,6 +71,7 @@ import type {
   SftpFileEntry,
   ModelInfo,
   ChannelKeyStatus,
+  ChannelCredentialChange,
   TruncateConversationResult,
   JobInfo,
   RemotePlatform,
@@ -1052,8 +1053,18 @@ export async function getSettings(): Promise<{
   return invoke("config_get_settings");
 }
 
-export async function saveSettings(settings: AppSettings): Promise<void> {
-  return invoke("config_save_settings", { settings });
+export async function saveSettings(
+  settings: AppSettings,
+  expectedChannels: Array<{ id: string; baseUrl: string; credentialVersion?: number }>,
+  channelCredentials?: ChannelCredentialChange[],
+  removedChannelIds?: string[],
+): Promise<ChannelKeyStatus[] | void> {
+  return invoke("config_save_settings", {
+    settings,
+    expectedChannels,
+    ...(channelCredentials ? { channelCredentials } : {}),
+    ...(removedChannelIds ? { removedChannelIds } : {}),
+  });
 }
 
 export async function validateCustomProtectedPaths(
@@ -1334,17 +1345,9 @@ export async function mcpRefreshTools(id: string): Promise<McpTool[]> {
   return invoke<McpTool[]>("mcp_refresh_tools", { id });
 }
 
-// LLM API Key management（多渠道：每个渠道独立密钥）
-
-export async function saveLlmChannelApiKey(
-  channelId: string,
-  apiKey: string,
-): Promise<void> {
-  return invoke("config_save_llm_channel_api_key", { channelId, apiKey });
-}
-
-export async function deleteLlmChannelApiKey(channelId: string): Promise<void> {
-  return invoke("config_delete_llm_channel_api_key", { channelId });
+/** 仅查询本机是否还有未完成的渠道凭据清理或迁移。 */
+export async function channelCredentialsPending(): Promise<boolean> {
+  return invoke("config_channel_credentials_pending");
 }
 
 /** 读某渠道的自定义请求头（键 → 值）。没有任何自定义头时返回空对象。 */
@@ -1352,14 +1355,6 @@ export async function getLlmChannelHeaders(
   channelId: string,
 ): Promise<Record<string, string>> {
   return invoke("config_get_llm_channel_headers", { channelId });
-}
-
-/** 保存某渠道的自定义请求头。传空对象等于清空。 */
-export async function saveLlmChannelHeaders(
-  channelId: string,
-  headers: Record<string, string>,
-): Promise<void> {
-  return invoke("config_save_llm_channel_headers", { channelId, headers });
 }
 
 export async function saveWebSearchApiKey(apiKey: string): Promise<void> {

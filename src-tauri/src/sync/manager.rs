@@ -546,11 +546,14 @@ impl SyncManager {
             .ok_or_else(|| AppError::Other("这条记录对应的数据已不再同步。".into()))?;
         let platform = deps.platform;
         let update = adapter
-            .update(Box::new(move |current: &Value| {
-                let mut doc = current.clone();
-                let changed = apply_undo(&mut doc, &action, platform)?;
-                Ok(changed.then_some(doc))
-            }))
+            .update_for_sync(
+                Box::new(move |current: &Value| {
+                    let mut doc = current.clone();
+                    let changed = apply_undo(&mut doc, &action, platform)?;
+                    Ok(changed.then_some(doc))
+                }),
+                super::sources::history_channel_guard(),
+            )
             .await?;
         if update.committed {
             adapter.after_apply(&update.before, &update.json).await;

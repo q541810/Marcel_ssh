@@ -265,7 +265,7 @@ pub struct SyncEngine {
     /// conv / sec 的驱动（每轮开始时按账本状态构造，结束时状态写回账本）。
     drivers: BTreeMap<StreamName, Box<dyn StreamDriver>>,
     /// 本轮捕获出来、还没上传的明文段（conv / sec 用；配置流走账本里的 outbox）。
-    pending_segments: BTreeMap<StreamName, Vec<Vec<u8>>>,
+    pending_segments: BTreeMap<StreamName, Zeroizing<Vec<Vec<u8>>>>,
     /// 刚跑完的这一轮拉满了、对端还有剩余（见 [`SyncEngine::take_follow_up`]）。
     follow_up: bool,
     /// 只有成功传过数据才需要提早复查。仅在本轮有效，不写入账本。
@@ -283,6 +283,7 @@ impl SyncEngine {
         let mut ledger = Ledger::from_loaded(loaded);
 
         if ledger.enabled() {
+            super::streams::hold_legacy_removals(&mut ledger);
             // 版本升级：每个源的第一次捕获不发 Remove
             if ledger.st.last_app_version != deps.app_version {
                 for a in &deps.adapters {
@@ -432,7 +433,7 @@ impl SyncEngine {
                 return n;
             }
         }
-        let segments = self.pending_segments.get(&name).map(Vec::len).unwrap_or(0);
+        let segments = self.pending_segments.get(&name).map_or(0, |s| s.len());
         segments.max(usize::from(
             name == StreamName::Conv && self.ledger.st.stream(name).conv_upload.is_some(),
         ))
@@ -949,7 +950,8 @@ impl SyncEngine {
             }
             let state = self.ledger.st.stream(name);
             match factory.create(state, self.dk.clone()) {
-                Ok(driver) => {
+                Ok(mut driver) => {
+                    driver.set_channel_context(&self.deps.settings, &self.ledger);
                     self.drivers.insert(name, driver);
                 }
                 Err(e) => {
@@ -1083,7 +1085,7 @@ impl SyncEngine {
         driver.set_backend(backend.clone());
         if stage == ConvUpload::Segments {
             let segments = driver.export_full_for_join(JoinStrategy::Merge).await?;
-            self.pending_segments.insert(name, segments);
+            self.pending_segments.insert(name, Zeroizing::new(segments));
             self.upload_stream(name, &backend, &dk).await?;
             self.set_conv_upload(Some(ConvUpload::Checkpoint))?;
         }
@@ -1127,6 +1129,7 @@ impl SyncEngine {
             let dk = self.data_key()?;
             let backend = self.ensure_backend()?;
             if let Some(driver) = self.drivers.get_mut(&name) {
+                driver.set_channel_context(&self.deps.settings, &self.ledger);
                 driver.set_data_key(&dk);
                 driver.set_backend(backend);
             }
@@ -1135,7 +1138,7 @@ impl SyncEngine {
             return Ok(()); // 还没有驱动（T2 / T6 之前）：不产生任何远端写入
         };
         let segments = driver.capture().await?;
-        self.pending_segments.insert(name, segments);
+        self.pending_segments.insert(name, Zeroizing::new(segments));
         Ok(())
     }
 
@@ -1160,10 +1163,14 @@ impl SyncEngine {
             self.transferred |= pending;
             return Ok(());
         }
-        let mut segments = self.pending_segments.remove(&name).unwrap_or_default();
-        if !segments.is_empty() && !self.ledger.outbox.is_empty() {
+        let Some(mut segments) = self.pending_segments.remove(&name) else {
+            return Ok(());
+        };
+        if name == StreamName::Sec && !segments.is_empty() {
             if let Some(driver) = self.drivers.get_mut(&name) {
-                driver.defer_unpublished_channels(&self.ledger.outbox, &mut segments)?;
+                driver
+                    .defer_unpublished_channels(&self.ledger.outbox, &mut segments)
+                    .await?;
             }
         }
         if segments.is_empty() {
@@ -1329,7 +1336,7 @@ impl SyncEngine {
                     let Some((bytes, plain)) = result else {
                         return Ok::<_, AppError>(None);
                     };
-                    Ok(Some((seq, bytes, plain?)))
+                    Ok(Some((seq, bytes, Zeroizing::new(plain?))))
                 }
             }))
             .buffered(parallel);
@@ -1426,6 +1433,7 @@ impl SyncEngine {
         };
         // 配置先落地。只看 settings 的提交结果，其他源写入失败不影响渠道。
         let settings_ready = channels_ready && !self.ledger.needs_apply("settings");
+        driver.set_channel_context(&self.deps.settings, &self.ledger);
         let applied: StreamApplied = driver.land(settings_ready).await?;
         let mut st = self.ledger.st.stream(name);
         if st.applied
@@ -1788,7 +1796,7 @@ impl SyncEngine {
             return Ok(());
         };
         if !segments.is_empty() {
-            self.pending_segments.insert(name, segments);
+            self.pending_segments.insert(name, Zeroizing::new(segments));
             self.upload_stream(name, &backend, &dk).await?;
             self.flush()?;
         }
@@ -2147,6 +2155,11 @@ impl SyncEngine {
         if let Some(first) = report.soft_errors.first() {
             return Err(AppError::Other(first.clone()));
         }
+        if !report.is_complete() {
+            return Err(AppError::Other(
+                "云端配置尚未读全，已保留本机配置和凭据。请稍后重新加入同步。".into(),
+            ));
+        }
 
         // 连接先于其它源：去重产生的 id 改写表要在处理设置 / 快捷指令之前就位
         let adapters = self.deps.adapters.clone();
@@ -2333,8 +2346,15 @@ impl SyncEngine {
         let mut acted = false;
         if !self.ledger.held.is_empty() {
             if accept {
+                super::streams::check_held_channels(&self.ledger, &self.deps.settings).await?;
                 self.ledger.release_held();
             } else {
+                super::streams::withdraw_held_channels(
+                    &self.ledger,
+                    &self.deps.settings,
+                    &self.deps.config_dir,
+                )
+                .await?;
                 self.ledger.discard_held();
             }
             self.flush()?;

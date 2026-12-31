@@ -7,18 +7,13 @@ import type { ChannelConfig, LlmRegistry, ModelEntry } from '@/lib/types';
 import { createModel, emptyRegistry, pluginChannelUrl } from '@/lib/llmRegistry';
 import { changePlugin, installPlugin, publishPluginList, setPluginModelKey } from '@/lib/localPlugins';
 import { accountPlugin, modelPlugin } from '@/lib/modelPlugin.test-fixture';
-import { getLlmChannelHeaders, llmListModels, saveLlmChannelHeaders } from '@/lib/tauri';
+import { getLlmChannelHeaders, llmListModels } from '@/lib/tauri';
 import ChannelEditModal from './ChannelEditModal';
-
-const tauriMocks = vi.hoisted(() => ({
-  deleteLlmChannelApiKey: vi.fn(async () => undefined),
-}));
+import { useSettingsStore } from '@/stores/settingsStore';
 
 vi.mock('@tauri-apps/api/core', () => ({ invoke: vi.fn() }));
 vi.mock('@/lib/tauri', () => ({
   getLlmChannelHeaders: vi.fn(async () => ({})),
-  saveLlmChannelHeaders: vi.fn(async () => undefined),
-  deleteLlmChannelApiKey: tauriMocks.deleteLlmChannelApiKey,
   llmListModels: vi.fn(async () => [{ id: 'local-chat' }, { id: 'local-fast' }]),
 }));
 
@@ -29,6 +24,7 @@ beforeEach(() => {
   vi.stubGlobal('ResizeObserver', class { observe() {} unobserve() {} disconnect() {} });
   vi.clearAllMocks();
   vi.mocked(invoke).mockReset();
+  useSettingsStore.setState({ channelCredentialVersions: {}, channelRecovery: {} });
   host = document.createElement('div');
   document.body.appendChild(host);
   root = createRoot(host);
@@ -61,8 +57,71 @@ describe('渠道 API Key 清除', () => {
   };
   const registry = (): LlmRegistry => ({ ...emptyRegistry(), channels: [channel] });
 
-  it('点「清除」后保存才会删密钥，输入框本身可清空而不是弹回掩码', async () => {
-    const saved: ChannelConfig[] = [];
+  it('删除前说明本机和同步设备的密钥清理，首次点击不提交', async () => {
+    const onDelete = vi.fn();
+    vi.mocked(getLlmChannelHeaders).mockResolvedValueOnce({});
+    await act(async () => root.render(
+      <ChannelEditModal open channel={channel} registry={registry()} channelHasKey
+        onSave={vi.fn()} onDelete={onDelete} onClose={vi.fn()} />,
+    ));
+    await act(async () => button('删除渠道').click());
+    expect(document.body.textContent).toContain('密钥和自定义请求头都会被删除');
+    expect(document.body.textContent).toContain('即使没开机密同步');
+    expect(onDelete).not.toHaveBeenCalled();
+    await act(async () => button('确认删除渠道？').click());
+    expect(onDelete).toHaveBeenCalledWith(channel, 0);
+  });
+
+  it('中断后只要求确认密钥时，不会顺带提交已读的请求头', async () => {
+    const onSave = vi.fn();
+    useSettingsStore.setState({ channelRecovery: { [channel.id]: { needConfirmKey: true } } });
+    vi.mocked(getLlmChannelHeaders).mockResolvedValueOnce({ 'X-Example': 'fake-header' });
+    await act(async () => root.render(
+      <ChannelEditModal open channel={channel} registry={registry()} channelHasKey={false}
+        onSave={onSave} onDelete={vi.fn()} onClose={vi.fn()} />,
+    ));
+    expect(document.body.textContent).toContain('已暂停使用和同步这些凭据。请先核对服务地址。');
+    expect(document.body.textContent).not.toContain('请核对下方');
+    await act(async () => button('保存渠道').click());
+    expect(onSave).not.toHaveBeenCalled();
+    await act(async () => button('清空密钥').click());
+    await act(async () => button('撤销').click());
+    await act(async () => button('保存渠道').click());
+    expect(onSave).not.toHaveBeenCalled();
+    setInputValue(document.querySelector<HTMLInputElement>('input[placeholder="请重新输入 API Key"]')!, 'fake-input');
+    await act(async () => button('保存渠道').click());
+    expect(onSave).toHaveBeenCalledWith(expect.objectContaining(channel), [], {
+      channelId: channel.id, baseUrl: channel.baseUrl, apiKey: 'fake-input', credentialVersion: 0,
+    });
+  });
+
+  it('中断后读取请求头尚未完成或结果异常时，不能把未读状态当成空对象确认', async () => {
+    const onSave = vi.fn();
+    useSettingsStore.setState({ channelRecovery: { [channel.id]: { needConfirmHeaders: true } } });
+    let finish!: (headers: Record<string, string>) => void;
+    vi.mocked(getLlmChannelHeaders)
+      .mockImplementationOnce(() => new Promise((resolve) => { finish = resolve; }))
+      .mockResolvedValueOnce({});
+    await act(async () => root.render(
+      <ChannelEditModal open channel={channel} registry={registry()} channelHasKey
+        onSave={onSave} onDelete={vi.fn()} onClose={vi.fn()} />,
+    ));
+    await act(async () => button('保存渠道').click());
+    expect(onSave).not.toHaveBeenCalled();
+    await act(async () => finish(null as unknown as Record<string, string>));
+    await act(async () => button('保存渠道').click());
+    expect(onSave).not.toHaveBeenCalled();
+    await act(async () => button('重试读取').click());
+    expect(document.body.textContent).toContain('还没有自定义请求头');
+    expect(onSave).not.toHaveBeenCalled();
+    await act(async () => button('保存渠道').click());
+    expect(onSave).toHaveBeenCalledWith(expect.objectContaining(channel), [], {
+      channelId: channel.id, baseUrl: channel.baseUrl, headers: {}, credentialVersion: 0,
+    });
+  });
+
+  it('点「清除」后保存渠道只交回清除意图，输入框本身可清空', async () => {
+    const onSave = vi.fn();
     await act(async () => root.render(
       <ChannelEditModal
         open
@@ -70,25 +129,30 @@ describe('渠道 API Key 清除', () => {
         channel={channel}
         registry={registry()}
         channelHasKey
-        onSave={(ch) => saved.push(ch)}
+        onSave={onSave}
         onDelete={() => {}}
       />,
     ));
     await act(async () => { await Promise.resolve(); });
 
     const keyInput = document.querySelector<HTMLInputElement>('input[type="password"]')!;
+    expect(document.body.textContent).not.toContain('请先核对当前地址');
     expect(keyInput.value).toBe('');
     expect(keyInput.placeholder).toContain('已保存密钥');
 
     await act(async () => button('清除').click());
-    expect(tauriMocks.deleteLlmChannelApiKey).not.toHaveBeenCalled();
+    expect(onSave).not.toHaveBeenCalled();
 
     await act(async () => { button('保存渠道').click(); });
-    expect(tauriMocks.deleteLlmChannelApiKey).toHaveBeenCalledWith('c1');
-    expect(saved[0].apiKey).toBe('');
+    expect(onSave).toHaveBeenCalledWith(expect.objectContaining(channel), [], {
+      channelId: channel.id, baseUrl: channel.baseUrl, clearApiKey: true, credentialVersion: 0,
+    });
+    expect(onSave.mock.calls[0][0]).not.toHaveProperty('apiKey');
+    expect(invoke).not.toHaveBeenCalled();
   });
 
   it('清除后取消编辑不删密钥', async () => {
+    const onSave = vi.fn();
     await act(async () => root.render(
       <ChannelEditModal
         open
@@ -96,14 +160,42 @@ describe('渠道 API Key 清除', () => {
         channel={channel}
         registry={registry()}
         channelHasKey
-        onSave={() => {}}
+        onSave={onSave}
         onDelete={() => {}}
       />,
     ));
     await act(async () => { await Promise.resolve(); });
     await act(async () => button('清除').click());
     await act(async () => button('取消').click());
-    expect(tauriMocks.deleteLlmChannelApiKey).not.toHaveBeenCalled();
+    expect(onSave).not.toHaveBeenCalled();
+    expect(invoke).not.toHaveBeenCalled();
+  });
+
+  it('再打开已保存的渠道可撤销之前暂存的清除操作，不覆盖待清空的请求头', async () => {
+    const onSave = vi.fn();
+    const edit = { channelId: channel.id, baseUrl: channel.baseUrl, headers: {}, credentialVersion: 3 };
+    useSettingsStore.setState({ channelCredentialVersions: { [channel.id]: 7 } });
+    await act(async () => root.render(
+      <ChannelEditModal open channel={channel} registry={registry()} channelHasKey
+        pending={{ ...edit, clearApiKey: true }} onSave={onSave} onDelete={vi.fn()} onClose={vi.fn()} />,
+    ));
+    expect(getLlmChannelHeaders).not.toHaveBeenCalled();
+    await act(async () => button('撤销').click());
+    await act(async () => button('保存渠道').click());
+    expect(onSave).toHaveBeenCalledWith(expect.objectContaining(channel), [], edit);
+  });
+
+  it('新建未提交的渠道重新编辑时只从草稿还原凭据', async () => {
+    const onSave = vi.fn();
+    const pending = { channelId: channel.id, baseUrl: channel.baseUrl, apiKey: 'fake-draft' };
+    await act(async () => root.render(
+      <ChannelEditModal open channel={channel} registry={registry()} channelHasKey={false} persisted={false}
+        pending={pending} onSave={onSave} onDelete={vi.fn()} onClose={vi.fn()} />,
+    ));
+    expect(getLlmChannelHeaders).not.toHaveBeenCalled();
+    expect(document.querySelector<HTMLInputElement>('input[type="password"]')?.value).toBe('fake-draft');
+    await act(async () => button('保存渠道').click());
+    expect(onSave).toHaveBeenCalledWith(expect.objectContaining(channel), [], pending);
   });
 });
 
@@ -139,7 +231,7 @@ describe('渠道模型草稿重名校验', () => {
         channel={channel}
         registry={registry}
         channelHasKey={false}
-        onSave={(_, models) => saved.push(models)}
+        onSave={(_, models) => { saved.push(models); }}
         onDelete={() => {}}
       />,
     ));
@@ -164,7 +256,7 @@ describe('渠道模型草稿重名校验', () => {
         channel={channel}
         registry={registry}
         channelHasKey={false}
-        onSave={(_, models) => saved.push(models)}
+        onSave={(_, models) => { saved.push(models); }}
         onDelete={() => {}}
       />,
     ));
@@ -227,8 +319,6 @@ describe('桌面本机模型插件渠道', () => {
 
   function noDirectCredentials() {
     expect(getLlmChannelHeaders).not.toHaveBeenCalled();
-    expect(saveLlmChannelHeaders).not.toHaveBeenCalled();
-    expect(tauriMocks.deleteLlmChannelApiKey).not.toHaveBeenCalled();
     expect(document.querySelector('input[type="password"]')).toBeNull();
     expect(document.body.textContent).not.toContain('自定义请求头');
     expect(document.body.textContent).not.toContain('marcel-plugin.invalid');
@@ -442,7 +532,7 @@ describe('桌面本机模型插件渠道', () => {
     await click('删除渠道');
     expect(onDelete).not.toHaveBeenCalled();
     await click('确认删除渠道？');
-    expect(onDelete).toHaveBeenCalledWith(channel);
+    expect(onDelete).toHaveBeenCalledWith(channel, 0);
     noDirectCredentials();
   });
 
@@ -477,11 +567,13 @@ describe('桌面本机模型插件渠道', () => {
     expect(button('获取模型列表').disabled).toBe(true);
     await click('保存渠道');
     expect(onSave).not.toHaveBeenCalled();
-    expect(saveLlmChannelHeaders).not.toHaveBeenCalled();
     setInputValue(input('https://api.deepseek'), direct.baseUrl);
     await click('保存渠道');
-    expect(onSave).toHaveBeenCalledWith(expect.objectContaining({ ...direct, apiKey: 'direct-test' }), []);
-    expect(saveLlmChannelHeaders).toHaveBeenCalledWith(direct.id, { 'x-demo': 'changed' });
+    expect(onSave).toHaveBeenCalledWith(expect.objectContaining(direct), [], {
+      channelId: direct.id, baseUrl: direct.baseUrl, apiKey: 'direct-test', headers: { 'x-demo': 'changed' },
+      credentialVersion: 0,
+    });
+    expect(onSave.mock.calls[0][0]).not.toHaveProperty('apiKey');
     expect(ipc).not.toHaveBeenCalled();
   });
 
@@ -489,9 +581,34 @@ describe('桌面本机模型插件渠道', () => {
     vi.mocked(getLlmChannelHeaders).mockReturnValueOnce(new Promise(() => {}));
     const direct = { ...channel, apiProtocol: 'responses', baseUrl: 'https://direct.example.com' };
     const { onSave } = await edit(direct);
+    expect(document.body.textContent).toContain('正在读取自定义请求头');
+    expect(button('添加')).toBeUndefined();
     await click('保存渠道');
     expect(onSave).toHaveBeenCalledOnce();
-    expect(saveLlmChannelHeaders).not.toHaveBeenCalled();
+    expect(onSave).toHaveBeenCalledWith(expect.objectContaining(direct), [], {
+      channelId: direct.id, baseUrl: direct.baseUrl, credentialVersion: 0,
+    });
+  });
+
+  it('读头失败时禁止盲改，重试后可明确删除最后一条，且仍按打开时的版本提交', async () => {
+    const direct = { ...channel, apiProtocol: 'responses', baseUrl: 'https://direct.example.com' };
+    useSettingsStore.setState({ channelCredentialVersions: { [direct.id]: 2 } });
+    vi.mocked(getLlmChannelHeaders)
+      .mockRejectedValueOnce({ kind: 'Io', message: 'fake-sensitive-detail' })
+      .mockResolvedValueOnce({ 'X-Example': 'fake-header' });
+    const { onSave } = await edit(direct);
+    expect(document.body.textContent).toContain('自定义请求头读取失败');
+    expect(document.body.textContent).not.toContain('fake-sensitive-detail');
+    expect(button('添加')).toBeUndefined();
+    setInputValue(input('已保存密钥'), 'fake-input');
+    act(() => useSettingsStore.setState({ channelCredentialVersions: { [direct.id]: 3 } }));
+    await click('重试读取');
+    await click('编辑（1）');
+    await act(async () => document.querySelector<HTMLButtonElement>('[aria-label="删除这条请求头"]')!.click());
+    await click('保存渠道');
+    expect(onSave).toHaveBeenCalledWith(expect.objectContaining(direct), [], {
+      channelId: direct.id, baseUrl: direct.baseUrl, credentialVersion: 2, apiKey: 'fake-input', headers: {},
+    });
   });
 });
 

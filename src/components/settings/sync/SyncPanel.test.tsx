@@ -421,6 +421,7 @@ describe.each<SyncVariant>(['desktop', 'mobile'])('SyncPanel（%s）', (variant)
       await click(findButton('以云端为准'));
       expect(bodyText()).toContain('本机独有的连接');
       expect(bodyText()).toContain('会被丢弃');
+      expect(bodyText()).toContain('渠道密钥和自定义请求头也会一并清掉');
       await type(inputByLabel('同步码'), 'MSYNC1-' + 'a'.repeat(60));
       await click(buttons().filter((b) => b.textContent === '加入').pop()!);
       expect(tauri.syncJoin).toHaveBeenCalledWith('MSYNC1-' + 'a'.repeat(60), 'cloud');
@@ -682,6 +683,15 @@ describe.each<SyncVariant>(['desktop', 'mobile'])('SyncPanel（%s）', (variant)
       await mountEnabled(status({ state: 'needsUpgrade' }));
       expect(bodyText()).toContain('需要升级到新版本');
       expect(bodyText()).toContain('升级应用后会自动继续同步');
+    });
+
+    it('收到旧版留下的单个渠道删除时，说明其他设备上的密钥也会受影响', async () => {
+      await mountEnabled(status({ state: 'needsConfirm', held: [{ source: 'modelChannels', count: 1 }] }));
+      expect(bodyText()).toContain('有 1 个模型渠道待删除');
+      expect(bodyText()).toContain('其他设备上这些渠道的密钥和自定义请求头');
+      expect(bodyText()).toContain('即使没有开启机密同步');
+      await click(findButton('撤销删除'));
+      expect(tauri.syncConfirmHeld).toHaveBeenLastCalledWith(false);
     });
 
     it('等待确认的大量删除：醒目横幅，两个按钮分别放行 / 撤销', async () => {

@@ -10,7 +10,7 @@ import { normalizeUiTheme } from '@/lib/uiTheme';
 import { defaultCustomRiskRules } from '@/lib/riskRules';
 import { DEFAULT_WEB_SEARCH_V2 } from '@/lib/webSearchProviders';
 import { deepEqual, threeWayMerge } from '@/lib/settingsMerge';
-import { getErrorMessage } from '@/lib/errors';
+import { prepareChannelSave, type ChannelEdit } from '@/lib/channelCredentials';
 
 const DEFAULT_AGENT_MODE_SETTINGS: AgentModeSettings = {
   listMode: 'denylist',
@@ -183,6 +183,10 @@ interface SettingsState {
   hasJevApiKey: boolean;
   /** 各渠道密钥是否存在（多渠道模型服务）。key = channelId。 */
   channelKeyStatus: Record<string, boolean>;
+  /** 后端进程内版本号。即使两次 hasKey 都为 true，也能识别另一个设备已更新密钥。 */
+  channelCredentialVersions: Record<string, number>;
+  /** 仅包含保存中断或同步改址后需要用户重新确认凭据的渠道。 */
+  channelRecovery: Record<string, Pick<ChannelKeyStatus, 'needConfirmKey' | 'needConfirmHeaders'>>;
   /** Non-fatal warning from the backend (e.g. settings.json was backed up). */
   warning: string | null;
 
@@ -221,12 +225,12 @@ interface SettingsState {
    * **真正改过的字段**合并到此刻最新的设置上再保存——别的设备同步来的改动不会被旧草稿改回去。
    * 不传 `base` = 整份覆盖（仅限确定手上这份就是最新的场景）。
    */
-  save: (settings: AppSettings, base?: AppSettings) => Promise<void>;
+  save: (settings: AppSettings, base?: AppSettings, edits?: readonly ChannelEdit[]) => Promise<void>;
   /**
    * Patch a subset of fields, persist, and update local state.
    * 与 `save` 同一套合并：patch 相对「调用时的设置」改了什么，就只把那部分落到执行时的最新设置上。
    */
-  update: (patch: Partial<AppSettings>) => Promise<void>;
+  update: (patch: Partial<AppSettings>, edits?: readonly ChannelEdit[]) => Promise<void>;
   /**
    * 跨设备同步把别的设备的改动落到本机之后（`sync-data-applied`），从后端重读设置。
    * 与保存共用一条串行队列：不会和在途的保存交叉，保存之后读到的一定是落盘后的真值。
@@ -243,11 +247,18 @@ interface SettingsState {
   clearPreview: () => void;
 }
 
-/** 把后端 channelKeyStatus 数组转为 id → bool 映射。 */
-function toKeyStatusMap(list: ChannelKeyStatus[] | undefined): Record<string, boolean> {
-  const map: Record<string, boolean> = {};
-  for (const s of list ?? []) map[s.channelId] = s.hasKey;
-  return map;
+function channelStatus(list: ChannelKeyStatus[] | undefined) {
+  const channelKeyStatus: Record<string, boolean> = {};
+  const channelCredentialVersions: Record<string, number> = {};
+  const channelRecovery: SettingsState['channelRecovery'] = {};
+  for (const s of list ?? []) {
+    channelKeyStatus[s.channelId] = s.hasKey;
+    channelCredentialVersions[s.channelId] = s.credentialVersion ?? 0;
+    if (s.needConfirmKey || s.needConfirmHeaders) {
+      channelRecovery[s.channelId] = { needConfirmKey: !!s.needConfirmKey, needConfirmHeaders: !!s.needConfirmHeaders };
+    }
+  }
+  return { channelKeyStatus, channelCredentialVersions, channelRecovery };
 }
 
 /** Key 只随用户这次保存提交。保留保存期间又编辑过的新值，绝不让旧值随普通设置重发。 */
@@ -362,6 +373,8 @@ export const useSettingsStore = create<SettingsState>((set, get) => ({
   hasTavilyFetchApiKey: false,
   hasJevApiKey: false,
   channelKeyStatus: {},
+  channelCredentialVersions: {},
+  channelRecovery: {},
   warning: null,
   preview: null,
 
@@ -379,7 +392,7 @@ export const useSettingsStore = create<SettingsState>((set, get) => ({
       hasCustomFetchApiKey: data.hasCustomFetchApiKey ?? false,
       hasTavilyFetchApiKey: data.hasTavilyFetchApiKey ?? false,
       hasJevApiKey: data.hasJevApiKey ?? false,
-      channelKeyStatus: toKeyStatusMap(data.channelKeyStatus),
+      ...channelStatus(data.channelKeyStatus),
       warning: data.warning ?? null,
     });
     setNotificationVolume(merged.notificationSettings?.notificationVolume ?? 70);
@@ -403,32 +416,65 @@ export const useSettingsStore = create<SettingsState>((set, get) => ({
           hasCustomFetchApiKey: resp.hasCustomFetchApiKey ?? false,
           hasTavilyFetchApiKey: resp.hasTavilyFetchApiKey ?? false,
           hasJevApiKey: resp.hasJevApiKey ?? false,
-          channelKeyStatus: toKeyStatusMap(resp.channelKeyStatus),
+          ...channelStatus(resp.channelKeyStatus),
           warning: resp.warning ?? null,
         });
         setNotificationVolume(merged.notificationSettings?.notificationVolume ?? 70);
       } catch (err) {
-        console.error('加载设置失败:', err);
+        console.error('加载设置失败');
         set({ loaded: false });
         throw err;
       }
     }),
 
-  save: async (settings: AppSettings, base?: AppSettings) => {
+  save: async (settings, base, edits) => {
     if (!get().loaded) {
+      if (edits) throw new Error('设置尚未加载完成，请稍后重试。');
       console.warn('[settingsStore] save() blocked — settings not loaded yet');
       return;
     }
     await serializeSettings(async () => {
       // 排到队里再取「最新」：前面的保存 / 同步刷新可能已经改过 store。
-      const next = base ? threeWayMerge(base, settings, get().settings) : settings;
-      await tauri.saveSettings(next);
-      set({ settings: clearSubmittedChannelKeys(next), preview: null });
+      const { settings: latest, channelKeyStatus, channelCredentialVersions } = get();
+      const next = base ? threeWayMerge(base, settings, latest) : settings;
+      const request = prepareChannelSave({
+        latest, next, drafts: edits ?? [], status: channelKeyStatus, versions: channelCredentialVersions,
+        base, mine: settings,
+      });
+      let saved: ChannelKeyStatus[] | void;
+      try {
+        saved = await tauri.saveSettings(
+          request.settings, request.expectedChannels, request.channelCredentials, request.removedChannelIds,
+        );
+      } catch (error) {
+        // 密钥写入和回滚都失败时，本机可能已经暂停了该渠道。即使没开同步也要能恢复。
+        // 当前就在设置串行队列里，不能再排队等 refreshFromBackend。保留草稿和原错误。
+        if (edits?.length || request.settings.llmRegistry?.channels.some((ch) => ch.apiKey)) {
+          try {
+            const state = await tauri.getSettings();
+            if (Array.isArray(state?.channelKeyStatus)) {
+              set({
+                ...channelStatus(state.channelKeyStatus),
+                ...(state.warning ? { warning: state.warning } : {}),
+              });
+            }
+          } catch {
+            // 重读失败时仍以原保存错误为准，不把未知的凭据状态当成空。
+          }
+        }
+        throw error;
+      }
+      set({
+        settings: clearSubmittedChannelKeys(next),
+        ...(saved ? channelStatus(saved) : { channelKeyStatus: request.channelKeyStatus }),
+        preview: null,
+      });
     });
   },
 
-  update: async (patch: Partial<AppSettings>) => {
+  update: async (patch, edits) => {
     if (!get().loaded) {
+      if (edits) throw new Error('设置尚未加载完成，请稍后重试。');
       console.warn('[settingsStore] update() blocked — settings not loaded yet');
       return;
     }
@@ -436,11 +482,7 @@ export const useSettingsStore = create<SettingsState>((set, get) => ({
     // 真正落盘时再拿最新值做合并（见 serializeSettings 的说明）。
     const base = get().settings;
     const mine = { ...base, ...patch };
-    await serializeSettings(async () => {
-      const next = threeWayMerge(base, mine, get().settings);
-      await tauri.saveSettings(next);
-      set({ settings: clearSubmittedChannelKeys(next), preview: null });
-    });
+    await get().save(mine, base, edits);
   },
 
   refreshFromBackend: () =>
@@ -459,7 +501,7 @@ export const useSettingsStore = create<SettingsState>((set, get) => ({
           hasCustomFetchApiKey: resp.hasCustomFetchApiKey ?? false,
           hasTavilyFetchApiKey: resp.hasTavilyFetchApiKey ?? false,
           hasJevApiKey: resp.hasJevApiKey ?? false,
-          channelKeyStatus: toKeyStatusMap(resp.channelKeyStatus),
+          ...channelStatus(resp.channelKeyStatus),
         };
         const current = get();
         // 内容没变就别换引用 / 别触发订阅：下游 effect（主题 / 终端外观）不该白白跑一遍。
@@ -471,8 +513,8 @@ export const useSettingsStore = create<SettingsState>((set, get) => ({
           set({ ...(settingsChanged ? { settings: merged } : {}), ...(flagsChanged ? flags : {}) });
         }
         setNotificationVolume(merged.notificationSettings?.notificationVolume ?? 70);
-      } catch (err) {
-        console.error('同步后刷新设置失败:', getErrorMessage(err));
+      } catch {
+        console.error('同步后刷新设置失败');
       }
     }),
 

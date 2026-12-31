@@ -134,7 +134,7 @@ impl<T: JsonPersistable + Clone + Send + Sync + 'static> JsonStore<T> {
     /// 失败保持旧值。返回是否真的写了盘。
     pub async fn replace(&self, candidate: T) -> Result<bool, AppError> {
         let writer = self.lock_writer().await;
-        self.finish(writer, candidate, false).await
+        self.finish(writer, candidate, false, None).await
     }
 
     /// 强制把当前内存值写盘并广播——**仅**给启动时「加载后做了迁移 / 归一化，
@@ -142,7 +142,7 @@ impl<T: JsonPersistable + Clone + Send + Sync + 'static> JsonStore<T> {
     pub async fn save_current(&self) -> Result<(), AppError> {
         let writer = self.lock_writer().await;
         let current = self.data.read().await.clone();
-        self.finish(writer, current, true).await.map(|_| ())
+        self.finish(writer, current, true, None).await.map(|_| ())
     }
 
     /// **只改内存、不落盘、不广播**。
@@ -178,10 +178,13 @@ impl<T: JsonPersistable + Clone + Send + Sync + 'static> JsonStore<T> {
         writer: OwnedMutexGuard<()>,
         candidate: T,
         force: bool,
+        transaction: Option<LockedCommit>,
     ) -> Result<bool, AppError> {
         let store = self.clone();
         tokio::spawn(async move {
-            let changed = store.persist_and_swap(candidate, force).await?;
+            let changed = store
+                .persist_and_swap(candidate, force, transaction)
+                .await?;
             drop(writer);
             if changed {
                 store.publish();
@@ -193,24 +196,119 @@ impl<T: JsonPersistable + Clone + Send + Sync + 'static> JsonStore<T> {
     }
 
     /// 调用时必须已持有写者锁。返回「是否写了盘」。
-    async fn persist_and_swap(&self, candidate: T, force: bool) -> Result<bool, AppError> {
+    async fn persist_and_swap(
+        &self,
+        candidate: T,
+        force: bool,
+        transaction: Option<LockedCommit>,
+    ) -> Result<bool, AppError> {
         let after = to_pretty(&candidate)?;
         let unchanged = !force && {
             let current = self.data.read().await;
             to_pretty(&*current)? == after
         };
-        if !unchanged {
+        // 外部读者的文件锁必须持到内存也切换完。只改机密时 JSON 可以没有变化。
+        let _lock = if !unchanged || transaction.is_some() {
             let path = self.path.clone();
             tokio::task::spawn_blocking(move || {
+                if let Some(commit) = transaction {
+                    return commit(WritePlan {
+                        path: &path,
+                        text: &after,
+                        changed: !unchanged,
+                        before_persist: T::before_persist,
+                    })
+                    .map(Some);
+                }
                 T::before_persist(&path)?;
-                write_text(&path, &after)
+                write_text(&path, &after)?;
+                Ok(None)
             })
             .await
-            .map_err(|e| AppError::Config(format!("配置写盘线程异常: {}", e)))??;
-        }
-        // 没变化也要换入：内存里有不进序列化的字段，候选值上的更新得生效。
+            .map_err(|e| AppError::Config(format!("配置写盘线程异常: {}", e)))??
+        } else {
+            None
+        };
         *self.data.write().await = candidate;
         Ok(!unchanged)
+    }
+}
+
+/// 与另一个本机存储一起提交时，在同一个阻塞任务里持锁写盘。回调只有通过
+/// WritePlan::install 才能得到成功凭证，不能绕开写盘直接提交内存。
+pub(crate) type LockedCommit = Box<dyn FnOnce(WritePlan<'_>) -> Result<Installed, AppError> + Send>;
+
+pub(crate) struct Installed {
+    _lock: Arc<std::fs::File>,
+}
+
+/// 只有两个存储都已恢复时，调用方才能撤销准备记录。
+pub(crate) struct CommitFailure {
+    pub error: AppError,
+    pub recovery_needed: bool,
+}
+
+impl From<AppError> for CommitFailure {
+    fn from(error: AppError) -> Self {
+        Self {
+            error,
+            recovery_needed: false,
+        }
+    }
+}
+
+pub(crate) struct WritePlan<'a> {
+    path: &'a Path,
+    text: &'a str,
+    changed: bool,
+    before_persist: fn(&Path) -> Result<(), AppError>,
+}
+
+impl WritePlan<'_> {
+    pub fn path(&self) -> &Path {
+        self.path
+    }
+
+    pub fn text(&self) -> &str {
+        self.text
+    }
+
+    /// 按正式保存顺序先落盘，再更新第二份存储。第二步失败时保留原文件
+    /// （包括旧版未识别字段）与原内存，不能把修改后的配置报告成保存成功。
+    pub fn install(
+        self,
+        lock: &Arc<std::fs::File>,
+        apply: impl FnOnce() -> Result<(), CommitFailure>,
+    ) -> Result<Installed, CommitFailure> {
+        if !self.changed {
+            apply()?;
+            return Ok(Installed {
+                _lock: lock.clone(),
+            });
+        }
+        (self.before_persist)(self.path)?;
+        let previous = match std::fs::read(self.path) {
+            Ok(bytes) => Some(zeroize::Zeroizing::new(bytes)),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
+            Err(_) => return Err(AppError::Config("无法读取原配置，未保存更改".into()).into()),
+        };
+        write_text(self.path, self.text)?;
+        if let Err(failure) = apply() {
+            let rollback = match previous {
+                Some(bytes) => super::atomic_write_bytes(self.path, &bytes),
+                None => std::fs::remove_file(self.path),
+            };
+            if rollback.is_err() {
+                return Err(CommitFailure {
+                    error: AppError::Config("保存失败且原配置无法恢复。受影响渠道已暂停使用，请检查磁盘空间和写入权限后重新加载设置".into()),
+                    recovery_needed: true,
+                });
+            }
+            return Err(failure);
+        }
+        Ok(Installed {
+            _lock: lock.clone(),
+        })
     }
 }
 
@@ -245,7 +343,23 @@ impl<'a, T: JsonPersistable + Clone + Send + Sync + 'static> UpdateGuard<'a, T> 
             writer,
             candidate,
         } = self;
-        store.finish(writer, candidate, false).await
+        store.finish(writer, candidate, false, None).await
+    }
+
+    /// 需要同时提交单独存储的机密时使用，仍走同一个写者锁、取消保护、广播出口。
+    pub(crate) async fn commit_locked(
+        self,
+        force: bool,
+        transaction: LockedCommit,
+    ) -> Result<bool, AppError> {
+        let Self {
+            store,
+            writer,
+            candidate,
+        } = self;
+        store
+            .finish(writer, candidate, force, Some(transaction))
+            .await
     }
 }
 

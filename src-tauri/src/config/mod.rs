@@ -1,14 +1,19 @@
-#[cfg(any(test, not(target_os = "android")))]
 mod channel_cleanup;
+pub(crate) mod channel_credentials;
 pub mod connections;
 pub mod keychain;
 mod normalize;
 #[cfg(test)]
 mod profile;
 pub mod quick_commands;
+pub(crate) mod secret_store;
 pub mod settings;
 pub(crate) mod tavily_migration;
 
+pub(crate) use channel_cleanup::{
+    acknowledge_channel_removals, local_channel_removals, verify_channel_addresses,
+    Channels as CredentialChannels,
+};
 pub use connections::ConnectionStore;
 pub(crate) use normalize::normalize_settings_for_save;
 pub use quick_commands::QuickCommandStore;

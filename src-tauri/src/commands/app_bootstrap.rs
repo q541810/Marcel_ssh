@@ -45,11 +45,9 @@ pub async fn app_get_bootstrap(state: State<'_, AppState>) -> Result<AppBootstra
         tokio::task::spawn_blocking(move || {
             let channel_key_status =
                 crate::commands::settings::compute_channel_key_status(&settings);
-            // 各功能 Key 的有无由槽位表统一探测（`FeatureKeyFlags`），这里只负责把它们
-            // 映射成前端契约里的字段；`has_api_key` 是「任一渠道有 Key，或旧版单配置 Key 还在」。
+            // 各功能 Key 由槽位表统一探测。模型只把当前可用的渠道密钥算作已配置。
             let flags = keychain::FeatureKeyFlags::probe(&config_dir);
-            let has_api_key =
-                channel_key_status.iter().any(|s| s.has_key) || flags.legacy_llm_api_key;
+            let has_api_key = channel_key_status.iter().any(|s| s.has_key);
             (channel_key_status, (has_api_key, flags))
         })
         .await

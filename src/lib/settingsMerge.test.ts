@@ -85,6 +85,14 @@ describe('threeWayMerge · 带 id 的列表按条目合并', () => {
   const ch = (id: string, name: string, extra: Record<string, unknown> = {}) => ({ id, name, ...extra });
   const base = { channels: [ch('a', 'A'), ch('b', 'B')] };
 
+  it('删除最后一项不抹掉其他设备新增的渠道，空基线下的两次新增也都保留', () => {
+    const first = [ch('a', 'A')];
+    const second = [ch('b', 'B')];
+    expect(threeWayMerge(first, [], [...first, ...second])).toEqual(second);
+    expect(threeWayMerge(first, [...first, ...second], [])).toEqual(second);
+    expect(threeWayMerge([], first, second)).toEqual([...second, ...first]);
+  });
+
   it('对方改了 A、我改了 B：两处改动都保留（不再整份盖回去）', () => {
     const mine = { channels: [ch('a', 'A'), ch('b', 'B2')] };
     const latest = { channels: [ch('a', 'A2'), ch('b', 'B')] };

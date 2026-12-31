@@ -178,7 +178,13 @@ impl Ledger {
             .iter()
             .filter(|o| matches!(o.kind, OpKind::Tombstone))
         {
-            *by_source.entry(op.source.as_str()).or_default() += 1;
+            let label =
+                if op.source == "settings" && super::scopes::channel_element(&op.path).is_some() {
+                    "modelChannels"
+                } else {
+                    op.source.as_str()
+                };
+            *by_source.entry(label).or_default() += 1;
         }
         by_source
             .into_iter()
@@ -492,6 +498,12 @@ impl Ledger {
 
     /// 把脏的部分写盘。写失败返回错误，但**脏标记保留**（下次再试）。
     pub fn flush(&mut self, files: &LedgerFiles) -> Result<(), AppError> {
+        // 升级时旧待上传项可能被移入待确认。先保存非空的待确认列表，崩溃时
+        // 两边都有可在下次启动去重，不能先把唯一一份记录从待上传列表抹掉。
+        if self.dirty.held && !self.held.is_empty() && self.dirty.outbox {
+            files.save_held(&self.held)?;
+            self.dirty.held = false;
+        }
         if self.dirty.outbox {
             files.save_outbox(&self.outbox)?;
             self.dirty.outbox = false;

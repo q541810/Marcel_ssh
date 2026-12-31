@@ -1,6 +1,7 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import * as tauri from '@/lib/tauri';
 import { useSettingsStore } from '@/stores/settingsStore';
+import { pluginChannelUrl } from '@/lib/llmRegistry';
 import type { AppSettings } from '@/lib/types';
 
 vi.mock('@/lib/tauri', () => ({
@@ -28,7 +29,9 @@ describe('settingsStore 与跨设备同步', () => {
   beforeEach(() => {
     const initial = useSettingsStore.getInitialState().settings;
     disk = JSON.parse(JSON.stringify(initial));
-    useSettingsStore.setState({ settings: initial, loaded: true, preview: null });
+    useSettingsStore.setState({
+      settings: initial, loaded: true, preview: null, channelKeyStatus: {}, channelCredentialVersions: {},
+    });
     saveSettings.mockReset().mockImplementation(async (s) => {
       disk = JSON.parse(JSON.stringify(s));
     });
@@ -60,6 +63,133 @@ describe('settingsStore 与跨设备同步', () => {
     useSettingsStore.setState({ channelKeyStatus: { one: true } });
     await store.refreshFromBackend();
     expect(useSettingsStore.getState().channelKeyStatus.one).toBe(false);
+  });
+
+  describe('渠道和凭据共同提交', () => {
+    const channel = { id: 'one', name: '示例', enabled: true, baseUrl: 'https://one.invalid' };
+    const other = { id: 'two', name: '插件', enabled: true, baseUrl: pluginChannelUrl('example.plugin'), apiProtocol: 'plugin' };
+    const target = { channelId: channel.id, baseUrl: channel.baseUrl };
+
+    it('失败后重读状态也出错时仍保留原错误及密钥标记，不阻塞后续保存', async () => {
+      const store = useSettingsStore.getState();
+      const llmRegistry = { ...store.settings.llmRegistry, channels: [channel] };
+      useSettingsStore.setState({
+        settings: { ...store.settings, llmRegistry },
+        channelKeyStatus: { one: true }, channelCredentialVersions: { one: 9 },
+      });
+      const failure = { kind: 'Io', message: '模拟保存失败' };
+      saveSettings.mockRejectedValueOnce(failure);
+      getSettings.mockRejectedValueOnce({ kind: 'Io', message: '模拟刷新失败' });
+      await expect(store.update({ llmRegistry }, [{ ...target, clearApiKey: true }])).rejects.toBe(failure);
+      expect(getSettings).toHaveBeenCalledOnce();
+      expect(useSettingsStore.getState().channelKeyStatus.one).toBe(true);
+      expect(useSettingsStore.getState().channelCredentialVersions.one).toBe(9);
+      await store.update({ fontSize: 22 });
+      expect(lastSaved().fontSize).toBe(22);
+    });
+
+    it('引导首次添加时旧列表为空，凭据只提交一次，状态在成功后更新', async () => {
+      const store = useSettingsStore.getState();
+      const llmRegistry = { ...store.settings.llmRegistry, channels: [channel] };
+      const headers = { 'X-Example': 'fake-header' };
+      const edits = [{ ...target, apiKey: 'fake-key', headers }];
+      saveSettings.mockRejectedValueOnce({ kind: 'Io', message: '模拟保存失败' });
+      await expect(store.update({ llmRegistry }, edits)).rejects.toMatchObject({ kind: 'Io' });
+      expect(useSettingsStore.getState().settings.llmRegistry.channels).toEqual([]);
+      expect(useSettingsStore.getState().channelKeyStatus).toEqual({});
+      await store.update({ llmRegistry }, edits);
+      expect(saveSettings.mock.calls[1].slice(1)).toEqual([[], [{ channelId: 'one', headers }], undefined]);
+      expect(lastSaved().llmRegistry.channels).toEqual([{ ...channel, apiKey: 'fake-key' }]);
+      expect(useSettingsStore.getState().channelKeyStatus).toEqual({ one: true });
+      expect(useSettingsStore.getState().settings.llmRegistry.channels).toEqual([channel]);
+      expect(JSON.stringify(useSettingsStore.getState().settings)).not.toContain('fake-header');
+      await store.update({ fontSize: 23 });
+      expect(lastSaved().llmRegistry.channels).toEqual([channel]);
+      expect(saveSettings.mock.calls[2].slice(1)).toEqual([
+        [{ id: 'one', baseUrl: channel.baseUrl }], undefined, undefined,
+      ]);
+    });
+
+    it('队列中同步新增的渠道保留，删除意图只列出用户确认的旧渠道', async () => {
+      const store = useSettingsStore.getState();
+      const llmRegistry = { ...store.settings.llmRegistry, channels: [channel] };
+      await remoteApplies({ llmRegistry });
+      const refreshing = remoteApplies({ llmRegistry: { ...llmRegistry, channels: [channel, other] } });
+      const removing = store.update(
+        { llmRegistry: { ...llmRegistry, channels: [] } },
+        [{ channelId: 'one', removed: true }],
+      );
+      await Promise.all([refreshing, removing]);
+      expect(lastSaved().llmRegistry.channels).toEqual([other]);
+      expect(saveSettings.mock.calls[0].slice(1)).toEqual([
+        [{ id: 'one', baseUrl: channel.baseUrl }, { id: 'two', baseUrl: other.baseUrl }], undefined, ['one'],
+      ]);
+      await store.update({ llmRegistry: { ...llmRegistry, channels: [] } }, [{ channelId: 'two', removed: true }]);
+      expect(saveSettings.mock.calls[1][3]).toEqual(['two']);
+    });
+
+    it('远端同时修改了被删渠道时保留远端修改，绝不提交该渠道的删除授权', async () => {
+      const store = useSettingsStore.getState();
+      const llmRegistry = { ...store.settings.llmRegistry, channels: [channel] };
+      await remoteApplies({ llmRegistry });
+      const base = useSettingsStore.getState().settings;
+      const changed = { ...channel, name: '远程改名' };
+      await remoteApplies({ llmRegistry: { ...llmRegistry, channels: [changed] } });
+      const mine = { ...base, llmRegistry: { ...llmRegistry, channels: [] } };
+      await expect(store.save(mine, base, [{ channelId: channel.id, removed: true }])).rejects.toThrow('重新确认删除');
+      expect(saveSettings).not.toHaveBeenCalled();
+      // 不带删除意图的旧快照也不能被误认成手动确认。后端将拒绝这类缺失渠道的写入。
+      saveSettings.mockRejectedValueOnce({ kind: 'Io', message: '未确认删除' });
+      await expect(store.save(mine)).rejects.toMatchObject({ kind: 'Io' });
+      expect(saveSettings.mock.calls[0][3]).toBeUndefined();
+      expect(useSettingsStore.getState().settings.llmRegistry.channels).toEqual([changed]);
+    });
+
+    it('地址被同步更改时拒绝旧草稿，插件地址不能接收普通渠道凭据', async () => {
+      const store = useSettingsStore.getState();
+      const llmRegistry = { ...store.settings.llmRegistry, channels: [channel, other] };
+      await remoteApplies({ llmRegistry });
+      const base = useSettingsStore.getState().settings;
+      const moved = { ...channel, baseUrl: 'https://new.invalid' };
+      await remoteApplies({ llmRegistry: { ...llmRegistry, channels: [moved, other] } });
+      await expect(store.save(base, base, [{ ...target, clearApiKey: true }])).rejects.toThrow('地址已更改');
+      await expect(store.update({}, [{ channelId: other.id, baseUrl: other.baseUrl, headers: {} }])).rejects.toThrow();
+      useSettingsStore.setState({ loaded: false });
+      await expect(store.update({}, [])).rejects.toThrow('尚未加载');
+      expect(saveSettings).not.toHaveBeenCalled();
+    });
+
+    it('同地址密钥更换后保留编辑器的旧版本，拒绝过期删除；成功后使用后端权威状态', async () => {
+      const store = useSettingsStore.getState();
+      const llmRegistry = { ...store.settings.llmRegistry, channels: [channel, other] };
+      const settings = { ...store.settings, llmRegistry };
+      const status = (version: number) => ({
+        settings, hasApiKey: false,
+        channelKeyStatus: [
+          { channelId: channel.id, hasKey: true, credentialVersion: version },
+          { channelId: other.id, hasKey: false, credentialVersion: version + 1 },
+        ],
+      });
+      getSettings.mockResolvedValueOnce(status(3)).mockResolvedValueOnce(status(4));
+      await store.load(true);
+      const oldVersion = useSettingsStore.getState().channelCredentialVersions.one;
+      expect(oldVersion).toBe(3);
+      await store.refreshFromBackend();
+      expect(useSettingsStore.getState().channelCredentialVersions.one).toBe(4);
+      saveSettings.mockRejectedValueOnce({ kind: 'Io', message: '渠道凭据已更新' });
+      await expect(store.update({ llmRegistry: { ...llmRegistry, channels: [other] } }, [
+        { channelId: 'one', removed: true, credentialVersion: oldVersion },
+      ])).rejects.toMatchObject({ message: '渠道凭据已更新' });
+      expect(saveSettings.mock.calls[0][1]).toEqual([
+        { id: channel.id, baseUrl: channel.baseUrl, credentialVersion: 3 },
+        { id: other.id, baseUrl: other.baseUrl, credentialVersion: 5 },
+      ]);
+      expect(useSettingsStore.getState().channelKeyStatus.one).toBe(true);
+      saveSettings.mockResolvedValueOnce([{ channelId: 'one', hasKey: false, credentialVersion: 5 }]);
+      await store.update({ llmRegistry }, [{ ...target, apiKey: 'fake-input', credentialVersion: 4 }]);
+      expect(useSettingsStore.getState().channelCredentialVersions).toEqual({ one: 5 });
+      expect(useSettingsStore.getState().channelKeyStatus).toEqual({ one: false });
+    });
   });
 
   describe('refreshFromBackend', () => {

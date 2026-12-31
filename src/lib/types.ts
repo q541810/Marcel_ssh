@@ -676,6 +676,13 @@ export interface ChannelConfig {
   responsesWs?: ResponsesWsOptions;
 }
 
+/** 仅随一次设置提交，缺字段表示保留原值，空 headers 表示显式清空。 */
+export interface ChannelCredentialChange {
+  channelId: string;
+  clearApiKey?: boolean;
+  headers?: Record<string, string>;
+}
+
 /** 渠道下的一个具体模型条目。 */
 export interface ModelEntry {
   /** 稳定唯一 ID（uuid）。 */
@@ -743,10 +750,13 @@ export interface LlmRegistry {
   netPolicy: NetPolicy;
 }
 
-/** 单个渠道的密钥链状态（仅布尔，后端绝不回传密钥本身）。 */
+/** 渠道凭据状态。保存中断或同步改址后可能需要再次确认，后端不回传密钥。 */
 export interface ChannelKeyStatus {
   channelId: string;
   hasKey: boolean;
+  credentialVersion?: number;
+  needConfirmKey?: boolean;
+  needConfirmHeaders?: boolean;
 }
 
 export interface LlmConfig {

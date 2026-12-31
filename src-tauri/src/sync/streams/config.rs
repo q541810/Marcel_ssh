@@ -9,8 +9,7 @@
 //! 引擎在每一轮里依次调用下面的阶段方法（捕获 / 上传 / 拉取 / 落地 / 压缩）。阶段之间会释放
 //! 借用、去处理别的流，所以状态都放在账本里，驱动本身不攒东西。
 
-use std::collections::{BTreeMap, BTreeSet};
-use std::ops::Bound;
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -27,20 +26,25 @@ use super::super::core::format::{
 use super::super::core::path::{split_platform_prefix, PrefixKind};
 use super::super::core::FileKind;
 use super::super::core::{
-    affected_vs_doc, apply_to_doc, export_all_at, flatten_scoped, Hlc, IdMapRegistry, Op, OpKind,
-    Path, Platform, ScopeRules, Seg,
+    affected_vs_doc, apply_to_doc, export_all_at, flatten_scoped, Hlc, Op, OpKind, Path, Platform,
+    Seg,
 };
 use super::super::docedit;
 use super::super::engine::{plain_error, rfc3339_from_ms, ApplyMode, SharedView, SyncDeps};
 use super::super::history::{change_records, source_label, ChangeCtx, HistoryRecord};
-use super::super::join::{reconcile_connections, remap_connection_refs};
+use super::super::join::{prune_local_only, reconcile_connections, remap_connection_refs};
 use super::super::ledger::Ledger;
 use super::super::pull::{
     list_round, read_segment, segment_inputs, PeerFiles, PeerListings, PullReport,
 };
-use super::super::sources::{AdapterUpdate, GuardWarning, SourceAdapter};
+use super::super::sources::{AdapterUpdate, ChannelSync, GuardWarning, SourceAdapter};
 use super::super::store::{Cursor, LedgerFiles, StreamName, StreamState};
 use super::super::types::JoinStrategy;
+use super::channel_capture;
+use super::sec_channels::{
+    channel_element, channel_endpoint, pending_rebuilds, rebuild_checks, remember_channels,
+    verify_removals,
+};
 use super::{
     SnapshotApplied, StreamApplied, StreamDriver, StreamFileKind, StreamRemote, StreamSnapshot,
     StreamSnapshotLayout,
@@ -50,18 +54,6 @@ use crate::error::AppError;
 
 /// 一个增量段最多装多少条 op（超过的拆成多个段，免得单个文件大到传不动）。与一期相同。
 pub const MAX_OPS_PER_SEGMENT: usize = 4000;
-
-/// 渠道地址在普通配置里按 id、字段同步。
-pub(super) fn channel_endpoint(path: &[Seg]) -> Option<&str> {
-    match path {
-        [Seg::Key(registry), Seg::Key(list), Seg::Id { id }, Seg::Key(field)]
-            if registry == "llmRegistry" && list == "channels" && field == "baseUrl" =>
-        {
-            Some(id)
-        }
-        _ => None,
-    }
-}
 
 pub enum PullError {
     /// 网络 / 认证 / 权限：整轮失败，退避重试。
@@ -139,8 +131,21 @@ impl<'a> ConfigStreamDriver<'a> {
                 continue; // 等恢复落地，不能把「全变成默认值」推出去
             }
             let doc = adapter.read_json().await?;
-            self.ledger
-                .capture_into(key, adapter.rules(), platform, wall, &doc)?;
+            let receipts = channel_capture::capture(
+                self.ledger,
+                adapter.as_ref(),
+                platform,
+                wall,
+                &doc,
+                &self.deps.config_dir,
+            )?;
+            if !receipts.is_empty() {
+                self.flush()?;
+                channel_capture::acknowledge(&self.deps.config_dir, receipts).await;
+            }
+            if key == "settings" {
+                remember_channels(self.ledger);
+            }
         }
         // 每个源都至少捕获过一次（恢复中的源会被镜像整份覆盖，不需要再抑制）：升级抑制到此为止
         self.ledger.suppress_pending.clear();
@@ -168,6 +173,7 @@ impl<'a> ConfigStreamDriver<'a> {
     /// 把待上传队列写成增量段（一期 `upload_outbox`）：4000 op / 段、序号先落盘再 put、
     /// put 成功后才从队列里摘掉。
     pub async fn upload_outbox(&mut self, backend: &Arc<dyn Backend>) -> Result<(), AppError> {
+        super::sec_channels::remember_legacy_routes(self.ledger, &self.deps.config_dir)?;
         while !self.ledger.outbox.is_empty() {
             let n = self.ledger.outbox.len().min(MAX_OPS_PER_SEGMENT);
             let batch: Vec<Op> = self.ledger.outbox[..n].to_vec();
@@ -393,6 +399,7 @@ impl<'a> ConfigStreamDriver<'a> {
         #[derive(Default)]
         struct Scratch {
             dedupe: Vec<(String, String)>,
+            receipts: channel_capture::Receipts,
             deferred_endpoint: bool,
             warnings: Vec<GuardWarning>,
             /// 加入同步时本机引用改写的落点（sync 路径 → 改写后的值）。落地之后要再确认一次。
@@ -401,18 +408,63 @@ impl<'a> ConfigStreamDriver<'a> {
             dropped: usize,
         }
         let mut scratch = Scratch::default();
+        // 一台设备离线期间另一台删掉又复建同一 ID，最终配置可能只表现为改地址，
+        // 甚至完全不变。明确旧代的两槽随一次设置事务处理，不能先把旧值交给新地址。
+        let rebuilds =
+            if key == "settings" && matches!(mode, ApplyMode::Normal | ApplyMode::DeferEndpoints) {
+                pending_rebuilds(self.ledger)
+            } else {
+                BTreeMap::new()
+            };
+        let checks = if mode == ApplyMode::Normal {
+            let dk = self.dk.as_ref().filter(|_| self.ledger.st.tiers.secret);
+            rebuild_checks(&rebuilds, &self.deps.config_dir, dk)?
+        } else {
+            BTreeMap::new()
+        };
+        let rejoined = channel_capture::rejoined_channels(self.ledger, key, join_strategy);
+        let has_checks = !checks.is_empty() || !rejoined.is_empty();
+        let deletion_guard = channel_capture::removal_guard(
+            key,
+            mode,
+            self.ledger.st.tiers.secret,
+            &self.deps.config_dir,
+        );
+        let endpoints =
+            if key == "settings" && mode == ApplyMode::Normal && self.ledger.st.tiers.secret {
+                Some(super::sec::endpoint_lookup(
+                    self.ledger,
+                    &self.deps.config_dir,
+                    self.dk.as_ref().ok_or_else(missing_data_key)?,
+                )?)
+            } else {
+                None
+            };
 
         let update: AdapterUpdate = {
+            let dir = &self.deps.config_dir;
             let ledger = &mut *self.ledger;
             let scratch = &mut scratch;
-            let adapter_ref = adapter.clone();
-            adapter
-                .update(Box::new(move |current: &Value| {
+            let proposal = {
+                let adapter_ref = adapter.clone();
+                Box::new(move |current: &Value| {
                     let mut doc = current.clone();
                     match mode {
                         ApplyMode::Normal | ApplyMode::DeferEndpoints => {
                             // 防抖窗口里的本机改动：落地之前先捕获，否则会被镜像里的旧值盖回去
-                            ledger.capture_into(key, rules, platform, wall, current)?;
+                            scratch.receipts = channel_capture::capture(
+                                ledger,
+                                adapter_ref.as_ref(),
+                                platform,
+                                wall,
+                                current,
+                                dir,
+                            )?;
+                        }
+                        ApplyMode::Restore if key == "settings" => {
+                            channel_capture::protect_offline_additions(
+                                ledger, current, rules, platform, wall,
+                            )?;
                         }
                         ApplyMode::Restore => {}
                         ApplyMode::Join(strategy) => {
@@ -479,11 +531,18 @@ impl<'a> ConfigStreamDriver<'a> {
                     if mode == ApplyMode::DeferEndpoints {
                         let count = affected.len();
                         affected.retain(|path| {
+                            if path
+                                .get(..3)
+                                .and_then(channel_element)
+                                .is_some_and(|id| rebuilds.contains_key(id))
+                            {
+                                return false;
+                            }
                             channel_endpoint(path).is_none()
                                 || !visible.contains_key(path)
                                 || docedit::get_leaf(&doc, path).is_none()
                         });
-                        scratch.deferred_endpoint = affected.len() != count;
+                        scratch.deferred_endpoint = affected.len() != count || !rebuilds.is_empty();
                     }
 
                     // 扣下的大量删除：这些元素在镜像里还活着，但本机已经删了，别把它们写回来
@@ -532,12 +591,28 @@ impl<'a> ConfigStreamDriver<'a> {
                             ledger.dirty.outbox = true;
                         }
                     }
-                    if new_doc == *current {
+                    // 仅用户明确选择「以云端为准」加入时允许清掉本机独有的项目。
+                    if key == "settings" && join_strategy != Some(JoinStrategy::Cloud) {
+                        verify_removals(ledger, current, &new_doc)?;
+                    }
+                    if new_doc == *current && !has_checks {
                         Ok(None)
                     } else {
                         Ok(Some(new_doc))
                     }
-                }))
+                })
+            };
+            adapter
+                .update_for_sync(
+                    proposal,
+                    ChannelSync {
+                        origin: super::super::sources::ChannelOrigin::Remote,
+                        rejoined,
+                        deletion_guard,
+                        rebuilds: checks,
+                        endpoints,
+                    },
+                )
                 .await?
         };
 
@@ -551,6 +626,9 @@ impl<'a> ConfigStreamDriver<'a> {
         self.ledger.set_baseline(key, json.clone());
         self.ledger.set_applied(key, !scratch.deferred_endpoint);
         self.ledger.set_needs_restore(key, false);
+        if key == "settings" {
+            remember_channels(self.ledger);
+        }
         self.ledger.dirty.mirrors.insert(key.to_string());
 
         let mut records: Vec<HistoryRecord> = Vec::new();
@@ -626,6 +704,10 @@ impl<'a> ConfigStreamDriver<'a> {
             adapter.after_apply(&before, &json).await;
             self.deps.events.data_applied(key);
         }
+        if !scratch.receipts.is_empty() {
+            self.flush()?;
+            channel_capture::acknowledge(&self.deps.config_dir, scratch.receipts).await;
+        }
         Ok(committed)
     }
 
@@ -637,6 +719,7 @@ impl<'a> ConfigStreamDriver<'a> {
     pub async fn maybe_compact(&mut self, backend: &Arc<dyn Backend>) -> Result<(), AppError> {
         if self.ledger.st.segs_since_snapshot < super::super::engine::COMPACT_AFTER_SEGS
             || !self.ledger.outbox.is_empty()
+            || channel_capture::has_held_channels(self.ledger)
         {
             return Ok(());
         }
@@ -732,7 +815,7 @@ pub fn ref_targets(
     key: &str,
     doc: &Value,
     rules: &super::super::core::ScopeRules,
-    platform: super::super::core::Platform,
+    platform: Platform,
     ledger: &Ledger,
 ) -> Vec<(Path, Value)> {
     let mut reg = ledger.st.idmaps.get(key).cloned().unwrap_or_default();
@@ -838,6 +921,7 @@ impl<'a> StreamDriver for ConfigStreamDriver<'a> {
     async fn make_snapshot(&mut self) -> Result<Option<StreamSnapshot>, AppError> {
         if self.ledger.st.segs_since_snapshot < super::super::engine::COMPACT_AFTER_SEGS
             || !self.ledger.outbox.is_empty()
+            || channel_capture::has_held_channels(self.ledger)
         {
             return Ok(None);
         }
@@ -852,52 +936,6 @@ impl<'a> StreamDriver for ConfigStreamDriver<'a> {
             publication: super::SnapshotPublication::Legacy,
         }))
     }
-}
-
-/// 「以云端为准」加入：把文档里云端没有的 id 元素（连接、快捷指令、skill……含嵌套的，如渠道下的模型）
-/// 整条删掉，返回删了几条。
-///
-/// 云端这个源没有任何可见内容（云端从没上传过它）时什么都不动：没有可跟随的东西，就不该清空本机。
-/// 只处理共享叶子（不带平台前缀）里的元素；平台分开存的内容不在「跟随云端」的范围里。
-fn prune_local_only(
-    doc: &mut Value,
-    visible: &BTreeMap<Path, Value>,
-    rules: &ScopeRules,
-    platform: Platform,
-    idmaps: &mut IdMapRegistry,
-) -> usize {
-    if visible.is_empty() {
-        return 0;
-    }
-    let flat = flatten_scoped(doc, rules, platform, idmaps);
-    let mut prefixes: BTreeSet<Path> = BTreeSet::new();
-    for path in flat.keys() {
-        if !matches!(split_platform_prefix(path, platform).0, PrefixKind::None) {
-            continue;
-        }
-        for (i, seg) in path.iter().enumerate() {
-            if matches!(seg, Seg::Id { .. }) {
-                prefixes.insert(path[..=i].to_vec());
-            }
-        }
-    }
-    // 外层先于内层：外层元素整条删了，里面的就不用再看。
-    let mut ordered: Vec<Path> = prefixes.into_iter().collect();
-    ordered.sort_by_key(|p| p.len());
-    let mut removed: Vec<Path> = Vec::new();
-    for prefix in ordered {
-        if removed.iter().any(|r| prefix.starts_with(r)) {
-            continue;
-        }
-        let in_cloud = visible
-            .range::<[Seg], _>((Bound::Included(prefix.as_slice()), Bound::Unbounded))
-            .next()
-            .is_some_and(|(k, _)| k.starts_with(&prefix));
-        if !in_cloud && docedit::remove_element(doc, &prefix) {
-            removed.push(prefix);
-        }
-    }
-    removed.len()
 }
 
 #[cfg(test)]

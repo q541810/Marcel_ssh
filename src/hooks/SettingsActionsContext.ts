@@ -1,11 +1,14 @@
 import { createContext, useContext, useCallback, useRef } from 'react';
 import type { AppSettings } from '@/lib/types';
+import type { ChannelEdit } from '@/lib/channelCredentials';
 
 export type ValidatorFn = (draft: AppSettings) => string | null;
 
 interface SettingsActionsContextValue {
   settings: AppSettings;
-  update: (patch: Partial<AppSettings>) => void;
+  /** 渠道编辑器提交时带上凭据草稿（无凭据改动传空数组），手机和引导等待保存结果。 */
+  update: (patch: Partial<AppSettings>, edits?: readonly ChannelEdit[]) => void | Promise<void>;
+  channelEdits?: readonly ChannelEdit[];
   setPreview: (preview: Partial<AppSettings>) => void;
   saving: boolean;
   saveError: string | null;
@@ -16,21 +19,8 @@ interface SettingsActionsContextValue {
 
 const SettingsActionsContext = createContext<SettingsActionsContextValue | null>(null);
 
-export function SettingsActionsProvider({
-  children,
-  value,
-}: {
-  children: React.ReactNode;
-  value: SettingsActionsContextValue;
-}) {
-  return (
-    <SettingsActionsContext.Provider value={value}>
-      {children}
-    </SettingsActionsContext.Provider>
-  );
-}
+export const SettingsActionsProvider = SettingsActionsContext.Provider;
 
-// eslint-disable-next-line react-refresh/only-export-components
 export function useSettingsActions() {
   const ctx = useContext(SettingsActionsContext);
   if (!ctx) throw new Error('useSettingsActions must be used within SettingsActionsProvider');

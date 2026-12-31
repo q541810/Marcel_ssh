@@ -54,6 +54,30 @@ mod tests;
 pub(crate) use tests::with_synced_image_fork;
 
 pub use manager::{SyncManager, SyncWiring};
+
+/// 首次升级核对普通设置中的地址，绝不读取机密流。
+pub(crate) fn previous_channel_endpoints(
+    dir: &std::path::Path,
+) -> std::collections::BTreeMap<String, String> {
+    store::LedgerFiles::new(dir).previous_channel_endpoints()
+}
+
+/// 首次启动可以生成默认渠道。已加入同步的设备丢了设置则要从原镜像恢复，
+/// 否则新增的随机默认渠道会干扰恢复，还会把其他设置的默认值推向对端。
+pub(crate) fn prepare_settings_recovery(
+    dir: &std::path::Path,
+    channels: &crate::config::CredentialChannels,
+    loaded: bool,
+    explicit_legacy: bool,
+) -> Result<bool, crate::error::AppError> {
+    if explicit_legacy
+        || !channels.ids.is_empty()
+        || (loaded && crate::config::channel_credentials::verified_settings(dir, channels))
+    {
+        return Ok(false);
+    }
+    store::LedgerFiles::new(dir).prepare_settings_recovery()
+}
 pub use streams::StreamProgress;
 pub use types::{
     JoinStrategy, SecretGroupEstimate, SyncCreateResult, SyncDataApplied, SyncDevice,

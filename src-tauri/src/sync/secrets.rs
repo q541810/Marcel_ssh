@@ -8,30 +8,10 @@ use std::collections::HashMap;
 
 use parking_lot::Mutex;
 
-use crate::config::keychain::{self, SecretSlot};
+use crate::config::keychain::SecretSlot;
 use crate::error::AppError;
 
-pub trait SyncSecretStore: Send + Sync {
-    fn get(&self, slot: &SecretSlot) -> Result<Option<String>, AppError>;
-    fn set(&self, slot: &SecretSlot, secret: &str) -> Result<(), AppError>;
-    /// 不存在也算成功。
-    fn delete(&self, slot: &SecretSlot) -> Result<(), AppError>;
-}
-
-/// 系统密钥链（桌面）/ Android Keystore。
-pub struct KeychainSecrets;
-
-impl SyncSecretStore for KeychainSecrets {
-    fn get(&self, slot: &SecretSlot) -> Result<Option<String>, AppError> {
-        keychain::get(slot)
-    }
-    fn set(&self, slot: &SecretSlot, secret: &str) -> Result<(), AppError> {
-        keychain::set(slot, secret)
-    }
-    fn delete(&self, slot: &SecretSlot) -> Result<(), AppError> {
-        keychain::delete(slot)
-    }
-}
+pub use crate::config::secret_store::{KeychainSecrets, SecretStore as SyncSecretStore};
 
 /// 内存实现：测试用（也可以当作「不碰系统密钥链」的占位）。
 #[derive(Default)]

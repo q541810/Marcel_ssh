@@ -5,7 +5,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { invoke } from '@tauri-apps/api/core';
 import type { AppSettings } from '@/lib/types';
 import { createModel, emptyRegistry, modelOptionsByChannel, pluginChannelUrl } from '@/lib/llmRegistry';
-import { getLlmChannelHeaders, llmListModels, saveLlmChannelHeaders } from '@/lib/tauri';
+import { getLlmChannelHeaders, llmListModels } from '@/lib/tauri';
 import { changePlugin, setPluginModelKey } from '@/lib/localPlugins';
 import { accountPlugin, modelPlugin } from '@/lib/modelPlugin.test-fixture';
 import { SettingsActionsProvider } from '@/hooks/SettingsActionsContext';
@@ -15,7 +15,6 @@ vi.mock('@tauri-apps/api/core', () => ({ invoke: vi.fn() }));
 vi.mock('@/lib/tauri', () => ({
   llmListModels: vi.fn(async () => [{ id: 'kimi-k3' }, { id: 'openai/gpt-6-luna:latest' }]),
   getLlmChannelHeaders: vi.fn(async () => ({})),
-  saveLlmChannelHeaders: vi.fn(async () => undefined),
 }));
 
 let root: Root;
@@ -38,12 +37,15 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 
-async function renderSection(registry = emptyRegistry()) {
+async function renderSection(registry = emptyRegistry(), submit?: ReturnType<typeof vi.fn>) {
   const updates: Partial<AppSettings>[] = [];
   await act(async () => root.render(
     <SettingsActionsProvider value={{
       settings: { llmRegistry: registry } as AppSettings,
-      update: (patch) => updates.push(patch),
+      update: (patch, edits) => {
+        updates.push(patch);
+        return submit?.(patch, edits);
+      },
       setPreview: () => {}, saving: false, saveError: null, validationErrors: [],
       registerValidator: () => () => {}, clearValidationErrors: () => {},
     }}>
@@ -77,7 +79,6 @@ describe('Android 本机插件渠道', () => {
   };
   function noDirectCredentials() {
     expect(getLlmChannelHeaders).not.toHaveBeenCalled();
-    expect(saveLlmChannelHeaders).not.toHaveBeenCalled();
     expect(document.querySelector('input[type="password"]')).toBeNull();
     expect(document.body.textContent).not.toContain('自定义请求头');
     expect(document.body.textContent).not.toContain('marcel-plugin.invalid');
@@ -112,6 +113,35 @@ describe('Android 本机插件渠道', () => {
     expect(saved.models[1]).toMatchObject({ channelId: added.id, modelName: 'kimi-k3' });
     expect(modelOptionsByChannel(saved).map((g) => g.label)).toEqual(['直连', plugin.manifest.name]);
     expect(saved.lastUsedModelId).toBe(registry.lastUsedModelId);
+    noDirectCredentials();
+  });
+
+  it('删除普通渠道前提示跨设备清理密钥和请求头，第一次点击不提交', async () => {
+    ipc.mockResolvedValue([]);
+    vi.mocked(getLlmChannelHeaders).mockResolvedValueOnce({});
+    const registry = emptyRegistry();
+    registry.channels.push({ id: 'direct', name: channel.name, enabled: true, baseUrl: 'https://direct.invalid' });
+    const submit = vi.fn();
+    await renderSection(registry, submit);
+    await click(channelRow());
+    await click('删除渠道');
+    expect(document.body.textContent).toContain('密钥和自定义请求头都会被删除');
+    expect(document.body.textContent).toContain('即使没开机密同步');
+    expect(submit).not.toHaveBeenCalled();
+  });
+
+  it('仅在二次确认后提交插件渠道的删除意图，不操作普通渠道密钥', async () => {
+    ipc.mockResolvedValue([]);
+    const submit = vi.fn();
+    await renderSection(synced(), submit);
+    await click(channelRow());
+    await click('删除渠道');
+    expect(submit).not.toHaveBeenCalled();
+    await click('确认删除渠道？');
+    expect(submit).toHaveBeenCalledWith(
+      { llmRegistry: expect.objectContaining({ channels: [], models: [] }) },
+      [{ channelId: channel.id, removed: true, credentialVersion: 0 }],
+    );
     noDirectCredentials();
   });
 

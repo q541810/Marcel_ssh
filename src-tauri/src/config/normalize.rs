@@ -64,13 +64,13 @@ impl AppSettings {
         Ok(())
     }
 
-    /// 普通渠道的草稿可以先于设置提交写入请求头，因此允许尚未创建的渠道。
+    /// 已保存的普通渠道才能读取对应的凭据。新渠道的密钥和请求头随设置提交。
     pub(crate) fn check_ordinary_credentials(&self, channel_id: &str) -> Result<(), AppError> {
-        if self
+        let channel = self
             .llm_registry
             .model_channel(channel_id)?
-            .is_some_and(|channel| channel.is_plugin())
-        {
+            .ok_or_else(|| AppError::Config("渠道尚未保存或已删除".into()))?;
+        if channel.is_plugin() {
             return Err(AppError::Config(
                 "本机插件不使用普通渠道密钥或请求头，请在本机插件中管理授权".into(),
             ));
@@ -89,7 +89,11 @@ impl AppSettings {
 ///
 /// 校验失败返回 `Err`，候选值不应被提交。
 pub(crate) fn normalize_settings_for_save(candidate: &mut AppSettings) -> Result<(), AppError> {
-    // 兜底迁移（理论上前端不会再带旧字段，防御旧端/历史数据）
+    // 常规保存和同步只接受显式的渠道凭据。旧字段可能是反序列化补出的默认值，
+    // 不允许把本机环境变量或旧配置中的 Key 当作本次输入写入新渠道。
+    if let Some(legacy) = &mut candidate.llm_config {
+        zeroize::Zeroize::zeroize(&mut legacy.api_key);
+    }
     migrate_legacy_settings(candidate);
 
     // 更新方式三态（auto / notify / off）：`autoUpdate` 只是给旧版本客户端读的
@@ -137,6 +141,20 @@ mod tests {
     }
 
     #[test]
+    fn normalizing_a_draft_never_treats_legacy_input_as_a_channel_key() {
+        let mut draft = AppSettings::default();
+        draft.llm_config.as_mut().unwrap().api_key = "temporary-input".into();
+        normalize_settings_for_save(&mut draft).unwrap();
+        assert!(draft.llm_config.is_none());
+        assert!(draft.llm_registry.channels[0].api_key.is_empty());
+
+        // 用户本轮给已选渠道显式填写的新值仍由设置提交处理。
+        draft.llm_registry.channels[0].api_key = "submitted-key".into();
+        normalize_settings_for_save(&mut draft).unwrap();
+        assert_eq!(draft.llm_registry.channels[0].api_key, "submitted-key");
+    }
+
+    #[test]
     fn legacy_plugin_protocol_repair_preserves_data_but_never_guesses_a_new_binding() {
         let url = "https://marcel-plugin.invalid/example.provider";
         for protocol in ["", "chat-completions"] {
@@ -177,7 +195,8 @@ mod tests {
         assert!(plugin.ordinary_channel_ids().is_empty());
         assert!(ordinary.check_ordinary_credentials("saved").is_ok());
         assert!(plugin.check_ordinary_credentials("saved").is_err());
-        assert!(plugin.check_ordinary_credentials("new").is_ok());
+        assert!(plugin.check_ordinary_credentials("new").is_err());
+        assert!(ordinary.check_ordinary_credentials("removed").is_err());
         let mut duplicate = ordinary.clone();
         duplicate
             .llm_registry

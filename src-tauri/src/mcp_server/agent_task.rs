@@ -453,6 +453,9 @@ pub async fn build_headless_llm(config_dir: &Path) -> Result<LlmManager, AppErro
     let resolved = tokio::task::spawn_blocking(move || {
         let _channel_lock = crate::config::keychain::channel_read_lock(&config_dir)?;
         let settings = AppSettings::load_from_path(&AppSettings::default_file(&config_dir))?;
+        crate::config::channel_credentials::verify_headless(&config_dir, &settings, || {
+            crate::sync::previous_channel_endpoints(&config_dir)
+        })?;
         settings.llm_registry.resolve_default()
     })
     .await

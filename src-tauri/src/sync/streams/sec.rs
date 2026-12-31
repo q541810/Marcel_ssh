@@ -3,7 +3,8 @@
 //! 与对话流的区别：**数据源不是本地数据库，而是系统密钥链**。密钥链没有变更通知，所以：
 //!
 //! - **捕获**靠「全量比对」：把本机所有可枚举的槽位读一遍，与基线（`secret_baseline`）比。
-//!   摘要不同 → 发 `set`；基线里有、现在读不到 → 发 `del`。`DataChangeBus` 上的
+//!   摘要不同 → 发 `set`。渠道单项删除另需本机明确清空记录；整渠道退役由配置删除授权。
+//!   其他机密仍按基线识别删除。`DataChangeBus` 上的
 //!   `DataSourceId::Secrets` 广播只是让捕获更及时，正确性不依赖它。
 //! - **镜像**是本机的「所有设备改动的并集」，落在 `sync/mirror/secrets.msync`，**用 DK 封装**
 //!   （不是明文）。它让「本机不认识的槽位」有地方存，等本机升级认识了再落地。
@@ -18,14 +19,16 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
-use zeroize::{Zeroize, Zeroizing};
+use zeroize::Zeroizing;
 
-use super::super::core::crypto::{aad_tag, DataKey};
+use super::super::core::crypto::DataKey;
 use super::super::core::format;
 use super::super::core::{Hlc, HlcClock, Op};
+use super::super::secret_baseline::ChannelRoute;
 use super::super::store::{StreamName, StreamState};
 use super::super::types::{JoinStrategy, SyncPhase};
 use super::super::{secret_baseline::SecretBaseline, secrets::SyncSecretStore};
+use super::sec_channels::{ChannelAccess, ChannelBindings, ChannelContext};
 use super::{
     StreamApplied, StreamDriver, StreamProgress, StreamReporter, StreamSnapshot,
     StreamSnapshotLayout, StreamUpdate,
@@ -33,6 +36,18 @@ use super::{
 use crate::config::keychain::{CaptureSuppression, SecretSlot, SecretSlotCatalog};
 use crate::data::SyncTier;
 use crate::error::AppError;
+
+#[path = "sec_endpoints.rs"]
+mod endpoints;
+#[path = "sec_mirror.rs"]
+mod mirror;
+#[path = "sec_slots.rs"]
+mod slots;
+
+pub(super) use endpoints::endpoint_lookup;
+use mirror::MirrorEntry;
+pub use mirror::SecretMirror;
+use slots::{channel_dependency, channel_id};
 
 /// 段 JSON 的 `kind`。读到别的值说明这条流的数据被投错了地方。
 const SEGMENT_KIND: &str = "secret-ops";
@@ -51,6 +66,32 @@ const MAX_SEGMENT_BYTES: usize = 900_000;
 // op 形状（契约第 7 节）
 // ---------------------------------------------------------------------------
 
+/// 同一 ID 被撤销删除或重建后，旧设备迟到的值、删除都不得覆盖新一代。
+/// 只有发生过明确删除才扩展原来的段格式。时间戳来自配置流，不依赖两条流的墙钟顺序。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ChannelRevision {
+    removed_at: Hlc,
+    active: bool,
+    /// 整渠道删除时，发送端最后确认过的该槽写入，用于离线设备一次追平删除和重建。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    previous: Option<Hlc>,
+}
+
+impl ChannelRevision {
+    fn active(removed_at: Hlc) -> Self {
+        Self {
+            removed_at,
+            active: true,
+            previous: None,
+        }
+    }
+
+    fn order(&self) -> (&Hlc, bool) {
+        (&self.removed_at, self.active)
+    }
+}
+
 /// 一条机密 op。
 ///
 /// 整段在远端是被 SK 加密的密文，所以段内明文值不过网（存储方看不到）。`setKey` / `delKey`
@@ -63,9 +104,20 @@ pub enum SecretOp {
         account: String,
         hlc: Hlc,
         value: ZeroizingString,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        route: Option<ChannelRoute>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        channel: Option<ChannelRevision>,
     },
     /// 删除一个槽位。
-    Del { account: String, hlc: Hlc },
+    Del {
+        account: String,
+        hlc: Hlc,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        route: Option<ChannelRoute>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        channel: Option<ChannelRevision>,
+    },
     /// 写入一把私钥（`blob` 是 `devices/<id>/blob/<名字>.msync` 的文件名）。
     SetKey {
         key_id: String,
@@ -110,6 +162,10 @@ impl ZeroizingString {
 }
 
 impl SecretOp {
+    fn retires_channel(&self) -> bool {
+        matches!(self, Self::Del { channel: Some(revision), .. } if !revision.active)
+    }
+
     pub fn hlc(&self) -> &Hlc {
         match self {
             SecretOp::Set { hlc, .. }
@@ -190,7 +246,10 @@ struct SegmentRef<'a> {
     stream: &'a str,
     kind: &'a str,
     device: &'a str,
-    ops: &'a [SecretOp],
+    ops: Vec<&'a SecretOp>,
+    /// 旧客户端忽略扩展字段。不能让它把整个渠道的退役当成单独清空在用 Key。
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    retired: Vec<&'a SecretOp>,
 }
 
 #[derive(Deserialize)]
@@ -198,6 +257,8 @@ struct SegmentIn {
     #[serde(default)]
     kind: Option<String>,
     ops: Vec<SecretOp>,
+    #[serde(default)]
+    retired: Vec<SecretOp>,
 }
 
 /// 读本流时钟。文件缺失 / 损坏 / 设备 id 变了 → 从零开始（沿用一个不属于本机的
@@ -234,183 +295,6 @@ fn save_clock(config_dir: &std::path::Path, last: &Hlc) -> Result<(), AppError> 
 }
 
 // ---------------------------------------------------------------------------
-// 镜像
-// ---------------------------------------------------------------------------
-
-/// 镜像里的一条：最后一次写入的 op（后写者赢靠 HLC）。
-#[derive(Clone, Debug, Serialize, Deserialize)]
-struct MirrorEntry {
-    hlc: Hlc,
-    /// `None` = 已删除。值只在 `Set` 时有。
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    value: Option<ZeroizingString>,
-}
-
-#[derive(Debug, Default, Serialize, Deserialize)]
-#[serde(default)]
-struct MirrorDoc {
-    /// 槽位账号 → 最后状态。
-    secrets: BTreeMap<String, MirrorEntry>,
-    /// 私钥 id → 最后状态（`meta` 与 blob 名；正文在 blob 文件里，不在镜像里）。
-    keys: BTreeMap<String, KeyMirrorEntry>,
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
-struct KeyMirrorEntry {
-    hlc: Hlc,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    meta: Option<serde_json::Value>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    blob: Option<String>,
-}
-
-/// 机密流镜像的落盘口（`sync/mirror/secrets.msync`，DK 封装）。
-pub struct SecretMirror {
-    path: PathBuf,
-    doc: MirrorDoc,
-}
-
-impl SecretMirror {
-    pub fn path(config_dir: &std::path::Path) -> PathBuf {
-        crate::data::DataSourceId::SyncState
-            .path(config_dir)
-            .join("mirror")
-            .join("secrets.msync")
-    }
-
-    /// 读镜像。**没有 DK 或文件不存在 = 空镜像**；解不开（换了设备 / DK 变了）也按空处理，
-    /// 下一轮会从远端重新学回来——丢的只是「本机不认识的那些槽位」的暂存，不是用户数据。
-    pub fn load(config_dir: &std::path::Path, dk: Option<&DataKey>) -> Self {
-        let path = Self::path(config_dir);
-        let doc = match dk {
-            Some(dk) => std::fs::read(&path)
-                .ok()
-                .and_then(|bytes| {
-                    format::open_json(dk, aad_tag::SEC_MIRROR, "", 0, &bytes)
-                        .ok()
-                        .and_then(|plain| serde_json::from_slice::<MirrorDoc>(&plain).ok())
-                })
-                .unwrap_or_default(),
-            None => MirrorDoc::default(),
-        };
-        Self { path, doc }
-    }
-
-    /// 落盘。没有 DK 就什么都不写（不能明文写下去）。
-    pub fn save(&self, dk: Option<&DataKey>) -> Result<(), AppError> {
-        let Some(dk) = dk else { return Ok(()) };
-        if self.doc.secrets.is_empty() && self.doc.keys.is_empty() {
-            // 空镜像不落盘：省得留一个「什么都没有但看起来很重要」的加密文件
-            let _ = std::fs::remove_file(&self.path);
-            return Ok(());
-        }
-        let plain = serde_json::to_vec(&self.doc)
-            .map_err(|e| AppError::Config(format!("序列化机密镜像失败：{e}")))?;
-        let bytes =
-            format::seal_json(dk, aad_tag::SEC_MIRROR, "", 0, &plain).map_err(AppError::from)?;
-        if let Some(parent) = self.path.parent() {
-            std::fs::create_dir_all(parent)
-                .map_err(|e| AppError::Config(format!("创建同步镜像目录失败：{e}")))?;
-        }
-        crate::data::atomic_write_bytes(&self.path, &bytes)
-            .map_err(|e| AppError::Config(format!("写入机密镜像失败：{e}")))
-    }
-
-    /// 合并一条 op（后写者赢）。返回镜像是否变了。
-    ///
-    /// 非 `Secret` 档的 account（`keys:master` 等 `SyncTier::Local`，设备绑定、注释原话
-    /// 「绝不进机密同步」）一律不进镜像：否则旧版本已经写进来的坏条目会一直留在本机镜像里，
-    /// 未来也还有被落地 / 转发的机会。认不出来的槽位（更新版本加的）保持原行为，留在镜像里等升级。
-    fn merge(&mut self, op: &SecretOp, catalog: &SecretSlotCatalog) -> bool {
-        if let SecretOp::Set { account, .. } | SecretOp::Del { account, .. } = op {
-            if let Some(slot) = SecretSlot::from_account(account, catalog) {
-                if slot.tier() != SyncTier::Secret {
-                    // 顺手清掉旧版本已经写进镜像的坏条目。
-                    return self.doc.secrets.remove(account).is_some();
-                }
-            }
-        }
-        match op {
-            SecretOp::Set {
-                account,
-                hlc,
-                value,
-            } => merge_entry(&mut self.doc.secrets, account, hlc, Some(value.clone())),
-            SecretOp::Del { account, hlc } => {
-                merge_entry(&mut self.doc.secrets, account, hlc, None)
-            }
-            SecretOp::SetKey {
-                key_id,
-                hlc,
-                meta,
-                blob,
-            } => merge_key(
-                &mut self.doc.keys,
-                key_id,
-                hlc,
-                Some(meta.clone()),
-                Some(blob.clone()),
-            ),
-            SecretOp::DelKey { key_id, hlc } => {
-                merge_key(&mut self.doc.keys, key_id, hlc, None, None)
-            }
-        }
-    }
-
-    fn entries(&self) -> impl Iterator<Item = (&String, &MirrorEntry)> {
-        self.doc.secrets.iter()
-    }
-
-    fn keys(&self) -> impl Iterator<Item = (&String, &KeyMirrorEntry)> {
-        self.doc.keys.iter()
-    }
-}
-
-fn merge_entry(
-    map: &mut BTreeMap<String, MirrorEntry>,
-    id: &str,
-    hlc: &Hlc,
-    value: Option<ZeroizingString>,
-) -> bool {
-    match map.get(id) {
-        Some(existing) if existing.hlc >= *hlc => false,
-        _ => {
-            map.insert(
-                id.to_string(),
-                MirrorEntry {
-                    hlc: hlc.clone(),
-                    value,
-                },
-            );
-            true
-        }
-    }
-}
-
-fn merge_key(
-    map: &mut BTreeMap<String, KeyMirrorEntry>,
-    id: &str,
-    hlc: &Hlc,
-    meta: Option<serde_json::Value>,
-    blob: Option<String>,
-) -> bool {
-    match map.get(id) {
-        Some(existing) if existing.hlc >= *hlc => false,
-        _ => {
-            map.insert(
-                id.to_string(),
-                KeyMirrorEntry {
-                    hlc: hlc.clone(),
-                    meta,
-                    blob,
-                },
-            );
-            true
-        }
-    }
-}
-
-// ---------------------------------------------------------------------------
 // 驱动
 // ---------------------------------------------------------------------------
 
@@ -428,6 +312,9 @@ pub struct SecretStreamDriver {
     key_store: Arc<dyn crate::ssh::key_store::KeyStoreAccess>,
     /// 本机当前的可枚举槽位目录（每次比对前现算）。
     catalog: SecretSlotCatalog,
+    channel_context: Option<ChannelContext>,
+    channels: ChannelBindings,
+    unpublished_channels: BTreeSet<String>,
     /// 本流的时间戳：**必须单调**。同一毫秒内发两条 op（用户导入后立刻删除）时，
     /// 只有 counter 能分出先后——恒定 `counter: 0` 会让后一条被镜像当成「不更新」丢掉。
     /// 持久化在 `sync/sec_clock.json`，重启 / 墙钟回拨后仍严格递增。
@@ -459,6 +346,9 @@ impl SecretStreamDriver {
             backend: None,
             key_store: Arc::new(crate::ssh::key_store::SystemKeyStore),
             catalog,
+            channel_context: None,
+            channels: ChannelBindings::default(),
+            unpublished_channels: BTreeSet::new(),
             clock,
             pending_ops: Vec::new(),
             reporter: None,
@@ -572,51 +462,6 @@ impl SecretStreamDriver {
         Ok((ops, updates))
     }
 
-    /// 全量比对：把本机所有可枚举槽位与基线比一遍，返回要发布的操作。
-    fn diff_against_baseline(&mut self) -> Result<Vec<SecretOp>, AppError> {
-        let baseline = SecretBaseline::load(&self.config_dir)?;
-        let mut ops = Vec::new();
-
-        for slot in SecretSlot::enumerable_slots(&self.catalog) {
-            // `keys:master` 等槽位是 `SyncTier::Local`（设备绑定，注释原话「绝不进机密同步」）：
-            // 机密流必须按分档过滤，否则会把主密钥上传并在对端覆盖，导致对端私钥全部解不开。
-            if !self.should_export_slot(&slot) {
-                continue;
-            }
-            let account = slot.account().into_owned();
-            let current = self.secrets.get(&slot)?.map(Zeroizing::new);
-            match current {
-                Some(value) => {
-                    if !baseline.matches(&account, &value) {
-                        ops.push(SecretOp::Set {
-                            account,
-                            hlc: self.now_hlc(),
-                            value: ZeroizingString(value),
-                        });
-                    }
-                }
-                None => {
-                    if baseline.knows(&account) {
-                        ops.push(SecretOp::Del {
-                            account,
-                            hlc: self.now_hlc(),
-                        });
-                    }
-                }
-            }
-        }
-        Ok(ops)
-    }
-
-    /// 保留的旧 Tavily 原槽不能被当成 Brave 的新值，也不能误发成删除。
-    /// 加入时只记录真实槽位的基线，后续同步仍可用它复核是否被本机改过。
-    fn should_export_slot(&self, slot: &SecretSlot) -> bool {
-        slot.tier() == SyncTier::Secret
-            && !(slot == &SecretSlot::WebSearchApiKey
-                && crate::config::tavily_migration::retained_source(&self.config_dir)
-                    .unwrap_or(true))
-    }
-
     fn report(&self, update: StreamUpdate) {
         if let Some(report) = &self.reporter {
             report(update);
@@ -630,7 +475,7 @@ impl SecretStreamDriver {
         ops: Vec<SecretOp>,
         keys: PendingBaseline,
     ) -> Result<Vec<Vec<u8>>, AppError> {
-        let mut segments = Vec::new();
+        let mut segments = Zeroizing::new(Vec::<Vec<u8>>::new());
         let mut start = 0;
         let mut batch_len = 0;
         for (index, op) in ops.iter().enumerate() {
@@ -649,16 +494,18 @@ impl SecretStreamDriver {
         }
         self.pending_ops = ops;
         self.pending_key_baseline = keys;
-        Ok(segments)
+        Ok(std::mem::take(&mut *segments))
     }
 
     fn encode_one(&self, ops: &[SecretOp]) -> Result<Vec<u8>, AppError> {
+        let (retired, ops) = ops.iter().partition(|op| op.retires_channel());
         serde_json::to_vec(&SegmentRef {
             format: 1,
             stream: STREAM_KEY,
             kind: SEGMENT_KIND,
             device: &self.device,
             ops,
+            retired,
         })
         .map_err(|e| AppError::Config(format!("序列化机密段失败：{e}")))
     }
@@ -682,8 +529,15 @@ impl SecretStreamDriver {
                         continue;
                     }
                     self.report(StreamUpdate::Phase(SyncPhase::Downloading));
+                    // 正文按上传设备分目录并认证。老版在同步身份就绪前写入的空设备名
+                    // 只对应原先的固定空目录；其它远端设备名必须先通过路径校验。
+                    let sender = entry.hlc.device.as_str();
+                    if !sender.is_empty() && !crate::sync::core::format::is_valid_device_id(sender)
+                    {
+                        return Err(AppError::Config("同步私钥的来源设备编号无效".into()));
+                    }
                     let Some(bytes) =
-                        crate::sync::blob::download_blob(&backend, &dk, &self.device, blob).await?
+                        crate::sync::blob::download_blob(&backend, &dk, sender, blob).await?
                     else {
                         log::warn!("同步：私钥 {key_id} 的正文在对端已经没有了，跳过");
                         continue;
@@ -720,113 +574,6 @@ impl SecretStreamDriver {
         }
         Ok(landed)
     }
-
-    /// 把镜像里「本机认识、且与基线不同」的项落地到密钥链（含本机升级后才认识的槽位）。
-    ///
-    /// 只在实际写入时抑制广播，避免把用户同时修改的 Key 也静音。
-    fn land_mirror(
-        &self,
-        mirror: &SecretMirror,
-        settings_ready: bool,
-    ) -> Result<Vec<String>, AppError> {
-        let mut baseline = SecretBaseline::load(&self.config_dir)?;
-        let mut landed = Vec::new();
-
-        let result = self.apply_slots(mirror, settings_ready, &mut baseline, &mut landed);
-        if !landed.is_empty() {
-            // 其余槽位或私钥即使失败，已写入的 Key 也已生效。先通知并保存成功部分，
-            // 下次不能把它误认为用户刚编辑过的值。
-            self.report(StreamUpdate::SecretsChanged);
-            baseline.save()?;
-        }
-        result?;
-        Ok(landed)
-    }
-
-    fn apply_slots(
-        &self,
-        mirror: &SecretMirror,
-        settings_ready: bool,
-        baseline: &mut SecretBaseline,
-        landed: &mut Vec<String>,
-    ) -> Result<(), AppError> {
-        for (account, entry) in mirror.entries() {
-            let Some(slot) = SecretSlot::from_account(account, &self.catalog) else {
-                // 本机不认识这个槽位（新版本加的 Key）：只留在加密镜像里，等本机升级认识了
-                // 再由下一次全量比对 / 落地带出来。
-                continue;
-            };
-            // `keys:master` 等槽位是 `SyncTier::Local`（设备绑定，注释原话「绝不进机密同步」）：
-            // 即使旧版本把它们写进了镜像，也不能落到本机密钥链、更不能写进基线。
-            if slot.tier() != SyncTier::Secret {
-                continue;
-            }
-            let known = baseline.knows(account);
-            match &entry.value {
-                Some(value) if baseline.matches(account, value.as_str()) => continue,
-                None if !known => {
-                    // 首次追平时可能只剩 Tavily 的删除记录。本机没有要删的 Key，
-                    // 但必须停止旧版迁移，否则下次启动会重新填回并上传。
-                    if slot == SecretSlot::TavilySearchApiKey {
-                        crate::config::tavily_migration::observe_clear(&self.config_dir)?;
-                    }
-                    continue;
-                }
-                _ => {}
-            }
-            // 地址可能还停在旧配置。新值留在加密镜像中，不动基线，下一轮即使没有
-            // 新机密段也会重新落地。删除不会把凭据发给旧地址，照常执行。
-            if !settings_ready && entry.value.is_some() && channel_id(&slot).is_some() {
-                continue;
-            }
-            // 捕获后基线为空也是明确状态。若拉取期间刚填了 Key，先留给随后
-            // 的二次捕获上传，不能让刚收到的旧值覆盖它。复核和写入之间不放行本机写者。
-            self.report(StreamUpdate::Phase(SyncPhase::Applying));
-            let _write = crate::config::keychain::write_guard();
-            let current = self.secrets.get(&slot)?.map(Zeroizing::new);
-            // 旧值仍在原槽，未记入基线时也不算本机新填的 Brave Key。
-            // 旧客户端同步回来的同一把 Key 不能反过来改变它的归属。
-            let retained = slot == SecretSlot::WebSearchApiKey
-                && crate::config::tavily_migration::retained_source(&self.config_dir)?;
-            if retained {
-                // 对端删除 Brave 也不应删掉本机仍待迁移的 Tavily 旧值。
-                let Some(remote) = &entry.value else { continue };
-                if current
-                    .as_ref()
-                    .is_some_and(|old| remote.as_str() == old.as_str())
-                {
-                    continue;
-                }
-            }
-            if (!retained || known)
-                && current
-                    .as_ref()
-                    .map_or(known, |v| !baseline.matches(account, v.as_str()))
-            {
-                continue;
-            }
-            let _suppress = CaptureSuppression::new();
-            crate::config::tavily_migration::with_key_change(&self.config_dir, &slot, || {
-                match &entry.value {
-                    Some(value) => self.secrets.set(&slot, value.as_str()),
-                    None => self.secrets.delete(&slot),
-                }
-            })?;
-            match &entry.value {
-                Some(value) => baseline.upsert(account, value.as_str()),
-                None => baseline.remove(account),
-            }
-            landed.push(account.clone());
-        }
-        Ok(())
-    }
-}
-
-fn channel_id(slot: &SecretSlot) -> Option<&str> {
-    match slot {
-        SecretSlot::LlmChannel(id) | SecretSlot::LlmChannelHeaders(id) => Some(id),
-        _ => None,
-    }
 }
 
 #[async_trait]
@@ -851,48 +598,49 @@ impl StreamDriver for SecretStreamDriver {
         self.backend = Some(backend);
     }
 
+    fn set_channel_context(
+        &mut self,
+        settings: &crate::data::JsonStore<crate::config::settings::AppSettings>,
+        ledger: &super::super::ledger::Ledger,
+    ) {
+        // 工厂可能在创建同步身份之前初始化，不能用启动时的空串给后续机密标记发件方。
+        if !ledger.device_id().is_empty() && self.device != ledger.device_id() {
+            self.device = ledger.device_id().to_owned();
+            let mut clock = load_clock(&self.config_dir, &self.device);
+            if self.clock.last().ms > 0 && self.clock.last() > clock.last() {
+                clock.observe(self.clock.last(), super::super::core::wall_clock_ms());
+            }
+            self.clock = clock;
+        }
+        self.channel_context = Some(ChannelContext::new(settings, ledger));
+        self.unpublished_channels = ledger
+            .outbox
+            .iter()
+            .filter_map(channel_dependency)
+            .map(str::to_owned)
+            .collect();
+    }
+
     async fn capture(&mut self) -> Result<Vec<Vec<u8>>, AppError> {
         if self.state.merge_pending {
             return Ok(Vec::new());
         }
-        let mut ops = self.diff_against_baseline()?;
+        let mut ops = {
+            let _guard = self.pin_channels().await;
+            self.diff_against_baseline()?
+        };
         // 私钥（T7）：与槽位一起进同一条流。
         let (key_ops, key_baseline) = self.capture_keys().await?;
         ops.extend(key_ops);
         self.stage_capture(ops, key_baseline)
     }
 
-    fn defer_unpublished_channels(
+    async fn defer_unpublished_channels(
         &mut self,
         pending_config: &[Op],
         segments: &mut Vec<Vec<u8>>,
     ) -> Result<(), AppError> {
-        let blocked: BTreeSet<_> = pending_config
-            .iter()
-            .filter(|op| op.source == "settings")
-            .filter_map(|op| super::config::channel_endpoint(&op.path))
-            .collect();
-        if blocked.is_empty() {
-            return Ok(());
-        }
-        let count = self.pending_ops.len();
-        self.pending_ops.retain(|op| {
-            let SecretOp::Set { account, .. } = op else {
-                return true;
-            };
-            let slot = SecretSlot::from_account(account, &self.catalog);
-            slot.as_ref()
-                .and_then(channel_id)
-                .is_none_or(|id| !blocked.contains(id))
-        });
-        if count != self.pending_ops.len() {
-            // 重新封包时也要从待确认操作中排除这些项，否则上传后会错误推进基线。
-            segments.zeroize();
-            let ops = std::mem::take(&mut self.pending_ops);
-            let keys = std::mem::take(&mut self.pending_key_baseline);
-            *segments = self.stage_capture(ops, keys)?;
-        }
-        Ok(())
+        self.recheck_channel_uploads(pending_config, segments).await
     }
 
     async fn ack_capture(&mut self) -> Result<(), AppError> {
@@ -904,8 +652,32 @@ impl StreamDriver for SecretStreamDriver {
         for op in std::mem::take(&mut self.pending_ops) {
             mirror.merge(&op, &self.catalog);
             match op {
-                SecretOp::Set { account, value, .. } => baseline.upsert(&account, value.as_str()),
-                SecretOp::Del { account, .. } => baseline.remove(&account),
+                SecretOp::Set {
+                    account,
+                    value,
+                    hlc,
+                    channel,
+                    route,
+                } => {
+                    self.channels
+                        .record_value(&mut baseline, &account, value.as_str());
+                    if self.channels.active.contains_key(&account) {
+                        baseline.confirm_channel(
+                            &account,
+                            channel.map(|rev| rev.removed_at),
+                            &hlc,
+                            route,
+                        );
+                    }
+                }
+                SecretOp::Del {
+                    account,
+                    hlc,
+                    channel,
+                    route,
+                } => {
+                    baseline.confirm_clear(&account, channel.map(|c| c.removed_at), &hlc, route);
+                }
                 SecretOp::SetKey { .. } | SecretOp::DelKey { .. } => {}
             }
         }
@@ -928,17 +700,36 @@ impl StreamDriver for SecretStreamDriver {
         }
         // 云端优先和合并都先记下本机现状，不提前上传私钥或给本机旧值打新时间戳。
         let mut baseline = SecretBaseline::load(&self.config_dir)?;
-        baseline.clear();
-        for slot in SecretSlot::enumerable_slots(&self.catalog) {
+        // 这份目录仅用于首次比较，绝不复用作后续捕获或落地的授权。
+        let mut catalog = self.catalog.clone();
+        let (guard, snapshot) = match &self.channel_context {
+            Some(context) => {
+                context
+                    .pin(
+                        &self.config_dir,
+                        &mut catalog,
+                        ChannelAccess::InitialSnapshot,
+                    )
+                    .await
+            }
+            None => Default::default(),
+        };
+        baseline.reset_for_join(&snapshot.clear_tokens);
+        for slot in SecretSlot::enumerable_slots(&catalog) {
             // 同捕获：`keys:master` 等 `SyncTier::Local` 槽位（设备绑定，「绝不进机密同步」）
             // 不能被记成「已同步」，否则主密钥会被当成同步内容，对端落地即覆盖本机密钥。
-            if slot.tier() != SyncTier::Secret {
+            if slot.tier() != SyncTier::Secret
+                || (self.channel_context.is_some()
+                    && channel_id(&slot).is_some()
+                    && !snapshot.active.contains_key(slot.account().as_ref()))
+            {
                 continue;
             }
             if let Some(value) = self.secrets.get(&slot)? {
-                baseline.upsert(&slot.account(), &Zeroizing::new(value));
+                snapshot.record_value(&mut baseline, &slot.account(), &Zeroizing::new(value));
             }
         }
+        drop(guard);
         for meta in self.key_store.list() {
             if let Some((_, pem)) = self.key_store.export_for_sync(&meta.id) {
                 baseline.key_upsert(&meta.id, pem.as_str());
@@ -950,27 +741,10 @@ impl StreamDriver for SecretStreamDriver {
 
     async fn export_full(&mut self) -> Result<Vec<Vec<u8>>, AppError> {
         // 首次打开机密档：把本机现有的每个 Key 全导出一遍（相当于「加入这条流」）。
-        let mut ops = Vec::new();
-        let baseline = SecretBaseline::load(&self.config_dir)?;
-        for slot in SecretSlot::enumerable_slots(&self.catalog) {
-            // `keys:master` 等槽位是 `SyncTier::Local`（设备绑定，「绝不进机密同步」）：
-            // 首次开启机密档会走这条全量导出，不过滤就会把主密钥上传，对端落地即覆盖。
-            if !self.should_export_slot(&slot) {
-                continue;
-            }
-            let account = slot.account().into_owned();
-            let Some(value) = self.secrets.get(&slot)?.map(Zeroizing::new) else {
-                continue;
-            };
-            if baseline.matches(&account, &value) {
-                continue; // 已经同步过，不重复发
-            }
-            ops.push(SecretOp::Set {
-                account,
-                hlc: self.now_hlc(),
-                value: ZeroizingString(value),
-            });
-        }
+        let mut ops = {
+            let _guard = self.pin_channels().await;
+            self.capture_slots(true)?
+        };
         // 私钥也一起全导（首次打开机密档时）。
         let (key_ops, key_baseline) = self.capture_keys().await?;
         ops.extend(key_ops);
@@ -979,7 +753,7 @@ impl StreamDriver for SecretStreamDriver {
 
     async fn apply_segment(&mut self, plain: &[u8]) -> Result<StreamApplied, AppError> {
         format::check_format(plain).map_err(AppError::from)?;
-        let seg: SegmentIn = serde_json::from_slice(plain)
+        let mut seg: SegmentIn = serde_json::from_slice(plain)
             .map_err(|e| AppError::Other(format!("机密同步段不是有效的 JSON：{e}")))?;
         if let Some(kind) = &seg.kind {
             if kind != SEGMENT_KIND {
@@ -990,6 +764,10 @@ impl StreamDriver for SecretStreamDriver {
         }
         // 看到远端的时间戳要推进本机时钟：否则「本机改一下」与「远端刚删」可能撞在同一毫秒，
         // 本机那条会排在删除之前、被镜像丢掉。
+        if !seg.retired.iter().all(SecretOp::retires_channel) {
+            return Err(AppError::Other("机密同步段的渠道退役记录无效".into()));
+        }
+        seg.ops.append(&mut seg.retired);
         self.observe_remote(&seg.ops);
         let mut mirror = SecretMirror::load(&self.config_dir, self.dk.as_ref());
         let mut changed = false;
@@ -1005,11 +783,18 @@ impl StreamDriver for SecretStreamDriver {
 
     async fn land(&mut self, settings_ready: bool) -> Result<StreamApplied, AppError> {
         let mirror = SecretMirror::load(&self.config_dir, self.dk.as_ref());
+        let guard = self.pin_channels().await;
         if self.state.merge_pending {
             // 所有对端都读完了。只让本机独有的项参加落地后的捕获，云端删除也算冲突。
             let mut baseline = SecretBaseline::load(&self.config_dir)?;
             for account in baseline.accounts() {
-                if !mirror.doc.secrets.contains_key(&account) {
+                // 上一代的镜像不与用户为重建渠道新填的凭据冲突。
+                let active = self.active_revision(&account);
+                if mirror.doc.secrets.get(&account).is_none_or(|entry| {
+                    settings_ready
+                        && entry.channel.as_ref().map(ChannelRevision::order)
+                            < active.as_ref().map(ChannelRevision::order)
+                }) {
                     baseline.remove(&account);
                 }
             }
@@ -1021,6 +806,7 @@ impl StreamDriver for SecretStreamDriver {
             baseline.save()?;
         }
         let slots = self.land_mirror(&mirror, settings_ready)?;
+        drop(guard);
         // 私钥：从 blob 拉正文，用本机主密钥重新加密后写进本机库。
         let keys = self.land_keys(&mirror).await?;
         if slots.is_empty() && !keys.is_empty() {
@@ -1054,11 +840,16 @@ pub fn sync_progress(done: usize, total: usize) -> StreamProgress {
 }
 
 #[cfg(test)]
+#[path = "sec_channel_tests.rs"]
+mod channel_tests;
+
+#[cfg(test)]
 mod tests {
+    use super::mirror::{merge_entry, merge_key, MirrorDoc};
     use super::*;
     use crate::sync::secrets::MemorySecrets;
 
-    fn catalog() -> SecretSlotCatalog {
+    pub(super) fn catalog() -> SecretSlotCatalog {
         SecretSlotCatalog {
             connection_ids: vec!["c1".into()],
             channel_ids: vec!["ch1".into()],
@@ -1066,7 +857,7 @@ mod tests {
         }
     }
 
-    fn driver(dir: &std::path::Path, secrets: Arc<MemorySecrets>) -> SecretStreamDriver {
+    pub(super) fn driver(dir: &std::path::Path, secrets: Arc<MemorySecrets>) -> SecretStreamDriver {
         let secrets: Arc<dyn SyncSecretStore> = secrets;
         SecretStreamDriver::new(
             dir.to_path_buf(),
@@ -1084,6 +875,8 @@ mod tests {
         let d = driver(tmp.path(), secrets);
         let seg = d
             .encode_one(&[SecretOp::Set {
+                route: None,
+                channel: None,
                 account: "llm_channel_ch1".into(),
                 hlc: Hlc {
                     ms: 1,
@@ -1107,6 +900,8 @@ mod tests {
     fn op_round_trips_including_zeroizing_value() {
         let ops = vec![
             SecretOp::Set {
+                route: None,
+                channel: None,
                 account: "a".into(),
                 hlc: Hlc {
                     ms: 2,
@@ -1116,6 +911,8 @@ mod tests {
                 value: ZeroizingString::new("hunter2"),
             },
             SecretOp::Del {
+                route: None,
+                channel: None,
                 account: "b".into(),
                 hlc: Hlc {
                     ms: 3,
@@ -1150,6 +947,8 @@ mod tests {
     #[test]
     fn debug_output_never_prints_the_secret() {
         let op = SecretOp::Set {
+            route: None,
+            channel: None,
             account: "a".into(),
             hlc: Hlc {
                 ms: 1,
@@ -1256,18 +1055,22 @@ mod tests {
             &mut doc.secrets,
             "a",
             &h(10),
-            Some(ZeroizingString::new("v1"))
+            Some(ZeroizingString::new("v1")),
+            None,
+            None,
         ));
         // 更旧：丢弃
         assert!(!merge_entry(
             &mut doc.secrets,
             "a",
             &h(5),
-            Some(ZeroizingString::new("old"))
+            Some(ZeroizingString::new("old")),
+            None,
+            None,
         ));
         assert_eq!(doc.secrets["a"].value.as_ref().unwrap().as_str(), "v1");
         // 更新：覆盖为删除
-        assert!(merge_entry(&mut doc.secrets, "a", &h(20), None));
+        assert!(merge_entry(&mut doc.secrets, "a", &h(20), None, None, None));
         assert!(doc.secrets["a"].value.is_none());
     }
 
@@ -1280,6 +1083,8 @@ mod tests {
         let mut mirror = SecretMirror::load(tmp.path(), None);
         mirror.merge(
             &SecretOp::Set {
+                route: None,
+                channel: None,
                 account: "llm_channel_brand-new-channel".into(),
                 hlc: Hlc {
                     ms: 1,
@@ -1306,6 +1111,8 @@ mod tests {
         let mut mirror = SecretMirror::load(tmp.path(), None);
         mirror.merge(
             &SecretOp::Set {
+                route: None,
+                channel: None,
                 account: "llm_channel_ch1".into(),
                 hlc: Hlc {
                     ms: 1,
@@ -1342,6 +1149,8 @@ mod tests {
         let mut mirror = SecretMirror::load(tmp.path(), None);
         mirror.merge(
             &SecretOp::Set {
+                route: None,
+                channel: None,
                 account: slot.account().into_owned(),
                 hlc: Hlc {
                     ms: 2,
@@ -1375,6 +1184,8 @@ mod tests {
         let mut mirror = SecretMirror::load(tmp.path(), None);
         mirror.merge(
             &SecretOp::Set {
+                route: None,
+                channel: None,
                 account: slot.account().into_owned(),
                 hlc: Hlc {
                     ms: 1,
@@ -1392,6 +1203,8 @@ mod tests {
         baseline.save().unwrap();
         mirror.merge(
             &SecretOp::Set {
+                route: None,
+                channel: None,
                 account: slot.account().into_owned(),
                 hlc: Hlc {
                     ms: 2,
@@ -1447,6 +1260,8 @@ mod tests {
             // 本机从未写入目标槽，另一端上传的最终状态只有一次删除。
             let segment = d
                 .encode_one(&[SecretOp::Del {
+                    route: None,
+                    channel: None,
                     account: deleted.account().into_owned(),
                     hlc: Hlc {
                         ms: 2,
@@ -1499,6 +1314,8 @@ mod tests {
         let mut mirror = SecretMirror::load(tmp.path(), None);
         mirror.merge(
             &SecretOp::Set {
+                route: None,
+                channel: None,
                 account: slot.account().into_owned(),
                 hlc: Hlc {
                     ms: 2,
@@ -1534,10 +1351,15 @@ mod tests {
         let ops = d.diff_against_baseline().unwrap();
         assert!(ops.is_empty(), "值没变就不该再发");
 
-        // 删掉这个 Key：应报一条 del
+        // 仅系统槽位消失，不得将它解释成用户已明确清空。
         secrets
             .delete(&SecretSlot::LlmChannel("ch1".into()))
             .unwrap();
+        let ops = d.diff_against_baseline().unwrap();
+        assert!(ops.is_empty());
+        d.channels
+            .clear_tokens
+            .insert("llm_channel_ch1".into(), uuid::Uuid::new_v4());
         let ops = d.diff_against_baseline().unwrap();
         assert_eq!(ops.len(), 1);
         assert!(matches!(&ops[0], SecretOp::Del { account, .. } if account == "llm_channel_ch1"));
@@ -1590,6 +1412,8 @@ mod tests {
         mirror.doc.secrets.insert(
             "keys:master".into(),
             MirrorEntry {
+                route: None,
+                channel: None,
                 hlc: Hlc {
                     ms: 9,
                     counter: 0,
@@ -1601,6 +1425,8 @@ mod tests {
         mirror.doc.secrets.insert(
             "web_search_api_key".into(),
             MirrorEntry {
+                route: None,
+                channel: None,
                 hlc: Hlc {
                     ms: 9,
                     counter: 0,
@@ -1642,6 +1468,8 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let mut mirror = SecretMirror::load(tmp.path(), None);
         let local_op = SecretOp::Set {
+            route: None,
+            channel: None,
             account: "keys:master".into(),
             hlc: Hlc {
                 ms: 1,
@@ -1654,6 +1482,8 @@ mod tests {
         assert_eq!(mirror.entries().count(), 0, "Local 槽位不得进镜像");
 
         let unknown_op = SecretOp::Set {
+            route: None,
+            channel: None,
             account: "llm_channel_brand-new-channel".into(),
             hlc: Hlc {
                 ms: 1,
@@ -1669,6 +1499,8 @@ mod tests {
         mirror.doc.secrets.insert(
             "keys:master".into(),
             MirrorEntry {
+                route: None,
+                channel: None,
                 hlc: Hlc {
                     ms: 2,
                     counter: 0,

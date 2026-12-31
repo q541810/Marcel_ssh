@@ -1293,17 +1293,32 @@ impl AppSettings {
     pub(crate) fn load_with_search_migration(
         path: &std::path::Path,
     ) -> Result<(Self, bool), crate::error::AppError> {
+        Self::load_for_startup(path).map(|(settings, search, _)| (settings, search))
+    }
+
+    /// 同一次本机读取确认旧搜索与旧模型的来源。缺文件、空文件及省略 llmConfig
+    /// 时会补默认配置，但只有原文显式存在的旧配置才能发起密钥迁移。
+    pub(crate) fn load_for_startup(
+        path: &std::path::Path,
+    ) -> Result<(Self, bool, bool), crate::error::AppError> {
         // 与 `load_parsed` 同一套读取/解析语义，但原文只读一次（迁移判定还要
         // 用它判「字段是否显式存在」，原来为这一步把整个文件重读一遍）。
         if !path.exists() {
-            return Ok((Self::default(), false));
+            return Ok((Self::default(), false, false));
         }
-        let raw = std::fs::read_to_string(path)
-            .map_err(|e| crate::error::AppError::Config(format!("读取配置文件失败: {}", e)))?;
+        let raw = zeroize::Zeroizing::new(
+            std::fs::read_to_string(path)
+                .map_err(|e| crate::error::AppError::Config(format!("读取配置文件失败: {}", e)))?,
+        );
         if raw.trim().is_empty() {
-            return Ok((Self::default(), false));
+            return Ok((Self::default(), false, false));
         }
-        Self::parse_with_search_migration(&raw)
+        let (settings, search) = Self::parse_with_search_migration(&raw)?;
+        // 只取顶层键，值由上面的类型化解析校验，避免额外复制敏感内容。
+        let legacy_llm = settings.llm_config.is_some()
+            && serde_json::from_str::<HashMap<String, serde::de::IgnoredAny>>(&raw)
+                .is_ok_and(|fields| fields.contains_key("llmConfig"));
+        Ok((settings, search, legacy_llm))
     }
 }
 
@@ -1337,6 +1352,41 @@ impl AppSettings {
 mod tests {
     use super::*;
     use std::collections::BTreeMap;
+
+    #[test]
+    fn startup_requires_an_explicit_local_llm_config_to_claim_legacy_credentials() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = AppSettings::default_file(dir.path());
+        assert!(!AppSettings::load_for_startup(&path).unwrap().2);
+        for raw in [
+            "",
+            "   ",
+            "{}",
+            r#"{"llmConfig":null}"#,
+            r#"{"other":{"llmConfig":{"model":"ignored"}}}"#,
+        ] {
+            std::fs::write(&path, raw).unwrap();
+            let (mut settings, _, explicit) = AppSettings::load_for_startup(&path).unwrap();
+            assert!(!explicit);
+            let (_, target) =
+                crate::llm::registry::migrate_startup_settings(&mut settings, explicit);
+            assert!(target.is_none());
+        }
+        std::fs::write(&path, r#"{"llmConfig":{}"#).unwrap();
+        assert!(AppSettings::load_for_startup(&path).is_err());
+
+        std::fs::write(
+            &path,
+            r#"{"llmConfig":{"model":"old"},"experimentalSettings":{"webSearchApiProvider":"tavily"}}"#,
+        )
+        .unwrap();
+        let (mut settings, search, explicit) = AppSettings::load_for_startup(&path).unwrap();
+        assert!(search && explicit);
+        let (_, target) = crate::llm::registry::migrate_startup_settings(&mut settings, explicit);
+        assert_eq!(target.as_ref(), Some(&settings.llm_registry.channels[0].id));
+        std::fs::write(&path, serde_json::to_vec(&settings).unwrap()).unwrap();
+        assert!(!AppSettings::load_for_startup(&path).unwrap().2);
+    }
 
     #[test]
     fn mcp_memory_access_defaults_are_compatible_with_existing_settings() {

@@ -423,6 +423,7 @@ async fn eval_state(
         sysopen_watchers: Default::default(),
         sysopen_active_paths: Default::default(),
         settings_warning: Arc::new(RwLock::new(None)),
+        channel_credentials_pending: Default::default(),
         multi_host_targets: Default::default(),
         agent_transfer_mutex: Default::default(),
         agent_transfer_by_task: Default::default(),

@@ -4,8 +4,9 @@ import { RECOMMENDED_FIELD_LABELS, type RecommendedField } from '@/lib/modelCata
 import { ChevronDown, ChevronUp, Loader2 } from 'lucide-react';
 import { useSettingsStore } from '@/stores/settingsStore';
 import type { AgentModeSettings, ApiProtocol, ChannelConfig, LlmRegistry, ModelEntry, NetPolicy, SubagentModelChoice } from '@/lib/types';
-import ChannelFields, { PluginChannelSummary } from '@/components/settings/ChannelFields';
-import { useChannelEditor } from '@/components/settings/useChannelEditor';
+import ChannelFields, { ChannelCredentialSummary, PluginChannelSummary } from '@/components/settings/ChannelFields';
+import { ChannelCredentialsNotice } from '@/components/settings/ChannelCredentialsNotice';
+import { channelEditActions, useChannelEditor, type ChannelEditActions } from '@/components/settings/useChannelEditor';
 import { useChannelModelList } from '@/components/settings/useChannelModelList';
 import { pluginChannelStatus, useModelPlugins } from '@/lib/useModelPlugins';
 import Toggle from '@/components/ui/Toggle';
@@ -18,9 +19,7 @@ import {
   modelFullLabel,
   createModel,
   emptyRegistry,
-  removeChannel,
   duplicateModelName,
-  mergeChannelModels,
   modelOptionsByChannel,
   candidateRowModelLabel,
   shiftChannel,
@@ -444,16 +443,17 @@ function MobileChannelEditorSheet({
   registry: LlmRegistry;
   hasKey: boolean;
   /** 保存渠道 + 该渠道的模型列表（本地草稿，一次性提交，避免孤儿模型）。 */
-  onSaveChannel: (channel: ChannelConfig, models: ModelEntry[]) => void;
-  onDeleteChannel: (channel: ChannelConfig) => void;
+  onSaveChannel: ChannelEditActions['onSave'];
+  onDeleteChannel: Required<ChannelEditActions>['onDelete'];
 }) {
-  const editor = useChannelEditor({ open, channel, registry, hasKey, onSave: onSaveChannel, onClose });
+  const editor = useChannelEditor({ open, channel, registry, hasKey, onSave: onSaveChannel, onDelete: onDeleteChannel, onClose });
   const {
     draft, draftChannelId, setLocalModels, modelEditor, setModelEditor,
     fetchOpen, setFetchOpen, canFetch, error, isNew, pluginMode,
-    confirmDelete, setConfirmDelete, handleSave,
+    confirmDelete, handleDelete, handleSave, saving,
   } = editor;
   const { models, apiProtocol } = draft;
+  const notice = error ?? editor.deleteNotice;
   const {
     loading: fetchLoading, error: fetchError, models: fetchedModels, filtered, retry,
     filter: fetchFilter, setFilter: setFetchFilter, fetchingLabel, emptyLabel,
@@ -467,8 +467,8 @@ function MobileChannelEditorSheet({
   };
 
   return (
-    <MobileSheet open={open} onClose={onClose} title={isNew ? '添加渠道' : `编辑渠道`}>
-      <div className="space-y-3 px-4 pb-4">
+    <MobileSheet open={open} onClose={onClose} dismissible={!saving} title={isNew ? '添加渠道' : `编辑渠道`}>
+      <fieldset disabled={saving} className="min-w-0 space-y-3 px-4 pb-4">
         <ChannelFields editor={editor} Picker={MobileSelect} mobile />
 
         {/* 模型列表 */}
@@ -529,20 +529,13 @@ function MobileChannelEditorSheet({
           )}
         </div>
 
-        {error && <p className="text-body text-red-400">{error}</p>}
+        {notice && <p role="alert" className="text-body text-red-400">{notice}</p>}
 
         <div className="flex gap-2 pt-1">
           {!isNew && (
             <button
               type="button"
-              onClick={() => {
-                if (!confirmDelete) {
-                  setConfirmDelete(true);
-                  return;
-                }
-                if (channel) onDeleteChannel(channel);
-                onClose();
-              }}
+              onClick={handleDelete}
               className="flex-shrink-0 rounded-lg bg-red-900/40 px-4 py-2.5 text-body text-red-300 active:bg-red-900/60"
             >
               {confirmDelete ? '确认删除渠道？' : '删除渠道'}
@@ -551,13 +544,13 @@ function MobileChannelEditorSheet({
           <button
             type="button"
             onClick={handleSave}
-            disabled={isNew && pluginMode && !canFetch}
+            disabled={saving || (isNew && pluginMode && !canFetch)}
             className="flex-1 rounded-lg bg-indigo-600 px-4 py-2.5 text-body font-medium text-white active:bg-indigo-500 disabled:opacity-40"
           >
-            保存渠道
+            {saving ? '正在保存…' : '保存渠道'}
           </button>
         </div>
-      </div>
+      </fieldset>
 
       {/* 模型编辑（key 强制重挂载，重置表单为 initial/preset） */}
       <MobileModelEditorSheet
@@ -705,10 +698,7 @@ export function MobileModelSection() {
     updateRegistry({ ...registry, netPolicy: { ...netPolicy, ...patch } });
   };
 
-  const handleChannelSave = (channel: ChannelConfig, channelModels: ModelEntry[]) => {
-    // 本渠道模型整体替换为草稿 + 按 id 去重 + 槽位/最近使用清理（桌面/移动端共用）
-    updateRegistry(mergeChannelModels(registry, channel, channelModels));
-  };
+  const { onSave, onDelete } = channelEditActions(registry, update);
 
   return (
     <div className="flex flex-col gap-2">
@@ -951,6 +941,7 @@ export function MobileModelSection() {
           </button>
         </div>
 
+        <ChannelCredentialsNotice />
         {registry.channels.length === 0 ? (
           <p className="py-4 text-center text-body text-fg-tertiary">
             还没有渠道，点击「添加渠道」接入第一个模型服务
@@ -992,7 +983,7 @@ export function MobileModelSection() {
                             {ch.baseUrl || <span className="text-amber-500/80">未填写 Base URL</span>}
                           </div>
                           <div className="mt-0.5 text-caption text-fg-disabled">
-                            {models.length} 个模型 · {hasKey ? '已配置密钥' : '未配置密钥'}
+                            {models.length} 个模型 · <ChannelCredentialSummary id={ch.id} hasKey={hasKey} />
                           </div>
                         </>
                       )}
@@ -1070,8 +1061,8 @@ export function MobileModelSection() {
         channel={channelEditor.channel}
         registry={registry}
         hasKey={channelEditor.channel ? (channelKeyStatus[channelEditor.channel.id] ?? false) : false}
-        onSaveChannel={handleChannelSave}
-        onDeleteChannel={(ch) => updateRegistry(removeChannel(registry, ch.id))}
+        onSaveChannel={onSave}
+        onDeleteChannel={onDelete}
       />
     </div>
   );

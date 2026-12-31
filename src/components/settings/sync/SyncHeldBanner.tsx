@@ -2,7 +2,7 @@ import { useState } from 'react';
 import { TriangleAlert } from 'lucide-react';
 import { useSyncStore } from '@/stores/syncStore';
 import { getErrorMessage } from '@/lib/errors';
-import { describeHeld } from '@/lib/syncModel';
+import { describeHeld, hasHeldChannels } from '@/lib/syncModel';
 import type { SyncStatus } from '@/lib/types';
 import { SyncButton, type SyncVariant } from './syncUi';
 
@@ -43,8 +43,9 @@ export function SyncHeldBanner({ variant, held }: { variant: SyncVariant; held: 
         <div className="min-w-0 flex-1">
           <p className="text-body font-medium text-amber-100">{summary}，确认同步到其它设备？</p>
           <p className="mt-1 text-meta leading-relaxed text-amber-100/70">
-            这么多删除通常是误操作，所以先扣下了。「同步删除」会让其它设备也删掉这些内容；
-            「撤销删除」会从云端把它们恢复到这台设备。
+            {hasHeldChannels(held)
+              ? '「同步删除」会一并清除其他设备上这些渠道的密钥和自定义请求头，即使没有开启机密同步。如果你没有删除这些渠道，请选「撤销删除」。'
+              : '「同步删除」会让其他设备也删掉这些内容。「撤销删除」会从云端把它们恢复到这台设备。'}
           </p>
           <div className="mt-3 flex flex-wrap gap-2">
             <SyncButton

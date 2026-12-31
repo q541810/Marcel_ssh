@@ -1,7 +1,7 @@
 import { useState, useMemo } from 'react';
 import { ChevronUp, ChevronDown } from 'lucide-react';
 import { useSettingsStore } from '@/stores/settingsStore';
-import type { AgentModeSettings, ChannelConfig, LlmRegistry, ModelEntry, ModelSlots, NetPolicy, SubagentModelChoice } from '@/lib/types';
+import type { AgentModeSettings, ChannelConfig, LlmRegistry, ModelSlots, NetPolicy, SubagentModelChoice } from '@/lib/types';
 import Select, { type SelectGroup } from '@/components/ui/Select';
 import Button from '@/components/ui/Button';
 import Toggle from '@/components/ui/Toggle';
@@ -10,14 +10,14 @@ import { ValidatedInput } from './ValidatedInput';
 import { useSettingsActions } from '@/hooks/SettingsActionsContext';
 import { contextWindowHint } from '@/lib/contextWindowHints';
 import ChannelEditModal from './ChannelEditModal';
-import { PluginChannelSummary } from './ChannelFields';
+import { ChannelCredentialsNotice } from './ChannelCredentialsNotice';
+import { channelEditActions } from './useChannelEditor';
+import { ChannelCredentialSummary, PluginChannelSummary } from './ChannelFields';
 import { pluginChannelStatus, useModelPlugins } from '@/lib/useModelPlugins';
 import { validateRetryHttpStatuses } from '@/lib/llmParams';
 import {
   modelsOfChannel,
-  removeChannel,
   modelOptionsByChannel,
-  mergeChannelModels,
   candidateRowModelLabel,
   emptyRegistry,
   shiftChannel,
@@ -34,8 +34,9 @@ function modelOptions(registry: LlmRegistry): SelectGroup[] {
 }
 
 export function ModelServiceSection() {
-  const { settings, update } = useSettingsActions();
+  const { settings, update, channelEdits, saving } = useSettingsActions();
   const channelKeyStatus = useSettingsStore((s) => s.channelKeyStatus);
+  const stored = useSettingsStore((s) => s.settings.llmRegistry);
 
   // llmRegistry.ts 的权威 emptyRegistry（不再手抄第 4 份空注册表字面量）
   const registry: LlmRegistry = settings.llmRegistry ?? emptyRegistry();
@@ -134,19 +135,15 @@ export function ModelServiceSection() {
     ];
   };
 
-  const handleChannelSave = (channel: ChannelConfig, channelModels: ModelEntry[]) => {
-    // 本渠道模型整体替换为草稿 + 按 id 去重 + 槽位/最近使用清理（桌面/移动端共用）
-    updateRegistry(mergeChannelModels(registry, channel, channelModels));
+  const pendingFor = (id?: string) => {
+    const edit = channelEdits?.find((item) => item.channelId === id);
+    return edit && !('removed' in edit) ? edit : undefined;
   };
 
   // 「添加候选」三态的判定基底：有启用渠道下的可用模型，才有资格谈占用/满员。
   const hasEnabledChannelModels = registry.channels.some(
     (ch) => ch.enabled && modelsOfChannel(registry, ch.id).length > 0,
   );
-
-  const handleDeleteChannel = (channel: ChannelConfig) => {
-    updateRegistry(removeChannel(registry, channel.id));
-  };
 
   return (
     <Card id="settings-llm" title="模型服务" description="管理多渠道接入与模型，并绑定审核 / 摘要等辅助场景模型">
@@ -356,11 +353,12 @@ export function ModelServiceSection() {
               直接连接模型服务或使用本机插件
             </div>
           </div>
-          <Button size="sm" onClick={() => setChannelEditor({ open: true })}>
+          <Button size="sm" disabled={saving} onClick={() => setChannelEditor({ open: true })}>
             + 添加渠道
           </Button>
         </div>
 
+        <ChannelCredentialsNotice />
         {registry.channels.length === 0 ? (
           <div className="rounded-xl border border-dashed border-edge-subtle py-8 text-center">
             <p className="text-body text-fg-tertiary">还没有渠道。点击「添加渠道」接入第一个模型服务。</p>
@@ -372,6 +370,7 @@ export function ModelServiceSection() {
               const models = modelsOfChannel(registry, ch.id);
               const plugin = isPluginChannel(ch) ? pluginChannelStatus(ch, catalog) : null;
               const hasKey = !plugin && (channelKeyStatus[ch.id] ?? !!ch.apiKey);
+              const pending = pendingFor(ch.id);
               const isFirst = idx === 0;
               const isLast = idx === registry.channels.length - 1;
               return (
@@ -420,13 +419,14 @@ export function ModelServiceSection() {
                           {ch.baseUrl || <span className="text-amber-500/80">未填写 Base URL</span>}
                         </div>
                         <div className="text-caption text-fg-disabled mt-1">
-                          {models.length} 个模型 · {hasKey ? '已配置密钥' : '未配置密钥'}
+                          {models.length} 个模型 · <ChannelCredentialSummary id={ch.id} hasKey={hasKey} pending={pending} />
                         </div>
                       </>
                     )}
                   </div>
                   <button
                     type="button"
+                    disabled={saving}
                     onClick={() => setChannelEditor({ open: true, channel: ch })}
                     className="px-3 py-2 rounded-lg text-meta text-fg-secondary bg-fill hover:bg-fill-strong transition-colors flex-shrink-0"
                   >
@@ -445,8 +445,9 @@ export function ModelServiceSection() {
         channel={channelEditor.channel}
         registry={registry}
         channelHasKey={channelEditor.channel ? (channelKeyStatus[channelEditor.channel.id] ?? false) : false}
-        onSave={handleChannelSave}
-        onDelete={handleDeleteChannel}
+        pending={pendingFor(channelEditor.channel?.id)}
+        persisted={stored?.channels.some((ch) => ch.id === channelEditor.channel?.id) ?? false}
+        {...channelEditActions(registry, update)}
       />
     </Card>
   );

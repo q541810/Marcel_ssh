@@ -6,11 +6,14 @@
 //! （id 是各设备共用的），把本机那条删掉，并把对它的引用改写成云端的 id。
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::ops::Bound;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use super::core::{Path, Seg};
+use super::core::path::{split_platform_prefix, PrefixKind};
+use super::core::{flatten_scoped, IdMapRegistry, Path, Platform, ScopeRules, Seg};
+use super::docedit;
 use super::store::PersistedState;
 use crate::config::connections::SavedConnection;
 use crate::ssh::known_hosts::KnownHostEntry;
@@ -200,6 +203,52 @@ pub fn record_connection_aliases(state: &mut PersistedState, pairs: &[(String, S
         changed += 1;
     }
     changed
+}
+
+/// 「以云端为准」加入：把文档里云端没有的 id 元素（连接、快捷指令、skill……含嵌套的，如渠道下的模型）
+/// 整条删掉，返回删了几条。
+///
+/// 云端这个源没有任何可见内容（云端从没上传过它）时什么都不动：没有可跟随的东西，就不该清空本机。
+/// 只处理共享叶子（不带平台前缀）里的元素；平台分开存的内容不在「跟随云端」的范围里。
+pub(super) fn prune_local_only(
+    doc: &mut Value,
+    visible: &BTreeMap<Path, Value>,
+    rules: &ScopeRules,
+    platform: Platform,
+    idmaps: &mut IdMapRegistry,
+) -> usize {
+    if visible.is_empty() {
+        return 0;
+    }
+    let flat = flatten_scoped(doc, rules, platform, idmaps);
+    let mut prefixes: BTreeSet<Path> = BTreeSet::new();
+    for path in flat.keys() {
+        if !matches!(split_platform_prefix(path, platform).0, PrefixKind::None) {
+            continue;
+        }
+        for (i, seg) in path.iter().enumerate() {
+            if matches!(seg, Seg::Id { .. }) {
+                prefixes.insert(path[..=i].to_vec());
+            }
+        }
+    }
+    // 外层先于内层：外层元素整条删了，里面的就不用再看。
+    let mut ordered: Vec<Path> = prefixes.into_iter().collect();
+    ordered.sort_by_key(|p| p.len());
+    let mut removed: Vec<Path> = Vec::new();
+    for prefix in ordered {
+        if removed.iter().any(|r| prefix.starts_with(r)) {
+            continue;
+        }
+        let in_cloud = visible
+            .range::<[Seg], _>((Bound::Included(prefix.as_slice()), Bound::Unbounded))
+            .next()
+            .is_some_and(|(k, _)| k.starts_with(&prefix));
+        if !in_cloud && docedit::remove_element(doc, &prefix) {
+            removed.push(prefix);
+        }
+    }
+    removed.len()
 }
 
 #[cfg(test)]

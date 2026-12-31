@@ -39,7 +39,6 @@ const BASELINE: readonly string[] = [
   '/src-tauri/src/ssh/manager.rs',
   '/src-tauri/src/sync/engine.rs',
   '/src-tauri/src/sync/streams/conv.rs',
-  '/src-tauri/src/sync/streams/sec.rs',
   '/src-tauri/src/updater/mod.rs',
   '/src/components/connection/ConnectionList.tsx',
   '/src/components/sftp/FileManagerPanel.tsx',

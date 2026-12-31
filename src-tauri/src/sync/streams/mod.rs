@@ -33,10 +33,14 @@ use super::storage::{RemoteEntry, StorageError};
 use super::types::{HeldSummary, JoinStrategy};
 use crate::error::AppError;
 
+mod channel_capture;
 pub mod config;
 pub mod conv;
 pub mod memory;
 pub mod sec;
+mod sec_channels;
+pub(super) use channel_capture::{check_held_channels, hold_legacy_removals};
+pub(super) use sec_channels::withdraw_held_channels;
 
 pub use super::store::{StreamName, TierSwitches};
 pub use config::ConfigStreamDriver;
@@ -318,8 +322,16 @@ pub trait StreamDriver: Send + Sync {
     /// 的 seq）始终一致。
     async fn capture(&mut self) -> Result<Vec<Vec<u8>>, AppError>;
 
-    /// 配置上传后仍有未发布的地址时，连同依赖它的凭据一起留待重试。
-    fn defer_unpublished_channels(
+    /// 配置和机密分流。每次捕获和落地前重新绑定渠道目录，不能沿用本轮开始时的旧快照。
+    fn set_channel_context(
+        &mut self,
+        _settings: &crate::data::JsonStore<crate::config::settings::AppSettings>,
+        _ledger: &super::ledger::Ledger,
+    ) {
+    }
+
+    /// 配置上传后仍有未发布的地址或删除时，连同依赖它的凭据一起留待重试。
+    async fn defer_unpublished_channels(
         &mut self,
         _pending_config: &[super::core::Op],
         _segments: &mut Vec<Vec<u8>>,

@@ -151,7 +151,7 @@ pub enum SecretSlot {
     /// 旧版单配置的 LLM API Key（账号 `llm_api_key`）。
     ///
     /// 多渠道改造后不再写入，也**不删**（兼容旧版回滚）：仍被读取的地方是旧配置迁移
-    /// （`llm::registry::migrate_legacy_settings`）与未指定渠道的旧版模型列表调用。
+    /// （`config::channel_cleanup`）。绝不用于未指定渠道的新请求。
     LegacyLlmApiKey,
     /// 某个模型渠道的 API Key（账号 `llm_channel_{渠道 id}`）。多渠道下每个渠道独立存放。
     LlmChannel(String),
@@ -293,8 +293,7 @@ impl SecretSlot {
     /// 设备绑定的主密钥、插件授权和同步自身凭据是 [`SyncTier::Local`]（永不同步）。
     pub fn tier(&self) -> SyncTier {
         match self {
-            SecretSlot::LegacyLlmApiKey
-            | SecretSlot::LlmChannel(_)
+            SecretSlot::LlmChannel(_)
             | SecretSlot::LlmChannelHeaders(_)
             | SecretSlot::WebSearchApiKey
             | SecretSlot::TavilySearchApiKey
@@ -310,8 +309,9 @@ impl SecretSlot {
             | SecretSlot::JumpPassword(_)
             | SecretSlot::JumpKeyPassphrase(_)
             | SecretSlot::SudoPassword(_) => SyncTier::Secret,
-            // 同步自己的密钥与旧版遗留：都只对这台设备有意义，绝不进机密同步。
-            SecretSlot::PluginModelKey(_)
+            // 旧单配置槽没有可验证的渠道或地址，只在本机迁移时读取。
+            SecretSlot::LegacyLlmApiKey
+            | SecretSlot::PluginModelKey(_)
             | SecretSlot::PluginAccountKey(..)
             | SecretSlot::KeyStoreMaster
             | SecretSlot::SyncDataKey
@@ -356,6 +356,14 @@ impl SecretSlot {
             SecretSlot::LegacySyncDeviceId => "旧版同步设备标识",
             SecretSlot::LegacySyncServerUrl => "旧版同步服务器地址",
         }
+    }
+
+    /// 普通渠道的两种机密。删除、重试和机密同步必须覆盖同一份清单。
+    pub fn for_channel(id: &str) -> [Self; 2] {
+        [
+            Self::LlmChannel(id.to_owned()),
+            Self::LlmChannelHeaders(id.to_owned()),
+        ]
     }
 
     /// 一个已保存连接名下的全部槽位（登录密码 / 私钥口令 / 跳板机密码 /
@@ -507,8 +515,7 @@ impl SecretSlot {
             out.extend(Self::for_connection(id));
         }
         for id in &catalog.channel_ids {
-            out.push(SecretSlot::LlmChannel(id.clone()));
-            out.push(SecretSlot::LlmChannelHeaders(id.clone()));
+            out.extend(Self::for_channel(id));
         }
         for id in &catalog.mcp_ids {
             out.push(SecretSlot::McpHeaders(id.clone()));
@@ -619,6 +626,10 @@ fn should_broadcast(slot: &SecretSlot, suppress_depth: usize) -> bool {
 fn after_write(slot: &SecretSlot, value: Option<&str>) {
     // 远端落地只抑制广播，不能跳过本机缓存更新。此处仍持有 write_guard。
     CHANNEL_KEYS.changed(slot, value);
+    if let SecretSlot::LlmChannel(id) | SecretSlot::LlmChannelHeaders(id) = slot {
+        let mut versions = CHANNEL_VERSIONS.write();
+        *versions.entry(id.clone()).or_default() += 1;
+    }
     if should_broadcast(slot, suppress_depth()) {
         publish_secret_change();
     }
@@ -736,9 +747,23 @@ struct ChannelKeys {
     keys: parking_lot::RwLock<HashMap<String, Zeroizing<String>>>,
     // 地址变化时，旧注册表快照不能用同名渠道刚换上的新 Key。
     endpoints: parking_lot::RwLock<HashMap<String, String>>,
+    paused: parking_lot::RwLock<HashMap<String, [bool; 2]>>,
+    conflicts: parking_lot::RwLock<std::collections::HashSet<String>>,
 }
 
 static CHANNEL_KEYS: LazyLock<ChannelKeys> = LazyLock::new(Default::default);
+
+// 版本仅在当前进程内使用，不从密钥推导，也不写入配置或同步。
+static CHANNEL_VERSIONS: LazyLock<parking_lot::RwLock<HashMap<String, u64>>> =
+    LazyLock::new(Default::default);
+
+pub(crate) fn channel_credential_version(id: &str) -> u64 {
+    CHANNEL_VERSIONS.read().get(id).copied().unwrap_or(0)
+}
+
+pub(super) fn restore_channel_version(id: &str, version: u64) {
+    CHANNEL_VERSIONS.write().insert(id.to_owned(), version);
+}
 
 impl ChannelKeys {
     fn take_initial(&self, id: &str, input: &mut String) {
@@ -785,7 +810,9 @@ impl ChannelKeys {
     ) {
         // 读取和回填与 set/delete 串行，不跨 await。迁移已有临时值时不覆盖。
         let _write = write_guard();
-        if self.keys.read().contains_key(id) {
+        if self.keys.read().contains_key(id)
+            || self.endpoints.read().get(id).is_some_and(String::is_empty)
+        {
             return;
         }
         if let Ok(Some(mut key)) = load(&SecretSlot::LlmChannel(id.to_owned())) {
@@ -804,7 +831,7 @@ impl ChannelKeys {
             .endpoints
             .read()
             .get(id)
-            .is_some_and(|expected| expected != url.trim())
+            .is_some_and(|expected| expected.is_empty() || expected != url.trim())
         {
             return Err(AppError::Llm("渠道地址已变更，请重试".into()));
         }
@@ -885,7 +912,7 @@ impl ChannelKeys {
     }
 }
 
-/// 地址和 Key 一起改时，系统密钥链先写，配置提交失败则恢复。敏感值不进日志或设置。
+/// 同一次提交中另一项凭据写入失败时恢复。敏感值不进日志或设置。
 pub(crate) struct ChannelKeyChange {
     id: String,
     old_url: String,
@@ -911,12 +938,78 @@ pub(crate) fn restore_channel_endpoint(change: ChannelKeyChange) -> Result<(), A
     })
 }
 
+pub(super) fn mark_channel_conflict(id: &str, ambiguous: bool) {
+    let _guard = write_guard();
+    if ambiguous {
+        CHANNEL_KEYS.conflicts.write().insert(id.to_owned());
+        CHANNEL_KEYS.keys.write().remove(id);
+    } else {
+        CHANNEL_KEYS.conflicts.write().remove(id);
+    }
+}
+
+pub(crate) fn verify_channel_owner(id: &str) -> Result<(), AppError> {
+    if CHANNEL_KEYS.conflicts.read().contains(id) {
+        return Err(AppError::Config(
+            "此渠道与另一条记录共用凭据名称，已保留原值。请核对连接和模型渠道".into(),
+        ));
+    }
+    Ok(())
+}
+
+pub(crate) fn set_channel_paused(id: &str, flags: [bool; 2]) {
+    let _write = write_guard();
+    if channel_confirmation(id) == flags {
+        return;
+    }
+    *CHANNEL_VERSIONS.write().entry(id.to_owned()).or_default() += 1;
+    if flags[0] || flags[1] {
+        CHANNEL_KEYS.paused.write().insert(id.to_owned(), flags);
+        CHANNEL_KEYS.keys.write().remove(id);
+    } else {
+        CHANNEL_KEYS.paused.write().remove(id);
+    }
+}
+
+pub(crate) fn channel_confirmation(id: &str) -> [bool; 2] {
+    CHANNEL_KEYS
+        .paused
+        .read()
+        .get(id)
+        .copied()
+        .unwrap_or_default()
+}
+
+fn ensure_channel_ready(id: &str) -> Result<(), AppError> {
+    verify_channel_owner(id)?;
+    if CHANNEL_KEYS.paused.read().contains_key(id) {
+        return Err(AppError::Config(
+            "渠道凭据待确认，已暂停使用。请在设置里核对服务地址，并按提示确认密钥和自定义请求头"
+                .into(),
+        ));
+    }
+    Ok(())
+}
+
 pub(crate) fn channel_key(id: &str, url: &str) -> Result<Option<String>, AppError> {
+    let _write = write_guard();
+    ensure_channel_ready(id)?;
     CHANNEL_KEYS.read_for_endpoint(id, url, get)
 }
 
-pub(crate) fn save_channel_key(id: &str, url: &str, value: &str) -> Result<(), AppError> {
-    CHANNEL_KEYS.save_for_endpoint(id, url, value, set)
+pub(super) fn forget_cached_key(id: &str) {
+    let _write = write_guard();
+    CHANNEL_KEYS.keys.write().remove(id);
+}
+
+/// 已提交的删除立即让运行中的旧快照失效，即使系统暂时无法删除凭据。
+pub(crate) fn retire_channel(id: &str) {
+    let _write = write_guard();
+    CHANNEL_KEYS.keys.write().remove(id);
+    CHANNEL_KEYS
+        .endpoints
+        .write()
+        .insert(id.to_owned(), String::new());
 }
 
 /// 仅改地址，沿用同一把 Key。迟到的提交不能覆盖后续已经绑定的新地址。
@@ -933,7 +1026,10 @@ pub(crate) fn has_channel_key(id: &str, url: &str) -> bool {
 }
 
 pub(crate) fn prewarm_channel_key(id: &str) {
-    CHANNEL_KEYS.prewarm(id, get);
+    let _write = write_guard();
+    if ensure_channel_ready(id).is_ok() {
+        CHANNEL_KEYS.prewarm(id, get);
+    }
 }
 
 /// 旧配置或环境变量可能自带临时 Key。仅在启动装入设置前调用，不自动持久化。
@@ -984,91 +1080,6 @@ pub fn has(slot: &SecretSlot) -> Result<bool, AppError> {
     get(slot).map(|secret| secret.map(zeroize::Zeroizing::new).is_some())
 }
 
-// ── 孤儿渠道密钥清理 ─────────────────────────────────────────────────────────
-//
-// 渠道被删（或历史 bug、中断的流程）时，`llm_channel_{id}` / `llm_channel_headers_{id}`
-// 可能留在系统密钥链里没人认领。Windows 凭据管理器对条目总数有上限（满了之后连别的软件都
-// 写不进去，报「Not enough memory resources」），所以启动时按「设置里现有的渠道」清一遍。
-//
-// 判定刻意保守：
-// - 只认账号名形如 `llm_channel_(headers_)?<UUID>` 的条目——不是 UUID 的 id（手工导入、旧版本）一律不碰；
-// - 设置为空或找不到任何与设置对应的渠道凭据时跳过。后者也可能是空配置生成的
-//   新渠道在下次启动时被读回，不能凭一份完全对不上的名单清空已有密钥；
-// - 直接删条目、不经 [`delete`]，因此不广播机密变更；对端是否跟着删由机密流自己的比对决定。
-
-/// 清掉密钥链里没有对应渠道的 `llm_channel_*` 条目，返回删掉的条数。
-///
-/// 一次成组的同步系统调用（枚举 + 逐条删除），异步上下文里放进 `spawn_blocking`。
-/// 当前平台的密钥链不支持枚举（macOS / Linux / Android）时什么也不做、返回 0。
-pub fn purge_orphan_channel_secrets(known_channel_ids: &[String]) -> Result<usize, AppError> {
-    #[cfg(any(test, target_os = "android"))]
-    {
-        let _ = known_channel_ids;
-        Ok(0)
-    }
-    #[cfg(all(not(test), not(target_os = "android")))]
-    {
-        use super::channel_cleanup::{is_uuid_like, orphan_channel_accounts};
-
-        let known: std::collections::HashSet<&str> =
-            known_channel_ids.iter().map(String::as_str).collect();
-        if known.is_empty() {
-            return Ok(0);
-        }
-        let pattern = format!(
-            r"^llm_channel_(headers_)?[0-9a-f]{{8}}-[0-9a-f]{{4}}-[0-9a-f]{{4}}-[0-9a-f]{{4}}-[0-9a-f]{{12}}\.{}$",
-            SERVICE.replace('.', r"\.")
-        );
-        let mut spec = std::collections::HashMap::new();
-        spec.insert("pattern", pattern.as_str());
-        // 默认 store 由 `keyring::Entry::new` 首次调用时装上；先造一个不落盘的条目触发它。
-        if let Err(e) = store_impl::entry(SERVICE, "orphan_purge_probe") {
-            log::debug!("密钥链初始化失败，跳过孤儿渠道密钥清理：{}", e);
-            return Ok(0);
-        }
-        let entries = match keyring_core::Entry::search(&spec) {
-            Ok(entries) => entries,
-            Err(e) => {
-                log::debug!("当前密钥链不支持枚举，跳过孤儿渠道密钥清理：{}", e);
-                return Ok(0);
-            }
-        };
-        // 枚举结果把「用户名.服务名」按最后一个点劈开，劈的位置对我们没意义：
-        // 拼回完整目标名再去掉 `.{SERVICE}` 后缀，得到账号名。
-        let suffix = format!(".{}", SERVICE);
-        let named: Vec<(String, keyring_core::Entry)> = entries
-            .into_iter()
-            .filter_map(|entry| {
-                let (service, user) = entry.get_specifiers()?;
-                let target = format!("{user}.{service}");
-                let account = target.strip_suffix(&suffix)?.to_string();
-                Some((account, entry))
-            })
-            .collect();
-        let orphans: std::collections::HashSet<&str> =
-            orphan_channel_accounts(named.iter().map(|(a, _)| a.as_str()), &known)
-                .into_iter()
-                .collect();
-        let mut removed = 0usize;
-        for (account, entry) in &named {
-            if !orphans.contains(account.as_str()) {
-                continue;
-            }
-            let _write = write_guard();
-            if entry.delete_credential().is_ok() {
-                if let Some(id) = account
-                    .strip_prefix("llm_channel_")
-                    .filter(|id| is_uuid_like(id))
-                {
-                    CHANNEL_KEYS.changed(&SecretSlot::LlmChannel(id.to_owned()), None);
-                }
-                removed += 1;
-            }
-        }
-        Ok(removed)
-    }
-}
-
 /// 前端契约里 `hasXxx` 标记所对应的固定槽位是否有值（字段名与语义不变，见
 /// `SettingsResponse` / `AppBootstrapData`）。
 ///
@@ -1077,9 +1088,6 @@ pub fn purge_orphan_channel_secrets(known_channel_ids: &[String]) -> Result<usiz
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct FeatureKeyFlags {
-    /// 旧版单配置 Key 是否还在（`SecretSlot::LegacyLlmApiKey`）。
-    #[serde(skip)]
-    pub legacy_llm_api_key: bool,
     pub has_web_search_api_key: bool,
     pub has_tavily_search_api_key: bool,
     pub has_keenable_search_api_key: bool,
@@ -1094,7 +1102,6 @@ impl FeatureKeyFlags {
     pub fn probe(config_dir: &Path) -> Self {
         let present = |slot: SecretSlot| has(&slot).unwrap_or(false);
         FeatureKeyFlags {
-            legacy_llm_api_key: present(SecretSlot::LegacyLlmApiKey),
             has_web_search_api_key: super::tavily_migration::brave_key(config_dir, get)
                 .ok()
                 .flatten()
@@ -1525,7 +1532,8 @@ mod tests {
         for slot in all_samples() {
             let local = matches!(
                 slot,
-                SecretSlot::PluginModelKey(_)
+                SecretSlot::LegacyLlmApiKey
+                    | SecretSlot::PluginModelKey(_)
                     | SecretSlot::PluginAccountKey(..)
                     | SecretSlot::KeyStoreMaster
                     | SecretSlot::SyncDataKey

@@ -203,6 +203,15 @@ pub struct PersistedState {
     pub idmaps: BTreeMap<String, IdMapRegistry>,
     /// 同步源 key → 镜像是否已落地到本机文档。缺项 = 看镜像是否非空。
     pub applied_mirror: BTreeMap<String, bool>,
+    /// 最近完整落地的渠道配置时钟。与机密无关，只用于区分新收到的删除和历史墓碑。
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub channel_clocks: BTreeMap<String, Hlc>,
+    /// 上次仍在用的渠道中，经历过删除重建的编号和该次删除时钟。与地址时钟一起恢复。
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub channel_generations: BTreeMap<String, Hlc>,
+    /// 没有这个字段的旧账本可能已经把配置丢失记成待发送的渠道删除。
+    #[serde(default)]
+    pub channel_removals_checked: bool,
     /// 同步源 key → 本机配置损坏过、要从镜像整份恢复（期间不捕获）。
     pub needs_restore: BTreeMap<String, bool>,
     pub devices: BTreeMap<String, DeviceRecord>,
@@ -234,6 +243,9 @@ impl Default for PersistedState {
             key_references_shared: false,
             idmaps: BTreeMap::new(),
             applied_mirror: BTreeMap::new(),
+            channel_clocks: BTreeMap::new(),
+            channel_generations: BTreeMap::new(),
+            channel_removals_checked: true,
             needs_restore: BTreeMap::new(),
             devices: BTreeMap::new(),
             last_sync_at: None,
@@ -364,6 +376,39 @@ impl LedgerFiles {
 
     fn baseline_file(&self, source: &str) -> PathBuf {
         self.dir.join("baseline").join(format!("{source}.json"))
+    }
+
+    pub(super) fn previous_channel_endpoints(&self) -> BTreeMap<String, String> {
+        let doc = self.read_json::<Value>(&self.baseline_file("settings"));
+        doc.as_ref()
+            .and_then(|s| s.pointer("/llmRegistry/channels"))
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(|row| {
+                Some((
+                    row.get("id")?.as_str()?.to_owned(),
+                    row.get("baseUrl")?.as_str()?.to_owned(),
+                ))
+            })
+            .collect()
+    }
+
+    /// 只在加载失败或空设置时区分新安装与已有同步设备，不读机密流或用户凭据。
+    pub(super) fn prepare_settings_recovery(&self) -> Result<bool, AppError> {
+        let Some(mut state) = self.read_json::<PersistedState>(&self.file("state.json")) else {
+            return Ok(false);
+        };
+        if !state.enabled
+            || !(self.baseline_file("settings").is_file() || self.mirror_file("settings").is_file())
+        {
+            return Ok(false);
+        }
+        // 仅启动时、同步引擎构造前调用。回写空设置前先落下标记，离线再次重启也要恢复。
+        if state.needs_restore.insert("settings".into(), true) != Some(true) {
+            self.save_state(&state)?;
+        }
+        Ok(true)
     }
 
     pub fn history_file(&self) -> PathBuf {

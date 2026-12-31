@@ -27,6 +27,7 @@ mod tests;
 use std::path::{Path, PathBuf};
 
 pub use bus::{DataChange, DataChangeBus};
+pub(crate) use json_store::CommitFailure;
 pub use json_store::{JsonStore, UpdateGuard};
 pub(crate) use persist::{atomic_write, atomic_write_bytes, JsonPersistable};
 
@@ -98,6 +99,8 @@ data_sources! {
     Settings,
     /// 主应用保存渠道和独立 MCP 进程读取渠道共用的本机空锁文件。
     ChannelSettingsLock,
+    /// 本机渠道凭据交接。仅记录明确的提交和未完成事项，不存放密钥。
+    ChannelCredentialJobs,
     /// 本机旧版搜索 Key 迁移状态及旧槽归属，不含密钥。
     TavilySearchMigration,
     /// `connections.json`：已保存的 SSH 连接。
@@ -165,6 +168,13 @@ impl DataSourceId {
                 rel_path: "channel-settings.lock",
                 kind: File,
                 describe: "模型渠道跨进程读写锁（空文件）",
+            },
+            DataSourceId::ChannelCredentialJobs => SourceSpec {
+                tier: Local,
+                base: BaseDir::Config,
+                rel_path: "channel-credentials.pending",
+                kind: File,
+                describe: "模型渠道的本机清空记录、待确认凭据与待重试操作",
             },
             DataSourceId::TavilySearchMigration => SourceSpec {
                 tier: Local,
@@ -377,6 +387,7 @@ impl DataSourceId {
             DataSourceId::McpServers => Some("mcpServers"),
             DataSourceId::KnownHosts => Some("knownHosts"),
             DataSourceId::ChannelSettingsLock
+            | DataSourceId::ChannelCredentialJobs
             | DataSourceId::PluginRegistry
             | DataSourceId::PluginCredentialsLock
             | DataSourceId::PluginArtifacts

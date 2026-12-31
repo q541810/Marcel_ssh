@@ -107,6 +107,15 @@ impl Mirror {
         self.tombstones.get(path)
     }
 
+    /// 升级时把本机尚未确认发布的删除移回待确认队列。绝不能撤回同路径的其他版本。
+    pub(in crate::sync) fn withhold_tombstone(&mut self, path: &[Seg], stamp: &Hlc) -> bool {
+        if self.tombstone(path) != Some(stamp) {
+            return false;
+        }
+        self.tombstones.remove(path);
+        true
+    }
+
     pub fn leaves(&self) -> impl Iterator<Item = (&Path, &LeafEntry)> {
         self.leaves.iter()
     }

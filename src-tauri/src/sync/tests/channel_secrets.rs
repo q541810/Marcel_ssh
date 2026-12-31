@@ -120,9 +120,12 @@ async fn incomplete_config_pull_defers_values_and_still_applies_channel_deletes(
     assert_channel(&b, OLD_URL, "old-key", Some("old-headers")).await;
 
     let id = a.settings.read().await.llm_registry.channels[0].id.clone();
-    a.secrets
-        .delete(&SecretSlot::LlmChannelHeaders(id))
-        .unwrap();
+    crate::config::channel_credentials::clear_simulated_slot(
+        &a.settings,
+        a.secrets.clone(),
+        SecretSlot::LlmChannelHeaders(id),
+    )
+    .await;
     a.sync().await;
     *probe.swallowed.lock() = None;
     probe.inner.insert(&path, b"broken");

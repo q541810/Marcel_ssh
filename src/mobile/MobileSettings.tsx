@@ -11,6 +11,7 @@ import { RiskRulesPage } from '@/components/settings/RiskRulesPage';
 import { groupSettingsPages } from '@/lib/settingsCatalog';
 import type { AppSettings } from '@/lib/types';
 import { getErrorMessage } from '@/lib/errors';
+import type { ChannelEdit } from '@/lib/channelCredentials';
 import {
   SettingsActionsProvider,
   useValidators,
@@ -134,7 +135,9 @@ export default function MobileSettings({
     if (!draft) return null;
     return {
       settings: draft,
-      update: (patch: Partial<AppSettings>) => {
+      update: (patch: Partial<AppSettings>, edits?: readonly ChannelEdit[]) => {
+        // 渠道保存失败时留在编辑器重试，未提交的机密不能进入其他设置的乐观草稿。
+        if (edits) return storeUpdate(patch, edits);
         void updateAndPersist(patch);
       },
       setPreview,
@@ -147,6 +150,7 @@ export default function MobileSettings({
   }, [
     draft,
     updateAndPersist,
+    storeUpdate,
     setPreview,
     saveError,
     validationErrors,

@@ -309,8 +309,8 @@ fn append_image_placeholders(content: &mut String, count: usize) {
 
 /// Configuration for an LLM provider.
 ///
-/// Note: `api_key` is excluded from serialization to prevent it from being
-/// written to disk. It should be stored securely in the system keychain.
+/// Credentials, including custom request headers, are omitted from serialized
+/// settings. Their persistent storage is the system keychain.
 ///
 /// **采样温度刻意不在这里**：请求体默认不带 `temperature`，交给 provider /
 /// 模型自己的默认值（未知 provider 不注入采样参数，与 ZCode 的做法一致）。
@@ -366,7 +366,7 @@ pub struct LlmConfig {
     /// **来源是密钥链**（account = `llm_channel_headers_{渠道 id}`），不落普通配置、
     /// 不进 WebView 明文回显——和 MCP 的 `SecretSlot::McpHeaders` 同一套理由：
     /// 这些头里经常带令牌。解析配置时由 `build_resolved` 读出来塞进来。
-    #[serde(default)]
+    #[serde(skip_serializing, default)]
     pub extra_headers: std::collections::BTreeMap<String, String>,
 }
 
@@ -402,15 +402,21 @@ fn default_retry_on_timeout() -> bool {
 
 impl Default for LlmConfig {
     fn default() -> Self {
+        // 单元测试与应用在编译时分开，测试不读取也不修改用户进程中的模型配置。
+        #[cfg(test)]
+        let configured = |_: &str| None::<String>;
+        #[cfg(not(test))]
+        let configured = |key: &str| std::env::var(key).ok();
+
         Self {
             provider_type: ProviderType::OpenAI,
             // API key must be provided via environment variable or keychain
             // Never hardcode API keys in source code
-            api_key: std::env::var("MARCEL_SSH_LLM_API_KEY").unwrap_or_default(),
+            api_key: configured("MARCEL_SSH_LLM_API_KEY").unwrap_or_default(),
             // Default to gpt-4, but allow override via environment
-            model: std::env::var("MARCEL_SSH_LLM_MODEL").unwrap_or_else(|_| "gpt-4".to_string()),
+            model: configured("MARCEL_SSH_LLM_MODEL").unwrap_or_else(|| "gpt-4".to_string()),
             // No default base URL - users must configure their own endpoint
-            base_url: std::env::var("MARCEL_SSH_LLM_BASE_URL").ok(),
+            base_url: configured("MARCEL_SSH_LLM_BASE_URL"),
             max_retries: 1,
             retry_delay_secs: 5.0,
             retry_http_statuses: "408, 429, 500-599".into(),
@@ -606,7 +612,7 @@ mod tests {
     }
 
     #[test]
-    fn test_llm_config_serialization_excludes_api_key() {
+    fn test_llm_config_serialization_excludes_api_key_and_headers() {
         let config = LlmConfig {
             provider_type: ProviderType::OpenAI,
             api_key: "super-secret-key-12345".to_string(),
@@ -620,7 +626,7 @@ mod tests {
             vision: false,
             extra_body: None,
             demote_non_leading_system: false,
-            extra_headers: Default::default(),
+            extra_headers: [("x-test".to_owned(), "temporary-header".to_owned())].into(),
         };
 
         // Serialize to JSON
@@ -635,12 +641,12 @@ mod tests {
             !json.contains("apiKey"),
             "apiKey field should not appear in JSON"
         );
+        assert!(!json.contains("extraHeaders"));
+        assert!(!json.contains("temporary-header"));
 
         // Verify other fields ARE present
         assert!(json.contains("gpt-4"), "Model should be in JSON");
         assert!(json.contains("openai"), "Provider type should be in JSON");
-
-        println!("Serialized JSON: {}", json);
     }
 
     #[test]
@@ -665,37 +671,11 @@ mod tests {
     }
 
     #[test]
-    fn test_llm_config_default_no_hardcoded_secrets() {
-        // Clear environment variables to test defaults
-        std::env::remove_var("MARCEL_SSH_LLM_API_KEY");
-        std::env::remove_var("MARCEL_SSH_LLM_BASE_URL");
-
+    fn test_llm_config_defaults_use_no_credentials_or_configured_endpoint() {
         let config = LlmConfig::default();
-
-        // Verify no hardcoded API key
-        assert_eq!(
-            config.api_key, "",
-            "Default config should not have hardcoded API key"
-        );
-
-        // Verify no hardcoded internal IP addresses
-        if let Some(ref base_url) = config.base_url {
-            assert!(
-                !base_url.contains("192.168."),
-                "Default base_url should not contain hardcoded internal IP"
-            );
-            assert!(
-                !base_url.contains("10."),
-                "Default base_url should not contain hardcoded internal IP"
-            );
-            assert!(
-                !base_url.contains("172.16."),
-                "Default base_url should not contain hardcoded internal IP"
-            );
-        }
-
-        // Model can have a safe default (not a secret)
-        assert!(!config.model.is_empty(), "Model should have a value");
+        assert!(config.api_key.is_empty());
+        assert!(config.base_url.is_none());
+        assert_eq!(config.model, "gpt-4");
         assert!(!config.vision, "Default vision should be false");
     }
 

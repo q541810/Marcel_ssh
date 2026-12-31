@@ -17,13 +17,13 @@
 //! 本模块负责：实体建模、解析（含 keychain 兜底）、保存前校验、旧配置迁移。
 //!
 //! 迁移策略（`migrate_legacy_settings`）：旧版单配置 `llmConfig` 在加载时
-//! 无损转换为「默认渠道 + 单模型 + 槽位绑定」，API Key 从旧 keychain 条目
-//! 搬入渠道条目；`modelApprovalModel` 字符串按模型名匹配迁移为审核槽位。
+//! 转换为「默认渠道 + 单模型 + 槽位绑定」，`modelApprovalModel` 字符串按模型名匹配
+//! 迁移为审核槽位。只有本机启动流程能在保存成功后迁移旧密钥。
 //! 迁移幂等：已存在渠道或字段已清空时不重复执行。
 
 use serde::{Deserialize, Serialize};
 
-use crate::config::keychain::{self, SecretSlot};
+use crate::config::keychain;
 use crate::config::settings::AppSettings;
 use crate::error::AppError;
 use crate::llm::error::validate_retry_conditions;
@@ -515,6 +515,8 @@ impl LlmRegistry {
         // 先核对本机插件的两项标记。这里只解析路由，安装、授权与修订由插件适配器
         // 在真正调用时复查，避免本机插件暂不可用触发辅助模型向主模型回退。
         let plugin = channel.plugin_id()?.is_some();
+        // 取 Key 和请求头期间不能切换地址，旧快照不能拼上新地址的鉴权头。
+        let _credentials_guard = (!plugin).then(keychain::write_guard);
         let api_protocol = ApiProtocol::from_config_value(&channel.api_protocol);
         // 评测等临时注册表可直接传入 Key。应用任务每次解析都取当前渠道凭据。
         let api_key = if plugin {
@@ -539,14 +541,10 @@ impl LlmRegistry {
             Default::default()
         } else {
             match keychain::get(&keychain::SecretSlot::LlmChannelHeaders(channel.id.clone())) {
-                Ok(Some(json)) => match serde_json::from_str(&json) {
+                Ok(Some(json)) => match serde_json::from_str(&zeroize::Zeroizing::new(json)) {
                     Ok(map) => map,
-                    Err(e) => {
-                        log::warn!(
-                            "渠道 \"{}\" 的自定义请求头无法解析，按无自定义头处理: {}",
-                            channel.name,
-                            e
-                        );
+                    Err(_) => {
+                        log::warn!("渠道自定义请求头无法解析，按无自定义头处理");
                         Default::default()
                     }
                 },
@@ -868,6 +866,29 @@ impl LlmRegistry {
     }
 }
 
+/// 本机启动时单独标出需要承接旧密钥的新渠道。这里不访问密钥链，调用方必须
+/// 先成功保存设置。默认值也会生成渠道，但不能用它认领旧槽位的密钥。
+pub(crate) fn migrate_startup_settings(
+    settings: &mut AppSettings,
+    explicit_legacy_llm: bool,
+) -> (bool, Option<String>) {
+    let from_legacy = explicit_legacy_llm
+        && settings.llm_config.is_some()
+        && settings.llm_registry.channels.is_empty();
+    let changed = migrate_legacy_settings(settings);
+    let target = settings
+        .llm_registry
+        .channels
+        .first()
+        .filter(|c| from_legacy && c.api_key.is_empty() && !c.is_plugin())
+        .filter(|c| {
+            url::Url::parse(&c.base_url)
+                .is_ok_and(|url| matches!(url.scheme(), "http" | "https") && url.has_host())
+        })
+        .map(|c| c.id.clone());
+    (changed, target)
+}
+
 /// 旧版单配置 → 多渠道多模型 迁移。
 ///
 /// 幂等；返回是否发生了任何改动。调用方在改动为 true 时应持久化。
@@ -875,15 +896,16 @@ impl LlmRegistry {
 /// 1. `AppSettings.llm_config`（旧单配置）→ 渠道 + 模型 + 槽位；
 /// 2. `AgentModeSettings.model_approval_model`（旧审核模型名字符串）→ 审核槽位。
 ///
-/// API Key 处理：迁移出的渠道若内存 key 为空，从旧 keychain 条目
-/// `llm_api_key` 搬运到渠道条目 `llm_channel_{id}`，不再回填设置快照。
-/// 旧 keychain 条目**保留**（兼容旧版回滚与旧版同步通道，惰性无害）。
+/// 只转换传入的数据，不读写密钥链。保存草稿和同步配置也会调用此函数。
 pub fn migrate_legacy_settings(settings: &mut AppSettings) -> bool {
     let mut changed = false;
-    let mut migrated_llm = false;
 
     // 1. 旧 llmConfig → 注册表（仅当尚无任何渠道，避免覆盖已有配置）
-    if let Some(legacy) = settings.llm_config.take() {
+    if let Some(mut legacy) = settings.llm_config.take() {
+        // 请求头只接受独立提交，旧单配置从未将它们带到新渠道。
+        for value in legacy.extra_headers.values_mut() {
+            zeroize::Zeroize::zeroize(value);
+        }
         // 旧单配置没有插件语义。不能向这样的地址迁移旧密钥，或把它改写成默认 HTTP 渠道。
         if legacy.provider_type == ProviderType::Plugin
             || legacy.base_url.as_deref().is_some_and(is_plugin_url)
@@ -931,9 +953,9 @@ pub fn migrate_legacy_settings(settings: &mut AppSettings) -> bool {
             settings.llm_registry.last_used_model_id = model_id.clone();
             settings.llm_registry.channels.push(channel);
             settings.llm_registry.models.push(model);
-            migrated_llm = true;
             log::info!("旧版 LLM 单配置已迁移为「默认渠道 + {}」", legacy.model);
         } else {
+            drop(zeroize::Zeroizing::new(legacy.api_key));
             log::warn!("检测到旧版 llmConfig 但已存在渠道配置，忽略旧配置（保持现有渠道）");
         }
         changed = true;
@@ -986,19 +1008,6 @@ pub fn migrate_legacy_settings(settings: &mut AppSettings) -> bool {
                     "旧默认模型槽位指向不存在的模型 ({}), 已清空并回落第一个模型",
                     old_default
                 );
-            }
-        }
-    }
-
-    // 4. 渠道 API Key 搬运：仅当刚迁移出旧配置且内存 key 为空
-    if migrated_llm && !settings.llm_registry.channels.is_empty() {
-        let channel_id = settings.llm_registry.channels[0].id.clone();
-        if settings.llm_registry.channels[0].api_key.is_empty() {
-            if let Ok(Some(key)) = keychain::get(&SecretSlot::LegacyLlmApiKey) {
-                let key = zeroize::Zeroizing::new(key);
-                if keychain::set(&SecretSlot::LlmChannel(channel_id.clone()), &key).is_ok() {
-                    log::info!("已从旧 keychain 条目迁移 API Key 到渠道 {}", channel_id);
-                }
             }
         }
     }
@@ -1208,6 +1217,41 @@ mod tests {
     fn validate_ok_on_sample() {
         let r = sample_registry();
         assert!(r.validate().is_ok());
+    }
+
+    #[test]
+    fn startup_only_marks_new_local_ordinary_channels_without_an_inline_key() {
+        let mut settings = AppSettings::default();
+        let (changed, target) = migrate_startup_settings(&mut settings, false);
+        assert!(changed && target.is_none());
+        assert_eq!(settings.llm_registry.channels.len(), 1);
+        assert_eq!(migrate_startup_settings(&mut settings, true), (false, None));
+
+        let mut settings = AppSettings::default();
+        let (changed, target) = migrate_startup_settings(&mut settings, true);
+        assert!(changed);
+        assert_eq!(target.as_ref(), Some(&settings.llm_registry.channels[0].id));
+        assert!(settings.llm_registry.channels[0].api_key.is_empty());
+        assert_eq!(migrate_startup_settings(&mut settings, true), (false, None));
+        settings.llm_config = Some(LlmConfig::default());
+        assert_eq!(migrate_startup_settings(&mut settings, true), (true, None));
+
+        for url in [
+            "not a url",
+            "ftp://example.invalid",
+            "https://marcel-plugin.invalid/test",
+        ] {
+            let mut settings = AppSettings::default();
+            settings.llm_config.as_mut().unwrap().base_url = Some(url.to_owned());
+            assert_eq!(migrate_startup_settings(&mut settings, true), (true, None));
+        }
+        let mut settings = AppSettings::default();
+        settings.llm_config.as_mut().unwrap().api_key = "explicit-only".into();
+        assert_eq!(migrate_startup_settings(&mut settings, true), (true, None));
+        assert_eq!(settings.llm_registry.channels[0].api_key, "explicit-only");
+        assert!(!serde_json::to_string(&settings)
+            .unwrap()
+            .contains("explicit-only"));
     }
 
     #[test]

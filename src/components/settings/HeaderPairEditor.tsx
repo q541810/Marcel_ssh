@@ -6,6 +6,8 @@ interface Props {
   pairs: HeaderPair[];
   onChange: (pairs: HeaderPair[]) => void;
   disabled?: boolean;
+  /** 中断恢复时展开核对，值默认隐藏，避免未点查看就露出自定义鉴权头。 */
+  verify?: boolean;
 }
 
 /**
@@ -14,8 +16,9 @@ interface Props {
  * 用于 OpenCode Go 这类需要客户端指纹头的服务（`user-agent`、`x-opencode-session`），
  * 以及自建网关的自定义鉴权。头最终存在系统密钥链里（不进 settings.json）。
  */
-export default function HeaderPairEditor({ pairs, onChange, disabled }: Props) {
-  const [show, setShow] = useState(false);
+export default function HeaderPairEditor({ pairs, onChange, disabled, verify = false }: Props) {
+  const [show, setShow] = useState(verify);
+  const [conceal, setConceal] = useState(verify);
   const count = pairs.filter((p) => p.name.trim()).length;
 
   const update = (i: number, patch: Partial<HeaderPair>) =>
@@ -45,6 +48,11 @@ export default function HeaderPairEditor({ pairs, onChange, disabled }: Props) {
 
       {show && (
         <div className="space-y-2 rounded-lg border border-edge-subtle bg-surface/40 p-3">
+          {verify && pairs.length > 0 && (
+            <button type="button" className="hit-area text-meta text-fg-secondary" onClick={() => setConceal(!conceal)}>
+              {conceal ? '显示请求头的值' : '隐藏请求头的值'}
+            </button>
+          )}
           <p className="text-caption leading-relaxed text-fg-tertiary">
             加密保存在系统密钥链，不写进配置文件。常用于需要客户端指纹头的服务，
             例如 <code className="text-fg-secondary">user-agent</code>、
@@ -74,7 +82,8 @@ export default function HeaderPairEditor({ pairs, onChange, disabled }: Props) {
                     }`}
                   />
                   <input
-                    type="text"
+                    type={conceal ? 'password' : 'text'}
+                    autoComplete="off"
                     value={p.value}
                     disabled={disabled}
                     onChange={(e) => update(i, { value: e.target.value })}

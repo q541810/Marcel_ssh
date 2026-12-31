@@ -4,7 +4,7 @@
 //! 1. 这份数据现在是什么样（[`SourceAdapter::read_json`]，读锁快照）；
 //! 2. 在**写者锁内**做一次「读 → 改 → 提交」（[`SourceAdapter::update`]）——引擎把「先捕获本机改动、
 //!    再落地远端改动」放在同一把锁里，是靠它保证防抖窗口里的本机修改不会被远端落地盖掉；
-//! 3. 落地后的副作用（清缓存、删密钥链孤儿条目）与来源特有的安全过滤。
+//! 3. 落地后的副作用（清缓存等）与来源特有的安全过滤。
 //!
 //! 落地一律走存储自己的写入口（`JsonStore::begin_update` + `commit`；known_hosts 走
 //! `KnownHostsStore::sync_update`），所以它们和其它写者互斥、成功后经 `DataChangeBus` 广播——
@@ -21,17 +21,47 @@ use super::core::path::unescape_key;
 use super::core::{Path, ScopeRules, Seg};
 use super::scopes;
 use super::secrets::SyncSecretStore;
+pub use crate::config::channel_credentials::{
+    ChannelOrigin, ChannelRebuilds, ChannelSync, EndpointAction, EndpointLookup, RemovalGuard,
+};
 use crate::config::connections::ConnectionStore;
 use crate::config::keychain::SecretSlot;
-use crate::data::JsonPersistable;
 use crate::config::quick_commands::QuickCommandStore;
 use crate::config::settings::AppSettings;
-use crate::data::{DataSourceId, JsonStore};
+use crate::data::JsonPersistable;
+use crate::data::{DataSourceId, JsonStore, UpdateGuard};
 use crate::error::AppError;
 use crate::mcp::manager::McpManager;
 use crate::mcp::store::McpServerStore;
 use crate::skills::store::SkillStore;
 use crate::ssh::known_hosts::KnownHostsStore;
+
+/// 拉取期间用户可能刚替换了凭据。只在遇到确认删除且槽位有值时读取一次本机基线。
+pub(super) fn pending_edit_guard(dir: &std::path::Path) -> RemovalGuard {
+    let config_dir = dir.to_owned();
+    let baseline = std::sync::OnceLock::new();
+    Arc::new(move |slot, value| {
+        let known =
+            baseline.get_or_init(|| super::secret_baseline::SecretBaseline::load(&config_dir).ok());
+        if known
+            .as_ref()
+            .is_some_and(|b| b.matches(&slot.account(), value))
+        {
+            return Ok(());
+        }
+        Err(AppError::Config(
+            "本机渠道有未确认的新凭据，已保留该渠道。请核对两端设置，确认后再删除".into(),
+        ))
+    })
+}
+
+/// 历史里的“撤销新增”只保存旧编号，无法证明当前同名渠道仍是当初那一条。
+pub(super) fn history_channel_guard() -> ChannelSync {
+    ChannelSync {
+        origin: ChannelOrigin::History,
+        ..Default::default()
+    }
+}
 
 /// 闭包形式的「在写者锁内改文档」：拿到当前文档 JSON，返回 `Some(新文档 JSON)` 就校验并提交。
 pub type UpdateFn<'a> = Box<dyn FnOnce(&Value) -> Result<Option<Value>, AppError> + Send + 'a>;
@@ -67,6 +97,13 @@ pub trait SourceAdapter: Send + Sync {
     async fn read_json(&self) -> Result<Value, AppError>;
     /// 写者锁内的「读 → 改 → 提交」。`f` 返回 `Err` 或 `None` 都不会改动任何东西。
     async fn update(&self, f: UpdateFn<'_>) -> Result<AdapterUpdate, AppError>;
+    async fn update_for_sync(
+        &self,
+        f: UpdateFn<'_>,
+        _coordination: ChannelSync,
+    ) -> Result<AdapterUpdate, AppError> {
+        self.update(f).await
+    }
     /// 落地提交成功后的副作用（照搬对应 tauri 命令里的做法）。失败只记日志。
     async fn after_apply(&self, _before: &Value, _after: &Value) {}
     /// 来源特有的落地前过滤：可以从 `affected` 里摘掉某些路径，并返回要写进同步记录的警告。
@@ -86,6 +123,7 @@ pub trait SourceAdapter: Send + Sync {
 // ---------------------------------------------------------------------------
 
 /// 能参与同步的 `JsonStore` 配置。
+#[async_trait]
 pub trait SyncDoc: JsonPersistable + Clone + Send + Sync + 'static {
     fn scope_rules() -> &'static ScopeRules;
 
@@ -93,6 +131,14 @@ pub trait SyncDoc: JsonPersistable + Clone + Send + Sync + 'static {
     ///
     /// 普通配置不能夹带渠道 Key，渠道机密由密钥链独立管理。
     fn from_sync_json(v: Value, current: &Self) -> Result<Self, AppError>;
+
+    async fn commit_synced(
+        update: UpdateGuard<'_, Self>,
+        _channel_secrets: Option<Arc<dyn SyncSecretStore>>,
+        _coordination: ChannelSync,
+    ) -> Result<bool, AppError> {
+        update.commit().await
+    }
 }
 
 /// `{"xxx": []}` 形状的配置：缺字段（或整份是 null）时补成空列表，避免因为「列表被删光后
@@ -111,7 +157,17 @@ fn from_value_with_list<T: serde::de::DeserializeOwned>(
     serde_json::from_value(v).map_err(|e| AppError::Config(format!("合并后的配置无法读取: {e}")))
 }
 
+#[async_trait]
 impl SyncDoc for AppSettings {
+    async fn commit_synced(
+        update: UpdateGuard<'_, Self>,
+        channel_secrets: Option<Arc<dyn SyncSecretStore>>,
+        coordination: ChannelSync,
+    ) -> Result<bool, AppError> {
+        let secrets = channel_secrets.ok_or_else(|| AppError::Config("缺少渠道凭据存储".into()))?;
+        crate::config::channel_credentials::synced(update, secrets, coordination).await
+    }
+
     fn scope_rules() -> &'static ScopeRules {
         &scopes::SETTINGS_RULES
     }
@@ -175,6 +231,7 @@ pub struct JsonSourceAdapter<T: SyncDoc> {
     key: &'static str,
     store: JsonStore<T>,
     post: Option<Arc<dyn PostApply>>,
+    channel_secrets: Option<Arc<dyn SyncSecretStore>>,
 }
 
 impl<T: SyncDoc> JsonSourceAdapter<T> {
@@ -182,7 +239,12 @@ impl<T: SyncDoc> JsonSourceAdapter<T> {
         let key = T::SOURCE
             .sync_key()
             .expect("参与同步的配置必须在登记表里有同步源 key");
-        Self { key, store, post }
+        Self {
+            key,
+            store,
+            post,
+            channel_secrets: None,
+        }
     }
 }
 
@@ -211,6 +273,14 @@ impl<T: SyncDoc> SourceAdapter for JsonSourceAdapter<T> {
     }
 
     async fn update(&self, f: UpdateFn<'_>) -> Result<AdapterUpdate, AppError> {
+        self.update_for_sync(f, ChannelSync::default()).await
+    }
+
+    async fn update_for_sync(
+        &self,
+        f: UpdateFn<'_>,
+        coordination: ChannelSync,
+    ) -> Result<AdapterUpdate, AppError> {
         let mut guard = self.store.begin_update().await;
         let before = to_value(guard.candidate())?;
         let Some(next_json) = f(&before)? else {
@@ -223,7 +293,8 @@ impl<T: SyncDoc> SourceAdapter for JsonSourceAdapter<T> {
         let next = T::from_sync_json(next_json, guard.candidate())?;
         let after = to_value(&next)?;
         *guard.candidate_mut() = next;
-        let committed = guard.commit().await?;
+        // 机密操作和配置提交共用写者锁；迟到的 after_apply 绝不能删除刚恢复的同名渠道。
+        let committed = T::commit_synced(guard, self.channel_secrets.clone(), coordination).await?;
         Ok(AdapterUpdate {
             committed,
             json: after,
@@ -314,42 +385,6 @@ impl PostApply for McpPostApply {
         for (id, old_cfg) in &old {
             if new.get(id) != Some(old_cfg) {
                 self.manager.clear_cache(id).await;
-            }
-        }
-    }
-}
-
-/// 设置：别的设备删了模型渠道 → 本机密钥链里那个渠道的 API Key 也清掉（同 `config_save_settings`）。
-pub struct SettingsPostApply {
-    pub secrets: Arc<dyn SyncSecretStore>,
-}
-
-#[async_trait]
-impl PostApply for SettingsPostApply {
-    async fn run(&self, before: &Value, after: &Value) {
-        let channels = |doc: &Value| -> BTreeMap<String, String> {
-            doc.pointer("/llmRegistry/channels")
-                .and_then(Value::as_array)
-                .map(|a| {
-                    a.iter()
-                        .filter_map(|e| {
-                            let id = e.get("id")?.as_str()?;
-                            let url = e.get("baseUrl").and_then(Value::as_str).unwrap_or_default();
-                            if crate::llm::registry::is_plugin_url(url) {
-                                return None;
-                            }
-                            Some((id.to_owned(), url.to_owned()))
-                        })
-                        .collect()
-                })
-                .unwrap_or_default()
-        };
-        let kept = channels(after);
-        for (id, old) in channels(before) {
-            if let Some(new) = kept.get(&id) {
-                crate::config::keychain::move_channel_endpoint(&id, &old, new);
-            } else {
-                let _ = self.secrets.delete(&SecretSlot::LlmChannel(id));
             }
         }
     }
@@ -501,13 +536,10 @@ pub fn build_adapters(
     stores: &SourceStores,
     secrets: Arc<dyn SyncSecretStore>,
 ) -> Vec<Arc<dyn SourceAdapter>> {
+    let mut settings = JsonSourceAdapter::new(stores.settings.clone(), None);
+    settings.channel_secrets = Some(secrets.clone());
     vec![
-        Arc::new(JsonSourceAdapter::new(
-            stores.settings.clone(),
-            Some(Arc::new(SettingsPostApply {
-                secrets: secrets.clone(),
-            })),
-        )),
+        Arc::new(settings),
         Arc::new(JsonSourceAdapter::new(
             stores.connections.clone(),
             Some(Arc::new(ConnectionsPostApply { secrets })),

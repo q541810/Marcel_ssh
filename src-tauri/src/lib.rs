@@ -171,6 +171,8 @@ pub struct AppState {
     /// up). Surfaced to the frontend via `config_get_settings` so it can show a
     /// notification.
     pub settings_warning: std::sync::Arc<PlRwLock<Option<String>>>,
+    /// 本机有尚未完成的删除或迁移。界面只需要知道是否还在重试。
+    pub channel_credentials_pending: std::sync::Arc<std::sync::atomic::AtomicBool>,
     /// 自动拉起的多机会话由发起任务和借用任务共同记账。所有任务及作业都
     /// 结束后断开，登记时在资源锁内检查任务状态。用户手动连接不登记。
     pub multi_host_targets: crate::child_resources::ChildResources,
@@ -197,10 +199,6 @@ impl AppState {
     /// runtime is never stalled. Settings-dependent work (keychain, llm_config
     /// backfill) runs sequentially after settings are loaded.
     pub async fn new(config_dir: PathBuf) -> Self {
-        Self::load_for_startup(config_dir).await.0
-    }
-
-    async fn load_for_startup(config_dir: PathBuf) -> (Self, bool) {
         crate::image_store::init(&config_dir);
         // 私钥库：导入的私钥加密存放在 {config_dir}/keys，与其它配置同目录
         crate::ssh::key_store::init(&config_dir);
@@ -251,7 +249,7 @@ impl AppState {
                     ConnectionStore::load_from_path(&connections_file)
                 }),
                 tokio::task::spawn_blocking(move || {
-                    AppSettings::load_with_search_migration(&settings_file)
+                    AppSettings::load_for_startup(&settings_file)
                 }),
                 // ConversationDb involves SQLite file I/O + schema migration.
                 tokio::task::spawn_blocking(move || -> ConversationDb {
@@ -325,7 +323,7 @@ impl AppState {
             }
         };
 
-        let (mut settings, legacy_tavily) = match settings_res {
+        let (mut settings, legacy_tavily, explicit_legacy_llm) = match settings_res {
             Ok(Ok(s)) => s,
             Ok(Err(e)) => {
                 log::warn!("无法加载应用设置，使用默认值：{}", e);
@@ -342,7 +340,7 @@ impl AppState {
                 };
                 append_load_warning(&mut settings_warning, msg);
                 load_failures.push(DataSourceId::Settings);
-                (AppSettings::default(), false)
+                (AppSettings::default(), false, false)
             }
             Err(join_err) => {
                 log::warn!("应用设置加载任务失败：{}", join_err);
@@ -351,7 +349,64 @@ impl AppState {
                     format!("应用设置加载任务失败: {}。当前使用默认设置。", join_err),
                 );
                 load_failures.push(DataSourceId::Settings);
-                (AppSettings::default(), false)
+                (AppSettings::default(), false, false)
+            }
+        };
+
+        // 先核对上次本机提交，再允许启动自愈重写设置，避免丢失准备记录或让默认配置授权清理。
+        let channels = config::CredentialChannels::from_settings(&settings);
+        let (recovered, restore_settings) = {
+            let dir = config_dir.clone();
+            let live = channels.clone();
+            let loaded = !load_failures.contains(&DataSourceId::Settings);
+            tokio::task::spawn_blocking(move || {
+                let restore =
+                    match sync::prepare_settings_recovery(&dir, &live, loaded, explicit_legacy_llm)
+                    {
+                        Ok(restore) => restore,
+                        Err(err) => return (Err(err), true),
+                    };
+                (
+                    config::channel_credentials::recover_at_startup(
+                        &dir,
+                        &live,
+                        loaded && !restore,
+                        || sync::previous_channel_endpoints(&dir),
+                    ),
+                    restore,
+                )
+            })
+            .await
+            .unwrap_or_else(|_| {
+                (
+                    Err(error::AppError::Config("无法核对渠道设置".into())),
+                    false,
+                )
+            })
+        };
+        if restore_settings {
+            settings.llm_config = None;
+            if !load_failures.contains(&DataSourceId::Settings) {
+                load_failures.push(DataSourceId::Settings);
+                append_load_warning(
+                    &mut settings_warning,
+                    "本机设置缺失或不完整，已暂停上传默认设置。连接同步存储后将尝试恢复。".into(),
+                );
+            }
+        }
+        let credential_state_valid = match recovered {
+            Ok(paused) => {
+                if paused {
+                    append_load_warning(&mut settings_warning, "有渠道的凭据待确认，已暂停使用和密钥同步。请在模型设置中核对服务地址，按提示确认密钥和自定义请求头。".into());
+                }
+                true
+            }
+            _ => {
+                for id in &channels.ids {
+                    config::keychain::set_channel_paused(id, [true; 2]);
+                }
+                append_load_warning(&mut settings_warning, "无法核对上次渠道保存状态。为避免误用密钥，模型渠道已暂时停用，请检查配置目录后重启。".into());
+                false
             }
         };
 
@@ -362,8 +417,8 @@ impl AppState {
         // 下面各段启动期自愈各自只改内存里的 `settings` 并记一笔「要回写」，等
         // `JsonStore` 建好后统一 `save_current()` 落一次盘（旧版是每段各写一次，
         // 终态相同）。
-        let (mut settings_needs_save, allow_channel_cleanup) =
-            migrate_startup_channels(&mut settings);
+        let (mut settings_needs_save, migrate_key) =
+            crate::llm::registry::migrate_startup_settings(&mut settings, explicit_legacy_llm);
         if settings_needs_save {
             log::info!("旧版 LLM 单配置已迁移为多渠道多模型注册表");
         }
@@ -595,9 +650,17 @@ impl AppState {
 
         // 启动期要回写的两份：设置（LLM 迁移 / 去重 / 档位归一化）与 skills（内置注入）。
         // 失败只记日志，不阻断启动（与旧版 `let _ =` / warn 的处理一致）。
-        if settings_needs_save {
-            if let Err(e) = settings_arc.save_current().await {
+        if (settings_needs_save || restore_settings) && credential_state_valid {
+            let saved = match migrate_key {
+                Some(id) => config::channel_credentials::migrate(&settings_arc, id).await,
+                None => settings_arc.save_current().await,
+            };
+            if let Err(e) = saved {
                 log::warn!("启动期设置自愈后持久化失败: {}", e);
+                append_load_warning(
+                    &mut settings_warning,
+                    "设置迁移未完成，请检查配置目录和密钥存储后重启。".into(),
+                );
             }
         }
         if skills_needs_save {
@@ -784,6 +847,7 @@ impl AppState {
             sysopen_watchers: std::sync::Arc::new(PlRwLock::new(HashMap::new())),
             sysopen_active_paths: std::sync::Arc::new(PlRwLock::new(HashMap::new())),
             settings_warning: std::sync::Arc::new(PlRwLock::new(settings_warning)),
+            channel_credentials_pending: Default::default(),
             multi_host_targets: crate::child_resources::ChildResources::new(),
             agent_transfer_mutex: std::sync::Arc::new(tokio::sync::Mutex::new(())),
             agent_transfer_by_task: crate::child_resources::ChildResources::new(),
@@ -792,15 +856,8 @@ impl AppState {
         };
 
         crate::multi_host::install_task_drain_hook(&state);
-        (state, allow_channel_cleanup)
+        state
     }
-}
-
-/// 默认设置也可能迁移出新渠道，不能凭它判断其他渠道已被删除。
-fn migrate_startup_channels(settings: &mut AppSettings) -> (bool, bool) {
-    let allow_cleanup = !settings.ordinary_channel_ids().is_empty();
-    let migrated = crate::llm::registry::migrate_legacy_settings(settings);
-    (migrated, allow_cleanup)
 }
 
 /// When a config file exists but cannot be deserialised (schema mismatch,
@@ -944,8 +1001,7 @@ pub fn run() {
                 .enable_all()
                 .build()
                 .expect("Failed to create initialization runtime");
-            let (app_state, allow_channel_cleanup) =
-                init_rt.block_on(AppState::load_for_startup(config_dir));
+            let app_state = init_rt.block_on(AppState::new(config_dir));
             drop(init_rt);
 
             // 插件只服务于本机交互入口。界面启动时按授权核对包和清单，
@@ -987,6 +1043,23 @@ pub fn run() {
                 while let Some(_) = set.join_next().await {}
             });
 
+            // 只重试本机曾明确提交的操作，不按渠道名单枚举或删除系统凭据。
+            {
+                use tauri::Emitter;
+                let state = app.state::<AppState>();
+                let pending = state.channel_credentials_pending.clone();
+                let handle = app.handle().clone();
+                tauri::async_runtime::spawn(config::channel_credentials::retry_worker(
+                    state.settings.clone(),
+                    state.data_changes.clone(),
+                    move |value| {
+                        if pending.swap(value, std::sync::atomic::Ordering::AcqRel) != value {
+                            let _ = handle.emit("channel-credentials-pending", value);
+                        }
+                    },
+                ));
+            }
+
             // Background: 异步预热系统密钥链中的各渠道 LLM API Key，不阻塞启动
             // 关键路径。解析时的兜底（registry.build_resolved）仍会在缺失时补读，
             // 预热只是优化首请求延迟。
@@ -1001,32 +1074,6 @@ pub fn run() {
                     })
                     .await;
                     log::info!("已后台异步预热各渠道 LLM API Key");
-
-                    if !allow_channel_cleanup {
-                        return;
-                    }
-                    // 预热之后顺手清孤儿：密钥链里没有对应渠道的 `llm_channel_*` 条目。
-                    // Windows 凭据管理器条目总数有上限，堆满后连新建同步都存不进密钥。
-                    // 判定细节与保守条件见 `keychain::purge_orphan_channel_secrets`。
-                    let known: Vec<String> = {
-                        let settings = settings_arc.read().await;
-                        settings
-                            .llm_registry
-                            .channels
-                            .iter()
-                            .map(|c| c.id.clone())
-                            .collect()
-                    };
-                    match tokio::task::spawn_blocking(move || {
-                        crate::config::keychain::purge_orphan_channel_secrets(&known)
-                    })
-                    .await
-                    {
-                        Ok(Ok(0)) => {}
-                        Ok(Ok(n)) => log::info!("已清理密钥链里 {} 条没有对应渠道的孤儿密钥", n),
-                        Ok(Err(e)) => log::warn!("清理孤儿渠道密钥失败：{}", e),
-                        Err(e) => log::warn!("清理孤儿渠道密钥任务失败：{}", e),
-                    }
                 });
             }
 
@@ -1257,6 +1304,7 @@ pub fn run() {
             commands::storage::device_storage_usage,
             commands::settings::config_get_settings,
             commands::settings::config_save_settings,
+            commands::settings::config_channel_credentials_pending,
             commands::settings::config_validate_custom_protected_paths,
             commands::settings::llm_list_models,
             commands::fonts::list_system_font_families,
@@ -1278,10 +1326,7 @@ pub fn run() {
             commands::quick_command::quick_command_add,
             commands::quick_command::quick_command_update,
             commands::quick_command::quick_command_delete,
-            commands::keychain::config_save_llm_channel_api_key,
-            commands::keychain::config_delete_llm_channel_api_key,
             commands::keychain::config_get_llm_channel_headers,
-            commands::keychain::config_save_llm_channel_headers,
             commands::keychain::config_save_web_search_api_key,
             commands::keychain::config_delete_web_search_api_key,
             commands::keychain::config_save_tavily_search_api_key,
@@ -1409,16 +1454,15 @@ mod config_backup_tests {
     use super::*;
 
     #[test]
-    fn fresh_or_fallback_settings_cannot_authorize_channel_cleanup() {
+    fn fresh_or_fallback_settings_cannot_authorize_channel_migration() {
         let mut settings = AppSettings::default();
         assert!(settings.llm_config.is_some());
         assert!(settings.ordinary_channel_ids().is_empty());
-        assert_eq!(migrate_startup_channels(&mut settings), (true, false));
+        assert_eq!(
+            crate::llm::registry::migrate_startup_settings(&mut settings, false),
+            (true, None)
+        );
         assert_eq!(settings.ordinary_channel_ids().len(), 1);
-
-        let mut existing = AppSettings::default();
-        existing.llm_registry.channels = settings.llm_registry.channels;
-        assert!(migrate_startup_channels(&mut existing).1);
     }
 
     /// 每个测试独立临时目录，避免互相污染。

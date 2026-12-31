@@ -177,6 +177,7 @@ fn collect(config: &Path, data: &Path, cache: &Path) -> StorageUsage {
             }
             Settings
             | ChannelSettingsLock
+            | ChannelCredentialJobs
             | TavilySearchMigration
             | Connections
             | QuickCommands

@@ -25,6 +25,14 @@ const DOCS = import.meta.glob(
 
 const STALE_PHRASES: { pattern: RegExp; current: string }[] = [
   {
+    pattern: /purge_orphan_channel_secrets|孤儿渠道密钥启动时清理|预热渠道 Key 之后调用|config_(?:save|delete)_llm_channel_(?:api_key|headers)/,
+    current: '渠道凭据与设置一起提交。启动核对已保存的地址和未完成的操作，不枚举或按渠道名单猜测删除。',
+  },
+  {
+    pattern: /对话和机密不受影响，之后打开那两档时再选/,
+    current: '以云端为准时，被删除的连接密码、渠道密钥和自定义请求头会一并清理。',
+  },
+  {
     pattern: /点击左上角 \+ 新建会话/,
     current: '电脑点助手顶部的「+」新建会话，手机点「新对话」。',
   },

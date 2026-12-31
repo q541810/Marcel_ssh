@@ -66,7 +66,7 @@ export function describeSyncStatus(
       return {
         tone: 'warn',
         title: '等待你确认',
-        detail: '本机刚刚删除了不少内容。确认之前不会同步给其它设备。',
+        detail: '有删除操作等待核对，确认之前不会同步给其他设备。',
       };
     default: {
       const when = status.lastSyncAt ? relativeTime(status.lastSyncAt, now) : '';
@@ -142,6 +142,7 @@ export function syncSourceLabel(source: string): string {
 /** 「删除了 3 个连接」里的量词。 */
 const HELD_UNITS: Record<string, string> = {
   settings: '项设置',
+  modelChannels: '个模型渠道',
   connections: '个连接',
   quickCommands: '条快捷命令',
   skills: '个技能',
@@ -158,7 +159,12 @@ export function describeHeld(held: SyncStatus['held']): string | null {
     .filter((h) => h.count > 0)
     .map((h) => `${h.count} ${HELD_UNITS[h.source] ?? `项${syncSourceLabel(h.source)}`}`);
   if (parts.length === 0) return null;
+  if (hasHeldChannels(held)) return `有 ${parts.join('、')}待删除`;
   return `本机一次删除了 ${parts.join('、')}`;
+}
+
+export function hasHeldChannels(held: SyncStatus['held']): boolean {
+  return held?.some((item) => item.source === 'modelChannels' && item.count > 0) ?? false;
 }
 
 // ───── 同步记录 ─────
@@ -324,10 +330,10 @@ export function joinStrategyNote(
       return {
         tone: 'warn',
         text:
-          `这台设备会变成云端的样子：本机独有的连接${
+          `本机独有的连接${
             localServerCount > 0 ? `（现有 ${localServerCount} 台）` : ''
-          }、快捷指令、技能等会被丢弃，它们保存的密码也会一并清掉。` +
-          '对话和机密不受影响，之后打开那两档时再选。',
+          }、模型渠道、快捷指令和技能等会被丢弃。` +
+          '被删除的连接密码、渠道密钥和自定义请求头也会一并清掉，即使没开机密同步。对话不受影响。',
       };
     case 'local':
       return {

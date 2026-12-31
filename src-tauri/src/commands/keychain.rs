@@ -101,42 +101,6 @@ pub async fn config_delete_jump_passphrase(connection_id: String) -> Result<(), 
     keychain::delete(&SecretSlot::JumpKeyPassphrase(connection_id))
 }
 
-/// Save a per-channel LLM API key to the system keychain.
-/// 多渠道模型服务：每个渠道独立密钥，account = `llm_channel_{channel_id}`。
-#[tauri::command]
-pub async fn config_save_llm_channel_api_key(
-    state: tauri::State<'_, crate::AppState>,
-    channel_id: String,
-    api_key: String,
-) -> Result<(), AppError> {
-    let api_key = zeroize::Zeroizing::new(api_key);
-    state
-        .settings
-        .read()
-        .await
-        .check_ordinary_credentials(&channel_id)?;
-    keychain::set(&SecretSlot::LlmChannel(channel_id), &api_key)
-}
-
-// config_get_llm_api_key 已移除。前端通过 SettingsResponse.channelKeyStatus
-// （每渠道 has_key 布尔）判断是否有 API Key，避免将原始 API Key 返回给 WebView。
-
-/// Remove a per-channel LLM API key from the system keychain.
-///
-/// 密钥链删除成功时同一处清除缓存，和机密同步落地走同一路径。
-#[tauri::command]
-pub async fn config_delete_llm_channel_api_key(
-    state: tauri::State<'_, crate::AppState>,
-    channel_id: String,
-) -> Result<(), AppError> {
-    state
-        .settings
-        .read()
-        .await
-        .check_ordinary_credentials(&channel_id)?;
-    keychain::delete(&SecretSlot::LlmChannel(channel_id))
-}
-
 /// 读取某渠道的自定义请求头（键 → 值）。没有任何自定义头时返回空 map。
 ///
 /// **返回映射而不是原文**，前端按 key 逐行渲染。值不做掩码：用户需要能改
@@ -151,42 +115,14 @@ pub async fn config_get_llm_channel_headers(
         .read()
         .await
         .check_ordinary_credentials(&channel_id)?;
-    let Some(json) = keychain::get(&SecretSlot::LlmChannelHeaders(channel_id.clone()))? else {
+    let _guard = keychain::write_guard();
+    keychain::verify_channel_owner(&channel_id)?;
+    let Some(json) = keychain::get(&SecretSlot::LlmChannelHeaders(channel_id))? else {
         return Ok(Default::default());
     };
-    match serde_json::from_str(&json) {
-        Ok(map) => Ok(map),
-        Err(e) => {
-            // 坏数据不该让设置页打不开：记一条 warn，当成「没有自定义头」。
-            log::warn!(
-                "渠道 {} 的自定义请求头无法解析，按空处理: {}",
-                channel_id,
-                e
-            );
-            Ok(Default::default())
-        }
-    }
-}
-
-/// 保存某渠道的自定义请求头。传空 map 等于清空（删掉密钥链条目）。
-#[tauri::command]
-pub async fn config_save_llm_channel_headers(
-    state: tauri::State<'_, crate::AppState>,
-    channel_id: String,
-    headers: std::collections::BTreeMap<String, String>,
-) -> Result<(), AppError> {
-    state
-        .settings
-        .read()
-        .await
-        .check_ordinary_credentials(&channel_id)?;
-    if headers.is_empty() {
-        keychain::delete(&SecretSlot::LlmChannelHeaders(channel_id))?;
-        return Ok(());
-    }
-    let json = serde_json::to_string(&headers)
-        .map_err(|e| AppError::Config(format!("序列化自定义请求头失败：{}", e)))?;
-    keychain::set(&SecretSlot::LlmChannelHeaders(channel_id), &json)
+    let json = zeroize::Zeroizing::new(json);
+    serde_json::from_str(&json)
+        .map_err(|_| AppError::Config("无法读取原有自定义请求头，已保留原值".into()))
 }
 
 fn edit_search_api_key(

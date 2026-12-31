@@ -27,9 +27,82 @@ use serde::{Deserialize, Serialize};
 use sha2::Sha256;
 use zeroize::Zeroizing;
 
+use super::core::Hlc;
 use crate::data::atomic_write;
 use crate::data::DataSourceId;
 use crate::error::AppError;
+
+/// 只有成功上传或落地的渠道值才有此记录。没有记录（旧版本、重新加入时
+/// 只拍了本机快照）与明确属于首次创建的渠道（generation = None）不同。
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub(super) struct ChannelVersion {
+    pub generation: Option<Hlc>,
+    pub write: Hlc,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub route: Option<ChannelRoute>,
+}
+
+/// 只记录渠道身份和配置地址的写入时钟，地址、机密值都不落入基线。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChannelRoute {
+    pub id: String,
+    pub endpoint: Hlc,
+    /// 改址前最后确认的槽位写入，供离线接收端核对并发编辑。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub previous: Option<Hlc>,
+    /// 同一槽位各设备已确认过的最后写入。中间多次换值后，离线端仍能分辨
+    /// 自己的写入是否已被改址方看到。只记时钟，不保留旧值或摘要。
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub observed: BTreeMap<String, Hlc>,
+}
+
+impl ChannelRoute {
+    pub(super) fn next(id: &str, endpoint: &Hlc, version: Option<&ChannelVersion>) -> Self {
+        let old = version.and_then(|v| v.route.as_ref());
+        let previous = match old {
+            Some(route) if &route.endpoint == endpoint => route.previous.clone(),
+            _ => version.map(|v| v.write.clone()),
+        };
+        let mut observed = old.map(|r| r.observed.clone()).unwrap_or_default();
+        for write in [
+            old.and_then(|r| r.previous.as_ref()),
+            version.map(|v| &v.write),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            if previous.as_ref() != Some(write)
+                && observed.get(&write.device).is_none_or(|last| last < write)
+            {
+                observed.insert(write.device.clone(), write.clone());
+            }
+        }
+        Self {
+            id: id.to_owned(),
+            endpoint: endpoint.clone(),
+            previous,
+            observed,
+        }
+    }
+
+    pub(super) fn includes(&self, write: &Hlc) -> bool {
+        self.previous.as_ref() == Some(write)
+            || self
+                .observed
+                .get(&write.device)
+                .is_some_and(|seen| seen.device == write.device && seen >= write)
+    }
+}
+
+/// 上传已经送达而回执丢失时，不能把这次清空重试成一次更晚的删除。
+/// 仅记录本机动作编号、同代地址和时钟，不记录密钥或服务地址。
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct ClearAttempt {
+    token: Option<uuid::Uuid>,
+    endpoint: Hlc,
+    generation: Option<Hlc>,
+    clock: Hlc,
+}
 
 /// 基线文件名（在 `sync/` 目录下，属 `DataSourceId::SyncState`）。
 const BASELINE_FILE: &str = "secret_baseline.json";
@@ -45,6 +118,16 @@ struct BaselineFile {
     salt: String,
     /// `account` → HMAC-SHA256 hex。
     entries: BTreeMap<String, String>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    channel_versions: BTreeMap<String, ChannelVersion>,
+    /// 旧版已确认的值尚未绑定到本机刚改的地址。作用域限定到该账号和地址版本。
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pending_routes: BTreeMap<String, (String, Hlc)>,
+    // 上次确认非空值时见过的本机清空编号。旧清空不得用于之后再次意外丢失的凭据。
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    consumed_clears: BTreeMap<String, uuid::Uuid>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    clear_attempts: BTreeMap<String, ClearAttempt>,
     /// 私钥 id → 私钥正文的 HMAC-SHA256 hex（T7）。
     ///
     /// 私钥库没有变更通知，也只能靠比对：不比就把**别的设备落地进来的**私钥
@@ -59,6 +142,10 @@ pub struct SecretBaseline {
     /// 成本为零，就别留。
     salt: Zeroizing<String>,
     entries: BTreeMap<String, String>,
+    channel_versions: BTreeMap<String, ChannelVersion>,
+    pending_routes: BTreeMap<String, (String, Hlc)>,
+    consumed_clears: BTreeMap<String, uuid::Uuid>,
+    clear_attempts: BTreeMap<String, ClearAttempt>,
     keys: BTreeMap<String, String>,
 }
 
@@ -80,6 +167,10 @@ impl SecretBaseline {
             path,
             salt,
             entries: file.entries,
+            channel_versions: file.channel_versions,
+            pending_routes: file.pending_routes,
+            consumed_clears: file.consumed_clears,
+            clear_attempts: file.clear_attempts,
             keys: file.keys,
         })
     }
@@ -111,6 +202,10 @@ impl SecretBaseline {
     /// 重新加入时只保留当前设备仍有的内容，避免旧基线把缺失项误判为删除。
     pub fn clear(&mut self) {
         self.entries.clear();
+        self.channel_versions.clear();
+        self.pending_routes.clear();
+        self.consumed_clears.clear();
+        self.clear_attempts.clear();
         self.keys.clear();
     }
 
@@ -119,12 +214,135 @@ impl SecretBaseline {
     }
 
     pub fn upsert(&mut self, account: &str, value: &str) {
+        self.channel_versions.remove(account);
+        self.pending_routes.remove(account);
+        self.consumed_clears.remove(account);
+        self.clear_attempts.remove(account);
         self.entries
             .insert(account.to_string(), self.digest_inner(value));
     }
 
+    /// 记录本机已确认的值时一并消耗旧清空，避免另一端补填后旧意图仍然有效。
+    pub(super) fn record_value(&mut self, account: &str, value: &str, token: Option<&uuid::Uuid>) {
+        self.upsert(account, value);
+        if let Some(token) = token {
+            self.consumed_clears.insert(account.to_owned(), *token);
+        }
+    }
+
+    pub(super) fn pending_clear(&self, account: &str, token: Option<&uuid::Uuid>) -> bool {
+        token.is_some() && self.consumed_clears.get(account) != token
+    }
+
+    /// 合并或按云端重新加入时，使用云端同名值。不能把开启前的老清空当成开启后的新操作。
+    pub(super) fn reset_for_join(&mut self, existing: &BTreeMap<String, uuid::Uuid>) {
+        self.clear();
+        self.consumed_clears.clone_from(existing);
+    }
+
+    /// 必须先持久化再允许网络发送。同一动作重新封包、重启或部分成功，都沿用原始时间。
+    pub(super) fn clear_clock(
+        &mut self,
+        account: &str,
+        token: Option<uuid::Uuid>,
+        endpoint: &Hlc,
+        generation: Option<&Hlc>,
+        device: &str,
+        next: impl FnOnce() -> Hlc,
+    ) -> Result<Hlc, AppError> {
+        if let Some(old) = self.clear_attempts.get(account) {
+            if old.token == token
+                && old.endpoint == *endpoint
+                && old.generation.as_ref() == generation
+                && old.clock.device == device
+            {
+                return Ok(old.clock.clone());
+            }
+        }
+        let clock = next();
+        self.clear_attempts.insert(
+            account.to_owned(),
+            ClearAttempt {
+                token,
+                endpoint: endpoint.clone(),
+                generation: generation.cloned(),
+                clock: clock.clone(),
+            },
+        );
+        self.save()?;
+        Ok(clock)
+    }
+
+    pub(super) fn confirm_channel(
+        &mut self,
+        account: &str,
+        generation: Option<Hlc>,
+        write: &Hlc,
+        route: Option<ChannelRoute>,
+    ) {
+        if self.knows(account) {
+            self.channel_versions.insert(
+                account.to_owned(),
+                ChannelVersion {
+                    generation,
+                    write: write.clone(),
+                    route,
+                },
+            );
+        }
+    }
+
+    pub(super) fn channel_version(&self, account: &str) -> Option<&ChannelVersion> {
+        self.channel_versions.get(account)
+    }
+
+    pub(super) fn confirm_clear(
+        &mut self,
+        account: &str,
+        generation: Option<Hlc>,
+        write: &Hlc,
+        route: Option<ChannelRoute>,
+    ) {
+        self.remove(account);
+        // 只有带地址的显式单槽删除才可随之后的改址重发。无记录的空槽不算。
+        if route.is_some() {
+            self.channel_versions.insert(
+                account.to_owned(),
+                ChannelVersion {
+                    generation,
+                    write: write.clone(),
+                    route,
+                },
+            );
+        }
+    }
+
+    pub(super) fn bind_on_retry(&mut self, account: &str, id: &str, endpoint: &Hlc) -> bool {
+        if !self.knows(account)
+            || self
+                .channel_version(account)
+                .is_some_and(|v| v.route.is_some())
+            || self.awaiting_binding(account, id, endpoint)
+        {
+            return false;
+        }
+        self.pending_routes
+            .insert(account.to_owned(), (id.to_owned(), endpoint.clone()));
+        true
+    }
+
+    pub(super) fn awaiting_binding(&self, account: &str, id: &str, endpoint: &Hlc) -> bool {
+        self.pending_routes
+            .get(account)
+            .is_some_and(|(who, when)| who == id && when == endpoint)
+    }
+
     pub fn remove(&mut self, account: &str) {
         self.entries.remove(account);
+        self.channel_versions.remove(account);
+        self.pending_routes.remove(account);
+        self.consumed_clears.remove(account);
+        self.clear_attempts.remove(account);
     }
 
     /// 基线里有哪些 account（「上次同步过什么」的清单）。
@@ -167,6 +385,10 @@ impl SecretBaseline {
         let file = BaselineFile {
             salt: self.salt.as_str().to_string(),
             entries: self.entries.clone(),
+            channel_versions: self.channel_versions.clone(),
+            pending_routes: self.pending_routes.clone(),
+            consumed_clears: self.consumed_clears.clone(),
+            clear_attempts: self.clear_attempts.clone(),
             keys: self.keys.clone(),
         };
         let text = serde_json::to_string_pretty(&file)

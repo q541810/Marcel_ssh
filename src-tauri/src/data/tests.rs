@@ -70,6 +70,13 @@ fn registry_snapshot_pins_paths_and_tiers() {
             BaseDir::Config,
         ),
         (
+            ChannelCredentialJobs,
+            "channel-credentials.pending",
+            File,
+            Local,
+            BaseDir::Config,
+        ),
+        (
             TavilySearchMigration,
             "tavily-search.migration",
             File,

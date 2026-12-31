@@ -6,6 +6,7 @@ import { getErrorMessage } from '@/lib/errors';
 import type { AppSettings } from '@/lib/types';
 import { resolveSettingsLayout } from '@/lib/settingsLayout';
 import { deepEqual, threeWayMerge } from '@/lib/settingsMerge';
+import { stageChannelEdits, type ChannelEdit } from '@/lib/channelCredentials';
 import { SearchRegistryProvider, SettingsLayoutProvider } from './helpers';
 import { SettingsActionsProvider } from '@/hooks/SettingsActionsContext';
 import { useValidators } from '@/hooks/SettingsActionsContext';
@@ -26,6 +27,7 @@ export default function Settings() {
     return state.loaded ? state.settings : null;
   });
   const [saving, setSaving] = useState(false);
+  const [channelEdits, setChannelEdits] = useState<ChannelEdit[]>([]);
   const [saveError, setSaveError] = useState<string | null>(null);
   const [savedNotice, setSavedNotice] = useState<string | null>(null);
   const [validationErrors, setValidationErrors] = useState<string[]>([]);
@@ -65,7 +67,10 @@ export default function Settings() {
     return unsub;
   }, []);
 
-  const updateDraft = useCallback((patch: Partial<AppSettings>) => {
+  const updateDraft = useCallback((patch: Partial<AppSettings>, edits?: readonly ChannelEdit[]) => {
+    const registry = patch.llmRegistry;
+    const stored = lastSyncedStoreRef.current?.llmRegistry;
+    if (registry) setChannelEdits((current) => stageChannelEdits(current, registry, stored, edits));
     setDraft((prev) => (prev ? { ...prev, ...patch } : prev));
   }, []);
 
@@ -108,15 +113,15 @@ export default function Settings() {
   const layout = useMemo(() => resolveSettingsLayout(shellWidth), [shellWidth]);
 
   const dirty = useMemo(
-    () => (draft ? !deepEqual(draft, storeSettings) : false),
-    [draft, storeSettings]
+    () => channelEdits.length > 0 || (!!draft && !deepEqual(draft, storeSettings)),
+    [channelEdits, draft, storeSettings]
   );
 
   const clearValidationErrors = useCallback(() => setValidationErrors([]), []);
 
   const actionsValue = useMemo(
-    () => (draft ? { settings: draft, update: updateDraft, setPreview, saving, saveError, validationErrors, registerValidator, clearValidationErrors } : null),
-    [draft, updateDraft, setPreview, saving, saveError, validationErrors, registerValidator, clearValidationErrors]
+    () => (draft ? { settings: draft, update: updateDraft, channelEdits, setPreview, saving, saveError, validationErrors, registerValidator, clearValidationErrors } : null),
+    [draft, updateDraft, channelEdits, setPreview, saving, saveError, validationErrors, registerValidator, clearValidationErrors]
   );
 
   if (!loaded || !draft || !actionsValue) {
@@ -144,7 +149,8 @@ export default function Settings() {
     try {
       // 带上草稿的出发点：只把用户在草稿里真正改过的字段合并到最新设置上再保存，
       // 不会把保存前一刻刚同步来的别的设备的改动改回去。
-      await storeSave(draft, lastSyncedStoreRef.current ?? undefined);
+      await storeSave(draft, lastSyncedStoreRef.current ?? undefined, channelEdits);
+      setChannelEdits((current) => current.filter((edit) => !channelEdits.includes(edit)));
       // 三方合并会保留草稿里的输入。只清掉此次已经提交的 Key，后续编辑仍留在草稿中。
       setDraft((current) => current && clearSubmittedChannelKeys(current, draft));
       setSavedNotice('已保存');
@@ -166,6 +172,8 @@ export default function Settings() {
 
   const handleReset = () => {
     setDraft(storeSettings);
+    setChannelEdits([]);
+    setSaveError(null);
     storeClearPreview();
   };
 

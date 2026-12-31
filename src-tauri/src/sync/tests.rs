@@ -9,6 +9,7 @@
 //! known_hosts 指纹冲突、同步记录与撤销、压缩、停止同步、机密不落盘、actor 触发。
 
 mod automatic;
+mod channel_retirement;
 mod channel_secrets;
 mod checkpoint_reads;
 mod conversation_join;
