@@ -733,9 +733,22 @@ impl AppState {
                 }
                 std::sync::Arc::new(move || cache.lock().clone())
             }),
-            conv_handle: std::sync::Arc::new(ConversationHandle::new(
-                conversation_db_arc.clone(),
-            )),
+            conv_handle: {
+                let memory = std::sync::Arc::downgrade(&memory);
+                std::sync::Arc::new(
+                    ConversationHandle::new(conversation_db_arc.clone()).on_deleted(move |id| {
+                        let Some(memory) = memory.upgrade() else {
+                            return;
+                        };
+                        let Some(app) = memory.app() else { return };
+                        if let Some(host) = app.try_state::<plugins::PluginManager>() {
+                            if let Err(error) = host.forget_profiles(&[id.to_owned()]) {
+                                log::warn!("清理同步删除对话的本机插件选择失败：{error}");
+                            }
+                        }
+                    }),
+                )
+            },
             conv_db_name: CONV_DB_NAME,
             conv_estimate: {
                 let db = conversation_db_arc.clone();

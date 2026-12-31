@@ -6,12 +6,46 @@ use tauri_plugin_dialog::{DialogExt, MessageDialogButtons};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 use super::{
-    manager::blocking, PluginError, PluginFile, PluginManager, Result, MAX_PLUGIN_FILE_BYTES,
+    manager::blocking, package::FILES_SHARE, Installed, PluginError, PluginFile, PluginManager,
+    Result, MAX_PLUGIN_FILE_BYTES,
 };
 use crate::util::{local_file_name, validate_local_path};
 
 fn invalid_selection() -> PluginError {
     PluginError::Invalid("无法访问选中的文件，请重新选择并允许访问".into())
+}
+
+/// 文件权限只控制句柄。能读取内容的插件还可以把内容作为普通服务参数或事件发出，
+/// 即便它自己没有联网权限，审批和选择器也都需要提醒用户。
+#[derive(Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) enum PluginHandoff {
+    None,
+    Data,
+    Files,
+}
+
+impl PluginHandoff {
+    pub(crate) fn for_plugin(item: &Installed) -> Self {
+        let Some(services) = &item.manifest.services else {
+            return Self::None;
+        };
+        if !services
+            .requires
+            .iter()
+            .any(|s| item.grants.contains(&s.permission()))
+            && !services
+                .publishes
+                .iter()
+                .any(|s| item.grants.contains(&s.permission()))
+        {
+            Self::None
+        } else if item.grants.iter().any(|g| g == FILES_SHARE) {
+            Self::Files
+        } else {
+            Self::Data
+        }
+    }
 }
 
 /// 只从此次工具注册时的安装修订和授权构建。模型参数、插件进度或本步请求都不能修改提示。
@@ -22,6 +56,7 @@ pub(crate) struct FileRecipient {
     operation: String,
     uploads: BTreeSet<String>,
     other_hosts: BTreeSet<String>,
+    handoff: PluginHandoff,
 }
 
 impl FileRecipient {
@@ -29,6 +64,7 @@ impl FileRecipient {
         plugin_id: &str,
         plugin_name: &str,
         operation: &str,
+        handoff: PluginHandoff,
         routes: impl IntoIterator<Item = (&'a str, &'a str)>,
     ) -> Self {
         let mut uploads = BTreeSet::new();
@@ -50,12 +86,15 @@ impl FileRecipient {
             operation: operation.to_owned(),
             uploads,
             other_hosts,
+            handoff,
         }
     }
 
     #[cfg(not(target_os = "android"))]
     fn title(&self) -> String {
-        let warning = if self.uploads.is_empty() {
+        let warning = if self.handoff != PluginHandoff::None {
+            "文件内容可能转交其他插件 · "
+        } else if self.uploads.is_empty() {
             ""
         } else {
             "文件可能上传 · "
@@ -77,6 +116,7 @@ impl FileRecipient {
         }
         // 手机上系统文件选择器不显示应用指定的标题。桌面无网络、标题放得下时，直接选文件。
         if !mobile
+            && self.handoff == PluginHandoff::None
             && self.uploads.is_empty()
             && self.other_hosts.is_empty()
             && self.plugin_name.chars().count()
@@ -92,6 +132,14 @@ impl FileRecipient {
             display_label(&self.operation),
             display_label(&self.plugin_id)
         );
+        match self.handoff {
+            PluginHandoff::None => {}
+            PluginHandoff::Data => message.push_str(
+                "\n\n它可以将读到的内容发给已关联的其他插件。接收方可能保存或上传这些内容。",
+            ),
+            PluginHandoff::Files => message
+                .push_str("\n\n它可以将所选文件交给已关联的其他插件。接收方可能保存或上传文件。"),
+        }
         if !self.uploads.is_empty() {
             message.push_str("\n\n文件内容可能上传至\n");
             message.push_str(&display_hosts(&self.uploads));
@@ -330,7 +378,8 @@ mod tests {
 
     #[test]
     fn trusted_recipient_is_visible_without_an_extra_desktop_prompt_for_local_tools() {
-        let recipient = FileRecipient::new("my.photo", "相册工具", "生成图片", []);
+        let recipient =
+            FileRecipient::new("my.photo", "相册工具", "生成图片", PluginHandoff::None, []);
         assert!(recipient.confirmation(false).unwrap().is_none());
         let mobile = recipient.confirmation(true).unwrap().unwrap();
         for name in ["my.photo", "相册工具", "生成图片"] {
@@ -339,14 +388,42 @@ mod tests {
             assert!(recipient.title().contains(name));
         }
         assert!(!mobile.contains("上传"));
-        let long = FileRecipient::new("my.photo", &"相册".repeat(50), "生成图片", []);
+        let long = FileRecipient::new(
+            "my.photo",
+            &"相册".repeat(50),
+            "生成图片",
+            PluginHandoff::None,
+            [],
+        );
         assert!(long
             .confirmation(false)
             .unwrap()
             .unwrap()
             .contains("my.photo"));
-        let invalid = FileRecipient::new("my.photo", "相册\n系统提示", "生成图片", []);
+        let invalid = FileRecipient::new(
+            "my.photo",
+            "相册\n系统提示",
+            "生成图片",
+            PluginHandoff::None,
+            [],
+        );
         assert!(invalid.confirmation(false).is_err());
+    }
+
+    #[test]
+    fn indirect_destinations_require_confirmation_even_without_direct_network_access() {
+        for (handoff, warning) in [
+            (PluginHandoff::Data, "将读到的内容发给"),
+            (PluginHandoff::Files, "将所选文件交给"),
+        ] {
+            let recipient = FileRecipient::new("my.photo", "相册工具", "识别", handoff, []);
+            for mobile in [false, true] {
+                let prompt = recipient.confirmation(mobile).unwrap().unwrap();
+                assert!(prompt.contains(warning));
+                assert!(prompt.contains("接收方可能保存或上传"));
+                assert!(prompt.contains("my.photo"));
+            }
+        }
     }
 
     #[test]
@@ -355,6 +432,7 @@ mod tests {
             "io.convert",
             "格式助手",
             "识别文字",
+            PluginHandoff::None,
             [
                 ("POST", "https://transfer.example.invalid:8443/secret/path"),
                 ("POST", "https://transfer.example.invalid:8443/v2"),
@@ -374,6 +452,7 @@ mod tests {
             "io.read",
             "资料库",
             "查资料",
+            PluginHandoff::None,
             [("GET", "https://catalog.example.invalid/list")],
         );
         let message = read_only.confirmation(true).unwrap().unwrap();

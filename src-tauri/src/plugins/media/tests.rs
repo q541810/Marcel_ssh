@@ -21,6 +21,189 @@ fn rights() -> Vec<String> {
     vec![FILES_READ.into(), FILES_WRITE.into()]
 }
 
+fn sharing() -> Vec<String> {
+    vec![FILES_READ.into(), FILES_WRITE.into(), FILES_SHARE.into()]
+}
+
+#[tokio::test]
+async fn handoff_reissues_only_selected_handles_and_does_not_copy_or_leak_the_picker() {
+    let dir = tempfile::tempdir().unwrap();
+    let host = PluginManager::new(dir.path());
+    let original = input(&host, b"first");
+    let other = input(&host, b"hidden");
+    let ids = [original.id.clone()];
+    let other_id = other.id.clone();
+    let path = original.path().to_owned();
+    let mut context = ExtensionContext {
+        files: vec![original, other],
+        pick: Some(Arc::new(|| panic!("下游不能使用上游的文件选择器"))),
+        ..Default::default()
+    };
+    let mut parent = Media::new(host.clone(), &mut context, &sharing()).unwrap();
+    let remaining = parent.remaining;
+    let mut child = parent.child(&ids, &rights()).unwrap();
+    let child_id = child.files[0].id.clone();
+    assert_eq!(child.remaining, remaining);
+    assert_eq!(child.files[0].path(), path);
+    assert_ne!(child_id, ids[0]);
+    assert_eq!(
+        child.inputs(),
+        [json!({"id":child_id,"name":"测试.txt","mime":"text/plain","size":5})]
+    );
+    assert!(matches!(
+        step(&mut child, json!({"op":"pick"})).await,
+        Err(PluginError::Denied(_))
+    ));
+    assert!(parent.picker.is_some());
+    assert!(parent
+        .child(&[ids[0].clone(), ids[0].clone()], &rights())
+        .is_err());
+    assert!(parent
+        .child(&[path.to_string_lossy().into_owned()], &rights())
+        .is_err());
+    assert!(child.file_for_read(&ids[0]).is_err());
+    assert!(child.file_for_read(&other_id).is_err());
+    assert!(parent.file_for_read(&child_id).is_err());
+    let sibling = parent.child(&ids, &rights()).unwrap();
+    assert!(sibling.file_for_read(&child_id).is_err());
+    assert!(sibling.finish(&mut json!({"files":[child_id]})).is_err());
+    assert_eq!(
+        step(
+            &mut child,
+            json!({"op":"read","id":child_id,"offset":0,"length":5})
+        )
+        .await
+        .unwrap(),
+        json!({"chunk":{"base64":"Zmlyc3Q=","eof":true}})
+    );
+
+    let created = step(
+        &mut child,
+        json!({"op":"create","name":"out.txt","base64":"aGVsbG8="}),
+    )
+    .await
+    .unwrap();
+    let mut result = json!({"count":5,"files":[created["file"]["id"],child_id]});
+    let output = child.finish(&mut result).unwrap();
+    assert_eq!(result, json!({"count":5}));
+    let output_path = output[0].path().to_owned();
+    let reply = parent.accept(output).unwrap();
+    assert_ne!(reply[0]["id"], created["file"]["id"]);
+    assert_eq!(reply[1]["id"], ids[0]);
+    assert_eq!(parent.files.len(), 3);
+    assert_eq!(parent.remaining, remaining - 5);
+    let received = reply[0]["id"].as_str().unwrap();
+    assert_eq!(parent.file_for_read(received).unwrap().path(), output_path);
+    let next = parent
+        .child(&[received.to_owned()], &[FILES_READ.into()])
+        .unwrap();
+    assert!(next.file_for_read(received).is_err());
+    assert_eq!(next.files[0].path(), output_path);
+    drop(next);
+    let delivered = parent.finish(&mut json!({"files":[received]})).unwrap();
+    assert!(!path.exists());
+    let artifacts = host.publish_artifacts(delivered).unwrap();
+    let (_, saved) = host.artifact(&artifacts[0].id).unwrap();
+    assert_eq!(std::fs::read(saved).unwrap(), b"hello");
+    assert!(!output_path.exists());
+}
+
+#[test]
+fn each_handoff_checks_read_share_and_return_grants_independently() {
+    let dir = tempfile::tempdir().unwrap();
+    let host = PluginManager::new(dir.path());
+    let mut parent = Media::new(host.clone(), &mut ExtensionContext::default(), &rights()).unwrap();
+    let source = input(&host, b"private");
+    let ids = [source.id.clone()];
+    parent.insert(source).unwrap();
+    assert!(matches!(
+        parent.validate_share(&ids),
+        Err(PluginError::Denied(_))
+    ));
+    assert!(parent.validate_share(&[]).is_ok());
+    assert!(matches!(
+        parent.child(&ids, &rights()),
+        Err(PluginError::Denied(_))
+    ));
+    assert!(parent.child(&[], &[]).is_ok());
+    parent.share = true;
+    assert!(parent.validate_share(&ids).is_ok());
+    assert!(parent.validate_share(&["missing".into()]).is_err());
+    assert!(matches!(
+        parent.child(&ids, &[FILES_WRITE.into()]),
+        Err(PluginError::Denied(_))
+    ));
+    let reader = parent.child(&ids, &[FILES_READ.into()]).unwrap();
+    let id = reader.files[0].id.clone();
+    assert!(matches!(
+        reader.child(std::slice::from_ref(&id), &rights()),
+        Err(PluginError::Denied(_))
+    ));
+    assert!(matches!(
+        reader.finish(&mut json!({"files":[id]})),
+        Err(PluginError::Denied(_))
+    ));
+    parent.read = false;
+    assert!(matches!(
+        parent.child(&ids, &rights()),
+        Err(PluginError::Denied(_))
+    ));
+    let output = input(&host, b"secret");
+    let path = output.path().to_owned();
+    assert!(matches!(
+        parent.accept(vec![output]),
+        Err(PluginError::Denied(_))
+    ));
+    assert!(!path.exists());
+    assert!(parent.accept(vec![]).unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn child_keeps_parent_work_budget_and_failed_receipts_are_atomic() {
+    let dir = tempfile::tempdir().unwrap();
+    let host = PluginManager::new(dir.path());
+    let mut parent =
+        Media::new(host.clone(), &mut ExtensionContext::default(), &sharing()).unwrap();
+    let file = input(&host, b"existing");
+    let ids = [file.id.clone()];
+    parent.insert(file).unwrap();
+    parent.remaining = 2;
+    let mut child = parent.child(&ids, &sharing()).unwrap();
+    let new_file = json!({"op":"create","name":"out.txt","base64":"YWJj"});
+    assert!(matches!(
+        step(&mut child, new_file).await,
+        Err(PluginError::Limit(_))
+    ));
+    child.insert(input(&host, b"xy")).unwrap();
+    let nested = child
+        .child(&[child.files[1].id.clone()], &rights())
+        .unwrap();
+    assert_eq!(nested.remaining, 0);
+    let path = nested.files[0].path().to_owned();
+    drop(nested);
+    drop(child);
+    assert!(!path.exists());
+    assert_eq!(parent.remaining, 2);
+
+    let first = input(&host, b"1");
+    let first_path = first.path().to_owned();
+    assert!(matches!(
+        parent.accept(vec![first, input(&host, b"23")]),
+        Err(PluginError::Limit(_))
+    ));
+    assert!(!first_path.exists());
+    let duplicate = input(&host, b"1");
+    assert!(matches!(
+        parent.accept(vec![duplicate.clone(), duplicate]),
+        Err(PluginError::Denied(_))
+    ));
+    assert_eq!(parent.remaining, 2);
+    assert_eq!(parent.files.len(), 1);
+    let returned = parent.accept(vec![input(&host, b"ok")]).unwrap();
+    assert_eq!(returned[0]["size"], 2);
+    assert_eq!(parent.remaining, 0);
+}
+
 #[tokio::test]
 async fn selected_files_and_created_files_live_only_until_handed_back() {
     let dir = tempfile::tempdir().unwrap();

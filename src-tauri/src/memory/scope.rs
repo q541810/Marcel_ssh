@@ -53,6 +53,70 @@ fn normalized_group(group: Option<&str>) -> Option<String> {
         .filter(|g| !g.is_empty())
 }
 
+/// 管理页和整理助手可以处理当前保存的所有机器。只交付这些目标的作用域，
+/// 不把已删除连接、跳板机或任意输入的分组名当作可见数据。
+pub(crate) fn management_scopes(connections: &[SavedConnection]) -> Vec<ScopeRef> {
+    let mut scopes = std::collections::BTreeSet::from([ScopeRef::user()]);
+    for connection in connections {
+        if connection.id.trim().is_empty() {
+            continue;
+        }
+        scopes.insert(ScopeRef::host(&connection.id));
+        if let Some(group) = normalized_group(connection.group.as_deref()) {
+            scopes.insert(ScopeRef::group(group));
+        }
+    }
+    scopes.into_iter().collect()
+}
+
+/// 同一批作用域在机器调组、使用原 ID 修改连接后仍可能完全相同。
+/// 管理员确认的目标只在本次请求的 Rust 内存中比较，不向插件或前端序列化。
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) struct ManagementTargets(Vec<ManagementTarget>);
+
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct ManagementTarget {
+    id: String,
+    name: String,
+    host: String,
+    username: String,
+    port: u16,
+    group: Option<String>,
+}
+
+/// 只固定选中机器及选中分组的实际成员。拖动排序、最近连接时间以及无关机器
+/// 的变化不影响当前操作。全局记忆本身不绑定任何机器。
+pub(crate) fn management_targets(
+    connections: &[SavedConnection],
+    scopes: &[ScopeRef],
+) -> ManagementTargets {
+    let keys: std::collections::HashSet<_> =
+        scopes.iter().map(|s| (s.scope, s.key.as_str())).collect();
+    let mut targets = Vec::new();
+    for connection in connections {
+        if connection.id.trim().is_empty() {
+            continue;
+        }
+        let group = normalized_group(connection.group.as_deref());
+        if keys.contains(&(Scope::Host, connection.id.as_str()))
+            || group
+                .as_deref()
+                .is_some_and(|name| keys.contains(&(Scope::Group, name)))
+        {
+            targets.push(ManagementTarget {
+                id: connection.id.clone(),
+                name: connection.name.clone(),
+                host: connection.host.clone(),
+                username: connection.username.clone(),
+                port: connection.port,
+                group,
+            });
+        }
+    }
+    targets.sort_unstable();
+    ManagementTargets(targets)
+}
+
 /// 纯函数版本：按连接表解析（可单测）。
 pub fn from_connections(
     connections: &[SavedConnection],
@@ -192,6 +256,56 @@ mod tests {
             remote_platform: None,
             port_forwards: Vec::new(),
         }
+    }
+
+    #[test]
+    fn management_collects_each_current_scope_once() {
+        let conns = [
+            conn("one", "app", Some(" prod ")),
+            conn("two", "db", Some("prod")),
+            conn("three", "other", Some("  ")),
+        ];
+        assert_eq!(management_scopes(&[]), vec![ScopeRef::user()]);
+        assert_eq!(
+            management_scopes(&conns),
+            vec![
+                ScopeRef::user(),
+                ScopeRef::group("prod"),
+                ScopeRef::host("one"),
+                ScopeRef::host("three"),
+                ScopeRef::host("two"),
+            ]
+        );
+    }
+
+    #[test]
+    fn management_slots_follow_real_group_membership_without_invalidating_unrelated_edits() {
+        let before = [
+            conn("web", "app", Some(" prod ")),
+            conn("db", "db", Some("prod")),
+            conn("cache", "cache", Some("test")),
+        ];
+        let mut after = before.clone();
+        let changed = |row: &[SavedConnection], scope| {
+            let scopes = [scope];
+            management_targets(&before, &scopes) != management_targets(row, &scopes)
+        };
+        after[0].group = Some("test".into());
+        assert_eq!(management_scopes(&before), management_scopes(&after));
+        assert!(changed(&after, ScopeRef::group("prod")));
+        assert!(changed(&after, ScopeRef::group("test")));
+        assert!(changed(&after, ScopeRef::host("web")));
+        assert!(!changed(&after, ScopeRef::host("db")));
+        assert!(!changed(&after, ScopeRef::user()));
+        assert!(changed(&before[1..], ScopeRef::host("web")));
+        assert!(changed(&before[1..], ScopeRef::group("prod")));
+        after[0].group = Some("prod".into());
+        after.swap(0, 1);
+        assert!(!changed(&after, ScopeRef::group("prod")));
+        after[1].host = "another".into();
+        assert!(changed(&after, ScopeRef::host("web")));
+        assert!(changed(&after, ScopeRef::group("prod")));
+        assert!(!changed(&after, ScopeRef::group("test")));
     }
 
     #[test]

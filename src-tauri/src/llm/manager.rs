@@ -46,8 +46,13 @@ pub struct LlmManager {
     agent: Option<super::provider::AgentStream>,
 }
 
+type ConfirmedPlugin = (crate::plugins::PluginManager, String);
+
 /// 按配置里的协议选适配器——**协议差异唯一的分叉点**，加新协议在这里接一行。
-fn build_provider(config: &LlmConfig) -> Result<Box<dyn LlmProvider>, AppError> {
+fn build_provider(
+    config: &LlmConfig,
+    confirmed: Option<ConfirmedPlugin>,
+) -> Result<Box<dyn LlmProvider>, AppError> {
     // 也覆盖不经渠道注册表直接构造 LlmConfig 的入口。保留地址不可发给 HTTP。
     super::registry::check_plugin_route(
         config.base_url.as_deref().unwrap_or_default(),
@@ -64,7 +69,12 @@ fn build_provider(config: &LlmConfig) -> Result<Box<dyn LlmProvider>, AppError> 
                     "本机插件不能使用普通渠道的 API Key 或自定义请求头".into(),
                 ));
             }
-            Ok(Box::new(super::plugin::PluginProvider::new(config.clone())))
+            Ok(Box::new(match confirmed {
+                Some((host, revision)) => {
+                    super::plugin::PluginProvider::confirmed(config.clone(), host, revision)
+                }
+                None => super::plugin::PluginProvider::new(config.clone()),
+            }))
         }
     }
 }
@@ -72,8 +82,18 @@ fn build_provider(config: &LlmConfig) -> Result<Box<dyn LlmProvider>, AppError> 
 impl LlmManager {
     /// 基于给定的 `LlmConfig` 构造 Manager 实例
     pub fn new(config: LlmConfig) -> Result<Self, AppError> {
+        Self::new_with_plugin(config, None)
+    }
+
+    pub(crate) fn new_with_plugin(
+        config: LlmConfig,
+        confirmed: Option<ConfirmedPlugin>,
+    ) -> Result<Self, AppError> {
+        if confirmed.is_some() && config.provider_type != ProviderType::Plugin {
+            return Err(AppError::Config("模型渠道已更改，请重新确认".into()));
+        }
         let retry_conditions = parse_retry_conditions(&config.retry_http_statuses);
-        let provider: Arc<dyn LlmProvider> = Arc::from(build_provider(&config)?);
+        let provider: Arc<dyn LlmProvider> = Arc::from(build_provider(&config, confirmed)?);
         Ok(Self {
             config,
             provider,

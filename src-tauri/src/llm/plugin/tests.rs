@@ -348,13 +348,16 @@ async fn revocations_cancel_waits_and_late_results_without_hiding_guest_errors()
     assert!(matches!(failure, Err(LlmError::Config(message)) if message == "超时"));
 }
 
-fn catalog_bundle(endpoint: &str) -> Vec<u8> {
-    let query = r#"{"http":{"route":"models"}}"#;
-    let answer = r#"{"result":{"data":[{"id":"catalog-model"}]}}"#;
-    let program = format!(
+fn two_steps(query: &str, answer: &str, terminal: &str) -> String {
+    format!(
         r#"(data (i32.const 8192) {query:?})
            (data (i32.const 16384) {answer:?})
+           (data (i32.const 24576) {terminal:?})
            (func (export "run") (param i32 i32) (result i32)
+             local.get 0 i32.const 4 i32.eq if
+               i32.const 0 i32.const 24576 i32.const {t} memory.copy
+               i32.const {t} return
+             end
              global.get $count i32.const 48 i32.eq if
                i32.const 49 global.set $count
                i32.const 0 i32.const 8192 i32.const {q} memory.copy
@@ -364,7 +367,14 @@ fn catalog_bundle(endpoint: &str) -> Vec<u8> {
              i32.const {a})"#,
         q = query.len(),
         a = answer.len(),
-    );
+        t = terminal.len(),
+    )
+}
+
+fn catalog_bundle(endpoint: &str) -> Vec<u8> {
+    let query = r#"{"http":{"route":"models"}}"#;
+    let answer = r#"{"result":{"data":[{"id":"catalog-model"}]}}"#;
+    let program = two_steps(query, answer, "");
     crate::plugins::test_plugin_bundle("test.catalog", "1.0.0", &program, |m| {
         m["api"] = json!("^2.2");
         m["actions"] = json!([]);
@@ -377,6 +387,187 @@ fn catalog_bundle(endpoint: &str) -> Vec<u8> {
             "id":"models","name":"模型目录","method":"GET","endpoint":format!("{endpoint}/models")
         }]});
     })
+}
+
+async fn model_dependency(host: &PluginManager, endpoint: &str) -> crate::plugins::ExchangeChange {
+    use crate::plugins::{test_plugin_bundle, ExchangeChange, ExchangeKind};
+
+    let terminal = json!({"chunks":[{"choices":[{
+        "delta":{"tool_calls":[tool(0, "id", "demo", "{}")]},
+        "finish_reason":"tool_calls"
+    }]}],"done":true});
+    let model = two_steps(
+        r#"{"call":{"id":"prepare","input":{}}}"#,
+        r#"{"useOriginalRequest":true}"#,
+        &terminal.to_string(),
+    );
+    let mut items = Vec::new();
+    for bytes in [
+        test_plugin_bundle("test.model", "1.0.0", &model, |m| {
+            m["api"] = json!("^2.5");
+            m["permissions"]["required"] = json!(["model.provider", "require:prepare"]);
+            m["modelProvider"] =
+                json!({"endpoint":endpoint,"auth":"none","modelsOp":2,"requestOp":3,"eventOp":4});
+            m["services"] = json!({"requires":[{"id":"prepare","name":"预处理","version":"^1"}]});
+        }),
+        test_plugin_bundle(
+            "test.processor",
+            "1.0.0",
+            &two_steps(r#"{"result":{}}"#, "", ""),
+            |m| {
+                m["api"] = json!("^2.5");
+                m["permissions"]["required"] = json!(["provide:prepare"]);
+                m["services"] =
+                    json!({"provides":[{"id":"prepare","name":"预处理","version":"1.0.0","op":2}]});
+            },
+        ),
+    ] {
+        let preview = host
+            .inspect(async { Ok(bytes.clone()) }, "inspect".into())
+            .await
+            .unwrap();
+        items.push(
+            host.install(
+                async { Ok(bytes) },
+                preview.digest,
+                None,
+                preview.manifest.permissions.required,
+                "install".into(),
+            )
+            .await
+            .unwrap(),
+        );
+    }
+    let mut change = ExchangeChange {
+        consumer_id: items[0].manifest.id.clone(),
+        consumer_revision: items[0].revision.clone(),
+        kind: ExchangeKind::Capability,
+        id: "prepare".into(),
+        selection: String::new(),
+        plugin_id: Some(items[1].manifest.id.clone()),
+        revision: Some(items[1].revision.clone()),
+    };
+    change.selection = host
+        .select_exchange(change.clone())
+        .await
+        .unwrap()
+        .remove(0)
+        .selection;
+    change
+}
+
+fn dependent_provider(host: &PluginManager) -> PluginProvider {
+    use crate::llm::provider::ProviderType;
+    PluginProvider::with_host(
+        LlmConfig {
+            provider_type: ProviderType::Plugin,
+            base_url: Some("https://marcel-plugin.invalid/test.model".into()),
+            ..LlmConfig::default()
+        },
+        host.clone(),
+    )
+}
+
+#[tokio::test]
+async fn retries_do_not_send_the_same_model_request_to_a_newly_selected_dependency() {
+    let dir = tempfile::tempdir().unwrap();
+    let host = PluginManager::new(dir.path());
+    let other = PluginManager::new(dir.path());
+    let binding = model_dependency(&host, "https://example.invalid/chat").await;
+    let adapter = dependent_provider(&host);
+    let mut first = adapter.session(None).await.unwrap();
+    assert_eq!(first.request("{}").await.unwrap(), "{}");
+    // 模拟另一个进程在转换后、取完凭据发包前重新选同一实现，本地票据收不到通知。
+    other.select_exchange(binding).await.unwrap();
+    assert!(matches!(
+        first.verify_revision().await,
+        Err(PluginError::Conflict)
+    ));
+    drop(first);
+    let mut retry = adapter.session(None).await.unwrap();
+    assert!(matches!(
+        retry.request("{}").await,
+        Err(PluginError::Conflict)
+    ));
+    let mut next = dependent_provider(&host).session(None).await.unwrap();
+    assert_eq!(next.request("{}").await.unwrap(), "{}");
+}
+
+#[tokio::test]
+async fn another_manager_can_revoke_a_pending_model_stream_before_it_hands_off_tools() {
+    use axum::{body::Body, routing::post, Router};
+    use std::convert::Infallible;
+    use tokio::sync::oneshot;
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}/chat", listener.local_addr().unwrap());
+    let (sent, mut waiting) = mpsc::unbounded_channel::<oneshot::Sender<()>>();
+    let router = Router::new().route(
+        "/chat",
+        post(move || {
+            let sent = sent.clone();
+            async move {
+                let first = futures::stream::once(async { Ok::<_, Infallible>(": waiting\n\n") });
+                let done = futures::stream::once(async move {
+                    let (go, ready) = oneshot::channel();
+                    sent.send(go).unwrap();
+                    let _ = ready.await;
+                    Ok::<_, Infallible>("data: [DONE]\n\n")
+                });
+                (
+                    [("content-type", "text/event-stream")],
+                    Body::from_stream(first.chain(done)),
+                )
+            }
+        }),
+    );
+    let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    for case in ["normal", "change", "disable"] {
+        let dir = tempfile::tempdir().unwrap();
+        let host = PluginManager::new(dir.path());
+        let other = PluginManager::new(dir.path());
+        let binding = model_dependency(&host, &endpoint).await;
+        let provider = dependent_provider(&host);
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let messages = [LlmMessage::user("hello")];
+        let work = provider.execute_stream(&messages, &[], &tx, None, None);
+        let control = async {
+            let gate = waiting.recv().await.unwrap();
+            if case == "change" {
+                other.select_exchange(binding).await.unwrap();
+            } else if case == "disable" {
+                other
+                    .change(
+                        binding.consumer_id,
+                        binding.consumer_revision,
+                        crate::plugins::Change::Disable,
+                        vec![],
+                        "disable".into(),
+                    )
+                    .await
+                    .unwrap();
+                // 故意不再发下一个事件，验证撤销无需等待网络恢复。
+                return Some(gate);
+            }
+            let _ = gate.send(());
+            None
+        };
+        let ((result, _phase), gate) = tokio::time::timeout(Duration::from_secs(10), async {
+            tokio::join!(work, control)
+        })
+        .await
+        .unwrap();
+        if case == "normal" {
+            assert_eq!(result.unwrap().tool_calls.unwrap()[0].name, "demo");
+        } else {
+            assert!(
+                matches!(result, Err(LlmError::Config(_))),
+                "{case}: {result:?}"
+            );
+        }
+        drop(gate);
+    }
+    server.abort();
 }
 
 #[tokio::test]

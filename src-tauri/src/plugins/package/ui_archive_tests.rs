@@ -77,6 +77,7 @@ fn ui_archives_forbid_wasm_declarations_capabilities_and_stale_values() {
     }
     for key in [
         "host.info",
+        "host:draft.read",
         "network:target",
         "tool:run",
         "files.read",

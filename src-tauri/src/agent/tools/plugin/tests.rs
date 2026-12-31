@@ -142,6 +142,55 @@ fn only_granted_tools_are_visible_and_arguments_are_checked_before_approval() {
 }
 
 #[test]
+fn handoff_warning_uses_grants_at_registration_and_respects_non_file_providers() {
+    let mut item = installed();
+    item.manifest.api = "^2.5".into();
+    let services = item.manifest.services.as_mut().unwrap();
+    services.requires = serde_json::from_value(json!([
+        {"id":"text.read","name":"识别文字","version":"^1"}
+    ]))
+    .unwrap();
+    services.publishes = serde_json::from_value(json!([
+        {"id":"text.ready","name":"文字就绪","version":"1.0.0"}
+    ]))
+    .unwrap();
+    item.manifest.permissions.optional.extend([
+        "require:text.read".into(),
+        "publish:text.ready".into(),
+        "files.share".into(),
+    ]);
+    let metadata = |item: &Installed| {
+        item.manifest.check_grants(&item.grants).unwrap();
+        PluginAccess::from(item).approval_metadata("lookup", "查数据")
+    };
+    assert!(metadata(&item).get("handoff").is_none());
+    item.grants.push("require:text.read".into());
+    assert_eq!(metadata(&item)["handoff"], "data");
+    item.grants.pop();
+    item.grants
+        .extend(["publish:text.ready".into(), "files.read".into()]);
+    assert_eq!(metadata(&item)["handoff"], "data");
+    let prior = PluginAccess::from(&item);
+    item.grants
+        .extend(["files.share".into(), "provider:webSearch".into()]);
+    assert_eq!(metadata(&item)["handoff"], "files");
+    assert_eq!(
+        prior.approval_metadata("lookup", "查数据")["handoff"],
+        "data"
+    );
+    let binding = ProviderBinding {
+        kind: ProviderKind::WebSearch,
+        ..binding()
+    };
+    let access = PluginAccess::provider(&[item], &binding, ProviderKind::WebSearch).unwrap();
+    assert_eq!(
+        access.approval_metadata("webSearch", "搜索")["handoff"],
+        "data"
+    );
+    assert!(access.file_recipient("搜索").is_none());
+}
+
+#[test]
 fn disabled_incompatible_or_unapproved_plugins_stay_absent() {
     let tmp = tempfile::tempdir().unwrap();
     let host = PluginManager::new(tmp.path());
@@ -298,6 +347,7 @@ async fn guest_output_cannot_inject_host_actions_paths_or_metadata() {
         let response = ExtensionOutput {
             result,
             files: vec![],
+            receipt: None,
         };
         assert!(
             output::deliver(&host, response, "宿主标题", std::future::ready(Ok(())))
@@ -308,6 +358,7 @@ async fn guest_output_cannot_inject_host_actions_paths_or_metadata() {
     let response = ExtensionOutput {
         result: json!({"text":"正常\n回复"}),
         files: vec![],
+        receipt: None,
     };
     let result = output::deliver(&host, response, "宿主标题", std::future::ready(Ok(())))
         .await

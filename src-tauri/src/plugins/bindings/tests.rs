@@ -576,6 +576,10 @@ async fn local_account_switch_preserves_selection_without_reading_credentials() 
         .registry
         .with_db(|db| {
             db.execute(
+                "UPDATE plugin_provider_bindings SET changed_at=42 WHERE kind='memory'",
+                [],
+            )?;
+            db.execute(
                 "INSERT INTO plugin_accounts(
                     plugin_id,revision,account_id,label,active,access_slot
                  ) VALUES (?1,?2,?3,'测试',0,?4)",
@@ -598,6 +602,7 @@ async fn local_account_switch_preserves_selection_without_reading_credentials() 
     assert_eq!(updated.services.unwrap().active_account, Some(account));
     let active = read(&manager, Memory).await;
     assert_eq!(active.selection, memory.selection);
+    assert!(active.changed_at > 42, "更换账号后不能向新记忆库复盘旧对话");
     assert_eq!(active.target().unwrap().revision, updated.revision);
     assert!(manager
         .provider_guard(Memory, &memory.target().unwrap())

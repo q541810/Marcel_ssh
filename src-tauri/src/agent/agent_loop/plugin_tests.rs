@@ -285,10 +285,12 @@ async fn exercise(app: &App, state: &AppState, plugins: &PluginManager, model: &
     let parent = db
         .create_conversation("scripted-connection", "parent")
         .unwrap();
-    state.agent_tasks.write().insert(
-        "scripted-parent".into(),
-        parent_task_fixture("scripted-parent", &parent.id),
-    );
+    let mut task = parent_task_fixture("scripted-parent", &parent.id);
+    task.extensions =
+        crate::agent::extensions::TaskExtensions::load(app.handle(), &parent.id, true)
+            .await
+            .unwrap();
+    state.agent_tasks.write().insert(task.id.clone(), task);
     for id in HIDDEN {
         let spec = match id {
             "plugin-sub" | "plugin-local-sub" => {

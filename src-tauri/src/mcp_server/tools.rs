@@ -10,7 +10,9 @@ use tokio::sync::watch;
 
 use super::agent_task::AgentTaskRunner;
 use super::external_executor::{ExternalExecutor, CONNECTION_NOT_FOUND_PREFIX};
-use super::memory_tools::{Caller, SharedMemory, MEMORY_RECALL_TOOL, MEMORY_TOOL};
+use super::memory_tools::{
+    with_cancel, Caller, MemorySession, SharedMemory, MEMORY_RECALL_TOOL, MEMORY_TOOL,
+};
 use super::protocol::{McpError, ToolCallResult};
 use super::tasks::{TaskKind, TaskSnapshot};
 use crate::error::AppError;
@@ -120,10 +122,9 @@ impl ToolRegistry {
 
     async fn push_memory_tools(&self, tools: &mut Vec<serde_json::Value>, caller: Caller) {
         let Some(memory) = &self.memory else { return };
-        let access = memory.policy(caller).await;
-        if access.can_read() {
+        if let Ok(session) = memory.session(caller, None).await {
             tools.push(memory.recall_schema());
-            tools.push(memory.schema(access.can_write()));
+            tools.push(memory.schema(session.access.can_write()));
         }
     }
 
@@ -226,22 +227,22 @@ impl ToolRegistry {
 
     /// 无头子 Agent 的调用来源：与外部调用走同一套 schema、作用域和版本校验，
     /// 只是采用独立的记忆权限档位。
-    pub(crate) async fn dispatch_subagent(
+    pub(super) async fn dispatch_subagent(
         &self,
         name: &str,
         arguments: serde_json::Value,
         cancel: Option<watch::Receiver<bool>>,
-        state: Option<crate::AppState>,
+        session: Option<&MemorySession>,
     ) -> Result<ToolCallResult, McpError> {
-        let Some(memory) = &self.memory else {
-            return self
-                .dispatch_base_with_cancel(name, arguments, cancel)
-                .await;
-        };
-        let caller = Caller::RemoteSubagent(self.executor.clone(), state);
         match name {
-            MEMORY_TOOL => memory.write(caller, &arguments).await,
-            MEMORY_RECALL_TOOL => memory.recall(caller, &arguments).await,
+            MEMORY_TOOL | MEMORY_RECALL_TOOL => {
+                let session = session.ok_or_else(|| {
+                    McpError::invalid_params(
+                        "此任务未启用共享记忆，请检查记忆服务和远程子 Agent 权限。",
+                    )
+                })?;
+                with_cancel(cancel, session.call(name, &arguments)).await
+            }
             _ => {
                 self.dispatch_base_with_cancel(name, arguments, cancel)
                     .await
@@ -278,11 +279,7 @@ impl ToolRegistry {
                     return Err(McpError::method_not_found(name));
                 };
                 let caller = Caller::External(self.executor.clone(), self.app_state.clone());
-                if name == MEMORY_TOOL {
-                    memory.write(caller, &arguments).await
-                } else {
-                    memory.recall(caller, &arguments).await
-                }
+                memory.dispatch(caller, name, &arguments, cancel).await
             }
             #[cfg(test)]
             "__test_sleep" => self.call_test_sleep(arguments, cancel).await,

@@ -1,32 +1,10 @@
 //! 只按操作收集必要字段。模型指定的机器先在宿主解析，插件收不到连接信息或历史引用。
 use serde_json::{json, Value};
-use sha2::{Digest, Sha256};
 
-use super::super::{id_list, str_arg, Inject, Kind, Scope, ScopeContext, ScopeRef, GET_MAX_IDS};
+use super::super::{id_list, str_arg, Inject, Kind, Scope, ScopeContext, GET_MAX_IDS};
 use crate::memory::model::{content_limit, effective_inject, normalize_text, TITLE_MAX_CHARS};
-
-/// 不同插件、同名分组与机器的键互不通用。版本和选择令牌不能参与，否则升级会丢记忆。
-fn scopes(plugin_id: &str, target: &ScopeContext) -> Vec<ScopeRef> {
-    let mut refs = target.scopes();
-    for item in &mut refs {
-        if item.scope != Scope::User {
-            let hash = Sha256::new()
-                .chain_update(b"marcel.memory\0")
-                .chain_update(plugin_id)
-                .chain_update([0])
-                .chain_update(item.scope.as_str())
-                .chain_update([0])
-                .chain_update(&item.key)
-                .finalize();
-            item.key = format!("{hash:x}");
-        }
-    }
-    refs
-}
-
-pub(super) fn injection(plugin_id: &str, target: &ScopeContext, sub: bool) -> Value {
-    json!({"action":"inject","scopes":scopes(plugin_id,target),"readOnly":sub})
-}
+pub(super) use crate::memory::service::injection;
+use crate::memory::service::scopes;
 
 #[derive(Debug)]
 pub(super) enum Request {

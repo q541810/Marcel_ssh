@@ -181,10 +181,6 @@ async fn exercise_memory(
     let manager = AgentManager::new(state.clone());
     let db = &state.conversation_db;
     let parent = db.create_conversation("test-connection", "parent").unwrap();
-    state.agent_tasks.write().insert(
-        "scripted-parent".into(),
-        parent_task_fixture("scripted-parent", &parent.id),
-    );
     let (listener, mut approvals) = capture_approvals(app);
     let events = crate::record_test_events(app.handle());
     let mut selection = String::new();
@@ -224,6 +220,13 @@ async fn exercise_memory(
                 .unwrap();
         }
         let spec = if matches!(case, Child | ChildOff | ChildStale) {
+            // 每组子任务各有自己的父任务。选择从父任务的启动快照继承。
+            let mut task = parent_task_fixture("scripted-parent", &parent.id);
+            task.extensions =
+                crate::agent::extensions::TaskExtensions::load(app.handle(), &parent.id, true)
+                    .await
+                    .unwrap();
+            state.agent_tasks.write().insert(task.id.clone(), task);
             let chat = db
                 .create_sub_conversation("test-connection", id, &parent.id)
                 .unwrap();

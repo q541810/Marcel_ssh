@@ -1,5 +1,4 @@
-//! 本机选择与记忆库分离。只在内置仍被选中时允许自动预览和复盘，
-//! 不影响用户直接管理内置记忆、跨端同步或 MCP。
+//! 预览和复盘遵循这段对话实际使用的记忆库，读取失败时不退回全局选择。
 
 use std::future::Future;
 
@@ -22,6 +21,17 @@ pub(crate) struct BuiltinMemory {
 
 impl MemoryProvider {
     pub(crate) async fn current(state: &AppState) -> Option<Self> {
+        Self::resolve(state, None).await
+    }
+
+    pub(crate) async fn current_for_conversation(
+        state: &AppState,
+        conversation_id: &str,
+    ) -> Option<Self> {
+        Self::resolve(state, Some(conversation_id)).await
+    }
+
+    async fn resolve(state: &AppState, conversation_id: Option<&str>) -> Option<Self> {
         let Some(app) = state.memory.app() else {
             return Some(Self::Builtin(BuiltinMemory {
                 selection: None,
@@ -29,7 +39,11 @@ impl MemoryProvider {
             }));
         };
         let host = app.try_state::<PluginManager>()?;
-        let binding = host.provider_binding(ProviderKind::Memory).await.ok()?;
+        let binding = match conversation_id {
+            Some(cid) => host.conversation_binding(cid, ProviderKind::Memory).await,
+            None => host.provider_binding(ProviderKind::Memory).await,
+        }
+        .ok()?;
         // 即使已选插件被卸载、失效或撤权，也不允许回落内置。
         if binding.plugin_id.is_some() {
             return Some(Self::Plugin(binding));

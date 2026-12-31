@@ -1,0 +1,291 @@
+//! 快照只保存本轮允许的边，不携带插件设置、账号或包体。消费端选择另一实现时
+//! 旧快照只能失败；即使两次选择的插件、修订都相同，也不能复用旧调用权。
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+use rusqlite::{params, Connection};
+
+use super::{
+    bindings, blocking, registry, ExchangeBinding, ExchangeKind, Installed, PluginError,
+    PluginManager, Result,
+};
+use crate::plugins::ExtensionTarget;
+
+#[derive(Clone, Debug)]
+pub(in crate::plugins) struct ExchangeRoute {
+    pub target: ExtensionTarget,
+    pub version: String,
+    pub selection: String,
+    source: ExtensionTarget,
+    kind: ExchangeKind,
+    id: String,
+}
+
+impl ExchangeRoute {
+    pub fn source(&self) -> ExtensionTarget {
+        self.source.clone()
+    }
+
+    /// 事件的选择者是订阅方，调用的方向与服务相反。
+    fn endpoints(&self) -> (&ExtensionTarget, &ExtensionTarget) {
+        self.kind.direction(&self.source, &self.target)
+    }
+
+    pub fn scope(&self) -> String {
+        self.kind.scope(&self.endpoints().0.id, &self.id)
+    }
+
+    /// 可在写入本机存储的同一事务中复核，避免先检查、再被另一进程换包。
+    pub fn check(&self, db: &Connection) -> Result<()> {
+        let (consumer, provider) = self.endpoints();
+        // 每步都要验证完整依赖链。只复用预编译语句，结果始终取自本次事务。
+        let mut check = db.prepare_cached(
+            "SELECT EXISTS(
+               SELECT 1 FROM plugin_exchange_bindings b
+               JOIN plugins c ON c.id=b.consumer_id AND c.revision=b.consumer_revision AND c.digest=b.consumer_digest
+               JOIN plugins p ON p.id=b.plugin_id AND p.revision=b.revision AND p.digest=b.digest
+               WHERE b.consumer_id=?1 AND b.kind=?2 AND b.id=?3 AND b.selection=?4
+                 AND b.consumer_revision=?5 AND b.plugin_id=?6 AND b.revision=?7
+                 AND c.enabled=1 AND p.enabled=1)",
+        )?;
+        let valid: bool = check.query_row(
+            params![
+                consumer.id,
+                self.kind.as_str(),
+                self.id,
+                self.selection,
+                consumer.revision,
+                provider.id,
+                provider.revision
+            ],
+            |row| row.get(0),
+        )?;
+        if !valid {
+            return Err(PluginError::Conflict);
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug)]
+struct Endpoints {
+    revision: String,
+    problem: Option<String>,
+    required: Vec<ExchangeRoute>,
+    calls: BTreeMap<String, Option<ExchangeRoute>>,
+    events: BTreeMap<String, Vec<ExchangeRoute>>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub(crate) struct ExchangeSnapshot(Arc<BTreeMap<String, Endpoints>>);
+
+impl ExchangeSnapshot {
+    fn endpoints(&self, id: &str, revision: &str) -> Result<&Endpoints> {
+        let endpoints = self
+            .0
+            .get(id)
+            .filter(|p| p.revision == revision)
+            .ok_or(PluginError::Conflict)?;
+        if let Some(problem) = &endpoints.problem {
+            return Err(PluginError::Denied(problem.clone()));
+        }
+        Ok(endpoints)
+    }
+
+    pub(crate) fn check_required(&self, id: &str, revision: &str) -> Result<()> {
+        self.endpoints(id, revision).map(|_| ())
+    }
+
+    pub(in crate::plugins) fn required_routes(
+        &self,
+        id: &str,
+        revision: &str,
+    ) -> Result<Vec<ExchangeRoute>> {
+        Ok(self.endpoints(id, revision)?.required.clone())
+    }
+
+    /// 只暴露已授权、已选择且双方都就绪的能力标识。
+    pub(in crate::plugins) fn available(&self, id: &str, revision: &str) -> Result<Vec<String>> {
+        Ok(self
+            .endpoints(id, revision)?
+            .calls
+            .iter()
+            .filter(|(_, route)| route.is_some())
+            .map(|(name, _)| name.clone())
+            .collect())
+    }
+
+    pub(in crate::plugins) fn call(
+        &self,
+        id: &str,
+        revision: &str,
+        capability: &str,
+    ) -> Result<Option<ExchangeRoute>> {
+        self.endpoints(id, revision)?
+            .calls
+            .get(capability)
+            .cloned()
+            .ok_or_else(|| PluginError::Denied("插件未获准调用这项能力".into()))
+    }
+
+    pub(in crate::plugins) fn subscribers(
+        &self,
+        id: &str,
+        revision: &str,
+        event: &str,
+    ) -> Result<Vec<ExchangeRoute>> {
+        self.endpoints(id, revision)?
+            .events
+            .get(event)
+            .cloned()
+            .ok_or_else(|| PluginError::Denied("插件未获准发布此事件".into()))
+    }
+
+    pub(in crate::plugins) fn targets(
+        &self,
+        id: &str,
+        revision: &str,
+    ) -> Result<Vec<ExtensionTarget>> {
+        let endpoints = self.endpoints(id, revision)?;
+        let mut targets = BTreeMap::new();
+        for route in endpoints
+            .calls
+            .values()
+            .flatten()
+            .chain(endpoints.events.values().flatten())
+        {
+            targets.insert(&route.target.id, &route.target);
+        }
+        Ok(targets.into_values().cloned().collect())
+    }
+}
+
+/// 必需项未就绪时阻止该插件的入口，但不阻塞其他插件。订阅者尚未完成
+/// 自己的依赖配置时不接收事件，以免它的错误拖累发布者。
+fn attach(all: &mut BTreeMap<String, Endpoints>, row: ExchangeBinding) -> Result<()> {
+    let owner = all.get_mut(&row.consumer_id).ok_or(PluginError::Conflict)?;
+    if !row.granted || row.revision.is_none() {
+        if row.granted && row.kind == ExchangeKind::Capability {
+            owner.calls.insert(row.id.clone(), None);
+        }
+        if row.required && owner.problem.is_none() {
+            owner.problem = Some(format!(
+                "插件「{}」的必需依赖「{}」尚未就绪，请在「本机插件」中检查授权并选择兼容的提供方",
+                row.consumer_name, row.name,
+            ));
+        }
+        return Ok(());
+    }
+    let consumer = ExtensionTarget {
+        id: row.consumer_id,
+        revision: row.consumer_revision,
+        selection: None,
+    };
+    let provider = ExtensionTarget {
+        id: row.plugin_id.ok_or(PluginError::Conflict)?,
+        revision: row.revision.ok_or(PluginError::Conflict)?,
+        selection: None,
+    };
+    let (source, target) = row.kind.direction(consumer, provider);
+    let route = ExchangeRoute {
+        source,
+        target,
+        selection: row.selection,
+        kind: row.kind,
+        id: row.id,
+        version: row.selected_version.ok_or(PluginError::Conflict)?,
+    };
+    if row.required {
+        owner.required.push(route.clone());
+    }
+    match route.kind {
+        ExchangeKind::Capability => {
+            owner.calls.insert(route.id.clone(), Some(route));
+        }
+        ExchangeKind::Event => {
+            all.get_mut(&route.source.id)
+                .and_then(|p| p.events.get_mut(&route.id))
+                .ok_or(PluginError::Conflict)?
+                .push(route);
+        }
+    }
+    Ok(())
+}
+
+pub(in crate::plugins) fn snapshot(
+    db: &Connection,
+    items: Option<&[Installed]>,
+) -> Result<ExchangeSnapshot> {
+    let loaded;
+    let items = if let Some(items) = items {
+        items
+    } else {
+        loaded = registry::exchange_items(db)?;
+        &loaded
+    };
+    let mut endpoints = BTreeMap::new();
+    for item in items.iter().filter(|item| item.services_available()) {
+        let Some(s) = item
+            .manifest
+            .services
+            .as_ref()
+            .filter(|s| s.has_contracts())
+        else {
+            continue;
+        };
+        let events = s
+            .publishes
+            .iter()
+            .filter(|p| item.grants.contains(&p.permission()))
+            .map(|p| (p.id.clone(), Vec::new()))
+            .collect();
+        endpoints.insert(
+            item.manifest.id.clone(),
+            Endpoints {
+                revision: item.revision.clone(),
+                problem: None,
+                required: Vec::new(),
+                calls: BTreeMap::new(),
+                events,
+            },
+        );
+    }
+    if !endpoints.is_empty() {
+        let rows = bindings(db, items, false)?;
+        // 先处理必需依赖缺失，再接入已授权的订阅者。保留同一事件内按插件 id
+        // 的顺序，即使调用方为同一事务提供的 items 尚未排序。
+        let mut subscriptions = Vec::new();
+        for row in rows {
+            if row.kind == ExchangeKind::Event && row.revision.is_some() {
+                subscriptions.push(row);
+            } else {
+                attach(&mut endpoints, row)?;
+            }
+        }
+        subscriptions.sort_unstable_by(|a, b| a.consumer_id.cmp(&b.consumer_id));
+        for row in subscriptions {
+            if endpoints
+                .get(&row.consumer_id)
+                .is_some_and(|p| p.problem.is_none())
+            {
+                attach(&mut endpoints, row)?;
+            }
+        }
+    }
+    Ok(ExchangeSnapshot(Arc::new(endpoints)))
+}
+
+impl PluginManager {
+    pub(crate) async fn exchange_snapshot(&self) -> Result<ExchangeSnapshot> {
+        let registry = self.registry.clone();
+        blocking(move || {
+            registry.with_db(|db| {
+                let tx = db.transaction()?;
+                let result = snapshot(&tx, None)?;
+                tx.commit()?;
+                Ok(result)
+            })
+        })
+        .await
+    }
+}

@@ -181,6 +181,13 @@ fn read_manifest(bytes: &[u8]) -> Result<Manifest> {
             json["app"].as_str(),
             semver::Version::new(2, 0, 0),
         )?;
+        if Services::only_empty_contract_fields(&json["services"])
+            && range.matches(&semver::Version::new(2, 4, u64::MAX))
+        {
+            return Err(invalid(
+                "兼容 2.4 时请省略空的 provides、requires、publishes 和 subscribes 列表，或把 api 下限设为 2.5",
+            ));
+        }
         if json
             .get("ui")
             .and_then(|v| v.as_array())

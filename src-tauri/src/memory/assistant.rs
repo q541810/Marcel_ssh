@@ -4,11 +4,14 @@
 //! 不落会话库、不进会话列表——agent loop 的那些机制（SSH 会话、风险评估、落库、
 //! 压缩、回合折叠）它一样都用不上，硬套只会处处打补丁。
 //!
-//! 一次请求（`run`）里所有 `memory_apply` 共用一个 batch：界面上的「撤销这次」就是
-//! `revert_batch` 这一个 batch。
+//! 内置库的一次请求（`run`）共用一个撤销批次。插件库有独立记录，
+//! 只提供操作进度，不生成内置撤销凭据。
+mod library;
+#[cfg(all(test, target_os = "windows"))]
+mod provider_tests;
+mod tools;
 
-use std::collections::HashMap;
-use std::sync::Mutex;
+use library::Library;
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -25,7 +28,6 @@ use super::model::{
     preview_content, BatchContext, Inject, Kind, MemoryItem, MemoryOpRecord, MemoryPatch,
     NewMemory, Scope, ScopeRef, Source, WriteOp,
 };
-use super::reflect::emit_changed;
 
 /// 一次请求最多几轮工具调用。
 const MAX_ROUNDS: usize = 16;
@@ -37,43 +39,8 @@ const LIST_MAX: usize = 300;
 
 pub const EVENT_PROGRESS: &str = "memory-assistant-progress";
 
-/// 进行中的请求（run_id → 取消信号）。
-#[derive(Default)]
-pub struct AssistantRuns {
-    cancels: Mutex<HashMap<String, tokio::sync::watch::Sender<bool>>>,
-}
-
-impl AssistantRuns {
-    pub fn cancel(&self, run_id: &str) -> bool {
-        match self
-            .cancels
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(run_id)
-        {
-            Some(tx) => {
-                let _ = tx.send(true);
-                true
-            }
-            None => false,
-        }
-    }
-}
-
-struct RunGuard<'a> {
-    runs: &'a AssistantRuns,
-    run_id: String,
-}
-
-impl Drop for RunGuard<'_> {
-    fn drop(&mut self) {
-        self.runs
-            .cancels
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(&self.run_id);
-    }
-}
+/// 取消同时覆盖模型等待与插件工具调用，复用有代次保护的注册表。
+pub type AssistantRuns = crate::cancel::CancellationRegistry;
 
 /// 对话框里之前的往来（只有文字，工具过程不回放）。
 #[derive(Debug, Clone, Deserialize)]
@@ -321,13 +288,14 @@ fn render_items(items: &[MemoryItem], machines: &Machines, truncate_long: bool) 
 
 /// `memory_list` 的 `ids` 参数：给了就按 id 读全文，不筛选。
 fn read_ids(args: &Value) -> Option<Vec<String>> {
+    let mut seen = std::collections::HashSet::new();
     let ids: Vec<String> = args
         .get("ids")?
         .as_array()?
         .iter()
         .filter_map(|v| v.as_str())
         .map(str::trim)
-        .filter(|s| !s.is_empty())
+        .filter(|s| !s.is_empty() && seen.insert(*s))
         .map(String::from)
         .collect();
     (!ids.is_empty()).then_some(ids)
@@ -379,9 +347,15 @@ fn to_write_op(raw: &Value, machines: &Machines) -> Result<WriteOp, String> {
         "update" => {
             let id = str_arg(raw, "id").ok_or("update 必须给 id")?.to_string();
             let version = version.ok_or("update 必须带 version（memory_list 里的 v）")?;
-            let scope = match str_arg(raw, "scope").and_then(Scope::parse) {
-                Some(s) => Some(resolve_scope(s, raw, machines)?),
-                None => None,
+            let scope = match raw.get("scope") {
+                None | Some(Value::Null) => None,
+                Some(value) => {
+                    let s = value
+                        .as_str()
+                        .and_then(Scope::parse)
+                        .ok_or("scope 只能是 user / group / host")?;
+                    Some(resolve_scope(s, raw, machines)?)
+                }
             };
             Ok(WriteOp::Update {
                 id,
@@ -405,200 +379,11 @@ fn to_write_op(raw: &Value, machines: &Machines) -> Result<WriteOp, String> {
 }
 
 struct Ctx<'a> {
+    library: &'a Library,
     state: &'a AppState,
     machines: Machines,
     batch: BatchContext,
     ops: Vec<MemoryOpRecord>,
-}
-
-impl Ctx<'_> {
-    fn exec(&mut self, call: &ToolCall) -> String {
-        let args = &call.arguments;
-        let store = &self.state.memory.store;
-        match call.name.as_str() {
-            "memory_list" => {
-                // 按 id 读完整正文：列表里标了「已截断」的，改写之前先在这里读到全文。
-                if let Some(ids) = read_ids(args) {
-                    let mut items = Vec::new();
-                    let mut missing = Vec::new();
-                    for id in ids {
-                        match store.get(&id) {
-                            Ok(Some(m)) => items.push(m),
-                            Ok(None) => missing.push(id),
-                            Err(e) => return format!("读取失败：{e}"),
-                        }
-                    }
-                    let mut out = if items.is_empty() {
-                        "（没有找到这些 id 对应的记忆）".to_string()
-                    } else {
-                        render_items(&items, &self.machines, false)
-                    };
-                    if !missing.is_empty() {
-                        out.push_str(&format!("\n找不到：{}", missing.join("、")));
-                    }
-                    return out;
-                }
-                let scope = str_arg(args, "scope").and_then(Scope::parse);
-                let limit = usize_arg(args, "limit", LIST_DEFAULT, LIST_MAX);
-                let mut items = match store.list_all() {
-                    Ok(i) => i,
-                    Err(e) => return format!("读取失败：{e}"),
-                };
-                if let Some(s) = scope {
-                    items.retain(|m| m.scope == s);
-                    match s {
-                        Scope::Host => {
-                            if let Some(h) = str_arg(args, "host") {
-                                match self.machines.by_label(h) {
-                                    Some(c) => items.retain(|m| m.scope_key == c.id),
-                                    None => return format!("找不到机器「{h}」"),
-                                }
-                            }
-                        }
-                        Scope::Group => {
-                            if let Some(g) = str_arg(args, "group") {
-                                items.retain(|m| m.scope_key == g);
-                            }
-                        }
-                        Scope::User => {}
-                    }
-                }
-                if let Some(q) = str_arg(args, "query") {
-                    let terms: Vec<String> =
-                        q.split_whitespace().map(|t| t.to_lowercase()).collect();
-                    let mut scored: Vec<(usize, MemoryItem)> = items
-                        .into_iter()
-                        .filter_map(|m| {
-                            let hay = format!("{}\n{}", m.title, m.content).to_lowercase();
-                            let s = terms.iter().filter(|t| hay.contains(t.as_str())).count();
-                            (s > 0).then_some((s, m))
-                        })
-                        .collect();
-                    scored.sort_by_key(|b| std::cmp::Reverse(b.0));
-                    items = scored.into_iter().map(|(_, m)| m).collect();
-                }
-                let total = items.len();
-                items.truncate(limit);
-                let mut out = render_items(&items, &self.machines, true);
-                if total > items.len() {
-                    out.push_str(&format!("\n……共 {total} 条，只列出前 {}", items.len()));
-                }
-                out
-            }
-            "memory_apply" => {
-                let Some(raw_ops) = args.get("ops").and_then(|v| v.as_array()) else {
-                    return "缺少 ops 数组".into();
-                };
-                let mut ops = Vec::with_capacity(raw_ops.len());
-                for (i, raw) in raw_ops.iter().enumerate() {
-                    match to_write_op(raw, &self.machines) {
-                        Ok(op) => ops.push(op),
-                        Err(e) => return format!("第 {} 条操作有误，整批未提交：{e}", i + 1),
-                    }
-                }
-                if ops.is_empty() {
-                    return "ops 是空的，没有提交任何修改".into();
-                }
-                match store.apply(&self.batch, &ops) {
-                    Ok(records) => {
-                        let n = records.len();
-                        self.ops.extend(records);
-                        emit_changed(self.state, Source::Assistant, None);
-                        format!("已提交 {n} 条修改")
-                    }
-                    Err(e) => format!("整批未提交：{e}"),
-                }
-            }
-            "history_list" | "history_search" => {
-                let Some(h) = str_arg(args, "host") else {
-                    return "必须给 host".into();
-                };
-                let Some(conn) = self.machines.by_label(h) else {
-                    return format!("找不到机器「{h}」");
-                };
-                let db = &self.state.conversation_db;
-                if call.name == "history_list" {
-                    let limit = usize_arg(args, "limit", 30, 100);
-                    let epoch = chrono::DateTime::<chrono::Utc>::MIN_UTC;
-                    match db.recent_root_conversations(
-                        epoch,
-                        Some(std::slice::from_ref(&conn.id)),
-                        limit,
-                    ) {
-                        Ok(list) if list.is_empty() => "这台机器没有历史会话".into(),
-                        Ok(list) => list
-                            .iter()
-                            .map(|c| {
-                                format!(
-                                    "- conversation_id={} 「{}」（最后活动 {}）",
-                                    c.id,
-                                    c.title,
-                                    c.updated_at.get(..10).unwrap_or(&c.updated_at)
-                                )
-                            })
-                            .collect::<Vec<_>>()
-                            .join("\n"),
-                        Err(e) => format!("读取失败：{e}"),
-                    }
-                } else {
-                    let Some(q) = str_arg(args, "query") else {
-                        return "必须给 query".into();
-                    };
-                    let terms: Vec<String> = q.split_whitespace().map(String::from).collect();
-                    let limit = usize_arg(args, "limit", 20, 50);
-                    match db.search_connections_history(
-                        std::slice::from_ref(&conn.id),
-                        &terms,
-                        None,
-                        limit,
-                    ) {
-                        Ok(hits) if hits.is_empty() => "没有命中".into(),
-                        Ok(hits) => hits
-                            .iter()
-                            .map(|h| {
-                                format!(
-                                    "- conversation_id={} 「{}」 {} [{}] {}",
-                                    h.conversation_id,
-                                    h.conversation_title,
-                                    h.created_at.get(..10).unwrap_or(&h.created_at),
-                                    h.role,
-                                    h.snippet
-                                )
-                            })
-                            .collect::<Vec<_>>()
-                            .join("\n"),
-                        Err(e) => format!("检索失败：{e}"),
-                    }
-                }
-            }
-            "history_read" => {
-                let Some(cid) = str_arg(args, "conversation_id") else {
-                    return "必须给 conversation_id".into();
-                };
-                let page = args.get("page").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
-                let db = &self.state.conversation_db;
-                match db.get_conversation(cid) {
-                    Ok(Some(c)) if c.parent_conversation_id.is_none() => {}
-                    Ok(_) => return "找不到这个会话（或它是子对话）".into(),
-                    Err(e) => return format!("读取失败：{e}"),
-                }
-                let text = match db.read_assistant_transcript(cid) {
-                    Ok(transcript) => transcript.finish().0,
-                    Err(e) => return format!("读取失败：{e}"),
-                };
-                let mut chars = text.chars().skip(page.saturating_mul(HISTORY_PAGE_CHARS));
-                let mut out: String = chars.by_ref().take(HISTORY_PAGE_CHARS).collect();
-                if out.is_empty() {
-                    return "没有更多内容了".into();
-                }
-                if chars.next().is_some() {
-                    out.push_str(&format!("\n\n（未完，next_page={}）", page + 1));
-                }
-                out
-            }
-            other => format!("没有工具 {other}"),
-        }
-    }
 }
 
 fn scope_phrase(args: &Value) -> String {
@@ -772,6 +557,7 @@ fn focus_text(focus: Option<&ScopeRef>, machines: &Machines) -> Option<String> {
 }
 
 /// 跑一次请求。返回最终回复与本次改动。
+#[allow(clippy::too_many_arguments)]
 pub async fn run(
     state: &AppState,
     run_id: &str,
@@ -779,21 +565,18 @@ pub async fn run(
     prompt: &str,
     focus: Option<ScopeRef>,
     model_id: Option<&str>,
+    selection: Option<&str>,
+    revision: Option<&str>,
 ) -> Result<AssistantReply, AppError> {
-    let (cancel_tx, mut cancel_rx) = tokio::sync::watch::channel(false);
-    state
+    let registration = state
         .memory
         .assistant
-        .cancels
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .insert(run_id.to_string(), cancel_tx);
-    let _guard = RunGuard {
-        runs: &state.memory.assistant,
-        run_id: run_id.to_string(),
-    };
-
+        .try_register(run_id)
+        .ok_or_else(|| AppError::Other("这次整理已经开始，请勿重复提交".into()))?;
+    let mut cancel_rx = registration.receiver();
     let connections = state.connection_store.read().await.get_all().to_vec();
+    let library = Library::open(state, selection, revision, &connections, focus.as_ref()).await?;
+    let plugin = matches!(library, Library::Plugin { .. });
     let machines = Machines::new(&connections);
     let machine_list: Vec<Value> = machines
         .entries
@@ -804,6 +587,7 @@ pub async fn run(
         "整理助手",
         &json!({
             "machines": machine_list,
+            "plugin": plugin,
             "focus": focus_text(focus.as_ref(), &machines),
         }),
     );
@@ -820,6 +604,7 @@ pub async fn run(
     messages.push(LlmMessage::user(prompt.to_string()));
 
     let mut ctx = Ctx {
+        library: &library,
         state,
         machines,
         batch: BatchContext::new(Source::Assistant, None),
@@ -853,31 +638,30 @@ pub async fn run(
             return Err(AppError::Cancelled("已停止".into()));
         }
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<StreamEvent>();
-        let app_fwd = app.clone();
-        let run_fwd = run_id.to_string();
-        let forwarder = tokio::spawn(async move {
+        // 和本轮模型请求同生共死，切库/撤权时不留下仍在转发的后台任务。
+        let forward = async {
             while let Some(ev) = rx.recv().await {
-                if let (StreamEvent::TextDelta { text }, Some(app)) = (&ev, &app_fwd) {
-                    let _ = app.emit(
-                        EVENT_PROGRESS,
-                        ProgressEvent {
-                            run_id: run_fwd.clone(),
-                            kind: "text",
-                            text: text.clone(),
-                            batch_id: None,
-                            ops: Vec::new(),
-                            step: None,
-                        },
-                    );
+                if let StreamEvent::TextDelta { text } = ev {
+                    emit("text", text, Vec::new(), None, None);
                 }
             }
-        });
-        let result = manager
-            .stream_chat(&messages, &tools, &tx, Some(&mut cancel_rx))
-            .await;
-        drop(tx);
-        let _ = forwarder.await;
-        let reply = result?;
+        };
+        let completion = async {
+            let result = manager
+                .stream_chat(&messages, &tools, &tx, Some(&mut cancel_rx))
+                .await;
+            drop(tx);
+            result
+        };
+        let reply = library
+            .while_current(async {
+                // 插件分页完成到下一次发往模型之间，用户仍有可能编辑连接。
+                library.check_scopes(state).await?;
+                let result = tokio::join!(completion, forward).0;
+                library.check_scopes(state).await?;
+                result
+            })
+            .await?;
         if *cancel_rx.borrow() {
             return Err(AppError::Cancelled("已停止".into()));
         }
@@ -913,7 +697,14 @@ pub async fn run(
                 Some(step.clone()),
             );
             let applied_before = ctx.ops.len();
-            let output = ctx.exec(call);
+            if *cancel_rx.borrow() {
+                return Err(AppError::Cancelled("已停止".into()));
+            }
+            let result = tokio::select! {
+                biased;
+                _ = cancel_rx.changed() => Err(AppError::Cancelled("已停止".into())),
+                out = library.while_current(ctx.exec(call)) => out,
+            };
             if ctx.ops.len() > applied_before {
                 emit(
                     "ops",
@@ -923,6 +714,16 @@ pub async fn run(
                     None,
                 );
             }
+            let output = match result {
+                Ok(output) => output,
+                Err(error) => {
+                    step.running = false;
+                    step.ok = false;
+                    step.outcome = error.to_string().chars().take(80).collect();
+                    emit("step", String::new(), Vec::new(), None, Some(step));
+                    return Err(error);
+                }
+            };
             let (outcome, ok) = summarize_outcome(&call.name, &output);
             step.outcome = outcome;
             step.ok = ok;
@@ -947,8 +748,12 @@ pub async fn run(
     }
     let batch_id = (!ctx.ops.is_empty()).then(|| ctx.batch.batch_id.clone());
     Ok(AssistantReply {
-        text: "这次要处理的内容太多，我先停在这里。已经做的改动见下方清单，可以接着让我继续。"
-            .into(),
+        text: if plugin {
+            "这次要处理的内容较多，已先停止。请核对插件记忆库中的改动后再继续。"
+        } else {
+            "这次要处理的内容太多，我先停在这里。已经做的改动见下方清单，可以接着让我继续。"
+        }
+        .into(),
         batch_id,
         ops: ctx.ops,
         steps,
@@ -959,7 +764,7 @@ pub async fn run(
 mod tests {
     use super::*;
 
-    fn conn(id: &str, name: &str) -> SavedConnection {
+    pub(super) fn conn(id: &str, name: &str) -> SavedConnection {
         SavedConnection {
             id: id.into(),
             name: name.into(),
@@ -1002,6 +807,14 @@ mod tests {
             to_write_op(&json!({"op":"delete","id":"m1"}), &m).is_err(),
             "删除必须带版本"
         );
+        assert!(
+            to_write_op(
+                &json!({"op":"update","id":"m1","version":1,"scope":"unknown","title":"一"}),
+                &m
+            )
+            .is_err(),
+            "不能忽略错误的目标范围后继续改写标题"
+        );
         let upd = to_write_op(
             &json!({"op":"update","id":"m1","version":3,"scope":"user"}),
             &m,
@@ -1011,6 +824,12 @@ mod tests {
             upd,
             WriteOp::Update { expected_version: Some(3), patch, .. } if patch.scope == Some(ScopeRef::user())
         ));
+    }
+
+    #[test]
+    fn read_ids_keep_first_request_order_without_copying_long_entries_twice() {
+        let args = json!({"ids":["b"," a ","b","","a"]});
+        assert_eq!(read_ids(&args).unwrap(), ["b", "a"]);
     }
 
     #[test]

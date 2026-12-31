@@ -16,6 +16,22 @@ const QUOTA: usize = 4 * 1024 * 1024;
 // 短键、空值也会消耗空间。按每条记录及实际键值的 UTF-8 字节总数结算。
 const ROW_COST: usize = 64;
 
+/// 同一修订在一个进程里按次串行，但 GUI 和独立 MCP 使用不同的运行时。
+/// 只记上一步已经提交的本包版本，不能跨 WASM / HTTP 等待持有数据库写锁。
+#[derive(Default)]
+pub(super) struct MemoryRevision(parking_lot::Mutex<Option<i64>>);
+
+fn kv_revision(db: &Connection, item: &Installed) -> Result<i64> {
+    Ok(db
+        .query_row(
+            "SELECT kv_revision FROM plugin_state WHERE plugin_id=?1 AND digest=?2",
+            params![item.manifest.id, item.digest],
+            |row| row.get(0),
+        )
+        .optional()?
+        .unwrap_or(0))
+}
+
 #[derive(Deserialize)]
 #[serde(tag = "op", rename_all = "lowercase", deny_unknown_fields)]
 pub(super) enum Storage {
@@ -82,6 +98,30 @@ pub(super) fn init(db: &Connection) -> Result<()> {
          AFTER DELETE ON plugin_accounts BEGIN
             DELETE FROM plugin_kv WHERE account_id=OLD.account_id AND namespace IN
               (SELECT namespace FROM plugin_state WHERE plugin_id=OLD.plugin_id);
+         END;",
+    )?;
+    // 确认旧包时也可能已有数据。保留原表和键值，旧客户端使用列名写入，
+    // 由触发器递增相同的版本。换包、清空、换账号仍由安装修订控制。
+    let has_revision = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('plugin_state') WHERE name='kv_revision')",
+        [],
+        |r| r.get::<_, bool>(0),
+    )?;
+    if !has_revision {
+        db.execute_batch(
+            "ALTER TABLE plugin_state ADD COLUMN kv_revision INTEGER NOT NULL DEFAULT 0;",
+        )?;
+    }
+    db.execute_batch(
+        "CREATE TRIGGER IF NOT EXISTS plugin_kv_revision_insert AFTER INSERT ON plugin_kv BEGIN
+            UPDATE plugin_state SET kv_revision=kv_revision+1 WHERE namespace=NEW.namespace;
+         END;
+         CREATE TRIGGER IF NOT EXISTS plugin_kv_revision_update
+         AFTER UPDATE OF value ON plugin_kv WHEN OLD.value<>NEW.value BEGIN
+            UPDATE plugin_state SET kv_revision=kv_revision+1 WHERE namespace=NEW.namespace;
+         END;
+         CREATE TRIGGER IF NOT EXISTS plugin_kv_revision_delete AFTER DELETE ON plugin_kv BEGIN
+            UPDATE plugin_state SET kv_revision=kv_revision+1 WHERE namespace=OLD.namespace;
          END;",
     )?;
     Ok(())
@@ -240,6 +280,18 @@ impl Registry {
             if account_id == Some("") || state.active_account.as_deref() != account_id {
                 return Err(PluginError::Conflict);
             }
+            // 前一次读到“尚无数据”也算快照。写步骤在同一 IMMEDIATE 事务里
+            // 先核对再写；不自动重跑插件，以免重放它先前发出的外部请求。
+            let mut expected = authority
+                .and_then(|a| a.memory.as_deref())
+                .map(|memory| memory.0.lock());
+            if let Some(prior) = expected.as_deref().copied().flatten() {
+                if kv_revision(&tx, &item)? != prior {
+                    return Err(PluginError::Runtime(
+                        "插件记忆刚被其他操作更新，请重新查询后再试".into(),
+                    ));
+                }
+            }
             let bucket = account_id.unwrap_or("");
             let result = match &step {
                 Storage::Get { key } => {
@@ -269,10 +321,17 @@ impl Registry {
                     result
                 }
             };
+            let revision = expected
+                .as_ref()
+                .map(|_| kv_revision(&tx, &item))
+                .transpose()?;
             if cancelled() {
                 return Err(PluginError::Cancelled);
             }
             tx.commit()?;
+            if let Some(snapshot) = expected.as_deref_mut() {
+                *snapshot = revision;
+            }
             Ok(result)
         })
     }

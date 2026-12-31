@@ -47,6 +47,33 @@ const SUMMARY: &str = "SELECT id,revision,enabled,grants,manifest,digest,previou
                        EXISTS(SELECT 1 FROM model_key_slots WHERE revision=plugins.revision)
                        FROM plugins";
 
+impl super::PluginManager {
+    /// 删连接时仅判断是否可能另有记忆。停用或换版后仍可能保留插件数据。
+    /// 不探测密钥，不查询具体机器，也不向任何插件透露删除目标。
+    pub(crate) async fn has_memory_provider(&self) -> Result<bool> {
+        let registry = self.registry.clone();
+        super::manager::blocking(move || {
+            registry.with_db(|db| {
+                Ok(db.query_row(
+                    "SELECT EXISTS(
+                        SELECT 1 FROM plugins p
+                        WHERE EXISTS(
+                            SELECT 1 FROM json_each(p.manifest, '$.services.providers') s
+                            WHERE json_extract(s.value, '$.kind') = ?1
+                        ) OR EXISTS(
+                            SELECT 1 FROM json_each(p.previous_manifest, '$.services.providers') s
+                            WHERE json_extract(s.value, '$.kind') = ?1
+                        )
+                    )",
+                    [super::ProviderKind::Memory.as_str()],
+                    |row| row.get(0),
+                )?)
+            })
+        })
+        .await
+    }
+}
+
 impl Registry {
     pub fn new(base: &Path) -> Self {
         Self {
@@ -120,7 +147,7 @@ impl Registry {
         self.cleanup_accounts_locked();
     }
 
-    // 调用方已在阻塞线程。仅启动 SSH、无头 MCP 不需要打开插件库。
+    // 调用方已在阻塞线程。仅使用 SSH 或未启用记忆的无头 MCP 时无需打开插件库。
     pub(super) fn with_db<T>(&self, f: impl FnOnce(&mut Connection) -> Result<T>) -> Result<T> {
         let mut guard = self.db.lock();
         if guard.is_none() {
@@ -165,6 +192,8 @@ impl Registry {
             accounts::init(&tx)?;
             storage::init(&tx)?;
             bindings::init(&tx)?;
+            super::exchange::init(&tx)?;
+            super::profiles::init(&tx)?;
             artifacts::init(&tx)?;
             tx.commit()?;
             *guard = Some(db);
@@ -176,10 +205,16 @@ impl Registry {
     /// Hooks 和服务选择，不为无关的模型探测密钥链或读取所有插件的本地数据。
     pub(super) fn extension_snapshot(
         &self,
-    ) -> Result<(Vec<Installed>, Vec<super::ProviderBinding>)> {
+        conversation_id: Option<&str>,
+    ) -> Result<(
+        Vec<Installed>,
+        Vec<super::ProviderBinding>,
+        super::exchange::ExchangeSnapshot,
+    )> {
         self.with_db(|db| {
             let tx = db.transaction()?;
-            let items = {
+            let mut unavailable_hook = None;
+            let mut items = {
                 let mut stmt = tx.prepare(&format!("{SUMMARY} ORDER BY id"))?;
                 let mut rows = stmt.query([])?;
                 let mut items = Vec::new();
@@ -198,15 +233,48 @@ impl Registry {
                     }
                     if item.services_available() {
                         items.push(item);
-                    } else if item.problem.is_some() {
-                        check_unavailable_hooks(row, &item)?;
+                    } else if item.problem.is_some() && unavailable_hook.is_none() {
+                        unavailable_hook = check_unavailable_hooks(row, &item).err();
                     }
                 }
                 items
             };
-            let bindings = bindings::all(&tx, Some(&items))?;
+            let profile = match conversation_id {
+                Some(id) => super::profiles::resolve(&tx, id, &items)?,
+                None => None,
+            };
+            if let Some(profile) = &profile {
+                // 失效的成员已由组合校验拒绝；组合外的拦截器不参与这次任务。
+                items.retain(|item| profile.allowed.contains(&item.manifest.id));
+            } else if let Some(problem) = unavailable_hook {
+                return Err(problem);
+            }
+            let exchange = super::exchange::snapshot(&tx, Some(&items))?;
+            let mut available = Vec::with_capacity(items.len());
+            for item in items {
+                if item
+                    .manifest
+                    .services
+                    .as_ref()
+                    .is_some_and(|s| s.has_contracts())
+                {
+                    if let Err(error) = exchange.check_required(&item.manifest.id, &item.revision) {
+                        // 组合中指定的成员或主动拦截器不能被悄悄摘掉。全局的普通扩展
+                        // 可暂时不参与发现，服务绑定仍保留原选择并标为不可用。
+                        if profile.is_some() || blocking_hook(&item.grants).is_some() {
+                            return Err(error);
+                        }
+                        continue;
+                    }
+                }
+                available.push(item);
+            }
+            let bindings = match profile {
+                Some(profile) => profile.bindings,
+                None => super::profiles::global_bindings(&tx, conversation_id, &available)?,
+            };
             tx.commit()?;
-            Ok((items, bindings))
+            Ok((available, bindings, exchange))
         })
     }
 
@@ -353,6 +421,7 @@ impl Registry {
             if actual.as_deref() != expected {
                 return Err(PluginError::Conflict);
             }
+            let routes = super::profiles::MemoryRoutes::involving(&tx, id)?;
             let revision = match &update {
                 Update::ModelKey(next) => next.to_string(),
                 _ => Uuid::new_v4().to_string(),
@@ -410,8 +479,12 @@ impl Registry {
             }
             accounts::revoke(&tx, id)?;
             let installed = read_current(&tx, id, true)?;
+            let changed = routes.map(|before| before.finish(&tx)).transpose()?;
             ticket.before_commit()?;
             tx.commit()?;
+            if let Some(changed) = changed {
+                changed.cancel(&ticket);
+            }
             if let Some(rev) = expected {
                 ticket.invalidate(id, rev);
             }
@@ -434,10 +507,30 @@ impl Registry {
             ticket.check()?;
             let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
             let item = active_services(&tx, id, revision)?;
+            let routes = super::profiles::MemoryRoutes::involving(&tx, id)?;
             apply(&tx, &item)?;
+            // 改显示设置等不换库的操作会取消在途调用，但不应丢掉等待复盘的消息。
+            // 在迁移账号修订前比较当前账号，避免新账号读到上一份库的会话。
+            let old_account = item
+                .services
+                .as_ref()
+                .and_then(|s| s.active_account.as_deref());
+            let account_changed_at = if item
+                .manifest
+                .services
+                .as_ref()
+                .is_some_and(|s| s.accounts.is_some())
+                && accounts::summary(&tx, id)?.1.as_deref() != old_account
+            {
+                Some(chrono::Utc::now().timestamp_millis())
+            } else {
+                None
+            };
             let next = Uuid::new_v4().to_string();
             accounts::advance(&tx, id, revision, &next)?;
-            bindings::advance(&tx, &item, &next)?;
+            bindings::advance(&tx, &item, &next, account_changed_at)?;
+            super::exchange::advance(&tx, &item, &next)?;
+            super::profiles::advance(&tx, &item, &next, account_changed_at)?;
             if tx.execute(
                 "UPDATE plugins SET revision=?3 WHERE id=?1 AND revision=?2",
                 params![id, revision, next],
@@ -446,8 +539,12 @@ impl Registry {
                 return Err(PluginError::Conflict);
             }
             let installed = active_services(&tx, id, &next)?;
+            let changed = routes.map(|before| before.finish(&tx)).transpose()?;
             ticket.before_commit()?;
             tx.commit()?;
+            if let Some(changed) = changed {
+                changed.cancel(&ticket);
+            }
             ticket.invalidate(id, revision);
             Ok(installed)
         })
@@ -456,7 +553,7 @@ impl Registry {
 
 /// 界面声明可能包含脚本。仅检查库内清单的结构不足以确认它来自已安装的包。
 /// 同一读事务逐包借用 SQLite 的字节，核对整包摘要，仅解压根目录清单。
-fn ui_archive_matches(db: &Connection, item: &Installed) -> Result<bool> {
+pub(super) fn ui_archive_matches(db: &Connection, item: &Installed) -> Result<bool> {
     let matches = db
         .query_row(
             "SELECT archive FROM plugins WHERE id=?1 AND revision=?2 AND length(archive)<=?3",
@@ -480,6 +577,26 @@ fn encode(value: &impl serde::Serialize) -> Result<String> {
 
 pub(super) fn current(db: &Connection, id: &str) -> Result<Option<Installed>> {
     read_current(db, id, false)
+}
+
+/// 选择依赖时还要说明候选包停用或未授权的原因。只读声明和本地状态，
+/// 不探测模型密钥或触发任何服务；调用前仍须由执行入口校验实际安装包。
+pub(super) fn exchange_items(db: &Connection) -> Result<Vec<Installed>> {
+    let mut stmt = db.prepare(&format!("{SUMMARY} ORDER BY id"))?;
+    let mut items = Vec::new();
+    for row in stmt.query_map([], summary)? {
+        let mut item = row?;
+        if item
+            .manifest
+            .services
+            .as_ref()
+            .is_some_and(|s| s.has_contracts())
+        {
+            storage::populate(db, &mut item, false)?;
+            items.push(item);
+        }
+    }
+    Ok(items)
 }
 
 fn read_current(db: &Connection, id: &str, reauthorizing: bool) -> Result<Option<Installed>> {
@@ -517,6 +634,25 @@ fn check_unavailable_hooks(row: &Row<'_>, item: &Installed) -> Result<()> {
     let grants = original
         .as_deref()
         .unwrap_or(&item.manifest.permissions.required);
+    if let Some(check) = blocking_hook(grants) {
+        let id = if package::identifier(&item.manifest.id) {
+            item.manifest.id.as_str()
+        } else {
+            "标识损坏"
+        };
+        let repair = if item.needs_regrant {
+            "重新授权"
+        } else {
+            "导入兼容版本"
+        };
+        return Err(PluginError::Denied(format!(
+            "插件「{id}」的{check}不可用，已停止本次任务。请在「本机插件」中{repair}或停用该插件后重试。"
+        )));
+    }
+    Ok(())
+}
+
+fn blocking_hook(grants: &[String]) -> Option<&'static str> {
     for event in HookEvent::ALL {
         let check = match event {
             HookEvent::UserMessage => "用户消息检查",
@@ -528,22 +664,10 @@ fn check_unavailable_hooks(row: &Row<'_>, item: &Installed) -> Result<()> {
             .iter()
             .any(|key| key.strip_prefix("hook:") == Some(event.as_str()))
         {
-            let id = if package::identifier(&item.manifest.id) {
-                item.manifest.id.as_str()
-            } else {
-                "标识损坏"
-            };
-            let repair = if item.needs_regrant {
-                "重新授权"
-            } else {
-                "导入兼容版本"
-            };
-            return Err(PluginError::Denied(format!(
-                "插件「{id}」的{check}不可用，已停止本次任务。请在「本机插件」中{repair}或停用该插件后重试。"
-            )));
+            return Some(check);
         }
     }
-    Ok(())
+    None
 }
 
 fn summary(row: &Row<'_>) -> rusqlite::Result<Installed> {

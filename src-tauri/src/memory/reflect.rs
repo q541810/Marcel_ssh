@@ -14,10 +14,10 @@
 //! - **每条消息只复盘一次**：`reflection_progress` 记到哪条，下次从它之后开始；
 //! - **记忆库建立之前的消息不复盘**（功能上线前的旧会话不自动补——想补用整理助手）；
 //! - **开关关着时触发照走，但只推进进度、不调模型**：再打开时不会补旧账；
-//! - **改用插件时连同步进度也不推进**：切回内置后只看从切回时刻起的消息；
+//! - **插件服务用本机进度**：不推进内置同步进度，切换服务、账号后只处理新回合；
 //! - 全局同一时刻只跑一个复盘；同一会话不并发；有任务在跑的会话（压缩触发除外）先不复盘；
 //! - 只复盘主对话；压缩卡不进复盘输入；
-//! - 失败安静放弃：进度不动，下次时机到了再试。
+//! - 读取或提炼失败下次再试。交给插件的写入不能假定可回滚，不自动重发。
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Mutex;
@@ -34,13 +34,13 @@ use crate::llm::streaming::{AttemptUsage, StreamEvent};
 use crate::AppState;
 
 use super::model::{
-    BatchContext, Inject, Kind, MemoryItem, MemoryPatch, NewMemory, ReflectionNote, Scope,
-    ScopeRef, Source, WriteOp,
+    Inject, Kind, MemoryItem, MemoryPatch, NewMemory, ReflectionNote, Scope, Source, WriteOp,
 };
-use super::scope::{self, ScopeContext};
-use super::store::Rejection;
+use super::scope::ScopeContext;
+use super::store::{ReflectionProgress, Rejection};
 
 mod provider;
+mod session;
 pub(crate) use provider::MemoryProvider;
 
 /// 回合结束后多久没有新回合，算「告一段落」。
@@ -58,7 +58,7 @@ const TOOL_ARGS_CHARS: usize = 300;
 const TOOL_OUTPUT_CHARS: usize = 600;
 /// 一次复盘最多采纳几个操作（防模型一次刷屏）。
 const MAX_OPS: usize = 10;
-const PROVIDER_CHANGED: &str = "本机记忆服务已切换或不可用";
+const PROVIDER_CHANGED: &str = "本机记忆服务或复盘范围已变更或不可用";
 
 pub const EVENT_REFLECTION: &str = "memory-reflection";
 pub const EVENT_CHANGED: &str = "memory-changed";
@@ -85,9 +85,9 @@ struct Pending {
 
 impl Pending {
     /// 已在锁内认领了这次触发。在锁外通知，且不受内置记忆开关或复盘结果影响。
-    fn notify_end(self) {
+    fn notify_end(self, state: &AppState) {
         if let Some(on_end) = self.on_end {
-            on_end();
+            session::notify_if_present(state, self.connection_id, on_end);
         }
     }
 }
@@ -219,6 +219,14 @@ impl Reflector {
         on_end: Option<Box<dyn FnOnce() + Send + 'static>>,
     ) {
         let mut inner = self.lock();
+        // 删除连接后，尚在收尾的任务不能再挂回已作废的定时器。
+        if state
+            .connection_store
+            .try_read()
+            .is_ok_and(|s| s.is_missing_server(connection_id))
+        {
+            return;
+        }
         inner.next_generation += 1;
         let generation = inner.next_generation;
         let st = state.clone();
@@ -233,7 +241,7 @@ impl Reflector {
                 }
             };
             if let Some(p) = pending {
-                p.notify_end();
+                p.notify_end(&st);
                 reflect(st, conv, Trigger::Idle).await;
             }
         });
@@ -276,7 +284,7 @@ impl Reflector {
     fn fire_now(state: &AppState, fire: Vec<(String, Pending)>) {
         for (conv, p) in fire {
             p.abort.abort();
-            p.notify_end();
+            p.notify_end(state);
             spawn_reflect(state.clone(), conv, Trigger::SameHostActivity);
         }
     }
@@ -285,6 +293,18 @@ impl Reflector {
     pub fn forget(&self, conversation_id: &str) {
         let pending = self.lock().pending.remove(conversation_id);
         if let Some(p) = pending {
+            p.abort.abort();
+        }
+    }
+
+    /// 删除服务器时即使保留对话，也丢弃尚未触发的定时器和正文回调。
+    pub(crate) fn forget_connection(&self, connection_id: &str) {
+        let pending: Vec<_> = self
+            .lock()
+            .pending
+            .extract_if(|_, p| p.connection_id == connection_id)
+            .collect();
+        for (_, p) in pending {
             p.abort.abort();
         }
     }
@@ -320,12 +340,7 @@ pub fn spawn_catch_up(state: AppState) {
     tokio::spawn(async move {
         // 让启动先忙完自己的事。
         tokio::time::sleep(Duration::from_secs(30)).await;
-        if !matches!(
-            MemoryProvider::current(&state).await,
-            Some(MemoryProvider::Builtin(_))
-        ) {
-            return;
-        }
+        // 组合可按会话选择记忆库，不能按全局选择提前跳过整批会话。
         let since = chrono::Utc::now() - chrono::Duration::days(CATCH_UP_DAYS);
         let convs = match state
             .conversation_db
@@ -655,18 +670,23 @@ fn extract_json(text: &str) -> Option<&str> {
     (end > start).then(|| &text[start..=end])
 }
 
+/// 组装完模型输入后只保留编号和版本，不让手机在整个生成、复核和提交期间
+/// 一直占用第二份记忆全文。
+fn versions(items: Vec<MemoryItem>) -> HashMap<String, i64> {
+    items.into_iter().map(|m| (m.id, m.version)).collect()
+}
+
 /// 把模型输出翻译成写入操作：作用域、机器、id 都要能对上，对不上的丢弃。
-pub(crate) fn parse_ops(
+fn parse_ops(
     text: &str,
     machines: &[Machine],
-    existing: &[MemoryItem],
+    known: &HashMap<String, i64>,
     conversation_id: &str,
     anchor_message_id: &str,
 ) -> Result<(Vec<WriteOp>, usize), String> {
     let json = extract_json(text).ok_or("复盘输出里没有 JSON")?;
     let raw: RawOutput =
         serde_json::from_str(json).map_err(|e| format!("复盘输出解析失败：{e}"))?;
-    let known: HashSet<&str> = existing.iter().map(|m| m.id.as_str()).collect();
     let mut ops = Vec::new();
     let mut dropped = 0usize;
     for r in raw.ops.into_iter().take(MAX_OPS) {
@@ -713,7 +733,7 @@ pub(crate) fn parse_ops(
                 }
             }
             "update" => match r.id {
-                Some(id) if known.contains(id.as_str()) => {
+                Some(id) if known.contains_key(&id) => {
                     let patch = MemoryPatch {
                         title: r.title,
                         content: r.content,
@@ -731,7 +751,7 @@ pub(crate) fn parse_ops(
                 _ => None,
             },
             "delete" => match r.id {
-                Some(id) if known.contains(id.as_str()) => Some(WriteOp::Delete {
+                Some(id) if known.contains_key(&id) => Some(WriteOp::Delete {
                     id,
                     expected_version: None,
                 }),
@@ -752,14 +772,7 @@ async fn reflect_inner(
     conversation_id: &str,
     trigger: Trigger,
 ) -> Result<Outcome, String> {
-    let Some(MemoryProvider::Builtin(memory)) = MemoryProvider::current(state).await else {
-        // 复盘进度会同步，不能像「关闭后台复盘」那样推进另一台设备的进度。
-        return Ok(Outcome::Skipped(PROVIDER_CHANGED));
-    };
-    let settings = state.settings.read().await.memory_settings.clone();
-    let db = state.conversation_db.clone();
-    let store = state.memory.store.clone();
-
+    let db = &state.conversation_db;
     let conversation = db
         .get_conversation(conversation_id)
         .map_err(|e| e.to_string())?
@@ -767,111 +780,103 @@ async fn reflect_inner(
     if conversation.parent_conversation_id.is_some() {
         return Ok(Outcome::Skipped("子对话不复盘"));
     }
+    // 服务器已删除的对话仍保留原连接 ID。普通归档、调试和临时连接照常处理。
+    if state
+        .connection_store
+        .read()
+        .await
+        .is_missing_server(&conversation.connection_id)
+    {
+        return Ok(Outcome::Skipped("服务器已删除"));
+    }
     if trigger != Trigger::Compaction && state.conversation_activity.is_busy(conversation_id) {
         return Ok(Outcome::Skipped("会话还有任务在跑，等它收尾"));
     }
 
-    let progress = store.progress(conversation_id).map_err(|e| e.to_string())?;
-    let created = store.meta("store_created_at").map_err(|e| e.to_string())?;
+    let settings = state.settings.read().await.memory_settings.clone();
     let enabled = settings.enabled && settings.auto_reflect;
-    let Some((new_progress, segment)) = db
-        .read_pending_transcript(
-            conversation_id,
-            progress.as_ref(),
-            created.as_deref(),
-            memory.since,
-            trigger == Trigger::Compaction,
-            enabled,
-        )
-        .map_err(|e| e.to_string())?
+    let Some((memory, new_progress, segment)) =
+        session::Session::pending(state, conversation_id, trigger, enabled).await?
     else {
-        return Ok(Outcome::Skipped("没有新消息"));
+        return Ok(Outcome::Skipped("没有新消息或服务不支持后台复盘"));
     };
-    let advance = |why: &'static str| -> Result<Outcome, String> {
-        let Some(write) = memory.commit(|| store.set_progress(conversation_id, &new_progress))
-        else {
-            return Ok(Outcome::Skipped(PROVIDER_CHANGED));
-        };
-        write.map_err(|e| e.to_string())?;
-        Ok(Outcome::Skipped(why))
-    };
-
+    let advance = |why: &'static str| memory.advance(&new_progress, why);
     if !enabled {
-        return advance("后台复盘已关闭，只推进进度");
+        return advance("后台复盘已关闭，只推进进度").await;
     }
     if !segment.has_user {
-        return advance("这一段太短，不值得复盘");
+        return advance("这一段太短，不值得复盘").await;
     }
     let (transcript, host_refs) = segment.finish();
     if transcript.chars().count() < MIN_TRANSCRIPT_CHARS {
-        return advance("这一段太短，不值得复盘");
+        return advance("这一段太短，不值得复盘").await;
     }
 
-    let connections = state.connection_store.read().await.get_all().to_vec();
-    let ctx = scope::from_connections(&connections, Some(&conversation.connection_id));
-    let machines = involved_machines(&connections, &ctx, &host_refs);
-    let mut scopes: Vec<ScopeRef> = vec![ScopeRef::user()];
-    for m in &machines {
-        if let Some(g) = &m.group {
-            let s = ScopeRef::group(g.clone());
-            if !scopes.contains(&s) {
-                scopes.push(s);
-            }
-        }
-        scopes.push(ScopeRef::host(m.connection_id.clone()));
+    tokio::select! {
+        biased;
+        stopped = memory.wait_interrupted(state, &conversation.connection_id, &new_progress) => stopped,
+        result = reflect_segment(
+            state, &memory, conversation_id, &conversation.connection_id,
+            &new_progress, transcript, host_refs,
+        ) => result,
     }
-    let existing = store.list_scopes(&scopes).map_err(|e| e.to_string())?;
-    let rejections = store.rejections(&scopes).map_err(|e| e.to_string())?;
+}
+
+async fn reflect_segment(
+    state: &AppState,
+    memory: &session::Session<'_>,
+    conversation_id: &str,
+    connection_id: &str,
+    new_progress: &ReflectionProgress,
+    transcript: String,
+    host_refs: Vec<String>,
+) -> Result<Outcome, String> {
+    let Some(targets) = memory.targets(state, connection_id, &host_refs).await else {
+        return Ok(Outcome::Skipped("服务器已删除"));
+    };
+    let machines = &targets.machines;
+    let (existing, rejections) = memory.existing(&targets.scopes).await?;
 
     let manager = super::resolve_memory_model(state, Some(conversation_id))
         .await
         .map_err(|e| format!("记忆模型不可用：{e}"))?;
     let system = crate::prompts::render_fragment("复盘", &json!({}));
     let today = chrono::Local::now().format("%Y-%m-%d").to_string();
-    let user = build_user_message(&transcript, &machines, &existing, &rejections, &today);
+    let user = build_user_message(&transcript, machines, &existing, &rejections, &today);
     drop(transcript);
+    drop(rejections);
+    let known = versions(existing);
     let Some((reply, usage)) = memory
-        .run(call_model(
-            &manager,
-            vec![LlmMessage::system(system), LlmMessage::user(user)],
-        ))
+        .run(
+            &targets,
+            call_model(
+                &manager,
+                vec![LlmMessage::system(system), LlmMessage::user(user)],
+            ),
+        )
         .await
     else {
         return Ok(Outcome::Skipped(PROVIDER_CHANGED));
     };
 
     // 复盘失败也可能有已上报的用量；只有对话本身的请求能更新占用环。
-    let usage_now = db
+    let usage_now = state
+        .conversation_db
         .record_attempts(conversation_id, usage.reports(), None)
         .ok()
         .flatten();
     let reply = reply?;
 
     let anchor = &new_progress.anchor_message_id;
-    let (ops, dropped) = parse_ops(&reply, &machines, &existing, conversation_id, anchor)?;
-    let ctx_batch = BatchContext::new(Source::Reflection, Some(conversation_id.to_string()));
-    let Some(write) = memory.commit(|| {
-        let (records, failures) = if ops.is_empty() {
-            (Vec::new(), Vec::new())
-        } else {
-            store.apply_lenient(&ctx_batch, &ops)?
-        };
-        store.set_progress(conversation_id, &new_progress)?;
-        let intro = store.claim_once(INTRO_KEY).unwrap_or(false);
-        let note = if !records.is_empty() || intro {
-            let batch = (!records.is_empty()).then_some(ctx_batch.batch_id.as_str());
-            Some(store.add_note(conversation_id, anchor, batch, intro)?)
-        } else {
-            None
-        };
-        Ok::<_, super::store::StoreError>((records.len(), failures, note))
-    }) else {
+    let (ops, dropped) = parse_ops(&reply, machines, &known, conversation_id, anchor)?;
+    let Some(session::Applied {
+        count: applied,
+        failed,
+        note,
+    }) = memory.apply(new_progress, &targets, known, ops).await?
+    else {
         return Ok(Outcome::Skipped(PROVIDER_CHANGED));
     };
-    let (applied, failures, note) = write.map_err(|e| e.to_string())?;
-    for f in &failures {
-        log::debug!("复盘的一个操作被拒：{f}");
-    }
     if note.is_some() || usage_now.is_some() {
         if let Some(app) = state.memory.app() {
             let _ = app.emit(
@@ -889,7 +894,7 @@ async fn reflect_inner(
     }
     Ok(Outcome::Done {
         applied,
-        failed: dropped + failures.len(),
+        failed: dropped + failed,
     })
 }
 
@@ -1094,7 +1099,8 @@ mod tests {
  {"op":"frobnicate"}
 ]}
 ```"#;
-        let (ops, dropped) = parse_ops(reply, &machines(), &existing(), "conv", "msg9").unwrap();
+        let (ops, dropped) =
+            parse_ops(reply, &machines(), &versions(existing()), "conv", "msg9").unwrap();
         assert_eq!(dropped, 3);
         assert_eq!(ops.len(), 4);
         match &ops[0] {
@@ -1119,13 +1125,13 @@ mod tests {
     #[test]
     fn parse_ops_accepts_empty_and_rejects_garbage() {
         assert_eq!(
-            parse_ops(r#"{"ops":[]}"#, &machines(), &[], "c", "m")
+            parse_ops(r#"{"ops":[]}"#, &machines(), &HashMap::new(), "c", "m")
                 .unwrap()
                 .0
                 .len(),
             0
         );
-        assert!(parse_ops("我觉得没什么好记的", &machines(), &[], "c", "m").is_err());
+        assert!(parse_ops("我觉得没什么好记的", &machines(), &HashMap::new(), "c", "m").is_err());
     }
 
     #[test]
@@ -1137,7 +1143,7 @@ mod tests {
          {"op":"update","id":"m1","inject":"title"},
          {"op":"update","id":"m1","title":"只改标题"}
         ]}"#;
-        let (ops, _) = parse_ops(reply, &machines(), &existing(), "c", "m").unwrap();
+        let (ops, _) = parse_ops(reply, &machines(), &versions(existing()), "c", "m").unwrap();
         let inject_of = |i: usize| match &ops[i] {
             WriteOp::Add { memory } => memory.inject,
             other => panic!("{other:?}"),

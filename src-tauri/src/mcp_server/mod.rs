@@ -12,6 +12,9 @@ pub mod agent_task;
 pub mod cli;
 pub mod external_executor;
 pub mod http_transport;
+mod memory_backend;
+#[cfg(test)]
+mod memory_fixture;
 pub mod memory_tools;
 pub mod protocol;
 pub(crate) mod request;

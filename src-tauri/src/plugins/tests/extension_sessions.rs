@@ -584,6 +584,73 @@ async fn switching_memory_interrupts_guest_and_reselecting_cannot_revive_the_old
 }
 
 #[tokio::test]
+async fn concurrent_memory_hosts_cannot_overwrite_a_later_state() {
+    use crate::plugins::{execution::Target, storage::Storage};
+
+    let dir = tempfile::tempdir().unwrap();
+    let host = PluginManager::new(dir.path());
+    let other = PluginManager::new(dir.path());
+    let code = script(&[
+        r#"{"storage":{"op":"get","key":"notes"}}"#,
+        PULSE,
+        r#"{"storage":{"op":"set","key":"notes","value":"stale"}}"#,
+        r#"{"storage":{"op":"set","key":"digest","value":"also done"}}"#,
+        DONE,
+    ]);
+    let item = load(&host, &code, &[MEMORY, STORAGE_LOCAL]).await;
+    let target = choose_memory(&host, &item).await;
+    let plain = Target {
+        id: target.id.clone(),
+        revision: target.revision.clone(),
+    };
+    let invoke = |ctx| {
+        host.invoke_extension(
+            &target,
+            ExtensionCall::Provider(ProviderKind::Memory),
+            json!({"action":"apply"}),
+            ctx,
+        )
+    };
+    // 第一次从没有命名空间开始。第二次复用原键，第三次删掉它。
+    for update in [Some("new"), Some("newer"), None] {
+        let other = other.clone();
+        let peer = plain.clone();
+        let ctx = ExtensionContext {
+            progress: Some(Arc::new(move |_| {
+                let key = "notes".to_owned();
+                let step = match update {
+                    Some(value) => Storage::Set {
+                        key,
+                        value: value.to_owned(),
+                    },
+                    None => Storage::Delete { key },
+                };
+                other
+                    .registry
+                    .storage(&peer, None, step, None, &|| false)
+                    .unwrap();
+            })),
+            ..Default::default()
+        };
+        let error = invoke(ctx).await.err().unwrap();
+        assert!(error.to_string().contains("刚被其他操作更新"));
+        let read = Storage::Get {
+            key: "notes".into(),
+        };
+        let body = host
+            .registry
+            .storage(&plain, None, read, None, &|| false)
+            .unwrap();
+        assert_eq!(
+            serde_json::from_str::<Value>(&body).unwrap()["storage"]["value"],
+            json!(update)
+        );
+    }
+    // 本操作自己连接写两个键不应误报版本冲突。
+    invoke(Default::default()).await.unwrap();
+}
+
+#[tokio::test]
 async fn runaway_tool_is_time_limited_and_does_not_poison_the_next_install() {
     let dir = tempfile::tempdir().unwrap();
     let host = PluginManager::new(dir.path());

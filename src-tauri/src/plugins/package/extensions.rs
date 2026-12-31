@@ -1,19 +1,27 @@
 //! 扩展入口、权限与操作编号由清单一一绑定，校验后才可被宿主发现。
 use std::collections::HashSet;
 
+use semver::{Version, VersionReq};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use super::{
-    has_visible_text, identifier, invalid, label, parameters, safe_text, Permissions, Result,
-    Services,
+    has_visible_text, identifier, invalid, label, parameters, safe_text, Device, Manifest,
+    Permissions, Result, Services,
 };
 
 pub const FILES_READ: &str = "files.read";
 pub const FILES_WRITE: &str = "files.write";
+pub const MEMORY_MANAGE: &str = "memory.manage";
+pub const MEMORY_REFLECT: &str = "memory.reflect";
+pub const MEMORY_EXTERNAL: &str = "memory.external";
 pub(super) const TOOL_ALL: &str = "tool:*";
 pub(super) const PROVIDER_ALL: &str = "provider:*";
 pub(super) const HOOK_ALL: &str = "hook:*";
+
+pub(super) fn memory_permission(key: &str) -> bool {
+    matches!(key, MEMORY_MANAGE | MEMORY_REFLECT | MEMORY_EXTERNAL)
+}
 
 /// 通配符仅用于描述宿主能力。清单和实际授权都必须点名具体入口。
 pub(super) fn permission_group(key: &str) -> Option<&'static str> {
@@ -90,6 +98,46 @@ impl ServiceProvider {
     }
 }
 
+impl Manifest {
+    pub(super) fn memory_provider(&self) -> Option<&ServiceProvider> {
+        self.services
+            .as_ref()?
+            .providers
+            .iter()
+            .find(|p| p.kind == ProviderKind::Memory)
+    }
+
+    /// 2.3 可预留未知可选权限；升级后不补授。用户主动授权时仍需同时选中记忆服务。
+    pub(super) fn check_memory_permissions(
+        &self,
+        api: &VersionReq,
+        target: Device<'_>,
+    ) -> Result<()> {
+        let required = &self.permissions.required;
+        if required.iter().any(|p| memory_permission(p))
+            && !self
+                .memory_provider()
+                .is_some_and(|p| required.contains(&p.permission()))
+        {
+            return Err(invalid(
+                "必需的记忆扩展权限须同时声明必需的 provider:memory 权限",
+            ));
+        }
+        if self
+            .permissions
+            .optional
+            .iter()
+            .any(|p| memory_permission(p))
+            && self.memory_provider().is_none()
+            && target.has_memory_extensions_api()
+            && !api.matches(&Version::new(2, 4, u64::MAX))
+        {
+            return Err(invalid("仅长期记忆服务可以申请记忆扩展权限"));
+        }
+        Ok(())
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct HookSpec {
@@ -111,7 +159,16 @@ impl Services {
     ];
 
     pub(in crate::plugins) fn has_extensions(&self) -> bool {
-        !(self.tools.is_empty() && self.providers.is_empty() && self.hooks.is_empty())
+        self.has_extension_entry() || !self.requires.is_empty() || !self.publishes.is_empty()
+    }
+
+    /// 消费能力和发布事件只能从已有入口发起，单独声明不能让空包变成可运行包。
+    pub(super) fn has_extension_entry(&self) -> bool {
+        !(self.tools.is_empty()
+            && self.providers.is_empty()
+            && self.hooks.is_empty()
+            && self.provides.is_empty()
+            && self.subscribes.is_empty())
     }
 
     pub(super) fn extension_fields_named(json: &Value) -> bool {
@@ -174,7 +231,11 @@ impl Services {
                 ));
             }
         }
-        if !self.tools.is_empty()
+        if self.has_contracts() {
+            self.check_contracts(permissions, ops)?;
+        }
+        if self.has_contracts()
+            || !self.tools.is_empty()
             || self
                 .providers
                 .iter()
@@ -185,7 +246,7 @@ impl Services {
         }
         if !declared.is_empty() {
             return Err(invalid(
-                "扩展权限缺少对应入口，只有工具和生图服务可申请文件权限",
+                "扩展权限缺少对应入口，工具、生图服务和插件互调才可申请文件权限",
             ));
         }
         Ok(())

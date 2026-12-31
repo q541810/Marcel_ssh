@@ -290,6 +290,18 @@ impl ConversationDb {
         title: &str,
         tail_busy: bool,
     ) -> Result<ForkOutcome, ForkError> {
+        self.fork_with_id(source_id, anchor, title, tail_busy, Uuid::new_v4())
+    }
+
+    /// 让命令层在分叉对外可见之前就固定本机组合和复盘下界。ID 由宿主生成。
+    pub(crate) fn fork_with_id(
+        &self,
+        source_id: &str,
+        anchor: Option<&AnchorRef<'_>>,
+        title: &str,
+        tail_busy: bool,
+        fork_id: Uuid,
+    ) -> Result<ForkOutcome, ForkError> {
         let mut conn = self.conn.lock().unwrap();
 
         let (connection_id, source_parent): (String, Option<String>) = conn
@@ -332,7 +344,7 @@ impl ConversationDb {
         // 排除区的第一行：计划快照只取它之前产生的（之后的是「未来」）。
         let bound = messages.get(end).map(|m| m.created_at.to_rfc3339());
 
-        let new_id = Uuid::new_v4().to_string();
+        let new_id = fork_id.to_string();
         let now = Utc::now();
         let now_str = now.to_rfc3339();
         let mut image_dirs: Vec<String> = Vec::new();

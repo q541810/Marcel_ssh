@@ -114,6 +114,44 @@ fn set(key: &str, value: &str) -> Storage {
     }
 }
 
+#[test]
+fn legacy_storage_upgrade_preserves_values_usage_and_old_client_writes() {
+    // 2.4 客户端写入的包状态没有 kv_revision。老客户端继续用列名写入，
+    // 新客户端的版本检查也应观察到更新，连续启动不能重复迁移或重置数据。
+    let db = Connection::open_in_memory().unwrap();
+    db.execute_batch(
+        "CREATE TABLE plugins(id TEXT, digest TEXT, previous_digest TEXT);
+         CREATE TABLE plugin_accounts(plugin_id TEXT, account_id TEXT);
+         CREATE TABLE plugin_state(
+             namespace INTEGER PRIMARY KEY, plugin_id TEXT NOT NULL, digest TEXT NOT NULL,
+             settings TEXT NOT NULL DEFAULT '{}', UNIQUE(plugin_id, digest));
+         CREATE TABLE plugin_kv(
+             namespace INTEGER NOT NULL, account_id TEXT NOT NULL, name TEXT NOT NULL,
+             value TEXT NOT NULL, cost INTEGER NOT NULL,
+             PRIMARY KEY(namespace, account_id, name)) WITHOUT ROWID;
+         CREATE TABLE plugin_usage(namespace INTEGER PRIMARY KEY, used INTEGER NOT NULL);
+         INSERT INTO plugin_state VALUES(1,'demo','digest','{}');
+         INSERT INTO plugin_kv VALUES(1,'','key','value',72);
+         INSERT INTO plugin_usage VALUES(1,72);",
+    )
+    .unwrap();
+    let read = || -> (String, i64, i64) {
+        db.query_row(
+            "SELECT value, used, kv_revision FROM plugin_kv
+             JOIN plugin_state USING(namespace) JOIN plugin_usage USING(namespace)",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .unwrap()
+    };
+    init(&db).unwrap();
+    assert_eq!(read(), ("value".into(), 72, 0));
+    db.execute("UPDATE plugin_kv SET value='longer',cost=73", [])
+        .unwrap();
+    init(&db).unwrap();
+    assert_eq!(read(), ("longer".into(), 73, 1));
+}
+
 fn call(manager: &PluginManager, item: &Installed, step: Storage) -> Result<Value> {
     let selected = item
         .services
@@ -488,7 +526,7 @@ async fn optional_grants_must_also_fit_alongside_existing_settings() {
         .unwrap();
     let mut values = state(&item).settings.clone();
     values.insert("title".into(), json!(""));
-    let base = crate::plugins::workflow::initial_input(&values, None, &[], "").unwrap();
+    let base = crate::plugins::workflow::initial_input(&values, None, &[], "", None).unwrap();
     let title = "x".repeat(item.manifest.buffer_bytes as usize - base.len());
     let saved = configure(&manager, &item, settings(json!({"title":title})))
         .await

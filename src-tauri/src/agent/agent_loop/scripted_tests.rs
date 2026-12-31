@@ -617,6 +617,7 @@ fn scripted_production_loop_roundtrip_reload_and_approval_cancel() {
                 failure: None,
                 handed_back: false,
                 interjection: Default::default(),
+                extensions: None,
             },
         );
         let events = crate::record_test_events(app.handle());
@@ -913,6 +914,7 @@ fn parent_task_fixture(task_id: &str, conversation_id: &str) -> AgentTask {
         failure: None,
         handed_back: false,
         interjection: Default::default(),
+        extensions: None,
     }
 }
 

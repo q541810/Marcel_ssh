@@ -14,6 +14,7 @@ use serde_json::{value::RawValue, Map, Value};
 use tokio::sync::watch;
 use zeroize::Zeroizing;
 
+use super::dispatch::{Delivery, Dispatch};
 use super::execution::Target;
 use super::extensions::{Authority, ExtensionIo};
 use super::manager::blocking;
@@ -26,9 +27,18 @@ use super::{
 };
 
 // 限制一次调用能触发的外部操作次数。第 32 次回调后仍允许交回最终结果。
-const MAX_OPERATIONS: usize = 32;
+pub(super) const MAX_OPERATIONS: usize = 32;
+
+/// 手动和模型入口也会携带互调授权上下文。不能仅凭有上下文就允许扩展步骤。
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Entry {
+    Manual,
+    Model,
+    Extension,
+}
 
 pub(super) struct Workflow {
+    pub(super) dispatch: Option<Arc<Dispatch>>,
     registry: Arc<Registry>,
     target: Target,
     services: Services,
@@ -47,6 +57,7 @@ pub(super) fn initial_input(
     account_id: Option<&str>,
     grants: &[String],
     input: impl Serialize,
+    available: Option<&[String]>,
 ) -> Result<String> {
     #[derive(Serialize)]
     #[serde(rename_all = "camelCase")]
@@ -55,12 +66,15 @@ pub(super) fn initial_input(
         settings: &'a Map<String, Value>,
         account_id: Option<&'a str>,
         grants: &'a [String],
+        #[serde(skip_serializing_if = "Option::is_none")]
+        available: Option<&'a [String]>,
     }
     serde_json::to_string(&Input {
         input,
         settings,
         account_id,
         grants,
+        available,
     })
     .map_err(|_| PluginError::Runtime("无法准备插件输入".into()))
 }
@@ -77,6 +91,8 @@ enum Step<'a> {
     Wait(#[serde(borrow)] &'a RawValue),
     File(#[serde(borrow)] &'a RawValue),
     Transfer(#[serde(borrow)] &'a RawValue),
+    Call(#[serde(borrow)] &'a RawValue),
+    Emit(#[serde(borrow)] &'a RawValue),
 }
 
 // 字段缺失与显式 null 不等价。例如 GET 不能有 body，POST 可以发送 JSON null。
@@ -134,6 +150,7 @@ impl Workflow {
             None => false,
         };
         Ok(Self {
+            dispatch: None,
             registry,
             target: Target {
                 id: item.manifest.id.clone(),
@@ -205,8 +222,9 @@ impl Workflow {
         // 图片等内容可能远大于插件缓冲区。在解析或复制前就拒绝过大的请求。
         self.check_size(input)?;
         let account = self.active_account.as_deref();
+        let available = self.dispatch.as_ref().and_then(|d| d.available.as_deref());
         if manual {
-            return initial_input(&self.settings, account, &self.grants, input);
+            return initial_input(&self.settings, account, &self.grants, input, available);
         }
         // 发消息前确认身份，避免未登录时插件先取得对话。列模型和手动操作可能
         // 完全离线，等它们实际选择需要账号的路由时再检查。
@@ -214,7 +232,7 @@ impl Workflow {
             self.account_id()?;
         }
         let body: &RawValue = object(input)?;
-        initial_input(&self.settings, account, &self.grants, body)
+        initial_input(&self.settings, account, &self.grants, body, available)
     }
 
     fn check_size(&self, input: &str) -> Result<()> {
@@ -229,9 +247,18 @@ impl Workflow {
         guest: &mut GuestSession,
         op: u32,
         input: &str,
-        manual: bool,
+        entry: Entry,
     ) -> Result<String> {
-        self.run(guest, op, input, manual, None).await
+        let mut io = self
+            .dispatch
+            .as_ref()
+            .map(|d| {
+                let files = entry == Entry::Manual
+                    && (!self.services.requires.is_empty() || !self.services.publishes.is_empty());
+                d.standalone(&self.grants, files)
+            })
+            .transpose()?;
+        self.run(guest, op, input, entry, io.as_mut()).await
     }
 
     pub(super) async fn run(
@@ -239,10 +266,16 @@ impl Workflow {
         guest: &mut GuestSession,
         op: u32,
         input: &str,
-        manual: bool,
+        entry: Entry,
         mut extension: Option<&mut ExtensionIo>,
     ) -> Result<String> {
+        let manual = entry == Entry::Manual;
         let cancel = guest.cancel_receiver();
+        if let Some(dispatch) = &self.dispatch {
+            let io = extension.as_mut().ok_or(PluginError::Conflict)?;
+            io.authority.chain = Some(dispatch.chain.clone());
+            io.authority.verify().await?;
+        }
         let authority = extension.as_ref().map(|io| io.authority.clone());
         let mut next = Zeroizing::new(self.start(op, input, manual)?);
         for index in 0..=MAX_OPERATIONS {
@@ -252,6 +285,11 @@ impl Workflow {
             drop(next);
             active(&cancel)?;
             let step = object::<Step>(&output)?;
+            if let Some(dispatch) = &self.dispatch {
+                if !matches!(step, Step::Result(_) | Step::UseOriginalRequest(_)) {
+                    dispatch.chain.charge(1)?;
+                }
+            }
             if let Some(authority) = &authority {
                 // 存储在写事务内检查，避免检查后到写入前被别的窗口切换服务。
                 if !matches!(step, Step::Storage(_)) {
@@ -267,7 +305,8 @@ impl Workflow {
                 // 仅可复用宿主最初生成并在 start 中核验过的聊天请求。不能取当前
                 // 步骤的回包，更不能把账号标识、授权和插件设置发送给模型服务。
                 Step::UseOriginalRequest(true)
-                    if !manual && self.model_request.is_some_and(|(request, _)| request == op) =>
+                    if entry == Entry::Model
+                        && self.model_request.is_some_and(|(request, _)| request == op) =>
                 {
                     return Ok(input.to_owned())
                 }
@@ -281,11 +320,28 @@ impl Workflow {
                     self.storage(object(raw.get())?, cancel.clone(), authority.clone())
                         .await?
                 }
-                // 新步骤仅在已授权的扩展调用中开放。管理页操作、模型转换
-                // 都不持有媒体或交互能力，即使同一个包另有工具入口。
-                Step::Progress(raw) => extension.as_ref().ok_or_else(bad_step)?.progress(raw)?,
-                Step::Wait(raw) if extension.is_some() => ExtensionIo::wait(raw).await?,
-                Step::Wait(_) => return Err(bad_step()),
+                Step::Call(raw) | Step::Emit(raw) => {
+                    let delivery = if matches!(step, Step::Call(_)) {
+                        Delivery::Call(raw)
+                    } else {
+                        Delivery::Emit(raw)
+                    };
+                    self.dispatch
+                        .as_ref()
+                        .ok_or_else(bad_step)?
+                        .send(
+                            guest,
+                            extension.as_mut().ok_or_else(bad_step)?,
+                            &self.services,
+                            delivery,
+                        )
+                        .await?
+                }
+                Step::Progress(raw) if entry == Entry::Extension => {
+                    extension.as_ref().ok_or_else(bad_step)?.progress(raw)?
+                }
+                Step::Wait(raw) if entry == Entry::Extension => ExtensionIo::wait(raw).await?,
+                Step::Wait(_) | Step::Progress(_) => return Err(bad_step()),
                 Step::File(raw) => {
                     extension
                         .as_mut()

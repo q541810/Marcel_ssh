@@ -1,5 +1,6 @@
 use super::*;
-use crate::plugins::test_plugin_bundle;
+use crate::memory::service::response;
+use crate::plugins::{test_plugin_bundle, ExtensionTarget};
 
 const PLUGIN: &str = "test.private-memory";
 
@@ -188,20 +189,48 @@ fn registry(
 }
 
 async fn install(host: &PluginManager) -> Installed {
+    install_provider(host, None).await
+}
+
+async fn install_provider(host: &PluginManager, endpoint: Option<&str>) -> Installed {
     let result = json!({"result":{"text":"[abc] plugin-only"}}).to_string();
+    let mut permissions = vec!["provider:memory".to_string()];
+    let (data, pause) = if endpoint.is_some() {
+        permissions.push("network:probe".into());
+        let probe = json!({"http":{"route":"probe","body":{"ready":true}}}).to_string();
+        (
+            format!("(global $sent (mut i32) (i32.const 0)) (data (i32.const 9000) {probe:?})"),
+            format!(
+                "global.get $sent i32.eqz if
+                i32.const 1 global.set $sent
+                i32.const 0 i32.const 9000 i32.const {len} memory.copy
+                i32.const {len} return end",
+                len = probe.len()
+            ),
+        )
+    } else {
+        (String::new(), String::new())
+    };
     let wat = format!(
-        r#"(data (i32.const 8192) {result:?})
+        r#"{data}
+           (data (i32.const 8192) {result:?})
            (func (export "run") (param $op i32) (param i32) (result i32)
               local.get $op i32.const 17 i32.ne if unreachable end
+              {pause}
               i32.const 0 i32.const 8192 i32.const {len} memory.copy
               i32.const {len})"#,
         len = result.len()
     );
     let bytes = test_plugin_bundle(PLUGIN, "1.0.0", &wat, |manifest| {
         manifest["api"] = json!("^2.3");
-        manifest["permissions"] = json!({"required":["provider:memory"],"optional":[]});
+        manifest["permissions"] = json!({"required":permissions,"optional":[]});
         manifest["actions"] = json!([]);
         manifest["services"] = json!({"providers":[{"kind":"memory","op":17}]});
+        if let Some(endpoint) = endpoint {
+            manifest["services"]["routes"] = json!([{
+                "id":"probe", "name":"等待确认", "method":"POST", "endpoint":endpoint
+            }]);
+        }
     });
     let inspect = host
         .inspect(async { Ok(bytes.clone()) }, "preview".into())
@@ -211,7 +240,7 @@ async fn install(host: &PluginManager) -> Installed {
         async { Ok(bytes) },
         inspect.digest,
         None,
-        vec!["provider:memory".into()],
+        permissions,
         "install".into(),
     )
     .await
@@ -255,23 +284,35 @@ async fn selected_wasm_injects_once_per_role_and_cannot_be_reused_after_reselect
         .is_err());
     let scope = target();
     for read_only in [false, true] {
-        let section = plugin_memory_section(&host, &binding, &scope, read_only)
-            .await
-            .unwrap();
+        let section = plugin_memory_section(
+            &host,
+            &binding,
+            &scope,
+            read_only,
+            std::future::ready(Ok(())),
+        )
+        .await
+        .unwrap();
         assert!(section.contains("> [abc] plugin-only"));
         assert_eq!(section.contains("你是子 agent，只读"), read_only);
     }
     let builtin = select(&host, None).await;
-    assert!(plugin_memory_section(&host, &binding, &scope, false)
-        .await
-        .is_err());
+    assert!(
+        plugin_memory_section(&host, &binding, &scope, false, std::future::ready(Ok(())))
+            .await
+            .is_err()
+    );
     let next = select(&host, Some(&item)).await;
-    assert!(plugin_memory_section(&host, &binding, &scope, false)
-        .await
-        .is_err());
-    assert!(plugin_memory_section(&host, &next, &scope, false)
-        .await
-        .is_ok());
+    assert!(
+        plugin_memory_section(&host, &binding, &scope, false, std::future::ready(Ok(())))
+            .await
+            .is_err()
+    );
+    assert!(
+        plugin_memory_section(&host, &next, &scope, false, std::future::ready(Ok(())))
+            .await
+            .is_ok()
+    );
     let default = registry(&host, &item, &builtin, true);
     assert_eq!(
         default.get("memory").unwrap().disposition(),
@@ -283,9 +324,15 @@ async fn selected_wasm_injects_once_per_role_and_cannot_be_reused_after_reselect
     let write = broken.get("memory").unwrap();
     let add = json!({"action":"add","title":"a","content":"b"});
     assert_eq!(write.validate_arguments(&add).unwrap_err(), UNAVAILABLE);
-    assert!(plugin_memory_section(&host, &unavailable, &scope, false)
-        .await
-        .is_err());
+    assert!(plugin_memory_section(
+        &host,
+        &unavailable,
+        &scope,
+        false,
+        std::future::ready(Ok(()))
+    )
+    .await
+    .is_err());
 }
 
 /// 走真实工具注册、连接白名单、历史库和插件包。完全隔离的应用状态只在 Windows 测试提供。
@@ -404,6 +451,37 @@ fn plugin_and_builtin_never_share_entries_and_read_stays_on_device() {
         assert!(local.output.contains("local-history"));
         assert!(!local.output.contains("plugin-only"));
 
+        let queued = crate::memory::service::while_memory_queued(
+            &host,
+            write.execute(params.clone(), &ctx),
+            state
+                .settings
+                .mutate_transient(|s| s.memory_settings.enabled = false),
+        )
+        .await
+        .unwrap();
+        assert!(!queued.success && !queued.output.contains("plugin-only"));
+        state
+            .settings
+            .mutate_transient(|s| s.memory_settings.enabled = true)
+            .await;
+        let revoked = crate::memory::service::while_memory_queued(
+            &host,
+            recall.execute(search.clone(), &ctx),
+            state
+                .settings
+                .mutate_transient(|s| s.experimental_settings.multi_host_connection_ids.clear()),
+        )
+        .await
+        .unwrap();
+        assert!(!revoked.success && !revoked.output.contains("local-history"));
+        state
+            .settings
+            .mutate_transient(|s| {
+                s.experimental_settings.multi_host_connection_ids = vec!["allowed-id".into()];
+            })
+            .await;
+
         state
             .settings
             .mutate(|s| {
@@ -443,4 +521,155 @@ fn plugin_and_builtin_never_share_entries_and_read_stays_on_device() {
         assert!(!result.output.contains("plugin-only"));
         assert_eq!(entries(), before);
     });
+}
+
+#[cfg(target_os = "windows")]
+#[test]
+fn group_changes_and_disabling_memory_withhold_late_plugin_text_and_local_history() {
+    use crate::agent::extensions::{prepare_memory, TaskExtensions};
+    use crate::llm::provider::LlmMessage;
+    use tokio::sync::{mpsc, watch, Notify};
+    use tokio::time::{timeout, Duration};
+
+    let dir = tempfile::tempdir().unwrap();
+    let app = crate::test_app_builder()
+        .build(tauri::test::mock_context(tauri::test::noop_assets()))
+        .unwrap();
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    runtime.block_on(Box::pin(async {
+        let state = crate::agent::agent_loop::isolated_test_state(dir.path());
+        let host = PluginManager::new(dir.path());
+        assert!(app.manage(state.clone()));
+        assert!(app.manage(host.clone()));
+        let sid = "scope-guard";
+        let _ssh = state
+            .ssh_manager
+            .register_exec_loopback_session(sid, None)
+            .await;
+        state.settings.mutate_transient(|s| s.memory_settings.enabled = true).await;
+        state
+            .connection_store
+            .mutate_transient(|store| {
+                store.add(
+                    serde_json::from_value(json!({
+                        "id":"test-connection","name":"demo","username":"demo","host":"demo.invalid",
+                        "port":22,"authMethod":"password","group":"before"
+                    })).unwrap(),
+                );
+            })
+            .await;
+        let db = &state.conversation_db;
+        let active = db
+            .create_conversation("test-connection", "当前对话")
+            .unwrap();
+        let past = db
+            .create_conversation("test-connection", "过去的对话")
+            .unwrap();
+        db.save_message(
+            &past.id,
+            "user",
+            "reference local-history",
+            "2025-01-02T00:00:00Z",
+            None,
+            None,
+        )
+        .unwrap();
+
+        let socket = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}/probe", socket.local_addr().unwrap());
+        let (arrived, mut received) = mpsc::unbounded_channel();
+        let release = Arc::new(Notify::new());
+        let notify = release.clone();
+        let router = axum::Router::new().route(
+            "/probe",
+            axum::routing::post(move || {
+                let notify = notify.clone();
+                arrived.send(()).unwrap();
+                async move {
+                    notify.notified().await;
+                    axum::Json(json!({"ok":true}))
+                }
+            }),
+        );
+        let server = tokio::spawn(async move { axum::serve(socket, router).await.unwrap() });
+        let item = install_provider(&host, Some(&endpoint)).await;
+        let binding = select(&host, Some(&item)).await;
+        let ext = TaskExtensions::load(app.handle(), &active.id, true)
+            .await
+            .unwrap()
+            .unwrap();
+        let (_tx, mut cancel) = watch::channel(false);
+        let mut messages = [LlmMessage::system("已有提示")];
+        let deadline = Duration::from_secs(8);
+        // 模拟用户消息钩子尚未返回时移组。旧组不能再交给插件。
+        let (_, _, first) = prepare_memory(Some(&ext), &state, &active.id, sid, false)
+            .await
+            .unwrap();
+        state
+            .connection_store
+            .mutate_transient(|store| store.connections[0].group = Some("after".into()))
+            .await;
+        let stale = timeout(
+            deadline,
+            first.unwrap().inject(&state, &mut messages, &mut cancel),
+        )
+        .await
+        .unwrap();
+        assert!(stale.is_err() && received.is_empty());
+        assert_eq!(messages[0].content, "已有提示");
+        // 这次等插件已联网后才原 ID 修改主机，迟到的内容也不能进入模型。
+        let (_, _, second) = prepare_memory(Some(&ext), &state, &active.id, sid, false)
+            .await
+            .unwrap();
+        let (late, ()) = timeout(deadline, async {
+            tokio::join!(
+                second.unwrap().inject(&state, &mut messages, &mut cancel),
+                async {
+                    received.recv().await.unwrap();
+                    state
+                        .connection_store
+                        .mutate_transient(|store| {
+                            store.connections[0].host = "moved.invalid".into()
+                        })
+                        .await;
+                    release.notify_one();
+                }
+            )
+        })
+        .await
+        .unwrap();
+        assert!(late.is_err());
+        assert_eq!(messages[0].content, "已有提示");
+
+        let ctx = ToolContext::new(
+            state.ssh_manager.clone(),
+            sid,
+            &active.id,
+            app.handle().clone(),
+        );
+        let recall = registry(&host, &item, &binding, true)
+            .get("memory_recall")
+            .unwrap();
+        let (answer, ()) = timeout(deadline, async {
+            tokio::join!(recall.execute(json!({"query":"reference"}), &ctx), async {
+                received.recv().await.unwrap();
+                state
+                    .settings
+                    .mutate_transient(|s| s.memory_settings.enabled = false)
+                    .await;
+                release.notify_one();
+            })
+        })
+        .await
+        .unwrap();
+        let output = answer.unwrap();
+        assert!(!output.success);
+        assert!(!output.output.contains("plugin-only"));
+        assert!(!output.output.contains("local-history"));
+        server.abort();
+    }));
 }

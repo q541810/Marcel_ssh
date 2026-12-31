@@ -10,11 +10,16 @@
 //! - `reflection_notes`    对话里那一行「记住 N 条」
 //! - `memory_snapshots`    每个会话冻结的注入内容（见 `inject.rs`）
 //! - `scope_versions`      每个作用域的「用户改动序号」——冻结快照据此判断要不要重渲染
-//! - `meta`                杂项（记忆库建立时间、首次复盘说明卡是否已出过）
+//! - `meta`                杂项（记忆库建立时间、首次复盘说明卡、仅本机的插件复盘游标）
 //!
 //! **所有写入都经 [`MemoryStore::apply`]**（或基于它的撤销 / 删作用域 / 分组改名），
 //! 在一个事务里落条目 + 落操作日志 + （用户发起时）推进作用域序号。没有第二条写路径，
 //! 所以「改了却没日志、撤销不了」「用户删了快照却没刷新」这两类问题从结构上不存在。
+
+mod progress;
+
+use progress::plugin_progress_key;
+pub use progress::ReflectionProgress;
 
 use std::collections::{BTreeSet, HashMap};
 use std::path::Path;
@@ -79,13 +84,6 @@ pub struct ScopeSummary {
     pub key: String,
     pub count: usize,
     pub new_count: usize,
-}
-
-/// 复盘进度：本会话已复盘到哪条消息（含）。
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ReflectionProgress {
-    pub anchor_message_id: String,
-    pub anchor_created_at: String,
 }
 
 /// 用户撤销过的一条（复盘提示词里的「别再记」清单）。
@@ -470,7 +468,7 @@ fn apply_one(
 }
 
 /// `tier_locked`：这次改动里的改档被拦下了（见 [`demotion_withheld`]），`inject` 当没给。
-fn apply_patch(
+pub(super) fn apply_patch(
     before: &MemoryItem,
     patch: &MemoryPatch,
     tier_locked: bool,
@@ -712,12 +710,17 @@ impl MemoryStore {
 
     /// 若干作用域里的全部条目：置顶在前，其余按更新时间新→旧。
     pub fn list_scopes(&self, scopes: &[ScopeRef]) -> StoreResult<Vec<MemoryItem>> {
+        let mut all = self.load_scopes(scopes)?;
+        sort_items(&mut all);
+        Ok(all)
+    }
+
+    fn load_scopes(&self, scopes: &[ScopeRef]) -> StoreResult<Vec<MemoryItem>> {
         let conn = self.lock();
         let mut all = Vec::new();
         for s in scopes {
             all.extend(items_in_scope(&conn, s)?);
         }
-        sort_items(&mut all);
         Ok(all)
     }
 
@@ -742,26 +745,7 @@ impl MemoryStore {
         query: &str,
         limit: usize,
     ) -> StoreResult<Vec<MemoryItem>> {
-        let terms: Vec<String> = query
-            .split_whitespace()
-            .map(|t| t.to_lowercase())
-            .filter(|t| !t.is_empty())
-            .collect();
-        let items = self.list_scopes(scopes)?;
-        if terms.is_empty() {
-            return Ok(items.into_iter().take(limit).collect());
-        }
-        let mut scored: Vec<(usize, MemoryItem)> = items
-            .into_iter()
-            .filter_map(|m| {
-                let hay = format!("{}\n{}", m.title, m.content).to_lowercase();
-                let score = terms.iter().filter(|t| hay.contains(t.as_str())).count();
-                (score > 0).then_some((score, m))
-            })
-            .collect();
-        // 稳定排序：同分保持 list_scopes 的「置顶 + 新→旧」次序。
-        scored.sort_by_key(|b| std::cmp::Reverse(b.0));
-        Ok(scored.into_iter().take(limit).map(|(_, m)| m).collect())
+        Ok(search_items(self.load_scopes(scopes)?, query, limit))
     }
 
     pub fn scope_summaries(&self) -> StoreResult<Vec<ScopeSummary>> {
@@ -1035,34 +1019,6 @@ impl MemoryStore {
 
     // ───────────────────────── 复盘 ─────────────────────────
 
-    pub fn progress(&self, conversation_id: &str) -> StoreResult<Option<ReflectionProgress>> {
-        let conn = self.lock();
-        Ok(conn
-            .query_row(
-                "SELECT anchor_message_id, anchor_created_at FROM reflection_progress \
-                 WHERE conversation_id = ?1",
-                [conversation_id],
-                |row| {
-                    Ok(ReflectionProgress {
-                        anchor_message_id: row.get(0)?,
-                        anchor_created_at: row.get(1)?,
-                    })
-                },
-            )
-            .optional()?)
-    }
-
-    pub fn set_progress(&self, conversation_id: &str, p: &ReflectionProgress) -> StoreResult<()> {
-        self.lock().execute(
-            "INSERT INTO reflection_progress (conversation_id, anchor_message_id, anchor_created_at, updated_at) \
-             VALUES (?1, ?2, ?3, ?4) ON CONFLICT(conversation_id) DO UPDATE SET \
-             anchor_message_id = excluded.anchor_message_id, \
-             anchor_created_at = excluded.anchor_created_at, updated_at = excluded.updated_at",
-            params![conversation_id, p.anchor_message_id, p.anchor_created_at, now_rfc3339()],
-        )?;
-        Ok(())
-    }
-
     pub fn add_note(
         &self,
         conversation_id: &str,
@@ -1195,17 +1151,10 @@ impl MemoryStore {
             self.put_snapshot(fork_id, &snap)?;
         }
         if let Some(p) = self.progress(source_id)? {
-            let carried = match id_map.get(&p.anchor_message_id) {
-                Some(new_id) => ReflectionProgress {
-                    anchor_message_id: new_id.clone(),
-                    anchor_created_at: p.anchor_created_at,
-                },
-                None => ReflectionProgress {
-                    anchor_message_id: last_message.0.to_string(),
-                    anchor_created_at: last_message.1.to_string(),
-                },
-            };
-            self.set_progress(fork_id, &carried)?;
+            self.set_progress(fork_id, &p.forked(id_map, last_message))?;
+        }
+        if let Some(p) = self.plugin_progress(source_id)? {
+            self.claim_plugin_progress(fork_id, None, &p.forked(id_map, last_message))?;
         }
         Ok(())
     }
@@ -1225,6 +1174,10 @@ impl MemoryStore {
             [conversation_id],
         )?;
         conn.execute(
+            "DELETE FROM meta WHERE key = ?1",
+            [plugin_progress_key(conversation_id)],
+        )?;
+        conn.execute(
             "DELETE FROM reflection_notes WHERE conversation_id = ?1",
             [conversation_id],
         )?;
@@ -1239,6 +1192,30 @@ fn sort_items(items: &mut [MemoryItem]) {
             .then_with(|| b.updated_at.cmp(&a.updated_at))
             .then_with(|| a.id.cmp(&b.id))
     });
+}
+
+/// 只接收已核对可见范围的条目。内置和插件共用关键词、置顶和时间顺序。
+pub(crate) fn search_items(
+    mut items: Vec<MemoryItem>,
+    query: &str,
+    limit: usize,
+) -> Vec<MemoryItem> {
+    sort_items(&mut items);
+    let terms: Vec<String> = query.split_whitespace().map(str::to_lowercase).collect();
+    if terms.is_empty() {
+        return items.into_iter().take(limit).collect();
+    }
+    let mut scored: Vec<(usize, MemoryItem)> = items
+        .into_iter()
+        .filter_map(|m| {
+            let hay = format!("{}\n{}", m.title, m.content).to_lowercase();
+            let score = terms.iter().filter(|t| hay.contains(t.as_str())).count();
+            (score > 0).then_some((score, m))
+        })
+        .collect();
+    // 稳定排序：同分保持「置顶 + 新→旧」的次序。
+    scored.sort_by_key(|b| std::cmp::Reverse(b.0));
+    scored.into_iter().take(limit).map(|(_, m)| m).collect()
 }
 
 fn ops_for_batch(conn: &Connection, batch_id: &str) -> StoreResult<Vec<MemoryOpRecord>> {

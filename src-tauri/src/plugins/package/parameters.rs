@@ -1,4 +1,4 @@
-//! 工具向模型公布的 schema 与宿主真正校验的规则必须一致。
+//! 工具和插件间服务向调用方公布的 schema 与宿主真正校验的规则必须一致。
 //! 只接受这里实现的 JSON Schema 子集。模型调用时不拉取外部文档、不展开引用。
 use std::{cmp::Ordering, collections::HashSet, fmt};
 
@@ -74,7 +74,7 @@ impl<'de> Visitor<'de> for Unique {
 
 pub(super) fn check(schema: &Value) -> super::Result<()> {
     if schema.get("type").and_then(Value::as_str) != Some("object") {
-        return Err(invalid("插件工具 parameters 须声明 type 为 object"));
+        return Err(invalid("插件输入与返回规则须声明 type 为 object"));
     }
     check_node(schema)
 }
@@ -97,7 +97,7 @@ fn check_node(schema: &Value) -> super::Result<()> {
         if schema.is_boolean() {
             return Ok(());
         }
-        return Err(invalid("工具参数的子规则须为对象或布尔值"));
+        return Err(invalid("子规则须为对象或布尔值"));
     };
     for (key, rule) in node {
         let valid = match key.as_str() {
@@ -109,7 +109,7 @@ fn check_node(schema: &Value) -> super::Result<()> {
             }
             "properties" => {
                 let Some(fields) = rule.as_object() else {
-                    return Err(invalid("工具参数 properties 须为对象"));
+                    return Err(invalid("properties 须为对象"));
                 };
                 for child in fields.values() {
                     check_node(child)?;
@@ -125,7 +125,7 @@ fn check_node(schema: &Value) -> super::Result<()> {
             }
             "allOf" | "anyOf" | "oneOf" => {
                 let Some(list) = rule.as_array() else {
-                    return Err(invalid("工具参数的组合规则须为非空数组"));
+                    return Err(invalid("组合规则须为非空数组"));
                 };
                 for child in list {
                     check_node(child)?;
@@ -140,12 +140,12 @@ fn check_node(schema: &Value) -> super::Result<()> {
             "examples" => rule.is_array(),
             "const" | "default" => true,
             "$ref" | "$defs" | "definitions" => {
-                return Err(invalid("插件工具参数暂不支持引用，请直接展开参数定义"))
+                return Err(invalid("插件校验规则暂不支持引用，请直接展开定义"))
             }
-            _ => return Err(invalid("插件工具参数含有当前接口不支持的规则")),
+            _ => return Err(invalid("插件声明含有当前接口不支持的校验规则")),
         };
         if !valid {
-            return Err(invalid(&format!("插件工具参数 {key} 的声明无效")));
+            return Err(invalid(&format!("插件校验规则 {key} 的声明无效")));
         }
     }
     Ok(())
@@ -326,17 +326,25 @@ fn length_matches(node: &Map<String, Value>, len: usize, min: &str, max: &str) -
 }
 
 impl PluginTool {
-    /// 调用前检验。错误不拼接模型给出的内容，以免在审批与工具回执里泄漏参数。
     pub fn validate_arguments(&self, params: &Value) -> Result<(), String> {
-        let mut check = Check {
-            remaining: MAX_BUFFER_BYTES * 16,
-        };
-        if params.is_object() && check.accepts(&self.parameters, params) && check.remaining != 0 {
-            Ok(())
-        } else if check.remaining == 0 {
-            Err("插件工具的参数校验过于复杂，请简化参数或规则".into())
-        } else {
-            Err("插件工具参数不符合声明，请检查必填项、类型和取值范围".into())
-        }
+        validate(Some(&self.parameters), params, "插件工具参数")
+    }
+}
+
+/// 仅将宿主给出的上下文写入错误，避免在审批和回执中泄漏输入。
+pub(super) fn validate(
+    schema: Option<&Value>,
+    value: &Value,
+    field: &'static str,
+) -> Result<(), String> {
+    let mut check = Check {
+        remaining: MAX_BUFFER_BYTES * 16,
+    };
+    if value.is_object() && schema.is_none_or(|s| check.accepts(s, value)) && check.remaining != 0 {
+        Ok(())
+    } else if check.remaining == 0 {
+        Err(format!("{field}校验过于复杂，请简化参数或规则"))
+    } else {
+        Err(format!("{field}不符合声明，请检查必填项、类型和取值范围"))
     }
 }

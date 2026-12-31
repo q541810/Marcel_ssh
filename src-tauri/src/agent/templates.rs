@@ -22,7 +22,7 @@
 //! | 用户附加指令 | `templates/agent/用户指令.hbs` | 设置为非空（上限 2000 字） | system prompt |
 //! | 长期记忆 | `templates/agent/记忆.hbs`（含 partial `templates/memory/记忆准则.hbs`） | 记忆开启且服务可用，子 agent 只读且有条目才注入 | system prompt（内置 `memory::inject` 冻结主会话快照，插件由 `tools::memory::plugin_memory_section` 按轮渲染，统一经 `TemplateManager::append_memory` 原样拼入） |
 //! | 记忆复盘 | `templates/memory/复盘.hbs`（含 `记忆准则`） | 使用内置记忆、后台复盘开启且一段对话告一段落 | 复盘专用 LLM 调用（`memory::reflect`） |
-//! | 记忆整理助手 | `templates/memory/整理助手.hbs`（含 `记忆准则`） | 记忆管理页对话框 | 整理助手专用 LLM 调用（`memory::assistant`） |
+//! | 记忆整理助手 | `templates/memory/整理助手.hbs`（含 `记忆准则`） | 记忆管理页对话框，按 `plugin` 区分插件写入与内置撤销 | 整理助手专用 LLM 调用（`memory::assistant`） |
 //! | 压缩前言 / 压缩指令 | `templates/context/压缩前言.hbs`、`压缩指令.hbs` | 每次上下文压缩 | 摘要专用 LLM 调用（带常规请求同一份 tools schema） |
 //! | 技能平台说明 | `templates/skill/平台说明.hbs` | 调用内置 skill | skill 工具结果 |
 //! | 可视化手机端规则 | `templates/skill/可视化_移动端.hbs` | 手机端调用 `builtin.visualize` | skill 工具结果 |

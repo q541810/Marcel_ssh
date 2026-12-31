@@ -27,6 +27,12 @@ pub(super) fn has_action(root: &Value, action: &str) -> bool {
     nodes(root).any(|node| node["kind"] == "button" && node["action"].as_str() == Some(action))
 }
 
+pub(super) fn host_operations(root: &Value) -> impl Iterator<Item = &str> {
+    nodes(root)
+        .filter(|node| node["kind"] == "host")
+        .filter_map(|node| node["operation"].as_str())
+}
+
 pub(super) fn check_nodes(c: &UiContribution, kind: &str, actions: &[Action]) -> Result<()> {
     let page = c.view.is_some() || c.web.is_some();
     match kind {
@@ -88,6 +94,8 @@ fn text(value: &Value) -> bool {
 fn check_tree(root: &Value, actions: &[Action], label_only: bool) -> Result<Tree> {
     let mut tree = Tree::default();
     let mut fields = HashSet::new();
+    let mut inputs = HashSet::new();
+    let mut targets = HashSet::new();
     let mut slots = HashSet::new();
     for node in nodes(root) {
         let Some(kind) = node["kind"].as_str() else {
@@ -130,12 +138,33 @@ fn check_tree(root: &Value, actions: &[Action], label_only: bool) -> Result<Tree
                 }
                 &["label", "action", "input"]
             }
-            "input" | "toggle" | "select" => {
-                if !node["id"]
+            "host" => {
+                if !node["operation"]
                     .as_str()
-                    .is_some_and(|id| identifier(id) && fields.insert(id))
+                    .is_some_and(super::ui::known_host_operation)
                 {
+                    return Err(invalid("请在 host 按钮的 operation 中填写受支持的宿主操作"));
+                }
+                if !node.get("input").is_none_or(text) {
+                    return Err(invalid("宿主操作的 input 须为文本"));
+                }
+                if let Some(field) = node.get("field") {
+                    let id = field
+                        .as_str()
+                        .ok_or_else(|| invalid("宿主操作的 field 须为输入框标识"))?;
+                    targets.insert(id);
+                }
+                &["label", "operation", "input", "field"]
+            }
+            "input" | "toggle" | "select" => {
+                let Some(id) = node["id"]
+                    .as_str()
+                    .filter(|id| identifier(id) && fields.insert(*id))
+                else {
                     return Err(invalid("请检查表单字段 id，同一表单中的标识不能重复"));
+                };
+                if kind == "input" {
+                    inputs.insert(id);
                 }
                 check_field(node, kind)?
             }
@@ -192,6 +221,10 @@ fn check_tree(root: &Value, actions: &[Action], label_only: bool) -> Result<Tree
         }) {
             return Err(invalid("界面节点包含不支持的字段，请核对 kind 和对应属性"));
         }
+    }
+    // 输入框可以出现在按钮之后，但不能指向另一张表单、开关或选择器。
+    if !targets.is_subset(&inputs) {
+        return Err(invalid("宿主操作的 field 须指向同一表单中的文本输入框"));
     }
     Ok(tree)
 }

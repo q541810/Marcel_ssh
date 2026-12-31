@@ -3,8 +3,9 @@ use std::future::Future;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use tokio::sync::Semaphore;
+use tokio::sync::{OnceCell, Semaphore};
 
+use super::dispatch::Dispatch;
 use super::execution::{Execution, Idle, Slot, Target, Ticket};
 use super::model::GuestSession;
 use super::package::{self, Package, MAX_BUFFER_BYTES};
@@ -20,6 +21,8 @@ pub struct PluginManager {
     pub(super) execution: Arc<Execution>,
     pub(super) artifacts_dir: Arc<std::path::PathBuf>,
     pub(super) artifact_work: Arc<super::artifacts::ArtifactWork>,
+    /// Agent 持有本轮的不可变视图。手动操作和独立请求则仅在需要时取一次。
+    pub(super) exchange: Option<Arc<OnceCell<super::exchange::ExchangeSnapshot>>>,
     reader: Arc<Semaphore>,
 }
 
@@ -29,6 +32,7 @@ impl PluginManager {
             registry: Arc::new(Registry::new(config_dir)),
             execution: Execution::new(),
             artifact_work: Arc::default(),
+            exchange: None,
             artifacts_dir: Arc::new(crate::data::DataSourceId::PluginArtifacts.path(config_dir)),
             reader: Arc::new(Semaphore::new(1)),
         }
@@ -217,8 +221,8 @@ impl PluginManager {
         .await
     }
 
-    // 两个入口共用同一串行队列、取消信号、实例和运行预算。必须在登记请求和
-    // 等待空位后检查这次授权，不能先用渲染时的快照验权再另开一次请求。
+    // 两个入口共用同一串行队列、取消信号、实例和运行预算。提交时先冻结接收者，
+    // 排队结束仍会复核授权，不能把队列里的旧输入交给刚选中的插件。
     async fn run_action(
         &self,
         key: Target,
@@ -231,12 +235,8 @@ impl PluginManager {
             return Err(PluginError::Limit("输入超过插件接口的最大缓冲区".into()));
         }
         let mut ticket = self.execution.start(request_id, Some(key.clone()))?;
-        let lane = ticket.serialize().await?;
-        let mut slot = ticket.wait(self.execution.reserve(Some(&key))).await?;
-        let db = self.registry.clone();
-        let target = key.clone();
         let start = Instant::now();
-        let current = ticket.wait(blocking(move || enabled(&db, &target))).await?;
+        let (current, host) = ticket.wait(self.at_submission(&key)).await?;
         if let Some(id) = contribution_id {
             current.check_ui_action(&id, &action)?;
         }
@@ -248,9 +248,11 @@ impl PluginManager {
             .ok_or_else(|| PluginError::Denied("插件未声明这项操作".into()))?
             .op;
         let db = self.registry.clone();
+        let plan = Dispatch::plan(&host, &current, &ticket).await?;
+        let lane = ticket.serialize().await?;
         if current.manifest.services.is_some() {
             // 允许操作间持久化的只有显式授权的存储。跨账号不能复用 WASM 内存。
-            let session = GuestSession::load(db, current, ticket, slot).await?;
+            let session = GuestSession::prepared(self, current, ticket, false, plan).await?;
             let (output, memory_bytes) = session.manual(op, &input).await?;
             return Ok(RunResult {
                 output,
@@ -258,11 +260,18 @@ impl PluginManager {
                 elapsed_ms: start.elapsed().as_secs_f64() * 1000.0,
             });
         }
+        let mut slot = ticket.wait(self.execution.reserve(Some(&key))).await?;
         blocking(move || {
             let _lane = lane;
             ticket.check()?;
             let mut guest = match slot.cached.take() {
-                Some(Idle::Manual(guest)) => *guest,
+                Some(Idle::Manual(guest)) => {
+                    // 旧版实例仍按原规则只复查本机修订和授权。排队期间不能换包，
+                    // 也无需在热操作里再读取整个压缩包。
+                    enabled(&db, &key)?;
+                    ticket.check()?;
+                    *guest
+                }
                 Some(Idle::Program(_)) => return Err(PluginError::Conflict),
                 None => {
                     // 等待读库时可能刚好停用或换包。本进程已撤销的请求应当显示
@@ -290,6 +299,33 @@ impl PluginManager {
         .await
     }
 
+    /// 手动入口的首次核验与服务接收者、订阅清单必须在同一笔读事务内完成。
+    /// 普通旧包只读自己的一行，不因排队或并发操作增加全库扫描。
+    async fn at_submission(&self, key: &Target) -> Result<(Installed, Self)> {
+        let mut host = self.clone();
+        let db = self.registry.clone();
+        let target = key.clone();
+        blocking(move || {
+            db.with_db(|db| {
+                let tx = db.transaction()?;
+                let current = enabled_item(super::registry::current(&tx, &target.id)?, &target)?;
+                if host.exchange.is_none()
+                    && current
+                        .manifest
+                        .services
+                        .as_ref()
+                        .is_some_and(|s| s.has_contracts())
+                {
+                    let snapshot = super::exchange::snapshot(&tx, None)?;
+                    host.exchange = Some(Arc::new(OnceCell::new_with(Some(snapshot))));
+                }
+                tx.commit()?;
+                Ok((current, host))
+            })
+        })
+        .await
+    }
+
     #[cfg(test)]
     pub(super) fn counts(&self) -> (usize, usize) {
         self.execution.counts()
@@ -309,8 +345,11 @@ fn check_activation(pkg: &Package, grants: &[String], ticket: &Ticket) -> Result
 
 /// 登记撤销目标之后复查，不能让在途请求套用新修订的权限或清单。
 pub(super) fn enabled(db: &Registry, key: &Target) -> Result<Installed> {
-    let current = db
-        .current(&key.id)?
+    enabled_item(db.current(&key.id)?, key)
+}
+
+fn enabled_item(current: Option<Installed>, key: &Target) -> Result<Installed> {
+    let current = current
         .filter(|p| p.revision == key.revision)
         .ok_or(PluginError::Conflict)?;
     if !current.enabled {

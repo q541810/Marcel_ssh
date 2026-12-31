@@ -90,7 +90,7 @@ pub async fn agent_create_conversation(
 /// 于注册表）优先；无记忆/记忆失效 → 全局最近使用（last_used_model_id，仍
 /// 存在时）→ 注册表第一个模型；完全无模型 → None。
 /// 语义与前端 `effectiveModel`/`effectiveDefaultModel` 完全一致。
-fn effective_model_id(
+pub(super) fn effective_model_id(
     registry: &crate::llm::registry::LlmRegistry,
     session_models: &crate::llm::session_models::SessionModels,
     conv_id: &str,
@@ -230,6 +230,16 @@ fn drop_session_models(state: &AppState, ids: &[String]) {
 /// 会话被删：清掉长期记忆里只属于这些会话的东西（注入快照、复盘进度与提示行、
 /// 挂着的复盘定时器）。记忆条目本身保留——记忆比会话活得久正是它的意义。
 fn forget_conversations_in_memory(state: &AppState, ids: &[String]) {
+    use tauri::Manager;
+    if let Some(host) = state
+        .memory
+        .app()
+        .and_then(|app| app.try_state::<crate::plugins::PluginManager>())
+    {
+        if let Err(error) = host.forget_profiles(ids) {
+            log::warn!("清理已删除对话的插件组合失败: {error}");
+        }
+    }
     for id in ids {
         state.memory.reflector.forget(id);
         if let Err(e) = state.memory.store.forget_conversation(id) {
@@ -470,27 +480,47 @@ pub async fn agent_fork_conversation(
         .map(|t| t.trim().to_string())
         .filter(|t| !t.is_empty())
         .unwrap_or_else(|| format!("{} · 分支", source.title));
+    // 在复制出的消息对其他窗口可见之前，先固定独立的服务选择。失效的组合
+    // 也随分支保留，绝不把原对话的消息交给全局插件做补复盘。
+    use tauri::Manager;
+    let host = state
+        .memory
+        .app()
+        .and_then(|app| app.try_state::<crate::plugins::PluginManager>());
+    let fork = uuid::Uuid::new_v4();
+    if let Some(host) = &host {
+        host.fork_profile(&conversation_id, &fork.to_string())?;
+    }
     let outcome = state
         .conversation_db
-        .fork_conversation(
+        .fork_with_id(
             &conversation_id,
             anchor_message_id.as_deref().map(AnchorRef::ById).as_ref(),
             &title,
             tail_busy,
+            fork,
         )
         .or_else(|e| {
             // id 没解析到（live 回合）→ 时间戳兜底；没有时间戳或别的错误原样上抛。
             match (&e, anchor_ts) {
-                (ForkError::AnchorNotFound, Some(ts)) => state.conversation_db.fork_conversation(
+                (ForkError::AnchorNotFound, Some(ts)) => state.conversation_db.fork_with_id(
                     &conversation_id,
                     Some(&AnchorRef::ByTurnStart(ts)),
                     &title,
                     tail_busy,
+                    fork,
                 ),
                 _ => Err(e),
             }
         })
-        .map_err(|e| AppError::Agent(e.to_string()))?;
+        .map_err(|e| {
+            if let Some(host) = &host {
+                if let Err(error) = host.forget_profiles(&[fork.to_string()]) {
+                    log::warn!("清理未完成分叉的插件组合失败: {error}");
+                }
+            }
+            AppError::Agent(e.to_string())
+        })?;
     let fork_id = outcome.conversation.id.clone();
 
     // 会话级模型 / 思考档位
@@ -843,8 +873,8 @@ pub async fn agent_save_user_message(
     use tauri::Manager;
     if let Some(host) = app.try_state::<crate::plugins::PluginManager>() {
         let unsafe_input = || AppError::Agent("无法验证插件改写，本次输入未保存".into());
-        let (installed, _) = host
-            .extension_snapshot()
+        let (host, installed, _) = host
+            .scoped_extensions(&conversation_id)
             .await
             .map_err(|_| unsafe_input())?;
         if crate::agent::hooks::PluginHooks::new(&host, &installed).checks_user_message() {

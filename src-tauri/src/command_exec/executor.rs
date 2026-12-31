@@ -40,7 +40,7 @@ use tokio::sync::watch;
 
 use crate::emit_event;
 use crate::error::AppError;
-use crate::ssh::connection::SshManager;
+use crate::ssh::connection::{SshConnection, SshManager};
 use crate::utf8_carry::Utf8Carry;
 
 use super::ticket::{CancelReason, CommandTicket};
@@ -154,6 +154,28 @@ impl ExecTransport for SshExecTransport {
         app: Option<&AppHandle>,
         cancel: Option<&watch::Receiver<CancelReason>>,
     ) -> Result<ExecOutcome, AppError> {
+        if let Some(generation) = ticket.terminal_generation {
+            // 在拿到这一代连接后只使用它，不再按可复用的 session_id 二次查找。
+            // 命令输出可能含机密，只在通道中消耗，不累积、转发或触发 sudo 代填。
+            let conn = self
+                .ssh
+                .get_connection(&ticket.session_id)
+                .await
+                .filter(|conn| conn.generation == generation)
+                .ok_or_else(|| AppError::Ssh("终端连接已改变，请重新申请执行".into()))?;
+            let discard = std::sync::Arc::new(|_: &str| {});
+            return run_on_connection(
+                &self.ssh,
+                &conn,
+                &ticket.command,
+                ticket.timeout,
+                None,
+                discard,
+                cancel,
+            )
+            .await
+            .map(|result| result.map_output(|()| String::new()));
+        }
         if super::sudo::needed(ticket) {
             return super::sudo::run(&self.ssh, ticket, app, String::new(), cancel).await;
         }
@@ -180,6 +202,9 @@ impl ExecTransport for SshExecTransport {
         on_chunk: ChunkCallback,
         cancel: Option<&watch::Receiver<CancelReason>>,
     ) -> Result<ExecOutcome<()>, AppError> {
+        if ticket.terminal_generation.is_some() {
+            return Err(AppError::Other("终端审批仅适用于本次前台操作".into()));
+        }
         if super::sudo::needed(ticket) {
             return super::sudo::run(&self.ssh, ticket, app, on_chunk, cancel).await;
         }
@@ -311,7 +336,19 @@ pub(crate) async fn run_raw<O: OutputSink>(
         .get_connection(session_id)
         .await
         .ok_or_else(|| AppError::Ssh(format!("会话不存在: {}", session_id)))?;
+    run_on_connection(ssh, &conn, command, timeout, streaming, output, cancel).await
+}
 
+async fn run_on_connection<O: OutputSink>(
+    ssh: &SshManager,
+    conn: &SshConnection,
+    command: &str,
+    timeout: Duration,
+    streaming: Option<(&AppHandle, &str, &str)>,
+    output: O,
+    cancel: Option<&watch::Receiver<CancelReason>>,
+) -> Result<ExecOutcome<O::Output>, AppError> {
+    let session_id = &conn.id;
     let deadline = tokio::time::sleep(timeout).deadline();
 
     let mut channel = conn
@@ -616,6 +653,45 @@ mod tests {
             serde_json::to_value(&event).unwrap(),
             serde_json::json!({"type":"toolOutput","toolCallId":"id","chunk":chunk})
         );
+    }
+
+    #[tokio::test]
+    async fn approved_terminal_checks_generation_and_only_returns_exit_status() {
+        let ssh = SshManager::new();
+        let (connection, mut channels, mut commands) = ssh
+            .register_exec_loopback_session("example", Some("unused"))
+            .await;
+        let transport = SshExecTransport { ssh };
+        let ticket = |generation| {
+            CommandTicket::approved_terminal("example".into(), "sudo id".into(), generation)
+        };
+        let stale = ticket(connection.generation + 1);
+        assert!(transport.exec(&stale, None, None).await.is_err());
+        assert!(channels.try_recv().is_err());
+        let live = ticket(connection.generation);
+        let peer = async {
+            let channel = channels.recv().await.unwrap();
+            let (id, bytes) = commands.recv().await.unwrap();
+            assert_eq!(id, channel.id());
+            assert_eq!(bytes, b"sudo id", "不能套用自动填写密码的脚本");
+            channel.data("主机私密内容".as_bytes()).await.unwrap();
+            channel
+                .extended_data(1, b"not shared".as_slice())
+                .await
+                .unwrap();
+            channel.exit_status(7).await.unwrap();
+            channel.eof().await.unwrap();
+        };
+        let (result, ()) = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(transport.exec(&live, None, None), peer)
+        })
+        .await
+        .unwrap();
+        let ExecOutcome::Completed { output, exit } = result.unwrap() else {
+            panic!()
+        };
+        assert!(output.is_empty());
+        assert_eq!(exit.code, Some(7));
     }
 
     #[tokio::test]

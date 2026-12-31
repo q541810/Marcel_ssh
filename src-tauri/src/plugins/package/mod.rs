@@ -1,12 +1,15 @@
 //! 安装、重启和更新共用同一份清单约束。包解析不执行插件，实际 WASM
 //! 的导入、导出和资源需求还须由 runtime 复核。
 mod archive;
+mod contracts;
 mod extensions;
 mod parameters;
 mod services;
 mod ui;
 mod ui_nodes;
 
+#[cfg(test)]
+mod contract_tests;
 #[cfg(test)]
 mod extension_tests;
 #[cfg(test)]
@@ -27,15 +30,17 @@ use crate::plugins::{PluginError, Result};
 
 pub(super) use archive::read_ui_manifest;
 pub use archive::{digest, parse, Package, MAX_PACKAGE_BYTES};
+pub use contracts::{CapabilityExport, CapabilityImport, EventExport, EventImport, FILES_SHARE};
 pub use extensions::{
     HookEvent, HookSpec, PluginTool, ProviderKind, ServiceProvider, FILES_READ, FILES_WRITE,
+    MEMORY_EXTERNAL, MEMORY_MANAGE, MEMORY_REFLECT,
 };
 pub(super) use parameters::read as read_unique_value;
 pub(crate) use services::valid_account_header;
 pub use services::{AccountSpec, OAuthSpec, ServiceRoute, Services, SettingField, SettingKind};
 pub use ui::{UiContribution, UiWebPage};
 
-pub const API_VERSION: &str = "2.4.0";
+pub const API_VERSION: &str = "2.5.0";
 pub const HOST_INFO: &str = "host.info";
 pub const MODEL_PROVIDER: &str = "model.provider";
 pub const ACCOUNT_USE: &str = "account.use";
@@ -226,10 +231,10 @@ impl Manifest {
                     .required
                     .iter()
                     .chain(&self.permissions.optional)
-                    .any(|key| !key.starts_with(ui::UI_PREFIX))
+                    .any(|key| !key.starts_with(ui::UI_PREFIX) && !key.starts_with(ui::HOST_PREFIX))
             {
                 return Err(invalid(
-                    "纯界面插件须提供界面入口，只能声明对应的 ui:<id> 权限，不能包含 WASM 功能",
+                    "纯界面插件须提供界面入口，只能申请对应的界面和宿主操作权限，不能包含 WASM 功能",
                 ));
             }
             return Ok(());
@@ -283,6 +288,20 @@ impl Manifest {
         {
             return Err(PluginError::Denied("尚未同意插件运行所需的权限".into()));
         }
+        if grants.iter().any(|key| key == FILES_SHARE)
+            && !grants.iter().any(|key| key == FILES_READ)
+        {
+            return Err(PluginError::Denied("转交文件还须授予读取文件权限".into()));
+        }
+        if grants.iter().any(|key| extensions::memory_permission(key))
+            && !self
+                .memory_provider()
+                .is_some_and(|p| grants.contains(&p.permission()))
+        {
+            return Err(PluginError::Denied(
+                "记忆扩展还须授予长期记忆服务权限".into(),
+            ));
+        }
         Ok(())
     }
 
@@ -297,7 +316,16 @@ impl Manifest {
             Version::parse(&self.version).map_err(|_| invalid("插件版本须使用完整的语义版本号"))?;
         // 索引中的 api 可能宽至 ^2，仍需按实际声明筛掉缺少相应能力的宿主。
         let extensions = self.services.as_ref().filter(|s| s.has_extensions());
-        let minimum = if self.is_ui_only() || !self.ui.is_empty() {
+        let minimum = if extensions.is_some_and(Services::has_contracts)
+            || self.has_host_operations()
+            || self
+                .permissions
+                .required
+                .iter()
+                .any(|key| extensions::memory_permission(key))
+        {
+            Version::new(2, 5, 0)
+        } else if self.is_ui_only() || !self.ui.is_empty() {
             Version::new(2, 4, 0)
         } else if extensions.is_some() {
             Version::new(2, 3, 0)
@@ -308,7 +336,7 @@ impl Manifest {
         } else {
             Version::new(2, 0, 0)
         };
-        target.check_versions(&self.api, self.app.as_deref(), minimum)?;
+        let api = target.check_versions(&self.api, self.app.as_deref(), minimum)?;
         self.check_runtime()?;
         let mut platforms = HashSet::new();
         if self.platforms.is_empty()
@@ -340,11 +368,12 @@ impl Manifest {
             ));
         }
         let (mut ids, mut ops) = (HashSet::new(), HashSet::new());
-        let needs_ui_entry =
-            self.actions.is_empty() && self.model_provider.is_none() && extensions.is_none();
+        let needs_ui_entry = self.actions.is_empty()
+            && self.model_provider.is_none()
+            && !extensions.is_some_and(Services::has_extension_entry);
         if needs_ui_entry && self.ui.is_empty() {
             return Err(invalid(
-                "插件须提供手动操作、模型服务、工具、服务提供方、钩子或界面入口",
+                "插件须提供手动操作、模型、工具、服务、订阅、钩子或界面入口",
             ));
         }
         if self.actions.iter().any(|action| {
@@ -377,6 +406,7 @@ impl Manifest {
         if let Some(services) = extensions {
             services.check_extensions(&self.permissions, &mut ops)?;
         }
+        self.check_memory_permissions(&api, target)?;
         self.check_ui()?;
 
         if !platforms.contains(target.platform) {
@@ -445,20 +475,42 @@ impl Device<'static> {
             extensions::HOOK_ALL,
             FILES_READ,
             FILES_WRITE,
+            FILES_SHARE,
+            MEMORY_MANAGE,
+            MEMORY_REFLECT,
+            MEMORY_EXTERNAL,
             ui::UI_ALL,
+            ui::HOST_ALL,
+            contracts::PROVIDE_ALL,
+            contracts::REQUIRE_ALL,
+            contracts::PUBLISH_ALL,
+            contracts::SUBSCRIBE_ALL,
         ],
     };
 }
 
 impl Device<'_> {
+    fn supports_ui_entry(self, entry: &UiContribution) -> bool {
+        entry.supports(self.platform)
+            && (self.permissions.contains(&ui::UI_ALL)
+                || self.permissions.contains(&entry.permission().as_str()))
+    }
+
+    fn has_memory_extensions_api(self) -> bool {
+        Version::parse(self.api).is_ok_and(|v| v >= Version::new(2, 5, 0))
+    }
+
     fn supports_permission(self, key: &str, manifest: &Manifest) -> bool {
         // 旧包可提前列出未知可选权限。宿主升级后不能让它们自动变为可授予。
         if let Some(id) = key.strip_prefix(ui::UI_PREFIX) {
-            return (self.permissions.contains(&key) || self.permissions.contains(&ui::UI_ALL))
-                && manifest
-                    .ui
-                    .iter()
-                    .any(|entry| entry.id == id && entry.supports(self.platform));
+            return manifest
+                .ui
+                .iter()
+                .any(|entry| entry.id == id && self.supports_ui_entry(entry));
+        }
+        if let Some(operation) = key.strip_prefix(ui::HOST_PREFIX) {
+            return (self.permissions.contains(&key) || self.permissions.contains(&ui::HOST_ALL))
+                && manifest.supports_host_operation(operation, self);
         }
         if manifest.services.is_none()
             && (matches!(key, ACCOUNT_USE | STORAGE_LOCAL) || key.starts_with(NETWORK_PREFIX))
@@ -471,6 +523,18 @@ impl Device<'_> {
                 .as_ref()
                 .is_some_and(Services::has_extensions)
                 && (self.permissions.contains(&key) || self.permissions.contains(&group));
+        }
+        if let Some(group) = contracts::permission_group(key) {
+            return manifest
+                .services
+                .as_ref()
+                .is_some_and(Services::has_contracts)
+                && (self.permissions.contains(&key) || self.permissions.contains(&group));
+        }
+        if extensions::memory_permission(key) {
+            return manifest.memory_provider().is_some()
+                && self.permissions.contains(&key)
+                && self.has_memory_extensions_api();
         }
         self.permissions.contains(&key)
             || (key.starts_with(NETWORK_PREFIX) && self.permissions.contains(&NETWORK_ALL))

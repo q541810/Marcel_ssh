@@ -61,26 +61,45 @@ pub struct ExtensionContext {
 pub struct ExtensionOutput {
     pub result: Value,
     pub files: Vec<PluginFile>,
+    pub(crate) receipt: Option<super::ExchangeReceipt>,
 }
 
 /// 两个桌面进程可以共用本机库。进程内票据负责即时取消；在每个服务步骤和
 /// 结果交付的边界另查持久选择，避免另一个进程已切换，旧操作却继续读写。
 #[derive(Clone)]
 pub(super) struct Authority {
-    registry: Arc<super::registry::Registry>,
-    target: ExtensionTarget,
-    kind: Option<ProviderKind>,
+    pub(super) registry: Arc<super::registry::Registry>,
+    pub(super) target: ExtensionTarget,
+    pub(super) kind: Option<ProviderKind>,
+    pub(super) chain: Option<Arc<super::dispatch::Chain>>,
+    pub(super) memory: Option<Arc<super::storage::MemoryRevision>>,
 }
 
 impl Authority {
     pub(super) fn check(&self, db: &rusqlite::Connection) -> Result<()> {
-        let current = db.query_row(
+        if let (Some(kind), Some(selection)) = (self.kind, self.target.selection.as_deref()) {
+            if super::profiles::scoped(selection) {
+                super::profiles::check(
+                    db,
+                    selection,
+                    kind,
+                    Some((&self.target.id, &self.target.revision)),
+                )?;
+                if let Some(chain) = &self.chain {
+                    chain.check(db)?;
+                }
+                return Ok(());
+            }
+        }
+        let mut check = db.prepare_cached(
             "SELECT EXISTS(
                 SELECT 1 FROM plugins p WHERE p.id=?1 AND p.revision=?2 AND p.enabled=1
                 AND (?3 IS NULL OR EXISTS(
                     SELECT 1 FROM plugin_provider_bindings b
                     WHERE b.kind=?3 AND b.selection=?4 AND b.plugin_id=p.id
                     AND b.revision=p.revision AND b.digest=p.digest)))",
+        )?;
+        let current = check.query_row(
             rusqlite::params![
                 self.target.id,
                 self.target.revision,
@@ -89,6 +108,9 @@ impl Authority {
             ],
             |row| row.get::<_, bool>(0),
         )?;
+        if let Some(chain) = &self.chain {
+            chain.check(db)?;
+        }
         if current {
             Ok(())
         } else {
@@ -98,14 +120,26 @@ impl Authority {
 
     pub(super) async fn verify(&self) -> Result<()> {
         let this = self.clone();
-        blocking(move || this.registry.with_db(|db| this.check(db))).await
+        blocking(move || {
+            this.registry.with_db(|db| {
+                if this.chain.is_some() {
+                    let tx = db.transaction()?;
+                    this.check(&tx)?;
+                    tx.commit()?;
+                    Ok(())
+                } else {
+                    this.check(db)
+                }
+            })
+        })
+        .await
     }
 }
 
 pub(super) struct ExtensionIo {
     pub(super) authority: Authority,
-    progress: Option<Arc<dyn Fn(Progress) + Send + Sync>>,
-    media: Option<Media>,
+    pub(super) progress: Option<Arc<dyn Fn(Progress) + Send + Sync>>,
+    pub(super) media: Option<Media>,
 }
 
 impl ExtensionIo {
@@ -143,12 +177,20 @@ impl ExtensionIo {
             .ok_or_else(|| PluginError::Denied("此操作不能使用文件".into()))
     }
 
-    pub(super) fn finish(self, raw: &str) -> Result<ExtensionOutput> {
+    pub(super) fn finish(self, raw: &str, nested: bool) -> Result<ExtensionOutput> {
         let mut de = serde_json::Deserializer::from_str(raw);
         let mut result = super::package::read_unique_value(&mut de).map_err(|_| bad_step())?;
         de.end().map_err(|_| bad_step())?;
         let files = if let Some(media) = self.media {
             let files = media.finish(&mut result)?;
+            if nested {
+                // 公共能力遵循发布者声明的返回规则，只有顶层工具固定为 text。
+                return Ok(ExtensionOutput {
+                    result,
+                    files,
+                    receipt: None,
+                });
+            }
             let body = result.as_object().ok_or_else(bad_step)?;
             if body.keys().any(|key| key != "text")
                 || body.get("text").is_some_and(|value| !value.is_string())
@@ -167,7 +209,19 @@ impl ExtensionIo {
             }
             Vec::new()
         };
-        Ok(ExtensionOutput { result, files })
+        let receipt = if files.is_empty() {
+            None
+        } else {
+            self.authority
+                .chain
+                .as_ref()
+                .and_then(|chain| chain.receipt(self.authority.clone()))
+        };
+        Ok(ExtensionOutput {
+            result,
+            files,
+            receipt,
+        })
     }
 }
 
@@ -222,11 +276,62 @@ impl ExtensionCall<'_> {
 }
 
 impl PluginManager {
+    #[cfg(test)]
     pub(crate) async fn extension_snapshot(
         &self,
     ) -> Result<(Vec<Installed>, Vec<ProviderBinding>)> {
+        let (_, installed, bindings) = self.task_extensions().await?;
+        Ok((installed, bindings))
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn task_extensions(
+        &self,
+    ) -> Result<(Self, Vec<Installed>, Vec<ProviderBinding>)> {
+        self.extension_view(None).await
+    }
+
+    pub(crate) async fn scoped_extensions(
+        &self,
+        conversation_id: &str,
+    ) -> Result<(Self, Vec<Installed>, Vec<ProviderBinding>)> {
+        self.extension_view(Some(conversation_id.to_owned())).await
+    }
+
+    async fn extension_view(
+        &self,
+        conversation_id: Option<String>,
+    ) -> Result<(Self, Vec<Installed>, Vec<ProviderBinding>)> {
         let db = self.registry.clone();
-        blocking(move || db.extension_snapshot()).await
+        let (installed, bindings, exchange) =
+            blocking(move || db.extension_snapshot(conversation_id.as_deref())).await?;
+        let mut host = self.clone();
+        host.exchange = Some(Arc::new(tokio::sync::OnceCell::new_with(Some(exchange))));
+        Ok((host, installed, bindings))
+    }
+
+    /// 同一模型适配器的全部重试共用第一次取到的绑定。惰性初始化确保
+    /// 普通模型包不读取互调库，需要读取的请求也先登记好取消票据。
+    pub(crate) fn pin_exchange(mut self) -> Self {
+        self.exchange.get_or_insert_with(Default::default);
+        self
+    }
+
+    pub(super) async fn exchange_for_call(&self) -> Result<super::exchange::ExchangeSnapshot> {
+        match &self.exchange {
+            Some(cell) => Ok(cell
+                .get_or_try_init(|| self.exchange_snapshot())
+                .await?
+                .clone()),
+            None => self.exchange_snapshot().await,
+        }
+    }
+
+    /// 设置和后台记忆操作可跨多个调用，期间不应被新绑定接管，也无需加载无关的 Agent 工具和钩子。
+    pub(crate) async fn with_exchange_snapshot(&self) -> Result<Self> {
+        let host = self.clone().pin_exchange();
+        host.exchange_for_call().await?;
+        Ok(host)
     }
 
     /// 附件交付可能比插件调用更久。交付时再次确认审批对应的修订、服务选择仍有效。
@@ -257,7 +362,10 @@ impl PluginManager {
         }
     }
 
-    async fn extension_item(&self, target: &ExtensionTarget) -> Result<(Ticket, Installed)> {
+    pub(super) async fn extension_item(
+        &self,
+        target: &ExtensionTarget,
+    ) -> Result<(Ticket, Installed)> {
         let key = Target {
             id: target.id.clone(),
             revision: target.revision.clone(),
@@ -274,8 +382,22 @@ impl PluginManager {
         &self,
         target: &ExtensionTarget,
         call: ExtensionCall<'_>,
+        input: Value,
+        context: ExtensionContext,
+    ) -> Result<ExtensionOutput> {
+        self.invoke_extension_checked(target, call, input, context, None)
+            .await
+    }
+
+    /// 调用方需要复核当前业务状态时，在所有排队、加载和实例准备完成后，
+    /// 首次向 WASM 交付输入前执行。回调只做宿主检查，不能递归占用其他插件实例。
+    pub(crate) async fn invoke_extension_checked(
+        &self,
+        target: &ExtensionTarget,
+        call: ExtensionCall<'_>,
         mut input: Value,
         mut context: ExtensionContext,
+        before_guest: Option<futures::future::BoxFuture<'_, Result<()>>>,
     ) -> Result<ExtensionOutput> {
         if !input.is_object() || input.get("files").is_some() {
             return Err(PluginError::Invalid(
@@ -283,9 +405,12 @@ impl PluginManager {
             ));
         }
         let guard = self.extension_guard(target, call).await?;
-        let run = async {
+        // 服务步骤会携带清单、实例和媒体状态。仅在这个共同入口装箱，
+        // 避免 Agent / MCP 的多层取消与分页 Future 在手机小栈上反复搬移整次调用。
+        let run: futures::future::BoxFuture<'_, Result<ExtensionOutput>> = Box::pin(async {
             let (ticket, item) = self.extension_item(target).await?;
             let op = call.operation(&item, Some(&input))?;
+            let plan = super::dispatch::Dispatch::plan(self, &item, &ticket).await?;
             // 记忆服务可以对同一条本机记录先读再写。排队发生在占用实例之前，
             // 只串行同一修订的记忆操作，不阻塞其他插件、模型请求或取消。
             let _lane = if matches!(call, ExtensionCall::Provider(ProviderKind::Memory)) {
@@ -308,6 +433,9 @@ impl PluginManager {
             let authority = Authority {
                 registry: self.registry.clone(),
                 target: target.clone(),
+                chain: None,
+                memory: matches!(call, ExtensionCall::Provider(ProviderKind::Memory))
+                    .then(Default::default),
                 kind: if let ExtensionCall::Provider(kind) = call {
                     Some(kind)
                 } else {
@@ -319,15 +447,13 @@ impl PluginManager {
                 progress: context.progress,
                 media,
             };
-            let key = Target {
-                id: target.id.clone(),
-                revision: target.revision.clone(),
-            };
-            let slot = ticket.wait(self.execution.reserve_extension(&key)).await?;
-            let guest = GuestSession::load(self.registry.clone(), item, ticket, slot).await?;
+            let guest = GuestSession::prepared(self, item, ticket, true, plan).await?;
             let encoded = Zeroizing::new(input.to_string());
+            if let Some(check) = before_guest {
+                check.await?;
+            }
             guest.extension(op, &encoded, io).await
-        };
+        });
         match guard {
             Some(mut guard) => {
                 let output = guard.wait(run).await?;

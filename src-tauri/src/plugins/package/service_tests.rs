@@ -358,6 +358,7 @@ fn settings_keep_types_fill_only_missing_fields_and_account_for_utf8_in_buffer()
         Some("00000000-0000-0000-0000-000000000000"),
         grants,
         "",
+        None,
     )
     .unwrap();
     m.buffer_bytes = minimal.len() as u32;

@@ -6,8 +6,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 use super::{
-    identifier, invalid, label, valid_model_endpoint, HookSpec, Manifest, ModelAuth, PluginError,
-    PluginTool, Result, ServiceProvider, ACCOUNT_USE, NETWORK_PREFIX,
+    identifier, invalid, label, valid_model_endpoint, CapabilityExport, CapabilityImport,
+    EventExport, EventImport, HookSpec, Manifest, ModelAuth, PluginError, PluginTool, Result,
+    ServiceProvider, ACCOUNT_USE, NETWORK_PREFIX,
 };
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -26,6 +27,14 @@ pub struct Services {
     pub providers: Vec<ServiceProvider>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub hooks: Vec<HookSpec>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub provides: Vec<CapabilityExport>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub requires: Vec<CapabilityImport>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub publishes: Vec<EventExport>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub subscribes: Vec<EventImport>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -122,6 +131,7 @@ impl Services {
     pub(super) fn named_fields(json: &Value) -> bool {
         json.is_object()
             && Self::extension_fields_named(json)
+            && Self::contract_fields_named(json)
             && json
                 .get("accounts")
                 .is_none_or(|a| a.is_object() && a.get("oauth").is_none_or(Value::is_object))
@@ -257,9 +267,32 @@ impl Manifest {
             .accounts
             .as_ref()
             .map(|_| uuid::Uuid::nil().to_string());
-        // 使用已授权入口中最长的最低协议开销。手动操作的空文本与其他服务的
-        // 空对象都只占两个字节。实际参数和附件仍由执行时按完整输入复核。
-        let body = if services
+        // 预留所有已授权依赖就绪时的空间，避免新增提供方后挤占原有缓冲区。
+        let available = (!services.requires.is_empty()).then(|| {
+            services
+                .requires
+                .iter()
+                .filter(|r| grants.contains(&r.permission()))
+                .map(|r| r.id.clone())
+                .collect::<Vec<_>>()
+        });
+        // 参数为空时以最长的已授权入口标识预检。实际参数和附件由运行时复核。
+        let longest_id = services
+            .provides
+            .iter()
+            .filter(|p| grants.contains(&p.permission()))
+            .map(|p| &p.id)
+            .chain(
+                services
+                    .subscribes
+                    .iter()
+                    .filter(|s| grants.contains(&s.permission()))
+                    .map(|s| &s.id),
+            )
+            .max_by_key(|id| id.len());
+        let body = if let Some(id) = longest_id {
+            serde_json::json!({"id":id,"arguments": {}})
+        } else if services
             .tools
             .iter()
             .any(|tool| grants.contains(&tool.permission()))
@@ -268,8 +301,13 @@ impl Manifest {
         } else {
             Value::Object(Map::new())
         };
-        let input =
-            crate::plugins::workflow::initial_input(settings, account_id.as_deref(), grants, body)?;
+        let input = crate::plugins::workflow::initial_input(
+            settings,
+            account_id.as_deref(),
+            grants,
+            body,
+            available.as_deref(),
+        )?;
         if input.len() > self.buffer_bytes as usize {
             return Err(PluginError::Limit(format!(
                 "插件缓冲区过小，当前设置和授权至少需要 {} 字节",

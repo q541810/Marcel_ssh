@@ -69,6 +69,286 @@ async fn check_no_actions(manager: &PluginManager, installed: &Installed) {
     assert_eq!(manager.counts(), (0, 0));
 }
 
+fn host_ui() -> Value {
+    let mut m = manifest();
+    m["api"] = json!("^2.5");
+    m["permissions"]["optional"] = json!([
+        "ui:badge",
+        "host:draft.read",
+        "host:draft.replace",
+        "host:ui.notify"
+    ]);
+    m["ui"][0] = json!({
+        "id":"clock","label":"草稿","slot":"agent.input.right",
+        "view":{"kind":"stack","children":[
+            {"kind":"input","id":"editor","label":"文字"},
+            {"kind":"host","operation":"draft.read","label":"获取","field":"editor"},
+            {"kind":"host","operation":"draft.replace","label":"替换","input":"{{values.editor}}"}
+        ]}
+    });
+    m["ui"][1]["inline"] = json!({"kind":"host","operation":"ui.notify","label":"通知"});
+    m
+}
+
+async fn installed_host_ui(manager: &PluginManager) -> Installed {
+    install_with_grants(
+        manager,
+        &zip_ui(&host_ui()),
+        vec![
+            "ui:clock".into(),
+            "host:draft.read".into(),
+            "host:ui.notify".into(),
+        ],
+    )
+    .await
+    .unwrap()
+}
+
+#[tokio::test]
+async fn workspace_cannot_borrow_draft_access_from_another_authorized_entry() {
+    let dir = tempfile::tempdir().unwrap();
+    let manager = PluginManager::new(dir.path());
+    let mut m = host_ui();
+    m["ui"][1] = json!({
+        "id":"badge", "label":"工作台", "slot":"app.workspace",
+        "view":{"kind":"stack","children":[
+            {"kind":"host","operation":"draft.read","label":"取草稿"},
+            {"kind":"host","operation":"ui.notify","label":"通知"}
+        ]}
+    });
+    let item = install_with_grants(
+        &manager,
+        &zip_ui(&m),
+        ["ui:clock", "ui:badge", "host:draft.read", "host:ui.notify"]
+            .into_iter()
+            .map(String::from)
+            .collect(),
+    )
+    .await
+    .unwrap();
+    let entries = manager.ui_list().await.unwrap();
+    assert_eq!(entries[0].host_operations, ["draft.read"]);
+    assert_eq!(entries[1].host_operations, ["ui.notify"]);
+    assert!(matches!(
+        manager
+            .check_ui_host(
+                item.manifest.id,
+                item.revision,
+                "badge".into(),
+                "draft.read".into()
+            )
+            .await,
+        Err(PluginError::Denied(_))
+    ));
+}
+
+#[tokio::test]
+async fn host_buttons_check_the_current_entry_grant_and_archive_at_click() {
+    let dir = tempfile::tempdir().unwrap();
+    let first = installed_host_ui(&PluginManager::new(dir.path())).await;
+    let manager = PluginManager::new(dir.path());
+    let entries = manager.ui_list().await.unwrap();
+    assert_eq!(entries.len(), 1);
+    assert_eq!(
+        serde_json::to_value(&entries[0]).unwrap()["hostOperations"],
+        json!(["draft.read"])
+    );
+    let check = |p: &Installed, entry: &str, op: &str| {
+        manager.check_ui_host(
+            p.manifest.id.clone(),
+            p.revision.clone(),
+            entry.into(),
+            op.into(),
+        )
+    };
+    check(&first, "clock", "draft.read").await.unwrap();
+    for (entry, op) in [
+        ("clock", "draft.replace"),
+        ("clock", "ui.notify"),
+        ("badge", "ui.notify"),
+        ("clock", "host:draft.read"),
+        ("missing", "draft.read"),
+    ] {
+        assert!(matches!(
+            check(&first, entry, op).await,
+            Err(PluginError::Denied(_))
+        ));
+    }
+    let next = activate(
+        &manager,
+        &first,
+        Change::Enable,
+        &["ui:clock", "ui:badge", "host:ui.notify"],
+    )
+    .await;
+    assert!(matches!(
+        check(&first, "clock", "draft.read").await,
+        Err(PluginError::Conflict)
+    ));
+    assert!(matches!(
+        check(&next, "clock", "draft.read").await,
+        Err(PluginError::Denied(_))
+    ));
+    check(&next, "badge", "ui.notify").await.unwrap();
+    let entries = manager.ui_list().await.unwrap();
+    assert_eq!(entries.len(), 2);
+    assert!(serde_json::to_value(&entries[0])
+        .unwrap()
+        .get("hostOperations")
+        .is_none());
+    assert_eq!(entries[1].host_operations, ["ui.notify"]);
+    // 只改库内按钮说明仍能通过清单静态检查，但不再等同于用户安装的包。
+    let mut altered = host_ui();
+    altered["ui"][1]["inline"]["label"] = json!("已更改");
+    manager
+        .registry
+        .with_db(|db| {
+            db.execute("UPDATE plugins SET manifest=?1", [altered.to_string()])?;
+            Ok(())
+        })
+        .unwrap();
+    assert!(matches!(
+        check(&next, "badge", "ui.notify").await,
+        Err(PluginError::Conflict)
+    ));
+    assert_eq!(manager.counts(), (0, 0));
+}
+
+#[tokio::test]
+async fn host_requests_stop_at_revocation_and_recheck_before_delivery() {
+    let dir = tempfile::tempdir().unwrap();
+    let manager = PluginManager::new(dir.path());
+    let first = installed_host_ui(&manager).await;
+    let start = |request_id: String| {
+        manager.ui_host_request(
+            first.manifest.id.clone(),
+            first.revision.clone(),
+            "clock".into(),
+            "draft.read".into(),
+            request_id,
+        )
+    };
+    let denied: Result<()> = manager
+        .with_ui_host(
+            first.manifest.id.clone(),
+            first.revision.clone(),
+            "clock".into(),
+            "draft.replace".into(),
+            request(),
+            async {
+                panic!("授权失败时不得进入操作");
+            },
+        )
+        .await;
+    assert!(matches!(denied, Err(PluginError::Denied(_))));
+    let request_id = request();
+    let active = start(request_id.clone()).await.unwrap();
+    let cancelled = active.cancel_receiver();
+    assert!(!*cancelled.borrow());
+    assert!(manager.cancel(&request_id));
+    assert!(*cancelled.borrow());
+    assert!(matches!(active.finish().await, Err(PluginError::Cancelled)));
+    assert_eq!(manager.counts(), (0, 0));
+    let active = start(request()).await.unwrap();
+    let other = PluginManager::new(dir.path());
+    let next = activate(
+        &other,
+        &first,
+        Change::Enable,
+        &["ui:clock", "host:draft.read"],
+    )
+    .await;
+    assert!(matches!(active.finish().await, Err(PluginError::Conflict)));
+    let outcome = manager
+        .with_ui_host(
+            next.manifest.id.clone(),
+            next.revision.clone(),
+            "clock".into(),
+            "draft.read".into(),
+            request(),
+            async { Ok("本次结果") },
+        )
+        .await
+        .unwrap();
+    assert_eq!(outcome, "本次结果");
+    let active = manager
+        .ui_host_request(
+            next.manifest.id.clone(),
+            next.revision.clone(),
+            "clock".into(),
+            "draft.read".into(),
+            request(),
+        )
+        .await
+        .unwrap();
+    let cancelled = active.cancel_receiver();
+    change(&manager, &next, Change::Disable).await.unwrap();
+    assert!(*cancelled.borrow());
+    assert!(matches!(active.finish().await, Err(PluginError::Cancelled)));
+    assert_eq!(manager.counts(), (0, 0));
+}
+
+#[tokio::test]
+async fn wasm_host_button_is_not_a_manual_action_and_stops_on_user_cancel() {
+    let dir = tempfile::tempdir().unwrap();
+    let manager = PluginManager::new(dir.path());
+    let bytes = bundle_with("test.wasm-host", "1.0.0", ECHO, |m| {
+        m["api"] = json!("^2.5");
+        m["permissions"]["required"] = json!(["ui:clock", "host:draft.read", "host:draft.replace"]);
+        m["ui"] = json!([host_ui()["ui"][0]]);
+    });
+    let item = install_with_grants(
+        &manager,
+        &bytes,
+        vec![
+            "ui:clock".into(),
+            "host:draft.read".into(),
+            "host:draft.replace".into(),
+        ],
+    )
+    .await
+    .unwrap();
+    // 包里有可手动运行的 execute，表单仅有宿主按钮，不能从这个入口触发它。
+    assert!(matches!(
+        manager
+            .run_ui(
+                item.manifest.id.clone(),
+                item.revision.clone(),
+                "clock".into(),
+                "execute".into(),
+                "文本".into(),
+                request(),
+            )
+            .await,
+        Err(PluginError::Denied(_))
+    ));
+    let request_id = request();
+    let (entered, running) = tokio::sync::oneshot::channel();
+    let operation = manager.with_ui_host(
+        item.manifest.id,
+        item.revision,
+        "clock".into(),
+        "draft.read".into(),
+        request_id.clone(),
+        async move {
+            entered.send(()).unwrap();
+            std::future::pending::<Result<()>>().await
+        },
+    );
+    let cancel = async {
+        running.await.unwrap();
+        assert!(manager.cancel(&request_id));
+    };
+    let (outcome, ()) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        tokio::join!(operation, cancel)
+    })
+    .await
+    .unwrap();
+    assert!(matches!(outcome, Err(PluginError::Cancelled)));
+    assert!(!manager.cancel(&request_id));
+    assert_eq!(manager.counts(), (0, 0));
+}
+
 #[tokio::test]
 async fn manifest_only_package_survives_restart_regrant_disable_and_removal() {
     let dir = tempfile::tempdir().unwrap();

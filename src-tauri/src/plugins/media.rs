@@ -2,10 +2,13 @@
 //! 失败、取消或未作为结果交回的工作文件跟随表释放。
 
 mod encoded;
+#[cfg(test)]
+mod exchange_tests;
 mod reflection;
 #[cfg(test)]
 mod tests;
 
+use std::collections::{HashMap, HashSet};
 use std::io::{Read, Seek, SeekFrom, Write};
 
 use base64::{engine::general_purpose::STANDARD, Engine};
@@ -13,12 +16,13 @@ use serde::Deserialize;
 use serde_json::{json, value::RawValue, Value};
 use tokio::io::{AsyncWriteExt, BufWriter};
 use tokio::sync::watch;
+use uuid::Uuid;
 use zeroize::Zeroizing;
 
 use super::artifacts::check_output;
 use super::extensions::Authority;
 use super::manager::blocking;
-use super::package::{FILES_READ, FILES_WRITE, MAX_BUFFER_BYTES};
+use super::package::{FILES_READ, FILES_SHARE, FILES_WRITE, MAX_BUFFER_BYTES};
 use super::workflow::{active, bad_step, object, present, RequestMode, Workflow};
 use super::{
     ExtensionContext, FilePicker, PluginError, PluginFile, PluginManager, Result,
@@ -37,6 +41,7 @@ pub(super) struct Media {
     remaining: u64,
     read: bool,
     write: bool,
+    share: bool,
 }
 
 #[derive(Deserialize)]
@@ -106,6 +111,7 @@ impl Media {
             remaining: MAX_PLUGIN_FILE_BYTES,
             read: grants.iter().any(|g| g == FILES_READ),
             write: grants.iter().any(|g| g == FILES_WRITE),
+            share: grants.iter().any(|g| g == FILES_SHARE),
         };
         for file in std::mem::take(&mut context.files) {
             media.require_read()?;
@@ -116,6 +122,82 @@ impl Media {
 
     pub(super) fn inputs(&self) -> Vec<Value> {
         self.files.iter().map(PluginFile::descriptor).collect()
+    }
+
+    /// 发布事件即使无人订阅，也先核对发送方的权限和引用。
+    pub(super) fn validate_share(&self, ids: &[String]) -> Result<()> {
+        self.shared_files(ids).map(drop)
+    }
+
+    fn shared_files(&self, ids: &[String]) -> Result<Vec<&PluginFile>> {
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        if !self.share {
+            return Err(PluginError::Denied(
+                "请先在「本机插件」中授权此插件将文件交给其他插件".into(),
+            ));
+        }
+        self.require_read()?;
+        if ids.len() > self.files.len() {
+            return Err(unknown_file());
+        }
+        let mut source: HashMap<_, _> = self.files.iter().map(|f| (&f.id, f)).collect();
+        ids.iter()
+            .map(|id| source.remove(id).ok_or_else(unknown_file))
+            .collect()
+    }
+
+    /// 只借出这一步显式列出的文件。不同接收方各有新编号，临时文件本身由 Arc
+    /// 共享，不复制字节，也不把调用方的选择器、读写权限或其它句柄带给接收方。
+    pub(super) fn child(&self, ids: &[String], grants: &[String]) -> Result<Self> {
+        let mut child = Self::new(self.host.clone(), &mut ExtensionContext::default(), grants)?;
+        // 同一父调用逐个执行服务和订阅者。已在父表记过账的输入不重复占用额度。
+        child.remaining = self.remaining;
+        let borrowed = self.shared_files(ids)?;
+        if !borrowed.is_empty() {
+            child.require_read()?;
+        }
+        for original in borrowed {
+            let mut file = original.clone();
+            file.id = Uuid::new_v4().to_string();
+            child.files.push(file);
+        }
+        Ok(child)
+    }
+
+    /// 仅接收子调用经 finish 验过输出权限的文件。先核对整批再移交，任何一项失败时
+    /// 父表和额度保持不变。原样退回的文件沿用父编号，避免生成重复副本或累计句柄。
+    pub(super) fn accept(&mut self, files: Vec<PluginFile>) -> Result<Vec<Value>> {
+        if files.is_empty() {
+            return Ok(Vec::new());
+        }
+        self.require_read()?;
+        let existing: HashMap<_, _> = self.files.iter().map(|f| (f.path(), f)).collect();
+        let mut seen = HashSet::new();
+        let mut remaining = self.remaining;
+        for file in &files {
+            if !seen.insert(file.path()) {
+                return Err(unknown_file());
+            }
+            if !existing.contains_key(file.path()) {
+                remaining = remaining.checked_sub(file.size).ok_or_else(quota)?;
+            }
+        }
+        let mut descriptors = Vec::with_capacity(files.len());
+        let mut received = Vec::new();
+        for mut file in files {
+            if let Some(original) = existing.get(file.path()) {
+                descriptors.push(original.descriptor());
+            } else {
+                file.id = Uuid::new_v4().to_string();
+                descriptors.push(file.descriptor());
+                received.push(file);
+            }
+        }
+        self.remaining = remaining;
+        self.files.extend(received);
+        Ok(descriptors)
     }
 
     fn require_read(&self) -> Result<()> {

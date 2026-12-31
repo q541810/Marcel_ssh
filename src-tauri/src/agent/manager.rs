@@ -19,7 +19,7 @@ use std::time::Instant;
 
 use futures::FutureExt;
 use parking_lot::RwLock as PlRwLock;
-use tauri::AppHandle;
+use tauri::{AppHandle, Manager};
 
 use crate::agent::agent_loop::{run_agent_loop, LoopContext};
 use crate::agent::completion::LoopOutcome;
@@ -540,7 +540,10 @@ impl AgentManager {
         };
         // 手动压缩只构建同源工具定义，不运行 WASM 或触发任何事件。
         let extensions = match self.state.memory.app() {
-            Some(app) => TaskExtensions::load(app, true).await.ok().flatten(),
+            Some(app) => TaskExtensions::load(app, conversation_id, true)
+                .await
+                .ok()
+                .flatten(),
             None => None,
         };
         let registry = self
@@ -762,11 +765,30 @@ impl AgentManager {
         } else {
             None
         };
-        let extensions = TaskExtensions::load(
-            app,
-            spec.role == AgentRole::Main && spec.prompt_origin.is_user_input(),
-        )
-        .await?;
+        let extensions = match spec.role.parent_task_id() {
+            Some(id) => {
+                let parent = self
+                    .state
+                    .agent_tasks
+                    .read()
+                    .get(id)
+                    .and_then(|task| task.extensions.as_ref().map(TaskExtensions::for_child));
+                if parent.is_none() && app.try_state::<crate::plugins::PluginManager>().is_some() {
+                    return Err(AppError::Agent(
+                        "父任务的插件选择已失效，请重新发起任务".into(),
+                    ));
+                }
+                parent
+            }
+            None => {
+                TaskExtensions::load(
+                    app,
+                    &spec.conversation_id,
+                    spec.prompt_origin.is_user_input(),
+                )
+                .await?
+            }
+        };
         let hooks = extensions
             .as_ref()
             .map(|ext| ext.hooks(spec.role == AgentRole::Main))
@@ -827,12 +849,11 @@ impl AgentManager {
         // ── 4.6 长期记忆段：主任务取本会话冻结的快照（同一段对话里逐字节不变，
         //     前缀缓存不被打穿）；子 agent 取目标机器的只读版（本机子 agent 的哨兵
         //     会话不在 SSH 管理器里，自然只剩全局）。记忆关闭时为空串。
-        let memory_scope = crate::memory::scope::for_session(&self.state, &spec.session_id).await;
-        let (memory_section, plugin_memory) = prepare_memory(
+        let (memory_scope, memory_section, plugin_memory) = prepare_memory(
             extensions.as_ref(),
             &self.state,
             &spec.conversation_id,
-            &memory_scope,
+            &spec.session_id,
             spec.role.is_subtask(),
         )
         .await?;
@@ -902,6 +923,7 @@ impl AgentManager {
                 failure: None,
                 handed_back: false,
                 interjection: super::interjection::InterjectionSlot::new(resolved.config.vision),
+                extensions,
             };
             let mut tasks = self.state.agent_tasks.write();
             // 子工具的准备/组装可能跨过父任务的停止。与级联停止共用同一把锁，
@@ -1515,6 +1537,7 @@ fn finalize_task(state: &AppState, task_id: &str, outcome: &mut LoopOutcome) -> 
         match tasks.get_mut(task_id) {
             Some(task) => {
                 outcome.record(task);
+                task.extensions = None;
                 // 交回完成本次任务，保留待续派的回合标记。
                 let turn = match TurnState::from_status(&task.status) {
                     TurnState::Completed if task.handed_back => TurnState::AwaitingParent,
@@ -1699,6 +1722,7 @@ mod tests {
             failure: None,
             handed_back: false,
             interjection: Default::default(),
+            extensions: None,
         }
     }
 

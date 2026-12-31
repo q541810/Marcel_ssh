@@ -8,22 +8,44 @@ use std::{
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 
-use super::{identifier, invalid, label, read_unique_value, ui_nodes, Action, Manifest, Result};
+use super::{
+    identifier, invalid, label, read_unique_value, ui_nodes, Action, Device, Manifest, Result,
+};
 
 pub(super) const UI_PREFIX: &str = "ui:";
 pub(super) const UI_ALL: &str = "ui:*";
+pub(super) const HOST_PREFIX: &str = "host:";
+pub(super) const HOST_ALL: &str = "host:*";
 
 /// 位置种类及是否支持按类型匹配和宿主视图取自同一份目录。
 #[derive(Deserialize)]
 struct Slot {
     kind: String,
     keyed: bool,
+    #[serde(default)]
+    targets: Vec<String>,
 }
 
 static SLOTS: LazyLock<HashMap<String, Slot>> = LazyLock::new(|| {
     serde_json::from_str(include_str!("../../../../src/lib/pluginUiSlots.json"))
         .expect("内置插件界面位置目录格式有误")
 });
+
+#[derive(Deserialize)]
+struct HostOperation {
+    target: String,
+}
+
+static HOST_OPERATIONS: LazyLock<HashMap<String, HostOperation>> = LazyLock::new(|| {
+    serde_json::from_str(include_str!(
+        "../../../../src/lib/pluginHostOperations.json"
+    ))
+    .expect("内置插件宿主操作目录格式有误")
+});
+
+pub(super) fn known_host_operation(operation: &str) -> bool {
+    HOST_OPERATIONS.contains_key(operation)
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -142,6 +164,37 @@ impl UiContribution {
                 .is_some_and(|web| web.actions.iter().any(|id| id == action))
     }
 
+    /// 自定义页面的脚本、普通按钮及子位置均不能自行发出宿主操作。
+    fn host_operations(&self) -> impl Iterator<Item = &str> {
+        self.inline
+            .iter()
+            .chain(&self.view)
+            .flat_map(ui_nodes::host_operations)
+    }
+
+    /// 同名按钮可能在不同入口重复出现。子位置不继承发布者的对话、终端或文件。
+    fn available_host_operations(&self) -> impl Iterator<Item = &str> {
+        let slot = SLOTS.get(&self.slot);
+        self.host_operations().filter(move |operation| {
+            HOST_OPERATIONS.get(*operation).is_some_and(|spec| {
+                spec.target == "local" || slot.is_some_and(|s| s.targets.contains(&spec.target))
+            })
+        })
+    }
+
+    pub(in crate::plugins) fn granted_host_operations<'a>(
+        &'a self,
+        grants: &'a [String],
+    ) -> impl Iterator<Item = &'a str> {
+        let mut seen = HashSet::new();
+        self.available_host_operations().filter(move |operation| {
+            seen.insert(*operation)
+                && grants
+                    .iter()
+                    .any(|key| key.strip_prefix(HOST_PREFIX) == Some(*operation))
+        })
+    }
+
     fn check(&self, manifest: &Manifest) -> Result<()> {
         if !identifier(&self.id) || !label(&self.label) {
             return Err(invalid("请检查界面入口的标识和名称"));
@@ -253,26 +306,55 @@ impl UiWebPage {
 }
 
 impl Manifest {
+    pub(super) fn has_host_operations(&self) -> bool {
+        self.ui
+            .iter()
+            .any(|entry| entry.host_operations().next().is_some())
+    }
+
+    pub(super) fn supports_host_operation(&self, operation: &str, device: Device<'_>) -> bool {
+        self.ui.iter().any(|entry| {
+            device.supports_ui_entry(entry)
+                && entry.available_host_operations().any(|op| op == operation)
+        })
+    }
+
     pub(super) fn check_ui(&self) -> Result<()> {
         // 旧清单可能预留未知的可选权限。没有界面声明，授权时仍不支持这些权限。
         if self.ui.is_empty() {
             return Ok(());
         }
-        let mut declared: HashSet<_> = self
+        let permissions = self
             .permissions
             .required
             .iter()
-            .chain(&self.permissions.optional)
+            .chain(&self.permissions.optional);
+        let mut declared: HashSet<_> = permissions
+            .clone()
             .filter_map(|key| key.strip_prefix(UI_PREFIX))
             .collect();
+        let mut operations = HashSet::new();
         for entry in &self.ui {
             if !declared.remove(entry.id.as_str()) {
                 return Err(invalid("每个界面入口须有唯一标识和对应的 ui:<id> 权限"));
             }
             entry.check(self)?;
+            operations.extend(entry.host_operations());
         }
         if !declared.is_empty() {
             return Err(invalid("插件声明的 ui:<id> 权限缺少对应的界面入口"));
+        }
+        // 多个按钮可复用同一权限。无宿主按钮的旧 WASM 插件仍可保留未知的
+        // 可选权限，设备在 supports_host_operation 中拒绝授予这些预留项。
+        if self.is_ui_only() || !operations.is_empty() {
+            let grants: HashSet<_> = permissions
+                .filter_map(|key| key.strip_prefix(HOST_PREFIX))
+                .collect();
+            if grants != operations {
+                return Err(invalid(
+                    "宿主按钮的 operation 与 host:<operation> 权限须逐项对应",
+                ));
+            }
         }
         Ok(())
     }

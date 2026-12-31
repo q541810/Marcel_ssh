@@ -1,0 +1,513 @@
+use super::*;
+use crate::plugins::{
+    tests::bundle_with, Change, ExtensionCall, ExtensionContext, ExtensionTarget,
+};
+use serde_json::json;
+
+async fn install(host: &PluginManager, id: &str) -> Installed {
+    let code = r#"(data (i32.const 0x2000) "{\22result\22:{\22text\22:\22saved\22}}")
+      (func (export "run") (param i32 i32) (result i32)
+       i32.const 0 i32.const 0x2000 i32.const 27 memory.copy i32.const 27)"#;
+    assert_eq!(r#"{"result":{"text":"saved"}}"#.len(), 27);
+    let data = bundle_with(id, "1.0.0", code, |m| {
+        m["api"] = json!("^2.3");
+        m["services"] = json!({"providers":[{"kind":"memory","op":2}]});
+        m["permissions"]["required"] = json!(["provider:memory"]);
+    });
+    activate(host, data).await
+}
+
+async fn activate(host: &PluginManager, data: Vec<u8>) -> Installed {
+    let preview = host
+        .inspect(async { Ok(data.clone()) }, new_id())
+        .await
+        .unwrap();
+    host.install(
+        async { Ok(data) },
+        preview.digest,
+        preview.current.map(|i| i.revision),
+        preview
+            .manifest
+            .permissions
+            .required
+            .into_iter()
+            .chain(preview.manifest.permissions.optional)
+            .collect(),
+        new_id(),
+    )
+    .await
+    .unwrap()
+}
+
+fn draft(name: &str, item: Option<&Installed>) -> ProfileSave {
+    ProfileSave {
+        id: None,
+        revision: None,
+        name: name.into(),
+        model_id: None,
+        plugins: item
+            .into_iter()
+            .map(|i| ProfileTarget {
+                id: i.manifest.id.clone(),
+                revision: i.revision.clone(),
+            })
+            .collect(),
+        providers: ProviderKind::ALL
+            .into_iter()
+            .map(|kind| ProviderChoice {
+                kind,
+                plugin_id: item
+                    .filter(|_| kind == ProviderKind::Memory)
+                    .map(|i| i.manifest.id.clone()),
+            })
+            .collect(),
+    }
+}
+
+async fn create(host: &PluginManager, name: &str, item: Option<&Installed>) -> Profile {
+    host.change_profile(
+        "one".into(),
+        ProfileChange::Save {
+            profile: draft(name, item),
+        },
+    )
+    .await
+    .unwrap()
+    .profiles
+    .into_iter()
+    .find(|p| p.name == name)
+    .unwrap()
+}
+
+async fn choose(
+    host: &PluginManager,
+    conversation: &str,
+    profile: Option<&Profile>,
+) -> Result<ProfileState> {
+    let selection = host.profiles(conversation.into()).await?.selection;
+    host.change_profile(
+        conversation.into(),
+        ProfileChange::Select {
+            id: profile.map(|p| p.id.clone()),
+            revision: profile.map(|p| p.revision.clone()),
+            selection,
+        },
+    )
+    .await
+}
+
+async fn memory(host: &PluginManager, conversation: &str) -> ProviderBinding {
+    let row = host
+        .conversation_binding(conversation, ProviderKind::Memory)
+        .await
+        .unwrap();
+    let from_task = host
+        .scoped_extensions(conversation)
+        .await
+        .unwrap()
+        .2
+        .into_iter()
+        .find(|p| p.kind == ProviderKind::Memory)
+        .unwrap();
+    assert_eq!(row, from_task);
+    row
+}
+
+async fn invoke(host: &PluginManager, target: &ExtensionTarget) -> Result<String> {
+    let out = host
+        .invoke_extension(
+            target,
+            ExtensionCall::Provider(ProviderKind::Memory),
+            json!({"action":"search","query":"笔记"}),
+            ExtensionContext::default(),
+        )
+        .await?;
+    Ok(out.result["text"].as_str().unwrap().to_string())
+}
+
+#[tokio::test]
+async fn conversation_activation_is_local_reversible_and_fenced() {
+    let dir = tempfile::tempdir().unwrap();
+    let host = PluginManager::new(dir.path());
+    let one = install(&host, "demo.one").await;
+    let other = install(&host, "demo.other").await;
+    let profile = create(&host, "项目", Some(&one)).await;
+    let no_plugins = create(&host, "空白", None).await;
+    let old = memory(&host, "one").await;
+    let archived = memory(&host, "second:dialog").await;
+    assert!(host.while_builtin(&old, async {}).await.is_ok());
+    choose(&host, "one", Some(&profile)).await.unwrap();
+    assert!(host.while_builtin(&old, async {}).await.is_err());
+    assert!(host.while_builtin(&archived, async {}).await.is_ok());
+    let selected = memory(&host, "one").await;
+    let target = selected.target().unwrap();
+    assert_eq!(target.id, one.manifest.id);
+    assert_eq!(invoke(&host, &target).await.unwrap(), "saved");
+    host.select_provider(ProviderKind::Memory, String::new(), Some((&other).into()))
+        .await
+        .unwrap();
+    assert_eq!(invoke(&host, &target).await.unwrap(), "saved");
+    assert!(host.while_builtin(&archived, async {}).await.is_err());
+    let inherited = memory(&host, "second:dialog").await.target().unwrap();
+    assert_eq!(inherited.id, other.manifest.id);
+    let guard = host
+        .provider_guard(ProviderKind::Memory, &inherited)
+        .await
+        .unwrap();
+    let keep = host
+        .provider_guard(ProviderKind::Memory, &target)
+        .await
+        .unwrap();
+    choose(&host, "second:dialog", Some(&no_plugins))
+        .await
+        .unwrap();
+    assert!(guard.cancelled());
+    assert!(!keep.cancelled());
+    assert!(host
+        .scoped_extensions("second:dialog")
+        .await
+        .unwrap()
+        .1
+        .is_empty());
+    assert!(invoke(&host, &inherited).await.is_err());
+    choose(&host, "second:dialog", None).await.unwrap();
+    assert!(invoke(&host, &inherited).await.is_err());
+    let latest = memory(&host, "second:dialog").await.target().unwrap();
+    let other_window = PluginManager::new(dir.path());
+    assert_eq!(memory(&other_window, "one").await, selected);
+    assert_eq!(invoke(&other_window, &latest).await.unwrap(), "saved");
+    let follow = host
+        .provider_guard(ProviderKind::Memory, &latest)
+        .await
+        .unwrap();
+    let global = host.provider_binding(ProviderKind::Memory).await.unwrap();
+    host.select_provider(ProviderKind::Memory, global.selection, None)
+        .await
+        .unwrap();
+    assert!(follow.cancelled());
+    assert!(!keep.cancelled());
+    assert!(invoke(&other_window, &latest).await.is_err());
+    choose(&host, "one", None).await.unwrap();
+    choose(&host, "one", Some(&profile)).await.unwrap();
+    assert!(keep.cancelled());
+    assert!(invoke(&other_window, &target).await.is_err());
+}
+
+#[tokio::test]
+async fn missing_members_do_not_reactivate_and_invalid_edits_roll_back() {
+    let dir = tempfile::tempdir().unwrap();
+    let manager = PluginManager::new(dir.path());
+    let item = install(&manager, "demo.memory").await;
+    let profile = create(&manager, "记忆", Some(&item)).await;
+    choose(&manager, "one", Some(&profile)).await.unwrap();
+    let a = memory(&manager, "one").await.target().unwrap();
+    let broken = ProfileSave {
+        plugins: vec![],
+        ..draft("无权选择", Some(&item))
+    };
+    assert!(manager
+        .change_profile("one".into(), ProfileChange::Save { profile: broken })
+        .await
+        .is_err());
+    assert_eq!(invoke(&manager, &a).await.unwrap(), "saved");
+    let new = install(&manager, &item.manifest.id).await;
+    assert!(manager.scoped_extensions("one").await.is_err());
+    let stale = manager.profiles("one".into()).await.unwrap();
+    assert!(stale.profiles[0].problem.is_some());
+    assert!(stale.profiles[0].plugins[0].revision.is_none());
+    assert!(choose(&manager, "another", Some(&profile)).await.is_err());
+    let edit = || ProfileChange::Save {
+        profile: ProfileSave {
+            id: Some(profile.id.clone()),
+            revision: Some(profile.revision.clone()),
+            ..draft("记忆", Some(&new))
+        },
+    };
+    let updated = manager.change_profile("one".into(), edit()).await.unwrap();
+    assert!(manager.change_profile("one".into(), edit()).await.is_err());
+    assert!(manager
+        .change_profile(
+            "one".into(),
+            ProfileChange::Select {
+                id: None,
+                revision: None,
+                selection: stale.selection,
+            }
+        )
+        .await
+        .is_err());
+    assert!(invoke(&manager, &a).await.is_err());
+    let b = memory(&manager, "one").await.target().unwrap();
+    assert_eq!(invoke(&manager, &b).await.unwrap(), "saved");
+    let remove = |detach| ProfileChange::Remove {
+        id: profile.id.clone(),
+        revision: updated.profiles[0].revision.clone(),
+        detach,
+    };
+    assert!(manager
+        .change_profile("one".into(), remove(false))
+        .await
+        .is_err());
+    assert_eq!(invoke(&manager, &b).await.unwrap(), "saved");
+    let deleted = manager
+        .change_profile("one".into(), remove(true))
+        .await
+        .unwrap();
+    assert!(deleted.active_id.is_none() && deleted.profiles.is_empty());
+    assert!(invoke(&manager, &b).await.is_err());
+    let restored = memory(&manager, "one").await;
+    assert!(restored.plugin_id.is_none() && restored.changed_at > 0);
+    manager
+        .change(
+            new.manifest.id,
+            new.revision,
+            Change::Remove,
+            vec![],
+            new_id(),
+        )
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn profile_and_global_cannot_share_approvals_for_builtin_writes() {
+    let dir = tempfile::tempdir().unwrap();
+    let manager = PluginManager::new(dir.path());
+    let other = PluginManager::new(dir.path());
+    let empty = create(&manager, "内置", None).await;
+    let global = memory(&manager, "work").await;
+    choose(&other, "work", Some(&empty)).await.unwrap();
+    assert!(manager
+        .commit_builtin(&global, || panic!("过时的全局选择不能提交"))
+        .is_err());
+    let selected = memory(&manager, "work").await;
+    assert_eq!(manager.commit_builtin(&selected, || 42).unwrap(), 42);
+    choose(&other, "work", None).await.unwrap();
+    assert!(manager
+        .commit_builtin(&selected, || panic!("退出后不能提交"))
+        .is_err());
+    assert!(manager
+        .commit_builtin(&global, || panic!("回到全局不能复用旧票据"))
+        .is_err());
+}
+
+#[tokio::test]
+async fn fork_inherits_profile_but_never_shares_its_fence_or_lifetime() {
+    let dir = tempfile::tempdir().unwrap();
+    let host = PluginManager::new(dir.path());
+    let item = install(&host, "demo.branch").await;
+    let profile = create(&host, "项目", Some(&item)).await;
+    choose(&host, "one", Some(&profile)).await.unwrap();
+    let source = memory(&host, "one").await;
+    host.fork_profile("one", "fork").unwrap();
+    assert!(host.fork_profile("one", "fork").is_err());
+    let fork = memory(&host, "fork").await;
+    assert_eq!(fork.plugin_id, source.plugin_id);
+    assert_ne!(fork.selection, source.selection);
+    assert!(fork.changed_at >= source.changed_at);
+    let target = fork.target().unwrap();
+    let guard = host
+        .provider_guard(ProviderKind::Memory, &target)
+        .await
+        .unwrap();
+    let current = choose(&host, "one", None).await.unwrap();
+    assert_eq!(current.profiles[0].in_use, 1);
+    assert!(invoke(&host, &source.target().unwrap()).await.is_err());
+    assert_eq!(invoke(&host, &target).await.unwrap(), "saved");
+    assert!(!guard.cancelled());
+    host.forget_profiles(&["fork".into()]).unwrap();
+    assert!(guard.cancelled());
+    assert!(invoke(&host, &target).await.is_err());
+    let remaining = host.profiles("one".into()).await.unwrap();
+    assert_eq!(remaining.profiles[0].in_use, 0);
+    assert_eq!(current.selection, remaining.selection);
+
+    // 跟随全局的会话不一定有选择行。批量删除仍须取消对应的在途调用。
+    host.select_provider(ProviderKind::Memory, String::new(), Some((&item).into()))
+        .await
+        .unwrap();
+    let guard_for = |id: &'static str| {
+        let host = &host;
+        async move {
+            let target = memory(host, id).await.target().unwrap();
+            host.provider_guard(ProviderKind::Memory, &target)
+                .await
+                .unwrap()
+        }
+    };
+    let original = guard_for("one").await;
+    let other = guard_for("never:selected").await;
+    let keep = guard_for("untouched").await;
+    host.forget_profiles(&["one".into(), "never:selected".into(), "missing".into()])
+        .unwrap();
+    assert!(original.cancelled() && other.cancelled());
+    assert!(!keep.cancelled());
+}
+
+#[tokio::test]
+async fn reapplying_or_renaming_preserves_pending_reflection_but_changing_memory_does_not() {
+    let dir = tempfile::tempdir().unwrap();
+    let host = PluginManager::new(dir.path());
+    let item = install(&host, "demo.rename").await;
+    let profile = create(&host, "原名", Some(&item)).await;
+    let first = choose(&host, "one", Some(&profile)).await.unwrap();
+    host.registry
+        .with_db(|db| {
+            db.execute(
+                "UPDATE plugin_profile_sessions SET changed_at=42 WHERE conversation_id='one'",
+                [],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(
+        choose(&host, "one", Some(&profile))
+            .await
+            .unwrap()
+            .selection,
+        first.selection
+    );
+    let edit = |p: &Profile, item: Option<&Installed>| ProfileChange::Save {
+        profile: ProfileSave {
+            id: Some(p.id.clone()),
+            revision: Some(p.revision.clone()),
+            ..draft("新名", item)
+        },
+    };
+    let updated = host
+        .change_profile("one".into(), edit(&profile, Some(&item)))
+        .await
+        .unwrap();
+    assert_ne!(first.selection, updated.selection);
+    assert_eq!(memory(&host, "one").await.changed_at, 42);
+    host.change_profile("one".into(), edit(&updated.profiles[0], None))
+        .await
+        .unwrap();
+    let builtin = memory(&host, "one").await;
+    assert!(builtin.plugin_id.is_none());
+    assert!(builtin.changed_at > 42);
+}
+
+#[tokio::test]
+async fn changing_a_downstream_account_only_revokes_memory_that_can_reach_it() {
+    use crate::plugins::{tests::ECHO, ExchangeChange, ServiceChange};
+    let dir = tempfile::tempdir().unwrap();
+    let host = PluginManager::new(dir.path());
+    let root = activate(
+        &host,
+        bundle_with("demo.root", "1.0.0", ECHO, |m| {
+            m["api"] = json!("^2.5");
+            m["services"] = json!({
+                "providers":[{"kind":"memory","op":2}],
+                "requires":[{"id":"backup","name":"备份","version":"^1"}],
+            });
+            m["permissions"] =
+                json!({"required":["provider:memory"],"optional":["require:backup"]});
+        }),
+    )
+    .await;
+    let remote = activate(
+        &host,
+        bundle_with("demo.store", "1.0.0", ECHO, |m| {
+            m["api"] = json!("^2.5");
+            m["permissions"] =
+                json!({"required":["provide:backup","account.use","network:local"],"optional":[]});
+            m["services"] = json!({
+                "provides":[{"id":"backup","version":"1.0.0","name":"备份","op":2}],
+                "accounts":{},
+                "routes":[{"id":"local","name":"回环","endpoint":"http://127.0.0.1/",
+                    "method":"GET","useAccount":true}]
+            });
+        }),
+    )
+    .await;
+    host.select_provider(ProviderKind::Memory, String::new(), Some((&root).into()))
+        .await
+        .unwrap();
+    let local = create(&host, "只存本机", Some(&root)).await;
+    choose(&host, "one", Some(&local)).await.unwrap();
+    let mut shared = draft("允许备份", Some(&root));
+    shared.plugins.push(ProfileTarget {
+        id: remote.manifest.id.clone(),
+        revision: remote.revision.clone(),
+    });
+    let list = host
+        .change_profile("two".into(), ProfileChange::Save { profile: shared })
+        .await
+        .unwrap();
+    let profile = list.profiles.iter().find(|p| p.name == "允许备份").unwrap();
+    choose(&host, "two", Some(profile)).await.unwrap();
+    let untouched = memory(&host, "one").await;
+    let initial = memory(&host, "two").await;
+    let row = host.exchange_bindings().await.unwrap().pop().unwrap();
+    host.select_exchange(ExchangeChange {
+        consumer_id: row.consumer_id,
+        consumer_revision: row.consumer_revision,
+        kind: row.kind,
+        id: row.id,
+        selection: row.selection,
+        plugin_id: Some(remote.manifest.id.clone()),
+        revision: Some(remote.revision.clone()),
+    })
+    .await
+    .unwrap();
+    assert_ne!(memory(&host, "two").await.selection, initial.selection);
+    assert_eq!(memory(&host, "one").await, untouched);
+    let account = new_id();
+    host.registry
+        .with_db(|db| {
+            db.execute(
+                "UPDATE plugin_provider_bindings SET changed_at=42 WHERE kind='memory'",
+                [],
+            )?;
+            db.execute(
+                "UPDATE plugin_profile_sessions SET changed_at=42 WHERE conversation_id='two'",
+                [],
+            )?;
+            db.execute(
+            "INSERT INTO plugin_accounts(plugin_id,revision,account_id,label,active,access_slot)
+             VALUES (?1,?2,?3,'新账号',0,?4)",
+            rusqlite::params![remote.manifest.id, remote.revision, account, new_id()],
+        )?;
+            Ok(())
+        })
+        .unwrap();
+    let previous = memory(&host, "two").await;
+    let user = memory(&host, "global").await;
+    let old = host
+        .provider_guard(ProviderKind::Memory, &previous.target().unwrap())
+        .await
+        .unwrap();
+    let follow = host
+        .provider_guard(ProviderKind::Memory, &user.target().unwrap())
+        .await
+        .unwrap();
+    let keep = host
+        .provider_guard(ProviderKind::Memory, &untouched.target().unwrap())
+        .await
+        .unwrap();
+    host.configure(
+        remote.manifest.id.clone(),
+        remote.revision.clone(),
+        ServiceChange::SelectAccount {
+            account_id: account,
+        },
+        new_id(),
+    )
+    .await
+    .unwrap();
+    assert!(old.cancelled() && follow.cancelled());
+    assert!(!keep.cancelled());
+    assert_eq!(memory(&host, "one").await, untouched);
+    for (id, prior) in [("two", previous), ("global", user)] {
+        let updated = memory(&host, id).await;
+        assert_eq!(updated.plugin_id, prior.plugin_id);
+        assert_eq!(updated.revision, prior.revision);
+        assert_ne!(updated.selection, prior.selection);
+        assert!(updated.changed_at > 42);
+        assert!(host
+            .provider_guard(ProviderKind::Memory, &prior.target().unwrap())
+            .await
+            .is_err());
+    }
+}

@@ -217,10 +217,9 @@ impl ExternalExecutor {
             .is_some()
     }
 
-    /// 记忆工具也接受本进程创建的临时连接；其它连接仍沿用原有的已保存连接语义。
-    pub async fn any_connection_exists(&self, connection_id: &str) -> bool {
-        self.connection_exists(connection_id).await
-            || self.temp_auth.read().contains_key(connection_id)
+    /// 临时连接只存在于本进程。不能根据 id 的前缀跳过已保存连接的检查。
+    pub(super) fn is_temporary_connection(&self, connection_id: &str) -> bool {
+        self.temp_auth.read().contains_key(connection_id)
     }
 
     /// 共享连接表：作用域从目标机器的真实分组解析，不在调用处另抄一份配置。

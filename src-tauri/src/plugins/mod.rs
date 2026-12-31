@@ -5,6 +5,8 @@ mod artifacts;
 mod bindings;
 mod configure;
 mod credentials;
+mod dispatch;
+mod exchange;
 mod execution;
 mod extensions;
 mod file_picker;
@@ -13,6 +15,7 @@ mod media;
 mod model;
 mod oauth;
 mod package;
+mod profiles;
 mod registry;
 mod runtime;
 mod storage;
@@ -23,21 +26,26 @@ pub use artifacts::{PluginArtifact, PluginFile, MAX_PLUGIN_FILE_BYTES};
 pub use bindings::ProviderBinding;
 pub use configure::ServiceChange;
 pub(crate) use credentials::model_key;
+pub(crate) use dispatch::ExchangeReceipt;
+pub use exchange::{ExchangeBinding, ExchangeCandidate, ExchangeChange, ExchangeKind};
 pub use extensions::{
     ExtensionCall, ExtensionContext, ExtensionOutput, ExtensionTarget, FilePicker, Progress,
 };
-pub(crate) use file_picker::{pick_artifact_destination, pick_file, FileRecipient};
+pub(crate) use file_picker::{pick_artifact_destination, pick_file, FileRecipient, PluginHandoff};
 pub use manager::PluginManager;
 pub(crate) use model::ModelSession;
 pub(crate) use package::{
     identifier as valid_plugin_id, label as valid_label, valid_model_endpoint, MAX_BUFFER_BYTES,
 };
 pub use package::{
-    AccountSpec, Action, Device, HookEvent, HookSpec, Manifest, ModelAuth, ModelProvider,
-    OAuthSpec, Permissions, PluginTool, ProviderKind, Release, ServiceProvider, ServiceRoute,
-    Services, SettingField, SettingKind, UiContribution, UiWebPage, ACCOUNT_USE, FILES_READ,
-    FILES_WRITE, MAX_PACKAGE_BYTES, MODEL_PROVIDER, STORAGE_LOCAL,
+    AccountSpec, Action, CapabilityExport, CapabilityImport, Device, EventExport, EventImport,
+    HookEvent, HookSpec, Manifest, ModelAuth, ModelProvider, OAuthSpec, Permissions, PluginTool,
+    ProviderKind, Release, ServiceProvider, ServiceRoute, Services, SettingField, SettingKind,
+    UiContribution, UiWebPage, ACCOUNT_USE, FILES_READ, FILES_SHARE, FILES_WRITE,
+    MAX_PACKAGE_BYTES, MEMORY_EXTERNAL, MEMORY_MANAGE, MEMORY_REFLECT, MODEL_PROVIDER,
+    STORAGE_LOCAL,
 };
+pub use profiles::{ProfileChange, ProfileState};
 pub use ui::UiRegistration;
 pub(crate) use workflow::plugin_http_client;
 

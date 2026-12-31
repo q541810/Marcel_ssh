@@ -1,16 +1,19 @@
 //! 服务调用和模型请求各占一份实例。一次调用的多步往返、流式事件共享状态，
 //! 完成后不进入手动缓存，也不会交给另一次请求或重试。
 use std::sync::Arc;
+use std::time::Duration;
 
 use tokio::sync::watch;
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
-use super::execution::{Idle, Slot, Target, Ticket};
+use super::dispatch::Dispatch;
+use super::execution::{Idle, Pool, Slot, Target, Ticket};
+use super::extensions::Authority;
 use super::manager::{blocking, enabled};
 use super::registry::Registry;
 use super::runtime::{Guest, Program};
-use super::workflow::Workflow;
+use super::workflow::{Entry, Workflow};
 use super::{
     AccountCredential, Installed, ModelProvider, PluginError, PluginManager, Result,
     MAX_BUFFER_BYTES,
@@ -27,6 +30,7 @@ pub(crate) struct ModelSession {
     revision: String,
     provider: ModelProvider,
     guest: GuestSession,
+    authority: Authority,
 }
 
 pub(super) struct GuestSession {
@@ -35,7 +39,29 @@ pub(super) struct GuestSession {
     workflow: Option<Arc<Workflow>>,
 }
 
+pub(super) struct Paused {
+    ticket: Ticket,
+    extension: bool,
+}
+
 impl PluginManager {
+    /// 仅确认用户即将选择的模型插件，不扫描其他包或探测密钥链。
+    pub(crate) async fn model_identity(&self, id: &str) -> Result<(String, String)> {
+        let id = id.to_owned();
+        let db = self.registry.clone();
+        let item = blocking(move || db.current(&id))
+            .await?
+            .filter(|item| {
+                item.enabled
+                    && !item.needs_regrant
+                    && item.problem.is_none()
+                    && item.manifest.model_provider.is_some()
+                    && item.grants.iter().any(|g| g == super::MODEL_PROVIDER)
+            })
+            .ok_or_else(|| PluginError::Denied("本机模型插件不可用，请检查安装和授权".into()))?;
+        Ok((item.revision, item.manifest.name))
+    }
+
     pub(crate) async fn start_model(
         &self,
         id: &str,
@@ -79,24 +105,50 @@ impl PluginManager {
             .clone()
             .ok_or_else(|| PluginError::Denied("此插件未提供模型服务".into()))?;
 
-        // 不指定缓存目标，防止取走同一插件的手动试运行实例。
-        let slot = ticket.wait(self.execution.reserve(None)).await?;
         let revision = current.revision.clone();
-        let guest = GuestSession::load(self.registry.clone(), current, ticket, slot).await?;
+        let plan = Dispatch::plan(self, &current, &ticket).await?;
+        let authority = Authority {
+            registry: self.registry.clone(),
+            target: (&current).into(),
+            kind: None,
+            chain: plan.0.as_ref().map(|d| d.chain.clone()),
+            memory: None,
+        };
+        // 不指定缓存目标，防止取走同一插件的手动试运行实例。
+        let guest = GuestSession::prepared(self, current, ticket, false, plan).await?;
         Ok(ModelSession {
             revision,
             provider,
             guest,
+            authority,
         })
     }
 }
 
 impl GuestSession {
+    pub(super) async fn prepared(
+        host: &PluginManager,
+        current: Installed,
+        ticket: Ticket,
+        extension: bool,
+        (dispatch, count): (Option<Arc<Dispatch>>, usize),
+    ) -> Result<Self> {
+        let key = extension.then(|| Target {
+            id: current.manifest.id.clone(),
+            revision: current.revision.clone(),
+        });
+        let slot = ticket
+            .wait(host.execution.reserve_group(key.as_ref(), extension, count))
+            .await?;
+        Self::load(host.registry.clone(), current, ticket, slot, dispatch).await
+    }
+
     pub(super) async fn load(
         db: Arc<Registry>,
         current: Installed,
         ticket: Ticket,
         mut slot: Slot,
+        dispatch: Option<Arc<Dispatch>>,
     ) -> Result<Self> {
         let cancelled = ticket.cancel_probe();
         let (instance, workflow) = ticket
@@ -128,7 +180,9 @@ impl GuestSession {
                     }
                 };
                 let workflow = if current.manifest.services.is_some() {
-                    Some(Arc::new(Workflow::new(db, &current)?))
+                    let mut workflow = Workflow::new(db, &current)?;
+                    workflow.dispatch = dispatch;
+                    Some(Arc::new(workflow))
                 } else {
                     None
                 };
@@ -141,6 +195,47 @@ impl GuestSession {
             active: Some((ticket, instance)),
             workflow,
         })
+    }
+
+    pub(super) fn pool(&mut self) -> Result<Pool> {
+        self.active
+            .as_mut()
+            .ok_or(PluginError::Cancelled)?
+            .1
+            .slot
+            .pool()
+    }
+
+    /// 仅由调用方显式选择。原有实例（含可变全局、栈与内存）在此销毁。
+    pub(super) fn pause(&mut self) -> Result<Paused> {
+        let (ticket, instance) = self.active.take().ok_or(PluginError::Cancelled)?;
+        Ok(Paused {
+            ticket,
+            extension: instance.slot.extension,
+        })
+    }
+
+    /// 新实例只能重新加载原修订，不把实例内存序列化或调换到磁盘。
+    pub(super) async fn resume(
+        &mut self,
+        host: &PluginManager,
+        pool: &Pool,
+        target: &Target,
+        paused: Paused,
+    ) -> Result<()> {
+        let Paused { ticket, extension } = paused;
+        let key = target.clone();
+        let registry = host.registry.clone();
+        let current = ticket
+            .wait(blocking(move || enabled(&registry, &key)))
+            .await?;
+        let slot = host
+            .execution
+            .borrow_slot(pool, extension.then_some(target), extension)?;
+        let dispatch = self.workflow.as_ref().and_then(|w| w.dispatch.clone());
+        let restored = Self::load(host.registry.clone(), current, ticket, slot, dispatch).await?;
+        self.active = restored.active;
+        Ok(())
     }
 
     pub(super) fn cancel_receiver(&self) -> watch::Receiver<bool> {
@@ -158,9 +253,10 @@ impl GuestSession {
         let output = tokio::select! {
             biased;
             _ = cancel.changed() => return Err(PluginError::Cancelled),
-            result = workflow.run(&mut self, op, input, false, Some(&mut io)) => result?,
+            result = workflow.run(&mut self, op, input, Entry::Extension, Some(&mut io)) => result?,
         };
-        let result = io.finish(&Zeroizing::new(output))?;
+        let nested = workflow.dispatch.as_ref().is_some_and(|d| d.nested());
+        let result = io.finish(&Zeroizing::new(output), nested)?;
         let (mut ticket, instance) = self.active.take().ok_or(PluginError::Cancelled)?;
         let Instance { guest, mut slot } = *instance;
         // 先销毁所有可变状态，再交回程序和名额。旧修订即使此刻撤销也不能重新入池。
@@ -173,13 +269,13 @@ impl GuestSession {
     }
 
     pub(super) async fn manual(mut self, op: u32, input: &str) -> Result<(String, usize)> {
-        let output = self.execute(op, input, true).await?;
+        let output = self.execute(op, input, Entry::Manual).await?;
         let (mut ticket, instance) = self.active.take().ok_or(PluginError::Cancelled)?;
         ticket.before_commit()?;
         Ok((output, instance.guest.memory_bytes()))
     }
 
-    async fn execute(&mut self, op: u32, input: &str, manual: bool) -> Result<String> {
+    async fn execute(&mut self, op: u32, input: &str, entry: Entry) -> Result<String> {
         let Some(workflow) = self.workflow.clone() else {
             return self.call(op, input).await;
         };
@@ -187,16 +283,40 @@ impl GuestSession {
         let result = tokio::select! {
             biased;
             _ = cancel.changed() => Err(PluginError::Cancelled),
-            result = workflow.execute(self, op, input, manual) => result,
+            result = workflow.execute(self, op, input, entry) => result,
         };
         if result.is_err() {
             self.active.take();
+        } else if let Some((_, instance)) = &mut self.active {
+            instance.slot.release_spare();
         }
         result
     }
 }
 
 impl ModelSession {
+    /// 同一进程的撤销由票据立即通知。共用插件库的另一个进程可能在
+    /// 等待鉴权、网络或 SSE 时撤权，发包和交付终态前必须另行查库。
+    pub(crate) async fn verify_revision(&mut self) -> Result<()> {
+        self.authority.verify().await?;
+        super::workflow::active(&self.guest.cancel)
+    }
+
+    /// 网络长时间无数据也能及时停止，同时避免每个 token 都查一次 SQLite。
+    pub(crate) fn watch_revision(
+        &self,
+    ) -> impl std::future::Future<Output = PluginError> + Send + 'static {
+        let authority = self.authority.clone();
+        async move {
+            loop {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                if let Err(error) = authority.verify().await {
+                    return error;
+                }
+            }
+        }
+    }
+
     pub(crate) fn revision(&self) -> &str {
         &self.revision
     }
@@ -221,13 +341,13 @@ impl ModelSession {
 
     pub(crate) async fn models(&mut self) -> Result<String> {
         self.guest
-            .execute(self.provider.models_op, "{}", false)
+            .execute(self.provider.models_op, "{}", Entry::Model)
             .await
     }
 
     pub(crate) async fn request(&mut self, input: &str) -> Result<String> {
         self.guest
-            .execute(self.provider.request_op, input, false)
+            .execute(self.provider.request_op, input, Entry::Model)
             .await
     }
 

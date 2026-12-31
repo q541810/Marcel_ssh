@@ -32,7 +32,7 @@ use crate::memory::scope::{self, ScopeContext};
 use crate::plugins::{PluginManager, ProviderBinding};
 use crate::AppState;
 
-const RECALL_MEMORY_LIMIT: usize = 20;
+pub(crate) const RECALL_MEMORY_LIMIT: usize = 20;
 const RECALL_HISTORY_LIMIT: usize = 15;
 const READ_MAX_SIDE: usize = 10;
 const READ_MESSAGE_CHARS: usize = 4_000;

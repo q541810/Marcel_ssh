@@ -3,6 +3,8 @@ use std::io::{Cursor, Write};
 use uuid::Uuid;
 use zip::{write::SimpleFileOptions, ZipWriter};
 
+mod composition_examples;
+mod exchange_sessions;
 mod extension_examples;
 mod extension_sessions;
 mod model_sessions;

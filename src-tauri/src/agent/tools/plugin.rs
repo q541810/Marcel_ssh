@@ -14,8 +14,9 @@ use super::{AgentTool, ToolContext, ToolOutput, ToolRegistry};
 use crate::agent::risk::Disposition;
 use crate::error::AppError;
 use crate::plugins::{
-    ExtensionCall, ExtensionContext, ExtensionTarget, Installed, PluginError, PluginManager,
-    PluginTool, Progress, ProviderBinding, ProviderKind, FILES_READ, FILES_WRITE, STORAGE_LOCAL,
+    ExtensionCall, ExtensionContext, ExtensionTarget, Installed, PluginError, PluginHandoff,
+    PluginManager, PluginTool, Progress, ProviderBinding, ProviderKind, FILES_READ, FILES_WRITE,
+    STORAGE_LOCAL,
 };
 
 pub(crate) use image::register_image_tool;
@@ -62,6 +63,7 @@ pub(crate) struct PluginAccess {
     storage: bool,
     files_read: bool,
     files_write: bool,
+    handoff: PluginHandoff,
 }
 
 impl From<&Installed> for PluginAccess {
@@ -87,6 +89,7 @@ impl From<&Installed> for PluginAccess {
             storage: granted(STORAGE_LOCAL),
             files_read: granted(FILES_READ),
             files_write: granted(FILES_WRITE),
+            handoff: PluginHandoff::for_plugin(item),
         }
     }
 }
@@ -113,12 +116,15 @@ impl PluginAccess {
         if kind != ProviderKind::ImageGeneration {
             access.files_read = false;
             access.files_write = false;
+            if access.handoff == PluginHandoff::Files {
+                access.handoff = PluginHandoff::Data;
+            }
         }
         Some(access)
     }
 
     pub(crate) fn approval_metadata(&self, tool_id: &str, tool_name: &str) -> Value {
-        json!({
+        let mut metadata = json!({
             "kind":"pluginApproval",
             "pluginId":self.target.id,
             "pluginName":self.plugin_name,
@@ -129,7 +135,11 @@ impl PluginAccess {
             "storage":self.storage,
             "filesRead":self.files_read,
             "filesWrite":self.files_write,
-        })
+        });
+        if self.handoff != PluginHandoff::None {
+            metadata["handoff"] = json!(self.handoff);
+        }
+        metadata
     }
 
     fn summary(&self, call: ExtensionCall<'_>, tool_name: &str) -> String {
@@ -148,6 +158,7 @@ impl PluginAccess {
                 &self.target.id,
                 &self.plugin_name,
                 tool_name,
+                self.handoff,
                 self.routes
                     .iter()
                     .map(|route| (route.method.as_str(), route.endpoint.as_str())),

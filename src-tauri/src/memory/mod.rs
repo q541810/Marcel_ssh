@@ -15,19 +15,21 @@
 //! - **后台复盘** `reflect.rs`：一段对话告一段落后，用记忆模型整理值得长期记住的；
 //! - **整理助手** `assistant.rs`：记忆管理页的对话框，一句话批量整理；
 //! - **作用域** `scope.rs`：连接 / 会话 → 作用域的唯一翻译处；
+//! - **插件记忆** `service.rs`：固定服务选择，隔离各插件的作用域键，检查读取和提交的范围；
 //! - 对外接线：任务开始 / 收尾（`agent::manager`）、压缩落库、连接删除与分组改名
 //!   （`commands::connections`）、会话删除（`commands::agent_conversation`）、
 //!   会话断开（`lib.rs` 的断连观察者）、设置页与管理页（`commands::memory`）。
 //!
 //! 不做的事（刻意）：不扫描机密（由提示词约束：只记「放在哪」）；内置 agent 写入不弹
 //! 审批（对话里有可撤销的卡片）。跨设备同步走 `sync/streams/memory.rs` 的「对话与记忆」流；
-//! MCP 外部写入标为 `Source::Mcp`，无 GUI 对话但管理页仍可撤销。
+//! MCP 外部写入标为 `Source::Mcp`，无 GUI 对话。管理页仅支持撤销内置库的写入。
 
 pub mod assistant;
 pub mod inject;
 pub mod model;
 pub mod reflect;
 pub mod scope;
+pub(crate) mod service;
 pub mod store;
 
 use std::path::Path;
@@ -47,6 +49,8 @@ pub struct MemoryManager {
     pub store: Arc<MemoryStore>,
     pub reflector: reflect::Reflector,
     pub assistant: assistant::AssistantRuns,
+    /// 管理页的读取、批量修改和手动迁移，关闭页面时可独立取消。
+    pub(crate) plugin_operations: crate::cancel::CancellationRegistry,
     /// 应用启动时挂上（`lib.rs` 的 setup）。各处钩子只拿得到 `AppState`，发事件
     /// 要用它；挂上之前（以及单测里）发不出事件，但写库照常。
     app: OnceLock<AppHandle>,
@@ -75,6 +79,7 @@ impl MemoryManager {
             store: Arc::new(store),
             reflector: reflect::Reflector::default(),
             assistant: assistant::AssistantRuns::default(),
+            plugin_operations: crate::cancel::CancellationRegistry::new(),
             app: OnceLock::new(),
         }
     }

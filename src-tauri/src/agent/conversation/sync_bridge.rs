@@ -14,6 +14,8 @@ use crate::sync::streams::ConvDbHandle;
 
 use super::ConversationDb;
 
+type OnDeleted = Box<dyn Fn(&str) + Send + Sync>;
+
 /// 把 [`ConversationDb`] 包成 [`ConvDbHandle`]。
 ///
 /// 单独一个包装类型而不是直接 `impl ConvDbHandle for ConversationDb`：驱动只认接口，
@@ -21,11 +23,21 @@ use super::ConversationDb;
 /// 写一个同样薄的包装。
 pub struct ConversationHandle {
     db: Arc<ConversationDb>,
+    on_deleted: Option<OnDeleted>,
 }
 
 impl ConversationHandle {
     pub fn new(db: Arc<ConversationDb>) -> Self {
-        Self { db }
+        Self {
+            db,
+            on_deleted: None,
+        }
+    }
+
+    /// 本机授权不进入同步流。仅在数据库确认会话确实消失后通知宿主清理。
+    pub(crate) fn on_deleted(mut self, callback: impl Fn(&str) + Send + Sync + 'static) -> Self {
+        self.on_deleted = Some(Box::new(callback));
+        self
     }
 }
 
@@ -126,6 +138,41 @@ impl ConvDbHandle for ConversationHandle {
     }
 
     fn purge_conversation(&self, conversation_id: &str) -> Result<(), AppError> {
-        self.db.sync_purge_conversation(conversation_id)
+        self.db.sync_purge_conversation(conversation_id)?;
+        if let Some(notify) = &self.on_deleted {
+            if self
+                .db
+                .get_conversation(conversation_id)
+                .map_err(|error| AppError::Agent(format!("核对已删除对话失败：{error}")))?
+                .is_none()
+            {
+                notify(conversation_id);
+            }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::agent::conversation::test_support::create_test_db;
+    use std::sync::Mutex;
+
+    #[test]
+    fn remote_tombstone_only_removes_local_choices_for_a_missing_conversation() {
+        let db = Arc::new(create_test_db());
+        let id = db.create_conversation("connection", "保留组合").unwrap().id;
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let output = Arc::clone(&seen);
+        let handle = ConversationHandle::new(Arc::clone(&db))
+            .on_deleted(move |deleted| output.lock().unwrap().push(deleted.to_owned()));
+        handle.purge_conversation(&id).unwrap();
+        db.archive_conversation(&id).unwrap();
+        handle.purge_conversation(&id).unwrap();
+        assert!(seen.lock().unwrap().is_empty());
+        db.delete_conversation(&id).unwrap();
+        handle.purge_conversation(&id).unwrap();
+        assert_eq!(*seen.lock().unwrap(), [id]);
     }
 }

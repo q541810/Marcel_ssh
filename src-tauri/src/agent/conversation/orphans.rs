@@ -18,18 +18,7 @@ use rusqlite::Result as RusqliteResult;
 use serde::Serialize;
 
 use super::ConversationDb;
-
-/// 不属于「已保存服务器」的 connection_id 前缀：调试服务器、MCP 无头模式的临时连接。
-/// 这些 id 永远不在连接配置里，不能因此被当成「已删除的服务器」。
-const NON_SERVER_PREFIXES: [&str; 3] = ["debug:", "mcp-temp-", "linux:"];
-
-/// 这个 connection_id 是不是「可能被用户删掉的已保存服务器」。
-pub fn is_saved_server_id(connection_id: &str) -> bool {
-    !connection_id.is_empty()
-        && !NON_SERVER_PREFIXES
-            .iter()
-            .any(|p| connection_id.starts_with(p))
-}
+pub use crate::config::connections::is_saved_server_id;
 
 /// 一台已删除服务器名下的对话概况（历史页「已删除的服务器」分组的一行）。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]

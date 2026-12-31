@@ -298,6 +298,7 @@ fn parent_context_comes_from_my_own_frozen_anchor() {
             failure: None,
             handed_back: false,
             interjection: Default::default(),
+            extensions: None,
         }
     }
 

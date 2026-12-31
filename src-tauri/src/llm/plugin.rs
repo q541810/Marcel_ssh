@@ -36,8 +36,17 @@ impl PluginProvider {
     pub(crate) fn new(config: LlmConfig) -> Self {
         Self {
             config,
-            host: super::plugin_host(),
+            host: super::plugin_host().map(PluginManager::pin_exchange),
             revision: OnceLock::new(),
+        }
+    }
+
+    /// 显式确认过的模型插件从第一次调用起绑定安装修订，排队期间换包也不能接手。
+    pub(super) fn confirmed(config: LlmConfig, host: PluginManager, revision: String) -> Self {
+        Self {
+            config,
+            host: Some(host.pin_exchange()),
+            revision: OnceLock::from(revision),
         }
     }
 
@@ -45,7 +54,7 @@ impl PluginProvider {
     pub(crate) fn with_host(config: LlmConfig, host: PluginManager) -> Self {
         Self {
             config,
-            host: Some(host),
+            host: Some(host.pin_exchange()),
             revision: OnceLock::new(),
         }
     }
@@ -84,6 +93,7 @@ impl PluginProvider {
         // 旧版在本地列模型。新版如需查询服务，仍由同一修订的工作流处理。
         while_active(session.cancel_receiver(), async {
             let raw = session.models().await.map_err(plugin_error)?;
+            session.verify_revision().await.map_err(plugin_error)?;
             parse_plugin_models(&raw)
         })
         .await
@@ -154,7 +164,8 @@ impl LlmProvider for PluginProvider {
             Err(error) => return (Err(error), phase),
         };
         let cancel = session.cancel_receiver();
-        let result = while_active(cancel.clone(), async {
+        let revoked = session.watch_revision();
+        let stream = async {
             // 旧版插件仍在转换之前检查本机密钥，缺失时不向插件交出请求正文。
             let auth = session.provider().auth;
             let mut credential = match auth {
@@ -190,6 +201,7 @@ impl LlmProvider for PluginProvider {
                 check_active(&cancel)?;
                 credential = Some(session.credential().await.map_err(plugin_error)?);
             }
+            session.verify_revision().await.map_err(plugin_error)?;
             check_active(&cancel)?;
             let timeout = self.config.first_byte_timeout();
             let response = LlmHttp::post_plugin_stream(
@@ -233,6 +245,9 @@ impl LlmProvider for PluginProvider {
                     guard.check_input(payload)?;
                     let raw = session.event(payload).await.map_err(plugin_error)?;
                     let event = decode_event(&raw)?;
+                    if event.done {
+                        session.verify_revision().await.map_err(plugin_error)?;
+                    }
                     for chunk in event.chunks {
                         guard.check_chunk(&chunk)?;
                         check_active(&cancel)?;
@@ -242,6 +257,13 @@ impl LlmProvider for PluginProvider {
                         return finish_model(output, &guard);
                     }
                 }
+            }
+        };
+        let result = while_active(cancel.clone(), async {
+            tokio::select! {
+                biased;
+                error = revoked => Err(plugin_error(error)),
+                result = stream => result,
             }
         })
         .await;

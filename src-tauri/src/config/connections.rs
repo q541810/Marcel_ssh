@@ -3,6 +3,16 @@ use serde::{Deserialize, Serialize};
 
 use crate::data::JsonPersistable;
 
+/// 调试服务器、MCP 临时连接和本机 Linux 环境本来就不在已保存的连接表里。
+/// 历史归档与后台复盘都据此区分临时连接和已删除的服务器。
+pub fn is_saved_server_id(connection_id: &str) -> bool {
+    const NON_SERVER_PREFIXES: [&str; 3] = ["debug:", "mcp-temp-", "linux:"];
+    !connection_id.is_empty()
+        && !NON_SERVER_PREFIXES
+            .iter()
+            .any(|p| connection_id.starts_with(p))
+}
+
 /// Auto-detected remote platform, persisted alongside the connection.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -148,6 +158,10 @@ impl ConnectionStore {
         self.connections.iter().find(|c| c.id == id)
     }
 
+    pub(crate) fn is_missing_server(&self, id: &str) -> bool {
+        is_saved_server_id(id) && self.get_by_id(id).is_none()
+    }
+
     /// Store the platform detected after a successful connection.
     ///
     /// Returns whether the value changed. Unknown ids are ignored so a stale
@@ -252,6 +266,16 @@ mod tests {
 
     fn ids(store: &ConnectionStore) -> Vec<String> {
         store.get_all().iter().map(|c| c.id.clone()).collect()
+    }
+
+    #[test]
+    fn only_deleted_saved_servers_are_missing() {
+        let mut store = store_of(vec![conn("server", None)]);
+        for id in ["server", "", "debug:sample", "mcp-temp-123", "linux:env"] {
+            assert!(!store.is_missing_server(id));
+        }
+        assert!(store.remove("server"));
+        assert!(store.is_missing_server("server"));
     }
 
     #[test]

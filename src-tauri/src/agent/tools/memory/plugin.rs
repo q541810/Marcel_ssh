@@ -19,9 +19,9 @@ use crate::agent::tools::{
     plugin::{extension_context, PluginAccess},
     task_cancelled, ToolRegistry,
 };
-use crate::plugins::{
-    ExtensionCall, ExtensionContext, ExtensionTarget, Installed, PluginError, ProviderKind,
-};
+use crate::memory::scope::management_targets;
+use crate::memory::service::invoke;
+use crate::plugins::{ExtensionContext, Installed, PluginError, ProviderKind};
 
 const UNAVAILABLE: &str = "已选的长期记忆插件不可用。请在本机插件设置中重新选择，或切回内置记忆。";
 const WRITE: &str = "\
@@ -109,12 +109,37 @@ impl BoundMemory {
             Ok(target) => target,
             Err(e) => return ToolOutput::fail("插件记忆：机器不可用", e),
         };
+        let selected = target.host_scope();
+        let connections = async || {
+            let store = state.connection_store.read().await;
+            management_targets(store.get_all(), selected.as_slice())
+        };
+        let original = connections().await;
+        // 用户可能在插件排队或联网时撤销多机授权、修改同一连接或关闭长期记忆。
+        // 交付给插件前和交回模型前都重新解析，历史查询也不能使用旧范围。
+        let verify = async || {
+            let changed = || PluginError::Denied("记忆目标或机器权限已更改，请重新确认。".into());
+            let (current, _) = target_machine(&state, ctx, &params)
+                .await
+                .map_err(|_| changed())?;
+            if current != target || connections().await != original {
+                return Err(changed());
+            }
+            if !state.settings.read().await.memory_settings.enabled {
+                return Err(PluginError::Denied("用户在设置里关闭了长期记忆。".into()));
+            }
+            Ok(())
+        };
         let request::Request::Provider {
             fields,
             destination,
         } = request
         else {
-            return read_history(&state, ctx, &target, &params).await;
+            let local = read_history(&state, ctx, &target, &params).await;
+            return match verify().await {
+                Ok(()) => local,
+                Err(e) => ToolOutput::fail("历史查询已停止", e.to_string()),
+            };
         };
         let Some(access) = access else {
             return ToolOutput::fail("插件记忆不可用", UNAVAILABLE);
@@ -124,7 +149,17 @@ impl BoundMemory {
             Err(e) => return ToolOutput::fail("插件记忆：作用域不可用", e),
         };
         let query = input.get("query").and_then(Value::as_str).map(String::from);
-        let result = invoke(&self.host, &access.target, input, extension_context(ctx)).await;
+        let result = invoke(
+            &self.host,
+            &access.target,
+            input,
+            extension_context(ctx),
+            Some(Box::pin(verify())),
+        )
+        .await;
+        if let Err(e) = verify().await {
+            return ToolOutput::fail("插件记忆：操作已停止", e.to_string());
+        }
         let mut text = match result {
             Ok(text) => text,
             Err(e) => return ToolOutput::fail("插件记忆：操作失败", e.to_string()),
@@ -132,6 +167,9 @@ impl BoundMemory {
         if let Some(query) = query {
             text.push('\n');
             let hits = append_history(&state, ctx, &target, &query, &mut text);
+            if let Err(e) = verify().await {
+                return ToolOutput::fail("历史查询已停止", e.to_string());
+            }
             return ToolOutput::ok(format!("查询插件记忆 · {hits} 处本机历史"), text);
         }
         ToolOutput::ok(
@@ -224,49 +262,6 @@ impl AgentTool for BoundMemory {
     }
 }
 
-fn invalid() -> PluginError {
-    PluginError::Invalid("记忆插件只能返回 text 或 error 文本".into())
-}
-
-fn response(result: Value, inject: bool) -> crate::plugins::Result<String> {
-    let Value::Object(mut fields) = result else {
-        return Err(invalid());
-    };
-    if fields.len() != 1 {
-        return Err(invalid());
-    }
-    if let Some(Value::String(error)) = fields.remove("error") {
-        if !error.trim().is_empty() {
-            return Err(PluginError::Runtime(error));
-        }
-    }
-    match fields.remove("text") {
-        Some(Value::String(text)) if inject || !text.trim().is_empty() => Ok(text),
-        _ => Err(invalid()),
-    }
-}
-
-async fn invoke(
-    host: &PluginManager,
-    target: &ExtensionTarget,
-    input: Value,
-    context: ExtensionContext,
-) -> crate::plugins::Result<String> {
-    let inject = input["action"] == "inject";
-    let output = host
-        .invoke_extension(
-            target,
-            ExtensionCall::Provider(ProviderKind::Memory),
-            input,
-            context,
-        )
-        .await?;
-    if !output.files.is_empty() {
-        return Err(invalid());
-    }
-    response(output.result, inject)
-}
-
 fn render(text: &str, sub: bool) -> String {
     if sub && text.trim().is_empty() {
         return String::new();
@@ -304,6 +299,7 @@ pub(crate) async fn plugin_memory_section(
     binding: &ProviderBinding,
     scope: &ScopeContext,
     sub: bool,
+    before_guest: impl std::future::Future<Output = crate::plugins::Result<()>> + Send,
 ) -> Result<String, AppError> {
     if binding.kind != ProviderKind::Memory {
         return Err(AppError::Agent(UNAVAILABLE.into()));
@@ -312,9 +308,15 @@ pub(crate) async fn plugin_memory_section(
         .target()
         .map_err(|_| AppError::Agent(UNAVAILABLE.into()))?;
     let input = request::injection(&target.id, scope, sub);
-    let text = invoke(host, &target, input, ExtensionContext::default())
-        .await
-        // 自动注入失败不把插件自由填写的错误或记忆正文带到日志、系统消息里。
-        .map_err(|_| AppError::Agent("读取插件记忆失败，请检查本机插件设置。".into()))?;
+    let text = invoke(
+        host,
+        &target,
+        input,
+        ExtensionContext::default(),
+        Some(Box::pin(before_guest)),
+    )
+    .await
+    // 自动注入失败不把插件自由填写的错误或记忆正文带到日志、系统消息里。
+    .map_err(|_| AppError::Agent("读取插件记忆失败，请检查本机插件设置。".into()))?;
     Ok(render(&text, sub))
 }

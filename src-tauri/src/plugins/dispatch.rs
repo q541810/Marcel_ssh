@@ -1,0 +1,552 @@
+//! 插件只点名一项公共能力或事件。谁能取得这次输入、该运行哪个 op，
+//! 由本机选择、调用开始时的快照和接收方自己的授权共同决定。
+use std::collections::{HashMap, HashSet};
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::{
+    atomic::{AtomicUsize, Ordering},
+    Arc,
+};
+use std::time::Duration;
+
+use parking_lot::Mutex;
+use rusqlite::Connection;
+use serde::{Deserialize, Serialize};
+use serde_json::{value::RawValue, Value};
+use zeroize::Zeroizing;
+
+use super::exchange::{ExchangeRoute, ExchangeSnapshot};
+use super::execution::{Pool, Target, Ticket, WatchList};
+use super::extensions::{Authority, ExtensionIo};
+use super::manager::blocking;
+use super::media::Media;
+use super::model::GuestSession;
+use super::workflow::{bad_step, object, present, MAX_OPERATIONS};
+use super::{
+    ExtensionContext, ExtensionOutput, ExtensionTarget, Installed, PluginError, PluginManager,
+    Result, Services, FILES_READ,
+};
+
+const CALL_TIMEOUT: Duration = Duration::from_secs(300);
+
+/// 顶层工具返回后其 WASM 票据已释放。文件交付仍需核对生成它的所有链路。
+/// 这里只保留本次已走过的选择，不持有原始请求、工作文件或运行名额。
+#[derive(Clone)]
+pub(crate) struct ExchangeReceipt {
+    root: Authority,
+    routes: Vec<ExchangeRoute>,
+}
+
+impl ExchangeReceipt {
+    pub(crate) async fn verify(&self) -> Result<()> {
+        let receipt = self.clone();
+        blocking(move || {
+            receipt.root.registry.with_db(|db| {
+                let tx = db.transaction()?;
+                receipt.root.check(&tx)?;
+                for route in &receipt.routes {
+                    route.check(&tx)?;
+                }
+                tx.commit()?;
+                Ok(())
+            })
+        })
+        .await
+    }
+}
+
+impl From<&ExtensionTarget> for Target {
+    fn from(t: &ExtensionTarget) -> Self {
+        Self {
+            id: t.id.clone(),
+            revision: t.revision.clone(),
+        }
+    }
+}
+
+/// 本次根调用共享已走过的选择和剩余步数。子调用完成不撤下监听，
+/// 防止祖先还在处理结果时使用已换包、重新授权或切换账号的链路。
+pub(super) struct Chain {
+    observed: WatchList,
+    root: tokio::sync::watch::Receiver<bool>,
+    routes: Mutex<HashMap<String, ExchangeRoute>>,
+    remaining: AtomicUsize,
+}
+
+impl Chain {
+    pub(super) fn receipt(&self, mut root: Authority) -> Option<ExchangeReceipt> {
+        let routes = self.routes.lock();
+        root.chain = None;
+        root.memory = None;
+        (!routes.is_empty()).then(|| ExchangeReceipt {
+            root,
+            routes: routes.values().cloned().collect(),
+        })
+    }
+
+    /// A 依赖 B、B 依赖 C 时，即使 A 还没走到调用 B 的步骤，C 被撤销也要
+    /// 使 A 的旧快照失效。订阅依赖按发布者方向检查，避免事件形成递归。
+    fn require(&self, snapshot: &ExchangeSnapshot, target: &Target) -> Result<()> {
+        let mut pending = vec![target.clone()];
+        let mut seen = HashSet::new();
+        while let Some(item) = pending.pop() {
+            if !seen.insert(item.id.clone()) {
+                continue;
+            }
+            for route in snapshot.required_routes(&item.id, &item.revision)? {
+                let peer = if route.target.id == item.id {
+                    route.source()
+                } else {
+                    route.target.clone()
+                };
+                self.observe(route);
+                pending.push(Target::from(&peer));
+            }
+        }
+        Ok(())
+    }
+
+    fn observe(&self, route: ExchangeRoute) {
+        let mut routes = self.routes.lock();
+        if routes.contains_key(&route.selection) {
+            return;
+        }
+        self.observed.lock().extend([
+            Target::from(&route.source()),
+            Target::from(&route.target),
+            Target {
+                id: route.scope(),
+                revision: route.selection.clone(),
+            },
+        ]);
+        routes.insert(route.selection.clone(), route);
+    }
+
+    pub(super) fn check(&self, db: &Connection) -> Result<()> {
+        super::workflow::active(&self.root)?;
+        for route in self.routes.lock().values() {
+            route.check(db)?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn charge(&self, count: usize) -> Result<()> {
+        self.remaining
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |r| {
+                r.checked_sub(count)
+            })
+            .map(|_| ())
+            .map_err(|_| PluginError::Limit("跨插件调用超过整次操作的服务步骤预算".into()))
+    }
+}
+
+pub(super) struct Dispatch {
+    host: PluginManager,
+    snapshot: ExchangeSnapshot,
+    current: Target,
+    ancestors: Vec<String>,
+    pub(super) chain: Arc<Chain>,
+    pub(super) available: Option<Vec<String>>,
+}
+
+pub(super) enum Delivery<'a> {
+    Call(&'a RawValue),
+    Emit(&'a RawValue),
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Outbound<'a> {
+    id: String,
+    #[serde(borrow)]
+    input: &'a RawValue,
+    #[serde(default)]
+    files: Vec<String>,
+    #[serde(default, borrow, deserialize_with = "present")]
+    resume: Option<&'a RawValue>,
+}
+
+#[derive(Serialize)]
+struct Inbound<'a> {
+    id: &'a str,
+    arguments: &'a RawValue,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    files: Vec<Value>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+enum Ack<'a> {
+    Response {
+        id: &'a str,
+        result: Value,
+        #[serde(skip_serializing_if = "Vec::is_empty")]
+        files: Vec<Value>,
+    },
+    Emitted {
+        id: &'a str,
+        delivered: usize,
+    },
+}
+
+#[derive(Serialize)]
+struct Reply<'a> {
+    #[serde(flatten)]
+    ack: Ack<'a>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    resume: Option<&'a RawValue>,
+}
+
+fn checked_object(raw: &RawValue) -> Result<Value> {
+    let mut de = serde_json::Deserializer::from_str(raw.get());
+    let value = super::package::read_unique_value(&mut de).map_err(|_| bad_step())?;
+    if !value.is_object() {
+        return Err(bad_step());
+    }
+    Ok(value)
+}
+
+// 路径长度只需算到本机实例上限。可选双向能力可以共存，但实际调用不能重入。
+fn peak(
+    graph: &ExchangeSnapshot,
+    target: &Target,
+    path: &mut Vec<String>,
+    limit: usize,
+) -> Result<usize> {
+    path.push(target.id.clone());
+    let mut depth = path.len();
+    if depth < limit {
+        for next in graph.targets(&target.id, &target.revision)? {
+            if !path.contains(&next.id) {
+                depth = depth.max(peak(graph, &Target::from(&next), path, limit)?);
+                if depth == limit {
+                    break;
+                }
+            }
+        }
+    }
+    path.pop();
+    Ok(depth)
+}
+
+impl Dispatch {
+    pub(super) async fn plan(
+        host: &PluginManager,
+        item: &Installed,
+        ticket: &Ticket,
+    ) -> Result<(Option<Arc<Self>>, usize)> {
+        if !item
+            .manifest
+            .services
+            .as_ref()
+            .is_some_and(Services::has_contracts)
+        {
+            return Ok((None, 1));
+        }
+        let snapshot = ticket.wait(host.exchange_for_call()).await?;
+        let chain = Arc::new(Chain {
+            observed: ticket.watch_list()?,
+            root: ticket.receiver(),
+            routes: Mutex::default(),
+            remaining: AtomicUsize::new(MAX_OPERATIONS),
+        });
+        let dispatch = Self::for_item(host.clone(), snapshot, item, chain, Vec::new())?;
+        let count = peak(
+            &dispatch.snapshot,
+            &dispatch.current,
+            &mut Vec::new(),
+            host.execution.limit,
+        )?;
+        Ok((Some(dispatch), count))
+    }
+
+    fn for_item(
+        host: PluginManager,
+        snapshot: ExchangeSnapshot,
+        item: &Installed,
+        chain: Arc<Chain>,
+        ancestors: Vec<String>,
+    ) -> Result<Arc<Self>> {
+        let services = item
+            .manifest
+            .services
+            .as_ref()
+            .ok_or(PluginError::Conflict)?;
+        let id = &item.manifest.id;
+        let revision = &item.revision;
+        let current = Target {
+            id: id.clone(),
+            revision: revision.clone(),
+        };
+        chain.require(&snapshot, &current)?;
+        let available = if services.requires.is_empty() {
+            None
+        } else {
+            Some(snapshot.available(id, revision)?)
+        };
+        Ok(Arc::new(Self {
+            host,
+            snapshot,
+            available,
+            ancestors,
+            chain,
+            current,
+        }))
+    }
+
+    pub(super) fn nested(&self) -> bool {
+        !self.ancestors.is_empty()
+    }
+
+    /// 手动操作可用本次工作文件串联服务，但没有选择器，更不向模型请求附加文件。
+    pub(super) fn standalone(&self, grants: &[String], files: bool) -> Result<ExtensionIo> {
+        let media = if files {
+            Some(Media::new(
+                self.host.clone(),
+                &mut ExtensionContext::default(),
+                grants,
+            )?)
+        } else {
+            None
+        };
+        Ok(ExtensionIo {
+            authority: Authority {
+                registry: self.host.registry.clone(),
+                target: ExtensionTarget {
+                    id: self.current.id.clone(),
+                    revision: self.current.revision.clone(),
+                    selection: None,
+                },
+                kind: None,
+                chain: Some(self.chain.clone()),
+                memory: None,
+            },
+            progress: None,
+            media,
+        })
+    }
+
+    /// 只在实际跨包时装箱，旧协议与每个普通服务步骤都不增加分配。
+    pub(super) fn send<'a>(
+        &'a self,
+        guest: &'a mut GuestSession,
+        io: &'a mut ExtensionIo,
+        services: &'a Services,
+        delivery: Delivery<'a>,
+    ) -> Pin<Box<dyn Future<Output = Result<String>> + Send + 'a>> {
+        Box::pin(async move {
+            tokio::time::timeout(CALL_TIMEOUT, self.deliver(guest, io, services, delivery))
+                .await
+                .map_err(|_| PluginError::Runtime("跨插件调用超时，请先核对已完成的操作".into()))?
+        })
+    }
+
+    async fn deliver(
+        &self,
+        guest: &mut GuestSession,
+        io: &mut ExtensionIo,
+        services: &Services,
+        delivery: Delivery<'_>,
+    ) -> Result<String> {
+        let event = matches!(delivery, Delivery::Emit(_));
+        let (Delivery::Call(raw) | Delivery::Emit(raw)) = delivery;
+        let request: Outbound = object(raw.get())?;
+        if let Some(state) = request.resume {
+            checked_object(state)?;
+        }
+        let id = &request.id;
+        let who = &self.current;
+        let routes = if event {
+            let routes = self.snapshot.subscribers(&who.id, &who.revision, id)?;
+            let export = services
+                .publishes
+                .iter()
+                .find(|p| p.id == *id)
+                .ok_or(PluginError::Conflict)?;
+            export
+                .validate_arguments(&checked_object(request.input)?)
+                .map_err(PluginError::Invalid)?;
+            // 即使每个接收方只返回 {}，也不能让一次广播无限放大运行预算。
+            self.chain.charge(routes.len().saturating_sub(1))?;
+            routes
+        } else {
+            vec![self
+                .snapshot
+                .call(&who.id, &who.revision, id)?
+                .ok_or_else(|| {
+                    PluginError::Denied("此能力尚未就绪，请在「本机插件」中选择兼容的提供方".into())
+                })?]
+        };
+        for route in &routes {
+            if route.target.id == who.id || self.ancestors.contains(&route.target.id) {
+                return Err(PluginError::Denied(
+                    "检测到循环调用，请检查插件之间的连接".into(),
+                ));
+            }
+            self.chain.observe(route.clone());
+        }
+        if !request.files.is_empty() {
+            io.media()?.validate_share(&request.files)?;
+            self.preflight_readers(&routes).await?;
+        }
+        io.authority.verify().await?;
+        let pool = guest.pool()?;
+        let paused = request.resume.map(|_| guest.pause()).transpose()?;
+        let ack = if event {
+            for route in &routes {
+                self.invoke(io, &pool, &request, route, true).await?;
+            }
+            Ack::Emitted {
+                id,
+                delivered: routes.len(),
+            }
+        } else {
+            let output = self.invoke(io, &pool, &request, &routes[0], false).await?;
+            let files = if output.files.is_empty() {
+                Vec::new()
+            } else {
+                io.media()?.accept(output.files)?
+            };
+            Ack::Response {
+                id,
+                result: output.result,
+                files,
+            }
+        };
+        if let Some(paused) = paused {
+            guest.resume(&self.host, &pool, who, paused).await?;
+        }
+        io.authority.verify().await?;
+        serde_json::to_string(&Reply {
+            ack,
+            resume: request.resume,
+        })
+        .map_err(|_| bad_step())
+    }
+
+    /// 广播前检查所有接收者的读权限，避免只给部分订阅者交付文件。
+    async fn preflight_readers(&self, routes: &[ExchangeRoute]) -> Result<()> {
+        let registry = self.host.registry.clone();
+        let recipients: Vec<_> = routes.iter().map(|r| r.target.clone()).collect();
+        blocking(move || {
+            registry.with_db(|db| {
+                let tx = db.transaction()?;
+                for target in recipients {
+                    let item = super::registry::active_services(&tx, &target.id, &target.revision)?;
+                    if !item.grants.iter().any(|g| g == FILES_READ) {
+                        return Err(PluginError::Denied("接收插件未获准读取文件".into()));
+                    }
+                }
+                tx.commit()?;
+                Ok(())
+            })
+        })
+        .await
+    }
+
+    async fn invoke(
+        &self,
+        parent: &ExtensionIo,
+        pool: &Pool,
+        request: &Outbound<'_>,
+        route: &ExchangeRoute,
+        event: bool,
+    ) -> Result<ExtensionOutput> {
+        let (ticket, item) = self.host.extension_item(&route.target).await?;
+        let services = item
+            .manifest
+            .services
+            .as_ref()
+            .ok_or(PluginError::Conflict)?;
+        let (op, permission, export) = if event {
+            let receiver = services
+                .subscribes
+                .iter()
+                .find(|s| s.id == request.id)
+                .ok_or(PluginError::Conflict)?;
+            (receiver.op, receiver.permission(), None)
+        } else {
+            let export = services
+                .provides
+                .iter()
+                .find(|p| p.id == request.id && p.version == route.version)
+                .ok_or(PluginError::Conflict)?;
+            export
+                .validate_arguments(&checked_object(request.input)?)
+                .map_err(PluginError::Invalid)?;
+            (export.op, export.permission(), Some(export.clone()))
+        };
+        if !item.services_available() || !item.grants.contains(&permission) {
+            return Err(PluginError::Denied("接收插件未获准执行此操作".into()));
+        }
+        let mut ancestors = self.ancestors.clone();
+        ancestors.push(self.current.id.clone());
+        let dispatch = Self::for_item(
+            self.host.clone(),
+            self.snapshot.clone(),
+            &item,
+            self.chain.clone(),
+            ancestors,
+        )?;
+        let media = parent
+            .media
+            .as_ref()
+            .map(|m| m.child(&request.files, &item.grants))
+            .transpose()?;
+        let input = Zeroizing::new(
+            serde_json::to_string(&Inbound {
+                id: &request.id,
+                arguments: request.input,
+                files: media.as_ref().map(Media::inputs).unwrap_or_default(),
+            })
+            .map_err(|_| bad_step())?,
+        );
+        let mut authority = parent.authority.clone();
+        // 记忆的乐观更新只属于记忆服务自身，不跨包共享键值空间。
+        authority.memory = None;
+        let io = ExtensionIo {
+            authority,
+            progress: parent.progress.clone(),
+            media,
+        };
+        let slot = self
+            .host
+            .execution
+            .borrow_slot(pool, Some(&dispatch.current), true)?;
+        let child = GuestSession::load(
+            self.host.registry.clone(),
+            item,
+            ticket,
+            slot,
+            Some(dispatch),
+        )
+        .await?;
+        // resume 能让调用深度超过同时实例数。在释放实例的边界另起受托管的
+        // 异步任务，避免深链反复 poll / drop 同一调用栈，撑爆手机线程栈。
+        // JoinSet 随父操作释放即中止子任务；交付前还要复查根票据。
+        let output = if self.nested() && request.resume.is_some() {
+            let mut pending = tokio::task::JoinSet::new();
+            pending.spawn(async move { child.extension(op, &input, io).await });
+            pending
+                .join_next()
+                .await
+                .ok_or(PluginError::Cancelled)?
+                .map_err(|_| PluginError::Runtime("插件子任务意外结束".into()))??
+        } else {
+            child.extension(op, &input, io).await?
+        };
+        if let Some(export) = export {
+            export
+                .validate_result(&output.result)
+                .map_err(PluginError::Invalid)?;
+        } else if !output
+            .result
+            .as_object()
+            .is_some_and(|body| body.is_empty())
+            || !output.files.is_empty()
+        {
+            return Err(bad_step());
+        }
+        Ok(output)
+    }
+}

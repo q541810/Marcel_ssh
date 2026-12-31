@@ -80,6 +80,9 @@ pub struct StreamTarget {
 #[derive(Debug, Clone)]
 pub struct CommandTicket {
     pub session_id: String,
+    /// 用户在明确的终端连接上批准的一次独立命令。重连不能接手，不借用
+    /// 已存的 sudo 凭据，也不向调用方提供 stdout/stderr 或流式事件。
+    pub(super) terminal_generation: Option<u64>,
     /// 实际执行的命令，不得含应用保存的密码。
     pub command: String,
     /// 展示用命令（原始命令，不含密码）。默认等于 `command`；调用方在
@@ -118,6 +121,7 @@ impl CommandTicket {
             display_command: command.clone(),
             command,
             session_id: session_id.into(),
+            terminal_generation: None,
             source,
             interactive_sudo: false,
             auth_wait: Default::default(),
@@ -129,6 +133,13 @@ impl CommandTicket {
             detachable_preview: None,
             cancelled_message: "命令已取消".to_string(),
         }
+    }
+
+    pub(crate) fn approved_terminal(session_id: String, command: String, generation: u64) -> Self {
+        let mut ticket = Self::new(session_id, command, CommandSource::User)
+            .display_as("用户已确认的插件终端命令");
+        ticket.terminal_generation = Some(generation);
+        ticket
     }
 
     /// 登记到执行表后、实际启动前检查。正常收尾只关闭信号，仍允许后台作业启动。

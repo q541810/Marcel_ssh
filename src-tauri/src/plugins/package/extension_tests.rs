@@ -512,9 +512,14 @@ fn granted_tools_need_space_for_the_arguments_envelope_even_with_empty_arguments
     m["permissions"] = json!({"required":["tool:a"],"optional":[]});
     let grants = vec!["tool:a".into()];
     let settings = serde_json::Map::new();
-    let minimal =
-        crate::plugins::workflow::initial_input(&settings, None, &grants, json!({"arguments":{}}))
-            .unwrap();
+    let minimal = crate::plugins::workflow::initial_input(
+        &settings,
+        None,
+        &grants,
+        json!({"arguments":{}}),
+        None,
+    )
+    .unwrap();
     m["bufferBytes"] = json!(minimal.len());
     let tool = read(&m).unwrap();
     tool.check_settings_size(&settings, &grants).unwrap();

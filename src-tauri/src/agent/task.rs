@@ -284,6 +284,9 @@ pub struct AgentTask {
     pub handed_back: bool,
     #[serde(skip)]
     pub(crate) interjection: super::interjection::InterjectionSlot,
+    /// 仅活跃父任务持有，子任务不会从自己的空会话误读全局插件选择。
+    #[serde(skip)]
+    pub(super) extensions: Option<super::extensions::TaskExtensions>,
 }
 
 impl AgentTask {
@@ -326,6 +329,7 @@ mod tests {
             failure: None,
             handed_back: false,
             interjection: Default::default(),
+            extensions: None,
         }
     }
 

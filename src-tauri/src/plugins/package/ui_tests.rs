@@ -24,6 +24,190 @@ fn read(json: &Value) -> Result<Manifest> {
     Ok(parse(&archive(json.to_string().as_bytes()))?.manifest)
 }
 
+fn host_panel() -> Value {
+    let mut m = bundle();
+    m["api"] = json!("^2.5");
+    m["ui"][0]["slot"] = json!("agent.input.left");
+    m["permissions"]["optional"] = json!(["ui:extra", "host:draft.read", "host:draft.insert"]);
+    m["ui"][0]["view"] = json!({"kind":"stack","children":[
+        {"kind":"host","operation":"draft.read","label":"取草稿","field":"editor"},
+        {"kind":"input","id":"editor","label":"原文"},
+        {"kind":"row","children":[
+            {"kind":"host","operation":"draft.insert","label":"插入","input":"{{values.editor}}"},
+            {"kind":"host","operation":"draft.insert","label":"另起一行","input":"\n"}
+        ]}
+    ]});
+    m
+}
+
+#[test]
+fn host_buttons_need_an_exact_permission_and_a_local_text_field() {
+    let m = read(&host_panel()).unwrap();
+    let grants = ["ui:panel".into(), "host:draft.insert".into()];
+    m.check_grants(&grants).unwrap();
+    assert_eq!(
+        m.ui[0].granted_host_operations(&grants).collect::<Vec<_>>(),
+        ["draft.insert"]
+    );
+    assert!(!m.ui[0].allows_action("draft.insert"));
+    assert!(m.ui[1].granted_host_operations(&grants).next().is_none());
+    for (name, value) in [
+        ("label", json!("")),
+        ("operation", json!("host:draft.read")),
+        ("operation", json!("*")),
+        ("operation", json!("{{values.editor}}")),
+        ("field", json!("elsewhere")),
+        ("field", json!(null)),
+        ("input", json!({})),
+        ("action", json!("echo")),
+        ("children", json!([])),
+    ] {
+        let mut invalid = host_panel();
+        invalid["ui"][0]["view"]["children"][0][name] = value;
+        assert!(read(&invalid).is_err(), "{invalid}");
+    }
+    for permissions in [
+        json!(["ui:extra", "host:draft.insert"]),
+        json!(["ui:extra", "host:draft.read", "host:*"]),
+        json!([
+            "ui:extra",
+            "host:draft.read",
+            "host:draft.insert",
+            "host:chat.send"
+        ]),
+    ] {
+        let mut invalid = host_panel();
+        invalid["permissions"]["optional"] = permissions;
+        assert!(matches!(read(&invalid), Err(PluginError::Invalid(_))));
+    }
+    let mut invalid = host_panel();
+    invalid["ui"][0]["view"]["children"][1] = json!({"kind":"toggle","id":"editor","label":"选择"});
+    assert!(read(&invalid).is_err());
+    // inline 有同名输入框也不能替代 view 自己的字段。
+    invalid["ui"][0]["inline"] = json!({"kind":"row","children":[
+        {"kind":"input","id":"editor","label":"草稿"},
+        {"kind":"open","label":"展开"}
+    ]});
+    invalid["ui"][0]["view"]["children"][1] = json!({"kind":"output"});
+    assert!(read(&invalid).is_err());
+    invalid["ui"][0]["view"]["children"][0]
+        .as_object_mut()
+        .unwrap()
+        .remove("field");
+    assert!(read(&invalid).is_ok());
+    let mut future = host_panel();
+    future["permissions"]["optional"][1] = json!("host:unsupported");
+    future["ui"][0]["view"]["children"][0]["operation"] = json!("unsupported");
+    assert!(read(&future).is_err());
+}
+
+#[test]
+fn host_operation_must_exist_on_this_device_even_across_api_upgrades() {
+    let mut old = bundle();
+    old["permissions"]["optional"] = json!(["ui:extra", "host:draft.read"]);
+    let reserved = read(&old).unwrap();
+    assert!(reserved.check_grants(&["ui:panel".into()]).is_ok());
+    assert!(reserved
+        .check_grants(&["ui:panel".into(), "host:draft.read".into()])
+        .is_err());
+
+    let win = Device {
+        platform: "windows",
+        ..Device::CURRENT
+    };
+    let phone = Device {
+        platform: "android",
+        ..Device::CURRENT
+    };
+    let mut m = read(&host_panel()).unwrap();
+    m.api = "^2".into();
+    m.platforms = vec!["windows".into(), "android".into()];
+    m.ui[0].platforms = Some(vec!["windows".into()]);
+    m.permissions.required = vec!["host:draft.read".into()];
+    m.permissions.optional = vec![
+        "ui:panel".into(),
+        "ui:extra".into(),
+        "host:draft.insert".into(),
+    ];
+    let releases = [Release {
+        manifest: &m,
+        withdrawn: false,
+    }];
+    assert_eq!(win.select_compatible(&m.id, &releases, None), Some(0));
+    for device in [
+        phone,
+        Device {
+            api: "2.4.99",
+            ..win
+        },
+        Device {
+            permissions: &["ui:*"],
+            ..win
+        },
+        Device {
+            permissions: &["host:*", "ui:extra"],
+            ..win
+        },
+    ] {
+        assert_eq!(device.select_compatible(&m.id, &releases, None), None);
+    }
+    m.permissions.optional.append(&mut m.permissions.required);
+    assert!(m.check_for(phone).is_ok());
+    assert!(!phone.supports_permission("host:draft.read", &m));
+    assert!(win.supports_permission("host:draft.read", &m));
+    m.ui[1].inline = Some(json!({"kind":"host","operation":"draft.read","label":"取草稿"}));
+    assert!(!phone.supports_permission("host:draft.read", &m));
+    m.ui[1].slot = "agent.input.right".into();
+    assert!(phone.supports_permission("host:draft.read", &m));
+    assert!(!phone.supports_permission("host:draft.insert", &m));
+}
+
+#[test]
+fn required_button_needs_a_matching_target_on_the_same_platform() {
+    let win = Device {
+        platform: "windows",
+        ..Device::CURRENT
+    };
+    let phone = Device {
+        platform: "android",
+        ..Device::CURRENT
+    };
+    let mut m = read(&host_panel()).unwrap();
+    m.platforms = vec!["windows".into(), "android".into()];
+    m.ui[0].platforms = Some(vec!["windows".into()]);
+    m.ui[1].platforms = Some(vec!["android".into()]);
+    m.ui[1].slot = "app.workspace".into();
+    m.ui[1].inline = None;
+    m.ui[1].view = Some(json!({"kind":"host","operation":"draft.read","label":"取草稿"}));
+    m.permissions.required = vec!["host:draft.read".into()];
+    m.permissions.optional = vec![
+        "ui:panel".into(),
+        "ui:extra".into(),
+        "host:draft.insert".into(),
+    ];
+    let releases = [Release {
+        manifest: &m,
+        withdrawn: false,
+    }];
+    assert_eq!(win.select_compatible(&m.id, &releases, None), Some(0));
+    assert_eq!(phone.select_compatible(&m.id, &releases, None), None);
+    assert!(matches!(
+        m.check_for(phone),
+        Err(PluginError::Incompatible(_))
+    ));
+
+    m.permissions.optional.append(&mut m.permissions.required);
+    m.check_for(phone).unwrap();
+    assert!(!phone.supports_permission("host:draft.read", &m));
+    assert!(m.ui[1]
+        .granted_host_operations(&["host:draft.read".into()])
+        .next()
+        .is_none());
+    m.ui[1].slot = "agent.message.after".into();
+    assert!(phone.supports_permission("host:draft.read", &m));
+    m.check_for(phone).unwrap();
+}
+
 #[test]
 fn independent_grants_preserve_existing_manifests_without_new_authority() {
     let m = read(&bundle()).unwrap();

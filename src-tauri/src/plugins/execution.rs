@@ -1,6 +1,6 @@
 //! 每个调用先登记，再等待同一实例和全局资源。停用不排在运行队列尾部，
 //! 新修订提交时，正在执行和仍在排队的旧修订一起失去调用权。
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::future::Future;
 use std::sync::{Arc, Weak};
 use std::time::Duration;
@@ -20,7 +20,7 @@ const IDLE: Duration = Duration::from_secs(60);
 // 资源预算针对同时在内存中的实例，不限制用户安装或启用的插件个数。
 pub(super) const SLOTS: usize = if cfg!(mobile) { 2 } else { 4 };
 
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone, Hash, PartialEq, Eq)]
 pub(super) struct Target {
     pub id: String,
     pub revision: String,
@@ -54,17 +54,22 @@ struct Pending {
     _registration: Registration,
     target: Option<Target>,
     lane: Option<Arc<AsyncMutex<()>>>,
+    observed: Option<WatchList>,
 }
+
+pub(super) type WatchList = Arc<Mutex<HashSet<Target>>>;
 
 pub(super) struct Execution {
     signals: CancellationRegistry,
     state: Mutex<State>,
     capacity: Arc<Semaphore>,
+    pub(super) limit: usize,
 }
 
 /// 持有到阻塞任务真正结束，避免丢弃 await 提前归还名额。
 pub(super) struct Slot {
-    _permit: OwnedSemaphorePermit,
+    permit: Option<OwnedSemaphorePermit>,
+    pool: Option<Pool>,
     owner: Option<Arc<Execution>>,
     pub cached: Option<Idle>,
     pub extension: bool,
@@ -76,6 +81,36 @@ impl Drop for Slot {
             drop(self.cached.take());
             owner.state.lock().checked_out -= 1;
         }
+        if let (Some(pool), Some(permit)) = (&self.pool, self.permit.take()) {
+            pool.0.lock().merge(permit);
+        }
+    }
+}
+
+/// 整条调用链一次预订峰值名额。递归等待全局信号量会在手机上让两个
+/// 各占一个实例的调用永远相互等待。借出的名额随阻塞实例一起释放。
+#[derive(Clone)]
+pub(super) struct Pool(Arc<Mutex<OwnedSemaphorePermit>>);
+
+impl Slot {
+    pub(super) fn pool(&mut self) -> Result<Pool> {
+        if let Some(pool) = &self.pool {
+            return Ok(pool.clone());
+        }
+        // 零订阅事件也可请求 resume，此时只有当前实例自己的一个名额。
+        let empty = self
+            .permit
+            .as_mut()
+            .and_then(|p| p.split(0))
+            .ok_or(PluginError::Conflict)?;
+        let pool = Pool(Arc::new(Mutex::new(empty)));
+        self.pool = Some(pool.clone());
+        Ok(pool)
+    }
+
+    /// 模型请求的后续流式事件不再发起跨插件调用，立即归还预留名额。
+    pub(super) fn release_spare(&mut self) {
+        self.pool = None;
     }
 }
 
@@ -89,10 +124,16 @@ pub(super) struct Ticket {
 
 impl Execution {
     pub fn new() -> Arc<Self> {
+        Self::with_slots(SLOTS)
+    }
+
+    pub(super) fn with_slots(limit: usize) -> Arc<Self> {
+        assert!((1..=SLOTS).contains(&limit));
         Arc::new(Self {
             signals: CancellationRegistry::new(),
             state: Mutex::default(),
-            capacity: Arc::new(Semaphore::new(SLOTS)),
+            capacity: Arc::new(Semaphore::new(limit)),
+            limit,
         })
     }
 
@@ -123,6 +164,7 @@ impl Execution {
                 _registration: registration,
                 target,
                 lane: lane.clone(),
+                observed: None,
             },
         );
         Ok(Ticket {
@@ -149,20 +191,54 @@ impl Execution {
     }
 
     pub async fn reserve(self: &Arc<Self>, key: Option<&Target>) -> Result<Slot> {
-        self.checkout(key, false).await
+        self.reserve_group(key, false, 1).await
     }
 
-    pub async fn reserve_extension(self: &Arc<Self>, key: &Target) -> Result<Slot> {
-        self.checkout(Some(key), true).await
-    }
-
-    async fn checkout(self: &Arc<Self>, key: Option<&Target>, extension: bool) -> Result<Slot> {
-        let permit = self
+    pub async fn reserve_group(
+        self: &Arc<Self>,
+        key: Option<&Target>,
+        extension: bool,
+        count: usize,
+    ) -> Result<Slot> {
+        if !(1..=self.limit).contains(&count) {
+            return Err(PluginError::Conflict);
+        }
+        let mut permit = self
             .capacity
             .clone()
-            .acquire_owned()
+            .acquire_many_owned(count as u32)
             .await
             .map_err(|_| PluginError::Cancelled)?;
+        let pool = if count > 1 {
+            let spare = permit.split(count - 1).ok_or(PluginError::Conflict)?;
+            Some(Pool(Arc::new(Mutex::new(spare))))
+        } else {
+            None
+        };
+        self.checkout(key, extension, permit, pool)
+    }
+
+    pub(super) fn borrow_slot(
+        self: &Arc<Self>,
+        pool: &Pool,
+        key: Option<&Target>,
+        extension: bool,
+    ) -> Result<Slot> {
+        let permit = pool.0.lock().split(1).ok_or_else(|| {
+            PluginError::Limit(
+                "插件嵌套调用超出本设备的运行名额，请让上游插件通过 resume 释放实例".into(),
+            )
+        })?;
+        self.checkout(key, extension, permit, Some(pool.clone()))
+    }
+
+    fn checkout(
+        self: &Arc<Self>,
+        key: Option<&Target>,
+        extension: bool,
+        permit: OwnedSemaphorePermit,
+        pool: Option<Pool>,
+    ) -> Result<Slot> {
         let mut state = self.state.lock();
         if state.closed {
             return Err(PluginError::Cancelled);
@@ -184,10 +260,11 @@ impl Execution {
         // 即将加载的新实例优先占用名额，先回收最久没用的空闲实例。
         // 不能用信号量剩余数：并发调用可能已领名额、还没进这把锁取走自己的实例。
         state.checked_out += 1;
-        let room = SLOTS - state.checked_out;
+        let room = self.limit - state.checked_out;
         state.idle.truncate(room);
         Ok(Slot {
-            _permit: permit,
+            permit: Some(permit),
+            pool,
             cached,
             extension,
             owner: Some(self.clone()),
@@ -211,6 +288,15 @@ impl Execution {
             };
             tokio::time::sleep_until(deadline).await;
         }
+    }
+
+    #[cfg(test)]
+    pub fn frozen(&self, id: &str) -> bool {
+        self.state
+            .lock()
+            .requests
+            .get(id)
+            .is_some_and(|p| p.observed.is_some())
     }
 
     #[cfg(test)]
@@ -241,6 +327,21 @@ impl Execution {
 }
 
 impl Ticket {
+    /// 一旦将数据交给某条链路，该选择或任一端的撤销都要终止整次请求。
+    /// 登记后还会用持久状态核验，补上绑定快照至登记完成之间的变化。
+    pub(super) fn watch_list(&self) -> Result<WatchList> {
+        let mut state = self.owner.state.lock();
+        self.check()?;
+        let pending = state
+            .requests
+            .get_mut(&self.id)
+            .ok_or(PluginError::Cancelled)?;
+        Ok(pending
+            .observed
+            .get_or_insert_with(Default::default)
+            .clone())
+    }
+
     pub fn receiver(&self) -> watch::Receiver<bool> {
         self.rx.clone()
     }
@@ -289,11 +390,19 @@ impl Ticket {
     }
 
     pub fn invalidate(&self, id: &str, revision: &str) {
+        self.invalidate_matching(|t| t.id == id && t.revision == revision);
+    }
+
+    pub(super) fn invalidate_matching(&self, old: impl Fn(&Target) -> bool + Copy) {
         let mut state = self.owner.state.lock();
-        let old = |t: &Target| t.id == id && t.revision == revision;
         state.idle.retain(|v| !old(&v.key));
         for (request_id, request) in &state.requests {
-            if request.target.as_ref().is_some_and(old) {
+            if request.target.as_ref().is_some_and(old)
+                || request
+                    .observed
+                    .as_ref()
+                    .is_some_and(|list| list.lock().iter().any(old))
+            {
                 self.owner.signals.cancel(request_id);
             }
         }

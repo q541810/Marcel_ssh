@@ -74,11 +74,17 @@ pub(super) fn init(db: &Connection) -> Result<()> {
 }
 
 /// 仅设置和账号操作在更新插件修订前迁移，已断开的绑定不参与迁移。
-pub(super) fn advance(db: &Connection, item: &Installed, next: &str) -> Result<()> {
+pub(super) fn advance(
+    db: &Connection,
+    item: &Installed,
+    next: &str,
+    account_changed_at: Option<i64>,
+) -> Result<()> {
     db.execute(
-        "UPDATE plugin_provider_bindings SET revision=?4
+        "UPDATE plugin_provider_bindings SET revision=?4,
+            changed_at=CASE WHEN kind='memory' AND ?5 IS NOT NULL THEN MAX(changed_at,?5) ELSE changed_at END
          WHERE plugin_id=?1 AND revision=?2 AND digest=?3",
-        params![item.manifest.id, item.revision, item.digest, next],
+        params![item.manifest.id, item.revision, item.digest, next, account_changed_at],
     )?;
     Ok(())
 }
@@ -99,7 +105,7 @@ impl Installed {
     }
 }
 
-fn binding(
+pub(super) fn binding(
     db: &Connection,
     kind: ProviderKind,
     snapshot: Option<&[Installed]>,
@@ -162,7 +168,7 @@ pub(super) fn all(db: &Connection, snapshot: Option<&[Installed]>) -> Result<Vec
 }
 
 // 内置请求和切回内置只关心用户的选择，不依赖已选插件的包和设置是否仍可读。
-fn choice(db: &Connection, kind: ProviderKind) -> Result<(String, bool)> {
+pub(super) fn choice(db: &Connection, kind: ProviderKind) -> Result<(String, bool)> {
     let row = db
         .query_row(
             "SELECT selection,plugin_id IS NULL FROM plugin_provider_bindings WHERE kind=?1",
@@ -174,6 +180,12 @@ fn choice(db: &Connection, kind: ProviderKind) -> Result<(String, bool)> {
 }
 
 fn check_builtin(db: &Connection, binding: &ProviderBinding) -> Result<()> {
+    if super::profiles::scoped(&binding.selection) {
+        if binding.plugin_id.is_some() {
+            return Err(PluginError::Conflict);
+        }
+        return super::profiles::check(db, &binding.selection, binding.kind, None);
+    }
     let (selection, builtin) = choice(db, binding.kind)?;
     if !builtin || binding.plugin_id.is_some() || selection != binding.selection {
         return Err(PluginError::Conflict);
@@ -182,7 +194,7 @@ fn check_builtin(db: &Connection, binding: &ProviderBinding) -> Result<()> {
 }
 
 // 冒号不属于合法插件标识。不同服务可以选用同一插件，切换时只取消该服务。
-fn scope(kind: ProviderKind) -> String {
+pub(super) fn scope(kind: ProviderKind) -> String {
     format!("provider:{}", kind.as_str())
 }
 
@@ -271,13 +283,15 @@ impl PluginManager {
     }
 
     fn selection_ticket(&self, kind: ProviderKind, selection: &str) -> Result<Ticket> {
-        self.execution.start(
+        let ticket = self.execution.start(
             Uuid::new_v4().to_string(),
             Some(Target {
                 id: scope(kind),
                 revision: selection.to_owned(),
             }),
-        )
+        )?;
+        super::profiles::observe(&ticket, kind, selection)?;
+        Ok(ticket)
     }
 
     /// 切换服务立即中断本机正在进行的内置请求。跨进程变化在交付结果前复核，
@@ -298,6 +312,39 @@ impl PluginManager {
         ticket.wait(verify()).await?;
         ticket.before_commit()?;
         Ok(result)
+    }
+
+    /// 固定这次服务选择和安装修订，供复盘等需要在多次调用之间等待模型的宿主流程使用。
+    /// 不占用 WASM 实例，不持有插件串行锁。选择和修订有各自的取消票据。
+    pub(crate) async fn while_provider<T>(
+        &self,
+        binding: &ProviderBinding,
+        permission: Option<&'static str>,
+        task: impl Future<Output = T>,
+    ) -> Result<T> {
+        let target = binding.target()?;
+        let mut selection = self.provider_guard(binding.kind, &target).await?;
+        let (mut revision, item) = selection.wait(self.extension_item(&target)).await?;
+        if !item.provider_authorized(binding.kind) {
+            return Err(PluginError::Conflict);
+        }
+        if let Some(permission) = permission {
+            if !item.grants.iter().any(|grant| grant == permission) {
+                return Err(PluginError::Denied(format!(
+                    "当前服务未获 {permission} 权限，请在本机插件中检查授权"
+                )));
+            }
+        }
+        drop(item);
+        let value = revision
+            .wait(selection.wait(async move { Ok(task.await) }))
+            .await?;
+        // 另一进程也可能通过共享的本机库改动服务选择、授权或账号。
+        self.verify_extension_target(&target, super::ExtensionCall::Provider(binding.kind))
+            .await?;
+        revision.before_commit()?;
+        selection.before_commit()?;
+        Ok(value)
     }
 
     /// 仅供内置服务短时间同步落盘。与切换在同一写锁下串行，不能在闭包中
@@ -327,6 +374,25 @@ impl PluginManager {
     ) -> Result<Ticket> {
         let selection = target.selection.as_ref().ok_or(PluginError::Conflict)?;
         let ticket = self.selection_ticket(kind, selection)?;
+        if super::profiles::scoped(selection) {
+            let registry = self.registry.clone();
+            let target = target.clone();
+            let selection = selection.clone();
+            ticket
+                .wait(blocking(move || {
+                    registry.with_db(|db| {
+                        super::profiles::check(
+                            db,
+                            &selection,
+                            kind,
+                            Some((&target.id, &target.revision)),
+                        )
+                    })
+                }))
+                .await?;
+            ticket.check()?;
+            return Ok(ticket);
+        }
         let active = ticket.wait(self.provider_binding(kind)).await?;
         if active.selection != *selection
             || active.plugin_id.as_ref() != Some(&target.id)

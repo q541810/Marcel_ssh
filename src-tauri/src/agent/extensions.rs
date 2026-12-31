@@ -1,5 +1,6 @@
 //! 每个任务只取一次本机扩展快照。工具名、审批对象、服务选择和事件订阅
 //! 跟随这一轮，后台刷新或换包不能把进行中的操作转交给另一份代码。
+use std::sync::Arc;
 use tauri::{AppHandle, Manager};
 use tokio::sync::watch;
 
@@ -9,31 +10,52 @@ use super::templates::TemplateManager;
 use super::tools::{self, ToolRegistry};
 use crate::error::AppError;
 use crate::llm::provider::LlmMessage;
-use crate::memory::scope::ScopeContext;
-use crate::plugins::{Installed, PluginManager, ProviderBinding, ProviderKind};
+use crate::memory::scope::{self, ManagementTargets, ScopeContext};
+use crate::plugins::{Installed, PluginError, PluginManager, ProviderBinding, ProviderKind};
 use crate::AppState;
 
+#[derive(Clone)]
 pub(super) struct TaskExtensions {
     host: PluginManager,
-    installed: Vec<Installed>,
-    bindings: Vec<ProviderBinding>,
+    installed: Arc<[Installed]>,
+    bindings: Arc<[ProviderBinding]>,
     interactive: bool,
 }
 
+impl std::fmt::Debug for TaskExtensions {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TaskExtensions")
+            .field("count", &self.installed.len())
+            .finish_non_exhaustive()
+    }
+}
+
 impl TaskExtensions {
-    pub(super) async fn load(app: &AppHandle, interactive: bool) -> Result<Option<Self>, AppError> {
+    pub(super) async fn load(
+        app: &AppHandle,
+        conversation_id: &str,
+        interactive: bool,
+    ) -> Result<Option<Self>, AppError> {
         // 无界面的测试和评测没有挂载本机插件。已挂载但读取失败时保留错误，
         // 不能静默跳过用户设置的消息拦截器，也不能把已选服务换回内置。
         let Some(host) = app.try_state::<PluginManager>() else {
             return Ok(None);
         };
-        let (installed, bindings) = host.extension_snapshot().await?;
+        let (host, installed, bindings) = host.scoped_extensions(conversation_id).await?;
         Ok(Some(Self {
-            host: host.inner().clone(),
-            installed,
-            bindings,
+            host,
+            installed: installed.into(),
+            bindings: bindings.into(),
             interactive,
         }))
+    }
+
+    /// 只继承本轮可用服务和依赖，不在子任务开放主任务的工具、事件或写权限。
+    pub(super) fn for_child(&self) -> Self {
+        Self {
+            interactive: false,
+            ..self.clone()
+        }
     }
 
     fn binding(&self, kind: ProviderKind) -> &ProviderBinding {
@@ -90,45 +112,76 @@ pub(super) async fn prepare_memory(
     extensions: Option<&TaskExtensions>,
     state: &AppState,
     conversation_id: &str,
-    scope: &ScopeContext,
+    session_id: &str,
     sub: bool,
-) -> Result<(String, Option<PluginMemory>), AppError> {
-    if !state.settings.read().await.memory_settings.enabled {
-        return Ok(Default::default());
+) -> Result<(ScopeContext, String, Option<PluginMemory>), AppError> {
+    let enabled = state.settings.read().await.memory_settings.enabled;
+    if let Some(ext) =
+        extensions.filter(|ext| enabled && ext.binding(ProviderKind::Memory).plugin_id.is_some())
+    {
+        // 在用户消息钩子之前一起固定作用域和组内机器，不让异步钩子改变这轮的目标。
+        let (scope, targets) = plugin_scope(state, session_id).await;
+        let plugin = PluginMemory {
+            host: ext.host.clone(),
+            binding: ext.binding(ProviderKind::Memory).clone(),
+            session_id: session_id.to_owned(),
+            scope: scope.clone(),
+            targets,
+            sub,
+        };
+        return Ok((scope, String::new(), Some(plugin)));
+    }
+    let scope = scope::for_session(state, session_id).await;
+    if !enabled {
+        return Ok((scope, String::new(), None));
     }
     let builtin = async {
         if sub {
-            crate::memory::inject::section_for_sub(state, scope).await
+            crate::memory::inject::section_for_sub(state, &scope).await
         } else {
-            crate::memory::inject::section_for_main(state, conversation_id, scope).await
+            crate::memory::inject::section_for_main(state, conversation_id, &scope).await
         }
     };
-    let Some(ext) = extensions else {
-        return Ok((builtin.await, None));
+    let section = match extensions {
+        Some(ext) => {
+            ext.host
+                .while_builtin(ext.binding(ProviderKind::Memory), builtin)
+                .await?
+        }
+        None => builtin.await,
     };
-    let binding = ext.binding(ProviderKind::Memory);
-    if binding.plugin_id.is_none() {
-        return Ok((ext.host.while_builtin(binding, builtin).await?, None));
-    }
-    Ok((
-        String::new(),
-        Some(PluginMemory {
-            host: ext.host.clone(),
-            binding: binding.clone(),
-            scope: scope.clone(),
-            sub,
-        }),
-    ))
+    Ok((scope, section, None))
+}
+
+async fn plugin_scope(state: &AppState, session_id: &str) -> (ScopeContext, ManagementTargets) {
+    let connection_id = state.ssh_manager.get_connection_id(session_id).await;
+    let store = state.connection_store.read().await;
+    let scope = scope::from_connections(store.get_all(), connection_id.as_deref());
+    let targets = scope::management_targets(store.get_all(), &scope.scopes());
+    (scope, targets)
 }
 
 pub(crate) struct PluginMemory {
     host: PluginManager,
     binding: ProviderBinding,
+    session_id: String,
     scope: ScopeContext,
+    targets: ManagementTargets,
     sub: bool,
 }
 
 impl PluginMemory {
+    async fn check(&self, state: &AppState) -> crate::plugins::Result<()> {
+        let (scope, targets) = plugin_scope(state, &self.session_id).await;
+        if scope != self.scope || targets != self.targets {
+            return Err(PluginError::Conflict);
+        }
+        if !state.settings.read().await.memory_settings.enabled {
+            return Err(PluginError::Denied("长期记忆已关闭".into()));
+        }
+        Ok(())
+    }
+
     pub(super) async fn inject(
         self,
         state: &AppState,
@@ -145,12 +198,14 @@ impl PluginMemory {
             biased;
             _ = cancel.changed() => return Err(AppError::Cancelled("插件记忆".into())),
             result = tools::memory::plugin_memory_section(
-                &self.host, &self.binding, &self.scope, self.sub
-            ) => result?,
+                &self.host, &self.binding, &self.scope, self.sub, self.check(state)
+            ) => result,
         };
         if !state.settings.read().await.memory_settings.enabled {
             return Ok(());
         }
+        let section = section?;
+        self.check(state).await?;
         let system = messages
             .first_mut()
             .ok_or_else(|| AppError::Agent("缺少系统提示词".into()))?;
