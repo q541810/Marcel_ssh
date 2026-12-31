@@ -8,10 +8,15 @@ import {
 } from '@/lib/remoteSystem';
 import { forgetRemoteOs } from '@/lib/tauri';
 import { useSessionStore } from '@/stores/sessionStore';
+import { PluginUiRuntime, type PluginPage } from '@/components/plugins/pluginUiRuntime';
+import { buildUiRegistry } from '@/lib/pluginUiRegistry';
+import type { UiRegistration } from '@/lib/pluginUi';
 import TabBar from './TabBar';
 import Terminal from './Terminal';
 
 (globalThis as Record<string, unknown>).IS_REACT_ACT_ENVIRONMENT = true;
+
+const pasteFromClipboard = vi.hoisted(() => vi.fn());
 
 // 通过真实标签栏、底栏、面板、sessionStore 和平台探测走到模拟 IPC，不连接任何主机。
 vi.mock('@tauri-apps/api/core', () => ({ invoke: vi.fn() }));
@@ -21,7 +26,7 @@ vi.mock('./TerminalInstanceManager', () => ({
     getPasteConfirm: () => null, onPasteConfirmChange: () => vi.fn(), setCopyCallback: vi.fn(),
     getIds: () => [], getAll: () => [], has: () => true, get: () => undefined,
     applyAppearance: vi.fn(), wake: vi.fn(async () => {}), showDisconnectBanner: vi.fn(),
-    setStdinEnabled: vi.fn(),
+    setStdinEnabled: vi.fn(), pasteFromClipboard,
   },
 }));
 vi.mock('../sftp/FileManagerPanel', () => ({ default: () => null }));
@@ -94,7 +99,7 @@ beforeEach(async () => {
   container = document.createElement('div');
   document.body.append(container);
   root = createRoot(container);
-  await act(async () => { root.render(<><TabBar /><Terminal /></>); });
+  await enablePlugins(false);
 });
 
 afterEach(async () => {
@@ -104,6 +109,108 @@ afterEach(async () => {
   await store.disconnect('b');
   localStorage.removeItem('marcel:terminalActiveTab');
   vi.unstubAllGlobals();
+});
+
+const show = vi.fn<(page: PluginPage) => void>();
+
+async function enablePlugins(enabled: boolean) {
+  const entries: UiRegistration[] = ['terminal.tab', 'terminal.toolbar', 'terminal.menu'].map((slot) => ({
+    pluginId: 'example.notes', pluginName: '记事本', revision: 'r1',
+    contribution: { slot, id: slot, label: slot, view: { kind: 'text', text: '终端笔记' } },
+  }));
+  const registry = buildUiRegistry(enabled ? entries : [], 'windows');
+  await act(async () => {
+    root.render(
+      <PluginUiRuntime.Provider value={{ registry, show, mobile: false, reload: vi.fn() }}>
+        <TabBar /><Terminal />
+      </PluginUiRuntime.Provider>,
+    );
+  });
+}
+
+describe('桌面终端插件入口', () => {
+  function rightClick(shiftKey = false) {
+    const surface = container.querySelector('.mono-screen')!;
+    act(() => {
+      (surface.firstElementChild ?? surface).dispatchEvent(
+        new MouseEvent('contextmenu', { bubbles: true, cancelable: true, shiftKey }),
+      );
+    });
+  }
+
+  it('启用后只接管普通右键，查看插件不会触发原有粘贴或获得终端内容', async () => {
+    const directPaste = vi.fn();
+    const xterm = document.createElement('div');
+    container.querySelector('.mono-screen')!.append(xterm);
+    xterm.addEventListener('contextmenu', directPaste);
+    rightClick();
+    expect(directPaste).toHaveBeenCalledTimes(1);
+    expect(document.querySelector('[role="menu"]')).toBeNull();
+    await enablePlugins(true);
+    expect(container.querySelector('.mono-tabs')?.textContent).toContain('terminal.tab');
+    expect(container.querySelector('.mono-bottom')?.textContent).toContain('terminal.toolbar');
+    rightClick();
+    expect(directPaste).toHaveBeenCalledTimes(1);
+    expect(document.querySelector('[role="menu"]')?.textContent).toContain('terminal.menu插件 · 记事本');
+    await click('插件 · 记事本');
+    expect(show).toHaveBeenCalledOnce();
+    expect(show.mock.calls[0][0].context).toEqual({});
+    expect(show.mock.calls[0][0].entry.contribution.slot).toBe('terminal.menu');
+    expect(pasteFromClipboard).not.toHaveBeenCalled();
+    expect(document.querySelector('[role="menu"]')).toBeNull();
+    rightClick(true);
+    expect(directPaste).toHaveBeenCalledTimes(2);
+    rightClick();
+    await click('Shift + 右键直接粘贴');
+    expect(pasteFromClipboard).toHaveBeenCalledWith('a', expect.any(Function));
+    await enablePlugins(false);
+    rightClick();
+    expect(directPaste).toHaveBeenCalledTimes(3);
+  });
+
+  it('切换和撤权都收回旧菜单，渲染前点到旧粘贴也不能发给新会话', async () => {
+    await enablePlugins(true);
+    rightClick();
+    const paste = element('Shift + 右键直接粘贴');
+    await act(async () => {
+      store.setActiveSession('b');
+      paste.click();
+    });
+    expect(pasteFromClipboard).not.toHaveBeenCalled();
+    expect(document.querySelector('[role="menu"]')).toBeNull();
+    rightClick();
+    expect(document.querySelector('[role="menu"]')).toBeTruthy();
+    await enablePlugins(false);
+    expect(document.querySelector('[role="menu"]')).toBeNull();
+    expect(container.textContent).not.toContain('terminal.tab');
+  });
+
+  it('Esc 只关闭菜单，粘贴后焦点交回终端，不抢已经切到其它控件的焦点', async () => {
+    await enablePlugins(true);
+    const input = document.createElement('textarea');
+    container.querySelector('.mono-screen')!.append(input);
+    const send = vi.fn();
+    input.addEventListener('keydown', send);
+    input.focus();
+    rightClick();
+    expect(document.activeElement).toBe(document.querySelector('[role="menu"]'));
+    act(() => {
+      document.activeElement!.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+    });
+    expect(send).not.toHaveBeenCalled();
+    expect(document.querySelector('[role="menu"]')).toBeNull();
+    expect(document.activeElement).toBe(input);
+    rightClick();
+    const paste = element('Shift + 右键直接粘贴').closest('button')!;
+    paste.focus();
+    act(() => paste.click());
+    expect(document.activeElement).toBe(input);
+    rightClick();
+    const other = container.querySelector<HTMLButtonElement>('.mono-bottom button')!;
+    other.focus();
+    await enablePlugins(false);
+    expect(document.activeElement).toBe(other);
+  });
 });
 
 describe('终端系统面板：行、操作和异步结果只属于当前连接', () => {

@@ -1,0 +1,28 @@
+/* 仅在文件插件接管预览且工具栏可见时留出操作区。滚动表单不会钻到原生按钮下方。 */
+.mobile-image-plugin-frame {
+  margin-top: calc(5rem + var(--safe-top, 0px));
+  margin-bottom: 7rem;
+}
+
+/* 小屏横向时，把缩放操作移到旋转按钮旁边，给原图和插件控件留出高度。 */
+@media (orientation: landscape) and (min-width: 30rem) and (max-height: 32rem) {
+  .mobile-image-plugin-frame {
+    margin-bottom: 0;
+  }
+
+  .mobile-image-plugin-frame ~ .mobile-image-header > :first-child {
+    margin-right: 14rem;
+    overflow: hidden;
+    white-space: nowrap;
+  }
+
+  .mobile-image-plugin-frame ~ .mobile-image-zoom {
+    inset: max(0.5rem, var(--safe-top, 0px)) 7.75rem auto auto;
+    padding: 0;
+    background-image: none;
+  }
+
+  .mobile-image-plugin-frame ~ .mobile-image-zoom > span {
+    display: none;
+  }
+}

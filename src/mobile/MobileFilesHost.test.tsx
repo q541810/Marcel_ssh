@@ -2,6 +2,8 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
+import { PluginUiProvider } from '@/components/plugins/PluginUiProvider';
+import * as localPlugins from '@/lib/localPlugins';
 import type { SftpFileEntry } from '@/lib/types';
 import type { LinuxRuntime } from '@/lib/tauri';
 import type { StoredTransferItem } from '@/stores/transferStore';
@@ -128,6 +130,7 @@ vi.mock('@/stores/sftpTransferManager', () => ({
 }));
 
 import MobileApp from './App';
+import * as filesUi from './filesUi';
 import { activateMobileSession, useMobileSessions } from './mobileSessions';
 import { useSessionStore } from '@/stores/sessionStore';
 import { useLinuxStore } from '@/stores/linuxStore';
@@ -295,6 +298,7 @@ beforeEach(() => {
 
 afterEach(() => {
   act(() => root.unmount());
+  vi.restoreAllMocks();
   container.remove();
   resetBackHandlers();
 });
@@ -686,6 +690,42 @@ describe('长按单选的文件和目录操作', () => {
     });
     await act(async () => {});
   }
+
+  it('长按与行尾菜单共用单项插件，打开信息卡不下载文件，多选时收回入口', async () => {
+    const owner = { pluginId: 'example.files', pluginName: '文件助手', revision: 'r1' };
+    vi.spyOn(localPlugins, 'listPluginUi').mockResolvedValue([
+      { ...owner, contribution: {
+        id: 'inspect', slot: 'files.menu', key: 'txt', label: '传输助手',
+        view: { kind: 'text', text: '已选 {{context.size}} 字节' },
+      } },
+      { ...owner, contribution: {
+        id: 'estimate', slot: 'files.preview', key: 'txt', mode: 'wrap', label: '大小',
+        inline: { kind: 'stack', children: [
+          { kind: 'content' },
+          { kind: 'text', text: '传输估算 {{context.extension}} {{context.size}}' },
+        ] },
+      } },
+    ]);
+    await act(async () => root.render(<PluginUiProvider mobile><MobileApp /></PluginUiProvider>));
+    await switchTab('文件');
+    expect(container.textContent).not.toContain('传输估算');
+    await longPress(FILE);
+    expect(findByLabel('插件操作')).toBeTruthy();
+    await longPress(DIR);
+    expect(container.querySelector('[aria-label="插件操作"]')).toBeNull();
+    await longPress(DIR);
+    await click(findByLabel('插件操作'));
+    expect(container.textContent).not.toContain('已选 1 个');
+    expect(document.body.textContent).toContain('传输估算 txt 12');
+    expect(document.body.textContent).toContain('.txt · 12 B');
+    await act(async () => {
+      findBodyButton('传输助手').click();
+      await import('./MobilePluginShell');
+    });
+    expect(document.body.textContent).toContain('已选 12 字节');
+    expect(mocks.enqueueTransfer).not.toHaveBeenCalled();
+    expect(mocks.sftpWriteFile).not.toHaveBeenCalled();
+  });
 
   it.each(['/home/user', '/'])('在 %s 长按目录后侧滑先退出选择模式', async (path) => {
     setRememberedPath(path);
@@ -1154,28 +1194,12 @@ describe('复制 / 剪切 + 粘贴', () => {
 });
 
 // ── 宿主渲染收窄的计数断言 ──────────────────────────────────────────────
-// sessionStatusLabel 在有活动会话时每次宿主渲染都会被调用，间谍它的调用次数
-// 即宿主渲染次数的代理（进度 tick 只该重渲染传输条小组件，不该动整页）。
-const sessionUiSpies = vi.hoisted(() => ({
-  sessionStatusLabel: vi.fn((s: string) => s),
-  resolveSessionDisplayName: vi.fn((_a: unknown, _b: unknown) => '主机'),
-}));
-vi.mock('./sessionUi', async (importOriginal) => {
-  const actual = await importOriginal<typeof import('./sessionUi')>();
-  return {
-    ...actual,
-    sessionStatusLabel: sessionUiSpies.sessionStatusLabel,
-    resolveSessionDisplayName: sessionUiSpies.resolveSessionDisplayName,
-  };
-});
-
+// 仅计数当前文件列表真正执行的渲染。连接状态标签只在断开时渲染，不能依赖别的用例留下的调用。
 describe('传输进度与宿主重渲染', () => {
   it('进度 tick 不重渲染文件列表（宿主只订阅忙布尔与终态条目本体）', async () => {
+    const renders = vi.spyOn(filesUi, 'filesListLoadingMode');
     await mountFilesTab();
-    expect(
-      sessionUiSpies.sessionStatusLabel.mock.calls.length,
-      '前提：当前用例环境下标签渲染路径确实会走到',
-    ).toBeGreaterThan(0);
+    expect(renders).toHaveBeenCalled();
 
     await putTransfer('progress-tick', {
       status: 'active',
@@ -1183,7 +1207,7 @@ describe('传输进度与宿主重渲染', () => {
       total: 100,
       statusText: '传输中',
     });
-    const baseline = sessionUiSpies.sessionStatusLabel.mock.calls.length;
+    const baseline = renders.mock.calls.length;
 
     for (let i = 1; i <= 20; i++) {
       await act(async () => {
@@ -1192,7 +1216,7 @@ describe('传输进度与宿主重渲染', () => {
           .updateItem('progress-tick', { written: i * 5, statusText: `传输中 ${i}` });
       });
     }
-    expect(sessionUiSpies.sessionStatusLabel.mock.calls.length).toBe(baseline);
+    expect(renders).toHaveBeenCalledTimes(baseline);
   });
 });
 

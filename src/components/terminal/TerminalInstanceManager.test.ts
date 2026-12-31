@@ -147,6 +147,8 @@ vi.mock('@/stores/settingsStore', () => ({
 
 import { PENDING_WAKE_CHARS } from '@/lib/terminalHibernation';
 import { getTerminalSessionView } from '@/lib/terminalSessionView';
+import { readText } from '@tauri-apps/plugin-clipboard-manager';
+import { sshSendInput } from '@/lib/tauri';
 import { terminalInstanceManager as mgr } from './TerminalInstanceManager';
 
 const { FakeTerminal } = h;
@@ -178,6 +180,44 @@ beforeEach(() => {
 
 afterEach(() => {
   vi.mocked(HTMLCanvasElement.prototype.getContext).mockRestore();
+});
+
+describe('宿主粘贴', () => {
+  beforeEach(() => {
+    vi.mocked(readText).mockReset();
+    vi.mocked(sshSendInput).mockClear();
+    mgr.setPasteConfirm(null);
+  });
+
+  afterEach(() => mgr.setPasteConfirm(null));
+
+  it('右键单行直接发送，菜单多行仍等用户确认', async () => {
+    const { container } = mgr.create('paste');
+    mgr.setVisible('paste', true);
+    vi.mocked(readText).mockResolvedValueOnce('one').mockResolvedValueOnce('a\nb');
+    container.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true }));
+    await settle();
+    expect(sshSendInput).toHaveBeenCalledWith('paste', 'one');
+    await mgr.pasteFromClipboard('paste');
+    expect(sshSendInput).toHaveBeenCalledTimes(1);
+    expect(mgr.getPasteConfirm()).toEqual({ sessionId: 'paste', text: 'a\nb' });
+  });
+
+  it('剪贴板返回前切换标签或重连，单行和多行内容均不再投递', async () => {
+    mgr.create('old');
+    mgr.setVisible('old', true);
+    vi.mocked(readText).mockResolvedValueOnce('a\nb').mockResolvedValueOnce('stale');
+    const first = mgr.pasteFromClipboard('old');
+    mgr.setVisible('old', false);
+    await first;
+    expect(mgr.getPasteConfirm()).toBeNull();
+    mgr.setVisible('old', true);
+    let connected = true;
+    const second = mgr.pasteFromClipboard('old', () => connected);
+    connected = false;
+    await second;
+    expect(sshSendInput).not.toHaveBeenCalled();
+  });
 });
 
 describe('休眠', () => {

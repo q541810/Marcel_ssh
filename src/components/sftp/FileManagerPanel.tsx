@@ -9,7 +9,8 @@ import { resolveHomeFallback } from '@/lib/sftpHomeFallback';
 import { formatSize, modeToString, getErrorMessage, isDialogCancelled, isPreviewableImage } from '@/lib/sftp-helpers';
 import { decideOpen, joinRemotePath, sortFileEntries, type OpenIntent } from '@/lib/sftpFileOpen';
 import FileEntryRows, { type FileEntryRowsHandle } from './FileEntryRows';
-import { useMenuViewportFit } from '@/hooks/useMenuViewportFit';
+import { MENU_EDGE_GAP, useMenuViewportFit } from '@/hooks/useMenuViewportFit';
+import { useEscapeLayer } from '@/hooks/useEscapeLayer';
 import { cdInTerminal } from '@/stores/fileNav';
 import { useFileNavStore } from '@/stores/fileNavStore';
 import { loadRememberedPath, rememberPath } from '@/lib/fileManagerPathMemory';
@@ -36,6 +37,8 @@ import { useResizablePanel } from '@/hooks/useResizablePanel';
 import { useFileTree } from '@/hooks/useFileTree';
 import FileEditorModal from './FileEditorModal';
 import ImagePreviewModal from './ImagePreviewModal';
+import { SftpPluginMenu } from './SftpPluginSlots';
+import { useFolderPluginItems } from './useFolderPluginItems';
 import CompressModal from './CompressModal';
 import { useFileClipboardStore } from '@/stores/fileClipboardStore';
 import { clipboardLabel, pasteBlockedReason } from '@/lib/filePaste';
@@ -90,6 +93,7 @@ export default function FileManagerPanel({ sessionId, connectionKey }: FileManag
   const [menuTargets, setMenuTargets] = useState<SftpFileEntry[]>([]);
   /** 目录树右键菜单：锚点 + 被指的目录。 */
   const [treeMenu, setTreeMenu] = useState<{ x: number; y: number; target: FileTarget } | null>(null);
+  const folderPluginItems = useFolderPluginItems();
   const [menuPos, setMenuPos] = useState<{ x: number; y: number }>({ x: 0, y: 0 });
   const [deleteConfirm, setDeleteConfirm] = useState<FileTarget[]>([]);
   const [selected, setSelected] = useState<Set<string>>(new Set());
@@ -263,6 +267,9 @@ export default function FileManagerPanel({ sessionId, connectionKey }: FileManag
   useEffect(() => {
     const handleClickOutside = (e: MouseEvent) => {
       if (menuRef.current && !menuRef.current.contains(e.target as Node)) {
+        // 插件信息卡的下拉选项通过 portal 呈现，点选时仍属于当前菜单。
+        if (e.target instanceof Element && e.target.closest('[role="listbox"]') &&
+            menuRef.current.querySelector('[data-plugin-ui-picker] [aria-expanded="true"]')) return;
         setMenuEntry(null);
         setMenuTargets([]);
       }
@@ -501,6 +508,7 @@ export default function FileManagerPanel({ sessionId, connectionKey }: FileManag
     setMenuEntry(null);
     setMenuTargets([]);
   };
+  useEscapeLayer(menuEntry !== null && menuTargets.length > 0, closeMenu);
 
   const entriesToTargets = (list: SftpFileEntry[]) =>
     list.map((e) => targetFromEntry(currentPath, e));
@@ -654,6 +662,9 @@ export default function FileManagerPanel({ sessionId, connectionKey }: FileManag
           else void actions.paste(target.path);
         },
       });
+    }
+    if (folderPluginItems.length) {
+      items.push({ label: '', divider: true, onClick: () => {} }, ...folderPluginItems);
     }
     if (!isRoot && !isHomeShortcut) {
       items.push(
@@ -1208,11 +1219,14 @@ export default function FileManagerPanel({ sessionId, connectionKey }: FileManag
       {menuEntry && menuTargets.length > 0 && createPortal(
         <div
           ref={menuRef}
-          className="context-menu-enter surface-glass fixed z-50 w-40 rounded-xl p-1"
-          style={{ top: menuPos.y, left: menuPos.x }}
+          role="menu"
+          aria-label="文件操作"
+          className="context-menu-enter surface-glass fixed z-50 w-40 max-w-[calc(100vw-1rem)] overflow-y-auto overscroll-contain rounded-xl p-1 has-[[data-sftp-plugin-preview]]:w-72"
+          style={{ top: menuPos.y, left: menuPos.x, maxHeight: `calc(100vh - ${MENU_EDGE_GAP * 2}px)` }}
         >
           {menuTargets.length === 1 ? (
             <>
+              <SftpPluginMenu key={menuEntry.name} entry={menuEntry} variant="desktop" onClose={closeMenu} />
               {menuEntry.is_dir && (
                 <>
                   <button

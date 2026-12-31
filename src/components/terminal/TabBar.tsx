@@ -5,6 +5,7 @@ import { useConnectionStore } from '@/stores/connectionStore';
 import { useTaskStore } from '@/stores/taskStore';
 import { getSessionAgentStatus } from '@/stores/agentStatusSelectors';
 import { AgentStatusIndicator } from '@/components/agent/AgentStatusIndicator';
+import { PluginSlot } from '@/components/plugins/PluginSlot';
 import { useSessionLifecycle } from '@/hooks/useSessionLifecycle';
 import { useHostKeyMismatch } from '@/components/connection/useHostKeyMismatch';
 import { useConnectWithPassword } from '@/components/connection/useConnectWithPassword';
@@ -248,6 +249,7 @@ export default function TabBar() {
                 </div>
               );
             })}
+            <PluginSlot name="terminal.tab" className="flex shrink-0 items-center gap-1 self-center [&>*]:max-w-[85vw]" />
           </div>
         </div>
         {activeSessionId && sessions[activeSessionId]?.status === 'connected' &&

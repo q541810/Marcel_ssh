@@ -1,5 +1,6 @@
 import { useEffect, useMemo } from 'react';
 import { Loader2, Zap } from 'lucide-react';
+import TerminalPluginToolbar from '@/components/terminal/TerminalPluginToolbar';
 import { commandsForConnection, useQuickCommandStore } from '@/stores/quickCommandStore';
 import { getErrorMessage } from '@/lib/errors';
 import {
@@ -54,11 +55,13 @@ export default function MobileQuickCommandBar({
     });
   };
 
-  if (commands.length === 0) return null;
+  const toolbar = visible && sessionId ? <TerminalPluginToolbar /> : null;
+  if (commands.length === 0) return toolbar;
 
   return (
     <div className="mono-phone-commands flex flex-shrink-0 gap-1.5 overflow-x-auto border-t border-edge-subtle bg-surface/80 px-2 py-1.5 [scrollbar-width:none]">
       <Zap size={16} className="mono-phone-icon" aria-hidden="true" />
+      {toolbar}
       {commands.map((cmd) => {
         const running = executingId === cmd.id;
         return (

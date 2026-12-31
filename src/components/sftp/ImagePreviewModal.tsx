@@ -11,7 +11,8 @@ import { formatSize } from '@/lib/sftp-helpers';
 import type { ImagePreviewProps } from '@/lib/imagePreview';
 import { useAnimatedClose } from '@/hooks/useAnimatedPresence';
 import { useImagePreviewSource, REMOTE_IMAGE_HINT } from '@/hooks/useImagePreviewSource';
-import { usePreviewDialogFocus } from '@/hooks/usePreviewDialogFocus';
+import { hasOpenPreviewPicker, usePreviewDialogFocus } from '@/hooks/usePreviewDialogFocus';
+import { SftpImagePreviewSlot } from './SftpPluginSlots';
 
 // 缩放范围
 const MIN_SCALE = 0.1;
@@ -86,6 +87,7 @@ export default function ImagePreviewModal({
     loading || (imageSrc !== null && imgNaturalSize === null && !error);
   usePreviewDialogFocus({
     open,
+    pluginPreview: source.kind === 'sftp',
     dialogRef,
     initialFocusRef: closeRef,
     onClose: requestClose,
@@ -276,12 +278,13 @@ export default function ImagePreviewModal({
     };
     container.addEventListener('wheel', handleWheel, { passive: false });
     return () => container.removeEventListener('wheel', handleWheel);
-  }, [open, imageReady, zoomAtPoint]);
+  }, [open, imageReady, imgNaturalSize, zoomAtPoint]);
 
   // 图片加载完成后自动适应窗口
   const handleImgLoad = useCallback(
     (e: React.SyntheticEvent<HTMLImageElement>) => {
       const img = e.currentTarget;
+      if (img !== imgRef.current) return;
       if (!img.naturalWidth || !img.naturalHeight) {
         onImageError();
         return;
@@ -296,7 +299,9 @@ export default function ImagePreviewModal({
   // 快捷键只在当前预览内生效，不能冒泡到后台审批或聊天输入。
   const handleKeyDown = useCallback(
     (e: React.KeyboardEvent<HTMLDivElement>) => {
+      if (e.key === 'Escape' && hasOpenPreviewPicker(e.currentTarget)) return;
       e.stopPropagation();
+      if (e.target instanceof Element && e.target.closest('input, textarea, [contenteditable="true"], [data-plugin-ui-picker]')) return;
       if (!imageReady) return;
       switch (e.key) {
         case '+':
@@ -461,86 +466,94 @@ export default function ImagePreviewModal({
         )}
 
         {/* 图片画布 */}
-        <div
-          ref={containerRef}
-          tabIndex={0}
-          role="group"
-          aria-label="图片预览"
-          aria-busy={imageLoading}
-          className="flex-1 min-h-0 flex items-center justify-center relative bg-surface/60 overflow-hidden"
-          onDoubleClick={
-            imageReady
-              ? () => (fitMode === 'fit' ? applyActual() : applyFit())
-              : undefined
-          }
-          style={{
-            cursor: isDragging ? 'grabbing' : imageReady ? 'grab' : 'default',
-          }}
+        <SftpImagePreviewSlot
+          sftp={source.kind === 'sftp' && status === 'ready'}
+          fileName={fileName}
+          fileSize={fileSize}
         >
-          {imageLoading && (
-            <div
-              role="status"
-              className="absolute inset-0 z-10 flex flex-col items-center justify-center gap-4 bg-surface"
-            >
-              {/* 克制的骨架：一块低对比占位 + 一行小字，不拿转圈动画占满整屏。 */}
+          <div
+            ref={containerRef}
+            data-image-canvas=""
+            tabIndex={0}
+            role="group"
+            aria-label="图片预览"
+            onKeyDown={handleKeyDown}
+            aria-busy={imageLoading}
+            className="flex-1 min-h-0 flex items-center justify-center relative bg-surface/60 overflow-hidden"
+            onDoubleClick={
+              imageReady
+                ? () => (fitMode === 'fit' ? applyActual() : applyFit())
+                : undefined
+            }
+            style={{
+              cursor: isDragging ? 'grabbing' : imageReady ? 'grab' : 'default',
+            }}
+          >
+            {imageLoading && (
               <div
-                aria-hidden
-                className="h-32 w-48 rounded-lg border border-edge-subtle bg-state-soft motion-safe:animate-pulse"
-              />
-              <div className="text-meta text-fg-tertiary">正在加载图片…</div>
-              {progress && progress.total > 0 && (
-                <div className="w-64 flex flex-col gap-1">
-                  <div className="h-1.5 rounded-full bg-surface-raised overflow-hidden">
-                    <div
-                      className="h-full bg-indigo-500 transition-[width] duration-200 motion-reduce:transition-none"
-                      style={{ width: `${progressPct}%` }}
-                    />
-                  </div>
-                  <div className="flex justify-between text-meta text-fg-tertiary">
-                    <span>
-                      {formatSize(progress.written)} /{' '}
-                      {formatSize(progress.total)}
-                    </span>
-                    <span>{progressPct}%</span>
-                  </div>
-                </div>
-              )}
-            </div>
-          )}
-
-          {imageSrc && (
-            <img
-              key={imageSrc}
-              ref={imgRef}
-              src={imageSrc}
-              alt={fileName}
-              onLoad={handleImgLoad}
-              onError={onImageError}
-              onMouseDown={imageReady ? handleMouseDown : undefined}
-              draggable={false}
-              className="select-none max-w-none max-h-none"
-              style={{
-                transform,
-                opacity: imageReady ? 1 : 0,
-                transition: 'none',
-              }}
-            />
-          )}
-
-          {status === 'unavailable' && (
-            <div className="max-w-md px-6 text-center">
-              <p
-                className={`text-read leading-relaxed ${unavailableKind === 'remote' ? 'text-fg-secondary' : 'text-red-300'}`}
+                role="status"
+                className="absolute inset-0 z-10 flex flex-col items-center justify-center gap-4 bg-surface"
               >
-                {unavailableKind === 'remote' ? `${REMOTE_IMAGE_HINT}（${error}）` : error}
-              </p>
-            </div>
-          )}
+                {/* 克制的骨架：一块低对比占位 + 一行小字，不拿转圈动画占满整屏。 */}
+                <div
+                  aria-hidden
+                  className="h-32 w-48 rounded-lg border border-edge-subtle bg-state-soft motion-safe:animate-pulse"
+                />
+                <div className="text-meta text-fg-tertiary">正在加载图片…</div>
+                {progress && progress.total > 0 && (
+                  <div className="w-64 flex flex-col gap-1">
+                    <div className="h-1.5 rounded-full bg-surface-raised overflow-hidden">
+                      <div
+                        className="h-full bg-indigo-500 transition-[width] duration-200 motion-reduce:transition-none"
+                        style={{ width: `${progressPct}%` }}
+                      />
+                    </div>
+                    <div className="flex justify-between text-meta text-fg-tertiary">
+                      <span>
+                        {formatSize(progress.written)} /{' '}
+                        {formatSize(progress.total)}
+                      </span>
+                      <span>{progressPct}%</span>
+                    </div>
+                  </div>
+                )}
+              </div>
+            )}
 
-          {!loading && !imageSrc && !error && (
-            <div className="text-read text-fg-tertiary">无预览内容</div>
-          )}
-        </div>
+            {imageSrc && (
+              <img
+                key={imageSrc}
+                ref={imgRef}
+                src={imageSrc}
+                alt={fileName}
+                onLoad={handleImgLoad}
+                onError={onImageError}
+                onMouseDown={imageReady ? handleMouseDown : undefined}
+                draggable={false}
+                className="select-none max-w-none max-h-none"
+                style={{
+                  transform,
+                  opacity: imageReady ? 1 : 0,
+                  transition: 'none',
+                }}
+              />
+            )}
+
+            {status === 'unavailable' && (
+              <div className="max-w-md px-6 text-center">
+                <p
+                  className={`text-read leading-relaxed ${unavailableKind === 'remote' ? 'text-fg-secondary' : 'text-red-300'}`}
+                >
+                  {unavailableKind === 'remote' ? `${REMOTE_IMAGE_HINT}（${error}）` : error}
+                </p>
+              </div>
+            )}
+
+            {!loading && !imageSrc && !error && (
+              <div className="text-read text-fg-tertiary">无预览内容</div>
+            )}
+          </div>
+        </SftpImagePreviewSlot>
 
         {/* 工具栏 */}
         <div className="flex items-center justify-center gap-1 px-4 py-2.5 border-t border-edge flex-shrink-0 bg-surface-raised/80">

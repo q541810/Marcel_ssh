@@ -248,22 +248,29 @@ class TerminalInstanceManager {
     return waitForTauriSubscription(event);
   }
 
+  /** 右键直贴和宿主菜单共用。读剪贴板期间切换、关闭或断开会话，丢弃这次粘贴。 */
+  async pasteFromClipboard(sessionId: string, isCurrent?: () => boolean) {
+    const instance = this.get(sessionId);
+    if (!instance?.visible || instance.stdinDisabled || instance.surface) return;
+    try {
+      const text = await readText();
+      if (!text || this.get(sessionId) !== instance || !instance.visible || instance.stdinDisabled) return;
+      if (isCurrent && !isCurrent()) return;
+      if (text.includes('\n') || text.includes('\r')) {
+        this.setPasteConfirm({ text, sessionId });
+      } else {
+        await sshSendInput(sessionId, text);
+      }
+    } catch (err) {
+      console.error('Failed to paste from clipboard:', err);
+    }
+  }
+
   private attachDesktopMouse(instance: TerminalInstance) {
     const { container, id: sessionId } = instance;
     const handleContextMenu = (e: MouseEvent) => {
       e.preventDefault();
-      readText()
-        .then((text) => {
-          if (!text) return;
-          if (text.includes('\n') || text.includes('\r')) {
-            this.setPasteConfirm({ text, sessionId });
-          } else {
-            return sshSendInput(sessionId, text);
-          }
-        })
-        .catch((err) => {
-          console.error('Failed to paste from clipboard:', err);
-        });
+      void this.pasteFromClipboard(sessionId);
     };
     container.addEventListener('contextmenu', handleContextMenu);
     instance.domListeners.push(() =>

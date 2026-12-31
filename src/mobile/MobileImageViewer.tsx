@@ -1,10 +1,13 @@
 import {
   useCallback,
+  useContext,
   useEffect,
   useId,
   useLayoutEffect,
   useRef,
   useState,
+  type ReactNode,
+  type RefObject,
 } from 'react';
 import { Maximize, Minus, Plus, RotateCw, X } from 'lucide-react';
 import { formatSize } from '@/lib/sftp-helpers';
@@ -12,7 +15,10 @@ import type { ImagePreviewProps } from '@/lib/imagePreview';
 import { useAnimatedClose } from '@/hooks/useAnimatedPresence';
 import { useImagePreviewSource, REMOTE_IMAGE_HINT } from '@/hooks/useImagePreviewSource';
 import { usePreviewDialogFocus } from '@/hooks/usePreviewDialogFocus';
+import { SftpImagePreviewSlot } from '@/components/sftp/SftpPluginSlots';
 import MobileFullscreenPage from './ui/MobileFullscreenPage';
+import { MobileSurfaceVisible } from './ui/MobileSurfaceVisible';
+import './MobileImageViewer.css';
 import {
   clampPan,
   doubleTapTargetScale,
@@ -30,6 +36,40 @@ const DOUBLE_TAP_MS = 300;
 const DOUBLE_TAP_SLOP_PX = 24;
 
 const INITIAL_VIEW: ZoomView = { scale: 1, translateX: 0, translateY: 0 };
+
+/** 全屏页先画外壳，下一帧才挂载预览。在内容自身挂载时接管键盘，隐藏会话不拦截。 */
+function ImageDialog({
+  dialogRef, closeRef, titleId, pluginPreview, onClose, children,
+}: {
+  dialogRef: RefObject<HTMLDivElement>;
+  closeRef: RefObject<HTMLButtonElement>;
+  titleId: string;
+  pluginPreview: boolean;
+  onClose: () => void;
+  children: ReactNode;
+}) {
+  const visible = useContext(MobileSurfaceVisible);
+  usePreviewDialogFocus({
+    open: visible,
+    mobile: true,
+    pluginPreview,
+    dialogRef,
+    initialFocusRef: closeRef,
+    onClose,
+  });
+  return (
+    <div
+      ref={dialogRef}
+      role="dialog"
+      aria-modal="true"
+      aria-labelledby={titleId}
+      className="relative flex min-h-0 flex-1 flex-col"
+      onKeyDown={(event) => event.stopPropagation()}
+    >
+      {children}
+    </div>
+  );
+}
 
 /**
  * Full-screen touch-first image viewer for the mobile shell.
@@ -111,14 +151,6 @@ export default function MobileImageViewer({
     clearGesture();
     requestClose();
   }, [clearGesture, requestClose]);
-
-  usePreviewDialogFocus({
-    open,
-    mobile: true,
-    dialogRef,
-    initialFocusRef: closeRef,
-    onClose: handleClose,
-  });
 
   useLayoutEffect(() => {
     // 隐藏工具栏会卸载当前聚焦的关闭按钮，焦点继续留在画布内。
@@ -443,118 +475,125 @@ export default function MobileImageViewer({
       onExitAnimationEnd={onExitAnimationEnd}
       onBack={handleClose}
     >
-      <div
-        ref={dialogRef}
-        role="dialog"
-        aria-modal="true"
-        aria-labelledby={titleId}
-        className="relative flex min-h-0 flex-1 flex-col"
-        onKeyDown={(event) => event.stopPropagation()}
+      <ImageDialog
+        dialogRef={dialogRef}
+        closeRef={closeRef}
+        titleId={titleId}
+        pluginPreview={source.kind === 'sftp'}
+        onClose={handleClose}
       >
         <h2 id={titleId} className="sr-only">
           {fileName}
         </h2>
         {/* Keep the existing touch canvas; source loading is shared with desktop. */}
-        <div
-          ref={containerRef}
-          role="group"
-          aria-label="图片预览"
-          aria-busy={imageLoading}
-          tabIndex={0}
-          className="relative min-h-0 flex-1 touch-none overflow-hidden focus-visible:outline-offset-[-2px] focus-visible:outline-white"
-          onTouchStart={handleTouchStart}
-          onTouchMove={handleTouchMove}
-          onTouchEnd={handleTouchEnd}
-          onTouchCancel={clearGesture}
-          onKeyDown={(event) => {
-            if (event.target !== event.currentTarget) return;
-            if (event.key === '+' || event.key === '=') {
-              event.preventDefault();
-              zoomAtCenter(BUTTON_SCALE_STEP);
-            } else if (event.key === '-') {
-              event.preventDefault();
-              zoomAtCenter(1 / BUTTON_SCALE_STEP);
-            } else if (event.key === '0') {
-              event.preventDefault();
-              applyFit();
-            } else if (event.key === 'Enter' || event.key === ' ') {
-              event.preventDefault();
-              setChromeVisible((visible) => !visible);
-            }
-          }}
+        <SftpImagePreviewSlot
+          sftp={source.kind === 'sftp' && status === 'ready'}
+          fileName={fileName}
+          fileSize={fileSize}
+          mobileControls={chromeVisible}
         >
-          {imageSrc && (
-            <div className="pointer-events-none absolute inset-0 flex items-center justify-center">
-              <img
-                key={imageSrc}
-                src={imageSrc}
-                alt={fileName}
-                onLoad={handleImgLoad}
-                onError={onImageError}
-                draggable={false}
-                className="max-h-none max-w-none select-none"
-                style={{ transform, opacity: naturalSize ? 1 : 0 }}
-              />
-            </div>
-          )}
+          <div
+            ref={containerRef}
+            data-image-canvas=""
+            role="group"
+            aria-label="图片预览"
+            aria-busy={imageLoading}
+            tabIndex={0}
+            className="relative min-h-0 flex-1 touch-none overflow-hidden focus-visible:outline-offset-[-2px] focus-visible:outline-white"
+            onTouchStart={handleTouchStart}
+            onTouchMove={handleTouchMove}
+            onTouchEnd={handleTouchEnd}
+            onTouchCancel={clearGesture}
+            onKeyDown={(event) => {
+              if (event.target !== event.currentTarget) return;
+              if (event.key === '+' || event.key === '=') {
+                event.preventDefault();
+                zoomAtCenter(BUTTON_SCALE_STEP);
+              } else if (event.key === '-') {
+                event.preventDefault();
+                zoomAtCenter(1 / BUTTON_SCALE_STEP);
+              } else if (event.key === '0') {
+                event.preventDefault();
+                applyFit();
+              } else if (event.key === 'Enter' || event.key === ' ') {
+                event.preventDefault();
+                setChromeVisible((visible) => !visible);
+              }
+            }}
+          >
+            {imageSrc && (
+              <div className="pointer-events-none absolute inset-0 flex items-center justify-center">
+                <img
+                  key={imageSrc}
+                  src={imageSrc}
+                  alt={fileName}
+                  onLoad={handleImgLoad}
+                  onError={onImageError}
+                  draggable={false}
+                  className="max-h-none max-w-none select-none"
+                  style={{ transform, opacity: naturalSize ? 1 : 0 }}
+                />
+              </div>
+            )}
 
-          {imageLoading && (
-            <div
-              role="status"
-              className="absolute inset-0 flex flex-col items-center justify-center gap-4 bg-black"
-            >
-              {/* 与桌面同一套克制的骨架：一块低对比占位 + 一行小字。 */}
+            {imageLoading && (
               <div
-                aria-hidden
-                className="h-28 w-40 rounded-lg bg-white/5 motion-safe:animate-pulse"
-              />
-              <div className="text-meta text-white/60">正在加载图片…</div>
-              {progress && progress.total > 0 && (
-                <div className="flex w-56 flex-col gap-1">
-                  <div className="h-1.5 overflow-hidden rounded-full bg-white/20">
-                    <div
-                      className="h-full bg-indigo-500 transition-[width] duration-200 motion-reduce:transition-none"
-                      style={{ width: `${progressPct}%` }}
-                    />
+                role="status"
+                className="absolute inset-0 flex flex-col items-center justify-center gap-4 bg-black"
+              >
+                {/* 与桌面同一套克制的骨架：一块低对比占位 + 一行小字。 */}
+                <div
+                  aria-hidden
+                  className="h-28 w-40 rounded-lg bg-white/5 motion-safe:animate-pulse"
+                />
+                <div className="text-meta text-white/60">正在加载图片…</div>
+                {progress && progress.total > 0 && (
+                  <div className="flex w-56 flex-col gap-1">
+                    <div className="h-1.5 overflow-hidden rounded-full bg-white/20">
+                      <div
+                        className="h-full bg-indigo-500 transition-[width] duration-200 motion-reduce:transition-none"
+                        style={{ width: `${progressPct}%` }}
+                      />
+                    </div>
+                    <div className="flex justify-between text-meta text-white/70">
+                      <span>
+                        {formatSize(progress.written)} /{' '}
+                        {formatSize(progress.total)}
+                      </span>
+                      <span>{progressPct}%</span>
+                    </div>
                   </div>
-                  <div className="flex justify-between text-meta text-white/70">
-                    <span>
-                      {formatSize(progress.written)} /{' '}
-                      {formatSize(progress.total)}
-                    </span>
-                    <span>{progressPct}%</span>
-                  </div>
-                </div>
-              )}
-            </div>
-          )}
+                )}
+              </div>
+            )}
 
-          {status === 'unavailable' && (
-            <div
-              role={unavailableKind === 'remote' ? 'status' : 'alert'}
-              className="absolute inset-0 flex flex-col items-center justify-center gap-3 px-6"
-            >
-              <p
-                className={`break-words text-center text-body ${unavailableKind === 'remote' ? 'text-white/70' : 'text-white'}`}
+            {status === 'unavailable' && (
+              <div
+                role={unavailableKind === 'remote' ? 'status' : 'alert'}
+                className="absolute inset-0 flex flex-col items-center justify-center gap-3 px-6"
               >
-                {unavailableKind === 'remote' ? `${REMOTE_IMAGE_HINT}（${error}）` : error}
-              </p>
-              <button
-                type="button"
-                onClick={handleClose}
-                className="min-h-12 rounded-lg bg-white/15 px-4 py-2 text-body text-white active:bg-white/25 focus-visible:outline-white"
-              >
-                关闭
-              </button>
-            </div>
-          )}
-        </div>
+                <p
+                  className={`break-words text-center text-body ${unavailableKind === 'remote' ? 'text-white/70' : 'text-white'}`}
+                >
+                  {unavailableKind === 'remote' ? `${REMOTE_IMAGE_HINT}（${error}）` : error}
+                </p>
+                <button
+                  type="button"
+                  onClick={handleClose}
+                  className="min-h-12 rounded-lg bg-white/15 px-4 py-2 text-body text-white active:bg-white/25 focus-visible:outline-white"
+                >
+                  关闭
+                </button>
+              </div>
+            )}
+          </div>
+        </SftpImagePreviewSlot>
 
         {chromeVisible && (
           <>
             {/* Top chrome retains the established name, rotate, close layout. */}
             <div
-              className="absolute inset-x-0 top-0 flex items-center gap-2 bg-gradient-to-b from-black/85 to-transparent px-3 pb-6"
+              className="mobile-image-header absolute inset-x-0 top-0 flex items-center gap-2 bg-gradient-to-b from-black/85 to-transparent px-3 pb-6"
               style={{
                 paddingTop: 'max(0.5rem, var(--safe-top))',
               }}
@@ -590,7 +629,7 @@ export default function MobileImageViewer({
                 <X aria-hidden="true" className="h-5 w-5" />
               </button>
             </div>
-            <div className="absolute inset-x-0 bottom-0 flex flex-col items-center gap-1 bg-gradient-to-t from-black/90 to-transparent px-3 pb-2 pt-6">
+            <div className="mobile-image-zoom absolute inset-x-0 bottom-0 flex flex-col items-center gap-1 bg-gradient-to-t from-black/90 to-transparent px-3 pb-2 pt-6">
               <span className="text-meta text-white/70">
                 双指缩放，放大后拖动
               </span>
@@ -635,7 +674,7 @@ export default function MobileImageViewer({
             </div>
           </>
         )}
-      </div>
+      </ImageDialog>
     </MobileFullscreenPage>
   );
 }

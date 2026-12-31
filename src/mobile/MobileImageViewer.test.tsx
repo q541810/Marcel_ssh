@@ -3,7 +3,10 @@ import { act, useState } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { ImagePreviewProps } from '@/lib/imagePreview';
+import { PluginUiProvider } from '@/components/plugins/PluginUiProvider';
+import * as localPlugins from '@/lib/localPlugins';
 import { resetBackHandlers } from '@/lib/backHandler';
+import { MobileSurfaceVisible } from './ui/MobileSurfaceVisible';
 import MobileImageViewer from './MobileImageViewer';
 
 const native = vi.hoisted(() => ({
@@ -172,6 +175,93 @@ afterEach(() => {
 });
 
 describe('MobileImageViewer', () => {
+  it('切到其他会话时，停放的预览不抢焦点或拦截键盘，切回后恢复', async () => {
+    const render = async (visible: boolean) => {
+      await act(async () => root.render(
+        <MobileSurfaceVisible.Provider value={visible}>
+          <Harness source={{ kind: 'sftp', sessionId: 's1', filePath: '/photo.png' }} />
+        </MobileSurfaceVisible.Provider>,
+      ));
+    };
+    await render(true);
+    expect(document.activeElement).toBe(button('关闭'));
+    await render(false);
+    trigger.focus();
+    expect(document.activeElement).toBe(trigger);
+    const escape = new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true });
+    await act(async () => trigger.dispatchEvent(escape));
+    await advance(450);
+    expect(escape.defaultPrevented).toBe(false);
+    expect(onClose).not.toHaveBeenCalled();
+    await render(true);
+    expect(document.activeElement).toBe(button('关闭'));
+    expect(native.preview).toHaveBeenCalledOnce();
+  });
+
+  it('外接键盘 Escape 先关闭插件下拉选项，画布仍可用', async () => {
+    vi.spyOn(localPlugins, 'listPluginUi').mockResolvedValue([{
+      pluginId: 'example.files', pluginName: '文件助手', revision: 'r1',
+      contribution: {
+        id: 'preview', slot: 'files.preview', mode: 'wrap', key: 'png', label: '图片工具',
+        inline: { kind: 'stack', children: [
+          { kind: 'content' },
+          { kind: 'select', label: '显示方式', id: 'mode', options: ['默认', '明亮'] },
+        ] },
+      },
+    }]);
+    await act(async () => {
+      root.render(
+        <PluginUiProvider mobile>
+          <Harness source={{ kind: 'sftp', sessionId: 's1', filePath: '/photo.png' }} />
+        </PluginUiProvider>,
+      );
+      await import('./ui/MobileSelect');
+    });
+    const picker = document.querySelector<HTMLButtonElement>('[data-plugin-ui-picker] button')!;
+    await act(async () => {
+      picker.focus();
+      picker.click();
+    });
+    expect(document.querySelector('[role="radiogroup"]')).toBeTruthy();
+    await act(async () => {
+      picker.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
+    });
+    await advance(450);
+    expect(document.querySelector('[role="radiogroup"]')).toBeNull();
+    expect(stage()).toBeTruthy();
+    expect(onClose).not.toHaveBeenCalled();
+  });
+
+  it('插件可替换 SFTP 图片并切回原图；切到本机附件不会套用文件插件', async () => {
+    vi.spyOn(localPlugins, 'listPluginUi').mockResolvedValue([{
+      pluginId: 'example.files', pluginName: '文件助手', revision: 'r1',
+      contribution: {
+        id: 'preview', slot: 'files.preview', mode: 'replace', key: 'png', label: '图片工具',
+        inline: { kind: 'text', text: '图片信息 {{context.extension}} · {{context.size}}' },
+      },
+    }]);
+    const render = async (props: Partial<ImagePreviewProps>) => {
+      await act(async () => root.render(<PluginUiProvider mobile><Harness {...props} /></PluginUiProvider>));
+    };
+    await render({
+      source: { kind: 'sftp', sessionId: 'private', filePath: '/secret/photo.png' },
+      fileName: 'photo.PNG', fileSize: 1024,
+    });
+    expect(document.body.textContent).toContain('图片信息 png · 1024');
+    expect(document.querySelector('img')).toBeNull();
+    const toggle = document.querySelector<HTMLButtonElement>('button[aria-pressed="false"]')!;
+    await act(async () => toggle.click());
+    expect(image().getAttribute('src')).toBe('asset:/previews/remote.png');
+    await loadImage();
+    await click('旋转');
+    expect(image().style.transform).toContain('rotate(90deg)');
+    await render({ source: localSource });
+    expect(image().getAttribute('src')).toBe('blob:photo');
+    expect(document.body.textContent).not.toContain('文件助手');
+    expect(native.preview).toHaveBeenCalledOnce();
+    expect(native.cleanup).toHaveBeenCalledWith('/previews/remote.png');
+  });
+
   it('本地图片等待解码后可缩放、旋转、复位，未知大小不显示为零', async () => {
     await renderViewer();
     const dialog = document.querySelector('[role="dialog"]')!;

@@ -3,6 +3,8 @@ import { act, useState } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { ImagePreviewProps } from '@/lib/imagePreview';
+import { PluginUiProvider } from '@/components/plugins/PluginUiProvider';
+import * as localPlugins from '@/lib/localPlugins';
 import ImagePreviewModal from './ImagePreviewModal';
 
 const native = vi.hoisted(() => ({
@@ -139,6 +141,54 @@ afterEach(() => {
 });
 
 describe('ImagePreviewModal 共享预览', () => {
+  it('SFTP 插件可以包裹画布，输入框与插件弹窗不触发图片快捷键或把预览一并关闭', async () => {
+    native.read.mockResolvedValue({ localPath: 'preview/remote.png' });
+    vi.spyOn(localPlugins, 'listPluginUi').mockResolvedValue([{
+      pluginId: 'example.files', pluginName: '文件助手', revision: 'r1',
+      contribution: {
+        id: 'preview', slot: 'files.preview', mode: 'wrap', key: 'png', label: '图片工具',
+        inline: { kind: 'stack', children: [
+          { kind: 'content' },
+          { kind: 'input', id: 'tag', label: '标记' },
+          { kind: 'open', label: '查看信息' },
+        ] },
+        view: { kind: 'text', text: '图片 {{context.extension}} · {{context.size}}' },
+      },
+    }]);
+    const onClose = vi.fn();
+    await act(async () => root.render(
+      <PluginUiProvider mobile={false}>
+        <Harness options={{
+          source: { kind: 'sftp', sessionId: 'private-session', filePath: '/private/file.png' },
+          fileName: 'file.PNG', fileSize: 1024,
+        }} onClose={onClose} />
+      </PluginUiProvider>,
+    ));
+    await decoded();
+    const input = document.querySelector<HTMLInputElement>('input[aria-label="标记"]')!;
+    input.focus();
+    await key('r');
+    expect(image().style.transform).toContain('rotate(0deg)');
+    document.querySelector<HTMLElement>('[aria-label="图片预览"]')!.focus();
+    await key('r');
+    expect(image().style.transform).toContain('rotate(90deg)');
+    const open = [...document.querySelectorAll('button')].find((b) => b.textContent === '查看信息')!;
+    await act(async () => {
+      open.click();
+      await import('@/components/plugins/DesktopPluginShell');
+    });
+    const shell = document.querySelector('[data-plugin-ui-shell="true"]')!;
+    expect(shell.textContent).toContain('图片 png · 1024');
+    expect(shell.textContent).not.toContain('private');
+    expect(shell.contains(document.activeElement)).toBe(true);
+    await key('Escape');
+    await act(async () => vi.advanceTimersByTime(450));
+    expect(document.querySelector('[data-plugin-ui-shell="true"]')).toBeNull();
+    expect(image()).toBeTruthy();
+    expect(onClose).not.toHaveBeenCalled();
+    expect(native.cleanup).not.toHaveBeenCalled();
+  });
+
   it('本地图片无需 SSH，解码完成后使用原有适应、旋转、翻转和快捷键', async () => {
     await renderPreview();
     expect(native.read).not.toHaveBeenCalled();

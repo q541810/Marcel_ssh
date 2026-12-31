@@ -46,6 +46,7 @@ import {
 import { decideOpen, type OpenIntent } from '@/lib/sftpFileOpen';
 import { openLinuxFile } from './openLinuxFile';
 import FileEntryRows, { type FileEntryRowsHandle } from '@/components/sftp/FileEntryRows';
+import { SftpPluginMenu } from '@/components/sftp/SftpPluginSlots';
 import { cdInTerminal } from '@/stores/fileNav';
 import { useFileNavStore } from '@/stores/fileNavStore';
 import { useConnectionStore } from '@/stores/connectionStore';
@@ -1313,6 +1314,12 @@ export default function MobileFilesHost({
           {/* 单选一个条目时补上单项操作（对齐桌面右键菜单的压缩为 / 重命名）。 */}
           {soleSelected && (
             <>
+              <SftpPluginMenu
+                entry={soleSelected}
+                variant="selection"
+                onClose={exitSelectMode}
+                onMore={() => showActions(soleSelected)}
+              />
               {fileActions(soleSelected).map(({ label, run, disabled }) => (
                 <button
                   key={label}
@@ -1416,6 +1423,7 @@ export default function MobileFilesHost({
       >
         {actionEntry && (
           <div className="flex flex-col gap-2 px-4 pb-4">
+            <SftpPluginMenu key={actionEntry.name} entry={actionEntry} variant="sheet" onClose={() => setActionOpen(false)} />
             {actionDecision?.kind === 'refuse' ? (
               <p className="px-1 text-meta text-fg-secondary">{actionDecision.message}</p>
             ) : (

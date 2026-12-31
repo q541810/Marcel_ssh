@@ -1,4 +1,4 @@
-import { useEffect, useRef } from 'react';
+import { useEffect, useLayoutEffect, useRef } from 'react';
 import { createPortal } from 'react-dom';
 import { MENU_EDGE_GAP, useMenuViewportFit } from '@/hooks/useMenuViewportFit';
 
@@ -20,16 +20,31 @@ interface ContextMenuProps {
    * 不用估算，展开动画也从下边缘出发（朝上弹出的菜单从上边缘缩放，会像是飘开的）。
    */
   anchor?: 'below' | 'above';
+  /** 接管键盘输入。收起时若焦点仍在菜单内，就交回触发位置。 */
+  takeFocus?: boolean;
   items: ContextMenuItem[];
   onClose: () => void;
 }
 
-export default function ContextMenu({ x, y, anchor = 'below', items, onClose }: ContextMenuProps) {
+export default function ContextMenu({ x, y, anchor = 'below', items, onClose, takeFocus }: ContextMenuProps) {
   const menuRef = useRef<HTMLDivElement>(null);
   const menuBounds = { maxHeight: window.innerHeight - MENU_EDGE_GAP * 2, overflowY: 'auto' as const };
 
   // 菜单项多时（目录树右键有十来项）靠近窗口下/右缘会被裁掉：整张菜单收进屏内（见 hook 注释）。
   useMenuViewportFit(menuRef, x, y, { anchor });
+
+  useLayoutEffect(() => {
+    const menu = menuRef.current;
+    if (!takeFocus || !menu) return;
+    // 终端会把焦点所在输入框的 Esc 等按键直接发给主机，不能等冒泡到 window 再拦。
+    const previous = document.activeElement;
+    menu.focus({ preventScroll: true });
+    return () => {
+      if (previous instanceof HTMLElement && previous.isConnected && menu.contains(document.activeElement)) {
+        previous.focus({ preventScroll: true });
+      }
+    };
+  }, [takeFocus, x, y]);
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
@@ -53,6 +68,13 @@ export default function ContextMenu({ x, y, anchor = 'below', items, onClose }: 
     <div
       ref={menuRef}
       role="menu"
+      tabIndex={takeFocus ? -1 : undefined}
+      onKeyDown={takeFocus ? (event) => {
+        if (event.key !== 'Escape') return;
+        event.preventDefault();
+        event.stopPropagation();
+        onClose();
+      } : undefined}
       // overflow-hidden 且容器不留上下内边距：悬停高亮是铺满整行的方块，留着内边距它既碰不到
       // 菜单边缘（上下各空一截），方角又会戳出圆角轮廓；改成由菜单自己裁切，高亮就铺到边、
       // 角被圆角裁掉。首项/末项用自己的 pt/pb 补回这段间距（见下），文字位置不变。

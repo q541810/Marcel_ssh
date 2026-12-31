@@ -7,6 +7,8 @@
  */
 
 import { joinRemotePath, normalizeRemotePath } from '@/lib/fileTreeModel';
+import { getFileExtension } from '@/lib/sftp-helpers';
+import type { UiContext } from '@/lib/pluginUi';
 import type { SftpFileEntry } from '@/lib/types';
 
 export interface FileTarget {
@@ -60,5 +62,16 @@ export function isSameOrUnder(a: string, b: string): boolean {
 /** 在终端中打开某目标：目录进它自己，文件进它所在目录。 */
 export function terminalDirOf(target: Pick<FileTarget, 'path' | 'isDir'>): string {
   return target.isDir ? normalizeRemotePath(target.path) : parentDir(target.path);
+}
+
+/** 菜单和预览只给出同一份文件信息。不能直接传条目，单点开头的隐藏文件也不能把整个名字当扩展名。 */
+export function filePluginInfo(name: string, isDirectory: boolean, size?: number) {
+  const fileName = name.slice(Math.max(name.lastIndexOf('/'), name.lastIndexOf('\\')) + 1);
+  const suffix = !isDirectory && fileName.lastIndexOf('.') > 0 ? getFileExtension(fileName).slice(1) : '';
+  const extension = /[\p{Cc}\p{Cf}]/u.test(suffix) ? '' : suffix;
+  const context: UiContext = !isDirectory && size !== undefined && Number.isFinite(size) && size >= 0
+    ? { extension, isDirectory, size }
+    : { extension, isDirectory };
+  return { slotKey: isDirectory ? 'folder' : extension, context };
 }
 

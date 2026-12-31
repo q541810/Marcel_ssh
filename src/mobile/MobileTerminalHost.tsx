@@ -176,6 +176,7 @@ export default function MobileTerminalHost({ visible = true }: { visible?: boole
       {!showList && (
         <MobileSessionHeader
           session={activeSession}
+          visible={visible}
           onDisconnect={close}
           onReconnect={handleReconnect}
         />

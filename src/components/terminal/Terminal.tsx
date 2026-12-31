@@ -12,6 +12,7 @@ import { systemPanelKey } from './useSystemPanelSnapshot';
 import PortForwardPanel from './PortForwardPanel';
 import FileManagerPanel from '../sftp/FileManagerPanel';
 import BottomTabBar from './BottomTabBar';
+import TerminalPluginMenu from './TerminalPluginMenu';
 import PasteConfirmDialog from './PasteConfirmDialog';
 import { useClipboardHandler } from '@/hooks/useClipboardHandler';
 import { useTerminalBottomPanel } from './useTerminalBottomPanel';
@@ -321,6 +322,7 @@ export default function Terminal() {
 
       {hasSessions && activeSessionId && activeSession?.status === 'connected' && !isDebugSession(activeSessionId) && (
         <div className="flex flex-col flex-shrink-0">
+          <TerminalPluginMenu surface={wrapperRef} session={activeSession} />
           <div
             ref={panelRef}
             style={{

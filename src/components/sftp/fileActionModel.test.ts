@@ -1,12 +1,39 @@
 import { describe, expect, it } from 'vitest';
 import {
   baseName,
+  filePluginInfo,
   isSameOrUnder,
   parentDir,
   targetFromEntry,
   targetFromTreePath,
   terminalDirOf,
 } from './fileActionModel';
+
+describe('文件插件可见范围', () => {
+  it('使用最后一段小写扩展名，保留零字节，不包含原始名称或路径', () => {
+    expect(filePluginInfo('/home/user/私密.备份.GZ', false, 0)).toEqual({
+      slotKey: 'gz',
+      context: { extension: 'gz', isDirectory: false, size: 0 },
+    });
+  });
+
+  it.each(['README', '.env', '/home/.config/.access', 'private.key/secret', 'only.', 'log.a\nb'])(
+    '隐藏项或无有效扩展名的 %s 不把名字当文件类型',
+    (name) => {
+      expect(filePluginInfo(name, false, Number.NaN)).toEqual({
+        slotKey: '',
+        context: { extension: '', isDirectory: false },
+      });
+    },
+  );
+
+  it('目录统一用 folder 键，忽略可能含后缀的目录名和目录自身大小', () => {
+    expect(filePluginInfo('client.private', true, 4096)).toEqual({
+      slotKey: 'folder',
+      context: { extension: '', isDirectory: true },
+    });
+  });
+});
 
 describe('fileActionModel 路径构造', () => {
   it('parentDir / baseName', () => {

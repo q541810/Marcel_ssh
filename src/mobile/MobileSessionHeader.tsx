@@ -17,17 +17,21 @@ import {
 } from './sessionUi';
 
 import MobileSessionSwitcher from './MobileSessionSwitcher';
+import MobileTerminalPluginMenu from './MobileTerminalPluginMenu';
+import { isDebugSession } from '@/lib/debugServer';
 import { useLinuxReconnectIssue, useLinuxStore } from '@/stores/linuxStore';
 import { useMobileSessions } from './mobileSessions';
 
 interface MobileSessionHeaderProps {
   session: Session | null;
+  visible?: boolean;
   onDisconnect: (sessionId: string) => void;
   onReconnect: (sessionId: string) => void;
 }
 
 export default function MobileSessionHeader({
   session,
+  visible = true,
   onDisconnect,
   onReconnect,
 }: MobileSessionHeaderProps) {
@@ -81,6 +85,13 @@ export default function MobileSessionHeader({
         </span>
       </MobileSessionSwitcher>
       <span className="mono-phone-art"><Ridge /></span>
+
+      {visible && (
+        <MobileTerminalPluginMenu
+          key={session.id}
+          connected={session.status === 'connected' && !isDebugSession(session.id)}
+        />
+      )}
 
       {session.linuxId && (
         <button

@@ -1,4 +1,5 @@
 import { BOTTOM_TABS } from '@/lib/constants';
+import TerminalPluginToolbar from './TerminalPluginToolbar';
 
 interface BottomTabBarProps {
   activeTab: string | null;
@@ -30,6 +31,7 @@ export default function BottomTabBar({ activeTab, onTabChange }: BottomTabBarPro
           </button>
         );
       })}
+      <TerminalPluginToolbar />
     </div>
   );
 }

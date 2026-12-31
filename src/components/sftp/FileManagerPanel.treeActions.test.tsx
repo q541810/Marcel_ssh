@@ -2,6 +2,8 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
+import { PluginUiProvider } from '@/components/plugins/PluginUiProvider';
+import * as localPlugins from '@/lib/localPlugins';
 
 (globalThis as Record<string, unknown>).IS_REACT_ACT_ENVIRONMENT = true;
 (globalThis as Record<string, unknown>).ResizeObserver = class {
@@ -147,11 +149,82 @@ beforeEach(() => {
 
 afterEach(() => {
   act(() => root.unmount());
+  vi.restoreAllMocks();
   container.remove();
   document.body.innerHTML = '';
 });
 
 describe('桌面目录树：右键菜单与共享动作', () => {
+  it('按单项类型开放文件和目录操作，信息卡只使用大小与扩展名，停用后原菜单可用', async () => {
+    const owner = { pluginId: 'example.files', pluginName: '文件助手', revision: 'r1' };
+    const list = vi.spyOn(localPlugins, 'listPluginUi').mockResolvedValue([
+      { ...owner, contribution: {
+        id: 'folder', slot: 'files.menu', key: 'folder', label: '目录操作',
+        view: { kind: 'text', text: '目录 {{context.isDirectory}}' },
+      } },
+      { ...owner, contribution: {
+        id: 'zip', slot: 'files.menu', key: 'zip', label: '传输助手',
+        view: { kind: 'text', text: '待传 {{context.size}} 字节' },
+      } },
+      { ...owner, contribution: {
+        id: 'estimate', slot: 'files.preview', key: 'zip', label: '传输估算', mode: 'wrap',
+        inline: { kind: 'stack', children: [
+          { kind: 'content' },
+          { kind: 'button', label: '计算用时', action: 'estimate' },
+        ] },
+      } },
+    ]);
+    const run = vi.spyOn(localPlugins, 'runPluginUi').mockResolvedValue({ output: '一秒', memoryBytes: 0, elapsedMs: 1 });
+    const archive = { ...dir('private.ZIP'), is_dir: false, is_file: true, size: 1024 };
+    mocks.sftpListDir.mockResolvedValue([dir('etc'), archive, { ...archive, name: 'second.zip', size: 99 }]);
+    await act(async () => {
+      root.render(
+        <PluginUiProvider mobile={false}>
+          <FileManagerPanel sessionId="private-session" connectionKey="private-host" />
+        </PluginUiProvider>,
+      );
+    });
+    await rightClick('/etc');
+    expect(menuLabels().join('')).toContain('目录操作插件 · 文件助手');
+    expect(menuLabels().join('')).not.toContain('传输助手');
+    const archiveRow = container.querySelector<HTMLElement>('[data-file-name="private.ZIP"]')!;
+    await act(async () => {
+      archiveRow.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true }));
+    });
+    const menu = document.querySelector<HTMLElement>('[data-sftp-plugin-preview]')!.parentElement!;
+    expect(menu.textContent).toContain('.zip · 1.0 KB');
+    expect(menu.textContent).toContain('传输助手');
+    expect(menu.textContent).not.toContain('目录操作');
+    expect(run).not.toHaveBeenCalled();
+    const clickAction = async (label: string) => {
+      const button = [...menu.querySelectorAll('button')].find((b) => b.textContent?.includes(label))!;
+      await act(async () => button.click());
+    };
+    await clickAction('计算用时');
+    expect(run).toHaveBeenCalledOnce();
+    expect(JSON.parse(run.mock.calls[0][2])).toEqual({
+      context: { extension: 'zip', isDirectory: false, size: 1024 }, values: {},
+    });
+    expect(menu.textContent).toContain('一秒');
+    const second = container.querySelector<HTMLElement>('[data-file-name="second.zip"]')!;
+    await act(async () => {
+      second.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true }));
+    });
+    expect(menu.textContent).toContain('.zip · 99 B');
+    expect(menu.textContent).not.toContain('一秒');
+    list.mockResolvedValue([]);
+    await act(async () => localPlugins.publishPluginList([]));
+    expect(menu.textContent).not.toContain('传输助手');
+    expect(menu.querySelector('[data-sftp-plugin-preview]')).toBeNull();
+    expect(menu.textContent).toContain('解压');
+    await act(async () => {
+      document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+    });
+    expect(menu.isConnected).toBe(false);
+    expect(mocks.sftpRemove).not.toHaveBeenCalled();
+    expect(mocks.sftpWriteFile).not.toHaveBeenCalled();
+  });
+
   it('树和右表首次进入同一路径只列一次；主动刷新会重新请求', async () => {
     await mount();
     expect(mocks.sftpListDir.mock.calls).toEqual([['sess-1', '/']]);
