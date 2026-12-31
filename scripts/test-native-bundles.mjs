@@ -16,6 +16,12 @@ for (const platform of ['windows', 'android']) {
   assert.equal(hasModule('mobile/App.tsx'), mobile, platform + ' 手机入口');
   assert.ok(hasModule('components/settings/PluginSection.tsx'), platform + ' 缺少本机插件入口');
   assert.ok(hasModule('lib/localPlugins.ts'), platform + ' 缺少本机插件调用');
+  assert.ok(hasModule('components/plugins/PluginUiProvider.tsx'), platform + ' 缺少界面扩展管理器');
+  assert.ok(hasModule('components/plugins/PluginWebPage.tsx'), platform + ' 缺少插件自定义页面');
+  assert.equal(hasModule('components/plugins/DesktopPluginShell.tsx'), !mobile, platform + ' 桌面插件页面外壳');
+  assert.equal(hasModule('components/plugins/DesktopPluginFloat.tsx'), !mobile, platform + ' 桌面插件浮动入口');
+  assert.equal(hasModule('mobile/MobilePluginShell.tsx'), mobile, platform + ' 手机插件页面外壳');
+  assert.ok(names.some((name) => name.includes('pluginUiScript.worker')), platform + ' 缺少插件脚本运行线程');
   assert.ok(hasModule('components/agent/PluginApproval.tsx'), platform + ' 缺少插件审批');
   assert.ok(hasModule('components/agent/PluginArtifacts.tsx'), platform + ' 缺少插件附件展示');
   assert.ok(hasModule('components/settings/PluginArtifactManager.tsx'), platform + ' 缺少本机附件管理');

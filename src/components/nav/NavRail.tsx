@@ -1,5 +1,8 @@
 import { useState, useMemo, useRef, useEffect, type ReactNode } from 'react';
-import { HelpCircle, ArrowUpDown } from 'lucide-react';
+import { HelpCircle, ArrowUpDown, Blocks, Puzzle } from 'lucide-react';
+import { PluginWorkbench } from '@/components/plugins/PluginWorkbench';
+import { stopPluginNavigationKey, usePluginWorkbench } from '@/components/plugins/usePluginWorkbench';
+import Modal from '@/components/ui/Modal';
 import HelpModal from '../HelpModal';
 import TransferQueue from '../sftp/TransferQueue';
 import { useViewStore, byNavGroup } from '@/stores/viewStore';
@@ -18,6 +21,7 @@ interface Props {
 
 function NavButton({
   title,
+  pluginLabel,
   icon,
   active,
   onClick,
@@ -26,6 +30,7 @@ function NavButton({
   buttonRef,
 }: {
   title: string;
+  pluginLabel?: string;
   icon: ReactNode;
   active: boolean;
   onClick: () => void;
@@ -37,13 +42,17 @@ function NavButton({
     <button
       ref={buttonRef}
       onClick={onClick}
+      data-plugin-ui-inline={pluginLabel ? true : undefined}
+      onKeyDown={pluginLabel ? stopPluginNavigationKey : undefined}
       title={title}
       aria-label={title}
       aria-pressed={active}
       className="relative focus-ring"
     >
       {icon}
-      <span className="mono-nav-name">{title === '自定义 MCP' ? 'MCP' : title.split('（')[0]}</span>
+      <span className="mono-nav-name">
+        {pluginLabel ?? (title === '自定义 MCP' ? 'MCP' : title.split('（')[0])}
+      </span>
       {badge !== undefined && badge > 0 && (
         <span
           key={badge}
@@ -60,6 +69,12 @@ function NavButton({
 
 export default function NavRail({ activeId, onChange }: Props) {
   const [helpOpen, setHelpOpen] = useState(false);
+  const workbench = usePluginWorkbench();
+  const workbenchBtnRef = useRef<HTMLButtonElement>(null);
+  const closeWorkbench = () => {
+    workbench.close();
+    workbenchBtnRef.current?.focus({ preventScroll: true });
+  };
   const providers = useViewStore((s) => s.providers);
   const topItems = useMemo(() => byNavGroup(providers, 'top'), [providers]);
   const bottomItems = useMemo(() => byNavGroup(providers, 'bottom'), [providers]);
@@ -93,6 +108,16 @@ export default function NavRail({ activeId, onChange }: Props) {
         ))}
       </div>
       <div>
+        {workbench.available && (
+          <NavButton
+            title="插件工作台"
+            pluginLabel="插件"
+            icon={<Blocks className="h-5 w-5" />}
+            active={workbench.open}
+            buttonRef={workbenchBtnRef}
+            onClick={workbench.show}
+          />
+        )}
         <NavButton
           title="帮助"
           icon={<HelpCircle className="w-5 h-5" />}
@@ -117,7 +142,22 @@ export default function NavRail({ activeId, onChange }: Props) {
             onClick={() => onChange(p.id)}
           />
         ))}
+        {workbench.sidebar.map((entry) => (
+          <NavButton
+            key={entry.id}
+            title={`${entry.label}（${entry.pluginName} · ${entry.pluginId}）`}
+            pluginLabel={entry.label}
+            icon={<Puzzle className="h-5 w-5" />}
+            active={false}
+            onClick={entry.open}
+          />
+        ))}
       </div>
+      {workbench.available && (
+        <Modal title="插件工作台" open={workbench.open} onClose={closeWorkbench}>
+          <PluginWorkbench groups={workbench.groups} onClose={closeWorkbench} />
+        </Modal>
+      )}
       <HelpModal open={helpOpen} onClose={() => setHelpOpen(false)} />
       <TransferQueue open={transferOpen} onClose={() => setTransferOpen(false)} />
     </nav>

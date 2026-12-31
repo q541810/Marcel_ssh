@@ -84,6 +84,12 @@ export default function ApprovalDialog({
   const handleKeyDown = useCallback(
     (e: KeyboardEvent) => {
       if (!open) return;
+      // 插件工作台和自定义页面通过 portal 盖在审批之上。搜索、表单或标题栏的
+      // 按键不能顺便批准后台命令。非模态侧栏只让出自己焦点内的按键。
+      if ((e.key === 'Enter' || e.key === 'Escape') && (
+        (e.target instanceof Element && e.target.closest('[data-plugin-ui-shell], [data-plugin-ui-inline]')) ||
+        document.querySelector('[data-plugin-ui-workbench], [data-plugin-ui-shell] [aria-modal="true"]')
+      )) return;
       // 只有焦点在**这个弹窗自己的**理由输入框里时，键盘才交给它
       // （Enter = 拒绝并提交理由、Esc = 收起）。不能放宽到「任何 input」：
       // 这个监听器挂在 document 上，一旦放宽，用户刚在别处输入框打完字时

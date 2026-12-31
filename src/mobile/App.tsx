@@ -4,6 +4,8 @@ import { useSettingsStore } from '@/stores/settingsStore';
 import { useUiTheme } from '@/hooks/useUiTheme';
 import { useUiFont } from '@/hooks/useUiFont';
 import MobileTabBar from './MobileTabBar';
+import MobilePluginBar from './MobilePluginBar';
+import MobilePluginFloat from './MobilePluginFloat';
 import MobileTerminalHost from './MobileTerminalHost';
 import { watchLinux } from '@/stores/linuxStore';
 import { MobileLinuxSheet } from './MobileLinuxManager';
@@ -267,7 +269,7 @@ export default function MobileApp() {
       style={{
         paddingLeft: 'env(safe-area-inset-left, 0px)',
         paddingRight: 'env(safe-area-inset-right, 0px)',
-        // 内容区底边 = max(低栏, 键盘)，键盘盖住低栏而不是把它顶起来。
+        // 内容区底边由 mono-glass.css 汇总实测低栏、键盘及正在输入的插件栏。
         // 低栏高度优先用实测值；首帧（还没量到）用同构算式兜底：3.4375rem
         // = 1px 上边框 + 54px 按钮实测高度，比 min-h-12 的 3rem 多出 7px。
         ['--tab-bar-height' as string]:
@@ -278,10 +280,7 @@ export default function MobileApp() {
       <main
         data-back-peek
         className="absolute inset-x-0 top-0 overflow-hidden"
-        style={{
-          bottom:
-            'max(var(--tab-bar-height), var(--ime-bottom, 0px))',
-        }}
+        style={{ bottom: 'var(--mobile-content-bottom)' }}
       >
         <div
           className={`absolute inset-0 ${panelVisibilityClass(activeTab === 'terminal')}`}
@@ -316,8 +315,10 @@ export default function MobileApp() {
 
       </main>
       <div ref={tabBarRef} className="mono-nav-base absolute inset-x-0 bottom-0">
+        <MobilePluginBar />
         <MobileTabBar activeTab={activeTab} onTabChange={setActiveTab} />
       </div>
+      {!showOnboarding && <MobilePluginFloat />}
 
       {!showOnboarding && <MobileUpdateToast />}
       <FileNavToast mobile />

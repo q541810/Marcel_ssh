@@ -1,4 +1,6 @@
 import Toggle from '@/components/ui/Toggle';
+import type { UiContribution } from '@/lib/pluginUi';
+import { formatPluginShortcut } from '@/lib/pluginUiShortcuts';
 import {
   ACCOUNT_USE,
   FILES_READ,
@@ -16,6 +18,7 @@ import {
   type ProviderKind,
 } from '@/lib/localPlugins';
 import { PluginAccountDisclosure, PluginModelDisclosure, RouteDisclosure } from './PluginModelDisclosure';
+import { uiActions, uiPlatforms, uiPosition, type pluginUiPermissions } from './pluginUiPermissions';
 
 const providerAccess: Record<ProviderKind, string> = {
   memory: '可向 Agent 提供记忆内容，处理查询和新增、修改、删除记忆的请求。内置记忆不会自动导入。',
@@ -98,13 +101,54 @@ function permissionInfo(manifest: PluginManifest, id: string) {
   };
 }
 
+function UiDisclosure({ item, manifest, platform }: {
+  item: UiContribution;
+  manifest: PluginManifest;
+  platform: string;
+}) {
+  const actions = uiActions(item, manifest);
+  const mobile = platform === 'android' || platform === 'ios';
+  const replaces = item.mode === 'replace';
+  return (
+    <div className="space-y-0.5 text-meta text-fg-secondary">
+      <p>
+        {uiPlatforms(item.platforms ?? manifest.platforms)}
+        {' · '}{replaces ? '优先级' : '顺序'} {item.order ?? 0}
+        {' · '}<bdi>{item.id}</bdi>
+      </p>
+      {item.shortcut && (
+        <p>
+          {mobile ? '桌面快捷键' : '快捷键'}{' '}
+          <kbd>{formatPluginShortcut(item.shortcut, platform)}</kbd>
+        </p>
+      )}
+      {replaces && (
+        <p className="text-amber-500">
+          {item.slot === 'agent.model.label'
+            ? '插件可改变显示的模型名称。请在选择菜单中确认实际模型。'
+            : '原内容可能被隐藏。多个插件替换同一位置时，优先级高的生效。'}
+        </p>
+      )}
+      {item.mode === 'wrap' && <p>保留现有内容，在周围添加插件界面。</p>}
+      {item.web?.script && <p>打开页面时运行插件脚本，可处理页面输入和操作结果。</p>}
+      {actions.length > 0 && (
+        <p>可点击运行 {actions.map(({ value, label }) => <bdi key={value}>「{label}」</bdi>)}</p>
+      )}
+    </div>
+  );
+}
+
 export function PluginPermissions({
   manifest,
   grants,
+  platform,
+  ui,
   onChange,
 }: {
   manifest: PluginManifest;
   grants: string[];
+  platform: string;
+  ui: ReturnType<typeof pluginUiPermissions>;
   onChange: (grants: string[]) => void;
 }) {
   const { required, optional } = manifest.permissions;
@@ -134,8 +178,21 @@ export function PluginPermissions({
           Agent 可按当前审批规则调用已授权的工具。插件会收到调用参数，可能包含对话内容。
         </p>
       )}
+      {ui.size > 0 && (
+        <p className="text-meta text-fg-secondary">
+          插件可按位置获得模型名、工具名、文件类型等信息。界面授权不提供消息原文或文件内容。
+          请勿在插件页面输入密码或密钥。
+          {manifest.ui?.some(({ shortcut }) => shortcut) && '桌面快捷键冲突时可通过原入口打开。'}
+          {manifest.ui?.some(({ slot }) => slot.startsWith('plugin:')) &&
+            '其他插件内的入口仅在对应插件提供该位置时出现。'}
+        </p>
+      )}
       {[...required, ...optional].map((id) => {
-        const info = permissionInfo(manifest, id);
+        const entry = ui.get(id);
+        const info = entry ? {
+          label: `界面 · ${uiPosition(entry.item)} · ${entry.item.label}`,
+          detail: <UiDisclosure item={entry.item} manifest={manifest} platform={platform} />,
+        } : permissionInfo(manifest, id);
         const mandatory = required.includes(id);
         return (
           <div key={id} className="space-y-1">
@@ -144,7 +201,9 @@ export function PluginPermissions({
                 <span dir="auto">{info?.label ?? id}</span>
                 {!mandatory && required.length > 0 && <span className="ml-1 whitespace-nowrap text-meta text-fg-secondary">可选</span>}
               </span>
-              {mandatory ? (
+              {entry && !entry.supported ? (
+                <span className="shrink-0 text-meta text-fg-tertiary">本机不支持</span>
+              ) : mandatory ? (
                 <span className="shrink-0 text-meta text-fg-secondary">必需</span>
               ) : info ? (
                 <Toggle

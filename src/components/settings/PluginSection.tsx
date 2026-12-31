@@ -1,7 +1,9 @@
 import { useEffect, useRef, useState } from 'react';
 import { FileUp, RotateCw } from 'lucide-react';
+import { usePluginEntries } from '@/components/plugins/pluginUiRuntime';
 import Button from '@/components/ui/Button';
 import { getErrorMessage } from '@/lib/errors';
+import { pluginPlatform } from '@/lib/pluginUi';
 import {
   activePluginAccount,
   canConfigureServices,
@@ -12,16 +14,20 @@ import {
   listSettingsPlugins,
   MODEL_KEY_UNAVAILABLE,
   pluginAccountIssue,
+  pluginUiServiceState,
   providerLabels,
   publishPluginList,
+  subscribePluginUiActions,
   toolPermission,
   type InstalledPlugin,
+  type ServiceState,
 } from '@/lib/localPlugins';
 import { getSettingsPage } from '@/lib/settingsCatalog';
 import { MobileSettingRow } from '@/mobile/settings/MobileSettingRow';
 import { Card, SettingItem } from './helpers';
 import { PluginDialog, type PluginControls, type PluginView } from './PluginDialog';
 import { PluginProviderPicker } from './PluginProviderPicker';
+import { pluginUiPermissions } from './pluginUiPermissions';
 import { usePluginRequest } from './usePluginRequest';
 
 type Props = PluginControls & {
@@ -32,6 +38,8 @@ type Props = PluginControls & {
 
 /** 桌面搜索会挂载所有设置项来建立索引。只有本段可见才读本机插件清单。 */
 export function PluginSection({ desktop = false, active = true, keepAlive = false, Sheet, Picker }: Props) {
+  const platform = pluginPlatform(!desktop);
+  const pages = usePluginEntries('settings.page');
   const [plugins, setPlugins] = useState<InstalledPlugin[]>([]);
   const [loading, setLoading] = useState(true);
   const [picking, setPicking] = useState(false);
@@ -42,6 +50,8 @@ export function PluginSection({ desktop = false, active = true, keepAlive = fals
   const [session, setSession] = useState<{ id: number; view: PluginView } | null>(null);
   const [open, setOpen] = useState(false);
   const activeRequest = useRef<AbortController | null>(null);
+  const pendingSummaries = useRef(new Map<InstalledPlugin, symbol>());
+  const [summaries, setSummaries] = useState(() => new Map<InstalledPlugin, ServiceState>());
 
   useEffect(() => {
     if (!active) {
@@ -71,6 +81,35 @@ export function PluginSection({ desktop = false, active = true, keepAlive = fals
       });
     return () => token.abort();
   }, [active, refresh]);
+
+  // 只更新发起刷新时的记录。沿用原清单引用，避免重置尚未确认的服务选择或设置草稿。
+  useEffect(() => {
+    const pending = pendingSummaries.current;
+    const watched = new Set(active && !loading ? plugins.filter((item) => item.services) : []);
+    for (const item of pending.keys()) if (!watched.has(item)) pending.delete(item);
+    setSummaries((prev) => prev.size ? new Map([...prev].filter(([item]) => watched.has(item))) : prev);
+    if (!watched.size) return;
+    const signal = activeRequest.current?.signal;
+    return subscribePluginUiActions((target) => {
+      const plugin = plugins.find((item) => item.manifest.id === target.id && item.revision === target.revision);
+      if (!plugin || !watched.has(plugin) || signal?.aborted) return;
+      const request = Symbol();
+      pending.set(plugin, request);
+      const current = () => !signal?.aborted && pending.get(plugin) === request;
+      void pluginUiServiceState(target).then((services) => {
+        if (current()) setSummaries((prev) => new Map(prev).set(plugin, services));
+      }).catch((err) => {
+        if (current()) setError(getErrorMessage(err));
+      }).finally(() => {
+        if (current()) pending.delete(plugin);
+      });
+    });
+  }, [active, loading, plugins]);
+
+  const withSummary = (item: InstalledPlugin) => {
+    const services = summaries.get(item);
+    return services ? { ...item, services } : item;
+  };
 
   const show = (next: PluginView) => {
     inspect.clear();
@@ -172,7 +211,42 @@ export function PluginSection({ desktop = false, active = true, keepAlive = fals
               </p>}
         </div>
       )}
-      {plugins.map((plugin) => {
+      {pages.map((page) => {
+        // 搜索索引也能找到插件页。入口只使用已授权的宿主快照，不解释导入预览中的页面。
+        const label = `插件页面 · ${page.label}`;
+        const description = `${page.pluginName} · ${page.pluginId}`;
+        const launch = (
+          <Button
+            variant="secondary"
+            size={size}
+            className="hit-area"
+            aria-label={`打开${label} · ${description}`}
+            disabled={!active || locked}
+            onClick={page.open}
+          >
+            打开
+          </Button>
+        );
+        return (
+          <div className="min-w-0 wrap-anywhere" key={page.id}>
+            {desktop ? (
+              <SettingItem
+                id={`plugin-page-${page.id}`}
+                sectionId="settings-plugins"
+                label={label}
+                description={description}
+                density="compact"
+              >
+                {launch}
+              </SettingItem>
+            ) : (
+              <MobileSettingRow label={label} description={description} trailing={launch} />
+            )}
+          </div>
+        );
+      })}
+      {plugins.map((original) => {
+        const plugin = withSummary(original);
         const { manifest, enabled, problem } = plugin;
         const configurable = canConfigureServices(plugin);
         const account = configurable && activePluginAccount(plugin);
@@ -180,7 +254,10 @@ export function PluginSection({ desktop = false, active = true, keepAlive = fals
         const tools = manifest.services?.tools;
         const hooks = manifest.services?.hooks;
         const providers = manifest.services?.providers;
-        const authorized = enabled && !problem && !plugin.needsRegrant && !!plugin.services;
+        const ready = enabled && !problem && !plugin.needsRegrant;
+        const authorized = ready && !!plugin.services;
+        const ui = [...pluginUiPermissions(manifest, platform)].filter(([, item]) => item.supported);
+        const uiCount = ready ? ui.filter(([id]) => plugin.grants.includes(id)).length : 0;
         const toolCount = authorized ? tools?.filter((item) => plugin.grants.includes(toolPermission(item))).length : 0;
         const hookCount = authorized ? hooks?.filter((item) => plugin.grants.includes(hookPermission(item))).length : 0;
         return (
@@ -193,6 +270,12 @@ export function PluginSection({ desktop = false, active = true, keepAlive = fals
                 {plugin.needsRegrant ? '待授权' : problem ? '不可用' : enabled ? '已启用' : '已停用'} · <bdi>{manifest.id}</bdi>
               </p>
               {problem && <p className="mt-1 text-meta text-red-500">{problem}</p>}
+              {!!ui.length && (
+                <p className="mt-1 text-meta text-fg-secondary">
+                  界面扩展 · 本机已授权 {uiCount}/{ui.length}
+                  {!uiCount && ready && '，可在「管理」中授权。'}
+                </p>
+              )}
               {!!tools?.length && (
                 <p className="mt-1 text-meta text-fg-secondary">
                   Agent 工具 · 已授权 {toolCount}/{tools.length}
@@ -228,18 +311,18 @@ export function PluginSection({ desktop = false, active = true, keepAlive = fals
                   className="hit-area"
                   size={size}
                   disabled={locked}
-                  onClick={() => show({ kind: 'services', plugin })}
+                  onClick={() => show({ kind: 'services', plugin: original })}
                 >
                   插件设置
                 </Button>
               )}
-              {enabled && !problem && !plugin.needsRegrant && manifest.actions.length > 0 && (
+              {ready && manifest.actions.length > 0 && (
                 <Button
                   variant="secondary"
                   className="hit-area"
                   size={size}
                   disabled={locked}
-                  onClick={() => show({ kind: 'run', plugin })}
+                  onClick={() => show({ kind: 'run', plugin: original })}
                 >
                   试运行
                 </Button>
@@ -249,7 +332,7 @@ export function PluginSection({ desktop = false, active = true, keepAlive = fals
                 className="hit-area"
                 size={size}
                 disabled={locked}
-                onClick={() => show({ kind: 'manage', plugin })}
+                onClick={() => show({ kind: 'manage', plugin: original })}
               >
                 {plugin.needsRegrant ? '重新授权' : !enabled && !problem ? '启用与管理' : '管理'}
               </Button>
@@ -260,6 +343,7 @@ export function PluginSection({ desktop = false, active = true, keepAlive = fals
       <PluginProviderPicker
         Picker={Picker}
         plugins={plugins}
+        withSummary={withSummary}
         active={active && !loading}
         disabled={locked}
         onConflict={onConflict}
@@ -276,7 +360,7 @@ export function PluginSection({ desktop = false, active = true, keepAlive = fals
             sectionId="settings-plugins"
             label="从文件安装"
             description={description}
-            keywords={['本机插件', 'WASM', 'WebAssembly', 'plugin', '授权', '回退', '试运行', '模型插件', '模型密钥', '插件设置', '插件账号', 'OAuth',
+            keywords={['本机插件', 'WASM', 'WebAssembly', 'plugin', '授权', '回退', '试运行', '模型插件', '模型密钥', '插件设置', '插件账号', '界面扩展', '插件页面', 'OAuth',
               'Agent 工具', '服务提供方', '生图', '自动运行', 'Hooks', ...Object.values(providerLabels)]}
             density="compact"
           >
@@ -298,8 +382,11 @@ export function PluginSection({ desktop = false, active = true, keepAlive = fals
           key={session.id}
           Sheet={Sheet}
           Picker={Picker}
+          platform={platform}
           keepAlive={keepAlive}
-          view={session.view}
+          view={session.view.kind === 'install' ? session.view : {
+            ...session.view, plugin: withSummary(session.view.plugin),
+          }}
           open={open}
           onClose={(ran) => {
             setOpen(false);

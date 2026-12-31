@@ -6,6 +6,7 @@ import { getCurrentWindow } from '@tauri-apps/api/window';
 import WindowControls from '@/components/layout/WindowControls';
 import UpdatePill from '@/components/layout/UpdatePill';
 import SyncStatusButton from '@/components/layout/SyncStatusButton';
+import { PluginSlot } from '@/components/plugins/PluginSlot';
 import { useUpdateStore } from '@/stores/updateStore';
 
 interface Props {
@@ -26,12 +27,20 @@ export default function AppHeader({ onToggleSidebar, onToggleDock, dockPanel, cl
   return (
     <header className={`flex items-center justify-between bg-surface-sunken select-none h-8 ${className ?? ''}`}>
       <div
-        className="flex items-center gap-3 px-2 flex-1"
+        className="flex min-w-0 items-center gap-3 px-2 flex-1"
         data-tauri-drag-region
+        onWheel={(event) => {
+          // 鼠标也能翻阅一排状态入口。长表单保留纵向滚动，触控板横滑交给原生滚动。
+          if (event.ctrlKey || event.shiftKey || event.deltaX || !event.deltaY) return;
+          const status = (event.target as HTMLElement).closest<HTMLElement>('.plugin-top-status');
+          if (status && status.scrollHeight <= status.clientHeight && status.scrollWidth > status.clientWidth) {
+            status.scrollLeft += event.deltaY;
+          }
+        }}
         onMouseDown={async (e) => {
           if (e.button !== 0) return;
           const target = e.target as HTMLElement;
-          if (target.closest('button')) return;
+          if (target.closest('button, .plugin-top-status')) return;
           if (!target.closest('[data-tauri-drag-region]')) return;
           const appWindow = getCurrentWindow();
           if (await appWindow.isMaximized()) {
@@ -53,6 +62,10 @@ export default function AppHeader({ onToggleSidebar, onToggleDock, dockPanel, cl
         <MonoSwitch />
         <UpdatePill />
         <div className="flex-1" data-tauri-drag-region />
+        <PluginSlot
+          name="app.status"
+          className="plugin-top-status flex max-h-8 min-w-0 max-w-[30vw] items-start gap-2 overflow-auto overscroll-contain text-meta [scrollbar-width:none] [&>*]:shrink-0"
+        />
         <SyncStatusButton />
         <button
           onClick={onToggleDock}

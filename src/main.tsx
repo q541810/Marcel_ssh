@@ -1,6 +1,7 @@
 import React from 'react';
 import ReactDOM from 'react-dom/client';
 import ErrorBoundary from './components/layout/ErrorBoundary';
+import { PluginUiProvider } from './components/plugins/PluginUiProvider';
 import { collectPlatformHints, getAppPlatform } from './platform';
 import { initUiThemeEarly } from './lib/uiTheme';
 import { initUiFontEarly } from './lib/uiFont';
@@ -40,7 +41,9 @@ async function bootstrap() {
   ReactDOM.createRoot(document.getElementById('root')!).render(
     <React.StrictMode>
       <ErrorBoundary>
-        <RootApp />
+        <PluginUiProvider mobile={platform === 'mobile'}>
+          <RootApp />
+        </PluginUiProvider>
       </ErrorBoundary>
     </React.StrictMode>,
   );

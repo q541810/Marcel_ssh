@@ -11,6 +11,7 @@ import { resetBackHandlers } from '@/lib/backHandler';
 import {
   providerLabels,
   publishPluginList,
+  runPluginUi,
   subscribePluginChanges,
   type InstalledPlugin,
   type ProviderBinding,
@@ -122,6 +123,36 @@ async function choose(kind: ProviderKind, match: string) {
 }
 
 describe('服务提供方', () => {
+  it('界面操作更新本机摘要时保留待确认的服务选择，不重复读取绑定或插件清单', async () => {
+    const contribution = {
+      id: 'page', slot: 'settings.page', label: '便签',
+      view: { kind: 'button', label: '保存', action: 'save' },
+    } as const;
+    const required = ['ui:page'];
+    plugins = [{
+      ...plugin, grants: [...granted, ...required],
+      manifest: {
+        ...plugin.manifest, api: '^2.4', ui: [contribution],
+        permissions: { ...plugin.manifest.permissions, required },
+        actions: [{ id: 'save', name: '保存', op: 5 }],
+      },
+    }];
+    await render(false);
+    await choose('memory', '本机服务');
+    expect(host.textContent).toContain('确认切换');
+    ipc.mockResolvedValueOnce({ output: 'ok' }).mockResolvedValueOnce({ ...plugin.services, hasData: true });
+    await act(async () => {
+      await runPluginUi({
+        pluginId: plugin.manifest.id, pluginName: plugin.manifest.name, revision: plugin.revision, contribution,
+      }, 'save', '', 'draft');
+    });
+    expect(host.textContent).toContain('确认切换');
+    expect(ipc.mock.calls.map(([cmd]) => cmd)).toEqual([
+      'plugin_list', 'plugin_providers', 'plugin_ui_run', 'plugin_ui_service_state',
+    ]);
+    expect(write).not.toHaveBeenCalled();
+  });
+
   it('工具设置切回内置无需读取清单，修订变化取消旧确认，冲突只刷新不自动重试', async () => {
     const conflict = vi.fn();
     const reset = async (revision: string | null, selection: string) => {

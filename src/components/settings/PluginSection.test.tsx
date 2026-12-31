@@ -14,11 +14,14 @@ import { accountPlugin } from '@/lib/modelPlugin.test-fixture';
 import { pluginChannelStatus, useModelPlugins } from '@/lib/useModelPlugins';
 import {
   isModelPluginEnabled,
+  publishPluginList,
+  runPluginUi,
   subscribePluginChanges,
   type InstalledPlugin,
   type PluginManifest,
   type PluginResult,
   type ProviderBinding,
+  type ServiceState,
 } from '@/lib/localPlugins';
 import { PluginSection } from './PluginSection';
 import { SearchRegistryProvider, useSearchRegistry } from './helpers';
@@ -101,6 +104,7 @@ afterEach(() => {
   act(() => root.unmount());
   host.remove();
   resetBackHandlers();
+  vi.unstubAllEnvs();
   vi.unstubAllGlobals();
   vi.resetAllMocks();
 });
@@ -132,6 +136,24 @@ async function render({ mobile = false, active = true, observeModelStatus = fals
         {observeModelStatus && <ModelStatusProbe />}
         <SearchProbe />
       </SearchRegistryProvider>,
+    );
+  });
+}
+
+async function renderPluginPages(mobile: boolean) {
+  const { PluginUiProvider } = await import('@/components/plugins/PluginUiProvider');
+  vi.stubEnv('TAURI_ENV_PLATFORM', mobile ? 'android' : 'windows');
+  await act(async () => {
+    root.render(
+      <PluginUiProvider mobile={mobile}>
+        <SearchRegistryProvider>
+          <PluginSection
+            desktop={!mobile}
+            Sheet={mobile ? MobileSheet : Modal}
+            Picker={mobile ? MobileSelect : Select}
+          />
+        </SearchRegistryProvider>
+      </PluginUiProvider>,
     );
   });
 }
@@ -182,6 +204,192 @@ function deferred<T>() {
 }
 
 describe('本机插件设置', () => {
+  it.each([false, true])('界面扩展分设备、分入口授权，清单预览不打开页面或运行操作（手机 %s）', async (mobile) => {
+    vi.stubEnv('TAURI_ENV_PLATFORM', mobile ? 'android' : 'windows');
+    const next: PluginManifest = {
+      ...manifest, api: '^2.4',
+      permissions: {
+        required: ['ui:account'],
+        optional: ['ui:mobile', 'ui:desktop', 'ui:model', 'ui:tools', 'ui:extra'],
+      },
+      ui: [
+        {
+          id: 'account', slot: 'app.workspace', label: '账号概览', shortcut: 'Mod+Shift+Y',
+          web: { html: '<p>页面正文</p>', script: 'function render(data) { return data.html; }', actions: ['read'] },
+        },
+        {
+          id: 'mobile', slot: 'terminal.menu', label: '手机工具', platforms: ['android'],
+          view: { kind: 'text', text: '仅手机' },
+        },
+        {
+          id: 'desktop', slot: 'terminal.menu', label: '电脑工具', platforms: ['windows'],
+          view: { kind: 'text', text: '仅电脑' },
+        },
+        {
+          id: 'model', slot: 'agent.model.label', label: '模型别名', mode: 'replace', order: 17,
+          inline: { kind: 'text', text: '显示别名' },
+        },
+        {
+          id: 'tools', slot: 'agent.tool.body', key: 'read_file', label: '格式辅助', mode: 'wrap',
+          inline: { kind: 'stack', children: [{ kind: 'content' }, { kind: 'button', label: '查询', action: 'echo' }] },
+        },
+        {
+          id: 'extra', slot: 'plugin:demo.notes:footer', label: '自定义入口',
+          inline: { kind: 'text', text: '扩展说明' },
+        },
+      ],
+    };
+    pick.mockResolvedValueOnce('ui.zip');
+    const grants = ['ui:account', mobile ? 'ui:mobile' : 'ui:desktop'];
+    ipc.mockResolvedValueOnce([])
+      .mockResolvedValueOnce({ manifest: next, digest: plugin.digest, current: null, downgrade: false })
+      .mockResolvedValueOnce({ ...plugin, manifest: next, grants })
+      .mockResolvedValueOnce({ ...plugin, manifest: next, revision: 'r2', grants: ['ui:account'] });
+    await render({ mobile });
+    await click('导入插件');
+    const dialog = document.querySelector('[role=dialog]')!;
+    for (const info of [
+      '运行插件脚本', '可点击运行 「读取信息」', '可点击运行 「回显」', 'Ctrl+Shift+Y',
+      '替换模型选择器名称', '优先级 17', '确认实际模型', '扩展工具卡片内容（read_file）',
+      '插件「demo.notes」中的「footer」', '本机不支持', 'Windows、Android',
+    ]) expect(dialog.textContent).toContain(info);
+    expect(dialog.textContent).not.toContain('页面正文');
+    const toggles = () => [...document.querySelectorAll<HTMLButtonElement>('[role=switch]')];
+    const deviceEntry = () => toggles().find((el) => el.getAttribute('aria-label')?.includes('终端操作菜单'))!;
+    expect(toggles()).toHaveLength(4);
+    expect(toggles().every((el) => el.getAttribute('aria-checked') === 'false')).toBe(true);
+    expect(deviceEntry().getAttribute('aria-label')).toContain(mobile ? '手机工具' : '电脑工具');
+    await act(async () => deviceEntry().click());
+    await click('安装并启用');
+    expect(ipc.mock.calls.map(([cmd]) => cmd)).toEqual(['plugin_list', 'plugin_inspect', 'plugin_install']);
+    expect(ipc).toHaveBeenLastCalledWith('plugin_install', expect.objectContaining({ grants }));
+    expect(host.textContent).toContain('界面扩展 · 本机已授权 2/5');
+    await click('管理');
+    expect(deviceEntry().getAttribute('aria-checked')).toBe('true');
+    await act(async () => deviceEntry().click());
+    await click('保存权限');
+    expect(ipc).toHaveBeenLastCalledWith('plugin_change', expect.objectContaining({
+      id: manifest.id, revision: 'r1', grants: ['ui:account'], change: 'enable',
+    }));
+    expect(host.textContent).toContain('界面扩展 · 本机已授权 1/5');
+  });
+
+  it.each([false, true])('设置页由已授权快照打开，插件停用后入口和已开页面都退出（手机 %s）', async (mobile) => {
+    const next: PluginManifest = {
+      ...manifest, api: '^2.4', actions: [],
+      permissions: { required: ['ui:page'], optional: [] },
+      ui: [{ id: 'page', slot: 'settings.page', label: '阅读偏好', view: { kind: 'text', text: '作者提供的设置' } }],
+    };
+    const current = { ...plugin, manifest: next, grants: ['ui:page'] };
+    let enabled = true;
+    ipc.mockImplementation(async (command) => {
+      if (command === 'plugin_list') return [current];
+      if (command === 'plugin_ui_list') return enabled ? [{
+        pluginId: next.id, pluginName: next.name, revision: current.revision, contribution: next.ui![0],
+      }] : [];
+      throw new Error('意外调用 ' + command);
+    });
+    await renderPluginPages(mobile);
+    expect(host.textContent).toContain('插件页面 · 阅读偏好');
+    expect(document.body.textContent).not.toContain('作者提供的设置');
+    await click('打开');
+    await act(async () => { await vi.dynamicImportSettled(); });
+    expect(document.querySelector('[data-plugin-ui-shell]')?.textContent).toContain('作者提供的设置');
+    await act(async () => {
+      enabled = false;
+      publishPluginList([{ ...current, enabled, grants: [] }]);
+    });
+    expect(host.textContent).not.toContain('插件页面 · 阅读偏好');
+    expect(document.body.textContent).not.toContain('作者提供的设置');
+  });
+
+  it.each([false, true])('插件页首次写入后直接打开插件设置即可清除数据，不重读全局清单（手机 %s）', async (mobile) => {
+    const next: PluginManifest = {
+      ...manifest, api: '^2.4', permissions: { required: ['ui:page', 'storage.local'], optional: [] },
+      services: { routes: [], settings: [] },
+      ui: [{
+        id: 'page', slot: 'settings.page', label: '便签', presentation: 'page',
+        view: { kind: 'button', label: '写入便签', action: 'echo' },
+      }],
+    };
+    const current: InstalledPlugin = {
+      ...plugin, manifest: next, grants: next.permissions.required,
+      services: { accounts: [], activeAccount: null, settings: {}, hasData: false },
+    };
+    ipc.mockImplementation(async (command) => {
+      if (command === 'plugin_list') return [current];
+      if (command === 'plugin_ui_list') return [{
+        pluginId: next.id, pluginName: next.name, revision: current.revision, contribution: next.ui![0],
+      }];
+      if (command === 'plugin_ui_run') return { output: '已写入', elapsedMs: 1, memoryBytes: 100 };
+      if (command === 'plugin_ui_service_state') return { ...current.services, hasData: true };
+      throw new Error('意外调用 ' + command);
+    });
+    await renderPluginPages(mobile);
+    await click('打开');
+    await act(async () => { await vi.dynamicImportSettled(); });
+    await click('写入便签');
+    expect(ipc).toHaveBeenLastCalledWith('plugin_ui_service_state', { id: next.id, revision: current.revision });
+    const dismiss = document.querySelector<HTMLButtonElement>(
+      mobile ? '[data-plugin-ui-shell] [aria-label="返回"]' : '[data-plugin-ui-shell] [aria-label="关闭"]',
+    )!;
+    await act(async () => dismiss.click());
+    await act(async () => {
+      dismiss.closest('[role=dialog]')?.dispatchEvent(new Event('animationend', { bubbles: true }));
+    });
+    await click('插件设置');
+    expect(button('清除数据')).toBeDefined();
+    expect(document.body.textContent).not.toContain('暂无数据');
+    for (const name of ['plugin_list', 'plugin_ui_list']) {
+      expect(ipc.mock.calls.filter(([cmd]) => cmd === name)).toHaveLength(1);
+    }
+  });
+
+  it('回退前核对将撤销的替换位置，本机缺少目标版本要求的界面时不能确认，返回后可正常停用', async () => {
+    vi.stubEnv('TAURI_ENV_PLATFORM', 'android');
+    const current: PluginManifest = {
+      ...manifest, api: '^2.4', actions: [],
+      permissions: { required: ['ui:read'], optional: [] },
+      ui: [{
+        id: 'read', slot: 'agent.message.body', key: 'assistant', mode: 'replace', label: '精读',
+        inline: { kind: 'text', text: '精读模式' },
+      }],
+    };
+    const previous: PluginManifest = { ...current, version: '0.9.0', platforms: ['windows'] };
+    ipc.mockResolvedValueOnce([{ ...plugin, manifest: current, grants: ['ui:read'], previous }])
+      .mockResolvedValueOnce({ ...plugin, manifest: current, enabled: false, previous });
+    await render({ mobile: true });
+    expect(button('试运行')).toBeUndefined();
+    await click('管理');
+    await click('回退版本');
+    expect(document.body.textContent).toContain('原先允许替换消息正文（助手）');
+    expect(document.body.textContent).toContain('本机不支持这个版本必需的界面扩展');
+    expect(button('回退并启用')!.disabled).toBe(true);
+    await click('取消');
+    await click('停用插件');
+    expect(ipc).toHaveBeenLastCalledWith('plugin_change', expect.objectContaining({ change: 'disable', grants: [] }));
+  });
+
+  it('重新导入同一入口时不默认继承旧的界面权限', async () => {
+    const next: PluginManifest = {
+      ...manifest, api: '^2.4', actions: [],
+      permissions: { required: [], optional: ['ui:page'] },
+      ui: [{ id: 'page', slot: 'settings.page', label: '配置', view: { kind: 'text', text: '新页面' } }],
+    };
+    const current = { ...plugin, manifest: next, grants: ['ui:page'] };
+    pick.mockResolvedValueOnce('again.zip');
+    ipc.mockResolvedValueOnce([current])
+      .mockResolvedValueOnce({ manifest: next, digest: plugin.digest, current, downgrade: false })
+      .mockResolvedValueOnce({ ...plugin, manifest: next, revision: 'r2' });
+    await render();
+    await click('导入插件');
+    expect(document.body.textContent).toContain('当前授权的界面扩展将关闭');
+    expect(document.querySelector('[role=switch]')?.getAttribute('aria-checked')).toBe('false');
+    await click('替换并启用');
+    expect(ipc).toHaveBeenLastCalledWith('plugin_install', expect.objectContaining({ expectedRevision: 'r1', grants: [] }));
+    expect(host.textContent).toContain('本机已授权 0/1');
+  });
+
   it.each([false, true])('仅有扩展的包逐项授权，展示网络、工具、自动触发和文件风险（手机 %s）', async (mobile) => {
     const extension: PluginManifest = {
       ...manifest, api: '^2.3', actions: [],
@@ -244,14 +452,14 @@ describe('本机插件设置', () => {
   it('旧服务插件预留的扩展权限均不可授予', async () => {
     const old = {
       ...manifest, api: '^2.2', services: { settings: [], routes: [] },
-      permissions: { required: [], optional: ['tool:read', 'provider:webFetch', 'hook:afterTool', 'files.read', 'files.write'] },
+      permissions: { required: [], optional: ['tool:read', 'provider:webFetch', 'hook:afterTool', 'files.read', 'files.write', 'ui:page'] },
     };
     ipc.mockResolvedValueOnce([{ ...plugin, manifest: old, enabled: false }]);
     await render();
     await click('启用与管理');
     const dialog = document.querySelector('[role=dialog]')!;
     expect(dialog.querySelector('[role=switch]')).toBeNull();
-    expect(dialog.textContent?.match(/当前版本不支持/g)).toHaveLength(5);
+    expect(dialog.textContent?.match(/当前版本不支持/g)).toHaveLength(6);
   });
 
   it.each([false, true])('安装模型插件前说明将处理的数据、审批和确切目标，不以试运行替代接入（手机 %s）', async (mobile) => {
@@ -816,6 +1024,65 @@ describe('插件服务与账号入口', () => {
   const sheet = () => document.querySelector<HTMLElement>('[role=dialog]')!;
   const toggle = async (index: number) => act(async () =>
     sheet().querySelectorAll<HTMLButtonElement>('[role=switch]')[index].click());
+
+  const ui = {
+    pluginId: logged.manifest.id, pluginName: logged.manifest.name, revision: logged.revision,
+    contribution: {
+      id: 'quota', label: '额度', slot: 'settings.page',
+      view: { kind: 'button', label: '检查', action: 'quota' },
+    },
+  } as const;
+  const grants = [...logged.grants, 'storage.local', 'ui:quota'];
+  const uiPlugin = {
+    ...logged, grants,
+    manifest: {
+      ...logged.manifest, api: '^2.4', ui: [ui.contribution],
+      permissions: { required: grants, optional: ['network:quota'] },
+    },
+  };
+
+  it('取消和失败后也更新账号与存储摘要，较早的读取不能覆盖新状态或重置设置草稿', async () => {
+    const earlier = deferred<ServiceState>();
+    const expired = {
+      ...logged.services!, hasData: true,
+      accounts: logged.services!.accounts.map((account) => ({ ...account, needsLogin: true })),
+    };
+    ipc.mockResolvedValueOnce([uiPlugin])
+      .mockRejectedValueOnce({ kind: 'Cancelled' }).mockReturnValueOnce(earlier.promise)
+      .mockRejectedValueOnce({ kind: 'Other' }).mockResolvedValueOnce(expired);
+    await render();
+    await click('插件设置');
+    await input('尚未保存');
+    const field = sheet().querySelector('textarea')!;
+    for (const kind of ['Cancelled', 'Other']) {
+      await act(async () => {
+        await expect(runPluginUi(ui, 'quota', '', kind)).rejects.toMatchObject({ kind });
+      });
+    }
+    expect(button('清除数据')).toBeDefined();
+    expect(host.textContent).toContain('账号已失效');
+    await act(async () => earlier.resolve(logged.services!));
+    expect(button('清除数据')).toBeDefined();
+    expect(host.textContent).toContain('账号已失效');
+    expect(field.isConnected).toBe(true);
+    expect(field.value).toBe('尚未保存');
+    expect(sheet().textContent).toContain('有未保存的修改');
+    expect(ipc.mock.calls.map(([cmd]) => cmd)).toEqual([
+      'plugin_list', 'plugin_ui_run', 'plugin_ui_service_state', 'plugin_ui_run', 'plugin_ui_service_state',
+    ]);
+  });
+
+  it('设置区不可见、修订已变化或没有服务时不为插件操作读取任何服务信息', async () => {
+    ipc.mockResolvedValueOnce([uiPlugin, plugin]).mockResolvedValue({ output: 'ok' });
+    await render();
+    await act(async () => {
+      await runPluginUi({ ...ui, revision: 'old' }, 'quota', '', 'old');
+      await runPluginUi({ ...ui, pluginId: plugin.manifest.id, revision: plugin.revision }, 'echo', '', 'plain');
+    });
+    await render({ active: false });
+    await act(async () => { await runPluginUi(ui, 'quota', '', 'hidden'); });
+    expect(ipc.mock.calls.map(([cmd]) => cmd)).toEqual(['plugin_list', 'plugin_ui_run', 'plugin_ui_run', 'plugin_ui_run']);
+  });
 
   it.each([false, true])('逐项披露授权和换令牌地址，未勾选的服务不会在登录时取得凭据（手机 %s）', async (mobile) => {
     const { manifest, digest, grants } = loggedOut;

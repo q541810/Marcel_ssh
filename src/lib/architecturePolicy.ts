@@ -186,7 +186,7 @@ export const ARCHITECTURE: Record<Side, SidePolicy> = {
       },
       {
         id: 'plugins',
-        about: '本机插件的兼容与授权、工具和服务选择、账号与存储、文件交付、受控网络和可中断的 WASM 实例',
+        about: '本机插件的兼容与授权、界面声明和调用、工具和服务选择、账号与存储、文件交付、受控网络和可中断的 WASM 实例',
         roots: [`${B}/plugins`],
         layer: 1,
         facade: true,
@@ -327,6 +327,7 @@ export const ARCHITECTURE: Record<Side, SidePolicy> = {
       { id: 'stores', about: 'zustand 状态仓', roots: [`${W}/stores`], layer: 2 },
       { id: 'hooks', about: 'React hooks', roots: [`${W}/hooks`], layer: 3 },
       { id: 'components', about: '桌面界面组件', roots: [`${W}/components`], layer: 4 },
+      { id: 'pluginUi', about: '两端共用的插件界面位置、组合、操作和隔离页面', roots: [`${W}/components/plugins`], layer: 4 },
       { id: 'mobile', about: '移动端界面、桥接与返回键', roots: [`${W}/mobile`], layer: 4 },
       {
         id: 'root',

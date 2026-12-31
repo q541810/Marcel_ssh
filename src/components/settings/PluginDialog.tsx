@@ -2,6 +2,7 @@ import { useLayoutEffect, useRef, useState, type ComponentType, type ReactNode }
 import { ShieldAlert } from 'lucide-react';
 import Button from '@/components/ui/Button';
 import { parseAppError } from '@/lib/errors';
+import { uiPermission } from '@/lib/pluginUi';
 import {
   canConfigureServices,
   changePlugin,
@@ -25,6 +26,7 @@ import {
 } from '@/lib/localPlugins';
 import { ModelEndpoint } from './PluginModelDisclosure';
 import { PluginPermissions } from './PluginPermissions';
+import { pluginUiPermissions, uiPlatforms, uiPosition } from './pluginUiPermissions';
 import { PluginRunForm } from './PluginRunForm';
 import { PluginServices } from './PluginServices';
 import { usePluginRequest } from './usePluginRequest';
@@ -55,6 +57,7 @@ export type PluginView = ManagementView | { kind: 'run'; plugin: InstalledPlugin
 
 interface DialogProps extends PluginControls {
   view: PluginView;
+  platform: string;
   open: boolean;
   keepAlive: boolean;
   onClose: (ran?: boolean) => void;
@@ -90,12 +93,14 @@ function Identity({ manifest, digest }: { manifest: PluginManifest; digest?: str
         {manifest.actions.length > 0 && (
           <p>可用操作 {pluginActionOptions(manifest).map(({ label }) => label).join('、')}</p>
         )}
-        <p>适用平台 {manifest.platforms.join('、')}</p>
-        <p>插件接口 {manifest.api} · {manifest.runtime}</p>
+        <p>适用平台 {uiPlatforms(manifest.platforms)}</p>
+        <p>插件接口 {manifest.api} · {manifest.runtime === 'ui' ? '纯界面' : manifest.runtime}</p>
         {manifest.app && <p>应用版本 {manifest.app}</p>}
-        <p className="mt-1 select-text font-mono">
-          {digest ? '插件包' : '模块'} SHA-256<br />{digest ?? manifest.moduleSha256}
-        </p>
+        {(digest || manifest.moduleSha256) && (
+          <p className="mt-1 select-text font-mono">
+            {digest ? '插件包' : '模块'} SHA-256<br />{digest ?? manifest.moduleSha256}
+          </p>
+        )}
       </details>
     </div>
   );
@@ -284,7 +289,7 @@ export function PluginDialog(props: DialogProps) {
 }
 
 function PluginEditor({
-  view, open, Sheet, Picker, keepAlive, onClose: dismiss, onChanged, onServiceChange, onConflict,
+  view, open, Sheet, Picker, keepAlive, platform, onClose: dismiss, onChanged, onServiceChange, onConflict,
 }: Omit<DialogProps, 'view'> & { view: ManagementView }) {
   const onClose = () => dismiss();
   const request = usePluginRequest(onConflict, open);
@@ -323,9 +328,14 @@ function PluginEditor({
   );
   // 回退单独确认权限。取消回退或卸载后仍可继续编辑当前版本的授权。
   const [previousDraft, setPreviousDraft] = useState<string[]>([]);
-  const grants = rollback ? previousDraft : draft;
+  const ui = pluginUiPermissions(manifest, platform);
+  const canGrant = (key: string) => !key.startsWith('ui:') || ui.get(key)?.supported === true;
+  const missingRequiredUi = manifest.permissions.required.some((key) => !canGrant(key));
+  const grants = (rollback ? previousDraft : draft).filter(canGrant);
+  const oldUi = current?.manifest.ui?.filter(({ id }) => current.grants.includes(uiPermission(id)));
   const downgrade = view.kind === 'install' && view.preview.downgrade;
   const submit = (change: PluginChange | 'install') => {
+    if (missingRequiredUi && change !== 'disable' && change !== 'remove') return;
     const selected = change === 'disable' || change === 'remove' ? [] : grants;
     if (hasAccounts && managing && (change === 'enable' || change === 'disable')) {
       request.clear();
@@ -534,6 +544,14 @@ function PluginEditor({
                           <ModelEndpoint endpoint={current.manifest.modelProvider.endpoint} />
                         </p>
                       )}
+                    {!!oldUi?.length && (
+                      <p>
+                        当前授权的界面扩展将关闭，本次仅启用下方确认的项目。
+                        {oldUi.filter((item) => item.mode === 'replace').map((item) => (
+                          <span key={item.id} className="block">原先允许<bdi>{uiPosition(item)}</bdi>。</span>
+                        ))}
+                      </p>
+                    )}
                     {keyRecorded && <p>确认后会清除当前模型密钥，旧版密钥不会恢复。</p>}
                     {hasAccounts && <p>{accountWarning}</p>}
                     {providerWarning && <p>{providerWarning}</p>}
@@ -564,8 +582,15 @@ function PluginEditor({
                 <PluginPermissions
                   manifest={manifest}
                   grants={grants}
+                  platform={platform}
+                  ui={ui}
                   onChange={rollback ? setPreviousDraft : setDraft}
                 />
+              )}
+              {canConfigure && missingRequiredUi && (
+                <p role="alert" className="text-meta text-red-500">
+                  本机不支持这个版本必需的界面扩展，请选择兼容的插件版本。
+                </p>
               )}
               {managing && keyPlugin && (
                 <section className="space-y-2">
@@ -617,6 +642,7 @@ function PluginEditor({
                     </>
                   )}
                   {providerWarning && '停用或保存权限后，如果已选为服务提供方，需要重新选择。'}
+                  {!!oldUi?.length && '撤销界面授权或停用后，对应入口会关闭。'}
                 </p>
               )}
               <div className="flex flex-wrap justify-end gap-2">
@@ -657,6 +683,7 @@ function PluginEditor({
                 {canConfigure && (!editing || changed) && (
                   <Button
                     className="hit-area"
+                    disabled={missingRequiredUi}
                     onClick={() => submit(rollback ? 'rollback' : mode === 'install' ? 'install' : 'enable')}
                   >
                     {primary}

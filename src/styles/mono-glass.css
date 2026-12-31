@@ -2,6 +2,11 @@
 html[data-marcel-platform='mobile'] {
   & [data-mobile-shell] {
     --dock-space: max(0px, calc(var(--tab-bar-height) - var(--ime-bottom, 0px)));
+    --plugin-bar-height: 2.25rem;
+    --mobile-content-bottom: max(
+      var(--tab-bar-height),
+      calc(var(--ime-bottom, 0px) + var(--plugin-ime-space, 0px))
+    );
     --dock-ink: #171717;
     --dock-muted: #525252;
     --dock-tint: rgba(244, 244, 244, 0.69);
@@ -13,6 +18,23 @@ html[data-marcel-platform='mobile'] {
     --lens-rim: rgba(54, 54, 54, 0.16);
     --lens-reflect: rgba(255, 255, 255, 0.95);
     --lens-depth: rgba(32, 32, 32, 0.09);
+  }
+  /* 插件栏自己的输入框才跟随键盘上移。内容区同时让出这一行，避免遮住发送键。 */
+  & [data-mobile-shell]:has([data-plugin-bar] :is(input, textarea):focus) {
+    --plugin-ime-space: var(--plugin-bar-height);
+  }
+  & [data-plugin-bar]:has(:is(input, textarea):focus) {
+    height: var(--plugin-bar-height);
+    translate: 0 min(0px, calc(var(--tab-bar-height) - var(--ime-bottom, 0px) - 100%));
+  }
+  /* 横屏打字时，如果顶栏和输入工具之间已无空间，收起悬浮入口，避免挡住发送。 */
+  & [data-plugin-float-track] {
+    container: plugin-float / size;
+  }
+  @container plugin-float (height < 1px) {
+    & [data-plugin-float-track] > div {
+      display: none;
+    }
   }
   &[data-marcel-theme='dark'] [data-mobile-shell] {
     --dock-ink: #fafafa;

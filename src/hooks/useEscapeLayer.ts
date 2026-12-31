@@ -3,7 +3,8 @@ import { useLayoutEffect, useRef } from 'react';
 type Layer = { current: (() => void) | null };
 const layers: Layer[] = [];
 
-function onKeyDown(event: KeyboardEvent) {
+/** 需要隔离背景快捷键的弹层可在事件到达 document 前转交同一份栈顶。 */
+export function handleEscapeLayer(event: KeyboardEvent) {
   if (event.key !== 'Escape' || event.defaultPrevented || event.isComposing) return;
   // 只有栈顶可以处理。强制弹窗也占一层；按住 Esc 不连续关闭下层。
   event.preventDefault();
@@ -21,10 +22,10 @@ export function useEscapeLayer(open: boolean, close: (() => void) | null) {
   useLayoutEffect(() => {
     if (!open) return;
     layers.push(layer);
-    if (layers.length === 1) document.addEventListener('keydown', onKeyDown);
+    if (layers.length === 1) document.addEventListener('keydown', handleEscapeLayer);
     return () => {
       layers.splice(layers.indexOf(layer), 1);
-      if (layers.length === 0) document.removeEventListener('keydown', onKeyDown);
+      if (layers.length === 0) document.removeEventListener('keydown', handleEscapeLayer);
     };
   }, [open]);
 }

@@ -1,0 +1,147 @@
+import { lazy, Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react';
+import { listPluginUi, subscribePluginChanges } from '@/lib/localPlugins';
+import { pluginPlatform, type UiPresentation, type UiRegistration } from '@/lib/pluginUi';
+import {
+  buildUiRegistry, emptyUiContext, hasPage, sameUiRegistry, uiToken, type UiRegistry,
+} from '@/lib/pluginUiRegistry';
+import { getErrorMessage } from '@/lib/errors';
+import { emptyRegistry, PluginUiRuntime, type PluginPage } from './pluginUiRuntime';
+import { PluginPageContent } from './PluginSlot';
+import { usePluginShortcuts } from './usePluginShortcuts';
+
+const DesktopShell = import.meta.env.MARCEL_BUNDLED_PLATFORM === 'mobile'
+  ? null : lazy(() => import('./DesktopPluginShell'));
+const DesktopFloat = import.meta.env.MARCEL_BUNDLED_PLATFORM === 'mobile'
+  ? null : lazy(() => import('./DesktopPluginFloat'));
+const MobileShell = import.meta.env.MARCEL_BUNDLED_PLATFORM === 'desktop'
+  ? null : lazy(() => import('@/mobile/MobilePluginShell'));
+const MobilePicker = import.meta.env.MARCEL_BUNDLED_PLATFORM === 'desktop'
+  ? undefined : lazy(() => import('@/mobile/ui/MobileSelect'));
+
+const defaultPresentation: Record<string, UiPresentation> = {
+  'app.floating': 'float',
+  'app.sidebar': 'panel',
+  'app.workspace': 'page',
+  'settings.page': 'page',
+};
+
+function live(page: PluginPage, registry: UiRegistry) {
+  return registry.byToken.has(uiToken(page.entry)) &&
+    page.parents.every((p) => registry.byToken.has(uiToken(p)));
+}
+
+function pageKey(page: PluginPage) {
+  return JSON.stringify([uiToken(page.entry), page.context, ...page.parents.map(uiToken)]);
+}
+
+function presentation(page: PluginPage) {
+  const c = page.entry.contribution;
+  return c.presentation ?? defaultPresentation[c.slot] ?? 'dialog';
+}
+
+function Page({ page, mobile, onDismiss, front, onActivate }: {
+  page: PluginPage; mobile: boolean; onDismiss: () => void; front: boolean; onActivate: () => void;
+}) {
+  const [closing, setClosing] = useState(false);
+  const { contribution: c, pluginName } = page.entry;
+  const Shell = mobile ? MobileShell : DesktopShell;
+  if (!Shell) return null;
+  return (
+    <Shell title={c.label} pluginName={pluginName}
+      front={front} onActivate={onActivate} presentation={presentation(page)}
+      onClosing={() => setClosing(true)} onClose={onDismiss}>
+      <PluginPageContent page={page} active={!closing} />
+    </Shell>
+  );
+}
+
+/** 一处订阅管理器。入口增删不重建主应用，迟到的读取也不能还原已撤销的权限。 */
+export function PluginUiProvider({ mobile, children }: { mobile: boolean; children: ReactNode }) {
+  const [registry, setRegistry] = useState(emptyRegistry);
+  const [pages, setPages] = useState<PluginPage[]>([]);
+  const [error, setError] = useState<string>();
+  const sequence = useRef(0);
+  const current = useRef(registry);
+  useLayoutEffect(() => { current.current = registry; }, [registry]);
+  const platform = pluginPlatform(mobile);
+
+  const reload = useCallback(() => {
+    const request = ++sequence.current;
+    void listPluginUi().then((items) => {
+      if (request !== sequence.current) return;
+      const next = buildUiRegistry(items, platform);
+      setRegistry((prev) => sameUiRegistry(prev, next) ? prev : next);
+      setPages((stack) => stack.filter((page) => live(page, next)));
+      setError(undefined);
+    }).catch((reason) => {
+      if (request !== sequence.current) return;
+      setRegistry(emptyRegistry);
+      setPages([]);
+      // 普通浏览器没有本机插件后端。不因预览环境缺少 Tauri 阻断应用。
+      if ('__TAURI_INTERNALS__' in window) setError(getErrorMessage(reason));
+    });
+  }, [platform]);
+  const invalidate = useCallback(() => { ++sequence.current; }, []);
+  useEffect(() => {
+    const unsubscribe = subscribePluginChanges(reload);
+    reload();
+    return () => { invalidate(); unsubscribe(); };
+  }, [reload, invalidate]);
+
+  const show = useCallback((page: PluginPage) => {
+    if (!hasPage(page.entry) || !live(page, current.current)) return;
+    setPages((stack) => {
+      const token = uiToken(page.entry);
+      const index = stack.findIndex((item) => uiToken(item.entry) === token);
+      if (index >= 0) {
+        // 同一文件菜单可在非模态面板仍开着时切换对象，不能沿用前一个文件的大小和结果。
+        const existing = stack[index];
+        const target = pageKey(page) === pageKey(existing) ? existing : page;
+        if (target === existing && index === stack.length - 1) return stack;
+        return [...stack.filter((item) => item !== existing), target];
+      }
+      return [...stack, page];
+    });
+  }, []);
+
+  const activate = useCallback((page: PluginPage) => {
+    setPages((stack) => {
+      const top = stack[stack.length - 1];
+      if (!top || top === page || !stack.includes(page) || ['dialog', 'page'].includes(presentation(top))) {
+        return stack;
+      }
+      return [...stack.filter((item) => item !== page), page];
+    });
+  }, []);
+
+  const context = useMemo(() => ({
+    registry, mobile, reload, show, Picker: mobile ? MobilePicker : undefined,
+  }), [registry, mobile, reload, show]);
+  const openShortcut = useCallback((entry: UiRegistration) => {
+    show({ entry, parents: [], context: emptyUiContext });
+  }, [show]);
+  usePluginShortcuts(registry.all, openShortcut, !mobile && pages.length === 0);
+
+  return (
+    <PluginUiRuntime.Provider value={context}>
+      {children}
+      {!mobile && DesktopFloat && registry.find('app.floating').length > 0 && (
+        <Suspense fallback={null}><DesktopFloat /></Suspense>
+      )}
+      {pages.map((page, index) => live(page, registry) && (
+        <Suspense key={pageKey(page)} fallback={null}>
+          <Page mobile={mobile} page={page} front={index === pages.length - 1}
+            onActivate={() => activate(page)}
+            onDismiss={() => setPages((stack) => stack.filter((item) => item !== page))} />
+        </Suspense>
+      ))}
+      {error && (
+        <div role="alert" className="fixed inset-x-4 bottom-6 z-30 mx-auto flex max-w-lg items-center gap-2 rounded-xl border border-edge bg-surface px-3 py-2 text-body text-fg shadow-lg">
+          <span className="min-w-0 flex-1 break-words">未能加载插件界面 · {error}</span>
+          <button type="button" className="focus-ring text-indigo-400" onClick={reload}>重试</button>
+          <button type="button" className="focus-ring text-fg-secondary" onClick={() => setError(undefined)}>关闭</button>
+        </div>
+      )}
+    </PluginUiRuntime.Provider>
+  );
+}

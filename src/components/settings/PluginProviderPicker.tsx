@@ -28,6 +28,8 @@ interface Props {
   disabled?: boolean;
   /** 插件页复用已载入的清单，避免再次读取密钥链。独立设置页按需读取。 */
   plugins?: InstalledPlugin[];
+  /** 同修订的账号失效、数据写入只更新展示，不影响已选目标或候选项身份。 */
+  withSummary?: (plugin: InstalledPlugin) => InstalledPlugin;
   onConflict?: (message: string) => void;
   onBinding?: (binding: ProviderBinding | null) => void;
 }
@@ -146,12 +148,13 @@ function ResetAction({ binding, onConflict }: ResetProps) {
   );
 }
 
-function ProviderRow({ binding, plugins, Picker, disabled, showLabel, draft, setDraft, onConfirm }: {
+function ProviderRow({ binding, plugins, Picker, disabled, showLabel, draft, setDraft, onConfirm, withSummary }: {
   binding: ProviderBinding;
   plugins: InstalledPlugin[];
   Picker: Props['Picker'];
   disabled: boolean;
   showLabel: boolean;
+  withSummary?: Props['withSummary'];
   draft?: InstalledPlugin | null;
   setDraft: (target?: InstalledPlugin | null) => void;
   onConfirm: (target: InstalledPlugin | null) => void;
@@ -211,13 +214,13 @@ function ProviderRow({ binding, plugins, Picker, disabled, showLabel, draft, set
           <summary className="cursor-pointer py-1 focus-ring">
             查看权限与服务地址 · <bdi>{current.manifest.id}</bdi>
           </summary>
-          <ProviderAccess kind={kind} plugin={current} />
+          <ProviderAccess kind={kind} plugin={withSummary?.(current) ?? current} />
         </details>
       )}
       {draft !== undefined && (
         <ProviderConfirmation
           binding={binding}
-          target={draft}
+          target={draft && withSummary ? withSummary(draft) : draft}
           disabled={disabled}
           onCancel={() => setDraft(undefined)}
           onConfirm={() => onConfirm(draft)}
@@ -229,7 +232,7 @@ function ProviderRow({ binding, plugins, Picker, disabled, showLabel, draft, set
 
 /** 插件页和独立记忆设置共用。仅在用户确认后提交绑定，绝不按候选顺序自动选择。 */
 export function PluginProviderPicker({
-  Picker, kind, active = true, disabled, plugins, onConflict, onBinding,
+  Picker, kind, active = true, disabled, plugins, onConflict, onBinding, withSummary,
 }: Props) {
   const [snapshot, setSnapshot] = useState<Snapshot | null>(null);
   const [draft, setDraft] = useState<{ kind: ProviderKind; target: InstalledPlugin | null } | null>(null);
@@ -335,6 +338,7 @@ export function PluginProviderPicker({
           key={binding.kind + ':' + binding.selection}
           binding={binding}
           plugins={snapshot.plugins}
+          withSummary={withSummary}
           Picker={Picker}
           disabled={!!disabled || saving}
           showLabel={!kind}
