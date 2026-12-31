@@ -8,11 +8,12 @@ import { useMemoryAssistantStore } from '@/stores/memoryAssistantStore';
 import { useAssistantModel } from './useAssistantModel';
 import MemoryAssistantPanel from './MemoryAssistantPanel';
 import { assistantSuggestions } from './assistantSuggestions';
-import { assistantTitle } from './useMemoryProviderSettings';
 
 interface Props {
   /** 管理页当前筛到的作用域：助手默认围绕它整理。 */
   focus: ScopeRef | null;
+  title: string;
+  plugin: boolean;
   mobile?: boolean;
 }
 
@@ -28,7 +29,7 @@ interface Props {
  * 对话状态在 `memoryAssistantStore`：关掉弹窗它照常跑，回来对话和结果都在；这里的按钮
  * 会显示「整理中…」，免得用户以为关掉就停了。
  */
-export default function MemoryAssistantLauncher({ focus, mobile = false }: Props) {
+export default function MemoryAssistantLauncher({ focus, mobile = false, title, plugin }: Props) {
   const [open, setOpen] = useState(false);
   const entries = useMemoryAssistantStore((s) => s.entries);
   const running = useMemoryAssistantStore((s) => s.runningId !== null);
@@ -45,6 +46,11 @@ export default function MemoryAssistantLauncher({ focus, mobile = false }: Props
 
   return (
     <div className="flex flex-col gap-3">
+      {plugin && (
+        <p className="text-meta leading-relaxed text-fg-secondary">
+          整理助手可查阅本机历史，将提炼的记忆交给当前插件。插件改动无法在这里一键撤销。
+        </p>
+      )}
       {entries.length === 0 && (
         <div className="flex flex-wrap gap-2">
           {assistantSuggestions(focusLabel).map((s) => (
@@ -65,7 +71,7 @@ export default function MemoryAssistantLauncher({ focus, mobile = false }: Props
         type="button"
         onClick={() => setOpen(true)}
         className={`flex items-center justify-center gap-2 self-start rounded-full bg-indigo-600 font-medium text-white transition hover:bg-indigo-500 ${
-          mobile ? 'min-h-11 px-5 text-body' : 'px-4 py-2 text-meta'
+          mobile ? 'hit-area px-3 py-2 text-meta' : 'px-4 py-2 text-meta'
         }`}
       >
         {running ? <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden /> : <Wand2 className="h-3.5 w-3.5" aria-hidden />}
@@ -80,14 +86,14 @@ export default function MemoryAssistantLauncher({ focus, mobile = false }: Props
         <MobileSheet
           open={open}
           onClose={() => setOpen(false)}
-          title={assistantTitle}
+          title={<span className="block truncate">{title}</span>}
           maxHeightClassName="h-[min(85dvh,calc(100dvh-var(--ime-bottom,0px)))]"
         >
-          <MemoryAssistantPanel focus={focus} mobile />
+          <MemoryAssistantPanel focus={focus} mobile plugin={plugin} />
         </MobileSheet>
       ) : (
-        <Modal open={open} onClose={() => setOpen(false)} title={assistantTitle} size="xl" contentClassName="!max-w-2xl">
-          <MemoryAssistantPanel focus={focus} />
+        <Modal open={open} onClose={() => setOpen(false)} title={title} size="xl" contentClassName="!max-w-2xl [&>div>h2]:truncate">
+          <MemoryAssistantPanel focus={focus} plugin={plugin} />
         </Modal>
       )}
     </div>

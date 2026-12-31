@@ -3,15 +3,16 @@ import { ChevronDown, Pin, Plus, Search } from 'lucide-react';
 import Toggle from '@/components/ui/Toggle';
 import MemoryEditDialog from '@/components/memory/MemoryEditDialog';
 import MemoryAssistantLauncher from '@/components/memory/MemoryAssistantLauncher';
-import { filterKey, useMemoryManager, type MemoryManager } from '@/components/memory/useMemoryManager';
+import { filterKey, type MemoryManager } from '@/components/memory/useMemoryManager';
+import { MemoryWorkspace } from '@/components/memory/MemoryWorkspace';
 import {
-  assistantTitle,
-  emptyLibraryHint,
-  manageTitle,
+  mcpHint,
   memoryModelHint,
   memoryProviderField,
+  memoryProviderSettings,
   reflectionHint,
-  useMemoryProviderSettings,
+  subagentHint,
+  useMemorySource,
 } from '@/components/memory/useMemoryProviderSettings';
 import { useSettingsActions } from '@/hooks/SettingsActionsContext';
 import { emptyRegistry, modelFullLabel } from '@/lib/llmRegistry';
@@ -41,10 +42,10 @@ import { PluginProviderPicker } from '@/components/settings/PluginProviderPicker
 export function MobileMemorySection({ active = true }: { active?: boolean }) {
   const { settings, update } = useSettingsActions();
   const ms: MemorySettings = settings.memorySettings ?? DEFAULT_MEMORY_SETTINGS;
-  const { setBinding, reflection } = useMemoryProviderSettings(ms);
+  const source = useMemorySource();
+  const { reflection, notice, external } = memoryProviderSettings(ms, source.current);
   const registry: LlmRegistry = settings.llmRegistry ?? emptyRegistry();
   const [modelPicker, setModelPicker] = useState(false);
-  const manager = useMemoryManager(active);
   const setMs = (patch: Partial<MemorySettings>) => update({ memorySettings: { ...ms, ...patch } });
   const memoryModelId = registry.slots.memoryModelId ?? '';
 
@@ -52,11 +53,12 @@ export function MobileMemorySection({ active = true }: { active?: boolean }) {
     <div className="flex flex-col gap-3">
       <MobileSettingRow
         label="启用长期记忆"
-        description="关闭后对话不再带上记忆，Agent 也不能记新的；已有的记忆保留"
+        description="关闭后暂停 Agent 记忆、后台复盘和外部访问。已有记忆仍可手动管理。"
         trailing={<Toggle ariaLabel="启用长期记忆" checked={ms.enabled} onChange={(v) => setMs({ enabled: v })} />}
       />
       <MobileSettingRow {...memoryProviderField}>
-        <PluginProviderPicker kind="memory" Picker={MobileSelect} active={active} onBinding={setBinding} />
+        <PluginProviderPicker kind="memory" Picker={MobileSelect} active={active} onResolved={source.onResolved} />
+        {notice && <p className="mt-2 text-meta leading-relaxed text-fg-secondary">{notice}</p>}
       </MobileSettingRow>
       <MobileSettingRow
         label="后台复盘"
@@ -79,12 +81,12 @@ export function MobileMemorySection({ active = true }: { active?: boolean }) {
 
       <MobileSettingRow
         label="外部 MCP 客户端"
-        description="外部 Agent 可查询本设备的内置记忆库。默认只读，允许写入后，改动可在下方记忆管理中撤销。"
+        description={mcpHint}
       >
         <MemoryAccessControl
           mobile
           value={ms.mcpAccess}
-          disabled={!ms.enabled}
+          {...external}
           onChange={(mcpAccess) => setMs({ mcpAccess })}
           ariaLabel="外部 MCP 客户端的记忆权限"
         />
@@ -92,23 +94,32 @@ export function MobileMemorySection({ active = true }: { active?: boolean }) {
 
       <MobileSettingRow
         label="MCP 远程子 Agent"
-        description="remote_subagent 使用内置记忆库，自动带上目标机器的重点记忆。默认可读写。"
+        description={subagentHint}
       >
         <MemoryAccessControl
           mobile
           value={ms.mcpSubagentAccess}
-          disabled={!ms.enabled}
+          {...external}
           onChange={(mcpSubagentAccess) => setMs({ mcpSubagentAccess })}
           ariaLabel="MCP 远程子 Agent 的记忆权限"
         />
       </MobileSettingRow>
 
-      <SectionTitle title={assistantTitle} />
-      <div className="rounded-xl border border-edge-subtle bg-surface px-3 py-3">
-        <MemoryAssistantLauncher focus={manager.focus} mobile />
-      </div>
-
-      <MobileManage manager={manager} />
+      <MemoryWorkspace source={source} active={active} mobile>
+        {(manager, assistant, title) => (
+          <>
+            {assistant && (
+              <>
+                <SectionTitle title={assistant} />
+                <div className="rounded-xl border border-edge-subtle bg-surface px-3 py-3">
+                  <MemoryAssistantLauncher focus={manager.focus} mobile title={assistant} plugin={!!manager.plugin} />
+                </div>
+              </>
+            )}
+            <MobileManage manager={manager} title={title} />
+          </>
+        )}
+      </MemoryWorkspace>
 
       <MobileModelPickerSheet
         open={modelPicker}
@@ -127,13 +138,13 @@ export function MobileMemorySection({ active = true }: { active?: boolean }) {
 function SectionTitle({ title, action }: { title: string; action?: ReactNode }) {
   return (
     <div className="mt-3 flex items-center justify-between px-1">
-      <h2 className="text-meta font-medium text-fg-tertiary">{title}</h2>
+      <h2 className="min-w-0 line-clamp-2 text-meta font-medium text-fg-tertiary wrap-anywhere">{title}</h2>
       {action}
     </div>
   );
 }
 
-function MobileManage({ manager }: { manager: MemoryManager }) {
+function MobileManage({ manager, title }: { manager: MemoryManager; title: string }) {
   const [creating, setCreating] = useState(false);
   const [editing, setEditing] = useState<MemoryItem | null>(null);
   const [actionsFor, setActionsFor] = useState<MemoryItem | null>(null);
@@ -157,12 +168,12 @@ function MobileManage({ manager }: { manager: MemoryManager }) {
   return (
     <>
       <SectionTitle
-        title={manageTitle}
+        title={title}
         action={
           <button
             type="button"
             onClick={() => setCreating(true)}
-            className="-mr-1 flex items-center gap-1 rounded-lg px-2 py-1.5 text-caption text-indigo-300 active:bg-state-soft hit-area"
+            className="-mr-1 flex shrink-0 items-center gap-1 rounded-lg px-2 py-1.5 text-caption text-indigo-300 active:bg-state-soft hit-area"
           >
             <Plus className="h-3.5 w-3.5" aria-hidden />
             新增
@@ -212,15 +223,15 @@ function MobileManage({ manager }: { manager: MemoryManager }) {
           </button>
         </div>
       )}
-      {manager.actionError && <p className="px-1 text-meta text-red-400">{manager.actionError}</p>}
+      {manager.actionError && <p role="alert" className="px-1 text-meta text-red-400 wrap-anywhere">{manager.actionError}</p>}
 
       {!manager.loaded ? (
-        <p className="py-8 text-center text-body text-fg-tertiary">{manager.loadError ?? '读取中…'}</p>
+        <p role="status" className="py-8 text-center text-body text-fg-tertiary wrap-anywhere">{manager.loadError ?? '读取中…'}</p>
       ) : manager.items.length === 0 ? (
         <p className="px-2 py-8 text-center text-body leading-relaxed text-fg-tertiary">
           {manager.query.trim()
             ? `没有匹配「${manager.query.trim()}」的记忆`
-            : emptyLibraryHint}
+            : '当前范围还没有记忆。点「新增」写下第一条。'}
         </p>
       ) : (
         <ul className="flex flex-col gap-2">
@@ -230,7 +241,8 @@ function MobileManage({ manager }: { manager: MemoryManager }) {
         </ul>
       )}
 
-      <MobileSheet open={!!actionsFor} onClose={() => setActionsFor(null)} title={actionsFor?.title}>
+      <MobileSheet open={!!actionsFor} onClose={() => setActionsFor(null)}
+        title={actionsFor && <span className="block wrap-anywhere">{actionsFor.title}</span>}>
         {actionsFor && (
           <div className="flex flex-col gap-1 px-4 pb-4">
             <p className="whitespace-pre-wrap break-words pb-2 text-body leading-relaxed text-fg-secondary">{actionsFor.content}</p>
@@ -249,8 +261,8 @@ function MobileManage({ manager }: { manager: MemoryManager }) {
           </div>
         )}
       </MobileSheet>
-      <MemoryEditDialog open={!!editing} item={editing} onClose={() => setEditing(null)} />
-      <MemoryEditDialog open={creating} item={null} defaultScope={manager.focus ?? undefined} onClose={() => setCreating(false)} />
+      <MemoryEditDialog plugin={manager.plugin} open={!!editing} item={editing} onClose={() => setEditing(null)} />
+      <MemoryEditDialog plugin={manager.plugin} open={creating} item={null} defaultScope={manager.focus ?? undefined} onClose={() => setCreating(false)} />
     </>
   );
 }
@@ -264,6 +276,7 @@ function sum(entries: ScopeEntry[]) {
 }
 
 function MobileFilterHeader({ manager }: { manager: MemoryManager }) {
+  if (manager.plugin) return null;
   const { filter, directory, selectedEntry } = manager;
   let text: string | null = null;
   let clearable: ScopeEntry | null = null;
@@ -317,9 +330,9 @@ function MobileItem({ item, showScope, onOpen }: { item: MemoryItem; showScope: 
           <span className="shrink-0 rounded bg-surface-raised px-1.5 py-px text-caption text-fg-secondary">{KIND_LABELS[item.kind]}</span>
         </div>
         <p className="mt-1 line-clamp-2 break-words text-meta leading-relaxed text-fg-secondary">{item.content}</p>
-        <div className="mt-1 text-caption text-fg-disabled">
+        <div className="mt-1 text-caption text-fg-disabled wrap-anywhere">
           {showScope && <>{scopeLabel(scopeOf(item), connections)} · </>}
-          {SOURCE_LABELS[item.source]}记的 · {relativeTime(item.updatedAt)}
+          {SOURCE_LABELS[item.source]}记的{item.updatedAt && ' · ' + relativeTime(item.updatedAt)}
         </div>
       </button>
     </li>

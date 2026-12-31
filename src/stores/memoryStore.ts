@@ -38,8 +38,8 @@ interface MemoryState {
    * 别处要求「打开记忆管理页并定位到某个作用域」（连接右键「这台机器的记忆」）。
    * 管理页挂载 / 收到后消费一次就清空；`undefined` = 没有待处理的跳转。
    */
-  pendingFocus: ScopeRef | null | undefined;
-  setPendingFocus: (focus: ScopeRef | null | undefined) => void;
+  pendingFocus?: { scope?: ScopeRef; builtin: boolean };
+  setPendingFocus: (focus: MemoryState['pendingFocus']) => void;
 
   init: () => void;
   /**

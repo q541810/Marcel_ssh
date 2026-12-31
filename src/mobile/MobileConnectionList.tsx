@@ -76,7 +76,7 @@ export default function MobileConnectionList({
   );
   const [deleteMemories, setDeleteMemories] = useState(false);
   const [deleteConversations, setDeleteConversations] = useState(false);
-  const deleteTargetMemoryCount = useHostMemoryCount(deleteTarget?.id ?? null);
+  const deleteMemory = useHostMemoryCount(deleteTarget?.id ?? null);
   const deleteTargetConversationCount = useConnectionConversationCount(deleteTarget?.id ?? null);
   const archiveRetentionDays = useSettingsStore((s) => s.settings.archiveRetentionDays ?? 30);
   // 各台机器有几条记忆：有的才给「这台机器的记忆」入口（行尾空间有限，没有就不占位）。
@@ -195,7 +195,7 @@ export default function MobileConnectionList({
     setLocalError(null);
     await removeConnection(
       deleteTarget.id,
-      deleteMemories && deleteTargetMemoryCount > 0,
+      deleteMemories && deleteMemory.count > 0,
       deleteConversations && deleteTargetConversationCount > 0,
     );
     setDeleteTarget(null);
@@ -479,7 +479,7 @@ export default function MobileConnectionList({
               </span>
             </label>
           )}
-          {deleteTargetMemoryCount > 0 && (
+          {deleteMemory.count > 0 && (
             <label className="mb-1 flex items-start gap-3 rounded-xl border border-edge-subtle bg-surface px-3 py-3 text-body text-fg">
               <input
                 type="checkbox"
@@ -488,13 +488,14 @@ export default function MobileConnectionList({
                 className="mt-0.5 h-5 w-5 flex-shrink-0 accent-red-500"
               />
               <span>
-                同时删除这台机器的 {deleteTargetMemoryCount} 条记忆
+                {deleteMemory.label}
                 <span className="mt-0.5 block text-meta text-fg-tertiary">
-                  不删的话会留在「设置 → 记忆 → 已删除的连接」里
+                  {deleteMemory.keepHint}
                 </span>
               </span>
             </label>
           )}
+          {deleteMemory.pluginNotice && <p className="text-meta leading-relaxed text-fg-secondary">{deleteMemory.pluginNotice}</p>}
           <button
             type="button"
             onClick={() => void handleDeleteConnection()}

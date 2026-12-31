@@ -132,8 +132,8 @@ export default function MobileConnectionCards({
                       type="button"
                       data-nodrag
                       className={action}
-                      onClick={() => openMemorySettings({ scope: 'host', key: id })}
-                      aria-label={`${ssh.name} 的记忆（${memories} 条）`}
+                      onClick={() => openMemorySettings({ scope: 'host', key: id }, 'builtin')}
+                      aria-label={`${ssh.name} 的内置记忆（${memories} 条）`}
                     >
                       <Bookmark size={16} />
                     </button>

@@ -115,7 +115,7 @@ export function InjectedMemoryList({ data, error, onRetry, focus, mobile = false
           <p className="text-fg-tertiary">另有 {data.removedSince} 条已被删除，下一轮起不再带。</p>
         )}
       </div>
-      <ManageLink focus={focus} mobile={mobile} onNavigate={onNavigate} label="管理记忆" />
+      <ManageLink focus={focus} mobile={mobile} onNavigate={onNavigate} label="管理记忆" builtin />
     </div>
   );
 }
@@ -157,14 +157,14 @@ function ScopeGroup({ group, label, mobile }: { group: InjectedGroup; label: str
 }
 
 function ManageLink({
-  focus, mobile, onNavigate, label,
-}: { focus?: ScopeRef; mobile: boolean; onNavigate?: () => void; label: string }) {
+  focus, mobile, onNavigate, label, builtin,
+}: { focus?: ScopeRef; mobile: boolean; onNavigate?: () => void; label: string; builtin?: boolean }) {
   return (
     <button
       type="button"
       onClick={() => {
         onNavigate?.();
-        openMemorySettings(focus);
+        openMemorySettings(focus, builtin ? 'builtin' : 'default');
       }}
       className={`self-start rounded-lg text-indigo-300 hover:bg-indigo-500/10 transition ${
         mobile ? '-ml-2 px-2 py-2' : '-ml-2 px-2 py-0.5'

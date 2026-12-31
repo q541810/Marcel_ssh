@@ -4,15 +4,16 @@ import Select from '@/components/ui/Select';
 import Toggle from '@/components/ui/Toggle';
 import MemoryEditDialog from '@/components/memory/MemoryEditDialog';
 import MemoryAssistantLauncher from '@/components/memory/MemoryAssistantLauncher';
-import { filterKey, useMemoryManager, type MemoryManager } from '@/components/memory/useMemoryManager';
+import { filterKey, type MemoryManager } from '@/components/memory/useMemoryManager';
+import { MemoryWorkspace } from '@/components/memory/MemoryWorkspace';
 import {
-  assistantTitle,
-  emptyLibraryHint,
-  manageTitle,
+  mcpHint,
   memoryModelHint,
   memoryProviderField,
+  memoryProviderSettings,
   reflectionHint,
-  useMemoryProviderSettings,
+  subagentHint,
+  type MemorySource,
 } from '@/components/memory/useMemoryProviderSettings';
 import { emptyRegistry, modelOptionsByChannel } from '@/lib/llmRegistry';
 import {
@@ -37,12 +38,16 @@ import { useSettingsActions } from '@/hooks/SettingsActionsContext';
 
 const SECTION = 'settings-memory';
 const MANAGE_SECTION = 'settings-memory-manage';
+interface SectionProps {
+  active?: boolean;
+  source: MemorySource;
+}
 
 /** 记忆库选择即时生效，其余偏好随设置页的「保存」生效。 */
-export function MemorySection({ active = true }: { active?: boolean }) {
+export function MemorySection({ active = true, source }: SectionProps) {
   const { settings, update } = useSettingsActions();
   const ms: MemorySettings = settings.memorySettings ?? DEFAULT_MEMORY_SETTINGS;
-  const { setBinding, reflection } = useMemoryProviderSettings(ms);
+  const { reflection, notice, external } = memoryProviderSettings(ms, source.current);
   const registry: LlmRegistry = settings.llmRegistry ?? emptyRegistry();
   const slotOptions = useMemo(
     () => [{ value: '', label: '跟随会话使用的模型' }, ...modelOptionsByChannel(registry)],
@@ -59,7 +64,7 @@ export function MemorySection({ active = true }: { active?: boolean }) {
       <SettingItem
         id="memory-enabled"
         label="启用长期记忆"
-        description="关闭后对话不再带上记忆，Agent 也不能记新的；已有的记忆保留，随时可以再打开"
+        description="关闭后暂停 Agent 记忆、后台复盘和外部访问。已有记忆仍可手动管理。"
         sectionId={SECTION}
         keywords={['记忆', 'memory', '长期记忆', '开关']}
       >
@@ -72,7 +77,8 @@ export function MemorySection({ active = true }: { active?: boolean }) {
         keywords={['记忆', 'memory', '插件', '服务提供方', '内置']}
         fullWidth
       >
-        <PluginProviderPicker kind="memory" Picker={Select} active={active} onBinding={setBinding} />
+        <PluginProviderPicker kind="memory" Picker={Select} active={active} onResolved={source.onResolved} />
+        {notice && <p className="mt-2 text-meta leading-relaxed text-fg-secondary">{notice}</p>}
       </SettingItem>
       <SettingItem
         id="memory-auto-reflect"
@@ -101,13 +107,13 @@ export function MemorySection({ active = true }: { active?: boolean }) {
       <SettingItem
         id="memory-mcp-access"
         label="外部 MCP 客户端"
-        description="Claude Code、ZCode 等通过 MCP 访问本设备的内置记忆库。默认只读，允许写入后，改动会标为「MCP Agent」，可在记忆管理中撤销。"
+        description={mcpHint}
         sectionId={SECTION}
         keywords={['MCP', '共享记忆', '外部 Agent', '只读', '读写', 'Claude Code', 'ZCode']}
       >
         <MemoryAccessControl
           value={ms.mcpAccess}
-          disabled={!ms.enabled}
+          {...external}
           onChange={(mcpAccess) => setMs({ mcpAccess })}
           ariaLabel="外部 MCP 客户端的记忆权限"
         />
@@ -115,13 +121,13 @@ export function MemorySection({ active = true }: { active?: boolean }) {
       <SettingItem
         id="memory-mcp-subagent-access"
         label="MCP 远程子 Agent"
-        description="remote_subagent 使用内置记忆库，自动带上目标机器的重点记忆，并可按需搜索。默认可读写。"
+        description={subagentHint}
         sectionId={SECTION}
         keywords={['MCP', 'remote_subagent', '子 Agent', '自动注入', '共享经验']}
       >
         <MemoryAccessControl
           value={ms.mcpSubagentAccess}
-          disabled={!ms.enabled}
+          {...external}
           onChange={(mcpSubagentAccess) => setMs({ mcpSubagentAccess })}
           ariaLabel="MCP 远程子 Agent 的记忆权限"
         />
@@ -131,30 +137,37 @@ export function MemorySection({ active = true }: { active?: boolean }) {
 }
 
 /** 整理助手 + 记忆管理（即时生效，不走「保存」：这是数据，不是设置）。 */
-export function MemoryManageSection({ active = true }: { active?: boolean }) {
-  const manager = useMemoryManager(active);
+export function MemoryManageSection({ active = true, source }: SectionProps) {
   const { register, unregister } = useSearchRegistry();
   useEffect(() => {
     register({
       id: 'memory-manage',
-      label: manageTitle,
-      description: '查看、编辑、置顶、删除内置记忆，也可以让整理助手批量整理',
-      keywords: ['记忆', 'memory', '整理', '助手', '删除', '编辑', '仅标题', '全文'],
+      label: '记忆管理',
+      description: '查看、编辑、置顶、删除记忆，也可以让整理助手批量整理',
+      keywords: ['记忆', 'memory', '整理', '助手', '删除', '编辑', '仅标题', '全文', '迁移记忆', '内置记忆管理', '从内置库复制'],
       sectionId: MANAGE_SECTION,
     });
     return () => unregister('memory-manage');
   }, [register, unregister]);
 
   return (
-    <div id={MANAGE_SECTION} className="space-y-6">
-      <Card title={assistantTitle} description="合并重复记录、删掉过时的内容，或从以前的会话里补记。">
-        <div className="px-6 py-4">
-          <MemoryAssistantLauncher focus={manager.focus} />
-        </div>
-      </Card>
-      <Card title={manageTitle} description="这里的改动只影响内置记忆库。使用内置记忆时，改动从下一轮对话生效。">
-        <ManageBody manager={manager} />
-      </Card>
+    <div id={MANAGE_SECTION} className="min-w-0 space-y-6 wrap-anywhere">
+      <MemoryWorkspace source={source} active={active}>
+        {(manager, assistant, title) => (
+          <>
+            {assistant && (
+              <Card title={assistant} description="合并重复记录、删掉过时的内容，或从以前的会话里补记。">
+                <div className="px-6 py-4">
+                  <MemoryAssistantLauncher focus={manager.focus} title={assistant} plugin={!!manager.plugin} />
+                </div>
+              </Card>
+            )}
+            <Card title={title}>
+              <ManageBody manager={manager} />
+            </Card>
+          </>
+        )}
+      </MemoryWorkspace>
     </div>
   );
 }
@@ -166,7 +179,7 @@ function ManageBody({ manager }: { manager: MemoryManager }) {
 
   return (
     <div className="flex min-h-[26rem]">
-      <nav className="w-56 shrink-0 space-y-3 border-r border-edge-subtle p-3 text-body" aria-label="记忆作用域">
+      <nav className="w-[clamp(9rem,32%,14rem)] shrink-0 space-y-3 border-r border-edge-subtle p-3 text-body" aria-label="记忆作用域">
         <ScopeButton
           label="全部"
           count={directory.total}
@@ -260,14 +273,14 @@ function ManageBody({ manager }: { manager: MemoryManager }) {
             </div>
           </div>
         )}
-        {manager.actionError && <p className="text-meta text-red-400">{manager.actionError}</p>}
+        {manager.actionError && <p role="alert" className="text-meta text-red-400">{manager.actionError}</p>}
 
         {!manager.loaded ? (
-          <p className="py-10 text-center text-body text-fg-tertiary">{manager.loadError ?? '读取中…'}</p>
+          <p role="status" className="py-10 text-center text-body text-fg-tertiary">{manager.loadError ?? '读取中…'}</p>
         ) : manager.items.length === 0 ? (
           <EmptyList manager={manager} />
         ) : (
-          <ul key={filterKey(filter)} className="flex flex-col divide-y divide-edge-subtle/80">
+          <ul key={filterKey(filter)} className="@container flex flex-col divide-y divide-edge-subtle/80">
             {manager.items.map((m) => (
               <ItemRow key={m.id} item={m} manager={manager} onEdit={() => setEditing(m)} />
             ))}
@@ -275,8 +288,9 @@ function ManageBody({ manager }: { manager: MemoryManager }) {
         )}
       </div>
 
-      <MemoryEditDialog open={!!editing} item={editing} onClose={() => setEditing(null)} />
+      <MemoryEditDialog plugin={manager.plugin} open={!!editing} item={editing} onClose={() => setEditing(null)} />
       <MemoryEditDialog
+        plugin={manager.plugin}
         open={creating}
         item={null}
         defaultScope={manager.focus ?? undefined}
@@ -330,6 +344,7 @@ function ScopeButton({
 
 /** 列表上方：当前筛到的作用域说明 + 「清空」（已删除连接 / 已不存在分组尤其需要）。 */
 function FilterHeader({ manager }: { manager: MemoryManager }) {
+  if (manager.plugin) return null;
   const { filter, directory, selectedEntry } = manager;
   let text: string | null = null;
   let clearable: ScopeEntry[] = [];
@@ -371,7 +386,7 @@ function EmptyList({ manager }: { manager: MemoryManager }) {
   return (
     <div className="py-10 text-center text-body leading-relaxed text-fg-secondary">
       <Brain size={24} strokeWidth={1.5} className="mx-auto mb-2 text-fg-tertiary" />
-      {emptyLibraryHint}
+      当前范围还没有记忆。点「新增」写下第一条。
     </div>
   );
 }
@@ -381,9 +396,9 @@ function ItemRow({ item, manager, onEdit }: { item: MemoryItem; manager: MemoryM
   const showScope = manager.filter.kind !== 'scope';
   const titleOnly = effectiveInject(item) === 'title';
   return (
-    <li className="group flex min-w-0 gap-3 py-3">
+    <li className="group flex min-w-0 flex-col gap-2 py-3 @lg:flex-row @lg:gap-3">
       <div className="min-w-0 flex-1">
-        <div className="flex min-w-0 items-center gap-2">
+        <div className="flex min-w-0 flex-wrap items-center gap-2 @lg:flex-nowrap">
           {item.pinned && <Pin className="h-3 w-3 shrink-0 text-indigo-400" aria-label="置顶" />}
           <span className="min-w-0 truncate text-body font-medium text-fg" title={item.title}>{item.title}</span>
           <span className="shrink-0 rounded bg-surface-raised px-2 py-px text-caption text-fg-secondary">{KIND_LABELS[item.kind]}</span>
@@ -400,10 +415,10 @@ function ItemRow({ item, manager, onEdit }: { item: MemoryItem; manager: MemoryM
         <p className="mt-1 line-clamp-3 whitespace-pre-wrap break-words text-meta leading-relaxed text-fg-secondary">{item.content}</p>
         <div className="mt-1 text-caption text-fg-disabled">
           {showScope && <>{scopeLabel(scopeOf(item), connections)} · </>}
-          {SOURCE_LABELS[item.source]}记的 · {relativeTime(item.updatedAt)}
+          {SOURCE_LABELS[item.source]}记的{item.updatedAt && ' · ' + relativeTime(item.updatedAt)}
         </div>
       </div>
-      <div className="flex shrink-0 items-start gap-1 opacity-0 transition-opacity group-hover:opacity-100 group-focus-within:opacity-100">
+      <div className="flex shrink-0 flex-wrap items-start gap-1 transition-opacity @lg:opacity-0 group-hover:opacity-100 group-focus-within:opacity-100">
         <RowAction onClick={() => void manager.togglePin(item)}>{item.pinned ? '取消置顶' : '置顶'}</RowAction>
         {!injectLocked(item) && (
           <RowAction onClick={() => void manager.toggleInject(item)}>{titleOnly ? '改成全文' : '改成仅标题'}</RowAction>

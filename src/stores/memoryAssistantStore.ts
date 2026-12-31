@@ -36,12 +36,14 @@ export type AssistantReplyEntry = Extract<AssistantEntry, { role: 'assistant' }>
 
 /**
  * 记忆管理页的整理助手：用户一句话（「把重复的合并」「从历史会话整理 web-01 的记忆」），
- * 它查看 / 改记忆、翻历史会话，一次请求的所有改动是同一批，「撤销这次」一键回退。
+ * 查看或修改当前库、翻历史会话。只有内置记忆生成可撤销的操作记录。
  *
  * 状态放在 store 而不是组件里：请求可能跑几十秒，用户中途离开设置页再回来，
  * 对话和结果都得还在（后端照跑，进度事件照收）。
  */
 interface AssistantState {
+  target: memoryApi.MemoryTarget;
+  useTarget: (target: memoryApi.MemoryTarget) => void;
   entries: AssistantEntry[];
   runningId: string | null;
   /** 用户在助手里点名选的模型（空 = 沿用记忆模型设置 / 默认模型）。只存在本机。 */
@@ -98,6 +100,14 @@ function historyFrom(entries: AssistantEntry[]): AssistantTurn[] {
 }
 
 export const useMemoryAssistantStore = create<AssistantState>((set, get) => ({
+  target: { selection: '', revision: null },
+  useTarget: ({ selection, revision }) => {
+    const { target, runningId } = get();
+    if (target.selection === selection && target.revision === revision) return;
+    // 关掉面板不影响整理。改选记忆库或账号时则不能让新请求重放旧库的历史。
+    set({ target: { selection, revision }, entries: [], runningId: null });
+    if (runningId) void memoryApi.memoryAssistantCancel(runningId).catch(() => {});
+  },
   entries: [],
   runningId: null,
   modelId: readModelId(),
@@ -128,12 +138,14 @@ export const useMemoryAssistantStore = create<AssistantState>((set, get) => ({
               const steps = ev.step ? upsertStep(e.steps, ev.step) : e.steps;
               return ev.kind === 'tool' ? { ...e, text: '', activity: ev.text, steps } : { ...e, steps };
             }
+            if (s.target.revision) return e;
             return { ...e, batchId: ev.batchId ?? e.batchId, ops: mergeOps(e.ops, ev.ops ?? []) };
           }),
         }));
       });
     }
-    const history = historyFrom(get().entries);
+    const { target, entries, modelId } = get();
+    const history = historyFrom(entries);
     const runId = crypto.randomUUID();
     const at = new Date().toISOString();
     set((s) => ({
@@ -158,7 +170,7 @@ export const useMemoryAssistantStore = create<AssistantState>((set, get) => ({
       ],
     }));
     try {
-      const reply = await memoryApi.memoryAssistantRun(runId, history, text, focus, get().modelId);
+      const reply = await memoryApi.memoryAssistantRun(runId, history, text, focus, modelId, target);
       set((s) => ({
         entries: patchRun(s.entries, runId, (e) => ({
           ...e,
@@ -166,8 +178,8 @@ export const useMemoryAssistantStore = create<AssistantState>((set, get) => ({
           status: 'done',
           activity: null,
           steps: reply.steps?.length ? reply.steps : e.steps,
-          batchId: reply.batchId ?? e.batchId,
-          ops: mergeOps(e.ops, reply.ops),
+          batchId: target.revision ? null : reply.batchId ?? e.batchId,
+          ops: target.revision ? [] : mergeOps(e.ops, reply.ops),
         })),
       }));
     } catch (err) {
@@ -191,6 +203,7 @@ export const useMemoryAssistantStore = create<AssistantState>((set, get) => ({
   },
 
   undo: async (entryId) => {
+    if (get().target.revision) return;
     const entry = get().entries.find((e) => e.id === entryId);
     if (!entry || entry.role !== 'assistant' || !entry.batchId) return;
     await memoryApi.memoryRevertBatch(entry.batchId);
@@ -200,6 +213,7 @@ export const useMemoryAssistantStore = create<AssistantState>((set, get) => ({
   },
 
   undoOp: async (entryId, opId) => {
+    if (get().target.revision) return;
     await memoryApi.memoryRevertOp(opId);
     set((s) => ({
       entries: s.entries.map((e) =>

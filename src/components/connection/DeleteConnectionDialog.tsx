@@ -18,13 +18,13 @@ interface Props {
 
 /**
  * 删除连接的确认框。
- * - 这台机器有长期记忆时多一个复选框：同时删掉，或者留着
+ * - 这台机器有内置记忆时多一个复选框：同时删掉，或者留着
  *   （留下的会出现在「设置 → 记忆 → 已删除的连接」里，之后再决定）。
  * - 这台机器有对话时说明它们会被归档保留在「聊天历史 → 已删除的服务器」里，到期自动清理；
  *   另给一个复选框可以现在就彻底删掉。
  */
 export default function DeleteConnectionDialog({ connection, onClose, onConfirm }: Props) {
-  const memoryCount = useHostMemoryCount(connection?.id ?? null);
+  const memory = useHostMemoryCount(connection?.id ?? null);
   const conversationCount = useConnectionConversationCount(connection?.id ?? null);
   const retentionDays = useSettingsStore((s) => s.settings.archiveRetentionDays ?? 30);
   const [deleteMemories, setDeleteMemories] = useState(false);
@@ -58,7 +58,7 @@ export default function DeleteConnectionDialog({ connection, onClose, onConfirm 
             </span>
           </label>
         )}
-        {memoryCount > 0 && (
+        {memory.count > 0 && (
           <label className="flex cursor-pointer items-start gap-2.5 text-read text-fg-secondary">
             <input
               type="checkbox"
@@ -67,13 +67,14 @@ export default function DeleteConnectionDialog({ connection, onClose, onConfirm 
               className="mt-0.5 h-4 w-4 accent-red-500"
             />
             <span>
-              同时删除这台机器的 {memoryCount} 条记忆
+              {memory.label}
               <span className="mt-0.5 block text-meta text-fg-tertiary">
-                不删的话会留在「设置 → 记忆 → 已删除的连接」里
+                {memory.keepHint}
               </span>
             </span>
           </label>
         )}
+        {memory.pluginNotice && <p className="text-meta leading-relaxed text-fg-secondary">{memory.pluginNotice}</p>}
         <div className="flex justify-end gap-2">
           <button
             type="button"
@@ -85,7 +86,7 @@ export default function DeleteConnectionDialog({ connection, onClose, onConfirm 
           <button
             type="button"
             onClick={() =>
-              connection && onConfirm(connection, deleteMemories, deleteConversations)
+              connection && onConfirm(connection, deleteMemories && memory.count > 0, deleteConversations)
             }
             className="rounded-lg bg-red-600 px-4 py-2 text-read font-medium text-white hover:bg-red-500 active:scale-[0.97] transition"
           >

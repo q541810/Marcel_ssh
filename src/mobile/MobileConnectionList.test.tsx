@@ -6,6 +6,7 @@ import { MOBILE_SWITCH_TAB_EVENT, reportMobileTab } from '@/lib/mobileTabs';
 import type { SavedConnection, Session } from '@/lib/types';
 import { useSettingsStore } from '@/stores/settingsStore';
 import * as memoryApi from '@/lib/memoryApi';
+import { setForcedPlatform } from '@/platform';
 import { useMemoryStore } from '@/stores/memoryStore';
 
 (globalThis as Record<string, unknown>).IS_REACT_ACT_ENVIRONMENT = true;
@@ -95,7 +96,7 @@ vi.mock('@/lib/tauriEvent', () => ({ subscribeTauriEvent: () => () => {} }));
 vi.mock('@/lib/memoryApi', () => ({
   memoryOverview: vi.fn(),
   memorySummaries: vi.fn(async () => []),
-  memoryCountForConnection: vi.fn(async () => 0),
+  memoryCountForConnection: vi.fn(async () => ({ count: 0, pluginAvailable: false })),
 }));
 
 // 新建/编辑连接的浮层与此处无关，渲染它只会把密钥库等依赖拖进来。
@@ -162,6 +163,8 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  setForcedPlatform(null);
+  useMemoryStore.getState().setPendingFocus(undefined);
   act(() => root?.unmount());
   container?.remove();
   document.body.innerHTML = '';
@@ -176,8 +179,11 @@ it('连接卡片只按主机取记忆条数，跨设备删除后入口消失', a
     .mockResolvedValueOnce([]);
   render();
   await act(async () => {});
-  const button = () => container.querySelector('[aria-label="生产机 的记忆（2 条）"]');
+  const button = () => container.querySelector<HTMLButtonElement>('[aria-label="生产机 的内置记忆（2 条）"]');
   expect(button()).not.toBeNull();
+  setForcedPlatform('mobile');
+  await act(async () => button()!.click());
+  expect(useMemoryStore.getState().pendingFocus).toEqual({ scope: { scope: 'host', key: 'c1' }, builtin: true });
   await act(async () => useMemoryStore.getState().refreshFromBackend());
   expect(button()).toBeNull();
   expect(counts).toHaveBeenCalledTimes(2);
@@ -400,6 +406,23 @@ describe('删除确认框走隐私模式口径', () => {
     await openDeleteConfirm();
 
     expect(document.body.textContent ?? '').toContain('删除连接「root@10.0.0.1:22」');
+  });
+
+  it('只允许删除内置记忆，零条时仍提示先处理另存的插件记忆', async () => {
+    vi.mocked(memoryApi.memoryCountForConnection).mockResolvedValueOnce({ count: 0, pluginAvailable: true });
+    render();
+    await openDeleteConfirm();
+    expect(document.body.textContent).toContain('插件记忆会单独保留');
+    expect(document.body.textContent).not.toContain('同时删除这台机器的');
+  });
+
+  it('未安装记忆插件时只提示内置记忆的条数，不默认勾选', async () => {
+    vi.mocked(memoryApi.memoryCountForConnection).mockResolvedValueOnce({ count: 2, pluginAvailable: false });
+    render();
+    await openDeleteConfirm();
+    expect(document.body.textContent).toContain('同时删除这台机器的 2 条内置记忆');
+    expect(document.querySelector<HTMLInputElement>('[role="dialog"] input[type=checkbox]')?.checked).toBe(false);
+    expect(document.body.textContent).not.toContain('插件记忆会单独保留');
   });
 
   it('有名字时仍用名字（脱敏只碰主机口径，不动用户起的名字）', async () => {

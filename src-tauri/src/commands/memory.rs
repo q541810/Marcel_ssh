@@ -16,7 +16,7 @@ use crate::memory::model::{BatchContext, MemoryOpRecord, ReflectionNote, WriteOp
 use crate::memory::reflect::{emit_changed, MemoryProvider};
 use crate::memory::store::{ScopeSummary, StoreError};
 use crate::memory::{MemoryItem, MemoryStore, ScopeRef, Source};
-use crate::plugins::ProviderBinding;
+use crate::plugins::{PluginManager, ProviderBinding};
 use crate::AppState;
 
 fn store_err(e: StoreError) -> AppError {
@@ -173,7 +173,11 @@ pub async fn memory_conversation_injected(
             ..Default::default()
         })
     };
-    match MemoryProvider::current(state.inner()).await {
+    let provider = match conversation_id.as_deref() {
+        Some(id) => MemoryProvider::current_for_conversation(state.inner(), id).await,
+        None => MemoryProvider::current(state.inner()).await,
+    };
+    match provider {
         Some(MemoryProvider::Plugin(binding)) => Ok(InjectedMemories {
             enabled: true,
             provider: Some(binding),
@@ -259,17 +263,40 @@ async fn read_builtin_injected(
     })
 }
 
-/// 删连接确认框：这台机器有几条记忆（0 条时不显示那个复选框）。
+#[derive(Serialize)]
+#[serde(untagged, rename_all_fields = "camelCase")]
+pub enum ConnectionMemoryCount {
+    Count(usize),
+    WithPlugins {
+        count: usize,
+        plugin_available: bool,
+    },
+}
+
+/// 删连接只会清理内置记忆，插件的记录需要用户在相应库中另行处理。
+/// 旧调用只取数量，按需附带插件提示，不额外走一次 IPC。
 #[tauri::command]
 pub async fn memory_count_for_connection(
     state: State<'_, AppState>,
+    manager: State<'_, PluginManager>,
     connection_id: String,
-) -> Result<usize, AppError> {
-    state
+    include_plugin_status: Option<bool>,
+) -> Result<ConnectionMemoryCount, AppError> {
+    let count = state
         .memory
         .store
         .count_scope(&ScopeRef::host(connection_id))
-        .map_err(store_err)
+        .map_err(store_err)?;
+    if include_plugin_status.unwrap_or(false) {
+        // 无法核对插件库时仍提示“可能另有记录”，不误导用户已清理全部数据。
+        let plugin_available = manager.has_memory_provider().await.unwrap_or(true);
+        Ok(ConnectionMemoryCount::WithPlugins {
+            count,
+            plugin_available,
+        })
+    } else {
+        Ok(ConnectionMemoryCount::Count(count))
+    }
 }
 
 /// 删除一整个作用域（管理页「清空这台机器 / 这个已删除连接的记忆」）。返回 batch id 供撤销。
@@ -294,6 +321,7 @@ pub async fn memory_delete_scope(
 
 /// 整理助手：跑一次请求（进度经 `memory-assistant-progress` 事件推送）。
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
 pub async fn memory_assistant_run(
     state: State<'_, AppState>,
     run_id: String,
@@ -301,6 +329,8 @@ pub async fn memory_assistant_run(
     prompt: String,
     focus: Option<ScopeRef>,
     model_id: Option<String>,
+    selection: Option<String>,
+    revision: Option<String>,
 ) -> Result<AssistantReply, AppError> {
     let prompt = prompt.trim();
     if prompt.is_empty() {
@@ -313,6 +343,8 @@ pub async fn memory_assistant_run(
         prompt,
         focus,
         model_id.as_deref(),
+        selection.as_deref(),
+        revision.as_deref(),
     )
     .await
 }

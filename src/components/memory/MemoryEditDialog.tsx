@@ -33,12 +33,15 @@ import {
 } from '@/lib/memory';
 import { useConnectionStore } from '@/stores/connectionStore';
 import { useMemoryStore } from '@/stores/memoryStore';
+import type { PluginLibrary } from './usePluginMemory';
 
 interface Props {
   open: boolean;
   onClose: () => void;
   /** 要改的那条；`null` = 新增。 */
   item: MemoryItem | null;
+  /** 历史中的操作卡始终编辑生成这张卡的内置记忆。管理页则显式传当前插件。 */
+  plugin?: PluginLibrary;
   /** 新增时预选的作用域（管理页当前筛选的那个）。 */
   defaultScope?: ScopeRef;
   /** 保存成功（返回写入后的那条）。 */
@@ -66,7 +69,7 @@ function useScopeOptions(current: ScopeRef) {
   }, [connections, current]);
 }
 
-export default function MemoryEditDialog({ open, onClose, item, defaultScope, onSaved }: Props) {
+export default function MemoryEditDialog({ open, onClose, item, defaultScope, onSaved, plugin }: Props) {
   const mobile = useMemo(() => isMobilePlatform(collectPlatformHints()), []);
   const [title, setTitle] = useState('');
   const [content, setContent] = useState('');
@@ -77,6 +80,7 @@ export default function MemoryEditDialog({ open, onClose, item, defaultScope, on
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const titleRef = useRef<HTMLInputElement>(null);
+  const editor = useRef<AbortController>();
 
   useEffect(() => {
     if (!open) return;
@@ -90,6 +94,9 @@ export default function MemoryEditDialog({ open, onClose, item, defaultScope, on
     setSaving(false);
     // 桌面打开即可输入；手机不抢焦点（会弹键盘挡住表单）。
     if (!mobile) requestAnimationFrame(() => titleRef.current?.focus());
+    const session = new AbortController();
+    editor.current = session;
+    return () => session.abort();
   }, [open, item, defaultScope, mobile]);
 
   const scopeOptions = useScopeOptions(scope);
@@ -112,7 +119,9 @@ export default function MemoryEditDialog({ open, onClose, item, defaultScope, on
     : null;
 
   const save = async () => {
-    if (invalid || saving) return;
+    if (invalid || saving || plugin?.writing) return;
+    const session = editor.current;
+    if (!session || session.signal.aborted) return;
     setSaving(true);
     setError(null);
     let op: MemoryWriteOp;
@@ -141,10 +150,15 @@ export default function MemoryEditDialog({ open, onClose, item, defaultScope, on
       };
     }
     try {
-      const [rec] = await useMemoryStore.getState().apply([op]);
-      onSaved?.(rec?.after ?? null);
+      if (plugin) await plugin.apply(op, item);
+      else {
+        const [rec] = await useMemoryStore.getState().apply([op]);
+        if (!session.signal.aborted) onSaved?.(rec?.after ?? null);
+      }
+      if (session.signal.aborted) return;
       onClose();
     } catch (e) {
+      if (session.signal.aborted) return;
       setError(getErrorMessage(e));
       setSaving(false);
     }
@@ -154,11 +168,15 @@ export default function MemoryEditDialog({ open, onClose, item, defaultScope, on
     <span className={`tabular-nums ${n > max ? 'text-red-400' : 'text-fg-tertiary'}`}>{n}/{max}</span>
   );
 
-  const fieldClass =
-    'w-full rounded-lg bg-surface border border-edge px-3 py-2 text-body text-fg placeholder:text-fg-tertiary focus:outline-none focus:border-indigo-500 transition-colors';
+  const fieldClass = 'field w-full rounded-lg px-3 py-2 text-body text-fg';
 
   const form = (
     <div className="flex flex-col gap-4">
+      {plugin && (
+        <p className="text-meta text-fg-secondary wrap-anywhere">
+          保存到「<bdi>{plugin.name}</bdi>」，不会修改内置记忆。
+        </p>
+      )}
       <label className="flex flex-col gap-2">
         <span className="flex items-baseline justify-between text-meta text-fg-secondary">
           <span>标题</span>
@@ -278,42 +296,49 @@ export default function MemoryEditDialog({ open, onClose, item, defaultScope, on
         <Toggle checked={pinned} onChange={setPinned} />
       </div>
       {(error || (invalid && (titleLen > 0 || contentLen > 0))) && (
-        <p className="text-meta text-red-400">{error ?? invalid}</p>
+        <p role="alert" className="text-meta text-red-400 wrap-anywhere">{error ?? invalid}</p>
       )}
     </div>
   );
 
+  const close = () => {
+    editor.current?.abort();
+    if (saving && plugin) plugin.stopWriting();
+    onClose();
+  };
   const actions = (
     <div className="flex justify-end gap-2">
       <button
         type="button"
-        onClick={onClose}
-        className="rounded-lg px-4 py-2 text-body text-fg-secondary hover:bg-state-mid/60 transition"
+        onClick={close}
+        className="hit-area rounded-lg px-4 py-2 text-body text-fg-secondary hover:bg-state-mid/60 transition"
       >
-        取消
+        {saving && plugin ? '停止写入' : '取消'}
       </button>
       <button
         type="button"
         onClick={() => void save()}
-        disabled={!!invalid || saving}
-        className="rounded-lg bg-indigo-600 px-4 py-2 text-body font-medium text-white hover:bg-indigo-500 transition disabled:opacity-40"
+        disabled={!!invalid || saving || plugin?.writing}
+        className="hit-area rounded-lg bg-indigo-600 px-4 py-2 text-body font-medium text-white hover:bg-indigo-500 transition disabled:opacity-40"
       >
         {saving ? '保存中…' : '保存'}
       </button>
     </div>
   );
 
-  const heading = item ? '编辑内置记忆' : '新增内置记忆';
+  const heading = plugin
+    ? item ? '编辑插件记忆' : '新增插件记忆'
+    : item ? '编辑内置记忆' : '新增内置记忆';
 
   if (mobile) {
     return (
-      <MobileSheet open={open} onClose={onClose} title={heading} footer={actions}>
+      <MobileSheet open={open} onClose={close} title={heading} footer={actions}>
         <div className="px-4 pb-4">{form}</div>
       </MobileSheet>
     );
   }
   return (
-    <Modal open={open} onClose={onClose} title={heading}>
+    <Modal open={open} onClose={close} title={heading}>
       <div className="flex flex-col gap-5 px-5 pt-4 pb-5">
         {form}
         {actions}

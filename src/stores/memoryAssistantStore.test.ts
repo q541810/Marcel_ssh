@@ -26,7 +26,39 @@ const emit = (ev: Record<string, unknown>) => handlers.forEach((h) => h(ev));
 
 describe('memoryAssistantStore', () => {
   beforeEach(() => {
-    useMemoryAssistantStore.setState({ entries: [], runningId: null });
+    useMemoryAssistantStore.setState(useMemoryAssistantStore.getInitialState(), true);
+  });
+
+  it('改选账号时停止上一修订的助手请求，不把旧回复或历史交给新账号', async () => {
+    const api = await import('@/lib/memoryApi');
+    const state = useMemoryAssistantStore.getState;
+    vi.mocked(api.memoryAssistantCancel).mockResolvedValue(true);
+    const active = { selection: 'current', revision: 'first' };
+    state().useTarget(active);
+    const first = state().send('整理第一家', null);
+    finishRun({ text: '第一家的内容', ops: [], batchId: null });
+    await first;
+    const pending = state().send('正在整理第一家', null);
+    const oldId = state().runningId;
+    const oldReply = finishRun;
+    const next = { selection: 'current', revision: 'second' };
+    state().useTarget(next);
+    expect(api.memoryAssistantCancel).toHaveBeenCalledWith(oldId);
+    expect(state().entries).toEqual([]);
+    const newTask = state().send('整理第二家', null);
+    const newId = state().runningId;
+    expect(api.memoryAssistantRun).toHaveBeenLastCalledWith(newId, [], '整理第二家', null, '', next);
+    oldReply({ text: '迟到的第一家内容', ops: [], batchId: null });
+    await pending;
+    expect(state().runningId).toBe(newId);
+    expect(JSON.stringify(state().entries)).not.toContain('第一家');
+    emit({ runId: newId, kind: 'ops', batchId: 'unexpected', ops: [{ id: 1 }] });
+    expect(state().entries.slice(-1)[0]).toMatchObject({ batchId: null, ops: [] });
+    finishRun({ text: '第二家已整理', ops: [{ id: 1 }], batchId: 'unexpected' });
+    await newTask;
+    expect(state().entries.slice(-1)[0]).toMatchObject({ batchId: null, ops: [] });
+    state().useTarget({ selection: 'back', revision: null });
+    expect(state().entries).toEqual([]);
   });
 
   it('工具调用前模型顺口说的话不留在正文里，结束时正文与流式内容一致（不整段换掉）', async () => {

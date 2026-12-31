@@ -120,8 +120,8 @@ function NoteLine({ note, mobile }: { note: ReflectionNote; mobile: boolean }) {
                     {busy === 'batch' ? '撤销中…' : '全部撤销'}
                   </button>
                 )}
-                <button type="button" className={btn} onClick={() => openMemorySettings()}>
-                  在记忆管理里查看
+                <button type="button" className={btn} onClick={() => openMemorySettings(undefined, 'builtin')}>
+                  在内置记忆管理里查看
                 </button>
               </div>
               {error && <p className="mt-1 text-meta text-red-400">{error}</p>}
@@ -205,11 +205,11 @@ function IntroCard({ mobile, onDone }: { mobile: boolean; onDone: () => void }) 
       <p className="mt-1.5 text-meta leading-relaxed text-fg-secondary">
         对话停下来一会儿后，会用{model ? `「${model}」` : '这段对话正在用的模型'}回顾刚才的内容，
         把值得长期记住的习惯、机器上的事实和踩过的坑记下来，下次在这台机器上自动带给 Agent。
-        记下的东西会在对话里列出来，每一条都能撤销。
+        内置记忆的改动会在对话里列出，可逐条撤销。插件记忆需在对应的记忆库里处理。
       </p>
       <p className="mt-1 text-meta leading-relaxed text-fg-tertiary">
         每次复盘是一次简短的模型调用，花费计入本会话的 token 用量。
-        可以在「设置 → 记忆」里换一个便宜的记忆模型，或者关掉它。
+        可以在「设置 → 记忆」里更换记忆模型，或关闭所有对话的后台复盘。
       </p>
       {error && <p className="mt-1.5 text-meta text-red-400">{error}</p>}
       <div className="mt-2.5 flex flex-wrap items-center justify-end gap-2">

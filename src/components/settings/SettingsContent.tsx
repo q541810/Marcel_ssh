@@ -12,6 +12,7 @@ import { ConversationArchiveSection } from './ConversationArchiveSection';
 import { ModelServiceSection } from './ModelServiceSection';
 import { NotificationSection } from './NotificationSection';
 import { MemoryManageSection, MemorySection } from './MemorySection';
+import { useMemorySource } from '@/components/memory/useMemoryProviderSettings';
 import { ThemeSection } from './ThemeSection';
 import { WorkspaceLayoutSection } from './WorkspaceLayoutSection';
 import { ToolCapabilitiesSection } from './ToolCapabilitiesSection';
@@ -67,6 +68,8 @@ export function SettingsContent({ activeCategory, searchQuery, onNavigate }: Set
   }, [activeCategory, searchQuery, items]);
 
   const isSearching = searchQuery.trim().length > 0;
+  const memorySource = useMemorySource();
+  const showManager = visibleSections.includes('settings-memory-manage');
 
   // 「内置风险规则」二级页：挂在 Agent 分类里，打开时替换整个分类内容（搜索时不进，
   // 搜索结果里的"内置风险规则"入口行点了才进）。进去回到顶部，返回时回到离开前的位置。
@@ -104,8 +107,8 @@ export function SettingsContent({ activeCategory, searchQuery, onNavigate }: Set
     { id: 'settings-agent-limits', element: <AgentLimitsSection /> },
     { id: 'settings-notification', element: <NotificationSection /> },
     { id: 'settings-conversations', element: <ConversationArchiveSection /> },
-    { id: 'settings-memory', element: <MemorySection active={visibleSections.includes('settings-memory')} /> },
-    { id: 'settings-memory-manage', element: <MemoryManageSection active={visibleSections.includes('settings-memory-manage')} /> },
+    { id: 'settings-memory', element: <MemorySection source={memorySource} active={showManager || visibleSections.includes('settings-memory')} /> },
+    { id: 'settings-memory-manage', element: <MemoryManageSection source={memorySource} active={showManager} /> },
     { id: 'settings-experimental', element: <ToolCapabilitiesSection active={visibleSections.includes('settings-experimental')} /> },
     {
       id: 'settings-plugins',

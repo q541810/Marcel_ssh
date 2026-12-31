@@ -9,6 +9,7 @@ import type {
   AssistantReply,
   AssistantTurn,
   InjectedMemories,
+  MemoryItem,
   MemoryOpRecord,
   MemoryOverview,
   MemoryWriteOp,
@@ -20,6 +21,43 @@ import type {
 /** 记忆管理页：全部记忆 + 各作用域计数。 */
 export async function memoryOverview(): Promise<MemoryOverview> {
   return invoke<MemoryOverview>("memory_overview");
+}
+
+/** 不向插件传递连接清单。目标与用户打开管理页时看到的选择、授权修订一致。 */
+export interface MemoryTarget {
+  selection: string;
+  revision: string | null;
+}
+
+export interface PluginMemoryTarget extends MemoryTarget {
+  revision: string;
+}
+
+export interface MemoryCopyReport {
+  copied: number;
+  skipped: number;
+  failed: number;
+  error?: string | null;
+}
+
+interface PluginRequest extends PluginMemoryTarget {
+  requestId: string;
+}
+
+export function memoryPluginOverview(request: PluginRequest) {
+  return invoke<MemoryOverview>('memory_plugin_overview', { ...request });
+}
+
+export function memoryPluginApply(request: PluginRequest, op: MemoryWriteOp, previousScope?: ScopeRef) {
+  return invoke<void>('memory_plugin_apply', { ...request, op, previousScope });
+}
+
+export function memoryPluginCopy(request: PluginRequest, items: MemoryItem[]) {
+  return invoke<MemoryCopyReport>('memory_plugin_copy', { ...request, items });
+}
+
+export function memoryPluginCancel(requestId: string) {
+  return invoke<boolean>('memory_plugin_cancel', { requestId });
 }
 
 /** 连接列表只取计数。即使旧后端仍返回正文，也不把这次读取当成完整概览。 */
@@ -66,8 +104,17 @@ export async function memoryConversationInjected(
   });
 }
 
-export async function memoryCountForConnection(connectionId: string): Promise<number> {
-  return invoke<number>("memory_count_for_connection", { connectionId });
+export interface ConnectionMemoryCount {
+  count: number;
+  pluginAvailable: boolean;
+}
+
+/** 删除连接时仅检查是否安装过记忆服务，不读取插件里的记录。 */
+export async function memoryCountForConnection(connectionId: string): Promise<ConnectionMemoryCount> {
+  const result = await invoke<number | ConnectionMemoryCount>("memory_count_for_connection", {
+    connectionId, includePluginStatus: true,
+  });
+  return typeof result === 'number' ? { count: result, pluginAvailable: false } : result;
 }
 
 export async function memoryDeleteScope(
@@ -84,6 +131,7 @@ export async function memoryAssistantRun(
   focus: ScopeRef | null,
   /** 用户在助手里点名选的模型；空 = 沿用记忆模型设置 / 默认模型。 */
   modelId: string,
+  target: MemoryTarget,
 ): Promise<AssistantReply> {
   return invoke<AssistantReply>("memory_assistant_run", {
     runId,
@@ -91,6 +139,8 @@ export async function memoryAssistantRun(
     prompt,
     focus,
     modelId: modelId || null,
+    selection: target.selection,
+    revision: target.revision,
   });
 }
 

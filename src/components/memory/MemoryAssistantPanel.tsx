@@ -14,6 +14,7 @@ import { assistantSuggestions } from './assistantSuggestions';
 interface Props {
   /** 管理页当前筛到的作用域：助手默认围绕它整理。 */
   focus: ScopeRef | null;
+  plugin: boolean;
   mobile?: boolean;
 }
 
@@ -31,7 +32,7 @@ const INPUT_MAX_HEIGHT = 120;
  * 气泡、工具卡、记忆卡、分组、展开、流式跟随都是同一套，不另画一份。跟随规则也由它负责：
  * 在底部就跟着新内容走，往上翻着读就不抢位置；这里只在自己发送时叫它回到底部。
  */
-export default function MemoryAssistantPanel({ focus, mobile = false }: Props) {
+export default function MemoryAssistantPanel({ focus, mobile = false, plugin }: Props) {
   const entries = useMemoryAssistantStore((s) => s.entries);
   const runningId = useMemoryAssistantStore((s) => s.runningId);
   const connections = useConnectionStore((s) => s.connections);
@@ -73,8 +74,8 @@ export default function MemoryAssistantPanel({ focus, mobile = false }: Props) {
         {entries.length === 0 ? (
           <div className="flex flex-col gap-3">
             <p className={`${mobile ? 'text-body' : 'text-body'} leading-relaxed text-fg-secondary`}>
-              不用一条条手动改：告诉它要怎么整理，它会查看记忆、翻以前的会话，然后一次改好。
-              每次的改动都能一键撤销。
+              告诉助手怎么整理，它会查看记忆和以前的会话。
+              {plugin ? '改动写入当前插件后，无法在这里一键撤销。' : '每次的改动都能一键撤销。'}
               {focusLabel && <span className="text-fg-tertiary">（当前围绕 {focusLabel}）</span>}
             </p>
             <div className="flex flex-wrap gap-2">

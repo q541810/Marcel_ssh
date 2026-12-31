@@ -10,11 +10,13 @@ import {
   sortForList,
   type MemoryFilter,
   type MemoryItem,
+  type MemoryWriteOp,
   type ScopeEntry,
   type ScopeRef,
 } from '@/lib/memory';
 import { useConnectionStore } from '@/stores/connectionStore';
 import { useMemoryStore } from '@/stores/memoryStore';
+import { usePluginMemory, type ManagedPlugin } from './usePluginMemory';
 
 const UNDO_VISIBLE_MS = 10_000;
 
@@ -27,35 +29,38 @@ export interface UndoOffer {
  * 记忆管理页的共享逻辑（桌面 `MemorySection` 与手机 `MobileMemorySection` 共用）：
  * 作用域目录、筛选 + 搜索、删除 / 置顶 / 全文↔仅标题 / 清空作用域，以及删除后的「撤销」。
  *
- * 删除不弹确认框：所有写入都有操作日志，误删了点「撤销」就回来 —— 比每次都问
- * 「确定吗」更不打断，也更不会被习惯性点掉。
+ * 内置库删除可撤销。插件没有内置日志，删除前单独确认，不能清空内置作用域。
  */
-export function useMemoryManager(active: boolean) {
-  const overview = useMemoryStore((s) => s.overview);
-  const loadError = useMemoryStore((s) => s.overviewError);
+export function useMemoryManager(managed?: ManagedPlugin) {
+  const remote = usePluginMemory(managed);
+  const { plugin } = remote;
+  const builtin = useMemoryStore((s) => managed ? null : s.overview);
+  const builtinError = useMemoryStore((s) => managed ? null : s.overviewError);
+  const overview = managed ? remote.overview : builtin;
+  const loadError = managed ? remote.error : builtinError;
   const pendingFocus = useMemoryStore((s) => s.pendingFocus);
   const connections = useConnectionStore((s) => s.connections);
-  const [filter, setFilter] = useState<MemoryFilter>({ kind: 'all' });
+  const [filter, setFilter] = useState<MemoryFilter>(() => pendingFocus?.scope
+    ? { kind: 'scope', ref: pendingFocus.scope } : { kind: 'all' });
   const [query, setQuery] = useState('');
   const [undo, setUndo] = useState<UndoOffer | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
+  const [deleting, setDeleting] = useState<MemoryItem | null>(null);
 
-  // 搜索「插件」时桌面也会挂载这段来建索引，别提前读取内置库或清掉未读标记。
-  // 首次可见后，后续变更由 memoryStore 的订阅负责，不必在每次切回手机设置时重读。
+  // 只有用户打开当前库的管理区后才会挂载。不能把内置概览当作插件读取失败的兜底。
   const requested = useRef(false);
   useEffect(() => {
-    if (!active || requested.current) return;
+    if (managed || requested.current) return;
     requested.current = true;
     void useMemoryStore.getState().loadOverview();
-  }, [active]);
+  }, [managed]);
 
   // 别处要求「打开并定位到某个作用域」（连接右键「这台机器的记忆」）：消费一次。
   useEffect(() => {
-    if (!active || pendingFocus === undefined) return;
-    setFilter(pendingFocus ? { kind: 'scope', ref: pendingFocus } : { kind: 'all' });
+    if (pendingFocus === undefined) return;
+    setFilter(pendingFocus.scope ? { kind: 'scope', ref: pendingFocus.scope } : { kind: 'all' });
     setQuery('');
-    useMemoryStore.getState().setPendingFocus(undefined);
-  }, [active, pendingFocus]);
+  }, [pendingFocus]);
 
   const directory = useMemo(
     () => buildScopeDirectory(overview?.summaries ?? [], connections),
@@ -73,9 +78,9 @@ export function useMemoryManager(active: boolean) {
   // 「新」标记：这次打开看到过的，离开页面时清掉（看的时候还亮着，免得一眼没看清就没了）。
   const seen = useRef(new Set<string>());
   useEffect(() => {
-    if (!active) return;
+    if (managed) return;
     for (const m of items) if (m.isNew) seen.current.add(m.id);
-  }, [active, items]);
+  }, [managed, items]);
   useEffect(
     () => () => {
       const ids = [...seen.current];
@@ -99,25 +104,27 @@ export function useMemoryManager(active: boolean) {
     }
   }, []);
 
-  const remove = useCallback(
+  const write = useCallback(async (op: MemoryWriteOp, item: MemoryItem) => {
+    if (!plugin) return useMemoryStore.getState().apply([op]);
+    await plugin.apply(op, item);
+    return [];
+  }, [plugin]);
+
+  const deleteItem = useCallback(
     (item: MemoryItem) =>
       run(async () => {
-        const [rec] = await useMemoryStore
-          .getState()
-          .apply([{ op: 'delete', id: item.id, expectedVersion: item.version }]);
+        const [rec] = await write({ op: 'delete', id: item.id, expectedVersion: item.version }, item);
         if (rec) setUndo({ text: `已删除「${item.title}」`, batchId: rec.batchId });
       }),
-    [run],
+    [run, write],
   );
 
   const togglePin = useCallback(
     (item: MemoryItem) =>
       run(async () => {
-        await useMemoryStore
-          .getState()
-          .apply([{ op: 'update', id: item.id, expectedVersion: item.version, pinned: !item.pinned }]);
+        await write({ op: 'update', id: item.id, expectedVersion: item.version, pinned: !item.pinned }, item);
       }),
-    [run],
+    [run, write],
   );
 
   /**
@@ -128,30 +135,29 @@ export function useMemoryManager(active: boolean) {
     (item: MemoryItem) =>
       run(async () => {
         const next = effectiveInject(item) === 'title' ? 'full' : 'title';
-        await useMemoryStore
-          .getState()
-          .apply([{ op: 'update', id: item.id, expectedVersion: item.version, inject: next }]);
+        await write({ op: 'update', id: item.id, expectedVersion: item.version, inject: next }, item);
       }),
-    [run],
+    [run, write],
   );
 
   const clearScope = useCallback(
     (entry: ScopeEntry) =>
       run(async () => {
+        if (plugin) return;
         const r = await memoryApi.memoryDeleteScope(entry.ref);
         if (r.count > 0) setUndo({ text: `已清空 ${entry.label} 的 ${r.count} 条记忆`, batchId: r.batchId });
       }),
-    [run],
+    [run, plugin],
   );
 
   const undoLast = useCallback(
     () =>
       run(async () => {
-        if (!undo) return;
+        if (!undo || plugin) return;
         await useMemoryStore.getState().revertBatch(undo.batchId);
         setUndo(null);
       }),
-    [run, undo],
+    [run, undo, plugin],
   );
 
   /** 当前筛选落在单个作用域上：整理助手据此「聚焦」、新增据此预选。 */
@@ -174,6 +180,10 @@ export function useMemoryManager(active: boolean) {
   );
 
   return {
+    plugin,
+    reloading: remote.busy,
+    stopReading: remote.stopReading,
+    reload: managed ? remote.reload : useMemoryStore.getState().loadOverview,
     loaded: overview !== null,
     loadError,
     directory,
@@ -186,7 +196,13 @@ export function useMemoryManager(active: boolean) {
     selectedEntry,
     mcpCount,
     mcpNewCount,
-    remove,
+    remove: (item: MemoryItem) => plugin ? setDeleting(item) : deleteItem(item),
+    deleting,
+    cancelDelete: () => setDeleting(null),
+    confirmDelete: () => {
+      if (deleting && plugin) void deleteItem(deleting);
+      setDeleting(null);
+    },
     togglePin,
     toggleInject,
     clearScope,
