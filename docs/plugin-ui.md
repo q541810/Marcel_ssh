@@ -97,7 +97,7 @@
 | 包裹 | `mode: "wrap"`。在 `inline` 中用恰好一个 `{"kind":"content"}` 指明原内容放在哪里 |
 | 替换 | `mode: "replace"`。用 `inline` 提供替代内容，不能包含 `content`。只改变显示，原数据仍由宿主管理 |
 
-例如下面这项放在 `ui` 数组里，另授予 `ui:model-tag`。点击后仍由 Marcel 打开模型选择器。模型名称区域只支持布局、文字和 `content`，不能在原按钮里再塞按钮。
+例如下面这项放在 `ui` 数组里，另授予 `ui:model-tag`。点击后仍由 Marcel 打开模型选择器。模型名称区域只支持布局、文字和 `content`，不能在原按钮里再塞按钮。手机上标签和模型名共用一行，建议使用简短标记，给模型名留出空间。
 
 ```json
 {
@@ -106,7 +106,7 @@
   "label": "标注当前模型",
   "mode": "wrap",
   "inline": { "kind": "row", "children": [
-    { "kind": "badge", "text": "模型" },
+    { "kind": "badge", "text": "AI" },
     { "kind": "content" }
   ] }
 }

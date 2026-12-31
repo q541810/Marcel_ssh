@@ -73,7 +73,7 @@ python examples/plugins/build.py mode-rust --test
 | 传输估算 → ZIP 传输时间 | 桌面右键 ZIP 文件，或在手机点文件行尾的更多操作。信息卡改为 ZIP 大小和「按 20 Mbps 估算」按钮。插件只用字节数，不读文件内容和路径 |
 | 权限换算 → 传输估算页的子位置 | 同时启用两个插件，在「传输估算」下方点「权限换算」。停用传输估算后，权限换算仍可从工作台进入 |
 | 权限换算 → 终端 | Windows 在终端右键菜单打开浮窗，Android 从终端工具栏打开。安装时只选本机对应的入口 |
-| 文本计数 → 在当前模型名前加标签 | 模型名称旁出现「模型」标记。原名称仍保留，点击照常选择模型 |
+| 文本计数 → 在当前模型名前加标签 | 模型名称旁出现「AI」标记。原名称仍保留，点击照常选择模型 |
 | 文本计数 → 离线小工坊的字词统计卡片 | 启用「离线小工坊」后让 Agent 用它统计字词。展开成功的工具卡即可看到「字词与阅读时长」和换行显示的原结果。宿主用 `source` 在本地渲染，结果不会传给计数插件的 WASM |
 
 开发时可以对照 [传输估算清单](transfer-rust/manifest.in.json) 和 [权限换算清单](mode-rust/manifest.in.json)。前一个在表单中留出 `tools`，后一个用 `plugin:example.transfer-rust:tools` 加入此处。两者不共享输入和结果。自由页的 [布局](mode-rust/page.html)、[样式](mode-rust/page.css) 和 [交互](mode-rust/page.js) 在构建时写进清单的 `web`。点选权限位只更新页面，点「解释权限」才调用 [WASM](mode-rust/lib.rs)。

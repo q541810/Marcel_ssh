@@ -2,7 +2,7 @@
   "formatVersion": 1,
   "id": "example.text-meter-go",
   "name": "文本计数",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "description": "在对话旁统计手动粘贴的文本。可标注当前模型，并把离线小工坊的字词统计结果排成阅读卡片。",
   "api": "^2.4",
   "runtime": "wasm32-wasip1",
@@ -35,7 +35,7 @@
       "inline": {
         "kind": "row",
         "children": [
-          { "kind": "badge", "text": "模型" },
+          { "kind": "badge", "text": "AI" },
           { "kind": "content" }
         ]
       }
