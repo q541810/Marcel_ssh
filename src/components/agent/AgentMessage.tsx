@@ -1,6 +1,7 @@
 import { highlightPlainText } from './historyHighlight';
 import { Check, ChevronDown, Copy, Undo2 } from 'lucide-react';
-import { memo, useMemo, useState, useEffect, useRef } from 'react';
+import { memo, useMemo, useState, useEffect, useRef, type ReactNode } from 'react';
+import { PluginSlot } from '@/components/plugins/PluginSlot';
 import type { AgentMessage as AgentMessageType } from '@/lib/types';
 import UserMessageAttachments from './UserMessageAttachments';
 import SkillChips from './SkillChips';
@@ -137,6 +138,40 @@ function RetryIndicator({ message }: { message: AgentMessageType }) {
   );
 }
 
+/** 只交出普通正文的显示位置。命中全文检索时，原文和高亮必须仍能看见。 */
+function MessageText({
+  role, sourceText, searchKeyword, children,
+}: {
+  role: 'user' | 'assistant';
+  sourceText?: string;
+  searchKeyword?: string;
+  children: ReactNode;
+}) {
+  if (searchKeyword?.trim()) return children;
+  return (
+    <PluginSlot
+      name="agent.message.body"
+      slotKey={role}
+      context={{ role }}
+      sourceText={sourceText}
+      className="min-w-0 max-w-full"
+    >
+      {children}
+    </PluginSlot>
+  );
+}
+
+const MessageAfter = memo(function MessageAfter({ role }: { role: 'user' | 'assistant' }) {
+  return (
+    <PluginSlot
+      name="agent.message.after"
+      slotKey={role}
+      context={{ role }}
+      className={`mt-1 flex max-w-full flex-wrap items-center gap-1.5 ${role === 'user' ? 'justify-end' : ''}`}
+    />
+  );
+});
+
 function AgentMessage({
   message,
   grouped = false,
@@ -214,9 +249,15 @@ function AgentMessage({
             </div>
           )}
           {displayContent ? (
-            <div className="mono-bubble max-w-full rounded-xl bg-surface-raised px-3 py-2 text-read text-fg whitespace-pre-wrap [overflow-wrap:anywhere]">
-              {highlightPlainText(displayContent, searchKeyword)}
-            </div>
+            <MessageText
+              role="user"
+              sourceText={message.userInput ? userInput?.text : displayContent}
+              searchKeyword={searchKeyword}
+            >
+              <div className="mono-bubble max-w-full rounded-xl bg-surface-raised px-3 py-2 text-read text-fg whitespace-pre-wrap [overflow-wrap:anywhere]">
+                {highlightPlainText(displayContent, searchKeyword)}
+              </div>
+            </MessageText>
           ) : null}
           {userInput?.pluginRewritten && (
             <span className="mt-1 text-caption text-fg-tertiary">插件已改写</span>
@@ -233,6 +274,7 @@ function AgentMessage({
               </button>
             </div>
           )}
+          <MessageAfter role="user" />
           <div
             className={`mt-1 flex w-max max-w-full items-center justify-end gap-2 text-caption text-fg-tertiary transition duration-200 ease-standard focus-within:opacity-100 focus-within:translate-y-0 ${
               alwaysShowActions
@@ -329,9 +371,14 @@ function AgentMessage({
             <div className="text-read text-fg-tertiary italic">（无内容）</div>
           )
         ) : (
-          <div className={MARKDOWN_CLASS}>
-            <MarkdownBody key={message.id} content={message.content} searchKeyword={searchKeyword} />
-          </div>
+          <>
+            <MessageText role="assistant" sourceText={message.content} searchKeyword={searchKeyword}>
+              <div className={MARKDOWN_CLASS}>
+                <MarkdownBody key={message.id} content={message.content} searchKeyword={searchKeyword} />
+              </div>
+            </MessageText>
+            <MessageAfter role="assistant" />
+          </>
         )}
       </div>
     </div>

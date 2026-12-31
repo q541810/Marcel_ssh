@@ -1,7 +1,8 @@
 import { highlightPlainText } from './historyHighlight';
 import { ArrowRight } from 'lucide-react';
-import { memo, useState, useEffect, useRef, useCallback } from 'react';
+import { memo, useState, useEffect, useRef, useCallback, type ReactNode } from 'react';
 import type { AgentMessage } from '@/lib/types';
+import { PluginSlot } from '@/components/plugins/PluginSlot';
 import FileChangeView from './FileChangeView';
 import LiveOutputPanel, { TOOL_OUTPUT_PANEL_CLASS } from './LiveOutputPanel';
 import LiveToolOutput from './LiveToolOutput';
@@ -11,6 +12,7 @@ import ToolFileChips from './ToolFileChips';
 import ToolImageSnapshots from './ToolImageSnapshots';
 import PluginArtifacts from './PluginArtifacts';
 import { pluginArtifactIds } from '@/lib/pluginArtifacts';
+import { fullOutput } from '@/lib/liveOutputSegments';
 import { useSettingsStore } from '@/stores/settingsStore';
 import { readWebToolStatus, webToolChips, webToolDetails, webToolNotice } from '@/lib/webToolStatus';
 import {
@@ -145,8 +147,9 @@ function ToolCallCard({ message, autoExpand, searchKeyword, messageId, onExpandC
   }, [message.isExecuting, setExpanded]);
 
   // Handle tool result messages (from stored history or live stream)
-  if (message.toolResult) {
-    const tr = message.toolResult;
+  const tr = message.toolResult;
+  const readResult = useCallback(() => tr ? fullOutput(tr) : '', [tr]);
+  if (tr) {
     const preview = toolPreview(tr.toolName, tr.arguments, tr.summary);
     // 参数主体是文件改动的工具展开后渲染 diff；不认识的工具回退原始输出。
     const fileChangeTool = fileChangeToolName(tr.toolName);
@@ -232,6 +235,25 @@ function ToolCallCard({ message, autoExpand, searchKeyword, messageId, onExpandC
     const webNotice = webStatus ? webToolNotice(webStatus) : null;
     const webDetails = webStatus ? webToolDetails(webStatus) : [];
     const artifactIds = pluginArtifactIds(message);
+    // 仅允许定制成功的结果正文。审批、错误、附件和跳转始终由宿主显示。
+    const resultBody = (body: ReactNode) => {
+      if (!tr.success || tr.blocked || tr.wasAborted || tr.wasTimeout || searchKeyword?.trim() ||
+          isExecuting || message.modelApproval?.status === 'checking') return body;
+      // sourceText 只给宿主的本地文本节点。长日志按需解压，不在每次渲染时拼接。
+      const sourceText = fileChangeTool || message.imagePaths?.length || tr.metadata?.kind === 'pluginArtifacts'
+        ? undefined : tr.outputPages?.length ? readResult : tr.result;
+      return (
+        <PluginSlot
+          name="agent.tool.body"
+          slotKey={tr.toolName}
+          context={{ tool: tr.toolName }}
+          sourceText={sourceText}
+          className="min-w-0 max-w-full"
+        >
+          {body}
+        </PluginSlot>
+      );
+    };
 
     return (
       <ToolCardFrame
@@ -435,7 +457,7 @@ function ToolCallCard({ message, autoExpand, searchKeyword, messageId, onExpandC
           <LiveOutputPanel text={tr.result || ''} pages={tr.outputPages} executing={!!isExecuting} />
         </TransientReveal>
         <Reveal show={expanded && !isExecuting}>
-          {tr.success && fileChangeTool ? (
+          {tr.success && fileChangeTool ? resultBody(
             <FileChangeView toolName={fileChangeTool} arguments={tr.arguments || {}} metadata={tr.metadata} />
           ) : (
             <div className={TOOL_OUTPUT_PANEL_CLASS}>
@@ -451,11 +473,13 @@ function ToolCallCard({ message, autoExpand, searchKeyword, messageId, onExpandC
                   查看完整调研过程 →
                 </button>
               )}
-              <pre className="text-meta text-fg-secondary whitespace-pre max-h-64 max-w-full overflow-x-auto overflow-y-auto font-mono leading-relaxed">
-                {tr.outputPages
-                  ? <LiveToolOutput text={tr.result} pages={tr.outputPages} searchKeyword={searchKeyword} />
-                  : highlightPlainText(tr.result || 'no output', searchKeyword)}
-              </pre>
+              {resultBody(
+                <pre className="text-meta text-fg-secondary whitespace-pre max-h-64 max-w-full overflow-x-auto overflow-y-auto font-mono leading-relaxed">
+                  {tr.outputPages
+                    ? <LiveToolOutput text={tr.result} pages={tr.outputPages} searchKeyword={searchKeyword} />
+                    : highlightPlainText(tr.result || 'no output', searchKeyword)}
+                </pre>
+              )}
             </div>
           )}
         </Reveal>

@@ -4,6 +4,7 @@ import { useDebugStore, DEBUG_REASONING_EFFORTS } from "@/stores/debugStore";
 import { effectiveModel, modelLabel, modelReasoningEfforts } from "@/lib/llmRegistry";
 import type { AgentConversation, AgentMode, LlmRegistry, SessionStatus, Skill } from "@/lib/types";
 import { AgentDraft, AgentTextarea } from "../AgentDraft";
+import { AgentInputPlugins } from "../AgentInputPlugins";
 import { useAgentInputMaxHeight } from "@/hooks/useViewportSize";
 import { useFileDrop } from "@/hooks/useFileDrop";
 import AgentCommandMenu, {
@@ -167,6 +168,8 @@ export function AgentComposer({
           disabled={!canInteract}
           className="w-full px-4 pt-3 pb-1.5 text-read text-fg placeholder:text-fg-tertiary bg-transparent outline-none disabled:opacity-50 resize-none overflow-y-auto leading-relaxed"
         />
+
+        <AgentInputPlugins />
 
         {/* Toolbar：+ 附件 / 模式 / 模型 —— 发送按钮右对齐 */}
         <div className="flex items-center px-1.5 pb-1.5">

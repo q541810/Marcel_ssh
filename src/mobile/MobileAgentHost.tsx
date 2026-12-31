@@ -39,6 +39,7 @@ import type { AgentMessage, AgentMode, Skill } from "@/lib/types";
 import { expandSkillForInput } from "@/lib/skillInvocation";
 import MobileSessionTranscript from "./MobileSessionTranscript";
 import { AgentDraft, AgentTextarea } from "@/components/agent/AgentDraft";
+import { AgentInputPlugins } from "@/components/agent/AgentInputPlugins";
 import { useAgentInputMaxHeight } from "@/hooks/useViewportSize";
 import { isCommandDraft } from "@/components/agent/agentCommandEntries";
 import PlanList from "@/components/agent/PlanList";
@@ -749,7 +750,9 @@ export default function MobileAgentHost({
               disabled={!canInteract || !ids}
               className="w-full min-h-[2.5rem] resize-none overflow-y-auto bg-transparent px-3.5 pt-3 pb-1 text-body text-fg placeholder:text-fg-tertiary outline-none focus:outline-none focus-visible:outline-none disabled:opacity-50"
             />
-            <div className="group/toolbar flex items-center px-1.5 pb-1.5">
+            <AgentInputPlugins />
+            {/* 分屏窄到只剩模型图标时，停止、插入和排队整组换行，避免用量环遮住模型入口。 */}
+            <div className="group/toolbar flex items-center gap-y-3 px-1.5 pb-1.5 max-[440px]:has-[[data-queue-actions]]:flex-wrap">
               {/* 附件按钮：图片/文本文件导入 */}
               <button
                 type="button"
@@ -868,7 +871,7 @@ export default function MobileAgentHost({
                 取消压缩（紫，压缩不能暂停，这是它唯一的出路）；否则 = 发送。 */}
             <AgentDraft draftKey={draftKey}>
               {(sendDraft) => (
-              <>
+              <div className="ml-auto flex shrink-0 items-center">
             <button
               type="button"
               onClick={() =>
@@ -914,7 +917,7 @@ export default function MobileAgentHost({
                 onInsert={isStopping ? undefined : () => void handleSend(true)}
               />
             )}
-              </>
+              </div>
               )}
             </AgentDraft>
             </div>

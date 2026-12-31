@@ -2,6 +2,8 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
+import { listPluginUi } from '@/lib/localPlugins';
+import { PluginUiProvider } from '@/components/plugins/PluginUiProvider';
 import { LOCAL_SESSION_SENTINEL } from '@/lib/toolCatalog';
 import { agentLoadActiveMessages, agentSetSessionModel, saveSettings } from '@/lib/tauri';
 import { useConversationStore } from '@/stores/conversationStore';
@@ -37,6 +39,10 @@ vi.mock('@/lib/tauri', () => ({
 }));
 vi.mock('@tauri-apps/plugin-clipboard-manager', () => ({
   writeText: vi.fn().mockResolvedValue(undefined),
+}));
+vi.mock('@/lib/localPlugins', async (importOriginal) => ({
+  ...await importOriginal<typeof import('@/lib/localPlugins')>(),
+  listPluginUi: vi.fn(),
 }));
 vi.mock('@tauri-apps/api/event', () => ({ listen: vi.fn().mockResolvedValue(vi.fn()) }));
 vi.mock('@tauri-apps/plugin-dialog', () => ({
@@ -173,6 +179,36 @@ afterEach(() => {
   act(() => root.unmount());
   host.remove();
   vi.unstubAllGlobals();
+});
+
+it('手机输入区的插件保留软键盘换行和发送键，进入只读子对话时随输入框一起收起', async () => {
+  vi.mocked(listPluginUi).mockResolvedValue([
+    {
+      pluginId: 'example.mobile', pluginName: '手机工具', revision: 'mobile',
+      contribution: {
+        id: 'mobile', label: '工具', slot: 'agent.input.right',
+        platforms: ['android'], inline: { kind: 'badge', text: '手机专用入口' },
+      },
+    },
+    {
+      pluginId: 'example.mobile', pluginName: '手机工具', revision: 'mobile',
+      contribution: {
+        id: 'desktop', label: '工具', slot: 'agent.input.left',
+        platforms: ['windows'], inline: { kind: 'badge', text: '桌面专用入口' },
+      },
+    },
+  ]);
+  await act(async () => root.render(<PluginUiProvider mobile><MobileAgentHost /></PluginUiProvider>));
+  expect(host.querySelector('[aria-label="输入区插件"]')?.textContent).toContain('手机专用入口');
+  expect(host.textContent).not.toContain('桌面专用入口');
+  expect(host.querySelector('[aria-label="发送"]')).not.toBeNull();
+  const input = host.querySelector<HTMLTextAreaElement>('textarea:not([aria-hidden])')!;
+  const enter = new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true });
+  act(() => { input.dispatchEvent(enter); });
+  expect(enter.defaultPrevented).toBe(false);
+  await act(async () => setActiveSubConversation(LOCAL_SESSION_SENTINEL));
+  expect(host.querySelector('[aria-label="输入区插件"]')).toBeNull();
+  expect(subConversationBarText()).toContain('返回主对话');
 });
 
 it.each([true, false])('切换加载期间不能改到上个标签的模型，选择后显示实际模型和保存结果（保存成功 %s）', async (saved) => {

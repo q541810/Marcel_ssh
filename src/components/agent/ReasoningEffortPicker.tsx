@@ -5,6 +5,7 @@ import { useAnimatedPresence } from '@/hooks/useAnimatedPresence';
 import type { LlmRegistry } from '@/lib/types';
 import { effectiveDefaultModel, isPluginChannel, modelLabel } from '@/lib/llmRegistry';
 import { pluginChannelStatus, useModelPlugins } from '@/lib/useModelPlugins';
+import { PluginSlot } from '@/components/plugins/PluginSlot';
 import './ReasoningEffortPicker.css';
 
 const EFFORT_LABELS: Record<string, string> = {
@@ -243,7 +244,18 @@ export function ReasoningEffortPicker({
         aria-controls={isOpen ? id : undefined}
       >
         <SlidersHorizontal size={13} className="shrink-0" aria-hidden="true" />
-        <span className="min-w-0 max-w-[8rem] truncate max-[440px]:group-has-[[data-queue-actions]]/toolbar:hidden">{hasModelSettings ? resolvedModelName : label}</span>
+        <span className="min-w-0 max-w-[8rem] truncate max-[440px]:group-has-[[data-queue-actions]]/toolbar:hidden">
+          {hasModelSettings ? (
+            <PluginSlot
+              name="agent.model.label"
+              as="span"
+              className="pointer-events-none flex max-h-6 min-w-0 items-start gap-1 overflow-hidden"
+              context={{ model: resolvedModelName }}
+            >
+              {resolvedModelName}
+            </PluginSlot>
+          ) : label}
+        </span>
         <ChevronDown
           size={12}
           className={`shrink-0 transition-transform duration-200 max-[440px]:group-has-[[data-queue-actions]]/toolbar:hidden ${isOpen ? 'rotate-180' : ''}`}

@@ -3,6 +3,10 @@ import { act, createRef, Profiler } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { AgentMessage } from '@/lib/types';
+import * as localPlugins from '@/lib/localPlugins';
+import type { UiRegistration } from '@/lib/pluginUi';
+import { buildUiRegistry } from '@/lib/pluginUiRegistry';
+import { PluginUiRuntime } from '@/components/plugins/pluginUiRuntime';
 import { useConversationHistoryStore } from '@/stores/conversationHistoryManager';
 import { useConversationStore } from '@/stores/conversationStore';
 import { useTaskStore } from '@/stores/taskStore';
@@ -448,6 +452,106 @@ describe('real virtualizer integration', { timeout: 20_000 }, () => {
     });
     await settle();
     expect(renderedIds()).not.toContain('m5000');
+  });
+
+  it('行内插件并行操作滚出屏幕后仍完成，回到这行恢复独立表单和结果，撤权后清空', async () => {
+    data = fixture(300);
+    const entries: UiRegistration[] = ['one', 'two'].map((id) => ({
+      pluginId: 'example', pluginName: '测试', revision: 'rev1',
+      contribution: {
+        id, label: id, slot: 'agent.tool.after', key: 'bash',
+        inline: { kind: 'stack', children: [
+          { kind: 'input', id: 'note', label: id },
+          { kind: 'button', action: 'submit', label: '执行' },
+          { kind: 'output' },
+        ] },
+      },
+    }));
+    for (const i of [150, 152]) {
+      data[i] = { ...data[i], role: 'tool', content: '',
+        toolResult: { toolName: 'bash', result: 'ok', summary: 'test', success: true, blocked: false } };
+    }
+    const pending: ((output: string) => void)[] = [];
+    const failed: ((err: unknown) => void)[] = [];
+    const cancel = vi.spyOn(localPlugins, 'cancelPendingPluginRequest').mockImplementation(() => {});
+    const run = vi.spyOn(localPlugins, 'runPluginUi').mockImplementation(() => new Promise((resolve, reject) => {
+      pending.push((output) => resolve({ output, elapsedMs: 1, memoryBytes: 1 }));
+      failed.push(reject);
+    }));
+    async function renderAt(highlightMessageId: string, items = entries) {
+      const registry = buildUiRegistry(items, 'android');
+      await act(async () => root.render(
+        <PluginUiRuntime.Provider value={{ registry, mobile: true, show: vi.fn(), reload: vi.fn() }}>
+          <AgentMessageList messages={data} listRef={handle} highlightMessageId={highlightMessageId} />
+        </PluginUiRuntime.Provider>,
+      ));
+      await settle();
+    }
+    const row = () => viewport.querySelector<HTMLElement>('[data-message-id="m150"]')!;
+    const input = () => row().querySelector<HTMLInputElement>('input')!;
+    const buttons = () => row().querySelectorAll<HTMLButtonElement>('[data-plugin-ui-inline] button');
+    function edit(text: string) {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(input(), text);
+      input().dispatchEvent(new Event('input', { bubbles: true }));
+    }
+    await renderAt('m150');
+    const original = row();
+    await act(async () => edit('仅本行'));
+    await act(async () => { buttons()[0].click(); buttons()[1].click(); });
+    expect(run).toHaveBeenCalledTimes(2);
+    // 窗口最小化期间显示高度变化，恢复时的重测也不能中断请求。
+    heights.set('m150', 400);
+    vi.spyOn(document, 'visibilityState', 'get').mockReturnValue('visible');
+    await act(async () => {
+      document.dispatchEvent(new Event('visibilitychange'));
+      await new Promise((resolve) => setTimeout(resolve, 60));
+    });
+    expect(row()).toBe(original);
+    await act(async () => {
+      viewport.tabIndex = -1;
+      viewport.focus();
+      handle.current!.scrollToBottom();
+    });
+    await settle();
+    expect(renderedIds()).toContain('m299');
+    expect(renderedIds()).not.toContain('m152');
+    expect(row()).toBe(original);
+    await act(async () => pending[0]('结果一'));
+    await settle();
+    expect(row()).toBe(original);
+    await act(async () => pending[1]('结果二'));
+    await settle();
+    expect(cancel).not.toHaveBeenCalled();
+    expect(row()).toBeNull();
+    await renderAt('m151');
+    await renderAt('m150');
+    expect(input().value).toBe('仅本行');
+    expect(row().querySelectorAll('input')[1].value).toBe('');
+    expect(row().textContent).toContain('结果一');
+    expect(row().textContent).toContain('结果二');
+    const other = viewport.querySelector('[data-message-id="m152"]')!;
+    expect(other.querySelector('input')!.value).toBe('');
+    expect(other.textContent).not.toContain('结果一');
+    await act(async () => edit('新输入'));
+    await act(async () => buttons()[0].click());
+    await act(async () => handle.current!.scrollToBottom());
+    await settle();
+    await act(async () => failed[2]({ kind: 'PluginRun', message: '这个操作失败了' }));
+    await settle();
+    expect(row()).toBeNull();
+    await renderAt('m151');
+    await renderAt('m150');
+    expect(row().textContent).toContain('这个操作失败了');
+    expect(row().textContent).toContain('输入已修改');
+    expect(input().value).toBe('新输入');
+    await act(async () => buttons()[0].click());
+    expect(row().textContent).not.toContain('这个操作失败了');
+    await renderAt('m150', []);
+    expect(cancel).toHaveBeenCalledOnce();
+    await act(async () => pending[3]('过期结果'));
+    await renderAt('m150');
+    expect(input().value).toBe('');
+    expect(row().textContent).not.toMatch(/结果一|结果二|过期结果/);
   });
 
   it('shows a retryable archive error without clearing history or repeatedly loading', async () => {

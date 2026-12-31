@@ -4,6 +4,9 @@ import {
 } from 'react';
 import { Virtualizer, type VirtualizerHandle } from 'virtua';
 import type { AgentMessage } from '@/lib/types';
+import { PluginSlot } from '@/components/plugins/PluginSlot';
+import { PluginUiRuntime } from '@/components/plugins/pluginUiRuntime';
+import { MessagePluginContext, useMessagePluginHost } from '@/hooks/messagePluginState';
 import {
   clearUserGesture, isGestureActive, isNearBottom, isUpwardScroll, markUserGesture,
 } from '@/lib/agentScroll';
@@ -129,6 +132,19 @@ function MessageBody({ message, grouped, ...props }: {
 }
 const MemoMessageBody = memo(MessageBody);
 
+// 统一放在结果行之后，专有视图（记忆、提问、子任务等）也能追加入口。
+// 不把插件按钮放进卡片的折叠按钮，收起卡片仍能使用。
+const ToolAfter = memo(function ToolAfter({ tool, grouped }: { tool: string; grouped?: boolean }) {
+  return (
+    <PluginSlot
+      name="agent.tool.after"
+      slotKey={tool}
+      context={{ tool }}
+      className={`flex min-w-0 max-w-full flex-wrap items-center gap-1.5 py-1 ${grouped ? 'pl-3' : ''}`}
+    />
+  );
+});
+
 // Register only committed views, outside ref/layout updates that can recurse during measurement.
 function DedicatedViewRetention({
   rowKey, onVisit,
@@ -153,6 +169,10 @@ function MessageList({
   ));
   // 首次派发处汇总时间线，每次续派保留自己的行和消息 id。
   const { messages } = useMemo(() => deriveSubagentMessages(sourceMessages, { tailActive }), [sourceMessages, tailActive]);
+  const viewCache = useRef<MessageViewCache>(new Map());
+  const { registry } = useContext(PluginUiRuntime);
+  const { views: pluginViews, running: pluginRuns } = useMessagePluginHost(viewCache.current);
+  useIsomorphicLayoutEffect(() => pluginViews.prune(registry.byToken), [pluginViews, registry]);
   const [visibleCount, setVisibleCount] = useState(() => {
     const target = highlightMessageId ? messages.findIndex((m) => m.id === highlightMessageId) : -1;
     return target < 0 ? PAGE_SIZE : Math.min(messages.length, messages.length - target + PAGE_SIZE);
@@ -163,7 +183,11 @@ function MessageList({
     const index = messages.findIndex((m) => m.id === highlightMessageId);
     if (index >= 0) setVisibleCount((n) => Math.max(n, Math.min(messages.length, messages.length - index + PAGE_SIZE)));
   }, [highlightMessageId, messages]);
-  const start = alignedWindowStart(messages, Math.max(PAGE_SIZE, visibleCount));
+  // 新消息到达，到下方 effect 扩大分页窗口之间的这一帧也不能卸载正在运行的插件。
+  const firstRunning = pluginRuns.size ? messages.findIndex((m) => pluginRuns.has(m.id)) : -1;
+  const start = alignedWindowStart(messages, Math.max(
+    PAGE_SIZE, visibleCount, firstRunning < 0 ? 0 : messages.length - firstRunning,
+  ));
   const previousStart = useRef(start);
   useEffect(() => {
     const added = messages.length - previousMessages.current.length;
@@ -232,7 +256,6 @@ function MessageList({
   const virtual = typeof ResizeObserver !== 'undefined';
   const [margin, setMargin] = useState(0);
   const pinned = useRef(!highlightMessageId);
-  const viewCache = useRef<MessageViewCache>(new Map());
   const [retained, setRetained] = useState<ReadonlySet<string>>(() => new Set());
   const retainDedicatedView = useCallback((rowKey: string) => {
     setRetained((old) => retainRecent(old, rowKey, maxRetainedViews));
@@ -447,11 +470,14 @@ function MessageList({
     // A temporarily unloaded snapshot is not evidence of a rollback/deletion.
     if (!messages.length) return;
     const ids = new Set(messages.map((m) => m.id));
-    for (const id of viewCache.current.keys()) if (!ids.has(id)) viewCache.current.delete(id);
+    const cache = viewCache.current;
+    const size = cache.size;
+    for (const id of cache.keys()) if (!ids.has(id)) cache.delete(id);
+    if (size !== cache.size) pluginViews.prune(registry.byToken);
     const keys = new Set(rows.map((r) => r.key));
     setRetained((old) => [...old].every((key) => keys.has(key)) ? old
       : new Set([...old].filter((key) => keys.has(key))));
-  }, [messages, rows]);
+  }, [messages, rows, pluginViews, registry]);
   // New/just-hidden zero slots must be measured once. Otherwise the virtualizer
   // assigns its default estimate to an offscreen empty slot and invents scroll space.
   const [, measuredEmptySlots] = useState(0);
@@ -467,7 +493,8 @@ function MessageList({
   // phantom heights on the book (a blank band) and invisible rows. On becoming visible,
   // audit every mounted slot: book size vs actual DOM — remount only the mismatched
   // ones (fresh initial measurement), leaving healthy views like retained iframes alone.
-  const [repair, setRepair] = useState<{ epoch: number; keys: ReadonlySet<string> }>(() => ({ epoch: 0, keys: new Set<string>() }));
+  // 每个槽位独立记重挂次数。修复别处的行高时，不能让上次修过且正在运行插件的行重新挂载。
+  const [repair, setRepair] = useState<ReadonlyMap<string, number>>(() => new Map());
   const slotsRef = useRef(slots);
   slotsRef.current = slots;
   useEffect(() => {
@@ -480,6 +507,7 @@ function MessageList({
       if (!container || !listNode || !root.current) return;
       const keys: string[] = [];
       slotsRef.current.forEach((slot, index) => {
+        if (slot.rows?.some((row) => row.kind === 'message' && pluginRuns.has(row.message.id))) return;
         const inner = root.current?.querySelector<HTMLElement>(`[data-virtual-row-key="${CSS.escape(slot.key)}"]`);
         if (!inner?.isConnected) return;
         let wrapper: HTMLElement = inner;
@@ -491,7 +519,11 @@ function MessageList({
         if (!Number.isFinite(cached)) return;
         if (Math.abs(cached - wrapper.getBoundingClientRect().height) > 1) keys.push(slot.key);
       });
-      if (keys.length) setRepair((old) => ({ epoch: old.epoch + 1, keys: new Set(keys) }));
+      if (keys.length) setRepair((old) => {
+        const next = new Map(old);
+        for (const key of keys) next.set(key, (next.get(key) ?? 0) + 1);
+        return next;
+      });
     };
     // 窗口刚恢复的瞬间布局还没稳定（容器可能是 0 尺寸、行高是过渡值），此时比对会把几乎所有行
     // 判成「账实不符」而整批重挂（子对话里一大堆工具卡/iframe → 黑屏）。
@@ -512,7 +544,7 @@ function MessageList({
     };
     document.addEventListener('visibilitychange', onVisibility);
     return () => { cancelAnimationFrame(frame); document.removeEventListener('visibilitychange', onVisibility); };
-  }, [virtual, visible]);
+  }, [virtual, visible, pluginRuns]);
   // ssrCount 让首帧在测量前就有内容，但 virtua 的 store 会一直停在「SSR 窗口」
   // （只渲染前 ssrCount 个槽位），直到第一次有效滚动才退出。内容不足一屏的会话滚不动，
   // 第 12 个槽位之后的行（新会话第一轮的后续工具卡、回复）就只剩 active 时露一下面。
@@ -526,7 +558,7 @@ function MessageList({
     return slot.rows.some((row) => {
     const active = row.kind === 'message' && (
       row.message.isExecuting || row.message.isThinking || row.message.isLoading || row.message.isRetrying
-      || row.message.compaction?.status === 'running'
+      || row.message.compaction?.status === 'running' || pluginRuns.has(row.message.id)
     );
     return held.has(row.key) || retained.has(row.key) || active || exiting.has(row.key) || entering.has(row.key)
       || foldAnchorKey === row.key || capture?.row === row.key;
@@ -577,6 +609,9 @@ function MessageList({
           ${flash === message.id ? 'bg-indigo-500/20 ring-1 ring-indigo-400/30' : ''}`}>
         <MemoMessageBody message={message} grouped={row.grouped} rollbackDisabled={rollbackDisabled}
           onRollback={onRollback} onCopy={onCopy} searchKeyword={matched.has(message.id) ? searchKeyword : undefined} alwaysShowActions={alwaysShowActions} />
+        {message.toolResult && !message.isExecuting && message.modelApproval?.status !== 'checking' && (
+          <ToolAfter tool={message.toolResult.toolName} grouped={row.grouped} />
+        )}
         {footer && onCopyText && <TurnActions footer={footer} onCopyText={onCopyText} onFork={onFork} mobile={alwaysShowActions} />}
         {notesView}
       </div>
@@ -594,7 +629,7 @@ function MessageList({
       {renderRow(row)}
     </ToolFoldRow>;
   };
-  const slotElement = ({ key, rows: members }: MessageSlot) => <Fragment key={repair.keys.has(key) ? `${key}#${repair.epoch}` : key}>
+  const slotElement = ({ key, rows: members }: MessageSlot) => <Fragment key={repair.has(key) ? `${key}#${repair.get(key)}` : key}>
     {members?.length ? (members[0].kind === 'message' ? rowElement(members[0])
       : <div data-virtual-row-collection className="min-w-0 flow-root">{members.map(rowElement)}</div>)
       : <div data-virtual-row-key={key} data-virtual-row-hidden="true" aria-hidden="true" style={{ height: 0, overflow: 'hidden' }} />}
@@ -620,10 +655,12 @@ function MessageList({
         </button> : readOnlyLoading ? '正在加载…' : '加载更早消息...'}
       </div>}
       <div ref={listStart}>
-        {virtual ? <Virtualizer ref={virtualizer} scrollRef={scrollRef} startMargin={margin}
-          data={slots} shift={shift} bufferSize={600} ssrCount={12} keepMounted={keepMounted}>
-          {slotElement}
-        </Virtualizer> : rows.map(rowElement)}
+        <MessagePluginContext.Provider value={pluginViews}>
+          {virtual ? <Virtualizer ref={virtualizer} scrollRef={scrollRef} startMargin={margin}
+            data={slots} shift={shift} bufferSize={600} ssrCount={12} keepMounted={keepMounted}>
+            {slotElement}
+          </Virtualizer> : rows.map(rowElement)}
+        </MessagePluginContext.Provider>
       </div>
       {messagesEndRef && <div ref={messagesEndRef} />}
       {readOnlyLater && <div className="flex items-center justify-center py-2 text-meta text-fg-tertiary">
