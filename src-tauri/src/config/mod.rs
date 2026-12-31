@@ -1,3 +1,5 @@
+#[cfg(any(test, not(target_os = "android")))]
+mod channel_cleanup;
 pub mod connections;
 pub mod keychain;
 mod normalize;
