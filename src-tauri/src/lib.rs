@@ -1411,7 +1411,7 @@ mod config_backup_tests {
     #[test]
     fn fresh_or_fallback_settings_cannot_authorize_channel_cleanup() {
         let mut settings = AppSettings::default();
-        settings.llm_config = Some(Default::default());
+        assert!(settings.llm_config.is_some());
         assert!(settings.ordinary_channel_ids().is_empty());
         assert_eq!(migrate_startup_channels(&mut settings), (true, false));
         assert_eq!(settings.ordinary_channel_ids().len(), 1);

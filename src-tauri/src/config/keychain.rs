@@ -992,8 +992,8 @@ pub fn has(slot: &SecretSlot) -> Result<bool, AppError> {
 //
 // 判定刻意保守：
 // - 只认账号名形如 `llm_channel_(headers_)?<UUID>` 的条目——不是 UUID 的 id（手工导入、旧版本）一律不碰；
-// - 设置里**一个渠道都没有**时整个跳过（设置读失败回落默认值时 `known` 也是空的，
-//   那时「全是孤儿」是假象，绝不能据此清空用户的 Key）；
+// - 设置为空或找不到任何与设置对应的渠道凭据时跳过。后者也可能是空配置生成的
+//   新渠道在下次启动时被读回，不能凭一份完全对不上的名单清空已有密钥；
 // - 直接删条目、不经 [`delete`]，因此不广播机密变更；对端是否跟着删由机密流自己的比对决定。
 
 /// UUID 形态（8-4-4-4-12 的小写十六进制）。
@@ -1014,7 +1014,7 @@ fn channel_id_of_account(account: &str) -> Option<&str> {
     is_uuid_like(id).then_some(id)
 }
 
-/// 纯函数：从一批账号名里挑出「渠道 id 不在 `known` 里」的。`known` 为空时返回空（见上）。
+/// 仅在设置和凭据能互相印证时，挑出渠道 id 不在 `known` 里的账号。
 fn orphan_channel_accounts<'a>(
     accounts: impl IntoIterator<Item = &'a str>,
     known: &std::collections::HashSet<&str>,
@@ -1022,10 +1022,22 @@ fn orphan_channel_accounts<'a>(
     if known.is_empty() {
         return Vec::new();
     }
-    accounts
-        .into_iter()
-        .filter(|a| channel_id_of_account(a).is_some_and(|id| !known.contains(id)))
-        .collect()
+    let mut matched = false;
+    let mut orphans = Vec::new();
+    for account in accounts {
+        if let Some(id) = channel_id_of_account(account) {
+            if known.contains(id) {
+                matched = true;
+            } else {
+                orphans.push(account);
+            }
+        }
+    }
+    if matched {
+        orphans
+    } else {
+        Vec::new()
+    }
 }
 
 /// 清掉密钥链里没有对应渠道的 `llm_channel_*` 条目，返回删掉的条数。
@@ -1477,6 +1489,22 @@ mod tests {
         // 设置读失败回落默认值时 known 为空，那时「全是孤儿」是假象
         let a2 = format!("llm_channel_{U2}");
         assert!(orphan_channel_accounts([a2.as_str()], &HashSet::new()).is_empty());
+    }
+
+    #[test]
+    fn unrelated_channel_list_cannot_purge_all_existing_credentials() {
+        let known = HashSet::from([U1]);
+        let key = format!("llm_channel_{U2}");
+        let headers = format!("llm_channel_headers_{U2}");
+        let unrelated = [key.as_str(), headers.as_str(), "llm_api_key", U1];
+        assert!(orphan_channel_accounts(unrelated, &known).is_empty());
+
+        // 枚举顺序不固定，最后一项也能确认当前渠道仍在使用。
+        let current = format!("llm_channel_headers_{U1}");
+        assert_eq!(
+            orphan_channel_accounts(unrelated.into_iter().chain([current.as_str()]), &known),
+            vec![key.as_str(), headers.as_str()]
+        );
     }
 
     #[test]
