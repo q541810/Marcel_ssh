@@ -48,6 +48,8 @@ marcel-ssh --mcp-server
 > （Windows `%APPDATA%\com.marcel.ssh`、macOS `~/Library/Application Support/com.marcel.ssh`、
 > Linux `$XDG_CONFIG_HOME/com.marcel.ssh` 或 `~/.config/com.marcel.ssh`）。
 > 所以你在 UI 里存好的连接，外部 agent 直接就能用，无需重复配置。
+>
+> **单独指定配置目录仍会共用这份应用的系统凭据。** 测试独立客户端时，请用不同的应用标识构建，并使用该标识自己的默认目录。图形界面和独立 MCP 进程会使用同一份应用标识。
 
 客户端配置：
 

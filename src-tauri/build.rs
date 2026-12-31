@@ -1,3 +1,37 @@
+/// The GUI, standalone MCP process and credential store must agree even
+/// when a build uses a different Tauri identifier and has no runtime env.
+fn emit_app_identity() {
+    let target = tauri_utils::platform::Target::from_triple(&std::env::var("TARGET").unwrap());
+    let (base, _) =
+        tauri_utils::config::parse::read_from(target, &std::env::current_dir().unwrap())
+            .expect("read Tauri config");
+    let extra: serde_json::Value = std::env::var("TAURI_CONFIG")
+        .map(|s| serde_json::from_str(&s).expect("parse TAURI_CONFIG"))
+        .unwrap_or_default();
+    let id = extra
+        .get("identifier")
+        .unwrap_or(&base["identifier"])
+        .as_str()
+        .expect("Tauri identifier");
+    assert!(
+        !id.is_empty()
+            && id
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || b".-".contains(&c))
+    );
+    // Keep the original service names byte-for-byte. Encode any other id
+    // so that it can never alias a production service or a plugin suffix.
+    let service = if id == "com.marcel.ssh" {
+        id.to_owned()
+    } else {
+        let hex: String = id.bytes().map(|b| format!("{b:02x}")).collect();
+        format!("marcel-profile-{hex}")
+    };
+    println!("cargo:rerun-if-env-changed=TAURI_CONFIG");
+    println!("cargo:rustc-env=MARCEL_APP_IDENTIFIER={id}");
+    println!("cargo:rustc-env=MARCEL_KEYCHAIN_SERVICE={service}");
+}
+
 fn main() {
     // Gate on the *target* OS, not the host: `#[cfg(windows)]` in a build
     // script matches the host machine, which would leak MSVC linker args
@@ -43,5 +77,6 @@ fn main() {
         );
     }
 
-    tauri_build::build()
+    tauri_build::build();
+    emit_app_identity();
 }

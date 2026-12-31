@@ -16,6 +16,7 @@ use std::sync::Arc;
 
 use crate::command_exec::CommandExecutionManager;
 use crate::config::connections::ConnectionStore;
+use crate::config::APP_IDENTIFIER;
 use crate::data::JsonPersistable;
 use crate::data::JsonStore;
 use crate::mcp_server::stdio_transport;
@@ -223,14 +224,6 @@ async fn run_http(server: &McpServer) -> Result<(), Box<dyn std::error::Error>> 
     Ok(())
 }
 
-/// 应用标识符。
-///
-/// **必须与 `tauri.conf.json` 的 `identifier` 逐字一致**：GUI 用 Tauri 的
-/// `app_config_dir()`（= `{系统配置目录}/{identifier}`）定位配置目录，无头模式
-/// 没有 Tauri 可问，只能自己拼同一条路径。拼错不会报错——只会读到空的目录、
-/// 一条连接都看不见，然后让人以为是「连接没保存上」。
-const APP_IDENTIFIER: &str = "com.marcel.ssh";
-
 /// 解析配置目录。
 ///
 /// 优先级：`--config-dir <path>` > 环境变量 `MARCEL_CONFIG_DIR` > 按平台按
@@ -319,16 +312,8 @@ mod tests {
 
     #[test]
     fn identifier_matches_tauri_conf() {
-        // 这条断言是防「改了 tauri.conf.json 却忘了改这里」的护栏。
-        // 读取 conf 文件，逐字比对 identifier。
-        let conf = include_str!("../../tauri.conf.json");
-        let expected = format!("\"identifier\": \"{}\"", APP_IDENTIFIER);
-        assert!(
-            conf.contains(&expected),
-            "tauri.conf.json 的 identifier 与 APP_IDENTIFIER({}) 不一致；\
-             两者必须相同，否则 MCP 无头模式读不到 GUI 保存的连接",
-            APP_IDENTIFIER
-        );
+        let context = crate::app_context();
+        assert_eq!(context.config().identifier, APP_IDENTIFIER);
     }
 
     #[test]

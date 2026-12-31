@@ -197,6 +197,10 @@ impl AppState {
     /// runtime is never stalled. Settings-dependent work (keychain, llm_config
     /// backfill) runs sequentially after settings are loaded.
     pub async fn new(config_dir: PathBuf) -> Self {
+        Self::load_for_startup(config_dir).await.0
+    }
+
+    async fn load_for_startup(config_dir: PathBuf) -> (Self, bool) {
         crate::image_store::init(&config_dir);
         // 私钥库：导入的私钥加密存放在 {config_dir}/keys，与其它配置同目录
         crate::ssh::key_store::init(&config_dir);
@@ -358,10 +362,10 @@ impl AppState {
         // 下面各段启动期自愈各自只改内存里的 `settings` 并记一笔「要回写」，等
         // `JsonStore` 建好后统一 `save_current()` 落一次盘（旧版是每段各写一次，
         // 终态相同）。
-        let mut settings_needs_save = false;
-        if crate::llm::registry::migrate_legacy_settings(&mut settings) {
+        let (mut settings_needs_save, allow_channel_cleanup) =
+            migrate_startup_channels(&mut settings);
+        if settings_needs_save {
             log::info!("旧版 LLM 单配置已迁移为多渠道多模型注册表");
-            settings_needs_save = true;
         }
         settings_needs_save |= settings.repair_legacy_plugin_protocols(None);
         // 旧版临时输入也只放在密钥链模块的渠道缓存里，不能随设置快照留存。
@@ -775,8 +779,15 @@ impl AppState {
         };
 
         crate::multi_host::install_task_drain_hook(&state);
-        state
+        (state, allow_channel_cleanup)
     }
+}
+
+/// 默认设置也可能迁移出新渠道，不能凭它判断其他渠道已被删除。
+fn migrate_startup_channels(settings: &mut AppSettings) -> (bool, bool) {
+    let allow_cleanup = !settings.ordinary_channel_ids().is_empty();
+    let migrated = crate::llm::registry::migrate_legacy_settings(settings);
+    (migrated, allow_cleanup)
 }
 
 /// When a config file exists but cannot be deserialised (schema mismatch,
@@ -863,6 +874,10 @@ fn append_load_warning(slot: &mut Option<String>, msg: String) {
     }
 }
 
+fn app_context() -> tauri::Context<tauri::Wry> {
+    tauri::generate_context!()
+}
+
 /// Build and run the Tauri application.
 ///
 /// `mobile_entry_point` generates the JNI entry symbol Android needs to boot
@@ -900,13 +915,13 @@ pub fn run() {
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_fs::init())
         .setup(|app| {
-            let config_dir = app
-                .path()
-                .app_config_dir()
-                .unwrap_or_else(|_| PathBuf::from("."));
+            if app.config().identifier != config::APP_IDENTIFIER {
+                return Err("应用标识与凭据存储不一致，已停止初始化".into());
+            }
+            let config_dir = app.path().app_config_dir()?;
 
             log::info!("App config directory: {}", config_dir.display());
-            // AppState::new is async — create a short-lived runtime to drive
+            // Create a short-lived runtime to drive
             // the parallel initialization. Independent stores load via
             // spawn_blocking (thread pool) while KnownHostsStore::load runs
             // natively on the async runtime. The runtime is dropped as soon as
@@ -916,7 +931,8 @@ pub fn run() {
                 .enable_all()
                 .build()
                 .expect("Failed to create initialization runtime");
-            let app_state = init_rt.block_on(AppState::new(config_dir));
+            let (app_state, allow_channel_cleanup) =
+                init_rt.block_on(AppState::load_for_startup(config_dir));
             drop(init_rt);
 
             // 插件只服务于本机交互入口。界面启动时按授权核对包和清单，
@@ -972,6 +988,9 @@ pub fn run() {
                     .await;
                     log::info!("已后台异步预热各渠道 LLM API Key");
 
+                    if !allow_channel_cleanup {
+                        return;
+                    }
                     // 预热之后顺手清孤儿：密钥链里没有对应渠道的 `llm_channel_*` 条目。
                     // Windows 凭据管理器条目总数有上限，堆满后连新建同步都存不进密钥。
                     // 判定细节与保守条件见 `keychain::purge_orphan_channel_secrets`。
@@ -1325,7 +1344,7 @@ pub fn run() {
             commands::sync::sync_tier_estimate,
             commands::sync::sync_disable,
         ])
-        .build(tauri::generate_context!())
+        .build(app_context())
         .expect("Fatal: failed to start Tauri application")
         .run(|app, event| {
             if let tauri::RunEvent::Exit = event {
@@ -1361,6 +1380,19 @@ pub fn run() {
 #[cfg(test)]
 mod config_backup_tests {
     use super::*;
+
+    #[test]
+    fn fresh_or_fallback_settings_cannot_authorize_channel_cleanup() {
+        let mut settings = AppSettings::default();
+        settings.llm_config = Some(Default::default());
+        assert!(settings.ordinary_channel_ids().is_empty());
+        assert_eq!(migrate_startup_channels(&mut settings), (true, false));
+        assert_eq!(settings.ordinary_channel_ids().len(), 1);
+
+        let mut existing = AppSettings::default();
+        existing.llm_registry.channels = settings.llm_registry.channels;
+        assert!(migrate_startup_channels(&mut existing).1);
+    }
 
     /// 每个测试独立临时目录，避免互相污染。
     fn temp_dir(tag: &str) -> std::path::PathBuf {

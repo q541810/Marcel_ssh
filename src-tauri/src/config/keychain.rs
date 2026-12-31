@@ -10,8 +10,40 @@ use zeroize::Zeroizing;
 use crate::data::{DataChangeBus, DataSourceId, SyncTier};
 use crate::error::AppError;
 
-/// 既有凭据的系统服务名，不能变更。模型插件使用独立服务名，见 SecretSlot::service。
-const SERVICE: &str = "com.marcel.ssh";
+/// 既有凭据的系统服务名不变。独立应用使用自己的命名空间，包括插件和回收逻辑。
+const SERVICE: &str = env!("MARCEL_KEYCHAIN_SERVICE");
+
+// 单元测试不得打开系统密钥链，包括旧版配置迁移和密钥预热。
+#[cfg(test)]
+mod store_impl {
+    use super::{HashMap, LazyLock, Zeroizing};
+    use std::convert::Infallible;
+
+    type Result<T> = std::result::Result<T, Infallible>;
+    #[derive(Clone, Eq, PartialEq, Hash)]
+    pub struct Entry(String, String);
+    static VALUES: LazyLock<parking_lot::Mutex<HashMap<Entry, Zeroizing<String>>>> =
+        LazyLock::new(Default::default);
+
+    pub fn entry(service: &str, user: &str) -> Result<Entry> {
+        Ok(Entry(service.to_owned(), user.to_owned()))
+    }
+    impl Entry {
+        pub fn set_password(&self, password: &str) -> Result<()> {
+            VALUES
+                .lock()
+                .insert(self.clone(), Zeroizing::new(password.to_owned()));
+            Ok(())
+        }
+    }
+    pub fn get_optional_password(entry: &Entry) -> Result<Option<String>> {
+        Ok(VALUES.lock().get(entry).map(|v| v.as_str().to_owned()))
+    }
+    pub fn delete_if_exists(entry: &Entry) -> Result<()> {
+        VALUES.lock().remove(entry);
+        Ok(())
+    }
+}
 
 // ── Android ──────────────────────────────────────────────────────────────────
 // keyring v4 的 `v1` 便利模块只覆盖 macOS/Windows/Linux，Android 不在其中
@@ -20,7 +52,7 @@ const SERVICE: &str = "com.marcel.ssh";
 // Keystore AES 加密，hardware-backed），通过 keyring-core 的 Entry API 操作。
 // ndk-context 由 Tauri Android 在启动时初始化（util.rs 已在用 android_context()）。
 
-#[cfg(target_os = "android")]
+#[cfg(all(not(test), target_os = "android"))]
 mod android_store {
     use std::sync::{Arc, OnceLock};
 
@@ -65,12 +97,12 @@ mod android_store {
     }
 }
 
-#[cfg(target_os = "android")]
+#[cfg(all(not(test), target_os = "android"))]
 use android_store as store_impl;
 
 // ── Desktop ──────────────────────────────────────────────────────────────────
 
-#[cfg(not(target_os = "android"))]
+#[cfg(all(not(test), not(target_os = "android")))]
 mod desktop_store {
     use keyring::{Entry, Error, Result};
 
@@ -94,7 +126,7 @@ mod desktop_store {
     }
 }
 
-#[cfg(not(target_os = "android"))]
+#[cfg(all(not(test), not(target_os = "android")))]
 use desktop_store as store_impl;
 
 // ── 槽位表 ───────────────────────────────────────────────────────────────────
@@ -214,9 +246,9 @@ impl SecretSlot {
     /// 也无法借用或覆盖插件的凭据，更不能让它经由连接的机密流离开本机。
     fn service(&self) -> &'static str {
         if matches!(self, Self::PluginModelKey(_)) {
-            "com.marcel.ssh.plugin-model"
+            concat!(env!("MARCEL_KEYCHAIN_SERVICE"), ".plugin-model")
         } else if matches!(self, Self::PluginAccountKey(..)) {
-            "com.marcel.ssh.plugin-account"
+            concat!(env!("MARCEL_KEYCHAIN_SERVICE"), ".plugin-account")
         } else {
             SERVICE
         }
@@ -1001,12 +1033,12 @@ fn orphan_channel_accounts<'a>(
 /// 一次成组的同步系统调用（枚举 + 逐条删除），异步上下文里放进 `spawn_blocking`。
 /// 当前平台的密钥链不支持枚举（macOS / Linux / Android）时什么也不做、返回 0。
 pub fn purge_orphan_channel_secrets(known_channel_ids: &[String]) -> Result<usize, AppError> {
-    #[cfg(target_os = "android")]
+    #[cfg(any(test, target_os = "android"))]
     {
         let _ = known_channel_ids;
         Ok(0)
     }
-    #[cfg(not(target_os = "android"))]
+    #[cfg(all(not(test), not(target_os = "android")))]
     {
         let known: std::collections::HashSet<&str> =
             known_channel_ids.iter().map(String::as_str).collect();
@@ -1529,17 +1561,16 @@ mod tests {
     #[test]
     fn plugin_keys_are_not_channel_or_connection_credentials() {
         let id = uuid::Uuid::nil();
-        for (plugin, service) in [
-            (
-                SecretSlot::PluginModelKey(id),
-                "com.marcel.ssh.plugin-model",
-            ),
-            (
-                SecretSlot::PluginAccountKey(id, 0),
-                "com.marcel.ssh.plugin-account",
-            ),
+        if crate::config::APP_IDENTIFIER == "com.marcel.ssh" {
+            assert_eq!(SERVICE, "com.marcel.ssh");
+        } else {
+            assert!(SERVICE.starts_with("marcel-profile-"));
+        }
+        for (plugin, suffix) in [
+            (SecretSlot::PluginModelKey(id), ".plugin-model"),
+            (SecretSlot::PluginAccountKey(id, 0), ".plugin-account"),
         ] {
-            assert_eq!(plugin.service(), service);
+            assert_eq!(plugin.service(), format!("{SERVICE}{suffix}"));
             assert_eq!(plugin.tier(), SyncTier::Local);
             assert!(!should_broadcast(&plugin, 0));
             let catalog = SecretSlotCatalog {
@@ -1548,7 +1579,7 @@ mod tests {
                 mcp_ids: vec![],
             };
             for ordinary in SecretSlot::enumerable_slots(&catalog) {
-                assert_eq!(ordinary.service(), "com.marcel.ssh");
+                assert_eq!(ordinary.service(), SERVICE);
                 assert_ne!(ordinary, plugin);
             }
             let collision = SecretSlot::from_account(&plugin.account(), &catalog).unwrap();
@@ -1558,6 +1589,23 @@ mod tests {
             SecretSlot::PluginAccountKey(id, 0).account(),
             SecretSlot::PluginAccountKey(id, 1).account()
         );
+    }
+
+    #[test]
+    fn test_credentials_are_process_local_and_scoped_by_service() {
+        let key = uuid::Uuid::new_v4().to_string();
+        let app = store_impl::entry(SERVICE, &key).unwrap();
+        let another = store_impl::entry("fixture.other", &key).unwrap();
+        app.set_password("test-value").unwrap();
+        assert!(store_impl::get_optional_password(&another)
+            .unwrap()
+            .is_none());
+        assert_eq!(
+            store_impl::get_optional_password(&app).unwrap().as_deref(),
+            Some("test-value")
+        );
+        store_impl::delete_if_exists(&app).unwrap();
+        assert!(store_impl::get_optional_password(&app).unwrap().is_none());
     }
 
     #[test]

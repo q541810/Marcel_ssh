@@ -3787,6 +3787,7 @@ dependencies = [
  "tauri-plugin-opener",
  "tauri-plugin-shell",
  "tauri-plugin-single-instance",
+ "tauri-utils",
  "tauri-winrt-notification",
  "tempfile",
  "thiserror 2.0.18",
