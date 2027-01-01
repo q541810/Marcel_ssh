@@ -589,6 +589,51 @@ mod tests {
         change(&m, &saved, Change::Remove).await;
     }
 
+    fn credential_lock_busy<T>(result: &Result<T>) -> bool {
+        matches!(result, Err(PluginError::Runtime(reason))
+            if reason == "另一进程正在更新插件凭据，请稍后重试")
+    }
+
+    #[tokio::test]
+    async fn busy_credential_lock_preserves_revision_permissions_and_key_until_retry() {
+        let dir = tempfile::tempdir().unwrap();
+        let owner = PluginManager::new(dir.path());
+        let other = PluginManager::new(dir.path());
+        let base = install(&owner, "1.0.0", "bearer").await;
+        let saved = set(&owner, &base, Some(SECRET)).await.unwrap();
+        let current = other.registry.current(ID).unwrap().unwrap();
+        let grants = vec![MODEL_PROVIDER.to_owned(), "host.info".to_owned()];
+        {
+            // 两个独立连接共用临时锁文件。持锁到另一个连接明确拒绝写入，不猜时序。
+            let _lock = owner.registry.lock_credentials().unwrap();
+            let ticket = other.execution.start("busy".into(), None).unwrap();
+            let result = other
+                .registry
+                .save_permissions(&current, &grants, false, ticket);
+            assert!(credential_lock_busy(&result), "{:?}", result.err());
+            let unchanged = owner.registry.current(ID).unwrap().unwrap();
+            assert_eq!(unchanged.revision, saved.revision);
+            assert_eq!(unchanged.grants, saved.grants);
+            assert_eq!(slots(&owner), 1);
+            assert_eq!(model_key(&saved.revision).unwrap().as_str(), SECRET);
+        }
+        let changed = set(&owner, &saved, Some("new-key")).await.unwrap();
+        let stale = other
+            .change(
+                ID.into(),
+                current.revision,
+                Change::Permissions,
+                grants,
+                "retry".into(),
+            )
+            .await;
+        assert!(matches!(stale, Err(PluginError::Conflict)));
+        assert_eq!(slots(&owner), 1);
+        assert_eq!(model_key(&changed.revision).unwrap().as_str(), "new-key");
+        assert!(model_key(&saved.revision).is_err());
+        change(&owner, &changed, Change::Remove).await;
+    }
+
     #[tokio::test]
     async fn permission_edits_cannot_overwrite_a_competing_bearer_key_change() {
         let dir = tempfile::tempdir().unwrap();
@@ -596,21 +641,60 @@ mod tests {
         let other = PluginManager::new(dir.path());
         let base = install(&m, "1.0.0", "bearer").await;
         let saved = set(&m, &base, Some(SECRET)).await.unwrap();
-        let (edit, set_key) = tokio::join!(
+        // 两个窗口均已打开管理页，并且看到同一修订。
+        let snapshot = other.registry.current(ID).unwrap().unwrap();
+        assert_eq!(snapshot.revision, saved.revision);
+        let edit_permissions = || {
             m.change(
                 ID.into(),
                 saved.revision.clone(),
                 Change::Permissions,
                 vec![MODEL_PROVIDER.into(), "host.info".into()],
-                "grant".into()
-            ),
-            set(&other, &saved, Some("new-key")),
-        );
-        let (winner, expected) = match (edit, set_key) {
-            (Ok(Some(item)), Err(PluginError::Conflict)) => (item, SECRET),
-            (Err(PluginError::Conflict), Ok(item)) => (item, "new-key"),
-            _ => panic!("只能有一项操作更新原修订"),
+                "grant".into(),
+            )
         };
+        let replace_key = || set(&other, &snapshot, Some("new-key"));
+        let (mut edit, mut set_key) = tokio::join!(edit_permissions(), replace_key());
+        assert_ne!(
+            edit.is_ok(),
+            set_key.is_ok(),
+            "首次竞争必须只有一方成功，改权 {:?}，改密钥 {:?}",
+            edit.as_ref().err(),
+            set_key.as_ref().err()
+        );
+        // 重试也可能触发待清理槽的回收，必须在此之前核对首次提交的实际结果。
+        assert_eq!(slots(&m), 1);
+        assert_eq!(vault::has(&slot(&saved.revision).unwrap()), Ok(false));
+        // 慢盘上竞争者可能在拿到文件锁前已收到“稍后重试”。必须恰好一个提交成功。
+        // 仅这种明确的锁超时允许模拟重试，仍提交原修订，且必须得到 Conflict。
+        if set_key.is_ok() && credential_lock_busy(&edit) {
+            eprintln!("改权等待凭据写锁超时，复核原修订");
+            edit = edit_permissions().await;
+        } else if matches!(edit, Ok(Some(_))) && credential_lock_busy(&set_key) {
+            eprintln!("改密钥等待凭据写锁超时，复核原修订");
+            set_key = replace_key().await;
+        }
+        let (winner, expected) = match (edit, set_key) {
+            (Ok(Some(item)), Err(PluginError::Conflict)) => {
+                assert_eq!(item.grants, [MODEL_PROVIDER, "host.info"]);
+                (item, SECRET)
+            }
+            (Err(PluginError::Conflict), Ok(item)) => {
+                assert_eq!(item.grants, saved.grants);
+                (item, "new-key")
+            }
+            (edit, key) => panic!(
+                "只能有一项操作更新原修订，改权 {:?}，改密钥 {:?}",
+                edit.map(|item| item.is_some()),
+                key.map(|_| ())
+            ),
+        };
+        for registry in [&m.registry, &other.registry] {
+            let actual = registry.current(ID).unwrap().unwrap();
+            assert_eq!(actual.revision, winner.revision);
+            assert_eq!(actual.grants, winner.grants);
+            assert!(actual.has_model_key);
+        }
         assert_eq!(slots(&m), 1);
         assert_eq!(model_key(&winner.revision).unwrap().as_str(), expected);
         assert!(model_key(&saved.revision).is_err());
