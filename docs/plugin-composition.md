@@ -2,7 +2,11 @@
 
 在电脑和手机上，同一个清单插件可以请另一个作者的插件整理文字，再把完成的项数告诉统计插件。每台设备都能自己选择由谁处理，作者只需支持自己愿意维护的平台。
 
-想在某个对话里[编排历史和上下文](#编排历史和上下文)、[接管任务流程](#使用任务引擎)、[安排多角色子任务](#按优先级安排多个子任务)或[调整工具顺序](#选择工具和安排执行顺序)，请看[对话组合与控制事件](#对话组合与控制事件)。两个插件互相提供能力时，先[声明服务和事件](#声明服务和事件)，再在本机[检查依赖](#检查依赖)。需要多个插件分别回答同一个问题时，可以[定义带返回值的扩展点](#定义带返回值的扩展点)。
+想在某个对话里[编排历史和上下文](#编排历史和上下文)、[接管任务流程](#使用任务引擎)、[安排多角色子任务](#按优先级安排多个子任务)或[调整工具顺序](#选择工具和安排执行顺序)，请看[对话组合与控制事件](#对话组合与控制事件)。
+
+- 插件自己需要查询时，可[调用本轮的其他工具](#调用本轮的其他工具)。要让多个插件依次处理同一次查询，可[按顺序处理工具调用](#按顺序处理工具调用)。
+- 两个插件互相提供能力时，先[声明服务和事件](#声明服务和事件)，再在本机[检查依赖](#检查依赖)。只需查看对方最新保存的值时，可以[共享状态](#在插件之间共享状态)。
+- 需要多个插件分别回答同一个问题时，可以[定义带返回值的扩展点](#定义带返回值的扩展点)。
 
 ## 离线试用
 
@@ -68,7 +72,7 @@ python examples/plugins/build.py tally-rust --test
 
 - **同一服务有多个插件**　安装页面会提示同类提供方。授权不会接管服务，也不会自动挑选第一个。每项服务或工具只有一个当前实现。可在组合列表核对实际选择，失效时手动重选或[恢复内置](plugin-development.md#让插件接手内置工具)。
 - **插件需要其他插件**　先在本机检查依赖。已连接但组合里缺少成员时，可按提示加入指定的提供方。保存和启动时仍按实际修订、授权和依赖重新检查。
-- **多个插件想处理同一步**　组合编辑页显示共同处理的事件和处理顺序。只有一个任务引擎可以接管流程。其他流程事件可放弃本次决定，如果同一步有多个决定，任务会停止。多个插件修改同一次工具调用也可能产生冲突，见[调整工具调用和补充结果](#调整工具调用和补充结果)。
+- **多个插件想处理同一步**　组合编辑页显示共同处理的事件和处理顺序。只有一个任务引擎可以接管流程。其他流程事件可放弃本次决定，如果同一步有多个决定，任务会停止。[调整工具调用](#调整工具调用和补充结果)只接受一项修改。要让多个插件接力调整同一个查询，请使用[按顺序处理工具调用](#按顺序处理工具调用)。
 
 ### 调整处理顺序
 
@@ -86,6 +90,7 @@ python examples/plugins/build.py tally-rust --test
 | `^2.7` | `promptSections`、`historyText`、`requestTransform`、`replyTransform`、`toolPlan`、`toolResult`、`agentDriver` |
 | `^2.8` | `modelRequest`、`replyStream`、`toolPolicy`、`toolOutput`、`agentTeam` |
 | `^2.9` | `historyView`、`contextAssembly`、`agentEngine`、`toolRegistry` |
+| `^2.11` | `toolChain` |
 
 `userMessage`、`beforeModel`、`beforeTool`、`afterTool`、`taskFinished` 和 `conversationEnd` 沿用原有的[事件授权](plugin-api.md#事件-hooks)。跟随全局的对话也能触发它们。定时自动化和插件长任务另由本机管理。
 
@@ -95,7 +100,8 @@ python examples/plugins/build.py tally-rust --test
 2. 每轮先用 `agentMode` 收窄工具范围，再由 `toolRegistry` 选择和排列工具。决定下一步时，`workflow`、`agentDriver`、`agentEngine` 和 `agentTeam` 中最多一项能提出动作。直接给出结论、申请工具或委派子任务时，跳过本步的主模型请求和正文处理。
 3. 需要请求模型时，依次处理 `promptSections`、`agentContext`、`historyText`、`historyView`、`requestTransform`、`beforeModel` 和 `contextAssembly`。宿主再加入任务引擎的本次参考资料、补齐计划，由 `modelRequest` 检查本次请求。
 4. `replyStream` 分段处理公开回复，成功后才由 `replyTransform` 处理完整正文。任务引擎可在模型给出完整文字答复、通过宿主收尾检查后申请继续。
-5. 模型一次提议多项工具调用时，`toolRegistry` 可安排执行先后。`toolPlan` 可提出单项修改。宿主复核并完成审批后，`beforeTool` 仍可叫停。支持的只读查询可用 `toolPolicy` 设置超时和重试。执行后，`toolOutput` 可加工指定结果，`toolResult` 可补充说明，`afterTool` 只观察成败。
+5. 模型一次提议多项工具调用时，`toolRegistry` 可安排执行先后。`toolPlan` 可提出单项修改，`toolChain` 再按顺序处理指定查询的参数。宿主复核并完成审批后，`beforeTool` 仍可叫停。支持的只读查询可用 `toolPolicy` 设置超时和重试。
+6. 执行后，`toolOutput` 和 `toolChain` 可依次加工指定结果，`toolResult` 可补充说明，`afterTool` 只观察成败。
 
 任务使用开始时的插件、权限和协作选择。中途改组合不会让另一份插件接手旧请求。停用、换包、切换账号或撤权可能使等待中的请求和审批失效。请求或回复处理失败、流程决定无效时会停止，不能自动改投其他插件。遇到提示时，先核对当前设备的组合和授权，再决定是否重试。已发生的计费和写入不会撤销。
 
@@ -274,6 +280,43 @@ python examples/plugins/build.py tally-rust --test
 
 `toolResult`（处理工具结果）只在工具实际执行后收到 `tool`、`success`、`blocked`、`timedOut`。它可以返回 `{"append":"如需复查，请核对任务状态"}`。宿主按插件 ID 署名追加说明，不把原始输出交给插件。补充失败时保留已执行的结果和真实状态，丢弃本次补充，不会因此重跑工具。
 
+### 按顺序处理工具调用
+
+例如，让第一个插件只查运行中的作业，第二个插件再把数量整理成一句话。从接口 2.11 起，两者都可以使用 `toolChain`。在清单中列出要处理的查询，获得 **按顺序处理查询工具** 授权，再加入对话选用的组合。
+
+```json
+{
+  "api": "^2.11",
+  "permissions": {"required":["hook:toolChain"],"optional":[]},
+  "services": {
+    "hooks": [{"event":"toolChain","op":10}],
+    "chainTools": ["job_list"]
+  }
+}
+```
+
+`chainTools` 逐项列出内置的 `search_files`、`web_search`、`http_get` 或 `job_list`，不能重复。插件接手的查询不参与。两个阶段都按[组合顺序](#调整处理顺序)执行，后一位拿到前一位的结果。不改动时返回 `{"result":{}}`。
+
+| 阶段 | 收到的 `input` 示例 | 返回示例 |
+| --- | --- | --- |
+| 执行前 | `{"event":"toolChain","phase":"before","tool":"job_list","arguments":{}}` | `{"result":{"arguments":{"status":"running"}}}` |
+| 执行成功后 | `{"event":"toolChain","phase":"after","tool":"job_list","text":"{\"count\":2,\"statuses\":{\"running\":2}}"}` | `{"result":{"text":"两项作业正在运行"}}` |
+
+- 执行前，`toolPlan` 仍只允许一项实质修改。`toolChain` 接着处理同一个查询。可替换完整公开参数或返回 `{"result":{"deny":"请先选择查询范围"}}` 拒绝，不能换工具。宿主逐次校验，处理失败或被拒绝时不执行。最终参数与原提议不同，即使在 Auto 下也要确认。已经确认的流程插件调用跳过执行前的改写。
+- 执行后，`toolOutput` 先处理[可分享的结果](#加工指定工具的输出)，再交给 `toolChain`。即使是流程插件提出的查询，成功后也能处理。改写只影响本次任务发给模型的文字，原始记录保留。处理失败时沿用原结果，工具不会重跑。
+- `search_files` 分享查询条件和结果要分别确认。执行前拒绝会阻止查询，执行后拒绝则保留原结果。改动参数的确认另算。其他查询同样只处理公开参数，请勿在搜索词或网址中放入凭据、私网地址或文件路径。
+
+**如何筛选文件搜索结果？** 执行前，可使用 `pattern`、`regex` 和 `max_matches`。目标主机和目录由宿主保留，不能在返回值中添加 `host` 或 `directory`。执行后，`text` 中是这样的 JSON 文本。
+
+```json
+{"matches":2,"rows":[
+  {"index":0,"file":0,"line":12,"extension":"rs"},
+  {"index":1,"file":0,"line":30,"extension":"rs"}
+]}
+```
+
+`matches` 是原始匹配总数，`index` 和匿名文件编号 `file` 从 0 开始，`line` 是文件中的行号。无法识别的扩展名记为空字符串。要把第二条移到第一条前面，返回 `{"result":{"text":"{\"order\":[1,0]}"}}`。只列出想保留的编号，不可重复。下一位只能继续处理剩下的条目，最后由宿主把对应原行交给本轮模型。若中途改成普通文字，后续只能继续改文字。处理者始终看不到原行内容。
+
 ### 调整工具超时与重试
 
 `toolPolicy`（调整工具超时与重试）只作用于通过审批的本机只读查询 `job_list` 和 `plugin_capabilities`。例如，收到 `{"event":"toolPolicy","tool":"job_list"}` 后，返回 `{"result":{"timeoutMs":3000,"retries":1}}` 表示每次最多等 3 秒，可以再试一次。
@@ -307,6 +350,34 @@ python examples/plugins/build.py tally-rust --test
 公开文字中不要放入密钥、私网地址、路径、推理或附件。**未获分享权限或本次使用了工作文件时必须省略 `publicText`，否则宿主会拒绝工具返回值。** 没有可分享内容、执行失败或由插件接管的搜索和网页获取都会跳过加工。
 
 处理者收到的 `input` 包含 `event`、实际工具注册名 `tool` 和 `text`。返回 `{"result":{"text":"有两项作业正在运行"}}` 替换文字，或返回空决定维持原样。下一位处理者看到的是上一步的文字。实际发生改写时，**本次任务的模型收到带插件署名的加工结果，工具卡保留原始记录和加工结果，后续任务仍用原记录。** 加工失败或内容不合规时保留原结果，工具不会重跑。`toolResult` 仍可另行补充说明。
+
+### 调用本轮的其他工具
+
+从接口 2.11 起，对话工具和[替换内置查询的插件](plugin-api.md#替换内置查询工具)可以在执行中[申请调用本轮工具](plugin-api.md#申请调用本轮工具)。例如，要查询后台作业数量，在 `services.callTools` 加入 `"job_list"`，另行声明并取得 `invoke:tool.job_list` 权限。手动操作、订阅回调、计划模式、子任务和后台唤醒不能发起这种申请。
+
+| 步骤 | 多步协议示例 |
+| --- | --- |
+| 插件请求查询 | `{"tool":{"name":"job_list","arguments":{"status":"running"},"resume":{"step":"count"}}}` |
+| 用户确认执行，再同意分享 | `{"tool":{"success":true,"text":"{\"count\":2,\"statuses\":{\"running\":2}}"},"resume":{"step":"count"}}` |
+
+`arguments` 和 `resume` 都是必填对象，没内容时填 `{}`。等待确认时宿主会释放实例。请把恢复执行需要的字段放在 `resume`，给结果和外层 JSON 留够空间。JavaScript 模块直接返回这一步，详见[手机上的多层调用](#手机上的多层调用)。
+
+每个目标都要单独列出、单独授权，并且在本轮仍可用。下表前五项调用原内置查询。若某项已由插件接手，只有接手该项的操作能申请原查询。
+
+| `callTools` 中的名称 | 用户确认后能分享的内容 |
+| --- | --- |
+| `search_files` | [匿名文件编号、匹配行号和扩展名](#按顺序处理工具调用)，不含匹配行正文 |
+| `read_file` | `bytes`、`totalLines`、`startLine`、`endLine`、`nextLine`。一次读完的 UTF-8 文本还可能包含**文件正文** `text` 和隐藏行数 `hiddenLines`。分页、截断或疑似私钥的文件只提供概况和省略原因 `omitted` |
+| `list_directory` | `entries` 中每项含 `name`、`kind`、`size`，另有 `totalEntries` 和 `nextOffset`。不提供父目录或文件权限 |
+| `system_info` | `category`、`lines` 和 `fields` 中可提取的操作系统、处理器、内存等字段 |
+| `connection_info` | 连接状态 `connected` 和端口 `port` |
+| `job_list` | 数量 `count` 和状态统计 `statuses` |
+| `web_search`、`http_get` | 公开网页标题和搜索摘要或 HTTP 状态 |
+| `plugin:<插件标识>:<工具标识>` | 另一个插件获准[分享输出](#加工指定工具的输出)后主动提供的 `publicText` |
+
+上表前六项返回的 `text` 是 JSON 字符串。插件工具使用稳定名称，例如 `plugin:demo.stats:count` 对应权限为 `invoke:tool.plugin:demo.stats:count`。不能调用同包工具、命令或内置写入工具。被调用的插件可以使用自己的已授权服务，但不能继续申请工具、主动申请宿主操作或交付工作文件。内部读取文件不会解除 Agent 写入前的读取要求。
+
+宿主仍检查参数、权限和拒绝规则，并执行 `beforeTool`、`afterTool`。这次内部调用不触发 `toolPlan`、`toolChain` 或 `toolOutput`。即便在 Auto 下，也要由用户[确认调用和分享](plugin-development.md#确认插件调用其他工具)。内置查询执行失败或没有可分享内容时，`tool` 为 `{"success":false,"text":""}`。参数无效、缺少授权、拒绝或撤权会中止外层工具，不能依靠失败回包继续。
 
 ## 声明服务和事件
 
@@ -364,6 +435,43 @@ python examples/plugins/build.py tally-rust --test
 | 宿主提供的操作 | `{"service":{"host":{"operation":"model.list"}}}` | 与 `host` 相同，读取 `host.operation` 和 `host.result`。这里返回用户所选对话的可用模型列表 |
 
 只有手动操作、对话工具、本机自动化和插件长任务可以主动申请宿主操作。要查询模型列表，在 `services.hostOperations` 中列出 `"model.list"`，声明并获得 `invoke:model.list` 权限，使用时还需用户确认。接收协作调用的回调不能代发宿主申请。其他操作及输入见[多步操作](plugin-api.md#多步操作)。
+
+### 在插件之间共享状态
+
+从接口 2.11 起，插件可以通过[结构化状态](plugin-api.md#结构化状态)读取另一个插件上次保存的统计数字。例如，索引插件负责写入 `status`，统计插件只读。把下面两段分别合并到各自的清单中，保留原来的入口和权限。双方声明同名服务，用户再在[本机连接双方](plugin-development.md#在本机共享插件状态)。
+
+索引插件声明保存和共享权限。这里使用本机存储，重启后仍可读取。
+
+```json
+{
+  "api": "^2.11",
+  "permissions": {
+    "required": ["store:status","storage.local","store.share:status","provide:status"],
+    "optional": []
+  },
+  "services": {
+    "stores": [{"id":"status","name":"索引统计","persist":true,"share":true}],
+    "provides": [{"id":"status","name":"查询索引统计","version":"1.0.0","op":12}]
+  }
+}
+```
+
+统计插件声明要读取的状态和接受的服务版本。
+
+```json
+{
+  "api": "^2.11",
+  "permissions": {"required":["store.read:status","require:status"],"optional":[]},
+  "services": {
+    "storeImports": ["status"],
+    "requires": [{"id":"status","name":"查询索引统计","version":"^1"}]
+  }
+}
+```
+
+- 提供方写入 `{"store":{"op":"set","key":"status","value":{"count":3}}}`。读取方用 `{"store":{"op":"get","key":"status"}}` 取得最新值，也能[在界面显示](plugin-ui.md#展示结构化状态)。读取时由宿主查找已连接的提供方，不执行它的 `op:12`。但双方的服务授权仍允许普通 `call` 调用该操作，请核对它能做什么。
+- 仅提供方能写入或删除。读取成功但键不存在时 `exists` 为 `false`，保存的值为 `null` 时仍为 `true`。服务出现在 `available` 中也要核对共享权限。未连接、未授权、版本或修订失效、对话组合中缺少提供方时会报错。不要把这些错误当作空数据。
+- 同包自有和导入的状态不能重名。必需权限依赖的其他权限也须列为必需。仅临时共享时，省略 `persist` 和这项状态所需的 `storage.local`。状态留在当前设备，不要写入凭据等敏感数据。
 
 ### 发布与订阅事件
 
@@ -453,13 +561,13 @@ WASM 和 JavaScript 模块共用运行名额，手机同时最多两个，桌面
 
 自动化会为前台留一个名额。包括下游插件在内，自动化在手机上最多用一个名额，桌面最多用三个。手机上的自动化调用其他插件时，每一层都要用 `resume` 交回名额。
 
-- 省略 `resume` 时，上游实例保留，回复送到同一个实例。没有足够名额时，调用会报错。
-- `resume` 必须是对象，可以是 `{}`。宿主在执行下游操作前释放发起方实例，返回时重新加载同一修订，用原操作编号调用 `run`。原来的实例内存已经丢失。把继续所需的状态放入 `resume`，它会与 `response` 或 `emitted` 一起返回，不会交给下游插件。
+- `call` 和 `emit` 可省略 `resume`。此时宿主保留上游实例，回复送到同一个实例。没有足够名额时，调用会报错。[申请调用其他工具](#调用本轮的其他工具)的 `tool` 步骤必须带 `resume`。
+- `resume` 必须是对象，可以是 `{}`。宿主在执行下游操作前释放发起方实例，返回时重新加载同一修订，用原操作编号调用 `run`。原来的实例内存已经丢失。把继续所需的状态放入 `resume`，它会与 `response`、`emitted` 或 `tool` 一起返回，不会交给下游插件。
 - `service.capability` 与 `call` 一样可在 `input` 旁写 `resume`。JavaScript 模块需要让出实例时，直接返回整步对象，不能用 `await host.step(...)` 等待恢复。
 - 每个插件都按自己的 `bufferBytes` 收发数据。要为结果、`resume` 和外层 JSON 一起预留空间。`resume` 只管这次调用，不能在应用关闭后恢复。
 
 ### 失败与取消
 
-同一次操作的全部插件共享 32 步宿主操作预算。一次 `call` 或 `service` 占一步，一次 `emit` 按实际接收者数计，最少一步。下游自己发起的网络、存储等操作也占预算。已打开的网络流按读取次数单独计数，打开、发送和主动关闭仍占普通步骤。跨插件步骤限时 5 分钟，操作自身更短的超时仍然有效。嵌套调用不能回到仍在这条调用链上的插件，即便该插件已通过 `resume` 释放实例。
+普通协作调用链共享 32 步宿主操作预算。申请 `tool` 计一步，用户单独确认的目标工具有自己的预算，不能继续申请其他工具。一次 `call` 或 `service` 占一步，一次 `emit` 按实际接收者数计，最少一步。下游自己发起的网络、存储等操作也占预算。已打开的网络流按读取次数单独计数，打开、发送和主动关闭仍占普通步骤。跨插件步骤限时 5 分钟，操作自身更短的超时仍然有效。嵌套调用不能回到仍在这条调用链上的插件，即便该插件已通过 `resume` 释放实例。
 
 切换提供方、停用、换包、重新授权或切换账号，都可能让进行中的调用中止。不要同时修改设置并依赖旧调用结果。出现错误时，先核对本机插件的协作选择，再检查下游插件自己的依赖是否就绪。不会自动改用另一个实现。已发出的外部请求、已计费用量和已完成的写入无法撤回，重试前请先核对。

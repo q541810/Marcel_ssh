@@ -78,6 +78,7 @@ export async function run(op, input, host) {
 - 额外元数据请求头须在 `headerKeys` 中声明。建议让宿主选择内容类型。账号鉴权和 Cookie 交给宿主，勿在脚本里拼接凭据。详见[路由规则](plugin-api.md#扩展路由和流式连接)。
 - 普通路由只交付成功的 JSON 响应。可读取 `status` 和 `ok`，用 `json()`、`text()`、`bytes()` 或 `arrayBuffer()` 读取一次正文。正文由宿主校验后的 JSON 重新生成，原始排版和服务端响应头不保留。204、205 无正文。宿主拒绝授权或收到非 2xx 状态时会中止调用，不能依赖 `response.status` 处理 401。
 - 只有当前入口能用 `host.step` 时才能发请求或读写缓存。离线转换和模型的 `eventOp` 没有这些能力。按顺序 `await` 每次操作，同一实例不能用 `Promise.all` 同时发起多次宿主请求。
+- 接口 2.11 可用 `await host.step({store:{op:"get",key:"stats"}})` 读取[已授权的结构化状态](plugin-api.md#结构化状态)。[申请调用本轮工具](plugin-api.md#申请调用本轮工具)时，直接从 `run` 返回 `{tool:{name:"job_list",arguments:{},resume:{}}}`。这一步会释放整个实例，不能交给 `host.step`。再次进入 `run` 时先执行 `const msg = JSON.parse(input)`，从 `msg.tool` 和 `msg.resume` 继续。
 
 ## 读取流和取消
 
