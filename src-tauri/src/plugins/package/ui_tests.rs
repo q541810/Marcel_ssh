@@ -25,6 +25,166 @@ fn read(json: &Value) -> Result<Manifest> {
 }
 
 #[test]
+fn shared_choices_need_210_even_with_a_broad_version_range() {
+    let mut package = bundle();
+    package["api"] = json!("^2");
+    package["ui"][0]["view"] = json!({"kind":"row","children":[
+        {"kind":"input","label":"关键词","id":"query","shared":"tasks.query"},
+        {"kind":"select","label":"视图","options":["列表","图表"],"id":"view","shared":"format"},
+        {"kind":"toggle","label":"详情","id":"details","shared":"show.details"}
+    ]});
+    package["ui"][1] = json!({
+        "id":"extra","label":"状态栏","slot":"app.status",
+        "inline":{"kind":"stack","children":[
+            {"kind":"shared","key":"format","label":"当前视图"},
+            {"kind":"input","id":"filter","label":"筛选","shared":"tasks.query","initial":"","multiline":false},
+            {"kind":"toggle","label":"显示详情","id":"show","shared":"show.details","initial":false},
+            {"kind":"select","label":"切换视图","id":"mode","shared":"format","options":["列表","图表"],"initial":"列表"}
+        ]}
+    });
+    let mut m = read(&package).unwrap();
+    m.platforms = vec!["windows".into(), "android".into()];
+    m.ui[1].platforms = Some(vec!["android".into()]);
+    for platform in ["windows", "android"] {
+        let current = Device {
+            platform,
+            api: "2.10.0",
+            ..Device::CURRENT
+        };
+        let old = Device {
+            api: "2.9.99",
+            ..current
+        };
+        let releases = [Release {
+            manifest: &m,
+            withdrawn: false,
+        }];
+        assert_eq!(current.select_compatible(&m.id, &releases, None), Some(0));
+        assert_eq!(old.select_compatible(&m.id, &releases, None), None);
+        assert_eq!(
+            current.supports_permission("ui:extra", &m),
+            platform == "android"
+        );
+        assert!(matches!(
+            m.check_for(old),
+            Err(PluginError::Incompatible(_))
+        ));
+    }
+    // 没有只读节点也需要新宿主。普通表单仍兼容以前的接口。
+    package["ui"][1]["inline"] = json!({"kind":"text","text":"状态栏"});
+    let old = Device {
+        api: "2.9.0",
+        ..Device::CURRENT
+    };
+    for field in package["ui"][0]["view"]["children"].as_array().unwrap() {
+        let mut single = package.clone();
+        single["ui"][0]["view"] = field.clone();
+        let m = read(&single).unwrap();
+        assert!(m.ui[0].uses_shared_state());
+        assert!(!m.ui[1].uses_shared_state());
+        assert!(m.check_for(old).is_err());
+    }
+    for field in package["ui"][0]["view"]["children"].as_array_mut().unwrap() {
+        field.as_object_mut().unwrap().remove("shared");
+    }
+    read(&package).unwrap().check_for(old).unwrap();
+}
+
+#[test]
+fn shared_choices_reject_conflicting_schemas_and_private_fields() {
+    let mut package = bundle();
+    package["api"] = json!("^2.10");
+    package["ui"][1]["slot"] = json!("app.status");
+    package["ui"][0]["view"] = json!({"kind":"stack","children":[
+        {"kind":"input","label":"关键词","id":"query","shared":"tasks.query"},
+        {"kind":"toggle","label":"详情","id":"details","shared":"details"},
+        {"kind":"select","label":"视图","options":["列表","图表"],"id":"view","shared":"format"}
+    ]});
+    let view = json!({"kind":"shared","label":"视图","key":"format"});
+    package["ui"][1]["inline"] = view.clone();
+    read(&package).unwrap();
+    for bad in [
+        json!({"kind":"shared","key":"unknown","label":"无来源"}),
+        json!({"kind":"shared","label":"缺少标识"}),
+        json!({"kind":"shared","key":"format"}),
+        json!({"kind":"shared","key":"format","label":"回填","field":"target"}),
+        json!({"kind":"shared","key":"format","label":"读取","path":"/value"}),
+        json!({"kind":"toggle","id":"x","label":"错误标识","shared":"{{result}}"}),
+        json!({"kind":"toggle","id":"x","label":"错误类型","shared":true}),
+        json!({"kind":"toggle","id":"x","label":"错误初值","shared":"details","initial":true}),
+        json!({"kind":"toggle","id":"x","label":"类型冲突","shared":"format"}),
+        json!({"kind":"select","id":"x","label":"顺序冲突","shared":"format","options":["图表","列表"],"initial":"列表"}),
+        json!({"kind":"select","id":"x","label":"初值冲突","shared":"format","options":["列表","图表"],"initial":"图表"}),
+        json!({"kind":"input","id":"x","label":"类型冲突","shared":"format"}),
+        json!({"kind":"input","id":"x","label":"类型冲突","shared":"details"}),
+        json!({"kind":"input","id":"x","label":"初值冲突","shared":"tasks.query","initial":"另一项"}),
+        json!({"kind":"input","id":"x","label":"行数冲突","shared":"tasks.query","multiline":true}),
+        json!({"kind":"input","id":"x","label":"隐藏换行","shared":"new","initial":"第一行\n第二行"}),
+        json!({"kind":"input","id":"x","label":"隐藏回车","shared":"new","initial":"第一行\r第二行"}),
+        json!({"kind":"button","action":"echo","label":"返回结果","shared":"raw"}),
+        json!({"kind":"output","shared":"raw"}),
+    ] {
+        package["ui"][1]["inline"] = json!({"kind":"row","children":[
+            {"kind":"input","id":"target","label":"目标"}, bad
+        ]});
+        assert!(read(&package).is_err(), "{bad}");
+    }
+    package["ui"][1]["inline"] = view;
+    package["ui"][1]["slot"] = json!("agent.model.label");
+    package["ui"][1]["mode"] = json!("replace");
+    assert!(read(&package).is_err());
+}
+
+#[test]
+fn shared_choices_stay_bound_to_the_installed_declarations() {
+    let mut package = bundle();
+    package["api"] = json!("^2.10");
+    package["services"] = json!({"catalog":{"op":2}});
+    package["permissions"]["required"] = json!(["ui:panel", "catalog.publish"]);
+    let toggle = json!({"kind":"toggle","label":"详情","id":"show","shared":"detail"});
+    package["ui"][0]["view"] = toggle.clone();
+    let base = read(&package).unwrap();
+    let append = |child: Value| {
+        let added = json!({"ui":[
+            {"id":"later","slot":"app.status","label":"状态栏",
+             "inline":{"kind":"row","children":[child]}}
+        ]});
+        Contributions::parse(added).unwrap().merge(base.clone())
+    };
+    append(json!({"kind":"toggle","label":"详情","id":"show"})).unwrap();
+    assert!(append(toggle).is_err());
+    assert!(append(json!({"kind":"input","label":"关键词","id":"query","shared":"q"})).is_err());
+    assert!(append(json!({"kind":"shared","label":"当前详情","key":"detail"})).is_err());
+}
+
+#[test]
+fn shared_choices_cannot_be_overwritten_by_a_host_operation_or_data_widget() {
+    let mut package = bundle();
+    package["api"] = json!("^2.10");
+    package["permissions"]["optional"] = json!(["ui:extra", "host:draft.read"]);
+    package["ui"][1]["slot"] = json!("agent.input.right");
+    package["ui"][1]["inline"] = json!({"kind":"stack","children":[
+        {"kind":"input","id":"body","label":"文本"},
+        {"kind":"toggle","id":"show","label":"详情","shared":"show"},
+        {"kind":"select","id":"mode","label":"视图","shared":"layout","options":["默认"]},
+        {"kind":"host","operation":"draft.read","label":"读取","field":"body"},
+        {"kind":"list","label":"填入","data":["默认"],"field":"body"},
+        {"kind":"tree","label":"填入","data":["默认"],"field":"body"},
+        {"kind":"table","label":"填入","columns":[{"key":"title","label":"标题"}],"field":"body","selectKey":"title"},
+        {"kind":"input","id":"query","label":"关键词","shared":"search"},
+        {"kind":"input","id":"notes","label":"备注","shared":"notes","multiline":true,"initial":"甲\n乙"}
+    ]});
+    read(&package).unwrap();
+    for index in 3..=6 {
+        for field in ["show", "mode", "query", "notes"] {
+            let mut invalid = package.clone();
+            invalid["ui"][1]["inline"]["children"][index]["field"] = json!(field);
+            assert!(read(&invalid).is_err());
+        }
+    }
+}
+
+#[test]
 fn message_parts_and_workspace_panels_raise_the_minimum_only_when_used() {
     let mut package = bundle();
     package["api"] = json!("^2");

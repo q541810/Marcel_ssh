@@ -103,6 +103,7 @@ fn engine_keeps_only_its_own_state_and_public_facts_until_interruption() {
     let hooks = PluginHooks::default();
     let engine = EngineState::default();
     let mut round = WorkflowRound {
+        registry: &Default::default(),
         hooks: &hooks,
         round: 1,
         max_rounds: 3,

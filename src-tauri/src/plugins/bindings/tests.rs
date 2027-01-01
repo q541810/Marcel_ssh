@@ -90,6 +90,48 @@ async fn unavailable(manager: &PluginManager, original: &ProviderBinding) {
 }
 
 #[tokio::test]
+async fn restore_all_is_atomic_keeps_unaffected_tokens_and_accepts_uninstalled_targets() {
+    let dir = tempfile::tempdir().unwrap();
+    let host = PluginManager::new(dir.path());
+    let item = install(&host, &bundle("1.0.0"), BOTH).await;
+    let snapshot = |rows: Vec<ProviderBinding>| {
+        rows.into_iter()
+            .map(|b| (b.kind, b.selection))
+            .collect::<Vec<_>>()
+    };
+    let memory = choose(&host, Memory, &item).await;
+    let running = host
+        .provider_guard(Memory, &memory.target().unwrap())
+        .await
+        .unwrap();
+    let old = snapshot(host.provider_bindings().await.unwrap());
+    let other = PluginManager::new(dir.path());
+    let search = choose(&other, WebSearch, &item).await;
+    let both = host.provider_bindings().await.unwrap();
+    let mut duplicate = snapshot(both.clone());
+    duplicate[1] = duplicate[0].clone();
+    for stale in [old, duplicate, vec![]] {
+        assert!(matches!(
+            host.reset_providers(stale).await,
+            Err(PluginError::Conflict)
+        ));
+        assert_eq!(host.provider_bindings().await.unwrap(), both);
+        assert!(running.check().is_ok());
+    }
+    let reset = host.reset_providers(snapshot(both.clone())).await.unwrap();
+    assert!(reset.iter().all(|b| b.plugin_id.is_none()));
+    assert_eq!(find(reset.clone(), WebFetch), find(both, WebFetch));
+    assert_ne!(find(reset, WebSearch).selection, search.selection);
+    assert!(running.check().is_err());
+    let old = choose(&host, Memory, &item).await;
+    change(&host, &item, Change::Remove).await;
+    unavailable(&host, &old).await;
+    let expected = snapshot(host.provider_bindings().await.unwrap());
+    let cleared = host.reset_providers(expected).await.unwrap();
+    assert!(find(cleared, Memory).plugin_id.is_none());
+}
+
+#[tokio::test]
 async fn permission_alone_never_selects_a_service_and_each_kind_needs_its_own_grant() {
     let dir = tempfile::tempdir().unwrap();
     let manager = PluginManager::new(dir.path());

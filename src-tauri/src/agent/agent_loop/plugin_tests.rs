@@ -16,6 +16,8 @@ mod memory_tests;
 mod model_routing_tests;
 #[path = "plugin_registry_tests.rs"]
 mod registry_tests;
+#[path = "plugin_replacement_tests.rs"]
+mod replacement_tests;
 #[path = "plugin_stream_tests.rs"]
 mod stream_tests;
 #[path = "plugin_team_tests.rs"]

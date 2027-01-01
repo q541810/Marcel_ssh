@@ -25,6 +25,73 @@ fn read(json: &Value) -> Result<Manifest> {
 }
 
 #[test]
+fn tool_replacements_require_the_exact_permission_and_actual_device_support() {
+    assert_eq!(
+        ProviderKind::TOOL_REPLACEMENTS,
+        ProviderKind::ALL
+            .into_iter()
+            .filter(|p| p.replaced_tool().is_some())
+            .collect::<Vec<_>>()
+    );
+    for &kind in ProviderKind::TOOL_REPLACEMENTS {
+        let permission = format!("provider:{}", kind.as_str());
+        let mut value = bundle();
+        value["api"] = json!("^2");
+        value["services"] = json!({"providers":[{"kind":kind,"op":2}]});
+        value["permissions"] = json!({"required":[],"optional":[permission]});
+        let mut package = read(&value).unwrap();
+        package.check_grants(&[]).unwrap();
+        package
+            .check_grants(std::slice::from_ref(&permission))
+            .unwrap();
+        package.platforms = vec!["android".into(), "windows".into()];
+        package.version = "2.0.0".into();
+        let mut old = manifest();
+        old.platforms = package.platforms.clone();
+        let releases = [&old, &package].map(|manifest| Release {
+            manifest,
+            withdrawn: false,
+        });
+        for platform in ["windows", "android"] {
+            let current = Device {
+                platform,
+                ..Device::CURRENT
+            };
+            let previous = Device {
+                api: "2.9.99",
+                ..current
+            };
+            assert!(matches!(
+                package.check_for(previous),
+                Err(PluginError::Incompatible(_))
+            ));
+            assert_eq!(
+                previous.select_compatible(&package.id, &releases, None),
+                Some(0)
+            );
+            assert_eq!(
+                current.select_compatible(&package.id, &releases, None),
+                Some(1)
+            );
+        }
+        value["permissions"]["optional"] = json!(["provider:webSearch"]);
+        assert!(read(&value).is_err());
+    }
+    for denied in [
+        "tool.bash",
+        "tool.edit_file",
+        "tool.local_bash",
+        "tool.*",
+        "tool.read_history",
+    ] {
+        let mut value = bundle();
+        value["services"] = json!({"providers":[{"kind":denied,"op":2}]});
+        value["permissions"] = json!({"required":[format!("provider:{denied}")],"optional":[]});
+        assert!(read(&value).is_err());
+    }
+}
+
+#[test]
 fn api_28_blocks_new_features_on_old_hosts_even_with_a_broad_range_and_optional_permissions() {
     let mut features = vec![
         (

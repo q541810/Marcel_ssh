@@ -611,9 +611,18 @@ async fn missing_dependencies_hide_ordinary_tools_but_do_not_restore_builtin_or_
         &[],
     )
     .await;
+    assert!(matches!(
+        host.select_provider(ProviderKind::Memory, String::new(), Some((&item).into()))
+            .await,
+        Err(PluginError::Denied(_))
+    ));
+    let provider = echo(&host).await;
+    select(&host, &item, "echo", &provider).await;
     host.select_provider(ProviderKind::Memory, String::new(), Some((&item).into()))
         .await
         .unwrap();
+    // 已选好才失去必需依赖，也必须保留原选择，不能回到内置服务。
+    change(&host, &provider, Change::Disable).await.unwrap();
     let (_, installed, bindings) = host.task_extensions().await.unwrap();
     assert!(installed.is_empty());
     let memory = bindings

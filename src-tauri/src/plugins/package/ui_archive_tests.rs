@@ -29,6 +29,32 @@ fn rejected(bytes: &[u8]) {
 }
 
 #[test]
+fn shared_choices_allow_a_read_only_status_before_an_optional_ui_only_panel() {
+    let mut value = page();
+    value["api"] = json!("^2.10");
+    value["permissions"]["optional"] = json!(["ui:tasks"]);
+    value["ui"] = json!([
+        {"id":"overview","slot":"app.status","label":"当前视图",
+         "inline":{"kind":"shared","key":"tasks.query","label":"关键词"}},
+        {"id":"tasks","slot":"app.workspace","label":"任务视图",
+         "view":{"kind":"stack","children":[
+            {"kind":"input","id":"search","shared":"tasks.query","label":"查找任务"},
+            {"kind":"select","id":"filter","shared":"tasks.filter","label":"显示","options":["全部","进行中","已完成"]},
+            {"kind":"reset","label":"恢复默认"}
+         ]}}
+    ]);
+    let bytes = single(&value);
+    let m = read_ui_manifest(&bytes).unwrap();
+    assert_eq!(parse(&bytes).unwrap().manifest, m);
+    assert!(m.is_ui_only());
+    m.check_grants(&["ui:overview".into()]).unwrap();
+    m.check_grants(&["ui:overview".into(), "ui:tasks".into()])
+        .unwrap();
+    value["ui"][0]["inline"]["key"] = json!("missing");
+    rejected(&single(&value));
+}
+
+#[test]
 fn ui_archive_roundtrips_without_wasm_and_preserves_permissions() {
     for method in [CompressionMethod::Stored, CompressionMethod::Deflated] {
         let bytes = zip(&[("manifest.json", page().to_string().as_bytes())], method);

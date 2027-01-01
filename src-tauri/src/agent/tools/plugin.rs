@@ -2,6 +2,7 @@
 mod card;
 mod image;
 mod output;
+mod replacement;
 #[cfg(test)]
 mod tests;
 
@@ -22,6 +23,7 @@ use crate::plugins::{
 
 pub(crate) use image::register_image_tool;
 pub(crate) use output::{discard_cancelled_artifacts, prepare_images, PendingPublication};
+pub(crate) use replacement::register_tool_replacements;
 
 const PREFIX: &str = "plugin__";
 

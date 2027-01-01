@@ -59,7 +59,8 @@ pub use jobs::{JobAction, PluginJob};
 pub use manager::PluginManager;
 pub(crate) use model::{model_channel_parts, ModelSession};
 pub(crate) use package::{
-    identifier as valid_plugin_id, label as valid_label, valid_model_endpoint, MAX_BUFFER_BYTES,
+    identifier as valid_plugin_id, label as valid_label, valid_model_endpoint,
+    validate_builtin_arguments, MAX_BUFFER_BYTES,
 };
 pub use package::{
     AccountSpec, Action, AutomationEvent, AutomationSpec, CapabilityExport, CapabilityImport,

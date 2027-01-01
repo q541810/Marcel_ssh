@@ -72,9 +72,27 @@ extension_keys!(ProviderKind {
     ModelRouting => "modelRouting",
     Notification => "notification",
     TaskPolicy => "taskPolicy",
+    ToolSearchFiles => "tool.search_files",
+    ToolReadFile => "tool.read_file",
+    ToolListDirectory => "tool.list_directory",
+    ToolSystemInfo => "tool.system_info",
+    ToolConnectionInfo => "tool.connection_info",
 });
 
 impl ProviderKind {
+    /// 只在宿主已注册该工具时使用。禁止将插件自定义名称解释成新目标。
+    pub const TOOL_REPLACEMENTS: &'static [Self] = &[
+        Self::ToolSearchFiles,
+        Self::ToolReadFile,
+        Self::ToolListDirectory,
+        Self::ToolSystemInfo,
+        Self::ToolConnectionInfo,
+    ];
+
+    pub fn replaced_tool(self) -> Option<&'static str> {
+        self.as_str().strip_prefix("tool.")
+    }
+
     pub(in crate::plugins) fn needs_27(self) -> bool {
         !matches!(
             self,

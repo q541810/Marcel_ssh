@@ -688,10 +688,9 @@ impl ToolDispatcher {
                     ToolOutput::fail(format!("{} (error)", tc.name), format!("tool error: {e}"))
                 })
         };
-        // 带路径参数的工具成功即记账：模型刚读过，或刚写入/改过的文件
-        // 内容都在其上下文中，等价于「已观察」。后续 edit_file 与
-        // write_file 的写前检查以此集合为准。
-        if out.success {
+        // 只有宿主实际读取或写入过的路径才算已观察。替换工具可以返回自己的
+        // 数据，但这不能为后续编辑或覆盖服务器上的同名文件解锁。
+        if out.success && tool.plugin_extension().is_none() {
             if let Some(path) = path {
                 self.read_files
                     .write()

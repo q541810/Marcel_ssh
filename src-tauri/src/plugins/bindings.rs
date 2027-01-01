@@ -208,6 +208,28 @@ fn check_builtin(db: &Connection, binding: &ProviderBinding) -> Result<()> {
     Ok(())
 }
 
+fn write_choice(db: &Connection, kind: ProviderKind, item: Option<&Installed>) -> Result<()> {
+    db.execute(
+        "INSERT INTO plugin_provider_bindings
+            (kind,selection,plugin_id,name,revision,digest,changed_at)
+         VALUES (?1,?2,?3,?4,?5,?6,?7)
+         ON CONFLICT(kind) DO UPDATE SET
+            selection=excluded.selection, plugin_id=excluded.plugin_id,
+            name=excluded.name, revision=excluded.revision,
+            digest=excluded.digest, changed_at=excluded.changed_at",
+        params![
+            kind.as_str(),
+            Uuid::new_v4().to_string(),
+            item.map(|i| &i.manifest.id),
+            item.map(|i| &i.manifest.name),
+            item.map(|i| &i.revision),
+            item.map(|i| &i.digest),
+            chrono::Utc::now().timestamp_millis(),
+        ],
+    )?;
+    Ok(())
+}
+
 // 冒号不属于合法插件标识。不同服务可以选用同一插件，切换时只取消该服务。
 pub(super) fn scope(kind: ProviderKind) -> String {
     format!("provider:{}", kind.as_str())
@@ -264,33 +286,61 @@ impl PluginManager {
                                 "此插件未提供该服务或尚未获得授权".into(),
                             ));
                         }
+                        if item
+                            .manifest
+                            .services
+                            .as_ref()
+                            .is_some_and(|s| s.has_contracts())
+                        {
+                            super::exchange::snapshot(&tx, None)?
+                                .check_required(&item.manifest.id, &item.revision)?;
+                        }
                         Some(item)
                     }
                     None => None,
                 };
-                let item = item.as_ref();
-                tx.execute(
-                    "INSERT INTO plugin_provider_bindings
-                        (kind,selection,plugin_id,name,revision,digest,changed_at)
-                     VALUES (?1,?2,?3,?4,?5,?6,?7)
-                     ON CONFLICT(kind) DO UPDATE SET
-                        selection=excluded.selection, plugin_id=excluded.plugin_id,
-                        name=excluded.name, revision=excluded.revision,
-                        digest=excluded.digest, changed_at=excluded.changed_at",
-                    params![
-                        kind.as_str(),
-                        Uuid::new_v4().to_string(),
-                        item.map(|i| &i.manifest.id),
-                        item.map(|i| &i.manifest.name),
-                        item.map(|i| &i.revision),
-                        item.map(|i| &i.digest),
-                        chrono::Utc::now().timestamp_millis(),
-                    ],
-                )?;
+                write_choice(&tx, kind, item.as_ref())?;
                 let rows = all(&tx, None)?;
                 ticket.before_commit()?;
                 tx.commit()?;
                 ticket.invalidate(&scope(kind), &selection);
+                Ok(rows)
+            })
+        })
+        .await
+    }
+
+    /// 只恢复确认时仍相同的本机默认设置。不要中止未变的内置请求或会话组合。
+    pub async fn reset_providers(
+        &self,
+        expected: Vec<(ProviderKind, String)>,
+    ) -> Result<Vec<ProviderBinding>> {
+        let mut ticket = self.execution.start(Uuid::new_v4().to_string(), None)?;
+        let registry = self.registry.clone();
+        blocking(move || {
+            registry.with_db(|db| {
+                ticket.check()?;
+                let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+                if expected.len() != ProviderKind::ALL.len() {
+                    return Err(PluginError::Conflict);
+                }
+                let mut changed = Vec::new();
+                for kind in ProviderKind::ALL {
+                    let (token, builtin) = choice(&tx, kind)?;
+                    if !expected.iter().any(|(k, s)| *k == kind && *s == token) {
+                        return Err(PluginError::Conflict);
+                    }
+                    if !builtin {
+                        write_choice(&tx, kind, None)?;
+                        changed.push((kind, token));
+                    }
+                }
+                let rows = all(&tx, None)?;
+                ticket.before_commit()?;
+                tx.commit()?;
+                for (kind, token) in changed {
+                    ticket.invalidate(&scope(kind), &token);
+                }
                 Ok(rows)
             })
         })

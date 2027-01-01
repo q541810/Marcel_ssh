@@ -258,6 +258,13 @@ impl UiContribution {
                 .is_some_and(|web| web.actions.iter().any(|id| id == action))
     }
 
+    pub(in crate::plugins) fn uses_shared_state(&self) -> bool {
+        self.inline
+            .iter()
+            .chain(&self.view)
+            .any(|root| ui_nodes::shared_nodes(root).next().is_some())
+    }
+
     fn states(&self) -> impl Iterator<Item = &str> {
         self.inline
             .iter()
@@ -471,7 +478,77 @@ impl UiWebPage {
     }
 }
 
+/// 在每个节点均已通过校验后合并声明。用实际默认值比较，避免首个打开的页面决定初值。
+fn check_shared_state(entries: &[UiContribution]) -> Result<()> {
+    #[derive(PartialEq)]
+    enum Choice<'a> {
+        Text {
+            multiline: bool,
+            initial: &'a str,
+        },
+        Toggle(bool),
+        Select {
+            options: &'a Value,
+            initial: &'a Value,
+        },
+    }
+    let mut choices = HashMap::new();
+    let mut displays = HashSet::new();
+    for node in entries
+        .iter()
+        .flat_map(|entry| entry.inline.iter().chain(&entry.view))
+        .flat_map(ui_nodes::shared_nodes)
+    {
+        if node["kind"] == "shared" {
+            displays.insert(
+                node["key"]
+                    .as_str()
+                    .filter(|key| identifier(key))
+                    .ok_or_else(|| invalid("请在 shared 节点的 key 中填写共享选项标识"))?,
+            );
+            continue;
+        }
+        let key = node["shared"]
+            .as_str()
+            .filter(|key| identifier(key))
+            .ok_or_else(|| invalid("请在 shared 中填写共享选项标识"))?;
+        let choice = match node["kind"].as_str() {
+            Some("input") => {
+                let multiline = node["multiline"].as_bool().unwrap_or(false);
+                let initial = node["initial"].as_str().unwrap_or("");
+                // 单行控件不显示换行，避免实际提交的内容与用户看到的不一致。
+                if !multiline && initial.contains(['\r', '\n']) {
+                    return Err(invalid("共享单行输入框的初值不能含换行，请改用 multiline"));
+                }
+                Choice::Text { multiline, initial }
+            }
+            Some("toggle") => Choice::Toggle(node["initial"].as_bool().unwrap_or(false)),
+            Some("select") => Choice::Select {
+                options: &node["options"],
+                initial: node.get("initial").unwrap_or(&node["options"][0]),
+            },
+            _ => return Err(invalid("只有输入框、开关和下拉框可以声明共享选项")),
+        };
+        if choices.get(key).is_some_and(|previous| previous != &choice) {
+            return Err(invalid(
+                "同名共享选项的控件类型、单行或多行、选项顺序和默认值须一致",
+            ));
+        }
+        choices.insert(key, choice);
+    }
+    if displays.iter().any(|key| !choices.contains_key(key)) {
+        return Err(invalid(
+            "shared 节点的 key 须指向本插件声明的共享输入框、开关或下拉框",
+        ));
+    }
+    Ok(())
+}
+
 impl Manifest {
+    pub(super) fn needs_ui_210(&self) -> bool {
+        self.ui.iter().any(UiContribution::uses_shared_state)
+    }
+
     pub(super) fn needs_ui_29(&self) -> bool {
         self.needs_ui_since("2.9")
             || self.ui.iter().any(|entry| {
@@ -572,6 +649,7 @@ impl Manifest {
         if !declared.is_empty() {
             return Err(invalid("插件声明的 ui:<id> 权限缺少对应的界面入口"));
         }
+        check_shared_state(&self.ui)?;
         if self.is_ui_only() || !states.is_empty() {
             let grants: HashSet<_> = permissions
                 .clone()

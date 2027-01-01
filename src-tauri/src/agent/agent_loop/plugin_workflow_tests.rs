@@ -216,6 +216,7 @@ async fn workflow_wait_rechecks_changes_from_an_independent_manager() {
     let child = parent.for_child();
     assert!(parent.tracks_workflow() && !child.tracks_workflow());
     let round = WorkflowRound {
+        registry: &Default::default(),
         hooks: &child,
         round: 1,
         max_rounds: 10,

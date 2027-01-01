@@ -41,6 +41,7 @@ fn team_schedule_prioritizes_stably_without_transferring_authority() {
     let mut schedule = parse(example()).unwrap().unwrap();
     assert!(!schedule.stopped(&[task_state()]));
     let mut round = WorkflowRound {
+        registry: &Default::default(),
         hooks: &PluginHooks::default(),
         round: 1,
         max_rounds: 4,
@@ -171,6 +172,7 @@ fn team_stop_policy_cannot_override_handoff_timeout_or_blocked_operations() {
 #[test]
 fn team_next_rechecks_modes_rounds_and_tools() {
     let mut round = WorkflowRound {
+        registry: &Default::default(),
         hooks: &PluginHooks::default(),
         round: 1,
         max_rounds: 4,

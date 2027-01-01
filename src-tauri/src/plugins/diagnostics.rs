@@ -72,6 +72,11 @@ impl From<ExtensionCall<'_>> for Kind {
                 ProviderKind::ModelRouting => "模型路由",
                 ProviderKind::Notification => "通知",
                 ProviderKind::TaskPolicy => "任务策略",
+                ProviderKind::ToolSearchFiles => "替换文件搜索",
+                ProviderKind::ToolReadFile => "替换文件读取",
+                ProviderKind::ToolListDirectory => "替换目录列表",
+                ProviderKind::ToolSystemInfo => "替换系统信息",
+                ProviderKind::ToolConnectionInfo => "替换连接信息",
             },
             ExtensionCall::Hook(event) => match event {
                 HookEvent::UserMessage => "发送前检查",

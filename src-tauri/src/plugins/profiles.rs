@@ -135,6 +135,11 @@ impl ProviderKind {
             | Self::ImageGeneration
             | Self::ConversationTitle
             | Self::HistorySummary
+            | Self::ToolSearchFiles
+            | Self::ToolReadFile
+            | Self::ToolListDirectory
+            | Self::ToolSystemInfo
+            | Self::ToolConnectionInfo
             | Self::ModelRouting => true,
             Self::HistorySearch
             | Self::FilePreview

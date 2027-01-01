@@ -56,6 +56,7 @@ pub(super) use invocation::{conversation_operation, OUTPUT_SHARE};
 pub use jobs::JobSpec;
 pub(super) use jobs::JobWait;
 pub(super) use parameters::read as read_unique_value;
+pub(crate) use parameters::validate_builtin_arguments;
 pub use providers::{
     AutomationEvent, AutomationSpec, ModelStreamFormat, NamedModelProvider, ACCOUNT_QUOTA,
 };
@@ -63,7 +64,7 @@ pub(crate) use services::valid_account_header;
 pub use services::{AccountSpec, OAuthSpec, ServiceRoute, Services, SettingField, SettingKind};
 pub use ui::{UiContribution, UiWebPage};
 
-pub const API_VERSION: &str = "2.9.0";
+pub const API_VERSION: &str = "2.10.0";
 pub const HOST_INFO: &str = "host.info";
 pub const MODEL_PROVIDER: &str = "model.provider";
 pub(super) const PROVIDER_CHANNEL_PREFIX: &str = "marcel-model-v26-";
@@ -358,7 +359,14 @@ impl Manifest {
             Version::parse(&self.version).map_err(|_| invalid("插件版本须使用完整的语义版本号"))?;
         // 索引中的 api 可能宽至 ^2，仍需按实际声明筛掉缺少相应能力的宿主。
         let extensions = self.services.as_ref().filter(|s| s.has_extensions());
-        let minimum = if self.needs_29() || self.needs_ui_29() {
+        let minimum = if self.needs_ui_210()
+            || self
+                .services
+                .as_ref()
+                .is_some_and(|s| s.providers.iter().any(|p| p.kind.replaced_tool().is_some()))
+        {
+            Version::new(2, 10, 0)
+        } else if self.needs_29() || self.needs_ui_29() {
             Version::new(2, 9, 0)
         } else if self.needs_ui_28() || self.services.as_ref().is_some_and(Services::needs_28) {
             Version::new(2, 8, 0)

@@ -73,6 +73,7 @@ fn round_discloses_only_status_and_respects_tool_and_round_budget() {
         handed_back: false,
     }];
     let mut round = WorkflowRound {
+        registry: &Default::default(),
         hooks: &hooks,
         round: 2,
         max_rounds: 3,
@@ -101,6 +102,7 @@ fn round_discloses_only_status_and_respects_tool_and_round_budget() {
 fn agent_driver_only_observes_effective_names_and_cannot_bypass_subtask_approval() {
     let hooks = PluginHooks::default();
     let mut round = WorkflowRound {
+        registry: &Default::default(),
         hooks: &hooks,
         round: 1,
         max_rounds: 2,

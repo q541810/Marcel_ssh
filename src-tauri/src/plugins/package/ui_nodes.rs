@@ -30,6 +30,10 @@ pub(super) fn has_action(root: &Value, action: &str) -> bool {
     nodes(root).any(|node| node["kind"] == "button" && node["action"].as_str() == Some(action))
 }
 
+pub(super) fn shared_nodes(root: &Value) -> impl Iterator<Item = &Value> {
+    nodes(root).filter(|node| node["kind"] == "shared" || node.get("shared").is_some())
+}
+
 pub(super) fn needs_29(root: &Value, new_parts: bool) -> bool {
     nodes(root).any(|node| node["kind"] == "pane" || (new_parts && node["kind"] == "native"))
 }
@@ -149,7 +153,7 @@ fn check_tree(
 ) -> Result<Tree> {
     let mut tree = Tree::default();
     let mut fields = HashSet::new();
-    let mut inputs = HashSet::new();
+    let mut local_inputs = HashSet::new();
     let mut targets = HashSet::new();
     let mut slots = HashSet::new();
     let mut parts = HashSet::new();
@@ -203,6 +207,7 @@ fn check_tree(
                 &["label", "action", "input", "publish"]
             }
             "reset" => &["label"],
+            "shared" => &["key", "label"],
             "list" | "table" | "tree" | "chart" => {
                 let allowed = widgets::validate(node, kind)?;
                 tree.source |= node["from"] == "source";
@@ -243,8 +248,8 @@ fn check_tree(
                 else {
                     return Err(invalid("请检查表单字段 id，同一表单中的标识不能重复"));
                 };
-                if kind == "input" {
-                    inputs.insert(id);
+                if kind == "input" && node.get("shared").is_none() {
+                    local_inputs.insert(id);
                 }
                 check_field(node, kind)?
             }
@@ -330,9 +335,9 @@ fn check_tree(
             "含会话、终端或文件操作的表单不能发布共享结果，请在独立表单中使用 publish",
         ));
     }
-    // 输入框可以出现在按钮或数据控件之后，但不能指向另一张表单、开关或选择器。
-    if !targets.is_subset(&inputs) {
-        return Err(invalid("field 须指向同一表单中的文本输入框"));
+    // 可先声明按钮再声明输入框。宿主原文和数据控件结果都不允许写入共享字段。
+    if !targets.is_subset(&local_inputs) {
+        return Err(invalid("field 须指向同一表单中未声明 shared 的文本输入框"));
     }
     Ok(tree)
 }
@@ -347,13 +352,20 @@ fn check_field(node: &Value, kind: &str) -> Result<&'static [&'static str]> {
             {
                 return Err(invalid("输入框的初值和提示须为文本，multiline 须为布尔值"));
             }
-            Ok(&["id", "label", "placeholder", "initial", "multiline"])
+            Ok(&[
+                "id",
+                "label",
+                "placeholder",
+                "initial",
+                "multiline",
+                "shared",
+            ])
         }
         "toggle" => {
             if !initial.is_none_or(Value::is_boolean) {
                 return Err(invalid("开关的 initial 须为布尔值"));
             }
-            Ok(&["id", "label", "initial"])
+            Ok(&["id", "label", "initial", "shared"])
         }
         _ => {
             let mut options = HashSet::new();
@@ -366,7 +378,7 @@ fn check_field(node: &Value, kind: &str) -> Result<&'static [&'static str]> {
             {
                 return Err(invalid("下拉框选项须为不重复的非空文字，初值须在选项中"));
             }
-            Ok(&["id", "label", "options", "initial"])
+            Ok(&["id", "label", "options", "initial", "shared"])
         }
     }
 }

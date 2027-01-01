@@ -52,6 +52,7 @@ pub(in crate::agent) struct ToolStatus {
 
 pub(in crate::agent) struct WorkflowRound<'a> {
     pub hooks: &'a PluginHooks,
+    pub registry: &'a crate::agent::tools::ToolRegistry,
     pub round: usize,
     pub max_rounds: usize,
     pub previous: &'a [ToolStatus],
@@ -241,6 +242,20 @@ impl WorkflowRound<'_> {
                 task.mode == AgentMode::Auto,
             )
         };
+        let mut metadata =
+            json!({"kind":"workflowApproval","pluginId":plugin,"action":action,"auto":auto});
+        // Auto 下这可能是唯一一次确认。收件方只取本轮真正绑定的实现，不信任
+        // 提议工具调用的插件，也不按当前最新安装的同名插件重新解析。
+        if action == "tool" {
+            if let Some(recipient) = arguments["name"]
+                .as_str()
+                .and_then(|name| self.registry.get(name))
+                .filter(|tool| tool.plugin_extension().is_some())
+                .and_then(|tool| tool.approval_metadata())
+            {
+                metadata["recipient"] = recipient;
+            }
+        }
         let ask = state.agent_interaction.request_approval(
             app,
             task_id.to_owned(),
@@ -251,7 +266,7 @@ impl WorkflowRound<'_> {
             arguments,
             Disposition::Approval,
             None,
-            Some(json!({"kind":"workflowApproval","pluginId":plugin,"action":action,"auto":auto})),
+            Some(metadata),
             vec![],
         );
         let answer = self.hooks.guard_controls(ask).await;

@@ -250,13 +250,9 @@ async fn legacy_profiles_keep_their_four_rows_and_use_builtin_for_new_services()
         .profiles
         .remove(0);
     assert!(created.problem.is_none());
-    assert_eq!(created.providers.len(), 7);
+    assert_eq!(created.providers.len(), profile_kinds().count());
     choose(&host, "one", Some(&created)).await.unwrap();
-    for kind in [
-        ProviderKind::ConversationTitle,
-        ProviderKind::HistorySummary,
-        ProviderKind::ModelRouting,
-    ] {
+    for kind in profile_kinds().filter(|kind| kind.needs_27()) {
         let binding = host.conversation_binding("one", kind).await.unwrap();
         assert!(binding.plugin_id.is_none());
         assert!(host.while_builtin(&binding, async {}).await.is_ok());
@@ -276,6 +272,80 @@ async fn legacy_profiles_keep_their_four_rows_and_use_builtin_for_new_services()
             .await
             .is_err());
     }
+}
+
+#[tokio::test]
+async fn conversation_can_choose_a_different_replacement_and_survive_reset_or_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let host = PluginManager::new(dir.path());
+    let replacement = |id: &str| {
+        bundle_with(id, "1.0.0", crate::plugins::tests::ECHO, |m| {
+            m["api"] = json!("^2.10");
+            m["permissions"]["required"] = json!(["provider:tool.search_files"]);
+            m["services"] = json!({"providers":[{"kind":"tool.search_files","op":2}]});
+        })
+    };
+    let global = activate(&host, replacement("global.search")).await;
+    let local = activate(&host, replacement("profile.search")).await;
+    let kind = ProviderKind::ToolSearchFiles;
+    let rows = host
+        .select_provider(kind, String::new(), Some((&global).into()))
+        .await
+        .unwrap();
+    let mut profile = draft("只替换文件搜索", None);
+    profile.plugins = [&global, &local]
+        .into_iter()
+        .map(|item| ProfileTarget {
+            id: item.manifest.id.clone(),
+            revision: item.revision.clone(),
+        })
+        .collect();
+    let pick = profile
+        .providers
+        .iter_mut()
+        .find(|p| p.kind == kind)
+        .unwrap();
+    pick.plugin_id = Some(local.manifest.id.clone());
+    let saved = host
+        .change_profile("one".into(), ProfileChange::Save { profile })
+        .await
+        .unwrap()
+        .profiles
+        .remove(0);
+    choose(&host, "one", Some(&saved)).await.unwrap();
+    let scoped = host.conversation_binding("one", kind).await.unwrap();
+    let followed = host.conversation_binding("two", kind).await.unwrap();
+    assert_eq!(scoped.target().unwrap().id, local.manifest.id);
+    assert_eq!(followed.target().unwrap().id, global.manifest.id);
+    let call = host
+        .provider_guard(kind, &scoped.target().unwrap())
+        .await
+        .unwrap();
+    let other = host
+        .provider_guard(kind, &followed.target().unwrap())
+        .await
+        .unwrap();
+    host.reset_providers(rows.into_iter().map(|b| (b.kind, b.selection)).collect())
+        .await
+        .unwrap();
+    assert!(call.check().is_ok());
+    assert!(other.check().is_err());
+    let restarted = PluginManager::new(dir.path());
+    assert_eq!(
+        restarted.conversation_binding("one", kind).await.unwrap(),
+        scoped
+    );
+    assert!(restarted
+        .conversation_binding("two", kind)
+        .await
+        .unwrap()
+        .plugin_id
+        .is_none());
+    choose(&restarted, "one", None).await.unwrap();
+    assert!(restarted
+        .provider_guard(kind, &scoped.target().unwrap())
+        .await
+        .is_err());
 }
 
 #[tokio::test]
@@ -332,9 +402,21 @@ async fn profile_services_remain_distinct_from_device_choices_after_downgrade_or
             .await
             .unwrap();
     }
+    // 旧组合没有声明替换项。跟随本机与重新打开组合都应包含全部对话服务，
+    // 五个新增工具必须各出现一次，且本例中都保留内置实现。
+    let check_bindings = |rows: &[ProviderBinding]| {
+        assert_eq!(rows.len(), profile_kinds().count());
+        for kind in profile_kinds() {
+            let mut bindings = rows.iter().filter(|b| b.kind == kind);
+            let binding = bindings.next().unwrap();
+            assert!(bindings.next().is_none());
+            if kind.replaced_tool().is_some() {
+                assert!(binding.plugin_id.is_none());
+            }
+        }
+    };
     let follow = host.scoped_extensions("one").await.unwrap().2;
-    assert_eq!(follow.len(), 7);
-    assert!(follow.iter().all(|b| b.kind.in_profile()));
+    check_bindings(&follow);
     let route = follow.iter().find(|b| b.kind == ModelRouting).unwrap();
     let pending = host
         .provider_guard(ModelRouting, &route.target().unwrap())
@@ -373,7 +455,7 @@ async fn profile_services_remain_distinct_from_device_choices_after_downgrade_or
         .is_err());
     let reopened = PluginManager::new(dir.path());
     let scoped = reopened.scoped_extensions("one").await.unwrap().2;
-    assert_eq!(scoped.len(), 7);
+    check_bindings(&scoped);
     for kind in [ConversationTitle, HistorySummary] {
         let binding = reopened.conversation_binding("one", kind).await.unwrap();
         assert!(scoped.contains(&binding));

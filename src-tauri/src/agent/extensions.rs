@@ -113,6 +113,12 @@ impl TaskExtensions {
             self.binding(ProviderKind::Memory),
         );
         if self.interactive && *mode != AgentMode::Plan {
+            tools::plugin::register_tool_replacements(
+                registry,
+                &self.host,
+                &self.installed,
+                &self.bindings,
+            );
             tools::plugin::register_plugin_tools(registry, &self.host, &self.installed);
             tools::plugin::register_image_tool(
                 registry,

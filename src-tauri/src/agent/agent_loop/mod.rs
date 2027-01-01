@@ -607,6 +607,7 @@ pub(super) async fn run_agent_loop(
         let previous = std::mem::take(&mut previous_tools);
         let workflow = crate::agent::hooks::workflow::WorkflowRound {
             hooks: &hooks,
+            registry: &registry,
             round: round + 1,
             max_rounds,
             previous: &previous,

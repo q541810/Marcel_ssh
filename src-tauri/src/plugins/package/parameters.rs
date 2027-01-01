@@ -331,6 +331,21 @@ impl PluginTool {
     }
 }
 
+/// 内置工具在反序列化时可能忽略未知字段。替换实现只能收到宿主已公开的参数。
+pub(crate) fn validate_builtin_arguments(schema: &Value, arguments: &Value) -> Result<(), String> {
+    let Some(fields) = schema.get("properties").and_then(Value::as_object) else {
+        return Err("内置工具缺少参数声明".into());
+    };
+    if arguments
+        .as_object()
+        .is_some_and(|args| args.keys().any(|key| !fields.contains_key(key)))
+    {
+        return Err("不能向替换插件传递未声明的工具参数".into());
+    }
+    check(schema).map_err(|_| "内置工具的参数规则不支持插件替换".to_string())?;
+    validate(Some(schema), arguments, "内置工具参数")
+}
+
 /// 仅将宿主给出的上下文写入错误，避免在审批和回执中泄漏输入。
 pub(super) fn validate(
     schema: Option<&Value>,
