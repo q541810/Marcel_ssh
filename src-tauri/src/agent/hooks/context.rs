@@ -1,6 +1,9 @@
 //! agentContext 只用旧轮次的数量与估算。正文加工另行授权，只针对当次请求的投影。
 //! 暂时把保留的消息排到向量前面，在退出本次请求时恢复。长会话不用复制原文和图片。
-use std::{collections::HashSet, ops::Range};
+use std::{
+    collections::{BTreeMap, HashSet},
+    ops::Range,
+};
 
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -11,6 +14,8 @@ use crate::agent::context::{meter, pairing, summarizer::SUMMARY_OPEN_TAG};
 use crate::agent::conversation_persister::ConversationPersister;
 use crate::agent::plan_handler::is_plan_context_message;
 
+#[path = "model_request.rs"]
+mod model_request;
 #[path = "transforms.rs"]
 mod transforms;
 
@@ -44,6 +49,31 @@ struct TextEdit {
 }
 
 impl Plan {
+    fn tool_outputs(&mut self, messages: &[LlmMessage], outputs: &mut BTreeMap<String, String>) {
+        if outputs.is_empty() {
+            return;
+        }
+        let mut active = HashSet::new();
+        for (index, message) in messages.iter().enumerate() {
+            if message.role != LlmRole::Tool || !message.db_id_known {
+                continue;
+            }
+            let Some(row) = message.db_id.as_deref() else {
+                continue;
+            };
+            if let Some(text) = outputs.get(row) {
+                active.insert(row);
+                self.edits.push(TextEdit {
+                    message: index,
+                    range: 0..message.content.len(),
+                    text: text.clone(),
+                });
+            }
+        }
+        // 已压缩的工具结果不会再进入请求。长任务不保留其额外文案。
+        outputs.retain(|key, _| active.contains(key.as_str()));
+    }
+
     fn history(messages: &[LlmMessage], anchor: Option<&str>) -> Self {
         // 本轮插话、内部补问也可能是 user。只以任务开头落库的锚点划界，
         // 锚点不可用（例如长任务中途已归档）时不猜测任何可删区间。
@@ -185,12 +215,18 @@ impl<'a> Projection<'a> {
         };
         for edit in &mut this.restore {
             let message = &mut this.source[edit.message];
-            let old = message.content[edit.range.clone()].to_owned();
-            message
-                .content
-                .replace_range(edit.range.clone(), &edit.text);
-            edit.range.end = edit.range.start + edit.text.len();
-            edit.text = old;
+            if edit.range == (0..message.content.len()) {
+                // 整段替换直接交换，避免在手机上再复制一份可能很长的工具原文。
+                std::mem::swap(&mut message.content, &mut edit.text);
+                edit.range.end = message.content.len();
+            } else {
+                let old = message.content[edit.range.clone()].to_owned();
+                message
+                    .content
+                    .replace_range(edit.range.clone(), &edit.text);
+                edit.range.end = edit.range.start + edit.text.len();
+                edit.text = old;
+            }
             meter::invalidate_estimate(message);
         }
         if !system.is_empty() {
@@ -283,11 +319,15 @@ impl Drop for Projection<'_> {
             self.source[0].content.truncate(len);
             meter::invalidate_estimate(&self.source[0]);
         }
-        for edit in self.restore.iter().rev() {
+        for edit in self.restore.iter_mut().rev() {
             let message = &mut self.source[edit.message];
-            message
-                .content
-                .replace_range(edit.range.clone(), &edit.text);
+            if edit.range == (0..message.content.len()) {
+                std::mem::swap(&mut message.content, &mut edit.text);
+            } else {
+                message
+                    .content
+                    .replace_range(edit.range.clone(), &edit.text);
+            }
             meter::invalidate_estimate(message);
         }
     }
@@ -323,6 +363,9 @@ impl PluginHooks {
             plan.history_text(hooks, messages, window, persister, cancel)
                 .await?;
             plan.request_text(hooks, messages, cancel).await?;
+            if !hooks.output_tools.is_empty() {
+                plan.tool_outputs(messages, &mut hooks.processed_tools.lock());
+            }
         }
         let reference = self.before_model(cancel).await?;
         Projection::new(messages, plan, system, reference)
@@ -339,6 +382,59 @@ mod tests {
         m.db_id = Some(id.into());
         m.sent_at = Some(chrono::Utc::now());
         m
+    }
+
+    #[test]
+    fn plugin_tool_pipeline_restores_originals_for_approval_and_compaction() {
+        // 两个不同工具行使用同一个来自模型的调用 ID，不能相互覆盖。
+        let tool = |row: &str, text: String| LlmMessage {
+            role: LlmRole::Tool,
+            db_id: Some(row.to_owned()),
+            db_id_known: true,
+            tool_call_id: Some("duplicate-id".to_owned()),
+            ..LlmMessage::assistant(text)
+        };
+        let mut source = vec![
+            LlmMessage::user("查询"),
+            tool("first", "前一条原文".into()),
+            tool("second", "原始记录".repeat(1000)),
+        ];
+        let pointer = source[2].content.as_ptr();
+        let tokens = meter::estimate_message(&source[2]);
+        let mut outputs = BTreeMap::from([
+            ("second".to_owned(), "仅本轮主模型使用".to_owned()),
+            ("archived".to_owned(), "已归档".to_owned()),
+        ]);
+        for _ in 0..2 {
+            let mut plan = Plan::default();
+            plan.tool_outputs(&source, &mut outputs);
+            assert_eq!(outputs.len(), 1);
+            let projection = Projection::new(&mut source, plan, "", None).ok().unwrap();
+            let view = projection.messages();
+            assert_eq!(view[1].content, "前一条原文");
+            assert_eq!(view[2].content, "仅本轮主模型使用");
+            assert!(meter::estimate_message(&view[2]) < tokens);
+            drop(projection);
+            assert_eq!(source[2].content.as_ptr(), pointer);
+            assert_eq!(meter::estimate_message(&source[2]), tokens);
+            let approval = crate::agent::model_approval::recent_turns(&source);
+            assert!(approval[2].content.starts_with("原始记录"));
+            let summary = crate::agent::context::summarizer::SummarizationInput {
+                region: &source,
+                system: None,
+                tools: &[],
+            };
+            assert_eq!(summary.region[2].content, "原始记录".repeat(1000));
+        }
+        // 发送前若系统段检查失败，也必须撤销已完成的临时修改。
+        let mut plan = Plan::default();
+        plan.tool_outputs(&source, &mut outputs);
+        assert!(Projection::new(&mut source, plan, "缺失的系统提示", None).is_err());
+        assert_eq!(source[2].content.as_ptr(), pointer);
+        source.pop();
+        let mut plan = Plan::default();
+        plan.tool_outputs(&source, &mut outputs);
+        assert!(outputs.is_empty() && plan.edits.is_empty());
     }
 
     fn history() -> Vec<LlmMessage> {

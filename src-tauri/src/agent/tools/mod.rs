@@ -736,6 +736,12 @@ pub trait AgentTool: Send + Sync {
         None
     }
 
+    /// 只有宿主实现的无副作用、可安全中断且不计费的查询才能响应 toolPolicy。
+    /// 并发安全、Plan 可用、名称相同均不代表可重试。
+    fn supports_query_policy(&self) -> bool {
+        false
+    }
+
     /// Human-readable description shown to the LLM.
     fn description(&self) -> &str;
 

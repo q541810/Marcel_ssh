@@ -19,6 +19,10 @@ export function slotContext(slot: string, source?: UiContext): UiContext {
   if (slot === 'agent.model.label' && typeof source.model === 'string') fields.model = source.model;
   if (slot.startsWith('agent.message.') && typeof source.role === 'string') fields.role = source.role;
   if (slot.startsWith('agent.tool.') && typeof source.tool === 'string') fields.tool = source.tool;
+  if (slot === 'agent.card' && typeof source.cardType === 'string') {
+    fields.cardType = source.cardType;
+    if (typeof source.cardRef === 'string') fields.cardRef = source.cardRef;
+  }
   if (slot.startsWith('files.')) {
     if (typeof source.extension === 'string') fields.extension = source.extension;
     if (typeof source.isDirectory === 'boolean') fields.isDirectory = source.isDirectory;
@@ -60,6 +64,12 @@ export function buildUiRegistry(snapshot: readonly UiRegistration[], platform: s
     find(slot: string, key?: string): readonly UiRegistration[] {
       const candidates = slots.get(slot);
       if (!candidates) return noEntries;
+      // 宿主将 agent.card 声明的 key 绑定到插件标识、安装修订及卡片类型。
+      // 禁止无键通配或其他插件借同名类型接管历史。
+      if (slot === 'agent.card') {
+        return candidates.filter(({ pluginId, contribution, cardRenderer }) =>
+          !!contribution.key && !!cardRenderer && pluginId + ':' + contribution.key + ':' + cardRenderer === key);
+      }
       return candidates.filter(({ contribution }) =>
         contribution.key === undefined || contribution.key === key);
     },
@@ -140,5 +150,8 @@ export function planUiChildren(
 
 export function uiHasOutput(node: UiNode): boolean {
   if (node.kind === 'row' || node.kind === 'stack') return node.children.some(uiHasOutput);
+  if (node.kind === 'list' || node.kind === 'tree' || node.kind === 'table' || node.kind === 'chart') {
+    return !node.data && !node.channel && node.from !== 'source';
+  }
   return node.kind === 'output';
 }

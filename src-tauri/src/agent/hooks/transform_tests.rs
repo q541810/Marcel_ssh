@@ -475,3 +475,164 @@ async fn failed_cancelled_and_revoked_transforms_never_release_the_original_or_c
         .is_err());
     assert!(message.tool_calls.is_none());
 }
+
+#[tokio::test]
+async fn model_request_limits_only_the_projected_request_and_never_sees_raw_fields() {
+    use crate::llm::provider::LlmConfig;
+    let mut messages = vec![
+        LlmMessage::system("私有提示"),
+        LlmMessage::user("不向插件出示用户文字"),
+        LlmMessage::assistant("旧回复"),
+    ];
+    messages[2].reasoning_content = Some("不应交出".into());
+    messages[1].image_paths = Some(vec!["不可分享.jpg".into()]);
+    let config = LlmConfig {
+        max_retries: 2,
+        retry_on_timeout: true,
+        ..Default::default()
+    };
+    let tools = ToolSchema::default();
+    let input = json!({
+        "event":"modelRequest", "contextWindow":8192,"messages":messages.len(),"tools":0,
+        "estimatedTokens":meter::estimate_total(&messages, &tools),"maxRetries":2,"retryOnTimeout":true
+    });
+    for (reply, allow) in [
+        (
+            json!({"context":"暂时参考","maxRetries":0,"retryOnTimeout":false}),
+            true,
+        ),
+        (json!({"maxRetries":3}), false),
+        (json!({"deny":"不可发送"}), false),
+        (json!({"context":"暂时参考","deny":"拒绝"}), false),
+        (json!({"model":"不可自行切换"}), false),
+        (json!({"context":null}), false),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let host = PluginManager::new(dir.path());
+        let (hooks, _) = install(&host, "chat", &[(input.clone(), reply)]).await;
+        let (_stop, mut cancel) = watch::channel(false);
+        let mut projection =
+            super::super::Projection::new(&mut messages, Plan::default(), "", None)
+                .ok()
+                .unwrap();
+        let policy = projection
+            .model_request(&hooks, &tools, 8192, &config, None, &mut cancel)
+            .await;
+        assert_eq!(policy.is_ok(), allow);
+        if allow {
+            let policy = policy.ok().unwrap();
+            assert_eq!(policy.policy().unwrap().limits(), Some((0, false)));
+            assert!(projection.messages()[3].content.contains("暂时参考"));
+            assert_eq!(projection.messages()[3].role, LlmRole::User);
+        }
+        drop(projection);
+        assert_eq!(messages.len(), 3);
+        assert_eq!(config.max_retries, 2);
+        assert!(config.retry_on_timeout);
+    }
+}
+
+#[tokio::test]
+async fn reply_stream_drops_blank_attempt_before_rewriting_the_successful_one() {
+    let dir = tempfile::tempdir().unwrap();
+    let host = PluginManager::new(dir.path());
+    let indent = " ".repeat(64);
+    let body = format!("{indent}开始");
+    // 夹具逐字节核对输入。只有第 2 次尝试能触发插件，保留缩进并从第 0 片开始。
+    let input = json!({"event":"replyStream","text":body,"index":0,"attempt":2,"done":true});
+    let (hooks, _) = install(&host, "chat", &[(input, json!({"text":"已处理"}))]).await;
+    let (_stop, mut cancel) = watch::channel(false);
+    let mut stream = hooks.reply_stream(&mut cancel).await.ok().unwrap().unwrap();
+    let mut shown = String::new();
+    stream.push(&indent);
+    assert!(stream
+        .flush(&mut cancel, |text| shown.push_str(&text))
+        .await
+        .is_ok());
+    assert!(shown.is_empty());
+    stream.retry();
+    stream.push(&indent);
+    stream.push("开始");
+    let mut reply = LlmMessage::assistant(body);
+    assert!(stream
+        .finish(&mut reply, &mut cancel, |text| shown.push_str(&text))
+        .await
+        .is_ok());
+    assert_eq!(shown, "已处理");
+    assert_eq!(reply.content, shown);
+}
+
+#[tokio::test]
+async fn reply_stream_hides_credentials_and_resets_pending_state_on_retry() {
+    let dir = tempfile::tempdir().unwrap();
+    let host = PluginManager::new(dir.path());
+    let input = json!({"event":"replyStream","text":"[已隐藏]","index":0,"attempt":2,"done":true});
+    let (hooks, _) = install(&host, "chat", &[(input, json!({"text":"不应覆盖"}))]).await;
+    let (_stop, mut cancel) = watch::channel(false);
+    assert!(hooks
+        .for_child()
+        .reply_stream(&mut cancel)
+        .await
+        .ok()
+        .unwrap()
+        .is_none());
+    let mut stream = hooks.reply_stream(&mut cancel).await.ok().unwrap().unwrap();
+    stream.push("上次失败的尝试，");
+    stream.retry();
+    stream.push("password ");
+    assert!(stream
+        .flush(&mut cancel, |_| panic!("敏感字段还未完整"))
+        .await
+        .is_ok());
+    stream.push("= test-only");
+    let mut reply = LlmMessage::assistant("<think>未公开</think>password = test-only");
+    let mut displayed = String::new();
+    assert!(stream
+        .finish(&mut reply, &mut cancel, |text| displayed.push_str(&text))
+        .await
+        .is_ok());
+    assert_eq!(displayed, "password = test-only");
+    assert_eq!(reply.content, displayed);
+}
+
+#[tokio::test]
+async fn reply_stream_rechecks_cancellation_and_revision_before_delivering_a_batch() {
+    let dir = tempfile::tempdir().unwrap();
+    let host = PluginManager::new(dir.path());
+    let part = "公开正文合并为一批，";
+    let input = json!({"event":"replyStream","text":part,"index":0,"attempt":1,"done":false});
+    let (hooks, item) = install(&host, "chat", &[(input, json!({"text":"处理过的片段"}))]).await;
+    let (stop, mut cancel) = watch::channel(false);
+    let mut stream = hooks.reply_stream(&mut cancel).await.ok().unwrap().unwrap();
+    stream.push("公开正文合并");
+    stream.push("为一批，partial");
+    let mut shown = String::new();
+    assert!(stream
+        .flush(&mut cancel, |text| shown.push_str(&text))
+        .await
+        .is_ok());
+    assert_eq!(shown, "处理过的片段");
+    let mut cancelled = hooks.reply_stream(&mut cancel).await.ok().unwrap().unwrap();
+    cancelled.push(part);
+    stop.send(true).unwrap();
+    assert!(matches!(
+        cancelled.flush(&mut cancel, |_| panic!("已取消")).await,
+        Err(LoopOutcome::Cancelled)
+    ));
+    stop.send(false).unwrap();
+    let mut revoked = hooks.reply_stream(&mut cancel).await.ok().unwrap().unwrap();
+    revoked.push(part);
+    host.change(
+        item.manifest.id,
+        item.revision,
+        Change::Disable,
+        vec![],
+        "revoke".into(),
+    )
+    .await
+    .unwrap();
+    assert!(revoked
+        .flush(&mut cancel, |_| panic!("已撤权"))
+        .await
+        .is_err());
+}

@@ -158,6 +158,7 @@ describe('插件设置表单', () => {
 
   it.each([false, true])('只提示已授权的接收方，浏览器登录仅传本机别名，失败保留别名（手机 %s）', (mobile) => {
     render(plugin, { mobile });
+    expect(host.textContent).not.toContain('附加参数');
     expect(host.textContent).toContain('https://login.example.com/authorize');
     expect(host.textContent).toContain('https://login.example.com/token');
     expect(host.textContent).toContain('https://demo.example.com/models');
@@ -176,6 +177,26 @@ describe('插件设置表单', () => {
     expect([...host.querySelectorAll('button, input, textarea')].every((el) => el.matches(':disabled'))).toBe(true);
     render(plugin, { mobile });
     expect(field.value).toBe(' 工作 ');
+  });
+
+  it.each([false, true])('登录前按接收方展示公开参数，提交时只传别名（手机 %s）', (mobile) => {
+    const configured = structuredClone(plugin);
+    const oauth = configured.manifest.services!.accounts!.oauth!;
+    oauth.authorizationParams = { audience: 'api://public-client', prompt: 'consent select_account' };
+    oauth.tokenParams = { resource: 'https://demo.example.com/v1', tenant: 'team-1' };
+    render(configured, { mobile });
+    const paragraphs = [...host.querySelectorAll('p')].map((p) => p.textContent ?? '');
+    const loginDetails = paragraphs.find((text) => text.includes('登录页附加参数'));
+    expect(loginDetails).toContain('audience = api://public-client');
+    expect(loginDetails).toContain('prompt = consent select_account');
+    expect(loginDetails).not.toContain('tenant');
+    const tokenDetails = paragraphs.find((text) => text.includes('刷新令牌时的附加参数'));
+    expect(tokenDetails).toContain('resource = https://demo.example.com/v1');
+    expect(tokenDetails).toContain('tenant = team-1');
+    expect(tokenDetails).not.toContain('prompt');
+    type(alias, '工作');
+    click('在浏览器登录');
+    expect(login.mock.calls).toEqual([['工作']]);
   });
 
   it('手动密钥在提交、取消和关闭动画前即清空，不进入设置草稿', () => {

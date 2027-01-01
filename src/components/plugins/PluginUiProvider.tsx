@@ -22,6 +22,7 @@ const MobileShell = import.meta.env.MARCEL_BUNDLED_PLATFORM === 'desktop'
   ? null : lazy(() => import('@/mobile/MobilePluginShell'));
 const MobilePicker = import.meta.env.MARCEL_BUNDLED_PLATFORM === 'desktop'
   ? undefined : lazy(() => import('@/mobile/ui/MobileSelect'));
+const ServiceRequests = lazy(() => import('./PluginServiceRequests').then((m) => ({ default: m.PluginServiceRequests })));
 
 const defaultPresentation: Record<string, UiPresentation> = {
   'app.floating': 'float',
@@ -154,6 +155,7 @@ export function PluginUiProvider({ mobile, children }: { mobile: boolean; childr
   return (
     <PluginHostPrompts mobile={mobile}>
       <PluginUiRuntime.Provider value={context}>
+        {'__TAURI_INTERNALS__' in globalThis && <Suspense fallback={null}><ServiceRequests /></Suspense>}
         <PluginWorkspace.Provider value={workspace}>{children}</PluginWorkspace.Provider>
         {!mobile && DesktopFloat && registry.find('app.floating').length > 0 && (
           <Suspense fallback={null}><DesktopFloat /></Suspense>

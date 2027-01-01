@@ -19,7 +19,7 @@ describe('宿主操作的目标范围', () => {
     {
       slots: [
         'app.workspace', 'app.status', 'app.command', 'app.floating', 'app.sidebar', 'settings.page',
-        'agent.tool.body', 'agent.tool.after', 'plugin:other:tools',
+        'agent.tool.body', 'agent.tool.after', 'agent.card', 'plugin:other:tools',
       ],
       expected: [],
     },

@@ -665,12 +665,29 @@ impl ToolDispatcher {
         ) {
             return DispatchResult::cancelled_before_start(effective_disposition);
         }
-        let out = tool
-            .execute(tc.arguments.clone(), ctx)
-            .await
-            .unwrap_or_else(|e| {
-                ToolOutput::fail(format!("{} (error)", tc.name), format!("tool error: {e}"))
-            });
+        let out = if self.hooks.manages_query(tool.as_ref()) {
+            // 只有明确标记的只读查询进入可中断分支，命令、写入、收费服务无此路径。
+            let ctx = &*ctx;
+            let query = self
+                .hooks
+                .run_query(&tc.name, || tool.execute(tc.arguments.clone(), ctx));
+            tokio::select! {
+                biased;
+                () = crate::agent::tools::task_cancelled(ctx) => {
+                    return DispatchResult::cancelled_before_start(effective_disposition);
+                }
+                result = self.hooks.guard_controls(query) => match result.and_then(|value| value) {
+                    Ok(out) => out,
+                    Err(reason) => return DispatchResult::blocked("查询策略未通过", reason, Disposition::Deny),
+                }
+            }
+        } else {
+            tool.execute(tc.arguments.clone(), ctx)
+                .await
+                .unwrap_or_else(|e| {
+                    ToolOutput::fail(format!("{} (error)", tc.name), format!("tool error: {e}"))
+                })
+        };
         // 带路径参数的工具成功即记账：模型刚读过，或刚写入/改过的文件
         // 内容都在其上下文中，等价于「已观察」。后续 edit_file 与
         // write_file 的写前检查以此集合为准。

@@ -48,6 +48,8 @@ impl Server {
             issuer: None,
             client_id: "test public + &".into(),
             scopes: vec!["models".into(), "data:read".into()],
+            authorization_params: Form::new(),
+            token_params: Form::new(),
         }
     }
 }
@@ -170,6 +172,84 @@ async fn browser_pkce_login_then_rotating_refresh() {
             ("client_id".into(), spec.client_id),
             ("refresh_token".into(), "r1 +&".into()),
         ])
+    );
+}
+
+#[tokio::test]
+async fn public_options_reach_only_their_declared_login_or_token_step() {
+    let forms = Arc::new(Mutex::new(Vec::new()));
+    let server = Server::start(|_| {
+        let recorded = forms.clone();
+        Router::new().route(
+            "/token",
+            post(move |body: Bytes| async move {
+                recorded.lock().push(form(&body));
+                Json(json!({"access_token":"test-only","refresh_token":"test+only"}))
+            }),
+        )
+    })
+    .await;
+    let mut spec = server.spec();
+    spec.authorization_params = Form::from([
+        ("prompt".into(), "select_account consent".into()),
+        ("access_type".into(), "offline".into()),
+        ("audience".into(), "urn:test:desktop+手机".into()),
+    ]);
+    spec.token_params = Form::from([
+        ("resource".into(), "https://api.example.org/通用+v1".into()),
+        ("tenant".into(), "tenant_2".into()),
+    ]);
+    let (params, task) = start(&spec).await;
+    for (key, value) in &spec.authorization_params {
+        assert_eq!(&params[key], value);
+    }
+    assert!(spec.token_params.keys().all(|k| !params.contains_key(k)));
+    let callback = format!(
+        "{}?state={}&code=test-code",
+        params["redirect_uri"], params["state"]
+    );
+    assert_eq!(
+        browser().get(callback).send().await.unwrap().status(),
+        StatusCode::OK
+    );
+    let tokens = task.await.unwrap().unwrap();
+    refresh(&spec, tokens.refresh.as_ref().unwrap(), async { Ok(()) })
+        .await
+        .unwrap();
+    let forms = forms.lock();
+    assert_eq!(forms.len(), 2);
+    assert_eq!(forms[0]["grant_type"], "authorization_code");
+    assert_eq!(forms[0]["code"], "test-code");
+    assert_eq!(forms[1]["grant_type"], "refresh_token");
+    assert_eq!(forms[1]["refresh_token"], "test+only");
+    for fields in forms.iter() {
+        assert_eq!(fields["client_id"], spec.client_id);
+        for (key, value) in &spec.token_params {
+            assert_eq!(&fields[key], value);
+        }
+        assert!(spec
+            .authorization_params
+            .keys()
+            .all(|k| !fields.contains_key(k)));
+    }
+}
+
+#[tokio::test]
+async fn unexpected_oauth_params_abort_before_open_or_refresh_claim() {
+    let server = Server::start(|_| Router::new()).await;
+    let mut spec = server.spec();
+    spec.authorization_params
+        .insert("state".into(), "test".into());
+    assert!(login(&spec, |_| panic!("unexpected browser"))
+        .await
+        .is_err());
+    spec.authorization_params.clear();
+    spec.token_params
+        .insert("refresh_token".into(), "test".into());
+    assert!(
+        refresh(&spec, "test-only", async { panic!("unexpected claim") })
+            .await
+            .is_err()
     );
 }
 

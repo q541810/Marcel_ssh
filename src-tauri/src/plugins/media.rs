@@ -28,7 +28,7 @@ use super::{
     ExtensionContext, FilePicker, PluginError, PluginFile, PluginManager, Result,
     MAX_PLUGIN_FILE_BYTES,
 };
-use reflection::EchoGuard;
+pub(super) use reflection::EchoGuard;
 
 // 每个读取步骤最终仍要装进 WASM 声明的缓冲区。先按宿主最大值限制分配。
 const MAX_CHUNK: usize =
@@ -122,6 +122,10 @@ impl Media {
 
     pub(super) fn inputs(&self) -> Vec<Value> {
         self.files.iter().map(PluginFile::descriptor).collect()
+    }
+
+    pub(super) fn has_files(&self) -> bool {
+        !self.files.is_empty()
     }
 
     /// 发布事件即使无人订阅，也先核对发送方的权限和引用。

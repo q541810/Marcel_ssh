@@ -26,6 +26,8 @@ pub struct PluginManager {
     /// Agent 持有本轮的不可变视图。手动操作和独立请求则仅在需要时取一次。
     pub(super) exchange: Option<Arc<OnceCell<super::exchange::ExchangeSnapshot>>>,
     pub(super) profile_targets: Option<Arc<std::collections::HashSet<Target>>>,
+    /// 对话工具主动申请时仍使用本轮选择。仅宿主持有，不传给插件。
+    pub(super) invocation_conversation: Option<Arc<super::invocation::InvocationContext>>,
     pub(super) ui_permits: Arc<super::ui::Permits>,
     pub(super) ui_permit: Option<Arc<super::ui::Permit>>,
     pub(super) catalog_previews: Arc<super::catalog::Previews>,
@@ -41,6 +43,7 @@ impl PluginManager {
             artifact_work: Arc::default(),
             exchange: None,
             profile_targets: None,
+            invocation_conversation: None,
             ui_permits: Arc::default(),
             ui_permit: None,
             catalog_previews: Arc::default(),
@@ -54,6 +57,7 @@ impl PluginManager {
     }
 
     pub fn shutdown(&self) {
+        self.registry.invocations.close();
         self.registry.automations.stop();
         self.execution.close();
         self.ui_permits.clear();

@@ -38,6 +38,116 @@ fn read(m: &Value) -> Result<Manifest> {
 }
 
 #[test]
+fn route_options_are_explicit_and_raise_the_compatibility_floor_on_both_devices() {
+    let mut input = account_manifest();
+    let mut platforms = vec!["windows", "android"];
+    if !platforms.contains(&Device::CURRENT.platform) {
+        platforms.push(Device::CURRENT.platform);
+    }
+    input["platforms"] = json!(platforms);
+    let legacy = read(&input).unwrap();
+    for options in [
+        json!({"pathKeys":["item-id", "version"]}),
+        json!({"headerKeys":["X-Request-Id","Vendor-Version","X-Plugin-Info"]}),
+        json!({"bodyFormat":"form"}),
+        json!({"bodyFormat":"binary"}),
+        json!({"cookies":true}),
+        json!({"stream":"http"}),
+        json!({"headerKeys":[], "pathKeys":[], "cookies":false}),
+    ] {
+        let mut modified = input.clone();
+        modified["services"]["routes"][1]
+            .as_object_mut()
+            .unwrap()
+            .extend(options.as_object().unwrap().clone());
+        let updated = read(&modified).unwrap();
+        assert_eq!(
+            read(&serde_json::to_value(&updated).unwrap()).unwrap(),
+            updated
+        );
+        for platform in ["windows", "android"] {
+            let prior = Device {
+                platform,
+                api: "2.7.99",
+                ..Device::CURRENT
+            };
+            assert!(legacy.check_for(prior).is_ok());
+            assert!(matches!(
+                updated.check_for(prior),
+                Err(PluginError::Incompatible(_))
+            ));
+            assert!(updated
+                .check_for(Device {
+                    platform,
+                    ..Device::CURRENT
+                })
+                .is_ok());
+        }
+    }
+}
+
+#[test]
+fn extended_service_types_fail_closed_and_never_override_credential_or_transport() {
+    for options in [
+        json!({"pathKeys":null}),
+        json!({"headerKeys":null}),
+        json!({"bodyFormat":null}),
+        json!({"stream":null}),
+        json!({"cookies":null}),
+        json!({"pathKeys":["item","item"]}),
+        json!({"pathKeys":["../"]}),
+        json!({"pathKeys":[" "]}),
+        json!({"headerKeys":["X-Request-Id","x-request-id"]}),
+        json!({"bodyFormat":"raw"}),
+        json!({"method":"GET","bodyFormat":"form"}),
+        json!({"stream":"websocket"}),
+        json!({"stream":"http","cookies":true}),
+        json!({"stream":"unknown"}),
+    ] {
+        let mut m = account_manifest();
+        m["services"]["routes"][1]
+            .as_object_mut()
+            .unwrap()
+            .extend(options.as_object().unwrap().clone());
+        assert!(read(&m).is_err(), "{options}");
+    }
+    let mut m = account_manifest();
+    m["services"]["routes"][0]["stream"] = json!("websocket");
+    assert!(read(&m).is_ok());
+    for key in [
+        "Authorization",
+        "sEC-WebSocket-Extensions",
+        "Host",
+        "X-Original-URL",
+        "X-Forwarded-Host",
+        "Proxy-Authorization",
+        "Connection",
+        "Content-Encoding",
+        "Upgrade",
+        "Transfer-Encoding",
+        "Origin",
+        "Cookie",
+        "Set-Cookie",
+        "X-Api-Key",
+        "X-Plugin-Token",
+        "X-Plugin-Session-Id",
+        "X-Plugin-Auth",
+        "X-Plugin-Cookie",
+        "X-Http-Method-Override",
+        "X_Request_Id",
+        "X-Plugin-Fake\r\n",
+    ] {
+        m["services"]["routes"][0]["headerKeys"] = json!([key]);
+        assert!(read(&m).is_err(), "{key:?}");
+    }
+    m["services"]["routes"][0]["headerKeys"] = json!(["X-Request-Id"]);
+    for key in ["x-request-id", "X_REQUEST_ID"] {
+        m["services"]["accounts"]["header"] = json!(key);
+        assert!(read(&m).is_err());
+    }
+}
+
+#[test]
 fn service_packages_roundtrip_with_defaults_and_keep_old_packages_unchanged() {
     for m in [manifest(), provider_manifest()] {
         let value = serde_json::to_value(&m).unwrap();
@@ -227,6 +337,113 @@ fn malformed_services_are_rejected_before_running_wasm() {
         .to_string()
         .replacen("\"prefix\":", "\"prefix\":\"foo\",\"prefix\":", 1);
     assert!(parse(&archive(duplicate.as_bytes())).is_err());
+}
+
+#[test]
+fn oauth_public_params_require_28_on_both_platforms_and_old_packages_round_trip() {
+    let mut input = account_manifest();
+    let mut platforms = vec!["windows", "android"];
+    if !platforms.contains(&Device::CURRENT.platform) {
+        platforms.push(Device::CURRENT.platform);
+    }
+    input["platforms"] = json!(platforms);
+    let legacy = read(&input).unwrap();
+    let saved = serde_json::to_value(&legacy).unwrap();
+    let path = "/services/accounts/oauth";
+    assert_eq!(saved.pointer(path), input.pointer(path));
+    for (field, options) in [
+        (
+            "authorizationParams",
+            json!({
+                "audience":"api://public-client",
+                "prompt":"consent select_account",
+                "access_type":"offline",
+                "ui_locales":"zh-CN en",
+                "include_granted_scopes":"true"
+            }),
+        ),
+        (
+            "tokenParams",
+            json!({
+                "resource":"https://example.org/v1",
+                "tenant":"team-1",
+                "organization":"组织"
+            }),
+        ),
+    ] {
+        let mut changed = input.clone();
+        changed.pointer_mut(path).unwrap()[field] = options;
+        let current = read(&changed).unwrap();
+        assert_eq!(
+            read(&serde_json::to_value(&current).unwrap()).unwrap(),
+            current
+        );
+        for platform in ["windows", "android"] {
+            let prior = Device {
+                platform,
+                api: "2.7.99",
+                ..Device::CURRENT
+            };
+            assert!(legacy.check_for(prior).is_ok());
+            assert!(matches!(
+                current.check_for(prior),
+                Err(PluginError::Incompatible(_))
+            ));
+            assert!(current
+                .check_for(Device {
+                    platform,
+                    ..Device::CURRENT
+                })
+                .is_ok());
+        }
+    }
+}
+
+#[test]
+fn oauth_params_reject_ambiguous_keys_credentials_and_flow_overrides() {
+    for field in ["authorizationParams", "tokenParams"] {
+        let mut input = account_manifest();
+        for bad in [
+            json!(null),
+            json!({}),
+            json!([]),
+            json!({"audience": []}),
+            json!({"resource": "https://user:private@example.org"}),
+            json!({"resource": "https://example.org?token=private"}),
+            json!({"tenant": "private\r\n"}),
+            json!({"organization": "private\u{202e}"}),
+            json!({"prompt": "login&redirect_uri=private"}),
+            json!({"access_type": "private"}),
+            json!({"scope": "private"}),
+            json!({"client_id":"private"}),
+            json!({"client_secret":"private"}),
+            json!({"code_verifier":"private"}),
+            json!({"state":"private"}),
+            json!({"redirect_uri":"private"}),
+            json!({"response_type":"private"}),
+            json!({"grant_type":"private"}),
+            json!({"refresh_token":"private"}),
+            json!({"request_uri":"private"}),
+            json!({"Audience":"private"}),
+            json!({"prompt": "   "}),
+        ] {
+            input["services"]["accounts"]["oauth"][field] = bad.clone();
+            assert!(
+                !read(&input).unwrap_err().to_string().contains("private"),
+                "{field} {bad}"
+            );
+        }
+        input["services"]["accounts"]["oauth"][field] = json!({"audience":"one"});
+        let duplicate = input.to_string().replace(
+            r#""audience":"one""#,
+            r#""audience":"one","audience":"two""#,
+        );
+        assert_ne!(duplicate, input.to_string());
+        assert!(parse(&archive(duplicate.as_bytes())).is_err());
+    }
+    let mut bad = account_manifest();
+    bad["services"]["accounts"]["oauth"]["tokenParams"] = json!({"prompt":"login"});
+    assert!(read(&bad).is_err());
 }
 
 #[test]

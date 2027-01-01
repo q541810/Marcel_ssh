@@ -13,6 +13,7 @@ export const STORAGE_LOCAL = 'storage.local';
 export const FILES_READ = 'files.read';
 export const FILES_WRITE = 'files.write';
 export const FILES_SHARE = 'files.share';
+export const OUTPUT_SHARE = 'output.share';
 export const pluginKeyPattern = /^[!-~]+$/;
 
 export interface OAuthSpec {
@@ -21,6 +22,8 @@ export interface OAuthSpec {
   issuer?: string | null;
   clientId: string;
   scopes: string[];
+  authorizationParams?: Record<string, string>;
+  tokenParams?: Record<string, string>;
 }
 
 export interface AccountSpec {
@@ -36,6 +39,11 @@ export interface ServiceRoute {
   method: 'GET' | 'POST';
   useAccount: boolean;
   queryKeys?: string[];
+  pathKeys?: string[];
+  headerKeys?: string[];
+  bodyFormat?: 'form' | 'binary';
+  cookies?: boolean;
+  stream?: 'http' | 'websocket';
 }
 
 export interface SettingField {
@@ -99,6 +107,11 @@ export const profileHookLabels = {
   toolPlan: '调整工具调用',
   toolResult: '处理工具结果',
   agentDriver: '决定下一步',
+  modelRequest: '控制模型请求',
+  replyStream: '分段处理模型回复',
+  toolPolicy: '调整工具超时与重试',
+  toolOutput: '加工指定工具的输出',
+  agentTeam: '编排多角色子任务',
 } as const;
 export type HookEvent = 'userMessage' | 'beforeModel' | 'beforeTool' | 'afterTool' | 'taskFinished' | 'conversationEnd'
   | keyof typeof profileHookLabels;
@@ -115,10 +128,28 @@ export interface AutomationSpec {
   intervalSeconds?: number;
 }
 
+export const jobWaitLabels = {
+  input: '输入文字',
+  connected: 'SSH 会话连接',
+  disconnected: 'SSH 会话断开',
+  filesChanged: '文件管理器改动远程文件',
+} as const;
+export type JobWait = keyof typeof jobWaitLabels;
+
 export interface JobSpec {
   id: string;
   name: string;
   op: number;
+  waitFor?: JobWait[];
+}
+
+export function jobWaitDescription(job: JobSpec) {
+  const waits = job.waitFor ?? [];
+  const events = waits.filter((event) => event !== 'input').map((event) => jobWaitLabels[event]);
+  const input = waits.includes('input') ? '任务可等待你提交文字。' : '';
+  return events.length
+    ? `${input}等待期间，${events.join('、')}可让任务自动继续。只会收到事件类型，应用重启后需要手动恢复等待。`
+    : input;
 }
 
 export interface Services extends ExchangeServices {
@@ -133,6 +164,9 @@ export interface Services extends ExchangeServices {
   tools?: PluginTool[];
   providers?: ServiceProvider[];
   hooks?: HookSpec[];
+  hostOperations?: string[];
+  outputTools?: string[];
+  shareOutput?: boolean;
 }
 
 /** 账号原文凭据不会随列表返回，账号标识和别名只用于本机管理。 */
@@ -244,6 +278,7 @@ export const routePermission = (route: ServiceRoute) => `network:${route.id}`;
 export const toolPermission = (tool: PluginTool) => `tool:${tool.id}`;
 export const providerPermission = (kind: ProviderKind) => `provider:${kind}`;
 export const hookPermission = (hook: HookSpec) => `hook:${hook.event}`;
+export const servicePermission = (operation: string) => `invoke:${operation}`;
 export const automationPermission = (task: AutomationSpec) => `automation:${task.id}`;
 export const jobPermission = (job: JobSpec) => `job:${job.id}`;
 

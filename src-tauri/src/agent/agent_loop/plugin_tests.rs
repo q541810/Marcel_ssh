@@ -12,6 +12,12 @@ mod image_tests;
 mod memory_tests;
 #[path = "plugin_model_routing_tests.rs"]
 mod model_routing_tests;
+#[path = "plugin_stream_tests.rs"]
+mod stream_tests;
+#[path = "plugin_team_tests.rs"]
+mod team_tests;
+#[path = "plugin_tool_pipeline_tests.rs"]
+mod tool_pipeline_tests;
 #[path = "plugin_tool_tests.rs"]
 mod tool_tests;
 #[path = "plugin_workflow_tests.rs"]
@@ -234,13 +240,22 @@ fn probe_wat(replies: &[(u32, Value)]) -> String {
 }
 
 async fn install_lookup(plugins: &PluginManager, endpoint: &str) -> Installed {
-    let code = probe_wat(&[(10, json!({"text":ANSWER}))]);
+    let code = probe_wat(&[(
+        10,
+        json!({"text":ANSWER,"card":{
+            "type":"quota","title":"本地展示","text":"仅供用户查阅","fields":{"count":42}
+        }}),
+    )]);
     let bytes = test_plugin_bundle(PLUGIN, "1.0.0", &code, |manifest| {
-        manifest["api"] = json!("^2.3");
+        manifest["api"] = json!("^2.8");
         manifest["actions"] = json!([]);
         manifest["permissions"] = json!({
-            "required": ["network:probe"], "optional": ["tool:lookup", "network:unused"]
+            "required": ["network:probe"], "optional": ["tool:lookup", "network:unused", "ui:quota"]
         });
+        manifest["ui"] = json!([{
+            "id":"quota","slot":"agent.card","key":"quota","mode":"replace","label":"额度",
+            "inline":{"kind":"source","path":"/fields/count","format":"badge"}
+        }]);
         manifest["services"] = json!({
             "routes":[
                 {"id":"probe","name":"测试回环","method":"POST","endpoint":endpoint},
@@ -258,7 +273,11 @@ async fn install_lookup(plugins: &PluginManager, endpoint: &str) -> Installed {
 
 async fn change(plugins: &PluginManager, item: &Installed, action: Change) -> Installed {
     let grants = match action {
-        Change::Enable => vec!["network:probe".into(), "tool:lookup".into()],
+        Change::Enable => vec![
+            "network:probe".into(),
+            "tool:lookup".into(),
+            "ui:quota".into(),
+        ],
         Change::Disable => vec![],
         _ => unreachable!(),
     };
@@ -478,6 +497,21 @@ async fn exercise(app: &App, state: &AppState, plugins: &PluginManager, model: &
         assert_eq!(saved["success"], success, "{id} {}", row.content);
         assert_eq!(row.content.contains(ANSWER), success);
         assert_eq!(feedback.contains(ANSWER), success);
+        let card = &saved["metadata"]["card"];
+        assert_eq!(card.is_object(), success);
+        assert!(!row.content.contains("仅供用户查阅"));
+        assert!(!history.last().unwrap().to_string().contains("仅供用户查阅"));
+        if success {
+            assert_eq!(card["pluginId"], PLUGIN);
+            assert_eq!(card["toolName"], name);
+            assert_eq!(card["fields"]["count"], 42);
+            assert_eq!(card["text"], "仅供用户查阅");
+            assert!(!card.to_string().contains(&item.revision));
+            let fork = db.fork_conversation(&chat.id, None, "副本", false).unwrap();
+            let copied = db.load_messages(&fork.conversation.id).unwrap();
+            let copy = copied.iter().find(|m| m.role == "tool").unwrap();
+            assert_eq!(copy.tool_calls_json, row.tool_calls_json);
+        }
         assert!(
             events.lock().iter().any(|event| {
                 let data = &event["data"];
@@ -486,6 +520,7 @@ async fn exercise(app: &App, state: &AppState, plugins: &PluginManager, model: &
                     && data["toolCallId"] == id
                     && data["success"] == success
                     && data["result"] == row.content
+                    && data["metadata"]["card"] == *card
             }),
             "前端应收到与落库一致的插件工具结果"
         );

@@ -2,13 +2,73 @@
 use std::collections::HashSet;
 
 use semver::Version;
+use serde::de::Error as _;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
-use super::{identifier, invalid, label, Device, Manifest, PluginError, Result, STORAGE_LOCAL};
+use super::{
+    identifier, invalid, label, AutomationEvent, Device, Manifest, PluginError, Result,
+    STORAGE_LOCAL,
+};
 
 pub(super) const JOB_PREFIX: &str = "job:";
 pub(super) const JOB_ALL: &str = "job:*";
+
+/// 仅有这些唤醒原因。通知不附带地址、命令、文件名或会话标识。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum JobWait {
+    Input,
+    Connected,
+    Disconnected,
+    FilesChanged,
+}
+
+impl JobWait {
+    // serde 的枚举还接受 {"input":null}；对外只开放事件名字符串。
+    pub(in crate::plugins) fn parse(value: Value) -> Option<Self> {
+        if !value.is_string() {
+            return None;
+        }
+        serde_json::from_value(value).ok()
+    }
+
+    pub(in crate::plugins) fn from_event(event: AutomationEvent) -> Option<Self> {
+        match event {
+            AutomationEvent::Connected => Some(Self::Connected),
+            AutomationEvent::Disconnected => Some(Self::Disconnected),
+            AutomationEvent::FilesChanged => Some(Self::FilesChanged),
+            AutomationEvent::Timer => None,
+        }
+    }
+
+    pub(in crate::plugins) fn wake(self, text: Option<String>) -> Result<Value> {
+        match (self, text) {
+            (Self::Input, Some(text)) if !text.trim().is_empty() => {
+                Ok(json!({"event":self,"text":text}))
+            }
+            (Self::Input, _) => Err(PluginError::Invalid("请输入继续任务所需的内容".into())),
+            (_, None) => Ok(json!({"event":self})),
+            _ => Err(PluginError::Conflict),
+        }
+    }
+}
+
+// 旧版反序列化会拒绝不认识的声明。没有等待需求时必须省略字段，不能借空数组
+// 绕过最低版本检查。
+fn read_waits<'de, D: serde::Deserializer<'de>>(
+    decoder: D,
+) -> std::result::Result<Vec<JobWait>, D::Error> {
+    let list = Vec::<Value>::deserialize(decoder)?
+        .into_iter()
+        .map(JobWait::parse)
+        .collect::<Option<Vec<_>>>()
+        .ok_or_else(|| D::Error::custom("长任务等待事件名无效"))?;
+    if list.is_empty() || list.iter().collect::<HashSet<_>>().len() != list.len() {
+        return Err(D::Error::custom("等待事件不能为空或重复"));
+    }
+    Ok(list)
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -16,6 +76,12 @@ pub struct JobSpec {
     pub id: String,
     pub name: String,
     pub op: u32,
+    #[serde(
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "read_waits"
+    )]
+    pub wait_for: Vec<JobWait>,
 }
 
 impl JobSpec {
@@ -27,6 +93,38 @@ impl JobSpec {
         let mut input = json!({"jobId": self.id});
         input["checkpoint"] = checkpoint;
         input
+    }
+
+    pub(in crate::plugins) fn valid_input(&self, value: &Value) -> bool {
+        let Some(body) = value.as_object() else {
+            return false;
+        };
+        if value["jobId"] != self.id
+            || !body
+                .get("checkpoint")
+                .is_some_and(|v| v.is_null() || v.is_object())
+        {
+            return false;
+        }
+        let Some(wake) = body.get("wake") else {
+            return body.len() == 2;
+        };
+        if body.len() != 3 || !value["checkpoint"].is_object() {
+            return false;
+        }
+        let Some(event) = JobWait::parse(wake["event"].clone()) else {
+            return false;
+        };
+        self.wait_for.contains(&event)
+            && wake.as_object().is_some_and(|obj| match event {
+                JobWait::Input => {
+                    obj.len() == 2
+                        && wake["text"]
+                            .as_str()
+                            .is_some_and(|text| !text.trim().is_empty())
+                }
+                _ => obj.len() == 1,
+            })
     }
 }
 

@@ -1,10 +1,20 @@
 //! 插件只能引用清单里的固定路由。OAuth、模型流和多步 JSON 都使用同一套
 //! 目标与鉴权头检查。响应头、错误原文和任何底层网络错误均不进入插件或界面。
+#[path = "cookies.rs"]
+mod cookies;
+#[path = "request.rs"]
+mod request;
+#[cfg(test)]
+#[path = "request_tests.rs"]
+mod request_tests;
+
+pub(super) use cookies::Cookies;
+
 use std::borrow::Cow;
 use std::time::Duration;
 
 use reqwest::header::{HeaderName, HeaderValue, ACCEPT, CONTENT_LENGTH, CONTENT_TYPE};
-use reqwest::{Client, Response, StatusCode};
+use reqwest::{Client, RequestBuilder, Response, StatusCode};
 use serde::{Deserialize, Serialize};
 use serde_json::{value::RawValue, Value};
 use tokio::sync::watch;
@@ -15,13 +25,14 @@ use super::{
 };
 use crate::plugins::manager::blocking;
 use crate::plugins::package::{read_unique_value, valid_account_header, valid_model_endpoint};
-use crate::plugins::PluginFile;
+use crate::plugins::{PluginFile, ServiceRoute};
 
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 const TRANSFER_TIMEOUT: Duration = Duration::from_secs(300);
 
 /// 文件传输可能要等待服务端生成结果，JSON 内嵌文件也按传输计时。
 pub(in crate::plugins) enum RequestMode {
+    #[cfg(test)]
     Json {
         query: Option<serde_json::Map<String, Value>>,
     },
@@ -31,16 +42,23 @@ pub(in crate::plugins) enum RequestMode {
 }
 
 pub(crate) fn plugin_http_client(endpoint: &str) -> Result<Client> {
-    build_client(endpoint, None)
+    build_client(endpoint, None, false)
 }
 
-fn build_client(endpoint: &str, connect_timeout: Option<Duration>) -> Result<Client> {
+fn build_client(
+    endpoint: &str,
+    connect_timeout: Option<Duration>,
+    websocket: bool,
+) -> Result<Client> {
     if !valid_model_endpoint(endpoint) {
         return Err(PluginError::Invalid("插件服务地址无效".into()));
     }
     let mut builder = Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .retry(reqwest::retry::never());
+    if websocket {
+        builder = builder.http1_only().no_gzip().no_brotli().no_deflate();
+    }
     if let Some(limit) = connect_timeout {
         builder = builder.connect_timeout(limit);
     }
@@ -132,43 +150,53 @@ impl AccountCredential {
     // 交给插件的是原始 JSON。以 JSON 解析器逐个读取字符串，避免先转 Value 后
     // 覆盖重复键，漏掉较早的字段。普通长令牌且没有转义时只需一次全文匹配。
     pub(crate) fn check_body(&self, body: &RawValue) -> Result<()> {
-        // 媒体服务中单个 Base64 字段可达数 MiB；无转义时借用响应原文。
-        #[derive(Deserialize)]
-        struct Text<'a>(#[serde(borrow)] Cow<'a, str>);
-
-        let matches = self.echo_matcher();
-        let mut rest = body.get();
-        if matches(rest) {
-            return Err(Self::reflected());
-        }
-        if !self.short_placeholder() && !rest.contains('\\') {
-            return Ok(());
-        }
-        while let Some(start) = rest.find('"') {
-            let mut strings =
-                serde_json::Deserializer::from_str(&rest[start..]).into_iter::<Text>();
-            let Text(text) = strings
-                .next()
-                .and_then(|value| value.ok())
-                .ok_or_else(bad_body)?;
-            if match text {
-                Cow::Borrowed(value) => matches(value),
-                Cow::Owned(value) => matches(&Zeroizing::new(value)),
-            } {
-                return Err(Self::reflected());
-            }
-            rest = &rest[start + strings.byte_offset()..];
-        }
-        Ok(())
+        check_strings(body.get(), self.short_placeholder(), self.echo_matcher())
     }
+}
+
+// 只处理已验证的完整 JSON。混合文字与跨消息转义由流式 EchoGuard 线性扫描。
+fn check_strings(text: &str, short: bool, matches: impl Fn(&str) -> bool) -> Result<()> {
+    // 媒体服务中单个 Base64 字段可达数 MiB；无转义时借用响应原文。
+    #[derive(Deserialize)]
+    struct Text<'a>(#[serde(borrow)] Cow<'a, str>);
+
+    let mut rest = text;
+    if matches(rest) {
+        return Err(AccountCredential::reflected());
+    }
+    if !short && !rest.contains('\\') {
+        return Ok(());
+    }
+    while let Some(start) = rest.find('"') {
+        let mut strings = serde_json::Deserializer::from_str(&rest[start..]).into_iter::<Text>();
+        let Some(Ok(Text(text))) = strings.next() else {
+            return Err(bad_body());
+        };
+        if match text {
+            Cow::Borrowed(value) => matches(value),
+            Cow::Owned(value) => matches(&Zeroizing::new(value)),
+        } {
+            return Err(AccountCredential::reflected());
+        }
+        rest = &rest[start + strings.byte_offset()..];
+    }
+    Ok(())
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Http<'a> {
-    route: String,
+    pub(super) route: String,
     #[serde(default, deserialize_with = "read_query")]
     query: Option<serde_json::Map<String, Value>>,
+    #[serde(default, deserialize_with = "read_fields")]
+    path: Option<serde_json::Map<String, Value>>,
+    #[serde(default, deserialize_with = "read_fields")]
+    headers: Option<serde_json::Map<String, Value>>,
+    #[serde(default, deserialize_with = "read_query")]
+    form: Option<serde_json::Map<String, Value>>,
+    #[serde(default, deserialize_with = "present")]
+    binary: Option<String>,
     #[serde(default, borrow, deserialize_with = "present")]
     body: Option<&'a RawValue>,
 }
@@ -178,8 +206,18 @@ fn read_query<'de, D: serde::Deserializer<'de>>(
 ) -> std::result::Result<Option<serde_json::Map<String, Value>>, D::Error> {
     match read_unique_value(de)? {
         Value::Object(values) if values.values().all(Value::is_string) => Ok(Some(values)),
-        _ => Err(serde::de::Error::custom("查询参数须为字符串键值对")),
+        _ => Err(serde::de::Error::custom("请求参数须为字符串键值对")),
     }
+}
+
+fn read_fields<'de, D: serde::Deserializer<'de>>(
+    de: D,
+) -> std::result::Result<Option<serde_json::Map<String, Value>>, D::Error> {
+    let fields = read_query(de)?;
+    if fields.as_ref().is_none_or(|values| values.is_empty()) {
+        return Err(serde::de::Error::custom("请省略空的路径参数或请求头"));
+    }
+    Ok(fields)
 }
 
 /// 仅供宿主内部消费。文件下载和普通 JSON 一起经过路由授权、鉴权和状态检查。
@@ -191,25 +229,76 @@ pub(in crate::plugins) struct HttpReply {
 }
 
 impl Workflow {
+    fn http_route(&self, id: &str) -> Result<&ServiceRoute> {
+        let route = self
+            .services
+            .routes
+            .iter()
+            .find(|route| route.id == id)
+            .ok_or_else(|| PluginError::Denied("插件未声明这条网络路由".into()))?;
+        self.require(&route.permission(), &route.name)?;
+        Ok(route)
+    }
+
+    #[cfg(test)]
     pub(super) async fn http(
         &self,
         step: Http<'_>,
         cancel: &watch::Receiver<bool>,
         authority: Option<&Authority>,
     ) -> Result<String> {
-        self.request_http(
-            &step.route,
-            step.body,
-            None,
-            RequestMode::Json { query: step.query },
-            cancel,
-            authority,
-        )
-        .await?
-        .json(cancel)
-        .await
+        self.http_with_cookies(step, cancel, authority, &mut Cookies::default())
+            .await
     }
 
+    pub(super) async fn http_with_cookies(
+        &self,
+        step: Http<'_>,
+        cancel: &watch::Receiver<bool>,
+        authority: Option<&Authority>,
+        cookies: &mut Cookies,
+    ) -> Result<String> {
+        active(cancel)?;
+        let route = self.http_route(&step.route)?;
+        let (mut request, url) = step.prepare(route, self.services.accounts.as_ref(), None)?;
+        let account = self.active_account.as_deref();
+        let has_cookies = route.cookies == Some(true);
+        if has_cookies {
+            if let Some(value) = cookies.header(route, account, &url)? {
+                request = request.header(reqwest::header::COOKIE, value);
+            }
+        }
+        let request = request
+            .header(ACCEPT, "application/json")
+            .timeout(REQUEST_TIMEOUT);
+        let reply = self.send_http(route, request, cancel, authority).await?;
+        if has_cookies {
+            cookies.receive(route, account, &url, reply.response.headers())?;
+        }
+        reply
+            .read_json(cancel, has_cookies.then_some(&*cookies))
+            .await
+    }
+
+    /// 只负责校验和准备握手。等待账号刷新之后、真正建连之前，流式调用方复核修订。
+    pub(super) async fn prepare_stream(
+        &self,
+        step: Http<'_>,
+        websocket: bool,
+        cancel: &watch::Receiver<bool>,
+    ) -> Result<(RequestBuilder, Option<AccountCredential>)> {
+        active(cancel)?;
+        #[cfg(test)]
+        if self.registry.simulation.is_some() {
+            return Err(PluginError::Denied("离线宿主不能连接流式服务".into()));
+        }
+        let route = self.http_route(&step.route)?;
+        let stream = if websocket { "websocket" } else { "http" };
+        let (request, _) = step.prepare(route, self.services.accounts.as_ref(), Some(stream))?;
+        self.authenticate_request(route, request, cancel).await
+    }
+
+    // 文件沿用原有固定路由和宿主文件句柄，不把新路径、Cookie 或表单隐式附加到上传。
     pub(in crate::plugins) async fn request_http(
         &self,
         route_id: &str,
@@ -220,52 +309,59 @@ impl Workflow {
         authority: Option<&Authority>,
     ) -> Result<HttpReply> {
         active(cancel)?;
-        let route = self
-            .services
-            .routes
-            .iter()
-            .find(|route| route.id == route_id)
-            .ok_or_else(|| PluginError::Denied("插件未声明这条网络路由".into()))?;
-        self.require(&route.permission(), &route.name)?;
-        let mut endpoint = url::Url::parse(&route.endpoint).map_err(|_| bad_step())?;
-        let (accept, timeout) = match mode {
-            RequestMode::Json { query } => {
-                // 不解析插件提供的 URL 片段。名称和值分别编码，不能插入路径、参数或片段。
-                if let Some(params) = query.filter(|p| !p.is_empty()) {
-                    let mut pairs = endpoint.query_pairs_mut();
-                    for (key, value) in params {
-                        if !route.query_keys.contains(&key) {
-                            return Err(PluginError::Denied(
-                                "插件请求了路由未声明的查询参数".into(),
-                            ));
-                        }
-                        pairs.append_pair(&key, value.as_str().ok_or_else(bad_step)?);
-                    }
-                }
-                ("application/json", REQUEST_TIMEOUT)
-            }
-            RequestMode::Transfer { binary: false } => ("application/json", TRANSFER_TIMEOUT),
-            RequestMode::Transfer { binary: true } => ("*/*", TRANSFER_TIMEOUT),
+        let route = self.http_route(route_id)?;
+        if route.needs_28() {
+            return Err(PluginError::Denied(
+                "文件传输请使用单独的固定网络路由".into(),
+            ));
+        }
+        let (accept, timeout, query) = match mode {
+            #[cfg(test)]
+            RequestMode::Json { query } => ("application/json", REQUEST_TIMEOUT, query),
+            RequestMode::Transfer { binary: false } => ("application/json", TRANSFER_TIMEOUT, None),
+            RequestMode::Transfer { binary: true } => ("*/*", TRANSFER_TIMEOUT, None),
         };
-        let client = build_client(&route.endpoint, Some(REQUEST_TIMEOUT))?;
-        let mut request = match (route.method.as_str(), body, input) {
-            ("GET", None, None) => client.get(endpoint),
-            ("POST", Some(body), None) => client
-                .post(endpoint)
-                .header(CONTENT_TYPE, "application/json")
-                .body(body.get().to_owned()),
-            ("POST", None, Some(input)) => {
-                // 来自本次调用的私有、只读副本，文件名和原始选择器路径均不外传。
-                let work = input.clone();
-                let file = blocking(move || work.reopen()).await?;
-                client
-                    .post(endpoint)
-                    .header(CONTENT_TYPE, input.mime.as_str())
-                    .header(CONTENT_LENGTH, input.size)
-                    .body(tokio::fs::File::from_std(file))
+        let request = if let Some(input) = input {
+            if route.method != "POST" || body.is_some() {
+                return Err(bad_step());
             }
-            _ => return Err(bad_step()),
+            let client = build_client(&route.endpoint, Some(REQUEST_TIMEOUT), false)?;
+            // 来自本次调用的私有、只读副本，文件名和原始选择器路径均不外传。
+            let work = input.clone();
+            let file = blocking(move || work.reopen()).await?;
+            client
+                .post(&route.endpoint)
+                .header(CONTENT_TYPE, input.mime.as_str())
+                .header(CONTENT_LENGTH, input.size)
+                .body(tokio::fs::File::from_std(file))
+        } else {
+            let step = Http {
+                route: route.id.clone(),
+                body,
+                query,
+                path: None,
+                headers: None,
+                form: None,
+                binary: None,
+            };
+            step.prepare(route, self.services.accounts.as_ref(), None)?
+                .0
         };
+        self.send_http(
+            route,
+            request.header(ACCEPT, accept).timeout(timeout),
+            cancel,
+            authority,
+        )
+        .await
+    }
+
+    async fn authenticate_request(
+        &self,
+        route: &ServiceRoute,
+        mut request: RequestBuilder,
+        cancel: &watch::Receiver<bool>,
+    ) -> Result<(RequestBuilder, Option<AccountCredential>)> {
         active(cancel)?;
         let credential = if route.use_account {
             let credential = self.credential().await?;
@@ -275,19 +371,30 @@ impl Workflow {
         } else {
             None
         };
+        active(cancel)?;
+        Ok((request, credential))
+    }
+
+    async fn send_http(
+        &self,
+        route: &ServiceRoute,
+        request: RequestBuilder,
+        cancel: &watch::Receiver<bool>,
+        authority: Option<&Authority>,
+    ) -> Result<HttpReply> {
+        let (request, credential) = self.authenticate_request(route, request, cancel).await?;
         // 打开上传文件、等待账号刷新期间，另一份 Marcel 可能已切换服务。
         // 发送前再核对一次选择和插件修订，不能只在收到回包后丢弃旧结果。
         if let Some(authority) = authority {
             authority.verify().await?;
         }
         active(cancel)?;
-        let request = request.header(ACCEPT, accept).timeout(timeout);
         #[cfg(not(test))]
         let response = network(request.send(), cancel).await?;
         #[cfg(test)]
         let response = match &self.registry.simulation {
             Some(transport) => {
-                crate::plugins::simulation::respond(transport, route_id, request, cancel).await?
+                crate::plugins::simulation::respond(transport, &route.id, request, cancel).await?
             }
             None => network(request.send(), cancel).await?,
         };
@@ -353,9 +460,14 @@ impl HttpReply {
         Ok(bytes)
     }
 
-    pub(in crate::plugins) async fn json(
+    pub(in crate::plugins) async fn json(self, cancel: &watch::Receiver<bool>) -> Result<String> {
+        self.read_json(cancel, None).await
+    }
+
+    async fn read_json(
         mut self,
         cancel: &watch::Receiver<bool>,
+        cookies: Option<&Cookies>,
     ) -> Result<String> {
         let bytes = self
             .read_bounded(
@@ -369,6 +481,7 @@ impl HttpReply {
             self.response.status().as_u16(),
             &bytes,
             self.credential.as_ref(),
+            cookies,
         )
     }
 }
@@ -389,7 +502,7 @@ async fn network<T>(
     }
 }
 
-fn network_error(error: reqwest::Error) -> PluginError {
+pub(super) fn network_error(error: reqwest::Error) -> PluginError {
     if error.is_timeout() {
         PluginError::Runtime("插件网络请求超时，服务可能已经处理，请先核对结果再重试".into())
     } else {
@@ -397,7 +510,7 @@ fn network_error(error: reqwest::Error) -> PluginError {
     }
 }
 
-fn status_error(status: StatusCode) -> PluginError {
+pub(super) fn status_error(status: StatusCode) -> PluginError {
     let reason = match status.as_u16() {
         300..=399 => "插件不允许重定向，请使用服务的最终地址",
         401 | 403 => "插件服务拒绝访问，请检查账号和授权",
@@ -412,6 +525,7 @@ fn response_input(
     status: u16,
     bytes: &[u8],
     credential: Option<&AccountCredential>,
+    cookies: Option<&Cookies>,
 ) -> Result<String> {
     #[derive(Serialize)]
     struct Envelope<'a> {
@@ -427,6 +541,9 @@ fn response_input(
     let body: &RawValue = serde_json::from_slice(bytes).map_err(|_| bad_body())?;
     if let Some(credential) = credential {
         credential.check_body(body)?;
+    }
+    if let Some(cookies) = cookies {
+        cookies.check_body(body)?;
     }
     serde_json::to_string(&Envelope {
         response: Reply {

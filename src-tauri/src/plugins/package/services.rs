@@ -1,5 +1,5 @@
 //! 清单只描述用户能核对的固定服务、鉴权方式和非敏感设置。清单本身不含凭据。
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 
 use reqwest::header::HeaderName;
 use serde::{Deserialize, Serialize};
@@ -14,6 +14,12 @@ use super::{
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Services {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub host_operations: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub output_tools: Vec<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub share_output: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub catalog: Option<super::CatalogSpec>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -76,6 +82,32 @@ pub struct OAuthSpec {
     pub client_id: String,
     #[serde(default)]
     pub scopes: Vec<String>,
+    #[serde(
+        default,
+        deserialize_with = "oauth_params",
+        skip_serializing_if = "BTreeMap::is_empty"
+    )]
+    pub authorization_params: BTreeMap<String, String>,
+    #[serde(
+        default,
+        deserialize_with = "oauth_params",
+        skip_serializing_if = "BTreeMap::is_empty"
+    )]
+    pub token_params: BTreeMap<String, String>,
+}
+
+// 不能让后一个同名参数覆盖前一个。没有扩展时应省略字段，避免降级时丢失声明。
+fn oauth_params<'de, D: serde::Deserializer<'de>>(
+    de: D,
+) -> std::result::Result<BTreeMap<String, String>, D::Error> {
+    use serde::de::Error as _;
+    let value = super::read_unique_value(de)?;
+    let params: BTreeMap<String, String> = serde_json::from_value(value)
+        .map_err(|_| D::Error::custom("expected OAuth string parameters"))?;
+    if params.is_empty() {
+        return Err(D::Error::custom("empty OAuth parameters"));
+    }
+    Ok(params)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -89,11 +121,146 @@ pub struct ServiceRoute {
     pub use_account: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub query_keys: Vec<String>,
+    // Option 区分旧清单与显式声明的 2.8 字段，避免降级时把新路由当作普通 JSON。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path_keys: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub header_keys: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub body_format: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cookies: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stream: Option<String>,
 }
 
 impl ServiceRoute {
     pub fn permission(&self) -> String {
         format!("{NETWORK_PREFIX}{}", self.id)
+    }
+
+    pub(in crate::plugins) fn model_route(&self) -> bool {
+        self.method == "POST" && !self.needs_28()
+    }
+
+    pub(in crate::plugins) fn needs_28(&self) -> bool {
+        self.path_keys.is_some()
+            || self.header_keys.is_some()
+            || self.body_format.is_some()
+            || self.cookies.is_some()
+            || self.stream.is_some()
+    }
+
+    fn named_fields(route: &Value) -> bool {
+        route.is_object()
+            && route.get("pathKeys").is_none_or(Value::is_array)
+            && route.get("headerKeys").is_none_or(Value::is_array)
+            && route.get("bodyFormat").is_none_or(Value::is_string)
+            && route.get("cookies").is_none_or(Value::is_boolean)
+            && route.get("stream").is_none_or(Value::is_string)
+    }
+
+    // 只允许非敏感元数据。路由配置与实际发包共用这份判断，鉴权、转发、Cookie、
+    // 代理、报文分帧、Upgrade 等字段均由宿主设置。拒绝下划线，避免不同网关转写。
+    pub(in crate::plugins) fn metadata_header(
+        name: &str,
+        account: Option<&AccountSpec>,
+    ) -> Option<HeaderName> {
+        let header = HeaderName::from_bytes(name.as_bytes()).ok()?;
+        let key = header.as_str();
+        if !key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+            || account.is_some_and(|a| a.header.replace('_', "-").eq_ignore_ascii_case(key))
+        {
+            return None;
+        }
+        let standard = matches!(
+            key,
+            "accept-language"
+                | "idempotency-key"
+                | "traceparent"
+                | "x-request-id"
+                | "x-correlation-id"
+                | "x-trace-id"
+                | "x-client-id"
+                | "x-client-name"
+                | "x-client-platform"
+        );
+        // 支持自定义插件元数据和厂商版本、项目声明，不根据具体厂商放行。
+        let metadata = (key.strip_prefix("x-plugin-").is_some_and(|v| !v.is_empty())
+            || ["-version", "-beta", "-project", "-organization"]
+                .iter()
+                .any(|suffix| key.ends_with(suffix)))
+            && valid_account_header(key, "")
+            && ![
+                "key",
+                "token",
+                "auth",
+                "pass",
+                "cookie",
+                "session",
+                "credential",
+                "secret",
+                "signature",
+                "proxy",
+                "host",
+                "forward",
+                "override",
+                "rewrite",
+                "original",
+                "redirect",
+            ]
+            .iter()
+            .any(|word| key.contains(word));
+        (standard || metadata).then_some(header)
+    }
+
+    fn check_options(&self, services: &Services) -> Result<()> {
+        let mut names = HashSet::new();
+        if self
+            .path_keys
+            .iter()
+            .flatten()
+            .any(|k| !identifier(k) || !names.insert(k))
+        {
+            return Err(invalid("请为每个路径段指定唯一的路径参数标识"));
+        }
+        let mut headers = HashSet::new();
+        for key in self.header_keys.iter().flatten() {
+            if !Self::metadata_header(key, services.accounts.as_ref())
+                .is_some_and(|name| headers.insert(name))
+            {
+                return Err(invalid(
+                    "网络请求头必须是互不重复的非敏感元数据，不能与账号头重名",
+                ));
+            }
+        }
+        if self
+            .body_format
+            .as_deref()
+            .is_some_and(|format| self.method != "POST" || !matches!(format, "form" | "binary"))
+        {
+            return Err(invalid("只有 POST 路由可指定表单或二进制请求体"));
+        }
+        if let Some(stream) = self.stream.as_deref() {
+            if self.cookies == Some(true)
+                || !(stream == "http" || stream == "websocket" && self.method == "GET")
+            {
+                return Err(invalid(
+                    "请检查流式传输类型，WebSocket 须为 GET，流式传输不能启用 Cookie",
+                ));
+            }
+        }
+        if self.needs_28()
+            && services
+                .model_providers
+                .iter()
+                .any(|model| model.route == self.id)
+        {
+            return Err(invalid(
+                "模型请求须单独声明固定的 JSON 路由，不能使用扩展网络路由",
+            ));
+        }
+        Ok(())
     }
 }
 
@@ -156,9 +323,10 @@ impl Services {
             && json["accounts"]["oauth"]
                 .get("issuer")
                 .is_none_or(Value::is_string)
-            && json
-                .get("routes")
-                .is_none_or(|r| r.as_array().is_some_and(|v| v.iter().all(Value::is_object)))
+            && json.get("routes").is_none_or(|r| {
+                r.as_array()
+                    .is_some_and(|v| v.iter().all(ServiceRoute::named_fields))
+            })
             && json.get("settings").is_none_or(|s| {
                 s.as_array().is_some_and(|v| {
                     v.iter()
@@ -218,10 +386,17 @@ impl Manifest {
                     "请使用 Authorization 或自定义鉴权请求头，前缀只允许可打印 ASCII 字符",
                 ));
             }
-            if accounts.oauth.as_ref().is_some_and(|oauth| !oauth.valid()) {
-                return Err(invalid(
-                    "请检查 OAuth 授权地址、令牌地址、客户端标识和授权范围。issuer 须与授权地址同源",
-                ));
+            if let Some(oauth) = &accounts.oauth {
+                if !oauth.valid_params() {
+                    return Err(invalid(
+                        "请检查 OAuth 的公开附加参数，只能填写支持的固定值，不能覆盖登录字段或填写凭据",
+                    ));
+                }
+                if !oauth.valid() {
+                    return Err(invalid(
+                        "请检查 OAuth 授权地址、令牌地址、客户端标识和授权范围。issuer 须与授权地址同源",
+                    ));
+                }
             }
         }
         let mut routes: HashSet<&str> = self
@@ -254,6 +429,7 @@ impl Manifest {
                     "请填写规范的 HTTPS 路由地址，不含账号、查询或片段。仅本机回环 IP 可使用 HTTP",
                 ));
             }
+            route.check_options(services)?;
             if !routes.remove(route.permission().as_str()) {
                 return Err(invalid(
                     "每个网络路由须有唯一标识和对应的 network:<id> 权限",
@@ -361,6 +537,37 @@ impl Manifest {
 }
 
 impl OAuthSpec {
+    pub(super) fn needs_28(&self) -> bool {
+        !self.authorization_params.is_empty() || !self.token_params.is_empty()
+    }
+
+    // 只接受公开的资源或组织标识和登录选项。禁止转向、替代请求对象、认证方式、
+    // 令牌和其他宿主管理的字段。安装与实际发包前都检查，值只按原文编码一次。
+    pub(in crate::plugins) fn valid_params(&self) -> bool {
+        let public_id = |key: &str, value: &str| {
+            matches!(key, "resource" | "audience" | "tenant" | "organization")
+                && label(value)
+                && value
+                    .chars()
+                    .all(|c| c.is_alphanumeric() || "-._~:/+".contains(c))
+        };
+        self.token_params.iter().all(|(k, v)| public_id(k, v))
+            && self
+                .authorization_params
+                .iter()
+                .all(|(k, v)| match k.as_str() {
+                    "access_type" => matches!(v.as_str(), "online" | "offline"),
+                    "include_granted_scopes" => matches!(v.as_str(), "true" | "false"),
+                    "prompt" | "ui_locales" => v.split(' ').all(|word| {
+                        !word.is_empty()
+                            && word
+                                .bytes()
+                                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+                    }),
+                    _ => public_id(k, v),
+                })
+    }
+
     fn valid(&self) -> bool {
         let mut scopes = HashSet::new();
         valid_model_endpoint(&self.authorization_endpoint)

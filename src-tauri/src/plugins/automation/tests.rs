@@ -29,17 +29,35 @@ fn burst_events_are_bounded_ordered_and_not_handed_to_a_new_revision() {
     }
     signals.push(Connected);
     assert!(matches!(signals.take(), Signal::Events(got)
-        if got == VecDeque::from([FilesChanged, Disconnected, Connected])));
+        if got == VecDeque::from([(FilesChanged, 299), (Disconnected, 300), (Connected, 301)])));
     assert!(matches!(signals.take(), Signal::Events(got) if got.is_empty()));
     signals.push(FilesChanged);
     signals.changed();
     signals.push(Disconnected);
     assert!(matches!(signals.take(), Signal::Refresh));
-    assert!(matches!(signals.take(), Signal::Events(got) if got == VecDeque::from([Disconnected])));
+    assert!(
+        matches!(signals.take(), Signal::Events(got) if got == VecDeque::from([(Disconnected, 303)]))
+    );
     assert!(matches!(signals.take(), Signal::Events(got) if got.is_empty()));
     signals.push(Connected);
     signals.stop();
     assert!(matches!(signals.take(), Signal::Stop));
+}
+
+#[test]
+fn refresh_uses_the_same_bounded_queue_without_replaying_old_events_to_a_new_revision() {
+    let signals = Signals::default();
+    signals.start();
+    signals.arm_job().unwrap();
+    signals.push(Connected);
+    signals.changed();
+    signals.push(Disconnected);
+    assert!(matches!(signals.take(), Signal::Refresh));
+    let Signal::Events(all) = signals.take() else {
+        panic!("事件队列未交付")
+    };
+    assert_eq!(all, VecDeque::from([(Connected, 1), (Disconnected, 2)]));
+    assert_eq!(signals.current_events(all), VecDeque::from([Disconnected]));
 }
 
 #[tokio::test]

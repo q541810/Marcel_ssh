@@ -20,6 +20,7 @@ export interface ProfileDraft {
   revision: string | null;
   name: string;
   modelId: string | null;
+  /** 数组就是本机组合的事件处理顺序，保存时保持成员和修订一一对应。 */
   plugins: ProfileMember[];
   providers: { kind: ProviderKind; pluginId: string | null }[];
 }

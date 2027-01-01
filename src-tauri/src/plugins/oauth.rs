@@ -58,6 +58,7 @@ pub(super) async fn login(
         if !spec.scopes.is_empty() {
             params.append_pair("scope", &spec.scopes.join(" "));
         }
+        params.extend_pairs(&spec.authorization_params);
     }
     open(url.into()).map_err(|_| failure("无法打开登录页，请检查系统默认浏览器后重试"))?;
     let code = callback.wait(state, issuer).await?;
@@ -120,6 +121,9 @@ fn unverified() -> PluginError {
 /// 跨域换票前，必须由授权服务自己的公开配置确认令牌接收方。
 /// 地址从授权页的源构造，不能使用插件、回调或元数据给出的发现地址。
 async fn verify_endpoints(spec: &OAuthSpec) -> Result<(Url, Issuer)> {
+    if !spec.valid_params() {
+        return Err(unverified());
+    }
     let endpoint = |raw: &str| {
         if !valid_model_endpoint(raw) {
             return Err(unverified());
@@ -287,12 +291,18 @@ fn encode_form(spec: &OAuthSpec, fields: &[(&str, &str)]) -> Bytes {
     // 请求体最后一个持有者释放时，包含校验码或刷新凭据的字节也一并清零。
     let capacity = 12
         + spec.client_id.len() * 3
+        + spec
+            .token_params
+            .iter()
+            .map(|(k, v)| k.len() + v.len() * 3 + 2)
+            .sum::<usize>()
         + fields
             .iter()
             .map(|(k, v)| k.len() + v.len() * 3 + 2)
             .sum::<usize>();
     let mut form = url::form_urlencoded::Serializer::new(String::with_capacity(capacity));
     form.append_pair("client_id", &spec.client_id)
+        .extend_pairs(&spec.token_params)
         .extend_pairs(fields);
     Bytes::from_owner(Zeroizing::new(form.finish().into_bytes()))
 }

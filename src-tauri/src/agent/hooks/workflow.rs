@@ -22,12 +22,16 @@ use crate::{emit_event, AppState};
 
 const EVENT: HookEvent = HookEvent::Workflow;
 const DRIVER: HookEvent = HookEvent::AgentDriver;
+const TEAM: HookEvent = HookEvent::AgentTeam;
 const SUBTASK: &str = "subagent";
 
 #[path = "driver.rs"]
 mod driver;
+#[path = "team.rs"]
+mod team;
 pub(in crate::agent) use driver::approved_role;
 use driver::RequestedTool;
+pub(in crate::agent) use team::TeamQueue;
 
 /// 每轮仅留上一批已结算工具的状态。模型伪造的工具名、参数和输出都不能作为输入。
 #[derive(Serialize)]
@@ -37,6 +41,9 @@ pub(in crate::agent) struct ToolStatus {
     pub success: bool,
     pub blocked: bool,
     pub timed_out: bool,
+    // 交回仍是成功的工具调用，仅供队列中断判断，不改变旧版事件的输入。
+    #[serde(skip)]
+    pub handed_back: bool,
 }
 
 pub(in crate::agent) struct WorkflowRound<'a> {
@@ -44,6 +51,7 @@ pub(in crate::agent) struct WorkflowRound<'a> {
     pub round: usize,
     pub max_rounds: usize,
     pub previous: &'a [ToolStatus],
+    pub team: &'a TeamQueue,
 }
 
 #[derive(Deserialize, Serialize, Default, PartialEq)]
@@ -144,7 +152,9 @@ impl PluginHooks {
     }
 
     pub(in crate::agent) fn tracks_workflow(&self) -> bool {
-        self.workflow(EVENT).is_some() || self.workflow(DRIVER).is_some()
+        [EVENT, DRIVER, TEAM]
+            .iter()
+            .any(|event| self.workflow(*event).is_some())
     }
 }
 
@@ -180,17 +190,21 @@ impl<'a> Workflow<'a> {
                 intercepted(format!("插件 {} 返回了无效或不允许的流程操作", target.id))
             })?;
             if let Some(action) = action {
-                if let Some((other, _)) = proposal.as_ref() {
-                    return Err(intercepted(format!(
-                        "多个插件流程同时决定本步（{other}、{}），请在对话组合中只保留一个决定",
-                        target.id
-                    )));
-                }
+                single_decision(proposal.as_ref().map(|(id, _)| *id), &target.id)?;
                 *proposal = Some((target.id.as_str(), action));
             }
         }
         Ok(())
     }
+}
+
+fn single_decision(previous: Option<&str>, id: &str) -> Result<(), LoopOutcome> {
+    if let Some(other) = previous {
+        return Err(intercepted(format!(
+            "多个插件流程同时决定本步（{other}、{id}），请在对话组合中只保留一个决定"
+        )));
+    }
+    Ok(())
 }
 
 impl WorkflowRound<'_> {
@@ -306,12 +320,20 @@ impl WorkflowRound<'_> {
             return Ok(None);
         };
         *hooks.workflow_call.lock() = None;
+        let queued = self.team.take();
         if interjected || (self.round > 1 && self.previous.is_empty()) {
+            return Ok(None);
+        }
+        // 已完成、被阻止或交回的团队步骤必须先把结果交给主模型。不能在此重新开队。
+        if queued
+            .as_ref()
+            .is_some_and(|plan| plan.stopped(self.previous))
+        {
             return Ok(None);
         }
 
         let can_delegate = self.can_delegate(tools) && Self::has_target(state, task_id).await;
-        // 先收齐两种协议的决定，确认来源唯一后再执行。旧工作流继续只得到原有字段。
+        // 先收齐每种协议的决定，确认来源唯一后再执行。旧工作流继续只得到原有字段。
         let mut proposal = None;
         if let Some(workflow) = self.hooks.workflow(EVENT) {
             workflow
@@ -330,6 +352,15 @@ impl WorkflowRound<'_> {
             driver
                 .choose(input, mode, can_delegate, Some(&names), &mut proposal)
                 .await?;
+        }
+        let team = match queued {
+            Some(plan) => Some(plan),
+            None => self.propose_team(mode, tools, can_delegate).await?,
+        };
+        if let Some(plan) = team {
+            single_decision(proposal.as_ref().map(|(id, _)| *id), plan.owner())?;
+            let step = plan.next(self, mode, tools, can_delegate)?;
+            return step.confirm(self, app, state, task_id).await.map(Some);
         }
         let Some((id, action)) = proposal else {
             return Ok(None);

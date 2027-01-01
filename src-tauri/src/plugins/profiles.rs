@@ -6,7 +6,7 @@ mod storage;
 #[cfg(test)]
 mod tests;
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use rusqlite::{Connection, TransactionBehavior};
 use serde::{Deserialize, Serialize};
@@ -103,8 +103,16 @@ struct Session {
 }
 
 pub(super) struct ResolvedProfile {
-    pub allowed: HashSet<String>,
+    positions: HashMap<String, usize>,
     pub bindings: Vec<ProviderBinding>,
+}
+
+impl ResolvedProfile {
+    /// 顺序和成员资格来自同一次校验，组合之外的插件不能通过排序进入快照。
+    pub(super) fn apply(&self, items: &mut Vec<Installed>) {
+        items.retain(|item| self.positions.contains_key(&item.manifest.id));
+        items.sort_unstable_by_key(|item| self.positions[&item.manifest.id]);
+    }
 }
 
 fn now() -> i64 {
@@ -302,7 +310,12 @@ impl Profile {
             })
             .collect();
         ResolvedProfile {
-            allowed: self.plugins.into_iter().map(|m| m.id).collect(),
+            positions: self
+                .plugins
+                .into_iter()
+                .enumerate()
+                .map(|(position, m)| (m.id, position))
+                .collect(),
             bindings,
         }
     }
@@ -378,6 +391,11 @@ pub(super) fn resolve(
 }
 
 impl PluginManager {
+    /// 已选组合的成员在构造快照时已按用户指定的处理顺序排列。
+    pub(crate) fn uses_profile(&self) -> bool {
+        self.profile_targets.is_some()
+    }
+
     /// 先给分支一个自己的选择。即使源会话未使用组合，也隔离复盘起点。
     pub(crate) fn fork_profile(&self, source: &str, fork: &str) -> Result<()> {
         self.registry.with_db(|db| {

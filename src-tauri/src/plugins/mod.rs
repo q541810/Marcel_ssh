@@ -17,6 +17,7 @@ mod extensions;
 mod file_picker;
 mod file_services;
 mod installed_package;
+mod invocation;
 mod jobs;
 mod manager;
 mod media;
@@ -48,6 +49,7 @@ pub use extensions::{
     ExtensionCall, ExtensionContext, ExtensionOutput, ExtensionTarget, FilePicker, Progress,
 };
 pub(crate) use file_picker::{pick_artifact_destination, pick_file, FileRecipient, PluginHandoff};
+pub use invocation::ServiceRequest;
 pub use jobs::{JobAction, PluginJob};
 pub use manager::PluginManager;
 pub(crate) use model::{model_channel_parts, ModelSession};

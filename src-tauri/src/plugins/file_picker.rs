@@ -56,7 +56,7 @@ pub(crate) struct FileRecipient {
     operation: String,
     uploads: BTreeSet<String>,
     other_hosts: BTreeSet<String>,
-    query: bool,
+    parameters: bool,
     handoff: PluginHandoff,
 }
 
@@ -66,21 +66,22 @@ impl FileRecipient {
         plugin_name: &str,
         operation: &str,
         handoff: PluginHandoff,
-        routes: impl IntoIterator<Item = (&'a str, &'a str, bool)>,
+        routes: impl IntoIterator<Item = (&'a str, bool, bool)>,
     ) -> Self {
         let mut uploads = BTreeSet::new();
         let mut other_hosts = BTreeSet::new();
-        let mut query = false;
-        for (method, endpoint, has_query) in routes {
-            query |= has_query;
+        let mut parameters = false;
+        for (endpoint, sends_body, sends_parameters) in routes {
+            parameters |= sends_parameters;
             // 展示真实站点与非默认端口，不展示路径、参数或插件自填的路由别名。
             let origin = url::Url::parse(endpoint)
                 .map(|url| url.origin().ascii_serialization())
                 .unwrap_or_else(|_| "已授权的网络服务".into());
-            match method {
-                "GET" if !has_query => other_hosts.insert(origin),
-                _ => uploads.insert(origin),
-            };
+            if sends_body || sends_parameters {
+                uploads.insert(origin);
+            } else {
+                other_hosts.insert(origin);
+            }
         }
         other_hosts.retain(|host| !uploads.contains(host));
         Self {
@@ -89,7 +90,7 @@ impl FileRecipient {
             operation: operation.to_owned(),
             uploads,
             other_hosts,
-            query,
+            parameters,
             handoff,
         }
     }
@@ -148,8 +149,10 @@ impl FileRecipient {
             message.push_str("\n\n文件内容可能上传至\n");
             message.push_str(&display_hosts(&self.uploads));
         }
-        if self.query {
-            message.push_str("\n查询参数可能包含文件信息，服务日志也可能记录这些参数。");
+        if self.parameters {
+            message.push_str(
+                "\n若插件通过路径、查询参数或请求头发送文件信息，服务日志可能记录这些内容。",
+            );
         }
         if !self.other_hosts.is_empty() {
             message.push_str("\n\n已允许联网查询\n");
@@ -442,17 +445,17 @@ mod tests {
             PluginHandoff::None,
             [
                 (
-                    "POST",
                     "https://transfer.example.invalid:8443/secret/path",
+                    true,
                     false,
                 ),
-                ("POST", "https://transfer.example.invalid:8443/v2", false),
+                ("https://transfer.example.invalid:8443/v2", true, false),
                 (
-                    "GET",
                     "https://transfer.example.invalid:8443/catalog",
                     false,
+                    false,
                 ),
-                ("GET", "https://status.example.invalid/check", false),
+                ("https://status.example.invalid/check", false, false),
             ],
         );
         for mobile in [false, true] {
@@ -468,7 +471,7 @@ mod tests {
             "资料库",
             "查资料",
             PluginHandoff::None,
-            [("GET", "https://catalog.example.invalid/list", false)],
+            [("https://catalog.example.invalid/list", false, false)],
         );
         let message = read_only.confirmation(true).unwrap().unwrap();
         assert!(message.contains("catalog.example.invalid"));
@@ -478,7 +481,7 @@ mod tests {
             "格式助手",
             "识别文字",
             PluginHandoff::None,
-            [("GET", "https://query.example.invalid/list", true)],
+            [("https://query.example.invalid/list", false, true)],
         );
         for mobile in [true, false] {
             let prompt = query.confirmation(mobile).unwrap().unwrap();

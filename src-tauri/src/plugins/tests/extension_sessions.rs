@@ -13,6 +13,9 @@ mod automation_sessions;
 #[path = "catalog_sessions.rs"]
 mod catalog_sessions;
 
+#[path = "card_sessions.rs"]
+mod card_sessions;
+
 const TOOL: &str = "tool:lookup";
 const HOOK: &str = "hook:userMessage";
 const MEMORY: &str = "provider:memory";

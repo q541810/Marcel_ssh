@@ -72,6 +72,8 @@ export function remoteFileHost(
             const result = await pending;
             // 改名成功后目录可能已经刷新，不再要求旧条目仍在。
             ensureActive(operation !== 'files.rename');
+            // 刷新列表或预览会撤销旧文件目标，先通知可信请求队列本次改名已完成。
+            if (operation === 'files.rename') submission.onRenamed?.();
             if (operation !== 'files.list') changed(operation, input);
             return result;
           } finally {

@@ -1,0 +1,20 @@
+{
+  "chat.create": {"label":"在所选主机创建新对话","target":"conversation"},
+  "chat.send": {"label":"向所选对话提交消息","target":"conversation"},
+  "model.list": {"label":"查询对话可用的模型","target":"conversation"},
+  "model.ask": {"label":"使用对话的当前模型","target":"conversation"},
+  "memory.search": {"label":"检索所选对话的记忆库","target":"conversation"},
+  "memory.add": {"label":"写入所选对话的记忆库","target":"conversation"},
+  "web.search": {"label":"使用对话的联网搜索服务","target":"conversation"},
+  "web.fetch": {"label":"使用对话的网页读取服务","target":"conversation"},
+  "image.generate": {"label":"使用对话的图片生成服务","target":"conversation"},
+  "task.status": {"label":"查看所选对话的任务状态","target":"conversation"},
+  "task.cancel": {"label":"停止所选对话的任务","target":"conversation"},
+  "terminal.execute": {"label":"在所选终端申请执行命令","target":"terminal"},
+  "terminal.inspect": {"label":"在所选终端执行命令并读取指标","target":"terminal"},
+  "files.list": {"label":"查看所选远程目录","target":"file"},
+  "files.mkdir": {"label":"在所选目录创建文件夹","target":"file"},
+  "files.rename": {"label":"重命名所选远程项目","target":"file"},
+  "files.upload": {"label":"向所选位置上传文件","target":"file"},
+  "files.download": {"label":"下载所选的远程文件","target":"file"}
+}

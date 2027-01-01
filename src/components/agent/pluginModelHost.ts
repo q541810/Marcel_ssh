@@ -97,6 +97,7 @@ export function preparePluginModelHost(conversationId: string): NonNullable<Plug
     const name = choice.name ? choice.name + '（' + id + '）' : id;
     return {
       target: choice.pluginId ? (model ? '模型插件 · ' : '记忆插件 · ') + name : model ? '' : '内置记忆库',
+      ...(model && { modelSelection: choice.selection }),
       perform: action(conversationId, operation, { before, choice }),
     };
   };

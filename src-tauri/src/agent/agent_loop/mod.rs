@@ -598,6 +598,8 @@ pub(super) async fn run_agent_loop(
     let mut task_tools = crate::agent::manager::TaskTools::new(base_tools);
     let mut history_images = crate::agent::message_images::HistoryImages::default();
     let mut previous_tools = Vec::new();
+    // 随任务而非会话或插件存活。取消或离开循环时，未批准的步骤随即释放。
+    let team_queue = crate::agent::hooks::workflow::TeamQueue::default();
     'round: for round in 0..max_rounds {
         log::info!("Agent {} round {}", task_id, round);
         let previous = std::mem::take(&mut previous_tools);
@@ -606,6 +608,7 @@ pub(super) async fn run_agent_loop(
             round: round + 1,
             max_rounds,
             previous: &previous,
+            team: &team_queue,
         };
 
         // 单轮 LLM 请求（原回合体前半段原样搬出）：取消检查、工具

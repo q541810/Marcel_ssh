@@ -68,8 +68,9 @@ describe('本机插件界面目录', () => {
   it('不把未声明的上下文、原始正文、表单或父页面数据送给入口', () => {
     const input = {
       tool: 'bash', role: 'user', raw: '正文', selection: '草稿', path: '/home/test',
-      extension: 'zip', isDirectory: false, size: 0, model: 'my-model',
+      extension: 'zip', isDirectory: false, size: 0, model: 'my-model', cardType: 'report', cardRef: 'week-3',
     };
+    expect(slotContext('agent.card', input)).toEqual({ cardType: 'report', cardRef: 'week-3' });
     expect(slotContext('agent.tool.body', input)).toEqual({ tool: 'bash' });
     expect(slotContext('agent.model.label', input)).toEqual({ model: 'my-model' });
     expect(slotContext('files.menu', input)).toEqual({ extension: 'zip', isDirectory: false, size: 0 });

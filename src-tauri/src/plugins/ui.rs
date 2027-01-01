@@ -5,6 +5,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use serde::Serialize;
+use sha2::{Digest, Sha256};
 
 use super::execution::{Target, Ticket};
 use super::manager::blocking;
@@ -19,6 +20,9 @@ pub struct UiRegistration {
     pub plugin_name: String,
     pub revision: String,
     pub contribution: UiContribution,
+    /// 仅用于匹配本机已授权的历史卡片，清单不能填写此字段。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub card_renderer: Option<String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub states: Vec<String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -94,6 +98,16 @@ impl Drop for PermitUse {
 pub(super) struct Permits(parking_lot::Mutex<HashMap<String, Arc<Permit>>>);
 
 impl Permits {
+    pub(super) fn live(&self, key: &str) -> bool {
+        self.0.lock().get(key).is_some_and(|permit| permit.live())
+    }
+
+    pub(super) fn release(&self, key: &str) {
+        if let Some(grant) = self.0.lock().remove(key) {
+            grant.release();
+        }
+    }
+
     pub(super) fn clear(&self) {
         for permit in self.0.lock().drain().map(|(_, p)| p) {
             permit.release();
@@ -134,6 +148,22 @@ impl UiHostRequest {
     }
 }
 
+impl super::ExtensionTarget {
+    /// 历史保留不透明的显示键，不保留账号、安装修订或调用票据。刷新、换包、
+    /// 切换账号后同名入口不能操作旧卡片，另一台设备也只显示静态内容。
+    pub(crate) fn card_renderer(&self, kind: &str) -> String {
+        let hash = Sha256::new()
+            .chain_update(b"marcel-card-v1\0")
+            .chain_update(&self.id)
+            .chain_update([0])
+            .chain_update(&self.revision)
+            .chain_update([0])
+            .chain_update(kind)
+            .finalize();
+        format!("{hash:x}")
+    }
+}
+
 impl Installed {
     fn has_catalog_summary(&self) -> bool {
         self.services_available()
@@ -156,11 +186,16 @@ impl Installed {
     }
 
     pub(super) fn ui_registrations(&self) -> impl Iterator<Item = UiRegistration> + '_ {
-        self.granted_ui().map(|entry| UiRegistration {
+        self.granted_ui().map(move |entry| UiRegistration {
             plugin_id: self.manifest.id.clone(),
             plugin_name: self.manifest.name.clone(),
             revision: self.revision.clone(),
             contribution: entry.clone(),
+            card_renderer: entry
+                .key
+                .as_deref()
+                .filter(|_| entry.slot == "agent.card")
+                .map(|kind| super::ExtensionTarget::from(self).card_renderer(kind)),
             states: entry
                 .granted_states(&self.grants)
                 .map(str::to_owned)
@@ -206,6 +241,21 @@ impl PluginManager {
         operation: String,
         scope: String,
     ) -> Result<String> {
+        if entry.starts_with(super::invocation::ENTRY_PREFIX) {
+            return Err(expired());
+        }
+        self.grant_host_once(id, revision, entry, operation, scope)
+            .await
+    }
+
+    pub(super) async fn grant_host_once(
+        &self,
+        id: String,
+        revision: String,
+        entry: String,
+        operation: String,
+        scope: String,
+    ) -> Result<String> {
         if scope.is_empty() {
             return Err(PluginError::Denied("请重新确认操作目标".into()));
         }
@@ -230,9 +280,7 @@ impl PluginManager {
     }
 
     pub(crate) fn release_ui_permit(&self, key: &str) {
-        if let Some(grant) = self.ui_permits.0.lock().remove(key) {
-            grant.release();
-        }
+        self.ui_permits.release(key);
     }
 
     pub(crate) fn for_ui(&self, key: Option<&str>, scope: &str) -> Result<Self> {
@@ -274,7 +322,7 @@ impl PluginManager {
                 let item = registry::current(&tx, &id)?
                     .filter(|p| p.revision == revision)
                     .ok_or(PluginError::Conflict)?;
-                let grants = match permit {
+                let grants = match &permit {
                     Some(grant)
                         if grant.live()
                             && grant.plugin.id == id
@@ -287,9 +335,17 @@ impl PluginManager {
                     Some(_) => return Err(expired()),
                     None => &item.grants,
                 };
-                let allowed = item.granted_ui().any(|ui| {
-                    ui.id == entry && ui.granted_host_operations(grants).any(|op| op == operation)
-                });
+                let allowed =
+                    if let Some(ticket) = entry.strip_prefix(super::invocation::ENTRY_PREFIX) {
+                        let permit = permit.as_ref().ok_or_else(expired)?;
+                        db.invocations
+                            .authorized(&tx, ticket, &item, &operation, &permit.scope)?
+                    } else {
+                        item.granted_ui().any(|ui| {
+                            ui.id == entry
+                                && ui.granted_host_operations(grants).any(|op| op == operation)
+                        })
+                    };
                 if !allowed {
                     return Err(PluginError::Denied(
                         "当前入口不能执行此宿主操作，请检查插件权限".into(),
@@ -325,6 +381,9 @@ impl PluginManager {
         request.verify().await?;
         if let Some(permit) = &self.ui_permit {
             request.permit = Some(permit.consume()?);
+            self.registry
+                .invocations
+                .track(&request.entry, &request.ticket)?;
         }
         Ok(request)
     }
@@ -343,7 +402,15 @@ impl PluginManager {
         let request = self
             .ui_host_request(id, revision, entry, operation, request_id)
             .await?;
-        let result = request.ticket.wait(run).await?;
+        let result =
+            if let Some(ticket) = request.entry.strip_prefix(super::invocation::ENTRY_PREFIX) {
+                let pool = self.registry.invocations.pool(ticket)?;
+                super::execution::HOST_CALLBACK
+                    .scope(Some(pool), request.ticket.wait(run))
+                    .await?
+            } else {
+                request.ticket.wait(run).await?
+            };
         request.finish().await?;
         Ok(result)
     }

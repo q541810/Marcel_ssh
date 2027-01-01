@@ -126,6 +126,117 @@ async fn invoke(host: &PluginManager, target: &ExtensionTarget) -> Result<String
 }
 
 #[tokio::test]
+async fn profile_order_survives_restart_and_reordering_does_not_interrupt_the_same_service() {
+    let dir = tempfile::tempdir().unwrap();
+    let host = PluginManager::new(dir.path());
+    let first = install(&host, "profile.z").await;
+    let last = install(&host, "profile.a").await;
+    let _outside = install(&host, "profile.b").await;
+    let save = |current: Option<&Profile>, reverse: bool, switch: bool| {
+        let mut profile = draft("排序组合", Some(if switch { &last } else { &first }));
+        if let Some(old) = current {
+            profile.id = Some(old.id.clone());
+            profile.revision = Some(old.revision.clone());
+        }
+        profile.plugins = [&first, &last]
+            .into_iter()
+            .map(|item| ProfileTarget {
+                id: item.manifest.id.clone(),
+                revision: item.revision.clone(),
+            })
+            .collect();
+        if reverse {
+            profile.plugins.reverse();
+        }
+        ProfileChange::Save { profile }
+    };
+    let profile = host
+        .change_profile("one".into(), save(None, false, false))
+        .await
+        .unwrap()
+        .profiles
+        .remove(0);
+    choose(&host, "one", Some(&profile)).await.unwrap();
+    let target = memory(&host, "one").await.target().unwrap();
+    let snapshot = host.scoped_extensions("one").await.unwrap().1;
+    let other = PluginManager::new(dir.path());
+    let saved = other.profiles("one".into()).await.unwrap();
+    let ids = |items: &[Installed]| {
+        items
+            .iter()
+            .map(|i| i.manifest.id.clone())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(saved.profiles[0].plugins[0].id, "profile.z");
+    assert_eq!(
+        ids(&other.scoped_extensions("one").await.unwrap().1),
+        ["profile.z", "profile.a"]
+    );
+    let updated = other
+        .change_profile("one".into(), save(Some(&profile), true, false))
+        .await
+        .unwrap();
+    assert_ne!(updated.profiles[0].revision, profile.revision);
+    assert_eq!(updated.selection, saved.selection);
+    assert_eq!(invoke(&host, &target).await.unwrap(), "saved");
+    assert!(matches!(
+        host.change_profile("one".into(), save(Some(&profile), false, false))
+            .await,
+        Err(PluginError::Conflict)
+    ));
+    assert_eq!(ids(&snapshot), ["profile.z", "profile.a"]);
+    assert_eq!(
+        ids(&host.scoped_extensions("one").await.unwrap().1),
+        ["profile.a", "profile.z"]
+    );
+    assert_eq!(
+        ids(&host.scoped_extensions("global").await.unwrap().1),
+        ["profile.a", "profile.b", "profile.z"]
+    );
+    // 同时改顺序和服务仍须作废旧服务，不能因成员相同放行。
+    let changed = host
+        .change_profile("one".into(), save(Some(&updated.profiles[0]), false, true))
+        .await
+        .unwrap();
+    assert_ne!(changed.selection, updated.selection);
+    assert!(invoke(&host, &target).await.is_err());
+    assert_eq!(
+        memory(&host, "one").await.plugin_id.as_deref(),
+        Some("profile.a")
+    );
+}
+
+#[test]
+fn profile_order_migrates_old_members_and_accepts_older_writers() {
+    let db = Connection::open_in_memory().unwrap();
+    db.execute_batch(
+        "CREATE TABLE plugins (id TEXT,enabled INTEGER,revision TEXT,grants TEXT,digest TEXT,manifest TEXT,archive BLOB);
+         CREATE TABLE plugin_profile_members (
+            profile_id TEXT NOT NULL, plugin_id TEXT NOT NULL, name TEXT NOT NULL,
+            revision TEXT, digest TEXT NOT NULL, PRIMARY KEY(profile_id,plugin_id)
+         );
+         INSERT INTO plugin_profile_members VALUES ('p','b','B','r','d'), ('p','a','A','r','d');"
+    ).unwrap();
+    storage::init(&db).unwrap();
+    db.execute_batch(
+        "INSERT INTO plugin_profiles(id,name,revision) VALUES ('p','组合','r');
+         INSERT INTO plugin_profile_members(profile_id,plugin_id,name,revision,digest)
+         VALUES ('p','aa','AA','r','d');",
+    )
+    .unwrap();
+    storage::init(&db).unwrap();
+    let profile = storage::read(&db, "p").unwrap();
+    assert_eq!(
+        profile
+            .plugins
+            .iter()
+            .map(|m| m.id.as_str())
+            .collect::<Vec<_>>(),
+        ["a", "aa", "b"]
+    );
+}
+
+#[tokio::test]
 async fn legacy_profiles_keep_their_four_rows_and_use_builtin_for_new_services() {
     let dir = tempfile::tempdir().unwrap();
     let host = PluginManager::new(dir.path());

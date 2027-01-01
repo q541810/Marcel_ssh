@@ -2,6 +2,8 @@ import type { ReactNode } from 'react';
 import Toggle from '@/components/ui/Toggle';
 import { canShareFiles, hasExchange } from '@/lib/pluginExchange';
 import { CATALOG_PUBLISH } from '@/lib/pluginCatalog';
+import { routeCanSend, routeMayWrite } from '@/lib/pluginNetwork';
+import { serviceLabels, type ServiceOperation } from '@/lib/pluginServices';
 import type { UiContribution } from '@/lib/pluginUi';
 import assets from '@/lib/pluginUiAssets.json';
 import { formatPluginShortcut } from '@/lib/pluginUiShortcuts';
@@ -14,11 +16,14 @@ import {
   FILES_WRITE,
   hookPermission,
   jobPermission,
+  jobWaitDescription,
   MODEL_PROVIDER_PERMISSION,
+  OUTPUT_SHARE,
   profileHookLabels,
   providerLabels,
   providerPermission,
   routePermission,
+  servicePermission,
   STORAGE_LOCAL,
   supportsPluginFiles,
   toolPermission,
@@ -73,6 +78,32 @@ const hooks: Record<HookEvent, [string, string]> = {
   toolPlan: [profileHookLabels.toolPlan, '可读取工具名和参数并提议修改参数或换用可用插件工具。实际变更须经确认，命令仍要通过风险检查。'],
   toolResult: [profileHookLabels.toolResult, '工具执行后可读取工具名、成败和超时状态，并添加给模型的说明。不会收到原始命令输出。'],
   agentDriver: [profileHookLabels.agentDriver, '可决定请求模型、提议调用工具、申请带角色的子任务、暂停或完成。工具和模型调用可能产生费用。'],
+  modelRequest: [profileHookLabels.modelRequest, '请求前读取消息数、工具数、预计用量和重试设置，不读取正文。可减少重试、补充参考内容或阻止请求。'],
+  replyStream: [profileHookLabels.replyStream, '可在显示前分段读取和改写模型的公开回复，不提供内部推理。若同时允许改写完整回复，会等整篇处理完再显示。'],
+  toolPolicy: [profileHookLabels.toolPolicy, '只可为支持的本机只读查询设置超时和重试。不能借此重跑命令、写入或计费操作。'],
+  toolOutput: [profileHookLabels.toolOutput, '可读取下列工具允许分享的文字，改写交给模型的内容。原始记录保留。'],
+  agentTeam: [profileHookLabels.agentTeam, '可安排多个角色按优先级执行子任务。每项都要你确认，使用模型或工具可能产生费用。'],
+};
+
+const serviceAccess: Record<ServiceOperation, string> = {
+  'chat.create': '在选定的主机下新建空白对话。',
+  'chat.send': '向对话提交插件提供的消息，可能触发模型或工具调用并产生费用。',
+  'model.list': '插件会收到所选对话可用的模型列表。',
+  'model.ask': '把插件提供的内容单独发送给当前模型。公开回复会交给插件，可能产生费用。',
+  'memory.search': '匹配的记忆会交给插件，可能含有敏感信息。',
+  'memory.add': '将插件提供的内容写入记忆库，可能影响今后的回答。',
+  'web.search': '搜索词会交给联网搜索服务，结果会返回插件，可能产生费用。',
+  'web.fetch': '向所选服务提交网址，网页内容会返回插件，可能产生费用。',
+  'image.generate': '绘图描述会交给图片生成服务，可能消耗额度或产生费用。生成的图片交给你，服务返回的文字交给插件。',
+  'task.status': '插件可获知任务运行状态。',
+  'task.cancel': '停止任务不能撤回已经提交的操作或费用。',
+  'terminal.execute': '命令须通过风险检查并由你确认，可能改动远程数据。只返回执行状态，不交出命令输出。',
+  'terminal.inspect': '命令须通过风险检查并由你确认，可能改动远程数据。执行后由你另行确认要分享的指标。',
+  'files.list': '插件会收到所选目录的条目信息，文件名可能包含敏感信息。',
+  'files.mkdir': '在你选定的远程目录下创建文件夹。',
+  'files.rename': '更改所选文件或目录的名称，可能影响使用原路径的程序。',
+  'files.upload': '由你选择要上传的文件，文件交给所选服务器。',
+  'files.download': '把所选的远程文件下载到你指定的位置。',
 };
 
 const memoryAccess = new Map<string, [string, string]>([
@@ -115,6 +146,23 @@ function permissionInfo(manifest: PluginManifest, id: string) {
   }
   const { services } = manifest;
   if (!services) return null;
+  if (id === OUTPUT_SHARE && services.shareOutput === true && services.tools?.length) return {
+    label: '向处理插件分享工具文字',
+    detail: (
+      <p className="text-meta text-fg-secondary">
+        本插件的工具可主动提供一份文字，交给对话组合中获准加工该工具输出的插件。接收方可能保存或转发这些文字。
+      </p>
+    ),
+  };
+  if (id.startsWith('invoke:')) {
+    const operation = services.hostOperations?.find((item): item is ServiceOperation =>
+      servicePermission(item) === id && Object.prototype.hasOwnProperty.call(serviceLabels, item));
+    if (!operation) return null;
+    return {
+      label: `主动申请 · ${serviceLabels[operation]}`,
+      detail: <p className="text-meta text-fg-secondary">{serviceAccess[operation]}</p>,
+    };
+  }
   if (id === CATALOG_PUBLISH && services.catalog) {
     return {
       label: '更新动态能力',
@@ -152,6 +200,7 @@ function permissionInfo(manifest: PluginManifest, id: string) {
     label: `长任务 · ${job.name} · ${job.id}`,
     detail: <p className="text-meta text-fg-secondary">
       手动启动后可在离开设置时继续运行。会在本机保存进度，可调用已授权的服务，可能产生费用。
+      {jobWaitDescription(job)}
     </p>,
   };
   const task = services.automations?.find((item) => automationPermission(item) === id);
@@ -165,7 +214,7 @@ function permissionInfo(manifest: PluginManifest, id: string) {
     return {
       label: `自动运行 · ${task.name} · ${task.id}`,
       detail: <p className="text-meta text-fg-secondary">
-        {trigger}触发。运行时不再询问，可使用已授权的服务，可能产生费用。
+        {trigger}触发。启动时不再询问，可使用已授权的服务，可能产生费用。
         {task.event === 'timer' ? '应用休眠或退出期间不保证触发。' : '不提供主机地址、文件路径或内容。'}
       </p>,
     };
@@ -190,7 +239,7 @@ function permissionInfo(manifest: PluginManifest, id: string) {
         <p className="text-meta text-fg-secondary">
           {hasExchange(services) ? '可读取本次调用中由你选择或其他插件交给它的文件。'
             : '工具或图片服务只能读取你为本次调用手动选择的文件。'}
-          {!!services.routes.length && '文件内容可能上传到已授权的服务。'}
+          {services.routes.some(routeCanSend) && '文件内容可能上传到已授权的服务。'}
         </p>
       ),
     };
@@ -223,9 +272,15 @@ function permissionInfo(manifest: PluginManifest, id: string) {
     ),
   };
   const hook = services.hooks?.find((item) => hookPermission(item) === id);
+  if (hook?.event === 'toolOutput' && !services.outputTools?.length) return null;
   if (hook) return {
     label: `${hook.event in profileHookLabels ? '对话组合' : '自动运行'} · ${hooks[hook.event][0]}`,
-    detail: <p className="text-meta text-fg-secondary">{hooks[hook.event][1]}</p>,
+    detail: (
+      <p className="text-meta text-fg-secondary">
+        {hooks[hook.event][1]}
+        {hook.event === 'toolOutput' && <bdi className="select-text font-mono">{services.outputTools?.join('、')}</bdi>}
+      </p>
+    ),
   };
   const route = services.routes.find((item) => routePermission(item) === id);
   if (!route) return null;
@@ -317,8 +372,14 @@ export function PluginPermissions({
       {!catalogOnly && !!manifest.services?.routes.length && (
         <p className="text-meta text-fg-secondary">
           插件可以把输入、设置{manifest.modelProvider || manifest.services.modelProviders?.length || manifest.services.catalog?.models ? '和模型请求内容' : ''}发送给获准访问的服务。请逐项核对地址。
-          {manifest.services.routes.some(({ method }) => method === 'POST') &&
+          {manifest.services.routes.some(routeMayWrite) &&
             '发送请求可能在服务端写入或更改数据。'}
+        </p>
+      )}
+      {!catalogOnly && !!manifest.services?.hostOperations?.length && (
+        <p className="text-meta text-fg-secondary">
+          允许「主动申请」后，插件无需等你点击界面按钮就能提出请求。每次仍需你核对目标并确认。
+          这与按钮的「应用操作」权限分开。插件收到的结果可能被保存或转发。
         </p>
       )}
       {!catalogOnly && !!manifest.services?.hooks?.length && (
@@ -328,7 +389,7 @@ export function PluginPermissions({
           {manifest.services.hooks.some(({ event }) => !(event in profileHookLabels)) &&
             '标有「自动运行」的事件会在已启用该插件的 Agent 主任务中自动触发，无需逐次确认。'}
           {manifest.services.hooks.some(({ event }) => [
-            'userMessage', 'beforeModel', 'conversationEnd', 'historyText', 'requestTransform', 'replyTransform',
+            'userMessage', 'beforeModel', 'conversationEnd', 'historyText', 'requestTransform', 'replyTransform', 'replyStream',
           ].includes(event)) &&
             '消息正文可能包含你粘贴的敏感信息。'}
           {!!manifest.services.routes.length && '事件内容可能发送给已授权的服务。'}

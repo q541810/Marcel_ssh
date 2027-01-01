@@ -524,7 +524,8 @@ export default function FileManagerPanel({ sessionId, connectionKey, visible }: 
   useEscapeLayer(menuEntry !== null && menuTargets.length > 0, closeMenu);
 
   const filePlugins = useSftpPluginHost({
-    sessionId, currentPath, visible, entries, loadedPath, previewFile, editorOpen: !!editorFile,
+    sessionId, currentPath, visible, entries: filteredEntries, loadedPath, previewFile, editorOpen: !!editorFile,
+    serviceSelection: { checked: selected, focused: focusedName, menu: menuTargets },
     startDownload, uploadFile, onUploaded: refreshDir, onRenamed: actions.onRenamed, updatePreview: setPreviewFile,
     openFile: ({ path, name, size }) => {
       closeMenu();

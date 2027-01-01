@@ -4,6 +4,9 @@ use std::collections::HashSet;
 
 use serde_json::Value;
 
+#[path = "ui_widgets.rs"]
+mod widgets;
+
 use super::{
     has_visible_text, identifier, invalid, label, safe_text, valid_pointer, Action, Result,
     UiContribution,
@@ -25,6 +28,15 @@ fn nodes(root: &Value) -> impl Iterator<Item = &Value> {
 
 pub(super) fn has_action(root: &Value, action: &str) -> bool {
     nodes(root).any(|node| node["kind"] == "button" && node["action"].as_str() == Some(action))
+}
+
+pub(super) fn needs_28(root: &Value) -> bool {
+    nodes(root).any(|node| {
+        matches!(
+            node["kind"].as_str(),
+            Some("list" | "table" | "tree" | "chart" | "reset")
+        ) || (node["kind"] == "button" && node.get("publish").is_some())
+    })
 }
 
 pub(super) fn host_operations(root: &Value) -> impl Iterator<Item = &str> {
@@ -74,8 +86,15 @@ pub(super) fn check_nodes(c: &UiContribution, kind: &str, actions: &[Action]) ->
                 "请在 inline 中添加 open 按钮，便于在手机和电脑上打开页面",
             ));
         }
-        if tree.source && !matches!(c.slot.as_str(), "agent.message.body" | "agent.tool.body") {
-            return Err(invalid("只有消息正文和工具卡片内容的 inline 可使用 source"));
+        if tree.source
+            && !matches!(
+                c.slot.as_str(),
+                "agent.message.body" | "agent.tool.body" | "agent.card"
+            )
+        {
+            return Err(invalid(
+                "只有消息正文、工具内容和会话卡片的 inline 可使用 source",
+            ));
         }
     }
     if let Some(root) = &c.view {
@@ -110,6 +129,8 @@ fn check_tree(
     let mut targets = HashSet::new();
     let mut slots = HashSet::new();
     let mut parts = HashSet::new();
+    let mut publishes = false;
+    let mut has_host_target = false;
     for node in nodes(root) {
         let Some(kind) = node["kind"].as_str() else {
             return Err(invalid("界面节点必须是带有 kind 的对象"));
@@ -149,7 +170,22 @@ fn check_tree(
                 if !node.get("input").is_none_or(text) {
                     return Err(invalid("界面按钮的 input 须为文本"));
                 }
-                &["label", "action", "input"]
+                if let Some(channel) = node.get("publish") {
+                    if !channel.as_str().is_some_and(identifier) {
+                        return Err(invalid("请为按钮的 publish 填写有效的频道标识"));
+                    }
+                    publishes = true;
+                }
+                &["label", "action", "input", "publish"]
+            }
+            "reset" => &["label"],
+            "list" | "table" | "tree" | "chart" => {
+                let allowed = widgets::validate(node, kind)?;
+                tree.source |= node["from"] == "source";
+                if let Some(field) = node["field"].as_str() {
+                    targets.insert(field);
+                }
+                allowed
             }
             "state" => {
                 if !node["signal"].as_str().is_some_and(super::ui::known_state) {
@@ -158,12 +194,13 @@ fn check_tree(
                 &["signal"]
             }
             "host" => {
-                if !node["operation"]
+                let Some(target) = node["operation"]
                     .as_str()
-                    .is_some_and(super::ui::known_host_operation)
-                {
+                    .and_then(super::ui::host_operation_target)
+                else {
                     return Err(invalid("请在 host 按钮的 operation 中填写受支持的宿主操作"));
-                }
+                };
+                has_host_target |= target != "local";
                 if !node.get("input").is_none_or(text) {
                     return Err(invalid("宿主操作的 input 须为文本"));
                 }
@@ -254,9 +291,15 @@ fn check_tree(
             return Err(invalid("界面节点包含不支持的字段，请核对 kind 和对应属性"));
         }
     }
-    // 输入框可以出现在按钮之后，但不能指向另一张表单、开关或选择器。
+    // 绑定宿主目标的表单可能保留仅准本次使用的原文。通知、菜单和打开页面不接触目标。
+    if has_host_target && publishes {
+        return Err(invalid(
+            "含会话、终端或文件操作的表单不能发布共享结果，请在独立表单中使用 publish",
+        ));
+    }
+    // 输入框可以出现在按钮或数据控件之后，但不能指向另一张表单、开关或选择器。
     if !targets.is_subset(&inputs) {
-        return Err(invalid("宿主操作的 field 须指向同一表单中的文本输入框"));
+        return Err(invalid("field 须指向同一表单中的文本输入框"));
     }
     Ok(tree)
 }
@@ -319,6 +362,99 @@ mod tests {
 
     fn accepts(slot: &str, declaration: Value) -> bool {
         parse(&archive(package_json(slot, declaration).as_bytes())).is_ok()
+    }
+
+    #[test]
+    fn data_widgets_require_28_on_both_platforms_and_only_registered_buttons_dispatch() {
+        let widgets = [
+            json!({"kind":"reset","label":"重置"}),
+            json!({"kind":"button","label":"加载","publish":"stats","action":"echo"}),
+            json!({"kind":"row","children":[{"kind":"list","label":"结果","channel":"stats","path":"/labels"}]}),
+            json!({"kind":"table","label":"机器","columns":[{"key":"host","label":"名称"}],"field":"target","selectKey":"host"}),
+            json!({"kind":"tree","label":"项目","data":[{"label":"测试","children":["一", "二"]}]}),
+            json!({"kind":"chart","label":"数据","variant":"line","data":[1,-2,{"label":"三","value":0}]}),
+            json!({"kind":"chart","label":"数据","variant":"bar","path":"/~0/~1"}),
+        ];
+        for widget in widgets {
+            let view = json!({"kind":"stack","children":[widget,{"kind":"input","label":"目标","id":"target"}]});
+            let package = package_json("app.workspace", json!({"view":view}));
+            let mut manifest = parse(&archive(package.as_bytes())).unwrap().manifest;
+            manifest.platforms = vec!["windows".to_owned(), "android".to_owned()];
+            for platform in ["windows", "android"] {
+                let current = Device {
+                    platform,
+                    ..Device::CURRENT
+                };
+                let old = Device {
+                    api: "2.7.99",
+                    ..current
+                };
+                assert!(manifest.check_for(current).is_ok(), "{widget}");
+                assert!(manifest.check_for(old).is_err(), "{widget}");
+            }
+            assert_eq!(has_action(&view, "echo"), widget["kind"] == "button");
+        }
+    }
+
+    #[test]
+    fn source_widgets_only_display_the_original_inline_content() {
+        let replace = |node: Value| json!({"mode":"replace","key":"lookup","inline":node});
+        let chart = json!({"kind":"chart","label":"进度","from":"source","variant":"line","path":"/samples"});
+        assert!(accepts("agent.tool.body", replace(chart.clone())));
+        assert!(!accepts("app.workspace", json!({"view":chart})));
+        assert!(!accepts("settings.inline", json!({"inline":chart})));
+        for item in [
+            json!({"kind":"tree","label":"列表","from":"source","data":["值"]}),
+            json!({"kind":"list","label":"列表","from":"source","field":"target"}),
+            json!({"kind":"list","label":"列表","from":"source","channel":"stats"}),
+            json!({"kind":"table","label":"列表","from":"source","field":"target","selectKey":"x","columns":[{"key":"x","label":"项目"}]}),
+            json!({"kind":"list","label":"列表","from":"host"}),
+        ] {
+            let node = json!({"kind":"stack","children":[item,{"kind":"input","label":"目标","id":"target"}]});
+            assert!(!accepts("agent.tool.body", replace(node)), "{item}");
+        }
+    }
+
+    #[test]
+    fn data_cannot_register_actions_read_host_results_or_overwrite_other_forms() {
+        let input = json!({"kind":"input","label":"目标","id":"target"});
+        let columns = json!([{"key":"host","label":"名称"}]);
+        for widget in [
+            json!({"kind":"list","label":"结果","field":"missing"}),
+            json!({"kind":"list","label":"结果","channel":"feed","field":"target"}),
+            json!({"kind":"tree","label":"项目","data":[{"label":"一","children":["a",false]}]}),
+            json!({"kind":"tree","label":"项目","data":[{"label":"一","kind":"button","action":"echo"}]}),
+            json!({"kind":"tree","label":"结果","data":[],"path":"/items"}),
+            json!({"kind":"list","label":"结果","path":"/oops~9"}),
+            json!({"kind":"chart","label":"图","variant":"line","data":[{"label":"一","value":"NaN"}]}),
+            json!({"kind":"chart","label":"图","variant":"pie"}),
+            json!({"kind":"table","label":"标题","columns":[]}),
+            json!({"kind":"table","label":"标题","columns":[columns[0], columns[0]]}),
+            json!({"kind":"table","label":"标题","columns":columns,"selectKey":"host"}),
+            json!({"kind":"table","label":"标题","columns":columns,"field":"target","selectKey":"private"}),
+            json!({"kind":"reset","label":"清空","action":"echo"}),
+            json!({"kind":"button","label":"更新","action":"echo","publish":"*"}),
+        ] {
+            let view = json!({"kind":"stack","children":[input,widget]});
+            assert!(!accepts("app.workspace", json!({"view":view})), "{widget}");
+        }
+        let mut view = json!({"kind":"stack","children":[
+            {"kind":"host","label":"读取","operation":"draft.read"},
+            {"kind":"row","children":[{"kind":"button","label":"发布","action":"echo","publish":"preview"}]}
+        ]});
+        let actions = [super::Action {
+            id: "echo".into(),
+            name: "回声".into(),
+            op: 1,
+        }];
+        for operation in ["draft.read", "chat.read", "terminal.inspect", "files.list"] {
+            view["children"][0]["operation"] = json!(operation);
+            assert!(super::check_tree(&view, &actions, false, None).is_err());
+        }
+        for operation in ["ui.notify", "ui.menu", "ui.open"] {
+            view["children"][0]["operation"] = json!(operation);
+            assert!(super::check_tree(&view, &actions, false, None).is_ok());
+        }
     }
 
     #[test]

@@ -1,4 +1,5 @@
 //! 从本次任务的插件快照注册工具。名称可跨版本沿用，授权和执行则绑定同一修订。
+mod card;
 mod image;
 mod output;
 #[cfg(test)]
@@ -20,7 +21,7 @@ use crate::plugins::{
 };
 
 pub(crate) use image::register_image_tool;
-pub(crate) use output::discard_cancelled_artifacts;
+pub(crate) use output::{discard_cancelled_artifacts, prepare_images, PendingPublication};
 
 const PREFIX: &str = "plugin__";
 
@@ -54,6 +55,30 @@ struct GrantedRoute {
     use_account: bool,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     query_keys: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    path_keys: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    header_keys: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    body_format: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    cookies: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    stream: Option<String>,
+}
+
+impl GrantedRoute {
+    /// WebSocket 以 GET 握手，但后续可以发送消息。路径、查询参数和自定义头也能携带数据。
+    fn file_destination(&self) -> (&str, bool, bool) {
+        let sends_body = self.method != "GET" || self.stream.as_deref() == Some("websocket");
+        let sends_parameters = !self.query_keys.is_empty()
+            || self.path_keys.as_ref().is_some_and(|keys| !keys.is_empty())
+            || self
+                .header_keys
+                .as_ref()
+                .is_some_and(|keys| !keys.is_empty());
+        (&self.endpoint, sends_body, sends_parameters)
+    }
 }
 
 /// 不保留账号、设置、旧版本清单。审批只描述已授予本修订的能力。
@@ -62,6 +87,7 @@ pub(crate) struct PluginAccess {
     plugin_name: String,
     version: String,
     routes: Vec<GrantedRoute>,
+    service_requests: Vec<String>,
     storage: bool,
     files_read: bool,
     files_write: bool,
@@ -82,6 +108,11 @@ impl From<&Installed> for PluginAccess {
                 endpoint: r.endpoint.clone(),
                 use_account: r.use_account,
                 query_keys: r.query_keys.clone(),
+                path_keys: r.path_keys.clone(),
+                header_keys: r.header_keys.clone(),
+                body_format: r.body_format.clone(),
+                cookies: r.cookies,
+                stream: r.stream.clone(),
             })
             .collect();
         Self {
@@ -89,6 +120,14 @@ impl From<&Installed> for PluginAccess {
             plugin_name: item.manifest.name.clone(),
             version: item.manifest.version.clone(),
             routes,
+            service_requests: item
+                .manifest
+                .services
+                .iter()
+                .flat_map(|s| &s.host_operations)
+                .filter(|op| granted(&format!("invoke:{op}")))
+                .cloned()
+                .collect(),
             storage: granted(STORAGE_LOCAL),
             files_read: granted(FILES_READ),
             files_write: granted(FILES_WRITE),
@@ -116,6 +155,8 @@ impl PluginAccess {
         })?;
         let mut access = Self::from(item);
         access.target = target;
+        // 同一插件可以兼任工具和提供方。只有前者能从工具步骤主动申请宿主服务。
+        access.service_requests.clear();
         if kind != ProviderKind::ImageGeneration {
             access.files_read = false;
             access.files_write = false;
@@ -124,6 +165,10 @@ impl PluginAccess {
             }
         }
         Some(access)
+    }
+
+    pub(crate) fn can_write_files(&self) -> bool {
+        self.files_write
     }
 
     pub(crate) fn approval_metadata(&self, tool_id: &str, tool_name: &str) -> Value {
@@ -141,6 +186,9 @@ impl PluginAccess {
         });
         if self.handoff != PluginHandoff::None {
             metadata["handoff"] = json!(self.handoff);
+        }
+        if !self.service_requests.is_empty() {
+            metadata["serviceRequests"] = json!(self.service_requests);
         }
         metadata
     }
@@ -162,13 +210,7 @@ impl PluginAccess {
                 &self.plugin_name,
                 tool_name,
                 self.handoff,
-                self.routes.iter().map(|route| {
-                    (
-                        route.method.as_str(),
-                        route.endpoint.as_str(),
-                        !route.query_keys.is_empty(),
-                    )
-                }),
+                self.routes.iter().map(GrantedRoute::file_destination),
             )
         })
     }
@@ -337,6 +379,10 @@ async fn run_plugin_tool(
             host,
             response,
             &summary,
+            match call {
+                ExtensionCall::Tool(id) => Some((&access.target, id)),
+                _ => None,
+            },
             host.verify_extension_target(&access.target, call),
         )
         .await

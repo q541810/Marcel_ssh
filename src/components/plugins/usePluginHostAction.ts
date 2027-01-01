@@ -4,7 +4,7 @@ import { parseAppError } from '@/lib/errors';
 import { isLocalHostOperation, supportsHostOperationAt, type HostOperation, type PluginHost } from '@/lib/pluginHost';
 import type { UiRegistration } from '@/lib/pluginUi';
 import { emptyUiContext, ownPluginPage } from '@/lib/pluginUiRegistry';
-import { HostPrompts, PluginUiRuntime } from './pluginUiRuntime';
+import { HostPrompts, PluginUiRuntime, type HostQuestion, type PromptApi } from './pluginUiRuntime';
 import { useHostConsent } from './hostConsent';
 
 // 只显示会实际提交的参数。读消息、引用、取文件信息等操作不能由插件伪造预览。
@@ -13,10 +13,34 @@ const withInput = new Set<HostOperation>([
   'files.mkdir', 'files.rename',
 ]);
 
-const terminalReview = new Set<HostOperation>(['terminal.insert', 'terminal.execute', 'terminal.inspect']);
+const terminalReview = new Set<HostQuestion['operation']>(['terminal.insert', 'terminal.execute', 'terminal.inspect']);
 const preflight = new Set<HostOperation>([
   'model.ask', 'memory.search', 'memory.add', 'files.list', 'files.mkdir', 'files.rename',
 ]);
+
+/** 按钮与主动申请都要在等待异步预检前锁定宿主的真实目标和参数。 */
+export function captureHostTarget(host: PluginHost | undefined, operation: HostOperation, input: string) {
+  return {
+    guard: host?.guard?.(operation),
+    target: typeof host?.target === 'function' ? host.target(operation) : host?.target,
+    preview: withInput.has(operation) ? input : host?.preview?.(operation) ?? '',
+    prepare: (signal: AbortSignal, entry: UiRegistration, permit?: string) =>
+      host?.prepare?.(operation, signal, entry, permit, input),
+    perform: host?.actions[operation],
+  };
+}
+
+/** 终端操作由命令风险检查后的原生确认层接管，不能在检查前用普通确认替代。 */
+export function confirmHostTarget(
+  prompts: PromptApi, question: HostQuestion, signal: AbortSignal,
+  prepared?: { target: string }, onConfirm?: () => void,
+) {
+  if (terminalReview.has(question.operation)) return '';
+  onConfirm?.();
+  return prompts.ask({
+    ...question, target: [question.target, prepared?.target].filter(Boolean).join(' · '),
+  }, signal);
+}
 
 function menuOptions(input: string) {
   const invalid = new Error('菜单需要非空选项列表，请检查插件返回的内容。');
@@ -94,9 +118,8 @@ export function usePluginHostAction(
     const stop = () => controller.abort();
     try {
       const source = isLocalHostOperation(operation) ? undefined : host;
-      const guard = source?.guard?.(operation);
-      const target = typeof source?.target === 'function' ? source.target(operation) : source?.target;
-      const preview = withInput.has(operation) ? input : source?.preview?.(operation) ?? '';
+      const selection = captureHostTarget(source, operation, input);
+      const { guard, target, preview } = selection;
       function checkActive() {
         if (signal.aborted || lifetime?.aborted || current.current !== controller) {
           throw new DOMException('已取消', 'AbortError');
@@ -142,17 +165,14 @@ export function usePluginHostAction(
         guard?.();
       }
       if (source?.prepare) setStatus('running');
-      const prepared = await source?.prepare?.(operation, signal, entry, grant?.permit, input);
+      const prepared = await selection.prepare(signal, entry, grant?.permit);
       checkActive();
       let answer: string | undefined;
-      if (!approved && operation !== 'ui.open' && operation !== 'ui.notify' &&
-          !terminalReview.has(operation)) {
-        setStatus('confirming');
-        answer = await prompts.ask({
-          entry, operation, input: preview,
-          target: [target, prepared?.target].filter(Boolean).join(' · '),
+      if (!approved && operation !== 'ui.open' && operation !== 'ui.notify') {
+        answer = await confirmHostTarget(prompts, {
+          entry, operation, input: preview, target,
           options: menu ? menuOptions(input) : undefined,
-        }, signal);
+        }, signal, prepared, () => setStatus('confirming'));
         if (answer === undefined) return;
       }
 
@@ -170,7 +190,7 @@ export function usePluginHostAction(
         if (!target) throw new Error('页面不可用，请检查本机插件授权和平台支持。');
         runtime.show({ entry: target, context: emptyUiContext, parents: [] });
       } else {
-        const action = prepared?.perform ?? source?.actions[operation];
+        const action = prepared?.perform ?? selection.perform;
         if (!action) throw new Error('当前位置不可用。');
         submitted = true;
         const result = action({ input, signal, entry, verify, ...(grant && { permit: grant.permit }) });

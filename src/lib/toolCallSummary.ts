@@ -2,6 +2,7 @@ import type { AgentMessage } from './types';
 import { isDeliverableTool, isPluginTool, toolLabel } from './toolCatalog';
 import { threadSummaryLabel } from './subagentThread';
 import { pluginArtifactIds } from './pluginArtifacts';
+import { hasPluginCard } from './pluginCards';
 
 export interface ToolCallCount {
   toolName: string;
@@ -14,7 +15,8 @@ export function isDeliveredToolResult(message: AgentMessage): boolean {
     && !!message.toolResult
     && message.toolResult.success
     && !message.toolResult.blocked
-    && (isDeliverableTool(message.toolResult.toolName) || pluginArtifactIds(message).length > 0);
+    && (isDeliverableTool(message.toolResult.toolName) || pluginArtifactIds(message).length > 0
+      || hasPluginCard(message));
 }
 
 /** Keep first-seen order and raw names except for opaque plugin registrations. */

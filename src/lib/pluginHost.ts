@@ -29,6 +29,8 @@ export interface HostRequest {
   signal: AbortSignal;
   entry: UiRegistration;
   verify: () => Promise<void>;
+  /** 远程改名已经成功，即将刷新旧路径。不能再用旧文件是否存在来判断是否取消。 */
+  onRenamed?: () => void;
 }
 
 /** key 区分同一入口的不同目标，不能用作鉴权凭据，也不作为插件模板数据。 */
@@ -47,7 +49,10 @@ export interface PluginHost {
   /** 需要异步确认的目标先固定选择，执行时按同一份快照复核。 */
   prepare?: (operation: HostOperation, signal: AbortSignal, entry: UiRegistration, permit?: string, input?: string) => Promise<{
     target: string;
+    /** 宿主预检固定的模型选择。仅供本次请求核对调用次数，不交给插件。 */
+    modelSelection?: string;
     perform: (request: HostRequest) => string | Promise<string>;
   } | undefined>;
-  actions: Partial<Record<HostOperation, (request: HostRequest) => string | Promise<string>>>;
+  /** chat.create 仅供明确选择目标的主动请求，不会变成可在表单上声明的按钮。 */
+  actions: Partial<Record<HostOperation | 'chat.create', (request: HostRequest) => string | Promise<string>>>;
 }

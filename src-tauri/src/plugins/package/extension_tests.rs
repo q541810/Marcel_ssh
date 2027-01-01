@@ -25,6 +25,130 @@ fn read(json: &Value) -> Result<Manifest> {
 }
 
 #[test]
+fn api_28_blocks_new_features_on_old_hosts_even_with_a_broad_range_and_optional_permissions() {
+    let mut features = vec![
+        (
+            "invoke:model.ask".to_owned(),
+            json!({"hostOperations":["model.ask"]}),
+        ),
+        ("output.share".to_owned(), json!({"shareOutput":true})),
+    ];
+    for event in HookEvent::ALL.into_iter().filter(|e| e.needs_28()) {
+        let mut patch = json!({"hooks":[{"event":event,"op":2}]});
+        if event == HookEvent::ToolOutput {
+            patch["outputTools"] = json!(["job_list", "plugin:example.provider:lookup"]);
+        }
+        features.push((format!("hook:{}", event.as_str()), patch));
+    }
+    for (permission, patch) in features {
+        let mut value = bundle();
+        value["api"] = json!("^2");
+        value["services"].as_object_mut().unwrap().remove("hooks");
+        value["services"]
+            .as_object_mut()
+            .unwrap()
+            .extend(patch.as_object().unwrap().clone());
+        value["permissions"]["optional"] = json!([permission]);
+        let mut current = read(&value).unwrap_or_else(|error| panic!("{permission}: {error:?}"));
+        let mut granted = current.permissions.required.clone();
+        granted.push(permission.clone());
+        current.check_grants(&granted).unwrap();
+        current.platforms = vec!["android".into(), "windows".into()];
+        let releases = [Release {
+            manifest: &current,
+            withdrawn: false,
+        }];
+        for platform in ["android", "windows"] {
+            let device = Device {
+                platform,
+                ..Device::CURRENT
+            };
+            assert_eq!(
+                device.select_compatible(&current.id, &releases, None),
+                Some(0),
+                "{permission}"
+            );
+            let old = Device {
+                api: "2.7.99",
+                ..device
+            };
+            assert_eq!(
+                old.select_compatible(&current.id, &releases, None),
+                None,
+                "{permission}"
+            );
+        }
+        let mut reserved = manifest();
+        reserved.permissions.optional.push(permission.clone());
+        reserved.check().unwrap();
+        assert!(reserved.check_grants(&[permission]).is_err());
+    }
+}
+
+#[test]
+fn active_operations_and_shared_output_require_explicit_scopes() {
+    let mut value = bundle();
+    value["services"]["hostOperations"] = json!(["model.ask"]);
+    assert!(read(&value).is_err());
+    value["permissions"]["optional"] = json!(["hook:beforeTool", "invoke:model.ask"]);
+    read(&value).unwrap();
+    for ops in [
+        json!(["model.ask", "model.ask"]),
+        json!(["*"]),
+        json!(["unknown"]),
+    ] {
+        value["services"]["hostOperations"] = ops;
+        assert!(read(&value).is_err());
+    }
+    let mut value = bundle();
+    value["services"]["shareOutput"] = json!(true);
+    assert!(read(&value).is_err());
+    value["permissions"]["optional"] = json!(["output.share", "hook:toolOutput"]);
+    value["services"]["hooks"] = json!([{"event":"toolOutput","op":9}]);
+    for tools in [
+        json!([]),
+        json!(["*"]),
+        json!(["job_list", "job_list"]),
+        json!(["plugin::lookup"]),
+        json!(["plugin:id:tool:alias"]),
+    ] {
+        value["services"]["outputTools"] = tools;
+        assert!(read(&value).is_err());
+    }
+    value["services"]["outputTools"] = json!(["plugin:host.example:lookup"]);
+    read(&value).unwrap();
+}
+
+#[test]
+fn dynamic_models_need_at_least_one_fixed_json_post_route() {
+    let mut value = bundle();
+    value["permissions"]["required"] = json!(["provider:memory", "tool:lookup", MODEL_PROVIDER]);
+    value["permissions"]["optional"] =
+        json!(["hook:beforeTool", "catalog.publish", "network:call"]);
+    value["services"]["catalog"] = json!({"op":7,"models":true});
+    value["services"]["routes"] = json!([
+        {"id":"call","name":"表单","endpoint":"https://example.org/form","method":"POST","bodyFormat":"form"}
+    ]);
+    assert!(
+        matches!(read(&value),Err(PluginError::Invalid(message)) if message.contains("固定的 JSON POST 路由"))
+    );
+    value["permissions"]["optional"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!("network:model"));
+    value["services"]["routes"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({
+            "id":"model","name":"模型","endpoint":"https://example.org/chat","method":"POST"
+        }));
+    let parsed = read(&value).unwrap();
+    let routes = parsed.services.unwrap().routes;
+    assert!(!routes[0].model_route());
+    assert!(routes[1].model_route());
+}
+
+#[test]
 fn api_27_rejects_old_hosts_even_with_wide_version_ranges_and_optional_grants() {
     let mut features = vec![(CATALOG_PUBLISH.to_string(), json!({"catalog":{"op":6}}))];
     features.extend(
@@ -121,6 +245,9 @@ fn profile_controls_require_26_even_with_a_broad_version_range() {
         let permission = format!("hook:{}", event.as_str());
         json["api"] = json!("^2");
         json["services"] = json!({"hooks":[{"event":event,"op":12}]});
+        if event == HookEvent::ToolOutput {
+            json["services"]["outputTools"] = json!(["web_search"]);
+        }
         json["permissions"] = json!({"required":[],"optional":[permission]});
         json["platforms"] = json!(["windows", "android", Device::CURRENT.platform]);
         if matches!(Device::CURRENT.platform, "windows" | "android") {

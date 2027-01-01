@@ -67,6 +67,10 @@ pub(crate) struct PendingRetry {
 
 #[async_trait::async_trait]
 pub(crate) trait RetryPolicy: Sync {
+    /// 本次调用可进一步收窄自动重试，不能放宽渠道配置或改变可重试性规则。
+    fn limits(&self) -> Option<(u32, bool)> {
+        None
+    }
     async fn delay(&self, retry: PendingRetry) -> Result<Duration, AppError>;
     async fn recheck(&self) -> Result<(), AppError>;
 }
@@ -314,9 +318,12 @@ impl LlmManager {
         mut route: Option<&mut dyn ModelRoute>,
     ) -> Result<LlmMessage, AppError> {
         let sink = options.sink;
-        let max_retries = self.config.max_retries;
+        let (limit, allow_timeout) = retry_policy
+            .and_then(RetryPolicy::limits)
+            .unwrap_or((u32::MAX, true));
+        let max_retries = self.config.max_retries.min(limit);
         let delay = Duration::from_secs_f32(self.config.retry_delay_secs.max(0.0));
-        let retry_on_timeout = self.config.retry_on_timeout;
+        let retry_on_timeout = self.config.retry_on_timeout && allow_timeout;
         // 总尝试次数上限 = 重试次数 + 首次（错误重试与空正文重试共用预算）
         let max_attempts = max_retries + 1;
 

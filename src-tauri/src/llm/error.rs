@@ -124,6 +124,11 @@ impl From<LlmError> for AppError {
         match err {
             LlmError::Cancelled => AppError::Cancelled("LLM 请求已取消".into()),
             LlmError::Config(msg) => AppError::Config(msg),
+            // 等管理器用完重试机会后才归类，不把中途一次超时算到后续成功的请求。
+            LlmError::Timeout { .. }
+            | LlmError::HttpStatus {
+                status: 408 | 504, ..
+            } => AppError::LlmTimeout(err.to_string()),
             other => AppError::Llm(other.to_string()),
         }
     }
@@ -238,6 +243,35 @@ pub fn format_reqwest_error(err: &reqwest::Error) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn terminal_timeouts_keep_their_type_without_changing_the_wire_error() {
+        for error in [
+            LlmError::Timeout {
+                detail: "首字".into(),
+            },
+            LlmError::HttpStatus {
+                status: 408,
+                body: String::new(),
+            },
+            LlmError::HttpStatus {
+                status: 504,
+                body: String::new(),
+            },
+        ] {
+            let message = format!("LLM error: {error}");
+            let typed = AppError::from(error);
+            assert!(matches!(typed, AppError::LlmTimeout(_)));
+            let wire = serde_json::to_value(typed).unwrap();
+            assert_eq!(wire["kind"], "Llm");
+            assert_eq!(wire["message"], message);
+        }
+        let other = AppError::from(LlmError::HttpStatus {
+            status: 500,
+            body: "LLM 超时 HTTP 504 timeout".into(),
+        });
+        assert!(matches!(other, AppError::Llm(_)));
+    }
 
     #[test]
     fn parse_single_code() {

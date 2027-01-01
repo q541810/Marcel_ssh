@@ -1,9 +1,11 @@
 import type { UiContext, UiNode, UiValues } from '@/lib/pluginUi';
+import { isLocalHostOperation } from '@/lib/pluginHost';
 
 /** 只收集当前入口的字段。content 和 slot 所在的另一个表单各自保管输入。 */
 export function inspectView(root: UiNode) {
   const defaults: UiValues = Object.create(null);
   const contentPath = new Set<UiNode>();
+  let allowsPublish = true;
   function visit(node: UiNode) {
     switch (node.kind) {
       case 'stack':
@@ -17,6 +19,10 @@ export function inspectView(root: UiNode) {
       case 'native':
         contentPath.add(node);
         break;
+      case 'host':
+        // 与安装校验同源。含宿主私有结果的表单不能将后续回声发布给其他入口。
+        if (!isLocalHostOperation(node.operation)) allowsPublish = false;
+        break;
       case 'input':
         defaults[node.id] = node.initial ?? '';
         break;
@@ -29,7 +35,7 @@ export function inspectView(root: UiNode) {
     }
   }
   visit(root);
-  return { defaults, contentPath };
+  return { defaults, contentPath, allowsPublish };
 }
 
 export function parseResult(output: string): unknown {
@@ -41,10 +47,23 @@ export function parseResult(output: string): unknown {
   }
 }
 
-function readField(value: unknown, key: string): unknown {
+export function readField(value: unknown, key: string): unknown {
   if (!value || typeof value !== 'object') return undefined;
   // 只读 JSON 的自有数据字段。不能沿着 constructor 等名字去取原型或执行 getter。
   return Object.getOwnPropertyDescriptor(value, key)?.value;
+}
+
+/** 与后端 valid_pointer 一致，JSON Pointer 只读取自有数据属性。 */
+export function readPointer(root: unknown, path = ''): unknown {
+  if (path === '') return root;
+  if (!path.startsWith('/') || /~(?![01])/.test(path)) return undefined;
+  let value = root;
+  for (const part of path.slice(1).split('/')) {
+    const key = part.replace(/~1/g, '/').replace(/~0/g, '~');
+    if (Array.isArray(value) && !/^(?:0|[1-9]\d*)$/.test(key)) return undefined;
+    value = readField(value, key);
+  }
+  return value;
 }
 
 export function readResultPath(value: unknown, path: string): unknown {

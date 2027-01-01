@@ -1,7 +1,7 @@
 import type { MutableRefObject, RefObject } from 'react';
 import type { AgentAttachments } from '@/hooks/useAgentAttachments';
 import { isTaskBusy } from '@/lib/agentStatus';
-import { effectiveModel, findChannel, modelFullLabel, newId } from '@/lib/llmRegistry';
+import { channelApiProtocol, effectiveModel, findChannel, modelFullLabel, newId } from '@/lib/llmRegistry';
 import type { HostOperation, PluginHost } from '@/lib/pluginHost';
 import { getJobSessionLabel } from '@/lib/taskCenterLabels';
 import { validateUserInput } from '@/lib/userInput';
@@ -57,42 +57,34 @@ function progress(conversationId: string | null, sessionId: string) {
   };
 }
 
-/** 一次打开只绑定一个连接代次和一份草稿。表单和插件页面不直接拿到这些标识。 */
-export function agentPluginTargets(options: Options): AgentPluginTargets {
-  const { sessionId, connectionId, connectionEpoch, conversationId, signal, draftKey, inputRef } = options;
+/** 只有 label 可用于展示。地址、协议等同 ID 下也能更改的配置仅用于复核目标。 */
+export function pluginModelTarget(conversationId: string | null) {
+  const registry = useSettingsStore.getState().settings.llmRegistry;
+  const chosen = conversationId ? useConversationStore.getState().conversations[conversationId]?.modelId : null;
+  const model = effectiveModel(registry, chosen);
+  if (!model) return { label: '未选择模型', key: '' };
+  const channel = findChannel(registry, model.channelId);
+  const label = modelFullLabel(registry, model.id);
+  return {
+    label,
+    key: JSON.stringify([
+      model.id, model.modelName, model.channelId, channel?.baseUrl, channel?.enabled,
+      channel && channelApiProtocol(channel), label,
+    ]),
+  };
+}
+
+/** 按钮和插件主动请求共用同一套对话操作。主动请求只得到这部分，不能触碰界面草稿和消息。 */
+export function pluginConversationHost(
+  options: Pick<Options, 'sessionId' | 'connectionId' | 'conversationId' | 'signal'>,
+  checkTarget: () => void,
+  userJustSentRef?: Options['userJustSentRef'],
+) {
+  const { sessionId, connectionId, conversationId, signal } = options;
   const key = newId();
-  const text = () => useAgentDraftStore.getState().getDraft(draftKey).text;
   const task = () => progress(conversationId, sessionId).task;
 
-  function modelTarget() {
-    const registry = useSettingsStore.getState().settings.llmRegistry;
-    const chosen = conversationId ? useConversationStore.getState().conversations[conversationId]?.modelId : null;
-    const model = effectiveModel(registry, chosen);
-    if (!model) return { label: '未选择模型', key: '' };
-    const channel = findChannel(registry, model.channelId);
-    const label = modelFullLabel(registry, model.id);
-    // 修改已有渠道地址或实际请求的模型名不会换 ID，确认必须绑定到实际目标。
-    return {
-      label,
-      key: JSON.stringify([model.id, model.modelName, model.channelId, channel?.baseUrl, channel?.enabled, label]),
-    };
-  }
-
-  function checkTarget() {
-    const { activeSessionId, sessions } = useSessionStore.getState();
-    const session = sessions[sessionId];
-    const { activeConversationId, conversations, activeConversationBySession } = useConversationStore.getState();
-    const current = conversationId && conversations[conversationId];
-    if (signal.aborted || activeSessionId !== sessionId || session?.status !== 'connected' ||
-        session.configId !== connectionId || session.connectionEpoch !== connectionEpoch ||
-        activeConversationId !== conversationId || (current && (current.parentConversationId || current.archivedAt)) ||
-        (!conversationId && !!activeConversationBySession[sessionId]) ||
-        draftConversationIdFor({
-          activeConversationId, conversations, activeConversationBySession, activeSessionId, activeConfigId: connectionId,
-        }) !== conversationId) {
-      throw new Error('对话已切换或连接已断开，请从当前对话重新打开。');
-    }
-  }
+  const modelTarget = () => pluginModelTarget(conversationId);
 
   function target(operation: HostOperation) {
     const settings = useSettingsStore.getState().settings;
@@ -112,29 +104,17 @@ export function agentPluginTargets(options: Options): AgentPluginTargets {
     return parts.join(' · ');
   }
 
-  function cursor() {
-    const el = inputRef.current;
-    const value = text();
-    // 插入只用选区末端，不能借插入权限删掉选中部分。
-    return el?.value === value ? el.selectionEnd : value.length;
-  }
-
   function guard(operation: HostOperation) {
     checkTarget();
     if (operation === 'chat.send' && !conversationId) {
       throw new Error('请先新建对话，再从输入区发送。');
     }
-    const draft = ['draft.insert', 'draft.replace', 'draft.read'].includes(operation) ? text() : undefined;
-    const position = operation === 'draft.insert' ? cursor() : undefined;
     const originalTask = operation === 'task.cancel' ? task() : undefined;
     if (operation === 'task.cancel' && !originalTask) throw new Error('当前没有可停止的任务。');
     const model = operation === 'chat.send' || operation === 'model.ask' ? modelTarget().key : undefined;
     const mode = operation === 'chat.send' ? useTaskStore.getState().mode : undefined;
     return () => {
       checkTarget();
-      if ((draft !== undefined && draft !== text()) || (position !== undefined && position !== cursor())) {
-        throw new Error('草稿或插入位置已变化，请确认后重试。');
-      }
       if (originalTask && originalTask.id !== task()?.id) {
         throw new Error('原任务已结束，不会停止新的任务。');
       }
@@ -146,6 +126,84 @@ export function agentPluginTargets(options: Options): AgentPluginTargets {
 
   const actions: PluginHost['actions'] = {
     ...(conversationId ? pluginModelHostActions(conversationId) : {}),
+    'chat.send'({ input }) {
+      if (!input.trim()) throw new Error('请先填写要发送的内容。');
+      if (!conversationId) throw new Error('请先新建对话，再从输入区发送。');
+      if (conversationIsCompacting(conversationId)) throw new Error('正在压缩上下文，请稍后重试。');
+      // 把用户确认的文本作为独立消息交给原队列。拒绝或断线时也只退回队首，
+      // 不挪用正在编辑的文字、图片与技能，不为插件增加绕过审批的入口。
+      const queue = useAgentQueueStore.getState();
+      const queued = queue.enqueue({
+        conversationId, sessionId, connectionId, draft: buildDraftPayload(input, [], [], false),
+      });
+      if (!queued) throw new Error(`队列已有 ${MAX_QUEUED_MESSAGES} 条消息，请稍后再试。`);
+      if (queue.paused[conversationId]) return '已排队，需在队列中继续发送';
+      if (userJustSentRef && !task()) userJustSentRef.current = true;
+      void drainQueue(conversationId);
+      return '已提交到发送队列';
+    },
+    'task.status'() {
+      const { status, stopping, completed, total } = progress(conversationId, sessionId);
+      return JSON.stringify({ status, stopping, completed, total });
+    },
+    async 'task.cancel'() {
+      const current = task();
+      if (!current) throw new Error('当前没有可停止的任务。');
+      await useTaskStore.getState().stopTask(current.id);
+      return '已请求停止任务';
+    },
+  };
+
+  return {
+    key, actions, signal, target, guard, scopeId: conversationId ?? undefined,
+    prepare: conversationId ? preparePluginModelHost(conversationId) : undefined,
+  };
+}
+
+/** 一次打开只绑定一个连接代次和一份草稿。表单和插件页面不直接拿到这些标识。 */
+export function agentPluginTargets(options: Options): AgentPluginTargets {
+  const { sessionId, connectionId, connectionEpoch, conversationId, signal, draftKey, inputRef } = options;
+  const text = () => useAgentDraftStore.getState().getDraft(draftKey).text;
+
+  function checkTarget() {
+    const { activeSessionId, sessions } = useSessionStore.getState();
+    const session = sessions[sessionId];
+    const { activeConversationId, conversations, activeConversationBySession } = useConversationStore.getState();
+    const current = conversationId && conversations[conversationId];
+    if (signal.aborted || activeSessionId !== sessionId || session?.status !== 'connected' ||
+        session.configId !== connectionId || session.connectionEpoch !== connectionEpoch ||
+        activeConversationId !== conversationId || (current && (current.parentConversationId || current.archivedAt)) ||
+        (!conversationId && !!activeConversationBySession[sessionId]) ||
+        draftConversationIdFor({
+          activeConversationId, conversations, activeConversationBySession, activeSessionId, activeConfigId: connectionId,
+        }) !== conversationId) {
+      throw new Error('对话已切换或连接已断开，请从当前对话重新打开。');
+    }
+  }
+
+  function cursor() {
+    const el = inputRef.current;
+    const value = text();
+    // 插入只用选区末端，不能借插入权限删掉选中部分。
+    return el?.value === value ? el.selectionEnd : value.length;
+  }
+
+  const base = pluginConversationHost(options, checkTarget, options.userJustSentRef);
+  const { key } = base;
+  function guard(operation: HostOperation) {
+    const check = base.guard(operation);
+    const draft = ['draft.insert', 'draft.replace', 'draft.read'].includes(operation) ? text() : undefined;
+    const position = operation === 'draft.insert' ? cursor() : undefined;
+    return () => {
+      check();
+      if ((draft !== undefined && draft !== text()) || (position !== undefined && position !== cursor())) {
+        throw new Error('草稿或插入位置已变化，请确认后重试。');
+      }
+    };
+  }
+
+  const actions: PluginHost['actions'] = {
+    ...base.actions,
     'draft.read': text,
     'draft.insert'({ input }) {
       if (!input) throw new Error('请先填写要插入的文字。');
@@ -170,37 +228,10 @@ export function agentPluginTargets(options: Options): AgentPluginTargets {
       const selected = await options.pickAttachments(verify);
       return selected ? '请在草稿中查看附件' : '未添加附件';
     },
-    'chat.send'({ input }) {
-      if (!input.trim()) throw new Error('请先填写要发送的内容。');
-      if (!conversationId) throw new Error('请先新建对话，再从输入区发送。');
-      if (conversationIsCompacting(conversationId)) throw new Error('正在压缩上下文，请稍后重试。');
-      // 把用户确认的文本作为独立消息交给原队列。拒绝或断线时也只退回队首，
-      // 不挪用正在编辑的文字、图片与技能，不为插件增加绕过审批的入口。
-      const queue = useAgentQueueStore.getState();
-      const queued = queue.enqueue({
-        conversationId, sessionId, connectionId, draft: buildDraftPayload(input, [], [], false),
-      });
-      if (!queued) throw new Error(`队列已有 ${MAX_QUEUED_MESSAGES} 条消息，请稍后再试。`);
-      if (queue.paused[conversationId]) return '已排队，需在队列中继续发送';
-      if (!task()) options.userJustSentRef.current = true;
-      void drainQueue(conversationId);
-      return '已提交到发送队列';
-    },
-    'task.status'() {
-      const { status, stopping, completed, total } = progress(conversationId, sessionId);
-      return JSON.stringify({ status, stopping, completed, total });
-    },
-    async 'task.cancel'() {
-      const current = task();
-      if (!current) throw new Error('当前没有可停止的任务。');
-      await useTaskStore.getState().stopTask(current.id);
-      return '已请求停止任务';
-    },
   };
 
   const input: PluginHost = {
-    key, actions, signal, target, guard, scopeId: conversationId ?? undefined,
-    prepare: conversationId ? preparePluginModelHost(conversationId) : undefined,
+    ...base, actions, guard,
     preview: (op) => op === 'draft.read' ? text() : undefined,
   };
 

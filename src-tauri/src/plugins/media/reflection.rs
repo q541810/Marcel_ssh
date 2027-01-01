@@ -1,14 +1,20 @@
-//! 授权服务偶尔会把请求头误写入文件。按原始字节和 JSON 转义后的 ASCII
-//! 同步检查，既要跨网络分块，也不能为扫描而把整个文件读入内存。
+//! 授权服务偶尔会把请求头误写入文件或流式消息。按原始字节和 JSON 反转义后的
+//! ASCII 同步检查。只保留匹配位置和转义进度，不缓存已交付的内容。
 use zeroize::Zeroizing;
 
 use super::Result;
 use crate::plugins::AccountCredential;
 
-pub(super) struct EchoGuard(Option<Scan>);
+pub(in crate::plugins) struct EchoGuard(Option<Scan>);
 
 struct Scan {
     needle: Needle,
+    sequence: Sequence,
+    sse_data: Option<Box<Sequence>>,
+}
+
+#[derive(Default)]
+struct Sequence {
     raw: Cursor,
     unescaped: Cursor,
     escape: Escape,
@@ -17,7 +23,7 @@ struct Scan {
 // 令牌的最长后缀匹配表。即使文件中有大量重复前缀也只需线性扫描。
 struct Needle {
     bytes: Zeroizing<Vec<u8>>,
-    fallback: Vec<usize>,
+    fallback: Zeroizing<Vec<usize>>,
     header_len: usize,
 }
 
@@ -38,7 +44,7 @@ enum Escape {
 }
 
 impl EchoGuard {
-    pub(super) fn new(credential: Option<&AccountCredential>) -> Self {
+    pub(in crate::plugins) fn new(credential: Option<&AccountCredential>) -> Self {
         Self(credential.map(|credential| {
             let mut bytes = Zeroizing::new(Vec::new());
             let mut header_len = 0;
@@ -52,7 +58,7 @@ impl EchoGuard {
                 }
                 bytes.extend_from_slice(credential.secret.as_bytes());
             }
-            let mut fallback = vec![0; bytes.len()];
+            let mut fallback = Zeroizing::new(vec![0; bytes.len()]);
             let mut n = 0;
             for i in 1..bytes.len() {
                 while n > 0 && bytes[i] != bytes[n] {
@@ -69,9 +75,8 @@ impl EchoGuard {
                     fallback,
                     header_len,
                 },
-                raw: Cursor::default(),
-                unescaped: Cursor::default(),
-                escape: Escape::default(),
+                sequence: Sequence::default(),
+                sse_data: None,
             }
         }))
     }
@@ -80,12 +85,13 @@ impl EchoGuard {
         let Some(scan) = &mut self.0 else {
             return Ok(());
         };
-        for &byte in chunk {
-            if scan.raw.matches(&scan.needle, byte)
-                || scan
-                    .escape
-                    .feed(byte)
-                    .is_some_and(|b| scan.unescaped.matches(&scan.needle, b))
+        scan.sequence.check(&scan.needle, chunk)
+    }
+
+    pub(super) fn finish(self) -> Result<()> {
+        if let Some(scan) = self.0 {
+            if scan.sequence.raw.complete(&scan.needle)
+                || scan.sequence.unescaped.complete(&scan.needle)
             {
                 return Err(AccountCredential::reflected());
             }
@@ -93,9 +99,69 @@ impl EchoGuard {
         Ok(())
     }
 
-    pub(super) fn finish(self) -> Result<()> {
-        if let Some(scan) = self.0 {
-            if scan.raw.complete(&scan.needle) || scan.unescaped.complete(&scan.needle) {
+    pub(in crate::plugins) fn check_message(&mut self, text: &str) -> Result<()> {
+        let Some(scan) = &mut self.0 else {
+            return Ok(());
+        };
+        scan.sequence.check_text(&scan.needle, text)
+    }
+
+    pub(in crate::plugins) fn check_lines(&mut self, text: &str) -> Result<()> {
+        let Some(scan) = &mut self.0 else {
+            return Ok(());
+        };
+        for line in text.lines() {
+            scan.sequence.check_text(&scan.needle, line)?;
+            if let Some(data) = line.strip_prefix("data:") {
+                // 只在发现 SSE 数据时额外跟踪它。事件名、注释和心跳不打断数据匹配，
+                // 原文仍逐行检查并原样交付。
+                scan.sse_data
+                    .get_or_insert_with(Default::default)
+                    .check_text(&scan.needle, data.strip_prefix(' ').unwrap_or(data))?;
+            }
+        }
+        Ok(())
+    }
+}
+
+impl Sequence {
+    fn check_text(&mut self, needle: &Needle, text: &str) -> Result<()> {
+        if needle.header_len > 0 {
+            // 兼容本机服务的短占位值。文字流里的引号可能跟在日志或事件名前面，
+            // 完整独立文字也要核对，但不应仅因 data 含有字母 a 就拒绝。
+            if text.trim().as_bytes() == &needle.bytes[needle.header_len + 1..] {
+                return Err(AccountCredential::reflected());
+            }
+            if text.contains('"') {
+                self.raw.json = Some(true);
+                self.unescaped.json = Some(true);
+            }
+        }
+        if !matches!(self.escape, Escape::Plain) && text.contains('\\') {
+            // 上条消息末尾也可能只是普通文字里的反斜线。此时仍要独立检查本条
+            // 消息中的完整转义，最多额外扫描本条一次，不反复重读未闭合的引号。
+            let mut independent = Self::default();
+            independent.raw.json = Some(true);
+            independent.unescaped.json = Some(true);
+            independent.check(needle, text.as_bytes())?;
+        }
+        self.check(needle, text.as_bytes())?;
+        if (self.raw.json == Some(false) && self.raw.complete(needle))
+            || (self.unescaped.json == Some(false) && self.unescaped.complete(needle))
+        {
+            return Err(AccountCredential::reflected());
+        }
+        Ok(())
+    }
+
+    fn check(&mut self, needle: &Needle, chunk: &[u8]) -> Result<()> {
+        for &byte in chunk {
+            if self.raw.matches(needle, byte)
+                || self
+                    .escape
+                    .feed(byte)
+                    .is_some_and(|b| self.unescaped.matches(needle, b))
+            {
                 return Err(AccountCredential::reflected());
             }
         }
@@ -167,6 +233,9 @@ impl Escape {
             }
             Self::Unicode(value, n) => {
                 let Some(digit) = (byte as char).to_digit(16) else {
+                    if byte == b'\\' {
+                        *self = Self::Slash;
+                    }
                     return Some(0);
                 };
                 let value = (value << 4) | digit as u16;

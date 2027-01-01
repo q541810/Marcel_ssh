@@ -31,6 +31,9 @@ use crate::llm::provider::{LlmMessage, ToolCall};
 use crate::llm::streaming::{AttemptUsage, StreamEvent};
 use crate::AppState;
 
+#[path = "forward_stream.rs"]
+mod forward_stream;
+
 // —— LLM delta 微批（`request_round_reply` 的 forwarder 用）───────────────
 // 模型输出快时每个几字节的 delta 一次 emit，是每秒上百次的 IPC/序列化开销；
 // 同类连续 delta 攒一个窗口合成一条。批次首片立即发保首字上屏；异类 delta /
@@ -69,6 +72,10 @@ fn emit_transformed_reply(reply: &LlmMessage, mut send: impl FnMut(StreamEvent))
             text: reply.content.clone(),
         });
     }
+    emit_transformed_tools(reply, send);
+}
+
+fn emit_transformed_tools(reply: &LlmMessage, mut send: impl FnMut(StreamEvent)) {
     if reply.finish_reason.as_deref() == Some("length") {
         return;
     }
@@ -463,6 +470,23 @@ pub(super) async fn request_round_reply(
         return RoundOutcome::Stop(LoopOutcome::Cancelled);
     }
     projection.ensure_plan(|visible| build_plan_context(state, task_id, visible));
+    let policy = match Box::pin(projection.model_request(
+        hooks,
+        tools,
+        agent_settings.context_window,
+        llm_manager.config(),
+        workflow.retry_policy(),
+        cancel_rx,
+    ))
+    .await
+    {
+        Ok(policy) => policy,
+        Err(outcome) => return RoundOutcome::Stop(outcome),
+    };
+    let stream = match Box::pin(hooks.reply_stream(cancel_rx)).await {
+        Ok(stream) => stream,
+        Err(outcome) => return RoundOutcome::Stop(outcome),
+    };
 
     // 这一轮请求的上下文构成估算（system / 工具 schema / 对话消息）。
     // 只用于界面展示「上下文都花在哪了」，不参与任何压缩判定；取在发请求
@@ -470,89 +494,23 @@ pub(super) async fn request_round_reply(
     let breakdown = crate::agent::context::meter::context_breakdown(projection.messages(), tools);
 
     // 1. Call LLM (streaming) — with cancellation support
-    let (tx, mut rx) = mpsc::unbounded_channel::<StreamEvent>();
-    let app_fwd = app.clone();
-    let evn = event_name.to_string();
-    // 开启工具改写后，模型刚提出的参数还未通过本轮决策。只给占位，
-    // 避免交互控件先展示最终不会采用的内容，整段回复加工后的重放同理。
-    let visible = if hooks.plans_tools() {
-        std::sync::Arc::default()
-    } else {
-        tools.names()
-    };
+    let (tx, rx) = mpsc::unbounded_channel::<StreamEvent>();
+    let (interrupt, interrupted) = tokio::sync::oneshot::channel();
+    let streaming = stream.is_some();
     let defer_reply = hooks.transforms_reply();
-    let forwarder = tokio::spawn(async move {
-        let mut started = HashMap::new();
-        let mut attempts = AttemptUsage::default();
-        // 跨片状态必须活到整条流结束（标签字面量会被分片切开，见
-        // `thinking_filter`）。`filtered` 已经是「可上屏正文」——
-        // 思维内容与待定的标签前缀都不会出现在里面。
-        let mut thinking_filter = ThinkingFilterState::default();
-        // delta 微批：模型输出快时每个几字节的 delta 一次 emit，是每秒上百次
-        // 的 IPC/序列化开销。同类连续 delta 攒一个窗口合成一条事件；批次首片
-        // 立即发保首字上屏，异类 delta / 非 delta 事件（工具边界、Usage、Done、
-        // 错误）先 flush 再发——顺序语义不变，前端只是少收几条拼接等价的事件。
-        let mut pending: Option<PendingDelta> = None;
-        let mut batch_deadline: Option<tokio::time::Instant> = None;
-        loop {
-            tokio::select! {
-                ev = rx.recv() => {
-                    if let Some(event) = &ev {
-                        attempts.observe(event);
-                        if defer_reply && defer_stream_event(event) {
-                            continue;
-                        }
-                        if !forward_tool_preview(event, &visible, &mut started) {
-                            continue;
-                        }
-                    }
-                    match ev {
-                        None => break,
-                        Some(StreamEvent::TextDelta { ref text }) => {
-                            let filtered = filter_thinking_tags(text, &mut thinking_filter);
-                            if !filtered.is_empty() {
-                                pending = push_delta(&app_fwd, &evn, pending, PendingDelta::Text(filtered), &mut batch_deadline);
-                            }
-                        }
-                        Some(StreamEvent::ThinkingDelta { text }) => {
-                            pending = push_delta(&app_fwd, &evn, pending, PendingDelta::Thinking(text), &mut batch_deadline);
-                        }
-                        Some(StreamEvent::ToolCallDelta { id, arguments_delta }) => {
-                            pending = push_delta(&app_fwd, &evn, pending, PendingDelta::ToolArguments { id, arguments: arguments_delta }, &mut batch_deadline);
-                        }
-                        // 原始用量已由 attempts 收集，界面只接收写库后的 ContextUsage。
-                        // provider 的错误只代表这次请求（可能还会重试），不等于任务终态。
-                        Some(StreamEvent::Usage { .. } | StreamEvent::Error { .. } | StreamEvent::Done | StreamEvent::Cancelled
-                            | StreamEvent::AwaitingParent { .. }) => {
-                            flush_delta_batch(&app_fwd, &evn, pending.take(), &mut batch_deadline);
-                        }
-                        Some(other) => {
-                            flush_delta_batch(&app_fwd, &evn, pending.take(), &mut batch_deadline);
-                            // 流中途断线重试：上一次尝试已半截丢弃，其思维标签的
-                            // 半解析状态不能带进重发的那次。
-                            if matches!(other, StreamEvent::Retrying { discard_partial: true, .. }) {
-                                thinking_filter = ThinkingFilterState::default();
-                            }
-                            emit_event(&app_fwd, &evn, other);
-                        }
-                    }
-                }
-                // 窗口到期：把攒下的同类 delta 合成一条发出（不吞尾）
-                _ = delta_batch_deadline_wait(batch_deadline) => {
-                    flush_delta_batch(&app_fwd, &evn, pending.take(), &mut batch_deadline);
-                }
-            }
-        }
-        // 流结束（通道关闭 = 回合收尾）：先交出批里的尾货，再走思维过滤器收尾。
-        flush_delta_batch(&app_fwd, &evn, pending.take(), &mut batch_deadline);
-        // 流收尾：补发仍待定的尾巴（只可能是标签字面量的半截，例如整条流
-        // 以 `<` 结尾）。吞掉它就等于悄悄改了模型的可见输出。
-        let tail = thinking_filter.take_pending();
-        if !tail.is_empty() {
-            emit_event(&app_fwd, &evn, StreamEvent::TextDelta { text: tail });
-        }
-        attempts
-    });
+    let forward = forward_stream::Forward {
+        app: app.clone(),
+        event_name: event_name.to_string(),
+        visible: if hooks.plans_tools() {
+            Default::default()
+        } else {
+            tools.names()
+        },
+        defer_reply,
+        stream,
+        cancel: cancel_rx.clone(),
+    };
+    let forwarder = tokio::spawn(forward.run(rx, interrupt));
 
     let mut invalidated_provider_outputs = Vec::new();
     let routed = model_routing.is_some();
@@ -565,21 +523,28 @@ pub(super) async fn request_round_reply(
         &tx,
         Some(&mut cancel_rx),
         &mut invalidated_provider_outputs,
-        workflow.retry_policy(),
+        policy.policy(),
         routing
             .as_mut()
             .map(|round| round as &mut dyn crate::llm::manager::ModelRoute),
     );
     // 撤权时仍执行下面的清理、用量记账与回程票失效处理。
     let guarded = super::model_routing::guard(service, request);
-    let result = Box::pin(hooks.guard_controls(guarded))
-        .await
-        .unwrap_or_else(|reason| Err(AppError::Agent(reason)));
+    let result = tokio::select! {
+        biased;
+        _ = interrupted, if streaming => Err(AppError::Agent("流式处理未完成，已中止请求".into())),
+        result = Box::pin(hooks.guard_controls(guarded)) => result.unwrap_or_else(|reason| Err(AppError::Agent(reason))),
+    };
     drop(projection);
     drop(tx);
-    let attempts = forwarder.await.unwrap_or_else(|err| {
+    let (attempts, stream) = forwarder.await.unwrap_or_else(|err| {
         log::warn!("LLM 流事件转发异常，未能收集本轮用量: {}", err);
-        AttemptUsage::default()
+        let stream = if streaming {
+            Err(LoopOutcome::failed("流式处理异常，已停止交付".into()))
+        } else {
+            Ok(None)
+        };
+        (AttemptUsage::default(), stream)
     });
 
     // 回程票一旦被服务端拒绝就是已作废事实，无论本轮最终成功、失败还是取消，
@@ -627,8 +592,28 @@ pub(super) async fn request_round_reply(
         }
     }
 
+    let stream = match stream {
+        Ok(stream) => stream,
+        Err(outcome) => return RoundOutcome::Stop(outcome),
+    };
     match result {
         Ok(mut msg) => {
+            if let Some(stream) = stream {
+                let send = |text| {
+                    if !defer_reply {
+                        emit_event(app, event_name, StreamEvent::TextDelta { text });
+                    }
+                };
+                if let Err(outcome) = Box::pin(stream.finish(&mut msg, cancel_rx, send)).await {
+                    return RoundOutcome::Stop(outcome);
+                }
+                if *cancel_rx.borrow() || is_task_cancelled(state, task_id) {
+                    return RoundOutcome::Stop(LoopOutcome::Cancelled);
+                }
+                if !defer_reply {
+                    emit_transformed_tools(&msg, |event| emit_event(app, event_name, event));
+                }
+            }
             if defer_reply {
                 if let Err(outcome) = Box::pin(hooks.transform_reply(&mut msg, cancel_rx)).await {
                     return RoundOutcome::Stop(outcome);
@@ -647,6 +632,7 @@ pub(super) async fn request_round_reply(
             {
                 return RoundOutcome::Stop(LoopOutcome::model_failed(
                     "模型未返回可用正文或工具调用，可能已计费，未自动重发".into(),
+                    false,
                 ));
             }
             *overflow_retries = 0;
@@ -657,9 +643,11 @@ pub(super) async fn request_round_reply(
                 log::info!("Agent task {} cancelled during LLM call", task_id);
                 return RoundOutcome::Stop(LoopOutcome::Cancelled);
             }
+            let timed_out = matches!(e, AppError::LlmTimeout(_));
             let err_msg = e.to_string();
             // 上下文超限恢复（对齐 DSH request-error 恢复）：压缩一次后重试该轮
-            if routing.as_ref().is_none_or(|round| round.context_rejected)
+            if !timed_out
+                && routing.as_ref().is_none_or(|round| round.context_rejected)
                 && crate::agent::context::is_context_overflow_error(&err_msg)
                 && *overflow_retries < crate::agent::context::DEFAULT_MAX_OVERFLOW_RETRIES
             {
@@ -715,7 +703,7 @@ pub(super) async fn request_round_reply(
                     return RoundOutcome::Stop(LoopOutcome::Cancelled);
                 }
             }
-            RoundOutcome::Stop(LoopOutcome::model_failed(err_msg))
+            RoundOutcome::Stop(LoopOutcome::model_failed(err_msg, timed_out))
         }
     }
 }

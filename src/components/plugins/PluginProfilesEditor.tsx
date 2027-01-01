@@ -1,5 +1,5 @@
-import { useState } from 'react';
-import { AlertTriangle, Check, Plus, X } from 'lucide-react';
+import { useLayoutEffect, useRef, useState } from 'react';
+import { AlertTriangle, ArrowDown, ArrowUp, Check, Plus, X } from 'lucide-react';
 import Button from '@/components/ui/Button';
 import type { PluginControls } from '@/components/settings/PluginDialog';
 import { PluginAccessSummary } from '@/components/settings/PluginModelDisclosure';
@@ -11,7 +11,7 @@ import {
 import { modelFullLabel } from '@/lib/llmRegistry';
 import {
   canParticipate, profileIssue, profileKinds, profileModelIssue, saveProfile,
-  type ProfileCatalog, type ProfileChange, type ProfileDraft, type ProfileMember,
+  type ProfileCatalog, type ProfileChange, type ProfileDraft,
 } from '@/lib/pluginProfiles';
 
 function describePlugin({ manifest, grants }: InstalledPlugin) {
@@ -60,18 +60,49 @@ export function PluginProfilesEditor({
   Picker, draft, onChange, catalog, inUse, busy, onSubmit, onCancel,
 }: EditorProps) {
   const [removing, setRemoving] = useState(false);
+  const moved = useRef<{ button: HTMLButtonElement; focused: boolean } | null>(null);
+  useLayoutEffect(() => {
+    if (!moved.current) return;
+    const { button, focused } = moved.current;
+    moved.current = null;
+    // 键盘移到首尾时原方向会禁用，焦点留在同一成员可用的方向上。
+    const target = button.disabled
+      ? button.parentElement?.querySelector<HTMLButtonElement>('[data-shift]:enabled')
+      : button;
+    if (focused) target?.focus({ preventScroll: true });
+    target?.scrollIntoView({ block: 'nearest' });
+  }, [draft.plugins]);
   const current = catalog.plugins.filter(canParticipate);
-  const active = current.filter((p) => draft.plugins.some((m) =>
-    m.id === p.manifest.id && m.revision === p.revision));
-  const invalid = draft.plugins.filter((m) => !active.some((p) => p.manifest.id === m.id));
+  const byId = new Map(current.map((plugin) => [plugin.manifest.id, plugin]));
+  const active = draft.plugins.flatMap((member) => {
+    const plugin = byId.get(member.id);
+    return plugin && plugin.revision === member.revision ? [plugin] : [];
+  });
+  const selectedIds = new Set(active.map((plugin) => plugin.manifest.id));
+  const invalid = draft.plugins.filter((member) => !selectedIds.has(member.id));
+  const ordered = [...active, ...current.filter((p) => !selectedIds.has(p.manifest.id))];
   const providers = draft.providers.filter(({ kind, pluginId }) => profileKinds.includes(kind) &&
     (pluginId || active.some((plugin) => canProvide(plugin, kind))));
   const issue = profileIssue(draft, catalog);
   const update = (next: Partial<ProfileDraft>) => onChange({ ...draft, ...next });
   const pick = (id: string, add?: InstalledPlugin) => {
-    const plugins: ProfileMember[] = draft.plugins.filter((p) => p.id !== id);
-    if (add) plugins.push({ id, name: add.manifest.name, revision: add.revision });
+    const plugins = [...draft.plugins];
+    const index = plugins.findIndex((p) => p.id === id);
+    if (add) {
+      // 明确重选失效成员后留在原位，新成员放在末尾。
+      plugins[index < 0 ? plugins.length : index] = { id, name: add.manifest.name, revision: add.revision };
+    } else if (index >= 0) plugins.splice(index, 1);
     // 服务仍保留原目标。只有用户明确切换后，才把内置或其他插件写入组合。
+    update({ plugins });
+  };
+  const move = (index: number, delta: -1 | 1, button: HTMLButtonElement) => {
+    const next = active[index + delta];
+    if (busy || !next) return;
+    const plugins = [...draft.plugins];
+    const from = plugins.findIndex((p) => p.id === active[index].manifest.id);
+    const to = plugins.findIndex((p) => p.id === next.manifest.id);
+    [plugins[from], plugins[to]] = [plugins[to], plugins[from]];
+    moved.current = { button, focused: document.activeElement === button };
     update({ plugins });
   };
   const modelOptions = catalog.registry.models.map(({ id }) => {
@@ -142,24 +173,44 @@ export function PluginProfilesEditor({
         {!current.length && <p className="mt-2 rounded-lg bg-fill-soft p-3 text-meta text-fg-secondary">
           暂无可用的 Agent 插件。可到设置里的「本机插件」安装并授权。
         </p>}
+        {active.length > 1 && <>
+          <p className="mt-2 text-meta text-fg-secondary">同一事件按下方编号处理。用箭头调整顺序，保存后从新任务开始生效。</p>
+          <p aria-live="polite" className="sr-only">处理顺序 · {active.map((p) => p.manifest.name).join('、')}</p>
+        </>}
         <div className="mt-2 divide-y divide-edge-subtle">
-          {current.map((plugin) => {
-            const selected = active.includes(plugin);
+          {ordered.map((plugin, index) => {
+            const selected = index < active.length;
             const { name, id } = plugin.manifest;
             return (
               <div key={id}>
-                <button type="button" className="pressable focus-ring flex w-full items-center gap-3 rounded-lg p-2 text-left hover:bg-fill-soft active:bg-fill disabled:opacity-50"
-                  role="checkbox" aria-label={name + ' · ' + id} aria-checked={selected} disabled={busy}
-                  onClick={() => pick(id, selected ? undefined : plugin)}>
-                  <span className="min-w-0 flex-1">
-                    <bdi className="block font-medium">{name}</bdi>
-                    <bdi className="block text-meta text-fg-secondary">{id} · {plugin.manifest.version}</bdi>
-                    <span className="mt-1 block text-meta text-fg-secondary">{describePlugin(plugin)}</span>
-                  </span>
-                  {selected
-                    ? <Check size={17} aria-hidden className="shrink-0 text-indigo-400" />
-                    : <Plus size={17} aria-hidden className="shrink-0 text-fg-tertiary" />}
-                </button>
+                <div className="flex items-center gap-1">
+                  <button type="button" className="pressable focus-ring flex min-w-0 flex-1 items-center gap-2 rounded-lg p-2 text-left hover:bg-fill-soft active:bg-fill disabled:opacity-50"
+                    role="checkbox" aria-label={name + ' · ' + id} aria-checked={selected} disabled={busy}
+                    onClick={() => pick(id, selected ? undefined : plugin)}>
+                    <span className="min-w-0 flex-1">
+                      <span className="block font-medium">
+                        {selected && active.length > 1 && <span className="mr-1.5 tabular-nums text-indigo-400">{index + 1}.</span>}
+                        <bdi>{name}</bdi>
+                      </span>
+                      <bdi className="block text-meta text-fg-secondary">{id} · {plugin.manifest.version}</bdi>
+                      <span className="mt-1 block text-meta text-fg-secondary">{describePlugin(plugin)}</span>
+                    </span>
+                    {selected
+                      ? <Check size={17} aria-hidden className="shrink-0 text-indigo-400" />
+                      : <Plus size={17} aria-hidden className="shrink-0 text-fg-tertiary" />}
+                  </button>
+                  {selected && active.length > 1 && ([-1, 1] as const).map((delta) => {
+                    const Icon = delta < 0 ? ArrowUp : ArrowDown;
+                    const label = delta < 0 ? '上移' : '下移';
+                    return (
+                      <button type="button" key={delta} data-shift={delta} aria-label={label + ' ' + name + ' · ' + id} title={label}
+                        className="pressable focus-ring grid size-10 shrink-0 place-items-center rounded-lg text-fg-secondary enabled:hover:bg-fill-soft enabled:active:bg-fill disabled:text-fg-disabled"
+                        disabled={busy || !active[index + delta]} onClick={(event) => move(index, delta, event.currentTarget)}>
+                        <Icon size={16} aria-hidden />
+                      </button>
+                    );
+                  })}
+                </div>
                 {selected && <PluginDetail plugin={plugin} />}
               </div>
             );

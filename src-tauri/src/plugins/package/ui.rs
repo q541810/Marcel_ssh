@@ -66,8 +66,10 @@ static HOST_OPERATIONS: LazyLock<HashMap<String, HostOperation>> = LazyLock::new
     .expect("内置插件宿主操作目录格式有误")
 });
 
-pub(super) fn known_host_operation(operation: &str) -> bool {
-    HOST_OPERATIONS.contains_key(operation)
+pub(super) fn host_operation_target(operation: &str) -> Option<&'static str> {
+    HOST_OPERATIONS
+        .get(operation)
+        .map(|spec| spec.target.as_str())
 }
 
 pub(super) fn known_native_part(slot: &str, id: &str) -> bool {
@@ -365,6 +367,20 @@ impl UiContribution {
         ) {
             return Err(invalid("此界面位置不支持指定的添加、包裹或替换方式"));
         }
+        if self.slot == "agent.card" {
+            if !self.key.as_deref().is_some_and(identifier) {
+                return Err(invalid("会话卡片须以 key 声明本插件的卡片类型"));
+            }
+            if manifest
+                .services
+                .as_ref()
+                .is_none_or(|s| s.tools.is_empty() && s.catalog.is_none())
+            {
+                return Err(invalid(
+                    "会话卡片须由本插件的工具返回，请先声明工具或动态目录",
+                ));
+            }
+        }
         if let Some(key) = &self.key {
             if !keyed || !label(key) || !self.valid_key(key) {
                 return Err(invalid(
@@ -446,6 +462,17 @@ impl UiWebPage {
 }
 
 impl Manifest {
+    pub(super) fn needs_ui_28(&self) -> bool {
+        self.needs_ui_since("2.8")
+            || self.ui.iter().any(|entry| {
+                entry
+                    .inline
+                    .iter()
+                    .chain(&entry.view)
+                    .any(ui_nodes::needs_28)
+            })
+    }
+
     fn needs_ui_27_theme_or_state(&self) -> bool {
         self.ui.iter().any(|entry| {
             entry.theme.is_some() || entry.icon.is_some() || entry.states().next().is_some()

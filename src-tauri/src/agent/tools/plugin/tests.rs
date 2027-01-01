@@ -116,6 +116,79 @@ fn approval_only_discloses_query_names_for_granted_routes() {
 }
 
 #[test]
+fn approval_keeps_only_requests_granted_to_this_tool_revision_not_providers() {
+    let mut item = installed();
+    item.manifest.api = "^2.8".into();
+    item.manifest.services.as_mut().unwrap().host_operations =
+        vec!["model.ask".into(), "memory.add".into()];
+    item.manifest
+        .permissions
+        .optional
+        .extend(["invoke:model.ask".into(), "invoke:memory.add".into()]);
+    item.grants.push("invoke:model.ask".into());
+    item.grants.push("provider:imageGeneration".into());
+    item.manifest.check_grants(&item.grants).unwrap();
+    let before = PluginAccess::from(&item);
+    item.grants.push("invoke:memory.add".into());
+    assert_eq!(
+        before.approval_metadata("lookup", "查数据")["serviceRequests"],
+        json!(["model.ask"])
+    );
+    let provider =
+        PluginAccess::provider(&[item], &binding(), ProviderKind::ImageGeneration).unwrap();
+    assert!(provider
+        .approval_metadata("imageGeneration", "生成图片")
+        .get("serviceRequests")
+        .is_none());
+}
+
+#[test]
+fn routing_scope_and_file_destination_are_bound_to_the_approved_snapshot() {
+    let mut item = installed();
+    let routes = &mut item.manifest.services.as_mut().unwrap().routes;
+    routes[0].path_keys = Some(vec!["project".into(), "region".into()]);
+    routes[0].header_keys = Some(vec!["X-Request-Id".into()]);
+    routes[0].body_format = Some("form".into());
+    routes[0].cookies = Some(true);
+    routes[1].stream = Some("websocket".into());
+    let access = PluginAccess::from(&item);
+    item.grants.push("network:extra".into());
+    let snapshot = access.approval_metadata("lookup", "查数据");
+    assert_eq!(
+        snapshot["routes"],
+        json!([{
+            "method":"POST","endpoint":"https://example.com/quota","useAccount":true,
+            "pathKeys":["project","region"], "headerKeys":["X-Request-Id"],
+            "bodyFormat":"form","cookies":true
+        }])
+    );
+    let updated = PluginAccess::from(&item);
+    let snapshot = updated.approval_metadata("lookup", "查数据");
+    assert_eq!(snapshot["routes"][1]["stream"], "websocket");
+    assert_eq!(
+        updated.routes[1].file_destination(),
+        ("https://example.com/extra", true, false)
+    );
+}
+
+#[test]
+fn get_can_send_file_data_through_paths_and_headers_but_not_via_plain_http_stream() {
+    let mut item = installed();
+    item.grants.push("network:extra".into());
+    for (path, headers) in [(true, false), (false, true), (false, false)] {
+        let route = &mut item.manifest.services.as_mut().unwrap().routes[1];
+        route.path_keys = path.then(|| vec!["page".into()]);
+        route.header_keys = headers.then(|| vec!["X-Request-Id".into()]);
+        route.stream = Some("http".into());
+        let access = PluginAccess::from(&item);
+        assert_eq!(
+            access.routes[1].file_destination(),
+            ("https://example.com/extra", false, path || headers)
+        );
+    }
+}
+
+#[test]
 fn only_granted_tools_are_visible_and_arguments_are_checked_before_approval() {
     let tmp = tempfile::tempdir().unwrap();
     let host = PluginManager::new(tmp.path());
@@ -371,20 +444,30 @@ async fn guest_output_cannot_inject_host_actions_paths_or_metadata() {
             files: vec![],
             receipt: None,
         };
-        assert!(
-            output::deliver(&host, response, "宿主标题", std::future::ready(Ok(())))
-                .await
-                .is_err()
-        );
+        assert!(output::deliver(
+            &host,
+            response,
+            "宿主标题",
+            None,
+            std::future::ready(Ok(()))
+        )
+        .await
+        .is_err());
     }
     let response = ExtensionOutput {
         result: json!({"text":"正常\n回复"}),
         files: vec![],
         receipt: None,
     };
-    let result = output::deliver(&host, response, "宿主标题", std::future::ready(Ok(())))
-        .await
-        .unwrap();
+    let result = output::deliver(
+        &host,
+        response,
+        "宿主标题",
+        None,
+        std::future::ready(Ok(())),
+    )
+    .await
+    .unwrap();
     assert!(result.success);
     assert_eq!(result.summary, "宿主标题");
     assert_eq!(result.output, "正常\n回复");

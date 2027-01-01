@@ -4,7 +4,7 @@ use reqwest::Client;
 use serde::Deserialize;
 use std::time::Duration;
 
-use crate::agent::tools::deepseek_api;
+use crate::agent::tools::deepseek_api::{self, RequestPolicy};
 use crate::agent::tools::web_result::truncate_error_body as truncate_err;
 use crate::config::settings::{CustomSearchApi, SearchApiProtocol, WebSearchApiProvider};
 use crate::error::AppError;
@@ -45,6 +45,16 @@ pub async fn search(
     query: &str,
     max_results: usize,
 ) -> Result<SearchOutcome, AppError> {
+    search_with(RequestPolicy::Agent, target, api_key, query, max_results).await
+}
+
+pub(super) async fn search_with(
+    policy: RequestPolicy,
+    target: &ApiSearchTarget,
+    api_key: &str,
+    query: &str,
+    max_results: usize,
+) -> Result<SearchOutcome, AppError> {
     if requires_api_key(target.provider) && api_key.trim().is_empty() {
         return Err(AppError::Agent(
             "search API key is not configured; set it in Settings → Agent tools".into(),
@@ -54,6 +64,7 @@ pub async fn search(
     match target.provider {
         WebSearchApiProvider::Brave => {
             search_brave(
+                policy,
                 BRAVE_URL,
                 "api:brave",
                 "Brave search",
@@ -65,6 +76,7 @@ pub async fn search(
         }
         WebSearchApiProvider::Tavily => {
             search_tavily(
+                policy,
                 TAVILY_URL,
                 "api:tavily",
                 "Tavily search",
@@ -75,10 +87,11 @@ pub async fn search(
             .await
         }
         WebSearchApiProvider::Deepseek => {
-            search_deepseek(None, "api:deepseek", api_key, query, max_results).await
+            search_deepseek(policy, None, "api:deepseek", api_key, query, max_results).await
         }
         WebSearchApiProvider::Keenable => {
             search_keenable(
+                policy,
                 KEENABLE_URL,
                 KEENABLE_PUBLIC_URL,
                 api_key,
@@ -92,13 +105,13 @@ pub async fn search(
             let (label, who) = ("api:custom", "custom search API");
             match target.custom.protocol {
                 SearchApiProtocol::Brave => {
-                    search_brave(&url, label, who, api_key, query, max_results).await
+                    search_brave(policy, &url, label, who, api_key, query, max_results).await
                 }
                 SearchApiProtocol::Tavily => {
-                    search_tavily(&url, label, who, api_key, query, max_results).await
+                    search_tavily(policy, &url, label, who, api_key, query, max_results).await
                 }
                 SearchApiProtocol::Deepseek => {
-                    search_deepseek(Some(&url), label, api_key, query, max_results).await
+                    search_deepseek(policy, Some(&url), label, api_key, query, max_results).await
                 }
             }
         }
@@ -110,9 +123,9 @@ pub(crate) fn validate_custom_url(raw: &str) -> Result<String, AppError> {
     deepseek_api::validate_endpoint_url(raw, "custom search API")
 }
 
-fn http_client() -> Result<Client, AppError> {
-    Client::builder()
-        .timeout(Duration::from_secs(TIMEOUT_SECS))
+fn http_client(policy: RequestPolicy) -> Result<Client, AppError> {
+    policy
+        .client(Duration::from_secs(TIMEOUT_SECS))
         .build()
         .map_err(|e| AppError::Agent(format!("failed to create HTTP client: {}", e)))
 }
@@ -120,6 +133,7 @@ fn http_client() -> Result<Client, AppError> {
 /// Brave Search protocol: `GET <url>?q=&count=`, key in `X-Subscription-Token`,
 /// hits under `web.results[]`.
 async fn search_brave(
+    policy: RequestPolicy,
     url: &str,
     provider: &'static str,
     who: &str,
@@ -144,7 +158,7 @@ async fn search_brave(
         description: Option<String>,
     }
 
-    let client = http_client()?;
+    let client = http_client(policy)?;
 
     let count = max_results.clamp(1, 20);
     let mut request = client
@@ -160,10 +174,7 @@ async fn search_brave(
         .map_err(|e| AppError::Agent(format!("{} request failed: {}", who, e)))?;
 
     let status = resp.status();
-    let body = resp
-        .text()
-        .await
-        .map_err(|e| AppError::Agent(format!("failed to read {} response: {}", who, e)))?;
+    let body = policy.response_text(resp, who).await?;
 
     if !status.is_success() {
         return Err(AppError::Agent(format!(
@@ -201,6 +212,7 @@ async fn search_brave(
 /// accepts `X-Tavily-Access-Mode: keyless` (free, rate-limited). Self-hosted
 /// endpoints never get that header.
 async fn search_tavily(
+    policy: RequestPolicy,
     url: &str,
     provider: &'static str,
     who: &str,
@@ -220,7 +232,7 @@ async fn search_tavily(
         content: Option<String>,
     }
 
-    let client = http_client()?;
+    let client = http_client(policy)?;
     let keyless = api_key.trim().is_empty();
 
     let mut payload = serde_json::json!({
@@ -247,10 +259,7 @@ async fn search_tavily(
         .map_err(|e| AppError::Agent(format!("{} request failed: {}", who, e)))?;
 
     let status = resp.status();
-    let body = resp
-        .text()
-        .await
-        .map_err(|e| AppError::Agent(format!("failed to read {} response: {}", who, e)))?;
+    let body = policy.response_text(resp, who).await?;
 
     if !status.is_success() {
         return Err(AppError::Agent(format!(
@@ -285,6 +294,7 @@ async fn search_tavily(
 /// Without a key it switches to the public route (a different path) and identifies
 /// the app with `X-Keenable-Title` instead — free, but rate-limited per IP.
 async fn search_keenable(
+    policy: RequestPolicy,
     url: &str,
     public_url: &str,
     api_key: &str,
@@ -304,7 +314,7 @@ async fn search_keenable(
     }
 
     let who = "Keenable search";
-    let client = http_client()?;
+    let client = http_client(policy)?;
     let keyless = api_key.trim().is_empty();
     let payload = serde_json::json!({
         "query": query,
@@ -338,10 +348,7 @@ async fn search_keenable(
         };
         return Err(AppError::Agent(format!("{who} HTTP {status}：{hint}")));
     }
-    let body = resp
-        .text()
-        .await
-        .map_err(|e| AppError::Agent(format!("failed to read {} response: {}", who, e)))?;
+    let body = policy.response_text(resp, who).await?;
 
     if !status.is_success() {
         return Err(AppError::Agent(format!(
@@ -406,6 +413,7 @@ struct DeepseekItem {
 /// speaks the same protocol (no vendor-specific hints, optional key, and no 128-char
 /// query cap — that limit is the official service's, not the protocol's).
 async fn search_deepseek(
+    policy: RequestPolicy,
     custom_url: Option<&str>,
     provider: &'static str,
     api_key: &str,
@@ -419,13 +427,16 @@ async fn search_deepseek(
         "count": max_results.clamp(1, DEEPSEEK_MAX_COUNT),
     });
     let timeout = Duration::from_secs(TIMEOUT_SECS);
-    let body = match custom_url {
-        None => deepseek_api::post_json("search", api_key, &payload, timeout).await?,
-        Some(url) => {
-            deepseek_api::post_json_custom(url, "custom search API", api_key, &payload, timeout)
-                .await?
-        }
-    };
+    let body = policy
+        .post(
+            custom_url,
+            "search",
+            "custom search API",
+            api_key,
+            &payload,
+            timeout,
+        )
+        .await?;
 
     Ok(SearchOutcome {
         provider,
@@ -611,9 +622,17 @@ Connection: close
     async fn api_tavily_mode_without_key_uses_keyless() {
         let body = r#"{"results":[]}"#;
         let (url, seen) = serve_once(200, body);
-        let outcome = search_tavily(&url, "api:tavily", "Tavily search", "", "q", 5)
-            .await
-            .expect("keyless answer");
+        let outcome = search_tavily(
+            RequestPolicy::Agent,
+            &url,
+            "api:tavily",
+            "Tavily search",
+            "",
+            "q",
+            5,
+        )
+        .await
+        .expect("keyless answer");
         assert_eq!(outcome.provider, "api:tavily");
         let request = seen.lock().unwrap().clone();
         assert!(
@@ -641,9 +660,17 @@ Connection: close
     async fn tavily_without_key_sends_keyless_header() {
         let body = r#"{"results":[{"title":"T","url":"https://t.example","content":"page text"}]}"#;
         let (url, seen) = serve_once(200, body);
-        let outcome = search_tavily(&url, "api:tavily", "Tavily search", "", "q", 5)
-            .await
-            .expect("keyless answer");
+        let outcome = search_tavily(
+            RequestPolicy::Agent,
+            &url,
+            "api:tavily",
+            "Tavily search",
+            "",
+            "q",
+            5,
+        )
+        .await
+        .expect("keyless answer");
         assert_eq!(outcome.provider, "api:tavily");
         assert_eq!(outcome.results.len(), 1);
         assert_eq!(outcome.results[0].snippet, "page text");
@@ -661,9 +688,17 @@ Connection: close
     async fn tavily_with_a_key_does_not_use_keyless_mode() {
         let body = r#"{"results":[]}"#;
         let (url, seen) = serve_once(200, body);
-        let _ = search_tavily(&url, "api:tavily", "Tavily search", " tv-key ", "q", 5)
-            .await
-            .expect("keyed answer");
+        let _ = search_tavily(
+            RequestPolicy::Agent,
+            &url,
+            "api:tavily",
+            "Tavily search",
+            " tv-key ",
+            "q",
+            5,
+        )
+        .await
+        .expect("keyed answer");
         let request = seen.lock().unwrap().clone();
         let lower = request.to_ascii_lowercase();
         assert!(
@@ -679,9 +714,16 @@ Connection: close
         let (public_url, seen) = serve_once_at("/v1/search/public", 200, body);
         // The keyed URL is a dead port: if the code took that branch the call would
         // fail instead of answering, so the outcome proves which route was used.
-        let outcome = search_keenable("http://127.0.0.1:1/v1/search", &public_url, "", "q", 5)
-            .await
-            .expect("keyless answer");
+        let outcome = search_keenable(
+            RequestPolicy::Agent,
+            "http://127.0.0.1:1/v1/search",
+            &public_url,
+            "",
+            "q",
+            5,
+        )
+        .await
+        .expect("keyless answer");
         assert_eq!(outcome.provider, "api:keenable");
         assert_eq!(outcome.results.len(), 1);
         let request = seen.lock().unwrap().clone();
@@ -699,6 +741,7 @@ Connection: close
         let body = r#"{"query":"q","results":[{"title":"K","url":"https://k.example","description":"","snippet":"page text"},{"title":"","url":"https://skip.example","snippet":"x"}]}"#;
         let (url, seen) = serve_once_at("/v1/search", 200, body);
         let outcome = search_keenable(
+            RequestPolicy::Agent,
             &url,
             "http://127.0.0.1:1/v1/search/public",
             " kn-key ",
@@ -727,9 +770,16 @@ Connection: close
     #[tokio::test]
     async fn keenable_http_errors_name_keenable() {
         let (url, _) = serve_once(401, r#"{"detail":"invalid key"}"#);
-        let err = search_keenable(&url, "http://127.0.0.1:1/v1/search/public", "bad", "q", 5)
-            .await
-            .expect_err("401");
+        let err = search_keenable(
+            RequestPolicy::Agent,
+            &url,
+            "http://127.0.0.1:1/v1/search/public",
+            "bad",
+            "q",
+            5,
+        )
+        .await
+        .expect_err("401");
         let msg = err.to_string();
         assert!(msg.contains("Keenable search HTTP 401"), "{msg}");
         assert!(
@@ -738,9 +788,16 @@ Connection: close
         );
         assert!(!msg.contains("invalid key"));
         let (public, _) = serve_once(401, r#"{"detail":"invalid key"}"#);
-        let err = search_keenable("http://127.0.0.1:1", &public, "", "q", 5)
-            .await
-            .expect_err("401");
+        let err = search_keenable(
+            RequestPolicy::Agent,
+            "http://127.0.0.1:1",
+            &public,
+            "",
+            "q",
+            5,
+        )
+        .await
+        .expect_err("401");
         assert!(err.to_string().contains("免 Key"));
     }
 

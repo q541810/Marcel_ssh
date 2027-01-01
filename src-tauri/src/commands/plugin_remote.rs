@@ -186,6 +186,7 @@ pub async fn plugin_files_prepare(
     request: FileRequest,
 ) -> Result<FileReview, AppError> {
     let host = plugins.for_ui(request.permit.as_deref(), &request.session_id)?;
+    host.check_invoke_input(&request.entry, &request.input)?;
     request.authorized(&host).await?;
     request.review(&state, &request.plan()?).await
 }
@@ -349,6 +350,7 @@ pub async fn plugin_files_operation(
     stamp: String,
 ) -> Result<String, AppError> {
     let host = plugins.for_ui(request.permit.as_deref(), &request.session_id)?;
+    host.check_invoke_input(&request.entry, &request.input)?;
     let permit = host
         .ui_host_request(
             request.id.clone(),

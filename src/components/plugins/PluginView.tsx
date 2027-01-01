@@ -5,6 +5,9 @@ import Select from '@/components/ui/Select';
 import Toggle from '@/components/ui/Toggle';
 import type { UiContext, UiNode, UiState } from '@/lib/pluginUi';
 import { PluginState } from './PluginState';
+import { PluginDataWidget } from './PluginDataWidget';
+import type { SourceNode } from './PluginSource';
+import type { WidgetChannels } from './pluginWidgetChannels';
 import { hostOperationLabels as labels, type HostOperation } from '@/lib/pluginHost';
 import { useMessagePluginState } from '@/hooks/messagePluginState';
 import { actionInput, inspectView, parseResult, referencesResult, viewTemplate } from './pluginViewModel';
@@ -20,14 +23,17 @@ interface Props {
   output: string;
   resultVersion?: number;
   busy: boolean;
-  run: (action: string, input: string) => void;
+  run: (action: string, input: string, publish?: string) => void;
+  channels?: WidgetChannels;
+  pluginName?: string;
+  onReset?: () => void;
   host?: HostButtons;
   outputResult?: (text: string, origin: HostOperation) => void;
   outputOrigin?: HostOperation;
   open: () => void;
   renderSlot: (id: string) => ReactNode;
   renderNative?: (id: string) => ReactNode;
-  renderSource?: (node: Extract<UiNode, { kind: 'source' }>) => ReactNode;
+  renderSource?: (node: SourceNode, label?: string) => ReactNode;
   content?: ReactNode;
   compact?: boolean;
   singleLine?: boolean;
@@ -49,11 +55,11 @@ const writes = new Set<HostOperation>([
 /** 组件只接收宿主已校验的声明。表单仅在本视图内保留，入口或修订改变时由管理器换 key。
  * 原始内容与子位置分别委托宿主渲染，不进入模板或操作参数。 */
 export function PluginView({
-  states, openIcon, resetPrivate,
+  states, openIcon, resetPrivate, channels, onReset, pluginName,
   node, context, output, resultVersion = 0, busy, run, open, renderSlot, renderSource, renderNative,
   cacheKey, content, compact, singleLine, host, outputResult, outputOrigin, Picker = Select,
 }: Props) {
-  const { defaults, contentPath } = useMemo(() => inspectView(node), [node]);
+  const { defaults, contentPath, allowsPublish } = useMemo(() => inspectView(node), [node]);
   const [values, setValues] = useMessagePluginState(cacheKey, 'values', defaults);
   const [tooLarge, setTooLarge] = useState(false);
   // 下一步操作可能会引用上次回包。输入改变只标记旧结果，成功后才解除，
@@ -91,7 +97,8 @@ export function PluginView({
         if (button.field) update(button.field, value);
         else outputResult?.(value, button.operation);
       });
-    } else run(button.action, input);
+    } else if (button.publish && allowsPublish) run(button.action, input, button.publish);
+    else run(button.action, input);
   }
 
   function render(item: UiNode, inRow = false): ReactNode {
@@ -126,6 +133,29 @@ export function PluginView({
         return <span className={flowText}>{text(item.text)}</span>;
       case 'state':
         return <PluginState signal={item.signal} allowed={states?.includes(item.signal) === true} />;
+      case 'list':
+      case 'tree':
+      case 'table':
+      case 'chart':
+        if (item.from === 'source') return renderSource?.(item, text(item.label) || '数据');
+        return (
+          <PluginDataWidget item={item} label={text(item.label) || '数据'} result={result} channels={channels}
+            compact={compact} busy={busy} update={update} pluginName={pluginName} />
+        );
+      case 'reset':
+        return (
+          <Button type="button" size={compact ? 'sm' : 'lg'} className="hit-area w-fit max-w-full"
+            disabled={busy} variant="secondary"
+            onClick={(event) => {
+              event.stopPropagation();
+              setValues(defaults);
+              setStaleVersion(undefined);
+              setTooLarge(false);
+              onReset?.();
+            }}>
+            <span className="truncate">{text(item.label) || '重置'}</span>
+          </Button>
+        );
       case 'badge':
         return (
           <span className={`inline-block w-fit truncate rounded-sm bg-indigo-500/15 px-1.5 py-0.5 text-caption font-medium text-indigo-400 ${modelRow ? 'max-w-[50%]' : 'max-w-full'}`}>

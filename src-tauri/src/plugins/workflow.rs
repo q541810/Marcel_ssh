@@ -1,6 +1,7 @@
-//! 声明 services 后，每次操作由同一独占实例与宿主轮流执行。插件只能选择已授权
-//! 的路由或本机存储操作；请求目标、身份和设置在进入这次调用时就已绑定。
+//! 每次操作绑定修订、身份和授权。跨插件调用与主动服务申请走同一执行预算，
+//! 由用户选择宿主目标；流式读取另按整个会话的时间和字节记账。
 mod http;
+mod stream;
 #[cfg(test)]
 pub(super) mod tests;
 
@@ -41,6 +42,7 @@ pub(super) struct Workflow {
     pub(super) dispatch: Option<Arc<Dispatch>>,
     registry: Arc<Registry>,
     target: Target,
+    plugin_name: String,
     services: Services,
     grants: Vec<String>,
     settings: Map<String, Value>,
@@ -83,6 +85,9 @@ pub(super) fn initial_input(
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 enum Step<'a> {
+    Host(#[serde(borrow)] &'a RawValue),
+    Service(#[serde(borrow)] &'a RawValue),
+    Stream(#[serde(borrow)] &'a RawValue),
     Result(#[serde(borrow)] &'a RawValue),
     UseOriginalRequest(bool),
     Http(#[serde(borrow)] &'a RawValue),
@@ -93,6 +98,25 @@ enum Step<'a> {
     Transfer(#[serde(borrow)] &'a RawValue),
     Call(#[serde(borrow)] &'a RawValue),
     Emit(#[serde(borrow)] &'a RawValue),
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+enum Service<'a> {
+    Host(#[serde(borrow)] &'a RawValue),
+    Capability(#[serde(borrow)] &'a RawValue),
+}
+
+impl<'a> Step<'a> {
+    fn normalize(self) -> Result<Self> {
+        if let Self::Service(raw) = self {
+            return Ok(match object::<Service>(raw.get())? {
+                Service::Host(inner) => Self::Host(inner),
+                Service::Capability(inner) => Self::Call(inner),
+            });
+        }
+        Ok(self)
+    }
 }
 
 // 字段缺失与显式 null 不等价。例如 GET 不能有 body，POST 可以发送 JSON null。
@@ -114,6 +138,11 @@ pub(super) fn object<'a, T: Deserialize<'a>>(text: &'a str) -> Result<T> {
         return Err(bad_step());
     }
     serde_json::from_str(text).map_err(|_| bad_step())
+}
+
+// 高频读取不必逐片扫描整个 JS 堆。结束读取后立即恢复采样，包含最后一片和错误。
+pub(super) fn reading(output: &str) -> bool {
+    matches!(object::<Step>(output), Ok(Step::Stream(raw)) if stream::is_read(raw))
 }
 
 pub(super) fn active(cancel: &watch::Receiver<bool>) -> Result<()> {
@@ -152,6 +181,7 @@ impl Workflow {
         Ok(Self {
             dispatch: None,
             registry,
+            plugin_name: item.manifest.name.clone(),
             target: Target {
                 id: item.manifest.id.clone(),
                 revision: item.revision.clone(),
@@ -315,92 +345,165 @@ impl Workflow {
         if self.dispatch.is_none() {
             authority.verify().await?;
         }
-        let mut next = Zeroizing::new(self.start(op, input, manual)?);
-        for index in 0..=MAX_OPERATIONS {
-            active(&cancel)?;
-            self.check_size(&next)?;
-            let output = Zeroizing::new(guest.call(op, &next, GuestCall::Workflow).await?);
-            drop(next);
-            active(&cancel)?;
-            let step = object::<Step>(&output)?;
-            if let Some(dispatch) = &self.dispatch {
-                if !matches!(step, Step::Result(_) | Step::UseOriginalRequest(_)) {
-                    dispatch.chain.charge(1)?;
-                }
-            }
-            // 存储在写事务内检查，HTTP 在网络请求发出前再验证。
-            if !matches!(step, Step::Storage(_)) {
-                authority.verify().await?;
+        let mut stream = stream::Session::default();
+        let monitor = stream.monitor(self);
+        let advance = async {
+            let mut next = Zeroizing::new(self.start(op, input, manual)?);
+            let mut cookies = http::Cookies::default();
+            let budget = super::invocation::ModelBudget::default();
+            let mut operations = 0;
+            let mut next_call = GuestCall::Workflow;
+            loop {
                 active(&cancel)?;
-            }
-            next = Zeroizing::new(match step {
-                Step::Result(raw) if manual => {
-                    return serde_json::from_str(raw.get()).map_err(|_| bad_step())
+                self.check_size(&next)?;
+                let output = Zeroizing::new(guest.call(op, &next, next_call).await?);
+                drop(next);
+                active(&cancel)?;
+                let step = object::<Step>(&output)?.normalize()?;
+                let read = matches!(&step, Step::Stream(raw) if stream::is_read(raw));
+                next_call = if read {
+                    GuestCall::StreamRead
+                } else {
+                    GuestCall::Workflow
+                };
+                if !matches!(step, Step::Result(_) | Step::UseOriginalRequest(_)) && !read {
+                    if operations == MAX_OPERATIONS {
+                        break;
+                    }
+                    operations += 1;
+                    if let Some(dispatch) = &self.dispatch {
+                        dispatch.chain.charge(1)?;
+                    }
                 }
-                Step::Result(raw) if raw.get().starts_with('{') => return Ok(raw.get().to_owned()),
-                // 仅可复用宿主最初生成并在 start 中核验过的聊天请求。不能取当前
-                // 步骤的回包，更不能把账号标识、授权和插件设置发送给模型服务。
-                Step::UseOriginalRequest(true)
-                    if entry == Entry::Model && self.model_auth(op).is_some() =>
-                {
-                    return Ok(input.to_owned())
-                }
-                Step::Result(_) | Step::UseOriginalRequest(_) => return Err(bad_step()),
-                _ if index == MAX_OPERATIONS => break,
-                Step::Http(raw) => {
-                    let reply = self
-                        .http(object(raw.get())?, &cancel, Some(&authority))
-                        .await?;
+                // 存储在写事务内检查，HTTP 在网络请求发出前再验证。
+                if !matches!(step, Step::Storage(_)) {
                     authority.verify().await?;
-                    reply
+                    active(&cancel)?;
                 }
-                Step::Storage(raw) => {
-                    self.storage(object(raw.get())?, cancel.clone(), Some(authority.clone()))
-                        .await?
-                }
-                Step::Call(raw) | Step::Emit(raw) => {
-                    let delivery = if matches!(step, Step::Call(_)) {
-                        Delivery::Call(raw)
-                    } else {
-                        Delivery::Emit(raw)
-                    };
-                    self.dispatch
-                        .as_ref()
-                        .ok_or_else(bad_step)?
-                        .send(
-                            guest,
-                            extension.as_mut().ok_or_else(bad_step)?,
-                            &self.services,
-                            delivery,
+                next = Zeroizing::new(match step {
+                    Step::Result(raw) if manual => {
+                        return serde_json::from_str(raw.get()).map_err(|_| bad_step())
+                    }
+                    Step::Result(raw) if raw.get().starts_with('{') => {
+                        return Ok(raw.get().to_owned())
+                    }
+                    // 仅可复用宿主最初生成并在 start 中核验过的聊天请求。不能取当前
+                    // 步骤的回包，更不能把账号标识、授权和插件设置发送给模型服务。
+                    Step::UseOriginalRequest(true)
+                        if entry == Entry::Model && self.model_auth(op).is_some() =>
+                    {
+                        return Ok(input.to_owned())
+                    }
+                    Step::Result(_) | Step::UseOriginalRequest(_) => return Err(bad_step()),
+                    Step::Service(_) => return Err(bad_step()),
+                    Step::Host(raw) => {
+                        let intent: super::invocation::Intent = object(raw.get())?;
+                        self.require(&format!("invoke:{}", intent.operation), "主动调用宿主服务")?;
+                        // 不能让模型适配器、提供方或跨插件回调再入同一宿主任务。
+                        let source = if manual {
+                            "手动操作"
+                        } else if self.services.jobs.iter().any(|j| j.op == op) {
+                            "插件长任务"
+                        } else if self.services.automations.iter().any(|a| a.op == op) {
+                            "本机自动化"
+                        } else if self.services.tools.iter().any(|t| t.op == op) {
+                            "对话工具"
+                        } else {
+                            return Err(PluginError::Denied(
+                                "仅手动操作、插件工具、本机自动化和长任务可主动申请宿主服务".into(),
+                            ));
+                        };
+                        let caller = super::invocation::Caller {
+                            name: &self.plugin_name,
+                            source,
+                            context: extension
+                                .as_ref()
+                                .and_then(|io| io.invocation_conversation.clone()),
+                            pool: guest.pool()?,
+                        };
+                        Box::pin(
+                            self.registry
+                                .invocations
+                                .submit(&authority, caller, intent, &budget, &cancel),
                         )
                         .await?
-                }
-                Step::Progress(raw) if entry == Entry::Extension => {
-                    extension.as_ref().ok_or_else(bad_step)?.progress(raw)?
-                }
-                Step::Wait(raw) if entry == Entry::Extension => ExtensionIo::wait(raw).await?,
-                Step::Wait(_) | Step::Progress(_) => return Err(bad_step()),
-                Step::File(raw) => {
-                    extension
-                        .as_mut()
-                        .ok_or_else(bad_step)?
-                        .media()?
-                        .file(raw)
-                        .await?
-                }
-                Step::Transfer(raw) => {
-                    extension
-                        .as_mut()
-                        .ok_or_else(bad_step)?
-                        .media()?
-                        .transfer(self, raw, &cancel, Some(&authority))
-                        .await?
-                }
-            });
+                    }
+                    Step::Stream(raw) => {
+                        let reply = Box::pin(stream.step(self, raw, &cancel, &authority)).await?;
+                        authority.verify().await?;
+                        reply
+                    }
+                    Step::Http(raw) => {
+                        let reply = self
+                            .http_with_cookies(
+                                object(raw.get())?,
+                                &cancel,
+                                Some(&authority),
+                                &mut cookies,
+                            )
+                            .await?;
+                        authority.verify().await?;
+                        reply
+                    }
+                    Step::Storage(raw) => {
+                        self.storage(object(raw.get())?, cancel.clone(), Some(authority.clone()))
+                            .await?
+                    }
+                    Step::Call(raw) | Step::Emit(raw) => {
+                        let delivery = if matches!(step, Step::Call(_)) {
+                            Delivery::Call(raw)
+                        } else {
+                            Delivery::Emit(raw)
+                        };
+                        self.dispatch
+                            .as_ref()
+                            .ok_or_else(bad_step)?
+                            .send(
+                                guest,
+                                extension.as_mut().ok_or_else(bad_step)?,
+                                &self.services,
+                                delivery,
+                            )
+                            .await?
+                    }
+                    Step::Progress(raw) if entry == Entry::Extension => {
+                        extension.as_ref().ok_or_else(bad_step)?.progress(raw)?
+                    }
+                    Step::Wait(raw) if entry == Entry::Extension => ExtensionIo::wait(raw).await?,
+                    Step::Wait(_) | Step::Progress(_) => return Err(bad_step()),
+                    Step::File(raw) => {
+                        extension
+                            .as_mut()
+                            .ok_or_else(bad_step)?
+                            .media()?
+                            .file(raw)
+                            .await?
+                    }
+                    Step::Transfer(raw) => {
+                        extension
+                            .as_mut()
+                            .ok_or_else(bad_step)?
+                            .media()?
+                            .transfer(self, raw, &cancel, Some(&authority))
+                            .await?
+                    }
+                });
+            }
+            Err(PluginError::Limit(
+                "插件连续请求的服务步骤过多，已停止本次操作".into(),
+            ))
+        };
+        tokio::pin!(advance);
+        let Some(state) = monitor else {
+            return advance.await;
+        };
+        // 守护连接的整个存续期，包括模块转去执行其他宿主步骤的时间。失效时
+        // 丢弃 advance，沿用各步骤已有的取消与审批回收，不投递过期的结果。
+        tokio::select! {
+            biased;
+            error = Box::pin(stream::guard(state, &authority, &cancel)) => Err(error),
+            result = advance => result,
         }
-        Err(PluginError::Limit(
-            "插件连续请求的服务步骤过多，已停止本次操作".into(),
-        ))
     }
 
     async fn storage(

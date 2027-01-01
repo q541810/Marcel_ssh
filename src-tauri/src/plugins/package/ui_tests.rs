@@ -25,6 +25,49 @@ fn read(json: &Value) -> Result<Manifest> {
 }
 
 #[test]
+fn conversation_cards_need_28_a_non_wildcard_type_and_an_own_tool() {
+    let mut v = bundle();
+    v["api"] = json!("^2");
+    v["ui"][0] = json!({
+        "id":"panel","slot":"agent.card","key":"report","label":"巡检报告","mode":"replace",
+        "inline":{"kind":"source","path":"/fields/count","format":"badge"}
+    });
+    assert!(read(&v).is_err(), "普通页面不能注册工具卡片");
+    v["permissions"]["required"] = json!(["ui:panel", "tool:lookup"]);
+    v["services"] = json!({"tools":[{
+        "id":"lookup","name":"巡检","description":"查询状态","op":2,
+        "parameters":{"type":"object","properties":{}}
+    }]});
+    let mut m = read(&v).unwrap();
+    m.platforms = vec!["windows".into(), "android".into()];
+    let releases = [Release {
+        manifest: &m,
+        withdrawn: false,
+    }];
+    for platform in ["windows", "android"] {
+        let current = Device {
+            platform,
+            ..Device::CURRENT
+        };
+        let old = Device {
+            api: "2.7.99",
+            ..current
+        };
+        assert_eq!(old.select_compatible(&m.id, &releases, None), None);
+        assert_eq!(current.select_compatible(&m.id, &releases, None), Some(0));
+    }
+    for key in [
+        Value::Null,
+        json!("*"),
+        json!("plugin:other:report"),
+        json!("../file"),
+    ] {
+        v["ui"][0]["key"] = key;
+        assert!(read(&v).is_err());
+    }
+}
+
+#[test]
 fn layout_slots_require_27_even_with_broad_api_and_are_platform_specific() {
     for slot in [
         "agent.composer",

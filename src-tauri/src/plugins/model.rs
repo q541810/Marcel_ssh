@@ -32,6 +32,7 @@ struct Instance {
 #[derive(Clone, Copy)]
 pub(super) enum GuestCall {
     Workflow,
+    StreamRead,
     Direct,
     ModelEvent,
 }
@@ -40,7 +41,9 @@ impl Instance {
     fn sample_due(&mut self, entry: GuestCall) -> bool {
         // QuickJS 计算内存时遍历堆对象。流式模型只在首帧和之后每秒采样，
         // 避免手机逐个 token 扫描整个堆。WASM 的线性内存大小可以直接读取。
-        if let (GuestCall::ModelEvent, Some(due)) = (entry, self.next_js_sample.as_mut()) {
+        if let (GuestCall::ModelEvent | GuestCall::StreamRead, Some(due)) =
+            (entry, self.next_js_sample.as_mut())
+        {
             let now = Instant::now();
             if now < *due {
                 return false;
@@ -559,10 +562,16 @@ impl GuestSession {
                 let output = instance.guest.invoke(
                     op,
                     &input,
-                    matches!(entry, GuestCall::Workflow),
+                    matches!(entry, GuestCall::Workflow | GuestCall::StreamRead),
                     cancelled,
                 );
-                if output.is_err() || instance.sample_due(entry) {
+                if output.is_err()
+                    || instance.sample_due(entry)
+                    || (matches!(entry, GuestCall::StreamRead)
+                        && output
+                            .as_deref()
+                            .is_ok_and(|s| !super::workflow::reading(s)))
+                {
                     instance.memory_bytes = instance.guest.memory_bytes();
                     peak.sample(instance.memory_bytes);
                 }

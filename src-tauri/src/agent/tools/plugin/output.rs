@@ -1,8 +1,8 @@
-//! 插件只能返回文字和本次调用的工作文件。宿主另发标识，私有路径不进入会话。
+//! 工具正文独立于卡片、授权共享的文字和本次工作文件。宿主另发标识，私有路径不进入会话。
 use serde_json::{json, Value};
 use tauri::Manager;
 
-use super::{image, ToolOutput, PREFIX};
+use super::{card, image, ExtensionTarget, ToolOutput, PREFIX};
 use crate::plugins::{ExtensionOutput, PluginArtifact, PluginError, PluginManager, Result};
 
 const ARTIFACTS: &str = "pluginArtifacts";
@@ -20,9 +20,15 @@ async fn rollback(host: PluginManager, files: Vec<PluginArtifact>) {
 }
 
 /// spawn_blocking 开始后丢弃 future 也不会停下文件移动。结果无人接收时回收整批文件。
-struct PendingPublication {
+pub(crate) struct PendingPublication {
     host: PluginManager,
     files: Vec<PluginArtifact>,
+}
+
+impl PendingPublication {
+    pub(crate) fn finish(mut self) -> Vec<PluginArtifact> {
+        std::mem::take(&mut self.files)
+    }
 }
 
 impl Drop for PendingPublication {
@@ -37,10 +43,50 @@ impl Drop for PendingPublication {
 
 pub(super) async fn deliver(
     host: &PluginManager,
-    response: ExtensionOutput,
+    mut response: ExtensionOutput,
     summary: &str,
+    origin: Option<(&ExtensionTarget, &str)>,
     verify_target: impl std::future::Future<Output = Result<()>>,
 ) -> Result<ToolOutput> {
+    let metadata = card::extract(&mut response.result, origin, !response.files.is_empty())?;
+    let (text, publication) = prepare(host, response, verify_target).await?;
+    let output = ToolOutput::ok(summary, text);
+    if publication.files.is_empty() {
+        return Ok(match metadata {
+            Some(meta) => output.with_metadata(meta),
+            None => output,
+        });
+    }
+    let mut metadata = metadata.unwrap_or_else(|| json!({}));
+    metadata["kind"] = json!(ARTIFACTS);
+    metadata["files"] = json!(publication.finish());
+    Ok(output.with_metadata(metadata))
+}
+
+/// 插件主动调用生图时仅交付宿主确认过的图片，绝不把提供方的原文、附件句柄
+/// 或本机路径转发给调用方。外层核对发起方权限后才能 finish，取消会自动回收。
+pub(crate) async fn prepare_images(
+    host: &PluginManager,
+    response: ExtensionOutput,
+    verify_target: impl std::future::Future<Output = Result<()>>,
+) -> Result<PendingPublication> {
+    if response.files.is_empty() {
+        return Err(PluginError::Runtime(
+            "生图服务没有返回图片，未自动重试".into(),
+        ));
+    }
+    let (_, publication) = prepare(host, response, verify_target).await?;
+    if publication.files.iter().any(|file| file.kind != "image") {
+        return Err(PluginError::Invalid("生图服务只能交付可预览的图片".into()));
+    }
+    Ok(publication)
+}
+
+async fn prepare(
+    host: &PluginManager,
+    response: ExtensionOutput,
+    verify_target: impl std::future::Future<Output = Result<()>>,
+) -> Result<(String, PendingPublication)> {
     let ExtensionOutput {
         result,
         files,
@@ -59,11 +105,17 @@ pub(super) async fn deliver(
     if !fields.is_empty() {
         return Err(invalid_result());
     }
-    let output = ToolOutput::ok(summary, text);
-    if files.is_empty() {
-        return Ok(output);
-    }
     let host = host.clone();
+    if files.is_empty() {
+        verify_target.await?;
+        return Ok((
+            text,
+            PendingPublication {
+                host,
+                files: Vec::new(),
+            },
+        ));
+    }
     let mut publication = tokio::task::spawn_blocking(move || -> Result<PendingPublication> {
         let files = host.publish_artifacts(files)?;
         Ok(PendingPublication { host, files })
@@ -88,13 +140,11 @@ pub(super) async fn deliver(
         .await;
         return Err(error);
     }
-    let metadata = json!({"kind":ARTIFACTS, "files":publication.files});
-    publication.files.clear();
-    Ok(output.with_metadata(metadata))
+    Ok((text, publication))
 }
 
 fn invalid_result() -> PluginError {
-    PluginError::Invalid("插件工具应返回文字或文件，不能附带其他字段".into())
+    PluginError::Invalid("插件工具应返回文字或文件，请检查是否包含不支持的字段".into())
 }
 
 fn take_artifacts(tool_name: &str, metadata: &mut Option<Value>) -> Option<Vec<PluginArtifact>> {
@@ -115,6 +165,14 @@ pub(crate) async fn discard_cancelled_artifacts(
     metadata: &mut Option<Value>,
     app: &tauri::AppHandle,
 ) -> bool {
+    if tool_name.starts_with(PREFIX)
+        && metadata.as_ref().is_some_and(|m| {
+            m["kind"] != ARTIFACTS && (m.get("card").is_some() || m.get("publicText").is_some())
+        })
+    {
+        *metadata = None;
+        return false;
+    }
     let Some(files) = take_artifacts(tool_name, metadata) else {
         return false;
     };
@@ -127,7 +185,7 @@ pub(crate) async fn discard_cancelled_artifacts(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::plugins::{ExtensionCall, ExtensionTarget, PluginFile};
+    use crate::plugins::{ExtensionCall, PluginFile};
     use std::io::Write;
 
     fn work_file(host: &PluginManager) -> PluginFile {
@@ -150,6 +208,7 @@ mod tests {
                 receipt: None,
             },
             "插件",
+            None,
             std::future::ready(Ok(())),
         )
         .await
@@ -181,6 +240,42 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn cards_coexist_with_artifacts_and_never_include_a_work_handle() {
+        let tmp = tempfile::tempdir().unwrap();
+        let host = PluginManager::new(tmp.path());
+        let target = ExtensionTarget {
+            id: "example".into(),
+            revision: "active".into(),
+            selection: None,
+        };
+        let file = work_file(&host);
+        let handle = file.id.clone();
+        let result = deliver(
+            &host,
+            ExtensionOutput {
+                result: json!({"card":{"type":"report","title":"报告","text":"已生成报告"}}),
+                files: vec![file],
+                receipt: None,
+            },
+            "查询",
+            Some((&target, "lookup")),
+            std::future::ready(Ok(())),
+        )
+        .await
+        .unwrap();
+        let mut metadata = result.metadata;
+        let meta = metadata.as_ref().unwrap();
+        assert_eq!(meta["kind"], ARTIFACTS);
+        assert_eq!(meta["card"]["text"], "已生成报告");
+        assert!(!meta.to_string().contains(&handle));
+        let files =
+            take_artifacts("plugin__example__lookup__0123456789abcdef", &mut metadata).unwrap();
+        assert_eq!(files.len(), 1);
+        assert!(metadata.is_none());
+        remove(host, files);
+    }
+
+    #[tokio::test]
     async fn a_stale_revision_cannot_finish_delivering_files() {
         let tmp = tempfile::tempdir().unwrap();
         let host = PluginManager::new(tmp.path());
@@ -199,6 +294,7 @@ mod tests {
                 receipt: None,
             },
             "插件",
+            None,
             host.verify_extension_target(&target, ExtensionCall::Tool("lookup")),
         )
         .await;
@@ -288,7 +384,7 @@ mod tests {
                     .unwrap();
                 Ok(())
             };
-            let result = deliver(&host, output, "插件", verify_tool).await;
+            let result = deliver(&host, output, "插件", None, verify_tool).await;
             let (artifact, path) = published.unwrap();
             if matches!(change, DuringArchive::Unchanged) {
                 let metadata = result.unwrap().metadata.unwrap();

@@ -48,7 +48,7 @@ use crate::agent::risk::Disposition;
 use crate::agent::task::{AgentMode, AgentStatus};
 use crate::agent::templates::TemplateManager;
 use crate::agent::tools::subagent::{
-    classify_subagent_result, continue_hint, continue_id_schema, failure_detail,
+    classify_subagent_result, continue_hint, continue_id_schema, failure_detail, failure_metadata,
     lookup_model_choice, lookup_reasoning_effort, model_param_schema, optional_continue_id,
     prepare_subagent_report, reasoning_effort_param_schema, render_model_selection_section,
     render_reasoning_effort_section, resolve_effort_outcome, resolved_sub_model_label,
@@ -749,7 +749,7 @@ impl AgentTool for LocalSubagentTool {
                 ));
             }
         };
-        let result = handle.join().await;
+        let result = handle.join_with_status().await;
 
         // ── 汇总结果（与 `subagent` 同一套归类：空正文绝不当成结论）──
         let status = state
@@ -800,7 +800,7 @@ impl AgentTool for LocalSubagentTool {
             base
         };
 
-        match classify_subagent_result(result, &status) {
+        match classify_subagent_result(result.report, &status) {
             SubagentOutcome::Report(text) => {
                 let handed_back = was_handed_back(&state, &sub_task_id);
                 if handed_back {
@@ -838,11 +838,11 @@ impl AgentTool for LocalSubagentTool {
                         continue_hint(&sub_conversation_id)
                     ),
                 )
-                .with_metadata(result_meta(json!({
-                    "subTaskId": sub_task_id,
-                    "subConversationId": sub_conversation_id,
-                    "status": "failed",
-                }))))
+                .with_metadata(result_meta(failure_metadata(
+                    &sub_task_id,
+                    &sub_conversation_id,
+                    false,
+                ))))
             }
             SubagentOutcome::Cancelled => {
                 log::info!("Local subtask {} cancelled", sub_task_id);
@@ -870,11 +870,11 @@ impl AgentTool for LocalSubagentTool {
                         continue_hint(&sub_conversation_id)
                     ),
                 )
-                .with_metadata(result_meta(json!({
-                    "subTaskId": sub_task_id,
-                    "subConversationId": sub_conversation_id,
-                    "status": "failed",
-                }))))
+                .with_metadata(result_meta(failure_metadata(
+                    &sub_task_id,
+                    &sub_conversation_id,
+                    result.timed_out,
+                ))))
             }
         }
     }

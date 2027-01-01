@@ -1,7 +1,8 @@
 import { Plug } from 'lucide-react';
 import { memo } from 'react';
 import { PluginQueryDisclosure } from '@/components/plugins/PluginQueryDisclosure';
-import type { ServiceRoute } from '@/lib/localPlugins';
+import { routeCanSend, routeMayWrite, type PluginRouteSnapshot } from '@/lib/pluginNetwork';
+import { serviceLabels, type ServiceOperation } from '@/lib/pluginServices';
 import {
   isLocalExecutionTool, isPluginApproval, isWorkflowApproval,
   toolLabel, toolSpec, toolTargetHost, workflowApprovalTitles,
@@ -18,7 +19,8 @@ type PluginApprovalMetadata = {
   pluginVersion: string;
   toolId: string;
   toolName: string;
-  routes: Pick<ServiceRoute, 'method' | 'endpoint' | 'useAccount' | 'queryKeys'>[];
+  routes: PluginRouteSnapshot[];
+  serviceRequests?: ServiceOperation[];
   storage: boolean;
   filesRead: boolean;
   filesWrite: boolean;
@@ -41,6 +43,24 @@ function isRole(value: unknown): value is { name: string; instructions: string; 
     Array.isArray(role.tools) && role.tools.every(singleLine);
 }
 
+function TeamStep({ value }: { value: unknown }) {
+  if (!value || typeof value !== 'object') return null;
+  const { position, total, priority, stopOn } = value as Record<string, unknown>;
+  if (typeof position !== 'number' || typeof total !== 'number' || typeof priority !== 'number' ||
+      ![position, total, priority].every(Number.isSafeInteger) || position < 1 || total < position) return null;
+  const stop = stopOn === 'success' ? '成功后结束队列。'
+    : stopOn === 'failure' ? '失败后结束队列。'
+      : stopOn === 'never' ? '失败后仍可能申请下一项。' : '';
+  return (
+    <div className="space-y-1 text-meta leading-relaxed">
+      <p className="text-fg">团队任务 {position}/{total} · 优先级 {priority}</p>
+      <p className="text-fg-secondary">
+        仅批准当前任务。{total > position ? <>余下 {total - position} 项会逐次询问。{stop}</> : '这是最后一项。'}
+      </p>
+    </div>
+  );
+}
+
 function delegatedModeNotice(mode: unknown, tools?: string[]) {
   const commands = tools?.some((tool) => toolSpec(tool)?.payload === 'command') ?? true;
   if (mode === 'plan') {
@@ -53,10 +73,19 @@ function delegatedModeNotice(mode: unknown, tools?: string[]) {
   return '以 Agent 模式执行。';
 }
 
-function readableQueryKeys(keys: unknown) {
-  return keys === undefined || (Array.isArray(keys) &&
-    keys.every((key) => singleLine(key) && !/^(?:\s|[\u200c-\u200d]|[\ufe00-\ufe0f])+$/u.test(key)) &&
-    new Set(keys).size === keys.length);
+function readableKeys(keys: unknown, kind: 'query' | 'path' | 'header') {
+  if (keys === undefined) return true;
+  if (!Array.isArray(keys)) return false;
+  const seen = new Set<string>();
+  for (const key of keys) {
+    if (!singleLine(key) || /^(?:\s|[\u200c-\u200d]|[\ufe00-\ufe0f])+$/u.test(key)) return false;
+    if (kind === 'header' && !/^[a-zA-Z0-9-]+$/.test(key)) return false;
+    if (kind === 'path' && !/^[a-z](?:[a-z0-9._-]*[a-z0-9])?$/.test(key)) return false;
+    const canonical = kind === 'header' ? key.toLowerCase() : key;
+    if (seen.has(canonical)) return false;
+    seen.add(canonical);
+  }
+  return true;
 }
 
 function readableEndpoint(value: unknown): boolean {
@@ -77,10 +106,19 @@ function hasSnapshot(value?: ToolCallInfo['metadata']): value is PluginApprovalM
     typeof value.storage === 'boolean' && typeof value.filesRead === 'boolean' &&
     (value.handoff === undefined || value.handoff === 'data' ||
       (value.handoff === 'files' && value.filesRead)) &&
+    (value.serviceRequests === undefined || (Array.isArray(value.serviceRequests) &&
+      value.serviceRequests.every((op) => typeof op === 'string' && Object.prototype.hasOwnProperty.call(serviceLabels, op)) &&
+      new Set(value.serviceRequests).size === value.serviceRequests.length)) &&
     typeof value.filesWrite === 'boolean' && Array.isArray(value.routes) &&
     value.routes.every((route) => route && (route.method === 'GET' || route.method === 'POST') &&
       readableEndpoint(route.endpoint) && typeof route.useAccount === 'boolean' &&
-      readableQueryKeys(route.queryKeys));
+      readableKeys(route.queryKeys, 'query') && readableKeys(route.pathKeys, 'path') &&
+      readableKeys(route.headerKeys, 'header') &&
+      (route.bodyFormat === undefined || (route.method === 'POST' &&
+        (route.bodyFormat === 'binary' || route.bodyFormat === 'form'))) &&
+      (route.cookies === undefined || typeof route.cookies === 'boolean') &&
+      (route.stream === undefined || (!route.cookies && (route.stream === 'http' ||
+        (route.stream === 'websocket' && route.method === 'GET')))));
 }
 
 /** 两端收起审批后仍有快捷批准按钮，保留插件来源。 */
@@ -94,25 +132,32 @@ export function ApprovalToolName({ name, metadata }: Pick<ToolCallInfo, 'name' |
 }
 
 function PluginPermissions({ snapshot }: { snapshot: PluginApprovalMetadata }) {
-  const { routes, storage, filesRead, filesWrite, handoff } = snapshot;
-  const canUpload = routes.some((route) => route.method === 'POST');
-  const canSend = canUpload || routes.some((route) => route.queryKeys?.length);
+  const { routes, storage, filesRead, filesWrite, handoff, serviceRequests } = snapshot;
+  const canSend = routes.some(routeCanSend);
+  const queryOnly = canSend && !routes.some((route) => routeMayWrite(route) ||
+    route.headerKeys?.length || route.pathKeys?.length);
   return (
     <div className="space-y-1 text-meta leading-relaxed text-fg-secondary">
       {routes.length > 0 ? (
         <>
           <p>{canSend ? '可向以下服务发送数据' : '可访问以下服务'}</p>
           <ul className="space-y-1">
-            {routes.map(({ method, endpoint, useAccount, queryKeys }, index) => (
+            {routes.map((route, index) => (
               <li key={index} className="break-all">
-                <code dir="ltr" className="font-mono text-fg">{method} {endpoint}</code>
-                {useAccount && <span className="text-amber-300"> · 使用插件当前账号</span>}
-                <PluginQueryDisclosure queryKeys={queryKeys} />
+                <code dir="ltr" className="font-mono text-fg">{route.method} {route.endpoint}</code>
+                {route.useAccount && <span className="text-amber-300"> · 使用插件当前账号</span>}
+                <PluginQueryDisclosure route={route} />
               </li>
             ))}
           </ul>
         </>
-      ) : !handoff && <p>本次调用未授权联网。</p>}
+      ) : !handoff && !serviceRequests?.length && <p>本次调用未授权联网。</p>}
+      {!!serviceRequests?.length && (
+        <p className="wrap-anywhere">
+          <span className="text-fg">插件还可申请{serviceRequests.map((op) => serviceLabels[op]).join('、')}。</span>
+          仍需要你在宿主中处理申请，模型调用可能产生费用。
+        </p>
+      )}
       {handoff && (
         <p className="text-amber-300">
           {handoff === 'files'
@@ -122,9 +167,9 @@ function PluginPermissions({ snapshot }: { snapshot: PluginApprovalMetadata }) {
         </p>
       )}
       {filesRead && (
-        <p>{canUpload
-          ? '可读取你本次手动选择的文件，并可能上传到上述服务。'
-          : canSend ? '可读取你本次手动选择的文件，文件内容可能通过查询参数发给上述服务。'
+        <p>{queryOnly
+          ? '可读取你本次手动选择的文件，文件内容可能通过查询参数发给上述服务。'
+          : canSend ? '可读取你本次手动选择的文件，并可能上传到上述服务。'
             : '可读取你本次手动选择的文件。'}</p>
       )}
       {filesWrite && <p>可在对话中生成附件。</p>}
@@ -193,6 +238,7 @@ export const PluginApproval = memo(function PluginApproval({
           {heading}
           {subtask && (
             <>
+              <TeamStep value={toolCall.arguments?.team} />
               <div className="text-read text-fg"><bdi>{String(description)}</bdi></div>
               {role && (
                 <div className="space-y-1 text-meta leading-relaxed text-fg-secondary">

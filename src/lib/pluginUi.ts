@@ -14,14 +14,28 @@ export interface UiThemeContribution {
   textHeading: string;
   accent: string;
 }
+
+export type UiCell = string | number | boolean | null;
+export type UiItem = string | { label: string; detail?: UiCell; value?: UiCell; children?: UiItem[] };
+export type UiSample = number | { label: string; value: number };
+
+/** from:source 和 channel 仅展示，不能回填表单。 */
+export type UiWidget = { label: string; path?: string; channel?: string; from?: 'source' } & (
+  | { kind: 'list' | 'tree'; data?: UiItem[]; field?: string }
+  | { kind: 'table'; data?: Record<string, UiCell>[]; columns: { label: string; key: string }[]; field?: string; selectKey?: string }
+  | { kind: 'chart'; data?: UiSample[]; variant: 'line' | 'bar' }
+);
+
 export type UiNode =
+  | UiWidget
   | { kind: 'stack' | 'row'; children: UiNode[] }
   | { kind: 'state'; signal: UiState }
   | { kind: 'title' | 'text' | 'badge' | 'code'; text: string }
   | { kind: 'input'; id: string; label: string; placeholder?: string; initial?: string; multiline?: boolean }
   | { kind: 'toggle'; id: string; label: string; initial?: boolean }
   | { kind: 'select'; id: string; label: string; options: string[]; initial?: string }
-  | { kind: 'button'; label: string; action: string; input?: string }
+  | { kind: 'button'; label: string; action: string; input?: string; publish?: string }
+  | { kind: 'reset'; label: string }
   | { kind: 'host'; label: string; operation: HostOperation; input?: string; field?: string }
   | { kind: 'open'; label: string }
   | { kind: 'slot'; id: string }
@@ -60,6 +74,8 @@ export interface UiRegistration {
   pluginName: string;
   revision: string;
   contribution: UiContribution;
+  /** 仅本机已授权的会话卡片，宿主按来源、修订与卡片类型生成。 */
+  cardRenderer?: string;
   /** 宿主只为本入口已声明和获准的状态挂载展示控件。 */
   states?: UiState[];
   /** 当前入口实际获准的宿主操作。旧版和未授权的入口上省略。 */

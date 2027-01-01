@@ -12,6 +12,7 @@ import { resetBackHandlers } from '@/lib/backHandler';
 import { pluginChannelUrl } from '@/lib/llmRegistry';
 import { accountPlugin, multiModelPlugin } from '@/lib/modelPlugin.test-fixture';
 import type { CatalogPreview } from '@/lib/pluginCatalog';
+import serviceOperations from '@/lib/pluginServiceOperations.json';
 import { pluginChannelStatus, useModelPlugins } from '@/lib/useModelPlugins';
 import {
   isModelPluginEnabled,
@@ -714,6 +715,152 @@ describe('本机插件设置', () => {
     await click('替换并启用');
     expect(ipc).toHaveBeenLastCalledWith('plugin_install', expect.objectContaining({ expectedRevision: 'r1', grants: [] }));
     expect(host.textContent).toContain('本机已授权 0/1');
+  });
+
+  it.each([false, true])('对话组合的请求、分段回复、工具策略、输出处理与多角色分别授权（手机 %s）', async (mobile) => {
+    const events = ['modelRequest', 'replyStream', 'toolPolicy', 'toolOutput', 'agentTeam'] as const;
+    const next: PluginManifest = {
+      ...manifest, api: '^2.8', actions: [],
+      services: {
+        routes: [], settings: [], hooks: events.map((event, i) => ({ event, op: i + 1 })),
+        outputTools: ['web_search', 'job_list'], shareOutput: true,
+        tools: [{ id: 'search', name: '查找', description: '查询记录', parameters: { type: 'object' }, op: 6 }],
+      },
+      permissions: { required: [], optional: [...events.map((event) => `hook:${event}`), 'tool:search', 'output.share'] },
+    };
+    const grants = ['hook:replyStream', 'hook:toolOutput'];
+    pick.mockResolvedValueOnce('controls.zip');
+    ipc.mockResolvedValueOnce([])
+      .mockResolvedValueOnce({ manifest: next, digest: plugin.digest, current: null, downgrade: false })
+      .mockResolvedValueOnce({
+        ...plugin, manifest: next, grants,
+        services: { accounts: [], activeAccount: null, settings: {}, hasData: false },
+      });
+    await render({ mobile });
+    await click('导入插件');
+    const dialog = document.querySelector('[role=dialog]')!;
+    for (const text of [
+      '加入组合', '不读取正文', '消息正文可能包含你粘贴的敏感信息', '分段读取和改写', '重跑命令',
+      'web_search、job_list', '原始记录保留', '每项都要你确认', '可能产生费用', '接收方可能保存或转发',
+    ]) expect(dialog.textContent).toContain(text);
+    const switches = [...dialog.querySelectorAll<HTMLButtonElement>('[role=switch]')];
+    expect(switches).toHaveLength(7);
+    expect(switches.every((item) => item.getAttribute('aria-checked') === 'false')).toBe(true);
+    for (const label of [
+      '控制模型请求', '分段处理模型回复', '调整工具超时与重试', '加工指定工具的输出', '编排多角色子任务',
+    ]) {
+      const matches = switches.filter((item) => item.getAttribute('aria-label') === `对话组合 · ${label}`);
+      expect(matches).toHaveLength(1);
+      if (label === '分段处理模型回复' || label === '加工指定工具的输出') await act(async () => matches[0].click());
+    }
+    expect(dialog.querySelector('[aria-label="向处理插件分享工具文字"]')?.getAttribute('aria-checked')).toBe('false');
+    await click('安装并启用');
+    expect(ipc).toHaveBeenLastCalledWith('plugin_install', expect.objectContaining({ grants }));
+    expect(host.textContent).toContain('对话组合 · 已授权 2/5');
+    expect(host.textContent).not.toContain('自动运行 · 已授权');
+  });
+
+  it.each([false, true])('主动申请逐项授权，撤销模型调用申请保留手动按钮和另一项主动申请（手机 %s）', async (mobile) => {
+    vi.stubEnv('TAURI_ENV_PLATFORM', mobile ? 'android' : 'windows');
+    const operations = Object.keys(serviceOperations);
+    const next: PluginManifest = {
+      ...manifest, api: '^2.8',
+      services: { routes: [], settings: [], hostOperations: operations },
+      ui: [{
+        id: 'ask', label: '问模型', slot: 'agent.input.right',
+        view: { kind: 'host', operation: 'model.ask', label: '询问', input: '你好' },
+      }],
+      permissions: { required: ['ui:ask'], optional: ['host:model.ask', ...operations.map((op) => `invoke:${op}`)] },
+    };
+    const selected = ['ui:ask', 'host:model.ask', 'invoke:model.ask', 'invoke:terminal.inspect'];
+    const remaining = ['ui:ask', 'host:model.ask', 'invoke:terminal.inspect'];
+    const installed = { ...plugin, manifest: next, services: { accounts: [], activeAccount: null, settings: {}, hasData: false } };
+    pick.mockResolvedValueOnce('service.zip');
+    ipc.mockResolvedValueOnce([])
+      .mockResolvedValueOnce({ manifest: next, digest: plugin.digest, current: null, downgrade: false })
+      .mockResolvedValueOnce({ ...installed, grants: selected })
+      .mockResolvedValueOnce({ ...installed, revision: 'r2', grants: remaining });
+    await render({ mobile });
+    await click('导入插件');
+    const dialog = document.querySelector('[role=dialog]')!;
+    for (const text of [
+      '每次仍需你核对目标并确认', '可能产生费用', '记忆会交给插件', '命令须通过风险检查',
+      '另行确认要分享的指标', '消耗额度', '文件名可能包含敏感信息',
+    ]) expect(dialog.textContent).toContain(text);
+    const toggle = (label: string) => document.querySelector<HTMLButtonElement>(`[role=switch][aria-label="${label}"]`)!;
+    for (const { label } of Object.values(serviceOperations)) {
+      expect(toggle('主动申请 · ' + label).getAttribute('aria-checked')).toBe('false');
+    }
+    const manual = '应用操作 · 调用当前模型';
+    const ask = '主动申请 · ' + serviceOperations['model.ask'].label;
+    const inspect = '主动申请 · ' + serviceOperations['terminal.inspect'].label;
+    await act(async () => toggle(manual).click());
+    expect(toggle(ask).getAttribute('aria-checked')).toBe('false');
+    for (const label of [ask, inspect]) await act(async () => toggle(label).click());
+    await click('安装并启用');
+    expect(ipc).toHaveBeenLastCalledWith('plugin_install', expect.objectContaining({ grants: selected }));
+    expect(host.textContent).toContain(`主动申请 · 已授权 2/${operations.length}`);
+    await click('管理');
+    await act(async () => toggle(ask).click());
+    expect(toggle(manual).getAttribute('aria-checked')).toBe('true');
+    expect(toggle(inspect).getAttribute('aria-checked')).toBe('true');
+    await click('保存权限');
+    expect(ipc).toHaveBeenLastCalledWith('plugin_change', expect.objectContaining({ change: 'permissions', grants: remaining }));
+    expect(host.textContent).toContain(`主动申请 · 已授权 1/${operations.length}`);
+    expect(ipc.mock.calls.map(([cmd]) => cmd)).toEqual(['plugin_list', 'plugin_inspect', 'plugin_install', 'plugin_change']);
+  });
+
+  it.each([false, true])('必需的主动申请公开费用风险，授予工具分享不会允许加工其他工具（手机 %s）', async (mobile) => {
+    const next: PluginManifest = {
+      ...manifest, api: '^2.8', actions: [],
+      services: {
+        routes: [], settings: [], hostOperations: ['image.generate'], shareOutput: true,
+        hooks: [{ event: 'toolOutput', op: 1 }], outputTools: ['plugin:sample.reader:weather'],
+        tools: [{ id: 'search', name: '查找', description: '查询记录', parameters: { type: 'object' }, op: 2 }],
+      },
+      permissions: { required: ['invoke:image.generate', 'tool:search'], optional: ['output.share', 'hook:toolOutput'] },
+    };
+    const grants = [...next.permissions.required, 'output.share'];
+    pick.mockResolvedValueOnce('sharing.zip');
+    ipc.mockResolvedValueOnce([])
+      .mockResolvedValueOnce({ manifest: next, digest: plugin.digest, current: null, downgrade: false })
+      .mockResolvedValueOnce({ ...plugin, manifest: next, grants });
+    await render({ mobile });
+    await click('导入插件');
+    const dialog = document.querySelector('[role=dialog]')!;
+    expect(dialog.textContent).toContain('主动申请 · ' + serviceOperations['image.generate'].label);
+    expect(dialog.textContent).toContain('可能消耗额度或产生费用');
+    expect(dialog.textContent).toContain('plugin:sample.reader:weather');
+    expect(dialog.querySelectorAll('[role=switch]')).toHaveLength(2);
+    const share = dialog.querySelector<HTMLButtonElement>('[aria-label="向处理插件分享工具文字"]')!;
+    await act(async () => share.click());
+    expect(dialog.querySelector('[aria-label="对话组合 · 加工指定工具的输出"]')?.getAttribute('aria-checked')).toBe('false');
+    await click('安装并启用');
+    expect(ipc).toHaveBeenLastCalledWith('plugin_install', expect.objectContaining({ grants }));
+  });
+
+  it.each([false, true])('旧包预留的主动申请和工具分享权限没有明确声明时仍不可授权（手机 %s）', async (mobile) => {
+    const old: PluginManifest = {
+      ...manifest, api: '^2.7', actions: [],
+      services: {
+        routes: [], settings: [],
+        tools: [{ id: 'search', name: '查找', description: '查询记录', parameters: { type: 'object' }, op: 1 }],
+      },
+      permissions: { required: [], optional: ['tool:search', 'output.share', 'invoke:model.ask'] },
+    };
+    pick.mockResolvedValueOnce('old.zip');
+    ipc.mockResolvedValueOnce([])
+      .mockResolvedValueOnce({ manifest: old, digest: plugin.digest, current: null, downgrade: false })
+      .mockResolvedValueOnce({ ...plugin, manifest: old, grants: ['tool:search'] });
+    await render({ mobile });
+    await click('导入插件');
+    const dialog = document.querySelector('[role=dialog]')!;
+    expect(dialog.textContent?.match(/当前版本不支持/g)).toHaveLength(2);
+    const switches = dialog.querySelectorAll<HTMLButtonElement>('[role=switch]');
+    expect(switches).toHaveLength(1);
+    await act(async () => switches[0].click());
+    await click('安装并启用');
+    expect(ipc).toHaveBeenLastCalledWith('plugin_install', expect.objectContaining({ grants: ['tool:search'] }));
   });
 
   it.each([false, true])('对话组合的七个新权限单独同意，授权改写输入和处理结果不放开历史或工具调用（手机 %s）', async (mobile) => {
@@ -1588,10 +1735,61 @@ describe('插件服务与账号入口', () => {
     expect(ipc.mock.calls.map(([cmd]) => cmd)).toEqual(['plugin_list', 'plugin_ui_run', 'plugin_ui_run', 'plugin_ui_run']);
   });
 
+  it.each([false, true])('2.8 的网络能力逐项展示，同一地址的不同服务不合并权限，登录只列已授权范围（手机 %s）', async (mobile) => {
+    const { manifest } = accountPlugin(loggedOut.manifest.id);
+    manifest.api = '^2.8';
+    const routes = manifest.services!.routes;
+    const endpoint = routes[0].endpoint;
+    routes[0] = {
+      ...routes[0], method: 'POST', pathKeys: ['project', 'channel'], queryKeys: ['页码'],
+      headerKeys: ['X-Request-Id'], bodyFormat: 'form', cookies: true,
+    };
+    routes[1] = { ...routes[1], endpoint, method: 'GET', stream: 'websocket' };
+    routes.push({
+      id: 'report', name: '看报告', endpoint, method: 'POST', useAccount: true,
+      bodyFormat: 'binary', stream: 'http', pathKeys: ['private-report'],
+    });
+    manifest.permissions.optional.push('network:report');
+    const installed = { ...loggedOut, manifest, grants: [...loggedOut.grants, 'network:quota'] };
+    pick.mockResolvedValueOnce('service.zip');
+    ipc.mockResolvedValueOnce([]).mockResolvedValueOnce({
+      manifest, digest: installed.digest, current: null, downgrade: false,
+    }).mockResolvedValueOnce(installed);
+    await render({ mobile });
+    await click('导入插件');
+    const panel = sheet();
+    for (const text of [
+      '追加路径段 "project"、"channel"', '查询参数 "页码"', '请求头 "X-Request-Id"',
+      '提交表单数据', '仅在本次操作中', 'Cookie', 'WebSocket 双向连接', 'HTTP 流式接收',
+      '可能消耗流量并产生费用', '可发送二进制数据', '"private-report"',
+    ]) expect(panel.textContent).toContain(text);
+    expect(panel.querySelector('[aria-label="访问服务 · 查询额度"]')?.getAttribute('aria-checked')).toBe('false');
+    await toggle(0);
+    await click('安装并启用');
+    expect(ipc).toHaveBeenLastCalledWith('plugin_install', expect.objectContaining({ grants: installed.grants }));
+    await click('插件设置');
+    const account = sheet().querySelector('[aria-label=插件账号]')!;
+    expect(account.textContent!.split(endpoint)).toHaveLength(2);
+    const rows = [...account.querySelectorAll('p')];
+    const form = rows.find((p) => p.textContent === 'POST · 模型目录')!.parentElement!;
+    const socket = rows.find((p) => p.textContent === 'GET · 查询额度')!.parentElement!;
+    expect(form.textContent).toContain('提交表单数据');
+    expect(form.textContent).toContain('Cookie');
+    expect(form.textContent).not.toContain('WebSocket');
+    expect(socket.textContent).toContain('WebSocket 双向连接');
+    expect(socket.textContent).not.toContain('Cookie');
+    expect(account.textContent).not.toContain('二进制数据');
+    expect(account.textContent).not.toContain('private-report');
+    expect(account.textContent).not.toContain('HTTP 流式接收');
+  });
+
   it.each([false, true])('逐项披露授权和换令牌地址，未勾选的服务不会在登录时取得凭据（手机 %s）', async (mobile) => {
     const { digest, grants } = loggedOut;
     const { manifest } = accountPlugin(loggedOut.manifest.id);
-    manifest.api = '^2.6';
+    manifest.api = '^2.8';
+    const oauth = manifest.services!.accounts!.oauth!;
+    oauth.authorizationParams = { prompt: 'select_account', audience: 'api://models' };
+    oauth.tokenParams = { tenant: 'demo-tenant' };
     manifest.services!.routes[0].queryKeys = ['关键词', 'page size'];
     manifest.services!.routes[1].queryKeys = ['未授权参数'];
     const installed = { ...loggedOut, manifest, grants: [...grants, 'storage.local'] };
@@ -1604,6 +1802,7 @@ describe('插件服务与账号入口', () => {
     const preview = sheet().textContent;
     for (const expected of [
       'https://login.example.com/authorize', 'https://login.example.com/tenant', 'https://token.example.com/token',
+      'prompt = select_account', 'audience = api://models', 'tenant = demo-tenant',
       '公开配置', 'marcel-public', 'models、usage', 'X-Api-Key', '使用当前账号', 'https://models.example.com/v1/chat',
       'GET', 'https://models.example.com/catalog', 'POST', 'https://usage.example.com/quota', '在本机保存和读取数据',
       '"关键词"', '"page size"', '"未授权参数"', '参数值可能写入服务日志',
@@ -1622,6 +1821,8 @@ describe('插件服务与账号入口', () => {
     expect(host.textContent).toContain('请在「插件设置」登录账号');
     await click('插件设置');
     expect(sheet().textContent).toContain('https://models.example.com/v1/chat');
+    expect(sheet().textContent).toContain('prompt = select_account');
+    expect(sheet().textContent).toContain('tenant = demo-tenant');
     expect(sheet().textContent).toContain('https://models.example.com/catalog');
     expect(sheet().textContent).toContain('"关键词"');
     expect(sheet().textContent).toContain('参数值可能写入服务日志');

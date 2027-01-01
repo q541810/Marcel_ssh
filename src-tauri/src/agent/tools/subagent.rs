@@ -417,6 +417,23 @@ pub(super) fn failure_detail(state: &AppState, sub_task_id: &str) -> String {
     format_failure_detail(reason.as_deref())
 }
 
+/// 两种子任务都沿用工具派发器的超时标记。普通失败不增加额外字段。
+pub(super) fn failure_metadata(
+    task_id: &str,
+    conversation_id: &str,
+    timed_out: bool,
+) -> serde_json::Value {
+    let mut meta = json!({
+        "subTaskId": task_id,
+        "subConversationId": conversation_id,
+        "status": "failed",
+    });
+    if timed_out {
+        meta["was_timeout"] = json!(true);
+    }
+    meta
+}
+
 /// 附在完成 / 失败 / 取消 / 空结论末尾的续派提示。交回时改用正文开头的未完成标记。
 pub(super) fn continue_hint(sub_conversation_id: &str) -> String {
     format!(
@@ -438,7 +455,7 @@ pub(super) fn was_handed_back(state: &AppState, sub_task_id: &str) -> bool {
 
 /// 子 agent 交回时，结果 metadata 上的 `kind`（前端契约，驼峰）：主对话里的时间线卡
 /// 据此把这一项显示成「已交回、未完成」而不是「完成」。正常完成的结果不带 `kind`。
-pub(super) const SUBAGENT_HAND_BACK_KIND: &str = "subagentHandBack";
+pub(in crate::agent) const SUBAGENT_HAND_BACK_KIND: &str = "subagentHandBack";
 
 /// 给交回的结果 metadata 打上标记（纯函数，`subagent` / `local_subagent` 共用）。
 fn mark_handed_back(meta: &mut serde_json::Value) {
@@ -1202,7 +1219,7 @@ impl AgentTool for SubagentTool {
                 ));
             }
         };
-        let result = handle.join().await;
+        let result = handle.join_with_status().await;
 
         // ── 汇总结果 ──
         let status = state
@@ -1261,7 +1278,7 @@ impl AgentTool for SubagentTool {
             base
         };
 
-        match classify_subagent_result(result, &status) {
+        match classify_subagent_result(result.report, &status) {
             SubagentOutcome::Report(text) => {
                 let handed_back = was_handed_back(&state, &sub_task_id);
                 if handed_back {
@@ -1296,11 +1313,11 @@ impl AgentTool for SubagentTool {
                         continue_hint(&sub_conversation_id)
                     ),
                 )
-                .with_metadata(result_meta(json!({
-                    "subTaskId": sub_task_id,
-                    "subConversationId": sub_conversation_id,
-                    "status": "failed",
-                }))))
+                .with_metadata(result_meta(failure_metadata(
+                    &sub_task_id,
+                    &sub_conversation_id,
+                    false,
+                ))))
             }
             SubagentOutcome::Cancelled => {
                 log::info!("Subtask {} cancelled", sub_task_id);
@@ -1328,11 +1345,11 @@ impl AgentTool for SubagentTool {
                         continue_hint(&sub_conversation_id)
                     ),
                 )
-                .with_metadata(result_meta(json!({
-                    "subTaskId": sub_task_id,
-                    "subConversationId": sub_conversation_id,
-                    "status": "failed",
-                }))))
+                .with_metadata(result_meta(failure_metadata(
+                    &sub_task_id,
+                    &sub_conversation_id,
+                    result.timed_out,
+                ))))
             }
         }
     }

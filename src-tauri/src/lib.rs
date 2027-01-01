@@ -1007,6 +1007,10 @@ pub fn run() {
             // 插件只服务于本机交互入口。界面启动时按授权核对包和清单，
             // 不初始化 WASM 实例，不向 MCP 暴露管理接口。
             let plugins = plugins::PluginManager::new(&app_state.config_dir);
+            let service_events = app.handle().clone();
+            plugins.observe_invocations(move || {
+                let _ = service_events.emit_to("main", "plugin-service-changed", ());
+            });
             // 各端复用同一套调度。只接收用户界面的事件类型，不传连接、路径或输出。
             tauri::async_runtime::spawn(plugins.clone().run_automations());
             let events = plugins.clone();
@@ -1195,6 +1199,12 @@ pub fn run() {
             commands::plugin_catalog::plugin_catalog_preview,
             commands::plugin_catalog::plugin_catalog_apply,
             commands::plugin_catalog::plugin_catalog_discard,
+            commands::plugin_invocation::plugin_service_requests,
+            commands::plugin_invocation::plugin_service_permit,
+            commands::plugin_invocation::plugin_service_model_budget,
+            commands::plugin_invocation::plugin_service_reply,
+            commands::plugin_service_web::plugin_service_web_target,
+            commands::plugin_service_web::plugin_service_web_run,
             commands::plugin_file_services::plugin_file_service,
             commands::plugin_file_services::plugin_check_file_service,
             commands::plugin_activity::plugin_task_order,

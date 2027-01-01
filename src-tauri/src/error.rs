@@ -45,6 +45,9 @@ pub enum AppError {
     PluginConflict(String),
     #[error("LLM error: {0}")]
     Llm(String),
+    /// 只供宿主判断终态，保留前端已有的 Llm 错误契约。
+    #[error("LLM error: {0}")]
+    LlmTimeout(String),
     #[error("Config error: {0}")]
     Config(String),
     #[error("IO error: {0}")]
@@ -139,7 +142,7 @@ impl Serialize for AppError {
                     AppError::Agent(_) => "Agent",
                     AppError::ConversationBusy(_) => "ConversationBusy",
                     AppError::PluginConflict(_) => "PluginConflict",
-                    AppError::Llm(_) => "Llm",
+                    AppError::Llm(_) | AppError::LlmTimeout(_) => "Llm",
                     AppError::Config(_) => "Config",
                     AppError::Update(_) => "Update",
                     AppError::Network(_) => "Network",

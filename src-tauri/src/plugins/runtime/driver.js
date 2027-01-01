@@ -42,7 +42,8 @@
           const body = parse(wire);
           // 显式 resume 会释放整个实例，无法保存 Promise。需要它时仍可直接返回原协议的步骤。
           if (hasOwn(body, "result") || hasOwn(body, "useOriginalRequest") ||
-              (body.call && hasOwn(body.call, "resume")) || (body.emit && hasOwn(body.emit, "resume"))) {
+              (body.call && hasOwn(body.call, "resume")) || (body.emit && hasOwn(body.emit, "resume")) ||
+              (body.service?.capability && hasOwn(body.service.capability, "resume"))) {
             throw null;
           }
           turn.wire = wire;

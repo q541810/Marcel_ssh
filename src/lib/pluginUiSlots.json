@@ -9,6 +9,7 @@
   "agent.message.body": {"label":"消息正文","kind":"content","keyed":true,"targets":["conversation","message"]},
   "agent.tool.after": {"label":"工具卡片尾部","kind":"list","keyed":true},
   "agent.tool.body": {"label":"工具卡片内容","kind":"content","keyed":true},
+  "agent.card": {"label":"插件会话卡片","kind":"content","keyed":true,"since":"2.8"},
   "terminal.toolbar": {"label":"终端工具栏","kind":"list","keyed":false,"targets":["terminal"]},
   "terminal.tab": {"label":"终端标签","kind":"entry","keyed":false,"targets":["terminal"]},
   "terminal.menu": {"label":"终端操作菜单","kind":"entry","keyed":false,"targets":["terminal"]},

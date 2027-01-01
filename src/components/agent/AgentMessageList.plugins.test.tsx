@@ -10,6 +10,7 @@ import { PluginUiRuntime } from '@/components/plugins/pluginUiRuntime';
 import { composeUserInput } from '@/lib/userInput';
 import { OutputPage } from '@/lib/liveOutputSegments';
 import { useMemoryStore } from '@/stores/memoryStore';
+import { storedMessageToAgentMessage } from '@/stores/messageConversion';
 import AgentMessageList from './AgentMessageList';
 import ToolCallCard from './ToolCallCard';
 
@@ -93,6 +94,90 @@ function render(content: ReactNode, mobile = false, entries = allSlots) {
 }
 
 describe('对话消息和工具卡的插件展示边界', () => {
+  const toolName = 'plugin__test__inspect__0123456789abcdef';
+  const renderer = 'a'.repeat(64);
+  const card = {
+    type: 'report', ref: 'week-3', title: '巡检报告', text: '当前负载正常',
+    fields: { load: 42, healthy: true, trend: [{ label: '昨天', value: 2 }] },
+    toolName, pluginId: 'test', renderer,
+  };
+  const entry = { cardRenderer: renderer, ...registration({
+    id: 'report', slot: 'agent.card', key: 'report', mode: 'replace', label: '巡检',
+    inline: { kind: 'stack', children: [
+      { kind: 'source', path: '/fields/load', format: 'badge' },
+      { kind: 'chart', from: 'source', path: '/fields/trend', variant: 'line', label: '趋势' },
+      { kind: 'button', label: '再检查', action: 'check' },
+    ] },
+  }) };
+
+  it.each([false, true])('只有原插件同一修订的入口能展示会话卡，触屏模式 %s', async (mobile) => {
+    const run = vi.spyOn(localPlugins, 'runPluginUi').mockResolvedValue({ output: '检查通过', elapsedMs: 0, memoryBytes: 0 });
+    // 从同步或分叉后的真实历史格式重新打开，卡片和附件可以同时交付。
+    const message = storedMessageToAgentMessage({
+      id: 't', conversationId: 'copy', timestamp, createdAt: timestamp, role: 'tool', content: '工具输出',
+      toolCallsJson: JSON.stringify({
+        id: 'inspect', name: toolName, arguments: { private: '工具参数' }, success: true, blocked: false,
+        metadata: { kind: 'pluginArtifacts', card, files: [{ id: '5ab6f2de-753a-4b1c-a0ab-234543678abc' }] },
+      }),
+    });
+    const view = <AgentMessageList messages={[message]} />;
+    const other = [
+      { ...entry, pluginId: 'other' },
+      { ...entry, revision: '2', cardRenderer: 'b'.repeat(64) },
+      { ...entry, contribution: { ...entry.contribution, id: 'wildcard', key: undefined } },
+      { ...entry, contribution: { ...entry.contribution, id: 'wrong-kind', key: 'daily' } },
+      registration({ ...entry.contribution, id: 'no-binding' }),
+    ];
+    act(() => render(view, mobile, [...other, entry]));
+    expect(host.textContent).toContain('巡检报告');
+    expect(host.textContent).toContain('宿主交付的附件');
+    expect(host.textContent).toContain('42');
+    expect(host.querySelector('svg[role="img"]')).not.toBeNull();
+    expect(host.textContent).not.toContain('当前负载正常');
+    const source = sources.get('agent.card:test:report:' + renderer);
+    expect(typeof source === 'function' && JSON.parse(source())).toEqual({
+      type: card.type, title: card.title, text: card.text, fields: card.fields,
+    });
+    const buttons = Array.from(host.querySelectorAll<HTMLButtonElement>('[data-plugin-ui-inline] button'))
+      .filter((button) => button.textContent === '再检查');
+    expect(buttons).toHaveLength(1);
+    await act(async () => buttons[0].click());
+    expect(run).toHaveBeenCalledOnce();
+    expect(run.mock.calls[0][0].pluginId).toBe('test');
+    expect(run.mock.calls[0][1]).toBe('check');
+    expect(JSON.parse(run.mock.calls[0][2])).toEqual({ context: { cardType: 'report', cardRef: 'week-3' }, values: {} });
+    act(() => host.querySelector<HTMLButtonElement>('button[aria-pressed]')!.click());
+    expect(host.textContent).toContain('当前负载正常');
+    expect(host.textContent).not.toContain('再检查');
+    act(() => host.querySelector<HTMLButtonElement>('button[aria-pressed]')!.click());
+    expect(host.textContent).toContain('再检查');
+    for (const entries of [other, []]) {
+      act(() => render(view, mobile, entries));
+      expect(host.textContent).toContain('当前负载正常');
+      expect(host.textContent).not.toContain('再检查');
+    }
+    act(() => render(<ToolCallCard message={message} searchKeyword="工具输出" />, mobile, [entry]));
+    expect(host.textContent).toContain('当前负载正常');
+    expect(host.textContent).not.toContain('再检查');
+  });
+
+  it('损坏、冒名、异常的历史工具结果不能挂载卡片', () => {
+    const metadata = { kind: 'pluginCard', card };
+    for (const message of [
+      tool({ metadata }), tool({ metadata, toolName: 'generate_image' }),
+      tool({ metadata, toolName, success: false }), tool({ metadata, toolName, blocked: true }),
+      tool({ metadata, toolName, wasAborted: true }), tool({ metadata, toolName, wasTimeout: true }),
+      ...[{ pluginId: 'fake' }, { renderer: 'fake' }, { title: '冒\u202e名' }, { ref: '../foreign' },
+        { fields: { data: [{ handle: 'private' }] } }, { fields: { data: [null] } }]
+        .map((bad) => tool({ toolName, metadata: { ...metadata, card: { ...card, ...bad } } })),
+    ]) {
+      act(() => render(<ToolCallCard message={message} autoExpand />, false, [entry]));
+      expect(host.querySelector('section[aria-label="巡检报告"]')).toBeNull();
+      expect(host.textContent).not.toContain('再检查');
+      expect(host.textContent).toContain('工具输出');
+    }
+  });
+
   it.each([false, true])('仅替换用户与助手正文，复制与撤回使用原消息，触屏模式 %s', (mobile) => {
     const copy = vi.fn();
     const rollback = vi.fn();
@@ -208,6 +293,51 @@ describe('对话消息和工具卡的插件展示边界', () => {
     act(() => render(card, true, []));
     expect(host.querySelector('pre')?.textContent).toBe(data);
     expect(host.querySelector('button[aria-pressed]')).toBeNull();
+  });
+
+  it.each([false, true])('插件加工结果仅由宿主展示，原文仍在，触屏模式 %s', (mobile) => {
+    const text = '<img src="private">本轮模型文本';
+    const pluginOutput = { plugins: ['first', 'second.plugin'], text };
+    const message = tool({ toolName: 'job_list', metadata: { pluginOutput } });
+    const card = <ToolCallCard message={message} autoExpand />;
+    act(() => render(card, mobile, []));
+    expect(host.textContent).toContain('工具输出');
+    expect(host.textContent).toContain('插件已加工');
+    const details = host.querySelector('details')!;
+    const summary = details.querySelector('summary')!;
+    expect(summary.textContent).toContain('first → second.plugin');
+    expect(details.open).toBe(false);
+    act(() => summary.click());
+    expect(details.open).toBe(true);
+    expect(details.querySelector('pre')?.textContent).toBe(text);
+    expect(details.querySelector('img')).toBeNull();
+    act(() => render(card, mobile));
+    expect(host.textContent).toContain('替换正文');
+    expect(host.textContent).toContain(text);
+    expect(slots()).toEqual([['agent.tool.body', 'job_list', { tool: 'job_list' }]]);
+    expect(sources.get('agent.tool.body:job_list')).toBe('工具输出');
+  });
+
+  it('跨设备历史校验加工记录，跳过旧记录、附件、异常状态和不受支持的工具', () => {
+    const pluginOutput = { plugins: ['demo'], text: '只给模型' };
+    const valid = { toolName: 'job_list', metadata: { pluginOutput } };
+    for (const patch of [
+      { metadata: {} }, { metadata: { files: [], pluginOutput } },
+      { success: false }, { blocked: true }, { wasAborted: true }, { wasTimeout: true },
+      { toolName: 'bash' }, { toolName: 'plugin__no__share' },
+      { metadata: { pluginOutput: { ...pluginOutput, plugins: ['无效'] } } },
+      { metadata: { pluginOutput: { ...pluginOutput, text: '禁止\u202e反向' } } },
+    ]) {
+      act(() => render(<ToolCallCard message={tool({ ...valid, ...patch })} autoExpand />, true, []));
+      expect(host.textContent).not.toMatch(/插件已加工|只给模型|禁止/);
+    }
+    const shared = tool({
+      toolName: 'plugin__source__tool__0123456789abcdef',
+      metadata: { pluginOutput, publicText: '仅可分享' },
+    });
+    act(() => render(<ToolCallCard message={shared} autoExpand />, true, []));
+    expect(host.textContent).toContain('只给模型');
+    expect(host.textContent).not.toContain('仅可分享');
   });
 
   it('长日志按需读取完整文本，不因显示或替换卡片而提前解压', () => {

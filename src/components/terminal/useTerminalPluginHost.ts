@@ -111,6 +111,14 @@ async function execute(
   }
 }
 
+/** 主动请求与按钮均走后端预检、逐次确认和指标分享，不传入终端实例或选区。 */
+export function terminalServiceActions(prompts: PromptApi, id: string, privacy: boolean): PluginHost['actions'] {
+  return {
+    'terminal.execute': (request) => execute(prompts, request, id, privacy),
+    'terminal.inspect': (request) => execute(prompts, request, id, privacy, true),
+  };
+}
+
 /** 工具栏、标签、菜单用同一份会话归属。在菜单消失后仍随终端与连接代次失效。 */
 export function useTerminalPluginHost(...slots: string[]) {
   const { registry } = useContext(PluginUiRuntime);
@@ -170,8 +178,7 @@ export function useTerminalPluginHost(...slots: string[]) {
           await writeText(text);
           return '已复制命令';
         },
-        'terminal.execute': (request) => execute(prompts, request, id, privacy),
-        'terminal.inspect': (request) => execute(prompts, request, id, privacy, true),
+        ...terminalServiceActions(prompts, id, privacy),
       },
     });
     return () => lifetime.abort();

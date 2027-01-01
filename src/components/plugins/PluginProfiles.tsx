@@ -75,6 +75,7 @@ function ProfileRow({ profile, registry, active, issue, busy, onEdit, onApply }:
   onApply: () => void;
 }) {
   const { name, plugins, providers, modelId } = profile;
+  const showIds = new Set(plugins.map((plugin) => plugin.name)).size < plugins.length;
   const services = providers.flatMap(({ kind, pluginId }) => {
     if (!pluginId) return [];
     const plugin = plugins.find((member) => member.id === pluginId);
@@ -89,7 +90,12 @@ function ProfileRow({ profile, registry, active, issue, busy, onEdit, onApply }:
         </span>}
       </div>
       <p className="text-meta text-fg-secondary">
-        {plugins.length ? '参与插件 · ' + plugins.map((p) => p.name).join('、') : '不使用 Agent 插件'}
+        {plugins.length > 1 ? '处理顺序 · ' : plugins.length ? '参与插件 · ' : '不使用 Agent 插件'}
+        {plugins.map((plugin, index) => (
+          <span key={plugin.id}>
+            {index > 0 && ' → '}<bdi>{plugin.name}</bdi>{showIds && <>（<bdi>{plugin.id}</bdi>）</>}
+          </span>
+        ))}
       </p>
       {services.map((line) => <p key={line} className="text-meta text-fg-secondary"><bdi>{line}</bdi></p>)}
       <p className="text-meta text-fg-secondary">

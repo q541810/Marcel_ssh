@@ -24,9 +24,78 @@ use crate::error::AppError;
 const TOOLS_BASE: &str = "https://api.deepseek.com/v1/tools";
 const RETRY_BACKOFF: Duration = Duration::from_millis(500);
 
+/// Agent 仍使用现有的退避和降级策略。插件获得的单次确认只允许命中
+/// 用户刚才核对的那个端点一次，不允许重定向或重试。
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum RequestPolicy {
+    Agent,
+    Confirmed,
+}
+
+impl RequestPolicy {
+    pub(super) fn client(self, timeout: Duration) -> reqwest::ClientBuilder {
+        let builder = Client::builder().timeout(timeout);
+        match self {
+            Self::Agent => builder,
+            Self::Confirmed => builder
+                .retry(reqwest::retry::never())
+                .redirect(reqwest::redirect::Policy::none()),
+        }
+    }
+
+    pub(super) async fn response_text(
+        self,
+        mut response: reqwest::Response,
+        who: &str,
+    ) -> Result<String, AppError> {
+        let failed = |e| AppError::Agent(format!("failed to read {} response: {}", who, e));
+        if self == Self::Agent {
+            return response.text().await.map_err(failed);
+        }
+        if !response.status().is_success() {
+            // 错误页可能回显请求头。主动调用只需要状态码，不读取服务诊断。
+            return Ok(String::new());
+        }
+        // 后续还要解析 HTML 或 JSON。按解压后的实际大小控制手机内存，不能只看 Content-Length。
+        let mut bytes = Vec::new();
+        while let Some(chunk) = response.chunk().await.map_err(failed)? {
+            if bytes.len().saturating_add(chunk.len()) > crate::plugins::MAX_BUFFER_BYTES * 4 {
+                return Err(AppError::Agent("服务响应过大，未继续读取".into()));
+            }
+            bytes.extend_from_slice(&chunk);
+        }
+        String::from_utf8(bytes).map_err(|_| AppError::Agent("服务未返回 UTF-8 文本".into()))
+    }
+
+    pub(super) async fn post(
+        self,
+        custom_url: Option<&str>,
+        path: &str,
+        who: &'static str,
+        key: &str,
+        payload: &Value,
+        timeout: Duration,
+    ) -> Result<String, AppError> {
+        if self == Self::Agent {
+            return match custom_url {
+                Some(url) => post_json_custom(url, who, key, payload, timeout).await,
+                None => post_json(path, key, payload, timeout).await,
+            };
+        }
+        let url = custom_url
+            .map(str::to_owned)
+            .unwrap_or_else(|| format!("{TOOLS_BASE}/{path}"));
+        post_with_retry(&url, who, key, payload, timeout, None, &|_, _| {
+            AppError::Agent("服务请求失败，未自动重试".into())
+        })
+        .await
+    }
+}
+
 /// 读取 DeepSeek 工具类 Key；没配或为空白时给出能指向设置页的错误。
 pub(crate) fn load_api_key() -> Result<String, AppError> {
     keychain::get(&SecretSlot::DeepseekToolsApiKey)?
+        .map(zeroize::Zeroizing::new)
         .map(|key| key.trim().to_string())
         .filter(|key| !key.is_empty())
         .ok_or_else(|| {
@@ -63,7 +132,7 @@ async fn post_json_at(
         api_key,
         payload,
         timeout,
-        backoff,
+        Some(backoff),
         &|status, body| http_error(path, status, body),
     )
     .await
@@ -85,7 +154,7 @@ pub(crate) async fn post_json_custom(
         api_key,
         payload,
         timeout,
-        RETRY_BACKOFF,
+        Some(RETRY_BACKOFF),
         &|status, body| {
             AppError::Agent(format!(
                 "{} HTTP {}: {}",
@@ -129,11 +198,16 @@ async fn post_with_retry(
     api_key: &str,
     payload: &Value,
     timeout: Duration,
-    backoff: Duration,
+    backoff: Option<Duration>,
     to_error: &(dyn Fn(StatusCode, &str) -> AppError + Sync),
 ) -> Result<String, AppError> {
-    let client = Client::builder()
-        .timeout(timeout)
+    let policy = if backoff.is_some() {
+        RequestPolicy::Agent
+    } else {
+        RequestPolicy::Confirmed
+    };
+    let client = policy
+        .client(timeout)
         .build()
         .map_err(|e| AppError::Agent(format!("failed to create HTTP client: {}", e)))?;
     let key = api_key.trim();
@@ -151,15 +225,12 @@ async fn post_with_retry(
             .map_err(|e| AppError::Agent(format!("{} request failed: {}", who, e)))?;
 
         let status = resp.status();
-        let body = resp
-            .text()
-            .await
-            .map_err(|e| AppError::Agent(format!("failed to read {} response: {}", who, e)))?;
+        let body = policy.response_text(resp, who).await?;
 
         if status.is_success() {
             return Ok(body);
         }
-        if attempt < max_attempts(status) {
+        if let Some(backoff) = backoff.filter(|_| attempt < max_attempts(status)) {
             tokio::time::sleep(backoff * attempt as u32).await;
             continue;
         }
@@ -272,6 +343,25 @@ mod tests {
             "{request}"
         );
         assert!(request.contains(r#"{"query":"q"}"#), "{request}");
+    }
+
+    #[tokio::test]
+    async fn plugin_service_web_does_not_retry_a_rate_limit_or_return_the_response() {
+        let (base, seen) = serve_sequence(vec![(429, "untrusted-body")]);
+        let error = RequestPolicy::Confirmed
+            .post(
+                Some(&base),
+                "search",
+                "test",
+                "local-fixture",
+                &serde_json::json!({"query":"test"}),
+                Duration::from_secs(5),
+            )
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("未自动重试"));
+        assert!(!error.to_string().contains("untrusted-body"));
+        assert_eq!(seen.lock().unwrap().len(), 1);
     }
 
     #[tokio::test]

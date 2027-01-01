@@ -64,6 +64,7 @@ pub(super) enum LoopOutcome {
     Failed {
         message: String,
         notification: Option<String>,
+        timed_out: bool,
     },
 }
 
@@ -72,15 +73,17 @@ impl LoopOutcome {
         Self::Failed {
             message,
             notification: None,
+            timed_out: false,
         }
     }
 
-    pub(super) fn model_failed(message: String) -> Self {
+    pub(super) fn model_failed(message: String, timed_out: bool) -> Self {
         let first_line = message.lines().next().unwrap_or(&message);
         let notification = Some(format!("错误信息: {first_line}"));
         Self::Failed {
             message,
             notification,
+            timed_out,
         }
     }
 
@@ -141,6 +144,7 @@ impl LoopOutcome {
             Self::Failed {
                 message,
                 notification,
+                ..
             } => {
                 send(StreamEvent::Error {
                     message: message.clone(),

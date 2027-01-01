@@ -133,20 +133,30 @@ pub struct AgentSpec {
 /// [`AgentManager::spawn`] 返回的任务句柄。
 ///
 /// 主任务通常 fire-and-forget（drop 句柄即可，spawn 内部已保证终态与取消
-/// 清理）；子任务需要 [`AgentTaskHandle::join`] 拿回调研结果文本。
+/// 清理）；子任务通过 `join_with_status` 拿回报告和终态。
 pub struct AgentTaskHandle {
     pub task_id: String,
-    join: tokio::task::JoinHandle<Option<String>>,
+    join: tokio::task::JoinHandle<JoinedTask>,
+}
+
+#[derive(Default)]
+pub(super) struct JoinedTask {
+    pub(super) report: Option<String>,
+    pub(super) timed_out: bool,
 }
 
 impl AgentTaskHandle {
     pub async fn join(self) -> Option<String> {
+        self.join_with_status().await.report
+    }
+
+    pub(super) async fn join_with_status(self) -> JoinedTask {
         let task_id = self.task_id.clone();
         match self.join.await {
             Ok(result) => result,
             Err(e) => {
                 log::error!("agent task {} join error: {}", task_id, e);
-                None
+                JoinedTask::default()
             }
         }
     }
@@ -1109,11 +1119,19 @@ impl AgentManager {
             }
             drop(cancel_registration);
             drop(permit);
-            let result = outcome
+            // 停止与失败在 finalize_task 中定序。随 join 交付最终标记，避免任务表清理后丢失超时。
+            let timed_out = matches!(
+                outcome,
+                LoopOutcome::Failed {
+                    timed_out: true,
+                    ..
+                }
+            );
+            let report = outcome
                 .publish(&app, &state_cleanup, &task_id_owned, is_subtask)
                 .await;
             prune_terminal_tasks(&state_cleanup, 200);
-            result
+            JoinedTask { report, timed_out }
         });
 
         log::info!("Agent task started: {} ({:?})", task_id, spec.mode);

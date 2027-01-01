@@ -12,7 +12,7 @@ use tauri::AppHandle;
 
 use super::{is_task_cancelled, PersistedToolResult, MAX_CONCURRENT_TOOL_EXECUTIONS};
 use crate::agent::conversation_persister::ConversationPersister;
-use crate::agent::hooks::tool::ToolChange;
+use crate::agent::hooks::tool::{execution::Processed, ToolChange};
 use crate::agent::plan_handler::{handle_plan_tool_output, PlanToolOverride};
 use crate::agent::risk::Disposition;
 use crate::agent::tool_dispatcher::{
@@ -37,6 +37,7 @@ struct SingleToolExecution {
     index: usize,
     persisted: PersistedToolResult,
     tool_msg: LlmMessage,
+    model_content: Option<String>,
     was_cancelled_or_aborted: bool,
 }
 
@@ -226,6 +227,12 @@ pub(super) async fn execute_tool_batches(
                 success: item.success,
                 blocked: item.blocked || !known,
                 timed_out: item.was_timeout,
+                handed_back: item
+                    .metadata
+                    .as_ref()
+                    .and_then(|v| v.get("kind"))
+                    .and_then(serde_json::Value::as_str)
+                    == Some(crate::agent::tools::subagent::SUBAGENT_HAND_BACK_KIND),
             });
         }
         let tool_result_json = serde_json::to_string(&res.persisted).ok();
@@ -244,6 +251,11 @@ pub(super) async fn execute_tool_batches(
                 &db_id,
                 Some(&res.persisted.id),
             );
+            // 只在本任务请求主模型时临时替换。缺少宿主消息 ID 不猜测归属，
+            // 不能用模型提供的工具调用 ID 影响其它结果、命令审批或压缩摘要。
+            if let Some(text) = res.model_content {
+                dispatcher.hooks.remember_tool_output(db_id, text);
+            }
         }
         messages.push(res.tool_msg);
     }
@@ -521,6 +533,7 @@ async fn execute_single_tool(
             index,
             persisted,
             tool_msg,
+            model_content: None,
             was_cancelled_or_aborted: true,
         };
     }
@@ -550,9 +563,12 @@ async fn execute_single_tool(
             .await
     };
 
-    if !is_task_cancelled(state, task_id) {
-        finish_tool_output(env, tc, &tool_ctx, change, &mut exec).await;
-    }
+    let processed = if !is_task_cancelled(state, task_id) {
+        finish_tool_output(env, tc, &tool_ctx, change, &mut exec).await
+    } else {
+        None
+    };
+    let mut model_content = None;
     // 处理插件补充说明时也可能取消。必须仍走下方统一回收路径。
     let cancelled_after = is_task_cancelled(state, task_id);
     if cancelled_after {
@@ -585,6 +601,7 @@ async fn execute_single_tool(
         exec.success = false;
         exec.summary = format!("{} (aborted)", tc.name);
     } else {
+        model_content = processed.and_then(|output| output.record(&mut exec.metadata));
         // Emit result to frontend
         emit_event(app, event_name, &exec.event(tc));
     }
@@ -622,6 +639,7 @@ async fn execute_single_tool(
         index,
         persisted,
         tool_msg,
+        model_content,
         was_cancelled_or_aborted: cancelled_after,
     }
 }
@@ -634,7 +652,7 @@ async fn finish_tool_output(
     ctx: &ToolContext,
     change: Option<&ToolChange>,
     exec: &mut DispatchResult,
-) {
+) -> Option<Processed> {
     if let Some(ref meta) = exec.metadata {
         if let Some(reason) = handle_plan_tool_output(
             &tc.name,
@@ -661,6 +679,31 @@ async fn finish_tool_output(
             }
         }
     }
+    let hooks = &env.dispatcher.hooks;
+    let mut processed = None;
+    if exec.executed
+        && exec.success
+        && !exec.blocked
+        && !exec.was_timeout
+        && !exec.was_aborted
+        && exec.image_paths.is_none()
+        && hooks.processes_tool(&tc.name)
+    {
+        if let (Some(tool), Some(data)) = (env.registry.get(&tc.name), exec.metadata.as_ref()) {
+            let work = hooks.process_tool(tool.as_ref(), data);
+            let result = tokio::select! {
+                biased;
+                () = crate::agent::tools::task_cancelled(ctx) => return None,
+                result = hooks.guard_controls(work) => result.and_then(|value| value),
+            };
+            match result {
+                Ok(value) => processed = value,
+                Err(reason) => exec
+                    .summary
+                    .push_str(&format!(" · 已保留原输出（{reason}）")),
+            }
+        }
+    }
     if let Some(change) = change {
         let status = if exec.executed {
             "已按确认执行"
@@ -668,28 +711,44 @@ async fn finish_tool_output(
             "未执行"
         };
         exec.summary = format!("{} · {}", change.reason, exec.summary);
-        exec.output = format!("[{}，{status}]\n{}", change.reason, exec.output);
+        let prefix = format!("[{}，{status}]\n", change.reason);
+        exec.output.insert_str(0, &prefix);
+        if let Some(output) = &mut processed {
+            output.text.insert_str(0, &prefix);
+        }
     }
 
-    let hooks = &env.dispatcher.hooks;
     if !exec.executed || exec.was_aborted || !hooks.annotates_tools() {
-        return;
+        return processed;
     }
     let note = hooks.annotate_tool(&tc.name, exec.success, exec.blocked, exec.was_timeout);
     let note = tokio::select! {
         biased;
-        () = crate::agent::tools::task_cancelled(ctx) => return,
-        result = hooks.guard_controls(note) => result.and_then(|value| value),
+        () = crate::agent::tools::task_cancelled(ctx) => return None,
+        result = hooks.guard_controls(note) => match result {
+            Ok(value) => value,
+            Err(reason) => {
+                // 等补充说明时组合发生变化，不再采用之前的加工结果。
+                processed = None;
+                Err(reason)
+            }
+        },
     };
     let note = note.unwrap_or_else(|reason| format!("[未采用插件补充说明：{reason}]"));
     if !note.is_empty() {
-        exec.output.push_str(if exec.was_timeout {
+        let status = if exec.was_timeout {
             "\n\n[宿主记录：工具执行超时]\n"
         } else if exec.success {
             "\n\n[宿主记录：工具执行成功]\n"
         } else {
             "\n\n[宿主记录：工具执行失败]\n"
-        });
+        };
+        exec.output.push_str(status);
         exec.output.push_str(&note);
+        if let Some(output) = &mut processed {
+            output.text.push_str(status);
+            output.text.push_str(&note);
+        }
     }
+    processed
 }

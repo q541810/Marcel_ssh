@@ -319,6 +319,7 @@ impl Dispatch {
             None
         };
         Ok(ExtensionIo {
+            invocation_conversation: self.host.invocation_conversation.clone(),
             authority: Authority {
                 registry: self.host.registry.clone(),
                 target: ExtensionTarget {
@@ -540,6 +541,7 @@ impl Dispatch {
         // 记忆的乐观更新只属于记忆服务自身，不跨包共享键值空间。
         authority.memory = None;
         let io = ExtensionIo {
+            invocation_conversation: parent.invocation_conversation.clone(),
             authority,
             progress: parent.progress.clone(),
             media,

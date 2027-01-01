@@ -252,6 +252,7 @@ async fn edit(
             "index".into(),
             previous.map(|row| row["attempt"].as_str().unwrap().to_owned()),
             action,
+            None,
         )
         .await?;
     Ok(serde_json::to_value(jobs)
@@ -580,3 +581,6 @@ async fn a_checkpoint_can_only_resume_with_the_same_exchange_selection() {
         .await
         .unwrap();
 }
+
+#[path = "job_wait_sessions.rs"]
+mod waiting;

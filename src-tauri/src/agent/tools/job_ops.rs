@@ -761,6 +761,10 @@ impl AgentTool for JobListTool {
         "job_list"
     }
 
+    fn supports_query_policy(&self) -> bool {
+        true
+    }
+
     fn description(&self) -> &str {
         "List the background jobs this app is tracking for you (running and already finished), \
          with their ids, descriptions, commands and statuses. These are records of commands \

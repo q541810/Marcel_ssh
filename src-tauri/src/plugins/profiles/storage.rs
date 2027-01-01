@@ -22,6 +22,7 @@ pub(in crate::plugins) fn init(db: &Connection) -> Result<()> {
             name TEXT NOT NULL,
             revision TEXT,
             digest TEXT NOT NULL,
+            position INTEGER NOT NULL DEFAULT 0,
             PRIMARY KEY(profile_id,plugin_id)
          );
          CREATE TABLE IF NOT EXISTS plugin_profile_services (
@@ -60,6 +61,17 @@ pub(in crate::plugins) fn init(db: &Connection) -> Result<()> {
            AFTER INSERT ON plugins
            BEGIN UPDATE plugin_profile_members SET revision=NULL WHERE plugin_id=NEW.id; END;",
     )?;
+    // 2.7 及以前的组合和旧客户端重新写入的成员均为 0，保持历史上的插件 ID 顺序。
+    let ordered: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('plugin_profile_members') WHERE name='position')",
+        [],
+        |row| row.get(0),
+    )?;
+    if !ordered {
+        db.execute_batch(
+            "ALTER TABLE plugin_profile_members ADD COLUMN position INTEGER NOT NULL DEFAULT 0;",
+        )?;
+    }
     Ok(())
 }
 
@@ -152,6 +164,44 @@ pub(super) fn remove(
     Ok(old)
 }
 
+/// 只调整事件顺序不会更换成员、授权或服务。核对现有绑定后保留会话选择，
+/// 让已经在处理请求的服务完成；旧的编辑器仍须凭组合修订重新读取。
+fn reordered_only(current: &Profile, draft: &ProfileSave, members: &[Installed]) -> bool {
+    if current.problem.is_some()
+        || current.name != draft.name.trim()
+        || current.model_id != draft.model_id
+        || current.plugins.len() != members.len()
+        || current.providers.len() != super::profile_kinds().count()
+        || current.providers.iter().any(|choice| {
+            draft
+                .providers
+                .iter()
+                .find(|p| p.kind == choice.kind)
+                .and_then(|p| p.plugin_id.as_ref())
+                != choice.plugin_id.as_ref()
+        })
+    {
+        return false;
+    }
+    let positions: std::collections::HashMap<_, _> = members
+        .iter()
+        .enumerate()
+        .map(|(index, item)| (&item.manifest.id, index))
+        .collect();
+    let mut changed = false;
+    for (index, old) in current.plugins.iter().enumerate() {
+        let Some(&position) = positions.get(&old.id) else {
+            return false;
+        };
+        let next = &members[position];
+        if old.revision.as_ref() != Some(&next.revision) || old.digest != next.digest {
+            return false;
+        }
+        changed |= index != position;
+    }
+    changed
+}
+
 pub(super) fn save(
     db: &Connection,
     draft: &ProfileSave,
@@ -169,6 +219,10 @@ pub(super) fn save(
             (id, Vec::new())
         }
         (Some(id), Some(previous)) => {
+            let current = read(db, id)?;
+            if current.revision != *previous {
+                return Err(PluginError::Conflict);
+            }
             // 编辑不能把未显示或不认识的服务静默改回内置。
             let mut overrides =
                 db.prepare("SELECT kind FROM plugin_profile_overrides WHERE profile_id=?1")?;
@@ -201,6 +255,17 @@ pub(super) fn save(
             )? != 1 {
                 return Err(PluginError::Conflict);
             }
+            if reordered_only(&current, draft, members) {
+                let mut update = db.prepare(
+                    "UPDATE plugin_profile_members SET position=?3 WHERE profile_id=?1 AND plugin_id=?2",
+                )?;
+                for (position, item) in members.iter().enumerate() {
+                    if update.execute(params![id, item.manifest.id, position])? != 1 {
+                        return Err(PluginError::Conflict);
+                    }
+                }
+                return Ok((id.clone(), Vec::new()));
+            }
             db.execute(
                 "DELETE FROM plugin_profile_overrides WHERE profile_id=?1",
                 [id],
@@ -209,16 +274,17 @@ pub(super) fn save(
         }
         _ => return Err(PluginError::Conflict),
     };
-    for item in members {
+    for (position, item) in members.iter().enumerate() {
         db.execute(
-            "INSERT INTO plugin_profile_members(profile_id,plugin_id,name,revision,digest)
-                VALUES (?1,?2,?3,?4,?5)",
+            "INSERT INTO plugin_profile_members(profile_id,plugin_id,name,revision,digest,position)
+                VALUES (?1,?2,?3,?4,?5,?6)",
             params![
                 id,
                 item.manifest.id,
                 item.manifest.name,
                 item.revision,
-                item.digest
+                item.digest,
+                position
             ],
         )?;
     }
@@ -272,7 +338,7 @@ pub(super) fn read(db: &Connection, id: &str) -> Result<Profile> {
         .ok_or(PluginError::Conflict)?;
     let mut members = db.prepare(
         "SELECT plugin_id,name,revision,digest FROM plugin_profile_members
-            WHERE profile_id=?1 ORDER BY plugin_id",
+            WHERE profile_id=?1 ORDER BY position,plugin_id",
     )?;
     item.plugins = members
         .query_map([id], |row| {

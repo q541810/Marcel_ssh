@@ -1,6 +1,7 @@
 //! GUI 进程共用一个调度器。定时器只保存下次唤醒时间，事件只保存种类。
 //! 不注册系统作业，不保留 WASM 实例，不把 SSH 或文件句柄交给插件。
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::OnceLock;
 use std::time::Duration;
 
 use futures::{future::BoxFuture, stream::FuturesUnordered, StreamExt};
@@ -26,19 +27,24 @@ struct Pending {
     started: bool,
     closed: bool,
     refresh: bool,
-    events: VecDeque<AutomationEvent>,
+    events: VecDeque<(AutomationEvent, i64)>,
+    sequence: i64,
+    // 新修订的自动化只接受此位置之后的事件。长任务有自己的登记序号。
+    automation_after: i64,
 }
 
 #[derive(Default)]
 pub(super) struct Signals {
     pending: Mutex<Pending>,
     wake: Notify,
+    // 不跨启动沿用。普通自动化及未等待事件的手机无需为长任务访问数据库。
+    job_owner: OnceLock<String>,
 }
 
 enum Signal {
     Stop,
     Refresh,
-    Events(VecDeque<AutomationEvent>),
+    Events(VecDeque<(AutomationEvent, i64)>),
 }
 
 impl Signals {
@@ -59,17 +65,50 @@ impl Signals {
             return;
         }
         // 保持最近一次变化的顺序。例如连接、断开、再连接以后最后看到的是连接。
-        pending.events.retain(|e| *e != event);
-        pending.events.push_back(event);
+        pending.events.retain(|(e, _)| *e != event);
+        pending.sequence += 1;
+        let seq = pending.sequence;
+        pending.events.push_back((event, seq));
         self.wake.notify_one();
+    }
+
+    pub(super) fn job_owner(&self) -> Option<&str> {
+        self.job_owner.get().map(String::as_str)
+    }
+
+    /// 和 push 共用顺序。已经发生但尚在排队的事件不能继续刚提交的等待。
+    pub(super) fn arm_job(&self) -> super::Result<(&str, i64)> {
+        let pending = self.pending.lock();
+        if pending.closed {
+            return Err(PluginError::Cancelled);
+        }
+        let owner = self
+            .job_owner
+            .get_or_init(|| uuid::Uuid::new_v4().to_string());
+        Ok((owner, pending.sequence))
     }
 
     pub(super) fn changed(&self) {
         let mut pending = self.pending.lock();
-        // 安装、撤权、修改设置或切换账号成功后，不能由新修订接收先前的事件。
-        pending.events.clear();
+        pending.automation_after = pending.sequence;
+        // 未登记长任务时直接丢弃旧事件。已有等待时，其他包改设置不能吞掉
+        // 已经发生但尚未交付的信号。队列仍然每种事件最多保留一项。
+        if self.job_owner().is_none() {
+            pending.events.clear();
+        }
         pending.refresh = true;
         self.wake.notify_one();
+    }
+
+    fn current_events(
+        &self,
+        events: VecDeque<(AutomationEvent, i64)>,
+    ) -> VecDeque<AutomationEvent> {
+        let after = self.pending.lock().automation_after;
+        events
+            .into_iter()
+            .filter_map(|(event, sequence)| (sequence > after).then_some(event))
+            .collect()
     }
 
     pub(super) fn stop(&self) {
@@ -292,12 +331,16 @@ impl PluginManager {
                 }
                 Signal::Events(events) => events,
             };
-            // 读取失败时没有活动任务。恢复前不投递旧通知，也不沿用旧授权。
+            if !events.is_empty() && signals.job_owner().is_some() {
+                self.wake_jobs(&events).await;
+            }
+            // 读取失败时没有活动自动化。恢复前不投递旧通知，也不沿用旧授权。
             if retry.is_some_and(|deadline| Instant::now() >= deadline) {
                 signals.changed();
                 continue;
             }
-            let deadline = retry.or_else(|| schedule.enqueue(events, Instant::now()));
+            let deadline =
+                retry.or_else(|| schedule.enqueue(signals.current_events(events), Instant::now()));
             schedule.dispatch(&self);
             tokio::select! {
                 _ = signals.wake.notified() => {},

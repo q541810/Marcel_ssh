@@ -212,6 +212,106 @@ async fn ordered_package_rewrites_are_atomic_on_cancellation_or_revocation() {
     ));
 }
 
+#[tokio::test]
+async fn profile_order_drives_model_and_tool_hooks_and_is_frozen_per_task() {
+    use crate::plugins::ProviderKind;
+    let dir = tempfile::tempdir().unwrap();
+    let host = PluginManager::new(dir.path());
+    let mut members = Vec::new();
+    for id in ["order.z", "order.a", "order.outside"] {
+        let reply = json!({"result":{"text":id}}).to_string();
+        let note = json!({"result":{"append":id}}).to_string();
+        let wat = format!(
+            r#"(data (i32.const 8192) {reply:?})
+               (data (i32.const 12288) {note:?})
+               (func (export "run") (param i32 i32) (result i32)
+                 local.get 0 i32.const 2 i32.eq if
+                   i32.const 0 i32.const 12288 i32.const {b} memory.copy i32.const {b} return
+                 end
+                 i32.const 0 i32.const 8192 i32.const {a} memory.copy i32.const {a})"#,
+            a = reply.len(),
+            b = note.len(),
+        );
+        let package = test_plugin_bundle(id, "1.0.0", &wat, |manifest| {
+            manifest["api"] = json!("^2.7");
+            manifest["actions"] = json!([]);
+            manifest["permissions"] =
+                json!({"required":["hook:replyTransform","hook:toolResult"],"optional":[]});
+            manifest["services"] = json!({"hooks":[
+                {"event":"replyTransform","op":1}, {"event":"toolResult","op":2}
+            ]});
+        });
+        let preview = host
+            .inspect(async { Ok(package.clone()) }, "preview".into())
+            .await
+            .unwrap();
+        let item = host
+            .install(
+                async { Ok(package) },
+                preview.digest,
+                None,
+                preview.manifest.permissions.required,
+                "install".into(),
+            )
+            .await
+            .unwrap();
+        if id != "order.outside" {
+            members.push(json!({"id":id,"revision":item.revision}));
+        }
+    }
+    let providers: Vec<_> = ProviderKind::ALL
+        .into_iter()
+        .map(|kind| json!({"kind":kind,"pluginId":null}))
+        .collect();
+    let mut save = json!({"op":"save","profile":{
+        "id":null,"name":"处理顺序","revision":null,"modelId":null,"plugins":members,"providers":providers
+    }});
+    let saved = serde_json::to_value(
+        host.change_profile("chat".into(), serde_json::from_value(save.clone()).unwrap())
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    let profile = &saved["profiles"][0];
+    let select = json!({"op":"select","id":profile["id"],"revision":profile["revision"],"selection":saved["selection"]});
+    host.change_profile("chat".into(), serde_json::from_value(select).unwrap())
+        .await
+        .unwrap();
+    let (first, items, _) = host.scoped_extensions("chat").await.unwrap();
+    let original = PluginHooks::new(&first, &items);
+    save["profile"]["id"] = profile["id"].clone();
+    save["profile"]["revision"] = profile["revision"].clone();
+    save["profile"]["plugins"].as_array_mut().unwrap().reverse();
+    host.change_profile("chat".into(), serde_json::from_value(save).unwrap())
+        .await
+        .unwrap();
+    let (next, items, _) = host.scoped_extensions("chat").await.unwrap();
+    let changed = PluginHooks::new(&next, &items);
+    for (hooks, a, b) in [
+        (&original, "order.z", "order.a"),
+        (&changed, "order.a", "order.z"),
+    ] {
+        let mut message = LlmMessage::assistant("初稿");
+        let (_stop, mut cancel) = watch::channel(false);
+        assert!(hooks
+            .transform_reply(&mut message, &mut cancel)
+            .await
+            .is_ok());
+        assert_eq!(message.content, b);
+        let notes = hooks
+            .annotate_tool("example", true, false, false)
+            .await
+            .unwrap();
+        assert_eq!(
+            notes,
+            format!("[插件 {a} 的补充说明]\n{a}\n\n[插件 {b} 的补充说明]\n{b}")
+        );
+        assert!(!hooks.for_child().transforms_reply());
+    }
+    let (global, items, _) = host.scoped_extensions("other").await.unwrap();
+    assert!(!PluginHooks::new(&global, &items).transforms_reply());
+}
+
 fn observers() -> (PluginHooks, mpsc::Receiver<Notification>, tempfile::TempDir) {
     let dir = tempfile::tempdir().unwrap();
     let (tx, rx) = mpsc::channel(QUEUE_CAPACITY);
@@ -235,6 +335,8 @@ fn observers() -> (PluginHooks, mpsc::Receiver<Notification>, tempfile::TempDir)
     .collect();
     let hooks = Hooks {
         host,
+        output_tools: BTreeMap::new(),
+        processed_tools: Mutex::default(),
         active: AtomicBool::new(true),
         targets,
         controls: Arc::default(),
@@ -259,6 +361,7 @@ fn plugin_denial_cannot_reveal_user_content_on_the_lock_screen() {
         let LoopOutcome::Failed {
             message,
             notification: Some(notification),
+            timed_out: false,
         } = intercepted(reason)
         else {
             panic!("插件拒绝必须有单独的通知文案")
@@ -353,7 +456,7 @@ fn forced_cancellation_and_failures_never_publish_ids_or_diagnostics() {
         (LoopOutcome::Forced("private-id".into()), "cancelled"),
         (LoopOutcome::Cancelled, "cancelled"),
         (
-            LoopOutcome::model_failed("private details".into()),
+            LoopOutcome::model_failed("private details".into(), false),
             "failed",
         ),
     ] {

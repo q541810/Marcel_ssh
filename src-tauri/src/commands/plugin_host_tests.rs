@@ -271,6 +271,156 @@ async fn ask_sends_one_text_only_and_revocation_interrupts_a_waiting_model() {
 }
 
 #[tokio::test]
+async fn model_service_charges_one_attempt_even_on_retryable_failure_and_rechecks_credentials() {
+    use crate::config::keychain::{self, SecretSlot};
+    use crate::llm::registry::NetPolicy;
+    use axum::http::StatusCode;
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    };
+    use tokio::sync::Notify;
+
+    let dir = tempfile::tempdir().unwrap();
+    let app = tauri::test::mock_app();
+    let mut button = setup(&app, dir.path()).await;
+    button.operation = "model.ask".into();
+    let state = app.state::<AppState>();
+    let host = app.state::<PluginManager>();
+    // 按实际到达的 HTTP 请求计数，依次给出限流、临时错误、成功但无正文。
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let seen = attempts.clone();
+    let socket = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut settings = state.settings.read().await.clone();
+    let channel = &mut settings.llm_registry.channels[0];
+    channel.base_url = format!("http://{}/v1", socket.local_addr().unwrap());
+    channel.api_key.clear();
+    // setup 随机生成渠道 ID，cfg(test) 只编入内存存储。
+    let slot = SecretSlot::LlmChannel(channel.id.clone());
+    keychain::set(&slot, KEY).unwrap();
+    settings.llm_registry.net_policy = NetPolicy {
+        retry_delay_secs: 0.01,
+        ..Default::default()
+    };
+    let retries = settings.llm_registry.net_policy.max_retries as usize;
+    assert!(retries > 0);
+    state.settings.replace(settings.clone()).await.unwrap();
+    let router = Router::new().route(
+        "/v1/chat/completions",
+        post(move || {
+            let index = seen.fetch_add(1, Ordering::SeqCst);
+            async move {
+                let (code, mime, data) = match index {
+                    1 => (StatusCode::SERVICE_UNAVAILABLE, "application/json", r#"{"error":{"message":"busy"}}"#),
+                    2 => (StatusCode::OK, "text/event-stream",
+                        "data: {\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n"),
+                    _ => (StatusCode::TOO_MANY_REQUESTS, "application/json", r#"{"error":{"message":"limited"}}"#),
+                };
+                (code, [("content-type", mime)], data)
+            }
+        }),
+    );
+    let server = tokio::spawn(async move { axum::serve(socket, router).await.unwrap() });
+
+    let input = "ask";
+    let step = json!({"host":{"operation":"model.ask","input":input}}).to_string();
+    let wat = format!(
+        r#"(data (i32.const 8192) {step:?})
+        (func (export "run") (param i32 i32) (result i32)
+          i32.const 0 i32.const 8192 i32.const {n} memory.copy i32.const {n})"#,
+        n = step.len()
+    );
+    let id = "test.ask";
+    let grants = vec!["invoke:model.ask".to_string()];
+    let bytes = test_plugin_bundle(id, "1.0.0", &wat, |manifest| {
+        manifest["api"] = json!("^2.8");
+        manifest["permissions"] = json!({"required":grants,"optional":[]});
+        manifest["services"] = json!({"hostOperations":["model.ask"]});
+    });
+    let caller = install(&host, bytes, grants).await;
+    let preview = async |request: &AgentHostRequest| {
+        let mut preflight = request.clone();
+        preflight.input.clear();
+        preflight.model_selection = None;
+        let (_, view, _) = model_target(&state, &host, &settings.llm_registry, request)
+            .await
+            .unwrap();
+        preflight.expected_model = Some(view);
+        plugin_agent_host_target(app.state(), app.state(), preflight)
+            .await
+            .unwrap()
+            .selection
+    };
+    for index in 0..4 {
+        let signal = Arc::new(Notify::new());
+        let notify = signal.clone();
+        host.observe_invocations(move || notify.notify_one());
+        let run = host.inner().clone();
+        let revision = caller.revision.clone();
+        let task = tokio::spawn(async move {
+            run.run(id.into(), revision, "execute".into(), String::new(), uuid())
+                .await
+        });
+        timeout(Duration::from_secs(10), signal.notified())
+            .await
+            .unwrap();
+        let queued = serde_json::to_value(host.service_requests()).unwrap();
+        assert_eq!(queued[0]["operation"], "model.ask");
+        assert_eq!(queued[0]["input"], input);
+        let ticket = queued[0]["ticket"].as_str().unwrap();
+        let mut request = button.clone();
+        request.id = id.into();
+        request.revision = caller.revision.clone();
+        request.entry = format!("@invoke:{ticket}");
+        request.request_id = uuid();
+        request.input = input.into();
+        request.permit = Some(
+            host.service_permit(ticket.into(), request.conversation_id.clone())
+                .await
+                .unwrap(),
+        );
+        let selection = preview(&request).await;
+        assert!(!host
+            .service_model_budget(ticket, selection.clone(), None)
+            .unwrap());
+        assert!(host
+            .service_model_budget(ticket, selection.clone(), Some(1))
+            .unwrap());
+        request.model_selection = Some(selection.clone());
+        if index == 3 {
+            // 同一渠道只更换凭据。新预览无旧额度，旧预览不能带新凭据发出请求。
+            keychain::set(&slot, "another-scripted-token").unwrap();
+            let fresh = preview(&request).await;
+            assert_ne!(fresh, selection);
+            // 先以仍有额度的旧选择提交，避免查新选择时清掉旧额度掩盖执行层缺少复核。
+            assert!(host
+                .service_model_budget(ticket, selection.clone(), None)
+                .unwrap());
+            assert!(call(&app, &request)
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("重新确认"));
+            assert_eq!(attempts.load(Ordering::SeqCst), 3);
+            assert!(!host.service_model_budget(ticket, fresh, None).unwrap());
+            assert!(!host.service_model_budget(ticket, selection, None).unwrap());
+        } else {
+            assert!(call(&app, &request).await.is_err());
+            assert_eq!(attempts.load(Ordering::SeqCst), index + 1);
+            assert!(!host.service_model_budget(ticket, selection, None).unwrap());
+        }
+        host.service_reply(ticket, None).unwrap();
+        assert!(matches!(task.await.unwrap(), Err(PluginError::Cancelled)));
+    }
+    // 对照同一渠道的旧表单按钮，确认服务真的触发了自动重试条件。
+    button.model_selection = Some(preview(&button).await);
+    button.input = input.into();
+    assert!(call(&app, &button).await.is_err());
+    assert_eq!(attempts.load(Ordering::SeqCst), 3 + 1 + retries);
+    server.abort();
+}
+
+#[tokio::test]
 async fn same_model_plugin_reenabled_between_confirmation_and_call_rejects_the_old_choice() {
     use crate::plugins::MODEL_PROVIDER;
     let dir = tempfile::tempdir().unwrap();

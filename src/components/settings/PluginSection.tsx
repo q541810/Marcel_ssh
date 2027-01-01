@@ -23,6 +23,7 @@ import {
   profileHookLabels,
   providerLabels,
   publishPluginList,
+  servicePermission,
   subscribePluginUiActions,
   toolPermission,
   type InstalledPlugin,
@@ -269,6 +270,7 @@ export function PluginSection({ desktop = false, active = true, keepAlive = fals
         const tools = manifest.services?.tools;
         const hooks = manifest.services?.hooks?.filter(({ event }) => !(event in profileHookLabels));
         const profileHooks = manifest.services?.hooks?.filter(({ event }) => event in profileHookLabels);
+        const requests = manifest.services?.hostOperations;
         const automations = manifest.services?.automations;
         const providers = manifest.services?.providers;
         const grantedProviders = providers?.filter(({ kind }) => canProvide(plugin, kind)) ?? [];
@@ -282,6 +284,7 @@ export function PluginSection({ desktop = false, active = true, keepAlive = fals
         const toolCount = authorized ? tools?.filter((item) => plugin.grants.includes(toolPermission(item))).length : 0;
         const hookCount = authorized ? hooks?.filter((item) => plugin.grants.includes(hookPermission(item))).length : 0;
         const profileCount = authorized ? profileHooks?.filter((item) => plugin.grants.includes(hookPermission(item))).length : 0;
+        const requestCount = authorized ? requests?.filter((item) => plugin.grants.includes(servicePermission(item))).length : 0;
         const automationCount = authorized ? automations?.filter((item) => plugin.grants.includes(automationPermission(item))).length : 0;
         return (
           <div key={manifest.id} className="flex flex-wrap items-center gap-3 py-3">
@@ -320,6 +323,12 @@ export function PluginSection({ desktop = false, active = true, keepAlive = fals
                 <p className="mt-1 text-meta text-fg-secondary">
                   对话组合 · 已授权 {profileCount}/{profileHooks.length}
                   {!!profileCount && '，在对话模式菜单的「插件组合」中选用。'}
+                </p>
+              )}
+              {!!requests?.length && (
+                <p className="mt-1 text-meta text-fg-secondary">
+                  主动申请 · 已授权 {requestCount}/{requests.length}
+                  {!!requestCount && '，每次操作前仍需确认。'}
                 </p>
               )}
               {!!automations?.length && (

@@ -41,7 +41,7 @@ impl NamedModelProvider {
         services
             .routes
             .iter()
-            .find(|r| r.id == self.route && r.method == "POST")
+            .find(|r| r.id == self.route && r.model_route())
     }
 
     pub(in crate::plugins) fn resolve(&self, route: &ServiceRoute) -> ModelProvider {

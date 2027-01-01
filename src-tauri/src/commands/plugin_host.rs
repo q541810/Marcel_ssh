@@ -22,7 +22,8 @@ use crate::memory::service::{MemoryUse, PluginMemory};
 use crate::memory::store::StoreError;
 use crate::memory::{Scope, Source};
 use crate::plugins::{
-    AccountCredential, PluginError, PluginManager, ProviderBinding, ProviderKind, Result,
+    model_channel_parts, AccountCredential, ExtensionTarget, PluginError, PluginManager,
+    ProviderBinding, ProviderKind, Result,
 };
 use crate::AppState;
 
@@ -62,6 +63,8 @@ struct ModelView {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct HostSelection {
     selection: String,
+    #[serde(skip)]
+    credential_version: Option<u64>,
     revision: Option<String>,
     plugin_id: Option<String>,
     name: Option<String>,
@@ -74,6 +77,7 @@ impl HostSelection {
         }
         Ok(Self {
             selection: binding.selection.clone(),
+            credential_version: None,
             revision: binding.revision.clone(),
             plugin_id: binding.plugin_id.clone(),
             name: binding.name.clone(),
@@ -104,6 +108,7 @@ pub async fn plugin_agent_host_target(
         .await?;
     check_conversation(&state, &request)?;
     if request.operation == "model.ask" {
+        let manager = manager.invocation_model(&request.entry, &request.conversation_id)?;
         let registry = state.settings.read().await.llm_registry.clone();
         let (_, view, target) = model_target(&state, &manager, &registry, &request).await?;
         if request.expected_model.as_ref() != Some(&view) {
@@ -111,9 +116,17 @@ pub async fn plugin_agent_host_target(
         }
         return Ok(target);
     }
-    let binding = manager
-        .conversation_binding(&request.conversation_id, ProviderKind::Memory)
+    let (host, _, binding) = manager
+        .invocation_extensions(
+            &request.entry,
+            &request.conversation_id,
+            ProviderKind::Memory,
+        )
         .await?;
+    if binding.plugin_id.is_some() {
+        host.check_invocation_target(&request.entry, &binding.target()?)
+            .await?;
+    }
     let (_, choice) = memory_target(&state, &request, &binding).await?;
     Ok(choice)
 }
@@ -125,6 +138,7 @@ pub async fn plugin_agent_host_operation(
     request: AgentHostRequest,
 ) -> std::result::Result<String, AppError> {
     let manager = manager.for_ui(request.permit.as_deref(), &request.conversation_id)?;
+    manager.check_invoke_input(&request.entry, &request.input)?;
     if request.expected_model.is_some() {
         return Err(PluginError::Invalid("模型渠道仅供确认前核对".into()).into());
     }
@@ -141,15 +155,23 @@ pub async fn plugin_agent_host_operation(
 }
 
 fn check_conversation(state: &AppState, request: &AgentHostRequest) -> Result<()> {
+    check_main_conversation(state, &request.conversation_id, &request.connection_id)
+}
+
+pub(super) fn check_main_conversation(
+    state: &AppState,
+    conversation_id: &str,
+    connection_id: &str,
+) -> Result<()> {
     let conversation = state
         .conversation_db
-        .get_conversation(&request.conversation_id)
+        .get_conversation(conversation_id)
         .map_err(|_| PluginError::Runtime("无法读取当前对话，请稍后重试".into()))?
         .ok_or_else(|| PluginError::Denied("对话已不存在，请重新选择".into()))?;
     if conversation.parent_conversation_id.is_some()
         || conversation.archived_at.is_some()
-        || conversation.connection_id != request.connection_id
-        || request.connection_id.is_empty()
+        || conversation.connection_id != connection_id
+        || connection_id.is_empty()
     {
         return Err(PluginError::Denied("请重新打开对应机器的主对话".into()));
     }
@@ -211,6 +233,15 @@ async fn model_target(
     let (revision, name) = match plugin {
         Some(id) => {
             let (revision, name) = manager.model_identity(id).await?;
+            let (plugin, _) = model_channel_parts(id).ok_or_else(model_changed)?;
+            let target = ExtensionTarget {
+                id: plugin.to_owned(),
+                revision: revision.clone(),
+                selection: None,
+            };
+            manager
+                .check_invocation_target(&request.entry, &target)
+                .await?;
             (Some(revision), Some(name))
         }
         None => (None, None),
@@ -226,12 +257,16 @@ async fn model_target(
             .into(),
     };
     // 执行阶段只接收比对值，不接收可用于发包的参数。凭据和请求头不参与序列化。
+    let credential_version = plugin
+        .is_none()
+        .then(|| crate::config::keychain::channel_credential_version(&channel.id));
     let route = serde_json::to_vec(&(
         &request.conversation_id,
         &request.connection_id,
         &id,
         &view,
         &revision,
+        credential_version,
     ))
     .map_err(|_| model_changed())?;
     let selection = format!("{:x}", Sha256::digest(route));
@@ -240,6 +275,7 @@ async fn model_target(
         view,
         HostSelection {
             selection,
+            credential_version,
             revision,
             name,
             plugin_id: plugin.map(str::to_owned),
@@ -271,10 +307,13 @@ async fn model(
         });
         return Ok(serde_json::Value::Array(models.collect()).to_string());
     }
+    let manager = &manager.invocation_model(&request.entry, &request.conversation_id)?;
     let (id, _, target) = model_target(state, manager, &registry, request).await?;
     if request.model_selection.as_ref() != Some(&target.selection) {
         return Err(model_changed());
     }
+    let explicit_budget = manager.charge_service_model(&request.entry, &target.selection)?;
+    let credential_version = target.credential_version;
     let confirmed = target.revision.map(|revision| (manager.clone(), revision));
     // 跨设备同步可能保留模型 ID 却更换了模型名、渠道或服务地址。
     let selected = registry
@@ -288,7 +327,15 @@ async fn model(
         .cloned();
     // 读系统密钥链可能阻塞。只用已确认的模型，绝不接收插件提供的 URL、请求头或额外参数。
     let llm = tokio::task::spawn_blocking(move || {
-        let mut config = registry.resolve_model(&id)?.config;
+        let resolved = registry.resolve_model(&id)?;
+        if resolved.credential_version != credential_version {
+            return Err(AppError::Agent("渠道凭据已更改，请重新确认".into()));
+        }
+        let mut config = resolved.config;
+        // 一次授权不能被渠道层的重试再次消费。旧版按钮保留原有的重试配置。
+        if explicit_budget {
+            config.max_retries = 0;
+        }
         // extra_body 能覆盖完整消息、工具列表、续传标识和模型名。这里仅允许单条纯文本。
         config.extra_body = None;
         LlmManager::new_with_plugin(config, confirmed)
@@ -302,6 +349,9 @@ async fn model(
         if current_model(state, live, request) != request.model_id
             || live.find_model(&selected.id) != Some(&selected)
             || live.model_channel(&selected.channel_id).ok().flatten() != channel.as_ref()
+            || credential_version.is_some_and(|version| {
+                crate::config::keychain::channel_credential_version(&selected.channel_id) != version
+            })
         {
             return Err(PluginError::Denied("模型或渠道已更改，请重新确认".into()));
         }
@@ -421,11 +471,14 @@ async fn memory(
     request: &AgentHostRequest,
 ) -> Result<String> {
     memory_enabled(state).await?;
-    let (host, _, bindings) = manager.scoped_extensions(&request.conversation_id).await?;
-    let binding = bindings
-        .iter()
-        .find(|binding| binding.kind == ProviderKind::Memory)
-        .ok_or(PluginError::Conflict)?;
+    let (host, _, binding) = manager
+        .invocation_extensions(
+            &request.entry,
+            &request.conversation_id,
+            ProviderKind::Memory,
+        )
+        .await?;
+    let binding = &binding;
     let confirmed = async || {
         let (target, choice) = memory_target(state, request, binding).await?;
         if request.memory.as_ref() != Some(&choice) {
@@ -434,6 +487,8 @@ async fn memory(
         Ok(target)
     };
     let plugin = if binding.plugin_id.is_some() {
+        host.check_invocation_target(&request.entry, &binding.target()?)
+            .await?;
         Some(PluginMemory::bound(&host, binding, MemoryUse::Interactive).await?)
     } else {
         None

@@ -12,6 +12,8 @@ use super::{
     http_get, task_cancelled, web_search, AgentTool, ToolContext, ToolOutput, ToolRegistry,
 };
 use crate::agent::risk::Disposition;
+use crate::config::keychain::{SecretSlot, WebCredentials};
+use crate::config::settings::{ExperimentalSettings, HttpFetchMode, WebSearchMode};
 use crate::error::AppError;
 use crate::plugins::{
     ExtensionCall, ExtensionTarget, Installed, PluginError, PluginManager, ProviderBinding,
@@ -212,7 +214,7 @@ impl PluginWebTool {
 }
 
 /// 搜索词或工具参数原样外发时，普通锚点可以保留，登录回调中的令牌必须拦截。
-fn public_address(value: &str) -> bool {
+pub(in crate::agent) fn public_address(value: &str) -> bool {
     checked_address(value, false).is_some()
 }
 
@@ -374,8 +376,15 @@ struct SearchHit {
 }
 
 fn search_output(query: &str, count: usize, reply: Value) -> Result<ToolOutput, &'static str> {
+    Ok(web_search::plugin_output(
+        query,
+        parse_search(count, reply)?,
+    ))
+}
+
+fn parse_search(count: usize, reply: Value) -> Result<Vec<web_search::SearchResult>, &'static str> {
     let reply: SearchReply = serde_json::from_value(reply).map_err(|_| BAD_RESULTS)?;
-    let results = reply
+    reply
         .results
         .into_iter()
         .take(count)
@@ -387,8 +396,7 @@ fn search_output(query: &str, count: usize, reply: Value) -> Result<ToolOutput, 
                 date: None,
             })
         })
-        .collect::<Result<_, &'static str>>()?;
-    Ok(web_search::plugin_output(query, results))
+        .collect()
 }
 
 pub(super) struct PluginPage {
@@ -410,6 +418,111 @@ fn parse_page(url: String, reply: Value) -> Result<PluginPage, AppError> {
         title: page.title,
         text: page.text,
     })
+}
+
+/// 服务调用不允许借 Agent 工具的 JSON 入口附加其它字段。即使选中内置实现，
+/// 也和网页插件一样先检查查询文本、公开网址和敏感参数。
+pub(crate) enum WebRequest {
+    Search(String, usize),
+    Fetch(String),
+}
+
+impl WebRequest {
+    /// 不探测密钥链；Tavily 读取可能借用同一服务的搜索密钥，所以同时绑定两个槽位。
+    pub(crate) fn credentials(
+        binding: &ProviderBinding,
+        exp: &ExperimentalSettings,
+    ) -> WebCredentials {
+        let slots = match binding.kind {
+            _ if binding.plugin_id.is_some() => Vec::new(),
+            ProviderKind::WebSearch if exp.web_search_v2.mode == WebSearchMode::Api => {
+                vec![web_search::search_key_slot(exp.web_search_v2.provider)]
+            }
+            ProviderKind::WebFetch => match exp.http_fetch_mode {
+                HttpFetchMode::Custom => vec![SecretSlot::CustomFetchApiKey],
+                HttpFetchMode::Deepseek => vec![SecretSlot::DeepseekToolsApiKey],
+                HttpFetchMode::Tavily => {
+                    http_get::tavily_fetch_slots(exp.web_search_v2.provider).collect()
+                }
+                HttpFetchMode::Html | HttpFetchMode::Browser => Vec::new(),
+            },
+            _ => Vec::new(),
+        };
+        WebCredentials::capture(slots)
+    }
+
+    pub(crate) fn parse(kind: ProviderKind, input: &str) -> crate::plugins::Result<Self> {
+        let invalid =
+            || PluginError::Denied("只能提交非空搜索词或公开网页地址，请移除私有地址和凭据".into());
+        if !crate::agent::hooks::visible::shareable(input) {
+            return Err(invalid());
+        }
+        match kind {
+            ProviderKind::WebSearch => {
+                let (query, count) =
+                    search_request(&json!({"query":input})).map_err(|_| invalid())?;
+                Ok(Self::Search(query, count))
+            }
+            ProviderKind::WebFetch => public_url(input.trim())
+                .map(Self::Fetch)
+                .ok_or_else(invalid),
+            _ => Err(invalid()),
+        }
+    }
+
+    pub(crate) fn parameters(&self) -> Value {
+        match self {
+            Self::Search(query, count) => json!({"query":query, "count":count}),
+            Self::Fetch(url) => json!({"url":url}),
+        }
+    }
+
+    pub(crate) fn plugin_text(&self, reply: Value) -> crate::plugins::Result<String> {
+        let text = match self {
+            Self::Search(query, count) => {
+                let results = parse_search(*count, reply)
+                    .map_err(|_| PluginError::Invalid(BAD_RESULTS.into()))?;
+                web_search::service_text(query, &results)
+            }
+            Self::Fetch(url) => {
+                let page = parse_page(url.clone(), reply)
+                    .map_err(|_| PluginError::Invalid(BAD_PAGE.into()))?;
+                format!("{}\n\n{}", page.title, page.text)
+            }
+        };
+        Self::public_text(text)
+    }
+
+    pub(crate) async fn builtin(
+        &self,
+        exp: &ExperimentalSettings,
+        config_dir: &std::path::Path,
+        credentials: &WebCredentials,
+    ) -> crate::plugins::Result<String> {
+        let text = match self {
+            Self::Search(query, count) => {
+                let mut results =
+                    web_search::search_once(exp, config_dir, credentials, query, *count).await?;
+                for item in &mut results {
+                    item.url = public_url(&item.url).ok_or_else(|| {
+                        PluginError::Denied("搜索服务返回了非公开地址，未转交插件".into())
+                    })?;
+                }
+                web_search::service_text(query, &results)
+            }
+            Self::Fetch(url) => http_get::fetch_once(exp, url, credentials).await?,
+        };
+        Self::public_text(text)
+    }
+
+    fn public_text(text: String) -> crate::plugins::Result<String> {
+        if text.contains('\0') || !crate::agent::hooks::visible::shareable(&text) {
+            return Err(PluginError::Denied(
+                "网页结果可能包含私有链接或凭据，未转交插件".into(),
+            ));
+        }
+        Ok(text)
+    }
 }
 
 #[cfg(test)]

@@ -195,6 +195,7 @@ pub async fn plugin_terminal_prepare(
         command,
     } = request;
     let plugins = plugins.for_ui(permit.as_deref(), &session_id)?;
+    plugins.check_invoke_command(&entry, &command, &fields)?;
     let op = operation(&fields)?;
     let permit = plugins
         .ui_host_request(

@@ -14,6 +14,7 @@ import { useMessagePluginRun, useMessagePluginState } from '@/hooks/messagePlugi
 import { hostKey, PluginUiRuntime, usePluginEntries, type PluginPage } from './pluginUiRuntime';
 import { usePluginHostAction } from './usePluginHostAction';
 import { PluginView } from './PluginView';
+import { widgetChannels } from './pluginWidgetChannels';
 import { PluginEntryIcon } from './PluginEntryIcon';
 import { sourceRenderer, type SourceText } from './PluginSource';
 import { PluginNativeParts, type NativeParts } from './PluginNativeParts';
@@ -73,6 +74,7 @@ function Surface({ entry, context, parents, host, node, page, active: enabled = 
   const runtime = useContext(PluginUiRuntime);
   const active = useContext(MobileSurfaceVisible) && enabled;
   const c = entry.contribution;
+  const channels = useMemo(() => widgetChannels(runtime.registry, entry), [runtime.registry, entry]);
   // 有宿主操作的表单可能含用户刚授权读取的内容，不能留在虚拟列表缓存里。
   const cacheKey = entry.hostOperations?.length || entry.requestableOperations?.length
     ? undefined : [...parents, entry].map(uiToken).join('/');
@@ -97,10 +99,15 @@ function Surface({ entry, context, parents, host, node, page, active: enabled = 
   const open = () => runtime.show({ entry, context, parents, host });
   const outputResult = (text: string, origin?: HostOperation) =>
     setResult((prev) => ({ output: text, resultVersion: prev.resultVersion + 1, operation: origin }));
-  function run(action: string, input: string) {
+  function run(action: string, input: string, publish?: string) {
     if (busy || (web && !web.actions?.includes(action))) return;
     controls.clear();
-    void request.run((id) => runPluginUi(entry, action, input, id), (result) => outputResult(result.output));
+    // 只有经清单检查的声明式手动按钮可以发布。host 结果、source 和 HTML 页面均不走此通路。
+    const commit = !web && publish ? channels?.begin(publish) : undefined;
+    void request.run((id) => runPluginUi(entry, action, input, id), (result) => {
+      outputResult(result.output);
+      commit?.(result.output);
+    });
   }
   function renderSlot(id: string) {
     const contributions = children?.get(entry)?.get(id);
@@ -119,6 +126,8 @@ function Surface({ entry, context, parents, host, node, page, active: enabled = 
         </Suspense>
       ) : node && (
         <PluginView cacheKey={cacheKey} node={node} context={context} run={run} output={output} resultVersion={resultVersion} busy={busy}
+          channels={active && !conflict ? channels : undefined} pluginName={entry.pluginName}
+          onReset={() => { controls.clear(); request.clear(); outputResult(''); }}
           resetPrivate={resetPrivate}
           states={active && !conflict ? entry.states : undefined}
           openIcon={c.icon && <PluginEntryIcon entry={entry} size={14} className="shrink-0" />}

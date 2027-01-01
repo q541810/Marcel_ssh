@@ -206,6 +206,15 @@ fn read_manifest(bytes: &[u8]) -> Result<Manifest> {
             json["app"].as_str(),
             semver::Version::new(2, 0, 0),
         )?;
+        let services = &json["services"];
+        if range.matches(&semver::Version::new(2, 7, u64::MAX))
+            && (["hostOperations", "outputTools"]
+                .iter()
+                .any(|&name| services[name].as_array().is_some_and(Vec::is_empty))
+                || services["shareOutput"] == false)
+        {
+            return Err(invalid("兼容 2.7 时请省略空的 hostOperations、outputTools 和关闭的 shareOutput，或把 api 下限设为 2.8"));
+        }
         if json["services"]["jobs"]
             .as_array()
             .is_some_and(Vec::is_empty)

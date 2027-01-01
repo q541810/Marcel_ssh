@@ -17,6 +17,13 @@ use super::{
 };
 
 const IDLE: Duration = Duration::from_secs(60);
+// 用户确认主动申请期间，调用方仍持有实例和同修订执行锁。回调若排队等待这些
+// 资源可能永远无法唤醒。在本次受托调用内只尝试立即获取，不影响普通请求排队。
+tokio::task_local! { pub(super) static HOST_CALLBACK: Option<Pool>; }
+
+fn busy_callback() -> PluginError {
+    PluginError::Limit("其他插件正在占用所需的运行名额，请先结束等待中的操作再重试".into())
+}
 // 资源预算针对同时在内存中的实例，不限制用户安装或启用的插件个数。
 pub(super) const SLOTS: usize = if cfg!(mobile) { 2 } else { 4 };
 
@@ -84,7 +91,7 @@ impl Drop for Slot {
             owner.state.lock().checked_out -= 1;
         }
         if let (Some(pool), Some(permit)) = (&self.pool, self.permit.take()) {
-            pool.spare.lock().merge(permit);
+            pool.inner.spare.lock().merge(permit);
         }
     }
 }
@@ -93,17 +100,66 @@ impl Drop for Slot {
 /// 各占一个实例的调用永远相互等待。借出的名额随阻塞实例一起释放。
 #[derive(Clone)]
 pub(super) struct Pool {
-    spare: Arc<Mutex<OwnedSemaphorePermit>>,
+    inner: Arc<Reserve>,
     // 持有到最后一个子调用或阻塞中的实例结束。只丢弃外层 Future 不能提前归还。
     _automation: Option<Arc<OwnedSemaphorePermit>>,
+}
+
+struct Reserve {
+    spare: Mutex<OwnedSemaphorePermit>,
+    repay: Option<(Pool, usize)>,
+}
+
+impl Drop for Reserve {
+    fn drop(&mut self) {
+        // 等到本次回调及它的所有阻塞实例都释放后，再原数交还借来的名额。
+        // 临时从全局取得的部分随本池释放，不会被原调用长期占用。
+        if let Some((origin, count)) = self.repay.take() {
+            if let Some(held) = self.spare.get_mut().split(count) {
+                origin.inner.spare.lock().merge(held);
+            }
+        }
+    }
 }
 
 impl Pool {
     fn new(spare: OwnedSemaphorePermit) -> Self {
         Self {
-            spare: Arc::new(Mutex::new(spare)),
+            inner: Arc::new(Reserve {
+                spare: Mutex::new(spare),
+                repay: None,
+            }),
             _automation: None,
         }
+    }
+
+    // 外层插件暂停等待宿主，此时协作者的预留可以借给所选服务。
+    // 单独建立子池，使服务内部依赖仍受本次核定的峰值约束。
+    fn lend(&self, capacity: &Arc<Semaphore>, count: usize) -> Result<Option<Pool>> {
+        let mut spare = self.inner.spare.lock();
+        let borrowed = count.min(spare.num_permits());
+        if borrowed == 0 || !Arc::ptr_eq(spare.semaphore(), capacity) {
+            return Ok(None);
+        }
+        let extra = (count > borrowed)
+            .then(|| {
+                capacity
+                    .clone()
+                    .try_acquire_many_owned((count - borrowed) as u32)
+                    .map_err(|_| busy_callback())
+            })
+            .transpose()?;
+        let mut permits = spare.split(borrowed).ok_or(PluginError::Conflict)?;
+        if let Some(extra) = extra {
+            permits.merge(extra);
+        }
+        Ok(Some(Pool {
+            inner: Arc::new(Reserve {
+                spare: Mutex::new(permits),
+                repay: Some((self.clone(), borrowed)),
+            }),
+            _automation: None,
+        }))
     }
 }
 
@@ -125,7 +181,13 @@ impl Slot {
 
     /// 模型请求的后续流式事件不再发起跨插件调用，立即归还预留名额。
     pub(super) fn release_spare(&mut self) {
-        self.pool = None;
+        if self
+            .pool
+            .as_ref()
+            .is_none_or(|pool| pool.inner.repay.is_none())
+        {
+            self.pool = None;
+        }
     }
 }
 
@@ -244,12 +306,22 @@ impl Execution {
         if !(1..=self.limit).contains(&count) {
             return Err(PluginError::Conflict);
         }
-        let mut permit = self
-            .capacity
-            .clone()
-            .acquire_many_owned(count as u32)
-            .await
-            .map_err(|_| PluginError::Cancelled)?;
+        let capacity = self.capacity.clone();
+        let mut permit = if let Ok(origin) = HOST_CALLBACK.try_with(Clone::clone) {
+            if let Some(origin) = origin {
+                if let Some(pool) = origin.lend(&capacity, count)? {
+                    return self.borrow_slot(&pool, key, extension);
+                }
+            }
+            capacity
+                .try_acquire_many_owned(count as u32)
+                .map_err(|_| busy_callback())?
+        } else {
+            capacity
+                .acquire_many_owned(count as u32)
+                .await
+                .map_err(|_| PluginError::Cancelled)?
+        };
         let pool = if count > 1 {
             let spare = permit.split(count - 1).ok_or(PluginError::Conflict)?;
             Some(Pool::new(spare))
@@ -265,7 +337,7 @@ impl Execution {
         key: Option<&Target>,
         extension: bool,
     ) -> Result<Slot> {
-        let permit = pool.spare.lock().split(1).ok_or_else(|| {
+        let permit = pool.inner.spare.lock().split(1).ok_or_else(|| {
             PluginError::Limit(
                 "插件嵌套调用超出本设备的运行名额，请让上游插件通过 resume 释放实例".into(),
             )
@@ -419,7 +491,30 @@ impl Ticket {
 
     pub async fn serialize(&self) -> Result<tokio::sync::OwnedMutexGuard<()>> {
         let lane = self.lane.clone().ok_or(PluginError::Conflict)?;
+        if HOST_CALLBACK.try_with(|_| ()).is_ok() {
+            self.check()?;
+            return lane.try_lock_owned().map_err(|_| busy_callback());
+        }
         self.wait(async move { Ok(lane.lock_owned().await) }).await
+    }
+
+    /// 原申请撤回时同步通知已经执行的服务。仅取消同一次登记，不能误伤复用编号的请求。
+    pub(super) fn canceller(&self) -> impl FnOnce() + Send + 'static {
+        let owner = Arc::downgrade(&self.owner);
+        let id = self.id.clone();
+        let expected = self.receiver();
+        move || {
+            if let Some(owner) = owner.upgrade() {
+                let state = owner.state.lock();
+                if state
+                    .requests
+                    .get(&id)
+                    .is_some_and(|p| expected.same_channel(&p._registration.receiver()))
+                {
+                    owner.signals.cancel(&id);
+                }
+            }
+        }
     }
 
     pub fn before_commit(&mut self) -> Result<()> {

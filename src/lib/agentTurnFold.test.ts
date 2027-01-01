@@ -1,5 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import type { AgentMessage, TurnState } from '@/lib/types';
+import { pluginMessageCard } from '@/lib/pluginCards';
+import { isDeliveredToolResult } from '@/lib/toolCallSummary';
 import {
   segmentTurns,
   turnFoldLabel,
@@ -169,6 +171,52 @@ describe('segmentTurns', () => {
     expect(seg.foldable).toBe(true);
     expect(seg.toolCallCount).toBe(3);
     expect(seg.deliverableMembers.map((m) => m.id)).toEqual(['viz1', 'viz2']);
+  });
+
+  it('插件会话卡和附件一样留在折叠过程外，失败结果不豁免', () => {
+    const toolName = 'plugin__test__inspect__0123456789abcdef';
+    const visible = tool('card', toolName);
+    visible.toolResult!.metadata = { kind: 'pluginCard', card: {
+      toolName, pluginId: 'test', renderer: 'a'.repeat(64), type: 'report', title: '报告', text: '正常',
+    } };
+    const failed = tool('failed', toolName, { success: false });
+    failed.toolResult!.metadata = visible.toolResult!.metadata;
+    const seg = segmentTurns([
+      user('u'), tool('t0'), visible, tool('t1'), failed, assistantText('a', '完成'),
+    ])[0];
+    expect(seg.foldable).toBe(true);
+    expect(seg.toolCallCount).toBe(3);
+    expect(seg.deliverableMembers.map((message) => message.id)).toEqual(['card']);
+  });
+
+  it('流式更新重算折叠时不遍历旧卡片数据，显示时重新核对当前内容', () => {
+    const toolName = 'plugin__test__inspect__0123456789abcdef';
+    const message = tool('report', toolName);
+    const rows: Record<string, string>[] = [{ label: '第一行' }];
+    let reads = 0;
+    const card = {
+      toolName, pluginId: 'test', renderer: 'a'.repeat(64), type: 'report', title: '报告', text: '正常',
+      fields: { get rows() { reads++; return rows; } },
+    };
+    message.toolResult!.metadata = { kind: 'pluginCard', card };
+    const previous = [user('u'), tool('t0'), message, tool('t1'), tool('t2'), assistantText('a', '完成')];
+    for (const text of ['答', '答案']) {
+      const segments = segmentTurns([...previous, user('next'), assistantText('tail', text)], { tailActive: true });
+      expect(segments[0].deliverableMembers.map((m) => m.id)).toEqual(['report']);
+      expect(isDeliveredToolResult(message)).toBe(true);
+    }
+    expect(reads).toBe(0);
+    expect(pluginMessageCard(message)?.renderer).toBe(card.renderer);
+    expect(reads).toBeGreaterThan(0);
+    rows[0].path = '私有字段';
+    expect(pluginMessageCard(message)).toBeUndefined();
+    rows[0] = { label: '已更正' };
+    card.renderer = 'b'.repeat(64);
+    expect(pluginMessageCard(message)?.renderer).toBe(card.renderer);
+    card.text = '不应显示\u202e';
+    expect(pluginMessageCard(message)).toBeUndefined();
+    message.toolResult!.blocked = true;
+    expect(isDeliveredToolResult(message)).toBe(false);
   });
 
   it('失败或被拦的 render_html 照旧算过程步、不豁免', () => {

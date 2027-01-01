@@ -1,5 +1,5 @@
 import { invoke } from '@tauri-apps/api/core';
-import { inspectPlugin, publishPluginList, type InstalledPlugin } from './localPlugins';
+import { inspectPlugin, publishPluginList, type InstalledPlugin, type JobWait } from './localPlugins';
 
 /** 只接收宿主的进度摘要。恢复用的数据不会经过 WebView。 */
 export interface PluginJob {
@@ -8,6 +8,9 @@ export interface PluginJob {
   status: 'running' | 'pausing' | 'paused' | 'interrupted' | 'failed' | 'completed' | 'cancelled';
   progress?: number | null;
   updatedAt: number;
+  waitFor?: JobWait;
+  listening?: boolean;
+  otherListener?: boolean;
 }
 
 export type JobAction = 'start' | 'pause' | 'resume' | 'cancel' | 'clear';
@@ -66,8 +69,12 @@ export function listPluginJobs({ id, revision }: PluginTarget) {
 }
 
 /** 传回用户看到的那次运行，防止旧窗口取消了同名的新任务。 */
-export function changePluginJob({ id, revision }: PluginTarget, jobId: string, attempt: string | null, action: JobAction) {
-  return invoke<PluginJob[]>('plugin_job_change', { id, revision, jobId, attempt, action });
+export function changePluginJob(
+  { id, revision }: PluginTarget, jobId: string, attempt: string | null, action: JobAction, input?: string,
+) {
+  return invoke<PluginJob[]>('plugin_job_change', {
+    id, revision, jobId, attempt, action, ...(input !== undefined ? { input } : {}),
+  });
 }
 
 export function pluginDiagnostics({ id, revision }: PluginTarget, clear = false) {

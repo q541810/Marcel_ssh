@@ -282,6 +282,68 @@ fn api_target(exp: &crate::config::settings::ExperimentalSettings) -> ApiSearchT
     }
 }
 
+/// 只使用确认时保存的搜索配置。API 请求不会借 Agent 的自动重试再发一次。
+/// 不返回服务诊断、响应头、尝试记录，拒绝明显的凭据回显。
+pub(super) async fn search_once(
+    exp: &crate::config::settings::ExperimentalSettings,
+    config_dir: &std::path::Path,
+    credentials: &keychain::WebCredentials,
+    query: &str,
+    count: usize,
+) -> crate::plugins::Result<Vec<SearchResult>> {
+    use super::deepseek_api::RequestPolicy;
+    use crate::plugins::PluginError;
+    let failed = || PluginError::Runtime("联网搜索失败，请检查服务设置或稍后再试".into());
+    let mode = match exp.web_search_v2.mode {
+        WebSearchMode::Browser if cfg!(mobile) => WebSearchMode::Html,
+        mode => mode,
+    };
+    let target = api_target(exp);
+    let mut key = zeroize::Zeroizing::new(String::new());
+    let attempt = if mode == WebSearchMode::Api {
+        let dir = config_dir.to_owned();
+        let provider = target.provider;
+        let approved = credentials.clone();
+        key = tokio::task::spawn_blocking(move || {
+            approved.read(|| search_api_key(provider, Some(&dir)).map(zeroize::Zeroizing::new))
+        })
+        .await
+        .map_err(|_| failed())?
+        .map_err(|_| failed())?;
+        credentials.verify().map_err(|_| failed())?;
+        let outcome = api::search_with(RequestPolicy::Confirmed, &target, &key, query, count)
+            .await
+            .map_err(|_| failed())?;
+        SearchAttempt::direct(outcome)
+    } else {
+        run_search(mode, &target, exp.web_search_endpoint, query, count, None)
+            .await
+            .map_err(|_| failed())?
+    };
+    let key = key.trim();
+    let result = attempt.outcome;
+    if result.interception.is_some()
+        || (!key.is_empty()
+            && result.results.iter().any(|item| {
+                item.url.contains(key)
+                    || item.title.contains(key)
+                    || item.snippet.contains(key)
+                    || item.date.as_ref().is_some_and(|date| date.contains(key))
+            }))
+    {
+        return Err(failed());
+    }
+    Ok(result.results)
+}
+
+/// 只保留公开的结果条目，省去给 Agent 的工具提示和执行记录。
+pub(super) fn service_text(query: &str, results: &[SearchResult]) -> String {
+    if results.is_empty() {
+        return "未找到匹配的搜索结果。".into();
+    }
+    truncate_output(format_results_for_query(query, results), MAX_OUTPUT_BYTES)
+}
+
 async fn run_search(
     mode: WebSearchMode,
     api_target: &ApiSearchTarget,
@@ -308,6 +370,16 @@ async fn run_search(
     }
 }
 
+pub(super) fn search_key_slot(provider: WebSearchApiProvider) -> SecretSlot {
+    match provider {
+        WebSearchApiProvider::Brave => SecretSlot::WebSearchApiKey,
+        WebSearchApiProvider::Tavily => SecretSlot::TavilySearchApiKey,
+        WebSearchApiProvider::Keenable => SecretSlot::KeenableSearchApiKey,
+        WebSearchApiProvider::Deepseek => SecretSlot::DeepseekToolsApiKey,
+        WebSearchApiProvider::Custom => SecretSlot::CustomSearchApiKey,
+    }
+}
+
 /// The stored key that belongs to `provider`; empty when none is saved.
 ///
 /// Each vendor has its own slot. DeepSeek shares its search/fetch key; the custom
@@ -323,10 +395,7 @@ fn search_api_key(
                 .ok_or_else(|| AppError::Config("无法确认 Brave 搜索密钥的迁移状态".into()))?;
             crate::config::tavily_migration::brave_key(config_dir, keychain::get)?
         }
-        WebSearchApiProvider::Tavily => keychain::get(&SecretSlot::TavilySearchApiKey)?,
-        WebSearchApiProvider::Keenable => keychain::get(&SecretSlot::KeenableSearchApiKey)?,
-        WebSearchApiProvider::Deepseek => keychain::get(&SecretSlot::DeepseekToolsApiKey)?,
-        WebSearchApiProvider::Custom => keychain::get(&SecretSlot::CustomSearchApiKey)?,
+        other => keychain::get(&search_key_slot(other))?,
     };
     Ok(stored.unwrap_or_default())
 }

@@ -1,5 +1,8 @@
 //! 工具改写只产生候选调用。审批、执行以及结果归属由原调度器负责。
-//! 结果扩展独立授权，只看到执行状态，绝不转交参数、摘要原文、输出或附件。
+//! toolResult 只能看到执行状态。另行授权的 toolOutput 只处理指定工具生成的公开投影。
+
+#[path = "tool_execution.rs"]
+pub(in crate::agent) mod execution;
 
 use serde::Deserialize;
 use serde_json::{json, Value};

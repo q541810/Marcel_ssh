@@ -8,7 +8,8 @@ import { canOpenEntry, decideOpen, joinRemotePath } from '@/lib/sftpFileOpen';
 import type { SftpFileEntry } from '@/lib/types';
 import { useSessionStore } from '@/stores/sessionStore';
 import { useSettingsStore } from '@/stores/settingsStore';
-import { filePluginInfo, parentDir, type FileTarget } from './fileActionModel';
+import { filePluginInfo, parentDir, targetFromTreePath, type FileTarget } from './fileActionModel';
+import { selectedFileEntry, useFileServiceTarget, type FileServiceSelection } from './pluginFileTargets';
 import { remoteFileHost, remoteFileOperation } from './pluginRemote';
 import { selectUploadFile } from './selectUploadFile';
 
@@ -19,6 +20,7 @@ interface Options {
   currentPath: string;
   loadedPath: string | null;
   entries: SftpFileEntry[];
+  serviceSelection?: FileServiceSelection;
   visible?: boolean;
   keepAliveEnabled?: boolean;
   previewFile: OpenFile | null;
@@ -209,13 +211,23 @@ export function useSftpPluginHost(options: Options) {
     };
   }
 
+  const forEntry = (entry: SftpFileEntry) => host({
+    entry, path: joinRemotePath(currentPath, entry.name),
+    name: entry.name, size: entry.size, isDir: entry.is_dir,
+  });
+  const forPreview = previewFile ? host({ ...previewFile, isDir: false, preview: previewFile }) : undefined;
+  const ready = options.loadedPath === currentPath && visible && connected && !!options.serviceSelection;
+  const selected = ready ? selectedFileEntry(options.entries, options.serviceSelection) : undefined;
+  useFileServiceTarget(sessionId, ready ? host(targetFromTreePath(currentPath)) : undefined, currentPath, 'current');
+  useFileServiceTarget(sessionId,
+    ready && previewFile ? forPreview : selected ? forEntry(selected) : undefined,
+    previewFile?.path ?? (selected ? joinRemotePath(currentPath, selected.name) : ''),
+    !previewFile && selected?.is_dir ? 'folder' : 'file');
+
   return {
-    forEntry: (entry: SftpFileEntry) => host({
-      entry, path: joinRemotePath(currentPath, entry.name),
-      name: entry.name, size: entry.size, isDir: entry.is_dir,
-    }),
+    forEntry,
     forFolder: (folder: FileTarget) => host({ ...folder }),
-    forPreview: previewFile ? host({ ...previewFile, isDir: false, preview: previewFile }) : undefined,
+    forPreview,
     closePreview: () => picture?.abort(),
   };
 }

@@ -89,6 +89,11 @@ impl From<ExtensionCall<'_>> for Kind {
                 HookEvent::ToolPlan => "工具计划",
                 HookEvent::ToolResult => "工具结果",
                 HookEvent::AgentDriver => "对话控制",
+                HookEvent::ModelRequest => "请求控制",
+                HookEvent::ReplyStream => "处理回复片段",
+                HookEvent::ToolPolicy => "工具执行策略",
+                HookEvent::ToolOutput => "处理指定工具的结果",
+                HookEvent::AgentTeam => "多角色任务",
             },
         })
     }

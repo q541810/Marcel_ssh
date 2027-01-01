@@ -134,7 +134,9 @@ fn checkpoint_space_cannot_be_reused_by_key_value_storage_until_erased() {
         "INSERT INTO plugin_state(plugin_id,digest) VALUES('demo','digest');
          UPDATE plugin_usage SET used=4194304;
          INSERT INTO plugin_jobs(revision,job_id,attempt,status,owner,updated_at,bindings,cost)
-         VALUES('r1','index','run','paused',0,0,'',1);",
+         VALUES('r1','index','run','paused',0,0,'',1);
+         INSERT INTO plugin_job_waits(revision,job_id,reason,owner,sequence)
+         VALUES('r1','index','\"connected\"','test',1);",
     )
     .unwrap();
     assert!(matches!(
@@ -144,7 +146,84 @@ fn checkpoint_space_cannot_be_reused_by_key_value_storage_until_erased() {
     db.execute("UPDATE plugins SET revision='r2'", []).unwrap();
     assert!(storage::check_quota(&db, "demo", "digest", "r1").is_ok());
     let remaining: usize = db
-        .query_row("SELECT COUNT(*) FROM plugin_jobs", [], |r| r.get(0))
+        .query_row(
+            "SELECT (SELECT COUNT(*) FROM plugin_jobs) + (SELECT COUNT(*) FROM plugin_job_waits)",
+            [],
+            |r| r.get(0),
+        )
         .unwrap();
     assert_eq!(remaining, 0);
+}
+
+#[test]
+fn waiting_jobs_require_28_on_both_devices_and_cannot_invent_signals() {
+    for bad in [
+        json!(null),
+        json!([]),
+        json!(["timer"]),
+        json!([{"input":null}]),
+        json!(["input", "input"]),
+        json!(["filesChanged", "hostKey"]),
+    ] {
+        assert!(parse(|m| m["services"]["jobs"][0]["waitFor"] = bad).is_err());
+    }
+    let mut manifest = parse(|m| {
+        m["api"] = json!("^2.7");
+        m["services"]["jobs"][0]["waitFor"] = json!(["connected", "input"]);
+    })
+    .unwrap();
+    manifest.platforms = vec!["windows".into(), "android".into()];
+    let releases = [Release {
+        manifest: &manifest,
+        withdrawn: false,
+    }];
+    for platform in ["windows", "android"] {
+        let current = Device {
+            platform,
+            ..Device::CURRENT
+        };
+        assert_eq!(
+            current.select_compatible(&manifest.id, &releases, None),
+            Some(0)
+        );
+        assert_eq!(
+            Device {
+                api: "2.7.99",
+                ..current
+            }
+            .select_compatible(&manifest.id, &releases, None),
+            None
+        );
+    }
+    let job = &manifest.services.as_ref().unwrap().jobs[0];
+    let valid =
+        |wake: Value| job.valid_input(&json!({"jobId":"index","checkpoint":{},"wake":wake}));
+    assert!(valid(json!({"event":"input","text":"继续"})));
+    assert!(valid(json!({"event":"connected"})));
+    for bad in [
+        json!({"event":"input","text":"  "}),
+        json!({"event":"input"}),
+        json!({"event":"connected","address":"private"}),
+        json!({"event":"connected","text":"文本"}),
+        json!({"event":{"connected":null}}),
+        json!({"event":"filesChanged"}),
+        json!(["connected"]),
+        json!(null),
+    ] {
+        assert!(!valid(bad));
+    }
+    assert!(waiting::extra_capacity(job, Some(JobWait::FilesChanged)).is_err());
+    assert!(
+        !job.valid_input(&json!({"jobId":"index","checkpoint":null,"wake":{"event":"connected"}}))
+    );
+    for bad in [
+        json!({"done":true,"waitFor":"connected"}),
+        json!({"checkpoint":{},"waitFor":null}),
+        json!({"checkpoint":{},"waitFor":["input"]}),
+        json!({"checkpoint":{},"waitFor":{"input":null}}),
+        json!({"checkpoint":{},"waitFor":"timer"}),
+        json!({"checkpoint":{},"waitFor":"input","text":"spoofed"}),
+    ] {
+        assert!(Step::parse(bad).is_err());
+    }
 }

@@ -59,6 +59,7 @@ describe('对话里的模型和记忆按钮', () => {
     await expect(actions['model.ask']!(source)).rejects.toThrow('重新确认');
     expect(invoke).not.toHaveBeenCalled();
     const ready = await prepareModel(source);
+    expect(ready.modelSelection).toBe(model.selection);
     expect(invoke).toHaveBeenCalledWith('plugin_agent_host_target', { request: expect.objectContaining({
       modelId: 'm2', input: '', expectedModel: {
         channelName: '测试', channelId: 'hidden', baseUrl: 'https://service.invalid',
@@ -96,6 +97,7 @@ describe('对话里的模型和记忆按钮', () => {
     for (const operation of ['memory.add', 'memory.search'] as const) {
       run.mockResolvedValueOnce(choice);
       const ready = await prepare(operation, source.signal, source.entry);
+      expect(ready?.modelSelection).toBeUndefined();
       expect(ready?.target).toBe('记忆插件 · 离线笔记（notes）');
       expect(invoke).toHaveBeenLastCalledWith('plugin_agent_host_target', { request: expect.objectContaining({
         operation, input: '', connectionId: 'machine-a',

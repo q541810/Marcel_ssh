@@ -10,6 +10,10 @@ use zeroize::Zeroizing;
 use crate::data::{DataChangeBus, DataSourceId, SyncTier};
 use crate::error::AppError;
 
+#[path = "web_credentials.rs"]
+mod web_credentials;
+pub(crate) use web_credentials::WebCredentials;
+
 /// 既有凭据的系统服务名不变。独立应用使用自己的命名空间，包括插件和回收逻辑。
 const SERVICE: &str = env!("MARCEL_KEYCHAIN_SERVICE");
 
@@ -626,6 +630,7 @@ fn should_broadcast(slot: &SecretSlot, suppress_depth: usize) -> bool {
 fn after_write(slot: &SecretSlot, value: Option<&str>) {
     // 远端落地只抑制广播，不能跳过本机缓存更新。此处仍持有 write_guard。
     CHANNEL_KEYS.changed(slot, value);
+    web_credentials::changed(slot);
     if let SecretSlot::LlmChannel(id) | SecretSlot::LlmChannelHeaders(id) = slot {
         let mut versions = CHANNEL_VERSIONS.write();
         *versions.entry(id.clone()).or_default() += 1;

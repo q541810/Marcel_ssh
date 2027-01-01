@@ -110,6 +110,20 @@ describe('插件与内置工具共用审批入口', () => {
     expect(document.body.textContent).toContain('允许的操作可能不会再次询问');
   });
 
+  it('团队队列只确认当前一项，说明后续项与停止条件', () => {
+    render(true, true, {
+      ...TOOL_CALL, name: 'plugin__workflow',
+      metadata: { kind: 'workflowApproval', pluginId: 'org.example', action: 'subtask', auto: true },
+      arguments: { description: '核对输入', prompt: '核对内容', mode: 'plan',
+        role: { name: '校对员', instructions: '仅核对文字', tools: [] },
+        team: { position: 2, total: 4, priority: -1, stopOn: 'failure' } },
+    });
+    expect(document.body.textContent).toContain('团队任务 2/4 · 优先级 -1');
+    expect(document.body.textContent).toContain('仅批准当前任务。余下 2 项会逐次询问。失败后结束队列。');
+    expect(document.body.textContent).toContain('仅核对文字');
+    expect(document.body.textContent).toContain('可能产生额外费用');
+  });
+
   it('流程插件申请子任务时注明来源、指令、费用和拒绝结果', () => {
     render(true, true, {
       ...TOOL_CALL, name: 'plugin__workflow',
@@ -152,6 +166,9 @@ describe('插件与内置工具共用审批入口', () => {
     { ...snapshot, storage: 'false' },
     { ...snapshot, handoff: 'files' },
     { ...snapshot, handoff: 'anything' },
+    { ...snapshot, serviceRequests: ['__proto__'] },
+    { ...snapshot, serviceRequests: ['model.ask', 'model.ask'] },
+    { ...snapshot, serviceRequests: ['unknown.service'] },
     { ...snapshot, pluginName: '普通工具\u202e' },
     { ...snapshot, routes: [null] },
     { ...snapshot, routes: [{ endpoint: 'https://private@example.test/', method: 'GET', useAccount: true }] },
@@ -168,6 +185,39 @@ describe('插件与内置工具共用审批入口', () => {
     expect(container.textContent).not.toContain('非当前会话');
     expect(container.querySelector('bdi')).toBeNull();
     expect(JSON.parse(container.querySelector('pre')!.textContent!)).toEqual(args);
+  });
+
+  it.each([
+    { pathKeys: ['page'] }, { headerKeys: ['X-Request-Id'] }, { stream: 'websocket' },
+  ])('GET 也可能通过路径、请求头或 WebSocket 发送文件信息 %o', (options) => {
+    render(true, true, {
+      ...TOOL_CALL, name, arguments: {},
+      metadata: { ...snapshot, filesRead: true, routes: [{
+        method: 'GET', endpoint: 'https://example.test/catalog', useAccount: true,
+        ...options, path: { page: '不要展示' }, headers: { 'X-Request-Id': '不要展示' },
+      }] },
+    });
+    expect(container.textContent).toContain('可向以下服务发送数据');
+    expect(container.textContent).toContain('可能上传到上述服务');
+    expect(container.textContent).not.toContain('不要展示');
+    if ('pathKeys' in options) expect(container.textContent).toContain('路径段 "page"');
+    if ('headerKeys' in options) expect(container.textContent).toContain('请求头 "X-Request-Id"');
+    if ('stream' in options) expect(container.textContent).toContain('WebSocket 双向连接');
+  });
+
+  it.each([
+    { pathKeys: ['page', 'page'] }, { pathKeys: ['../'] }, { headerKeys: ['X-ID', 'x-id'] },
+    { headerKeys: ['x\nkey'] }, { cookies: 'false' }, { bodyFormat: 'form' },
+    { stream: 'websocket', cookies: true }, { stream: 'unknown' }, { stream: 'websocket', method: 'POST' },
+  ])('损坏的网络快照不能降级为普通 GET %o', (options) => {
+    render(true, true, {
+      ...TOOL_CALL, name, arguments: {},
+      metadata: { ...snapshot, routes: [{
+        method: 'GET', endpoint: 'https://example.test/catalog', useAccount: false, ...options,
+      }] },
+    });
+    expect(container.querySelector('[role="alert"]')?.textContent).toContain('无法核实插件身份和权限');
+    expect(container.textContent).not.toContain('可访问以下服务');
   });
 
   it('查询参数单独列在固定地址下，只展示快照授权的参数名，不拼接请求值', () => {
@@ -188,6 +238,19 @@ describe('插件与内置工具共用审批入口', () => {
     expect(container.textContent).toContain('"page size"');
     expect(container.textContent).toContain('参数值可能写入服务日志');
     expect(container.textContent).not.toContain('不应显示的查询值');
+  });
+
+  it('主动调用宿主服务只显示本轮授权，不依据工具参数补授权或把审批当成自动授权', () => {
+    render(true, true, {
+      ...TOOL_CALL, name,
+      metadata: { ...snapshot, serviceRequests: ['model.ask', 'web.search'] },
+      arguments: { serviceRequests: ['memory.add'] },
+    });
+    expect(container.textContent).toContain('使用对话的当前模型、使用对话的联网搜索服务');
+    expect(container.textContent).toContain('仍需要你在宿主中处理申请');
+    expect(container.textContent).toContain('模型调用可能产生费用');
+    expect(container.textContent).not.toContain('写入所选对话的记忆库');
+    expect(container.textContent).not.toContain('本次调用未授权联网');
   });
 
   it('仅有跨插件调用时仍告知数据去向，不声称本次调用一定离线', () => {

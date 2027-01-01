@@ -21,8 +21,9 @@ pub async fn plugin_job_change(
     job_id: String,
     attempt: Option<String>,
     action: JobAction,
+    input: Option<String>,
 ) -> Result<Vec<PluginJob>, AppError> {
     Ok(manager
-        .change_job(id, revision, job_id, attempt, action)
+        .change_job(id, revision, job_id, attempt, action, input)
         .await?)
 }

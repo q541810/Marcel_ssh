@@ -242,6 +242,114 @@ describe.each([false, true])('本机插件任务与诊断（手机 %s）', (mobi
     expect(jobSwitch.disabled).toBe(true);
   });
 
+  it('在授权前明确提示长任务可以等待的事件和手动输入', async () => {
+    plugin.manifest.services!.jobs![0].waitFor = ['connected', 'filesChanged', 'input'];
+    await render(mobile);
+    await click('管理');
+    expect(body()).toContain('任务可等待你提交文字');
+    expect(body()).toContain('SSH 会话连接、文件管理器改动远程文件');
+    expect(body()).toContain('应用重启后需要手动恢复等待');
+    expect(change).not.toHaveBeenCalled();
+  });
+
+  it('手动启动之前也能看到可自动继续的条件', async () => {
+    plugin.manifest.services!.jobs![0].waitFor = ['disconnected'];
+    read.mockResolvedValueOnce([]);
+    await render(mobile);
+    await click('任务与诊断');
+    expect(body()).toContain('等待期间，SSH 会话断开可让任务自动继续');
+    expect(button('启动')?.disabled).toBe(false);
+    expect(change).not.toHaveBeenCalled();
+  });
+
+  it('等待输入时逐项提交，拒绝空白、保留换行，并在新的运行中清空输入和旧确认', async () => {
+    plugin.manifest.services!.jobs![0].waitFor = ['input'];
+    const waiting: PluginJob = { ...job('paused', 16), waitFor: 'input' };
+    read.mockResolvedValueOnce([waiting]);
+    await render(mobile);
+    await click('任务与诊断');
+    expect(body()).toContain('等待输入文字 · 16%');
+    expect(body()).toContain('请勿输入密钥');
+    const field = () => document.querySelector<HTMLTextAreaElement>('textarea[aria-label="继续生成索引的输入"]')!;
+    const type = async (text: string) => act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!.call(field(), text);
+      field().dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    expect(button('提交并继续')!.matches(':disabled')).toBe(true);
+    await type('  \n');
+    expect(button('提交并继续')!.matches(':disabled')).toBe(true);
+    await type('第一份旧输入');
+    await click('取消任务');
+    read.mockResolvedValueOnce([{ ...waiting, attempt: 'a2' }]);
+    await click('刷新任务');
+    expect(field().value).toBe('');
+    expect(button('确认取消任务')).toBeUndefined();
+    expect(change).not.toHaveBeenCalled();
+    const input = '中文\n保留结尾  ';
+    await type(input);
+    change.mockRejectedValueOnce({ kind: 'Other', message: '请缩短文字' });
+    await click('提交并继续');
+    expect(body()).toContain('请缩短文字');
+    read.mockResolvedValueOnce([{ ...waiting, attempt: 'a2' }]);
+    await click('刷新任务');
+    expect(field().value).toBe(input);
+    change.mockResolvedValueOnce([job('completed', 100, 'a3')]);
+    await click('提交并继续');
+    const expected = { ...target, jobId: 'index', attempt: 'a2', action: 'resume', input };
+    expect(calls('plugin_job_change')).toEqual([expected, expected]);
+    expect(field()).toBeNull();
+    expect(body()).toContain('已完成 · 100%');
+  });
+
+  it('其他窗口仍可能监听时不误报暂停，确认接管后才在本窗口等新事件', async () => {
+    const waiting: PluginJob = { ...job('paused', 30), waitFor: 'connected' };
+    plugin.manifest.services!.jobs![0].waitFor = ['connected'];
+    read.mockResolvedValueOnce([{ ...waiting, otherListener: true }]);
+    await render(mobile);
+    await click('任务与诊断');
+    expect(body()).toContain('本窗口未监听');
+    expect(body()).not.toContain('等待已暂停');
+    await click('暂停等待');
+    expect(body()).toContain('其他窗口也不会自动继续');
+    await click('返回');
+    await click('接管等待');
+    expect(body()).toContain('原窗口不再继续');
+    expect(change).not.toHaveBeenCalled();
+    change.mockResolvedValueOnce([{ ...waiting, attempt: 'a2', listening: true }]);
+    await click('确认接管等待');
+    expect(calls('plugin_job_change')).toEqual([{ ...target, action: 'resume', jobId: 'index', attempt: waiting.attempt }]);
+    expect(button('接管等待')).toBeUndefined();
+    expect(button('暂停等待')).toBeDefined();
+  });
+
+  it('主动暂停后手动恢复，自动跟进下一次事件的进度', async () => {
+    vi.useFakeTimers();
+    const waiting: PluginJob = { ...job('paused', 30), waitFor: 'filesChanged' };
+    plugin.manifest.services!.jobs![0].waitFor = ['filesChanged'];
+    read.mockResolvedValueOnce([waiting]);
+    await render(mobile);
+    await click('任务与诊断');
+    expect(body()).toContain('等待已暂停');
+    expect(body()).toContain('不会补跑错过的事件');
+    await act(async () => vi.advanceTimersByTimeAsync(3000));
+    expect(read).toHaveBeenCalledTimes(1);
+    expect(change).not.toHaveBeenCalled();
+    change.mockResolvedValueOnce([{ ...waiting, attempt: 'a2', listening: true }])
+      .mockResolvedValueOnce([{ ...waiting, attempt: 'a3' }])
+      .mockResolvedValueOnce([{ ...waiting, attempt: 'a4', listening: true }]);
+    await click('恢复等待');
+    expect(body()).toContain('等待文件管理器改动远程文件');
+    expect(button('恢复等待')).toBeUndefined();
+    await click('暂停等待');
+    await click('恢复等待');
+    read.mockResolvedValueOnce([job('completed', 100, 'ev1')]);
+    await act(async () => vi.advanceTimersByTimeAsync(1000));
+    expect(body()).toContain('已完成 · 100%');
+    expect(calls('plugin_job_change')).toEqual(['resume', 'pause', 'resume'].map((action, i) => ({
+      ...target, action, jobId: 'index', attempt: 'a' + (i + 1),
+    })));
+  });
+
   it('手选同一包并确认才重载，完整保留动态授权，不展示文件路径', async () => {
     const path = mobile ? 'content://test/fixture.zip' : 'fixture.marcel-plugin';
     plugin.grants.push('catalog.publish', 'tool:extra');

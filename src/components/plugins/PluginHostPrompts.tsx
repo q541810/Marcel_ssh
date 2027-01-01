@@ -3,12 +3,14 @@ import {
   type KeyboardEvent, type ReactNode,
 } from 'react';
 import { Puzzle, ShieldCheck } from 'lucide-react';
-import { hostOperationLabels as labels, type HostOperation } from '@/lib/pluginHost';
+import { hostOperationLabels } from '@/lib/pluginHost';
+import { serviceEntryPrefix, serviceLabels } from '@/lib/pluginServices';
 import Button from '@/components/ui/Button';
+import Input from '@/components/ui/Input';
 import Modal from '@/components/ui/Modal';
 import { useAnimatedClose } from '@/hooks/useAnimatedPresence';
 import { handleEscapeLayer } from '@/hooks/useEscapeLayer';
-import { HostPrompts, type HostNotice, type HostQuestion, type PromptApi } from './pluginUiRuntime';
+import { HostPrompts, HostPromptVisible, hostPreview as preview, type HostNotice, type HostQuestion, type PromptApi } from './pluginUiRuntime';
 
 const MobileSheet = import.meta.env.MARCEL_BUNDLED_PLATFORM === 'desktop'
   ? null : lazy(() => import('@/mobile/ui/MobileSheet'));
@@ -19,7 +21,19 @@ interface Prompt extends HostQuestion {
 }
 
 // 展示的是宿主承诺的操作，不可用插件声明的 label 替代。
-const hints: Partial<Record<HostOperation, string>> = {
+const labels = { ...serviceLabels, ...hostOperationLabels };
+const requestLabels = { ...hostOperationLabels, ...serviceLabels };
+
+function promptTitle({ entry, operation }: HostQuestion) {
+  const titles = entry.contribution.id.startsWith(serviceEntryPrefix) ? requestLabels : labels;
+  return titles[operation];
+}
+
+const hints: Partial<Record<HostQuestion['operation'], string>> = {
+  'chat.create': '在所选主机的对话列表中添加空白对话，不切换当前对话，也不发送消息。插件只收到创建状态。',
+  'web.search': '将下方关键词交给选定的搜索服务，查询结果会交给此插件。搜索服务可能产生费用。',
+  'web.fetch': '通过选定的网页服务访问下方地址，网页内容会交给此插件。请检查地址中是否有私密信息。',
+  'image.generate': '向选定的生图服务发送下方描述，可能产生费用。图片保留在本机，插件只收到图片的格式和文件大小。',
   'ui.notify': '显示下方应用内通知，通知会标注来源插件。',
   'ui.open': '打开此插件的页面，下方是页面标识。',
   'draft.read': '把当前草稿的文字交给此插件，不包含附件。',
@@ -28,7 +42,7 @@ const hints: Partial<Record<HostOperation, string>> = {
   'draft.attach': '由你选择文件并加入当前对话的草稿。插件拿不到文件内容。',
   'chat.read': '把这条消息中允许读取的正文交给此插件。',
   'chat.quote': '把这条消息引用到当前草稿，不会发送。',
-  'chat.send': '向当前对话发送下方内容。模型可能调用工具，也可能产生费用。',
+  'chat.send': '向所选对话发送下方内容。模型可能调用工具，也可能产生费用。',
   'model.list': '把可用的模型列表交给此插件，不包含凭据。',
   'model.ask': '将下方内容发送给当前模型，回复会交给此插件。可能产生费用。',
   'terminal.selection': '将你选中的终端文字交给此插件。请先检查是否包含密码或密钥。',
@@ -44,15 +58,9 @@ const hints: Partial<Record<HostOperation, string>> = {
   'files.download': '下载当前选择的文件，保存位置由你确认。',
   'memory.search': '在当前记忆库查询下方内容，匹配的记忆会交给此插件。',
   'memory.add': '把下方内容写入当前记忆库。以后的对话可能用到它。',
-  'task.status': '将当前对话的任务进度交给此插件。',
-  'task.cancel': '停止当前任务。已执行的操作不会撤销。',
+  'task.status': '将所选对话的任务进度交给此插件。',
+  'task.cancel': '停止所选对话的当前任务。已执行的操作不会撤销。',
 };
-
-function preview(text: string) {
-  // 保留换行和缩进，明确标出可能改变显示顺序的字符。
-  return text.replace(/[\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]/g,
-    (char) => '\\u' + char.charCodeAt(0).toString(16).padStart(4, '0'));
-}
 
 function PromptBody({ prompt, close, closing, mobile, onAnimationEnd }: {
   prompt: Prompt; close: (answer?: string) => void; closing: boolean; mobile: boolean;
@@ -60,9 +68,12 @@ function PromptBody({ prompt, close, closing, mobile, onAnimationEnd }: {
 }) {
   const body = useRef<HTMLDivElement>(null);
   const { entry, operation, target, input, options, reason } = prompt;
+  const title = promptTitle(prompt);
   const command = operation === 'terminal.execute' || operation === 'terminal.inspect';
   const editing = operation === 'terminal.insert' && !prompt.grant?.permissionOnly;
-  const [draft, setDraft] = useState(editing ? input : '');
+  const budgeting = operation === 'model.ask' && prompt.modelBudget;
+  const [draft, setDraft] = useState(editing ? input : budgeting ? '1' : '');
+  const invalidLimit = budgeting && (!/^[1-9]\d*$/.test(draft) || Number(draft) > 32);
   const [shown, setShown] = useState(40);
   useLayoutEffect(() => {
     const container = body.current;
@@ -72,7 +83,7 @@ function PromptBody({ prompt, close, closing, mobile, onAnimationEnd }: {
     // 宿主菜单应识别通过 portal 打开的确认层，不把它当作菜单外点击。
     layer.dataset.pluginHostPrompt = 'true';
     layer.dataset.pluginUiShell = 'true';
-    dialog.setAttribute('aria-label', labels[operation]);
+    dialog.setAttribute('aria-label', title);
     dialog.addEventListener('animationend', onAnimationEnd);
     const trigger = document.activeElement;
     container.focus({ preventScroll: true });
@@ -82,7 +93,7 @@ function PromptBody({ prompt, close, closing, mobile, onAnimationEnd }: {
         trigger.focus({ preventScroll: true });
       }
     };
-  }, [operation, onAnimationEnd]);
+  }, [title, onAnimationEnd]);
 
   function handleKey(event: KeyboardEvent) {
     event.stopPropagation();
@@ -91,7 +102,7 @@ function PromptBody({ prompt, close, closing, mobile, onAnimationEnd }: {
       else if (!event.repeat && !event.nativeEvent.isComposing) close();
     }
     if (event.key !== 'Tab' || closing) return;
-    const controls = Array.from(event.currentTarget.querySelectorAll<HTMLElement>('button:enabled,textarea:enabled'));
+    const controls = Array.from(event.currentTarget.querySelectorAll<HTMLElement>('button:enabled,textarea:enabled,input:enabled'));
     const edge = event.shiftKey ? controls[0] : controls[controls.length - 1];
     if (event.target === edge || event.target === event.currentTarget) {
       event.preventDefault();
@@ -112,10 +123,18 @@ function PromptBody({ prompt, close, closing, mobile, onAnimationEnd }: {
       {target && <p className="font-medium">操作目标 · <bdi className="whitespace-pre-wrap">{preview(target)}</bdi></p>}
       {options ? (
         <div className="space-y-1">
+          {prompt.pickTarget && (
+            operation === 'model.ask' ? <>
+              <p className="mb-2 text-fg-secondary">本次运行已授权的对话和模型会直接调用，可能产生费用。其他目标需再确认。</p>
+              <pre className="max-h-[25dvh] select-text overflow-y-auto whitespace-pre-wrap rounded-lg bg-fill-soft p-3 text-body [overflow-wrap:anywhere]">
+                {preview(input)}
+              </pre>
+            </> : <p className="mb-2 text-fg-secondary">选择本次操作的目标，下一步核对具体内容。</p>
+          )}
           {options.slice(0, shown).map(({ label, value }, index) => (
             <button type="button" key={index} disabled={closing} onClick={() => close(value)}
               className="pressable focus-ring block w-full rounded-lg bg-fill-soft px-3 py-2.5 text-left hover:bg-fill active:bg-fill-strong">
-              <bdi>{label}</bdi>
+              <bdi>{prompt.pickTarget ? preview(label) : label}</bdi>
             </button>
           ))}
           {shown < options.length && (
@@ -140,6 +159,17 @@ function PromptBody({ prompt, close, closing, mobile, onAnimationEnd }: {
               {input ? preview(input) : '（空白内容）'}
             </pre>
           )}
+          {budgeting && (
+            <div className="space-y-1.5">
+              <Input inputMode="numeric" autoComplete="off" value={draft} disabled={closing} className="min-h-11"
+                label="本次运行最多调用次数（1 到 32，含本次）" aria-label="本次运行最多调用次数"
+                onChange={(event) => setDraft(event.currentTarget.value)}
+                error={invalidLimit ? '请输入 1 到 32 之间的整数。' : undefined} />
+              <p className="text-meta text-fg-secondary">
+                仅限同一对话和模型，按次数授权，不限制金额。拒绝后剩余次数失效。长任务只在本段有效，暂停或保存检查点后失效。
+              </p>
+            </div>
+          )}
         </>
       )}
       <div className="flex flex-wrap justify-end gap-2">
@@ -151,8 +181,9 @@ function PromptBody({ prompt, close, closing, mobile, onAnimationEnd }: {
         )}
         {!options && (
           <Button type="button" variant={operation === 'task.cancel' || (command && !prompt.shareMetrics) ? 'danger' : 'primary'}
-            className="hit-area" disabled={closing || (editing && !draft.trim())} onClick={() => close(prompt.grant ? 'once' : draft)}>
-            {prompt.grant?.permissionOnly ? '允许申请一次' : editing ? '复制命令' : prompt.shareMetrics ? '分享指标' : command ? '确认执行' : '允许一次'}
+            className="hit-area" disabled={closing || invalidLimit || (editing && !draft.trim())} onClick={() => close(prompt.grant ? 'once' : draft)}>
+            {prompt.grant?.permissionOnly ? '允许申请一次' : editing ? '复制命令' : prompt.shareMetrics ? '分享指标' : command ? '确认执行' :
+              budgeting && !invalidLimit && Number(draft) > 1 ? '允许最多 ' + draft + ' 次' : '允许一次'}
           </Button>
         )}
       </div>
@@ -171,7 +202,7 @@ function HostPrompt({ prompt, mobile, remove }: {
   }
   return (
     <Suspense fallback={null}>
-      <Shell title={labels[prompt.operation]} open={!closing} onClose={() => close()}>
+      <Shell title={promptTitle(prompt)} open={!closing} onClose={() => close()}>
         <PromptBody prompt={prompt} mobile={mobile} closing={closing} close={close} onAnimationEnd={onAnimationEnd} />
       </Shell>
     </Suspense>
@@ -218,7 +249,7 @@ export function PluginHostPrompts({ children, mobile }: { children: ReactNode; m
 
   return (
     <HostPrompts.Provider value={api}>
-      {children}
+      <HostPromptVisible.Provider value={!!prompt || !!notice}>{children}</HostPromptVisible.Provider>
       {prompt && (
         <HostPrompt key={prompt.sequence} mobile={mobile} prompt={prompt}
           remove={() => setPrompt((item) => item === prompt ? undefined : item)} />

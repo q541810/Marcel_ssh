@@ -116,6 +116,71 @@ async function pick(label: string, text: string) {
 }
 
 describe.each([false, true])('会话插件组合 手机=%s', (mobile) => {
+  it('查看和调整处理顺序，按成员修订保存，取消编辑保留原顺序', async () => {
+    const extra = accountPlugin('example.z', '校对');
+    extra.manifest.services!.hooks = [{ event: 'replyTransform', op: 5 }];
+    extra.grants.push('hook:replyTransform');
+    const last = { id: extra.manifest.id, revision: extra.revision, name: extra.manifest.name };
+    const other = { id: 'example.a', name: '整理', revision: 'rev-first' };
+    plugins = [
+      { ...extra, manifest: { ...extra.manifest, id: other.id, name: other.name }, revision: other.revision },
+      installed, extra,
+    ];
+    const original = { ...saved, plugins: [last, other] };
+    profiles = { ...profiles, profiles: [original], activeId: original.id };
+    const selected = () => [...document.querySelectorAll('[role="checkbox"][aria-checked="true"]')]
+      .map((entry) => entry.getAttribute('aria-label'));
+    await open(mobile);
+    expect(document.body.textContent).toContain('处理顺序 · 校对 → 整理');
+    await click('编辑组合 日常');
+    expect(selected()).toEqual(['校对 · example.z', '整理 · example.a']);
+    expect(button('上移 校对 · example.z').disabled).toBe(true);
+    expect(button('下移 整理 · example.a').disabled).toBe(true);
+    button('下移 校对 · example.z').focus();
+    await click('下移 校对 · example.z');
+    expect(selected()).toEqual(['整理 · example.a', '校对 · example.z']);
+    expect(button('下移 校对 · example.z').disabled).toBe(true);
+    expect(document.activeElement).toBe(button('上移 校对 · example.z'));
+    expect(button('外部记忆 · example.memory').getAttribute('aria-checked')).toBe('false');
+    await click('取消');
+    expect(write).not.toHaveBeenCalled();
+    await click('编辑组合 日常');
+    expect(selected()).toEqual(['校对 · example.z', '整理 · example.a']);
+    await click('上移 整理 · example.a');
+    write.mockResolvedValueOnce({
+      ...profiles, profiles: [{ ...original, revision: 'r2', plugins: [other, last] }],
+    });
+    await click('保存组合');
+    expect(ipc).toHaveBeenCalledWith('plugin_profile_change', {
+      conversationId: '对话一',
+      change: { op: 'save', profile: {
+        id: original.id, name: original.name, revision: original.revision, modelId: original.modelId,
+        plugins: [{ id: other.id, revision: other.revision }, { id: last.id, revision: last.revision }],
+        providers: original.providers,
+      } },
+    });
+    expect(document.body.textContent).toContain('处理顺序 · 整理 → 校对');
+    expect(model).not.toHaveBeenCalled();
+  });
+
+  it('重新选择失效成员留在原位置，未确认前无法借排序恢复它', async () => {
+    const extra = accountPlugin('example.a', '清理');
+    extra.manifest.services!.hooks = [{ event: 'toolResult', op: 5 }];
+    extra.grants.push('hook:toolResult');
+    plugins = [extra, installed];
+    profiles = { ...profiles, profiles: [{ ...saved, plugins: [
+      { ...member, revision: null }, { id: 'example.a', name: '清理', revision: extra.revision },
+    ] }] };
+    await open(mobile);
+    await click('编辑组合 日常');
+    expect(button('保存组合').disabled).toBe(true);
+    expect(document.querySelector('[aria-label="下移 外部记忆 · example.memory"]')).toBeNull();
+    await click('外部记忆 · example.memory');
+    expect(button('上移 外部记忆 · example.memory').disabled).toBe(true);
+    expect(button('下移 清理 · example.a').disabled).toBe(true);
+    expect(button('保存组合').disabled).toBe(false);
+  });
+
   it('只列已勾选且授权的对话服务，移除成员不代替用户切回内置', async () => {
     const mixed = structuredClone(installed);
     mixed.manifest.services!.providers = [

@@ -69,6 +69,52 @@ pub struct ExtensionOutput {
     pub(crate) receipt: Option<super::ExchangeReceipt>,
 }
 
+/// 只有顶层 Agent 工具可以声明展示卡片或另供结果处理插件读取的正文。
+/// 按启动时的同一份安装修订收窄，动态目录和另一端的入口不自动获得授权。
+struct ToolPublications {
+    cards: Vec<String>,
+    share: bool,
+}
+
+impl ToolPublications {
+    fn snapshot(item: &Installed) -> Self {
+        Self {
+            cards: item
+                .granted_ui()
+                .filter(|ui| ui.slot == "agent.card")
+                .filter_map(|ui| ui.key.clone())
+                .collect(),
+            share: item
+                .manifest
+                .services
+                .as_ref()
+                .is_some_and(|s| s.share_output)
+                && item
+                    .grants
+                    .iter()
+                    .any(|key| key == super::package::OUTPUT_SHARE),
+        }
+    }
+
+    fn check(&self, result: &Value) -> Result<()> {
+        if let Some(card) = result.get("card") {
+            let kind = card
+                .get("type")
+                .and_then(Value::as_str)
+                .ok_or_else(bad_step)?;
+            if !self.cards.iter().any(|key| key == kind) {
+                return Err(PluginError::Denied(
+                    "当前插件未获准展示该类型的会话卡片".into(),
+                ));
+            }
+        }
+        if result.get("publicText").is_some() && !self.share {
+            return Err(PluginError::Denied("当前工具未获准共享结果正文".into()));
+        }
+        Ok(())
+    }
+}
+
 /// 两个桌面进程可以共用本机库。进程内票据负责即时取消；在每个服务步骤和
 /// 结果交付的边界另查持久选择，避免另一个进程已切换，旧操作却继续读写。
 #[derive(Clone)]
@@ -146,6 +192,7 @@ impl Authority {
 }
 
 pub(super) struct ExtensionIo {
+    pub(super) invocation_conversation: Option<Arc<super::invocation::InvocationContext>>,
     pub(super) authority: Authority,
     pub(super) progress: Option<Arc<dyn Fn(Progress) + Send + Sync>>,
     pub(super) media: Option<Media>,
@@ -191,9 +238,14 @@ impl ExtensionIo {
         let mut result = super::package::read_unique_value(&mut de).map_err(|_| bad_step())?;
         de.end().map_err(|_| bad_step())?;
         let files = if let Some(media) = self.media {
+            if !nested && result.get("publicText").is_some() && media.has_files() {
+                return Err(PluginError::Denied(
+                    "使用工作文件的工具不能同时共享结果正文".into(),
+                ));
+            }
             let files = media.finish(&mut result)?;
             if nested {
-                // 公共能力遵循发布者声明的返回规则，只有顶层工具固定为 text。
+                // 协作能力按自己的协议返回，不会直接成为宿主卡片。
                 return Ok(ExtensionOutput {
                     result,
                     files,
@@ -201,7 +253,13 @@ impl ExtensionIo {
                 });
             }
             let body = result.as_object().ok_or_else(bad_step)?;
-            if body.keys().any(|key| key != "text")
+            if body.keys().any(|key| match key.as_str() {
+                "text" => false,
+                "card" | "publicText" => self.authority.kind.is_some(),
+                _ => true,
+            }) || body
+                .get("publicText")
+                .is_some_and(|value| !value.is_string())
                 || body.get("text").is_some_and(|value| !value.is_string())
                 || (files.is_empty()
                     && body
@@ -289,15 +347,9 @@ impl ExtensionCall<'_> {
                 if !item.grants.iter().any(|p| p == super::STORAGE_LOCAL) {
                     return Err(PluginError::Denied("运行长任务还须允许本机存储".into()));
                 }
-                if input.is_some_and(|body| {
-                    body.as_object().is_none_or(|obj| obj.len() != 2)
-                        || body["jobId"] != id
-                        || body
-                            .get("checkpoint")
-                            .is_none_or(|v| !v.is_null() && !v.is_object())
-                }) {
+                if input.is_some_and(|body| !job.valid_input(body)) {
                     return Err(PluginError::Invalid(
-                        "长任务输入须包含任务标识和检查点".into(),
+                        "长任务输入须包含任务标识、检查点和有效的唤醒信息".into(),
                     ));
                 }
                 (job.op, job.permission())
@@ -368,9 +420,19 @@ impl PluginManager {
         conversation_id: Option<String>,
     ) -> Result<(Self, Vec<Installed>, Vec<ProviderBinding>)> {
         let db = self.registry.clone();
-        let (installed, bindings, exchange, selected) =
-            blocking(move || db.extension_snapshot(conversation_id.as_deref())).await?;
+        let (installed, bindings, exchange, selected) = {
+            let conversation = conversation_id.clone();
+            blocking(move || db.extension_snapshot(conversation.as_deref())).await?
+        };
         let mut host = self.clone();
+        let exchange = Arc::new(tokio::sync::OnceCell::new_with(Some(exchange)));
+        host.invocation_conversation = conversation_id.map(|conversation| {
+            Arc::new(super::invocation::InvocationContext::new(
+                conversation,
+                &bindings,
+                exchange.clone(),
+            ))
+        });
         host.profile_targets = selected.then(|| {
             Arc::new(
                 installed
@@ -382,7 +444,7 @@ impl PluginManager {
                     .collect(),
             )
         });
-        host.exchange = Some(Arc::new(tokio::sync::OnceCell::new_with(Some(exchange))));
+        host.exchange = Some(exchange);
         Ok((host, installed, bindings))
     }
 
@@ -447,6 +509,52 @@ impl PluginManager {
         ticket.wait(verify()).await?;
         ticket.before_commit()?;
         Ok(value)
+    }
+
+    /// 处理者和原工具各有独立修订。接收方排队、运行和访问服务期间也监听
+    /// 发送方撤权；跨进程变更在真正交给插件前、交回结果前各查一次。
+    pub(crate) async fn process_shared_output(
+        &self,
+        source: &ExtensionTarget,
+        tool: &str,
+        processor: &ExtensionTarget,
+        name: &str,
+        text: &str,
+    ) -> Result<Value> {
+        let from = Target::from(source);
+        if !self
+            .profile_targets
+            .as_ref()
+            .is_some_and(|targets| targets.contains(&from))
+        {
+            return Err(PluginError::Denied(
+                "请先在当前对话的插件组合中选择来源工具".into(),
+            ));
+        }
+        let mut ticket = self
+            .execution
+            .start(Uuid::new_v4().to_string(), Some(from))?;
+        let verify = async || {
+            let item = self
+                .checked_extension(source, ExtensionCall::Tool(tool))
+                .await?;
+            if !ToolPublications::snapshot(&item).share {
+                return Err(PluginError::Denied("原工具的共享授权已变化".into()));
+            }
+            Ok(())
+        };
+        let output = ticket
+            .wait(self.invoke_extension_checked(
+                processor,
+                ExtensionCall::Hook(HookEvent::ToolOutput),
+                serde_json::json!({"event": HookEvent::ToolOutput, "tool": name, "text": text}),
+                ExtensionContext::default(),
+                Some(Box::pin(verify())),
+            ))
+            .await?;
+        ticket.wait(verify()).await?;
+        ticket.before_commit()?;
+        Ok(output.result)
     }
 
     /// 附件交付可能比插件调用更久。交付时再次确认审批对应的修订、服务选择仍有效。
@@ -632,7 +740,10 @@ impl PluginManager {
                     None
                 },
             };
+            let publications =
+                matches!(call, ExtensionCall::Tool(_)).then(|| ToolPublications::snapshot(&item));
             let io = ExtensionIo {
+                invocation_conversation: self.invocation_conversation.clone(),
                 authority,
                 progress: context.progress,
                 media,
@@ -658,7 +769,11 @@ impl PluginManager {
             if let Some(check) = before_guest {
                 check.await?;
             }
-            guest.extension(op, &encoded, io).await
+            let output = guest.extension(op, &encoded, io).await?;
+            if let Some(publications) = publications {
+                publications.check(&output.result)?;
+            }
+            Ok(output)
         });
         match guard {
             Some(mut guard) => {

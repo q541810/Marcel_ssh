@@ -160,6 +160,10 @@ impl AgentTool for PluginCapabilities {
         NAME
     }
 
+    fn supports_query_policy(&self) -> bool {
+        true
+    }
+
     fn description(&self) -> &str {
         concat!(
             "Inspect Marcel plugin capabilities offline. Host support does not grant permission. ",

@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import Button from '@/components/ui/Button';
 import { getErrorMessage, parseAppError } from '@/lib/errors';
+import { routeCanSend, routeMayWrite } from '@/lib/pluginNetwork';
 import {
   canProvide,
   FILES_READ,
@@ -57,12 +58,12 @@ function ProviderAccess({ kind, plugin }: { kind: ProviderKind; plugin: Installe
       <p><ProviderDisclosure kind={kind} grants={plugin.grants} /></p>
       {kind === 'imageGeneration' && (
         <>
-          {plugin.grants.includes(FILES_READ) && <p>可读取你为本次调用手选的文件。{!!routes.length && '文件内容可能上传到以下服务。'}</p>}
+          {plugin.grants.includes(FILES_READ) && <p>可读取你为本次调用手选的文件。{routes.some(routeCanSend) && '文件内容可能上传到以下服务。'}</p>}
           {plugin.grants.includes(FILES_WRITE) && <p>生成的附件保存在本机。</p>}
         </>
       )}
       <PluginAccessSummary plugin={plugin} />
-      {routes.some(({ method }) => method === 'POST') && <p>请求可能在服务端写入或更改数据。</p>}
+      {routes.some(routeMayWrite) && <p>请求可能在服务端写入或更改数据。</p>}
       {issue && <p className="text-amber-500">{issue}。</p>}
     </div>
   );

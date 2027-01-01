@@ -28,7 +28,7 @@ export function RouteDisclosure({ route }: { route: ServiceRoute }) {
     <div className="text-meta text-fg-secondary">
       <p>{route.method} · {route.useAccount ? '使用当前账号' : '不附加账号凭据'}</p>
       <ModelEndpoint endpoint={route.endpoint} />
-      <PluginQueryDisclosure queryKeys={route.queryKeys} />
+      <PluginQueryDisclosure route={route} />
     </div>
   );
 }
@@ -63,6 +63,20 @@ function originOf(endpoint: string) {
   }
 }
 
+function OAuthParams({ label, params }: { label: string; params?: Record<string, string> }) {
+  if (!params) return null;
+  return (
+    <p>
+      {label}
+      {Object.entries(params).map(([key, value]) => (
+        <bdi key={key} dir="ltr" className="block select-text font-mono text-fg wrap-anywhere">
+          {key} = {value}
+        </bdi>
+      ))}
+    </p>
+  );
+}
+
 /** 授权时每个地址另列开关。添加账号时只列已授权且实际能够接收凭据的地址。 */
 export function PluginAccountDisclosure({ manifest, grants }: {
   manifest: PluginManifest;
@@ -75,12 +89,13 @@ export function PluginAccountDisclosure({ manifest, grants }: {
   const targets = (grants ? grantedRoutes(manifest, grants) : services.routes)
     .filter((route) => route.useAccount);
   const model = manifest.modelProvider?.auth === 'account' ? manifest.modelProvider.endpoint : null;
-  const endpoints = new Map<string, Set<string>>();
-  if (model) endpoints.set(model, new Set());
-  for (const { endpoint, queryKeys } of targets) {
-    const names = endpoints.get(endpoint) ?? new Set<string>();
-    for (const key of queryKeys ?? []) names.add(key);
-    endpoints.set(endpoint, names);
+  // 同地址可有不同路径范围、请求方式和 Cookie 策略，不能把各项权限合成一条。
+  const endpoints = new Map<string, ServiceRoute[]>();
+  if (model) endpoints.set(model, []);
+  for (const route of targets) {
+    const routes = endpoints.get(route.endpoint) ?? [];
+    routes.push(route);
+    endpoints.set(route.endpoint, routes);
   }
   const origins = new Set([...endpoints.keys()].map(originOf));
   const loginOrigin = oauth && originOf(oauth.authorizationEndpoint);
@@ -93,10 +108,12 @@ export function PluginAccountDisclosure({ manifest, grants }: {
             浏览器登录地址
             <ModelEndpoint endpoint={oauth.authorizationEndpoint} />
           </p>
+          <OAuthParams label="登录页附加参数" params={oauth.authorizationParams} />
           <p>
             换取和刷新令牌
             <ModelEndpoint endpoint={oauth.tokenEndpoint} />
           </p>
+          <OAuthParams label="换取和刷新令牌时的附加参数" params={oauth.tokenParams} />
           {oauth.issuer && <p>授权服务器标识<ModelEndpoint endpoint={oauth.issuer} /></p>}
           <p>
             客户端 <bdi className="font-mono">{oauth.clientId}</bdi>
@@ -118,10 +135,15 @@ export function PluginAccountDisclosure({ manifest, grants }: {
         endpoints.size > 0 ? (
           <div className="space-y-1">
             <p>当前账号的{oauth ? '访问令牌' : '密钥'}可发送到以下地址</p>
-            {[...endpoints].map(([endpoint, keys]) => (
-              <div key={endpoint}>
+            {[...endpoints].map(([endpoint, routes]) => (
+              <div key={endpoint} className="min-w-0 space-y-1 wrap-anywhere">
                 <ModelEndpoint endpoint={endpoint} />
-                <PluginQueryDisclosure queryKeys={[...keys]} />
+                {routes.map((route) => (
+                  <div key={route.id}>
+                    {routes.length > 1 && <p>{route.method} · <bdi>{route.name}</bdi></p>}
+                    <PluginQueryDisclosure route={route} />
+                  </div>
+                ))}
               </div>
             ))}
           </div>
@@ -188,7 +210,7 @@ export function PluginModelDisclosure({ provider, hasModelKey, plugin }: {
         Marcel 将转换后的请求发往
         <ModelEndpoint endpoint={provider.endpoint} />
       </p>
-      <PluginQueryDisclosure queryKeys={provider.route?.queryKeys} />
+      {provider.route && <PluginQueryDisclosure route={provider.route} />}
       <p>
         {provider.auth === 'none' ? 'Marcel 不会附加密钥或账号凭据。' : provider.auth === 'account' ? (
           '使用当前账号。Marcel 会向此地址发送该账号的凭据。'

@@ -23,6 +23,7 @@ pub(super) struct Registry {
     #[cfg(test)]
     pub(super) simulation: Option<super::simulation::Transport>,
     pub(super) automations: super::automation::Signals,
+    pub(super) invocations: super::invocation::Requests,
     /// 保存新密钥与清理孤立修订互斥，不占用数据库锁等系统密钥链。
     key_changes: Mutex<()>,
     pub(super) refreshes: accounts::Refreshes,
@@ -99,6 +100,7 @@ impl Registry {
             #[cfg(test)]
             simulation: None,
             automations: Default::default(),
+            invocations: Default::default(),
             key_changes: Mutex::new(()),
             refreshes: Default::default(),
         }
@@ -275,7 +277,7 @@ impl Registry {
             };
             if let Some(profile) = &profile {
                 // 失效的成员已由组合校验拒绝；组合外的拦截器不参与这次任务。
-                items.retain(|item| profile.allowed.contains(&item.manifest.id));
+                profile.apply(&mut items);
             } else if let Some(problem) = unavailable_hook {
                 return Err(problem);
             }

@@ -21,6 +21,7 @@ use crate::plugins::{
 
 mod context;
 mod mode;
+pub(super) mod reply_stream;
 #[cfg(test)]
 mod tests;
 pub(super) mod tool;
@@ -39,6 +40,10 @@ struct Hooks {
     host: PluginManager,
     active: AtomicBool,
     targets: BTreeMap<HookEvent, Vec<ExtensionTarget>>,
+    // 与 targets 同一快照，按插件标识取该修订明确点名的工具；子任务不继承正文。
+    output_tools: BTreeMap<String, Vec<String>>,
+    // 只存本任务已经落库的加工结果，按宿主消息 ID 关联。审批、压缩与子任务不读取。
+    processed_tools: Mutex<BTreeMap<String, String>>,
     // 子任务只共享待复核的控制器修订，不分享父任务的事件订阅、原文或通知队列。
     controls: Arc<[(HookEvent, ExtensionTarget)]>,
     mode_tools: Mutex<Option<mode::ModeTools>>,
@@ -83,6 +88,7 @@ impl PluginHooks {
 
     fn snapshot(host: &PluginManager, installed: &[Installed], active: bool) -> Self {
         let mut targets = BTreeMap::<_, Vec<_>>::new();
+        let mut output_tools = BTreeMap::new();
         for item in installed {
             let Some(services) = &item.manifest.services else {
                 continue;
@@ -101,21 +107,28 @@ impl PluginHooks {
                         .entry(hook.event)
                         .or_default()
                         .push(ExtensionTarget::from(item));
+                    if hook.event == HookEvent::ToolOutput {
+                        output_tools
+                            .insert(item.manifest.id.clone(), services.output_tools.clone());
+                    }
                 }
             }
         }
         if targets.is_empty() {
             return Self::default();
         }
-        for list in targets.values_mut() {
-            list.sort_by(|a, b| a.id.cmp(&b.id));
+        // 跟随全局时仍按插件标识执行。组合按本轮快照的成员顺序筛选每种事件。
+        if !host.uses_profile() {
+            for list in targets.values_mut() {
+                list.sort_by(|a, b| a.id.cmp(&b.id));
+            }
         }
         let controls = targets
             .iter()
             .filter(|(event, _)| event.profile_only())
             .flat_map(|(&event, list)| list.iter().cloned().map(move |target| (event, target)))
             .collect();
-        Self::runtime(host, targets, controls, active)
+        Self::runtime(host, targets, controls, active, output_tools)
     }
 
     fn runtime(
@@ -123,11 +136,14 @@ impl PluginHooks {
         targets: BTreeMap<HookEvent, Vec<ExtensionTarget>>,
         controls: Arc<[(HookEvent, ExtensionTarget)]>,
         active: bool,
+        output_tools: BTreeMap<String, Vec<String>>,
     ) -> Self {
         Self(Some(Arc::new(Hooks {
             host: host.clone(),
             active: AtomicBool::new(active),
             targets,
+            output_tools,
+            processed_tools: Mutex::default(),
             controls,
             mode_tools: Mutex::default(),
             workflow_call: Mutex::default(),
@@ -145,7 +161,13 @@ impl PluginHooks {
         let Some(hooks) = self.active().filter(|hooks| !hooks.controls.is_empty()) else {
             return Self::default();
         };
-        Self::runtime(&hooks.host, BTreeMap::new(), hooks.controls.clone(), true)
+        Self::runtime(
+            &hooks.host,
+            BTreeMap::new(),
+            hooks.controls.clone(),
+            true,
+            BTreeMap::new(),
+        )
     }
 
     fn control_targets(&self) -> Option<(&PluginManager, &[(HookEvent, ExtensionTarget)])> {
@@ -495,7 +517,7 @@ impl Hooks {
         };
         let queued = Instant::now();
         let mut input = input();
-        // 不在锁中 await。按插件 id 顺序投递，同一插件严格有序，慢插件不拖住其它插件。
+        // 不在锁中 await。按本轮事件顺序投递，同一插件严格有序，慢插件不拖住其它插件。
         let mut observers = self.observers.lock();
         for (i, target) in targets.iter().enumerate() {
             let sender = observers
@@ -564,6 +586,7 @@ fn intercepted(message: String) -> LoopOutcome {
     LoopOutcome::Failed {
         message,
         notification: Some("插件已拦截本次操作，请回到对话查看".into()),
+        timed_out: false,
     }
 }
 

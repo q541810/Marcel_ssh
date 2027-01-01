@@ -70,6 +70,34 @@ it('网页服务只提示插件会收到公开网址，不把模型的额外参�
   expect(JSON.parse(document.querySelector('pre')!.textContent!)).toEqual(args);
 });
 
+it('手机审批展示双向连接和流式响应的真实数据方向、参数及费用风险', () => {
+  render(true, {
+    ...TOOL_CALL, name: 'plugin__org_demo__list__0011223344556677', arguments: {},
+    metadata: {
+      kind: 'pluginApproval', pluginId: 'org.demo', pluginName: '示例', pluginVersion: '1.0.0',
+      toolName: '查资料', toolId: 'list', storage: false, filesRead: true, filesWrite: false,
+      serviceRequests: ['web.fetch', 'model.ask'],
+      routes: [
+        { method: 'GET', endpoint: 'https://service.test/send', useAccount: true, stream: 'websocket' },
+        { method: 'POST', endpoint: 'https://service.test/receive', useAccount: false,
+          stream: 'http', pathKeys: ['org'], headerKeys: ['OpenAI-Project'], bodyFormat: 'binary' },
+      ],
+    },
+  });
+  const rows = document.querySelectorAll('li');
+  expect(rows[0].textContent).toContain('WebSocket 双向连接');
+  expect(rows[0].textContent).toContain('可持续收发文字');
+  expect(rows[0].textContent).toContain('使用插件当前账号');
+  expect(rows[1].textContent).toContain('HTTP 流式接收');
+  expect(rows[1].textContent).toContain('可发送二进制数据');
+  expect(rows[1].textContent).toContain('路径段 "org"');
+  expect(rows[1].textContent).toContain('请求头 "OpenAI-Project"');
+  expect(rows[1].textContent).not.toContain('使用插件当前账号');
+  expect(document.body.textContent).toContain('可能消耗流量并产生费用');
+  expect(document.body.textContent).toContain('使用对话的网页读取服务、使用对话的当前模型');
+  expect(document.body.textContent).toContain('仍需要你在宿主中处理申请');
+});
+
 it('手机审批分开显示固定地址和可追加的参数名，保留没有查询参数的原路由', () => {
   render(true, {
     ...TOOL_CALL, name: 'plugin__org_demo__list__0011223344556677', arguments: {},
@@ -113,6 +141,20 @@ it('空工具范围的子任务只允许交回结果，不能误报可运行命�
   expect(document.body.textContent).toContain('仅整理输入');
   expect(document.body.textContent).toContain('只可交回结果');
   expect(document.body.textContent).not.toContain('运行命令');
+  expect(document.body.textContent).toContain('可能产生额外费用');
+});
+
+it('团队任务在手机上显示单次确认、顺序、角色和失败处理', () => {
+  render(true, {
+    ...TOOL_CALL, name: 'plugin__workflow',
+    metadata: { kind: 'workflowApproval', pluginId: 'org.example', action: 'subtask', auto: true },
+    arguments: { mode: 'plan', description: '汇总', prompt: '整理摘要',
+      role: { name: '记录员', instructions: '仅整理输入', tools: [] },
+      team: { position: 1, total: 2, priority: 9, stopOn: 'never' } },
+  });
+  expect(document.body.textContent).toContain('团队任务 1/2 · 优先级 9');
+  expect(document.body.textContent).toContain('仅批准当前任务。余下 1 项会逐次询问。失败后仍可能申请下一项。');
+  expect(document.body.textContent).toContain('临时角色 · 记录员');
   expect(document.body.textContent).toContain('可能产生额外费用');
 });
 

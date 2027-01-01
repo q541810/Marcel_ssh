@@ -12,6 +12,8 @@ import ToolFileChips from './ToolFileChips';
 import ToolImageSnapshots from './ToolImageSnapshots';
 import PluginArtifacts from './PluginArtifacts';
 import { pluginArtifactIds } from '@/lib/pluginArtifacts';
+import { pluginMessageCard, pluginProcessedOutput } from '@/lib/pluginCards';
+import { PluginMessageCard } from './PluginMessageCard';
 import { fullOutput } from '@/lib/liveOutputSegments';
 import { useSettingsStore } from '@/stores/settingsStore';
 import { readWebToolStatus, webToolChips, webToolDetails, webToolNotice } from '@/lib/webToolStatus';
@@ -235,6 +237,8 @@ function ToolCallCard({ message, autoExpand, searchKeyword, messageId, onExpandC
     const webNotice = webStatus ? webToolNotice(webStatus) : null;
     const webDetails = webStatus ? webToolDetails(webStatus) : [];
     const artifactIds = pluginArtifactIds(message);
+    const card = pluginMessageCard(message);
+    const processed = pluginProcessedOutput(message);
     // 仅允许定制成功的结果正文。审批、错误、附件和跳转始终由宿主显示。
     const resultBody = (body: ReactNode) => {
       if (!tr.success || tr.blocked || tr.wasAborted || tr.wasTimeout || searchKeyword?.trim() ||
@@ -301,6 +305,7 @@ function ToolCallCard({ message, autoExpand, searchKeyword, messageId, onExpandC
                 {chip.label}
               </ToolChip>
             ))}
+            {processed && <ToolChip title={processed.authors}>插件已加工</ToolChip>}
           </>
         }
         preview={preview}
@@ -336,10 +341,21 @@ function ToolCallCard({ message, autoExpand, searchKeyword, messageId, onExpandC
         {!isExecuting && tr.success && !tr.blocked && !!message.imagePaths?.length && !isPluginTool(tr.toolName) && (
           <ToolImageSnapshots paths={message.imagePaths} metadata={tr.metadata} />
         )}
+        {card && <PluginMessageCard card={card} original={!!searchKeyword?.trim()} />}
         {artifactIds.length > 0 && <PluginArtifacts ids={artifactIds} />}
         {/* 文件类工具的路径芯片：只在卡片展开后给——过程信息保持安静，每张卡下面都挂一排芯片
             会让对话变吵；要找文件时用户本来就会展开它（成品文件由正文里的路径链接承载） */}
         <Reveal show={!isExecuting && tr.success && !tr.blocked && expanded}>
+          {processed && (
+            <details className="ml-3 min-w-0 border-l border-edge/50 pl-3 pr-1.5 text-meta text-fg-secondary">
+              <summary className="min-h-11 cursor-pointer touch-manipulation rounded-sm py-3 [overflow-wrap:anywhere] hover:text-fg focus-ring">
+                本轮提供给模型的结果 · {processed.authors}
+              </summary>
+              <pre className="max-h-64 max-w-full overflow-auto whitespace-pre-wrap [overflow-wrap:anywhere] leading-relaxed">
+                {processed.text}
+              </pre>
+            </details>
+          )}
           <ToolFileChips
             toolName={tr.toolName}
             result={tr.metadata as Record<string, unknown> | undefined}

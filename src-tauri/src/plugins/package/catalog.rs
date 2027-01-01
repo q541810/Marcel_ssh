@@ -47,8 +47,8 @@ impl Manifest {
                 "动态注册须声明 catalog.publish 权限和独立的操作编号",
             ));
         }
-        if spec.models && !services.routes.iter().any(|r| r.method == "POST") {
-            return Err(invalid("动态模型供应商须预先声明 POST 路由"));
+        if spec.models && !services.routes.iter().any(|r| r.model_route()) {
+            return Err(invalid("动态模型供应商须预先声明固定的 JSON POST 路由"));
         }
         Ok(())
     }

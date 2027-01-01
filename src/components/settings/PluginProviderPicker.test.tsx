@@ -187,6 +187,27 @@ describe('服务提供方', () => {
     expect(write).not.toHaveBeenCalled();
   });
 
+  it.each([false, true])('选择服务时即使只使用 GET 握手也会披露 WebSocket 上传和写入能力（手机 %s）', async (mobile) => {
+    const services = plugin.manifest.services!;
+    plugins = [{
+      ...plugin, manifest: {
+        ...plugin.manifest, api: '^2.8',
+        services: { ...services, routes: [
+          { ...services.routes[0], method: 'GET', stream: 'websocket' },
+          { ...services.routes[1], method: 'GET', stream: 'http' },
+        ] },
+      },
+    }];
+    await render(mobile);
+    await choose('imageGeneration', plugin.manifest.id);
+    expect(host.textContent).toContain('WebSocket 双向连接');
+    expect(host.textContent).toContain('文件内容可能上传到以下服务');
+    expect(host.textContent).toContain('服务端写入或更改数据');
+    expect(host.textContent).not.toContain('HTTP 流式接收');
+    expect(host.textContent).not.toContain('hidden.example.com');
+    expect(write).not.toHaveBeenCalled();
+  });
+
   it.each([false, true])('启用和授权后仍需明确选择，确认前显示准确目的地与本机写入（手机 %s）', async (mobile) => {
     const changed = vi.fn();
     const stop = subscribePluginChanges(changed);

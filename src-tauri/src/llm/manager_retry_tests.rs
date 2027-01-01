@@ -43,6 +43,7 @@ fn manager(budget: u32, attempts: Vec<Attempt>) -> LlmManager {
 struct Policy {
     pending: Mutex<Vec<PendingRetry>>,
     checks: Mutex<usize>,
+    limits: Option<(u32, bool)>,
     cancel: Option<watch::Sender<bool>>,
     allow: bool,
     revoked: bool,
@@ -50,6 +51,10 @@ struct Policy {
 
 #[async_trait::async_trait]
 impl RetryPolicy for Policy {
+    fn limits(&self) -> Option<(u32, bool)> {
+        self.limits
+    }
+
     async fn delay(&self, retry: PendingRetry) -> Result<Duration, AppError> {
         self.pending.lock().push(retry);
         if let Some(tx) = &self.cancel {
@@ -83,6 +88,53 @@ fn http(status: u16) -> Attempt {
         }),
         RequestPhase::Probing,
     )
+}
+
+#[tokio::test]
+async fn request_limits_never_raise_the_channel_budget_and_expire_after_one_call() {
+    let timed_out = || {
+        (
+            Err(LlmError::Timeout {
+                detail: "测试".into(),
+            }),
+            RequestPhase::Probing,
+        )
+    };
+    let success = || (Ok(LlmMessage::assistant("已完成")), RequestPhase::Streaming);
+    for (configured, request, first) in [
+        ((2, true), (0, true), http(503)),
+        ((2, true), (2, false), timed_out()),
+        ((2, false), (2, true), timed_out()),
+        ((0, true), (3, true), http(503)),
+    ] {
+        let policy = Policy {
+            allow: true,
+            limits: Some(request),
+            ..Default::default()
+        };
+        let mut host = manager(configured.0, vec![first, http(503), success()]);
+        host.config.retry_on_timeout = configured.1;
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        assert!(host
+            .stream_chat_with_policy(&[], &[], &tx, None, &mut vec![], Some(&policy))
+            .await
+            .is_err());
+        assert!(rx.is_empty() && policy.pending.lock().is_empty());
+        if configured.0 > 0 {
+            let result = host
+                .stream_chat_with_policy(&[], &[], &tx, None, &mut vec![], None)
+                .await
+                .unwrap();
+            assert_eq!(result.content, "已完成");
+            assert!(matches!(
+                rx.try_recv(),
+                Ok(StreamEvent::Retrying {
+                    max_attempts: 3,
+                    ..
+                })
+            ));
+        }
+    }
 }
 
 #[tokio::test]

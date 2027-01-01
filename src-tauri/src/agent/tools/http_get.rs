@@ -46,6 +46,10 @@ use crate::config::settings::{
 use crate::error::AppError;
 use crate::util::{format_truncated, output_cut};
 
+#[path = "plugin_web/fetch.rs"]
+mod plugin_service;
+pub(super) use plugin_service::fetch_once;
+
 const MAX_OUTPUT_BYTES: usize = 24_000;
 const TIMEOUT_SECS: u64 = 20;
 
@@ -710,16 +714,18 @@ async fn fetch_all_deepseek(urls: &[String], format: OutputFormat) -> FetchBatch
     let remote: Vec<usize> = (0..urls.len())
         .filter(|&i| !is_private_target(&urls[i]))
         .collect();
-    let fetcher = deepseek_api::load_api_key()
-        .map(|api_key| RemoteFetcher {
-            backend: WebBackend::Deepseek,
-            protocol: FetchApiProtocol::Deepseek,
-            endpoint: None,
-            api_key,
-            format,
-        })
-        .map_err(|e| e.to_string());
+    let fetcher = deepseek_fetcher(format).map_err(|e| e.to_string());
     fetch_all_remote(urls, format, WebBackend::Deepseek, remote, fetcher).await
+}
+
+fn deepseek_fetcher(format: OutputFormat) -> Result<RemoteFetcher, AppError> {
+    Ok(RemoteFetcher {
+        backend: WebBackend::Deepseek,
+        protocol: FetchApiProtocol::Deepseek,
+        endpoint: None,
+        api_key: deepseek_api::load_api_key()?,
+        format,
+    })
 }
 
 /// Same, through Tavily Extract. Public URLs only; everything else is read locally.
@@ -756,23 +762,26 @@ fn tavily_fetcher(
 
 /// Only Tavily's dedicated search key can stand in for its page-fetch key.
 /// The old shared slot now belongs to Brave, even while Tavily is selected.
+pub(super) fn tavily_fetch_slots(
+    search_provider: WebSearchApiProvider,
+) -> impl Iterator<Item = SecretSlot> {
+    std::iter::once(SecretSlot::TavilyFetchApiKey).chain(
+        (search_provider == WebSearchApiProvider::Tavily).then_some(SecretSlot::TavilySearchApiKey),
+    )
+}
+
 fn pick_tavily_fetch_key(
     search_provider: WebSearchApiProvider,
     get: impl Fn(&SecretSlot) -> Result<Option<String>, AppError>,
 ) -> Result<Option<String>, AppError> {
-    let read = |slot| {
-        get(&slot).map(|value| {
-            value
-                .map(zeroize::Zeroizing::new)
-                .map(|key| key.trim().to_owned())
-                .filter(|key| !key.is_empty())
-        })
-    };
-    let own = read(SecretSlot::TavilyFetchApiKey)?;
-    if own.is_some() || search_provider != WebSearchApiProvider::Tavily {
-        return Ok(own);
+    for slot in tavily_fetch_slots(search_provider) {
+        if let Some(key) = get(&slot)?.map(zeroize::Zeroizing::new) {
+            if !key.trim().is_empty() {
+                return Ok(Some(key.trim().to_owned()));
+            }
+        }
     }
-    read(SecretSlot::TavilySearchApiKey)
+    Ok(None)
 }
 
 /// Same, through the user's own service. A bad address or an unreadable key is a
@@ -797,6 +806,7 @@ fn custom_fetcher(
     let endpoint = deepseek_api::validate_endpoint_url(&config.url, "custom fetch API")?;
     // The key is optional: self-hosted services are often unauthenticated.
     let api_key = keychain::get(&SecretSlot::CustomFetchApiKey)?
+        .map(zeroize::Zeroizing::new)
         .map(|key| key.trim().to_string())
         .unwrap_or_default();
     Ok(RemoteFetcher {
@@ -865,6 +875,14 @@ async fn fetch_page_remote_budgeted(
 }
 
 async fn fetch_page_remote(fetcher: &RemoteFetcher, url: &str) -> Result<FetchedPage, AppError> {
+    fetch_remote_with(fetcher, url, deepseek_api::RequestPolicy::Agent).await
+}
+
+async fn fetch_remote_with(
+    fetcher: &RemoteFetcher,
+    url: &str,
+    policy: deepseek_api::RequestPolicy,
+) -> Result<FetchedPage, AppError> {
     let payload = match fetcher.protocol {
         FetchApiProtocol::Deepseek => json!({ "url": url }),
         FetchApiProtocol::Tavily => json!({
@@ -878,22 +896,16 @@ async fn fetch_page_remote(fetcher: &RemoteFetcher, url: &str) -> Result<Fetched
             "extract_depth": "basic",
         }),
     };
-    let body = match &fetcher.endpoint {
-        None => {
-            deepseek_api::post_json("fetch", &fetcher.api_key, &payload, REMOTE_FETCH_TIMEOUT)
-                .await?
-        }
-        Some(endpoint) => {
-            deepseek_api::post_json_custom(
-                endpoint,
-                fetcher.name(),
-                &fetcher.api_key,
-                &payload,
-                REMOTE_FETCH_TIMEOUT,
-            )
-            .await?
-        }
-    };
+    let body = policy
+        .post(
+            fetcher.endpoint.as_deref(),
+            "fetch",
+            fetcher.name(),
+            &fetcher.api_key,
+            &payload,
+            REMOTE_FETCH_TIMEOUT,
+        )
+        .await?;
     let page = match fetcher.protocol {
         FetchApiProtocol::Deepseek => parse_remote_page(url, &body, fetcher.backend)?,
         FetchApiProtocol::Tavily => parse_tavily_page(url, &body, fetcher.backend, fetcher.format)?,
@@ -1342,6 +1354,24 @@ async fn fetch_page_http(url: &str, format: OutputFormat) -> Result<FetchedPage,
         .text()
         .await
         .map_err(|e| AppError::Agent(format!("failed to read response: {}", e)))?;
+    Ok(parse_http_page(
+        url,
+        format,
+        status,
+        final_url,
+        content_type,
+        body,
+    ))
+}
+
+fn parse_http_page(
+    url: &str,
+    format: OutputFormat,
+    status: reqwest::StatusCode,
+    final_url: String,
+    content_type: String,
+    body: String,
+) -> FetchedPage {
     let source_bytes = body.len();
     let title = extract_title(&body);
 
@@ -1365,7 +1395,7 @@ async fn fetch_page_http(url: &str, format: OutputFormat) -> Result<FetchedPage,
     // in the same response, and the whole fetch counted as a failure.
     let challenge = is_bot_block(&body, title.as_deref()).map(|c| c.vendor);
 
-    Ok(FetchedPage {
+    FetchedPage {
         requested_url: url.to_string(),
         final_url,
         status: Some(status.as_u16()),
@@ -1380,7 +1410,7 @@ async fn fetch_page_http(url: &str, format: OutputFormat) -> Result<FetchedPage,
         provider: WebBackend::Html.label(),
         challenge,
         blank_content,
-    })
+    }
 }
 
 fn parse_output_format(format: Option<&str>) -> OutputFormat {

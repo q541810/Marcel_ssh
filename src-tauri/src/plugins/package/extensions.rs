@@ -94,27 +94,46 @@ extension_keys!(HookEvent {
     ToolPlan => "toolPlan",
     ToolResult => "toolResult",
     AgentDriver => "agentDriver",
+    ModelRequest => "modelRequest",
+    ReplyStream => "replyStream",
+    ToolPolicy => "toolPolicy",
+    ToolOutput => "toolOutput",
+    AgentTeam => "agentTeam",
 });
 
 impl HookEvent {
-    pub(super) fn needs_27(self) -> bool {
-        !matches!(
+    pub(super) fn needs_28(self) -> bool {
+        matches!(
             self,
-            Self::UserMessage
-                | Self::BeforeModel
-                | Self::BeforeTool
-                | Self::AfterTool
-                | Self::TaskFinished
-                | Self::ConversationEnd
-                | Self::AgentMode
-                | Self::AgentContext
-                | Self::Workflow
+            Self::ModelRequest
+                | Self::ReplyStream
+                | Self::ToolPolicy
+                | Self::ToolOutput
+                | Self::AgentTeam
         )
+    }
+
+    pub(super) fn needs_27(self) -> bool {
+        !self.needs_28()
+            && !matches!(
+                self,
+                Self::UserMessage
+                    | Self::BeforeModel
+                    | Self::BeforeTool
+                    | Self::AfterTool
+                    | Self::TaskFinished
+                    | Self::ConversationEnd
+                    | Self::AgentMode
+                    | Self::AgentContext
+                    | Self::Workflow
+            )
     }
 
     /// 影响模型行为的扩展必须由用户明确选入本轮对话组合。
     pub(crate) fn profile_only(self) -> bool {
-        self.needs_27() || matches!(self, Self::AgentMode | Self::AgentContext | Self::Workflow)
+        self.needs_28()
+            || self.needs_27()
+            || matches!(self, Self::AgentMode | Self::AgentContext | Self::Workflow)
     }
 }
 
