@@ -123,6 +123,7 @@ settings	llmRegistry / channels / * / models / * / maxOutputTokens	shared
 settings	llmRegistry / channels / * / models / * / modelName	shared
 settings	llmRegistry / channels / * / models / * / name	shared
 settings	llmRegistry / channels / * / name	shared
+settings	llmRegistry / routingModelIds	local
 settings	llmRegistry / version	shared
 settings	memorySettings / autoReflect	shared
 settings	memorySettings / enabled	shared

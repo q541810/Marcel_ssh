@@ -38,6 +38,7 @@ pub(in crate::sync) fn channel_element(path: &[Seg]) -> Option<&str> {
 /// - `hasCompletedOnboarding`：引导走到哪了是这台设备的事；
 /// - `updateMode` `autoUpdate`：更新方式（桌面静默安装 / 手机下载安装器）两端语义不同，各自决定；
 /// - `llmConfig`：旧版单配置遗留，迁移后恒为空；
+/// - `llmRegistry/routingModelIds`：本机路由插件的候选授权。模型设置同步，授权逐台选择；
 /// - `mobileBackgroundSettings`：Android 前台服务保活（耗电、常驻通知），**每台设备自己决定**
 ///   （代码注释明确写着「设备本地行为」；两部手机不该因为其中一部打开了保活而互相影响）；
 /// - `mobileTabAfterConnect`：SSH 连接成功后打开哪个页签，每台手机各自决定；
@@ -64,6 +65,7 @@ pub static SETTINGS_RULES: ScopeRules = ScopeRules {
         ("updateMode", Scope::Local),
         ("autoUpdate", Scope::Local),
         ("llmConfig", Scope::Local),
+        ("llmRegistry/routingModelIds", Scope::Local),
         ("mobileBackgroundSettings", Scope::Local),
         ("mobileTabAfterConnect", Scope::Local),
         ("showMascot", Scope::Local),

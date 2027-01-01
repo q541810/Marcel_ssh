@@ -85,6 +85,63 @@ describe('Android 本机插件渠道', () => {
     expect(document.body.textContent).not.toContain('marcel-model-v26-');
   }
 
+  it('路由候选保留本机选择和原编号，缺插件或渠道禁用时只能撤销，恢复授权后可勾选', async () => {
+    ipc.mockResolvedValue([]);
+    const registry = synced();
+    const disabled = { id: 'disabled', name: '停用渠道', enabled: false, baseUrl: 'https://off.invalid' };
+    registry.channels.push({ ...disabled, apiProtocol: 'chat-completions' });
+    const other = createModel(channel.id, 'next');
+    const off = createModel(disabled.id, 'disabled');
+    registry.models.push(other, off);
+    registry.routingModelIds = [off.id, model.id];
+    const updates = await renderSection(registry);
+    const expand = host.querySelector<HTMLButtonElement>('[aria-label="选择插件路由候选"]')!;
+    expect(host.textContent).toContain('仅此设备，其他设备需单独选择');
+    expect(expand.textContent).toContain('本机有 2 个需处理');
+    await click(expand);
+    const choices = host.querySelectorAll<HTMLInputElement>('[aria-label="插件路由候选"] input');
+    expect(choices[0].closest('label')!.textContent).toContain('本机未安装该插件');
+    expect(choices[0].closest('label')!.textContent).toContain('候选 2');
+    expect(choices[2].closest('label')!.textContent).toContain('渠道已禁用');
+    expect([...choices].map((input) => input.disabled)).toEqual([false, true, false]);
+    expect(updates).toEqual([]);
+    await act(async () => choices[0].click());
+    expect(updates[0]).toEqual({ llmRegistry: { ...registry, routingModelIds: [off.id] } });
+    const following = await renderSection(updates[0].llmRegistry);
+    expect(choices[0].disabled).toBe(true);
+    expect(choices[0].checked).toBe(false);
+    await act(async () => publishPluginList([plugin]));
+    expect(choices[1].disabled).toBe(true);
+    await act(async () => publishPluginList([{ ...plugin, hasModelKey: true }]));
+    expect(choices[1].disabled).toBe(false);
+    await act(async () => choices[1].click());
+    expect(following[0]).toEqual({ llmRegistry: { ...registry, routingModelIds: [off.id, other.id] } });
+    expect(llmListModels).not.toHaveBeenCalled();
+    noDirectCredentials();
+  });
+
+  it('手机路由候选等待保存，失败可重试，沿用原模型和凭据', async () => {
+    ipc.mockResolvedValue([{ ...plugin, hasModelKey: true }]);
+    let reject!: (error: unknown) => void;
+    const submit = vi.fn().mockImplementationOnce(() => new Promise<void>((_, fail) => { reject = fail; }));
+    const registry = synced();
+    await renderSection(registry, submit);
+    await click(host.querySelector<HTMLButtonElement>('[aria-label="选择插件路由候选"]')!);
+    const choice = host.querySelector<HTMLInputElement>('[aria-label="插件路由候选"] input')!;
+    await act(async () => choice.click());
+    expect(choice.disabled).toBe(true);
+    await act(async () => reject({ kind: 'Io', message: '模拟写入失败' }));
+    expect(choice.disabled).toBe(false);
+    expect(choice.checked).toBe(false);
+    expect(host.textContent).toContain('模拟写入失败');
+    await act(async () => choice.click());
+    expect(submit).toHaveBeenCalledTimes(2);
+    expect(submit).toHaveBeenLastCalledWith({ llmRegistry: { ...registry, routingModelIds: [model.id] } }, []);
+    expect(host.textContent).not.toContain('模拟写入失败');
+    expect(llmListModels).not.toHaveBeenCalled();
+    noDirectCredentials();
+  });
+
   it('从已安装的授权插件列出模型，无密钥也可与同名普通模型并列保存', async () => {
     ipc.mockResolvedValue([plugin, { ...modelPlugin('disabled', '已停用'), enabled: false }]);
     const registry = emptyRegistry();
@@ -190,16 +247,16 @@ describe('Android 本机插件渠道', () => {
     expect(submit).not.toHaveBeenCalled();
   });
 
-  it('仅在二次确认后提交插件渠道的删除意图，不操作普通渠道密钥', async () => {
+  it('仅在二次确认后删除插件渠道和对应路由候选，不操作普通渠道密钥', async () => {
     ipc.mockResolvedValue([]);
     const submit = vi.fn();
-    await renderSection(synced(), submit);
+    await renderSection({ ...synced(), routingModelIds: [model.id] }, submit);
     await click(channelRow());
     await click('删除渠道');
     expect(submit).not.toHaveBeenCalled();
     await click('确认删除渠道？');
     expect(submit).toHaveBeenCalledWith(
-      { llmRegistry: expect.objectContaining({ channels: [], models: [] }) },
+      { llmRegistry: expect.objectContaining({ channels: [], models: [], routingModelIds: [] }) },
       [{ channelId: channel.id, removed: true, credentialVersion: 0 }],
     );
     noDirectCredentials();
@@ -207,7 +264,7 @@ describe('Android 本机插件渠道', () => {
 
   it('未安装时渠道列表明确告知原因，允许保留配置，取消编辑和停用渠道都不会跨端借用凭据', async () => {
     ipc.mockResolvedValue([]);
-    const updates = await renderSection(synced());
+    const updates = await renderSection({ ...synced(), routingModelIds: [model.id] });
     expect(channelRow().textContent).toContain('本机未安装该插件');
     await click(channelRow());
     expect(document.body.textContent).toContain('synced-model');
@@ -224,6 +281,7 @@ describe('Android 本机插件渠道', () => {
     await click('保存渠道');
     expect(updates[updates.length - 1]?.llmRegistry).toMatchObject({
       channels: [{ ...channel, enabled: false }], models: [model], lastUsedModelId: model.id,
+      routingModelIds: [model.id],
     });
     expect(llmListModels).not.toHaveBeenCalled();
     noDirectCredentials();

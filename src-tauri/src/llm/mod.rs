@@ -11,6 +11,7 @@ pub mod responses_stream;
 mod responses_ws;
 mod responses_ws_frame;
 mod responses_ws_pool;
+mod routing_choices;
 pub mod session_models;
 pub mod stream_common;
 pub mod streaming;

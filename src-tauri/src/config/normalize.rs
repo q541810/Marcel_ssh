@@ -118,6 +118,7 @@ pub(crate) fn normalize_settings_for_save(candidate: &mut AppSettings) -> Result
     if candidate.llm_registry.normalize_subagent_models() {
         log::warn!("保存设置前检测到子agent 候选清单含空引用/重复条目，已自动归一化");
     }
+    candidate.llm_registry.routing_model_ids = candidate.llm_registry.routing_choices();
 
     // 校验多渠道配置（含渠道重试参数、引用完整性与模型 ID 唯一性）
     candidate.llm_registry.validate()

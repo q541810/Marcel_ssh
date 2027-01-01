@@ -4,12 +4,12 @@ import type { AppSettings, AgentModeSettings, ExperimentalSettings, Notification
 import { DEFAULT_TERMINAL_COLORS } from '@/lib/constants';
 import { DEFAULT_WORKSPACE_LAYOUT, normalizeWorkspaceLayout } from '@/lib/workspaceLayout';
 import { setNotificationVolume } from '@/lib/notificationSound';
-import { emptyRegistry, emptySlots, defaultNetPolicy, dedupeModelEntries } from '@/lib/llmRegistry';
+import { emptyRegistry, emptySlots, defaultNetPolicy, dedupeModelEntries, normalizeRoutingModelIds } from '@/lib/llmRegistry';
 import { normalizeUpdateMode } from '@/lib/updateMode';
 import { normalizeUiTheme } from '@/lib/uiTheme';
 import { defaultCustomRiskRules } from '@/lib/riskRules';
 import { DEFAULT_WEB_SEARCH_V2 } from '@/lib/webSearchProviders';
-import { deepEqual, threeWayMerge } from '@/lib/settingsMerge';
+import { deepEqual, mergeSettingsDraft } from '@/lib/settingsMerge';
 import { prepareChannelSave, type ChannelEdit } from '@/lib/channelCredentials';
 
 const DEFAULT_AGENT_MODE_SETTINGS: AgentModeSettings = {
@@ -67,6 +67,7 @@ function normalizeRegistry(r: Partial<LlmRegistry> | null | undefined): LlmRegis
             description: typeof c.description === 'string' ? c.description : '',
           }))
       : [],
+    routingModelIds: normalizeRoutingModelIds(r.routingModelIds, models),
     netPolicy: r.netPolicy ? { ...defaultNetPolicy(), ...r.netPolicy } : defaultNetPolicy(),
     // 只在有有效值时设键：undefined 时与 emptyRegistry（无此键）形态一致
     ...(lastUsedModelId ? { lastUsedModelId } : {}),
@@ -436,7 +437,7 @@ export const useSettingsStore = create<SettingsState>((set, get) => ({
     await serializeSettings(async () => {
       // 排到队里再取「最新」：前面的保存 / 同步刷新可能已经改过 store。
       const { settings: latest, channelKeyStatus, channelCredentialVersions } = get();
-      const next = base ? threeWayMerge(base, settings, latest) : settings;
+      const next = base ? mergeSettingsDraft(base, settings, latest) : settings;
       const request = prepareChannelSave({
         latest, next, drafts: edits ?? [], status: channelKeyStatus, versions: channelCredentialVersions,
         base, mine: settings,

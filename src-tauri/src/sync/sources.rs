@@ -178,6 +178,8 @@ impl SyncDoc for AppSettings {
         // 与「保存设置」同一个函数：迁移、去重、归一化、校验。
         crate::config::normalize_settings_for_save(&mut next)?;
         next.check_plugin_bindings(current)?;
+        next.llm_registry
+            .retain_local_routing(&current.llm_registry);
         for channel in &mut next.llm_registry.channels {
             zeroize::Zeroize::zeroize(&mut channel.api_key);
         }
@@ -560,6 +562,72 @@ pub fn build_adapters(
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn model_routing_sync_preserves_only_local_grants_for_unchanged_targets() {
+        let mut doc = json!({
+            "llmRegistry": {
+                "channels": [
+                    {"id":"ca","name":"A","baseUrl":"https://a.invalid/v1"},
+                    {"id":"cb","name":"B","baseUrl":"https://b.invalid/v1"}
+                ],
+                "models": [
+                    {"id":"a","channelId":"ca","modelName":"alpha"},
+                    {"id":"b","channelId":"cb","modelName":"beta"}
+                ],
+                "routingModelIds": ["a"]
+            }
+        });
+        let mut local = AppSettings::from_sync_json(doc.clone(), &AppSettings::default()).unwrap();
+        assert!(
+            local.llm_registry.routing_model_ids.is_empty(),
+            "另一端的授权不能导入本机"
+        );
+        local.llm_registry.routing_model_ids = vec!["b".into(), "a".into()];
+        let registry = &mut doc["llmRegistry"];
+        // 旧版客户端不认识清单，普通改名、增添模型或临时禁用不得影响本机授权。
+        registry.as_object_mut().unwrap().remove("routingModelIds");
+        registry["models"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"id":"new","channelId":"ca","modelName":"gamma"}));
+        registry["models"][0]["displayName"] = json!("旧版改名");
+        registry["channels"][0]["apiProtocol"] = json!("chat-completions");
+        registry["channels"][1]["enabled"] = json!(false);
+        let synced = AppSettings::from_sync_json(doc.clone(), &local).unwrap();
+        assert_eq!(synced.llm_registry.routing_model_ids, ["b", "a"]);
+        // 对端即使给新增模型打勾，也不能更改本机授权或保留已删除目标。
+        doc["llmRegistry"]["routingModelIds"] = json!(["new", "a"]);
+        let mut deleted = doc.clone();
+        deleted["llmRegistry"]["models"]
+            .as_array_mut()
+            .unwrap()
+            .remove(1);
+        let after_delete = AppSettings::from_sync_json(deleted, &synced).unwrap();
+        assert_eq!(after_delete.llm_registry.routing_model_ids, ["a"]);
+        let restored = AppSettings::from_sync_json(doc.clone(), &after_delete).unwrap();
+        assert_eq!(restored.llm_registry.routing_model_ids, ["a"]);
+        for (path, replacement) in [
+            ("/llmRegistry/models/0/modelName", "another"),
+            ("/llmRegistry/models/0/channelId", "cb"),
+            (
+                "/llmRegistry/channels/0/baseUrl",
+                "https://other.invalid/v1",
+            ),
+        ] {
+            let mut changed = doc.clone();
+            *changed.pointer_mut(path).unwrap() = json!(replacement);
+            let next = AppSettings::from_sync_json(changed, &synced).unwrap();
+            assert_eq!(next.llm_registry.routing_model_ids, ["b"], "{path}");
+        }
+        let mut changed = doc.clone();
+        changed["llmRegistry"]["models"][0]["extraBody"] = json!({"model":"another"});
+        let next = AppSettings::from_sync_json(changed, &synced).unwrap();
+        assert_eq!(next.llm_registry.routing_model_ids, ["b"]);
+        doc["llmRegistry"]["channels"][0]["apiProtocol"] = json!("responses");
+        let next = AppSettings::from_sync_json(doc, &synced).unwrap();
+        assert_eq!(next.llm_registry.routing_model_ids, ["b"]);
+    }
 
     #[test]
     fn sync_can_keep_a_model_plugin_without_installing_it_or_changing_its_binding() {

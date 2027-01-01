@@ -56,6 +56,7 @@ fn settings_sample() -> Value {
         "llmRegistry".into(),
         serde_json::json!({
             "version": 1,
+            "routingModelIds": ["m-1"],
             "channels": [{
                 "id": "ch-1",
                 "name": "渠道",
@@ -402,11 +403,41 @@ fn every_config_field_declares_its_sync_scope() {
 }
 
 #[test]
+fn model_routing_choices_never_leave_either_device() {
+    let settings = settings_sample();
+    let mut unselected = settings.clone();
+    unselected["llmRegistry"]
+        .as_object_mut()
+        .unwrap()
+        .remove("routingModelIds");
+    for platform in [Platform::Desktop, Platform::Android] {
+        let capture = |doc: &Value| {
+            super::core::flatten::flatten_scoped(
+                doc,
+                &scopes::SETTINGS_RULES,
+                platform,
+                &mut IdMapRegistry::new(),
+            )
+        };
+        let visible = capture(&settings);
+        assert_eq!(visible, capture(&unselected));
+        assert!(visible
+            .keys()
+            .any(|path| path.ends_with(&[Seg::key("modelName")])));
+    }
+}
+
+#[test]
 fn the_known_machine_local_fields_are_marked_local() {
     // 反向守护：这几种「绝对不能跨设备带过去」的东西一旦被改成 Shared，立刻失败。
     // 快照测试能发现「字段新增 / 作用域变化」，这条说清「哪几条是不能松口的底线」。
     let k = |s: &str| vec![Seg::key(s)];
     let cases: &[(&ScopeRules, &[Seg], &str)] = &[
+        (
+            &scopes::SETTINGS_RULES,
+            &[Seg::key("llmRegistry"), Seg::key("routingModelIds")],
+            "llmRegistry/routingModelIds",
+        ),
         (
             &scopes::SETTINGS_RULES,
             &[Seg::key("panelHeight")],

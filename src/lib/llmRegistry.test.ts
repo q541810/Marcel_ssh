@@ -428,6 +428,47 @@ describe('mergeChannelModels (fix: no more same-id duplication on channel save)'
   });
 });
 
+describe('插件路由候选', () => {
+  it('修改模型、请求覆盖、协议或地址时须重新勾选，改显示名或暂时禁用时无需重选', () => {
+    const r = regWithTwoModels();
+    const [channel] = r.channels;
+    const [first, second] = r.models;
+    r.routingModelIds = [second.id, first.id];
+    expect(mergeChannelModels(r, channel, [{ ...first, modelName: 'other' }, second]).routingModelIds)
+      .toEqual([second.id]);
+    expect(mergeChannelModels(r, channel, [{ ...first, extraBody: { model: 'other' } }, second]).routingModelIds)
+      .toEqual([second.id]);
+    expect(mergeChannelModels(r, { ...channel, apiProtocol: 'responses' }, r.models).routingModelIds).toEqual([]);
+    expect(mergeChannelModels(r, { ...channel, baseUrl: 'https://other.invalid' }, r.models).routingModelIds).toEqual([]);
+    expect(mergeChannelModels(r, { ...channel, name: '改名', enabled: false }, [
+      { ...first, displayName: '别名', extraBody: { temperature: 0.5 } }, second,
+    ]).routingModelIds).toEqual(r.routingModelIds);
+    const legacy = { ...r, channels: [{ ...channel, apiProtocol: '' }] };
+    expect(mergeChannelModels(legacy, channel, r.models).routingModelIds).toEqual(r.routingModelIds);
+    const future = { ...r, channels: [{ ...channel, apiProtocol: 'another-protocol' }] };
+    expect(mergeChannelModels(future, channel, r.models).routingModelIds).toEqual([]);
+  });
+
+  it('默认不授权，渠道调整保留次序，删除模型或渠道时只清理对应项', () => {
+    const r = regWithTwoModels();
+    expect(r.routingModelIds).toEqual([]);
+    const other = createChannel('其他', 'https://other.invalid');
+    const third = createModel(other.id, '同名模型');
+    r.channels.push(other);
+    r.models.push(third);
+    const [first, second] = r.models;
+    r.routingModelIds = [second.id, third.id, first.id];
+    const disabled = mergeChannelModels(r, { ...r.channels[0], enabled: false }, [first, second]);
+    expect(disabled.routingModelIds).toEqual(r.routingModelIds);
+    expect(shiftChannel(disabled, other.id, -1).routingModelIds).toEqual(r.routingModelIds);
+    expect(mergeChannelModels(disabled, r.channels[0], [second]).routingModelIds)
+      .toEqual([second.id, third.id]);
+    expect(removeModel(disabled, second.id).routingModelIds).toEqual([third.id, first.id]);
+    expect(removeChannel(disabled, first.channelId).routingModelIds).toEqual([third.id]);
+    expect(r.routingModelIds).toEqual([second.id, third.id, first.id]);
+  });
+});
+
 describe('subagentModels cascade cleanup (子agent 候选随模型/渠道删除级联)', () => {
   function regWithChoices(): LlmRegistry {
     const r = regWithTwoModels();

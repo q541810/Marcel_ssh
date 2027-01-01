@@ -18,6 +18,11 @@ export const API_PROTOCOL_CHAT: ApiProtocol = 'chat-completions';
 export const API_PROTOCOL_RESPONSES: ApiProtocol = 'responses';
 export const API_PROTOCOL_PLUGIN: ApiProtocol = 'plugin';
 
+export const MODEL_ROUTING_SETTING = {
+  label: '插件路由候选',
+  description: '仅此设备，其他设备需单独选择。在「本机插件」或「插件组合」里选用模型路由后，插件可建议切换到勾选的模型。每次切换都要你确认，只影响本次主对话任务。',
+};
+
 // 老客户端只接受 HTTP(S) 渠道配置。保留地址只用作本地绑定标识，不是真实服务地址。
 const PLUGIN_HOST = 'marcel-plugin.invalid';
 const PLUGIN_PREFIX = `https://${PLUGIN_HOST}/`;
@@ -144,6 +149,7 @@ export function emptyRegistry(): LlmRegistry {
     slots: emptySlots(),
     // 子agent 候选清单：默认空（不向 LLM 暴露 model 参数，子agent 恒继承会话模型）
     subagentModels: [],
+    routingModelIds: [],
     netPolicy: defaultNetPolicy(),
   };
 }
@@ -354,6 +360,34 @@ export function dedupeModelEntries(models: ModelEntry[]): ModelEntry[] {
   return models.filter((m, i) => !m || !m.id || lastSeen.get(m.id) === i);
 }
 
+/** 保留候选顺序。仅删除已不存在的模型，渠道禁用或本机插件不可用时仍能看到并撤销选择。 */
+export function normalizeRoutingModelIds(
+  ids: LlmRegistry['routingModelIds'],
+  models: readonly ModelEntry[],
+): string[] {
+  if (!Array.isArray(ids) || !ids.length) return [];
+  const remaining = new Set(models.map((m) => m.id));
+  return ids.filter((id) => typeof id === 'string' && id.trim() !== '' && remaining.delete(id));
+}
+
+/** 与后端 retain_local_routing 一致。同步发生在勾选与保存之间时，后端还看不到这次选择。 */
+export function retainRoutingModelIds(previous: LlmRegistry, next: LlmRegistry): string[] {
+  if (!previous.routingModelIds?.length) return [];
+  const before = new Map(previous.models.map((m) => [m.id, m]));
+  const after = new Map(next.models.map((m) => [m.id, m]));
+  // 旧版空协议等同于 Chat。未知的新协议仍按原值比较，避免兼容回退误判为原协议。
+  const protocol = (c: ChannelConfig) => c.apiProtocol?.trim() || API_PROTOCOL_CHAT;
+  return normalizeRoutingModelIds(previous.routingModelIds, next.models).filter((id) => {
+    const old = before.get(id);
+    const model = after.get(id);
+    if (!old || !model || old.channelId !== model.channelId || old.modelName !== model.modelName ||
+      old.extraBody?.model !== model.extraBody?.model) return false;
+    const a = findChannel(previous, old.channelId);
+    const b = findChannel(next, model.channelId);
+    return !!a && !!b && a.baseUrl.trim() === b.baseUrl.trim() && protocol(a) === protocol(b);
+  });
+}
+
 /**
  * 保存渠道后合并模型列表（桌面端 / 移动端共用，替代两处重复的手写合并）。
  *
@@ -405,7 +439,8 @@ export function mergeChannelModels(
     lastUsedModelId = draftModels[0].id;
   }
 
-  return { ...r, channels, models, slots, subagentModels, lastUsedModelId };
+  const next = { ...r, channels, models, slots, subagentModels, lastUsedModelId };
+  return { ...next, routingModelIds: retainRoutingModelIds(r, next) };
 }
 
 /**
@@ -462,7 +497,7 @@ function clearSlotsForRemoved(slots: ModelSlots, removedIds: Set<string>): Model
   return next;
 }
 
-/** 删除模型后清理 registry 顶层引用（lastUsed + 槽位 + 子agent 候选）。返回新 registry。 */
+/** 删除模型后清理 registry 顶层引用（lastUsed + 槽位 + 子agent 与路由候选）。 */
 export function clearModelReferences(
   r: LlmRegistry,
   removedIds: Set<string>,
@@ -474,6 +509,7 @@ export function clearModelReferences(
     slots: clearSlotsForRemoved(r.slots, removedIds),
     // 指向被删模型的候选整条移除（与槽位清理同口径）
     subagentModels: (r.subagentModels ?? []).filter((c) => !removedIds.has(c.modelId)),
+    routingModelIds: (r.routingModelIds ?? []).filter((id) => !removedIds.has(id)),
   };
 }
 

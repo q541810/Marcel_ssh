@@ -6,6 +6,7 @@ import { useSettingsStore } from '@/stores/settingsStore';
 import type { AgentModeSettings, ApiProtocol, ChannelConfig, LlmRegistry, ModelEntry, NetPolicy, SubagentModelChoice } from '@/lib/types';
 import ChannelFields, { ChannelCredentialSummary, PluginChannelSummary } from '@/components/settings/ChannelFields';
 import { ChannelCredentialsNotice } from '@/components/settings/ChannelCredentialsNotice';
+import { ModelRoutingCandidates } from '@/components/settings/ModelRoutingCandidates';
 import { channelEditActions, useChannelEditor, type ChannelEditActions } from '@/components/settings/useChannelEditor';
 import { useChannelModelList } from '@/components/settings/useChannelModelList';
 import { pluginChannelStatus, useModelPlugins } from '@/lib/useModelPlugins';
@@ -21,6 +22,7 @@ import {
   emptyRegistry,
   duplicateModelName,
   modelOptionsByChannel,
+  MODEL_ROUTING_SETTING,
   candidateRowModelLabel,
   shiftChannel,
   findModel,
@@ -801,6 +803,10 @@ export function MobileModelSection() {
             <p className="text-meta text-fg-disabled">先在下方添加渠道与模型，才能配置候选。</p>
           )}
         </div>
+      </MobileSettingRow>
+
+      <MobileSettingRow {...MODEL_ROUTING_SETTING}>
+        <ModelRoutingCandidates registry={registry} catalog={catalog} />
       </MobileSettingRow>
 
       <MobileSettingRow

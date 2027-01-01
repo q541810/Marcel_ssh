@@ -11,6 +11,7 @@ import { useSettingsActions } from '@/hooks/SettingsActionsContext';
 import { contextWindowHint } from '@/lib/contextWindowHints';
 import ChannelEditModal from './ChannelEditModal';
 import { ChannelCredentialsNotice } from './ChannelCredentialsNotice';
+import { ModelRoutingCandidates } from './ModelRoutingCandidates';
 import { channelEditActions } from './useChannelEditor';
 import { ChannelCredentialSummary, PluginChannelSummary } from './ChannelFields';
 import { pluginChannelStatus, useModelPlugins } from '@/lib/useModelPlugins';
@@ -18,6 +19,7 @@ import { validateRetryHttpStatuses } from '@/lib/llmParams';
 import {
   modelsOfChannel,
   modelOptionsByChannel,
+  MODEL_ROUTING_SETTING,
   candidateRowModelLabel,
   emptyRegistry,
   shiftChannel,
@@ -230,6 +232,11 @@ export function ModelServiceSection() {
             <p className="text-meta text-fg-disabled">先在下方添加渠道与模型，才能配置候选。</p>
           )}
         </div>
+      </SettingItem>
+
+      <SettingItem fullWidth id="llm-routing-models" sectionId="settings-llm"
+        {...MODEL_ROUTING_SETTING} keywords={['模型路由', '候选', '插件', '故障转移', 'routing']}>
+        <ModelRoutingCandidates registry={registry} catalog={catalog} />
       </SettingItem>
 
       <SettingItem id="llm-context-window" label="模型上下文窗口 (tokens)" description="留空或 0 = 仅在模型报告上下文超限时压缩旧历史；填写后按窗口的 80% 阈值预防式压缩。模型可单独设置，优先于这里的全局值" sectionId="settings-llm" keywords={['context', '上下文', 'token', '窗口', 'window', '压缩', 'compaction']}>

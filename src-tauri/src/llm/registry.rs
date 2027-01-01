@@ -357,6 +357,9 @@ pub struct LlmRegistry {
     /// 空 = 不暴露 model 参数，子agent 恒继承会话模型。
     #[serde(default)]
     pub subagent_models: Vec<SubagentModelChoice>,
+    /// 主对话插件可提议切换的模型，顺序即候选顺序。启用服务和逐次确认仍由本机决定。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub routing_model_ids: Vec<String>,
     /// 全局主模型：最近一次在任意会话选择的模型（「最后使用」）。
     /// 空/失效 → 解析时回落第一个模型（尽力可用）。
     /// 取代旧版 `slots.default_model_id` 的「默认模型」语义。

@@ -743,6 +743,8 @@ export interface LlmRegistry {
   /** 子agent 可选模型候选（主 agent 派发 subagent / local_subagent 时的可选项）。
    *  空 = 不向 LLM 暴露 model 参数，子agent 恒继承会话模型。 */
   subagentModels?: SubagentModelChoice[];
+  /** 主对话模型路由在本机按勾选顺序编号的额外候选。不同步，空或旧设置缺省时只有当前模型。 */
+  routingModelIds?: string[];
   /** 全局主模型：最近一次在任意会话选择的模型（「最后使用」）。
    *  空/失效 → 解析时回落第一个模型。取代旧版 slots.defaultModelId。 */
   lastUsedModelId?: string;

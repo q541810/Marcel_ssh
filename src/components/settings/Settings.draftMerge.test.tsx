@@ -116,6 +116,113 @@ describe('Settings 草稿与同步落地的改动合并', () => {
   const target = { channelId: channel.id, baseUrl: channel.baseUrl };
   const registry = () => ({ ...disk.llmRegistry, channels: [channel] });
 
+  it('模型设置支持按序勾选、重置和保存路由候选，不改变会话选择或辅助用途', async () => {
+    probe.showModelSection = true;
+    const source = {
+      ...registry(), lastUsedModelId: 'a', routingModelIds: undefined,
+      models: ['a', 'b'].map((id) => ({ id, modelName: id, channelId: channel.id })),
+      subagentModels: [{ modelId: 'b', description: '测试' }],
+      slots: { ...registry().slots, summarizerModelId: 'a' },
+    };
+    await remoteApplies({ llmRegistry: source });
+    const expand = container.querySelector<HTMLButtonElement>('[aria-label="选择插件路由候选"]')!;
+    expect(container.textContent).toContain('仅此设备，其他设备需单独选择');
+    expect(expand.textContent).toContain('仅当前模型');
+    act(() => expand.click());
+    const choices = container.querySelectorAll<HTMLInputElement>('[aria-label="插件路由候选"] input');
+    expect([...choices].map((input) => input.checked)).toEqual([false, false]);
+    act(() => choices[1].click());
+    act(() => choices[0].click());
+    expect(probe.actions!.settings.llmRegistry).toEqual({ ...source, routingModelIds: ['b', 'a'] });
+    expect(choices[1].closest('label')!.textContent).toContain('候选 1');
+    expect(choices[0].closest('label')!.textContent).toContain('候选 2');
+    expect(saveSettings).not.toHaveBeenCalled();
+    act(() => probe.reset());
+    expect(probe.dirty).toBe(false);
+    expect(choices[0].checked).toBe(false);
+    act(() => choices[1].click());
+    await clickSave();
+    expect(disk.llmRegistry).toEqual({ ...source, routingModelIds: ['b'] });
+    expect(saveSettings.mock.calls[0].slice(2)).toEqual([undefined, undefined]);
+  });
+
+  it('勾选新候选期间，本机已撤销的候选和同步删除的模型不会因保存草稿而恢复', async () => {
+    probe.showModelSection = true;
+    const source = {
+      ...registry(), routingModelIds: ['a'],
+      models: ['a', 'b', 'c', 'd'].map((id) => ({ id, modelName: id, channelId: channel.id })),
+    };
+    await remoteApplies({ llmRegistry: source });
+    act(() => container.querySelector<HTMLButtonElement>('[aria-label="选择插件路由候选"]')!.click());
+    const choices = container.querySelectorAll<HTMLInputElement>('[aria-label="插件路由候选"] input');
+    act(() => choices[1].click());
+    act(() => choices[2].click());
+    expect(probe.actions!.settings.llmRegistry.routingModelIds).toEqual(['a', 'b', 'c']);
+    await remoteApplies({ llmRegistry: {
+      ...source, models: source.models.filter(({ id }) => id !== 'c'), routingModelIds: ['d'],
+    } });
+    expect(probe.actions!.settings.llmRegistry.routingModelIds).toEqual(['b', 'd']);
+    expect(choices[0].checked).toBe(false);
+    await clickSave();
+    expect(disk.llmRegistry.routingModelIds).toEqual(['b', 'd']);
+  });
+
+  it('未保存的勾选不会跟着同步转到新地址或新模型，保留只改了显示名称的选择', async () => {
+    probe.showModelSection = true;
+    const other = { ...channel, id: 'two', name: '其他' };
+    const source = {
+      ...registry(), channels: [channel, other], routingModelIds: [],
+      models: [
+        { id: 'a', modelName: 'A', channelId: channel.id },
+        { id: 'b', modelName: 'B', channelId: other.id },
+        { id: 'c', modelName: 'C', channelId: other.id },
+      ],
+    };
+    await remoteApplies({ llmRegistry: source });
+    act(() => container.querySelector<HTMLButtonElement>('[aria-label="选择插件路由候选"]')!.click());
+    const choices = container.querySelectorAll<HTMLInputElement>('[aria-label="插件路由候选"] input');
+    for (const input of choices) act(() => input.click());
+    expect(probe.actions!.settings.llmRegistry.routingModelIds).toEqual(['a', 'b', 'c']);
+    await remoteApplies({ llmRegistry: {
+      ...source, channels: [{ ...channel, baseUrl: 'https://changed.invalid' }, other],
+      models: [source.models[0], { ...source.models[1], modelName: 'other' }, { ...source.models[2], displayName: '新名称' }],
+    } });
+    expect([...choices].map((input) => input.checked)).toEqual([false, false, true]);
+    await clickSave();
+    expect(disk.llmRegistry.routingModelIds).toEqual(['c']);
+    expect(disk.llmRegistry.channels[0].baseUrl).toBe('https://changed.invalid');
+  });
+
+  it('候选可按渠道或实际模型名检索，拒绝用高级参数改投别的模型', async () => {
+    probe.showModelSection = true;
+    await remoteApplies({ llmRegistry: {
+      ...registry(),
+      models: [
+        { id: 'a', modelName: 'vision-a', channelId: channel.id, displayName: '看图', vision: true },
+        { id: 'b', modelName: 'text-b', channelId: channel.id, extraBody: { model: 'other-model' } },
+      ],
+    } });
+    act(() => container.querySelector<HTMLButtonElement>('[aria-label="选择插件路由候选"]')!.click());
+    const search = container.querySelector<HTMLInputElement>('[aria-label="搜索路由候选"]')!;
+    const list = container.querySelector('[aria-label="插件路由候选"]')!;
+    const filter = (value: string) => act(() => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(search, value);
+      search.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    filter(' VISION ');
+    expect(list.textContent).toContain('看图');
+    expect(list.querySelectorAll('input')).toHaveLength(1);
+    act(() => list.querySelector('input')!.click());
+    filter(channel.name);
+    expect(list.querySelectorAll('input')).toHaveLength(2);
+    const blocked = list.querySelectorAll('input')[1];
+    expect(blocked.disabled).toBe(true);
+    expect(list.textContent).toContain('自定义请求参数覆盖了模型名称');
+    expect(list.textContent).not.toContain('other-model');
+    act(() => blocked.click());
+    expect(probe.actions!.settings.llmRegistry.routingModelIds).toEqual(['a']);
+  });
+
   it('中断提示随同步刷新，普通保存不确认，明确保存渠道后请求头才进入桌面草稿', async () => {
     probe.showModelSection = true;
     await remoteApplies({ llmRegistry: registry() });

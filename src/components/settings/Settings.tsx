@@ -5,7 +5,7 @@ import { useRiskRuleFocusStore } from '@/stores/riskRuleFocusStore';
 import { getErrorMessage } from '@/lib/errors';
 import type { AppSettings } from '@/lib/types';
 import { resolveSettingsLayout } from '@/lib/settingsLayout';
-import { deepEqual, threeWayMerge } from '@/lib/settingsMerge';
+import { deepEqual, mergeSettingsDraft } from '@/lib/settingsMerge';
 import { stageChannelEdits, type ChannelEdit } from '@/lib/channelCredentials';
 import { SearchRegistryProvider, SettingsLayoutProvider } from './helpers';
 import { SettingsActionsProvider } from '@/hooks/SettingsActionsContext';
@@ -95,7 +95,7 @@ export default function Settings() {
       if (prevStore === null) return storeSettings;
       // 没有未保存的改动：直接跟进
       if (deepEqual(current, prevStore)) return storeSettings;
-      return threeWayMerge(prevStore, current, storeSettings);
+      return mergeSettingsDraft(prevStore, current, storeSettings);
     });
   }, [loaded, storeSettings]);
 

@@ -1,3 +1,6 @@
+import type { AppSettings } from './types';
+import { normalizeRoutingModelIds, retainRoutingModelIds } from './llmRegistry';
+
 /**
  * 设置的「三方合并」：只把**我真正改过的字段**落到**最新**数据上。
  *
@@ -75,6 +78,32 @@ export function threeWayMerge<T>(base: T, mine: T, latest: T): T {
   }
   // 标量 / 数组 / 类型不一致：两边都动过同一个字段，以我的为准。
   return mine;
+}
+
+/**
+ * 路由候选只在本机勾选。草稿与排队的保存同时改动时，任一边撤销的旧项都不能被恢复。
+ * 保留草稿次序，追加本机新选项，并按同步后的模型列表排除已删项。
+ */
+export function mergeSettingsDraft(base: AppSettings, mine: AppSettings, latest: AppSettings): AppSettings {
+  const merged = threeWayMerge(base, mine, latest);
+  const registry = merged.llmRegistry;
+  if (merged === latest || merged === mine || !registry) return merged;
+  const selected = registry.routingModelIds ?? [];
+  if (!selected.length && !latest.llmRegistry?.routingModelIds?.length) return merged;
+  const previous = new Set(base.llmRegistry?.routingModelIds);
+  const draft = new Set(retainRoutingModelIds(mine.llmRegistry, registry));
+  const saved = retainRoutingModelIds(latest.llmRegistry, registry);
+  const retained = new Set(saved);
+  // 旧项需双方仍同意，新项只接受确实勾选过合并后目标的一方。
+  const routingModelIds = normalizeRoutingModelIds([
+    ...selected.filter((id) => previous.has(id)
+      ? draft.has(id) && retained.has(id)
+      : draft.has(id) || retained.has(id)),
+    ...saved.filter((id) => !previous.has(id)),
+  ], registry.models);
+  return deepEqual(selected, routingModelIds)
+    ? merged
+    : { ...merged, llmRegistry: { ...registry, routingModelIds } };
 }
 
 type IdItem = Record<string, unknown> & { id: string };

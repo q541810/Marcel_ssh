@@ -41,6 +41,30 @@ describe('settingsStore 与跨设备同步', () => {
     }));
   });
 
+  it('同步只更改模型，保留本机候选次序并排除已删除的模型，包括排队保存的勾选', async () => {
+    const store = useSettingsStore.getState();
+    const llmRegistry = {
+      ...store.settings.llmRegistry,
+      channels: [{ id: 'one', name: '本机插件', enabled: true, apiProtocol: 'plugin', baseUrl: pluginChannelUrl('local.demo') }],
+      models: ['a', 'b', 'c', 'd', 'e'].map((id) => ({ id, modelName: id, channelId: 'one' })),
+      routingModelIds: ['b', 'missing', '', 'b', 'a'],
+    };
+    disk = { ...disk, llmRegistry };
+    await store.refreshFromBackend();
+    const current = useSettingsStore.getState().settings.llmRegistry;
+    expect(current.routingModelIds).toEqual(['b', 'a']);
+    const refreshing = remoteApplies({ llmRegistry: {
+      ...current, channels: [{ ...current.channels[0], enabled: false }],
+      models: current.models.filter(({ id }) => id !== 'd'),
+    } });
+    const saving = store.update({ llmRegistry: { ...current, routingModelIds: ['b', 'd', 'c'] } }, []);
+    await Promise.all([refreshing, saving]);
+    expect(lastSaved().llmRegistry.channels[0].enabled).toBe(false);
+    expect(lastSaved().llmRegistry.routingModelIds).toEqual(['b', 'c']);
+    expect(useSettingsStore.getState().settings.llmRegistry.routingModelIds).toEqual(['b', 'c']);
+    expect(saveSettings.mock.calls[0].slice(2)).toEqual([undefined, undefined]);
+  });
+
   it.each(['save', 'update'] as const)('%s 只提交一次渠道 Key，普通设置保存不会覆盖刚同步来的凭据', async (method) => {
     const store = useSettingsStore.getState();
     const channel = { id: 'one', name: '示例', enabled: true, baseUrl: 'https://example.invalid', apiKey: 'fake-local' };
