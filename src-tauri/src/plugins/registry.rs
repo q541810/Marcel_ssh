@@ -33,6 +33,7 @@ pub(super) enum Update<'a> {
     Install {
         package: &'a Package,
         archive: &'a [u8],
+        importer: Option<&'a super::ImportTarget>,
     },
     Enable {
         repair: bool,
@@ -441,7 +442,10 @@ impl Registry {
                         params![id, revision],
                     )?
                 }
-                Update::Install { package, archive } => {
+                Update::Install { package, archive, importer } => {
+                    if let Some(target) = importer {
+                        target.check_current(&tx)?;
+                    }
                     // 原样重装时保留上一个不同版本。授权永远来自本次确认。
                     tx.execute(
                         "INSERT INTO plugins (id,revision,enabled,grants,digest,manifest,archive)
@@ -803,6 +807,8 @@ fn unavailable(id: String) -> Manifest {
         api: String::new(),
         app: None,
         runtime: String::new(),
+        runtime_features: Vec::new(),
+        imported: None,
         platforms: vec![],
         permissions: Permissions {
             required: vec![],

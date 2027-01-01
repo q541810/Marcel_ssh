@@ -1,12 +1,15 @@
 //! 模式只能取走已有工具。模型实际收到的清单、预审、派发和本轮派生的子任务
 //! 使用同一份结果。没有显式工具限制时保留子任务本身的角色差异。
-use std::{collections::HashSet, sync::Arc};
+use std::{
+    collections::{HashMap, HashSet},
+    sync::Arc,
+};
 
 use serde::Deserialize;
 use serde_json::json;
 use tokio::sync::watch;
 
-use super::{intercepted, HookEvent, LoopOutcome, PluginHooks};
+use super::{intercepted, HookEvent, Hooks, LoopOutcome, PluginHooks};
 use crate::agent::{context::meter::ToolSchema, task::AgentMode};
 
 #[derive(Deserialize)]
@@ -77,18 +80,26 @@ fn narrow(
     Ok(decision.tools.is_some())
 }
 
+impl Hooks {
+    fn filters_tools(&self) -> bool {
+        self.targets.contains_key(&HookEvent::AgentMode)
+            || self.targets.contains_key(&HookEvent::ToolRegistry)
+    }
+}
+
 impl PluginHooks {
     pub(in crate::agent) async fn request_mode(
         &self,
         mode: &AgentMode,
         tools: &ToolSchema,
+        round: usize,
         cancel: &mut watch::Receiver<bool>,
     ) -> Result<RequestMode, LoopOutcome> {
         let event = HookEvent::AgentMode;
         let Some(hooks) = self.active() else {
             return Ok(RequestMode::default());
         };
-        let Some(targets) = hooks.targets.get(&event) else {
+        if !hooks.filters_tools() {
             // 没装模式插件时也要限制改写器使用本轮真正下发的工具，
             // 包括状态门控已经隐藏的历史工具。
             if self.plans_tools() {
@@ -98,14 +109,9 @@ impl PluginHooks {
                 });
             }
             return Ok(RequestMode::default());
-        };
+        }
         // 上一轮允许过的工具不能在本轮失败后继续使用。
         *hooks.mode_tools.lock() = None;
-        let mode = match mode {
-            AgentMode::Agent => "agent",
-            AgentMode::Auto => "auto",
-            AgentMode::Plan => "plan",
-        };
         let mut names: Vec<_> = tools
             .definitions()
             .iter()
@@ -113,22 +119,32 @@ impl PluginHooks {
             .collect();
         let mut system = String::new();
         let mut inherit = false;
-        for target in targets {
+        for target in hooks.targets.get(&event).into_iter().flatten() {
             let input = json!({"event":event,"mode":mode,"tools":names});
             let decision = Box::pin(hooks.control(target, event, input, cancel)).await?;
             inherit |= narrow(&mut names, &mut system, &target.id, decision)?;
         }
-        let filtered = (names.len() != tools.definitions().len()).then(|| {
-            let selected: HashSet<&str> = names.into_iter().collect();
-            ToolSchema::new(
-                tools
+        let before = names.len();
+        Box::pin(hooks.register_tools(mode, round, &mut names, cancel)).await?;
+        // 只调整顺序时不改变子任务原有角色。若任何控制器收窄清单，则继承交集。
+        inherit |= names.len() < before;
+        let filtered = names
+            .iter()
+            .copied()
+            .ne(tools.definitions().iter().map(|d| d.name.as_str()))
+            .then(|| {
+                let by_name: HashMap<_, _> = tools
                     .definitions()
                     .iter()
-                    .filter(|tool| selected.contains(tool.name.as_str()))
-                    .cloned()
-                    .collect(),
-            )
-        });
+                    .map(|d| (d.name.as_str(), d))
+                    .collect();
+                ToolSchema::new(
+                    names
+                        .into_iter()
+                        .map(|name| by_name[name].clone())
+                        .collect(),
+                )
+            });
         *hooks.mode_tools.lock() = Some(ModeTools {
             names: filtered.as_ref().unwrap_or(tools).names(),
             inherit,
@@ -142,7 +158,7 @@ impl PluginHooks {
     /// 运行中的模式未形成完整决策时不派发任何工具。
     pub(in crate::agent) fn allows_tool(&self, name: &str) -> bool {
         self.active().is_none_or(|hooks| {
-            (!hooks.targets.contains_key(&HookEvent::AgentMode) && !self.plans_tools())
+            (!hooks.filters_tools() && !self.plans_tools())
                 || hooks
                     .mode_tools
                     .lock()
@@ -153,7 +169,9 @@ impl PluginHooks {
 
     pub(in crate::agent) fn child_tools(&self) -> Option<Arc<HashSet<String>>> {
         let hooks = self.active()?;
-        hooks.targets.get(&HookEvent::AgentMode)?;
+        if !hooks.filters_tools() {
+            return None;
+        }
         match &*hooks.mode_tools.lock() {
             Some(mode) => mode.inherit.then(|| mode.names.clone()),
             None => Some(Arc::default()),

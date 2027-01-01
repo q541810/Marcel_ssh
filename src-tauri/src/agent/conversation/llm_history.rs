@@ -213,6 +213,41 @@ impl HistoryMessage {
 }
 
 impl ConversationDb {
+    /// 组装上下文只需要知道哪些旧轮可移动。按本次投影逐个核验锚点，
+    /// 不查询其它会话、附件、提示或工具内容，不复制正文给插件。
+    pub(in crate::agent) fn movable_turns<'a>(
+        &self,
+        conversation_id: &str,
+        starts: impl Iterator<Item = (usize, &'a LlmMessage)>,
+    ) -> Result<HashSet<usize>, HistoryError> {
+        use crate::agent::task::TurnState;
+        use rusqlite::OptionalExtension;
+
+        let connection = self.conn.lock().unwrap();
+        let mut stmt = connection.prepare_cached(
+            "SELECT content FROM messages WHERE id = ?1 AND conversation_id = ?2
+             AND role = 'user' AND turn_state = ?3 AND tool_calls_json IS NULL",
+        )?;
+        let mut movable = HashSet::new();
+        for (index, start) in starts {
+            let Some(id) = start.db_id.as_deref() else {
+                continue;
+            };
+            if start.role == LlmRole::User
+                && stmt
+                    .query_row(
+                        [id, conversation_id, TurnState::Completed.as_str()],
+                        |row| Ok(row.get_ref(0)?.as_str().ok() == Some(start.content.as_str())),
+                    )
+                    .optional()?
+                    == Some(true)
+            {
+                movable.insert(index);
+            }
+        }
+        Ok(movable)
+    }
+
     /// 仅在有明确正文授权时按快照主键核验。普通请求快照刻意没有身份区分（notice
     /// 也是 user）或附件边界。不可从相同正文、时间戳或者前端 fallback 猜测来源。
     /// 不重读整个会话，也不把附件元数据和工具参数带出这一步。

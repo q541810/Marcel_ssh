@@ -25,6 +25,140 @@ fn read(json: &Value) -> Result<Manifest> {
 }
 
 #[test]
+fn message_parts_and_workspace_panels_raise_the_minimum_only_when_used() {
+    let mut package = bundle();
+    package["api"] = json!("^2");
+    package["ui"][1] = json!({
+        "id":"extra","slot":"app.panel.bottom","label":"统计",
+        "view":{"kind":"text","text":"本地结果"}
+    });
+    for (slot, mode, inline, new) in [
+        (
+            "agent.message.body",
+            "replace",
+            json!({"kind":"source"}),
+            false,
+        ),
+        (
+            "app.workspace.body",
+            "wrap",
+            json!({"kind":"content"}),
+            false,
+        ),
+        (
+            "agent.message.body",
+            "replace",
+            json!({"kind":"stack","children":[
+                {"kind":"row","children":[{"kind":"native","id":"author"},{"kind":"native","id":"time"}]},
+                {"kind":"native","id":"body"}
+            ]}),
+            true,
+        ),
+        (
+            "app.workspace.body",
+            "replace",
+            json!({"kind":"native","id":"main"}),
+            true,
+        ),
+        (
+            "app.workspace.body",
+            "wrap",
+            json!({"kind":"row","children":[
+                {"kind":"pane","id":"extra"}, {"kind":"content"}
+            ]}),
+            true,
+        ),
+    ] {
+        package["ui"][0] = json!({
+            "id":"panel","label":"布局","slot":slot,"mode":mode,"inline":inline
+        });
+        let mut m = read(&package).unwrap();
+        m.platforms = vec!["windows".into(), "android".into()];
+        // 只在电脑上可见的可选面板不会让主区在手机上失效。
+        m.ui[1].platforms = Some(vec!["windows".into()]);
+        let releases = [Release {
+            manifest: &m,
+            withdrawn: false,
+        }];
+        for platform in ["windows", "android"] {
+            let device = Device {
+                platform,
+                ..Device::CURRENT
+            };
+            let old = Device {
+                api: "2.8.99",
+                ..device
+            };
+            assert_eq!(device.select_compatible(&m.id, &releases, None), Some(0));
+            assert_eq!(
+                old.select_compatible(&m.id, &releases, None),
+                (!new).then_some(0)
+            );
+            assert_eq!(
+                device.supports_permission("ui:extra", &m),
+                platform == "windows"
+            );
+        }
+    }
+}
+
+#[test]
+fn workspaces_only_embed_distinct_panel_entries_on_a_shared_platform() {
+    let mut package = bundle();
+    let pane = json!({"kind":"pane","id":"extra"});
+    package["ui"][0] = json!({
+        "id":"panel","label":"布局","slot":"app.workspace.body","mode":"replace",
+        "inline":{"kind":"row","children":[{"kind":"native","id":"main"}, pane]}
+    });
+    package["ui"][1] = json!({
+        "id":"extra","slot":"app.panel.right","label":"工具",
+        "view":{"kind":"button","action":"echo","label":"查看"}
+    });
+    let mut m = read(&package).unwrap();
+    assert!(m.ui[1].allows_action("echo"));
+    assert!(!m.ui[0].allows_action("echo"));
+    m.platforms = vec!["windows".into(), "android".into()];
+    m.ui[0].platforms = Some(vec!["android".into()]);
+    m.ui[1].platforms = Some(vec!["windows".into()]);
+    assert!(m.check_ui().is_err());
+    for bad in [
+        json!({"kind":"pane","id":"panel"}),
+        json!({"kind":"pane","id":"missing"}),
+        json!({"kind":"pane","id":"plugin:other:extra"}),
+        json!({"kind":"pane","id":"extra","action":"echo"}),
+        json!({"kind":"stack","children":[pane,pane]}),
+        json!({"kind":"native","id":"body"}),
+    ] {
+        let mut copy = package.clone();
+        copy["ui"][0]["inline"] = bad.clone();
+        assert!(read(&copy).is_err(), "{bad}");
+    }
+    for target in [
+        "app.workspace",
+        "app.workspace.tab",
+        "settings.category",
+        "plugin:other:part",
+    ] {
+        let mut copy = package.clone();
+        copy["ui"][1]["slot"] = json!(target);
+        assert!(read(&copy).is_err(), "{target}");
+    }
+    let mut page = package.clone();
+    page["ui"][1]["view"] = pane.clone();
+    assert!(read(&page).is_err());
+    package["ui"][0]["slot"] = json!("agent.message.body");
+    for bad in [
+        pane,
+        json!({"kind":"native","id":"main"}),
+        json!({"kind":"native","id":"reasoning"}),
+        json!({"kind":"native","id":"body","field":"value"}),
+    ] {
+        package["ui"][0]["inline"] = bad;
+        assert!(read(&package).is_err());
+    }
+}
+
+#[test]
 fn conversation_cards_need_28_a_non_wildcard_type_and_an_own_tool() {
     let mut v = bundle();
     v["api"] = json!("^2");

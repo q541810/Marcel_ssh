@@ -17,6 +17,7 @@ use super::thinking_filter::strip_thinking_tags;
 use crate::llm::provider::{LlmMessage, LlmRole, ToolCall};
 use crate::plugins::{
     ExtensionCall, ExtensionContext, ExtensionTarget, HookEvent, Installed, PluginManager,
+    ENGINE_REPLY_TEXT, ENGINE_USER_TEXT,
 };
 
 mod context;
@@ -25,6 +26,7 @@ pub(super) mod reply_stream;
 #[cfg(test)]
 mod tests;
 pub(super) mod tool;
+pub(super) mod tool_registry;
 pub(super) mod visible;
 pub(super) mod workflow;
 
@@ -49,6 +51,7 @@ struct Hooks {
     mode_tools: Mutex<Option<mode::ModeTools>>,
     // 本轮唯一一次经用户同意的流程派发。不能靠模型可伪造的调用 ID 前缀识别。
     workflow_call: Mutex<Option<ToolCall>>,
+    engine_text: Option<EngineText>,
     latest: Mutex<Option<AcceptedText>>,
     observers: Mutex<BTreeMap<String, mpsc::Sender<Notification>>>,
     finished: AtomicBool,
@@ -76,6 +79,13 @@ struct AcceptedText {
     sent_at: Option<chrono::DateTime<chrono::Utc>>,
 }
 
+/// 独立授权属于被组合选中的引擎修订，不能因为其它事件获准读正文就共享。
+struct EngineText {
+    target: ExtensionTarget,
+    user: bool,
+    reply: bool,
+}
+
 impl PluginHooks {
     pub(crate) fn new(host: &PluginManager, installed: &[Installed]) -> Self {
         Self::snapshot(host, installed, true)
@@ -89,6 +99,7 @@ impl PluginHooks {
     fn snapshot(host: &PluginManager, installed: &[Installed], active: bool) -> Self {
         let mut targets = BTreeMap::<_, Vec<_>>::new();
         let mut output_tools = BTreeMap::new();
+        let mut engine_text = None;
         for item in installed {
             let Some(services) = &item.manifest.services else {
                 continue;
@@ -110,6 +121,12 @@ impl PluginHooks {
                     if hook.event == HookEvent::ToolOutput {
                         output_tools
                             .insert(item.manifest.id.clone(), services.output_tools.clone());
+                    } else if hook.event == HookEvent::AgentEngine {
+                        engine_text = Some(EngineText {
+                            target: ExtensionTarget::from(item),
+                            user: item.grants.iter().any(|g| g == ENGINE_USER_TEXT),
+                            reply: item.grants.iter().any(|g| g == ENGINE_REPLY_TEXT),
+                        });
                     }
                 }
             }
@@ -128,7 +145,7 @@ impl PluginHooks {
             .filter(|(event, _)| event.profile_only())
             .flat_map(|(&event, list)| list.iter().cloned().map(move |target| (event, target)))
             .collect();
-        Self::runtime(host, targets, controls, active, output_tools)
+        Self::runtime(host, targets, controls, active, output_tools, engine_text)
     }
 
     fn runtime(
@@ -137,6 +154,7 @@ impl PluginHooks {
         controls: Arc<[(HookEvent, ExtensionTarget)]>,
         active: bool,
         output_tools: BTreeMap<String, Vec<String>>,
+        engine_text: Option<EngineText>,
     ) -> Self {
         Self(Some(Arc::new(Hooks {
             host: host.clone(),
@@ -147,6 +165,7 @@ impl PluginHooks {
             controls,
             mode_tools: Mutex::default(),
             workflow_call: Mutex::default(),
+            engine_text,
             latest: Mutex::default(),
             observers: Mutex::default(),
             finished: AtomicBool::new(false),
@@ -167,6 +186,7 @@ impl PluginHooks {
             hooks.controls.clone(),
             true,
             BTreeMap::new(),
+            None,
         )
     }
 
@@ -227,7 +247,8 @@ impl PluginHooks {
         };
         let remember = self.has(HookEvent::BeforeModel)
             || self.has(HookEvent::ConversationEnd)
-            || self.has(HookEvent::RequestTransform);
+            || self.has(HookEvent::RequestTransform)
+            || hooks.engine_text.as_ref().is_some_and(|access| access.user);
         if !remember && !self.checks_user_message() {
             return Ok(CheckedInput::default());
         }

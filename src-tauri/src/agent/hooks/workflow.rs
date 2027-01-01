@@ -1,4 +1,4 @@
-//! 对话组合里的流程控制。只交出轮次与工具成败，绝不交出参数、原文或内部错误。
+//! 对话组合里的流程控制。默认只交出轮次与工具成败，任务引擎另行授权后可读指定正文。
 //! 插件提出子任务先取得本次同意，再进入正常的工具派发和审批，插件不持有任务句柄。
 
 use std::time::Duration;
@@ -23,14 +23,18 @@ use crate::{emit_event, AppState};
 const EVENT: HookEvent = HookEvent::Workflow;
 const DRIVER: HookEvent = HookEvent::AgentDriver;
 const TEAM: HookEvent = HookEvent::AgentTeam;
+const ENGINE: HookEvent = HookEvent::AgentEngine;
 const SUBTASK: &str = "subagent";
 
 #[path = "driver.rs"]
 mod driver;
+#[path = "engine.rs"]
+mod engine;
 #[path = "team.rs"]
 mod team;
 pub(in crate::agent) use driver::approved_role;
 use driver::RequestedTool;
+pub(in crate::agent) use engine::{AfterReply, EngineState};
 pub(in crate::agent) use team::TeamQueue;
 
 /// 每轮仅留上一批已结算工具的状态。模型伪造的工具名、参数和输出都不能作为输入。
@@ -41,7 +45,7 @@ pub(in crate::agent) struct ToolStatus {
     pub success: bool,
     pub blocked: bool,
     pub timed_out: bool,
-    // 交回仍是成功的工具调用，仅供队列中断判断，不改变旧版事件的输入。
+    // 交回仍是成功的工具调用。供队列中断判断和引擎使用，不改变旧版事件的输入。
     #[serde(skip)]
     pub handed_back: bool,
 }
@@ -52,6 +56,7 @@ pub(in crate::agent) struct WorkflowRound<'a> {
     pub max_rounds: usize,
     pub previous: &'a [ToolStatus],
     pub team: &'a TeamQueue,
+    pub engine: &'a EngineState,
 }
 
 #[derive(Deserialize, Serialize, Default, PartialEq)]
@@ -152,7 +157,7 @@ impl PluginHooks {
     }
 
     pub(in crate::agent) fn tracks_workflow(&self) -> bool {
-        [EVENT, DRIVER, TEAM]
+        [EVENT, DRIVER, TEAM, ENGINE]
             .iter()
             .any(|event| self.workflow(*event).is_some())
     }
@@ -306,7 +311,7 @@ impl WorkflowRound<'_> {
     }
 
     /// 自然收尾守卫要求继续、压缩恢复、模型截断及用户插话时，下一次请求应由
-    /// 模型处理。只有首轮和完整工具轮之后才允许插件提出新动作。
+    /// 模型处理。除首轮与完整工具轮外，只有用户确认的引擎续跑可提出新动作。
     pub(in crate::agent) async fn prepare(
         &self,
         app: &AppHandle,
@@ -321,7 +326,12 @@ impl WorkflowRound<'_> {
         };
         *hooks.workflow_call.lock() = None;
         let queued = self.team.take();
-        if interjected || (self.round > 1 && self.previous.is_empty()) {
+        if interjected {
+            self.engine.reset();
+            return Ok(None);
+        }
+        let normal_step = self.round == 1 || !self.previous.is_empty();
+        if !normal_step && !self.engine.resuming() {
             return Ok(None);
         }
         // 已完成、被阻止或交回的团队步骤必须先把结果交给主模型。不能在此重新开队。
@@ -335,7 +345,7 @@ impl WorkflowRound<'_> {
         let can_delegate = self.can_delegate(tools) && Self::has_target(state, task_id).await;
         // 先收齐每种协议的决定，确认来源唯一后再执行。旧工作流继续只得到原有字段。
         let mut proposal = None;
-        if let Some(workflow) = self.hooks.workflow(EVENT) {
+        if let Some(workflow) = self.hooks.workflow(EVENT).filter(|_| normal_step) {
             workflow
                 .choose(
                     self.input(mode, can_delegate),
@@ -346,16 +356,28 @@ impl WorkflowRound<'_> {
                 )
                 .await?;
         }
-        if let Some(driver) = self.hooks.workflow(DRIVER) {
+        if let Some(driver) = self.hooks.workflow(DRIVER).filter(|_| normal_step) {
             let names = self.driver_tools(tools);
             let input = self.driver_input(mode, can_delegate, &names);
             driver
                 .choose(input, mode, can_delegate, Some(&names), &mut proposal)
                 .await?;
         }
+        if let Some(decision) = self
+            .engine_action(
+                mode,
+                tools,
+                can_delegate,
+                proposal.as_ref().map(|(id, _)| *id),
+            )
+            .await?
+        {
+            proposal = Some(decision);
+        }
         let team = match queued {
             Some(plan) => Some(plan),
-            None => self.propose_team(mode, tools, can_delegate).await?,
+            None if normal_step => self.propose_team(mode, tools, can_delegate).await?,
+            None => None,
         };
         if let Some(plan) = team {
             single_decision(proposal.as_ref().map(|(id, _)| *id), plan.owner())?;

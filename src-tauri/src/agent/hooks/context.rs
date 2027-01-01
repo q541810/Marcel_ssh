@@ -14,10 +14,13 @@ use crate::agent::context::{meter, pairing, summarizer::SUMMARY_OPEN_TAG};
 use crate::agent::conversation_persister::ConversationPersister;
 use crate::agent::plan_handler::is_plan_context_message;
 
+#[path = "assembly.rs"]
+mod assembly;
 #[path = "model_request.rs"]
 mod model_request;
 #[path = "transforms.rs"]
 mod transforms;
+use assembly::Layout;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -36,6 +39,7 @@ struct Turn {
 #[derive(Default)]
 struct Plan {
     turns: Vec<Turn>,
+    task_start: Option<usize>,
     summaries: Vec<String>,
     context: Vec<String>,
     edits: Vec<TextEdit>,
@@ -88,7 +92,10 @@ impl Plan {
         let Ok(cuts) = pairing::cut_balance(old) else {
             return Self::default();
         };
-        let mut plan = Self::default();
+        let mut plan = Self {
+            task_start: cuts[end].then_some(end),
+            ..Self::default()
+        };
         // 压缩卡前言、压缩到半轮后残留的助手消息不属于完整旧回合。
         // 系统提示与宿主注入始终保留，不能借一个切点拆散工具调用组。
         let mut boundaries = old
@@ -193,24 +200,43 @@ pub(in crate::agent) struct Projection<'a> {
     swaps: Vec<(usize, usize)>,
     restore: Vec<TextEdit>,
     system_len: Option<usize>,
-    summary_at: Option<usize>,
+    original_len: usize,
+    reordered: bool,
     tail: usize,
 }
 
 impl<'a> Projection<'a> {
     fn new(
         source: &'a mut Vec<LlmMessage>,
-        plan: Plan,
+        mut plan: Plan,
         system: &str,
         reference: Option<LlmMessage>,
     ) -> Result<Self, LoopOutcome> {
+        let mut this = Self::edited(source, std::mem::take(&mut plan.edits), system)?;
+        if plan.turns.iter().any(|turn| !turn.keep) {
+            Layout::history(this.original_len, &plan).project(&mut this);
+        }
+        let context =
+            (!plan.context.is_empty()).then(|| LlmMessage::user(plan.context.join("\n\n")));
+        for message in context.into_iter().chain(reference) {
+            this.append(message);
+        }
+        Ok(this)
+    }
+
+    fn edited(
+        source: &'a mut Vec<LlmMessage>,
+        edits: Vec<TextEdit>,
+        system: &str,
+    ) -> Result<Self, LoopOutcome> {
         let mut this = Self {
             visible: source.len(),
+            original_len: source.len(),
             source,
             swaps: Vec::new(),
-            restore: plan.edits,
+            restore: edits,
             system_len: None,
-            summary_at: None,
+            reordered: false,
             tail: 0,
         };
         for edit in &mut this.restore {
@@ -239,34 +265,6 @@ impl<'a> Projection<'a> {
             current.content.push_str(system);
             meter::invalidate_estimate(current);
         }
-        let mut removed = plan
-            .turns
-            .iter()
-            .filter(|turn| !turn.keep)
-            .flat_map(|turn| turn.range.clone())
-            .peekable();
-        if let Some(&first) = removed.peek() {
-            this.visible = first;
-            for pos in first..this.source.len() {
-                if removed.next_if_eq(&pos).is_some() {
-                    continue;
-                }
-                this.source.swap(this.visible, pos);
-                this.swaps.push((this.visible, pos));
-                this.visible += 1;
-            }
-            if !plan.summaries.is_empty() {
-                this.source
-                    .insert(first, LlmMessage::user(plan.summaries.join("\n\n")));
-                this.summary_at = Some(first);
-                this.visible += 1;
-            }
-        }
-        let context =
-            (!plan.context.is_empty()).then(|| LlmMessage::user(plan.context.join("\n\n")));
-        for message in context.into_iter().chain(reference) {
-            this.append(message);
-        }
         Ok(this)
     }
 
@@ -276,13 +274,17 @@ impl<'a> Projection<'a> {
         self.tail += 1;
     }
 
+    pub(in crate::agent) fn add_engine_context(&mut self, content: String) {
+        self.append(LlmMessage::user(content));
+    }
+
     /// 恢复时完整的计划，可能在临时裁剪后缺了建计划或更新进度的工具结果。
     /// 宿主已补的 system 快照始终保留，插件摘要与参考资料不能充当计划凭证。
     pub(in crate::agent) fn ensure_plan(
         &mut self,
         missing_snapshot: impl FnOnce(&[LlmMessage]) -> Option<String>,
     ) {
-        if self.omitted().is_empty()
+        if (self.omitted().is_empty() && !self.reordered)
             || self
                 .messages()
                 .iter()
@@ -309,12 +311,11 @@ impl Drop for Projection<'_> {
         if self.tail > 0 {
             self.source.drain(self.visible - self.tail..self.visible);
         }
-        if let Some(index) = self.summary_at {
-            self.source.remove(index);
-        }
         for &(left, right) in self.swaps.iter().rev() {
             self.source.swap(left, right);
         }
+        // 组装时先把新增块附在原向量尾部。撤销交换后一次释放，旧消息无需复制。
+        self.source.truncate(self.original_len);
         if let Some(len) = self.system_len {
             self.source[0].content.truncate(len);
             meter::invalidate_estimate(&self.source[0]);
@@ -344,9 +345,13 @@ impl PluginHooks {
         cancel: &mut watch::Receiver<bool>,
     ) -> Result<Projection<'a>, LoopOutcome> {
         let mut plan = Plan::default();
+        let mut layout = None;
         let event = HookEvent::AgentContext;
         if let Some(hooks) = self.active() {
-            if hooks.targets.contains_key(&event)
+            let custom = hooks.targets.contains_key(&HookEvent::HistoryView)
+                || hooks.targets.contains_key(&HookEvent::ContextAssembly);
+            if custom
+                || hooks.targets.contains_key(&event)
                 || hooks.targets.contains_key(&HookEvent::HistoryText)
             {
                 plan = Plan::history(messages, anchor);
@@ -362,12 +367,25 @@ impl PluginHooks {
             }
             plan.history_text(hooks, messages, window, persister, cancel)
                 .await?;
+            if custom {
+                let mut order = Layout::history(messages.len(), &plan);
+                Box::pin(order.history_view(hooks, messages, window, persister, cancel)).await?;
+                layout = Some((hooks, order));
+            }
             plan.request_text(hooks, messages, cancel).await?;
             if !hooks.output_tools.is_empty() {
                 plan.tool_outputs(messages, &mut hooks.processed_tools.lock());
             }
         }
         let reference = self.before_model(cancel).await?;
+        if let Some((hooks, mut order)) = layout {
+            let mut projection = Projection::edited(messages, plan.edits, system)?;
+            order.references(plan.context, reference);
+            Box::pin(order.assemble(hooks, projection.messages(), window, persister, cancel))
+                .await?;
+            order.project(&mut projection);
+            return Ok(projection);
+        }
         Projection::new(messages, plan, system, reference)
     }
 }

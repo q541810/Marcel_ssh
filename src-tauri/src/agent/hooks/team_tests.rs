@@ -46,6 +46,7 @@ fn team_schedule_prioritizes_stably_without_transferring_authority() {
         max_rounds: 4,
         previous: &[],
         team: &TeamQueue::default(),
+        engine: &Default::default(),
     };
     for (position, (label, expected_role)) in [("第一", "复核"), ("第二", "复核"), ("最后", "总结")]
         .into_iter()
@@ -175,6 +176,7 @@ fn team_next_rechecks_modes_rounds_and_tools() {
         max_rounds: 4,
         previous: &[],
         team: &TeamQueue::default(),
+        engine: &Default::default(),
     };
     let plan = || parse(example()).unwrap().unwrap();
     assert!(plan()

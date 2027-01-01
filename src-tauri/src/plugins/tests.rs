@@ -46,6 +46,23 @@ pub(crate) fn bundle_with(
     archive_with(manifest, wasm)
 }
 
+/// 单文件脚本夹具同样走清单检查、安装和实际 QuickJS 执行。
+pub(crate) fn javascript_bundle(
+    id: &str,
+    version: &str,
+    source: &str,
+    customize: impl FnOnce(&mut serde_json::Value),
+) -> Vec<u8> {
+    let mut manifest = serde_json::json!({
+        "formatVersion":1, "id":id, "version":version, "name":"本机测试",
+        "platforms":[std::env::consts::OS], "runtime":"javascript", "api":"^2.9",
+        "permissions":{"required":[],"optional":[]},
+        "bufferBytes":65536, "moduleSha256":package::digest(source.as_bytes())
+    });
+    customize(&mut manifest);
+    archive_with(manifest, source.as_bytes().to_vec())
+}
+
 pub(super) fn archive_with(manifest: serde_json::Value, module: Vec<u8>) -> Vec<u8> {
     let mut archive = ZipWriter::new(Cursor::new(Vec::new()));
     let filename = if manifest["runtime"] == package::RUNTIME_JS {

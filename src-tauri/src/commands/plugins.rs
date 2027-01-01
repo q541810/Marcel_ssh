@@ -6,7 +6,7 @@ use tokio::io::{AsyncRead, AsyncReadExt};
 
 use crate::error::AppError;
 use crate::plugins::{
-    Change, ExchangeBinding, ExchangeChange, ExtensionTarget, Installed, PluginError,
+    Change, ExchangeBinding, ExchangeChange, ExtensionTarget, ImportTarget, Installed, PluginError,
     PluginManager, Preview, ProfileChange, ProfileState, ProviderBinding, ProviderKind, RunResult,
     ServiceChange, ServiceState, UiRegistration, MAX_PACKAGE_BYTES,
 };
@@ -202,13 +202,15 @@ pub async fn plugin_inspect<R: tauri::Runtime>(
     manager: State<'_, PluginManager>,
     path: String,
     request_id: String,
+    importer: Option<ImportTarget>,
 ) -> Result<Preview, AppError> {
     Ok(manager
-        .inspect(read_package(&app, &path), request_id)
+        .inspect_with(read_package(&app, &path), request_id, importer)
         .await?)
 }
 
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
 pub async fn plugin_install<R: tauri::Runtime>(
     app: AppHandle<R>,
     manager: State<'_, PluginManager>,
@@ -217,14 +219,16 @@ pub async fn plugin_install<R: tauri::Runtime>(
     expected_revision: Option<String>,
     grants: Vec<String>,
     request_id: String,
+    importer: Option<ImportTarget>,
 ) -> Result<Installed, AppError> {
     Ok(manager
-        .install(
+        .install_with(
             read_package(&app, &path),
             digest,
             expected_revision,
             grants,
             request_id,
+            importer,
         )
         .await?)
 }
@@ -408,21 +412,9 @@ mod ipc_tests {
         zip.finish().unwrap();
     }
 
-    #[test]
-    fn local_zip_through_tauri_enforces_grant_and_revision() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("环境 插件.marcel-plugin");
-        let tool_key = "plugin:sample.studio:count";
-        fixture(&path, |manifest| {
-            manifest["api"] = json!("^2.4");
-            manifest["permissions"]["optional"] = json!(["ui:details"]);
-            manifest["ui"] = json!([{
-                "slot":"agent.tool.after","key":tool_key,"id":"details","label":"查看详情",
-                "view":{"kind":"button","label":"查看环境","action":"info"}
-            }]);
-        });
+    fn ipc(dir: &std::path::Path) -> impl Fn(&str, Value) -> Result<Value, Value> {
         let app = mock_builder()
-            .manage(PluginManager::new(dir.path()))
+            .manage(PluginManager::new(dir))
             .invoke_handler(tauri::generate_handler![
                 plugin_list,
                 plugin_ui_list,
@@ -441,7 +433,8 @@ mod ipc_tests {
         let view = tauri::WebviewWindowBuilder::new(&app, "main", Default::default())
             .build()
             .unwrap();
-        let call = |cmd: &str, args: Value| {
+        move |cmd: &str, args: Value| {
+            let _keep_alive = &app;
             get_ipc_response(
                 &view,
                 tauri::webview::InvokeRequest {
@@ -455,7 +448,87 @@ mod ipc_tests {
                 },
             )
             .map(|b| b.deserialize::<Value>().unwrap())
-        };
+        }
+    }
+
+    #[test]
+    fn conversion_through_tauri_requires_explicit_selection_and_new_grants() {
+        let dir = tempfile::tempdir().unwrap();
+        let call = ipc(dir.path());
+        let adapter = dir.path().join("转换器.zip");
+        let bytes = crate::plugins::test_javascript_bundle(
+            "test.import",
+            "1.0.0",
+            "export function run(_,raw){return JSON.parse(JSON.parse(raw).files.source.text)}",
+            |m| {
+                m["permissions"]["required"] = json!(["importer:test"]);
+                m["services"] = json!({"importers":[{"id":"test","name":"离线导入","extensions":["note"],"op":1}]});
+            },
+        );
+        std::fs::write(&adapter, bytes).unwrap();
+        let preview = call(
+            "plugin_inspect",
+            json!({"path":adapter,"requestId":"inspect"}),
+        )
+        .unwrap();
+        let installed = call(
+            "plugin_install",
+            json!({"path":adapter,"requestId":"install",
+            "digest":preview["digest"],"grants":["importer:test"]}),
+        )
+        .unwrap();
+        let selection =
+            json!({"id":"test.import","revision":installed["revision"],"format":"test"});
+        let path = dir.path().join("离线工具.note");
+        let payload = json!({
+            "manifest":{"id":"local.note","formatVersion":1,"version":"1.0.0","name":"独立子包",
+                "platforms":[std::env::consts::OS],"runtime":"javascript","api":"^2.9",
+                "runtimeFeatures":["js.compat"],"bufferBytes":4096,
+                "permissions":{"required":["host.info"],"optional":[]},
+                "actions":[{"id":"info","name":"平台","op":1}]},
+            "files":{
+                "plugin.js":{"text":"export {run} from './lib/module.mjs'"},
+                "lib/module.mjs":{"text":"export function run(op,input,host){return host.info.platform}"}
+            }
+        });
+        std::fs::write(&path, serde_json::to_vec(&payload).unwrap()).unwrap();
+        let mut request = json!({"path":path,"requestId":"preview-child"});
+        assert!(call("plugin_inspect", request.clone()).is_err());
+        request["importer"] = selection;
+        let child = call("plugin_inspect", request.clone()).unwrap();
+        assert_eq!(child["manifest"]["imported"]["sourceId"], "local.note");
+        assert!(!child.to_string().contains("host.info.platform"));
+        request["requestId"] = json!("install-child");
+        request["digest"] = child["digest"].clone();
+        request["grants"] = json!(["importer:test"]);
+        assert!(call("plugin_install", request.clone()).is_err());
+        request["grants"] = json!(["host.info"]);
+        let entry = call("plugin_install", request).unwrap();
+        let result = call(
+            "plugin_run",
+            json!({
+                "id":entry["manifest"]["id"],"revision":entry["revision"],"action":"info",
+                "input":"","requestId":"run"
+            }),
+        )
+        .unwrap();
+        assert_eq!(result["output"], std::env::consts::OS);
+    }
+
+    #[test]
+    fn local_zip_through_tauri_enforces_grant_and_revision() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("环境 插件.marcel-plugin");
+        let tool_key = "plugin:sample.studio:count";
+        fixture(&path, |manifest| {
+            manifest["api"] = json!("^2.4");
+            manifest["permissions"]["optional"] = json!(["ui:details"]);
+            manifest["ui"] = json!([{
+                "slot":"agent.tool.after","key":tool_key,"id":"details","label":"查看详情",
+                "view":{"kind":"button","label":"查看环境","action":"info"}
+            }]);
+        });
+        let call = ipc(dir.path());
         let preview = call("plugin_inspect", json!({"path":path,"requestId":"inspect"})).unwrap();
         assert_eq!(preview["manifest"]["id"], "env.test");
         assert_eq!(preview["downgrade"], false);

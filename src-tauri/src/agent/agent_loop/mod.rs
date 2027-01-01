@@ -12,6 +12,7 @@ use crate::agent::completion::LoopOutcome;
 use crate::agent::conversation::ConversationDb;
 use crate::agent::conversation_persister::{PromptOrigin, ROLE_NOTICE};
 use crate::agent::history_services::{self, Summary};
+use crate::agent::hooks::workflow::AfterReply;
 use crate::agent::task::AgentMode;
 use crate::agent::thinking_filter::strip_thinking_tags;
 use crate::agent::tool_dispatcher::ToolDispatcher;
@@ -600,6 +601,7 @@ pub(super) async fn run_agent_loop(
     let mut previous_tools = Vec::new();
     // 随任务而非会话或插件存活。取消或离开循环时，未批准的步骤随即释放。
     let team_queue = crate::agent::hooks::workflow::TeamQueue::default();
+    let engine = crate::agent::hooks::workflow::EngineState::default();
     'round: for round in 0..max_rounds {
         log::info!("Agent {} round {}", task_id, round);
         let previous = std::mem::take(&mut previous_tools);
@@ -609,6 +611,7 @@ pub(super) async fn run_agent_loop(
             max_rounds,
             previous: &previous,
             team: &team_queue,
+            engine: &engine,
         };
 
         // 单轮 LLM 请求（原回合体前半段原样搬出）：取消检查、工具
@@ -700,15 +703,50 @@ pub(super) async fn run_agent_loop(
             .await
             {
                 TextReplyOutcome::Continue => continue 'round,
+                TextReplyOutcome::Stop(LoopOutcome::Completed(text)) if engine.awaits_reply() => {
+                    // 完整回复已通过收尾守卫。申请续跑不会抹去本次回复或回滚其费用。
+                    let decision = tokio::select! {
+                        biased;
+                        _ = cancel_rx.wait_for(|stopped| *stopped) => return LoopOutcome::Cancelled,
+                        result = Box::pin(workflow.after_reply(
+                            &app, &state, &task_id, &mode, &text
+                        )) => result,
+                    };
+                    if *cancel_rx.borrow() || is_task_cancelled(&state, &task_id) {
+                        return LoopOutcome::Cancelled;
+                    }
+                    match decision {
+                        Ok(AfterReply::Interjection) => continue 'round,
+                        Ok(AfterReply::Resume) => {
+                            // 已完成的答复有独立的历史记录。续跑不能再往这条气泡追加。
+                            emit_event(
+                                &app,
+                                &event_name,
+                                serde_json::json!({
+                                    "type":"pluginEngineContinued", "conversationId":conversation_id,
+                                }),
+                            );
+                            continue 'round;
+                        }
+                        Ok(AfterReply::Complete) => return LoopOutcome::Completed(text),
+                        Err(outcome) => return outcome,
+                    }
+                }
                 TextReplyOutcome::Stop(outcome) => return outcome,
             }
         }
 
-        if hooks.plans_tools() && !crate::agent::hooks::tool::unambiguous_calls(&tool_calls) {
-            return LoopOutcome::failed(
-                "模型返回的工具调用标识缺失或重复，无法核对改写与审批，已停止本轮执行".into(),
-            );
-        }
+        let schedule = match Box::pin(hooks.tool_schedule(
+            &mode,
+            round + 1,
+            &tool_calls,
+            &mut cancel_rx,
+        ))
+        .await
+        {
+            Ok(schedule) => schedule,
+            Err(outcome) => return outcome,
+        };
 
         // 这一轮只放了建议卡片：卡片执行完就收尾，结论文字就是这条消息的正文
         // （机制见 `tools/suggest_next.rs`）。要在正文被落库搬走之前取出来。
@@ -759,6 +797,7 @@ pub(super) async fn run_agent_loop(
             local_side,
             &agent_settings_snapshot,
             &tool_calls,
+            &schedule,
             hooks.tracks_workflow().then_some(&mut previous_tools),
         )
         .await;
@@ -914,7 +953,7 @@ mod tests {
             },
         ];
 
-        let batches = group_tool_calls_into_batches(&calls, &registry);
+        let batches = group_tool_calls_into_batches(&calls, &registry, &Default::default());
         assert_eq!(batches.len(), 4);
 
         // Batch 0: [c1, c2] concurrent
@@ -945,6 +984,43 @@ mod tests {
     }
 
     #[test]
+    fn tool_registry_batches_keep_sequential_boundaries_and_original_indexes() {
+        use crate::agent::hooks::tool_registry::ToolSchedule;
+        let mut registry = ToolRegistry::new();
+        for (name, concurrent) in [("safe", true), ("sequential", false)] {
+            registry.register(Arc::new(DummyTool {
+                name: name.into(),
+                concurrent,
+            }));
+        }
+        let calls: Vec<_> = ["safe", "safe", "sequential", "safe", "safe"]
+            .into_iter()
+            .enumerate()
+            .map(|(i, name)| ToolCall {
+                id: format!("id-{i}"),
+                name: name.into(),
+                arguments: json!({"original":i}),
+            })
+            .collect();
+        // 同组不得强行并发非安全工具，跨组不得自动合并相邻的安全工具。
+        let plan = ToolSchedule::checked(vec![vec![4, 2, 3], vec![1, 0]], calls.len()).unwrap();
+        let batches = group_tool_calls_into_batches(&calls, &registry, &plan);
+        assert_eq!(batches.len(), 4);
+        assert!(!batches[1].is_concurrent);
+        assert_eq!(batches[3].calls.len(), 2);
+        let indexes: Vec<_> = batches
+            .iter()
+            .flat_map(|batch| &batch.calls)
+            .map(|&(i, call)| {
+                assert_eq!(call.arguments["original"], i);
+                assert_eq!(call.id, format!("id-{i}"));
+                i
+            })
+            .collect();
+        assert_eq!(indexes, [4, 2, 3, 1, 0]);
+    }
+
+    #[test]
     fn group_tool_calls_all_concurrent() {
         let mut registry = ToolRegistry::new();
         registry.register(Arc::new(DummyTool {
@@ -970,7 +1046,7 @@ mod tests {
             },
         ];
 
-        let batches = group_tool_calls_into_batches(&calls, &registry);
+        let batches = group_tool_calls_into_batches(&calls, &registry, &Default::default());
         assert_eq!(batches.len(), 1);
         assert!(batches[0].is_concurrent);
         assert_eq!(batches[0].calls.len(), 3);

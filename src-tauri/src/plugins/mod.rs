@@ -7,6 +7,7 @@ mod automation;
 mod bindings;
 mod catalog;
 mod configure;
+mod conversion;
 mod credentials;
 mod diagnostics;
 mod discovery;
@@ -16,6 +17,7 @@ mod execution;
 mod extensions;
 mod file_picker;
 mod file_services;
+mod importing;
 mod installed_package;
 mod invocation;
 mod jobs;
@@ -51,6 +53,7 @@ pub use extensions::{
     ExtensionCall, ExtensionContext, ExtensionOutput, ExtensionTarget, FilePicker, Progress,
 };
 pub(crate) use file_picker::{pick_artifact_destination, pick_file, FileRecipient, PluginHandoff};
+pub use importing::ImportTarget;
 pub use invocation::ServiceRequest;
 pub use jobs::{JobAction, PluginJob};
 pub use manager::PluginManager;
@@ -64,8 +67,8 @@ pub use package::{
     ModelAuth, ModelProvider, ModelStreamFormat, NamedModelProvider, OAuthSpec, Permissions,
     PluginTool, ProviderKind, Release, ServiceProvider, ServiceRoute, Services, SettingField,
     SettingKind, UiContribution, UiWebPage, ACCOUNT_QUOTA, ACCOUNT_USE, CATALOG_PUBLISH,
-    FILES_READ, FILES_SHARE, FILES_WRITE, MAX_PACKAGE_BYTES, MEMORY_EXTERNAL, MEMORY_MANAGE,
-    MEMORY_REFLECT, MODEL_PROVIDER, STORAGE_LOCAL,
+    ENGINE_REPLY_TEXT, ENGINE_USER_TEXT, FILES_READ, FILES_SHARE, FILES_WRITE, MAX_PACKAGE_BYTES,
+    MEMORY_EXTERNAL, MEMORY_MANAGE, MEMORY_REFLECT, MODEL_PROVIDER, STORAGE_LOCAL,
 };
 pub use profiles::{ProfileChange, ProfileState};
 pub use quota::PluginQuota;
@@ -75,6 +78,23 @@ pub(crate) use workflow::plugin_http_client;
 use serde::{Deserialize, Serialize};
 
 pub type Result<T> = std::result::Result<T, PluginError>;
+
+/// 按真实 JSON 编码后的字节数记账，试算文件内容和恢复状态时不再分配副本。
+fn json_size<T: Serialize + ?Sized>(value: &T) -> serde_json::Result<usize> {
+    struct Size(usize);
+    impl std::io::Write for Size {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0 = self.0.saturating_add(buf.len());
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut size = Size(0);
+    serde_json::to_writer(&mut size, value)?;
+    Ok(size.0)
+}
 
 #[derive(Debug, thiserror::Error)]
 pub enum PluginError {
@@ -179,4 +199,6 @@ pub struct RunResult {
 mod tests;
 
 #[cfg(test)]
-pub(crate) use tests::bundle_with as test_plugin_bundle;
+pub(crate) use tests::{
+    bundle_with as test_plugin_bundle, javascript_bundle as test_javascript_bundle,
+};

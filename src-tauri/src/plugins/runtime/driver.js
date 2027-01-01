@@ -8,7 +8,7 @@
   const NativePromise = Promise;
   const resolved = Promise.resolve.bind(Promise);
   const then = Function.prototype.call.bind(Promise.prototype.then);
-  return (run, infoJson) => {
+  return (run, infoJson, bindWeb, bindStorage) => {
     const info = infoJson === undefined ? null : freeze(parse(infoJson));
     let active = null;
     return function drive(op, input, workflow) {
@@ -18,6 +18,8 @@
         if (active.resume && !active.done) return active.wire;
         if (!active.done || active.resume || typeof active.output !== "string") throw null;
         const output = active.output;
+        bindWeb?.(null);
+        bindStorage?.(null, info);
         active = null;
         return output;
       }
@@ -52,7 +54,12 @@
           turn.encoding = false;
         }
       };
-      const host = freeze(workflow ? { info, step } : { info });
+      // 每次 run 仅绑定当前的 step，异步恢复时沿用原绑定。离线转换和
+      // 流式 eventOp 没有步骤权限，兼容接口也不能在这些入口借用旧步骤。
+      const current = workflow ? step : null;
+      const publicStep = bindWeb?.(current) ?? current;
+      const storage = bindStorage?.(current, info);
+      const host = freeze(workflow ? { info, step: publicStep, ...storage } : { info, ...storage });
       then(resolved(run(op, input, host)), (value) => {
         turn.done = true;
         turn.output = typeof value === "string" ? value : stringify(value);

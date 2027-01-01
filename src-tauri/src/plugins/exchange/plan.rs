@@ -107,6 +107,15 @@ fn assess(row: &ExchangeBinding) -> (Status, Option<&ExchangeCandidate>, &'stati
         .all(|c| c.issue == Some(OfferIssue::Version))
     {
         result(Status::Incompatible, "本机提供的版本均不符合要求。")
+    } else if row
+        .candidates
+        .iter()
+        .all(|c| matches!(c.issue, Some(OfferIssue::Version | OfferIssue::Dispatch)))
+    {
+        result(
+            Status::Incompatible,
+            "本机没有版本和结果处理方式都匹配的事件来源。",
+        )
     } else {
         result(
             Status::Blocked,

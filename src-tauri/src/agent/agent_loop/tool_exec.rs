@@ -13,6 +13,7 @@ use tauri::AppHandle;
 use super::{is_task_cancelled, PersistedToolResult, MAX_CONCURRENT_TOOL_EXECUTIONS};
 use crate::agent::conversation_persister::ConversationPersister;
 use crate::agent::hooks::tool::{execution::Processed, ToolChange};
+use crate::agent::hooks::tool_registry::ToolSchedule;
 use crate::agent::plan_handler::{handle_plan_tool_output, PlanToolOverride};
 use crate::agent::risk::Disposition;
 use crate::agent::tool_dispatcher::{
@@ -63,6 +64,7 @@ struct RoundEnv<'a> {
     registry: &'a ToolRegistry,
     local_side: bool,
     agent_settings: &'a std::sync::Arc<AgentModeSettings>,
+    schedule: &'a ToolSchedule,
     // 按原始位置配对，不能凭模型提供的 id 在不同操作之间复用决策。
     changes: BTreeMap<usize, Result<ToolChange, String>>,
 }
@@ -74,7 +76,8 @@ async fn prepare_calls<'a>(env: &mut RoundEnv<'_>, calls: &'a [ToolCall]) -> Cow
     if !env.dispatcher.hooks.plans_tools() {
         return planned;
     }
-    for (index, original) in calls.iter().enumerate() {
+    for (index, _) in env.schedule.positions(calls.len()) {
+        let original = &calls[index];
         if is_task_cancelled(env.state, env.task_id)
             || crate::agent::interjection::reserve(env.state, env.task_id)
         {
@@ -94,39 +97,32 @@ async fn prepare_calls<'a>(env: &mut RoundEnv<'_>, calls: &'a [ToolCall]) -> Cow
     planned
 }
 
-/// Groups a slice of `ToolCall`s into contiguous batches based on `is_concurrent_safe`.
-///
-/// Adjacent tools where `is_concurrent_safe() == true` are merged into a single concurrent batch.
-/// Tools where `is_concurrent_safe() == false` each form their own sequential batch.
+/// 先尊重调度器划定的批次，再按改写后的实际工具拆分。只有同批相邻的并发安全工具
+/// 可以并行，序号始终对应原始调用，供预取、工具改写及结果回填复用。
 pub(super) fn group_tool_calls_into_batches<'a>(
     tool_calls: &'a [ToolCall],
     registry: &ToolRegistry,
+    schedule: &ToolSchedule,
 ) -> Vec<ToolCallBatch<'a>> {
     let mut batches: Vec<ToolCallBatch<'a>> = Vec::new();
 
-    for (idx, tc) in tool_calls.iter().enumerate() {
+    for (idx, new_batch) in schedule.positions(tool_calls.len()) {
+        let tc = &tool_calls[idx];
         let is_concurrent = registry
             .get(&tc.name)
             .map(|tool| tool.is_concurrent_safe())
             .unwrap_or(false);
 
-        if is_concurrent {
-            if let Some(last_batch) = batches.last_mut() {
-                if last_batch.is_concurrent {
-                    last_batch.calls.push((idx, tc));
-                    continue;
-                }
+        if is_concurrent && !new_batch {
+            if let Some(last_batch) = batches.last_mut().filter(|last| last.is_concurrent) {
+                last_batch.calls.push((idx, tc));
+                continue;
             }
-            batches.push(ToolCallBatch {
-                is_concurrent: true,
-                calls: vec![(idx, tc)],
-            });
-        } else {
-            batches.push(ToolCallBatch {
-                is_concurrent: false,
-                calls: vec![(idx, tc)],
-            });
         }
+        batches.push(ToolCallBatch {
+            is_concurrent,
+            calls: vec![(idx, tc)],
+        });
     }
 
     batches
@@ -160,6 +156,7 @@ pub(super) async fn execute_tool_batches(
     local_side: bool,
     agent_settings_snapshot: &std::sync::Arc<AgentModeSettings>,
     tool_calls: &[ToolCall],
+    schedule: &ToolSchedule,
     mut workflow: Option<&mut Vec<crate::agent::hooks::workflow::ToolStatus>>,
 ) -> BatchOutcome {
     let mut env = RoundEnv {
@@ -174,6 +171,7 @@ pub(super) async fn execute_tool_batches(
         registry,
         local_side,
         agent_settings: agent_settings_snapshot,
+        schedule,
         changes: BTreeMap::new(),
     };
     let planned = prepare_calls(&mut env, tool_calls).await;
@@ -273,7 +271,7 @@ async fn run_batches(
     history: &[LlmMessage],
     prefetch: Option<&ApprovalPrefetch>,
 ) -> (Vec<SingleToolExecution>, bool) {
-    let batches = group_tool_calls_into_batches(tool_calls, env.registry);
+    let batches = group_tool_calls_into_batches(tool_calls, env.registry, env.schedule);
     let mut all_results: Vec<SingleToolExecution> = Vec::with_capacity(tool_calls.len());
     let mut task_was_cancelled = false;
 
@@ -338,34 +336,34 @@ async fn prefetch_approvals(
     slots: Vec<ApprovalSlot>,
 ) {
     let semaphore = tokio::sync::Semaphore::new(MAX_CONCURRENT_TOOL_EXECUTIONS);
-    let futures = tool_calls
-        .iter()
-        .zip(slots)
-        .enumerate()
-        .map(|(index, (tc, slot))| {
-            let sem = &semaphore;
-            async move {
-                let Ok(_permit) = sem.acquire().await else {
-                    return;
-                };
-                if is_task_cancelled(env.state, env.task_id)
-                    || matches!(env.changes.get(&index), Some(Err(_)))
-                {
-                    return;
-                }
-                let ctx = build_tool_ctx(env, tc).await;
-                env.dispatcher
-                    .prefetch_approval(
-                        tc,
-                        &ctx,
-                        env.event_name,
-                        history,
-                        slot,
-                        env.changes.contains_key(&index),
-                    )
-                    .await;
+    // 预取信箱按模型原始位置创建。先调度的命令先拿并发名额，投递仍用本次调用的信箱。
+    let mut slots: Vec<_> = slots.into_iter().map(Some).collect();
+    let futures = env.schedule.positions(tool_calls.len()).map(|(index, _)| {
+        let tc = &tool_calls[index];
+        let slot = slots[index].take().expect("调度只含每项调用一次");
+        let sem = &semaphore;
+        async move {
+            let Ok(_permit) = sem.acquire().await else {
+                return;
+            };
+            if is_task_cancelled(env.state, env.task_id)
+                || matches!(env.changes.get(&index), Some(Err(_)))
+            {
+                return;
             }
-        });
+            let ctx = build_tool_ctx(env, tc).await;
+            env.dispatcher
+                .prefetch_approval(
+                    tc,
+                    &ctx,
+                    env.event_name,
+                    history,
+                    slot,
+                    env.changes.contains_key(&index),
+                )
+                .await;
+        }
+    });
     futures::future::join_all(futures).await;
 }
 

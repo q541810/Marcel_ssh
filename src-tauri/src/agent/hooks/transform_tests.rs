@@ -107,7 +107,7 @@ fn history_capacity_can_only_remove_whole_turns_that_were_disclosed() {
         .history_input(&messages, 2048, usize::MAX, read)
         .ok()
         .unwrap();
-    assert_eq!(offered, HashSet::from([0, 2]));
+    assert_eq!(offered, HashMap::from([(0, 0), (2, 0)]));
     assert_eq!(all["turns"][0]["index"], 0);
     assert_eq!(all["turns"][1]["index"], 2);
     assert!(all.get("truncated").is_none());
@@ -125,7 +125,7 @@ fn history_capacity_can_only_remove_whole_turns_that_were_disclosed() {
         .unwrap();
     assert_eq!(limited["truncated"], true);
     assert!(limited.to_string().len() < exact);
-    assert_eq!(offered, HashSet::from([2]));
+    assert_eq!(offered, HashMap::from([(2, 0)]));
     assert_eq!(limited["turns"][0], all["turns"][1]);
     let (none, allowed) = plan
         .history_input(&messages, 2048, 96, |turn| {
@@ -142,10 +142,11 @@ fn history_capacity_can_only_remove_whole_turns_that_were_disclosed() {
     assert_eq!(none["truncated"], true);
     let keep = |ids| serde_json::from_value(json!({"keep":ids})).unwrap();
     assert!(plan
-        .apply_visible("later", keep(vec![0]), |i| offered.contains(&i))
+        .apply_visible("later", keep(vec![0]), |i| offered.contains_key(&i))
         .is_err());
     assert!(plan
-        .apply_visible("later", keep(Vec::<usize>::new()), |i| offered.contains(&i))
+        .apply_visible("later", keep(Vec::<usize>::new()), |i| offered
+            .contains_key(&i))
         .is_ok());
     assert_eq!(plan.input(2048)["turns"].as_array().unwrap().len(), 2);
     assert_eq!(plan.input(2048)["turns"][1]["index"], 1);
@@ -196,7 +197,16 @@ async fn install(
             (local $i i32) {cases} unreachable)"#
     );
     let bytes = test_plugin_bundle("test.transforms", "1.0.0", &wat, |m| {
-        m["api"] = json!("^2.7");
+        m["api"] = if steps.iter().any(|(input, _)| {
+            matches!(
+                input["event"].as_str(),
+                Some("historyView" | "contextAssembly")
+            )
+        }) {
+            json!("^2.9")
+        } else {
+            json!("^2.7")
+        };
         m["actions"] = json!([]);
         m["permissions"] = json!({"required":grants,"optional":[]});
         m["services"] = json!({"hooks":declarations});
@@ -245,6 +255,219 @@ async fn install(
     let hooks = PluginHooks::new(&scoped, &installed);
     assert!(!hooks.for_child().transforms_reply());
     (hooks, item)
+}
+
+#[tokio::test]
+async fn history_consent_and_opaque_assembly_feed_only_the_current_projection() {
+    let dir = tempfile::tempdir().unwrap();
+    let host = PluginManager::new(dir.path());
+    let db = Arc::new(ConversationDb::in_memory().unwrap());
+    let chat = db.create_conversation("test", "编排").unwrap();
+    let persister = ConversationPersister::new(db.clone(), chat.id.clone());
+    let mut history = vec![
+        LlmMessage::system("未公开的系统提示"),
+        LlmMessage::user("<compacted-summary>已归档</compacted-summary>"),
+        LlmMessage::user("未成功的提问"),
+    ];
+    let failed = persister.begin_turn(&mut history, None).unwrap();
+    persister.end_turn(&failed, TurnState::Failed);
+    let mut expected = Vec::new();
+    for (index, text) in ["甲", "乙", "丙"].iter().enumerate() {
+        let mut question =
+            LlmMessage::user(format!("{text}\n\n===== 文件名: test =====\n附件私密内容"));
+        question.image_paths = Some(vec!["private.png".into()]);
+        history.push(question);
+        let metadata =
+            json!({"version":1,"text":text,"textAttachments":[{"content":"附件私密内容"}]});
+        let old = persister.begin_turn(&mut history, Some(&metadata)).unwrap();
+        persister.end_turn(&old, TurnState::Completed);
+        let mut answer = LlmMessage::assistant(format!("<think>不要发送</think>回答{text}"));
+        answer.reasoning_content = Some("内部推理".into());
+        answer.provider_output = Some("内部回程票".into());
+        answer.db_id = persister.save_msg("assistant", &answer.content, None, Some("内部推理"));
+        history.push(answer);
+        // 此夹具用 WASM 逐字节检查。historyView 沿用 historyText 的 index、messages，
+        // 然后才追加 group，启用 serde_json/preserve_order 时键顺序也影响比较。
+        expected.push(json!({"index":index+1,"messages":[
+            {"role":"user","text":text},{"role":"assistant","text":format!("回答{text}")}
+        ],"group":0}));
+    }
+    history.push(LlmMessage::user("password=test-only"));
+    let secret = persister.begin_turn(&mut history, None).unwrap();
+    persister.end_turn(&secret, TurnState::Completed);
+    let mut task = LlmMessage::user("当前问题");
+    task.db_id = Some("task".to_owned());
+    history.push(task);
+    history.push(LlmMessage::user("当前插话"));
+    let original = serde_json::to_value(&history).unwrap();
+    let summary = LlmMessage::user("[插件 test.transforms 提供的历史概要]\n乙的概要");
+    let assembly = json!({"event":"contextAssembly","contextWindow":4096,"blocks":[
+        {"index":0,"kind":"fixed","tokens":meter::estimate_messages(&history[0..2])},
+        {"index":1,"kind":"fixed","tokens":meter::estimate_message(&history[2])},
+        {"index":2,"kind":"turn","group":2,"tokens":meter::estimate_messages(&history[7..9])},
+        {"index":3,"kind":"summary","tokens":meter::estimate_message(&summary)},
+        {"index":4,"kind":"turn","group":2,"tokens":meter::estimate_messages(&history[3..5])},
+        {"index":5,"kind":"turn","group":2,"tokens":meter::estimate_message(&history[9])},
+        {"index":6,"kind":"task","tokens":meter::estimate_messages(&history[10..])}
+    ]});
+    let (hooks, item) = install(
+        &host,
+        &chat.id,
+        &[
+            (
+                json!({"event":"historyView","contextWindow":4096,"turns":expected}),
+                json!({"turns":[{"index":3},{"index":2,"summary":"乙的概要"},{"index":1}]}),
+            ),
+            (
+                assembly,
+                json!({"blocks":[
+                    {"index":0},{"index":1},{"index":3},{"index":2},{"index":4},
+                    {"index":5},{"text":"临时参考"},{"index":6}
+                ]}),
+            ),
+        ],
+    )
+    .await;
+    let (stop, mut cancel) = watch::channel(false);
+    for _ in 0..2 {
+        let request = hooks
+            .project_request(
+                &mut history,
+                "",
+                Some("task"),
+                4096,
+                &persister,
+                &mut cancel,
+            )
+            .await
+            .unwrap_or_else(|outcome| match outcome {
+                LoopOutcome::Failed { message, .. } => panic!("{message}"),
+                _ => panic!("历史编排未完成"),
+            });
+        let view = request.messages();
+        assert_eq!(view[2].content, "未成功的提问");
+        assert_eq!(view[3].content, summary.content);
+        assert!(view[4].content.starts_with('丙'));
+        assert!(view[6].content.starts_with('甲'));
+        assert_eq!(view[8].content, "password=test-only");
+        assert!(view[9].content.contains("临时参考"));
+        assert_eq!(view[9].role, LlmRole::User);
+        assert_eq!(view[10].content, "当前问题");
+        assert_eq!(view[11].content, "当前插话");
+        assert_eq!(request.omitted().len(), 2);
+        assert!(request.omitted()[0].content.starts_with('乙'));
+        drop(request);
+        assert_eq!(serde_json::to_value(&history).unwrap(), original);
+        assert_eq!(db.load_messages(&chat.id).unwrap().len(), 8);
+    }
+    let child = hooks.for_child();
+    let child_view = child
+        .project_request(
+            &mut history,
+            "",
+            Some("task"),
+            4096,
+            &persister,
+            &mut cancel,
+        )
+        .await
+        .ok()
+        .unwrap();
+    assert_eq!(
+        serde_json::to_value(child_view.messages()).unwrap(),
+        original
+    );
+    drop(child_view);
+    stop.send(true).unwrap();
+    assert!(matches!(
+        hooks
+            .project_request(
+                &mut history,
+                "",
+                Some("task"),
+                4096,
+                &persister,
+                &mut cancel
+            )
+            .await,
+        Err(LoopOutcome::Cancelled)
+    ));
+    stop.send(false).unwrap();
+    host.change(
+        item.manifest.id,
+        item.revision,
+        Change::Disable,
+        vec![],
+        "stop".into(),
+    )
+    .await
+    .unwrap();
+    assert!(hooks
+        .project_request(
+            &mut history,
+            "",
+            Some("task"),
+            4096,
+            &persister,
+            &mut cancel
+        )
+        .await
+        .is_err());
+    assert_eq!(serde_json::to_value(&history).unwrap(), original);
+}
+
+#[tokio::test]
+async fn rejecting_assembly_restores_temporary_system_and_request_edits() {
+    let dir = tempfile::tempdir().unwrap();
+    let host = PluginManager::new(dir.path());
+    let db = Arc::new(ConversationDb::in_memory().unwrap());
+    let chat = db.create_conversation("test", "拦截").unwrap();
+    let persister = ConversationPersister::new(db.clone(), chat.id.clone());
+    let mut msg = LlmMessage::user("原始提问");
+    msg.sent_at = Some(chrono::Utc::now());
+    msg.db_id = Some("task".into());
+    let mut changed = msg.clone();
+    changed.content = "只给模型看的新问题".into();
+    let mut history = vec![LlmMessage::system("原始提示"), msg];
+    let original = serde_json::to_value(&history).unwrap();
+    let assembly = json!({"event":"contextAssembly","contextWindow":4096,"blocks":[
+        {"index":0,"kind":"fixed","tokens":meter::estimate_message(&LlmMessage::system("原始提示临时模式"))},
+        {"index":1,"kind":"task","tokens":meter::estimate_message(&changed)}
+    ]});
+    let (hooks, _) = install(
+        &host,
+        &chat.id,
+        &[
+            (
+                json!({"event":"requestTransform","text":"原始提问"}),
+                json!({"text":changed.content}),
+            ),
+            (assembly, json!({"blocks":[{"index":0}]})),
+        ],
+    )
+    .await;
+    let (_stop, mut cancel) = watch::channel(false);
+    let checked = hooks
+        .user_message(&mut history, &mut None, &mut cancel)
+        .await
+        .ok()
+        .unwrap();
+    assert!(hooks.accept(checked).is_none());
+    let decision = hooks
+        .project_request(
+            &mut history,
+            "临时模式",
+            Some("task"),
+            4096,
+            &persister,
+            &mut cancel,
+        )
+        .await;
+    assert!(
+        matches!(&decision, Err(LoopOutcome::Failed { message, .. }) if message.contains("保留固定区段"))
+    );
+    drop(decision);
+    assert_eq!(serde_json::to_value(&history).unwrap(), original);
 }
 
 #[tokio::test]
@@ -325,7 +548,7 @@ async fn projected_requests_restore_history_and_attachments_and_transform_only_p
     let tools = ToolSchema::default();
     for _ in 0..2 {
         let mode = hooks
-            .request_mode(&AgentMode::Agent, &tools, &mut cancel)
+            .request_mode(&AgentMode::Agent, &tools, 1, &mut cancel)
             .await
             .ok()
             .unwrap();

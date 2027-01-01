@@ -27,6 +27,76 @@ fn read(json: &Value) -> Result<Manifest> {
 }
 
 #[test]
+fn reply_points_require_distinct_modes_permissions_and_valid_object_contracts() {
+    let mut value = bundle();
+    value["api"] = json!("^2.9");
+    value["services"]["publishes"][0]["dispatch"] = json!("first");
+    value["services"]["publishes"][0]["returns"] = json!({
+        "type":"object","properties":{"text":{"type":"string"}},"required":["text"]
+    });
+    value["services"]["subscribes"][0]["dispatch"] = json!("collect");
+    assert!(read(&value).is_err(), "旧事件授权不能接收返回值");
+    value["permissions"]["required"][1] = json!("respond:message.sent");
+    value["permissions"]["optional"][1] = json!("point:message.done");
+    let m = read(&value).unwrap();
+    let s = m.services.as_ref().unwrap();
+    assert_eq!(s.publishes[0].permission(), "point:message.done");
+    assert_eq!(s.subscribes[0].permission(), "respond:message.sent");
+    m.check_grants(&m.permissions.required).unwrap();
+    assert!(m
+        .check_grants(&["provide:message.translate".into()])
+        .is_err());
+    s.publishes[0].validate_result(&json!({})).unwrap();
+    s.publishes[0]
+        .validate_result(&json!({"text":"命中"}))
+        .unwrap();
+    assert!(s.publishes[0].validate_result(&json!({"text":0})).is_err());
+    for name in ["publishes", "subscribes"] {
+        for malformed in [
+            json!("all"),
+            json!(null),
+            json!({"collect":null}),
+            json!(false),
+        ] {
+            let mut bad = value.clone();
+            bad["services"][name][0]["dispatch"] = malformed;
+            assert!(read(&bad).is_err());
+        }
+        // 不同权限前缀也不能抢占同一个事件操作。
+        let mut bad = value.clone();
+        let mut old = bundle()["services"][name][0].clone();
+        let key = if name == "subscribes" {
+            old["op"] = json!(7);
+            "subscribe:message.sent"
+        } else {
+            "publish:message.done"
+        };
+        bad["services"][name].as_array_mut().unwrap().push(old);
+        bad["permissions"]["optional"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!(key));
+        assert!(read(&bad).is_err());
+    }
+    for malformed in [
+        json!({"type":"array"}),
+        json!(null),
+        json!({"type":"object","$ref":"other"}),
+    ] {
+        let mut bad = value.clone();
+        bad["services"]["publishes"][0]["returns"] = malformed;
+        assert!(read(&bad).is_err());
+    }
+    let mut ordinary = bundle();
+    ordinary["services"]["publishes"][0]["returns"] = json!({"type":"object"});
+    assert!(read(&ordinary).is_err());
+    value["services"]["publishes"][0]["dispatch"] = json!("collect");
+    assert!(read(&value).unwrap().services.unwrap().publishes[0]
+        .validate_result(&json!({}))
+        .is_err());
+}
+
+#[test]
 fn contracts_are_independent_grants_and_exports_can_be_the_only_entry() {
     let m = read(&bundle()).unwrap();
     let s = m.services.as_ref().unwrap();
@@ -259,8 +329,9 @@ fn device_capabilities_filter_wide_api_and_single_platform_packages_before_downl
 #[test]
 fn upgrade_preserves_caret_ranges_but_respects_exact_and_future_api_versions() {
     let mut old = serde_json::to_value(manifest()).unwrap();
-    let exact = format!("={API_VERSION}");
-    for api in ["^2.0", "^2.1", "^2.2", "^2.3", "^2.4", "^2.5", &exact] {
+    let current = Version::parse(API_VERSION).unwrap();
+    let ranges = (0..=current.minor).map(|minor| format!("^2.{minor}"));
+    for api in ranges.chain([format!("={API_VERSION}")]) {
         old["api"] = json!(api);
         let parsed = read(&old).unwrap();
         parsed.check_grants(&["host.info".into()]).unwrap();

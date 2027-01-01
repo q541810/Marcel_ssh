@@ -1,13 +1,23 @@
 //! 后端执行边界。调用方在阻塞线程上独占实例，错误后必须丢弃。
 //! 不传递 AppHandle、目录、外部句柄、系统环境变量或凭据。
 
+mod binary_compat;
+#[cfg(test)]
+mod binary_compat_tests;
 mod imports;
 mod javascript;
 #[cfg(test)]
+mod javascript_loader_tests;
+#[cfg(test)]
 mod javascript_tests;
 mod limits;
+mod storage_compat;
+#[cfg(test)]
+mod storage_compat_tests;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod web_compat_tests;
 
 use self::imports::Host;
 use crate::plugins::{
@@ -150,7 +160,7 @@ pub(super) fn validate_with_cancel(
 ) -> Result<()> {
     manifest.check()?;
     if manifest.runtime == RUNTIME_JS {
-        return javascript::validate(wasm, cancel);
+        return javascript::validate(wasm, manifest, cancel);
     }
     prepare(compile(wasm, 1)?, manifest, &[]).map(|_| ())
 }
@@ -208,6 +218,25 @@ fn execute<P: WasmParams, R: WasmResults>(
 }
 
 impl Guest {
+    /// 转换器只处理本次用户指定的文件。上层已核对转换入口授权，这里绝不带入原插件的
+    /// 服务调用权、系统信息或已有实例。包括声明为必需的其他权限也不能在转换中使用。
+    pub(super) fn load_offline(
+        wasm: &[u8],
+        manifest: &Manifest,
+        cancel: impl Fn() -> bool + Send + Sync + 'static,
+    ) -> Result<Self> {
+        manifest.check()?;
+        if cancel() {
+            return Err(PluginError::Cancelled);
+        }
+        if manifest.runtime == RUNTIME_JS {
+            javascript::Engine::offline(wasm, manifest, cancel)
+                .map(|guest| Self(Instance::Javascript(guest)))
+        } else {
+            Self::wasm(compile(wasm, 1)?, manifest, &[], &cancel)
+        }
+    }
+
     pub fn load(
         wasm: &[u8],
         manifest: &Manifest,

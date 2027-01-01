@@ -14,8 +14,8 @@ use uuid::Uuid;
 
 use super::manager::blocking;
 use super::{
-    exchange, registry, Installed, PluginError, PluginManager, ProviderBinding, ProviderKind,
-    Result,
+    exchange, registry, HookEvent, Installed, PluginError, PluginManager, ProviderBinding,
+    ProviderKind, Result,
 };
 pub(super) use memory::MemoryRoutes;
 pub(super) use routing::{check, global_bindings, observe, scoped};
@@ -169,6 +169,19 @@ fn can_participate(item: &Installed) -> bool {
 }
 
 fn ensure_providers(providers: &[ProviderChoice], members: &[&Installed]) -> Result<()> {
+    // 流程事件可按次放弃决定。引擎必须负责整次任务，保存、选用与启动时都须唯一。
+    let mut engines = members.iter().filter(|item| {
+        item.manifest.services.as_ref().is_some_and(|services| {
+            services.hooks.iter().any(|hook| {
+                hook.event == HookEvent::AgentEngine && item.grants.contains(&hook.permission())
+            })
+        })
+    });
+    if engines.nth(1).is_some() {
+        return Err(invalid(
+            "每个组合只能启用一个任务引擎，请取消多余的授权或移出对应插件",
+        ));
+    }
     let mut seen = HashSet::new();
     // 旧组合必须包含原来的四项。新版对话服务未指定时使用内置，全局项的空占位不落盘。
     if providers.iter().any(|p| !seen.insert(p.kind))

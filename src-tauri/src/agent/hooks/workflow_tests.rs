@@ -78,6 +78,7 @@ fn round_discloses_only_status_and_respects_tool_and_round_budget() {
         max_rounds: 3,
         previous: &blocked,
         team: &Default::default(),
+        engine: &Default::default(),
     };
     assert!(!round.can_delegate(&tools));
     assert!(round.driver_tools(&tools).is_empty());
@@ -105,6 +106,7 @@ fn agent_driver_only_observes_effective_names_and_cannot_bypass_subtask_approval
         max_rounds: 2,
         previous: &[],
         team: &Default::default(),
+        engine: &Default::default(),
     };
     let definitions =
         ["subagent", "local_subagent", "read_file", "bash"].map(|name| ToolDefinition {

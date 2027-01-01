@@ -15,12 +15,18 @@ pub const FILES_WRITE: &str = "files.write";
 pub const MEMORY_MANAGE: &str = "memory.manage";
 pub const MEMORY_REFLECT: &str = "memory.reflect";
 pub const MEMORY_EXTERNAL: &str = "memory.external";
+pub const ENGINE_USER_TEXT: &str = "engine.userText";
+pub const ENGINE_REPLY_TEXT: &str = "engine.replyText";
 pub(super) const TOOL_ALL: &str = "tool:*";
 pub(super) const PROVIDER_ALL: &str = "provider:*";
 pub(super) const HOOK_ALL: &str = "hook:*";
 
 pub(super) fn memory_permission(key: &str) -> bool {
     matches!(key, MEMORY_MANAGE | MEMORY_REFLECT | MEMORY_EXTERNAL)
+}
+
+pub(super) fn engine_text(key: &str) -> bool {
+    matches!(key, ENGINE_USER_TEXT | ENGINE_REPLY_TEXT)
 }
 
 /// 通配符仅用于描述宿主能力。清单和实际授权都必须点名具体入口。
@@ -99,9 +105,20 @@ extension_keys!(HookEvent {
     ToolPolicy => "toolPolicy",
     ToolOutput => "toolOutput",
     AgentTeam => "agentTeam",
+    AgentEngine => "agentEngine",
+    HistoryView => "historyView",
+    ContextAssembly => "contextAssembly",
+    ToolRegistry => "toolRegistry",
 });
 
 impl HookEvent {
+    pub(super) fn needs_29(self) -> bool {
+        matches!(
+            self,
+            Self::AgentEngine | Self::HistoryView | Self::ContextAssembly | Self::ToolRegistry
+        )
+    }
+
     pub(super) fn needs_28(self) -> bool {
         matches!(
             self,
@@ -114,7 +131,8 @@ impl HookEvent {
     }
 
     pub(super) fn needs_27(self) -> bool {
-        !self.needs_28()
+        !self.needs_29()
+            && !self.needs_28()
             && !matches!(
                 self,
                 Self::UserMessage
@@ -131,7 +149,8 @@ impl HookEvent {
 
     /// 影响模型行为的扩展必须由用户明确选入本轮对话组合。
     pub(crate) fn profile_only(self) -> bool {
-        self.needs_28()
+        self.needs_29()
+            || self.needs_28()
             || self.needs_27()
             || matches!(self, Self::AgentMode | Self::AgentContext | Self::Workflow)
     }
@@ -168,6 +187,27 @@ impl ServiceProvider {
 }
 
 impl Manifest {
+    fn engine_hook(&self) -> Option<&HookSpec> {
+        self.services
+            .as_ref()?
+            .hooks
+            .iter()
+            .find(|hook| hook.event == HookEvent::AgentEngine)
+    }
+
+    pub(super) fn check_engine_text_grants(&self, keys: &[String]) -> Result<()> {
+        if keys.iter().any(|key| engine_text(key))
+            && !self
+                .engine_hook()
+                .is_some_and(|hook| keys.contains(&hook.permission()))
+        {
+            return Err(super::PluginError::Denied(
+                "允许任务引擎读取正文时，还须授权该插件接管任务流程".into(),
+            ));
+        }
+        Ok(())
+    }
+
     pub(super) fn memory_provider(&self) -> Option<&ServiceProvider> {
         self.services
             .as_ref()?
@@ -207,6 +247,17 @@ impl Manifest {
     }
 }
 
+impl Device<'_> {
+    pub(super) fn supports_engine_text(self, key: &str, manifest: &Manifest) -> bool {
+        self.permissions.contains(&key)
+            && Version::parse(self.api).is_ok_and(|version| version >= Version::new(2, 9, 0))
+            && manifest.engine_hook().is_some_and(|hook| {
+                self.permissions.contains(&HOOK_ALL)
+                    || self.permissions.contains(&hook.permission().as_str())
+            })
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct HookSpec {
@@ -234,6 +285,7 @@ impl Services {
     /// 额度、自动化与长任务可单独运行，不参与对话组合或 Agent 启动快照。
     pub(super) fn has_service_entry(&self) -> bool {
         self.has_extension_entry()
+            || !self.importers.is_empty()
             || !self.automations.is_empty()
             || !self.jobs.is_empty()
             || self.quota_op.is_some()

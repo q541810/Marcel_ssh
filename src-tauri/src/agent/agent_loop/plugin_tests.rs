@@ -2,6 +2,8 @@
 //! 回环服务先交出收到的正文，再由测试放行，避免靠延时猜测是否已开始执行。
 #[path = "plugin_control_tests.rs"]
 mod control_tests;
+#[path = "plugin_engine_tests.rs"]
+mod engine_tests;
 #[path = "plugin_history_tests.rs"]
 mod history_tests;
 #[path = "plugin_hook_tests.rs"]
@@ -12,6 +14,8 @@ mod image_tests;
 mod memory_tests;
 #[path = "plugin_model_routing_tests.rs"]
 mod model_routing_tests;
+#[path = "plugin_registry_tests.rs"]
+mod registry_tests;
 #[path = "plugin_stream_tests.rs"]
 mod stream_tests;
 #[path = "plugin_team_tests.rs"]

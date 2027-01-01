@@ -7,8 +7,9 @@ use serde_json::json;
 use tokio::{sync::watch, time::Instant};
 
 use super::{
-    intercepted, strip_thinking_tags, visible, ExtensionCall, HookEvent, LlmMessage, LlmRole,
-    LoopOutcome, PluginHooks,
+    intercepted, strip_thinking_tags,
+    visible::{self, prefix_len},
+    ExtensionCall, HookEvent, LlmMessage, LlmRole, LoopOutcome, PluginHooks,
 };
 use crate::agent::thinking_filter::{filter_thinking_tags, ThinkingFilterState};
 use crate::plugins::MAX_BUFFER_BYTES;
@@ -114,23 +115,6 @@ impl PluginHooks {
             state: BatchState::default(),
         })))
     }
-}
-
-// UTF-8 缓冲区按 JSON 编码计费，跨字符切分或用原字节数会把引号和换行切坏。
-fn prefix_len(text: &str, budget: usize) -> usize {
-    let mut left = budget;
-    for (start, ch) in text.char_indices() {
-        let cost = match ch {
-            '"' | '\\' | '\n' | '\r' | '\t' | '\u{0008}' | '\u{000c}' => 2,
-            '\u{0000}'..='\u{001f}' => 6,
-            _ => ch.len_utf8(),
-        };
-        if cost > left {
-            return start;
-        }
-        left -= cost;
-    }
-    text.len()
 }
 
 fn boundary(c: char) -> bool {

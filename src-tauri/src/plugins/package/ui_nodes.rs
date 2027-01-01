@@ -8,8 +8,8 @@ use serde_json::Value;
 mod widgets;
 
 use super::{
-    has_visible_text, identifier, invalid, label, safe_text, valid_pointer, Action, Result,
-    UiContribution,
+    has_visible_text, identifier, invalid, label, safe_text, valid_pointer, Action, Manifest,
+    Result, UiContribution,
 };
 
 // 清单解析已限制总字节数和 JSON 嵌套层数。这里用显式栈避免占用手机线程栈。
@@ -28,6 +28,10 @@ fn nodes(root: &Value) -> impl Iterator<Item = &Value> {
 
 pub(super) fn has_action(root: &Value, action: &str) -> bool {
     nodes(root).any(|node| node["kind"] == "button" && node["action"].as_str() == Some(action))
+}
+
+pub(super) fn needs_29(root: &Value, new_parts: bool) -> bool {
+    nodes(root).any(|node| node["kind"] == "pane" || (new_parts && node["kind"] == "native"))
 }
 
 pub(super) fn needs_28(root: &Value) -> bool {
@@ -51,7 +55,8 @@ pub(super) fn states(root: &Value) -> impl Iterator<Item = &str> {
         .filter_map(|node| node["signal"].as_str())
 }
 
-pub(super) fn check_nodes(c: &UiContribution, kind: &str, actions: &[Action]) -> Result<()> {
+pub(super) fn check_nodes(c: &UiContribution, kind: &str, manifest: &Manifest) -> Result<()> {
+    let actions = &manifest.actions;
     let page = c.view.is_some() || c.web.is_some();
     match kind {
         "entry" if c.inline.is_some() || !page => {
@@ -71,6 +76,22 @@ pub(super) fn check_nodes(c: &UiContribution, kind: &str, actions: &[Action]) ->
     if let Some(root) = &c.inline {
         let native_slot = (c.mode.as_deref() == Some("replace")).then_some(c.slot.as_str());
         let tree = check_tree(root, actions, kind == "label", native_slot)?;
+        // 面板保持独立的入口和授权，不能把其他页面（含子位置）借到工作区执行。
+        // 可选面板允许只适配其中一端，另一端保留主区。
+        for id in &tree.panes {
+            if !manifest.ui.iter().any(|panel| {
+                &panel.id == id
+                    && super::ui::supports_pane(&c.slot, &panel.slot)
+                    && manifest
+                        .platforms
+                        .iter()
+                        .any(|p| c.supports(p) && panel.supports(p))
+            }) {
+                return Err(invalid(
+                    "pane 只能在主工作区的 inline 中引用同一插件、同一平台的右侧或底部面板",
+                ));
+            }
+        }
         if c.mode.as_deref() == Some("wrap") {
             if tree.content != 1 {
                 return Err(invalid("包裹界面时须在 inline 中用一个 content 保留原内容"));
@@ -99,8 +120,10 @@ pub(super) fn check_nodes(c: &UiContribution, kind: &str, actions: &[Action]) ->
     }
     if let Some(root) = &c.view {
         let tree = check_tree(root, actions, false, None)?;
-        if tree.content != 0 || tree.opens || tree.source {
-            return Err(invalid("view 页面不能引用宿主原内容或再次打开自身"));
+        if tree.content != 0 || tree.opens || tree.source || !tree.panes.is_empty() {
+            return Err(invalid(
+                "view 页面不能引用宿主原内容、嵌入面板或再次打开自身",
+            ));
         }
     }
     Ok(())
@@ -111,6 +134,7 @@ struct Tree {
     content: usize,
     opens: bool,
     source: bool,
+    panes: HashSet<String>,
 }
 
 fn text(value: &Value) -> bool {
@@ -240,6 +264,15 @@ fn check_tree(
             "content" => {
                 tree.content += 1;
                 &[]
+            }
+            "pane" => {
+                if !node["id"]
+                    .as_str()
+                    .is_some_and(|id| identifier(id) && tree.panes.insert(id.to_owned()))
+                {
+                    return Err(invalid("请检查 pane 的面板入口 id，在同一布局中不能重复"));
+                }
+                &["id"]
             }
             // 同一个原生控件只有一份焦点、草稿或滚动状态，不允许重复挂载。
             // 原生控件不是表单字段，其 id 不进入 values，也不能作为 host.field 的目标。

@@ -73,6 +73,7 @@ struct ModelStep {
     frames: Vec<Value>,
     /// Some(status) = 不回帧，直接以该 HTTP 状态码拒绝请求（首包前的 Probing
     /// 阶段失败；是否重试由 NetPolicy 的 max_retries / retry_http_statuses 决定）。
+    /// 可用 frames 中的首个字符串指定错误正文（如上下文超限）。
     error_status: Option<u16>,
     /// 帧发完后让 SSE 流带错误终止（首包已到达的 Streaming 阶段断流）。
     /// 生产客户端对这一档**从不重试**（`LlmError::is_retryable`），本类场景
@@ -192,7 +193,11 @@ async fn scripted_completion(
         // Probing 阶段失败：请求根本没进流，客户端按 NetPolicy 决定是否重试。
         return (
             StatusCode::from_u16(status).expect("valid scripted status"),
-            "scripted probing failure",
+            frames
+                .first()
+                .and_then(Value::as_str)
+                .unwrap_or("scripted probing failure")
+                .to_owned(),
         )
             .into_response();
     }

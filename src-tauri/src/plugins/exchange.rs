@@ -14,7 +14,10 @@ use semver::{Version, VersionReq};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use super::{manager::blocking, registry, Installed, PluginError, PluginManager, Result};
+use super::{
+    manager::blocking, package::EventDispatch, registry, Installed, PluginError, PluginManager,
+    Result,
+};
 
 pub(super) use impact::{impact, Impact, Reach};
 pub use plan::DependencyPlan;
@@ -82,6 +85,8 @@ pub struct ExchangeBinding {
     pub consumer_name: String,
     pub consumer_revision: String,
     pub kind: ExchangeKind,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dispatch: Option<EventDispatch>,
     pub id: String,
     pub name: String,
     pub version: String,
@@ -102,6 +107,7 @@ pub struct ExchangeBinding {
 
 struct Declaration<'a> {
     kind: ExchangeKind,
+    dispatch: Option<EventDispatch>,
     id: &'a str,
     name: &'a str,
     version: &'a str,
@@ -114,6 +120,7 @@ fn imports(item: &Installed) -> impl Iterator<Item = Declaration<'_>> {
             .iter()
             .map(|d| Declaration {
                 kind: ExchangeKind::Capability,
+                dispatch: None,
                 id: &d.id,
                 name: &d.name,
                 version: &d.version,
@@ -121,6 +128,7 @@ fn imports(item: &Installed) -> impl Iterator<Item = Declaration<'_>> {
             })
             .chain(s.subscribes.iter().map(|d| Declaration {
                 kind: ExchangeKind::Event,
+                dispatch: d.dispatch,
                 id: &d.id,
                 name: &d.name,
                 version: &d.version,
@@ -132,6 +140,7 @@ fn imports(item: &Installed) -> impl Iterator<Item = Declaration<'_>> {
 struct Offer<'a> {
     item: &'a Installed,
     version: &'a str,
+    dispatch: Option<EventDispatch>,
     granted: bool,
 }
 
@@ -141,6 +150,7 @@ enum OfferIssue {
     Unavailable,
     Unauthorized,
     Version,
+    Dispatch,
 }
 
 impl OfferIssue {
@@ -150,17 +160,20 @@ impl OfferIssue {
             Self::Unavailable => "插件与当前设备不兼容或需要重新授权",
             Self::Unauthorized => "插件未获准提供此项能力",
             Self::Version => "版本不符合要求",
+            Self::Dispatch => "事件类型或扩展点的结果处理方式不一致",
         }
         .into()
     }
 }
 
 impl Offer<'_> {
-    fn issue(&self, required: &VersionReq) -> Option<OfferIssue> {
+    fn issue(&self, required: &VersionReq, dispatch: Option<EventDispatch>) -> Option<OfferIssue> {
         if !self.item.enabled {
             Some(OfferIssue::Disabled)
         } else if !self.item.services_available() {
             Some(OfferIssue::Unavailable)
+        } else if self.dispatch != dispatch {
+            Some(OfferIssue::Dispatch)
         } else if !Version::parse(self.version).is_ok_and(|v| required.matches(&v)) {
             Some(OfferIssue::Version)
         } else if !self.granted {
@@ -171,8 +184,12 @@ impl Offer<'_> {
         }
     }
 
-    fn candidate(&self, required: &VersionReq) -> ExchangeCandidate {
-        let issue = self.issue(required);
+    fn candidate(
+        &self,
+        required: &VersionReq,
+        dispatch: Option<EventDispatch>,
+    ) -> ExchangeCandidate {
+        let issue = self.issue(required, dispatch);
         ExchangeCandidate {
             plugin_id: self.item.manifest.id.clone(),
             name: self.item.manifest.name.clone(),
@@ -196,16 +213,27 @@ fn offers(items: &[Installed]) -> Offers<'_> {
         if !super::valid_label(&item.manifest.name) || !super::valid_plugin_id(&item.manifest.id) {
             continue;
         }
-        for (kind, id, version, permission) in services
+        for (kind, id, version, permission, dispatch) in services
             .provides
             .iter()
-            .map(|p| (ExchangeKind::Capability, &p.id, &p.version, p.permission()))
-            .chain(
-                services
-                    .publishes
-                    .iter()
-                    .map(|p| (ExchangeKind::Event, &p.id, &p.version, p.permission())),
-            )
+            .map(|p| {
+                (
+                    ExchangeKind::Capability,
+                    &p.id,
+                    &p.version,
+                    p.permission(),
+                    None,
+                )
+            })
+            .chain(services.publishes.iter().map(|p| {
+                (
+                    ExchangeKind::Event,
+                    &p.id,
+                    &p.version,
+                    p.permission(),
+                    p.dispatch,
+                )
+            }))
         {
             if !super::valid_label(version) {
                 continue;
@@ -215,6 +243,7 @@ fn offers(items: &[Installed]) -> Offers<'_> {
                 Offer {
                     item,
                     version,
+                    dispatch,
                     granted: item.grants.contains(&permission),
                 },
             );
@@ -247,9 +276,13 @@ fn bindings(
             } else if saved.plugin_id.is_none() {
                 required.then(|| "请先选择兼容的插件".into())
             } else if let Some(selected) = selected {
-                selected.issue(&range).map(OfferIssue::message).or_else(|| {
-                    (!saved.matches(item, selected.item)).then(|| "原选择已失效，请重新选择".into())
-                })
+                selected
+                    .issue(&range, d.dispatch)
+                    .map(OfferIssue::message)
+                    .or_else(|| {
+                        (!saved.matches(item, selected.item))
+                            .then(|| "原选择已失效，请重新选择".into())
+                    })
             } else {
                 Some("所选插件不可用，请检查安装和授权后重新选择".into())
             };
@@ -258,7 +291,7 @@ fn bindings(
                     .into_iter()
                     .flat_map(|entries| entries.values())
                     .filter(|p| p.item.manifest.id != *consumer)
-                    .map(|p| p.candidate(&range))
+                    .map(|p| p.candidate(&range, d.dispatch))
                     .collect()
             } else {
                 Vec::new()
@@ -269,6 +302,7 @@ fn bindings(
                 consumer_name: item.manifest.name.clone(),
                 consumer_revision: item.revision.clone(),
                 kind: d.kind,
+                dispatch: d.dispatch,
                 id: d.id.to_owned(),
                 name: d.name.to_owned(),
                 version: d.version.to_owned(),

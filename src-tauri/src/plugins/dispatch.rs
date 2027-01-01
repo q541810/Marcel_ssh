@@ -21,6 +21,7 @@ use super::extensions::{Authority, ExtensionIo};
 use super::manager::blocking;
 use super::media::Media;
 use super::model::GuestSession;
+use super::package::{EventDispatch, EventExport};
 use super::workflow::{bad_step, object, present, MAX_OPERATIONS};
 use super::{
     ExtensionContext, ExtensionOutput, ExtensionTarget, Installed, PluginError, PluginManager,
@@ -144,6 +145,7 @@ pub(super) struct Dispatch {
     host: PluginManager,
     snapshot: ExchangeSnapshot,
     current: Target,
+    capacity: usize,
     ancestors: Vec<String>,
     pub(super) chain: Arc<Chain>,
     pub(super) available: Option<Vec<String>>,
@@ -186,6 +188,8 @@ enum Ack<'a> {
     Emitted {
         id: &'a str,
         delivered: usize,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        results: Option<Vec<Box<RawValue>>>,
     },
 }
 
@@ -195,6 +199,31 @@ struct Reply<'a> {
     ack: Ack<'a>,
     #[serde(skip_serializing_if = "Option::is_none")]
     resume: Option<&'a RawValue>,
+}
+
+fn point_limit() -> PluginError {
+    PluginError::Limit("扩展点的结果与恢复状态超过发布插件的缓冲区容量".into())
+}
+
+impl Outbound<'_> {
+    /// 用实际回包计算封装、投递数和 resume 的长度。collect 必须为每位处理者留出
+    /// 至少一个 {} 和相邻的逗号，first 可能全部跳过，不提前扣除尚未命中的结果。
+    fn point_room(&self, capacity: usize, delivered: usize, required: usize) -> Result<usize> {
+        let envelope = Reply {
+            ack: Ack::Emitted {
+                id: &self.id,
+                delivered,
+                results: Some(Vec::new()),
+            },
+            resume: self.resume,
+        };
+        let size = super::json_size(&envelope).map_err(|_| bad_step())?;
+        capacity
+            .checked_sub(size)
+            .and_then(|n| n.checked_sub(required.saturating_sub(1)))
+            .and_then(|n| n.checked_sub(required.saturating_mul("{}".len())))
+            .ok_or_else(point_limit)
+    }
 }
 
 fn checked_object(raw: &RawValue) -> Result<Value> {
@@ -291,6 +320,7 @@ impl Dispatch {
             ancestors,
             chain,
             current,
+            capacity: item.manifest.buffer_bytes as usize,
         }))
     }
 
@@ -367,7 +397,7 @@ impl Dispatch {
         }
         let id = &request.id;
         let who = &self.current;
-        let routes = if event {
+        let (event, routes) = if event {
             let routes = self.snapshot.subscribers(&who.id, &who.revision, id)?;
             let export = services
                 .publishes
@@ -377,42 +407,85 @@ impl Dispatch {
             export
                 .validate_arguments(&checked_object(request.input)?)
                 .map_err(PluginError::Invalid)?;
-            // 即使每个接收方只返回 {}，也不能让一次广播无限放大运行预算。
-            self.chain.charge(routes.len().saturating_sub(1))?;
-            routes
+            (Some(export), routes)
         } else {
-            vec![self
+            let route = self
                 .snapshot
                 .call(&who.id, &who.revision, id)?
                 .ok_or_else(|| {
                     PluginError::Denied("此能力尚未就绪，请在「本机插件」中选择兼容的提供方".into())
-                })?]
+                })?;
+            (None, vec![route])
         };
-        for route in &routes {
-            if route.target.id == who.id || self.ancestors.contains(&route.target.id) {
-                return Err(PluginError::Denied(
-                    "检测到循环调用，请检查插件之间的连接".into(),
-                ));
+        let first = event.is_some_and(|e| e.dispatch == Some(EventDispatch::First));
+        if !first {
+            // 广播先预检全体接收方。首个接管的扩展点则只消耗实际尝试的步骤和授权。
+            if routes.len() > 1 {
+                self.chain.charge(routes.len() - 1)?;
             }
-            self.chain.observe(route.clone());
+            for route in &routes {
+                self.observe(route)?;
+            }
         }
         if !request.files.is_empty() {
             io.media()?.validate_share(&request.files)?;
-            self.preflight_readers(&routes).await?;
+            if !first {
+                self.preflight_readers(&routes).await?;
+            }
         }
         io.authority.verify().await?;
         let pool = guest.pool()?;
         let paused = request.resume.map(|_| guest.pause()).transpose()?;
-        let ack = if event {
+        let ack = if let Some(export) = event {
+            let mut delivered = 0;
+            let mut results = export.dispatch.map(|_| Vec::new());
+            let mut remaining = match export.dispatch {
+                Some(EventDispatch::Collect) => {
+                    request.point_room(self.capacity, routes.len(), routes.len())?
+                }
+                _ => 0,
+            };
             for route in &routes {
-                self.invoke(io, &pool, &request, route, true).await?;
+                if first {
+                    // 只为本次尝试计数，避免第十位才出现的投递位数挤掉第一位可交付的回答。
+                    remaining = request.point_room(self.capacity, delivered + 1, 0)?;
+                    if delivered > 0 {
+                        self.chain.charge(1)?;
+                    }
+                    self.observe(route)?;
+                    io.authority.verify().await?;
+                }
+                let output = self
+                    .invoke(io, &pool, &request, route, Some(export))
+                    .await?;
+                delivered += 1;
+                if let Some(results) = &mut results {
+                    if export.declined(&output.result) {
+                        continue;
+                    }
+                    // 手机上只保留紧凑的 JSON 文本，避免同时保留一整组已展开的结果树。
+                    let value =
+                        serde_json::value::to_raw_value(&output.result).map_err(|_| bad_step())?;
+                    let reserved = if first { 0 } else { "{}".len() };
+                    let cost = value
+                        .get()
+                        .len()
+                        .checked_sub(reserved)
+                        .ok_or_else(bad_step)?;
+                    remaining = remaining.checked_sub(cost).ok_or_else(point_limit)?;
+                    results.push(value);
+                    if first {
+                        break;
+                    }
+                }
             }
             Ack::Emitted {
                 id,
-                delivered: routes.len(),
+                delivered,
+                results,
             }
         } else {
-            let output = self.invoke(io, &pool, &request, &routes[0], false).await?;
+            let output = self.invoke(io, &pool, &request, &routes[0], None).await?;
             let files = if output.files.is_empty() {
                 Vec::new()
             } else {
@@ -433,6 +506,16 @@ impl Dispatch {
             resume: request.resume,
         })
         .map_err(|_| bad_step())
+    }
+
+    fn observe(&self, route: &ExchangeRoute) -> Result<()> {
+        if route.target.id == self.current.id || self.ancestors.contains(&route.target.id) {
+            return Err(PluginError::Denied(
+                "检测到循环调用，请检查插件之间的连接".into(),
+            ));
+        }
+        self.chain.observe(route.clone());
+        Ok(())
     }
 
     /// 广播前检查所有接收者的读权限，避免只给部分订阅者交付文件。
@@ -461,11 +544,15 @@ impl Dispatch {
         pool: &Pool,
         request: &Outbound<'_>,
         route: &ExchangeRoute,
-        event: bool,
+        event: Option<&EventExport>,
     ) -> Result<ExtensionOutput> {
         use super::diagnostics::{Kind, Outcome};
 
-        let kind = if event { Kind::EVENT } else { Kind::CALL };
+        let kind = match event {
+            Some(p) if p.dispatch.is_some() => Kind::POINT,
+            Some(_) => Kind::EVENT,
+            None => Kind::CALL,
+        };
         let trace = self
             .host
             .diagnostics
@@ -485,7 +572,7 @@ impl Dispatch {
         pool: &Pool,
         request: &Outbound<'_>,
         route: &ExchangeRoute,
-        event: bool,
+        event: Option<&EventExport>,
         peak: super::diagnostics::Peak,
     ) -> Result<ExtensionOutput> {
         let (ticket, item) = self.host.extension_item(&route.target).await?;
@@ -494,11 +581,15 @@ impl Dispatch {
             .services
             .as_ref()
             .ok_or(PluginError::Conflict)?;
-        let (op, permission, export) = if event {
+        let (op, permission, export) = if let Some(publisher) = event {
             let receiver = services
                 .subscribes
                 .iter()
-                .find(|s| s.id == request.id)
+                .find(|s| {
+                    s.id == request.id
+                        && s.dispatch == publisher.dispatch
+                        && publisher.version == route.version
+                })
                 .ok_or(PluginError::Conflict)?;
             (receiver.op, receiver.permission(), None)
         } else {
@@ -575,6 +666,13 @@ impl Dispatch {
         };
         if let Some(export) = export {
             export
+                .validate_result(&output.result)
+                .map_err(PluginError::Invalid)?;
+        } else if let Some(point) = event.filter(|p| p.dispatch.is_some()) {
+            if !output.files.is_empty() {
+                return Err(bad_step());
+            }
+            point
                 .validate_result(&output.result)
                 .map_err(PluginError::Invalid)?;
         } else if !output

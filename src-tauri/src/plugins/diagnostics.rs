@@ -47,6 +47,7 @@ impl Kind {
     pub(super) const MODELS: Self = Self("模型列表");
     pub(super) const CALL: Self = Self("插件间调用");
     pub(super) const EVENT: Self = Self("插件间事件");
+    pub(super) const POINT: Self = Self("插件扩展点");
 }
 
 impl From<ExtensionCall<'_>> for Kind {
@@ -94,6 +95,10 @@ impl From<ExtensionCall<'_>> for Kind {
                 HookEvent::ToolPolicy => "工具执行策略",
                 HookEvent::ToolOutput => "处理指定工具的结果",
                 HookEvent::AgentTeam => "多角色任务",
+                HookEvent::AgentEngine => "任务引擎",
+                HookEvent::HistoryView => "历史编排",
+                HookEvent::ContextAssembly => "上下文组装",
+                HookEvent::ToolRegistry => "工具编排",
             },
         })
     }

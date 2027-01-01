@@ -59,6 +59,32 @@ pub(in crate::agent) fn shareable(text: &str) -> bool {
     })
 }
 
+/// 同一份公开正文供改写和引擎判断。整段检查后才能截断或分配插件输入。
+pub(super) fn public_input(text: &str) -> (&str, bool) {
+    if shareable(text) {
+        (text, true)
+    } else {
+        ("[已隐藏]", false)
+    }
+}
+
+// UTF-8 缓冲区按 JSON 编码计费，跨字符切分或用原字节数会把引号和换行切坏。
+pub(super) fn prefix_len(text: &str, budget: usize) -> usize {
+    let mut left = budget;
+    for (start, ch) in text.char_indices() {
+        let cost = match ch {
+            '"' | '\\' | '\n' | '\r' | '\t' | '\u{0008}' | '\u{000c}' => 2,
+            '\u{0000}'..='\u{001f}' => 6,
+            _ => ch.len_utf8(),
+        };
+        if cost > left {
+            return start;
+        }
+        left -= cost;
+    }
+    text.len()
+}
+
 /// 展示快照可能带有很大的附件。这里只核对边界，附件对象直接跳过，
 /// 不为其中的文件、路径和技能内容再分配一份内存。
 #[derive(Deserialize)]

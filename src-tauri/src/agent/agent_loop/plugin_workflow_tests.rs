@@ -221,6 +221,7 @@ async fn workflow_wait_rechecks_changes_from_an_independent_manager() {
         max_rounds: 10,
         previous: &[],
         team: &Default::default(),
+        engine: &Default::default(),
     };
     let policy = round.retry_policy().expect("子任务应继承撤权检查");
     let delay = policy

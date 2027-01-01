@@ -23,7 +23,8 @@
 //! | 子agent 派发 | `templates/agent/子agent.hbs` | 注册了声明 `Subagent` 段的工具（当前是 `subagent`）；其中「web_search 噪音大、默认派子agent」一段另需 `WebSearch` 在册且搜索方式非 API（`WebSearchNoisy` 标记，`manager` 按设置插入） | system prompt |
 //! | 用户附加指令 | `templates/agent/用户指令.hbs` | 设置为非空（上限 2000 字） | system prompt |
 //! | 插件模式 | `hooks/mode.rs` | 明确选入组合并授权 agentMode 的主任务 | 只追加到本次主请求的 system，不进入摘要、审批或落库历史 |
-//! | 插件上下文 | `hooks/context.rs`、`hooks.rs` | 组合中的 agentContext、historyText、requestTransform 或已授权的 beforeModel | 仅本次请求的 user 参考资料，旧轮次可临时省略，requestTransform 只改本次发出的用户正文。若丢失未完成计划，由宿主在本次请求补一份 system 快照 |
+//! | 插件上下文 | `hooks/context.rs`、`hooks/assembly.rs`、`hooks.rs` | 组合中的 agentContext、historyText、historyView、requestTransform、contextAssembly 或已授权的 beforeModel | 仅本次请求的 user 参考资料。旧轮次可临时省略、按组排序或用概要替代，requestTransform 只改本次发出的用户正文。组装只用整块编号和估算量。若丢失未完成计划，由宿主在本次请求补一份 system 快照 |
+//! | 插件引擎参考资料 | `hooks/engine.rs`、`hooks/context.rs` | 组合中的 agentEngine 选择请求模型 | 仅在组装后附加本次请求的 user 参考资料，引擎默认不接收正文，读取本轮输入和最终回复分别需要 engine.userText 和 engine.replyText 授权 |
 //! | 长期记忆 | `templates/agent/记忆.hbs`（含 partial `templates/memory/记忆准则.hbs`） | 记忆开启且服务可用，子 agent 只读且有条目才注入 | system prompt（内置 `memory::inject` 冻结主会话快照，插件由 `tools::memory::plugin_memory_section` 按轮渲染，统一经 `TemplateManager::append_memory` 原样拼入） |
 //! | 记忆复盘 | `templates/memory/复盘.hbs`（含 `记忆准则`） | 使用内置记忆、后台复盘开启且一段对话告一段落 | 复盘专用 LLM 调用（`memory::reflect`） |
 //! | 记忆整理助手 | `templates/memory/整理助手.hbs`（含 `记忆准则`） | 记忆管理页对话框，按 `plugin` 区分插件写入与内置撤销 | 整理助手专用 LLM 调用（`memory::assistant`） |

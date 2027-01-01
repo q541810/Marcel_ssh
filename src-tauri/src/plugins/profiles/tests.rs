@@ -473,6 +473,78 @@ async fn a_future_service_only_blocks_its_own_profile() {
 }
 
 #[tokio::test]
+async fn profile_rejects_two_active_task_engines_on_save_and_on_restore() {
+    let dir = tempfile::tempdir().unwrap();
+    let host = PluginManager::new(dir.path());
+    let bundle = |id| {
+        bundle_with(id, "1.0.0", crate::plugins::tests::ECHO, |m| {
+            m["api"] = json!("^2.9");
+            m["services"] = json!({"hooks":[
+                {"event":"agentEngine","op":2},
+                {"event":"agentMode","op":3}
+            ]});
+            m["permissions"] =
+                json!({"required":["hook:agentMode"],"optional":["hook:agentEngine"]});
+        })
+    };
+    let first = activate(&host, bundle("engine.first")).await;
+    let second = activate(&host, bundle("engine.second")).await;
+    let inactive = crate::plugins::tests::install_with_grants(
+        &host,
+        &bundle("engine.inactive"),
+        vec!["hook:agentMode".to_owned()],
+    )
+    .await
+    .unwrap();
+    let pair = |item: &Installed| {
+        let mut profile = draft("任务引擎", None);
+        profile.plugins = [&first, item]
+            .into_iter()
+            .map(|i| ProfileTarget {
+                id: i.manifest.id.clone(),
+                revision: i.revision.clone(),
+            })
+            .collect();
+        profile
+    };
+    assert!(
+        matches!(host.change_profile("one".into(), ProfileChange::Save {
+        profile:pair(&second)
+    }).await, Err(PluginError::Invalid(reason)) if reason.contains("一个任务引擎"))
+    );
+    // 模拟已存在的矛盾记录，不能在读取、选择或启动会话时按排序自动选出一个。
+    let invalid = host
+        .registry
+        .with_db(|db| {
+            let (id, _) = storage::save(db, &pair(&second), &[first.clone(), second.clone()])?;
+            let profile = storage::read(db, &id)?;
+            storage::choose(db, "one", Some(&id))?;
+            Ok(profile)
+        })
+        .unwrap();
+    assert!(host.profiles("one".into()).await.unwrap().profiles[0]
+        .problem
+        .as_deref()
+        .unwrap()
+        .contains("一个任务引擎"));
+    assert!(choose(&host, "two", Some(&invalid)).await.is_err());
+    assert!(host.scoped_extensions("one").await.is_err());
+    // 仅声明而未授权的可选引擎可以作为普通模式插件加入另一个组合。
+    let mut profile = pair(&inactive);
+    profile.name = "单引擎".to_owned();
+    let valid = host
+        .change_profile("two".into(), ProfileChange::Save { profile })
+        .await
+        .unwrap()
+        .profiles
+        .into_iter()
+        .find(|p| p.name == "单引擎")
+        .unwrap();
+    choose(&host, "two", Some(&valid)).await.unwrap();
+    assert!(host.scoped_extensions("two").await.is_ok());
+}
+
+#[tokio::test]
 async fn active_agent_controls_require_this_conversations_explicit_profile_and_revision() {
     use crate::plugins::HookEvent;
     let dir = tempfile::tempdir().unwrap();

@@ -45,6 +45,10 @@ struct Slot {
     targets: Vec<String>,
     #[serde(default)]
     parts: Vec<String>,
+    #[serde(default, rename = "partsSince")]
+    parts_since: Option<String>,
+    #[serde(default, rename = "paneSlots")]
+    pane_slots: Vec<String>,
 }
 
 static SLOTS: LazyLock<HashMap<String, Slot>> = LazyLock::new(|| {
@@ -76,6 +80,12 @@ pub(super) fn known_native_part(slot: &str, id: &str) -> bool {
     SLOTS
         .get(slot)
         .is_some_and(|s| s.parts.iter().any(|part| part == id))
+}
+
+pub(super) fn supports_pane(slot: &str, target: &str) -> bool {
+    SLOTS
+        .get(slot)
+        .is_some_and(|s| s.pane_slots.iter().any(|panel| panel == target))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -425,7 +435,7 @@ impl UiContribution {
         if let Some(web) = &self.web {
             web.check(&manifest.actions)?;
         }
-        ui_nodes::check_nodes(self, kind, &manifest.actions)
+        ui_nodes::check_nodes(self, kind, manifest)
     }
 
     fn valid_key(&self, key: &str) -> bool {
@@ -462,6 +472,21 @@ impl UiWebPage {
 }
 
 impl Manifest {
+    pub(super) fn needs_ui_29(&self) -> bool {
+        self.needs_ui_since("2.9")
+            || self.ui.iter().any(|entry| {
+                let new_parts = SLOTS
+                    .get(&entry.slot)
+                    .and_then(|s| s.parts_since.as_deref())
+                    == Some("2.9");
+                entry
+                    .inline
+                    .iter()
+                    .chain(&entry.view)
+                    .any(|node| ui_nodes::needs_29(node, new_parts))
+            })
+    }
+
     pub(super) fn needs_ui_28(&self) -> bool {
         self.needs_ui_since("2.8")
             || self.ui.iter().any(|entry| {

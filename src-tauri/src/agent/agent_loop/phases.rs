@@ -399,7 +399,10 @@ pub(super) async fn request_round_reply(
     }
 
     // 先确定可用工具。纯流程步骤不用模型，不触发任何模型请求的正文授权。
-    let request_mode = match hooks.request_mode(mode, tools, cancel_rx).await {
+    let request_mode = match hooks
+        .request_mode(mode, tools, workflow.round, cancel_rx)
+        .await
+    {
         Ok(request_mode) => request_mode,
         Err(outcome) => return RoundOutcome::Stop(outcome),
     };
@@ -468,6 +471,9 @@ pub(super) async fn request_round_reply(
     }
     if *cancel_rx.borrow() || is_task_cancelled(state, task_id) {
         return RoundOutcome::Stop(LoopOutcome::Cancelled);
+    }
+    if let Some(reference) = workflow.engine.request_context() {
+        projection.add_engine_context(reference);
     }
     projection.ensure_plan(|visible| build_plan_context(state, task_id, visible));
     let policy = match Box::pin(projection.model_request(
@@ -635,6 +641,7 @@ pub(super) async fn request_round_reply(
                     false,
                 ));
             }
+            workflow.engine.request_succeeded();
             *overflow_retries = 0;
             RoundOutcome::Reply(msg)
         }

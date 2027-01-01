@@ -458,7 +458,7 @@ mod tests {
                     .collect(),
             );
             assert!(hooks
-                .request_mode(&AgentMode::Agent, &schema, &mut cancel)
+                .request_mode(&AgentMode::Agent, &schema, 1, &mut cancel)
                 .await
                 .is_ok());
             let result = scope.active(&settings).await;

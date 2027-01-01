@@ -4,9 +4,12 @@ use serde_json::{json, Value};
 use super::{
     execution::SLOTS,
     package::{
-        FORMAT_VERSION, MAX_MANIFEST_BYTES, PLATFORMS, RUNTIME_JS, RUNTIME_UI, RUNTIME_WASM,
+        FORMAT_VERSION, JS_COMPAT, MAX_MANIFEST_BYTES, PLATFORMS, RUNTIME_JS, RUNTIME_UI,
+        RUNTIME_WASM,
     },
-    runtime::{JS_MAX_HEAP_BYTES, JS_MAX_IMPORT_DEPTH, JS_MAX_STACK_BYTES, WASM_LINEAR_MEMORY_BYTES},
+    runtime::{
+        JS_MAX_HEAP_BYTES, JS_MAX_IMPORT_DEPTH, JS_MAX_STACK_BYTES, WASM_LINEAR_MEMORY_BYTES,
+    },
     AutomationEvent, Device, HookEvent, ModelAuth, ModelStreamFormat, ProviderKind,
     MAX_BUFFER_BYTES, MAX_PACKAGE_BYTES, MAX_PLUGIN_FILE_BYTES, STORAGE_LOCAL,
 };
@@ -32,6 +35,7 @@ pub fn capability_catalog() -> Value {
         "platform": device.platform,
         "platforms": PLATFORMS,
         "runtimes": [RUNTIME_WASM, RUNTIME_UI, RUNTIME_JS],
+        "runtimeFeatures": [JS_COMPAT],
         "permissions": device.permissions,
         "providers": ProviderKind::ALL,
         "hooks": HookEvent::ALL,
@@ -71,6 +75,7 @@ mod tests {
         let catalog = capability_catalog();
         assert_eq!(catalog["apiVersion"], Device::CURRENT.api);
         assert_eq!(catalog["platform"], Device::CURRENT.platform);
+        assert_eq!(catalog["runtimeFeatures"], json!([JS_COMPAT]));
         assert_eq!(catalog["permissions"], json!(Device::CURRENT.permissions));
         assert_eq!(catalog["jobs"]["requires"], json!([STORAGE_LOCAL]));
         assert_eq!(catalog["providers"], json!(ProviderKind::ALL));

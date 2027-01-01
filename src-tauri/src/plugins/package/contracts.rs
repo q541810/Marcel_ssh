@@ -5,13 +5,51 @@ use semver::{Version, VersionReq};
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 
-use super::{identifier, invalid, label, parameters, Permissions, Result, Services, FILES_READ};
+use super::{
+    identifier, invalid, label, parameters, Device, Manifest, Permissions, Result, Services,
+    FILES_READ,
+};
 
 pub const FILES_SHARE: &str = "files.share";
 pub(super) const PROVIDE_ALL: &str = "provide:*";
 pub(super) const REQUIRE_ALL: &str = "require:*";
 pub(super) const PUBLISH_ALL: &str = "publish:*";
 pub(super) const SUBSCRIBE_ALL: &str = "subscribe:*";
+pub(super) const POINT_ALL: &str = "point:*";
+pub(super) const RESPOND_ALL: &str = "respond:*";
+
+impl Device<'_> {
+    /// 老包可以预留未知的可选权限。普通单向事件即便标识相同，也不能自动升级成双向扩展点。
+    pub(super) fn supports_point(self, key: &str, manifest: &Manifest) -> Option<bool> {
+        let services = manifest.services.as_ref();
+        let (group, declared) = if let Some(id) = key.strip_prefix("point:") {
+            (
+                POINT_ALL,
+                services.is_some_and(|s| {
+                    s.publishes
+                        .iter()
+                        .any(|p| p.id == id && p.dispatch.is_some())
+                }),
+            )
+        } else if let Some(id) = key.strip_prefix("respond:") {
+            (
+                RESPOND_ALL,
+                services.is_some_and(|s| {
+                    s.subscribes
+                        .iter()
+                        .any(|p| p.id == id && p.dispatch.is_some())
+                }),
+            )
+        } else {
+            return None;
+        };
+        Some(
+            declared
+                && (self.permissions.contains(&group) || self.permissions.contains(&key))
+                && Version::parse(self.api).is_ok_and(|v| v >= Version::new(2, 9, 0)),
+        )
+    }
+}
 
 pub(super) fn permission_group(key: &str) -> Option<&'static str> {
     match key {
@@ -78,6 +116,14 @@ impl CapabilityImport {
     }
 }
 
+/// 双向扩展点要求收发双方声明相同的分发方式，普通事件省略此字段。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum EventDispatch {
+    Collect,
+    First,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct EventExport {
@@ -90,15 +136,44 @@ pub struct EventExport {
         skip_serializing_if = "Option::is_none"
     )]
     pub parameters: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dispatch: Option<EventDispatch>,
+    #[serde(
+        default,
+        deserialize_with = "schema",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub returns: Option<Value>,
 }
 
 impl EventExport {
     pub fn permission(&self) -> String {
-        format!("publish:{}", self.id)
+        let prefix = if self.dispatch.is_some() {
+            "point"
+        } else {
+            "publish"
+        };
+        format!("{prefix}:{}", self.id)
     }
 
     pub fn validate_arguments(&self, value: &Value) -> std::result::Result<(), String> {
         parameters::validate(self.parameters.as_ref(), value, "插件事件参数")
+    }
+
+    /// 只有 first 把空对象当作放弃接管。collect 的每一项都要校验和交付。
+    pub(in crate::plugins) fn declined(&self, value: &Value) -> bool {
+        self.dispatch == Some(EventDispatch::First)
+            && value.as_object().is_some_and(|v| v.is_empty())
+    }
+
+    pub(in crate::plugins) fn validate_result(
+        &self,
+        value: &Value,
+    ) -> std::result::Result<(), String> {
+        if self.declined(value) {
+            return Ok(());
+        }
+        parameters::validate(self.returns.as_ref(), value, "插件扩展点返回值")
     }
 }
 
@@ -109,11 +184,18 @@ pub struct EventImport {
     pub name: String,
     pub version: String,
     pub op: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dispatch: Option<EventDispatch>,
 }
 
 impl EventImport {
     pub fn permission(&self) -> String {
-        format!("subscribe:{}", self.id)
+        let prefix = if self.dispatch.is_some() {
+            "respond"
+        } else {
+            "subscribe"
+        };
+        format!("{prefix}:{}", self.id)
     }
 }
 
@@ -127,11 +209,19 @@ impl Services {
             && self.subscribes.is_empty())
     }
 
+    pub(super) fn needs_points_29(&self) -> bool {
+        self.publishes.iter().any(|p| p.dispatch.is_some())
+            || self.subscribes.iter().any(|s| s.dispatch.is_some())
+    }
+
     pub(super) fn contract_fields_named(json: &Value) -> bool {
         Self::CONTRACT_FIELDS.into_iter().all(|key| {
             json.get(key).is_none_or(|v| {
-                v.as_array()
-                    .is_some_and(|list| list.iter().all(Value::is_object))
+                v.as_array().is_some_and(|list| {
+                    list.iter().all(|entry| {
+                        entry.is_object() && entry.get("dispatch").is_none_or(Value::is_string)
+                    })
+                })
             })
         })
     }
@@ -150,12 +240,16 @@ impl Services {
         permissions: &Permissions,
         ops: &mut HashSet<u32>,
     ) -> Result<()> {
+        let points = self.needs_points_29();
         let mut declared: HashSet<&str> = permissions
             .required
             .iter()
             .chain(&permissions.optional)
             .map(String::as_str)
-            .filter(|key| permission_group(key).is_some())
+            .filter(|key| {
+                permission_group(key).is_some()
+                    || points && (key.starts_with("point:") || key.starts_with("respond:"))
+            })
             .collect();
         let mut entry = |id: &str, name: &str, key: String, op: Option<u32>| {
             if !identifier(id) || !label(name) || !declared.remove(key.as_str()) {
@@ -179,11 +273,26 @@ impl Services {
             entry(&r.id, &r.name, r.permission(), None)?;
             check_import(&r.version)?;
         }
+        // 事件和扩展点共用按 id 查找的 emit 入口，同一方向的两个类型不能重名。
+        let mut ids = HashSet::new();
         for p in &self.publishes {
+            if !ids.insert(&p.id) {
+                return Err(invalid("事件与扩展点的发布标识不能重复"));
+            }
             entry(&p.id, &p.name, p.permission(), None)?;
             check_export(&p.version, p.parameters.as_ref())?;
+            if let Some(schema) = &p.returns {
+                if p.dispatch.is_none() {
+                    return Err(invalid("只有带 dispatch 的扩展点才能声明返回规则"));
+                }
+                parameters::check(schema)?;
+            }
         }
+        ids.clear();
         for s in &self.subscribes {
+            if !ids.insert(&s.id) {
+                return Err(invalid("事件与扩展点的订阅标识不能重复"));
+            }
             entry(&s.id, &s.name, s.permission(), Some(s.op))?;
             check_import(&s.version)?;
         }

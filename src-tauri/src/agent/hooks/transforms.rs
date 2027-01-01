@@ -1,7 +1,7 @@
 //! 四项独立授权。模型发送前只改临时投影，返回时只接触公开正文。
 //! 不把模型请求、协议对象或原始工具调用序列化给控制器。
 
-use std::collections::HashSet;
+use std::collections::HashMap;
 
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{json, Value};
@@ -14,7 +14,7 @@ use crate::agent::hooks::{
     PluginHooks,
 };
 use crate::agent::templates::StyleSections;
-use crate::plugins::ExtensionCall;
+use crate::plugins::{ExtensionCall, ExtensionTarget};
 
 #[cfg(test)]
 #[path = "transform_tests.rs"]
@@ -146,12 +146,7 @@ impl Plan {
             return Ok(());
         };
         for target in targets {
-            let capacity = tokio::select! {
-                biased;
-                _ = cancel.wait_for(|stopped| *stopped) => return Err(LoopOutcome::Cancelled),
-                result = hooks.host.extension_input_capacity(target, ExtensionCall::Hook(event)) =>
-                    result.map_err(|_| intercepted(format!("无法核对插件 {} 的历史读取权限，请检查组合", target.id)))?,
-            };
+            let capacity = history_capacity(hooks, event, target, cancel).await?;
             let (input, offered) = self.history_input(messages, window, capacity, |turn| {
                 if *cancel.borrow() {
                     return Err(LoopOutcome::Cancelled);
@@ -160,7 +155,7 @@ impl Plan {
             })?;
             let decision: ContextDecision = hooks.control(target, event, input, cancel).await?;
             // 未完成、无法确认或装不下的轮次没有展示，不能借 keep:[] 删除。
-            self.apply_visible(&target.id, decision, |index| offered.contains(&index))?;
+            self.apply_visible(&target.id, decision, |index| offered.contains_key(&index))?;
         }
         Ok(())
     }
@@ -172,23 +167,40 @@ impl Plan {
         messages: &[LlmMessage],
         window: u64,
         capacity: usize,
+        read: impl FnMut(&[LlmMessage]) -> Result<Vec<Option<String>>, LoopOutcome>,
+    ) -> Result<(Value, HashMap<usize, usize>), LoopOutcome> {
+        let turns = self
+            .turns
+            .iter()
+            .enumerate()
+            .rev()
+            .filter(|(_, turn)| turn.keep)
+            .map(|(index, turn)| Some((index, &messages[turn.range.clone()])));
+        Self::history_payload(HookEvent::HistoryText, turns, window, capacity, read)
+    }
+
+    /// 旧版按原顺序筛选；新版只在连续的可见轮次内重排。两种授权共用正文核验和
+    /// 容量算法。输入按从近到远的顺序构造，None 表示不能跨越的受保护区间。
+    pub(super) fn history_payload<'a>(
+        event: HookEvent,
+        slots: impl Iterator<Item = Option<(usize, &'a [LlmMessage])>>,
+        window: u64,
+        capacity: usize,
         mut read: impl FnMut(&[LlmMessage]) -> Result<Vec<Option<String>>, LoopOutcome>,
-    ) -> Result<(Value, HashSet<usize>), LoopOutcome> {
-        let mut input = json!({"event":HookEvent::HistoryText, "contextWindow":window, "turns":[]});
+    ) -> Result<(Value, HashMap<usize, usize>), LoopOutcome> {
+        let mut input = json!({"event":event, "contextWindow":window, "turns":[]});
         let too_small = || intercepted("历史插件的输入容量太小，无法传递轮次信息".into());
         let mut remaining = capacity
             .checked_sub(input.to_string().len())
             .ok_or_else(too_small)?;
         let mut turns = Vec::new();
         let mut truncated = false;
-        for (index, turn) in self
-            .turns
-            .iter()
-            .enumerate()
-            .rev()
-            .filter(|(_, turn)| turn.keep)
-        {
-            let source = &messages[turn.range.clone()];
+        let mut group = 0;
+        let mut previous = None;
+        for (position, slot) in slots.enumerate() {
+            let Some((index, source)) = slot else {
+                continue;
+            };
             let texts = read(source)?;
             if !texts.first().is_some_and(Option::is_some) {
                 continue;
@@ -206,14 +218,21 @@ impl Plan {
                     Some(json!({"role":message.role, "text":text}))
                 })
                 .collect();
-            let entry = json!({"index":index, "messages":entries});
+            let mut entry = json!({"index":index, "messages":entries});
+            if event == HookEvent::HistoryView {
+                if previous.is_some_and(|last| last + 1 != position) {
+                    group += 1;
+                }
+                previous = Some(position);
+                entry["group"] = json!(group);
+            }
             let cost = entry.to_string().len() + usize::from(!turns.is_empty());
             if cost > remaining {
                 truncated = true;
                 break;
             }
             remaining -= cost;
-            turns.push((index, entry, cost));
+            turns.push(((index, group), entry, cost));
         }
         if truncated {
             input["truncated"] = Value::Bool(true);
@@ -225,7 +244,7 @@ impl Plan {
         turns.reverse();
         let (offered, entries) = turns
             .into_iter()
-            .map(|(index, entry, _)| (index, entry))
+            .map(|(index_group, entry, _)| (index_group, entry))
             .unzip();
         input["turns"] = Value::Array(entries);
         Ok((input, offered))
@@ -293,10 +312,23 @@ impl Plan {
     }
 }
 
+pub(super) async fn history_capacity(
+    hooks: &Hooks,
+    event: HookEvent,
+    target: &ExtensionTarget,
+    cancel: &mut watch::Receiver<bool>,
+) -> Result<usize, LoopOutcome> {
+    tokio::select! {
+        biased;
+        _ = cancel.wait_for(|stopped| *stopped) => Err(LoopOutcome::Cancelled),
+        result = hooks.host.extension_input_capacity(target, ExtensionCall::Hook(event)) =>
+            result.map_err(|_| intercepted(format!("无法核对插件 {} 的 {} 权限，请检查组合", target.id, event.as_str()))),
+    }
+}
+
 /// 含明显凭据的消息保留原件，不允许占位文本覆盖真实回复或导致额外模型重试。
 fn public_input(event: HookEvent, text: &str) -> (Value, bool) {
-    let editable = visible::shareable(text);
-    let body = if editable { text } else { "[已隐藏]" };
+    let (body, editable) = visible::public_input(text);
     (json!({"event":event, "text":body}), editable)
 }
 

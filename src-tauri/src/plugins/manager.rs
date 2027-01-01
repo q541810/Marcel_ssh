@@ -12,10 +12,10 @@ use super::model::GuestSession;
 use super::package::{self, Package, MAX_BUFFER_BYTES};
 use super::registry::{Registry, Update};
 use super::runtime::{self, Guest};
-use super::{Change, Installed, PluginError, Preview, Result, RunResult};
+use super::{importing, Change, ImportTarget, Installed, PluginError, Preview, Result, RunResult};
 
-/// 一个应用一个管理器。安装包仅本机保存。列表和预检不运行任何插件，
-/// 带 WASM 的包经用户确认启用时才试启动，纯界面包不初始化任何模块。
+/// 一个应用一个管理器。安装包仅本机保存。列表和预检不运行待安装包，
+/// 用户显式选择的已授权导入器只做离线转换。确认启用后才试启动新模块。
 #[derive(Clone)]
 pub struct PluginManager {
     pub(super) registry: Arc<Registry>,
@@ -95,24 +95,38 @@ impl PluginManager {
             .await
     }
 
-    /// 这里不进行任何写入、试启动或授权。
     pub async fn inspect(
         &self,
         read: impl Future<Output = Result<Vec<u8>>>,
         request_id: String,
     ) -> Result<Preview> {
-        let mut ticket = self.execution.start(request_id, None)?;
+        self.inspect_with(read, request_id, None).await
+    }
+
+    pub async fn inspect_with(
+        &self,
+        read: impl Future<Output = Result<Vec<u8>>>,
+        request_id: String,
+        importer: Option<ImportTarget>,
+    ) -> Result<Preview> {
+        let mut ticket = self
+            .execution
+            .start(request_id, importer.as_ref().map(ImportTarget::target))?;
         let (slot, bytes) = self.read_archive(&ticket, read).await?;
         let db = self.registry.clone();
         blocking(move || {
             let _slot = slot;
-            ticket.check()?;
-            let pkg = package::parse(&bytes)?;
+            let bytes = importing::prepare(&db, importer.as_ref(), bytes, &ticket)?;
+            let pkg = importing::parse(&bytes, importer.as_ref())?;
             ticket.check()?;
             if !pkg.manifest.is_ui_only() {
                 runtime::validate_with_cancel(&pkg.wasm, &pkg.manifest, ticket.cancel_probe())?;
             }
             let current = db.inspect_current(&pkg.manifest.id)?;
+            importing::check_replacement(&pkg, current.as_ref())?;
+            if let Some(target) = &importer {
+                db.with_db(|conn| target.check_current(conn))?;
+            }
             let downgrade = current.as_ref().is_some_and(|old| {
                 match (
                     Version::parse(&pkg.manifest.version),
@@ -141,18 +155,35 @@ impl PluginManager {
         grants: Vec<String>,
         request_id: String,
     ) -> Result<Installed> {
-        let ticket = self.execution.start(request_id, None)?;
+        self.install_with(read, digest, expected_revision, grants, request_id, None)
+            .await
+    }
+
+    pub async fn install_with(
+        &self,
+        read: impl Future<Output = Result<Vec<u8>>>,
+        digest: String,
+        expected_revision: Option<String>,
+        grants: Vec<String>,
+        request_id: String,
+        importer: Option<ImportTarget>,
+    ) -> Result<Installed> {
+        let ticket = self
+            .execution
+            .start(request_id, importer.as_ref().map(ImportTarget::target))?;
         let (slot, bytes) = self.read_archive(&ticket, read).await?;
         let db = self.registry.clone();
         blocking(move || {
             let _slot = slot;
-            ticket.check()?;
+            let bytes = importing::prepare(&db, importer.as_ref(), bytes, &ticket)?;
             if package::digest(&bytes) != digest {
                 return Err(PluginError::Conflict);
             }
-            let pkg = package::parse(&bytes)?;
+            let pkg = importing::parse(&bytes, importer.as_ref())?;
             let id = &pkg.manifest.id;
-            if db.current(id)?.map(|p| p.revision) != expected_revision {
+            let current = db.current(id)?;
+            importing::check_replacement(&pkg, current.as_ref())?;
+            if current.map(|p| p.revision) != expected_revision {
                 return Err(PluginError::Conflict);
             }
             check_activation(&pkg, &grants, &ticket)?;
@@ -162,6 +193,7 @@ impl PluginManager {
                 Update::Install {
                     package: &pkg,
                     archive: &bytes,
+                    importer: importer.as_ref(),
                 },
                 &grants,
                 ticket,
@@ -192,7 +224,7 @@ impl PluginManager {
             if item.digest != digest || item.grants != grants || package::digest(&bytes) != digest {
                 return Err(PluginError::Conflict);
             }
-            let mut pkg = package::parse(&bytes)?;
+            let mut pkg = importing::parse(&bytes, None)?;
             if pkg.manifest.id != item.manifest.id {
                 return Err(PluginError::Conflict);
             }
@@ -444,6 +476,10 @@ impl PluginManager {
 fn check_activation(pkg: &Package, grants: &[String], ticket: &Ticket) -> Result<()> {
     pkg.manifest.check_grants(grants)?;
     ticket.check()?;
+    // 加载只解析入口可达的模块。直接安装、重新启用和回退也须检查包内其余源码。
+    if pkg.manifest.runtime == package::RUNTIME_JS {
+        runtime::validate_with_cancel(&pkg.wasm, &pkg.manifest, ticket.cancel_probe())?;
+    }
     if !pkg.manifest.is_ui_only() {
         Guest::load(&pkg.wasm, &pkg.manifest, grants, ticket.cancel_probe())?;
     }

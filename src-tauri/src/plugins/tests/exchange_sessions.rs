@@ -15,6 +15,8 @@ mod automation_slots;
 mod boundaries;
 #[path = "job_sessions.rs"]
 mod job_sessions;
+#[path = "point_sessions.rs"]
+mod point_sessions;
 
 const CALL: &str = r#"{"call":{"id":"echo","input":{"v":4}}}"#;
 const RESUME: &str = r#"{"call":{"id":"echo","input":{"v":4},"resume":{"stage":"accept"}}}"#;

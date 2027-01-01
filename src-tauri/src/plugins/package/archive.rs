@@ -42,14 +42,22 @@ fn layout_error() -> PluginError {
     invalid("请在 ZIP 根目录放 manifest.json，WASM 包另加 plugin.wasm，JavaScript 包另加 plugin.js 和所需的 .js 模块")
 }
 
-fn js_name(name: &str) -> bool {
-    name.strip_suffix(".js").is_some_and(|stem| {
-        !stem.is_empty()
-            && !stem.starts_with('.')
-            && stem
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
-    })
+pub(in crate::plugins) fn js_segment(segment: &str) -> bool {
+    !segment.is_empty()
+        && !segment.starts_with('.')
+        && segment
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+}
+
+fn js_name(name: &str, compat: bool) -> bool {
+    // 包内只使用精确的 '/' 分隔路径。ZIP 文件名本身必须规范，不做系统路径转换。
+    if !compat {
+        return name.strip_suffix(".js").is_some_and(js_segment);
+    }
+    name.strip_suffix(".js")
+        .or_else(|| name.strip_suffix(".mjs"))
+        .is_some_and(|stem| stem.split('/').all(js_segment))
 }
 
 // zip 2 用文件名构建索引，同名的记录会被覆盖。先看 ZIP 目录尾的原始条目数，
@@ -79,6 +87,22 @@ fn directory_range(bytes: &[u8]) -> Result<(std::ops::Range<usize>, usize)> {
 type Archive<'a> = ZipArchive<Cursor<&'a [u8]>>;
 
 fn open(bytes: &[u8]) -> Result<Archive<'_>> {
+    // 清单还没读出，先按宿主能支持的最大范围检查。下方再按该包声明精确收窄。
+    open_zip(bytes, |entries, name, directory| {
+        if directory {
+            name.strip_suffix('/')
+                .is_some_and(|path| path.split('/').all(js_segment))
+        } else {
+            matches!((entries, name), (_, MANIFEST) | (2, MODULE)) || js_name(name, true)
+        }
+    })
+}
+
+/// 原生包和离线转换共用同一组 ZIP 安全检查。格式各自规定接受的路径和条目类型。
+pub(in crate::plugins) fn open_zip(
+    bytes: &[u8],
+    valid: impl Fn(usize, &str, bool) -> bool,
+) -> Result<Archive<'_>> {
     if bytes.len() > MAX_PACKAGE_BYTES {
         return Err(PluginError::Limit("插件包超过 16 MiB".into()));
     }
@@ -95,10 +119,15 @@ fn open(bytes: &[u8]) -> Result<Archive<'_>> {
     let mut next_record = directory.start;
     for (index, range) in ranges.iter_mut().enumerate() {
         let file = archive.by_index_raw(index).map_err(|_| broken())?;
-        if !(matches!((entries, file.name()), (_, MANIFEST) | (2, MODULE)) || js_name(file.name()))
+        let kind = file.unix_mode().unwrap_or(0) & 0o170000;
+        let ordinary = if file.is_dir() {
+            file.size() == 0 && matches!(kind, 0 | 0o040000)
+        } else {
+            file.is_file() && matches!(kind, 0 | 0o100000)
+        };
+        if !ordinary
             || file.name_raw() != file.name().as_bytes()
-            || !file.is_file()
-            || !matches!(file.unix_mode().unwrap_or(0) & 0o170000, 0 | 0o100000)
+            || !valid(entries, file.name(), file.is_dir())
         {
             return Err(layout_error());
         }
@@ -153,16 +182,31 @@ fn open(bytes: &[u8]) -> Result<Archive<'_>> {
     if next_record != directory.end || next != 0 {
         return Err(broken());
     }
+    if archive.file_names().any(|name| name.contains('/')) {
+        // 按路径段排序，把文件和所有以它为目录的条目放在一起。普通字符串排序
+        // 会让 a.js.map 插在 a.js 和 a.js/sub.js 中间，漏掉隐式目录冲突。
+        let mut names: Vec<_> = archive.file_names().collect();
+        names.sort_unstable_by(|a, b| a.split('/').cmp(b.split('/')));
+        if names.windows(2).any(|pair| {
+            pair[1]
+                .strip_prefix(pair[0])
+                .is_some_and(|rest| rest.starts_with('/'))
+        }) {
+            return Err(invalid("ZIP 中的同一路径不能既是文件又是目录"));
+        }
+    }
     Ok(archive)
+}
+
+fn js_limit() -> PluginError {
+    PluginError::Limit("JavaScript 模块解压后合计超过 16 MiB".into())
 }
 
 fn read_entry(archive: &mut Archive<'_>, name: &str, limit: usize) -> Result<Vec<u8>> {
     let mut file = archive.by_name(name).map_err(|_| broken())?;
     if file.size() > limit as u64 {
         if name != MANIFEST && name != MODULE {
-            return Err(PluginError::Limit(
-                "JavaScript 模块解压后合计超过 16 MiB".into(),
-            ));
+            return Err(js_limit());
         }
         let label = if name == MANIFEST {
             "manifest.json"
@@ -207,6 +251,15 @@ fn read_manifest(bytes: &[u8]) -> Result<Manifest> {
             semver::Version::new(2, 0, 0),
         )?;
         let services = &json["services"];
+        if range.matches(&semver::Version::new(2, 8, u64::MAX))
+            && [&json["runtimeFeatures"], &services["importers"]]
+                .iter()
+                .any(|value| value.as_array().is_some_and(Vec::is_empty))
+        {
+            return Err(invalid(
+                "兼容 2.8 时请省略空的 runtimeFeatures、importers 列表，或把 api 下限设为 2.9",
+            ));
+        }
         if range.matches(&semver::Version::new(2, 7, u64::MAX))
             && (["hostOperations", "outputTools"]
                 .iter()
@@ -278,6 +331,8 @@ fn read_manifest(bytes: &[u8]) -> Result<Manifest> {
         return Err(invalid("后端插件必须声明 bufferBytes 和 moduleSha256"));
     }
     if !json["permissions"].is_object()
+        || json.get("imported").is_some_and(|v| !v.is_object())
+        || json.get("runtimeFeatures").is_some_and(|v| !v.is_array())
         || json.get("ui").is_some_and(|ui| !ui::named_fields(ui))
         || json.get("app").is_some_and(|v| !v.is_string())
         || json.get("actions").is_some_and(|actions| {
@@ -308,7 +363,18 @@ fn checked_manifest(archive: &mut Archive<'_>) -> Result<Manifest> {
     let valid = match manifest.runtime.as_str() {
         RUNTIME_UI => archive.len() == 1,
         RUNTIME_WASM => archive.len() == 2 && archive.file_names().any(|name| name == MODULE),
-        RUNTIME_JS => archive.file_names().any(|name| name == JS_MAIN),
+        RUNTIME_JS => {
+            if !manifest.js_compat()
+                && archive
+                    .file_names()
+                    .any(|name| name != MANIFEST && !js_name(name, false))
+            {
+                return Err(incompatible(
+                    "使用子目录或 .mjs 模块时请声明 runtimeFeatures 中的 js.compat 并使用接口 2.9",
+                ));
+            }
+            archive.file_names().any(|name| name == JS_MAIN)
+        }
         _ => false,
     };
     if !valid {
@@ -353,30 +419,56 @@ fn js_utf8(bytes: &[u8]) -> Result<&str> {
         .ok_or_else(|| invalid("JavaScript 模块须为不含空字节的 UTF-8 源码"))
 }
 
-/// 一个文件直接校验原字节。多个文件按 ASCII 名排序，名称和源码分别用
-/// u32 小端字节长度前缀分隔，摘要同时绑定名称、边界、顺序和内容。
+/// 多文件按 ASCII 路径排序。名称和源码各用 u32 小端字节长度前缀分隔，
+/// 摘要同时绑定路径、边界、顺序和内容。转换预览可直接流式计算，无需再复制整包。
+fn js_record(name: &str, code: &[u8], mut write: impl FnMut(&[u8])) {
+    for field in [name.as_bytes(), code] {
+        write(&(field.len() as u32).to_le_bytes());
+        write(field);
+    }
+}
+
+fn js_room(used: usize, name: &str) -> Result<usize> {
+    MAX_PACKAGE_BYTES
+        .checked_sub(used + name.len() + 8)
+        .ok_or_else(js_limit)
+}
+
+pub(in crate::plugins) fn js_digest(files: &BTreeMap<String, Vec<u8>>) -> Result<String> {
+    let entry = files.get(JS_MAIN).ok_or_else(layout_error)?;
+    if files.len() == 1 {
+        if entry.len() > MAX_PACKAGE_BYTES {
+            return Err(js_limit());
+        }
+        return Ok(digest(entry));
+    }
+    let mut hash = Sha256::new();
+    let mut used = 0;
+    for (name, code) in files {
+        js_room(used + code.len(), name)?;
+        js_record(name, code, |part| {
+            used += part.len();
+            hash.update(part);
+        });
+    }
+    Ok(format!("{:x}", hash.finalize()))
+}
+
 fn read_javascript(archive: &mut Archive<'_>) -> Result<Vec<u8>> {
     let mut files: Vec<_> = archive
         .file_names()
-        .filter(|n| *n != MANIFEST)
+        .filter(|n| *n != MANIFEST && !n.ends_with('/'))
         .map(str::to_owned)
         .collect();
     files.sort_unstable();
     let mut out = Vec::new();
     for name in &files {
-        let limit = || PluginError::Limit("JavaScript 模块解压后合计超过 16 MiB".into());
-        let room = MAX_PACKAGE_BYTES
-            .checked_sub(out.len() + name.len() + 8)
-            .ok_or_else(limit)?;
-        let code = read_entry(
-            archive,
-            name,
-            if files.len() == 1 {
-                MAX_PACKAGE_BYTES
-            } else {
-                room
-            },
-        )?;
+        let room = if files.len() == 1 {
+            MAX_PACKAGE_BYTES
+        } else {
+            js_room(out.len(), name)?
+        };
+        let code = read_entry(archive, name, room)?;
         js_utf8(&code)?;
         if name == JS_MAIN && code.is_empty() {
             return Err(invalid("JavaScript 插件入口 plugin.js 不能为空"));
@@ -384,15 +476,15 @@ fn read_javascript(archive: &mut Archive<'_>) -> Result<Vec<u8>> {
         if files.len() == 1 {
             return Ok(code);
         }
-        for field in [name.as_bytes(), &code] {
-            out.extend_from_slice(&(field.len() as u32).to_le_bytes());
-            out.extend_from_slice(field);
-        }
+        js_record(name, &code, |part| out.extend_from_slice(part));
     }
     Ok(out)
 }
 
-pub(in crate::plugins) fn js_sources(mut bytes: &[u8]) -> Result<BTreeMap<&str, &[u8]>> {
+pub(in crate::plugins) fn js_sources(
+    mut bytes: &[u8],
+    compat: bool,
+) -> Result<BTreeMap<&str, &[u8]>> {
     fn read_field<'a>(data: &mut &'a [u8]) -> Result<&'a [u8]> {
         let (size, rest) = data.split_first_chunk::<4>().ok_or_else(broken)?;
         let (value, rest) = rest
@@ -410,7 +502,7 @@ pub(in crate::plugins) fn js_sources(mut bytes: &[u8]) -> Result<BTreeMap<&str, 
         let name = js_utf8(read_field(&mut bytes)?)?;
         let code = read_field(&mut bytes)?;
         js_utf8(code)?;
-        if !js_name(name) || modules.insert(name, code).is_some() {
+        if !js_name(name, compat) || modules.insert(name, code).is_some() {
             return Err(layout_error());
         }
     }
@@ -513,5 +605,172 @@ mod javascript_tests {
             CompressionMethod::Stored
         ))
         .is_err());
+    }
+
+    #[test]
+    fn nested_javascript_is_opt_in_and_hashes_full_paths_without_directory_records() {
+        use std::io::Write;
+        use zip::{write::SimpleFileOptions, ZipWriter};
+
+        let files = BTreeMap::from([
+            (
+                JS_MAIN.to_owned(),
+                b"export {run} from './pkg/main.mjs'".to_vec(),
+            ),
+            (
+                "pkg/main.mjs".to_owned(),
+                b"export {run} from '../lib/text.js'".to_vec(),
+            ),
+            (
+                "lib/text.js".to_owned(),
+                b"export const run = (_,s) => s.toUpperCase()".to_vec(),
+            ),
+        ]);
+        let mut bytes = Vec::new();
+        for key in ["lib/text.js", "pkg/main.mjs", JS_MAIN] {
+            for part in [key.as_bytes(), &files[key]] {
+                bytes.extend_from_slice(&(part.len() as u32).to_le_bytes());
+                bytes.extend_from_slice(part);
+            }
+        }
+        assert_eq!(js_digest(&files).unwrap(), digest(&bytes));
+        let pack = |manifest: &Manifest, directory: bool| {
+            let mut writer = ZipWriter::new(Cursor::new(Vec::new()));
+            let opts = SimpleFileOptions::default();
+            if directory {
+                writer.add_directory("lib/", opts).unwrap();
+            }
+            for (path, source) in files.iter().rev() {
+                writer.start_file(path, opts).unwrap();
+                writer.write_all(source).unwrap();
+            }
+            writer.start_file(MANIFEST, opts).unwrap();
+            writer
+                .write_all(&serde_json::to_vec(manifest).unwrap())
+                .unwrap();
+            writer.finish().unwrap().into_inner()
+        };
+        let mut m = javascript(digest(&bytes));
+        // 旧包即便写了 ^2.9，仍要主动选择新环境。
+        m.api = "^2.9".into();
+        assert!(parse(&pack(&m, false)).is_err());
+        m.runtime_features = vec!["js.compat".into()];
+        m.api = "^2.7".into();
+        for platform in ["windows", "android"] {
+            m.platforms = vec![platform.into()];
+            let target = Device {
+                platform,
+                ..Device::CURRENT
+            };
+            assert!(m.check_for(target).is_ok());
+            assert!(m
+                .check_for(Device {
+                    api: "2.8.99",
+                    ..target
+                })
+                .is_err());
+        }
+        m.platforms = vec![Device::CURRENT.platform.into()];
+        for dir in [false, true] {
+            let raw = pack(&m, dir);
+            let pkg = parse(&raw).unwrap();
+            assert_eq!(pkg.wasm, bytes);
+            assert_eq!(read_ui_manifest(&raw).unwrap(), m);
+            validate(&pkg.wasm, &m).unwrap();
+            let mut guest = Guest::load(&pkg.wasm, &m, &[], || false).unwrap();
+            assert_eq!(guest.call(1, "hello 🌏", || false).unwrap(), "HELLO 🌏");
+        }
+    }
+
+    #[test]
+    fn js_compat_never_accepts_noncanonical_or_unsafe_archive_names() {
+        let mut m = javascript(String::new());
+        m.runtime_features = vec!["js.compat".into()];
+        for name in [
+            "../x.js",
+            "lib/../x.js",
+            "./lib/x.js",
+            "lib//x.js",
+            "lib/.hidden.js",
+            "src//nested.mjs",
+            "lib/.mjs",
+            "/lib/x.mjs",
+            ".git/hooks.js",
+            "C:/x.js",
+            r"lib\file.js",
+            "lib/%2E/x.js",
+            "lib/'x.js",
+            "plugin.js/sub.js",
+            "manifest.json/lib.mjs",
+            "node:fs",
+            "other.json",
+        ] {
+            let entry = b"export function run(){}";
+            let helper = b"export const x=1";
+            m.module_sha256 = js_digest(&BTreeMap::from([
+                (JS_MAIN.to_owned(), entry.to_vec()),
+                (name.to_owned(), helper.to_vec()),
+            ]))
+            .unwrap();
+            let raw = zip(
+                &[
+                    (MANIFEST, &serde_json::to_vec(&m).unwrap()),
+                    (JS_MAIN, entry),
+                    (name, helper),
+                ],
+                CompressionMethod::Stored,
+            );
+            assert!(parse(&raw).is_err(), "{name}");
+            assert!(read_ui_manifest(&raw).is_err(), "{name}");
+        }
+    }
+
+    #[tokio::test]
+    async fn installing_by_digest_rechecks_unused_static_imports_even_without_preview() {
+        use crate::plugins::PluginManager;
+        use std::sync::Arc;
+        use uuid::Uuid;
+
+        // 根模块可独立运行。另一个入口的未支持依赖仍须在安装时拒绝，不能依赖 UI 预览。
+        let main = b"export function run(){return 'ok'}";
+        let side = b"import 'node:unsupported-private-name'";
+        let files = BTreeMap::from([
+            (JS_MAIN.to_owned(), main.to_vec()),
+            ("other/helper.mjs".to_owned(), side.to_vec()),
+        ]);
+        let mut m = javascript(js_digest(&files).unwrap());
+        m.runtime_features = vec!["js.compat".into()];
+        let bytes = zip(
+            &[
+                (MANIFEST, &serde_json::to_vec(&m).unwrap()),
+                (JS_MAIN, main),
+                ("other/helper.mjs", side),
+            ],
+            CompressionMethod::Deflated,
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let mut manager = PluginManager::new(dir.path());
+        Arc::get_mut(&mut manager.registry).unwrap().simulation =
+            Some(Arc::new(|_| panic!("预检和安装都不能访问网络")));
+        let request_id = || Uuid::new_v4().to_string();
+        let install = manager
+            .install(
+                async { Ok(bytes.clone()) },
+                digest(&bytes),
+                None,
+                vec![],
+                request_id(),
+            )
+            .await;
+        let inspect = manager
+            .inspect(async { Ok(bytes.clone()) }, request_id())
+            .await;
+        let errors = [install.err().unwrap(), inspect.err().unwrap()];
+        for err in errors {
+            assert!(matches!(err, PluginError::Incompatible(_)), "{err}");
+            assert!(err.to_string().contains("Node.js"));
+            assert!(!err.to_string().contains("private"));
+        }
+        assert!(manager.list().await.unwrap().is_empty());
     }
 }
