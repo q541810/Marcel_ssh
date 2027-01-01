@@ -17,6 +17,7 @@ pub mod mcp_server;
 pub mod memory;
 pub mod plugin_activity;
 pub mod plugin_catalog;
+pub mod plugin_dependencies;
 pub mod plugin_diagnostics;
 pub mod plugin_file_services;
 pub mod plugin_files;

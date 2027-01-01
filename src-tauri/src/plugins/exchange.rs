@@ -1,12 +1,13 @@
 //! 插件之间的能力调用、事件订阅只在本机显式连接。依赖指向一项有版本的
 //! 能力，安装顺序不参与选择。设置页和运行快照共用同一套匹配与授权检查。
 mod impact;
+mod plan;
 mod routes;
 mod storage;
 #[cfg(test)]
 mod tests;
 
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 
 use rusqlite::{Connection, TransactionBehavior};
 use semver::{Version, VersionReq};
@@ -16,6 +17,7 @@ use uuid::Uuid;
 use super::{manager::blocking, registry, Installed, PluginError, PluginManager, Result};
 
 pub(super) use impact::{impact, Impact, Reach};
+pub use plan::DependencyPlan;
 pub(crate) use routes::ExchangeSnapshot;
 pub(super) use routes::{snapshot, ExchangeRoute};
 pub(super) use storage::{advance, init};
@@ -69,6 +71,8 @@ pub struct ExchangeCandidate {
     /// 服务或事件的版本，与提供该能力的插件版本独立。
     pub version: String,
     pub problem: Option<String>,
+    #[serde(skip)]
+    issue: Option<OfferIssue>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -131,28 +135,51 @@ struct Offer<'a> {
     granted: bool,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum OfferIssue {
+    Disabled,
+    Unavailable,
+    Unauthorized,
+    Version,
+}
+
+impl OfferIssue {
+    fn message(self) -> String {
+        match self {
+            Self::Disabled => "插件已停用",
+            Self::Unavailable => "插件与当前设备不兼容或需要重新授权",
+            Self::Unauthorized => "插件未获准提供此项能力",
+            Self::Version => "版本不符合要求",
+        }
+        .into()
+    }
+}
+
 impl Offer<'_> {
-    fn problem(&self, required: &VersionReq) -> Option<String> {
+    fn issue(&self, required: &VersionReq) -> Option<OfferIssue> {
         if !self.item.enabled {
-            Some("插件已停用".into())
+            Some(OfferIssue::Disabled)
         } else if !self.item.services_available() {
-            Some("插件与当前设备不兼容或需要重新授权".into())
-        } else if !self.granted {
-            Some("插件未获准提供此项能力".into())
+            Some(OfferIssue::Unavailable)
         } else if !Version::parse(self.version).is_ok_and(|v| required.matches(&v)) {
-            Some("版本不符合要求".into())
+            Some(OfferIssue::Version)
+        } else if !self.granted {
+            // 版本不合适时不应引导用户为无法使用的提供方额外授权。
+            Some(OfferIssue::Unauthorized)
         } else {
             None
         }
     }
 
     fn candidate(&self, required: &VersionReq) -> ExchangeCandidate {
+        let issue = self.issue(required);
         ExchangeCandidate {
             plugin_id: self.item.manifest.id.clone(),
             name: self.item.manifest.name.clone(),
             revision: self.item.revision.clone(),
             version: self.version.to_owned(),
-            problem: self.problem(required),
+            issue,
+            problem: issue.map(OfferIssue::message),
         }
     }
 }
@@ -220,7 +247,7 @@ fn bindings(
             } else if saved.plugin_id.is_none() {
                 required.then(|| "请先选择兼容的插件".into())
             } else if let Some(selected) = selected {
-                selected.problem(&range).or_else(|| {
+                selected.issue(&range).map(OfferIssue::message).or_else(|| {
                     (!saved.matches(item, selected.item)).then(|| "原选择已失效，请重新选择".into())
                 })
             } else {
@@ -262,62 +289,49 @@ fn bindings(
     Ok(rows)
 }
 
-/// A 必需 B、B 必需 C 时，移除 C 后 A 也应显示不可用。可选依赖只让
-/// 对应能力消失。用队列反向传播，不在手机线程栈上递归未经限制的依赖图。
-fn propagate_missing(rows: &mut [ExchangeBinding]) {
+/// 预览和运行共用必需依赖的传递规则。A 必需 B、B 必需 C 时，移除 C 后
+/// A 也不可用。用队列反向传播，不在手机线程栈上递归未经限制的依赖图。
+fn unavailable<'a>(required: impl Iterator<Item = (&'a str, Option<&'a str>)>) -> HashSet<String> {
     let mut missing = VecDeque::new();
-    let mut dependents = HashMap::<String, Vec<usize>>::new();
-    for (index, row) in rows.iter().enumerate() {
-        if row.revision.is_some() {
-            if let Some(provider) = &row.plugin_id {
-                dependents.entry(provider.clone()).or_default().push(index);
-            }
-        } else if row.required {
-            missing.push_back(row.consumer_id.clone());
+    let mut dependents = HashMap::<&str, Vec<&str>>::new();
+    for (consumer, provider) in required {
+        if let Some(provider) = provider {
+            dependents.entry(provider).or_default().push(consumer);
+        } else {
+            missing.push_back(consumer);
         }
     }
+    let mut blocked = HashSet::new();
     while let Some(offline) = missing.pop_front() {
-        let Some(indices) = dependents.remove(&offline) else {
-            continue;
-        };
-        for index in indices {
-            let row = &mut rows[index];
+        if blocked.insert(offline.to_owned()) {
+            if let Some(parents) = dependents.remove(offline) {
+                missing.extend(parents);
+            }
+        }
+    }
+    blocked
+}
+
+fn propagate_missing(rows: &mut [ExchangeBinding]) {
+    let blocked = unavailable(rows.iter().filter(|row| row.required).map(|row| {
+        (
+            row.consumer_id.as_str(),
+            row.plugin_id.as_deref().filter(|_| row.revision.is_some()),
+        )
+    }));
+    for row in rows {
+        // 可选依赖只让对应入口消失，不阻止使用者的其他操作。
+        if row.revision.is_some()
+            && row
+                .plugin_id
+                .as_ref()
+                .is_some_and(|id| blocked.contains(id))
+        {
             row.revision = None;
             row.waiting_for_dependencies = true;
             row.problem = Some("所选插件缺少必需依赖，请先完成它的设置".into());
-            if row.required {
-                missing.push_back(row.consumer_id.clone());
-            }
         }
     }
-}
-
-/// 拒绝必需服务互相等待。可选的双向操作及服务发布回调是有效用法，
-/// 只在实际执行链重入时拒绝，不能把订阅边当成同方向的同步调用。
-fn required_cycle(rows: &[ExchangeBinding], change: &ExchangeChange, provider: &str) -> bool {
-    if change.kind != ExchangeKind::Capability {
-        return false;
-    }
-    // selected_version 只在双方修订与授权匹配时存在。下游配置未完成的连接
-    // 仍算已选，已撤销、尚未重选的同名包不能在这里造成假环。
-    let mut links = HashMap::<&str, Vec<&str>>::new();
-    for row in rows.iter().filter(|row| {
-        row.required && row.kind == ExchangeKind::Capability && row.selected_version.is_some()
-    }) {
-        if let Some(selected) = &row.plugin_id {
-            links.entry(&row.consumer_id).or_default().push(selected);
-        }
-    }
-    let mut pending = vec![provider];
-    while let Some(id) = pending.pop() {
-        if id == change.consumer_id {
-            return true;
-        }
-        if let Some(next) = links.remove(id) {
-            pending.extend(next);
-        }
-    }
-    false
 }
 
 impl PluginManager {
@@ -343,67 +357,93 @@ impl PluginManager {
                 ticket.check()?;
                 let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
                 let items = registry::exchange_items(&tx)?;
-                let consumer = items
-                    .iter()
-                    .find(|p| {
-                        p.manifest.id == change.consumer_id
-                            && p.revision == change.consumer_revision
-                            && p.services_available()
-                    })
-                    .ok_or(PluginError::Conflict)?;
                 let rows = bindings(&tx, &items, true)?;
-                let row = rows
-                    .iter()
-                    .find(|row| {
-                        row.consumer_id == change.consumer_id
-                            && row.kind == change.kind
-                            && row.id == change.id
-                            && row.selection == change.selection
-                    })
-                    .ok_or(PluginError::Conflict)?;
-                let provider = match (&change.plugin_id, &change.revision) {
-                    (Some(id), Some(revision)) => {
-                        if !row.granted {
-                            return Err(PluginError::Denied("请先为当前插件授权这项依赖".into()));
-                        }
-                        let candidate = row
-                            .candidates
-                            .iter()
-                            .find(|c| c.plugin_id == *id && c.revision == *revision)
-                            .ok_or(PluginError::Conflict)?;
-                        if let Some(problem) = &candidate.problem {
-                            return Err(PluginError::Denied(problem.clone()));
-                        }
-                        if row.required && required_cycle(&rows, &change, id) {
-                            return Err(PluginError::Denied(
-                                "必需服务不能互相依赖，请先选择其他提供方".into(),
-                            ));
-                        }
-                        Some(
-                            items
-                                .iter()
-                                .find(|p| p.manifest.id == *id)
-                                .ok_or(PluginError::Conflict)?,
-                        )
-                    }
-                    (None, None) => None,
-                    _ => return Err(PluginError::Conflict),
-                };
-                let before =
-                    super::profiles::MemoryRoutes::capture(&tx, &Impact::new(&items, &rows))?;
-                storage::save(&tx, &change, consumer, provider)?;
-                let updated = bindings(&tx, &items, true)?;
-                let invalidated = before.changed(&tx, &Impact::new(&items, &updated))?;
-                ticket.before_commit()?;
-                tx.commit()?;
-                invalidated.cancel(&ticket);
-                ticket.invalidate(
-                    &change.kind.scope(&change.consumer_id, &change.id),
-                    &change.selection,
-                );
-                Ok(updated)
+                commit_selections(tx, &mut ticket, &items, &rows, &[change], None)
             })
         })
         .await
     }
+}
+
+/// 单项选择和批量确认使用同一套授权、选择令牌及版本复核。每个依赖至多
+/// 写一次。批量计划还会检查新增边之间的环，不能仅检查原图和单条新增边。
+fn save_selections(
+    db: &Connection,
+    items: &[Installed],
+    rows: &[ExchangeBinding],
+    changes: &[ExchangeChange],
+) -> Result<()> {
+    let installed: HashMap<_, _> = items
+        .iter()
+        .filter(|p| p.services_available())
+        .map(|item| (item.manifest.id.as_str(), item))
+        .collect();
+    let mut by_key: HashMap<_, _> = rows
+        .iter()
+        .map(|row| ((row.consumer_id.as_str(), row.kind, row.id.as_str()), row))
+        .collect();
+    for change in changes {
+        let consumer = installed
+            .get(change.consumer_id.as_str())
+            .filter(|p| p.revision == change.consumer_revision)
+            .ok_or(PluginError::Conflict)?;
+        let row = by_key
+            .remove(&(change.consumer_id.as_str(), change.kind, change.id.as_str()))
+            .filter(|row| row.selection == change.selection)
+            .ok_or(PluginError::Conflict)?;
+        let provider = match (&change.plugin_id, &change.revision) {
+            (Some(id), Some(revision)) => {
+                if !row.granted {
+                    return Err(PluginError::Denied("请先为当前插件授权这项依赖".into()));
+                }
+                let candidate = row
+                    .candidates
+                    .iter()
+                    .find(|c| c.plugin_id == *id && c.revision == *revision)
+                    .ok_or(PluginError::Conflict)?;
+                if let Some(problem) = &candidate.problem {
+                    return Err(PluginError::Denied(problem.clone()));
+                }
+                Some(*installed.get(id.as_str()).ok_or(PluginError::Conflict)?)
+            }
+            (None, None) => None,
+            _ => return Err(PluginError::Conflict),
+        };
+        storage::save(db, change, consumer, provider)?;
+    }
+    Ok(())
+}
+
+fn commit_selections(
+    tx: rusqlite::Transaction<'_>,
+    ticket: &mut super::execution::Ticket,
+    items: &[Installed],
+    rows: &[ExchangeBinding],
+    changes: &[ExchangeChange],
+    ready_root: Option<&str>,
+) -> Result<Vec<ExchangeBinding>> {
+    let before = super::profiles::MemoryRoutes::capture(&tx, &Impact::new(items, rows))?;
+    save_selections(&tx, items, rows, changes)?;
+    let updated = bindings(&tx, items, true)?;
+    plan::check_cycles(&updated, changes)?;
+    if ready_root.is_some_and(|id| {
+        updated
+            .iter()
+            .any(|row| row.consumer_id == id && row.required && row.revision.is_none())
+    }) {
+        return Err(PluginError::Conflict);
+    }
+    let invalidated = before.changed(&tx, &Impact::new(items, &updated))?;
+    ticket.before_commit()?;
+    tx.commit()?;
+    invalidated.cancel(ticket);
+    let retired: HashMap<_, _> = changes
+        .iter()
+        .filter(|c| !c.selection.is_empty())
+        .map(|c| (c.kind.scope(&c.consumer_id, &c.id), c.selection.as_str()))
+        .collect();
+    if !retired.is_empty() {
+        ticket.invalidate_matching(|t| retired.get(&t.id) == Some(&t.revision.as_str()));
+    }
+    Ok(updated)
 }

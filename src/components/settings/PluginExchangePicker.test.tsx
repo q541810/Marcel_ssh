@@ -8,6 +8,7 @@ import Modal from '@/components/ui/Modal';
 import Select from '@/components/ui/Select';
 import { resetBackHandlers } from '@/lib/backHandler';
 import { subscribePluginChanges, type InstalledPlugin, type PluginManifest } from '@/lib/localPlugins';
+import type { DependencyPlan, DependencyStep } from '@/lib/pluginDependencies';
 import type { ExchangeBinding, ExchangeCandidate } from '@/lib/pluginExchange';
 import MobileSelect from '@/mobile/ui/MobileSelect';
 import MobileSheet from '@/mobile/ui/MobileSheet';
@@ -21,6 +22,8 @@ vi.mock('@tauri-apps/plugin-dialog', () => ({ open: vi.fn() }));
 const ipc = vi.mocked(invoke);
 const write = vi.fn<(args: unknown) => Promise<ExchangeBinding[]>>();
 const load = vi.fn<() => Promise<ExchangeBinding[]>>();
+const inspect = vi.fn<(args: unknown) => Promise<DependencyPlan>>();
+const apply = vi.fn<(args: unknown) => Promise<ExchangeBinding[]>>();
 const endpoint = 'https://tools.example.org/convert';
 const notify = 'https://notes.example.org/on-result';
 const declaration = { id: 'text.translate', name: '文本翻译', version: '^1.2' };
@@ -75,6 +78,9 @@ const bound = (row: ExchangeBinding): ExchangeBinding => ({
   ...row, selection: 'current', providerName: available.name, pluginId: available.pluginId,
   revision: available.revision, problem: null,
 });
+const proposal: DependencyStep = { binding: required, status: 'connect', target: available, detail: '只有一个兼容的提供方' };
+const skipped: DependencyStep = { binding: optional, status: 'optional', target: null, detail: '可选订阅未连接' };
+const plan: DependencyPlan = { fingerprint: 'graph-1', ready: true, steps: [proposal, skipped] };
 let plugins: InstalledPlugin[];
 let host: HTMLDivElement;
 let root: Root;
@@ -88,6 +94,8 @@ beforeEach(() => {
     if (cmd === 'plugin_providers') return [];
     if (cmd === 'plugin_exchange_list') return load();
     if (cmd === 'plugin_exchange_select') return write(args);
+    if (cmd === 'plugin_dependency_plan') return inspect(args);
+    if (cmd === 'plugin_dependency_apply') return apply(args);
     throw new Error('未预期的命令 ' + cmd);
   });
   host = document.createElement('div');
@@ -154,6 +162,125 @@ function toggle(label: string) {
 }
 
 describe.each([false, true])('本机插件协作（手机 %s）', (mobile) => {
+  it('只在主动检查时预览，先展示下游订阅和数据接收方，再经一次确认连接全部必需项', async () => {
+    const subscription = { id: 'words.changed', name: '词条更新', version: '^2', op: 9 };
+    const dictionary = installed({
+      ...provider.manifest,
+      permissions: { ...provider.manifest.permissions, required: ['provide:text.translate', 'subscribe:words.changed'] },
+      services: { ...provider.manifest.services!, subscribes: [subscription] },
+    });
+    const source = installed({
+      ...base, name: '词库', id: 'sample.words',
+      permissions: { required: ['publish:words.changed'], optional: [] },
+      services: { routes: [], settings: [], publishes: [{ ...subscription, version: '2.0.0' }] },
+    });
+    plugins = [consumer, dictionary, source];
+    const eventTarget: ExchangeCandidate = {
+      pluginId: source.manifest.id, revision: source.revision, name: source.manifest.name, version: '2.0.0', problem: null,
+    };
+    const event: ExchangeBinding = {
+      ...optional, ...subscription, consumerId: dictionary.manifest.id, consumerName: dictionary.manifest.name,
+      consumerRevision: dictionary.revision, candidates: [eventTarget], required: true,
+    };
+    load.mockResolvedValue([required, optional, event]);
+    inspect.mockResolvedValue({
+      ...plan, steps: [{ binding: event, status: 'connect', target: eventTarget, detail: '' }, ...plan.steps],
+    });
+    await render(mobile);
+    expect(inspect).not.toHaveBeenCalled();
+    await click('检查依赖');
+    expect(inspect).toHaveBeenCalledWith({ id: base.id, revision: consumer.revision });
+    const preview = host.querySelector('section[aria-label="便签 · 插件协作"] ol')!;
+    const steps = [...preview.children].map((step) => step.textContent);
+    expect(steps).toHaveLength(3);
+    expect(steps[0]).toContain('事件来源 · 词库 · sample.words');
+    expect(steps[0]).toContain('订阅方 · 词典 · sample.dictionary');
+    expect(steps[0]).toContain('自动收到事件内容');
+    expect(steps[0]).toContain(endpoint);
+    expect(steps[1]).toContain('文本翻译');
+    expect(steps[1]).toContain('要求 ^1.2');
+    expect(steps[1]).toContain('接口 1.3.0');
+    expect(steps[2]).toContain('可选订阅未连接');
+    expect(preview.textContent).not.toContain('private.example.org');
+    expect(host.textContent).toContain('使用这些插件的其他组合');
+    await click('取消');
+    expect(host.textContent).not.toContain('确认连接 2 项');
+    expect(apply).not.toHaveBeenCalled();
+    await click('检查依赖');
+    const changed = vi.fn();
+    const stop = subscribePluginChanges(changed);
+    try {
+      let finish!: (rows: ExchangeBinding[]) => void;
+      apply.mockImplementationOnce(() => new Promise((resolve) => { finish = resolve; }));
+      await act(async () => {
+        button('确认连接 2 项').click();
+        button('确认连接 2 项').click();
+      });
+      expect(button('管理').disabled).toBe(true);
+      expect(apply).toHaveBeenCalledOnce();
+      expect(apply).toHaveBeenCalledWith({ id: base.id, revision: consumer.revision, fingerprint: plan.fingerprint });
+      expect(write).not.toHaveBeenCalled();
+      expect(changed).not.toHaveBeenCalled();
+      await act(async () => finish([bound(required), optional, {
+        ...event, selection: 'updated', pluginId: eventTarget.pluginId, revision: eventTarget.revision,
+        providerName: eventTarget.name, problem: null,
+      }]));
+      expect(changed).toHaveBeenCalledOnce();
+      expect(host.textContent).toContain('已在本机连接 2 项依赖');
+      expect(trigger('文本翻译提供方')?.textContent).toBe('词典');
+      expect(trigger('词条更新事件来源')?.textContent).toBe('词库');
+      expect(trigger('翻译完成事件来源')?.textContent).toBe('不使用');
+      expect(button('管理').disabled).toBe(false);
+    } finally {
+      stop();
+    }
+  });
+
+  it('有多个候选时指向手动选择，不自动接通可选依赖', async () => {
+    const alternative = { ...available, name: '词库', pluginId: 'sample.words', revision: 'rev-sample.words' };
+    plugins.push(installed({ ...provider.manifest, id: alternative.pluginId, name: alternative.name }));
+    const ambiguous = { ...required, candidates: [available, alternative] };
+    load.mockResolvedValue([ambiguous, optional]);
+    inspect.mockResolvedValue({ ...plan, ready: false, steps: [
+      { binding: ambiguous, status: 'ambiguous', target: null, detail: '手动选定一个提供方' }, skipped,
+    ] });
+    await render(mobile);
+    await click('检查依赖');
+    expect(host.textContent).toContain('手动选定一个提供方');
+    expect(host.textContent).toContain('还有必需项未解决');
+    expect(host.textContent).not.toContain('确认连接 ');
+    await click('前往该项');
+    expect(document.activeElement?.getAttribute('aria-label')).toBe('便签 · 文本翻译');
+    await choose('文本翻译提供方', 'sample.dictionary');
+    expect(host.textContent).not.toContain('手动选定一个提供方');
+    await click('查看待确认项');
+    expect(document.activeElement?.getAttribute('aria-label')).toBe('便签 · 文本翻译');
+    expect(inspect).toHaveBeenCalledOnce();
+    write.mockResolvedValueOnce([bound(required), optional]);
+    await click('确认选择');
+    expect(write).toHaveBeenCalledOnce();
+    expect(apply).not.toHaveBeenCalled();
+    inspect.mockResolvedValue({ ...plan, steps: [{ ...proposal, status: 'ready', binding: bound(required) }, skipped] });
+    await click('检查依赖');
+    expect(host.textContent).toContain('必需项已就绪');
+    expect(host.textContent).not.toContain('确认连接 ');
+    await click('收起检查结果');
+    expect(host.textContent).not.toContain('必需项已就绪');
+  });
+
+  it('预览后授权有变化须刷新，不自动换用新插件或重新提交', async () => {
+    inspect.mockResolvedValueOnce(plan);
+    await render(mobile);
+    await click('检查依赖');
+    apply.mockRejectedValueOnce({ kind: 'PluginConflict', message: '下游已切换账号，请核对。' });
+    await click('确认连接 1 项');
+    expect(host.textContent).toContain('下游已切换账号，请核对。');
+    expect(host.textContent).not.toContain('确认连接 1 项');
+    expect(apply).toHaveBeenCalledOnce();
+    expect(load).toHaveBeenCalledTimes(2);
+    expect(write).not.toHaveBeenCalled();
+  });
+
   it('隐藏设置不查插件，必需能力要手动选择、核对提供方并确认，冲突不可自动重试', async () => {
     await render(mobile, false);
     expect(ipc).not.toHaveBeenCalled();
@@ -394,4 +521,140 @@ it('提交后离开设置仍广播成功，不把关闭前的授权清单转给�
   } finally {
     stop();
   }
+});
+
+describe('协作依赖检查的失效与恢复', () => {
+  it.each([
+    ['unauthorized', '未授权', '需要双方授权'],
+    ['missing', '缺少插件', '还未安装提供方'],
+    ['incompatible', '版本不匹配', '需要匹配的版本'],
+    ['stale', '原选择已失效', '更换插件后请重新选择'],
+    ['cycle', '循环依赖', '互相依赖，无法使用'],
+    ['blocked', '下游未就绪', '先处理其他必需项'],
+  ] as const)('必需项 %s 时不提供确认入口，保留具体诊断', async (status, label, detail) => {
+    const binding = { ...required, candidates: status === 'missing' ? [] : [incompatible],
+      pluginId: status === 'stale' ? 'sample.old' : null };
+    load.mockResolvedValueOnce([binding, optional]);
+    inspect.mockResolvedValueOnce({ ...plan, ready: false, steps: [{ binding, status, target: null, detail }, skipped] });
+    await render(false);
+    await click('检查依赖');
+    const diagnostics = host.querySelector('ol')!;
+    expect(diagnostics.textContent).toContain(label);
+    expect(diagnostics.textContent).toContain(detail);
+    if (status === 'incompatible') expect(diagnostics.textContent).toContain('旧词典 · sample.old · 1.0.0');
+    expect(host.textContent).not.toContain('确认连接 ');
+    expect(apply).not.toHaveBeenCalled();
+  });
+
+  it('预览读取失败可重试，已就绪项保留接收方权限说明', async () => {
+    const existing = bound(required);
+    load.mockResolvedValueOnce([existing, optional]);
+    inspect.mockRejectedValueOnce({ kind: 'Other', message: '暂时无法读取本机依赖' })
+      .mockResolvedValueOnce({ ...plan, steps: [{ ...proposal, binding: existing, status: 'ready' }, skipped] });
+    await render(true);
+    await click('检查依赖');
+    expect(host.textContent).toContain('暂时无法读取本机依赖');
+    await click('检查依赖');
+    expect(host.textContent).not.toContain('暂时无法读取本机依赖');
+    expect(host.textContent).toContain('查看已选插件的授权');
+    expect(host.textContent).not.toContain('确认连接 ');
+    expect(inspect).toHaveBeenCalledTimes(2);
+    expect(apply).not.toHaveBeenCalled();
+  });
+
+  it('已主动断开的必需项不会趁另一项检查时被重新连接', async () => {
+    const disconnected = { ...required, selection: 'user-disconnected' };
+    load.mockResolvedValueOnce([disconnected, optional]);
+    inspect.mockResolvedValueOnce({ ...plan, ready: false, steps: [
+      { binding: disconnected, status: 'stale', target: null, detail: '之前已断开连接，恢复使用需手动选择。' }, skipped,
+    ] });
+    await render(true);
+    await click('检查依赖');
+    expect(host.textContent).toContain('之前已断开连接，恢复使用需手动选择');
+    expect(host.textContent).not.toContain('确认连接 ');
+    expect(host.textContent).not.toContain('原选择已失效');
+    expect(apply).not.toHaveBeenCalled();
+  });
+
+  it('可选订阅来源失效只影响该项，不连回旧订阅或阻止补齐必需项', async () => {
+    const stale = { ...bound(optional), revision: null, problem: '原订阅已失效' };
+    load.mockResolvedValueOnce([required, stale]);
+    inspect.mockResolvedValueOnce({ ...plan, steps: [
+      proposal, { binding: stale, status: 'stale', target: null, detail: '请重新选择订阅来源。' },
+    ] });
+    await render(true);
+    await click('检查依赖');
+    expect(host.textContent).toContain('请重新选择订阅来源');
+    expect(host.textContent).not.toContain('还有必需项未解决');
+    apply.mockResolvedValueOnce([bound(required), stale]);
+    await click('确认连接 1 项');
+    expect(trigger('文本翻译提供方')?.textContent).toBe('词典');
+    expect(trigger('翻译完成事件来源')?.textContent).toBe('原选择已失效');
+    expect(write).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    { ...required, selection: 'user-disconnected' },
+    { ...required, required: false },
+    bound(required),
+  ])('不展示覆盖原选择、重新接通或擅自补齐可选项的建议（%#）', async (binding) => {
+    load.mockResolvedValueOnce([binding, optional]);
+    inspect.mockResolvedValueOnce({ ...plan, steps: [{ ...proposal, binding }] });
+    await render(false);
+    await click('检查依赖');
+    expect(host.textContent).toContain('检查期间插件或选择已变化');
+    expect(host.textContent).not.toContain('确认连接 ');
+    expect(apply).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    { ...proposal, binding: { ...required, selection: 'updated' } },
+    { ...proposal, binding: { ...required, consumerRevision: 'other' } },
+    { ...proposal, target: { ...available, revision: 'other' } },
+    { ...proposal, target: null },
+  ])('预览与本机快照不符时不展示错误接收方或提交（%#）', async (step) => {
+    inspect.mockResolvedValueOnce({ ...plan, steps: [step] });
+    await render(false);
+    await click('检查依赖');
+    expect(host.textContent).toContain('检查期间插件或选择已变化');
+    expect(host.textContent).not.toContain(endpoint);
+    expect(host.textContent).not.toContain('确认连接 ');
+    expect(load).toHaveBeenCalledTimes(2);
+    expect(apply).not.toHaveBeenCalled();
+  });
+
+  it('设置页退回再进入后，晚到的检查结果不接管新页面', async () => {
+    let finish!: (value: DependencyPlan) => void;
+    inspect.mockImplementationOnce(() => new Promise((resolve) => { finish = resolve; }));
+    await render(true);
+    await click('检查依赖');
+    expect(host.textContent).toContain('正在检查本机依赖');
+    await render(true, false);
+    await render(true);
+    await act(async () => finish(plan));
+    expect(host.textContent).not.toContain('确认连接 ');
+    expect(button('检查依赖').disabled).toBe(false);
+    expect(apply).not.toHaveBeenCalled();
+  });
+
+  it('写入期间退出只通知刷新，不广播旧列表或覆盖新页面', async () => {
+    let finish!: (rows: ExchangeBinding[]) => void;
+    inspect.mockResolvedValueOnce(plan);
+    apply.mockImplementationOnce(() => new Promise((resolve) => { finish = resolve; }));
+    await render(true);
+    await click('检查依赖');
+    const changed = vi.fn();
+    const stop = subscribePluginChanges(changed);
+    try {
+      await click('确认连接 1 项');
+      await render(true, false);
+      await render(true);
+      await act(async () => finish([bound(required), optional]));
+      expect(changed).toHaveBeenCalledWith(undefined);
+      expect(host.textContent).not.toContain('已在本机连接');
+      expect(host.textContent).toContain('尚未选择提供方');
+    } finally {
+      stop();
+    }
+  });
 });

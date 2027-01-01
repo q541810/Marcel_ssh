@@ -1,5 +1,6 @@
 import Button from '@/components/ui/Button';
 import { FILES_READ, FILES_SHARE, FILES_WRITE, pluginAccountIssue, type InstalledPlugin } from '@/lib/localPlugins';
+import type { DependencyStep } from '@/lib/pluginDependencies';
 import { hasExchange, needsExchange, type ExchangeBinding } from '@/lib/pluginExchange';
 import type { PluginControls } from './PluginDialog';
 import { PluginAccessSummary } from './PluginModelDisclosure';
@@ -50,6 +51,107 @@ function ExchangeAccess({ binding, provider, consumer }: {
   );
 }
 
+const dependencyStatus: Record<DependencyStep['status'], string> = {
+  ready: '已选择', connect: '待连接', optional: '按需选择', unauthorized: '未授权',
+  ambiguous: '需手动选择', missing: '缺少插件', incompatible: '版本不匹配',
+  stale: '原选择已失效', cycle: '循环依赖', blocked: '下游未就绪',
+};
+
+function DependencyRow({ step, exchange, withSummary, disabled }: {
+  step: DependencyStep;
+} & Pick<Props, 'exchange' | 'withSummary' | 'disabled'>) {
+  const { binding, status, target, detail } = step;
+  const { consumerName, consumerId, name, version, id, kind, required, candidates } = binding;
+  const consumer = exchange.installed.get(consumerId);
+  const provider = target && exchange.installed.get(target.pluginId);
+  const proposed = status === 'connect';
+  const linked = status === 'ready';
+  const access = consumer && provider && (linked || proposed) && (
+    <ExchangeAccess binding={binding} provider={withSummary(provider)} consumer={withSummary(consumer)} />
+  );
+  return (
+    <li className="space-y-1.5 py-2">
+      <div className="flex flex-wrap items-baseline justify-between gap-x-2 gap-y-1">
+        <p className="min-w-0 font-medium text-fg">
+          <bdi>{consumerName}</bdi> · {kind === 'event' ? '订阅' : '调用'} · <bdi>{name}</bdi>
+        </p>
+        <span className={proposed ? 'text-indigo-500' : required && !linked ? 'text-amber-500' : ''}>
+          {required ? '必需' : '可选'} · {status === 'stale' && !binding.pluginId ? '已断开' : dependencyStatus[status]}
+        </span>
+      </div>
+      <p><bdi>{id}</bdi> · 要求 <bdi>{version}</bdi>
+        {target && <> · <bdi>{target.name}</bdi> · 接口 <bdi>{target.version}</bdi></>}
+      </p>
+      {detail && <p>{detail}</p>}
+      {proposed ? access : linked ? (
+        <details>
+          <summary className="cursor-pointer py-1 focus-ring">查看已选插件的授权</summary>
+          {access}
+        </details>
+      ) : (
+        <>
+          {candidates.length > 0 && status !== 'optional' && (
+            <ul>
+              {candidates.map((item) => (
+                <li key={item.pluginId}>
+                  <bdi>{item.name}</bdi> · <bdi>{item.pluginId}</bdi> · {item.version}
+                  {item.problem && <> · {item.problem}</>}
+                </li>
+              ))}
+            </ul>
+          )}
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <bdi>{consumerId}</bdi>
+            <Button variant="secondary" size="sm" className="hit-area" disabled={disabled}
+              aria-label={`前往${consumerName}的${name}设置`} onClick={() => exchange.focusChoice(binding)}>
+              前往该项
+            </Button>
+          </div>
+        </>
+      )}
+    </li>
+  );
+}
+
+function DependencyReview(props: Props) {
+  const { plugin, exchange, disabled } = props;
+  const { plan, additions, feedback, busy } = exchange;
+  const actionable = plan?.ready && additions > 0;
+  return (
+    <>
+      {plan && (
+        <div className="rounded-lg bg-surface-raised p-3">
+          <p role="status" className="font-medium text-fg">
+            {!plan.ready ? '还有必需项未解决，暂时不能一起连接。'
+              : !additions ? '必需项已就绪。'
+                : `可按下列顺序补齐 ${additions} 项必需连接。`}
+          </p>
+          <p className="mt-1">只补齐唯一匹配的必需项，保留已有选择。可选项由你手动连接。</p>
+          <ol className="mt-1 divide-y divide-edge-subtle">
+            {plan.steps.map((step) => <DependencyRow key={exchangeKey(step.binding)} {...props} step={step} />)}
+          </ol>
+          {actionable && (
+            <p>请核对收发双方、账号和联网地址。连接也会影响本机使用这些插件的其他组合。</p>
+          )}
+          <div className="flex flex-wrap justify-end gap-2 pt-2">
+            <Button variant="secondary" size="sm" className="hit-area" disabled={disabled}
+              onClick={exchange.dismiss}>{actionable ? '取消' : '收起检查结果'}</Button>
+            {actionable && (
+              <Button size="sm" className="hit-area" disabled={disabled} loading={busy}
+                onClick={() => exchange.apply(plugin)}>确认连接 {additions} 项</Button>
+            )}
+          </div>
+        </div>
+      )}
+      {busy ? <p role="status">{plan ? '正在保存选择…' : '正在检查本机依赖…'}</p> : feedback && (
+        <p role={feedback.error ? 'alert' : 'status'} className={feedback.error ? 'text-red-500' : ''}>
+          {feedback.message}
+        </p>
+      )}
+    </>
+  );
+}
+
 function ExchangeRow({ binding, plugin, exchange, Picker, disabled, withSummary }: Props & {
   binding: ExchangeBinding;
 }) {
@@ -86,7 +188,9 @@ function ExchangeRow({ binding, plugin, exchange, Picker, disabled, withSummary 
   const feedback = last && exchange.feedback;
   const available = candidates.some((candidate) => !candidate.problem);
   return (
-    <div className="min-w-0 space-y-1.5 text-meta text-fg-secondary">
+    <div className="min-w-0 space-y-1.5 rounded-lg text-meta text-fg-secondary focus-ring"
+      tabIndex={-1} role="group" aria-label={binding.consumerName + ' · ' + name}
+      ref={(node) => exchange.registerChoice(binding, node)}>
       <div className="flex flex-wrap items-center gap-x-3 gap-y-1.5">
         <div className="min-w-0 flex-1 basis-40">
           <span className="font-medium text-fg">{event ? '订阅' : '调用'} · <bdi>{name}</bdi></span>
@@ -185,6 +289,9 @@ export function PluginExchangePicker(props: Props) {
   const active = plugin.enabled && !plugin.problem && !plugin.needsRegrant && !!plugin.services;
   const showInputs = active && needsExchange(services);
   const rows = exchange.rows?.filter((row) => row.consumerId === manifest.id);
+  const canCheck = showInputs && !exchange.error && !!rows?.length;
+  const reviewing = exchange.last === manifest.id;
+  const draft = exchange.draft;
   const offers = [
     ...services.provides?.map((item) => ({ ...item, event: false })) ?? [],
     ...services.publishes?.map((item) => ({ ...item, event: true })) ?? [],
@@ -192,7 +299,21 @@ export function PluginExchangePicker(props: Props) {
   return (
     <section aria-label={manifest.name + ' · 插件协作'}
       className="min-w-0 basis-full space-y-2.5 rounded-lg bg-fill-soft p-3 text-meta text-fg-secondary wrap-anywhere">
-      <p><span className="font-medium text-fg">插件协作</span> · {active ? '仅在本机生效' : '启用并授权后可用'}</p>
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <p><span className="font-medium text-fg">插件协作</span> · {active ? '仅在本机生效' : '启用并授权后可用'}</p>
+        {canCheck && (draft ? (
+          <Button size="sm" variant="ghost" className="hit-area" disabled={disabled}
+            onClick={() => exchange.focusChoice(draft.row)}>查看待确认项</Button>
+        ) : (
+          <Button size="sm" variant="secondary" className="hit-area" disabled={disabled}
+            aria-label={(reviewing && exchange.plan ? '重新检查' : '检查依赖') + ' · ' + manifest.name}
+            loading={reviewing && exchange.busy && !exchange.plan}
+            onClick={() => exchange.check(plugin)}>
+            {reviewing && exchange.plan ? '重新检查' : '检查依赖'}
+          </Button>
+        ))}
+      </div>
+      {canCheck && reviewing && <DependencyReview {...props} />}
       {offers.map((item) => {
         const key = (item.event ? 'publish:' : 'provide:') + item.id;
         const authorized = active && grants.includes(key);

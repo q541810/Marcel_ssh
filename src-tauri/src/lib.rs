@@ -1205,6 +1205,8 @@ pub fn run() {
             commands::plugin_invocation::plugin_service_reply,
             commands::plugin_service_web::plugin_service_web_target,
             commands::plugin_service_web::plugin_service_web_run,
+            commands::plugin_dependencies::plugin_dependency_plan,
+            commands::plugin_dependencies::plugin_dependency_apply,
             commands::plugin_file_services::plugin_file_service,
             commands::plugin_file_services::plugin_check_file_service,
             commands::plugin_activity::plugin_task_order,

@@ -44,7 +44,9 @@ pub(crate) use diagnostics::Outcome as PluginRunOutcome;
 pub use diagnostics::PluginDiagnostics;
 pub use discovery::capability_catalog;
 pub(crate) use dispatch::ExchangeReceipt;
-pub use exchange::{ExchangeBinding, ExchangeCandidate, ExchangeChange, ExchangeKind};
+pub use exchange::{
+    DependencyPlan, ExchangeBinding, ExchangeCandidate, ExchangeChange, ExchangeKind,
+};
 pub use extensions::{
     ExtensionCall, ExtensionContext, ExtensionOutput, ExtensionTarget, FilePicker, Progress,
 };

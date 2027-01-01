@@ -5,6 +5,9 @@ use crate::plugins::{Change, ServiceChange};
 use serde_json::{json, Value};
 use ExchangeKind::{Capability, Event};
 
+#[path = "plan_tests.rs"]
+mod plan_tests;
+
 const EXPORTS: &[&str] = &["provide:demo.transform", "publish:demo.transformed"];
 const IMPORTS: &[&str] = &["require:demo.transform", "subscribe:demo.transformed"];
 
