@@ -4,14 +4,15 @@ import Button from '@/components/ui/Button';
 import { parseAppError } from '@/lib/errors';
 import { hasExchange } from '@/lib/pluginExchange';
 import { canParticipate } from '@/lib/pluginProfiles';
-import { runtimeLabel } from '@/lib/pluginRuntime';
 import { uiPermission } from '@/lib/pluginUi';
 import {
   activePluginAccount,
   canConfigureServices,
   changePlugin,
   configurePlugin,
+  engineTextAccess,
   grantedRoutes,
+  hasTaskEngine,
   installPlugin,
   isModelPluginEnabled,
   listPlugins,
@@ -26,7 +27,7 @@ import {
   type EnabledModelPlugin,
   type InstalledPlugin,
   type PluginChange,
-  type PluginManifest,
+  type PluginImportTarget,
   type PluginPreview,
   type ServiceChange,
 } from '@/lib/localPlugins';
@@ -34,7 +35,9 @@ import { ModelEndpoint, PluginModelChanges, RouteDisclosure } from './PluginMode
 import { PluginCatalogActions, PluginCatalogReview } from './PluginCatalog';
 import { usePluginCatalog } from './usePluginCatalog';
 import { PluginPermissions } from './PluginPermissions';
-import { pluginHostPermissions, pluginUiPermissions, uiPlatforms, uiPosition } from './pluginUiPermissions';
+import { PluginImportDialog } from './PluginImportDialog';
+import { PluginIdentity } from './PluginIdentity';
+import { pluginHostPermissions, pluginUiPermissions, uiPosition } from './pluginUiPermissions';
 import { PluginRunForm } from './PluginRunForm';
 import { PluginRuntimeDialog } from './PluginRuntimeDialog';
 import { PluginServices } from './PluginServices';
@@ -59,10 +62,11 @@ export interface PluginControls {
 }
 
 type ManagementView =
-  | { kind: 'install'; path: string; preview: PluginPreview }
+  | { kind: 'install'; path: string; preview: PluginPreview; importer?: PluginImportTarget }
   | { kind: 'manage' | 'services'; plugin: InstalledPlugin };
 
 export type PluginView = ManagementView | { kind: 'run'; plugin: InstalledPlugin }
+  | { kind: 'import'; plugin: InstalledPlugin }
   | { kind: 'runtime'; plugin: InstalledPlugin; incomplete: boolean };
 
 interface DialogProps extends PluginControls {
@@ -71,7 +75,7 @@ interface DialogProps extends PluginControls {
   open: boolean;
   keepAlive: boolean;
   onClose: (ran?: boolean) => void;
-  onReplace: (path: string, preview: PluginPreview) => void;
+  onReplace: (path: string, preview: PluginPreview, importer?: PluginImportTarget) => void;
   onServiceChange: (before: InstalledPlugin, next: InstalledPlugin) => void;
   onChanged: (id: string, next: InstalledPlugin | null, message: string) => void;
   onConflict: (message: string) => void;
@@ -93,30 +97,6 @@ const successLabels = {
   remove: '已卸载',
   rollback: '已回退并启用',
 };
-
-function Identity({ manifest, digest }: { manifest: PluginManifest; digest?: string }) {
-  return (
-    <div className="space-y-1">
-      <h3 className="text-title text-fg">{manifest.name}</h3>
-      <p className="text-meta text-fg-secondary">{manifest.id} · {manifest.version}</p>
-      {manifest.description && <p className="text-body text-fg-secondary">{manifest.description}</p>}
-      <details className="pt-1 text-meta text-fg-secondary">
-        <summary className="cursor-pointer py-1 focus-ring">查看操作、兼容范围和文件摘要</summary>
-        {manifest.actions.length > 0 && (
-          <p>可用操作 {pluginActionOptions(manifest).map(({ label }) => label).join('、')}</p>
-        )}
-        <p>适用平台 {uiPlatforms(manifest.platforms)}</p>
-        <p>插件接口 {manifest.api} · {runtimeLabel(manifest.runtime)}</p>
-        {manifest.app && <p>应用版本 {manifest.app}</p>}
-        {(digest || manifest.moduleSha256) && (
-          <p className="mt-1 select-text font-mono">
-            {digest ? '插件包' : '模块'} SHA-256<br />{digest ?? manifest.moduleSha256}
-          </p>
-        )}
-      </details>
-    </div>
-  );
-}
 
 type KeyMode = 'setKey' | 'clearKey';
 
@@ -294,6 +274,9 @@ function PluginRunDialog({
 }
 
 export function PluginDialog(props: DialogProps) {
+  if (props.view.kind === 'import') {
+    return <PluginImportDialog {...props} plugin={props.view.plugin} />;
+  }
   if (props.view.kind === 'runtime') {
     return <PluginRuntimeDialog {...props} plugin={props.view.plugin} incomplete={props.view.incomplete} />;
   }
@@ -359,7 +342,12 @@ function PluginEditor({
   const canGrant = (key: string) => key.startsWith('ui:') ? ui.get(key)?.supported === true
     : (!key.startsWith('host:') && !key.startsWith('state:')) || host.get(key)?.supported === true;
   const missingRequiredUi = manifest.permissions.required.some((key) => !canGrant(key));
-  const grants = (rollback ? previousDraft : draft).filter(canGrant);
+  const missingRequiredEngine = manifest.permissions.required.some((id) => engineTextAccess.has(id)) &&
+    !hasTaskEngine(manifest, manifest.permissions.required);
+  const missingRequired = missingRequiredUi || missingRequiredEngine;
+  const chosen = rollback ? previousDraft : draft;
+  const engine = hasTaskEngine(manifest, chosen);
+  const grants = chosen.filter((id) => canGrant(id) && (engine || !engineTextAccess.has(id)));
   // 原包保存权限会保留账号。已有凭据可发送到新的服务时，单独列出新增的接收方。
   const addedRoutes = current && hasAccounts ? grantedRoutes(manifest, grants)
     .filter((route) => route.useAccount && !current.grants.includes(routePermission(route))) : [];
@@ -367,7 +355,7 @@ function PluginEditor({
   const oldUi = current?.manifest.ui?.filter(({ id }) => current.grants.includes(uiPermission(id)));
   const downgrade = view.kind === 'install' && view.preview.downgrade;
   const submit = (change: PluginChange | 'install') => {
-    if (missingRequiredUi && change !== 'disable' && change !== 'remove') return;
+    if (missingRequired && change !== 'disable' && change !== 'remove') return;
     const selected = change === 'disable' || change === 'remove' ? [] : grants;
     if (change === 'permissions' && managing && addedRoutes.length) {
       request.clear();
@@ -384,7 +372,7 @@ function PluginEditor({
       onChanged(manifest.id, next, `${manifest.name} ${manifest.version} ${label}`);
     if (change === 'install') {
       if (view.kind === 'install') {
-        void request.run((id) => installPlugin(view.path, view.preview, selected, id), done);
+        void request.run((id) => installPlugin(view.path, view.preview, selected, id, view.importer), done);
       }
     } else if (current) {
       void request.run((id) => changePlugin(current, change, selected, id), done);
@@ -603,7 +591,7 @@ function PluginEditor({
             </>
           ) : (
             <>
-              <Identity manifest={manifest} digest={digest} />
+              <PluginIdentity manifest={manifest} digest={digest} />
               {!!current?.manifest.services?.jobs?.length && (
                 <p className="text-meta text-amber-500">
                   保存权限、停用或更换插件包都会停止并清除原有长任务和进度。
@@ -620,6 +608,10 @@ function PluginEditor({
                       </p>
                     )}
                     {current && <PluginModelChanges previous={current.manifest} next={manifest} />}
+                    {current?.manifest.imported && manifest.imported &&
+                      current.manifest.imported.adapterVersion !== manifest.imported.adapterVersion && (
+                        <p>转换插件版本 {current.manifest.imported.adapterVersion} → {manifest.imported.adapterVersion}</p>
+                    )}
                     {!!oldUi?.length && (
                       <p>
                         当前授权的界面扩展将关闭，本次仅启用下方确认的项目。
@@ -682,6 +674,11 @@ function PluginEditor({
               {canConfigure && missingRequiredUi && (
                 <p role="alert" className="text-meta text-red-500">
                   本机不支持这个版本必需的界面扩展，请选择兼容的插件版本。
+                </p>
+              )}
+              {canConfigure && missingRequiredEngine && (
+                <p role="alert" className="text-meta text-red-500">
+                  此版本要求任务引擎读取正文，却未将「接管任务流程」列为必需权限。请选择兼容的插件版本。
                 </p>
               )}
               {managing && keyPlugin && (
@@ -776,7 +773,7 @@ function PluginEditor({
                 {canConfigure && (!editing || changed) && (
                   <Button
                     className="hit-area"
-                    disabled={missingRequiredUi}
+                    disabled={missingRequired}
                     onClick={() => submit(rollback ? 'rollback' : mode === 'install' ? 'install' : editing ? 'permissions' : 'enable')}
                   >
                     {primary}

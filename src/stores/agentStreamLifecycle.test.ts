@@ -126,6 +126,40 @@ describe('agentStreamLifecycle', () => {
       await attachStreamListener('task-1', 'conv-1', 'loading-1');
     }
 
+    it('引擎获准继续后另开气泡，两次回复各自关联原记录，普通续写保持原气泡', async () => {
+      await runningTask();
+      const stream = 'agent://stream/task-1';
+      const save = (dbId: string) => emit(stream, {
+        type: 'messageSaved', conversationId: 'conv-1', role: 'assistant', dbId,
+      });
+      emit(stream, { type: 'textDelta', text: '首次' });
+      emit(stream, { type: 'pluginEngineContinued', conversationId: 'another' });
+      emit(stream, { type: 'textDelta', text: '回答' });
+      save('answer-1');
+      emit(stream, { type: 'pluginEngineContinued', conversationId: 'conv-1' });
+      expect(useTaskStore.getState().tasks['task-1'].status).toBe('executing');
+      expect(bus.has(stream)).toBe(true);
+      emit(stream, { type: 'textDelta', text: '复核结论' });
+      save('answer-2');
+      emit(stream, { type: 'done' });
+      const replies = useConversationStore.getState().messages['conv-1'].filter(m => m.role === 'assistant');
+      expect(replies.map(m => [m.content, m.dbId])).toEqual([
+        ['首次回答', 'answer-1'], ['复核结论', 'answer-2'],
+      ]);
+    });
+
+    it('引擎续跑中途停止仍保留上一条完整答复', async () => {
+      await runningTask();
+      const stream = 'agent://stream/task-1';
+      emit(stream, { type: 'textDelta', text: '已完成' });
+      emit(stream, { type: 'pluginEngineContinued', conversationId: 'conv-1' });
+      emit(stream, { type: 'textDelta', text: '未完成的工作' });
+      emit(stream, { type: 'cancelled' });
+      expect(useTaskStore.getState().tasks['task-1'].status).toBe('cancelled');
+      expect(useConversationStore.getState().messages['conv-1'][1].content).toBe('已完成');
+      expect(bus.has(stream)).toBe(false);
+    });
+
     it('停止请求失败后仍能看到运行状态、继续接收输出并重新停止', async () => {
       await runningTask();
       agentStopTask.mockRejectedValueOnce({ kind: 'Agent', message: '停止请求未送达' });

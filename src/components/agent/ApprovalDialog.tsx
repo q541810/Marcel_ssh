@@ -8,7 +8,7 @@ import { ApprovalWhy } from './ApprovalWhy';
 import { ApprovalTarget } from './ApprovalTarget';
 import { ApprovalOrigin } from './ApprovalOrigin';
 import { PluginApproval } from './PluginApproval';
-import { routeApproval } from './pluginApprovalLabels';
+import { workflowConfirmation } from './pluginApprovalLabels';
 import { ApprovalRejectButton } from './ApprovalRejectButton';
 import { cleanExecuteCommandArgs, omitShownHost } from './argumentFormat';
 import {
@@ -61,8 +61,8 @@ export default function ApprovalDialog({
   const [reason, setReason] = useState('');
   const mountedAtRef = useRef<number>(Date.now());
   const reasonInputRef = useRef<HTMLInputElement | null>(null);
-  const route = routeApproval(toolCall);
-  const switchingModel = route !== undefined;
+  const confirmation = workflowConfirmation(toolCall);
+  const explicitConfirmation = confirmation !== undefined;
   useEffect(() => {
     mountedAtRef.current = Date.now();
     // 队首换成下一条时理由必须清空 —— 理由是给「那条命令」的，留在框里就会
@@ -103,8 +103,8 @@ export default function ApprovalDialog({
         return;
       }
       if (e.key === 'Enter') {
-        // 跨服务发送对话必须明确选择切换按钮。保留焦点按钮自己的键盘操作。
-        if (switchingModel) return;
+        // 跨服务切换和追加模型调用必须明确选择按钮。保留焦点按钮自己的键盘操作。
+        if (explicitConfirmation) return;
         if (Date.now() - mountedAtRef.current < 300) {
           e.preventDefault();
           return;
@@ -116,7 +116,7 @@ export default function ApprovalDialog({
         dismiss();
       }
     },
-    [open, onApprove, dismiss, switchingModel],
+    [open, onApprove, dismiss, explicitConfirmation],
   );
 
   useEffect(() => {
@@ -372,12 +372,12 @@ export default function ApprovalDialog({
             <Button
               variant="primary"
               onClick={onApprove}
-              disabled={route === null}
-              aria-keyshortcuts={switchingModel ? undefined : 'Enter'}
-              title={switchingModel ? undefined : '批准（Enter）'}
-              className={switchingModel ? undefined : "after:content-['⏎'] after:text-caption after:opacity-60"}
+              disabled={confirmation?.disabled}
+              aria-keyshortcuts={explicitConfirmation ? undefined : 'Enter'}
+              title={explicitConfirmation ? undefined : '批准（Enter）'}
+              className={explicitConfirmation ? undefined : "after:content-['⏎'] after:text-caption after:opacity-60"}
             >
-              {switchingModel ? '同意切换' : '批准'}
+              {confirmation?.label ?? '批准'}
             </Button>
           </div>
         </div>

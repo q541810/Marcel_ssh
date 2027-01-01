@@ -11,11 +11,18 @@ interface ExchangeOutput extends ExchangeDeclaration {
   parameters?: Record<string, unknown>;
 }
 
+export type EventDispatch = 'collect' | 'first';
+
+interface EventDeclaration extends ExchangeDeclaration {
+  /** 省略时为原有的单向事件，不能读取接收方的结果。 */
+  dispatch?: EventDispatch;
+}
+
 export interface ExchangeServices {
   provides?: (ExchangeOutput & { op: number; returns?: Record<string, unknown> })[];
   requires?: ExchangeDeclaration[];
-  publishes?: ExchangeOutput[];
-  subscribes?: (ExchangeDeclaration & { op: number })[];
+  publishes?: (EventDeclaration & ExchangeOutput & { returns?: Record<string, unknown> })[];
+  subscribes?: (EventDeclaration & { op: number })[];
 }
 
 export type ExchangeKind = 'capability' | 'event';
@@ -40,6 +47,7 @@ interface ExchangeChange {
 }
 
 export interface ExchangeBinding extends ExchangeChange {
+  dispatch?: EventDispatch;
   consumerName: string;
   name: string;
   version: string;
@@ -62,6 +70,33 @@ export function hasExchange(services?: ExchangeServices | null) {
 
 export function canShareFiles(services: ExchangeServices) {
   return !!(services.requires?.length || services.publishes?.length);
+}
+
+export const dispatchModes = {
+  collect: { label: '收集全部结果', detail: '按处理方的插件标识顺序逐个调用，收集每一份结果。' },
+  first: { label: '取首个有效结果', detail: '按处理方的插件标识顺序逐个调用，收到首个非空结果后停止。' },
+} as const;
+
+/** 发布和响应扩展点会交换结果，不能沿用同名的单向事件权限。 */
+export function publishedPermission(item: EventDeclaration) {
+  return (item.dispatch ? 'point:' : 'publish:') + item.id;
+}
+
+export function subscribedPermission(item: EventDeclaration) {
+  return (item.dispatch ? 'respond:' : 'subscribe:') + item.id;
+}
+
+/** 与宿主一致，只有授权和声明都匹配时才能加入组合或转发数据。 */
+export function exchangeAccess(services: ExchangeServices | null | undefined, grants: string[]) {
+  const publishes = services?.publishes?.filter((item) => grants.includes(publishedPermission(item))) ?? [];
+  const subscribes = services?.subscribes?.filter((item) => grants.includes(subscribedPermission(item))) ?? [];
+  const forward = publishes.length > 0 || !!services?.requires?.some(({ id }) => grants.includes('require:' + id));
+  const receive = subscribes.length > 0 || !!services?.provides?.some(({ id }) => grants.includes('provide:' + id));
+  return {
+    forward, any: forward || receive,
+    point: publishes.some((item) => item.dispatch),
+    respond: subscribes.some((item) => item.dispatch),
+  };
 }
 
 export const listPluginExchange = () => invoke<ExchangeBinding[]>('plugin_exchange_list');

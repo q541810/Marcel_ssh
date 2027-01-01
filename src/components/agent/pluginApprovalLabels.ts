@@ -28,3 +28,21 @@ export function routeApproval(toolCall: ToolCallInfo) {
   if (phase === 'retry' && (status === 429 || status === 503)) return { from, to, status };
   return null;
 }
+
+export function continuationApproval(toolCall: ToolCallInfo) {
+  if (!isWorkflowApproval(toolCall.name, toolCall.metadata) || toolCall.metadata.action !== 'continueTask') {
+    return undefined;
+  }
+  const reason = toolCall.arguments?.reason;
+  return typeof reason === 'string' && singleLine(reason.replace(/[\r\n\t]/g, ' '))
+    ? { reason } : null;
+}
+
+/** 明确告知会产生新请求的操作。两端都要核实依据，不能用全局回车快捷批准。 */
+export function workflowConfirmation(toolCall: ToolCallInfo) {
+  const route = routeApproval(toolCall);
+  if (route !== undefined) return { label: '同意切换', disabled: route === null };
+  const continuation = continuationApproval(toolCall);
+  if (continuation !== undefined) return { label: '同意继续', disabled: continuation === null };
+  return undefined;
+}

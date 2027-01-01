@@ -1,6 +1,9 @@
 import type { ReactNode } from 'react';
 import Toggle from '@/components/ui/Toggle';
-import { canShareFiles, hasExchange } from '@/lib/pluginExchange';
+import {
+  canShareFiles, dispatchModes, hasExchange, publishedPermission, subscribedPermission,
+  type ExchangeDeclaration, type EventDispatch,
+} from '@/lib/pluginExchange';
 import { CATALOG_PUBLISH } from '@/lib/pluginCatalog';
 import { routeCanSend, routeMayWrite } from '@/lib/pluginNetwork';
 import { serviceLabels, type ServiceOperation } from '@/lib/pluginServices';
@@ -10,11 +13,16 @@ import { formatPluginShortcut } from '@/lib/pluginUiShortcuts';
 import {
   ACCOUNT_USE,
   ACCOUNT_QUOTA,
+  AGENT_ENGINE_PERMISSION,
   automationPermission,
+  engineTextAccess,
   FILES_READ,
   FILES_SHARE,
   FILES_WRITE,
+  hasTaskEngine,
   hookPermission,
+  importerFileTypes,
+  importerPermission,
   jobPermission,
   jobWaitDescription,
   MODEL_PROVIDER_PERMISSION,
@@ -83,6 +91,10 @@ const hooks: Record<HookEvent, [string, string]> = {
   toolPolicy: [profileHookLabels.toolPolicy, '只可为支持的本机只读查询设置超时和重试。不能借此重跑命令、写入或计费操作。'],
   toolOutput: [profileHookLabels.toolOutput, '可读取下列工具允许分享的文字，改写交给模型的内容。原始记录保留。'],
   agentTeam: [profileHookLabels.agentTeam, '可安排多个角色按优先级执行子任务。每项都要你确认，使用模型或工具可能产生费用。'],
+  agentEngine: [profileHookLabels.agentEngine, '能看到工具名、执行状态和回复字数，读取正文需另行授权。可保留任务状态、补充资料、决定下一步或结束。调用工具、委派和答复后继续须确认，可能产生额外费用。每个组合只能选一个任务引擎。'],
+  historyView: [profileHookLabels.historyView, '可读取已完成旧轮次中用户和助手的可见正文，按轮次重排、摘要或省略。只影响本次请求，原记录保留。'],
+  contextAssembly: [profileHookLabels.contextAssembly, '可读取上下文窗口大小、分组、类型、编号和估算长度，不读取正文。能调整本次请求中历史、摘要和参考资料的位置，插入参考文字。'],
+  toolRegistry: [profileHookLabels.toolRegistry, '可读取模式、轮次、工具名称和调用顺序，缩减可用工具、分批安排执行顺序。子任务继承限制，原有审批仍有效。'],
 };
 
 const serviceAccess: Record<ServiceOperation, string> = {
@@ -116,6 +128,7 @@ function dependency(id: string, dynamicPermissions?: string[]) {
   if (dynamicPermissions?.includes(id)) return { id: CATALOG_PUBLISH, label: '更新动态能力' };
   if (id.startsWith('job:')) return { id: STORAGE_LOCAL, label: '在本机保存和读取数据' };
   if (id === FILES_SHARE) return { id: FILES_READ, label: '读取文件' };
+  if (engineTextAccess.has(id)) return { id: AGENT_ENGINE_PERMISSION, label: '对话组合 · ' + profileHookLabels.agentEngine };
   if (memoryAccess.has(id)) return { id: providerPermission('memory'), label: '提供服务 · 长期记忆' };
   return null;
 }
@@ -123,19 +136,27 @@ function dependency(id: string, dynamicPermissions?: string[]) {
 function exchangePermission(manifest: PluginManifest, id: string) {
   const services = manifest.services;
   if (!services) return null;
-  const entries = [
-    [services.provides, 'provide', '提供能力', '其他插件可在你选择后交给本插件处理数据，并取得返回结果。'],
-    [services.requires, 'require', '调用能力', '你选择提供方后，本插件可将输入交给对方处理。'],
-    [services.publishes, 'publish', '发布事件', '本插件可自动把事件内容交给你选择的订阅插件。'],
-    [services.subscribes, 'subscribe', '订阅事件', '你选择事件来源后，本插件可自动收到事件内容并运行。'],
-  ] as const;
-  for (const [items, prefix, action, detail] of entries) {
-    const item = items?.find((entry) => prefix + ':' + entry.id === id);
-    if (item) return {
-      label: `${action} · ${item.name} · ${item.id}`,
-      detail: <p className="text-meta text-fg-secondary">接口版本 <bdi>{item.version}</bdi>。{detail}</p>,
-    };
-  }
+  const info = (item: ExchangeDeclaration & { dispatch?: EventDispatch }, action: string, detail: string) => ({
+    label: `${action} · ${item.name} · ${item.id}`,
+    detail: (
+      <p className="text-meta text-fg-secondary">
+        接口版本 <bdi>{item.version}</bdi>。{detail}
+        {item.dispatch && dispatchModes[item.dispatch].detail}
+      </p>
+    ),
+  });
+  const provided = services.provides?.find((item) => 'provide:' + item.id === id);
+  if (provided) return info(provided, '提供能力', '其他插件可在你选择后交给本插件处理数据，并取得返回结果。');
+  const required = services.requires?.find((item) => 'require:' + item.id === id);
+  if (required) return info(required, '调用能力', '你选择提供方后，本插件可将输入交给对方处理。');
+  const sent = services.publishes?.find((item) => publishedPermission(item) === id);
+  if (sent) return sent.dispatch
+    ? info(sent, '开放扩展点', '本插件可把输入发给已连接的处理方，并收到处理结果。')
+    : info(sent, '发布事件', '本插件可自动把事件内容交给你选择的订阅插件。');
+  const received = services.subscribes?.find((item) => subscribedPermission(item) === id);
+  if (received) return received.dispatch
+    ? info(received, '响应扩展点', '本插件可自动处理你选定的发起方传来的输入，结果会交回发起方。')
+    : info(received, '订阅事件', '你选择事件来源后，本插件可自动收到事件内容并运行。');
   return null;
 }
 
@@ -146,6 +167,31 @@ function permissionInfo(manifest: PluginManifest, id: string) {
   }
   const { services } = manifest;
   if (!services) return null;
+  const engine = engineTextAccess.get(id);
+  if (engine) {
+    const { required, optional } = manifest.permissions;
+    if (!hasTaskEngine(manifest, required.includes(id) ? required : [...required, ...optional])) return null;
+    return {
+      label: '任务引擎 · ' + engine[0],
+      detail: (
+        <p className="text-meta text-fg-secondary">
+          {engine[1]}仅交给当前组合选用的本插件。正文可能含敏感信息，插件可将其转交给已授权的服务。
+        </p>
+      ),
+    };
+  }
+  if (id.startsWith('importer:')) {
+    const format = services.importers?.find((item) => importerPermission(item) === id);
+    if (!format) return null;
+    return {
+      label: `兼容导入 · ${format.name} · ${format.id}`,
+      detail: (
+        <p className="text-meta text-fg-secondary">
+          {importerFileTypes(format)}。你选择文件后，此插件可在本机读取并转换它。安装前还需单独核对新插件的权限。
+        </p>
+      ),
+    };
+  }
   if (id === OUTPUT_SHARE && services.shareOutput === true && services.tools?.length) return {
     label: '向处理插件分享工具文字',
     detail: (
@@ -257,7 +303,7 @@ function permissionInfo(manifest: PluginManifest, id: string) {
       label: '向协作插件转交文件',
       detail: (
         <p className="text-meta text-fg-secondary">
-          可将本次调用中的文件交给你选择的提供方或事件订阅者。对方可能把内容上传到其获准访问的服务。
+          可将本次调用中的文件交给已连接的服务提供方、事件订阅方或扩展点处理方。对方可能把内容上传到其获准访问的服务。
         </p>
       ),
     };
@@ -386,10 +432,12 @@ export function PluginPermissions({
         <p className="text-meta text-fg-secondary">
           {manifest.services.hooks.some(({ event }) => event in profileHookLabels) &&
             '标有「对话组合」的权限还需把插件加入组合，并在对话中选用才会生效。'}
+          {hasTaskEngine(manifest, [...required, ...optional]) && [...required, ...optional].some((id) => engineTextAccess.has(id)) &&
+            '任务引擎的正文权限不包含内部推理、原始工具输出和附件。'}
           {manifest.services.hooks.some(({ event }) => !(event in profileHookLabels)) &&
             '标有「自动运行」的事件会在已启用该插件的 Agent 主任务中自动触发，无需逐次确认。'}
           {manifest.services.hooks.some(({ event }) => [
-            'userMessage', 'beforeModel', 'conversationEnd', 'historyText', 'requestTransform', 'replyTransform', 'replyStream',
+            'userMessage', 'beforeModel', 'conversationEnd', 'historyText', 'historyView', 'requestTransform', 'replyTransform', 'replyStream',
           ].includes(event)) &&
             '消息正文可能包含你粘贴的敏感信息。'}
           {!!manifest.services.routes.length && '事件内容可能发送给已授权的服务。'}

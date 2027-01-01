@@ -19,6 +19,10 @@ export function runtimeLabel(runtime: string) {
   return runtime === 'ui' ? '纯界面' : runtime === 'javascript' ? 'JavaScript' : runtime;
 }
 
+export function runtimeFeatureLabel(key: string) {
+  return key === 'js.compat' ? 'JavaScript 兼容接口（js.compat）' : key;
+}
+
 export interface PluginDiagnostics {
   compatible: boolean;
   issue: string | null;
@@ -27,6 +31,7 @@ export interface PluginDiagnostics {
     appVersion: string;
     platform: string;
     runtimes: string[];
+    runtimeFeatures?: string[];
     permissions: string[];
     providers: string[];
     hooks: string[];

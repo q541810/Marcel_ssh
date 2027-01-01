@@ -709,6 +709,7 @@ export function isPluginApproval(toolName: string, metadata?: Record<string, unk
 
 export const workflowApprovalTitles = {
   resume: '恢复任务',
+  continueTask: '申请继续任务',
   subtask: '申请子任务',
   tool: '申请调用工具',
   routeModel: '确认切换本次对话模型',

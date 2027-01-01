@@ -1,10 +1,10 @@
 import { invoke } from '@tauri-apps/api/core';
 import { findChannel, findModel, isPluginChannel } from './llmRegistry';
 import {
-  canProvide, hookPermission, profileProviderLabels, providerLabels, toolPermission,
+  canProvide, hasTaskEngine, hookPermission, profileProviderLabels, providerLabels, toolPermission,
   type InstalledPlugin, type ProviderKind,
 } from './localPlugins';
-import { hasExchange, type ExchangeBinding } from './pluginExchange';
+import { exchangeAccess, type ExchangeBinding } from './pluginExchange';
 import { pluginChannelStatus } from './useModelPlugins';
 import type { LlmRegistry } from './types';
 
@@ -81,7 +81,7 @@ export function canParticipate(plugin: InstalledPlugin) {
   return !!(services.tools?.some((tool) => grants.includes(toolPermission(tool))) ||
     services.hooks?.some((hook) => grants.includes(hookPermission(hook))) ||
     services.providers?.some(({ kind }) => profileKinds.includes(kind) && canProvide(plugin, kind)) ||
-    (hasExchange(services) && grants.some((id) => /^(provide|require|publish|subscribe):/.test(id))));
+    exchangeAccess(services, grants).any);
 }
 
 function bindingUnavailable(dep: ExchangeBinding, revision: string | null | undefined) {
@@ -109,10 +109,15 @@ export function profileModelIssue(modelId: string | null, { registry, plugins, b
 /** 本机选择器只提示当前能发现的缺项。完整资格、依赖和竞态由宿主复核。 */
 export function profileIssue(draft: ProfileDraft, catalog: ProfileCatalog) {
   const members = new Map(draft.plugins.map((member) => [member.id, member]));
+  let engine: ProfileMember | undefined;
   for (const member of members.values()) {
-    if (!member.revision || !catalog.plugins.some((p) => p.manifest.id === member.id &&
-        p.revision === member.revision && canParticipate(p))) {
+    const plugin = catalog.plugins.find((p) => p.manifest.id === member.id && p.revision === member.revision);
+    if (!member.revision || !plugin || !canParticipate(plugin)) {
       return '「' + member.name + '」已失效，请移除或重新选择';
+    }
+    if (hasTaskEngine(plugin.manifest, plugin.grants)) {
+      if (engine) return `「${engine.name}」和「${member.name}」都会接管任务流程，请只选择其中一个`;
+      engine = member;
     }
   }
   for (const { kind, pluginId } of draft.providers) {

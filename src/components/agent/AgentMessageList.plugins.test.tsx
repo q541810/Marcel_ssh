@@ -208,6 +208,44 @@ describe('对话消息和工具卡的插件展示边界', () => {
     expect(rollback).toHaveBeenCalledWith(user);
   });
 
+  it.each([false, true])('消息内可排列原正文、时间与署名，操作只收到角色，搜索仍能定位原文（手机 %s）', async (mobile) => {
+    const run = vi.spyOn(localPlugins, 'runPluginUi').mockResolvedValue({ output: '', elapsedMs: 0, memoryBytes: 0 });
+    const layout = registration({
+      slot: 'agent.message.body', id: 'text', label: '列表', mode: 'replace',
+      inline: { kind: 'stack', children: [
+        { kind: 'row', children: [{ kind: 'native', id: 'time' }, { kind: 'native', id: 'author' }] },
+        { kind: 'native', id: 'body' },
+        { kind: 'text', text: '字段=[{{context.time}}{{context.body}}{{values.time}}{{values.body}}]' },
+        { kind: 'button', label: '自定义操作', action: 'check' },
+      ] },
+    });
+    const messages = [user, { ...reply, reasoningContent: '内部思考' }];
+    act(() => render(<AgentMessageList messages={messages} alwaysShowActions={mobile} />, mobile, [layout]));
+    expect(host.querySelectorAll('[data-plugin-message-time]')).toHaveLength(2);
+    for (const [message, author] of [[user, '我'], [reply, '助手']] as const) {
+      const body = host.querySelector('[data-slot="agent.message.body"][data-key="' + message.role + '"]')!;
+      expect(body.querySelector('time')!.dateTime).toBe(new Date(timestamp).toISOString());
+      expect(body.textContent).toContain(author + message.content + '字段=[]');
+      expect(body.textContent).not.toContain('内部思考');
+      const action = Array.from(body.querySelectorAll('button')).find((item) => item.textContent === '自定义操作')!;
+      await act(async () => action.click());
+      expect(JSON.parse(run.mock.calls[run.mock.calls.length - 1][2])).toEqual({ context: { role: message.role }, values: {} });
+    }
+    expect(run).toHaveBeenCalledTimes(2);
+    expect(host.textContent).toContain('用户附图');
+    expect(host.textContent).toContain('本轮未加载插件记忆');
+    const userBody = host.querySelector('[data-slot="agent.message.body"][data-key="user"]')!;
+    act(() => userBody.querySelector<HTMLButtonElement>('button[aria-pressed]')!.click());
+    expect(userBody.textContent).toContain(user.content);
+    expect(userBody.querySelector('time')).toBeNull();
+    expect(userBody.textContent).not.toContain('自定义操作');
+    act(() => render(
+      <AgentMessageList messages={messages} searchKeyword="正文" matchedMessageIds={['u', 'a']} />, mobile, [layout],
+    ));
+    expect(host.querySelector('[data-plugin-message-time]')).toBeNull();
+    expect(host.querySelector('mark')!.textContent).toBe('正文');
+  });
+
   it('宿主正文数据不带附件、引用或思考内容', () => {
     const userInput = {
       version: 1 as const, text: '普通正文',

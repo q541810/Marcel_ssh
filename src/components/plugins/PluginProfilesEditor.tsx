@@ -5,10 +5,12 @@ import type { PluginControls } from '@/components/settings/PluginDialog';
 import { PluginAccessSummary } from '@/components/settings/PluginModelDisclosure';
 import { ProviderDisclosure } from '@/components/settings/PluginPermissions';
 import {
-  canProvide, hookPermission, pluginAccountIssue, profileHookLabels, providerLabels, providerPermission, toolPermission,
+  canProvide, engineTextAccess, hasTaskEngine, hookPermission, pluginAccountIssue,
+  profileHookLabels, providerLabels, providerPermission, toolPermission,
   type InstalledPlugin, type ProviderKind,
 } from '@/lib/localPlugins';
 import { modelFullLabel } from '@/lib/llmRegistry';
+import { exchangeAccess } from '@/lib/pluginExchange';
 import {
   canParticipate, profileIssue, profileKinds, profileModelIssue, saveProfile,
   type ProfileCatalog, type ProfileChange, type ProfileDraft,
@@ -19,11 +21,16 @@ function describePlugin({ manifest, grants }: InstalledPlugin) {
   const tools = spec?.tools?.filter((tool) => grants.includes(toolPermission(tool))).length;
   const enabled = spec?.hooks?.filter((hook) => grants.includes(hookPermission(hook))) ?? [];
   const hooks = enabled.filter(({ event }) => !(event in profileHookLabels)).length;
+  const access = exchangeAccess(spec, grants);
+  const textLabels = hasTaskEngine(manifest, grants)
+    ? [...engineTextAccess].flatMap(([key, [label]]) => grants.includes(key) ? [label] : []) : [];
   return [
     tools && tools + ' 项工具', hooks && hooks + ' 类自动处理',
     ...enabled.flatMap(({ event }) => event in profileHookLabels
       ? [profileHookLabels[event as keyof typeof profileHookLabels]] : []),
-    grants.some((id) => /^(provide|require|publish|subscribe):/.test(id)) && '插件协作',
+    ...textLabels,
+    access.point && '开放扩展点', access.respond && '响应扩展点',
+    access.any && !access.point && !access.respond && '插件协作',
     ...spec?.providers?.filter(({ kind }) => profileKinds.includes(kind) && grants.includes(providerPermission(kind)))
       .map(({ kind }) => providerLabels[kind]) ?? [],
   ].filter(Boolean).join(' · ') || '请先在本机插件中授权所需功能';
@@ -174,7 +181,10 @@ export function PluginProfilesEditor({
           暂无可用的 Agent 插件。可到设置里的「本机插件」安装并授权。
         </p>}
         {active.length > 1 && <>
-          <p className="mt-2 text-meta text-fg-secondary">同一事件按下方编号处理。用箭头调整顺序，保存后从新任务开始生效。</p>
+          <p className="mt-2 text-meta text-fg-secondary">同一 Agent 事件按下方编号处理。用箭头调整顺序，保存后从新任务开始生效。
+            {active.some(({ manifest, grants }) => exchangeAccess(manifest.services, grants).respond) &&
+              '扩展点按处理方的插件标识顺序运行，不随这里的排序改变。'}
+          </p>
           <p aria-live="polite" className="sr-only">处理顺序 · {active.map((p) => p.manifest.name).join('、')}</p>
         </>}
         <div className="mt-2 divide-y divide-edge-subtle">

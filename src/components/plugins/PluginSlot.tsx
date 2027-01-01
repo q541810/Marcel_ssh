@@ -18,6 +18,8 @@ import { widgetChannels } from './pluginWidgetChannels';
 import { PluginEntryIcon } from './PluginEntryIcon';
 import { sourceRenderer, type SourceText } from './PluginSource';
 import { PluginNativeParts, type NativeParts } from './PluginNativeParts';
+import { PluginWorkspacePane } from './PluginWorkspacePane';
+import { useLayoutPanes, type PaneLayout } from './pluginWorkspace';
 import slots from '@/lib/pluginUiSlots.json';
 
 const WebPage = lazy(() => import('./PluginWebPage').then((m) => ({ default: m.PluginWebPage })));
@@ -59,6 +61,8 @@ interface Presentation extends PluginPage {
   clearOnHide?: boolean;
   content?: ReactNode;
   renderNative?: (id: string) => ReactNode;
+  panes?: PaneLayout;
+  narrowPanes?: boolean;
   fallback?: ReactNode;
   sourceText?: SourceText;
 }
@@ -70,7 +74,8 @@ interface ViewResult {
 }
 
 /** 一份声明一个请求生命周期。取消、退出、换修订、停用都走原有的宿主票据。 */
-function Surface({ entry, context, parents, host, node, page, active: enabled = true, clearOnHide, content, renderNative, fallback, sourceText, plan }: Presentation) {
+function Surface({ entry, context, parents, host, node, page, active: enabled = true, clearOnHide,
+  content, renderNative, panes, narrowPanes, fallback, sourceText, plan }: Presentation) {
   const runtime = useContext(PluginUiRuntime);
   const active = useContext(MobileSurfaceVisible) && enabled;
   const c = entry.contribution;
@@ -117,6 +122,15 @@ function Surface({ entry, context, parents, host, node, page, active: enabled = 
         parents={[...parents, entry]} plan={children} active={active} />
     ));
   }
+  function renderPane(id: string, row: boolean) {
+    const panel = panes?.targets.get(id);
+    return panel && (
+      <PluginWorkspacePane key={uiToken(panel)} owner={entry} panel={panel}
+        active={active && !conflict} narrow={!!narrowPanes} row={row}>
+        {(page, visible) => <PluginPageContent page={page} active={visible} />}
+      </PluginWorkspacePane>
+    );
+  }
   if (renderSource === null) return fallback;
   return (
     <>
@@ -134,6 +148,7 @@ function Surface({ entry, context, parents, host, node, page, active: enabled = 
           host={controls} outputResult={outputResult} outputOrigin={operation}
           open={open} renderSlot={renderSlot} content={content} compact={compact}
           renderNative={renderNative}
+          panes={panes} renderPane={renderPane} narrowPanes={narrowPanes}
           singleLine={!page && c.slot === 'agent.model.label'}
           renderSource={renderSource} Picker={runtime.Picker} />
       )}
@@ -209,12 +224,14 @@ interface SlotProps {
   context?: UiContext;
   host?: PluginHost;
   sourceText?: SourceText;
+  /** 仅宿主按清单指定的位置绘制，不放进 context、source、表单或页面。 */
+  renderNative?: (id: string) => ReactNode;
   children?: ReactNode;
   className?: string;
   as?: 'span' | 'div';
 }
 
-function MountedSlot({ name, entries, sourceText, host, children, className, as: Group = 'div' }:
+function MountedSlot({ name, entries, sourceText, renderNative, host, children, className, as: Group = 'div' }:
   SlotProps & { entries: UiEntry[] }) {
   const [original, setOriginal] = useState(false);
   const { replacement, wraps, additions } = composeUi(entries);
@@ -222,7 +239,7 @@ function MountedSlot({ name, entries, sourceText, host, children, className, as:
   if (!original) {
     if (replacement) {
       tree = <Inline key={uiToken(replacement)} entry={replacement} context={replacement.context}
-        parents={noParents} host={host} sourceText={sourceText} fallback={children} />;
+        parents={noParents} host={host} sourceText={sourceText} renderNative={renderNative} fallback={children} />;
     }
     for (let i = wraps.length - 1; i >= 0; --i) {
       const wrap = wraps[i];
@@ -273,7 +290,7 @@ export function PluginSlot(props: SlotProps) {
   return <MountedSlot key={JSON.stringify([props.name, props.slotKey, hostKey(props.host)])} entries={entries} {...props} />;
 }
 
-interface LayoutProps extends Omit<SlotProps, 'as' | 'sourceText' | 'name'> {
+interface LayoutProps extends Omit<SlotProps, 'as' | 'sourceText' | 'renderNative' | 'name'> {
   name: LayoutSlot;
   parts?: NativeParts;
   defaultLayout?: (parts: NativeParts, wrapped: boolean) => ReactNode;
@@ -300,8 +317,9 @@ function nativeIds(root?: UiNode, ids = new Set<string>()) {
 /** 可替换的业务区域共用一套恢复入口。原生组件在插件树外始终只挂一份，
  * 宿主可以在审批、设置、消息跳转等场景强制展示原界面。 */
 export function PluginLayoutSlot({ parts, children, ...props }: LayoutProps) {
+  const body = props.name === 'app.workspace.body' ? { main: children } : { content: children };
   return (
-    <PluginNativeParts parts={parts ?? { content: children }} hidden={!!props.hidden}>
+    <PluginNativeParts parts={parts ?? body} hidden={!!props.hidden}>
       {(markers) => <LayoutBody {...props} markers={markers} />}
     </PluginNativeParts>
   );
@@ -312,7 +330,7 @@ function LayoutBody({
   className, bodyClassName, disabled = false, hidden = false, revealOriginal = false, revealPart,
 }: LayoutProps & { markers: NativeParts }) {
   const entries = usePluginEntries(name, slotKey, context, host);
-  const { replacement, wraps } = composeUi(entries);
+  const { replacement, wraps, panes, container, narrow } = useLayoutPanes(name, entries);
   const replacedParts = useMemo(() => replacement && nativeIds(replacement.contribution.inline), [replacement]);
   const reveal = revealPart && (!replacedParts || replacedParts.has(revealPart)) ? false : revealOriginal;
   const [original, setOriginal] = useState(!!reveal);
@@ -331,6 +349,10 @@ function LayoutBody({
   if (available && !original) {
     // 整个组合使用同一个异常边界，防止回退时重复绘制发送、停止等宿主控件。
     if (!replacement && defaultLayout) tree = defaultLayout(markers, true);
+    // 主区域原本可能有标签栏和终端两个相邻节点。横排时仍要把它们视作一列。
+    const main = name === 'app.workspace.body'
+      ? <div className={fill + ' relative overflow-hidden'}>{markers.main}</div> : undefined;
+    if (main && !replacement) tree = main;
     for (let i = contributions.length - 1; i >= 0; --i) {
       const entry = contributions[i];
       tree = (
@@ -338,8 +360,9 @@ function LayoutBody({
           onKeyDown={(event) => { if (event.key !== 'Escape') event.stopPropagation(); }}>
           <Surface entry={entry} context={entry.context} host={host} parents={noParents}
             node={entry.contribution.inline} active={!hidden && (!retainedKey || !!host)} clearOnHide={!!retainedKey}
+            panes={panes.get(entry)} narrowPanes={narrow}
             content={entry === replacement ? undefined : tree}
-            renderNative={entry === replacement ? (id) => markers[id] : undefined} />
+            renderNative={entry === replacement ? (id) => id === 'main' ? main : markers[id] : undefined} />
         </div>
       );
     }
@@ -354,7 +377,7 @@ function LayoutBody({
     );
   }
   return (
-    <div hidden={hidden} data-plugin-layout={available ? name : undefined} className={hidden ? undefined :
+    <div ref={container} hidden={hidden} data-plugin-layout={available ? name : undefined} className={hidden ? undefined :
       `flex min-h-0 min-w-0 ${header ? 'items-center gap-2' : 'flex-col'} ${className ?? ''}`}>
       {available && (
         <button type="button" data-plugin-layout-toggle data-plugin-ui-inline

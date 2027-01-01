@@ -165,6 +165,184 @@ describe('应用栏与插件工作台', () => {
     act(() => entries[index].click());
   }
 
+  function arrangePanel(mode: 'wrap' | 'replace', position: 'right' | 'bottom' = 'right') {
+    const panel = entry('app.panel.' + position, '本机笔记');
+    panel.contribution.view = { kind: 'input', id: 'memo', label: '嵌入草稿' };
+    const layout = entry('app.workspace.body', '笔记工作区');
+    delete layout.contribution.view;
+    layout.contribution.mode = mode;
+    layout.contribution.inline = {
+      kind: position === 'right' ? 'row' : 'stack',
+      children: [
+        { kind: 'pane', id: panel.contribution.id },
+        mode === 'wrap' ? { kind: 'content' } : { kind: 'native', id: 'main' },
+      ],
+    };
+    return { layout, panel };
+  }
+
+  it.each(['wrap', 'replace'] as const)('桌面嵌入面板可放在主区前面，明确跳转和恢复都保留宿主实例（%s）', async (mode) => {
+    const { panel } = arrangePanel(mode);
+    await renderWorkspace(false);
+    const editor = container.querySelector<HTMLInputElement>('[aria-label=宿主编辑器]')!;
+    const memo = container.querySelector<HTMLInputElement>('[data-plugin-pane] [aria-label=嵌入草稿]')!;
+    expect(memo.compareDocumentPosition(editor) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    enterText(memo, '单独表单');
+    enterText(editor, '原生状态');
+    act(() => requestBottomTab('file-manager'));
+    expect(memo.isConnected).toBe(true);
+    expect(memo.value).toBe('单独表单');
+    act(() => button('[aria-label="恢复内置布局 · 主工作区"]').click());
+    expect(memo.isConnected).toBe(false);
+    expect(container.querySelector('[aria-label=宿主编辑器]')).toBe(editor);
+    expect(editor.value).toBe('原生状态');
+    act(() => button('[aria-label="使用插件布局 · 主工作区"]').click());
+    expect(container.querySelector('[data-plugin-pane]')).not.toBeNull();
+    snapshot[0] = { ...panel, revision: 'changed' };
+    entry('app.panel.right', '另一插件同名入口', 'other');
+    await act(async () => publishPluginList([]));
+    expect(container.querySelector('[data-plugin-pane]')).toBeNull();
+    expect(container.querySelector('[aria-label=宿主编辑器]')).toBe(editor);
+    expect(editor.value).toBe('原生状态');
+  });
+
+  it('工作区收窄时只留面板入口，重新展开保留表单并撤销隐藏时的请求', async () => {
+    const { panel } = arrangePanel('replace');
+    let resize!: (width: number) => void;
+    vi.stubGlobal('ResizeObserver', class {
+      constructor(private notify: (entries: unknown[]) => void) {}
+      observe(node: HTMLElement) {
+        if (node.dataset.pluginLayout === 'app.workspace.body') {
+          resize = (width) => this.notify([{ contentRect: { width } }]);
+        }
+      }
+      disconnect() {}
+    });
+    panel.contribution.view = { kind: 'stack', children: [
+      panel.contribution.view!, { kind: 'button', label: '立即整理', action: 'tidy' },
+    ] };
+    await renderWorkspace(false);
+    const memo = container.querySelector<HTMLInputElement>('[data-plugin-pane] [aria-label=嵌入草稿]')!;
+    enterText(memo, '只属于面板');
+    let finish!: (value: { output: string }) => void;
+    invoke.mockReturnValueOnce(new Promise((resolve) => { finish = resolve; }));
+    act(() => button('[data-plugin-pane] button').click());
+    const request = invoke.mock.calls.find(([cmd]) => cmd === 'plugin_ui_run')![1];
+    expect(request.contributionId).toBe(panel.contribution.id);
+    expect(JSON.parse(request.input)).toEqual({ context: {}, values: { memo: '只属于面板' } });
+    act(() => resize(420));
+    expect(memo.disabled).toBe(true);
+    expect(memo.closest('[hidden]')).not.toBeNull();
+    expect(button('[aria-label^="打开面板"]')).toBeTruthy();
+    expect(invoke).toHaveBeenCalledWith('plugin_cancel', { requestId: request.requestId });
+    await act(async () => finish({ output: '迟到的回包' }));
+    act(() => button('[aria-label^="打开面板"]').click());
+    expect(container.querySelectorAll('[aria-label=嵌入草稿]')).toHaveLength(1);
+    expect(memo.closest('[hidden]')).toBeNull();
+    expect(memo.value).toBe('只属于面板');
+    enterText(memo, '窄屏继续编辑');
+    act(() => button('[aria-label^="收起面板"]').click());
+    expect(memo.disabled).toBe(true);
+    act(() => resize(960));
+    expect(memo.disabled).toBe(false);
+    expect(memo.closest('[hidden]')).toBeNull();
+    expect(memo.value).toBe('窄屏继续编辑');
+    expect(container.textContent).not.toContain('迟到的回包');
+  });
+
+  it.each(['right', 'bottom'] as const)('手机只显示面板入口，返回键只关一层，布局撤权同时关闭派生页（%s）', async (position) => {
+    const { layout } = arrangePanel('replace', position);
+    vi.stubEnv('TAURI_ENV_PLATFORM', 'android');
+    await act(async () => root.render(
+      <PluginUiProvider mobile>
+        <PluginLayoutSlot name="app.workspace.body" revealPart="main">
+          <input aria-label="手机主区" defaultValue="草稿" />
+        </PluginLayoutSlot>
+      </PluginUiProvider>,
+    ));
+    const editor = container.querySelector('[aria-label=手机主区]');
+    expect(editor).toBeTruthy();
+    expect(container.querySelector('[data-plugin-pane]')).toBeNull();
+    expect(container.querySelector('[aria-label=嵌入草稿]')).toBeNull();
+    const open = async () => {
+      act(() => button('[aria-label^="打开面板"]').click());
+      await act(async () => { await vi.dynamicImportSettled(); });
+      expect(document.querySelector('[data-plugin-ui-shell] [aria-label=嵌入草稿]')).toBeTruthy();
+      expect(!!document.querySelector('[data-region=mobile-plugin-shell]')).toBe(position === 'right');
+    };
+    await open();
+    act(() => { expect(window.__marcelHandleBack?.()).toBe(true); });
+    expect(window.__marcelHandleBack?.()).toBe(false);
+    const closed = document.querySelector(position === 'right' ? '[data-region=mobile-plugin-shell]' : '[data-plugin-ui-shell]');
+    act(() => {
+      if (position === 'right') Simulate.animationEnd(closed!);
+      else closed!.dispatchEvent(new Event('animationend', { bubbles: true }));
+    });
+    expect(document.querySelector('[data-plugin-ui-shell]')).toBeNull();
+    await open();
+    snapshot.splice(snapshot.indexOf(layout), 1);
+    await act(async () => publishPluginList([]));
+    expect(document.querySelector('[data-plugin-ui-shell]')).toBeNull();
+    expect(window.__marcelHandleBack?.() ?? false).toBe(false);
+    expect(container.querySelector('[aria-label=手机主区]')).toBe(editor);
+  });
+
+  it('平台不支持时移除只含面板的嵌套分组，不占用主区宽度', () => {
+    const { layout, panel } = arrangePanel('replace');
+    panel.contribution.platforms = ['android'];
+    layout.contribution.inline = { kind: 'row', children: [
+      { kind: 'native', id: 'main' },
+      { kind: 'stack', children: [{ kind: 'row', children: [{ kind: 'pane', id: panel.contribution.id }] }] },
+    ] };
+    act(() => root.render(
+      <PluginUiRuntime.Provider value={runtime(false)}>
+        <DesktopPluginWorkspace><span>主区内容</span></DesktopPluginWorkspace>
+      </PluginUiRuntime.Provider>,
+    ));
+    const row = container.querySelector('[data-plugin-layout] [data-plugin-ui-inline] > div')!;
+    expect(row.textContent).toBe('主区内容');
+    expect(row.children).toHaveLength(1);
+    expect(container.querySelector('[data-plugin-pane]')).toBeNull();
+  });
+
+  it('桌面窄屏给主区留出宽度，脚本页入口也与主区分行显示', () => {
+    vi.stubGlobal('innerWidth', 420);
+    const { panel } = arrangePanel('replace');
+    delete panel.contribution.view;
+    panel.contribution.web = { html: '<p>手动打开</p>' };
+    act(() => root.render(
+      <PluginUiRuntime.Provider value={runtime(false)}>
+        <DesktopPluginWorkspace><span>主区内容</span></DesktopPluginWorkspace>
+      </PluginUiRuntime.Provider>,
+    ));
+    const group = button('[aria-label^="打开面板"]').parentElement!;
+    expect(group.textContent).toContain('主区内容');
+    expect(group.classList.contains('flex-col')).toBe(true);
+    expect(show).not.toHaveBeenCalled();
+  });
+
+  it('只含面板的布局在本机没有已授权入口时恢复主区，保留脚本页手动打开', () => {
+    const { layout, panel } = arrangePanel('replace');
+    layout.contribution.inline = { kind: 'pane', id: panel.contribution.id };
+    panel.contribution.platforms = ['android'];
+    const render = () => act(() => root.render(
+      <PluginUiRuntime.Provider value={runtime(false)}>
+        <DesktopPluginWorkspace><span>原有主区</span></DesktopPluginWorkspace>
+      </PluginUiRuntime.Provider>,
+    ));
+    render();
+    expect(container.textContent).toBe('原有主区');
+    delete panel.contribution.platforms;
+    delete panel.contribution.view;
+    panel.contribution.web = { html: '<p>手动打开</p>', script: 'throw new Error()' };
+    render();
+    expect(container.querySelector('iframe')).toBeNull();
+    expect(show).not.toHaveBeenCalled();
+    act(() => button('[aria-label^="打开面板"]').click());
+    expect(show).toHaveBeenCalledWith(expect.objectContaining({ entry: panel, context: {} }));
+    expect(show.mock.calls[0][0].parents[0].contribution.id).toBe(layout.contribution.id);
+  });
+
   it('桌面右侧、底部和主标签各自保留表单，撤权只释放对应面板', async () => {
     const first = entry('app.panel.right', '笔记', 'a');
     first.contribution.view = { kind: 'input', id: 'note', label: '面板草稿' };

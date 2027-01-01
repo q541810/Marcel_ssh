@@ -290,7 +290,7 @@ export default function MobileApp() {
         className="absolute inset-x-0 top-0 overflow-hidden"
         style={{ bottom: 'var(--mobile-content-bottom)' }}
       >
-        <PluginLayoutSlot name="app.workspace.body" hidden={activeTab === 'settings'} revealOriginal={reveal}
+        <PluginLayoutSlot name="app.workspace.body" hidden={activeTab === 'settings'} revealOriginal={reveal} revealPart="main"
           className="absolute inset-0 [&>[data-plugin-layout-toggle]]:mt-[var(--safe-top)]"
           bodyClassName="overflow-auto overscroll-contain [--safe-top:0px]">
           <MobileWorkspace activeTab={activeTab} />

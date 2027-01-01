@@ -116,6 +116,65 @@ async function pick(label: string, text: string) {
 }
 
 describe.each([false, true])('会话插件组合 手机=%s', (mobile) => {
+  it('独立扩展点和响应插件按实际声明加入组合，旧单向权限不能替代', async () => {
+    const source = accountPlugin('source', '词库');
+    const handler = accountPlugin('handler', '校对');
+    const event = { id: 'words.check', name: '检查词条', dispatch: 'collect' as const };
+    source.manifest.services!.publishes = [{ ...event, version: '1.0.0' }];
+    handler.manifest.services!.subscribes = [{ ...event, version: '^1', op: 5 }];
+    const oneWay = structuredClone(handler);
+    oneWay.manifest.id = 'other';
+    oneWay.grants.push('subscribe:words.check');
+    source.grants.push('point:words.check');
+    handler.grants.push('respond:words.check');
+    plugins = [installed, source, handler, oneWay];
+    bindings = [{
+      ...event, kind: 'event', version: '^1', required: true, granted: true,
+      consumerId: 'handler', consumerName: '校对', consumerRevision: handler.revision, selection: 'bind',
+      providerName: '词库', pluginId: 'source', revision: source.revision,
+      waitingForDependencies: false, candidates: [], problem: null,
+    }];
+    await open(mobile);
+    await click('编辑组合 日常');
+    expect(document.querySelector('[aria-label="校对 · other"]')).toBeNull();
+    expect(document.body.textContent).toContain('开放扩展点');
+    expect(document.body.textContent).toContain('响应扩展点');
+    await click('校对 · handler');
+    expect(document.body.textContent).toContain('请把「词库」加入组合');
+    expect(button('保存组合').disabled).toBe(true);
+    await click('词库 · source');
+    expect(document.body.textContent).toContain('扩展点按处理方的插件标识顺序运行');
+    expect(button('保存组合').disabled).toBe(false);
+    expect(write).not.toHaveBeenCalled();
+  });
+
+  it('多个获准的任务引擎不能共用组合，可以取消其中一项再保存', async () => {
+    const engine = accountPlugin('a', '巡检');
+    engine.manifest.services!.hooks = [{ event: 'agentEngine', op: 5 }];
+    engine.grants.push('hook:agentEngine');
+    const second = structuredClone(engine);
+    second.manifest.id = 'b';
+    second.manifest.name = '开发';
+    engine.grants.push('engine.replyText');
+    second.grants.push('engine.userText');
+    plugins = [installed, engine, second];
+    await open(mobile);
+    await click('编辑组合 日常');
+    expect(button('巡检 · a').textContent).toContain('读取最终回复正文');
+    expect(button('巡检 · a').textContent).not.toContain('读取本轮用户正文');
+    expect(button('开发 · b').textContent).toContain('读取本轮用户正文');
+    expect(button('开发 · b').textContent).not.toContain('读取最终回复正文');
+    await click('巡检 · a');
+    expect(button('保存组合').disabled).toBe(false);
+    await click('开发 · b');
+    expect(document.body.textContent).toContain('「巡检」和「开发」都会接管任务流程');
+    expect(button('保存组合').disabled).toBe(true);
+    await click('巡检 · a');
+    expect(button('保存组合').disabled).toBe(false);
+    expect(document.body.textContent).not.toContain('都会接管任务流程');
+    expect(write).not.toHaveBeenCalled();
+  });
+
   it('查看和调整处理顺序，按成员修订保存，取消编辑保留原顺序', async () => {
     const extra = accountPlugin('example.z', '校对');
     extra.manifest.services!.hooks = [{ event: 'replyTransform', op: 5 }];

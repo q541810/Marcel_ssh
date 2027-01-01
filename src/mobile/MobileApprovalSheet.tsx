@@ -7,7 +7,7 @@ import { ApprovalWhy } from '@/components/agent/ApprovalWhy';
 import { ApprovalTarget } from '@/components/agent/ApprovalTarget';
 import { ApprovalOrigin } from '@/components/agent/ApprovalOrigin';
 import { PluginApproval } from '@/components/agent/PluginApproval';
-import { routeApproval } from '@/components/agent/pluginApprovalLabels';
+import { workflowConfirmation } from '@/components/agent/pluginApprovalLabels';
 import { ApprovalRejectButton } from '@/components/agent/ApprovalRejectButton';
 import MobileSheet from './ui/MobileSheet';
 import { cleanExecuteCommandArgs, omitShownHost } from '@/components/agent/argumentFormat';
@@ -79,7 +79,7 @@ export default function MobileApprovalSheet({
   const isPromptApproval = spec?.approvalView === 'prompt';
   const pluginApproval = isPluginApproval(toolCall.name, toolCall.metadata);
   const workflow = isWorkflowApproval(toolCall.name, toolCall.metadata);
-  const route = routeApproval(toolCall);
+  const confirmation = workflowConfirmation(toolCall);
   const isExecuteCommand = spec?.payload === 'command';
   const path =
     typeof toolCall.arguments?.path === 'string' ? toolCall.arguments.path : '';
@@ -182,10 +182,10 @@ export default function MobileApprovalSheet({
             <button
               type="button"
               onClick={onApprove}
-              disabled={route === null}
+              disabled={confirmation?.disabled}
               className="flex-1 rounded-xl bg-indigo-600 px-4 py-3 text-body font-medium text-white active:bg-indigo-500 disabled:opacity-50"
             >
-              {route !== undefined ? '同意切换' : '批准'}
+              {confirmation?.label ?? '批准'}
             </button>
           </div>
         </div>

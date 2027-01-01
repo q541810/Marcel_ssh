@@ -142,9 +142,10 @@ function RetryIndicator({ message }: { message: AgentMessageType }) {
 
 /** 只交出普通正文的显示位置。命中全文检索时，原文和高亮必须仍能看见。 */
 function MessageText({
-  role, sourceText, searchKeyword, children, host,
+  role, timestamp, sourceText, searchKeyword, children, host,
 }: {
   role: 'user' | 'assistant';
+  timestamp: string;
   host?: PluginHost;
   sourceText?: string;
   searchKeyword?: string;
@@ -158,6 +159,22 @@ function MessageText({
       slotKey={role}
       context={{ role }}
       sourceText={sourceText}
+      renderNative={(id) => {
+        if (id === 'body') return <div className="min-w-0 max-w-full">{children}</div>;
+        if (id === 'author') {
+          return <span className="shrink-0 text-meta font-medium text-fg-secondary">{role === 'user' ? '我' : '助手'}</span>;
+        }
+        if (id === 'time') {
+          const date = new Date(timestamp);
+          if (!Number.isFinite(date.getTime())) return null;
+          return (
+            <time data-plugin-message-time dateTime={date.toISOString()} className="min-w-0 truncate text-caption tabular-nums text-fg-tertiary">
+              {date.toLocaleString()}
+            </time>
+          );
+        }
+        return null;
+      }}
       className="min-w-0 max-w-full"
     >
       {children}
@@ -234,7 +251,7 @@ function AgentMessage({
     // 日常阅读保持附件形态；全文检索时保留原文高亮，命中文件正文也能看见。
     const displayContent = searchKeyword?.trim() ? message.content : userInput?.text ?? message.content;
     return (
-      <div className="group flex justify-end my-1">
+      <div className="group flex justify-end my-1 [&:has([data-plugin-message-time])_[data-message-time]]:hidden">
         <div className="flex min-w-0 max-w-[80%] flex-col items-end">
           {(images.length > 0 || (userInput?.textAttachments.length ?? 0) > 0) && (
             <UserMessageAttachments
@@ -260,6 +277,7 @@ function AgentMessage({
           {displayContent ? (
             <MessageText
               role="user"
+              timestamp={message.timestamp}
               host={host}
               sourceText={message.userInput || message.userInputUnverified ? userInput?.text : displayContent}
               searchKeyword={searchKeyword}
@@ -292,7 +310,7 @@ function AgentMessage({
                 : 'opacity-0 translate-y-1 group-hover:opacity-100 group-hover:translate-y-0'
             }`}
           >
-            <span className="min-w-0 truncate">{sentAt}</span>
+            <span data-message-time className="min-w-0 truncate">{sentAt}</span>
             <div className="flex items-center gap-0.5">
               {onRollback && <button
                 type="button"
@@ -382,7 +400,7 @@ function AgentMessage({
           )
         ) : (
           <>
-            <MessageText role="assistant" host={host} sourceText={message.content} searchKeyword={searchKeyword}>
+            <MessageText role="assistant" timestamp={message.timestamp} host={host} sourceText={message.content} searchKeyword={searchKeyword}>
               <div className={MARKDOWN_CLASS}>
                 <MarkdownBody key={message.id} content={message.content} searchKeyword={searchKeyword} />
               </div>

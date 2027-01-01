@@ -501,6 +501,192 @@ describe('本机插件动态能力', () => {
   });
 });
 
+describe.each([false, true])('兼容导入（手机 %s）', (mobile) => {
+  const importer = { id: 'demo.adapter', revision: 'adapter-r1', format: 'bundle' };
+  const adapter: InstalledPlugin = {
+    ...plugin, revision: importer.revision, grants: ['importer:bundle'],
+    manifest: {
+      ...manifest, api: '^2.9', id: importer.id, name: '离线转换器', actions: [],
+      permissions: { required: [], optional: ['importer:bundle', 'importer:plain', 'importer:future'] },
+      services: {
+        routes: [], settings: [], importers: [
+          { id: 'bundle', name: '示例格式', extensions: ['demo', 'zip'], archive: true, op: 1 },
+          { id: 'plain', name: '文本格式', extensions: ['txt'], archive: false, op: 2 },
+        ],
+      },
+    },
+    services: { accounts: [], activeAccount: null, settings: {}, hasData: false },
+  };
+  const child: InstalledPlugin = {
+    ...plugin, revision: 'child-r1',
+    manifest: {
+      ...manifest, id: 'converted-namespaced-id', name: '独立插件', api: '^2.9',
+      runtime: 'javascript', runtimeFeatures: ['js.compat'],
+      imported: {
+        adapterId: importer.id, adapterName: adapter.manifest.name, adapterVersion: '1.0.0',
+        format: importer.format, sourceId: 'source.example', sourceDigest: 'c'.repeat(64),
+      },
+    },
+  };
+  const preview = { manifest: child.manifest, digest: child.digest, current: null, downgrade: false };
+  const path = mobile ? 'content://provider/doc/file%3A42' : 'source.demo';
+
+  it('只对已授权格式打开选择器，确认前只转换，安装绑定同一修订且不继承权限', async () => {
+    pick.mockResolvedValueOnce(path);
+    ipc.mockResolvedValueOnce([adapter]).mockResolvedValueOnce(preview).mockResolvedValueOnce(child)
+      .mockResolvedValueOnce({ ...child, revision: 'child-r2', enabled: false });
+    await render({ mobile });
+    await click('兼容导入');
+    const start = document.querySelector('[role=dialog]')!;
+    expect(start.textContent).toContain('离线读取并转换');
+    expect(start.textContent).toContain('ZIP 格式 · .demo、.zip');
+    expect(start.textContent).not.toContain('文本格式');
+    expect(pick).not.toHaveBeenCalled();
+    await click('选择文件并转换');
+    expect(pick.mock.calls[0][0]?.filters).toEqual(mobile ? undefined : [{ name: '兼容插件', extensions: ['demo', 'zip'] }]);
+    expect(ipc.mock.calls).toEqual([
+      ['plugin_list'], ['plugin_inspect', { path, importer, requestId: expect.any(String) }],
+    ]);
+    const dialog = document.querySelector('[role=dialog]')!;
+    for (const message of ['确认安装插件', '离线转换器', 'demo.adapter', 'source.example', '单独管理权限',
+      'JavaScript 兼容接口', child.manifest.id, child.digest, child.manifest.imported!.sourceDigest]) {
+      expect(dialog.textContent).toContain(message);
+    }
+    expect(dialog.textContent).not.toContain(path);
+    expect(dialog.querySelector('[role=switch]')?.getAttribute('aria-checked')).toBe('false');
+    await click('安装并启用');
+    expect(ipc).toHaveBeenLastCalledWith('plugin_install', {
+      path, importer, digest: child.digest, expectedRevision: null, grants: [], requestId: expect.any(String),
+    });
+    expect(host.textContent).toContain('由「离线转换器」转换 · bundle · 独立管理');
+    await click('管理');
+    await click('停用插件');
+    expect(ipc).toHaveBeenLastCalledWith('plugin_change', {
+      id: child.manifest.id, revision: child.revision, change: 'disable', grants: [], requestId: expect.any(String),
+    });
+    expect(button('兼容导入')).toBeDefined();
+  });
+
+  it('可按格式分别授权，预留权限不能打开，保存后只将新修订送给后端', async () => {
+    const grants = ['importer:plain'];
+    pick.mockResolvedValueOnce('source.txt');
+    ipc.mockResolvedValueOnce([{ ...adapter, grants: [] }])
+      .mockResolvedValueOnce({ ...adapter, revision: 'adapter-r2', grants })
+      .mockRejectedValueOnce({ kind: 'PluginIncompatible', message: '该插件需要其他平台' });
+    await render({ mobile });
+    expect(button('兼容导入')).toBeUndefined();
+    await click('管理');
+    const dialog = document.querySelector('[role=dialog]')!;
+    expect(dialog.querySelectorAll('[role=switch]')).toHaveLength(2);
+    expect(dialog.textContent).toContain('importer:future当前版本不支持');
+    const toggle = dialog.querySelector<HTMLButtonElement>('[aria-label="兼容导入 · 文本格式 · plain"]')!;
+    await act(async () => toggle.click());
+    await click('保存权限');
+    expect(ipc).toHaveBeenLastCalledWith('plugin_change', expect.objectContaining({ grants }));
+    await click('兼容导入');
+    await click('选择文件并转换');
+    expect(ipc).toHaveBeenLastCalledWith('plugin_inspect', {
+      path: 'source.txt', importer: { ...importer, revision: 'adapter-r2', format: 'plain' }, requestId: expect.any(String),
+    });
+    expect(document.querySelector('[role=alert]')?.textContent).toContain('该插件需要其他平台');
+    expect(button('安装并启用')).toBeUndefined();
+  });
+
+  it('同一转换器的多种格式按所选标识独立处理，未确认的预览不会安装', async () => {
+    const options = adapter.manifest.services!.importers!;
+    ipc.mockResolvedValueOnce([{
+      ...adapter,
+      manifest: {
+        ...adapter.manifest,
+        services: { ...adapter.manifest.services, importers: options.map((row) => ({ ...row, name: '同名格式' })).reverse() },
+      },
+      grants: ['importer:bundle', 'importer:plain'],
+    }]).mockResolvedValueOnce(preview);
+    pick.mockResolvedValueOnce(path);
+    await render({ mobile });
+    await click('兼容导入');
+    const format = document.querySelector<HTMLButtonElement>('[aria-label="选择文件并转换 · 同名格式 · bundle"]')!;
+    await act(async () => format.click());
+    expect(ipc).toHaveBeenLastCalledWith('plugin_inspect', { path, importer, requestId: expect.any(String) });
+    await click('取消');
+    expect(ipc.mock.calls.map(([command]) => command)).toEqual(['plugin_list', 'plugin_inspect']);
+    expect(host.textContent).not.toContain('独立插件');
+  });
+
+  it('转换器停用或授权有问题时不显示入口', async () => {
+    ipc.mockResolvedValueOnce([
+      { ...adapter, enabled: false },
+      { ...adapter, manifest: { ...adapter.manifest, id: 'demo.broken' }, problem: '清单不可用' },
+      { ...adapter, manifest: { ...adapter.manifest, id: 'demo.repair' }, needsRegrant: true },
+    ]);
+    await render({ mobile });
+    expect(button('兼容导入')).toBeUndefined();
+    expect(pick).not.toHaveBeenCalled();
+  });
+
+  it('原文件或转换器已变化时保留原版本，更新需要分别核对转换器和子插件', async () => {
+    const old = {
+      ...child, grants: ['host.info'], revision: 'old-child',
+      manifest: { ...child.manifest, version: '0.1.0', imported: { ...child.manifest.imported!, adapterVersion: '0.2.0' } },
+    };
+    pick.mockResolvedValueOnce(path);
+    ipc.mockResolvedValueOnce([old, adapter]).mockResolvedValueOnce({ ...preview, current: old })
+      .mockRejectedValueOnce({ kind: 'PluginConflict', message: '来源已变更，请重新导入' })
+      .mockResolvedValueOnce([old]);
+    await render({ mobile });
+    await click('兼容导入');
+    await click('选择文件并转换');
+    expect(document.body.textContent).toContain('转换插件版本 0.2.0 → 1.0.0');
+    await click('替换并启用');
+    expect(ipc.mock.calls[2]).toEqual(['plugin_install', {
+      path, digest: child.digest, importer, grants: [], expectedRevision: old.revision, requestId: expect.any(String),
+    }]);
+    expect(host.textContent).toContain('来源已变更，请重新导入');
+    expect(host.textContent).toContain('0.1.0');
+    expect(button('兼容导入')).toBeUndefined();
+  });
+
+  it('关闭选择器、取消转换后可以重试，离开设置时中止请求且丢弃迟到预览', async () => {
+    const first = deferred<unknown>();
+    const second = deferred<unknown>();
+    if (mobile) pick.mockRejectedValueOnce('File picker cancelled');
+    else pick.mockResolvedValueOnce(null);
+    pick.mockResolvedValue(path);
+    ipc.mockResolvedValueOnce([adapter]).mockReturnValueOnce(first.promise).mockResolvedValueOnce(true)
+      .mockReturnValueOnce(second.promise).mockResolvedValueOnce(true);
+    await render({ mobile });
+    await click('兼容导入');
+    await click('选择文件并转换');
+    expect(document.querySelector('[role=alert]')).toBeNull();
+    expect(ipc).toHaveBeenCalledTimes(1);
+    await click('选择文件并转换');
+    await click('取消转换');
+    const firstId = (ipc.mock.calls[1][1] as { requestId: string }).requestId;
+    expect(ipc).toHaveBeenLastCalledWith('plugin_cancel', { requestId: firstId });
+    await act(async () => first.reject({ kind: 'Cancelled', message: '已取消' }));
+    expect(document.querySelector('[role=status]')?.textContent).toContain('已取消');
+    await click('选择文件并转换');
+    const secondId = (ipc.mock.calls[3][1] as { requestId: string }).requestId;
+    expect(secondId).not.toBe(firstId);
+    await render({ mobile, active: false });
+    expect(ipc).toHaveBeenLastCalledWith('plugin_cancel', { requestId: secondId });
+    await act(async () => second.resolve(preview));
+    expect(document.querySelector('[role=dialog]')).toBeNull();
+  });
+
+  it('选文件时离开设置，迟到的路径不会交给转换器', async () => {
+    const pending = deferred<string>();
+    pick.mockReturnValueOnce(pending.promise);
+    ipc.mockResolvedValueOnce([adapter]);
+    await render({ mobile });
+    await click('兼容导入');
+    await click('选择文件并转换');
+    await render({ mobile, active: false });
+    await act(async () => pending.resolve(path));
+    expect(ipc.mock.calls).toEqual([['plugin_list']]);
+  });
+});
+
 describe('本机插件设置', () => {
   it.each([false, true])('界面扩展分设备、分入口授权，清单预览不打开页面或运行操作（手机 %s）', async (mobile) => {
     vi.stubEnv('TAURI_ENV_PLATFORM', mobile ? 'android' : 'windows');
@@ -717,6 +903,122 @@ describe('本机插件设置', () => {
     expect(host.textContent).toContain('本机已授权 0/1');
   });
 
+  describe.each([false, true])('任务引擎正文权限（手机 %s）', (mobile) => {
+    const engine = 'hook:agentEngine';
+    const user = 'engine.userText';
+    const reply = 'engine.replyText';
+
+    async function preview(required: string[], optional: string[]) {
+      const next: PluginManifest = {
+        ...manifest, api: '^2.9', actions: [],
+        services: { routes: [], settings: [], hooks: [{ event: 'agentEngine', op: 1 }] },
+        permissions: { required, optional },
+      };
+      pick.mockResolvedValueOnce('engine.zip');
+      ipc.mockResolvedValueOnce([])
+        .mockResolvedValueOnce({ manifest: next, digest: plugin.digest, current: null, downgrade: false });
+      await render({ mobile });
+      await click('导入插件');
+      return next;
+    }
+
+    function control(label: string) {
+      const el = document.querySelector<HTMLButtonElement>(`[role=switch][aria-label="${label}"]`);
+      expect(el, label).not.toBeNull();
+      return el!;
+    }
+
+    it('先授权接管任务，再分别授权本轮输入和答复。撤销接管后不保留正文授权', async () => {
+      const next = await preview([], [user, engine, reply]);
+      const parent = control('对话组合 · 接管任务流程');
+      const input = control('任务引擎 · 读取本轮用户正文');
+      const output = control('任务引擎 · 读取最终回复正文');
+      const dialog = document.querySelector('[role=dialog]')!;
+      for (const text of [
+        '请先允许「对话组合 · 接管任务流程」', '用户输入或插话', '最终可见的回复正文', '仅交给当前组合选用的本插件',
+        '转交给已授权的服务', '不包含内部推理、原始工具输出和附件',
+      ]) expect(dialog.textContent).toContain(text);
+      expect(input.disabled).toBe(true);
+      expect(output.disabled).toBe(true);
+      await act(async () => parent.click());
+      expect(input.disabled).toBe(false);
+      expect(output.disabled).toBe(false);
+      expect(input.getAttribute('aria-checked')).toBe('false');
+      await act(async () => input.click());
+      expect(output.getAttribute('aria-checked')).toBe('false');
+      await act(async () => output.click());
+      expect(input.getAttribute('aria-checked')).toBe('true');
+      expect(output.getAttribute('aria-checked')).toBe('true');
+      await act(async () => parent.click());
+      for (const item of [input, output]) {
+        expect(item.disabled).toBe(true);
+        expect(item.getAttribute('aria-checked')).toBe('false');
+      }
+      await act(async () => parent.click());
+      await act(async () => output.click());
+      expect(input.getAttribute('aria-checked')).toBe('false');
+      const grants = [engine, reply];
+      ipc.mockResolvedValueOnce({ ...plugin, manifest: next, grants });
+      await click('安装并启用');
+      expect(ipc).toHaveBeenLastCalledWith('plugin_install', expect.objectContaining({ grants }));
+    });
+
+    it('必需的引擎和用户正文不连带授权可选答复', async () => {
+      const grants = [engine, user];
+      const next = await preview(grants, [reply]);
+      const output = control('任务引擎 · 读取最终回复正文');
+      expect(output.disabled).toBe(false);
+      expect(output.getAttribute('aria-checked')).toBe('false');
+      expect(document.querySelectorAll('[role=dialog] [role=switch]')).toHaveLength(1);
+      ipc.mockResolvedValueOnce({ ...plugin, manifest: next, grants });
+      await click('安装并启用');
+      expect(ipc).toHaveBeenLastCalledWith('plugin_install', expect.objectContaining({ grants }));
+    });
+
+    it('引擎本身可选时不能要求正文必需', async () => {
+      await preview([reply], [engine]);
+      expect(document.body.textContent).toContain('未将「接管任务流程」列为必需权限');
+      expect(button('安装并启用')?.disabled).toBe(true);
+      await act(async () => control('对话组合 · 接管任务流程').click());
+      expect(button('安装并启用')?.disabled).toBe(true);
+      expect(ipc.mock.calls.some(([name]) => name === 'plugin_install')).toBe(false);
+    });
+  });
+
+  it.each([false, true])('任务引擎、历史正文、上下文编排和工具清单须分别授权并在组合中启用（手机 %s）', async (mobile) => {
+    const events = ['agentEngine', 'historyView', 'contextAssembly', 'toolRegistry'] as const;
+    const next: PluginManifest = {
+      ...manifest, api: '^2.9', actions: [],
+      services: { routes: [], settings: [], hooks: events.map((event, i) => ({ event, op: i + 1 })) },
+      permissions: { required: [], optional: events.map((event) => `hook:${event}`) },
+    };
+    const grants = ['hook:contextAssembly', 'hook:toolRegistry'];
+    pick.mockResolvedValueOnce('controls.zip');
+    ipc.mockResolvedValueOnce([])
+      .mockResolvedValueOnce({ manifest: next, digest: plugin.digest, current: null, downgrade: false })
+      .mockResolvedValueOnce({
+        ...plugin, manifest: next, grants,
+        services: { accounts: [], activeAccount: null, settings: {}, hasData: false },
+      });
+    await render({ mobile });
+    await click('导入插件');
+    const dialog = document.querySelector('[role=dialog]')!;
+    for (const text of [
+      '加入组合', '可能产生额外费用', '每个组合只能选一个任务引擎', '可读取已完成旧轮次',
+      '消息正文可能包含你粘贴的敏感信息', '估算长度，不读取正文', '子任务继承限制', '原有审批仍有效',
+    ]) expect(dialog.textContent).toContain(text);
+    const switches = [...dialog.querySelectorAll<HTMLButtonElement>('[role=switch]')];
+    expect(switches.map((item) => item.getAttribute('aria-label'))).toEqual([
+      '对话组合 · 接管任务流程', '对话组合 · 编排历史轮次', '对话组合 · 组装模型上下文', '对话组合 · 编排可用工具',
+    ]);
+    for (const item of switches.slice(2)) await act(async () => item.click());
+    expect(switches.map((item) => item.getAttribute('aria-checked'))).toEqual(['false', 'false', 'true', 'true']);
+    await click('安装并启用');
+    expect(ipc).toHaveBeenLastCalledWith('plugin_install', expect.objectContaining({ grants }));
+    expect(host.textContent).toContain('对话组合 · 已授权 2/4');
+    expect(host.textContent).not.toContain('自动运行 · 已授权');
+  });
+
   it.each([false, true])('对话组合的请求、分段回复、工具策略、输出处理与多角色分别授权（手机 %s）', async (mobile) => {
     const events = ['modelRequest', 'replyStream', 'toolPolicy', 'toolOutput', 'agentTeam'] as const;
     const next: PluginManifest = {
@@ -839,14 +1141,16 @@ describe('本机插件设置', () => {
     expect(ipc).toHaveBeenLastCalledWith('plugin_install', expect.objectContaining({ grants }));
   });
 
-  it.each([false, true])('旧包预留的主动申请和工具分享权限没有明确声明时仍不可授权（手机 %s）', async (mobile) => {
+  it.each([false, true])('旧包预留的主动申请、引擎正文和工具分享权限没有明确声明时仍不可授权（手机 %s）', async (mobile) => {
     const old: PluginManifest = {
       ...manifest, api: '^2.7', actions: [],
       services: {
         routes: [], settings: [],
         tools: [{ id: 'search', name: '查找', description: '查询记录', parameters: { type: 'object' }, op: 1 }],
       },
-      permissions: { required: [], optional: ['tool:search', 'output.share', 'invoke:model.ask'] },
+      permissions: { required: [], optional: [
+        'tool:search', 'output.share', 'invoke:model.ask', 'hook:agentEngine', 'engine.userText', 'engine.replyText',
+      ] },
     };
     pick.mockResolvedValueOnce('old.zip');
     ipc.mockResolvedValueOnce([])
@@ -855,7 +1159,7 @@ describe('本机插件设置', () => {
     await render({ mobile });
     await click('导入插件');
     const dialog = document.querySelector('[role=dialog]')!;
-    expect(dialog.textContent?.match(/当前版本不支持/g)).toHaveLength(2);
+    expect(dialog.textContent?.match(/当前版本不支持/g)).toHaveLength(5);
     const switches = dialog.querySelectorAll<HTMLButtonElement>('[role=switch]');
     expect(switches).toHaveLength(1);
     await act(async () => switches[0].click());

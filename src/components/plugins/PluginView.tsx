@@ -8,6 +8,7 @@ import { PluginState } from './PluginState';
 import { PluginDataWidget } from './PluginDataWidget';
 import type { SourceNode } from './PluginSource';
 import type { WidgetChannels } from './pluginWidgetChannels';
+import type { PaneLayout } from './pluginWorkspace';
 import { hostOperationLabels as labels, type HostOperation } from '@/lib/pluginHost';
 import { useMessagePluginState } from '@/hooks/messagePluginState';
 import { actionInput, inspectView, parseResult, referencesResult, viewTemplate } from './pluginViewModel';
@@ -33,6 +34,9 @@ interface Props {
   open: () => void;
   renderSlot: (id: string) => ReactNode;
   renderNative?: (id: string) => ReactNode;
+  renderPane?: (id: string, inRow: boolean) => ReactNode;
+  panes?: PaneLayout;
+  narrowPanes?: boolean;
   renderSource?: (node: SourceNode, label?: string) => ReactNode;
   content?: ReactNode;
   compact?: boolean;
@@ -57,6 +61,7 @@ const writes = new Set<HostOperation>([
 export function PluginView({
   states, openIcon, resetPrivate, channels, onReset, pluginName,
   node, context, output, resultVersion = 0, busy, run, open, renderSlot, renderSource, renderNative,
+  renderPane, panes, narrowPanes,
   cacheKey, content, compact, singleLine, host, outputResult, outputOrigin, Picker = Select,
 }: Props) {
   const { defaults, contentPath, allowsPublish } = useMemo(() => inspectView(node), [node]);
@@ -102,6 +107,7 @@ export function PluginView({
   }
 
   function render(item: UiNode, inRow = false): ReactNode {
+    if (panes?.empty.has(item)) return null;
     // 长模型名按剩余宽度截断，短徽章不被挤到只剩背景色。
     const modelRow = singleLine && inRow;
     const flowText = compact
@@ -111,9 +117,11 @@ export function PluginView({
       case 'stack':
       case 'row': {
         // 模型选择器本身就是单行按钮，纵向声明也要避免把真实名称挤到按钮外。
-        const row = item.kind === 'row' || !!singleLine;
+        // 窄屏下只改变同时包含面板和原生主区的一行，面板按钮仍可横向排列。
+        const stacked = narrowPanes && panes?.populated.has(item) && contentPath.has(item);
+        const row = (item.kind === 'row' && !stacked) || !!singleLine;
         // 文件画布占据剩余高度。即使在多层包裹下也要把 flex 尺寸传到原组件。
-        const fill = !compact && contentPath.has(item);
+        const fill = !compact && (contentPath.has(item) || (!narrowPanes && panes?.embedded.has(item)));
         const layout = row
           ? fill ? 'items-stretch' : compact ? 'items-center' : 'flex-wrap items-center'
           : 'flex-col';
@@ -313,6 +321,8 @@ export function PluginView({
         return renderSlot(item.id);
       case 'native':
         return renderNative?.(item.id);
+      case 'pane':
+        return renderPane?.(item.id, inRow);
       case 'output':
         return output && (
           <Group role="status" className="max-h-64 min-w-0 select-text overflow-auto whitespace-pre-wrap rounded-lg bg-fill-soft p-3 text-body leading-relaxed text-fg [overflow-wrap:anywhere]">

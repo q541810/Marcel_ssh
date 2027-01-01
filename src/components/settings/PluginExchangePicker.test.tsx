@@ -161,7 +161,119 @@ function toggle(label: string) {
   return item!;
 }
 
+function pointPair(dispatch: 'first' | 'collect'): ExchangeBinding {
+  const responder = installed({
+    ...base, api: '^2.9',
+    services: {
+      settings: [], routes: base.services!.routes, subscribes: [{ ...eventSpec, dispatch }],
+    },
+    permissions: { required: ['respond:text.done'], optional: ['files.read', 'files.write', 'network:notify'] },
+  });
+  const owner = installed({
+    ...provider.manifest, api: '^2.9',
+    services: {
+      settings: [], routes: provider.manifest.services!.routes,
+      publishes: [{ id: 'text.done', name: '已翻译', version: '3.0.0', dispatch, returns: { type: 'object' } }],
+    },
+    permissions: { required: ['point:text.done'], optional: ['files.read', 'files.share', 'network:convert'] },
+  });
+  plugins = [responder, owner];
+  const binding = { ...optional, dispatch, required: true };
+  load.mockResolvedValue([binding]);
+  return binding;
+}
+
 describe.each([false, true])('本机插件协作（手机 %s）', (mobile) => {
+  it('手动连接扩展点前披露输入、文件和返回结果的去向，确认后展示双方', async () => {
+    const binding = pointPair('first');
+    await render(mobile);
+    expect(host.textContent).toContain('开放扩展点 · 已翻译');
+    expect(host.textContent).toContain('响应扩展点 · 翻译完成');
+    expect(host.textContent).toContain('取首个有效结果');
+    expect(host.textContent).not.toContain('未授权');
+    await choose('翻译完成发起方', 'sample.dictionary');
+    const preview = host.querySelector('[role=group][aria-label="便签 · 翻译完成"]')!;
+    expect(preview.textContent).toContain('发起方 · 词典 · sample.dictionary');
+    expect(preview.textContent).toContain('处理方 · 便签 · sample.notes');
+    expect(preview.textContent).toContain('收到发起方的输入和转交的文件');
+    expect(preview.textContent).toContain('处理结果会交回发起方，不附带文件');
+    expect(preview.textContent).toContain('收到首个非空结果后停止');
+    expect(preview.textContent).toContain('可向已选的协作插件转发数据和文件');
+    expect(preview.textContent).toContain(notify);
+    expect(preview.textContent).toContain(endpoint);
+    expect(preview.textContent).not.toContain('private.example.org');
+    await click('取消');
+    expect(write).not.toHaveBeenCalled();
+    await choose('翻译完成发起方', 'sample.dictionary');
+    write.mockResolvedValueOnce([bound(binding)]);
+    await click('确认选择');
+    expect(write).toHaveBeenCalledWith({ change: {
+      consumerId: base.id, consumerRevision: consumer.revision, kind: 'event', id: eventSpec.id,
+      selection: '', pluginId: provider.manifest.id, revision: provider.revision,
+    } });
+    expect(host.querySelector('section[aria-label="词典 · 插件协作"]')?.textContent)
+      .toContain('处理方 · 便签 · sample.notes');
+  });
+
+  it('检查扩展点依赖也要展示双方授权，处理方式不匹配时不能确认', async () => {
+    const binding = pointPair('collect');
+    const reason = '扩展点的处理方式不符合要求';
+    const mismatch = { ...binding, candidates: [{ ...binding.candidates[0], problem: reason }] };
+    load.mockResolvedValueOnce([mismatch]);
+    inspect.mockResolvedValueOnce({
+      ...plan, ready: false, steps: [{ binding: mismatch, status: 'incompatible', target: null, detail: '' }],
+    });
+    await render(mobile);
+    await click('检查依赖');
+    const review = () => host.querySelector('ol')!.textContent;
+    expect(review()).toContain('版本或处理方式不匹配');
+    expect(review()).toContain(reason);
+    expect(host.textContent).not.toContain('确认连接 1 项');
+    expect(apply).not.toHaveBeenCalled();
+    await click('收起检查结果');
+    await render(mobile, false);
+    await render(mobile);
+    inspect.mockResolvedValueOnce({
+      ...plan, steps: [{ binding, status: 'connect', target: binding.candidates[0], detail: '' }],
+    });
+    await click('检查依赖');
+    expect(review()).toContain('收集每一份结果');
+    expect(review()).toContain(notify);
+    expect(review()).toContain(endpoint);
+    expect(review()).not.toContain('private.example.org');
+    apply.mockResolvedValueOnce([bound(binding)]);
+    await click('确认连接 1 项');
+    expect(apply).toHaveBeenCalledOnce();
+    expect(trigger('翻译完成发起方')?.textContent).toBe('词典');
+  });
+
+  it('扩展点的发布和处理单独授权，同名旧事件权限不生成开关', async () => {
+    pointPair('first');
+    const manifest: PluginManifest = {
+      ...base, api: '^2.9',
+      services: {
+        settings: [], routes: [],
+        publishes: plugins[1].manifest.services!.publishes,
+        subscribes: plugins[0].manifest.services!.subscribes,
+      },
+      permissions: { required: [], optional: [
+        'point:text.done', 'respond:text.done', 'subscribe:text.done', 'publish:text.done',
+      ] },
+    };
+    plugins = [{ ...installed(manifest), grants: [], enabled: false }];
+    await render(mobile);
+    await click('启用与管理');
+    const dialog = document.querySelector('[role=dialog]')!;
+    expect(dialog.querySelectorAll('[role=switch]')).toHaveLength(2);
+    const send = toggle('开放扩展点 · 已翻译 · text.done');
+    const answer = toggle('响应扩展点 · 翻译完成 · text.done');
+    await act(async () => send.click());
+    expect(send.getAttribute('aria-checked')).toBe('true');
+    expect(answer.getAttribute('aria-checked')).toBe('false');
+    expect(dialog.textContent).toContain('结果会交回发起方');
+    expect(dialog.textContent).toContain('收到首个非空结果后停止');
+  });
+
   it('只在主动检查时预览，先展示下游订阅和数据接收方，再经一次确认连接全部必需项', async () => {
     const subscription = { id: 'words.changed', name: '词条更新', version: '^2', op: 9 };
     const dictionary = installed({
@@ -388,7 +500,7 @@ describe.each([false, true])('本机插件协作（手机 %s）', (mobile) => {
       services: { settings: [], routes: [] },
       permissions: { required: [], optional: [
         'host:draft.read', 'host:terminal.selection', 'host:chat.read', 'ui:win', 'ui:phone',
-        'provide:demo', 'require:demo', 'subscribe:demo', 'publish:demo', 'files.share', 'memory.manage',
+        'provide:demo', 'require:demo', 'subscribe:demo', 'publish:demo', 'point:demo', 'respond:demo', 'files.share', 'memory.manage',
       ] },
       ui: [
         { id: 'win', label: '草稿工具', slot: 'agent.input.right', platforms: ['windows'],
@@ -610,6 +722,7 @@ describe('协作依赖检查的失效与恢复', () => {
   it.each([
     { ...proposal, binding: { ...required, selection: 'updated' } },
     { ...proposal, binding: { ...required, consumerRevision: 'other' } },
+    { ...proposal, binding: { ...optional, dispatch: 'first' as const }, target: null, status: 'optional' as const },
     { ...proposal, target: { ...available, revision: 'other' } },
     { ...proposal, target: null },
   ])('预览与本机快照不符时不展示错误接收方或提交（%#）', async (step) => {

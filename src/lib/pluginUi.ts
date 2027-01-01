@@ -39,6 +39,7 @@ export type UiNode =
   | { kind: 'host'; label: string; operation: HostOperation; input?: string; field?: string }
   | { kind: 'open'; label: string }
   | { kind: 'slot'; id: string }
+  | { kind: 'pane'; id: string }
   | { kind: 'native'; id: string }
   | { kind: 'source'; path?: string; format?: 'text' | 'code' | 'badge' }
   | { kind: 'content' | 'output' }

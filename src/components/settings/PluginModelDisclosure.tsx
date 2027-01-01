@@ -9,7 +9,7 @@ import {
   type PluginManifest,
   type ServiceRoute,
 } from '@/lib/localPlugins';
-import { hasExchange } from '@/lib/pluginExchange';
+import { exchangeAccess, hasExchange } from '@/lib/pluginExchange';
 import { modelProviderTarget, type ModelTarget } from '@/lib/useModelPlugins';
 import { PluginQueryDisclosure } from '@/components/plugins/PluginQueryDisclosure';
 
@@ -169,8 +169,7 @@ export function PluginAccessSummary({ plugin, model = false, modelRouteId }: {
   const routes = grantedRoutes(manifest, grants).filter(({ id }) => id !== modelRouteId);
   const account = activePluginAccount(plugin);
   const exchange = hasExchange(manifest.services);
-  const canForward = manifest.services.requires?.some(({ id }) => grants.includes('require:' + id)) ||
-    manifest.services.publishes?.some(({ id }) => grants.includes('publish:' + id));
+  const { forward } = exchangeAccess(manifest.services, grants);
   return (
     <div className="space-y-2 text-meta text-fg-secondary">
       {account && (
@@ -187,7 +186,7 @@ export function PluginAccessSummary({ plugin, model = false, modelRouteId }: {
       {grants.includes(STORAGE_LOCAL) && <p>插件可在本机保存和读取数据。</p>}
       {exchange && grants.includes(FILES_READ) && <p>可读取本次调用交给它的文件。</p>}
       {exchange && grants.includes(FILES_WRITE) && <p>可在本机生成文件。</p>}
-      {canForward && (
+      {forward && (
         <p>可向已选的协作插件转发数据{grants.includes(FILES_SHARE) && '和文件'}。
           对方可按自己的权限保存或发送到联网服务。</p>
       )}

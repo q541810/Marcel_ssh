@@ -90,7 +90,7 @@ function ProfileRow({ profile, registry, active, issue, busy, onEdit, onApply }:
         </span>}
       </div>
       <p className="text-meta text-fg-secondary">
-        {plugins.length > 1 ? '处理顺序 · ' : plugins.length ? '参与插件 · ' : '不使用 Agent 插件'}
+        {plugins.length > 1 ? 'Agent 处理顺序 · ' : plugins.length ? '参与插件 · ' : '不使用 Agent 插件'}
         {plugins.map((plugin, index) => (
           <span key={plugin.id}>
             {index > 0 && ' → '}<bdi>{plugin.name}</bdi>{showIds && <>（<bdi>{plugin.id}</bdi>）</>}

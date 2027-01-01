@@ -10,7 +10,7 @@ import {
 import type { ToolCallInfo } from '@/lib/types';
 import { ApprovalTarget } from './ApprovalTarget';
 import { PluginRouteApproval } from './PluginRouteApproval';
-import { HIDDEN_FORMATTING, singleLine } from './pluginApprovalLabels';
+import { continuationApproval, HIDDEN_FORMATTING, singleLine } from './pluginApprovalLabels';
 
 type PluginApprovalMetadata = {
   kind: 'pluginApproval';
@@ -194,6 +194,26 @@ export const PluginApproval = memo(function PluginApproval({
         {heading}
         <PluginRouteApproval toolCall={toolCall} />
       </div>;
+    }
+    if (metadata.action === 'continueTask') {
+      const continuation = continuationApproval(toolCall);
+      return (
+        <div className="min-w-0 space-y-2 [overflow-wrap:anywhere]">
+          {heading}
+          {continuation ? (
+            <>
+              <p className="text-meta leading-relaxed text-amber-300">
+                模型已经回复。继续后可能再次调用模型并产生额外费用。
+              </p>
+              <div className="text-meta text-fg-secondary">继续原因</div>
+              <pre dir="auto" className="max-h-60 overflow-auto whitespace-pre-wrap rounded-lg border border-edge bg-surface-sunken p-3 text-read leading-relaxed text-fg">
+                {continuation.reason}
+              </pre>
+              <p className="text-meta text-fg-secondary">拒绝将停止本轮并保留已有回复。</p>
+            </>
+          ) : <p className="text-meta text-amber-300">无法核实继续原因，请拒绝本次申请。</p>}
+        </div>
+      );
     }
     const subtask = metadata.action === 'subtask';
     const { description, prompt, mode, reason, role: rawRole, name, argumentsJson, host } = toolCall.arguments ?? {};

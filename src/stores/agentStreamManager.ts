@@ -460,6 +460,15 @@ export async function attachStreamListener(
         return;
       }
 
+      if (ev.type === 'pluginEngineContinued') {
+        // 用户已同意在完整回复之后继续工作。只切换输出气泡，保留任务、队列和订阅。
+        if (ev.conversationId === conversationId) {
+          settleComposing(handler, conversationId);
+          cleanupStreamState(taskId);
+        }
+        return;
+      }
+
       if (ev.type === 'conversationTitle') {
         if (ev.conversationId === conversationId) input.title(ev.dbId, ev.title);
         return;

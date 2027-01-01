@@ -24,7 +24,7 @@ export function DesktopPluginWorkspace({ children, exclusive = false, agentPrima
     <div className="flex min-h-0 min-w-0 flex-1">
       <div className="flex min-h-0 min-w-0 flex-1 flex-col">
         <PluginWorkspaceTabs workspace={workspace} />
-        <PluginLayoutSlot name="app.workspace.body" hidden={!!workspace.selected} disabled={exclusive} revealOriginal={reveal}
+        <PluginLayoutSlot name="app.workspace.body" hidden={!!workspace.selected} disabled={exclusive} revealOriginal={reveal} revealPart="main"
           className="flex-1 overflow-hidden" bodyClassName="overflow-auto overscroll-contain">
           {children}
         </PluginLayoutSlot>

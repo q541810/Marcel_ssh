@@ -1,7 +1,9 @@
 import Button from '@/components/ui/Button';
 import { FILES_READ, FILES_SHARE, FILES_WRITE, pluginAccountIssue, type InstalledPlugin } from '@/lib/localPlugins';
 import type { DependencyStep } from '@/lib/pluginDependencies';
-import { hasExchange, needsExchange, type ExchangeBinding } from '@/lib/pluginExchange';
+import {
+  dispatchModes, hasExchange, needsExchange, publishedPermission, type ExchangeBinding,
+} from '@/lib/pluginExchange';
 import type { PluginControls } from './PluginDialog';
 import { PluginAccessSummary } from './PluginModelDisclosure';
 import { exchangeKey, type usePluginExchange } from './usePluginExchange';
@@ -20,24 +22,36 @@ function Identity({ plugin }: { plugin: InstalledPlugin }) {
   return <><bdi>{name}</bdi> · <bdi>{id}</bdi> · {version}</>;
 }
 
-/** 订阅事件时接收方是选择来源的插件；调用能力时接收方是选中的提供方。 */
+function labels({ kind, dispatch }: Pick<ExchangeBinding, 'kind' | 'dispatch'>) {
+  if (dispatch) return { action: '响应扩展点', offer: '开放扩展点', consumer: '处理方', provider: '发起方' };
+  return kind === 'event'
+    ? { action: '订阅', offer: '发布事件', consumer: '订阅方', provider: '事件来源' }
+    : { action: '调用', offer: '提供能力', consumer: '调用方', provider: '提供方' };
+}
+
+/** 订阅者接收事件，扩展点处理方还会把结果交还给发起方。 */
 function ExchangeAccess({ binding, provider, consumer }: {
   binding: ExchangeBinding;
   provider: InstalledPlugin;
   consumer: InstalledPlugin;
 }) {
   const event = binding.kind === 'event';
+  const roles = labels(binding);
   const receiver = event ? consumer : provider;
   const sender = event ? provider : consumer;
   const files = sender.grants.includes(FILES_SHARE) && receiver.grants.includes(FILES_READ);
   const returnsFiles = !event && provider.grants.includes(FILES_WRITE) && consumer.grants.includes(FILES_READ);
   const issue = pluginAccountIssue(receiver);
+  const senderIssue = binding.dispatch && pluginAccountIssue(sender);
   return (
     <div className="space-y-1 text-meta text-fg-secondary">
-      <p>{event ? '事件来源' : '调用方'} · <Identity plugin={sender} /></p>
-      <p className="text-fg">{event ? '订阅方' : '提供方'} · <Identity plugin={receiver} /></p>
-      <p>{event ? '发布时，订阅方会自动收到事件内容' : '调用时，提供方会收到输入'}
+      <p>{event ? roles.provider : roles.consumer} · <Identity plugin={sender} /></p>
+      {binding.dispatch && <PluginAccessSummary plugin={sender} />}
+      {senderIssue && <p className="text-amber-500">{senderIssue}。</p>}
+      <p className="text-fg">{event ? roles.consumer : roles.provider} · <Identity plugin={receiver} /></p>
+      <p>{binding.dispatch ? '处理方会自动收到发起方的输入' : event ? '发布时，订阅方会自动收到事件内容' : '调用时，提供方会收到输入'}
         {files && '和转交的文件'}。{!event && <>结果{returnsFiles && '和返回的文件'}会交给调用方。</>}
+        {binding.dispatch && <>处理结果会交回发起方，不附带文件。{dispatchModes[binding.dispatch].detail}</>}
         双方分别按自己的授权处理数据。</p>
       <PluginAccessSummary plugin={receiver} />
       {issue && <p className="text-amber-500">{issue}。</p>}
@@ -69,17 +83,20 @@ function DependencyRow({ step, exchange, withSummary, disabled }: {
   const access = consumer && provider && (linked || proposed) && (
     <ExchangeAccess binding={binding} provider={withSummary(provider)} consumer={withSummary(consumer)} />
   );
+  const statusText = status === 'stale' && !binding.pluginId ? '已断开'
+    : status === 'incompatible' && kind === 'event' ? '版本或处理方式不匹配' : dependencyStatus[status];
   return (
     <li className="space-y-1.5 py-2">
       <div className="flex flex-wrap items-baseline justify-between gap-x-2 gap-y-1">
         <p className="min-w-0 font-medium text-fg">
-          <bdi>{consumerName}</bdi> · {kind === 'event' ? '订阅' : '调用'} · <bdi>{name}</bdi>
+          <bdi>{consumerName}</bdi> · {labels(binding).action} · <bdi>{name}</bdi>
         </p>
         <span className={proposed ? 'text-indigo-500' : required && !linked ? 'text-amber-500' : ''}>
-          {required ? '必需' : '可选'} · {status === 'stale' && !binding.pluginId ? '已断开' : dependencyStatus[status]}
+          {required ? '必需' : '可选'} · {statusText}
         </span>
       </div>
       <p><bdi>{id}</bdi> · 要求 <bdi>{version}</bdi>
+        {binding.dispatch && <> · {dispatchModes[binding.dispatch].label}</>}
         {target && <> · <bdi>{target.name}</bdi> · 接口 <bdi>{target.version}</bdi></>}
       </p>
       {detail && <p>{detail}</p>}
@@ -156,8 +173,7 @@ function ExchangeRow({ binding, plugin, exchange, Picker, disabled, withSummary 
   binding: ExchangeBinding;
 }) {
   const { id, name, pluginId, revision, candidates, required, problem, granted } = binding;
-  const event = binding.kind === 'event';
-  const role = event ? '事件来源' : '提供方';
+  const { action, provider: role } = labels(binding);
   const current = candidates.find((c) => c.pluginId === pluginId && !c.problem &&
     (c.revision === revision || binding.waitingForDependencies));
   const invalid = !!pluginId && !current;
@@ -193,9 +209,11 @@ function ExchangeRow({ binding, plugin, exchange, Picker, disabled, withSummary 
       ref={(node) => exchange.registerChoice(binding, node)}>
       <div className="flex flex-wrap items-center gap-x-3 gap-y-1.5">
         <div className="min-w-0 flex-1 basis-40">
-          <span className="font-medium text-fg">{event ? '订阅' : '调用'} · <bdi>{name}</bdi></span>
+          <span className="font-medium text-fg">{action} · <bdi>{name}</bdi></span>
           <span className="ml-2 whitespace-nowrap text-fg-secondary">{required ? '必需' : '可选'}</span>
-          <p><bdi>{id}</bdi> · <bdi>{binding.version}</bdi></p>
+          <p><bdi>{id}</bdi> · <bdi>{binding.version}</bdi>
+            {binding.dispatch && <> · {dispatchModes[binding.dispatch].label}</>}
+          </p>
         </div>
         {granted && (!!pluginId || !!candidates.length) && (
           <div className="min-w-0 max-w-full flex-1 basis-48">
@@ -228,7 +246,7 @@ function ExchangeRow({ binding, plugin, exchange, Picker, disabled, withSummary 
           )}
           {!available && (
             <div className="space-y-0.5">
-              <p>本机没有可用的{role}，请安装或启用支持此接口版本的插件并授权。</p>
+              <p>本机没有可用的{role}，请安装或启用支持此接口版本{binding.kind === 'event' && '和处理方式'}的插件并授权。</p>
               {candidates.map((candidate) => (
                 <p key={candidate.pluginId}>
                   <bdi>{candidate.name}</bdi> · <bdi>{candidate.pluginId}</bdi> · {candidate.version} · {candidate.problem}
@@ -293,8 +311,8 @@ export function PluginExchangePicker(props: Props) {
   const reviewing = exchange.last === manifest.id;
   const draft = exchange.draft;
   const offers = [
-    ...services.provides?.map((item) => ({ ...item, event: false })) ?? [],
-    ...services.publishes?.map((item) => ({ ...item, event: true })) ?? [],
+    ...services.provides?.map((item) => ({ ...item, kind: 'capability' as const, dispatch: undefined })) ?? [],
+    ...services.publishes?.map((item) => ({ ...item, kind: 'event' as const })) ?? [],
   ];
   return (
     <section aria-label={manifest.name + ' · 插件协作'}
@@ -315,22 +333,23 @@ export function PluginExchangePicker(props: Props) {
       </div>
       {canCheck && reviewing && <DependencyReview {...props} />}
       {offers.map((item) => {
-        const key = (item.event ? 'publish:' : 'provide:') + item.id;
+        const key = item.kind === 'event' ? publishedPermission(item) : 'provide:' + item.id;
+        const roles = labels(item);
         const authorized = active && grants.includes(key);
         const connected = exchange.rows?.filter((row) => row.pluginId === manifest.id &&
-          row.revision === plugin.revision && row.id === item.id && row.kind === (item.event ? 'event' : 'capability'));
+          row.revision === plugin.revision && row.id === item.id && row.kind === item.kind && row.dispatch === item.dispatch);
         return (
           <div key={key}>
-            <p>{item.event ? '发布事件' : '提供能力'} · <bdi className="text-fg">{item.name}</bdi> · {item.version}</p>
-            <p><bdi>{item.id}</bdi>{!authorized && ' · 未授权'}</p>
+            <p>{roles.offer} · <bdi className="text-fg">{item.name}</bdi> · {item.version}</p>
+            <p><bdi>{item.id}</bdi>{item.dispatch && <> · {dispatchModes[item.dispatch].label}</>}{!authorized && ' · 未授权'}</p>
             {authorized && (connected?.length
               ? connected.map((row) => (
                 <p key={row.consumerId}>
-                  {item.event ? '订阅方' : '调用方'} · <bdi>{row.consumerName}</bdi> · <bdi>{row.consumerId}</bdi>
+                  {roles.consumer} · <bdi>{row.consumerName}</bdi> · <bdi>{row.consumerId}</bdi>
                   {exchange.incomplete.has(row.consumerId) && ' · 待配置'}
                 </p>
               ))
-              : <p>可在{item.event ? '订阅方' : '调用方'}的「插件协作」中选择此{item.event ? '来源' : '提供方'}。</p>)}
+              : <p>可在{roles.consumer}的「插件协作」中选择此{roles.provider}。</p>)}
           </div>
         );
       })}

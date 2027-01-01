@@ -2,6 +2,7 @@ import { invoke } from '@tauri-apps/api/core';
 import { open } from '@tauri-apps/plugin-dialog';
 import { parseAppError } from './errors';
 import { withForegroundKeepAlive } from './mobileBridge';
+import { isDialogCancelled } from './sftp-helpers';
 import { hasExchange, type ExchangeServices } from './pluginExchange';
 import type { UiContribution, UiRegistration } from './pluginUi';
 
@@ -112,6 +113,10 @@ export const profileHookLabels = {
   toolPolicy: '调整工具超时与重试',
   toolOutput: '加工指定工具的输出',
   agentTeam: '编排多角色子任务',
+  agentEngine: '接管任务流程',
+  historyView: '编排历史轮次',
+  contextAssembly: '组装模型上下文',
+  toolRegistry: '编排可用工具',
 } as const;
 export type HookEvent = 'userMessage' | 'beforeModel' | 'beforeTool' | 'afterTool' | 'taskFinished' | 'conversationEnd'
   | keyof typeof profileHookLabels;
@@ -143,6 +148,30 @@ export interface JobSpec {
   waitFor?: JobWait[];
 }
 
+export interface PluginImporter {
+  id: string;
+  name: string;
+  extensions: string[];
+  archive: boolean;
+  op: number;
+}
+
+/** 预览和安装使用同一次选择的转换器，不能按名称重新查找。 */
+export interface PluginImportTarget {
+  id: string;
+  revision: string;
+  format: string;
+}
+
+export interface PluginImportSource {
+  adapterId: string;
+  adapterName: string;
+  adapterVersion: string;
+  format: string;
+  sourceId: string;
+  sourceDigest: string;
+}
+
 export function jobWaitDescription(job: JobSpec) {
   const waits = job.waitFor ?? [];
   const events = waits.filter((event) => event !== 'input').map((event) => jobWaitLabels[event]);
@@ -153,6 +182,7 @@ export function jobWaitDescription(job: JobSpec) {
 }
 
 export interface Services extends ExchangeServices {
+  importers?: PluginImporter[];
   accounts?: AccountSpec | null;
   quotaOp?: number;
   catalog?: { op: number; models?: boolean } | null;
@@ -216,6 +246,8 @@ export interface PluginManifest {
   api: string;
   app?: string | null;
   runtime: string;
+  runtimeFeatures?: string[];
+  imported?: PluginImportSource;
   platforms: string[];
   permissions: { required: string[]; optional: string[] };
   actions: { id: string; name: string; op: number }[];
@@ -277,10 +309,34 @@ export function pluginActionOptions({ actions }: PluginManifest) {
 export const routePermission = (route: ServiceRoute) => `network:${route.id}`;
 export const toolPermission = (tool: PluginTool) => `tool:${tool.id}`;
 export const providerPermission = (kind: ProviderKind) => `provider:${kind}`;
-export const hookPermission = (hook: HookSpec) => `hook:${hook.event}`;
+export const hookPermission = (hook: Pick<HookSpec, 'event'>) => `hook:${hook.event}`;
+export const AGENT_ENGINE_PERMISSION = hookPermission({ event: 'agentEngine' });
+export const engineTextAccess = new Map<string, [string, string]>([
+  ['engine.userText', ['读取本轮用户正文', '决定下一步时，可读取本轮最近接收的用户输入或插话，包括其他插件改写后的文字。']],
+  ['engine.replyText', ['读取最终回复正文', '模型答复后，可读取本次最终可见的回复正文。']],
+]);
+
+/** 旧包中同名的预留权限不构成引擎声明。 */
+export function hasTaskEngine(manifest: PluginManifest, permissions: string[]) {
+  return permissions.includes(AGENT_ENGINE_PERMISSION) &&
+    !!manifest.services?.hooks?.some((hook) => hook.event === 'agentEngine');
+}
+
 export const servicePermission = (operation: string) => `invoke:${operation}`;
 export const automationPermission = (task: AutomationSpec) => `automation:${task.id}`;
 export const jobPermission = (job: JobSpec) => `job:${job.id}`;
+export const importerPermission = (format: PluginImporter) => `importer:${format.id}`;
+
+export function importerFileTypes(format: PluginImporter) {
+  const extensions = format.extensions.map((item) => '.' + item).join('、');
+  return [format.archive ? 'ZIP 格式' : '单个文件', extensions].filter(Boolean).join(' · ');
+}
+
+export function grantedImporters(plugin: InstalledPlugin) {
+  if (!plugin.enabled || plugin.problem || plugin.needsRegrant || !plugin.services) return [];
+  return plugin.manifest.services?.importers?.filter((format) =>
+    plugin.grants.includes(importerPermission(format))) ?? [];
+}
 
 /** 旧包可能预留同名可选权限。只有实际声明的扩展才允许授权。 */
 export function supportsPluginFiles(services: Services) {
@@ -437,24 +493,30 @@ export const pluginSelectProvider = (
 
 /** 手机的系统文件选择器可能无法按自定义扩展名筛选，原样保留 SAF URI。
  * 不在 WebView 读入或缓存插件字节，安装时宿主会重新读文件并核对摘要。 */
-export function choosePlugin(mobile: boolean, keepAlive: boolean) {
+export function choosePlugin(mobile: boolean, keepAlive: boolean, format?: PluginImporter) {
+  const extensions = format ? format.extensions : ['marcel-plugin', 'zip'];
   return withForegroundKeepAlive(keepAlive, () =>
     open({
-      title: '选择插件包',
+      title: format ? '选择要转换的插件' : '选择插件包',
       multiple: false,
-      filters: mobile ? undefined : [{ name: 'Marcel 插件', extensions: ['marcel-plugin', 'zip'] }],
+      filters: mobile || !extensions.length ? undefined : [{ name: format ? '兼容插件' : 'Marcel 插件', extensions }],
     }),
-  );
+  ).catch((err: unknown) => {
+    // Android 取消系统选择器会抛错。普通安装、兼容导入、热重载均按桌面的空结果处理。
+    if (isDialogCancelled(err)) return null;
+    throw err;
+  });
 }
 
-export const inspectPlugin = (path: string, requestId: string) =>
-  invoke<PluginPreview>('plugin_inspect', { path, requestId });
+export const inspectPlugin = (path: string, requestId: string, importer?: PluginImportTarget) =>
+  invoke<PluginPreview>('plugin_inspect', { path, requestId, ...(importer && { importer }) });
 
 export const installPlugin = (
   path: string,
   preview: PluginPreview,
   grants: string[],
   requestId: string,
+  importer?: PluginImportTarget,
 ) =>
   invoke<InstalledPlugin>('plugin_install', {
     path,
@@ -462,6 +524,7 @@ export const installPlugin = (
     expectedRevision: preview.current?.revision ?? null,
     grants,
     requestId,
+    ...(importer && { importer }),
   }).then(notifyChange);
 
 function target(plugin: InstalledPlugin) {

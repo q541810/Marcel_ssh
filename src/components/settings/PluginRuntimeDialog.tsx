@@ -3,9 +3,9 @@ import Button from '@/components/ui/Button';
 import { getErrorMessage } from '@/lib/errors';
 import { choosePlugin, type InstalledPlugin, type PluginPreview } from '@/lib/localPlugins';
 import {
-  inspectPluginReload, pluginDiagnostics, reloadPlugin, runtimeLabel, type PluginDiagnostics, type PluginTarget,
+  inspectPluginReload, pluginDiagnostics, reloadPlugin, runtimeFeatureLabel, runtimeLabel, type PluginDiagnostics, type PluginTarget,
 } from '@/lib/pluginRuntime';
-import { formatSize, isDialogCancelled } from '@/lib/sftp-helpers';
+import { formatSize } from '@/lib/sftp-helpers';
 import type { PluginControls } from './PluginDialog';
 import { PluginJobs } from './PluginJobs';
 import { uiPlatforms } from './pluginUiPermissions';
@@ -41,6 +41,9 @@ function Capabilities({ report }: { report: PluginDiagnostics }) {
         <div className="select-text space-y-2 py-1">
           <p>以下是本机支持的能力。插件实际获得的权限请在「管理」中查看。</p>
           <p>运行环境 {catalog.runtimes.map(runtimeLabel).join('、')}</p>
+          {!!catalog.runtimeFeatures?.length && (
+            <p>可用功能 {catalog.runtimeFeatures.map(runtimeFeatureLabel).join('、')}</p>
+          )}
           <p>
             最多同时运行 {limits.executionSlots} 个实例 · 单实例 WASM 线性内存 {formatSize(limits.wasmLinearMemoryBytes)}
           </p>
@@ -176,7 +179,7 @@ export function PluginRuntimeDialog({
         else onReplace(path, preview);
       });
     } catch (err) {
-      if (!token.signal.aborted && !isDialogCancelled(err)) setError(getErrorMessage(err));
+      if (!token.signal.aborted) setError(getErrorMessage(err));
     } finally {
       if (!token.signal.aborted) setPicking(false);
     }
@@ -225,7 +228,12 @@ export function PluginRuntimeDialog({
             </>
           ) : (
             <RuntimeReports target={target} plugin={plugin} open={open} incomplete={incomplete} onConflict={onConflict}>
-              {enabled && (
+              {enabled && manifest.imported ? (
+                <p className="text-meta text-fg-secondary">
+                  要更新此插件，请在「<bdi>{manifest.imported.adapterName}</bdi>」点「兼容导入」，使用
+                  <bdi>{manifest.imported.format}</bdi> 格式重新选择原始文件。
+                </p>
+              ) : enabled && (
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <p className="min-w-0 flex-1 basis-36 text-meta text-fg-secondary">
                     手选本机插件包，核对后生效，无需重启。文件有变化时需要重新确认权限。

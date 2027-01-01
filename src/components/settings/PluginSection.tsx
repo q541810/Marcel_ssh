@@ -13,6 +13,7 @@ import {
   canConfigureServices,
   canProvide,
   choosePlugin,
+  grantedImporters,
   hookPermission,
   inspectPlugin,
   isModelPluginEnabled,
@@ -190,7 +191,8 @@ export function PluginSection({ desktop = false, active = true, keepAlive = fals
       {picking ? '选择中…' : '导入插件'}
     </Button>
   );
-  const description = '支持 .marcel-plugin 和 .zip 文件，插件和授权仅保存在此设备。';
+  const description = '支持 .marcel-plugin 和 .zip 文件，插件和授权仅保存在此设备。' +
+    (plugins.some((item) => grantedImporters(item).length) ? '其他格式请在对应插件下选择「兼容导入」。' : '');
   const items = (
     <>
       <PluginLayoutPreference desktop={desktop} />
@@ -277,6 +279,7 @@ export function PluginSection({ desktop = false, active = true, keepAlive = fals
         const modelCount = (manifest.services?.modelProviders?.length ?? 0) + Number(!!manifest.modelProvider);
         const availableModels = modelCount ? modelOptions.filter(({ pluginId }) => pluginId === manifest.id).length : 0;
         const ready = enabled && !problem && !plugin.needsRegrant;
+        const formats = grantedImporters(plugin);
         const incomplete = exchange.incomplete.has(manifest.id);
         const authorized = ready && !!plugin.services;
         const ui = [...pluginUiPermissions(manifest, platform)].filter(([, item]) => item.supported);
@@ -294,8 +297,19 @@ export function PluginSection({ desktop = false, active = true, keepAlive = fals
               </p>
               <p className="mt-0.5 text-meta text-fg-secondary">
                 {plugin.needsRegrant ? '待授权' : problem ? '不可用' : !enabled ? '已停用'
-                  : incomplete ? '待配置' : '已启用'} · <bdi>{manifest.id}</bdi>
+                  : incomplete ? '待配置' : '已启用'} · <bdi>{manifest.imported?.sourceId ?? manifest.id}</bdi>
               </p>
+              {manifest.imported && (
+                <p className="mt-1 text-meta text-fg-secondary">
+                  由「<bdi>{manifest.imported.adapterName}</bdi>」转换 · <bdi>{manifest.imported.format}</bdi> · 独立管理
+                </p>
+              )}
+              {ready && !!manifest.services?.importers?.length && (
+                <p className="mt-1 text-meta text-fg-secondary">
+                  兼容导入 · 已授权 {formats.length}/{manifest.services.importers.length} 种格式
+                  {formats.length < manifest.services.importers.length && '，可在「管理」中授权。'}
+                </p>
+              )}
               {problem && <p className="mt-1 text-meta text-red-500">{problem}</p>}
               {ready && manifest.services?.catalog && (
                 <p className="mt-1 text-meta text-fg-secondary">
@@ -366,6 +380,19 @@ export function PluginSection({ desktop = false, active = true, keepAlive = fals
               )}
             </div>
             <div className="ml-auto flex flex-wrap justify-end gap-2">
+              {formats.length > 0 && (
+                <Button
+                  variant="secondary"
+                  className="hit-area"
+                  size={size}
+                  aria-label={`兼容导入 · ${manifest.name} · ${manifest.id}`}
+                  disabled={locked}
+                  onClick={() => show({ kind: 'import', plugin: original })}
+                >
+                  <FileUp size={15} aria-hidden />
+                  兼容导入
+                </Button>
+              )}
               {configurable && (
                 <Button
                   variant={issue ? 'primary' : 'secondary'}
@@ -441,9 +468,9 @@ export function PluginSection({ desktop = false, active = true, keepAlive = fals
             description={description}
             keywords={['本机插件', 'WASM', 'WebAssembly', 'plugin', '授权', '回退', '试运行', '模型插件', '模型密钥', '插件设置', '插件账号', '界面扩展', '插件页面', 'OAuth',
               'Agent 工具', '服务提供方', '生图', '自动运行', 'Hooks', '插件协作', '插件依赖', '订阅事件', '应用操作',
-              '插件组合', '自定义模式', '上下文与历史压缩', '任务流程', '本机自动化', '定时任务', '查询额度',
+              '插件组合', ...Object.values(profileHookLabels), '扩展点', '本机自动化', '定时任务', '查询额度',
               '长任务', '任务与诊断', '运行诊断', '运行记录', '峰值内存', '本机能力', '热重载', 'JavaScript',
-              '动态能力', '刷新能力', '清除动态能力', ...Object.values(providerLabels)]}
+              '动态能力', '刷新能力', '清除动态能力', '兼容导入', '转换插件', ...Object.values(providerLabels)]}
             density="compact"
           >
             {importButton}
@@ -466,7 +493,7 @@ export function PluginSection({ desktop = false, active = true, keepAlive = fals
           Picker={Picker}
           platform={platform}
           keepAlive={keepAlive}
-          onReplace={(path, preview) => show({ kind: 'install', path, preview })}
+          onReplace={(path, preview, importer) => show({ kind: 'install', path, preview, importer })}
           view={session.view.kind === 'install' ? session.view : {
             ...session.view, plugin: withSummary(session.view.plugin),
           }}

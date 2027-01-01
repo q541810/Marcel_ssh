@@ -33,6 +33,7 @@ function matchesList(
   return plan.steps.every(({ binding, target, status }) => {
     const row = current.get(exchangeKey(binding));
     if (!row || row.selection !== binding.selection || row.pluginId !== binding.pluginId ||
+        row.dispatch !== binding.dispatch ||
         row.consumerRevision !== binding.consumerRevision || row.required !== binding.required ||
         installed.get(row.consumerId)?.revision !== binding.consumerRevision) return false;
     if (status !== 'connect' && status !== 'ready') return true;

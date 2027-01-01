@@ -120,6 +120,22 @@ async function click(text: string) {
 }
 
 describe.each([false, true])('本机插件任务与诊断（手机 %s）', (mobile) => {
+  it('按设备实际报告展示 JavaScript 兼容接口，旧目录没有此项时不误报', async () => {
+    report.catalog.platform = mobile ? 'android' : 'windows';
+    report.catalog.apiVersion = '2.9.0';
+    report.catalog.runtimeFeatures = ['js.compat'];
+    await render(mobile);
+    await click('任务与诊断');
+    expect(body()).toContain('可用功能 JavaScript 兼容接口（js.compat）');
+    expect(body()).not.toContain('所需功能');
+
+    delete report.catalog.runtimeFeatures;
+    await click('刷新诊断');
+    expect(body()).toContain('插件接口 2.9.0');
+    expect(body()).not.toContain('js.compat');
+    expect(calls('plugin_run')).toEqual([]);
+  });
+
   it('打开时只读本机记录，区分未采集和零值，按当前修订清空，额外内容不展示', async () => {
     if (mobile) {
       report.catalog.platform = 'android';
@@ -348,6 +364,19 @@ describe.each([false, true])('本机插件任务与诊断（手机 %s）', (mobi
     expect(calls('plugin_job_change')).toEqual(['resume', 'pause', 'resume'].map((action, i) => ({
       ...target, action, jobId: 'index', attempt: 'a' + (i + 1),
     })));
+  });
+
+  it('转换得到的插件仍能独立诊断，但不能用原始文件直接热重载', async () => {
+    plugin.manifest.imported = {
+      adapterId: 'demo.adapter', adapterName: '离线转换器', adapterVersion: '1.0.0',
+      format: 'source', sourceId: 'source.example', sourceDigest: 'c'.repeat(64),
+    };
+    await render(mobile);
+    await click('任务与诊断');
+    expect(calls('plugin_diagnostics')).toEqual([{ ...target, clear: false }]);
+    expect(button('从文件热重载')).toBeUndefined();
+    expect(body()).toContain('在「离线转换器」点「兼容导入」');
+    expect(pick).not.toHaveBeenCalled();
   });
 
   it('手选同一包并确认才重载，完整保留动态授权，不展示文件路径', async () => {

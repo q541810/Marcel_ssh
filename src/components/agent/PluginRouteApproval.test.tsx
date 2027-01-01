@@ -71,7 +71,37 @@ it.each(['桌面', '手机'])('%s切换必须展示目标、费用和适用范�
   expect(document.body.textContent).not.toContain('伪装');
 });
 
-it.each(['routeModel', 'tool', 'subtask', 'resume'])('收起审批时按能否看到目标决定快捷批准 %s', action => {
+it.each(['桌面', '手机'])('%s续跑前展示原因和额外费用，不用回车直接批准', device => {
+  const onApprove = vi.fn();
+  const mount = (reason: string) => {
+    const toolCall = {
+      ...call, arguments: { reason },
+      metadata: { ...call.metadata, action: 'continueTask' },
+    };
+    const props = { toolCall, onApprove, open: true, onReject: vi.fn() };
+    act(() => root.render(device === '桌面'
+      ? <ApprovalDialog {...props} onClose={vi.fn()} />
+      : <MobileApprovalSheet {...props} />));
+    return Array.from(document.querySelectorAll('button')).find(button => button.textContent === '同意继续')!;
+  };
+  const approve = mount('请再核对一次计算结果');
+  for (const item of ['test.router', '请再核对一次计算结果', '额外费用', '保留已有回复']) {
+    expect(document.body.textContent).toContain(item);
+  }
+  expect(approve.hasAttribute('aria-keyshortcuts')).toBe(false);
+  const clock = vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 1_000);
+  act(() => { document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter' })); });
+  clock.mockRestore();
+  expect(onApprove).not.toHaveBeenCalled();
+  act(() => approve.click());
+  expect(onApprove).toHaveBeenCalledOnce();
+  expect(mount('重新检查\n第三项').disabled).toBe(false);
+  expect(mount('原因\u0001').disabled).toBe(true);
+  expect(mount('错误\u202e原因').disabled).toBe(true);
+  expect(document.body.textContent).toContain('无法核实');
+});
+
+it.each(['routeModel', 'tool', 'subtask', 'resume', 'continueTask'])('收起审批时按能否看到目标决定快捷批准 %s', action => {
   act(() => root.render(
     <InteractionFloatingCapsule
       interaction={{
