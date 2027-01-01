@@ -2,7 +2,9 @@
 
 从接口 **2.4** 起，一个插件包可以改动现有界面，也可以打开自己的工具页。先选用户会用到它的位置，再选呈现方式。表单和按钮可直接用宿主控件。需要自定义排版和交互时，可以在独立页面使用 HTML、CSS 和 JavaScript。
 
-只做界面或在页面中处理数据，用 `runtime: "ui"` 就足够。从接口 **2.5** 起，纯界面包也能通过[宿主操作按钮](#宿主操作按钮)让用户选择草稿、引用消息或申请文件传输。需要 Go、Rust 手动操作、自己的网络路由或[跨插件调用](plugin-composition.md)时，选择 `runtime: "wasm32-wasip1"`，在清单旁放入 `plugin.wasm`。两种包的清单都包含界面源码，最多 64 KiB。完整包格式见[本机插件接口](plugin-api.md#插件包)。
+只做界面或在页面中处理数据，用 `runtime: "ui"` 就足够。从接口 **2.5** 起，纯界面包也能通过[宿主操作按钮](#宿主操作按钮)让用户选择草稿、引用消息或申请文件传输。从 **2.7** 起，还能[调整主界面和对话布局](#调整主界面和对话布局)、[实时显示状态](#实时显示状态)、[提供配色和入口图标](#配色和入口图标)，也能打开独立面板和设置分类。
+
+需要声明自己的手动操作、网络路由或[跨插件调用](plugin-composition.md)时，可用 Go、Rust 等编译的 `wasm32-wasip1` 包，或从 2.7 起使用 `javascript` 包。各类插件都把界面声明放在 `manifest.json`，清单最多 64 KiB。完整包格式见[本机插件接口](plugin-api.md#插件包)。
 
 ## 只用一个清单做插件
 
@@ -31,7 +33,7 @@
 }
 ```
 
-纯界面包至少提供一个 `ui` 入口，申请对应的 `ui:<id>` 权限。只有声明宿主操作按钮时才需要额外的 `host:<operation>` 权限。省略 `actions`、`services`、`modelProvider`、`bufferBytes` 和 `moduleSha256`。也可把上面的 `web` 换成 `"view": {"kind":"text","text":"你好"}`，完全不写脚本。更完整的双向换算示例见[时间戳换算](../examples/plugins/timestamp-ui/manifest.json)。
+纯界面包至少提供一个 `ui` 入口，申请对应的 `ui:<id>` 权限。宿主操作按钮另需 `host:<operation>`，实时状态另需 `state:<signal>`。省略 `actions`、`services`、`modelProvider`、`bufferBytes` 和 `moduleSha256`。也可把上面的 `web` 换成 `"view": {"kind":"text","text":"你好"}`，完全不写脚本。更完整的双向换算示例见[时间戳换算](../examples/plugins/timestamp-ui/manifest.json)。
 
 ## 给已有操作加一个页面
 
@@ -64,6 +66,7 @@
 - 每个入口都要有包内唯一的 `id`、单行名称 `label`、位置 `slot`，并对应一项 `ui:<id>` 权限。标识沿用[插件标识规则](plugin-api.md#清单示例)。不支持 `ui:*`。可选字段不用时省略，不填 `null`。
 - **只做一端** 时，顶层 `platforms` 填 `["windows"]` 或 `["android"]`。**同包两端通用** 时，顶层填两端，入口默认继承。宿主负责窗口、触摸和返回操作。
 - **同包分端显示** 时，给不同入口分配不同 `id`，分别填写入口的 `platforms`，取顶层平台的非空子集。例如[权限换算](../examples/plugins/mode-rust/manifest.in.json)把同一工具放在 Windows 终端右键菜单和 Android 终端工具栏。单端入口一般放在 `permissions.optional`。如果一个 Windows 专用入口是必需权限，Android 会拒绝整包。只有界面的包，在本机至少要支持一个入口。
+- 新增 2.7 的位置、`native`、`state`、`theme` 或 `icon` 时，建议写 `"api":"^2.7"`。即使清单写了更宽的范围，宿主仍按**整个包**使用的功能检查最低接口版本。可选权限能让同版本的另一端跳过不适用的入口，不能让旧宿主理解新声明。
 - 只做展示时可以省略 `actions`。按钮使用本插件已有的手动操作，不能借用别的插件的权限。同一包保存可选权限会保留账号。停用或换包会清除原账号及其数据，详见[管理说明](plugin-development.md#更新回退与卸载)。
 
 ## 选择位置
@@ -71,6 +74,7 @@
 | 要改哪里 | `slot` | 用法 | 可用的 `context` 字段 |
 | --- | --- | --- | --- |
 | 输入框左右 | `agent.input.left`、`agent.input.right` | 添加 | 无 |
+| 整个对话输入区、消息流 | `agent.composer`、`agent.timeline` | 包裹或替换，可重排宿主控件。需 2.7 | 无 |
 | 空白对话 | `agent.empty` | 包裹或替换可交互的空白区，保留断线与只读提示。需 2.6 | 无 |
 | 模型选择器名称 | `agent.model.label` | 包裹或替换 | `model` 显示名 |
 | 用户或助手消息 | `agent.message.after`、`agent.message.body` | 在末尾添加，或包裹、替换正文 | `role` |
@@ -79,6 +83,10 @@
 | 终端标签栏、操作菜单 | `terminal.tab`、`terminal.menu` | 打开页面 | 无 |
 | 文件菜单、预览 | `files.menu`、`files.preview` | 从菜单打开页面，或包裹、替换预览 | `extension`、`isDirectory`、可用时的 `size` 字节数 |
 | 设置页 | `settings.page` | 打开页面 | 无 |
+| 独立设置分类 | `settings.category` | 从设置的「插件设置」分组打开，桌面可搜索。需 2.7 | 无 |
+| 应用标题栏、侧边栏内容、主工作区 | `app.header`、`app.sidebar.body`、`app.workspace.body` | 包裹或替换。需 2.7 | 无 |
+| 右侧面板、底部面板 | `app.panel.right`、`app.panel.bottom` | 从插件工作台打开。需 2.7 | 无 |
+| 应用配色 | `app.theme` | 提供用户可选的 `theme`，不挂载页面。需 2.7 | 无 |
 | 侧边栏、工作台、命令、浮动入口 | `app.sidebar`、`app.workspace`、`app.command`、`app.floating` | 打开页面 | 无 |
 | 侧栏、设置内嵌区 | `app.sidebar.inline`、`settings.inline` | 添加。手机侧栏入口在工作台抽屉，设置入口在本机插件页末尾。需 2.6 | 无 |
 | 工作区标签页 | `app.workspace.tab` | 从工作台打开 `view` 或 `web`，固定以标签展示，省略 `presentation`。需 2.6 | 无 |
@@ -117,6 +125,41 @@
 
 `order` 是有符号 32 位整数，默认 0。添加项按从小到大排列，同序按插件标识、入口标识依次排序。同一位置有多项替换时只采用 `order` 最大的一项，同序取标识排序最靠前的一项。包裹项从外到内按升序排列，共同包住当前替换项或宿主原内容。撤销授权后会重新选择仍可用的项，全部撤销后显示宿主原内容。
 
+### 调整主界面和对话布局
+
+从 2.7 起，以下五个位置都能用 `wrap` 保留整块原内容，也能用 `replace` 重新安排该区域。只想在原有内容前后加一行时，用 `wrap` 配合一个 `content` 即可。
+
+| 位置 | Windows | Android |
+| --- | --- | --- |
+| `app.header` | 标题栏中的应用名称和配色切换区，窗口控制、更新和同步入口保留 | 底部插件栏的应用名称区 |
+| `app.sidebar.body` | 侧栏的主要内容，`app.sidebar.inline` 仍单独显示 | 插件工作台抽屉内的入口列表，内嵌区仍单独显示 |
+| `app.workspace.body` | 主工作区，保留导航、设置、审批和宿主固定栏 | 主业务区，保留底部导航、设置和审批 |
+| `agent.composer` | 可交互主对话的输入区 | 同左，软键盘和发送操作由宿主处理 |
+| `agent.timeline` | 可交互主对话的消息流，含空白对话和任务状态 | 同左，保留滚动和消息定位 |
+
+调整对话布局时，可在 `replace` 的 `inline` 中用 `native` 摆放下列宿主控件。每个 `id` 在该入口只能出现一次，不能跨位置使用。它们沿用原本的草稿和操作逻辑，不会变成插件的表单字段。
+
+| 位置 | 可用的 `native.id` |
+| --- | --- |
+| `agent.composer` | `editor` 是原草稿区，包含输入框左右的插件入口。`tools` 包含附件、模式和模型选择等控件 |
+| `agent.timeline` | `messages` 是原消息列表和空白对话。`status` 是任务运行条，省略时宿主仍会补回 |
+
+例如，把工具栏放到草稿上方，在 `ui` 数组中加入下面一项并申请 `ui:compose`。
+
+```json
+{
+  "id": "compose", "label": "上置工具栏", "slot": "agent.composer", "mode": "replace",
+  "inline": {"kind":"stack","children":[
+    {"kind":"native","id":"tools"},
+    {"kind":"native","id":"editor"}
+  ]}
+}
+```
+
+发送、排队、停止和取消压缩仍由宿主处理。省略 `editor` 时不会发出隐藏的草稿。需要显示斜杠菜单、定位搜索结果或显示错误时，宿主可恢复被隐藏的原控件。`native` 不能写在 `view`、`web` 或插件子位置中。重排控件不会把草稿或历史消息交给插件，读取仍须使用相应的[对话操作](#对话操作)。
+
+**如何恢复**　每个区域都可点 **恢复内置布局**，再点 **使用插件布局** 切回。多个区域同时被改动时，到 **设置 → 工具与扩展 → 本机插件** 打开 **本次使用内置布局**，可暂时恢复以上五个区域。关闭开关或重启应用后恢复插件布局。开关只作用于本机，不改变授权，也不关闭单独选用的配色。
+
 ## 声明控件
 
 `inline` 和 `view` 各自是一棵控件树，都从一个带 `kind` 的对象开始。每棵树独立保存表单值，表单字段的 `id` 不能重复。
@@ -128,8 +171,10 @@
 | `input` | `id`、`label`，可选 `placeholder`、`initial` 字符串和 `multiline` 布尔值。初值默认空文本 |
 | `toggle` | `id`、`label`，可选布尔值 `initial`，默认关闭 |
 | `select` | `id`、`label`、`options` 非空单行字符串数组，选项不重复。`initial` 须在选项中，默认首项 |
-| `button` | `label`、`action` 和可选的 `input` 文本。仅供 WASM 包点击运行已声明的手动操作 |
-| `host` | `label`、`operation`，可选 `input` 和 `field`。用户点击后由 Marcel 处理，[操作列表](#宿主操作按钮)适用于两种包 |
+| `button` | `label`、`action` 和可选的 `input` 文本。点击运行 WASM 或 JavaScript 包中已声明的手动操作 |
+| `host` | `label`、`operation`，可选 `input` 和 `field`。用户点击后由 Marcel 处理，[操作列表](#宿主操作按钮)适用于各类插件 |
+| `state` | `signal` 指定要[实时显示的状态](#实时显示状态)，需 2.7 |
+| `native` | `id` 选择[对话布局](#调整主界面和对话布局)中要保留的宿主控件，需 2.7 |
 | `open` | `label`，仅用于 `inline`，点击打开本入口的页面 |
 | `output` | 显示最近一次操作返回的文本。省略时，宿主在这棵控件树末尾附上非空结果 |
 | `progress` | `label` 和字符串 `value`，按 0 到 100 的百分比显示，如 `"{{result.percent}}"` |
@@ -145,6 +190,44 @@
 - 省略 `button.input` 时，传入包含位置数据和表单值的 JSON **字符串**，例如 `{"context":{},"values":{"size":"100"}}`。填 `""` 则传空字符串。自定义模板按文本替换，不会自动为字符串加 JSON 转义。声明了 `services` 时，这段字符串仍放在[多步操作](plugin-api.md#多步操作)首轮的 `input` 里。
 
 表单输入修改后，宿主会标明当前显示的是上次的结果。操作失败或取消时保留上次成功结果，方便核对。对话中滚动离开正在运行的插件行不会取消操作。表单和结果按消息和插件修订临时保留在当前视图，缓存容量有限，离开视图或换包后不保证恢复。
+
+## 实时显示状态
+
+例如，想让用户在状态栏看到当前连接数，可在 `ui` 数组中加入下面一项，申请入口权限 `ui:online` 和状态权限 `state:connections`。连接、断开时数字会自动更新，无需脚本、定时器或网络请求。
+
+```json
+{
+  "id": "online", "label": "在线会话", "slot": "app.status",
+  "inline": {"kind":"state","signal":"connections"}
+}
+```
+
+| `signal` | 申请的权限 | 用户看到的内容 |
+| --- | --- | --- |
+| `platform` | `state:platform` | 本机操作系统，如 Windows、Android |
+| `theme` | `state:theme` | 当前界面的浅色或深色 |
+| `connections` | `state:connections` | 已连接的会话数，正在连接和已断开的会话不计入 |
+| `tasks` | `state:tasks` | 运行中任务总数，含等待审批的任务 |
+| `currentTask` | `state:currentTask` | 当前任务的状态，如空闲、运行中、等待审批或正在停止 |
+
+`state` 可放在支持该控件的 `inline` 或 `view` 中，不能放在模型名称或 HTML 页面中。把非必需的状态权限放在 `permissions.optional`，用户未授权时控件显示 **未授权**，其他控件仍能用。同一状态的多个控件共用一项权限。每个入口单独检查，子位置不会沿用父入口的授权。
+
+状态只由 Marcel 显示，不进入 `context`、`values`、模板、脚本或手动操作。插件得不到会话标识、主机地址、任务内容或原始设置。若需要用户主动获取任务进度再参与计算，使用 `host:task.status` 和对应的[操作按钮](#对话操作)。
+
+## 配色和入口图标
+
+一个 `app.theme` 入口提供一套配色。下面这项只需申请 `ui:night`。用户授权后，在电脑或手机的 **设置 → 外观与终端 → 应用主题 → 插件配色** 选中 **静夜** 才会换色。选 **恢复原配色** 可退回之前的设置。
+
+```json
+{
+  "id": "night", "slot": "app.theme", "label": "静夜", "icon": "palette",
+  "theme": {"bg":"#101020","card":"#202030","textHeading":"#fefefe","accent":"#7389fa"}
+}
+```
+
+- 四种颜色分别是外框、卡片、标题和主色，全部使用 `#RRGGBB`。标题须同时比两种底色更亮或更暗，与两者的对比度均至少为 4.5∶1。Marcel 自动生成其余中性色和终端配色，不接受自定义 CSS、图片或脚本。
+- 配色入口不填 `inline`、`view`、`web`、`key`、`presentation` 或 `shortcut`。提供多套配色时分别声明入口。选择只记在本机，绑定到这次安装的修订。停用、修改权限、卸载或换包后恢复原配色，重新授权后需再次选用。
+- `icon` 也可以加到页面入口，例如给工具页填 `"icon":"wrench"`。工作台、标签、菜单、独立设置分类等位置使用宿主的[内置图标名](../src/lib/pluginUiAssets.json)，不接受网址或 SVG。图标随入口一起授权，不能改变宿主的审批、恢复和来源标记。
 
 ## 宿主操作按钮
 
@@ -184,7 +267,7 @@
 - 每个 `operation` 对应一项 `host:<operation>`，多个按钮可共用同一权限。还须授予所在入口的 `ui:<id>`。只在一端出现的操作通常放在 `permissions.optional`，以免另一端无法安装。
 - 必需操作在本机至少要有一个能提供操作对象的入口。例如电脑把 `draft.read` 放在输入区，手机只放在工作台，手机就不能安装该版本。若改为可选，手机仍可安装，读取草稿的开关和按钮不可用。暂时没有终端选区、任务或连接不影响安装。
 - `host` 可放在允许按钮的 `inline` 或 `view` 中。用户亲自点击后，Marcel 展示实际操作，需要确认时还会显示操作对象或参数。取消确认不会改写表单。按钮不可用时，请核对授权、所在位置及连接状态。切换会话、目录或文件后，应从新位置重新打开。
-- 从 2.6 起，未常驻授权的可选操作可以在用户点击后申请一次性授权。在有明确宿主目标的入口，可把选择保留到本次会话结束。仅限该入口、操作、目标和安装修订。用户随时可撤销。敏感内容、远端操作和可能计费的请求仍逐次核对。临时确认不会加入 WASM 的 `grants`，也不能由脚本自行取得。
+- 从 2.6 起，未常驻授权的可选操作可以在用户点击后申请一次性授权。在有明确宿主目标的入口，可把选择保留到本次会话结束。仅限该入口、操作、目标和安装修订。用户随时可撤销。敏感内容、远端操作和可能计费的请求仍逐次核对。临时确认不会加入插件的 `grants`，也不能由脚本自行取得。
 - `input` 是传给宿主的**字符串**，默认空串。可使用上面的[模板](#让按钮处理输入)。引用 `{{output}}` 或 `{{result.*}}` 时先得到有效结果，修改输入后须重新计算。
 - 结果默认进入 `output`。指定 `field` 时，只写入当前控件树内该 `id` 的文本输入框，可再用 `{{values.body}}` 传给手动操作。表中注明 JSON 的结果也是文本，写到 `output` 后可用 `{{result.name}}` 等读取字段。无特别标注的写操作返回状态提示。
 - 写操作使用 `{{output}}` 或 `{{result.*}}` 时，不能再次把自身刚返回的状态提示当作输入。比如用整理结果替换草稿后，先生成新结果，再次点击才会替换。
@@ -192,7 +275,7 @@
 
 ### 对话操作
 
-在已连接且可交互的主对话中，从输入区 `agent.input.left`、`agent.input.right` 或消息 `agent.message.body`、`agent.message.after` 使用。下表单独注明只限某一类位置的操作。
+在已连接且可交互的主对话中，可从 `agent.input.left`、`agent.input.right`、`agent.message.body` 或 `agent.message.after` 使用。从 2.7 起，`agent.composer` 和 `agent.timeline` 也能使用对话操作。只有单条消息的两个位置支持 `chat.read` 和 `chat.quote`。
 
 | `operation` | `input` | 用途和结果 |
 | --- | --- | --- |
@@ -258,7 +341,22 @@
 
 ## 打开页面与快捷键
 
-工作区标签在本次应用内保留。切换或收起时取消进行中的操作，保留草稿和已显示的结果。手机返回键先退出当前控件，再收起工作区。关掉标签、撤权或换包会释放页面。标签不落盘，也不同步。
+### 固定展示方式
+
+以下入口只填 `view` 或 `web`，省略 `inline` 和 `presentation`。同一个入口可直接用于两端，宿主会选择合适的展示方式。
+
+| 位置 | Windows | Android |
+| --- | --- | --- |
+| `app.workspace.tab` | 工作台 → 工作区标签页 | 工作台 → 工作区标签页，返回键先退出当前控件，再收起工作区 |
+| `app.panel.right` | 工作台 → 右侧面板，停靠在主区右侧 | 工作台 → 全屏面板，以全屏页打开 |
+| `app.panel.bottom` | 工作台 → 底部面板，停靠在主区下方 | 工作台 → 底部面板，以底部抽屉打开 |
+| `settings.category` | 设置侧栏 → 插件设置，可按入口名称、插件名或标识搜索 | 设置首页 → 插件设置，系统返回键退出 |
+
+例如，在 `ui` 数组中添加 `{"id":"notes","slot":"app.panel.right","label":"笔记","icon":"book","view":{"kind":"input","id":"memo","label":"内容","multiline":true}}`，再申请 `ui:notes`。电脑上可以边看主区边记笔记，手机上点同一项会打开全屏编辑区。
+
+工作区标签和电脑上的两组停靠面板各自保留已打开的标签。切换标签或收起工作区时，会取消该页进行中的操作，保留表单和已显示的结果。关闭标签、撤权或换包会释放对应页面。标签只保留到退出应用，不同步。手机的全屏面板和底部抽屉在返回关闭后释放。打开独立设置分类不会提交或丢弃尚未保存的应用设置。
+
+### 自选展示方式
 
 有页面才能指定 `presentation`。手机可用系统返回键退出。按钮在小屏上要留足点击空间，避免依赖鼠标悬停。
 
@@ -273,7 +371,7 @@
 
 ## 自定义 HTML 页面
 
-参照[计数器](#只用一个清单做插件)，用 `web` 对象自定义页面。两种包都能使用 `data-event` 在本页处理点击。要用 `data-action` 调用手动操作，需要 WASM 包。
+参照[计数器](#只用一个清单做插件)，用 `web` 对象自定义页面。各类插件都能使用 `data-event` 在本页处理点击。`data-action` 可调用 WASM 或 JavaScript 包声明的手动操作。`web.script` 只控制当前页面，和 `javascript` 包的 `plugin.js` 分开运行。
 
 - `html` 必填，和可选的 `script` 至少一项有内容。支持常用布局、文字、表格和表单控件，样式写在 `css`。可用 `var(--color-fg)`、`var(--color-surface)` 等跟随应用主题。页面不能跳转或加载外部资源。请勿使用内联事件、`style` 属性和 `<script>` 标签。可用标签和属性见[控件列表](../src/components/plugins/pluginWebMarkup.tsx)。
 - `script` 提供同步的 `render({html, context, values, result, output, event})`，返回 HTML 字符串。首次打开收到 `mount`，点击 `<button data-event="add">` 收到 `add`。每次手动操作成功时收到 `result`，即使结果和上次相同。脚本可以保留本页变量，关页后释放。

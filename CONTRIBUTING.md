@@ -21,11 +21,13 @@ Marcel SSH 基于 Tauri 2，前端使用 React 和 TypeScript，后端使用 Rus
 
 ## 自行编译 Android
 
-在上述环境的基础上准备 JDK、Android SDK 和 NDK 27。在项目根目录打开 PowerShell，按本机安装位置调整下面的路径。
+在上述环境的基础上准备 JDK、Android SDK、NDK 27 和构建机用的 libclang。QuickJS 的 Android 绑定通过 NDK 头文件生成，手机上不需要另装依赖。Windows 开发机可使用 LLVM 的 `bin` 目录，也可用 `python -m pip install libclang==18.1.1` 安装后，将 `LIBCLANG_PATH` 设为该包中含 `libclang.dll` 的 `clang\native` 目录。`scripts/build.cmd` 会尝试自动查找这两个位置。在项目根目录打开 PowerShell，按本机安装位置调整下面的路径。
 
 ```powershell
 $env:ANDROID_HOME = "$env:LOCALAPPDATA\Android\Sdk"
 $env:NDK_HOME = "$env:ANDROID_HOME\ndk\27.0.12077973"
+$env:PATH = "$env:NDK_HOME\toolchains\llvm\prebuilt\windows-x86_64\bin;$env:PATH"
+$env:LIBCLANG_PATH = "$env:ProgramFiles\LLVM\bin"  # 使用 Python 包时改成其 DLL 目录
 
 rustup target add aarch64-linux-android
 pnpm tauri android build --apk --target aarch64

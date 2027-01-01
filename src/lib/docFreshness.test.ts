@@ -25,6 +25,14 @@ const DOCS = import.meta.glob(
 
 const STALE_PHRASES: { pattern: RegExp; current: string }[] = [
   {
+    pattern: /插件接口 2\.6\.0\*\*|两种包的清单都包含界面源码|仅供 WASM 包点击运行已声明的手动操作|要用 `data-action` 调用手动操作，需要 WASM 包|手机同时最多使用两个 WASM 运行名额|仅 WASM 包必填|WASM 包中的按钮可以调用本插件声明的手动操作/,
+    current: '接口 2.7 的 JavaScript 和 WASM 模块可使用相同的手动操作和服务协议，两种运行时共用设备名额。',
+  },
+  {
+    pattern: /只有声明宿主操作按钮时才需要额外的|在已连接且可交互的主对话中，从输入区 `agent\.input\.left`|分别选择记忆、联网搜索、网页获取、图片生成的提供方|`agentMode`、`agentContext`、`workflow` 也用/,
+    current: '界面位置、操作、状态分别授权，布局可以恢复。对话组合也可以选标题、压缩、模型路由和新的任务控制事件。',
+  },
+  {
     pattern: /purge_orphan_channel_secrets|孤儿渠道密钥启动时清理|预热渠道 Key 之后调用|config_(?:save|delete)_llm_channel_(?:api_key|headers)/,
     current: '渠道凭据与设置一起提交。启动核对已保存的地址和未完成的操作，不枚举或按渠道名单猜测删除。',
   },
@@ -46,11 +54,11 @@ const STALE_PHRASES: { pattern: RegExp; current: string }[] = [
   },
   {
     pattern: /根目录只放两个文件|仍需提供合规的 `plugin\.wasm`/,
-    current: '纯界面插件的 ZIP 只含 manifest.json，带有 WASM 操作的插件另附 plugin.wasm。',
+    current: '纯界面插件只含 manifest.json，WASM 包另附 plugin.wasm，JavaScript 包另附 plugin.js 和使用的同层模块。',
   },
   {
     pattern: /目前唯一可申请的额外权限|此入口尚未接入真实模型|模型渠道、长期记忆、SSH 工具和生图服务还没有向插件开放|插件接口 2\.[01234]\.0\*\*。应用版本|不能注入 HTML 或执行前端脚本|替换长期记忆、直接操作 SSH 和提供独立生图服务的接口尚未开放|现为 render_html 可视化图表|当前未提供账号登录、长期存储|列模型在本机完成，不验证账号或额度|模型插件只做协议转换/,
-    current: '插件接口 2.6 支持按设备授权界面、宿主操作、Agent 扩展、服务、跨插件调用和本机自动化。脚本在独立环境运行。',
+    current: '插件接口 2.7 支持按设备授权界面、宿主操作、Agent 扩展、服务、跨插件调用和本机自动化。脚本在独立环境运行。',
   },
   {
     pattern: /插件接口 2\.5\.0\*\*|保存权限或停用会清除该插件原有账号|重新导入、保存权限、停用|并清除它的原有账号、密钥和账号数据|停用、替换、回退和重新授权会移除|停用、重新授权、替换或回退会移除账号|卸载、换包、停用、重新授权会撤销原账号|安装、重新授权和回退都先用选定的权限试启动/,
