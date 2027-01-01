@@ -15,6 +15,7 @@ import {
   fileChangeToolName,
   isLocalExecutionTool,
   isPluginApproval,
+  isWorkflowApproval,
   isSubagentTool,
   toolSpec,
   toolTargetHost,
@@ -76,6 +77,7 @@ export default function MobileApprovalSheet({
   const diffTool = spec?.approvalView === 'diff' ? fileChangeToolName(toolCall.name) : null;
   const isPromptApproval = spec?.approvalView === 'prompt';
   const pluginApproval = isPluginApproval(toolCall.name, toolCall.metadata);
+  const workflow = isWorkflowApproval(toolCall.name, toolCall.metadata);
   const isExecuteCommand = spec?.payload === 'command';
   const path =
     typeof toolCall.arguments?.path === 'string' ? toolCall.arguments.path : '';
@@ -158,21 +160,21 @@ export default function MobileApprovalSheet({
       footer={
         <div className="space-y-2">
           {/* 拒绝理由：可选，但填了模型才有依据调整方向 */}
-          <input
+          {!workflow && <input
             type="text"
             value={reason}
             onChange={(e) => setReason(e.target.value)}
             placeholder="拒绝原因（可选，会告诉 Agent）"
             aria-label="拒绝原因"
             className="w-full rounded-xl field px-3 py-2.5 text-body text-fg"
-          />
+          />}
           <div className="flex gap-2">
             <ApprovalRejectButton
               touch
               className="flex-1"
-              onReject={() => onReject(reason.trim() || undefined)}
+              onReject={() => onReject(workflow ? undefined : reason.trim() || undefined)}
               onRejectAndStop={
-                onRejectAndStop ? () => onRejectAndStop(reason.trim() || undefined) : undefined
+                !workflow && onRejectAndStop ? () => onRejectAndStop(reason.trim() || undefined) : undefined
               }
             />
             <button

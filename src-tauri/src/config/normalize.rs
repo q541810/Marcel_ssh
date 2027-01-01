@@ -191,6 +191,23 @@ mod tests {
         let moved = with_channel("responses", "https://example.invalid/v2");
         let plugin = with_channel("plugin", "https://marcel-plugin.invalid/example.provider");
         let other = with_channel("plugin", "https://marcel-plugin.invalid/example.other");
+        let named = with_channel(
+            "plugin",
+            "https://marcel-plugin.invalid/marcel-model-v26-16-example.provider-first",
+        );
+        let sibling = with_channel(
+            "plugin",
+            "https://marcel-plugin.invalid/marcel-model-v26-16-example.provider-second",
+        );
+        assert!(named.check_plugin_bindings(&named).is_ok());
+        assert!(named.check_plugin_bindings(&sibling).is_err());
+        assert!(named.check_plugin_bindings(&plugin).is_err());
+        assert!(named.ordinary_channel_ids().is_empty());
+        assert!(named.check_ordinary_credentials("saved").is_err());
+        let mut legacy = named.clone();
+        legacy.llm_registry.channels[0].api_protocol.clear();
+        assert!(legacy.repair_legacy_plugin_protocols(Some(&named)));
+        assert!(legacy.check_plugin_bindings(&named).is_ok());
         assert_eq!(ordinary.ordinary_channel_ids(), ["saved"]);
         assert!(plugin.ordinary_channel_ids().is_empty());
         assert!(ordinary.check_ordinary_credentials("saved").is_ok());

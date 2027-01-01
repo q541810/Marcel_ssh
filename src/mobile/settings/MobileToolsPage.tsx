@@ -12,7 +12,7 @@ import MobileSelect from '../ui/MobileSelect';
  * 本机插件、技能、MCP 服务。
  * 各段内部逻辑保持独立，用分段标题区分。
  */
-export function MobileToolsPage() {
+export function MobileToolsPage({ active }: { active: boolean }) {
   const { settings } = useSettingsActions();
   return (
     <div className="flex flex-col gap-4">
@@ -21,6 +21,7 @@ export function MobileToolsPage() {
         <MobileAgentToolsSection />
       </section>
       <PluginSection
+        active={active}
         Sheet={MobileSheet}
         Picker={MobileSelect}
         keepAlive={settings.mobileBackgroundSettings.keepAliveEnabled}

@@ -273,6 +273,7 @@ pub(super) async fn upload_folder_stream(
                     output.trim()
                 )));
             }
+            state.ssh_manager.files_changed();
         }
         emit_event(&app, "sftp-upload-done", json!({ "uploadId": &upload_id }));
         return Ok(());

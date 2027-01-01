@@ -3,6 +3,8 @@ import { act, createRef } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import AgentTranscript from './AgentTranscript';
+import { PluginUiRuntime } from '@/components/plugins/pluginUiRuntime';
+import { buildUiRegistry } from '@/lib/pluginUiRegistry';
 import { useConversationStore } from '@/stores/conversationStore';
 import { useTaskStore } from '@/stores/taskStore';
 
@@ -81,6 +83,38 @@ async function resizeContent() {
   });
 }
 describe('transcript follow ownership', () => {
+  it.each([false, true])('插件只能替换就绪的空对话，可查看原始提示，不影响断线和已有消息（手机 %s）', async (mobile) => {
+    const registry = buildUiRegistry([{
+      pluginId: 'demo', pluginName: '便签', revision: '1',
+      contribution: {
+        id: 'intro', label: '欢迎页', slot: 'agent.empty', mode: 'replace',
+        inline: { kind: 'text', text: '自定义欢迎页' },
+      },
+    }], mobile ? 'android' : 'windows');
+    const draw = async (canInteract: boolean, conversationId = 'empty', visible = true) => {
+      await act(async () => root.render(
+        <PluginUiRuntime.Provider value={{ registry, mobile, show: vi.fn(), reload: vi.fn() }}>
+          <AgentTranscript {...props} mobile={mobile} visible={visible} conversationId={conversationId}
+            canInteract={canInteract} emptyState={canInteract ? '暂无消息' : '连接已断开'} />
+        </PluginUiRuntime.Provider>,
+      ));
+    };
+    await draw(true);
+    expect(host.textContent).toContain('自定义欢迎页');
+    expect(host.textContent).not.toContain('暂无消息');
+    act(() => host.querySelector<HTMLButtonElement>('[aria-pressed=false]')!.click());
+    expect(host.textContent).toContain('暂无消息');
+    await draw(true, 'other');
+    expect(host.textContent).toContain('自定义欢迎页');
+    await draw(false);
+    expect(host.textContent).toContain('连接已断开');
+    expect(host.textContent).not.toContain('自定义欢迎页');
+    await draw(true, 'other', false);
+    expect(host.textContent).not.toContain('自定义欢迎页');
+    await draw(true, 'a');
+    expect(host.textContent).toContain('first');
+    expect(host.textContent).not.toContain('自定义欢迎页');
+  });
   it('手机长截图只在开始后暂停跟随，结束回到原段落，切换会话后旧请求失效', async () => {
     const show = async (id = 'a', visible = true) => {
       await act(async () => root.render(<AgentTranscript {...props} mobile visible={visible} conversationId={id} />));

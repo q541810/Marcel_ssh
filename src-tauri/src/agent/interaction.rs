@@ -10,8 +10,8 @@
 //!    - 当 SSH 会话断开时，自动清理该会话下全部 pending 交互。
 //!    - 队头项完成后，自动顺延激活队列中的下一项并通知前端。
 
-use std::collections::{HashMap, VecDeque};
 use crate::command_exec::CredentialDetail;
+use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 
 use parking_lot::RwLock;
@@ -371,16 +371,18 @@ impl AgentInteractionManager {
             self.notify_active_head(app);
         }
 
-        // 无限制等待用户响应或通道关闭（取消/断连）
-        let answer = match rx.await {
+        // 撤销插件权限等操作可以直接取消等待中的审批 future，不能留下旧审批框。
+        let _guard = InteractionGuard {
+            manager: self.clone(),
+            app: app.clone(),
+            task_id,
+            interaction_id,
+        };
+        match rx.await {
             Ok(v) => v,
             // 通道被丢弃（任务/会话取消）按"拒绝但不带理由"处理。
             Err(_) => ApprovalAnswer::rejected(None),
-        };
-
-        // 出队并激活下一个
-        self.remove_and_advance(app, &task_id, &interaction_id);
-        answer
+        }
     }
 
     /// 请求提问并等待用户回答
@@ -490,7 +492,7 @@ impl AgentInteractionManager {
             inner.queue.len() == 1
         };
         // 执行器取消/断线会 drop 等待 future，仍必须从队列移除密码框。
-        let _guard = CredentialGuard {
+        let _guard = InteractionGuard {
             manager: self.clone(),
             app: app.clone(),
             task_id,
@@ -703,14 +705,14 @@ impl AgentInteractionManager {
     }
 }
 
-struct CredentialGuard {
+struct InteractionGuard {
     manager: AgentInteractionManager,
     app: AppHandle,
     task_id: String,
     interaction_id: String,
 }
 
-impl Drop for CredentialGuard {
+impl Drop for InteractionGuard {
     fn drop(&mut self) {
         self.manager
             .remove_and_advance(&self.app, &self.task_id, &self.interaction_id);

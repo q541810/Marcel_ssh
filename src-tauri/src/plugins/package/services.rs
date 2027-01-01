@@ -16,6 +16,12 @@ use super::{
 pub struct Services {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub accounts: Option<AccountSpec>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quota_op: Option<u32>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub model_providers: Vec<super::NamedModelProvider>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub automations: Vec<super::AutomationSpec>,
     #[serde(default)]
     pub routes: Vec<ServiceRoute>,
     #[serde(default)]
@@ -77,6 +83,8 @@ pub struct ServiceRoute {
     pub method: String,
     #[serde(default)]
     pub use_account: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub query_keys: Vec<String>,
 }
 
 impl ServiceRoute {
@@ -130,6 +138,7 @@ impl Services {
     /// 原始清单中的嵌套字段也必须有名字，缺省值只能由省略该字段触发。
     pub(super) fn named_fields(json: &Value) -> bool {
         json.is_object()
+            && Self::provider_fields_named(json)
             && Self::extension_fields_named(json)
             && Self::contract_fields_named(json)
             && json
@@ -215,6 +224,14 @@ impl Manifest {
             .filter(|p| p.starts_with(NETWORK_PREFIX))
             .collect();
         for route in &services.routes {
+            let mut query_names = HashSet::new();
+            if route
+                .query_keys
+                .iter()
+                .any(|k| !label(k) || !query_names.insert(k))
+            {
+                return Err(invalid("请使用可见且不重复的查询参数名"));
+            }
             if !identifier(&route.id)
                 || !label(&route.name)
                 || !matches!(route.method.as_str(), "GET" | "POST")
@@ -301,6 +318,15 @@ impl Manifest {
         } else {
             Value::Object(Map::new())
         };
+        // 自动化输入由宿主完整确定，授权时即能预检最长事件，避免定时任务反复失败。
+        let body = services
+            .automations
+            .iter()
+            .filter(|task| grants.contains(&task.permission()))
+            .map(|task| task.event.input())
+            .chain(std::iter::once(body))
+            .max_by_key(|value| value.to_string().len())
+            .unwrap_or_default();
         let input = crate::plugins::workflow::initial_input(
             settings,
             account_id.as_deref(),

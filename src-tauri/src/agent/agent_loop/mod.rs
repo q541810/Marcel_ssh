@@ -554,14 +554,23 @@ pub(super) async fn run_agent_loop(
     // 续跑时只补缺失的计划，随后所有进度只随工具结果追加。
     phases::restore_plan_context(&state, &task_id, &mut messages);
     let mut task_tools = crate::agent::manager::TaskTools::new(base_tools);
+    let mut history_images = crate::agent::message_images::HistoryImages::default();
+    let mut previous_tools = Vec::new();
     'round: for round in 0..max_rounds {
         log::info!("Agent {} round {}", task_id, round);
+        let previous = std::mem::take(&mut previous_tools);
+        let workflow = crate::agent::hooks::workflow::WorkflowRound {
+            hooks: &hooks,
+            round: round + 1,
+            max_rounds,
+            previous: &previous,
+        };
 
         // 单轮 LLM 请求（原回合体前半段原样搬出）：取消检查、工具
         // 门控、压力压缩、流式请求、用量记账与错误/溢出处置。
         let assistant_msg = match request_round_reply(
             &state,
-            round == 0,
+            &mut history_images,
             &app,
             &event_name,
             &task_id,
@@ -577,7 +586,9 @@ pub(super) async fn run_agent_loop(
             &mut is_notice_turn,
             is_subtask,
             &agent_settings,
-            &hooks,
+            &mode,
+            turn_anchor_id.as_deref(),
+            &workflow,
         )
         .await
         {
@@ -649,8 +660,9 @@ pub(super) async fn run_agent_loop(
 
         // 这一轮只放了建议卡片：卡片执行完就收尾，结论文字就是这条消息的正文
         // （机制见 `tools/suggest_next.rs`）。要在正文被落库搬走之前取出来。
-        let card_conclusion = suggest_next::ends_turn(&tool_calls)
-            .then(|| strip_thinking_tags(&assistant_msg.content));
+        let card_conclusion = (hooks.allows_tool(suggest_next::SUGGEST_NEXT_TOOL)
+            && suggest_next::ends_turn(&tool_calls))
+        .then(|| strip_thinking_tags(&assistant_msg.content));
 
         // 3. 将带 tool_calls 的 assistant 消息写入 history。（原样搬出）
         //    首个工具调用标识把整组关联到这条助手记录。没有正文时，前端也能按
@@ -695,6 +707,7 @@ pub(super) async fn run_agent_loop(
             local_side,
             &agent_settings_snapshot,
             &tool_calls,
+            hooks.tracks_workflow().then_some(&mut previous_tools),
         )
         .await;
 

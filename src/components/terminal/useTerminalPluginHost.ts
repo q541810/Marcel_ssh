@@ -19,6 +19,7 @@ interface TerminalReview {
   username: string;
   reason: string;
   disposition: 'Allow' | 'Approval' | 'ForceApproval';
+  fields?: string[];
 }
 
 const cancelled = () => ({ kind: 'Cancelled', message: '已取消' });
@@ -30,17 +31,31 @@ function checkVisibleCommand(text: string) {
   }
 }
 
+function metricRequest(input: string): { command: string; fields: string[] } {
+  const invalid = new Error('请指定要执行的命令和需要核对的指标名称。');
+  let args;
+  try { args = JSON.parse(input); } catch { throw invalid; }
+  if (!args || typeof args.command !== 'string' || !Array.isArray(args.fields) ||
+      Object.keys(args).some((key) => !['command', 'fields'].includes(key)) ||
+      !args.fields.length || args.fields.some((name: unknown) => typeof name !== 'string' ||
+        !/^[\w.-]+$/.test(name)) || new Set(args.fields).size !== args.fields.length) throw invalid;
+  return args;
+}
+
 /** 初始命令只有一份。确认时仅交回这一次的随机标识，不能另传命令、会话或目标。 */
 async function execute(
-  prompts: PromptApi, request: HostRequest, sessionId: string, privacy: boolean,
+  prompts: PromptApi, request: HostRequest, sessionId: string, privacy: boolean, inspect = false,
 ) {
   const { entry, input, signal, verify } = request;
-  checkVisibleCommand(input);
+  const { command, fields } = inspect ? metricRequest(input) : { command: input, fields: [] };
+  const operation = inspect ? 'terminal.inspect' : 'terminal.execute';
+  checkVisibleCommand(command);
   const requestId = newId();
   const review = new Channel<TerminalReview>();
   const promptLifetime = new AbortController();
   let reviewError: unknown;
   let received = false;
+  let approvedTarget: string | undefined;
   function stop() {
     if (promptLifetime.signal.aborted) return;
     promptLifetime.abort();
@@ -51,14 +66,17 @@ async function execute(
     received = true;
     try {
       await verify();
+      if (JSON.stringify(target.fields ?? []) !== JSON.stringify(fields)) throw new Error('请重新确认指标名称。');
+      const address = formatInteractionSessionLabel(target, privacy);
       const answer = await prompts.ask({
-        entry, operation: 'terminal.execute', input,
-        target: formatInteractionSessionLabel(target, privacy),
+        entry, operation, input: command,
+        target: inspect ? address + ' · 指标 ' + fields.join('、') : address,
         reason: target.disposition === 'Allow' ? undefined : target.reason,
       }, promptLifetime.signal);
       if (answer === undefined) return stop();
       await verify();
       if (promptLifetime.signal.aborted || signal.aborted) return;
+      approvedTarget = address;
       await invoke<void>('plugin_terminal_execute', { approvalId: target.approvalId });
     } catch (error) {
       reviewError = error;
@@ -68,14 +86,23 @@ async function execute(
   review.onmessage = (target) => { void confirm(target); };
   const pending = invoke<string>('plugin_terminal_prepare', {
     request: {
-      requestId, sessionId, command: input,
+      requestId, sessionId, command, ...(inspect && { fields }),
+      ...(request.permit && { permit: request.permit }),
       id: entry.pluginId, revision: entry.revision, entry: entry.contribution.id,
     },
     review,
   });
   signal.addEventListener('abort', stop, { once: true });
   try {
-    return await pending;
+    const result = await pending;
+    if (!inspect) return result;
+    if (!approvedTarget) throw cancelled();
+    await verify();
+    const shared = await prompts.ask({ entry, operation, target: approvedTarget, shareMetrics: true, input: result },
+      promptLifetime.signal);
+    if (shared === undefined) throw new Error('命令已结束，未分享指标。');
+    await verify();
+    return result;
   } catch (error) {
     throw reviewError ?? error;
   } finally {
@@ -91,7 +118,8 @@ export function useTerminalPluginHost(...slots: string[]) {
   const privacy = usePrivacyMode();
   const session = useSessionStore((s) => s.activeSessionId ? s.sessions[s.activeSessionId] : undefined);
   const enabled = slots.some((slot) => registry.find(slot).some((entry) =>
-    entry.hostOperations?.some((op) => op.startsWith('terminal.'))));
+    entry.hostOperations?.some((op) => op.startsWith('terminal.')) ||
+    entry.requestableOperations?.some((op) => op.startsWith('terminal.'))));
   const key = enabled && session?.status === 'connected' && !isDebugSession(session.id)
     ? systemPanelKey(session) : undefined;
   const id = session?.id;
@@ -117,7 +145,7 @@ export function useTerminalPluginHost(...slots: string[]) {
       return value;
     };
     setHost({
-      key, target, signal: lifetime.signal,
+      key, target, signal: lifetime.signal, scopeId: id,
       preview: (operation) => operation === 'terminal.selection' ? selection() : undefined,
       guard(operation) {
         if (operation !== 'terminal.selection') return current;
@@ -143,6 +171,7 @@ export function useTerminalPluginHost(...slots: string[]) {
           return '已复制命令';
         },
         'terminal.execute': (request) => execute(prompts, request, id, privacy),
+        'terminal.inspect': (request) => execute(prompts, request, id, privacy, true),
       },
     });
     return () => lifetime.abort();

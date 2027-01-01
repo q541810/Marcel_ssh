@@ -309,14 +309,15 @@ export function ReasoningEffortPicker({
               {registry.channels.map((channel) => {
                 const models = registry.models.filter((model) => model.channelId === channel.id);
                 if (models.length === 0) return null;
-                const plugin = isPluginChannel(channel) ? pluginChannelStatus(channel, catalog) : null;
+                const status = isPluginChannel(channel) ? pluginChannelStatus(channel, catalog) : null;
                 return (
                   <div key={channel.id}>
                     <div className="reasoning-effort-model-channel">
-                      {channel.name}{plugin && ' · 本机插件'}
+                      {channel.name}{status && ' · 本机插件'}
+                      {status?.plugin && status.label !== channel.name && <> · {status.label}</>}
                     </div>
-                    {plugin?.issue && (
-                      <p role="status" className="reasoning-effort-model-issue">{plugin.issue}</p>
+                    {status?.issue && (
+                      <p role="status" className="reasoning-effort-model-issue">{status.issue}</p>
                     )}
                     {models.map((model) => {
                       const active = model.id === effectiveModel?.id;
@@ -326,7 +327,7 @@ export function ReasoningEffortPicker({
                           type="button"
                           role="option"
                           aria-selected={active}
-                          disabled={!channel.enabled || !!plugin?.issue || saving}
+                          disabled={!channel.enabled || !!status?.issue || saving}
                           className={`reasoning-effort-model-option${active ? ' is-active' : ''}`}
                           onClick={() => {
                             onModelChange(model.id);

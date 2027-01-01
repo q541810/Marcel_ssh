@@ -62,6 +62,21 @@ function uniqueDirs(dirs: string[]): string[] {
   return [...new Set(dirs.map((d) => normalizeRemotePath(d)))];
 }
 
+/** 手工与插件改名共用同一条目录树失效和当前位置迁移路径。 */
+async function afterRename(d: FileActionsDeps, target: FileTarget, newName: string) {
+  const parent = parentDir(target.path);
+  if (target.isDir) {
+    d.forgetDir(target.path);
+    const cur = normalizeRemotePath(d.getCurrentPath());
+    if (isSameOrUnder(cur, target.path)) {
+      const from = normalizeRemotePath(target.path);
+      const newPath = joinRemotePath(parent, newName);
+      d.onCurrentRelocated(from, normalizeRemotePath(newPath) + cur.slice(from.length));
+    }
+  }
+  await d.refreshDir(parent);
+}
+
 export function useFileActions(deps: FileActionsDeps) {
   const depsRef = useRef(deps);
   depsRef.current = deps;
@@ -182,15 +197,7 @@ export function useFileActions(deps: FileActionsDeps) {
       if (showLoading) d.setLoading(true);
       const newPath = joinRemotePath(parent, newName);
       await sftpRename(d.sessionId, target.path, newPath);
-      if (target.isDir) {
-        d.forgetDir(target.path);
-        const cur = normalizeRemotePath(d.getCurrentPath());
-        if (isSameOrUnder(cur, target.path)) {
-          const from = normalizeRemotePath(target.path);
-          d.onCurrentRelocated(from, normalizeRemotePath(newPath) + cur.slice(from.length));
-        }
-      }
-      await d.refreshDir(parent);
+      await afterRename(d, target, newName);
     } catch (err) {
       d.setError(`重命名失败：${getErrorMessage(err)}`);
     } finally {
@@ -356,6 +363,7 @@ export function useFileActions(deps: FileActionsDeps) {
     paste,
     remove,
     rename,
+    onRenamed: (target: FileTarget, newName: string) => afterRename(depsRef.current, target, newName),
     mkdir,
     createFile,
     extract,

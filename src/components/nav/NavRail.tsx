@@ -1,6 +1,7 @@
 import { useState, useMemo, useRef, useEffect, type ReactNode } from 'react';
 import { HelpCircle, ArrowUpDown, Blocks, Puzzle } from 'lucide-react';
 import { PluginWorkbench } from '@/components/plugins/PluginWorkbench';
+import { usePluginWorkspace } from '@/components/plugins/pluginWorkspace';
 import { stopPluginNavigationKey, usePluginWorkbench } from '@/components/plugins/usePluginWorkbench';
 import Modal from '@/components/ui/Modal';
 import HelpModal from '../HelpModal';
@@ -70,6 +71,11 @@ function NavButton({
 export default function NavRail({ activeId, onChange }: Props) {
   const [helpOpen, setHelpOpen] = useState(false);
   const workbench = usePluginWorkbench();
+  const workspace = usePluginWorkspace();
+  const navigate = (id: string) => {
+    workspace.hide();
+    onChange(id);
+  };
   const workbenchBtnRef = useRef<HTMLButtonElement>(null);
   const closeWorkbench = () => {
     workbench.close();
@@ -103,7 +109,7 @@ export default function NavRail({ activeId, onChange }: Props) {
             title={p.title}
             icon={p.icon}
             active={activeId === p.id}
-            onClick={() => onChange(p.id)}
+            onClick={() => navigate(p.id)}
           />
         ))}
       </div>
@@ -139,7 +145,7 @@ export default function NavRail({ activeId, onChange }: Props) {
             title={p.title}
             icon={p.icon}
             active={activeId === p.id}
-            onClick={() => onChange(p.id)}
+            onClick={() => navigate(p.id)}
           />
         ))}
         {workbench.sidebar.map((entry) => (

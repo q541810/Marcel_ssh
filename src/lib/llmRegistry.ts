@@ -21,16 +21,38 @@ export const API_PROTOCOL_PLUGIN: ApiProtocol = 'plugin';
 // 老客户端只接受 HTTP(S) 渠道配置。保留地址只用作本地绑定标识，不是真实服务地址。
 const PLUGIN_HOST = 'marcel-plugin.invalid';
 const PLUGIN_PREFIX = `https://${PLUGIN_HOST}/`;
+const MODEL_BINDING_PREFIX = 'marcel-model-v26-';
+const PLUGIN_IDENTIFIER = /^[a-z](?:[a-z0-9._-]*[a-z0-9])?$/;
 
-export function pluginChannelUrl(id: string): string {
-  return PLUGIN_PREFIX + id;
+/** 2.5 只接受单段标识。使用 ASCII 插件 ID 的字节长度分隔两段，允许双方各自包含连字符。 */
+export function pluginChannelUrl(id: string, providerId?: string): string {
+  return PLUGIN_PREFIX + (providerId === undefined ? id : `${MODEL_BINDING_PREFIX}${id.length}-${id}-${providerId}`);
+}
+
+/** 保留前缀只接受规范编码，不能把损坏或嵌套的绑定解释成某个插件的默认模型。 */
+export function pluginChannelParts(id: string) {
+  if (!PLUGIN_IDENTIFIER.test(id)) return null;
+  if (!id.startsWith(MODEL_BINDING_PREFIX)) return { id, pluginId: id, providerId: undefined };
+  const separator = id.indexOf('-', MODEL_BINDING_PREFIX.length);
+  if (separator < 0) return null;
+  const size = id.slice(MODEL_BINDING_PREFIX.length, separator);
+  if (!/^[1-9][0-9]*$/.test(size)) return null;
+  const end = separator + 1 + Number(size);
+  if (!Number.isSafeInteger(end) || id[end] !== '-') return null;
+  const pluginId = id.slice(separator + 1, end);
+  const providerId = id.slice(end + 1);
+  if (!PLUGIN_IDENTIFIER.test(pluginId) || !PLUGIN_IDENTIFIER.test(providerId) ||
+      pluginId.startsWith(MODEL_BINDING_PREFIX) || providerId.startsWith(MODEL_BINDING_PREFIX)) return null;
+  return { id, pluginId, providerId };
+}
+
+export function pluginChannelBinding(baseUrl: string | null | undefined) {
+  // 与后端 plugin_channel_id 一样按原字符串核对，拒绝空白、端口、转义和路径归一化。
+  return baseUrl?.startsWith(PLUGIN_PREFIX) ? pluginChannelParts(baseUrl.slice(PLUGIN_PREFIX.length)) : null;
 }
 
 export function pluginChannelId(baseUrl: string | null | undefined): string | null {
-  // 与后端 plugin_channel_id 一样按原字符串核对，拒绝空白、端口、转义和路径归一化。
-  if (!baseUrl?.startsWith(PLUGIN_PREFIX)) return null;
-  const id = baseUrl.slice(PLUGIN_PREFIX.length);
-  return /^[a-z](?:[a-z0-9._-]*[a-z0-9])?$/.test(id) ? id : null;
+  return pluginChannelBinding(baseUrl)?.id ?? null;
 }
 
 export function isPluginAddress(baseUrl: string | null | undefined): boolean {

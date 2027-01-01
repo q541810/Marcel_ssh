@@ -1,11 +1,13 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { FileUp, RotateCw } from 'lucide-react';
 import { usePluginEntries } from '@/components/plugins/pluginUiRuntime';
+import { PluginSlot } from '@/components/plugins/PluginSlot';
 import Button from '@/components/ui/Button';
 import { getErrorMessage } from '@/lib/errors';
 import { pluginPlatform } from '@/lib/pluginUi';
 import {
   activePluginAccount,
+  automationPermission,
   canConfigureServices,
   choosePlugin,
   hookPermission,
@@ -15,6 +17,7 @@ import {
   MODEL_KEY_UNAVAILABLE,
   pluginAccountIssue,
   pluginUiServiceState,
+  profileHookLabels,
   providerLabels,
   publishPluginList,
   subscribePluginUiActions,
@@ -23,6 +26,7 @@ import {
   type ServiceState,
 } from '@/lib/localPlugins';
 import { getSettingsPage } from '@/lib/settingsCatalog';
+import { modelPluginOptions } from '@/lib/useModelPlugins';
 import { MobileSettingRow } from '@/mobile/settings/MobileSettingRow';
 import { Card, SettingItem } from './helpers';
 import { PluginDialog, type PluginControls, type PluginView } from './PluginDialog';
@@ -154,6 +158,7 @@ export function PluginSection({ desktop = false, active = true, keepAlive = fals
     setRefresh((n) => n + 1);
   };
   const exchange = usePluginExchange(plugins, active && !loading, onConflict, withSummary);
+  const modelOptions = useMemo(() => modelPluginOptions(plugins), [plugins]);
   const locked = loading || picking || open || inspect.busy || exchange.busy;
   const hasUnreadableKey = plugins.some((plugin) => plugin.modelKeyUnavailable);
   const size = desktop ? 'md' : 'sm';
@@ -256,8 +261,12 @@ export function PluginSection({ desktop = false, active = true, keepAlive = fals
         const account = configurable && activePluginAccount(plugin);
         const issue = configurable && pluginAccountIssue(plugin);
         const tools = manifest.services?.tools;
-        const hooks = manifest.services?.hooks;
+        const hooks = manifest.services?.hooks?.filter(({ event }) => !(event in profileHookLabels));
+        const profileHooks = manifest.services?.hooks?.filter(({ event }) => event in profileHookLabels);
+        const automations = manifest.services?.automations;
         const providers = manifest.services?.providers;
+        const modelCount = (manifest.services?.modelProviders?.length ?? 0) + Number(!!manifest.modelProvider);
+        const availableModels = modelCount ? modelOptions.filter(({ pluginId }) => pluginId === manifest.id).length : 0;
         const ready = enabled && !problem && !plugin.needsRegrant;
         const incomplete = exchange.incomplete.has(manifest.id);
         const authorized = ready && !!plugin.services;
@@ -265,6 +274,8 @@ export function PluginSection({ desktop = false, active = true, keepAlive = fals
         const uiCount = ready ? ui.filter(([id]) => plugin.grants.includes(id)).length : 0;
         const toolCount = authorized ? tools?.filter((item) => plugin.grants.includes(toolPermission(item))).length : 0;
         const hookCount = authorized ? hooks?.filter((item) => plugin.grants.includes(hookPermission(item))).length : 0;
+        const profileCount = authorized ? profileHooks?.filter((item) => plugin.grants.includes(hookPermission(item))).length : 0;
+        const automationCount = authorized ? automations?.filter((item) => plugin.grants.includes(automationPermission(item))).length : 0;
         return (
           <div key={manifest.id} className="flex flex-wrap items-center gap-3 py-3">
             <div className="min-w-0 flex-1 basis-32 wrap-anywhere">
@@ -291,6 +302,18 @@ export function PluginSection({ desktop = false, active = true, keepAlive = fals
               {!!hooks?.length && (
                 <p className="mt-1 text-meta text-fg-secondary">自动运行 · 已授权 {hookCount}/{hooks.length} 个事件</p>
               )}
+              {!!profileHooks?.length && (
+                <p className="mt-1 text-meta text-fg-secondary">
+                  对话组合 · 已授权 {profileCount}/{profileHooks.length}
+                  {!!profileCount && '，在对话模式菜单的「插件组合」中选用。'}
+                </p>
+              )}
+              {!!automations?.length && (
+                <p className="mt-1 text-meta text-fg-secondary">
+                  本机自动化 · 已授权 {automationCount}/{automations.length}
+                  {authorized && '，可在「管理」中查看触发条件。'}
+                </p>
+              )}
               {!!providers?.length && (
                 <p className="mt-1 text-meta text-fg-secondary">
                   可在下方「服务提供方」中管理{providers.map(({ kind }) => providerLabels[kind]).join('、')}。
@@ -301,11 +324,17 @@ export function PluginSection({ desktop = false, active = true, keepAlive = fals
               ) : account ? (
                 <p className="mt-1 text-meta text-fg-secondary">当前账号 <bdi>{account.label}</bdi></p>
               ) : null}
-              {isModelPluginEnabled(plugin) && (
+              {!!manifest.services?.modelProviders?.length && (
                 <p className="mt-1 text-meta text-fg-secondary">
-                  {plugin.modelKeyUnavailable ? MODEL_KEY_UNAVAILABLE + '。' :
+                  模型供应商 · 已授权 {availableModels}/{modelCount}
+                  {ready && availableModels < modelCount && '，可在「管理」中授权所需的服务。'}
+                </p>
+              )}
+              {availableModels > 0 && (
+                <p className="mt-1 text-meta text-fg-secondary">
+                  {isModelPluginEnabled(plugin) && (plugin.modelKeyUnavailable ? MODEL_KEY_UNAVAILABLE + '。' :
                     plugin.manifest.modelProvider.auth === 'bearer' && !plugin.hasModelKey &&
-                      '使用模型前，请在「管理」中设置密钥。'}
+                      '使用模型前，请在「管理」中设置密钥。')}
                   在设置的「{getSettingsPage('model')?.title}」页添加渠道，选择「本机插件」。
                 </p>
               )}
@@ -362,6 +391,7 @@ export function PluginSection({ desktop = false, active = true, keepAlive = fals
         disabled={locked}
         onConflict={onConflict}
       />
+      {active && <PluginSlot name="settings.inline" className="min-w-0 divide-y divide-edge-subtle" />}
     </>
   );
 
@@ -376,6 +406,7 @@ export function PluginSection({ desktop = false, active = true, keepAlive = fals
             description={description}
             keywords={['本机插件', 'WASM', 'WebAssembly', 'plugin', '授权', '回退', '试运行', '模型插件', '模型密钥', '插件设置', '插件账号', '界面扩展', '插件页面', 'OAuth',
               'Agent 工具', '服务提供方', '生图', '自动运行', 'Hooks', '插件协作', '插件依赖', '订阅事件', '应用操作',
+              '插件组合', '自定义模式', '上下文与历史压缩', '任务流程', '本机自动化', '定时任务', '查询额度',
               ...Object.values(providerLabels)]}
             density="compact"
           >

@@ -687,6 +687,16 @@ export function isPluginApproval(toolName: string, metadata?: Record<string, unk
   return view === 'plugin' || (view === 'provider' && metadata?.kind === 'pluginApproval');
 }
 
+/** 流程审批只由宿主发起，拒绝即停止。模型生成的工具参数不参与识别。 */
+export function isWorkflowApproval(
+  toolName: string,
+  metadata?: Record<string, unknown>,
+): metadata is { kind: 'workflowApproval'; pluginId: string; action: 'resume' | 'subtask'; auto: boolean } {
+  return toolName === 'plugin__workflow' && metadata?.kind === 'workflowApproval' &&
+    typeof metadata.pluginId === 'string' && /^[a-z](?:[a-z0-9._-]*[a-z0-9])?$/.test(metadata.pluginId) &&
+    typeof metadata.auto === 'boolean' && (metadata.action === 'resume' || metadata.action === 'subtask');
+}
+
 /** 是否属于某个折叠分组（模块私有：外面只用下面两个具名谓词）。 */
 function isToolInGroup(toolName: string, group: ToolGroup): boolean {
   return toolSpec(toolName)?.group === group;

@@ -4,6 +4,7 @@ mod archive;
 mod contracts;
 mod extensions;
 mod parameters;
+mod providers;
 mod services;
 mod ui;
 mod ui_nodes;
@@ -12,6 +13,8 @@ mod ui_nodes;
 mod contract_tests;
 #[cfg(test)]
 mod extension_tests;
+#[cfg(test)]
+mod provider_tests;
 #[cfg(test)]
 mod service_tests;
 #[cfg(test)]
@@ -36,13 +39,17 @@ pub use extensions::{
     MEMORY_EXTERNAL, MEMORY_MANAGE, MEMORY_REFLECT,
 };
 pub(super) use parameters::read as read_unique_value;
+pub use providers::{
+    AutomationEvent, AutomationSpec, ModelStreamFormat, NamedModelProvider, ACCOUNT_QUOTA,
+};
 pub(crate) use services::valid_account_header;
 pub use services::{AccountSpec, OAuthSpec, ServiceRoute, Services, SettingField, SettingKind};
 pub use ui::{UiContribution, UiWebPage};
 
-pub const API_VERSION: &str = "2.5.0";
+pub const API_VERSION: &str = "2.6.0";
 pub const HOST_INFO: &str = "host.info";
 pub const MODEL_PROVIDER: &str = "model.provider";
+pub(super) const PROVIDER_CHANNEL_PREFIX: &str = "marcel-model-v26-";
 pub const ACCOUNT_USE: &str = "account.use";
 pub const STORAGE_LOCAL: &str = "storage.local";
 const NETWORK_PREFIX: &str = "network:";
@@ -110,6 +117,8 @@ pub struct ModelProvider {
     pub models_op: u32,
     pub request_op: u32,
     pub event_op: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stream_format: Option<ModelStreamFormat>,
 }
 
 #[derive(Debug, Copy, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -312,11 +321,21 @@ impl Manifest {
         if !identifier(&self.id) || !label(&self.name) || !safe_text(&self.description, true) {
             return Err(invalid("请检查插件标识、名称和说明"));
         }
+        if self.id.starts_with(PROVIDER_CHANNEL_PREFIX) {
+            return Err(invalid(
+                "marcel-model-v26- 是多供应商渠道的保留前缀，请更换插件标识",
+            ));
+        }
         let version =
             Version::parse(&self.version).map_err(|_| invalid("插件版本须使用完整的语义版本号"))?;
         // 索引中的 api 可能宽至 ^2，仍需按实际声明筛掉缺少相应能力的宿主。
         let extensions = self.services.as_ref().filter(|s| s.has_extensions());
-        let minimum = if extensions.is_some_and(Services::has_contracts)
+        let minimum = if extensions.is_some_and(|s| s.hooks.iter().any(|h| h.event.profile_only()))
+            || self.needs_ui_26()
+            || self.needs_providers_26()
+        {
+            Version::new(2, 6, 0)
+        } else if extensions.is_some_and(Services::has_contracts)
             || self.has_host_operations()
             || self
                 .permissions
@@ -361,19 +380,22 @@ impl Manifest {
         }
         if !self
             .permissions
-            .matches_declaration(MODEL_PROVIDER, self.model_provider.is_some())
+            .matches_declaration(MODEL_PROVIDER, self.has_models())
         {
             return Err(invalid(
-                "提供模型服务须同时声明 modelProvider 和必需权限 model.provider",
+                "提供模型服务须声明 modelProvider 或 services.modelProviders，并要求 model.provider 权限",
             ));
         }
         let (mut ids, mut ops) = (HashSet::new(), HashSet::new());
         let needs_ui_entry = self.actions.is_empty()
-            && self.model_provider.is_none()
-            && !extensions.is_some_and(Services::has_extension_entry);
+            && !self.has_models()
+            && !self
+                .services
+                .as_ref()
+                .is_some_and(Services::has_service_entry);
         if needs_ui_entry && self.ui.is_empty() {
             return Err(invalid(
-                "插件须提供手动操作、模型、工具、服务、订阅、钩子或界面入口",
+                "插件须提供手动操作、模型、工具、服务、订阅、钩子、额度、自动化或界面入口",
             ));
         }
         if self.actions.iter().any(|action| {
@@ -403,6 +425,7 @@ impl Manifest {
             }
         }
         self.check_services()?;
+        self.check_provider_services(&mut ops)?;
         if let Some(services) = extensions {
             services.check_extensions(&self.permissions, &mut ops)?;
         }
@@ -468,6 +491,8 @@ impl Device<'static> {
             HOST_INFO,
             MODEL_PROVIDER,
             ACCOUNT_USE,
+            ACCOUNT_QUOTA,
+            providers::AUTOMATION_ALL,
             STORAGE_LOCAL,
             NETWORK_ALL,
             extensions::TOOL_ALL,
@@ -501,6 +526,9 @@ impl Device<'_> {
     }
 
     fn supports_permission(self, key: &str, manifest: &Manifest) -> bool {
+        if key == ACCOUNT_QUOTA || key.starts_with(providers::AUTOMATION_PREFIX) {
+            return self.supports_provider_permission(key, manifest);
+        }
         // 旧包可提前列出未知可选权限。宿主升级后不能让它们自动变为可授予。
         if let Some(id) = key.strip_prefix(ui::UI_PREFIX) {
             return manifest

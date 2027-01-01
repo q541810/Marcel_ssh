@@ -30,7 +30,7 @@ fn grants() -> Vec<String> {
     ]
 }
 
-async fn install(m: &PluginManager, provider: Option<&str>, version: &str) -> Installed {
+pub(super) async fn install(m: &PluginManager, provider: Option<&str>, version: &str) -> Installed {
     install_with_origin(m, provider, provider, version).await
 }
 
@@ -42,7 +42,8 @@ async fn install_with_origin(
 ) -> Installed {
     let bytes = bundle_with(ID, version, ECHO, |manifest| {
         manifest["api"] = json!("^2.2");
-        manifest["permissions"]["required"] = json!(grants());
+        manifest["permissions"]["required"] = json!([MODEL_PROVIDER, ACCOUNT_USE]);
+        manifest["permissions"]["optional"] = json!([STORAGE_LOCAL, "host.info"]);
         manifest["modelProvider"] = json!({
             "endpoint":"https://example.invalid/test","auth":"account",
             "modelsOp":2,"requestOp":3,"eventOp":4
@@ -94,7 +95,7 @@ async fn edit(m: &PluginManager, item: &Installed, action: ServiceChange) -> Res
 
 async fn change(m: &PluginManager, item: &Installed, action: Change) -> Option<Installed> {
     let permissions = match action {
-        Change::Enable | Change::Rollback => grants(),
+        Change::Enable | Change::Rollback | Change::Permissions => grants(),
         _ => vec![],
     };
     m.change(
@@ -257,13 +258,7 @@ async fn another_registry_cannot_clean_unpublished_parts_and_uninstall_still_rev
         let ticket = other.execution.start(request(), None).unwrap();
         other
             .registry
-            .publish(
-                ID,
-                Some(&active.revision),
-                Update::Change(Change::Remove),
-                &[],
-                ticket,
-            )
+            .publish(ID, Some(&active.revision), Update::Remove, &[], ticket)
             .unwrap();
         assert!(other.registry.current(ID).unwrap().is_none());
         assert!(held.iter().all(|s| vault::has(s).unwrap()));
@@ -387,19 +382,149 @@ async fn only_a_rejected_current_key_can_be_replaced_with_the_same_alias() {
 }
 
 #[tokio::test]
-async fn package_and_grant_replacements_revoke_every_account() {
+async fn permission_edits_keep_the_same_accounts_but_revoke_inflight_work_and_storage_access() {
+    let dir = tempfile::tempdir().unwrap();
+    let m = PluginManager::new(dir.path());
+    let item = install(&m, None, "1.0.0").await;
+    let first = edit(&m, &item, add("A", KEY)).await.unwrap();
+    let second = edit(&m, &first, add("B", "second")).await.unwrap();
+    let before = slots(&m);
+    let cache = |host: &PluginManager, item: &Installed, step| {
+        host.registry.storage(
+            &Target {
+                id: ID.into(),
+                revision: item.revision.clone(),
+            },
+            Some(active(item)),
+            step,
+            None,
+            &|| false,
+        )
+    };
+    cache(
+        &m,
+        &second,
+        Storage::Set {
+            key: "note".into(),
+            value: "saved".into(),
+        },
+    )
+    .unwrap();
+    let session = m.start_model(ID, Some(&second.revision)).await.unwrap();
+    let cancelled = session.cancel_receiver();
+    // 所有名额耗尽也能撤权。中断旧请求后不读写任一账号的系统槽位。
+    let busy = m
+        .execution
+        .reserve_group(None, false, m.execution.limit - 1)
+        .await
+        .unwrap();
+    let updated = tokio::time::timeout(
+        std::time::Duration::from_secs(3),
+        m.change(
+            ID.into(),
+            second.revision.clone(),
+            Change::Permissions,
+            vec![MODEL_PROVIDER.into(), ACCOUNT_USE.into()],
+            request(),
+        ),
+    )
+    .await
+    .unwrap()
+    .unwrap()
+    .unwrap();
+    assert!(*cancelled.borrow());
+    drop((busy, session));
+    assert_ne!(updated.revision, second.revision);
+    assert_eq!(active(&updated), active(&second));
+    assert_eq!(updated.services.as_ref().unwrap().accounts.len(), 2);
+    assert_eq!(slots(&m), before);
+    assert!(key(&m, &second).await.is_err());
+    assert_eq!(key(&m, &updated).await.unwrap().as_str(), "second");
+    let note = || Storage::Get { key: "note".into() };
+    assert!(matches!(
+        cache(&m, &second, note()),
+        Err(PluginError::Conflict)
+    ));
+    assert!(matches!(
+        cache(&m, &updated, note()),
+        Err(PluginError::Denied(_))
+    ));
+    drop(m);
+
+    let m = PluginManager::new(dir.path());
+    // 旧版界面仍发送 enable 时也不能清账号。
+    let restored = change(&m, &updated, Change::Enable).await.unwrap();
+    assert!(cache(&m, &restored, note()).unwrap().contains("saved"));
+    let back = edit(
+        &m,
+        &restored,
+        ServiceChange::SelectAccount {
+            account_id: active(&first).into(),
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(key(&m, &back).await.unwrap().as_str(), KEY);
+    assert!(!cache(&m, &back, note()).unwrap().contains("saved"));
+    assert_eq!(slots(&m), before);
+    assert_hidden(dir.path(), &back, &[KEY]);
+    change(&m, &back, Change::Remove).await;
+}
+
+#[tokio::test]
+async fn a_permission_edit_cannot_silently_repair_invalid_grants_or_reenable_a_disabled_plugin() {
+    let dir = tempfile::tempdir().unwrap();
+    let m = PluginManager::new(dir.path());
+    let item = install(&m, None, "1.0.0").await;
+    let item = edit(&m, &item, add("A", KEY)).await.unwrap();
+    let before = slots(&m);
+    let attempt = |revision: String, permissions| {
+        m.change(
+            ID.into(),
+            revision,
+            Change::Permissions,
+            permissions,
+            request(),
+        )
+    };
+    assert!(matches!(
+        attempt(item.revision.clone(), vec![MODEL_PROVIDER.into()]).await,
+        Err(PluginError::Denied(_))
+    ));
+    assert_eq!(key(&m, &item).await.unwrap().as_str(), KEY);
+    m.registry
+        .with_db(|db| {
+            db.execute("UPDATE plugins SET grants='[]' WHERE id=?1", [ID])?;
+            Ok(())
+        })
+        .unwrap();
+    assert!(matches!(
+        attempt(item.revision.clone(), grants()).await,
+        Err(PluginError::Conflict)
+    ));
+    let damaged = m.list().await.unwrap().remove(0);
+    assert!(damaged.needs_regrant && damaged.services.is_none());
+    assert_eq!(slots(&m), before);
+    let fixed = change(&m, &damaged, Change::Enable).await.unwrap();
+    assert!(fixed.services.as_ref().unwrap().accounts.is_empty());
+    assert!(slots(&m).is_empty());
+    let off = change(&m, &fixed, Change::Disable).await.unwrap();
+    assert!(matches!(
+        attempt(off.revision.clone(), grants()).await,
+        Err(PluginError::Conflict)
+    ));
+    assert!(!m.list().await.unwrap()[0].enabled);
+}
+
+#[tokio::test]
+async fn package_replacements_and_disabling_revoke_every_account() {
     let dir = tempfile::tempdir().unwrap();
     let m = PluginManager::new(dir.path());
     let item = install(&m, None, "1.0.0").await;
     let first = edit(&m, &item, add("A", KEY)).await.unwrap();
     let mut current = install(&m, None, "2.0.0").await;
     assert!(key(&m, &first).await.is_err());
-    for op in [
-        Change::Rollback,
-        Change::Enable,
-        Change::Disable,
-        Change::Remove,
-    ] {
+    for op in [Change::Rollback, Change::Disable, Change::Remove] {
         assert!(current.services.as_ref().unwrap().accounts.is_empty());
         let a = edit(&m, &current, add("A", KEY)).await.unwrap();
         let b = edit(&m, &a, add("B", "second")).await.unwrap();
@@ -470,7 +595,7 @@ impl Provider {
     }
 }
 
-fn login(m: &PluginManager, item: &Installed, refresh: Option<&str>) -> Installed {
+pub(super) fn login(m: &PluginManager, item: &Installed, refresh: Option<&str>) -> Installed {
     let ticket = m.execution.start(request(), None).unwrap();
     m.registry
         .edit_account(
@@ -795,7 +920,9 @@ async fn the_same_package_and_alias_with_new_authorization_cannot_adopt_a_previo
     let first = login(&m, &item, Some(REFRESH));
     let inflight = read(&m, &first);
     let reply = provider.next(REFRESH).await;
-    let reset = change(&m, &first, Change::Enable).await.unwrap();
+    let disabled = change(&m, &first, Change::Disable).await.unwrap();
+    let reset = change(&m, &disabled, Change::Enable).await.unwrap();
+    assert_eq!(reset.digest, first.digest);
     let next = login(&m, &reset, Some("new-login-refresh"));
     let new_slots = slots(&m);
     assert_ne!(active(&first), active(&next));

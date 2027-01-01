@@ -112,9 +112,14 @@ describe('服务插件模型目录的生命周期', () => {
     await llmListModels('test', 'https://models.example.com/v1', 'ordinary-key');
     const pluginRequest = { requestId: 'request', revision: plugin.revision };
     await llmListModels('test', channel.baseUrl, 'ordinary-key', pluginRequest);
+    const provider = pluginChannelUrl(plugin.manifest.id, 'team');
+    await llmListModels('test', provider, 'ordinary-key');
+    await llmListModels('test', provider + '/invalid', 'ordinary-key');
     expect(ipc.mock.calls).toEqual([
       ['llm_list_models', { channelId: 'test', baseUrl: 'https://models.example.com/v1', apiKey: 'ordinary-key' }],
       ['llm_list_models', { channelId: 'test', baseUrl: channel.baseUrl, apiKey: null, pluginRequest }],
+      ['llm_list_models', { channelId: 'test', baseUrl: provider, apiKey: null }],
+      ['llm_list_models', { channelId: 'test', baseUrl: provider + '/invalid', apiKey: null }],
     ]);
   });
 });

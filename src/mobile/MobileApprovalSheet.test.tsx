@@ -65,8 +65,57 @@ it('网页服务只提示插件会收到公开网址，不把模型的额外参�
   expect(document.body.textContent).toContain('通过检查的公开网址会逐条发送给插件');
   expect(document.body.textContent).toContain('本次工具参数');
   expect(document.body.textContent).not.toContain('使用插件当前账号');
+  expect(document.body.textContent).not.toContain('服务日志');
   expect(document.body.textContent).not.toContain('非当前会话');
   expect(JSON.parse(document.querySelector('pre')!.textContent!)).toEqual(args);
+});
+
+it('手机审批分开显示固定地址和可追加的参数名，保留没有查询参数的原路由', () => {
+  render(true, {
+    ...TOOL_CALL, name: 'plugin__org_demo__list__0011223344556677', arguments: {},
+    metadata: {
+      kind: 'pluginApproval', pluginId: 'org.demo', pluginName: '示例', pluginVersion: '1.0.0',
+      toolName: '查资料', toolId: 'list', storage: false, filesRead: false, filesWrite: false,
+      routes: [
+        { method: 'GET', endpoint: 'https://service.test/search', useAccount: false, queryKeys: ['关键词'] },
+        { method: 'GET', endpoint: 'https://service.test/info', useAccount: false },
+      ],
+    },
+  });
+  const rows = document.querySelectorAll('li');
+  expect(rows[0].querySelector('code')?.textContent).toBe('GET https://service.test/search');
+  expect(rows[0].textContent).toContain('"关键词"');
+  expect(rows[0].textContent).toContain('参数值可能写入服务日志');
+  expect(rows[1].textContent).toBe('GET https://service.test/info');
+});
+
+it('非自动模式派发 Plan 子任务仍提示命令权限和额外费用', () => {
+  render(true, {
+    ...TOOL_CALL, name: 'plugin__workflow',
+    metadata: { kind: 'workflowApproval', pluginId: 'org.example', action: 'subtask', auto: false },
+    arguments: { mode: 'plan', description: '核对磁盘', prompt: '检查剩余空间' },
+  });
+  expect(document.body.textContent).toContain('Plan 模式调研，仍可按设置运行命令');
+  expect(document.body.textContent).toContain('部分操作可能不会再次询问');
+  expect(document.body.textContent).toContain('可能产生额外费用');
+  expect(document.body.textContent).not.toContain('只读调研');
+  expect(document.body.textContent).not.toContain('当前为自动模式');
+});
+
+it('流程暂停展示原因和来源，批准后恢复，无须填写拒绝理由', () => {
+  render(true, {
+    ...TOOL_CALL, name: 'plugin__workflow',
+    metadata: { kind: 'workflowApproval', pluginId: 'org.example', action: 'resume', auto: false },
+    arguments: { reason: '请先确认本轮结果' },
+  });
+  expect(document.body.textContent).toContain('org.example / 恢复任务');
+  expect(document.body.textContent).toContain('批准后继续当前任务。拒绝将停止本轮。');
+  expect(document.querySelector('pre')?.textContent).toBe('请先确认本轮结果');
+  expect(document.querySelector('[aria-label="更多拒绝方式"]')).toBeNull();
+  expect(document.querySelector('[aria-label="拒绝原因"]')).toBeNull();
+  act(() => byLabel('批准').click());
+  expect(onApprove).toHaveBeenCalledOnce();
+  expect(onReject).not.toHaveBeenCalled();
 });
 
 it('转交文件和直接联网的授权同时可见', () => {

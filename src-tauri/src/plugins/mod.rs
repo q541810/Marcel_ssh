@@ -2,6 +2,7 @@
 //! SSH、文件系统或应用状态的句柄。每次调用都绑定具体安装修订，不能由同名新包接手。
 mod accounts;
 mod artifacts;
+mod automation;
 mod bindings;
 mod configure;
 mod credentials;
@@ -16,6 +17,7 @@ mod model;
 mod oauth;
 mod package;
 mod profiles;
+mod quota;
 mod registry;
 mod runtime;
 mod storage;
@@ -33,19 +35,20 @@ pub use extensions::{
 };
 pub(crate) use file_picker::{pick_artifact_destination, pick_file, FileRecipient, PluginHandoff};
 pub use manager::PluginManager;
-pub(crate) use model::ModelSession;
+pub(crate) use model::{model_channel_parts, ModelSession};
 pub(crate) use package::{
     identifier as valid_plugin_id, label as valid_label, valid_model_endpoint, MAX_BUFFER_BYTES,
 };
 pub use package::{
-    AccountSpec, Action, CapabilityExport, CapabilityImport, Device, EventExport, EventImport,
-    HookEvent, HookSpec, Manifest, ModelAuth, ModelProvider, OAuthSpec, Permissions, PluginTool,
-    ProviderKind, Release, ServiceProvider, ServiceRoute, Services, SettingField, SettingKind,
-    UiContribution, UiWebPage, ACCOUNT_USE, FILES_READ, FILES_SHARE, FILES_WRITE,
-    MAX_PACKAGE_BYTES, MEMORY_EXTERNAL, MEMORY_MANAGE, MEMORY_REFLECT, MODEL_PROVIDER,
-    STORAGE_LOCAL,
+    AccountSpec, Action, AutomationEvent, AutomationSpec, CapabilityExport, CapabilityImport,
+    Device, EventExport, EventImport, HookEvent, HookSpec, Manifest, ModelAuth, ModelProvider,
+    ModelStreamFormat, NamedModelProvider, OAuthSpec, Permissions, PluginTool, ProviderKind,
+    Release, ServiceProvider, ServiceRoute, Services, SettingField, SettingKind, UiContribution,
+    UiWebPage, ACCOUNT_QUOTA, ACCOUNT_USE, FILES_READ, FILES_SHARE, FILES_WRITE, MAX_PACKAGE_BYTES,
+    MEMORY_EXTERNAL, MEMORY_MANAGE, MEMORY_REFLECT, MODEL_PROVIDER, STORAGE_LOCAL,
 };
 pub use profiles::{ProfileChange, ProfileState};
+pub use quota::PluginQuota;
 pub use ui::UiRegistration;
 pub(crate) use workflow::plugin_http_client;
 
@@ -133,6 +136,8 @@ pub struct Preview {
 pub enum Change {
     Disable,
     Enable,
+    /// 只允许调整当前正常启用包的授权，不能自动切换为修复或重置。
+    Permissions,
     Rollback,
     Remove,
 }

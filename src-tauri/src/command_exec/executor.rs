@@ -45,6 +45,8 @@ use crate::utf8_carry::Utf8Carry;
 
 use super::ticket::{CancelReason, CommandTicket};
 
+const CLOSE_GRACE: Duration = Duration::from_secs(2);
+
 /// 命令结束的退出事实（退出码 / 终止信号）。
 ///
 /// 「非零退出码不算执行失败」这条语义不变——失败指基础设施失败（开通道
@@ -155,26 +157,7 @@ impl ExecTransport for SshExecTransport {
         cancel: Option<&watch::Receiver<CancelReason>>,
     ) -> Result<ExecOutcome, AppError> {
         if let Some(generation) = ticket.terminal_generation {
-            // 在拿到这一代连接后只使用它，不再按可复用的 session_id 二次查找。
-            // 命令输出可能含机密，只在通道中消耗，不累积、转发或触发 sudo 代填。
-            let conn = self
-                .ssh
-                .get_connection(&ticket.session_id)
-                .await
-                .filter(|conn| conn.generation == generation)
-                .ok_or_else(|| AppError::Ssh("终端连接已改变，请重新申请执行".into()))?;
-            let discard = std::sync::Arc::new(|_: &str| {});
-            return run_on_connection(
-                &self.ssh,
-                &conn,
-                &ticket.command,
-                ticket.timeout,
-                None,
-                discard,
-                cancel,
-            )
-            .await
-            .map(|result| result.map_output(|()| String::new()));
+            return run_approved_terminal(&self.ssh, ticket, generation, cancel).await;
         }
         if super::sudo::needed(ticket) {
             return super::sudo::run(&self.ssh, ticket, app, String::new(), cancel).await;
@@ -225,6 +208,71 @@ impl ExecTransport for SshExecTransport {
     }
 }
 
+/// 终端审批只对本次连接与本次等待有效。排队、开通道和发送都计入同一时限。
+async fn run_approved_terminal(
+    ssh: &SshManager,
+    ticket: &CommandTicket,
+    generation: u64,
+    cancel: Option<&watch::Receiver<CancelReason>>,
+) -> Result<ExecOutcome, AppError> {
+    let timeout = tokio::time::sleep(ticket.timeout);
+    let deadline = timeout.deadline();
+    let stop = async {
+        tokio::select! {
+            biased;
+            reason = wait_cancel(cancel) => ExecOutcome::Cancelled { reason },
+            _ = timeout => ExecOutcome::TimedOut { output: String::new() },
+        }
+    };
+    tokio::pin!(stop);
+    // 仅使用核验过的这一代连接，绝不按可复用的 session_id 二次查找。
+    let conn = tokio::select! {
+        biased;
+        outcome = &mut stop => return Ok(outcome),
+        conn = ssh.get_connection(&ticket.session_id) => conn
+            .filter(|conn| conn.generation == generation)
+            .ok_or_else(|| AppError::Ssh("终端连接已改变，请重新申请执行".into()))?,
+    };
+    let handle = tokio::select! {
+        biased;
+        outcome = &mut stop => return Ok(outcome),
+        handle = conn.handle.lock() => handle,
+    };
+    // 开通道请求可能已经发出。撤销时给迟到的确认留出有限的回收时间，
+    // 只关闭通道，绝不发送命令。收到确认就立即释放连接锁。
+    let open = async move { handle.channel_open_session().await };
+    tokio::pin!(open);
+    let mut channel = tokio::select! {
+        biased;
+        result = &mut open => result.map_err(|e| AppError::Ssh(format!("打开 exec 通道失败: {}", e)))?,
+        outcome = &mut stop => {
+            let _ = tokio::time::timeout(CLOSE_GRACE, async {
+                if let Ok(mut channel) = open.await {
+                    graceful_close(&mut channel).await;
+                }
+            }).await;
+            return Ok(outcome);
+        }
+    };
+    if let Some(outcome) = send_exec_before_stop(&mut channel, &ticket.command, stop)
+        .await
+        .map_err(|e| AppError::Ssh(format!("执行命令失败: {}", e)))?
+    {
+        return Ok(outcome);
+    }
+    // 普通终端命令丢弃输出，指标命令只提取获准的数值，不转发原文或触发 sudo 代填。
+    read_on_connection(
+        ssh,
+        &conn,
+        &mut channel,
+        deadline,
+        None,
+        super::terminal::TerminalMetrics::new(&ticket.terminal_metrics),
+        cancel,
+    )
+    .await
+}
+
 /// 宽限关闭：eof + close + 等待远端回程 Close（最多 2 秒）。
 /// 语义只是「我们不再等这条通道」——**不是杀远端进程**：无 pty 会话下 sshd
 /// 不会给子进程发信号，静默运行 / 重定向了输出 / 已脱离会话的命令会在远端
@@ -233,7 +281,7 @@ pub(crate) async fn graceful_close<S>(channel: &mut Channel<S>)
 where
     S: From<(ChannelId, ChannelMsg)> + Send + Sync + 'static,
 {
-    let close_timeout = tokio::time::sleep(Duration::from_secs(2));
+    let close_timeout = tokio::time::sleep(CLOSE_GRACE);
     tokio::pin!(close_timeout);
     tokio::select! {
         _ = async {
@@ -266,9 +314,17 @@ pub(super) async fn send_exec(
     command: &str,
     cancel: Option<&watch::Receiver<CancelReason>>,
 ) -> Result<Option<CancelReason>, russh::Error> {
+    send_exec_before_stop(channel, command, wait_cancel(cancel)).await
+}
+
+async fn send_exec_before_stop<T>(
+    channel: &mut Channel<russh::client::Msg>,
+    command: &str,
+    stop: impl std::future::Future<Output = T>,
+) -> Result<Option<T>, russh::Error> {
     tokio::select! {
         biased;
-        reason = wait_cancel(cancel) => {
+        reason = stop => {
             graceful_close(channel).await;
             Ok(Some(reason))
         }
@@ -279,6 +335,7 @@ pub(super) async fn send_exec(
 /// 前台收集返回值；后台交给回调，输出只由作业缓冲保存。
 pub(crate) trait OutputSink: Send {
     type Output;
+    const INCLUDE_STDERR: bool = true;
     fn push(&mut self, chunk: &str);
     fn finish(self) -> Self::Output;
 }
@@ -336,19 +393,6 @@ pub(crate) async fn run_raw<O: OutputSink>(
         .get_connection(session_id)
         .await
         .ok_or_else(|| AppError::Ssh(format!("会话不存在: {}", session_id)))?;
-    run_on_connection(ssh, &conn, command, timeout, streaming, output, cancel).await
-}
-
-async fn run_on_connection<O: OutputSink>(
-    ssh: &SshManager,
-    conn: &SshConnection,
-    command: &str,
-    timeout: Duration,
-    streaming: Option<(&AppHandle, &str, &str)>,
-    output: O,
-    cancel: Option<&watch::Receiver<CancelReason>>,
-) -> Result<ExecOutcome<O::Output>, AppError> {
-    let session_id = &conn.id;
     let deadline = tokio::time::sleep(timeout).deadline();
 
     let mut channel = conn
@@ -366,7 +410,29 @@ async fn run_on_connection<O: OutputSink>(
         return Ok(ExecOutcome::Cancelled { reason });
     }
 
-    let result = read_channel(&mut channel, deadline, streaming, output, cancel).await;
+    read_on_connection(
+        ssh,
+        &conn,
+        &mut channel,
+        deadline,
+        streaming,
+        output,
+        cancel,
+    )
+    .await
+}
+
+async fn read_on_connection<O: OutputSink>(
+    ssh: &SshManager,
+    conn: &SshConnection,
+    channel: &mut Channel<russh::client::Msg>,
+    deadline: tokio::time::Instant,
+    streaming: Option<(&AppHandle, &str, &str)>,
+    output: O,
+    cancel: Option<&watch::Receiver<CancelReason>>,
+) -> Result<ExecOutcome<O::Output>, AppError> {
+    let session_id = &conn.id;
+    let result = read_channel(channel, deadline, streaming, output, cancel).await;
     if result.is_err() {
         let still_registered = ssh.is_generation_active(session_id, conn.generation).await;
         log::warn!(
@@ -439,7 +505,9 @@ where
                         deliver(&mut output, &stdout_decoder.decode(&data), streaming);
                     }
                     Some(ChannelMsg::ExtendedData { data, .. }) => {
-                        deliver(&mut output, &stderr_decoder.decode(&data), streaming);
+                        if O::INCLUDE_STDERR {
+                            deliver(&mut output, &stderr_decoder.decode(&data), streaming);
+                        }
                     }
                     Some(ChannelMsg::Eof) | Some(ChannelMsg::Close) => {
                         break;
@@ -529,7 +597,9 @@ pub(super) fn flush_decoders<O: OutputSink>(
     streaming: Option<(&AppHandle, &str, &str)>,
 ) {
     deliver(output, &stdout.flush(), streaming);
-    deliver(output, &stderr.flush(), streaming);
+    if O::INCLUDE_STDERR {
+        deliver(output, &stderr.flush(), streaming);
+    }
 }
 
 /// channel 以 `None` 结束（没有 Eof / Close）时的收尾判据：**一律断连**，
@@ -656,6 +726,46 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn approved_terminal_can_stop_while_connection_lock_is_held() {
+        let ssh = SshManager::new();
+        let (connection, mut channels, mut commands) =
+            ssh.register_exec_loopback_session("example", None).await;
+        let transport = SshExecTransport { ssh };
+        let ticket = CommandTicket::approved_terminal(
+            "example".into(),
+            "echo probe".into(),
+            connection.generation,
+        )
+        .timeout(Duration::from_secs(10));
+        let (tx, rx) = watch::channel(CancelReason::User);
+        let lock = connection.handle.lock().await;
+        tokio::time::pause();
+        let pending = transport.exec(&ticket, None, Some(&rx));
+        tokio::pin!(pending);
+        assert!(futures::poll!(&mut pending).is_pending());
+        tx.send(CancelReason::Disconnected).unwrap();
+        let result = tokio::time::timeout(Duration::from_secs(1), pending)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(
+            result,
+            ExecOutcome::Cancelled {
+                reason: CancelReason::Disconnected
+            }
+        ));
+        let result =
+            tokio::time::timeout(Duration::from_secs(11), transport.exec(&ticket, None, None))
+                .await
+                .unwrap()
+                .unwrap();
+        assert!(matches!(result, ExecOutcome::TimedOut { output } if output.is_empty()));
+        drop(lock);
+        assert!(channels.try_recv().is_err());
+        assert!(commands.try_recv().is_err());
+    }
+
+    #[tokio::test]
     async fn approved_terminal_checks_generation_and_only_returns_exit_status() {
         let ssh = SshManager::new();
         let (connection, mut channels, mut commands) = ssh
@@ -741,6 +851,36 @@ mod tests {
             }
             other => panic!("unexpected outcome: {other:?}"),
         }
+    }
+
+    #[tokio::test]
+    async fn approved_terminal_metrics_parse_only_stdout_even_with_interleaved_warning_bytes() {
+        let (_client, mut channel, peer) = test_channels().await;
+        let sender = tokio::spawn(async move {
+            peer.data(&br#"{"count":1"#[..]).await.unwrap();
+            peer.extended_data(1, &b"99"[..]).await.unwrap();
+            peer.data(&b"2}"[..]).await.unwrap();
+            peer.extended_data(1, &b"warning: private\xe6"[..])
+                .await
+                .unwrap();
+            peer.exit_status(0).await.unwrap();
+            peer.eof().await.unwrap();
+        });
+        let fields = ["count".into()];
+        let outcome = read_channel(
+            &mut channel,
+            tokio::time::Instant::now() + Duration::from_secs(5),
+            None,
+            crate::command_exec::terminal::TerminalMetrics::new(&fields),
+            None,
+        )
+        .await
+        .unwrap();
+        sender.await.unwrap();
+        let ExecOutcome::Completed { output, .. } = outcome else {
+            panic!()
+        };
+        assert_eq!(output, r#"{"count":12}"#);
     }
 
     #[tokio::test]

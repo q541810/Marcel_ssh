@@ -1,33 +1,13 @@
-import { useLayoutEffect, useRef, type KeyboardEvent } from 'react';
+import { useLayoutEffect, useRef } from 'react';
 import { ChevronLeft } from 'lucide-react';
 import { PluginShellTitle, type PluginShellProps } from '@/components/plugins/PluginShellTitle';
 import { useAnimatedClose } from '@/hooks/useAnimatedPresence';
 import MobileFullscreenPage from './ui/MobileFullscreenPage';
 import MobileSheet from './ui/MobileSheet';
-
-function handleKey(event: KeyboardEvent) {
-  event.stopPropagation();
-  // 外接键盘和网页转发的 Escape 也交给栈顶（可能是页内的选项抽屉）。
-  if (event.key !== 'Escape' || event.defaultPrevented || event.nativeEvent.isComposing) return;
-  event.preventDefault();
-  if (!event.repeat) window.__marcelHandleBack?.();
-}
+import { handlePluginPageKey, usePluginPageScroll } from './mobilePluginPage';
 
 function PluginPageContent({ title, pluginName, onClose, children }: PluginShellProps) {
-  const scroll = useRef<HTMLDivElement>(null);
-  // 全屏壳会在开场动画开始后才挂载内容，因此在内容自己的挂载周期监听高度变化。
-  useLayoutEffect(() => {
-    const body = scroll.current;
-    if (!body || typeof ResizeObserver === 'undefined') return;
-    const observer = new ResizeObserver(() => {
-      const active = document.activeElement;
-      if (active instanceof HTMLElement && body.contains(active)) {
-        active.scrollIntoView({ block: 'nearest' });
-      }
-    });
-    observer.observe(body);
-    return () => observer.disconnect();
-  }, []);
+  const scroll = usePluginPageScroll();
   return (
     <div
       data-plugin-ui-shell="true"
@@ -35,7 +15,7 @@ function PluginPageContent({ title, pluginName, onClose, children }: PluginShell
       aria-modal="true"
       aria-label={`${title} · 本机插件 ${pluginName}`}
       className="flex min-h-0 flex-1 flex-col text-fg"
-      onKeyDown={handleKey}
+      onKeyDown={handlePluginPageKey}
     >
       <header
         className="flex shrink-0 items-center gap-2 px-3 pb-3"
@@ -83,7 +63,7 @@ export default function MobilePluginShell(props: PluginShellProps) {
         maxHeightClassName="max-h-[min(85dvh,calc(100dvh-var(--ime-bottom,0px)-var(--safe-top,0px)))] pl-[env(safe-area-inset-left,0px)] pr-[env(safe-area-inset-right,0px)]"
         title={<PluginShellTitle title={title} pluginName={pluginName} />}
       >
-        <div ref={sheetBody} onKeyDown={handleKey} className="px-4 pb-4 text-fg wrap-anywhere [&_input]:scroll-my-2 [&_textarea]:scroll-my-2">
+        <div ref={sheetBody} onKeyDown={handlePluginPageKey} className="px-4 pb-4 text-fg wrap-anywhere [&_input]:scroll-my-2 [&_textarea]:scroll-my-2">
           {children}
         </div>
       </MobileSheet>

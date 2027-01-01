@@ -27,6 +27,7 @@ import {
   type RemoteSocketInfo,
 } from "./remoteSystem";
 import { getErrorMessage } from "./errors";
+import { isPluginAddress } from "./llmRegistry";
 import type { HistorySnapshot } from "./historySnapshot";
 import { MESSAGE_PAGE_SIZE } from "./messagePaging";
 import type {
@@ -1485,7 +1486,7 @@ export async function llmListModels(
   return invoke<ModelInfo[]>("llm_list_models", {
     channelId: channelId ?? null,
     baseUrl: baseUrl ?? null,
-    apiKey: pluginRequest ? null : apiKey ?? null,
+    apiKey: pluginRequest || isPluginAddress(baseUrl) ? null : apiKey ?? null,
     ...(pluginRequest && { pluginRequest }),
   });
 }

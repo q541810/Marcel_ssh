@@ -23,6 +23,9 @@ pub struct PluginManager {
     pub(super) artifact_work: Arc<super::artifacts::ArtifactWork>,
     /// Agent 持有本轮的不可变视图。手动操作和独立请求则仅在需要时取一次。
     pub(super) exchange: Option<Arc<OnceCell<super::exchange::ExchangeSnapshot>>>,
+    pub(super) profile_targets: Option<Arc<std::collections::HashSet<Target>>>,
+    pub(super) ui_permits: Arc<super::ui::Permits>,
+    pub(super) ui_permit: Option<Arc<super::ui::Permit>>,
     reader: Arc<Semaphore>,
 }
 
@@ -33,6 +36,9 @@ impl PluginManager {
             execution: Execution::new(),
             artifact_work: Arc::default(),
             exchange: None,
+            profile_targets: None,
+            ui_permits: Arc::default(),
+            ui_permit: None,
             artifacts_dir: Arc::new(crate::data::DataSourceId::PluginArtifacts.path(config_dir)),
             reader: Arc::new(Semaphore::new(1)),
         }
@@ -43,7 +49,9 @@ impl PluginManager {
     }
 
     pub fn shutdown(&self) {
+        self.registry.automations.stop();
         self.execution.close();
+        self.ui_permits.clear();
         self.reader.close();
     }
 
@@ -162,28 +170,52 @@ impl PluginManager {
         request_id: String,
     ) -> Result<Option<Installed>> {
         let ticket = self.execution.start(request_id, None)?;
-        // 即便所有运行名额都被占用，停用、卸载照样能撤销旧调用。
-        let slot = match change {
-            Change::Enable | Change::Rollback => {
-                Some(ticket.wait(self.execution.reserve(None)).await?)
+        let db = self.registry.clone();
+        let update = match change {
+            Change::Permissions | Change::Enable => {
+                let reader = db.clone();
+                let target = Target {
+                    id: id.clone(),
+                    revision: revision.clone(),
+                };
+                let item = ticket
+                    .wait(blocking(move || {
+                        reader
+                            .current(&target.id)?
+                            .filter(|item| item.revision == target.revision)
+                            .ok_or(PluginError::Conflict)
+                    }))
+                    .await?;
+                // 兼容原先用 enable 保存权限的调用者。已核验过的原包改权只复查包和授权，
+                // 不等运行名额，不让插件用挂起任务或初始化失败阻止用户撤权。
+                if item.enabled && item.problem.is_none() && !item.needs_regrant {
+                    return blocking(move || db.save_permissions(&item, &grants, ticket)).await;
+                }
+                if change == Change::Permissions {
+                    return Err(PluginError::Conflict);
+                }
+                Update::Enable {
+                    repair: item.needs_regrant,
+                }
             }
-            Change::Disable | Change::Remove if grants.is_empty() => None,
+            Change::Rollback => Update::Rollback,
+            Change::Disable if grants.is_empty() => Update::Disable,
+            Change::Remove if grants.is_empty() => Update::Remove,
             _ => return Err(PluginError::Denied("停用或卸载插件时不能保留授权".into())),
         };
-        let db = self.registry.clone();
+        // 即便所有运行名额都被占用，停用、卸载照样能撤销旧调用。
+        let slot = if matches!(change, Change::Enable | Change::Rollback) {
+            Some(ticket.wait(self.execution.reserve(None)).await?)
+        } else {
+            None
+        };
         blocking(move || {
             ticket.check()?;
             if let Some(_slot) = slot {
                 let pkg = db.package(&id, &revision, change == Change::Rollback)?;
                 check_activation(&pkg, &grants, &ticket)?;
             }
-            db.publish(
-                &id,
-                Some(&revision),
-                Update::Change(change),
-                &grants,
-                ticket,
-            )
+            db.publish(&id, Some(&revision), update, &grants, ticket)
         })
         .await
     }

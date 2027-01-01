@@ -81,7 +81,7 @@ impl MetadataEntry {
     }
 }
 
-type Directory = Vec<Vec<(String, FileAttributes)>>;
+type DirectoryPage = Vec<(String, FileAttributes)>;
 
 impl MetadataSession {
     pub(super) fn new(
@@ -106,14 +106,15 @@ impl MetadataSession {
     ) -> Result<impl Iterator<Item = MetadataEntry>, SftpError> {
         let path = path.into();
         let parent: Arc<str> = Arc::from(path.as_str());
-        // 即使调用方在 OPENDIR 等待回执时取消，也要拿到句柄并等 CLOSE 确认。
-        // 读完当前页即可停止，不把被取消的整个目录读完。
-        let (tx, rx) = oneshot::channel();
-        let session = self.clone();
-        tokio::spawn(async move {
-            session.read_pages(path, tx).await;
-        });
-        let entries = rx.await??;
+        // 普通文件浏览沿用 russh-sftp 2.3 的顺序，只反转页序，不反转页内条目。
+        let entries = self
+            .try_fold_dir(path, Vec::new(), |entries, batch| {
+                if !batch.is_empty() {
+                    entries.push(batch);
+                }
+                Ok::<_, SftpError>(())
+            })
+            .await??;
         Ok(entries
             .into_iter()
             .rev()
@@ -125,7 +126,31 @@ impl MetadataSession {
             }))
     }
 
-    async fn read_pages(&self, path: String, tx: oneshot::Sender<Result<Directory, SftpError>>) {
+    /// 按服务器的页序消费元数据，不预取下一页。回调也会收到空页，可在达到预算或
+    /// 遇到无进展的服务器时返回业务错误，关闭目录后原样交回，不当作 SFTP 故障。
+    pub(crate) async fn try_fold_dir<T: Send + 'static, E: Send + 'static>(
+        self: &Arc<Self>,
+        path: impl Into<String>,
+        initial: T,
+        visit: impl FnMut(&mut T, DirectoryPage) -> Result<(), E> + Send + 'static,
+    ) -> Result<Result<T, E>, SftpError> {
+        let path = path.into();
+        // 即使调用方在 OPENDIR 等待回执时取消，也要拿到句柄并等 CLOSE 确认。
+        let (tx, rx) = oneshot::channel();
+        let session = self.clone();
+        tokio::spawn(async move {
+            session.read_pages(path, initial, visit, tx).await;
+        });
+        rx.await?
+    }
+
+    async fn read_pages<T, E>(
+        &self,
+        path: String,
+        mut state: T,
+        mut visit: impl FnMut(&mut T, DirectoryPage) -> Result<(), E>,
+        tx: oneshot::Sender<Result<Result<T, E>, SftpError>>,
+    ) {
         if tx.is_closed() {
             return;
         }
@@ -139,30 +164,32 @@ impl MetadataSession {
                 return;
             }
         };
-        let mut entries = Vec::new();
         let result = loop {
             if tx.is_closed() {
-                drop(entries);
-                break Ok(Vec::new());
+                drop(state);
+                break None;
             }
             match self.raw.readdir(&handle).await {
                 Ok(page) => {
-                    // russh-sftp 2.3 把新页拼到旧页前，每次都要搬动全部旧条目。
-                    // 按页保留，交付时只反转页序。消费完一页就能释放它的缓冲。
+                    if tx.is_closed() {
+                        drop(state);
+                        break None;
+                    }
                     let mut batch = Vec::with_capacity(page.files.len());
                     batch.extend(page.files.into_iter().filter_map(|file| {
                         (!matches!(file.filename.as_str(), "." | ".."))
                             .then_some((file.filename, file.attrs))
                     }));
-                    if !batch.is_empty() {
-                        entries.push(batch);
+                    if let Err(error) = visit(&mut state, batch) {
+                        drop(state);
+                        break Some(Ok(Err(error)));
                     }
                 }
                 Err(SftpError::Status(status)) if status.status_code == StatusCode::Eof => {
-                    break Ok(entries);
+                    break Some(Ok(Ok(state)));
                 }
                 Err(error) => {
-                    drop(entries);
+                    drop(state);
                     if session_unusable(&error) {
                         // READDIR 已经超时或断线时，先交还原错误，不能再让调用方等
                         // 一次 CLOSE 超时。只关本次句柄，保留并发请求收尾的机会。
@@ -171,7 +198,7 @@ impl MetadataSession {
                         let _ = self.raw.close(handle).await;
                         return;
                     }
-                    break Err(error);
+                    break Some(Err(error));
                 }
             }
         };
@@ -182,7 +209,9 @@ impl MetadataSession {
             self.discard.store(true, Ordering::Relaxed);
         }
         // 普通拒绝仍等 CLOSE 确认再返回，下一次访问可以立即复用句柄名额。
-        let _ = tx.send(result.and_then(|entries| closed.map(|_| entries)));
+        if let Some(result) = result {
+            let _ = tx.send(result.and_then(|value| closed.map(|_| value)));
+        }
     }
 
     pub(crate) async fn metadata(
@@ -566,8 +595,10 @@ mod tests {
     #[derive(Default)]
     struct DirectoryServer {
         page: usize,
+        reads: Arc<AtomicUsize>,
         closes: Arc<AtomicUsize>,
         opening: Option<(oneshot::Sender<()>, oneshot::Receiver<()>)>,
+        reading: Option<(oneshot::Sender<()>, oneshot::Receiver<()>)>,
     }
 
     impl server::Handler for DirectoryServer {
@@ -587,8 +618,14 @@ mod tests {
         }
 
         async fn readdir(&mut self, id: u32, handle: String) -> Result<Name, StatusCode> {
+            self.reads.fetch_add(1, Ordering::SeqCst);
+            if let Some((started, resume)) = self.reading.take() {
+                started.send(()).unwrap();
+                resume.await.unwrap();
+            }
             self.page += 1;
             let files = match self.page {
+                1..=1000 if handle == "/large" => vec![File::dummy("item")],
                 1 => vec![File::dummy("."), File::dummy("a"), File::dummy(".hidden")],
                 2 if handle == "/refused" => return Err(StatusCode::PermissionDenied),
                 2 if handle == "/stalled" => {
@@ -672,6 +709,80 @@ mod tests {
                 ["A", "软链接", "b", "a", ".hidden"]
             );
         }
+    }
+
+    #[tokio::test]
+    async fn page_budget_stops_before_the_next_read_and_releases_the_only_handle() {
+        let handler = DirectoryServer::default();
+        let reads = handler.reads.clone();
+        let closes = handler.closes.clone();
+        let shared = metadata_session(handler).await;
+        let result = shared
+            .try_fold_dir("/large", 0usize, |count, batch| {
+                *count += batch.len();
+                if *count > 2 {
+                    Err("too many")
+                } else {
+                    Ok(())
+                }
+            })
+            .await
+            .unwrap();
+        assert_eq!(result, Err("too many"));
+        assert_eq!(reads.load(Ordering::SeqCst), 3);
+        assert_eq!(closes.load(Ordering::SeqCst), 1);
+        assert!(shared.reusable());
+
+        let names = shared
+            .try_fold_dir("/", Vec::new(), |names, page| {
+                names.extend(page.into_iter().map(|(name, _)| name));
+                Ok::<_, ()>(())
+            })
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(names, ["a", ".hidden", "软链接", "b", "A"]);
+        // 业务提前结束也必须检查 CLOSE。关闭失败使共享会话失效。
+        let error = shared
+            .try_fold_dir("/broken-close", (), |_, _| Err(()))
+            .await
+            .unwrap_err();
+        assert!(matches!(error, SftpError::Status(s) if s.status_code == StatusCode::Failure));
+        assert_eq!(closes.load(Ordering::SeqCst), 3);
+        assert!(!shared.reusable());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn cancelling_a_pending_page_drops_the_response_and_closes_without_reading_more() {
+        let (started, pending) = oneshot::channel();
+        let (resume, proceed) = oneshot::channel();
+        let handler = DirectoryServer {
+            reading: Some((started, proceed)),
+            ..Default::default()
+        };
+        let reads = handler.reads.clone();
+        let closes = handler.closes.clone();
+        let shared = metadata_session(handler).await;
+        let reader = shared.clone();
+        let visits = Arc::new(AtomicUsize::new(0));
+        let consumed = visits.clone();
+        let task = tokio::spawn(async move {
+            reader
+                .try_fold_dir("/large", (), move |_, _| {
+                    consumed.fetch_add(1, Ordering::SeqCst);
+                    Ok::<_, ()>(())
+                })
+                .await
+        });
+        pending.await.unwrap();
+        task.abort();
+        assert!(task.await.unwrap_err().is_cancelled());
+        resume.send(()).unwrap();
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        assert_eq!(visits.load(Ordering::SeqCst), 0);
+        assert_eq!(reads.load(Ordering::SeqCst), 1);
+        assert_eq!(closes.load(Ordering::SeqCst), 1);
+        assert_eq!(shared.read_dir("/").await.unwrap().count(), 5);
     }
 
     #[tokio::test]

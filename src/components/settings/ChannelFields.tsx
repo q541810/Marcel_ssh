@@ -3,8 +3,7 @@ import { useSettingsStore } from '@/stores/settingsStore';
 import type { ChannelCredentialDraft } from '@/lib/channelCredentials';
 import SegmentedControl from '@/components/ui/SegmentedControl';
 import Toggle from '@/components/ui/Toggle';
-import { API_PROTOCOL_OPTIONS, apiProtocolEndpoint, pluginChannelId } from '@/lib/llmRegistry';
-import { isModelPluginEnabled } from '@/lib/localPlugins';
+import { API_PROTOCOL_OPTIONS, apiProtocolEndpoint, pluginChannelBinding } from '@/lib/llmRegistry';
 import type { pluginChannelStatus } from '@/lib/useModelPlugins';
 import HeaderPairEditor from './HeaderPairEditor';
 import { PluginModelDisclosure } from './PluginModelDisclosure';
@@ -73,15 +72,10 @@ export function PluginChannelSummary({
 }
 
 function PluginBinding({ editor, Picker }: Props) {
-  const { isNew, catalog, draft, status, switchSource } = editor;
-  const options = catalog.plugins?.filter(isModelPluginEnabled).map(({ manifest }) => ({
-    value: manifest.id,
-    label: manifest.name,
-    hint: manifest.id,
-  })) ?? [];
+  const { isNew, catalog, draft, status, switchSource, pluginOptions: options } = editor;
   const plugin = status?.plugin;
-  const target = plugin?.manifest.modelProvider;
-  const id = pluginChannelId(draft.baseUrl);
+  const target = status?.provider;
+  const binding = pluginChannelBinding(draft.baseUrl);
   return (
     <div className="space-y-2 text-meta text-fg-secondary wrap-anywhere">
       {isNew && options.length > 0 && (
@@ -89,7 +83,7 @@ function PluginBinding({ editor, Picker }: Props) {
           <label className={labelClass}>模型插件</label>
           <Picker
             ariaLabel="模型插件"
-            value={id ?? ''}
+            value={binding?.id ?? ''}
             placeholder="选择已授权的插件"
             onChange={(next) => switchSource(true, next)}
             options={options}
@@ -109,9 +103,13 @@ function PluginBinding({ editor, Picker }: Props) {
           {status.issue}。请到「工具与扩展 → 本机插件」管理。
         </p>
       ) : isNew && options.length === 0 ? (
-        <p>还没有可用的模型插件。请先到「工具与扩展 → 本机插件」导入并启用。</p>
+        <p>还没有可用的模型插件。请到「工具与扩展 → 本机插件」导入、启用并授权所需的模型服务。</p>
       ) : null}
-      {id && <p className="font-mono text-caption text-fg-tertiary">{id}</p>}
+      {binding && (
+        <p className="font-mono text-caption text-fg-tertiary">
+          {binding.pluginId}{binding.providerId && <> · {binding.providerId}</>}
+        </p>
+      )}
       {target && (
         <PluginModelDisclosure
           provider={target}

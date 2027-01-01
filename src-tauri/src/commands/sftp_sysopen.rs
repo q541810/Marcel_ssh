@@ -291,6 +291,7 @@ async fn sysopen_sync_back(
     }
 
     commit_remote_temp_file(&sftp, &temp_remote, remote_path, true).await?;
+    state.ssh_manager.files_changed();
     Ok((mtime, total))
 }
 

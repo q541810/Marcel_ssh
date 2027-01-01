@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import type { UiContribution, UiNode, UiRegistration } from './pluginUi';
 import { buildUiRegistry, composeUi, planUiChildren, sameUiRegistry, slotContext, uiId } from './pluginUiRegistry';
+import slots from './pluginUiSlots.json';
 
 function item(pluginId: string, overrides: Partial<UiContribution>, revision = 'r1'): UiRegistration {
   return {
@@ -12,6 +13,14 @@ const slot = (id: string): UiNode => ({ kind: 'slot', id });
 const stack = (...children: UiNode[]): UiNode => ({ kind: 'stack', children });
 
 describe('本机插件界面目录', () => {
+  it('工作区及内嵌位置需要 2.6，不依赖宿主目标或公开任何来源数据', () => {
+    const source = { model: 'demo', role: 'user', tool: 'task', extension: 'txt', size: 3, isDirectory: false };
+    for (const name of ['app.workspace.tab', 'app.sidebar.inline', 'settings.inline', 'agent.empty'] as const) {
+      expect(slots[name]).toMatchObject({ since: '2.6', keyed: false });
+      expect(slots[name]).not.toHaveProperty('targets');
+      expect(slotContext(name, source)).toEqual({});
+    }
+  });
   it('一个包只发布本平台入口，平台和类型不匹配的条目不接管，也不占用快捷键', () => {
     const base = item('provider', { mode: 'wrap' });
     const other = item('other', { mode: 'replace', key: 'local_bash' });

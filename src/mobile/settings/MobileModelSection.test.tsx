@@ -6,8 +6,8 @@ import { invoke } from '@tauri-apps/api/core';
 import type { AppSettings } from '@/lib/types';
 import { createModel, emptyRegistry, modelOptionsByChannel, pluginChannelUrl } from '@/lib/llmRegistry';
 import { getLlmChannelHeaders, llmListModels } from '@/lib/tauri';
-import { changePlugin, setPluginModelKey } from '@/lib/localPlugins';
-import { accountPlugin, modelPlugin } from '@/lib/modelPlugin.test-fixture';
+import { changePlugin, publishPluginList, setPluginModelKey } from '@/lib/localPlugins';
+import { accountPlugin, modelPlugin, multiModelPlugin } from '@/lib/modelPlugin.test-fixture';
 import { SettingsActionsProvider } from '@/hooks/SettingsActionsContext';
 import { MobileModelSection } from './MobileModelSection';
 
@@ -82,6 +82,7 @@ describe('Android 本机插件渠道', () => {
     expect(document.querySelector('input[type="password"]')).toBeNull();
     expect(document.body.textContent).not.toContain('自定义请求头');
     expect(document.body.textContent).not.toContain('marcel-plugin.invalid');
+    expect(document.body.textContent).not.toContain('marcel-model-v26-');
   }
 
   it('从已安装的授权插件列出模型，无密钥也可与同名普通模型并列保存', async () => {
@@ -113,6 +114,65 @@ describe('Android 本机插件渠道', () => {
     expect(saved.models[1]).toMatchObject({ channelId: added.id, modelName: 'kimi-k3' });
     expect(modelOptionsByChannel(saved).map((g) => g.label)).toEqual(['直连', plugin.manifest.name]);
     expect(saved.lastUsedModelId).toBe(registry.lastUsedModelId);
+    noDirectCredentials();
+  });
+
+  it('没有默认渠道也能从手机选择额外供应商，只展示已获授权的模型入口', async () => {
+    const current = multiModelPlugin();
+    current.manifest.modelProvider = null;
+    current.services!.accounts[0].needsLogin = true;
+    ipc.mockResolvedValue([current]);
+    const updates = await renderSection();
+    await click('+ 添加渠道');
+    await click('本机插件');
+    await click(picker()!);
+    const options = [...document.querySelectorAll<HTMLButtonElement>('[aria-label="模型插件"] [role="radio"]')];
+    expect(options.map((item) => item.textContent)).toEqual([
+      '多渠道 · 团队local.multi · team', '多渠道 · 公共local.multi · public',
+    ]);
+    await click(options[1]);
+    expect(document.querySelector('bdi')?.textContent).toBe('https://free.example.com/chat');
+    expect(document.body.textContent).toContain('Marcel 不会附加密钥');
+    expect(document.body.textContent).not.toContain('重新登录');
+    expect(document.body.textContent).not.toContain('https://paid.example.com/chat');
+    await click('获取列表');
+    await click('kimi-k3');
+    await click('保存');
+    await click('保存渠道');
+    const saved = updates[updates.length - 1].llmRegistry!;
+    const baseUrl = 'https://marcel-plugin.invalid/marcel-model-v26-11-local.multi-public';
+    expect(saved.channels).toEqual([{ ...channel, id: expect.any(String), name: '多渠道 · 公共', baseUrl }]);
+    expect(saved.models[0]).toMatchObject({ channelId: saved.channels[0].id, modelName: 'kimi-k3' });
+    expect(llmListModels).toHaveBeenCalledWith(saved.channels[0].id, baseUrl, null, {
+      revision: current.revision, requestId: expect.any(String),
+    });
+    noDirectCredentials();
+  });
+
+  it('电脑同步来的供应商与手机授权不一致时保留原模型，恢复授权后才允许列模型', async () => {
+    const current = multiModelPlugin();
+    const imported = { ...channel, baseUrl: 'https://marcel-plugin.invalid/marcel-model-v26-11-local.multi-paid' };
+    ipc.mockResolvedValue([current]);
+    const updates = await renderSection({ ...synced(), channels: [imported] });
+    expect(channelRow().textContent).toContain('多渠道 · 付费');
+    expect(channelRow().textContent).toContain('尚未获得联网授权');
+    await click(channelRow());
+    expect(button('获取列表').disabled).toBe(true);
+    expect(picker()).toBeNull();
+    expect(document.body.textContent).toContain('local.multi · paid');
+    expect(document.body.textContent).toContain('synced-model');
+    expect(document.body.textContent).not.toContain(current.manifest.modelProvider!.endpoint);
+    await act(async () => publishPluginList([{
+      ...current, revision: 'authorized', grants: [...current.grants, 'network:billing'],
+    }]));
+    expect(channelRow().textContent).toContain('插件已就绪');
+    expect(button('获取列表').disabled).toBe(false);
+    expect(document.querySelector('bdi')?.textContent).toBe('https://paid.example.com/chat');
+    expect(llmListModels).not.toHaveBeenCalled();
+    await click('保存渠道');
+    expect(updates[updates.length - 1].llmRegistry).toMatchObject({
+      channels: [imported], models: [model], lastUsedModelId: model.id,
+    });
     noDirectCredentials();
   });
 

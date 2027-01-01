@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 use std::fmt;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use russh::client::{self, AuthResult, KeyboardInteractiveAuthResponse};
@@ -76,6 +76,16 @@ struct Established {
     login_password: Option<Zeroizing<String>>,
 }
 
+/// 只广播用户可见的状态变化。观察方不接收会话标识、连接信息或路径。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Activity {
+    Connected,
+    Disconnected,
+    FilesChanged,
+}
+
+type ActivityObserver = Arc<OnceLock<Box<dyn Fn(Activity) + Send + Sync>>>;
+
 /// Manages multiple SSH connections indexed by session ID.
 #[derive(Clone)]
 pub struct SshManager {
@@ -92,6 +102,7 @@ pub struct SshManager {
     /// 断连观察者：会话真正断开（driver cleanup 的 dominated 分支）时回调，
     /// 参数为 session_id。command_exec 管理器用它实现级联取消。
     disconnect_observers: Arc<RwLock<Vec<Arc<dyn Fn(&str) + Send + Sync>>>>,
+    activity: ActivityObserver,
     /// 会话激活顺序（新激活在队尾）。用于「同一 SavedConnection 多开时，
     /// 取最近激活的在线 session」——多机操控的目标解析需要。清理在
     /// [`Self::latest_active_session_for_connection`] 读取时惰性进行
@@ -110,6 +121,7 @@ impl SshManager {
             #[cfg(target_os = "android")]
             linux_open: Default::default(),
             disconnect_observers: Arc::new(RwLock::new(Vec::new())),
+            activity: Default::default(),
             activation_order: Arc::new(RwLock::new(std::collections::VecDeque::new())),
         }
     }
@@ -130,6 +142,17 @@ impl SshManager {
         let store = futures::executor::block_on(KnownHostsStore::load(path))
             .expect("failed to init in-memory known_hosts store");
         Self::with_known_hosts(store)
+    }
+
+    /// 在应用启动时接入。观察器只发信号，网络操作不等待它处理。
+    pub(crate) fn observe_activity(&self, observer: impl Fn(Activity) + Send + Sync + 'static) {
+        let _ = self.activity.set(Box::new(observer));
+    }
+
+    pub(crate) fn files_changed(&self) {
+        if let Some(notify) = self.activity.get() {
+            notify(Activity::FilesChanged);
+        }
     }
 
     /// Establish a new SSH connection, open a shell channel with a PTY,
@@ -559,6 +582,10 @@ impl SshManager {
         let app_clone = app_handle.clone();
         let manager_connections = self.connections.clone();
         let manager_observers = self.disconnect_observers.clone();
+        let activity = self.activity.clone();
+        if let Some(notify) = activity.get() {
+            notify(Activity::Connected);
+        }
         tokio::spawn(async move {
             let reason = session::drive_session(
                 sid.clone(),
@@ -579,6 +606,9 @@ impl SshManager {
                     &format!("ssh://status/{}", sid),
                     SshStatus::Disconnected { reason },
                 );
+                if let Some(notify) = activity.get() {
+                    notify(Activity::Disconnected);
+                }
                 log::info!("SSH session {} cleaned up", sid);
                 // 通知断连观察者（如 command_exec 管理器的级联取消）。
                 // stale driver 不会走到这里，不会误触发。

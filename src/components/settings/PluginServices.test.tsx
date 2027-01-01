@@ -2,13 +2,18 @@
 import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { invoke } from '@tauri-apps/api/core';
 import Select from '@/components/ui/Select';
 import MobileSelect from '@/mobile/ui/MobileSelect';
 import { resetBackHandlers } from '@/lib/backHandler';
-import type { InstalledPlugin, ServiceChange, ServiceState } from '@/lib/localPlugins';
+import {
+  publishPluginList, subscribePluginUiActions, type InstalledPlugin, type ServiceChange, type ServiceState,
+} from '@/lib/localPlugins';
 import { PluginServices } from './PluginServices';
 
 (globalThis as Record<string, unknown>).IS_REACT_ACT_ENVIRONMENT = true;
+vi.mock('@tauri-apps/api/core', () => ({ invoke: vi.fn() }));
+const ipc = vi.mocked(invoke);
 
 const state: ServiceState = {
   settings: { nickname: 'Marcel', details: true, region: 'east' },
@@ -136,6 +141,21 @@ const alias = 'input:not([type=password])';
 const password = 'input[type=password]';
 
 describe('插件设置表单', () => {
+  it('尚未授权可选服务时只提示授权地址，不要求重新添加账号', () => {
+    render({
+      ...plugin,
+      grants: ['account.use'],
+      manifest: {
+        ...plugin.manifest,
+        permissions: { required: ['account.use'], optional: ['network:models', 'network:quota', 'storage.local'] },
+      },
+    });
+    expect(host.textContent).toContain('可在「管理」中授权需要使用账号的服务');
+    expect(host.textContent).not.toContain('重新添加账号');
+    expect(host.textContent).not.toContain('https://demo.example.com/models');
+    expect(host.textContent).not.toContain('https://demo.example.com/quota');
+  });
+
   it.each([false, true])('只提示已授权的接收方，浏览器登录仅传本机别名，失败保留别名（手机 %s）', (mobile) => {
     render(plugin, { mobile });
     expect(host.textContent).toContain('https://login.example.com/authorize');
@@ -307,5 +327,101 @@ describe('插件设置表单', () => {
       render({ ...plugin, ...patch });
       expect(host.childElementCount).toBe(0);
     }
+  });
+});
+
+const quotaPlugin: InstalledPlugin = {
+  ...plugin,
+  manifest: {
+    ...plugin.manifest,
+    api: '^2.6',
+    actions: [],
+    permissions: { required: plugin.manifest.permissions.required, optional: ['account.quota', 'network:quota'] },
+    services: { ...plugin.manifest.services!, quotaOp: 5 },
+  },
+  grants: [...plugin.grants, 'network:quota', 'account.quota'],
+  services: { ...state, accounts, activeAccount: 'a' },
+};
+
+function holdQuery() {
+  let resolve!: (value: { remaining: number }) => void;
+  ipc.mockReturnValueOnce(new Promise((done) => { resolve = done; })).mockResolvedValueOnce(true);
+  click('查询额度');
+  const { requestId } = ipc.mock.calls[0][1] as { requestId: string };
+  return { resolve, requestId };
+}
+
+describe('查询插件账号额度', () => {
+  it.each([false, true])('只查当前账号，零额度仍可显示，手动刷新时清除旧值。手机端 %s', async (mobile) => {
+    render(quotaPlugin, { mobile });
+    expect(ipc).not.toHaveBeenCalled();
+    expect(host.textContent?.match(/查询额度/g)).toHaveLength(1);
+    expect(button('查询额度').closest('li')?.textContent).toContain('个人');
+    const notify = vi.fn();
+    const unsubscribe = subscribePluginUiActions(notify);
+    try {
+      ipc.mockResolvedValueOnce({ remaining: 0, limit: 15, unit: '积分', resetsAt: '2030-01-01T00:00:00.000Z' });
+      await act(async () => button('查询额度').click());
+      expect(ipc.mock.calls).toEqual([['plugin_query_quota', {
+        id: plugin.manifest.id, revision: 'r1', accountId: 'a', requestId: expect.any(String),
+      }]]);
+      expect(host.textContent).toContain('剩余 0 / 15 积分');
+      expect(host.textContent).toContain('重置时间');
+      expect(notify).toHaveBeenCalledWith({ id: plugin.manifest.id, revision: 'r1' });
+      ipc.mockRejectedValueOnce({ kind: 'Other', message: '暂时无法查询额度' });
+      await act(async () => button('刷新额度').click());
+      expect(host.textContent).not.toContain('剩余 0');
+      expect(host.textContent).toContain('暂时无法查询额度');
+      ipc.mockResolvedValueOnce({ remaining: 0.00006 });
+      await act(async () => button('重新查询').click());
+      expect(host.textContent).toContain('剩余 ' + (0.00006).toLocaleString(undefined, { maximumSignificantDigits: 17 }));
+      expect(host.textContent).not.toContain('暂时无法查询额度');
+      expect(host.textContent).not.toContain('重置时间');
+    } finally {
+      unsubscribe();
+    }
+  });
+
+  it('无授权、缺声明、未选账号或登录过期时不提供查询', () => {
+    for (const item of [
+      { ...quotaPlugin, grants: ['account.use'] },
+      { ...quotaPlugin, grants: ['account.quota'] },
+      { ...quotaPlugin, manifest: plugin.manifest },
+      { ...quotaPlugin, services: { ...state, accounts, activeAccount: null } },
+      { ...quotaPlugin, services: { ...state, accounts, activeAccount: 'c' } },
+    ]) {
+      render(item);
+      expect(host.textContent).not.toContain('查询额度');
+    }
+    expect(ipc).not.toHaveBeenCalled();
+  });
+
+  it('取消后不展示已经返回的旧结果，允许重新查询', async () => {
+    render(quotaPlugin);
+    const { requestId, resolve } = holdQuery();
+    click('取消查询');
+    expect(ipc).toHaveBeenLastCalledWith('plugin_cancel', { requestId });
+    await act(async () => resolve({ remaining: 7289 }));
+    expect(host.textContent).not.toContain('剩余');
+    expect(host.textContent).toContain('已取消查询');
+    expect(button('查询额度').disabled).toBe(false);
+  });
+
+  it.each(['关闭', '换账号', '换包', '撤权', '凭据失效'])('%s 后取消请求，迟到的旧结果不会再出现', async (action) => {
+    render(quotaPlugin);
+    const { requestId, resolve } = holdQuery();
+    switch (action) {
+      case '关闭': render(quotaPlugin, { open: false }); break;
+      case '换账号': render({ ...quotaPlugin, services: { ...state, accounts, activeAccount: 'b' } }); break;
+      case '换包': render({ ...quotaPlugin, revision: 'r2' }); break;
+      case '撤权': render({ ...quotaPlugin, grants: plugin.grants }); break;
+      case '凭据失效': {
+        const expired = accounts.map((a) => ({ ...a, needsLogin: true }));
+        act(() => publishPluginList([{ ...quotaPlugin, services: { ...state, accounts: expired, activeAccount: 'a' } }]));
+      }
+    }
+    expect(ipc).toHaveBeenLastCalledWith('plugin_cancel', { requestId });
+    await act(async () => resolve({ remaining: 1 }));
+    expect(host.textContent).not.toContain('剩余 1');
   });
 });

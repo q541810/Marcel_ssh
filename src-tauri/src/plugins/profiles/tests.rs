@@ -126,6 +126,62 @@ async fn invoke(host: &PluginManager, target: &ExtensionTarget) -> Result<String
 }
 
 #[tokio::test]
+async fn active_agent_controls_require_this_conversations_explicit_profile_and_revision() {
+    use crate::plugins::HookEvent;
+    let dir = tempfile::tempdir().unwrap();
+    let manager = PluginManager::new(dir.path());
+    let code = r#"(func (export "run") (param i32 i32) (result i32) i32.const 0)"#;
+    let data = bundle_with("demo.control", "1.0.0", code, |m| {
+        m["api"] = json!("^2.6");
+        m["services"] = json!({"hooks":[{"event":"agentMode","op":2}]});
+        m["permissions"]["required"] = json!(["hook:agentMode"]);
+    });
+    let item = activate(&manager, data).await;
+    let target = ExtensionTarget::from(&item);
+    let call = ExtensionCall::Hook(HookEvent::AgentMode);
+    let mut profile = draft("只在这个对话", Some(&item));
+    for service in &mut profile.providers {
+        service.plugin_id = None;
+    }
+    let created = manager
+        .change_profile("one".into(), ProfileChange::Save { profile })
+        .await
+        .unwrap()
+        .profiles
+        .remove(0);
+    choose(&manager, "one", Some(&created)).await.unwrap();
+    let scoped = manager.scoped_extensions("one").await.unwrap().0;
+    let other = manager.scoped_extensions("two").await.unwrap().0;
+    for host in [&manager, &other] {
+        assert!(matches!(
+            host.verify_extension_target(&target, call).await,
+            Err(PluginError::Denied(_))
+        ));
+        assert!(host.permits_hook(&target, HookEvent::UserMessage));
+    }
+    scoped.verify_extension_target(&target, call).await.unwrap();
+    let mut wrong = target.clone();
+    wrong.revision = new_id();
+    assert!(!scoped.permits_hook(&wrong, HookEvent::AgentMode));
+    choose(&manager, "one", None).await.unwrap();
+    let next = manager.scoped_extensions("one").await.unwrap().0;
+    assert!(!next.permits_hook(&target, HookEvent::AgentMode));
+    // 组合调整从下一轮起生效，当前轮的授权变动仍能及时中止旧调用。
+    scoped.verify_extension_target(&target, call).await.unwrap();
+    manager
+        .change(
+            item.manifest.id,
+            item.revision,
+            Change::Disable,
+            vec![],
+            new_id(),
+        )
+        .await
+        .unwrap();
+    assert!(scoped.verify_extension_target(&target, call).await.is_err());
+}
+
+#[tokio::test]
 async fn conversation_activation_is_local_reversible_and_fenced() {
     let dir = tempfile::tempdir().unwrap();
     let host = PluginManager::new(dir.path());

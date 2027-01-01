@@ -60,6 +60,7 @@ vi.mock('@/lib/tauri', () => ({
 vi.mock('@tauri-apps/api/core', async (original) => ({
   ...await original<typeof import('@tauri-apps/api/core')>(), invoke: mocks.invoke,
 }));
+vi.mock('@tauri-apps/api/event', () => ({ listen: vi.fn(async () => () => {}) }));
 vi.mock('@tauri-apps/plugin-dialog', () => ({ open: mocks.pickUpload, save: mocks.save }));
 vi.mock('@tauri-apps/plugin-clipboard-manager', () => ({
   writeText: mocks.writeText,
@@ -703,13 +704,15 @@ describe('长按单选的文件和目录操作', () => {
   async function openFilePlugin(entry: SftpFileEntry, fromMenu = false) {
     vi.spyOn(localPlugins, 'listPluginUi').mockResolvedValue([{
       pluginId: 'test.files', pluginName: '文件助手', revision: 'r4',
-      hostOperations: ['files.upload', 'files.download', 'files.preview'],
+      hostOperations: ['files.upload', 'files.download', 'files.preview', 'files.rename', 'files.list'],
       contribution: {
         id: 'send', slot: 'files.menu', label: '文件处理',
         view: { kind: 'stack', children: [
           { kind: 'host', operation: 'files.upload', label: '发送' },
           { kind: 'host', operation: 'files.download', label: '取回' },
           { kind: 'host', operation: 'files.preview', label: '查看内容' },
+          { kind: 'host', operation: 'files.rename', label: '改名', input: '新名称.txt' },
+          { kind: 'host', operation: 'files.list', label: '列目录' },
         ] },
       },
     }]);
@@ -735,9 +738,52 @@ describe('长按单选的文件和目录操作', () => {
     expect(mocks.pickUpload).not.toHaveBeenCalled();
     await click(findBodyButton('允许一次'));
     expect(mocks.pickUpload).toHaveBeenCalledOnce();
-    expect(mocks.uploadFile).toHaveBeenCalledWith('content://private/42', 'x', '/home/user/docs/x', undefined);
+    expect(mocks.uploadFile).toHaveBeenCalledWith('content://private/42', 'x', '/home/user/docs/x', expect.any(Function));
+    mocks.sftpListDir.mockClear();
+    await act(async () => mocks.uploadFile.mock.calls[0][3]());
+    expect(mocks.sftpListDir).toHaveBeenCalledWith('s1', '/home/user');
     expect(document.body.textContent).not.toContain('content://private');
     expect(document.body.textContent).toContain('上传已加入传输中心');
+  });
+
+  it.each(['允许', '重连', '撤权', '取消'])('手机长按改名只提交确认过的文件和新名称，确认时%s', async (result) => {
+    mocks.invoke.mockImplementation(async (cmd) => {
+      if (cmd === 'plugin_files_prepare') return {
+        host: 'host', username: 'user', port: 22, stamp: 'private-stamp', protected: true,
+      };
+      if (cmd === 'plugin_ui_check_host' && result === '撤权') {
+        throw { kind: 'PluginConflict', message: '插件已更改' };
+      }
+      if (cmd === 'plugin_files_operation') return '已重命名';
+    });
+    await openFilePlugin(FILE);
+    await click(findBodyButton('重命名远程项目'));
+    const request = mocks.invoke.mock.calls.find(([cmd]) => cmd === 'plugin_files_prepare')?.[1].request;
+    expect(request).toMatchObject({
+      id: 'test.files', revision: 'r4', entry: 'send', sessionId: 's1', path: '/home/user/a.txt',
+      input: '新名称.txt', operation: 'files.rename', isDirectory: false, size: 12,
+    });
+    const prompt = document.querySelector('[data-plugin-host-prompt]')?.textContent;
+    expect(prompt).toContain('/home/user/a.txt');
+    expect(prompt).toContain('新名称.txt');
+    expect(prompt).toContain('受保护路径');
+    expect(prompt).not.toContain('private-stamp');
+    const sent = () => mocks.invoke.mock.calls.filter(([cmd]) => cmd === 'plugin_files_operation');
+    expect(sent()).toHaveLength(0);
+    mocks.sftpListDir.mockClear();
+    if (result === '重连') {
+      await act(async () => {
+        useSessionStore.setState({ sessions: { s1: { ...SESSION, connectionEpoch: 2 } } });
+      });
+    } else {
+      await click(findBodyButton(result === '取消' ? '取消' : '允许一次'));
+    }
+    if (result === '允许') {
+      expect(sent()).toEqual([['plugin_files_operation', { request, stamp: 'private-stamp' }]]);
+      expect(mocks.sftpListDir).toHaveBeenCalledWith('s1', '/home/user');
+      expect(document.body.textContent).toContain('已重命名');
+    } else expect(sent()).toHaveLength(0);
+    expect(mocks.sftpRename).not.toHaveBeenCalled();
   });
 
   it('目录上的插件不能直接打开或下载整棵目录', async () => {

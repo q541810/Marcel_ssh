@@ -1,5 +1,5 @@
 //! 一份任务快照贯穿用户输入、模型、工具和终态。主任务收到真实用户输入后才会启用。
-//! 插件只能改正文、提供本次参考或进一步拒绝，不能改写工具参数或切换审批结论。
+//! 组合中的模式和上下文控制器只改变本次请求，不能放宽工具范围或切换审批结论。
 
 use std::collections::BTreeMap;
 use std::ops::Range;
@@ -19,8 +19,11 @@ use crate::plugins::{
     ExtensionCall, ExtensionContext, ExtensionTarget, HookEvent, Installed, PluginManager,
 };
 
+mod context;
+mod mode;
 #[cfg(test)]
 mod tests;
+pub(super) mod workflow;
 
 // 每个观察者独立排队。普通事件只做有限缓冲，始终为任务、会话各留一个位置。
 const OBSERVER_TIMEOUT: Duration = Duration::from_secs(5);
@@ -34,6 +37,9 @@ struct Hooks {
     host: PluginManager,
     active: AtomicBool,
     targets: BTreeMap<HookEvent, Vec<ExtensionTarget>>,
+    // 子任务只共享待复核的控制器修订，不分享父任务的事件订阅、原文或通知队列。
+    controls: Arc<[(HookEvent, ExtensionTarget)]>,
+    mode_tools: Mutex<Option<mode::ModeTools>>,
     latest: Mutex<Option<Arc<str>>>,
     observers: Mutex<BTreeMap<String, mpsc::Sender<Notification>>>,
     finished: AtomicBool,
@@ -75,7 +81,9 @@ impl PluginHooks {
                 continue;
             }
             for hook in &services.hooks {
-                if item.grants.contains(&hook.permission()) {
+                if item.grants.contains(&hook.permission())
+                    && host.permits_hook(&ExtensionTarget::from(item), hook.event)
+                {
                     targets
                         .entry(hook.event)
                         .or_default()
@@ -89,10 +97,26 @@ impl PluginHooks {
         for list in targets.values_mut() {
             list.sort_by(|a, b| a.id.cmp(&b.id));
         }
+        let controls = targets
+            .iter()
+            .filter(|(event, _)| event.profile_only())
+            .flat_map(|(&event, list)| list.iter().cloned().map(move |target| (event, target)))
+            .collect();
+        Self::runtime(host, targets, controls, active)
+    }
+
+    fn runtime(
+        host: &PluginManager,
+        targets: BTreeMap<HookEvent, Vec<ExtensionTarget>>,
+        controls: Arc<[(HookEvent, ExtensionTarget)]>,
+        active: bool,
+    ) -> Self {
         Self(Some(Arc::new(Hooks {
             host: host.clone(),
             active: AtomicBool::new(active),
             targets,
+            controls,
+            mode_tools: Mutex::default(),
             latest: Mutex::default(),
             observers: Mutex::default(),
             finished: AtomicBool::new(false),
@@ -103,8 +127,36 @@ impl PluginHooks {
         self.has(HookEvent::UserMessage)
     }
 
+    pub(super) fn for_child(&self) -> Self {
+        let Some(hooks) = self.active().filter(|hooks| !hooks.controls.is_empty()) else {
+            return Self::default();
+        };
+        Self::runtime(&hooks.host, BTreeMap::new(), hooks.controls.clone(), true)
+    }
+
+    fn control_targets(&self) -> Option<(&PluginManager, &[(HookEvent, ExtensionTarget)])> {
+        let hooks = self.active().filter(|hooks| !hooks.controls.is_empty())?;
+        Some((&hooks.host, &hooks.controls))
+    }
+
+    /// 控制器虽不参与模型流或人审，其授权仍须覆盖这段等待。撤销时丢弃待处理的
+    /// 请求或审批，子任务也走同一条路径。未启用控制器时不登记票据。
+    pub(super) async fn guard_controls<T>(
+        &self,
+        task: impl std::future::Future<Output = T>,
+    ) -> Result<T, String> {
+        let Some((host, controls)) = self.control_targets() else {
+            return Ok(task.await);
+        };
+        host.while_controls(controls, task).await.map_err(|_| {
+            "插件授权已变化或无法复核，已停止本次请求，请检查对话组合后重试".to_owned()
+        })
+    }
+
     pub(super) fn checks_tools(&self) -> bool {
-        self.active().is_some() && self.has(HookEvent::BeforeTool)
+        self.active().is_some_and(|hooks| {
+            !hooks.controls.is_empty() || hooks.targets.contains_key(&HookEvent::BeforeTool)
+        })
     }
 
     fn active(&self) -> Option<&Arc<Hooks>> {
@@ -210,18 +262,37 @@ impl PluginHooks {
         let Some(hooks) = self.active() else {
             return Ok(());
         };
-        let Some(targets) = hooks.targets.get(&event) else {
+        if let Some(targets) = hooks.targets.get(&event) {
+            let mut input = json!({"event":event,"tool":call.name,"arguments":call.arguments});
+            conceal_private_fields(&mut input["arguments"]);
+            for (i, target) in targets.iter().enumerate() {
+                let payload = if i + 1 == targets.len() {
+                    input.take()
+                } else {
+                    input.clone()
+                };
+                hooks.decision(target, event, payload).await?;
+            }
+        }
+        // 模型返回与人工审批都可能很慢。撤销组合中控制器的权限后，
+        // 不允许按旧指令执行，也不把命令参数交给未申请 beforeTool 的插件。
+        self.verify_controls().await
+    }
+
+    pub(super) async fn verify_controls(&self) -> Result<(), String> {
+        let Some((host, controls)) = self.control_targets() else {
             return Ok(());
         };
-        let mut input = json!({"event":event,"tool":call.name,"arguments":call.arguments});
-        conceal_private_fields(&mut input["arguments"]);
-        for (i, target) in targets.iter().enumerate() {
-            let payload = if i + 1 == targets.len() {
-                input.take()
-            } else {
-                input.clone()
-            };
-            hooks.decision(target, event, payload).await?;
+        for (event, target) in controls {
+            host.verify_extension_target(target, ExtensionCall::Hook(*event))
+                .await
+                .map_err(|_| {
+                    format!(
+                        "插件 {} 的 {} 授权已变化，请核对对话组合后重试",
+                        target.id,
+                        event.as_str()
+                    )
+                })?;
         }
         Ok(())
     }
@@ -331,6 +402,36 @@ fn contains_credentials_or_private_address(text: &str) -> bool {
 }
 
 impl Hooks {
+    /// 此类决策不允许不认识的字段、null 代替省略或将插件回包拼进错误信息。
+    async fn control<T: serde::de::DeserializeOwned>(
+        &self,
+        target: &ExtensionTarget,
+        event: HookEvent,
+        input: Value,
+        cancel: &mut watch::Receiver<bool>,
+    ) -> Result<T, LoopOutcome> {
+        let failed = || {
+            intercepted(format!(
+                "插件 {} 的 {} 决策无效或未完成，请核对插件组合与权限后重试",
+                target.id,
+                event.as_str()
+            ))
+        };
+        let result = tokio::select! {
+            biased;
+            _ = cancel.wait_for(|stopped| *stopped) => return Err(LoopOutcome::Cancelled),
+            output = self.host.invoke_extension(target, ExtensionCall::Hook(event), input, ExtensionContext::default()) =>
+                output.map_err(|_| failed())?.result,
+        };
+        if result
+            .as_object()
+            .is_none_or(|fields| fields.values().any(Value::is_null))
+        {
+            return Err(failed());
+        }
+        serde_json::from_value(result).map_err(|_| failed())
+    }
+
     async fn decision(
         &self,
         target: &ExtensionTarget,

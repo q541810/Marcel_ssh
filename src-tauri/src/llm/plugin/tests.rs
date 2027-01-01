@@ -2,6 +2,19 @@ use super::*;
 use serde_json::{json, Value};
 
 #[test]
+fn missing_done_for_a_complete_json_body_cannot_trigger_a_billable_retry() {
+    let partial = r#"{"chunks":[{"choices":[{"delta":{"content":"部分回复"}}]}]}"#;
+    let err = decode_frame(ModelStreamFormat::Json, partial)
+        .err()
+        .unwrap();
+    assert!(!err.is_retryable(RequestPhase::Streaming, &[], true));
+    assert!(decode_frame(ModelStreamFormat::Json, r#"{"done":true}"#).is_ok());
+    for format in [ModelStreamFormat::Ndjson, ModelStreamFormat::Sse] {
+        assert!(!decode_frame(format, partial).unwrap().done);
+    }
+}
+
+#[test]
 fn event_and_request_parse_errors_do_not_echo_input() {
     let sensitive = "test-secret-do-not-echo";
     let raw = format!(r#"{{"done":"{sensitive}"}}"#);

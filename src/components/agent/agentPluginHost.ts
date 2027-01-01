@@ -199,7 +199,7 @@ export function agentPluginTargets(options: Options): AgentPluginTargets {
   };
 
   const input: PluginHost = {
-    key, actions, signal, target, guard,
+    key, actions, signal, target, guard, scopeId: conversationId ?? undefined,
     prepare: conversationId ? preparePluginModelHost(conversationId) : undefined,
     preview: (op) => op === 'draft.read' ? text() : undefined,
   };

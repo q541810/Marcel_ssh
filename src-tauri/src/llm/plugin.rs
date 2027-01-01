@@ -16,12 +16,14 @@ use super::provider::{LlmConfig, LlmMessage, LlmProvider, ToolDefinition};
 use super::registry::plugin_channel_id;
 use super::stream_common::TextSink;
 use super::streaming::StreamEvent;
-use super::transport::{parse_plugin_models, take_plugin_sse_lines, LlmHttp, ModelInfo};
+use super::transport::{parse_plugin_models, LlmHttp, ModelInfo};
 use super::PluginListRequest;
 use crate::plugins::{
-    model_key, AccountCredential, ModelAuth, ModelSession, PluginError, PluginManager,
+    model_key, AccountCredential, ModelAuth, ModelSession, ModelStreamFormat, PluginError,
+    PluginManager,
 };
 
+mod frames;
 mod guard;
 use guard::StreamGuard;
 
@@ -168,6 +170,7 @@ impl LlmProvider for PluginProvider {
         let stream = async {
             // 旧版插件仍在转换之前检查本机密钥，缺失时不向插件交出请求正文。
             let auth = session.provider().auth;
+            let format = session.provider().stream_format.unwrap_or_default();
             let mut credential = match auth {
                 ModelAuth::None | ModelAuth::Account => None,
                 ModelAuth::Bearer => {
@@ -186,7 +189,7 @@ impl LlmProvider for PluginProvider {
                         &self.config,
                         messages,
                         tools,
-                        true,
+                        format != ModelStreamFormat::Json,
                         max_tokens,
                     )
                     .map_err(|_| LlmError::Config("无法构建模型请求".into()))?,
@@ -227,24 +230,24 @@ impl LlmProvider for PluginProvider {
             let response = response?;
             let mut guard = StreamGuard::new(credential);
             let mut output = ChatOutput::default();
-            let mut buffer = Vec::new();
+            let mut frames = frames::Frames::new(format);
             let mut stream = response.bytes_stream();
             loop {
                 let part = tokio::time::timeout(timeout, stream.next())
                     .await
                     .map_err(|_| idle_timeout(phase, timeout))?
-                    .ok_or_else(|| LlmError::Network("模型流在插件确认结束前断开".into()))?
+                    .transpose()
                     .map_err(|_| LlmError::Network("读取模型插件响应失败".into()))?;
-                phase = RequestPhase::Streaming;
-                for line in take_plugin_sse_lines(&mut buffer, &part)? {
-                    let Some(payload) = line.strip_prefix("data:") else {
+                if part.is_some() {
+                    phase = RequestPhase::Streaming;
+                }
+                for line in frames.read(part.as_deref())? {
+                    let Some(payload) = frames.payload(&line)? else {
                         continue;
                     };
-                    // data: 后只移除一个可选空格。包含 [DONE] 的行也由插件翻译。
-                    let payload = payload.strip_prefix(' ').unwrap_or(payload);
                     guard.check_input(payload)?;
                     let raw = session.event(payload).await.map_err(plugin_error)?;
-                    let event = decode_event(&raw)?;
+                    let event = decode_frame(format, &raw)?;
                     if event.done {
                         session.verify_revision().await.map_err(plugin_error)?;
                     }
@@ -256,6 +259,9 @@ impl LlmProvider for PluginProvider {
                     if event.done {
                         return finish_model(output, &guard);
                     }
+                }
+                if part.is_none() {
+                    return Err(LlmError::Network("模型流在插件确认结束前断开".into()));
                 }
             }
         };
@@ -295,6 +301,17 @@ struct ModelEvent {
     chunks: Vec<ChatChunk>,
     #[serde(default)]
     done: bool,
+}
+
+fn decode_frame(format: ModelStreamFormat, raw: &str) -> Result<ModelEvent, LlmError> {
+    let event = decode_event(raw)?;
+    // 整段 JSON 只有一次翻译机会。缺少 done 是协议错误，不能显示半截回复再自动重发。
+    if format == ModelStreamFormat::Json && !event.done {
+        return Err(LlmError::ParseError(
+            "模型插件未确认完整 JSON 响应已经结束".into(),
+        ));
+    }
+    Ok(event)
 }
 
 fn decode_event(raw: &str) -> Result<ModelEvent, LlmError> {

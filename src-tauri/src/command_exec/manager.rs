@@ -668,11 +668,13 @@ impl CommandExecutionManager {
         let raw = match external_cancel.as_mut() {
             Some(rx) => {
                 tokio::select! {
-                    result = &mut exec => result,
+                    // 通道就绪与外部撤销同时可见时，先通知执行器，避免它发出 exec。
+                    biased;
                     _ = wait_for_request_cancel(rx) => {
                         signal_running_cancel(&self.inner, exec_id, CancelReason::User).await;
                         (&mut exec).await
                     }
+                    result = &mut exec => result,
                 }
             }
             None => exec.await,
@@ -2241,6 +2243,71 @@ mod tests {
     fn manager_with_prefix(behavior: MockBehavior, prefix: &str) -> CommandExecutionManager {
         CommandExecutionManager::with_transport(Arc::new(MockTransport { behavior }))
             .with_id_prefix(prefix)
+    }
+
+    #[tokio::test]
+    async fn approved_terminal_stops_before_exec_when_channel_becomes_ready() {
+        use russh::ChannelMsg;
+
+        let ssh = SshManager::new();
+        let (connection, mut channels, mut commands) =
+            ssh.register_exec_loopback_session("example", None).await;
+        let dir = tempfile::tempdir().unwrap();
+        let mgr = CommandExecutionManager::with_transport_at(
+            Arc::new(SshExecTransport { ssh }),
+            dir.path().to_owned(),
+        );
+        tokio::time::pause();
+        for revoke in [true, false] {
+            let (tx, rx) = watch::channel(false);
+            let ticket = CommandTicket::approved_terminal(
+                "example".into(),
+                "echo probe".into(),
+                connection.generation,
+            )
+            .timeout(Duration::from_secs(10));
+            let pending = mgr.submit_opt_with_cancel(None, ticket, Some(rx));
+            tokio::pin!(pending);
+            assert!(futures::poll!(&mut pending).is_pending());
+            // 暂不轮询执行器，让开通道确认和撤权 / 超时在下一次轮询同时可见。
+            let mut peer = tokio::time::timeout(Duration::from_secs(3), channels.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            tokio::task::yield_now().await;
+            if revoke {
+                tx.send(true).unwrap();
+            } else {
+                tokio::time::sleep(Duration::from_secs(11)).await;
+            }
+            let close = async {
+                while let Some(message) = peer.wait().await {
+                    if matches!(message, ChannelMsg::Eof | ChannelMsg::Close) {
+                        let _ = peer.close().await;
+                        return;
+                    }
+                }
+                panic!("已获确认的通道未关闭");
+            };
+            let (outcome, ()) = tokio::time::timeout(Duration::from_secs(3), async {
+                tokio::join!(pending, close)
+            })
+            .await
+            .unwrap();
+            if revoke {
+                assert!(matches!(
+                    outcome,
+                    SubmitOutcome::Cancelled {
+                        reason: CancelReason::User
+                    }
+                ));
+            } else {
+                assert!(matches!(outcome, SubmitOutcome::TimedOut { output } if output.is_empty()));
+            }
+            assert!(commands.try_recv().is_err(), "撤销或超时后仍发出了 exec");
+            assert!(mgr.inner.running.lock().await.is_empty());
+            assert!(connection.handle.try_lock().is_ok());
+        }
     }
 
     #[tokio::test]

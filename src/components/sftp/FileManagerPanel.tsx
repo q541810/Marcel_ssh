@@ -516,7 +516,7 @@ export default function FileManagerPanel({ sessionId, connectionKey, visible }: 
 
   const filePlugins = useSftpPluginHost({
     sessionId, currentPath, visible, entries, loadedPath, previewFile, editorOpen: !!editorFile,
-    startDownload, uploadFile, onUploaded: refreshDir,
+    startDownload, uploadFile, onUploaded: refreshDir, onRenamed: actions.onRenamed, updatePreview: setPreviewFile,
     openFile: ({ path, name, size }) => {
       closeMenu();
       openFileByPath(path, name, size);

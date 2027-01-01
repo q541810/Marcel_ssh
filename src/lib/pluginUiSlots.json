@@ -1,4 +1,5 @@
 {
+  "agent.empty": {"label":"空白对话","kind":"content","keyed":false,"since":"2.6"},
   "agent.input.left": {"label":"输入框左侧","kind":"list","keyed":false,"targets":["conversation"]},
   "agent.input.right": {"label":"输入框右侧","kind":"list","keyed":false,"targets":["conversation"]},
   "agent.model.label": {"label":"模型选择器名称","kind":"label","keyed":false},
@@ -12,9 +13,12 @@
   "files.menu": {"label":"文件操作菜单","kind":"entry","keyed":true,"targets":["file"]},
   "files.preview": {"label":"文件预览","kind":"content","keyed":true,"targets":["file"]},
   "settings.page": {"label":"设置页","kind":"entry","keyed":false},
+  "settings.inline": {"label":"设置内嵌区","kind":"list","keyed":false,"since":"2.6"},
   "app.sidebar": {"label":"侧边栏","kind":"entry","keyed":false},
+  "app.sidebar.inline": {"label":"侧边栏内嵌区","kind":"list","keyed":false,"since":"2.6"},
   "app.status": {"label":"状态栏","kind":"list","keyed":false},
   "app.workspace": {"label":"工作台","kind":"entry","keyed":false},
+  "app.workspace.tab": {"label":"工作区标签页","kind":"entry","keyed":false,"since":"2.6"},
   "app.floating": {"label":"浮动入口","kind":"entry","keyed":false},
   "app.command": {"label":"命令面板","kind":"entry","keyed":false}
 }

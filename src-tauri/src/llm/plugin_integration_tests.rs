@@ -2,6 +2,8 @@
 use super::manager::LlmManager;
 use super::registry::{ChannelConfig, LlmRegistry, ModelEntry};
 
+mod variants;
+
 #[cfg(target_os = "windows")]
 mod accounts;
 

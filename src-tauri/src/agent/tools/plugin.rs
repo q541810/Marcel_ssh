@@ -52,6 +52,8 @@ struct GrantedRoute {
     method: String,
     endpoint: String,
     use_account: bool,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    query_keys: Vec<String>,
 }
 
 /// 不保留账号、设置、旧版本清单。审批只描述已授予本修订的能力。
@@ -79,6 +81,7 @@ impl From<&Installed> for PluginAccess {
                 method: r.method.clone(),
                 endpoint: r.endpoint.clone(),
                 use_account: r.use_account,
+                query_keys: r.query_keys.clone(),
             })
             .collect();
         Self {
@@ -159,9 +162,13 @@ impl PluginAccess {
                 &self.plugin_name,
                 tool_name,
                 self.handoff,
-                self.routes
-                    .iter()
-                    .map(|route| (route.method.as_str(), route.endpoint.as_str())),
+                self.routes.iter().map(|route| {
+                    (
+                        route.method.as_str(),
+                        route.endpoint.as_str(),
+                        !route.query_keys.is_empty(),
+                    )
+                }),
             )
         })
     }

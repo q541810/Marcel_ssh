@@ -49,6 +49,8 @@ export interface UiRegistration {
   contribution: UiContribution;
   /** 当前入口实际获准的宿主操作。旧版和未授权的入口上省略。 */
   hostOperations?: string[];
+  /** 当前入口声明但未长期获准的可选操作。只允许由用户点击后临时申请。 */
+  requestableOperations?: string[];
 }
 
 export interface UiEntry extends UiRegistration {

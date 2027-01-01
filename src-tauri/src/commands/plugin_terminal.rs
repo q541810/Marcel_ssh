@@ -22,10 +22,14 @@ use crate::{
 };
 
 const OPERATION: &str = "terminal.execute";
+const INSPECT: &str = "terminal.inspect";
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct TerminalCommand {
+    permit: Option<String>,
+    #[serde(default)]
+    fields: Vec<String>,
     id: String,
     revision: String,
     entry: String,
@@ -43,6 +47,7 @@ pub struct TerminalReview {
     username: String,
     reason: String,
     disposition: Disposition,
+    fields: Vec<String>,
 }
 
 #[derive(Default)]
@@ -119,8 +124,40 @@ async fn wait_for_user(
     }
 }
 
-fn status(outcome: SubmitOutcome) -> Result<String, AppError> {
+fn operation(fields: &[String]) -> Result<&'static str, AppError> {
+    if fields.is_empty() {
+        return Ok(OPERATION);
+    }
+    let mut names = std::collections::HashSet::new();
+    if fields.iter().any(|key| {
+        key.is_empty()
+            || !key
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+            || !names.insert(key)
+    }) {
+        return Err(AppError::Other(
+            "请检查指标名，不能重复或包含特殊字符".into(),
+        ));
+    }
+    Ok(INSPECT)
+}
+
+fn status(outcome: SubmitOutcome, inspect: bool) -> Result<String, AppError> {
     match outcome {
+        SubmitOutcome::Completed { output, exit } if inspect => {
+            if exit.signal.is_some() || output.is_empty() {
+                return Err(AppError::Other(
+                    "命令已结束，未取得有效的数值指标。请检查命令的 JSON 输出和字段名。".into(),
+                ));
+            }
+            Ok(serde_json::json!({
+                "exitCode": exit.code,
+                "values": serde_json::from_str::<serde_json::Value>(&output)
+                    .map_err(|_| AppError::Other("无法读取指标".into()))?,
+            })
+            .to_string())
+        }
         SubmitOutcome::Completed { exit, .. } if exit.signal.is_some() => {
             Ok("命令收到终止信号".into())
         }
@@ -148,6 +185,8 @@ pub async fn plugin_terminal_prepare(
     review: Channel<TerminalReview>,
 ) -> Result<String, AppError> {
     let TerminalCommand {
+        permit,
+        fields,
         id,
         revision,
         entry,
@@ -155,12 +194,14 @@ pub async fn plugin_terminal_prepare(
         request_id,
         command,
     } = request;
+    let plugins = plugins.for_ui(permit.as_deref(), &session_id)?;
+    let op = operation(&fields)?;
     let permit = plugins
         .ui_host_request(
             id.clone(),
             revision.clone(),
             entry.clone(),
-            OPERATION.into(),
+            op.into(),
             request_id,
         )
         .await?;
@@ -182,6 +223,7 @@ pub async fn plugin_terminal_prepare(
                 username: conn.username.clone(),
                 reason: reason.clone(),
                 disposition,
+                fields: fields.clone(),
             })
             .map_err(|_| AppError::Other("无法打开命令确认，请重新申请执行".into()))?;
         conn.generation
@@ -189,17 +231,27 @@ pub async fn plugin_terminal_prepare(
     wait_for_user(permit.cancel_receiver(), rx).await?;
     drop(pending);
     plugins
-        .check_ui_host(id, revision, entry, OPERATION.into())
+        .check_ui_host(id, revision, entry, op.into())
         .await?;
     if assess(&command, &*state.settings.read().await)? != (disposition, reason) {
         return Err(AppError::Other("命令审批规则已更改，请重新申请执行".into()));
     }
-    let ticket = CommandTicket::approved_terminal(session_id, command, generation);
+    let mut ticket = CommandTicket::approved_terminal(session_id.clone(), command, generation);
+    ticket.terminal_metrics = fields;
     let outcome = state
         .command_exec
         .submit_opt_with_cancel(None, ticket, Some(permit.cancel_receiver()))
         .await;
-    let result = status(outcome)?;
+    let result = status(outcome, op == INSPECT)?;
+    if op == INSPECT
+        && !state
+            .ssh_manager
+            .get_connection(&session_id)
+            .await
+            .is_some_and(|conn| conn.generation == generation && !conn.headless)
+    {
+        return Err(AppError::Ssh("连接已切换，已丢弃指标".into()));
+    }
     permit.finish().await?;
     Ok(result)
 }
@@ -216,6 +268,22 @@ pub fn plugin_terminal_execute(
 mod tests {
     use super::*;
     use crate::agent::risk::CustomRiskRule;
+
+    #[test]
+    fn only_the_metrics_operation_may_collect_output() {
+        assert_eq!(operation(&[]).unwrap(), OPERATION);
+        assert_eq!(
+            operation(&["cpu.load".into(), "busy".into()]).unwrap(),
+            INSPECT
+        );
+        for fields in [
+            vec!["".into()],
+            vec!["line\nbreak".into()],
+            vec!["a".into(), "a".into()],
+        ] {
+            assert!(operation(&fields).is_err());
+        }
+    }
 
     #[test]
     fn terminal_uses_saved_rules_and_preserves_the_reviewed_command() {

@@ -4,10 +4,12 @@ import { usePluginEntries } from '@/components/plugins/pluginUiRuntime';
 import { PluginWorkbench } from '@/components/plugins/PluginWorkbench';
 import { stopPluginNavigationKey, usePluginWorkbench } from '@/components/plugins/usePluginWorkbench';
 import MobileSheet from './ui/MobileSheet';
+import MobilePluginWorkspace from './MobilePluginWorkspace';
+import { handlePluginPageKey } from './mobilePluginPage';
 
 /** 独立于四个滑动页签，和页签一起由壳层量高，不盖住终端的辅助键或文件操作。 */
 export default function MobilePluginBar() {
-  const workbench = usePluginWorkbench();
+  const workbench = usePluginWorkbench(true);
   const hasStatus = usePluginEntries('app.status').length > 0;
   if (!workbench.available && !hasStatus) return null;
 
@@ -40,9 +42,15 @@ export default function MobilePluginBar() {
           </button>
         )}
       </div>
+      <MobilePluginWorkspace openWorkbench={workbench.show} />
       {workbench.available && (
         <MobileSheet title="插件工作台" open={workbench.open} onClose={workbench.close}>
-          <PluginWorkbench groups={workbench.groups} onClose={workbench.close} mobile />
+          {workbench.searchable && <PluginWorkbench groups={workbench.groups} onClose={workbench.close} mobile />}
+          {workbench.open && (
+            <div onKeyDown={handlePluginPageKey}>
+              <PluginSlot name="app.sidebar.inline" className="divide-y divide-edge-subtle px-4 pb-3" />
+            </div>
+          )}
         </MobileSheet>
       )}
     </>

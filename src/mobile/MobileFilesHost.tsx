@@ -881,7 +881,7 @@ export default function MobileFilesHost({
   const filePlugins = useSftpPluginHost({
     sessionId, currentPath, visible: visible && pathReady && emptyReason === 'ready',
     entries, loadedPath, previewFile, editorOpen: !!editorFile,
-    startDownload, uploadFile, keepAliveEnabled,
+    startDownload, uploadFile, keepAliveEnabled, onUploaded: () => loadDirectory(currentPath), updatePreview: setPreviewFile,
     openFile: (file) => {
       setActionOpen(false);
       openFileByPath(file.path, file);

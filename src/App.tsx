@@ -11,6 +11,7 @@ import {
   type LazyExoticComponent,
 } from 'react';
 import NavRail from '@/components/nav/NavRail';
+import { DesktopPluginSidebar, DesktopPluginWorkspace } from '@/components/plugins/DesktopPluginLayout';
 import TabBar from '@/components/terminal/TabBar';
 import AppHeader from '@/components/layout/AppHeader';
 import HostKeyWarningToast from '@/components/layout/HostKeyWarningToast';
@@ -855,11 +856,7 @@ export default function App() {
                 看着像被碾过。裁切交给 aside 自己的 overflow-hidden，补间落定后内容层再收回 0。
               */}
               <div ref={sidebarInnerRef} style={{ width: `${sidebarInnerWidth}px`, height: '100%' }}>
-                {SidebarView ? (
-                  <Suspense fallback={null}>
-                    <SidebarView />
-                  </Suspense>
-                ) : null}
+                <DesktopPluginSidebar open={sidebarOpen}>{SidebarView && <SidebarView />}</DesktopPluginSidebar>
               </div>
             </aside>
             <NavRail activeId={activeId} onChange={handleNavChange} />
@@ -894,26 +891,28 @@ export default function App() {
             data-region={agentPrimary ? 'agent' : 'center'}
             className="layout-contained flex-1 flex flex-col min-w-0 overflow-hidden relative"
           >
-            {isExclusive ? (
-              <div className="flex-1 flex flex-col min-w-0 overflow-hidden bg-surface animate-settings-workspace-enter">
-                <Suspense fallback={<div className="flex-1 bg-surface" />}>
-                  {CenterView && <CenterView />}
-                </Suspense>
-              </div>
-            ) : agentPrimary ? (
-              <>
-                <TabBar />
-                <main className="flex-1 flex flex-col min-w-0 overflow-hidden">
-                  {/* AgentPanel 是 lazy 的：agentPrimary 下它在主区域首帧就渲染，
-                      没有边界的话，chunk 加载窗口内任何一个同步更新（启动时
-                      settings/作业/会话事件齐发）都会致命——「A component
-                      suspended while responding to synchronous input」。 */}
-                  <Suspense fallback={<div className="flex-1 bg-surface" />}>{agentPane}</Suspense>
-                </main>
-              </>
-            ) : (
-              terminalPane
-            )}
+            <DesktopPluginWorkspace>
+              {isExclusive ? (
+                <div className="flex-1 flex flex-col min-w-0 overflow-hidden bg-surface animate-settings-workspace-enter">
+                  <Suspense fallback={<div className="flex-1 bg-surface" />}>
+                    {CenterView && <CenterView />}
+                  </Suspense>
+                </div>
+              ) : agentPrimary ? (
+                <>
+                  <TabBar />
+                  <main className="flex-1 flex flex-col min-w-0 overflow-hidden">
+                    {/* AgentPanel 是 lazy 的：agentPrimary 下它在主区域首帧就渲染，
+                        没有边界的话，chunk 加载窗口内任何一个同步更新（启动时
+                        settings/作业/会话事件齐发）都会致命——「A component
+                        suspended while responding to synchronous input」。 */}
+                    <Suspense fallback={<div className="flex-1 bg-surface" />}>{agentPane}</Suspense>
+                  </main>
+                </>
+              ) : (
+                terminalPane
+              )}
+            </DesktopPluginWorkspace>
           </div>
 
           <div

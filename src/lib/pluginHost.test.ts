@@ -5,8 +5,8 @@ const conversation = [
   'draft.read', 'draft.insert', 'draft.replace', 'draft.attach', 'chat.send',
   'model.list', 'model.ask', 'task.status', 'task.cancel', 'memory.search', 'memory.add',
 ];
-const terminal = ['terminal.selection', 'terminal.insert', 'terminal.execute'];
-const file = ['files.selection', 'files.preview', 'files.upload', 'files.download'];
+const terminal = ['terminal.selection', 'terminal.insert', 'terminal.execute', 'terminal.inspect'];
+const file = ['files.selection', 'files.preview', 'files.upload', 'files.download', 'files.list', 'files.mkdir', 'files.rename'];
 const local = ['ui.open', 'ui.menu', 'ui.notify'];
 const operations = Object.keys(hostOperationLabels) as HostOperation[];
 

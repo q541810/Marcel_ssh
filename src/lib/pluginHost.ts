@@ -23,6 +23,8 @@ export function supportsHostOperationAt(slot: string, operation: HostOperation) 
 
 /** 只在可信宿主内部流转。异步选择完成后、实际提交前再核对来源和授权。 */
 export interface HostRequest {
+  /** 宿主一次性操作凭证。绝不传入 actionInput、模板或自定义页面。 */
+  permit?: string;
   input: string;
   signal: AbortSignal;
   entry: UiRegistration;
@@ -32,6 +34,8 @@ export interface HostRequest {
 /** key 区分同一入口的不同目标，不能用作鉴权凭据，也不作为插件模板数据。 */
 export interface PluginHost {
   key: string;
+  /** 供宿主复核调用目标的实际对话或连接，不随插件输入变化。 */
+  scopeId?: string;
   /** 由操作所属的会话或文件面板维护，不随临时菜单卸载。 */
   signal?: AbortSignal;
   /** 仅用于原生确认中的目标展示，不交给插件。 */
@@ -41,7 +45,7 @@ export interface PluginHost {
   /** 由实际数据源生成的分享预览，不能采用插件给的描述代替。 */
   preview?: (operation: HostOperation) => string | undefined;
   /** 需要异步确认的目标先固定选择，执行时按同一份快照复核。 */
-  prepare?: (operation: HostOperation, signal: AbortSignal, entry: UiRegistration) => Promise<{
+  prepare?: (operation: HostOperation, signal: AbortSignal, entry: UiRegistration, permit?: string, input?: string) => Promise<{
     target: string;
     perform: (request: HostRequest) => string | Promise<string>;
   } | undefined>;

@@ -38,6 +38,7 @@ const singleText = 'block min-w-0 max-w-full truncate';
 // 写入成功后 output 是回执。再次点击不能把「已替换草稿文字」当成用户要写入的内容。
 const writes = new Set<HostOperation>([
   'draft.insert', 'draft.replace', 'chat.send', 'memory.add', 'terminal.insert', 'terminal.execute',
+  'terminal.inspect', 'files.mkdir', 'files.rename',
 ]);
 
 /** 组件只接收宿主已校验的声明。表单仅在本视图内保留，入口或修订改变时由管理器换 key。
@@ -197,6 +198,7 @@ export function PluginView({
       }
       case 'host': {
         const operation = labels[item.operation];
+        const revoke = host?.revoke?.(item.operation);
         const label = text(item.label);
         let disabled = host ? host.unavailable(item.operation) : '当前位置不可用';
         if (!disabled && referencesResult(item.input)) {
@@ -214,6 +216,13 @@ export function PluginView({
               {label && label !== operation && <bdi className="truncate text-meta text-fg-secondary">· {label}</bdi>}
             </Button>
             {disabled && <span className="text-meta text-fg-tertiary">{disabled}</span>}
+            {revoke && (
+              <button type="button" aria-label={'撤销临时授权 · ' + operation}
+                className="focus-ring pressable w-fit rounded-md px-1 py-1 text-meta text-fg-secondary hover:bg-fill"
+                onClick={(event) => { event.stopPropagation(); revoke(); }}>
+                撤销临时授权
+              </button>
+            )}
           </span>
         );
       }

@@ -73,11 +73,49 @@ where
         .map_err(|e| AppError::Agent(format!("保存同步来的图片失败: {e}")))
 }
 
+/// 仅在首次真正向模型发送该段历史时补图。下一轮插件若选回先前隐藏的消息，
+/// 只补新出现的图片；不重试已超时的图片，也不用反复扫描没有隐藏图的会话。
+#[derive(Default)]
+pub(super) struct HistoryImages {
+    pending: Option<HashSet<String>>,
+}
+
+impl HistoryImages {
+    pub(super) fn select<'a>(
+        &mut self,
+        visible: &'a [LlmMessage],
+        omitted: &[LlmMessage],
+    ) -> Vec<&'a LlmMessage> {
+        if self.pending.as_ref().is_some_and(HashSet::is_empty) {
+            return Vec::new();
+        }
+        fn image_id(m: &LlmMessage) -> Option<&str> {
+            (m.can_attach_images() && !m.image_paths.as_ref()?.is_empty())
+                .then_some(m.db_id.as_deref()?)
+        }
+        let selected = visible
+            .iter()
+            .filter(|m| {
+                image_id(m)
+                    .is_some_and(|id| self.pending.as_mut().is_none_or(|left| left.remove(id)))
+            })
+            .collect();
+        self.pending.get_or_insert_with(|| {
+            omitted
+                .iter()
+                .filter_map(image_id)
+                .map(str::to_owned)
+                .collect()
+        });
+        selected
+    }
+}
+
 /// 返回 false 表示任务已停止。取图失败只降级该图片，仍由协议公共层标注缺图与原序号。
-pub(super) async fn prepare_history_images(
+pub(super) async fn prepare_history_images<'a>(
     state: &AppState,
     conversation: &str,
-    messages: &[LlmMessage],
+    messages: impl IntoIterator<Item = &'a LlmMessage, IntoIter: DoubleEndedIterator>,
     config: &LlmConfig,
     cancel: &mut watch::Receiver<bool>,
 ) -> bool {
@@ -102,10 +140,10 @@ pub(super) async fn prepare_history_images(
     .await
 }
 
-async fn prepare_with<Fut>(
+async fn prepare_with<'a, Fut>(
     db: &ConversationDb,
     conversation: &str,
-    messages: &[LlmMessage],
+    messages: impl IntoIterator<Item = &'a LlmMessage, IntoIter: DoubleEndedIterator>,
     budget: std::time::Duration,
     cancel: &mut watch::Receiver<bool>,
     fetch: impl Fn(String, String) -> Fut,
@@ -116,7 +154,7 @@ where
     // 同步服务串行取图。近期上下文优先，合用一个网络等待预算，不给每张缺图重新计时。
     let prepare = async {
         let mut seen = HashSet::new();
-        for message in messages.iter().rev().filter(|m| m.can_attach_images()) {
+        for message in messages.into_iter().rev().filter(|m| m.can_attach_images()) {
             let (Some(id), Some(paths)) = (&message.db_id, &message.image_paths) else {
                 continue;
             };
@@ -148,6 +186,31 @@ mod tests {
     use crate::image_store;
     use crate::llm::stream_common::{build_request_content, RequestContent};
     use std::time::Duration;
+
+    #[test]
+    fn only_fetch_projected_history_images_once_when_a_later_round_restores_them() {
+        let image = |id: &str| {
+            let mut m = LlmMessage::user("image");
+            m.db_id = Some(id.to_owned());
+            m.image_paths = Some(vec![format!("conversation/{id}.png")]);
+            m
+        };
+        let old = [image("one"), image("two")];
+        let new = [image("current")];
+        let mut images = HistoryImages::default();
+        let mut selected = |visible: &[LlmMessage], omitted: &[LlmMessage]| {
+            images
+                .select(visible, omitted)
+                .iter()
+                .map(|m| m.db_id.clone().unwrap())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(selected(&new, &old), ["current"]);
+        assert!(selected(&new, &old).is_empty());
+        assert_eq!(selected(&old[1..], &old[..1]), ["two"]);
+        assert_eq!(selected(&old, &[]), ["one"]);
+        assert!(selected(&old, &[]).is_empty());
+    }
 
     #[test]
     fn synced_history_images_keep_positions_on_failure_and_retry_only_missing_files() {

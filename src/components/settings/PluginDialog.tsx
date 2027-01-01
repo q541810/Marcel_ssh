@@ -3,11 +3,14 @@ import { ShieldAlert } from 'lucide-react';
 import Button from '@/components/ui/Button';
 import { parseAppError } from '@/lib/errors';
 import { hasExchange } from '@/lib/pluginExchange';
+import { canParticipate } from '@/lib/pluginProfiles';
 import { uiPermission } from '@/lib/pluginUi';
 import {
+  activePluginAccount,
   canConfigureServices,
   changePlugin,
   configurePlugin,
+  grantedRoutes,
   installPlugin,
   isModelPluginEnabled,
   listPlugins,
@@ -17,6 +20,7 @@ import {
   pluginActionOptions,
   pluginKeyPattern,
   publishPluginList,
+  routePermission,
   setPluginModelKey,
   type EnabledModelPlugin,
   type InstalledPlugin,
@@ -25,7 +29,7 @@ import {
   type PluginPreview,
   type ServiceChange,
 } from '@/lib/localPlugins';
-import { ModelEndpoint } from './PluginModelDisclosure';
+import { ModelEndpoint, PluginModelChanges, RouteDisclosure } from './PluginModelDisclosure';
 import { PluginPermissions } from './PluginPermissions';
 import { pluginHostPermissions, pluginUiPermissions, uiPlatforms, uiPosition } from './pluginUiPermissions';
 import { PluginRunForm } from './PluginRunForm';
@@ -78,6 +82,7 @@ const actionLabels = {
 const successLabels = {
   install: '已安装并启用',
   enable: '已启用',
+  permissions: '已更新权限',
   disable: '已停用并撤销权限',
   remove: '已卸载',
   rollback: '已回退并启用',
@@ -177,7 +182,7 @@ function ModelKeyForm({ plugin, mode, open, request, onCancel, onChanged }: {
             <p role="alert" className="text-meta text-red-500">请仅填写密钥本身，不包含空格、中文或 Bearer 前缀。</p>
           )}
           <p className="text-meta text-fg-secondary">
-            保存后立即生效，正在使用此插件的请求会中止。停用、更新、回退或重新授权后需重新填写。
+            保存后立即生效，正在使用此插件的请求会中止。停用、换包、回退或修复损坏的授权后需重新填写。
           </p>
         </div>
       )}
@@ -295,7 +300,7 @@ function PluginEditor({
   const onClose = () => dismiss();
   const request = usePluginRequest(onConflict, open);
   const current = view.kind === 'install' ? view.preview.current : view.plugin;
-  const [mode, setMode] = useState<ManagementView['kind'] | 'rollback' | 'remove' | 'regrant' | 'deactivate' | KeyMode>(view.kind);
+  const [mode, setMode] = useState<ManagementView['kind'] | 'rollback' | 'remove' | 'regrant' | 'deactivate' | 'grantRoutes' | KeyMode>(view.kind);
   const [operation, setOperation] = useState<{ id: string; seq: number; open: boolean } | null>(null);
   const contentRef = useRef<HTMLDivElement>(null);
   // 确认页沿用管理弹层，避免从底部按钮进入时错过插件名和版本。
@@ -309,20 +314,26 @@ function PluginEditor({
     : rollback && view.plugin.previous ? view.plugin.previous : view.plugin.manifest;
   const digest = view.kind === 'install' ? view.preview.digest : rollback ? undefined : view.plugin.digest;
   const managing = mode === 'manage' && current?.enabled;
-  const editing = managing && !current.needsRegrant;
+  const editing = managing && !current.problem && !current.needsRegrant;
   const keyPlugin = current && isModelPluginEnabled(current) && current.manifest.modelProvider.auth === 'bearer'
     ? current : null;
   const keyRecorded = current?.hasModelKey || current?.modelKeyUnavailable;
+  // 授权损坏时，列表不再探测模型密钥，不能以“未读到”推断没有凭据。
+  const hiddenKey = current?.enabled && (current.problem || current.needsRegrant) &&
+    (current.manifest.modelProvider?.auth === 'bearer' || current.manifest.formatVersion === 0);
+  const keyWarning = keyRecorded ? '会清除当前模型密钥。' : hiddenKey ? '如已保存模型密钥，将一并清除。' : '';
   const keyAction = keyRecorded ? '更换密钥' : '设置密钥';
   const changingKey = mode === 'setKey' || mode === 'clearKey';
   const configuring = mode === 'services';
   const hiddenAccounts = current?.enabled && !current.services &&
     (current.manifest.services?.accounts || current.manifest.formatVersion === 0);
   const hasAccounts = !!(current?.services?.accounts.length || hiddenAccounts);
-  const providerWarning = !!current?.manifest.services?.providers?.length &&
-    '如果已选为服务提供方，原选择将失效。请回到「服务提供方」重新选择。';
-  const exchangeWarning = hasExchange(current?.manifest.services) &&
-    '已有的插件协作选择会失效，需在「本机插件」中重新选择。';
+  const choices = [
+    !!current?.manifest.services?.providers?.length && '「服务提供方」',
+    hasExchange(current?.manifest.services) && '「插件协作」',
+    current && canParticipate(current) && '「插件组合」',
+  ].filter(Boolean).join('、');
+  const selectionWarning = choices && `如果在${choices}中用到了此插件，原选择将失效，需要重新选择。`;
   const accountWarning = hiddenAccounts
     ? '如已保存账号，将一并移除本机账号、凭据和账号数据。回退不会恢复账号。'
     : '将从本机移除此插件的全部账号、凭据和账号数据。回退不会恢复账号。';
@@ -337,17 +348,26 @@ function PluginEditor({
     : !key.startsWith('host:') || host.get(key)?.supported === true;
   const missingRequiredUi = manifest.permissions.required.some((key) => !canGrant(key));
   const grants = (rollback ? previousDraft : draft).filter(canGrant);
+  // 原包保存权限会保留账号。已有凭据可发送到新的服务时，单独列出新增的接收方。
+  const addedRoutes = current && hasAccounts ? grantedRoutes(manifest, grants)
+    .filter((route) => route.useAccount && !current.grants.includes(routePermission(route))) : [];
+  const account = current && activePluginAccount(current);
   const oldUi = current?.manifest.ui?.filter(({ id }) => current.grants.includes(uiPermission(id)));
   const downgrade = view.kind === 'install' && view.preview.downgrade;
   const submit = (change: PluginChange | 'install') => {
     if (missingRequiredUi && change !== 'disable' && change !== 'remove') return;
     const selected = change === 'disable' || change === 'remove' ? [] : grants;
-    if (hasAccounts && managing && (change === 'enable' || change === 'disable')) {
+    if (change === 'permissions' && managing && addedRoutes.length) {
+      request.clear();
+      setMode('grantRoutes');
+      return;
+    }
+    if ((hasAccounts || keyWarning) && managing && (change === 'enable' || change === 'disable')) {
       request.clear();
       setMode(change === 'enable' ? 'regrant' : 'deactivate');
       return;
     }
-    const label = change === 'enable' && (editing || mode === 'regrant') ? '已更新权限' : successLabels[change];
+    const label = change === 'enable' && current?.needsRegrant ? '已重新授权并启用' : successLabels[change];
     const done = (next: InstalledPlugin | null) =>
       onChanged(manifest.id, next, `${manifest.name} ${manifest.version} ${label}`);
     if (change === 'install') {
@@ -364,7 +384,8 @@ function PluginEditor({
     rollback: '确认回退',
     remove: '卸载插件',
     services: '插件设置',
-    regrant: '确认更改权限',
+    regrant: '确认重新授权',
+    grantRoutes: '确认新增账号访问地址',
     deactivate: '确认停用插件',
     setKey: keyAction,
     clearKey: '清除密钥',
@@ -492,13 +513,36 @@ function PluginEditor({
               onCancel={goBack}
               onChanged={onChanged}
             />
+          ) : mode === 'grantRoutes' ? (
+            <>
+              <p className="text-body text-fg">
+                允许「<bdi>{manifest.name}</bdi>」向以下服务发送所选账号的{manifest.services?.accounts?.oauth ? '访问令牌' : '密钥'}。
+                {account && <>当前账号为「<bdi>{account.label}</bdi>」。</>}切换账号后此权限仍然有效。
+              </p>
+              <div className="space-y-2 rounded-lg bg-fill-soft p-3">
+                {addedRoutes.map((route) => (
+                  <div key={route.id}>
+                    <bdi className="text-body text-fg">{route.name}</bdi>
+                    <RouteDisclosure route={route} />
+                  </div>
+                ))}
+              </div>
+              <p className="text-meta text-fg-secondary">
+                保存后会中止当前请求，保留账号、凭据和账号数据。
+                {selectionWarning}
+              </p>
+              <div className="flex flex-wrap justify-end gap-2">
+                <Button variant="secondary" className="hit-area" onClick={goBack}>取消</Button>
+                <Button className="hit-area" onClick={() => submit('permissions')}>允许并保存</Button>
+              </div>
+            </>
           ) : mode === 'regrant' || mode === 'deactivate' ? (
             <>
               <p className="text-body text-fg">
-                {mode === 'regrant' ? '更改' : '停用'}「{manifest.name}」{mode === 'regrant' && '的权限'}会中止正在进行的请求。
-                {accountWarning}
-                {providerWarning}
-                {exchangeWarning}
+                {mode === 'regrant' ? '重新授权' : '停用'}「{manifest.name}」会中止正在进行的请求。
+                {hasAccounts && accountWarning}
+                {keyWarning}
+                {selectionWarning}
               </p>
               <div className="flex justify-end gap-2">
                 <Button variant="secondary" className="hit-area" onClick={goBack}>取消</Button>
@@ -507,7 +551,7 @@ function PluginEditor({
                   className="hit-area"
                   onClick={() => submit(mode === 'regrant' ? 'enable' : 'disable')}
                 >
-                  {mode === 'regrant' ? '保存并移除账号' : '确认停用'}
+                  {mode === 'regrant' ? '确认重新授权' : '确认停用'}
                 </Button>
               </div>
             </>
@@ -515,10 +559,9 @@ function PluginEditor({
             <>
               <p className="text-body text-fg">
                 将从此设备删除「{manifest.name}」及保留的旧版本，并撤销授权。
-                {keyRecorded && '本机保存的模型密钥也会清除。'}
+                {keyWarning}
                 {(hiddenAccounts || manifest.services || current?.previous?.services) && '插件的账号、凭据、设置和内部数据也会删除。'}
-                {providerWarning}
-                {exchangeWarning}
+                {selectionWarning}
               </p>
               <p className="text-body text-fg">
                 原始安装文件和已生成的附件会保留。可在「设备存储 → 本机插件附件」中移除附件。
@@ -544,13 +587,7 @@ function PluginEditor({
                         {current.manifest.version} → {manifest.version}，请重新核对权限。
                       </p>
                     )}
-                    {current?.manifest.modelProvider &&
-                      current.manifest.modelProvider.endpoint !== manifest.modelProvider?.endpoint && (
-                        <p>
-                          {manifest.modelProvider ? '模型请求地址将更改，原地址为' : '此版本不再提供模型服务。原地址为'}
-                          <ModelEndpoint endpoint={current.manifest.modelProvider.endpoint} />
-                        </p>
-                      )}
+                    {current && <PluginModelChanges previous={current.manifest} next={manifest} />}
                     {!!oldUi?.length && (
                       <p>
                         当前授权的界面扩展将关闭，本次仅启用下方确认的项目。
@@ -559,10 +596,9 @@ function PluginEditor({
                         ))}
                       </p>
                     )}
-                    {keyRecorded && <p>确认后会清除当前模型密钥，旧版密钥不会恢复。</p>}
+                    {keyWarning && <p>{keyWarning}旧版密钥不会恢复。</p>}
                     {hasAccounts && <p>{accountWarning}</p>}
-                    {providerWarning && <p>{providerWarning}</p>}
-                    {exchangeWarning && <p>{exchangeWarning}</p>}
+                    {selectionWarning && <p>{selectionWarning}</p>}
                     <p>本地插件未经签名验证。请确认文件来源可信后再启用。</p>
                   </div>
                 </div>
@@ -593,7 +629,11 @@ function PluginEditor({
                   platform={platform}
                   ui={ui}
                   host={host}
-                  onChange={rollback ? setPreviousDraft : setDraft}
+                  onChange={(next) => {
+                    request.clear();
+                    if (rollback) setPreviousDraft(next);
+                    else setDraft(next);
+                  }}
                 />
               )}
               {canConfigure && missingRequiredUi && (
@@ -629,7 +669,7 @@ function PluginEditor({
                   </div>
                   {changed && (
                     <p className="text-meta text-fg-secondary">
-                      {keyRecorded && '保存权限会清除当前模型密钥。'}
+                      {keyRecorded && '保存权限会保留当前模型密钥。'}
                       请先保存或还原权限更改，再管理密钥。
                     </p>
                   )}
@@ -638,11 +678,12 @@ function PluginEditor({
               {managing && (
                 <p className="text-meta text-fg-secondary">
                   {current.manifest.modelProvider?.auth === 'bearer' ? (
-                    '停用会撤销授权。停用、更新、回退或重新授权会清除模型密钥和临时状态。'
+                    '停用、换包、回退或修复损坏的授权会清除模型密钥。保存权限或停用都会中止当前请求。'
                   ) : current.manifest.services ? (
                     <>
-                      停用会撤销授权。保存权限或停用都会中止当前请求。
-                      {current.manifest.services.accounts && '停用、更新、回退或重新授权会移除本机保存的账号、凭据和账号数据。'}
+                      {editing && hasAccounts && '保存权限会保留账号、凭据和账号数据。'}
+                      保存权限或停用都会中止当前请求。
+                      {current.manifest.services.accounts && '停用、换包、回退或修复损坏的授权会移除本机保存的账号、凭据和账号数据。'}
                     </>
                   ) : (
                     <>
@@ -650,8 +691,7 @@ function PluginEditor({
                       {current.grants.length > 0 && '停用还会撤销全部权限。'}
                     </>
                   )}
-                  {providerWarning && '停用或保存权限后，如果已选为服务提供方，需要重新选择。'}
-                  {exchangeWarning && '停用或保存权限后，' + exchangeWarning}
+                  {selectionWarning && '停用或保存权限后，' + selectionWarning}
                   {!!oldUi?.length && '撤销界面授权或停用后，对应入口会关闭。'}
                 </p>
               )}
@@ -694,7 +734,7 @@ function PluginEditor({
                   <Button
                     className="hit-area"
                     disabled={missingRequiredUi}
-                    onClick={() => submit(rollback ? 'rollback' : mode === 'install' ? 'install' : 'enable')}
+                    onClick={() => submit(rollback ? 'rollback' : mode === 'install' ? 'install' : editing ? 'permissions' : 'enable')}
                   >
                     {primary}
                   </Button>

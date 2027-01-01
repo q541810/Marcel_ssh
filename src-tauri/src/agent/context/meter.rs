@@ -5,6 +5,8 @@
 //! 4 token 角色开销，`content`/`reasoning_content`/tool 参数一视同仁。
 //! 只用于压缩触发判断、压力兜底与展示估算，不参与任何持久化/事件。
 
+use std::{collections::HashSet, sync::Arc};
+
 use crate::llm::provider::{LlmMessage, LlmRole, ToolDefinition};
 
 /// 统一文本密度：每 4 字符约 1 token（对齐 DSH）。
@@ -55,7 +57,7 @@ fn text_tokens(s: &str) -> usize {
 ///
 /// 结果 memo 在消息自带的 `estimate_cache` 里（首算一次，之后每轮的全量估算
 /// 只做求和——此前每轮对每条工具调用重新 `arguments.to_string()`、对全部正文
-/// 逐字扫一遍）。内容被原地改写的唯一入口是 pruner，那里经
+/// 逐字扫一遍）。原地修剪、临时追加或还原系统提示后须经
 /// [`invalidate_estimate`] 重置。
 pub fn estimate_message(msg: &LlmMessage) -> usize {
     if let Some(cached) = msg.estimate_cache.get() {
@@ -129,6 +131,7 @@ pub fn estimate_header(system: Option<&str>, tools: &[ToolDefinition]) -> usize 
 pub struct ToolSchema {
     definitions: Vec<ToolDefinition>,
     tokens: std::sync::OnceLock<usize>,
+    names: std::sync::OnceLock<Arc<HashSet<String>>>,
 }
 
 impl ToolSchema {
@@ -136,11 +139,19 @@ impl ToolSchema {
         Self {
             definitions,
             tokens: Default::default(),
+            names: Default::default(),
         }
     }
 
     pub fn definitions(&self) -> &[ToolDefinition] {
         &self.definitions
+    }
+
+    /// 模式执行检查和流式预览共用这份实际下发的名单。工具门控未变时跨轮复用。
+    pub(in crate::agent) fn names(&self) -> Arc<HashSet<String>> {
+        self.names
+            .get_or_init(|| Arc::new(self.definitions.iter().map(|t| t.name.clone()).collect()))
+            .clone()
     }
 
     pub fn tokens(&self) -> usize {

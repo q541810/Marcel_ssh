@@ -68,6 +68,36 @@ it('查看远程图片前展示来源路径和图片去向', () => {
 });
 
 describe('插件与内置工具共用审批入口', () => {
+  it('流程插件申请子任务时注明来源、指令、费用和拒绝结果', () => {
+    render(true, true, {
+      ...TOOL_CALL, name: 'plugin__workflow',
+      metadata: { kind: 'workflowApproval', pluginId: 'org.example', action: 'subtask', auto: true },
+      arguments: { description: '检查网站', mode: 'agent', prompt: '先检查日志\n再调整配置' },
+    });
+    expect(container.textContent).toContain('org.example / 申请子任务');
+    expect(container.textContent).toContain('检查网站');
+    expect(container.textContent).toContain('可修改文件和运行命令');
+    expect(container.textContent).toContain('可能产生额外费用');
+    expect(container.textContent).toContain('当前为自动模式');
+    expect(container.textContent).toContain('拒绝将停止本轮');
+    expect(container.querySelector('pre')?.textContent).toBe('先检查日志\n再调整配置');
+    expect(container.querySelector('[aria-label="拒绝原因"]')).toBeNull();
+    expect(container.querySelector('[aria-label="更多拒绝方式"]')).toBeNull();
+    act(() => button('拒绝').click());
+    expect(onReject).toHaveBeenCalledWith(undefined);
+    expect(onApprove).not.toHaveBeenCalled();
+  });
+
+  it('宿主名和快照必须同时匹配才呈现为流程审批', () => {
+    const metadata = { kind: 'workflowApproval', pluginId: 'org.example', action: 'resume', auto: false };
+    render(true, true, { ...TOOL_CALL, metadata });
+    expect(container.textContent).toContain('systemctl restart nginx');
+    expect(container.querySelector('[aria-label="拒绝原因"]')).not.toBeNull();
+    render(true, true, { ...TOOL_CALL, name: 'plugin__workflow', arguments: { metadata } });
+    expect(container.querySelector('[role="alert"]')?.textContent).toContain('无法核实插件身份');
+    expect(container.textContent).not.toContain('批准后继续当前任务');
+  });
+
   const snapshot = {
     kind: 'pluginApproval', pluginId: 'org.example', pluginVersion: '1.0.0', pluginName: '我的资料库',
     toolId: 'memory', toolName: '更新记忆', routes: [], storage: true, filesRead: false, filesWrite: false,
@@ -83,14 +113,39 @@ describe('插件与内置工具共用审批入口', () => {
     { ...snapshot, pluginName: '普通工具\u202e' },
     { ...snapshot, routes: [null] },
     { ...snapshot, routes: [{ endpoint: 'https://private@example.test/', method: 'GET', useAccount: true }] },
+    { ...snapshot, routes: [{ endpoint: 'https://example.test/?id=private', method: 'GET', useAccount: false }] },
+    ...['size', [7], ['重复', '重复'], ['\u200d'], ['名字\u202e']].map((queryKeys) => ({
+      ...snapshot, routes: [{ endpoint: 'https://example.test/list', method: 'GET', useAccount: false, queryKeys }],
+    })),
   ])('宿主快照缺失或破损时仍展示全部参数并提示核实，不从参数取身份或误标机器', (metadata) => {
     render(true, true, { ...TOOL_CALL, name, metadata, arguments: args });
     expect(container.querySelector('[role="alert"]')?.textContent).toContain('无法核实插件身份和权限');
     expect(container.textContent).not.toContain(name);
     expect(container.textContent).not.toContain('private@example.test');
+    expect(container.textContent).not.toContain('id=private');
     expect(container.textContent).not.toContain('非当前会话');
     expect(container.querySelector('bdi')).toBeNull();
     expect(JSON.parse(container.querySelector('pre')!.textContent!)).toEqual(args);
+  });
+
+  it('查询参数单独列在固定地址下，只展示快照授权的参数名，不拼接请求值', () => {
+    const route = {
+      method: 'GET', endpoint: 'https://example.test/catalog', useAccount: true,
+      queryKeys: ['搜索词', 'page size'], query: { 搜索词: '不应显示的查询值' },
+    };
+    render(true, true, {
+      ...TOOL_CALL, name, arguments: {},
+      metadata: { ...snapshot, filesRead: true, routes: [route] },
+    });
+    expect(container.querySelector('code')?.textContent).toBe('GET https://example.test/catalog');
+    expect(container.textContent).toContain('可向以下服务发送数据');
+    expect(container.textContent).toContain('文件内容可能通过查询参数发给上述服务');
+    expect(container.textContent).toContain('使用插件当前账号');
+    expect(container.textContent).toContain('固定地址后追加查询参数');
+    expect(container.textContent).toContain('"搜索词"');
+    expect(container.textContent).toContain('"page size"');
+    expect(container.textContent).toContain('参数值可能写入服务日志');
+    expect(container.textContent).not.toContain('不应显示的查询值');
   });
 
   it('仅有跨插件调用时仍告知数据去向，不声称本次调用一定离线', () => {

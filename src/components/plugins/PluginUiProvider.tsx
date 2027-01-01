@@ -1,4 +1,4 @@
-import { lazy, Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react';
+import { lazy, Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useReducer, useRef, useState, type ReactNode } from 'react';
 import { listPluginUi, subscribePluginChanges } from '@/lib/localPlugins';
 import { pluginPlatform, type UiPresentation, type UiRegistration } from '@/lib/pluginUi';
 import {
@@ -9,6 +9,7 @@ import { emptyRegistry, hostKey, PluginUiRuntime, type PluginPage } from './plug
 import { PluginPageContent } from './PluginSlot';
 import { usePluginShortcuts } from './usePluginShortcuts';
 import { PluginHostPrompts } from './PluginHostPrompts';
+import { emptyTabs, PluginWorkspace, workspaceReducer, workspaceTabSlot } from './pluginWorkspace';
 
 const DesktopShell = import.meta.env.MARCEL_BUNDLED_PLATFORM === 'mobile'
   ? null : lazy(() => import('./DesktopPluginShell'));
@@ -60,6 +61,8 @@ function Page({ page, mobile, onDismiss, front, onActivate }: {
 export function PluginUiProvider({ mobile, children }: { mobile: boolean; children: ReactNode }) {
   const [registry, setRegistry] = useState(emptyRegistry);
   const [pages, setPages] = useState<PluginPage[]>([]);
+  const workspace = useReducer(workspaceReducer, emptyTabs);
+  const [, changeTab] = workspace;
   const [error, setError] = useState<string>();
   const sequence = useRef(0);
   const current = useRef(registry);
@@ -82,15 +85,17 @@ export function PluginUiProvider({ mobile, children }: { mobile: boolean; childr
       const next = buildUiRegistry(items, platform);
       setRegistry((prev) => sameUiRegistry(prev, next) ? prev : next);
       setPages((stack) => stack.filter((page) => live(page, next)));
+      changeTab({ type: 'prune', registry: next });
       setError(undefined);
     }).catch((reason) => {
       if (request !== sequence.current) return;
       setRegistry(emptyRegistry);
       setPages([]);
+      changeTab({ type: 'prune', registry: emptyRegistry });
       // 普通浏览器没有本机插件后端。不因预览环境缺少 Tauri 阻断应用。
       if ('__TAURI_INTERNALS__' in window) setError(getErrorMessage(reason));
     });
-  }, [platform]);
+  }, [platform, changeTab]);
   const invalidate = useCallback(() => { ++sequence.current; }, []);
   useEffect(() => {
     const unsubscribe = subscribePluginChanges(reload);
@@ -100,6 +105,10 @@ export function PluginUiProvider({ mobile, children }: { mobile: boolean; childr
 
   const show = useCallback((page: PluginPage) => {
     if (!hasPage(page.entry) || !live(page, current.current)) return;
+    if (page.entry.contribution.slot === workspaceTabSlot) {
+      changeTab({ type: 'open', token: uiToken(page.entry) });
+      return;
+    }
     setPages((stack) => {
       const token = uiToken(page.entry);
       const index = stack.findIndex((item) => uiToken(item.entry) === token);
@@ -112,7 +121,7 @@ export function PluginUiProvider({ mobile, children }: { mobile: boolean; childr
       }
       return [...stack, page];
     });
-  }, []);
+  }, [changeTab]);
 
   const activate = useCallback((page: PluginPage) => {
     setPages((stack) => {
@@ -135,7 +144,7 @@ export function PluginUiProvider({ mobile, children }: { mobile: boolean; childr
   return (
     <PluginHostPrompts mobile={mobile}>
       <PluginUiRuntime.Provider value={context}>
-        {children}
+        <PluginWorkspace.Provider value={workspace}>{children}</PluginWorkspace.Provider>
         {!mobile && DesktopFloat && registry.find('app.floating').length > 0 && (
           <Suspense fallback={null}><DesktopFloat /></Suspense>
         )}

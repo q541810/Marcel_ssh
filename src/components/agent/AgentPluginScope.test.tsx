@@ -377,9 +377,9 @@ describe('主对话宿主动作', () => {
     expect(invoke.mock.calls.map(([cmd]) => cmd)).not.toContain('plugin_agent_host_operation');
   });
 
-  it('手机提问前核实模型插件，允许一次后只传本次输入和确认标识', async () => {
+  it.each([undefined, 'team'])('手机提问前核实模型插件，允许一次后只传本次输入和确认标识（供应商 %s）', async (providerId) => {
     entries = [entry('model.ask', '今天的清单')];
-    const channel = createChannel('工作渠道', pluginChannelUrl('local.adapter'));
+    const channel = createChannel('工作渠道', pluginChannelUrl('local.adapter', providerId));
     channel.apiProtocol = 'plugin';
     const { settings } = useSettingsStore.getState();
     const models = [createModel(channel.id, '快速模型')];
@@ -387,13 +387,17 @@ describe('主对话宿主动作', () => {
     useSettingsStore.setState({ settings: { ...settings, llmRegistry } });
     await render(true);
     invoke.mockResolvedValueOnce({
-      selection: '模型选择凭据', pluginId: 'local.adapter', name: '本机转接', revision: '本机修订',
+      selection: '模型选择凭据', revision: '本机修订',
+      pluginId: providerId ? 'marcel-model-v26-13-local.adapter-team' : 'local.adapter',
+      name: providerId ? '本机转接 · 团队' : '本机转接',
     });
     await request('model.ask');
     const prompt = document.querySelector('[role="dialog"]')?.textContent;
     expect(prompt).toContain('快速模型 · 工作渠道');
-    expect(prompt).toContain('模型插件 · 本机转接（local.adapter）');
-    expect(prompt).not.toMatch(/模型选择凭据|本机修订|\.invalid/);
+    expect(prompt).toContain(providerId
+      ? '模型插件 · 本机转接 · 团队（local.adapter · team）'
+      : '模型插件 · 本机转接（local.adapter）');
+    expect(prompt).not.toMatch(/模型选择凭据|本机修订|\.invalid|marcel-model-v26-/);
     invoke.mockResolvedValueOnce(undefined).mockResolvedValueOnce('清单内容');
     await answer();
     const payload = invoke.mock.calls.find(([cmd]) => cmd === 'plugin_agent_host_operation')?.[1];

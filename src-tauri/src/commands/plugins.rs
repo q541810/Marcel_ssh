@@ -98,10 +98,32 @@ pub async fn plugin_ui_check_host(
     revision: String,
     entry: String,
     operation: String,
+    permit: Option<String>,
+    scope: Option<String>,
 ) -> Result<(), AppError> {
     Ok(manager
+        .for_ui(permit.as_deref(), scope.as_deref().unwrap_or_default())?
         .check_ui_host(id, revision, entry, operation)
         .await?)
+}
+
+#[tauri::command]
+pub async fn plugin_ui_grant_once(
+    manager: State<'_, PluginManager>,
+    id: String,
+    revision: String,
+    entry: String,
+    operation: String,
+    scope: String,
+) -> Result<String, AppError> {
+    Ok(manager
+        .grant_ui_once(id, revision, entry, operation, scope)
+        .await?)
+}
+
+#[tauri::command]
+pub fn plugin_ui_release(manager: State<'_, PluginManager>, permit: String) {
+    manager.release_ui_permit(&permit);
 }
 
 #[tauri::command]

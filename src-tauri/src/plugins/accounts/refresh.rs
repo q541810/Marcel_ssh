@@ -78,11 +78,12 @@ impl Scope {
             .filter(|p| p.enabled && p.problem.is_none())
             .ok_or(PluginError::Conflict)?;
         let spec = account_spec(&item)?;
-        // 只有已发出的轮换可在切换账号、改设置后结算。它必须属于未撤销的原授权，
-        // 同一个插件包及同一账号。重登、换包、重新授权都会移除旧账号行。
+        // 只有已发出的轮换可在切换账号、改设置或调整可选权限后结算。account_spec
+        // 已核对必需的账号权限；重登、换包、停用或修复都会移除旧账号行。相同
+        // 修订内的授权变化不合法。修订已变时仅保存轮换结果，不交给旧业务请求。
         if let Some(origin) = rotation {
             if item.digest != origin.digest
-                || item.grants != origin.grants
+                || (item.revision == self.revision && item.grants != origin.grants)
                 || spec.oauth.as_ref() != Some(&origin.provider)
             {
                 return Err(PluginError::Conflict);
@@ -371,5 +372,86 @@ impl Registry {
             };
             scope.replace(self, &old, next, None).map(|_| ())
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::plugins::accounts::tests::{install, login};
+    use crate::plugins::{Change, PluginManager};
+
+    #[tokio::test]
+    async fn permission_edits_finish_an_existing_rotation_without_returning_to_the_old_call() {
+        let dir = tempfile::tempdir().unwrap();
+        let host = PluginManager::new(dir.path());
+        let other = PluginManager::new(dir.path());
+        let item = install(&host, Some("https://example.invalid"), "1.0.0").await;
+        let first = login(&host, &item, Some("before"));
+        let account = first
+            .services
+            .as_ref()
+            .unwrap()
+            .active_account
+            .as_deref()
+            .unwrap();
+        let id = first.manifest.id.as_str();
+        let scope = Scope::new(id, &first.revision, account);
+        let db = &host.registry;
+        // 直接模拟已发出的刷新响应，既不联网，也不要求持有真实 OAuth 凭据。
+        let Credential::Expired(origin, _) = scope.read(db).unwrap() else {
+            panic!("应发起刷新")
+        };
+        scope.claim(db, &origin.record, &origin.owner).unwrap();
+        let mut grants = first.grants.clone();
+        grants.push("host.info".into());
+        let updated = other
+            .change(
+                id.into(),
+                first.revision.clone(),
+                Change::Permissions,
+                grants,
+                Uuid::new_v4().to_string(),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        let response = Tokens {
+            access: Zeroizing::new("after".into()),
+            refresh: Some(Zeroizing::new("after-refresh".into())),
+            expires_at: None,
+        };
+        assert!(matches!(
+            scope.finish(db, &origin, Ok(response)),
+            Err(PluginError::Conflict)
+        ));
+        scope.release(db, &origin.owner);
+        assert!(matches!(scope.read(db), Err(PluginError::Conflict)));
+        let current = Scope::new(id, &updated.revision, account);
+        let Credential::Ready(key) = current.read(db).unwrap() else {
+            panic!("已轮换的令牌无需二次刷新")
+        };
+        assert_eq!(key.as_str(), "after");
+        let slot = db
+            .with_db(|conn| current.current(conn))
+            .unwrap()
+            .refresh
+            .unwrap();
+        assert_eq!(
+            db.read_slot(id, account, &slot, true)
+                .unwrap()
+                .unwrap()
+                .as_str(),
+            "after-refresh"
+        );
+        host.change(
+            id.into(),
+            updated.revision,
+            Change::Remove,
+            vec![],
+            Uuid::new_v4().to_string(),
+        )
+        .await
+        .unwrap();
     }
 }

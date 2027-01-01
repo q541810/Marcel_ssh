@@ -637,6 +637,13 @@ impl ToolDispatcher {
         let Some(tool) = self.registry.get(&tc.name) else {
             return Err(DispatchResult::unknown(&tc.name));
         };
+        if !self.hooks.allows_tool(&tc.name) {
+            return Err(DispatchResult::blocked(
+                "工具未向本轮开放",
+                "当前插件模式没有开放此工具，请使用本轮提供的工具。",
+                Disposition::Deny,
+            ));
+        }
         // 评测沙箱（只存在于测试编译）：作用在用户本机的工具不放行，见 `eval_runner`。
         #[cfg(test)]
         if let Some(reason) = crate::eval_runner::host_side_block(&tc.name) {
@@ -1046,7 +1053,8 @@ impl ToolDispatcher {
                     effective_disposition,
                 ));
             }
-            result = approver.evaluate(cmd, recent_messages) => result,
+            result = self.hooks.guard_controls(approver.evaluate(cmd, recent_messages)) =>
+                result.unwrap_or_else(|reason| Err(AppError::Agent(reason))),
         };
         let judgement = match result {
             Ok(judgement) => judgement,
@@ -1245,31 +1253,29 @@ impl ToolDispatcher {
             }
             #[cfg(target_os = "android")]
             let approval_metadata = ctx.approval_endpoint(&tc.name, approval_metadata);
-            let answer = self
-                .approval
-                .request_approval(
-                    self.task_id.clone(),
-                    ctx.session_id.clone(),
-                    ctx.task_id
-                        .as_deref()
-                        .and_then(|tid| {
-                            self.state
-                                .agent_tasks
-                                .read()
-                                .get(tid)
-                                .map(|t| t.conversation_id.clone())
-                        })
-                        .unwrap_or_default(),
-                    tc.id.clone(),
-                    &tc.name,
-                    tc.arguments.clone(),
-                    effective_disposition,
-                    approval_reasons.as_deref(),
-                    approval_metadata,
-                    // 命中的风险规则：审批弹窗据此告诉用户"是哪几条规则要你点头"，并给出调整入口。
-                    rule_ids,
-                )
-                .await;
+            let approval = self.approval.request_approval(
+                self.task_id.clone(),
+                ctx.session_id.clone(),
+                ctx.task_id
+                    .as_deref()
+                    .and_then(|tid| {
+                        self.state
+                            .agent_tasks
+                            .read()
+                            .get(tid)
+                            .map(|t| t.conversation_id.clone())
+                    })
+                    .unwrap_or_default(),
+                tc.id.clone(),
+                &tc.name,
+                tc.arguments.clone(),
+                effective_disposition,
+                approval_reasons.as_deref(),
+                approval_metadata,
+                // 命中的风险规则：审批弹窗据此告诉用户"是哪几条规则要你点头"，并给出调整入口。
+                rule_ids,
+            );
+            let answer = self.hooks.guard_controls(approval).await;
             if !set_task_status(
                 &self.state,
                 &self.task_id,
@@ -1279,6 +1285,9 @@ impl ToolDispatcher {
                     effective_disposition,
                 ));
             }
+            let answer = answer.map_err(|reason| {
+                DispatchResult::blocked("插件授权已变化", reason, effective_disposition)
+            })?;
             if !answer.approved {
                 // 命令类工具的摘要用 `$ cmd`（用户看到的是被拒的那条命令），
                 // 其余用工具名。

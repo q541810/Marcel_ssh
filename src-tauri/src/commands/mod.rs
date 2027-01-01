@@ -18,6 +18,8 @@ pub mod memory;
 pub mod plugin_files;
 pub mod plugin_host;
 pub mod plugin_memory;
+pub mod plugin_quota;
+pub mod plugin_remote;
 pub mod plugin_terminal;
 pub mod plugins;
 pub mod port_forward;

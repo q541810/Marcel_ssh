@@ -20,6 +20,7 @@ import { MessageJumpContext, type MessageJumpScope } from './messageJumpContext'
 import { useSettingsStore } from '@/stores/settingsStore';
 import { PERCH_RESERVE_PX } from '@/components/mascot/MascotPerch';
 import MascotPlayground from '@/components/mascot/MascotPlayground';
+import { PluginSlot } from '@/components/plugins/PluginSlot';
 
 const EMPTY_MESSAGES: AgentMessage[] = [];
 
@@ -191,7 +192,11 @@ export default memo(function AgentTranscript({
         }}
       >
         <div ref={contentRef} className={`${mobile ? '' : 'space-y-1'} agent-content-column`}>
-          {(!readable || messages.length === 0) && emptyState}
+          {(!readable || messages.length === 0) && (
+            canInteract && !readOnly && visible
+              ? <PluginSlot key={conversationId} name="agent.empty" className="min-w-0 wrap-anywhere">{emptyState}</PluginSlot>
+              : emptyState
+          )}
           {readable && (
             <MarkdownVisibility.Provider value={visible}>
             <MarkdownCapture.Provider value={!!capture}>

@@ -5,7 +5,7 @@ import type { PluginControls } from '@/components/settings/PluginDialog';
 import { PluginAccessSummary } from '@/components/settings/PluginModelDisclosure';
 import { ProviderDisclosure } from '@/components/settings/PluginPermissions';
 import {
-  canProvide, hookPermission, pluginAccountIssue, providerLabels, providerPermission, toolPermission,
+  canProvide, hookPermission, pluginAccountIssue, profileHookLabels, providerLabels, providerPermission, toolPermission,
   type InstalledPlugin, type ProviderKind,
 } from '@/lib/localPlugins';
 import { modelFullLabel } from '@/lib/llmRegistry';
@@ -17,9 +17,12 @@ import {
 function describePlugin({ manifest, grants }: InstalledPlugin) {
   const spec = manifest.services;
   const tools = spec?.tools?.filter((tool) => grants.includes(toolPermission(tool))).length;
-  const hooks = spec?.hooks?.filter((hook) => grants.includes(hookPermission(hook))).length;
+  const enabled = spec?.hooks?.filter((hook) => grants.includes(hookPermission(hook))) ?? [];
+  const hooks = enabled.filter(({ event }) => !(event in profileHookLabels)).length;
   return [
     tools && tools + ' 项工具', hooks && hooks + ' 类自动处理',
+    ...enabled.flatMap(({ event }) => event in profileHookLabels
+      ? [profileHookLabels[event as keyof typeof profileHookLabels]] : []),
     grants.some((id) => /^(provide|require|publish|subscribe):/.test(id)) && '插件协作',
     ...spec?.providers?.filter(({ kind }) => grants.includes(providerPermission(kind)))
       .map(({ kind }) => providerLabels[kind]) ?? [],

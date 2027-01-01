@@ -81,12 +81,15 @@ async fn install(host: &PluginManager, id: &str, text: &str, grant: bool) -> Ins
            i32.const 0 i32.const 8192 i32.const {len} memory.copy i32.const {len})"#,
         len = response.len()
     );
-    let permissions: Vec<_> = HookEvent::ALL
-        .iter()
+    // 此夹具验证 2.3 原有事件，只声明不依赖显式组合的入口。
+    let events = HookEvent::ALL
+        .into_iter()
+        .filter(|event| !event.profile_only());
+    let permissions: Vec<_> = events
+        .clone()
         .map(|event| format!("hook:{}", event.as_str()))
         .collect();
-    let declarations: Vec<_> = HookEvent::ALL
-        .iter()
+    let declarations: Vec<_> = events
         .enumerate()
         .map(|(i, event)| json!({"event":event,"op":i+11}))
         .collect();
@@ -234,6 +237,8 @@ fn observers() -> (PluginHooks, mpsc::Receiver<Notification>, tempfile::TempDir)
         host,
         active: AtomicBool::new(true),
         targets,
+        controls: Arc::default(),
+        mode_tools: Mutex::default(),
         latest: Mutex::new(Some(Arc::from("最后提交的用户正文"))),
         observers: Mutex::new(BTreeMap::from([("hooks.test".into(), tx)])),
         finished: AtomicBool::new(false),

@@ -64,6 +64,8 @@ pub(super) struct Execution {
     state: Mutex<State>,
     capacity: Arc<Semaphore>,
     pub(super) limit: usize,
+    automation_capacity: Arc<Semaphore>,
+    pub(super) automation_limit: usize,
 }
 
 /// 持有到阻塞任务真正结束，避免丢弃 await 提前归还名额。
@@ -82,7 +84,7 @@ impl Drop for Slot {
             owner.state.lock().checked_out -= 1;
         }
         if let (Some(pool), Some(permit)) = (&self.pool, self.permit.take()) {
-            pool.0.lock().merge(permit);
+            pool.spare.lock().merge(permit);
         }
     }
 }
@@ -90,7 +92,20 @@ impl Drop for Slot {
 /// 整条调用链一次预订峰值名额。递归等待全局信号量会在手机上让两个
 /// 各占一个实例的调用永远相互等待。借出的名额随阻塞实例一起释放。
 #[derive(Clone)]
-pub(super) struct Pool(Arc<Mutex<OwnedSemaphorePermit>>);
+pub(super) struct Pool {
+    spare: Arc<Mutex<OwnedSemaphorePermit>>,
+    // 持有到最后一个子调用或阻塞中的实例结束。只丢弃外层 Future 不能提前归还。
+    _automation: Option<Arc<OwnedSemaphorePermit>>,
+}
+
+impl Pool {
+    fn new(spare: OwnedSemaphorePermit) -> Self {
+        Self {
+            spare: Arc::new(Mutex::new(spare)),
+            _automation: None,
+        }
+    }
+}
 
 impl Slot {
     pub(super) fn pool(&mut self) -> Result<Pool> {
@@ -103,7 +118,7 @@ impl Slot {
             .as_mut()
             .and_then(|p| p.split(0))
             .ok_or(PluginError::Conflict)?;
-        let pool = Pool(Arc::new(Mutex::new(empty)));
+        let pool = Pool::new(empty);
         self.pool = Some(pool.clone());
         Ok(pool)
     }
@@ -129,11 +144,14 @@ impl Execution {
 
     pub(super) fn with_slots(limit: usize) -> Arc<Self> {
         assert!((1..=SLOTS).contains(&limit));
+        let automation_limit = (limit - 1).max(1);
         Arc::new(Self {
             signals: CancellationRegistry::new(),
             state: Mutex::default(),
             capacity: Arc::new(Semaphore::new(limit)),
             limit,
+            automation_capacity: Arc::new(Semaphore::new(automation_limit)),
+            automation_limit,
         })
     }
 
@@ -187,11 +205,34 @@ impl Execution {
         state.closed = true;
         self.signals.cancel_all();
         self.capacity.close();
+        self.automation_capacity.close();
         state.idle.clear();
     }
 
     pub async fn reserve(self: &Arc<Self>, key: Option<&Target>) -> Result<Slot> {
         self.reserve_group(key, false, 1).await
+    }
+
+    /// 先领取整条自动化调用链的预算，再预订实际名额。即使多个插件都有依赖，
+    /// 自动化总计也不能占满手机的两席或桌面的四席。深层调用通过 resume 让位。
+    pub(super) async fn reserve_automation(
+        self: &Arc<Self>,
+        key: &Target,
+        peak: usize,
+    ) -> Result<Slot> {
+        let count = peak.min(self.automation_limit);
+        let budget = self
+            .automation_capacity
+            .clone()
+            .acquire_many_owned(count as u32)
+            .await
+            .map_err(|_| PluginError::Cancelled)?;
+        let mut slot = self.reserve_group(Some(key), true, count).await?;
+        // 只有一席时也建空池，父插件暂停后，这一席才能转给被调用方再归还。
+        let mut pool = slot.pool()?;
+        pool._automation = Some(Arc::new(budget));
+        slot.pool = Some(pool);
+        Ok(slot)
     }
 
     pub async fn reserve_group(
@@ -211,7 +252,7 @@ impl Execution {
             .map_err(|_| PluginError::Cancelled)?;
         let pool = if count > 1 {
             let spare = permit.split(count - 1).ok_or(PluginError::Conflict)?;
-            Some(Pool(Arc::new(Mutex::new(spare))))
+            Some(Pool::new(spare))
         } else {
             None
         };
@@ -224,7 +265,7 @@ impl Execution {
         key: Option<&Target>,
         extension: bool,
     ) -> Result<Slot> {
-        let permit = pool.0.lock().split(1).ok_or_else(|| {
+        let permit = pool.spare.lock().split(1).ok_or_else(|| {
             PluginError::Limit(
                 "插件嵌套调用超出本设备的运行名额，请让上游插件通过 resume 释放实例".into(),
             )

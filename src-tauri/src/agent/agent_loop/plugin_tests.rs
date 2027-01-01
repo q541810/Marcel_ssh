@@ -1,11 +1,15 @@
 //! 把插件当作普通安装包，沿主 Agent → 审批 → WASM → 宿主路由 → 模型跑完整轮。
 //! 回环服务先交出收到的正文，再由测试放行，避免靠延时猜测是否已开始执行。
+#[path = "plugin_control_tests.rs"]
+mod control_tests;
 #[path = "plugin_hook_tests.rs"]
 mod hook_tests;
 #[path = "plugin_image_tests.rs"]
 mod image_tests;
 #[path = "plugin_memory_tests.rs"]
 mod memory_tests;
+#[path = "plugin_workflow_tests.rs"]
+mod workflow_tests;
 
 use super::*;
 use crate::agent::tools::plugin::plugin_tool_name;
@@ -60,6 +64,49 @@ async fn install(plugins: &PluginManager, bytes: Vec<u8>, grants: &[&str]) -> In
         )
         .await
         .unwrap()
+}
+
+/// 控制类事件必须走用户显式选择的组合；仅安装并授予权限不应生效。
+async fn select_controls(plugins: &PluginManager, conversation_id: &str, plugin: &Installed) {
+    select_control_set(plugins, conversation_id, &[plugin]).await;
+}
+
+async fn select_control_set(plugins: &PluginManager, conversation_id: &str, items: &[&Installed]) {
+    let name = uuid::Uuid::new_v4().to_string();
+    let targets: Vec<_> = items
+        .iter()
+        .map(|item| json!({"id": item.manifest.id, "revision": item.revision}))
+        .collect();
+    let providers: Vec<_> = crate::plugins::ProviderKind::ALL
+        .into_iter()
+        .map(|kind| json!({"kind": kind, "pluginId": null}))
+        .collect();
+    let save = serde_json::from_value(json!({"op": "save", "profile": {
+        "id": null, "revision": null, "name": name, "modelId": null,
+        "plugins": targets,
+        "providers": providers
+    }}))
+    .unwrap();
+    let saved = plugins
+        .change_profile(conversation_id.into(), save)
+        .await
+        .unwrap();
+    let state = serde_json::to_value(saved).unwrap();
+    let profile = state["profiles"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["name"] == name)
+        .unwrap();
+    let select = serde_json::from_value(json!({
+        "op": "select", "id": profile["id"], "revision": profile["revision"],
+        "selection": state["selection"]
+    }))
+    .unwrap();
+    plugins
+        .change_profile(conversation_id.into(), select)
+        .await
+        .unwrap();
 }
 
 fn capture_approvals(app: &App) -> (tauri::EventId, mpsc::UnboundedReceiver<Value>) {

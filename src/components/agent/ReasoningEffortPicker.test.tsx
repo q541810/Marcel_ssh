@@ -4,6 +4,8 @@ import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { ReasoningEffortPicker } from './ReasoningEffortPicker';
 import { invoke } from '@tauri-apps/api/core';
+import { emptyRegistry, pluginChannelUrl } from '@/lib/llmRegistry';
+import { multiModelPlugin } from '@/lib/modelPlugin.test-fixture';
 
 vi.mock('@tauri-apps/api/core', async (importOriginal) => ({
   ...await importOriginal<typeof import('@tauri-apps/api/core')>(),
@@ -379,6 +381,34 @@ describe('ReasoningEffortPicker', () => {
     expect(other.disabled).toBe(false);
     await click(other);
     expect(onModelChange).toHaveBeenCalledWith('other');
+  });
+
+  it('改名后仍展示所选供应商，未授权渠道保持选中但禁用，不影响同插件其他模型', async () => {
+    const plugin = multiModelPlugin();
+    vi.mocked(invoke).mockResolvedValueOnce([plugin]);
+    const onModelChange = vi.fn();
+    const ids = ['paid', 'team'];
+    await renderPicker({
+      efforts: [], modelId: 'paid', onModelChange,
+      registry: {
+        ...emptyRegistry(),
+        channels: ids.map((id) => ({
+          id, name: '渠道-' + id, apiProtocol: 'plugin', enabled: true,
+          baseUrl: pluginChannelUrl(plugin.manifest.id, id),
+        })),
+        models: ids.map((id) => ({ id, channelId: id, modelName: '同名模型', reasoningEfforts: [] })),
+      },
+    });
+    await click(trigger());
+    expect(dialog().textContent).toContain('渠道-paid · 本机插件 · 多渠道 · 付费');
+    expect(dialog().textContent).toContain('尚未获得联网授权');
+    const [selected, other] = dialog().querySelectorAll<HTMLButtonElement>('[role="option"]');
+    expect(selected.getAttribute('aria-selected')).toBe('true');
+    expect(selected.disabled).toBe(true);
+    expect(onModelChange).not.toHaveBeenCalled();
+    expect(other.disabled).toBe(false);
+    await click(other);
+    expect(onModelChange).toHaveBeenCalledWith('team');
   });
 
   it('keeps the model-settings entry visible and opens model choices when efforts are unavailable', async () => {

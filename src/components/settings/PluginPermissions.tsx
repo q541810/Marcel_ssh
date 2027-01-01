@@ -5,11 +5,14 @@ import type { UiContribution } from '@/lib/pluginUi';
 import { formatPluginShortcut } from '@/lib/pluginUiShortcuts';
 import {
   ACCOUNT_USE,
+  ACCOUNT_QUOTA,
+  automationPermission,
   FILES_READ,
   FILES_SHARE,
   FILES_WRITE,
   hookPermission,
   MODEL_PROVIDER_PERMISSION,
+  profileHookLabels,
   providerLabels,
   providerPermission,
   routePermission,
@@ -48,6 +51,9 @@ const hooks: Record<HookEvent, [string, string]> = {
   afterTool: ['执行工具后', '仅读取工具名和执行成败。'],
   taskFinished: ['任务结束时', '读取任务完成、失败或取消状态，以及最后的公开回复。'],
   conversationEnd: ['会话结束时', '空闲、在同一机器的另一对话发起任务或断开时，读取最近的用户消息、任务状态和最终公开回复。'],
+  agentMode: [profileHookLabels.agentMode, '读取当前模式和可用工具名称，可添加系统指令，限制本轮可用工具。不能跳过命令审批或扩大工具权限。'],
+  agentContext: [profileHookLabels.agentContext, '读取旧轮次的消息数、长度和上下文窗口大小，可筛选历史，加入摘要与参考内容。不会收到历史原文，也不会删除原记录。'],
+  workflow: [profileHookLabels.workflow, '读取轮次、上轮工具名称与成败、重试原因类别。可暂停任务等待确认、提前结束并给出结论、减少或推迟重试、申请可能产生费用的子任务。'],
 };
 
 const memoryAccess = new Map<string, [string, string]>([
@@ -88,6 +94,12 @@ function permissionInfo(manifest: PluginManifest, id: string) {
   }
   const { services } = manifest;
   if (!services) return null;
+  if (id === MODEL_PROVIDER_PERMISSION && services.modelProviders?.length) {
+    return {
+      label: '提供模型服务',
+      detail: <p className="text-meta text-fg-secondary">选用后插件可读取和转换模型请求与响应，包括对话内容和工具信息。请逐项确认下方的模型服务地址。</p>,
+    };
+  }
   const exchange = exchangePermission(manifest, id);
   if (exchange) return exchange;
   const memory = memoryAccess.get(id);
@@ -96,6 +108,28 @@ function permissionInfo(manifest: PluginManifest, id: string) {
   }
   if (id === ACCOUNT_USE && services.accounts) {
     return { label: '使用插件账号', detail: <PluginAccountDisclosure manifest={manifest} /> };
+  }
+  if (id === ACCOUNT_QUOTA && services.quotaOp && services.accounts) {
+    return {
+      label: '查询当前账号额度',
+      detail: <p className="text-meta text-fg-secondary">在插件设置中点「查询额度」时运行。可使用已授权的网络服务。</p>,
+    };
+  }
+  const task = services.automations?.find((item) => automationPermission(item) === id);
+  if (task) {
+    const trigger = {
+      timer: `每 ${task.intervalSeconds} 秒`,
+      connected: 'SSH 连接成功后',
+      disconnected: 'SSH 断开后',
+      filesChanged: '在文件管理器改动远程文件后',
+    }[task.event];
+    return {
+      label: `自动运行 · ${task.name} · ${task.id}`,
+      detail: <p className="text-meta text-fg-secondary">
+        {trigger}触发。运行时不再询问，可使用已授权的服务，可能产生费用。
+        {task.event === 'timer' ? '应用休眠或退出期间不保证触发。' : '不提供主机地址、文件路径或内容。'}
+      </p>,
+    };
   }
   if (id === STORAGE_LOCAL) {
     return {
@@ -151,15 +185,23 @@ function permissionInfo(manifest: PluginManifest, id: string) {
   };
   const hook = services.hooks?.find((item) => hookPermission(item) === id);
   if (hook) return {
-    label: `自动运行 · ${hooks[hook.event][0]}`,
+    label: `${hook.event in profileHookLabels ? '对话组合' : '自动运行'} · ${hooks[hook.event][0]}`,
     detail: <p className="text-meta text-fg-secondary">{hooks[hook.event][1]}</p>,
   };
   const route = services.routes.find((item) => routePermission(item) === id);
   if (!route) return null;
   const duplicate = services.routes.some((item) => item.id !== route.id && item.name === route.name);
+  const models = services.modelProviders?.filter((provider) => provider.route === route.id);
   return {
     label: `访问服务 · ${route.name}${duplicate ? ' · ' + route.id : ''}`,
-    detail: <RouteDisclosure route={route} />,
+    detail: models?.length ? (
+      <>
+        <p className="text-meta text-fg-secondary">
+          可作为模型渠道接收对话和工具信息 · {models.map((p) => <bdi key={p.id}>{p.name}（{p.id}）</bdi>)}
+        </p>
+        <RouteDisclosure route={route} />
+      </>
+    ) : <RouteDisclosure route={route} />,
   };
 }
 
@@ -224,14 +266,17 @@ export function PluginPermissions({
       <h3 className="text-body font-medium text-fg">{required.length ? '插件权限' : '可选权限'}</h3>
       {!!manifest.services?.routes.length && (
         <p className="text-meta text-fg-secondary">
-          插件可以把输入、设置{manifest.modelProvider ? '和模型请求内容' : ''}发送给获准访问的服务。请逐项核对地址。
+          插件可以把输入、设置{manifest.modelProvider || manifest.services.modelProviders?.length ? '和模型请求内容' : ''}发送给获准访问的服务。请逐项核对地址。
           {manifest.services.routes.some(({ method }) => method === 'POST') &&
             '发送请求可能在服务端写入或更改数据。'}
         </p>
       )}
       {!!manifest.services?.hooks?.length && (
         <p className="text-meta text-fg-secondary">
-          启用后，已授权的事件会在你的 Agent 主任务中自动触发，无需逐次确认。
+          {manifest.services.hooks.some(({ event }) => event in profileHookLabels) &&
+            '标有「对话组合」的权限还需把插件加入组合，并在对话中选用才会生效。'}
+          {manifest.services.hooks.some(({ event }) => !(event in profileHookLabels)) &&
+            '标有「自动运行」的事件会在已启用该插件的 Agent 主任务中自动触发，无需逐次确认。'}
           {manifest.services.hooks.some(({ event }) => ['userMessage', 'beforeModel', 'conversationEnd'].includes(event)) &&
             '消息正文可能包含你粘贴的敏感信息。'}
           {!!manifest.services.routes.length && '事件内容可能发送给已授权的服务。'}
@@ -267,6 +312,7 @@ export function PluginPermissions({
           detail: operation.supported && (
             <p className="text-meta text-fg-secondary">
               由你点击「<bdi>{[...operation.entries].join('」、「')}</bdi>」中的按钮触发。返回内容可能交给本插件处理。
+              {optional.includes(id) && '关闭长期授权后，点击按钮时仍可临时允许。'}
             </p>
           ),
         } : permissionInfo(manifest, id);

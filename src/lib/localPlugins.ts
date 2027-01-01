@@ -8,6 +8,7 @@ import type { UiContribution, UiRegistration } from './pluginUi';
 export const MODEL_PROVIDER_PERMISSION = 'model.provider';
 export const MODEL_KEY_UNAVAILABLE = '暂时无法读取插件密钥';
 export const ACCOUNT_USE = 'account.use';
+export const ACCOUNT_QUOTA = 'account.quota';
 export const STORAGE_LOCAL = 'storage.local';
 export const FILES_READ = 'files.read';
 export const FILES_WRITE = 'files.write';
@@ -34,6 +35,7 @@ export interface ServiceRoute {
   endpoint: string;
   method: 'GET' | 'POST';
   useAccount: boolean;
+  queryKeys?: string[];
 }
 
 export interface SettingField {
@@ -75,14 +77,29 @@ export interface ProviderBinding {
   changedAt: number;
 }
 
-export type HookEvent = 'userMessage' | 'beforeModel' | 'beforeTool' | 'afterTool' | 'taskFinished' | 'conversationEnd';
+export const profileHookLabels = {
+  agentMode: '自定义模式', agentContext: '上下文与历史压缩', workflow: '任务流程',
+} as const;
+export type HookEvent = 'userMessage' | 'beforeModel' | 'beforeTool' | 'afterTool' | 'taskFinished' | 'conversationEnd'
+  | keyof typeof profileHookLabels;
 export interface HookSpec {
   event: HookEvent;
   op: number;
 }
 
+export interface AutomationSpec {
+  id: string;
+  name: string;
+  event: 'timer' | 'connected' | 'disconnected' | 'filesChanged';
+  op: number;
+  intervalSeconds?: number;
+}
+
 export interface Services extends ExchangeServices {
   accounts?: AccountSpec | null;
+  quotaOp?: number;
+  modelProviders?: NamedModelProvider[];
+  automations?: AutomationSpec[];
   routes: ServiceRoute[];
   settings: SettingField[];
   tools?: PluginTool[];
@@ -118,6 +135,13 @@ export interface PluginModelProvider {
   modelsOp: number;
   requestOp: number;
   eventOp: number;
+  streamFormat?: 'sse' | 'ndjson' | 'json';
+}
+
+export interface NamedModelProvider extends Omit<PluginModelProvider, 'endpoint' | 'auth'> {
+  id: string;
+  name: string;
+  route: string;
 }
 
 /** 清单只用于展示。平台、权限、版本和入口均由宿主检查。 */
@@ -189,6 +213,7 @@ export const routePermission = (route: ServiceRoute) => `network:${route.id}`;
 export const toolPermission = (tool: PluginTool) => `tool:${tool.id}`;
 export const providerPermission = (kind: ProviderKind) => `provider:${kind}`;
 export const hookPermission = (hook: HookSpec) => `hook:${hook.event}`;
+export const automationPermission = (task: AutomationSpec) => `automation:${task.id}`;
 
 /** 旧包可能预留同名可选权限。只有实际声明的扩展才允许授权。 */
 export function supportsPluginFiles(services: Services) {
@@ -237,7 +262,7 @@ export interface PluginPreview {
   downgrade: boolean;
 }
 
-export type PluginChange = 'disable' | 'enable' | 'rollback' | 'remove';
+export type PluginChange = 'disable' | 'enable' | 'permissions' | 'rollback' | 'remove';
 
 export interface PluginResult {
   output: string;
@@ -262,14 +287,28 @@ export function subscribePluginUiActions(listener: (target: UiTarget) => void) {
   return () => uiActions.removeEventListener('settled', handle);
 }
 
+export function notifyPluginUiAction(target: UiTarget) {
+  uiActions.dispatchEvent(new CustomEvent('settled', { detail: target }));
+}
+
 export const pluginUiServiceState = ({ id, revision }: UiTarget) =>
   invoke<ServiceState>('plugin_ui_service_state', { id, revision });
 
 /** 只核验操作身份。草稿、消息、终端选区等输入留在对应界面。 */
-export function checkPluginUiHost(entry: UiRegistration, operation: string) {
+export function checkPluginUiHost(entry: UiRegistration, operation: string, grant?: { permit: string; scope: string }) {
   return invoke<void>('plugin_ui_check_host', {
-    id: entry.pluginId, revision: entry.revision, entry: entry.contribution.id, operation,
+    id: entry.pluginId, revision: entry.revision, entry: entry.contribution.id, operation, ...grant,
   });
+}
+
+export function grantPluginUiOnce(entry: UiRegistration, operation: string, scope: string) {
+  return invoke<string>('plugin_ui_grant_once', {
+    id: entry.pluginId, revision: entry.revision, entry: entry.contribution.id, operation, scope,
+  });
+}
+
+export function releasePluginUi(permit: string) {
+  return invoke<void>('plugin_ui_release', { permit });
 }
 
 export async function runPluginUi(
@@ -284,7 +323,7 @@ export async function runPluginUi(
       ...target, contributionId: entry.contribution.id, action, input, requestId,
     });
   } finally {
-    uiActions.dispatchEvent(new CustomEvent('settled', { detail: target }));
+    notifyPluginUiAction(target);
   }
 }
 

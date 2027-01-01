@@ -70,6 +70,21 @@ describe('settingsStore 与跨设备同步', () => {
     const other = { id: 'two', name: '插件', enabled: true, baseUrl: pluginChannelUrl('example.plugin'), apiProtocol: 'plugin' };
     const target = { channelId: channel.id, baseUrl: channel.baseUrl };
 
+    it('同步后修改其他设置保留默认和额外供应商的独立绑定，不允许向额外供应商写入普通凭据', async () => {
+      const store = useSettingsStore.getState();
+      const provider = {
+        ...other, id: 'three', name: '团队', baseUrl: 'https://marcel-plugin.invalid/marcel-model-v26-14-example.plugin-team',
+      };
+      await remoteApplies({ llmRegistry: { ...store.settings.llmRegistry, channels: [channel, other, provider] } });
+      await store.update({ fontSize: 22 });
+      expect(lastSaved().llmRegistry.channels).toEqual([channel, other, provider]);
+      expect(lastSaved().fontSize).toBe(22);
+      await expect(store.update({}, [{
+        channelId: provider.id, baseUrl: provider.baseUrl, apiKey: 'fake-key', headers: { 'X-Fake': 'value' },
+      }])).rejects.toThrow();
+      expect(saveSettings).toHaveBeenCalledOnce();
+    });
+
     it('失败后重读状态也出错时仍保留原错误及密钥标记，不阻塞后续保存', async () => {
       const store = useSettingsStore.getState();
       const llmRegistry = { ...store.settings.llmRegistry, channels: [channel] };

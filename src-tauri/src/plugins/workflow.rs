@@ -191,6 +191,25 @@ impl Workflow {
             .ok_or_else(|| PluginError::Denied("请先在「本机插件」中为此插件添加并选择账号".into()))
     }
 
+    fn model_auth(&self, op: u32) -> Option<ModelAuth> {
+        if let Some((request, auth)) = self.model_request {
+            if request == op {
+                return Some(auth);
+            }
+        }
+        let provider = self
+            .services
+            .model_providers
+            .iter()
+            .find(|p| p.request_op == op)?;
+        let route = provider.route(&self.services)?;
+        Some(if route.use_account {
+            ModelAuth::Account
+        } else {
+            ModelAuth::None
+        })
+    }
+
     pub(super) async fn credential(&self) -> Result<AccountCredential> {
         let id = self.account_id()?;
         let spec = self
@@ -228,7 +247,7 @@ impl Workflow {
         }
         // 发消息前确认身份，避免未登录时插件先取得对话。列模型和手动操作可能
         // 完全离线，等它们实际选择需要账号的路由时再检查。
-        if self.model_request == Some((op, ModelAuth::Account)) {
+        if self.model_auth(op) == Some(ModelAuth::Account) {
             self.account_id()?;
         }
         let body: &RawValue = object(input)?;
@@ -276,7 +295,25 @@ impl Workflow {
             io.authority.chain = Some(dispatch.chain.clone());
             io.authority.verify().await?;
         }
-        let authority = extension.as_ref().map(|io| io.authority.clone());
+        // 没有协作依赖的手动操作与模型请求也受安装修订控制。跨窗口改权不会
+        // 触发本进程的取消信号，不能让旧实例继续按原地址发送第二次请求。
+        let authority = extension
+            .as_ref()
+            .map(|io| io.authority.clone())
+            .unwrap_or_else(|| Authority {
+                registry: self.registry.clone(),
+                target: super::ExtensionTarget {
+                    id: self.target.id.clone(),
+                    revision: self.target.revision.clone(),
+                    selection: None,
+                },
+                kind: None,
+                chain: None,
+                memory: None,
+            });
+        if self.dispatch.is_none() {
+            authority.verify().await?;
+        }
         let mut next = Zeroizing::new(self.start(op, input, manual)?);
         for index in 0..=MAX_OPERATIONS {
             active(&cancel)?;
@@ -290,12 +327,10 @@ impl Workflow {
                     dispatch.chain.charge(1)?;
                 }
             }
-            if let Some(authority) = &authority {
-                // 存储在写事务内检查，避免检查后到写入前被别的窗口切换服务。
-                if !matches!(step, Step::Storage(_)) {
-                    authority.verify().await?;
-                    active(&cancel)?;
-                }
+            // 存储在写事务内检查，HTTP 在网络请求发出前再验证。
+            if !matches!(step, Step::Storage(_)) {
+                authority.verify().await?;
+                active(&cancel)?;
             }
             next = Zeroizing::new(match step {
                 Step::Result(raw) if manual => {
@@ -305,19 +340,21 @@ impl Workflow {
                 // 仅可复用宿主最初生成并在 start 中核验过的聊天请求。不能取当前
                 // 步骤的回包，更不能把账号标识、授权和插件设置发送给模型服务。
                 Step::UseOriginalRequest(true)
-                    if entry == Entry::Model
-                        && self.model_request.is_some_and(|(request, _)| request == op) =>
+                    if entry == Entry::Model && self.model_auth(op).is_some() =>
                 {
                     return Ok(input.to_owned())
                 }
                 Step::Result(_) | Step::UseOriginalRequest(_) => return Err(bad_step()),
                 _ if index == MAX_OPERATIONS => break,
                 Step::Http(raw) => {
-                    self.http(object(raw.get())?, &cancel, authority.as_ref())
-                        .await?
+                    let reply = self
+                        .http(object(raw.get())?, &cancel, Some(&authority))
+                        .await?;
+                    authority.verify().await?;
+                    reply
                 }
                 Step::Storage(raw) => {
-                    self.storage(object(raw.get())?, cancel.clone(), authority.clone())
+                    self.storage(object(raw.get())?, cancel.clone(), Some(authority.clone()))
                         .await?
                 }
                 Step::Call(raw) | Step::Emit(raw) => {
@@ -355,7 +392,7 @@ impl Workflow {
                         .as_mut()
                         .ok_or_else(bad_step)?
                         .media()?
-                        .transfer(self, raw, &cancel, authority.as_ref())
+                        .transfer(self, raw, &cancel, Some(&authority))
                         .await?
                 }
             });

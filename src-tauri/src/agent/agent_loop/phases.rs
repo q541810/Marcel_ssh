@@ -6,6 +6,7 @@
 //! - `finish_text_reply`：无工具调用回复的处置与自然结束守卫；
 //! - `persist_assistant_tool_calls`：工具轮 assistant 持久化；
 
+use std::collections::{HashMap, HashSet};
 use tauri::AppHandle;
 use tokio::sync::mpsc;
 
@@ -37,6 +38,27 @@ use crate::AppState;
 
 /// delta 合批窗口（首片立即发后，窗口内到达的同类 delta 合成一条）。
 const DELTA_BATCH_WINDOW: std::time::Duration = std::time::Duration::from_millis(25);
+
+/// 工具卡靠 Start 和最终结果配对。只有本轮实际开放且能唯一识别的调用
+/// 才能预览流式参数，避免被禁止的可交互内容在正式派发前短暂展示。
+fn forward_tool_preview(
+    event: &StreamEvent,
+    visible: &HashSet<String>,
+    started: &mut HashMap<String, bool>,
+) -> bool {
+    match event {
+        StreamEvent::ToolCallStart { id, name } => {
+            started
+                .entry(id.clone())
+                .and_modify(|allowed| *allowed = false)
+                .or_insert_with(|| !id.is_empty() && visible.contains(name));
+        }
+        StreamEvent::ToolCallDelta { id, .. } => return started.get(id) == Some(&true),
+        StreamEvent::Retrying { .. } => started.clear(),
+        _ => {}
+    }
+    true
+}
 
 /// 攒在批里的同类 delta（三类各自合并，互不粘连）。
 enum PendingDelta {
@@ -252,7 +274,7 @@ pub(super) fn restore_plan_context(
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn request_round_reply(
     state: &AppState,
-    first_round: bool,
+    history_images: &mut crate::agent::message_images::HistoryImages,
     app: &AppHandle,
     event_name: &str,
     task_id: &str,
@@ -268,8 +290,11 @@ pub(super) async fn request_round_reply(
     is_notice_turn: &mut bool,
     is_subtask: bool,
     agent_settings: &AgentModeSettings,
-    hooks: &crate::agent::hooks::PluginHooks,
+    mode: &crate::agent::task::AgentMode,
+    turn_anchor_id: Option<&str>,
+    workflow: &crate::agent::hooks::workflow::WorkflowRound<'_>,
 ) -> RoundOutcome {
+    let hooks = workflow.hooks;
     if is_task_cancelled(state, task_id) {
         log::info!("Agent task {} cancelled, stopping loop", task_id);
         return RoundOutcome::Stop(LoopOutcome::Cancelled);
@@ -329,51 +354,100 @@ pub(super) async fn request_round_reply(
         tools = task_tools.tools_for_round(is_subtask, &persister.conv_db, conversation_id);
     }
 
-    // 只为压缩后仍要发送的历史补图。本轮新图片已落盘，后续工具轮和重试不再扫描。
-    if first_round
-        && !crate::agent::message_images::prepare_history_images(
-            state,
-            conversation_id,
-            messages,
-            llm_manager.config(),
-            cancel_rx,
-        )
-        .await
-    {
-        return RoundOutcome::Stop(LoopOutcome::Cancelled);
-    }
-
     // 在压缩结束后、请求发出前接纳插话。上一轮的输出、工具及其结果都已完整入库。
+    let mut interjected = false;
     if !is_subtask {
         match crate::agent::interjection::deliver(
             state, app, event_name, task_id, messages, hooks, cancel_rx,
         )
         .await
         {
-            Ok(true) => *is_notice_turn = false,
+            Ok(true) => {
+                *is_notice_turn = false;
+                interjected = true;
+            }
             Ok(false) => {}
             Err(outcome) => return RoundOutcome::Stop(outcome),
         }
     }
 
-    // 临时参考资料只给本次主模型请求及其底层重试，不落库、不交给审批或摘要模型。
-    let history_len = messages.len();
-    match hooks.before_model(cancel_rx).await {
-        Ok(Some(context)) => messages.push(context),
-        Ok(None) => {}
+    // 临时模式、历史投影与参考资料仅用于本次主模型请求。提前收尾或取消也自动恢复。
+    let (mut projection, filtered) = match Box::pin(hooks.project_request(
+        messages,
+        tools,
+        mode,
+        turn_anchor_id,
+        agent_settings.context_window,
+        cancel_rx,
+    ))
+    .await
+    {
+        Ok(request) => request,
         Err(outcome) => return RoundOutcome::Stop(outcome),
+    };
+    let tools = filtered.as_ref().unwrap_or(tools);
+
+    // 插件只能从模式过滤后的本轮工具中委派。审批期间的停用、撤权和用户取消
+    // 必须先于消息入库和请求发送处理，恢复时也不能继续消费旧修订的结果。
+    let reply = if !is_subtask && !*is_notice_turn && hooks.tracks_workflow() {
+        tokio::select! {
+            biased;
+            _ = cancel_rx.wait_for(|stopped| *stopped) => return RoundOutcome::Stop(LoopOutcome::Cancelled),
+            decision = Box::pin(workflow.prepare(app, state, task_id, mode, tools.definitions(), interjected)) => {
+                match decision {
+                    Ok(reply) => reply,
+                    Err(outcome) => return RoundOutcome::Stop(outcome),
+                }
+            }
+        }
+    } else {
+        None
+    };
+    // 按真正发出的历史补图。不下载已被插件裁掉的消息，也不为纯工作流步骤取图。
+    if reply.is_none() && llm_manager.config().vision {
+        let images = history_images.select(projection.messages(), projection.omitted());
+        if !images.is_empty()
+            && !crate::agent::message_images::prepare_history_images(
+                state,
+                conversation_id,
+                images,
+                llm_manager.config(),
+                cancel_rx,
+            )
+            .await
+        {
+            return RoundOutcome::Stop(LoopOutcome::Cancelled);
+        }
     }
+    if *cancel_rx.borrow() || is_task_cancelled(state, task_id) {
+        return RoundOutcome::Stop(LoopOutcome::Cancelled);
+    }
+    if let Some(reply) = reply {
+        if let Err(error) = hooks.verify_controls().await {
+            return RoundOutcome::Stop(LoopOutcome::failed(error));
+        }
+        if *cancel_rx.borrow() || is_task_cancelled(state, task_id) {
+            return RoundOutcome::Stop(LoopOutcome::Cancelled);
+        }
+        crate::agent::hooks::workflow::emit_reply(app, event_name, &reply);
+        *overflow_retries = 0;
+        return RoundOutcome::Reply(reply);
+    }
+
+    projection.ensure_plan(|visible| build_plan_context(state, task_id, visible));
 
     // 这一轮请求的上下文构成估算（system / 工具 schema / 对话消息）。
     // 只用于界面展示「上下文都花在哪了」，不参与任何压缩判定；取在发请求
     // **之前**，与真正发出去的 messages/tools 同一份。
-    let breakdown = crate::agent::context::meter::context_breakdown(messages, tools);
+    let breakdown = crate::agent::context::meter::context_breakdown(projection.messages(), tools);
 
     // 1. Call LLM (streaming) — with cancellation support
     let (tx, mut rx) = mpsc::unbounded_channel::<StreamEvent>();
     let app_fwd = app.clone();
     let evn = event_name.to_string();
+    let visible = tools.names();
     let forwarder = tokio::spawn(async move {
+        let mut started = HashMap::new();
         let mut attempts = AttemptUsage::default();
         // 跨片状态必须活到整条流结束（标签字面量会被分片切开，见
         // `thinking_filter`）。`filtered` 已经是「可上屏正文」——
@@ -390,6 +464,9 @@ pub(super) async fn request_round_reply(
                 ev = rx.recv() => {
                     if let Some(event) = &ev {
                         attempts.observe(event);
+                        if !forward_tool_preview(event, &visible, &mut started) {
+                            continue;
+                        }
                     }
                     match ev {
                         None => break,
@@ -440,16 +517,19 @@ pub(super) async fn request_round_reply(
     });
 
     let mut invalidated_provider_outputs = Vec::new();
-    let result = llm_manager
-        .stream_chat_with_invalidation(
-            messages,
-            tools.definitions(),
-            &tx,
-            Some(&mut cancel_rx),
-            &mut invalidated_provider_outputs,
-        )
-        .await;
-    messages.truncate(history_len);
+    let request = llm_manager.stream_chat_with_policy(
+        projection.messages(),
+        tools.definitions(),
+        &tx,
+        Some(&mut cancel_rx),
+        &mut invalidated_provider_outputs,
+        workflow.retry_policy(),
+    );
+    // 撤权时仍执行下面的清理、用量记账与回程票失效处理。
+    let result = Box::pin(hooks.guard_controls(request))
+        .await
+        .unwrap_or_else(|reason| Err(AppError::Agent(reason)));
+    drop(projection);
     drop(tx);
     let attempts = forwarder.await.unwrap_or_else(|err| {
         log::warn!("LLM 流事件转发异常，未能收集本轮用量: {}", err);
@@ -860,8 +940,43 @@ mod delta_batch_tests {
     use parking_lot::Mutex;
     use tauri::{AppHandle, Listener};
 
-    use super::{flush_delta_batch, push_delta, PendingDelta};
+    use super::{flush_delta_batch, forward_tool_preview, push_delta, PendingDelta};
     use crate::llm::streaming::StreamEvent;
+
+    #[test]
+    fn preview_requires_an_unambiguous_start_for_a_visible_tool_in_this_attempt() {
+        let visible = std::collections::HashSet::from(["render_html".to_owned()]);
+        let mut started = std::collections::HashMap::new();
+        let mut send = |event| forward_tool_preview(&event, &visible, &mut started);
+        let start = |id: &str, name: &str| StreamEvent::ToolCallStart {
+            id: id.to_owned(),
+            name: name.to_owned(),
+        };
+        let delta = |id: &str| StreamEvent::ToolCallDelta {
+            id: id.to_owned(),
+            arguments_delta: "preview".into(),
+        };
+        assert!(!send(delta("early")));
+        assert!(send(start("a", "render_html")));
+        assert!(send(start("b", "write_file")));
+        assert!(send(delta("a")));
+        assert!(!send(delta("b")));
+        assert!(send(start("b", "render_html")));
+        assert!(!send(delta("b")), "同一尝试重复的 id 不能冒用授权");
+        assert!(send(StreamEvent::Retrying {
+            attempt: 2,
+            max_attempts: 3,
+            delay_secs: 1.0,
+            last_error: "断开".into(),
+            discard_partial: true,
+        }));
+        assert!(!send(delta("a")), "重试不继承旧授权");
+        assert!(send(start("b", "render_html")));
+        assert!(send(delta("b")));
+        assert!(send(StreamEvent::TextDelta {
+            text: "文本不受影响".into()
+        }));
+    }
 
     fn mock_host() -> (AppHandle, Arc<Mutex<Vec<serde_json::Value>>>) {
         let app = crate::test_app_builder()

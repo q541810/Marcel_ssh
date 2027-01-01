@@ -14,7 +14,7 @@ use super::{
     active, bad_step, present, AccountCredential, Authority, PluginError, Result, Workflow,
 };
 use crate::plugins::manager::blocking;
-use crate::plugins::package::{valid_account_header, valid_model_endpoint};
+use crate::plugins::package::{read_unique_value, valid_account_header, valid_model_endpoint};
 use crate::plugins::PluginFile;
 
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
@@ -22,8 +22,12 @@ const TRANSFER_TIMEOUT: Duration = Duration::from_secs(300);
 
 /// 文件传输可能要等待服务端生成结果，JSON 内嵌文件也按传输计时。
 pub(in crate::plugins) enum RequestMode {
-    Json,
-    Transfer { binary: bool },
+    Json {
+        query: Option<serde_json::Map<String, Value>>,
+    },
+    Transfer {
+        binary: bool,
+    },
 }
 
 pub(crate) fn plugin_http_client(endpoint: &str) -> Result<Client> {
@@ -163,8 +167,19 @@ impl AccountCredential {
 #[serde(deny_unknown_fields)]
 pub(super) struct Http<'a> {
     route: String,
+    #[serde(default, deserialize_with = "read_query")]
+    query: Option<serde_json::Map<String, Value>>,
     #[serde(default, borrow, deserialize_with = "present")]
     body: Option<&'a RawValue>,
+}
+
+fn read_query<'de, D: serde::Deserializer<'de>>(
+    de: D,
+) -> std::result::Result<Option<serde_json::Map<String, Value>>, D::Error> {
+    match read_unique_value(de)? {
+        Value::Object(values) if values.values().all(Value::is_string) => Ok(Some(values)),
+        _ => Err(serde::de::Error::custom("查询参数须为字符串键值对")),
+    }
 }
 
 /// 仅供宿主内部消费。文件下载和普通 JSON 一起经过路由授权、鉴权和状态检查。
@@ -186,7 +201,7 @@ impl Workflow {
             &step.route,
             step.body,
             None,
-            RequestMode::Json,
+            RequestMode::Json { query: step.query },
             cancel,
             authority,
         )
@@ -212,16 +227,31 @@ impl Workflow {
             .find(|route| route.id == route_id)
             .ok_or_else(|| PluginError::Denied("插件未声明这条网络路由".into()))?;
         self.require(&route.permission(), &route.name)?;
+        let mut endpoint = url::Url::parse(&route.endpoint).map_err(|_| bad_step())?;
         let (accept, timeout) = match mode {
-            RequestMode::Json => ("application/json", REQUEST_TIMEOUT),
+            RequestMode::Json { query } => {
+                // 不解析插件提供的 URL 片段。名称和值分别编码，不能插入路径、参数或片段。
+                if let Some(params) = query.filter(|p| !p.is_empty()) {
+                    let mut pairs = endpoint.query_pairs_mut();
+                    for (key, value) in params {
+                        if !route.query_keys.contains(&key) {
+                            return Err(PluginError::Denied(
+                                "插件请求了路由未声明的查询参数".into(),
+                            ));
+                        }
+                        pairs.append_pair(&key, value.as_str().ok_or_else(bad_step)?);
+                    }
+                }
+                ("application/json", REQUEST_TIMEOUT)
+            }
             RequestMode::Transfer { binary: false } => ("application/json", TRANSFER_TIMEOUT),
             RequestMode::Transfer { binary: true } => ("*/*", TRANSFER_TIMEOUT),
         };
         let client = build_client(&route.endpoint, Some(REQUEST_TIMEOUT))?;
         let mut request = match (route.method.as_str(), body, input) {
-            ("GET", None, None) => client.get(&route.endpoint),
+            ("GET", None, None) => client.get(endpoint),
             ("POST", Some(body), None) => client
-                .post(&route.endpoint)
+                .post(endpoint)
                 .header(CONTENT_TYPE, "application/json")
                 .body(body.get().to_owned()),
             ("POST", None, Some(input)) => {
@@ -229,7 +259,7 @@ impl Workflow {
                 let work = input.clone();
                 let file = blocking(move || work.reopen()).await?;
                 client
-                    .post(&route.endpoint)
+                    .post(endpoint)
                     .header(CONTENT_TYPE, input.mime.as_str())
                     .header(CONTENT_LENGTH, input.size)
                     .body(tokio::fs::File::from_std(file))

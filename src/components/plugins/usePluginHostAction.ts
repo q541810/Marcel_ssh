@@ -1,14 +1,21 @@
 import { useContext, useLayoutEffect, useRef, useState } from 'react';
-import { checkPluginUiHost } from '@/lib/localPlugins';
+import { checkPluginUiHost, grantPluginUiOnce, releasePluginUi } from '@/lib/localPlugins';
 import { parseAppError } from '@/lib/errors';
 import { isLocalHostOperation, supportsHostOperationAt, type HostOperation, type PluginHost } from '@/lib/pluginHost';
 import type { UiRegistration } from '@/lib/pluginUi';
 import { emptyUiContext, ownPluginPage } from '@/lib/pluginUiRegistry';
 import { HostPrompts, PluginUiRuntime } from './pluginUiRuntime';
+import { useHostConsent } from './hostConsent';
 
 // 只显示会实际提交的参数。读消息、引用、取文件信息等操作不能由插件伪造预览。
 const withInput = new Set<HostOperation>([
   'draft.insert', 'draft.replace', 'chat.send', 'model.ask', 'memory.search', 'memory.add',
+  'files.mkdir', 'files.rename',
+]);
+
+const terminalReview = new Set<HostOperation>(['terminal.insert', 'terminal.execute', 'terminal.inspect']);
+const preflight = new Set<HostOperation>([
+  'model.ask', 'memory.search', 'memory.add', 'files.list', 'files.mkdir', 'files.rename',
 ]);
 
 function menuOptions(input: string) {
@@ -32,6 +39,7 @@ function menuOptions(input: string) {
 
 export interface HostButtons {
   unavailable: (operation: HostOperation) => string | undefined;
+  revoke?: (operation: HostOperation) => (() => void) | undefined;
   run: (operation: HostOperation, input: string, complete: (result: string) => void) => void;
 }
 
@@ -46,9 +54,13 @@ export function usePluginHostAction(
   const current = useRef<AbortController | null>(null);
   const [status, setStatus] = useState<Status>();
   const [feedback, setFeedback] = useState('');
-  const lifetime = entry.hostOperations?.length ? host?.signal : undefined;
+  const lifetime = entry.hostOperations?.length || entry.requestableOperations?.length ? host?.signal : undefined;
+  const consent = useHostConsent(entry, lifetime);
 
   useLayoutEffect(() => {
+    // 工作区标签隐藏时仍保留组件。旧调用的 finally 不再拥有状态，新目标主动复位。
+    setStatus(undefined);
+    setFeedback('');
     if (!active) return;
     const stop = () => current.current?.abort();
     lifetime?.addEventListener('abort', stop);
@@ -62,7 +74,8 @@ export function usePluginHostAction(
 
   function unavailable(operation: HostOperation) {
     if (!supportsHostOperationAt(entry.contribution.slot, operation)) return '当前位置不可用';
-    if (!entry.hostOperations?.includes(operation)) return '请在本机插件中授权';
+    if (!entry.hostOperations?.includes(operation) &&
+        !entry.requestableOperations?.includes(operation)) return '请在本机插件中授权';
     if (lifetime?.aborted) return '请从原位置重新打开';
     if (isLocalHostOperation(operation)) return;
     if (!host?.actions[operation]) return '当前位置不可用';
@@ -75,6 +88,10 @@ export function usePluginHostAction(
     current.current = controller;
     setFeedback('');
     clear();
+    let grant: { permit: string; scope: string } | undefined;
+    let session: AbortSignal | undefined;
+    let submitted = false;
+    const stop = () => controller.abort();
     try {
       const source = isLocalHostOperation(operation) ? undefined : host;
       const guard = source?.guard?.(operation);
@@ -87,7 +104,7 @@ export function usePluginHostAction(
       }
       async function authorize() {
         checkActive();
-        await checkPluginUiHost(entry, operation);
+        await checkPluginUiHost(entry, operation, grant);
       }
       async function verify() {
         await authorize();
@@ -95,14 +112,41 @@ export function usePluginHostAction(
         guard?.();
       }
 
-      // 菜单选项只能返回一个值，不能携带下一步动作。终端两项有专用的编辑、风险和审批流程。
+      // 菜单选项只能返回一个值，不能携带下一步动作。终端有专用的编辑、风险和审批流程。
       const menu = operation === 'ui.menu';
+      // 查看模型目录和任务数字可以按会话确认。涉及内容、写入或费用的操作仍须逐次核对。
+      const simple = operation === 'task.status' || operation === 'model.list';
+      const separate = !source || terminalReview.has(operation) || preflight.has(operation);
+      let approved = false;
+      if (!entry.hostOperations?.includes(operation)) {
+        session = consent.get(operation);
+        if (!session) {
+          setStatus('confirming');
+          const answer = await prompts.ask({
+            entry, operation, target, input: !source && !menu ? input : separate ? '' : preview,
+            grant: { remember: !!lifetime, permissionOnly: separate && (menu || !!source) },
+          }, signal);
+          checkActive();
+          if (answer !== 'once' && answer !== 'session') return;
+          guard?.();
+          if (answer === 'session') session = consent.change(operation, true);
+          approved = !separate;
+        } else approved = simple;
+        session?.addEventListener('abort', stop, { once: true });
+        const scope = host?.scopeId || host?.key || 'local';
+        setStatus('running');
+        const permit = await grantPluginUiOnce(entry, operation, scope);
+        if (!permit) throw new Error('未能确认本次授权，请重试。');
+        grant = { permit, scope };
+        checkActive();
+        guard?.();
+      }
       if (source?.prepare) setStatus('running');
-      const prepared = source?.prepare ? await source.prepare(operation, signal, entry) : undefined;
+      const prepared = await source?.prepare?.(operation, signal, entry, grant?.permit, input);
       checkActive();
       let answer: string | undefined;
-      if (operation !== 'ui.open' && operation !== 'ui.notify' &&
-          operation !== 'terminal.insert' && operation !== 'terminal.execute') {
+      if (!approved && operation !== 'ui.open' && operation !== 'ui.notify' &&
+          !terminalReview.has(operation)) {
         setStatus('confirming');
         answer = await prompts.ask({
           entry, operation, input: preview,
@@ -128,7 +172,8 @@ export function usePluginHostAction(
       } else {
         const action = prepared?.perform ?? source?.actions[operation];
         if (!action) throw new Error('当前位置不可用。');
-        const result = action({ input, signal, entry, verify });
+        submitted = true;
+        const result = action({ input, signal, entry, verify, ...(grant && { permit: grant.permit }) });
         if (typeof result === 'string') {
           checkActive();
           complete(result);
@@ -144,10 +189,14 @@ export function usePluginHostAction(
       if (current.current !== controller) return;
       const { kind, message } = parseAppError(error);
       if (kind === 'PluginConflict') conflict();
-      else if (operation === 'terminal.execute' && signal.aborted) {
+      else if ((operation === 'terminal.execute' || operation === 'terminal.inspect') && signal.aborted) {
         setFeedback('已停止等待。如果命令已经执行，远端进程可能继续运行。');
+      } else if (submitted && (operation === 'files.mkdir' || operation === 'files.rename') && signal.aborted) {
+        setFeedback('已停止等待，已发送的操作可能已生效，请刷新目录核对。');
       } else setFeedback(signal.aborted || kind === 'Cancelled' ? '已取消' : message);
     } finally {
+      session?.removeEventListener('abort', stop);
+      if (grant) void releasePluginUi(grant.permit).catch(() => { /* 已消费或超时的授权不能重用 */ });
       if (current.current === controller) {
         current.current = null;
         setStatus(undefined);
@@ -163,6 +212,7 @@ export function usePluginHostAction(
   }
 
   return {
+    revoke: (op: HostOperation) => consent.get(op) ? () => { consent.change(op, false); } : undefined,
     run, unavailable, cancel, feedback, clear: () => setFeedback(''),
     busy: !!status, confirming: status === 'confirming', cancelling: status === 'cancelling',
   };

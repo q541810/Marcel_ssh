@@ -7,10 +7,11 @@ import {
   STORAGE_LOCAL,
   type InstalledPlugin,
   type PluginManifest,
-  type PluginModelProvider,
   type ServiceRoute,
 } from '@/lib/localPlugins';
 import { hasExchange } from '@/lib/pluginExchange';
+import { modelProviderTarget, type ModelTarget } from '@/lib/useModelPlugins';
+import { PluginQueryDisclosure } from '@/components/plugins/PluginQueryDisclosure';
 
 /** 地址来自已校验的清单。窄屏优先在域名后换行，保留可完整选取的原文。 */
 export function ModelEndpoint({ endpoint }: { endpoint: string }) {
@@ -27,8 +28,30 @@ export function RouteDisclosure({ route }: { route: ServiceRoute }) {
     <div className="text-meta text-fg-secondary">
       <p>{route.method} · {route.useAccount ? '使用当前账号' : '不附加账号凭据'}</p>
       <ModelEndpoint endpoint={route.endpoint} />
+      <PluginQueryDisclosure queryKeys={route.queryKeys} />
     </div>
   );
+}
+
+/** 替换和回退都按原供应商标识对比。新地址和凭据方式由下方权限区逐项说明。 */
+export function PluginModelChanges({ previous, next }: { previous: PluginManifest; next: PluginManifest }) {
+  const ids = previous.services?.modelProviders?.map(({ id }) => id) ?? [];
+  return [undefined, ...ids].map((id) => {
+    const before = modelProviderTarget(previous, id);
+    const after = modelProviderTarget(next, id);
+    if (!before || (before.endpoint === after?.endpoint && before.auth === after.auth)) return null;
+    const name = previous.services?.modelProviders?.find((provider) => provider.id === id)?.name;
+    const subject = id ? <>模型供应商「<bdi>{name}</bdi>」<bdi>（{id}）</bdi></>
+      : next.services?.modelProviders?.length ? '默认模型服务' : '模型服务';
+    return (
+      <p key={id ?? ''}>
+        {!after ? <>此版本不再提供{subject}。原地址为</>
+          : before.endpoint !== after.endpoint ? <>{subject}的请求地址将更改，原地址为</>
+            : <>{subject}的凭据使用方式将更改，请核对下方权限。</>}
+        <ModelEndpoint endpoint={before.endpoint} />
+      </p>
+    );
+  });
 }
 
 function originOf(endpoint: string) {
@@ -52,8 +75,14 @@ export function PluginAccountDisclosure({ manifest, grants }: {
   const targets = (grants ? grantedRoutes(manifest, grants) : services.routes)
     .filter((route) => route.useAccount);
   const model = manifest.modelProvider?.auth === 'account' ? manifest.modelProvider.endpoint : null;
-  const endpoints = [...new Set([...(model ? [model] : []), ...targets.map(({ endpoint }) => endpoint)])];
-  const origins = new Set(endpoints.map(originOf));
+  const endpoints = new Map<string, Set<string>>();
+  if (model) endpoints.set(model, new Set());
+  for (const { endpoint, queryKeys } of targets) {
+    const names = endpoints.get(endpoint) ?? new Set<string>();
+    for (const key of queryKeys ?? []) names.add(key);
+    endpoints.set(endpoint, names);
+  }
+  const origins = new Set([...endpoints.keys()].map(originOf));
   const loginOrigin = oauth && originOf(oauth.authorizationEndpoint);
   if (loginOrigin) origins.add(loginOrigin);
   return (
@@ -86,12 +115,17 @@ export function PluginAccountDisclosure({ manifest, grants }: {
         插件无法直接读取凭据。
       </p>
       {grants ? (
-        endpoints.length > 0 ? (
+        endpoints.size > 0 ? (
           <div className="space-y-1">
             <p>当前账号的{oauth ? '访问令牌' : '密钥'}可发送到以下地址</p>
-            {endpoints.map((endpoint) => <ModelEndpoint key={endpoint} endpoint={endpoint} />)}
+            {[...endpoints].map(([endpoint, keys]) => (
+              <div key={endpoint}>
+                <ModelEndpoint endpoint={endpoint} />
+                <PluginQueryDisclosure queryKeys={[...keys]} />
+              </div>
+            ))}
           </div>
-        ) : <p>当前没有允许使用账号的地址。保存权限后需要重新添加账号。</p>
+        ) : <p>当前没有允许使用账号的地址。可在「管理」中授权需要使用账号的服务。</p>
       ) : (
         <p>标有「使用当前账号」的服务获准后可接收此凭据。</p>
       )}
@@ -103,10 +137,14 @@ export function PluginAccountDisclosure({ manifest, grants }: {
 }
 
 /** 手动操作和渠道配置共用，避免把可联网、可持久存储的操作描述成单纯的本机处理。 */
-export function PluginAccessSummary({ plugin, model = false }: { plugin: InstalledPlugin; model?: boolean }) {
+export function PluginAccessSummary({ plugin, model = false, modelRouteId }: {
+  plugin: InstalledPlugin;
+  model?: boolean;
+  modelRouteId?: string;
+}) {
   const { manifest, grants } = plugin;
   if (!manifest.services) return null;
-  const routes = grantedRoutes(manifest, grants);
+  const routes = grantedRoutes(manifest, grants).filter(({ id }) => id !== modelRouteId);
   const account = activePluginAccount(plugin);
   const exchange = hasExchange(manifest.services);
   const canForward = manifest.services.requires?.some(({ id }) => grants.includes('require:' + id)) ||
@@ -137,7 +175,7 @@ export function PluginAccessSummary({ plugin, model = false }: { plugin: Install
 
 /** 安装、回退、管理和绑定模型渠道时，同步说明将发送的数据和确切目的地。 */
 export function PluginModelDisclosure({ provider, hasModelKey, plugin }: {
-  provider: PluginModelProvider;
+  provider: ModelTarget;
   hasModelKey?: boolean;
   plugin?: InstalledPlugin;
 }) {
@@ -150,8 +188,9 @@ export function PluginModelDisclosure({ provider, hasModelKey, plugin }: {
         Marcel 将转换后的请求发往
         <ModelEndpoint endpoint={provider.endpoint} />
       </p>
+      <PluginQueryDisclosure queryKeys={provider.route?.queryKeys} />
       <p>
-        {provider.auth === 'none' ? 'Marcel 不会附加密钥。' : provider.auth === 'account' ? (
+        {provider.auth === 'none' ? 'Marcel 不会附加密钥或账号凭据。' : provider.auth === 'account' ? (
           '使用当前账号。Marcel 会向此地址发送该账号的凭据。'
         ) : (
           <>
@@ -161,7 +200,7 @@ export function PluginModelDisclosure({ provider, hasModelKey, plugin }: {
           </>
         )}
       </p>
-      {plugin && <PluginAccessSummary plugin={plugin} model />}
+      {plugin && <PluginAccessSummary plugin={plugin} model modelRouteId={provider.route?.id} />}
     </div>
   );
 }

@@ -25,6 +25,7 @@ pub(crate) use connect_config::{
 };
 
 pub mod connection {
+    pub(crate) use super::manager::Activity;
     pub use super::manager::{ConnectionConfig, SessionInfo, SshManager, SshStatus};
     pub use super::session::SshConnection;
 }

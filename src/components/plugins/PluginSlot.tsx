@@ -67,7 +67,8 @@ function Surface({ entry, context, parents, host, node, page, active = true, con
   const runtime = useContext(PluginUiRuntime);
   const c = entry.contribution;
   // 有宿主操作的表单可能含用户刚授权读取的内容，不能留在虚拟列表缓存里。
-  const cacheKey = entry.hostOperations?.length ? undefined : [...parents, entry].map(uiToken).join('/');
+  const cacheKey = entry.hostOperations?.length || entry.requestableOperations?.length
+    ? undefined : [...parents, entry].map(uiToken).join('/');
   const [{ output, resultVersion, operation }, setResult] =
     useMessagePluginState<ViewResult>(cacheKey, 'output', { output: '', resultVersion: 0 });
   const [conflict, setConflict] = useState(false);
@@ -206,6 +207,7 @@ function MountedSlot({ name, entries, sourceText, host, children, className, as:
   }
   const modelLabel = name === 'agent.model.label';
   const file = name === 'files.preview';
+  const embedded = name === 'app.sidebar.inline' || name === 'settings.inline';
   return (
     <Group className={file ? fill + ' ' + (className ?? '') : className}>
       {replacement && !modelLabel && (
@@ -217,9 +219,24 @@ function MountedSlot({ name, entries, sourceText, host, children, className, as:
         </button>
       )}
       {tree}
-      {additions.map((item) => (
-        <Inline key={uiToken(item)} entry={item} context={item.context} parents={noParents} host={host} />
-      ))}
+      {additions.map((item) => {
+        const view = <Inline key={uiToken(item)} entry={item} context={item.context} parents={noParents} host={host} />;
+        if (!embedded) return view;
+        // 设置项和侧栏都是宿主常用操作所在的位置。来源由宿主固定绘制，不取插件表单的文案。
+        return (
+          <section key={uiToken(item)} aria-label={`${item.label} · ${item.pluginName}`}
+            className="min-w-0 overflow-hidden py-3 text-body text-fg wrap-anywhere">
+            <h3 className="mb-2 flex items-start gap-1.5 text-meta font-medium text-fg-secondary">
+              <Puzzle size={14} aria-hidden className="mt-0.5 shrink-0" />
+              <span className="min-w-0">
+                <bdi>{item.label}</bdi> · <bdi>{item.pluginName}</bdi>
+                <bdi className="block text-caption font-normal text-fg-tertiary">{item.pluginId}</bdi>
+              </span>
+            </h3>
+            {view}
+          </section>
+        );
+      })}
     </Group>
   );
 }

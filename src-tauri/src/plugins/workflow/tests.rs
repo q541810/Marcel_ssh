@@ -103,6 +103,11 @@ fn only_one_named_operation_is_accepted_and_routes_cannot_rewrite_the_request() 
         r#"{"route":"public","method":"POST"}"#,
         r#"{"route":"public","useAccount":true}"#,
         r#"{"route":"public","body":null,"body":{}}"#,
+        r#"{"route":"public","query":null}"#,
+        r#"{"route":"public","query":[]}"#,
+        r#"{"route":"public","query":{"q":false}}"#,
+        r#"{"route":"public","query":{"q":"a","q":"b"}}"#,
+        r#"{"route":"public","query":{"q":"a","q":{}}}"#,
     ] {
         assert!(object::<http::Http>(bad).is_err(), "{bad}");
     }
@@ -376,6 +381,114 @@ async fn step_budget_accepts_the_last_result_but_stops_a_repeating_guest() {
     let item = install(&manager, url, &outputs, &[STORAGE_LOCAL]).await;
     assert_eq!(run(&manager, &item).await.unwrap(), "完成🎉");
     assert_eq!(manager.counts(), (0, 0));
+}
+
+#[tokio::test]
+async fn service_query_values_are_encoded_once_and_never_rewrite_the_declared_route() {
+    use axum::http::Uri;
+    use std::collections::HashMap;
+    let dir = tempfile::tempdir().unwrap();
+    let manager = PluginManager::new(dir.path());
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}/public", listener.local_addr().unwrap());
+    let (tx, mut received) = tokio::sync::mpsc::unbounded_channel();
+    let router = Router::new().route(
+        "/public",
+        get(move |uri: Uri| async move {
+            let query: HashMap<String, String> =
+                url::form_urlencoded::parse(uri.query().unwrap_or_default().as_bytes())
+                    .into_owned()
+                    .collect();
+            tx.send(query).unwrap();
+            axum::Json(json!({"ok":true}))
+        }),
+    );
+    let service = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let step = json!({"http":{"route":"public","query":{
+        "cursor":"a&other=2?token=3#frag", "词":"中文 + /../%20 🦀"
+    }}});
+    let bytes = bundle_with(ID, "1.0.0", &script(&[&step.to_string(), RESULT]), |m| {
+        m["permissions"] = json!({"required":[],"optional":["network:public"]});
+        m["services"] = json!({"routes":[{
+            "id":"public","name":"检索","endpoint":endpoint,"method":"GET","queryKeys":["cursor","词"]
+        }]});
+    });
+    let item =
+        crate::plugins::tests::install_with_grants(&manager, &bytes, vec!["network:public".into()])
+            .await
+            .unwrap();
+    let workflow = Workflow::new(manager.registry.clone(), &item).unwrap();
+    let (_keep, rx) = watch::channel(false);
+    let bad = r#"{"route":"public","query":{"private":"value"}}"#;
+    assert!(matches!(
+        workflow.http(object(bad).unwrap(), &rx, None).await,
+        Err(PluginError::Denied(_))
+    ));
+    assert_eq!(run(&manager, &item).await.unwrap(), "完成🎉");
+    let sent = received.try_recv().unwrap();
+    assert_eq!(sent.len(), 2);
+    assert_eq!(sent["cursor"], "a&other=2?token=3#frag");
+    assert_eq!(sent["词"], "中文 + /../%20 🦀");
+    assert!(received.try_recv().is_err());
+    service.abort();
+}
+
+#[tokio::test]
+async fn an_independent_window_revoking_permission_prevents_the_next_http_step() {
+    let dir = tempfile::tempdir().unwrap();
+    let first = PluginManager::new(dir.path());
+    let second = PluginManager::new(dir.path());
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let item = install(
+        &first,
+        &base,
+        &[PUBLIC, PUBLIC, RESULT],
+        &["network:public"],
+    )
+    .await;
+    let (sent, mut requests) = tokio::sync::mpsc::unbounded_channel();
+    let release = Arc::new(tokio::sync::Notify::new());
+    let wait = release.clone();
+    let router = Router::new().route(
+        "/public",
+        get(move || {
+            let wait = wait.clone();
+            let sent = sent.clone();
+            async move {
+                sent.send(()).unwrap();
+                wait.notified().await;
+                axum::Json(json!({"ok": true}))
+            }
+        }),
+    );
+    let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let revision = item.revision.clone();
+    let task = tokio::spawn(async move { run(&first, &item).await });
+    timeout(Duration::from_secs(5), requests.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    second
+        .change(
+            ID.into(),
+            revision,
+            Change::Permissions,
+            vec!["account.use".into(), "model.provider".into()],
+            "revoke".into(),
+        )
+        .await
+        .unwrap();
+    release.notify_one();
+    assert!(matches!(
+        timeout(Duration::from_secs(5), task)
+            .await
+            .unwrap()
+            .unwrap(),
+        Err(PluginError::Conflict)
+    ));
+    assert!(requests.try_recv().is_err());
+    server.abort();
 }
 
 #[tokio::test]

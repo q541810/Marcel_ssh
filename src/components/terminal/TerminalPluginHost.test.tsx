@@ -64,10 +64,11 @@ beforeEach(() => {
     if (name === 'plugin_terminal_prepare') {
       if (args.request.command === 'blocked') throw { kind: 'Other', message: '命令已被规则拒绝' };
       const pending = new Promise<string>((resolve, fail) => { settle = resolve; reject = fail; });
-      queueMicrotask(() => args.review.onmessage(review));
+      queueMicrotask(() => args.review.onmessage({ ...review, fields: args.request.fields }));
       return pending;
     }
-    if (name === 'plugin_terminal_execute') return settle?.('命令执行成功');
+    if (name === 'plugin_terminal_execute') return settle?.(data[0]?.hostOperations?.includes('terminal.inspect')
+      ? '{"exitCode":0,"values":{"load":0.75}}' : '命令执行成功');
     if (name === 'plugin_cancel') {
       reject?.({ kind: 'Cancelled', message: '已取消' });
       return true;
@@ -227,6 +228,27 @@ describe.each([false, true])('插件终端宿主操作 · mobile=%s', (mobile) =
     expect(container.textContent).toContain('命令已被规则拒绝');
     expect(dialog()).toBeNull();
     expect(calls('plugin_terminal_execute')).toHaveLength(0);
+  });
+
+  it.each([true, false])('先逐次批准命令，完成后单独核对数值，分享=%s', async (share) => {
+    await open('terminal.inspect', mobile, JSON.stringify({ command: 'read-metrics', fields: ['load'] }));
+    expect(calls('plugin_terminal_prepare')[0][1].request).toMatchObject({ command: 'read-metrics', fields: ['load'] });
+    expect(dialog().textContent).toContain('指标 load');
+    await act(async () => button('确认执行').click());
+    expect(dialog().textContent).toContain('0.75');
+    expect(container.textContent).not.toContain('0.75');
+    await act(async () => button(share ? '分享指标' : '取消').click());
+    if (share) expect(container.textContent).toContain('0.75');
+    else {
+      expect(container.textContent).not.toContain('0.75');
+      expect(container.textContent).toContain('未分享指标');
+    }
+  });
+
+  it('空指标或隐藏字符不能降级成普通命令', async () => {
+    await open('terminal.inspect', mobile, '{"command":"noop","fields":[]}');
+    expect(calls('plugin_terminal_prepare')).toHaveLength(0);
+    expect(dialog()).toBeNull();
   });
 
   it('确认后等待授权复核时切换机器，不提交已过期的确认号', async () => {

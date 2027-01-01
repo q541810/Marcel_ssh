@@ -119,6 +119,7 @@ pub(super) async fn execute_tool_batches(
     local_side: bool,
     agent_settings_snapshot: &std::sync::Arc<AgentModeSettings>,
     tool_calls: &[ToolCall],
+    mut workflow: Option<&mut Vec<crate::agent::hooks::workflow::ToolStatus>>,
 ) -> bool {
     let env = RoundEnv {
         state,
@@ -165,6 +166,20 @@ pub(super) async fn execute_tool_batches(
     all_results.sort_by_key(|r| r.index);
 
     for mut res in all_results {
+        if let Some(summary) = workflow.as_mut() {
+            let item = &res.persisted;
+            let known = registry.get(&item.name).is_some();
+            summary.push(crate::agent::hooks::workflow::ToolStatus {
+                tool: if known {
+                    item.name.clone()
+                } else {
+                    "unknown".into()
+                },
+                success: item.success,
+                blocked: item.blocked || !known,
+                timed_out: item.was_timeout,
+            });
+        }
         let tool_result_json = serde_json::to_string(&res.persisted).ok();
         if let Some(db_id) = persister.save_tool_msg(&res.tool_msg, tool_result_json.as_deref()) {
             res.tool_msg.db_id = Some(db_id.clone());

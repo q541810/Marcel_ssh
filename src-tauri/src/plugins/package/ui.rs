@@ -23,6 +23,8 @@ struct Slot {
     kind: String,
     keyed: bool,
     #[serde(default)]
+    since: Option<String>,
+    #[serde(default)]
     targets: Vec<String>,
 }
 
@@ -34,6 +36,8 @@ static SLOTS: LazyLock<HashMap<String, Slot>> = LazyLock::new(|| {
 #[derive(Deserialize)]
 struct HostOperation {
     target: String,
+    #[serde(default)]
+    since: Option<String>,
 }
 
 static HOST_OPERATIONS: LazyLock<HashMap<String, HostOperation>> = LazyLock::new(|| {
@@ -219,6 +223,9 @@ impl UiContribution {
             }
         };
         let mode = self.mode.as_deref().unwrap_or("add");
+        if self.slot == "app.workspace.tab" && self.presentation.is_some() {
+            return Err(invalid("工作区标签使用固定展示方式，请省略 presentation"));
+        }
         if !matches!(
             (kind, mode),
             ("entry" | "list", "add") | ("label" | "content", "wrap" | "replace")
@@ -306,6 +313,19 @@ impl UiWebPage {
 }
 
 impl Manifest {
+    pub(super) fn needs_ui_26(&self) -> bool {
+        self.ui.iter().any(|entry| {
+            SLOTS
+                .get(&entry.slot)
+                .is_some_and(|s| s.since.as_deref() == Some("2.6"))
+                || entry.host_operations().any(|op| {
+                    HOST_OPERATIONS
+                        .get(op)
+                        .is_some_and(|s| s.since.as_deref() == Some("2.6"))
+                })
+        })
+    }
+
     pub(super) fn has_host_operations(&self) -> bool {
         self.ui
             .iter()

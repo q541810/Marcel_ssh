@@ -13,14 +13,15 @@ use crate::data::DataSourceId;
 use super::execution::Ticket;
 use super::package::{self, Package, Permissions};
 use super::{
-    accounts, artifacts, bindings, storage, Change, HookEvent, Installed, Manifest, PluginError,
-    Result, MAX_PACKAGE_BYTES,
+    accounts, artifacts, bindings, storage, HookEvent, Installed, Manifest, PluginError, Result,
+    MAX_PACKAGE_BYTES,
 };
 
 pub(super) struct Registry {
     path: PathBuf,
     credentials_lock: PathBuf,
     db: Mutex<Option<Connection>>,
+    pub(super) automations: super::automation::Signals,
     /// 保存新密钥与清理孤立修订互斥，不占用数据库锁等系统密钥链。
     key_changes: Mutex<()>,
     pub(super) refreshes: accounts::Refreshes,
@@ -31,7 +32,16 @@ pub(super) enum Update<'a> {
         package: &'a Package,
         archive: &'a [u8],
     },
-    Change(Change),
+    Enable {
+        repair: bool,
+    },
+    Disable,
+    Rollback,
+    Remove,
+    Permissions {
+        previous: &'a Installed,
+        next: Uuid,
+    },
     /// 只有新修订号进入插件库，明文由凭据层在提交前写入专属槽位。
     ModelKey(Uuid),
 }
@@ -80,6 +90,7 @@ impl Registry {
             path: DataSourceId::PluginRegistry.path(base),
             credentials_lock: DataSourceId::PluginCredentialsLock.path(base),
             db: Mutex::new(None),
+            automations: Default::default(),
             key_changes: Mutex::new(()),
             refreshes: Default::default(),
         }
@@ -210,6 +221,7 @@ impl Registry {
         Vec<Installed>,
         Vec<super::ProviderBinding>,
         super::exchange::ExchangeSnapshot,
+        bool,
     )> {
         self.with_db(|db| {
             let tx = db.transaction()?;
@@ -269,12 +281,13 @@ impl Registry {
                 }
                 available.push(item);
             }
+            let selected = profile.is_some();
             let bindings = match profile {
                 Some(profile) => profile.bindings,
                 None => super::profiles::global_bindings(&tx, conversation_id, &available)?,
             };
             tx.commit()?;
-            Ok((available, bindings, exchange))
+            Ok((available, bindings, exchange, selected))
         })
     }
 
@@ -307,6 +320,29 @@ impl Registry {
             }
             tx.commit()?;
             Ok(entries)
+        })
+    }
+
+    /// 只为已授权自动化读声明。没有装过插件的设备不建库，也不触发密钥清理。
+    /// 运行时按修订重新查权限、设置、账号和包内容。
+    pub(super) fn automation_snapshot(&self) -> Result<Vec<Installed>> {
+        if !self.path.try_exists().map_err(|_| PluginError::Storage)? {
+            return Ok(Vec::new());
+        }
+        self.with_db(|db| {
+            let mut stmt = db.prepare(&format!(
+                r#"{SUMMARY} WHERE enabled=1 AND instr(grants, '"automation:')>0 ORDER BY id"#
+            ))?;
+            let mut rows = stmt.query([])?;
+            let mut items = Vec::new();
+            while let Some(row) = rows.next()? {
+                if let Ok(item) = summary(row) {
+                    if item.problem.is_none() {
+                        items.push(item);
+                    }
+                }
+            }
+            Ok(items)
         })
     }
 
@@ -402,7 +438,7 @@ impl Registry {
         Ok(pkg)
     }
 
-    /// 先试启动、再在短事务内比较用户看到的 revision。失败时旧版、权限和运行中的
+    /// 安装或启用前先试启动。事务内比较用户看到的 revision。失败时旧版、权限和运行中的
     /// 会话保持不变。切换成功后先撤回旧版本的调用权，再允许其他线程读新版本。
     pub fn publish(
         &self,
@@ -422,8 +458,9 @@ impl Registry {
                 return Err(PluginError::Conflict);
             }
             let routes = super::profiles::MemoryRoutes::involving(&tx, id)?;
+            let preserve_accounts = matches!(update, Update::Permissions { .. });
             let revision = match &update {
-                Update::ModelKey(next) => next.to_string(),
+                Update::ModelKey(next) | Update::Permissions { next, .. } => next.to_string(),
                 _ => Uuid::new_v4().to_string(),
             };
             let permissions = encode(&grants)?;
@@ -457,27 +494,50 @@ impl Registry {
                         ],
                     )?
                 }
-                Update::Change(Change::Enable) => tx.execute(
-                    "UPDATE plugins SET revision=?2,enabled=1,grants=?3 WHERE id=?1",
-                    params![id, revision, permissions],
-                )?,
-                Update::Change(Change::Disable) => tx.execute(
+                Update::Permissions { previous, .. } => {
+                    // 只迁移同一份已启用的授权。服务选择、协作关系和组合仍由触发器
+                    // 解除，不能把新增权限自动带进原先由用户确认的数据流。
+                    check_permission_owner(&tx, id, previous)?;
+                    if previous.grants.iter().any(|key| key == super::ACCOUNT_USE)
+                        && grants.iter().any(|key| key == super::ACCOUNT_USE)
+                    {
+                        accounts::advance(&tx, id, &previous.revision, &revision)?;
+                    }
+                    tx.execute(
+                        "UPDATE plugins SET revision=?2,grants=?3 WHERE id=?1",
+                        params![id, revision, permissions],
+                    )?
+                }
+                Update::Enable { repair } => {
+                    // 只修复已确认的损坏记录，不能因并发变化把健康账号重置。
+                    let item = current(&tx, id)?.ok_or(PluginError::Conflict)?;
+                    if item.enabled != repair || item.needs_regrant != repair {
+                        return Err(PluginError::Conflict);
+                    }
+                    tx.execute(
+                        "UPDATE plugins SET revision=?2,enabled=1,grants=?3 WHERE id=?1",
+                        params![id, revision, permissions],
+                    )?
+                }
+                Update::Disable => tx.execute(
                     "UPDATE plugins SET revision=?2,enabled=0,grants='[]' WHERE id=?1",
                     params![id, revision],
                 )?,
-                Update::Change(Change::Rollback) => tx.execute(
+                Update::Rollback => tx.execute(
                     "UPDATE plugins SET revision=?2,enabled=1,grants=?3,
                         digest=previous_digest, manifest=previous_manifest, archive=previous_archive,
                         previous_digest=digest, previous_manifest=manifest, previous_archive=archive
                      WHERE id=?1 AND previous_archive IS NOT NULL",
                     params![id, revision, permissions],
                 )?,
-                Update::Change(Change::Remove) => tx.execute("DELETE FROM plugins WHERE id=?1", [id])?,
+                Update::Remove => tx.execute("DELETE FROM plugins WHERE id=?1", [id])?,
             };
             if count != 1 {
                 return Err(PluginError::Conflict);
             }
-            accounts::revoke(&tx, id)?;
+            if !preserve_accounts {
+                accounts::revoke(&tx, id)?;
+            }
             let installed = read_current(&tx, id, true)?;
             let changed = routes.map(|before| before.finish(&tx)).transpose()?;
             ticket.before_commit()?;
@@ -488,6 +548,7 @@ impl Registry {
             if let Some(rev) = expected {
                 ticket.invalidate(id, rev);
             }
+            self.automations.changed();
             Ok(installed)
         })?;
         self.retry_key_cleanup();
@@ -546,9 +607,37 @@ impl Registry {
                 changed.cancel(&ticket);
             }
             ticket.invalidate(id, revision);
+            self.automations.changed();
             Ok(installed)
         })
     }
+}
+
+/// 改权时只接受仍在正常使用的原包。凭据迁移前和发布时都在事务中复核，
+/// 即使授权记录恰好损坏，也不能误入会撤销原账号的修复流程。
+pub(super) fn check_permission_owner(
+    db: &Connection,
+    id: &str,
+    previous: &Installed,
+) -> Result<()> {
+    let item = current(db, id)?.ok_or(PluginError::Conflict)?;
+    if !item.enabled
+        || item.problem.is_some()
+        || item.needs_regrant
+        || item.revision != previous.revision
+        || item.digest != previous.digest
+        || item.manifest != previous.manifest
+        || item.grants != previous.grants
+        || item.has_model_key != previous.has_model_key
+    {
+        return Err(PluginError::Conflict);
+    }
+    if !ui_archive_matches(db, &item)? {
+        return Err(PluginError::Invalid(
+            "本机插件包与安装记录不符，请重新导入".into(),
+        ));
+    }
+    Ok(())
 }
 
 /// 界面声明可能包含脚本。仅检查库内清单的结构不足以确认它来自已安装的包。
@@ -658,7 +747,13 @@ fn blocking_hook(grants: &[String]) -> Option<&'static str> {
             HookEvent::UserMessage => "用户消息检查",
             HookEvent::BeforeModel => "模型请求前的检查",
             HookEvent::BeforeTool => "工具执行前的检查",
-            HookEvent::AfterTool | HookEvent::TaskFinished | HookEvent::ConversationEnd => continue,
+            // 只在选定组合运行的检查由 profiles::resolve 核对，不影响其他对话。
+            HookEvent::AfterTool
+            | HookEvent::TaskFinished
+            | HookEvent::ConversationEnd
+            | HookEvent::AgentMode
+            | HookEvent::AgentContext
+            | HookEvent::Workflow => continue,
         };
         if grants
             .iter()

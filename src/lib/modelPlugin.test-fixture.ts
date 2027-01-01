@@ -75,3 +75,24 @@ export function accountPlugin(id = 'local.demo', name = '账号示例'): Install
     },
   };
 }
+
+/** 同一插件除默认模型外还有独立的账号、免密和未授权供应商。 */
+export function multiModelPlugin(): InstalledPlugin {
+  const plugin = accountPlugin('local.multi', '多渠道');
+  const { manifest } = plugin;
+  const services = manifest.services!;
+  manifest.api = '^2.6';
+  services.modelProviders = [
+    { id: 'team', name: '团队', route: 'work', modelsOp: 5, requestOp: 6, eventOp: 7, streamFormat: 'ndjson' },
+    { id: 'public', name: '公共', route: 'free', modelsOp: 8, requestOp: 9, eventOp: 10, streamFormat: 'json' },
+    { id: 'paid', name: '付费', route: 'billing', modelsOp: 11, requestOp: 12, eventOp: 13 },
+  ];
+  services.routes.push(
+    { id: 'work', name: '团队模型', method: 'POST', useAccount: true, endpoint: 'https://work.example.com/chat' },
+    { id: 'free', name: '公共模型', method: 'POST', useAccount: false, endpoint: 'https://free.example.com/chat' },
+    { id: 'billing', name: '付费模型', method: 'POST', useAccount: true, endpoint: 'https://paid.example.com/chat' },
+  );
+  manifest.permissions.optional.push('network:work', 'network:free', 'network:billing');
+  plugin.grants = [...plugin.grants, 'network:work', 'network:free'];
+  return plugin;
+}

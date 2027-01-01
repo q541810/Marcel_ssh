@@ -29,8 +29,7 @@ pub struct ToolCall {
 
 /// token 估算的进程内 memo（`meter::estimate_message` 的首算结果存在这里，
 /// 后续每轮的全量估算退化为求和）。`usize::MAX` = 未算。**消息内容被原地改写
-/// 时必须回 MAX**（唯一的改写点是 `pruner::prune_messages`，经
-/// `meter::invalidate_estimate` 重置）。跳过序列化：绝不进请求体、不落库。
+/// 时必须经 `meter::invalidate_estimate` 重置**。跳过序列化：绝不进请求体、不落库。
 #[derive(Debug)]
 pub struct TokenMemo(pub std::sync::atomic::AtomicUsize);
 

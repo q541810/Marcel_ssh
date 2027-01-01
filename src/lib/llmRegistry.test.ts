@@ -23,12 +23,13 @@ import {
   isPluginAddress,
   isPluginChannel,
   modelOptionsByChannel,
+  pluginChannelBinding,
   pluginChannelId,
   pluginChannelUrl,
 } from './llmRegistry';
 import type { ChannelConfig, LlmRegistry, ModelEntry } from './types';
-import { modelPlugin } from './modelPlugin.test-fixture';
-import { pluginChannelStatus } from './useModelPlugins';
+import { modelPlugin, multiModelPlugin } from './modelPlugin.test-fixture';
+import { modelPluginOptions, pluginChannelStatus } from './useModelPlugins';
 
 function regWithTwoModels(): LlmRegistry {
   const r = emptyRegistry();
@@ -124,6 +125,133 @@ describe('本机模型插件跨端绑定', () => {
     }
     expect(isPluginAddress('https://marcel-plugin.invalid.example.com/a')).toBe(false);
     expect(isPluginAddress('https://example.com/marcel-plugin.invalid')).toBe(false);
+  });
+
+  it('2.5 接受单段地址，按完整标识查找时不会把供应商渠道投到默认模型', () => {
+    // 固定复现 2.5 的地址校验与精确查找，避免新版解析器同时改动使兼容性测试失效。
+    const legacyId = (url: string) => {
+      const prefix = 'https://marcel-plugin.invalid/';
+      const id = url.slice(prefix.length);
+      return url.startsWith(prefix) && /^[a-z](?:[a-z0-9._-]*[a-z0-9])?$/.test(id) ? id : null;
+    };
+    const installed = [modelPlugin()];
+    const url = pluginChannelUrl('local.demo', 'a-b_c.d1');
+    const id = 'marcel-model-v26-10-local.demo-a-b_c.d1';
+    expect(url).toBe('https://marcel-plugin.invalid/' + id);
+    expect(legacyId(url)).toBe(id);
+    expect(legacyId(baseUrl + '/providers/a-b_c.d1')).toBeNull();
+    expect(installed.find((p) => p.manifest.id === legacyId(baseUrl))).toBe(installed[0]);
+    expect(installed.find((p) => p.manifest.id === legacyId(url))).toBeUndefined();
+    expect(pluginChannelStatus({ ...channel, baseUrl: url }, { plugins: installed, error: null }).canList).toBe(false);
+    expect(pluginChannelId(url)).toBe(id);
+    expect(pluginChannelUrl(id)).toBe(url);
+    expect(pluginChannelBinding(url)).toEqual({ id, pluginId: 'local.demo', providerId: 'a-b_c.d1' });
+    expect(modelPluginOptions([modelPlugin(id)])).toEqual([]);
+  });
+
+  it('双方都有连字符时按标识长度区分，缺省插件保留原地址', () => {
+    for (const [pluginId, providerId] of [['a', 'b-c'], ['a-b', 'c'], ['local-demo', 'x-y']]) {
+      expect(pluginChannelBinding(pluginChannelUrl(pluginId, providerId))).toMatchObject({ pluginId, providerId });
+      expect(pluginChannelBinding(pluginChannelUrl(pluginId))).toEqual({ id: pluginId, pluginId, providerId: undefined });
+    }
+    expect(pluginChannelUrl('a', 'b-c')).not.toBe(pluginChannelUrl('a-b', 'c'));
+  });
+
+  it('本机仍有与编码标识同名的旧包时，阻止添加或使用冲突渠道，不影响其他供应商', () => {
+    const plugin = multiModelPlugin();
+    const id = 'marcel-model-v26-11-local.multi-team';
+    const oldPackage = { ...modelPlugin(id), enabled: false };
+    const target = { ...channel, baseUrl: pluginChannelUrl(id) };
+    for (const plugins of [[oldPackage, plugin], [plugin, oldPackage]]) {
+      expect(pluginChannelStatus(target, { plugins, error: null })).toMatchObject({
+        canList: false, issue: expect.stringContaining('旧插件标识冲突'),
+      });
+      expect(modelPluginOptions(plugins).map((entry) => entry.value)).toEqual([
+        'local.multi', 'marcel-model-v26-11-local.multi-public',
+      ]);
+    }
+  });
+
+  it('保留前缀拒绝畸形长度、非规范 ID、多段路径和重复编码，永不回落到默认模型', () => {
+    const nested = 'marcel-model-v26-1-a-b';
+    for (const id of [
+      'local.demo/providers/team', 'marcel-model-v26-', 'marcel-model-v26-1',
+      ...['x-a-b', '01-a-b', '0-a-b', '1.0-a-b', '-1-a-b', '1e0-a-b', '2-a-b',
+        '9007199254740993-a-b', '1-1-x', '1-a-1', '1-A-x', '1-a-', '1-a-b-', '1-a-b#c',
+        '1-a-b?x=y', '1-a-%62', '1-a-β', '1-a-b\n', '1-a-b/', '1-a-../b',
+      ].map((value) => 'marcel-model-v26-' + value),
+    ]) {
+      const url = pluginChannelUrl(id);
+      expect(isPluginAddress(url)).toBe(true);
+      expect(pluginChannelId(url)).toBeNull();
+      expect(pluginChannelStatus({ ...channel, baseUrl: url }, { plugins: [modelPlugin(id)], error: null }))
+        .toMatchObject({ canList: false, issue: '插件绑定无效，请重新添加渠道' });
+    }
+    expect(pluginChannelId(pluginChannelUrl('bad.', 'good'))).toBeNull();
+    expect(pluginChannelId(pluginChannelUrl('good', ''))).toBeNull();
+    expect(pluginChannelId(pluginChannelUrl(nested, 'good'))).toBeNull();
+    expect(pluginChannelId(pluginChannelUrl('good', nested))).toBeNull();
+  });
+
+  it('默认和额外供应商各自绑定，独立检查账号、联网和模型授权', () => {
+    const plugin = multiModelPlugin();
+    const status = (id?: string) => pluginChannelStatus(
+      { ...channel, baseUrl: pluginChannelUrl(plugin.manifest.id, id) }, { plugins: [plugin], error: null },
+    );
+    expect(modelPluginOptions([plugin]).map(({ value }) => value)).toEqual([
+      'local.multi', 'marcel-model-v26-11-local.multi-team', 'marcel-model-v26-11-local.multi-public',
+    ]);
+    expect(status()).toMatchObject({ canList: true, label: '多渠道', provider: plugin.manifest.modelProvider });
+    expect(status('team')).toMatchObject({
+      canList: true, label: '多渠道 · 团队', issue: null,
+      provider: { endpoint: 'https://work.example.com/chat', auth: 'account', route: { id: 'work' } },
+    });
+    expect(status('paid')).toMatchObject({ canList: false, issue: '此模型供应商尚未获得联网授权' });
+    expect(status('unknown')).toMatchObject({ canList: false, issue: '当前插件版本不提供此模型供应商' });
+    expect(status('unknown').provider).toBeUndefined();
+    plugin.services!.accounts[0].needsLogin = true;
+    expect(status('team')).toMatchObject({ canList: true, issue: expect.stringContaining('重新登录') });
+    expect(status('public')).toMatchObject({ canList: true, issue: null, provider: { auth: 'none' } });
+    plugin.manifest.modelProvider = null;
+    expect(status().canList).toBe(false);
+    expect(status('team').canList).toBe(true);
+    plugin.grants = plugin.grants.filter((id) => id !== 'account.use');
+    expect(status('team').canList).toBe(false);
+    plugin.grants = plugin.grants.filter((id) => id !== 'model.provider');
+    expect(modelPluginOptions([plugin])).toEqual([]);
+    expect(status('public')).toMatchObject({ canList: false, issue: '插件需要重新授权' });
+  });
+
+  it('迁移和换包后，原供应商缺失、路由失效或不兼容都不切到已授权的默认模型', () => {
+    const plugin = multiModelPlugin();
+    const target = { ...channel, baseUrl: pluginChannelUrl(plugin.manifest.id, 'team') };
+    const status = (patch: Partial<typeof plugin>) =>
+      pluginChannelStatus(target, { plugins: [{ ...plugin, ...patch }], error: null });
+    expect(pluginChannelStatus(target, { plugins: [], error: null })).toMatchObject({
+      canList: false, label: 'local.multi · team', issue: '本机未安装该插件',
+    });
+    expect(status({ enabled: false })).toMatchObject({ canList: false, issue: '插件已停用' });
+    expect(status({ problem: '版本不兼容' })).toMatchObject({ canList: false, issue: '版本不兼容' });
+    expect(status({ needsRegrant: true })).toMatchObject({ canList: false, issue: '插件需要重新授权' });
+    const services = plugin.manifest.services!;
+    services.modelProviders![0].route = 'models'; // 已授权的 GET 路由
+    expect(status({}).canList).toBe(false);
+    services.modelProviders![0].route = 'missing';
+    expect(status({}).canList).toBe(false);
+    services.modelProviders = [];
+    expect(status({}).provider).toBeUndefined();
+    expect(modelPluginOptions([plugin]).map(({ value }) => value)).toEqual(['local.multi']);
+  });
+
+  it('同名供应商使用标识区分，列表与当前所选渠道名称一致', () => {
+    const plugin = multiModelPlugin();
+    plugin.manifest.services!.modelProviders![1].name = '团队';
+    const options = modelPluginOptions([plugin]);
+    expect(options.map(({ label }) => label)).toEqual(['多渠道', '多渠道 · 团队 · team', '多渠道 · 团队 · public']);
+    for (const { label, value } of options) {
+      const target = { ...channel, baseUrl: pluginChannelUrl(value) };
+      expect(pluginChannelStatus(target, { plugins: [plugin], error: null })).toMatchObject({ label, canList: true });
+    }
   });
 
   it('协议或保留地址单边命中时隔离直连密钥，禁止按普通服务展示或列模型', () => {

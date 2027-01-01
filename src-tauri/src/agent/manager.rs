@@ -791,7 +791,7 @@ impl AgentManager {
         };
         let hooks = extensions
             .as_ref()
-            .map(|ext| ext.hooks(spec.role == AgentRole::Main))
+            .map(TaskExtensions::hooks)
             .unwrap_or_default();
         let registry = self
             .build_registry(

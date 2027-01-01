@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { useSettingsActions } from '@/hooks/SettingsActionsContext';
 import { useSettingsStore } from '@/stores/settingsStore';
 import { type HeaderPair, headersToPairs, pairsToHeaders } from '@/lib/channelHeaders';
@@ -18,10 +18,9 @@ import {
   pluginChannelUrl,
   removeChannel,
 } from '@/lib/llmRegistry';
-import { isModelPluginEnabled } from '@/lib/localPlugins';
 import { getLlmChannelHeaders } from '@/lib/tauri';
 import type { ApiProtocol, ChannelConfig, LlmRegistry, ModelEntry } from '@/lib/types';
-import { pluginChannelStatus, useModelPlugins } from '@/lib/useModelPlugins';
+import { modelPluginOptions, pluginChannelStatus, useModelPlugins } from '@/lib/useModelPlugins';
 
 interface ChannelDraft {
   name: string;
@@ -71,7 +70,7 @@ function initialDraft(channel?: ChannelConfig): ChannelDraft {
   };
 }
 
-/** 桌面和手机的渠道草稿。直接连接和每个本机插件各保留一份模型草稿，避免切换
+/** 桌面和手机的渠道草稿。直接连接和每个插件供应商各保留一份模型草稿，避免切换
  * 来源后把前一个服务的模型参数带过去。普通渠道的密钥和请求头只走直接连接分支。 */
 export function useChannelEditor({
   open, channel, registry, hasKey, onSave, onDelete, onClose, pending, persisted = true,
@@ -112,6 +111,7 @@ export function useChannelEditor({
       : '凭据已变化。请关闭后重新打开此渠道，再核对凭据。'
     : null;
   const catalog = useModelPlugins(open && pluginMode);
+  const pluginOptions = useMemo(() => modelPluginOptions(channel ? null : catalog.plugins), [channel, catalog.plugins]);
   const status = pluginMode && (channel || draft.baseUrl) ? pluginChannelStatus(draft, catalog) : null;
   const reserved = !pluginMode && isPluginAddress(draft.baseUrl);
   const canFetch = pluginMode ? !!status?.canList : !reserved;
@@ -183,9 +183,9 @@ export function useChannelEditor({
 
   function switchSource(plugin: boolean, id?: string) {
     if (channel) return;
-    const selected = catalog.plugins?.find((p) => p.manifest.id === id);
-    if (id && (!selected || !isModelPluginEnabled(selected))) return;
-    // 切回「本机插件」时恢复上次选择。每个插件仍有自己的名称和模型。
+    const selected = pluginOptions.find((option) => option.value === id);
+    if (id && !selected) return;
+    // 切回「本机插件」时恢复上次选择。同一插件的不同供应商也各自保留名称和模型。
     drafts.current.set(pluginMode ? 'plugin' : 'direct', draft);
     if (pluginMode && draft.baseUrl) drafts.current.set(draft.baseUrl, draft);
     if (plugin && id && selected) {
@@ -194,7 +194,7 @@ export function useChannelEditor({
       const source = pluginMode && !draft.baseUrl ? draft : initialDraft();
       setDraft(drafts.current.get(address) ?? {
         ...source, apiProtocol: API_PROTOCOL_PLUGIN, baseUrl: address,
-        name: source.name || selected.manifest.name,
+        name: source.name || selected.label,
       });
     } else {
       setDraft(drafts.current.get(plugin ? 'plugin' : 'direct') ?? {
@@ -293,7 +293,7 @@ export function useChannelEditor({
   return {
     draft, setDraft, draftChannelId, setLocalModels, modelEditor, setModelEditor,
     fetchOpen: open && fetchOpen, setFetchOpen, canFetch, error, setError, confirmDelete, setConfirmDelete, handleSave,
-    isNew: !channel, pluginMode, catalog, status, reserved, switchSource, saving, handleDelete,
+    isNew: !channel, pluginMode, pluginOptions, catalog, status, reserved, switchSource, saving, handleDelete,
     deleteNotice: confirmDelete && persisted && !pluginMode
       ? '删除生效后，该渠道的模型、密钥和自定义请求头都会被删除。其他同步设备也会清理，即使没开机密同步。'
       : null,

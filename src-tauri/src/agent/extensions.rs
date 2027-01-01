@@ -20,6 +20,8 @@ pub(super) struct TaskExtensions {
     installed: Arc<[Installed]>,
     bindings: Arc<[ProviderBinding]>,
     interactive: bool,
+    hooks: PluginHooks,
+    inherited_tools: Option<Arc<std::collections::HashSet<String>>>,
 }
 
 impl std::fmt::Debug for TaskExtensions {
@@ -42,18 +44,31 @@ impl TaskExtensions {
             return Ok(None);
         };
         let (host, installed, bindings) = host.scoped_extensions(conversation_id).await?;
+        let hooks = if interactive {
+            PluginHooks::new(&host, &installed)
+        } else {
+            // 作业唤醒本身不触发事件；若用户中途插话，先检查新消息再激活。
+            PluginHooks::dormant(&host, &installed)
+        };
         Ok(Some(Self {
             host,
             installed: installed.into(),
             bindings: bindings.into(),
             interactive,
+            hooks,
+            inherited_tools: None,
         }))
     }
 
-    /// 只继承本轮可用服务和依赖，不在子任务开放主任务的工具、事件或写权限。
+    /// 继承服务、依赖以及父任务收窄后的权限。子任务只复核修订，不对外发送事件。
     pub(super) fn for_child(&self) -> Self {
         Self {
             interactive: false,
+            hooks: self.hooks.for_child(),
+            inherited_tools: self
+                .hooks
+                .child_tools()
+                .or_else(|| self.inherited_tools.clone()),
             ..self.clone()
         }
     }
@@ -69,15 +84,8 @@ impl TaskExtensions {
         self.binding(ProviderKind::WebSearch).plugin_id.is_some()
     }
 
-    pub(super) fn hooks(&self, main: bool) -> PluginHooks {
-        if self.interactive {
-            PluginHooks::new(&self.host, &self.installed)
-        } else if main {
-            // 作业唤醒本身不触发事件；若用户中途插话，先检查新消息再激活。
-            PluginHooks::dormant(&self.host, &self.installed)
-        } else {
-            PluginHooks::default()
-        }
+    pub(super) fn hooks(&self) -> PluginHooks {
+        self.hooks.clone()
     }
 
     pub(super) fn register(&self, registry: &mut ToolRegistry, mode: &AgentMode) {
@@ -102,6 +110,9 @@ impl TaskExtensions {
                 &self.installed,
                 self.binding(ProviderKind::ImageGeneration),
             );
+        }
+        if let Some(names) = &self.inherited_tools {
+            registry.limit_to_parent_tools(names);
         }
     }
 }

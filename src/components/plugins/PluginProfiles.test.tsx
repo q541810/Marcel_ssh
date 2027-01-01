@@ -8,7 +8,7 @@ import MobileSheet from '@/mobile/ui/MobileSheet';
 import MobileSelect from '@/mobile/ui/MobileSelect';
 import { resetBackHandlers } from '@/lib/backHandler';
 import { emptyRegistry, pluginChannelUrl } from '@/lib/llmRegistry';
-import { accountPlugin } from '@/lib/modelPlugin.test-fixture';
+import { accountPlugin, multiModelPlugin } from '@/lib/modelPlugin.test-fixture';
 import { publishPluginList, type InstalledPlugin } from '@/lib/localPlugins';
 import type { ExchangeBinding } from '@/lib/pluginExchange';
 import type { LlmRegistry } from '@/lib/types';
@@ -217,23 +217,29 @@ describe.each([false, true])('会话插件组合 手机=%s', (mobile) => {
     expect(write).not.toHaveBeenCalled();
   });
 
-  it('只切换模型的组合也要检查渠道的必需协作方，修复后不强制加入 Agent 组合', async () => {
-    const channel = accountPlugin('local.model', '本机问答');
+  it.each([undefined, 'paid'])('组合先核对渠道授权，再按插件主体检查必需协作方（供应商 %s）', async (providerId) => {
+    const channel = providerId ? multiModelPlugin() : accountPlugin('local.model', '本机问答');
     channel.manifest.services!.requires = [{ id: 'text.translate', name: '翻译', version: '^1' }];
     channel.grants.push('require:text.translate');
     profiles = { ...profiles, profiles: [{ ...saved, plugins: [] }] };
     plugins = [channel];
     bindings = [{
       id: 'text.translate', name: '翻译', kind: 'capability', version: '^1', required: true, granted: true,
-      consumerId: 'local.model', consumerName: '本机问答', consumerRevision: channel.revision, selection: 'bind',
+      consumerId: channel.manifest.id, consumerName: channel.manifest.name, consumerRevision: channel.revision, selection: 'bind',
       providerName: '翻译工具', pluginId: 'translator', revision: null,
       waitingForDependencies: true, candidates: [], problem: '所选插件缺少必需依赖',
     }];
+    const baseUrl = pluginChannelUrl(channel.manifest.id, providerId);
     await open(mobile, {
-      ...registry,
-      channels: [{ ...registry.channels[0], baseUrl: pluginChannelUrl('local.model'), apiProtocol: 'plugin' }],
+      ...registry, channels: [{ ...registry.channels[0], baseUrl, apiProtocol: 'plugin' }],
     });
-    expect(document.body.textContent).toContain('模型插件「本机问答」需要「翻译」');
+    if (providerId) {
+      expect(document.body.textContent).toContain('尚未获得联网授权');
+      expect(button('选用组合 日常').disabled).toBe(true);
+      plugins = [{ ...channel, grants: [...channel.grants, 'network:billing'] }];
+      await act(async () => publishPluginList(plugins));
+    }
+    expect(document.body.textContent).toContain(`模型插件「${channel.manifest.name}」需要「翻译」`);
     expect(button('选用组合 日常').disabled).toBe(true);
     bindings = [{ ...bindings[0], revision: 'ok', waitingForDependencies: false, problem: null }];
     await act(async () => publishPluginList(plugins));

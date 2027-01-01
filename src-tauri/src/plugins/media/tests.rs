@@ -619,7 +619,7 @@ async fn slow_file_transfers_outlive_json_requests_but_still_time_out() {
             "render",
             Some(&short),
             None,
-            RequestMode::Json,
+            RequestMode::Json { query: None },
             &cancel,
             None,
         )

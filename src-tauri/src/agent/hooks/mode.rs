@@ -1,0 +1,228 @@
+//! 模式只能取走已有工具。模型实际收到的清单、预审、派发和本轮派生的子任务
+//! 使用同一份结果。没有显式工具限制时保留子任务本身的角色差异。
+use std::{collections::HashSet, sync::Arc};
+
+use serde::Deserialize;
+use serde_json::json;
+use tokio::sync::watch;
+
+use super::{intercepted, HookEvent, LoopOutcome, PluginHooks};
+use crate::agent::{context::meter::ToolSchema, task::AgentMode};
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ModeDecision {
+    name: Option<String>,
+    system: Option<String>,
+    tools: Option<Vec<String>>,
+}
+
+pub(super) struct ModeTools {
+    names: Arc<HashSet<String>>,
+    inherit: bool,
+}
+
+#[derive(Default)]
+pub(super) struct RequestMode {
+    pub system: String,
+    pub tools: Option<ToolSchema>,
+}
+
+/// 后一个插件只能看到前一个插件允许的名字。实际顺序仍用宿主的顺序，
+/// 不接受重复、越权、空白或未知值，特别是不能把空数组当成「没设限制」。
+fn narrow(
+    available: &mut Vec<&str>,
+    system: &mut String,
+    plugin: &str,
+    decision: ModeDecision,
+) -> Result<bool, LoopOutcome> {
+    let invalid = || {
+        intercepted(format!(
+            "插件 {plugin} 返回了无效的模式或不可用的工具，请检查组合"
+        ))
+    };
+    if decision
+        .name
+        .as_deref()
+        .is_some_and(|s| !crate::plugins::valid_label(s))
+        || decision
+            .system
+            .as_deref()
+            .is_some_and(|s| s.trim().is_empty())
+    {
+        return Err(invalid());
+    }
+    if let Some(tools) = &decision.tools {
+        let selected: HashSet<&str> = tools.iter().map(String::as_str).collect();
+        if selected.len() != tools.len() {
+            return Err(invalid());
+        }
+        available.retain(|name| selected.contains(*name));
+        if available.len() != tools.len() {
+            return Err(invalid());
+        }
+    }
+    if decision.name.is_some() || decision.system.is_some() {
+        system.push_str(&format!("\n\n[插件 {plugin} 的模式"));
+        if let Some(name) = decision.name {
+            system.push_str(" · ");
+            system.push_str(&name);
+        }
+        system.push(']');
+        if let Some(text) = decision.system {
+            system.push('\n');
+            system.push_str(&text);
+        }
+    }
+    Ok(decision.tools.is_some())
+}
+
+impl PluginHooks {
+    pub(super) async fn request_mode(
+        &self,
+        mode: &AgentMode,
+        tools: &ToolSchema,
+        cancel: &mut watch::Receiver<bool>,
+    ) -> Result<RequestMode, LoopOutcome> {
+        let event = HookEvent::AgentMode;
+        let Some(hooks) = self.active() else {
+            return Ok(RequestMode::default());
+        };
+        let Some(targets) = hooks.targets.get(&event) else {
+            return Ok(RequestMode::default());
+        };
+        // 上一轮允许过的工具不能在本轮失败后继续使用。
+        *hooks.mode_tools.lock() = None;
+        let mode = match mode {
+            AgentMode::Agent => "agent",
+            AgentMode::Auto => "auto",
+            AgentMode::Plan => "plan",
+        };
+        let mut names: Vec<_> = tools
+            .definitions()
+            .iter()
+            .map(|d| d.name.as_str())
+            .collect();
+        let mut system = String::new();
+        let mut inherit = false;
+        for target in targets {
+            let input = json!({"event":event,"mode":mode,"tools":names});
+            let decision = hooks.control(target, event, input, cancel).await?;
+            inherit |= narrow(&mut names, &mut system, &target.id, decision)?;
+        }
+        let filtered = (names.len() != tools.definitions().len()).then(|| {
+            let selected: HashSet<&str> = names.into_iter().collect();
+            ToolSchema::new(
+                tools
+                    .definitions()
+                    .iter()
+                    .filter(|tool| selected.contains(tool.name.as_str()))
+                    .cloned()
+                    .collect(),
+            )
+        });
+        *hooks.mode_tools.lock() = Some(ModeTools {
+            names: filtered.as_ref().unwrap_or(tools).names(),
+            inherit,
+        });
+        Ok(RequestMode {
+            system,
+            tools: filtered,
+        })
+    }
+
+    /// 运行中的模式未形成完整决策时不派发任何工具。
+    pub(in crate::agent) fn allows_tool(&self, name: &str) -> bool {
+        self.active().is_none_or(|hooks| {
+            !hooks.targets.contains_key(&HookEvent::AgentMode)
+                || hooks
+                    .mode_tools
+                    .lock()
+                    .as_ref()
+                    .is_some_and(|mode| mode.names.contains(name))
+        })
+    }
+
+    pub(in crate::agent) fn child_tools(&self) -> Option<Arc<HashSet<String>>> {
+        let hooks = self.active()?;
+        hooks.targets.get(&HookEvent::AgentMode)?;
+        match &*hooks.mode_tools.lock() {
+            Some(mode) => mode.inherit.then(|| mode.names.clone()),
+            None => Some(Arc::default()),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::agent::tools::{ToolAudience, ToolRegistry};
+
+    #[test]
+    fn mode_intersects_in_host_order_and_never_widens_previous_filters() {
+        let mut names = vec!["bash", "read_file", "write_file"];
+        let mut system = String::new();
+        let decision = serde_json::from_value(json!({
+            "name":"检查","system":"查看所选项目","tools":["read_file","bash"]
+        }))
+        .unwrap();
+        assert_eq!(
+            narrow(&mut names, &mut system, "first", decision).ok(),
+            Some(true)
+        );
+        assert_eq!(names, ["bash", "read_file"]);
+        assert!(system.contains("检查") && system.contains("查看所选项目"));
+        for malformed in [
+            json!({"tools":["read_file","read_file"]}),
+            json!({"tools":["write_file"]}),
+            json!({"tools":["unknown"]}),
+            json!({"name":"名\n字"}),
+            json!({"system":"  "}),
+        ] {
+            let decision = serde_json::from_value(malformed).unwrap();
+            assert!(narrow(&mut names.clone(), &mut system, "next", decision).is_err());
+        }
+        for malformed in [
+            json!({"mode":"auto"}),
+            json!({"allow":true}),
+            json!({"tools":true}),
+        ] {
+            assert!(serde_json::from_value::<ModeDecision>(malformed).is_err());
+        }
+        assert_eq!(
+            narrow(
+                &mut names,
+                &mut system,
+                "empty",
+                serde_json::from_value(json!({"tools":[]})).unwrap()
+            )
+            .ok(),
+            Some(true)
+        );
+        assert!(names.is_empty());
+    }
+
+    #[test]
+    fn child_scope_drops_commands_for_both_hosts_and_never_enables_plan_writes() {
+        let scope = HashSet::from(["read_file".into(), "write_file".into(), "subagent".into()]);
+        let mut child =
+            ToolRegistry::build_for_plan_mode(ToolAudience::Sub, &[], &Default::default());
+        child.limit_to_parent_tools(&scope);
+        assert!(child.get("read_file").is_some());
+        assert!(child.get("write_file").is_none());
+        assert!(child.get("bash").is_none());
+        assert!(child.get("subagent").is_none());
+        assert!(child.get("hand_back").is_some());
+        #[cfg(any(desktop, target_os = "android"))]
+        {
+            let mut local =
+                ToolRegistry::build_mut_for_mode(ToolAudience::LocalSub, &[], &Default::default());
+            local.limit_to_parent_tools(&scope);
+            assert!(local.get("local_read_file").is_some());
+            assert!(local.get("local_write_file").is_some());
+            assert!(local.get("local_edit_file").is_none());
+            assert!(local.get("local_bash").is_none());
+            assert!(local.get("hand_back").is_some());
+        }
+    }
+}

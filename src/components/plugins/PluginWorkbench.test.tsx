@@ -1,8 +1,10 @@
 // @vitest-environment jsdom
 import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { Simulate } from 'react-dom/test-utils';
+import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from 'vitest';
 import type { UiRegistration } from '@/lib/pluginUi';
+import { publishPluginList } from '@/lib/localPlugins';
 import { buildUiRegistry } from '@/lib/pluginUiRegistry';
 import { resetBackHandlers } from '@/lib/backHandler';
 import NavRail from '@/components/nav/NavRail';
@@ -10,12 +12,19 @@ import AppHeader from '@/components/layout/AppHeader';
 import MobilePluginBar from '@/mobile/MobilePluginBar';
 import MobilePluginFloat from '@/mobile/MobilePluginFloat';
 import DesktopPluginFloat from './DesktopPluginFloat';
+import { DesktopPluginSidebar, DesktopPluginWorkspace } from './DesktopPluginLayout';
+import { PluginUiProvider } from './PluginUiProvider';
+import { mockPluginFrameDocument } from './pluginFrame.test-fixture';
 import { PluginUiRuntime, type PluginPage } from './pluginUiRuntime';
 
 (globalThis as Record<string, unknown>).IS_REACT_ACT_ENVIRONMENT = true;
 const snapshot: UiRegistration[] = [];
 const show = vi.fn<(page: PluginPage) => void>();
 const windowDrag = vi.hoisted(() => vi.fn(() => ({ isMaximized: async () => false })));
+const invoke = vi.hoisted(() => vi.fn());
+vi.mock('@tauri-apps/api/core', async (original) => ({
+  ...await original<typeof import('@tauri-apps/api/core')>(), invoke,
+}));
 vi.mock('@/components/HelpModal', () => ({ default: () => null }));
 vi.mock('@/components/sftp/TransferQueue', () => ({ default: () => null }));
 vi.mock('@/components/layout/MonoWorkspace', () => ({ MonoSwitch: () => null }));
@@ -46,10 +55,40 @@ function runtime(mobile: boolean) {
   return { registry: buildUiRegistry(snapshot, mobile ? 'android' : 'windows'), mobile, show, reload: vi.fn() };
 }
 
+function tab(label: string) {
+  const item = entry('app.workspace.tab', label);
+  Object.assign(item.contribution, {
+    id: 'tab-' + snapshot.length,
+    view: { kind: 'stack', children: [
+      { kind: 'input', id: 'note', label: label + '草稿' },
+      { kind: 'button', action: 'submit', label: '提交' },
+    ] },
+  });
+  return item;
+}
+
+function button(selector: string) {
+  const result = document.querySelector<HTMLButtonElement>(selector);
+  if (!result) throw new Error('缺少按钮 ' + selector);
+  return result;
+}
+
+function enterText(input: HTMLInputElement, value: string) {
+  act(() => {
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(input, value);
+    input.dispatchEvent(new Event('input', { bubbles: true }));
+  });
+}
+
 describe('应用栏与插件工作台', () => {
   let root: Root;
   let container: HTMLDivElement;
   beforeEach(() => {
+    invoke.mockReset().mockImplementation(async (command) => {
+      if (command === 'plugin_ui_list') return [...snapshot];
+      if (command === 'plugin_cancel') return true;
+      throw new Error('意外 IPC ' + command);
+    });
     vi.stubGlobal('ResizeObserver', class {
       observe() {}
       disconnect() {}
@@ -66,6 +105,7 @@ describe('应用栏与插件工作台', () => {
     snapshot.length = 0;
     resetBackHandlers();
     vi.unstubAllGlobals();
+    vi.unstubAllEnvs();
   });
 
   function desktop() {
@@ -86,6 +126,202 @@ describe('应用栏与插件工作台', () => {
       </PluginUiRuntime.Provider>,
     ));
   }
+
+  async function renderWorkspace(phone: boolean, sidebarOpen = true) {
+    vi.stubEnv('TAURI_ENV_PLATFORM', phone ? 'android' : 'windows');
+    await act(async () => root.render(
+      <PluginUiProvider mobile={phone}>
+        {phone ? <MobilePluginBar /> : (
+          <>
+            <NavRail activeId="builtin.sessions" onChange={vi.fn()} />
+            <DesktopPluginSidebar open={sidebarOpen}><div>连接列表</div></DesktopPluginSidebar>
+            <DesktopPluginWorkspace><input aria-label="宿主编辑器" defaultValue="未提交" /></DesktopPluginWorkspace>
+          </>
+        )}
+      </PluginUiProvider>,
+    ));
+  }
+
+  function openTab(phone: boolean, label: string) {
+    const trigger = phone ? document.querySelector<HTMLButtonElement>('[role=dialog][aria-label="插件工作区"] [aria-label="打开其他插件"]')
+      ?? button('[data-plugin-bar] button') : button('[title="插件工作台"]');
+    act(() => trigger.click());
+    const entries = document.querySelectorAll<HTMLButtonElement>('section[aria-label="工作区标签页"] button');
+    const match = [...entries].find((item) => item.textContent?.startsWith(label));
+    expect(match).toBeTruthy();
+    act(() => match!.click());
+  }
+
+  it.each([false, true])('工作区切换、收起保留表单，关闭不复用草稿，撤权不自动打开另一个插件（手机 %s）', async (phone) => {
+    const first = tab('甲');
+    tab('乙');
+    tab('单端').contribution.platforms = [phone ? 'windows' : 'android'];
+    await renderWorkspace(phone);
+    const host = container.querySelector<HTMLInputElement>('[aria-label=宿主编辑器]');
+    const draft = () => document.querySelector<HTMLInputElement>('[aria-label=甲草稿]')!;
+    openTab(phone, '甲');
+    expect(document.body.textContent).not.toContain('单端');
+    expect(host?.parentElement?.hidden ?? true).toBe(true);
+    enterText(draft(), '私有草稿');
+    openTab(phone, '乙');
+    expect(draft().disabled).toBe(true);
+    expect(draft().closest('[role=tabpanel]')?.hasAttribute('hidden')).toBe(true);
+    expect(document.querySelectorAll('[role=tab]')).toHaveLength(2);
+    act(() => {
+      button('[role=tab][aria-selected=true]').dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowLeft', bubbles: true }));
+    });
+    expect(draft().disabled).toBe(false);
+    expect(draft().value).toBe('私有草稿');
+    if (phone) {
+      act(() => { expect(window.__marcelHandleBack?.()).toBe(true); });
+      expect(window.__marcelHandleBack?.()).toBe(false);
+      const shell = document.querySelector<HTMLElement>('[data-region=mobile-plugin-workspace]')!;
+      act(() => Simulate.animationEnd(shell));
+      expect(shell.style.display).toBe('none');
+    } else {
+      act(() => button('[aria-label="返回主界面"]').click());
+      expect(host?.parentElement?.hidden).toBe(false);
+      expect(container.querySelector('[aria-label=宿主编辑器]')).toBe(host);
+      expect(host?.value).toBe('未提交');
+    }
+    openTab(phone, '甲');
+    expect(document.querySelectorAll('[role=tab]')).toHaveLength(2);
+    expect(draft().value).toBe('私有草稿');
+    act(() => button('[aria-label="关闭标签页 · 甲"]').click());
+    expect(draft()).toBeNull();
+    expect(button('[role=tab][aria-selected=true]').textContent).toContain('乙');
+    openTab(phone, '甲');
+    expect(draft().value).toBe('');
+    snapshot[0] = { ...first, revision: '2' };
+    await act(async () => publishPluginList([]));
+    expect(draft()).toBeNull();
+    expect(document.querySelector('[role=tab][aria-selected=true]')).toBeNull();
+    expect(window.__marcelHandleBack?.()).toBe(false);
+    snapshot.length = 0;
+    await act(async () => publishPluginList([]));
+    expect(document.querySelector('[role=tablist]')).toBeNull();
+    expect(document.querySelector('[data-region=mobile-plugin-workspace]')).toBeNull();
+    expect(invoke.mock.calls.every(([cmd]) => cmd === 'plugin_ui_list')).toBe(true);
+  });
+
+  it.each([false, true])('隐藏标签终止在途操作，晚到的结果不污染再次打开的表单（手机 %s）', async (phone) => {
+    tab('备注');
+    await renderWorkspace(phone);
+    openTab(phone, '备注');
+    const input = document.querySelector<HTMLInputElement>('[aria-label=备注草稿]')!;
+    enterText(input, '用户填写');
+    let resolve!: (response: { output: string }) => void;
+    const pending = new Promise<{ output: string }>((done) => { resolve = done; });
+    invoke.mockReturnValueOnce(pending);
+    act(() => button('[role=tabpanel] button').click());
+    const args = invoke.mock.calls.find(([cmd]) => cmd === 'plugin_ui_run')![1];
+    expect(JSON.parse(args.input)).toEqual({ context: {}, values: { note: '用户填写' } });
+    act(() => button('[aria-label="返回主界面"]').click());
+    expect(invoke).toHaveBeenCalledWith('plugin_cancel', { requestId: args.requestId });
+    await act(async () => resolve({ output: '过期结果' }));
+    openTab(phone, '备注');
+    expect(input.value).toBe('用户填写');
+    expect(document.body.textContent).not.toContain('过期结果');
+  });
+
+  it.each([false, true])('宿主操作等待授权核对时收起，不接受迟到跳转，回到同一标签仍能使用（手机 %s）', async (phone) => {
+    const first = tab('甲');
+    const next = tab('乙');
+    first.hostOperations = ['ui.open'];
+    first.contribution.view = { kind: 'host', operation: 'ui.open', label: '切到乙', input: next.contribution.id };
+    await renderWorkspace(phone);
+    openTab(phone, '甲');
+    const navigate = button('[role=tabpanel] button');
+    let finish!: () => void;
+    invoke.mockReturnValueOnce(new Promise<void>((done) => { finish = done; }));
+    await act(async () => { navigate.click(); });
+    expect(invoke).toHaveBeenLastCalledWith('plugin_ui_check_host', expect.objectContaining({ operation: 'ui.open' }));
+    expect(navigate.disabled).toBe(true);
+    act(() => button('[aria-label="返回主界面"]').click());
+    await act(async () => finish());
+    expect(document.querySelector('[role=tab][aria-selected=true]')).toBeNull();
+    openTab(phone, '甲');
+    expect(navigate.disabled).toBe(false);
+    invoke.mockResolvedValueOnce(undefined);
+    await act(async () => { navigate.click(); });
+    expect(button('[role=tab][aria-selected=true]').textContent).toContain('乙');
+  });
+
+  it('手机首次打开带选项的标签页，返回依次关闭选择器、收起工作区，再交还底层', async () => {
+    const item = tab('外观');
+    item.contribution.view = { kind: 'select', id: 'size', label: '尺寸', options: ['大', '小'] };
+    await renderWorkspace(true);
+    openTab(true, '外观');
+    await act(async () => { await vi.dynamicImportSettled(); });
+    act(() => button('[role=tabpanel] [aria-haspopup=dialog]').click());
+    expect(document.querySelector('[role=radiogroup]')).not.toBeNull();
+    act(() => { expect(window.__marcelHandleBack?.()).toBe(true); });
+    expect(document.querySelector('[role=dialog][aria-label="插件工作区"]')).not.toBeNull();
+    act(() => { expect(window.__marcelHandleBack?.()).toBe(true); });
+    expect(document.querySelector('[role=dialog][aria-label="插件工作区"]')).toBeNull();
+    expect(window.__marcelHandleBack?.()).toBe(false);
+  });
+
+  it.each([false, true])('自定义网页只在打开后创建隔离线程，切换不重建、关闭或撤权则释放（手机 %s）', async (phone) => {
+    const stub = mockPluginFrameDocument();
+    onTestFinished(() => stub.mockRestore());
+    const post = vi.fn();
+    const terminate = vi.fn();
+    vi.stubGlobal('Worker', class {
+      postMessage = post;
+      terminate = terminate;
+    });
+    const web = tab('图表');
+    delete web.contribution.view;
+    web.contribution.web = { html: '<p>趋势</p>', script: 'render' };
+    tab('备注');
+    await renderWorkspace(phone);
+    expect(post).not.toHaveBeenCalled();
+    openTab(phone, '图表');
+    await act(async () => { await vi.dynamicImportSettled(); });
+    expect(post).toHaveBeenCalledTimes(1);
+    expect(post.mock.calls[0][0].data).toMatchObject({ context: {}, values: {}, event: 'mount' });
+    const frame = document.querySelector('[role=tabpanel] iframe');
+    expect(frame?.getAttribute('sandbox')).toBe('allow-same-origin');
+    openTab(phone, '备注');
+    expect(terminate).not.toHaveBeenCalled();
+    openTab(phone, '图表');
+    expect(document.querySelector('[role=tabpanel] iframe')).toBe(frame);
+    expect(post).toHaveBeenCalledTimes(1);
+    await act(async () => { button('[aria-label="关闭标签页 · 图表"]').click(); });
+    expect(terminate).toHaveBeenCalledTimes(1);
+    openTab(phone, '图表');
+    expect(post).toHaveBeenCalledTimes(2);
+    snapshot.splice(0, 1);
+    await act(async () => publishPluginList([]));
+    expect(terminate).toHaveBeenCalledTimes(2);
+    expect(document.querySelector('[role=tabpanel] iframe')).toBeNull();
+  });
+
+  it.each([false, true])('仅有侧栏内嵌区也可直接使用，隐藏、撤权都收起控件（手机 %s）', async (phone) => {
+    const item = entry('app.sidebar.inline', '进度');
+    delete item.contribution.view;
+    item.contribution.inline = { kind: 'badge', text: '处理中' };
+    await renderWorkspace(phone);
+    if (phone) act(() => button('[data-plugin-bar] button').click());
+    expect(document.body.textContent).toContain('处理中');
+    expect(document.body.textContent).toContain(item.pluginId);
+    expect(document.body.textContent).not.toContain('没有匹配');
+    if (phone) {
+      act(() => { expect(window.__marcelHandleBack?.()).toBe(true); });
+    } else {
+      await renderWorkspace(false, false);
+      expect(container.textContent).toContain('连接列表');
+    }
+    expect(document.body.textContent).not.toContain('处理中');
+    if (phone) act(() => button('[data-plugin-bar] button').click());
+    else await renderWorkspace(false);
+    expect(document.body.textContent).toContain('处理中');
+    snapshot.length = 0;
+    await act(async () => publishPluginList([]));
+    expect(document.body.textContent).not.toContain('处理中');
+    expect(window.__marcelHandleBack?.()).toBe(false);
+  });
 
   it('无应用级插件时两端不占位，选中文件才有的命令不混入工作台', () => {
     entry('files.menu', '文件预览');

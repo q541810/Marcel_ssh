@@ -7,6 +7,7 @@ import type { UiWebPage } from '@/lib/pluginUi';
 import { createUiScript } from '@/lib/pluginUiScript';
 import { parseWebMarkup } from './pluginWebMarkup';
 import { PluginWebPage } from './PluginWebPage';
+import { mockPluginFrameDocument } from './pluginFrame.test-fixture';
 
 vi.mock('@/lib/pluginUiScript', () => ({ createUiScript: vi.fn() }));
 
@@ -110,18 +111,7 @@ describe('插件页容器与脚本生命周期', () => {
     host = document.createElement('div');
     document.body.append(host);
     root = createRoot(host);
-    // jsdom 不执行 srcdoc 导航。仅将宿主固定的 CSP 头放进模拟子文档，再投递 load。
-    const get = Object.getOwnPropertyDescriptor(HTMLIFrameElement.prototype, 'contentDocument')!.get!;
-    vi.spyOn(HTMLIFrameElement.prototype, 'contentDocument', 'get').mockImplementation(function (this: HTMLIFrameElement) {
-      const child: Document | null = get.call(this);
-      if (child && !child.head.querySelector('meta[http-equiv]')) {
-        const meta = child.createElement('meta');
-        meta.httpEquiv = 'Content-Security-Policy';
-        meta.content = /http-equiv="Content-Security-Policy" content="([^"]+)"/.exec(this.srcdoc)?.[1] ?? '';
-        child.head.appendChild(meta);
-      }
-      return child;
-    });
+    mockPluginFrameDocument();
   });
 
   afterEach(async () => {

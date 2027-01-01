@@ -162,6 +162,7 @@ pub async fn sftp_mkdir(
         })
         .await?
         .map_err(|e| AppError::Ssh(format!("创建目录失败: {}", e)))
+        .inspect(|_| state.ssh_manager.files_changed())
 }
 
 fn remove_file_error(error: SftpError) -> AppError {
@@ -253,7 +254,9 @@ async fn remove_entry(
     if is_dir {
         // 递归中途断线时，前面的删除可能已经生效，不能重跑整棵树。
         let sftp = ssh.open_sftp(session_id).await?;
-        return sftp_remove_tree(&sftp, &path, true).await;
+        return sftp_remove_tree(&sftp, &path, true)
+            .await
+            .inspect(|_| ssh.files_changed());
     }
     let path = path.as_str();
     ssh.with_shared_sftp(
@@ -262,6 +265,7 @@ async fn remove_entry(
     )
     .await?
     .map_err(remove_file_error)
+    .inspect(|_| ssh.files_changed())
 }
 
 #[tauri::command]
@@ -284,7 +288,12 @@ pub async fn sftp_remove_via_shell(
     let ticket = CommandTicket::new(&session_id, &command, CommandSource::SystemTask)
         .timeout(REMOTE_TASK_TIMEOUT);
     match state.command_exec.submit(&app, ticket).await {
-        SubmitOutcome::Completed { .. } => Ok(()),
+        SubmitOutcome::Completed { exit, .. } => {
+            if exit.is_success() {
+                state.ssh_manager.files_changed();
+            }
+            Ok(())
+        }
         SubmitOutcome::TimedOut { .. } => Err(AppError::Ssh(format!(
             "快速删除等待超时（{} 分钟）：本机已停止等待，远端删除可能仍在继续，请稍后刷新确认",
             REMOTE_TASK_TIMEOUT.as_secs() / 60
@@ -311,6 +320,7 @@ pub async fn sftp_rename(
         })
         .await?
         .map_err(|e| AppError::Ssh(format!("重命名失败: {}", e)))
+        .inspect(|_| state.ssh_manager.files_changed())
 }
 
 /// 文件管理器「复制 / 剪切 + 粘贴」：把 `src_path` 搬进 `dest_dir`，返回最终名字
@@ -324,7 +334,9 @@ pub async fn sftp_paste_entry(
     dest_dir: String,
     cut: bool,
 ) -> Result<String, AppError> {
-    sftp_paste::paste_entry(&app, &state, &session_id, &src_path, &dest_dir, cut).await
+    sftp_paste::paste_entry(&app, &state, &session_id, &src_path, &dest_dir, cut)
+        .await
+        .inspect(|_| state.ssh_manager.files_changed())
 }
 
 /// 把解压命令的输出翻成给用户的错误文案。
@@ -384,7 +396,9 @@ async fn run_extract(
     let ticket = CommandTicket::new(session_id, command, CommandSource::SystemTask)
         .timeout(REMOTE_TASK_TIMEOUT);
     match state.command_exec.submit(app, ticket).await {
-        SubmitOutcome::Completed { output, exit } => check_extract_output(&output, &exit),
+        SubmitOutcome::Completed { output, exit } => {
+            check_extract_output(&output, &exit).inspect(|_| state.ssh_manager.files_changed())
+        }
         SubmitOutcome::TimedOut { .. } => Err(AppError::Ssh("远端解压超时（30 分钟）".into())),
         SubmitOutcome::Cancelled { .. } => Err(AppError::Cancelled("远端解压已取消".into())),
         SubmitOutcome::Failed { error } => Err(error),
@@ -594,9 +608,12 @@ pub async fn sftp_compress_archive(
         .streaming("ssh-long-output", task_id.clone());
 
     match state.command_exec.submit(&app, ticket).await {
-        SubmitOutcome::Completed { output, .. } => {
+        SubmitOutcome::Completed { output, exit } => {
             // 检查 OK/FAILED 标记（整行匹配，判据只有 `command_reported_ok` 一处）
             if command_reported_ok(&output) {
+                if !exit.is_known() || exit.is_success() {
+                    state.ssh_manager.files_changed();
+                }
                 emit_event(&app, "ssh-long-done", &json!({ "taskId": &task_id }));
                 Ok(())
             } else {
@@ -760,7 +777,9 @@ pub async fn sftp_create_file(
 ) -> Result<(), AppError> {
     let path = validate_sftp_remote_path(&path)?;
     let sftp = state.ssh_manager.open_sftp(&session_id).await?;
-    create_new_remote_file(&sftp, &path).await
+    create_new_remote_file(&sftp, &path)
+        .await
+        .inspect(|_| state.ssh_manager.files_changed())
 }
 
 #[tauri::command]
@@ -798,6 +817,7 @@ pub async fn sftp_write_file(
 
     drop(file);
     commit_remote_temp_file(&sftp, &temp_path, &path, true).await?;
+    state.ssh_manager.files_changed();
 
     Ok(())
 }
@@ -851,6 +871,7 @@ pub async fn sftp_download_stream(
                 &mut cancel_rx,
             )
             .await
+            .inspect(|_| state.ssh_manager.files_changed())
             .map(|_| ());
     }
     #[cfg(not(target_os = "android"))]
@@ -965,7 +986,8 @@ pub async fn sftp_upload_stream(
             &mut cancel_rx,
             None,
         )
-        .await;
+        .await
+        .inspect(|_| state.ssh_manager.files_changed());
     }
     #[cfg(not(target_os = "android"))]
     reject_unsupported_linux(linux.map(|_| ()).or(peer.map(|_| ())))?;
@@ -1006,6 +1028,7 @@ pub async fn sftp_upload_stream(
         None,
     )
     .await
+    .inspect(|_| state.ssh_manager.files_changed())
 }
 
 /// 文件夹上传命令薄壳：引擎与编排见 [`sftp_folder_upload`]（整体外迁）。
@@ -1521,7 +1544,11 @@ mod tests {
 
     #[tokio::test]
     async fn remove_entry_reuses_one_channel_across_files_and_permission_errors() {
+        use crate::ssh::connection::Activity;
         let ssh = SshManager::with_known_hosts(KnownHostsStore::in_memory());
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let output = events.clone();
+        ssh.observe_activity(move |event| output.lock().unwrap().push(event));
         let channels = Arc::new(Mutex::new(Vec::new()));
         let fs = DeleteTreeFs::default();
         let server = fs.clone();
@@ -1546,6 +1573,8 @@ mod tests {
         remove_entry(&ssh, "s", "/next", false).await.unwrap();
         assert_eq!(channels.lock().unwrap().len(), 2);
         assert_eq!(&ops(&fs)[3..], ["remove /lost", "remove /next"]);
+        // 只通知三次实际成功的操作，拒绝、断线和无效路径不产生通知。
+        assert_eq!(*events.lock().unwrap(), vec![Activity::FilesChanged; 3]);
     }
 
     #[tokio::test]

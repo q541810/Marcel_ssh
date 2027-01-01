@@ -15,6 +15,7 @@ import {
   fileChangeToolName,
   isLocalExecutionTool,
   isPluginApproval,
+  isWorkflowApproval,
   isSubagentTool,
   toolSpec,
   toolTargetHost,
@@ -131,6 +132,7 @@ export default function ApprovalDialog({
     toolSpec(toolCall.name)?.approvalView === 'diff' ? fileChangeToolName(toolCall.name) : null;
   const isPromptApproval = toolSpec(toolCall.name)?.approvalView === 'prompt';
   const pluginApproval = isPluginApproval(toolCall.name, toolCall.metadata);
+  const workflow = isWorkflowApproval(toolCall.name, toolCall.metadata);
   const isExecuteCommand = toolSpec(toolCall.name)?.payload === 'command';
   const path = typeof toolCall.arguments?.path === 'string' ? toolCall.arguments.path : '';
   const cleanedCmd = isExecuteCommand ? cleanExecuteCommandArgs(toolCall.arguments) : null;
@@ -333,8 +335,8 @@ export default function ApprovalDialog({
         <div className="sticky bottom-0 z-10 px-4 py-3 border-t border-edge bg-surface-raised rounded-b-2xl">
           {/* 拒绝理由：可选，但填了模型才有依据调整方向（不然它只会换个写法再来）。
               与两个答案同一行，底栏只占一行。 */}
-          <div className="flex items-center gap-2">
-            <input
+          <div className="flex items-center justify-end gap-2">
+            {!workflow && <input
               ref={reasonInputRef}
               type="text"
               value={reason}
@@ -354,11 +356,11 @@ export default function ApprovalDialog({
               placeholder="拒绝原因（可选，会告诉 Agent）"
               aria-label="拒绝原因"
               className="min-w-0 flex-1 rounded-lg bg-surface border border-edge px-3 py-1.5 text-read text-fg placeholder:text-fg-tertiary focus-ring focus:border-indigo-500"
-            />
+            />}
             <ApprovalRejectButton
-              onReject={() => onReject(reason.trim() || undefined)}
+              onReject={() => onReject(workflow ? undefined : reason.trim() || undefined)}
               onRejectAndStop={
-                onRejectAndStop ? () => onRejectAndStop(reason.trim() || undefined) : undefined
+                !workflow && onRejectAndStop ? () => onRejectAndStop(reason.trim() || undefined) : undefined
               }
             />
             {/* 快捷键提示放在按钮里（⏎ 由伪元素画，不进按钮文字）：Enter = 批准。 */}

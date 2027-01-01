@@ -9,6 +9,8 @@ use tokio::{sync::mpsc, time::timeout};
 
 use super::*;
 
+#[path = "automation_slots.rs"]
+mod automation_slots;
 #[path = "exchange_boundaries.rs"]
 mod boundaries;
 

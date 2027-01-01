@@ -14,6 +14,8 @@ import {
   type SettingField,
   type SettingValues,
 } from '@/lib/localPlugins';
+import { canQueryPluginQuota } from '@/lib/pluginQuota';
+import { PluginAccountQuota } from './PluginAccountQuota';
 import type { PluginControls } from './PluginDialog';
 import { PluginAccountDisclosure } from './PluginModelDisclosure';
 
@@ -245,6 +247,9 @@ function Accounts({
                         移除
                       </Button>
                     </div>
+                    {open && !busy && account === active && canQueryPluginQuota(plugin, account.id) && (
+                      <PluginAccountQuota plugin={plugin} accountId={account.id} />
+                    )}
                   </div>
                 )}
               </li>

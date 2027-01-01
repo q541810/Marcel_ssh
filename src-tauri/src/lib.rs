@@ -1007,6 +1007,18 @@ pub fn run() {
             // 插件只服务于本机交互入口。界面启动时按授权核对包和清单，
             // 不初始化 WASM 实例，不向 MCP 暴露管理接口。
             let plugins = plugins::PluginManager::new(&app_state.config_dir);
+            // 各端复用同一套调度。只接收用户界面的事件类型，不传连接、路径或输出。
+            tauri::async_runtime::spawn(plugins.clone().run_automations());
+            let events = plugins.clone();
+            app_state.ssh_manager.observe_activity(move |activity| {
+                use plugins::AutomationEvent;
+                use ssh::connection::Activity;
+                events.notify_automation(match activity {
+                    Activity::Connected => AutomationEvent::Connected,
+                    Activity::Disconnected => AutomationEvent::Disconnected,
+                    Activity::FilesChanged => AutomationEvent::FilesChanged,
+                });
+            });
             commands::plugin_files::cleanup_after_restart(app.handle(), plugins.clone());
             llm::bind_plugin_host(Some(plugins.clone()));
             app.manage(plugins);
@@ -1171,10 +1183,15 @@ pub fn run() {
             commands::plugins::plugin_list,
             commands::plugins::plugin_ui_list,
             commands::plugins::plugin_ui_check_host,
+            commands::plugins::plugin_ui_grant_once,
+            commands::plugins::plugin_ui_release,
             commands::plugin_host::plugin_agent_host_operation,
             commands::plugin_host::plugin_agent_host_target,
             commands::plugin_terminal::plugin_terminal_prepare,
             commands::plugin_terminal::plugin_terminal_execute,
+            commands::plugin_remote::plugin_files_prepare,
+            commands::plugin_remote::plugin_files_operation,
+            commands::plugin_quota::plugin_query_quota,
             commands::plugins::plugin_exchange_list,
             commands::plugins::plugin_exchange_select,
             commands::plugins::plugin_profiles,

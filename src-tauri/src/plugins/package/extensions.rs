@@ -66,7 +66,17 @@ extension_keys!(HookEvent {
     AfterTool => "afterTool",
     TaskFinished => "taskFinished",
     ConversationEnd => "conversationEnd",
+    AgentMode => "agentMode",
+    AgentContext => "agentContext",
+    Workflow => "workflow",
 });
+
+impl HookEvent {
+    /// 影响模型行为的扩展必须由用户明确选入本轮对话组合。
+    pub(crate) fn profile_only(self) -> bool {
+        matches!(self, Self::AgentMode | Self::AgentContext | Self::Workflow)
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -162,8 +172,13 @@ impl Services {
         self.has_extension_entry() || !self.requires.is_empty() || !self.publishes.is_empty()
     }
 
+    /// 额度和自动化也可以单独运行，但它们不参与对话组合或 Agent 启动快照。
+    pub(super) fn has_service_entry(&self) -> bool {
+        self.has_extension_entry() || !self.automations.is_empty() || self.quota_op.is_some()
+    }
+
     /// 消费能力和发布事件只能从已有入口发起，单独声明不能让空包变成可运行包。
-    pub(super) fn has_extension_entry(&self) -> bool {
+    fn has_extension_entry(&self) -> bool {
         !(self.tools.is_empty()
             && self.providers.is_empty()
             && self.hooks.is_empty()

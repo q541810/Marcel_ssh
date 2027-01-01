@@ -7,6 +7,9 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::{sync::mpsc, time::timeout};
 
+#[path = "automation_sessions.rs"]
+mod automation_sessions;
+
 const TOOL: &str = "tool:lookup";
 const HOOK: &str = "hook:userMessage";
 const MEMORY: &str = "provider:memory";
@@ -361,6 +364,64 @@ async fn malformed_steps_cannot_inject_metadata_files_or_bypass_the_final_reply(
         assert!(rx.try_recv().is_err(), "{step}");
         assert_eq!(host.counts(), (0, 0));
     }
+}
+
+#[tokio::test]
+async fn named_model_cannot_receive_chat_before_an_account_is_selected() {
+    let dir = tempfile::tempdir().unwrap();
+    let host = PluginManager::new(dir.path());
+    let code = script(&[r#"{"useOriginalRequest":true}"#]);
+    let grants = [MODEL_PROVIDER, ACCOUNT_USE, "network:private"];
+    let bytes = bundle_with("adapter", "1.0.0", &code, |m| {
+        m["api"] = json!("^2.6");
+        m["permissions"]["required"] = json!(grants);
+        m["modelProvider"] = json!({
+            "auth":"none","endpoint":"https://example.invalid/public",
+            "modelsOp":2,"requestOp":3,"eventOp":4
+        });
+        m["services"] = json!({
+            "accounts":{},
+            "routes":[{"id":"private","name":"登录渠道","method":"POST",
+                "endpoint":"https://example.invalid/private","useAccount":true}],
+            "modelProviders":[{"id":"second","name":"第二渠道","route":"private",
+                "modelsOp":5,"requestOp":6,"eventOp":7}]
+        });
+    });
+    let item = install_with_grants(&host, &bytes, grants.map(str::to_string).into())
+        .await
+        .unwrap();
+    let input = r#"{"messages":[]}"#;
+    let mut public = host
+        .start_model("adapter", Some(&item.revision))
+        .await
+        .unwrap();
+    assert_eq!(public.request(input).await.unwrap(), input);
+    drop(public);
+
+    let alias = "marcel-model-v26-7-adapter-second";
+    let mut private = host.start_model(alias, Some(&item.revision)).await.unwrap();
+    assert!(matches!(
+        private.request(input).await,
+        Err(PluginError::Denied(message)) if message.contains("账号")
+    ));
+    drop(private);
+
+    // 2.5 本机若已安装过以编码结果为名的旧包，不能把其历史渠道改投新包。
+    install(&host, &bundle("old.plugin", "1.0.0", ECHO))
+        .await
+        .unwrap();
+    let db = rusqlite::Connection::open(crate::data::DataSourceId::PluginRegistry.path(dir.path()))
+        .unwrap();
+    db.execute("UPDATE plugins SET id=?1 WHERE id='old.plugin'", [alias])
+        .unwrap();
+    assert!(matches!(
+        host.model_identity(alias).await,
+        Err(PluginError::Denied(_))
+    ));
+    assert!(matches!(
+        host.start_model(alias, None).await,
+        Err(PluginError::Denied(_))
+    ));
 }
 
 #[tokio::test]

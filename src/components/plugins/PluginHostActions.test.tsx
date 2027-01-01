@@ -66,6 +66,8 @@ beforeEach(() => {
   invoke.mockReset().mockImplementation(async (cmd) => {
     if (cmd === 'plugin_ui_list') return registry;
     if (cmd === 'plugin_ui_check_host') return;
+    if (cmd === 'plugin_ui_grant_once') return 'native-only';
+    if (cmd === 'plugin_ui_release') return;
     if (cmd === 'plugin_ui_run') return { output: '新稿' };
     throw new Error('未知调用 ' + cmd);
   });
@@ -110,6 +112,64 @@ function edit(value: string) {
 
 describe.each([false, true])('插件宿主原生交互 · mobile=%s', (isMobile) => {
   beforeEach(() => { mobile = isMobile; });
+
+  it('未长期授权时可以按会话授权和单项撤销，敏感内容仍每次核对，不把临时票给插件', async () => {
+    registry = [{ ...item({ view: stack(field, action('draft.read', '', 'body'), submit) }),
+      requestableOperations: ['draft.read'] }];
+    host.scopeId = 'one';
+    await render();
+    await click('便笺');
+    await click('读取当前草稿');
+    await click('取消', prompt());
+    finishClose();
+    expect(read).not.toHaveBeenCalled();
+    expect(invoke).toHaveBeenCalledTimes(1);
+    await click('读取当前草稿');
+    await click('本次会话允许', prompt());
+    finishClose();
+    expect(invoke).toHaveBeenCalledWith('plugin_ui_grant_once', {
+      id: 'org.demo', revision: 'v1', entry: 'note', operation: 'draft.read', scope: 'one',
+    });
+    expect(invoke).toHaveBeenCalledWith('plugin_ui_release', { permit: 'native-only' });
+    expect(read).toHaveBeenCalledOnce();
+    await click('润色');
+    const args = invoke.mock.calls.find(([cmd]) => cmd === 'plugin_ui_run')?.[1];
+    expect(args?.input).toBe(draft);
+    expect(JSON.stringify(args)).not.toContain('native-only');
+    draft = '晚安';
+    await click('读取当前草稿');
+    expect(read).toHaveBeenCalledOnce();
+    expect(prompt().textContent).toContain(draft);
+    expect(prompt().textContent).not.toContain('本次会话允许');
+    await click('取消', prompt());
+    finishClose();
+    await click('撤销临时授权');
+    await click('读取当前草稿');
+    expect(prompt().textContent).toContain('本次会话允许');
+    await click('允许一次', prompt());
+    finishClose();
+    expect(read).toHaveBeenCalledTimes(2);
+    expect(document.body.textContent).not.toContain('撤销临时授权');
+  });
+
+  it('同一次会话内复用低风险操作的许可，换会话后重新询问', async () => {
+    const status = vi.fn(() => '进行中');
+    host.actions['task.status'] = status;
+    registry = [{ ...item({ inline: action('task.status') }), requestableOperations: ['task.status'] }];
+    await render();
+    await click('查看当前任务进度');
+    await click('本次会话允许', prompt());
+    finishClose();
+    await click('查看当前任务进度');
+    expect(prompt()).toBeNull();
+    expect(status).toHaveBeenCalledTimes(2);
+    act(() => owner.abort());
+    host = { ...host, signal: new AbortController().signal };
+    await render();
+    await click('查看当前任务进度');
+    expect(prompt().textContent).toContain('本次会话允许');
+    expect(status).toHaveBeenCalledTimes(2);
+  });
 
   it('读取草稿经本人确认后写入表单，另一次点击才交给 WASM；替换前展示准确内容', async () => {
     await render();
@@ -204,6 +264,20 @@ describe.each([false, true])('插件宿主原生交互 · mobile=%s', (isMobile)
 });
 
 describe('宿主操作的身份边界与取消', () => {
+  it.each([
+    ['ui.notify', '显示应用内通知', '更新完成', '通知会标注来源插件'],
+    ['ui.open', '打开本插件页面', 'tools', '页面标识'],
+  ] as const)('可选 %s 先展示真实内容或目标，取消不签发授权', async (operation, label, input, hint) => {
+    registry = [{ ...item({ inline: action(operation, input) }), requestableOperations: [operation] }];
+    await render();
+    await click(label);
+    expect(prompt().textContent).toContain(hint);
+    expect(prompt().textContent).toContain(input);
+    await click('取消', prompt());
+    finishClose();
+    expect(invoke.mock.calls.map(([name]) => name)).toEqual(['plugin_ui_list']);
+  });
+
   it('旧版没有操作授权，跨插件子位置也不能继承父页面的宿主句柄', async () => {
     registry = [
       item({ inline: stack(action('draft.read'), { kind: 'slot', id: 'tools' }) }),
@@ -314,7 +388,7 @@ describe('宿主操作的身份边界与取消', () => {
     await click('查询记忆');
     expect(prepare).toHaveBeenCalledWith('memory.search', expect.any(AbortSignal), expect.objectContaining({
       pluginId: 'org.demo', revision: 'v1',
-    }));
+    }), undefined, '查询词');
     expect(prompt().textContent).toContain('会话甲 · 记忆服务甲');
     expect(prompt().querySelector('pre')?.textContent).toBe('查询词');
     expect(perform).not.toHaveBeenCalled();

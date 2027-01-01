@@ -10,7 +10,7 @@ import MobileSheet from '@/mobile/ui/MobileSheet';
 import MobileSelect from '@/mobile/ui/MobileSelect';
 import { resetBackHandlers } from '@/lib/backHandler';
 import { pluginChannelUrl } from '@/lib/llmRegistry';
-import { accountPlugin } from '@/lib/modelPlugin.test-fixture';
+import { accountPlugin, multiModelPlugin } from '@/lib/modelPlugin.test-fixture';
 import { pluginChannelStatus, useModelPlugins } from '@/lib/useModelPlugins';
 import {
   isModelPluginEnabled,
@@ -140,7 +140,7 @@ async function render({ mobile = false, active = true, observeModelStatus = fals
   });
 }
 
-async function renderPluginPages(mobile: boolean) {
+async function renderPluginPages(mobile: boolean, active = true) {
   const { PluginUiProvider } = await import('@/components/plugins/PluginUiProvider');
   vi.stubEnv('TAURI_ENV_PLATFORM', mobile ? 'android' : 'windows');
   await act(async () => {
@@ -148,6 +148,7 @@ async function renderPluginPages(mobile: boolean) {
       <PluginUiProvider mobile={mobile}>
         <SearchRegistryProvider>
           <PluginSection
+            active={active}
             desktop={!mobile}
             Sheet={mobile ? MobileSheet : Modal}
             Picker={mobile ? MobileSelect : Select}
@@ -269,9 +270,38 @@ describe('本机插件设置', () => {
     await act(async () => deviceEntry().click());
     await click('保存权限');
     expect(ipc).toHaveBeenLastCalledWith('plugin_change', expect.objectContaining({
-      id: manifest.id, revision: 'r1', grants: ['ui:account'], change: 'enable',
+      id: manifest.id, revision: 'r1', grants: ['ui:account'], change: 'permissions',
     }));
     expect(host.textContent).toContain('界面扩展 · 本机已授权 1/5');
+  });
+
+  it.each([false, true])('只有可见的设置页展示本机获准内嵌区，索引与撤权后都不保留表单（手机 %s）', async (mobile) => {
+    let granted = true;
+    ipc.mockImplementation(async (command) => {
+      if (command === 'plugin_list') return [];
+      if (command === 'plugin_ui_list') return granted ? [{
+        pluginId: 'example.note', pluginName: '便签', revision: '1',
+        contribution: {
+          id: 'style', slot: 'settings.inline', label: '显示选项',
+          inline: { kind: 'input', id: 'title', label: '便签标题' },
+        },
+      }] : [];
+      throw new Error('意外调用 ' + command);
+    });
+    const field = () => host.querySelector('[aria-label="便签标题"]');
+    await renderPluginPages(mobile, false);
+    expect(field()).toBeNull();
+    await renderPluginPages(mobile);
+    expect(host.textContent).toContain('example.note');
+    expect(field()).not.toBeNull();
+    await renderPluginPages(mobile, false);
+    expect(field()).toBeNull();
+    await renderPluginPages(mobile);
+    granted = false;
+    await act(async () => publishPluginList([]));
+    expect(field()).toBeNull();
+    expect(host.textContent).toContain('从文件安装');
+    expect(ipc.mock.calls.every(([cmd]) => cmd === 'plugin_ui_list' || cmd === 'plugin_list')).toBe(true);
   });
 
   it.each([false, true])('设置页由已授权快照打开，插件停用后入口和已开页面都退出（手机 %s）', async (mobile) => {
@@ -390,6 +420,58 @@ describe('本机插件设置', () => {
     expect(host.textContent).toContain('本机已授权 0/1');
   });
 
+  it.each([false, true])('对话控制和自动化分别说明触发条件，按任务授权，安装不触发操作（手机 %s）', async (mobile) => {
+    const next: PluginManifest = {
+      ...manifest, api: '^2.6', actions: [],
+      services: {
+        routes: [], settings: [],
+        hooks: [
+          { event: 'agentMode', op: 1 }, { event: 'agentContext', op: 2 }, { event: 'workflow', op: 3 },
+        ],
+        automations: [
+          { id: 'period', name: '定期更新', event: 'timer', intervalSeconds: 60, op: 4 },
+          { id: 'files', name: '更新索引', event: 'filesChanged', op: 5 },
+          { id: 'up', name: '上线', event: 'connected', op: 6 },
+          { id: 'down', name: '离开', event: 'disconnected', op: 7 },
+        ],
+      },
+      permissions: {
+        required: [],
+        optional: ['hook:agentMode', 'hook:agentContext', 'hook:workflow',
+          'automation:period', 'automation:files', 'automation:up', 'automation:down'],
+      },
+    };
+    const grants = ['hook:workflow', 'automation:files'];
+    pick.mockResolvedValueOnce('routine.zip');
+    ipc.mockResolvedValueOnce([])
+      .mockResolvedValueOnce({ manifest: next, digest: plugin.digest, current: null, downgrade: false })
+      .mockResolvedValueOnce({
+        ...plugin, manifest: next, grants,
+        services: { accounts: [], activeAccount: null, settings: {}, hasData: false },
+      });
+    await render({ mobile });
+    await click('导入插件');
+    const dialog = document.querySelector('[role=dialog]')!;
+    for (const text of [
+      '加入组合', '不能跳过命令审批', '不会收到历史原文', '可能产生费用的子任务',
+      '每 60 秒', '休眠或退出', '在文件管理器改动远程文件后', 'SSH 连接成功后', 'SSH 断开后',
+      '不提供主机地址、文件路径或内容',
+    ]) expect(dialog.textContent).toContain(text);
+    const switches = [...dialog.querySelectorAll<HTMLButtonElement>('[role=switch]')];
+    expect(switches).toHaveLength(7);
+    expect(switches.every((item) => item.getAttribute('aria-checked') === 'false')).toBe(true);
+    for (const label of ['对话组合 · 任务流程', '自动运行 · 更新索引 · files']) {
+      await act(async () => switches.find((item) => item.getAttribute('aria-label') === label)!.click());
+    }
+    await click('安装并启用');
+    expect(ipc.mock.calls.map(([cmd]) => cmd)).toEqual(['plugin_list', 'plugin_inspect', 'plugin_install']);
+    expect(ipc).toHaveBeenLastCalledWith('plugin_install', expect.objectContaining({ grants }));
+    expect(host.textContent).toContain('对话组合 · 已授权 1/3');
+    expect(host.textContent).toContain('在对话模式菜单的「插件组合」中选用');
+    expect(host.textContent).toContain('本机自动化 · 已授权 1/4');
+    expect(host.textContent).not.toContain('自动运行 · 已授权');
+  });
+
   it.each([false, true])('仅有扩展的包逐项授权，展示网络、工具、自动触发和文件风险（手机 %s）', async (mobile) => {
     const extension: PluginManifest = {
       ...manifest, api: '^2.3', actions: [],
@@ -441,6 +523,7 @@ describe('本机插件设置', () => {
     expect(button('试运行')).toBeUndefined();
     await click('管理');
     expect(document.querySelector('[role=dialog]')?.textContent).toContain('需要重新选择');
+    expect(document.querySelector('[role=dialog]')?.textContent).toContain('「插件组合」');
     await click('卸载');
     const warning = document.querySelector('[role=dialog]')!.textContent;
     expect(warning).toContain('原始安装文件和已生成的附件会保留');
@@ -505,6 +588,46 @@ describe('本机插件设置', () => {
     expect(keyField()).toBeNull();
   });
 
+  it.each([false, true])('只有额外供应商时也能查看每个模型地址及授权，管理页指引添加渠道（手机 %s）', async (mobile) => {
+    const multi = multiModelPlugin();
+    multi.manifest.modelProvider = null;
+    ipc.mockResolvedValueOnce([multi]);
+    await render({ mobile });
+    expect(host.textContent).toContain('模型供应商 · 已授权 2/3');
+    expect(host.textContent).toContain('添加渠道');
+    await click('管理');
+    const permissions = document.querySelector('[aria-label="插件权限"]')!;
+    expect(permissions.textContent).toContain('提供模型服务');
+    expect(permissions.textContent).toContain('团队（team）');
+    expect(permissions.textContent).toContain('https://work.example.com/chat');
+    expect(permissions.textContent).toContain('https://paid.example.com/chat');
+    expect(permissions.querySelector('[aria-label="访问服务 · 团队模型"]')?.getAttribute('aria-checked')).toBe('true');
+    expect(permissions.querySelector('[aria-label="访问服务 · 付费模型"]')?.getAttribute('aria-checked')).toBe('false');
+    expect(button('设置密钥')).toBeUndefined();
+    expect(ipc).toHaveBeenCalledOnce();
+  });
+
+  it('换包时提示默认服务移除、供应商地址变更及账号使用变化', async () => {
+    const current = multiModelPlugin();
+    const next = multiModelPlugin().manifest;
+    next.modelProvider = null;
+    next.services!.routes.find((route) => route.id === 'work')!.endpoint = 'https://new.example.com/chat';
+    next.services!.routes.find((route) => route.id === 'free')!.useAccount = true;
+    pick.mockResolvedValueOnce('new.zip');
+    ipc.mockResolvedValueOnce([current]).mockResolvedValueOnce({
+      current, manifest: next, digest: 'new', downgrade: false,
+    });
+    await render();
+    await click('导入插件');
+    const dialog = document.querySelector('[role=dialog]')!;
+    expect(dialog.textContent).toContain('此版本不再提供默认模型服务');
+    expect(dialog.textContent).toContain('模型供应商「团队」（team）的请求地址将更改');
+    expect(dialog.textContent).toContain('https://work.example.com/chat');
+    expect(dialog.textContent).toContain('https://new.example.com/chat');
+    expect(dialog.textContent).toContain('模型供应商「公共」（public）的凭据使用方式将更改');
+    expect(ipc).toHaveBeenCalledTimes(2);
+  });
+
   it.each([false, true])('独立设置及二次确认清除密钥，提交时清空输入，使用新修订（手机 %s）', async (mobile) => {
     const saved = deferred<InstalledPlugin>();
     const changed = vi.fn();
@@ -538,7 +661,7 @@ describe('本机插件设置', () => {
       expect(host.textContent).toContain('添加渠道');
       await click('管理');
       expect(document.body.textContent).toContain('密钥已保存');
-      expect(document.body.textContent).toContain('停用、更新、回退或重新授权会清除模型密钥');
+      expect(document.body.textContent).toContain('停用、换包、回退或修复损坏的授权会清除模型密钥');
       await click('更换密钥');
       expect(keyField()!.value).toBe('');
       const draft = await enterKey('never-submitted');
@@ -686,7 +809,7 @@ describe('本机插件设置', () => {
     await act(async () => document.querySelector<HTMLButtonElement>('[role=switch]')!.click());
     expect(button('更换密钥')!.disabled).toBe(true);
     expect(button('清除密钥')!.disabled).toBe(true);
-    expect(document.body.textContent).toContain('保存权限会清除当前模型密钥');
+    expect(document.body.textContent).toContain('保存权限会保留当前模型密钥');
     await click('回退版本');
     expect(document.body.textContent).toContain('会清除当前模型密钥');
     expect(document.body.textContent).toContain(previous.modelProvider.endpoint);
@@ -698,6 +821,53 @@ describe('本机插件设置', () => {
     await click('导入插件');
     expect(document.body.textContent).toContain('此版本不再提供模型服务');
     expect(document.body.textContent).toContain('会清除当前模型密钥');
+  });
+
+  it.each([false, true])('保留模型密钥时保存失败可重试，停用仍需确认清除（手机 %s）', async (mobile) => {
+    const current = { ...modelPlugin, hasModelKey: true };
+    const next = { ...current, revision: 'r2', grants: [...current.grants, 'host.info'] };
+    ipc.mockResolvedValueOnce([current])
+      .mockRejectedValueOnce({ kind: 'Other', message: '无法保留模型密钥，请检查系统密钥链' })
+      .mockResolvedValueOnce(next)
+      .mockResolvedValueOnce({ ...modelPlugin, enabled: false, revision: 'r3', grants: [] });
+    await render({ mobile });
+    await click('管理');
+    await act(async () => document.querySelector<HTMLButtonElement>('[role=switch]')!.click());
+    await click('保存权限');
+    expect(document.querySelector('[role=alert]')?.textContent).toContain('无法保留模型密钥');
+    expect(document.querySelector('[role=switch]')?.getAttribute('aria-checked')).toBe('true');
+    expect(host.textContent).not.toContain('已更新权限');
+    await click('保存权限');
+    for (const call of [2, 3]) {
+      expect(ipc).toHaveBeenNthCalledWith(call, 'plugin_change', expect.objectContaining({
+        id: current.manifest.id, revision: 'r1', change: 'permissions', grants: next.grants,
+      }));
+    }
+    expect(host.textContent).toContain('已更新权限');
+    await click('管理');
+    expect(document.body.textContent).toContain('密钥已保存');
+    await click('停用插件');
+    expect(document.body.textContent).toContain('会清除当前模型密钥');
+    expect(ipc).toHaveBeenCalledTimes(3);
+    await click('确认停用');
+    expect(ipc).toHaveBeenLastCalledWith('plugin_change', expect.objectContaining({
+      id: next.manifest.id, revision: next.revision, change: 'disable', grants: [],
+    }));
+  });
+
+  it('修复损坏的模型授权时不能根据不可见的密钥状态省去确认', async () => {
+    const broken = { ...modelPlugin, grants: [], problem: '授权记录无法读取', needsRegrant: true };
+    ipc.mockResolvedValueOnce([broken]).mockResolvedValueOnce({ ...modelPlugin, revision: 'r2' });
+    await render();
+    await click('重新授权');
+    await click('授权并启用');
+    expect(document.body.textContent).toContain('如已保存模型密钥');
+    expect(ipc).toHaveBeenCalledTimes(1);
+    await click('确认重新授权');
+    expect(ipc).toHaveBeenLastCalledWith('plugin_change', expect.objectContaining({
+      id: broken.manifest.id, revision: broken.revision, change: 'enable', grants: ['model.provider'],
+    }));
+    expect(host.textContent).toContain('已重新授权并启用');
   });
 
   it.each([
@@ -948,7 +1118,7 @@ describe('本机插件设置', () => {
     expect(ipc.mock.calls.slice(1).map((c) => c[1])).toEqual([
       expect.objectContaining({ change: 'disable', revision: 'r1', grants: [] }),
       expect.objectContaining({ change: 'enable', revision: 'r2', grants: [] }),
-      expect.objectContaining({ change: 'enable', revision: 'r3', grants: ['host.info'] }),
+      expect.objectContaining({ change: 'permissions', revision: 'r3', grants: ['host.info'] }),
     ]);
   });
 
@@ -1085,8 +1255,12 @@ describe('插件服务与账号入口', () => {
   });
 
   it.each([false, true])('逐项披露授权和换令牌地址，未勾选的服务不会在登录时取得凭据（手机 %s）', async (mobile) => {
-    const { manifest, digest, grants } = loggedOut;
-    const installed = { ...loggedOut, grants: [...grants, 'storage.local'] };
+    const { digest, grants } = loggedOut;
+    const { manifest } = accountPlugin(loggedOut.manifest.id);
+    manifest.api = '^2.6';
+    manifest.services!.routes[0].queryKeys = ['关键词', 'page size'];
+    manifest.services!.routes[1].queryKeys = ['未授权参数'];
+    const installed = { ...loggedOut, manifest, grants: [...grants, 'storage.local'] };
     pick.mockResolvedValueOnce('service.zip');
     ipc.mockResolvedValueOnce([]).mockResolvedValueOnce({
       manifest, digest, current: null, downgrade: false,
@@ -1098,6 +1272,7 @@ describe('插件服务与账号入口', () => {
       'https://login.example.com/authorize', 'https://login.example.com/tenant', 'https://token.example.com/token',
       '公开配置', 'marcel-public', 'models、usage', 'X-Api-Key', '使用当前账号', 'https://models.example.com/v1/chat',
       'GET', 'https://models.example.com/catalog', 'POST', 'https://usage.example.com/quota', '在本机保存和读取数据',
+      '"关键词"', '"page size"', '"未授权参数"', '参数值可能写入服务日志',
     ]) expect(preview).toContain(expected);
     expect(preview).not.toContain('Bearer');
     const choices = sheet().querySelectorAll('[role=switch]');
@@ -1114,6 +1289,9 @@ describe('插件服务与账号入口', () => {
     await click('插件设置');
     expect(sheet().textContent).toContain('https://models.example.com/v1/chat');
     expect(sheet().textContent).toContain('https://models.example.com/catalog');
+    expect(sheet().textContent).toContain('"关键词"');
+    expect(sheet().textContent).toContain('参数值可能写入服务日志');
+    expect(sheet().textContent).not.toContain('未授权参数');
     expect(sheet().textContent).not.toContain('https://usage.example.com/quota');
     expect(sheet().textContent).toContain('涉及不同来源');
     expect(ipc).toHaveBeenCalledTimes(3);
@@ -1388,24 +1566,120 @@ describe('插件服务与账号入口', () => {
     expect(document.body.innerHTML).not.toContain(secret);
   });
 
-  it('已登录时修改权限或停用必须再次确认，取消后保留授权草稿', async () => {
+  it.each([false, true])('给已保存账号增加接收地址，逐一确认新增地址，取消后保留草稿（手机 %s）', async (mobile) => {
     ipc.mockResolvedValueOnce([logged]);
+    await render({ mobile });
+    await click('管理');
+    await toggle(0);
+    await click('保存权限');
+    for (const detail of ['访问令牌', '个人', '查询额度', 'POST', 'https://usage.example.com/quota', '保留账号、凭据和账号数据']) {
+      expect(sheet().textContent).toContain(detail);
+    }
+    expect(sheet().textContent).not.toContain('https://models.example.com/catalog');
+    expect(sheet().textContent).not.toContain('移除此插件的全部账号');
+    await click('取消');
+    expect(sheet().querySelector('[role=switch]')?.getAttribute('aria-checked')).toBe('true');
+    await click('停用插件');
+    expect(button('确认停用')).toBeDefined();
+    expect(sheet().textContent).toContain('全部账号、凭据和账号数据');
+    await click('取消');
+    expect(ipc).toHaveBeenCalledTimes(1);
+    const accepted = [...logged.grants, 'network:quota'];
+    ipc.mockResolvedValueOnce({ ...logged, grants: accepted, revision: 'two' });
+    await click('保存权限');
+    await click('允许并保存');
+    expect(ipc).toHaveBeenLastCalledWith('plugin_change', expect.objectContaining({
+      id: logged.manifest.id, revision: logged.revision, change: 'permissions', grants: accepted,
+    }));
+    expect(host.textContent).toContain('当前账号 个人');
+    expect(host.textContent).toContain('已更新权限');
+  });
+
+  it.each([false, true])('取消服务授权或改普通权限不要求重新登录，不重复确认原有地址（手机 %s）', async (mobile) => {
+    const services = { ...logged.services!, hasData: true };
+    const current = { ...logged, services, grants: [...logged.grants, 'network:quota'] };
+    const next = { ...logged, services, revision: 'two', grants: [...logged.grants, 'storage.local'] };
+    ipc.mockResolvedValueOnce([current]).mockResolvedValueOnce(next);
+    await render({ mobile });
+    await click('管理');
+    await toggle(0);
+    await toggle(1);
+    expect(sheet().textContent).toContain('保存权限会保留账号、凭据和账号数据');
+    await click('保存权限');
+    expect(ipc).toHaveBeenLastCalledWith('plugin_change', {
+      id: logged.manifest.id, revision: logged.revision, change: 'permissions', grants: next.grants, requestId: expect.any(String),
+    });
+    expect(host.textContent).toContain('当前账号 个人');
+    await click('插件设置');
+    expect(button('清除数据')).toBeDefined();
+  });
+
+  it('确认新增服务时账号已切换，刷新后不为新的账号自动授权', async () => {
+    const updated = {
+      ...logged, services: {
+        ...logged.services!, accounts: [{ id: 'acct-b', label: '工作', needsLogin: false }], activeAccount: 'acct-b',
+      }, revision: 'two',
+    };
+    ipc.mockResolvedValueOnce([logged])
+      .mockRejectedValueOnce({ kind: 'PluginConflict', message: '账号已更改' })
+      .mockResolvedValueOnce([updated]);
     await render();
     await click('管理');
     await toggle(0);
     await click('保存权限');
-    expect(sheet().textContent).toContain('全部账号、凭据和账号数据');
-    await click('取消');
-    await click('停用插件');
-    expect(button('确认停用')).toBeDefined();
-    await click('取消');
-    expect(ipc).toHaveBeenCalledTimes(1);
-    const accepted = [...logged.grants, 'network:quota'];
-    ipc.mockResolvedValueOnce({ ...loggedOut, grants: accepted, revision: 'two' });
+    expect(sheet().textContent).toContain('个人');
+    await click('允许并保存');
+    expect(host.textContent).toContain('账号已更改');
+    expect(host.textContent).toContain('当前账号 工作');
+    expect(host.textContent).not.toContain('已更新权限');
+    await click('管理');
+    expect(sheet().querySelector('[role=switch]')?.getAttribute('aria-checked')).toBe('false');
+    expect(ipc.mock.calls.map(([name]) => name)).toEqual(['plugin_list', 'plugin_change', 'plugin_list']);
+  });
+
+  it('手机核对新增接收方只列出会附带密钥的地址，系统返回不会授权', async () => {
+    const services = logged.manifest.services!;
+    const current: InstalledPlugin = {
+      ...logged, manifest: {
+        ...logged.manifest,
+        permissions: { required: logged.grants, optional: ['network:quota', 'network:public', 'network:detail'] },
+        services: {
+          ...services, accounts: { header: 'X-Api-Key', prefix: '' },
+          routes: [
+            ...services.routes,
+            { id: 'public', name: '免登录', method: 'GET', useAccount: false, endpoint: 'https://free.example.com/list' },
+            { id: 'detail', name: '明细', method: 'GET', useAccount: true, endpoint: 'https://usage.example.com/detail' },
+          ],
+        },
+      },
+    };
+    ipc.mockResolvedValueOnce([current]);
+    await render({ mobile: true });
+    await click('管理');
+    for (const i of [0, 1, 2]) await toggle(i);
     await click('保存权限');
-    await click('保存并移除账号');
+    expect(sheet().textContent).toContain('所选账号的密钥');
+    expect(sheet().textContent).toContain('https://usage.example.com/quota');
+    expect(sheet().textContent).toContain('https://usage.example.com/detail');
+    expect(sheet().textContent).not.toContain('https://free.example.com/list');
+    await act(async () => { window.__marcelHandleBack!(); });
+    expect(ipc).toHaveBeenCalledTimes(1);
+    await click('管理');
+    expect(button('保存权限')).toBeUndefined();
+  });
+
+  it('授权记录损坏时明确提示账号会移除，二次确认后才重新启用', async () => {
+    const broken = { ...logged, services: null, grants: [], needsRegrant: true, problem: '授权记录无法读取' };
+    ipc.mockResolvedValueOnce([broken]).mockResolvedValueOnce({ ...loggedOut, revision: 'two' });
+    await render({ mobile: true });
+    await click('重新授权');
+    await click('授权并启用');
+    expect(sheet().textContent).toContain('如已保存账号');
+    expect(sheet().textContent).not.toContain('保存权限会保留账号');
+    expect(ipc).toHaveBeenCalledTimes(1);
+    await click('确认重新授权');
     expect(ipc).toHaveBeenLastCalledWith('plugin_change', expect.objectContaining({
-      id: logged.manifest.id, revision: logged.revision, change: 'enable', grants: accepted,
+      id: broken.manifest.id, revision: broken.revision, change: 'enable', grants: logged.grants,
     }));
     expect(host.textContent).toContain('请在「插件设置」登录账号');
   });

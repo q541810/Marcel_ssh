@@ -25,6 +25,45 @@ fn read(json: &Value) -> Result<Manifest> {
 }
 
 #[test]
+fn profile_controls_require_26_even_with_a_broad_version_range() {
+    for event in HookEvent::ALL
+        .into_iter()
+        .filter(|event| event.profile_only())
+    {
+        let mut json = bundle();
+        let permission = format!("hook:{}", event.as_str());
+        json["api"] = json!("^2");
+        json["services"] = json!({"hooks":[{"event":event,"op":12}]});
+        json["permissions"] = json!({"required":[],"optional":[permission]});
+        json["platforms"] = json!(["windows", "android", Device::CURRENT.platform]);
+        if matches!(Device::CURRENT.platform, "windows" | "android") {
+            json["platforms"] = json!(["windows", "android"]);
+        }
+        let m = read(&json).unwrap();
+        for platform in ["windows", "android"] {
+            let old = Device {
+                platform,
+                api: "2.5.9",
+                ..Device::CURRENT
+            };
+            assert!(matches!(
+                m.check_for(old),
+                Err(PluginError::Incompatible(_))
+            ));
+            assert!(m
+                .check_for(Device {
+                    platform,
+                    ..Device::CURRENT
+                })
+                .is_ok());
+        }
+        assert!(m.check_grants(&[]).is_ok());
+        assert!(m.check_grants(&[permission]).is_ok());
+        assert!(m.check_grants(&["hook:beforeModel".into()]).is_err());
+    }
+}
+
+#[test]
 fn extensions_are_independently_granted_without_model_or_action() {
     let m = read(&bundle()).unwrap();
     assert!(m.model_provider.is_none() && m.actions.is_empty());

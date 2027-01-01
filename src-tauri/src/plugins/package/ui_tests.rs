@@ -24,6 +24,59 @@ fn read(json: &Value) -> Result<Manifest> {
     Ok(parse(&archive(json.to_string().as_bytes()))?.manifest)
 }
 
+#[test]
+fn new_slots_and_file_or_terminal_operations_require_26_on_both_platforms() {
+    for (slot, operation) in [
+        ("app.workspace.tab", None),
+        ("app.sidebar.inline", None),
+        ("settings.inline", None),
+        ("agent.empty", None),
+        ("terminal.tab", Some("terminal.inspect")),
+        ("files.menu", Some("files.list")),
+        ("files.menu", Some("files.mkdir")),
+        ("files.menu", Some("files.rename")),
+    ] {
+        let mut v = bundle();
+        let mut entry = json!({"id":"panel","slot":slot,"label":"测试"});
+        if slot == "agent.empty" {
+            entry["mode"] = json!("replace");
+        }
+        let content = if let Some(op) = operation {
+            v["permissions"]["optional"] = json!(["ui:extra", format!("host:{op}")]);
+            json!({"kind":"host","operation":op,"label":"执行"})
+        } else {
+            json!({"kind":"text","text":"内容"})
+        };
+        entry[if slot.ends_with(".tab") || slot == "files.menu" {
+            "view"
+        } else {
+            "inline"
+        }] = content;
+        v["ui"][0] = entry;
+        let mut m = read(&v).unwrap_or_else(|e| panic!("{slot} {operation:?} {e}"));
+        m.platforms = vec!["windows".into(), "android".into()];
+        for platform in ["windows", "android"] {
+            let current = Device {
+                platform,
+                ..Device::CURRENT
+            };
+            let old = Device {
+                api: "2.5.99",
+                ..current
+            };
+            assert!(matches!(
+                m.check_for(old),
+                Err(PluginError::Incompatible(_))
+            ));
+            m.check_for(current).unwrap();
+        }
+        if slot == "app.workspace.tab" {
+            v["ui"][0]["presentation"] = json!("float");
+            assert!(read(&v).is_err());
+        }
+    }
+}
+
 fn host_panel() -> Value {
     let mut m = bundle();
     m["api"] = json!("^2.5");

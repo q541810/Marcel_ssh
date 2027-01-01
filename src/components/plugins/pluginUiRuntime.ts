@@ -20,6 +20,9 @@ export interface HostQuestion {
   input: string;
   target?: string;
   reason?: string;
+  /** 由宿主提供。对话或会话切换时，记住的选择随该目标释放。 */
+  grant?: { remember: boolean; permissionOnly: boolean };
+  shareMetrics?: boolean;
   options?: { label: string; value: string }[];
 }
 

@@ -87,6 +87,7 @@ async fn setup<R: Runtime>(app: &App<R>, path: &Path) -> AgentHostRequest {
     assert!(app.manage(manager));
     assert!(app.manage(state));
     AgentHostRequest {
+        permit: None,
         id: ID.into(),
         revision: installed.revision,
         entry: "main".into(),

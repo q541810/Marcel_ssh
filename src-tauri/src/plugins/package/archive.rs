@@ -181,6 +181,22 @@ fn read_manifest(bytes: &[u8]) -> Result<Manifest> {
             json["app"].as_str(),
             semver::Version::new(2, 0, 0),
         )?;
+        let empty_routes = json["services"]["routes"].as_array().is_some_and(|routes| {
+            routes
+                .iter()
+                .any(|r| r["queryKeys"].as_array().is_some_and(Vec::is_empty))
+        });
+        if (empty_routes
+            || ["modelProviders", "automations"].iter().any(|key| {
+                json["services"]
+                    .get(*key)
+                    .and_then(|v| v.as_array())
+                    .is_some_and(Vec::is_empty)
+            }))
+            && range.matches(&semver::Version::new(2, 5, u64::MAX))
+        {
+            return Err(invalid("兼容 2.5 时请省略空的 modelProviders、automations 和 queryKeys 列表，或把 api 下限设为 2.6"));
+        }
         if Services::only_empty_contract_fields(&json["services"])
             && range.matches(&semver::Version::new(2, 4, u64::MAX))
         {
@@ -226,9 +242,11 @@ fn read_manifest(bytes: &[u8]) -> Result<Manifest> {
                 .as_array()
                 .is_some_and(|v| v.iter().all(serde_json::Value::is_object))
         })
-        || json
-            .get("modelProvider")
-            .is_some_and(|model| !model.is_object() || !model["auth"].is_string())
+        || json.get("modelProvider").is_some_and(|model| {
+            !model.is_object()
+                || !model["auth"].is_string()
+                || model.get("streamFormat").is_some_and(|v| !v.is_string())
+        })
         || json
             .get("services")
             .is_some_and(|services| !Services::named_fields(services))

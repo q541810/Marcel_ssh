@@ -105,6 +105,72 @@ async fn installed_host_ui(manager: &PluginManager) -> Installed {
 }
 
 #[tokio::test]
+async fn temporary_consent_is_bound_to_revision_entry_operation_scope_and_one_execution() {
+    let dir = tempfile::tempdir().unwrap();
+    let manager = PluginManager::new(dir.path());
+    let first = installed_host_ui(&manager).await;
+    let entries = manager.ui_list().await.unwrap();
+    assert_eq!(entries[0].requestable_operations, ["draft.replace"]);
+    let id = first.manifest.id.clone();
+    let rev = first.revision.clone();
+    let grant = |entry: &str, op: &str| {
+        manager.grant_ui_once(
+            id.clone(),
+            rev.clone(),
+            entry.into(),
+            op.into(),
+            "one".into(),
+        )
+    };
+    for (entry, op) in [
+        ("clock", "host.info"),
+        ("clock", "terminal.execute"),
+        ("badge", "ui.notify"),
+    ] {
+        assert!(grant(entry, op).await.is_err());
+    }
+    let permit = grant("clock", "draft.replace").await.unwrap();
+    assert!(manager.for_ui(Some(&permit), "two").is_err());
+    let host = manager.for_ui(Some(&permit), "one").unwrap();
+    let check = |op: &str| host.check_ui_host(id.clone(), rev.clone(), "clock".into(), op.into());
+    check("draft.replace").await.unwrap();
+    assert!(check("draft.read").await.is_err());
+    assert!(manager
+        .check_ui_host(
+            id.clone(),
+            rev.clone(),
+            "clock".into(),
+            "draft.replace".into()
+        )
+        .await
+        .is_err());
+    let run = || {
+        host.ui_host_request(
+            id.clone(),
+            rev.clone(),
+            "clock".into(),
+            "draft.replace".into(),
+            request(),
+        )
+    };
+    let pending = run().await.unwrap();
+    assert!(run().await.is_err());
+    manager.release_ui_permit(&permit);
+    assert!(pending.finish().await.is_err());
+    assert!(check("draft.replace").await.is_err());
+    assert!(manager.for_ui(Some(&permit), "one").is_err());
+    let old = grant("clock", "draft.replace").await.unwrap();
+    let stale = manager.for_ui(Some(&old), "one").unwrap();
+    let next = activate(&manager, &first, Change::Permissions, &["ui:clock"]).await;
+    for revision in [rev, next.revision] {
+        assert!(stale
+            .check_ui_host(id.clone(), revision, "clock".into(), "draft.replace".into())
+            .await
+            .is_err());
+    }
+}
+
+#[tokio::test]
 async fn workspace_cannot_borrow_draft_access_from_another_authorized_entry() {
     let dir = tempfile::tempdir().unwrap();
     let manager = PluginManager::new(dir.path());

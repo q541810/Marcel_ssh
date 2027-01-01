@@ -30,6 +30,7 @@ use crate::AppState;
 #[cfg_attr(test, derive(Clone))]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct AgentHostRequest {
+    permit: Option<String>,
     id: String,
     revision: String,
     entry: String,
@@ -86,6 +87,7 @@ pub async fn plugin_agent_host_target(
     manager: State<'_, PluginManager>,
     request: AgentHostRequest,
 ) -> std::result::Result<HostSelection, AppError> {
+    let manager = manager.for_ui(request.permit.as_deref(), &request.conversation_id)?;
     if !matches!(
         request.operation.as_str(),
         "memory.search" | "memory.add" | "model.ask"
@@ -122,6 +124,7 @@ pub async fn plugin_agent_host_operation(
     manager: State<'_, PluginManager>,
     request: AgentHostRequest,
 ) -> std::result::Result<String, AppError> {
+    let manager = manager.for_ui(request.permit.as_deref(), &request.conversation_id)?;
     if request.expected_model.is_some() {
         return Err(PluginError::Invalid("模型渠道仅供确认前核对".into()).into());
     }

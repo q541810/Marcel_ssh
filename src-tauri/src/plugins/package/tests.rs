@@ -339,6 +339,7 @@ pub(super) fn provider_manifest() -> Manifest {
         models_op: 2,
         request_op: 3,
         event_op: 4,
+        stream_format: None,
     });
     m
 }

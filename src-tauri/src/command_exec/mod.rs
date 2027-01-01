@@ -39,6 +39,7 @@ mod local_transport;
 mod manager;
 pub(crate) mod sudo;
 mod sudo_script;
+mod terminal;
 mod ticket;
 
 pub(crate) use executor::emit_output as emit_tool_output;
@@ -48,10 +49,10 @@ pub(crate) use executor::SshExecTransport;
 pub use job::{JobInfo, JobOutputResult, JobStatus};
 pub use ledger::LEDGER_FILE_NAME;
 pub use local_transport::LocalExecTransport;
+pub(crate) use manager::BACKGROUND_JOB_TIMEOUT;
 pub use manager::{
     CommandExecutionManager, DetachableOutcome, JobCaller, JobFilter, SubmitOutcome,
 };
-pub(crate) use manager::BACKGROUND_JOB_TIMEOUT;
 pub use ticket::{
     truncate_display, CancelReason, CommandSource, CommandTicket, ExecutionSnapshot,
     ExecutionStatus, StreamTarget,

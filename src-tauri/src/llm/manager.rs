@@ -48,6 +48,43 @@ pub struct LlmManager {
 
 type ConfirmedPlugin = (crate::plugins::PluginManager, String);
 
+/// 仅已通过渠道重试条件、还有余量的尝试可交给调用方延后或叫停。
+/// 不传模型正文、请求、服务地址或原始错误。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RetryCause {
+    Empty,
+    Request,
+    Stream,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct PendingRetry {
+    pub cause: RetryCause,
+    pub attempt: u32,
+    pub max_retries: u32,
+    pub delay: Duration,
+}
+
+#[async_trait::async_trait]
+pub(crate) trait RetryPolicy: Sync {
+    async fn delay(&self, retry: PendingRetry) -> Result<Duration, AppError>;
+    async fn recheck(&self) -> Result<(), AppError>;
+}
+
+async fn cancellable<T>(
+    cancel: &mut Option<&mut watch::Receiver<bool>>,
+    work: impl std::future::Future<Output = Result<T, AppError>>,
+) -> Result<T, AppError> {
+    match cancel {
+        Some(rx) => tokio::select! {
+            biased;
+            _ = rx.wait_for(|stopped| *stopped) => Err(AppError::Cancelled("LLM 请求已取消".into())),
+            result = work => result,
+        },
+        None => work.await,
+    }
+}
+
 /// 按配置里的协议选适配器——**协议差异唯一的分叉点**，加新协议在这里接一行。
 fn build_provider(
     config: &LlmConfig,
@@ -136,6 +173,27 @@ impl LlmManager {
         cancel_rx: Option<&mut watch::Receiver<bool>>,
         invalidated_provider_outputs: &mut Vec<String>,
     ) -> Result<LlmMessage, AppError> {
+        self.stream_chat_with_policy(
+            messages,
+            tools,
+            event_tx,
+            cancel_rx,
+            invalidated_provider_outputs,
+            None,
+        )
+        .await
+    }
+
+    /// 策略只影响这一轮请求，不改变同一 manager 上的审批、摘要或其他请求。
+    pub(crate) async fn stream_chat_with_policy(
+        &self,
+        messages: &[LlmMessage],
+        tools: &[ToolDefinition],
+        event_tx: &mpsc::UnboundedSender<StreamEvent>,
+        cancel_rx: Option<&mut watch::Receiver<bool>>,
+        invalidated_provider_outputs: &mut Vec<String>,
+        retry_policy: Option<&dyn RetryPolicy>,
+    ) -> Result<LlmMessage, AppError> {
         self.stream_chat_internal(
             messages,
             tools,
@@ -146,6 +204,7 @@ impl LlmManager {
             },
             cancel_rx,
             invalidated_provider_outputs,
+            retry_policy,
         )
         .await
     }
@@ -173,6 +232,7 @@ impl LlmManager {
             },
             cancel_rx,
             &mut invalidated,
+            None,
         )
         .await
     }
@@ -195,6 +255,7 @@ impl LlmManager {
             StreamOptions::default(),
             cancel_rx,
             &mut invalidated,
+            None,
         )
         .await
     }
@@ -205,6 +266,7 @@ impl LlmManager {
     }
 
     /// 内部核心请求生命周期与重试调度状态机
+    #[allow(clippy::too_many_arguments)]
     async fn stream_chat_internal(
         &self,
         messages: &[LlmMessage],
@@ -213,6 +275,7 @@ impl LlmManager {
         options: StreamOptions<'_>,
         mut cancel_rx: Option<&mut watch::Receiver<bool>>,
         invalidated_provider_outputs: &mut Vec<String>,
+        retry_policy: Option<&dyn RetryPolicy>,
     ) -> Result<LlmMessage, AppError> {
         let sink = options.sink;
         let max_retries = self.config.max_retries;
@@ -276,98 +339,79 @@ impl LlmManager {
                 request_fut.await
             };
 
-            // 2. 判定执行结果与重试决策
-            match result {
-                Ok(msg) => {
-                    // 2a. 「有效正文为空」哑火（无正文且无工具调用）：视为一次
-                    //     可重试的瞬态失败（思维链不算正文）。消费同一重试预算，
-                    //     通过后按空响应返回，由上层决定如何收尾（不静默丢消息）。
-                    if attempt < max_attempts && is_effectively_empty_response(&msg) {
-                        let err_msg =
-                            "模型未输出正文（仅有思考过程或无内容），将自动重试".to_string();
-                        log::warn!(
-                            "LLM 响应正文为空 (尝试 {}/{}): {}，{}s 后重试",
-                            attempt,
-                            max_attempts,
-                            err_msg,
-                            delay.as_secs_f32(),
-                        );
-                        let _ = event_tx.send(StreamEvent::Retrying {
-                            attempt,
-                            max_attempts,
-                            delay_secs: delay.as_secs_f32(),
-                            last_error: err_msg,
-                            // 空响应没有可见正文；思考过程照旧由下一轮覆盖
-                            discard_partial: false,
-                        });
-                        // sink（摘要等内嵌调用）：重试新一轮前清空已展示进度，
-                        // 与错误重试路径一致，避免残留"上一尝试"的进度文本。
-                        if let Some(s) = sink {
-                            (s.reset)();
-                        }
-                        // 重试等待（支持毫秒级打断取消）
-                        if let Some(ref mut rx) = cancel_rx {
-                            tokio::select! {
-                                _ = tokio::time::sleep(delay) => {},
-                                _ = rx.changed() => {
-                                    return Err(AppError::Cancelled("LLM 请求已取消".into()));
-                                }
-                            }
-                        } else {
-                            tokio::time::sleep(delay).await;
-                        }
-                        continue;
-                    }
-                    return Ok(msg);
-                }
+            // 2. 只有通过同一份预算和可重试性判断之后，才允许本次请求的策略介入。
+            let (cause, err_msg) = match result {
+                Ok(msg) if attempt < max_attempts && is_effectively_empty_response(&msg) => (
+                    RetryCause::Empty,
+                    "模型未输出正文（仅有思考过程或无内容），将自动重试".to_owned(),
+                ),
+                Ok(msg) => return Ok(msg),
                 Err(err) => {
-                    let is_retryable =
-                        err.is_retryable(phase, &self.retry_conditions, retry_on_timeout);
-
-                    if attempt >= max_attempts || !is_retryable {
+                    if attempt >= max_attempts
+                        || !err.is_retryable(phase, &self.retry_conditions, retry_on_timeout)
+                    {
                         return Err(AppError::from(err));
                     }
-
-                    let err_msg = err.to_string();
-                    log::warn!(
-                        "LLM 请求失败 (尝试 {}/{}): {}，{}s 后重试",
-                        attempt,
-                        max_attempts,
-                        err_msg,
-                        delay.as_secs_f32(),
-                    );
-
-                    // 首包后断线：前端已经画出了半截回复，通知它撤掉再等新一轮。
-                    let discard_partial = phase == RequestPhase::Streaming;
-                    let _ = event_tx.send(StreamEvent::Retrying {
-                        attempt,
-                        max_attempts,
-                        delay_secs: delay.as_secs_f32(),
-                        last_error: err_msg,
-                        discard_partial,
-                    });
-                    if discard_partial {
-                        if let Some(s) = sink {
-                            (s.reset)();
-                        }
-                    }
-
-                    // 3. 重试等待（支持毫秒级打断取消）
-                    if let Some(ref mut rx) = cancel_rx {
-                        tokio::select! {
-                            _ = tokio::time::sleep(delay) => {},
-                            _ = rx.changed() => {
-                                return Err(AppError::Cancelled("LLM 请求已取消".into()));
-                            }
-                        }
+                    let cause = if phase == RequestPhase::Streaming {
+                        RetryCause::Stream
                     } else {
-                        tokio::time::sleep(delay).await;
-                    }
+                        RetryCause::Request
+                    };
+                    (cause, err.to_string())
+                }
+            };
+
+            let delay = match retry_policy {
+                None => delay,
+                Some(policy) => {
+                    let retry = PendingRetry {
+                        cause,
+                        attempt,
+                        max_retries,
+                        delay,
+                    };
+                    delay.max(cancellable(&mut cancel_rx, policy.delay(retry)).await?)
+                }
+            };
+            log::warn!(
+                "LLM 请求失败 (尝试 {}/{}): {}，{}s 后重试",
+                attempt,
+                max_attempts,
+                err_msg,
+                delay.as_secs_f32(),
+            );
+
+            // 首包后断线才撤掉半截正文。空响应的思考仍由下一次尝试覆盖。
+            let discard_partial = cause == RetryCause::Stream;
+            let _ = event_tx.send(StreamEvent::Retrying {
+                attempt,
+                max_attempts,
+                delay_secs: delay.as_secs_f32(),
+                last_error: err_msg,
+                discard_partial,
+            });
+            if discard_partial || cause == RetryCause::Empty {
+                if let Some(s) = sink {
+                    (s.reset)();
                 }
             }
+
+            // 3. 等待期间停止或策略失效都不能再发请求。
+            cancellable(&mut cancel_rx, async {
+                tokio::time::sleep(delay).await;
+                if let Some(policy) = retry_policy {
+                    policy.recheck().await?;
+                }
+                Ok(())
+            })
+            .await?;
         }
     }
 }
+
+#[cfg(test)]
+#[path = "manager_retry_tests.rs"]
+mod retry_tests;
 
 #[cfg(test)]
 mod tests {

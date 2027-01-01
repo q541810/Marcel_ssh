@@ -44,22 +44,102 @@ pub(super) struct Paused {
     extension: bool,
 }
 
+/// 旧客户端要求完整路径是单个插件标识，否则连其他设置也无法同步。
+/// 长度以 ASCII 字节计，允许插件与供应商名称都含分隔符，不允许多层编码。
+pub(crate) fn model_channel_parts(id: &str) -> Option<(&str, Option<&str>)> {
+    use super::package::PROVIDER_CHANNEL_PREFIX as PREFIX;
+    if !super::valid_plugin_id(id) {
+        return None;
+    }
+    let Some(encoded) = id.strip_prefix(PREFIX) else {
+        return Some((id, None));
+    };
+    let (length, ids) = encoded.split_once('-')?;
+    if length.starts_with('0') || !length.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let (plugin, tail) = ids.split_at_checked(length.parse().ok()?)?;
+    let variant = tail.strip_prefix('-')?;
+    let valid = |s: &str| super::valid_plugin_id(s) && !s.starts_with(PREFIX);
+    (valid(plugin) && valid(variant)).then_some((plugin, Some(variant)))
+}
+
+/// 2.5 及更早版本没有保留该前缀。如设备确实有同名旧包，不能把旧渠道交给新接收方。
+fn check_collision(db: &Registry, alias: Option<String>) -> Result<()> {
+    if let Some(id) = alias {
+        if db.current(&id)?.is_some() {
+            return Err(PluginError::Denied(
+                "此模型渠道与旧插件标识冲突，请先核对本机插件".into(),
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn model_unavailable() -> PluginError {
+    PluginError::Denied("本机模型供应商不可用，请检查安装和授权".into())
+}
+
+impl Installed {
+    fn selected_model(&self, variant: Option<&str>) -> Result<(ModelProvider, &str)> {
+        if !self.enabled
+            || self.needs_regrant
+            || self.problem.is_some()
+            || !self.grants.iter().any(|g| g == super::MODEL_PROVIDER)
+        {
+            return Err(model_unavailable());
+        }
+        let Some(id) = variant else {
+            let provider = self
+                .manifest
+                .model_provider
+                .clone()
+                .ok_or_else(model_unavailable)?;
+            return Ok((provider, &self.manifest.name));
+        };
+        let services = self
+            .manifest
+            .services
+            .as_ref()
+            .ok_or_else(model_unavailable)?;
+        let provider = services
+            .model_providers
+            .iter()
+            .find(|p| p.id == id)
+            .ok_or_else(model_unavailable)?;
+        let route = provider.route(services).ok_or_else(model_unavailable)?;
+        if !self.services_available()
+            || !self.grants.contains(&route.permission())
+            || (route.use_account && !self.grants.iter().any(|g| g == super::ACCOUNT_USE))
+        {
+            return Err(PluginError::Denied(
+                "请先授权此模型供应商所需的网络服务和账号".into(),
+            ));
+        }
+        Ok((provider.resolve(route), &provider.name))
+    }
+}
+
 impl PluginManager {
     /// 仅确认用户即将选择的模型插件，不扫描其他包或探测密钥链。
     pub(crate) async fn model_identity(&self, id: &str) -> Result<(String, String)> {
-        let id = id.to_owned();
+        let (plugin, variant) = model_channel_parts(id).ok_or_else(model_unavailable)?;
+        let alias = variant.map(|_| id.to_owned());
+        let id = plugin.to_owned();
         let db = self.registry.clone();
-        let item = blocking(move || db.current(&id))
-            .await?
-            .filter(|item| {
-                item.enabled
-                    && !item.needs_regrant
-                    && item.problem.is_none()
-                    && item.manifest.model_provider.is_some()
-                    && item.grants.iter().any(|g| g == super::MODEL_PROVIDER)
-            })
-            .ok_or_else(|| PluginError::Denied("本机模型插件不可用，请检查安装和授权".into()))?;
-        Ok((item.revision, item.manifest.name))
+        let item = blocking(move || {
+            check_collision(&db, alias)?;
+            db.current(&id)
+        })
+        .await?
+        .ok_or_else(model_unavailable)?;
+        let (_, name) = item.selected_model(variant)?;
+        let label = if variant.is_some() {
+            format!("{} · {name}", item.manifest.name)
+        } else {
+            name.into()
+        };
+        Ok((item.revision, label))
     }
 
     pub(crate) async fn start_model(
@@ -71,7 +151,10 @@ impl PluginManager {
             Some(revision) => revision.to_owned(),
             None => {
                 let db = self.registry.clone();
-                let id = id.to_owned();
+                let id = model_channel_parts(id)
+                    .ok_or_else(model_unavailable)?
+                    .0
+                    .to_owned();
                 blocking(move || db.current(&id))
                     .await?
                     .ok_or_else(|| {
@@ -92,18 +175,21 @@ impl PluginManager {
         revision: &str,
         request_id: String,
     ) -> Result<ModelSession> {
+        let (plugin, variant) = model_channel_parts(id).ok_or_else(model_unavailable)?;
+        let alias = variant.map(|_| id.to_owned());
         let key = Target {
-            id: id.into(),
+            id: plugin.into(),
             revision: revision.into(),
         };
         let ticket = self.execution.start(request_id, Some(key.clone()))?;
         let db = self.registry.clone();
-        let current = ticket.wait(blocking(move || enabled(&db, &key))).await?;
-        let provider = current
-            .manifest
-            .model_provider
-            .clone()
-            .ok_or_else(|| PluginError::Denied("此插件未提供模型服务".into()))?;
+        let current = ticket
+            .wait(blocking(move || {
+                check_collision(&db, alias)?;
+                enabled(&db, &key)
+            }))
+            .await?;
+        let (provider, _) = current.selected_model(variant)?;
 
         let revision = current.revision.clone();
         let plan = Dispatch::plan(self, &current, &ticket).await?;

@@ -1751,6 +1751,20 @@ impl ToolRegistry {
         self.tools.remove(name);
     }
 
+    /// 派发子任务时向下收窄本角色已有的工具。本机读写和命令与同名远端
+    /// 工具沿用审批设置里的对应关系。hand_back 只用于交回结果，不执行操作。
+    pub(in crate::agent) fn limit_to_parent_tools(
+        &mut self,
+        names: &std::collections::HashSet<String>,
+    ) {
+        self.tools.retain(|name, _| {
+            name == hand_back::HAND_BACK_TOOL
+                || names.contains(crate::config::settings::tool_approval_key(name))
+        });
+        self.builtin_semantics
+            .retain(|name, _| self.tools.contains_key(name));
+    }
+
     /// Look up a tool by name.
     pub fn get(&self, name: &str) -> Option<Arc<dyn AgentTool>> {
         self.tools.get(name).cloned()

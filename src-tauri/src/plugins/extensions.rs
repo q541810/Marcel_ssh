@@ -36,6 +36,8 @@ impl From<&Installed> for ExtensionTarget {
 
 #[derive(Clone, Copy, Debug)]
 pub enum ExtensionCall<'a> {
+    Quota(&'a str),
+    Automation(&'a str),
     Tool(&'a str),
     Provider(ProviderKind),
     Hook(HookEvent),
@@ -237,6 +239,36 @@ impl ExtensionCall<'_> {
         let unknown = || PluginError::Denied("此插件未声明所请求的扩展".into());
         let services = item.manifest.services.as_ref().ok_or_else(unknown)?;
         let (op, permission) = match self {
+            Self::Quota(account_id) => {
+                if !item.grants.iter().any(|g| g == super::ACCOUNT_USE)
+                    || !item.services.as_ref().is_some_and(|state| {
+                        state.active_account.as_deref() == Some(account_id)
+                            && state
+                                .accounts
+                                .iter()
+                                .any(|a| a.id == account_id && !a.needs_login)
+                    })
+                {
+                    return Err(PluginError::Denied(
+                        "请先选择可用的插件账号，再查询额度".into(),
+                    ));
+                }
+                (
+                    services.quota_op.ok_or_else(unknown)?,
+                    super::ACCOUNT_QUOTA.to_owned(),
+                )
+            }
+            Self::Automation(id) => {
+                let trigger = services
+                    .automations
+                    .iter()
+                    .find(|a| a.id == id)
+                    .ok_or_else(unknown)?;
+                if input.is_some_and(|value| value != &trigger.event.input()) {
+                    return Err(PluginError::Invalid("自动化只能接收声明的事件类型".into()));
+                }
+                (trigger.op, trigger.permission())
+            }
             Self::Tool(id) => {
                 let tool = services
                     .tools
@@ -303,11 +335,32 @@ impl PluginManager {
         conversation_id: Option<String>,
     ) -> Result<(Self, Vec<Installed>, Vec<ProviderBinding>)> {
         let db = self.registry.clone();
-        let (installed, bindings, exchange) =
+        let (installed, bindings, exchange, selected) =
             blocking(move || db.extension_snapshot(conversation_id.as_deref())).await?;
         let mut host = self.clone();
+        host.profile_targets = selected.then(|| {
+            Arc::new(
+                installed
+                    .iter()
+                    .map(|p| Target {
+                        id: p.manifest.id.clone(),
+                        revision: p.revision.clone(),
+                    })
+                    .collect(),
+            )
+        });
         host.exchange = Some(Arc::new(tokio::sync::OnceCell::new_with(Some(exchange))));
         Ok((host, installed, bindings))
+    }
+
+    pub(crate) fn permits_hook(&self, target: &ExtensionTarget, event: HookEvent) -> bool {
+        !event.profile_only()
+            || self.profile_targets.as_ref().is_some_and(|set| {
+                set.contains(&Target {
+                    id: target.id.clone(),
+                    revision: target.revision.clone(),
+                })
+            })
     }
 
     /// 同一模型适配器的全部重试共用第一次取到的绑定。惰性初始化确保
@@ -334,6 +387,35 @@ impl PluginManager {
         Ok(host)
     }
 
+    /// 等待流程确认、重试等宿主步骤时不保留实例。登记所有参与者后再查授权，
+    /// 防止同进程漏掉撤权，也在交付前复核其他进程作出的更改。
+    pub(crate) async fn while_controls<T>(
+        &self,
+        controls: &[(HookEvent, ExtensionTarget)],
+        task: impl Future<Output = T>,
+    ) -> Result<T> {
+        let mut ticket = self.execution.start(Uuid::new_v4().to_string(), None)?;
+        ticket
+            .watch_list()?
+            .lock()
+            .extend(controls.iter().map(|(_, target)| Target {
+                id: target.id.clone(),
+                revision: target.revision.clone(),
+            }));
+        let verify = async || {
+            for (event, target) in controls {
+                self.verify_extension_target(target, ExtensionCall::Hook(*event))
+                    .await?;
+            }
+            Ok(())
+        };
+        ticket.wait(verify()).await?;
+        let value = ticket.wait(async move { Ok(task.await) }).await?;
+        ticket.wait(verify()).await?;
+        ticket.before_commit()?;
+        Ok(value)
+    }
+
     /// 附件交付可能比插件调用更久。交付时再次确认审批对应的修订、服务选择仍有效。
     pub(crate) async fn verify_extension_target(
         &self,
@@ -357,6 +439,9 @@ impl PluginManager {
     ) -> Result<Option<Ticket>> {
         match call {
             ExtensionCall::Provider(kind) => Ok(Some(self.provider_guard(kind, target).await?)),
+            ExtensionCall::Hook(event) if !self.permits_hook(target, event) => Err(
+                PluginError::Denied("请先在当前对话的插件组合中选择该插件".into()),
+            ),
             _ if target.selection.is_some() => Err(PluginError::Conflict),
             _ => Ok(None),
         }
@@ -447,7 +532,17 @@ impl PluginManager {
                 progress: context.progress,
                 media,
             };
-            let guest = GuestSession::prepared(self, item, ticket, true, plan).await?;
+            let guest = if matches!(call, ExtensionCall::Automation(_)) {
+                let slot = ticket
+                    .wait(
+                        self.execution
+                            .reserve_automation(&Target::from(target), plan.1),
+                    )
+                    .await?;
+                GuestSession::load(self.registry.clone(), item, ticket, slot, plan.0).await?
+            } else {
+                GuestSession::prepared(self, item, ticket, true, plan).await?
+            };
             let encoded = Zeroizing::new(input.to_string());
             if let Some(check) = before_guest {
                 check.await?;

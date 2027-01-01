@@ -94,6 +94,26 @@ fn name_is_stable_bounded_and_uses_full_identity() {
 }
 
 #[test]
+fn approval_only_discloses_query_names_for_granted_routes() {
+    let mut item = installed();
+    let routes = &mut item.manifest.services.as_mut().unwrap().routes;
+    routes[0].query_keys = vec!["搜索词".into(), "page".into()];
+    routes[1].query_keys = vec!["未授权".into()];
+    let access = PluginAccess::from(&item);
+    item.manifest.services.as_mut().unwrap().routes[0]
+        .query_keys
+        .clear();
+    let snapshot = access.approval_metadata("lookup", "查数据");
+    assert_eq!(
+        snapshot["routes"],
+        json!([{
+            "method":"POST", "endpoint":"https://example.com/quota", "useAccount":true,
+            "queryKeys":["搜索词","page"]
+        }])
+    );
+}
+
+#[test]
 fn only_granted_tools_are_visible_and_arguments_are_checked_before_approval() {
     let tmp = tempfile::tempdir().unwrap();
     let host = PluginManager::new(tmp.path());

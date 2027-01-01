@@ -176,6 +176,81 @@ describe('桌面目录树：右键菜单与共享动作', () => {
     });
   }
 
+  it.each([
+    ['files.list', '读取所选目录列表', ''],
+    ['files.mkdir', '新建远程文件夹', '新建'],
+    ['files.rename', '重命名远程项目', '新名'],
+  ] as const)('目录树 %s 先申请临时授权，再核对实际目标，改动后同步列表和树', async (operation, label, input) => {
+    let changed = false;
+    mocks.sftpListDir.mockImplementation(async (_session, path) => {
+      if (path === '/') return [dir(changed && operation === 'files.rename' ? '新名' : 'etc')];
+      return changed && operation === 'files.mkdir' ? [dir('新建')] : [];
+    });
+    mocks.invoke.mockImplementation(async (cmd) => {
+      if (cmd === 'plugin_ui_grant_once') return 'once';
+      if (cmd === 'plugin_files_prepare') return {
+        host: 'verified', username: 'u', port: 22, stamp: 'nonce', protected: false,
+      };
+      if (cmd === 'plugin_files_operation') {
+        changed = operation !== 'files.list';
+        return changed ? '操作成功' : '[{"name":"已同意的文件","size":42}]';
+      }
+    });
+    vi.spyOn(localPlugins, 'listPluginUi').mockResolvedValue([{
+      pluginId: 'test.files', pluginName: '文件助手', revision: 'r3',
+      requestableOperations: [operation],
+      contribution: {
+        id: 'dir', slot: 'files.menu', key: 'folder', label: '目录操作',
+        view: { kind: 'host', operation, label: '申请', input },
+      },
+    }]);
+    await act(async () => root.render(
+      <PluginUiProvider mobile={false}>
+        <FileManagerPanel sessionId="sess-1" connectionKey="conn-1" />
+      </PluginUiProvider>,
+    ));
+    await act(async () => { treeRow('/etc').click(); });
+    await rightClick('/etc');
+    await act(async () => {
+      await clickMenu('目录操作插件 · 文件助手');
+      await import('@/components/plugins/DesktopPluginShell');
+    });
+    await act(async () => document.querySelector<HTMLButtonElement>('button[title="' + label + '"]')!.click());
+    const calls = (cmd: string) => mocks.invoke.mock.calls.filter(([name]) => name === cmd);
+    expect(calls('plugin_files_prepare')).toHaveLength(0);
+    await act(async () => {
+      [...document.querySelectorAll<HTMLButtonElement>('[data-plugin-host-prompt] button')]
+        .find((b) => b.textContent === '允许申请一次')!.click();
+    });
+    expect(calls('plugin_ui_grant_once')[0][1]).toMatchObject({ operation, scope: 'sess-1' });
+    const request = calls('plugin_files_prepare')[0][1].request;
+    expect(request).toMatchObject({
+      id: 'test.files', entry: 'dir', revision: 'r3', operation, sessionId: 'sess-1',
+      path: '/etc', isDirectory: true, input, permit: 'once',
+    });
+    const prompt = document.querySelector('[data-plugin-host-prompt]')?.textContent;
+    expect(prompt).toContain('/etc');
+    expect(prompt).toContain('u@verified:22');
+    if (input) expect(prompt).toContain(input);
+    expect(calls('plugin_files_operation')).toHaveLength(0);
+    mocks.sftpListDir.mockClear();
+    await confirmHost();
+    expect(calls('plugin_files_operation')).toEqual([['plugin_files_operation', { request, stamp: 'nonce' }]]);
+    expect(calls('plugin_ui_release')).toEqual([['plugin_ui_release', { permit: 'once' }]]);
+    if (operation === 'files.list') {
+      expect(mocks.sftpListDir).not.toHaveBeenCalled();
+      expect(document.body.textContent).toContain('已同意的文件');
+    } else if (operation === 'files.mkdir') {
+      expect(mocks.sftpMkdir).not.toHaveBeenCalled();
+      expect(mocks.sftpListDir).toHaveBeenCalledWith('sess-1', '/etc');
+      expect(treeRow('/etc/新建')).not.toBeNull();
+    } else {
+      expect(mocks.sftpListDir).toHaveBeenCalledWith('sess-1', '/新名');
+      expect(treeRow('/etc')).toBeNull();
+      expect(treeRow('/新名')).not.toBeNull();
+    }
+  });
+
   it('文件信息卡经确认后才获得单个文件名，传给插件的结果不含路径或服务器', async () => {
     const file = { ...dir('账本.TXT'), is_dir: false, is_file: true, size: 234 };
     mocks.sftpListDir.mockResolvedValue([file]);

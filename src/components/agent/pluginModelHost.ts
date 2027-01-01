@@ -1,5 +1,5 @@
 import { invoke } from '@tauri-apps/api/core';
-import { channelApiProtocol, effectiveModel, findChannel, newId } from '@/lib/llmRegistry';
+import { channelApiProtocol, effectiveModel, findChannel, newId, pluginChannelParts } from '@/lib/llmRegistry';
 import { cancelPendingPluginRequest } from '@/lib/localPlugins';
 import type { HostRequest, PluginHost } from '@/lib/pluginHost';
 import { useConversationStore } from '@/stores/conversationStore';
@@ -58,6 +58,7 @@ function action(
     const pending = invoke<string>('plugin_agent_host_operation', {
       request: {
         id: entry.pluginId, revision: entry.revision, entry: entry.contribution.id, requestId,
+        ...(request.permit && { permit: request.permit }),
         conversationId, connectionId: before.connectionId, modelId: before.modelId, operation,
         modelSelection: operation === 'model.ask' ? confirmed?.choice.selection : undefined,
         memory: operation === 'model.ask' ? undefined : confirmed?.choice,
@@ -79,18 +80,21 @@ function action(
 
 /** 选择凭据保存在本次点击的闭包里，不写入表单。 */
 export function preparePluginModelHost(conversationId: string): NonNullable<PluginHost['prepare']> {
-  return async (operation, signal, entry) => {
+  return async (operation, signal, entry, permit) => {
     if (operation !== 'memory.add' && operation !== 'memory.search' && operation !== 'model.ask') return;
     active(signal);
     const before = target(conversationId, operation);
     const choice = await invoke<HostSelection>('plugin_agent_host_target', { request: {
       id: entry.pluginId, revision: entry.revision, entry: entry.contribution.id, requestId: newId(),
+      ...(permit && { permit }),
       conversationId, ...before, operation, input: '',
     } });
     active(signal);
     checkTarget(before, target(conversationId, operation));
-    const name = choice.name ? choice.name + '（' + choice.pluginId + '）' : choice.pluginId;
     const model = operation === 'model.ask';
+    const binding = model && choice.pluginId ? pluginChannelParts(choice.pluginId) : null;
+    const id = binding?.providerId ? `${binding.pluginId} · ${binding.providerId}` : choice.pluginId;
+    const name = choice.name ? choice.name + '（' + id + '）' : id;
     return {
       target: choice.pluginId ? (model ? '模型插件 · ' : '记忆插件 · ') + name : model ? '' : '内置记忆库',
       perform: action(conversationId, operation, { before, choice }),

@@ -83,6 +83,8 @@ pub struct CommandTicket {
     /// 用户在明确的终端连接上批准的一次独立命令。重连不能接手，不借用
     /// 已存的 sudo 凭据，也不向调用方提供 stdout/stderr 或流式事件。
     pub(super) terminal_generation: Option<u64>,
+    /// 仅在用户核对过命令和指标名后设置。空集不缓存任何输出。
+    pub(crate) terminal_metrics: Vec<String>,
     /// 实际执行的命令，不得含应用保存的密码。
     pub command: String,
     /// 展示用命令（原始命令，不含密码）。默认等于 `command`；调用方在
@@ -122,6 +124,7 @@ impl CommandTicket {
             command,
             session_id: session_id.into(),
             terminal_generation: None,
+            terminal_metrics: Vec::new(),
             source,
             interactive_sudo: false,
             auth_wait: Default::default(),

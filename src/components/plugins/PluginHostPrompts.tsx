@@ -20,6 +20,8 @@ interface Prompt extends HostQuestion {
 
 // 展示的是宿主承诺的操作，不可用插件声明的 label 替代。
 const hints: Partial<Record<HostOperation, string>> = {
+  'ui.notify': '显示下方应用内通知，通知会标注来源插件。',
+  'ui.open': '打开此插件的页面，下方是页面标识。',
   'draft.read': '把当前草稿的文字交给此插件，不包含附件。',
   'draft.insert': '把下方文字放入当前草稿，不会发送。',
   'draft.replace': '用下方文字替换当前草稿。原文字将被覆盖，不会发送。',
@@ -32,6 +34,10 @@ const hints: Partial<Record<HostOperation, string>> = {
   'terminal.selection': '将你选中的终端文字交给此插件。请先检查是否包含密码或密钥。',
   'terminal.insert': '在下方修改命令并复制，粘贴前请检查内容。不会向终端发送字符。',
   'terminal.execute': '在这台机器的独立命令通道执行，不沿用终端当前目录，不代填 sudo 密码。插件只能得到退出状态。执行后取消只会停止等待，远端进程可能继续运行。',
+  'terminal.inspect': '在独立命令通道执行，不代填 sudo 密码。执行后可核对要分享的数值或布尔值。命令可能改变远端数据，取消等待不一定终止远端进程。',
+  'files.list': '把所选文件夹内的文件名、类型和大小交给插件，不会读取文件正文。文件名可能包含敏感信息。',
+  'files.mkdir': '在所选文件夹中新建下方名称的子文件夹。',
+  'files.rename': '将选中的远程文件或文件夹改为下方名称。依赖原路径的程序可能受影响。',
   'files.selection': '将你选择的文件信息交给此插件，不包含文件内容。',
   'files.preview': '用 Marcel 打开当前文件。插件拿不到文件内容。',
   'files.upload': '由你选择文件，上传至指定位置。传输发起后可在传输中心查看。',
@@ -54,7 +60,8 @@ function PromptBody({ prompt, close, closing, mobile, onAnimationEnd }: {
 }) {
   const body = useRef<HTMLDivElement>(null);
   const { entry, operation, target, input, options, reason } = prompt;
-  const editing = operation === 'terminal.insert';
+  const command = operation === 'terminal.execute' || operation === 'terminal.inspect';
+  const editing = operation === 'terminal.insert' && !prompt.grant?.permissionOnly;
   const [draft, setDraft] = useState(editing ? input : '');
   const [shown, setShown] = useState(40);
   useLayoutEffect(() => {
@@ -102,7 +109,7 @@ function PromptBody({ prompt, close, closing, mobile, onAnimationEnd }: {
           <div className="text-fg-tertiary">{entry.pluginId}</div>
         </div>
       </div>
-      {target && <p className="font-medium">操作目标 · <bdi>{preview(target)}</bdi></p>}
+      {target && <p className="font-medium">操作目标 · <bdi className="whitespace-pre-wrap">{preview(target)}</bdi></p>}
       {options ? (
         <div className="space-y-1">
           {options.slice(0, shown).map(({ label, value }, index) => (
@@ -118,7 +125,12 @@ function PromptBody({ prompt, close, closing, mobile, onAnimationEnd }: {
         </div>
       ) : (
         <>
-          <p>{hints[operation]}</p>
+          {prompt.grant?.permissionOnly ? (
+            <p>插件想临时使用「{labels[operation]}」。这只允许发起请求，仍需核对实际操作。</p>
+          ) : <p>{prompt.shareMetrics ? '只把下列结果交给插件。内容可能经已授权的网络或协作插件转发。' : hints[operation]}</p>}
+          {prompt.grant?.remember && (
+            <p className="text-meta text-fg-secondary">仅当前入口有效，离开当前目标或断开连接后失效。读取正文、改动内容和命令执行仍要逐次确认。</p>
+          )}
           {reason && <p className="whitespace-pre-wrap font-medium text-amber-500">{reason}</p>}
           {editing ? (
             <textarea aria-label="编辑命令" className="field w-full resize-y rounded-lg p-3 font-mono text-body"
@@ -133,10 +145,14 @@ function PromptBody({ prompt, close, closing, mobile, onAnimationEnd }: {
       <div className="flex flex-wrap justify-end gap-2">
         <Button type="button" variant="secondary" className="hit-area" disabled={closing}
           onClick={() => close()}>取消</Button>
+        {prompt.grant?.remember && (
+          <Button type="button" variant="secondary" className="hit-area" disabled={closing}
+            onClick={() => close('session')}>本次会话允许</Button>
+        )}
         {!options && (
-          <Button type="button" variant={operation === 'task.cancel' || operation === 'terminal.execute' ? 'danger' : 'primary'}
-            className="hit-area" disabled={closing || (editing && !draft.trim())} onClick={() => close(draft)}>
-            {editing ? '复制命令' : operation === 'terminal.execute' ? '确认执行' : '允许一次'}
+          <Button type="button" variant={operation === 'task.cancel' || (command && !prompt.shareMetrics) ? 'danger' : 'primary'}
+            className="hit-area" disabled={closing || (editing && !draft.trim())} onClick={() => close(prompt.grant ? 'once' : draft)}>
+            {prompt.grant?.permissionOnly ? '允许申请一次' : editing ? '复制命令' : prompt.shareMetrics ? '分享指标' : command ? '确认执行' : '允许一次'}
           </Button>
         )}
       </div>

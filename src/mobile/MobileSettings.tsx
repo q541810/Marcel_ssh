@@ -243,7 +243,7 @@ export default function MobileSettings({
               {shownCategory === 'appearance' && <MobileAppearancePage />}
               {shownCategory === 'model' && <MobileModelSection />}
               {shownCategory === 'agent' && <MobileAgentPolicySection />}
-              {shownCategory === 'tools' && <MobileToolsPage />}
+              {shownCategory === 'tools' && <MobileToolsPage active={visible && activeCategory === 'tools'} />}
               {shownCategory === 'memory' && <MobileMemorySection active={visible && activeCategory === 'memory'} />}
               {shownCategory === 'notification' && <MobileNotificationBackgroundSection />}
               {shownCategory === 'sync' && <MobileSyncSection />}

@@ -157,7 +157,7 @@ pub(crate) fn plugin_channel_id(url: &str) -> Result<&str, AppError> {
     url.strip_prefix("https://")
         .and_then(|s| s.strip_prefix(PLUGIN_CHANNEL_HOST))
         .and_then(|s| s.strip_prefix('/'))
-        .filter(|id| crate::plugins::valid_plugin_id(id))
+        .filter(|id| crate::plugins::model_channel_parts(id).is_some())
         .ok_or_else(|| AppError::Config("本机插件渠道地址无效，请重新选择插件".into()))
 }
 
@@ -1554,6 +1554,51 @@ mod tests {
             ("plugin", "https://marcel-plugin.invalid/x/../example"),
             ("plugin", "https://marcel-plugin.invalid/%65xample"),
             ("plugin", "https://marcel-plugin.invalid/example/"),
+            ("plugin", "https://marcel-plugin.invalid/example/providers/"),
+            (
+                "plugin",
+                "https://marcel-plugin.invalid/example/providers/first",
+            ),
+            (
+                "plugin",
+                "https://marcel-plugin.invalid/marcel-model-v26-7-example",
+            ),
+            (
+                "plugin",
+                "https://marcel-plugin.invalid/marcel-model-v26-07-example-first",
+            ),
+            (
+                "plugin",
+                "https://marcel-plugin.invalid/marcel-model-v26-6-example-first",
+            ),
+            (
+                "plugin",
+                "https://marcel-plugin.invalid/marcel-model-v26-0--first",
+            ),
+            (
+                "plugin",
+                "https://marcel-plugin.invalid/marcel-model-v26-9999999999999999999999-x-first",
+            ),
+            (
+                "plugin",
+                "https://marcel-plugin.invalid/marcel-model-v26-1-x-marcel-model-v26-1-a-b",
+            ),
+            (
+                "plugin",
+                "https://marcel-plugin.invalid/example/providers/Name",
+            ),
+            (
+                "plugin",
+                "https://marcel-plugin.invalid/example/providers/nested/providers/also",
+            ),
+            (
+                "plugin",
+                "https://marcel-plugin.invalid/example/providers/x/../y",
+            ),
+            (
+                "plugin",
+                "https://marcel-plugin.invalid/example/providers/%65xample",
+            ),
             ("plugin", "https://user@marcel-plugin.invalid/example"),
             ("plugin", "https://marcel-plugin.invalid:443/example"),
             ("plugin", "https://marcel-plugin.invalid/example "),

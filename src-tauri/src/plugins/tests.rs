@@ -71,7 +71,7 @@ async fn install(manager: &PluginManager, bytes: &[u8]) -> Result<Installed> {
     install_with_grants(manager, bytes, vec![]).await
 }
 
-async fn install_with_grants(
+pub(super) async fn install_with_grants(
     manager: &PluginManager,
     bytes: &[u8],
     grants: Vec<String>,

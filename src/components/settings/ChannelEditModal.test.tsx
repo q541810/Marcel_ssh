@@ -6,7 +6,7 @@ import { invoke } from '@tauri-apps/api/core';
 import type { ChannelConfig, LlmRegistry, ModelEntry } from '@/lib/types';
 import { createModel, emptyRegistry, pluginChannelUrl } from '@/lib/llmRegistry';
 import { changePlugin, installPlugin, publishPluginList, setPluginModelKey } from '@/lib/localPlugins';
-import { accountPlugin, modelPlugin } from '@/lib/modelPlugin.test-fixture';
+import { accountPlugin, modelPlugin, multiModelPlugin } from '@/lib/modelPlugin.test-fixture';
 import { getLlmChannelHeaders, llmListModels } from '@/lib/tauri';
 import ChannelEditModal from './ChannelEditModal';
 import { useSettingsStore } from '@/stores/settingsStore';
@@ -322,6 +322,7 @@ describe('桌面本机模型插件渠道', () => {
     expect(document.querySelector('input[type="password"]')).toBeNull();
     expect(document.body.textContent).not.toContain('自定义请求头');
     expect(document.body.textContent).not.toContain('marcel-plugin.invalid');
+    expect(document.body.textContent).not.toContain('marcel-model-v26-');
   }
 
   it('读插件失败可重试，安装前不允许保存，安装后只列已授权且可用的模型插件', async () => {
@@ -405,6 +406,77 @@ describe('桌面本机模型插件渠道', () => {
     expect(models).toMatchObject([{ channelId: saved.id, modelName: 'local-chat' }]);
     expect(llmListModels).toHaveBeenCalledWith(saved.id, channel.baseUrl, null);
     expect(onClose).toHaveBeenCalledOnce();
+    noDirectCredentials();
+  });
+
+  it('同一插件逐个选择已授权供应商，按所选地址列模型并分别恢复草稿', async () => {
+    const current = multiModelPlugin();
+    const routes = current.manifest.services!.routes;
+    routes.find((r) => r.id === 'work')!.queryKeys = ['分组'];
+    routes.find((r) => r.id === 'billing')!.queryKeys = ['未授权参数'];
+    ipc.mockResolvedValue([current]);
+    const { onSave } = await edit();
+    setInputValue(input('输入 API Key'), 'fake-direct-only');
+    await click('本机插件');
+    await selectPlugin('多渠道 · 团队');
+    expect(name().value).toBe('多渠道 · 团队');
+    expect(document.body.textContent).toContain('local.multi · team');
+    const endpoints = () => [...document.querySelectorAll('bdi[dir="ltr"]')].map((node) => node.textContent);
+    expect(endpoints()).toEqual([
+      'https://work.example.com/chat', 'https://models.example.com/catalog', 'https://free.example.com/chat',
+    ]);
+    expect(document.body.textContent).toContain('使用当前账号。Marcel 会向此地址发送该账号的凭据');
+    expect(document.body.textContent).toContain('固定地址后追加查询参数');
+    expect(document.body.textContent).toContain('"分组"');
+    expect(document.body.textContent).toContain('参数值可能写入服务日志');
+    expect(document.body.textContent).not.toContain('未授权参数');
+    expect(document.body.textContent).not.toContain('付费');
+    setInputValue(name(), '团队渠道');
+    await click('获取模型列表');
+    const baseUrl = 'https://marcel-plugin.invalid/marcel-model-v26-11-local.multi-team';
+    expect(llmListModels).toHaveBeenCalledWith(expect.any(String), baseUrl, null, {
+      revision: current.revision, requestId: expect.any(String),
+    });
+    await click('local-chat');
+    await click('保存');
+    await selectPlugin('多渠道 · 公共');
+    expect(name().value).toBe('多渠道 · 公共');
+    expect(endpoints()[0]).toBe('https://free.example.com/chat');
+    expect(document.body.textContent).toContain('Marcel 不会附加密钥');
+    expect(document.querySelectorAll('li')).toHaveLength(0);
+    await selectPlugin('多渠道 · 团队');
+    expect(name().value).toBe('团队渠道');
+    expect(document.querySelector('li')?.textContent).toContain('local-chat');
+    await click('保存渠道');
+    expect(onSave).toHaveBeenCalledWith(
+      { id: expect.any(String), name: '团队渠道', baseUrl, enabled: true, apiProtocol: 'plugin' },
+      [expect.objectContaining({ modelName: 'local-chat' })],
+    );
+    expect(llmListModels).toHaveBeenCalledOnce();
+    noDirectCredentials();
+  });
+
+  it('供应商撤销授权会中断模型列表，同一插件其余授权不能顶替原目标', async () => {
+    const current = multiModelPlugin();
+    ipc.mockResolvedValue([current]);
+    const { onSave } = await edit();
+    await click('本机插件');
+    await selectPlugin('多渠道 · 团队');
+    let finish!: (models: { id: string }[]) => void;
+    vi.mocked(llmListModels).mockReturnValueOnce(new Promise((resolve) => { finish = resolve; }));
+    await click('获取模型列表');
+    ipc.mockResolvedValueOnce(true);
+    await act(async () => publishPluginList([{
+      ...current, revision: 'revoked', grants: current.grants.filter((id) => id !== 'network:work'),
+    }]));
+    await act(async () => finish([{ id: 'stale' }]));
+    expect(ipc).toHaveBeenCalledWith('plugin_cancel', { requestId: expect.any(String) });
+    expect(document.body.textContent).toContain('此模型供应商尚未获得联网授权');
+    expect(document.body.textContent).not.toContain('stale');
+    expect(button('获取模型列表').disabled).toBe(true);
+    expect(button('保存渠道').disabled).toBe(true);
+    expect(llmListModels).toHaveBeenCalledOnce();
+    expect(onSave).not.toHaveBeenCalled();
     noDirectCredentials();
   });
 
@@ -507,6 +579,7 @@ describe('桌面本机模型插件渠道', () => {
     { ...channel, apiProtocol: 'responses' },
     { ...channel, baseUrl: 'https://direct.example.com' },
     { ...channel, baseUrl: ' ' + channel.baseUrl },
+    { ...channel, baseUrl: 'https://marcel-plugin.invalid/marcel-model-v26-010-local.demo-team' },
   ])('同步来的插件标记与地址错配，不能读取凭据、列模型或保存成另一来源 ($baseUrl)', async (invalid) => {
     ipc.mockResolvedValue([plugin]);
     const { onSave } = await edit(invalid);
