@@ -6,6 +6,47 @@
 
 需要声明自己的手动操作、网络路由或[跨插件调用](plugin-composition.md)时，可用 Go、Rust 等编译的 `wasm32-wasip1` 包，或从 2.7 起使用 `javascript` 包。各类插件都把界面声明放在 `manifest.json`，清单最多 64 KiB。完整包格式见[本机插件接口](plugin-api.md#插件包)。
 
+## 可复用界面组件
+
+从 2.12 起，纯界面包也能作为组件库，不需要 `services` 或后端操作。已有 `slot` 是给其他插件主动添加入口的位置；`component` 则由使用方主动选择、传参，可以在同一个页面创建多个实例。
+
+下面是放进 `ui` 数组的一个定义。声明 `ui:summary` 并授权后即可包内使用。`version` 是组件自己的完整语义版本，不是包版本。
+
+```json
+{
+  "id":"summary", "label":"摘要", "slot":"ui.component", "version":"1.0.0",
+  "parameters":{"type":"object","properties":{"title":{"type":"string"}},"required":["title"]},
+  "events":{"pick":{"type":"object","properties":{"value":{"type":"string"}},"required":["value"]}},
+  "view":{"kind":"stack","children":[
+    {"kind":"title","text":"{{props.title}}"},
+    {"kind":"outlet","id":"extra","fallback":{"kind":"text","text":"暂无详情"}},
+    {"kind":"emit","label":"选用","event":"pick","value":{"value":"summary"}}
+  ]}
+}
+```
+
+在另一入口的 `view` 里使用，`selected` 是使用方自己的非共享输入字段。`slots` 只替换对应 `outlet`，不改组件定义。`path` 是 JSON Pointer。需要局部联动时，可在组件内为输入、开关或选择控件指定 `emit` 事件名，修改时发送 `{"value":…}`。每次挂载都有独立表单。
+
+```json
+{"kind":"stack","children":[
+  {"kind":"input","id":"selected","label":"当前选择"},
+  {"kind":"component","id":"summary","props":{"title":"本周"},
+   "on":{"pick":{"field":"selected","path":"/value"}},
+   "slots":{"extra":{"kind":"text","text":"点击下方按钮选择"}}}
+]}
+```
+
+- **跨包**：提供方同时授权 `ui:summary` 与 `component.share:summary`；使用方在引用节点加 `"version":"^1"`，申请 `component.use:summary`。同包内所有同名导入使用一致的版本范围。双方授权后由用户在「插件协作」选择提供方。没有 `version` 的引用只查本包。可选组件缺失时可用 `fallback` 展示替代内容，不会静默切换提供方。必需的 `component.use:<id>` 未连接时，宿主提示前往「插件协作」，并停用提交其返回字段的按钮；无关操作仍可用。
+- **数据**：`parameters` 与 `events` 的每一项都使用对象 Schema。参数、事件值可嵌套数组与对象；只有符合声明的结果才能回填。`props` 显式传入数据，不会继承父页面、账号、审批或命令权限。组件可继续嵌套组件，不允许递归。需要持续显示状态时，在调用节点指定已授权的 `store` 和可选 `path`，供组件的原生数据控件只读展示，不交给脚本或通过事件带出。
+- **边界**：`slots` 和 `fallback` 只能放展示控件或显式引用的组件。组件定义不能调用宿主操作或写入来源数据。每个入口只接收它当前实际引用且已确认的外部绑定，不会看到完整的插件连接表。
+- **布局**：声明式 `view` 可另配 `narrow`，实际容器宽度小于 480 像素时使用窄布局。也可改用独立的 `web`，二者不能同时存在。脚本仍在隔离环境执行，不能声明 `actions` 或访问宿主 DOM。定义不是独立页面，停用或撤权后不再挂载。
+
+### 组件中的自定义绘图与事件
+
+`web.script` 中同步的 `render({html, props, values, event})` 返回 HTML 字符串。`event` 在首次加载时表示 `mount`，参数变化时表示 `props`。`<button data-event="next">` 仅改变当前实例。`<button data-emit="pick" data-value='{"value":"east"}'>选择</button>` 由用户点击后才向使用方发送对象；省略 `data-value` 会提交组件自己的具名控件值。不要与 `data-event` 或 `data-action` 混用，渲染不能自动发事件。
+
+组件 HTML 可使用 `<svg viewBox="0 0 100 40">`，也可用数值宽高。支持直属 `line`、`circle`、`ellipse`、`rect`、`polyline`、`polygon`、`path`、`text`，路径使用 `M L H V C S Q T A Z` 或对应小写。颜色限 `none`、`currentColor`、3/4/6/8 位十六进制，线宽和透明度使用数值。宿主只重建支持的图形，不加载外部资源、链接或事件属性。CSS 媒体查询按组件实际宽度计算。
+
 ## 只用一个清单做插件
 
 把下面的完整内容保存为 UTF-8 的 `manifest.json`，选中这一个文件压缩成 ZIP，打开压缩包就应看到清单。无需编译，无需安装额外工具。按[本机导入步骤](plugin-development.md#先在设备上试一次)安装，授权后打开 **插件工作台 → 计数器**，每点一次 **增加**，计数就加一。关闭页面后再打开会从零开始。
