@@ -84,11 +84,21 @@ impl TaskExtensions {
         self.binding(ProviderKind::WebSearch).plugin_id.is_some()
     }
 
+    pub(super) fn history_service(&self, kind: ProviderKind) -> super::history_services::Selection {
+        super::history_services::Selection::new(self.host.clone(), self.binding(kind).clone())
+    }
+
+    pub(super) fn model_routing(&self) -> Option<(PluginManager, ProviderBinding)> {
+        let binding = self.binding(ProviderKind::ModelRouting);
+        (self.interactive && binding.plugin_id.is_some())
+            .then(|| (self.host.clone(), binding.clone()))
+    }
+
     pub(super) fn hooks(&self) -> PluginHooks {
         self.hooks.clone()
     }
 
-    pub(super) fn register(&self, registry: &mut ToolRegistry, mode: &AgentMode) {
+    fn register(&self, registry: &mut ToolRegistry, mode: &AgentMode) {
         // 替换操作仅包装当前角色和模式已有的工具，总开关关闭时不能把工具加回来。
         tools::plugin_web::register_web_providers(
             registry,
@@ -115,6 +125,28 @@ impl TaskExtensions {
             registry.limit_to_parent_tools(names);
         }
     }
+}
+
+/// 续派和跨端恢复也要先按父任务、临时角色和模型能力收窄。能力查询只保留
+/// 最终注册的工具，后续每次模型请求的模式限制在查询时另行复核。
+pub(super) fn finish_registry(
+    mut registry: ToolRegistry,
+    mode: &AgentMode,
+    extensions: Option<&TaskExtensions>,
+    role_tools: Option<&std::collections::HashSet<String>>,
+    vision: bool,
+) -> Arc<ToolRegistry> {
+    if let Some(extensions) = extensions {
+        extensions.register(&mut registry, mode);
+    }
+    if let Some(names) = role_tools {
+        registry.limit_to_parent_tools(names);
+    }
+    registry.apply_vision(vision);
+    if let Some(extensions) = extensions {
+        tools::plugin_capabilities::bind(&mut registry, &extensions.host, &extensions.hooks);
+    }
+    Arc::new(registry)
 }
 
 /// 内置记忆保持原来的会话快照语义。插件可能联网，必须等任务登记、

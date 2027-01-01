@@ -2,7 +2,7 @@ import { Check, ChevronDown } from 'lucide-react';
 import { useState, useRef, useEffect, useLayoutEffect } from 'react';
 import { createPortal } from 'react-dom';
 import { useSettingsStore } from '@/stores/settingsStore';
-import { useAnimatedPresence } from '@/hooks/useAnimatedPresence';
+import { useAgentPopover } from './useAgentPopover';
 import type { LlmRegistry } from '@/lib/types';
 import {
   effectiveDefaultModel,
@@ -32,11 +32,10 @@ export function ModelPicker({
   compact?: boolean;
 }) {
   const registry = useSettingsStore((s) => s.settings.llmRegistry);
-  const [open, setOpen] = useState(false);
+  const { open, setOpen, presence } = useAgentPopover(!disabled);
   const containerRef = useRef<HTMLDivElement>(null);
   /** 弹窗本体 ref：portal 到 body 后用于点击外部关闭判断。 */
   const popoverRef = useRef<HTMLDivElement>(null);
-  const presence = useAnimatedPresence(open);
   /** 弹窗 fixed 定位参数：打开时按触发按钮位置 + 视口钳制计算。 */
   const [pos, setPos] = useState<{
     bottom: number;
@@ -68,7 +67,7 @@ export function ModelPicker({
     };
     if (open) document.addEventListener('pointerdown', onPointerDown);
     return () => document.removeEventListener('pointerdown', onPointerDown);
-  }, [open]);
+  }, [open, setOpen]);
 
   // 打开时测量触发按钮位置，把弹窗钳制在视口内：
   // - fixed 定位可避免被 agent 面板的 overflow-hidden 祖先裁剪（窄面板下

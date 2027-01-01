@@ -1,16 +1,23 @@
 //! 本机插件。只有在用户确认包与权限之后才初始化 WASM，插件不获得 Tauri、
 //! SSH、文件系统或应用状态的句柄。每次调用都绑定具体安装修订，不能由同名新包接手。
 mod accounts;
+mod activity;
 mod artifacts;
 mod automation;
 mod bindings;
+mod catalog;
 mod configure;
 mod credentials;
+mod diagnostics;
+mod discovery;
 mod dispatch;
 mod exchange;
 mod execution;
 mod extensions;
 mod file_picker;
+mod file_services;
+mod installed_package;
+mod jobs;
 mod manager;
 mod media;
 mod model;
@@ -20,20 +27,28 @@ mod profiles;
 mod quota;
 mod registry;
 mod runtime;
+#[cfg(test)]
+pub(crate) mod simulation;
 mod storage;
 mod ui;
 mod workflow;
 
+pub(crate) use activity::{CompletionNotice, TaskOrder, TaskView};
 pub use artifacts::{PluginArtifact, PluginFile, MAX_PLUGIN_FILE_BYTES};
 pub use bindings::ProviderBinding;
+pub use catalog::CatalogPreview;
 pub use configure::ServiceChange;
 pub(crate) use credentials::model_key;
+pub(crate) use diagnostics::Outcome as PluginRunOutcome;
+pub use diagnostics::PluginDiagnostics;
+pub use discovery::capability_catalog;
 pub(crate) use dispatch::ExchangeReceipt;
 pub use exchange::{ExchangeBinding, ExchangeCandidate, ExchangeChange, ExchangeKind};
 pub use extensions::{
     ExtensionCall, ExtensionContext, ExtensionOutput, ExtensionTarget, FilePicker, Progress,
 };
 pub(crate) use file_picker::{pick_artifact_destination, pick_file, FileRecipient, PluginHandoff};
+pub use jobs::{JobAction, PluginJob};
 pub use manager::PluginManager;
 pub(crate) use model::{model_channel_parts, ModelSession};
 pub(crate) use package::{
@@ -41,11 +56,12 @@ pub(crate) use package::{
 };
 pub use package::{
     AccountSpec, Action, AutomationEvent, AutomationSpec, CapabilityExport, CapabilityImport,
-    Device, EventExport, EventImport, HookEvent, HookSpec, Manifest, ModelAuth, ModelProvider,
-    ModelStreamFormat, NamedModelProvider, OAuthSpec, Permissions, PluginTool, ProviderKind,
-    Release, ServiceProvider, ServiceRoute, Services, SettingField, SettingKind, UiContribution,
-    UiWebPage, ACCOUNT_QUOTA, ACCOUNT_USE, FILES_READ, FILES_SHARE, FILES_WRITE, MAX_PACKAGE_BYTES,
-    MEMORY_EXTERNAL, MEMORY_MANAGE, MEMORY_REFLECT, MODEL_PROVIDER, STORAGE_LOCAL,
+    CatalogSpec, Device, EventExport, EventImport, HookEvent, HookSpec, JobSpec, Manifest,
+    ModelAuth, ModelProvider, ModelStreamFormat, NamedModelProvider, OAuthSpec, Permissions,
+    PluginTool, ProviderKind, Release, ServiceProvider, ServiceRoute, Services, SettingField,
+    SettingKind, UiContribution, UiWebPage, ACCOUNT_QUOTA, ACCOUNT_USE, CATALOG_PUBLISH,
+    FILES_READ, FILES_SHARE, FILES_WRITE, MAX_PACKAGE_BYTES, MEMORY_EXTERNAL, MEMORY_MANAGE,
+    MEMORY_REFLECT, MODEL_PROVIDER, STORAGE_LOCAL,
 };
 pub use profiles::{ProfileChange, ProfileState};
 pub use quota::PluginQuota;
@@ -91,6 +107,10 @@ pub struct Installed {
     pub has_model_key: bool,
     /// 有本机凭据记录，但系统密钥链暂时无法确认。仍允许撤销该修订。
     pub model_key_unavailable: bool,
+    /// 当前由用户核对过的运行时贡献。它不修改原始安装包，也不能引入新网关。
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub dynamic_permissions: Vec<String>,
+    pub has_catalog: bool,
     /// 仅本机已启用、授权有效的服务插件提供。绝不包含密钥、令牌或系统槽位。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub services: Option<ServiceState>,

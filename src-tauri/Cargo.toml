@@ -59,10 +59,12 @@ url = "2"
 percent-encoding = "2"
 dirs = "^5"
 semver = "^1"
-# 插件 V2 只解释运行经过验证的核心 WASM。移动端和桌面端都不生成原生代码。
+# 插件 V2 在移动端和桌面端都用解释器执行，不从插件生成原生代码。
 # 禁用默认特性会一并关掉 auto-dispatch。显式使用循环分派，不依赖编译器尾调用优化。
 wasmi = { version = "=2.0.6", default-features = false, features = ["std", "validate", "portable-dispatch"] }
 wasmparser = { version = "0.228", default-features = false, features = ["std"] }
+# 每个请求独占解释器。parallel 允许阻塞线程交接，loader 只注册包内静态模块。
+rquickjs = { version = "=0.15.0", features = ["loader", "parallel"] }
 getrandom = "0.2"
 handlebars = "6"
 # sysopen 文件监视（替代轮询）：保存即感知，低 CPU。纯 Rust + 平台 binding，桌面/Android 均可编译。
@@ -121,6 +123,8 @@ tauri-winrt-notification = "0.7"
 tauri-plugin-single-instance = "^2"
 
 [target.'cfg(target_os = "android")'.dependencies]
+# QuickJS 未附 Android 绑定，仅交叉编译时使用构建机的 libclang 和 NDK 生成。
+rquickjs-sys = { version = "=0.15.0", features = ["bindgen"] }
 reqwest = { version = "^0.12", default-features = false, features = ["json", "stream", "rustls-tls", "charset", "gzip", "brotli", "deflate"] }
 # Android 密钥链：SharedPreferences + Android Keystore（hardware-backed AES）
 # v3 时代 keyring 在 Android 静默降级为内存 mock，重启即丢；

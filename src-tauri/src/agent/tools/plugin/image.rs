@@ -4,8 +4,9 @@ use serde_json::{json, Value};
 use std::sync::Arc;
 
 use super::{
-    run_plugin_tool, AgentTool, AppError, Disposition, ExtensionCall, Installed, PluginAccess,
-    PluginManager, ProviderBinding, ProviderKind, ToolContext, ToolOutput, ToolRegistry,
+    run_plugin_tool, AgentTool, AppError, Disposition, ExtensionCall, ExtensionTarget, Installed,
+    PluginAccess, PluginManager, ProviderBinding, ProviderKind, ToolContext, ToolOutput,
+    ToolRegistry,
 };
 
 pub(super) const NAME: &str = "generate_image";
@@ -62,6 +63,10 @@ impl AgentTool for ImageTool {
 
     fn requires_approval_by_default(&self) -> bool {
         true
+    }
+
+    fn plugin_extension(&self) -> Option<(&ExtensionTarget, ExtensionCall<'_>)> {
+        Some((&self.access.target, ExtensionCall::Provider(KIND)))
     }
 
     fn approval_metadata(&self) -> Option<Value> {

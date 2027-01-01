@@ -262,6 +262,8 @@ function MessageList({
   }, [maxRetainedViews]);
   const [held, setHeld] = useState<Set<string>>(() => new Set());
   const previousRows = useRef(slots);
+  const slotsRef = useRef(slots);
+  slotsRef.current = slots;
   const shift = isRowPrepend(previousRows.current, slots);
   useIsomorphicLayoutEffect(() => { previousRows.current = slots; }, [slots]);
   const snapshot = useRef<{ top: number; height: number } | null>(null);
@@ -320,20 +322,28 @@ function MessageList({
     pinned.current = true;
     if (scrollRef.current) scrollRef.current.scrollTop = scrollRef.current.scrollHeight;
   }, [intent, cancelFoldAnchor]);
+  const [bottomRequest, setBottomRequest] = useState<{ behavior: ScrollBehavior }>();
   const scrollToBottom = useCallback((behavior: ScrollBehavior = 'auto') => {
     cancelFoldAnchor();
     pinned.current = true;
     clearUserGesture(intent);
-    if (virtualizer.current && slots.length) {
+    setBottomRequest({ behavior });
+  }, [intent, cancelFoldAnchor]);
+  // 同一轮先聚焦、再跳到末尾时，先让虚拟列表收到本次焦点对应的 keepMounted。
+  // 直接在事件里滚动会先卸载这一行，焦点掉回 body 后再挂回来也无法复原。
+  useIsomorphicLayoutEffect(() => {
+    if (!bottomRequest) return;
+    const count = slotsRef.current.length;
+    if (virtualizer.current && count) {
       // Jump over large histories; don't mount every intermediate row for an animation.
       const nearby = virtualizer.current.scrollSize - virtualizer.current.scrollOffset
         < virtualizer.current.viewportSize * 2;
       const reduceMotion = window.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
-      virtualizer.current.scrollToIndex(slots.length - 1, {
-        align: 'end', smooth: behavior === 'smooth' && nearby && !reduceMotion,
+      virtualizer.current.scrollToIndex(count - 1, {
+        align: 'end', smooth: bottomRequest.behavior === 'smooth' && nearby && !reduceMotion,
       });
     } else if (scrollRef.current) scrollRef.current.scrollTop = scrollRef.current.scrollHeight;
-  }, [slots.length, intent, cancelFoldAnchor]);
+  }, [bottomRequest]);
   const jumpToMessage = useCallback((id: string) => {
     const index = messages.findIndex((m) => messageMatchesId(m, id));
     if (index < 0) return false;
@@ -372,6 +382,9 @@ function MessageList({
     measure();
     const observer = virtual ? new ResizeObserver(measure) : null;
     observer?.observe(node);
+    // 插件可在消息前放表单。输入或展开结果只改变内容高度，不一定改变滚动容器大小。
+    const layout = root.current?.closest<HTMLElement>('[data-plugin-layout="agent.timeline"]');
+    if (layout) observer?.observe(layout);
     const onScroll = () => {
       if (!visible || isAgentCaptureScroll(node)) return;
       const movedUp = isUpwardScroll(node.scrollTop, node.scrollHeight, lastScroll.current);
@@ -391,7 +404,7 @@ function MessageList({
       observer?.disconnect();
       node.removeEventListener('scroll', onScroll);
     };
-  }, [virtual, visible, canLoad, loadError, intent]);
+  }, [virtual, visible, canLoad, loadError, intent, registry]);
 
   useIsomorphicLayoutEffect(() => {
     if (snapshot.current && scrollRef.current) {
@@ -495,8 +508,6 @@ function MessageList({
   // ones (fresh initial measurement), leaving healthy views like retained iframes alone.
   // 每个槽位独立记重挂次数。修复别处的行高时，不能让上次修过且正在运行插件的行重新挂载。
   const [repair, setRepair] = useState<ReadonlyMap<string, number>>(() => new Map());
-  const slotsRef = useRef(slots);
-  slotsRef.current = slots;
   useEffect(() => {
     if (!virtual) return;
     let frame = 0;

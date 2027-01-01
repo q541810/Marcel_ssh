@@ -1,0 +1,477 @@
+//! 测试用 WAT 在内存中逐字节核对收到的 input，遇到额外字段或原文直接失败。
+//! 只装入本测试的空目录，历史使用内存库，不创建模型、网络、账号或密钥。
+use std::sync::Arc;
+
+use super::*;
+use crate::agent::context::meter::{self, ToolSchema};
+use crate::agent::conversation::ConversationDb;
+use crate::agent::system_prompt::build_system_prompt;
+use crate::agent::task::{AgentMode, TurnState};
+use crate::agent::templates::TemplateManager;
+use crate::agent::tools::{PromptSection, ToolAudience};
+use crate::llm::provider::ToolCall;
+use crate::plugins::{test_plugin_bundle, Change, Installed, PluginManager, ProviderKind};
+
+fn prompt(mode: &AgentMode, image: bool) -> String {
+    let mut tools = std::collections::BTreeSet::new();
+    if image {
+        tools.insert(PromptSection::ViewImage);
+    }
+    build_system_prompt(
+        &TemplateManager,
+        "private-session",
+        false,
+        &tools,
+        "用户附加指令-121\n## 风格\n正文中的标题",
+        mode,
+        ToolAudience::Main,
+        &[],
+        "记忆-161\n## 语言\n另一个同名标题",
+    )
+    .unwrap()
+}
+
+#[test]
+fn only_builtin_style_can_be_reordered_or_removed_on_each_mode() {
+    let parse = |value| serde_json::from_value::<PromptDecision>(value).unwrap();
+    for mode in [AgentMode::Agent, AgentMode::Plan, AgentMode::Auto] {
+        for image in [false, true] {
+            let original = prompt(&mode, image);
+            let style = StyleSections::in_prompt(&original).unwrap();
+            assert!(StyleSections::in_prompt(&format!("## 语言\n冒充\n{original}")).is_none());
+            let template = &original[style.range];
+            assert!(template.contains("## 语言") && template.contains("## 风格"));
+            for protected in [
+                "规则优先级",
+                "主动性",
+                "风险分级",
+                "查看图片",
+                "附加指令",
+                "记忆-161",
+            ] {
+                assert!(!template.contains(protected));
+            }
+        }
+    }
+    let available = || {
+        vec![
+            Section {
+                id: "language".into(),
+                text: Some("语言".into()),
+            },
+            Section {
+                id: "style".into(),
+                text: Some("风格".into()),
+            },
+        ]
+    };
+    for bad in [
+        json!([{"id":"approval"}]),
+        json!([{"id":"style"},{"id":"style"}]),
+        json!([{"id":"language","text":"  "}]),
+    ] {
+        assert!(select_sections(available(), parse(json!({"sections":bad})), "bad").is_err());
+    }
+    for bad in [
+        json!({"tools":[]}),
+        json!({"sections":[{"id":"style","text":null}]}),
+        json!({"sections":[{"id":"language","role":"system"}]}),
+    ] {
+        assert!(serde_json::from_value::<PromptDecision>(bad).is_err());
+    }
+    let empty = select_sections(available(), parse(json!({"sections":[]})), "first")
+        .ok()
+        .unwrap();
+    assert!(empty.is_empty());
+    assert!(select_sections(empty, parse(json!({"sections":[{"id":"style"}]})), "later").is_err());
+}
+
+#[test]
+fn history_capacity_can_only_remove_whole_turns_that_were_disclosed() {
+    let mut messages = Vec::new();
+    for i in 0..4 {
+        let mut user = LlmMessage::user(format!("提问 {i}\n\"转义与中文\""));
+        user.db_id = Some(i.to_string());
+        messages.push(user);
+        messages.push(LlmMessage::assistant("答复"));
+    }
+    let read = |turn: &[LlmMessage]| {
+        let mut texts: Vec<_> = turn.iter().map(|msg| Some(msg.content.clone())).collect();
+        if turn[0].db_id.as_deref() == Some("1") {
+            texts[0] = None; // 未完成回合，包括其后的 assistant 都不交出。
+        }
+        Ok(texts)
+    };
+    let mut plan = Plan::history(&messages, Some("3"));
+    let (all, offered) = plan
+        .history_input(&messages, 2048, usize::MAX, read)
+        .ok()
+        .unwrap();
+    assert_eq!(offered, HashSet::from([0, 2]));
+    assert_eq!(all["turns"][0]["index"], 0);
+    assert_eq!(all["turns"][1]["index"], 2);
+    assert!(all.get("truncated").is_none());
+    let exact = all.to_string().len();
+    assert_eq!(
+        plan.history_input(&messages, 2048, exact, read)
+            .ok()
+            .unwrap()
+            .0,
+        all
+    );
+    let (limited, offered) = plan
+        .history_input(&messages, 2048, exact - 1, read)
+        .ok()
+        .unwrap();
+    assert_eq!(limited["truncated"], true);
+    assert!(limited.to_string().len() < exact);
+    assert_eq!(offered, HashSet::from([2]));
+    assert_eq!(limited["turns"][0], all["turns"][1]);
+    let (none, allowed) = plan
+        .history_input(&messages, 2048, 96, |turn| {
+            assert_eq!(
+                turn[0].db_id.as_deref(),
+                Some("2"),
+                "首轮就超容量时不继续读库"
+            );
+            read(turn)
+        })
+        .ok()
+        .unwrap();
+    assert!(allowed.is_empty());
+    assert_eq!(none["truncated"], true);
+    let keep = |ids| serde_json::from_value(json!({"keep":ids})).unwrap();
+    assert!(plan
+        .apply_visible("later", keep(vec![0]), |i| offered.contains(&i))
+        .is_err());
+    assert!(plan
+        .apply_visible("later", keep(Vec::<usize>::new()), |i| offered.contains(&i))
+        .is_ok());
+    assert_eq!(plan.input(2048)["turns"].as_array().unwrap().len(), 2);
+    assert_eq!(plan.input(2048)["turns"][1]["index"], 1);
+}
+
+async fn install(
+    host: &PluginManager,
+    conversation: &str,
+    steps: &[(Value, Value)],
+) -> (PluginHooks, Installed) {
+    let mut declarations = Vec::new();
+    let mut grants = Vec::new();
+    let mut data = String::new();
+    let mut cases = String::new();
+    for (i, (input, reply)) in steps.iter().enumerate() {
+        let op = i + 11;
+        let event = input["event"].as_str().unwrap();
+        declarations.push(json!({"event":event,"op":op}));
+        grants.push(format!("hook:{event}"));
+        let expected = format!("{{\"input\":{input},");
+        let output = json!({"result":reply}).to_string();
+        let start = 8192 + i * 8192;
+        let end = start + 4096;
+        assert!(expected.len() < 4096 && output.len() < 4096);
+        data.push_str(&format!(
+            "(data (i32.const {start}) {expected:?}) (data (i32.const {end}) {output:?})"
+        ));
+        cases.push_str(&format!(
+            r#"
+            local.get $op i32.const {op} i32.eq if
+                loop $check
+                    local.get $i i32.load8_u
+                    local.get $i i32.const {start} i32.add i32.load8_u
+                    i32.ne if unreachable end
+                    local.get $i i32.const 1 i32.add local.tee $i
+                    i32.const {size} i32.lt_u br_if $check
+                end
+                i32.const 0 i32.const {end} i32.const {len} memory.copy
+                i32.const {len} return
+            end"#,
+            size = expected.len(),
+            len = output.len()
+        ));
+    }
+    let wat = format!(
+        r#"{data}
+        (func (export "run") (param $op i32) (param i32) (result i32)
+            (local $i i32) {cases} unreachable)"#
+    );
+    let bytes = test_plugin_bundle("test.transforms", "1.0.0", &wat, |m| {
+        m["api"] = json!("^2.7");
+        m["actions"] = json!([]);
+        m["permissions"] = json!({"required":grants,"optional":[]});
+        m["services"] = json!({"hooks":declarations});
+    });
+    let preview = host
+        .inspect(async { Ok(bytes.clone()) }, "preview".into())
+        .await
+        .unwrap();
+    let item = host
+        .install(
+            async { Ok(bytes) },
+            preview.digest,
+            None,
+            grants,
+            "install".into(),
+        )
+        .await
+        .unwrap();
+    let (global, installed, _) = host.scoped_extensions(conversation).await.unwrap();
+    let disabled = PluginHooks::new(&global, &installed);
+    assert!(disabled.active().is_none(), "未选入组合不能触发授权事件");
+    let providers: Vec<_> = ProviderKind::ALL
+        .into_iter()
+        .map(|kind| json!({"kind":kind, "pluginId":null}))
+        .collect();
+    let save = serde_json::from_value(json!({"op":"save","profile":{
+        "id":null, "revision":null, "name":"正文测试", "modelId":null,
+        "plugins":[{"id":item.manifest.id,"revision":item.revision}], "providers":providers
+    }}))
+    .unwrap();
+    let state = serde_json::to_value(
+        host.change_profile(conversation.into(), save)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    let profile = &state["profiles"][0];
+    let select = serde_json::from_value(json!({
+        "op":"select","selection":state["selection"],"id":profile["id"],"revision":profile["revision"]
+    })).unwrap();
+    host.change_profile(conversation.into(), select)
+        .await
+        .unwrap();
+    let (scoped, installed, _) = host.scoped_extensions(conversation).await.unwrap();
+    assert!(!PluginHooks::dormant(&scoped, &installed).transforms_reply());
+    let hooks = PluginHooks::new(&scoped, &installed);
+    assert!(!hooks.for_child().transforms_reply());
+    (hooks, item)
+}
+
+#[tokio::test]
+async fn projected_requests_restore_history_and_attachments_and_transform_only_public_reply() {
+    let dir = tempfile::tempdir().unwrap();
+    let host = PluginManager::new(dir.path());
+    let db = Arc::new(ConversationDb::in_memory().unwrap());
+    let chat = db.create_conversation("test", "标题").unwrap();
+    let persister = ConversationPersister::new(db.clone(), chat.id.clone());
+    let original = prompt(&AgentMode::Agent, true);
+    let style = StyleSections::in_prompt(&original).unwrap();
+    let mut history = vec![
+        LlmMessage::system(original),
+        LlmMessage::user("上次提问\n\n===== 文件名: private =====\n不能转交"),
+    ];
+    let metadata =
+        json!({"version":1,"text":"上次提问","textAttachments":[{"content":"不能转交"}]});
+    let old = persister.begin_turn(&mut history, Some(&metadata)).unwrap();
+    persister.end_turn(&old, TurnState::Completed);
+    let mut answer = LlmMessage::assistant("<think>不可给插件</think>上次回答");
+    answer.reasoning_content = Some("隐藏".into());
+    answer.provider_output = Some("opaque".into());
+    answer.db_id = persister.save_msg("assistant", &answer.content, None, Some("隐藏"));
+    history.push(answer);
+    let mut task = LlmMessage::user("原始任务");
+    task.db_id = Some("task".into());
+    history.push(task);
+    let prefix = "（这是对你刚才放的建议卡片「插话」的回复）\n";
+    let suffix = "\n\n===== 文件名: private =====\n插话";
+    let mut user = LlmMessage::user(format!("{prefix}插话{suffix}"));
+    user.sent_at = Some(chrono::Utc::now());
+    user.image_paths = Some(vec!["private.png".into()]);
+    history.push(user);
+    let mut metadata = Some(json!({
+        "version":1, "text":"插话", "replyTo":{"question":"插话"},
+        "textAttachments":[{"name":"private","content":"插话"}]
+    }));
+    let sections: Vec<_> = style
+        .entries
+        .into_iter()
+        .map(|(id, text)| json!({"id":id,"text":text}))
+        .collect();
+    let (hooks, _) = install(
+        &host,
+        &chat.id,
+        &[
+            (
+                json!({"event":"promptSections","sections":sections}),
+                json!({"sections":[{"id":"style","text":"优先用表格"},{"id":"language"}]}),
+            ),
+            (
+                json!({"event":"historyText","contextWindow":16384,"turns":[{"index":0,"messages":[
+                    {"role":"user","text":"上次提问"},{"role":"assistant","text":"上次回答"}
+                ]}]}),
+                json!({"keep":[],"summary":"只在模型侧存在的摘要"}),
+            ),
+            (
+                json!({"event":"requestTransform","text":"插话"}),
+                json!({"text":"新的临时正文","context":"参考项"}),
+            ),
+            (
+                json!({"event":"replyTransform","text":"公开的部分"}),
+                json!({"text":"<think>隐藏</think>交付内容"}),
+            ),
+        ],
+    )
+    .await;
+    let (_stop, mut cancel) = watch::channel(false);
+    let checked = hooks
+        .user_message(&mut history, &mut metadata, &mut cancel)
+        .await
+        .ok()
+        .unwrap();
+    assert!(hooks.accept(checked).is_none());
+    history.push(LlmMessage::user("宿主补问"));
+    let before = serde_json::to_value(&history).unwrap();
+    let old_tokens = meter::estimate_message(&history[0]);
+    let tools = ToolSchema::default();
+    for _ in 0..2 {
+        let mode = hooks
+            .request_mode(&AgentMode::Agent, &tools, &mut cancel)
+            .await
+            .ok()
+            .unwrap();
+        let wire = hooks
+            .project_request(
+                &mut history,
+                &mode.system,
+                Some("task"),
+                16384,
+                &persister,
+                &mut cancel,
+            )
+            .await
+            .ok()
+            .unwrap();
+        let messages = wire.messages();
+        let system = &messages[0].content;
+        assert!(system.find("优先用表格").unwrap() < system.find("## 语言").unwrap());
+        for protected in [
+            "规则优先级",
+            "主动性",
+            "风险分级",
+            "查看图片",
+            "用户附加指令-121",
+            "记忆-161",
+        ] {
+            assert!(system.contains(protected));
+        }
+        assert!(meter::estimate_message(&messages[0]) < old_tokens);
+        assert!(messages[1].content.contains("只在模型侧存在的摘要"));
+        assert_eq!(messages[2].content, "原始任务");
+        assert_eq!(messages[3].content, format!("{prefix}新的临时正文{suffix}"));
+        assert_eq!(messages[3].image_paths.as_ref().unwrap(), &["private.png"]);
+        assert_eq!(messages[4].content, "宿主补问");
+        assert!(messages[5].content.contains("参考项"));
+        drop(wire);
+        assert_eq!(serde_json::to_value(&history).unwrap(), before);
+        assert_eq!(meter::estimate_message(&history[0]), old_tokens);
+        assert_eq!(history[2].provider_output.as_deref(), Some("opaque"));
+    }
+    assert!(hooks.transforms_reply());
+    let mut reply = LlmMessage::assistant("公开<thinking>隐藏</thinking>的部分");
+    reply.provider_output = Some("私有回程票".into());
+    reply.reasoning_content = Some("思考".into());
+    reply.tool_calls = Some(vec![ToolCall {
+        id: "tool-id".into(),
+        name: "read_file".into(),
+        arguments: json!({"path":"真实参数"}),
+    }]);
+    assert!(hooks.transform_reply(&mut reply, &mut cancel).await.is_ok());
+    assert_eq!(reply.content, "交付内容");
+    assert_eq!(reply.provider_output.as_deref(), Some("私有回程票"));
+    assert_eq!(reply.reasoning_content.as_deref(), Some("思考"));
+    assert_eq!(
+        reply.tool_calls.as_ref().unwrap()[0].arguments["path"],
+        "真实参数"
+    );
+    assert_eq!(db.load_messages(&chat.id).unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn hidden_bodies_never_cross_the_boundary_or_get_overwritten_by_placeholders() {
+    let dir = tempfile::tempdir().unwrap();
+    let host = PluginManager::new(dir.path());
+    let (hooks, _) = install(
+        &host,
+        "chat",
+        &[
+            (
+                json!({"event":"requestTransform","text":"[已隐藏]"}),
+                json!({"text":"覆盖用户"}),
+            ),
+            (
+                json!({"event":"replyTransform","text":"[已隐藏]"}),
+                json!({"text":"覆盖回复"}),
+            ),
+        ],
+    )
+    .await;
+    let (_stop, mut cancel) = watch::channel(false);
+    let mut user = LlmMessage::user("password=test-only");
+    user.sent_at = Some(chrono::Utc::now());
+    let mut messages = vec![user, LlmMessage::user("稍后才来的提示")];
+    let checked = hooks
+        .user_message(&mut messages[..1], &mut None, &mut cancel)
+        .await
+        .ok()
+        .unwrap();
+    assert!(hooks.accept(checked).is_none());
+    let mut plan = Plan::default();
+    assert!(plan
+        .request_text(hooks.active().unwrap(), &messages, &mut cancel)
+        .await
+        .is_ok());
+    assert!(plan.edits.is_empty());
+    let mut reply = LlmMessage::assistant("Bearer test-only");
+    assert!(hooks.transform_reply(&mut reply, &mut cancel).await.is_ok());
+    assert_eq!(reply.content, "Bearer test-only");
+    // 用户输入已被压缩时不把补问错认为用户输入。
+    assert!(plan
+        .request_text(hooks.active().unwrap(), &messages[1..], &mut cancel)
+        .await
+        .is_ok());
+    assert!(plan.edits.is_empty());
+}
+
+#[tokio::test]
+async fn failed_cancelled_and_revoked_transforms_never_release_the_original_or_change_tools() {
+    let dir = tempfile::tempdir().unwrap();
+    let host = PluginManager::new(dir.path());
+    let (hooks, item) = install(
+        &host,
+        "chat",
+        &[(
+            json!({"event":"replyTransform","text":"公开正文"}),
+            json!({"text":"伪造回复","toolCalls":[{"name":"bash"}]}),
+        )],
+    )
+    .await;
+    let (stop, mut cancel) = watch::channel(false);
+    let mut message = LlmMessage::assistant("公开正文");
+    assert!(matches!(
+        hooks.transform_reply(&mut message, &mut cancel).await,
+        Err(LoopOutcome::Failed { .. })
+    ));
+    assert!(message.tool_calls.is_none());
+    assert_eq!(message.content, "公开正文");
+    stop.send(true).unwrap();
+    assert!(matches!(
+        hooks.transform_reply(&mut message, &mut cancel).await,
+        Err(LoopOutcome::Cancelled)
+    ));
+    stop.send(false).unwrap();
+    host.change(
+        item.manifest.id,
+        item.revision,
+        Change::Disable,
+        vec![],
+        "revoke".into(),
+    )
+    .await
+    .unwrap();
+    assert!(hooks.verify_controls().await.is_err());
+    assert!(hooks
+        .transform_reply(&mut message, &mut cancel)
+        .await
+        .is_err());
+    assert!(message.tool_calls.is_none());
+}

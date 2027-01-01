@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import type { UiContribution, UiNode, UiRegistration } from './pluginUi';
-import { buildUiRegistry, composeUi, planUiChildren, sameUiRegistry, slotContext, uiId } from './pluginUiRegistry';
+import { buildUiRegistry, composeUi, isLayoutSlot, planUiChildren, sameUiRegistry, slotContext, uiId } from './pluginUiRegistry';
 import slots from './pluginUiSlots.json';
 
 function item(pluginId: string, overrides: Partial<UiContribution>, revision = 'r1'): UiRegistration {
@@ -13,6 +13,18 @@ const slot = (id: string): UiNode => ({ kind: 'slot', id });
 const stack = (...children: UiNode[]): UiNode => ({ kind: 'stack', children });
 
 describe('本机插件界面目录', () => {
+  it('2.7 布局、面板和设置分类均无原始上下文，只有对话位置支持当前会话', () => {
+    const layouts = ['app.header', 'app.sidebar.body', 'app.workspace.body', 'agent.composer', 'agent.timeline'];
+    const pages = ['app.panel.right', 'app.panel.bottom', 'settings.category'];
+    expect(Object.keys(slots).filter(isLayoutSlot).sort()).toEqual(layouts.slice().sort());
+    for (const name of [...layouts, ...pages]) {
+      const spec = slots[name as keyof typeof slots];
+      expect(spec).toMatchObject({ since: '2.7', keyed: false, kind: isLayoutSlot(name) ? 'content' : 'entry' });
+      if (name.startsWith('agent.')) expect(spec).toHaveProperty('targets', ['conversation']);
+      else expect(spec).not.toHaveProperty('targets');
+      expect(slotContext(name, { text: '正文', sessionId: 's1', token: '凭据' })).toEqual({});
+    }
+  });
   it('工作区及内嵌位置需要 2.6，不依赖宿主目标或公开任何来源数据', () => {
     const source = { model: 'demo', role: 'user', tool: 'task', extension: 'txt', size: 3, isDirectory: false };
     for (const name of ['app.workspace.tab', 'app.sidebar.inline', 'settings.inline', 'agent.empty'] as const) {

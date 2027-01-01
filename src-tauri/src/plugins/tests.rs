@@ -46,11 +46,16 @@ pub(crate) fn bundle_with(
     archive_with(manifest, wasm)
 }
 
-fn archive_with(manifest: serde_json::Value, wasm: Vec<u8>) -> Vec<u8> {
+pub(super) fn archive_with(manifest: serde_json::Value, module: Vec<u8>) -> Vec<u8> {
     let mut archive = ZipWriter::new(Cursor::new(Vec::new()));
+    let filename = if manifest["runtime"] == package::RUNTIME_JS {
+        package::JS_MAIN
+    } else {
+        "plugin.wasm"
+    };
     for (name, bytes) in [
         ("manifest.json", manifest.to_string().into_bytes()),
-        ("plugin.wasm", wasm),
+        (filename, module),
     ] {
         archive
             .start_file(name, SimpleFileOptions::default())

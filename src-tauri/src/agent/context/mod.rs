@@ -11,7 +11,7 @@
 //!   取代一切位置数数与指纹验证）；重启经 load_messages 按卡片行序重建同一视图。
 //! - 无 durable 锁：单任务单循环天然互斥；手动压缩有 busy 守卫（运行中拒绝）。
 //! - 可见性：生命周期事件（开始/进度/完成/跳过）经 `on_event` 回调**实时**
-//!   回报，由调用方负责发前端事件与落库；同时收集进 `CompactionRun.events`
+//!   回报，卡片落库后由调用方转发前端事件；同时收集进 `CompactionRun.events`
 //!   供日志。正式摘要请求只为选定区间补齐视觉模型需要的图片缓存。
 //! - 定位：`tail_db_id` = 被压区间末条消息的 `db_id`（历史由后端快照投影
 //!   保留前端可定位的 id、运行中消息由 `save_msg` 回填）。区间收缩保证
@@ -36,7 +36,7 @@ use std::time::{Duration, Instant};
 
 use tokio::sync::watch;
 
-use crate::llm::manager::LlmManager;
+use crate::agent::history_services::Summary;
 use crate::llm::provider::LlmMessage;
 
 use meter::{estimate_total, ToolSchema};
@@ -408,10 +408,9 @@ fn anchor_after_prune(anchor: Option<u64>, saved: usize) -> usize {
     anchor.unwrap_or(0).saturating_sub(saved as u64) as usize
 }
 
-pub async fn compact_if_needed(
+pub(crate) async fn compact_if_needed(
     msgs: &mut Vec<LlmMessage>,
-    manager: &LlmManager,
-    images: Option<(&crate::AppState, &str)>,
+    summary: &Summary<'_>,
     tools: &ToolSchema,
     context_window: u64,
     pressure_anchor: Option<u64>,
@@ -420,6 +419,8 @@ pub async fn compact_if_needed(
     on_event: &(dyn Fn(CompactionEvent) + Sync),
 ) -> CompactionRun {
     let prune_cfg = pruner::PruneConfig::default();
+    // 插件读取纯文本，WASM 容量由服务检查，不能套用内置模型的工具和图像预算。
+    let budget_window = if summary.builtin() { context_window } else { 0 };
     let trigger_name: &'static str = match trigger {
         CompactionTrigger::Pressure => "pressure",
         CompactionTrigger::ContextOverflow => "context-overflow",
@@ -491,7 +492,7 @@ pub async fn compact_if_needed(
                 (range, false)
             } else {
                 let unbudgeted_end = range.end;
-                let budgeted = match apply_input_budget(msgs, range, tools, context_window) {
+                let budgeted = match apply_input_budget(msgs, range, tools, budget_window) {
                     Ok(r) => r,
                     Err(reason) => {
                         record_event(
@@ -545,8 +546,7 @@ pub async fn compact_if_needed(
             }
             match compact_region(
                 msgs,
-                manager,
-                images,
+                summary,
                 &range,
                 tools,
                 cancel_rx,
@@ -650,7 +650,7 @@ pub async fn compact_if_needed(
                 };
                 // 事前预检：区间超过摘要请求输入预算时先收到能装下（窗口未配置则不收缩）
                 let unbudgeted_end = range.end;
-                let budgeted = match apply_input_budget(msgs, range, tools, context_window) {
+                let budgeted = match apply_input_budget(msgs, range, tools, budget_window) {
                     Ok(r) => r,
                     Err(reason) => {
                         // 已有成功压缩时不再报"跳过"（卡片保持 done，避免误导）
@@ -701,8 +701,7 @@ pub async fn compact_if_needed(
                 }
                 match compact_region(
                     msgs,
-                    manager,
-                    images,
+                    summary,
                     &range,
                     tools,
                     cancel_rx,
@@ -776,7 +775,7 @@ pub async fn compact_if_needed(
 ///
 /// 顺序：实时发 `SummarizingStart`（摘要调用开始，前端立刻进入进行中状态）
 /// → 影子定价 → 构建摘要输入（system + 区间消息 + 常规请求的 tools）→ LLM 摘要
-/// （可取消，文本增量经 `Progress` 实时推送）→ framing + shrink 校验 → splice 替换。
+/// （可取消，文本增量经 `Progress` 实时推送）→ framing + shrink 校验 → 复核并落库 → splice 替换。
 /// 任何失败在 splice 之前返回 `Err`，messages 保持不变；splice 之后无失败路径。
 ///
 /// **事后降级**：provider 用它的真实上下文上限拒绝了这次摘要请求（我们的估算是
@@ -786,8 +785,7 @@ pub async fn compact_if_needed(
 #[allow(clippy::too_many_arguments)]
 async fn compact_region(
     msgs: &mut Vec<LlmMessage>,
-    manager: &LlmManager,
-    images: Option<(&crate::AppState, &str)>,
+    summary: &Summary<'_>,
     range: &region::RangeSelection,
     tools: &ToolSchema,
     cancel_rx: &mut watch::Receiver<bool>,
@@ -803,7 +801,12 @@ async fn compact_region(
 
     // 已通过收益、预算、配对、锚点检查。只补摘要实际要看的区间，保留的尾部
     // 交给常规请求按自己的模型能力处理。降级重试只会收窄区间，无需重新下载。
-    if let Some((state, conversation)) = images {
+    if let Summary::Builtin {
+        manager,
+        images: Some((state, conversation)),
+        ..
+    } = summary
+    {
         if !crate::agent::message_images::prepare_history_images(
             state,
             conversation,
@@ -858,18 +861,21 @@ async fn compact_region(
         };
 
         let result = tokio::select! {
-            r = summarizer::summarize_with_llm(manager, &input, Some(&progress)) => r,
-            _ = cancel_rx.changed() => {
+            biased;
+            _ = cancel_rx.wait_for(|stopped| *stopped) => {
                 log::info!("compaction cancelled by user; messages unchanged");
                 return Err("已取消".into());
             }
+            r = Box::pin(summary.summarize(&input, &progress)) => r,
         };
 
         match result {
             Ok(text) => break text,
             Err(e) => {
-                let fallbackable =
-                    !fallback_used && !matches!(trigger, "manual") && is_context_overflow_error(&e);
+                let fallbackable = summary.builtin()
+                    && !fallback_used
+                    && !matches!(trigger, "manual")
+                    && is_context_overflow_error(&e);
                 if !fallbackable {
                     return Err(e);
                 }
@@ -934,14 +940,15 @@ async fn compact_region(
     } else {
         msgs[current.end].db_id.clone()
     };
-    msgs.splice(current.start..=current.end, [framed_msg]);
-
-    Ok(CompactionOutcome {
+    let outcome = CompactionOutcome {
         shadowed_messages,
         shadowed_tokens,
         tail_db_id,
         summary: summary_text,
-    })
+    };
+    summary.commit(&outcome, cancel_rx)?;
+    msgs.splice(current.start..=current.end, [framed_msg]);
+    Ok(outcome)
 }
 
 #[cfg(test)]

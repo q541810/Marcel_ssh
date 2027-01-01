@@ -9,11 +9,13 @@ import { buildUiRegistry } from '@/lib/pluginUiRegistry';
 import { PluginUiRuntime } from '@/components/plugins/pluginUiRuntime';
 import { useConversationHistoryStore } from '@/stores/conversationHistoryManager';
 import { useConversationStore } from '@/stores/conversationStore';
+import { requestToolCallJump, useMessageJumpStore } from '@/stores/messageJumpStore';
 import { useTaskStore } from '@/stores/taskStore';
 import { useTurnFoldStore } from '@/stores/turnFoldStore';
 import { setForcedPlatform } from '@/platform';
 import AgentMessageList, { type AgentMessageListHandle } from './AgentMessageList';
 import AgentTranscript from './AgentTranscript';
+import { AgentPluginContext } from './agentPluginContext';
 
 vi.mock('./AgentMessage', () => ({
   default: ({ message }: { message: AgentMessage }) => <p>{message.content}</p>,
@@ -89,7 +91,11 @@ beforeEach(() => {
   });
   vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockImplementation(function (this: HTMLElement) {
     const { width, height } = dimensions(this);
-    const top = this === viewport ? 0 : (Number.parseFloat(this.style.top) || 0) - viewport.scrollTop;
+    // 跳转对齐计算只读取消息元素的坐标。它的定位 top 在外层虚拟项上。
+    const positioned = this.hasAttribute('data-message-id')
+      ? this.closest<HTMLElement>('[style*="position: absolute"]') ?? this
+      : this;
+    const top = this === viewport ? 0 : (Number.parseFloat(positioned.style.top) || 0) - viewport.scrollTop;
     return { x: 0, y: top, top, left: 0, width, height, bottom: top + height, right: width, toJSON() {} };
   });
   const scrollOffsets = new WeakMap<Element, number>();
@@ -124,6 +130,7 @@ beforeEach(() => {
 });
 afterEach(async () => {
   await act(async () => root.unmount());
+  useMessageJumpStore.setState({ request: null });
   setForcedPlatform(null);
   host.remove();
   vi.restoreAllMocks();
@@ -165,6 +172,98 @@ function renderedIds() {
 // （同一文件在 CI 上整体约 19 秒，本地只要 1/4）。超时一旦触发，用例的残余异步会串进下一个用例，
 // 报出的 scrollTop 空指针是这个连锁结果，所以这里整组放宽超时，而不是逐个用例碰运气。
 describe('real virtualizer integration', { timeout: 20_000 }, () => {
+  it('手机切到其他页面保留消息的 iframe 和交互，暂停时清空含宿主读取权限的表单', async () => {
+    data = fixture(8);
+    data[6] = {
+      ...data[6], role: 'tool', content: '',
+      toolResult: { toolName: 'render_html', result: '', summary: 'chart', success: true, blocked: false },
+    };
+    useConversationStore.setState({ messages: { test: data }, activeConversationId: 'test' });
+    const registry = buildUiRegistry([{
+      pluginId: 'layout', pluginName: '扩展', revision: 'one', hostOperations: ['draft.read'],
+      contribution: { id: 'timeline', slot: 'agent.timeline', mode: 'wrap', label: '增强',
+        inline: { kind: 'stack', children: [
+          { kind: 'input', id: 'text', label: '临时字段' },
+          { kind: 'host', operation: 'draft.read', label: '取草稿', field: 'text' },
+          { kind: 'content' },
+        ] } },
+    }], 'android');
+    async function draw(visible: boolean) {
+      const targets = { input: { key: 'session', actions: {}, signal: new AbortController().signal },
+        conversationId: 'test', message: vi.fn() };
+      await act(async () => root.render(
+        <PluginUiRuntime.Provider value={{ registry, mobile: true, show: vi.fn(), reload: vi.fn() }}>
+          <AgentPluginContext.Provider value={visible ? targets : undefined}>
+            <AgentTranscript mobile visible={visible} retainedLayout="same-page" canInteract conversationId="test"
+              rollbackDisabled={false} userJustSentRef={{ current: false }} onCopy={vi.fn()} onRollback={vi.fn()} emptyState={null} />
+          </AgentPluginContext.Provider>
+        </PluginUiRuntime.Provider>,
+      ));
+      viewport = host.querySelector<HTMLDivElement>('.overflow-y-auto .overflow-y-auto')!;
+      await settle();
+    }
+    await draw(true);
+    const frame = viewport.querySelector('iframe')!;
+    const page = frame.contentDocument!;
+    page.body.textContent = '已填内容';
+    const field = viewport.querySelector<HTMLInputElement>('input[aria-label="临时字段"]')!;
+    act(() => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(field, '私密文字');
+      field.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    expect(field.value).toBe('私密文字');
+    await draw(false);
+    expect(field.disabled).toBe(true);
+    expect(field.value).toBe('');
+    await draw(true);
+    expect(viewport.querySelector('iframe')).toBe(frame);
+    expect(frame.contentDocument).toBe(page);
+    expect(frame.contentDocument?.body.textContent).toBe('已填内容');
+    expect(field.value).toBe('');
+    expect(field.disabled).toBe(false);
+  });
+
+  it.each([false, true])('替换时间线仍可跳到隐藏的远处工具行，切回后保留原虚拟列表（手机 %s）', async (mobile) => {
+    data[5000] = {
+      ...data[5000], role: 'tool', content: '',
+      toolResult: { toolName: 'bash', toolCallId: 'run', summary: '已执行', result: '私密结果', success: true, blocked: false },
+    };
+    useConversationStore.setState({ messages: { test: data }, activeConversationId: 'test' });
+    const entry: UiRegistration = {
+      pluginId: 'layout', pluginName: '简览', revision: 'one',
+      contribution: { id: 'timeline', slot: 'agent.timeline', mode: 'replace', label: '任务简览',
+        inline: { kind: 'text', text: '自定义内容' } },
+    };
+    const targets = { input: { key: 'private-key', actions: {} }, conversationId: 'test', message: vi.fn() };
+    const draw = async (entries: UiRegistration[]) => {
+      const registry = buildUiRegistry(entries, mobile ? 'android' : 'windows');
+      await act(async () => root.render(
+        <PluginUiRuntime.Provider value={{ registry, mobile, show: vi.fn(), reload: vi.fn() }}>
+          <AgentPluginContext.Provider value={targets}>
+            <AgentTranscript mobile={mobile} canInteract conversationId="test" rollbackDisabled={false}
+              userJustSentRef={{ current: false }} onCopy={vi.fn()} onRollback={vi.fn()} emptyState={null} />
+          </AgentPluginContext.Provider>
+        </PluginUiRuntime.Provider>,
+      ));
+      viewport = host.querySelector<HTMLDivElement>('.overflow-y-auto .overflow-y-auto')!;
+      await settle();
+    };
+    await draw([entry]);
+    expect(viewport.textContent).toContain('自定义内容');
+    expect(viewport.querySelector('[data-agent-message-list]')).toBeNull();
+    await act(async () => requestToolCallJump('test', 'run'));
+    await settle();
+    expect(useMessageJumpStore.getState().request).toBeNull();
+    expect(renderedIds()).toContain('m5000');
+    expect(renderedIds().length).toBeLessThan(40);
+    expect(viewport.textContent).not.toContain('自定义内容');
+    const list = viewport.querySelector('[data-agent-message-list]');
+    await act(async () => viewport.querySelector<HTMLButtonElement>('[data-plugin-layout-toggle]')!.click());
+    expect(viewport.textContent).toContain('自定义内容');
+    await draw([]);
+    expect(viewport.querySelector('[data-agent-message-list]')).toBe(list);
+  });
+
   // 回归：曾给 Virtualizer 传 ssrCount，virtua 的 store 会停在「SSR 模式」直到第一次
   // 有效滚动事件；内容不足一屏的会话永远滚不动，于是第 12 个槽位之后的行（新会话第一轮
   // 的后续工具卡、回复）只有正在执行时靠 keepMounted 露面，一完成就从列表消失。

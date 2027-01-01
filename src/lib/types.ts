@@ -1101,6 +1101,7 @@ export interface ContextUsageEvent {
 export type LlmStreamEvent =
   | { type: 'pluginUserMessage'; conversationId: string; requestId: string | null; text: string | null }
   | { type: 'pluginMemoryUnavailable'; conversationId: string }
+  | { type: 'conversationTitle'; conversationId: string; dbId: string; title: string }
   | { type: 'interjectionApplied'; requestId: string; dbId: string; timestamp: string; imagePaths: string[] }
   | { type: 'interjectionForced'; requestId: string }
   | { type: 'textDelta'; text: string }

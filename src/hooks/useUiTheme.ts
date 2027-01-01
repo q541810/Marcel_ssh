@@ -1,5 +1,6 @@
-import { useEffect, useRef } from 'react';
+import { useEffect, useMemo, useRef } from 'react';
 import { useSettingsStore } from '@/stores/settingsStore';
+import { usePluginTheme } from '@/stores/pluginTheme';
 import { applyUiTheme, normalizeUiTheme } from '@/lib/uiTheme';
 
 /**
@@ -17,10 +18,21 @@ export function useUiTheme(): void {
   const loaded = useSettingsStore((s) => s.loaded);
   const settledRef = useRef(false);
   const current = previewTheme ?? uiTheme;
+  const plugin = usePluginTheme();
 
   useEffect(() => {
     if (!loaded) return;
-    applyUiTheme(normalizeUiTheme(current), settledRef.current);
+    const base = normalizeUiTheme(current);
+    applyUiTheme(plugin?.uiTheme ?? base, settledRef.current, base);
     settledRef.current = true;
-  }, [current, loaded]);
+  }, [current, loaded, plugin]);
+}
+
+/** 界面和终端只在显示时一起叠加主题，不占用编辑器草稿或字号手势的预览通道。 */
+export function useThemePreview() {
+  const preview = useSettingsStore((s) => s.preview);
+  const plugin = usePluginTheme();
+  return useMemo(() => plugin
+    ? { ...preview, uiTheme: plugin.uiTheme, terminalColors: plugin.terminalColors }
+    : preview, [preview, plugin]);
 }

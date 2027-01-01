@@ -89,6 +89,33 @@ it('手机审批分开显示固定地址和可追加的参数名，保留没有�
   expect(rows[1].textContent).toBe('GET https://service.test/info');
 });
 
+it('流程提议调用本机工具时准确标明手机 Linux 目标并公开参数', () => {
+  render(true, {
+    ...TOOL_CALL, name: 'plugin__workflow',
+    metadata: { kind: 'workflowApproval', pluginId: 'org.example', action: 'tool', auto: true },
+    arguments: { name: 'local_bash', argumentsJson: '{"command":"pwd"}' },
+  });
+  expect(document.body.textContent).toContain('org.example / 申请调用工具');
+  expect(document.body.textContent).toContain('本机 Linux');
+  expect(document.body.textContent).not.toContain('这台电脑');
+  expect(document.querySelector('pre')?.textContent).toBe('{"command":"pwd"}');
+  expect(document.querySelector('[aria-label="拒绝原因"]')).toBeNull();
+});
+
+it('空工具范围的子任务只允许交回结果，不能误报可运行命令', () => {
+  render(true, {
+    ...TOOL_CALL, name: 'plugin__workflow',
+    metadata: { kind: 'workflowApproval', pluginId: 'org.example', action: 'subtask', auto: true },
+    arguments: { mode: 'plan', description: '汇总', prompt: '整理摘要',
+      role: { name: '记录员', instructions: '仅整理输入', tools: [] } },
+  });
+  expect(document.body.textContent).toContain('临时角色 · 记录员');
+  expect(document.body.textContent).toContain('仅整理输入');
+  expect(document.body.textContent).toContain('只可交回结果');
+  expect(document.body.textContent).not.toContain('运行命令');
+  expect(document.body.textContent).toContain('可能产生额外费用');
+});
+
 it('非自动模式派发 Plan 子任务仍提示命令权限和额外费用', () => {
   render(true, {
     ...TOOL_CALL, name: 'plugin__workflow',

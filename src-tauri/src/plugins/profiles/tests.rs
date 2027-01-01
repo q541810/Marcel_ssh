@@ -126,6 +126,242 @@ async fn invoke(host: &PluginManager, target: &ExtensionTarget) -> Result<String
 }
 
 #[tokio::test]
+async fn legacy_profiles_keep_their_four_rows_and_use_builtin_for_new_services() {
+    let dir = tempfile::tempdir().unwrap();
+    let host = PluginManager::new(dir.path());
+    let mut profile = draft("旧组合", None);
+    profile.providers.retain(|p| !p.kind.needs_27());
+    assert_eq!(profile.providers.len(), 4);
+    let created = host
+        .change_profile("one".into(), ProfileChange::Save { profile })
+        .await
+        .unwrap()
+        .profiles
+        .remove(0);
+    assert!(created.problem.is_none());
+    assert_eq!(created.providers.len(), 7);
+    choose(&host, "one", Some(&created)).await.unwrap();
+    for kind in [
+        ProviderKind::ConversationTitle,
+        ProviderKind::HistorySummary,
+        ProviderKind::ModelRouting,
+    ] {
+        let binding = host.conversation_binding("one", kind).await.unwrap();
+        assert!(binding.plugin_id.is_none());
+        assert!(host.while_builtin(&binding, async {}).await.is_ok());
+        assert!(host.commit_builtin(&binding, || ()).is_ok());
+    }
+    // 缺旧项或重复项仍须拒绝，不能把受损的原服务当作有意使用内置。
+    let mut missing = draft("缺少原记忆库", None);
+    missing.providers.retain(|p| p.kind != ProviderKind::Memory);
+    let mut duplicate = draft("重复标题", None);
+    duplicate.providers.push(ProviderChoice {
+        kind: ProviderKind::ConversationTitle,
+        plugin_id: None,
+    });
+    for profile in [missing, duplicate] {
+        assert!(host
+            .change_profile("one".into(), ProfileChange::Save { profile })
+            .await
+            .is_err());
+    }
+}
+
+#[tokio::test]
+async fn profile_services_remain_distinct_from_device_choices_after_downgrade_or_reinstall() {
+    use ProviderKind::{ConversationTitle, FileTransfer, HistorySummary, ModelRouting};
+    let dir = tempfile::tempdir().unwrap();
+    let host = PluginManager::new(dir.path());
+    let package = || {
+        bundle_with("demo.services", "1.0.0", crate::plugins::tests::ECHO, |m| {
+            m["api"] = json!("^2.7");
+            m["permissions"]["required"] = json!([
+                "provider:conversationTitle",
+                "provider:historySummary",
+                "provider:modelRouting",
+                "provider:fileTransfer"
+            ]);
+            m["services"] = json!({"providers":[
+                {"kind":"conversationTitle","op":2},{"kind":"historySummary","op":3},
+                {"kind":"modelRouting","op":4},{"kind":"fileTransfer","op":5}
+            ]});
+        })
+    };
+    let item = activate(&host, package()).await;
+    let select = |kinds: &[ProviderKind]| {
+        let mut profile = draft("标题和摘要", Some(&item));
+        for p in &mut profile.providers {
+            p.plugin_id = kinds.contains(&p.kind).then(|| item.manifest.id.clone());
+        }
+        ProfileChange::Save { profile }
+    };
+    assert!(host
+        .change_profile("one".into(), select(&[FileTransfer]))
+        .await
+        .is_err());
+    let profile = host
+        .change_profile("one".into(), select(&[ConversationTitle, HistorySummary]))
+        .await
+        .unwrap()
+        .profiles
+        .remove(0);
+    host.registry
+        .with_db(|db| {
+            // 旧版逐行解析原表。新选择绝不能让无关组合一并无法打开。
+            let keys = db
+                .prepare("SELECT kind FROM plugin_profile_services ORDER BY kind")?
+                .query_map([], |row| row.get::<_, String>(0))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            assert_eq!(keys, ["imageGeneration", "memory", "webFetch", "webSearch"]);
+            Ok(())
+        })
+        .unwrap();
+    for kind in [FileTransfer, ModelRouting] {
+        host.select_provider(kind, String::new(), Some((&item).into()))
+            .await
+            .unwrap();
+    }
+    let follow = host.scoped_extensions("one").await.unwrap().2;
+    assert_eq!(follow.len(), 7);
+    assert!(follow.iter().all(|b| b.kind.in_profile()));
+    let route = follow.iter().find(|b| b.kind == ModelRouting).unwrap();
+    let pending = host
+        .provider_guard(ModelRouting, &route.target().unwrap())
+        .await
+        .unwrap();
+    let global = host.provider_binding(FileTransfer).await.unwrap();
+    let transfer = host
+        .provider_guard(FileTransfer, &global.target().unwrap())
+        .await
+        .unwrap();
+    choose(&host, "one", Some(&profile)).await.unwrap();
+    assert!(pending.cancelled());
+    assert!(!transfer.cancelled());
+    assert_eq!(
+        host.conversation_binding("one", FileTransfer)
+            .await
+            .unwrap(),
+        global
+    );
+    // 即便全局选了模型路由，未指定该项的组合仍使用内置。
+    let route = host
+        .conversation_binding("one", ModelRouting)
+        .await
+        .unwrap();
+    assert!(route.plugin_id.is_none());
+    assert!(host.while_builtin(&route, async {}).await.is_ok());
+    assert!(host
+        .while_builtin(
+            &ProviderBinding {
+                kind: FileTransfer,
+                ..route.clone()
+            },
+            async {}
+        )
+        .await
+        .is_err());
+    let reopened = PluginManager::new(dir.path());
+    let scoped = reopened.scoped_extensions("one").await.unwrap().2;
+    assert_eq!(scoped.len(), 7);
+    for kind in [ConversationTitle, HistorySummary] {
+        let binding = reopened.conversation_binding("one", kind).await.unwrap();
+        assert!(scoped.contains(&binding));
+        let target = binding.target().unwrap();
+        assert_eq!(target.id, item.manifest.id);
+        assert!(reopened.provider_guard(kind, &target).await.is_ok());
+        assert!(reopened
+            .provider_guard(FileTransfer, &target)
+            .await
+            .is_err());
+        assert!(reopened
+            .provider_binding(kind)
+            .await
+            .unwrap()
+            .plugin_id
+            .is_none());
+    }
+    // 模拟旧客户端只提交原四项，已选服务不能因字段缺失静默回退。
+    let mut edit = ProfileSave {
+        id: Some(profile.id.clone()),
+        revision: Some(profile.revision.clone()),
+        ..draft("旧客户端编辑", Some(&item))
+    };
+    edit.providers.retain(|p| !p.kind.needs_27());
+    for p in &mut edit.providers {
+        p.plugin_id = None;
+    }
+    assert!(host
+        .change_profile("one".into(), ProfileChange::Save { profile: edit })
+        .await
+        .is_err());
+    activate(&host, package()).await;
+    assert!(host
+        .conversation_binding("one", ConversationTitle)
+        .await
+        .is_err());
+    let inactive = host.provider_binding(FileTransfer).await.unwrap();
+    assert!(inactive.plugin_id.is_some() && inactive.target().is_err());
+    let stale = host
+        .profiles("one".into())
+        .await
+        .unwrap()
+        .profiles
+        .remove(0);
+    assert!(stale.problem.is_some());
+    assert!(stale
+        .providers
+        .iter()
+        .any(|p| p.kind == ConversationTitle && p.plugin_id.is_some()));
+    host.change_profile(
+        "one".into(),
+        ProfileChange::Remove {
+            id: stale.id,
+            revision: stale.revision,
+            detach: true,
+        },
+    )
+    .await
+    .unwrap();
+    host.registry
+        .with_db(|db| {
+            let count: i64 =
+                db.query_row("SELECT COUNT(*) FROM plugin_profile_overrides", [], |r| {
+                    r.get(0)
+                })?;
+            assert_eq!(count, 0);
+            Ok(())
+        })
+        .unwrap();
+}
+
+#[tokio::test]
+async fn a_future_service_only_blocks_its_own_profile() {
+    let dir = tempfile::tempdir().unwrap();
+    let host = PluginManager::new(dir.path());
+    let old = create(&host, "可用", None).await;
+    let future = create(&host, "新版", None).await;
+    host.registry
+        .with_db(|db| {
+            db.execute(
+                "INSERT INTO plugin_profile_overrides VALUES (?1,'future.service','future.plugin')",
+                [&future.id],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    let state = choose(&host, "one", Some(&old)).await.unwrap();
+    assert_eq!(state.active_id.as_ref(), Some(&old.id));
+    assert!(state
+        .profiles
+        .iter()
+        .find(|p| p.id == future.id)
+        .unwrap()
+        .problem
+        .is_some());
+    assert!(choose(&host, "two", Some(&future)).await.is_err());
+}
+
+#[tokio::test]
 async fn active_agent_controls_require_this_conversations_explicit_profile_and_revision() {
     use crate::plugins::HookEvent;
     let dir = tempfile::tempdir().unwrap();

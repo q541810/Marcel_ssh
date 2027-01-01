@@ -208,3 +208,171 @@ async fn retry_rechecks_after_delay_before_reissuing_request() {
     assert_eq!(*policy.checks.lock(), 1);
     assert!(matches!(rx.try_recv(), Ok(StreamEvent::Retrying { .. })));
 }
+
+#[derive(Default)]
+struct Route {
+    calls: Vec<Option<u16>>,
+    alternate: Option<Arc<LlmManager>>,
+    stop: Option<watch::Sender<bool>>,
+    expired: bool,
+    context_rejected: bool,
+}
+
+#[async_trait::async_trait]
+impl ModelRoute for Route {
+    fn context_rejected(&mut self) {
+        self.context_rejected = true;
+    }
+
+    async fn select(&mut self, rejected: Option<u16>) -> Result<Option<Arc<LlmManager>>, AppError> {
+        self.calls.push(rejected);
+        if rejected.is_none() {
+            return Ok(None);
+        }
+        if let Some(stop) = &self.stop {
+            stop.send(true).unwrap();
+            return std::future::pending().await;
+        }
+        if self.expired {
+            return Err(AppError::Agent("路由已失效".into()));
+        }
+        Ok(self.alternate.clone())
+    }
+}
+
+#[tokio::test]
+async fn model_routing_only_allows_compaction_for_a_confirmed_context_rejection() {
+    let message = "context_length_exceeded";
+    let http = |status| LlmError::HttpStatus {
+        status,
+        body: message.into(),
+    };
+    for (error, phase, recover) in [
+        (http(400), RequestPhase::Probing, true),
+        (http(400), RequestPhase::Streaming, false),
+        (http(500), RequestPhase::Probing, false),
+        (
+            LlmError::StreamFailed {
+                code: None,
+                message: message.into(),
+                transient: true,
+            },
+            RequestPhase::Streaming,
+            false,
+        ),
+    ] {
+        let main = manager(2, vec![(Err(error), phase)]);
+        let (tx, _) = mpsc::unbounded_channel();
+        let mut route = Route::default();
+        assert!(main
+            .stream_chat_with_route(&[], &[], &tx, None, &mut vec![], None, Some(&mut route),)
+            .await
+            .is_err());
+        assert_eq!(route.context_rejected, recover);
+        assert_eq!(route.calls, vec![None]);
+    }
+}
+
+#[tokio::test]
+async fn model_routing_uses_one_shared_budget_and_the_existing_workflow_veto() {
+    for (budget, allow, expired, expected) in [
+        (0, true, false, vec![None]),
+        (1, false, false, vec![None]),
+        (1, true, true, vec![None, Some(503)]),
+        (1, true, false, vec![None, Some(503)]),
+    ] {
+        let policy = Policy {
+            allow,
+            ..Default::default()
+        };
+        let mut route = Route {
+            // 即使新目标的重试预算更宽，也不得多发一次。
+            alternate: Some(Arc::new(manager(8, vec![http(503)]))),
+            expired,
+            ..Default::default()
+        };
+        let main = manager(budget, vec![http(503)]);
+        let (tx, _) = mpsc::unbounded_channel();
+        let error = main
+            .stream_chat_with_route(
+                &[],
+                &[],
+                &tx,
+                None,
+                &mut vec![],
+                Some(&policy),
+                Some(&mut route),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(route.calls, expected);
+        assert_eq!(error.to_string().contains("路由已失效"), expired);
+    }
+}
+
+#[tokio::test]
+async fn model_routing_never_replays_output_or_uncertain_failures() {
+    for failure in [
+        http(401),
+        http(500),
+        (
+            Err(LlmError::Network("已断流".into())),
+            RequestPhase::Streaming,
+        ),
+        (
+            Err(LlmError::Network("不确定是否收到".into())),
+            RequestPhase::Probing,
+        ),
+        (
+            Err(LlmError::Timeout {
+                detail: "等待首包".into(),
+            }),
+            RequestPhase::Probing,
+        ),
+        (
+            Err(LlmError::HttpStatus {
+                status: 503,
+                body: String::new(),
+            }),
+            RequestPhase::Streaming,
+        ),
+        (Ok(LlmMessage::assistant("")), RequestPhase::Streaming),
+    ] {
+        let mut main = manager(3, vec![failure]);
+        main.retry_conditions = parse_retry_conditions("401, 429, 500-599");
+        let (tx, rx) = mpsc::unbounded_channel();
+        let mut route = Route::default();
+        let _ = main
+            .stream_chat_with_route(&[], &[], &tx, None, &mut vec![], None, Some(&mut route))
+            .await;
+        assert_eq!(route.calls, vec![None]);
+        assert!(rx.is_empty());
+    }
+}
+
+#[tokio::test]
+async fn model_routing_respects_cancellation_while_waiting_for_a_destination() {
+    let main = manager(1, vec![http(503)]);
+    let (stop, mut cancel) = watch::channel(false);
+    let mut route = Route {
+        stop: Some(stop),
+        ..Default::default()
+    };
+    let (tx, _) = mpsc::unbounded_channel();
+    let result = tokio::time::timeout(
+        Duration::from_secs(2),
+        main.stream_chat_with_route(
+            &[],
+            &[],
+            &tx,
+            Some(&mut cancel),
+            &mut vec![],
+            None,
+            Some(&mut route),
+        ),
+    )
+    .await
+    .unwrap();
+    assert!(matches!(result, Err(AppError::Cancelled(_))));
+    assert_eq!(route.calls, vec![None, Some(503)]);
+}

@@ -22,6 +22,7 @@ vi.mock('@/lib/tauri', () => ({
   agentListConversationsByConnection: vi.fn(async () => []),
   agentListOrphanConversationGroups: vi.fn(async () => []),
   agentSearchConversations: vi.fn(async () => []),
+  agentCancelConversationSearch: vi.fn(async () => true),
   agentLoadActiveMessages: vi.fn(async () => ({ messages: [], hasEarlier: false })),
 }));
 
@@ -154,6 +155,22 @@ it('Agent 只列出并搜索当前机器，搜索为空也不提供跨机器入�
   );
   expect(document.body.textContent).toContain('没有找到匹配');
   expect(document.body.textContent).not.toContain('全部服务器');
+});
+
+it('服务发生变化时只在用户重试后发起一次新搜索', async () => {
+  await act(async () => root.render(<ChatHistoryModal open fromAgent onClose={() => {}} />));
+  const search = vi.mocked(tauri.agentSearchConversations);
+  search.mockRejectedValueOnce({ kind: 'PluginConflict', message: '搜索服务已变化' });
+  await act(async () => history.getState().performSearch('nginx'));
+  const request = search.mock.lastCall![3]!.requestId;
+  expect(search).toHaveBeenCalledTimes(1);
+  expect(document.body.textContent).toContain('搜索服务已变化');
+  expect(tauri.agentCancelConversationSearch).toHaveBeenCalledWith(request);
+  const retry = Array.from(document.querySelectorAll('button')).find((button) => button.textContent === '重试');
+  await act(async () => retry!.click());
+  expect(search).toHaveBeenCalledTimes(2);
+  expect(search.mock.lastCall![3]!.requestId).not.toBe(request);
+  expect(document.body.textContent).not.toContain('搜索服务已变化');
 });
 
 it('断线时仍只列当前机器，点击会话先预览', async () => {

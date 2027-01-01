@@ -68,6 +68,48 @@ it('查看远程图片前展示来源路径和图片去向', () => {
 });
 
 describe('插件与内置工具共用审批入口', () => {
+  it('插件要求跨机调用工具时展示实际目标、原始参数及拒绝结果', () => {
+    render(true, true, {
+      ...TOOL_CALL, name: 'plugin__workflow',
+      metadata: { kind: 'workflowApproval', pluginId: 'org.example', action: 'tool', auto: true },
+      arguments: { name: 'bash', host: 'web-2', argumentsJson: '{"host":"web-2","command":"echo 9007199254740993\u202e"}' },
+    });
+    expect(document.body.textContent).toContain('org.example / 申请调用工具');
+    expect(document.body.textContent).toContain('在 web-2 上执行');
+    expect(document.body.textContent).toContain('仍按当前规则检查工具权限和命令风险');
+    expect(document.body.textContent).toContain('允许的操作可能直接执行');
+    expect(document.querySelector('pre')?.textContent).toContain('9007199254740993\\u202e');
+    expect(document.querySelector('[aria-label="拒绝原因"]')).toBeNull();
+    act(() => button('拒绝').click());
+    expect(onReject).toHaveBeenCalledWith(undefined);
+  });
+
+  it('临时子任务角色展示说明、工具范围与续派限制', () => {
+    render(true, true, {
+      ...TOOL_CALL, name: 'plugin__workflow',
+      metadata: { kind: 'workflowApproval', pluginId: 'org.example', action: 'subtask', auto: false },
+      arguments: { description: '检查目录', prompt: '列出目录', mode: 'plan',
+        role: { name: '目录检查员', instructions: '仅查看目录', tools: ['list_directory'] } },
+    });
+    expect(document.body.textContent).toContain('临时角色 · 目录检查员');
+    expect(document.body.textContent).toContain('仅查看目录');
+    expect(document.body.textContent).toContain('list_directory');
+    expect(document.body.textContent).toContain('后续追问这个子任务时仍受此限制');
+    expect(document.body.textContent).toContain('可能产生额外费用');
+    expect(document.body.textContent).not.toContain('运行命令');
+  });
+
+  it('临时角色含命令工具时，Plan 下仍要显示命令权限', () => {
+    render(true, true, {
+      ...TOOL_CALL, name: 'plugin__workflow',
+      metadata: { kind: 'workflowApproval', pluginId: 'org.example', action: 'subtask', auto: true },
+      arguments: { description: '检查磁盘', prompt: '列出磁盘空间', mode: 'plan',
+        role: { name: '磁盘检查员', instructions: '汇总空间', tools: ['bash'] } },
+    });
+    expect(document.body.textContent).toContain('以 Plan 模式调研，仍可按设置运行命令');
+    expect(document.body.textContent).toContain('允许的操作可能不会再次询问');
+  });
+
   it('流程插件申请子任务时注明来源、指令、费用和拒绝结果', () => {
     render(true, true, {
       ...TOOL_CALL, name: 'plugin__workflow',

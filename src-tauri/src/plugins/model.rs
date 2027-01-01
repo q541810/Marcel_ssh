@@ -1,12 +1,13 @@
 //! 服务调用和模型请求各占一份实例。一次调用的多步往返、流式事件共享状态，
 //! 完成后不进入手动缓存，也不会交给另一次请求或重试。
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use tokio::sync::watch;
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
+use super::diagnostics::{Kind, Outcome, Peak, Trace};
 use super::dispatch::Dispatch;
 use super::execution::{Idle, Pool, Slot, Target, Ticket};
 use super::extensions::Authority;
@@ -24,6 +25,30 @@ use super::{
 struct Instance {
     guest: Guest,
     slot: Slot,
+    memory_bytes: usize,
+    next_js_sample: Option<Instant>,
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum GuestCall {
+    Workflow,
+    Direct,
+    ModelEvent,
+}
+
+impl Instance {
+    fn sample_due(&mut self, entry: GuestCall) -> bool {
+        // QuickJS 计算内存时遍历堆对象。流式模型只在首帧和之后每秒采样，
+        // 避免手机逐个 token 扫描整个堆。WASM 的线性内存大小可以直接读取。
+        if let (GuestCall::ModelEvent, Some(due)) = (entry, self.next_js_sample.as_mut()) {
+            let now = Instant::now();
+            if now < *due {
+                return false;
+            }
+            *due = now + Duration::from_secs(1);
+        }
+        true
+    }
 }
 
 pub(crate) struct ModelSession {
@@ -31,12 +56,14 @@ pub(crate) struct ModelSession {
     provider: ModelProvider,
     guest: GuestSession,
     authority: Authority,
+    trace: Trace,
 }
 
 pub(super) struct GuestSession {
     cancel: watch::Receiver<bool>,
     active: Option<(Ticket, Box<Instance>)>,
     workflow: Option<Arc<Workflow>>,
+    peak: Peak,
 }
 
 pub(super) struct Paused {
@@ -123,6 +150,15 @@ impl Installed {
 impl PluginManager {
     /// 仅确认用户即将选择的模型插件，不扫描其他包或探测密钥链。
     pub(crate) async fn model_identity(&self, id: &str) -> Result<(String, String)> {
+        self.read_model_identity(id, false).await
+    }
+
+    /// 模型路由仅核对本机库里的凭据登记和账号状态，获准使用后再由适配器取凭据。
+    pub(crate) async fn routing_model_identity(&self, id: &str) -> Result<(String, String)> {
+        self.read_model_identity(id, true).await
+    }
+
+    async fn read_model_identity(&self, id: &str, routing: bool) -> Result<(String, String)> {
         let (plugin, variant) = model_channel_parts(id).ok_or_else(model_unavailable)?;
         let alias = variant.map(|_| id.to_owned());
         let id = plugin.to_owned();
@@ -133,12 +169,28 @@ impl PluginManager {
         })
         .await?
         .ok_or_else(model_unavailable)?;
-        let (_, name) = item.selected_model(variant)?;
+        let (provider, name) = item.selected_model(variant)?;
         let label = if variant.is_some() {
             format!("{} · {name}", item.manifest.name)
         } else {
             name.into()
         };
+        if routing {
+            let ready = match provider.auth {
+                super::ModelAuth::None => true,
+                super::ModelAuth::Bearer => item.has_model_key,
+                super::ModelAuth::Account => item.services.as_ref().is_some_and(|state| {
+                    state.accounts.iter().any(|account| {
+                        !account.needs_login
+                            && state.active_account.as_deref() == Some(account.id.as_str())
+                    })
+                }),
+            };
+            if !ready {
+                return Err(model_unavailable());
+            }
+            return Ok((item.revision, format!("{label} · {plugin}")));
+        }
         Ok((item.revision, label))
     }
 
@@ -181,32 +233,39 @@ impl PluginManager {
             id: plugin.into(),
             revision: revision.into(),
         };
-        let ticket = self.execution.start(request_id, Some(key.clone()))?;
+        let mut trace = self.diagnostics.start(plugin, revision, Kind::MODEL);
+        let ticket = trace.stage(self.execution.start(request_id, Some(key.clone())))?;
         let db = self.registry.clone();
-        let current = ticket
-            .wait(blocking(move || {
-                check_collision(&db, alias)?;
-                enabled(&db, &key)
-            }))
-            .await?;
-        let (provider, _) = current.selected_model(variant)?;
+        let current = trace.stage(
+            ticket
+                .wait(blocking(move || {
+                    check_collision(&db, alias)?;
+                    enabled(&db, &key)
+                }))
+                .await,
+        )?;
+        let (provider, _) = trace.stage(current.selected_model(variant))?;
 
         let revision = current.revision.clone();
-        let plan = Dispatch::plan(self, &current, &ticket).await?;
+        let plan = trace.stage(Dispatch::plan(self, &current, &ticket).await)?;
         let authority = Authority {
             registry: self.registry.clone(),
             target: (&current).into(),
             kind: None,
             chain: plan.0.as_ref().map(|d| d.chain.clone()),
             memory: None,
+            job_attempt: None,
         };
         // 不指定缓存目标，防止取走同一插件的手动试运行实例。
-        let guest = GuestSession::prepared(self, current, ticket, false, plan).await?;
+        let peak = trace.peak.clone();
+        let guest =
+            trace.stage(GuestSession::prepared(self, current, ticket, false, plan, peak).await)?;
         Ok(ModelSession {
             revision,
             provider,
             guest,
             authority,
+            trace,
         })
     }
 }
@@ -218,6 +277,7 @@ impl GuestSession {
         ticket: Ticket,
         extension: bool,
         (dispatch, count): (Option<Arc<Dispatch>>, usize),
+        peak: Peak,
     ) -> Result<Self> {
         let key = extension.then(|| Target {
             id: current.manifest.id.clone(),
@@ -226,7 +286,7 @@ impl GuestSession {
         let slot = ticket
             .wait(host.execution.reserve_group(key.as_ref(), extension, count))
             .await?;
-        Self::load(host.registry.clone(), current, ticket, slot, dispatch).await
+        Self::load(host.registry.clone(), current, ticket, slot, dispatch, peak).await
     }
 
     pub(super) async fn load(
@@ -235,8 +295,10 @@ impl GuestSession {
         ticket: Ticket,
         mut slot: Slot,
         dispatch: Option<Arc<Dispatch>>,
+        peak: Peak,
     ) -> Result<Self> {
         let cancelled = ticket.cancel_probe();
+        let loading = peak.clone();
         let (instance, workflow) = ticket
             .wait(blocking(move || {
                 if cancelled() {
@@ -247,7 +309,7 @@ impl GuestSession {
                         return Err(PluginError::Conflict);
                     }
                     db.recheck_package(&current)?;
-                    program.instantiate(&current.grants, &cancelled)?
+                    program.instantiate(&current.grants, cancelled)?
                 } else {
                     let pkg = db.package(&current.manifest.id, &current.revision, false)?;
                     if pkg.manifest != current.manifest || pkg.digest != current.digest {
@@ -258,13 +320,15 @@ impl GuestSession {
                             return Err(PluginError::Cancelled);
                         }
                         let program = Box::new(Program::compile(pkg)?);
-                        let guest = program.instantiate(&current.grants, &cancelled)?;
+                        let guest = program.instantiate(&current.grants, cancelled)?;
                         slot.cached = Some(Idle::Program(program));
                         guest
                     } else {
-                        Guest::load(&pkg.wasm, &pkg.manifest, &current.grants, &cancelled)?
+                        Guest::load(&pkg.wasm, &pkg.manifest, &current.grants, cancelled)?
                     }
                 };
+                let memory_bytes = guest.memory_bytes();
+                loading.sample(memory_bytes);
                 let workflow = if current.manifest.services.is_some() {
                     let mut workflow = Workflow::new(db, &current)?;
                     workflow.dispatch = dispatch;
@@ -272,7 +336,17 @@ impl GuestSession {
                 } else {
                     None
                 };
-                Ok((Box::new(Instance { guest, slot }), workflow))
+                let next_js_sample =
+                    (current.manifest.runtime == super::package::RUNTIME_JS).then(Instant::now);
+                Ok((
+                    Box::new(Instance {
+                        guest,
+                        slot,
+                        memory_bytes,
+                        next_js_sample,
+                    }),
+                    workflow,
+                ))
             }))
             .await?;
         ticket.check()?;
@@ -280,6 +354,7 @@ impl GuestSession {
             cancel: ticket.receiver(),
             active: Some((ticket, instance)),
             workflow,
+            peak,
         })
     }
 
@@ -319,7 +394,15 @@ impl GuestSession {
             .execution
             .borrow_slot(pool, extension.then_some(target), extension)?;
         let dispatch = self.workflow.as_ref().and_then(|w| w.dispatch.clone());
-        let restored = Self::load(host.registry.clone(), current, ticket, slot, dispatch).await?;
+        let restored = Self::load(
+            host.registry.clone(),
+            current,
+            ticket,
+            slot,
+            dispatch,
+            self.peak.clone(),
+        )
+        .await?;
         self.active = restored.active;
         Ok(())
     }
@@ -344,7 +427,9 @@ impl GuestSession {
         let nested = workflow.dispatch.as_ref().is_some_and(|d| d.nested());
         let result = io.finish(&Zeroizing::new(output), nested)?;
         let (mut ticket, instance) = self.active.take().ok_or(PluginError::Cancelled)?;
-        let Instance { guest, mut slot } = *instance;
+        let Instance {
+            guest, mut slot, ..
+        } = *instance;
         // 先销毁所有可变状态，再交回程序和名额。旧修订即使此刻撤销也不能重新入池。
         drop(guest);
         let Some(value @ Idle::Program(_)) = slot.cached.take() else {
@@ -358,12 +443,13 @@ impl GuestSession {
         let output = self.execute(op, input, Entry::Manual).await?;
         let (mut ticket, instance) = self.active.take().ok_or(PluginError::Cancelled)?;
         ticket.before_commit()?;
-        Ok((output, instance.guest.memory_bytes()))
+        // 最后一步已在阻塞线程采样，避免在异步线程上再次遍历 JS 堆。
+        Ok((output, instance.memory_bytes))
     }
 
     async fn execute(&mut self, op: u32, input: &str, entry: Entry) -> Result<String> {
         let Some(workflow) = self.workflow.clone() else {
-            return self.call(op, input).await;
+            return self.call(op, input, GuestCall::Direct).await;
         };
         let mut cancel = self.cancel_receiver();
         let result = tokio::select! {
@@ -381,6 +467,11 @@ impl GuestSession {
 }
 
 impl ModelSession {
+    /// 列表解析或模型流完整收尾时再回填结果，中途取消由 Trace 析构处理。
+    pub(crate) fn complete(self, outcome: Outcome) {
+        self.trace.complete(outcome);
+    }
+
     /// 同一进程的撤销由票据立即通知。共用插件库的另一个进程可能在
     /// 等待鉴权、网络或 SSE 时撤权，发包和交付终态前必须另行查库。
     pub(crate) async fn verify_revision(&mut self) -> Result<()> {
@@ -426,24 +517,33 @@ impl ModelSession {
     }
 
     pub(crate) async fn models(&mut self) -> Result<String> {
-        self.guest
+        self.trace.kind = Kind::MODELS;
+        let result = self
+            .guest
             .execute(self.provider.models_op, "{}", Entry::Model)
-            .await
+            .await;
+        self.trace.stage(result)
     }
 
     pub(crate) async fn request(&mut self, input: &str) -> Result<String> {
-        self.guest
+        let result = self
+            .guest
             .execute(self.provider.request_op, input, Entry::Model)
-            .await
+            .await;
+        self.trace.stage(result)
     }
 
     pub(crate) async fn event(&mut self, input: &str) -> Result<String> {
-        self.guest.call(self.provider.event_op, input).await
+        let result = self
+            .guest
+            .call(self.provider.event_op, input, GuestCall::ModelEvent)
+            .await;
+        self.trace.stage(result)
     }
 }
 
 impl GuestSession {
-    pub(super) async fn call(&mut self, op: u32, input: &str) -> Result<String> {
+    pub(super) async fn call(&mut self, op: u32, input: &str, entry: GuestCall) -> Result<String> {
         // 异步端保留撤销凭据，阻塞端带走实例及其名额。中途取消、报错或
         // 直接丢弃这个 Future 都会关闭凭据，后台分段检查并释放实例。
         let (ticket, mut instance) = self.active.take().ok_or(PluginError::Cancelled)?;
@@ -453,10 +553,20 @@ impl GuestSession {
         }
         let input = Zeroizing::new(input.to_owned());
         let cancelled = ticket.cancel_probe();
+        let peak = self.peak.clone();
         let (instance, output) = ticket
             .wait(blocking(move || {
-                let output = instance.guest.call(op, &input, &cancelled)?;
-                Ok((instance, output))
+                let output = instance.guest.invoke(
+                    op,
+                    &input,
+                    matches!(entry, GuestCall::Workflow),
+                    cancelled,
+                );
+                if output.is_err() || instance.sample_due(entry) {
+                    instance.memory_bytes = instance.guest.memory_bytes();
+                    peak.sample(instance.memory_bytes);
+                }
+                Ok((instance, output?))
             }))
             .await?;
         ticket.check()?;

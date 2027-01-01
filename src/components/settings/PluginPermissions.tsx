@@ -1,7 +1,9 @@
 import type { ReactNode } from 'react';
 import Toggle from '@/components/ui/Toggle';
 import { canShareFiles, hasExchange } from '@/lib/pluginExchange';
+import { CATALOG_PUBLISH } from '@/lib/pluginCatalog';
 import type { UiContribution } from '@/lib/pluginUi';
+import assets from '@/lib/pluginUiAssets.json';
 import { formatPluginShortcut } from '@/lib/pluginUiShortcuts';
 import {
   ACCOUNT_USE,
@@ -11,6 +13,7 @@ import {
   FILES_SHARE,
   FILES_WRITE,
   hookPermission,
+  jobPermission,
   MODEL_PROVIDER_PERMISSION,
   profileHookLabels,
   providerLabels,
@@ -33,6 +36,15 @@ const providerAccess: Record<ProviderKind, string> = {
   webSearch: '接收搜索词和结果数量，搜索结果会交给 Agent。',
   webFetch: '接收待访问的公开网址，包括网址中的查询参数。网页内容会交给 Agent。',
   imageGeneration: '接收绘图描述和尺寸。调用图片服务可能消耗额度或产生费用。',
+  conversationTitle: '自动命名时，读取首条用户消息中可核对的正文，生成对话标题。',
+  historySummary: '手动或自动压缩对话时，读取待压缩的用户和助手可见文字，生成摘要。',
+  modelRouting: '手动发起对话时，读取候选编号、视觉能力、上下文窗口、当前编号及重试原因类别。切换候选模型前会请你确认。',
+  historySearch: '读取搜索词、筛选范围内的会话标题和正文命中统计，可筛选或排序结果。包括未命中的标题，不含正文。获准联网时，这些信息可能发送到相应服务。',
+  filePreview: '每次确认后，读取当前文本文件名和编辑器全文，生成只读预览。',
+  fileEdit: '每次确认后，读取当前文本文件名和编辑器全文，建议替换草稿。保存时另行确认。',
+  fileTransfer: '每次确认后，读取手选单文件的文件名和传输方向，可阻止传输或建议目标文件名。不读取文件内容。',
+  notification: '开启提醒后，可静音或改写主任务的成功通知。只收到完成事件，不处理失败、安全、审批或提问通知。',
+  taskPolicy: '打开任务与作业中心时，读取当前页的任务类型和状态，调整显示顺序。不读取任务内容，不能隐藏、取消、审批或执行任务。',
 };
 
 export function ProviderDisclosure({ kind, grants }: { kind: ProviderKind; grants?: string[] }) {
@@ -54,6 +66,13 @@ const hooks: Record<HookEvent, [string, string]> = {
   agentMode: [profileHookLabels.agentMode, '读取当前模式和可用工具名称，可添加系统指令，限制本轮可用工具。不能跳过命令审批或扩大工具权限。'],
   agentContext: [profileHookLabels.agentContext, '读取旧轮次的消息数、长度和上下文窗口大小，可筛选历史，加入摘要与参考内容。不会收到历史原文，也不会删除原记录。'],
   workflow: [profileHookLabels.workflow, '读取轮次、上轮工具名称与成败、重试原因类别。可暂停任务等待确认、提前结束并给出结论、减少或推迟重试、申请可能产生费用的子任务。'],
+  promptSections: [profileHookLabels.promptSections, '可以查看、排序和改写内置语言与表达风格段落，不能替换审批和安全规则。'],
+  historyText: [profileHookLabels.historyText, '可读取已完成旧轮次的用户和助手可见文字，筛选历史或提供摘要。正文可能含有敏感信息，请核对网络和存储授权。'],
+  requestTransform: [profileHookLabels.requestTransform, '可读取并改写本次用户输入或插话发给模型的副本，也可添加参考资料。对话中保留原输入。'],
+  replyTransform: [profileHookLabels.replyTransform, '可读取和改写模型公开回复。将等待处理完成后再显示正文，不开放内部推理或工具指令。'],
+  toolPlan: [profileHookLabels.toolPlan, '可读取工具名和参数并提议修改参数或换用可用插件工具。实际变更须经确认，命令仍要通过风险检查。'],
+  toolResult: [profileHookLabels.toolResult, '工具执行后可读取工具名、成败和超时状态，并添加给模型的说明。不会收到原始命令输出。'],
+  agentDriver: [profileHookLabels.agentDriver, '可决定请求模型、提议调用工具、申请带角色的子任务、暂停或完成。工具和模型调用可能产生费用。'],
 };
 
 const memoryAccess = new Map<string, [string, string]>([
@@ -62,7 +81,9 @@ const memoryAccess = new Map<string, [string, string]>([
   ['memory.external', ['对外提供记忆', '允许已获准的外部 MCP 客户端通过 Marcel 访问此插件的记忆，仍受设备上的读写设置限制。']],
 ]);
 
-function dependency(id: string) {
+function dependency(id: string, dynamicPermissions?: string[]) {
+  if (dynamicPermissions?.includes(id)) return { id: CATALOG_PUBLISH, label: '更新动态能力' };
+  if (id.startsWith('job:')) return { id: STORAGE_LOCAL, label: '在本机保存和读取数据' };
   if (id === FILES_SHARE) return { id: FILES_READ, label: '读取文件' };
   if (memoryAccess.has(id)) return { id: providerPermission('memory'), label: '提供服务 · 长期记忆' };
   return null;
@@ -94,7 +115,18 @@ function permissionInfo(manifest: PluginManifest, id: string) {
   }
   const { services } = manifest;
   if (!services) return null;
-  if (id === MODEL_PROVIDER_PERMISSION && services.modelProviders?.length) {
+  if (id === CATALOG_PUBLISH && services.catalog) {
+    return {
+      label: '更新动态能力',
+      detail: (
+        <p className="text-meta text-fg-secondary">
+          手动刷新时，插件可使用已授权的服务，提交工具、协作服务、界面入口{services.catalog.models && '和模型供应商'}供你确认。
+          撤销此授权、停用、切换账号或换包会清除本机的动态能力。
+        </p>
+      ),
+    };
+  }
+  if (id === MODEL_PROVIDER_PERMISSION && (services.modelProviders?.length || services.catalog?.models)) {
     return {
       label: '提供模型服务',
       detail: <p className="text-meta text-fg-secondary">选用后插件可读取和转换模型请求与响应，包括对话内容和工具信息。请逐项确认下方的模型服务地址。</p>,
@@ -115,6 +147,13 @@ function permissionInfo(manifest: PluginManifest, id: string) {
       detail: <p className="text-meta text-fg-secondary">在插件设置中点「查询额度」时运行。可使用已授权的网络服务。</p>,
     };
   }
+  const job = services.jobs?.find((item) => jobPermission(item) === id);
+  if (job) return {
+    label: `长任务 · ${job.name} · ${job.id}`,
+    detail: <p className="text-meta text-fg-secondary">
+      手动启动后可在离开设置时继续运行。会在本机保存进度，可调用已授权的服务，可能产生费用。
+    </p>,
+  };
   const task = services.automations?.find((item) => automationPermission(item) === id);
   if (task) {
     const trigger = {
@@ -234,6 +273,10 @@ function UiDisclosure({ item, manifest, platform }: {
         </p>
       )}
       {item.mode === 'wrap' && <p>保留现有内容，在周围添加插件界面。</p>}
+      {item.icon && Object.prototype.hasOwnProperty.call(assets.icons, item.icon) && (
+        <p>内置图标 · {assets.icons[item.icon]}</p>
+      )}
+      {item.slot === 'app.theme' && <p>在外观设置中选用后才会更改本机界面和终端配色，可随时恢复。</p>}
       {item.web?.script && <p>打开页面时运行插件脚本，可处理页面输入和操作结果。</p>}
       {actions.length > 0 && (
         <p>可点击运行 {actions.map(({ value, label }) => <bdi key={value}>「{label}」</bdi>)}</p>
@@ -248,6 +291,8 @@ export function PluginPermissions({
   platform,
   ui,
   host,
+  dynamicPermissions,
+  catalogOnly = false,
   onChange,
 }: {
   manifest: PluginManifest;
@@ -255,44 +300,51 @@ export function PluginPermissions({
   platform: string;
   ui: ReturnType<typeof pluginUiPermissions>;
   host: ReturnType<typeof pluginHostPermissions>;
+  dynamicPermissions?: string[];
+  catalogOnly?: boolean;
   onChange: (grants: string[]) => void;
 }) {
-  const { required, optional } = manifest.permissions;
+  const { required, optional }: PluginManifest['permissions'] = catalogOnly
+    ? { required: [], optional: manifest.permissions.optional.filter((id) => dynamicPermissions?.includes(id)) }
+    : manifest.permissions;
   if (!required.length && !optional.length) {
+    if (catalogOnly) return null;
     return <p className="text-meta text-fg-secondary">此插件无需额外权限。</p>;
   }
   return (
     <section aria-label="插件权限" className="min-w-0 space-y-3 wrap-anywhere">
       <h3 className="text-body font-medium text-fg">{required.length ? '插件权限' : '可选权限'}</h3>
-      {!!manifest.services?.routes.length && (
+      {!catalogOnly && !!manifest.services?.routes.length && (
         <p className="text-meta text-fg-secondary">
-          插件可以把输入、设置{manifest.modelProvider || manifest.services.modelProviders?.length ? '和模型请求内容' : ''}发送给获准访问的服务。请逐项核对地址。
+          插件可以把输入、设置{manifest.modelProvider || manifest.services.modelProviders?.length || manifest.services.catalog?.models ? '和模型请求内容' : ''}发送给获准访问的服务。请逐项核对地址。
           {manifest.services.routes.some(({ method }) => method === 'POST') &&
             '发送请求可能在服务端写入或更改数据。'}
         </p>
       )}
-      {!!manifest.services?.hooks?.length && (
+      {!catalogOnly && !!manifest.services?.hooks?.length && (
         <p className="text-meta text-fg-secondary">
           {manifest.services.hooks.some(({ event }) => event in profileHookLabels) &&
             '标有「对话组合」的权限还需把插件加入组合，并在对话中选用才会生效。'}
           {manifest.services.hooks.some(({ event }) => !(event in profileHookLabels)) &&
             '标有「自动运行」的事件会在已启用该插件的 Agent 主任务中自动触发，无需逐次确认。'}
-          {manifest.services.hooks.some(({ event }) => ['userMessage', 'beforeModel', 'conversationEnd'].includes(event)) &&
+          {manifest.services.hooks.some(({ event }) => [
+            'userMessage', 'beforeModel', 'conversationEnd', 'historyText', 'requestTransform', 'replyTransform',
+          ].includes(event)) &&
             '消息正文可能包含你粘贴的敏感信息。'}
           {!!manifest.services.routes.length && '事件内容可能发送给已授权的服务。'}
         </p>
       )}
-      {!!manifest.services?.tools?.length && (
+      {!!manifest.services?.tools?.length && (!catalogOnly || optional.some((id) => id.startsWith('tool:'))) && (
         <p className="text-meta text-fg-secondary">
           Agent 可按当前审批规则调用已授权的工具。插件会收到调用参数，可能包含对话内容。
         </p>
       )}
-      {hasExchange(manifest.services) && (
+      {hasExchange(manifest.services) && (!catalogOnly || optional.some((id) => id.startsWith('provide:'))) && (
         <p className="text-meta text-fg-secondary">
           在本机插件列表的「插件协作」中选择后生效。对方可按自己的权限保存或转发数据。未选齐必需项时无法使用依赖它的操作。
         </p>
       )}
-      {ui.size > 0 && (
+      {ui.size > 0 && (!catalogOnly || optional.some((id) => ui.has(id))) && (
         <p className="text-meta text-fg-secondary">
           插件可按位置获得模型名、工具名、文件类型等信息。界面授权不提供消息原文或文件内容。
           请勿在插件页面输入密码或密钥。
@@ -307,6 +359,13 @@ export function PluginPermissions({
         const info: { label: string; detail?: ReactNode } | null = entry ? {
           label: `界面 · ${uiPosition(entry.item)} · ${entry.item.label}`,
           detail: <UiDisclosure item={entry.item} manifest={manifest} platform={platform} />,
+        } : operation && id.startsWith('state:') ? {
+          label: '显示状态 · ' + operation.label,
+          detail: operation.supported && (
+            <p className="text-meta text-fg-secondary">
+              仅在「<bdi>{[...operation.entries].join('」、「')}</bdi>」中实时显示，不交给插件脚本或操作。
+            </p>
+          ),
         } : operation ? {
           label: '应用操作 · ' + operation.label,
           detail: operation.supported && (
@@ -317,7 +376,7 @@ export function PluginPermissions({
           ),
         } : permissionInfo(manifest, id);
         const mandatory = required.includes(id);
-        const depends = info && dependency(id);
+        const depends = info && dependency(id, dynamicPermissions);
         const missing = depends && !grants.includes(depends.id);
         return (
           <div key={id} className="space-y-1">
@@ -336,7 +395,7 @@ export function PluginPermissions({
                   checked={grants.includes(id)}
                   disabled={!!missing}
                   onChange={(checked) => onChange(
-                    checked ? [...grants, id] : grants.filter((item) => item !== id && dependency(item)?.id !== id),
+                    checked ? [...grants, id] : grants.filter((item) => item !== id && dependency(item, dynamicPermissions)?.id !== id),
                   )}
                 />
               ) : (

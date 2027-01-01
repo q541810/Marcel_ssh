@@ -3,9 +3,55 @@
 
 use super::task::{AgentStatus, AgentTask};
 use crate::llm::streaming::StreamEvent;
-use crate::notification::{send_notification, NotificationKind};
+use crate::notification::{notification_enabled, send_notification, NotificationKind};
+use crate::plugins::{CompletionNotice, PluginManager};
 use crate::{emit_event, AppState};
-use tauri::AppHandle;
+use tauri::{AppHandle, Manager};
+
+/// 只在主任务成功时调用。完成状态已经发出，不等待通知插件，也不传入任务或回复。
+async fn notify_completed(app: &AppHandle, state: &AppState) {
+    let kind = NotificationKind::AgentTaskDone;
+    let flags = state.settings.read().await.notification_settings.flags();
+    if !notification_enabled(app, kind, &flags) {
+        return;
+    }
+    let app = app.clone();
+    let settings = state.settings.clone();
+    tauri::async_runtime::spawn(async move {
+        let decision = match app.try_state::<PluginManager>() {
+            Some(host) => {
+                host.completion_notice(async {
+                    let flags = settings.read().await.notification_settings.flags();
+                    notification_enabled(&app, kind, &flags)
+                })
+                .await
+            }
+            None => Ok(CompletionNotice::Original),
+        };
+        let Some((title, body)) = completion_message(decision) else {
+            return;
+        };
+        let flags = settings.read().await.notification_settings.flags();
+        send_notification(&app, kind, &flags, title, &body);
+    });
+}
+
+fn completion_message(
+    decision: crate::plugins::Result<CompletionNotice>,
+) -> Option<(&'static str, String)> {
+    match decision {
+        Ok(CompletionNotice::Mute) => None,
+        Ok(CompletionNotice::Original) => {
+            Some(("Agent 任务完成", "您的 Agent 任务已成功完成".into()))
+        }
+        Ok(CompletionNotice::Custom(body)) => Some(("Agent 任务完成 · 插件通知", body)),
+        // 插件不可用时既不丢提醒也不换用其他插件，锁屏上不显示底层错误。
+        Err(_) => Some((
+            "Agent 任务完成",
+            "通知插件不可用，请在本机插件设置中检查。".into(),
+        )),
+    }
+}
 
 pub(super) enum LoopOutcome {
     Completed(String),
@@ -69,14 +115,7 @@ impl LoopOutcome {
             Self::Completed(text) => {
                 send(StreamEvent::Done);
                 if !is_subtask {
-                    let flags = state.settings.read().await.notification_settings.flags();
-                    send_notification(
-                        app,
-                        NotificationKind::AgentTaskDone,
-                        &flags,
-                        "Agent 任务完成",
-                        "您的 Agent 任务已成功完成",
-                    );
+                    notify_completed(app, state).await;
                 }
                 Some(text)
             }
@@ -119,5 +158,27 @@ impl LoopOutcome {
                 None
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_an_explicit_mute_suppresses_the_completion_and_failures_do_not_echo_data() {
+        assert!(completion_message(Ok(CompletionNotice::Mute)).is_none());
+        let original = completion_message(Ok(CompletionNotice::Original)).unwrap();
+        assert_eq!(original.0, "Agent 任务完成");
+        assert_eq!(original.1, "您的 Agent 任务已成功完成");
+        let custom = completion_message(Ok(CompletionNotice::Custom("完成".into()))).unwrap();
+        assert_eq!(custom.0, "Agent 任务完成 · 插件通知");
+        assert_eq!(custom.1, "完成");
+        let failed =
+            completion_message(Err(crate::plugins::PluginError::Runtime("private".into())))
+                .unwrap();
+        assert_eq!(failed.0, original.0);
+        assert!(failed.1.contains("插件不可用"));
+        assert!(!failed.1.contains("private"));
     }
 }

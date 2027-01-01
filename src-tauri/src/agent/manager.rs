@@ -25,7 +25,7 @@ use crate::agent::agent_loop::{run_agent_loop, LoopContext};
 use crate::agent::completion::LoopOutcome;
 use crate::agent::context::meter::ToolSchema;
 use crate::agent::conversation_persister::{ConversationPersister, PromptOrigin};
-use crate::agent::extensions::{prepare_memory, TaskExtensions};
+use crate::agent::extensions::{finish_registry, prepare_memory, TaskExtensions};
 use crate::agent::system_prompt::build_system_prompt;
 use crate::agent::task::{AgentMode, AgentStatus, AgentTask, AgentTaskPlan, TurnState};
 use crate::agent::templates::TemplateManager;
@@ -470,11 +470,23 @@ pub(crate) async fn stop_tasks_for_disconnected_session(
 /// 统一管理 agent 的组装与生命周期。
 pub struct AgentManager {
     state: AppState,
+    role_tools: Option<std::collections::HashSet<String>>,
 }
 
 impl AgentManager {
     pub fn new(state: AppState) -> Self {
-        Self { state }
+        Self {
+            state,
+            role_tools: None,
+        }
+    }
+
+    pub(super) fn with_subagent_role(
+        mut self,
+        role: Option<&super::conversation::SubagentRole>,
+    ) -> Self {
+        self.role_tools = role.map(|role| role.tools.iter().cloned().collect());
+        self
     }
 
     /// 按当前设置解析「工具集输入」：启用技能、启用的 MCP server、实验开关。
@@ -633,15 +645,16 @@ impl AgentManager {
         } else {
             None
         };
-        let resolved = match spec
+        let requested_model = spec
             .model_override
             .as_deref()
-            .or(session_override.as_deref())
-        {
+            .or(session_override.as_deref());
+        let resolved = match requested_model {
             Some(id_or_name) => llm_registry.resolve_override(id_or_name)?,
             None => llm_registry.resolve_default()?,
         };
         // 模型级上下文窗口（>0）优先于全局设置；0 表示「用全局」。
+        let global_window = agent_settings.context_window;
         if resolved.context_window > 0 {
             agent_settings.context_window = resolved.context_window;
         }
@@ -793,6 +806,26 @@ impl AgentManager {
             .as_ref()
             .map(TaskExtensions::hooks)
             .unwrap_or_default();
+        let model_routing = extensions
+            .as_ref()
+            .and_then(TaskExtensions::model_routing)
+            .map(|service| {
+                // 主对话选择传的是模型 ID。原先的宽松解析可能匹配另一渠道同名模型
+                // 或退回首项，都不能当作用户已选择的来源。
+                let expected = requested_model.unwrap_or(&llm_registry.last_used_model_id);
+                if !expected.is_empty() && expected != resolved.model_id {
+                    return Err(AppError::Agent("当前模型已失效，请重新选择后发送".into()));
+                }
+                super::agent_loop::ModelRouting::new(
+                    service,
+                    &llm_registry,
+                    &resolved.model_id,
+                    global_window,
+                    resolved.credential_version,
+                    self.state.session_efforts.read().get(&spec.conversation_id),
+                )
+            })
+            .transpose()?;
         let registry = self
             .build_registry(
                 &spec.role,
@@ -923,7 +956,7 @@ impl AgentManager {
                 failure: None,
                 handed_back: false,
                 interjection: super::interjection::InterjectionSlot::new(resolved.config.vision),
-                extensions,
+                extensions: extensions.clone(),
             };
             let mut tasks = self.state.agent_tasks.write();
             // 子工具的准备/组装可能跨过父任务的停止。与级联停止共用同一把锁，
@@ -1012,6 +1045,8 @@ impl AgentManager {
             local_side: spec.role.is_local_side(),
             prompt_origin: spec.prompt_origin,
             plugin_memory,
+            model_routing,
+            extensions,
             hooks: hooks.clone(),
             user_input: spec.user_input,
         };
@@ -1145,11 +1180,7 @@ impl AgentManager {
                 registry.remove(name);
             }
         }
-        if let Some(extensions) = extensions {
-            extensions.register(&mut registry, mode);
-        }
-        registry.apply_vision(vision);
-        Arc::new(registry)
+        finish_registry(registry, mode, extensions, self.role_tools.as_ref(), vision)
     }
 
     /// 主任务：从 SQLite 恢复该 conversation 最近一条 plan 挂到新 task。

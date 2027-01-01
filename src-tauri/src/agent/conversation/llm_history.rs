@@ -213,6 +213,68 @@ impl HistoryMessage {
 }
 
 impl ConversationDb {
+    /// 仅在有明确正文授权时按快照主键核验。普通请求快照刻意没有身份区分（notice
+    /// 也是 user）或附件边界。不可从相同正文、时间戳或者前端 fallback 猜测来源。
+    /// 不重读整个会话，也不把附件元数据和工具参数带出这一步。
+    pub(in crate::agent) fn projected_text(
+        &self,
+        conversation_id: &str,
+        messages: &[LlmMessage],
+        completed_only: bool,
+        user_text: impl for<'a> Fn(&'a str, Option<&[u8]>) -> Option<&'a str>,
+    ) -> Result<Vec<Option<String>>, HistoryError> {
+        use crate::agent::task::TurnState;
+        use rusqlite::{types::ValueRef, OptionalExtension};
+
+        let connection = self.conn.lock().unwrap();
+        let mut stmt = connection.prepare_cached(
+            "SELECT user_input_json, turn_state, content FROM messages WHERE id = ?1
+             AND conversation_id = ?2 AND role = ?3 AND tool_calls_json IS NULL",
+        )?;
+        let mut result = vec![None; messages.len()];
+        for (message, slot) in messages.iter().zip(&mut result) {
+            let Some(id) = message.db_id.as_deref() else {
+                continue;
+            };
+            if message.tool_calls.is_some() || message.tool_call_id.is_some() {
+                continue;
+            }
+            let role = match message.role {
+                LlmRole::User => "user",
+                LlmRole::Assistant => "assistant",
+                _ => continue,
+            };
+            *slot = stmt
+                .query_row([id, conversation_id, role], |row| {
+                    // 只借用行内字节比较，避免把整段附件再次绑定到 SQLite 参数。
+                    if row.get_ref(2)?.as_str().ok() != Some(message.content.as_str()) {
+                        return Ok(None);
+                    }
+                    if message.role == LlmRole::Assistant {
+                        return Ok(Some(message.content.clone()));
+                    }
+                    let state = row
+                        .get_ref(1)?
+                        .as_str()
+                        .ok()
+                        .and_then(TurnState::from_db_str);
+                    // 无回合锚点的 user 还包括空回复补问、计划提醒等内部消息。
+                    if state.is_none() || (completed_only && state != Some(TurnState::Completed)) {
+                        return Ok(None);
+                    }
+                    let metadata = match row.get_ref(0)? {
+                        ValueRef::Null => None,
+                        ValueRef::Text(bytes) => Some(bytes),
+                        _ => return Ok(None),
+                    };
+                    Ok(user_text(&message.content, metadata).map(str::to_owned))
+                })
+                .optional()?
+                .flatten();
+        }
+        Ok(result)
+    }
+
     /// 脚本回放与夹具会重复使用同一个快照。生产入口直接交出所有权。
     #[cfg(test)]
     pub(crate) fn resolve_llm_history(

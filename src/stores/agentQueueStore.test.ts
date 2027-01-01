@@ -436,6 +436,8 @@ describe('送往插件的用户输入', () => {
     const text = '图🌍'.repeat(16);
     send({ payload: { type: 'pluginUserMessage', conversationId: CONV, requestId: null, text } });
     send({ payload: { type: 'messageSaved', role: 'user', dbId: 'saved', conversationId: CONV } });
+    expect(state().conversations[CONV].title).toBe('新会话');
+    send({ payload: { type: 'conversationTitle', conversationId: CONV, dbId: 'saved', title: '图🌍'.repeat(15) } });
     expect(state().conversations[CONV].title).toBe('图🌍'.repeat(15));
     const message = state().messages[CONV][0];
     expect(message.userInput).toEqual({ ...userInput, text, pluginRewritten: true });
@@ -443,6 +445,29 @@ describe('送往插件的用户输入', () => {
     expect(message.content).toContain('附件正文');
     expect(message.content).toContain('指令');
     expect(message.content).not.toContain(userInput.text);
+    cleanupTaskListeners(taskId);
+  });
+
+  it('自动标题只认本次落库的用户消息，插件迟到不能覆盖手动改名', async () => {
+    const setTitle = (title: string) => useConversationStore.setState(({ conversations }) => ({
+      conversations: { ...conversations, [CONV]: { ...conversations[CONV], title } },
+    }));
+    setTitle('新会话');
+    useConversationStore.setState({ messages: { [CONV]: [] }, historyCoverage: { [CONV]: 'complete' } });
+    const taskId = await useTaskStore.getState().startTask(SESSION, '不要自动截断这段正文', 'cfg-1');
+    const send = listenMock.mock.calls.find(([name]) => name === `agent://stream/${taskId}`)![1];
+    const title = () => useConversationStore.getState().conversations[CONV].title;
+    const arrival = (dbId: string, conversationId = CONV) =>
+      send({ payload: { type: 'conversationTitle', dbId, conversationId, title: '插件标题' } });
+    send({ payload: { type: 'messageSaved', role: 'user', dbId: 'saved', conversationId: CONV } });
+    arrival('other');
+    arrival('saved', 'other');
+    expect(title()).toBe('新会话');
+    arrival('saved');
+    expect(title()).toBe('插件标题');
+    setTitle('自己取的名字');
+    arrival('saved');
+    expect(title()).toBe('自己取的名字');
     cleanupTaskListeners(taskId);
   });
 });

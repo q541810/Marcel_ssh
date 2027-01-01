@@ -4,7 +4,7 @@ use std::collections::HashSet;
 
 use rusqlite::Connection;
 
-use super::{storage, Session};
+use super::{profile_kinds, storage, Session};
 use crate::plugins::{
     bindings,
     execution::{Target, Ticket},
@@ -26,14 +26,14 @@ fn parts(value: &str) -> Option<(&str, &str, &str)> {
 }
 
 /// 同时编辑一组对话或删除整台服务器时，只扫一遍在途操作。跟随全局的对话
-/// 可能从未写过选择行，直接按票据中的对话标识核对，无须逐个查询全局四项服务。
+/// 可能从未写过选择行，直接按票据中的对话标识核对，无须逐个查询全局服务。
 pub(super) fn cancel(ticket: &Ticket, old: Vec<String>, deleted: &[String]) {
     if old.is_empty() && deleted.is_empty() {
         return;
     }
     let selections: HashSet<_> = old.into_iter().collect();
     let deleted: HashSet<_> = deleted.iter().map(String::as_str).collect();
-    let providers = ProviderKind::ALL.map(bindings::scope);
+    let providers: Vec<_> = profile_kinds().map(bindings::scope).collect();
     ticket.invalidate_matching(|target| {
         providers.contains(&target.id)
             && (selections.contains(&target.revision)
@@ -63,8 +63,7 @@ pub(super) fn revoked(
     if previous.id.is_some() {
         return Ok(vec![previous.selection.clone()]);
     }
-    ProviderKind::ALL
-        .into_iter()
+    profile_kinds()
         .map(|kind| {
             Ok(follow(
                 conversation,
@@ -85,17 +84,20 @@ pub(in crate::plugins) fn global_bindings(
     conversation: Option<&str>,
     items: &[Installed],
 ) -> Result<Vec<ProviderBinding>> {
-    let mut rows = bindings::all(db, Some(items))?;
-    if let Some(id) = conversation {
-        let session = storage::session(db, id)?;
-        if session.id.is_some() {
-            return Err(PluginError::Conflict);
-        }
-        for binding in &mut rows {
-            track(id, &session, binding);
-        }
+    let Some(id) = conversation else {
+        return bindings::all(db, Some(items));
+    };
+    let session = storage::session(db, id)?;
+    if session.id.is_some() {
+        return Err(PluginError::Conflict);
     }
-    Ok(rows)
+    profile_kinds()
+        .map(|kind| {
+            let mut binding = bindings::binding(db, kind, Some(items))?;
+            track(id, &session, &mut binding);
+            Ok(binding)
+        })
+        .collect()
 }
 
 pub(in crate::plugins) fn scoped(selection: &str) -> bool {
@@ -108,6 +110,9 @@ pub(in crate::plugins) fn check(
     kind: ProviderKind,
     target: Option<(&str, &str)>,
 ) -> Result<()> {
+    if !kind.in_profile() {
+        return Err(PluginError::Conflict);
+    }
     if selection.starts_with("profile:") {
         return storage::check(db, selection, kind, target);
     }

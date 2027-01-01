@@ -1,8 +1,9 @@
-import { useState, useRef, useEffect, useLayoutEffect, useCallback, useMemo, type CSSProperties, type ReactNode } from 'react';
+import { useState, useRef, useEffect, useLayoutEffect, useCallback, useContext, useMemo, type CSSProperties, type ReactNode } from 'react';
 import { createPortal } from 'react-dom';
 import { Check, ChevronDown } from 'lucide-react';
 import { useEscapeLayer } from '@/hooks/useEscapeLayer';
 import { useAnimatedPresence } from '@/hooks/useAnimatedPresence';
+import { MobileSurfaceVisible } from '@/mobile/ui/MobileSurfaceVisible';
 
 export interface SelectOption<T extends string = string> {
   value: T;
@@ -63,6 +64,7 @@ export default function Select<T extends string = string>({
   menuAlign = 'start',
 }: Props<T>) {
   const [open, setOpen] = useState(false);
+  const visible = useContext(MobileSurfaceVisible);
   const presence = useAnimatedPresence(open);
   const containerRef = useRef<HTMLDivElement>(null);
   const listRef = useRef<HTMLDivElement>(null);
@@ -88,7 +90,9 @@ export default function Select<T extends string = string>({
     setFocusIdx(-1);
   }, []);
 
-  useEscapeLayer(open, close);
+  // 触发器所在的布局被隐藏时，挂在 body 的菜单和 Esc 也要一起交还。
+  useLayoutEffect(() => { if (!visible && open) close(); }, [visible, open, close]);
+  useEscapeLayer(visible && open, close);
 
   // 只在「打开」那一刻把高亮放到当前值上。不能依赖 flat / value：flat 每次渲染都是新数组，
   // 悬停改 focusIdx 触发重渲染，这个 effect 就会把高亮和滚动位置又拉回当前值——
@@ -266,7 +270,7 @@ export default function Select<T extends string = string>({
         </span>
       </button>
 
-      {presence.mounted && createPortal(
+      {visible && presence.mounted && createPortal(
         <div
           ref={listRef}
           role="listbox"

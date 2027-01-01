@@ -891,7 +891,7 @@ export default function App() {
             data-region={agentPrimary ? 'agent' : 'center'}
             className="layout-contained flex-1 flex flex-col min-w-0 overflow-hidden relative"
           >
-            <DesktopPluginWorkspace>
+            <DesktopPluginWorkspace exclusive={isExclusive} agentPrimary={agentPrimary}>
               {isExclusive ? (
                 <div className="flex-1 flex flex-col min-w-0 overflow-hidden bg-surface animate-settings-workspace-enter">
                   <Suspense fallback={<div className="flex-1 bg-surface" />}>

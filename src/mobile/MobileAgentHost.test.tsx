@@ -9,6 +9,7 @@ import { PluginUiProvider } from '@/components/plugins/PluginUiProvider';
 import { LOCAL_SESSION_SENTINEL } from '@/lib/toolCatalog';
 import { agentLoadActiveMessages, agentSetSessionModel, saveSettings } from '@/lib/tauri';
 import { useConversationStore } from '@/stores/conversationStore';
+import { draftKeyFor, resetAgentDrafts, useAgentDraftStore } from '@/stores/agentDraftStore';
 import { useTaskStore } from '@/stores/taskStore';
 import { useJobStore } from '@/stores/jobStore';
 import { useSettingsStore } from '@/stores/settingsStore';
@@ -179,6 +180,7 @@ beforeEach(() => {
 
 afterEach(() => {
   act(() => root.unmount());
+  resetAgentDrafts();
   host.remove();
   vi.unstubAllGlobals();
 });
@@ -225,6 +227,63 @@ function setupModelPicker() {
     } },
   });
 }
+
+it('安卓布局能重排输入和消息流，保留软键盘换行、模型切换和草稿，只读子对话不接收主对话入口', async () => {
+  setupModelPicker();
+  useConversationStore.setState({
+    activeConversationId: 'main', activeConversationBySession: { session: 'main' },
+    conversations: { main: { id: 'main', title: '当前对话', connectionId: 'connection', createdAt: TS, updatedAt: TS } },
+    messages: { main: [] },
+  });
+  const base = { pluginId: 'example.layout', pluginName: '安卓布局', revision: 'layout' };
+  vi.mocked(listPluginUi).mockResolvedValue([
+    { ...base, contribution: {
+      id: 'composer', slot: 'agent.composer', mode: 'replace', label: '输入', platforms: ['android'],
+      inline: { kind: 'stack', children: [
+        { kind: 'native', id: 'tools' },
+        { kind: 'text', text: '手机输入' },
+        { kind: 'native', id: 'editor' },
+      ] },
+    } },
+    { ...base, contribution: {
+      id: 'timeline', slot: 'agent.timeline', mode: 'wrap', label: '消息', platforms: ['android'],
+      inline: { kind: 'stack', children: [{ kind: 'text', text: '手机消息流' }, { kind: 'content' }] },
+    } },
+  ]);
+  const draw = async (visible = true) => {
+    await act(async () => root.render(<PluginUiProvider mobile><MobileAgentHost visible={visible} /></PluginUiProvider>));
+  };
+  await draw();
+  expect(host.textContent).toContain('手机输入');
+  expect(host.textContent).toContain('手机消息流');
+  const input = host.querySelector<HTMLTextAreaElement>('textarea:not([aria-hidden])')!;
+  const model = host.querySelector<HTMLButtonElement>('button[aria-label^="模型设置"]')!;
+  expect(model.compareDocumentPosition(input) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+  act(() => useAgentDraftStore.getState().setText(draftKeyFor('main', 'session'), '正在输入'));
+  const enter = new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true, isComposing: true });
+  act(() => { input.dispatchEvent(enter); });
+  expect(enter.defaultPrevented).toBe(false);
+  await act(async () => model.click());
+  const second = [...document.querySelectorAll<HTMLButtonElement>('[role="option"]')].find((b) => b.textContent === 'B');
+  await act(async () => second!.click());
+  expect(agentSetSessionModel).toHaveBeenCalledWith('main', 'B');
+  // 选中模型变化会按模型 ID 重建选择器。
+  expect(host.querySelector('[aria-label^="模型设置"]')?.textContent).toBe('B');
+  expect(host.querySelectorAll('[aria-label="发送"]')).toHaveLength(1);
+  const timeline = host.querySelector('[data-plugin-layout="agent.timeline"]')!;
+  const section = timeline.querySelector('[data-plugin-ui-inline]:not(button)');
+  await draw(false);
+  expect(host.textContent).not.toContain('手机输入');
+  expect(timeline.closest('[hidden]')).not.toBeNull();
+  await draw();
+  expect(timeline.closest('[hidden]')).toBeNull();
+  expect(timeline.querySelector('[data-plugin-ui-inline]:not(button)')).toBe(section);
+  expect(host.querySelector('textarea:not([aria-hidden])')).toBe(input);
+  expect(input.value).toBe('正在输入');
+  await act(async () => setActiveSubConversation(LOCAL_SESSION_SENTINEL));
+  expect(host.textContent).not.toMatch(/手机输入|手机消息流/);
+  expect(subConversationBarText()).toContain('返回主对话');
+});
 
 it('手机模式菜单只切换当前对话的组合和模型，返回先收编辑层，再收组合列表', async () => {
   setupModelPicker();

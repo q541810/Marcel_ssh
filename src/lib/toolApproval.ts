@@ -77,6 +77,7 @@ export const TOOL_INFO: readonly ToolInfo[] = [
   { name: 'memory', label: '写入记忆', group: 'agent' },
   { name: 'memory_recall', label: '回忆', group: 'agent' },
   { name: 'read_history', label: '回读历史', group: 'agent' },
+  { name: 'plugin_capabilities', label: '查询插件能力', group: 'agent' },
   { name: 'render_html', label: '渲染可视化', group: 'agent' },
 ];
 

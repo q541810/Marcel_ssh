@@ -460,6 +460,11 @@ export async function attachStreamListener(
         return;
       }
 
+      if (ev.type === 'conversationTitle') {
+        if (ev.conversationId === conversationId) input.title(ev.dbId, ev.title);
+        return;
+      }
+
       if (ev.type === 'pluginUserMessage') {
         if (ev.conversationId !== conversationId) return;
         if (ev.requestId == null) input.receive(ev.text);

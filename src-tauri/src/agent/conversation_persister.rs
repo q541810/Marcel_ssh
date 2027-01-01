@@ -84,50 +84,51 @@ impl ConversationPersister {
         self
     }
 
-    /// Auto-update conversation title from the first user message if title is still default or empty.
+    pub(super) fn untitled(&self) -> Option<super::conversation::Conversation> {
+        let conversation = self
+            .conv_db
+            .get_conversation(&self.conversation_id)
+            .ok()??;
+        matches!(conversation.title.trim(), "" | "新会话").then_some(conversation)
+    }
+
+    /// 只有仍为默认名的对话才按首条用户消息命名。返回真正写入的标题供两端显示。
     pub fn update_title_from_first_user_msg(
         &self,
         messages: &[LlmMessage],
         user_input: Option<&serde_json::Value>,
-    ) {
-        // 先检查当前会话标题，如果不是默认名（如 "新会话" 或空），说明已经被设置过或用户自定义过，不覆盖
-        if let Ok(Some(conv)) = self.conv_db.get_conversation(&self.conversation_id) {
-            let trimmed = conv.title.trim();
-            if !trimmed.is_empty() && trimmed != "新会话" {
-                return;
-            }
-        }
-
-        if let Some(index) = messages.iter().position(|m| {
+    ) -> Option<String> {
+        let conversation = self.untitled()?;
+        let index = messages.iter().position(|m| {
             m.role == LlmRole::User && (!m.content.is_empty() || m.image_paths.is_some())
-        }) {
-            // 只有首条恰为本轮输入时才可用它的元数据。标题不应取卡片引用、
-            // Skill 全文、文本附件正文或本机原图路径，也不能预先保存插件改写前的原文。
-            let input = user_input.filter(|_| index + 1 == messages.len());
-            let seed = if let Some(input) = input {
-                [
-                    input["text"].as_str(),
-                    input["textAttachments"][0]["name"].as_str(),
-                    input["skills"][0]["name"].as_str(),
-                ]
-                .into_iter()
-                .flatten()
-                .map(str::trim)
-                .find(|value| !value.is_empty())
-                .unwrap_or("[image]")
+        })?;
+        // 只有首条恰为本轮输入时才可用它的元数据。标题不应取卡片引用、
+        // Skill 全文、文本附件正文或本机原图路径，也不能预先保存插件改写前的原文。
+        let input = user_input.filter(|_| index + 1 == messages.len());
+        let seed = if let Some(input) = input {
+            [
+                input["text"].as_str(),
+                input["textAttachments"][0]["name"].as_str(),
+                input["skills"][0]["name"].as_str(),
+            ]
+            .into_iter()
+            .flatten()
+            .map(str::trim)
+            .find(|value| !value.is_empty())
+            .unwrap_or("[image]")
+        } else {
+            let plain = messages[index].content.trim();
+            if plain.is_empty() {
+                "[image]"
             } else {
-                let plain = messages[index].content.trim();
-                if plain.is_empty() {
-                    "[image]"
-                } else {
-                    plain
-                }
-            };
-            let title = seed.chars().take(30).collect::<String>();
-            let _ = self
-                .conv_db
-                .update_conversation_title(&self.conversation_id, &title);
-        }
+                plain
+            }
+        };
+        let title = seed.chars().take(30).collect::<String>();
+        self.conv_db
+            .set_generated_title(&conversation, &title)
+            .ok()?
+            .then_some(title)
     }
 
     /// Persist the last user message；成功时把 DB row id 回填到该消息的 `db_id`

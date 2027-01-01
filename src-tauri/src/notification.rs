@@ -129,16 +129,13 @@ pub fn send_notification(
     title: &str,
     body: &str,
 ) {
-    #[cfg(mobile)]
-    {
-        send_notification_mobile(app, kind, title, body);
-        let _ = desktop_flags;
+    if !notification_enabled(app, kind, desktop_flags) {
+        return;
     }
+    #[cfg(mobile)]
+    send_notification_mobile(app, kind, title, body);
     #[cfg(desktop)]
     {
-        if !kind.enabled(desktop_flags) {
-            return;
-        }
         #[cfg(windows)]
         show_toast(app, title, body);
         #[cfg(not(windows))]
@@ -149,14 +146,28 @@ pub fn send_notification(
     }
 }
 
+/// 进入完成提醒策略前与真正发出时都要检查，避免关闭通知后仍投递事件。
+#[cfg(desktop)]
+pub(crate) fn notification_enabled(
+    _app: &AppHandle,
+    kind: NotificationKind,
+    desktop_flags: &NotificationFlags,
+) -> bool {
+    kind.enabled(desktop_flags)
+}
+
 #[cfg(mobile)]
-fn send_notification_mobile(app: &AppHandle, kind: NotificationKind, title: &str, body: &str) {
+pub(crate) fn notification_enabled(
+    app: &AppHandle,
+    kind: NotificationKind,
+    _desktop_flags: &NotificationFlags,
+) -> bool {
     use tauri::Manager;
 
     // 前台不发系统通知：审批/提问/完成结果已在 Agent UI 内可见。
     if is_app_in_foreground() {
         log::debug!("[notification] App 在前台，跳过系统通知: kind={:?}", kind);
-        return;
+        return false;
     }
 
     // 读移动端独立通知设置（不参与云端同步，与桌面端隔离）
@@ -175,13 +186,19 @@ fn send_notification_mobile(app: &AppHandle, kind: NotificationKind, title: &str
         }
         Err(_) => {
             log::warn!("[notification] 设置锁被占用，跳过本次通知: kind={:?}", kind);
-            return;
+            return false;
         }
     };
     if !kind.enabled(&flags) {
         log::debug!("[notification] 事件 {:?} 被移动端设置关闭，跳过", kind);
-        return;
+        return false;
     }
+    true
+}
+
+#[cfg(mobile)]
+fn send_notification_mobile(app: &AppHandle, kind: NotificationKind, title: &str, body: &str) {
+    use tauri::Manager;
 
     let notification_id = kind.notification_id();
     log::info!(

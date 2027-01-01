@@ -87,8 +87,8 @@ fn check_size(size: u64) -> Result<()> {
     Ok(())
 }
 
-fn valid_name(name: &str) -> bool {
-    // Android 生成的附件也可能在 Windows 上另存。设备名在带扩展名时仍保留。
+pub(super) fn valid_name(name: &str) -> bool {
+    // 插件生成的附件、传输建议名均可能在 Windows 上另存。设备名在带扩展名时仍保留。
     if !package::label(name)
         || name.contains(['/', '\\', ':', '"', '<', '>', '|', '?', '*'])
         || name.ends_with(['.', ' '])

@@ -239,7 +239,12 @@ fn observers() -> (PluginHooks, mpsc::Receiver<Notification>, tempfile::TempDir)
         targets,
         controls: Arc::default(),
         mode_tools: Mutex::default(),
-        latest: Mutex::new(Some(Arc::from("最后提交的用户正文"))),
+        workflow_call: Mutex::default(),
+        latest: Mutex::new(Some(AcceptedText {
+            text: Arc::from("最后提交的用户正文"),
+            start: 0,
+            sent_at: None,
+        })),
         observers: Mutex::new(BTreeMap::from([("hooks.test".into(), tx)])),
         finished: AtomicBool::new(false),
     };

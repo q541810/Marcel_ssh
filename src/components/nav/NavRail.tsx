@@ -1,5 +1,6 @@
 import { useState, useMemo, useRef, useEffect, type ReactNode } from 'react';
-import { HelpCircle, ArrowUpDown, Blocks, Puzzle } from 'lucide-react';
+import { HelpCircle, ArrowUpDown, Blocks } from 'lucide-react';
+import { PluginEntryIcon } from '@/components/plugins/PluginEntryIcon';
 import { PluginWorkbench } from '@/components/plugins/PluginWorkbench';
 import { usePluginWorkspace } from '@/components/plugins/pluginWorkspace';
 import { stopPluginNavigationKey, usePluginWorkbench } from '@/components/plugins/usePluginWorkbench';
@@ -153,7 +154,7 @@ export default function NavRail({ activeId, onChange }: Props) {
             key={entry.id}
             title={`${entry.label}（${entry.pluginName} · ${entry.pluginId}）`}
             pluginLabel={entry.label}
-            icon={<Puzzle className="h-5 w-5" />}
+            icon={<PluginEntryIcon entry={entry} size={20} />}
             active={false}
             onClick={entry.open}
           />

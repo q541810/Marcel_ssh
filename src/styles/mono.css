@@ -268,7 +268,7 @@ html[data-marcel-platform] {
     min-height: 57px;
     font-size: 14px;
   }
-  & .mono-composer .agent-input > div:last-child {
+  & .mono-composer .agent-input [data-agent-toolbar] {
     padding: 5px 11px 11px;
     gap: 3px;
   }

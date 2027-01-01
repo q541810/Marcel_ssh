@@ -14,7 +14,7 @@ mod tests;
 
 const QUOTA: usize = 4 * 1024 * 1024;
 // 短键、空值也会消耗空间。按每条记录及实际键值的 UTF-8 字节总数结算。
-const ROW_COST: usize = 64;
+pub(super) const ROW_COST: usize = 64;
 
 /// 同一修订在一个进程里按次串行，但 GUI 和独立 MCP 使用不同的运行时。
 /// 只记上一步已经提交的本包版本，不能跨 WASM / HTTP 等待持有数据库写锁。
@@ -173,11 +173,12 @@ fn state(
     } else {
         (Vec::new(), None)
     };
-    // 用户清理的是这个插件的全部键值，包括非当前账号和可回退包。
+    // 清理全部账号和可回退包的键值，同时撤销当前修订的任务和检查点。
     let has_data = db.query_row(
         "SELECT EXISTS(SELECT 1 FROM plugin_kv WHERE namespace IN
-         (SELECT namespace FROM plugin_state WHERE plugin_id=?1))",
-        [id],
+         (SELECT namespace FROM plugin_state WHERE plugin_id=?1))
+         OR EXISTS(SELECT 1 FROM plugin_jobs WHERE revision=?2)",
+        params![id, item.revision],
         |row| row.get(0),
     )?;
     Ok(ServiceState {
@@ -377,9 +378,17 @@ fn put(db: &Connection, item: &Installed, bucket: &str, key: &str, value: &str) 
          ON CONFLICT(namespace, account_id, name) DO UPDATE SET value=excluded.value, cost=excluded.cost",
         params![namespace, bucket, key, value, cost],
     )?;
+    check_quota(db, &item.manifest.id, &item.digest, &item.revision)
+}
+
+/// 任务检查点与普通键值共用每包配额。两边都在同一写事务内计费，
+/// 失败时连同进度一起回滚，不允许借多个任务绕过存储限制。
+pub(super) fn check_quota(db: &Connection, id: &str, digest: &str, revision: &str) -> Result<()> {
     let used: usize = db.query_row(
-        "SELECT used FROM plugin_usage WHERE namespace=?1",
-        [namespace],
+        "SELECT COALESCE((SELECT used FROM plugin_usage JOIN plugin_state USING(namespace)
+                          WHERE plugin_id=?1 AND digest=?2),0)
+              + COALESCE((SELECT SUM(cost) FROM plugin_jobs WHERE revision=?3),0)",
+        params![id, digest, revision],
         |row| row.get(0),
     )?;
     if used > QUOTA {

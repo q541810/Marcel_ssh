@@ -15,6 +15,8 @@ use super::{
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Services {
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub catalog: Option<super::CatalogSpec>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub accounts: Option<AccountSpec>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub quota_op: Option<u32>,
@@ -22,6 +24,8 @@ pub struct Services {
     pub model_providers: Vec<super::NamedModelProvider>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub automations: Vec<super::AutomationSpec>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub jobs: Vec<super::JobSpec>,
     #[serde(default)]
     pub routes: Vec<ServiceRoute>,
     #[serde(default)]
@@ -138,6 +142,11 @@ impl Services {
     /// 原始清单中的嵌套字段也必须有名字，缺省值只能由省略该字段触发。
     pub(super) fn named_fields(json: &Value) -> bool {
         json.is_object()
+            && json.get("catalog").is_none_or(Value::is_object)
+            && json.get("jobs").is_none_or(|v| {
+                v.as_array()
+                    .is_some_and(|jobs| jobs.iter().all(Value::is_object))
+            })
             && Self::provider_fields_named(json)
             && Self::extension_fields_named(json)
             && Self::contract_fields_named(json)
@@ -324,6 +333,13 @@ impl Manifest {
             .iter()
             .filter(|task| grants.contains(&task.permission()))
             .map(|task| task.event.input())
+            .chain(
+                services
+                    .jobs
+                    .iter()
+                    .filter(|job| grants.contains(&job.permission()))
+                    .map(|job| job.input(Value::Null)),
+            )
             .chain(std::iter::once(body))
             .max_by_key(|value| value.to_string().len())
             .unwrap_or_default();

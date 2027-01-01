@@ -2,7 +2,7 @@ use super::*;
 
 #[test]
 fn only_one_explicit_and_visible_action_is_accepted() {
-    let parse = |value| Action::parse(value, &AgentMode::Agent, true);
+    let parse = |value| Action::parse(value, &AgentMode::Agent, true, None);
     assert!(matches!(parse(json!({})), Ok(None)));
     assert!(matches!(
         parse(json!({"pause":"先核对本轮结果"})),
@@ -31,7 +31,8 @@ fn only_one_explicit_and_visible_action_is_accepted() {
 fn delegation_stays_on_current_host_and_cannot_raise_mode() {
     let request = json!({"subtask":{"description":"只读检查","prompt":"检查\n状态"}});
     let agent = json!({"subtask":{"description":"执行","prompt":"修正","mode":"agent"}});
-    let Ok(Some(Action::Subtask(plan))) = Action::parse(request.clone(), &AgentMode::Plan, true)
+    let Ok(Some(Action::Subtask(plan))) =
+        Action::parse(request.clone(), &AgentMode::Plan, true, None)
     else {
         panic!("未指定子任务模式时应使用 Plan");
     };
@@ -39,9 +40,9 @@ fn delegation_stays_on_current_host_and_cannot_raise_mode() {
         json!(plan),
         json!({"description":"只读检查","prompt":"检查\n状态","mode":"plan"})
     );
-    assert!(Action::parse(agent.clone(), &AgentMode::Plan, true).is_err());
-    assert!(Action::parse(agent, &AgentMode::Agent, true).is_ok());
-    assert!(Action::parse(request.clone(), &AgentMode::Auto, false).is_err());
+    assert!(Action::parse(agent.clone(), &AgentMode::Plan, true, None).is_err());
+    assert!(Action::parse(agent, &AgentMode::Agent, true, None).is_ok());
+    assert!(Action::parse(request.clone(), &AgentMode::Auto, false, None).is_err());
     for (key, value) in [
         ("mode", json!("auto")),
         ("sessionId", json!("new-host")),
@@ -52,7 +53,7 @@ fn delegation_stays_on_current_host_and_cannot_raise_mode() {
     ] {
         let mut invalid = request.clone();
         invalid["subtask"][key] = value;
-        assert!(Action::parse(invalid, &AgentMode::Auto, true).is_err());
+        assert!(Action::parse(invalid, &AgentMode::Auto, true, None).is_err());
     }
 }
 
@@ -77,6 +78,7 @@ fn round_discloses_only_status_and_respects_tool_and_round_budget() {
         previous: &blocked,
     };
     assert!(!round.can_delegate(&tools));
+    assert!(round.driver_tools(&tools).is_empty());
     assert_eq!(
         round.input(&AgentMode::Plan, false),
         json!({
@@ -90,6 +92,99 @@ fn round_discloses_only_status_and_respects_tool_and_round_budget() {
     round.round = round.max_rounds;
     assert!(!round.can_delegate(&tools));
     assert!(round.retry_policy().is_none());
+}
+
+#[test]
+fn agent_driver_only_observes_effective_names_and_cannot_bypass_subtask_approval() {
+    let hooks = PluginHooks::default();
+    let mut round = WorkflowRound {
+        hooks: &hooks,
+        round: 1,
+        max_rounds: 2,
+        previous: &[],
+    };
+    let definitions =
+        ["subagent", "local_subagent", "read_file", "bash"].map(|name| ToolDefinition {
+            name: name.to_string(),
+            description: "不要把说明、参数或输出交给流程".into(),
+            parameters: json!({"private":true}),
+        });
+    let names = round.driver_tools(&definitions);
+    assert_eq!(
+        round.driver_input(&AgentMode::Auto, true, &names),
+        json!({
+            "event":"agentDriver","phase":"round","mode":"auto","round":1,"maxRounds":2,
+            "canDelegate":true,"canCallTool":true,"tools":["read_file","bash"],"previousTools":[]
+        })
+    );
+    let parse = |value| Action::parse(value, &AgentMode::Auto, true, Some(&names));
+    assert!(matches!(
+        parse(json!({"model":true})),
+        Ok(Some(Action::Model(true)))
+    ));
+    let tool = json!({"tool":{"name":"read_file","arguments":{"limit":9007199254740993_u64}}});
+    let Ok(Some(Action::Tool(request))) = parse(tool.clone()) else {
+        panic!("合法工具应被接受");
+    };
+    assert!(request.approval()["argumentsJson"]
+        .as_str()
+        .unwrap()
+        .contains("9007199254740993"));
+    assert!(Action::parse(tool.clone(), &AgentMode::Auto, true, None).is_err());
+    assert!(Action::parse(json!({"model":true}), &AgentMode::Auto, true, None).is_err());
+    for invalid in [
+        json!({"model":false}),
+        json!({"model":true, "finish":"完成"}),
+        json!({"tool":{"name":"subagent","arguments":{}}}),
+        json!({"tool":{"name":"local_subagent","arguments":{}}}),
+        json!({"tool":{"name":"not_available","arguments":{}}}),
+        json!({"tool":{"name":"bash","arguments":null}}),
+        json!({"tool":["bash",{}]}),
+        json!({"subtask":["检查","检查目录"]}),
+        json!({"tool":{"name":"bash","arguments":{},"id":"fake"}}),
+    ] {
+        assert!(parse(invalid).is_err());
+    }
+    let previous = [ToolStatus {
+        tool: "bash".into(),
+        success: false,
+        blocked: true,
+        timed_out: false,
+    }];
+    round.previous = &previous;
+    assert!(round.driver_tools(&definitions).is_empty());
+    round.previous = &[];
+    round.round = round.max_rounds;
+    let names = round.driver_tools(&definitions);
+    assert!(names.is_empty());
+    assert!(Action::parse(tool, &AgentMode::Auto, false, Some(&names)).is_err());
+}
+
+#[test]
+fn agent_driver_role_is_explicit_and_only_narrows_the_parents_tools() {
+    let request = json!({"subtask":{"description":"核对","prompt":"检查",
+        "role":{"name":"只读检查员","instructions":"只检查状态","tools":["read_file"]}}});
+    let parse = |value| Action::parse(value, &AgentMode::Agent, true, Some(&["read_file"]));
+    assert!(matches!(
+        parse(request.clone()),
+        Ok(Some(Action::Subtask(_)))
+    ));
+    assert!(Action::parse(request.clone(), &AgentMode::Agent, true, None).is_err());
+    let mut none = request.clone();
+    none["subtask"]["role"]["tools"] = json!([]);
+    assert!(parse(none).is_ok());
+    for (field, value) in [
+        ("tools", json!(["read_file", "read_file"])),
+        ("tools", json!(["bash"])),
+        ("tools", json!(["subagent"])),
+        ("name", json!("伪造\n来源")),
+        ("instructions", json!(" ")),
+        ("mode", json!("agent")),
+    ] {
+        let mut invalid = request.clone();
+        invalid["subtask"]["role"][field] = value;
+        assert!(parse(invalid).is_err());
+    }
 }
 
 #[test]

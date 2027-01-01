@@ -4,6 +4,7 @@ import { create } from 'zustand';
 import { useConnectionStore } from '@/stores/connectionStore';
 import { useSessionStore } from '@/stores/sessionStore';
 import { useSettingsStore } from '@/stores/settingsStore';
+import { usePluginTheme } from '@/stores/pluginTheme';
 import { useConversationStore } from '@/stores/conversationStore';
 import { usePrivacyMode } from '@/hooks/usePrivacyMode';
 import { formatSessionAddress, sessionHost } from '@/lib/privacy';
@@ -21,7 +22,8 @@ export function MonoSwitch() {
   const update = useSettingsStore((s) => s.update);
   const [error, setError] = useState('');
   const next = current && MONO_THEME_PRESETS.find((preset) => preset.scheme !== current.scheme);
-  if (!next) return null;
+  const pluginTheme = usePluginTheme();
+  if (!next || pluginTheme) return null;
   return (
     <>
       {error && <span role="alert">{error}</span>}

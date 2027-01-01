@@ -27,6 +27,7 @@ import {
 import { isUsableFitSize } from '@/lib/terminalFitGuard';
 import { registerTerminalSessionView, type TerminalDisconnectKind } from '@/lib/terminalSessionView';
 import { useSettingsStore } from '@/stores/settingsStore';
+import { currentPluginTheme } from '@/stores/pluginTheme';
 import { attachClickLocate } from './terminalClickLocate';
 import { flushForSnapshot, replayTerminalOutput, type SleepState } from './terminalSnapshot';
 import { DEBUG_SERVER_PROMPT, isDebugSession } from '@/lib/debugServer';
@@ -164,7 +165,7 @@ class TerminalInstanceManager {
     return {
       fontSize: settings.fontSize,
       fontFamily: buildTerminalFontFamily(settings.fontFamily),
-      theme: resolveTerminalColors(settings.terminalColors ?? DEFAULT_TERMINAL_COLORS),
+      theme: resolveTerminalColors(currentPluginTheme()?.terminalColors ?? settings.terminalColors ?? DEFAULT_TERMINAL_COLORS),
     };
   }
 

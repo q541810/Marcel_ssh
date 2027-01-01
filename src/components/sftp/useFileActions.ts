@@ -19,6 +19,7 @@ import {
   renamedNotice,
 } from '@/lib/filePaste';
 import type { FolderUploadMode } from '@/hooks/useSftpUpload';
+import type { FileTransferPlan } from '@/lib/pluginFileServices';
 import { isSameOrUnder, parentDir, type FileTarget } from './fileActionModel';
 import { normalizeRemotePath } from '@/lib/fileTreeModel';
 
@@ -42,6 +43,7 @@ export interface FileActionsDeps {
   setPasteNotice: (notice: string | null) => void;
   setPasteStatus: (status: string | null) => void;
   isPasting: () => boolean;
+  prepareTransfer: (direction: 'upload', name: string, dir: string) => Promise<FileTransferPlan | undefined>;
   uploadFile: (
     localPath: string,
     fileName: string,
@@ -249,13 +251,17 @@ export function useFileActions(deps: FileActionsDeps) {
   }, []);
 
   /** 选一个本机文件上传进 destDir。 */
-  const pickAndUpload = useCallback(async (destDir: string) => {
+  const pickAndUpload = useCallback(async (destDir: string, droppedPath?: string) => {
     const d = depsRef.current;
     try {
-      const picked = await selectUploadFile();
+      const picked = await selectUploadFile(undefined, droppedPath
+        ? { path: droppedPath, name: droppedPath.split(/[/\\]/).pop() || 'upload' }
+        : undefined);
       if (!picked) return;
       const { localPath, fileName } = picked;
-      d.uploadFile(localPath, fileName, joinRemotePath(destDir, fileName), () => {
+      const plan = await d.prepareTransfer('upload', fileName, destDir);
+      if (!plan) return;
+      d.uploadFile(localPath, plan.name, joinRemotePath(destDir, plan.name), () => {
         void d.refreshDir(destDir);
       });
     } catch (err) {

@@ -298,6 +298,15 @@ impl Dispatch {
         !self.ancestors.is_empty()
     }
 
+    /// 前一段的检查点也可能来自可选协作者。本段尚未再次调用对方时，
+    /// 每个 HTTP、存储等服务步骤仍须检查那份选择，包含其他进程发起的撤销。
+    pub(super) fn watch_job_routes(&self, target: &ExtensionTarget) -> Result<()> {
+        for route in self.snapshot.job_routes(target)? {
+            self.chain.observe(route);
+        }
+        Ok(())
+    }
+
     /// 手动操作可用本次工作文件串联服务，但没有选择器，更不向模型请求附加文件。
     pub(super) fn standalone(&self, grants: &[String], files: bool) -> Result<ExtensionIo> {
         let media = if files {
@@ -320,6 +329,7 @@ impl Dispatch {
                 kind: None,
                 chain: Some(self.chain.clone()),
                 memory: None,
+                job_attempt: None,
             },
             progress: None,
             media,
@@ -452,6 +462,31 @@ impl Dispatch {
         route: &ExchangeRoute,
         event: bool,
     ) -> Result<ExtensionOutput> {
+        use super::diagnostics::{Kind, Outcome};
+
+        let kind = if event { Kind::EVENT } else { Kind::CALL };
+        let trace = self
+            .host
+            .diagnostics
+            .start(&route.target.id, &route.target.revision, kind);
+        let peak = trace.peak.clone();
+        trace
+            .record(
+                self.run_receiver(parent, pool, request, route, event, peak),
+                Outcome::Success,
+            )
+            .await
+    }
+
+    async fn run_receiver(
+        &self,
+        parent: &ExtensionIo,
+        pool: &Pool,
+        request: &Outbound<'_>,
+        route: &ExchangeRoute,
+        event: bool,
+        peak: super::diagnostics::Peak,
+    ) -> Result<ExtensionOutput> {
         let (ticket, item) = self.host.extension_item(&route.target).await?;
         let services = item
             .manifest
@@ -519,6 +554,7 @@ impl Dispatch {
             ticket,
             slot,
             Some(dispatch),
+            peak,
         )
         .await?;
         // resume 能让调用深度超过同时实例数。在释放实例的边界另起受托管的

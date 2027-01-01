@@ -21,7 +21,9 @@ use crate::agent::tools::{
 };
 use crate::memory::scope::management_targets;
 use crate::memory::service::invoke;
-use crate::plugins::{ExtensionContext, Installed, PluginError, ProviderKind};
+use crate::plugins::{
+    ExtensionCall, ExtensionContext, ExtensionTarget, Installed, PluginError, ProviderKind,
+};
 
 const UNAVAILABLE: &str = "已选的长期记忆插件不可用。请在本机插件设置中重新选择，或切回内置记忆。";
 const WRITE: &str = "\
@@ -210,6 +212,16 @@ impl AgentTool for BoundMemory {
 
     fn requires_approval_by_default(&self) -> bool {
         matches!(self.service.as_ref(), Service::Plugin(_))
+    }
+
+    fn plugin_extension(&self) -> Option<(&ExtensionTarget, ExtensionCall<'_>)> {
+        let Service::Plugin(Some(access)) = self.service.as_ref() else {
+            return None;
+        };
+        Some((
+            &access.target,
+            ExtensionCall::Provider(ProviderKind::Memory),
+        ))
     }
 
     fn approval_metadata(&self) -> Option<Value> {

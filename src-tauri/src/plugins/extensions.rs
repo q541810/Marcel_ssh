@@ -36,8 +36,11 @@ impl From<&Installed> for ExtensionTarget {
 
 #[derive(Clone, Copy, Debug)]
 pub enum ExtensionCall<'a> {
+    Catalog,
     Quota(&'a str),
     Automation(&'a str),
+    /// 入口和当前运行编号，后者仅用于宿主核对取消状态。
+    Job(&'a str, &'a str),
     Tool(&'a str),
     Provider(ProviderKind),
     Hook(HookEvent),
@@ -75,10 +78,14 @@ pub(super) struct Authority {
     pub(super) kind: Option<ProviderKind>,
     pub(super) chain: Option<Arc<super::dispatch::Chain>>,
     pub(super) memory: Option<Arc<super::storage::MemoryRevision>>,
+    pub(super) job_attempt: Option<Arc<super::jobs::JobAttempt>>,
 }
 
 impl Authority {
     pub(super) fn check(&self, db: &rusqlite::Connection) -> Result<()> {
+        if let Some(attempt) = self.job_attempt.as_deref() {
+            super::jobs::verify(db, &self.target, &attempt.job_id, &attempt.attempt)?;
+        }
         if let (Some(kind), Some(selection)) = (self.kind, self.target.selection.as_deref()) {
             if super::profiles::scoped(selection) {
                 super::profiles::check(
@@ -124,7 +131,7 @@ impl Authority {
         let this = self.clone();
         blocking(move || {
             this.registry.with_db(|db| {
-                if this.chain.is_some() {
+                if this.chain.is_some() || this.job_attempt.is_some() {
                     let tx = db.transaction()?;
                     this.check(&tx)?;
                     tx.commit()?;
@@ -239,6 +246,10 @@ impl ExtensionCall<'_> {
         let unknown = || PluginError::Denied("此插件未声明所请求的扩展".into());
         let services = item.manifest.services.as_ref().ok_or_else(unknown)?;
         let (op, permission) = match self {
+            Self::Catalog => (
+                services.catalog.as_ref().ok_or_else(unknown)?.op,
+                super::CATALOG_PUBLISH.to_owned(),
+            ),
             Self::Quota(account_id) => {
                 if !item.grants.iter().any(|g| g == super::ACCOUNT_USE)
                     || !item.services.as_ref().is_some_and(|state| {
@@ -268,6 +279,28 @@ impl ExtensionCall<'_> {
                     return Err(PluginError::Invalid("自动化只能接收声明的事件类型".into()));
                 }
                 (trigger.op, trigger.permission())
+            }
+            Self::Job(id, _) => {
+                let job = services
+                    .jobs
+                    .iter()
+                    .find(|job| job.id == id)
+                    .ok_or_else(unknown)?;
+                if !item.grants.iter().any(|p| p == super::STORAGE_LOCAL) {
+                    return Err(PluginError::Denied("运行长任务还须允许本机存储".into()));
+                }
+                if input.is_some_and(|body| {
+                    body.as_object().is_none_or(|obj| obj.len() != 2)
+                        || body["jobId"] != id
+                        || body
+                            .get("checkpoint")
+                            .is_none_or(|v| !v.is_null() && !v.is_object())
+                }) {
+                    return Err(PluginError::Invalid(
+                        "长任务输入须包含任务标识和检查点".into(),
+                    ));
+                }
+                (job.op, job.permission())
             }
             Self::Tool(id) => {
                 let tool = services
@@ -422,6 +455,14 @@ impl PluginManager {
         target: &ExtensionTarget,
         call: ExtensionCall<'_>,
     ) -> Result<()> {
+        self.checked_extension(target, call).await.map(|_| ())
+    }
+
+    async fn checked_extension(
+        &self,
+        target: &ExtensionTarget,
+        call: ExtensionCall<'_>,
+    ) -> Result<Installed> {
         let mut guard = self.extension_guard(target, call).await?;
         let (mut ticket, item) = self.extension_item(target).await?;
         call.operation(&item, None)?;
@@ -429,7 +470,40 @@ impl PluginManager {
         if let Some(guard) = guard.as_mut() {
             guard.before_commit()?;
         }
-        Ok(())
+        Ok(item)
+    }
+
+    /// 分批服务按真实封装扣除设置、授权、账号标记和可用依赖的字节。
+    /// 这里只给出容量，实际调用仍会复核修订和授权。
+    pub(crate) async fn extension_input_capacity(
+        &self,
+        target: &ExtensionTarget,
+        call: ExtensionCall<'_>,
+    ) -> Result<usize> {
+        let item = self.checked_extension(target, call).await?;
+        let services = item
+            .manifest
+            .services
+            .as_ref()
+            .ok_or(PluginError::Conflict)?;
+        let state = item.services.as_ref().ok_or(PluginError::Conflict)?;
+        let snapshot = if services.requires.is_empty() {
+            None
+        } else {
+            Some(
+                self.exchange_for_call()
+                    .await?
+                    .available(&target.id, &target.revision)?,
+            )
+        };
+        let envelope = super::workflow::initial_input(
+            &services.resolve_settings(&state.settings)?,
+            state.active_account.as_deref(),
+            &item.grants,
+            serde_json::json!({}),
+            snapshot.as_deref(),
+        )?;
+        Ok((item.manifest.buffer_bytes as usize).saturating_sub(envelope.len() - 2))
     }
 
     async fn extension_guard(
@@ -480,9 +554,30 @@ impl PluginManager {
         &self,
         target: &ExtensionTarget,
         call: ExtensionCall<'_>,
+        input: Value,
+        context: ExtensionContext,
+        before_guest: Option<futures::future::BoxFuture<'_, Result<()>>>,
+    ) -> Result<ExtensionOutput> {
+        let trace = self
+            .diagnostics
+            .start(&target.id, &target.revision, call.into());
+        let peak = trace.peak.clone();
+        trace
+            .record(
+                self.run_extension(target, call, input, context, before_guest, peak),
+                super::diagnostics::Outcome::Returned,
+            )
+            .await
+    }
+
+    async fn run_extension(
+        &self,
+        target: &ExtensionTarget,
+        call: ExtensionCall<'_>,
         mut input: Value,
         mut context: ExtensionContext,
         before_guest: Option<futures::future::BoxFuture<'_, Result<()>>>,
+        peak: super::diagnostics::Peak,
     ) -> Result<ExtensionOutput> {
         if !input.is_object() || input.get("files").is_some() {
             return Err(PluginError::Invalid(
@@ -496,6 +591,9 @@ impl PluginManager {
             let (ticket, item) = self.extension_item(target).await?;
             let op = call.operation(&item, Some(&input))?;
             let plan = super::dispatch::Dispatch::plan(self, &item, &ticket).await?;
+            if let (ExtensionCall::Job(..), Some(dispatch)) = (call, &plan.0) {
+                dispatch.watch_job_routes(target)?;
+            }
             // 记忆服务可以对同一条本机记录先读再写。排队发生在占用实例之前，
             // 只串行同一修订的记忆操作，不阻塞其他插件、模型请求或取消。
             let _lane = if matches!(call, ExtensionCall::Provider(ProviderKind::Memory)) {
@@ -521,6 +619,13 @@ impl PluginManager {
                 chain: None,
                 memory: matches!(call, ExtensionCall::Provider(ProviderKind::Memory))
                     .then(Default::default),
+                job_attempt: match call {
+                    ExtensionCall::Job(id, attempt) => Some(Arc::new(super::jobs::JobAttempt {
+                        job_id: id.into(),
+                        attempt: attempt.into(),
+                    })),
+                    _ => None,
+                },
                 kind: if let ExtensionCall::Provider(kind) = call {
                     Some(kind)
                 } else {
@@ -532,16 +637,22 @@ impl PluginManager {
                 progress: context.progress,
                 media,
             };
-            let guest = if matches!(call, ExtensionCall::Automation(_)) {
+            // 完成提醒也由宿主自动触发，整条调用链都要给前台操作留出名额。
+            let guest = if matches!(
+                call,
+                ExtensionCall::Automation(_)
+                    | ExtensionCall::Job(..)
+                    | ExtensionCall::Provider(ProviderKind::Notification)
+            ) {
                 let slot = ticket
                     .wait(
                         self.execution
                             .reserve_automation(&Target::from(target), plan.1),
                     )
                     .await?;
-                GuestSession::load(self.registry.clone(), item, ticket, slot, plan.0).await?
+                GuestSession::load(self.registry.clone(), item, ticket, slot, plan.0, peak).await?
             } else {
-                GuestSession::prepared(self, item, ticket, true, plan).await?
+                GuestSession::prepared(self, item, ticket, true, plan, peak).await?
             };
             let encoded = Zeroizing::new(input.to_string());
             if let Some(check) = before_guest {

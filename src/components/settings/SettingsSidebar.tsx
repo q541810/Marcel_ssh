@@ -4,6 +4,7 @@ import Button from '@/components/ui/Button';
 import { groupSettingsPages } from '@/lib/settingsCatalog';
 import { SETTINGS_CATEGORIES } from './settingsNavigation';
 import { useSettingsLayout } from './helpers';
+import { PluginSettingsCategories } from './PluginSettingsCategories';
 
 interface SettingsSidebarProps {
   activeCategory: string;
@@ -93,6 +94,7 @@ export function SettingsSidebar({
             ))}
           </div>
         ))}
+        <PluginSettingsCategories />
       </nav>
       {!searchQuery && (
         <div data-idle={!saving && !savedNotice && !saveError && !validationErrors.length && !dirty} className="mono-settings-save border-t border-edge-subtle px-4 py-3 space-y-2">

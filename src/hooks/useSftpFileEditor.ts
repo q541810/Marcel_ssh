@@ -9,6 +9,8 @@ import { useCodeEditorView } from './useCodeEditorView';
 
 export interface SftpFileEditorProps {
   open: boolean;
+  /** 隐藏的手机会话保留草稿，但不能继续向插件交付内容。 */
+  visible?: boolean;
   sessionId: string;
   filePath: string;
   fileName: string;

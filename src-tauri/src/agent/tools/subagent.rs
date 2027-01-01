@@ -510,7 +510,11 @@ pub(super) fn validate_continue_target(
             "continue_id=\"{continue_id}\" 的子agent没有留下派发记录（它早于续派功能），无法还原它的运行模式与机器。去掉 continue_id 重新派发。"
         ));
     };
-    if dispatch.side != side {
+    // role 标记与内容必须成对出现，不能把损坏或旧版本不认识的派发记录当成无约束任务。
+    if dispatch.role.is_some() != (dispatch.side == "remoteRole") {
+        return Err("子任务的角色记录不完整，无法安全续派。请重新派发。".into());
+    }
+    if dispatch.side != side && !(dispatch.side == "remoteRole" && side == "remote") {
         let (right_tool, this_tool) = if side == "local" {
             ("subagent", "local_subagent")
         } else {
@@ -940,6 +944,23 @@ impl AgentTool for SubagentTool {
             (Some(c), d) if d.map(str::trim).unwrap_or("").is_empty() => c.title.clone(),
             _ => description,
         };
+        let role = match &cont {
+            Some(c) => c.dispatch.role.clone(),
+            None => crate::agent::hooks::workflow::approved_role(
+                &state,
+                &parent_task_id,
+                ctx.tool_call_id.as_deref(),
+                &params,
+            )?,
+        };
+        // 角色说明跟随派发指令，和普通子任务一样作为用户消息呈现，不改变宿主系统指令。
+        let prompt = match &role {
+            Some(role) => format!(
+                "临时角色「{}」\n{}\n\n{prompt}",
+                role.name, role.instructions
+            ),
+            None => prompt,
+        };
 
         // ── 多机操控：host 参数 → 目标机器会话；mode → 读写/只读 ──
         // host 存在但不在「勾选集合 ∪ 当前机」/无凭证 → 明确错误（绝不落回
@@ -1067,7 +1088,13 @@ impl AgentTool for SubagentTool {
                 if let Err(e) = state.conversation_db.set_sub_dispatch(
                     &sub_conv.id,
                     &crate::agent::conversation::SubDispatch {
-                        side: "remote".to_string(),
+                        side: if role.is_some() {
+                            "remoteRole"
+                        } else {
+                            "remote"
+                        }
+                        .into(),
+                        role: role.clone(),
                         mode: if exec_mode == AgentMode::Agent {
                             "agent"
                         } else {
@@ -1165,7 +1192,7 @@ impl AgentTool for SubagentTool {
             prompt_origin: PromptOrigin::User,
             user_input: None,
         };
-        let manager = AgentManager::new(state.clone());
+        let manager = AgentManager::new(state.clone()).with_subagent_role(role.as_ref());
         let handle = match manager.spawn_reserved(&ctx.app_handle, spec, permit).await {
             Ok(h) => h,
             Err(e) => {
@@ -1893,6 +1920,7 @@ mod continue_tests {
             side: side.into(),
             mode: "plan".into(),
             host: None,
+            role: None,
         })
     }
 
@@ -1903,6 +1931,29 @@ mod continue_tests {
             .unwrap();
         assert_eq!(t.conversation_id, c.id);
         assert_eq!(t.dispatch.mode, "plan");
+    }
+
+    #[test]
+    fn agent_driver_role_survives_continuation_and_cannot_be_dropped() {
+        let c = conv(Some("P"));
+        let resume =
+            |d, side: &str| validate_continue_target("x", Some(&c), Some(d), "P", side, false);
+        let mut d = dispatch("remoteRole").unwrap();
+        assert!(resume(d.clone(), "remote").is_err());
+        d.role = Some(crate::agent::conversation::SubagentRole {
+            name: "记录员".into(),
+            instructions: "仅汇总".into(),
+            tools: vec![],
+        });
+        let persisted = serde_json::to_string(&d).unwrap();
+        let restored: SubDispatch = serde_json::from_str(&persisted).unwrap();
+        assert_eq!(resume(restored, "remote").unwrap().dispatch, d);
+        assert!(resume(d.clone(), "local").is_err());
+        d.side = "remote".into();
+        assert!(resume(d, "remote").is_err());
+        let legacy: SubDispatch =
+            serde_json::from_value(json!({"side":"remote","mode":"plan"})).unwrap();
+        assert!(resume(legacy, "remote").unwrap().dispatch.role.is_none());
     }
 
     #[test]

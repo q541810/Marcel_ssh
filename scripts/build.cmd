@@ -64,6 +64,10 @@ echo.
 
 if "%ANDROID_HOME%"=="" set "ANDROID_HOME=%LOCALAPPDATA%\Android\Sdk"
 if "%NDK_HOME%"==""     set "NDK_HOME=%LOCALAPPDATA%\Android\Sdk\ndk\27.0.12077973"
+REM QuickJS Android bindings use the NDK headers and the build machine's libclang.
+set "PATH=%NDK_HOME%\toolchains\llvm\prebuilt\windows-x86_64\bin;%PATH%"
+if not defined LIBCLANG_PATH if exist "%ProgramFiles%\LLVM\bin\libclang.dll" set "LIBCLANG_PATH=%ProgramFiles%\LLVM\bin"
+if not defined LIBCLANG_PATH for /f "delims=" %%D in ('python -P -c "import pathlib,clang; print(pathlib.Path(clang.__file__).parent / 'native')" 2^>nul') do if exist "%%D\libclang.dll" set "LIBCLANG_PATH=%%D"
 
 echo   ANDROID_HOME = %ANDROID_HOME%
 echo   NDK_HOME     = %NDK_HOME%
@@ -77,6 +81,7 @@ if not "%RC%"=="0" (
     echo  Common fixes:
     echo    1. Ensure ANDROID_HOME / NDK_HOME point to a valid SDK
     echo    2. Run install.cmd to ensure dependencies are up to date
+    echo    3. Install LLVM or run python -m pip install libclang==18.1.1 and set LIBCLANG_PATH to its DLL directory
 )
 goto :end
 

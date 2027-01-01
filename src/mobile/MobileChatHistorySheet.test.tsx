@@ -11,6 +11,7 @@ const tauriMock = vi.hoisted(() => ({
   agentListOrphanConversationGroups: vi.fn(),
   agentListArchivedConversations: vi.fn(),
   agentSearchConversations: vi.fn(),
+  agentCancelConversationSearch: vi.fn(async () => true),
   agentLoadMessageWindow: vi.fn(),
   agentGetConversation: vi.fn(),
   agentLoadConversation: vi.fn(),
@@ -146,6 +147,25 @@ async function click(el: HTMLElement) {
     await new Promise((resolve) => setTimeout(resolve, 0));
   });
 }
+
+it('手机退出历史页后取消本次搜索，迟到结果不会打开对话', async () => {
+  await renderSheet(true);
+  let finish!: () => void;
+  tauriMock.agentSearchConversations.mockReturnValueOnce(new Promise((resolve) => {
+    finish = () => resolve([{ conversationId: 'old' }]);
+  }));
+  let pending!: Promise<void>;
+  act(() => {
+    pending = useConversationHistoryStore.getState().performSearch('旧记录');
+  });
+  const requestId = tauriMock.agentSearchConversations.mock.lastCall![3].requestId;
+  expect(requestId).toBeTruthy();
+  act(() => root.render(null));
+  expect(tauriMock.agentCancelConversationSearch).toHaveBeenCalledWith(requestId);
+  finish();
+  await pending;
+  expect(useConversationHistoryStore.getState().searchResults).toEqual([]);
+});
 
 it('Agent 只有统一的历史搜索入口，切会话、筛选和搜索都留在当前机器', async () => {
   await renderSheet(true);

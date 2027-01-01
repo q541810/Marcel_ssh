@@ -50,6 +50,8 @@ fn installed() -> Installed {
         needs_regrant: false,
         has_model_key: false,
         model_key_unavailable: false,
+        dynamic_permissions: vec![],
+        has_catalog: false,
         services: Some(ServiceState {
             settings: serde_json::Map::from_iter([("profile".into(), json!("私密信息"))]),
             accounts: vec![],

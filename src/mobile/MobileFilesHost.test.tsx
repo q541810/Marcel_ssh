@@ -313,6 +313,40 @@ afterEach(() => {
   resetBackHandlers();
 });
 
+it('替换工作区时保留文件编辑器，设置始终可进，隐藏的文件页不抢返回', async () => {
+  const list = vi.spyOn(localPlugins, 'listPluginUi').mockResolvedValue([]);
+  await act(async () => root.render(<PluginUiProvider mobile><MobileApp /></PluginUiProvider>));
+  await switchTab('文件');
+  await click(findButton('a.txt'));
+  const editor = container.querySelector('[data-editor-path]');
+  expect(editor).not.toBeNull();
+  list.mockResolvedValue([{
+    pluginName: '面板', pluginId: 'test.layout', revision: 'r1',
+    contribution: {
+      id: 'work', slot: 'app.workspace.body', mode: 'replace', label: '替代视图',
+      inline: { kind: 'text', text: '插件工作区' },
+    },
+  }]);
+  await act(async () => localPlugins.publishPluginList([]));
+  expect(container.textContent).toContain('插件工作区');
+  expect(editor!.isConnected).toBe(false);
+  await switchTab('设置');
+  expect(activeTabLabel()).toContain('设置');
+  expect(findByLabel('恢复内置布局 · 主工作区').closest('[hidden]')).not.toBeNull();
+  await switchTab('文件');
+  act(() => { expect(window.__marcelHandleBack?.()).toBe(true); });
+  expect(activeTabLabel()).toContain('终端');
+  await act(async () => requestMobileTab('files'));
+  expect(activeTabLabel()).toContain('文件');
+  expect(container.querySelector('[data-editor-path]')).toBe(editor);
+  await click(findByLabel('使用插件布局 · 主工作区'));
+  expect(editor!.isConnected).toBe(false);
+  list.mockResolvedValue([]);
+  await act(async () => localPlugins.publishPluginList([]));
+  expect(container.querySelector('[data-editor-path]')).toBe(editor);
+  expect(container.querySelector('[data-plugin-layout-toggle]')).toBeNull();
+});
+
 it('新建文件遇到同名时在面板中提示，改名重试仍只调用独占创建', async () => {
   mocks.sftpCreateFile.mockRejectedValueOnce(new Error('已存在同名文件'));
   await mountFilesTab();
@@ -1096,6 +1130,73 @@ describe('浏览其他会话的文件', () => {
     expect(useSessionStore.getState().activeSessionId).toBe('s1');
     expect(container.querySelector('[aria-label="切换文件位置"]')).toBeTruthy();
     expect(container.textContent).toContain('user');
+  });
+});
+
+describe('手机文件传输插件', () => {
+  const expected = {
+    kind: 'fileTransfer', name: '传输助手', pluginId: 'transfer.local', selection: 'selected-1',
+    sessionId: 's1', generation: '3', revision: 'revision-1',
+  };
+  const run = vi.fn();
+  const check = vi.fn();
+  beforeEach(() => {
+    vi.stubGlobal('__TAURI_INTERNALS__', {});
+    run.mockReset().mockResolvedValue({ name: '确认后的名称.txt' });
+    check.mockReset().mockResolvedValue(expected);
+    mocks.invoke.mockImplementation(async (command, args) => {
+      if (command === 'plugin_check_file_service') return check(args);
+      if (command === 'plugin_file_service') return run(args);
+    });
+  });
+  afterEach(() => { vi.unstubAllGlobals(); });
+
+  it('上传只传系统文档名，确认后保留原 SAF URI 和目标目录', async () => {
+    mocks.pickUpload.mockResolvedValue('content://documents/private');
+    await mountFilesTab();
+    await click(findButton('上传'));
+    expect(run).not.toHaveBeenCalled();
+    await click(findBodyButton('分享文件名'));
+    expect(run).toHaveBeenCalledWith({
+      expected, requestId: expect.any(String), input: { name: 'x', direction: 'upload' },
+    });
+    expect(document.body.textContent).not.toContain('content://documents/');
+    expect(mocks.uploadFile).not.toHaveBeenCalled();
+    await click(findBodyButton('使用新名称'));
+    expect(check).toHaveBeenLastCalledWith({ expected, sessionId: 's1', kind: 'fileTransfer' });
+    expect(mocks.uploadFile).toHaveBeenCalledWith(
+      'content://documents/private', '确认后的名称.txt', '/home/user/确认后的名称.txt', undefined, undefined,
+    );
+  });
+
+  it.each(['允许', '撤权', '重连'])('下载建议仅作用于默认名，系统保存框返回后%s', async (choice) => {
+    let save!: (path: string) => void;
+    mocks.save.mockImplementationOnce(() => new Promise((resolve) => { save = resolve; }));
+    await mountFilesTab();
+    await click(findByLabel('a.txt 的更多操作'));
+    await click(findBodyButton('下载'));
+    expect(run).not.toHaveBeenCalled();
+    await click(findBodyButton('分享文件名'));
+    expect(run).toHaveBeenCalledWith({
+      expected, requestId: expect.any(String), input: { name: 'a.txt', direction: 'download' },
+    });
+    expect(mocks.save).not.toHaveBeenCalled();
+    await click(findBodyButton('使用新名称'));
+    expect(mocks.save).toHaveBeenCalledWith({ title: '下载', defaultPath: '确认后的名称.txt' });
+    if (choice === '撤权') check.mockRejectedValueOnce({ kind: 'PluginConflict', message: '授权已撤销' });
+    if (choice === '重连') await act(async () => {
+      useSessionStore.setState({ sessions: { s1: { ...SESSION, connectionEpoch: 42 } } });
+    });
+    await act(async () => save('content://phone/document'));
+    if (choice === '允许') {
+      expect(mocks.enqueueTransfer).toHaveBeenCalledWith(expect.objectContaining({
+        remotePath: '/home/user/a.txt', localPath: 'content://phone/document',
+        sessionId: 's1', fileName: '确认后的名称.txt',
+      }), undefined);
+    } else {
+      expect(mocks.enqueueTransfer).not.toHaveBeenCalled();
+      if (choice === '撤权') expect(document.body.textContent).toContain('授权已撤销');
+    }
   });
 });
 

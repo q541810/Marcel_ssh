@@ -4,6 +4,7 @@ import Button from '@/components/ui/Button';
 import { parseAppError } from '@/lib/errors';
 import { hasExchange } from '@/lib/pluginExchange';
 import { canParticipate } from '@/lib/pluginProfiles';
+import { runtimeLabel } from '@/lib/pluginRuntime';
 import { uiPermission } from '@/lib/pluginUi';
 import {
   activePluginAccount,
@@ -30,9 +31,12 @@ import {
   type ServiceChange,
 } from '@/lib/localPlugins';
 import { ModelEndpoint, PluginModelChanges, RouteDisclosure } from './PluginModelDisclosure';
+import { PluginCatalogActions, PluginCatalogReview } from './PluginCatalog';
+import { usePluginCatalog } from './usePluginCatalog';
 import { PluginPermissions } from './PluginPermissions';
 import { pluginHostPermissions, pluginUiPermissions, uiPlatforms, uiPosition } from './pluginUiPermissions';
 import { PluginRunForm } from './PluginRunForm';
+import { PluginRuntimeDialog } from './PluginRuntimeDialog';
 import { PluginServices } from './PluginServices';
 import { usePluginRequest } from './usePluginRequest';
 
@@ -58,7 +62,8 @@ type ManagementView =
   | { kind: 'install'; path: string; preview: PluginPreview }
   | { kind: 'manage' | 'services'; plugin: InstalledPlugin };
 
-export type PluginView = ManagementView | { kind: 'run'; plugin: InstalledPlugin };
+export type PluginView = ManagementView | { kind: 'run'; plugin: InstalledPlugin }
+  | { kind: 'runtime'; plugin: InstalledPlugin; incomplete: boolean };
 
 interface DialogProps extends PluginControls {
   view: PluginView;
@@ -66,6 +71,7 @@ interface DialogProps extends PluginControls {
   open: boolean;
   keepAlive: boolean;
   onClose: (ran?: boolean) => void;
+  onReplace: (path: string, preview: PluginPreview) => void;
   onServiceChange: (before: InstalledPlugin, next: InstalledPlugin) => void;
   onChanged: (id: string, next: InstalledPlugin | null, message: string) => void;
   onConflict: (message: string) => void;
@@ -100,7 +106,7 @@ function Identity({ manifest, digest }: { manifest: PluginManifest; digest?: str
           <p>可用操作 {pluginActionOptions(manifest).map(({ label }) => label).join('、')}</p>
         )}
         <p>适用平台 {uiPlatforms(manifest.platforms)}</p>
-        <p>插件接口 {manifest.api} · {manifest.runtime === 'ui' ? '纯界面' : manifest.runtime}</p>
+        <p>插件接口 {manifest.api} · {runtimeLabel(manifest.runtime)}</p>
         {manifest.app && <p>应用版本 {manifest.app}</p>}
         {(digest || manifest.moduleSha256) && (
           <p className="mt-1 select-text font-mono">
@@ -288,6 +294,9 @@ function PluginRunDialog({
 }
 
 export function PluginDialog(props: DialogProps) {
+  if (props.view.kind === 'runtime') {
+    return <PluginRuntimeDialog {...props} plugin={props.view.plugin} incomplete={props.view.incomplete} />;
+  }
   if (props.view.kind === 'run') {
     return <PluginRunDialog {...props} plugin={props.view.plugin} />;
   }
@@ -300,7 +309,8 @@ function PluginEditor({
   const onClose = () => dismiss();
   const request = usePluginRequest(onConflict, open);
   const current = view.kind === 'install' ? view.preview.current : view.plugin;
-  const [mode, setMode] = useState<ManagementView['kind'] | 'rollback' | 'remove' | 'regrant' | 'deactivate' | 'grantRoutes' | KeyMode>(view.kind);
+  const [mode, setMode] = useState<ManagementView['kind'] | 'catalog' | 'rollback' | 'remove' | 'regrant' | 'deactivate' | 'grantRoutes' | KeyMode>(view.kind);
+  const catalog = usePluginCatalog(open, request);
   const [operation, setOperation] = useState<{ id: string; seq: number; open: boolean } | null>(null);
   const contentRef = useRef<HTMLDivElement>(null);
   // 确认页沿用管理弹层，避免从底部按钮进入时错过插件名和版本。
@@ -325,6 +335,7 @@ function PluginEditor({
   const keyAction = keyRecorded ? '更换密钥' : '设置密钥';
   const changingKey = mode === 'setKey' || mode === 'clearKey';
   const configuring = mode === 'services';
+  const stickyStatus = configuring || mode === 'catalog';
   const hiddenAccounts = current?.enabled && !current.services &&
     (current.manifest.services?.accounts || current.manifest.formatVersion === 0);
   const hasAccounts = !!(current?.services?.accounts.length || hiddenAccounts);
@@ -332,6 +343,7 @@ function PluginEditor({
     !!current?.manifest.services?.providers?.length && '「服务提供方」',
     hasExchange(current?.manifest.services) && '「插件协作」',
     current && canParticipate(current) && '「插件组合」',
+    current?.manifest.ui?.some((item) => item.slot === 'app.theme') && '「应用主题」',
   ].filter(Boolean).join('、');
   const selectionWarning = choices && `如果在${choices}中用到了此插件，原选择将失效，需要重新选择。`;
   const accountWarning = hiddenAccounts
@@ -345,7 +357,7 @@ function PluginEditor({
   const ui = pluginUiPermissions(manifest, platform);
   const host = pluginHostPermissions(ui);
   const canGrant = (key: string) => key.startsWith('ui:') ? ui.get(key)?.supported === true
-    : !key.startsWith('host:') || host.get(key)?.supported === true;
+    : (!key.startsWith('host:') && !key.startsWith('state:')) || host.get(key)?.supported === true;
   const missingRequiredUi = manifest.permissions.required.some((key) => !canGrant(key));
   const grants = (rollback ? previousDraft : draft).filter(canGrant);
   // 原包保存权限会保留账号。已有凭据可发送到新的服务时，单独列出新增的接收方。
@@ -381,6 +393,7 @@ function PluginEditor({
   const title = {
     install: current ? '确认替换插件' : '确认安装插件',
     manage: '管理插件',
+    catalog: catalog.reset ? '清除动态能力' : '预览动态能力',
     rollback: '确认回退',
     remove: '卸载插件',
     services: '插件设置',
@@ -399,6 +412,9 @@ function PluginEditor({
     grants.length !== current.grants.length || grants.some((grant) => !current.grants.includes(grant))
   );
   const goBack = () => {
+    if (mode === 'catalog') catalog.discard();
+    // 只有权限未改动时才能进入插件设置。切换账号可能已清除上一账号的动态能力。
+    if (mode === 'services' && current) setDraft(current.grants);
     request.clear();
     setMode('manage');
   };
@@ -443,7 +459,7 @@ function PluginEditor({
   return (
     <Sheet open={open} title={title} onClose={onClose} dismissible={!request.busy || request.login}>
       <div ref={contentRef} className="space-y-3 px-4 pb-4 wrap-anywhere">
-        {configuring && (request.busy || request.feedback) && (
+        {stickyStatus && (request.busy || request.feedback) && (
           <div className="sticky top-0 z-10 rounded-lg bg-surface-raised p-3">
             <RequestFeedback request={request} showProgress />
           </div>
@@ -453,11 +469,22 @@ function PluginEditor({
           className="min-w-0 space-y-4"
           onChange={configuring ? request.clear : undefined}
         >
-          {configuring && current ? (
+          {mode === 'catalog' && current ? (
+            <PluginCatalogReview
+              catalog={catalog}
+              plugin={current}
+              platform={platform}
+              onBack={goBack}
+              onChanged={onChanged}
+            />
+          ) : configuring && current ? (
             <>
               <p className="text-body font-medium text-fg">
                 {manifest.name} <span className="text-meta font-normal text-fg-secondary">{manifest.version}</span>
               </p>
+              {current.hasCatalog && manifest.services?.accounts && (
+                <p className="text-meta text-fg-secondary">切换账号会清除当前动态能力，相关服务、协作和对话组合需要重新选择。可在「管理」中为新账号刷新能力。</p>
+              )}
               <PluginServices
                 key={current.digest}
                 plugin={current}
@@ -577,6 +604,11 @@ function PluginEditor({
           ) : (
             <>
               <Identity manifest={manifest} digest={digest} />
+              {!!current?.manifest.services?.jobs?.length && (
+                <p className="text-meta text-amber-500">
+                  保存权限、停用或更换插件包都会停止并清除原有长任务和进度。
+                </p>
+              )}
               {(mode === 'install' || rollback) && (
                 <div className="flex items-start gap-2 rounded-lg bg-fill-soft p-3 text-meta text-fg">
                   <ShieldAlert size={16} className="shrink-0 text-amber-500" aria-hidden />
@@ -604,6 +636,16 @@ function PluginEditor({
                 </div>
               )}
               {mode === 'manage' && current?.problem && <p className="text-meta text-red-500">{current.problem}</p>}
+              {editing && (
+                <PluginCatalogActions
+                  plugin={current}
+                  changed={!!changed}
+                  onPreview={(reset) => {
+                    setMode('catalog');
+                    void catalog.load(current, reset);
+                  }}
+                />
+              )}
               {managing && canConfigureServices(current) && (
                 <section className="space-y-2">
                   <div className="flex flex-wrap items-center justify-between gap-2">
@@ -625,6 +667,7 @@ function PluginEditor({
               {canConfigure && (
                 <PluginPermissions
                   manifest={manifest}
+                  dynamicPermissions={editing ? current.dynamicPermissions : undefined}
                   grants={grants}
                   platform={platform}
                   ui={ui}
@@ -743,7 +786,7 @@ function PluginEditor({
             </>
           )}
         </fieldset>
-        {!configuring && <RequestFeedback request={request} showProgress={!changingKey} />}
+        {!stickyStatus && <RequestFeedback request={request} showProgress={!changingKey} />}
         {configuring && current && operation && (
           <PluginRunDialog
             key={operation.seq}

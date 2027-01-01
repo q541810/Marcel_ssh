@@ -1,25 +1,31 @@
-//! V2 包使用普通单卷 ZIP。只在内存读取清单，以及非纯界面包的 WASM 模块。
+//! V2 包使用普通单卷 ZIP。只在内存读取清单及对应的后端模块。
 //! 文件内容、路径和底层解码错误均不写日志，也不作为错误消息拼给调用方。
 
-use std::io::{Cursor, Read};
+use std::{
+    collections::BTreeMap,
+    io::{Cursor, Read},
+};
 
 use sha2::{Digest, Sha256};
 use zip::{CompressionMethod, ZipArchive};
 
 use super::{
-    incompatible, invalid, ui, Device, Manifest, Services, FORMAT_VERSION, RUNTIME_UI, RUNTIME_WASM,
+    incompatible, invalid, ui, Device, Manifest, Services, FORMAT_VERSION, RUNTIME_JS, RUNTIME_UI,
+    RUNTIME_WASM,
 };
 use crate::plugins::{PluginError, Result};
 
 const MANIFEST: &str = "manifest.json";
 const MODULE: &str = "plugin.wasm";
+pub(in crate::plugins) const JS_MAIN: &str = "plugin.js";
 
 pub const MAX_PACKAGE_BYTES: usize = 16 * 1024 * 1024;
-const MAX_MANIFEST_BYTES: usize = 64 * 1024;
+pub(in crate::plugins) const MAX_MANIFEST_BYTES: usize = 64 * 1024;
 
 #[derive(Debug)]
 pub struct Package {
     pub manifest: Manifest,
+    /// 已核验的后端载荷。JS 单文件为源码，多文件为下方定义的有序模块表。
     pub wasm: Vec<u8>,
     pub digest: String,
 }
@@ -33,7 +39,17 @@ fn broken() -> PluginError {
 }
 
 fn layout_error() -> PluginError {
-    invalid("纯界面包只放 manifest.json，WASM 包另加 plugin.wasm，两者都放在根目录")
+    invalid("请在 ZIP 根目录放 manifest.json，WASM 包另加 plugin.wasm，JavaScript 包另加 plugin.js 和所需的 .js 模块")
+}
+
+fn js_name(name: &str) -> bool {
+    name.strip_suffix(".js").is_some_and(|stem| {
+        !stem.is_empty()
+            && !stem.starts_with('.')
+            && stem
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+    })
 }
 
 // zip 2 用文件名构建索引，同名的记录会被覆盖。先看 ZIP 目录尾的原始条目数，
@@ -54,7 +70,7 @@ fn directory_range(bytes: &[u8]) -> Result<(std::ops::Range<usize>, usize)> {
         return Err(broken());
     }
     let entries = u16::from_le_bytes([tail[10], tail[11]]) as usize;
-    if !(1..=2).contains(&entries) || tail[8..10] != tail[10..12] {
+    if entries == 0 || entries == u16::MAX as usize || tail[8..10] != tail[10..12] {
         return Err(layout_error());
     }
     Ok((offset as usize..end, entries))
@@ -75,12 +91,11 @@ fn open(bytes: &[u8]) -> Result<Archive<'_>> {
         return Err(layout_error());
     }
     // 在初始化任何解压器前排除非常规文件、额外压缩算法和冲突的文件名。
-    let mut ranges = [(0, 0); 2];
-    let ranges = &mut ranges[..entries];
+    let mut ranges = vec![(0, 0); entries];
     let mut next_record = directory.start;
     for (index, range) in ranges.iter_mut().enumerate() {
         let file = archive.by_index_raw(index).map_err(|_| broken())?;
-        if !matches!((entries, file.name()), (_, MANIFEST) | (2, MODULE))
+        if !(matches!((entries, file.name()), (_, MANIFEST) | (2, MODULE)) || js_name(file.name()))
             || file.name_raw() != file.name().as_bytes()
             || !file.is_file()
             || !matches!(file.unix_mode().unwrap_or(0) & 0o170000, 0 | 0o100000)
@@ -144,8 +159,18 @@ fn open(bytes: &[u8]) -> Result<Archive<'_>> {
 fn read_entry(archive: &mut Archive<'_>, name: &str, limit: usize) -> Result<Vec<u8>> {
     let mut file = archive.by_name(name).map_err(|_| broken())?;
     if file.size() > limit as u64 {
+        if name != MANIFEST && name != MODULE {
+            return Err(PluginError::Limit(
+                "JavaScript 模块解压后合计超过 16 MiB".into(),
+            ));
+        }
+        let label = if name == MANIFEST {
+            "manifest.json"
+        } else {
+            "插件模块"
+        };
         return Err(PluginError::Limit(format!(
-            "{name} 解压后不能超过 {} KiB",
+            "{label} 解压后不能超过 {} KiB",
             limit / 1024
         )));
     }
@@ -181,6 +206,15 @@ fn read_manifest(bytes: &[u8]) -> Result<Manifest> {
             json["app"].as_str(),
             semver::Version::new(2, 0, 0),
         )?;
+        if json["services"]["jobs"]
+            .as_array()
+            .is_some_and(Vec::is_empty)
+            && range.matches(&semver::Version::new(2, 6, u64::MAX))
+        {
+            return Err(invalid(
+                "兼容 2.6 时请省略空的 jobs 列表，或把 api 下限设为 2.7",
+            ));
+        }
         let empty_routes = json["services"]["routes"].as_array().is_some_and(|routes| {
             routes
                 .iter()
@@ -229,10 +263,10 @@ fn read_manifest(bytes: &[u8]) -> Result<Manifest> {
     {
         return Err(invalid("纯界面清单请省略 bufferBytes 和 moduleSha256"));
     }
-    if json["runtime"] == RUNTIME_WASM
+    if matches!(json["runtime"].as_str(), Some(RUNTIME_WASM | RUNTIME_JS))
         && (json.get("bufferBytes").is_none() || json.get("moduleSha256").is_none())
     {
-        return Err(invalid("WASM 插件必须声明 bufferBytes 和 moduleSha256"));
+        return Err(invalid("后端插件必须声明 bufferBytes 和 moduleSha256"));
     }
     if !json["permissions"].is_object()
         || json.get("ui").is_some_and(|ui| !ui::named_fields(ui))
@@ -262,13 +296,19 @@ fn read_manifest(bytes: &[u8]) -> Result<Manifest> {
 
 fn checked_manifest(archive: &mut Archive<'_>) -> Result<Manifest> {
     let manifest = read_manifest(&read_entry(archive, MANIFEST, MAX_MANIFEST_BYTES)?)?;
-    if manifest.is_ui_only() != (archive.len() == 1) {
+    let valid = match manifest.runtime.as_str() {
+        RUNTIME_UI => archive.len() == 1,
+        RUNTIME_WASM => archive.len() == 2 && archive.file_names().any(|name| name == MODULE),
+        RUNTIME_JS => archive.file_names().any(|name| name == JS_MAIN),
+        _ => false,
+    };
+    if !valid {
         return Err(layout_error());
     }
     Ok(manifest)
 }
 
-/// 刷新界面时由注册表核对安装包摘要，再从包内复核声明，不解压 WASM。
+/// 刷新界面时由注册表核对安装包摘要，再从包内复核声明，不解压后端模块。
 pub(in crate::plugins) fn read_ui_manifest(bytes: &[u8]) -> Result<Manifest> {
     checked_manifest(&mut open(bytes)?)
 }
@@ -279,7 +319,11 @@ pub fn parse(bytes: &[u8]) -> Result<Package> {
     let wasm = if manifest.is_ui_only() {
         Vec::new()
     } else {
-        let wasm = read_entry(&mut archive, MODULE, MAX_PACKAGE_BYTES)?;
+        let wasm = if manifest.runtime == RUNTIME_JS {
+            read_javascript(&mut archive)?
+        } else {
+            read_entry(&mut archive, MODULE, MAX_PACKAGE_BYTES)?
+        };
         if wasm.is_empty() || digest(&wasm) != manifest.module_sha256 {
             return Err(invalid("插件模块缺失或内容与清单不符，请重新获取插件包"));
         }
@@ -290,4 +334,175 @@ pub fn parse(bytes: &[u8]) -> Result<Package> {
         wasm,
         digest: digest(bytes),
     })
+}
+
+fn js_utf8(bytes: &[u8]) -> Result<&str> {
+    // 原始单文件不能伪装成模块表。ZIP 文件名最长 65535，其 u32 长度一定含 NUL。
+    std::str::from_utf8(bytes)
+        .ok()
+        .filter(|s| !s.contains('\0'))
+        .ok_or_else(|| invalid("JavaScript 模块须为不含空字节的 UTF-8 源码"))
+}
+
+/// 一个文件直接校验原字节。多个文件按 ASCII 名排序，名称和源码分别用
+/// u32 小端字节长度前缀分隔，摘要同时绑定名称、边界、顺序和内容。
+fn read_javascript(archive: &mut Archive<'_>) -> Result<Vec<u8>> {
+    let mut files: Vec<_> = archive
+        .file_names()
+        .filter(|n| *n != MANIFEST)
+        .map(str::to_owned)
+        .collect();
+    files.sort_unstable();
+    let mut out = Vec::new();
+    for name in &files {
+        let limit = || PluginError::Limit("JavaScript 模块解压后合计超过 16 MiB".into());
+        let room = MAX_PACKAGE_BYTES
+            .checked_sub(out.len() + name.len() + 8)
+            .ok_or_else(limit)?;
+        let code = read_entry(
+            archive,
+            name,
+            if files.len() == 1 {
+                MAX_PACKAGE_BYTES
+            } else {
+                room
+            },
+        )?;
+        js_utf8(&code)?;
+        if name == JS_MAIN && code.is_empty() {
+            return Err(invalid("JavaScript 插件入口 plugin.js 不能为空"));
+        }
+        if files.len() == 1 {
+            return Ok(code);
+        }
+        for field in [name.as_bytes(), &code] {
+            out.extend_from_slice(&(field.len() as u32).to_le_bytes());
+            out.extend_from_slice(field);
+        }
+    }
+    Ok(out)
+}
+
+pub(in crate::plugins) fn js_sources(mut bytes: &[u8]) -> Result<BTreeMap<&str, &[u8]>> {
+    fn read_field<'a>(data: &mut &'a [u8]) -> Result<&'a [u8]> {
+        let (size, rest) = data.split_first_chunk::<4>().ok_or_else(broken)?;
+        let (value, rest) = rest
+            .split_at_checked(u32::from_le_bytes(*size) as usize)
+            .ok_or_else(broken)?;
+        *data = rest;
+        Ok(value)
+    }
+    if !bytes.contains(&0) {
+        js_utf8(bytes)?;
+        return Ok(BTreeMap::from([(JS_MAIN, bytes)]));
+    }
+    let mut modules = BTreeMap::new();
+    while !bytes.is_empty() {
+        let name = js_utf8(read_field(&mut bytes)?)?;
+        let code = read_field(&mut bytes)?;
+        js_utf8(code)?;
+        if !js_name(name) || modules.insert(name, code).is_some() {
+            return Err(layout_error());
+        }
+    }
+    if !modules.contains_key(JS_MAIN) || modules.len() < 2 {
+        return Err(layout_error());
+    }
+    Ok(modules)
+}
+
+#[cfg(test)]
+mod javascript_tests {
+    use super::*;
+    use crate::plugins::{
+        package::tests::{manifest, zip},
+        runtime::{validate, Guest},
+    };
+
+    fn javascript(hash: String) -> Manifest {
+        let mut m = manifest();
+        m.runtime = RUNTIME_JS.to_owned();
+        m.api = "^2.7".to_owned();
+        m.module_sha256 = hash;
+        m
+    }
+
+    #[test]
+    fn raw_js_hash_is_bound_to_runtime_entry_and_api_minimum() {
+        let source = b"export function run(){return 1;}";
+        let mut m = javascript(digest(source));
+        let pack = |m: &Manifest, file: &str, body: &[u8]| {
+            zip(
+                &[(MANIFEST, &serde_json::to_vec(m).unwrap()), (file, body)],
+                CompressionMethod::Stored,
+            )
+        };
+        let pkg = parse(&pack(&m, JS_MAIN, source)).unwrap();
+        assert_eq!(pkg.wasm, source);
+        for name in [
+            MODULE,
+            "other.js",
+            "../plugin.js",
+            "./plugin.js",
+            "dir\\plugin.js",
+            "C:plugin.js",
+        ] {
+            assert!(parse(&pack(&m, name, source)).is_err());
+        }
+        assert!(parse(&pack(&m, JS_MAIN, b"changed")).is_err());
+        for bytes in [&b"invalid\xff"[..], b"\0encoded", b""] {
+            assert!(parse(&pack(&javascript(digest(bytes)), JS_MAIN, bytes)).is_err());
+        }
+        m.api = "^2.6".into();
+        // 范围 ^2.6 也包含 2.7，但旧宿主不能选中带 JS 运行时的包。
+        let old = Device {
+            api: "2.6.99",
+            ..Device::CURRENT
+        };
+        assert!(m.check_for(old).is_err());
+        assert!(parse(&pack(&m, JS_MAIN, source)).is_ok());
+        m.runtime = RUNTIME_WASM.into();
+        assert!(parse(&pack(&m, JS_MAIN, source)).is_err());
+    }
+
+    #[test]
+    fn supports_static_modules_and_binds_name_and_content_of_every_module() {
+        let entry =
+            b"import { upper } from './lib.js';export function run(op,input){return upper(input)}";
+        let helper = b"export const upper = s => s.toUpperCase()";
+        let mut serialized = vec![];
+        for field in [&b"lib.js"[..], helper, JS_MAIN.as_bytes(), entry] {
+            serialized.extend_from_slice(&(field.len() as u32).to_le_bytes());
+            serialized.extend_from_slice(field);
+        }
+        let m = javascript(digest(&serialized));
+        let json = serde_json::to_vec(&m).unwrap();
+        let pack = |name: &str, code: &[u8]| {
+            zip(
+                &[(JS_MAIN, entry), (MANIFEST, &json), (name, code)],
+                CompressionMethod::Deflated,
+            )
+        };
+        let pkg = parse(&pack("lib.js", helper)).unwrap();
+        assert_eq!(pkg.wasm, serialized);
+        validate(&pkg.wasm, &m).unwrap();
+        let mut guest = Guest::load(&pkg.wasm, &m, &[], || false).unwrap();
+        assert_eq!(guest.call(1, "hello 世界", || false).unwrap(), "HELLO 世界");
+        for name in [
+            "renamed.js",
+            "lib.txt",
+            "lib/extra.js",
+            "lib.js/../lib.js",
+            MODULE,
+        ] {
+            assert!(parse(&pack(name, helper)).is_err());
+        }
+        assert!(parse(&pack("lib.js", b"altered")).is_err());
+        // 不允许用一份看似独立的 plugin.js 冒充已授权的整张模块表。
+        assert!(parse(&zip(
+            &[(MANIFEST, &json), (JS_MAIN, &serialized)],
+            CompressionMethod::Stored
+        ))
+        .is_err());
+    }
 }

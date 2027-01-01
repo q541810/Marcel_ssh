@@ -1,5 +1,6 @@
 import { useLayoutEffect, useState, type RefObject } from 'react';
 import { usePluginEntries } from '@/components/plugins/pluginUiRuntime';
+import { PluginEntryIcon } from '@/components/plugins/PluginEntryIcon';
 import ContextMenu from '@/components/ui/ContextMenu';
 import type { UiEntry } from '@/lib/pluginUi';
 import { uiToken } from '@/lib/pluginUiRegistry';
@@ -63,6 +64,7 @@ function ActiveMenu({ surface, session, entries }: MenuProps & { entries: readon
         { label: '', divider: true, onClick: () => {} },
         ...entries.map((entry) => ({
           label: entry.label,
+          icon: entry.contribution.icon && <PluginEntryIcon entry={entry} size={14} />,
           description: `插件 · ${entry.pluginName}`,
           onClick: () => {
             if (isCurrent()) entry.open();

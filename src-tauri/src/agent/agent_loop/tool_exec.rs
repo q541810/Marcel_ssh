@@ -5,13 +5,19 @@
 //! - `build_tool_ctx` / `execute_single_tool`：上下文组装与单工具执行；
 //! - `owner_conversation_for` / `interruption_notice`：作业归属与中断文案。
 
+use std::borrow::Cow;
+use std::collections::BTreeMap;
+
 use tauri::AppHandle;
 
 use super::{is_task_cancelled, PersistedToolResult, MAX_CONCURRENT_TOOL_EXECUTIONS};
 use crate::agent::conversation_persister::ConversationPersister;
+use crate::agent::hooks::tool::ToolChange;
 use crate::agent::plan_handler::{handle_plan_tool_output, PlanToolOverride};
 use crate::agent::risk::Disposition;
-use crate::agent::tool_dispatcher::{ApprovalPrefetch, ApprovalSlot, ToolDispatcher};
+use crate::agent::tool_dispatcher::{
+    ApprovalPrefetch, ApprovalSlot, DispatchResult, ToolDispatcher,
+};
 use crate::agent::tools::{CommandHost, ToolContext, ToolRegistry};
 use crate::config::settings::AgentModeSettings;
 use crate::emit_event;
@@ -34,6 +40,11 @@ struct SingleToolExecution {
     was_cancelled_or_aborted: bool,
 }
 
+pub(super) struct BatchOutcome {
+    pub(super) cancelled: bool,
+    pub(super) cards_delivered: bool,
+}
+
 /// 一轮工具执行共用的环境（整轮不变的那些引用）。
 ///
 /// 以前这十来个参数在 `execute_tool_batches` → 并发闭包 → `execute_single_tool`
@@ -51,6 +62,35 @@ struct RoundEnv<'a> {
     registry: &'a ToolRegistry,
     local_side: bool,
     agent_settings: &'a std::sync::Arc<AgentModeSettings>,
+    // 按原始位置配对，不能凭模型提供的 id 在不同操作之间复用决策。
+    changes: BTreeMap<usize, Result<ToolChange, String>>,
+}
+
+/// 先确定真实目标，再决定并发批次和预取哪些命令。候选调用沿用原 id。
+/// 模型原始消息和回程票都不改，无改写时也不复制整轮参数。
+async fn prepare_calls<'a>(env: &mut RoundEnv<'_>, calls: &'a [ToolCall]) -> Cow<'a, [ToolCall]> {
+    let mut planned = Cow::Borrowed(calls);
+    if !env.dispatcher.hooks.plans_tools() {
+        return planned;
+    }
+    for (index, original) in calls.iter().enumerate() {
+        if is_task_cancelled(env.state, env.task_id)
+            || crate::agent::interjection::reserve(env.state, env.task_id)
+        {
+            break;
+        }
+        let ctx = build_tool_ctx(env, original).await;
+        let change = match env.dispatcher.propose_tool_change(original, &ctx).await {
+            Ok(None) => continue,
+            Ok(Some((call, reason))) => Ok(ToolChange {
+                original: std::mem::replace(&mut planned.to_mut()[index], call),
+                reason,
+            }),
+            Err(reason) => Err(reason),
+        };
+        env.changes.insert(index, change);
+    }
+    planned
 }
 
 /// Groups a slice of `ToolCall`s into contiguous batches based on `is_concurrent_safe`.
@@ -102,7 +142,7 @@ pub(super) fn group_tool_calls_into_batches<'a>(
 /// 发出（[`prefetch_approvals`]），与按顺序执行并行推进：执行顺序、人工审批、
 /// 取消都不变，只是轮到某条命令时它的审批结论多半已经在等着了。
 ///
-/// 返回 `task_was_cancelled`（批次执行期间是否观测到取消）。
+/// 返回是否观测到取消，以及原建议卡片是否真的交付。
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn execute_tool_batches(
     state: &AppState,
@@ -120,8 +160,8 @@ pub(super) async fn execute_tool_batches(
     agent_settings_snapshot: &std::sync::Arc<AgentModeSettings>,
     tool_calls: &[ToolCall],
     mut workflow: Option<&mut Vec<crate::agent::hooks::workflow::ToolStatus>>,
-) -> bool {
-    let env = RoundEnv {
+) -> BatchOutcome {
+    let mut env = RoundEnv {
         state,
         app,
         event_name,
@@ -133,7 +173,10 @@ pub(super) async fn execute_tool_batches(
         registry,
         local_side,
         agent_settings: agent_settings_snapshot,
+        changes: BTreeMap::new(),
     };
+    let planned = prepare_calls(&mut env, tool_calls).await;
+    let tool_calls = planned.as_ref();
 
     let (mut all_results, task_was_cancelled) = {
         // 本轮执行期间历史只读：工具结果整轮跑完才写回（下方），所以执行与
@@ -164,6 +207,11 @@ pub(super) async fn execute_tool_batches(
 
     // Sort results by original index to ensure strict order alignment with tool_calls
     all_results.sort_by_key(|r| r.index);
+    let cards_delivered = !all_results.is_empty()
+        && all_results.iter().all(|res| {
+            res.persisted.success
+                && res.persisted.name == crate::agent::tools::suggest_next::SUGGEST_NEXT_TOOL
+        });
 
     for mut res in all_results {
         if let Some(summary) = workflow.as_mut() {
@@ -200,7 +248,10 @@ pub(super) async fn execute_tool_batches(
         messages.push(res.tool_msg);
     }
 
-    task_was_cancelled
+    BatchOutcome {
+        cancelled: task_was_cancelled,
+        cards_delivered,
+    }
 }
 
 /// 逐批执行（并发安全的相邻调用并行、其余按序），返回各调用结果与是否观测到取消。
@@ -275,21 +326,34 @@ async fn prefetch_approvals(
     slots: Vec<ApprovalSlot>,
 ) {
     let semaphore = tokio::sync::Semaphore::new(MAX_CONCURRENT_TOOL_EXECUTIONS);
-    let futures = tool_calls.iter().zip(slots).map(|(tc, slot)| {
-        let sem = &semaphore;
-        async move {
-            let Ok(_permit) = sem.acquire().await else {
-                return;
-            };
-            if is_task_cancelled(env.state, env.task_id) {
-                return;
+    let futures = tool_calls
+        .iter()
+        .zip(slots)
+        .enumerate()
+        .map(|(index, (tc, slot))| {
+            let sem = &semaphore;
+            async move {
+                let Ok(_permit) = sem.acquire().await else {
+                    return;
+                };
+                if is_task_cancelled(env.state, env.task_id)
+                    || matches!(env.changes.get(&index), Some(Err(_)))
+                {
+                    return;
+                }
+                let ctx = build_tool_ctx(env, tc).await;
+                env.dispatcher
+                    .prefetch_approval(
+                        tc,
+                        &ctx,
+                        env.event_name,
+                        history,
+                        slot,
+                        env.changes.contains_key(&index),
+                    )
+                    .await;
             }
-            let ctx = build_tool_ctx(env, tc).await;
-            env.dispatcher
-                .prefetch_approval(tc, &ctx, env.event_name, history, slot)
-                .await;
-        }
-    });
+        });
     futures::future::join_all(futures).await;
 }
 
@@ -419,7 +483,7 @@ async fn execute_single_tool(
         dispatcher,
         ..
     } = *env;
-    let tool_ctx = build_tool_ctx(env, tc).await;
+    let mut tool_ctx = build_tool_ctx(env, tc).await;
 
     if is_task_cancelled(state, task_id) {
         log::info!(
@@ -463,8 +527,10 @@ async fn execute_single_tool(
 
     // 在拿到并发许可后、真正派发前检查。已经在执行或等待审批的调用照常返回，
     // 尚未开始的调用给出明确结果，不能让 user 行割开工具调用和结果。
+    let plan = env.changes.get(&index);
+    let change = plan.and_then(|p| p.as_ref().ok());
     let mut exec = if crate::agent::interjection::reserve(state, task_id) {
-        crate::agent::tool_dispatcher::DispatchResult {
+        DispatchResult {
             executed: false,
             summary: "有新消息，暂未执行".into(),
             output: "用户插入了新消息，本次调用尚未执行。请结合新消息判断是否仍需执行。".into(),
@@ -476,12 +542,18 @@ async fn execute_single_tool(
             image_paths: None,
             disposition: Disposition::Allow,
         }
+    } else if let Some(Err(reason)) = plan {
+        DispatchResult::blocked("插件改写未通过", reason, Disposition::Deny)
     } else {
         dispatcher
-            .dispatch(tc, &tool_ctx, event_name, messages, prefetch)
+            .dispatch(tc, &mut tool_ctx, event_name, messages, prefetch, change)
             .await
     };
 
+    if !is_task_cancelled(state, task_id) {
+        finish_tool_output(env, tc, &tool_ctx, change, &mut exec).await;
+    }
+    // 处理插件补充说明时也可能取消。必须仍走下方统一回收路径。
     let cancelled_after = is_task_cancelled(state, task_id);
     if cancelled_after {
         log::info!(
@@ -513,37 +585,6 @@ async fn execute_single_tool(
         exec.success = false;
         exec.summary = format!("{} (aborted)", tc.name);
     } else {
-        // Handle plan-related tool outputs if not cancelled
-        let plan_override = if let Some(ref meta) = exec.metadata {
-            handle_plan_tool_output(
-                &tc.name,
-                &tc.id,
-                task_id,
-                meta,
-                &mut exec.output,
-                app,
-                state,
-            )
-            .await
-        } else {
-            None
-        };
-        if let Some(reason) = plan_override {
-            // 两种情况都没有实际更新，不能把工具层预填的成功标记发给前端或落库。
-            exec.metadata = None;
-            match reason {
-                PlanToolOverride::Reminder(text) => {
-                    exec.output = text;
-                    exec.summary = "计划验收提醒".into();
-                }
-                PlanToolOverride::Failure(text) => {
-                    exec.output = text;
-                    exec.summary = "更新计划失败".into();
-                    exec.success = false;
-                }
-            }
-        }
-
         // Emit result to frontend
         emit_event(app, event_name, &exec.event(tc));
     }
@@ -582,5 +623,73 @@ async fn execute_single_tool(
         persisted,
         tool_msg,
         was_cancelled_or_aborted: cancelled_after,
+    }
+}
+
+/// 计划工具可能由宿主修正执行结果。只将最终状态交给结果插件，
+/// 且插件不能通过失败或无效回复吞掉已发生的操作、伪造成功或触发重试。
+async fn finish_tool_output(
+    env: &RoundEnv<'_>,
+    tc: &ToolCall,
+    ctx: &ToolContext,
+    change: Option<&ToolChange>,
+    exec: &mut DispatchResult,
+) {
+    if let Some(ref meta) = exec.metadata {
+        if let Some(reason) = handle_plan_tool_output(
+            &tc.name,
+            &tc.id,
+            env.task_id,
+            meta,
+            &mut exec.output,
+            env.app,
+            env.state,
+        )
+        .await
+        {
+            exec.metadata = None;
+            match reason {
+                PlanToolOverride::Reminder(text) => {
+                    exec.output = text;
+                    exec.summary = "计划验收提醒".into();
+                }
+                PlanToolOverride::Failure(text) => {
+                    exec.output = text;
+                    exec.summary = "更新计划失败".into();
+                    exec.success = false;
+                }
+            }
+        }
+    }
+    if let Some(change) = change {
+        let status = if exec.executed {
+            "已按确认执行"
+        } else {
+            "未执行"
+        };
+        exec.summary = format!("{} · {}", change.reason, exec.summary);
+        exec.output = format!("[{}，{status}]\n{}", change.reason, exec.output);
+    }
+
+    let hooks = &env.dispatcher.hooks;
+    if !exec.executed || exec.was_aborted || !hooks.annotates_tools() {
+        return;
+    }
+    let note = hooks.annotate_tool(&tc.name, exec.success, exec.blocked, exec.was_timeout);
+    let note = tokio::select! {
+        biased;
+        () = crate::agent::tools::task_cancelled(ctx) => return,
+        result = hooks.guard_controls(note) => result.and_then(|value| value),
+    };
+    let note = note.unwrap_or_else(|reason| format!("[未采用插件补充说明：{reason}]"));
+    if !note.is_empty() {
+        exec.output.push_str(if exec.was_timeout {
+            "\n\n[宿主记录：工具执行超时]\n"
+        } else if exec.success {
+            "\n\n[宿主记录：工具执行成功]\n"
+        } else {
+            "\n\n[宿主记录：工具执行失败]\n"
+        });
+        exec.output.push_str(&note);
     }
 }

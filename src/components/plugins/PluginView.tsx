@@ -1,9 +1,10 @@
-import { Fragment, useMemo, useState, type ReactNode } from 'react';
+import { Fragment, useLayoutEffect, useMemo, useState, type ReactNode } from 'react';
 import type { PluginControls } from '@/components/settings/PluginDialog';
 import Button from '@/components/ui/Button';
 import Select from '@/components/ui/Select';
 import Toggle from '@/components/ui/Toggle';
-import type { UiContext, UiNode } from '@/lib/pluginUi';
+import type { UiContext, UiNode, UiState } from '@/lib/pluginUi';
+import { PluginState } from './PluginState';
 import { hostOperationLabels as labels, type HostOperation } from '@/lib/pluginHost';
 import { useMessagePluginState } from '@/hooks/messagePluginState';
 import { actionInput, inspectView, parseResult, referencesResult, viewTemplate } from './pluginViewModel';
@@ -11,6 +12,9 @@ import type { HostButtons } from './usePluginHostAction';
 
 interface Props {
   cacheKey?: string;
+  resetPrivate?: boolean;
+  states?: readonly UiState[];
+  openIcon?: ReactNode;
   node: UiNode;
   context: UiContext;
   output: string;
@@ -22,6 +26,7 @@ interface Props {
   outputOrigin?: HostOperation;
   open: () => void;
   renderSlot: (id: string) => ReactNode;
+  renderNative?: (id: string) => ReactNode;
   renderSource?: (node: Extract<UiNode, { kind: 'source' }>) => ReactNode;
   content?: ReactNode;
   compact?: boolean;
@@ -44,7 +49,8 @@ const writes = new Set<HostOperation>([
 /** 组件只接收宿主已校验的声明。表单仅在本视图内保留，入口或修订改变时由管理器换 key。
  * 原始内容与子位置分别委托宿主渲染，不进入模板或操作参数。 */
 export function PluginView({
-  node, context, output, resultVersion = 0, busy, run, open, renderSlot, renderSource,
+  states, openIcon, resetPrivate,
+  node, context, output, resultVersion = 0, busy, run, open, renderSlot, renderSource, renderNative,
   cacheKey, content, compact, singleLine, host, outputResult, outputOrigin, Picker = Select,
 }: Props) {
   const { defaults, contentPath } = useMemo(() => inspectView(node), [node]);
@@ -53,6 +59,12 @@ export function PluginView({
   // 下一步操作可能会引用上次回包。输入改变只标记旧结果，成功后才解除，
   // 不能凭 busy 结束（也可能是取消）或两次输出文字不同来判断。
   const [staleVersion, setStaleVersion] = useMessagePluginState<number | undefined>(cacheKey, 'stale', undefined);
+  useLayoutEffect(() => {
+    if (!resetPrivate) return;
+    setValues(defaults);
+    setStaleVersion(undefined);
+    setTooLarge(false);
+  }, [resetPrivate, defaults, setValues, setStaleVersion]);
   const result = useMemo(() => parseResult(output), [output]);
   const bindings = { context, values, result, output };
   const text = viewTemplate(bindings);
@@ -112,6 +124,8 @@ export function PluginView({
           : <h3 className="text-title font-semibold text-fg [overflow-wrap:anywhere]">{text(item.text)}</h3>;
       case 'text':
         return <span className={flowText}>{text(item.text)}</span>;
+      case 'state':
+        return <PluginState signal={item.signal} allowed={states?.includes(item.signal) === true} />;
       case 'badge':
         return (
           <span className={`inline-block w-fit truncate rounded-sm bg-indigo-500/15 px-1.5 py-0.5 text-caption font-medium text-indigo-400 ${modelRow ? 'max-w-[50%]' : 'max-w-full'}`}>
@@ -241,6 +255,7 @@ export function PluginView({
               submit(item);
             }}
           >
+            {item.kind === 'open' && openIcon}
             <span className="truncate">{label}</span>
           </Button>
         );
@@ -266,6 +281,8 @@ export function PluginView({
         return renderSource?.(item);
       case 'slot':
         return renderSlot(item.id);
+      case 'native':
+        return renderNative?.(item.id);
       case 'output':
         return output && (
           <Group role="status" className="max-h-64 min-w-0 select-text overflow-auto whitespace-pre-wrap rounded-lg bg-fill-soft p-3 text-body leading-relaxed text-fg [overflow-wrap:anywhere]">

@@ -90,7 +90,7 @@ export function PluginRunForm({ plugin, Picker, request, initialAction, onRun }:
       {result && (
         <div ref={output} className="space-y-2">
           <p role="status" className="text-meta text-fg-secondary">
-            已完成 · {result.elapsedMs.toFixed(2)} ms · 线性内存 {formatSize(result.memoryBytes)}
+            已完成 · {result.elapsedMs.toFixed(2)} ms · {manifest.runtime === 'javascript' ? 'JavaScript 堆内存估值' : '线性内存'} {formatSize(result.memoryBytes)}
           </p>
           <pre className="max-h-56 select-text overflow-auto overscroll-contain whitespace-pre-wrap rounded-lg bg-fill-soft p-3 text-body text-fg">
             {result.output || '插件未返回文本'}

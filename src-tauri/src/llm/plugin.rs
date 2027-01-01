@@ -20,7 +20,7 @@ use super::transport::{parse_plugin_models, LlmHttp, ModelInfo};
 use super::PluginListRequest;
 use crate::plugins::{
     model_key, AccountCredential, ModelAuth, ModelSession, ModelStreamFormat, PluginError,
-    PluginManager,
+    PluginManager, PluginRunOutcome,
 };
 
 mod frames;
@@ -93,12 +93,28 @@ impl PluginProvider {
     ) -> Result<Vec<ModelInfo>, LlmError> {
         let mut session = self.session(request).await?;
         // 旧版在本地列模型。新版如需查询服务，仍由同一修订的工作流处理。
-        while_active(session.cancel_receiver(), async {
+        let result = while_active(session.cancel_receiver(), async {
             let raw = session.models().await.map_err(plugin_error)?;
             session.verify_revision().await.map_err(plugin_error)?;
             parse_plugin_models(&raw)
         })
-        .await
+        .await;
+        session.complete(model_outcome(&result));
+        result
+    }
+}
+
+// 只传固定分类。状态码、响应体、URL 和错误详情都不能进入插件诊断。
+fn model_outcome<T>(result: &Result<T, LlmError>) -> PluginRunOutcome {
+    match result {
+        Ok(_) => PluginRunOutcome::Success,
+        Err(LlmError::Cancelled) => PluginRunOutcome::Cancelled,
+        Err(LlmError::Timeout { .. }) => PluginRunOutcome::Timeout,
+        Err(LlmError::HttpStatus { .. } | LlmError::Network(_) | LlmError::StreamFailed { .. }) => {
+            PluginRunOutcome::Service
+        }
+        Err(LlmError::ParseError(_)) => PluginRunOutcome::Invalid,
+        Err(LlmError::Config(_)) => PluginRunOutcome::Runtime,
     }
 }
 
@@ -273,6 +289,7 @@ impl LlmProvider for PluginProvider {
             }
         })
         .await;
+        session.complete(model_outcome(&result));
         (result, phase)
     }
 }

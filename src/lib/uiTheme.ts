@@ -759,6 +759,21 @@ export function inferScheme(zones: UiThemeZones): "dark" | "light" {
   return bg && bg.l > 0.6 ? "light" : "dark";
 }
 
+/** 深色界面的主色也可以是纯白。只调整自动生成的选区文字，保留手动设置。 */
+function selectionInk(background: string, preferred: string): string {
+  const luminance = (hex: string) => {
+    const rgb = hexToRgb(hex);
+    if (!rgb) return undefined;
+    const [r, g, b] = rgb.map(srgbToLinear);
+    return 0.2126 * r + 0.7152 * g + 0.0722 * b;
+  };
+  const bg = luminance(background);
+  const fg = luminance(preferred);
+  if (bg === undefined || fg === undefined) return preferred;
+  if ((Math.max(bg, fg) + 0.05) / (Math.min(bg, fg) + 0.05) >= 4.5) return preferred;
+  return (bg + 0.05) / 0.05 > 1.05 / (bg + 0.05) ? "#000000" : "#ffffff";
+}
+
 /**
  * 由界面分区颜色生成一套终端配色（自定义主题的「从界面配色生成」，以及自定义主题
  * 切换明暗时自动跟随）。底板取同明暗的内置终端预设（黑/白/品红/青等 ANSI 色沿用），
@@ -789,7 +804,7 @@ export function deriveTerminalColors(zones: UiThemeZones): TerminalColors {
     cursor: light ? zones.textHeading : zones.textSecondary,
     cursorAccent: background,
     selectionBackground: selection,
-    selectionForeground: light ? zones.textHeading : "#ffffff",
+    selectionForeground: selectionInk(selection, light ? zones.textHeading : "#ffffff"),
     red: zones.danger,
     green: zones.success,
     yellow: zones.warning,
@@ -1055,6 +1070,13 @@ export function onThemeWritten(listener: () => void): () => void {
   };
 }
 
+/** 与 onThemeWritten 配对，随过渡实际落位后发布当前明暗，不暴露任何原始配色。 */
+export function visibleUiThemeScheme(): "dark" | "light" {
+  return typeof document !== "undefined" && document.documentElement.dataset.marcelTheme === "light"
+    ? "light"
+    : "dark";
+}
+
 function writeThemeToDom(theme: UiThemeSettings): void {
   const root = document.documentElement;
   for (const [name, value] of Object.entries(resolveThemeVars(theme))) {
@@ -1073,13 +1095,15 @@ function writeThemeToDom(theme: UiThemeSettings): void {
 /** 写入主题变量、color-scheme 和 data-marcel-theme。
  *  启动和读取早期缓存时传 animate=false。之后只在切换到另一个预设时圆形揭开，
  *  自定义拖色即时生效。揭开前先清掉选区（见 clearSelectionsBeforeReveal）。 */
-export function applyUiTheme(theme: UiThemeSettings, animate = true): void {
+export function applyUiTheme(theme: UiThemeSettings, animate = true, startupTheme = theme): void {
   if (typeof document === "undefined") return;
   latestTheme = theme;
   const chrome = resolveThemeChrome(theme);
   try {
-    localStorage.setItem(THEME_CACHE_KEY, JSON.stringify(theme));
-    localStorage.setItem(THEME_CHROME_CACHE_KEY, JSON.stringify(chrome));
+    // 启动时插件尚未验包。只缓存基础主题，不能在用户撤权后显示旧插件的配色。
+    localStorage.setItem(THEME_CACHE_KEY, JSON.stringify(startupTheme));
+    const startupChrome = startupTheme === theme ? chrome : resolveThemeChrome(startupTheme);
+    localStorage.setItem(THEME_CHROME_CACHE_KEY, JSON.stringify(startupChrome));
   } catch {
     // 存储不可用（隐私 WebView）时跳过缓存，设置加载后会再应用一次。
   }

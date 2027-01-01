@@ -1,6 +1,7 @@
 import { useMemo, type ReactNode } from 'react';
 import { Puzzle } from 'lucide-react';
 import { PluginSlot } from '@/components/plugins/PluginSlot';
+import { PluginEntryIcon } from '@/components/plugins/PluginEntryIcon';
 import { usePluginEntries } from '@/components/plugins/pluginUiRuntime';
 import { formatSize } from '@/lib/sftp-helpers';
 import { decideOpen } from '@/lib/sftpFileOpen';
@@ -42,7 +43,7 @@ export function SftpPluginMenu(props: MenuProps) {
         aria-label={single ? `${single.label}，插件 · ${single.pluginName}` : '插件操作'}
         className="pressable hit-area inline-flex min-w-0 max-w-full items-center gap-1 rounded-lg bg-fill px-2.5 py-1.5 text-caption text-fg active:bg-state-mid"
       >
-        <Puzzle aria-hidden className="h-3.5 w-3.5 shrink-0 text-fg-secondary" />
+        <PluginEntryIcon entry={single} size={14} className="shrink-0 text-fg-secondary" />
         <span className="truncate">{single?.label ?? '插件操作'}</span>
       </button>
     );
@@ -85,7 +86,10 @@ export function SftpPluginMenu(props: MenuProps) {
             : 'pressable rounded-xl bg-fill px-4 py-3 text-left text-body text-fg active:bg-state-mid'}
           title={`${action.label} · ${action.pluginName}`}
         >
-          <span className="block truncate">{action.label}</span>
+          <span className="block truncate">
+            {action.contribution.icon && <PluginEntryIcon entry={action} size={14} className="mr-1.5 inline-block align-text-bottom" />}
+            {action.label}
+          </span>
           <span className="block truncate text-meta text-fg-tertiary">插件 · {action.pluginName}</span>
         </button>
       ))}

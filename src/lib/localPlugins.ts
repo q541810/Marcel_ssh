@@ -54,13 +54,26 @@ export interface PluginTool {
   op: number;
 }
 
-export type ProviderKind = 'memory' | 'webSearch' | 'webFetch' | 'imageGeneration';
-export const providerLabels: Record<ProviderKind, string> = {
+/** 这些服务可由对话组合单独选择。其余服务始终跟随本机设置。 */
+export const profileProviderLabels = {
   memory: '长期记忆',
   webSearch: '联网搜索',
   webFetch: '网页获取',
   imageGeneration: '图片生成',
+  conversationTitle: '对话标题',
+  historySummary: '历史压缩',
+  modelRouting: '模型路由',
 };
+export const providerLabels = {
+  ...profileProviderLabels,
+  historySearch: '历史搜索',
+  filePreview: '文件预览',
+  fileEdit: '文件编辑',
+  fileTransfer: '文件传输',
+  notification: '完成通知',
+  taskPolicy: '任务排序',
+};
+export type ProviderKind = keyof typeof providerLabels;
 
 export interface ServiceProvider {
   kind: ProviderKind;
@@ -79,6 +92,13 @@ export interface ProviderBinding {
 
 export const profileHookLabels = {
   agentMode: '自定义模式', agentContext: '上下文与历史压缩', workflow: '任务流程',
+  promptSections: '组装提示词',
+  historyText: '整理历史正文',
+  requestTransform: '改写模型输入',
+  replyTransform: '改写模型回复',
+  toolPlan: '调整工具调用',
+  toolResult: '处理工具结果',
+  agentDriver: '决定下一步',
 } as const;
 export type HookEvent = 'userMessage' | 'beforeModel' | 'beforeTool' | 'afterTool' | 'taskFinished' | 'conversationEnd'
   | keyof typeof profileHookLabels;
@@ -95,11 +115,19 @@ export interface AutomationSpec {
   intervalSeconds?: number;
 }
 
+export interface JobSpec {
+  id: string;
+  name: string;
+  op: number;
+}
+
 export interface Services extends ExchangeServices {
   accounts?: AccountSpec | null;
   quotaOp?: number;
+  catalog?: { op: number; models?: boolean } | null;
   modelProviders?: NamedModelProvider[];
   automations?: AutomationSpec[];
+  jobs?: JobSpec[];
   routes: ServiceRoute[];
   settings: SettingField[];
   tools?: PluginTool[];
@@ -170,6 +198,9 @@ export interface InstalledPlugin {
   revision: string;
   enabled: boolean;
   grants: string[];
+  /** 已发布的动态项也可能只有模型供应商，不含可单独开关的权限。 */
+  hasCatalog?: boolean;
+  dynamicPermissions?: string[];
   needsRegrant: boolean;
   services?: ServiceState | null;
   hasModelKey?: boolean;
@@ -214,6 +245,7 @@ export const toolPermission = (tool: PluginTool) => `tool:${tool.id}`;
 export const providerPermission = (kind: ProviderKind) => `provider:${kind}`;
 export const hookPermission = (hook: HookSpec) => `hook:${hook.event}`;
 export const automationPermission = (task: AutomationSpec) => `automation:${task.id}`;
+export const jobPermission = (job: JobSpec) => `job:${job.id}`;
 
 /** 旧包可能预留同名可选权限。只有实际声明的扩展才允许授权。 */
 export function supportsPluginFiles(services: Services) {

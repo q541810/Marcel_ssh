@@ -32,6 +32,34 @@ fn sample(code: &str, services: bool) -> Vec<u8> {
 }
 
 #[tokio::test]
+async fn catalog_summary_requires_current_revision_and_publish_grant_without_ui() {
+    let dir = tempfile::tempdir().unwrap();
+    let manager = PluginManager::new(dir.path());
+    let bytes = bundle_with("catalog.summary", "1.0.0", ECHO, |manifest| {
+        manifest["api"] = json!("^2.7");
+        manifest["permissions"]["optional"] = json!([CATALOG_PUBLISH]);
+        manifest["services"] = json!({"catalog":{"op":2}});
+    });
+    let item = install_with_grants(&manager, &bytes, vec![CATALOG_PUBLISH.into()])
+        .await
+        .unwrap();
+    let state = |revision| manager.ui_service_state(item.manifest.id.clone(), revision);
+    assert!(state(item.revision.clone()).await.is_ok());
+    let revoked = change(&manager, &item, Change::Permissions)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(matches!(
+        state(item.revision).await,
+        Err(PluginError::Conflict)
+    ));
+    assert!(matches!(
+        state(revoked.revision).await,
+        Err(PluginError::Conflict)
+    ));
+}
+
+#[tokio::test]
 async fn ui_settings_see_first_write_even_if_later_step_fails_and_reject_stale_revision() {
     let dir = tempfile::tempdir().unwrap();
     let manager = PluginManager::new(dir.path());

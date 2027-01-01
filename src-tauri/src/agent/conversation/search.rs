@@ -16,6 +16,8 @@ pub struct HistoryConversation {
 #[derive(Default, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct HistorySearch {
+    /// 同一次搜索的连续翻页共享一个临时标记。旧调用方可省略。
+    pub request_id: Option<String>,
     pub conversation_id: Option<String>,
     pub from: Option<String>,
     pub until: Option<String>,
@@ -23,7 +25,25 @@ pub struct HistorySearch {
     pub limit: Option<usize>,
 }
 
-fn chat_page_sql(word_count: usize) -> String {
+pub(super) const CHAT_SCOPE: &str = "(:host IS NULL OR c.connection_id=:host)
+         AND (:conv IS NULL OR c.id=:conv)
+         AND c.parent_conversation_id IS NULL
+         AND (:archived OR c.archived_at IS NULL)";
+pub(super) const TITLE_DATE: &str = "(:start IS NULL OR julianday(c.updated_at)>=julianday(:start))
+         AND (:end IS NULL OR julianday(c.updated_at)<julianday(:end))";
+pub(super) const CHAT_FIELDS: &str = "c.id, c.title, c.connection_id, c.updated_at, c.archived_at";
+
+pub(super) fn terms(query: &str, words: &[&str]) -> String {
+    if words.len() <= 1 {
+        query.to_ascii_lowercase()
+    } else {
+        serde_json::to_string(words)
+            .expect("strings")
+            .to_ascii_lowercase()
+    }
+}
+
+pub(super) fn chat_predicates(word_count: usize) -> (String, String) {
     // 所有输入都走绑定参数，% / _ / 路径分隔符按字面匹配。
     let matches = |column: &str| match word_count {
         0 => ":terms=''".to_owned(),
@@ -34,7 +54,6 @@ fn chat_page_sql(word_count: usize) -> String {
     };
     let title = matches("c.title");
     let body = matches("m.content");
-    let fields = "c.id, c.title, c.connection_id, c.updated_at, c.archived_at";
     let title_hit = format!("(:query!='' AND :conv IS NULL AND {title}) AS title_hit");
     let message = format!(
         "m.conversation_id=c.id
@@ -42,13 +61,14 @@ fn chat_page_sql(word_count: usize) -> String {
          AND (:end IS NULL OR julianday(m.created_at)<julianday(:end))
          AND {body}"
     );
-    let scope = "(:host IS NULL OR c.connection_id=:host)
-         AND (:conv IS NULL OR c.id=:conv)
-         AND c.parent_conversation_id IS NULL
-         AND (:archived OR c.archived_at IS NULL)";
-    let hit = "latest IS NOT NULL OR (title_hit AND
-         (:start IS NULL OR julianday(c.updated_at)>=julianday(:start)) AND
-         (:end IS NULL OR julianday(c.updated_at)<julianday(:end)))";
+    (title_hit, message)
+}
+
+fn chat_page_sql(word_count: usize) -> String {
+    let (title_hit, message) = chat_predicates(word_count);
+    let fields = CHAT_FIELDS;
+    let scope = CHAT_SCOPE;
+    let hit = format!("latest IS NOT NULL OR (title_hit AND {TITLE_DATE})");
     let order = "ORDER BY title_hit DESC, phrase DESC, coalesce(latest,c.updated_at) DESC, c.id";
 
     // 多词排序还要看历史中是否曾整句命中，不能在最新一条分词命中处停下。
@@ -145,19 +165,11 @@ impl ConversationDb {
             return Ok(vec![]);
         }
         let words: Vec<&str> = query.split_whitespace().collect();
-        let snippet_key = words.first().map(|word| snippet_lowercase(word));
-        let terms = if words.len() <= 1 {
-            query.to_ascii_lowercase()
-        } else {
-            serde_json::to_string(&words)
-                .expect("strings")
-                .to_ascii_lowercase()
-        };
+        let terms = terms(query, &words);
         let sql = chat_page_sql(words.len());
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn.prepare(&sql)?;
-        let mut snippet = conn.prepare("SELECT content FROM messages WHERE id=?1")?;
-        let mut rows = stmt.query(named_params! {
+        let rows = stmt.query(named_params! {
             ":terms": terms,
             ":query": query.to_ascii_lowercase(),
             ":conv": filter.conversation_id,
@@ -168,46 +180,51 @@ impl ConversationDb {
             ":limit": filter.limit.unwrap_or(41),
             ":offset": filter.offset,
         })?;
-        let mut results = Vec::new();
-        while let Some(row) = rows.next()? {
-            let ids: Vec<String> =
-                serde_json::from_str(row.get_ref(6)?.as_str()?).map_err(|e| {
-                    rusqlite::Error::FromSqlConversionFailure(
-                        6,
-                        rusqlite::types::Type::Text,
-                        Box::new(e),
-                    )
-                })?;
-            let matched_snippet = if let Some(id) = ids.last() {
-                snippet.query_row([id], |r| {
-                    let content = search_content(r, 0)?;
-                    Ok(match &snippet_key {
-                        Some(key) => make_match_snippet(content, key),
-                        None => content.chars().take(110).collect(),
-                    })
-                })?
-            } else {
-                String::new()
-            };
-            results.push(ConversationSearchResult {
-                conversation_id: row.get(0)?,
-                title: row.get(1)?,
-                connection_id: row.get(2)?,
-                updated_at: row
-                    .get::<_, String>(3)?
-                    .parse()
-                    .unwrap_or(chrono::DateTime::<chrono::Utc>::MIN_UTC),
-                archived_at: row.get(4)?,
-                title_matched: row.get(5)?,
-                matched_at: row.get(7)?,
-                matched_snippet,
-                match_count: ids.len() as i64,
-                snippet_index: ids.len().saturating_sub(1),
-                matched_message_ids: ids,
-            });
-        }
-        Ok(results)
+        read_hits(&conn, rows, query)
     }
+}
+
+pub(super) fn read_hits(
+    conn: &rusqlite::Connection,
+    mut rows: rusqlite::Rows<'_>,
+    query: &str,
+) -> Result<Vec<ConversationSearchResult>> {
+    let snippet_key = query.split_whitespace().next().map(snippet_lowercase);
+    let mut snippet = conn.prepare("SELECT content FROM messages WHERE id=?1")?;
+    let mut results = Vec::new();
+    while let Some(row) = rows.next()? {
+        let ids: Vec<String> = serde_json::from_str(row.get_ref(6)?.as_str()?).map_err(|e| {
+            rusqlite::Error::FromSqlConversionFailure(6, rusqlite::types::Type::Text, Box::new(e))
+        })?;
+        let matched_snippet = if let Some(id) = ids.last() {
+            snippet.query_row([id], |r| {
+                let content = search_content(r, 0)?;
+                Ok(match &snippet_key {
+                    Some(key) => make_match_snippet(content, key),
+                    None => content.chars().take(110).collect(),
+                })
+            })?
+        } else {
+            String::new()
+        };
+        results.push(ConversationSearchResult {
+            conversation_id: row.get(0)?,
+            title: row.get(1)?,
+            connection_id: row.get(2)?,
+            updated_at: row
+                .get::<_, String>(3)?
+                .parse()
+                .unwrap_or(chrono::DateTime::<chrono::Utc>::MIN_UTC),
+            archived_at: row.get(4)?,
+            title_matched: row.get(5)?,
+            matched_at: row.get(7)?,
+            matched_snippet,
+            match_count: ids.len() as i64,
+            snippet_index: ids.len().saturating_sub(1),
+            matched_message_ids: ids,
+        });
+    }
+    Ok(results)
 }
 
 #[cfg(test)]

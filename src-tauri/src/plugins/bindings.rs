@@ -147,8 +147,7 @@ pub(super) fn binding(
                 && digest.as_ref() == Some(&item.digest)
                 && item.provider_authorized(kind)
         };
-        // Agent 的工具、钩子和服务已经在同一读事务中加载。没有这一步复用时，
-        // 一个提供四类服务的插件会被另外解析四次，设置与账号也会反复读取。
+        // 快照复用同一读事务中的插件状态，单项查询只加载目标插件。
         let valid = match snapshot {
             Some(items) => items.iter().any(matches),
             None => registry::current(db, id)?.as_ref().is_some_and(matches),
@@ -161,9 +160,25 @@ pub(super) fn binding(
 }
 
 pub(super) fn all(db: &Connection, snapshot: Option<&[Installed]>) -> Result<Vec<ProviderBinding>> {
+    // 设置页可能为多项服务选择同一插件，只解析一次清单、设置和账号。
+    let mut loaded = Vec::new();
+    let items = if let Some(items) = snapshot {
+        items
+    } else {
+        let mut stmt = db.prepare(
+            "SELECT DISTINCT plugin_id FROM plugin_provider_bindings
+             WHERE plugin_id IS NOT NULL AND revision IS NOT NULL",
+        )?;
+        for id in stmt.query_map([], |row| row.get::<_, String>(0))? {
+            if let Some(item) = registry::current(db, &id?)? {
+                loaded.push(item);
+            }
+        }
+        &loaded
+    };
     ProviderKind::ALL
         .into_iter()
-        .map(|kind| binding(db, kind, snapshot))
+        .map(|kind| binding(db, kind, Some(items)))
         .collect()
 }
 
@@ -358,6 +373,37 @@ impl PluginManager {
         self.registry.with_db(|db| {
             let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
             check_builtin(&tx, binding)?;
+            ticket.before_commit()?;
+            let result = commit();
+            tx.commit()?;
+            Ok(result)
+        })
+    }
+
+    /// 插件结果落入其他本机库前，在同一写锁下复核服务、会话组合、修订和授权。
+    /// 与 commit_builtin 一样，闭包只做短同步写入，不得调用插件或等待网络。
+    pub(crate) fn commit_provider<T>(
+        &self,
+        binding: &ProviderBinding,
+        commit: impl FnOnce() -> T,
+    ) -> Result<T> {
+        let target = binding.target()?;
+        let mut ticket = self.selection_ticket(binding.kind, &binding.selection)?;
+        self.registry.with_db(|db| {
+            let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let item = registry::active_services(&tx, &target.id, &target.revision)?;
+            if !item.provider_authorized(binding.kind) {
+                return Err(PluginError::Conflict);
+            }
+            super::extensions::Authority {
+                registry: self.registry.clone(),
+                target,
+                kind: Some(binding.kind),
+                chain: None,
+                memory: None,
+                job_attempt: None,
+            }
+            .check(&tx)?;
             ticket.before_commit()?;
             let result = commit();
             tx.commit()?;

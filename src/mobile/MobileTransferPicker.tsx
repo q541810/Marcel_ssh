@@ -9,6 +9,7 @@ import {
   Terminal,
 } from 'lucide-react';
 import type { SftpFileEntry } from '@/lib/types';
+import type { FileTransferPlan } from '@/lib/pluginFileServices';
 import { isFilePeer, linuxShortcuts } from './filesUi';
 import type { LinuxEnvironment } from '@/lib/tauri';
 import { useConnectionStore } from '@/stores/connectionStore';
@@ -28,6 +29,7 @@ export interface PendingTransfer {
   sessionId: string;
   dir: string;
   download?: SftpFileEntry;
+  plan?: FileTransferPlan;
   browse?: boolean;
 }
 
@@ -234,7 +236,7 @@ export default function MobileTransferPicker({
             onClose={() => setLocation(undefined)}
             onPick={onPick}
             {...(download
-              ? { mode: 'save' as const, defaultName: download.name }
+              ? { mode: 'save' as const, defaultName: request.plan?.name ?? download.name }
               : { mode: 'open' as const, copyTo: `${title} · ${dir}` })}
           />
         ))}

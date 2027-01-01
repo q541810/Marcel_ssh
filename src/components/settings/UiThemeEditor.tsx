@@ -1,4 +1,6 @@
 import { MonoThemePair } from "@/components/layout/MonoTheme";
+import { choosePluginTheme, usePluginTheme } from "@/stores/pluginTheme";
+import { PluginThemeChooser } from "./PluginThemeChooser";
 import { ChevronDown } from "lucide-react";
 import { useEffect, useState } from "react";
 import type {
@@ -139,11 +141,12 @@ export function UiThemeEditor({
 }) {
   // 分区编辑器默认收起：预设一键换色是主路径，逐分区调整属于「自定义」。
   // 带着自定义主题进来时直接展开，与当前状态一致。
+  const plugin = usePluginTheme();
   const [customOpen, setCustomOpen] = useState(
-    value.presetId === CUSTOM_PRESET_ID,
+    !plugin && value.presetId === CUSTOM_PRESET_ID,
   );
-  const [showOther, setShowOther] = useState(() => !getMonoPreset(value.presetId));
-  const isCustom = value.presetId === CUSTOM_PRESET_ID;
+  const [showOther, setShowOther] = useState(() => !plugin && !getMonoPreset(value.presetId));
+  const isCustom = !plugin && value.presetId === CUSTOM_PRESET_ID;
 
   const setZone = (id: UiThemeZoneId, hex: string) => {
     const zones: UiThemeZones = { ...value.zones, [id]: hex };
@@ -158,6 +161,7 @@ export function UiThemeEditor({
   const selectPreset = (presetId: string) => {
     const preset = UI_THEME_PRESETS.find((p) => p.id === presetId);
     if (!preset) return;
+    if (plugin) choosePluginTheme();
     setCustomOpen(false);
     setShowOther(!getMonoPreset(preset.id));
     onChange(
@@ -174,6 +178,7 @@ export function UiThemeEditor({
   return (
     <div className="flex flex-col gap-4">
       <MonoThemePair value={value.presetId} selectPreset={selectPreset} />
+      <PluginThemeChooser />
       <button
         type="button"
         className="mono-more focus-ring"
@@ -233,9 +238,14 @@ export function UiThemeEditor({
           )}
           <button
             type="button"
-            onClick={() => setCustomOpen((v) => !v)}
+            onClick={() => {
+              if (plugin) {
+                choosePluginTheme();
+                setCustomOpen(true);
+              } else setCustomOpen((v) => !v);
+            }}
             className={`flex items-center gap-3 rounded-xl border px-3 py-3 text-left transition-colors ${
-              isCustom || customOpen
+              isCustom || (!plugin && customOpen)
                 ? "border-indigo-500 bg-indigo-500/10"
                 : "border-edge-subtle bg-surface hover:bg-state-soft active:bg-state-soft"
             }`}
@@ -244,7 +254,7 @@ export function UiThemeEditor({
             <span className="min-w-0">
               <span
                 className={`block truncate text-body ${
-                  isCustom || customOpen
+                  isCustom || (!plugin && customOpen)
                     ? "font-medium text-indigo-200"
                     : "text-fg"
                 }`}
@@ -252,14 +262,14 @@ export function UiThemeEditor({
                 自定义
               </span>
               <span className="block text-caption text-fg-tertiary">
-                {customOpen ? "收起分区" : "逐分区调整颜色"}
+                {plugin ? "恢复原配色后调整" : customOpen ? "收起分区" : "逐分区调整颜色"}
               </span>
             </span>
           </button>
         </div>
       )}
 
-      {showOther && customOpen && (
+      {showOther && customOpen && !plugin && (
         <>
           {/* 分区编辑：中性色，按用途分「填充 / 悬停与按下 / 边框 / 文字」 */}
           <div className="rounded-xl border border-edge-subtle bg-surface/50 p-3">

@@ -395,7 +395,9 @@ export function PluginServices({ plugin, open, busy, Picker, onConfigure, onLogi
   if (!spec || !state || !canConfigureServices(plugin)) return null;
   return (
     <>
-      <p className="text-meta text-fg-secondary">更改会中断正在使用此插件的请求。</p>
+      <p className="text-meta text-fg-secondary">
+        更改会中断正在使用此插件的请求。{!!spec.jobs?.length && '原有长任务和进度也会被清除。'}
+      </p>
       {spec.accounts && (
         <Accounts
           key={plugin.revision}

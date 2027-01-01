@@ -1,6 +1,6 @@
 import type { StateCreator } from 'zustand';
-import { agentSearchConversations } from '@/lib/tauri';
-import { getErrorMessage } from '@/lib/errors';
+import { agentCancelConversationSearch, agentSearchConversations } from '@/lib/tauri';
+import { getErrorMessage, parseAppError } from '@/lib/errors';
 import type { ConversationHistoryStore } from './conversationHistoryManager';
 
 export interface HistoryFilter {
@@ -48,9 +48,15 @@ export const createHistorySearch: (
 ) => HistorySearchState & Actions = (set, get) => {
   let timer: ReturnType<typeof setTimeout> | undefined;
   let revision = 0;
+  let requestId: string | undefined;
   function invalidate() {
     clearTimeout(timer);
     revision++;
+    if (requestId) {
+      // 即使取消消息送达时旧页已经返回，revision 也会拦住它。
+      void agentCancelConversationSearch(requestId).catch(() => {});
+      requestId = undefined;
+    }
     get().clearSelectedConversation();
     set({ searchResults: [], searchError: null, moreResults: false, loadingSearch: false });
   }
@@ -64,7 +70,10 @@ export const createHistorySearch: (
       if (filter.from && filter.through && filter.from > filter.through) {
         throw new Error('结束日期不能早于开始日期');
       }
+      // 同一次搜索翻页沿用宿主排名。旧 Android WebView 可能没有 randomUUID。
+      requestId ??= globalThis.crypto?.randomUUID?.() ?? `history-${Date.now()}-${token}`;
       const page = await agentSearchConversations(query, filter.connectionId, showArchived, {
+        requestId,
         conversationId: filter.conversationId,
         from: boundary(filter.from),
         until: boundary(filter.through, true),
@@ -74,14 +83,19 @@ export const createHistorySearch: (
       if (revision !== token) return;
       const rows = new Map(previous.map((r) => [r.conversationId, r]));
       for (const item of page.slice(0, PAGE)) rows.set(item.conversationId, item);
+      const moreResults = page.length > PAGE && rows.size > previous.length;
+      if (!moreResults) requestId = undefined;
       set({
         searchResults: [...rows.values()],
-        moreResults: page.length > PAGE && rows.size > previous.length,
+        moreResults,
         loadingSearch: false,
       });
       if (filter.conversationId && page.length) await get().openSearchResult(page[0]);
     } catch (error) {
-      if (revision === token) set({ loadingSearch: false, searchError: getErrorMessage(error) });
+      if (revision !== token) return;
+      // 插件或候选已经变化。丢掉原排名，让「重试」明确开启一次新搜索。
+      if (parseAppError(error).kind === 'PluginConflict') invalidate();
+      set({ loadingSearch: false, searchError: getErrorMessage(error) });
     }
   }
 

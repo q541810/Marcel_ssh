@@ -756,7 +756,7 @@ export async function agentSearchConversations(
   keyword: string,
   connectionId?: string,
   includeArchived?: boolean,
-  options?: { conversationId?: string; from?: string; until?: string; offset?: number; limit?: number },
+  options?: { requestId?: string; conversationId?: string; from?: string; until?: string; offset?: number; limit?: number },
 ): Promise<ConversationSearchResult[]> {
   return invoke<ConversationSearchResult[]>("agent_search_conversations", {
     keyword,
@@ -764,6 +764,10 @@ export async function agentSearchConversations(
     includeArchived: includeArchived ?? false,
     options,
   });
+}
+
+export function agentCancelConversationSearch(requestId: string): Promise<boolean> {
+  return invoke<boolean>("agent_cancel_conversation_search", { requestId });
 }
 
 export async function agentLoadConversation(

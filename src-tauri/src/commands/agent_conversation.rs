@@ -1155,27 +1155,31 @@ pub async fn agent_list_conversations_by_connection(
         .map_err(|e| AppError::Agent(format!("加载会话预览失败：{e}")))
 }
 
-/// 本地标题和正文检索。查询参数只用于本次查找，不记录搜索内容。
+/// 两端历史页共用本机选择，按本次范围搜索。宿主不记录查询内容。
 #[tauri::command]
 pub async fn agent_search_conversations(
     state: State<'_, AppState>,
+    manager: State<'_, crate::plugins::PluginManager>,
     keyword: String,
     connection_id: Option<String>,
     include_archived: Option<bool>,
     options: Option<HistorySearch>,
 ) -> Result<Vec<ConversationSearchResult>, AppError> {
-    let db = state.conversation_db.clone();
-    tauri::async_runtime::spawn_blocking(move || {
-        db.search_chat_page(
-            &keyword,
-            connection_id.as_deref(),
+    state
+        .conversation_db
+        .search_chat_history(
+            &manager,
+            keyword,
+            connection_id,
             include_archived.unwrap_or(false),
-            &options.unwrap_or_default(),
+            options.unwrap_or_default(),
         )
-    })
-    .await
-    .map_err(|e| AppError::Agent(format!("搜索任务失败：{e}")))?
-    .map_err(|e| AppError::Agent(format!("搜索聊天记录失败：{e}")))
+        .await
+}
+
+#[tauri::command]
+pub fn agent_cancel_conversation_search(state: State<'_, AppState>, request_id: String) -> bool {
+    state.conversation_db.cancel_chat_search(&request_id)
 }
 
 /// 彻底删除某连接名下的全部对话（含归档、子对话、图片），并清掉内存里的模型记忆和记忆附属数据。

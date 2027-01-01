@@ -1,9 +1,12 @@
 use super::*;
 use crate::plugins::package::HOST_INFO;
 use serde_json::json;
-use std::cell::Cell;
+use std::sync::{
+    atomic::{AtomicUsize, Ordering},
+    Arc,
+};
 
-fn manifest() -> Manifest {
+pub(super) fn manifest() -> Manifest {
     serde_json::from_value(json!({
         "formatVersion": 1,
         "id": "sample.abi",
@@ -32,7 +35,7 @@ fn wasm(imports: &str, body: &str) -> Vec<u8> {
 }
 
 fn guest(body: &str) -> Guest {
-    Guest::load(&wasm("", body), &manifest(), &[], &|| false).unwrap()
+    Guest::load(&wasm("", body), &manifest(), &[], || false).unwrap()
 }
 
 #[test]
@@ -41,11 +44,11 @@ fn can_move_to_a_worker_and_round_trip_text_across_memory_growth() {
     send::<Guest>();
     let mut g = guest("i32.const 1 memory.grow drop local.get 1");
     for input in ["正常🚀\0换行\n", "ERR:这也是正常文本", "", &"a".repeat(128)] {
-        assert_eq!(g.call(1, input, &|| false).unwrap(), input);
+        assert_eq!(g.call(1, input, || false).unwrap(), input);
     }
     assert_eq!(g.memory_bytes(), 5 * 65536);
     assert!(matches!(
-        g.call(1, &"中".repeat(43), &|| false),
+        g.call(1, &"中".repeat(43), || false),
         Err(PluginError::Limit(_))
     ));
 }
@@ -53,8 +56,8 @@ fn can_move_to_a_worker_and_round_trip_text_across_memory_growth() {
 #[test]
 fn does_not_leave_the_previous_exchange_in_the_buffer() {
     let mut g = guest("i32.const 6");
-    assert_eq!(g.call(1, "abcd123456", &|| false).unwrap(), "abcd12");
-    assert_eq!(g.call(1, "e", &|| false).unwrap(), "e\0\0\0\0\0");
+    assert_eq!(g.call(1, "abcd123456", || false).unwrap(), "abcd12");
+    assert_eq!(g.call(1, "e", || false).unwrap(), "e\0\0\0\0\0");
 }
 
 #[test]
@@ -126,11 +129,11 @@ fn host_information_needs_a_declaration_and_a_device_grant() {
     let grants = [HOST_INFO.to_owned()];
     m.permissions.optional = grants.to_vec();
     validate(&code, &m).unwrap();
-    let mut denied = Guest::load(&code, &m, &[], &|| false).unwrap();
-    let mut granted = Guest::load(&code, &m, &grants, &|| false).unwrap();
-    assert_eq!(denied.call(128, "", &|| false).unwrap(), "-1");
-    assert_eq!(granted.call(1, "", &|| false).unwrap(), "-2");
-    let info = granted.call(128, "", &|| false).unwrap();
+    let mut denied = Guest::load(&code, &m, &[], || false).unwrap();
+    let mut granted = Guest::load(&code, &m, &grants, || false).unwrap();
+    assert_eq!(denied.call(128, "", || false).unwrap(), "-1");
+    assert_eq!(granted.call(1, "", || false).unwrap(), "-2");
+    let info = granted.call(128, "", || false).unwrap();
     assert_eq!(
         serde_json::from_str::<serde_json::Value>(&info).unwrap(),
         json!({
@@ -140,12 +143,12 @@ fn host_information_needs_a_declaration_and_a_device_grant() {
             "api": crate::plugins::package::API_VERSION,
         })
     );
-    assert_eq!(denied.call(128, "", &|| false).unwrap(), "-1");
+    assert_eq!(denied.call(128, "", || false).unwrap(), "-1");
 
     m.permissions.required = std::mem::take(&mut m.permissions.optional);
     validate(&code, &m).unwrap();
     assert!(matches!(
-        Guest::load(&code, &m, &[], &|| false),
+        Guest::load(&code, &m, &[], || false),
         Err(PluginError::Denied(_))
     ));
 }
@@ -160,10 +163,10 @@ fn wasi_keeps_environment_empty_and_rejects_overflowing_access() {
         (import "wasi_snapshot_preview1" "random_get" (func $random (param i32 i32) (result i32)))
         (import "wasi_snapshot_preview1" "proc_exit" (func $exit (param i32)))
     "#;
-    let load = |body: &str| Guest::load(&wasm(imports, body), &manifest(), &[], &|| false).unwrap();
+    let load = |body: &str| Guest::load(&wasm(imports, body), &manifest(), &[], || false).unwrap();
     let mut g = load("i32.const 0 i32.const 4 call $args drop i32.const 8 i32.const 12 call $env drop i32.const 16");
     assert_eq!(
-        g.call(1, "1234567890abcdef", &|| false).unwrap(),
+        g.call(1, "1234567890abcdef", || false).unwrap(),
         "\0".repeat(16)
     );
     for body in [
@@ -173,7 +176,7 @@ fn wasi_keeps_environment_empty_and_rejects_overflowing_access() {
         "i32.const 2 i32.const 0 i32.const 1 i32.const 0 call $write",
         "i32.const 0 call $exit i32.const 0",
     ] {
-        assert!(load(body).call(1, "12345678", &|| false).is_err());
+        assert!(load(body).call(1, "12345678", || false).is_err());
     }
 }
 
@@ -187,7 +190,7 @@ fn validates_without_running_and_checks_pointer_after_initialization() {
         ))
         .unwrap();
         validate(&code, &manifest()).unwrap();
-        assert!(Guest::load(&code, &manifest(), &[], &|| false).is_err());
+        assert!(Guest::load(&code, &manifest(), &[], || false).is_err());
     }
 }
 
@@ -201,17 +204,17 @@ fn broken_guests_do_not_poison_another_instance() {
         "i32.const 0 i32.const 255 i32.store8 i32.const 1",
         "i32.const 65536 i32.load",
     ] {
-        assert!(guest(body).call(1, "本地", &|| false).is_err());
-        assert_eq!(good.call(1, "继续", &|| false).unwrap(), "继续");
+        assert!(guest(body).call(1, "本地", || false).is_err());
+        assert_eq!(good.call(1, "继续", || false).unwrap(), "继续");
     }
 }
 
 #[test]
 fn recursive_guest_stops_at_the_interpreter_stack_limit() {
     let module = wasm("(func $f call $f)", "call $f i32.const 0");
-    let mut g = Guest::load(&module, &manifest(), &[], &|| false).unwrap();
+    let mut g = Guest::load(&module, &manifest(), &[], || false).unwrap();
     assert!(matches!(
-        g.call(1, "", &|| false),
+        g.call(1, "", || false),
         Err(PluginError::Limit(_))
     ));
 }
@@ -238,7 +241,7 @@ fn bounds_compiler_allocations_before_translating_function_bodies() {
 fn a_large_growth_can_resume_when_one_slice_runs_out_of_fuel() {
     // 增长 511 页需 523264 燃料，超过单段但在 32 MiB 内。
     let mut g = guest("i32.const 511 memory.grow drop local.get 1");
-    assert_eq!(g.call(1, "通过", &|| false).unwrap(), "通过");
+    assert_eq!(g.call(1, "通过", || false).unwrap(), "通过");
     assert_eq!(g.memory_bytes(), 32 * 1024 * 1024);
 }
 
@@ -248,7 +251,7 @@ fn messages_suppress_untrusted_import_names_and_guest_text() {
     let err = validate(&code, &manifest()).unwrap_err();
     assert!(!format!("{err:?}").contains("机密"));
     let err = guest("unreachable")
-        .call(1, "敏感正文", &|| false)
+        .call(1, "敏感正文", || false)
         .unwrap_err();
     assert!(!format!("{err:?}").contains("敏感正文"));
 }
@@ -268,9 +271,9 @@ fn caps_declared_and_growing_memory_and_function_tables() {
             "ref.null func i32.const 65536 table.grow drop i32.const 0",
         ),
     ] {
-        let mut g = Guest::load(&wasm(declaration, body), &manifest(), &[], &|| false).unwrap();
+        let mut g = Guest::load(&wasm(declaration, body), &manifest(), &[], || false).unwrap();
         assert!(matches!(
-            g.call(1, "", &|| false),
+            g.call(1, "", || false),
             Err(PluginError::Limit(_))
         ));
     }
@@ -292,13 +295,10 @@ fn every_guest_entry_is_interruptible_even_when_it_never_returns() {
             code("run")
         ))
         .unwrap();
-        let checks = Cell::new(0);
-        let cancel = || {
-            checks.set(checks.get() + 1);
-            checks.get() > 10
-        };
-        let result = Guest::load(&module, &manifest(), &[], &cancel)
-            .and_then(|mut g| g.call(1, "", &cancel));
+        let checks = Arc::new(AtomicUsize::new(0));
+        let cancel = move || checks.fetch_add(1, Ordering::Relaxed) >= 10;
+        let result = Guest::load(&module, &manifest(), &[], cancel.clone())
+            .and_then(|mut g| g.call(1, "", cancel));
         assert!(
             matches!(result, Err(PluginError::Cancelled)),
             "{entry} {result:?}"
@@ -308,7 +308,9 @@ fn every_guest_entry_is_interruptible_even_when_it_never_returns() {
 
 #[test]
 fn time_limit_stops_a_guest_even_without_manual_cancellation() {
-    let mut g = guest("(loop br 0) i32.const 0");
+    let Guest(Instance::Wasm(mut g)) = guest("(loop br 0) i32.const 0") else {
+        unreachable!()
+    };
     let deadline = Instant::now() + Duration::from_millis(10);
     assert!(matches!(
         execute(&mut g.store, g.run, (1, 0), &|| false, deadline),

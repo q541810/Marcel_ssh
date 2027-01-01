@@ -25,6 +25,79 @@ fn read(json: &Value) -> Result<Manifest> {
 }
 
 #[test]
+fn layout_slots_require_27_even_with_broad_api_and_are_platform_specific() {
+    for slot in [
+        "agent.composer",
+        "agent.timeline",
+        "app.header",
+        "app.sidebar.body",
+        "app.workspace.body",
+        "app.panel.right",
+        "app.panel.bottom",
+        "settings.category",
+    ] {
+        let mut v = bundle();
+        v["api"] = json!("^2");
+        let content = !slot.starts_with("app.panel.") && slot != "settings.category";
+        let mut entry = json!({"id":"panel","slot":slot,"label":"界面"});
+        if content {
+            entry["mode"] = json!("wrap");
+            entry["inline"] = json!({"kind":"content"});
+        } else {
+            entry["view"] = json!({"kind":"text","text":"列表"});
+        }
+        v["ui"][0] = entry;
+        let mut m = read(&v).unwrap_or_else(|e| panic!("{slot} {e}"));
+        m.platforms = vec!["windows".into(), "android".into()];
+        let releases = [Release {
+            manifest: &m,
+            withdrawn: false,
+        }];
+        for platform in ["windows", "android"] {
+            let current = Device {
+                platform,
+                ..Device::CURRENT
+            };
+            let old = Device {
+                api: "2.6.99",
+                ..current
+            };
+            assert_eq!(
+                old.select_compatible(&m.id, &releases, None),
+                None,
+                "{slot}"
+            );
+            assert_eq!(current.select_compatible(&m.id, &releases, None), Some(0));
+            let mut one = m.clone();
+            one.ui[0].platforms = Some(vec![platform.to_owned()]);
+            one.check_for(current).unwrap();
+            let other = Device {
+                platform: if platform == "android" {
+                    "windows"
+                } else {
+                    "android"
+                },
+                ..current
+            };
+            assert!(matches!(
+                one.check_for(other),
+                Err(PluginError::Incompatible(_))
+            ));
+        }
+        if content {
+            v["ui"][0]["mode"] = json!("replace");
+            assert!(read(&v).is_err());
+            v["ui"][0]["inline"] = json!({"kind":"text","text":"替换"});
+            read(&v).unwrap();
+            v["ui"][0]["mode"] = json!("add");
+        } else {
+            v["ui"][0]["presentation"] = json!("float");
+        }
+        assert!(read(&v).is_err(), "{slot}");
+    }
+}
+
+#[test]
 fn new_slots_and_file_or_terminal_operations_require_26_on_both_platforms() {
     for (slot, operation) in [
         ("app.workspace.tab", None),

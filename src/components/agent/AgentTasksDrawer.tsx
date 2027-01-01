@@ -8,7 +8,8 @@ import { useConnectionStore } from '@/stores/connectionStore';
 import { usePrivacyMode } from '@/hooks/usePrivacyMode';
 import { useConversationStore } from '@/stores/conversationStore';
 import { sessionConversationBindingManager } from '@/stores/sessionConversationBindingManager';
-import { getTaskVisualStatus, getListedTasks } from '@/stores/agentStatusSelectors';
+import { getTaskVisualStatus } from '@/stores/agentStatusSelectors';
+import { useTaskCenterOrder } from './useTaskCenterOrder';
 import { AgentStatusIndicator } from './AgentStatusIndicator';
 import { useAnimatedPresence } from '@/hooks/useAnimatedPresence';
 import {
@@ -60,10 +61,9 @@ export const AgentTasksDrawer: React.FC<AgentTasksDrawerProps> = ({ open, onClos
     }
   }, [open, activeTab, jobs, markInterruptedJobsRead]);
 
+  const { runningTasks, jobList, orderBar } = useTaskCenterOrder(open, activeTab, tasks, jobs, presence.mounted);
   if (!presence.mounted) return null;
 
-  const runningTasks = getListedTasks(tasks);
-  const jobList = Object.values(jobs).sort((a, b) => b.startedAtMillis - a.startedAtMillis);
   const runningJobs = jobList.filter((j) => j.status === 'running');
 
   // 会话标签与跳转守卫：两端（移动端 MobileActiveAgentsSheet）共用
@@ -152,6 +152,7 @@ export const AgentTasksDrawer: React.FC<AgentTasksDrawerProps> = ({ open, onClos
           </button>
         </div>
 
+        {orderBar}
         {/* Content Area */}
         <div className="flex-1 overflow-y-auto p-3 space-y-2.5">
           {activeTab === 'agents' ? (

@@ -3312,8 +3312,12 @@ async fn scripted_plan_compaction_omits_only_restored_snapshot_and_keeps_boundar
     let (_tx, mut rx) = watch::channel(false);
     let run = compact_if_needed(
         &mut messages,
-        &manager,
-        None,
+        &crate::agent::history_services::Summary::Builtin {
+            manager: &manager,
+            images: None,
+            selection: None,
+            persister: None,
+        },
         &crate::agent::context::meter::ToolSchema::default(),
         PRESSURE_WINDOW,
         None,

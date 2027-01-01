@@ -1,8 +1,10 @@
-import { useState, useEffect, useCallback } from 'react';
+import { useState, useCallback } from 'react';
 import { createPortal } from 'react-dom';
 import type { EditorState } from '@codemirror/state';
 import { formatSize } from '@/lib/sftp-helpers';
 import { useSftpFileEditor, type SftpFileEditorProps } from '@/hooks/useSftpFileEditor';
+import { useEscapeLayer } from '@/hooks/useEscapeLayer';
+import { FileEditorServices } from './FileEditorServices';
 
 export default function FileEditorModal(props: SftpFileEditorProps) {
   if (!props.open) return null;
@@ -14,18 +16,12 @@ function DesktopEditor(props: SftpFileEditorProps) {
   const [lineCount, setLineCount] = useState(0);
   const updateLineCount = useCallback((state: EditorState) => setLineCount(state.doc.lines), []);
   const {
-    containerRef: editorContainerRef, loading, saving, dirty, error, setError,
+    containerRef: editorContainerRef, viewRef, loading, saving, dirty, error, setError,
     closing, onAnimationEnd: onExitAnimationEnd, handleClose, closeConfirmOpen, setCloseConfirmOpen,
     handleSave, saveAndClose, discardAndClose, overwriteConfirmOpen, cancelOverwrite, confirmOverwrite,
   } = useSftpFileEditor(props, 'desktop', updateLineCount);
 
-  useEffect(() => {
-    const handleKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') handleClose();
-    };
-    document.addEventListener('keydown', handleKeyDown);
-    return () => document.removeEventListener('keydown', handleKeyDown);
-  }, [handleClose]);
+  useEscapeLayer(!closing, handleClose);
 
   return createPortal(
     <div className="fixed inset-0 z-50 flex items-center justify-center">
@@ -73,6 +69,9 @@ function DesktopEditor(props: SftpFileEditorProps) {
           {dirty && <span className="text-meta text-amber-400 ml-auto">未保存</span>}
         </div>
 
+        <FileEditorServices sessionId={props.sessionId} fileName={props.fileName}
+          viewRef={viewRef} mobile={false}
+          active={props.visible !== false && !loading && !saving && !closing && !closeConfirmOpen && !overwriteConfirmOpen} />
         {error && (
           <div className="flex items-center justify-between px-3 py-2 bg-red-500/10 border-b border-red-500/20 text-meta text-red-300 flex-shrink-0">
             <span>{error}</span>

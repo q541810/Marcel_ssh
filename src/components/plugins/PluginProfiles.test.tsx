@@ -116,10 +116,42 @@ async function pick(label: string, text: string) {
 }
 
 describe.each([false, true])('会话插件组合 手机=%s', (mobile) => {
+  it('只列已勾选且授权的对话服务，移除成员不代替用户切回内置', async () => {
+    const mixed = structuredClone(installed);
+    mixed.manifest.services!.providers = [
+      { kind: 'conversationTitle', op: 5 }, { kind: 'historySummary', op: 6 },
+      { kind: 'modelRouting', op: 7 }, { kind: 'filePreview', op: 8 },
+    ];
+    mixed.grants = ['provider:conversationTitle', 'provider:modelRouting', 'provider:filePreview'];
+    const global = accountPlugin('example.global', '设备服务');
+    global.manifest.services!.providers = [
+      { kind: 'notification', op: 5 }, { kind: 'historySearch', op: 6 }, { kind: 'historySummary', op: 7 },
+    ];
+    global.grants = ['provider:historySearch', 'provider:notification'];
+    plugins = [mixed, global];
+    await open(mobile);
+    await click('编辑组合 日常');
+    expect(document.querySelector('[aria-label="设备服务 · example.global"]')).toBeNull();
+    expect(document.body.textContent).not.toContain('文件预览');
+    expect(document.body.textContent).not.toContain('历史压缩');
+    expect(document.body.textContent).toContain('模型路由');
+    expect(document.body.textContent).not.toContain('长期记忆');
+    await pick('对话标题', member.name);
+    expect(document.body.textContent).toContain('首条用户消息中可核对的正文');
+    await click('外部记忆 · example.memory');
+    expect(document.body.textContent).toContain('原选择不可用');
+    expect(button('保存组合').disabled).toBe(true);
+    await pick('对话标题', '内置服务');
+    expect(document.body.textContent).not.toContain('服务提供方');
+    expect(button('保存组合').disabled).toBe(false);
+    expect(write).not.toHaveBeenCalled();
+  });
+
   it('新建组合明确选择插件、服务和模型，先保存再应用，只改变此对话', async () => {
     profiles = { ...profiles, profiles: [] };
     await open(mobile);
     await click('新建组合');
+    expect(document.body.textContent).not.toContain('服务提供方');
     const input = document.querySelector<HTMLInputElement>('input[placeholder]')!;
     act(() => {
       Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(input, ' 日常 ');
@@ -131,6 +163,9 @@ describe.each([false, true])('会话插件组合 手机=%s', (mobile) => {
     const providers = saved.providers.map(({ kind }) => ({
       kind, pluginId: kind === 'memory' ? member.id : null,
     }));
+    expect(providers.map(({ kind }) => kind)).toEqual([
+      'memory', 'webSearch', 'webFetch', 'imageGeneration', 'conversationTitle', 'historySummary', 'modelRouting',
+    ]);
     const first = { ...profiles, profiles: [{ ...saved, providers }] };
     write.mockResolvedValueOnce(first);
     await click('保存组合');

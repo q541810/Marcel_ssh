@@ -1,9 +1,10 @@
-import { useEffect, useLayoutEffect, useRef } from 'react';
+import { useEffect, useLayoutEffect, useRef, type ReactNode } from 'react';
 import { createPortal } from 'react-dom';
 import { MENU_EDGE_GAP, useMenuViewportFit } from '@/hooks/useMenuViewportFit';
 
 export interface ContextMenuItem {
   label: string;
+  icon?: ReactNode;
   /** 标题下面一行说明（可选）：两项只差范围时，用一句话讲清各自复制什么。 */
   description?: string;
   onClick: () => void;
@@ -103,6 +104,7 @@ export default function ContextMenu({ x, y, anchor = 'below', items, onClose, ta
               item.variant === 'danger' ? 'text-red-400' : 'text-fg'
             }`}
           >
+            {item.icon && <span aria-hidden className="mr-1.5 inline-block align-text-bottom">{item.icon}</span>}
             {item.label}
             {item.description && (
               <span className="block text-meta text-fg-tertiary">{item.description}</span>

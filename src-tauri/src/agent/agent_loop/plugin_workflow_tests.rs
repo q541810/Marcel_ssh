@@ -21,13 +21,36 @@ enum Case {
     DelegateAndContinue,
     RetryVeto,
     Revoke,
+    DriverFinish,
+    DriverModel,
+    DriverTool,
+    DriverReject,
+    DriverRole,
+    DriverRestricted,
+    DriverConflict,
+    DriverBlocked,
+    DriverCommand,
 }
 
 use Case::*;
 
 async fn fixture(plugins: &PluginManager, id: &str, case: Case, revision: usize) -> Installed {
     let first = match case {
-        Unselected | Notice | Finish => json!({"finish":FINISH}),
+        Unselected | Notice | Finish | DriverFinish => json!({"finish":FINISH}),
+        DriverModel => json!({"model":true}),
+        DriverCommand => {
+            json!({"tool":{"name":"bash","arguments":{"command":"echo driver-test","description":"测试命令"}}})
+        }
+        DriverBlocked => json!({"tool":{"name":"render_html","arguments":{
+            "title":"状态","fragment":"<p>仅在工具获准后显示</p>"
+        }}}),
+        DriverTool | DriverReject | DriverRestricted | DriverConflict => {
+            json!({"tool":{"name":"job_list","arguments":{"status":"running"}}})
+        }
+        DriverRole => json!({"subtask":{
+            "description":"查目录","prompt":PROMPT_CHILD,
+            "role":{"name":"目录审阅员","instructions":"仅列目录","tools":["list_directory"]}
+        }}),
         Resume | Stop | Revoke | Conflict => json!({"pause":"需要人工核对"}),
         Reject | Restricted | Unbound | Delegate | DelegateAndContinue => {
             json!({"subtask":{"description":"查目录","prompt":PROMPT_CHILD}})
@@ -38,6 +61,7 @@ async fn fixture(plugins: &PluginManager, id: &str, case: Case, revision: usize)
     let (needle, next) = match case {
         RetryVeto => (*b":\"retry\"", json!({"retry":false})),
         DelegateAndContinue => (*b"round\":2", json!({})),
+        DriverBlocked | DriverCommand => (*b"round\":2", first.clone()),
         _ => (*b"round\":2", json!({"finish":FINISH})),
     };
     let first = json!({"result":first}).to_string();
@@ -48,6 +72,7 @@ async fn fixture(plugins: &PluginManager, id: &str, case: Case, revision: usize)
         (data (i32.const 12288) {next:?})
         (data (i32.const 16384) {restrict:?})
         (func (export "run") (param $op i32) (param $len i32) (result i32) (local $i i32)
+            local.get $op i32.const 12 i32.gt_u if unreachable end
             local.get $op i32.const 12 i32.eq if
                 i32.const 0 i32.const 16384 i32.const {c} memory.copy i32.const {c} return
             end
@@ -64,14 +89,36 @@ async fn fixture(plugins: &PluginManager, id: &str, case: Case, revision: usize)
         b = next.len(),
         c = restrict.len()
     );
-    let mut grants = vec!["hook:workflow"];
-    let mut hooks = vec![json!({"event":"workflow","op":11})];
-    if case == Restricted {
+    let driver = matches!(
+        case,
+        DriverFinish
+            | DriverModel
+            | DriverTool
+            | DriverReject
+            | DriverRole
+            | DriverRestricted
+            | DriverConflict
+            | DriverBlocked
+            | DriverCommand
+    );
+    let mut grants = vec![if driver {
+        "hook:agentDriver"
+    } else {
+        "hook:workflow"
+    }];
+    let mut hooks = vec![json!({"event":if driver { "agentDriver" } else { "workflow" },"op":11})];
+    if matches!(case, Restricted | DriverRestricted) {
         grants.push("hook:agentMode");
         hooks.push(json!({"event":"agentMode","op":12}));
     }
+    // 纯流程直接结束不会发主模型请求，不能先将当前或历史正文送给这两个钩子。
+    if case == DriverFinish {
+        grants.extend(["hook:beforeModel", "hook:historyText"]);
+        hooks.push(json!({"event":"beforeModel","op":13}));
+        hooks.push(json!({"event":"historyText","op":14}));
+    }
     let bytes = test_plugin_bundle(id, &format!("1.0.{revision}"), &wat, |m| {
-        m["api"] = json!("^2.6");
+        m["api"] = json!(if driver { "^2.7" } else { "^2.6" });
         m["actions"] = json!([]);
         m["permissions"] = json!({"required":grants,"optional":[]});
         m["services"] = json!({"hooks":hooks});
@@ -90,6 +137,8 @@ fn scripted_production_loop_plugin_workflow() {
         Delegate,
         DelegateAndContinue,
         RetryVeto,
+        DriverModel,
+        DriverRole,
     ]
     .into_iter()
     .map(|case| ModelStep {
@@ -99,9 +148,31 @@ fn scripted_production_loop_plugin_workflow() {
         abort_stream: false,
         check: Box::new(move |request| {
             let raw = request.to_string();
-            if case == Delegate {
+            if matches!(case, Delegate | DriverRole) {
                 require(raw.contains(PROMPT_CHILD), "子任务应收到已批准的指令")?;
                 require(!raw.contains(PROMPT), "不得把父任务消息转发给子任务")?;
+                if case == DriverRole {
+                    require(
+                        raw.contains("目录审阅员") && raw.contains("仅列目录"),
+                        "子任务应收到角色说明",
+                    )?;
+                    let tools = request["tools"].as_array().ok_or("缺少子任务工具")?;
+                    require(
+                        tools
+                            .iter()
+                            .any(|tool| tool["function"]["name"] == "list_directory"),
+                        "应允许已选择的工具",
+                    )?;
+                    require(
+                        tools.iter().all(|tool| {
+                            matches!(
+                                tool["function"]["name"].as_str(),
+                                Some("list_directory" | "hand_back")
+                            )
+                        }),
+                        "临时角色不能扩大工具集合",
+                    )?;
+                }
             } else {
                 let messages = main_request_messages(request)?;
                 if case == DelegateAndContinue {
@@ -221,6 +292,15 @@ async fn exercise_workflow(
         RetryVeto,
         Conflict,
         Revoke,
+        DriverFinish,
+        DriverModel,
+        DriverTool,
+        DriverReject,
+        DriverRole,
+        DriverRestricted,
+        DriverConflict,
+        DriverBlocked,
+        DriverCommand,
     ]
     .into_iter()
     .enumerate()
@@ -229,8 +309,8 @@ async fn exercise_workflow(
         let stream = format!("agent://stream/{id}");
         let chat = db.create_conversation("test-connection", &id).unwrap();
         let plugin = fixture(plugins, FLOW, case, index).await;
-        if case == Conflict {
-            let finish = fixture(plugins, "scripted.second", Finish, 0).await;
+        if matches!(case, Conflict | DriverConflict) {
+            let finish = fixture(plugins, "scripted.second", Finish, index).await;
             select_control_set(plugins, &chat.id, &[&plugin, &finish]).await;
         } else if case != Unselected {
             select_controls(plugins, &chat.id, &plugin).await;
@@ -246,6 +326,30 @@ async fn exercise_workflow(
                 })
                 .await;
         }
+        if case == DriverBlocked {
+            state
+                .settings
+                .mutate_transient(|settings| {
+                    settings
+                        .agent_mode_settings
+                        .tool_approval_levels
+                        .insert("render_html".into(), crate::agent::risk::Disposition::Deny);
+                })
+                .await;
+        }
+        if case == DriverCommand {
+            state
+                .settings
+                .mutate_transient(|settings| {
+                    let mut rule = crate::agent::risk::CustomRiskRule::approval_for(
+                        "test-deny".into(),
+                        "echo",
+                    );
+                    rule.level = crate::agent::risk::Disposition::Deny;
+                    settings.custom_risk_rules.push(rule);
+                })
+                .await;
+        }
         let before = model.requests().len();
         let mut spec = main_spec(&id, &chat.id, PROMPT);
         if case != Unbound {
@@ -256,8 +360,12 @@ async fn exercise_workflow(
         }
         assert_eq!(spec.mode, AgentMode::Auto);
         let mut task = Box::pin(manager.spawn(app.handle(), spec).await.unwrap().join());
-        let delegated = matches!(case, Delegate | DelegateAndContinue);
-        if delegated || matches!(case, Resume | Stop | Revoke | Reject) {
+        let delegated = matches!(case, Delegate | DelegateAndContinue | DriverRole);
+        let tool = matches!(
+            case,
+            DriverTool | DriverReject | DriverBlocked | DriverCommand
+        );
+        if delegated || tool || matches!(case, Resume | Stop | Revoke | Reject) {
             let request = while_running(&mut task, &mut approvals, model, "工作流确认").await;
             let approval = &request["approval"];
             assert_eq!(request["taskId"], id);
@@ -268,10 +376,35 @@ async fn exercise_workflow(
                 approval["metadata"],
                 json!({
                     "kind":"workflowApproval", "pluginId":FLOW, "auto":true,
-                    "action":if subtask { "subtask" } else { "resume" }
+                    "action":if subtask { "subtask" } else if tool { "tool" } else { "resume" }
                 })
             );
-            if subtask {
+            if case == DriverBlocked {
+                assert_eq!(approval["arguments"]["name"], "render_html");
+                assert!(approval["arguments"]["argumentsJson"]
+                    .as_str()
+                    .unwrap()
+                    .contains("仅在工具获准后显示"));
+            } else if case == DriverCommand {
+                assert_eq!(approval["arguments"]["name"], "bash");
+                assert!(approval["arguments"]["argumentsJson"]
+                    .as_str()
+                    .unwrap()
+                    .contains("echo driver-test"));
+            } else if tool {
+                assert_eq!(approval["arguments"]["name"], "job_list");
+                let args: Value =
+                    serde_json::from_str(approval["arguments"]["argumentsJson"].as_str().unwrap())
+                        .unwrap();
+                assert_eq!(args, json!({"status":"running"}));
+            } else if case == DriverRole {
+                assert_eq!(
+                    approval["arguments"]["role"],
+                    json!({
+                        "name":"目录审阅员","instructions":"仅列目录","tools":["list_directory"]
+                    })
+                );
+            } else if subtask {
                 assert_eq!(
                     approval["arguments"],
                     json!({"description":"查目录","prompt":PROMPT_CHILD,"mode":"plan"})
@@ -296,7 +429,7 @@ async fn exercise_workflow(
                         .await
                         .unwrap();
                 }
-                Reject => crate::commands::agent_lifecycle::agent_reject_operation(
+                Reject | DriverReject => crate::commands::agent_lifecycle::agent_reject_operation(
                     app.handle().clone(),
                     app.state::<AppState>(),
                     id.clone(),
@@ -328,7 +461,7 @@ async fn exercise_workflow(
         let delta = model.requests().len() - before;
         let expected = match case {
             DelegateAndContinue => 2,
-            Unselected | Notice | Resume | Delegate | RetryVeto => 1,
+            Unselected | Notice | Resume | Delegate | RetryVeto | DriverModel | DriverRole => 1,
             _ => 0,
         };
         assert_eq!(delta, expected, "{case:?} 请求数错误");
@@ -336,18 +469,19 @@ async fn exercise_workflow(
         let tasks = state.agent_tasks.read();
         let status = &tasks[&id].status;
         match case {
-            Unselected | Notice | Resume | DelegateAndContinue => {
+            Unselected | Notice | Resume | DelegateAndContinue | DriverModel => {
                 assert_eq!(reply.as_deref(), Some(FINAL_TEXT))
             }
-            Stop | Reject => {
+            Stop | Reject | DriverReject => {
                 assert_eq!(*status, AgentStatus::Cancelled, "{case:?}");
                 assert_eq!(rows.len(), 1);
                 assert!(reply.is_none());
             }
-            Restricted | Unbound | RetryVeto | Revoke | Conflict => {
+            Restricted | Unbound | RetryVeto | Revoke | Conflict | DriverConflict
+            | DriverRestricted | DriverBlocked | DriverCommand => {
                 assert_eq!(*status, AgentStatus::Failed, "{case:?}");
                 assert!(reply.is_none());
-                if case == Conflict {
+                if matches!(case, Conflict | DriverConflict) {
                     assert!(tasks[&id].failure.as_deref().unwrap().contains("多个插件"));
                 }
                 if case == RetryVeto {
@@ -359,7 +493,7 @@ async fn exercise_workflow(
                     assert!(!events_contain(&events.lock(), &stream, "retrying"));
                 }
             }
-            Finish | Delegate => {
+            Finish | Delegate | DriverFinish | DriverTool | DriverRole => {
                 let response = reply.unwrap();
                 assert!(response.contains(FLOW) && response.contains(FINISH));
                 assert_eq!(rows.last().unwrap().content, response);
@@ -370,6 +504,14 @@ async fn exercise_workflow(
             events_contain(&events.lock(), &stream, "subTaskStart"),
             delegated
         );
+        if delegated || (tool && case != DriverReject) {
+            assert!(events_contain(&events.lock(), &stream, "toolCallStart"));
+            assert!(
+                !events_contain(&events.lock(), &stream, "toolCallDelta"),
+                "插件意图获批不代表工具已通过审批，不能提前渲染参数"
+            );
+            assert!(events_contain(&events.lock(), &stream, "toolResult"));
+        }
         if delegated {
             let saved = rows.iter().find(|row| row.role == "tool").unwrap();
             let result: Value =
@@ -378,6 +520,27 @@ async fn exercise_workflow(
             assert_eq!(result["success"], true, "{}", saved.content);
             assert_eq!(result["arguments"]["mode"], "plan");
             assert!(saved.content.contains(FINAL_TEXT));
+        }
+        if matches!(case, DriverTool | DriverBlocked | DriverCommand) {
+            let mut saved = rows.iter().filter(|row| row.role == "tool");
+            let result: Value =
+                serde_json::from_str(saved.next().unwrap().tool_calls_json.as_deref().unwrap())
+                    .unwrap();
+            assert_eq!(
+                result["name"],
+                if case == DriverCommand {
+                    "bash"
+                } else if case == DriverBlocked {
+                    "render_html"
+                } else {
+                    "job_list"
+                }
+            );
+            assert_eq!(result["success"], case == DriverTool);
+            if matches!(case, DriverBlocked | DriverCommand) {
+                assert_eq!(result["blocked"], true);
+            }
+            assert!(saved.next().is_none(), "不得在拒绝后再执行第二次工具");
         }
     }
     assert!(channels.is_empty() && commands.is_empty());

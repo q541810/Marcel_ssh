@@ -128,6 +128,7 @@ impl Registry {
         &self,
         item: &Installed,
         grants: &[String],
+        reload: bool,
         ticket: Ticket,
     ) -> Result<Option<Installed>> {
         ticket.check()?;
@@ -141,6 +142,8 @@ impl Registry {
                 Update::Permissions {
                     previous: item,
                     next,
+                    catalog: None,
+                    reload,
                 },
                 grants,
                 ticket,

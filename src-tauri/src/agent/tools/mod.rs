@@ -21,6 +21,7 @@ use tauri::AppHandle;
 use crate::agent::risk::Disposition;
 use crate::config::settings::ExperimentalSettings;
 use crate::error::AppError;
+use crate::plugins::{ExtensionCall, ExtensionTarget};
 use crate::ssh::connection::SshManager;
 
 #[cfg(test)]
@@ -54,6 +55,7 @@ pub mod memory;
 pub mod open_cloud_page;
 pub mod plan;
 pub mod plugin;
+pub mod plugin_capabilities;
 pub mod plugin_web;
 pub mod question;
 pub mod render_html;
@@ -129,6 +131,8 @@ pub struct ToolContext {
     pub session_id: String,
     pub app_handle: AppHandle,
     pub tool_call_id: Option<String>,
+    /// 仅宿主可写。本次最终工具及参数已由用户明确批准，补问时不重复确认。
+    pub(in crate::agent) dispatch_approved: bool,
     pub event_name: Option<String>,
     /// 当前所属的 agent task id（agent_loop 构造时注入）。
     /// `subagent` 工具用它做子agent嵌套检查与子agent注册。
@@ -299,6 +303,7 @@ impl ToolContext {
             session_id: session_id.into(),
             app_handle,
             tool_call_id: None,
+            dispatch_approved: false,
             event_name: None,
             task_id: None,
             policy: None,
@@ -319,6 +324,7 @@ impl ToolContext {
     /// 用它做最后一道闸门（见该字段与 `tools/local_bash.rs` 的说明）。
     pub fn with_local_side(mut self, local: bool) -> Self {
         self.local_side = local;
+        self.dispatch_approved = false;
         self
     }
 
@@ -343,6 +349,7 @@ impl ToolContext {
     /// Attach the owning agent task id (builder-style).
     pub fn with_task_id(mut self, task_id: impl Into<String>) -> Self {
         self.task_id = Some(task_id.into());
+        self.dispatch_approved = false;
         self
     }
 
@@ -355,6 +362,7 @@ impl ToolContext {
     /// Attach a tool call ID to this context so the tool can emit streaming events.
     pub fn with_tool_call_id(mut self, id: impl Into<String>) -> Self {
         self.tool_call_id = Some(id.into());
+        self.dispatch_approved = false;
         self
     }
 
@@ -379,14 +387,14 @@ impl ToolContext {
     pub fn fork_for(&self, session_id: impl Into<String>) -> Self {
         let mut next = self.clone();
         next.session_id = session_id.into();
+        next.dispatch_approved = false;
         next
     }
 
     /// 多机跨机执行：换目标会话并记录目标机器展示名（传输中心条目 /
     /// 结果 metadata 归属展示用）。
     pub fn fork_to(&self, session_id: impl Into<String>, host_label: impl Into<String>) -> Self {
-        let mut next = self.clone();
-        next.session_id = session_id.into();
+        let mut next = self.fork_for(session_id);
         next.target_host_label = Some(host_label.into());
         next
     }
@@ -780,6 +788,11 @@ pub trait AgentTool: Send + Sync {
 
     /// 从注册时绑定的可信宿主信息生成审批说明，不接收模型参数或插件的返回值。
     fn approval_metadata(&self) -> Option<serde_json::Value> {
+        None
+    }
+
+    /// 实际绑定的扩展。只供宿主复核目标，不从工具名、审批文案或模型参数猜测。
+    fn plugin_extension(&self) -> Option<(&ExtensionTarget, ExtensionCall<'_>)> {
         None
     }
 
@@ -1214,6 +1227,16 @@ pub(crate) const MEMORY_TOOLS: &[&str] = &["memory", "memory_recall"];
 /// 计划编排 → 实验性」分组只是为了好读。
 static BUILTIN_TOOLS_COMMON: &[BuiltinToolSpec] = &[
     // ── 只读 / 通用 ──
+    BuiltinToolSpec {
+        name: plugin_capabilities::NAME,
+        side: ToolSide::App,
+        modes: ToolModes::ALL,
+        roles: ToolRoles::Both,
+        switch: None,
+        semantics: ToolSemantics::NONE,
+        prompt_section: None,
+        build: || Arc::new(plugin_capabilities::PluginCapabilities::default()),
+    },
     BuiltinToolSpec {
         name: "connection_info",
         side: ToolSide::App,
@@ -1768,6 +1791,18 @@ impl ToolRegistry {
     /// Look up a tool by name.
     pub fn get(&self, name: &str) -> Option<Arc<dyn AgentTool>> {
         self.tools.get(name).cloned()
+    }
+
+    /// 插件自己声明的工具，不含替换了内置服务的提供方。
+    pub(in crate::agent) fn plugin_tool_names(&self) -> Vec<&str> {
+        let mut names: Vec<_> = self
+            .tools
+            .values()
+            .filter(|tool| matches!(tool.plugin_extension(), Some((_, ExtensionCall::Tool(_)))))
+            .map(|tool| tool.name())
+            .collect();
+        names.sort_unstable();
+        names
     }
 
     /// JSON-Schema definitions for every tool, sorted by name (deterministic

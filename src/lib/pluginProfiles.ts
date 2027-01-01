@@ -1,7 +1,8 @@
 import { invoke } from '@tauri-apps/api/core';
 import { findChannel, findModel, isPluginChannel } from './llmRegistry';
 import {
-  canProvide, providerLabels, type InstalledPlugin, type ProviderKind,
+  canProvide, hookPermission, profileProviderLabels, providerLabels, toolPermission,
+  type InstalledPlugin, type ProviderKind,
 } from './localPlugins';
 import { hasExchange, type ExchangeBinding } from './pluginExchange';
 import { pluginChannelStatus } from './useModelPlugins';
@@ -53,7 +54,7 @@ export const listProfiles = (conversationId: string) =>
 export const changeProfile = (conversationId: string, change: ProfileChange) =>
   invoke<ProfileState>('plugin_profile_change', { conversationId, change });
 
-export const profileKinds = Object.keys(providerLabels) as ProviderKind[];
+export const profileKinds = Object.keys(profileProviderLabels) as ProviderKind[];
 
 export function newProfile(): ProfileDraft {
   return {
@@ -74,9 +75,12 @@ export function saveProfile(draft: ProfileDraft): ProfileChange {
 
 export function canParticipate(plugin: InstalledPlugin) {
   const services = plugin.manifest.services;
-  return !!(plugin.enabled && !plugin.problem && !plugin.needsRegrant && plugin.services && services &&
-    plugin.grants.some((id) => /^(tool|provider|hook|provide|require|publish|subscribe):/.test(id)) &&
-    (services.tools?.length || services.providers?.length || services.hooks?.length || hasExchange(services)));
+  if (!plugin.enabled || plugin.problem || plugin.needsRegrant || !plugin.services || !services) return false;
+  const { grants } = plugin;
+  return !!(services.tools?.some((tool) => grants.includes(toolPermission(tool))) ||
+    services.hooks?.some((hook) => grants.includes(hookPermission(hook))) ||
+    services.providers?.some(({ kind }) => profileKinds.includes(kind) && canProvide(plugin, kind)) ||
+    (hasExchange(services) && grants.some((id) => /^(provide|require|publish|subscribe):/.test(id))));
 }
 
 function bindingUnavailable(dep: ExchangeBinding, revision: string | null | undefined) {

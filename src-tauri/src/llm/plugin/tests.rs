@@ -672,5 +672,15 @@ async fn closing_model_picker_aborts_the_network_wait_and_next_list_can_finish()
     let models = timeout(limit, retry).await.unwrap().unwrap().unwrap();
     assert_eq!(models[0].id, "catalog-model");
     assert!(!host.cancel("second"));
+    let report = host
+        .diagnostics(item.manifest.id, item.revision, false)
+        .await
+        .unwrap();
+    let rows = &serde_json::to_value(report).unwrap()["records"];
+    assert_eq!(rows.as_array().unwrap().len(), 2);
+    assert_eq!(rows[0]["kind"], "模型列表");
+    assert_eq!(rows[0]["outcome"], "成功");
+    assert_eq!(rows[1]["outcome"], "已取消");
+    assert!(!rows.to_string().contains("catalog-model"));
     host.shutdown();
 }

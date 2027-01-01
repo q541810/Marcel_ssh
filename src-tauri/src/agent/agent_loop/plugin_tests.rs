@@ -2,12 +2,18 @@
 //! 回环服务先交出收到的正文，再由测试放行，避免靠延时猜测是否已开始执行。
 #[path = "plugin_control_tests.rs"]
 mod control_tests;
+#[path = "plugin_history_tests.rs"]
+mod history_tests;
 #[path = "plugin_hook_tests.rs"]
 mod hook_tests;
 #[path = "plugin_image_tests.rs"]
 mod image_tests;
 #[path = "plugin_memory_tests.rs"]
 mod memory_tests;
+#[path = "plugin_model_routing_tests.rs"]
+mod model_routing_tests;
+#[path = "plugin_tool_tests.rs"]
+mod tool_tests;
 #[path = "plugin_workflow_tests.rs"]
 mod workflow_tests;
 
@@ -72,6 +78,15 @@ async fn select_controls(plugins: &PluginManager, conversation_id: &str, plugin:
 }
 
 async fn select_control_set(plugins: &PluginManager, conversation_id: &str, items: &[&Installed]) {
+    select_composed_set(plugins, conversation_id, items, &[]).await;
+}
+
+async fn select_composed_set(
+    plugins: &PluginManager,
+    conversation_id: &str,
+    items: &[&Installed],
+    assignments: &[(crate::plugins::ProviderKind, &Installed)],
+) {
     let name = uuid::Uuid::new_v4().to_string();
     let targets: Vec<_> = items
         .iter()
@@ -79,7 +94,13 @@ async fn select_control_set(plugins: &PluginManager, conversation_id: &str, item
         .collect();
     let providers: Vec<_> = crate::plugins::ProviderKind::ALL
         .into_iter()
-        .map(|kind| json!({"kind": kind, "pluginId": null}))
+        .map(|kind| {
+            let id = assignments
+                .iter()
+                .find(|(k, _)| *k == kind)
+                .map(|(_, item)| &item.manifest.id);
+            json!({"kind": kind, "pluginId": id})
+        })
         .collect();
     let save = serde_json::from_value(json!({"op": "save", "profile": {
         "id": null, "revision": null, "name": name, "modelId": null,

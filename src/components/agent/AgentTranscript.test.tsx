@@ -7,6 +7,7 @@ import { PluginUiRuntime } from '@/components/plugins/pluginUiRuntime';
 import { buildUiRegistry } from '@/lib/pluginUiRegistry';
 import { useConversationStore } from '@/stores/conversationStore';
 import { useTaskStore } from '@/stores/taskStore';
+import { AgentPluginContext } from './agentPluginContext';
 
 vi.mock('./AgentMessageList', () => ({
   default: ({ messages }: { messages: { content: string }[] }) => <div>{messages.map((m) => m.content).join('')}</div>,
@@ -83,6 +84,57 @@ async function resizeContent() {
   });
 }
 describe('transcript follow ownership', () => {
+  it.each([false, true])('消息与运行条能重排，隐藏消息时仍保留状态并在报错、断线时恢复原文（手机 %s）', async (mobile) => {
+    useTaskStore.setState({ tasks: {
+      t: { id: 't', sessionId: 's', conversationId: 'a', status: 'executing', mode: 'agent', prompt: '', createdAt: '' },
+    } });
+    const draw = async (custom: boolean, enabled = true, current = 'a') => {
+      const registry = buildUiRegistry([{
+        pluginId: 'example', pluginName: '布局', revision: custom ? 'all' : 'parts',
+        contribution: {
+          id: 'timeline', label: '状态', slot: 'agent.timeline', mode: 'replace',
+          inline: custom ? { kind: 'text', text: '简报 {{context.messages}} {{values.messages}}' }
+            : { kind: 'stack', children: [
+              { kind: 'native', id: 'status' },
+              { kind: 'text', text: '正文开始' },
+              { kind: 'native', id: 'messages' },
+            ] },
+        },
+      }], mobile ? 'android' : 'windows');
+      const targets = { conversationId: current, input: { key: 'host-private', actions: {} }, message: vi.fn() };
+      await act(async () => root.render(
+        <PluginUiRuntime.Provider value={{ registry, mobile, show: vi.fn(), reload: vi.fn() }}>
+          <AgentPluginContext.Provider value={targets}>
+            <AgentTranscript {...props} mobile={mobile} canInteract={enabled} readOnly={!enabled} />
+          </AgentPluginContext.Provider>
+        </PluginUiRuntime.Provider>,
+      ));
+    };
+    await draw(false);
+    expect(host.textContent).toMatch(/任务运行中.*正文开始.*first/);
+    const scroller = geometry();
+    await userScroll(scroller, 230);
+    await draw(true);
+    expect(host.textContent).toMatch(/简报.*任务运行中/);
+    expect(host.textContent).not.toMatch(/first|host-private/);
+    expect(window.__marcelAgentCapture).toBeUndefined();
+    await userScroll(scroller, 0);
+    await draw(true, true, 'other');
+    expect(host.textContent).toContain('first');
+    expect(host.textContent).not.toContain('简报');
+    expect(scroller.scrollTop).toBe(230);
+    await draw(true, false);
+    expect(host.textContent).toContain('first');
+    expect(host.textContent).not.toContain('简报');
+    await draw(true);
+    expect(host.textContent).toContain('简报');
+    await act(async () => useConversationStore.getState().updateConversationMessages('a', (previous) => [
+      ...previous, { id: 'error', role: 'system', content: '发送失败', timestamp: '' },
+    ]));
+    expect(host.textContent).toMatch(/first.*发送失败/);
+    expect(host.textContent).not.toContain('简报');
+  });
+
   it.each([false, true])('插件只能替换就绪的空对话，可查看原始提示，不影响断线和已有消息（手机 %s）', async (mobile) => {
     const registry = buildUiRegistry([{
       pluginId: 'demo', pluginName: '便签', revision: '1',

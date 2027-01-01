@@ -7,6 +7,8 @@ use super::{
 };
 
 pub(in crate::plugins) fn init(db: &Connection) -> Result<()> {
+    // 2.6 及更早的应用会遍历原服务表，遇到一个未知 kind 就无法列出所有组合。
+    // 新服务只另存手选的提供方。旧版编辑时保留这份选择，移除成员时让它明确失效。
     db.execute_batch(
         "CREATE TABLE IF NOT EXISTS plugin_profiles (
             id TEXT PRIMARY KEY NOT NULL,
@@ -28,6 +30,15 @@ pub(in crate::plugins) fn init(db: &Connection) -> Result<()> {
             plugin_id TEXT,
             PRIMARY KEY(profile_id,kind)
          );
+         CREATE TABLE IF NOT EXISTS plugin_profile_overrides (
+            profile_id TEXT NOT NULL,
+            kind TEXT NOT NULL,
+            plugin_id TEXT NOT NULL,
+            PRIMARY KEY(profile_id,kind)
+         );
+         CREATE TRIGGER IF NOT EXISTS plugin_profile_overrides_on_delete
+           AFTER DELETE ON plugin_profiles
+           BEGIN DELETE FROM plugin_profile_overrides WHERE profile_id=OLD.id; END;
          CREATE TABLE IF NOT EXISTS plugin_profile_sessions (
             conversation_id TEXT PRIMARY KEY NOT NULL,
             profile_id TEXT,
@@ -158,6 +169,15 @@ pub(super) fn save(
             (id, Vec::new())
         }
         (Some(id), Some(previous)) => {
+            // 编辑不能把未显示或不认识的服务静默改回内置。
+            let mut overrides =
+                db.prepare("SELECT kind FROM plugin_profile_overrides WHERE profile_id=?1")?;
+            for key in overrides.query_map([id], |r| r.get::<_, String>(0))? {
+                let key = key?;
+                if !draft.providers.iter().any(|p| p.kind.as_str() == key) {
+                    return Err(PluginError::Conflict);
+                }
+            }
             // 修改名称、模型或其他服务时不丢掉仍在等复盘的消息。换库、重新
             // 确认已失效的成员才另起下界，切换账号由 advance 处理。
             let memory = draft
@@ -181,6 +201,10 @@ pub(super) fn save(
             )? != 1 {
                 return Err(PluginError::Conflict);
             }
+            db.execute(
+                "DELETE FROM plugin_profile_overrides WHERE profile_id=?1",
+                [id],
+            )?;
             (id.clone(), revoke(db, id, false, !same_memory)?)
         }
         _ => return Err(PluginError::Conflict),
@@ -199,8 +223,16 @@ pub(super) fn save(
         )?;
     }
     for provider in &draft.providers {
+        if !provider.kind.in_profile() || (provider.kind.needs_27() && provider.plugin_id.is_none())
+        {
+            continue;
+        }
         db.execute(
-            "INSERT INTO plugin_profile_services(profile_id,kind,plugin_id) VALUES (?1,?2,?3)",
+            if provider.kind.needs_27() {
+                "INSERT INTO plugin_profile_overrides(profile_id,kind,plugin_id) VALUES (?1,?2,?3)"
+            } else {
+                "INSERT INTO plugin_profile_services(profile_id,kind,plugin_id) VALUES (?1,?2,?3)"
+            },
             params![id, provider.kind.as_str(), provider.plugin_id],
         )?;
     }
@@ -253,20 +285,30 @@ pub(super) fn read(db: &Connection, id: &str) -> Result<Profile> {
         })?
         .collect::<rusqlite::Result<_>>()?;
     let mut services = db.prepare(
-        "SELECT kind,plugin_id FROM plugin_profile_services WHERE profile_id=?1 ORDER BY kind",
+        "SELECT kind,plugin_id FROM plugin_profile_services WHERE profile_id=?1
+         UNION ALL SELECT kind,plugin_id FROM plugin_profile_overrides WHERE profile_id=?1",
     )?;
     let mut rows = services.query([id])?;
     while let Some(row) = rows.next()? {
         let key: String = row.get(0)?;
-        let kind = ProviderKind::ALL
-            .into_iter()
-            .find(|kind| kind.as_str() == key)
-            .ok_or_else(|| PluginError::Incompatible("此组合使用了新版服务，请升级应用".into()))?;
+        let Some(kind) = super::profile_kinds().find(|kind| kind.as_str() == key) else {
+            item.problem = Some("此组合使用了新版服务，请升级应用".into());
+            continue;
+        };
         item.providers.push(ProviderChoice {
             kind,
             plugin_id: row.get(1)?,
         });
     }
+    for kind in super::profile_kinds().filter(|kind| kind.needs_27()) {
+        if !item.providers.iter().any(|p| p.kind == kind) {
+            item.providers.push(ProviderChoice {
+                kind,
+                plugin_id: None,
+            });
+        }
+    }
+    item.providers.sort_by_key(|p| p.kind);
     Ok(item)
 }
 
@@ -277,16 +319,22 @@ pub(in crate::plugins) fn check(
     kind: ProviderKind,
     target: Option<(&str, &str)>,
 ) -> Result<()> {
+    let table = if kind.needs_27() {
+        "plugin_profile_overrides"
+    } else {
+        "plugin_profile_services"
+    };
     let valid:bool = db.query_row(
-        "SELECT EXISTS(
+        &format!("SELECT EXISTS(
             SELECT 1 FROM plugin_profile_sessions s
-            JOIN plugin_profile_services b ON s.profile_id=b.profile_id
+            JOIN plugin_profiles f ON f.id=s.profile_id
+            LEFT JOIN {table} b ON s.profile_id=b.profile_id AND b.kind=?2
             LEFT JOIN plugin_profile_members m ON b.profile_id=m.profile_id AND b.plugin_id=m.plugin_id
             LEFT JOIN plugins p ON p.id=m.plugin_id AND p.digest=m.digest AND p.revision=m.revision
-            WHERE s.selection=?1 AND b.kind=?2
+            WHERE s.selection=?1 AND (?5 OR b.profile_id IS NOT NULL)
               AND ((?3 IS NULL AND b.plugin_id IS NULL) OR
-                   (b.plugin_id=?3 AND p.enabled=1 AND p.revision=?4)))",
-        params![selection,kind.as_str(),target.map(|t|t.0),target.map(|t|t.1)],|r| r.get(0),
+                   (b.plugin_id=?3 AND p.enabled=1 AND p.revision=?4)))"),
+        params![selection,kind.as_str(),target.map(|t|t.0),target.map(|t|t.1),kind.needs_27()],|r| r.get(0),
     )?;
     valid.then_some(()).ok_or(PluginError::Conflict)
 }

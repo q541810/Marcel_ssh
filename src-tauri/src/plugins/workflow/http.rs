@@ -281,8 +281,16 @@ impl Workflow {
             authority.verify().await?;
         }
         active(cancel)?;
-        let send = request.header(ACCEPT, accept).timeout(timeout).send();
-        let response = network(send, cancel).await?;
+        let request = request.header(ACCEPT, accept).timeout(timeout);
+        #[cfg(not(test))]
+        let response = network(request.send(), cancel).await?;
+        #[cfg(test)]
+        let response = match &self.registry.simulation {
+            Some(transport) => {
+                crate::plugins::simulation::respond(transport, route_id, request, cancel).await?
+            }
+            None => network(request.send(), cancel).await?,
+        };
         active(cancel)?;
         let status = response.status();
         if !status.is_success() {

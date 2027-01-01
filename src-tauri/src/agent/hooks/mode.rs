@@ -23,7 +23,7 @@ pub(super) struct ModeTools {
 }
 
 #[derive(Default)]
-pub(super) struct RequestMode {
+pub(in crate::agent) struct RequestMode {
     pub system: String,
     pub tools: Option<ToolSchema>,
 }
@@ -78,7 +78,7 @@ fn narrow(
 }
 
 impl PluginHooks {
-    pub(super) async fn request_mode(
+    pub(in crate::agent) async fn request_mode(
         &self,
         mode: &AgentMode,
         tools: &ToolSchema,
@@ -89,6 +89,14 @@ impl PluginHooks {
             return Ok(RequestMode::default());
         };
         let Some(targets) = hooks.targets.get(&event) else {
+            // 没装模式插件时也要限制改写器使用本轮真正下发的工具，
+            // 包括状态门控已经隐藏的历史工具。
+            if self.plans_tools() {
+                *hooks.mode_tools.lock() = Some(ModeTools {
+                    names: tools.names(),
+                    inherit: false,
+                });
+            }
             return Ok(RequestMode::default());
         };
         // 上一轮允许过的工具不能在本轮失败后继续使用。
@@ -107,7 +115,7 @@ impl PluginHooks {
         let mut inherit = false;
         for target in targets {
             let input = json!({"event":event,"mode":mode,"tools":names});
-            let decision = hooks.control(target, event, input, cancel).await?;
+            let decision = Box::pin(hooks.control(target, event, input, cancel)).await?;
             inherit |= narrow(&mut names, &mut system, &target.id, decision)?;
         }
         let filtered = (names.len() != tools.definitions().len()).then(|| {
@@ -134,7 +142,7 @@ impl PluginHooks {
     /// 运行中的模式未形成完整决策时不派发任何工具。
     pub(in crate::agent) fn allows_tool(&self, name: &str) -> bool {
         self.active().is_none_or(|hooks| {
-            !hooks.targets.contains_key(&HookEvent::AgentMode)
+            (!hooks.targets.contains_key(&HookEvent::AgentMode) && !self.plans_tools())
                 || hooks
                     .mode_tools
                     .lock()

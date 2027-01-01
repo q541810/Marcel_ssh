@@ -4,6 +4,7 @@ import { sshSendInput } from '@/lib/tauri';
 import { DEFAULT_TERMINAL_COLORS } from '@/lib/constants';
 import { buildTerminalFontFamily } from '@/lib/terminalFont';
 import { useSettingsStore } from '@/stores/settingsStore';
+import { useThemePreview } from '@/hooks/useUiTheme';
 import { useSessionStore } from '@/stores/sessionStore';
 import QuickCommandPanel from './QuickCommandPanel';
 import ProcessPanel from './ProcessPanel';
@@ -49,7 +50,7 @@ export default function Terminal() {
   const activeSessionId = useSessionStore((s) => s.activeSessionId);
   const activeSession = activeSessionId ? sessions[activeSessionId] : null;
   const storeSettings = useSettingsStore((s) => s.settings);
-  const preview = useSettingsStore((s) => s.preview);
+  const preview = useThemePreview();
   const {
     terminalRootRef,
     activeTab,

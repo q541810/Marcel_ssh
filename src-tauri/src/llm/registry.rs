@@ -376,6 +376,8 @@ pub struct ResolvedModel {
     /// 可直接交给 `LlmManager::new` 的可执行配置。
     pub config: LlmConfig,
     pub channel_id: String,
+    /// 和普通渠道凭据在同一临界区读取。路由确认等待期间换过凭据就不能复用旧请求。
+    pub(crate) credential_version: Option<u64>,
     pub responses_ws: ResponsesWsOptions,
     /// 有效上下文窗口：模型级覆写（>0）优先，否则 0（调用方回落全局设置）。
     pub context_window: u64,
@@ -581,6 +583,8 @@ impl LlmRegistry {
         Ok(ResolvedModel {
             config,
             channel_id: channel.id.clone(),
+            credential_version: (!plugin)
+                .then(|| keychain::channel_credential_version(&channel.id)),
             responses_ws: if plugin {
                 ResponsesWsOptions::default()
             } else {

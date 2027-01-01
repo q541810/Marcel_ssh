@@ -124,6 +124,7 @@ describe('toolApproval', () => {
       // 否则设置页里会冒出一个只有英文名的工具。后端新增工具时这里会提醒补显示名。
       const backend = [
         'connection_info',
+        'plugin_capabilities',
         'read_history',
         'memory',
         'memory_recall',

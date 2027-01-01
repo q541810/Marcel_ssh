@@ -20,6 +20,8 @@ pub struct UiRegistration {
     pub revision: String,
     pub contribution: UiContribution,
     #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub states: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
     pub host_operations: Vec<String>,
     /// 只供宿主在用户点击对应按钮时询问，永不计入已授权列表或 WASM grants。
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -133,6 +135,16 @@ impl UiHostRequest {
 }
 
 impl Installed {
+    fn has_catalog_summary(&self) -> bool {
+        self.services_available()
+            && self
+                .manifest
+                .services
+                .as_ref()
+                .is_some_and(|spec| spec.catalog.is_some())
+            && self.grants.iter().any(|g| g == super::CATALOG_PUBLISH)
+    }
+
     pub(super) fn granted_ui(&self) -> impl Iterator<Item = &UiContribution> {
         self.manifest.ui.iter().filter(|entry| {
             self.enabled
@@ -149,6 +161,10 @@ impl Installed {
             plugin_name: self.manifest.name.clone(),
             revision: self.revision.clone(),
             contribution: entry.clone(),
+            states: entry
+                .granted_states(&self.grants)
+                .map(str::to_owned)
+                .collect(),
             host_operations: entry
                 .granted_host_operations(&self.grants)
                 .map(str::to_owned)
@@ -332,7 +348,7 @@ impl PluginManager {
         Ok(result)
     }
 
-    /// 设置区在界面操作或手动查询额度结束后单独刷新本修订的服务摘要。只读取本机数据库，
+    /// 设置区在界面操作、手动查询额度或刷新能力结束后单独刷新本修订的服务摘要。只读取本机数据库，
     /// 不解包、不调用插件，不探测模型密钥或账号凭据。
     pub async fn ui_service_state(&self, id: String, revision: String) -> Result<ServiceState> {
         let db = self.registry.clone();
@@ -340,7 +356,10 @@ impl PluginManager {
             db.current(&id)?
                 .filter(|p| {
                     p.revision == revision
-                        && (p.granted_ui().next().is_some() || p.has_quota_summary())
+                        && (p.granted_ui().next().is_some()
+                            || p.has_quota_summary()
+                            || p.has_job_summary()
+                            || p.has_catalog_summary())
                 })
                 .and_then(|p| p.services)
                 .ok_or(PluginError::Conflict)

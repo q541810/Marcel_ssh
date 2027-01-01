@@ -1,4 +1,4 @@
-//! 给插件的历史只包含旧轮次的数量与估算，不含正文、工具、附件或任何宿主标识。
+//! agentContext 只用旧轮次的数量与估算。正文加工另行授权，只针对当次请求的投影。
 //! 暂时把保留的消息排到向量前面，在退出本次请求时恢复。长会话不用复制原文和图片。
 use std::{collections::HashSet, ops::Range};
 
@@ -8,8 +8,11 @@ use tokio::sync::watch;
 
 use super::{intercepted, HookEvent, LlmMessage, LlmRole, LoopOutcome, PluginHooks};
 use crate::agent::context::{meter, pairing, summarizer::SUMMARY_OPEN_TAG};
+use crate::agent::conversation_persister::ConversationPersister;
 use crate::agent::plan_handler::is_plan_context_message;
-use crate::agent::task::AgentMode;
+
+#[path = "transforms.rs"]
+mod transforms;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -30,6 +33,14 @@ struct Plan {
     turns: Vec<Turn>,
     summaries: Vec<String>,
     context: Vec<String>,
+    edits: Vec<TextEdit>,
+}
+
+/// 只暂存改掉的那段。带附件和记忆的大段原文始终留在原 String 中。
+struct TextEdit {
+    message: usize,
+    range: Range<usize>,
+    text: String,
 }
 
 impl Plan {
@@ -96,6 +107,15 @@ impl Plan {
     }
 
     fn apply(&mut self, plugin: &str, decision: ContextDecision) -> Result<(), LoopOutcome> {
+        self.apply_visible(plugin, decision, |_| true)
+    }
+
+    fn apply_visible(
+        &mut self,
+        plugin: &str,
+        decision: ContextDecision,
+        eligible: impl Fn(usize) -> bool,
+    ) -> Result<(), LoopOutcome> {
         let invalid = || {
             intercepted(format!(
                 "插件 {plugin} 指定的历史范围或上下文无效，请检查组合"
@@ -107,12 +127,12 @@ impl Plan {
             if indices.len() != keep.len()
                 || indices
                     .iter()
-                    .any(|&i| !self.turns.get(i).is_some_and(|turn| turn.keep))
+                    .any(|&i| !self.turns.get(i).is_some_and(|turn| turn.keep) || !eligible(i))
             {
                 return Err(invalid());
             }
             for (i, turn) in self.turns.iter_mut().enumerate() {
-                if turn.keep && !indices.contains(&i) {
+                if turn.keep && eligible(i) && !indices.contains(&i) {
                     turn.keep = false;
                     removed = true;
                 }
@@ -141,6 +161,7 @@ pub(in crate::agent) struct Projection<'a> {
     visible: usize,
     // 被省略的消息排在 visible 后。反向重放交换即可无损恢复原顺序和内存分配。
     swaps: Vec<(usize, usize)>,
+    restore: Vec<TextEdit>,
     system_len: Option<usize>,
     summary_at: Option<usize>,
     tail: usize,
@@ -157,10 +178,21 @@ impl<'a> Projection<'a> {
             visible: source.len(),
             source,
             swaps: Vec::new(),
+            restore: plan.edits,
             system_len: None,
             summary_at: None,
             tail: 0,
         };
+        for edit in &mut this.restore {
+            let message = &mut this.source[edit.message];
+            let old = message.content[edit.range.clone()].to_owned();
+            message
+                .content
+                .replace_range(edit.range.clone(), &edit.text);
+            edit.range.end = edit.range.start + edit.text.len();
+            edit.text = old;
+            meter::invalidate_estimate(message);
+        }
         if !system.is_empty() {
             let current = this
                 .source
@@ -251,6 +283,13 @@ impl Drop for Projection<'_> {
             self.source[0].content.truncate(len);
             meter::invalidate_estimate(&self.source[0]);
         }
+        for edit in self.restore.iter().rev() {
+            let message = &mut self.source[edit.message];
+            message
+                .content
+                .replace_range(edit.range.clone(), &edit.text);
+            meter::invalidate_estimate(message);
+        }
     }
 }
 
@@ -258,18 +297,22 @@ impl PluginHooks {
     pub(in crate::agent) async fn project_request<'a>(
         &self,
         messages: &'a mut Vec<LlmMessage>,
-        tools: &meter::ToolSchema,
-        mode: &AgentMode,
+        system: &str,
         anchor: Option<&str>,
         window: u64,
+        persister: &ConversationPersister,
         cancel: &mut watch::Receiver<bool>,
-    ) -> Result<(Projection<'a>, Option<meter::ToolSchema>), LoopOutcome> {
-        let mode = self.request_mode(mode, tools, cancel).await?;
+    ) -> Result<Projection<'a>, LoopOutcome> {
         let mut plan = Plan::default();
         let event = HookEvent::AgentContext;
         if let Some(hooks) = self.active() {
-            if let Some(targets) = hooks.targets.get(&event) {
+            if hooks.targets.contains_key(&event)
+                || hooks.targets.contains_key(&HookEvent::HistoryText)
+            {
                 plan = Plan::history(messages, anchor);
+            }
+            plan.prompt_sections(hooks, messages, cancel).await?;
+            if let Some(targets) = hooks.targets.get(&event) {
                 for target in targets {
                     let decision = hooks
                         .control(target, event, plan.input(window), cancel)
@@ -277,10 +320,12 @@ impl PluginHooks {
                     plan.apply(&target.id, decision)?;
                 }
             }
+            plan.history_text(hooks, messages, window, persister, cancel)
+                .await?;
+            plan.request_text(hooks, messages, cancel).await?;
         }
         let reference = self.before_model(cancel).await?;
-        let projection = Projection::new(messages, plan, &mode.system, reference)?;
-        Ok((projection, mode.tools))
+        Projection::new(messages, plan, system, reference)
     }
 }
 

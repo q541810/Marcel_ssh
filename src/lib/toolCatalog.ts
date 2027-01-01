@@ -293,6 +293,26 @@ export const TOOL_CATALOG: readonly ToolPresentation[] = [
     iconPaths: ICON_LINK,
   },
   {
+    name: 'plugin_capabilities',
+    label: '查询插件能力',
+    iconPaths: ICON_PLUGIN,
+    preview: (args) => {
+      switch (args.section) {
+        case undefined:
+        case 'host':
+          return '本机支持';
+        case 'ui':
+          return '界面位置和操作';
+        case 'active':
+          return '本轮可用';
+        case 'all':
+          return '本机支持和本轮可用';
+        default:
+          return '';
+      }
+    },
+  },
+  {
     name: 'bash',
     // 兼容历史消息（旧工具名 execute_command）
     aliases: ['execute_command'],
@@ -687,14 +707,22 @@ export function isPluginApproval(toolName: string, metadata?: Record<string, unk
   return view === 'plugin' || (view === 'provider' && metadata?.kind === 'pluginApproval');
 }
 
+export const workflowApprovalTitles = {
+  resume: '恢复任务',
+  subtask: '申请子任务',
+  tool: '申请调用工具',
+  routeModel: '确认切换本次对话模型',
+};
+
 /** 流程审批只由宿主发起，拒绝即停止。模型生成的工具参数不参与识别。 */
 export function isWorkflowApproval(
   toolName: string,
   metadata?: Record<string, unknown>,
-): metadata is { kind: 'workflowApproval'; pluginId: string; action: 'resume' | 'subtask'; auto: boolean } {
+): metadata is { kind: 'workflowApproval'; pluginId: string; action: keyof typeof workflowApprovalTitles; auto: boolean } {
   return toolName === 'plugin__workflow' && metadata?.kind === 'workflowApproval' &&
     typeof metadata.pluginId === 'string' && /^[a-z](?:[a-z0-9._-]*[a-z0-9])?$/.test(metadata.pluginId) &&
-    typeof metadata.auto === 'boolean' && (metadata.action === 'resume' || metadata.action === 'subtask');
+    typeof metadata.auto === 'boolean' && typeof metadata.action === 'string' &&
+    Object.prototype.hasOwnProperty.call(workflowApprovalTitles, metadata.action);
 }
 
 /** 是否属于某个折叠分组（模块私有：外面只用下面两个具名谓词）。 */

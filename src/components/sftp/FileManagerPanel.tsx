@@ -28,6 +28,7 @@ import {
 } from '@/lib/fileTreeModel';
 import { useSftpUpload } from '@/hooks/useSftpUpload';
 import { useSftpDownload } from '@/hooks/useSftpDownload';
+import { useFileServiceReview } from './useFileServiceReview';
 import { useTransferStore, type TransferItem } from '@/stores/transferStore';
 import { createTransferId } from '@/stores/transferScheduler';
 import { flyToTransferCenter } from '@/stores/transferFlyAnimation';
@@ -387,7 +388,13 @@ export default function FileManagerPanel({ sessionId, connectionKey, visible }: 
     setMenuTargets([]);
     const entryPath = joinRemotePath(currentPath, entry.name);
     try {
-      await startDownload(entry, entryPath);
+      const plan = await fileService.transfer('download', entry.name);
+      if (!plan) return;
+      if (plan.verify) {
+        await startDownload({ ...entry, name: plan.name }, entryPath, undefined, undefined, plan.verify);
+      } else {
+        await startDownload(entry, entryPath);
+      }
     } catch (err) {
       // Android 上取消保存对话框是 reject 而非返回 null（桌面是返回 null），不当作错误。
       // 此前这里没人接管 promise：保存对话框报错时只有一条未捕获 rejection，界面毫无反馈。
@@ -473,6 +480,7 @@ export default function FileManagerPanel({ sessionId, connectionKey, visible }: 
 
   const { uploadFile, uploadFiles, pickFolder, uploadFolder: doUploadFolder } = useSftpUpload(sessionId, currentPath);
   const { startDownload } = useSftpDownload(sessionId);
+  const fileService = useFileServiceReview(sessionId, currentPath, false, visible);
 
   const treeCacheRef = useRef(treeCache);
   treeCacheRef.current = treeCache;
@@ -503,6 +511,7 @@ export default function FileManagerPanel({ sessionId, connectionKey, visible }: 
     setPasteNotice,
     setPasteStatus,
     isPasting: () => pasteStatus != null,
+    prepareTransfer: fileService.transfer,
     uploadFile,
     uploadFiles,
     uploadFolder: doUploadFolder,
@@ -569,7 +578,7 @@ export default function FileManagerPanel({ sessionId, connectionKey, visible }: 
       } catch {
         // stat 失败，降级为普通上传
       }
-      actions.uploadPaths(paths, destDir);
+      await actions.pickAndUpload(destDir, paths[0]);
     } else {
       setPendingDropFiles({ paths, destDir });
     }
@@ -1477,9 +1486,11 @@ export default function FileManagerPanel({ sessionId, connectionKey, visible }: 
         document.body,
       )}
 
+      {fileService.review}
       {editorFile && (
         <FileEditorModal
           open={!!editorFile}
+          visible={visible}
           sessionId={sessionId}
           filePath={editorFile.path}
           fileName={editorFile.name}

@@ -1,7 +1,7 @@
 import { useState, useRef, useEffect, useLayoutEffect, useId } from 'react';
 import { createPortal } from 'react-dom';
 import { ChevronDown, ChevronRight, RotateCcw, SlidersHorizontal } from 'lucide-react';
-import { useAnimatedPresence } from '@/hooks/useAnimatedPresence';
+import { useAgentPopover } from './useAgentPopover';
 import type { LlmRegistry } from '@/lib/types';
 import { effectiveDefaultModel, isPluginChannel, modelLabel } from '@/lib/llmRegistry';
 import { pluginChannelStatus, useModelPlugins } from '@/lib/useModelPlugins';
@@ -51,7 +51,6 @@ export function ReasoningEffortPicker({
   disabled?: boolean;
   compact?: boolean;
 }) {
-  const [open, setOpen] = useState(false);
   const [previewIndex, setPreviewIndex] = useState<number | null>(null);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState(false);
@@ -67,9 +66,8 @@ export function ReasoningEffortPicker({
   const savingRef = useRef(false);
   const id = useId();
   const hasModelSettings = Boolean(registry && onModelChange);
-  const isOpen = open && !disabled && (efforts.length > 0 || hasModelSettings);
+  const { open: isOpen, setOpen, presence } = useAgentPopover(!disabled && (efforts.length > 0 || hasModelSettings));
   const catalog = useModelPlugins(Boolean(isOpen && modelListOpen && registry?.channels.some(isPluginChannel)));
-  const presence = useAnimatedPresence(isOpen);
   const [pos, setPos] = useState<{
     top?: number;
     bottom?: number;
@@ -132,7 +130,6 @@ export function ReasoningEffortPicker({
       draftRef.current = null;
       setIsInteracting(false);
       if (!savingRef.current) setPreviewIndex(null);
-      setOpen(false);
       return;
     }
     const close = () => {
@@ -165,7 +162,7 @@ export function ReasoningEffortPicker({
       document.removeEventListener('keydown', onKeyDown);
       document.removeEventListener('focusin', onFocusIn);
     };
-  }, [isOpen]);
+  }, [isOpen, setOpen]);
 
   // Portal 避免被输入框裁剪；空间不足时翻到按钮下方，并跟随软键盘/缩放后的可见视口。
   useLayoutEffect(() => {

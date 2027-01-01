@@ -6,6 +6,7 @@ vi.mock('@/lib/tauri', () => ({
   agentLoadMessageWindow: vi.fn(),
   agentLoadLaterMessages: vi.fn(),
   agentSearchConversations: vi.fn(),
+  agentCancelConversationSearch: vi.fn().mockResolvedValue(true),
   agentRenameConversation: vi.fn(),
   agentSetConversationPinned: vi.fn(),
   agentDeleteConversation: vi.fn(),
@@ -156,7 +157,10 @@ describe('ConversationHistoryManager', () => {
       let done!: (rows: ConversationSearchResult[]) => void;
       vi.mocked(tauri.agentSearchConversations).mockReturnValueOnce(new Promise(resolve => { done = resolve; }));
       const pending = h.performSearch('old');
+      const { requestId } = vi.mocked(tauri.agentSearchConversations).mock.lastCall![3]!;
+      expect(requestId).toBeTruthy();
       cancel();
+      expect(tauri.agentCancelConversationSearch).toHaveBeenLastCalledWith(requestId);
       done([result('stale')]);
       await pending;
       expect(useConversationHistoryStore.getState().searchResults).toEqual([]);
@@ -172,12 +176,32 @@ describe('ConversationHistoryManager', () => {
     h.setFilter({connectionId:'srv'});
     await h.performSearch('old');
     expect(useConversationHistoryStore.getState().searchResults).toHaveLength(40);
+    const requestId = search.mock.lastCall![3]!.requestId;
     await h.loadMoreResults();
-    expect(search).toHaveBeenLastCalledWith('old','srv',false,expect.objectContaining({offset:40}));
+    expect(search).toHaveBeenLastCalledWith('old','srv',false,expect.objectContaining({offset:40, requestId}));
     expect(useConversationHistoryStore.getState()).toMatchObject({
       searchResults: page,
       moreResults: false,
     });
+  });
+
+  it('翻页时服务或历史变化，重试用新标记从第一页重新搜索', async () => {
+    const h = useConversationHistoryStore.getState();
+    const search = vi.mocked(tauri.agentSearchConversations);
+    search.mockResolvedValueOnce(Array.from({ length: 41 }, (_, i) => result('c' + i)))
+      .mockRejectedValueOnce({ kind: 'PluginConflict', message: '请重新搜索' })
+      .mockResolvedValueOnce([result('fresh')]);
+    await h.performSearch('old');
+    const original = search.mock.lastCall![3]!.requestId;
+    await h.loadMoreResults();
+    expect(useConversationHistoryStore.getState()).toMatchObject({
+      searchResults: [], moreResults: false, loadingSearch: false, searchError: '请重新搜索',
+    });
+    expect(tauri.agentCancelConversationSearch).toHaveBeenCalledWith(original);
+    await h.performSearch('old');
+    expect(search.mock.lastCall![3]!.offset).toBe(0);
+    expect(search.mock.lastCall![3]!.requestId).not.toBe(original);
+    expect(useConversationHistoryStore.getState().searchResults).toEqual([result('fresh')]);
   });
 
   it('Ctrl+F 只搜索当前对话，自动打开命中消息', async () => {

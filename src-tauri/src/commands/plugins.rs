@@ -230,6 +230,30 @@ pub async fn plugin_install<R: tauri::Runtime>(
 }
 
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
+pub async fn plugin_reload<R: tauri::Runtime>(
+    app: AppHandle<R>,
+    manager: State<'_, PluginManager>,
+    id: String,
+    revision: String,
+    path: String,
+    digest: String,
+    grants: Vec<String>,
+    request_id: String,
+) -> Result<Installed, AppError> {
+    Ok(manager
+        .reload(
+            read_package(&app, &path),
+            id,
+            revision,
+            digest,
+            grants,
+            request_id,
+        )
+        .await?)
+}
+
+#[tauri::command]
 pub async fn plugin_change(
     manager: State<'_, PluginManager>,
     id: String,

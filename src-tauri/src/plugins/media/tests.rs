@@ -458,6 +458,8 @@ fn workflow(host: &PluginManager, base: &str) -> Workflow {
         needs_regrant: false,
         has_model_key: false,
         model_key_unavailable: false,
+        dynamic_permissions: vec![],
+        has_catalog: false,
         services: Some(ServiceState {
             settings: Default::default(),
             accounts: Vec::new(),

@@ -23,18 +23,21 @@ pub(super) struct Host {
     info: Option<Vec<u8>>,
 }
 
+pub(super) fn granted_info(grants: &[String]) -> Option<String> {
+    grants.iter().any(|g| g == HOST_INFO).then(|| {
+        serde_json::json!({
+            "platform": std::env::consts::OS,
+            "arch": std::env::consts::ARCH,
+            "app": env!("CARGO_PKG_VERSION"),
+            "api": API_VERSION,
+        })
+        .to_string()
+    })
+}
+
 impl Host {
     pub fn new(grants: &[String]) -> Self {
-        let info = grants.iter().any(|g| g == HOST_INFO).then(|| {
-            serde_json::json!({
-                "platform": std::env::consts::OS,
-                "arch": std::env::consts::ARCH,
-                "app": env!("CARGO_PKG_VERSION"),
-                "api": API_VERSION,
-            })
-            .to_string()
-            .into_bytes()
-        });
+        let info = granted_info(grants).map(String::into_bytes);
         let clock = Instant::now();
         Self {
             limits: Limits,

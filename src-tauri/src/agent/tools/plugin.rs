@@ -237,6 +237,10 @@ impl AgentTool for AgentPluginTool {
         true
     }
 
+    fn plugin_extension(&self) -> Option<(&ExtensionTarget, ExtensionCall<'_>)> {
+        Some((&self.access.target, ExtensionCall::Tool(&self.spec.id)))
+    }
+
     fn approval_metadata(&self) -> Option<Value> {
         Some(
             self.access

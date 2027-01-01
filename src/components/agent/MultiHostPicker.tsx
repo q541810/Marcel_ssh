@@ -6,7 +6,7 @@ import { useConnectionStore } from '@/stores/connectionStore';
 import { useSessionStore } from '@/stores/sessionStore';
 import { usePrivacyMode } from '@/hooks/usePrivacyMode';
 import { formatConnLabel, formatSessionAddress, sessionHost } from '@/lib/privacy';
-import { useAnimatedPresence } from '@/hooks/useAnimatedPresence';
+import { useAgentPopover } from './useAgentPopover';
 
 /**
  * 多机操控「目标机器」选择器（Agent 面板顶栏，新建会话按钮左侧）。
@@ -35,8 +35,7 @@ export default function MultiHostPicker() {
   // 隐私模式：机器清单里的 user@host:port 也要脱敏（与连接列表同一口径）
   const privacyMode = usePrivacyMode();
 
-  const [open, setOpen] = useState(false);
-  const presence = useAnimatedPresence(open);
+  const { open, setOpen, presence } = useAgentPopover();
   const rootRef = useRef<HTMLDivElement>(null);
   /** 弹窗本体 ref：portal 到 body 后用于点击外部关闭判断。 */
   const popoverRef = useRef<HTMLDivElement>(null);
@@ -76,7 +75,7 @@ export default function MultiHostPicker() {
     };
     document.addEventListener('mousedown', onDown);
     return () => document.removeEventListener('mousedown', onDown);
-  }, [open]);
+  }, [open, setOpen]);
 
   // 打开时测量触发按钮位置，把弹窗钳制在视口内并选择展开方向：
   // - fixed 定位可避免被 agent 面板的 overflow 祖先裁剪（窄面板下右缘/底缘

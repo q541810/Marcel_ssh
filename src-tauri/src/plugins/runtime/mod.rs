@@ -1,16 +1,21 @@
-//! 同步的 WASM 执行边界。调用方在阻塞线程上独占实例，错误后必须丢弃。
+//! 后端执行边界。调用方在阻塞线程上独占实例，错误后必须丢弃。
 //! 不传递 AppHandle、目录、外部句柄、系统环境变量或凭据。
 
 mod imports;
+mod javascript;
+#[cfg(test)]
+mod javascript_tests;
 mod limits;
 #[cfg(test)]
 mod tests;
 
 use self::imports::Host;
 use crate::plugins::{
-    package::{Manifest, Package},
+    package::{Manifest, Package, RUNTIME_JS},
     PluginError, Result,
 };
+pub(super) use javascript::{JS_MAX_HEAP_BYTES, JS_MAX_IMPORT_DEPTH, JS_MAX_STACK_BYTES};
+pub(super) use limits::MEMORY_BYTES as WASM_LINEAR_MEMORY_BYTES;
 use std::time::{Duration, Instant};
 use wasmi::{
     Config, Engine, ExternType, Linker, Memory, Module, Store, TrapCode, TypedFunc,
@@ -24,7 +29,14 @@ const CALL_TIME: Duration = Duration::from_secs(2);
 const SLICE: u64 = 500_000;
 const MAX_SLICE: u64 = 32 * 1024 * 1024;
 
-pub struct Guest {
+pub struct Guest(Instance);
+
+enum Instance {
+    Wasm(Box<WasmGuest>),
+    Javascript(javascript::Engine),
+}
+
+struct WasmGuest {
     store: Store<Host>,
     memory: Memory,
     ptr: usize,
@@ -37,24 +49,41 @@ pub struct Guest {
 pub(super) struct Program {
     pub manifest: Manifest,
     pub digest: String,
-    module: Module,
+    module: Code,
+}
+
+enum Code {
+    Wasm(Module),
+    // 只缓存包内源码。执行时新建解释器、模块图和事件队列，不复用任何请求的状态。
+    Javascript(Vec<u8>),
 }
 
 impl Program {
     pub fn compile(pkg: Package) -> Result<Self> {
         Ok(Self {
-            module: compile(&pkg.wasm, 0)?,
+            module: if pkg.manifest.runtime == RUNTIME_JS {
+                Code::Javascript(pkg.wasm)
+            } else {
+                Code::Wasm(compile(&pkg.wasm, 0)?)
+            },
             manifest: pkg.manifest,
             digest: pkg.digest,
         })
     }
 
-    pub fn instantiate(&self, grants: &[String], cancel: &dyn Fn() -> bool) -> Result<Guest> {
+    pub fn instantiate(
+        &self,
+        grants: &[String],
+        cancel: impl Fn() -> bool + Send + Sync + 'static,
+    ) -> Result<Guest> {
         self.manifest.check_grants(grants)?;
         if cancel() {
             return Err(PluginError::Cancelled);
         }
-        Guest::instantiate(self.module.clone(), &self.manifest, grants, cancel)
+        match &self.module {
+            Code::Wasm(module) => Guest::wasm(module.clone(), &self.manifest, grants, &cancel),
+            Code::Javascript(bytes) => Guest::js(bytes, &self.manifest, grants, cancel),
+        }
     }
 }
 
@@ -109,8 +138,20 @@ fn prepare(module: Module, manifest: &Manifest, grants: &[String]) -> Result<Pre
     })
 }
 
+#[cfg(test)]
 pub fn validate(wasm: &[u8], manifest: &Manifest) -> Result<()> {
+    validate_with_cancel(wasm, manifest, || false)
+}
+
+pub(super) fn validate_with_cancel(
+    wasm: &[u8],
+    manifest: &Manifest,
+    cancel: impl Fn() -> bool + Send + Sync + 'static,
+) -> Result<()> {
     manifest.check()?;
+    if manifest.runtime == RUNTIME_JS {
+        return javascript::validate(wasm, cancel);
+    }
     prepare(compile(wasm, 1)?, manifest, &[]).map(|_| ())
 }
 
@@ -171,15 +212,70 @@ impl Guest {
         wasm: &[u8],
         manifest: &Manifest,
         grants: &[String],
-        cancel: &dyn Fn() -> bool,
+        cancel: impl Fn() -> bool + Send + Sync + 'static,
     ) -> Result<Self> {
         manifest.check_grants(grants)?;
         if cancel() {
             return Err(PluginError::Cancelled);
         }
-        Self::instantiate(compile(wasm, 1)?, manifest, grants, cancel)
+        if manifest.runtime == RUNTIME_JS {
+            Self::js(wasm, manifest, grants, cancel)
+        } else {
+            Self::wasm(compile(wasm, 1)?, manifest, grants, &cancel)
+        }
     }
 
+    fn wasm(
+        module: Module,
+        manifest: &Manifest,
+        grants: &[String],
+        cancel: &dyn Fn() -> bool,
+    ) -> Result<Self> {
+        WasmGuest::instantiate(module, manifest, grants, cancel)
+            .map(|guest| Self(Instance::Wasm(Box::new(guest))))
+    }
+
+    fn js(
+        bytes: &[u8],
+        manifest: &Manifest,
+        grants: &[String],
+        cancel: impl Fn() -> bool + Send + Sync + 'static,
+    ) -> Result<Self> {
+        javascript::Engine::load(bytes, manifest, grants, cancel)
+            .map(|guest| Self(Instance::Javascript(guest)))
+    }
+
+    pub fn call(
+        &mut self,
+        op: u32,
+        input: &str,
+        cancel: impl Fn() -> bool + Send + Sync + 'static,
+    ) -> Result<String> {
+        self.invoke(op, input, false, cancel)
+    }
+
+    pub(super) fn invoke(
+        &mut self,
+        op: u32,
+        input: &str,
+        workflow: bool,
+        cancel: impl Fn() -> bool + Send + Sync + 'static,
+    ) -> Result<String> {
+        match &mut self.0 {
+            Instance::Wasm(guest) => guest.call(op, input, &cancel),
+            Instance::Javascript(guest) => guest.call(op, input, workflow, cancel),
+        }
+    }
+
+    pub fn memory_bytes(&self) -> usize {
+        match &self.0 {
+            Instance::Wasm(guest) => guest.memory.data_size(&guest.store),
+            Instance::Javascript(guest) => guest.memory_bytes(),
+        }
+    }
+}
+
+impl WasmGuest {
     fn instantiate(
         module: Module,
         manifest: &Manifest,
@@ -268,9 +364,5 @@ impl Guest {
             .map_err(|_| PluginError::Runtime("插件返回的内容不是有效 UTF-8 文本".into()));
         buffer[..n.max(input.len())].zeroize();
         output
-    }
-
-    pub fn memory_bytes(&self) -> usize {
-        self.memory.data_size(&self.store)
     }
 }

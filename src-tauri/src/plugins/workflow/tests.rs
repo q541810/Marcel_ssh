@@ -124,7 +124,7 @@ fn only_one_named_operation_is_accepted_and_routes_cannot_rewrite_the_request() 
 
 // 每次 run 取下一步脚本，最后一步循环，便于测试无限请求。只有同一实例能
 // 走到第二步，且下一次手动运行必须再从第一步开始。
-fn script(outputs: &[&str]) -> String {
+pub(in crate::plugins) fn script(outputs: &[&str]) -> String {
     use std::fmt::Write;
     let mut data = String::new();
     let mut code = String::new();

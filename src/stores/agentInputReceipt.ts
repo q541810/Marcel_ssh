@@ -14,22 +14,6 @@ export interface PendingAgentInput extends Pick<StartTaskOptions, 'onInputAccept
   undoMessages: () => void;
 }
 
-/** 只在后端确认写入后取标题，避免插件改写或拒绝前的原文提前写进会话列表。 */
-function showSavedTitle(conversationId: string, messageId: string) {
-  useConversationStore.setState((state) => {
-    const conversation = state.conversations[conversationId];
-    if (!conversation || conversation.title !== '新会话') return state;
-    const message = state.messages[conversationId]?.find((m) => m.role === 'user');
-    if (!message?.dbId || message.id !== messageId) return state;
-    const metadata = message.userInput;
-    const seed = (metadata?.text ?? message.content).trim()
-      || metadata?.textAttachments[0]?.name.trim() || metadata?.skills?.[0]?.name.trim() || '[image]';
-    // 先截 60 个 UTF-16 码元，避开长粘贴内容的整段展开，再与后端同取 30 个 Unicode 标量。
-    const title = Array.from(seed.slice(0, 60)).slice(0, 30).join('');
-    return { conversations: { ...state.conversations, [conversationId]: { ...conversation, title } } };
-  });
-}
-
 /** 被拦下的消息只回草稿或原队首。沿用输入时持有的图片，避免把缓存路径误认成原件。 */
 function returnToDraft(key: string, message: AgentMessage, images: (Blob | string)[]) {
   const userInput: UserInputMetadata = message.userInput ?? {
@@ -112,7 +96,18 @@ export function createInputReceipt(
       const accepted = pending?.onInputAccepted;
       pending = undefined;
       accepted?.();
-      if (messageId) showSavedTitle(conversationId, messageId);
+    },
+    // 插件可能稍后才生成标题，也可能没生成。两端只显示宿主真正写入的结果，
+    // 已改名、消息撤回或其他回合的迟到事件都不能覆盖当前标题。
+    title(dbId: string, title: string) {
+      if (!messageId || rejected || !dbId || !title.trim()) return;
+      useConversationStore.setState((state) => {
+        const conversation = state.conversations[conversationId];
+        if (!conversation || !['', '新会话'].includes(conversation.title.trim())) return state;
+        const message = state.messages[conversationId]?.find((m) => m.id === messageId);
+        if (message?.role !== 'user' || message.dbId !== dbId) return state;
+        return { conversations: { ...state.conversations, [conversationId]: { ...conversation, title } } };
+      });
     },
     finishRejection(detail: string) {
       if (!rejected) return false;

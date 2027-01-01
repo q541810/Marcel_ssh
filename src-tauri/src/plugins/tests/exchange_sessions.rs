@@ -13,6 +13,8 @@ use super::*;
 mod automation_slots;
 #[path = "exchange_boundaries.rs"]
 mod boundaries;
+#[path = "job_sessions.rs"]
+mod job_sessions;
 
 const CALL: &str = r#"{"call":{"id":"echo","input":{"v":4}}}"#;
 const RESUME: &str = r#"{"call":{"id":"echo","input":{"v":4},"resume":{"stage":"accept"}}}"#;
@@ -211,6 +213,17 @@ async fn optional_and_required_activation_are_distinct_and_an_old_turn_cannot_fo
     select(&host, &c, "echo", &provider).await;
     let (turn, _, _) = host.task_extensions().await.unwrap();
     assert_eq!(run(&turn, &c, "hello").await.unwrap(), "done");
+    // 两份记录分别归属调用者和接收者，任务快照与管理页共享本机记录。
+    for (item, kind) in [(&c, "手动操作"), (&provider, "插件间调用")] {
+        let report = host
+            .diagnostics(item.manifest.id.clone(), item.revision.clone(), false)
+            .await
+            .unwrap();
+        let report = serde_json::to_value(report).unwrap();
+        assert_eq!(report["records"][0]["kind"], kind);
+        assert_eq!(report["records"][0]["outcome"], "成功");
+        assert_eq!(report["records"][0]["peakBytes"], 65536);
+    }
     select(&host, &c, "echo", &provider).await;
     assert!(matches!(
         run(&turn, &c, "hello").await,

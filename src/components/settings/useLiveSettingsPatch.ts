@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef } from 'react';
 import { useSettingsStore } from '@/stores/settingsStore';
+import { useThemePreview } from '@/hooks/useUiTheme';
 import type { AppSettings } from '@/lib/types';
 
 /** 最后一次改动到落库的静默时长：连续调色（拖取色器/滑条）只落一次盘。 */
@@ -16,7 +17,7 @@ const PERSIST_DEBOUNCE_MS = 350;
  */
 export function useLiveSettingsPatch() {
   const settings = useSettingsStore((s) => s.settings);
-  const preview = useSettingsStore((s) => s.preview);
+  const preview = useThemePreview();
 
   const pendingRef = useRef<Partial<AppSettings>>({});
   const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null);

@@ -4,7 +4,7 @@ import { useDebugStore, DEBUG_REASONING_EFFORTS } from "@/stores/debugStore";
 import { effectiveModel, modelLabel, modelReasoningEfforts } from "@/lib/llmRegistry";
 import type { AgentConversation, AgentMode, LlmRegistry, SessionStatus, Skill } from "@/lib/types";
 import { AgentDraft, AgentTextarea } from "../AgentDraft";
-import { AgentInputPlugins } from "../AgentInputPlugins";
+import { AgentComposerLayout } from "../AgentComposerLayout";
 import { useAgentInputMaxHeight } from "@/hooks/useViewportSize";
 import { useFileDrop } from "@/hooks/useFileDrop";
 import AgentCommandMenu, {
@@ -149,98 +149,99 @@ export function AgentComposer({
           onFork={onFork}
           onClose={() => setInput("")}
         />
-        {/* Input field — 顶部整行，操作工具条移至下方 */}
-        <AgentTextarea
-          draftKey={attachments.draftKey}
-          ref={inputRef}
-          rows={1}
-          maxHeight={inputMaxHeight}
-          onKeyDown={onKeyDown}
-          onPaste={handlePaste}
-          placeholder={
-            activeSessionStatus === "connecting"
-              ? "正在连接服务器..."
-              : canInteract
-                ? isRunning
-                  ? "补充消息，回车加入队列…"
-                  : "描述您想要做的事情，输入 / 可查看命令..."
-                : "请先连接到服务器..."
+        <AgentComposerLayout
+          enabled={canInteract}
+          conversationId={attachments.conversationId}
+          commandOpen={commandMenuOpen}
+          editor={
+            <AgentTextarea
+              draftKey={attachments.draftKey}
+              ref={inputRef}
+              rows={1}
+              maxHeight={inputMaxHeight}
+              onKeyDown={onKeyDown}
+              onPaste={handlePaste}
+              placeholder={
+                activeSessionStatus === "connecting"
+                  ? "正在连接服务器..."
+                  : canInteract
+                    ? isRunning
+                      ? "补充消息，回车加入队列…"
+                      : "描述您想要做的事情，输入 / 可查看命令..."
+                    : "请先连接到服务器..."
+              }
+              disabled={!canInteract}
+              className="w-full px-4 pt-3 pb-1.5 text-read text-fg placeholder:text-fg-tertiary bg-transparent outline-none disabled:opacity-50 resize-none overflow-y-auto leading-relaxed"
+            />
           }
-          disabled={!canInteract}
-          className="w-full px-4 pt-3 pb-1.5 text-read text-fg placeholder:text-fg-tertiary bg-transparent outline-none disabled:opacity-50 resize-none overflow-y-auto leading-relaxed"
+          tools={<>
+            {/* + 附件按钮 — 图片/文本文件导入 */}
+            <button
+              type="button"
+              onClick={() => void handleAttach()}
+              disabled={!canInteract}
+              className="flex-shrink-0 p-1.5 -ml-0.5 rounded-full text-fg-secondary hover:text-fg hover:bg-state-mid/50 disabled:opacity-30 disabled:cursor-not-allowed transition-colors duration-120 pressable"
+              title="添加图片或文本文件"
+              aria-label="添加图片或文本文件"
+            >
+              <Plus className="w-[18px] h-[18px]" strokeWidth={1.5} />
+            </button>
+            {/* Mode selector — 空间不足时可收缩，文案窄时优先让位 */}
+            <ModeSelector mode={mode} setMode={setMode}
+              profileSession={{ conversationId: activeConversationId, registry, setConversationModel }} />
+
+            {/* 模型设置：模型切换与思考强度合并为一个入口。 */}
+            {(() => {
+              // 生效模型语义：会话记忆 → 全局最近使用 → 首个
+              const effModel = effectiveModel(registry, activeConversation?.modelId);
+              const declaredEfforts = modelReasoningEfforts(effModel);
+              const efforts = declaredEfforts.length > 0
+                ? declaredEfforts
+                : forceReasoningEffortPicker
+                  ? DEBUG_REASONING_EFFORTS
+                  : [];
+              return (
+                <ReasoningEffortPicker
+                  key={`${activeConversationId}:${effModel?.id}`}
+                  value={activeConversation?.reasoningEffort}
+                  efforts={efforts}
+                  modelName={modelLabel(effModel)}
+                  registry={registry}
+                  modelId={activeConversation?.modelId}
+                  onModelChange={(modelId) => {
+                    if (!activeConversationId) return;
+                    void setConversationModel(activeConversationId, modelId);
+                  }}
+                  onChange={(effort) => {
+                    if (!activeConversationId) return;
+                    return setConversationEffort(activeConversationId, effort);
+                  }}
+                  disabled={!canInteract || !activeConversationId}
+                />
+              );
+            })()}
+          </>}
+          actions={(editorVisible) => (editorVisible || isRunning || isCompacting) && (
+            <SendControlButton
+              isRunning={isRunning}
+              isStopping={isStopping}
+              isCompacting={isCompacting}
+              canQueue={
+                editorVisible && hasContent && !attachments.sendBlockedReason && canInteract
+              }
+              disabled={
+                !isRunning &&
+                !isCompacting &&
+                (!hasContent || !!attachments.sendBlockedReason || !canInteract)
+              }
+              onSend={onSend}
+              onInsert={onInsert}
+              conversationId={attachments.conversationId}
+              onStop={onStop}
+              onCancelCompaction={onCancelCompaction}
+            />
+          )}
         />
-
-        <AgentInputPlugins />
-
-        {/* Toolbar：+ 附件 / 模式 / 模型 —— 发送按钮右对齐 */}
-        <div className="flex items-center px-1.5 pb-1.5">
-          {/* + 附件按钮 — 图片/文本文件导入 */}
-          <button
-            type="button"
-            onClick={() => void handleAttach()}
-            disabled={!canInteract}
-            className="flex-shrink-0 p-1.5 -ml-0.5 rounded-full text-fg-secondary hover:text-fg hover:bg-state-mid/50 disabled:opacity-30 disabled:cursor-not-allowed transition-colors duration-120 pressable"
-            title="添加图片或文本文件"
-            aria-label="添加图片或文本文件"
-          >
-            <Plus className="w-[18px] h-[18px]" strokeWidth={1.5} />
-          </button>
-          {/* Mode selector — 空间不足时可收缩，文案窄时优先让位 */}
-          <ModeSelector mode={mode} setMode={setMode}
-            profileSession={{ conversationId: activeConversationId, registry, setConversationModel }} />
-
-          {/* 模型设置：模型切换与思考强度合并为一个入口。 */}
-          {(() => {
-            // 生效模型语义：会话记忆 → 全局最近使用 → 首个
-            const effModel = effectiveModel(registry, activeConversation?.modelId);
-            const declaredEfforts = modelReasoningEfforts(effModel);
-            const efforts = declaredEfforts.length > 0
-              ? declaredEfforts
-              : forceReasoningEffortPicker
-                ? DEBUG_REASONING_EFFORTS
-                : [];
-            return (
-              <ReasoningEffortPicker
-                key={`${activeConversationId}:${effModel?.id}`}
-                value={activeConversation?.reasoningEffort}
-                efforts={efforts}
-                modelName={modelLabel(effModel)}
-                registry={registry}
-                modelId={activeConversation?.modelId}
-                onModelChange={(modelId) => {
-                  if (!activeConversationId) return;
-                  void setConversationModel(activeConversationId, modelId);
-                }}
-                onChange={(effort) => {
-                  if (!activeConversationId) return;
-                  return setConversationEffort(activeConversationId, effort);
-                }}
-                disabled={!canInteract || !activeConversationId}
-              />
-            );
-          })()}
-
-          <div className="flex-1" />
-
-          <SendControlButton
-            isRunning={isRunning}
-            isStopping={isStopping}
-            isCompacting={isCompacting}
-            canQueue={
-              hasContent && !attachments.sendBlockedReason && canInteract
-            }
-            disabled={
-              !isRunning &&
-              !isCompacting &&
-              (!hasContent || !!attachments.sendBlockedReason || !canInteract)
-            }
-            onSend={onSend}
-            onInsert={onInsert}
-            conversationId={attachments.conversationId}
-            onStop={onStop}
-            onCancelCompaction={onCancelCompaction}
-          />
-        </div>
       </div>
       </div>
     </div>

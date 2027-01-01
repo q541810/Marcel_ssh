@@ -10,6 +10,8 @@
  * `riskRuleNav` 里的常量必须是这里存在的 id（`settingsCatalog.test.ts` 会校验）。
  */
 
+import type { UiEntry } from './pluginUi';
+
 export type SettingsPageId =
   | 'model'
   | 'agent'
@@ -137,4 +139,12 @@ export function groupSettingsPages<T extends { group: SettingsGroupId }>(
     group,
     pages: pages.filter((p) => p.group === group.id),
   })).filter((g) => g.pages.length > 0);
+}
+
+/** 已授权的插件分类只参与本机导航，不占用内置页 id，也不进入应用设置草稿。 */
+export function pluginSettingsGroup(entries: readonly UiEntry[], search = '') {
+  const query = search.trim().toLowerCase();
+  const pages = entries.filter((entry) => [entry.label, entry.pluginName, entry.pluginId]
+    .some((value) => value.toLowerCase().includes(query)));
+  return { title: '插件设置', pages };
 }

@@ -16,6 +16,23 @@ pub(super) const UI_PREFIX: &str = "ui:";
 pub(super) const UI_ALL: &str = "ui:*";
 pub(super) const HOST_PREFIX: &str = "host:";
 pub(super) const HOST_ALL: &str = "host:*";
+pub(super) const STATE_PREFIX: &str = "state:";
+pub(super) const STATE_ALL: &str = "state:*";
+
+#[derive(Deserialize)]
+struct UiAssets {
+    icons: HashMap<String, String>,
+    states: HashMap<String, String>,
+}
+
+static ASSETS: LazyLock<UiAssets> = LazyLock::new(|| {
+    serde_json::from_str(include_str!("../../../../src/lib/pluginUiAssets.json"))
+        .expect("内置插件图标和状态目录格式有误")
+});
+
+pub(super) fn known_state(signal: &str) -> bool {
+    ASSETS.states.contains_key(signal)
+}
 
 /// 位置种类及是否支持按类型匹配和宿主视图取自同一份目录。
 #[derive(Deserialize)]
@@ -26,6 +43,8 @@ struct Slot {
     since: Option<String>,
     #[serde(default)]
     targets: Vec<String>,
+    #[serde(default)]
+    parts: Vec<String>,
 }
 
 static SLOTS: LazyLock<HashMap<String, Slot>> = LazyLock::new(|| {
@@ -51,12 +70,22 @@ pub(super) fn known_host_operation(operation: &str) -> bool {
     HOST_OPERATIONS.contains_key(operation)
 }
 
+pub(super) fn known_native_part(slot: &str, id: &str) -> bool {
+    SLOTS
+        .get(slot)
+        .is_some_and(|s| s.parts.iter().any(|part| part == id))
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct UiContribution {
     pub id: String,
     pub slot: String,
     pub label: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub icon: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub theme: Option<UiTheme>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub platforms: Option<Vec<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -85,6 +114,53 @@ pub struct UiContribution {
     pub web: Option<UiWebPage>,
 }
 
+/// 只接收四个颜色锚点，统一由宿主推导界面和终端的色阶。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct UiTheme {
+    bg: String,
+    card: String,
+    text_heading: String,
+    accent: String,
+}
+
+impl UiTheme {
+    fn check(&self) -> Result<()> {
+        fn luminance(hex: &str) -> Result<f64> {
+            if hex.len() != 7
+                || !hex.starts_with('#')
+                || !hex[1..].bytes().all(|b| b.is_ascii_hexdigit())
+            {
+                return Err(invalid("应用配色只接受 #RRGGBB 格式的颜色"));
+            }
+            let channel = |i: usize| {
+                let v = f64::from(u8::from_str_radix(&hex[i..i + 2], 16).unwrap()) / 255.0;
+                if v <= 0.04045 {
+                    v / 12.92
+                } else {
+                    ((v + 0.055) / 1.055).powf(2.4)
+                }
+            };
+            Ok(0.2126 * channel(1) + 0.7152 * channel(3) + 0.0722 * channel(5))
+        }
+        let bg = luminance(&self.bg)?;
+        let card = luminance(&self.card)?;
+        let text = luminance(&self.text_heading)?;
+        luminance(&self.accent)?;
+        // 文字须在两种底色的同一侧，避免中间插值后的画布与文字同色、无法操作恢复。
+        if (text < bg) != (text < card)
+            || [bg, card]
+                .iter()
+                .any(|&v| (v.max(text) + 0.05) / (v.min(text) + 0.05) < 4.5)
+        {
+            return Err(invalid(
+                "标题色须同时比外框和卡片更亮或更暗，与两者的对比度都须达到 4.5:1",
+            ));
+        }
+        Ok(())
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct UiWebPage {
@@ -109,9 +185,11 @@ pub(super) fn named_fields(json: &Value) -> bool {
             .is_some_and(|fields| fields.values().all(|v| !v.is_null()))
     }
     json.as_array().is_some_and(|entries| {
-        entries
-            .iter()
-            .all(|entry| object(entry) && entry.get("web").is_none_or(object))
+        entries.iter().all(|entry| {
+            object(entry)
+                && entry.get("web").is_none_or(object)
+                && entry.get("theme").is_none_or(object)
+        })
     })
 }
 
@@ -166,6 +244,26 @@ impl UiContribution {
                 .web
                 .as_ref()
                 .is_some_and(|web| web.actions.iter().any(|id| id == action))
+    }
+
+    fn states(&self) -> impl Iterator<Item = &str> {
+        self.inline
+            .iter()
+            .chain(&self.view)
+            .flat_map(ui_nodes::states)
+    }
+
+    pub(in crate::plugins) fn granted_states<'a>(
+        &'a self,
+        grants: &'a [String],
+    ) -> impl Iterator<Item = &'a str> {
+        let mut seen = HashSet::new();
+        self.states().filter(move |signal| {
+            seen.insert(*signal)
+                && grants
+                    .iter()
+                    .any(|key| key.strip_prefix(STATE_PREFIX) == Some(*signal))
+        })
     }
 
     /// 自定义页面的脚本、普通按钮及子位置均不能自行发出宿主操作。
@@ -223,8 +321,43 @@ impl UiContribution {
             }
         };
         let mode = self.mode.as_deref().unwrap_or("add");
-        if self.slot == "app.workspace.tab" && self.presentation.is_some() {
-            return Err(invalid("工作区标签使用固定展示方式，请省略 presentation"));
+        if self
+            .icon
+            .as_ref()
+            .is_some_and(|name| !ASSETS.icons.contains_key(name))
+        {
+            return Err(invalid("界面图标须使用应用支持的内置图标名"));
+        }
+        if kind == "theme" {
+            if self.inline.is_some()
+                || self.view.is_some()
+                || self.web.is_some()
+                || self.presentation.is_some()
+                || self.shortcut.is_some()
+                || self.key.is_some()
+                || mode != "add"
+            {
+                return Err(invalid(
+                    "应用配色入口只提供主题，不能声明页面、替换或快捷键",
+                ));
+            }
+            return self
+                .theme
+                .as_ref()
+                .ok_or_else(|| invalid("请声明 theme 配色"))?
+                .check();
+        }
+        if self.theme.is_some() {
+            return Err(invalid("只有 app.theme 入口能提供 theme 配色"));
+        }
+        if matches!(
+            self.slot.as_str(),
+            "app.workspace.tab" | "app.panel.right" | "app.panel.bottom" | "settings.category"
+        ) && self.presentation.is_some()
+        {
+            return Err(invalid(
+                "工作区标签、面板和设置分类使用固定展示方式，请省略 presentation",
+            ));
         }
         if !matches!(
             (kind, mode),
@@ -313,15 +446,36 @@ impl UiWebPage {
 }
 
 impl Manifest {
+    fn needs_ui_27_theme_or_state(&self) -> bool {
+        self.ui.iter().any(|entry| {
+            entry.theme.is_some() || entry.icon.is_some() || entry.states().next().is_some()
+        })
+    }
+
+    pub(super) fn supports_ui_state(&self, signal: &str, device: Device<'_>) -> bool {
+        known_state(signal)
+            && self.ui.iter().any(|entry| {
+                device.supports_ui_entry(entry) && entry.states().any(|state| state == signal)
+            })
+    }
+
+    pub(super) fn needs_ui_27(&self) -> bool {
+        self.needs_ui_since("2.7") || self.needs_ui_27_theme_or_state()
+    }
+
     pub(super) fn needs_ui_26(&self) -> bool {
+        self.needs_ui_since("2.6")
+    }
+
+    fn needs_ui_since(&self, since: &str) -> bool {
         self.ui.iter().any(|entry| {
             SLOTS
                 .get(&entry.slot)
-                .is_some_and(|s| s.since.as_deref() == Some("2.6"))
+                .is_some_and(|s| s.since.as_deref() == Some(since))
                 || entry.host_operations().any(|op| {
                     HOST_OPERATIONS
                         .get(op)
-                        .is_some_and(|s| s.since.as_deref() == Some("2.6"))
+                        .is_some_and(|s| s.since.as_deref() == Some(since))
                 })
         })
     }
@@ -354,15 +508,26 @@ impl Manifest {
             .filter_map(|key| key.strip_prefix(UI_PREFIX))
             .collect();
         let mut operations = HashSet::new();
+        let mut states = HashSet::new();
         for entry in &self.ui {
             if !declared.remove(entry.id.as_str()) {
                 return Err(invalid("每个界面入口须有唯一标识和对应的 ui:<id> 权限"));
             }
             entry.check(self)?;
             operations.extend(entry.host_operations());
+            states.extend(entry.states());
         }
         if !declared.is_empty() {
             return Err(invalid("插件声明的 ui:<id> 权限缺少对应的界面入口"));
+        }
+        if self.is_ui_only() || !states.is_empty() {
+            let grants: HashSet<_> = permissions
+                .clone()
+                .filter_map(|key| key.strip_prefix(STATE_PREFIX))
+                .collect();
+            if grants != states {
+                return Err(invalid("状态节点与 state:<signal> 权限须逐项对应"));
+            }
         }
         // 多个按钮可复用同一权限。无宿主按钮的旧 WASM 插件仍可保留未知的
         // 可选权限，设备在 supports_host_operation 中拒绝授予这些预留项。

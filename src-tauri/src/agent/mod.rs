@@ -6,6 +6,7 @@ pub mod context;
 pub mod conversation;
 pub mod conversation_persister;
 pub(crate) mod extensions;
+pub(crate) mod history_services;
 pub(crate) mod hooks;
 pub mod interaction;
 pub(crate) mod interjection;

@@ -30,7 +30,7 @@ const endpoint = 'https://api.example.com/' + 'a'.repeat(260);
 const granted = [...kinds.map((kind) => 'provider:' + kind), 'network:write', 'storage.local', 'files.read', 'files.write'];
 const plugin: InstalledPlugin = {
   manifest: {
-    id: 'demo.services', name: '本机服务', description: '', version: '1.0.0', api: '^2.3', formatVersion: 1,
+    id: 'demo.services', name: '本机服务', description: '', version: '1.0.0', api: '^2.7', formatVersion: 1,
     platforms: ['windows', 'android'], runtime: 'wasm32-wasip1', bufferBytes: 8, moduleSha256: 'a'.repeat(64),
     actions: [], permissions: { required: [], optional: [...granted, 'network:hidden'] },
     services: {
@@ -132,9 +132,9 @@ describe('服务提供方', () => {
     plugins = [{
       ...plugin, grants: [...granted, ...required],
       manifest: {
-        ...plugin.manifest, api: '^2.4', ui: [contribution],
+        ...plugin.manifest, ui: [contribution],
         permissions: { ...plugin.manifest.permissions, required },
-        actions: [{ id: 'save', name: '保存', op: 5 }],
+        actions: [{ id: 'save', name: '保存', op: 1 + kinds.length }],
       },
     }];
     await render(false);
@@ -214,6 +214,7 @@ describe('服务提供方', () => {
       expect(write).not.toHaveBeenCalled();
       await choose('webSearch', plugin.manifest.id);
       expect(host.textContent).toContain('搜索词');
+      expect(host.textContent).toContain('按组合中的联网搜索设置执行');
       expect(host.textContent).not.toContain('文件内容可能上传');
       expect(write).not.toHaveBeenCalled();
       write.mockResolvedValueOnce(selected('webSearch', 'r1', 'selected'));
@@ -226,6 +227,31 @@ describe('服务提供方', () => {
     } finally {
       stop();
     }
+  });
+
+  it.each([false, true])('新服务只显示本机可选项与待修复的选择，文件编辑须确认（手机 %s）', async (mobile) => {
+    plugins = [
+      { ...plugin, grants: ['provider:fileEdit'] },
+      { ...plugin, manifest: { ...plugin.manifest, id: 'demo.disabled' }, enabled: false },
+    ];
+    bindings = selected('taskPolicy', null, 'stale');
+    await render(mobile);
+    const section = host.querySelector('section[aria-label="服务提供方"]')!;
+    expect(host.textContent).toContain('可在下方「服务提供方」中管理文件编辑。');
+    expect(host.textContent).toContain('可在「管理」中授权所需服务。');
+    expect(section.textContent).toContain('原选择已失效');
+    expect(section.textContent).toContain('任务排序');
+    expect(section.textContent).toContain('文件编辑');
+    for (const kind of kinds.filter((kind) => !['taskPolicy', 'fileEdit'].includes(kind))) {
+      expect(section.textContent).not.toContain(providerLabels[kind]);
+    }
+    await choose('fileEdit', plugin.manifest.id);
+    expect(section.textContent).toContain('编辑器全文');
+    expect(section.textContent).toContain('保存时另行确认');
+    expect(section.textContent).not.toContain('按组合中的文件编辑设置执行');
+    expect(write).not.toHaveBeenCalled();
+    await click('取消');
+    expect(write).not.toHaveBeenCalled();
   });
 
   it.each([false, true])('已卸载也能看到失效服务并显式恢复内置，切换不安装或启用（手机 %s）', async (mobile) => {

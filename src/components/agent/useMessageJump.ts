@@ -98,7 +98,9 @@ export function useMessageJump({ root, scrollRef, virtualizer, slots }: Options)
       }
       const rect = target.getBoundingClientRect();
       const viewport = scroll.getBoundingClientRect();
-      const gap = match ? Math.max(0, (viewport.height - rect.height) / 2) : TOP_GAP;
+      // 时间线的宿主恢复按钮吸顶时仍要露出目标消息的第一行。
+      const controls = scroll.querySelector<HTMLElement>('[data-plugin-layout-toggle]')?.offsetHeight ?? 0;
+      const gap = match ? Math.max(controls, (viewport.height - rect.height) / 2) : TOP_GAP + controls;
       const delta = rect.top - viewport.top - gap;
       if (Math.abs(delta) > 2 || (nested && waited === 1)) {
         if (nested && mark && waited === 1) {

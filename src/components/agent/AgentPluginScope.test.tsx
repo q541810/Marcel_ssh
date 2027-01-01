@@ -17,6 +17,7 @@ import { useSessionStore } from '@/stores/sessionStore';
 import { useSettingsStore } from '@/stores/settingsStore';
 import { useTaskStore } from '@/stores/taskStore';
 import { AgentInputPlugins } from './AgentInputPlugins';
+import { AgentComposerLayout } from './AgentComposerLayout';
 import { AgentPluginScope } from './AgentPluginScope';
 import { AgentTextarea } from './AgentDraft';
 import AgentMessage from './AgentMessage';
@@ -74,14 +75,17 @@ function Panel({ enabled, live }: { enabled: boolean; live: boolean }) {
     subscribeText: false,
   });
   const input = useRef<HTMLTextAreaElement>(null);
+  const editor = <AgentTextarea draftKey={draftKey} maxHeight={300} ref={input} aria-label="发送区" />;
   return (
     <AgentPluginScope session={session} enabled={enabled} attachments={attachments}
       inputRef={input} userJustSentRef={useRef(false)}>
       <MessageJumpContext.Provider value={live ? { conversationId: 'chat' } : null}>
         {message && <AgentMessage message={message} />}
       </MessageJumpContext.Provider>
-      <AgentTextarea draftKey={draftKey} maxHeight={300} ref={input} aria-label="发送区" />
-      <AgentInputPlugins />
+      {entries.some((item) => item.contribution.slot === 'agent.composer')
+        ? <AgentComposerLayout enabled={enabled} conversationId="chat" commandOpen={false}
+            editor={editor} tools={null} actions={() => null} />
+        : <>{editor}<AgentInputPlugins /></>}
     </AgentPluginScope>
   );
 }
@@ -151,6 +155,35 @@ afterEach(() => {
 });
 
 describe('主对话宿主动作', () => {
+  it.each([false, true])('重排编辑器不自动授权草稿，拒绝和撤权后原生草稿不进入插件表单，手机 %s', async (mobile) => {
+    const read = entry('draft.read', '', 'agent.composer');
+    read.contribution.mode = 'replace';
+    read.contribution.inline = { kind: 'stack', children: [
+      read.contribution.inline!, { kind: 'native', id: 'editor' },
+      { kind: 'text', text: '模板 {{values.editor}} {{context.draft}}' },
+    ] };
+    entries = [read];
+    await render(mobile);
+    const original = mount.querySelector<HTMLTextAreaElement>('[aria-label="发送区"]')!;
+    expect(original.value).toBe('原草稿');
+    expect(output('draft.read')).toBe('');
+    await request('draft.read');
+    expect(document.querySelector('[role="dialog"]')?.textContent).toContain('原草稿');
+    await answer(false);
+    expect(output('draft.read')).toBe('');
+    await request('draft.read');
+    await answer();
+    expect(output('draft.read')).toBe('原草稿');
+    expect(mount.textContent).not.toContain('模板 原草稿');
+    await render(mobile, false);
+    expect(button('draft.read')).toBeNull();
+    expect(mount.querySelector('[aria-label="发送区"]')).toBe(original);
+    expect(original.value).toBe('原草稿');
+    await render(mobile);
+    expect(output('draft.read')).toBe('');
+    expect(JSON.stringify(invoke.mock.calls)).not.toContain('原草稿');
+  });
+
   it.each([false, true])('确认只显示真实草稿，不读附件、技能或插件伪造的预览，手机 %s', async (mobile) => {
     entries = [entry('draft.read', '伪造内容')];
     useAgentDraftStore.getState().addSkill(draftKey, { skillId: 'one', name: '技能', content: '私密技能' });

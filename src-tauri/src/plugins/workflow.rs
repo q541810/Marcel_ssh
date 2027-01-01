@@ -2,7 +2,7 @@
 //! 的路由或本机存储操作；请求目标、身份和设置在进入这次调用时就已绑定。
 mod http;
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;
 
 pub(crate) use http::plugin_http_client;
 pub(super) use http::RequestMode;
@@ -18,7 +18,7 @@ use super::dispatch::{Delivery, Dispatch};
 use super::execution::Target;
 use super::extensions::{Authority, ExtensionIo};
 use super::manager::blocking;
-use super::model::GuestSession;
+use super::model::{GuestCall, GuestSession};
 use super::registry::Registry;
 use super::storage::Storage;
 use super::{
@@ -310,6 +310,7 @@ impl Workflow {
                 kind: None,
                 chain: None,
                 memory: None,
+                job_attempt: None,
             });
         if self.dispatch.is_none() {
             authority.verify().await?;
@@ -318,7 +319,7 @@ impl Workflow {
         for index in 0..=MAX_OPERATIONS {
             active(&cancel)?;
             self.check_size(&next)?;
-            let output = Zeroizing::new(guest.call(op, &next).await?);
+            let output = Zeroizing::new(guest.call(op, &next, GuestCall::Workflow).await?);
             drop(next);
             active(&cancel)?;
             let step = object::<Step>(&output)?;

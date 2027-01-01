@@ -104,6 +104,47 @@ impl ExchangeSnapshot {
         Ok(self.endpoints(id, revision)?.required.clone())
     }
 
+    /// 长任务可能在另一进程恢复，须核对启动时可到达的协作双方和具体选择。
+    /// 仅遍历这个入口相关的边；无关插件的切换不会使任务失效。
+    pub(in crate::plugins) fn job_routes(
+        &self,
+        root: &ExtensionTarget,
+    ) -> Result<Vec<ExchangeRoute>> {
+        let mut routes = BTreeMap::new();
+        let mut pending = vec![(root.clone(), true)];
+        let mut seen = std::collections::HashSet::new();
+        while let Some((item, can_send)) = pending.pop() {
+            if !seen.insert((item.id.clone(), can_send)) {
+                continue;
+            }
+            let endpoints = self.endpoints(&item.id, &item.revision)?;
+            // 必需订阅按依赖方向验证发布者是否就绪。发布者没有接收本任务
+            // 数据的路径时，其余可选服务及订阅者与这份检查点无关。
+            for route in &endpoints.required {
+                let peer = if route.target.id == item.id {
+                    &route.source
+                } else {
+                    &route.target
+                };
+                pending.push((peer.clone(), false));
+                routes.insert(&route.selection, route.clone());
+            }
+            if !can_send {
+                continue;
+            }
+            for route in endpoints
+                .calls
+                .values()
+                .flatten()
+                .chain(endpoints.events.values().flatten())
+            {
+                pending.push((route.target.clone(), true));
+                routes.insert(&route.selection, route.clone());
+            }
+        }
+        Ok(routes.into_values().collect())
+    }
+
     /// 只暴露已授权、已选择且双方都就绪的能力标识。
     pub(in crate::plugins) fn available(&self, id: &str, revision: &str) -> Result<Vec<String>> {
         Ok(self

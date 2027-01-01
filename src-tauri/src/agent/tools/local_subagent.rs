@@ -480,11 +480,14 @@ impl AgentTool for LocalSubagentTool {
                 state.settings.read().await.agent_mode_settings.clone()
             }
         };
-        if needs_explicit_dispatch_approval(
-            parent_mode.as_ref(),
-            self.disposition(),
-            &agent_settings,
-        ) {
+        // 经过插件改写的指令已经按最终参数单独确认，不能按默认模式推断它没问过。
+        if !ctx.dispatch_approved
+            && needs_explicit_dispatch_approval(
+                parent_mode.as_ref(),
+                self.disposition(),
+                &agent_settings,
+            )
+        {
             set_task_status(&state, &parent_task_id, AgentStatus::WaitingApproval);
             let approval =
                 ApprovalManager::new(ctx.app_handle.clone(), state.agent_interaction.clone());
@@ -617,6 +620,7 @@ impl AgentTool for LocalSubagentTool {
                         }
                         .to_string(),
                         host: local_host,
+                        role: None,
                     },
                 ) {
                     log::warn!("记录本机子agent派发参数失败（之后无法续派）: {}", e);

@@ -1,6 +1,6 @@
 import { Check, ChevronDown } from 'lucide-react';
-import { useEffect, useRef, useState } from "react";
-import { useAnimatedPresence } from "@/hooks/useAnimatedPresence";
+import { useEffect, useRef } from "react";
+import { useAgentPopover } from "../useAgentPopover";
 import { useModePulse } from "@/hooks/useModePulse";
 import { AGENT_MODES } from "@/lib/constants";
 import type { AgentMode } from "@/lib/types";
@@ -17,9 +17,8 @@ type ModeSelectorProps = {
 
 /** 模式切换器：按钮 + 上弹 listbox（自持开关状态与点外关闭）。 */
 export function ModeSelector({ mode, setMode, profileSession }: ModeSelectorProps) {
-  const [modeDrawerOpen, setModeDrawerOpen] = useState(false);
+  const { open: modeDrawerOpen, setOpen: setModeDrawerOpen, presence: modeDrawerPresence } = useAgentPopover();
   const profiles = usePluginProfiles(profileSession, { Sheet: Modal, Picker: Select }, () => setModeDrawerOpen(false));
-  const modeDrawerPresence = useAnimatedPresence(modeDrawerOpen);
   const drawerRef = useRef<HTMLDivElement>(null);
   const pulse = useModePulse(mode);
   const currentModeInfo =
@@ -34,10 +33,10 @@ export function ModeSelector({ mode, setMode, profileSession }: ModeSelectorProp
     };
     document.addEventListener("mousedown", handler);
     return () => document.removeEventListener("mousedown", handler);
-  }, [modeDrawerOpen]);
+  }, [modeDrawerOpen, setModeDrawerOpen]);
 
   return (
-    <div className="relative min-w-0" ref={drawerRef}>
+    <div className="relative min-w-0" ref={drawerRef} data-agent-mode>
       <button
         type="button"
         onClick={() => setModeDrawerOpen((v) => !v)}

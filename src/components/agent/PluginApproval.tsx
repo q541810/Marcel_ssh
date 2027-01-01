@@ -2,8 +2,14 @@ import { Plug } from 'lucide-react';
 import { memo } from 'react';
 import { PluginQueryDisclosure } from '@/components/plugins/PluginQueryDisclosure';
 import type { ServiceRoute } from '@/lib/localPlugins';
-import { isPluginApproval, isWorkflowApproval, toolLabel, toolSpec } from '@/lib/toolCatalog';
+import {
+  isLocalExecutionTool, isPluginApproval, isWorkflowApproval,
+  toolLabel, toolSpec, toolTargetHost, workflowApprovalTitles,
+} from '@/lib/toolCatalog';
 import type { ToolCallInfo } from '@/lib/types';
+import { ApprovalTarget } from './ApprovalTarget';
+import { PluginRouteApproval } from './PluginRouteApproval';
+import { HIDDEN_FORMATTING, singleLine } from './pluginApprovalLabels';
 
 type PluginApprovalMetadata = {
   kind: 'pluginApproval';
@@ -19,12 +25,32 @@ type PluginApprovalMetadata = {
   handoff?: 'data' | 'files';
 };
 
-// 对齐宿主的清单标签校验。保留正常的双向文本和表情组合字符。
-const HIDDEN_FORMATTING = /[\u061c\u200b\u200e\u200f\u2028-\u202e\u2060-\u206f\ufeff]/gu;
+function visibleJson(raw: string) {
+  // JSON 不自动转义双向排版控制符，原样显示会重排后面的字段和值。
+  return raw.replace(
+    HIDDEN_FORMATTING,
+    (char) => '\\u' + char.charCodeAt(0).toString(16).padStart(4, '0'),
+  );
+}
 
-function singleLine(value: unknown): value is string {
-  return typeof value === 'string' && !!value.trim() && !/\p{Cc}/u.test(value) &&
-    value.search(HIDDEN_FORMATTING) === -1;
+function isRole(value: unknown): value is { name: string; instructions: string; tools: string[] } {
+  if (!value || typeof value !== 'object') return false;
+  const role = value as Record<string, unknown>;
+  return singleLine(role.name) && typeof role.instructions === 'string' &&
+    !!role.instructions.trim() && role.instructions.search(HIDDEN_FORMATTING) === -1 &&
+    Array.isArray(role.tools) && role.tools.every(singleLine);
+}
+
+function delegatedModeNotice(mode: unknown, tools?: string[]) {
+  const commands = tools?.some((tool) => toolSpec(tool)?.payload === 'command') ?? true;
+  if (mode === 'plan') {
+    return commands ? '以 Plan 模式调研，仍可按设置运行命令。' : '以 Plan 模式调研。';
+  }
+  const edits = tools?.some((tool) => toolSpec(tool)?.payload === 'file-change') ?? true;
+  if (edits && commands) return '以 Agent 模式执行，可修改文件和运行命令。';
+  if (commands) return '以 Agent 模式执行，可运行命令。';
+  if (edits) return '以 Agent 模式执行，可修改文件。';
+  return '以 Agent 模式执行。';
 }
 
 function readableQueryKeys(keys: unknown) {
@@ -60,7 +86,7 @@ function hasSnapshot(value?: ToolCallInfo['metadata']): value is PluginApprovalM
 /** 两端收起审批后仍有快捷批准按钮，保留插件来源。 */
 export function ApprovalToolName({ name, metadata }: Pick<ToolCallInfo, 'name' | 'metadata'>) {
   if (isWorkflowApproval(name, metadata)) {
-    return <>插件 <bdi>{metadata.pluginId}</bdi> / {metadata.action === 'resume' ? '恢复任务' : '申请子任务'}</>;
+    return <>插件 <bdi>{metadata.pluginId}</bdi> / {workflowApprovalTitles[metadata.action]}</>;
   }
   if (!isPluginApproval(name, metadata)) return <>{name}</>;
   if (!hasSnapshot(metadata)) return <>{toolLabel(name)} · 身份待核实</>;
@@ -108,30 +134,81 @@ function PluginPermissions({ snapshot }: { snapshot: PluginApprovalMetadata }) {
 }
 
 /** 输入拒绝理由时无需重复处理长参数和路由列表。 */
-export const PluginApproval = memo(function PluginApproval({ toolCall }: { toolCall: ToolCallInfo }) {
+export const PluginApproval = memo(function PluginApproval({
+  toolCall, localLabel,
+}: { toolCall: ToolCallInfo; localLabel?: string }) {
   const { metadata } = toolCall;
   if (isWorkflowApproval(toolCall.name, metadata)) {
+    const heading = (
+      <div className="text-body font-medium text-fg">
+        <ApprovalToolName name={toolCall.name} metadata={metadata} />
+      </div>
+    );
+    if (metadata.action === 'routeModel') {
+      return <div className="min-w-0 space-y-2 [overflow-wrap:anywhere]">
+        {heading}
+        <PluginRouteApproval toolCall={toolCall} />
+      </div>;
+    }
     const subtask = metadata.action === 'subtask';
-    const { description, prompt, mode, reason } = toolCall.arguments ?? {};
+    const { description, prompt, mode, reason, role: rawRole, name, argumentsJson, host } = toolCall.arguments ?? {};
+    if (metadata.action === 'tool' && singleLine(name) && typeof argumentsJson === 'string' && argumentsJson.trim()) {
+      const label = toolLabel(name);
+      const spec = toolSpec(name);
+      return (
+        <div className="min-w-0 space-y-2 [overflow-wrap:anywhere]">
+          {heading}
+          <div className="text-read text-fg">
+            {label !== name && <>{label} · </>}<bdi>{name}</bdi>
+          </div>
+          <ApprovalTarget
+            notice={spec?.approvalNotice}
+            targetHost={toolTargetHost(name, singleLine(host) ? host : '').trim()}
+            targetIsContext={spec?.approvalView === 'provider'}
+            isLocalTool={isLocalExecutionTool(name)}
+            isLocalSubagent={false}
+            localLabel={localLabel}
+          />
+          <p className="text-meta leading-relaxed text-amber-300">
+            批准后仍按当前规则检查工具权限和命令风险。
+            {metadata.auto ? '当前为自动模式，允许的操作可能直接执行。' : '符合规则的操作可能不会再次询问。'}
+          </p>
+          <div className="text-meta text-fg-secondary">本次工具参数</div>
+          <pre dir="ltr" className="max-h-60 overflow-auto whitespace-pre-wrap rounded-lg border border-edge bg-surface-sunken p-3 font-mono text-meta leading-relaxed text-fg">
+            {visibleJson(argumentsJson)}
+          </pre>
+          <p className="text-meta text-fg-secondary">拒绝将停止本轮。</p>
+        </div>
+      );
+    }
     const text = subtask ? prompt : reason;
-    const valid = typeof text === 'string' && !!text.trim() && text.search(HIDDEN_FORMATTING) === -1 &&
-      (!subtask || (singleLine(description) && (mode === 'agent' || mode === 'plan')));
+    const role = isRole(rawRole) ? rawRole : undefined;
+    const valid = metadata.action !== 'tool' &&
+      typeof text === 'string' && !!text.trim() && text.search(HIDDEN_FORMATTING) === -1 &&
+      (!subtask || (singleLine(description) && (mode === 'agent' || mode === 'plan') &&
+        (rawRole === undefined || !!role)));
     if (valid) {
       return (
         <div className="min-w-0 space-y-2 [overflow-wrap:anywhere]">
-          <div className="text-body font-medium text-fg">
-            <ApprovalToolName name={toolCall.name} metadata={metadata} />
-          </div>
+          {heading}
           {subtask && (
             <>
               <div className="text-read text-fg"><bdi>{String(description)}</bdi></div>
+              {role && (
+                <div className="space-y-1 text-meta leading-relaxed text-fg-secondary">
+                  <div>临时角色 · <bdi className="text-fg">{role.name}</bdi></div>
+                  <pre dir="auto" className="max-h-40 overflow-auto whitespace-pre-wrap text-read text-fg">{role.instructions}</pre>
+                  <p>{role.tools.length > 0
+                    ? <>仅可使用当前权限内的这些工具 · <bdi>{role.tools.join('、')}</bdi></>
+                    : '只可交回结果，不能调用操作工具。'}</p>
+                  <p>后续追问这个子任务时仍受此限制。</p>
+                </div>
+              )}
               <p className="text-meta leading-relaxed text-amber-300">
-                在当前会话的机器上{mode === 'agent'
-                  ? '以 Agent 模式执行，可修改文件和运行命令。'
-                  : '以 Plan 模式调研，仍可按设置运行命令。'}
-                {metadata.auto
+                在当前会话的机器上{delegatedModeNotice(mode, role?.tools)}
+                {(!role || role.tools.length > 0) && (metadata.auto
                   ? '当前为自动模式，允许的操作可能不会再次询问。'
-                  : '按当前审批设置，部分操作可能不会再次询问。'}
+                  : '按当前审批设置，部分操作可能不会再次询问。')}
                 子任务会使用当前模型，可能产生额外费用。
               </p>
             </>
@@ -154,11 +231,7 @@ export const PluginApproval = memo(function PluginApproval({ toolCall }: { toolC
   const rawArgs = typeof original === 'string' && original.trim()
     ? original
     : JSON.stringify(toolCall.arguments ?? {}, null, 2);
-  // JSON 不自动转义双向排版控制符，原样显示会重排后面的字段和值。
-  const args = rawArgs.replace(
-    HIDDEN_FORMATTING,
-    (char) => '\\u' + char.charCodeAt(0).toString(16).padStart(4, '0'),
-  );
+  const args = visibleJson(rawArgs);
   return (
     <div className="min-w-0 space-y-3 [overflow-wrap:anywhere]">
       {hasSnapshot(metadata) ? (

@@ -1,0 +1,95 @@
+//! 给插件开发者看的宿主目录。不读取插件库、账号、设置、文件或当前对话。
+use serde_json::{json, Value};
+
+use super::{
+    execution::SLOTS,
+    package::{
+        FORMAT_VERSION, MAX_MANIFEST_BYTES, PLATFORMS, RUNTIME_JS, RUNTIME_UI, RUNTIME_WASM,
+    },
+    runtime::{JS_MAX_HEAP_BYTES, JS_MAX_IMPORT_DEPTH, JS_MAX_STACK_BYTES, WASM_LINEAR_MEMORY_BYTES},
+    AutomationEvent, Device, HookEvent, ModelAuth, ModelStreamFormat, ProviderKind,
+    MAX_BUFFER_BYTES, MAX_PACKAGE_BYTES, MAX_PLUGIN_FILE_BYTES, STORAGE_LOCAL,
+};
+
+/// 这里只回答宿主支持什么。权限名中的通配符是宿主能力类别，不能当作已授权项。
+pub fn capability_catalog() -> Value {
+    let device = Device::CURRENT;
+    let slots: Value = serde_json::from_str(include_str!("../../../src/lib/pluginUiSlots.json"))
+        .expect("invalid plugin UI slots");
+    let operations: Value =
+        serde_json::from_str(include_str!("../../../src/lib/pluginHostOperations.json"))
+            .expect("invalid plugin host operations");
+    let assets: Value = serde_json::from_str(include_str!("../../../src/lib/pluginUiAssets.json"))
+        .expect("invalid plugin UI assets");
+    let profile_only: Vec<_> = HookEvent::ALL
+        .into_iter()
+        .filter(|event| event.profile_only())
+        .collect();
+    json!({
+        "formatVersion": FORMAT_VERSION,
+        "apiVersion": device.api,
+        "appVersion": device.app,
+        "platform": device.platform,
+        "platforms": PLATFORMS,
+        "runtimes": [RUNTIME_WASM, RUNTIME_UI, RUNTIME_JS],
+        "permissions": device.permissions,
+        "providers": ProviderKind::ALL,
+        "hooks": HookEvent::ALL,
+        "profileOnlyHooks": profile_only,
+        "automationEvents": [
+            AutomationEvent::Timer, AutomationEvent::Connected,
+            AutomationEvent::Disconnected, AutomationEvent::FilesChanged
+        ],
+        "jobs": {"permission":"job:<id>", "requires":[STORAGE_LOCAL]},
+        "modelAuth": [ModelAuth::None, ModelAuth::Bearer, ModelAuth::Account],
+        "modelStreamFormats": [
+            ModelStreamFormat::Sse, ModelStreamFormat::Ndjson, ModelStreamFormat::Json
+        ],
+        "limits": {
+            "maxPackageBytes": MAX_PACKAGE_BYTES,
+            "maxManifestBytes": MAX_MANIFEST_BYTES,
+            "maxBufferBytes": MAX_BUFFER_BYTES,
+            "maxFileBytes": MAX_PLUGIN_FILE_BYTES,
+            "wasmLinearMemoryBytes": WASM_LINEAR_MEMORY_BYTES,
+            "jsHeapBytes": JS_MAX_HEAP_BYTES,
+            "jsStackBytes": JS_MAX_STACK_BYTES,
+            "jsImportDepth": JS_MAX_IMPORT_DEPTH,
+            "executionSlots": SLOTS
+        },
+        "uiSlots": slots,
+        "uiAssets": assets,
+        "hostOperations": operations
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn capability_catalog_uses_host_declarations_without_installation_state() {
+        let catalog = capability_catalog();
+        assert_eq!(catalog["apiVersion"], Device::CURRENT.api);
+        assert_eq!(catalog["platform"], Device::CURRENT.platform);
+        assert_eq!(catalog["permissions"], json!(Device::CURRENT.permissions));
+        assert_eq!(catalog["jobs"]["requires"], json!([STORAGE_LOCAL]));
+        assert_eq!(catalog["providers"], json!(ProviderKind::ALL));
+        assert_eq!(catalog["hooks"], json!(HookEvent::ALL));
+        let controls = catalog["profileOnlyHooks"].as_array().unwrap();
+        for event in HookEvent::ALL {
+            assert_eq!(controls.contains(&json!(event)), event.profile_only());
+        }
+        assert_eq!(catalog["uiSlots"]["agent.message.body"]["keyed"], true);
+        assert!(catalog["uiAssets"]["states"]["currentTask"].is_string());
+        assert!(catalog["uiAssets"]["icons"]["puzzle"].is_string());
+        assert_eq!(
+            catalog["hostOperations"]["draft.read"]["target"],
+            "conversation"
+        );
+        assert_eq!(catalog["limits"]["executionSlots"], SLOTS);
+        assert_eq!(catalog["limits"]["jsHeapBytes"], JS_MAX_HEAP_BYTES);
+        assert_eq!(catalog["limits"]["jsStackBytes"], JS_MAX_STACK_BYTES);
+        assert_eq!(catalog["limits"]["jsImportDepth"], JS_MAX_IMPORT_DEPTH);
+        assert!(catalog.get("active").is_none());
+    }
+}

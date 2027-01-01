@@ -10,7 +10,7 @@ import {
 } from '@/lib/localPlugins';
 import { modelFullLabel } from '@/lib/llmRegistry';
 import {
-  canParticipate, profileIssue, profileModelIssue, saveProfile,
+  canParticipate, profileIssue, profileKinds, profileModelIssue, saveProfile,
   type ProfileCatalog, type ProfileChange, type ProfileDraft, type ProfileMember,
 } from '@/lib/pluginProfiles';
 
@@ -24,7 +24,7 @@ function describePlugin({ manifest, grants }: InstalledPlugin) {
     ...enabled.flatMap(({ event }) => event in profileHookLabels
       ? [profileHookLabels[event as keyof typeof profileHookLabels]] : []),
     grants.some((id) => /^(provide|require|publish|subscribe):/.test(id)) && '插件协作',
-    ...spec?.providers?.filter(({ kind }) => grants.includes(providerPermission(kind)))
+    ...spec?.providers?.filter(({ kind }) => profileKinds.includes(kind) && grants.includes(providerPermission(kind)))
       .map(({ kind }) => providerLabels[kind]) ?? [],
   ].filter(Boolean).join(' · ') || '请先在本机插件中授权所需功能';
 }
@@ -64,6 +64,8 @@ export function PluginProfilesEditor({
   const active = current.filter((p) => draft.plugins.some((m) =>
     m.id === p.manifest.id && m.revision === p.revision));
   const invalid = draft.plugins.filter((m) => !active.some((p) => p.manifest.id === m.id));
+  const providers = draft.providers.filter(({ kind, pluginId }) => profileKinds.includes(kind) &&
+    (pluginId || active.some((plugin) => canProvide(plugin, kind))));
   const issue = profileIssue(draft, catalog);
   const update = (next: Partial<ProfileDraft>) => onChange({ ...draft, ...next });
   const pick = (id: string, add?: InstalledPlugin) => {
@@ -124,6 +126,9 @@ export function PluginProfilesEditor({
           勾选后，已授权的工具和自动处理一起生效。需要配合使用的插件请一并勾选。
           不选则本对话关闭这些扩展。模型渠道和界面入口单独管理。
         </p>
+        <p className="mt-1 text-meta text-fg-secondary">
+          对话服务在组合中单独选择，默认使用内置服务，图片生成默认关闭。文件、历史搜索、通知和任务排序沿用本机设置。
+        </p>
         {invalid.map((p) => (
           <div key={p.id} className="mt-2 flex items-center gap-2 rounded-lg bg-amber-500/10 p-2 text-meta">
             <AlertTriangle className="shrink-0 text-amber-500" size={14} aria-hidden />
@@ -161,12 +166,12 @@ export function PluginProfilesEditor({
           })}
         </div>
       </section>
-      <section className="space-y-3">
+      {!!providers.length && <section className="space-y-3">
         <div>
           <h3 className="font-medium">服务提供方</h3>
           <p className="mt-1 text-meta text-fg-secondary">可选择上方已勾选且获授权的插件。仍遵守各项服务的总开关。</p>
         </div>
-        {draft.providers.map(({ kind, pluginId }) => {
+        {providers.map(({ kind, pluginId }) => {
           const candidates = active.filter((p) => canProvide(p, kind));
           const selected = candidates.find((p) => p.manifest.id === pluginId);
           const label = providerLabels[kind];
@@ -193,7 +198,7 @@ export function PluginProfilesEditor({
             </div>
           );
         })}
-      </section>
+      </section>}
       {inUse > 0 && <p className="text-meta text-amber-500">
         保存会更新使用此组合的 {inUse} 个对话。模型仅在重新选用时切换。
       </p>}

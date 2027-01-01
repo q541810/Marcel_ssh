@@ -20,6 +20,7 @@ import { TransferSection } from './TransferSection';
 import { SyncSection } from './SyncSection';
 import { McpServerSection } from './McpServerSection';
 import { PluginSection } from './PluginSection';
+import { PluginSettingsCategories } from './PluginSettingsCategories';
 import Modal from '@/components/ui/Modal';
 import Select from '@/components/ui/Select';
 import {
@@ -170,8 +171,8 @@ export function SettingsContent({ activeCategory, searchQuery, onNavigate }: Set
               {isSearching ? `搜索：${searchQuery}` : getSettingsCategoryLabel(activeCategory)}
             </h1>
 
-            {visibleSections.length === 0 && isSearching && (
-              <div className="text-fg-tertiary text-center py-12">未找到匹配的设置项</div>
+            {isSearching && (
+              <PluginSettingsCategories query={searchQuery} showEmpty={visibleSections.length === 0} />
             )}
 
             <div

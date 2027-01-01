@@ -11,7 +11,8 @@ import { useConnectionStore } from '@/stores/connectionStore';
 import { usePrivacyMode } from '@/hooks/usePrivacyMode';
 import { useConversationStore } from '@/stores/conversationStore';
 import { sessionConversationBindingManager } from '@/stores/sessionConversationBindingManager';
-import { getTaskVisualStatus, getListedTasks } from '@/stores/agentStatusSelectors';
+import { getTaskVisualStatus } from '@/stores/agentStatusSelectors';
+import { useTaskCenterOrder } from '@/components/agent/useTaskCenterOrder';
 import { AgentStatusIndicator } from '@/components/agent/AgentStatusIndicator';
 import {
   taskOriginSessionId,
@@ -72,8 +73,7 @@ export default function MobileActiveAgentsSheet({
     }
   }, [open, activeTab, jobs, markInterruptedJobsRead]);
 
-  const runningTasks = getListedTasks(tasks);
-  const jobList = Object.values(jobs).sort((a, b) => b.startedAtMillis - a.startedAtMillis);
+  const { runningTasks, jobList, orderBar } = useTaskCenterOrder(open, activeTab, tasks, jobs);
   const runningJobs = jobList.filter((j) => j.status === 'running');
 
   // 会话标签与跳转守卫：与桌面 AgentTasksDrawer 共用 `lib/taskCenterLabels`
@@ -146,6 +146,7 @@ export default function MobileActiveAgentsSheet({
         </button>
       </div>
 
+      {orderBar}
       <div className="space-y-2.5 p-3">
         {activeTab === 'agents' ? (
           runningTasks.length === 0 ? (

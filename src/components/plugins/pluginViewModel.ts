@@ -14,6 +14,7 @@ export function inspectView(root: UiNode) {
         }
         break;
       case 'content':
+      case 'native':
         contentPath.add(node);
         break;
       case 'input':

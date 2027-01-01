@@ -1,5 +1,5 @@
 import { createContext, useContext, useMemo } from 'react';
-import { buildUiRegistry, slotContext } from '@/lib/pluginUiRegistry';
+import { buildUiRegistry, isLayoutSlot, slotContext } from '@/lib/pluginUiRegistry';
 import type { UiContext, UiEntry, UiRegistration } from '@/lib/pluginUi';
 import type { HostOperation, PluginHost } from '@/lib/pluginHost';
 import type { PluginControls } from '@/components/settings/PluginDialog';
@@ -50,6 +50,8 @@ interface PluginRuntime {
   show: (page: PluginPage) => void;
   reload: () => void;
   Picker?: PluginControls['Picker'];
+  builtinLayout?: boolean;
+  setBuiltinLayout?: (enabled: boolean) => void;
 }
 
 export const PluginUiRuntime = createContext<PluginRuntime>({
@@ -61,10 +63,11 @@ export const PluginUiRuntime = createContext<PluginRuntime>({
 
 /** 菜单、工具条和嵌入区域从同一快照取入口。点击只携带入口激活时的公开字段。 */
 export function usePluginEntries(name: string, slotKey?: string, context?: UiContext, host?: PluginHost): UiEntry[] {
-  const { registry, show } = useContext(PluginUiRuntime);
+  const { registry, show, builtinLayout } = useContext(PluginUiRuntime);
   return useMemo(() => {
+    if (builtinLayout && isLayoutSlot(name)) return [];
     const safe = slotContext(name, context);
     return registry.find(name, slotKey).map((item) => registry.entry(item, safe,
       () => show({ entry: item, context: safe, parents: [], host })));
-  }, [registry, show, name, slotKey, context, host]);
+  }, [registry, show, name, slotKey, context, host, builtinLayout]);
 }

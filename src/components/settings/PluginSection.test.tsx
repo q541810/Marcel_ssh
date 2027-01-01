@@ -11,6 +11,7 @@ import MobileSelect from '@/mobile/ui/MobileSelect';
 import { resetBackHandlers } from '@/lib/backHandler';
 import { pluginChannelUrl } from '@/lib/llmRegistry';
 import { accountPlugin, multiModelPlugin } from '@/lib/modelPlugin.test-fixture';
+import type { CatalogPreview } from '@/lib/pluginCatalog';
 import { pluginChannelStatus, useModelPlugins } from '@/lib/useModelPlugins';
 import {
   isModelPluginEnabled,
@@ -203,6 +204,301 @@ function deferred<T>() {
   const promise = new Promise<T>((yes, no) => { resolve = yes; reject = no; });
   return { promise, resolve, reject };
 }
+
+function catalogFixture() {
+  const current = accountPlugin('local.catalog', '动态测试');
+  const base = current.manifest;
+  base.api = '^2.7';
+  base.modelProvider = null;
+  base.services!.catalog = { op: 8, models: true };
+  base.permissions.optional.push('catalog.publish');
+  current.grants = [...current.grants, 'catalog.publish', 'network:quota'];
+  const dynamicPermissions = ['tool:find', 'provide:report', 'ui:phone', 'ui:pc'];
+  const candidate: PluginManifest = {
+    ...base,
+    permissions: { required: base.permissions.required, optional: [...base.permissions.optional, ...dynamicPermissions] },
+    services: {
+      ...base.services!,
+      modelProviders: [{ id: 'team', name: '团队模型', route: 'quota', modelsOp: 9, requestOp: 10, eventOp: 11 }],
+      tools: [{ id: 'find', name: '查询', description: '查询项目', parameters: {}, op: 12 }],
+      provides: [{ id: 'report', name: '报表', version: '1.0.0', op: 13 }],
+    },
+    ui: [
+      { id: 'phone', label: '手机入口', slot: 'settings.page', platforms: ['android'], view: { kind: 'text', text: '页面内容' } },
+      { id: 'pc', label: '桌面入口', slot: 'settings.page', platforms: ['windows'], view: { kind: 'text', text: '页面内容' } },
+    ],
+  };
+  const preview: CatalogPreview = {
+    token: 'catalog-preview', manifest: candidate, grants: current.grants, dynamicPermissions,
+    changes: {
+      added: [
+        '工具 · 查询 · find', '协作能力 · 报表 · report', '模型供应商 · 团队模型 · team · quota',
+        '界面 · 手机入口 · phone · settings.page', '界面 · 桌面入口 · pc · settings.page',
+      ],
+      changed: [], removed: [],
+    },
+  };
+  const published: InstalledPlugin = {
+    ...current, manifest: candidate, revision: 'published', hasCatalog: true,
+    dynamicPermissions, grants: [...current.grants, 'tool:find', 'provide:report'],
+  };
+  return { current, preview, published };
+}
+
+describe('本机插件动态能力', () => {
+  it.each([false, true])('确认前只预览，保留固定授权并仅开放本机可用的入口，确认后刷新列表（手机 %s）', async (mobile) => {
+    const { current, preview, published } = catalogFixture();
+    const device = mobile ? 'phone' : 'pc';
+    const entry = published.manifest.ui!.find(({ id }) => id === device)!;
+    const grants = [...current.grants, 'tool:find', 'ui:' + device];
+    let applied = false;
+    ipc.mockImplementation(async (command) => {
+      if (command === 'plugin_list') return [current];
+      if (command === 'plugin_catalog_preview') return preview;
+      if (command === 'plugin_ui_service_state') return current.services;
+      if (command === 'plugin_catalog_apply') {
+        applied = true;
+        return { ...published, grants };
+      }
+      if (command === 'plugin_ui_list') return applied ? [{
+        pluginId: current.manifest.id, pluginName: current.manifest.name,
+        revision: published.revision, contribution: entry,
+      }] : [];
+      throw new Error('意外调用 ' + command);
+    });
+    await renderPluginPages(mobile);
+    await click('管理');
+    expect(button('清除动态能力')).toBeUndefined();
+    await click('刷新能力');
+    expect(ipc).toHaveBeenCalledWith('plugin_catalog_preview', {
+      id: 'local.catalog', revision: current.revision, reset: false, requestId: expect.any(String),
+    });
+    expect(applied).toBe(false);
+    const dialog = document.querySelector('[role=dialog]')!;
+    for (const text of [
+      '新增 5 项', '模型供应商 · 团队模型', 'https://usage.example.com/quota', '使用当前账号',
+      '个人', '本机不支持', '查询项目', '需要重新选择',
+    ]) expect(dialog.textContent).toContain(text);
+    expect(document.body.textContent).not.toContain('页面内容');
+    expect(host.textContent).not.toContain('插件页面 · ' + entry.label);
+    const choices = [...dialog.querySelectorAll<HTMLButtonElement>('[role=switch]')];
+    expect(choices).toHaveLength(3);
+    expect(choices.every((item) => item.getAttribute('aria-checked') === 'false')).toBe(true);
+    for (const label of ['查询', entry.label]) {
+      const choice = choices.find((item) => item.getAttribute('aria-label')?.includes(label))!;
+      await act(async () => choice.click());
+    }
+    await click('确认更新');
+    expect(ipc).toHaveBeenCalledWith('plugin_catalog_apply', {
+      id: 'local.catalog', revision: current.revision, token: preview.token, grants, requestId: expect.any(String),
+    });
+    expect(host.textContent).toContain('动态测试 已更新动态能力');
+    expect(host.textContent).toContain('插件页面 · ' + entry.label);
+    expect(ipc.mock.calls.some(([name]) => name === 'plugin_catalog_discard')).toBe(false);
+  });
+
+  it('撤销发布权限一并撤销动态授权，固定授权保留，不能从未保存的更改进入预览', async () => {
+    const { current, published } = catalogFixture();
+    const grants = current.grants.filter((id) => id !== 'catalog.publish');
+    ipc.mockResolvedValueOnce([published]).mockResolvedValueOnce({ ...current, grants });
+    await render();
+    await click('管理');
+    await act(async () => document.querySelector<HTMLButtonElement>('[aria-label="更新动态能力"]')!.click());
+    expect(button('刷新能力')?.disabled).toBe(true);
+    expect(button('清除动态能力')?.disabled).toBe(true);
+    expect(document.querySelector<HTMLButtonElement>('[aria-label^="Agent 工具"]')?.disabled).toBe(true);
+    await click('保存权限');
+    expect(ipc).toHaveBeenLastCalledWith('plugin_change', expect.objectContaining({ change: 'permissions', grants }));
+    await click('管理');
+    expect(button('刷新能力')).toBeUndefined();
+  });
+
+  it('通过管理切换账号后不沿用上个账号的工具和协作授权', async () => {
+    const { current, preview, published } = catalogFixture();
+    const accounts = [...current.services!.accounts, { id: 'acct-b', label: '工作', needsLogin: false }];
+    const before = { ...published, services: { ...published.services!, accounts } };
+    const after = { ...current, services: { ...current.services!, accounts, activeAccount: 'acct-b' } };
+    ipc.mockResolvedValueOnce([before]).mockResolvedValueOnce(after)
+      .mockResolvedValueOnce(preview).mockResolvedValueOnce(after.services).mockResolvedValueOnce(undefined);
+    await render({ mobile: true });
+    await click('管理');
+    const settings = [...document.querySelectorAll<HTMLButtonElement>('[role=dialog] button')]
+      .find((node) => node.textContent === '插件设置')!;
+    await act(async () => settings.click());
+    await click('切换');
+    await click('返回管理');
+    expect(button('保存权限')).toBeUndefined();
+    expect(button('清除动态能力')).toBeUndefined();
+    expect(button('刷新能力')?.disabled).toBe(false);
+    await click('刷新能力');
+    expect(ipc).toHaveBeenCalledWith('plugin_catalog_preview', expect.objectContaining({ revision: after.revision }));
+    expect(ipc).toHaveBeenLastCalledWith('plugin_ui_service_state', { id: 'local.catalog', revision: after.revision });
+  });
+
+  it('手机系统返回只丢弃清除预览，重新进入后要再确认一次', async () => {
+    const { current, preview, published } = catalogFixture();
+    const remove = {
+      manifest: current.manifest, dynamicPermissions: [], grants: current.grants,
+      changes: { added: [], changed: [], removed: preview.changes.added },
+    };
+    ipc.mockResolvedValueOnce([published])
+      .mockResolvedValueOnce({ ...remove, token: 'first' }).mockResolvedValueOnce(undefined)
+      .mockResolvedValueOnce({ ...remove, token: 'second' }).mockResolvedValueOnce(current);
+    await render({ mobile: true });
+    await click('管理');
+    await click('清除动态能力');
+    expect(ipc).toHaveBeenLastCalledWith('plugin_catalog_preview', expect.objectContaining({ reset: true }));
+    expect(document.body.textContent).toContain('移除 5 项');
+    expect(document.body.textContent).toContain('不会运行插件');
+    await act(async () => { expect(window.__marcelHandleBack?.()).toBe(true); });
+    expect(ipc).toHaveBeenLastCalledWith('plugin_catalog_discard', { token: 'first' });
+    expect(host.textContent).toContain('本机已添加');
+    await click('管理');
+    await click('清除动态能力');
+    await click('确认清除');
+    expect(ipc).toHaveBeenLastCalledWith('plugin_catalog_apply', expect.objectContaining({
+      token: 'second', grants: current.grants, revision: published.revision,
+    }));
+    expect(host.textContent).toContain('已清除动态能力');
+    expect(ipc.mock.calls.some(([name]) => name === 'plugin_ui_service_state')).toBe(false);
+  });
+
+  it('能力刷新失败后同步已失效的账号，不触发整表重读或应用', async () => {
+    const { current } = catalogFixture();
+    const expired = {
+      ...current.services!, accounts: current.services!.accounts.map((item) => ({ ...item, needsLogin: true })),
+    };
+    ipc.mockResolvedValueOnce([current]).mockRejectedValueOnce({ kind: 'InvalidInput', message: '服务拒绝访问' })
+      .mockResolvedValueOnce(expired);
+    await render();
+    await click('管理');
+    await click('刷新能力');
+    expect(document.querySelector('[role=alert]')?.textContent).toContain('服务拒绝访问');
+    await click('返回管理');
+    expect(host.textContent).toContain('账号已失效，请在「插件设置」重新登录');
+    expect(ipc.mock.calls.map(([name]) => name)).toEqual(['plugin_list', 'plugin_catalog_preview', 'plugin_ui_service_state']);
+  });
+
+  it('同名工具变更不沿用旧授权，保留未变的协作授权，冲突后刷新到宿主最新状态', async () => {
+    const { current, preview, published } = catalogFixture();
+    const candidate = {
+      ...preview,
+      grants: [...current.grants, 'provide:report'],
+      changes: { added: [], changed: ['工具 · 查询 · find'], removed: [] },
+    };
+    ipc.mockImplementation(async (command) => {
+      if (command === 'plugin_list') return [published];
+      if (command === 'plugin_catalog_preview') return candidate;
+      if (command === 'plugin_ui_service_state') return published.services;
+      if (command === 'plugin_catalog_discard') return;
+      if (command === 'plugin_catalog_apply') throw { kind: 'PluginConflict', message: '此插件已在其他窗口中更改' };
+      throw new Error('意外调用 ' + command);
+    });
+    await render();
+    await click('管理');
+    await click('刷新能力');
+    const dialog = document.querySelector('[role=dialog]')!;
+    expect(dialog.textContent).toContain('变更 1 项');
+    expect(dialog.querySelector('[aria-label^="Agent 工具"]')?.getAttribute('aria-checked')).toBe('false');
+    expect(dialog.querySelector('[aria-label^="提供能力"]')?.getAttribute('aria-checked')).toBe('true');
+    await click('确认更新');
+    expect(ipc).toHaveBeenCalledWith('plugin_catalog_apply', expect.objectContaining({ grants: candidate.grants }));
+    expect(ipc).toHaveBeenCalledWith('plugin_catalog_discard', { token: preview.token });
+    expect(ipc.mock.calls.filter(([name]) => name === 'plugin_list')).toHaveLength(2);
+    expect(host.textContent).toContain('此插件已在其他窗口中更改');
+  });
+
+  it('仅新增模型供应商也须核对服务地址并确认，不另授网络权限', async () => {
+    const { current, preview } = catalogFixture();
+    current.manifest.services!.jobs = [{ id: 'scan', name: '查找条目', op: 15 }];
+    current.manifest.permissions.optional.push('job:scan');
+    current.grants.push('storage.local', 'job:scan');
+    const modelOnly = {
+      ...current.manifest,
+      services: { ...current.manifest.services!, modelProviders: preview.manifest.services!.modelProviders },
+    };
+    ipc.mockResolvedValueOnce([current]).mockResolvedValueOnce({
+      ...preview, manifest: modelOnly, dynamicPermissions: [],
+      changes: { added: ['模型供应商 · 团队模型 · team'], changed: [], removed: [] },
+    }).mockResolvedValueOnce(current.services)
+      .mockResolvedValueOnce({ ...current, manifest: modelOnly, hasCatalog: true, revision: 'updated' });
+    await render();
+    await click('管理');
+    await click('刷新能力');
+    expect(document.querySelector('[role=dialog] [role=switch]')).toBeNull();
+    expect(document.querySelector('[role=dialog]')?.textContent).toContain('https://usage.example.com/quota');
+    expect(document.querySelector('[role=dialog]')?.textContent).toContain('停止并清除此插件的长任务和进度');
+    expect(ipc.mock.calls.map(([name]) => name)).toEqual(['plugin_list', 'plugin_catalog_preview', 'plugin_ui_service_state']);
+    await click('确认更新');
+    expect(ipc).toHaveBeenLastCalledWith('plugin_catalog_apply', expect.objectContaining({ grants: current.grants }));
+    await click('管理');
+    expect(button('清除动态能力')?.disabled).toBe(false);
+  });
+
+  it('新入口复用原包已授权的应用操作时显示用途，不提供扩大应用权限的开关', async () => {
+    const { current, preview } = catalogFixture();
+    const view = { kind: 'host', operation: 'ui.notify', label: '提醒', input: '完成' } as const;
+    current.manifest.ui = [{ id: 'home', label: '首页', slot: 'settings.page', view }];
+    current.manifest.permissions.required.push('ui:home', 'host:ui.notify');
+    current.grants.push('ui:home', 'host:ui.notify');
+    const candidate = {
+      ...current.manifest,
+      permissions: {
+        required: current.manifest.permissions.required,
+        optional: [...current.manifest.permissions.optional, 'ui:alerts'],
+      },
+      ui: [...current.manifest.ui, { id: 'alerts', label: '提醒页面', slot: 'settings.page', view }],
+    };
+    ipc.mockResolvedValueOnce([current]).mockResolvedValueOnce({
+      ...preview, manifest: candidate, dynamicPermissions: ['ui:alerts'],
+      changes: { added: ['界面 · 提醒页面 · alerts · settings.page'], changed: [], removed: [] },
+    }).mockResolvedValueOnce(current.services).mockResolvedValueOnce(undefined);
+    await render();
+    await click('管理');
+    await click('刷新能力');
+    const dialog = document.querySelector('[role=dialog]')!;
+    expect(dialog.textContent).toContain('已授权的操作「显示应用内通知」');
+    expect(dialog.querySelectorAll('[role=switch]')).toHaveLength(1);
+    expect(dialog.querySelector('[role=switch]')?.getAttribute('aria-label')).toContain('提醒页面');
+    await click('返回管理');
+  });
+
+  it('离开设置后丢弃迟到的预览，绝不自动应用', async () => {
+    const { current, preview } = catalogFixture();
+    const pending = deferred<CatalogPreview>();
+    ipc.mockResolvedValueOnce([current]).mockReturnValueOnce(pending.promise)
+      .mockResolvedValueOnce(true).mockResolvedValueOnce(undefined);
+    await render();
+    await click('管理');
+    await click('刷新能力');
+    await render({ active: false });
+    await act(async () => pending.resolve(preview));
+    expect(ipc.mock.calls.map(([name]) => name)).toEqual([
+      'plugin_list', 'plugin_catalog_preview', 'plugin_cancel', 'plugin_catalog_discard',
+    ]);
+    expect(ipc).toHaveBeenLastCalledWith('plugin_catalog_discard', { token: preview.token });
+  });
+
+  it('一次性预览提交失败须重读，没有变化时不允许再次提交', async () => {
+    const { current, preview } = catalogFixture();
+    ipc.mockResolvedValueOnce([current]).mockResolvedValueOnce(preview)
+      .mockResolvedValueOnce(current.services)
+      .mockRejectedValueOnce({ kind: 'InvalidInput', message: '预览已过期' }).mockResolvedValueOnce(undefined)
+      .mockResolvedValueOnce({ ...preview, token: 'retry', changes: { added: [], changed: [], removed: [] } })
+      .mockResolvedValueOnce(current.services).mockResolvedValueOnce(undefined);
+    await render();
+    await click('管理');
+    await click('刷新能力');
+    await click('确认更新');
+    expect(document.querySelector('[role=alert]')?.textContent).toContain('预览已过期');
+    expect(button('确认更新')).toBeUndefined();
+    await click('重新预览');
+    expect(document.body.textContent).toContain('动态能力没有变化');
+    expect(button('确认更新')).toBeUndefined();
+    await click('返回管理');
+    expect(ipc).toHaveBeenLastCalledWith('plugin_catalog_discard', { token: 'retry' });
+  });
+});
 
 describe('本机插件设置', () => {
   it.each([false, true])('界面扩展分设备、分入口授权，清单预览不打开页面或运行操作（手机 %s）', async (mobile) => {
@@ -418,6 +714,44 @@ describe('本机插件设置', () => {
     await click('替换并启用');
     expect(ipc).toHaveBeenLastCalledWith('plugin_install', expect.objectContaining({ expectedRevision: 'r1', grants: [] }));
     expect(host.textContent).toContain('本机已授权 0/1');
+  });
+
+  it.each([false, true])('对话组合的七个新权限单独同意，授权改写输入和处理结果不放开历史或工具调用（手机 %s）', async (mobile) => {
+    const events = [
+      'promptSections', 'historyText', 'requestTransform', 'replyTransform', 'toolPlan', 'toolResult', 'agentDriver',
+    ] as const;
+    const next: PluginManifest = {
+      ...manifest, api: '^2.7', actions: [],
+      services: { routes: [], settings: [], hooks: events.map((event, i) => ({ event, op: i + 1 })) },
+      permissions: { required: [], optional: events.map((event) => `hook:${event}`) },
+    };
+    const grants = ['hook:requestTransform', 'hook:toolResult'];
+    pick.mockResolvedValueOnce('hooks.zip');
+    ipc.mockResolvedValueOnce([])
+      .mockResolvedValueOnce({ manifest: next, digest: plugin.digest, current: null, downgrade: false })
+      .mockResolvedValueOnce({
+        ...plugin, manifest: next, grants,
+        services: { accounts: [], activeAccount: null, settings: {}, hasData: false },
+      });
+    await render({ mobile });
+    await click('导入插件');
+    const dialog = document.querySelector('[role=dialog]')!;
+    for (const text of [
+      '加入组合', '消息正文可能包含你粘贴的敏感信息', '对话中保留原输入', '实际变更须经确认',
+      '不会收到原始命令输出', '工具和模型调用可能产生费用',
+    ]) expect(dialog.textContent).toContain(text);
+    const switches = [...dialog.querySelectorAll<HTMLButtonElement>('[role=switch]')];
+    expect(switches).toHaveLength(7);
+    expect(switches.every((item) => item.getAttribute('aria-checked') === 'false')).toBe(true);
+    for (const label of ['组装提示词', '整理历史正文', '改写模型输入', '改写模型回复', '调整工具调用', '处理工具结果', '决定下一步']) {
+      const matches = switches.filter((item) => item.getAttribute('aria-label') === `对话组合 · ${label}`);
+      expect(matches).toHaveLength(1);
+      if (label === '改写模型输入' || label === '处理工具结果') await act(async () => matches[0].click());
+    }
+    await click('安装并启用');
+    expect(ipc.mock.calls.map(([cmd]) => cmd)).toEqual(['plugin_list', 'plugin_inspect', 'plugin_install']);
+    expect(ipc).toHaveBeenLastCalledWith('plugin_install', expect.objectContaining({ grants }));
+    expect(host.textContent).toContain('对话组合 · 已授权 2/7');
   });
 
   it.each([false, true])('对话控制和自动化分别说明触发条件，按任务授权，安装不触发操作（手机 %s）', async (mobile) => {

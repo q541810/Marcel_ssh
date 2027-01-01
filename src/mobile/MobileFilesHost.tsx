@@ -1,4 +1,5 @@
-import MobileTransferPicker, { type TransferSelection, type PendingTransfer } from './MobileTransferPicker';
+import MobileTransferPicker from './MobileTransferPicker';
+import { useMobileFileTransfer } from './useMobileFileTransfer';
 import MobileLinuxSharing from './MobileLinuxSharing';
 import { TransferCenterButton } from './MobileTransferCenter';
 import { useFileRefresh } from './useFileRefresh';
@@ -13,7 +14,6 @@ import MobileFileEditor from './MobileFileEditor';
 import MobileImageViewer from './MobileImageViewer';
 import MobilePathBar from './MobilePathBar';
 import MobileSheet from './ui/MobileSheet';
-import { useSftpDownload } from '@/hooks/useSftpDownload';
 import { useFileClipboardStore } from '@/stores/fileClipboardStore';
 import {
   clipboardLabel,
@@ -22,7 +22,6 @@ import {
   pasteProgressText,
   renamedNotice,
 } from '@/lib/filePaste';
-import { useSftpUpload } from '@/hooks/useSftpUpload';
 import { useTransferStore, selectActiveOf } from '@/stores/transferStore';
 import { cancelTransfer } from '@/stores/transferScheduler';
 import { archiveStem, isArchiveFile } from '@/lib/constants';
@@ -38,14 +37,12 @@ import {
 import type { SftpFileEntry } from '@/lib/types';
 import {
   getErrorMessage,
-  isDialogCancelled,
 } from '@/lib/sftp-helpers';
 import { decideOpen, type OpenIntent } from '@/lib/sftpFileOpen';
 import { openLinuxFile } from './openLinuxFile';
 import FileEntryRows, { type FileEntryRowsHandle } from '@/components/sftp/FileEntryRows';
 import { SftpPluginMenu } from '@/components/sftp/SftpPluginSlots';
 import { useSftpPluginHost } from '@/components/sftp/useSftpPluginHost';
-import { selectUploadFile } from '@/components/sftp/selectUploadFile';
 import { cdInTerminal } from '@/stores/fileNav';
 import { useFileNavStore } from '@/stores/fileNavStore';
 import { useConnectionStore } from '@/stores/connectionStore';
@@ -342,8 +339,8 @@ export default function MobileFilesHost({
     [filteredEntries, multiSelected],
   );
 
-  const { uploadFile } = useSftpUpload(sessionId, currentPath);
-  const { startDownload } = useSftpDownload(sessionId);
+  const { pick, setPick, choose, uploadFile, startDownload, runTransfer, review } =
+    useMobileFileTransfer(sessionId, currentPath, visible && pathReady && emptyReason === 'ready', keepAliveEnabled, setError);
 
   // 传输中心接管进度管理；移动端保留顶部条显示当前活动传输。
   // 宿主只订阅「有无活动传输」**布尔**（身份稳定，进度 tick 不触发整页重渲染）；
@@ -661,7 +658,6 @@ export default function MobileFilesHost({
     () => availableLinux(runtime).filter((env) => env.id !== activeSession?.linuxId),
     [runtime, activeSession?.linuxId],
   );
-  const [pick, setPick] = useState<PendingTransfer>();
   const [sharePath, setSharePath] = useState<string>();
   const guest = activeSession?.linuxId && runtime?.capabilities?.includes('sharedDocuments')
     ? runtime.environments?.find((env) => env.id === activeSession.linuxId)
@@ -671,36 +667,10 @@ export default function MobileFilesHost({
     : undefined;
   const hasPeer = useSessionStore((s) => visible && Object.values(s.sessions).some((item) => isFilePeer(item, sessionId)));
   const hasLocations = runtime?.state === 'ready' || hasPeer;
-  const runTransfer = async (request: PendingTransfer, selection?: TransferSelection) => {
-    setPick(undefined);
-    if (!sessionId || request.sessionId !== sessionId) return;
-    const { dir, download } = request;
-    try {
-      if (download) {
-        await startDownload(download, joinRemotePath(dir, download.name), undefined, selection);
-        return;
-      }
-      const picked = await selectUploadFile(keepAliveEnabled, selection);
-      if (!picked) return;
-      const { localPath, fileName } = picked;
-      uploadFile(
-        localPath,
-        fileName,
-        joinRemotePath(dir, fileName),
-        undefined,
-        selection,
-      );
-    } catch (err) {
-      if (!isDialogCancelled(err))
-        setError(`${download ? '下载' : '上传'}失败：${getErrorMessage(err)}`);
-    }
-  };
   const chooseTransfer = (download?: SftpFileEntry, target: 'phone' | 'choose' = 'choose') => {
     setActionOpen(false);
     if (selectMode && download) exitSelectMode();
-    const request = { sessionId, dir: currentPath, download };
-    if (hasLocations && target === 'choose') setPick(request);
-    else void runTransfer(request);
+    void choose(hasLocations && target === 'choose', download);
   };
   // 行尾菜单和长按单选共用同一套动作。直接查看不占用下载通道。
   const fileActions = (entry: SftpFileEntry) => {
@@ -890,6 +860,7 @@ export default function MobileFilesHost({
   const editor = activeSession && editorFile && (
     <MobileFileEditor
       open={!!editorFile}
+      visible={visible && emptyReason === 'ready'}
       sessionId={activeSession.id}
       filePath={editorFile.path}
       fileName={editorFile.name}
@@ -943,6 +914,7 @@ export default function MobileFilesHost({
 
   return (<>
     {editor}
+    {review}
     <div
       className="mono-phone-files relative flex h-full min-h-0 flex-col bg-surface-sunken"
       data-region="mobile-files"

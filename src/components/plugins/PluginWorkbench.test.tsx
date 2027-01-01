@@ -7,12 +7,18 @@ import type { UiRegistration } from '@/lib/pluginUi';
 import { publishPluginList } from '@/lib/localPlugins';
 import { buildUiRegistry } from '@/lib/pluginUiRegistry';
 import { resetBackHandlers } from '@/lib/backHandler';
+import { requestOpenAgentPanel } from '@/lib/agentPanelNav';
+import { requestBottomTab } from '@/lib/bottomPanelNav';
 import NavRail from '@/components/nav/NavRail';
 import AppHeader from '@/components/layout/AppHeader';
 import MobilePluginBar from '@/mobile/MobilePluginBar';
 import MobilePluginFloat from '@/mobile/MobilePluginFloat';
 import DesktopPluginFloat from './DesktopPluginFloat';
 import { DesktopPluginSidebar, DesktopPluginWorkspace } from './DesktopPluginLayout';
+import { PluginSettingsCategories } from '@/components/settings/PluginSettingsCategories';
+import { PluginLayoutPreference } from '@/components/settings/PluginLayoutPreference';
+import { SearchRegistryProvider } from '@/components/settings/helpers';
+import { PluginLayoutSlot, PluginSlot } from './PluginSlot';
 import { PluginUiProvider } from './PluginUiProvider';
 import { mockPluginFrameDocument } from './pluginFrame.test-fixture';
 import { PluginUiRuntime, type PluginPage } from './pluginUiRuntime';
@@ -127,7 +133,7 @@ describe('应用栏与插件工作台', () => {
     ));
   }
 
-  async function renderWorkspace(phone: boolean, sidebarOpen = true) {
+  async function renderWorkspace(phone: boolean, sidebarOpen = true, agentPrimary = false) {
     vi.stubEnv('TAURI_ENV_PLATFORM', phone ? 'android' : 'windows');
     await act(async () => root.render(
       <PluginUiProvider mobile={phone}>
@@ -135,7 +141,7 @@ describe('应用栏与插件工作台', () => {
           <>
             <NavRail activeId="builtin.sessions" onChange={vi.fn()} />
             <DesktopPluginSidebar open={sidebarOpen}><div>连接列表</div></DesktopPluginSidebar>
-            <DesktopPluginWorkspace><input aria-label="宿主编辑器" defaultValue="未提交" /></DesktopPluginWorkspace>
+            <DesktopPluginWorkspace agentPrimary={agentPrimary}><input aria-label="宿主编辑器" defaultValue="未提交" /></DesktopPluginWorkspace>
           </>
         )}
       </PluginUiProvider>,
@@ -151,6 +157,299 @@ describe('应用栏与插件工作台', () => {
     expect(match).toBeTruthy();
     act(() => match!.click());
   }
+
+  function choosePanel(phone: boolean, group: string, index = 0) {
+    act(() => button(phone ? '[data-plugin-bar] button' : '[title="插件工作台"]').click());
+    const entries = document.querySelectorAll<HTMLButtonElement>(`section[aria-label="${group}"] button`);
+    expect(entries[index]).toBeTruthy();
+    act(() => entries[index].click());
+  }
+
+  it('桌面右侧、底部和主标签各自保留表单，撤权只释放对应面板', async () => {
+    const first = entry('app.panel.right', '笔记', 'a');
+    first.contribution.view = { kind: 'input', id: 'note', label: '面板草稿' };
+    entry('app.panel.right', '计时', 'b');
+    entry('app.panel.bottom', '统计');
+    tab('任务');
+    await renderWorkspace(false);
+    const editor = container.querySelector('[aria-label=宿主编辑器]');
+    expect(document.querySelector('[data-plugin-panel]')).toBeNull();
+    choosePanel(false, '右侧面板');
+    const input = document.querySelector<HTMLInputElement>('[aria-label=面板草稿]')!;
+    enterText(input, '半成品');
+    choosePanel(false, '底部面板');
+    choosePanel(false, '右侧面板', 1);
+    expect(input.disabled).toBe(true);
+    expect(document.querySelectorAll('[data-plugin-panel]')).toHaveLength(2);
+    expect(document.querySelector('[data-plugin-panel=bottom]')!.textContent).toContain('统计');
+    openTab(false, '任务');
+    act(() => button('[data-plugin-panel=right] [role=tab]').click());
+    expect(input.value).toBe('半成品');
+    expect(input.disabled).toBe(false);
+    snapshot.splice(0, 1);
+    await act(async () => publishPluginList([]));
+    expect(input.isConnected).toBe(false);
+    expect(document.querySelector('[data-plugin-panel=right] [aria-selected=true]')).toBeNull();
+    expect(document.querySelector('[data-plugin-panel=bottom] [aria-selected=true]')).not.toBeNull();
+    act(() => button('[aria-label="关闭标签页 · 统计"]').click());
+    expect(document.querySelector('[data-plugin-panel=bottom]')).toBeNull();
+    act(() => button('[aria-label="返回主界面"]').click());
+    expect(container.querySelector('[aria-label=宿主编辑器]')).toBe(editor);
+    expect(invoke.mock.calls.every(([command]) => command === 'plugin_ui_list')).toBe(true);
+  });
+
+  it('桌面快捷键打开相应的停靠面板，不打断主工作区，换包后旧键失效', async () => {
+    const panel = entry('app.panel.bottom', '记录');
+    panel.contribution.shortcut = 'Mod+Shift+Y';
+    await renderWorkspace(false);
+    const open = () => act(() => {
+      document.body.dispatchEvent(new KeyboardEvent('keydown', {
+        key: 'Y', ctrlKey: true, shiftKey: true, bubbles: true, cancelable: true,
+      }));
+    });
+    open();
+    expect(container.querySelector('[data-plugin-panel=bottom]')).not.toBeNull();
+    expect(container.querySelector('[aria-label=宿主编辑器]')!.closest('[hidden]')).toBeNull();
+    snapshot[0] = { ...panel, revision: '2', contribution: { ...panel.contribution, shortcut: undefined } };
+    await act(async () => publishPluginList([]));
+    open();
+    expect(container.querySelector('[data-plugin-panel=bottom]')).toBeNull();
+  });
+
+  it.each([false, true])('桌面明确跳转到主区域时收起插件标签并恢复被替换的目标，保留标签草稿（主区助手 %s）', async (agentPrimary) => {
+    const body = entry('app.workspace.body', '替换视图');
+    delete body.contribution.view;
+    body.contribution.mode = 'replace';
+    body.contribution.inline = { kind: 'text', text: '替换视图' };
+    tab('便签');
+    await renderWorkspace(false, true, agentPrimary);
+    openTab(false, '便签');
+    const draft = document.querySelector<HTMLInputElement>('[aria-label=便签草稿]')!;
+    enterText(draft, '待续');
+    const jump = () => act(() => {
+      if (agentPrimary) requestOpenAgentPanel(true);
+      else requestBottomTab('file-manager');
+    });
+    jump();
+    expect(container.querySelector('[aria-label=宿主编辑器]')!.closest('[hidden]')).toBeNull();
+    expect(draft.disabled).toBe(true);
+    expect(draft.value).toBe('待续');
+    act(() => button('[aria-label="使用插件布局 · 主工作区"]').click());
+    expect(container.querySelector('[aria-label=宿主编辑器]')).toBeNull();
+    jump();
+    expect(container.querySelector('[aria-label=宿主编辑器]')).not.toBeNull();
+  });
+
+  it('外层布局隐藏时撤销嵌套插件的在途请求和独立下拉菜单，恢复后不弹出旧层', async () => {
+    const options = entry('app.sidebar.inline', '选择');
+    delete options.contribution.view;
+    options.contribution.inline = { kind: 'select', id: 'size', label: '大小', options: ['大', '小'] };
+    const action = entry('app.sidebar.inline', '执行', 'example.run');
+    delete action.contribution.view;
+    action.contribution.inline = { kind: 'button', action: 'run', label: '执行' };
+    const render = () => act(() => root.render(
+      <PluginUiRuntime.Provider value={runtime(false)}>
+        <PluginLayoutSlot name="app.workspace.body"><PluginSlot name="app.sidebar.inline" /></PluginLayoutSlot>
+      </PluginUiRuntime.Provider>,
+    ));
+    const scroll = Element.prototype.scrollIntoView;
+    Element.prototype.scrollIntoView = vi.fn();
+    onTestFinished(() => { Element.prototype.scrollIntoView = scroll; });
+    render();
+    let finish!: (output: { output: string }) => void;
+    invoke.mockReturnValueOnce(new Promise((resolve) => { finish = resolve; }));
+    act(() => button('[aria-label^="执行 ·"] button').click());
+    const request = invoke.mock.calls.find(([cmd]) => cmd === 'plugin_ui_run')![1];
+    act(() => button('[aria-label=大小]').click());
+    expect(document.querySelector('[role=listbox]')).not.toBeNull();
+    const layout = entry('app.workspace.body', '工作台');
+    delete layout.contribution.view;
+    layout.contribution.mode = 'replace';
+    layout.contribution.inline = { kind: 'text', text: '替代区域' };
+    render();
+    expect(invoke).toHaveBeenCalledWith('plugin_cancel', { requestId: request.requestId });
+    expect(document.querySelector('[role=listbox]')).toBeNull();
+    await act(async () => finish({ output: '已过期' }));
+    act(() => button('[data-plugin-layout-toggle]').click());
+    expect(button('[aria-label=大小]').getAttribute('aria-expanded')).toBe('false');
+    expect(container.textContent).not.toContain('已过期');
+  });
+
+  it.each([false, true])('本机插件管理可一次恢复所有布局，不动插件权限和其它入口（手机 %s）', async (phone) => {
+    const layout = entry('app.workspace.body', '替换');
+    delete layout.contribution.view;
+    layout.contribution.mode = 'replace';
+    layout.contribution.inline = { kind: 'text', text: '自定义工作区' };
+    entry('settings.category', '配色');
+    vi.stubEnv('TAURI_ENV_PLATFORM', phone ? 'android' : 'windows');
+    const render = (key: string) => act(async () => root.render(
+      <PluginUiProvider key={key} mobile={phone}>
+        <PluginLayoutSlot name="app.workspace.body"><span>原生工作区</span></PluginLayoutSlot>
+        <SearchRegistryProvider><PluginLayoutPreference desktop={!phone} /></SearchRegistryProvider>
+        <PluginSettingsCategories mobile={phone} />
+      </PluginUiProvider>,
+    ));
+    await render('session1');
+    expect(container.textContent).toContain('自定义工作区');
+    act(() => button('[aria-label=本次使用内置布局]').click());
+    expect(container.textContent).toContain('原生工作区');
+    expect(container.querySelector('[data-plugin-layout-toggle]')).toBeNull();
+    expect(container.querySelector('[aria-label=插件设置]')).not.toBeNull();
+    snapshot[0] = { ...layout, revision: '2' };
+    await act(async () => publishPluginList([]));
+    expect(container.textContent).toContain('原生工作区');
+    await render('session2');
+    expect(container.textContent).toContain('自定义工作区');
+    expect(invoke.mock.calls.every(([command]) => command === 'plugin_ui_list')).toBe(true);
+  });
+
+  it.each([
+    ['app.panel.right', '全屏面板', true],
+    ['app.panel.bottom', '底部面板', false],
+  ] as const)('手机 %s 由宿主接管返回手势，撤权不会残留遮罩', async (slot, title, full) => {
+    entry(slot, '统计');
+    await renderWorkspace(true);
+    choosePanel(true, title);
+    await act(async () => { await vi.dynamicImportSettled(); });
+    expect(document.querySelector('[aria-label="统计 · 本机插件 便签"]')).not.toBeNull();
+    expect(!!document.querySelector('[data-region=mobile-plugin-shell]')).toBe(full);
+    act(() => { expect(window.__marcelHandleBack?.()).toBe(true); });
+    expect(window.__marcelHandleBack?.()).toBe(false);
+    snapshot.length = 0;
+    await act(async () => publishPluginList([]));
+    expect(document.querySelector('[data-plugin-ui-shell]')).toBeNull();
+    expect(document.querySelector('[data-plugin-bar]')).toBeNull();
+  });
+
+  it.each([false, true])('设置分类保留宿主草稿，标明插件来源，撤权立即退回（手机 %s）', async (phone) => {
+    const page = entry('settings.category', '同步', 'prefs.one');
+    page.contribution.view = { kind: 'text', text: '独立设置页' };
+    entry('settings.category', '不支持的平台', 'prefs.two').contribution.platforms = [phone ? 'windows' : 'android'];
+    vi.stubEnv('TAURI_ENV_PLATFORM', phone ? 'android' : 'windows');
+    await act(async () => root.render(
+      <PluginUiProvider mobile={phone}>
+        <input aria-label="内置设置" defaultValue="未保存" />
+        <PluginSettingsCategories mobile={phone} />
+      </PluginUiProvider>,
+    ));
+    const input = container.querySelector('input')!;
+    expect(container.querySelectorAll('button')).toHaveLength(1);
+    expect(container.textContent).toContain('prefs.one');
+    expect(container.textContent).not.toContain('独立设置页');
+    act(() => button('[aria-label=插件设置] button').click());
+    await act(async () => { await vi.dynamicImportSettled(); });
+    expect(document.querySelector('[data-plugin-ui-shell]')!.textContent).toContain('独立设置页');
+    snapshot.length = 0;
+    await act(async () => publishPluginList([]));
+    expect(document.querySelector('[data-plugin-ui-shell]')).toBeNull();
+    expect(window.__marcelHandleBack?.() ?? false).toBe(false);
+    expect(container.querySelector('input')).toBe(input);
+    expect(input.value).toBe('未保存');
+    expect(container.querySelector('[aria-label=插件设置]')).toBeNull();
+  });
+
+  it.each([false, true])('标题和侧栏均可恢复，独立入口仍可进入（手机 %s）', (phone) => {
+    for (const slot of ['app.header', 'app.sidebar.body']) {
+      const item = entry(slot, slot);
+      delete item.contribution.view;
+      item.contribution.inline = { kind: 'text', text: '替换内容 ' + slot };
+      item.contribution.mode = 'replace';
+    }
+    entry('app.command', '查找');
+    if (phone) {
+      mobile();
+      act(() => button('[data-plugin-bar] [aria-haspopup=dialog]').click());
+    } else {
+      act(() => root.render(
+        <PluginUiRuntime.Provider value={runtime(false)}>
+          <AppHeader onToggleSidebar={vi.fn()} onToggleDock={vi.fn()} dockPanel="agent" />
+          <NavRail activeId="builtin.sessions" onChange={vi.fn()} />
+          <DesktopPluginSidebar open><div>连接列表</div></DesktopPluginSidebar>
+        </PluginUiRuntime.Provider>,
+      ));
+      expect(container.querySelector('[title=切换侧边栏]')).not.toBeNull();
+      expect(container.querySelector('[title=插件工作台]')).not.toBeNull();
+    }
+    expect(document.body.textContent).toContain('替换内容 app.header');
+    expect(document.body.textContent).toContain('替换内容 app.sidebar.body');
+    act(() => button('[aria-label="恢复内置布局 · 侧边栏内容"]').click());
+    expect(document.body.textContent).toContain(phone ? '查找' : '连接列表');
+    act(() => button('[aria-label="恢复内置布局 · 应用标题栏"]').click());
+    expect(document.body.textContent).not.toContain('替换内容');
+  });
+
+  it('包裹、替换和撤权均保留原生编辑器，专用设置页不允许替换', async () => {
+    const render = (exclusive = false) => act(() => root.render(
+      <PluginUiRuntime.Provider value={runtime(false)}>
+        <DesktopPluginWorkspace exclusive={exclusive}><input aria-label="原生编辑器" /></DesktopPluginWorkspace>
+      </PluginUiRuntime.Provider>,
+    ));
+    render();
+    const input = container.querySelector('input')!;
+    enterText(input, '尚未提交');
+    input.focus();
+    input.setSelectionRange(1, 3);
+    const item = entry('app.workspace.body', '面板');
+    delete item.contribution.view;
+    item.contribution.mode = 'wrap';
+    item.contribution.inline = { kind: 'stack', children: [{ kind: 'text', text: '上方' }, { kind: 'content' }] };
+    render();
+    expect(document.activeElement).toBe(input);
+    expect([input.selectionStart, input.selectionEnd]).toEqual([1, 3]);
+    expect(container.textContent).toContain('上方');
+    item.contribution.mode = 'replace';
+    item.contribution.inline = { kind: 'text', text: '接管' };
+    item.revision = '2';
+    render();
+    expect(input.isConnected).toBe(false);
+    expect(container.textContent).toContain('接管');
+    render(true);
+    expect(container.querySelector('input')).toBe(input);
+    expect(container.textContent).not.toContain('接管');
+    render(false);
+    act(() => button('[data-plugin-layout-toggle]').click());
+    expect(container.querySelector('input')).toBe(input);
+    expect(input.value).toBe('尚未提交');
+    act(() => button('[data-plugin-layout-toggle]').click());
+    snapshot.length = 0;
+    render();
+    expect(container.querySelector('input')).toBe(input);
+    expect(input.value).toBe('尚未提交');
+    expect(container.querySelector('[data-plugin-layout-toggle]')).toBeNull();
+  });
+
+  it('替换时仅放回声明的原生部件，插件请求没有原文，恢复时中止迟到回包', async () => {
+    const item = entry('agent.composer', '简洁编辑');
+    delete item.contribution.view;
+    item.contribution.mode = 'replace';
+    item.contribution.inline = { kind: 'row', children: [
+      { kind: 'native', id: 'editor' }, { kind: 'button', label: '运行', action: 'run' },
+    ] };
+    const render = (revealOriginal: boolean) => act(() => root.render(
+      <PluginUiRuntime.Provider value={runtime(true)}>
+        <PluginLayoutSlot name="agent.composer" revealOriginal={revealOriginal}
+          context={{ raw: '原文' }} parts={{ editor: <textarea defaultValue="正文" />, tools: <span>工具栏</span> }}
+          afterCustom={(visible) => <span>{Array.from(visible).join('/')}</span>} />
+      </PluginUiRuntime.Provider>,
+    ));
+    render(false);
+    const editor = document.querySelector('textarea');
+    expect(editor?.value).toBe('正文');
+    expect(container.textContent).toContain('editor');
+    expect(container.textContent).not.toContain('工具栏');
+    let finish!: (output: { output: string }) => void;
+    invoke.mockReturnValueOnce(new Promise((resolve) => { finish = resolve; }));
+    act(() => button('[data-plugin-ui-inline] button').click());
+    const args = invoke.mock.calls.find(([cmd]) => cmd === 'plugin_ui_run')![1];
+    expect(JSON.parse(args.input)).toEqual({ context: {}, values: {} });
+    render(true);
+    expect(invoke).toHaveBeenCalledWith('plugin_cancel', { requestId: args.requestId });
+    render(false);
+    expect(container.textContent).toContain('工具栏');
+    expect(document.querySelector('textarea')).toBe(editor);
+    await act(async () => finish({ output: '旧操作' }));
+    expect(container.textContent).not.toContain('旧操作');
+  });
 
   it.each([false, true])('工作区切换、收起保留表单，关闭不复用草稿，撤权不自动打开另一个插件（手机 %s）', async (phone) => {
     const first = tab('甲');

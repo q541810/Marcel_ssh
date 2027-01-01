@@ -17,6 +17,7 @@ import { resolveTerminalColors } from '@/lib/terminalTheme';
 import { useDebugStore } from '@/stores/debugStore';
 import { useSessionStore } from '@/stores/sessionStore';
 import { useSettingsStore } from '@/stores/settingsStore';
+import { useThemePreview } from '@/hooks/useUiTheme';
 import { resolveTerminalAppearance } from './mobileSettingsModel';
 import { attachXtermMomentumScroll } from './terminalMomentum';
 import { attachTouchSelection } from './terminalSelection';
@@ -49,7 +50,7 @@ export function useMobileTerminals(visible: boolean) {
   const id = useSessionStore((s) => s.activeSessionId);
   const attached = useRef(new Map<string, (typeof sessions)[string]>());
   const settings = useSettingsStore((s) => s.settings);
-  const preview = useSettingsStore((s) => s.preview);
+  const preview = useThemePreview();
   const lightMode = useDebugStore((s) => s.lightMode);
   const { fontSize, fontFamily, terminalColors } = useMemo(
     () => resolveTerminalAppearance(settings, preview),

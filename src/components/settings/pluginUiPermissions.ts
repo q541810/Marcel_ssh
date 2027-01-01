@@ -1,14 +1,11 @@
 import { pluginActionOptions, type PluginManifest } from '@/lib/localPlugins';
 import { hostOperationLabels, supportsHostOperationAt } from '@/lib/pluginHost';
-import { uiPermission, type UiContribution, type UiNode } from '@/lib/pluginUi';
+import { uiPermission, uiPlatformName, type UiContribution, type UiNode } from '@/lib/pluginUi';
 import slots from '@/lib/pluginUiSlots.json';
-
-const platforms = new Map([
-  ['windows', 'Windows'], ['android', 'Android'], ['macos', 'macOS'], ['linux', 'Linux'], ['ios', 'iOS'],
-]);
+import assets from '@/lib/pluginUiAssets.json';
 
 export function uiPlatforms(names: string[]) {
-  return names.map((name) => platforms.get(name) ?? name).join('、');
+  return names.map(uiPlatformName).join('、');
 }
 
 /** 回退、已有授权和新安装都按目标包筛选。旧包预留同名权限不能直接变成可选入口。 */
@@ -56,18 +53,19 @@ export function uiActions(item: UiContribution, manifest: PluginManifest) {
 }
 
 const hostLabels = new Map<string, string>(Object.entries(hostOperationLabels));
+const stateLabels = new Map<string, string>(Object.entries(assets.states));
 
 /** 分享同一操作权限的多个入口中至少有一个适配本机。预留权限和页面脚本都不算入口。 */
 export function pluginHostPermissions(ui: ReturnType<typeof pluginUiPermissions>) {
   const result = new Map<string, { label: string; supported: boolean; entries: Set<string> }>();
   for (const { item, supported } of ui.values()) {
     visitButtons(item, (node) => {
-      if (node.kind !== 'host') return;
-      const label = hostLabels.get(node.operation);
+      if (node.kind !== 'host' && node.kind !== 'state') return;
+      const label = node.kind === 'state' ? stateLabels.get(node.signal) : hostLabels.get(node.operation);
       if (!label) return;
-      const id = 'host:' + node.operation;
+      const id = node.kind === 'state' ? 'state:' + node.signal : 'host:' + node.operation;
       const info = result.get(id) ?? { label, supported: false, entries: new Set<string>() };
-      if (supported && supportsHostOperationAt(item.slot, node.operation)) {
+      if (supported && (node.kind === 'state' || supportsHostOperationAt(item.slot, node.operation))) {
         info.supported = true;
         info.entries.add(item.label);
       }

@@ -6,6 +6,7 @@ import { redo, redoDepth, undo, undoDepth } from '@codemirror/commands';
 import type { EditorState } from '@codemirror/state';
 import { formatSize } from '@/lib/sftp-helpers';
 import { useSftpFileEditor, type SftpFileEditorProps } from '@/hooks/useSftpFileEditor';
+import { FileEditorServices } from '@/components/sftp/FileEditorServices';
 import MobileSheet from './ui/MobileSheet';
 import MobileFullscreenPage from './ui/MobileFullscreenPage';
 
@@ -108,6 +109,8 @@ function MobileEditor(props: SftpFileEditorProps) {
         </button>
       </header>
 
+      <FileEditorServices sessionId={sessionId} fileName={fileName} viewRef={viewRef} mobile
+        active={props.visible !== false && !loading && !saving && !closing && !closeConfirmOpen && !overwriteConfirmOpen} />
       {error && (
         <div className="flex flex-shrink-0 items-center justify-between border-b border-red-500/20 bg-red-500/10 px-3 py-2 text-meta text-red-300">
           <span className="min-w-0 flex-1 break-words">{error}</span>

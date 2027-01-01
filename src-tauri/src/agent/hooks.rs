@@ -23,6 +23,8 @@ mod context;
 mod mode;
 #[cfg(test)]
 mod tests;
+pub(super) mod tool;
+pub(super) mod visible;
 pub(super) mod workflow;
 
 // 每个观察者独立排队。普通事件只做有限缓冲，始终为任务、会话各留一个位置。
@@ -40,7 +42,9 @@ struct Hooks {
     // 子任务只共享待复核的控制器修订，不分享父任务的事件订阅、原文或通知队列。
     controls: Arc<[(HookEvent, ExtensionTarget)]>,
     mode_tools: Mutex<Option<mode::ModeTools>>,
-    latest: Mutex<Option<Arc<str>>>,
+    // 本轮唯一一次经用户同意的流程派发。不能靠模型可伪造的调用 ID 前缀识别。
+    workflow_call: Mutex<Option<ToolCall>>,
+    latest: Mutex<Option<AcceptedText>>,
     observers: Mutex<BTreeMap<String, mpsc::Sender<Notification>>>,
     finished: AtomicBool,
 }
@@ -55,7 +59,16 @@ struct Notification {
 #[derive(Default)]
 pub(super) struct CheckedInput {
     rewritten: Option<String>,
-    latest: Option<Arc<str>>,
+    latest: Option<AcceptedText>,
+}
+
+/// 建立在宿主已核验的正文边界上。后续补问和结算通知也会被编码成 user，
+/// 所以不能对最后一条 user 或与原文相同的任意文字做替换。
+#[derive(Clone)]
+struct AcceptedText {
+    text: Arc<str>,
+    start: usize,
+    sent_at: Option<chrono::DateTime<chrono::Utc>>,
 }
 
 impl PluginHooks {
@@ -117,6 +130,7 @@ impl PluginHooks {
             targets,
             controls,
             mode_tools: Mutex::default(),
+            workflow_call: Mutex::default(),
             latest: Mutex::default(),
             observers: Mutex::default(),
             finished: AtomicBool::new(false),
@@ -165,6 +179,14 @@ impl PluginHooks {
             .filter(|hooks| hooks.active.load(Ordering::Acquire))
     }
 
+    /// 只枚举实际接收本任务事件的订阅。子任务继承的复核目标不接收事件。
+    pub(super) fn active_targets(&self) -> impl Iterator<Item = (HookEvent, &ExtensionTarget)> {
+        self.active()
+            .into_iter()
+            .flat_map(|hooks| &hooks.targets)
+            .flat_map(|(&event, targets)| targets.iter().map(move |target| (event, target)))
+    }
+
     fn has(&self, event: HookEvent) -> bool {
         self.0
             .as_ref()
@@ -181,7 +203,9 @@ impl PluginHooks {
         let Some(hooks) = &self.0 else {
             return Ok(CheckedInput::default());
         };
-        let remember = self.has(HookEvent::BeforeModel) || self.has(HookEvent::ConversationEnd);
+        let remember = self.has(HookEvent::BeforeModel)
+            || self.has(HookEvent::ConversationEnd)
+            || self.has(HookEvent::RequestTransform);
         if !remember && !self.checks_user_message() {
             return Ok(CheckedInput::default());
         }
@@ -208,7 +232,11 @@ impl PluginHooks {
                 }
             }
         }
-        let latest = remember.then(|| Arc::from(text.as_ref()));
+        let latest = remember.then(|| AcceptedText {
+            text: Arc::from(text.as_ref()),
+            start: range.start,
+            sent_at: message.sent_at,
+        });
         let rewritten = if text == original {
             None
         } else {
@@ -244,7 +272,7 @@ impl PluginHooks {
         })?;
         let mut sections = Vec::new();
         for target in targets {
-            let input = json!({"event":event,"text":text.as_ref()});
+            let input = json!({"event":event,"text":text.text.as_ref()});
             let result = tokio::select! {
                 biased;
                 _ = cancel.wait_for(|stopped| *stopped) => return Err(LoopOutcome::Cancelled),
@@ -313,6 +341,7 @@ impl PluginHooks {
         outcome: &LoopOutcome,
     ) -> Option<Box<dyn FnOnce() + Send + 'static>> {
         let hooks = self.active()?;
+        *hooks.workflow_call.lock() = None;
         if hooks.finished.swap(true, Ordering::AcqRel)
             || !(self.has(HookEvent::TaskFinished) || self.has(HookEvent::ConversationEnd))
         {
@@ -338,10 +367,37 @@ impl PluginHooks {
         Some(Box::new(move || {
             hooks.notify(
                 event,
-                || json!({"event":event,"status":status,"text":text.as_ref(),"reply":reply}),
+                || json!({"event":event,"status":status,"text":text.text.as_ref(),"reply":reply}),
             );
         }))
     }
+}
+
+fn private_field(key: &str) -> bool {
+    let key = key.to_ascii_lowercase().replace(['-', '_'], "");
+    matches!(
+        key.as_str(),
+        "auth"
+            | "authorization"
+            | "proxyauthorization"
+            | "passwd"
+            | "passphrase"
+            | "cookie"
+            | "setcookie"
+            | "credential"
+            | "credentials"
+            | "sessionid"
+    ) || [
+        "token",
+        "password",
+        "privatekey",
+        "secret",
+        "secretkey",
+        "apikey",
+        "accesskey",
+    ]
+    .iter()
+    .any(|suffix| key.ends_with(suffix))
 }
 
 /// 只改插件得到的投影，绝不改动已经审批过的工具调用。
@@ -351,31 +407,7 @@ fn conceal_private_fields(value: &mut Value) {
     match value {
         Value::Object(fields) => {
             for (key, value) in fields {
-                let key = key.to_ascii_lowercase().replace(['-', '_'], "");
-                if matches!(
-                    key.as_str(),
-                    "auth"
-                        | "authorization"
-                        | "proxyauthorization"
-                        | "passwd"
-                        | "passphrase"
-                        | "cookie"
-                        | "setcookie"
-                        | "credential"
-                        | "credentials"
-                        | "sessionid"
-                ) || [
-                    "token",
-                    "password",
-                    "privatekey",
-                    "secret",
-                    "secretkey",
-                    "apikey",
-                    "accesskey",
-                ]
-                .iter()
-                .any(|suffix| key.ends_with(suffix))
-                {
+                if private_field(key) {
                     *value = Value::String(HIDDEN.into());
                 } else {
                     conceal_private_fields(value);
@@ -573,8 +605,27 @@ fn text_range(prompt: &str, metadata: Option<&Value>) -> Option<Range<usize>> {
         return Some(0..prompt.len());
     };
     let text = input.get("text")?.as_str()?;
-    let start = if let Some(reply) = input.get("replyTo") {
-        let question = reply.get("question")?.as_str()?;
+    let question = match input.get("replyTo") {
+        Some(reply) => Some(reply.get("question")?.as_str()?),
+        None => None,
+    };
+    let sections = ["textAttachments", "imageOriginalPaths", "skills"]
+        .iter()
+        .any(|key| {
+            input[*key]
+                .as_array()
+                .is_some_and(|items| !items.is_empty())
+        });
+    typed_range(prompt, text, question, sections)
+}
+
+fn typed_range(
+    prompt: &str,
+    text: &str,
+    question: Option<&str>,
+    has_sections: bool,
+) -> Option<Range<usize>> {
+    let start = if let Some(question) = question {
         let after = prompt
             .strip_prefix("（这是对你刚才放的建议卡片「")?
             .strip_prefix(question)?;
@@ -585,17 +636,8 @@ fn text_range(prompt: &str, metadata: Option<&Value>) -> Option<Range<usize>> {
     };
     let suffix = prompt[start..].strip_prefix(text)?;
     // 不能把一条过期的短正文当作新消息的完整正文，仅改掉前缀后把其余原文送出。
-    if !suffix.is_empty() {
-        let has_sections = ["textAttachments", "imageOriginalPaths", "skills"]
-            .iter()
-            .any(|key| {
-                input[*key]
-                    .as_array()
-                    .is_some_and(|items| !items.is_empty())
-            });
-        if !has_sections || !suffix.starts_with("\n\n") {
-            return None;
-        }
+    if !suffix.is_empty() && (!has_sections || !suffix.starts_with("\n\n")) {
+        return None;
     }
     Some(start..start + text.len())
 }

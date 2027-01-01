@@ -1,6 +1,7 @@
 use serde::Serialize;
 
 use crate::agent::approval::ApprovalManager;
+use crate::agent::hooks::tool::ToolChange;
 use crate::agent::jev_approval::JevApprover;
 use crate::agent::model_approval::{
     ApprovalJudgement, CommandApprover, ModelApprovalDecision, ModelApprover,
@@ -132,7 +133,7 @@ impl DispatchResult {
             disposition,
         }
     }
-    fn blocked(
+    pub(super) fn blocked(
         summary: impl Into<String>,
         reason: impl Into<String>,
         disposition: Disposition,
@@ -276,7 +277,7 @@ impl ApprovalPrefetch {
 /// Dispatches tool calls through the registry with mode-aware security policy.
 pub(crate) struct ToolDispatcher {
     mode: AgentMode,
-    hooks: crate::agent::hooks::PluginHooks,
+    pub(super) hooks: crate::agent::hooks::PluginHooks,
     /// 审批判定实际使用的模式：`Some(m)` 覆盖 `mode`，`None` = 跟随 `mode`。
     /// Auto 父任务派发的只读调研子 agent 传 `Some(Auto)`：子 agent 自身是
     /// Plan（只读工具集），但命令确认语义按父任务 Auto 静默放行（不弹人审，
@@ -468,18 +469,52 @@ impl ToolDispatcher {
         }
     }
 
+    /// 原始调用先过同一个入口。未知、越权、直接拒绝或参数无效的调用不交给
+    /// 改写器，保留原有错误。已单独确认的工作流动作不能被另一插件二次改写。
+    pub(super) async fn propose_tool_change(
+        &self,
+        tc: &ToolCall,
+        ctx: &ToolContext,
+    ) -> Result<Option<(ToolCall, String)>, String> {
+        if self.hooks.is_workflow_call(tc) {
+            return Ok(None);
+        }
+        let Ok(facts) = self.resolve_call(tc, ctx) else {
+            return Ok(None);
+        };
+        if facts.tool.validate_arguments(&tc.arguments).is_err() {
+            return Ok(None);
+        }
+        let propose = self
+            .hooks
+            .plan_tool(tc, &self.registry, &self.agent_settings);
+        tokio::select! {
+            biased;
+            () = crate::agent::tools::task_cancelled(ctx) => Err("任务已取消".into()),
+            result = self.hooks.guard_controls(propose) => result?,
+        }
+    }
+
     /// 执行一次工具调用：定档 → 预检 → 模型审批 → 人工审批 → 执行。
     ///
     /// `prefetch` = 本轮的模型审批预取（见 [`ApprovalPrefetch`]）。给了且里面有
     /// 这个调用的判定，模型审批段直接取它，不再现发一次请求；没有就照旧现判。
-    pub async fn dispatch(
+    pub(super) async fn dispatch(
         &self,
         tc: &ToolCall,
-        ctx: &ToolContext,
+        ctx: &mut ToolContext,
         event_name: &str,
         recent_messages: &[LlmMessage],
         prefetch: Option<&ApprovalPrefetch>,
+        change: Option<&ToolChange>,
     ) -> DispatchResult {
+        // 前序工具和审批可能已等待很久。即使最终目标合法，也不能借改写
+        // 绕过模型原始命令现在命中的「直接拒绝」。
+        if let Some(change) = change {
+            if let Err(blocked) = self.resolve_call(&change.original, ctx) {
+                return blocked;
+            }
+        }
         let CallFacts {
             tool,
             semantics,
@@ -494,6 +529,9 @@ impl ToolDispatcher {
         };
         let declares_command = command.is_some();
         let effective_disposition = plan.effective_disposition;
+        // 插件提出了新的执行意图，必须按最终名称和参数确认一次。与本来需要的
+        // 人审合并，不能被自动模式或模型批准跳过。
+        let explicit_approval = auto_force_approval || change.is_some();
 
         let requires_default_approval = tool.requires_approval_by_default();
 
@@ -538,7 +576,7 @@ impl ToolDispatcher {
                 &plan.resolved_approval_mode,
                 effective_disposition,
                 assessed_needs_confirm,
-                auto_force_approval,
+                explicit_approval,
                 prefetch,
             )
             .await
@@ -547,9 +585,22 @@ impl ToolDispatcher {
             Err(blocked) => return blocked,
         };
 
+        let child = if let Some(change) = change {
+            match change.child_approval(&self.state, &self.task_id, tc).await {
+                Ok(child) => child,
+                Err(reason) => {
+                    return DispatchResult::blocked("子任务改写未通过", reason, Disposition::Deny)
+                }
+            }
+        } else {
+            None
+        };
+        let reasons = merge_approval_reasons(model_reasons, change.map(|c| c.reason.clone()));
+        let reasons = merge_approval_reasons(reasons, child.as_ref().map(|c| c.reason.clone()));
+
         // 3. 人工审批（整个 dispatch 里唯一打开审批对话框的地方，详见
         //    `request_human_approval`）。
-        if let Err(blocked) = self
+        ctx.dispatch_approved = match self
             .request_human_approval(
                 tc,
                 ctx,
@@ -561,27 +612,47 @@ impl ToolDispatcher {
                 effective_disposition,
                 plan.protected_level,
                 plan.command_decision.as_ref(),
-                model_reasons,
-                final_needs_confirm,
-                auto_force_approval,
+                reasons,
+                final_needs_confirm || change.is_some(),
+                explicit_approval,
             )
             .await
         {
-            return blocked;
-        }
+            Ok(false) if change.is_some() => {
+                return DispatchResult::blocked(
+                    "未确认插件改写",
+                    "未取得用户确认，未执行",
+                    effective_disposition,
+                );
+            }
+            Ok(approved) => approved,
+            Err(blocked) => return blocked,
+        };
 
-        // 已通过所有审批的真实调用才可交给插件。只能拒绝，参数与审批时逐字一致。
+        // beforeTool 只收到已通过审批的最终调用，不能二次改写。
         if self.hooks.checks_tools() {
             tokio::select! {
                 biased;
                 () = crate::agent::tools::task_cancelled(ctx) => {
                     return DispatchResult::cancelled_before_start(effective_disposition);
                 }
-                decision = self.hooks.before_tool(tc) => {
+                decision = self.hooks.check_approved_tool(&self.registry, tc, change) => {
                     if let Err(reason) = decision {
                         return DispatchResult::blocked("插件已拦截", reason, effective_disposition);
                     }
                 }
+            }
+        }
+
+        if let Some(change) = change {
+            if child.is_some()
+                && change.child_approval(&self.state, &self.task_id, tc).await != Ok(child)
+            {
+                return DispatchResult::blocked(
+                    "子任务绑定已变化",
+                    "子任务使用的模式或模型已变化，未执行，请重新确认",
+                    effective_disposition,
+                );
             }
         }
 
@@ -745,6 +816,7 @@ impl ToolDispatcher {
         event_name: &str,
         recent_messages: &[LlmMessage],
         slot: ApprovalSlot,
+        changed: bool,
     ) {
         let Some(approver) = self.approver.as_deref() else {
             return;
@@ -758,6 +830,7 @@ impl ToolDispatcher {
         if facts.tool.validate_arguments(&tc.arguments).is_err() {
             return;
         }
+        let explicit_approval = facts.auto_force_approval || changed;
         let verdict = self
             .judge_command(
                 approver,
@@ -768,13 +841,13 @@ impl ToolDispatcher {
                 command,
                 &facts.plan.resolved_approval_mode,
                 facts.plan.effective_disposition,
-                facts.auto_force_approval,
+                explicit_approval,
             )
             .await;
         let _ = slot.0.send(PrefetchedVerdict {
             command: command.to_string(),
             disposition: facts.plan.effective_disposition,
-            auto_force_approval: facts.auto_force_approval,
+            auto_force_approval: explicit_approval,
             verdict,
         });
     }
@@ -1141,8 +1214,7 @@ impl ToolDispatcher {
 
     /// 人工审批段 —— 打开审批对话框（预演、状态迁移、拒绝路径都在这里）。
     ///
-    /// 纯提取自 `dispatch`（原 659-758 行）：预演与弹窗顺序不变，拒绝时返回
-    /// `Err(DispatchResult)`。
+    /// 仅用户点击同意才返回 true。无需人工审批返回 false，拒绝或失效直接中止。
     #[allow(clippy::too_many_arguments)]
     async fn request_human_approval(
         &self,
@@ -1159,13 +1231,10 @@ impl ToolDispatcher {
         model_reasons: Option<Vec<String>>,
         final_needs_confirm: bool,
         auto_force_approval: bool,
-    ) -> Result<(), DispatchResult> {
+    ) -> Result<bool, DispatchResult> {
         // 3. Human approval —— 整个 dispatch 里**唯一**打开审批对话框的地方。
         //
-        //    `final_needs_confirm` 有两条来路（档位判定 `needs_human_confirmation`、
-        //    命令审批模型判 route_to_human），两条提到"要人"之前都先过 `can_ask_human`；
-        //    这里再过一次，是为了把 Auto 的保证钉在唯一的出口上 —— 将来新增第三条
-        //    来路时忘了判模式，Auto 也不会因此悄悄弹窗。
+        //    所有来源（档位判定、模型转人审、插件改写）共用一次最终确认。
         if can_ask_human(
             resolved_approval_mode,
             final_needs_confirm,
@@ -1302,8 +1371,9 @@ impl ToolDispatcher {
                     effective_disposition,
                 ));
             }
+            return Ok(true);
         }
-        Ok(())
+        Ok(false)
     }
 }
 
@@ -1626,10 +1696,8 @@ pub(crate) fn needs_human_confirmation(
 ///      （转不过去就只能按放行呈现给前端，否则工具卡上会挂着一次根本没发生的
 ///      人工审批）。
 ///
-/// Auto 默认无处可交；`auto_force_approval` 是唯一的例外口 —— 它由调用方按
-/// 「真正的 Auto + 设置开关 + 这一发是 ForceApproval」算好，Plan 折成的 Auto
-/// 不在其中。抽成纯函数是为了守住 Auto 的不变量：无论未来新增多少条"要人确认"
-/// 的路径，只要还经过这里，Auto 就不会突然开始弹窗或者假装问过谁。
+/// 普通调用在 Auto 下只有用户开启的「强制审批仍需确认」可以转人审。
+/// 插件改写属于新的执行意图，同样经此处合并为一次显式确认。
 fn can_ask_human(approval_mode: &AgentMode, wants_human: bool, auto_force_approval: bool) -> bool {
     wants_human && (*approval_mode != AgentMode::Auto || auto_force_approval)
 }

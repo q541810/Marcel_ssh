@@ -99,6 +99,134 @@ fn ui_archives_forbid_wasm_declarations_capabilities_and_stale_values() {
 }
 
 #[test]
+fn state_nodes_bind_grants_to_declaring_entries_and_supported_devices() {
+    let mut v = page();
+    v["permissions"]["optional"] = json!(["ui:extra", "state:tasks", "state:platform"]);
+    v["ui"][0]["view"] = json!({"kind":"stack","children":[
+        {"kind":"state","signal":"tasks"},
+        {"kind":"state","signal":"tasks"},
+        {"kind":"slot","id":"extra"}
+    ]});
+    v["ui"].as_array_mut().unwrap().push(json!({
+        "id":"extra","slot":"plugin:demo.page:extra","label":"设备",
+        "inline":{"kind":"state","signal":"platform"}
+    }));
+    let mut m = read_ui_manifest(&single(&v)).unwrap();
+    let grants = [
+        "ui:overview".into(),
+        "ui:extra".into(),
+        "state:tasks".into(),
+    ];
+    m.check_grants(&grants).unwrap();
+    assert_eq!(
+        m.ui[0].granted_states(&grants).collect::<Vec<_>>(),
+        ["tasks"]
+    );
+    assert!(m.ui[1].granted_states(&grants).next().is_none());
+    assert!(m.ui[0].granted_states(&grants[..2]).next().is_none());
+    m.platforms = vec!["android".into(), "windows".into()];
+    m.ui[1].platforms = Some(vec!["windows".into()]);
+    for platform in ["android", "windows"] {
+        let current = Device {
+            platform,
+            ..Device::CURRENT
+        };
+        let old = Device {
+            api: "2.6.99",
+            ..current
+        };
+        m.check_for(current).unwrap();
+        assert!(m.check_for(old).is_err());
+        assert!(current.supports_permission("state:tasks", &m));
+        assert_eq!(
+            current.supports_permission("state:platform", &m),
+            platform == "windows"
+        );
+        assert!(!current.supports_permission("state:theme", &m));
+        let no_states = Device {
+            permissions: &["ui:*"],
+            ..current
+        };
+        assert!(!no_states.supports_permission("state:tasks", &m));
+    }
+    for key in ["state:*", "state:theme", "host:tasks", "tasks"] {
+        let mut forged = v.clone();
+        forged["permissions"]["optional"][1] = json!(key);
+        rejected(&single(&forged));
+    }
+    for node in [
+        json!({"kind":"state","signal":"platform","field":"name"}),
+        json!({"kind":"state","signal":"sessions"}),
+        json!({"kind":"state","signal":"__proto__"}),
+        json!({"kind":"state","signal":"platform","input":"{{values.id}}"}),
+    ] {
+        v["ui"][1]["inline"] = node;
+        rejected(&single(&v));
+    }
+    v["ui"][1]["inline"] = json!({"kind":"state","signal":"sessions"});
+    v["permissions"]["optional"][2] = json!("state:sessions");
+    rejected(&single(&v));
+}
+
+#[test]
+fn theme_and_icon_are_typed_27_contributions_without_markup_or_styles() {
+    let mut icon = page();
+    icon["ui"][0]["icon"] = json!("terminal");
+    let mut theme = page();
+    theme["ui"][0] = json!({"id":"overview","label":"静夜","slot":"app.theme",
+        "theme":{"bg":"#101020","card":"#202030","textHeading":"#fefefe","accent":"#7389FA"}});
+    for v in [&icon, &theme] {
+        let mut m = parse(&single(v)).unwrap().manifest;
+        m.platforms = vec!["android".into(), "windows".into()];
+        for platform in ["android", "windows"] {
+            let current = Device {
+                platform,
+                ..Device::CURRENT
+            };
+            let old = Device {
+                api: "2.6.99",
+                ..current
+            };
+            m.check_for(current).unwrap();
+            assert!(m.check_for(old).is_err());
+        }
+    }
+    for name in [
+        "<svg/>",
+        "https://example.org/icon",
+        "constructor",
+        "unlisted",
+    ] {
+        icon["ui"][0]["icon"] = json!(name);
+        rejected(&single(&icon));
+    }
+    for (field, bad) in [
+        ("textHeading", json!("#202020")),
+        ("accent", json!("red;display:none")),
+        ("bg", json!("url(https://example.org/)")),
+        ("bg", json!("#00000000")),
+        ("bg", json!("你好吗")),
+        ("card", json!(null)),
+        ("css", json!("*{display:none}")),
+    ] {
+        let mut invalid = theme.clone();
+        invalid["ui"][0]["theme"][field] = bad;
+        rejected(&single(&invalid));
+    }
+    for (field, value) in [
+        ("web", json!({"html":"<b>页面</b>"})),
+        ("view", json!({"kind":"text","text":"页面"})),
+        ("shortcut", json!("Mod+T")),
+        ("slot", json!("app.status")),
+        ("theme", json!(["#101020", "#202030", "#fefefe", "#7389FA"])),
+    ] {
+        let mut invalid = theme.clone();
+        invalid["ui"][0][field] = value;
+        rejected(&single(&invalid));
+    }
+}
+
+#[test]
 fn platform_selection_requires_host_ui_support_even_with_wide_api() {
     let mut m = read_ui_manifest(&single(&page())).unwrap();
     m.api = "^2".into();

@@ -11,6 +11,7 @@ use tauri::AppHandle;
 use crate::agent::completion::LoopOutcome;
 use crate::agent::conversation::ConversationDb;
 use crate::agent::conversation_persister::{PromptOrigin, ROLE_NOTICE};
+use crate::agent::history_services::{self, Summary};
 use crate::agent::task::AgentMode;
 use crate::agent::thinking_filter::strip_thinking_tags;
 use crate::agent::tool_dispatcher::ToolDispatcher;
@@ -23,10 +24,13 @@ use crate::llm::jev::JevConfig;
 use crate::llm::manager::LlmManager;
 use crate::llm::provider::{LlmConfig, LlmMessage, ToolDefinition};
 use crate::llm::streaming::StreamEvent;
+use crate::plugins::ProviderKind;
 use crate::ssh::connection::SshManager;
 use crate::AppState;
 
+mod model_routing;
 mod phases;
+pub(super) use model_routing::ModelRouting;
 mod tool_exec;
 
 #[cfg(all(test, target_os = "windows"))]
@@ -385,7 +389,9 @@ pub(crate) struct LoopContext {
     /// 任务算，唤醒一次就重来一遍，会把模型念烦）。
     pub prompt_origin: PromptOrigin,
     pub hooks: crate::agent::hooks::PluginHooks,
+    pub(super) extensions: Option<crate::agent::extensions::TaskExtensions>,
     pub plugin_memory: Option<crate::agent::extensions::PluginMemory>,
+    pub model_routing: Option<ModelRouting>,
     pub user_input: Option<serde_json::Value>,
 }
 
@@ -425,7 +431,9 @@ pub(super) async fn run_agent_loop(
         local_side,
         prompt_origin,
         hooks,
+        extensions,
         plugin_memory,
+        mut model_routing,
         mut user_input,
     } = ctx;
 
@@ -458,13 +466,12 @@ pub(super) async fn run_agent_loop(
         }
     }
 
-    // 回合准备：唤醒轮标记、persister 构建、db_id_known
-    // 回填、标题更新与回合锚点落库。
+    // 回合锚点先写入并回执。标题插件等待期间断线也不应撤回已经送达的消息。
     let (persister, mut is_notice_turn, turn_anchor_id) = prepare_turn(
         conv_db,
         &conversation_id,
         prompt_origin,
-        user_input,
+        user_input.as_ref(),
         &mut messages,
         &state,
         &task_id,
@@ -481,7 +488,30 @@ pub(super) async fn run_agent_loop(
             anchor_id,
             None,
         );
+        let title_service = extensions
+            .as_ref()
+            .map(|ext| ext.history_service(ProviderKind::ConversationTitle));
+        if let Some(title) = Box::pin(history_services::title(
+            title_service.as_ref(),
+            &persister,
+            &messages,
+            user_input.as_ref(),
+            !is_subtask && !is_notice_turn,
+            &mut cancel_rx,
+        ))
+        .await
+        {
+            emit_event(
+                &app,
+                &event_name,
+                serde_json::json!({
+                    "type":"conversationTitle", "conversationId":conversation_id,
+                    "dbId":anchor_id, "title":title
+                }),
+            );
+        }
     }
+    drop(user_input);
 
     if let Some(memory) = plugin_memory {
         if let Err(error) = memory.inject(&state, &mut messages, &mut cancel_rx).await {
@@ -523,11 +553,23 @@ pub(super) async fn run_agent_loop(
     // it without cloning the underlying HTTP client / config.
     let llm_manager = std::sync::Arc::new(llm_manager);
 
-    let summarizer_manager = resolve_summarizer_manager(&state, &conversation_id).await;
-    // 压缩调用统一入口：显式槽位模型优先，否则主模型
-    let compact_manager: &LlmManager = match &summarizer_manager {
-        Some(m) => m,
-        None => &llm_manager,
+    let selection = extensions
+        .as_ref()
+        .map(|ext| ext.history_service(ProviderKind::HistorySummary));
+    let summarizer_manager;
+    let summary = if let Some(service) = selection.as_ref().filter(|s| s.custom()) {
+        Summary::Plugin {
+            service,
+            persister: &persister,
+        }
+    } else {
+        summarizer_manager = resolve_summarizer_manager(&state, &conversation_id).await;
+        Summary::Builtin {
+            manager: summarizer_manager.as_deref().unwrap_or(&llm_manager),
+            images: Some((&state, &conversation_id)),
+            selection: selection.as_ref(),
+            persister: Some(&persister),
+        }
     };
 
     // Create the dispatcher once and reuse it.
@@ -577,7 +619,7 @@ pub(super) async fn run_agent_loop(
             &conversation_id,
             &mut messages,
             &mut task_tools,
-            compact_manager,
+            &summary,
             &persister,
             &llm_manager,
             &mut cancel_rx,
@@ -589,6 +631,7 @@ pub(super) async fn run_agent_loop(
             &mode,
             turn_anchor_id.as_deref(),
             &workflow,
+            model_routing.as_mut(),
         )
         .await
         {
@@ -658,6 +701,12 @@ pub(super) async fn run_agent_loop(
             }
         }
 
+        if hooks.plans_tools() && !crate::agent::hooks::tool::unambiguous_calls(&tool_calls) {
+            return LoopOutcome::failed(
+                "模型返回的工具调用标识缺失或重复，无法核对改写与审批，已停止本轮执行".into(),
+            );
+        }
+
         // 这一轮只放了建议卡片：卡片执行完就收尾，结论文字就是这条消息的正文
         // （机制见 `tools/suggest_next.rs`）。要在正文被落库搬走之前取出来。
         let card_conclusion = (hooks.allows_tool(suggest_next::SUGGEST_NEXT_TOOL)
@@ -692,7 +741,7 @@ pub(super) async fn run_agent_loop(
         //
         //    能走到这里的调用都会执行并落结果：交回用的那次 `hand_back` 在上面已经被
         //    摘掉，不在这里面。
-        let task_was_cancelled = execute_tool_batches(
+        let batch = execute_tool_batches(
             &state,
             &app,
             &event_name,
@@ -711,7 +760,7 @@ pub(super) async fn run_agent_loop(
         )
         .await;
 
-        if task_was_cancelled || is_task_cancelled(&state, &task_id) {
+        if batch.cancelled || is_task_cancelled(&state, &task_id) {
             log::info!(
                 "Agent task {} cancelled during tool batch execution, stopping",
                 task_id
@@ -750,7 +799,7 @@ pub(super) async fn run_agent_loop(
 
         // 建议卡片已经展示：本轮就此结束，不再请求模型。收尾守卫与自然结束同一套
         // （有作业刚结算仍会注入告知、回下一轮让模型读结局；计划没收尾仍会提醒）。
-        if let Some(conclusion) = card_conclusion {
+        if let Some(conclusion) = card_conclusion.filter(|_| batch.cards_delivered) {
             match finish_turn(
                 &state,
                 &task_id,

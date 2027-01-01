@@ -1,6 +1,7 @@
 import { useState, type KeyboardEvent } from 'react';
 import { ChevronRight, Search } from 'lucide-react';
 import type { UiEntry } from '@/lib/pluginUi';
+import { PluginEntryIcon } from './PluginEntryIcon';
 import { stopPluginNavigationKey } from './usePluginWorkbench';
 
 interface Props {
@@ -81,6 +82,7 @@ export function PluginWorkbench({ groups, onClose, mobile = false }: Props) {
               onClick={() => choose(entry)}
               className="pressable focus-ring flex w-full items-center gap-3 rounded-lg px-2 py-2 text-left hover:bg-state-soft focus-visible:bg-state-soft active:bg-state-mid"
             >
+              {entry.contribution.icon && <PluginEntryIcon entry={entry} className="shrink-0 text-fg-secondary" />}
               <span className="min-w-0 flex-1">
                 <span className="block break-words text-body font-medium">{entry.label}</span>
                 <span className="block truncate text-caption text-fg-tertiary">

@@ -1,12 +1,22 @@
 import type { HostOperation } from './pluginHost';
+import type assets from './pluginUiAssets.json';
 
 /** 仅宿主解释的声明。插件无法取得 React、DOM、应用 store 或 IPC。 */
 export type UiContext = Readonly<Record<string, string | number | boolean>>;
 export type UiValues = Record<string, string | boolean>;
 export type UiPresentation = 'dialog' | 'panel' | 'page' | 'float';
 export type UiMode = 'add' | 'wrap' | 'replace';
+export type UiState = keyof typeof assets.states;
+export type UiIcon = keyof typeof assets.icons;
+export interface UiThemeContribution {
+  bg: string;
+  card: string;
+  textHeading: string;
+  accent: string;
+}
 export type UiNode =
   | { kind: 'stack' | 'row'; children: UiNode[] }
+  | { kind: 'state'; signal: UiState }
   | { kind: 'title' | 'text' | 'badge' | 'code'; text: string }
   | { kind: 'input'; id: string; label: string; placeholder?: string; initial?: string; multiline?: boolean }
   | { kind: 'toggle'; id: string; label: string; initial?: boolean }
@@ -15,6 +25,7 @@ export type UiNode =
   | { kind: 'host'; label: string; operation: HostOperation; input?: string; field?: string }
   | { kind: 'open'; label: string }
   | { kind: 'slot'; id: string }
+  | { kind: 'native'; id: string }
   | { kind: 'source'; path?: string; format?: 'text' | 'code' | 'badge' }
   | { kind: 'content' | 'output' }
   | { kind: 'progress'; label: string; value: string };
@@ -30,6 +41,8 @@ export interface UiContribution {
   id: string;
   slot: string;
   label: string;
+  icon?: UiIcon;
+  theme?: UiThemeContribution;
   platforms?: string[];
   mode?: UiMode;
   order?: number;
@@ -47,6 +60,8 @@ export interface UiRegistration {
   pluginName: string;
   revision: string;
   contribution: UiContribution;
+  /** 宿主只为本入口已声明和获准的状态挂载展示控件。 */
+  states?: UiState[];
   /** 当前入口实际获准的宿主操作。旧版和未授权的入口上省略。 */
   hostOperations?: string[];
   /** 当前入口声明但未长期获准的可选操作。只允许由用户点击后临时申请。 */
@@ -63,6 +78,14 @@ export interface UiEntry extends UiRegistration {
 
 export function uiPermission(id: string) {
   return 'ui:' + id;
+}
+
+const platforms = new Map([
+  ['windows', 'Windows'], ['android', 'Android'], ['macos', 'macOS'], ['linux', 'Linux'], ['ios', 'iOS'],
+]);
+
+export function uiPlatformName(name: string) {
+  return platforms.get(name) ?? name;
 }
 
 /** 原生包按宿主平台过滤。预览、测试和未注入目标的开发环境采用各自默认平台。 */

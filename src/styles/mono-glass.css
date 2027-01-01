@@ -51,7 +51,7 @@ html[data-marcel-platform='mobile'] {
   }
 
   /* 只有滚动列表延伸到玻璃后面。文件选择、粘贴等底部操作出现时恢复原有边界。 */
-  & [data-mobile-shell] > main:has(> [data-scroll-edge].mobile-panel-enter) {
+  & [data-mobile-shell] > main:has([data-scroll-edge].mobile-panel-enter) {
     overflow: visible;
     isolation: isolate;
   }

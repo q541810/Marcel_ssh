@@ -6,7 +6,7 @@ import { getCurrentWindow } from '@tauri-apps/api/window';
 import WindowControls from '@/components/layout/WindowControls';
 import UpdatePill from '@/components/layout/UpdatePill';
 import SyncStatusButton from '@/components/layout/SyncStatusButton';
-import { PluginSlot } from '@/components/plugins/PluginSlot';
+import { PluginLayoutSlot, PluginSlot } from '@/components/plugins/PluginSlot';
 import { useUpdateStore } from '@/stores/updateStore';
 
 interface Props {
@@ -56,10 +56,13 @@ export default function AppHeader({ onToggleSidebar, onToggleDock, dockPanel, cl
           <PanelLeft size={16} strokeWidth={1.5} />
         </button>
         <img alt="" className="mono-logo" src={APP_LOGO} />
-        <h1 className="text-meta font-medium text-fg-secondary" data-tauri-drag-region>
-          {APP_NAME}
-        </h1>
-        <MonoSwitch />
+        <PluginLayoutSlot name="app.header" className="max-w-[45vw]"
+          bodyClassName="plugin-top-status max-h-8 overflow-auto overscroll-contain [scrollbar-width:none]">
+          <h1 className="shrink-0 text-meta font-medium text-fg-secondary" data-tauri-drag-region>
+            {APP_NAME}
+          </h1>
+          <MonoSwitch />
+        </PluginLayoutSlot>
         <UpdatePill />
         <div className="flex-1" data-tauri-drag-region />
         <PluginSlot

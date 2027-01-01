@@ -9,6 +9,7 @@ use tauri::AppHandle;
 
 use super::{intercepted, Hooks, PluginHooks};
 use crate::agent::completion::LoopOutcome;
+use crate::agent::conversation::SubagentRole;
 use crate::agent::risk::Disposition;
 use crate::agent::task::{AgentMode, AgentStatus};
 use crate::agent::thinking_filter::strip_thinking_tags;
@@ -20,7 +21,13 @@ use crate::plugins::{valid_label, ExtensionCall, ExtensionContext, ExtensionTarg
 use crate::{emit_event, AppState};
 
 const EVENT: HookEvent = HookEvent::Workflow;
+const DRIVER: HookEvent = HookEvent::AgentDriver;
 const SUBTASK: &str = "subagent";
+
+#[path = "driver.rs"]
+mod driver;
+pub(in crate::agent) use driver::approved_role;
+use driver::RequestedTool;
 
 /// 每轮仅留上一批已结算工具的状态。模型伪造的工具名、参数和输出都不能作为输入。
 #[derive(Serialize)]
@@ -54,6 +61,8 @@ struct Delegation {
     prompt: String,
     #[serde(default)]
     mode: SubMode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    role: Option<SubagentRole>,
 }
 
 #[derive(Deserialize)]
@@ -62,6 +71,8 @@ enum Action {
     Finish(String),
     Pause(String),
     Subtask(Delegation),
+    Tool(RequestedTool),
+    Model(bool),
 }
 
 fn valid_body(text: &str) -> bool {
@@ -69,12 +80,28 @@ fn valid_body(text: &str) -> bool {
 }
 
 impl Action {
-    fn parse(value: Value, mode: &AgentMode, can_delegate: bool) -> Result<Option<Self>, ()> {
+    fn parse(
+        value: Value,
+        mode: &AgentMode,
+        can_delegate: bool,
+        driver_tools: Option<&[&str]>,
+    ) -> Result<Option<Self>, ()> {
         if value.as_object().ok_or(())?.is_empty() {
             return Ok(None);
         }
+        if value.get("tool").is_some_and(|tool| !tool.is_object())
+            || value.get("subtask").is_some_and(|task| !task.is_object())
+            || value
+                .pointer("/subtask/role")
+                .is_some_and(|role| !role.is_object() || driver_tools.is_none())
+        {
+            return Err(());
+        }
         let mut action = serde_json::from_value::<Action>(value).map_err(|_| ())?;
         match &mut action {
+            Self::Model(true) if driver_tools.is_some() => {}
+            Self::Tool(tool)
+                if driver_tools.is_some_and(|names| names.contains(&tool.name.as_str())) => {}
             Self::Finish(text) => {
                 *text = strip_thinking_tags(text);
                 if !valid_body(text) {
@@ -90,6 +117,9 @@ impl Action {
             {
                 item.prompt = item.prompt.trim().to_string();
                 item.description = item.description.trim().to_string();
+                if let Some(role) = &item.role {
+                    driver::check_role(role, driver_tools.ok_or(())?)?;
+                }
             }
             _ => return Err(()),
         }
@@ -99,30 +129,32 @@ impl Action {
 
 struct Workflow<'a> {
     hooks: &'a Hooks,
+    event: HookEvent,
     targets: &'a [ExtensionTarget],
 }
 
 impl PluginHooks {
-    fn workflow(&self) -> Option<Workflow<'_>> {
+    fn workflow(&self, event: HookEvent) -> Option<Workflow<'_>> {
         let hooks = self.active()?;
         Some(Workflow {
-            targets: hooks.targets.get(&EVENT)?,
+            targets: hooks.targets.get(&event)?,
+            event,
             hooks,
         })
     }
 
     pub(in crate::agent) fn tracks_workflow(&self) -> bool {
-        self.workflow().is_some()
+        self.workflow(EVENT).is_some() || self.workflow(DRIVER).is_some()
     }
 }
 
-impl Workflow<'_> {
+impl<'a> Workflow<'a> {
     async fn invoke(&self, target: &ExtensionTarget, input: Value) -> Result<Value, String> {
         self.hooks
             .host
             .invoke_extension(
                 target,
-                ExtensionCall::Hook(EVENT),
+                ExtensionCall::Hook(self.event),
                 input,
                 ExtensionContext::default(),
             )
@@ -136,34 +168,35 @@ impl Workflow<'_> {
         input: Value,
         mode: &AgentMode,
         can_delegate: bool,
-    ) -> Result<Option<(&str, Action)>, LoopOutcome> {
-        let mut proposal = None;
+        driver_tools: Option<&[&str]>,
+        proposal: &mut Option<(&'a str, Action)>,
+    ) -> Result<(), LoopOutcome> {
         for target in self.targets {
             let value = self
                 .invoke(target, input.clone())
                 .await
                 .map_err(intercepted)?;
-            let action = Action::parse(value, mode, can_delegate).map_err(|_| {
+            let action = Action::parse(value, mode, can_delegate, driver_tools).map_err(|_| {
                 intercepted(format!("插件 {} 返回了无效或不允许的流程操作", target.id))
             })?;
             if let Some(action) = action {
-                if proposal.is_some() {
-                    return Err(intercepted(
-                        "多个插件同时要求改变任务流程，请在对话组合中只保留一个控制本步的插件"
-                            .into(),
-                    ));
+                if let Some((other, _)) = proposal.as_ref() {
+                    return Err(intercepted(format!(
+                        "多个插件流程同时决定本步（{other}、{}），请在对话组合中只保留一个决定",
+                        target.id
+                    )));
                 }
-                proposal = Some((target.id.as_str(), action));
+                *proposal = Some((target.id.as_str(), action));
             }
         }
-        Ok(proposal)
+        Ok(())
     }
 }
 
 impl WorkflowRound<'_> {
     /// 恢复与插件发起的子任务都是独立的意图确认。即使处于 Auto，也不能让插件
     /// 未经用户同意直接开出新的付费请求。撤权会丢弃等待中的审批并从队列移除。
-    async fn confirm(
+    pub(in crate::agent) async fn confirm(
         &self,
         app: &AppHandle,
         state: &AppState,
@@ -220,9 +253,11 @@ impl WorkflowRound<'_> {
     }
 
     fn can_delegate(&self, tools: &[ToolDefinition]) -> bool {
-        self.round < self.max_rounds
-            && !self.previous.iter().any(|item| item.blocked)
-            && tools.iter().any(|tool| tool.name == SUBTASK)
+        self.can_act() && tools.iter().any(|tool| tool.name == SUBTASK)
+    }
+
+    fn can_act(&self) -> bool {
+        self.round < self.max_rounds && !self.previous.iter().any(|item| item.blocked)
     }
 
     /// 子对话需要归属实际连接。临时会话即使注册了工具，也不能在目标缺失时
@@ -267,22 +302,51 @@ impl WorkflowRound<'_> {
         tools: &[ToolDefinition],
         interjected: bool,
     ) -> Result<Option<LlmMessage>, LoopOutcome> {
-        let Some(workflow) = self.hooks.workflow() else {
+        let Some(hooks) = self.hooks.active() else {
             return Ok(None);
         };
+        *hooks.workflow_call.lock() = None;
         if interjected || (self.round > 1 && self.previous.is_empty()) {
             return Ok(None);
         }
 
         let can_delegate = self.can_delegate(tools) && Self::has_target(state, task_id).await;
-        let Some((id, action)) = workflow
-            .choose(self.input(mode, can_delegate), mode, can_delegate)
-            .await?
-        else {
+        // 先收齐两种协议的决定，确认来源唯一后再执行。旧工作流继续只得到原有字段。
+        let mut proposal = None;
+        if let Some(workflow) = self.hooks.workflow(EVENT) {
+            workflow
+                .choose(
+                    self.input(mode, can_delegate),
+                    mode,
+                    can_delegate,
+                    None,
+                    &mut proposal,
+                )
+                .await?;
+        }
+        if let Some(driver) = self.hooks.workflow(DRIVER) {
+            let names = self.driver_tools(tools);
+            let input = self.driver_input(mode, can_delegate, &names);
+            driver
+                .choose(input, mode, can_delegate, Some(&names), &mut proposal)
+                .await?;
+        }
+        let Some((id, action)) = proposal else {
             return Ok(None);
         };
         let source = format!("本机流程插件「{id}」");
         match action {
+            Action::Model(_) => Ok(None),
+            Action::Tool(tool) => {
+                self.confirm(app, state, task_id, id, "tool", tool.approval())
+                    .await?;
+                let text = format!("{source}申请调用「{}」，已获同意。", tool.name);
+                Ok(Some(self.approved_call(
+                    text,
+                    tool.name,
+                    Value::Object(tool.arguments),
+                )))
+            }
             Action::Finish(text) => Ok(Some(LlmMessage::assistant(format!(
                 "{source}给出的结论\n\n{text}"
             )))),
@@ -302,13 +366,12 @@ impl WorkflowRound<'_> {
                 let arguments = json!(request);
                 self.confirm(app, state, task_id, id, "subtask", arguments.clone())
                     .await?;
-                let mut message = LlmMessage::assistant(format!("{source}申请的子任务已获同意。"));
-                message.tool_calls = Some(vec![ToolCall {
-                    id: format!("call_{}", uuid::Uuid::new_v4().simple()),
-                    name: SUBTASK.to_owned(),
+                let text = format!("{source}申请的子任务已获同意。");
+                Ok(Some(self.approved_call(
+                    text,
+                    SUBTASK.to_owned(),
                     arguments,
-                }]);
-                Ok(Some(message))
+                )))
             }
         }
     }
@@ -320,7 +383,8 @@ impl WorkflowRound<'_> {
     }
 }
 
-/// 仅在已核准、修订复核通过之后发布。其余步骤继续用普通消息、工具和收尾路径。
+/// 此时只有流程意图获准。工具风险检查、人工审批与 beforeTool 都在后面，
+/// 先发占位，等 ToolResult 再交出参数，避免可交互内容在真正执行前提前渲染。
 pub(in crate::agent) fn emit_reply(app: &AppHandle, event_name: &str, reply: &LlmMessage) {
     let send = |event| emit_event(app, event_name, event);
     send(StreamEvent::TextDelta {
@@ -330,10 +394,6 @@ pub(in crate::agent) fn emit_reply(app: &AppHandle, event_name: &str, reply: &Ll
         send(StreamEvent::ToolCallStart {
             id: call.id.clone(),
             name: call.name.clone(),
-        });
-        send(StreamEvent::ToolCallDelta {
-            id: call.id.clone(),
-            arguments_delta: call.arguments.to_string(),
         });
     }
 }
@@ -375,7 +435,7 @@ fn retry_delay(value: Value) -> Result<Duration, AppError> {
 impl RetryPolicy for WorkflowRound<'_> {
     async fn delay(&self, retry: PendingRetry) -> Result<Duration, AppError> {
         let mut delay = retry.delay;
-        if let Some(workflow) = self.hooks.workflow() {
+        if let Some(workflow) = self.hooks.workflow(EVENT) {
             let input = retry_input(retry, self.round);
             for target in workflow.targets {
                 let value = workflow

@@ -5,11 +5,14 @@ import {
   buildUiRegistry, emptyUiContext, hasPage, sameUiRegistry, uiToken, type UiRegistry,
 } from '@/lib/pluginUiRegistry';
 import { getErrorMessage } from '@/lib/errors';
+import { syncPluginThemes } from '@/stores/pluginTheme';
 import { emptyRegistry, hostKey, PluginUiRuntime, type PluginPage } from './pluginUiRuntime';
 import { PluginPageContent } from './PluginSlot';
 import { usePluginShortcuts } from './usePluginShortcuts';
 import { PluginHostPrompts } from './PluginHostPrompts';
-import { emptyTabs, PluginWorkspace, workspaceReducer, workspaceTabSlot } from './pluginWorkspace';
+import {
+  bottomPanelSlot, emptyTabs, PluginWorkspace, rightPanelSlot, workspaceReducer, workspaceTabSlot,
+} from './pluginWorkspace';
 
 const DesktopShell = import.meta.env.MARCEL_BUNDLED_PLATFORM === 'mobile'
   ? null : lazy(() => import('./DesktopPluginShell'));
@@ -25,6 +28,9 @@ const defaultPresentation: Record<string, UiPresentation> = {
   'app.sidebar': 'panel',
   'app.workspace': 'page',
   'settings.page': 'page',
+  'settings.category': 'page',
+  [rightPanelSlot]: 'panel',
+  [bottomPanelSlot]: 'dialog',
 };
 
 function live(page: PluginPage, registry: UiRegistry) {
@@ -61,6 +67,7 @@ function Page({ page, mobile, onDismiss, front, onActivate }: {
 export function PluginUiProvider({ mobile, children }: { mobile: boolean; children: ReactNode }) {
   const [registry, setRegistry] = useState(emptyRegistry);
   const [pages, setPages] = useState<PluginPage[]>([]);
+  const [builtinLayout, setBuiltinLayout] = useState(false);
   const workspace = useReducer(workspaceReducer, emptyTabs);
   const [, changeTab] = workspace;
   const [error, setError] = useState<string>();
@@ -83,12 +90,14 @@ export function PluginUiProvider({ mobile, children }: { mobile: boolean; childr
     void listPluginUi().then((items) => {
       if (request !== sequence.current) return;
       const next = buildUiRegistry(items, platform);
+      syncPluginThemes(next.find('app.theme'));
       setRegistry((prev) => sameUiRegistry(prev, next) ? prev : next);
       setPages((stack) => stack.filter((page) => live(page, next)));
       changeTab({ type: 'prune', registry: next });
       setError(undefined);
     }).catch((reason) => {
       if (request !== sequence.current) return;
+      syncPluginThemes();
       setRegistry(emptyRegistry);
       setPages([]);
       changeTab({ type: 'prune', registry: emptyRegistry });
@@ -100,13 +109,14 @@ export function PluginUiProvider({ mobile, children }: { mobile: boolean; childr
   useEffect(() => {
     const unsubscribe = subscribePluginChanges(reload);
     reload();
-    return () => { invalidate(); unsubscribe(); };
+    return () => { invalidate(); unsubscribe(); syncPluginThemes(); };
   }, [reload, invalidate]);
 
   const show = useCallback((page: PluginPage) => {
     if (!hasPage(page.entry) || !live(page, current.current)) return;
-    if (page.entry.contribution.slot === workspaceTabSlot) {
-      changeTab({ type: 'open', token: uiToken(page.entry) });
+    const area = page.entry.contribution.slot;
+    if (area === workspaceTabSlot || (!mobile && (area === rightPanelSlot || area === bottomPanelSlot))) {
+      changeTab({ type: 'open', token: uiToken(page.entry), area });
       return;
     }
     setPages((stack) => {
@@ -121,7 +131,7 @@ export function PluginUiProvider({ mobile, children }: { mobile: boolean; childr
       }
       return [...stack, page];
     });
-  }, [changeTab]);
+  }, [changeTab, mobile]);
 
   const activate = useCallback((page: PluginPage) => {
     setPages((stack) => {
@@ -134,8 +144,8 @@ export function PluginUiProvider({ mobile, children }: { mobile: boolean; childr
   }, []);
 
   const context = useMemo(() => ({
-    registry, mobile, reload, show, Picker: mobile ? MobilePicker : undefined,
-  }), [registry, mobile, reload, show]);
+    registry, mobile, reload, show, builtinLayout, setBuiltinLayout, Picker: mobile ? MobilePicker : undefined,
+  }), [registry, mobile, reload, show, builtinLayout]);
   const openShortcut = useCallback((entry: UiRegistration) => {
     show({ entry, parents: [], context: emptyUiContext });
   }, [show]);

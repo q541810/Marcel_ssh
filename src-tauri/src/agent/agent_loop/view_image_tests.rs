@@ -182,8 +182,12 @@ fn scripted_production_loop_synced_history_images_without_opening_cards() {
                 });
                 let run = compact_if_needed(
                     &mut messages,
-                    &summary,
-                    Some((&state, &id)),
+                    &crate::agent::history_services::Summary::Builtin {
+                        manager: &summary,
+                        images: Some((&state, &id)),
+                        selection: None,
+                        persister: None,
+                    },
                     &ToolSchema::default(),
                     0,
                     None,

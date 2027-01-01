@@ -33,6 +33,12 @@ pub(super) fn host_operations(root: &Value) -> impl Iterator<Item = &str> {
         .filter_map(|node| node["operation"].as_str())
 }
 
+pub(super) fn states(root: &Value) -> impl Iterator<Item = &str> {
+    nodes(root)
+        .filter(|node| node["kind"] == "state")
+        .filter_map(|node| node["signal"].as_str())
+}
+
 pub(super) fn check_nodes(c: &UiContribution, kind: &str, actions: &[Action]) -> Result<()> {
     let page = c.view.is_some() || c.web.is_some();
     match kind {
@@ -51,7 +57,8 @@ pub(super) fn check_nodes(c: &UiContribution, kind: &str, actions: &[Action]) ->
     }
 
     if let Some(root) = &c.inline {
-        let tree = check_tree(root, actions, kind == "label")?;
+        let native_slot = (c.mode.as_deref() == Some("replace")).then_some(c.slot.as_str());
+        let tree = check_tree(root, actions, kind == "label", native_slot)?;
         if c.mode.as_deref() == Some("wrap") {
             if tree.content != 1 {
                 return Err(invalid("包裹界面时须在 inline 中用一个 content 保留原内容"));
@@ -72,7 +79,7 @@ pub(super) fn check_nodes(c: &UiContribution, kind: &str, actions: &[Action]) ->
         }
     }
     if let Some(root) = &c.view {
-        let tree = check_tree(root, actions, false)?;
+        let tree = check_tree(root, actions, false, None)?;
         if tree.content != 0 || tree.opens || tree.source {
             return Err(invalid("view 页面不能引用宿主原内容或再次打开自身"));
         }
@@ -91,12 +98,18 @@ fn text(value: &Value) -> bool {
     value.as_str().is_some_and(|s| safe_text(s, true))
 }
 
-fn check_tree(root: &Value, actions: &[Action], label_only: bool) -> Result<Tree> {
+fn check_tree(
+    root: &Value,
+    actions: &[Action],
+    label_only: bool,
+    native_slot: Option<&str>,
+) -> Result<Tree> {
     let mut tree = Tree::default();
     let mut fields = HashSet::new();
     let mut inputs = HashSet::new();
     let mut targets = HashSet::new();
     let mut slots = HashSet::new();
+    let mut parts = HashSet::new();
     for node in nodes(root) {
         let Some(kind) = node["kind"].as_str() else {
             return Err(invalid("界面节点必须是带有 kind 的对象"));
@@ -137,6 +150,12 @@ fn check_tree(root: &Value, actions: &[Action], label_only: bool) -> Result<Tree
                     return Err(invalid("界面按钮的 input 须为文本"));
                 }
                 &["label", "action", "input"]
+            }
+            "state" => {
+                if !node["signal"].as_str().is_some_and(super::ui::known_state) {
+                    return Err(invalid("请在 state 节点的 signal 中填写受支持的状态名"));
+                }
+                &["signal"]
             }
             "host" => {
                 if !node["operation"]
@@ -184,6 +203,19 @@ fn check_tree(root: &Value, actions: &[Action], label_only: bool) -> Result<Tree
             "content" => {
                 tree.content += 1;
                 &[]
+            }
+            // 同一个原生控件只有一份焦点、草稿或滚动状态，不允许重复挂载。
+            // 原生控件不是表单字段，其 id 不进入 values，也不能作为 host.field 的目标。
+            "native" => {
+                if !node["id"].as_str().is_some_and(|id| {
+                    native_slot.is_some_and(|slot| super::ui::known_native_part(slot, id))
+                        && parts.insert(id)
+                }) {
+                    return Err(invalid(
+                        "native 只能在替换位置的 inline 中引用该位置支持的原生控件，且不能重复",
+                    ));
+                }
+                &["id"]
             }
             "source" => {
                 tree.source = true;
@@ -270,6 +302,7 @@ mod tests {
     use super::super::{
         parse,
         tests::{archive, manifest},
+        Device,
     };
     use super::has_action;
 
@@ -286,6 +319,79 @@ mod tests {
 
     fn accepts(slot: &str, declaration: Value) -> bool {
         parse(&archive(package_json(slot, declaration).as_bytes())).is_ok()
+    }
+
+    #[test]
+    fn native_parts_belong_to_one_replacement_and_are_never_form_fields() {
+        let accepts_current = |slot: &str, declaration: Value| {
+            let package = package_json(slot, declaration).replace("^2.4", "^2.7");
+            parse(&archive(package.as_bytes())).is_ok()
+        };
+        let native = |id: &str| json!({"kind":"native","id":id});
+        let replace = |inline: Value| json!({"mode":"replace","inline":inline});
+        let composer = "agent.composer";
+        let timeline = "agent.timeline";
+        for (slot, first, second) in [
+            (composer, "tools", "editor"),
+            (timeline, "status", "messages"),
+        ] {
+            let layout = replace(json!({"kind":"stack","children":[
+                native(first), {"kind":"row","children":[native(second)]}
+            ]}));
+            assert!(accepts_current(slot, layout.clone()));
+            // 范围很宽的 ^2.4 仍要按实际声明拦截旧宿主。
+            let bytes = archive(package_json(slot, layout).as_bytes());
+            let old = Device {
+                api: "2.6.9",
+                ..Device::CURRENT
+            };
+            assert!(parse(&bytes).unwrap().manifest.check_for(old).is_err());
+            assert!(!accepts_current(
+                slot,
+                replace(json!({"kind":"row","children":[
+                    native(first), {"kind":"stack","children":[native(first)]}
+                ]}))
+            ));
+            assert!(!accepts_current(
+                slot,
+                json!({"mode":"wrap","inline":{
+                    "kind":"stack","children":[native(second), {"kind":"content"}]
+                }})
+            ));
+            assert!(!accepts_current(
+                slot,
+                json!({"mode":"replace",
+                    "inline":{"kind":"open","label":"打开"},"view":native(first)
+                })
+            ));
+        }
+        for id in ["messages", "send", "unknown", "__proto__"] {
+            assert!(!accepts_current(composer, replace(native(id))));
+        }
+        assert!(!accepts_current(timeline, replace(native("editor"))));
+        assert!(!accepts_current("agent.empty", replace(native("messages"))));
+        assert!(!accepts_current(
+            "plugin:other:part",
+            json!({"inline":native("editor")})
+        ));
+        for node in [
+            json!({"kind":"native"}),
+            json!({"kind":"native","id":"editor","field":"raw"}),
+            json!({"kind":"native","id":"editor","children":[
+                {"kind":"button","label":"提交","action":"echo"}
+            ]}),
+        ] {
+            assert!(!has_action(&node, "echo"));
+            assert!(!accepts_current(composer, replace(node)));
+        }
+        let layout = replace(json!({"kind":"stack","children":[
+            native("editor"),
+            {"kind":"host","operation":"draft.read","field":"editor","label":"读取"}
+        ]}));
+        let mut package: Value = serde_json::from_str(&package_json(composer, layout)).unwrap();
+        package["api"] = json!("^2.7");
+        package["permissions"]["required"] = json!(["ui:demo", "host:draft.read"]);
+        assert!(parse(&archive(package.to_string().as_bytes())).is_err());
     }
 
     #[test]

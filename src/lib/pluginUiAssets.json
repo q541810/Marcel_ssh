@@ -1,0 +1,31 @@
+{
+  "states": {
+    "platform": "设备系统",
+    "theme": "界面明暗",
+    "connections": "已连接会话数",
+    "tasks": "运行中任务数",
+    "currentTask": "当前任务状态"
+  },
+  "icons": {
+    "puzzle": "插件",
+    "terminal": "终端",
+    "folder": "文件夹",
+    "file": "文档",
+    "code": "代码",
+    "chart": "图表",
+    "grid": "网格",
+    "image": "图片",
+    "palette": "调色板",
+    "wrench": "工具",
+    "search": "搜索",
+    "chat": "对话",
+    "brain": "记忆",
+    "bot": "助手",
+    "sparkles": "星光",
+    "book": "书籍",
+    "clock": "时钟",
+    "cloud": "云",
+    "globe": "地球",
+    "zap": "闪电"
+  }
+}

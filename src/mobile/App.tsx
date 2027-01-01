@@ -1,5 +1,8 @@
 import MobileTransferCenter from './MobileTransferCenter';
-import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { useCallback, useContext, useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { PluginLayoutSlot } from '@/components/plugins/PluginSlot';
+import { useHostWorkspace } from '@/components/plugins/pluginWorkspace';
+import { MobileSurfaceVisible } from './ui/MobileSurfaceVisible';
 import { useSettingsStore } from '@/stores/settingsStore';
 import { useUiTheme } from '@/hooks/useUiTheme';
 import { useUiFont } from '@/hooks/useUiFont';
@@ -54,6 +57,7 @@ export default function MobileApp() {
   useLayoutEffect(watchMobileSessions, []);
   useEffect(watchLinux, []);
   const [activeTab, setActiveTab] = useState<MobileTabId>(DEFAULT_MOBILE_TAB);
+  const { reveal, showHost } = useHostWorkspace();
   // Dismissed-this-session guard so finishing onboarding hides it immediately
   // even before the settings write lands.
   const [onboardingDone, setOnboardingDone] = useState(false);
@@ -208,11 +212,14 @@ export default function MobileApp() {
   useEffect(() => {
     const handler = (e: Event) => {
       const tab = (e as CustomEvent<{ tab?: string }>).detail?.tab;
-      if (tab && isMobileTab(tab)) setActiveTab(tab);
+      if (tab && isMobileTab(tab)) {
+        showHost(tab !== 'settings');
+        setActiveTab(tab);
+      }
     };
     window.addEventListener(MOBILE_SWITCH_TAB_EVENT, handler as EventListener);
     return () => window.removeEventListener(MOBILE_SWITCH_TAB_EVENT, handler as EventListener);
-  }, []);
+  }, [showHost]);
 
   // 连接列表的后台保活卡片 → 跳转到设置/通知与后台
   useEffect(() => {
@@ -220,6 +227,7 @@ export default function MobileApp() {
       const detail = (e as CustomEvent<{ category?: string }>).detail;
       const cat = detail?.category;
       if (cat && isMobileSettingsCategoryId(cat)) {
+        showHost(false);
         setPendingSettingsCategory(cat);
         setActiveTab('settings');
       }
@@ -227,7 +235,7 @@ export default function MobileApp() {
     window.addEventListener('mobile:open-settings', handler as EventListener);
     return () =>
       window.removeEventListener('mobile:open-settings', handler as EventListener);
-  }, []);
+  }, [showHost]);
 
   // 切前台时触发刷新信号。Rust 侧 RunEvent::Resumed 也会 emit mobile://lifecycle，
   // 但 visibilitychange 更贴近 WebView 实际恢复时机（JS 引擎解冻）。
@@ -282,22 +290,11 @@ export default function MobileApp() {
         className="absolute inset-x-0 top-0 overflow-hidden"
         style={{ bottom: 'var(--mobile-content-bottom)' }}
       >
-        <div
-          className={`absolute inset-0 ${panelVisibilityClass(activeTab === 'terminal')}`}
-        >
-          <MobileTerminalHost visible={activeTab === 'terminal'} />
-        </div>
-        <div
-          className={`absolute inset-0 ${panelVisibilityClass(activeTab === 'agent')}`}
-        >
-          <MobileAgentHost visible={activeTab === 'agent'} />
-        </div>
-        <div
-          data-scroll-edge="files"
-          className={`absolute inset-0 ${panelVisibilityClass(activeTab === 'files')}`}
-        >
-          <MobileFileSessions visible={activeTab === 'files'} />
-        </div>
+        <PluginLayoutSlot name="app.workspace.body" hidden={activeTab === 'settings'} revealOriginal={reveal}
+          className="absolute inset-0 [&>[data-plugin-layout-toggle]]:mt-[var(--safe-top)]"
+          bodyClassName="overflow-auto overscroll-contain [--safe-top:0px]">
+          <MobileWorkspace activeTab={activeTab} />
+        </PluginLayoutSlot>
         <div
           data-scroll-edge="settings"
           className={`absolute inset-0 ${panelVisibilityClass(activeTab === 'settings')}`}
@@ -307,6 +304,7 @@ export default function MobileApp() {
             initialCategory={pendingSettingsCategory}
             onCategoryConsumed={() => setPendingSettingsCategory(null)}
             onShowServers={() => {
+              showHost();
               setActiveTab('terminal');
               window.dispatchEvent(new Event('mobile:show-connections'));
             }}
@@ -331,6 +329,24 @@ export default function MobileApp() {
       <MobileTransferCenter />
       <MobileLinuxSheet />
       <MobileGlobalInteractionOverlay />
+    </div>
+  );
+}
+
+/** 原生页签始终保留。被替换时同时交还返回手势和独立弹层，设置和全局审批留在外面。 */
+function MobileWorkspace({ activeTab }: { activeTab: MobileTabId }) {
+  const visible = useContext(MobileSurfaceVisible);
+  return (
+    <div className="relative min-h-0 min-w-0 flex-1">
+      <div className={`absolute inset-0 ${panelVisibilityClass(activeTab === 'terminal')}`}>
+        <MobileTerminalHost visible={visible && activeTab === 'terminal'} />
+      </div>
+      <div className={`absolute inset-0 ${panelVisibilityClass(activeTab === 'agent')}`}>
+        <MobileAgentHost visible={visible && activeTab === 'agent'} />
+      </div>
+      <div data-scroll-edge="files" className={`absolute inset-0 ${panelVisibilityClass(activeTab === 'files')}`}>
+        <MobileFileSessions visible={visible && activeTab === 'files'} />
+      </div>
     </div>
   );
 }

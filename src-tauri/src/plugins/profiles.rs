@@ -1,4 +1,4 @@
-//! 本机插件组合。选择属于对话；工具、事件、可调用服务和四项内置功能的实现
+//! 本机插件组合。选择属于对话；工具、事件、可调用服务和对话内服务的实现
 //! 从同一次数据库快照确定。未选择组合的对话仍跟随全局，空组合明确关闭扩展。
 mod memory;
 mod routing;
@@ -117,16 +117,62 @@ fn invalid(text: &str) -> PluginError {
     PluginError::Invalid(text.into())
 }
 
+impl ProviderKind {
+    /// 跨对话搜索、文件和设备级任务不归属某个 Agent，不能被组合改选或中断。
+    fn in_profile(self) -> bool {
+        match self {
+            Self::Memory
+            | Self::WebSearch
+            | Self::WebFetch
+            | Self::ImageGeneration
+            | Self::ConversationTitle
+            | Self::HistorySummary
+            | Self::ModelRouting => true,
+            Self::HistorySearch
+            | Self::FilePreview
+            | Self::FileEdit
+            | Self::FileTransfer
+            | Self::Notification
+            | Self::TaskPolicy => false,
+        }
+    }
+}
+
+fn profile_kinds() -> impl Iterator<Item = ProviderKind> {
+    ProviderKind::ALL.into_iter().filter(|k| k.in_profile())
+}
+
+fn can_participate(item: &Installed) -> bool {
+    let Some(services) = &item.manifest.services else {
+        return false;
+    };
+    let granted = |key: String| item.grants.contains(&key);
+    item.services_available()
+        && (services
+            .providers
+            .iter()
+            .any(|p| p.kind.in_profile() && granted(p.permission()))
+            || services.tools.iter().any(|t| granted(t.permission()))
+            || services.hooks.iter().any(|h| granted(h.permission()))
+            || services.provides.iter().any(|p| granted(p.permission()))
+            || services.requires.iter().any(|r| granted(r.permission()))
+            || services.publishes.iter().any(|p| granted(p.permission()))
+            || services.subscribes.iter().any(|s| granted(s.permission())))
+}
+
 fn ensure_providers(providers: &[ProviderChoice], members: &[&Installed]) -> Result<()> {
-    if providers.len() != ProviderKind::ALL.len()
-        || ProviderKind::ALL
-            .into_iter()
-            .any(|kind| !providers.iter().any(|p| p.kind == kind))
+    let mut seen = HashSet::new();
+    // 旧组合必须包含原来的四项。新版对话服务未指定时使用内置，全局项的空占位不落盘。
+    if providers.iter().any(|p| !seen.insert(p.kind))
+        || profile_kinds().any(|kind| !kind.needs_27() && !seen.contains(&kind))
     {
         return Err(invalid("每种服务需要且只能选择一次，请检查组合设置"));
     }
     for choice in providers {
         if let Some(id) = &choice.plugin_id {
+            if !choice.kind.in_profile() {
+                return Err(invalid("此服务只能在本机插件设置中选择"));
+            }
             if !members
                 .iter()
                 .any(|i| i.manifest.id == *id && i.provider_authorized(choice.kind))
@@ -176,13 +222,7 @@ fn save(db: &Connection, draft: &ProfileSave) -> Result<Vec<String>> {
             return Err(invalid("组合中不能重复添加同一插件"));
         }
         let item = registry::active_services(db, &target.id, &target.revision)?;
-        if !item.services_available()
-            || !item
-                .manifest
-                .services
-                .as_ref()
-                .is_some_and(|s| s.has_extensions())
-        {
+        if !can_participate(&item) {
             return Err(PluginError::Denied(
                 "该插件未提供已启用的 Agent 扩展".into(),
             ));
@@ -199,6 +239,9 @@ fn save(db: &Connection, draft: &ProfileSave) -> Result<Vec<String>> {
 impl Profile {
     /// 失效后保留原来的名称和选择，让用户能核对、删掉或重新选定成员。
     fn validate(&mut self, db: &Connection, installed: Option<&[Installed]>) -> Result<()> {
+        if let Some(problem) = &self.problem {
+            return Err(PluginError::Incompatible(problem.clone()));
+        }
         let loaded;
         let items = if let Some(snapshot) = installed {
             snapshot
@@ -428,6 +471,9 @@ impl PluginManager {
         conversation: &str,
         kind: ProviderKind,
     ) -> Result<ProviderBinding> {
+        if !kind.in_profile() {
+            return self.provider_binding(kind).await;
+        }
         let conversation = conversation.to_owned();
         let registry = self.registry.clone();
         blocking(move || {

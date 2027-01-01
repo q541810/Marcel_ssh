@@ -1,5 +1,6 @@
 import { useCallback, useState, useEffect } from 'react';
 import { taskOriginSessionId } from '@/lib/taskCenterLabels';
+import { requestOpenAgentPanel } from '@/lib/agentPanelNav';
 import { isLocalSessionId } from '@/lib/toolCatalog';
 import { useInteractionStore } from '@/stores/interactionStore';
 import { useSessionStore } from '@/stores/sessionStore';
@@ -46,6 +47,7 @@ export default function GlobalInteractionOverlay() {
 
   const handleNavigate = useCallback((e?: React.MouseEvent) => {
     if (!current) return;
+    requestOpenAgentPanel();
     const jumpSessionId = taskOriginSessionId(
       current.sessionId,
       current.taskId,

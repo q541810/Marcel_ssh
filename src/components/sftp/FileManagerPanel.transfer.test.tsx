@@ -372,6 +372,88 @@ describe('FileManagerPanel 拖拽打包上传', () => {
   });
 });
 
+const review = {
+  kind: 'fileTransfer', name: '传输助手', sessionId: 'sess-1', generation: '3',
+  pluginId: 'transfer.local', selection: 'selected-1', revision: 'revision-1',
+};
+
+function reviewTransfers(result: object) {
+  const invoke = vi.fn(async (command: string, _args: unknown) => {
+    if (command === 'plugin_check_file_service') return review;
+    if (command === 'plugin_file_service') return result;
+    throw new Error('unexpected command');
+  });
+  vi.stubGlobal('__TAURI_INTERNALS__', { invoke: (command: string, args: unknown) => invoke(command, args) });
+  return invoke;
+}
+
+describe('FileManagerPanel 文件服务', () => {
+  it('本机没有选择文件服务时，上传和下载同时查询也各自入队', async () => {
+    const waiting: Array<() => void> = [];
+    const invoke = vi.fn(() => new Promise<null>((resolve) => waiting.push(() => resolve(null))));
+    vi.stubGlobal('__TAURI_INTERNALS__', { invoke });
+    await mountPanel();
+    await act(async () => host.querySelector<HTMLButtonElement>('button[title="上传文件"]')!.click());
+    await act(async () => {
+      findRow('a.txt')!.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, clientX: 10, clientY: 10 }));
+    });
+    await act(async () => findButton('下载')!.click());
+    expect(waiting).toHaveLength(2);
+    await act(async () => { waiting[1](); waiting[0](); });
+    expect(mocks.startDownload).toHaveBeenCalledOnce();
+    expect(mocks.uploadFile).toHaveBeenCalledOnce();
+    expect(document.body.textContent).not.toContain('分享文件名');
+  });
+
+  it.each(['系统选择器', '拖入单个文件'])('%s 只提交文件名和方向，采纳后才在原目录入队', async (source) => {
+    const invoke = reviewTransfers({ name: '归档.txt' });
+    await mountPanel();
+    await act(async () => {
+      if (source === '系统选择器') host.querySelector<HTMLButtonElement>('button[title="上传文件"]')!.click();
+      else mocks.dropHandler!(['C:/tmp/big.txt']);
+    });
+    expect(invoke).toHaveBeenCalledTimes(1);
+    expect(document.body.textContent).not.toContain('C:/tmp/');
+    await act(async () => findButton('分享文件名')!.click());
+    expect(invoke).toHaveBeenCalledWith('plugin_file_service', {
+      expected: review, requestId: expect.any(String), input: { direction: 'upload', name: 'big.txt' },
+    });
+    expect(mocks.uploadFile).not.toHaveBeenCalled();
+    await act(async () => findButton('使用新名称')!.click());
+    expect(invoke).toHaveBeenLastCalledWith('plugin_check_file_service', {
+      sessionId: 'sess-1', kind: 'fileTransfer', expected: review,
+    });
+    expect(mocks.uploadFile).toHaveBeenCalledWith('C:/tmp/big.txt', '归档.txt', '/归档.txt', expect.any(Function));
+  });
+
+  it('撤权后不走内置上传，重新选择服务前保留提示', async () => {
+    const invoke = reviewTransfers({});
+    invoke.mockRejectedValueOnce({ kind: 'PluginConflict', message: '已选插件不可用' });
+    await mountPanel();
+    await act(async () => host.querySelector<HTMLButtonElement>('button[title="上传文件"]')!.click());
+    expect(host.textContent).toContain('已选插件不可用');
+    expect(mocks.uploadFile).not.toHaveBeenCalled();
+  });
+
+  it('放行后在入队复核时失效，不能启动上传', async () => {
+    const invoke = reviewTransfers({});
+    await mountPanel();
+    await act(async () => host.querySelector<HTMLButtonElement>('button[title="上传文件"]')!.click());
+    invoke.mockResolvedValueOnce({}).mockRejectedValueOnce({ kind: 'PluginConflict', message: '服务已更改' });
+    await act(async () => findButton('分享文件名')!.click());
+    expect(host.textContent).toContain('服务已更改');
+    expect(mocks.uploadFile).not.toHaveBeenCalled();
+  });
+
+  it('拖入多项批量上传不触发文件服务', async () => {
+    const invoke = reviewTransfers({ deny: '禁止' });
+    await mountPanel();
+    await dropAsIndividualFiles(2);
+    expect(invoke).not.toHaveBeenCalled();
+    expect(useTransferStore.getState().order).toHaveLength(2);
+  });
+});
+
 describe('FileManagerPanel 右键下载', () => {
   async function openDownloadMenuItem() {
     await mountPanel();
@@ -385,6 +467,25 @@ describe('FileManagerPanel 右键下载', () => {
     });
     await flush();
   }
+
+  it('插件可阻止单次下载，未放行不启动保存选择器', async () => {
+    const invoke = reviewTransfers({ deny: '请确认数据分类' });
+    await openDownloadMenuItem();
+    await act(async () => findButton('分享文件名')!.click());
+    expect(invoke).toHaveBeenLastCalledWith('plugin_file_service', {
+      expected: review, requestId: expect.any(String), input: { direction: 'download', name: 'a.txt' },
+    });
+    expect(document.body.textContent).toContain('请确认数据分类');
+    expect(mocks.startDownload).not.toHaveBeenCalled();
+  });
+
+  it('取消分享直接结束下载，插件不接收文件信息', async () => {
+    const invoke = reviewTransfers({});
+    await openDownloadMenuItem();
+    await act(async () => document.querySelector<HTMLButtonElement>('[role=dialog] button[aria-label=关闭]')!.click());
+    expect(invoke).toHaveBeenCalledTimes(1);
+    expect(mocks.startDownload).not.toHaveBeenCalled();
+  });
 
   it('save 对话框失败时给出可见错误（不再是未捕获 rejection）', async () => {
     mocks.startDownload.mockRejectedValue({ kind: 'Ssh', message: '磁盘已满' });

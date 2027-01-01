@@ -126,6 +126,60 @@ async fn permission_alone_never_selects_a_service_and_each_kind_needs_its_own_gr
 }
 
 #[tokio::test]
+async fn device_and_conversation_providers_have_separate_grants_and_switches() {
+    use ProviderKind::{ConversationTitle, FileEdit, FilePreview, HistorySearch};
+    let dir = tempfile::tempdir().unwrap();
+    let manager = PluginManager::new(dir.path());
+    let bytes = bundle_with("demo.choices", "1.0.0", ECHO, |m| {
+        m["api"] = json!("^2.7");
+        m["permissions"]["optional"] = json!([
+            "provider:conversationTitle",
+            "provider:historySearch",
+            "provider:filePreview",
+            "provider:fileEdit"
+        ]);
+        m["services"] = json!({"providers":[
+            {"kind":"conversationTitle","op":2},{"kind":"historySearch","op":3},
+            {"kind":"filePreview","op":4},{"kind":"fileEdit","op":5}
+        ]});
+    });
+    let item = install(
+        &manager,
+        &bytes,
+        &["provider:historySearch", "provider:filePreview"],
+    )
+    .await;
+    for kind in [ConversationTitle, FileEdit] {
+        assert!(matches!(
+            manager
+                .select_provider(kind, String::new(), Some((&item).into()))
+                .await,
+            Err(PluginError::Denied(_))
+        ));
+    }
+    let search = choose(&manager, HistorySearch, &item).await;
+    let preview = choose(&manager, FilePreview, &item).await;
+    let guard = manager
+        .provider_guard(HistorySearch, &search.target().unwrap())
+        .await
+        .unwrap();
+    let updated = manager
+        .select_provider(FilePreview, preview.selection, None)
+        .await
+        .unwrap();
+    assert_eq!(find(updated, HistorySearch), search);
+    assert!(!guard.cancelled());
+    // 选择本身没变。运行时同时监听安装修订，停用后本次结果不能交付。
+    let pending = manager
+        .while_provider(&search, None, async {
+            change(&manager, &item, Change::Disable).await
+        })
+        .await;
+    assert!(pending.is_err());
+    unavailable(&manager, &search).await;
+}
+
+#[tokio::test]
 async fn extension_snapshot_is_complete_when_empty_and_old_snapshots_cannot_follow_a_switch() {
     let dir = tempfile::tempdir().unwrap();
     let manager = PluginManager::new(dir.path());

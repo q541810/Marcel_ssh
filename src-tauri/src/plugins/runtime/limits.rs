@@ -5,7 +5,7 @@ use crate::plugins::{package::MAX_PACKAGE_BYTES, PluginError, Result};
 use wasmi::{errors::LimiterError, ResourceLimiter};
 use wasmparser::{ElementItems, Encoding, ExternalKind, Operator, Parser, Payload, TypeRef};
 
-const MEMORY_BYTES: usize = 32 * 1024 * 1024;
+pub(in crate::plugins) const MEMORY_BYTES: usize = 32 * 1024 * 1024;
 const TABLE_ELEMENTS: usize = 65_536;
 const MAX_FUNCTIONS: u32 = 32_768;
 const MAX_SEGMENTS: u32 = 131_072;

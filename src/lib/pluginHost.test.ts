@@ -12,7 +12,7 @@ const operations = Object.keys(hostOperationLabels) as HostOperation[];
 
 describe('宿主操作的目标范围', () => {
   it.each([
-    { slots: ['agent.input.left', 'agent.input.right'], expected: conversation },
+    { slots: ['agent.input.left', 'agent.input.right', 'agent.composer', 'agent.timeline'], expected: conversation },
     { slots: ['agent.message.body', 'agent.message.after'], expected: [...conversation, 'chat.read', 'chat.quote'] },
     { slots: ['terminal.toolbar', 'terminal.tab', 'terminal.menu'], expected: terminal },
     { slots: ['files.menu', 'files.preview'], expected: file },

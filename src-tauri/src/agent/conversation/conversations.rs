@@ -22,7 +22,7 @@ const CONVERSATION_COLUMNS: &str = "id, connection_id, title, created_at, update
 /// 不放进 `CONVERSATION_COLUMNS`：只有续派路径读它，列表/详情不需要。
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct SubDispatch {
-    /// `"remote"`（`subagent`）| `"local"`（`local_subagent`）。
+    /// 带角色的远端任务使用独立标记，旧版不认识它，不能在续派时丢失工具限制。
     pub side: String,
     /// `"plan"`（只读）| `"agent"`（读写）。
     pub mode: String,
@@ -30,6 +30,17 @@ pub struct SubDispatch {
     /// 的当前会话机器。续派时重新按它解析成当前存活的会话 id（会话 id 重连即变）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub host: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role: Option<SubagentRole>,
+}
+
+/// 只属于一次派发及其续派的角色，不会注册成可复用的权限或全局模式。
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SubagentRole {
+    pub name: String,
+    pub instructions: String,
+    pub tools: Vec<String>,
 }
 
 fn conversation_from_row(row: &rusqlite::Row<'_>) -> RusqliteResult<Conversation> {
@@ -433,6 +444,27 @@ impl ConversationDb {
             (title, Utc::now().to_rfc3339(), conversation_id),
         )?;
         Ok(())
+    }
+
+    /// 自动命名可能等待插件。其间用户改名、同步更新或删除对话时保留较新的选择。
+    pub(crate) fn set_generated_title(
+        &self,
+        conversation: &Conversation,
+        title: &str,
+    ) -> RusqliteResult<bool> {
+        let conn = self.conn.lock().unwrap();
+        let changed = conn.execute(
+            "UPDATE conversations SET title = ?1, updated_at = ?2
+             WHERE id = ?3 AND title = ?4 AND updated_at = ?5",
+            (
+                title,
+                Utc::now().to_rfc3339(),
+                &conversation.id,
+                &conversation.title,
+                conversation.updated_at.to_rfc3339(),
+            ),
+        )?;
+        Ok(changed == 1)
     }
 
     pub fn touch_conversation(&self, conversation_id: &str) -> RusqliteResult<()> {
@@ -1287,6 +1319,7 @@ mod sub_dispatch_tests {
             side: "remote".into(),
             mode: "agent".into(),
             host: Some("web-1".into()),
+            role: None,
         };
         db.set_sub_dispatch(&sub.id, &d).unwrap();
         assert_eq!(db.get_sub_dispatch(&sub.id).unwrap(), Some(d));

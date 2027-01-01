@@ -10,6 +10,7 @@ import {
   pluginAccountIssue,
   pluginProviders,
   pluginSelectProvider,
+  profileProviderLabels,
   providerLabels,
   subscribePluginChanges,
   type InstalledPlugin,
@@ -86,6 +87,7 @@ function ProviderConfirmation({ binding, target, disabled, onCancel, onConfirm }
         )}
       </p>
       {target && <ProviderAccess kind={kind} plugin={target} />}
+      {kind in profileProviderLabels && <p>已选用插件组合的对话仍按组合中的{label}设置执行。</p>}
       <p>切换会中止正在使用原服务的请求。已有数据原样保留，不会自动迁移。</p>
       <div className="flex flex-wrap justify-end gap-2 pt-1">
         <Button variant="secondary" size="sm" className="hit-area" disabled={disabled} onClick={onCancel}>
@@ -269,7 +271,7 @@ export function PluginProviderPicker({
     };
     void load();
     const unsubscribe = subscribePluginChanges((items) => {
-      // 自己提交时直接用宿主返回的四项结果，避免重复加载和密钥链提示。
+      // 自己提交时直接用宿主返回的结果，避免重复加载和密钥链提示。
       if (!request.current) {
         setMessage(null);
         void load(items);
@@ -326,7 +328,7 @@ export function PluginProviderPicker({
 
   if (!active) return null;
   const rows = snapshot?.bindings.filter((row) => kind ? kind === row.kind : row.pluginId ||
-    snapshot.plugins.some((plugin) => plugin.manifest.services?.providers?.some((item) => item.kind === row.kind)));
+    snapshot.plugins.some((plugin) => canProvide(plugin, row.kind)));
   if (!kind && !rows?.length && !failure && !message) return null;
   return (
     <section aria-label="服务提供方" className={`min-w-0 space-y-3 wrap-anywhere ${kind ? '' : 'py-3'}`}>

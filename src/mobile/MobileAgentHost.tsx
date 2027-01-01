@@ -15,7 +15,7 @@ import { useJobStore } from "@/stores/jobStore";
 import { taskCenterEntry } from "@/stores/agentStatusSelectors";
 import { AgentStatusIndicator } from "@/components/agent/AgentStatusIndicator";
 import MobileActiveAgentsSheet from "./MobileActiveAgentsSheet";
-import { useAnimatedPresence } from "@/hooks/useAnimatedPresence";
+import { useAgentPopover } from "@/components/agent/useAgentPopover";
 import { useConnectionStore } from "@/stores/connectionStore";
 import { usePrivacyMode } from "@/hooks/usePrivacyMode";
 import { useSessionStore } from "@/stores/sessionStore";
@@ -39,7 +39,7 @@ import type { AgentMessage, AgentMode, Skill } from "@/lib/types";
 import { expandSkillForInput } from "@/lib/skillInvocation";
 import MobileSessionTranscript from "./MobileSessionTranscript";
 import { AgentDraft, AgentTextarea } from "@/components/agent/AgentDraft";
-import { AgentInputPlugins } from "@/components/agent/AgentInputPlugins";
+import { AgentComposerLayout } from "@/components/agent/AgentComposerLayout";
 import { AgentPluginScope } from "@/components/agent/AgentPluginScope";
 import { useAgentInputMaxHeight } from "@/hooks/useViewportSize";
 import { isCommandDraft } from "@/components/agent/agentCommandEntries";
@@ -176,9 +176,8 @@ export default function MobileAgentHost({
   // 占用环读数（百分比、未配置窗口的降级都由 `lib/tokenUsage.ts` 定，与桌面端同一份）
   const meter = contextMeterView(activeUsageView?.usage, activeUsageView?.windowTokens);
 
-  const [modeOpen, setModeOpen] = useState(false);
+  const { open: modeOpen, setOpen: setModeOpen, presence: modePresence } = useAgentPopover(visible && !isSubConversation);
   const [historyOpen, setHistoryOpen] = useState(false);
-  const modePresence = useAnimatedPresence(modeOpen);
   const [activeAgentsSheetOpen, setActiveAgentsSheetOpen] = useState(false);
   /** Token 用量面板（输入框行那个占用环点开）。 */
   const [usageSheetOpen, setUsageSheetOpen] = useState(false);
@@ -413,7 +412,7 @@ export default function MobileAgentHost({
   useEffect(() => {
     if (!modeOpen || !visible) return;
     return registerBackHandler(() => setModeOpen(false));
-  }, [modeOpen, visible]);
+  }, [modeOpen, visible, setModeOpen]);
 
   const tab = useMobileSessions((s) => (activeSession ? s.deck.tabs[activeSession.id] : undefined));
   const hostLabel = activeSession ? sessionTitle(activeSession, connections, tab, privacyMode) : '智能助手';
@@ -552,6 +551,9 @@ export default function MobileAgentHost({
         attachments={attachments} inputRef={inputRef} userJustSentRef={userJustSentRef}>
       <MobileSessionTranscript
         sessionId={activeSession?.id}
+        retainedLayout={canInteract && !isSubConversation && !draftSendUnavailableReason && activeSession?.configId
+          ? JSON.stringify([activeSession.id, activeSession.configId, activeSession.connectionEpoch, draftConversationId])
+          : undefined}
         conversationId={ids ? (viewingChild ? activeConversationId : draftConversationId) : null}
         readOnly={!!ids && !canInteract}
         canInteract={canInteract}
@@ -745,201 +747,208 @@ export default function MobileAgentHost({
             {/* 移动端不拦截回车：软键盘/IME 的「换行」键走 textarea 原生行为插入换行
                 （含拼音组合中确认候选词的回车，不会误发）；发送只走右侧按钮——
                 手机上没有 shift+Enter，若拦截回车则多行输入无法换行。桌面端语义不受影响。 */}
-            <AgentTextarea
-              draftKey={draftKey}
-              ref={inputRef}
-              rows={1}
-              maxHeight={inputMaxHeight}
-              onPaste={attachments.handlePaste}
-              placeholder={
-                !canInteract
-                  ? activeSession
-                    ? (linuxIssue ? '当前仅可查看对话' : '重新连接后可继续发送…')
-                    : '请先打开会话…'
-                  : !ids
-                    ? "请从连接列表重新连接…"
-                    : isRunning
-                      ? "给当前任务补充消息…"
-                      : "描述您想要做的事情，输入 / 可查看命令…"
+            <AgentComposerLayout
+              mobile
+              enabled={visible && canInteract}
+              conversationId={attachments.conversationId}
+              commandOpen={commandMenuOpen}
+              editor={
+                <AgentTextarea
+                  draftKey={draftKey}
+                  ref={inputRef}
+                  rows={1}
+                  maxHeight={inputMaxHeight}
+                  onPaste={attachments.handlePaste}
+                  placeholder={
+                    !canInteract
+                      ? activeSession
+                        ? (linuxIssue ? '当前仅可查看对话' : '重新连接后可继续发送…')
+                        : '请先打开会话…'
+                      : !ids
+                        ? "请从连接列表重新连接…"
+                        : isRunning
+                          ? "给当前任务补充消息…"
+                          : "描述您想要做的事情，输入 / 可查看命令…"
+                  }
+                  disabled={!canInteract || !ids}
+                  className="w-full min-h-[2.5rem] resize-none overflow-y-auto bg-transparent px-3.5 pt-3 pb-1 text-body text-fg placeholder:text-fg-tertiary outline-none focus:outline-none focus-visible:outline-none disabled:opacity-50"
+                />
               }
-              disabled={!canInteract || !ids}
-              className="w-full min-h-[2.5rem] resize-none overflow-y-auto bg-transparent px-3.5 pt-3 pb-1 text-body text-fg placeholder:text-fg-tertiary outline-none focus:outline-none focus-visible:outline-none disabled:opacity-50"
-            />
-            <AgentInputPlugins />
-            {/* 分屏窄到只剩模型图标时，停止、插入和排队整组换行，避免用量环遮住模型入口。 */}
-            <div className="group/toolbar flex items-center gap-y-3 px-1.5 pb-1.5 max-[440px]:has-[[data-queue-actions]]:flex-wrap">
-              {/* 附件按钮：图片/文本文件导入 */}
-              <button
-                type="button"
-                onClick={() => void attachments.handleAttach()}
-                disabled={!canInteract || !ids}
-                className="hit-area flex h-8 w-8 flex-shrink-0 items-center justify-center text-fg-secondary active:text-fg active:bg-state-soft rounded-full pressable disabled:opacity-40"
-                title="添加图片或文本文件"
-                aria-label="添加图片或文本文件"
-              >
-                <Plus className="h-[18px] w-[18px]" />
-              </button>
-              <div className="relative flex-shrink-0">
+              tools={<>
+                {/* 附件按钮：图片/文本文件导入 */}
                 <button
                   type="button"
-                  onClick={() => setModeOpen((v) => !v)}
-                  className={`flex items-center gap-1 rounded-full px-2 py-1.5 text-meta font-medium active:bg-state-soft pressable ${modePulse ? "bg-indigo-500/15 text-indigo-400" : "text-fg-secondary"}`}
-                  title={currentModeInfo.description}
+                  onClick={() => void attachments.handleAttach()}
+                  disabled={!canInteract || !ids}
+                  className="hit-area flex h-8 w-8 flex-shrink-0 items-center justify-center text-fg-secondary active:text-fg active:bg-state-soft rounded-full pressable disabled:opacity-40"
+                  title="添加图片或文本文件"
+                  aria-label="添加图片或文本文件"
                 >
-                  {currentModeInfo.label}
-                  <ChevronDown className="h-3 w-3 max-[360px]:group-has-[[data-queue-actions]]/toolbar:hidden" />
+                  <Plus className="h-[18px] w-[18px]" />
                 </button>
-              {modeOpen && (
-                <div
-                  className="fixed inset-0 z-20"
-                  onClick={() => setModeOpen(false)}
-                  aria-hidden
-                />
-              )}
-              {modePresence.mounted && (
-                <div
-                  onAnimationEnd={modePresence.onAnimationEnd}
-                  className={`absolute flex flex-col bottom-full left-0 z-30 mb-2 w-56 max-w-[calc(100vw-5rem)] max-h-[max(7rem,min(60dvh,calc(100dvh-var(--ime-bottom,0px)-8rem)))] rounded-xl surface-glass p-1 ${
-                    modePresence.phase === "exit"
-                      ? "mobile-popover-exit"
-                      : "mobile-popover-enter"
-                  }`}
-                >
-                  <div className="min-h-0 overflow-y-auto">
-                    {AGENT_MODES.map((m) => {
-                      const active = m.value === mode;
-                      return (
-                        <button
-                          key={m.value}
-                          type="button"
-                          onClick={() => {
-                            setMode(m.value as AgentMode);
-                            setModeOpen(false);
-                          }}
-                          className={`w-full rounded-lg px-3 py-2 text-left text-body ${
-                            active
-                              ? "bg-indigo-600/20 text-indigo-200"
-                              : "text-fg active:bg-state-mid"
-                          }`}
-                        >
-                          <div className="font-semibold">
-                            {m.label}
-                          </div>
-                          <div className="mt-0.5 text-caption text-fg-secondary">
-                            {m.description}
-                          </div>
-                        </button>
-                      );
-                    })}
-                  </div>
-                  {profiles.option}
+                <div className="relative flex-shrink-0" data-agent-mode>
+                  <button
+                    type="button"
+                    onClick={() => setModeOpen((v) => !v)}
+                    className={`flex items-center gap-1 rounded-full px-2 py-1.5 text-meta font-medium active:bg-state-soft pressable ${modePulse ? "bg-indigo-500/15 text-indigo-400" : "text-fg-secondary"}`}
+                    title={currentModeInfo.description}
+                  >
+                    {currentModeInfo.label}
+                    <ChevronDown className="h-3 w-3 max-[360px]:group-has-[[data-queue-actions]]/toolbar:hidden" />
+                  </button>
+                  {modeOpen && (
+                    <div
+                      className="fixed inset-0 z-20"
+                      onClick={() => setModeOpen(false)}
+                      aria-hidden
+                    />
+                  )}
+                  {modePresence.mounted && (
+                    <div
+                      onAnimationEnd={modePresence.onAnimationEnd}
+                      className={`absolute flex flex-col bottom-full left-0 z-30 mb-2 w-56 max-w-[calc(100vw-5rem)] max-h-[max(7rem,min(60dvh,calc(100dvh-var(--ime-bottom,0px)-8rem)))] rounded-xl surface-glass p-1 ${
+                        modePresence.phase === "exit"
+                          ? "mobile-popover-exit"
+                          : "mobile-popover-enter"
+                      }`}
+                    >
+                      <div className="min-h-0 overflow-y-auto">
+                        {AGENT_MODES.map((m) => {
+                          const active = m.value === mode;
+                          return (
+                            <button
+                              key={m.value}
+                              type="button"
+                              onClick={() => {
+                                setMode(m.value as AgentMode);
+                                setModeOpen(false);
+                              }}
+                              className={`w-full rounded-lg px-3 py-2 text-left text-body ${
+                                active
+                                  ? "bg-indigo-600/20 text-indigo-200"
+                                  : "text-fg active:bg-state-mid"
+                              }`}
+                            >
+                              <div className="font-semibold">
+                                {m.label}
+                              </div>
+                              <div className="mt-0.5 text-caption text-fg-secondary">
+                                {m.description}
+                              </div>
+                            </button>
+                          );
+                        })}
+                      </div>
+                      {profiles.option}
+                    </div>
+                  )}
+                  {profiles.panel}
                 </div>
-              )}
-              {profiles.panel}
-            </div>
-            {/* 模型设置：模型切换与思考强度合并为一个紧凑入口。 */}
-            {(() => {
-              const effModel = effectiveModel(registry, activeConversation?.modelId);
-              const declaredEfforts = modelReasoningEfforts(effModel);
-              const efforts = declaredEfforts.length > 0
-                ? declaredEfforts
-                : forceReasoningEffortPicker
-                  ? DEBUG_REASONING_EFFORTS
-                  : [];
-              return (
-                <ReasoningEffortPicker
-                  key={`${draftConversationId}:${effModel?.id}`}
-                  value={activeConversation?.reasoningEffort}
-                  efforts={efforts}
-                  modelName={modelLabel(effModel)}
-                  registry={registry}
-                  modelId={activeConversation?.modelId}
-                  onModelChange={(modelId) => {
-                    if (!draftConversationId) return;
-                    void setConversationModel(draftConversationId, modelId, showRollbackHint);
-                  }}
-                  onChange={(effort) => {
-                    if (!draftConversationId) return;
-                    return setConversationEffort(draftConversationId, effort);
-                  }}
-                  disabled={!canInteract || !ids || !draftConversationId}
-                  compact
-                />
-              );
-            })()}
-            <div className="flex-1" />
-            {/* 上下文占用环：与桌面端同一个组件（未配置窗口时不画弧）。
-                放在输入框行、发送键左侧 —— 手机顶栏已经很挤，且这里拇指够得着。
-                点开是底部面板，明细与桌面弹层共用同一份字段表。 */}
-            <button
-              type="button"
-              onClick={() => setUsageSheetOpen(true)}
-              className="hit-area mr-0.5 flex h-8 w-8 flex-shrink-0 items-center justify-center rounded-lg text-fg-secondary pressable active:bg-state-soft"
-              title={
-                meter.percent != null
-                  ? `上下文占用 ${formatPercent(meter.percent)}%`
-                  : meter.windowTokens === 0
-                    ? 'Token 用量（未配置上下文窗口）'
-                    : 'Token 用量'
-              }
-              aria-label="Token 用量"
-            >
-              <ContextMeterRing percent={meter.percent} size={18} />
-            </button>
-            {/* 三态（与桌面同款）：任务运行中 = 停止；正在压缩上下文 =
-                取消压缩（紫，压缩不能暂停，这是它唯一的出路）；否则 = 发送。 */}
-            <AgentDraft draftKey={draftKey}>
-              {(sendDraft) => (
-              <div className="ml-auto flex shrink-0 items-center">
-            <button
-              type="button"
-              onClick={() =>
-                isRunning
-                  ? handleStop()
-                  : isCompacting
-                    ? handleCancelCompaction()
-                    : void handleSend()
-              }
-              disabled={!isRunning && !isCompacting && (sending || !!attachments.sendBlockedReason || !(!!ids && canSendAgentPrompt(
-                activeSession, conversationBusy, sendDraft, attachments.items.length > 0 || attachments.skills.length > 0,
-              )))}
-              className={`hit-area mr-0.5 flex h-8 w-8 flex-shrink-0 items-center justify-center rounded-full pressable disabled:opacity-40 ${
-                isRunning
-                  ? "bg-fill-soft text-fg active:bg-fill"
-                  : isCompacting
-                    ? "bg-violet-600 text-white active:bg-violet-500"
-                    : "bg-indigo-600 text-white active:bg-indigo-500"
-              }`}
-              title={isRunning ? (isStopping ? "正在停止，点击可重试" : "停止") : isCompacting ? "取消压缩" : "发送"}
-              aria-label={isRunning ? (isStopping ? "正在停止，点击可重试" : "停止") : isCompacting ? "取消压缩" : "发送"}
-            >
-              {isRunning ? (
-                isStopping ? (
-                  <Loader2 className="h-4 w-4 animate-spin motion-reduce:animate-none" />
-                ) : (
-                  <Square className="size-3.5 fill-current" />
-                )
-              ) : isCompacting ? (
-                <X className="h-4 w-4" />
-              ) : (
-                <ArrowUp className="h-[18px] w-[18px]" />
-              )}
-            </button>
-            {/* 与桌面共用插入和排队。停止保留在左，右侧主位给排队。 */}
-            {isRunning && !sending && !attachments.sendBlockedReason && !!ids && canSendAgentPrompt(
-              activeSession, isCompacting, sendDraft, attachments.items.length > 0 || attachments.skills.length > 0,
-            ) && (
-              <QueueSendActions
-                mobile
-                conversationId={attachments.conversationId}
-                onSend={() => void handleSend()}
-                onInsert={isStopping ? undefined : () => void handleSend(true)}
-              />
-            )}
-              </div>
-              )}
-            </AgentDraft>
-            </div>
+                {/* 模型设置：模型切换与思考强度合并为一个紧凑入口。 */}
+                {(() => {
+                  const effModel = effectiveModel(registry, activeConversation?.modelId);
+                  const declaredEfforts = modelReasoningEfforts(effModel);
+                  const efforts = declaredEfforts.length > 0
+                    ? declaredEfforts
+                    : forceReasoningEffortPicker
+                      ? DEBUG_REASONING_EFFORTS
+                      : [];
+                  return (
+                    <ReasoningEffortPicker
+                      key={`${draftConversationId}:${effModel?.id}`}
+                      value={activeConversation?.reasoningEffort}
+                      efforts={efforts}
+                      modelName={modelLabel(effModel)}
+                      registry={registry}
+                      modelId={activeConversation?.modelId}
+                      onModelChange={(modelId) => {
+                        if (!draftConversationId) return;
+                        void setConversationModel(draftConversationId, modelId, showRollbackHint);
+                      }}
+                      onChange={(effort) => {
+                        if (!draftConversationId) return;
+                        return setConversationEffort(draftConversationId, effort);
+                      }}
+                      disabled={!canInteract || !ids || !draftConversationId}
+                      compact
+                    />
+                  );
+                })()}
+              </>}
+              actions={(editorVisible) => <>
+                {/* 上下文占用环：与桌面端同一个组件（未配置窗口时不画弧）。
+                    放在输入框行、发送键左侧 —— 手机顶栏已经很挤，且这里拇指够得着。
+                    点开是底部面板，明细与桌面弹层共用同一份字段表。 */}
+                <button
+                  type="button"
+                  onClick={() => setUsageSheetOpen(true)}
+                  className="hit-area mr-0.5 flex h-8 w-8 flex-shrink-0 items-center justify-center rounded-lg text-fg-secondary pressable active:bg-state-soft"
+                  title={
+                    meter.percent != null
+                      ? `上下文占用 ${formatPercent(meter.percent)}%`
+                      : meter.windowTokens === 0
+                        ? 'Token 用量（未配置上下文窗口）'
+                        : 'Token 用量'
+                  }
+                  aria-label="Token 用量"
+                >
+                  <ContextMeterRing percent={meter.percent} size={18} />
+                </button>
+                {/* 三态（与桌面同款）：任务运行中 = 停止；正在压缩上下文 =
+                    取消压缩（紫，压缩不能暂停，这是它唯一的出路）；否则 = 发送。 */}
+                {(editorVisible || isRunning || isCompacting) && <AgentDraft draftKey={draftKey}>
+                  {(sendDraft) => (
+                    <div className="ml-auto flex shrink-0 items-center">
+                      <button
+                        type="button"
+                        onClick={() =>
+                          isRunning
+                            ? handleStop()
+                            : isCompacting
+                              ? handleCancelCompaction()
+                              : void handleSend()
+                        }
+                        disabled={!isRunning && !isCompacting && (sending || !!attachments.sendBlockedReason || !(!!ids && canSendAgentPrompt(
+                          activeSession, conversationBusy, sendDraft, attachments.items.length > 0 || attachments.skills.length > 0,
+                        )))}
+                        className={`hit-area mr-0.5 flex h-8 w-8 flex-shrink-0 items-center justify-center rounded-full pressable disabled:opacity-40 ${
+                          isRunning
+                            ? "bg-fill-soft text-fg active:bg-fill"
+                            : isCompacting
+                              ? "bg-violet-600 text-white active:bg-violet-500"
+                              : "bg-indigo-600 text-white active:bg-indigo-500"
+                        }`}
+                        title={isRunning ? (isStopping ? "正在停止，点击可重试" : "停止") : isCompacting ? "取消压缩" : "发送"}
+                        aria-label={isRunning ? (isStopping ? "正在停止，点击可重试" : "停止") : isCompacting ? "取消压缩" : "发送"}
+                      >
+                        {isRunning ? (
+                          isStopping ? (
+                            <Loader2 className="h-4 w-4 animate-spin motion-reduce:animate-none" />
+                          ) : (
+                            <Square className="size-3.5 fill-current" />
+                          )
+                        ) : isCompacting ? (
+                          <X className="h-4 w-4" />
+                        ) : (
+                          <ArrowUp className="h-[18px] w-[18px]" />
+                        )}
+                      </button>
+                      {/* 与桌面共用插入和排队。停止保留在左，右侧主位给排队。 */}
+                      {editorVisible && isRunning && !sending && !attachments.sendBlockedReason && !!ids && canSendAgentPrompt(
+                        activeSession, isCompacting, sendDraft, attachments.items.length > 0 || attachments.skills.length > 0,
+                      ) && (
+                        <QueueSendActions
+                          mobile
+                          conversationId={attachments.conversationId}
+                          onSend={() => void handleSend()}
+                          onInsert={isStopping ? undefined : () => void handleSend(true)}
+                        />
+                      )}
+                    </div>
+                  )}
+                </AgentDraft>}
+              </>}
+            />
           </div>
         </div>
       )}

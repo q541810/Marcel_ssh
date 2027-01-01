@@ -1,5 +1,5 @@
 import { useRef, useState, type ComponentType, type PointerEvent, type ReactNode } from 'react';
-import { Puzzle } from 'lucide-react';
+import { PluginEntryIcon } from './PluginEntryIcon';
 import { usePluginEntries } from './pluginUiRuntime';
 import { PluginWorkbench } from './PluginWorkbench';
 import { stopPluginNavigationKey } from './usePluginWorkbench';
@@ -100,7 +100,7 @@ function FloatingButton({ mobile, Panel, entries }: LauncherProps & { entries: U
               else setOpen(true);
             }}
           >
-            <Puzzle size={15} className="shrink-0" aria-hidden />
+            <PluginEntryIcon entry={single} size={15} className="shrink-0" />
             <span className="truncate">{single ? single.label : `插件 · ${entries.length}`}</span>
           </button>
         </div>

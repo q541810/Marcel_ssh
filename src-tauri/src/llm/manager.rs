@@ -71,6 +71,15 @@ pub(crate) trait RetryPolicy: Sync {
     async fn recheck(&self) -> Result<(), AppError>;
 }
 
+/// 只在主对话显式启用。初次请求或仍在重试预算内的明确拒绝才允许提议换模型。
+/// None 指本轮原始模型，已切换时由宿主持有并复核本任务确认的 manager。
+#[async_trait::async_trait]
+pub(crate) trait ModelRoute: Send {
+    async fn select(&mut self, rejected: Option<u16>) -> Result<Option<Arc<LlmManager>>, AppError>;
+    /// 仅标记真实的首包前上下文拒绝。出流后的错误文案不能触发外层压缩重发。
+    fn context_rejected(&mut self);
+}
+
 async fn cancellable<T>(
     cancel: &mut Option<&mut watch::Receiver<bool>>,
     work: impl std::future::Future<Output = Result<T, AppError>>,
@@ -194,6 +203,29 @@ impl LlmManager {
         invalidated_provider_outputs: &mut Vec<String>,
         retry_policy: Option<&dyn RetryPolicy>,
     ) -> Result<LlmMessage, AppError> {
+        self.stream_chat_with_route(
+            messages,
+            tools,
+            event_tx,
+            cancel_rx,
+            invalidated_provider_outputs,
+            retry_policy,
+            None,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn stream_chat_with_route(
+        &self,
+        messages: &[LlmMessage],
+        tools: &[ToolDefinition],
+        event_tx: &mpsc::UnboundedSender<StreamEvent>,
+        cancel_rx: Option<&mut watch::Receiver<bool>>,
+        invalidated_provider_outputs: &mut Vec<String>,
+        retry_policy: Option<&dyn RetryPolicy>,
+        route: Option<&mut dyn ModelRoute>,
+    ) -> Result<LlmMessage, AppError> {
         self.stream_chat_internal(
             messages,
             tools,
@@ -205,6 +237,7 @@ impl LlmManager {
             cancel_rx,
             invalidated_provider_outputs,
             retry_policy,
+            route,
         )
         .await
     }
@@ -233,6 +266,7 @@ impl LlmManager {
             cancel_rx,
             &mut invalidated,
             None,
+            None,
         )
         .await
     }
@@ -256,6 +290,7 @@ impl LlmManager {
             cancel_rx,
             &mut invalidated,
             None,
+            None,
         )
         .await
     }
@@ -276,6 +311,7 @@ impl LlmManager {
         mut cancel_rx: Option<&mut watch::Receiver<bool>>,
         invalidated_provider_outputs: &mut Vec<String>,
         retry_policy: Option<&dyn RetryPolicy>,
+        mut route: Option<&mut dyn ModelRoute>,
     ) -> Result<LlmMessage, AppError> {
         let sink = options.sink;
         let max_retries = self.config.max_retries;
@@ -287,6 +323,7 @@ impl LlmManager {
         let mut attempt: u32 = 0;
         let mut effective_messages: Option<Vec<LlmMessage>> = None;
         let mut applied_invalidations = 0usize;
+        let mut rejected = None;
         loop {
             // 每次尝试前检查取消状态
             if let Some(ref rx) = cancel_rx {
@@ -319,21 +356,36 @@ impl LlmManager {
                 (s.reset)();
             }
 
+            // 在等待和流程插件复核之后才提议切换，拒绝、失效和取消都不能退回原模型。
+            let selected = match route.as_mut() {
+                Some(router) => cancellable(&mut cancel_rx, router.select(rejected)).await?,
+                None => None,
+            };
+            let active = selected.as_deref().unwrap_or(self);
+            let request_options = StreamOptions {
+                agent: if selected.is_some() {
+                    active.agent.as_ref()
+                } else {
+                    options.agent
+                },
+                ..options
+            };
             // 1. 发起单次请求
-            let request_fut = self.provider.execute_stream_tracked(
+            let request_fut = active.provider.execute_stream_tracked(
                 request_messages,
                 tools,
                 event_tx,
-                options,
+                request_options,
                 invalidated_provider_outputs,
             );
 
             let (result, phase) = if let Some(ref mut rx) = cancel_rx {
                 tokio::select! {
-                    res = request_fut => res,
+                    biased;
                     _ = rx.changed() => {
                         return Err(AppError::Cancelled("LLM 请求已取消".into()));
                     }
+                    res = request_fut => res,
                 }
             } else {
                 request_fut.await
@@ -341,16 +393,52 @@ impl LlmManager {
 
             // 2. 只有通过同一份预算和可重试性判断之后，才允许本次请求的策略介入。
             let (cause, err_msg) = match result {
-                Ok(msg) if attempt < max_attempts && is_effectively_empty_response(&msg) => (
-                    RetryCause::Empty,
-                    "模型未输出正文（仅有思考过程或无内容），将自动重试".to_owned(),
-                ),
+                Ok(msg)
+                    if route.is_none()
+                        && attempt < max_attempts
+                        && is_effectively_empty_response(&msg) =>
+                {
+                    (
+                        RetryCause::Empty,
+                        "模型未输出正文（仅有思考过程或无内容），将自动重试".to_owned(),
+                    )
+                }
                 Ok(msg) => return Ok(msg),
                 Err(err) => {
+                    if let (
+                        Some(router),
+                        RequestPhase::Probing,
+                        super::error::LlmError::HttpStatus {
+                            status: 400 | 413 | 422,
+                            body,
+                        },
+                    ) = (route.as_deref_mut(), phase, &err)
+                    {
+                        if super::error::is_context_overflow_error(body) {
+                            router.context_rejected();
+                            return Err(AppError::from(err));
+                        }
+                    }
                     if attempt >= max_attempts
                         || !err.is_retryable(phase, &self.retry_conditions, retry_on_timeout)
                     {
                         return Err(AppError::from(err));
+                    }
+                    // 路由启用时不自动重发已出流、已报用量或接收状态不明的请求。
+                    // 仅接受适配器在首包前返回的限流或不可用，绝不解析错误正文。
+                    if route.is_some() {
+                        match (&err, phase) {
+                            (
+                                super::error::LlmError::HttpStatus {
+                                    status: status @ (429 | 503),
+                                    ..
+                                },
+                                RequestPhase::Probing,
+                            ) => {
+                                rejected = Some(*status);
+                            }
+                            _ => return Err(AppError::from(err)),
+                        }
                     }
                     let cause = if phase == RequestPhase::Streaming {
                         RetryCause::Stream

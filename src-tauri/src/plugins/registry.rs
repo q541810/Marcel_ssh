@@ -11,16 +11,17 @@ use uuid::Uuid;
 use crate::data::DataSourceId;
 
 use super::execution::Ticket;
-use super::package::{self, Package, Permissions};
+use super::package::{self, Contributions, Package, Permissions};
 use super::{
     accounts, artifacts, bindings, storage, HookEvent, Installed, Manifest, PluginError, Result,
-    MAX_PACKAGE_BYTES,
 };
 
 pub(super) struct Registry {
     path: PathBuf,
     credentials_lock: PathBuf,
     db: Mutex<Option<Connection>>,
+    #[cfg(test)]
+    pub(super) simulation: Option<super::simulation::Transport>,
     pub(super) automations: super::automation::Signals,
     /// 保存新密钥与清理孤立修订互斥，不占用数据库锁等系统密钥链。
     key_changes: Mutex<()>,
@@ -41,6 +42,8 @@ pub(super) enum Update<'a> {
     Permissions {
         previous: &'a Installed,
         next: Uuid,
+        catalog: Option<&'a Contributions>,
+        reload: bool,
     },
     /// 只有新修订号进入插件库，明文由凭据层在提交前写入专属槽位。
     ModelKey(Uuid),
@@ -54,8 +57,11 @@ impl From<rusqlite::Error> for PluginError {
 }
 
 const SUMMARY: &str = "SELECT id,revision,enabled,grants,manifest,digest,previous_manifest,
-                       EXISTS(SELECT 1 FROM model_key_slots WHERE revision=plugins.revision)
+                       EXISTS(SELECT 1 FROM model_key_slots WHERE revision=plugins.revision),
+                       (SELECT payload FROM plugin_catalogs WHERE id=plugins.id AND revision=plugins.revision)
                        FROM plugins";
+
+pub(super) use super::installed_package::ui_archive_matches;
 
 impl super::PluginManager {
     /// 删连接时仅判断是否可能另有记忆。停用或换版后仍可能保留插件数据。
@@ -90,6 +96,8 @@ impl Registry {
             path: DataSourceId::PluginRegistry.path(base),
             credentials_lock: DataSourceId::PluginCredentialsLock.path(base),
             db: Mutex::new(None),
+            #[cfg(test)]
+            simulation: None,
             automations: Default::default(),
             key_changes: Mutex::new(()),
             refreshes: Default::default(),
@@ -158,11 +166,19 @@ impl Registry {
         self.cleanup_accounts_locked();
     }
 
+    fn open(&self) -> rusqlite::Result<Connection> {
+        #[cfg(test)]
+        if self.simulation.is_some() {
+            return Connection::open_in_memory();
+        }
+        Connection::open(&self.path)
+    }
+
     // 调用方已在阻塞线程。仅使用 SSH 或未启用记忆的无头 MCP 时无需打开插件库。
     pub(super) fn with_db<T>(&self, f: impl FnOnce(&mut Connection) -> Result<T>) -> Result<T> {
         let mut guard = self.db.lock();
         if guard.is_none() {
-            let mut db = Connection::open(&self.path)?;
+            let mut db = self.open()?;
             db.busy_timeout(Duration::from_secs(2))?;
             // 空库的 auto_vacuum 必须在事务前设定。开发版和正式版可能同时首读
             // 插件快照，在拿到写锁后重新检查版本，避免重复建表或改写新版库。
@@ -205,6 +221,8 @@ impl Registry {
             bindings::init(&tx)?;
             super::exchange::init(&tx)?;
             super::profiles::init(&tx)?;
+            super::catalog::init(&tx)?;
+            super::jobs::init(&tx)?;
             artifacts::init(&tx)?;
             tx.commit()?;
             *guard = Some(db);
@@ -358,6 +376,7 @@ impl Registry {
             };
             for entry in &mut entries {
                 storage::populate(&tx, entry, false)?;
+                super::catalog::reset_for_repair(&tx, entry)?;
             }
             tx.commit()?;
             Ok(entries)
@@ -383,59 +402,6 @@ impl Registry {
             tx.commit()?;
             Ok(item)
         })
-    }
-
-    /// 数据库锁只用于取出指定修订，校验和运行 WASM 期间其他插件不会被阻塞。
-    fn stored_package(
-        &self,
-        id: &str,
-        revision: &str,
-        previous: bool,
-    ) -> Result<(String, String, Vec<u8>)> {
-        let select = if previous {
-            "SELECT previous_digest, previous_manifest, previous_archive FROM plugins
-             WHERE id=?1 AND revision=?2 AND length(previous_archive)<=?3"
-        } else {
-            "SELECT digest, manifest, archive FROM plugins
-             WHERE id=?1 AND revision=?2 AND length(archive)<=?3"
-        };
-        self.with_db(|db| {
-            db.query_row(select, params![id, revision, MAX_PACKAGE_BYTES], |row| {
-                Ok((row.get(0)?, row.get(1)?, row.get(2)?))
-            })
-            .optional()?
-            .ok_or(PluginError::Conflict)
-        })
-    }
-
-    /// 已编译的程序只对原始包有效。热调用也重新取本机记录，验证整个压缩包、
-    /// 清单和修订；设置、权限和账号始终来自本次调用。
-    pub fn recheck_package(&self, current: &Installed) -> Result<()> {
-        let (digest, metadata, archive) =
-            self.stored_package(&current.manifest.id, &current.revision, false)?;
-        if digest != current.digest
-            || digest != package::digest(&archive)
-            || serde_json::from_str::<Manifest>(&metadata).as_ref().ok() != Some(&current.manifest)
-        {
-            return Err(PluginError::Invalid(
-                "本机插件包与安装记录不符，请重新导入".into(),
-            ));
-        }
-        Ok(())
-    }
-
-    pub fn package(&self, id: &str, revision: &str, previous: bool) -> Result<Package> {
-        let (digest, metadata, archive) = self.stored_package(id, revision, previous)?;
-        let pkg = package::parse(&archive)?;
-        if digest != pkg.digest
-            || pkg.manifest.id != id
-            || serde_json::from_str::<Manifest>(&metadata).as_ref().ok() != Some(&pkg.manifest)
-        {
-            return Err(PluginError::Invalid(
-                "本机插件包与安装记录不符，请重新导入".into(),
-            ));
-        }
-        Ok(pkg)
     }
 
     /// 安装或启用前先试启动。事务内比较用户看到的 revision。失败时旧版、权限和运行中的
@@ -494,19 +460,33 @@ impl Registry {
                         ],
                     )?
                 }
-                Update::Permissions { previous, .. } => {
+                Update::Permissions { previous, catalog, reload, .. } => {
                     // 只迁移同一份已启用的授权。服务选择、协作关系和组合仍由触发器
                     // 解除，不能把新增权限自动带进原先由用户确认的数据流。
                     check_permission_owner(&tx, id, previous)?;
+                    super::catalog::save(&tx, previous, &revision, catalog, grants)?;
+                    if reload {
+                        if catalog.is_some() || previous.grants != grants {
+                            return Err(PluginError::Conflict);
+                        }
+                        bindings::advance(&tx, previous, &revision, None)?;
+                        super::exchange::advance(&tx, previous, &revision)?;
+                        super::profiles::advance(&tx, previous, &revision, None)?;
+                    }
                     if previous.grants.iter().any(|key| key == super::ACCOUNT_USE)
                         && grants.iter().any(|key| key == super::ACCOUNT_USE)
                     {
                         accounts::advance(&tx, id, &previous.revision, &revision)?;
                     }
-                    tx.execute(
-                        "UPDATE plugins SET revision=?2,grants=?3 WHERE id=?1",
-                        params![id, revision, permissions],
-                    )?
+                    // UPDATE OF grants 即使值相同也会清除组合、服务和协作选择。
+                    if reload {
+                        tx.execute("UPDATE plugins SET revision=?2 WHERE id=?1",params![id,revision])?
+                    } else {
+                        tx.execute(
+                            "UPDATE plugins SET revision=?2,grants=?3 WHERE id=?1",
+                            params![id, revision, permissions],
+                        )?
+                    }
                 }
                 Update::Enable { repair } => {
                     // 只修复已确认的损坏记录，不能因并发变化把健康账号重置。
@@ -539,6 +519,9 @@ impl Registry {
                 accounts::revoke(&tx, id)?;
             }
             let installed = read_current(&tx, id, true)?;
+            if installed.as_ref().is_some_and(|p| p.enabled && p.problem.is_some()) {
+                return Err(PluginError::Conflict);
+            }
             let changed = routes.map(|before| before.finish(&tx)).transpose()?;
             ticket.before_commit()?;
             tx.commit()?;
@@ -589,14 +572,24 @@ impl Registry {
             };
             let next = Uuid::new_v4().to_string();
             accounts::advance(&tx, id, revision, &next)?;
-            bindings::advance(&tx, &item, &next, account_changed_at)?;
-            super::exchange::advance(&tx, &item, &next)?;
-            super::profiles::advance(&tx, &item, &next, account_changed_at)?;
-            if tx.execute(
-                "UPDATE plugins SET revision=?3 WHERE id=?1 AND revision=?2",
-                params![id, revision, next],
-            )? != 1
-            {
+            let updated = if item.has_catalog && account_changed_at.is_some() {
+                let mut grants = item.grants.clone();
+                grants.retain(|g| !item.dynamic_permissions.contains(g));
+                tx.execute(
+                    "UPDATE plugins SET revision=?3,grants=?4 WHERE id=?1 AND revision=?2",
+                    params![id, revision, next, encode(&grants)?],
+                )?
+            } else {
+                super::catalog::advance(&tx, id, revision, &next)?;
+                bindings::advance(&tx, &item, &next, account_changed_at)?;
+                super::exchange::advance(&tx, &item, &next)?;
+                super::profiles::advance(&tx, &item, &next, account_changed_at)?;
+                tx.execute(
+                    "UPDATE plugins SET revision=?3 WHERE id=?1 AND revision=?2",
+                    params![id, revision, next],
+                )?
+            };
+            if updated != 1 {
                 return Err(PluginError::Conflict);
             }
             let installed = active_services(&tx, id, &next)?;
@@ -640,26 +633,6 @@ pub(super) fn check_permission_owner(
     Ok(())
 }
 
-/// 界面声明可能包含脚本。仅检查库内清单的结构不足以确认它来自已安装的包。
-/// 同一读事务逐包借用 SQLite 的字节，核对整包摘要，仅解压根目录清单。
-pub(super) fn ui_archive_matches(db: &Connection, item: &Installed) -> Result<bool> {
-    let matches = db
-        .query_row(
-            "SELECT archive FROM plugins WHERE id=?1 AND revision=?2 AND length(archive)<=?3",
-            params![item.manifest.id, item.revision, MAX_PACKAGE_BYTES],
-            |row| {
-                let rusqlite::types::ValueRef::Blob(bytes) = row.get_ref(0)? else {
-                    return Ok(false);
-                };
-                Ok(package::digest(bytes) == item.digest
-                    && package::read_ui_manifest(bytes)
-                        .is_ok_and(|manifest| manifest == item.manifest))
-            },
-        )
-        .optional()?;
-    Ok(matches.unwrap_or(false))
-}
-
 fn encode(value: &impl serde::Serialize) -> Result<String> {
     serde_json::to_string(value).map_err(|_| PluginError::Storage)
 }
@@ -694,6 +667,7 @@ fn read_current(db: &Connection, id: &str, reauthorizing: bool) -> Result<Option
         .optional()?;
     if let Some(entry) = &mut item {
         storage::populate(db, entry, reauthorizing)?;
+        super::catalog::reset_for_repair(db, entry)?;
     }
     Ok(item)
 }
@@ -748,12 +722,7 @@ fn blocking_hook(grants: &[String]) -> Option<&'static str> {
             HookEvent::BeforeModel => "模型请求前的检查",
             HookEvent::BeforeTool => "工具执行前的检查",
             // 只在选定组合运行的检查由 profiles::resolve 核对，不影响其他对话。
-            HookEvent::AfterTool
-            | HookEvent::TaskFinished
-            | HookEvent::ConversationEnd
-            | HookEvent::AgentMode
-            | HookEvent::AgentContext
-            | HookEvent::Workflow => continue,
+            _ => continue,
         };
         if grants
             .iter()
@@ -775,10 +744,11 @@ fn summary(row: &Row<'_>) -> rusqlite::Result<Installed> {
     let previous = field(6)
         .and_then(|text| serde_json::from_slice::<Manifest>(text).ok())
         .filter(|m| m.id == id);
-    let manifest = manifest
+    let (manifest, dynamic_permissions, has_catalog) = manifest
         .ok()
         .filter(|m| m.id == id)
-        .unwrap_or_else(|| unavailable(id));
+        .and_then(|base| super::catalog::restore(base, field(8)).ok())
+        .unwrap_or_else(|| (unavailable(id), vec![], false));
     let status = if manifest.format_version == 0 {
         Err(PluginError::Invalid(
             "本机插件清单无法读取，请重新导入或回退".into(),
@@ -788,9 +758,10 @@ fn summary(row: &Row<'_>) -> rusqlite::Result<Installed> {
     };
     let needs_regrant = status.is_ok()
         && enabled
-        && grants
-            .as_ref()
-            .is_none_or(|keys| manifest.check_grants(keys).is_err());
+        && grants.as_ref().is_none_or(|keys| {
+            manifest.check_grants(keys).is_err()
+                || (has_catalog && !keys.iter().any(|k| k == super::CATALOG_PUBLISH))
+        });
     let problem = if needs_regrant {
         Some("本机授权记录无效，请重新授权".into())
     } else {
@@ -798,6 +769,8 @@ fn summary(row: &Row<'_>) -> rusqlite::Result<Installed> {
     };
     Ok(Installed {
         manifest,
+        has_catalog,
+        dynamic_permissions,
         services: None,
         revision: row.get(1)?,
         enabled,

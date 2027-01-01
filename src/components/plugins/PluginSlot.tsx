@@ -1,19 +1,23 @@
 import {
-  Component, lazy, Suspense, useContext, useMemo, useState, type ReactNode,
+  Component, lazy, Suspense, useContext, useLayoutEffect, useMemo, useState, type ReactNode,
 } from 'react';
 import { Puzzle } from 'lucide-react';
 import { runPluginUi } from '@/lib/localPlugins';
 import type { HostOperation, PluginHost } from '@/lib/pluginHost';
 import type { UiContext, UiEntry, UiNode, UiRegistration } from '@/lib/pluginUi';
 import {
-  composeUi, emptyUiContext, hasPage, planUiChildren, uiHasOutput, uiToken,
+  composeUi, emptyUiContext, hasPage, planUiChildren, uiHasOutput, uiToken, type LayoutSlot,
 } from '@/lib/pluginUiRegistry';
 import { usePluginRequest } from '@/components/settings/usePluginRequest';
+import { MobileSurfaceVisible } from '@/mobile/ui/MobileSurfaceVisible';
 import { useMessagePluginRun, useMessagePluginState } from '@/hooks/messagePluginState';
 import { hostKey, PluginUiRuntime, usePluginEntries, type PluginPage } from './pluginUiRuntime';
 import { usePluginHostAction } from './usePluginHostAction';
 import { PluginView } from './PluginView';
+import { PluginEntryIcon } from './PluginEntryIcon';
 import { sourceRenderer, type SourceText } from './PluginSource';
+import { PluginNativeParts, type NativeParts } from './PluginNativeParts';
+import slots from '@/lib/pluginUiSlots.json';
 
 const WebPage = lazy(() => import('./PluginWebPage').then((m) => ({ default: m.PluginWebPage })));
 const noParents: readonly UiRegistration[] = [];
@@ -51,7 +55,9 @@ interface Presentation extends PluginPage {
   plan?: Plan;
   page?: boolean;
   active?: boolean;
+  clearOnHide?: boolean;
   content?: ReactNode;
+  renderNative?: (id: string) => ReactNode;
   fallback?: ReactNode;
   sourceText?: SourceText;
 }
@@ -63,14 +69,20 @@ interface ViewResult {
 }
 
 /** 一份声明一个请求生命周期。取消、退出、换修订、停用都走原有的宿主票据。 */
-function Surface({ entry, context, parents, host, node, page, active = true, content, fallback, sourceText, plan }: Presentation) {
+function Surface({ entry, context, parents, host, node, page, active: enabled = true, clearOnHide, content, renderNative, fallback, sourceText, plan }: Presentation) {
   const runtime = useContext(PluginUiRuntime);
+  const active = useContext(MobileSurfaceVisible) && enabled;
   const c = entry.contribution;
   // 有宿主操作的表单可能含用户刚授权读取的内容，不能留在虚拟列表缓存里。
   const cacheKey = entry.hostOperations?.length || entry.requestableOperations?.length
     ? undefined : [...parents, entry].map(uiToken).join('/');
   const [{ output, resultVersion, operation }, setResult] =
     useMessagePluginState<ViewResult>(cacheKey, 'output', { output: '', resultVersion: 0 });
+  // 只保留原生组件的 DOM。暂停宿主授权后，含宿主操作的表单和回执不能跟着恢复。
+  const resetPrivate = clearOnHide && !active && !cacheKey;
+  useLayoutEffect(() => {
+    if (resetPrivate) setResult({ output: '', resultVersion: 0 });
+  }, [resetPrivate, setResult]);
   const [conflict, setConflict] = useState(false);
   const onConflict = () => { setConflict(true); runtime.reload(); };
   const request = usePluginRequest(onConflict, active, cacheKey);
@@ -107,8 +119,12 @@ function Surface({ entry, context, parents, host, node, page, active = true, con
         </Suspense>
       ) : node && (
         <PluginView cacheKey={cacheKey} node={node} context={context} run={run} output={output} resultVersion={resultVersion} busy={busy}
+          resetPrivate={resetPrivate}
+          states={active && !conflict ? entry.states : undefined}
+          openIcon={c.icon && <PluginEntryIcon entry={entry} size={14} className="shrink-0" />}
           host={controls} outputResult={outputResult} outputOrigin={operation}
           open={open} renderSlot={renderSlot} content={content} compact={compact}
+          renderNative={renderNative}
           singleLine={!page && c.slot === 'agent.model.label'}
           renderSource={renderSource} Picker={runtime.Picker} />
       )}
@@ -143,7 +159,7 @@ function Inline(props: Presentation) {
         className={`pressable focus-ring inline-flex max-w-full shrink-0 items-center gap-1.5 rounded-lg bg-fill px-2.5 text-meta font-medium text-fg hover:bg-fill-strong ${mobile ? 'min-h-9' : 'min-h-7'}`}
         onClick={(event) => { event.stopPropagation(); show({ entry, context, parents, host: props.host }); }}
         onKeyDown={(event) => { if (event.key !== 'Escape') event.stopPropagation(); }}>
-        <Puzzle size={14} aria-hidden className="shrink-0 text-fg-secondary" />
+        <PluginEntryIcon entry={entry} size={14} className="shrink-0 text-fg-secondary" />
         <span className="truncate">{c.label}</span>
       </button>
     );
@@ -227,7 +243,7 @@ function MountedSlot({ name, entries, sourceText, host, children, className, as:
           <section key={uiToken(item)} aria-label={`${item.label} · ${item.pluginName}`}
             className="min-w-0 overflow-hidden py-3 text-body text-fg wrap-anywhere">
             <h3 className="mb-2 flex items-start gap-1.5 text-meta font-medium text-fg-secondary">
-              <Puzzle size={14} aria-hidden className="mt-0.5 shrink-0" />
+              <PluginEntryIcon entry={item} size={14} className="mt-0.5 shrink-0" />
               <span className="min-w-0">
                 <bdi>{item.label}</bdi> · <bdi>{item.pluginName}</bdi>
                 <bdi className="block text-caption font-normal text-fg-tertiary">{item.pluginId}</bdi>
@@ -246,4 +262,103 @@ export function PluginSlot(props: SlotProps) {
   const entries = usePluginEntries(props.name, props.slotKey, props.context, props.host);
   if (!entries.length) return props.children ?? null;
   return <MountedSlot key={JSON.stringify([props.name, props.slotKey, hostKey(props.host)])} entries={entries} {...props} />;
+}
+
+interface LayoutProps extends Omit<SlotProps, 'as' | 'sourceText' | 'name'> {
+  name: LayoutSlot;
+  parts?: NativeParts;
+  defaultLayout?: (parts: NativeParts, wrapped: boolean) => ReactNode;
+  /** 自定义区域外的可信控件，wrap 和 replace 都不能把它们挤到滚动区中。 */
+  afterCustom?: (visibleParts: ReadonlySet<string>, markers: NativeParts) => ReactNode;
+  bodyClassName?: string;
+  disabled?: boolean;
+  hidden?: boolean;
+  /** 保留页面使用稳定身份避免移动 iframe。重新连接或切到不同对话必须换身份。 */
+  retainedKey?: string;
+  /** 新的信号恢复内置布局。指定部件时，保留了该部件的布局可继续使用。 */
+  revealOriginal?: boolean | number | string;
+  revealPart?: string;
+}
+
+function nativeIds(root?: UiNode, ids = new Set<string>()) {
+  if (root?.kind === 'native') ids.add(root.id);
+  if (root?.kind === 'row' || root?.kind === 'stack') {
+    for (const child of root.children) nativeIds(child, ids);
+  }
+  return ids;
+}
+
+/** 可替换的业务区域共用一套恢复入口。原生组件在插件树外始终只挂一份，
+ * 宿主可以在审批、设置、消息跳转等场景强制展示原界面。 */
+export function PluginLayoutSlot({ parts, children, ...props }: LayoutProps) {
+  return (
+    <PluginNativeParts parts={parts ?? { content: children }} hidden={!!props.hidden}>
+      {(markers) => <LayoutBody {...props} markers={markers} />}
+    </PluginNativeParts>
+  );
+}
+
+function LayoutBody({
+  name, slotKey, context, host, markers, defaultLayout, afterCustom, retainedKey,
+  className, bodyClassName, disabled = false, hidden = false, revealOriginal = false, revealPart,
+}: LayoutProps & { markers: NativeParts }) {
+  const entries = usePluginEntries(name, slotKey, context, host);
+  const { replacement, wraps } = composeUi(entries);
+  const replacedParts = useMemo(() => replacement && nativeIds(replacement.contribution.inline), [replacement]);
+  const reveal = revealPart && (!replacedParts || replacedParts.has(revealPart)) ? false : revealOriginal;
+  const [original, setOriginal] = useState(!!reveal);
+  useLayoutEffect(() => {
+    if (reveal) setOriginal(true);
+  }, [reveal]);
+  const contributions = replacement ? [...wraps, replacement] : wraps;
+  const available = !disabled && contributions.length > 0;
+  const standard = defaultLayout ? defaultLayout(markers, false) : Object.values(markers);
+  const header = name === 'app.header';
+  const { mobile } = useContext(PluginUiRuntime);
+  const label = slots[name].label;
+  const sources = contributions.map((entry) => entry.pluginName + ' · ' + entry.pluginId).join('、');
+  const action = original ? '使用插件布局' : '恢复内置布局';
+  let tree: ReactNode = standard;
+  if (available && !original) {
+    // 整个组合使用同一个异常边界，防止回退时重复绘制发送、停止等宿主控件。
+    if (!replacement && defaultLayout) tree = defaultLayout(markers, true);
+    for (let i = contributions.length - 1; i >= 0; --i) {
+      const entry = contributions[i];
+      tree = (
+        <div key={uiToken(entry)} data-plugin-ui-inline className={fill}
+          onKeyDown={(event) => { if (event.key !== 'Escape') event.stopPropagation(); }}>
+          <Surface entry={entry} context={entry.context} host={host} parents={noParents}
+            node={entry.contribution.inline} active={!hidden && (!retainedKey || !!host)} clearOnHide={!!retainedKey}
+            content={entry === replacement ? undefined : tree}
+            renderNative={entry === replacement ? (id) => markers[id] : undefined} />
+        </div>
+      );
+    }
+    tree = (
+      <ContributionBoundary key={JSON.stringify([retainedKey ?? hostKey(host), slotKey, ...contributions.map(uiToken)])}
+        fallback={standard}>
+        <Suspense fallback={standard}>
+          <div className={fill + ' max-w-full ' + (bodyClassName ?? '')}>{tree}</div>
+          {afterCustom?.(replacedParts ?? new Set(Object.keys(markers)), markers)}
+        </Suspense>
+      </ContributionBoundary>
+    );
+  }
+  return (
+    <div hidden={hidden} data-plugin-layout={available ? name : undefined} className={hidden ? undefined :
+      `flex min-h-0 min-w-0 ${header ? 'items-center gap-2' : 'flex-col'} ${className ?? ''}`}>
+      {available && (
+        <button type="button" data-plugin-layout-toggle data-plugin-ui-inline
+          className="hit-area pressable focus-ring inline-flex w-fit max-w-full shrink-0 items-center gap-1 self-start rounded-md bg-surface px-2 py-1 text-meta text-fg-secondary hover:bg-fill"
+          title={action + ' · ' + label + ' · ' + sources} aria-label={action + ' · ' + label}
+          onKeyDown={(event) => { if (event.key !== 'Escape') event.stopPropagation(); }}
+          onClick={(event) => { event.stopPropagation(); setOriginal((current) => !current); }}>
+          <Puzzle aria-hidden size={14} className="shrink-0" />
+          {!header && <bdi className="truncate">{(replacement ?? wraps[0]).pluginName}</bdi>}
+          <span className="shrink-0">{header && mobile ? (original ? '插件' : '内置') : action}</span>
+        </button>
+      )}
+      {tree}
+    </div>
+  );
 }

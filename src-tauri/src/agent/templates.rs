@@ -5,9 +5,11 @@
 //! | 段 | 来源 | 门控 | 送达方式 |
 //! |---|---|---|---|
 //! | 角色 | `templates/agent/角色.hbs` | 无条件 | system prompt |
+//! | 角色中的语言、风格 | `templates/agent/角色.hbs`、`hooks/transforms.rs` | 组合中授权 promptSections 的主任务可选择、排序、替换 | 仅本次主请求，其他角色规则、审批、用户指令、记忆不进入此接口 |
 //! | 主动查看图片 | `templates/agent/角色.hbs` | 注册 view_image 时 | system prompt |
 //! | 完成任务前的检查 | `templates/agent/角色.hbs` | Agent / Auto（含执行型子 agent，按 current_mode 门控） | system prompt |
 //! | 子 agent 角色约束 | `templates/agent/子agent_只读.hbs`、`子agent_执行.hbs` | 仅子 agent | system prompt（经 `prompt_extra`） |
+//! | 子 agent 临时角色 | `tools/subagent.rs` | 经确认的 agentDriver 角色及其续派 | 角色名、说明附在子任务 user 指令前；工具上限由注册表落实 |
 //! | 子 agent 向主 agent 交回（`hand_back` 的用法规则；子 agent 没有 `ask_user`） | `templates/agent/子agent_交回.hbs`（partial，由上面两份引用，本机子 agent 同） | 仅子 agent | 随上一行送达 |
 //! | 手机 Linux、共享和挂载、文件传输落点 | `templates/agent/本机Linux.hbs` | 已绑定环境的 Android 任务，本机子任务只接收存储边界 | system prompt（经 `prompt_extra`） |
 //! | 本机子 agent 环境 | `templates/agent/本机子agent.hbs` | 仅本机子 agent（`AgentRole::LocalSub`） | system prompt（经 `prompt_extra`） |
@@ -21,7 +23,7 @@
 //! | 子agent 派发 | `templates/agent/子agent.hbs` | 注册了声明 `Subagent` 段的工具（当前是 `subagent`）；其中「web_search 噪音大、默认派子agent」一段另需 `WebSearch` 在册且搜索方式非 API（`WebSearchNoisy` 标记，`manager` 按设置插入） | system prompt |
 //! | 用户附加指令 | `templates/agent/用户指令.hbs` | 设置为非空（上限 2000 字） | system prompt |
 //! | 插件模式 | `hooks/mode.rs` | 明确选入组合并授权 agentMode 的主任务 | 只追加到本次主请求的 system，不进入摘要、审批或落库历史 |
-//! | 插件上下文 | `hooks/context.rs`、`hooks.rs` | 组合中的 agentContext 或已授权的 beforeModel | 仅本次请求的 user 参考资料，旧轮次可临时省略。若丢失未完成计划，由宿主在本次请求补一份 system 快照 |
+//! | 插件上下文 | `hooks/context.rs`、`hooks.rs` | 组合中的 agentContext、historyText、requestTransform 或已授权的 beforeModel | 仅本次请求的 user 参考资料，旧轮次可临时省略，requestTransform 只改本次发出的用户正文。若丢失未完成计划，由宿主在本次请求补一份 system 快照 |
 //! | 长期记忆 | `templates/agent/记忆.hbs`（含 partial `templates/memory/记忆准则.hbs`） | 记忆开启且服务可用，子 agent 只读且有条目才注入 | system prompt（内置 `memory::inject` 冻结主会话快照，插件由 `tools::memory::plugin_memory_section` 按轮渲染，统一经 `TemplateManager::append_memory` 原样拼入） |
 //! | 记忆复盘 | `templates/memory/复盘.hbs`（含 `记忆准则`） | 使用内置记忆、后台复盘开启且一段对话告一段落 | 复盘专用 LLM 调用（`memory::reflect`） |
 //! | 记忆整理助手 | `templates/memory/整理助手.hbs`（含 `记忆准则`） | 记忆管理页对话框，按 `plugin` 区分插件写入与内置撤销 | 整理助手专用 LLM 调用（`memory::assistant`） |
@@ -130,6 +132,39 @@ pub(crate) struct AgentPromptVars {
 /// Stateless template manager. Templates are embedded in the binary via
 /// `include_str!`; no runtime file I/O.
 pub(crate) struct TemplateManager;
+
+/// 只在编译进应用的角色模板上划界，再与实际提示词做前缀核验。用户指令、
+/// 插件记忆等动态内容即使包含同名标题，也不能成为可替换区或被读走。
+pub(super) struct StyleSections {
+    pub range: std::ops::Range<usize>,
+    pub entries: [(&'static str, &'static str); 2],
+}
+
+impl StyleSections {
+    pub fn in_prompt(prompt: &str) -> Option<Self> {
+        static ROLE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+        let role = ROLE.get_or_init(|| {
+            crate::prompts::render_fragment("角色", &json!({"can_view_image":true}))
+        });
+        let role = role.trim_start();
+        let start = role.find("## 语言")?;
+        let middle = role.find("## 风格")?;
+        let end = role[..role.find("## 查看图片")?].trim_end().len();
+        let language = role.get(start..middle)?.trim_end();
+        let style = role.get(middle..end)?;
+        if !prompt.starts_with(&role[..end])
+            || [language, style]
+                .iter()
+                .any(|part| part.lines().skip(1).any(|line| line.starts_with("## ")))
+        {
+            return None;
+        }
+        Some(Self {
+            range: start..end,
+            entries: [("language", language), ("style", style)],
+        })
+    }
+}
 
 impl TemplateManager {
     /// 片段与审批渲染的唯一实现在 `crate::prompts`（根层，记忆 / 多机也直接用）。

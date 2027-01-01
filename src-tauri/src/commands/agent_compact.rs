@@ -1,12 +1,14 @@
 use serde::Serialize;
-use tauri::{AppHandle, State};
+use tauri::{AppHandle, Manager, State};
 
 use crate::agent::agent_loop::forward_compaction_event;
 use crate::agent::conversation::HistorySnapshot;
 use crate::agent::conversation_persister::ConversationPersister;
+use crate::agent::history_services::{Selection, Summary};
 use crate::agent::manager::AgentManager;
 use crate::error::AppError;
 use crate::llm::manager::LlmManager;
+use crate::plugins::PluginManager;
 use crate::AppState;
 
 /// 手动压缩命令的结果。
@@ -53,39 +55,66 @@ pub async fn agent_compact_conversation(
     // 与任务共用同一个入口。取消信号只打断摘要，命令真正退出时才释放会话。
     let compaction_guard = state.conversation_activity.try_compact(&conversation_id)?;
 
-    // LLM 配置（摘要模型解析优先级）：
-    //   1. 显式「上下文压缩模型」槽位（用户明确选了就固定用它，与会话无关）；
-    //   2. 否则会话级模型记忆（本会话 agent 正在用的模型）；
-    //   3. 否则全局最近使用（last_used）。
-    // 旧实现把空槽位直接回落"默认模型"——会话内选了别的模型时压缩却用全局
-    // 默认，现在改为跟随会话。任一解析失败（未配置模型）返回错误由调用方提示。
-    let llm_registry = state.settings.read().await.llm_registry.clone();
-    let resolved = if !llm_registry.slots.summarizer_model_id.is_empty() {
-        llm_registry.resolve_model(&llm_registry.slots.summarizer_model_id)
+    let selection = match app.try_state::<PluginManager>() {
+        Some(host) => Some(Selection::manual(&host, &conversation_id).await?),
+        None => None,
+    };
+    let persister =
+        ConversationPersister::new(state.conversation_db.clone(), conversation_id.clone());
+    let llm_manager;
+    let (summary, tools) = if let Some(service) = selection.as_ref().filter(|s| s.custom()) {
+        // 插件模式可以没有模型，不解析模型槽位、读取模型凭据或构建工具清单。
+        (
+            Summary::Plugin {
+                service,
+                persister: &persister,
+            },
+            Default::default(),
+        )
     } else {
-        let session_model = state
-            .session_models
-            .read()
-            .get(&conversation_id)
-            .filter(|s| !s.is_empty())
-            .cloned();
-        match session_model {
-            Some(id) => llm_registry.resolve_override(&id),
-            None => llm_registry.resolve_default(),
-        }
-    }?;
-    let llm_manager = LlmManager::new(resolved.config)?;
+        // LLM 配置（摘要模型解析优先级）：
+        //   1. 显式「上下文压缩模型」槽位（用户明确选了就固定用它，与会话无关）；
+        //   2. 否则会话级模型记忆（本会话 agent 正在用的模型）；
+        //   3. 否则全局最近使用（last_used）。
+        // 旧实现把空槽位直接回落"默认模型"——会话内选了别的模型时压缩却用全局
+        // 默认，现在改为跟随会话。任一解析失败（未配置模型）返回错误由调用方提示。
+        let llm_registry = state.settings.read().await.llm_registry.clone();
+        let resolved = if !llm_registry.slots.summarizer_model_id.is_empty() {
+            llm_registry.resolve_model(&llm_registry.slots.summarizer_model_id)
+        } else {
+            let session_model = state
+                .session_models
+                .read()
+                .get(&conversation_id)
+                .filter(|s| !s.is_empty())
+                .cloned();
+            match session_model {
+                Some(id) => llm_registry.resolve_override(&id),
+                None => llm_registry.resolve_default(),
+            }
+        }?;
+        llm_manager = LlmManager::new(resolved.config)?;
 
-    // 摘要调用的工具 schema =「该会话下一次常规请求」会下发的那一份（走 `spawn`
-    // 同一个 `build_registry`，工具集将来怎么变都自动跟上）：摘要调用与常规请求的
-    // tools 段因而一致，模型也能据此理解历史里的工具调用（减少信息丢失）。
-    // 手动压缩跑在会话空闲时（且全程占位，见上方 `try_register`），凭设置里
-    // 持久化的当前模式取清单。
-    // 状态门控（read_history 该不该出现）按**压缩前**那一刻的会话状态判：摘要要
-    // 解释的是压缩之前那段历史，而那段历史是在压缩前的工具集下产生的。
-    let tools = AgentManager::new(state.inner().clone())
-        .current_tool_definitions(&conversation_id, llm_manager.config().vision)
-        .await;
+        // 摘要调用的工具 schema =「该会话下一次常规请求」会下发的那一份（走 `spawn`
+        // 同一个 `build_registry`，工具集将来怎么变都自动跟上）：摘要调用与常规请求的
+        // tools 段因而一致，模型也能据此理解历史里的工具调用（减少信息丢失）。
+        // 手动压缩跑在会话空闲时（且全程占位，见上方 `try_register`），凭设置里
+        // 持久化的当前模式取清单。
+        // 状态门控（read_history 该不该出现）按**压缩前**那一刻的会话状态判：摘要要
+        // 解释的是压缩之前那段历史，而那段历史是在压缩前的工具集下产生的。
+        let tools = AgentManager::new(state.inner().clone())
+            .current_tool_definitions(&conversation_id, llm_manager.config().vision)
+            .await;
+        (
+            Summary::Builtin {
+                manager: &llm_manager,
+                images: Some((state.inner(), &conversation_id)),
+                selection: selection.as_ref(),
+                persister: Some(&persister),
+            },
+            tools,
+        )
+    };
 
     let mut messages = state
         .conversation_db
@@ -123,8 +152,7 @@ pub async fn agent_compact_conversation(
     let mut cancel_rx = compaction_guard.receiver();
     let run = crate::agent::context::compact_if_needed(
         &mut messages,
-        &llm_manager,
-        Some((state.inner(), &conversation_id)),
+        &summary,
         &tools,
         0,    // context_window 仅 pressure 触发使用，Manual 跳过阈值
         None, // pressure 锚点仅 pressure 触发使用
@@ -176,21 +204,13 @@ pub async fn agent_compact_conversation(
         });
     };
 
-    // 压缩成功：结构化落库（count-walk + 指纹校验 + 归档 + 卡片定位），
-    // 与自动压缩同一路径；前端经 Done 事件原位替换 live store。
-    let persister =
-        ConversationPersister::new(state.conversation_db.clone(), conversation_id.clone());
-    let persisted = persister.persist_compaction(outcome);
-    if persisted {
-        // 长期记忆：注入快照随压缩刷新；被压掉的那段复盘。
-        crate::memory::reflect::on_compacted(state.inner(), &conversation_id);
-    }
+    // 卡片已经过最终授权检查并写入会话库。长期记忆只复盘提交成功的区间。
+    crate::memory::reflect::on_compacted(state.inner(), &conversation_id);
     log::info!(
-        "Manual compaction for conversation {}: {} messages, ~{} tokens (persisted={})",
+        "Manual compaction for conversation {}: {} messages, ~{} tokens",
         conversation_id,
         outcome.shadowed_messages,
-        outcome.shadowed_tokens,
-        persisted
+        outcome.shadowed_tokens
     );
     Ok(CompactionCommandResult {
         compacted: true,

@@ -1,5 +1,13 @@
 import { activePluginShortcuts, formatPluginShortcut } from './pluginUiShortcuts';
 import type { UiContext, UiEntry, UiNode, UiRegistration } from './pluginUi';
+import slots from './pluginUiSlots.json';
+
+type Slots = typeof slots;
+export type LayoutSlot = {
+  [K in keyof Slots]: Slots[K] extends { layout: boolean } ? K : never;
+}[keyof Slots];
+const layouts = new Set(Object.keys(slots).filter((key) => 'layout' in slots[key as keyof Slots]));
+export const isLayoutSlot = (name: string): name is LayoutSlot => layouts.has(name);
 
 export const emptyUiContext: UiContext = Object.freeze({});
 const noEntries: readonly UiRegistration[] = [];

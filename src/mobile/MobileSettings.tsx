@@ -1,4 +1,5 @@
 import { SETTINGS_CATEGORIES } from '@/components/settings/settingsNavigation';
+import { PluginSettingsCategories } from '@/components/settings/PluginSettingsCategories';
 import { Ridge } from '@/components/layout/MonoTheme';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { ArrowLeft, ChevronRight, Terminal } from 'lucide-react';
@@ -221,6 +222,7 @@ export default function MobileSettings({
                   </div>
                 </div>
               ))}
+              <PluginSettingsCategories mobile />
             </nav>
           </div>
         </div>

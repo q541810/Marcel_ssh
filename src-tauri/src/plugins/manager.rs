@@ -5,6 +5,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::{OnceCell, Semaphore};
 
+use super::diagnostics::{Diagnostics, Kind, Outcome, Peak};
 use super::dispatch::Dispatch;
 use super::execution::{Execution, Idle, Slot, Target, Ticket};
 use super::model::GuestSession;
@@ -19,6 +20,7 @@ use super::{Change, Installed, PluginError, Preview, Result, RunResult};
 pub struct PluginManager {
     pub(super) registry: Arc<Registry>,
     pub(super) execution: Arc<Execution>,
+    pub(super) diagnostics: Arc<Diagnostics>,
     pub(super) artifacts_dir: Arc<std::path::PathBuf>,
     pub(super) artifact_work: Arc<super::artifacts::ArtifactWork>,
     /// Agent 持有本轮的不可变视图。手动操作和独立请求则仅在需要时取一次。
@@ -26,6 +28,7 @@ pub struct PluginManager {
     pub(super) profile_targets: Option<Arc<std::collections::HashSet<Target>>>,
     pub(super) ui_permits: Arc<super::ui::Permits>,
     pub(super) ui_permit: Option<Arc<super::ui::Permit>>,
+    pub(super) catalog_previews: Arc<super::catalog::Previews>,
     reader: Arc<Semaphore>,
 }
 
@@ -34,11 +37,13 @@ impl PluginManager {
         Self {
             registry: Arc::new(Registry::new(config_dir)),
             execution: Execution::new(),
+            diagnostics: Arc::default(),
             artifact_work: Arc::default(),
             exchange: None,
             profile_targets: None,
             ui_permits: Arc::default(),
             ui_permit: None,
+            catalog_previews: Arc::default(),
             artifacts_dir: Arc::new(crate::data::DataSourceId::PluginArtifacts.path(config_dir)),
             reader: Arc::new(Semaphore::new(1)),
         }
@@ -52,6 +57,7 @@ impl PluginManager {
         self.registry.automations.stop();
         self.execution.close();
         self.ui_permits.clear();
+        self.catalog_previews.clear();
         self.reader.close();
     }
 
@@ -100,7 +106,7 @@ impl PluginManager {
             let pkg = package::parse(&bytes)?;
             ticket.check()?;
             if !pkg.manifest.is_ui_only() {
-                runtime::validate(&pkg.wasm, &pkg.manifest)?;
+                runtime::validate_with_cancel(&pkg.wasm, &pkg.manifest, ticket.cancel_probe())?;
             }
             let current = db.inspect_current(&pkg.manifest.id)?;
             let downgrade = current.as_ref().is_some_and(|old| {
@@ -161,6 +167,40 @@ impl PluginManager {
         .await
     }
 
+    /// 仅同一文件可热重载。先试启动，再一起切换账号、组合和服务的修订。
+    /// 文件改变时由原安装流程展示差异，绝不按插件 ID 继承已授权的数据。
+    pub async fn reload(
+        &self,
+        read: impl Future<Output = Result<Vec<u8>>>,
+        id: String,
+        revision: String,
+        digest: String,
+        grants: Vec<String>,
+        request_id: String,
+    ) -> Result<Installed> {
+        let ticket = self.execution.start(request_id, None)?;
+        let (slot, bytes) = self.read_archive(&ticket, read).await?;
+        let db = self.registry.clone();
+        blocking(move || {
+            let _slot = slot;
+            ticket.check()?;
+            let item = enabled(&db, &Target { id, revision })?;
+            if item.digest != digest || item.grants != grants || package::digest(&bytes) != digest {
+                return Err(PluginError::Conflict);
+            }
+            let mut pkg = package::parse(&bytes)?;
+            if pkg.manifest.id != item.manifest.id {
+                return Err(PluginError::Conflict);
+            }
+            db.with_db(|db| super::registry::check_permission_owner(db, &item.manifest.id, &item))?;
+            pkg.manifest = item.manifest.clone();
+            check_activation(&pkg, &grants, &ticket)?;
+            db.save_permissions(&item, &grants, true, ticket)?
+                .ok_or(PluginError::Storage)
+        })
+        .await
+    }
+
     pub async fn change(
         &self,
         id: String,
@@ -189,7 +229,8 @@ impl PluginManager {
                 // 兼容原先用 enable 保存权限的调用者。已核验过的原包改权只复查包和授权，
                 // 不等运行名额，不让插件用挂起任务或初始化失败阻止用户撤权。
                 if item.enabled && item.problem.is_none() && !item.needs_regrant {
-                    return blocking(move || db.save_permissions(&item, &grants, ticket)).await;
+                    return blocking(move || db.save_permissions(&item, &grants, false, ticket))
+                        .await;
                 }
                 if change == Change::Permissions {
                     return Err(PluginError::Conflict);
@@ -212,7 +253,7 @@ impl PluginManager {
         blocking(move || {
             ticket.check()?;
             if let Some(_slot) = slot {
-                let pkg = db.package(&id, &revision, change == Change::Rollback)?;
+                let pkg = db.load_package(&id, &revision, change == Change::Rollback, false)?;
                 check_activation(&pkg, &grants, &ticket)?;
             }
             db.publish(&id, Some(&revision), update, &grants, ticket)
@@ -263,6 +304,30 @@ impl PluginManager {
         input: String,
         request_id: String,
     ) -> Result<RunResult> {
+        let kind = if contribution_id.is_some() {
+            Kind::UI
+        } else {
+            Kind::MANUAL
+        };
+        let trace = self.diagnostics.start(&key.id, &key.revision, kind);
+        let peak = trace.peak.clone();
+        trace
+            .record(
+                self.execute_action(key, contribution_id, action, input, request_id, peak),
+                Outcome::Success,
+            )
+            .await
+    }
+
+    async fn execute_action(
+        &self,
+        key: Target,
+        contribution_id: Option<String>,
+        action: String,
+        input: String,
+        request_id: String,
+        peak: Peak,
+    ) -> Result<RunResult> {
         if input.len() > MAX_BUFFER_BYTES {
             return Err(PluginError::Limit("输入超过插件接口的最大缓冲区".into()));
         }
@@ -284,7 +349,7 @@ impl PluginManager {
         let lane = ticket.serialize().await?;
         if current.manifest.services.is_some() {
             // 允许操作间持久化的只有显式授权的存储。跨账号不能复用 WASM 内存。
-            let session = GuestSession::prepared(self, current, ticket, false, plan).await?;
+            let session = GuestSession::prepared(self, current, ticket, false, plan, peak).await?;
             let (output, memory_bytes) = session.manual(op, &input).await?;
             return Ok(RunResult {
                 output,
@@ -314,13 +379,19 @@ impl PluginManager {
                     if pkg.manifest != current.manifest || pkg.digest != current.digest {
                         return Err(PluginError::Conflict);
                     }
-                    Guest::load(&pkg.wasm, &pkg.manifest, &current.grants, &|| {
-                        ticket.cancelled()
-                    })?
+                    Guest::load(
+                        &pkg.wasm,
+                        &pkg.manifest,
+                        &current.grants,
+                        ticket.cancel_probe(),
+                    )?
                 }
             };
-            let output = guest.call(op, &input, &|| ticket.cancelled())?;
+            peak.sample(guest.memory_bytes());
+            let output = guest.call(op, &input, ticket.cancel_probe());
             let memory_bytes = guest.memory_bytes();
+            peak.sample(memory_bytes);
+            let output = output?;
             ticket.complete(slot, Idle::Manual(Box::new(guest)))?;
             Ok(RunResult {
                 output,
@@ -365,12 +436,12 @@ impl PluginManager {
 }
 
 /// 安装、重新授权与回退共用。纯界面包同样要校验设备和权限，只有声明了
-/// WASM 运行时才试启动，避免漏掉缺少模块或空模块的损坏包。
+/// 后端运行时才试启动，避免漏掉缺少模块或空模块的损坏包。
 fn check_activation(pkg: &Package, grants: &[String], ticket: &Ticket) -> Result<()> {
     pkg.manifest.check_grants(grants)?;
     ticket.check()?;
     if !pkg.manifest.is_ui_only() {
-        Guest::load(&pkg.wasm, &pkg.manifest, grants, &|| ticket.cancelled())?;
+        Guest::load(&pkg.wasm, &pkg.manifest, grants, ticket.cancel_probe())?;
     }
     Ok(())
 }

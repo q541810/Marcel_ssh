@@ -57,7 +57,25 @@ extension_keys!(ProviderKind {
     WebSearch => "webSearch",
     WebFetch => "webFetch",
     ImageGeneration => "imageGeneration",
+    ConversationTitle => "conversationTitle",
+    HistorySummary => "historySummary",
+    HistorySearch => "historySearch",
+    FilePreview => "filePreview",
+    FileEdit => "fileEdit",
+    FileTransfer => "fileTransfer",
+    ModelRouting => "modelRouting",
+    Notification => "notification",
+    TaskPolicy => "taskPolicy",
 });
+
+impl ProviderKind {
+    pub(in crate::plugins) fn needs_27(self) -> bool {
+        !matches!(
+            self,
+            Self::Memory | Self::WebSearch | Self::WebFetch | Self::ImageGeneration
+        )
+    }
+}
 
 extension_keys!(HookEvent {
     UserMessage => "userMessage",
@@ -69,12 +87,34 @@ extension_keys!(HookEvent {
     AgentMode => "agentMode",
     AgentContext => "agentContext",
     Workflow => "workflow",
+    PromptSections => "promptSections",
+    HistoryText => "historyText",
+    RequestTransform => "requestTransform",
+    ReplyTransform => "replyTransform",
+    ToolPlan => "toolPlan",
+    ToolResult => "toolResult",
+    AgentDriver => "agentDriver",
 });
 
 impl HookEvent {
+    pub(super) fn needs_27(self) -> bool {
+        !matches!(
+            self,
+            Self::UserMessage
+                | Self::BeforeModel
+                | Self::BeforeTool
+                | Self::AfterTool
+                | Self::TaskFinished
+                | Self::ConversationEnd
+                | Self::AgentMode
+                | Self::AgentContext
+                | Self::Workflow
+        )
+    }
+
     /// 影响模型行为的扩展必须由用户明确选入本轮对话组合。
     pub(crate) fn profile_only(self) -> bool {
-        matches!(self, Self::AgentMode | Self::AgentContext | Self::Workflow)
+        self.needs_27() || matches!(self, Self::AgentMode | Self::AgentContext | Self::Workflow)
     }
 }
 
@@ -172,9 +212,12 @@ impl Services {
         self.has_extension_entry() || !self.requires.is_empty() || !self.publishes.is_empty()
     }
 
-    /// 额度和自动化也可以单独运行，但它们不参与对话组合或 Agent 启动快照。
+    /// 额度、自动化与长任务可单独运行，不参与对话组合或 Agent 启动快照。
     pub(super) fn has_service_entry(&self) -> bool {
-        self.has_extension_entry() || !self.automations.is_empty() || self.quota_op.is_some()
+        self.has_extension_entry()
+            || !self.automations.is_empty()
+            || !self.jobs.is_empty()
+            || self.quota_op.is_some()
     }
 
     /// 消费能力和发布事件只能从已有入口发起，单独声明不能让空包变成可运行包。

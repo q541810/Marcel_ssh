@@ -10,6 +10,9 @@ use tokio::{sync::mpsc, time::timeout};
 #[path = "automation_sessions.rs"]
 mod automation_sessions;
 
+#[path = "catalog_sessions.rs"]
+mod catalog_sessions;
+
 const TOOL: &str = "tool:lookup";
 const HOOK: &str = "hook:userMessage";
 const MEMORY: &str = "provider:memory";

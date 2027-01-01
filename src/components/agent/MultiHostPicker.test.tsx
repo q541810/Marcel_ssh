@@ -3,6 +3,7 @@ import { describe, expect, it, vi, beforeEach, afterEach } from 'vitest';
 import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import type { SavedConnection } from '@/lib/types';
+import { MobileSurfaceVisible } from '@/mobile/ui/MobileSurfaceVisible';
 
 (globalThis as Record<string, unknown>).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -69,7 +70,7 @@ async function openPicker() {
   document.body.appendChild(container);
   root = createRoot(container);
   await act(async () => {
-    root.render(<MultiHostPicker />);
+    root.render(<MobileSurfaceVisible.Provider value><MultiHostPicker /></MobileSurfaceVisible.Provider>);
   });
   const trigger = Array.from(container.querySelectorAll('button')).find((b) =>
     (b.textContent ?? '').includes('生产机'),
@@ -100,6 +101,17 @@ afterEach(() => {
  * 这里把「当前机」和「可跨机目标」两种行都钉住。
  */
 describe('多机目标清单的隐私模式', () => {
+  it('替换工作区后立即收起目标清单，恢复工作区不重新打开旧弹窗', async () => {
+    await openPicker();
+    expect(document.body.textContent).toContain('deploy@db.internal:2222');
+    for (const visible of [false, true]) {
+      await act(async () => root.render(
+        <MobileSurfaceVisible.Provider value={visible}><MultiHostPicker /></MobileSurfaceVisible.Provider>,
+      ));
+      expect(document.body.textContent).not.toContain('deploy@db.internal:2222');
+    }
+  });
+
   it('关闭时显示真实地址', async () => {
     await openPicker();
 

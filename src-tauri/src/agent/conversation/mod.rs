@@ -6,6 +6,7 @@
 // - `model.rs`         数据形状（Conversation / 错误 / 跨设备同步快照等）
 // - `conversations.rs` 会话表 CRUD（列表、改名、置顶、模型与档位记忆、级联删除）
 // - `search.rs`        聊天历史检索、列表预览
+// - `plugin_search.rs` 只为本次用户搜索构建索引候选、校验范围及分页
 // - `messages.rs`      消息行存取（列清单唯一来源、活跃段与归档翻页、回合收尾状态）
 // - `paging.rs`        分页游标（界面首屏尾页、只读历史前后翻页、搜索命中附近窗口）
 // - `history.rs`       历史回读（agent 只读入口：窗口、概览、检索、锚点）
@@ -30,13 +31,14 @@ mod model;
 mod orphans;
 mod paging;
 mod plans;
+mod plugin_search;
 mod sync_bridge;
 mod recall;
 mod transcript;
 mod search;
 mod usage;
 
-pub use conversations::SubDispatch;
+pub use conversations::{SubDispatch, SubagentRole};
 pub use sync_bridge::ConversationHandle;
 pub use fork::{AnchorRef, ForkError, ForkOutcome};
 pub use history::{
@@ -62,6 +64,7 @@ use rusqlite::Connection;
 
 pub struct ConversationDb {
     conn: Mutex<Connection>,
+    searches: plugin_search::Searches,
     /// `has_readable_history` 的按会话缓存。这个问题每轮 LLM 请求前都要问一次
     /// （`tools_for_round` 的状态门控），不值得每次全行 LIKE 扫描。判据只在三个
     /// 写路径上翻转——压缩提交（单调翻真）、派发子对话（翻真）、删子对话（可回落）
@@ -453,6 +456,7 @@ impl ConversationDb {
 
         Ok(Self {
             conn: Mutex::new(conn),
+            searches: Default::default(),
             readable_history_cache: std::sync::Mutex::new(HashMap::new()),
         })
     }

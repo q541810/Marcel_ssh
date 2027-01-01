@@ -1,5 +1,6 @@
 import { Suspense, useId, useLayoutEffect, useRef, type KeyboardEvent } from 'react';
-import { ChevronLeft, PanelsTopLeft, Plus, Puzzle, X } from 'lucide-react';
+import { ChevronLeft, PanelsTopLeft, Plus, X } from 'lucide-react';
+import { PluginEntryIcon } from './PluginEntryIcon';
 import { emptyUiContext, uiToken } from '@/lib/pluginUiRegistry';
 import { MobileSurfaceVisible } from '@/mobile/ui/MobileSurfaceVisible';
 import { PluginPageContent } from './PluginSlot';
@@ -11,10 +12,11 @@ interface Props {
   workspace: Workspace;
   /** 手机没有常驻导航栏，在页签旁提供打开其它插件的入口。 */
   openWorkbench?: () => void;
+  panelTitle?: string;
 }
 
 /** 各页共用一条宿主标题栏。只把插件自己的页面交给渲染器，不能从来源页继承目标。 */
-export function PluginWorkspaceTabs({ workspace, openWorkbench }: Props) {
+export function PluginWorkspaceTabs({ workspace, openWorkbench, panelTitle }: Props) {
   const { tabs, selected, select, hide, close } = workspace;
   const mobile = !!openWorkbench;
   const active = selected && uiToken(selected);
@@ -50,16 +52,16 @@ export function PluginWorkspaceTabs({ workspace, openWorkbench }: Props) {
   if (!tabs.length) return null;
   return (
     <>
-      <div data-plugin-ui-inline role="group" aria-label="插件工作区"
+      <div data-plugin-ui-inline role="group" aria-label={panelTitle ?? '插件工作区'}
         className="flex shrink-0 items-center gap-1 border-b border-edge-subtle bg-surface px-2 py-1.5 text-meta text-fg"
         onKeyDown={stopPluginNavigationKey}>
-        <button type="button" aria-label="返回主界面" title="返回主界面，保留已打开的标签页"
+        {!panelTitle && <button type="button" aria-label="返回主界面" title="返回主界面，保留已打开的标签页"
           aria-pressed={!mobile ? !selected : undefined}
           className="hit-area pressable focus-ring flex h-8 shrink-0 items-center gap-1.5 rounded-lg px-2 text-fg-secondary hover:bg-fill-soft aria-pressed:bg-fill"
           onClick={hide}>
           {mobile ? <ChevronLeft size={20} aria-hidden /> : <><PanelsTopLeft size={15} aria-hidden />主界面</>}
-        </button>
-        <div ref={list} role="tablist" aria-label="工作区标签页"
+        </button>}
+        <div ref={list} role="tablist" aria-label={(panelTitle ?? '工作区') + '标签页'}
           className="flex min-w-0 flex-1 gap-1 overflow-x-auto overscroll-contain [scrollbar-width:none]">
           {tabs.map((entry, index) => {
             const token = uiToken(entry);
@@ -70,7 +72,7 @@ export function PluginWorkspaceTabs({ workspace, openWorkbench }: Props) {
                 aria-selected={active === token} tabIndex={active === token || (!active && index === 0) ? 0 : -1}
                 className="pressable focus-ring flex max-w-full shrink-0 items-center gap-1.5 rounded-lg px-2.5 py-1 text-left text-fg-secondary hover:bg-fill-soft aria-selected:bg-fill aria-selected:text-fg"
                 onClick={() => select(token)} onKeyDown={(event) => navigate(event, index)}>
-                <Puzzle size={14} className="shrink-0" aria-hidden />
+                <PluginEntryIcon entry={entry} size={14} className="shrink-0" />
                 <span className="min-w-0 max-w-48">
                   <bdi className="block truncate font-medium">{entry.contribution.label}</bdi>
                   <bdi className="block truncate text-caption text-fg-secondary">{entry.pluginName}</bdi>
@@ -90,6 +92,9 @@ export function PluginWorkspaceTabs({ workspace, openWorkbench }: Props) {
             onClick={() => close(uiToken(selected))}><X size={16} aria-hidden /></button>
         )}
       </div>
+      {panelTitle && !selected && (
+        <p role="status" className="p-4 text-meta text-fg-secondary">当前面板已失效，请选择其它标签页。</p>
+      )}
       {tabs.map((entry, index) => {
         const token = uiToken(entry);
         return (

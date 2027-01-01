@@ -14,7 +14,8 @@ use super::{
 use crate::agent::risk::Disposition;
 use crate::error::AppError;
 use crate::plugins::{
-    ExtensionCall, Installed, PluginError, PluginManager, ProviderBinding, ProviderKind,
+    ExtensionCall, ExtensionTarget, Installed, PluginError, PluginManager, ProviderBinding,
+    ProviderKind,
 };
 
 const UNAVAILABLE: &str = "已选的网页服务插件不可用，请在本机插件设置中重新选择或切回内置服务";
@@ -87,6 +88,13 @@ impl AgentTool for PluginWebTool {
 
     fn requires_approval_by_default(&self) -> bool {
         self.binding.plugin_id.is_some() || self.original.requires_approval_by_default()
+    }
+
+    fn plugin_extension(&self) -> Option<(&ExtensionTarget, ExtensionCall<'_>)> {
+        Some((
+            &self.access.as_ref()?.target,
+            ExtensionCall::Provider(self.binding.kind),
+        ))
     }
 
     fn approval_metadata(&self) -> Option<Value> {

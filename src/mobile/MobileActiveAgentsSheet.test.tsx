@@ -128,6 +128,7 @@ beforeEach(() => {
 
 afterEach(() => {
   act(() => root.unmount());
+  vi.unstubAllGlobals();
   container.remove();
   // MobileSheet 用 createPortal 挂到 body，卸载后清掉残留节点。
   document.body.innerHTML = '';
@@ -150,6 +151,53 @@ async function clickCardText(text: string) {
     el.click();
   });
 }
+
+describe('任务与作业中心（手机）· 插件排序', () => {
+  it('只传状态和主子任务标记，审批与交回仍可见，点击跳转原对话', async () => {
+    const invoke = vi.fn().mockResolvedValue({ provider: '按状态', order: [1, 0] });
+    vi.stubGlobal('__TAURI_INTERNALS__', { invoke });
+    mocks.tasks = {
+      a: localSubTask({
+        id: 'a', conversationId: 'private-main', parentTaskId: undefined,
+        status: 'waiting_approval', prompt: '批准请求',
+      }),
+      b: localSubTask({
+        id: 'b', conversationId: 'private-sub', status: 'awaiting_parent', prompt: '交回请求',
+      }),
+      c: localSubTask({ id: 'c', status: 'completed', prompt: '已完成不可见' }),
+    };
+    await render();
+    const calls = invoke.mock.calls.filter(([command]) => command === 'plugin_task_order');
+    expect(calls).toHaveLength(1);
+    expect(calls[0][1]).toEqual({
+      requestId: expect.any(String),
+      view: { tab: 'agents', items: [
+        { status: 'waiting_approval', subtask: false },
+        { status: 'awaiting_parent', subtask: true },
+      ] },
+    });
+    expect(document.body.textContent).toMatch(/恢复默认顺序.*已交回.*交回请求.*待审批.*批准请求/);
+    expect(document.body.textContent).not.toContain('已完成不可见');
+    await clickCardText('交回请求');
+    expect(mocks.switchConversation).toHaveBeenCalledWith('private-sub');
+  });
+
+  it('收起不再发任务状态，重新打开只提交入口指定的作业页', async () => {
+    const invoke = vi.fn().mockResolvedValue(null);
+    vi.stubGlobal('__TAURI_INTERNALS__', { invoke });
+    mocks.tasks = { a: localSubTask(), b: localSubTask({ id: 'b' }) };
+    mocks.jobs = { a: jobInfo(), b: jobInfo({ jobId: 'b' }) };
+    await render();
+    await act(async () => root.render(<MobileActiveAgentsSheet open={false} onClose={() => {}} />));
+    mocks.tasks = { ...mocks.tasks, c: localSubTask({ id: 'c' }) };
+    await act(async () => root.render(<MobileActiveAgentsSheet open={false} onClose={() => {}} />));
+    await render('jobs');
+    const views = invoke.mock.calls.filter(([command]) => command === 'plugin_task_order')
+      .map(([, args]) => args.view.tab);
+    expect(views).toEqual(['agents', 'jobs']);
+    expect(document.body.textContent).not.toContain('排序');
+  });
+});
 
 describe('任务与作业中心 · 本机子任务的会话标签', () => {
   it('本机子任务显示「本机」，不再反查成「自动连接的目标机」', async () => {

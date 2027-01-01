@@ -27,6 +27,17 @@ import {
 } from '@/lib/toolCatalog';
 
 describe('toolPreview', () => {
+  it('插件能力查询区分本机支持与本轮可用，沿用内置工具审批', () => {
+    const name = 'plugin_capabilities';
+    expect(toolDisplayName(name).display).toBe('查询插件能力');
+    expect(toolPreview(name, {})).toBe('本机支持');
+    expect(toolPreview(name, { section: 'active' })).toBe('本轮可用');
+    expect(toolPreview(name, { section: 'ui' })).toBe('界面位置和操作');
+    expect(toolPreview(name, { section: 'all' })).toBe('本机支持和本轮可用');
+    expect(toolPreview(name, { section: '无效输入' })).toBe('');
+    expect(isPluginTool(name)).toBe(false);
+  });
+
   it.each([
     ['upload_file', '上传文件', 'upload'],
     ['download_file', '下载文件', 'download'],
@@ -613,6 +624,7 @@ describe('已登记的消费方不再自带工具名判定（白名单制，见�
    */
   const BACKEND_BUILTIN_TOOLS = [
     'connection_info',
+    'plugin_capabilities',
     // 子 agent 把情况交回主 agent：以交回收尾这一轮（只在子 agent 的工具集里）
     'hand_back',
     // 任务做完后的小建议卡片

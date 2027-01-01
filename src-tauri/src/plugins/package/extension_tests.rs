@@ -25,6 +25,93 @@ fn read(json: &Value) -> Result<Manifest> {
 }
 
 #[test]
+fn api_27_rejects_old_hosts_even_with_wide_version_ranges_and_optional_grants() {
+    let mut features = vec![(CATALOG_PUBLISH.to_string(), json!({"catalog":{"op":6}}))];
+    features.extend(
+        HookEvent::ALL
+            .into_iter()
+            .filter(|e| e.needs_27())
+            .map(|e| {
+                (
+                    format!("hook:{}", e.as_str()),
+                    json!({"hooks":[{"event":e,"op":2}]}),
+                )
+            }),
+    );
+    features.extend(
+        ProviderKind::ALL
+            .into_iter()
+            .filter(|p| p.needs_27())
+            .map(|p| {
+                (
+                    format!("provider:{}", p.as_str()),
+                    json!({"providers":[{"kind":p,"op":2}]}),
+                )
+            }),
+    );
+    for (permission, services) in features {
+        let mut value = bundle();
+        value["api"] = json!("^2");
+        value["services"] = services;
+        value["permissions"] = json!({"required":[],"optional":[permission]});
+        let mut m = read(&value).unwrap();
+        m.check_grants(std::slice::from_ref(&permission)).unwrap();
+        m.platforms = vec!["android".into(), "windows".into()];
+        let releases = [Release {
+            manifest: &m,
+            withdrawn: false,
+        }];
+        for platform in ["android", "windows"] {
+            let device = Device {
+                platform,
+                ..Device::CURRENT
+            };
+            assert_eq!(
+                device.select_compatible(&m.id, &releases, None),
+                Some(0),
+                "{permission}"
+            );
+            assert_eq!(
+                Device {
+                    api: "2.6.99",
+                    ..device
+                }
+                .select_compatible(&m.id, &releases, None),
+                None,
+                "{permission}"
+            );
+        }
+        let mut legacy = manifest();
+        legacy.permissions.optional.push(permission.clone());
+        legacy.check().unwrap();
+        assert!(legacy.check_grants(&[permission]).is_err());
+    }
+}
+
+#[test]
+fn catalog_cannot_turn_reserved_permissions_into_implicit_grants() {
+    let mut m = manifest();
+    m.services = Some(Services {
+        catalog: Some(CatalogSpec {
+            op: 2,
+            models: false,
+        }),
+        ..Default::default()
+    });
+    m.permissions.optional = vec![CATALOG_PUBLISH.into(), FILES_READ.into()];
+    m.check().unwrap();
+    assert!(m.check_grants(&[FILES_READ.into()]).is_err());
+    let contribution =
+        Contributions::parse(json!({"tools":bundle()["services"]["tools"]})).unwrap();
+    assert!(contribution.merge(m.clone()).is_err());
+    m.permissions.optional.pop();
+    let merged = contribution.merge(m).unwrap();
+    merged
+        .check_grants(&[CATALOG_PUBLISH.into(), "tool:lookup".into()])
+        .unwrap();
+}
+
+#[test]
 fn profile_controls_require_26_even_with_a_broad_version_range() {
     for event in HookEvent::ALL
         .into_iter()

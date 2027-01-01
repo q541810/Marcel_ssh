@@ -9,6 +9,7 @@ import { emptyRegistry } from '@/lib/llmRegistry';
 import { publishPluginList } from '@/lib/localPlugins';
 import type { UiContribution, UiRegistration } from '@/lib/pluginUi';
 import { draftKeyFor, resetAgentDrafts, useAgentDraftStore } from '@/stores/agentDraftStore';
+import { AgentPluginScope } from '../AgentPluginScope';
 import { AgentComposer } from './AgentComposer';
 
 vi.mock('@tauri-apps/api/core', async (importOriginal) => ({
@@ -18,50 +19,58 @@ vi.mock('@tauri-apps/api/core', async (importOriginal) => ({
 vi.mock('@tauri-apps/api/event', () => ({ listen: vi.fn(async () => vi.fn()) }));
 
 const send = vi.fn();
+const stop = vi.fn();
+const cancelCompaction = vi.fn();
 const onKeyDown = vi.fn();
 const setModel = vi.fn(async () => {});
 let host: HTMLDivElement;
 let root: Root;
 
-function Composer() {
+function Composer({ running = true, compacting = false }: { running?: boolean; compacting?: boolean }) {
   const attachments = useAgentAttachments({
     conversationId: 'private-chat', sessionId: 'private-session', canInteract: true, visionEnabled: false,
   });
+  const inputRef = useRef<HTMLTextAreaElement>(null);
   return (
-    <AgentComposer
-      attachments={attachments}
-      activeConversation={null}
-      activeConversationId="private-chat"
-      activeSessionStatus="connected"
-      canInteract
-      commandMenuOpen={false}
-      commandMenuRef={useRef(null)}
-      inputRef={useRef(null)}
-      isCompacting={false}
-      isRunning
-      isStopping={false}
-      mode="agent"
-      onCancelCompaction={vi.fn()}
-      onCompact={vi.fn()}
-      onFork={vi.fn()}
-      onInsert={vi.fn()}
-      onKeyDown={onKeyDown}
-      onPickSkill={vi.fn()}
-      onSend={send}
-      onStop={vi.fn()}
-      registry={{
-        ...emptyRegistry(),
-        channels: [{ id: 'local', name: '本地', baseUrl: '', enabled: true }],
-        models: [
-          { id: 'one', channelId: 'local', modelName: 'private-model', displayName: '原模型' },
-          { id: 'two', channelId: 'local', modelName: '另一个模型' },
-        ],
-      }}
-      setConversationEffort={vi.fn()}
-      setConversationModel={setModel}
-      setInput={attachments.setText}
-      setMode={vi.fn()}
-    />
+    <AgentPluginScope session={{
+      id: 'private-session', connectionId: 'private-server', configId: 'private-host',
+      status: 'connected', createdAt: '2026-12-31T09:00:00Z', connectionEpoch: 1,
+    }} enabled attachments={attachments} inputRef={inputRef} userJustSentRef={useRef(false)}>
+      <AgentComposer
+        attachments={attachments}
+        activeConversation={null}
+        activeConversationId="private-chat"
+        activeSessionStatus="connected"
+        canInteract
+        commandMenuOpen={false}
+        commandMenuRef={useRef(null)}
+        inputRef={inputRef}
+        isCompacting={compacting}
+        isRunning={running}
+        isStopping={false}
+        mode="agent"
+        onCancelCompaction={cancelCompaction}
+        onCompact={vi.fn()}
+        onFork={vi.fn()}
+        onInsert={vi.fn()}
+        onKeyDown={onKeyDown}
+        onPickSkill={vi.fn()}
+        onSend={send}
+        onStop={stop}
+        registry={{
+          ...emptyRegistry(),
+          channels: [{ id: 'local', name: '本地', baseUrl: '', enabled: true }],
+          models: [
+            { id: 'one', channelId: 'local', modelName: 'private-model', displayName: '原模型' },
+            { id: 'two', channelId: 'local', modelName: '另一个模型' },
+          ],
+        }}
+        setConversationEffort={vi.fn()}
+        setConversationModel={setModel}
+        setInput={attachments.setText}
+        setMode={vi.fn()}
+      />
+    </AgentPluginScope>
   );
 }
 
@@ -82,6 +91,86 @@ afterEach(() => {
   host.remove();
   resetAgentDrafts();
   vi.unstubAllGlobals();
+});
+
+it('插件可重排真实编辑器和模型工具，表单拿不到草稿，替换、包裹与撤权不重建编辑器', async () => {
+  const entry = registration({
+    id: 'composer', slot: 'agent.composer', label: '紧凑输入', mode: 'replace',
+    inline: { kind: 'stack', children: [
+      { kind: 'native', id: 'tools' },
+      { kind: 'button', label: '操作', action: 'convert' },
+      { kind: 'native', id: 'editor' },
+    ] },
+  });
+  let entries = [entry];
+  vi.mocked(invoke).mockImplementation(async (cmd) => {
+    if (cmd === 'plugin_ui_list') return entries;
+    if (cmd === 'plugin_ui_run') return { output: '完成', elapsedMs: 3, memoryBytes: 0 };
+    throw new Error(`未预期的命令 ${cmd}`);
+  });
+  const draw = async (running = true, compacting = false) => {
+    await act(async () => root.render(
+      <PluginUiProvider mobile={false}><Composer running={running} compacting={compacting} /></PluginUiProvider>,
+    ));
+  };
+  await draw();
+  const button = (label: string) => host.querySelector<HTMLButtonElement>(`[aria-label="${label}"]`);
+  const draft = () => host.querySelector<HTMLTextAreaElement>('textarea:not([aria-hidden])');
+  const toggle = () => host.querySelector<HTMLButtonElement>('[data-plugin-layout-toggle]')!;
+  const picker = button('模型设置：原模型')!;
+  const editor = draft()!;
+  expect(picker.compareDocumentPosition(editor) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+  act(() => useAgentDraftStore.getState().setText(draftKeyFor('private-chat', null), 'private-draft'));
+  editor.setSelectionRange(1, 4);
+  await act(async () => [...host.querySelectorAll('button')].find((b) => b.textContent === '操作')!.click());
+  expect(invoke).toHaveBeenCalledWith('plugin_ui_run', expect.objectContaining({
+    contributionId: 'composer', input: JSON.stringify({ context: {}, values: {} }),
+  }));
+  expect(JSON.stringify(vi.mocked(invoke).mock.calls)).not.toContain('private-');
+  expect(button('停止')!.closest('[data-plugin-ui-inline]')).toBeNull();
+  act(() => button('加入队列')!.click());
+  expect(send).toHaveBeenCalledOnce();
+  await act(async () => toggle().click());
+  expect(draft()).toBe(editor);
+  expect(editor.compareDocumentPosition(picker) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+  expect(editor.selectionStart).toBe(1);
+  expect(editor.selectionEnd).toBe(4);
+  await act(async () => toggle().click());
+  entries = [{ ...entry, revision: 'replace-all', contribution: {
+    ...entry.contribution, inline: { kind: 'text', text: '自定义表单' },
+  } }];
+  await act(async () => publishPluginList([]));
+  expect(host.textContent).toContain('自定义表单');
+  expect(draft()).toBeNull();
+  expect(button('加入队列')).toBeNull();
+  act(() => button('停止')!.click());
+  expect(stop).toHaveBeenCalledOnce();
+  await draw(false);
+  expect(button('发送')).toBeNull();
+  await draw(false, true);
+  act(() => button('取消压缩')!.click());
+  expect(cancelCompaction).toHaveBeenCalledOnce();
+  await draw();
+  entries = [{ ...entry, revision: 'wrap', contribution: {
+    ...entry.contribution, mode: 'wrap', inline: { kind: 'stack', children: [
+      { kind: 'content' }, { kind: 'text', text: '补充表单' },
+    ] },
+  } }];
+  await act(async () => publishPluginList([]));
+  expect(host.textContent).toContain('补充表单');
+  expect(draft()).toBe(editor);
+  expect(host.querySelectorAll('[aria-label="停止"]')).toHaveLength(1);
+  expect(button('停止')!.closest('[data-plugin-ui-inline]')).toBeNull();
+  editor.focus();
+  editor.setSelectionRange(3, 6);
+  entries = [];
+  await act(async () => publishPluginList([]));
+  expect(toggle()).toBeNull();
+  expect(draft()).toBe(editor);
+  expect(document.activeElement).toBe(editor);
+  expect(editor.value).toBe('private-draft');
+  expect([editor.selectionStart, editor.selectionEnd]).toEqual([3, 6]);
+  expect(button('模型设置：原模型')).toBe(picker);
 });
 
 it('输入工具只拿到自己的表单。替换名称保留模型选择，撤销插件保留草稿和原生排队', async () => {

@@ -1,14 +1,17 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { FileUp, RotateCw } from 'lucide-react';
 import { usePluginEntries } from '@/components/plugins/pluginUiRuntime';
+import { PluginEntryIcon } from '@/components/plugins/PluginEntryIcon';
 import { PluginSlot } from '@/components/plugins/PluginSlot';
 import Button from '@/components/ui/Button';
 import { getErrorMessage } from '@/lib/errors';
+import { CATALOG_PUBLISH } from '@/lib/pluginCatalog';
 import { pluginPlatform } from '@/lib/pluginUi';
 import {
   activePluginAccount,
   automationPermission,
   canConfigureServices,
+  canProvide,
   choosePlugin,
   hookPermission,
   inspectPlugin,
@@ -32,6 +35,7 @@ import { Card, SettingItem } from './helpers';
 import { PluginDialog, type PluginControls, type PluginView } from './PluginDialog';
 import { PluginExchangePicker } from './PluginExchangePicker';
 import { PluginProviderPicker } from './PluginProviderPicker';
+import { PluginLayoutPreference } from './PluginLayoutPreference';
 import { pluginUiPermissions } from './pluginUiPermissions';
 import { usePluginExchange } from './usePluginExchange';
 import { usePluginRequest } from './usePluginRequest';
@@ -152,11 +156,11 @@ export function PluginSection({ desktop = false, active = true, keepAlive = fals
     setNotice('');
     setRefresh((n) => n + 1);
   };
-  const onConflict = (message: string) => {
+  const onConflict = useCallback((message: string) => {
     setOpen(false);
     setError(message);
     setRefresh((n) => n + 1);
-  };
+  }, []);
   const exchange = usePluginExchange(plugins, active && !loading, onConflict, withSummary);
   const modelOptions = useMemo(() => modelPluginOptions(plugins), [plugins]);
   const locked = loading || picking || open || inspect.busy || exchange.busy;
@@ -188,6 +192,7 @@ export function PluginSection({ desktop = false, active = true, keepAlive = fals
   const description = '支持 .marcel-plugin 和 .zip 文件，插件和授权仅保存在此设备。';
   const items = (
     <>
+      <PluginLayoutPreference desktop={desktop} />
       {(loading || error || notice || hasUnreadableKey) && (
         <div className="flex items-center justify-between gap-3 py-3 text-meta">
           {error ? (
@@ -233,6 +238,7 @@ export function PluginSection({ desktop = false, active = true, keepAlive = fals
             disabled={!active || locked}
             onClick={page.open}
           >
+              {page.contribution.icon && <PluginEntryIcon entry={page} size={14} />}
             打开
           </Button>
         );
@@ -265,6 +271,7 @@ export function PluginSection({ desktop = false, active = true, keepAlive = fals
         const profileHooks = manifest.services?.hooks?.filter(({ event }) => event in profileHookLabels);
         const automations = manifest.services?.automations;
         const providers = manifest.services?.providers;
+        const grantedProviders = providers?.filter(({ kind }) => canProvide(plugin, kind)) ?? [];
         const modelCount = (manifest.services?.modelProviders?.length ?? 0) + Number(!!manifest.modelProvider);
         const availableModels = modelCount ? modelOptions.filter(({ pluginId }) => pluginId === manifest.id).length : 0;
         const ready = enabled && !problem && !plugin.needsRegrant;
@@ -287,6 +294,13 @@ export function PluginSection({ desktop = false, active = true, keepAlive = fals
                   : incomplete ? '待配置' : '已启用'} · <bdi>{manifest.id}</bdi>
               </p>
               {problem && <p className="mt-1 text-meta text-red-500">{problem}</p>}
+              {ready && manifest.services?.catalog && (
+                <p className="mt-1 text-meta text-fg-secondary">
+                  动态能力 · {plugin.grants.includes(CATALOG_PUBLISH)
+                    ? plugin.hasCatalog ? '本机已添加，可在「管理」中刷新或清除。' : '可在「管理」中刷新能力。'
+                    : '可在「管理」中授权。'}
+                </p>
+              )}
               {!!ui.length && (
                 <p className="mt-1 text-meta text-fg-secondary">
                   界面扩展 · 本机已授权 {uiCount}/{ui.length}
@@ -314,9 +328,12 @@ export function PluginSection({ desktop = false, active = true, keepAlive = fals
                   {authorized && '，可在「管理」中查看触发条件。'}
                 </p>
               )}
-              {!!providers?.length && (
+              {ready && !!providers?.length && (
                 <p className="mt-1 text-meta text-fg-secondary">
-                  可在下方「服务提供方」中管理{providers.map(({ kind }) => providerLabels[kind]).join('、')}。
+                  {!!grantedProviders.length && (
+                    <>可在下方「服务提供方」中管理{grantedProviders.map(({ kind }) => providerLabels[kind]).join('、')}。</>
+                  )}
+                  {grantedProviders.length < providers.length && '可在「管理」中授权所需服务。'}
                 </p>
               )}
               {issue ? (
@@ -367,6 +384,15 @@ export function PluginSection({ desktop = false, active = true, keepAlive = fals
                 className="hit-area"
                 size={size}
                 disabled={locked}
+                onClick={() => show({ kind: 'runtime', plugin: original, incomplete })}
+              >
+                {ready && manifest.services?.jobs?.length ? '任务与诊断' : '运行诊断'}
+              </Button>
+              <Button
+                variant="secondary"
+                className="hit-area"
+                size={size}
+                disabled={locked}
                 onClick={() => show({ kind: 'manage', plugin: original })}
               >
                 {plugin.needsRegrant ? '重新授权' : !enabled && !problem ? '启用与管理' : '管理'}
@@ -407,7 +433,8 @@ export function PluginSection({ desktop = false, active = true, keepAlive = fals
             keywords={['本机插件', 'WASM', 'WebAssembly', 'plugin', '授权', '回退', '试运行', '模型插件', '模型密钥', '插件设置', '插件账号', '界面扩展', '插件页面', 'OAuth',
               'Agent 工具', '服务提供方', '生图', '自动运行', 'Hooks', '插件协作', '插件依赖', '订阅事件', '应用操作',
               '插件组合', '自定义模式', '上下文与历史压缩', '任务流程', '本机自动化', '定时任务', '查询额度',
-              ...Object.values(providerLabels)]}
+              '长任务', '任务与诊断', '运行诊断', '运行记录', '峰值内存', '本机能力', '热重载', 'JavaScript',
+              '动态能力', '刷新能力', '清除动态能力', ...Object.values(providerLabels)]}
             density="compact"
           >
             {importButton}
@@ -430,6 +457,7 @@ export function PluginSection({ desktop = false, active = true, keepAlive = fals
           Picker={Picker}
           platform={platform}
           keepAlive={keepAlive}
+          onReplace={(path, preview) => show({ kind: 'install', path, preview })}
           view={session.view.kind === 'install' ? session.view : {
             ...session.view, plugin: withSummary(session.view.plugin),
           }}
