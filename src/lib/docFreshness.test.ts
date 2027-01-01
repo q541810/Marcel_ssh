@@ -25,6 +25,18 @@ const DOCS = import.meta.glob(
 
 const STALE_PHRASES: { pattern: RegExp; current: string }[] = [
   {
+    pattern: /插件接口 2\.7\.0\*\*|本文开头列出的新增能力请填写 `\^2\.7`|路由不可改写地址、方法、请求头|结果只接受普通文本 `text` 和文件句柄列表/,
+    current: '接口 2.8 可按声明填写路由参数和元数据头。工具可在授权范围内交付会话卡片或声明共享的公开正文。',
+  },
+  {
+    pattern: /同一事件按插件 ID 升序处理|按插件 ID 升序检查|按插件标识顺序处理|同一阶段按插件 ID|下文新增的七项控制事件要求|同一步的 `workflow` 和 `agentDriver` 合计也只能有一个非空决定/,
+    current: '插件组合可调整同一事件的处理顺序。workflow、agentDriver 和 agentTeam 不能在同一步提出多个决定。',
+  },
+  {
+    pattern: /只有消息、工具和文件位置支持按|只在 `agent\.message\.body`、`agent\.tool\.body` 的 `inline` 中|成功的 `render_html` 和有宿主附件的插件结果保留在折叠外/,
+    current: '接口 2.8 的 agent.card 需要 key，支持原位展示。工具交付的会话卡片与宿主附件一样保留在折叠外。',
+  },
+  {
     pattern: /插件接口 2\.6\.0\*\*|两种包的清单都包含界面源码|仅供 WASM 包点击运行已声明的手动操作|要用 `data-action` 调用手动操作，需要 WASM 包|手机同时最多使用两个 WASM 运行名额|仅 WASM 包必填|WASM 包中的按钮可以调用本插件声明的手动操作/,
     current: '接口 2.7 的 JavaScript 和 WASM 模块可使用相同的手动操作和服务协议，两种运行时共用设备名额。',
   },

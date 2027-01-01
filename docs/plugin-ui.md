@@ -79,6 +79,7 @@
 | 模型选择器名称 | `agent.model.label` | 包裹或替换 | `model` 显示名 |
 | 用户或助手消息 | `agent.message.after`、`agent.message.body` | 在末尾添加，或包裹、替换正文 | `role` |
 | 工具卡 | `agent.tool.after`、`agent.tool.body` | 在卡片后添加，或包裹、替换成功结果的正文 | `tool` |
+| [插件会话卡片](#插件会话卡片) | `agent.card` | 包裹或替换本插件工具交付的卡片正文，`key` 必填。需 2.8 | `cardType`、可选的 `cardRef` |
 | 终端工具栏 | `terminal.toolbar` | 添加 | 无 |
 | 终端标签栏、操作菜单 | `terminal.tab`、`terminal.menu` | 打开页面 | 无 |
 | 文件菜单、预览 | `files.menu`、`files.preview` | 从菜单打开页面，或包裹、替换预览 | `extension`、`isDirectory`、可用时的 `size` 字节数 |
@@ -93,7 +94,7 @@
 | 状态栏 | `app.status` | 添加 | 无 |
 | 其他插件留出的子位置 | `plugin:<插件标识>:<子位置标识>` | 添加 | 无 |
 
-只有消息、工具和文件位置支持按 `key` 精确匹配。省略时匹配该位置的所有类型。
+消息、工具和文件位置可以用 `key` 精确匹配，省略时匹配该位置的所有类型。会话卡片必须填写本插件声明的卡片类型。
 
 - 消息填 `user` 或 `assistant`。工具填实际工具名，如 `web_search`。插件工具用稳定标识 `plugin:<插件标识>:<工具标识>`，不用猜宿主生成的名称。
 - 文件填不带点的小写扩展名，如 `zip`，目录填 `folder`。图片预览位置是图片画布，其他文件或目录使用单项操作菜单中的信息卡。不会因此读入文件或接管编辑器。
@@ -171,12 +172,14 @@
 | `input` | `id`、`label`，可选 `placeholder`、`initial` 字符串和 `multiline` 布尔值。初值默认空文本 |
 | `toggle` | `id`、`label`，可选布尔值 `initial`，默认关闭 |
 | `select` | `id`、`label`、`options` 非空单行字符串数组，选项不重复。`initial` 须在选项中，默认首项 |
-| `button` | `label`、`action` 和可选的 `input` 文本。点击运行 WASM 或 JavaScript 包中已声明的手动操作 |
+| `button` | `label`、`action` 和可选的 `input` 文本。点击运行 WASM 或 JavaScript 包中已声明的手动操作。从 2.8 起可用 `publish` 让其他入口显示结果 |
+| `reset` | `label`。把本表单恢复到默认值，清空本地结果和提示，保留已发布的结果。需 2.8 |
+| `list`、`table`、`tree`、`chart` | 列表、表格、折叠树和图表。可显示固定数据、操作结果、同一插件的共享结果或原位置上的数组，见[展示数据和联动](#展示数据和联动)。需 2.8 |
 | `host` | `label`、`operation`，可选 `input` 和 `field`。用户点击后由 Marcel 处理，[操作列表](#宿主操作按钮)适用于各类插件 |
 | `state` | `signal` 指定要[实时显示的状态](#实时显示状态)，需 2.7 |
 | `native` | `id` 选择[对话布局](#调整主界面和对话布局)中要保留的宿主控件，需 2.7 |
 | `open` | `label`，仅用于 `inline`，点击打开本入口的页面 |
-| `output` | 显示最近一次操作返回的文本。省略时，宿主在这棵控件树末尾附上非空结果 |
+| `output` | 显示最近一次操作返回的文本。未放置 `output` 和显示本表单操作结果的数据控件时，宿主在这棵控件树末尾附上非空结果 |
 | `progress` | `label` 和字符串 `value`，按 0 到 100 的百分比显示，如 `"{{result.percent}}"` |
 | `content`、`source` | 分别显示包裹的原组件、宿主本地展示的正文或字段 |
 | `slot` | `id` 为本树内唯一的子位置标识，供其他插件添加内容 |
@@ -190,6 +193,41 @@
 - 省略 `button.input` 时，传入包含位置数据和表单值的 JSON **字符串**，例如 `{"context":{},"values":{"size":"100"}}`。填 `""` 则传空字符串。自定义模板按文本替换，不会自动为字符串加 JSON 转义。声明了 `services` 时，这段字符串仍放在[多步操作](plugin-api.md#多步操作)首轮的 `input` 里。
 
 表单输入修改后，宿主会标明当前显示的是上次的结果。操作失败或取消时保留上次成功结果，方便核对。对话中滚动离开正在运行的插件行不会取消操作。表单和结果按消息和插件修订临时保留在当前视图，缓存容量有限，离开视图或换包后不保证恢复。
+
+### 展示数据和联动
+
+在 `api: "^2.8"` 的包中给数据控件填写 `label`，再选择数据来源。
+
+- 给 `data` 填固定数组。纯界面插件也能用。此时不填写 `path` 或 `channel`。
+- 省略 `data`、`channel` 和 `from` 时，读取本表单最近一次成功的 JSON 操作结果。结果本身可以是数组，也可以用 `path` 指定数组所在的字段，例如 `"/items"`。路径遵循 JSON Pointer，`~0` 表示 `~`，`~1` 表示 `/`。
+- 填写 `channel` 时，改为显示本机同一插件、同一修订的手动按钮用 `publish` 发布的结果。仍可用 `path` 取数组。共享结果只供原生控件显示，不进入模板、脚本、表单值或子插件。频道按插件隔离，不能读取其他插件的同名频道。
+- 只在 `agent.message.body`、`agent.tool.body`、`agent.card` 的 `inline` 中，可用 `from: "source"` 从原内容选择数组。例如 `{"kind":"chart","label":"延迟","variant":"line","from":"source","path":"/fields/latency"}`。宿主就地绘制，原文不进入模板、按钮参数或共享结果。此时不可填写 `data`、`channel`、`field` 或 `selectKey`。找不到数组或无法解析 JSON 时保留原内容。
+
+| 控件 | 数组中的每一项 | 操作 |
+| --- | --- | --- |
+| `list` | 字符串或带 `label` 的对象，可加 `detail`、`value` | 可用 `field` 指向本表单的文本输入框。点 **填入** 写入该项的 `value`，省略时写入名称 |
+| `tree` | 同列表，对象还可嵌套 `children` 数组 | 点有子项的行展开，再点收起。可用 `field` |
+| `table` | 对象。另在控件上声明非空 `columns` 数组。每列用 `key` 选一个不重复的字段，用 `label` 写列名 | 要回填时同时设置 `field` 和 `selectKey`，后者须为已显示的列 |
+| `chart` | 数字或 `{"label":"上午","value":12}` 这样的数据点 | 在控件上选 `variant: "line"` 或 `"bar"`。密集数据按段保留峰谷，展开 **查看数据** 可逐页核对所有读数 |
+
+例如，下面的页面让用户刷新设备列表和负载曲线。手动操作 `refresh` 返回 `{"devices":[{"name":"节点 A"}],"load":[12,30,18]}` 的 JSON 文本。点 **填入** 只修改输入框，提交仍需另点操作按钮。
+
+```json
+{
+  "kind":"stack",
+  "children":[
+    {"kind":"input","id":"target","label":"设备"},
+    {"kind":"button","label":"刷新","action":"refresh","publish":"metrics"},
+    {"kind":"table","label":"设备列表","path":"/devices","columns":[{"key":"name","label":"名称"}],"field":"target","selectKey":"name"},
+    {"kind":"chart","label":"负载","path":"/load","variant":"line"},
+    {"kind":"reset","label":"重置"}
+  ]
+}
+```
+
+在同一插件的另一个入口放上 `{"kind":"chart","label":"负载","channel":"metrics","path":"/load","variant":"line"}`，成功刷新时两处一起更新。状态栏等单行位置先显示摘要，点按后电脑弹窗、手机底部抽屉展示详情。没有自动请求。失败或取消保留上一份成功结果。频道仅临时保存在内存，入口授权变化、换包、退出或缓存回收后可能清空。
+
+同一棵控件树含会话、终端或文件操作时不能使用 `publish`，避免把用户只授权本表单读取的内容转交其他入口。通知、菜单和打开本插件页面仍可与发布按钮放在一起。订阅频道的控件不能使用 `field`。需要跨插件协作时请用[插件间调用](plugin-composition.md#调用服务)。
 
 ## 实时显示状态
 
@@ -331,9 +369,51 @@
 
 ## 就地展示结果字段
 
-只在 `agent.message.body`、`agent.tool.body` 的 `inline` 中，可用 `{"kind":"source","path":"/details/count","format":"badge"}` 显示 JSON 正文里的计数。`path` 用 JSON Pointer，`~0` 代表 `~`，`~1` 代表 `/`。省略或留空取全文，字段取不到时保留原内容。`format` 可选 `text`、`code` 或 `badge`。`source` 只在原位置展示内容，不能将它插进模板或按钮参数，也不会交给脚本、WASM 和子位置。要将某条普通消息正文填入表单，须另行使用 `chat.read`，由用户确认。工具输出没有这个操作。
+在 `agent.message.body`、`agent.tool.body` 和 `agent.card` 的 `inline` 中，可用 `{"kind":"source","path":"/details/count","format":"badge"}` 显示 JSON 正文里的计数。`path` 用 JSON Pointer，`~0` 代表 `~`，`~1` 代表 `/`。省略或留空取全文，字段取不到时保留原内容。`format` 可选 `text`、`code` 或 `badge`。`source` 只在原位置展示内容，不能将它插进模板或按钮参数，也不会交给脚本、WASM 和子位置。要将某条普通消息正文填入表单，须另行使用 `chat.read`，由用户确认。工具输出没有这个操作。
 
 例如[文本计数](../examples/plugins/text-meter-go/manifest.in.json)将 `key` 写成 `plugin:example.studio-rust:text-stats`。授权它的字词统计卡片后，展开[离线小工坊](../examples/plugins/studio-rust/README.md)的成功统计结果，即可看到新排版。点 **查看原内容** 可以核对原结果。
+
+### 插件会话卡片
+
+从 2.8 起，本插件的 [Agent 工具](plugin-api.md#声明工具)可以在结果中附一张卡片。桌面和手机都会将它留在折叠的工具步骤外。重新打开或分叉对话仍能看到当时的报告，打开历史不会重新执行工具。
+
+例如，已有工具的插件可在 `ui` 数组加入以下入口，声明并取得 `ui:report` 权限，另在 `actions` 中声明 `refresh`。只希望显示报告时可省略按钮和手动操作。
+
+```json
+{
+  "id": "report", "slot": "agent.card", "key": "weekly", "label": "每周巡检",
+  "mode": "replace",
+  "inline": {
+    "kind": "stack",
+    "children": [
+      {"kind":"source","path":"/fields/status","format":"badge"},
+      {"kind":"chart","label":"每日延迟（毫秒）","variant":"line","from":"source","path":"/fields/latency"},
+      {"kind":"button","label":"再检查","action":"refresh","input":"{{context.cardRef}}"}
+    ]
+  }
+}
+```
+
+工具的最后一步可以这样返回。
+
+```json
+{
+  "result": {
+    "text": "巡检完成，服务正常。",
+    "card": {
+      "type": "weekly", "ref": "week-3", "title": "第三周巡检",
+      "text": "服务正常，最近三天的延迟为 32、25、28 毫秒。",
+      "fields": {"status":"正常","latency":[32,25,28]}
+    }
+  }
+}
+```
+
+- 外层 `text` 是工具正文。卡片可和工具附件一同交付，卡片本身不发给模型，也不会自动分享给结果处理插件。只返回卡片且没有工具正文或文件时，宿主会拒绝结果。
+- `card.type` 必须匹配本机已授权入口的 `key`。只有该插件当前安装修订的入口可以渲染卡片。没有授权时请直接返回普通结果。用可选入口兼容单端界面时，另一端同样如此。
+- `title` 是单行标题，`text` 是可独立阅读的纯文字，两者必填。宿主始终显示标题和插件标识。搜索原文、停用、卸载、修订变化或同步到没有匹配入口的设备时，仍保留静态正文。支持卡片之前的版本仍可阅读普通工具正文。
+- 可选的 `ref` 用于区分同类型卡片。类型、引用和字段名都采用插件标识符格式。上例点击按钮只发送 `week-3`，返回内容显示在本卡内，不改写存档。省略按钮的 `input` 时，位置数据仅含 `cardType` 和可选的 `cardRef`。引用是公开标识，不能拿来证明访问权限。
+- `source` 只能读取 `/type`、`/title`、`/text` 及可选的 `/fields`。展示字段支持字符串、数字、布尔值、数组与对象。宿主拒绝自填插件来源、操作、路径、文件句柄、附件字节及可识别的凭据等内容。卡片会随对话保存和同步，请只填适合公开展示的内容。
 
 ## 在自己的页面开放子位置
 
