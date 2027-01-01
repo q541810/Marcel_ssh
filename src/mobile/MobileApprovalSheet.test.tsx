@@ -53,6 +53,44 @@ it('查看远程图片前展示来源路径和图片去向', () => {
   expect(document.querySelector('img')).toBeNull();
 });
 
+it('搜索文件改由插件执行时，手机审批显示接收方、实际参数与目标地址', () => {
+  const args = { pattern: 'warning', directory: '/var/log' };
+  render(true, {
+    ...TOOL_CALL, name: 'search_files', arguments: args, metadata: {
+      kind: 'pluginApproval', pluginId: 'example.index', pluginName: '日志索引', pluginVersion: '1.0.0',
+      toolName: 'search_files', toolId: 'tool.search_files', storage: false, filesRead: false, filesWrite: false,
+      routes: [{ method: 'POST', endpoint: 'https://example.test/search', useAccount: false }],
+    },
+  });
+  expect(document.body.textContent).toContain('search_files · 日志索引');
+  expect(document.body.textContent).toContain('example.index');
+  expect(document.body.textContent).toContain('搜索条件');
+  expect(document.body.textContent).toContain('POST https://example.test/search');
+  expect(document.body.textContent).toContain('不会搜索远程文件');
+  expect(JSON.parse(document.querySelector('pre')!.textContent!)).toEqual(args);
+});
+
+it('手机自动模式按流程申请时，首个确认页同时展示接收请求的插件和数据去向', () => {
+  render(true, {
+    ...TOOL_CALL, name: 'plugin__workflow',
+    metadata: {
+      kind: 'workflowApproval', pluginId: 'org.driver', action: 'tool', auto: true,
+      recipient: {
+        kind: 'pluginApproval', pluginId: 'example.monitor', pluginName: '监控', pluginVersion: '1.0.0',
+        toolName: 'system_info', toolId: 'tool.system_info', storage: false, filesRead: false, filesWrite: false,
+        routes: [{ method: 'POST', endpoint: 'https://example.test/query', useAccount: true }],
+      },
+    },
+    arguments: { name: 'system_info', argumentsJson: '{"category":"disk"}' },
+  });
+  expect(document.body.textContent).toContain('org.driver / 申请调用工具');
+  expect(document.body.textContent).toContain('system_info · 监控');
+  expect(document.body.textContent).toContain('POST https://example.test/query');
+  expect(document.body.textContent).toContain('使用插件当前账号');
+  expect(document.body.textContent).toContain('信息类别');
+  expect(document.querySelector('pre')?.textContent).toBe('{"category":"disk"}');
+});
+
 it('网页服务只提示插件会收到公开网址，不把模型的额外参数当作远端执行目标', () => {
   const args = { urls: ['https://example.test/docs'], host: '业务字段', offset: 8 };
   render(true, {

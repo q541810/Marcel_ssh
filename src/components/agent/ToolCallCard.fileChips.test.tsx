@@ -45,13 +45,13 @@ afterEach(() => {
   container = null;
 });
 
-function renderCard(toolName: string, args: Record<string, unknown>) {
+function renderCard(toolName: string, args: Record<string, unknown>, metadata?: Record<string, unknown>) {
   const message: AgentMessage = {
     id: 'm1',
     role: 'tool',
     content: '',
     timestamp: '2026-01-01T00:00:00Z',
-    toolResult: { toolName, success: true, result: '已写入', arguments: args },
+    toolResult: { toolName, success: true, result: '已写入', arguments: args, metadata },
   } as AgentMessage;
   container = document.createElement('div');
   document.body.appendChild(container);
@@ -63,7 +63,17 @@ function renderCard(toolName: string, args: Record<string, unknown>) {
 const chips = (el: HTMLElement) => el.querySelectorAll('[data-file-link]');
 
 describe('工具卡路径芯片', () => {
+  it('替换查询显示本次实际提供方，展开也不把索引里的路径当成服务器文件', () => {
+    const el = renderCard('read_file', { path: '/srv/app/a.md' }, {
+      kind: 'pluginReplacement', pluginId: 'demo.index', pluginName: '团队索引',
+    });
+    expect(el.textContent).toContain('插件 · 团队索引');
+    act(() => el.querySelector('button')!.click());
+    expect(chips(el)).toHaveLength(0);
+  });
+
   it.each([
+    ['read_file', { path: '/srv/app/a.md' }],
     ['write_file', { path: '/srv/app/a.md', content: 'x' }],
     ['upload_file', { remote_path: '/srv/app/b.zip', local_path: 'C:/b.zip' }],
   ])('%s：折叠时不挂芯片，展开后才出现', (toolName, args) => {

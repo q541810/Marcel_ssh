@@ -448,6 +448,7 @@ export function PluginSection({ desktop = false, active = true, keepAlive = fals
       <PluginProviderPicker
         Picker={Picker}
         plugins={plugins}
+        exchange={exchange}
         withSummary={withSummary}
         active={active && !loading}
         disabled={locked}
@@ -467,7 +468,7 @@ export function PluginSection({ desktop = false, active = true, keepAlive = fals
             label="从文件安装"
             description={description}
             keywords={['本机插件', 'WASM', 'WebAssembly', 'plugin', '授权', '回退', '试运行', '模型插件', '模型密钥', '插件设置', '插件账号', '界面扩展', '插件页面', 'OAuth',
-              'Agent 工具', '服务提供方', '生图', '自动运行', 'Hooks', '插件协作', '插件依赖', '订阅事件', '应用操作',
+              'Agent 工具', '服务提供方', '替换内置工具', '全部恢复默认', '生图', '自动运行', 'Hooks', '插件协作', '插件依赖', '订阅事件', '应用操作',
               '插件组合', ...Object.values(profileHookLabels), '扩展点', '本机自动化', '定时任务', '查询额度',
               '长任务', '任务与诊断', '运行诊断', '运行记录', '峰值内存', '本机能力', '热重载', 'JavaScript',
               '动态能力', '刷新能力', '清除动态能力', '兼容导入', '转换插件', ...Object.values(providerLabels)]}
@@ -489,6 +490,7 @@ export function PluginSection({ desktop = false, active = true, keepAlive = fals
       {active && session && (
         <PluginDialog
           key={session.id}
+          installed={plugins}
           Sheet={Sheet}
           Picker={Picker}
           platform={platform}

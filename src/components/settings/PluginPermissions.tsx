@@ -7,7 +7,7 @@ import {
 import { CATALOG_PUBLISH } from '@/lib/pluginCatalog';
 import { routeCanSend, routeMayWrite } from '@/lib/pluginNetwork';
 import { serviceLabels, type ServiceOperation } from '@/lib/pluginServices';
-import type { UiContribution } from '@/lib/pluginUi';
+import { uiSharesChoices, type UiContribution } from '@/lib/pluginUi';
 import assets from '@/lib/pluginUiAssets.json';
 import { formatPluginShortcut } from '@/lib/pluginUiShortcuts';
 import {
@@ -34,6 +34,7 @@ import {
   servicePermission,
   STORAGE_LOCAL,
   supportsPluginFiles,
+  toolProviderLabels,
   toolPermission,
   type HookEvent,
   type PluginManifest,
@@ -58,12 +59,20 @@ const providerAccess: Record<ProviderKind, string> = {
   fileTransfer: '每次确认后，读取手选单文件的文件名和传输方向，可阻止传输或建议目标文件名。不读取文件内容。',
   notification: '开启提醒后，可静音或改写主任务的成功通知。只收到完成事件，不处理失败、安全、审批或提问通知。',
   taskPolicy: '打开任务与作业中心时，读取当前页的任务类型和状态，调整显示顺序。不读取任务内容，不能隐藏、取消、审批或执行任务。',
+  'tool.search_files': '接收搜索内容、目录和搜索选项。',
+  'tool.read_file': '接收文件路径、行号和读取选项。插件返回的文字不能作为远程文件原文。若要编辑或覆盖远程文件，请切回内置工具并启动新任务。',
+  'tool.list_directory': '接收目录路径、分页和排序选项。',
+  'tool.system_info': '接收模型要查询的系统信息类别。',
+  'tool.connection_info': '仅接收查询请求，不提供当前连接的账号或地址。',
 };
 
 export function ProviderDisclosure({ kind, grants }: { kind: ProviderKind; grants?: string[] }) {
   return (
     <>
       {providerAccess[kind]}
+      {kind in toolProviderLabels && (
+        <>在主对话的非计划模式下代替内置工具，插件返回的文字会交给模型。不会自动获得 SSH、文件内容或内置工具的结果。</>
+      )}
       {kind === 'memory' && grants?.map((key) => memoryAccess.get(key)?.[1])}
     </>
   );
@@ -96,6 +105,10 @@ const hooks: Record<HookEvent, [string, string]> = {
   contextAssembly: [profileHookLabels.contextAssembly, '可读取上下文窗口大小、分组、类型、编号和估算长度，不读取正文。能调整本次请求中历史、摘要和参考资料的位置，插入参考文字。'],
   toolRegistry: [profileHookLabels.toolRegistry, '可读取模式、轮次、工具名称和调用顺序，缩减可用工具、分批安排执行顺序。子任务继承限制，原有审批仍有效。'],
 };
+
+export function HookLabel({ event }: { event: HookEvent }) {
+  return <>{hooks[event][0]}</>;
+}
 
 const serviceAccess: Record<ServiceOperation, string> = {
   'chat.create': '在选定的主机下新建空白对话。',
@@ -374,6 +387,9 @@ function UiDisclosure({ item, manifest, platform }: {
         </p>
       )}
       {item.mode === 'wrap' && <p>保留现有内容，在周围添加插件界面。</p>}
+      {uiSharesChoices(item) && (
+        <p>此入口可与同一插件的其他已授权入口共享指定的手动输入、开关和选项。请勿在共享输入框填写密码等敏感内容。</p>
+      )}
       {item.icon && Object.prototype.hasOwnProperty.call(assets.icons, item.icon) && (
         <p>内置图标 · {assets.icons[item.icon]}</p>
       )}

@@ -60,6 +60,12 @@ export interface ExchangeBinding extends ExchangeChange {
   candidates: ExchangeCandidate[];
 }
 
+/** 设置和对话组合都只认当前修订已经连接、授权且依赖齐备的服务。 */
+export function bindingUnavailable(dep: ExchangeBinding, revision: string | null | undefined) {
+  return !dep.pluginId || !dep.revision || !dep.granted || !!dep.problem ||
+    dep.waitingForDependencies || dep.consumerRevision !== revision;
+}
+
 export function needsExchange(services?: ExchangeServices | null) {
   return !!(services?.requires?.length || services?.subscribes?.length);
 }

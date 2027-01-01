@@ -8,6 +8,7 @@ import { PluginState } from './PluginState';
 import { PluginDataWidget } from './PluginDataWidget';
 import type { SourceNode } from './PluginSource';
 import type { WidgetChannels } from './pluginWidgetChannels';
+import type { SharedChoices } from './pluginChoices';
 import type { PaneLayout } from './pluginWorkspace';
 import { hostOperationLabels as labels, type HostOperation } from '@/lib/pluginHost';
 import { useMessagePluginState } from '@/hooks/messagePluginState';
@@ -26,6 +27,8 @@ interface Props {
   busy: boolean;
   run: (action: string, input: string, publish?: string) => void;
   channels?: WidgetChannels;
+  choices?: SharedChoices;
+  choicesStale?: boolean;
   pluginName?: string;
   onReset?: () => void;
   host?: HostButtons;
@@ -56,20 +59,22 @@ const writes = new Set<HostOperation>([
   'terminal.inspect', 'files.mkdir', 'files.rename',
 ]);
 
-/** 组件只接收宿主已校验的声明。表单仅在本视图内保留，入口或修订改变时由管理器换 key。
+/** 组件只接收宿主已校验的声明。除标明联动的字段外，表单只在本视图内保留。
  * 原始内容与子位置分别委托宿主渲染，不进入模板或操作参数。 */
 export function PluginView({
-  states, openIcon, resetPrivate, channels, onReset, pluginName,
+  states, openIcon, resetPrivate, channels, choices, choicesStale, onReset, pluginName,
   node, context, output, resultVersion = 0, busy, run, open, renderSlot, renderSource, renderNative,
   renderPane, panes, narrowPanes,
   cacheKey, content, compact, singleLine, host, outputResult, outputOrigin, Picker = Select,
 }: Props) {
-  const { defaults, contentPath, allowsPublish } = useMemo(() => inspectView(node), [node]);
-  const [values, setValues] = useMessagePluginState(cacheKey, 'values', defaults);
+  const { defaults, contentPath, allowsPublish, sharedFields } = useMemo(() => inspectView(node), [node]);
+  const [local, setValues] = useMessagePluginState(cacheKey, 'values', defaults);
+  const values = choices ? { ...local, ...choices.values } : local;
   const [tooLarge, setTooLarge] = useState(false);
   // 下一步操作可能会引用上次回包。输入改变只标记旧结果，成功后才解除，
   // 不能凭 busy 结束（也可能是取消）或两次输出文字不同来判断。
   const [staleVersion, setStaleVersion] = useMessagePluginState<number | undefined>(cacheKey, 'stale', undefined);
+  const stale = choicesStale || staleVersion === resultVersion;
   useLayoutEffect(() => {
     if (!resetPrivate) return;
     setValues(defaults);
@@ -81,11 +86,23 @@ export function PluginView({
   const text = viewTemplate(bindings);
   const Group = compact ? 'span' : 'div';
 
-  function update(id: string, value: string | boolean) {
+  function changeLocal(id: string, value: string | boolean) {
     if (busy || values[id] === value) return;
     if (output) setStaleVersion(resultVersion);
     setTooLarge(false);
     setValues((previous) => ({ ...previous, [id]: value }));
+  }
+
+  // 宿主操作和数据列表的回填始终走此通路，不得冒充用户手动输入。
+  function update(id: string, value: string | boolean) {
+    if (!sharedFields.has(id)) changeLocal(id, value);
+  }
+
+  function choose(item: Extract<UiNode, { kind: 'toggle' | 'select' | 'input' }>, value: string | boolean) {
+    if (busy || values[item.id] === value) return;
+    if (!item.shared || !choices) return changeLocal(item.id, value);
+    setTooLarge(false);
+    choices.choose(item, value);
   }
 
   function submit(button: Extract<UiNode, { kind: 'button' | 'open' | 'host' }>) {
@@ -141,6 +158,15 @@ export function PluginView({
         return <span className={flowText}>{text(item.text)}</span>;
       case 'state':
         return <PluginState signal={item.signal} allowed={states?.includes(item.signal) === true} />;
+      case 'shared': {
+        const value = choices?.display(item.key);
+        const status = typeof value === 'boolean' ? value ? '开启' : '关闭' : value === '' ? '空' : value ?? '未设置';
+        return (
+          <span className={flowText}>
+            <span className="text-fg-secondary">{text(item.label)} </span><bdi>{status}</bdi>
+          </span>
+        );
+      }
       case 'list':
       case 'tree':
       case 'table':
@@ -156,6 +182,7 @@ export function PluginView({
             disabled={busy} variant="secondary"
             onClick={(event) => {
               event.stopPropagation();
+              choices?.reset();
               setValues(defaults);
               setStaleVersion(undefined);
               setTooLarge(false);
@@ -178,15 +205,20 @@ export function PluginView({
         );
       case 'input': {
         const label = text(item.label) || item.id;
+        const marker = item.shared && choices && (
+          <span className="shrink-0 rounded-sm bg-fill px-1 py-0.5 text-caption text-fg-secondary">
+            同插件共享
+          </span>
+        );
         const control = {
-          'aria-label': label,
+          'aria-label': marker ? label + '（同插件共享）' : label,
           autoComplete: 'off',
           spellCheck: false,
           disabled: busy,
           placeholder: item.placeholder ? text(item.placeholder) : undefined,
           value: String(values[item.id]),
           onChange: (event: React.ChangeEvent<HTMLInputElement | HTMLTextAreaElement>) =>
-            update(item.id, event.currentTarget.value),
+            choose(item, event.currentTarget.value),
           onKeyDown: (event: React.KeyboardEvent) => {
             if (event.key !== 'Enter') return;
             event.stopPropagation();
@@ -197,6 +229,7 @@ export function PluginView({
           return (
             <label className={compactField}>
               <span className={compactLabel} title={label}>{label}</span>
+              {marker}
               <input {...control} type="text"
                 className="field h-8 min-w-0 flex-1 rounded-lg px-2 text-meta text-fg disabled:opacity-60" />
             </label>
@@ -205,7 +238,7 @@ export function PluginView({
         const field = 'field w-full rounded-lg px-3 text-body text-fg disabled:opacity-60';
         return (
           <label className={`flex min-w-0 flex-col gap-1.5 text-body text-fg [overflow-wrap:anywhere] ${inRow ? 'flex-auto basis-48' : ''}`}>
-            {label}
+            {marker ? <span>{label} {marker}</span> : label}
             {item.multiline
               ? <textarea {...control} rows={3} className={`${field} resize-y py-2`} />
               : <input {...control} type="text" className={`${field} h-9`} />}
@@ -221,7 +254,7 @@ export function PluginView({
             <span className={compact ? 'truncate' : '[overflow-wrap:anywhere]'}>{label}</span>
             <Toggle
               ariaLabel={label} checked={values[item.id] === true}
-              onChange={(checked) => update(item.id, checked)} disabled={busy}
+              onChange={(checked) => choose(item, checked)} disabled={busy}
             />
           </Group>
         );
@@ -233,7 +266,7 @@ export function PluginView({
             ariaLabel={label}
             value={String(values[item.id])}
             options={item.options.map((value) => ({ value, label: value }))}
-            onChange={(value) => update(item.id, value)}
+            onChange={(value) => choose(item, value)}
             disabled={busy}
           />
         );
@@ -255,7 +288,7 @@ export function PluginView({
         let disabled = host ? host.unavailable(item.operation) : '当前位置不可用';
         if (!disabled && referencesResult(item.input)) {
           if (!output) disabled = '等待操作结果';
-          else if (staleVersion === resultVersion) disabled = '请先重新运行';
+          else if (stale) disabled = '请先重新运行';
           else if (outputOrigin === item.operation && writes.has(item.operation)) disabled = '请先取得新结果';
         }
         return (
@@ -335,7 +368,7 @@ export function PluginView({
   return (
     <>
       {render(node)}
-      {output && staleVersion === resultVersion && (
+      {output && stale && (
         <span role="status" className="block text-meta text-fg-secondary">
           输入已修改，当前显示上次结果。
         </span>

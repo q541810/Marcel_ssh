@@ -42,7 +42,7 @@ export function useMemorySource() {
     const authorized = (grant: string) => !pluginId || !!plugin?.grants.includes(grant);
     const target = pluginId && revision && authorized('memory.manage') ? { selection, revision } : undefined;
     const issue = !pluginId || target ? undefined : !plugin
-      ? '原记忆插件已失效，请重新选择记忆库。'
+      ? failure || '原记忆插件已失效，请重新选择记忆库。'
       : '此插件未开放记忆管理，无法使用整理助手或复制内置记忆。';
     setCurrent({
       binding, name, target, issue,

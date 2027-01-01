@@ -7,6 +7,7 @@ import { isDebugSession } from '@/lib/debugServer';
 import { newId } from '@/lib/llmRegistry';
 import { cancelPendingPluginRequest } from '@/lib/localPlugins';
 import type { HostRequest, PluginHost } from '@/lib/pluginHost';
+import { uiSharesChoices } from '@/lib/pluginUi';
 import { formatInteractionSessionLabel, formatSessionAddress } from '@/lib/privacy';
 import { getTerminalSessionView } from '@/lib/terminalSessionView';
 import { useSessionStore } from '@/stores/sessionStore';
@@ -126,6 +127,7 @@ export function useTerminalPluginHost(...slots: string[]) {
   const privacy = usePrivacyMode();
   const session = useSessionStore((s) => s.activeSessionId ? s.sessions[s.activeSessionId] : undefined);
   const enabled = slots.some((slot) => registry.find(slot).some((entry) =>
+    uiSharesChoices(entry.contribution) ||
     entry.hostOperations?.some((op) => op.startsWith('terminal.')) ||
     entry.requestableOperations?.some((op) => op.startsWith('terminal.'))));
   const key = enabled && session?.status === 'connected' && !isDebugSession(session.id)

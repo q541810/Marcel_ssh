@@ -4,10 +4,13 @@ import Button from '@/components/ui/Button';
 import type { PluginControls } from '@/components/settings/PluginDialog';
 import { getErrorMessage, parseAppError } from '@/lib/errors';
 import { modelFullLabel } from '@/lib/llmRegistry';
-import { listSettingsPlugins, providerLabels, subscribePluginChanges } from '@/lib/localPlugins';
-import { listPluginExchange, needsExchange } from '@/lib/pluginExchange';
 import {
-  changeProfile, listProfiles, newProfile, profileIssue, profileModelIssue,
+  canProvide, listSettingsPlugins, pluginProviders, providerLabels, subscribePluginChanges,
+  toolProviderLabels, type InstalledPlugin, type ProviderBinding,
+} from '@/lib/localPlugins';
+import { bindingUnavailable, listPluginExchange, needsExchange } from '@/lib/pluginExchange';
+import {
+  changeProfile, listProfiles, newProfile, profileIssue, profileKinds, profileModelIssue,
   type PluginProfile, type ProfileCatalog, type ProfileChange, type ProfileDraft, type ProfileState,
 } from '@/lib/pluginProfiles';
 import type { LlmRegistry } from '@/lib/types';
@@ -52,11 +55,35 @@ export function PluginProfilesOption({ conversationId, onClick }: {
 }
 
 type Roster = Omit<ProfileCatalog, 'registry'>;
-async function readRoster(): Promise<Roster> {
-  const plugins = await listSettingsPlugins();
+async function readRoster(shared?: InstalledPlugin[]): Promise<Roster> {
+  const plugins = shared ?? await listSettingsPlugins();
   const bindings = plugins.some((plugin) => needsExchange(plugin.manifest.services))
     ? await listPluginExchange() : [];
   return { plugins, bindings };
+}
+
+function GlobalServices({ rows, roster }: { rows: ProviderBinding[]; roster?: Roster }) {
+  const custom = rows.filter((row) => row.pluginId && profileKinds.includes(row.kind));
+  if (!custom.length) return null;
+  return (
+    <div className="mt-1 space-y-1 text-meta text-fg-secondary">
+      {custom.map(({ kind, pluginId, revision, name }) => {
+        const plugin = roster?.plugins.find((p) => p.manifest.id === pluginId && p.revision === revision);
+        const expired = !revision || (!!roster && (!plugin || !canProvide(plugin, kind)));
+        const missing = roster?.bindings.some((dep) => dep.consumerId === pluginId && dep.required &&
+          bindingUnavailable(dep, revision));
+        return (
+          <p key={kind}>
+            {kind in toolProviderLabels && '替换工具 · '}{providerLabels[kind]} · <bdi>{name || pluginId}</bdi>
+            {name && <>（<bdi>{pluginId}</bdi>）</>}
+            {(expired || missing) && <span className="text-amber-500">
+              {' · '}{expired ? '已失效' : '缺少协作插件'}，请到本机插件设置检查
+            </span>}
+          </p>
+        );
+      })}
+    </div>
+  );
 }
 
 interface DialogProps extends PluginControls, ProfileSession {
@@ -76,11 +103,7 @@ function ProfileRow({ profile, registry, active, issue, busy, onEdit, onApply }:
 }) {
   const { name, plugins, providers, modelId } = profile;
   const showIds = new Set(plugins.map((plugin) => plugin.name)).size < plugins.length;
-  const services = providers.flatMap(({ kind, pluginId }) => {
-    if (!pluginId) return [];
-    const plugin = plugins.find((member) => member.id === pluginId);
-    return [providerLabels[kind] + ' · ' + (plugin?.name || pluginId)];
-  });
+  const services = providers.filter(({ pluginId }) => pluginId);
   return (
     <div className="space-y-1 rounded-xl border border-edge-subtle p-3">
       <div className="flex items-center justify-between gap-3">
@@ -97,7 +120,17 @@ function ProfileRow({ profile, registry, active, issue, busy, onEdit, onApply }:
           </span>
         ))}
       </p>
-      {services.map((line) => <p key={line} className="text-meta text-fg-secondary"><bdi>{line}</bdi></p>)}
+      {services.map(({ kind, pluginId }) => {
+        const plugin = plugins.find((member) => member.id === pluginId);
+        return (
+          <p key={kind} className="text-meta text-fg-secondary">
+            {kind in toolProviderLabels && '替换工具 · '}{providerLabels[kind]} · <bdi>{plugin?.name || pluginId}</bdi>
+            {showIds && <>（<bdi>{pluginId}</bdi>）</>}
+            {!plugin?.revision && <span className="text-amber-500"> · 已失效</span>}
+          </p>
+        );
+      })}
+      {!services.length && <p className="text-meta text-fg-secondary">沿用内置服务和工具，图片生成关闭。</p>}
       <p className="text-meta text-fg-secondary">
         {modelId ? <>选用时切换到 <bdi>{modelFullLabel(registry, modelId) || '已移除的模型'}</bdi></> : '保持当前模型'}
       </p>
@@ -120,6 +153,8 @@ export function PluginProfiles({
 }: DialogProps) {
   const [profiles, setProfiles] = useState<ProfileState>();
   const [roster, setRoster] = useState<Roster>();
+  const [globalServices, setGlobalServices] = useState<ProviderBinding[]>();
+  const [globalError, setGlobalError] = useState('');
   const [draft, setDraft] = useState<ProfileDraft>();
   const [editorOpen, setEditorOpen] = useState(false);
   const [fetching, setFetching] = useState(true);
@@ -134,7 +169,7 @@ export function PluginProfiles({
   useLayoutEffect(() => { currentRegistry.current = registry; }, [registry]);
   const catalog = roster && { ...roster, registry };
 
-  const reload = useCallback(() => {
+  const reload = useCallback((shared?: InstalledPlugin[]) => {
     if (saving.current) {
       stale.current = true;
       return;
@@ -143,15 +178,18 @@ export function PluginProfiles({
     setFetching(true);
     setMessage('');
     setError('');
-    void Promise.allSettled([listProfiles(conversationId), readRoster()]).then(([state, list]) => {
-      if (token !== version.current) return;
-      // 插件清单不可读时，仍允许明确恢复全局选择。
-      setProfiles(state.status === 'fulfilled' ? state.value : undefined);
-      setRoster(list.status === 'fulfilled' ? list.value : undefined);
-      if (state.status === 'rejected') setError(getErrorMessage(state.reason));
-      else if (list.status === 'rejected') setError(getErrorMessage(list.reason));
-      setFetching(false);
-    });
+    void Promise.allSettled([listProfiles(conversationId), readRoster(shared), pluginProviders()])
+      .then(([state, list, services]) => {
+        if (token !== version.current) return;
+        // 插件清单不可读时，仍允许明确恢复全局选择。
+        setProfiles(state.status === 'fulfilled' ? state.value : undefined);
+        setRoster(list.status === 'fulfilled' ? list.value : undefined);
+        setGlobalServices(services.status === 'fulfilled' ? services.value : undefined);
+        setGlobalError(services.status === 'rejected' ? getErrorMessage(services.reason) : '');
+        if (state.status === 'rejected') setError(getErrorMessage(state.reason));
+        else if (list.status === 'rejected') setError(getErrorMessage(list.reason));
+        setFetching(false);
+      });
   }, [conversationId, invalidate]);
 
   useLayoutEffect(() => {
@@ -236,7 +274,7 @@ export function PluginProfiles({
     <div aria-live="polite" className="space-y-2 empty:hidden">
       {error && <div className="flex items-center gap-2 text-red-500">
         <p role="alert" className="min-w-0 flex-1">{error}</p>
-        {(!editorOpen || !roster) && <Button type="button" variant="secondary" disabled={disabled} onClick={reload}>刷新</Button>}
+        {(!editorOpen || !roster) && <Button type="button" variant="secondary" disabled={disabled} onClick={() => reload()}>刷新</Button>}
       </div>}
       {message && <p role="status" className="text-indigo-400">{message}</p>}
       {disabled && <p role="status" className="text-meta text-fg-secondary">{busy ? '正在保存…' : '正在读取…'}</p>}
@@ -256,6 +294,12 @@ export function PluginProfiles({
                 <div className="min-w-0 flex-1">
                   <p className="font-medium">跟随全局</p>
                   <p className="mt-1 text-meta text-fg-secondary">使用本机插件设置，保持当前模型。</p>
+                  {globalServices && <GlobalServices rows={globalServices} roster={roster} />}
+                  {globalError && <p className="mt-1 text-meta text-amber-500">
+                    全局服务读取失败，{globalError}
+                    <Button type="button" variant="ghost" size="sm" className="hit-area"
+                      disabled={disabled} onClick={() => reload()}>重新读取</Button>
+                  </p>}
                 </div>
                 {profiles.activeId === null
                   ? <Check aria-label="当前跟随全局" className="shrink-0 text-indigo-400" size={16} />
@@ -273,7 +317,7 @@ export function PluginProfiles({
               {profiles.profiles.map((profile) => (
                 <ProfileRow key={profile.id} profile={profile} registry={registry}
                   busy={disabled || !catalog} active={profiles.activeId === profile.id}
-                  issue={profile.problem || (catalog ? profileIssue(profile, catalog) : null)}
+                  issue={profile.problem || (catalog ? profileIssue(profile, catalog)?.message ?? null : null)}
                   onEdit={() => edit(profile)} onApply={() => select(profile)}
                 />
               ))}

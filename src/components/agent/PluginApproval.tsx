@@ -178,6 +178,34 @@ function PluginPermissions({ snapshot }: { snapshot: PluginApprovalMetadata }) {
   );
 }
 
+/** 工作流也可能直接调用另一个插件，接收方只认宿主提供的本轮快照。 */
+function PluginRecipient({ metadata }: Pick<ToolCallInfo, 'metadata'>) {
+  if (!hasSnapshot(metadata)) {
+    return (
+      <p role="alert" className="text-meta text-amber-300">
+        无法核实插件身份和权限，建议拒绝后重试。
+      </p>
+    );
+  }
+  return (
+    <>
+      <div className="flex items-start gap-2">
+        <Plug aria-hidden className="mt-0.5 h-4 w-4 shrink-0 text-fg-secondary" />
+        <div className="min-w-0 space-y-1">
+          <div className="text-body font-medium text-fg">
+            <bdi>{metadata.toolName}</bdi> · <bdi>{metadata.pluginName}</bdi>
+          </div>
+          <div className="text-meta text-fg-secondary">
+            本机插件 <bdi>{metadata.pluginId}</bdi> · <bdi>{metadata.pluginVersion}</bdi>
+            {' / '}<bdi>{metadata.toolId}</bdi>
+          </div>
+        </div>
+      </div>
+      <PluginPermissions snapshot={metadata} />
+    </>
+  );
+}
+
 /** 输入拒绝理由时无需重复处理长参数和路由列表。 */
 export const PluginApproval = memo(function PluginApproval({
   toolCall, localLabel,
@@ -220,6 +248,8 @@ export const PluginApproval = memo(function PluginApproval({
     if (metadata.action === 'tool' && singleLine(name) && typeof argumentsJson === 'string' && argumentsJson.trim()) {
       const label = toolLabel(name);
       const spec = toolSpec(name);
+      const showRecipient = spec?.approvalView === 'plugin' ||
+        (spec?.approvalView === 'provider' && metadata.recipient !== undefined);
       return (
         <div className="min-w-0 space-y-2 [overflow-wrap:anywhere]">
           {heading}
@@ -234,6 +264,15 @@ export const PluginApproval = memo(function PluginApproval({
             isLocalSubagent={false}
             localLabel={localLabel}
           />
+          {showRecipient && (
+            <div className="space-y-2 rounded-lg border border-edge p-3">
+              <div className="text-meta text-fg-secondary">由以下插件处理</div>
+              <PluginRecipient metadata={metadata.recipient} />
+              {spec.pluginInputNotice && (
+                <p className="text-meta leading-relaxed text-fg">{spec.pluginInputNotice}</p>
+              )}
+            </div>
+          )}
           <p className="text-meta leading-relaxed text-amber-300">
             批准后仍按当前规则检查工具权限和命令风险。
             {metadata.auto ? '当前为自动模式，允许的操作可能直接执行。' : '符合规则的操作可能不会再次询问。'}
@@ -300,27 +339,7 @@ export const PluginApproval = memo(function PluginApproval({
   const args = visibleJson(rawArgs);
   return (
     <div className="min-w-0 space-y-3 [overflow-wrap:anywhere]">
-      {hasSnapshot(metadata) ? (
-        <>
-          <div className="flex items-start gap-2">
-            <Plug aria-hidden className="mt-0.5 h-4 w-4 shrink-0 text-fg-secondary" />
-            <div className="min-w-0 space-y-1">
-              <div className="text-body font-medium text-fg">
-                <bdi>{metadata.toolName}</bdi> · <bdi>{metadata.pluginName}</bdi>
-              </div>
-              <div className="text-meta text-fg-secondary">
-                本机插件 <bdi>{metadata.pluginId}</bdi> · <bdi>{metadata.pluginVersion}</bdi>
-                {' / '}<bdi>{metadata.toolId}</bdi>
-              </div>
-            </div>
-          </div>
-          <PluginPermissions snapshot={metadata} />
-        </>
-      ) : (
-        <p role="alert" className="text-meta text-amber-300">
-          无法核实插件身份和权限，建议拒绝后重试。
-        </p>
-      )}
+      <PluginRecipient metadata={metadata} />
       <div className="space-y-1">
         {inputNotice && <p className="text-meta leading-relaxed text-fg">{inputNotice}</p>}
         <div className="text-meta text-fg-secondary">

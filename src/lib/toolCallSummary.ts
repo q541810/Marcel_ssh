@@ -1,5 +1,5 @@
 import type { AgentMessage } from './types';
-import { isDeliverableTool, isPluginTool, toolLabel } from './toolCatalog';
+import { isDeliverableTool, isPluginTool, isToolReplacement, toolLabel } from './toolCatalog';
 import { threadSummaryLabel } from './subagentThread';
 import { pluginArtifactIds } from './pluginArtifacts';
 import { hasPluginCard } from './pluginCards';
@@ -29,7 +29,8 @@ export function summarizeToolCalls(messages: readonly AgentMessage[]): ToolCallC
     if (message.subagentContinuation) continue;
     const raw = threadSummaryLabel(message.subagentThread) ?? message.toolResult.toolName;
     if (typeof raw !== 'string' || !raw.trim()) continue;
-    const name = isPluginTool(raw) ? toolLabel(raw) : raw;
+    const name = isToolReplacement(raw, message.toolResult.metadata)
+      ? raw + '（插件）' : isPluginTool(raw) ? toolLabel(raw) : raw;
     counts.set(name, (counts.get(name) ?? 0) + 1);
   }
   return Array.from(counts, ([toolName, count]) => ({ toolName, count }));

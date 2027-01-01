@@ -35,6 +35,7 @@ import { ModelEndpoint, PluginModelChanges, RouteDisclosure } from './PluginMode
 import { PluginCatalogActions, PluginCatalogReview } from './PluginCatalog';
 import { usePluginCatalog } from './usePluginCatalog';
 import { PluginPermissions } from './PluginPermissions';
+import { ProviderInstallReview } from './PluginProviderReview';
 import { PluginImportDialog } from './PluginImportDialog';
 import { PluginIdentity } from './PluginIdentity';
 import { pluginHostPermissions, pluginUiPermissions, uiPosition } from './pluginUiPermissions';
@@ -71,6 +72,7 @@ export type PluginView = ManagementView | { kind: 'run'; plugin: InstalledPlugin
 
 interface DialogProps extends PluginControls {
   view: PluginView;
+  installed: InstalledPlugin[];
   platform: string;
   open: boolean;
   keepAlive: boolean;
@@ -287,7 +289,7 @@ export function PluginDialog(props: DialogProps) {
 }
 
 function PluginEditor({
-  view, open, Sheet, Picker, keepAlive, platform, onClose: dismiss, onChanged, onServiceChange, onConflict,
+  view, installed, open, Sheet, Picker, keepAlive, platform, onClose: dismiss, onChanged, onServiceChange, onConflict,
 }: Omit<DialogProps, 'view'> & { view: ManagementView }) {
   const onClose = () => dismiss();
   const request = usePluginRequest(onConflict, open);
@@ -608,6 +610,7 @@ function PluginEditor({
                       </p>
                     )}
                     {current && <PluginModelChanges previous={current.manifest} next={manifest} />}
+                    <ProviderInstallReview manifest={manifest} installed={installed} />
                     {current?.manifest.imported && manifest.imported &&
                       current.manifest.imported.adapterVersion !== manifest.imported.adapterVersion && (
                         <p>转换插件版本 {current.manifest.imported.adapterVersion} → {manifest.imported.adapterVersion}</p>

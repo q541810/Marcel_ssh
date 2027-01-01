@@ -8,6 +8,7 @@ import Select from '@/components/ui/Select';
 import MobileSheet from '@/mobile/ui/MobileSheet';
 import MobileSelect from '@/mobile/ui/MobileSelect';
 import { resetBackHandlers } from '@/lib/backHandler';
+import type { ExchangeBinding } from '@/lib/pluginExchange';
 import {
   providerLabels,
   publishPluginList,
@@ -59,16 +60,21 @@ let bindings: ProviderBinding[];
 let host: HTMLDivElement;
 let root: Root;
 const write = vi.fn<(args: unknown) => Promise<ProviderBinding[]>>();
+const reset = vi.fn<(args: unknown) => Promise<ProviderBinding[]>>();
+let dependencies: ExchangeBinding[];
 const observe = vi.fn<(row: ProviderBinding | null) => void>();
 const originalScroll = HTMLElement.prototype.scrollIntoView;
 
 beforeEach(() => {
   plugins = [plugin];
   bindings = defaults();
+  dependencies = [];
   ipc.mockImplementation(async (cmd, args) => {
     if (cmd === 'plugin_list') return plugins;
     if (cmd === 'plugin_providers') return bindings;
     if (cmd === 'plugin_select_provider') return write(args);
+    if (cmd === 'plugin_reset_providers') return reset(args);
+    if (cmd === 'plugin_exchange_list') return dependencies;
     throw new Error('未预期的命令 ' + cmd);
   });
   host = document.createElement('div');
@@ -123,6 +129,99 @@ async function choose(kind: ProviderKind, match: string) {
 }
 
 describe('服务提供方', () => {
+  it.each([false, true])('同名提供方可按标识区分，读文件替换说明须经确认（手机 %s）', async (mobile) => {
+    const kind = 'tool.read_file';
+    const first = { ...plugin, grants: ['provider:' + kind] };
+    const other = { ...first, manifest: { ...first.manifest, id: 'demo.other' }, revision: 'other-revision' };
+    plugins = [first, other];
+    bindings = selected(kind, 'r1', 'selected');
+    await render(mobile);
+    expect(host.textContent).toContain('2 个插件提供这项服务');
+    const choices = await choose(kind, 'demo.other');
+    expect(choices).toHaveLength(3);
+    expect(choices[0]).toContain('内置工具');
+    expect(host.textContent).toContain('文件路径');
+    expect(host.textContent).toContain('切回内置工具并启动新任务');
+    expect(host.textContent).toContain('组合中的读取文件设置');
+    expect(write).not.toHaveBeenCalled();
+    write.mockResolvedValueOnce(defaults().map((row) => row.kind === kind
+      ? { ...row, pluginId: 'demo.other', revision: other.revision, selection: 'replaced' } : row));
+    await click('确认切换');
+    expect(write).toHaveBeenCalledWith({ kind, selection: 'selected', target: { id: 'demo.other', revision: other.revision } });
+    expect(host.textContent).toContain('查看权限与服务地址 · demo.other');
+  });
+
+  it.each([false, true])('传递依赖未就绪不可选，保留原选择和恢复入口，插件页不重复读取依赖（手机 %s）', async (mobile) => {
+    const required = ['provider:memory', 'require:index'];
+    plugins = [{
+      ...plugin, grants: required,
+      manifest: {
+        ...plugin.manifest, permissions: { required, optional: [] },
+        services: { ...plugin.manifest.services!, requires: [{ id: 'index', name: '索引', version: '^1' }] },
+      },
+    }];
+    dependencies = [{
+      consumerId: plugin.manifest.id, consumerName: plugin.manifest.name, consumerRevision: plugin.revision,
+      id: 'index', name: '索引', version: '^1', kind: 'capability', selection: 'connection',
+      pluginId: 'demo.index', providerName: '索引服务', revision: null,
+      required: true, granted: true, problem: '所选插件缺少必需依赖', waitingForDependencies: true, candidates: [],
+    }];
+    bindings = selected('memory', 'r1', 'current');
+    await render(mobile);
+    const section = host.querySelector('section[aria-label="服务提供方"]')!;
+    expect(section.textContent).toContain('「索引」尚未就绪');
+    expect(ipc.mock.calls.filter(([cmd]) => cmd === 'plugin_exchange_list')).toHaveLength(1);
+    const choices = await choose('memory', '内置服务');
+    expect(choices[1]).toContain('依赖未就绪');
+    expect(section.textContent).toContain('从「本机服务」切换为「内置服务」');
+    expect(write).not.toHaveBeenCalled();
+    await click('取消');
+    await render(mobile, true);
+    expect(host.textContent).toContain('「索引」尚未就绪');
+    expect(host.textContent).not.toContain('全部恢复默认');
+    expect(observe).toHaveBeenLastCalledWith(expect.objectContaining({ selection: 'current' }));
+  });
+
+  it.each([false, true])('整体恢复包含旧选择、工具和生图，取消不写入，确认只一次提交全量令牌（手机 %s）', async (mobile) => {
+    bindings = defaults().map((row) => row.kind === 'tool.search_files' || row.kind === 'imageGeneration'
+      ? { ...row, pluginId: plugin.manifest.id, name: plugin.manifest.name, revision: 'r1', selection: row.kind }
+      : row.kind === 'webFetch' ? { ...row, pluginId: 'old', selection: 'stale' } : row);
+    await render(mobile);
+    await click('全部恢复默认');
+    expect(host.textContent).toContain('恢复本机的 3 项服务设置');
+    expect(host.textContent).toContain('搜索文件 · 本机服务 → 内置工具');
+    expect(host.textContent).toContain('图片生成 · 本机服务 → 不使用');
+    expect(host.textContent).toContain('网页获取 · old → 内置服务');
+    await click('取消');
+    expect(reset).not.toHaveBeenCalled();
+    expect(host.textContent).toContain('原选择已失效');
+    await click('全部恢复默认');
+    reset.mockResolvedValueOnce(defaults());
+    const submit = [...host.querySelectorAll('button')].find((node) => node.textContent === '确认全部恢复')!;
+    await act(async () => { submit.click(); submit.click(); });
+    expect(reset).toHaveBeenCalledOnce();
+    expect(reset).toHaveBeenCalledWith({ expected: bindings.map(({ kind, selection }) => ({ kind, selection })) });
+    expect(write).not.toHaveBeenCalled();
+    expect(ipc.mock.calls.map(([cmd]) => cmd)).toEqual(['plugin_list', 'plugin_providers', 'plugin_reset_providers']);
+    expect(host.textContent).not.toContain('已失效');
+    expect(host.textContent).toContain('本机服务已全部恢复默认');
+  });
+
+  it('整体恢复遇到其他窗口已改选时保留新选择，清除旧确认且不自动重试', async () => {
+    bindings = selected('imageGeneration', 'r1', 'old');
+    await render(true);
+    await click('全部恢复默认');
+    bindings = selected('webFetch', 'r1', 'new');
+    reset.mockRejectedValueOnce({ kind: 'PluginConflict', message: '选择已更改，请重新确认' });
+    await click('确认全部恢复');
+    expect(host.textContent).toContain('选择已更改，请重新确认');
+    expect(host.textContent).not.toContain('确认全部恢复');
+    await click('全部恢复默认');
+    expect(host.textContent).toContain('网页获取 · 本机服务 → 内置服务');
+    expect(host.textContent).not.toContain('图片生成 · 本机服务 → 不使用');
+    expect(reset).toHaveBeenCalledOnce();
+  });
+
   it('界面操作更新本机摘要时保留待确认的服务选择，不重复读取绑定或插件清单', async () => {
     const contribution = {
       id: 'page', slot: 'settings.page', label: '便签',

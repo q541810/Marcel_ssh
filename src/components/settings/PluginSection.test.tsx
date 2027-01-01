@@ -688,6 +688,51 @@ describe.each([false, true])('兼容导入（手机 %s）', (mobile) => {
 });
 
 describe('本机插件设置', () => {
+  it.each([false, true])('安装确认前提示服务重叠、必需依赖、跨入口共享，预览不执行插件（手机 %s）', async (mobile) => {
+    const next: PluginManifest = {
+      ...manifest, api: '^2.10', actions: [],
+      permissions: {
+        required: ['provider:tool.search_files', 'require:index', 'ui:filter', 'hook:agentEngine', 'respond:sort'],
+        optional: [],
+      },
+      services: {
+        settings: [], routes: [], providers: [{ kind: 'tool.search_files', op: 1 }],
+        requires: [{ id: 'index', name: '索引服务', version: '^1' }],
+        hooks: [{ event: 'agentEngine', op: 2 }],
+        subscribes: [{ id: 'sort', name: '结果整理', version: '^1', dispatch: 'first', op: 3 }],
+      },
+      ui: [{
+        id: 'filter', slot: 'settings.page', label: '筛选',
+        view: { kind: 'toggle', label: '展开', id: 'open', shared: 'filter.open' },
+      }],
+    };
+    const other: InstalledPlugin = {
+      ...plugin, grants: ['provider:tool.search_files', 'hook:agentEngine', 'point:sort'],
+      manifest: {
+        ...next, id: 'demo.other', name: '其他搜索', ui: [],
+        permissions: { required: ['provider:tool.search_files', 'hook:agentEngine', 'point:sort'], optional: [] },
+        services: {
+          ...next.services!, requires: [], subscribes: [],
+          publishes: [{ id: 'sort', name: '结果整理', version: '1.0.0', dispatch: 'collect' }],
+        },
+      },
+      services: { settings: {}, accounts: [], activeAccount: null, hasData: false },
+    };
+    pick.mockResolvedValueOnce('search.zip');
+    ipc.mockResolvedValueOnce([other])
+      .mockResolvedValueOnce({ manifest: next, digest: plugin.digest, current: null, downgrade: false });
+    await render({ mobile });
+    await click('导入插件');
+    const dialog = document.querySelector('[role=dialog]')!;
+    expect(dialog.textContent).toContain('搜索文件 · 「其他搜索」');
+    expect(dialog.textContent).toContain('每项只能选一个');
+    expect(dialog.textContent).toContain('每个对话组合只能启用一个任务引擎');
+    expect(dialog.textContent).toContain('「索引服务 · ^1」缺少提供方');
+    expect(dialog.textContent).toContain('「结果整理 · ^1」缺少提供方');
+    expect(dialog.textContent).toContain('共享指定的手动输入、开关和选项');
+    expect(ipc.mock.calls.map(([cmd]) => cmd)).toEqual(['plugin_list', 'plugin_inspect']);
+  });
+
   it.each([false, true])('界面扩展分设备、分入口授权，清单预览不打开页面或运行操作（手机 %s）', async (mobile) => {
     vi.stubEnv('TAURI_ENV_PLATFORM', mobile ? 'android' : 'windows');
     const next: PluginManifest = {

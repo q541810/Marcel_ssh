@@ -246,6 +246,40 @@ describe.each([false, true])('插件宿主原生交互 · mobile=%s', (isMobile)
     expect(draft).toBe('其他来源输入');
   });
 
+  it('另一入口改动共享选项时，中止旧结果的写入并保留本表单的私有草稿', async () => {
+    const toggle: UiNode = { kind: 'toggle', id: 'active', label: '启用', shared: 'compact' };
+    registry = [
+      item({ inline: stack(toggle, field, action('draft.read', '', 'body'),
+        submit, action('draft.replace', '{{output}}')) }, ['draft.read', 'draft.replace']),
+      item({ id: 'other', slot: 'agent.input.right', inline: stack(
+        { ...toggle, id: 'compact', label: '紧凑' },
+        { kind: 'button', label: '提交选项', action: 'choose' },
+      ) }),
+    ];
+    await render(<><PluginSlot name="agent.input.left" host={host} />
+      <PluginSlot name="agent.input.right" host={host} /></>);
+    await click('读取当前草稿');
+    await click('允许一次', prompt());
+    finishClose();
+    await click('润色');
+    await click('替换当前草稿');
+    expect(prompt().querySelector('pre')?.textContent).toBe('新稿');
+    const other = container.querySelector<HTMLButtonElement>('[aria-label="紧凑"]')!;
+    await act(async () => other.click());
+    await click('允许一次', prompt());
+    finishClose();
+    expect(replace).not.toHaveBeenCalled();
+    expect(container.textContent).toContain('联动选项已更改');
+    expect(container.querySelector('input')?.value).toBe('早上好');
+    expect(find('替换当前草稿').disabled).toBe(true);
+    await click('提交选项');
+    expect(invoke).toHaveBeenLastCalledWith('plugin_ui_run', expect.objectContaining({
+      input: JSON.stringify({ context: {}, values: { compact: true } }),
+    }));
+    await click('润色');
+    expect(find('替换当前草稿').disabled).toBe(false);
+  });
+
   it('菜单只传回所选值，拒绝选项里伪装的操作，应用内通知不清空结果', async () => {
     registry = [item({ inline: stack(
       action('ui.menu', '[{"label":"简体中文","value":"zh-CN"},"English"]'),

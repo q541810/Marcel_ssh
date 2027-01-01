@@ -2,9 +2,11 @@ import type { UiContext, UiNode, UiValues } from '@/lib/pluginUi';
 import { isLocalHostOperation } from '@/lib/pluginHost';
 
 /** 只收集当前入口的字段。content 和 slot 所在的另一个表单各自保管输入。 */
-export function inspectView(root: UiNode) {
+function describeView(root: UiNode) {
   const defaults: UiValues = Object.create(null);
   const contentPath = new Set<UiNode>();
+  const sharedFields = new Map<string, string>();
+  const displays = new Set<string>();
   let allowsPublish = true;
   function visit(node: UiNode) {
     switch (node.kind) {
@@ -24,18 +26,36 @@ export function inspectView(root: UiNode) {
         if (!isLocalHostOperation(node.operation)) allowsPublish = false;
         break;
       case 'input':
+        if (node.shared) sharedFields.set(node.id, node.shared);
         defaults[node.id] = node.initial ?? '';
         break;
       case 'select':
+        if (node.shared) sharedFields.set(node.id, node.shared);
         defaults[node.id] = node.initial ?? node.options[0];
         break;
       case 'toggle':
+        if (node.shared) sharedFields.set(node.id, node.shared);
         defaults[node.id] = node.initial ?? false;
+        break;
+      case 'shared':
+        displays.add(node.key);
         break;
     }
   }
   visit(root);
-  return { defaults, contentPath, allowsPublish };
+  return { defaults, contentPath, allowsPublish, sharedFields, displays };
+}
+
+const views = new WeakMap<UiNode, ReturnType<typeof describeView>>();
+
+/** 同一份不可变声明可同时挂在数十条消息上，表单和共享状态共用解析结果。 */
+export function inspectView(root: UiNode) {
+  let view = views.get(root);
+  if (!view) {
+    view = describeView(root);
+    views.set(root, view);
+  }
+  return view;
 }
 
 export function parseResult(output: string): unknown {

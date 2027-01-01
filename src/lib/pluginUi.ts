@@ -31,9 +31,10 @@ export type UiNode =
   | { kind: 'stack' | 'row'; children: UiNode[] }
   | { kind: 'state'; signal: UiState }
   | { kind: 'title' | 'text' | 'badge' | 'code'; text: string }
-  | { kind: 'input'; id: string; label: string; placeholder?: string; initial?: string; multiline?: boolean }
-  | { kind: 'toggle'; id: string; label: string; initial?: boolean }
-  | { kind: 'select'; id: string; label: string; options: string[]; initial?: string }
+  | { kind: 'input'; id: string; label: string; placeholder?: string; initial?: string; multiline?: boolean; shared?: string }
+  | { kind: 'toggle'; id: string; label: string; initial?: boolean; shared?: string }
+  | { kind: 'select'; id: string; label: string; options: string[]; initial?: string; shared?: string }
+  | { kind: 'shared'; key: string; label: string }
   | { kind: 'button'; label: string; action: string; input?: string; publish?: string }
   | { kind: 'reset'; label: string }
   | { kind: 'host'; label: string; operation: HostOperation; input?: string; field?: string }
@@ -95,6 +96,18 @@ export interface UiEntry extends UiRegistration {
 
 export function uiPermission(id: string) {
   return 'ui:' + id;
+}
+
+/** 只允许用户亲自操作的声明式字段联动。只读节点不能作为表单字段。 */
+export function uiSharesChoices(item: UiContribution): boolean {
+  function shares(node?: UiNode): boolean {
+    if (!node) return false;
+    if (node.kind === 'stack' || node.kind === 'row') {
+      return Array.isArray(node.children) && node.children.some(shares);
+    }
+    return node.kind === 'shared' || ('shared' in node && !!node.shared);
+  }
+  return shares(item.inline) || shares(item.view);
 }
 
 const platforms = new Map([

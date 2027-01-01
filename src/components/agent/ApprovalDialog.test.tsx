@@ -3,6 +3,7 @@ import { describe, expect, it, vi, beforeEach, afterEach } from 'vitest';
 import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import ApprovalDialog from './ApprovalDialog';
+import { ApprovalToolName } from './PluginApproval';
 import type { ToolCallInfo } from '@/lib/types';
 
 // 让 react act() 在 jsdom 下正常工作
@@ -161,6 +162,14 @@ describe('插件与内置工具共用审批入口', () => {
   const args = { metadata: { ...snapshot, pluginName: '参数里的名字' }, host: '自定义参数' };
   const name = 'plugin__org_example__memory__0123456789abcdef';
 
+  it('收起审批时仍能辨认接管连接信息的插件，切回内置后保留原工具名称', () => {
+    const metadata = { ...snapshot, toolName: 'connection_info', toolId: 'tool.connection_info' };
+    act(() => root.render(<ApprovalToolName name="connection_info" metadata={metadata} />));
+    expect(container.textContent).toBe('插件 我的资料库 / connection_info');
+    act(() => root.render(<ApprovalToolName name="connection_info" />));
+    expect(container.textContent).toBe('connection_info');
+  });
+
   it.each([
     undefined,
     { ...snapshot, storage: 'false' },
@@ -262,6 +271,43 @@ describe('插件与内置工具共用审批入口', () => {
     expect(container.textContent).toContain('接收方可能保存或上传');
     expect(container.textContent).not.toContain('数据和文件');
     expect(container.textContent).not.toContain('本次调用未授权联网');
+  });
+
+  it('读文件交给插件时展示接收方与路径，内置读取保持原有审批', () => {
+    const call = { ...TOOL_CALL, name: 'read_file', arguments: { path: '/srv/app.log', max_lines: 5 } };
+    render(true, true, {
+      ...call, metadata: { ...snapshot, toolId: 'tool.read_file', toolName: 'read_file' },
+    });
+    expect(container.textContent).toContain('read_file · 我的资料库');
+    expect(container.textContent).toContain('本机插件 org.example');
+    expect(container.textContent).toContain('文件路径');
+    expect(container.textContent).toContain('不会读取远程文件');
+    expect(container.textContent).toContain('要编辑或覆盖原文件，请切回内置工具');
+    expect(JSON.parse(container.querySelector('pre')!.textContent!)).toEqual(call.arguments);
+    render(true, true, call);
+    expect(container.textContent).toContain('/srv/app.log');
+    expect(container.textContent).not.toContain('我的资料库');
+    expect(container.textContent).not.toContain('不会读取远程文件');
+  });
+
+  it('流程调用时同时显示发起和接收插件，不能从提议参数伪造接收方', () => {
+    const recipient = { ...snapshot, toolId: 'tool.list_directory', toolName: 'list_directory' };
+    const metadata = { kind: 'workflowApproval', pluginId: 'example.driver', action: 'tool', auto: true };
+    const call = {
+      ...TOOL_CALL, name: 'plugin__workflow',
+      arguments: { name: 'list_directory', argumentsJson: '{"path":"/srv"}', recipient },
+    };
+    render(true, true, { ...call, metadata: { ...metadata, recipient } });
+    expect(container.textContent).toContain('example.driver / 申请调用工具');
+    expect(container.textContent).toContain('list_directory · 我的资料库');
+    expect(container.textContent).toContain('不会读取远程目录');
+    expect(container.textContent).toContain('/srv');
+    render(true, true, { ...call, metadata });
+    expect(container.textContent).not.toContain('我的资料库');
+    expect(container.textContent).not.toContain('不会读取远程目录');
+    render(true, true, { ...call, metadata: { ...metadata, recipient: { ...recipient, routes: [null] } } });
+    expect(container.textContent).toContain('无法核实插件身份和权限');
+    expect(container.textContent).not.toContain('我的资料库');
   });
 
   it('由插件接管的记忆工具显示本次插件，保留目标机器提示和真实的联网范围', () => {

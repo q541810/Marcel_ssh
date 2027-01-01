@@ -150,6 +150,47 @@ it.each([
 });
 
 describe.each([false, true])('记忆设置 mobile=%s', (mobile) => {
+  it('默认库自身有效但必需服务未连接时提示修复依赖，恢复后无需改选记忆库', async () => {
+    const dependent = {
+      ...capable, grants: [...capable.grants, 'require:index'],
+      manifest: {
+        ...capable.manifest, permissions: { required: ['require:index'], optional: capable.grants },
+        services: { ...capable.manifest.services!, requires: [{ id: 'index', name: '记忆索引', version: '^1' }] },
+      },
+    };
+    let state: 'failed' | 'missing' | 'connected' = 'failed';
+    ipc.mockImplementation(async (cmd) => {
+      if (cmd === 'plugin_providers') return [selected];
+      if (cmd === 'plugin_list') return [dependent];
+      if (cmd === 'plugin_exchange_list' && state === 'failed') throw { message: '暂时无法读取协作选择' };
+      if (cmd === 'plugin_exchange_list') return [{
+        consumerId: plugin.manifest.id, consumerRevision: plugin.revision, required: true, granted: true,
+        id: 'index', kind: 'capability', pluginId: state === 'connected' ? 'demo.index' : null,
+        revision: state === 'connected' ? 'index-one' : null, waitingForDependencies: false,
+      }];
+      if (cmd === 'memory_plugin_overview') return pluginOverview;
+      throw Error(cmd);
+    });
+    await settings(mobile, true);
+    expect(host.textContent).toContain('暂时无法读取协作选择');
+    expect(external().disabled).toBe(true);
+    state = 'missing';
+    await click('重新检查依赖');
+    expect(ipc.mock.calls.filter(([cmd]) => cmd === 'plugin_list')).toHaveLength(1);
+    expect(host.textContent).toContain('「记忆索引」尚未就绪');
+    expect(host.textContent).not.toContain('原记忆插件已失效');
+    expect(external().disabled).toBe(true);
+    expect(button('从内置库复制')).toBeUndefined();
+    expect(ipc).not.toHaveBeenCalledWith('memory_plugin_overview', expect.anything());
+    state = 'connected';
+    await act(async () => publishPluginList([dependent]));
+    expect(host.textContent).not.toContain('「记忆索引」尚未就绪');
+    expect(host.textContent).toContain('插件里的记录');
+    expect(external().disabled).toBe(false);
+    expect(ipc).not.toHaveBeenCalledWith('plugin_select_provider', expect.anything());
+    expect(update).not.toHaveBeenCalled();
+  });
+
   it('从内置记录跳转直接定位到内置库，不读取默认插件或更改选择，支持返回插件', async () => {
     ipc.mockImplementation(async (cmd) => {
       if (cmd === 'plugin_providers') return [selected];

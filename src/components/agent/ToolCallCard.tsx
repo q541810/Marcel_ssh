@@ -24,6 +24,7 @@ import {
   isSubagentTool,
   toolDisplayName,
   toolPreview,
+  isToolReplacement,
   toolSpec,
   toolTargetHost,
 } from '@/lib/toolCatalog';
@@ -233,6 +234,7 @@ function ToolCallCard({ message, autoExpand, searchKeyword, messageId, onExpandC
       tr.toolName, tr.metadata, !isExecuting && !tr.blocked ? tr.success : undefined,
     );
     const { display: displayName } = toolDisplayName(tr.toolName, webStatus?.provider);
+    const replacement = isToolReplacement(tr.toolName, tr.metadata) ? tr.metadata : undefined;
     const webChips = webStatus ? webToolChips(webStatus) : [];
     const webNotice = webStatus ? webToolNotice(webStatus) : null;
     const webDetails = webStatus ? webToolDetails(webStatus) : [];
@@ -271,7 +273,13 @@ function ToolCallCard({ message, autoExpand, searchKeyword, messageId, onExpandC
         onToggle={() => !isExecuting && setExpanded((v) => !v)}
         chips={
           <>
-            {targetHost && (
+            {replacement && (
+              <ToolChip tone="info" className="flex max-w-[140px]" shrinkable
+                title={asArgString(replacement.pluginId)}>
+                <bdi className="truncate">插件 · {asArgString(replacement.pluginName) || asArgString(replacement.pluginId)}</bdi>
+              </ToolChip>
+            )}
+            {!replacement && targetHost && (
               <ToolChip
                 title={`目标机器：${targetHost}`}
                 className="flex items-center gap-1 max-w-[160px]"

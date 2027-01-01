@@ -8,6 +8,7 @@ import { getErrorMessage } from '@/lib/errors';
 import { syncPluginThemes } from '@/stores/pluginTheme';
 import { emptyRegistry, hostKey, PluginUiRuntime, type PluginPage } from './pluginUiRuntime';
 import { PluginPageContent } from './PluginSlot';
+import { refreshChoices } from './pluginChoices';
 import { usePluginShortcuts } from './usePluginShortcuts';
 import { PluginHostPrompts } from './PluginHostPrompts';
 import {
@@ -35,12 +36,12 @@ const defaultPresentation: Record<string, UiPresentation> = {
 };
 
 function live(page: PluginPage, registry: UiRegistry) {
-  return !page.host?.signal?.aborted && registry.byToken.has(uiToken(page.entry)) &&
+  return !(page.host ?? page.choiceTarget)?.signal?.aborted && registry.byToken.has(uiToken(page.entry)) &&
     page.parents.every((p) => registry.byToken.has(uiToken(p)));
 }
 
 function pageKey(page: PluginPage) {
-  return JSON.stringify([uiToken(page.entry), page.context, hostKey(page.host), ...page.parents.map(uiToken)]);
+  return JSON.stringify([uiToken(page.entry), page.context, hostKey(page.host ?? page.choiceTarget), ...page.parents.map(uiToken)]);
 }
 
 function presentation(page: PluginPage) {
@@ -73,13 +74,13 @@ export function PluginUiProvider({ mobile, children }: { mobile: boolean; childr
   const [, changeTab] = workspace;
   const [error, setError] = useState<string>();
   const sequence = useRef(0);
+  // 同一批界面更新可能连续到达。先同步当前快照，避免第二次迁移仍从旧授权取值。
   const current = useRef(registry);
-  useLayoutEffect(() => { current.current = registry; }, [registry]);
   // 菜单打开页面后自身会卸载。目标由对应的会话或文件面板持有，连尚未加载完的页面也随它关闭。
   useLayoutEffect(() => {
-    const signals = new Set(pages.flatMap((page) => page.host?.signal ? [page.host.signal] : []));
+    const signals = new Set(pages.flatMap((page) => (page.host ?? page.choiceTarget)?.signal ?? []));
     if (!signals.size) return;
-    const prune = () => setPages((stack) => stack.filter((page) => !page.host?.signal?.aborted));
+    const prune = () => setPages((stack) => stack.filter((page) => !(page.host ?? page.choiceTarget)?.signal?.aborted));
     if ([...signals].some((signal) => signal.aborted)) prune();
     signals.forEach((signal) => signal.addEventListener('abort', prune));
     return () => signals.forEach((signal) => signal.removeEventListener('abort', prune));
@@ -92,13 +93,19 @@ export function PluginUiProvider({ mobile, children }: { mobile: boolean; childr
       if (request !== sequence.current) return;
       const next = buildUiRegistry(items, platform);
       syncPluginThemes(next.find('app.theme'));
-      setRegistry((prev) => sameUiRegistry(prev, next) ? prev : next);
+      if (!sameUiRegistry(current.current, next)) {
+        refreshChoices(current.current, next);
+        current.current = next;
+        setRegistry(next);
+      }
       setPages((stack) => stack.filter((page) => live(page, next)));
       changeTab({ type: 'prune', registry: next });
       setError(undefined);
     }).catch((reason) => {
       if (request !== sequence.current) return;
       syncPluginThemes();
+      refreshChoices(current.current);
+      current.current = emptyRegistry;
       setRegistry(emptyRegistry);
       setPages([]);
       changeTab({ type: 'prune', registry: emptyRegistry });

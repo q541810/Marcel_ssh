@@ -13,7 +13,7 @@
  */
 
 import { openFileKind } from './sftpFileOpen';
-import { toolSpec } from './toolCatalog';
+import { isToolReplacement, toolSpec } from './toolCatalog';
 import type { SavedConnection, Session } from './types';
 
 // ──────────── 数据形状 ────────────
@@ -355,6 +355,8 @@ export function toolFileRefs(
   args: Record<string, unknown> | undefined,
   result?: Record<string, unknown>,
 ): FileRef[] {
+  // 查询插件可能从索引、快照等自有来源返回内容，参数不能当成当前服务器上的文件。
+  if (isToolReplacement(toolName, result)) return [];
   const local = (key: string) => {
     if (result?.from_picker === true) return null;
     const ref = refFrom('local', null, stringArg(result, key) || stringArg(args, key));

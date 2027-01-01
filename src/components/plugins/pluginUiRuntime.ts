@@ -11,7 +11,11 @@ export interface PluginPage {
   parents: readonly UiRegistration[];
   /** 仅宿主私有。不能放入 context，不能继承给子位置或其他入口。 */
   host?: PluginHost;
+  /** 不提供宿主动作的消息卡片，也能按对话隔离选择。绝不携带宿主动作。 */
+  choiceTarget?: ChoiceTarget;
 }
+
+export type ChoiceTarget = Pick<PluginHost, 'key' | 'scopeId' | 'choiceScope' | 'signal'>;
 
 export const emptyRegistry = buildUiRegistry([], '');
 
@@ -49,7 +53,7 @@ export function hostPreview(text: string) {
 const lifetimes = new WeakMap<AbortSignal, number>();
 let nextLifetime = 0;
 /** 即使从同一个路径离开再立即返回，也不能拿旧表单操作刚重连的目标。 */
-export function hostKey(host?: PluginHost) {
+export function hostKey(host?: ChoiceTarget) {
   if (!host) return '';
   const { signal } = host;
   if (signal && !lifetimes.has(signal)) lifetimes.set(signal, ++nextLifetime);

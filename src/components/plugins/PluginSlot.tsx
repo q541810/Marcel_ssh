@@ -4,7 +4,7 @@ import {
 import { Puzzle } from 'lucide-react';
 import { runPluginUi } from '@/lib/localPlugins';
 import type { HostOperation, PluginHost } from '@/lib/pluginHost';
-import type { UiContext, UiEntry, UiNode, UiRegistration } from '@/lib/pluginUi';
+import { uiSharesChoices, type UiContext, type UiEntry, type UiNode, type UiRegistration } from '@/lib/pluginUi';
 import {
   composeUi, emptyUiContext, hasPage, planUiChildren, uiHasOutput, uiToken, type LayoutSlot,
 } from '@/lib/pluginUiRegistry';
@@ -15,6 +15,7 @@ import { hostKey, PluginUiRuntime, usePluginEntries, type PluginPage } from './p
 import { usePluginHostAction } from './usePluginHostAction';
 import { PluginView } from './PluginView';
 import { widgetChannels } from './pluginWidgetChannels';
+import { useConversationChoiceTarget, useSharedChoices } from './pluginChoices';
 import { PluginEntryIcon } from './PluginEntryIcon';
 import { sourceRenderer, type SourceText } from './PluginSource';
 import { PluginNativeParts, type NativeParts } from './PluginNativeParts';
@@ -71,10 +72,11 @@ interface ViewResult {
   output: string;
   resultVersion: number;
   operation?: HostOperation;
+  choicesRevision?: number;
 }
 
 /** 一份声明一个请求生命周期。取消、退出、换修订、停用都走原有的宿主票据。 */
-function Surface({ entry, context, parents, host, node, page, active: enabled = true, clearOnHide,
+function Surface({ entry, context, parents, host, choiceTarget, node, page, active: enabled = true, clearOnHide,
   content, renderNative, panes, narrowPanes, fallback, sourceText, plan }: Presentation) {
   const runtime = useContext(PluginUiRuntime);
   const active = useContext(MobileSurfaceVisible) && enabled;
@@ -83,7 +85,7 @@ function Surface({ entry, context, parents, host, node, page, active: enabled = 
   // 有宿主操作的表单可能含用户刚授权读取的内容，不能留在虚拟列表缓存里。
   const cacheKey = entry.hostOperations?.length || entry.requestableOperations?.length
     ? undefined : [...parents, entry].map(uiToken).join('/');
-  const [{ output, resultVersion, operation }, setResult] =
+  const [{ output, resultVersion, operation, choicesRevision }, setResult] =
     useMessagePluginState<ViewResult>(cacheKey, 'output', { output: '', resultVersion: 0 });
   // 只保留原生组件的 DOM。暂停宿主授权后，含宿主操作的表单和回执不能跟着恢复。
   const resetPrivate = clearOnHide && !active && !cacheKey;
@@ -91,9 +93,11 @@ function Surface({ entry, context, parents, host, node, page, active: enabled = 
     if (resetPrivate) setResult({ output: '', resultVersion: 0 });
   }, [resetPrivate, setResult]);
   const [conflict, setConflict] = useState(false);
+  const target = host ?? choiceTarget;
+  const choices = useSharedChoices(runtime.registry, entry, parents, conflict ? undefined : node, target);
   const onConflict = () => { setConflict(true); runtime.reload(); };
   const request = usePluginRequest(onConflict, active, cacheKey);
-  const controls = usePluginHostAction(entry, host, active && !conflict, request.clear, onConflict);
+  const controls = usePluginHostAction(entry, host, active && !conflict, request.clear, onConflict, choices?.current);
   useMessagePluginRun(request.busy || controls.busy);
   const renderSource = useMemo(() => node && sourceRenderer(node, sourceText), [node, sourceText]);
   const children = useMemo(() => plan ?? (node && planUiChildren(runtime.registry, entry, node, parents)),
@@ -101,9 +105,10 @@ function Surface({ entry, context, parents, host, node, page, active: enabled = 
   const web = page ? c.web : undefined;
   const compact = !page && compactSlots.has(c.slot);
   const busy = request.busy || controls.busy || !active || conflict;
-  const open = () => runtime.show({ entry, context, parents, host });
+  const open = () => runtime.show({ entry, context, parents, host, choiceTarget });
   const outputResult = (text: string, origin?: HostOperation) =>
-    setResult((prev) => ({ output: text, resultVersion: prev.resultVersion + 1, operation: origin }));
+    setResult((prev) => ({ output: text, resultVersion: prev.resultVersion + 1, operation: origin,
+      choicesRevision: choices?.revision }));
   function run(action: string, input: string, publish?: string) {
     if (busy || (web && !web.actions?.includes(action))) return;
     controls.clear();
@@ -111,7 +116,7 @@ function Surface({ entry, context, parents, host, node, page, active: enabled = 
     const commit = !web && publish ? channels?.begin(publish) : undefined;
     void request.run((id) => runPluginUi(entry, action, input, id), (result) => {
       outputResult(result.output);
-      commit?.(result.output);
+      if (!choices || choices.current()) commit?.(result.output);
     });
   }
   function renderSlot(id: string) {
@@ -119,6 +124,7 @@ function Surface({ entry, context, parents, host, node, page, active: enabled = 
     if (!contributions?.length) return null;
     return contributions.map((child) => (
       <Inline key={uiToken(child)} entry={child} context={emptyUiContext}
+        choiceTarget={target && { key: target.key, scopeId: target.scopeId, signal: target.signal, choiceScope: target.choiceScope }}
         parents={[...parents, entry]} plan={children} active={active} />
     ));
   }
@@ -140,6 +146,7 @@ function Surface({ entry, context, parents, host, node, page, active: enabled = 
         </Suspense>
       ) : node && (
         <PluginView cacheKey={cacheKey} node={node} context={context} run={run} output={output} resultVersion={resultVersion} busy={busy}
+          choices={choices} choicesStale={choicesRevision !== choices?.revision}
           channels={active && !conflict ? channels : undefined} pluginName={entry.pluginName}
           onReset={() => { controls.clear(); request.clear(); outputResult(''); }}
           resetPrivate={resetPrivate}
@@ -181,7 +188,7 @@ function Inline(props: Presentation) {
     return (
       <button type="button" data-plugin-ui-inline title={name} aria-label={name} disabled={!active}
         className={`pressable focus-ring inline-flex max-w-full shrink-0 items-center gap-1.5 rounded-lg bg-fill px-2.5 text-meta font-medium text-fg hover:bg-fill-strong ${mobile ? 'min-h-9' : 'min-h-7'}`}
-        onClick={(event) => { event.stopPropagation(); show({ entry, context, parents, host: props.host }); }}
+        onClick={(event) => { event.stopPropagation(); show({ entry, context, parents, host: props.host, choiceTarget: props.choiceTarget }); }}
         onKeyDown={(event) => { if (event.key !== 'Escape') event.stopPropagation(); }}>
         <PluginEntryIcon entry={entry} size={14} className="shrink-0 text-fg-secondary" />
         <span className="truncate">{c.label}</span>
@@ -235,15 +242,17 @@ function MountedSlot({ name, entries, sourceText, renderNative, host, children, 
   SlotProps & { entries: UiEntry[] }) {
   const [original, setOriginal] = useState(false);
   const { replacement, wraps, additions } = composeUi(entries);
+  const scope = useConversationChoiceTarget(name);
+  const target = (entry: UiEntry) => !host && scope && uiSharesChoices(entry.contribution) ? scope : undefined;
   let tree = children;
   if (!original) {
     if (replacement) {
-      tree = <Inline key={uiToken(replacement)} entry={replacement} context={replacement.context}
+      tree = <Inline key={uiToken(replacement)} entry={replacement} context={replacement.context} choiceTarget={target(replacement)}
         parents={noParents} host={host} sourceText={sourceText} renderNative={renderNative} fallback={children} />;
     }
     for (let i = wraps.length - 1; i >= 0; --i) {
       const wrap = wraps[i];
-      tree = <Inline key={uiToken(wrap)} entry={wrap} context={wrap.context}
+      tree = <Inline key={uiToken(wrap)} entry={wrap} context={wrap.context} choiceTarget={target(wrap)}
         parents={noParents} host={host} content={tree} fallback={tree} sourceText={sourceText} />;
     }
   }
@@ -262,7 +271,8 @@ function MountedSlot({ name, entries, sourceText, renderNative, host, children, 
       )}
       {tree}
       {additions.map((item) => {
-        const view = <Inline key={uiToken(item)} entry={item} context={item.context} parents={noParents} host={host} />;
+        const view = <Inline key={uiToken(item)} entry={item} context={item.context}
+          choiceTarget={target(item)} parents={noParents} host={host} />;
         if (!embedded) return view;
         // 设置项和侧栏都是宿主常用操作所在的位置。来源由宿主固定绘制，不取插件表单的文案。
         return (

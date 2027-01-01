@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest';
+import { toolProviderLabels } from '@/lib/localPlugins';
 import {
   DEFAULT_ICON_PATHS,
   FILE_CHANGE_TOOL_NAMES,
@@ -117,19 +118,21 @@ describe('toolPreview', () => {
     );
   });
 
-  it('shows paths for file tools and root for a bare list_directory', () => {
+  it('真实显示查询目录，省略目录时不误报为根目录', () => {
     expect(toolPreview('read_file', { path: '/etc/hosts' })).toBe('/etc/hosts');
     expect(toolPreview('view_image', { path: '/图/1.png' })).toBe('/图/1.png');
     expect(toolSpec('view_image')?.approvalNotice).toContain('模型服务商');
     expect(toolPreview('edit_file', { path: '/etc/hosts' })).toBe('/etc/hosts');
-    expect(toolPreview('list_directory', {})).toBe('/');
-    // 空串也回退到根目录（原实现是真值判断，不是 null 判断）
-    expect(toolPreview('list_directory', { path: '' })).toBe('/');
+    expect(toolPreview('list_directory', {})).toBe('默认目录');
+    expect(toolPreview('list_directory', { path: '/' })).toBe('/');
+    expect(toolPreview('search_files', { pattern: '错误', directory: '/logs' })).toBe('错误 /logs');
+    expect(toolPreview('search_files', { pattern: '错误', path: '/old' })).toBe('错误 /old');
+    expect(toolPreview('list_directory', { path: '' })).toBe('默认目录');
     // 文件工具反之：空路径就是空预览，不回退
     expect(toolPreview('read_file', { path: '' })).toBe('');
   });
 
-  it('本机族与远端同名工具同一条预览口径（只是名字不同）', () => {
+  it('保留本机工具的参数预览', () => {
     expect(toolPreview('local_bash', { command: 'Get-ChildItem' })).toBe('$ Get-ChildItem');
     expect(toolPreview('local_read_file', { path: '/Users/me/notes.txt' })).toBe(
       '/Users/me/notes.txt',
@@ -270,7 +273,7 @@ describe('toolDisplayName / 分组判定', () => {
     expect(toolDisplayName('mcp__plugin__draw').display).toBe('mcp__plugin__draw');
   });
 
-  it('可替换服务按宿主本次快照决定审批视图，不能覆盖命令、文件与 MCP 的审批', () => {
+  it('可替换服务按宿主本次快照决定审批视图，不能覆盖命令、写文件、本机工具与 MCP 的审批', () => {
     const metadata = { kind: 'pluginApproval' };
     for (const name of ['web_search', 'http_get', 'memory', 'memory_recall']) {
       expect(isPluginApproval(name)).toBe(false);
@@ -280,8 +283,25 @@ describe('toolDisplayName / 分组判定', () => {
     expect(toolTargetHost('web_search', '业务字段')).toBe('');
     expect(toolTargetHost('memory', '生产机器')).toBe('生产机器');
     expect(toolTargetHost('local_bash', undefined)).toBe('');
-    for (const name of ['bash', 'local_bash', 'write_file', 'mcp__plugin__example']) {
+    for (const name of [
+      'bash', 'local_bash', 'write_file', 'edit_file', 'read_history',
+      'local_read_file', 'local_list_directory', 'mcp__plugin__example',
+    ]) {
       expect(isPluginApproval(name, metadata)).toBe(false);
+    }
+  });
+
+  it('所有可由插件替换的查询工具都按本次审批快照显示来源，内置调用仍使用原名', () => {
+    for (const kind of Object.keys(toolProviderLabels)) {
+      const name = kind.slice('tool.'.length);
+      expect(isPluginApproval(name), name).toBe(false);
+      expect(isPluginApproval(name, { kind: 'pluginReplacement' }), name).toBe(false);
+      expect(isPluginApproval(name, { kind: 'pluginApproval', toolId: kind }), name).toBe(true);
+      expect(isPluginTool(name), name).toBe(false);
+      expect(toolDisplayName(name).display).toBe(name);
+      expect(toolSpec(name)?.pluginInputNotice).toBeTruthy();
+      expect(toolSpec(name)?.streamsOutput).toBe(true);
+      expect(interruptNoticeKind(name)).toBe('generic');
     }
   });
 
@@ -378,7 +398,9 @@ describe('toolDisplayName / 分组判定', () => {
     expect(toolSpec('bash')?.streamsOutput).toBe(true);
     expect(toolSpec('execute_command')?.streamsOutput).toBe(true);
     expect(toolSpec('local_bash')?.streamsOutput).toBe(true);
-    expect(toolSpec('read_file')?.streamsOutput).toBeUndefined();
+    // 远程工具可以由插件提供并汇报进度，本机工具未开放替换。
+    expect(toolSpec('read_file')?.streamsOutput).toBe(true);
+    expect(toolSpec('local_read_file')?.streamsOutput).toBeUndefined();
     expect(toolSpec('subagent')?.streamsOutput).toBeUndefined();
   });
 

@@ -3,16 +3,16 @@ import { AlertTriangle, ArrowDown, ArrowUp, Check, Plus, X } from 'lucide-react'
 import Button from '@/components/ui/Button';
 import type { PluginControls } from '@/components/settings/PluginDialog';
 import { PluginAccessSummary } from '@/components/settings/PluginModelDisclosure';
-import { ProviderDisclosure } from '@/components/settings/PluginPermissions';
+import { HookLabel, ProviderDisclosure } from '@/components/settings/PluginPermissions';
 import {
-  canProvide, engineTextAccess, hasTaskEngine, hookPermission, pluginAccountIssue,
-  profileHookLabels, providerLabels, providerPermission, toolPermission,
-  type InstalledPlugin, type ProviderKind,
+  builtinProviderLabel, canProvide, engineTextAccess, hasTaskEngine, hookPermission, pluginAccountIssue,
+  profileHookLabels, providerLabels, providerPermission, toolPermission, toolProviderLabels,
+  type InstalledPlugin,
 } from '@/lib/localPlugins';
 import { modelFullLabel } from '@/lib/llmRegistry';
 import { exchangeAccess } from '@/lib/pluginExchange';
 import {
-  canParticipate, profileIssue, profileKinds, profileModelIssue, saveProfile,
+  canParticipate, profileHandlers, profileIssue, profileKinds, profileModelIssue, saveProfile,
   type ProfileCatalog, type ProfileChange, type ProfileDraft,
 } from '@/lib/pluginProfiles';
 
@@ -48,8 +48,101 @@ function PluginDetail({ plugin }: { plugin: InstalledPlugin }) {
   );
 }
 
-function builtinLabel(kind: ProviderKind) {
-  return kind === 'imageGeneration' ? '不使用' : '内置服务';
+function ProcessingOrder({ active }: { active: InstalledPlugin[] }) {
+  const { chains, controllers } = profileHandlers(active);
+  const showIds = new Set(active.map((p) => p.manifest.name)).size < active.length;
+  const names = (plugins: InstalledPlugin[], divider: string) => plugins.map(({ manifest }, index) => (
+    <span key={manifest.id}>
+      {index > 0 && divider}<bdi>{manifest.name}</bdi>{showIds && <>（<bdi>{manifest.id}</bdi>）</>}
+    </span>
+  ));
+  const engines = controllers.filter((plugin) => hasTaskEngine(plugin.manifest, plugin.grants));
+  return (
+    <div className="mt-2 space-y-1 text-meta text-fg-secondary">
+      {active.length > 1 && (
+        <p>用箭头调整同一事件的处理顺序，保存后从新任务开始生效。
+          {active.some(({ manifest, grants }) => exchangeAccess(manifest.services, grants).respond) &&
+            '扩展点按处理方的插件标识顺序运行，不随这里的排序改变。'}
+        </p>
+      )}
+      {chains.map(({ event, chain, notification }) => (
+        <p key={event}><HookLabel event={event} /> · {names(chain, notification || event === 'toolPlan' ? '、' : ' → ')}
+          {notification && '（依次通知，各自异步完成）'}
+          {event === 'toolPlan' && '（都收到原始参数。若多个插件同时要求改写，本次调用会停止）'}
+        </p>
+      ))}
+      {!!controllers.length && engines.length < 2 && (
+        <p className="text-amber-500">{names(controllers, '、')}可通过多个入口决定下一步。同一步若提出多个决定，任务会停止。调整顺序无法解决。</p>
+      )}
+    </div>
+  );
+}
+
+function ProviderGroup({ tools, active, providers, Picker, busy, onChange }: {
+  tools: boolean;
+  active: InstalledPlugin[];
+  providers: ProfileDraft['providers'];
+  Picker: PluginControls['Picker'];
+  busy: boolean;
+  onChange: (next: Pick<ProfileDraft, 'providers'>) => void;
+}) {
+  const rows = providers.flatMap(({ kind, pluginId }) => {
+    if (!profileKinds.includes(kind) || (kind in toolProviderLabels) !== tools) return [];
+    const candidates = active.filter((p) => canProvide(p, kind));
+    return candidates.length || pluginId ? [{ kind, pluginId, candidates }] : [];
+  });
+  if (!rows.length) return null;
+  const reset = () => onChange({
+    providers: providers.map((item) => rows.some((row) => row.kind === item.kind)
+      ? { ...item, pluginId: null } : item),
+  });
+  return (
+    <section className="space-y-3">
+      <div>
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <h3 className="font-medium">{tools ? '替换内置工具' : '服务提供方'}</h3>
+          {rows.some((row) => row.pluginId) && <Button type="button" variant="secondary"
+            size="sm" className="hit-area" disabled={busy} onClick={reset}>
+            {tools ? '恢复内置工具' : '恢复内置服务'}
+          </Button>}
+        </div>
+        <p className="mt-1 text-meta text-fg-secondary">
+          {tools ? '仅在主对话的非计划模式下生效。插件接收工具参数，返回文字。'
+            : '遵守服务总开关。恢复内置服务会同时关闭组合中的图片生成。'}
+          {rows.some((row) => row.candidates.length > 1) && '每项只用选中的提供方，调整顺序不会改选。'}
+        </p>
+      </div>
+      {rows.map(({ kind, pluginId, candidates }) => {
+        const selected = candidates.find((p) => p.manifest.id === pluginId);
+        const label = providerLabels[kind];
+        return (
+          <div className="space-y-1" key={kind}>
+            <p>{label}{candidates.length > 1 && <span className="text-meta text-fg-secondary">
+              {' · '}{candidates.length} 个插件可选
+            </span>}</p>
+            <Picker ariaLabel={label} disabled={busy} value={pluginId ?? ''}
+              onChange={(value) => onChange({
+                providers: providers.map((item) => item.kind === kind
+                  ? { kind, pluginId: value || null } : item),
+              })}
+              options={[
+                ...(pluginId && !selected
+                  ? [{ label: '原选择不可用，请重选', value: pluginId, disabled: true }] : []),
+                { value: '', label: builtinProviderLabel(kind) },
+                ...candidates.map(({ manifest }) => ({
+                  value: manifest.id, label: '插件 · ' + manifest.name, hint: manifest.id + ' · ' + manifest.version,
+                })),
+              ]}
+            />
+            {selected && <p className="text-meta text-fg-secondary">
+              {candidates.length > 1 && <><bdi>{selected.manifest.id}</bdi> · </>}
+              <ProviderDisclosure kind={kind} grants={selected.grants} />
+            </p>}
+          </div>
+        );
+      })}
+    </section>
+  );
 }
 
 interface EditorProps {
@@ -88,9 +181,8 @@ export function PluginProfilesEditor({
   const selectedIds = new Set(active.map((plugin) => plugin.manifest.id));
   const invalid = draft.plugins.filter((member) => !selectedIds.has(member.id));
   const ordered = [...active, ...current.filter((p) => !selectedIds.has(p.manifest.id))];
-  const providers = draft.providers.filter(({ kind, pluginId }) => profileKinds.includes(kind) &&
-    (pluginId || active.some((plugin) => canProvide(plugin, kind))));
   const issue = profileIssue(draft, catalog);
+  const missing = issue?.missing;
   const update = (next: Partial<ProfileDraft>) => onChange({ ...draft, ...next });
   const pick = (id: string, add?: InstalledPlugin) => {
     const plugins = [...draft.plugins];
@@ -165,7 +257,7 @@ export function PluginProfilesEditor({
           不选则本对话关闭这些扩展。模型渠道和界面入口单独管理。
         </p>
         <p className="mt-1 text-meta text-fg-secondary">
-          对话服务在组合中单独选择，默认使用内置服务，图片生成默认关闭。文件、历史搜索、通知和任务排序沿用本机设置。
+          在下方单独选择服务和替换工具。文件管理器、历史搜索、通知和任务排序沿用本机设置。
         </p>
         {invalid.map((p) => (
           <div key={p.id} className="mt-2 flex items-center gap-2 rounded-lg bg-amber-500/10 p-2 text-meta">
@@ -180,13 +272,10 @@ export function PluginProfilesEditor({
         {!current.length && <p className="mt-2 rounded-lg bg-fill-soft p-3 text-meta text-fg-secondary">
           暂无可用的 Agent 插件。可到设置里的「本机插件」安装并授权。
         </p>}
-        {active.length > 1 && <>
-          <p className="mt-2 text-meta text-fg-secondary">同一 Agent 事件按下方编号处理。用箭头调整顺序，保存后从新任务开始生效。
-            {active.some(({ manifest, grants }) => exchangeAccess(manifest.services, grants).respond) &&
-              '扩展点按处理方的插件标识顺序运行，不随这里的排序改变。'}
-          </p>
-          <p aria-live="polite" className="sr-only">处理顺序 · {active.map((p) => p.manifest.name).join('、')}</p>
-        </>}
+        {!!active.length && <ProcessingOrder active={active} />}
+        {active.length > 1 && <p aria-live="polite" className="sr-only">
+          处理顺序 · {active.map((p) => p.manifest.name).join('、')}
+        </p>}
         <div className="mt-2 divide-y divide-edge-subtle">
           {ordered.map((plugin, index) => {
             const selected = index < active.length;
@@ -227,43 +316,24 @@ export function PluginProfilesEditor({
           })}
         </div>
       </section>
-      {!!providers.length && <section className="space-y-3">
-        <div>
-          <h3 className="font-medium">服务提供方</h3>
-          <p className="mt-1 text-meta text-fg-secondary">可选择上方已勾选且获授权的插件。仍遵守各项服务的总开关。</p>
-        </div>
-        {providers.map(({ kind, pluginId }) => {
-          const candidates = active.filter((p) => canProvide(p, kind));
-          const selected = candidates.find((p) => p.manifest.id === pluginId);
-          const label = providerLabels[kind];
-          return (
-            <div className="space-y-1" key={kind}>
-              <p>{label}</p>
-              <Picker ariaLabel={label} disabled={busy} value={pluginId ?? ''}
-                onChange={(value) => update({
-                  providers: draft.providers.map((item) => item.kind === kind
-                    ? { kind, pluginId: value || null } : item),
-                })}
-                options={[
-                  ...(pluginId && !selected
-                    ? [{ label: '原选择不可用，请重选', value: pluginId, disabled: true }] : []),
-                  { value: '', label: builtinLabel(kind) },
-                  ...candidates.map(({ manifest }) => ({
-                    value: manifest.id, label: manifest.name, hint: manifest.id + ' · ' + manifest.version,
-                  })),
-                ]}
-              />
-              {selected && <p className="text-meta text-fg-secondary">
-                <ProviderDisclosure kind={kind} grants={selected.grants} />
-              </p>}
-            </div>
-          );
-        })}
-      </section>}
+      <ProviderGroup tools={false} active={active} providers={draft.providers} Picker={Picker} busy={busy} onChange={update} />
+      <ProviderGroup tools active={active} providers={draft.providers} Picker={Picker} busy={busy} onChange={update} />
       {inUse > 0 && <p className="text-meta text-amber-500">
         保存会更新使用此组合的 {inUse} 个对话。模型仅在重新选用时切换。
       </p>}
-      {issue && <p role="status" className="text-meta text-amber-500">{issue}</p>}
+      {issue && <div className="flex flex-wrap items-center gap-2">
+        <div className="min-w-0 flex-1 basis-48 text-meta">
+          <p role="status" className="text-amber-500">{issue.message}</p>
+          {missing && <p className="text-fg-secondary">
+            <bdi>{missing.manifest.id}</bdi> · {describePlugin(missing)}
+          </p>}
+        </div>
+        {missing && <Button type="button" variant="secondary" size="sm" className="hit-area"
+          disabled={busy} aria-label={'加入协作插件 ' + missing.manifest.id}
+          onClick={() => pick(missing.manifest.id, missing)}>
+          <Plus size={14} aria-hidden />加入协作插件
+        </Button>}
+      </div>}
       <div className="flex flex-wrap items-center justify-end gap-2">
         {id && <Button type="button" variant="ghost" className="mr-auto text-red-500"
           disabled={busy} onClick={() => setRemoving(true)}>删除组合</Button>}

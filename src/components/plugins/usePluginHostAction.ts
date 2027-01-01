@@ -72,6 +72,7 @@ type Status = 'confirming' | 'running' | 'cancelling';
 /** 插件只声明意图。可信按钮点击后由宿主确认，并用点击时的入口、修订和目标执行。 */
 export function usePluginHostAction(
   entry: UiRegistration, host: PluginHost | undefined, active: boolean, clear: () => void, conflict: () => void,
+  choicesCurrent?: () => boolean,
 ) {
   const prompts = useContext(HostPrompts);
   const runtime = useContext(PluginUiRuntime);
@@ -124,6 +125,10 @@ export function usePluginHostAction(
         if (signal.aborted || lifetime?.aborted || current.current !== controller) {
           throw new DOMException('已取消', 'AbortError');
         }
+        if (!submitted) checkChoices();
+      }
+      function checkChoices() {
+        if (choicesCurrent && !choicesCurrent()) throw new Error('联动选项已更改，请核对后重新操作。');
       }
       async function authorize() {
         checkActive();
@@ -132,6 +137,7 @@ export function usePluginHostAction(
       async function verify() {
         await authorize();
         checkActive();
+        checkChoices();
         guard?.();
       }
 

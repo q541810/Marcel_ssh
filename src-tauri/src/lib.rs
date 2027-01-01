@@ -1219,6 +1219,7 @@ pub fn run() {
             commands::plugins::plugin_profile_change,
             commands::plugins::plugin_ui_service_state,
             commands::plugins::plugin_providers,
+            commands::plugins::plugin_reset_providers,
             commands::plugins::plugin_select_provider,
             commands::plugin_files::plugin_artifact_list,
             commands::plugin_files::plugin_artifact_info,

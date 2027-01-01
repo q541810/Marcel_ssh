@@ -8,6 +8,13 @@ function tool(toolName: string, extra: Partial<AgentMessage> = {}): AgentMessage
 }
 
 describe('tool call summaries', () => {
+  it('不把插件接管的读取和真正的服务器读取合并计数', () => {
+    const replacement = tool('read_file');
+    replacement.toolResult!.metadata = { kind: 'pluginReplacement', pluginId: 'demo.index' };
+    expect(toolCallSummaryLabel([replacement, tool('read_file'), replacement]))
+      .toBe('执行read_file（插件）*2,read_file');
+  });
+
   it('折叠标题汇总插件调用次数，不暴露内部注册名', () => {
     expect(toolCallSummaryLabel([
       tool('plugin__org_example__draw__abcd0123abcd0123'), tool('bash'),

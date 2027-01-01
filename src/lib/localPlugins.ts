@@ -3,7 +3,9 @@ import { open } from '@tauri-apps/plugin-dialog';
 import { parseAppError } from './errors';
 import { withForegroundKeepAlive } from './mobileBridge';
 import { isDialogCancelled } from './sftp-helpers';
-import { hasExchange, type ExchangeServices } from './pluginExchange';
+import {
+  bindingUnavailable, hasExchange, subscribedPermission, type ExchangeBinding, type ExchangeServices,
+} from './pluginExchange';
 import type { UiContribution, UiRegistration } from './pluginUi';
 
 export const MODEL_PROVIDER_PERMISSION = 'model.provider';
@@ -63,6 +65,14 @@ export interface PluginTool {
   op: number;
 }
 
+export const toolProviderLabels = {
+  'tool.search_files': '搜索文件',
+  'tool.read_file': '读取文件',
+  'tool.list_directory': '列出目录',
+  'tool.system_info': '系统信息',
+  'tool.connection_info': '连接信息',
+} as const;
+
 /** 这些服务可由对话组合单独选择。其余服务始终跟随本机设置。 */
 export const profileProviderLabels = {
   memory: '长期记忆',
@@ -72,6 +82,7 @@ export const profileProviderLabels = {
   conversationTitle: '对话标题',
   historySummary: '历史压缩',
   modelRouting: '模型路由',
+  ...toolProviderLabels,
 };
 export const providerLabels = {
   ...profileProviderLabels,
@@ -83,6 +94,8 @@ export const providerLabels = {
   taskPolicy: '任务排序',
 };
 export type ProviderKind = keyof typeof providerLabels;
+export const builtinProviderLabel = (kind: ProviderKind) =>
+  kind === 'imageGeneration' ? '不使用' : kind in toolProviderLabels ? '内置工具' : '内置服务';
 
 export interface ServiceProvider {
   kind: ProviderKind;
@@ -351,6 +364,49 @@ export function canProvide(plugin: InstalledPlugin, kind: ProviderKind) {
     grants.includes(providerPermission(kind)));
 }
 
+/** 仅判断清单中谁必须选，版本、传递依赖和授权由宿主检查。 */
+export function requiredDependencies({ services, permissions }: PluginManifest) {
+  const required = new Set(permissions.required);
+  return [
+    ...(services?.requires ?? []).filter((item) => required.has('require:' + item.id))
+      .map((item) => ({ ...item, kind: 'capability' as const })),
+    ...(services?.subscribes ?? []).filter((item) => required.has(subscribedPermission(item)))
+      .map((item) => ({ ...item, kind: 'event' as const })),
+  ];
+}
+
+export function providerDependencyIssue(plugin: InstalledPlugin, rows: ExchangeBinding[] | null, error?: string) {
+  const requirements = requiredDependencies(plugin.manifest);
+  if (!requirements.length) return null;
+  if (error) return '无法核对依赖，请刷新本机插件列表。';
+  if (!rows) return '正在核对依赖…';
+  for (const requirement of requirements) {
+    const dep = rows.find((row) => row.consumerId === plugin.manifest.id &&
+      row.kind === requirement.kind && row.id === requirement.id);
+    if (!dep || !dep.required || dep.consumerRevision !== plugin.revision) {
+      return '依赖信息已变化，请刷新本机插件列表。';
+    }
+    if (bindingUnavailable(dep, plugin.revision)) {
+      return '「' + requirement.name + '」尚未就绪，请前往「插件协作」检查依赖。';
+    }
+  }
+  return null;
+}
+
+export function invalidProviderReason(binding: ProviderBinding, plugins: InstalledPlugin[]) {
+  const plugin = plugins.find((item) => item.manifest.id === binding.pluginId);
+  if (!plugin) return '本机找不到此插件。';
+  if (plugin.problem) return plugin.problem;
+  if (!plugin.enabled) return '插件已停用，请先在「管理」中启用。';
+  if (plugin.needsRegrant) return '插件需要重新授权。';
+  if (!plugin.manifest.services?.providers?.some((item) => item.kind === binding.kind)) {
+    return '当前版本不再提供这项服务。';
+  }
+  if (!plugin.grants.includes(providerPermission(binding.kind))) return '请先在「管理」中授权这项服务。';
+  if (!plugin.services) return '本机暂时无法使用此插件的服务。';
+  return '插件或授权已更改。';
+}
+
 export function grantedRoutes(manifest: PluginManifest, grants: string[]) {
   return manifest.services?.routes.filter((route) => grants.includes(routePermission(route))) ?? [];
 }
@@ -481,6 +537,12 @@ function notifyChange<T>(result: T): T {
 }
 
 export const pluginProviders = () => invoke<ProviderBinding[]>('plugin_providers');
+
+/** 只撤回用户确认的整组选择，另一窗口有改动时整批重选。 */
+export const pluginResetProviders = (bindings: ProviderBinding[]) =>
+  invoke<ProviderBinding[]>('plugin_reset_providers', {
+    expected: bindings.map(({ kind, selection }) => ({ kind, selection })),
+  }).then(notifyChange);
 
 /** 只提交确认时看到的选择和插件修订。切换不隐式安装、启用或修改权限。 */
 export const pluginSelectProvider = (

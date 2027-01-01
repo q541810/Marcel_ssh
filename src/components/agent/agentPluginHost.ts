@@ -232,6 +232,7 @@ export function agentPluginTargets(options: Options): AgentPluginTargets {
 
   const input: PluginHost = {
     ...base, actions, guard,
+    choiceScope: JSON.stringify([sessionId, connectionId, connectionEpoch, conversationId, draftKey]),
     preview: (op) => op === 'draft.read' ? text() : undefined,
   };
 

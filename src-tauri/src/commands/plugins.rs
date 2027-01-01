@@ -176,6 +176,25 @@ pub async fn plugin_providers(
 
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
+pub struct ProviderSelection {
+    kind: ProviderKind,
+    selection: String,
+}
+
+#[tauri::command]
+pub async fn plugin_reset_providers(
+    manager: State<'_, PluginManager>,
+    expected: Vec<ProviderSelection>,
+) -> Result<Vec<ProviderBinding>, AppError> {
+    let selections = expected
+        .into_iter()
+        .map(|s| (s.kind, s.selection))
+        .collect();
+    Ok(manager.reset_providers(selections).await?)
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ProviderTarget {
     id: String,
     revision: String,

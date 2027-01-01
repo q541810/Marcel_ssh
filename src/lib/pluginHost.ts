@@ -36,6 +36,8 @@ export interface HostRequest {
 /** key 区分同一入口的不同目标，不能用作鉴权凭据，也不作为插件模板数据。 */
 export interface PluginHost {
   key: string;
+  /** 仅供同一连接代次下的对话表单恢复用户选择，不用于操作、审批或插件输入。 */
+  choiceScope?: string;
   /** 供宿主复核调用目标的实际对话或连接，不随插件输入变化。 */
   scopeId?: string;
   /** 由操作所属的会话或文件面板维护，不随临时菜单卸载。 */

@@ -9,7 +9,9 @@ import MobileSelect from '@/mobile/ui/MobileSelect';
 import { resetBackHandlers } from '@/lib/backHandler';
 import { emptyRegistry, pluginChannelUrl } from '@/lib/llmRegistry';
 import { accountPlugin, multiModelPlugin } from '@/lib/modelPlugin.test-fixture';
-import { publishPluginList, type InstalledPlugin } from '@/lib/localPlugins';
+import {
+  publishPluginList, toolProviderLabels, type InstalledPlugin, type ProviderBinding,
+} from '@/lib/localPlugins';
 import type { ExchangeBinding } from '@/lib/pluginExchange';
 import type { LlmRegistry } from '@/lib/types';
 import { newProfile, type PluginProfile, type ProfileState } from '@/lib/pluginProfiles';
@@ -38,6 +40,8 @@ const write = vi.fn<() => Promise<ProfileState>>();
 let profiles: ProfileState;
 let plugins: InstalledPlugin[];
 let bindings: ExchangeBinding[];
+let globalProviders: ProviderBinding[];
+let providerError: string;
 let root: Root;
 let container: HTMLDivElement;
 
@@ -48,11 +52,16 @@ beforeEach(() => {
   profiles = { profiles: [saved], activeId: null, selection: 's1' };
   plugins = [installed];
   bindings = [];
+  globalProviders = [];
+  providerError = '';
   model.mockResolvedValue(undefined);
   ipc.mockImplementation(async (cmd) => {
     switch (cmd) {
       case 'plugin_profiles': return profiles;
       case 'plugin_list': return plugins;
+      case 'plugin_providers':
+        if (providerError) throw { kind: 'PluginStorage', message: providerError };
+        return globalProviders;
       case 'plugin_exchange_list': return bindings;
       case 'plugin_profile_change': return write();
       default: throw new Error('意外调用 ' + cmd);
@@ -177,8 +186,10 @@ describe.each([false, true])('会话插件组合 手机=%s', (mobile) => {
 
   it('查看和调整处理顺序，按成员修订保存，取消编辑保留原顺序', async () => {
     const extra = accountPlugin('example.z', '校对');
-    extra.manifest.services!.hooks = [{ event: 'replyTransform', op: 5 }];
-    extra.grants.push('hook:replyTransform');
+    extra.manifest.services!.hooks = [
+      { event: 'replyTransform', op: 5 }, { event: 'afterTool', op: 6 }, { event: 'toolPlan', op: 7 },
+    ];
+    extra.grants.push('hook:replyTransform', 'hook:afterTool', 'hook:toolPlan');
     const last = { id: extra.manifest.id, revision: extra.revision, name: extra.manifest.name };
     const other = { id: 'example.a', name: '整理', revision: 'rev-first' };
     plugins = [
@@ -192,11 +203,15 @@ describe.each([false, true])('会话插件组合 手机=%s', (mobile) => {
     await open(mobile);
     expect(document.body.textContent).toContain('处理顺序 · 校对 → 整理');
     await click('编辑组合 日常');
+    expect(document.body.textContent).toContain('改写模型回复 · 校对 → 整理');
+    expect(document.body.textContent).toContain('执行工具后 · 校对、整理（依次通知，各自异步完成）');
+    expect(document.body.textContent).toContain('调整工具调用 · 校对、整理（都收到原始参数。若多个插件同时要求改写，本次调用会停止）');
     expect(selected()).toEqual(['校对 · example.z', '整理 · example.a']);
     expect(button('上移 校对 · example.z').disabled).toBe(true);
     expect(button('下移 整理 · example.a').disabled).toBe(true);
     button('下移 校对 · example.z').focus();
     await click('下移 校对 · example.z');
+    expect(document.body.textContent).toContain('改写模型回复 · 整理 → 校对');
     expect(selected()).toEqual(['整理 · example.a', '校对 · example.z']);
     expect(button('下移 校对 · example.z').disabled).toBe(true);
     expect(document.activeElement).toBe(button('上移 校对 · example.z'));
@@ -220,6 +235,119 @@ describe.each([false, true])('会话插件组合 手机=%s', (mobile) => {
     });
     expect(document.body.textContent).toContain('处理顺序 · 整理 → 校对');
     expect(model).not.toHaveBeenCalled();
+  });
+
+  it('多个流程入口可共同选用，提示同一步做出多个决定会停止，不把排序当成覆盖', async () => {
+    const first = accountPlugin('decision.one', '分配');
+    const other = accountPlugin('decision.two', '督办');
+    first.manifest.services!.hooks = [{ event: 'workflow', op: 1 }];
+    first.grants.push('hook:workflow');
+    other.manifest.services!.hooks = [{ event: 'agentEngine', op: 1 }];
+    other.grants.push('hook:agentEngine');
+    plugins = [installed, first, other];
+    await open(mobile);
+    await click('编辑组合 日常');
+    await click('分配 · decision.one');
+    expect(document.body.textContent).not.toContain('同一步若提出多个决定');
+    await click('督办 · decision.two');
+    expect(document.body.textContent).toContain('同一步若提出多个决定');
+    expect(button('保存组合').disabled).toBe(false);
+    await click('分配 · decision.one');
+    expect(document.body.textContent).not.toContain('同一步若提出多个决定');
+  });
+
+  it('跟随全局时显示实际对话服务和失效项，后台变更复用清单，不向对话引入设备级选择', async () => {
+    const binding: ProviderBinding = {
+      kind: 'memory', name: member.name, pluginId: member.id, revision: member.revision,
+      selection: 's', changedAt: 0,
+    };
+    globalProviders = [binding, { ...binding, kind: 'tool.search_files', revision: null },
+      { ...binding, kind: 'notification', revision: null }];
+    await open(mobile);
+    expect(document.body.textContent).toContain('长期记忆 · 外部记忆');
+    expect(document.body.textContent).toContain('搜索文件 · 外部记忆（example.memory） · 已失效');
+    expect(document.body.textContent).not.toContain('完成通知');
+    globalProviders = [];
+    await act(async () => publishPluginList(plugins));
+    expect(document.body.textContent).not.toContain('搜索文件 · 外部记忆');
+    expect(ipc.mock.calls.filter(([name]) => name === 'plugin_list')).toHaveLength(1);
+    expect(write).not.toHaveBeenCalled();
+  });
+
+  it('全局预览读取失败时仍可编辑独立组合，重试不更改任何选择', async () => {
+    providerError = '本机服务暂时不可读';
+    await open(mobile);
+    expect(document.body.textContent).toContain('全局服务读取失败，本机服务暂时不可读');
+    expect(button('编辑组合 日常').disabled).toBe(false);
+    providerError = '';
+    await click('重新读取');
+    expect(document.body.textContent).not.toContain('全局服务读取失败');
+    expect(write).not.toHaveBeenCalled();
+  });
+
+  it('组合替换同名工具只执行显式选择，换序或移除成员不会自动选中另一个，恢复内置分组提交', async () => {
+    const a = accountPlugin('reader.a', '文件插件');
+    a.manifest.services!.providers = [{ kind: 'tool.read_file', op: 1 }, { kind: 'tool.system_info', op: 2 }];
+    a.grants.push('provider:tool.read_file');
+    const b = structuredClone(a);
+    b.manifest.id = 'reader.b';
+    b.revision = 'b';
+    plugins = [installed, a, b];
+    await open(mobile);
+    await click('编辑组合 日常');
+    await click('文件插件 · reader.a');
+    await click('文件插件 · reader.b');
+    expect(document.body.textContent).toContain('读取文件 · 2 个插件可选');
+    expect(document.body.textContent).not.toContain('系统信息');
+    expect(document.body.textContent).not.toContain('恢复内置工具');
+    await pick('长期记忆', member.name);
+    await pick('读取文件', 'reader.b');
+    expect(document.body.textContent).toContain('reader.b · 接收文件路径');
+    expect(document.body.textContent).toContain('切回内置工具并启动新任务');
+    await click('上移 文件插件 · reader.b');
+    expect(document.body.textContent).toContain('reader.b · 接收文件路径');
+    await click('文件插件 · reader.b');
+    expect(button('保存组合').disabled).toBe(true);
+    expect(document.body.textContent).toContain('原选择不可用');
+    await click('恢复内置工具');
+    expect(write).not.toHaveBeenCalled();
+    expect(button('保存组合').disabled).toBe(false);
+    write.mockResolvedValueOnce(profiles);
+    await click('保存组合');
+    expect(ipc).toHaveBeenLastCalledWith('plugin_profile_change', {
+      conversationId: '对话一', change: { op: 'save', profile: expect.objectContaining({
+        providers: saved.providers.map((choice) => choice.kind === 'memory' ? { ...choice, pluginId: member.id } : choice),
+      }) },
+    });
+  });
+
+  it('替换工具只按成员修订写入当前组合，恢复服务不会清掉工具选择，工具失效后保留原目标', async () => {
+    const tool = structuredClone(installed);
+    tool.manifest.services!.providers!.push({ kind: 'tool.search_files', op: 6 }, { kind: 'imageGeneration', op: 7 });
+    tool.grants.push('provider:tool.search_files', 'provider:imageGeneration');
+    plugins = [tool];
+    await open(mobile);
+    await click('编辑组合 日常');
+    await pick('搜索文件', member.name);
+    await pick('图片生成', member.name);
+    await pick('长期记忆', member.name);
+    await click('恢复内置服务');
+    expect(write).not.toHaveBeenCalled();
+    const providers = saved.providers.map((choice) =>
+      choice.kind === 'tool.search_files' ? { ...choice, pluginId: member.id } : choice);
+    profiles = { ...profiles, profiles: [{ ...saved, providers }] };
+    write.mockResolvedValueOnce(profiles);
+    await click('保存组合');
+    expect(ipc).toHaveBeenLastCalledWith('plugin_profile_change', {
+      conversationId: '对话一', change: { op: 'save', profile: expect.objectContaining({ providers }) },
+    });
+    expect(document.body.textContent).toContain('替换工具 · 搜索文件 · 外部记忆');
+    expect(model).not.toHaveBeenCalled();
+    profiles = { ...profiles, profiles: [{ ...saved, providers, plugins: [{ ...member, revision: null }] }] };
+    await act(async () => publishPluginList([{ ...tool, revision: 'new' }]));
+    expect(document.body.textContent).toContain('替换工具 · 搜索文件 · 外部记忆 · 已失效');
+    expect(button('选用组合 日常').disabled).toBe(true);
+    expect(write).toHaveBeenCalledTimes(1);
   });
 
   it('重新选择失效成员留在原位置，未确认前无法借排序恢复它', async () => {
@@ -289,6 +417,7 @@ describe.each([false, true])('会话插件组合 手机=%s', (mobile) => {
     }));
     expect(providers.map(({ kind }) => kind)).toEqual([
       'memory', 'webSearch', 'webFetch', 'imageGeneration', 'conversationTitle', 'historySummary', 'modelRouting',
+      ...Object.keys(toolProviderLabels),
     ]);
     const first = { ...profiles, profiles: [{ ...saved, providers }] };
     write.mockResolvedValueOnce(first);
@@ -370,7 +499,13 @@ describe.each([false, true])('会话插件组合 手机=%s', (mobile) => {
     await open(mobile, models);
     expect(document.body.textContent).toContain('请把「翻译工具」加入组合');
     await click('编辑组合 日常');
-    await click('翻译工具 · translator');
+    await act(async () => publishPluginList([consumer, { ...dependency, revision: 'new' }]));
+    expect(document.body.textContent).toContain('协作插件已变化');
+    expect(document.querySelector('[aria-label="加入协作插件 translator"]')).toBeNull();
+    expect(button('保存组合').disabled).toBe(true);
+    await act(async () => publishPluginList(plugins));
+    await click('加入协作插件 translator');
+    expect(button('翻译工具 · translator').getAttribute('aria-checked')).toBe('true');
     expect(document.body.textContent).toContain('本机未安装该插件');
     expect(button('保存组合').disabled).toBe(true);
     expect(write).not.toHaveBeenCalled();

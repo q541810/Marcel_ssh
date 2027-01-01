@@ -2,9 +2,9 @@ import { invoke } from '@tauri-apps/api/core';
 import { findChannel, findModel, isPluginChannel } from './llmRegistry';
 import {
   canProvide, hasTaskEngine, hookPermission, profileProviderLabels, providerLabels, toolPermission,
-  type InstalledPlugin, type ProviderKind,
+  type HookEvent, type InstalledPlugin, type ProviderKind,
 } from './localPlugins';
-import { exchangeAccess, type ExchangeBinding } from './pluginExchange';
+import { bindingUnavailable, exchangeAccess, type ExchangeBinding } from './pluginExchange';
 import { pluginChannelStatus } from './useModelPlugins';
 import type { LlmRegistry } from './types';
 
@@ -84,9 +84,32 @@ export function canParticipate(plugin: InstalledPlugin) {
     exchangeAccess(services, grants).any);
 }
 
-function bindingUnavailable(dep: ExchangeBinding, revision: string | null | undefined) {
-  return !dep.pluginId || !dep.revision || !dep.granted || !!dep.problem ||
-    dep.waitingForDependencies || dep.consumerRevision !== revision;
+const decisions = new Set<HookEvent>(['workflow', 'agentDriver', 'agentTeam', 'agentEngine']);
+const notifications = new Set<HookEvent>(['afterTool', 'taskFinished', 'conversationEnd']);
+
+/** 可组合事件按成员顺序增强，通知只保证投递顺序。流程入口共存时提示冲突风险。 */
+export function profileHandlers(active: InstalledPlugin[]) {
+  const handlers = new Map<HookEvent, InstalledPlugin[]>();
+  const controllers = new Set<InstalledPlugin>();
+  let decisionCount = 0;
+  for (const plugin of active) {
+    for (const hook of plugin.manifest.services?.hooks ?? []) {
+      if (!plugin.grants.includes(hookPermission(hook))) continue;
+      if (decisions.has(hook.event)) {
+        decisionCount++;
+        controllers.add(plugin);
+      } else {
+        const chain = handlers.get(hook.event) ?? [];
+        chain.push(plugin);
+        handlers.set(hook.event, chain);
+      }
+    }
+  }
+  return {
+    chains: [...handlers].flatMap(([event, chain]) => chain.length > 1
+      ? [{ event, chain, notification: notifications.has(event) }] : []),
+    controllers: decisionCount > 1 ? [...controllers] : [],
+  };
 }
 
 export function profileModelIssue(modelId: string | null, { registry, plugins, bindings }: ProfileCatalog) {
@@ -106,17 +129,23 @@ export function profileModelIssue(modelId: string | null, { registry, plugins, b
     : null;
 }
 
+interface ProfileIssue {
+  message: string;
+  /** 只提供与本机已选协作目标修订完全一致的候选，用户仍需亲自加入。 */
+  missing?: InstalledPlugin;
+}
+
 /** 本机选择器只提示当前能发现的缺项。完整资格、依赖和竞态由宿主复核。 */
-export function profileIssue(draft: ProfileDraft, catalog: ProfileCatalog) {
+export function profileIssue(draft: ProfileDraft, catalog: ProfileCatalog): ProfileIssue | null {
   const members = new Map(draft.plugins.map((member) => [member.id, member]));
   let engine: ProfileMember | undefined;
   for (const member of members.values()) {
     const plugin = catalog.plugins.find((p) => p.manifest.id === member.id && p.revision === member.revision);
     if (!member.revision || !plugin || !canParticipate(plugin)) {
-      return '「' + member.name + '」已失效，请移除或重新选择';
+      return { message: '「' + member.name + '」已失效，请移除或重新选择' };
     }
     if (hasTaskEngine(plugin.manifest, plugin.grants)) {
-      if (engine) return `「${engine.name}」和「${member.name}」都会接管任务流程，请只选择其中一个`;
+      if (engine) return { message: `「${engine.name}」和「${member.name}」都会接管任务流程，请只选择其中一个` };
       engine = member;
     }
   }
@@ -124,18 +153,24 @@ export function profileIssue(draft: ProfileDraft, catalog: ProfileCatalog) {
     if (!pluginId) continue;
     if (!members.has(pluginId) || !catalog.plugins.some((plugin) =>
       plugin.manifest.id === pluginId && canProvide(plugin, kind))) {
-      return '请重新选择' + providerLabels[kind] + '服务';
+      return { message: '请重新选择「' + providerLabels[kind] + '」的提供方，或恢复内置设置' };
     }
   }
   for (const dep of catalog.bindings) {
     if (!dep.required || !members.has(dep.consumerId)) continue;
     const need = '「' + dep.consumerName + '」需要「' + dep.name + '」';
     if (!dep.pluginId || bindingUnavailable(dep, members.get(dep.consumerId)?.revision)) {
-      return need + '，请先到本机插件检查协作设置';
+      return { message: need + '，请先到本机插件检查协作设置' };
     }
     if (dep.revision !== members.get(dep.pluginId)?.revision) {
-      return need + '，请把「' + (dep.providerName || dep.pluginId) + '」加入组合';
+      const missing = catalog.plugins.find((plugin) => plugin.manifest.id === dep.pluginId &&
+        plugin.revision === dep.revision && canParticipate(plugin));
+      if (!missing || members.has(dep.pluginId)) {
+        return { message: need + '，协作插件已变化，请先到本机插件重新检查连接' };
+      }
+      return { message: need + '，请把「' + (dep.providerName || dep.pluginId) + '」加入组合', missing };
     }
   }
-  return profileModelIssue(draft.modelId, catalog);
+  const message = profileModelIssue(draft.modelId, catalog);
+  return message ? { message } : null;
 }
