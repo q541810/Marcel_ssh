@@ -1,6 +1,6 @@
 //! 服务调用和模型请求各占一份实例。一次调用的多步往返、流式事件共享状态，
 //! 完成后不进入手动缓存，也不会交给另一次请求或重试。
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use tokio::sync::watch;
@@ -9,12 +9,13 @@ use zeroize::Zeroizing;
 
 use super::diagnostics::{Kind, Outcome, Peak, Trace};
 use super::dispatch::Dispatch;
-use super::execution::{Idle, Pool, Slot, Target, Ticket};
+use super::execution::{Idle, Pool, Reservation, Slot, Target, Ticket};
 use super::extensions::Authority;
 use super::manager::{blocking, enabled};
 use super::registry::Registry;
+use super::resources::Permit;
 use super::runtime::{Guest, Program};
-use super::workflow::{Entry, Workflow};
+use super::workflow::{network, object, Entry, Workflow};
 use super::{
     AccountCredential, Installed, ModelProvider, PluginError, PluginManager, Result,
     MAX_BUFFER_BYTES,
@@ -57,9 +58,39 @@ impl Instance {
 pub(crate) struct ModelSession {
     revision: String,
     provider: ModelProvider,
+    route: ModelRoute,
     guest: GuestSession,
     authority: Authority,
     trace: Trace,
+}
+
+// 只按清单选通道，不能从空地址或返回正文猜测。撤权监视早于请求转换启动，
+// 发包取得的许可必须对同一次尝试已经启动的监视器可见，且不能中途更换。
+#[derive(Clone)]
+enum ModelRoute {
+    Fixed,
+    Network(Arc<OnceLock<Permit>>),
+}
+
+impl ModelRoute {
+    async fn verify(&self, authority: &Authority) -> Result<()> {
+        if let Self::Network(slot) = self {
+            if let Some(permit) = slot.get() {
+                return permit.verify().await;
+            }
+        }
+        authority.verify().await
+    }
+}
+
+fn network_request(output: &str) -> Result<network::Network> {
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Request {
+        network: network::Network,
+    }
+    // Network 自行核对内层对象，不先转 Value 覆盖重复键或改写数字。
+    Ok(object::<Request>(output)?.network)
 }
 
 pub(super) struct GuestSession {
@@ -72,13 +103,6 @@ pub(super) struct GuestSession {
 pub(super) struct Paused {
     ticket: Ticket,
     extension: bool,
-}
-
-/// 协作请求在已有的池中借还。主任务里的嵌套工具先彻底归还名额，
-/// 确认、执行和分享结束后再按本轮原依赖的峰值重新申请。
-pub(super) enum ResumeSlots<'a> {
-    Borrow(&'a Pool),
-    Acquire(usize),
 }
 
 /// 旧客户端要求完整路径是单个插件标识，否则连其他设置也无法同步。
@@ -118,7 +142,7 @@ fn model_unavailable() -> PluginError {
 }
 
 impl Installed {
-    fn selected_model(&self, variant: Option<&str>) -> Result<(ModelProvider, &str)> {
+    fn selected_model(&self, variant: Option<&str>) -> Result<(ModelProvider, &str, ModelRoute)> {
         if !self.enabled
             || self.needs_regrant
             || self.problem.is_some()
@@ -132,7 +156,7 @@ impl Installed {
                 .model_provider
                 .clone()
                 .ok_or_else(model_unavailable)?;
-            return Ok((provider, &self.manifest.name));
+            return Ok((provider, &self.manifest.name, ModelRoute::Fixed));
         };
         let services = self
             .manifest
@@ -144,6 +168,22 @@ impl Installed {
             .iter()
             .find(|p| p.id == id)
             .ok_or_else(model_unavailable)?;
+        if provider.uses_network() {
+            if !self.services_available()
+                || !services.requests_network()
+                || !self
+                    .grants
+                    .iter()
+                    .any(|g| g == super::package::NETWORK_REQUEST)
+            {
+                return Err(model_unavailable());
+            }
+            return Ok((
+                provider.network_provider(),
+                &provider.name,
+                ModelRoute::Network(Default::default()),
+            ));
+        }
         let route = provider.route(services).ok_or_else(model_unavailable)?;
         if !self.services_available()
             || !self.grants.contains(&route.permission())
@@ -153,7 +193,7 @@ impl Installed {
                 "请先授权此模型供应商所需的网络服务和账号".into(),
             ));
         }
-        Ok((provider.resolve(route), &provider.name))
+        Ok((provider.resolve(route), &provider.name, ModelRoute::Fixed))
     }
 }
 
@@ -179,7 +219,7 @@ impl PluginManager {
         })
         .await?
         .ok_or_else(model_unavailable)?;
-        let (provider, name) = item.selected_model(variant)?;
+        let (provider, name, _) = item.selected_model(variant)?;
         let label = if variant.is_some() {
             format!("{} · {name}", item.manifest.name)
         } else {
@@ -254,7 +294,7 @@ impl PluginManager {
                 }))
                 .await,
         )?;
-        let (provider, _) = trace.stage(current.selected_model(variant))?;
+        let (provider, _, route) = trace.stage(current.selected_model(variant))?;
 
         let revision = current.revision.clone();
         let plan = trace.stage(Dispatch::plan(self, &current, &ticket, true).await)?;
@@ -276,6 +316,7 @@ impl PluginManager {
         Ok(ModelSession {
             revision,
             provider,
+            route,
             guest,
             authority,
             trace,
@@ -389,32 +430,36 @@ impl GuestSession {
         })
     }
 
+    /// 根调用可交还整组名额；协作方仍须从祖先持有的池中借还。
+    pub(super) fn pause_network(&mut self) -> Result<(Paused, Reservation)> {
+        let nested = self
+            .workflow
+            .as_ref()
+            .and_then(|w| w.dispatch.as_ref())
+            .is_some_and(|d| d.nested());
+        let (_, instance) = self.active.as_ref().ok_or(PluginError::Cancelled)?;
+        let reservation = instance.slot.reservation(nested);
+        Ok((self.pause()?, reservation))
+    }
+
     /// 新实例只能重新加载原修订，不把实例内存序列化或调换到磁盘。
     pub(super) async fn resume(
         &mut self,
-        host: &PluginManager,
-        slots: ResumeSlots<'_>,
+        db: &Arc<Registry>,
+        slots: Reservation,
         target: &Target,
         paused: Paused,
     ) -> Result<()> {
         let Paused { ticket, extension } = paused;
         let key = target.clone();
-        let registry = host.registry.clone();
+        let registry = db.clone();
         let current = ticket
             .wait(blocking(move || enabled(&registry, &key)))
             .await?;
-        let key = extension.then_some(target);
-        let slot = match slots {
-            ResumeSlots::Borrow(pool) => host.execution.borrow_slot(pool, key, extension)?,
-            ResumeSlots::Acquire(count) => {
-                ticket
-                    .wait(host.execution.reserve_group(key, extension, count))
-                    .await?
-            }
-        };
+        let slot = ticket.reacquire(target, extension, slots).await?;
         let dispatch = self.workflow.as_ref().and_then(|w| w.dispatch.clone());
         let restored = Self::load(
-            host.registry.clone(),
+            db.clone(),
             current,
             ticket,
             slot,
@@ -494,19 +539,20 @@ impl ModelSession {
     /// 同一进程的撤销由票据立即通知。共用插件库的另一个进程可能在
     /// 等待鉴权、网络或 SSE 时撤权，发包和交付终态前必须另行查库。
     pub(crate) async fn verify_revision(&mut self) -> Result<()> {
-        self.authority.verify().await?;
+        self.route.verify(&self.authority).await?;
         super::workflow::active(&self.guest.cancel)
     }
 
-    /// 网络长时间无数据也能及时停止，同时避免每个 token 都查一次 SQLite。
+    /// 即使网络长时间无数据也要检查撤权；按需网络另外在帧交付前复核许可。
     pub(crate) fn watch_revision(
         &self,
     ) -> impl std::future::Future<Output = PluginError> + Send + 'static {
         let authority = self.authority.clone();
+        let route = self.route.clone();
         async move {
             loop {
                 tokio::time::sleep(Duration::from_secs(1)).await;
-                if let Err(error) = authority.verify().await {
+                if let Err(error) = route.verify(&authority).await {
                     return error;
                 }
             }
@@ -523,6 +569,37 @@ impl ModelSession {
 
     pub(crate) fn cancel_receiver(&self) -> watch::Receiver<bool> {
         self.guest.cancel_receiver()
+    }
+
+    pub(crate) fn uses_network(&self) -> bool {
+        matches!(self.route, ModelRoute::Network(_))
+    }
+
+    /// 审批前 requestOp 已归还协作名额。只保留本次实例和票据供后续 eventOp 使用，
+    /// 不持有数据库锁，也不再申请实例；取消时连同审批等待或响应一起丢弃。
+    pub(crate) async fn send_network(
+        &mut self,
+        output: String,
+        timeout: Duration,
+    ) -> Result<reqwest::Response> {
+        let ModelRoute::Network(slot) = &self.route else {
+            return Err(PluginError::Conflict);
+        };
+        if slot.get().is_some() {
+            return Err(PluginError::Conflict);
+        }
+        let request = self.trace.stage(network_request(&Zeroizing::new(output)))?;
+        let sent = network::send(
+            request,
+            &self.authority,
+            &self.guest.cancel,
+            network::Transfer::Model(timeout),
+        )
+        .await;
+        let (response, permit) = self.trace.stage(sent)?;
+        slot.set(permit).map_err(|_| PluginError::Conflict)?;
+        self.verify_revision().await?;
+        Ok(response)
     }
 
     pub(crate) async fn credential(&mut self) -> Result<AccountCredential> {
@@ -552,7 +629,17 @@ impl ModelSession {
         self.trace.stage(result)
     }
 
+    /// 分片可能包含多个工具增量；每次交付都要检查原令牌，不能仅依赖定时查库。
+    pub(crate) fn check_delivery(&self) -> Result<()> {
+        if let ModelRoute::Network(slot) = &self.route {
+            slot.get().ok_or(PluginError::Conflict)?.check_local()?;
+        }
+        Ok(())
+    }
+
     pub(crate) async fn event(&mut self, input: &str) -> Result<String> {
+        let valid = self.check_delivery();
+        self.trace.stage(valid)?;
         let result = self
             .guest
             .call(self.provider.event_op, input, GuestCall::ModelEvent)

@@ -14,6 +14,43 @@ fn missing_done_for_a_complete_json_body_cannot_trigger_a_billable_retry() {
     }
 }
 
+#[tokio::test]
+async fn network_model_preserves_retry_status_but_never_returns_the_response_body() {
+    use crate::llm::error::RetryCondition;
+    let conditions = [RetryCondition::Code(429), RetryCondition::Code(503)];
+    for status in [302, 401, 429, 503] {
+        let response = axum::http::Response::builder()
+            .status(status)
+            .body("test-private-http-error")
+            .unwrap();
+        let error = LlmHttp::check_plugin_response(response.into(), Duration::from_secs(2))
+            .await
+            .unwrap_err();
+        assert!(matches!(&error, LlmError::HttpStatus {status: actual, ..} if *actual == status));
+        assert!(!error.to_string().contains("test-private-http-error"));
+        assert_eq!(
+            error.is_retryable(RequestPhase::Probing, &conditions, true),
+            matches!(status, 429 | 503)
+        );
+        assert!(!error.is_retryable(RequestPhase::Streaming, &conditions, true));
+    }
+    assert!(matches!(
+        plugin_error(PluginError::ModelNetwork),
+        LlmError::Network(_)
+    ));
+    assert!(matches!(
+        plugin_error(PluginError::ModelTimeout),
+        LlmError::Timeout { .. }
+    ));
+    for error in [
+        PluginError::Denied("拒绝申请".into()),
+        PluginError::Conflict,
+        PluginError::Cancelled,
+    ] {
+        assert!(!plugin_error(error).is_retryable(RequestPhase::Probing, &conditions, true));
+    }
+}
+
 #[test]
 fn event_and_request_parse_errors_do_not_echo_input() {
     let sensitive = "test-secret-do-not-echo";

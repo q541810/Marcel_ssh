@@ -29,6 +29,7 @@ mod package;
 mod profiles;
 mod quota;
 mod registry;
+mod resources;
 mod runtime;
 #[cfg(test)]
 pub(crate) mod simulation;
@@ -75,6 +76,7 @@ pub use package::{
 };
 pub use profiles::{ProfileChange, ProfileState};
 pub use quota::PluginQuota;
+pub use resources::{ResourceGrant, ResourceRequest};
 pub use stores::StoreValue;
 pub use ui::UiRegistration;
 pub(crate) use workflow::plugin_http_client;
@@ -110,6 +112,11 @@ pub enum PluginError {
     Denied(String),
     #[error("{0}")]
     Runtime(String),
+    // 仅标记最终模型发送，普通服务步骤可能有副作用，不能触发模型管理器重试。
+    #[error("无法连接模型插件指定的服务")]
+    ModelNetwork,
+    #[error("等待模型插件服务响应超时")]
+    ModelTimeout,
     #[error("{0}")]
     Limit(String),
     #[error("操作已取消")]

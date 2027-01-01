@@ -78,12 +78,20 @@ impl LlmHttp {
                 .map_err(|e| LlmError::Config(e.to_string()))?;
             headers.insert(name, value);
         }
-        let mut response = post_until_headers(&client, url, headers, body_bytes, timeout)
+        let response = post_until_headers(&client, url, headers, body_bytes, timeout)
             .await
             .map_err(|_| LlmError::Timeout {
                 detail: format!("首字超时（{}s 内未收到模型响应）", timeout.as_secs()),
             })?
             .map_err(|_| LlmError::Network("无法连接模型插件指定的服务".into()))?;
+        Self::check_plugin_response(response, timeout).await
+    }
+
+    /// 两种插件传输只保留可用于重试和上下文压缩的信号，不暴露上游正文。
+    pub(super) async fn check_plugin_response(
+        mut response: reqwest::Response,
+        timeout: Duration,
+    ) -> Result<reqwest::Response, LlmError> {
         let status = response.status();
         if !status.is_success() {
             // 服务可能回显密钥和输入。只能交回状态码和宿主固定文案。

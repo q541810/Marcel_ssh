@@ -1,4 +1,4 @@
-//! 插件只能引用清单里的固定路由。OAuth、模型流和多步 JSON 都使用同一套
+//! 固定路由只接受清单中的目标。OAuth、模型流和多步 JSON 都使用同一套
 //! 目标与鉴权头检查。响应头、错误原文和任何底层网络错误均不进入插件或界面。
 #[path = "cookies.rs"]
 mod cookies;
@@ -27,7 +27,7 @@ use crate::plugins::manager::blocking;
 use crate::plugins::package::{read_unique_value, valid_account_header, valid_model_endpoint};
 use crate::plugins::{PluginFile, ServiceRoute};
 
-const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+pub(super) const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 const TRANSFER_TIMEOUT: Duration = Duration::from_secs(300);
 
 /// 文件传输可能要等待服务端生成结果，JSON 内嵌文件也按传输计时。
@@ -45,7 +45,7 @@ pub(crate) fn plugin_http_client(endpoint: &str) -> Result<Client> {
     build_client(endpoint, None, false)
 }
 
-fn build_client(
+pub(super) fn build_client(
     endpoint: &str,
     connect_timeout: Option<Duration>,
     websocket: bool,
@@ -215,7 +215,7 @@ impl Http<'static> {
     }
 }
 
-fn read_query<'de, D: serde::Deserializer<'de>>(
+pub(super) fn read_query<'de, D: serde::Deserializer<'de>>(
     de: D,
 ) -> std::result::Result<Option<serde_json::Map<String, Value>>, D::Error> {
     match read_unique_value(de)? {
@@ -403,15 +403,8 @@ impl Workflow {
             authority.verify().await?;
         }
         active(cancel)?;
-        #[cfg(not(test))]
-        let response = network(request.send(), cancel).await?;
-        #[cfg(test)]
-        let response = match &self.registry.simulation {
-            Some(transport) => {
-                crate::plugins::simulation::respond(transport, &route.id, request, cancel).await?
-            }
-            None => network(request.send(), cancel).await?,
-        };
+        let response =
+            send_request(&self.registry, &route.id, request, cancel, network_error).await?;
         active(cancel)?;
         let status = response.status();
         if !status.is_success() {
@@ -430,6 +423,60 @@ impl Workflow {
     }
 }
 
+/// 两种网络步骤共用唯一发送出口。离线宿主匹配失败也不能改走真实网络。
+pub(super) async fn send_request(
+    _registry: &crate::plugins::registry::Registry,
+    _route: &str,
+    request: RequestBuilder,
+    cancel: &watch::Receiver<bool>,
+    classify: fn(reqwest::Error) -> PluginError,
+) -> Result<Response> {
+    #[cfg(test)]
+    if let Some(transport) = &_registry.simulation {
+        return crate::plugins::simulation::respond(transport, _route, request, cancel).await;
+    }
+    network(request.send(), cancel, classify).await
+}
+
+async fn next_chunk(
+    response: &mut Response,
+    cancel: &watch::Receiver<bool>,
+) -> Result<Option<impl AsRef<[u8]> + 'static>> {
+    active(cancel)?;
+    let chunk = network(response.chunk(), cancel, network_error).await?;
+    active(cancel)?;
+    Ok(chunk)
+}
+
+pub(super) async fn read_bounded(
+    response: &mut Response,
+    capacity: usize,
+    limit: fn() -> PluginError,
+    cancel: &watch::Receiver<bool>,
+) -> Result<Zeroizing<Vec<u8>>> {
+    if response
+        .content_length()
+        .is_some_and(|len| len > capacity as u64)
+    {
+        return Err(limit());
+    }
+    let mut bytes = Zeroizing::new(Vec::new());
+    while let Some(chunk) = next_chunk(response, cancel).await? {
+        // 解压后的实际字节数也受限。不能按未验证的 Content-Length 预分配。
+        let chunk = chunk.as_ref();
+        if chunk.len() > capacity - bytes.len() {
+            return Err(limit());
+        }
+        let needed = bytes.len() + chunk.len();
+        if bytes.capacity() < needed {
+            let extra = needed.next_power_of_two().min(capacity) - bytes.len();
+            bytes.try_reserve_exact(extra).map_err(|_| limit())?;
+        }
+        bytes.extend_from_slice(chunk);
+    }
+    Ok(bytes)
+}
+
 impl HttpReply {
     pub(in crate::plugins) fn content_length(&self) -> Option<u64> {
         self.response.content_length()
@@ -439,10 +486,7 @@ impl HttpReply {
         &mut self,
         cancel: &watch::Receiver<bool>,
     ) -> Result<Option<impl AsRef<[u8]> + 'static>> {
-        active(cancel)?;
-        let chunk = network(self.response.chunk(), cancel).await?;
-        active(cancel)?;
-        Ok(chunk)
+        next_chunk(&mut self.response, cancel).await
     }
 
     pub(in crate::plugins) async fn read_bounded(
@@ -451,27 +495,7 @@ impl HttpReply {
         limit: fn() -> PluginError,
         cancel: &watch::Receiver<bool>,
     ) -> Result<Zeroizing<Vec<u8>>> {
-        if self
-            .content_length()
-            .is_some_and(|len| len > capacity as u64)
-        {
-            return Err(limit());
-        }
-        let mut bytes = Zeroizing::new(Vec::new());
-        while let Some(chunk) = self.next_chunk(cancel).await? {
-            // 解压后的实际字节数也受限。不能按未验证的 Content-Length 预分配。
-            let chunk = chunk.as_ref();
-            if chunk.len() > capacity - bytes.len() {
-                return Err(limit());
-            }
-            let needed = bytes.len() + chunk.len();
-            if bytes.capacity() < needed {
-                let extra = needed.next_power_of_two().min(capacity) - bytes.len();
-                bytes.try_reserve_exact(extra).map_err(|_| limit())?;
-            }
-            bytes.extend_from_slice(chunk);
-        }
-        Ok(bytes)
+        read_bounded(&mut self.response, capacity, limit, cancel).await
     }
 
     pub(in crate::plugins) async fn json(self, cancel: &watch::Receiver<bool>) -> Result<String> {
@@ -507,18 +531,23 @@ fn bad_body() -> PluginError {
 async fn network<T>(
     request: impl std::future::Future<Output = reqwest::Result<T>>,
     cancel: &watch::Receiver<bool>,
+    classify: fn(reqwest::Error) -> PluginError,
 ) -> Result<T> {
     let mut stop = cancel.clone();
     tokio::select! {
         biased;
         _ = stop.wait_for(|cancelled| *cancelled) => Err(PluginError::Cancelled),
-        result = request => result.map_err(network_error),
+        result = request => result.map_err(classify),
     }
+}
+
+pub(super) fn timeout_error() -> PluginError {
+    PluginError::Runtime("插件网络请求超时，服务可能已经处理，请先核对结果再重试".into())
 }
 
 pub(super) fn network_error(error: reqwest::Error) -> PluginError {
     if error.is_timeout() {
-        PluginError::Runtime("插件网络请求超时，服务可能已经处理，请先核对结果再重试".into())
+        timeout_error()
     } else {
         PluginError::Runtime("插件网络请求失败，请检查网络和服务地址".into())
     }

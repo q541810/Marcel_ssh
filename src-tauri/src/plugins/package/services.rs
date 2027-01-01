@@ -1,4 +1,4 @@
-//! 清单只描述用户能核对的固定服务、鉴权方式和非敏感设置。清单本身不含凭据。
+//! 清单描述固定服务、可申请的资源、鉴权方式和非敏感设置。清单本身不含凭据。
 use std::collections::{BTreeMap, HashSet};
 
 use reqwest::header::HeaderName;
@@ -8,7 +8,7 @@ use serde_json::{Map, Value};
 use super::{
     identifier, invalid, label, valid_model_endpoint, CapabilityExport, CapabilityImport,
     EventExport, EventImport, HookSpec, Manifest, ModelAuth, PluginError, PluginTool, Result,
-    ServiceProvider, ACCOUNT_USE, NETWORK_PREFIX,
+    ServiceProvider, ACCOUNT_USE, NETWORK_PREFIX, NETWORK_REQUEST,
 };
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -42,6 +42,8 @@ pub struct Services {
     pub automations: Vec<super::AutomationSpec>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub jobs: Vec<super::JobSpec>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub resources: Vec<String>,
     #[serde(default)]
     pub routes: Vec<ServiceRoute>,
     #[serde(default)]
@@ -315,6 +317,11 @@ impl SettingField {
 }
 
 impl Services {
+    /// 只允许申请网络资源，不能据此直接使用任何目标。
+    pub(in crate::plugins) fn requests_network(&self) -> bool {
+        matches!(self.resources.as_slice(), [name] if name == "network")
+    }
+
     /// serde 也接受按声明顺序排列的数组和用对象表示的枚举。与顶层相同，
     /// 原始清单中的嵌套字段也必须有名字，缺省值只能由省略该字段触发。
     pub(super) fn named_fields(json: &Value) -> bool {
@@ -379,6 +386,19 @@ impl Manifest {
             }
             return Ok(());
         };
+        if !services.resources.is_empty()
+            && (!services.requests_network()
+                || !self
+                    .permissions
+                    .required
+                    .iter()
+                    .chain(&self.permissions.optional)
+                    .any(|key| key == NETWORK_REQUEST))
+        {
+            return Err(invalid(
+                "services.resources 仅支持不重复的 network，须同时声明 network.request 权限",
+            ));
+        }
         let accounts = services.accounts.as_ref();
         if !self
             .permissions

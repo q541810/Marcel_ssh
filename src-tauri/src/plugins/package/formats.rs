@@ -5,12 +5,12 @@ use semver::Version;
 use serde::{Deserialize, Serialize};
 
 use super::{
-    digest, identifier, incompatible, invalid, label, Device, Manifest, Result, RUNTIME_JS,
+    digest, identifier, incompatible, invalid, label, Device, Manifest, Result, CODE_EXECUTE,
+    JS_COMPAT, JS_EXTERNAL, RUNTIME_JS,
 };
 
 pub(super) const IMPORT_PREFIX: &str = "importer:";
 pub(super) const IMPORT_ALL: &str = "importer:*";
-pub(in crate::plugins) const JS_COMPAT: &str = "js.compat";
 const CHILD_PREFIX: &str = "marcel-import-";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -90,6 +90,10 @@ impl Manifest {
         self.runtime == RUNTIME_JS && self.runtime_features.iter().any(|f| f == JS_COMPAT)
     }
 
+    pub(in crate::plugins) fn js_external(&self) -> bool {
+        self.runtime == RUNTIME_JS && self.runtime_features.iter().any(|f| f == JS_EXTERNAL)
+    }
+
     pub(super) fn needs_29(&self) -> bool {
         self.imported.is_some()
             || !self.runtime_features.is_empty()
@@ -101,11 +105,22 @@ impl Manifest {
     }
 
     pub(super) fn check_format(&self) -> Result<()> {
-        if !(self.runtime_features.is_empty()
-            || (self.runtime_features.len() == 1 && self.js_compat()))
-        {
+        let mut features = HashSet::new();
+        if self.runtime_features.iter().any(|feature| {
+            self.runtime != RUNTIME_JS
+                || !matches!(feature.as_str(), JS_COMPAT | JS_EXTERNAL)
+                || !features.insert(feature)
+        }) {
             return Err(incompatible(
                 "插件需要当前运行环境不支持的扩展，请检查 runtimeFeatures 和插件版本",
+            ));
+        }
+        if self.js_external()
+            && (self.services.is_none()
+                || !self.permissions.required.iter().any(|p| p == CODE_EXECUTE))
+        {
+            return Err(invalid(
+                "js.external 须声明 services 和必需权限 code.execute",
             ));
         }
         if let Some(origin) = &self.imported {

@@ -9,12 +9,16 @@ use tokio::{sync::mpsc, time::timeout};
 
 use super::*;
 
+#[path = "around_sessions.rs"]
+mod around_sessions;
 #[path = "automation_slots.rs"]
 mod automation_slots;
 #[path = "exchange_boundaries.rs"]
 mod boundaries;
 #[path = "job_sessions.rs"]
 mod job_sessions;
+#[path = "platform_sessions.rs"]
+mod platform_sessions;
 #[path = "point_sessions.rs"]
 mod point_sessions;
 

@@ -146,6 +146,8 @@ impl From<&PluginError> for Outcome {
             PluginError::Incompatible(_) => Self::Incompatible,
             PluginError::Denied(_) => Self::Denied,
             PluginError::Runtime(_) => Self::Runtime,
+            PluginError::ModelNetwork => Self::Service,
+            PluginError::ModelTimeout => Self::Timeout,
             PluginError::Limit(_) => Self::Limit,
             PluginError::Cancelled => Self::Cancelled,
             PluginError::Conflict => Self::Conflict,

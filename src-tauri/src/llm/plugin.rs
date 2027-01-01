@@ -121,6 +121,10 @@ fn model_outcome<T>(result: &Result<T, LlmError>) -> PluginRunOutcome {
 fn plugin_error(error: PluginError) -> LlmError {
     match error {
         PluginError::Cancelled => LlmError::Cancelled,
+        PluginError::ModelNetwork => LlmError::Network(error.to_string()),
+        PluginError::ModelTimeout => LlmError::Timeout {
+            detail: error.to_string(),
+        },
         PluginError::Conflict => {
             LlmError::Config("模型插件或授权已变更，请确认本机插件状态后重试".into())
         }
@@ -186,6 +190,12 @@ impl LlmProvider for PluginProvider {
         let stream = async {
             // 旧版插件仍在转换之前检查本机密钥，缺失时不向插件交出请求正文。
             let auth = session.provider().auth;
+            let network = session.uses_network();
+            if network && auth != ModelAuth::None
+                || !network && session.provider().endpoint.is_empty()
+            {
+                return Err(plugin_error(PluginError::Conflict));
+            }
             let format = session.provider().stream_format.unwrap_or_default();
             let mut credential = match auth {
                 ModelAuth::None | ModelAuth::Account => None,
@@ -198,7 +208,7 @@ impl LlmProvider for PluginProvider {
                     Some(bearer(value))
                 }
             };
-            let body = {
+            let request = {
                 // 使用 Chat 的序列化结果，绝不把 LlmConfig、请求头或回程票交给插件。
                 let input = Zeroizing::new(
                     build_request_body_bytes_with_max_tokens(
@@ -212,38 +222,20 @@ impl LlmProvider for PluginProvider {
                 );
                 let text = std::str::from_utf8(&input)
                     .map_err(|_| LlmError::Config("模型请求编码无效".into()))?;
-                let body = session.request(text).await.map_err(plugin_error)?;
-                validate_body(body)?
+                session.request(text).await.map_err(plugin_error)?
             };
-            // 多步转换可能触发令牌刷新。只在最终发包前取同一修订、同一账号的最新凭据。
-            if auth == ModelAuth::Account {
-                check_active(&cancel)?;
-                credential = Some(session.credential().await.map_err(plugin_error)?);
-            }
-            session.verify_revision().await.map_err(plugin_error)?;
-            check_active(&cancel)?;
             let timeout = self.config.first_byte_timeout();
-            let response = LlmHttp::post_plugin_stream(
-                &session.provider().endpoint,
-                credential.as_ref(),
-                body,
-                timeout,
-            )
-            .await;
-            // 只标记本次真正被拒绝的令牌。是否重试由 LlmManager 决定，不能自动换账号重发。
-            if let (ModelAuth::Account, Some(sent), Err(LlmError::HttpStatus { status: 401, .. })) =
-                (auth, &credential, &response)
-            {
-                check_active(&cancel)?;
-                session.rejected(&sent.secret).await.map_err(plugin_error)?;
-                return Err(LlmError::HttpStatus {
-                    status: 401,
-                    body:
-                        "当前账号验证失败，请重试。若仍失败，请在「本机插件」中重新登录或更新密钥"
-                            .into(),
-                });
-            }
-            let response = response?;
+            let response = if network {
+                // 此分支只使用插件本次给出的网络请求。拒绝、撤权、格式错误都不能
+                // 落到固定 POST，也不读取或刷新当前账号。
+                let response = session
+                    .send_network(request, timeout)
+                    .await
+                    .map_err(plugin_error)?;
+                LlmHttp::check_plugin_response(response, timeout).await?
+            } else {
+                post_fixed(&mut session, &mut credential, request, timeout).await?
+            };
             let mut guard = StreamGuard::new(credential);
             let mut output = ChatOutput::default();
             let mut frames = frames::Frames::new(format);
@@ -253,7 +245,13 @@ impl LlmProvider for PluginProvider {
                     .await
                     .map_err(|_| idle_timeout(phase, timeout))?
                     .transpose()
-                    .map_err(|_| LlmError::Network("读取模型插件响应失败".into()))?;
+                    .map_err(|error| {
+                        if network && error.is_timeout() {
+                            idle_timeout(phase, timeout)
+                        } else {
+                            LlmError::Network("读取模型插件响应失败".into())
+                        }
+                    })?;
                 if part.is_some() {
                     phase = RequestPhase::Streaming;
                 }
@@ -264,15 +262,19 @@ impl LlmProvider for PluginProvider {
                     guard.check_input(payload)?;
                     let raw = session.event(payload).await.map_err(plugin_error)?;
                     let event = decode_frame(format, &raw)?;
-                    if event.done {
+                    // 交付前复核另一进程的改权；同一帧可能含多个分片，分片之间
+                    // 再同步检查本机令牌。终态另行复核，避免交出已撤权的工具调用。
+                    if network && !event.chunks.is_empty() {
                         session.verify_revision().await.map_err(plugin_error)?;
                     }
                     for chunk in event.chunks {
                         guard.check_chunk(&chunk)?;
                         check_active(&cancel)?;
+                        session.check_delivery().map_err(plugin_error)?;
                         output.push(chunk, event_tx, sink);
                     }
                     if event.done {
+                        session.verify_revision().await.map_err(plugin_error)?;
                         return finish_model(output, &guard);
                     }
                 }
@@ -292,6 +294,44 @@ impl LlmProvider for PluginProvider {
         session.complete(model_outcome(&result));
         (result, phase)
     }
+}
+
+async fn post_fixed(
+    session: &mut ModelSession,
+    credential: &mut Option<AccountCredential>,
+    request: String,
+    timeout: Duration,
+) -> Result<reqwest::Response, LlmError> {
+    // 旧协议始终把整个对象当作正文，不识别 network 等业务字段。
+    let body = validate_body(request)?;
+    let cancel = session.cancel_receiver();
+    let auth = session.provider().auth;
+    // 多步转换可能触发令牌刷新。只在最终发包前取同一修订、同一账号的最新凭据。
+    if auth == ModelAuth::Account {
+        check_active(&cancel)?;
+        *credential = Some(session.credential().await.map_err(plugin_error)?);
+    }
+    session.verify_revision().await.map_err(plugin_error)?;
+    check_active(&cancel)?;
+    let response = LlmHttp::post_plugin_stream(
+        &session.provider().endpoint,
+        credential.as_ref(),
+        body,
+        timeout,
+    )
+    .await;
+    // 只标记本次真正被拒绝的令牌。是否重试由 LlmManager 决定，不能自动换账号重发。
+    if let (ModelAuth::Account, Some(sent), Err(LlmError::HttpStatus { status: 401, .. })) =
+        (auth, credential.as_ref(), &response)
+    {
+        check_active(&cancel)?;
+        session.rejected(&sent.secret).await.map_err(plugin_error)?;
+        return Err(LlmError::HttpStatus {
+            status: 401,
+            body: "当前账号验证失败，请重试。若仍失败，请在「本机插件」中重新登录或更新密钥".into(),
+        });
+    }
+    response
 }
 
 fn idle_timeout(phase: RequestPhase, timeout: Duration) -> LlmError {

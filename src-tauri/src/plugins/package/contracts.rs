@@ -22,31 +22,27 @@ impl Device<'_> {
     /// 老包可以预留未知的可选权限。普通单向事件即便标识相同，也不能自动升级成双向扩展点。
     pub(super) fn supports_point(self, key: &str, manifest: &Manifest) -> Option<bool> {
         let services = manifest.services.as_ref();
-        let (group, declared) = if let Some(id) = key.strip_prefix("point:") {
+        let (group, dispatch) = if let Some(id) = key.strip_prefix("point:") {
             (
                 POINT_ALL,
-                services.is_some_and(|s| {
-                    s.publishes
-                        .iter()
-                        .any(|p| p.id == id && p.dispatch.is_some())
-                }),
+                services.and_then(|s| s.publishes.iter().find(|p| p.id == id)?.dispatch),
             )
         } else if let Some(id) = key.strip_prefix("respond:") {
             (
                 RESPOND_ALL,
-                services.is_some_and(|s| {
-                    s.subscribes
-                        .iter()
-                        .any(|p| p.id == id && p.dispatch.is_some())
-                }),
+                services.and_then(|s| s.subscribes.iter().find(|p| p.id == id)?.dispatch),
             )
         } else {
             return None;
         };
+        let minimum = match dispatch {
+            Some(EventDispatch::Around) => Version::new(2, 14, 0),
+            Some(_) => Version::new(2, 9, 0),
+            None => return Some(false),
+        };
         Some(
-            declared
-                && (self.permissions.contains(&group) || self.permissions.contains(&key))
-                && Version::parse(self.api).is_ok_and(|v| v >= Version::new(2, 9, 0)),
+            (self.permissions.contains(&group) || self.permissions.contains(&key))
+                && Version::parse(self.api).is_ok_and(|v| v >= minimum),
         )
     }
 }
@@ -122,6 +118,7 @@ impl CapabilityImport {
 pub enum EventDispatch {
     Collect,
     First,
+    Around,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -280,6 +277,13 @@ impl Services {
                 return Err(invalid("事件与扩展点的发布标识不能重复"));
             }
             entry(&p.id, &p.name, p.permission(), None)?;
+            if p.dispatch == Some(EventDispatch::Around)
+                && (p.parameters.is_none() || p.returns.is_none())
+            {
+                return Err(invalid(
+                    "环绕扩展点须同时声明 parameters 和 returns 对象规则",
+                ));
+            }
             check_export(&p.version, p.parameters.as_ref())?;
             if let Some(schema) = &p.returns {
                 if p.dispatch.is_none() {

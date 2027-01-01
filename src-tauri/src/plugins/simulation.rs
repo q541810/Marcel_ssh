@@ -22,10 +22,12 @@ pub(crate) struct Request<'a> {
     pub method: &'a str,
     pub query: Vec<(String, String)>,
     pub body: Option<Value>,
+    pub text: Option<String>,
 }
 
 pub(crate) enum Reply {
     Json(u16, Value),
+    Text(u16, String),
     WaitForCancellation,
 }
 
@@ -90,30 +92,51 @@ pub(super) async fn respond(
 ) -> Result<reqwest::Response> {
     let bad = super::workflow::bad_step;
     let request = request.build().map_err(|_| bad())?;
-    let body = request
+    let bytes = request
         .body()
-        .map(|body| serde_json::from_slice(body.as_bytes().ok_or_else(bad)?).map_err(|_| bad()))
+        .map(|body| body.as_bytes().ok_or_else(bad))
         .transpose()?;
+    // 只有按需网络允许原始文本；不能让固定 JSON 路由的测试误接受错误正文。
+    let (body, text) = match bytes {
+        Some(bytes)
+            if route == "$network"
+                && request
+                    .headers()
+                    .get(reqwest::header::CONTENT_TYPE)
+                    .is_some_and(|value| !value.as_bytes().starts_with(b"application/json")) =>
+        {
+            (
+                None,
+                Some(std::str::from_utf8(bytes).map_err(|_| bad())?.to_owned()),
+            )
+        }
+        Some(bytes) => (
+            Some(serde_json::from_slice(bytes).map_err(|_| bad())?),
+            None,
+        ),
+        None => (None, None),
+    };
     let reply = transport(Request {
         route,
         method: request.method().as_str(),
         query: request.url().query_pairs().into_owned().collect(),
         body,
+        text,
     })?;
-    match reply {
-        Reply::Json(status, body) => {
-            let response = axum::http::Response::builder()
-                .status(status)
-                .body(body.to_string())
-                .map_err(|_| bad())?;
-            Ok(response.into())
-        }
+    let (status, text) = match reply {
+        Reply::Json(status, body) => (status, body.to_string()),
+        Reply::Text(status, body) => (status, body),
         Reply::WaitForCancellation => {
             let mut stop = cancel.clone();
             let _ = stop.wait_for(|value| *value).await;
-            Err(PluginError::Cancelled)
+            return Err(PluginError::Cancelled);
         }
-    }
+    };
+    let response = axum::http::Response::builder()
+        .status(status)
+        .body(text)
+        .map_err(|_| bad())?;
+    Ok(response.into())
 }
 
 #[cfg(test)]

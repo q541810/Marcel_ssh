@@ -4,8 +4,8 @@ use serde_json::{json, Value};
 use super::{
     execution::SLOTS,
     package::{
-        FORMAT_VERSION, JS_COMPAT, MAX_MANIFEST_BYTES, PLATFORMS, RUNTIME_JS, RUNTIME_UI,
-        RUNTIME_WASM,
+        EventDispatch, CODE_EXECUTE, FORMAT_VERSION, JS_COMPAT, JS_EXTERNAL, MAX_MANIFEST_BYTES,
+        MODEL_PROVIDER, NETWORK_REQUEST, PLATFORMS, RUNTIME_JS, RUNTIME_UI, RUNTIME_WASM,
     },
     runtime::{
         JS_MAX_HEAP_BYTES, JS_MAX_IMPORT_DEPTH, JS_MAX_STACK_BYTES, WASM_LINEAR_MEMORY_BYTES,
@@ -35,7 +35,17 @@ pub fn capability_catalog() -> Value {
         "platform": device.platform,
         "platforms": PLATFORMS,
         "runtimes": [RUNTIME_WASM, RUNTIME_UI, RUNTIME_JS],
-        "runtimeFeatures": [JS_COMPAT],
+        "runtimeFeatures": [JS_COMPAT, JS_EXTERNAL],
+        "externalCode": {"entry":"host.module", "engine":"QuickJS", "feature":JS_EXTERNAL,
+            "requiredPermission":CODE_EXECUTE, "inheritsGrants":false},
+        "modules": {"step":"modules", "scope":"granted", "services":"version", "events":"listeners"},
+        "eventDispatch": [EventDispatch::Collect, EventDispatch::First, EventDispatch::Around],
+        "around": {"step":"wrap", "servicePermission":"require:<id>",
+            "publisherPermission":"point:<id>", "responderPermission":"respond:<id>",
+            "before":"ascendingPluginId", "after":"reverse", "shortCircuit":true},
+        "resources": {"network": {"step":"network", "permission":NETWORK_REQUEST,
+            "approvalBy":["origin", "method"], "duration":["once", "session"], "useAccount":false,
+            "modelRoute":"$network", "modelRequires":[MODEL_PROVIDER, NETWORK_REQUEST]}},
         "permissions": device.permissions,
         "providers": ProviderKind::ALL,
         "hooks": HookEvent::ALL,
@@ -78,7 +88,26 @@ mod tests {
         let catalog = capability_catalog();
         assert_eq!(catalog["apiVersion"], Device::CURRENT.api);
         assert_eq!(catalog["platform"], Device::CURRENT.platform);
-        assert_eq!(catalog["runtimeFeatures"], json!([JS_COMPAT]));
+        assert_eq!(catalog["runtimeFeatures"], json!([JS_COMPAT, JS_EXTERNAL]));
+        assert_eq!(catalog["externalCode"]["requiredPermission"], CODE_EXECUTE);
+        assert_eq!(catalog["externalCode"]["inheritsGrants"], false);
+        assert_eq!(catalog["modules"]["scope"], "granted");
+        assert_eq!(catalog["modules"]["services"], "version");
+        assert_eq!(catalog["modules"]["events"], "listeners");
+        assert_eq!(
+            catalog["eventDispatch"],
+            json!(["collect", "first", "around"])
+        );
+        assert_eq!(catalog["around"]["step"], "wrap");
+        let network = &catalog["resources"]["network"];
+        assert_eq!(network["approvalBy"], json!(["origin", "method"]));
+        assert_eq!(network["duration"], json!(["once", "session"]));
+        assert_eq!(network["useAccount"], false);
+        assert_eq!(network["modelRoute"], "$network");
+        assert_eq!(
+            network["modelRequires"],
+            json!([MODEL_PROVIDER, NETWORK_REQUEST])
+        );
         assert_eq!(catalog["permissions"], json!(Device::CURRENT.permissions));
         assert_eq!(catalog["jobs"]["requires"], json!([STORAGE_LOCAL]));
         let service = &catalog["jobs"]["service"];

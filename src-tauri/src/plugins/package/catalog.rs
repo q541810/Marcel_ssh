@@ -94,7 +94,19 @@ impl Contributions {
             .collect()
     }
 
+    fn check_fixed_routes(&self) -> Result<()> {
+        if self
+            .model_providers
+            .iter()
+            .any(NamedModelProvider::uses_network)
+        {
+            return Err(invalid("动态模型供应商只能使用原包声明的固定 POST 路由"));
+        }
+        Ok(())
+    }
+
     pub fn check_routes(&self, grants: &[String]) -> Result<()> {
+        self.check_fixed_routes()?;
         if self
             .model_providers
             .iter()
@@ -129,6 +141,7 @@ impl Contributions {
         if !spec.models && !self.model_providers.is_empty() {
             return Err(invalid("原插件未声明动态模型服务"));
         }
+        self.check_fixed_routes()?;
         if self
             .ui
             .iter()

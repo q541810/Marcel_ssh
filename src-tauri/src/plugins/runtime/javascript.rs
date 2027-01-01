@@ -2,7 +2,10 @@
 //! step 只交回原多步协议的 JSON，实际调用、复核授权和取消始终在 Workflow 内。
 
 use super::{
-    checkpoint, imports::granted_info, Manifest, PluginError, Result, CALL_TIME, INIT_TIME,
+    checkpoint,
+    external::{self, Message},
+    imports::granted_info,
+    Manifest, PluginError, Result, CALL_TIME, INIT_TIME,
 };
 use crate::plugins::package::{js_segment, js_sources, JS_MAIN};
 use parking_lot::Mutex;
@@ -128,7 +131,7 @@ fn invalid() -> PluginError {
     PluginError::Invalid(format!("JavaScript 编译失败，请检查语法和包内相对导入。依赖不能成环或超过 {JS_MAX_IMPORT_DEPTH} 层"))
 }
 
-fn failed() -> PluginError {
+pub(super) fn failed() -> PluginError {
     // 异常对象、堆栈和模块名都可能携带请求正文，不格式化客体提供的错误。
     PluginError::Runtime("JavaScript 执行失败，请检查返回值、异步步骤和资源用量".into())
 }
@@ -178,6 +181,8 @@ pub(super) struct Engine {
     runtime: Runtime,
     capacity: usize,
     services: bool,
+    external: bool,
+    modules: Vec<Context>,
     native: NativeBudget,
 }
 
@@ -264,14 +269,18 @@ impl Engine {
             loader,
         );
         let context = Context::full(&runtime).map_err(|_| failed())?;
-        let engine = Self {
+        let services = matches!(mode, Mode::Run(_)) && manifest.services.is_some();
+        // load 和 Program::instantiate 已检查所有必需授权；离线转换不能继承任何一项。
+        let mut engine = Self {
             context,
             runtime,
             capacity: manifest.buffer_bytes as usize,
-            services: matches!(mode, Mode::Run(_)) && manifest.services.is_some(),
+            services,
+            external: services && manifest.js_external(),
+            modules: Vec::new(),
             native: NativeBudget::default(),
         };
-        engine.budget(deadline, cancel, |ctx| {
+        engine.budget(deadline, cancel, |engine| engine.context.with(|ctx| {
             let module = Module::declare(ctx.clone(), ROOT, root)
                 .map_err(|_| import_error.lock().take().unwrap_or_else(invalid))?;
             open.store(false, Ordering::Relaxed);
@@ -314,12 +323,12 @@ impl Engine {
                 .get("run")
                 .map_err(|_| PluginError::Incompatible("请在 plugin.js 中导出 run 函数".into()))?;
             let driver: Function = prepare
-                .call((run, granted_info(grants), bind_web, bind_storage))
+                .call((run, granted_info(grants), bind_web, bind_storage, engine.external))
                 .map_err(|_| failed())?;
             // 保存到本运行时私有的数据表，不向 globalThis 挂可重入的执行入口。
             ctx.store_userdata(driver).map_err(|_| failed())?;
             Ok(())
-        })?;
+        }))?;
         // 去掉未被静态引用的源码和加载票据，空闲手动实例也不会留着整包副本。
         engine
             .runtime
@@ -328,10 +337,10 @@ impl Engine {
     }
 
     fn budget<T>(
-        &self,
+        &mut self,
         deadline: Instant,
         cancel: Interrupt,
-        f: impl for<'js> FnOnce(Ctx<'js>) -> Result<T>,
+        f: impl FnOnce(&mut Self) -> Result<T>,
     ) -> Result<T> {
         checkpoint(&*cancel, deadline)?;
         let probe = cancel.clone();
@@ -339,7 +348,7 @@ impl Engine {
         *self.native.0.lock() = Some(interrupt.clone());
         self.runtime
             .set_interrupt_handler(Some(Box::new(move || interrupt())));
-        let result = self.context.with(f);
+        let result = f(self);
         // 手动操作可复用实例，不让上一次的取消票据留在解释器中。
         self.runtime.set_interrupt_handler(None);
         *self.native.0.lock() = None;
@@ -357,21 +366,45 @@ impl Engine {
         if input.len() > self.capacity {
             return Err(PluginError::Limit("输入超过插件声明的缓冲区容量".into()));
         }
-        self.budget(Instant::now() + CALL_TIME, Arc::new(cancel), |ctx| {
-            let driver = ctx.userdata::<Function>().ok_or_else(failed)?;
-            driver
-                .call::<_, ()>((op, input, workflow && self.services))
-                .map_err(|_| failed())?;
-            ctx.drain_jobs().map_err(|_| failed())?;
-            let value: rquickjs::String = driver.call(()).map_err(|_| failed())?;
-            let text = value
-                .to_cstring()
-                .and_then(|s| s.validate())
-                .map_err(|_| failed())?;
-            if text.as_str().len() > self.capacity {
-                return Err(PluginError::Limit("插件返回的数据超过缓冲区容量".into()));
+        let deadline = Instant::now() + CALL_TIME;
+        let cancel: Interrupt = Arc::new(cancel);
+        self.budget(deadline, cancel.clone(), |engine| {
+            let mut response = None;
+            loop {
+                let message = engine.context.with(|ctx| {
+                    external::parent(
+                        ctx,
+                        op,
+                        input,
+                        workflow && engine.services,
+                        response,
+                        engine.capacity,
+                    )
+                })?;
+                if let Message::Host(output) = message {
+                    // 只把外层原有的步骤交回 Workflow；实际服务仍由该处核权并扣除步数。
+                    return Ok(output);
+                }
+                if !engine.external {
+                    return Err(failed());
+                }
+                checkpoint(&*cancel, deadline)?;
+                if matches!(message, Message::Start { .. }) {
+                    if engine.modules.len() >= JS_MAX_IMPORT_DEPTH {
+                        return Err(PluginError::Limit("JavaScript 外部模块嵌套过深".into()));
+                    }
+                    engine
+                        .modules
+                        .push(Context::full(&engine.runtime).map_err(|_| failed())?);
+                }
+                let module = engine.modules.last().ok_or_else(failed)?;
+                let reply = module.with(|ctx| external::child(ctx, message, engine.capacity))?;
+                if reply.index.is_none() {
+                    engine.modules.pop();
+                }
+                checkpoint(&*cancel, deadline)?;
+                response = Some(reply);
             }
-            Ok(text.as_str().to_owned())
         })
     }
 
@@ -382,7 +415,7 @@ impl Engine {
 
 #[test]
 fn deadline_interrupts_uncooperative_script_without_a_cancel_request() {
-    let engine = Engine::build(
+    let mut engine = Engine::build(
         b"export function run(){}",
         &super::tests::manifest(),
         Mode::Preview,
@@ -390,8 +423,10 @@ fn deadline_interrupts_uncooperative_script_without_a_cancel_request() {
     )
     .unwrap();
     let stop = Instant::now() + std::time::Duration::from_millis(15);
-    let result = engine.budget(stop, Arc::new(|| false), |ctx| {
-        ctx.eval::<(), _>("for (;;) {}").map_err(|_| failed())
+    let result = engine.budget(stop, Arc::new(|| false), |engine| {
+        engine
+            .context
+            .with(|ctx| ctx.eval::<(), _>("for (;;) {}").map_err(|_| failed()))
     });
     assert!(matches!(result, Err(PluginError::Limit(_))));
 }

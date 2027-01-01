@@ -199,6 +199,32 @@ impl ExchangeSnapshot {
         Ok(routes.into_values().collect())
     }
 
+    /// 从实际调度使用的快照注入依赖，不列出候选包或其他会话的连接。
+    /// 读取版本和订阅数后，后续步骤与结果也必须受所观察的选择约束。
+    pub(in crate::plugins) fn modules(
+        &self,
+        id: &str,
+        revision: &str,
+        chain: &crate::plugins::dispatch::Chain,
+    ) -> Result<String> {
+        let endpoints = self.endpoints(id, revision)?;
+        let mut services = BTreeMap::new();
+        let mut events = BTreeMap::new();
+        for (name, route) in &endpoints.calls {
+            if let Some(route) = route {
+                chain.observe_store(self, route)?;
+                services.insert(name, serde_json::json!({"version":route.version}));
+            }
+        }
+        for (name, routes) in &endpoints.events {
+            for route in routes {
+                chain.observe_store(self, route)?;
+            }
+            events.insert(name, serde_json::json!({"listeners":routes.len()}));
+        }
+        Ok(serde_json::json!({"modules":{"services":services,"events":events}}).to_string())
+    }
+
     /// 只暴露已授权、已选择且双方都就绪的能力标识。
     pub(in crate::plugins) fn available(&self, id: &str, revision: &str) -> Result<Vec<String>> {
         Ok(self

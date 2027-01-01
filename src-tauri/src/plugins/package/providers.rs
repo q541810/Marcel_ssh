@@ -1,4 +1,4 @@
-//! 2.6 的独立模型、额度和自动任务入口。沿用固定服务与同一份操作编号登记。
+//! 独立模型、额度和自动任务入口与包内其他服务共用操作编号。
 use std::collections::HashSet;
 
 use semver::Version;
@@ -7,7 +7,7 @@ use serde_json::Value;
 
 use super::{
     identifier, invalid, label, Device, Manifest, ModelAuth, ModelProvider, Result, ServiceRoute,
-    Services,
+    Services, NETWORK_REQUEST,
 };
 
 pub const ACCOUNT_QUOTA: &str = "account.quota";
@@ -44,14 +44,28 @@ impl NamedModelProvider {
             .find(|r| r.id == self.route && r.model_route())
     }
 
+    pub(in crate::plugins) fn uses_network(&self) -> bool {
+        self.route == "$network"
+    }
+
+    /// 按需申请的目标只由本次模型请求提供，不能从同包的固定路由继承地址或账号。
+    pub(in crate::plugins) fn network_provider(&self) -> ModelProvider {
+        self.provider(String::new(), ModelAuth::None)
+    }
+
     pub(in crate::plugins) fn resolve(&self, route: &ServiceRoute) -> ModelProvider {
+        let auth = if route.use_account {
+            ModelAuth::Account
+        } else {
+            ModelAuth::None
+        };
+        self.provider(route.endpoint.clone(), auth)
+    }
+
+    fn provider(&self, endpoint: String, auth: ModelAuth) -> ModelProvider {
         ModelProvider {
-            endpoint: route.endpoint.clone(),
-            auth: if route.use_account {
-                ModelAuth::Account
-            } else {
-                ModelAuth::None
-            },
+            endpoint,
+            auth,
             models_op: self.models_op,
             request_op: self.request_op,
             event_op: self.event_op,
@@ -188,9 +202,23 @@ impl Manifest {
                 || provider.id.starts_with(super::PROVIDER_CHANNEL_PREFIX)
                 || !label(&provider.name)
                 || !ids.insert(&provider.id)
-                || provider.route(s).is_none()
+                || (!provider.uses_network() && provider.route(s).is_none())
             {
-                return Err(invalid("模型供应商须有唯一标识、名称和已声明的 POST 路由"));
+                return Err(invalid(
+                    "模型供应商须有唯一标识、名称和已声明的 POST 路由或 $network",
+                ));
+            }
+            if provider.uses_network()
+                && (!s.requests_network()
+                    || !self
+                        .permissions
+                        .required
+                        .iter()
+                        .any(|p| p == NETWORK_REQUEST))
+            {
+                return Err(invalid(
+                    "模型使用 $network 须声明 network 资源和必需权限 network.request",
+                ));
             }
             if [provider.models_op, provider.request_op, provider.event_op]
                 .into_iter()

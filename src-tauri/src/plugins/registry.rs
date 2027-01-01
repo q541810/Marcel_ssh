@@ -25,6 +25,7 @@ pub(super) struct Registry {
     pub(super) automations: super::automation::Signals,
     pub(super) stores: super::stores::Signals,
     pub(super) invocations: super::invocation::Requests,
+    pub(super) resources: super::resources::Resources,
     /// 保存新密钥与清理孤立修订互斥，不占用数据库锁等系统密钥链。
     key_changes: Mutex<()>,
     pub(super) refreshes: accounts::Refreshes,
@@ -104,6 +105,7 @@ impl Registry {
             automations: Default::default(),
             stores: Default::default(),
             invocations: Default::default(),
+            resources: Default::default(),
             key_changes: Mutex::new(()),
             refreshes: Default::default(),
         }
@@ -567,6 +569,10 @@ impl Registry {
             self.stores.changed();
             Ok(installed)
         })?;
+        // 资源变更可能同步通知界面，不能在持有本机库锁时调用。
+        if let Some(rev) = expected {
+            self.resources.invalidate(id, rev);
+        }
         self.retry_key_cleanup();
         Ok(installed)
     }
@@ -580,7 +586,7 @@ impl Registry {
         mut ticket: Ticket,
         apply: impl FnOnce(&Connection, &Installed) -> Result<()>,
     ) -> Result<Installed> {
-        self.with_db(|db| {
+        let installed = self.with_db(|db| {
             ticket.check()?;
             let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
             let item = active_services(&tx, id, revision)?;
@@ -636,7 +642,9 @@ impl Registry {
             self.automations.changed();
             self.stores.changed();
             Ok(installed)
-        })
+        })?;
+        self.resources.invalidate(id, revision);
+        Ok(installed)
     }
 }
 

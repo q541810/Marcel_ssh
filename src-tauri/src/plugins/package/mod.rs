@@ -15,6 +15,8 @@ mod ui;
 mod ui_nodes;
 
 #[cfg(test)]
+mod compatibility214_tests;
+#[cfg(test)]
 mod compatibility29_tests;
 #[cfg(test)]
 mod contract_tests;
@@ -51,7 +53,6 @@ pub use extensions::{
     HookEvent, HookSpec, PluginTool, ProviderKind, ServiceProvider, ENGINE_REPLY_TEXT,
     ENGINE_USER_TEXT, FILES_READ, FILES_WRITE, MEMORY_EXTERNAL, MEMORY_MANAGE, MEMORY_REFLECT,
 };
-pub(super) use formats::JS_COMPAT;
 pub use formats::{Imported, Importer};
 pub(super) use invocation::query_tools;
 pub(super) use invocation::{conversation_operation, OUTPUT_SHARE};
@@ -67,12 +68,14 @@ pub use services::{AccountSpec, OAuthSpec, ServiceRoute, Services, SettingField,
 pub use stores::StoreSpec;
 pub use ui::{UiContribution, UiWebPage};
 
-pub const API_VERSION: &str = "2.13.0";
+pub const API_VERSION: &str = "2.14.0";
 pub const HOST_INFO: &str = "host.info";
 pub const MODEL_PROVIDER: &str = "model.provider";
 pub(super) const PROVIDER_CHANNEL_PREFIX: &str = "marcel-model-v26-";
 pub const ACCOUNT_USE: &str = "account.use";
 pub const STORAGE_LOCAL: &str = "storage.local";
+pub(super) const CODE_EXECUTE: &str = "code.execute";
+pub(super) const NETWORK_REQUEST: &str = "network.request";
 const NETWORK_PREFIX: &str = "network:";
 // 只描述宿主支持按路由授权。插件必须逐条声明，不能申请通配符。
 const NETWORK_ALL: &str = "network:*";
@@ -82,6 +85,8 @@ pub(super) const FORMAT_VERSION: u32 = 1;
 pub(super) const RUNTIME_UI: &str = "ui";
 pub(super) const RUNTIME_WASM: &str = "wasm32-wasip1";
 pub(super) const RUNTIME_JS: &str = "javascript";
+pub(super) const JS_COMPAT: &str = "js.compat";
+pub(super) const JS_EXTERNAL: &str = "js.external";
 pub(super) const PLATFORMS: &[&str] = &["windows", "android", "macos", "linux", "ios"];
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -253,6 +258,23 @@ impl Manifest {
         self.runtime == RUNTIME_UI
     }
 
+    // 预留的可选权限不代表包使用新接口，也不能使旧包在升级后获得新能力。
+    pub(in crate::plugins) fn needs_modules_214(&self) -> bool {
+        self.js_external()
+            || self.services.as_ref().is_some_and(|s| {
+                !s.resources.is_empty()
+                    || s.model_providers
+                        .iter()
+                        .any(NamedModelProvider::uses_network)
+                    || s.publishes
+                        .iter()
+                        .any(|p| p.dispatch == Some(EventDispatch::Around))
+                    || s.subscribes
+                        .iter()
+                        .any(|p| p.dispatch == Some(EventDispatch::Around))
+            })
+    }
+
     fn check_runtime(&self) -> Result<()> {
         if self.is_ui_only() {
             if self.ui.is_empty()
@@ -365,7 +387,9 @@ impl Manifest {
             Version::parse(&self.version).map_err(|_| invalid("插件版本须使用完整的语义版本号"))?;
         // 索引中的 api 可能宽至 ^2，仍需按实际声明筛掉缺少相应能力的宿主。
         let extensions = self.services.as_ref().filter(|s| s.has_extensions());
-        let minimum = if self.needs_jobs_213() || self.needs_lifecycle_213() {
+        let minimum = if self.needs_modules_214() {
+            Version::new(2, 14, 0)
+        } else if self.needs_jobs_213() || self.needs_lifecycle_213() {
             Version::new(2, 13, 0)
         } else if self.needs_ui_212() {
             Version::new(2, 12, 0)
@@ -572,6 +596,8 @@ impl Device<'static> {
             stores::STORE_SHARE_ALL,
             stores::STORE_READ_ALL,
             NETWORK_ALL,
+            NETWORK_REQUEST,
+            CODE_EXECUTE,
             extensions::TOOL_ALL,
             extensions::PROVIDER_ALL,
             extensions::HOOK_ALL,
@@ -611,6 +637,14 @@ impl Device<'_> {
     }
 
     fn supports_permission(self, key: &str, manifest: &Manifest) -> bool {
+        if matches!(key, CODE_EXECUTE | NETWORK_REQUEST) {
+            return self.permissions.contains(&key)
+                && Version::parse(self.api).is_ok_and(|v| v >= Version::new(2, 14, 0))
+                && manifest.services.as_ref().is_some_and(|s| match key {
+                    CODE_EXECUTE => manifest.js_external(),
+                    _ => s.requests_network(),
+                });
+        }
         if let Some(supported) = self.supports_component(key, manifest) {
             return supported;
         }

@@ -163,6 +163,12 @@ impl Pool {
     }
 }
 
+pub(super) enum Reservation {
+    Borrow(Pool),
+    Group(usize),
+    Automation(usize),
+}
+
 impl Slot {
     pub(super) fn pool(&mut self) -> Result<Pool> {
         if let Some(pool) = &self.pool {
@@ -177,6 +183,19 @@ impl Slot {
         let pool = Pool::new(empty);
         self.pool = Some(pool.clone());
         Ok(pool)
+    }
+
+    /// 显式交回实例时只记住原来的分配方式，不把整组名额留给等待审批的请求。
+    /// 嵌套调用不能向全局重新排队，否则会等到持有原池的父调用自己退出。
+    pub(super) fn reservation(&self, nested: bool) -> Reservation {
+        match &self.pool {
+            None => Reservation::Group(1),
+            Some(pool) if nested || pool.inner.repay.is_some() => Reservation::Borrow(pool.clone()),
+            Some(pool) if pool._automation.is_some() => {
+                Reservation::Automation(1 + pool.inner.spare.lock().num_permits())
+            }
+            Some(pool) => Reservation::Group(1 + pool.inner.spare.lock().num_permits()),
+        }
     }
 
     /// 模型请求的后续流式事件不再发起跨插件调用，立即归还预留名额。
@@ -453,6 +472,26 @@ impl Ticket {
             .observed
             .get_or_insert_with(Default::default)
             .clone())
+    }
+
+    pub(super) async fn reacquire(
+        &self,
+        target: &Target,
+        extension: bool,
+        reservation: Reservation,
+    ) -> Result<Slot> {
+        let key = extension.then_some(target);
+        match reservation {
+            Reservation::Borrow(pool) => self.owner.borrow_slot(&pool, key, extension),
+            Reservation::Group(count) => {
+                self.wait(self.owner.reserve_group(key, extension, count))
+                    .await
+            }
+            Reservation::Automation(count) => {
+                self.wait(self.owner.reserve_automation(target, count))
+                    .await
+            }
+        }
     }
 
     pub fn receiver(&self) -> watch::Receiver<bool> {

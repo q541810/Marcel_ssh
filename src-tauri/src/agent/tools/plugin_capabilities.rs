@@ -179,7 +179,7 @@ impl AgentTool for PluginCapabilities {
             "type":"object",
             "properties":{"section":{
                 "type":"string","enum":["host","ui","active","all"],
-                "description":"host (default): API, platform, runtimes, permissions and limits. ui: slots, components, states, icons and host operations. active: this task. all: combined."
+                "description":"host (default): API, platform, runtimes, module discovery, event dispatch, resource approvals, permissions and limits. ui: slots, components, states, icons and host operations. active: this task. all: combined."
             }},
             "additionalProperties":false
         })
@@ -271,6 +271,15 @@ mod tests {
             assert_eq!(answer.get("uiSlots").is_some(), ui);
             assert_eq!(answer.get("uiComponents").is_some(), ui);
             assert_eq!(answer.get("jobs").is_some(), host);
+            for field in [
+                "externalCode",
+                "modules",
+                "eventDispatch",
+                "around",
+                "resources",
+            ] {
+                assert_eq!(answer.get(field).is_some(), host, "{field}");
+            }
             if ui {
                 assert_eq!(answer["uiComponents"]["slot"], "ui.component");
             }

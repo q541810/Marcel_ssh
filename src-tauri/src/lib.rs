@@ -1012,6 +1012,10 @@ pub fn run() {
             plugins.observe_invocations(move || {
                 let _ = service_events.emit_to("main", "plugin-service-changed", ());
             });
+            let resource_events = app.handle().clone();
+            plugins.observe_resources(move || {
+                let _ = resource_events.emit_to("main", "plugin-resource-changed", ());
+            });
             // 各端复用同一套调度。只接收用户界面的事件类型，不传连接、路径或输出。
             tauri::async_runtime::spawn(plugins.clone().run_automations());
             let events = plugins.clone();
@@ -1206,6 +1210,10 @@ pub fn run() {
             commands::plugin_invocation::plugin_service_permit,
             commands::plugin_invocation::plugin_service_model_budget,
             commands::plugin_invocation::plugin_service_reply,
+            commands::plugin_resources::plugin_resource_requests,
+            commands::plugin_resources::plugin_resource_reply,
+            commands::plugin_resources::plugin_resource_grants,
+            commands::plugin_resources::plugin_resource_revoke,
             commands::plugin_service_web::plugin_service_web_target,
             commands::plugin_service_web::plugin_service_web_run,
             commands::plugin_dependencies::plugin_dependency_plan,

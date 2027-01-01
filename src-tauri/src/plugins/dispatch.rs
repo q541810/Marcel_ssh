@@ -1,14 +1,16 @@
 //! 插件只点名一项公共能力或事件。谁能取得这次输入、该运行哪个 op，
 //! 由本机选择、调用开始时的快照和接收方自己的授权共同决定。
+mod around;
+
 use std::collections::HashMap;
 use std::future::Future;
-use std::pin::Pin;
 use std::sync::{
     atomic::{AtomicUsize, Ordering},
     Arc,
 };
 use std::time::Duration;
 
+use futures::future::BoxFuture;
 use parking_lot::Mutex;
 use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
@@ -16,12 +18,12 @@ use serde_json::{value::RawValue, Value};
 use zeroize::Zeroizing;
 
 use super::exchange::{ExchangeRoute, ExchangeSnapshot};
-use super::execution::{Pool, Target, Ticket, WatchList};
+use super::execution::{Pool, Reservation, Target, Ticket, WatchList};
 use super::extensions::{Authority, ExtensionIo};
 use super::manager::blocking;
 use super::media::Media;
-use super::model::GuestSession;
-use super::package::{EventDispatch, EventExport};
+use super::model::{GuestSession, Paused};
+use super::package::{CapabilityExport, EventDispatch, EventExport};
 use super::workflow::{bad_step, object, present, MAX_OPERATIONS};
 use super::{
     ExtensionContext, ExtensionOutput, ExtensionTarget, Installed, PluginError, PluginManager,
@@ -29,6 +31,17 @@ use super::{
 };
 
 const CALL_TIMEOUT: Duration = Duration::from_secs(300);
+
+// 在跨包处断开递归 Future；环绕链的所有阶段共享一次超时。
+fn timed<'a>(
+    call: impl Future<Output = Result<String>> + Send + 'a,
+) -> BoxFuture<'a, Result<String>> {
+    Box::pin(async move {
+        tokio::time::timeout(CALL_TIMEOUT, call)
+            .await
+            .map_err(|_| PluginError::Runtime("跨插件调用超时，请先核对已完成的操作".into()))?
+    })
+}
 
 /// 顶层工具返回后其运行票据已释放。交付文件或确认分享文字仍须核对已用链路。
 /// 这里只保留本次已走过的选择，不持有原始请求、工作文件或运行名额。
@@ -121,6 +134,13 @@ impl Chain {
         routes.insert(route.selection.clone(), route);
     }
 
+    pub(super) fn includes_receiver(&self, id: &str, revision: &str) -> bool {
+        self.routes
+            .lock()
+            .values()
+            .any(|route| route.target.id == id && route.target.revision == revision)
+    }
+
     pub(super) fn check(&self, db: &Connection) -> Result<()> {
         super::workflow::active(&self.root)?;
         for route in self.routes.lock().values() {
@@ -166,9 +186,40 @@ struct Outbound<'a> {
     resume: Option<&'a RawValue>,
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Wrap<'a> {
+    id: String,
+    service: String,
+    #[serde(borrow)]
+    input: &'a RawValue,
+    #[serde(default, borrow, deserialize_with = "present")]
+    resume: Option<&'a RawValue>,
+}
+
+// 阶段、已进入的处理方和原服务契约均由宿主指定，不能由插件自行构造。
+#[derive(Clone, Copy)]
+enum Channel<'a> {
+    Call,
+    Emit(&'a EventExport),
+    Wrap(around::Leg<'a>),
+}
+
+impl<'a> Channel<'a> {
+    fn event(self) -> Option<&'a EventExport> {
+        match self {
+            Self::Call => None,
+            Self::Emit(event) => Some(event),
+            Self::Wrap(leg) => leg.event(),
+        }
+    }
+}
+
 #[derive(Serialize)]
 struct Inbound<'a> {
     id: &'a str,
+    #[serde(flatten)]
+    phase: Option<around::Phase<'a>>,
     arguments: &'a RawValue,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     files: Vec<Value>,
@@ -182,6 +233,10 @@ enum Ack<'a> {
         result: Value,
         #[serde(skip_serializing_if = "Vec::is_empty")]
         files: Vec<Value>,
+    },
+    Wrapped {
+        id: &'a str,
+        result: Value,
     },
     Emitted {
         id: &'a str,
@@ -380,12 +435,26 @@ impl Dispatch {
         io: &'a mut ExtensionIo,
         services: &'a Services,
         delivery: Delivery<'a>,
-    ) -> Pin<Box<dyn Future<Output = Result<String>> + Send + 'a>> {
-        Box::pin(async move {
-            tokio::time::timeout(CALL_TIMEOUT, self.deliver(guest, io, services, delivery))
-                .await
-                .map_err(|_| PluginError::Runtime("跨插件调用超时，请先核对已完成的操作".into()))?
-        })
+    ) -> BoxFuture<'a, Result<String>> {
+        timed(self.deliver(guest, io, services, delivery))
+    }
+
+    pub(super) fn wrap<'a>(
+        &'a self,
+        guest: &'a mut GuestSession,
+        io: &'a mut ExtensionIo,
+        services: &'a Services,
+        request: Wrap<'a>,
+    ) -> BoxFuture<'a, Result<String>> {
+        timed(self.around(guest, io, services, request))
+    }
+
+    fn service_route(&self, id: &str) -> Result<ExchangeRoute> {
+        self.snapshot
+            .call(&self.current.id, &self.current.revision, id)?
+            .ok_or_else(|| {
+                PluginError::Denied("此能力尚未就绪，请在「本机插件」中选择兼容的提供方".into())
+            })
     }
 
     async fn deliver(
@@ -410,18 +479,15 @@ impl Dispatch {
                 .iter()
                 .find(|p| p.id == *id)
                 .ok_or(PluginError::Conflict)?;
+            if export.dispatch == Some(EventDispatch::Around) {
+                return Err(bad_step());
+            }
             export
                 .validate_arguments(&checked_object(request.input)?)
                 .map_err(PluginError::Invalid)?;
             (Some(export), routes)
         } else {
-            let route = self
-                .snapshot
-                .call(&who.id, &who.revision, id)?
-                .ok_or_else(|| {
-                    PluginError::Denied("此能力尚未就绪，请在「本机插件」中选择兼容的提供方".into())
-                })?;
-            (None, vec![route])
+            (None, vec![self.service_route(id)?])
         };
         let first = event.is_some_and(|e| e.dispatch == Some(EventDispatch::First));
         if !first {
@@ -462,7 +528,7 @@ impl Dispatch {
                     io.authority.verify().await?;
                 }
                 let output = self
-                    .invoke(io, &pool, &request, route, Some(export))
+                    .invoke(io, &pool, &request, route, Channel::Emit(export))
                     .await?;
                 delivered += 1;
                 if let Some(results) = &mut results {
@@ -491,7 +557,9 @@ impl Dispatch {
                 results,
             }
         } else {
-            let output = self.invoke(io, &pool, &request, &routes[0], None).await?;
+            let output = self
+                .invoke(io, &pool, &request, &routes[0], Channel::Call)
+                .await?;
             let files = if output.files.is_empty() {
                 Vec::new()
             } else {
@@ -503,22 +571,39 @@ impl Dispatch {
                 files,
             }
         };
+        self.reply(
+            guest,
+            io,
+            &pool,
+            paused,
+            Reply {
+                ack,
+                resume: request.resume,
+            },
+        )
+        .await
+    }
+
+    async fn reply(
+        &self,
+        guest: &mut GuestSession,
+        io: &ExtensionIo,
+        pool: &Pool,
+        paused: Option<Paused>,
+        reply: Reply<'_>,
+    ) -> Result<String> {
         if let Some(paused) = paused {
             guest
                 .resume(
-                    &self.host,
-                    super::model::ResumeSlots::Borrow(&pool),
-                    who,
+                    &self.host.registry,
+                    Reservation::Borrow(pool.clone()),
+                    &self.current,
                     paused,
                 )
                 .await?;
         }
         io.authority.verify().await?;
-        serde_json::to_string(&Reply {
-            ack,
-            resume: request.resume,
-        })
-        .map_err(|_| bad_step())
+        serde_json::to_string(&reply).map_err(|_| bad_step())
     }
 
     fn observe(&self, route: &ExchangeRoute) -> Result<()> {
@@ -551,17 +636,43 @@ impl Dispatch {
         .await
     }
 
+    fn granted(item: &Installed, permission: String) -> Result<()> {
+        if !item.services_available() || !item.grants.contains(&permission) {
+            return Err(PluginError::Denied("接收插件未获准执行此操作".into()));
+        }
+        Ok(())
+    }
+
+    fn provider<'a>(
+        item: &'a Installed,
+        route: &ExchangeRoute,
+        id: &str,
+    ) -> Result<&'a CapabilityExport> {
+        let export = item
+            .manifest
+            .services
+            .as_ref()
+            .and_then(|s| {
+                s.provides
+                    .iter()
+                    .find(|p| p.id == id && p.version == route.version)
+            })
+            .ok_or(PluginError::Conflict)?;
+        Self::granted(item, export.permission())?;
+        Ok(export)
+    }
+
     async fn invoke(
         &self,
         parent: &ExtensionIo,
         pool: &Pool,
         request: &Outbound<'_>,
         route: &ExchangeRoute,
-        event: Option<&EventExport>,
+        channel: Channel<'_>,
     ) -> Result<ExtensionOutput> {
         use super::diagnostics::{Kind, Outcome};
 
-        let kind = match event {
+        let kind = match channel.event() {
             Some(p) if p.dispatch.is_some() => Kind::POINT,
             Some(_) => Kind::EVENT,
             None => Kind::CALL,
@@ -571,12 +682,10 @@ impl Dispatch {
             .diagnostics
             .start(&route.target.id, &route.target.revision, kind);
         let peak = trace.peak.clone();
-        trace
-            .record(
-                self.run_receiver(parent, pool, request, route, event, peak),
-                Outcome::Success,
-            )
-            .await
+        // 接收方持有完整的加载和执行状态。把它留在堆上，避免每层事件、
+        // 环绕回程和超时包装都在调用线程上搬运整个下游 Future。
+        let receiver = self.run_receiver(parent, pool, request, route, channel, peak);
+        trace.record(Box::pin(receiver), Outcome::Success).await
     }
 
     async fn run_receiver(
@@ -585,17 +694,17 @@ impl Dispatch {
         pool: &Pool,
         request: &Outbound<'_>,
         route: &ExchangeRoute,
-        event: Option<&EventExport>,
+        channel: Channel<'_>,
         peak: super::diagnostics::Peak,
     ) -> Result<ExtensionOutput> {
         let (ticket, item) = self.host.extension_item(&route.target).await?;
-        let services = item
-            .manifest
-            .services
-            .as_ref()
-            .ok_or(PluginError::Conflict)?;
-        let (op, permission, export) = if let Some(publisher) = event {
-            let receiver = services
+        let event = channel.event();
+        let (op, export) = if let Some(publisher) = event {
+            let receiver = item
+                .manifest
+                .services
+                .as_ref()
+                .ok_or(PluginError::Conflict)?
                 .subscribes
                 .iter()
                 .find(|s| {
@@ -604,23 +713,31 @@ impl Dispatch {
                         && publisher.version == route.version
                 })
                 .ok_or(PluginError::Conflict)?;
-            (receiver.op, receiver.permission(), None)
+            Self::granted(&item, receiver.permission())?;
+            (receiver.op, None)
         } else {
-            let export = services
-                .provides
-                .iter()
-                .find(|p| p.id == request.id && p.version == route.version)
-                .ok_or(PluginError::Conflict)?;
+            let export = Self::provider(&item, route, &request.id)?;
             export
                 .validate_arguments(&checked_object(request.input)?)
                 .map_err(PluginError::Invalid)?;
-            (export.op, export.permission(), Some(export.clone()))
+            (export.op, Some(export.clone()))
         };
-        if !item.services_available() || !item.grants.contains(&permission) {
-            return Err(PluginError::Denied("接收插件未获准执行此操作".into()));
-        }
         let mut ancestors = self.ancestors.clone();
         ancestors.push(self.current.id.clone());
+        let (phase, media) = match channel {
+            Channel::Wrap(leg) => {
+                leg.enter(&mut ancestors, route)?;
+                (leg.phase, None)
+            }
+            _ => (
+                None,
+                parent
+                    .media
+                    .as_ref()
+                    .map(|m| m.child(&request.files, &item.grants))
+                    .transpose()?,
+            ),
+        };
         let dispatch = Self::for_item(
             self.host.clone(),
             self.snapshot.clone(),
@@ -628,14 +745,10 @@ impl Dispatch {
             self.chain.clone(),
             ancestors,
         )?;
-        let media = parent
-            .media
-            .as_ref()
-            .map(|m| m.child(&request.files, &item.grants))
-            .transpose()?;
         let input = Zeroizing::new(
             serde_json::to_string(&Inbound {
                 id: &request.id,
+                phase,
                 arguments: request.input,
                 files: media.as_ref().map(Media::inputs).unwrap_or_default(),
             })
@@ -691,6 +804,9 @@ impl Dispatch {
             export
                 .validate_result(&output.result)
                 .map_err(PluginError::Invalid)?;
+        }
+        if let Channel::Wrap(leg) = channel {
+            leg.validate(&output.result)?;
         } else if let Some(point) = event.filter(|p| p.dispatch.is_some()) {
             if !output.files.is_empty() {
                 return Err(bad_step());
@@ -698,11 +814,12 @@ impl Dispatch {
             point
                 .validate_result(&output.result)
                 .map_err(PluginError::Invalid)?;
-        } else if !output
-            .result
-            .as_object()
-            .is_some_and(|body| body.is_empty())
-            || !output.files.is_empty()
+        } else if event.is_some()
+            && (!output
+                .result
+                .as_object()
+                .is_some_and(|body| body.is_empty())
+                || !output.files.is_empty())
         {
             return Err(bad_step());
         }

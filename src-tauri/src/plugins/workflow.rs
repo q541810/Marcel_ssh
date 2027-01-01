@@ -1,6 +1,7 @@
 //! 每次操作绑定修订、身份和授权。跨插件调用与主动服务申请走同一执行预算，
 //! 由用户选择宿主目标；流式读取另按整个会话的时间和字节记账。
 mod http;
+pub(in crate::plugins) mod network;
 mod stream;
 mod tool;
 pub(super) use tool::ToolSession;
@@ -96,6 +97,9 @@ enum Step<'a> {
     Result(#[serde(borrow)] &'a RawValue),
     UseOriginalRequest(bool),
     Http(#[serde(borrow)] &'a RawValue),
+    Network(#[serde(borrow)] &'a RawValue),
+    Modules(#[serde(borrow)] &'a RawValue),
+    Wrap(#[serde(borrow)] &'a RawValue),
     Storage(#[serde(borrow)] &'a RawValue),
     Progress(#[serde(borrow)] &'a RawValue),
     Wait(#[serde(borrow)] &'a RawValue),
@@ -466,6 +470,27 @@ impl Workflow {
                         authority.verify().await?;
                         reply
                     }
+                    Step::Modules(raw) => {
+                        #[derive(Deserialize)]
+                        #[serde(deny_unknown_fields)]
+                        struct Query {}
+                        object::<Query>(raw.get())?;
+                        let reply = if let Some(dispatch) = &self.dispatch {
+                            dispatch.store_snapshot().modules(
+                                &self.target.id,
+                                &self.target.revision,
+                                &dispatch.chain,
+                            )?
+                        } else {
+                            r#"{"modules":{"services":{},"events":{}}}"#.to_owned()
+                        };
+                        authority.verify().await?;
+                        reply
+                    }
+                    Step::Network(raw) => {
+                        let step = object::<network::Network>(raw.get())?;
+                        Box::pin(self.network(guest, step, &cancel, &authority)).await?
+                    }
                     Step::Http(raw) => {
                         let reply = self
                             .http_with_cookies(
@@ -480,6 +505,18 @@ impl Workflow {
                     }
                     Step::Storage(raw) => {
                         self.storage(object(raw.get())?, cancel.clone(), Some(authority.clone()))
+                            .await?
+                    }
+                    Step::Wrap(raw) => {
+                        self.dispatch
+                            .as_ref()
+                            .ok_or_else(bad_step)?
+                            .wrap(
+                                guest,
+                                extension.as_mut().ok_or_else(bad_step)?,
+                                &self.services,
+                                object(raw.get())?,
+                            )
                             .await?
                     }
                     Step::Call(raw) | Step::Emit(raw) => {

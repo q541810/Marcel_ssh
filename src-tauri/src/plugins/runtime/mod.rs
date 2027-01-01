@@ -4,6 +4,9 @@
 mod binary_compat;
 #[cfg(test)]
 mod binary_compat_tests;
+mod external;
+#[cfg(test)]
+mod external_tests;
 mod imports;
 mod javascript;
 #[cfg(test)]

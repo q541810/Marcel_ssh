@@ -58,6 +58,7 @@ impl PluginManager {
 
     pub fn shutdown(&self) {
         self.registry.invocations.close();
+        self.registry.resources.close();
         self.registry.automations.stop();
         self.execution.close();
         self.ui_permits.clear();
@@ -347,12 +348,9 @@ impl PluginManager {
         };
         let trace = self.diagnostics.start(&key.id, &key.revision, kind);
         let peak = trace.peak.clone();
-        trace
-            .record(
-                self.execute_action(key, contribution_id, action, input, request_id, peak),
-                Outcome::Success,
-            )
-            .await
+        // 手动和界面入口不应把整个工作流的状态内联到外层调用者的 Future。
+        let action = self.execute_action(key, contribution_id, action, input, request_id, peak);
+        trace.record(Box::pin(action), Outcome::Success).await
     }
 
     async fn execute_action(

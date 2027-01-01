@@ -1,7 +1,9 @@
 //! 工具回调只随本轮最外层的工具进入，不传给订阅者、协作方或嵌套工具。
 //! 显式 resume 让用户在手机上核对参数、结果时不用保留调用方实例。
 use super::{bad_step, object, Authority, GuestSession, PluginError, RawValue, Result, Workflow};
-use crate::plugins::{model::ResumeSlots, package::read_unique_value, PluginManager, ToolInvoker};
+use crate::plugins::{
+    execution::Reservation, package::read_unique_value, PluginManager, ToolInvoker,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use zeroize::Zeroizing;
@@ -67,8 +69,8 @@ impl ToolSession {
             authority.verify().await?;
             guest
                 .resume(
-                    &self.host,
-                    ResumeSlots::Acquire(self.slots),
+                    &self.host.registry,
+                    Reservation::Group(self.slots),
                     &workflow.target,
                     paused,
                 )
