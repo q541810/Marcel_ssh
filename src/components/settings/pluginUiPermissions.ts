@@ -20,6 +20,7 @@ export function pluginUiPermissions(manifest: PluginManifest, platform: string) 
 }
 
 export function uiPosition({ slot, mode, key }: UiContribution) {
+  if (slot === 'ui.component') return '可复用组件';
   const [, plugin, target] = slot.split(':');
   const location = slot.startsWith('plugin:')
     ? `插件「${plugin}」中的「${target}」`
@@ -35,6 +36,8 @@ function visitButtons(item: UiContribution, callback: (node: UiNode) => void) {
   const visit = (node?: UiNode) => {
     if (!node) return;
     callback(node);
+    if (node.kind === 'component') Object.values(node.slots ?? {}).forEach(visit);
+    if (node.kind === 'component' || node.kind === 'outlet') visit(node.fallback);
     // 回退版本的内容在提交前才由宿主重新校验。
     if ((node.kind === 'row' || node.kind === 'stack') && Array.isArray(node.children)) {
       node.children.forEach(visit);
@@ -42,6 +45,7 @@ function visitButtons(item: UiContribution, callback: (node: UiNode) => void) {
   };
   visit(item.inline);
   visit(item.view);
+  visit(item.narrow);
 }
 
 export function uiActions(item: UiContribution, manifest: PluginManifest) {

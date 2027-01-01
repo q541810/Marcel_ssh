@@ -27,6 +27,7 @@ import {
   type ServiceState,
 } from '@/lib/localPlugins';
 import { PluginSection } from './PluginSection';
+import { ProviderInstallReview } from './PluginProviderReview';
 import { SearchRegistryProvider, useSearchRegistry } from './helpers';
 
 const { ipc, providers } = vi.hoisted(() => ({
@@ -1432,6 +1433,79 @@ describe('本机插件设置', () => {
     expect(ipc.mock.calls.map(([cmd]) => cmd)).toEqual(['plugin_list', 'plugin_inspect', 'plugin_install']);
     expect(ipc).toHaveBeenLastCalledWith('plugin_install', expect.objectContaining({ grants }));
     expect(host.textContent).toContain('对话组合 · 已授权 2/7');
+  });
+
+  it.each(['windows', 'android'])('安装预览只提示本机可共享的组件（%s）', async (platform) => {
+    const consumer: PluginManifest = {
+      ...manifest, permissions: { required: ['component.use:chart'], optional: [] },
+      ui: [{ id: 'panel', label: '概览', slot: 'app.status', view: { kind: 'component', id: 'chart', version: '^1' } }],
+    };
+    const preview = async (share: boolean, supported: string) => {
+      const installed: InstalledPlugin = {
+        ...plugin, manifest: {
+          ...manifest, id: 'demo.chart', permissions: { required: ['ui:chart'], optional: share ? ['component.share:chart'] : [] },
+          ui: [{ id: 'chart', label: '图表', slot: 'ui.component', version: '1.0.0', platforms: [supported] }],
+        },
+      };
+      await act(async () => root.render(<ProviderInstallReview manifest={consumer} installed={[installed]} platform={platform} />));
+      return host.textContent;
+    };
+    expect(await preview(true, platform)).toContain('检查版本和授权');
+    expect(await preview(false, platform)).toContain('缺少提供方');
+    expect(await preview(true, platform === 'windows' ? 'android' : 'windows')).toContain('缺少提供方');
+  });
+
+  it.each([false, true])('纯界面组件可以在本机选择提供方，不要求后端服务（手机 %s）', async (mobile) => {
+    const required = ['ui:panel', 'component.use:chart'];
+    const current: InstalledPlugin = {
+      ...plugin, grants: required,
+      manifest: {
+        ...manifest, api: '^2.12', runtime: 'ui', actions: [], permissions: { required, optional: [] },
+        ui: [{ id: 'panel', label: '概览', slot: 'app.status', view: { kind: 'component', id: 'chart', version: '^1' } }],
+      },
+    };
+    ipc.mockResolvedValueOnce([current]).mockResolvedValueOnce([{
+      consumerId: manifest.id, consumerRevision: current.revision, consumerName: manifest.name,
+      id: 'chart', name: 'chart', kind: 'component', version: '^1', required: true, granted: true,
+      pluginId: null, revision: null, candidates: [], selection: '', waitingForDependencies: false,
+    }]);
+    await render({ mobile });
+    expect(ipc).toHaveBeenCalledWith('plugin_exchange_list');
+    expect(host.textContent).toContain('使用组件');
+    expect(host.textContent).toContain('本机没有可用的组件提供方');
+    await click('管理');
+    expect(document.querySelector('[role=dialog]')?.textContent).toContain('使用组件 · chart');
+  });
+
+  it.each([false, true])('后台连接须单独授权存储、网络和服务，预览不启动（手机 %s）', async (mobile) => {
+    const next: PluginManifest = {
+      ...manifest, api: '^2.13', actions: [],
+      permissions: { required: [], optional: ['storage.local', 'network:feed', 'job:inbox', 'automation:up'] },
+      services: {
+        settings: [], routes: [{ id: 'feed', name: '消息源', endpoint: 'https://example.invalid/feed', method: 'GET', stream: 'http', useAccount: false }],
+        jobs: [{ id: 'inbox', name: '订阅', op: 2, service: { start: 'auto', background: true, restore: true, route: 'feed' } }],
+        automations: [{ id: 'up', name: '恢复', op: 3, event: 'networkOnline' }],
+      },
+    };
+    pick.mockResolvedValueOnce('offline.zip');
+    ipc.mockResolvedValueOnce([]).mockResolvedValueOnce({ manifest: next, digest: plugin.digest, current: null, downgrade: false });
+    await render({ mobile });
+    await click('导入插件');
+    const dialog = document.querySelector('[role=dialog]')!;
+    for (const text of ['启用后自动启动', '持续连接', '网络恢复', '可能增加耗电和流量']) {
+      expect(dialog.textContent).toContain(text);
+    }
+    const toggles = [...dialog.querySelectorAll<HTMLButtonElement>('[role=switch]')];
+    const service = toggles.find((item) => item.getAttribute('aria-label') === '后台服务 · 订阅 · inbox')!;
+    expect(service.disabled).toBe(true);
+    await act(async () => toggles[0].click());
+    expect(service.disabled).toBe(true);
+    await act(async () => toggles[1].click());
+    expect(service.disabled).toBe(false);
+    await act(async () => service.click());
+    await act(async () => toggles[1].click());
+    expect(service.getAttribute('aria-checked')).toBe('false');
+    expect(ipc.mock.calls.map(([cmd]) => cmd)).toEqual(['plugin_list', 'plugin_inspect']);
   });
 
   it.each([false, true])('对话控制和自动化分别说明触发条件，按任务授权，安装不触发操作（手机 %s）', async (mobile) => {

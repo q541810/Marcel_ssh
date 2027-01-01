@@ -120,6 +120,19 @@ async function click(text: string) {
 }
 
 describe.each([false, true])('本机插件任务与诊断（手机 %s）', (mobile) => {
+  it('区分托管路由标识与网络权限，旧目录不展示托管能力', async () => {
+    report.catalog.jobs.service = {
+      start: ['auto', 'onDemand', 'manual'], restore: true, background: true,
+      route: '<id>', routePermission: 'network:<id>',
+    };
+    await render(mobile);
+    await click('任务与诊断');
+    expect(body()).toContain('托管连接使用路由 <id>，需授权 network:<id>');
+    delete report.catalog.jobs.service;
+    await click('刷新诊断');
+    expect(body()).not.toContain('托管连接使用路由');
+  });
+
   it('按设备实际报告展示 JavaScript 兼容接口，旧目录没有此项时不误报', async () => {
     report.catalog.platform = mobile ? 'android' : 'windows';
     report.catalog.apiVersion = '2.9.0';
@@ -177,6 +190,40 @@ describe.each([false, true])('本机插件任务与诊断（手机 %s）', (mobi
     expect(change).not.toHaveBeenCalled();
     expect(pick).not.toHaveBeenCalled();
     expect(calls('plugin_run')).toEqual([]);
+  });
+
+  it('区分后台服务挂起、监听和主动停止，不自动重放连接操作', async () => {
+    plugin.manifest.api = '^2.13';
+    plugin.manifest.services!.jobs![0].service = { start: 'auto', route: 'models', restore: true };
+    const waiting: PluginJob = { ...job('paused'), waitFor: 'message' };
+    read.mockResolvedValueOnce([{ ...waiting, suspended: true }]);
+    await render(mobile);
+    await click('任务与诊断');
+    expect(body()).toContain('服务已挂起');
+    expect(body()).toContain('重启后可自动恢复安全的等待');
+    change.mockResolvedValueOnce([waiting]);
+    await click('保持暂停');
+    expect(body()).toContain('等待已暂停');
+    change.mockResolvedValueOnce([{ ...waiting, attempt: 'a2', listening: true }]);
+    await click('恢复等待');
+    expect(body()).toContain('等待连接消息');
+    expect(body()).not.toContain('应用重启后需手动恢复');
+    await click('停止服务');
+    expect(change).toHaveBeenCalledTimes(2);
+    change.mockResolvedValueOnce([job('cancelled', 0, 'a2')]);
+    await click('确认停止服务');
+    expect(body()).toContain('已停止');
+    expect(calls('plugin_job_change')[2]).toEqual({ ...target, action: 'cancel', jobId: 'index', attempt: 'a2' });
+  });
+
+  it('账号失效时仅阻止依赖它的后台服务启动', async () => {
+    plugin.manifest.services!.jobs![0].service = { start: 'manual', route: 'models' };
+    plugin.services!.accounts[0].needsLogin = true;
+    await render(mobile);
+    await click('任务与诊断');
+    expect(body()).toContain('需重新登录');
+    expect(button('启动')!.matches(':disabled')).toBe(true);
+    expect(change).not.toHaveBeenCalled();
   });
 
   it('跟随后台进度，暂停完成后再恢复，取消和清除分别确认，终态停止轮询', async () => {

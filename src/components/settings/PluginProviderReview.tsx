@@ -1,3 +1,4 @@
+import { componentExchange } from '@/lib/pluginExchange';
 import Button from '@/components/ui/Button';
 import {
   builtinProviderLabel, canProvide, hasTaskEngine, providerLabels, requiredDependencies,
@@ -5,7 +6,8 @@ import {
 } from '@/lib/localPlugins';
 
 /** 安装前不得运行待安装包。沿用列表里本机已有的声明和授权，不猜测安装后的选择。 */
-export function ProviderInstallReview({ manifest, installed }: {
+export function ProviderInstallReview({ manifest, installed, platform }: {
+  platform: string;
   manifest: PluginManifest;
   installed: InstalledPlugin[];
 }) {
@@ -14,7 +16,11 @@ export function ProviderInstallReview({ manifest, installed }: {
     const others = existing.filter((item) => canProvide(item, kind));
     return others.length ? [{ kind, others }] : [];
   });
-  const required = requiredDependencies(manifest);
+  const required = [
+    ...requiredDependencies(manifest),
+    ...Array.from(componentExchange(manifest.ui, platform).imports, ([id, version]) => ({ id, name: id, version, kind: 'component' as const }))
+      .filter(({ id }) => manifest.permissions.required.includes('component.use:' + id)),
+  ];
   const engines = hasTaskEngine(manifest, [...manifest.permissions.required, ...manifest.permissions.optional])
     ? existing.filter((item) => item.enabled && !item.problem && !item.needsRegrant &&
       item.services && hasTaskEngine(item.manifest, item.grants))
@@ -41,7 +47,9 @@ export function ProviderInstallReview({ manifest, installed }: {
         </p>
       )}
       {required.map((item) => {
-        const declared = existing.some(({ manifest: { services } }) => item.kind === 'capability'
+        const declared = existing.some(({ manifest: { services, ui, permissions } }) => item.kind === 'component'
+          ? componentExchange(ui, platform, permissions).offers.some(({ id }) => id === item.id)
+          : item.kind === 'capability'
           ? services?.provides?.some(({ id }) => id === item.id)
           : services?.publishes?.some(({ id, dispatch }) => id === item.id && dispatch === item.dispatch));
         return (

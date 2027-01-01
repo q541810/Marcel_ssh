@@ -70,7 +70,7 @@ function GlobalServices({ rows, roster }: { rows: ProviderBinding[]; roster?: Ro
       {custom.map(({ kind, pluginId, revision, name }) => {
         const plugin = roster?.plugins.find((p) => p.manifest.id === pluginId && p.revision === revision);
         const expired = !revision || (!!roster && (!plugin || !canProvide(plugin, kind)));
-        const missing = roster?.bindings.some((dep) => dep.consumerId === pluginId && dep.required &&
+        const missing = roster?.bindings.some((dep) => dep.consumerId === pluginId && dep.kind !== 'component' && dep.required &&
           bindingUnavailable(dep, revision));
         return (
           <p key={kind}>

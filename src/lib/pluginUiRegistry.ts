@@ -1,5 +1,5 @@
 import { activePluginShortcuts, formatPluginShortcut } from './pluginUiShortcuts';
-import type { UiContext, UiEntry, UiNode, UiRegistration } from './pluginUi';
+import type { UiComponentNode, UiContext, UiEntry, UiNode, UiRegistration } from './pluginUi';
 import slots from './pluginUiSlots.json';
 
 type Slots = typeof slots;
@@ -33,7 +33,9 @@ export function slotContext(slot: string, source?: UiContext): UiContext {
 
 export const uiId = (entry: UiRegistration) => entry.pluginId + ':' + entry.contribution.id;
 export const uiToken = (entry: UiRegistration) => uiId(entry) + ':' + entry.revision;
-export const hasPage = ({ contribution }: UiRegistration) => !!(contribution.view || contribution.web);
+const componentSlot = 'ui.component';
+export const hasPage = ({ contribution }: UiRegistration) =>
+  contribution.slot !== componentSlot && !!(contribution.view || contribution.web);
 
 function priority(entry: UiRegistration) {
   return entry.contribution.order ?? 0;
@@ -49,8 +51,15 @@ function compare(a: UiRegistration, b: UiRegistration) {
 export function buildUiRegistry(snapshot: readonly UiRegistration[], platform: string) {
   const slots = new Map<string, UiRegistration[]>();
   const byToken = new Map<string, UiRegistration>();
-  const all = snapshot.filter(({ contribution }) =>
-    !contribution.platforms || contribution.platforms.includes(platform)).sort(compare);
+  const components = new Map<string, UiRegistration>();
+  const all: UiRegistration[] = [];
+  for (const item of snapshot) {
+    const { contribution } = item;
+    if (contribution.platforms && !contribution.platforms.includes(platform)) continue;
+    if (contribution.slot === componentSlot) components.set(uiToken(item), item);
+    else all.push(item);
+  }
+  all.sort(compare);
   const keys = activePluginShortcuts(all, platform);
   for (const entry of all) {
     const name = entry.contribution.slot;
@@ -60,7 +69,7 @@ export function buildUiRegistry(snapshot: readonly UiRegistration[], platform: s
     byToken.set(uiToken(entry), entry);
   }
   return {
-    all, byToken,
+    all, byToken, components,
     find(slot: string, key?: string): readonly UiRegistration[] {
       const candidates = slots.get(slot);
       if (!candidates) return noEntries;
@@ -91,8 +100,40 @@ export function ownPluginPage(registry: UiRegistry, entry: UiRegistration, id: s
     target.revision === entry.revision && hasPage(target) ? target : undefined;
 }
 
+/** 已打开的页面仍持有打开时的入口对象。绑定必须由本次快照中的真实使用方提供，
+ * 不能读旧对象、沿用外层页面的选择或按名称改投其他实现。 */
+export function resolveComponent(registry: UiRegistry, owner: UiRegistration, node: UiComponentNode) {
+  const entries = owner.contribution.slot === componentSlot ? registry.components : registry.byToken;
+  const caller = entries.get(uiToken(owner));
+  if (!caller) return;
+  const binding = node.version === undefined ? undefined : caller.components?.find((item) => item.id === node.id);
+  if (node.version !== undefined && (!node.version || !binding?.selection || binding.pluginId === caller.pluginId)) return;
+  const { pluginId, revision } = binding ?? caller;
+  const definition = registry.components.get(pluginId + ':' + node.id + ':' + revision);
+  if (!definition || definition.pluginId !== pluginId || definition.revision !== revision ||
+      definition.contribution.id !== node.id || !definition.contribution.version) return;
+  return { definition, selection: binding?.selection };
+}
+
+/** 组件连接变化不应清空普通页面已发布的频道。 */
+export function sameUiEntries(a: UiRegistry, b: UiRegistry) {
+  return a.all.length === b.all.length && a.all.every((item, i) => {
+    const next = b.all[i];
+    return uiToken(item) === uiToken(next) && item.cardRenderer === next.cardRenderer &&
+      JSON.stringify(item.states) === JSON.stringify(next.states) &&
+      JSON.stringify(item.hostOperations) === JSON.stringify(next.hostOperations) &&
+      JSON.stringify(item.requestableOperations) === JSON.stringify(next.requestableOperations);
+  });
+}
+
 export function sameUiRegistry(a: UiRegistry, b: UiRegistry) {
-  return a.all.length === b.all.length && a.all.every((item, i) => uiToken(item) === uiToken(b.all[i]));
+  if (!sameUiEntries(a, b) || a.components.size !== b.components.size) return false;
+  const sameBindings = (item: UiRegistration, next: UiRegistration | undefined) => !!next &&
+    JSON.stringify(item.components ?? []) === JSON.stringify(next.components ?? []);
+  for (const [token, item] of a.components) {
+    if (!sameBindings(item, b.components.get(token))) return false;
+  }
+  return a.all.every((item, i) => sameBindings(item, b.all[i]));
 }
 
 /** 同优先级由稳定标识决定，避免安装顺序、扫描顺序和设备差异改变结果。 */

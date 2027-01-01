@@ -1,5 +1,5 @@
 import {
-  Component, lazy, Suspense, useContext, useLayoutEffect, useMemo, useState, type ReactNode,
+  lazy, Suspense, useContext, useLayoutEffect, useMemo, useState, type ReactNode,
 } from 'react';
 import { Puzzle } from 'lucide-react';
 import { runPluginUi } from '@/lib/localPlugins';
@@ -14,6 +14,7 @@ import { useMessagePluginRun, useMessagePluginState } from '@/hooks/messagePlugi
 import { hostKey, PluginUiRuntime, usePluginEntries, type PluginPage } from './pluginUiRuntime';
 import { usePluginHostAction } from './usePluginHostAction';
 import { PluginView } from './PluginView';
+import { ContributionBoundary } from './PluginComponent';
 import { widgetChannels } from './pluginWidgetChannels';
 import { useConversationChoiceTarget, useSharedChoices } from './pluginChoices';
 import { PluginEntryIcon } from './PluginEntryIcon';
@@ -29,28 +30,6 @@ const fill = 'flex min-h-0 min-w-0 flex-1 flex-col';
 const compactSlots = new Set([
   'agent.model.label', 'agent.input.left', 'agent.input.right', 'app.status', 'terminal.toolbar',
 ]);
-
-interface BoundaryProps {
-  children: ReactNode;
-  fallback?: ReactNode;
-}
-
-class ContributionBoundary extends Component<BoundaryProps, { failed: boolean }> {
-  state = { failed: false };
-  static getDerivedStateFromError() { return { failed: true }; }
-
-  render() {
-    if (!this.state.failed) return this.props.children;
-    if (this.props.fallback !== undefined) return this.props.fallback;
-    return (
-      <span role="alert" className="text-meta text-fg-secondary">
-        插件界面未能显示
-        <button type="button" className="focus-ring ml-2 underline"
-          onClick={() => this.setState({ failed: false })}>重试</button>
-      </span>
-    );
-  }
-}
 
 type Plan = ReturnType<typeof planUiChildren>;
 
@@ -81,7 +60,8 @@ function Surface({ entry, context, parents, host, choiceTarget, node, page, acti
   const runtime = useContext(PluginUiRuntime);
   const active = useContext(MobileSurfaceVisible) && enabled;
   const c = entry.contribution;
-  const channels = useMemo(() => widgetChannels(runtime.registry, entry), [runtime.registry, entry]);
+  const channelRegistry = runtime.channelRegistry ?? runtime.registry;
+  const channels = useMemo(() => widgetChannels(channelRegistry, entry), [channelRegistry, entry]);
   // 有宿主操作的表单可能含用户刚授权读取的内容，不能留在虚拟列表缓存里。
   const cacheKey = entry.hostOperations?.length || entry.requestableOperations?.length
     ? undefined : [...parents, entry].map(uiToken).join('/');
@@ -147,7 +127,7 @@ function Surface({ entry, context, parents, host, choiceTarget, node, page, acti
       ) : node && (
         <PluginView cacheKey={cacheKey} node={node} context={context} run={run} output={output} resultVersion={resultVersion} busy={busy}
           choices={choices} choicesStale={choicesRevision !== choices?.revision}
-          storeEntry={active && !conflict ? entry : undefined}
+          owner={entry} storeEntry={active && !conflict ? entry : undefined}
           channels={active && !conflict ? channels : undefined} pluginName={entry.pluginName}
           onReset={() => { controls.clear(); request.clear(); outputResult(''); }}
           resetPrivate={resetPrivate}

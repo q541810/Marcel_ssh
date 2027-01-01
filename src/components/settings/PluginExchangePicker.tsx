@@ -3,13 +3,14 @@ import { FILES_READ, FILES_SHARE, FILES_WRITE, pluginAccountIssue, type Installe
 import type { DependencyStep } from '@/lib/pluginDependencies';
 import { grantedServices } from '@/lib/pluginServiceGrants';
 import {
-  dispatchModes, hasExchange, needsExchange, publishedPermission, type ExchangeBinding,
+  componentExchange, dispatchModes, hasExchange, needsExchange, publishedPermission, type ExchangeBinding,
 } from '@/lib/pluginExchange';
 import type { PluginControls } from './PluginDialog';
 import { PluginAccessSummary } from './PluginModelDisclosure';
 import { exchangeKey, type usePluginExchange } from './usePluginExchange';
 
 interface Props {
+  platform: string;
   plugin: InstalledPlugin;
   exchange: ReturnType<typeof usePluginExchange>;
   Picker: PluginControls['Picker'];
@@ -24,6 +25,7 @@ function Identity({ plugin }: { plugin: InstalledPlugin }) {
 }
 
 function labels({ kind, dispatch }: Pick<ExchangeBinding, 'kind' | 'dispatch'>) {
+  if (kind === 'component') return { action: '使用组件', offer: '提供组件', consumer: '使用方', provider: '组件提供方' };
   if (dispatch) return { action: '响应扩展点', offer: '开放扩展点', consumer: '处理方', provider: '发起方' };
   return kind === 'event'
     ? { action: '订阅', offer: '发布事件', consumer: '订阅方', provider: '事件来源' }
@@ -36,6 +38,14 @@ function ExchangeAccess({ binding, provider, consumer }: {
   provider: InstalledPlugin;
   consumer: InstalledPlugin;
 }) {
+  if (binding.kind === 'component') return (
+    <div className="space-y-1 text-meta text-fg-secondary">
+      <p>使用方 · <Identity plugin={consumer} /></p>
+      <p className="text-fg">组件提供方 · <Identity plugin={provider} /></p>
+      <p>组件可接收使用方传入的参数和你在组件内填写的内容。声明的事件结果可交回使用方，使用方可按自己的权限保存或转发。组件不会获得页面其余内容或应用操作权限。</p>
+      <PluginAccessSummary plugin={consumer} />
+    </div>
+  );
   const event = binding.kind === 'event';
   const roles = labels(binding);
   const receiver = event ? consumer : provider;
@@ -314,16 +324,19 @@ export function PluginExchangePicker(props: Props) {
   const { plugin, exchange, disabled, onRefresh } = props;
   const { manifest, grants } = plugin;
   const { services } = manifest;
-  if (!services || !hasExchange(services)) return null;
-  const active = plugin.enabled && !plugin.problem && !plugin.needsRegrant && !!plugin.services;
-  const showInputs = active && needsExchange(services);
+  const components = componentExchange(manifest.ui, props.platform, manifest.permissions);
+  const shared = components.offers;
+  if (!hasExchange(services) && !shared.length && !components.imports.size) return null;
+  const active = plugin.enabled && !plugin.problem && !plugin.needsRegrant && (!services || !!plugin.services);
+  const showInputs = active && (needsExchange(services) || components.imports.size > 0);
   const rows = exchange.rows?.filter((row) => row.consumerId === manifest.id);
   const canCheck = showInputs && !exchange.error && !!rows?.length;
   const reviewing = exchange.last === manifest.id;
   const draft = exchange.draft;
   const offers = [
-    ...services.provides?.map((item) => ({ ...item, kind: 'capability' as const, dispatch: undefined })) ?? [],
-    ...services.publishes?.map((item) => ({ ...item, kind: 'event' as const })) ?? [],
+    ...shared.map((item) => ({ ...item, kind: 'component' as const, dispatch: undefined })),
+    ...services?.provides?.map((item) => ({ ...item, kind: 'capability' as const, dispatch: undefined })) ?? [],
+    ...services?.publishes?.map((item) => ({ ...item, kind: 'event' as const })) ?? [],
   ];
   return (
     <section aria-label={manifest.name + ' · 插件协作'}
@@ -344,9 +357,10 @@ export function PluginExchangePicker(props: Props) {
       </div>
       {canCheck && reviewing && <DependencyReview {...props} />}
       {offers.map((item) => {
-        const key = item.kind === 'event' ? publishedPermission(item) : 'provide:' + item.id;
+        const key = item.kind === 'component' ? 'component.share:' + item.id
+          : item.kind === 'event' ? publishedPermission(item) : 'provide:' + item.id;
         const roles = labels(item);
-        const authorized = active && grants.includes(key);
+        const authorized = active && grants.includes(key) && (item.kind !== 'component' || grants.includes('ui:' + item.id));
         const connected = exchange.rows?.filter((row) => row.pluginId === manifest.id &&
           row.revision === plugin.revision && row.id === item.id && row.kind === item.kind && row.dispatch === item.dispatch);
         return (

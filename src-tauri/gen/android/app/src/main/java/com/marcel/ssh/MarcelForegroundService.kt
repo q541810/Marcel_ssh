@@ -28,6 +28,8 @@ class MarcelForegroundService : Service() {
 
     companion object {
         const val CHANNEL_SERVICE = "marcel_service"
+        @Volatile var running = false
+            private set
         const val CHANNEL_AGENT = "marcel_agent"
         const val NOTIFICATION_ID_SERVICE = 1
 
@@ -35,6 +37,7 @@ class MarcelForegroundService : Service() {
         const val ACTION_UPDATE = "com.marcel.ssh.action.UPDATE"
         const val ACTION_STOP = "com.marcel.ssh.action.STOP"
         const val ACTION_RESTORE = "com.marcel.ssh.action.RESTORE"
+        const val ACTION_RUNNING_CHANGED = "com.marcel.ssh.action.FOREGROUND_RUNNING_CHANGED"
         const val EXTRA_TITLE = "title"
         const val EXTRA_BODY = "body"
 
@@ -159,9 +162,17 @@ class MarcelForegroundService : Service() {
         acquireWakeLock()
     }
 
+    // startForegroundService 只提交请求；插件必须等服务真正转入前台，通知文案更新不重报。
+    private fun updateRunning(value: Boolean) {
+        if (running == value) return
+        running = value
+        sendBroadcast(Intent(ACTION_RUNNING_CHANGED).setPackage(packageName))
+    }
+
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
             ACTION_STOP -> {
+                updateRunning(false)
                 stopForeground(STOP_FOREGROUND_REMOVE)
                 stopSelf()
                 return START_NOT_STICKY
@@ -171,6 +182,7 @@ class MarcelForegroundService : Service() {
                 // 前台服务通知一旦消失，系统会立即把服务降级为普通后台服务并可能杀掉，
                 // 因此必须立刻重新 startForeground 把通知贴回来，保证保活不中断。
                 startForeground(NOTIFICATION_ID_SERVICE, buildNotification(lastTitle, lastBody))
+                updateRunning(true)
                 return START_STICKY
             }
             else -> {
@@ -180,6 +192,7 @@ class MarcelForegroundService : Service() {
                 lastTitle = title
                 lastBody = body
                 startForeground(NOTIFICATION_ID_SERVICE, buildNotification(title, body))
+                updateRunning(true)
             }
         }
         return START_STICKY
@@ -238,6 +251,7 @@ class MarcelForegroundService : Service() {
     }
 
     override fun onDestroy() {
+        updateRunning(false)
         releaseWakeLock()
         super.onDestroy()
     }

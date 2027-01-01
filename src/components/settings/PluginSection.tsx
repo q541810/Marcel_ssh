@@ -454,6 +454,7 @@ export function PluginSection({ desktop = false, active = true, keepAlive = fals
               </Button>
             </div>
             <PluginExchangePicker
+              platform={platform}
               plugin={plugin}
               Picker={Picker}
               exchange={exchange}

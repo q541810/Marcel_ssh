@@ -1,4 +1,4 @@
-import { useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import Button from '@/components/ui/Button';
 import { getErrorMessage } from '@/lib/errors';
@@ -15,6 +15,14 @@ interface Props {
   resultVersion?: number;
   busy: boolean;
 }
+
+export interface WebComponentProps {
+  web: UiWebPage;
+  params: Record<string, unknown>;
+  onEmit: (event: string, value: Record<string, unknown>) => void;
+}
+
+type Surface = { page: Props; component?: never } | { component: WebComponentProps; page?: never };
 
 // Android 原生桥也会注入子页面。iframe 永不允许脚本，srcDoc 永不拼入插件内容。
 // 同源仅供宿主放入 React 控件。脚本在独立 Worker 的 QuickJS 中运行。
@@ -34,9 +42,10 @@ button:disabled, button[aria-disabled=true] { cursor: default; opacity: .65 }
 :focus-visible { outline: 2px solid var(--color-indigo-500); outline-offset: 2px }
 label:has(input[type=radio]) { display: inline-flex; gap: .25em; padding: .4em }
 output { white-space: pre-wrap }
+svg { display: block; max-width: 100%; height: auto }
 </style></head><body></body></html>`;
 
-function connectFrame(frame: HTMLIFrameElement, doc: Document) {
+function connectFrame(frame: HTMLIFrameElement, doc: Document, embedded: boolean) {
   const root = document.documentElement;
   const theme = () => {
     const css = getComputedStyle(root);
@@ -67,6 +76,18 @@ function connectFrame(frame: HTMLIFrameElement, doc: Document) {
     if (top < 0 || bottom > frame.clientHeight) field.scrollIntoView({ block: 'nearest' });
   });
   resize?.observe(frame);
+  // 组件随内容增减高度，宽度由父容器控制，框内媒体查询自然按组件宽度生效。
+  // 分帧写回，避免尺寸观察回调中的同步嵌套布局。外框始终限制最大高度。
+  let scheduled: number | undefined;
+  const fit = embedded && typeof ResizeObserver !== 'undefined' ? new ResizeObserver(() => {
+    if (scheduled !== undefined) return;
+    scheduled = requestAnimationFrame(() => {
+      scheduled = undefined;
+      const height = `${doc.body.offsetHeight}px`;
+      if (frame.style.height !== height) frame.style.height = height;
+    });
+  }) : null;
+  fit?.observe(doc.body, { box: 'border-box' });
   // iframe 的按键不会冒泡到宿主 document。交给已有的弹层栈处理，避免越级关闭。
   const escape = (event: KeyboardEvent) => {
     if (event.key !== 'Escape' || event.isComposing || event.defaultPrevented) return;
@@ -79,18 +100,37 @@ function connectFrame(frame: HTMLIFrameElement, doc: Document) {
   return () => {
     observer.disconnect();
     resize?.disconnect();
+    fit?.disconnect();
+    if (scheduled !== undefined) cancelAnimationFrame(scheduled);
     doc.removeEventListener('keydown', escape);
   };
 }
 
 type Markup = ReturnType<typeof parseWebMarkup>;
 
-function resultChanged(previous: Pick<Props, 'output' | 'resultVersion'>, next: Pick<Props, 'output' | 'resultVersion'>) {
-  return next.resultVersion === undefined
-    ? next.output !== previous.output : next.resultVersion !== previous.resultVersion;
+type Snapshot = { page: Props } | { params: Record<string, unknown>; signature: string };
+
+function changedEvent(previous: Snapshot, next: Snapshot) {
+  if ('params' in next) {
+    return 'params' in previous && previous.signature !== next.signature ? 'props' : undefined;
+  }
+  if (!('page' in previous)) return;
+  const { resultVersion, output } = next.page;
+  const changed = resultVersion === undefined
+    ? output !== previous.page.output : resultVersion !== previous.page.resultVersion;
+  if (changed) return 'result';
 }
 
-function WebSession({ web, context, run, output, resultVersion, busy, retry }: Props & { retry: () => void }) {
+/** 复用同一隔离外壳，组件与普通页面的输入和按钮能力互斥。 */
+export function PluginWebSession({ page, component, retry }: Surface & { retry: () => void }) {
+  const { web } = page ?? component;
+  const { html, script } = web;
+  const output = page?.output ?? '';
+  const embedded = !!component;
+  const params = component?.params;
+  const input = useMemo<Snapshot>(() => page ? { page } : {
+    params: params!, signature: script ? JSON.stringify(params) : '',
+  }, [page, params, script]);
   const frame = useRef<HTMLIFrameElement>(null);
   const [doc, setDoc] = useState<Document | null>(null);
   const [markup, setMarkup] = useState<Markup | null>(null);
@@ -98,20 +138,19 @@ function WebSession({ web, context, run, output, resultVersion, busy, retry }: P
   const [inputError, setInputError] = useState(false);
   const [rendering, setRendering] = useState(false);
   const notify = useRef<((event: string) => void) | null>(null);
-  const latest = useRef({ context, output, resultVersion });
+  const latest = useRef(input);
   const failure = error || (markup && !markup.accepts(output) ? '插件页面展开的结果过长。' : '');
 
   useLayoutEffect(() => {
-    if (!failure && doc && frame.current) return connectFrame(frame.current, doc);
-  }, [doc, failure]);
+    if (!failure && doc && frame.current) return connectFrame(frame.current, doc, embedded);
+  }, [doc, failure, embedded]);
 
   useLayoutEffect(() => {
-    const changed = resultChanged(latest.current, { output, resultVersion });
-    latest.current = { context, output, resultVersion };
-    if (changed) notify.current?.('result');
-  }, [context, output, resultVersion]);
+    const event = changedEvent(latest.current, input);
+    latest.current = input;
+    if (event) notify.current?.(event);
+  }, [input]);
 
-  const { html, script } = web;
   useEffect(() => {
     if (failure) return;
     let active = true;
@@ -135,15 +174,20 @@ function WebSession({ web, context, run, output, resultVersion, busy, retry }: P
       setRendering(true);
       try {
         const snapshot = latest.current;
-        const { context, output } = snapshot;
-        const next = await guest.render({
-          html, context, values: current.values, output, result: parseResult(output), event,
+        const base = { html, values: current.values, event };
+        const next = await guest.render('params' in snapshot ? { ...base, props: snapshot.params } : {
+          ...base, context: snapshot.page.context, output: snapshot.page.output,
+          result: parseResult(snapshot.page.output),
         });
         if (!active) return;
-        current = parseWebMarkup(next, current.values);
-        setMarkup(current);
+        const changed = changedEvent(snapshot, latest.current);
+        // 参数快速变化时只展示最新一帧，避免用户点到已失效的选项。
+        if (changed !== 'props') {
+          current = parseWebMarkup(next, current.values);
+          setMarkup(current);
+        }
         updating = false;
-        if (resultChanged(snapshot, latest.current)) void update('result');
+        if (changed) void update(changed);
         else setRendering(false);
       } catch (err) {
         fail(err);
@@ -173,32 +217,37 @@ function WebSession({ web, context, run, output, resultVersion, busy, retry }: P
     );
   }
 
-  const pending = busy || rendering;
+  const pending = !!page?.busy || rendering;
   const execute = (action: string, template?: string) => {
-    if (!markup || pending || !web.actions?.includes(action)) return;
+    if (!page || !markup || pending || !web.actions?.includes(action)) return;
     const input = actionInput(template, {
-      context, values: markup.values, output, result: parseResult(output),
+      context: page.context, values: markup.values, output, result: parseResult(output),
     });
     setInputError(input === null);
-    if (input !== null) run(action, input);
+    if (input !== null) page.run(action, input);
   };
+  const notifyScript = script ? (event: string) => notify.current?.(event) : undefined;
   const ready = !!doc && !!markup;
+  const maxHeight = 'min(62vh, calc(100vh - var(--ime-bottom, 0px) - 8rem))';
   return (
-    <div className="relative flex min-h-0 min-w-0 flex-col" style={{ height: 'var(--plugin-viewport, auto)' }} aria-busy={!ready || pending}>
+    <div className="relative flex min-h-0 min-w-0 flex-col" style={embedded ? undefined : { height: 'var(--plugin-viewport, auto)' }} aria-busy={!ready || pending}>
       {inputError && <p role="alert" className="mb-2 text-meta text-red-400">输入过长，请缩短后重试。</p>}
       {!ready && (
         <div role="status" className="absolute inset-0 grid place-items-center text-body text-fg-secondary">
-          正在加载插件页面…
+          {embedded ? '正在加载组件…' : '正在加载插件页面…'}
         </div>
       )}
       <iframe
         ref={frame}
-        title="插件自定义页面"
+        title={embedded ? '插件自定义组件' : '插件自定义页面'}
         referrerPolicy="no-referrer"
         sandbox="allow-same-origin"
         srcDoc={FRAME}
-        className="block min-h-36 w-full border-0"
-        style={{ height: 'var(--plugin-viewport, min(62vh, calc(100vh - var(--ime-bottom, 0px) - 8rem)))', visibility: ready ? 'visible' : 'hidden' }}
+        className={embedded ? 'block min-h-9 w-full min-w-0 border-0' : 'block min-h-36 w-full border-0'}
+        style={{
+          ...(embedded ? { maxHeight } : { height: `var(--plugin-viewport, ${maxHeight})` }),
+          visibility: ready ? 'visible' : 'hidden',
+        }}
         onLoad={e => {
           const child = e.currentTarget.contentDocument;
           if (child?.head.querySelector('meta[http-equiv="Content-Security-Policy"]')?.getAttribute('content') === POLICY) {
@@ -209,10 +258,10 @@ function WebSession({ web, context, run, output, resultVersion, busy, retry }: P
         }}
       />
       {doc && web.css && createPortal(<style>{web.css}</style>, doc.head)}
-      {doc && markup && createPortal(markup.render({
-        output, pending, actions: web.actions ?? [], run: execute,
-        notify: script ? event => notify.current?.(event) : undefined,
-      }), doc.body)}
+      {doc && markup && createPortal(markup.render(component
+        ? { pending, emit: component.onEmit, notify: notifyScript }
+        : { pending, output, actions: web.actions ?? [], run: execute, notify: notifyScript },
+      ), doc.body)}
       {ready && !script && !markup.hasOutput && output && (
         <div role="status" className="max-h-56 overflow-auto whitespace-pre-wrap text-body text-fg [overflow-wrap:anywhere]">
           {output}
@@ -224,5 +273,5 @@ function WebSession({ web, context, run, output, resultVersion, busy, retry }: P
 
 export function PluginWebPage(props: Props) {
   const [attempt, setAttempt] = useState(0);
-  return <WebSession {...props} key={attempt} retry={() => setAttempt(n => n + 1)} />;
+  return <PluginWebSession page={props} key={attempt} retry={() => setAttempt(n => n + 1)} />;
 }

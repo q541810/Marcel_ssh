@@ -55,7 +55,7 @@ export function usePluginExchange(
   withSummary: (item: InstalledPlugin) => InstalledPlugin,
 ) {
   const enabled = active && plugins.some((item) => item.enabled && !item.problem &&
-    !item.needsRegrant && item.services && needsExchange(item.manifest.services));
+    !item.needsRegrant && (!item.manifest.services || item.services) && needsExchange(item.manifest.services, item.manifest.ui));
   const installed = useMemo(() => new Map(plugins.map((item) => [item.manifest.id, item])), [plugins]);
   const [snapshot, setSnapshot] = useState<Snapshot | null>(null);
   const [draft, setDraft] = useState<Draft | null>(null);
@@ -87,7 +87,7 @@ export function usePluginExchange(
     installed.get(row.consumerId)?.revision !== row.consumerRevision ||
       row.candidates.some((item) => !item.problem && installed.get(item.pluginId)?.revision !== item.revision)),
   [installed, rows]);
-  const incomplete = useMemo(() => new Set(rows?.filter((row) => row.required && !row.revision)
+  const incomplete = useMemo(() => new Set(rows?.filter((row) => row.kind !== 'component' && row.required && !row.revision)
     .map((row) => row.consumerId)), [rows]);
 
   function edit(row: ExchangeBinding, target?: ExchangeCandidate | null) {

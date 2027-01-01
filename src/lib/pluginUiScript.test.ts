@@ -37,6 +37,28 @@ describe('插件页面独立脚本解释器', () => {
     expect(() => a.render(data)).toThrow();
   });
 
+  it('组件脚本只得到自己的参数副本和表单，重复使用同一份脚本也不会共享变量', async () => {
+    const script = `
+      let count = 0;
+      function render({props, event, values, context, result, output}) {
+        if (context || result || output || typeof fetch !== 'undefined' || typeof AndroidBridge !== 'undefined') throw 1;
+        return [event, ++count, ++props.point.x, values.unit, props.text].join('|');
+      }`;
+    const a = await createUiScriptRuntime(script);
+    const b = await createUiScriptRuntime(script);
+    const text = '";throw 1;//</script>';
+    const input = { html: '', event: 'mount', props: { point: { x: 1 }, text }, values: { unit: '次' } };
+    try {
+      expect(a.render(input)).toBe(`mount|1|2|次|${text}`);
+      expect(a.render({ ...input, event: 'props', props: { point: { x: 3 }, text } })).toBe(`props|2|4|次|${text}`);
+      expect(b.render(input)).toBe(`mount|1|2|次|${text}`);
+      expect(input.props.point.x).toBe(1);
+    } finally {
+      a.dispose();
+      b.dispose();
+    }
+  });
+
   it('看不到宿主和 Worker API，重写客体 JSON 也不能改变宿主传入数据', async () => {
     const runtime = await createUiScriptRuntime(`
       JSON.parse = JSON.stringify = () => '改写';
@@ -117,6 +139,17 @@ describe('插件页面 Worker 生命周期', () => {
     expect(constructor).toHaveBeenCalledTimes(1);
     page.dispose();
     expect(worker.terminate).toHaveBeenCalledOnce();
+  });
+
+  it('组件传输不携带普通页面的结果、上下文或回调', async () => {
+    const { page, worker } = setup();
+    const input = { html: '', event: 'mount', props: { point: { x: 1 } }, values: { unit: '次' } };
+    const withHostFields = { ...data, ...input, onEmit: vi.fn() };
+    const pending = page.render(withHostFields);
+    expect(worker.postMessage.mock.calls[0][0].data).toStrictEqual(input);
+    worker.onmessage?.({ data: { html: '组件' } });
+    await expect(pending).resolves.toBe('组件');
+    page.dispose();
   });
 
   it('关闭中断在途请求，旧回包不会重新启动线程', async () => {

@@ -4,8 +4,11 @@ import android.Manifest
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
+import android.content.BroadcastReceiver
 import android.content.ClipData
+import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.graphics.Color
 import android.graphics.drawable.ColorDrawable
 import android.content.pm.PackageManager
@@ -26,6 +29,7 @@ import androidx.activity.OnBackPressedCallback
 import androidx.activity.SystemBarStyle
 import androidx.activity.enableEdgeToEdge
 import androidx.core.app.ActivityCompat
+import androidx.core.content.ContextCompat
 import androidx.core.content.FileProvider
 import androidx.core.view.WindowCompat
 import androidx.core.view.ViewCompat
@@ -53,6 +57,21 @@ class MainActivity : TauriActivity() {
 
   /** 注入 WebView 的原生桥接对象（window.AndroidBridge）。 */
   private val mobileBridge by lazy { MobileBridge(this) }
+  // 仅通知页面重新查询，不从广播读取保活授权。退到后台后仍需接收系统设置变更。
+  private val keepAliveReceiver = object : BroadcastReceiver() {
+    override fun onReceive(context: Context, intent: Intent) {
+      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P &&
+        intent.action == NotificationManager.ACTION_NOTIFICATION_CHANNEL_BLOCK_STATE_CHANGED &&
+        intent.getStringExtra(NotificationManager.EXTRA_NOTIFICATION_CHANNEL_ID) != MarcelForegroundService.CHANNEL_SERVICE
+      ) return
+      notifyKeepAliveChanged()
+    }
+  }
+
+  private fun notifyKeepAliveChanged() {
+    webViewRef?.evaluateJavascript("window.dispatchEvent(new Event('mobile:keep-alive-changed'))", null)
+  }
+
   private val foregroundLink = LinuxForegroundLink(this)
   private val phoneFolders = PhoneFolders(this)
   private val linux by lazy {
@@ -114,6 +133,13 @@ class MainActivity : TauriActivity() {
       },
     )
     super.onCreate(savedInstanceState)
+    val keepAliveFilter = IntentFilter(MarcelForegroundService.ACTION_RUNNING_CHANGED).apply {
+      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+        addAction(NotificationManager.ACTION_APP_BLOCK_STATE_CHANGED)
+        addAction(NotificationManager.ACTION_NOTIFICATION_CHANNEL_BLOCK_STATE_CHANGED)
+      }
+    }
+    ContextCompat.registerReceiver(this, keepAliveReceiver, keepAliveFilter, ContextCompat.RECEIVER_NOT_EXPORTED)
     // PackageInstaller 可以是半透明窗口，不一定触发 WebView visibilitychange。
     stopWatchingLinux = linux.watchPackage {
       webViewRef?.evaluateJavascript("window.dispatchEvent(new Event('mobile:linux-package-changed'))", null)
@@ -458,6 +484,7 @@ class MainActivity : TauriActivity() {
   }
 
   override fun onDestroy() {
+    unregisterReceiver(keepAliveReceiver)
     stopScrollCapture?.invoke()
     stopScrollCapture = null
     phoneFolders.close()
@@ -469,6 +496,8 @@ class MainActivity : TauriActivity() {
 
   override fun onResume() {
     super.onResume()
+    // Android 9 之前没有通知开关广播，系统设置页也未必触发 WebView 可见性变化。
+    notifyKeepAliveChanged()
     // 回到前台：缓存可能对应已被丢弃的旧文档，清掉让下一次分发一定重推。
     lastImeBottomPx = -1
     lastNavBottomPx = -1
@@ -495,6 +524,7 @@ class MainActivity : TauriActivity() {
    * 前端在 src/mobile/mobileBridge.ts 里监听 window.__marcelNotificationPermissionResult。
    */
   fun notifyPermissionResult(granted: Boolean) {
+    notifyKeepAliveChanged()
     webViewRef?.evaluateJavascript(
       "window.__marcelNotificationPermissionResult && window.__marcelNotificationPermissionResult($granted)",
       null

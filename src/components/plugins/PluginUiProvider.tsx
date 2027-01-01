@@ -2,7 +2,7 @@ import { lazy, Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRe
 import { listPluginUi, subscribePluginChanges } from '@/lib/localPlugins';
 import { pluginPlatform, type UiPresentation, type UiRegistration } from '@/lib/pluginUi';
 import {
-  buildUiRegistry, emptyUiContext, hasPage, sameUiRegistry, uiToken, type UiRegistry,
+  buildUiRegistry, emptyUiContext, hasPage, sameUiEntries, sameUiRegistry, uiToken, type UiRegistry,
 } from '@/lib/pluginUiRegistry';
 import { getErrorMessage } from '@/lib/errors';
 import { syncPluginThemes } from '@/stores/pluginTheme';
@@ -68,6 +68,7 @@ function Page({ page, mobile, onDismiss, front, onActivate }: {
 /** 一处订阅管理器。入口增删不重建主应用，迟到的读取也不能还原已撤销的权限。 */
 export function PluginUiProvider({ mobile, children }: { mobile: boolean; children: ReactNode }) {
   const [registry, setRegistry] = useState(emptyRegistry);
+  const [channelRegistry, setChannelRegistry] = useState(emptyRegistry);
   const [pages, setPages] = useState<PluginPage[]>([]);
   const [builtinLayout, setBuiltinLayout] = useState(false);
   const workspace = useReducer(workspaceReducer, emptyTabs);
@@ -76,6 +77,9 @@ export function PluginUiProvider({ mobile, children }: { mobile: boolean; childr
   const sequence = useRef(0);
   // 同一批界面更新可能连续到达。先同步当前快照，避免第二次迁移仍从旧授权取值。
   const current = useRef(registry);
+  const refreshing = useRef(false);
+  const componentLive = useCallback((snapshot: UiRegistry) =>
+    !refreshing.current && current.current === snapshot, []);
   // 菜单打开页面后自身会卸载。目标由对应的会话或文件面板持有，连尚未加载完的页面也随它关闭。
   useLayoutEffect(() => {
     const signals = new Set(pages.flatMap((page) => (page.host ?? page.choiceTarget)?.signal ?? []));
@@ -89,11 +93,14 @@ export function PluginUiProvider({ mobile, children }: { mobile: boolean; childr
 
   const reload = useCallback(() => {
     const request = ++sequence.current;
+    refreshing.current = true;
     void listPluginUi().then((items) => {
       if (request !== sequence.current) return;
       const next = buildUiRegistry(items, platform);
+      refreshing.current = false;
       syncPluginThemes(next.find('app.theme'));
       if (!sameUiRegistry(current.current, next)) {
+        if (!sameUiEntries(current.current, next)) setChannelRegistry(next);
         refreshChoices(current.current, next);
         current.current = next;
         setRegistry(next);
@@ -107,6 +114,7 @@ export function PluginUiProvider({ mobile, children }: { mobile: boolean; childr
       refreshChoices(current.current);
       current.current = emptyRegistry;
       setRegistry(emptyRegistry);
+      setChannelRegistry(emptyRegistry);
       setPages([]);
       changeTab({ type: 'prune', registry: emptyRegistry });
       // 普通浏览器没有本机插件后端。不因预览环境缺少 Tauri 阻断应用。
@@ -152,8 +160,9 @@ export function PluginUiProvider({ mobile, children }: { mobile: boolean; childr
   }, []);
 
   const context = useMemo(() => ({
-    registry, mobile, reload, show, builtinLayout, setBuiltinLayout, Picker: mobile ? MobilePicker : undefined,
-  }), [registry, mobile, reload, show, builtinLayout]);
+    registry, channelRegistry, componentLive, mobile, reload, show, builtinLayout, setBuiltinLayout,
+    Picker: mobile ? MobilePicker : undefined,
+  }), [registry, channelRegistry, componentLive, mobile, reload, show, builtinLayout]);
   const openShortcut = useCallback((entry: UiRegistration) => {
     show({ entry, parents: [], context: emptyUiContext });
   }, [show]);

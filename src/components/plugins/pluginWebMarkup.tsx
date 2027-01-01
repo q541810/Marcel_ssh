@@ -1,20 +1,24 @@
 import { createElement, type ChangeEvent, type MouseEvent, type ReactNode } from 'react';
 import { defaultTreeAdapter, html, parseFragment, type DefaultTreeAdapterTypes } from 'parse5';
 import type { UiValues } from '@/lib/pluginUi';
+import { webDrawing } from './pluginWebDrawing';
 
 type Node = DefaultTreeAdapterTypes.ChildNode;
 type Element = DefaultTreeAdapterTypes.Element;
 type Bridge = {
-  output: string;
   pending: boolean;
+  notify?: (event: string) => void;
+} & ({
+  output: string;
   actions: readonly string[];
   run: (action: string, input?: string) => void;
-  notify?: (event: string) => void;
-};
+} | {
+  emit: (event: string, value: Record<string, unknown>) => void;
+});
 type Render = (bridge: Bridge) => ReactNode;
 
 // 不把字符串交给浏览器解析。源 HTML 和脚本返回的 HTML 都只能生成以下控件，
-// 不支持地址、内联样式、事件属性、自定义元素、命名空间或可导航元素。
+// 不支持地址、内联样式、事件属性、自定义元素或可导航元素。组件绘图另按几何白名单重建。
 const containers = new Set([
   'main', 'section', 'nav', 'article', 'aside', 'header', 'footer', 'div', 'span',
   'h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'p', 'hr', 'br', 'strong', 'em', 'b', 'i', 's',
@@ -35,6 +39,21 @@ function attrsOf(element: Element): Record<string, string | undefined> {
 
 function textOf(node: Element) {
   return node.childNodes.map(child => 'value' in child ? child.value : '').join('');
+}
+
+// data-value 只能是可交给父组件按 Schema 校验的 JSON 对象，不能由超深对象耗尽宿主栈。
+function eventValue(source: string): Record<string, unknown> | null {
+  function valid(value: unknown, depth: number): boolean {
+    if (depth > 64) return false;
+    if (value && typeof value === 'object') return Object.values(value).every(v => valid(v, depth + 1));
+    return typeof value !== 'number' || Number.isFinite(value);
+  }
+  try {
+    const value = JSON.parse(source);
+    return value && typeof value === 'object' && !Array.isArray(value) && valid(value, 0) ? value : null;
+  } catch {
+    return null;
+  }
 }
 
 /** 每次解析生成一组独立控件。保留同名字段的用户编辑，不向脚本暴露 DOM。 */
@@ -66,7 +85,16 @@ export function parseWebMarkup(source: string, previous: UiValues = {}) {
       const text = node.value;
       return () => text;
     }
-    if (!('tagName' in node) || node.namespaceURI !== html.NS.HTML) return () => null;
+    if (!('tagName' in node)) return () => null;
+    if (node.namespaceURI === html.NS.SVG && node.tagName === 'svg') {
+      let drawing: ReactNode;
+      return bridge => {
+        if (!('emit' in bridge)) return null;
+        if (drawing === undefined) drawing = webDrawing(node, index, attrsOf);
+        return drawing;
+      };
+    }
+    if (node.namespaceURI !== html.NS.HTML) return () => null;
     const tag = node.tagName === 'form' ? 'div' : node.tagName;
     const attr = attrsOf(node);
     const common = {
@@ -136,12 +164,19 @@ export function parseWebMarkup(source: string, previous: UiValues = {}) {
     if (tag === 'button') {
       const action = attr['data-action'];
       const event = attr['data-event'];
+      const emit = attr['data-emit'];
+      const value = emit && 'data-value' in attr ? eventValue(attr['data-value']!) : undefined;
       return bridge => {
-        const allowed = action ? !event && bridge.actions.includes(action) : !!event && !!bridge.notify;
+        const allowed = 'emit' in bridge
+          ? !('data-action' in attr) && ('data-emit' in attr
+            ? !!emit && !('data-event' in attr) && value !== null
+            : !!event && !!bridge.notify)
+          : action ? !event && bridge.actions.includes(action) : !!event && !!bridge.notify;
         const click = (e: MouseEvent<HTMLButtonElement>) => {
           e.stopPropagation();
           if (!e.isTrusted || disabled || !allowed || bridge.pending) return;
-          if (action) bridge.run(action, attr['data-input']);
+          if ('emit' in bridge && emit) bridge.emit(emit, value ?? { ...values });
+          else if ('run' in bridge && action) bridge.run(action, attr['data-input']);
           else if (event) bridge.notify?.(event);
         };
         const pressed = attr['aria-pressed'];
@@ -163,7 +198,7 @@ export function parseWebMarkup(source: string, previous: UiValues = {}) {
     };
     if (tag === 'hr' || tag === 'br') return () => createElement(tag, props);
     return bridge => createElement(tag, props,
-      tag === 'output' && bridge.output ? bridge.output : parts.map(part => part(bridge)));
+      tag === 'output' && 'output' in bridge && bridge.output ? bridge.output : parts.map(part => part(bridge)));
   }
 
   const parts = fragment.childNodes.map((child, i) => read(child, i, 0));

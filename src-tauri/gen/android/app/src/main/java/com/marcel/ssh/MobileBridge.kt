@@ -1,6 +1,7 @@
 package com.marcel.ssh
 
 import android.Manifest
+import android.app.NotificationManager
 import android.content.Intent
 import android.net.Uri
 import android.content.pm.PackageManager
@@ -45,6 +46,17 @@ class MobileBridge(private val activity: MainActivity) {
     fun startForegroundService(title: String, body: String) {
         MarcelForegroundService.createChannels(activity)
         MarcelForegroundService.start(activity, title.ifBlank { "Marcel SSH" }, body.ifBlank { "运行中" })
+    }
+
+    /** Android 允许前台服务在通知关闭时继续运行；插件保活还须确认运行状态通知可用。 */
+    @JavascriptInterface
+    fun hasNotifiableForegroundService(): Boolean {
+        if (!MarcelForegroundService.running || !isNotificationPermissionGranted()) return false
+        val manager = activity.getSystemService(NotificationManager::class.java) ?: return false
+        if (!manager.areNotificationsEnabled()) return false
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return true
+        val channel = manager.getNotificationChannel(MarcelForegroundService.CHANNEL_SERVICE) ?: return false
+        return channel.importance > NotificationManager.IMPORTANCE_NONE
     }
 
     /** 停止前台保活服务。 */

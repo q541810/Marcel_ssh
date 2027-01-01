@@ -327,7 +327,7 @@ function PluginEditor({
   const hasAccounts = !!(current?.services?.accounts.length || hiddenAccounts);
   const choices = [
     !!current?.manifest.services?.providers?.length && '「服务提供方」',
-    hasExchange(current?.manifest.services) && '「插件协作」',
+    hasExchange(current?.manifest.services, current?.manifest.ui) && '「插件协作」',
     current && canParticipate(current) && '「插件组合」',
     current?.manifest.ui?.some((item) => item.slot === 'app.theme') && '「应用主题」',
   ].filter(Boolean).join('、');
@@ -347,7 +347,7 @@ function PluginEditor({
   const missingRequiredUi = manifest.permissions.required.some((key) => !canGrant(key));
   const missingRequiredEngine = manifest.permissions.required.some((id) => engineTextAccess.has(id)) &&
     !hasTaskEngine(manifest, manifest.permissions.required);
-  const services = serviceGrants(manifest, editing ? current.dynamicPermissions : undefined);
+  const services = serviceGrants(manifest, editing ? current.dynamicPermissions : undefined, platform);
   const { required } = manifest.permissions;
   const missingRequiredServices = filterServiceGrants(services, required).length !== required.length;
   const missingRequired = missingRequiredUi || missingRequiredEngine || missingRequiredServices;
@@ -614,7 +614,7 @@ function PluginEditor({
                       </p>
                     )}
                     {current && <PluginModelChanges previous={current.manifest} next={manifest} />}
-                    <ProviderInstallReview manifest={manifest} installed={installed} />
+                    <ProviderInstallReview manifest={manifest} installed={installed} platform={platform} />
                     {current?.manifest.imported && manifest.imported &&
                       current.manifest.imported.adapterVersion !== manifest.imported.adapterVersion && (
                         <p>转换插件版本 {current.manifest.imported.adapterVersion} → {manifest.imported.adapterVersion}</p>

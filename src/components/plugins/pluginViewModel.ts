@@ -1,4 +1,4 @@
-import type { UiContext, UiNode, UiValues } from '@/lib/pluginUi';
+import type { UiContext, UiField, UiNode, UiValues } from '@/lib/pluginUi';
 import { isLocalHostOperation } from '@/lib/pluginHost';
 
 /** 只收集当前入口的字段。content 和 slot 所在的另一个表单各自保管输入。 */
@@ -6,9 +6,15 @@ function describeView(root: UiNode) {
   const defaults: UiValues = Object.create(null);
   const contentPath = new Set<UiNode>();
   const sharedFields = new Map<string, string>();
+  const fields = new Map<string, UiField>();
+  const privateFields = new Set<string>();
   const displays = new Set<string>();
   let allowsPublish = true;
+  let hasComponents = false;
   function visit(node: UiNode) {
+    if (node.kind === 'input' || node.kind === 'select' || node.kind === 'toggle') fields.set(node.id, node);
+    // 与清单检查一致：即使值刚被用户编辑过，也不能把曾接收宿主内容或操作结果的字段传给组件。
+    if ('field' in node && node.field && (node.kind === 'host' || !node.data)) privateFields.add(node.field);
     switch (node.kind) {
       case 'stack':
       case 'row':
@@ -16,6 +22,9 @@ function describeView(root: UiNode) {
           visit(child);
           if (contentPath.has(child)) contentPath.add(node);
         }
+        break;
+      case 'component':
+        hasComponents = true;
         break;
       case 'content':
       case 'native':
@@ -43,7 +52,7 @@ function describeView(root: UiNode) {
     }
   }
   visit(root);
-  return { defaults, contentPath, allowsPublish, sharedFields, displays };
+  return { defaults, contentPath, allowsPublish, sharedFields, displays, fields, privateFields, hasComponents };
 }
 
 const views = new WeakMap<UiNode, ReturnType<typeof describeView>>();
@@ -92,6 +101,7 @@ export function readResultPath(value: unknown, path: string): unknown {
 }
 
 interface Bindings {
+  props?: Record<string, unknown>;
   context: UiContext;
   values: UiValues;
   result: unknown;
@@ -99,8 +109,23 @@ interface Bindings {
 }
 
 // 与 WASM 共享缓冲区上限相同。更小的实际 bufferBytes 由宿主按本次修订核对。
-const MAX_INPUT_BYTES = 1024 * 1024;
-const expression = /\{\{\s*(context|values|result|output)(?:\.([^\s{}]+))?\s*\}\}/g;
+export const MAX_INPUT_BYTES = 1024 * 1024;
+const expression = /\{\{\s*(context|values|result|output|props)(?:\.([^\s{}]+))?\s*\}\}/g;
+
+/** 普通按钮省略 input 时提交整份表单。组件事件只展开声明的值，不解释对象的键。 */
+export function usesMissingFields(input: string | Record<string, unknown> | undefined, missing: ReadonlySet<string>) {
+  if (!missing.size) return false;
+  function reads(value: unknown): boolean {
+    if (value && typeof value === 'object') return Object.values(value).some(reads);
+    if (typeof value === 'string') {
+      for (const [, name, key] of value.matchAll(expression)) {
+        if (name === 'values' && (!key || missing.has(key))) return true;
+      }
+    }
+    return false;
+  }
+  return input === undefined || reads(input);
+}
 
 /** 用同一套模板语法阻止用户把过期结果写入草稿或提交给其他服务。 */
 export function referencesResult(input?: string) {
@@ -116,9 +141,10 @@ export function referencesResult(input?: string) {
 export function viewTemplate(data: Bindings, remaining = MAX_INPUT_BYTES * 4) {
   return (source: string) => source.replace(
     expression,
-    (_, name: keyof Bindings, path?: string) => {
+    (token, name: keyof Bindings, path?: string) => {
+      if (name === 'props' && !data.props) return token;
       let value: unknown = data[name];
-      if (path) value = name === 'result' ? readResultPath(value, path) : readField(value, path);
+      if (path) value = name === 'result' || name === 'props' ? readResultPath(value, path) : readField(value, path);
       const text = value == null ? '' : typeof value === 'object' ? JSON.stringify(value) : String(value);
       remaining -= text.length;
       if (remaining < 0) throw new Error('插件界面展开的文本过长');

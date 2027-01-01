@@ -1,6 +1,7 @@
+import { componentExchange } from './pluginExchange';
 import callTools from './pluginCallTools.json';
 import {
-  hookPermission, profileHookLabels, STORAGE_LOCAL, toolProviderLabels,
+  hookPermission, jobWaitDescription, profileHookLabels, STORAGE_LOCAL, toolProviderLabels,
   type HookSpec, type InstalledPlugin, type PluginManifest,
 } from './localPlugins';
 
@@ -23,7 +24,7 @@ const identifier = /^[a-z](?:[a-z0-9._-]*[a-z0-9])?$/;
 const chainPermission = hookPermission({ event: 'toolChain' });
 
 export interface ServiceGrant {
-  kind: 'call' | 'chain' | 'store' | 'share' | 'read';
+  kind: 'call' | 'chain' | 'store' | 'share' | 'read' | 'component' | 'service';
   label: string;
   detail: string;
   needs: string[];
@@ -57,9 +58,8 @@ function toolAccess(tool: string, caller: string) {
 }
 
 /** 只显示清单中真正声明的工具和状态。旧包预留的权限名和动态目录不能凭空开启共享。 */
-export function serviceGrants({ id: plugin, permissions, services }: PluginManifest, dynamic: string[] = []) {
+export function serviceGrants({ id: plugin, permissions, services, ui }: PluginManifest, dynamic: string[] = [], platform?: string) {
   const rows = new Map<string, ServiceGrant>();
-  if (!services) return rows;
   const required = new Set(permissions.required);
   const declared = new Set([...permissions.required, ...permissions.optional]);
   const add = (id: string, grant: ServiceGrant) => {
@@ -68,6 +68,25 @@ export function serviceGrants({ id: plugin, permissions, services }: PluginManif
       rows.set(id, grant);
     }
   };
+  const { imports, offers } = componentExchange(ui, platform);
+  for (const [id, version] of imports) add('component.use:' + id, {
+    kind: 'component', label: '使用组件 · ' + id, needs: [],
+    detail: `接口版本 ${version}。在「插件协作」中选择提供方后，可将指定的参数交给组件，并接收组件返回的事件。`,
+  });
+  for (const { id, name, version } of offers) add('component.share:' + id, {
+    kind: 'component', label: '共享组件 · ' + name + ' · ' + id, needs: [],
+    detail: `接口版本 ${version}。还需允许对应的界面入口。其他插件可在你选择后显示此组件、传入参数并接收事件。`,
+  });
+  if (!services) return rows;
+  for (const job of services.jobs ?? []) {
+    if (!job.service) continue;
+    const route = job.service.route;
+    add('job:' + job.id, {
+      kind: 'service', label: `后台服务 · ${job.name} · ${job.id}`,
+      needs: [STORAGE_LOCAL, ...(route ? ['network:' + route] : [])],
+      detail: jobWaitDescription(job) + '可使用已授权的服务，可能产生费用。可在「任务与诊断」中暂停或停止。',
+    });
+  }
   if (services.tools?.length || services.catalog || services.providers?.some(({ kind }) => kind in toolProviderLabels)) {
     for (const tool of services.callTools ?? []) {
       const access = toolAccess(tool, plugin);
@@ -114,7 +133,7 @@ export function filterServiceGrants(rows: Map<string, ServiceGrant>, grants: str
     if (!chosen.has(id)) return false;
     const grant = rows.get(id);
     if (grant) return grant.needs.every(allowed);
-    return id !== chainPermission && !id.startsWith('invoke:tool.') && !id.startsWith('store:') &&
+    return !id.startsWith('component.use:') && !id.startsWith('component.share:') && id !== chainPermission && !id.startsWith('invoke:tool.') && !id.startsWith('store:') &&
       !id.startsWith('store.share:') && !id.startsWith('store.read:');
   }
   return grants.filter(allowed);

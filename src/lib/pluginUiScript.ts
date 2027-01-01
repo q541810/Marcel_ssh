@@ -10,9 +10,17 @@ export interface UiScriptData {
   event: string;
 }
 
+/** 组件不继承所在页面的上下文、结果或其他表单字段。 */
+interface ComponentScriptData {
+  html: string;
+  props: Record<string, unknown>;
+  values: UiValues;
+  event: string;
+}
+
 export interface UiScriptRequest {
   script?: string;
-  data: UiScriptData;
+  data: UiScriptData | ComponentScriptData;
 }
 
 const failures = {
@@ -66,7 +74,7 @@ export function createUiScript(script: string) {
     pending = undefined;
   }
 
-  function render({ html, context, values, result, output, event }: UiScriptData): Promise<string> {
+  function render(input: UiScriptRequest['data']): Promise<string> {
     if (disposed) return Promise.reject(new Error(closed));
     if (pending) return Promise.reject(new Error('插件页面还在更新，请稍后重试。'));
     return new Promise((resolve, reject) => {
@@ -84,10 +92,11 @@ export function createUiScript(script: string) {
           };
           worker.onmessageerror = () => stop(failures.worker);
         }
-        worker.postMessage({
-          script: first ? script : undefined,
-          data: { html, context, values, result, output, event },
-        } satisfies UiScriptRequest);
+        const { html, values, event } = input;
+        const data = 'props' in input
+          ? { html, values, event, props: input.props }
+          : { html, values, event, context: input.context, result: input.result, output: input.output };
+        worker.postMessage({ script: first ? script : undefined, data } satisfies UiScriptRequest);
       } catch {
         stop(failures.worker);
       }

@@ -61,6 +61,8 @@ function Capabilities({ report }: { report: PluginDiagnostics }) {
           <p>仅限对话组合 {catalog.profileOnlyHooks.join('、')}</p>
           <p>本机自动化 {catalog.automationEvents.join('、')}</p>
           <p>长任务 {catalog.jobs.permission} · 需要 {catalog.jobs.requires.join('、')}</p>
+          {catalog.jobs.service && <p>后台服务 {catalog.jobs.service.start.join('、')} · 托管连接使用路由 {catalog.jobs.service.route}，需授权 {catalog.jobs.service.routePermission}</p>}
+          {catalog.uiComponents && <p>组件 {catalog.uiComponents.slot} · {catalog.uiComponents.import} · {catalog.uiComponents.export}</p>}
           <p>模型鉴权 {catalog.modelAuth.join('、')} · 响应格式 {catalog.modelStreamFormats.join('、')}</p>
           {([
             ['界面位置', catalog.uiSlots], ['应用操作', catalog.hostOperations],

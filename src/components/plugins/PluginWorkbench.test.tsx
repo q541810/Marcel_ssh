@@ -739,6 +739,59 @@ describe('应用栏与插件工作台', () => {
     expect(window.__marcelHandleBack?.()).toBe(false);
   });
 
+  it.each([false, true])('内嵌 Web 组件切换、收起工作区保留输入与线程，关闭或在后台断连则释放（手机 %s）', async (phone) => {
+    const stub = mockPluginFrameDocument();
+    onTestFinished(() => stub.mockRestore());
+    const post = vi.fn();
+    const terminate = vi.fn();
+    vi.stubGlobal('Worker', class {
+      onmessage?: (event: { data: { html: string } }) => void;
+      postMessage({ data }: { data: { html: string } }) {
+        post(data);
+        this.onmessage?.({ data: { html: data.html } });
+      }
+      terminate = terminate;
+    });
+    const home = tab('图表');
+    home.contribution.view = { kind: 'component', id: 'graph', version: '^1' };
+    home.components = [{ id: 'graph', pluginId: 'example.charts', revision: '1', selection: 's1', required: false }];
+    tab('备注');
+    const chart = entry('ui.component', '折线图', 'example.charts');
+    chart.contribution = { id: 'graph', slot: 'ui.component', label: '折线图', version: '1.0.0',
+      web: { html: '<input name="title">', script: 'function render({html}) { return html }' } };
+    await renderWorkspace(phone);
+    openTab(phone, '图表');
+    await act(async () => { await vi.dynamicImportSettled(); });
+    const frame = () => document.querySelector<HTMLIFrameElement>('[role=tabpanel] iframe')!;
+    const first = frame();
+    await act(async () => { first.dispatchEvent(new Event('load')); });
+    enterText(first.contentDocument!.querySelector('input')!, '未保存');
+    openTab(phone, '备注');
+    expect(terminate).not.toHaveBeenCalled();
+    openTab(phone, '图表');
+    act(() => button('[aria-label="返回主界面"]').click());
+    openTab(phone, '图表');
+    expect(frame()).toBe(first);
+    expect(frame().contentDocument!.querySelector('input')?.value).toBe('未保存');
+    expect(post).toHaveBeenCalledTimes(1);
+    act(() => button('[aria-label="关闭标签页 · 图表"]').click());
+    expect(terminate).toHaveBeenCalledTimes(1);
+    openTab(phone, '图表');
+    await act(async () => { await vi.dynamicImportSettled(); });
+    expect(post).toHaveBeenCalledTimes(2);
+    openTab(phone, '备注');
+    snapshot[0] = { ...home, components: [] };
+    await act(async () => publishPluginList([]));
+    expect(terminate).toHaveBeenCalledTimes(2);
+    expect(frame()).toBeNull();
+    snapshot[0] = home;
+    await act(async () => publishPluginList([]));
+    expect(post).toHaveBeenCalledTimes(2);
+    expect(frame()).toBeNull();
+    await act(async () => { button('[role=tab][aria-label^="图表"]').click(); });
+    expect(post).toHaveBeenCalledTimes(3);
+  });
+
   it.each([false, true])('自定义网页只在打开后创建隔离线程，切换不重建、关闭或撤权则释放（手机 %s）', async (phone) => {
     const stub = mockPluginFrameDocument();
     onTestFinished(() => stub.mockRestore());

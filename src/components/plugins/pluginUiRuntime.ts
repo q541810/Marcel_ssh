@@ -62,6 +62,10 @@ export function hostKey(host?: ChoiceTarget) {
 
 interface PluginRuntime {
   registry: typeof emptyRegistry;
+  /** 只有无关组件变化时，普通入口的只读频道继续使用原快照。 */
+  channelRegistry?: typeof emptyRegistry;
+  /** 异步脚本回包还要核对当前注册快照，刷新期间不得写回。 */
+  componentLive?: (snapshot: typeof emptyRegistry) => boolean;
   mobile: boolean;
   show: (page: PluginPage) => void;
   reload: () => void;

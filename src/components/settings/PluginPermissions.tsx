@@ -15,6 +15,7 @@ import {
   ACCOUNT_USE,
   ACCOUNT_QUOTA,
   AGENT_ENGINE_PERMISSION,
+  automationLabels,
   automationPermission,
   engineTextAccess,
   FILES_READ,
@@ -259,20 +260,15 @@ function permissionInfo(manifest: PluginManifest, id: string) {
   }
   const job = services.jobs?.find((item) => jobPermission(item) === id);
   if (job) return {
-    label: `长任务 · ${job.name} · ${job.id}`,
+    label: `${job.service ? '后台服务' : '长任务'} · ${job.name} · ${job.id}`,
     detail: <p className="text-meta text-fg-secondary">
-      手动启动后可在离开设置时继续运行。会在本机保存进度，可调用已授权的服务，可能产生费用。
+      {job.service ? '启动时不再询问，可在「任务与诊断」中暂停或停止。' : '手动启动后可在离开设置时继续运行。'}会在本机保存进度，可调用已授权的服务，可能产生费用。
       {jobWaitDescription(job)}
     </p>,
   };
   const task = services.automations?.find((item) => automationPermission(item) === id);
   if (task) {
-    const trigger = {
-      timer: `每 ${task.intervalSeconds} 秒`,
-      connected: 'SSH 连接成功后',
-      disconnected: 'SSH 断开后',
-      filesChanged: '在文件管理器改动远程文件后',
-    }[task.event];
+    const trigger = task.event === 'timer' ? `每 ${task.intervalSeconds} 秒` : automationLabels[task.event];
     return {
       label: `自动运行 · ${task.name} · ${task.id}`,
       detail: <p className="text-meta text-fg-secondary">
@@ -401,7 +397,8 @@ function UiDisclosure({ item, manifest, platform }: {
         <p>内置图标 · {assets.icons[item.icon]}</p>
       )}
       {item.slot === 'app.theme' && <p>在外观设置中选用后才会更改本机界面和终端配色，可随时恢复。</p>}
-      {item.web?.script && <p>打开页面时运行插件脚本，可处理页面输入和操作结果。</p>}
+      {item.slot === 'ui.component' && <p>组件版本 {item.version}，只接收传入的参数和组件内的输入。跨插件使用需另行授权和选择。</p>}
+      {item.web?.script && <p>{item.slot === 'ui.component' ? '渲染时在隔离环境运行脚本，可返回已声明的事件。' : '打开页面时运行插件脚本，可处理页面输入和操作结果。'}</p>}
       {actions.length > 0 && (
         <p>可点击运行 {actions.map(({ value, label }) => <bdi key={value}>「{label}」</bdi>)}</p>
       )}
@@ -479,7 +476,7 @@ export function PluginPermissions({
           Agent 可按当前审批规则调用已授权的工具。插件会收到调用参数，可能包含对话内容。
         </p>
       )}
-      {hasExchange(manifest.services) && (!catalogOnly || optional.some((id) => id.startsWith('provide:'))) && (
+      {hasExchange(manifest.services, manifest.ui) && (!catalogOnly || optional.some((id) => id.startsWith('provide:'))) && (
         <p className="text-meta text-fg-secondary">
           在本机插件列表的「插件协作」中选择后生效。对方可按自己的权限保存或转发数据。未选齐必需项时无法使用依赖它的操作。
         </p>
@@ -522,7 +519,7 @@ export function PluginPermissions({
           </p>,
         } : permissionInfo(manifest, id);
         const mandatory = required.includes(id);
-        const depends = info && dependency(id, dynamicPermissions);
+        const depends = info && !service && dependency(id, dynamicPermissions);
         const missing = depends ? (grants.includes(depends.id) ? [] : [depends.label])
           : service?.needs.filter((key) => !grants.includes(key))
             .map((key) => services.get(key)?.label ?? permissionInfo(manifest, key)?.label ?? key) ?? [];

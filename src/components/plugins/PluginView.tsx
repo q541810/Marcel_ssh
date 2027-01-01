@@ -1,9 +1,15 @@
-import { Fragment, useLayoutEffect, useMemo, useState, type ReactNode } from 'react';
+import { Fragment, useContext, useLayoutEffect, useMemo, useState, type Dispatch, type ReactNode, type SetStateAction } from 'react';
 import type { PluginControls } from '@/components/settings/PluginDialog';
 import Button from '@/components/ui/Button';
 import Select from '@/components/ui/Select';
 import Toggle from '@/components/ui/Toggle';
-import type { UiContext, UiNode, UiRegistration, UiState } from '@/lib/pluginUi';
+import type { UiComponentNode, UiContext, UiField, UiNode, UiRegistration, UiState, UiValues } from '@/lib/pluginUi';
+import { emptyUiContext, uiToken } from '@/lib/pluginUiRegistry';
+import { MobileSurfaceVisible } from '@/mobile/ui/MobileSurfaceVisible';
+import { PluginUiRuntime } from './pluginUiRuntime';
+import { PluginComponent, type ComponentFrame } from './PluginComponent';
+import { componentInputs, componentPayload, fieldAccepts } from './pluginComponentValues';
+import { componentNodeAllowed, planComponents } from './pluginComponentPlan';
 import { PluginState } from './PluginState';
 import { PluginStoreField } from './PluginStoreField';
 import { PluginDataWidget, StoreWidget } from './PluginDataWidget';
@@ -13,7 +19,7 @@ import type { SharedChoices } from './pluginChoices';
 import type { PaneLayout } from './pluginWorkspace';
 import { hostOperationLabels as labels, type HostOperation } from '@/lib/pluginHost';
 import { useMessagePluginState } from '@/hooks/messagePluginState';
-import { actionInput, inspectView, parseResult, referencesResult, viewTemplate } from './pluginViewModel';
+import { actionInput, inspectView, parseResult, referencesResult, usesMissingFields, viewTemplate } from './pluginViewModel';
 import type { HostButtons } from './usePluginHostAction';
 
 interface Props {
@@ -28,6 +34,8 @@ interface Props {
   busy: boolean;
   run: (action: string, input: string, publish?: string) => void;
   channels?: WidgetChannels;
+  owner?: UiRegistration;
+  frame?: ComponentFrame;
   storeEntry?: UiRegistration;
   choices?: SharedChoices;
   choicesStale?: boolean;
@@ -61,17 +69,55 @@ const writes = new Set<HostOperation>([
   'terminal.inspect', 'files.mkdir', 'files.rename',
 ]);
 
+/** 只有实际展示的引用才阻断其返回字段。局部替换由调用方渲染，登记在调用方表单，
+ * 每个挂载独立释放，避免同名字段的另一个缺失引用被一并解除。 */
+function MissingComponent({ node, setReturns }: {
+  node: UiComponentNode;
+  setReturns: Dispatch<SetStateAction<string[][]>>;
+}) {
+  useLayoutEffect(() => {
+    if (!node.on) return;
+    const fields = Object.values(node.on).map(({ field }) => field);
+    setReturns(current => [...current, fields]);
+    return () => setReturns(current => current.filter(item => item !== fields));
+  }, [node, setReturns]);
+  return (
+    <span role="status" className="text-meta text-fg-secondary">
+      请在「插件协作」连接必需组件 · <bdi>{node.id}</bdi>
+    </span>
+  );
+}
+
 /** 组件只接收宿主已校验的声明。除标明联动的字段外，表单只在本视图内保留。
  * 原始内容与子位置分别委托宿主渲染，不进入模板或操作参数。 */
 export function PluginView({
-  states, openIcon, resetPrivate, channels, choices, choicesStale, storeEntry, onReset, pluginName,
+  states, openIcon, resetPrivate, channels, choices, choicesStale, owner, frame, storeEntry, onReset, pluginName,
   node, context, output, resultVersion = 0, busy, run, open, renderSlot, renderSource, renderNative,
   renderPane, panes, narrowPanes,
   cacheKey, content, compact, singleLine, host, outputResult, outputOrigin, Picker = Select,
 }: Props) {
-  const { defaults, contentPath, allowsPublish, sharedFields } = useMemo(() => inspectView(node), [node]);
+  const { registry } = useContext(PluginUiRuntime);
+  // 标签和面板收起时保留内嵌内容；弹层及须清空私有数据的表单不能随之保留。
+  const parked = !useContext(MobileSurfaceVisible) && !compact && !resetPrivate;
+  const view = inspectView(node);
+  const { defaults, contentPath, allowsPublish, sharedFields, fields } = view;
   const [local, setValues] = useMessagePluginState(cacheKey, 'values', defaults);
-  const values = choices ? { ...local, ...choices.values } : local;
+  const values = useMemo(() => {
+    if (!frame) return choices ? { ...local, ...choices.values } : local;
+    // 横竖屏切换只沿用当前布局仍有且类型匹配的字段。隐藏的字段不能进入模板或下一层参数。
+    const visible: UiValues = Object.create(null);
+    for (const [id, field] of fields) visible[id] = fieldAccepts(field, local[id]) ? local[id] : defaults[id];
+    return visible;
+  }, [frame, fields, local, defaults, choices]);
+  const components = useMemo(() => frame?.plan.children ??
+    (view.hasComponents && owner ? planComponents(registry, owner, node) : undefined),
+  [frame, view, owner, registry, node]);
+  const currentOwner = frame?.plan.definition ?? (owner && registry.byToken.get(uiToken(owner)));
+  const missing = currentOwner?.missingComponents;
+  const [missingReturns, setMissingReturns] = useState<string[][]>([]);
+  const blockedFields = useMemo(() => new Set(missingReturns.flat()), [missingReturns]);
+  const inputs = useMemo(() => frame || view.hasComponents ? componentInputs(view, values, frame?.props) : undefined,
+    [view, values, frame]);
   const [tooLarge, setTooLarge] = useState(false);
   // 下一步操作可能会引用上次回包。输入改变只标记旧结果，成功后才解除，
   // 不能凭 busy 结束（也可能是取消）或两次输出文字不同来判断。
@@ -85,7 +131,8 @@ export function PluginView({
   }, [resetPrivate, defaults, setValues, setStaleVersion]);
   const result = useMemo(() => parseResult(output), [output]);
   const bindings = { context, values, result, output };
-  const text = viewTemplate(bindings);
+  const ordinaryText = viewTemplate(bindings);
+  const componentText = inputs && viewTemplate({ ...inputs, context: emptyUiContext, result: '', output: '' });
   const Group = compact ? 'span' : 'div';
 
   function changeLocal(id: string, value: string | boolean) {
@@ -100,9 +147,13 @@ export function PluginView({
     if (!sharedFields.has(id)) changeLocal(id, value);
   }
 
-  function choose(item: Extract<UiNode, { kind: 'toggle' | 'select' | 'input' }>, value: string | boolean) {
+  function choose(item: UiField, value: string | boolean) {
     if (busy || values[item.id] === value) return;
-    if (!item.shared || !choices) return changeLocal(item.id, value);
+    if (!item.shared || !choices) {
+      changeLocal(item.id, value);
+      if (item.emit) frame?.emit(item.emit, { value });
+      return;
+    }
     setTooLarge(false);
     choices.choose(item, value);
   }
@@ -125,8 +176,10 @@ export function PluginView({
     else run(button.action, input);
   }
 
-  function render(item: UiNode, inRow = false): ReactNode {
+  function render(item: UiNode, inRow = false, displayOnly = false): ReactNode {
     if (panes?.empty.has(item)) return null;
+    if ((frame || displayOnly) && !componentNodeAllowed(item, displayOnly, !!frame)) return null;
+    const text = (frame || displayOnly) && componentText ? componentText : ordinaryText;
     // 长模型名按剩余宽度截断，短徽章不被挤到只剩背景色。
     const modelRow = singleLine && inRow;
     const flowText = compact
@@ -147,11 +200,41 @@ export function PluginView({
         return (
           <Group className={`flex min-h-0 min-w-0 max-w-full ${layout} ${fill ? 'flex-1' : ''} ${compact ? 'gap-1' : 'gap-3'}`}>
             {item.children.map((child, index) => (
-              <Fragment key={index}>{render(child, row)}</Fragment>
+              <Fragment key={index}>{render(child, row, displayOnly)}</Fragment>
             ))}
           </Group>
         );
       }
+      case 'component': {
+        if (singleLine || !inputs) return null;
+        if (item.version && missing?.includes(item.id)) {
+          return <MissingComponent node={item} setReturns={setMissingReturns} />;
+        }
+        return (
+          <PluginComponent node={item} plan={components?.get(item)} inputs={inputs} fields={fields} update={update}
+            active={frame?.active ?? !!storeEntry} parked={parked} busy={busy} compact={compact} inRow={inRow} storeEntry={storeEntry}
+            display={(child) => render(child, inRow, true)}>
+            {(child, nested) => (
+              <PluginView node={child} frame={nested} context={emptyUiContext} output="" busy={busy} compact={compact}
+                Picker={Picker} pluginName={nested.plan.definition.pluginName} resetPrivate={resetPrivate}
+                open={() => {}} run={() => {}} renderSlot={() => null} />
+            )}
+          </PluginComponent>
+        );
+      }
+      case 'outlet':
+        return frame && (frame.outlet(item.id) ?? (item.fallback && render(item.fallback, inRow, true)));
+      case 'emit':
+        return frame && inputs && (
+          <Button type="button" size={compact ? 'sm' : 'lg'} variant={compact ? 'secondary' : 'primary'}
+            className="hit-area w-fit max-w-full" disabled={busy || !frame.active || usesMissingFields(item.value ?? {}, blockedFields)}
+            onClick={(event) => {
+              event.stopPropagation();
+              frame.emit(item.event, componentPayload(item.value, inputs));
+            }}>
+            <span className="truncate">{text(item.label) || item.event}</span>
+          </Button>
+        );
       case 'title':
         return compact
           ? <span className={`${flowText} font-medium`}>{text(item.text)}</span>
@@ -178,6 +261,17 @@ export function PluginView({
       case 'tree':
       case 'table':
       case 'chart':
+        if (frame?.store && !item.data) {
+          const label = text(item.label) || '数据';
+          // 只把宿主绑定交给只读控件。不能把原始值作为本组件的 output 或模板 result。
+          const { entry, name, path } = frame.store;
+          return (
+            <PluginStoreField entry={entry} name={name} path={(path ?? '') + (item.path ?? '')} label={label}>
+              {(value) => <StoreWidget item={item} label={label} value={value}
+                compact={compact} busy={busy} pluginName={pluginName} />}
+            </PluginStoreField>
+          );
+        }
         if (item.from === 'source') return renderSource?.(item, text(item.label) || '数据');
         if (item.from === 'store') {
           const label = text(item.label) || '数据';
@@ -302,6 +396,7 @@ export function PluginView({
         const revoke = host?.revoke?.(item.operation);
         const label = text(item.label);
         let disabled = host ? host.unavailable(item.operation) : '当前位置不可用';
+        if (!disabled && usesMissingFields(item.input ?? '', blockedFields)) disabled = '请先连接必需组件';
         if (!disabled && referencesResult(item.input)) {
           if (!output) disabled = '等待操作结果';
           else if (stale) disabled = '请先重新运行';
@@ -336,7 +431,7 @@ export function PluginView({
             size={compact ? 'sm' : 'lg'}
             variant={compact || item.kind === 'open' ? 'secondary' : 'primary'}
             className="hit-area w-fit max-w-full"
-            disabled={busy}
+            disabled={busy || (item.kind === 'button' && usesMissingFields(item.input, blockedFields))}
             onClick={(event) => {
               event.stopPropagation();
               submit(item);

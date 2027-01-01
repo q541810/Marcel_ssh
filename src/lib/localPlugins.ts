@@ -141,15 +141,27 @@ export interface HookSpec {
   op: number;
 }
 
+const publicLifecycle = {
+  appStarted: '应用启动', appStopping: '应用即将退出', foreground: '应用回到前台', background: '应用进入后台',
+  networkOnline: '网络恢复', networkOffline: '网络断开', reconnected: 'SSH 重新连接成功',
+} as const;
+
+export const automationLabels = {
+  ...publicLifecycle, connected: 'SSH 连接成功后', disconnected: 'SSH 断开后', filesChanged: '在文件管理器改动远程文件后',
+  activated: '插件启用并就绪', deactivated: '插件结束运行前（仍有授权时）', updated: '插件更新或回退后',
+  accountChanged: '当前插件账号变更后', dependencyChanged: '插件的协作依赖变化并就绪后',
+} as const;
+
 export interface AutomationSpec {
   id: string;
   name: string;
-  event: 'timer' | 'connected' | 'disconnected' | 'filesChanged';
+  event: 'timer' | keyof typeof automationLabels;
   op: number;
   intervalSeconds?: number;
 }
 
 export const jobWaitLabels = {
+  ...publicLifecycle, timer: '定时唤醒', message: '连接消息',
   input: '输入文字',
   connected: 'SSH 会话连接',
   disconnected: 'SSH 会话断开',
@@ -162,6 +174,14 @@ export interface JobSpec {
   name: string;
   op: number;
   waitFor?: JobWait[];
+  service?: { start: 'auto' | 'onDemand' | 'manual'; restore?: boolean; background?: boolean; route?: string };
+}
+
+export function jobServiceDescription(service: NonNullable<JobSpec['service']>) {
+  const start = { auto: '启用后自动启动', onDemand: '首次使用插件时启动', manual: '手动启动' }[service.start];
+  return `${start}。${service.route ? `持续连接「${service.route}」，可接收消息并重连。` : ''}` +
+    (service.restore ? '重启后可自动恢复安全的等待。' : '重启后需手动恢复已有进度。') +
+    (service.background ? '手机上需另行开启后台保活，可能增加耗电和流量。' : '手机切到后台时暂停。');
 }
 
 export interface PluginImporter {
@@ -199,6 +219,8 @@ export function jobWaitDescription(job: JobSpec) {
   const waits = job.waitFor ?? [];
   const events = waits.filter((event) => event !== 'input').map((event) => jobWaitLabels[event]);
   const input = waits.includes('input') ? '任务可等待你提交文字。' : '';
+  if (job.service) return jobServiceDescription(job.service) + input +
+    (events.length ? `可由${events.join('、')}唤醒。` : '');
   return events.length
     ? `${input}等待期间，${events.join('、')}可让任务自动继续。只会收到事件类型，应用重启后需要手动恢复等待。`
     : input;

@@ -19,6 +19,7 @@ interface AndroidBridgeRaw {
   viewDocument?(value: string): boolean;
   startForegroundService(title: string, body: string): void;
   stopForegroundService(): void;
+  hasNotifiableForegroundService?(): boolean;
   updateForegroundNotification(title: string, body: string): void;
   /** 返回 true 发送成功，false 权限未授予 */
   sendAgentNotification(id: number, title: string, body: string): boolean;
@@ -124,6 +125,16 @@ let chromeUnsubscribe: (() => void) | null = null;
 export function bindSystemChromeToTheme(): void {
   if (chromeUnsubscribe || !isAndroidBridgeAvailable()) return;
   chromeUnsubscribe = onUiThemeChrome(pushChromeThrottled);
+}
+
+/** 文件选择或 MCP 的临时保活不是用户授权；旧桥接无法确认通知渠道时按普通后台处理。 */
+export function canKeepPluginsAlive(keepAliveEnabled: boolean): boolean {
+  if (keepAliveEnabled !== true) return false;
+  try {
+    return window.AndroidBridge?.hasNotifiableForegroundService?.() === true;
+  } catch {
+    return false;
+  }
 }
 
 /** 启动前台保活服务。已运行则更新通知文案。 */

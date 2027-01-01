@@ -20,10 +20,12 @@ const actions: Record<JobAction, string> = {
 };
 
 const running = ({ status }: PluginJob) => status === 'running' || status === 'pausing';
-const active = (job: PluginJob) => running(job) || job.listening || job.otherListener;
+const active = (job: PluginJob) => running(job) || job.listening || job.otherListener || job.suspended;
 const pollJobs = (items: PluginJob[]) => items.some(active);
 
-function stateLabel(record: PluginJob) {
+function stateLabel(record: PluginJob, service: boolean) {
+  if (service && record.status === 'cancelled') return '已停止';
+  if (record.suspended) return '服务已挂起';
   if (!record.waitFor || record.status !== 'paused') return states[record.status];
   if (record.waitFor === 'input' || record.listening) return `等待${jobWaitLabels[record.waitFor]}`;
   if (record.otherListener) return '本窗口未监听';
@@ -33,6 +35,7 @@ function stateLabel(record: PluginJob) {
 function jobActions(record?: PluginJob): JobAction[] {
   if (!record) return ['start'];
   if (record.listening) return ['pause', 'cancel'];
+  if (record.suspended) return ['resume', 'pause', 'cancel'];
   if (record.otherListener) return ['resume', 'pause', 'cancel'];
   switch (record.status) {
     case 'running': return ['pause', 'cancel'];
@@ -43,7 +46,9 @@ function jobActions(record?: PluginJob): JobAction[] {
   }
 }
 
-function actionLabel(action: JobAction, record?: PluginJob) {
+function actionLabel(action: JobAction, job: JobSpec, record?: PluginJob) {
+  if (job.service && action === 'cancel') return '停止服务';
+  if (record?.suspended && action === 'pause') return '保持暂停';
   if ((record?.listening || record?.otherListener) && action === 'pause') return '暂停等待';
   if (record?.otherListener && action === 'resume') return '接管等待';
   if (record?.waitFor && action === 'resume') {
@@ -52,7 +57,8 @@ function actionLabel(action: JobAction, record?: PluginJob) {
   return actions[action];
 }
 
-function confirmation(action: JobAction, record?: PluginJob) {
+function confirmation(action: JobAction, job: JobSpec, record?: PluginJob) {
+  if (job.service && action === 'cancel') return '停止后清除进度，不会自动重启。已发送的请求无法撤回。';
   if (record?.otherListener && action === 'resume') return '接管后只在本窗口等待下一次事件，原窗口不再继续此任务。';
   if (record?.otherListener && action === 'pause') return '暂停后，其他窗口也不会自动继续此任务。';
   if (action === 'cancel') return '取消后无法从当前进度恢复。已发送的请求和已完成的写入无法撤回。';
@@ -87,7 +93,7 @@ function JobControls({ job, record, disabled, incomplete, change }: {
 
   return (
     <fieldset disabled={disabled} className="min-w-0 space-y-2">
-      {job.waitFor?.length && jobActions(record).includes('start') ? (
+      {job.service || (job.waitFor?.length && jobActions(record).includes('start')) ? (
         <p className="text-meta text-fg-secondary">{jobWaitDescription(job)}</p>
       ) : null}
       {writing && (
@@ -102,14 +108,16 @@ function JobControls({ job, record, disabled, incomplete, change }: {
       )}
       {record?.waitFor && record.waitFor !== 'input' && (
         <p className="text-meta text-fg-secondary">
-          {record.listening
-            ? '离开设置后仍在等待，应用重启后需手动恢复。'
+          {record.suspended
+            ? '请检查前台状态、网络和账号。选择「保持暂停」可阻止服务自行恢复。'
+            : record.listening
+            ? job.service ? '离开设置后仍在等待。' : '离开设置后仍在等待，应用重启后需手动恢复。'
             : record.otherListener
               ? '其他窗口可能仍在等待并自动继续此任务。若原窗口已关闭，请接管等待。'
               : `恢复后等待下一次${jobWaitLabels[record.waitFor]}，不会补跑错过的事件。`}
         </p>
       )}
-      {pending && <p className="text-meta text-amber-500">{confirmation(pending, record)}</p>}
+      {pending && <p className="text-meta text-amber-500">{confirmation(pending, job, record)}</p>}
       <div className="flex flex-wrap justify-end gap-2">
         {pending ? (
           <>
@@ -121,7 +129,7 @@ function JobControls({ job, record, disabled, incomplete, change }: {
               className="hit-area" disabled={!canResume && pending === 'resume'}
               onClick={() => submit(pending)}
             >
-              确认{actionLabel(pending, record)}
+              确认{actionLabel(pending, job, record)}
             </Button>
           </>
         ) : jobActions(record).map((action) => (
@@ -130,11 +138,11 @@ function JobControls({ job, record, disabled, incomplete, change }: {
             variant={action === 'clear' ? 'ghost' : writing && action === 'resume' ? 'primary' : 'secondary'}
             disabled={(action === 'start' && incomplete) || (action === 'resume' && !canResume)}
             onClick={() => {
-              if (record && confirmation(action, record)) setPending(action);
+              if (record && confirmation(action, job, record)) setPending(action);
               else submit(action);
             }}
           >
-            {actionLabel(action, record)}
+            {actionLabel(action, job, record)}
           </Button>
         ))}
       </div>
@@ -145,7 +153,8 @@ function JobControls({ job, record, disabled, incomplete, change }: {
 export function PluginJobs({ plugin, target, incomplete, open, onConflict }: Props) {
   const jobs = plugin.manifest.services?.jobs ?? [];
   const grants = new Set(plugin.grants);
-  const authorized = (job: JobSpec) => grants.has(STORAGE_LOCAL) && grants.has(jobPermission(job));
+  const authorized = (job: JobSpec) => grants.has(STORAGE_LOCAL) && grants.has(jobPermission(job)) &&
+    (!job.service?.route || grants.has(`network:${job.service.route}`));
   const hasAccess = jobs.some(authorized);
   const enabled = plugin.enabled && !plugin.problem && !plugin.needsRegrant && !!plugin.services;
   const { data, error, busy, load } = usePluginReport(
@@ -200,6 +209,7 @@ export function PluginJobs({ plugin, target, incomplete, open, onConflict }: Pro
         {jobs.map((job) => {
           const record = records.get(job.id);
           const allowed = authorized(job);
+          const needsAccount = !!issue && routes.some((route) => route.id === job.service?.route && route.useAccount);
           return (
             <li key={job.id} className="space-y-2 py-2">
               <div className="flex flex-wrap items-center justify-between gap-1">
@@ -208,13 +218,16 @@ export function PluginJobs({ plugin, target, incomplete, open, onConflict }: Pro
                 </span>
                 {allowed && data && (
                   <span role="status" className="text-meta text-fg-secondary tabular-nums">
-                    {record ? stateLabel(record) : '尚未启动'}
+                    {needsAccount ? (account?.needsLogin ? '需重新登录' : '需要可用账号')
+                      : record ? stateLabel(record, !!job.service) : '尚未启动'}
                     {record?.progress != null && ` · ${record.progress}%`}
                   </span>
                 )}
               </div>
               {!allowed ? (
-                <p className="text-meta text-fg-secondary">请在「管理」中允许本机存储和这项长任务。</p>
+                <p className="text-meta text-fg-secondary">{job.service
+                  ? '请在「管理」中允许本机存储、这项后台服务及所需网络权限。'
+                  : '请在「管理」中允许本机存储和这项长任务。'}</p>
               ) : data && (
                 <>
                   {record && (
@@ -225,8 +238,8 @@ export function PluginJobs({ plugin, target, incomplete, open, onConflict }: Pro
                   )}
                   {/* 修订、运行或状态变化时一起丢弃旧确认和未提交输入。 */}
                   {open && <JobControls
-                    key={JSON.stringify([target.revision, record?.attempt, record?.status, record?.waitFor, record?.listening, record?.otherListener])}
-                    job={job} record={record} disabled={busy || !!error} incomplete={incomplete}
+                    key={JSON.stringify([target.revision, record?.attempt, record?.status, record?.waitFor, record?.listening, record?.otherListener, record?.suspended, needsAccount])}
+                    job={job} record={record} disabled={busy || !!error} incomplete={incomplete || needsAccount}
                     change={(action, input) => void load((item) =>
                       changePluginJob(item, job.id, record?.attempt ?? null, action, input))}
                   />}

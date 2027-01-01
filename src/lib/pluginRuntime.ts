@@ -11,6 +11,7 @@ export interface PluginJob {
   waitFor?: JobWait;
   listening?: boolean;
   otherListener?: boolean;
+  suspended?: boolean;
 }
 
 export type JobAction = 'start' | 'pause' | 'resume' | 'cancel' | 'clear';
@@ -37,7 +38,12 @@ export interface PluginDiagnostics {
     hooks: string[];
     profileOnlyHooks: string[];
     automationEvents: string[];
-    jobs: { permission: string; requires: string[] };
+    jobs: {
+      permission: string;
+      requires: string[];
+      service?: { start: string[]; restore: boolean; background: boolean; route: string; routePermission: string };
+    };
+    uiComponents?: { slot: string; import: string; export: string };
     modelAuth: string[];
     modelStreamFormats: string[];
     uiSlots: Record<string, { label: string }>;

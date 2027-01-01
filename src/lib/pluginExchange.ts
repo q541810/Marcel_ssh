@@ -1,3 +1,5 @@
+import type { UiContribution, UiNode } from './pluginUi';
+import type { PluginManifest } from './localPlugins';
 import { invoke } from '@tauri-apps/api/core';
 
 export interface ExchangeDeclaration {
@@ -25,7 +27,7 @@ export interface ExchangeServices {
   subscribes?: (EventDeclaration & { op: number })[];
 }
 
-export type ExchangeKind = 'capability' | 'event';
+export type ExchangeKind = 'capability' | 'event' | 'component';
 
 export interface ExchangeCandidate {
   pluginId: string;
@@ -66,12 +68,37 @@ export function bindingUnavailable(dep: ExchangeBinding, revision: string | null
     dep.waitingForDependencies || dep.consumerRevision !== revision;
 }
 
-export function needsExchange(services?: ExchangeServices | null) {
-  return !!(services?.requires?.length || services?.subscribes?.length);
+export function componentExchange(ui: UiContribution[] = [], platform?: string, permissions?: PluginManifest['permissions']) {
+  const imports = new Map<string, string>();
+  const offers: ExchangeDeclaration[] = [];
+  function visit(node?: UiNode) {
+    if (!node) return;
+    if (node.kind === 'component') {
+      if (node.version) imports.set(node.id, node.version);
+      Object.values(node.slots ?? {}).forEach(visit);
+      visit(node.fallback);
+    } else if (node.kind === 'outlet') visit(node.fallback);
+    else if ((node.kind === 'row' || node.kind === 'stack') && Array.isArray(node.children)) node.children.forEach(visit);
+  }
+  for (const entry of ui) {
+    if (platform && entry.platforms && !entry.platforms.includes(platform)) continue;
+    if (entry.slot === 'ui.component' && entry.version && (!permissions ||
+      permissions.required.includes('component.share:' + entry.id) || permissions.optional.includes('component.share:' + entry.id))) {
+      offers.push({ id: entry.id, version: entry.version, name: entry.label });
+    }
+    visit(entry.inline);
+    visit(entry.view);
+    visit(entry.narrow);
+  }
+  return { imports, offers };
 }
 
-export function hasExchange(services?: ExchangeServices | null) {
-  return needsExchange(services) || !!(services?.provides?.length || services?.publishes?.length);
+export function needsExchange(services?: ExchangeServices | null, ui?: UiContribution[]) {
+  return !!(services?.requires?.length || services?.subscribes?.length || componentExchange(ui).imports.size);
+}
+
+export function hasExchange(services?: ExchangeServices | null, ui?: UiContribution[]) {
+  return needsExchange(services, ui) || !!(services?.provides?.length || services?.publishes?.length || componentExchange(ui).offers.length);
 }
 
 export function canShareFiles(services: ExchangeServices) {

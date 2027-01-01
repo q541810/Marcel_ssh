@@ -139,7 +139,7 @@ export function profileModelIssue(modelId: string | null, { registry, plugins, b
   const { issue, plugin } = pluginChannelStatus(channel, { plugins, error: null });
   if (issue || !plugin) return issue;
   // 模型渠道独立使用本机协作绑定，无需把它的依赖再加入 Agent 组合。
-  const missing = bindings.find((dep) => dep.required && dep.consumerId === plugin.manifest.id &&
+  const missing = bindings.find((dep) => dep.kind !== 'component' && dep.required && dep.consumerId === plugin.manifest.id &&
     bindingUnavailable(dep, plugin.revision));
   return missing
     ? '模型插件「' + missing.consumerName + '」需要「' + missing.name + '」，请先到本机插件检查协作设置'
@@ -174,7 +174,7 @@ export function profileIssue(draft: ProfileDraft, catalog: ProfileCatalog): Prof
     }
   }
   for (const dep of catalog.bindings) {
-    if (!dep.required || !members.has(dep.consumerId)) continue;
+    if (dep.kind === 'component' || !dep.required || !members.has(dep.consumerId)) continue;
     const need = '「' + dep.consumerName + '」需要「' + dep.name + '」';
     if (!dep.pluginId || bindingUnavailable(dep, members.get(dep.consumerId)?.revision)) {
       return { message: need + '，请先到本机插件检查协作设置' };

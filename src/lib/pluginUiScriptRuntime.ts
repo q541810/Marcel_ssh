@@ -1,7 +1,7 @@
 import { QuickJSFFI } from '@jitl/quickjs-singlefile-browser-release-sync/ffi';
 import loadModule from '@jitl/quickjs-singlefile-browser-release-sync/emscripten-module';
 import { newQuickJSWASMModuleFromVariant, Scope } from 'quickjs-emscripten-core';
-import type { UiScriptData, UiScriptFailure } from './pluginUiScript';
+import type { UiScriptFailure, UiScriptRequest } from './pluginUiScript';
 
 const CPU_MS = 500;
 const MAX_HTML_BYTES = 256 * 1024;
@@ -52,7 +52,7 @@ export async function createUiScriptRuntime(script: string) {
     if (entry.error || vm.typeof(entry.value) !== 'function') throw failure();
     const renderFunction = entry.value;
 
-    function render(data: UiScriptData) {
+    function render(data: UiScriptRequest['data']) {
       if (!lifetime.alive) throw new UiScriptError('worker');
       return Scope.withScope((call) => {
         deadline = performance.now() + CPU_MS;

@@ -29,14 +29,35 @@ export type UiWidget = { label: string; path?: string } & (
   | { kind: 'chart'; data?: UiSample[]; variant: 'line' | 'bar' }
 );
 
+export type UiSchema = Record<string, unknown>;
+export interface UiComponentNode {
+  kind: 'component';
+  id: string;
+  /** 省略时仅引用本包。跨包版本要求由宿主按本机选择核对。 */
+  version?: string;
+  props?: Record<string, unknown>;
+  on?: Record<string, { field: string; path?: string }>;
+  slots?: Record<string, UiNode>;
+  fallback?: UiNode;
+  store?: string;
+  path?: string;
+}
+
+export type UiField = { id: string; label: string; shared?: string; emit?: string } & (
+  | { kind: 'input'; placeholder?: string; initial?: string; multiline?: boolean }
+  | { kind: 'toggle'; initial?: boolean }
+  | { kind: 'select'; options: string[]; initial?: string }
+);
+
 export type UiNode =
   | UiWidget
+  | UiField
+  | UiComponentNode
+  | { kind: 'outlet'; id: string; fallback?: UiNode }
+  | { kind: 'emit'; label: string; event: string; value?: Record<string, unknown> }
   | { kind: 'stack' | 'row'; children: UiNode[] }
   | { kind: 'state'; signal: UiState }
   | { kind: 'title' | 'text' | 'badge' | 'code'; text: string }
-  | { kind: 'input'; id: string; label: string; placeholder?: string; initial?: string; multiline?: boolean; shared?: string }
-  | { kind: 'toggle'; id: string; label: string; initial?: boolean; shared?: string }
-  | { kind: 'select'; id: string; label: string; options: string[]; initial?: string; shared?: string }
   | { kind: 'shared'; key: string; label: string }
   | { kind: 'store'; key: string; label: string; path?: string }
   | { kind: 'button'; label: string; action: string; input?: string; publish?: string }
@@ -72,6 +93,19 @@ export interface UiContribution {
   inline?: UiNode;
   view?: UiNode;
   web?: UiWebPage;
+  /** 仅 ui.component 定义使用，不是可供直接打开的页面。 */
+  version?: string;
+  parameters?: UiSchema;
+  events?: Record<string, UiSchema>;
+  narrow?: UiNode;
+}
+
+export interface UiComponentBinding {
+  id: string;
+  pluginId: string;
+  revision: string;
+  selection: string;
+  required: boolean;
 }
 
 /** 经过本机平台、修订及逐项授权检查的 UI 快照，无账号与设置。 */
@@ -80,6 +114,10 @@ export interface UiRegistration {
   pluginName: string;
   revision: string;
   contribution: UiContribution;
+  /** 仅含此使用方已确认、双方均已授权的跨包组件绑定。 */
+  components?: UiComponentBinding[];
+  /** 仅含本入口尚未连接的必需组件名。 */
+  missingComponents?: string[];
   /** 仅本机已授权的会话卡片，宿主按来源、修订与卡片类型生成。 */
   cardRenderer?: string;
   /** 宿主只为本入口已声明和获准的状态挂载展示控件。 */
@@ -121,6 +159,10 @@ export function uiStoreKeys(item: UiContribution): string[] {
     if (!node) return;
     if (node.kind === 'stack' || node.kind === 'row') {
       if (Array.isArray(node.children)) node.children.forEach(visit);
+    } else if (node.kind === 'component') {
+      if (typeof node.store === 'string') keys.add(node.store);
+      if (node.slots) Object.values(node.slots).forEach(visit);
+      visit(node.fallback);
     } else if (node.kind === 'store' && typeof node.key === 'string') keys.add(node.key);
     else if ('from' in node && node.from === 'store' && typeof node.store === 'string') keys.add(node.store);
   }

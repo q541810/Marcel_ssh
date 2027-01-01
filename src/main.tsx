@@ -3,6 +3,7 @@ import ReactDOM from 'react-dom/client';
 import ErrorBoundary from './components/layout/ErrorBoundary';
 import { PluginUiProvider } from './components/plugins/PluginUiProvider';
 import { collectPlatformHints, getAppPlatform } from './platform';
+import { observePluginEnvironment } from './lib/pluginEnvironment';
 import { initUiThemeEarly } from './lib/uiTheme';
 import { initUiFontEarly } from './lib/uiFont';
 import { installNativeContextMenuGuard } from './lib/nativeContextMenu';
@@ -32,6 +33,8 @@ async function bootstrap() {
       .then((m) => m.appReady())
       .catch(() => {});
   }
+
+  if (platform !== 'mobile') observePluginEnvironment(() => false);
 
   const RootApp =
     platform === 'mobile'

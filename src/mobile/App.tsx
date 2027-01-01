@@ -33,6 +33,8 @@ import { useJobStore } from '@/stores/jobStore';
 import { useUpdateStore } from '@/stores/updateStore';
 import { agentPurgeExpiredArchived, mobileSetAppForeground } from '@/lib/tauri';
 import { bootstrapMobileApp } from './bootstrap';
+import { observePluginEnvironment } from '@/lib/pluginEnvironment';
+import { canKeepPluginsAlive } from '@/lib/mobileBridge';
 import { registerBackHandler } from '@/lib/backHandler';
 import { peekBackPreview } from './backPreview';
 import { rememberMobilePage, watchMobileSessions } from './mobileSessions';
@@ -49,6 +51,9 @@ import type { MobileSettingsCategoryId } from './mobileSettingsModel';
 import { isMobileSettingsCategoryId } from './mobileSettingsModel';
 
 export default function MobileApp() {
+  const keepAlive = useSettingsStore((s) => s.settings.mobileBackgroundSettings.keepAliveEnabled);
+  useEffect(() => observePluginEnvironment(() => canKeepPluginsAlive(keepAlive)), [keepAlive]);
+
   // 应用主题：与桌面共用同一套分区颜色 → CSS 变量（见 lib/uiTheme.ts）。
   useUiTheme();
   // 界面字体：与桌面共用同一套字体栈 → --font-sans（见 lib/uiFont.ts）。
