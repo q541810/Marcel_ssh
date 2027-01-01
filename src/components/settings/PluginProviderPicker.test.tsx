@@ -132,7 +132,14 @@ describe('服务提供方', () => {
   it.each([false, true])('同名提供方可按标识区分，读文件替换说明须经确认（手机 %s）', async (mobile) => {
     const kind = 'tool.read_file';
     const first = { ...plugin, grants: ['provider:' + kind] };
-    const other = { ...first, manifest: { ...first.manifest, id: 'demo.other' }, revision: 'other-revision' };
+    const other: InstalledPlugin = {
+      ...first, revision: 'other-revision', grants: [...first.grants, 'invoke:tool.read_file'],
+      manifest: {
+        ...first.manifest, api: '^2.11', id: 'demo.other',
+        services: { ...first.manifest.services!, callTools: ['read_file', 'connection_info'] },
+        permissions: { required: [], optional: [...granted, 'invoke:tool.read_file', 'invoke:tool.connection_info'] },
+      },
+    };
     plugins = [first, other];
     bindings = selected(kind, 'r1', 'selected');
     await render(mobile);
@@ -143,6 +150,10 @@ describe('服务提供方', () => {
     expect(host.textContent).toContain('文件路径');
     expect(host.textContent).toContain('切回内置工具并启动新任务');
     expect(host.textContent).toContain('组合中的读取文件设置');
+    expect(host.textContent).toContain('每次调用和分享结果分开确认');
+    expect(host.textContent).toContain('申请调用工具 · 读取文件');
+    expect(host.textContent).toContain('还可能分享文件正文');
+    expect(host.textContent).not.toContain('申请调用工具 · 连接信息');
     expect(write).not.toHaveBeenCalled();
     write.mockResolvedValueOnce(defaults().map((row) => row.kind === kind
       ? { ...row, pluginId: 'demo.other', revision: other.revision, selection: 'replaced' } : row));

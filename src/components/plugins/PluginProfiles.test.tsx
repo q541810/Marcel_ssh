@@ -125,6 +125,52 @@ async function pick(label: string, text: string) {
 }
 
 describe.each([false, true])('会话插件组合 手机=%s', (mobile) => {
+  it('按实际工具分别显示处理顺序，预留权限和未授权目标不进入组合', async () => {
+    function handler(id: string, name: string, chainTools: string[]) {
+      const item = accountPlugin(id, name);
+      item.manifest.api = '^2.11';
+      item.manifest.services!.hooks = [{ event: 'toolChain', op: 5 }];
+      item.manifest.services!.chainTools = chainTools;
+      item.manifest.permissions.optional.push('hook:toolChain');
+      item.grants.push('hook:toolChain');
+      return item;
+    }
+    const first = handler('a', '筛选', ['web_search', 'job_list']);
+    const second = handler('b', '翻译', ['http_get', 'web_search']);
+    const stale = handler('c', '旧版', []);
+    const denied = handler('d', '已撤销', ['web_search']);
+    denied.grants = denied.grants.filter((id) => id !== 'hook:toolChain');
+    first.manifest.services!.providers = [{ kind: 'tool.read_file', op: 6 }];
+    second.manifest.services!.providers = [{ kind: 'webSearch', op: 6 }];
+    second.manifest.permissions.optional.push('provider:webSearch');
+    second.grants.push('provider:webSearch');
+    first.manifest.services!.callTools = ['list_directory', 'read_file'];
+    first.manifest.permissions.optional.push('invoke:tool.list_directory', 'invoke:tool.read_file', 'provider:tool.read_file');
+    first.grants.push('invoke:tool.list_directory', 'provider:tool.read_file');
+    plugins = [installed, first, second, stale, denied];
+    await open(mobile);
+    await click('编辑组合 日常');
+    expect(document.querySelector('[aria-label="旧版 · c"]')).toBeNull();
+    expect(document.querySelector('[aria-label="已撤销 · d"]')).toBeNull();
+    expect(button('筛选 · a').textContent).toContain('按顺序处理查询工具（联网搜索、后台作业列表）');
+    expect(button('筛选 · a').textContent).toContain('可申请调用 1 项工具');
+    await click('筛选 · a');
+    await click('翻译 · b');
+    expect(document.body.textContent).toContain('申请调用工具 · 列出目录');
+    expect(document.body.textContent).not.toContain('申请调用工具 · 读取文件');
+    expect(document.body.textContent).toContain('联网搜索 · 筛选 → 翻译');
+    expect(document.body.textContent).not.toContain('网页获取 · 筛选 → 翻译');
+    expect(document.body.textContent).not.toContain('后台作业列表 · 筛选 → 翻译');
+    await click('上移 翻译 · b');
+    expect(document.body.textContent).toContain('联网搜索 · 翻译 → 筛选');
+    await pick('联网搜索', '翻译');
+    expect(document.body.textContent).not.toContain('联网搜索 · 翻译 → 筛选');
+    expect(document.body.textContent).toContain('已选插件接管联网搜索，这些查询会跳过「按顺序处理查询工具」');
+    await click('恢复内置服务');
+    expect(document.body.textContent).toContain('联网搜索 · 翻译 → 筛选');
+    expect(write).not.toHaveBeenCalled();
+  });
+
   it('独立扩展点和响应插件按实际声明加入组合，旧单向权限不能替代', async () => {
     const source = accountPlugin('source', '词库');
     const handler = accountPlugin('handler', '校对');

@@ -7,7 +7,8 @@ import {
 import { CATALOG_PUBLISH } from '@/lib/pluginCatalog';
 import { routeCanSend, routeMayWrite } from '@/lib/pluginNetwork';
 import { serviceLabels, type ServiceOperation } from '@/lib/pluginServices';
-import { uiSharesChoices, type UiContribution } from '@/lib/pluginUi';
+import { filterServiceGrants, serviceGrants } from '@/lib/pluginServiceGrants';
+import { uiSharesChoices, uiStoreKeys, type UiContribution } from '@/lib/pluginUi';
 import assets from '@/lib/pluginUiAssets.json';
 import { formatPluginShortcut } from '@/lib/pluginUiShortcuts';
 import {
@@ -104,6 +105,7 @@ const hooks: Record<HookEvent, [string, string]> = {
   historyView: [profileHookLabels.historyView, '可读取已完成旧轮次中用户和助手的可见正文，按轮次重排、摘要或省略。只影响本次请求，原记录保留。'],
   contextAssembly: [profileHookLabels.contextAssembly, '可读取上下文窗口大小、分组、类型、编号和估算长度，不读取正文。能调整本次请求中历史、摘要和参考资料的位置，插入参考文字。'],
   toolRegistry: [profileHookLabels.toolRegistry, '可读取模式、轮次、工具名称和调用顺序，缩减可用工具、分批安排执行顺序。子任务继承限制，原有审批仍有效。'],
+  toolChain: [profileHookLabels.toolChain, '可按组合顺序读取、改写内置查询参数或拒绝调用，执行后可加工交给模型的公开结果。改写参数需确认，不会收到服务器原文。'],
 };
 
 export function HookLabel({ event }: { event: HookEvent }) {
@@ -209,7 +211,8 @@ function permissionInfo(manifest: PluginManifest, id: string) {
     label: '向处理插件分享工具文字',
     detail: (
       <p className="text-meta text-fg-secondary">
-        本插件的工具可主动提供一份文字，交给对话组合中获准加工该工具输出的插件。接收方可能保存或转发这些文字。
+        本插件可向组合中获准加工该工具输出的插件提供公开文字。其他插件申请调用此工具时，分享文字需另行确认。
+        接收方可能保存或转发这些文字。
       </p>
     ),
   };
@@ -331,7 +334,7 @@ function permissionInfo(manifest: PluginManifest, id: string) {
     ),
   };
   const hook = services.hooks?.find((item) => hookPermission(item) === id);
-  if (hook?.event === 'toolOutput' && !services.outputTools?.length) return null;
+  if (hook?.event === 'toolChain' || (hook?.event === 'toolOutput' && !services.outputTools?.length)) return null;
   if (hook) return {
     label: `${hook.event in profileHookLabels ? '对话组合' : '自动运行'} · ${hooks[hook.event][0]}`,
     detail: (
@@ -364,6 +367,7 @@ function UiDisclosure({ item, manifest, platform }: {
   platform: string;
 }) {
   const actions = uiActions(item, manifest);
+  const stores = uiStoreKeys(item);
   const mobile = platform === 'android' || platform === 'ios';
   const replaces = item.mode === 'replace';
   return (
@@ -390,6 +394,9 @@ function UiDisclosure({ item, manifest, platform }: {
       {uiSharesChoices(item) && (
         <p>此入口可与同一插件的其他已授权入口共享指定的手动输入、开关和选项。请勿在共享输入框填写密码等敏感内容。</p>
       )}
+      {stores.length > 0 && (
+        <p>可显示已授权的状态「<bdi>{stores.join('」、「')}</bdi>」。此显示区不会将数据交给页面脚本或填入表单。</p>
+      )}
       {item.icon && Object.prototype.hasOwnProperty.call(assets.icons, item.icon) && (
         <p>内置图标 · {assets.icons[item.icon]}</p>
       )}
@@ -409,6 +416,7 @@ export function PluginPermissions({
   ui,
   host,
   dynamicPermissions,
+  services = serviceGrants(manifest, dynamicPermissions),
   catalogOnly = false,
   onChange,
 }: {
@@ -418,6 +426,7 @@ export function PluginPermissions({
   ui: ReturnType<typeof pluginUiPermissions>;
   host: ReturnType<typeof pluginHostPermissions>;
   dynamicPermissions?: string[];
+  services?: ReturnType<typeof serviceGrants>;
   catalogOnly?: boolean;
   onChange: (grants: string[]) => void;
 }) {
@@ -442,6 +451,12 @@ export function PluginPermissions({
         <p className="text-meta text-fg-secondary">
           允许「主动申请」后，插件无需等你点击界面按钮就能提出请求。每次仍需你核对目标并确认。
           这与按钮的「应用操作」权限分开。插件收到的结果可能被保存或转发。
+        </p>
+      )}
+      {!catalogOnly && [...services.values()].some(({ kind }) => kind === 'call') && (
+        <p className="text-meta text-fg-secondary">
+          仅主任务中运行的插件工具或替换工具可以申请调用下列工具。即使开启 Auto，每次执行前都需你批准，分享结果时另行确认。
+          拒绝分享不会撤回已经执行的操作。插件收到的内容可能被保存或转发。
         </p>
       )}
       {!catalogOnly && !!manifest.services?.hooks?.length && (
@@ -481,6 +496,7 @@ export function PluginPermissions({
       {[...required, ...optional].map((id) => {
         const entry = ui.get(id);
         const operation = host.get(id);
+        const service = services.get(id);
         const info: { label: string; detail?: ReactNode } | null = entry ? {
           label: `界面 · ${uiPosition(entry.item)} · ${entry.item.label}`,
           detail: <UiDisclosure item={entry.item} manifest={manifest} platform={platform} />,
@@ -499,10 +515,17 @@ export function PluginPermissions({
               {optional.includes(id) && '关闭长期授权后，点击按钮时仍可临时允许。'}
             </p>
           ),
+        } : service ? {
+          label: service.label,
+          detail: <p className="text-meta text-fg-secondary">
+            {service.kind === 'chain' && hooks.toolChain[1]}{service.detail}
+          </p>,
         } : permissionInfo(manifest, id);
         const mandatory = required.includes(id);
         const depends = info && dependency(id, dynamicPermissions);
-        const missing = depends && !grants.includes(depends.id);
+        const missing = depends ? (grants.includes(depends.id) ? [] : [depends.label])
+          : service?.needs.filter((key) => !grants.includes(key))
+            .map((key) => services.get(key)?.label ?? permissionInfo(manifest, key)?.label ?? key) ?? [];
         return (
           <div key={id} className="space-y-1">
             <div className="flex items-center justify-between gap-3 text-body text-fg">
@@ -518,9 +541,10 @@ export function PluginPermissions({
                 <Toggle
                   ariaLabel={info.label}
                   checked={grants.includes(id)}
-                  disabled={!!missing}
+                  disabled={missing.length > 0}
                   onChange={(checked) => onChange(
-                    checked ? [...grants, id] : grants.filter((item) => item !== id && dependency(item, dynamicPermissions)?.id !== id),
+                    checked ? [...grants, id] : filterServiceGrants(services,
+                      grants.filter((item) => item !== id && dependency(item, dynamicPermissions)?.id !== id)),
                   )}
                 />
               ) : (
@@ -528,7 +552,7 @@ export function PluginPermissions({
               )}
             </div>
             {info?.detail}
-            {missing && <p className="text-meta text-fg-secondary">请先允许「{depends.label}」。</p>}
+            {missing.length > 0 && <p className="text-meta text-fg-secondary">请先允许「{missing.join('」、「')}」。</p>}
           </div>
         );
       })}

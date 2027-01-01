@@ -3,9 +3,10 @@ import type { PluginControls } from '@/components/settings/PluginDialog';
 import Button from '@/components/ui/Button';
 import Select from '@/components/ui/Select';
 import Toggle from '@/components/ui/Toggle';
-import type { UiContext, UiNode, UiState } from '@/lib/pluginUi';
+import type { UiContext, UiNode, UiRegistration, UiState } from '@/lib/pluginUi';
 import { PluginState } from './PluginState';
-import { PluginDataWidget } from './PluginDataWidget';
+import { PluginStoreField } from './PluginStoreField';
+import { PluginDataWidget, StoreWidget } from './PluginDataWidget';
 import type { SourceNode } from './PluginSource';
 import type { WidgetChannels } from './pluginWidgetChannels';
 import type { SharedChoices } from './pluginChoices';
@@ -27,6 +28,7 @@ interface Props {
   busy: boolean;
   run: (action: string, input: string, publish?: string) => void;
   channels?: WidgetChannels;
+  storeEntry?: UiRegistration;
   choices?: SharedChoices;
   choicesStale?: boolean;
   pluginName?: string;
@@ -62,7 +64,7 @@ const writes = new Set<HostOperation>([
 /** 组件只接收宿主已校验的声明。除标明联动的字段外，表单只在本视图内保留。
  * 原始内容与子位置分别委托宿主渲染，不进入模板或操作参数。 */
 export function PluginView({
-  states, openIcon, resetPrivate, channels, choices, choicesStale, onReset, pluginName,
+  states, openIcon, resetPrivate, channels, choices, choicesStale, storeEntry, onReset, pluginName,
   node, context, output, resultVersion = 0, busy, run, open, renderSlot, renderSource, renderNative,
   renderPane, panes, narrowPanes,
   cacheKey, content, compact, singleLine, host, outputResult, outputOrigin, Picker = Select,
@@ -158,6 +160,11 @@ export function PluginView({
         return <span className={flowText}>{text(item.text)}</span>;
       case 'state':
         return <PluginState signal={item.signal} allowed={states?.includes(item.signal) === true} />;
+      case 'store':
+        return (
+          <PluginStoreField entry={storeEntry} name={item.key} path={item.path}
+            label={text(item.label) || '状态'} className={compact ? flowText : 'block max-h-64 overflow-auto ' + flowText} />
+        );
       case 'shared': {
         const value = choices?.display(item.key);
         const status = typeof value === 'boolean' ? value ? '开启' : '关闭' : value === '' ? '空' : value ?? '未设置';
@@ -172,6 +179,15 @@ export function PluginView({
       case 'table':
       case 'chart':
         if (item.from === 'source') return renderSource?.(item, text(item.label) || '数据');
+        if (item.from === 'store') {
+          const label = text(item.label) || '数据';
+          return (
+            <PluginStoreField entry={storeEntry} name={item.store} path={item.path} label={label}>
+              {(value) => <StoreWidget item={item} label={label} value={value}
+                compact={compact} busy={busy} pluginName={pluginName} />}
+            </PluginStoreField>
+          );
+        }
         return (
           <PluginDataWidget item={item} label={text(item.label) || '数据'} result={result} channels={channels}
             compact={compact} busy={busy} update={update} pluginName={pluginName} />

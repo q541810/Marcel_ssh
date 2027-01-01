@@ -87,7 +87,7 @@ function Collection({ item, rows, label, busy, update }: Pick<Props, 'item' | 'l
     return null;
   }
   function fill(value: string) {
-    if (item.kind !== 'chart' && item.field && !item.channel && !busy) update(item.field, value);
+    if (item.kind !== 'chart' && item.field && !item.channel && !item.from && !busy) update(item.field, value);
   }
 
   function entry({ row, index, depth, children }: Datum) {
@@ -118,14 +118,14 @@ function Collection({ item, rows, label, busy, update }: Pick<Props, 'item' | 'l
         </div>
         {value !== undefined && value !== name &&
           <bdi className="max-w-[43%] text-right tabular-nums [overflow-wrap:anywhere]">{value}</bdi>}
-        {item.kind !== 'chart' && item.field && !item.channel && name && (
+        {item.kind !== 'chart' && item.field && !item.channel && !item.from && name && (
           <Fill value={value ?? name} onChange={fill} busy={busy} />
         )}
       </li>
     );
   }
 
-  const select = item.kind === 'table' && !item.channel && item.field ? item.selectKey : undefined;
+  const select = item.kind === 'table' && !item.channel && !item.from && item.field ? item.selectKey : undefined;
   const cellClass = 'max-w-64 min-w-20 px-2 py-2 text-left align-top [overflow-wrap:anywhere]';
   return (
     <>
@@ -218,6 +218,18 @@ export function PluginDataWidget({ item, result, channels, compact, label, busy,
     return <Compact item={item} rows={rows} label={label} busy={busy} update={update} pluginName={pluginName} />;
   }
   return <WidgetBody item={item} rows={rows} label={label} busy={busy} update={update} />;
+}
+
+/** 状态只读。JSON Pointer 在上层解析，不接收表单回填、操作回执或发布频道。 */
+export function StoreWidget({ item, value, label, busy, compact, pluginName }:
+  Pick<Props, 'item' | 'label' | 'busy' | 'compact' | 'pluginName'> & { value: unknown }) {
+  if (!Array.isArray(value)) {
+    return <span role="status" className="truncate text-meta text-fg-secondary">{label} · 未找到数据列表</span>;
+  }
+  if (compact && value.length) {
+    return <Compact item={item} rows={value} label={label} busy={busy} update={() => {}} pluginName={pluginName} />;
+  }
+  return <SourceWidget item={item} rows={value} label={label} />;
 }
 
 /** 宿主原位展示直接进入只读视图，没有表单或发布通道。 */

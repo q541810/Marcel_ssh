@@ -151,7 +151,7 @@ export function planUiChildren(
 export function uiHasOutput(node: UiNode): boolean {
   if (node.kind === 'row' || node.kind === 'stack') return node.children.some(uiHasOutput);
   if (node.kind === 'list' || node.kind === 'tree' || node.kind === 'table' || node.kind === 'chart') {
-    return !node.data && !node.channel && node.from !== 'source';
+    return !node.data && !node.channel && !node.from;
   }
   return node.kind === 'output';
 }

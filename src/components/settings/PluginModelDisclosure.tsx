@@ -10,6 +10,7 @@ import {
   type ServiceRoute,
 } from '@/lib/localPlugins';
 import { exchangeAccess, hasExchange } from '@/lib/pluginExchange';
+import { grantedServices } from '@/lib/pluginServiceGrants';
 import { modelProviderTarget, type ModelTarget } from '@/lib/useModelPlugins';
 import { PluginQueryDisclosure } from '@/components/plugins/PluginQueryDisclosure';
 
@@ -159,10 +160,11 @@ export function PluginAccountDisclosure({ manifest, grants }: {
 }
 
 /** 手动操作和渠道配置共用，避免把可联网、可持久存储的操作描述成单纯的本机处理。 */
-export function PluginAccessSummary({ plugin, model = false, modelRouteId }: {
+export function PluginAccessSummary({ plugin, model = false, modelRouteId, tools = false }: {
   plugin: InstalledPlugin;
   model?: boolean;
   modelRouteId?: string;
+  tools?: boolean;
 }) {
   const { manifest, grants } = plugin;
   if (!manifest.services) return null;
@@ -170,6 +172,10 @@ export function PluginAccessSummary({ plugin, model = false, modelRouteId }: {
   const account = activePluginAccount(plugin);
   const exchange = hasExchange(manifest.services);
   const { forward } = exchangeAccess(manifest.services, grants);
+  const access = [...grantedServices(plugin)];
+  const calls = tools ? access.filter(([, item]) => item.kind === 'call') : [];
+  const stores = access.filter(([, item]) =>
+    item.kind === 'store' || item.kind === 'share' || item.kind === 'read');
   return (
     <div className="space-y-2 text-meta text-fg-secondary">
       {account && (
@@ -184,6 +190,13 @@ export function PluginAccessSummary({ plugin, model = false, modelRouteId }: {
         </>
       )}
       {grants.includes(STORAGE_LOCAL) && <p>插件可在本机保存和读取数据。</p>}
+      {stores.map(([id, item]) => <p key={id}><bdi>{item.label}</bdi>。{item.detail}</p>)}
+      {!!calls.length && (
+        <div>
+          <p>主任务中可发起以下申请。每次调用和分享结果分开确认。</p>
+          {calls.map(([id, item]) => <p key={id}><bdi>{item.label}</bdi>。{item.detail}</p>)}
+        </div>
+      )}
       {exchange && grants.includes(FILES_READ) && <p>可读取本次调用交给它的文件。</p>}
       {exchange && grants.includes(FILES_WRITE) && <p>可在本机生成文件。</p>}
       {forward && (

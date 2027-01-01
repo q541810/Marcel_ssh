@@ -19,8 +19,11 @@ export type UiCell = string | number | boolean | null;
 export type UiItem = string | { label: string; detail?: UiCell; value?: UiCell; children?: UiItem[] };
 export type UiSample = number | { label: string; value: number };
 
-/** from:source 和 channel 仅展示，不能回填表单。 */
-export type UiWidget = { label: string; path?: string; channel?: string; from?: 'source' } & (
+/** 原位内容、频道和结构化状态仅展示，不能回填表单。 */
+export type UiWidget = { label: string; path?: string } & (
+  | { from?: 'source'; channel?: string; store?: never }
+  | { from: 'store'; store: string; channel?: never; data?: never; field?: never; selectKey?: never }
+) & (
   | { kind: 'list' | 'tree'; data?: UiItem[]; field?: string }
   | { kind: 'table'; data?: Record<string, UiCell>[]; columns: { label: string; key: string }[]; field?: string; selectKey?: string }
   | { kind: 'chart'; data?: UiSample[]; variant: 'line' | 'bar' }
@@ -35,6 +38,7 @@ export type UiNode =
   | { kind: 'toggle'; id: string; label: string; initial?: boolean; shared?: string }
   | { kind: 'select'; id: string; label: string; options: string[]; initial?: string; shared?: string }
   | { kind: 'shared'; key: string; label: string }
+  | { kind: 'store'; key: string; label: string; path?: string }
   | { kind: 'button'; label: string; action: string; input?: string; publish?: string }
   | { kind: 'reset'; label: string }
   | { kind: 'host'; label: string; operation: HostOperation; input?: string; field?: string }
@@ -108,6 +112,21 @@ export function uiSharesChoices(item: UiContribution): boolean {
     return node.kind === 'shared' || ('shared' in node && !!node.shared);
   }
   return shares(item.inline) || shares(item.view);
+}
+
+/** 授权提示与原生展示共用入口实际引用的键。运行时不从表单、脚本或数据拼接键名。 */
+export function uiStoreKeys(item: UiContribution): string[] {
+  const keys = new Set<string>();
+  function visit(node?: UiNode) {
+    if (!node) return;
+    if (node.kind === 'stack' || node.kind === 'row') {
+      if (Array.isArray(node.children)) node.children.forEach(visit);
+    } else if (node.kind === 'store' && typeof node.key === 'string') keys.add(node.key);
+    else if ('from' in node && node.from === 'store' && typeof node.store === 'string') keys.add(node.store);
+  }
+  visit(item.inline);
+  visit(item.view);
+  return [...keys];
 }
 
 const platforms = new Map([

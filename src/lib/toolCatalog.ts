@@ -294,7 +294,7 @@ export const TOOL_CATALOG: readonly ToolPresentation[] = [
     name: 'connection_info',
     iconPaths: ICON_LINK,
     ...PLUGIN_QUERY,
-    pluginInputNotice: '本次由插件提供连接信息。Marcel 不会把当前 SSH 连接地址或登录凭据交给插件。',
+    pluginInputNotice: '本次由插件提供连接信息。这一步不会把当前 SSH 连接地址或登录凭据交给插件。',
   },
   {
     name: 'plugin_capabilities',
@@ -365,7 +365,7 @@ export const TOOL_CATALOG: readonly ToolPresentation[] = [
     name: 'read_file',
     iconPaths: ICON_DOCUMENT,
     ...PLUGIN_QUERY,
-    pluginInputNotice: '插件会收到文件路径和读取选项。Marcel 不会读取远程文件。要编辑或覆盖原文件，请切回内置工具，在新任务中重新读取。',
+    pluginInputNotice: '插件会收到文件路径和读取选项。仅批准这一步不会读取远程文件。要编辑或覆盖原文件，请切回内置工具，在新任务中重新读取。',
     group: 'exploration',
     preview: pathPreview,
   },
@@ -392,7 +392,7 @@ export const TOOL_CATALOG: readonly ToolPresentation[] = [
     name: 'list_directory',
     iconPaths: ICON_FOLDER,
     ...PLUGIN_QUERY,
-    pluginInputNotice: '插件会收到目录路径和查看选项。Marcel 不会读取远程目录，结果由插件提供。',
+    pluginInputNotice: '插件会收到目录路径和查看选项。仅批准这一步不会读取远程目录，结果由插件提供。',
     group: 'exploration',
     // 宿主省略路径时列出当前目录，插件自行处理缺省参数。只有显式传 / 才显示根目录。
     preview: (args) => asArgString(args.path) || '默认目录',
@@ -401,7 +401,7 @@ export const TOOL_CATALOG: readonly ToolPresentation[] = [
     name: 'search_files',
     iconPaths: ICON_MAGNIFIER,
     ...PLUGIN_QUERY,
-    pluginInputNotice: '插件会收到搜索条件和指定的目录。Marcel 不会搜索远程文件，结果由插件提供。',
+    pluginInputNotice: '插件会收到搜索条件和指定的目录。仅批准这一步不会搜索远程文件，结果由插件提供。',
     group: 'exploration',
     preview: (args) =>
       `${asArgString(args.pattern) ?? ''} ${asArgString(args.directory) ?? asArgString(args.path) ?? ''}`.trim(),
@@ -461,7 +461,7 @@ export const TOOL_CATALOG: readonly ToolPresentation[] = [
     name: 'system_info',
     iconPaths: ICON_CHART,
     ...PLUGIN_QUERY,
-    pluginInputNotice: '插件会收到要查询的信息类别。Marcel 不会登录远程机器采集信息，结果由插件提供。',
+    pluginInputNotice: '插件会收到要查询的信息类别。仅批准这一步不会在远程机器采集信息，结果由插件提供。',
     group: 'exploration',
   },
   {
@@ -727,10 +727,18 @@ export const workflowApprovalTitles = {
   continueTask: '申请继续任务',
   subtask: '申请子任务',
   tool: '申请调用工具',
+  toolInvoke: '确认工具调用',
+  toolShare: '确认分享结果',
+  toolChain: '确认交给插件处理',
   routeModel: '确认切换本次对话模型',
 };
 
-/** 流程审批只由宿主发起，拒绝即停止。模型生成的工具参数不参与识别。 */
+/** 保留名由宿主占用。缺少快照时也不允许用快捷键或浮动按钮批准。 */
+export function isWorkflowTool(toolName: string) {
+  return toolName === 'plugin__workflow';
+}
+
+/** 流程审批只由宿主发起。模型生成的工具参数不参与识别。 */
 export function isWorkflowApproval(
   toolName: string,
   metadata?: Record<string, unknown>,
@@ -739,9 +747,11 @@ export function isWorkflowApproval(
   pluginId: string;
   action: keyof typeof workflowApprovalTitles;
   auto: boolean;
+  requester?: Record<string, unknown>;
   recipient?: Record<string, unknown>;
+  recipients?: Record<string, unknown>[];
 } {
-  return toolName === 'plugin__workflow' && metadata?.kind === 'workflowApproval' &&
+  return isWorkflowTool(toolName) && metadata?.kind === 'workflowApproval' &&
     typeof metadata.pluginId === 'string' && /^[a-z](?:[a-z0-9._-]*[a-z0-9])?$/.test(metadata.pluginId) &&
     typeof metadata.auto === 'boolean' && typeof metadata.action === 'string' &&
     Object.prototype.hasOwnProperty.call(workflowApprovalTitles, metadata.action);

@@ -200,6 +200,36 @@ function hasButton(label: string): boolean {
   );
 }
 
+it('同一任务的调用和分享分别答复各自的审批，拒绝分享不撤销已经批准的调用', () => {
+  const metadata = {
+    kind: 'workflowApproval', pluginId: 'org.example', auto: true,
+    requester: {
+      kind: 'pluginApproval', pluginId: 'org.example', pluginName: '巡检', pluginVersion: '1.0.2',
+      toolId: 'lookup', toolName: '核对', filesRead: false, filesWrite: false, storage: false,
+      routes: [], toolRequests: ['job_list'],
+    },
+  };
+  const showRequest = (id: string, action: string, preview?: string) => {
+    mocks.interaction = localApproval({
+      interactionId: 'approval:task-parent:' + id, taskId: 'task-parent',
+      sessionId: PARENT_SESSION, conversationId: MAIN_CONV, conversationTitle: '巡检',
+      approval: {
+        toolCallId: id, toolName: 'plugin__workflow', disposition: 'ForceApproval',
+        arguments: { name: 'job_list', argumentsJson: '{}', preview }, metadata: { ...metadata, action },
+      },
+    });
+    render();
+  };
+  showRequest('invoke-id', 'toolInvoke');
+  clickButton('允许调用');
+  showRequest('share-id', 'toolShare', '作业共 3 个');
+  expect(container.textContent).toContain('作业共 3 个');
+  expect(hasButton('允许调用')).toBe(false);
+  clickButton('拒绝');
+  expect(mocks.approve.mock.calls).toEqual([['task-parent', 'invoke-id']]);
+  expect(mocks.reject.mock.calls).toEqual([['task-parent', 'share-id', undefined]]);
+});
+
 it('插件审批先看宿主身份和发送范围，收起后仍能辨认插件，快捷批准沿用原调用 id', () => {
   const toolName = 'plugin__org_example__lookup__0123456789abcdef';
   const args = {

@@ -13,6 +13,7 @@ import { pluginChannelUrl } from '@/lib/llmRegistry';
 import { accountPlugin, multiModelPlugin } from '@/lib/modelPlugin.test-fixture';
 import type { CatalogPreview } from '@/lib/pluginCatalog';
 import serviceOperations from '@/lib/pluginServiceOperations.json';
+import callTools from '@/lib/pluginCallTools.json';
 import { pluginChannelStatus, useModelPlugins } from '@/lib/useModelPlugins';
 import {
   isModelPluginEnabled,
@@ -946,6 +947,189 @@ describe('本机插件设置', () => {
     await click('替换并启用');
     expect(ipc).toHaveBeenLastCalledWith('plugin_install', expect.objectContaining({ expectedRevision: 'r1', grants: [] }));
     expect(host.textContent).toContain('本机已授权 0/1');
+  });
+
+  describe.each([false, true])('工具协作和插件状态（手机 %s）', (mobile) => {
+    const baseServices = { settings: [], routes: [] };
+    const tool = { id: 'search', name: '查找', description: '查询记录', parameters: { type: 'object' }, op: 1 };
+    const state = { id: 'counts', name: '统计结果', persist: true, share: true };
+    const capability = { id: 'counts', name: '统计服务', version: '1.0.0', op: 3 };
+    const sink = { id: 'source', name: '数据源', version: '^1' };
+    const shared = 'store.share:counts';
+    const local = 'store:counts';
+    const read = 'store.read:source';
+    const storage = 'storage.local';
+    const offer = 'provide:counts';
+    const use = 'require:source';
+    const chain = 'hook:toolChain';
+
+    function control(label: string) {
+      const el = document.querySelector<HTMLButtonElement>(`[role=switch][aria-label="${label}"]`);
+      expect(el, label).not.toBeNull();
+      return el!;
+    }
+
+    async function preview(next: PluginManifest) {
+      pick.mockResolvedValueOnce('offline.zip');
+      ipc.mockResolvedValueOnce([]).mockResolvedValueOnce({
+        manifest: next, digest: plugin.digest, current: null, downgrade: false,
+      });
+      await render({ mobile });
+      await click('导入插件');
+      return document.querySelector('[role=dialog]')!;
+    }
+
+    it('每项目标和顺序处理分别授权，申请工具不授予原工具或按钮权限', async () => {
+      const target = 'plugin:demo.index:summary';
+      const tools = [...Object.keys(callTools), target];
+      const next: PluginManifest = {
+        ...manifest, api: '^2.11', actions: [],
+        services: {
+          ...baseServices, tools: [tool], hooks: [{ event: 'toolChain', op: 2 }],
+          callTools: tools, chainTools: ['search_files', 'web_search', 'http_get', 'job_list'],
+          hostOperations: ['web.search'],
+        },
+        permissions: {
+          required: [], optional: ['tool:search', chain, 'invoke:web.search', ...tools.map((id) => 'invoke:tool.' + id)],
+        },
+      };
+      const dialog = await preview(next);
+      for (const { label } of Object.values(callTools)) {
+        expect(control('申请调用工具 · ' + label).getAttribute('aria-checked')).toBe('false');
+      }
+      for (const text of [
+        '每次执行前都需你批准', '分享结果时另行确认', '不会撤回已经执行的操作', '可能更改数据或产生费用',
+        '只能申请接收对方主动公开的文字', '不会收到服务器原文', '文件搜索的参数和结果分别征求同意',
+        '搜索文件、联网搜索、网页获取、后台作业列表',
+        '匿名文件编号、匹配行号和扩展名', '还可能分享文件正文', '连接状态和端口', '作业的数量和状态统计',
+      ]) expect(dialog.textContent).toContain(text);
+      const external = control('申请调用插件工具 · demo.index · summary');
+      await act(async () => external.click());
+      await act(async () => control('申请调用工具 · 联网搜索').click());
+      const hook = control('对话组合 · 按顺序处理查询工具');
+      expect(hook.getAttribute('aria-checked')).toBe('false');
+      expect(control('Agent 工具 · 查找 · search').getAttribute('aria-checked')).toBe('false');
+      expect(control('主动申请 · ' + serviceOperations['web.search'].label).getAttribute('aria-checked')).toBe('false');
+      await act(async () => hook.click());
+      const grants = ['invoke:tool.' + target, 'invoke:tool.web_search', chain];
+      ipc.mockResolvedValueOnce({ ...plugin, manifest: next, grants,
+        services: { settings: {}, activeAccount: null, accounts: [], hasData: false } });
+      await click('安装并启用');
+      expect(ipc).toHaveBeenLastCalledWith('plugin_install', expect.objectContaining({ grants }));
+      expect(host.textContent).toContain('申请调用工具 · 已授权 2/' + tools.length);
+      expect(host.textContent).toContain('对话组合 · 已授权 1/1');
+    });
+
+    it('持久状态、同名服务和共享分别授权，撤销任一依赖都不会自动恢复下级授权', async () => {
+      const next: PluginManifest = {
+        ...manifest, api: '^2.11', services: {
+          ...baseServices, stores: [state, { id: 'temp', name: '草稿' }], storeImports: [sink.id],
+          provides: [capability], requires: [sink],
+        },
+        ui: [{ id: 'panel', slot: 'settings.page', label: '统计页', view: { kind: 'store', key: state.id, label: '数量' } }],
+        permissions: { required: [], optional: [shared, local, read, storage, offer, use, 'store:temp', 'ui:panel'] },
+      };
+      const dialog = await preview(next);
+      const share = control('共享状态 · 统计结果 · counts');
+      const counts = control('读写状态 · 统计结果 · counts');
+      const saved = control('在本机保存和读取数据');
+      const temp = control('读写状态 · 草稿 · temp');
+      const provide = control('提供能力 · 统计服务 · counts');
+      const requireService = control('调用能力 · 数据源 · source');
+      const imported = control('读取共享状态 · 数据源 · source');
+      for (const text of [
+        '请先允许「读写状态 · 统计结果 · counts」、「提供能力 · 统计服务 · counts」',
+        '请先允许「在本机保存和读取数据」', '请先允许「调用能力 · 数据源 · source」', '请在「插件协作」中选择提供方',
+        '更改授权后清空', '重启后仍可读取', '可显示已授权的状态「counts」', '不会将数据交给页面脚本或填入表单',
+      ]) expect(dialog.textContent).toContain(text);
+      for (const item of [share, counts, imported]) expect(item.disabled).toBe(true);
+      for (const item of [temp, provide, saved, counts, share, requireService, imported]) {
+        expect(item.disabled).toBe(false);
+        await act(async () => item.click());
+        expect(item.getAttribute('aria-checked')).toBe('true');
+      }
+      await act(async () => provide.click());
+      expect(share.disabled).toBe(true);
+      expect(counts.getAttribute('aria-checked')).toBe('true');
+      await act(async () => provide.click());
+      expect(share.getAttribute('aria-checked')).toBe('false');
+      await act(async () => share.click());
+      await act(async () => saved.click());
+      await act(async () => requireService.click());
+      for (const item of [share, counts, imported]) {
+        expect(item.disabled).toBe(true);
+        expect(item.getAttribute('aria-checked')).toBe('false');
+      }
+      await act(async () => saved.click());
+      expect(counts.getAttribute('aria-checked')).toBe('false');
+      expect(share.disabled).toBe(true);
+      expect(temp.getAttribute('aria-checked')).toBe('true');
+      const grants = ['store:temp', offer, storage];
+      ipc.mockResolvedValueOnce({ ...plugin, manifest: next, grants }).mockResolvedValueOnce([]);
+      await click('安装并启用');
+      expect(ipc).toHaveBeenCalledWith('plugin_install', expect.objectContaining({ grants }));
+    });
+
+    it('回退到旧包不能把预留权限当作有效声明，取消回退保留当前授权草稿', async () => {
+      const reserved = ['invoke:tool.job_list', chain, local, shared, read];
+      const previous = {
+        ...manifest, api: '^2.10', services: { ...baseServices, tools: [tool] },
+        permissions: { required: ['tool:search'], optional: reserved },
+      };
+      const current = {
+        ...plugin, manifest: {
+          ...manifest, api: '^2.11', services: { ...baseServices, stores: [{ id: 'counts', name: '统计结果' }] },
+          permissions: { required: [], optional: [local] },
+        }, previous, services: { settings: {}, activeAccount: null, accounts: [], hasData: false },
+      };
+      ipc.mockResolvedValueOnce([current]);
+      await render({ mobile });
+      await click('管理');
+      await act(async () => control('读写状态 · 统计结果 · counts').click());
+      await click('回退版本');
+      const dialog = document.querySelector('[role=dialog]')!;
+      expect(dialog.textContent?.match(/当前版本不支持/g)).toHaveLength(reserved.length);
+      expect(dialog.querySelector('[role=switch]')).toBeNull();
+      await click('取消');
+      expect(control('读写状态 · 统计结果 · counts').getAttribute('aria-checked')).toBe('true');
+      await click('回退版本');
+      ipc.mockResolvedValueOnce({ ...plugin, manifest: previous, grants: ['tool:search'] });
+      await click('回退并启用');
+      expect(ipc).toHaveBeenCalledWith('plugin_change', expect.objectContaining({ change: 'rollback', grants: ['tool:search'] }));
+    });
+
+    it('未声明、错误目标和不允许共享的权限都不能打开', async () => {
+      const future = [
+        chain, 'invoke:tool.job_list', 'invoke:tool.plugin:demo.text:search', 'invoke:tool.plugin:other:*',
+        'invoke:tool.shell', 'store:future', shared, read,
+      ];
+      const dialog = await preview({
+        ...manifest, api: '^2.11', services: {
+          ...baseServices, tools: [tool], hooks: [{ event: 'toolChain', op: 4 }], chainTools: ['read_file'],
+          callTools: ['plugin:demo.text:search', 'plugin:other:*', 'shell'],
+          stores: [{ ...state, persist: false, share: false }], provides: [capability], requires: [sink],
+        },
+        permissions: { required: ['tool:search', local, offer, use], optional: future },
+      });
+      expect(dialog.textContent?.match(/当前版本不支持/g)).toHaveLength(future.length);
+      expect(dialog.querySelector('[role=switch]')).toBeNull();
+      expect(button('安装并启用')?.disabled).toBe(false);
+    });
+
+    it.each([
+      { required: [local], optional: [storage, offer, shared, read, use] },
+      { required: [storage, local, shared], optional: [offer, read, use] },
+      { required: [read], optional: [use, local, storage, offer, shared] },
+    ])('必需状态权限不能依赖可选授权 $required', async ({ required, optional }) => {
+      const dialog = await preview({
+        ...manifest, api: '^2.11', services: {
+          ...baseServices, stores: [state], storeImports: [sink.id], provides: [capability], requires: [sink],
+        }, permissions: { required, optional },
+      });
+      expect(dialog.textContent).toContain('未将依赖项列为必需权限');
+      expect(button('安装并启用')?.disabled).toBe(true);
+      expect(ipc.mock.calls.some(([name]) => name === 'plugin_install')).toBe(false);
+    });
   });
 
   describe.each([false, true])('任务引擎正文权限（手机 %s）', (mobile) => {

@@ -19,6 +19,7 @@ import {
   providerDependencyIssue,
   providerLabels,
   subscribePluginChanges,
+  toolProviderLabels,
   type InstalledPlugin,
   type ProviderBinding,
   type ProviderKind,
@@ -68,7 +69,7 @@ function ProviderAccess({ kind, plugin }: { kind: ProviderKind; plugin: Installe
           {plugin.grants.includes(FILES_WRITE) && <p>生成的附件保存在本机。</p>}
         </>
       )}
-      <PluginAccessSummary plugin={plugin} />
+      <PluginAccessSummary plugin={plugin} tools={kind in toolProviderLabels} />
       {routes.some(routeMayWrite) && <p>请求可能在服务端写入或更改数据。</p>}
       {issue && <p className="text-amber-500">{issue}。</p>}
     </div>

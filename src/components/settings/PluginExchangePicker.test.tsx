@@ -184,6 +184,43 @@ function pointPair(dispatch: 'first' | 'collect'): ExchangeBinding {
 }
 
 describe.each([false, true])('本机插件协作（手机 %s）', (mobile) => {
+  it.each([true, false])('连接和检查依赖都区分普通服务与状态的双向授权，共享=%s', async (share) => {
+    const source = structuredClone(provider);
+    const reader = structuredClone(consumer);
+    source.manifest.api = reader.manifest.api = '^2.11';
+    source.manifest.services!.stores = [{ id: declaration.id, name: '词条数量', share: true }];
+    reader.manifest.services!.storeImports = [declaration.id];
+    source.manifest.permissions.optional.push('store:text.translate', 'store.share:text.translate');
+    reader.manifest.permissions.optional.push('store.read:text.translate');
+    source.grants.push('store:text.translate');
+    if (share) source.grants.push('store.share:text.translate');
+    reader.grants.push('store.read:text.translate');
+    plugins = [reader, source];
+    const message = share ? '调用方还可读取提供方共享的状态「text.translate」，不能修改'
+      : '提供方未共享状态「text.translate」。可连接并调用服务，但无法读取这项状态';
+    inspect.mockResolvedValueOnce(plan);
+    await render(mobile);
+    expect(host.textContent).toContain('选择允许共享这项状态的提供方后才可读取');
+    await click('检查依赖');
+    expect(host.querySelector('ol')!.textContent).toContain(message);
+    await click('取消');
+    await choose('文本翻译提供方', 'sample.dictionary');
+    const confirm = host.querySelector('[role=group][aria-label="便签 · 文本翻译"]')!;
+    expect(confirm.textContent).toContain(message);
+    expect(confirm.textContent).toContain('读取共享状态 · 文本翻译 · text.translate');
+    expect(button('确认选择').disabled).toBe(false);
+    expect(write).not.toHaveBeenCalled();
+    expect(apply).not.toHaveBeenCalled();
+    if (share) {
+      write.mockResolvedValueOnce([bound(required), optional]);
+      await click('确认选择');
+      await choose('文本翻译提供方', '断开连接');
+      expect(host.textContent).toContain('断开后无法继续读取该插件的共享状态，已分享的数据无法收回');
+      await click('取消');
+      expect(write).toHaveBeenCalledTimes(1);
+    }
+  });
+
   it('手动连接扩展点前披露输入、文件和返回结果的去向，确认后展示双方', async () => {
     const binding = pointPair('first');
     await render(mobile);

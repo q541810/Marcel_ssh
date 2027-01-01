@@ -1,9 +1,10 @@
 import { invoke } from '@tauri-apps/api/core';
 import { findChannel, findModel, isPluginChannel } from './llmRegistry';
 import {
-  canProvide, hasTaskEngine, hookPermission, profileProviderLabels, providerLabels, toolPermission,
+  canProvide, hasTaskEngine, profileProviderLabels, providerLabels, toolPermission,
   type HookEvent, type InstalledPlugin, type ProviderKind,
 } from './localPlugins';
+import { grantedHook } from './pluginServiceGrants';
 import { bindingUnavailable, exchangeAccess, type ExchangeBinding } from './pluginExchange';
 import { pluginChannelStatus } from './useModelPlugins';
 import type { LlmRegistry } from './types';
@@ -79,7 +80,7 @@ export function canParticipate(plugin: InstalledPlugin) {
   if (!plugin.enabled || plugin.problem || plugin.needsRegrant || !plugin.services || !services) return false;
   const { grants } = plugin;
   return !!(services.tools?.some((tool) => grants.includes(toolPermission(tool))) ||
-    services.hooks?.some((hook) => grants.includes(hookPermission(hook))) ||
+    services.hooks?.some((hook) => grantedHook(plugin, hook)) ||
     services.providers?.some(({ kind }) => profileKinds.includes(kind) && canProvide(plugin, kind)) ||
     exchangeAccess(services, grants).any);
 }
@@ -88,16 +89,24 @@ const decisions = new Set<HookEvent>(['workflow', 'agentDriver', 'agentTeam', 'a
 const notifications = new Set<HookEvent>(['afterTool', 'taskFinished', 'conversationEnd']);
 
 /** 可组合事件按成员顺序增强，通知只保证投递顺序。流程入口共存时提示冲突风险。 */
-export function profileHandlers(active: InstalledPlugin[]) {
+export function profileHandlers(active: InstalledPlugin[], providers: ProfileDraft['providers']) {
   const handlers = new Map<HookEvent, InstalledPlugin[]>();
+  const tools = new Map<string, InstalledPlugin[]>();
   const controllers = new Set<InstalledPlugin>();
   let decisionCount = 0;
   for (const plugin of active) {
     for (const hook of plugin.manifest.services?.hooks ?? []) {
-      if (!plugin.grants.includes(hookPermission(hook))) continue;
+      if (!grantedHook(plugin, hook)) continue;
       if (decisions.has(hook.event)) {
         decisionCount++;
         controllers.add(plugin);
+      } else if (hook.event === 'toolChain') {
+        // 只有处理同一项查询的插件才组成一条链。
+        for (const name of plugin.manifest.services?.chainTools ?? []) {
+          const chain = tools.get(name) ?? [];
+          chain.push(plugin);
+          tools.set(name, chain);
+        }
       } else {
         const chain = handlers.get(hook.event) ?? [];
         chain.push(plugin);
@@ -105,9 +114,17 @@ export function profileHandlers(active: InstalledPlugin[]) {
       }
     }
   }
+  const replaced = new Set(providers.flatMap(({ kind, pluginId }) => {
+    if (!pluginId) return [];
+    if (kind === 'webSearch') return ['web_search'];
+    if (kind === 'webFetch') return ['http_get'];
+    return kind.startsWith('tool.') ? [kind.slice('tool.'.length)] : [];
+  }));
   return {
     chains: [...handlers].flatMap(([event, chain]) => chain.length > 1
       ? [{ event, chain, notification: notifications.has(event) }] : []),
+    toolChains: [...tools].filter(([tool, chain]) => !replaced.has(tool) && chain.length > 1),
+    skippedTools: [...tools.keys()].filter((tool) => replaced.has(tool)),
     controllers: decisionCount > 1 ? [...controllers] : [],
   };
 }

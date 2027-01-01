@@ -1,6 +1,7 @@
 import Button from '@/components/ui/Button';
 import { FILES_READ, FILES_SHARE, FILES_WRITE, pluginAccountIssue, type InstalledPlugin } from '@/lib/localPlugins';
 import type { DependencyStep } from '@/lib/pluginDependencies';
+import { grantedServices } from '@/lib/pluginServiceGrants';
 import {
   dispatchModes, hasExchange, needsExchange, publishedPermission, type ExchangeBinding,
 } from '@/lib/pluginExchange';
@@ -41,6 +42,8 @@ function ExchangeAccess({ binding, provider, consumer }: {
   const sender = event ? provider : consumer;
   const files = sender.grants.includes(FILES_SHARE) && receiver.grants.includes(FILES_READ);
   const returnsFiles = !event && provider.grants.includes(FILES_WRITE) && consumer.grants.includes(FILES_READ);
+  const readsState = !event && grantedServices(consumer).has('store.read:' + binding.id);
+  const sharedState = readsState && grantedServices(provider).has('store.share:' + binding.id);
   const issue = pluginAccountIssue(receiver);
   const senderIssue = binding.dispatch && pluginAccountIssue(sender);
   return (
@@ -53,6 +56,9 @@ function ExchangeAccess({ binding, provider, consumer }: {
         {files && '和转交的文件'}。{!event && <>结果{returnsFiles && '和返回的文件'}会交给调用方。</>}
         {binding.dispatch && <>处理结果会交回发起方，不附带文件。{dispatchModes[binding.dispatch].detail}</>}
         双方分别按自己的授权处理数据。</p>
+      {readsState && (sharedState
+        ? <p className="text-fg">连接后，调用方还可读取提供方共享的状态「<bdi>{binding.id}</bdi>」，不能修改。调用方可按授权保存或转发数据。</p>
+        : <p className="text-amber-500">提供方未共享状态「<bdi>{binding.id}</bdi>」。可连接并调用服务，但无法读取这项状态。</p>)}
       <PluginAccessSummary plugin={receiver} />
       {issue && <p className="text-amber-500">{issue}。</p>}
       {!event && (
@@ -173,6 +179,7 @@ function ExchangeRow({ binding, plugin, exchange, Picker, disabled, withSummary 
   binding: ExchangeBinding;
 }) {
   const { id, name, pluginId, revision, candidates, required, problem, granted } = binding;
+  const readsState = granted && binding.kind === 'capability' && grantedServices(plugin).has('store.read:' + id);
   const { action, provider: role } = labels(binding);
   const current = candidates.find((c) => c.pluginId === pluginId && !c.problem &&
     (c.revision === revision || binding.waitingForDependencies));
@@ -244,6 +251,9 @@ function ExchangeRow({ binding, plugin, exchange, Picker, disabled, withSummary 
           {!pluginId && required && (
             <p className="text-amber-500">尚未选择{role}，此插件暂时无法运行。</p>
           )}
+          {!pluginId && readsState && (
+            <p>已允许读取共享状态。选择允许共享这项状态的提供方后才可读取。</p>
+          )}
           {!available && (
             <div className="space-y-0.5">
               <p>本机没有可用的{role}，请安装或启用支持此接口版本{binding.kind === 'event' && '和处理方式'}的插件并授权。</p>
@@ -270,6 +280,7 @@ function ExchangeRow({ binding, plugin, exchange, Picker, disabled, withSummary 
             <p className="text-fg">
               断开与「<bdi>{binding.providerName || pluginId}</bdi>」的连接？
               {required && '此项为必需，重选前插件将无法运行。'}
+              {readsState && '断开后无法继续读取该插件的共享状态，已分享的数据无法收回。'}
             </p>
           )}
           {pluginId && <p>将中止使用「<bdi>{binding.providerName || pluginId}</bdi>」原连接的请求，已完成的操作无法撤回。</p>}

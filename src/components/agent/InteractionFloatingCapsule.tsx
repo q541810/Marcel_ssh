@@ -7,7 +7,7 @@ import { registerCapsuleTarget } from '@/stores/capsuleFlyAnimation';
 import { usePrivacyMode } from '@/hooks/usePrivacyMode';
 import { formatInteractionSessionLabel } from '@/lib/privacy';
 import { ApprovalToolName } from './PluginApproval';
-import { isWorkflowApproval } from '@/lib/toolCatalog';
+import { isWorkflowApproval, isWorkflowTool } from '@/lib/toolCatalog';
 
 interface InteractionFloatingCapsuleProps {
   interaction: ActiveInteractionPayload;
@@ -38,8 +38,8 @@ export const InteractionFloatingCapsule: React.FC<InteractionFloatingCapsuleProp
 
   const isApproval = interaction.kind === 'approval' && interaction.approval;
   // 收起后看不见模型去向、派发指令或执行目标。必须先展开核对再同意。
-  const needsDetails = isApproval && isWorkflowApproval(isApproval.toolName, isApproval.metadata)
-    && isApproval.metadata.action !== 'resume';
+  const needsDetails = isApproval && isWorkflowTool(isApproval.toolName) &&
+    (!isWorkflowApproval(isApproval.toolName, isApproval.metadata) || isApproval.metadata.action !== 'resume');
   const isCredential = interaction.kind === 'credential';
 
   const disposition = interaction.approval?.disposition;

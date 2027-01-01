@@ -177,6 +177,36 @@ function minimize() {
   });
 }
 
+it('分享结果收起后不留内容和快捷批准，重新展开仍能核对原文和申请方', () => {
+  mocks.interaction = localApproval({
+    interactionId: 'approval:task-parent:share-id', taskId: 'task-parent',
+    sessionId: PARENT_SESSION, conversationId: MAIN_CONV, conversationTitle: '巡检',
+    approval: {
+      toolCallId: 'share-id', toolName: 'plugin__workflow', disposition: 'ForceApproval',
+      arguments: { name: 'job_list', argumentsJson: '{}', preview: '作业共 3 个' },
+      metadata: {
+        kind: 'workflowApproval', action: 'toolShare', pluginId: 'org.example', auto: true,
+        requester: {
+          kind: 'pluginApproval', pluginId: 'org.example', pluginName: '巡检助手', pluginVersion: '1.0.2',
+          toolId: 'lookup', toolName: '核对', filesRead: false, filesWrite: false, storage: false,
+          routes: [], toolRequests: ['job_list'],
+        },
+      },
+    },
+  });
+  render();
+  minimize();
+  expect(document.body.textContent).toContain('确认分享结果');
+  expect(document.body.textContent).not.toContain('作业共 3 个');
+  expect(document.querySelector('button[aria-label="批准"]')).toBeNull();
+  expect(mocks.approve).not.toHaveBeenCalled();
+  act(() => document.querySelector<HTMLButtonElement>('button[aria-label="展开"]')!.click());
+  expect(document.body.textContent).toContain('作业共 3 个');
+  expect(document.body.textContent).toContain('巡检助手');
+  clickButton('分享结果');
+  expect(mocks.approve.mock.calls).toEqual([['task-parent', 'share-id']]);
+});
+
 it('手机生图审批标明收费风险、提供方和写入范围，保留完整提示词，浮动条能辨认服务', () => {
   const args = { prompt: '白鸽飞过群山'.repeat(220) + '，右边有松树', size: '1024x1024' };
   mocks.interaction = localApproval({

@@ -1,8 +1,9 @@
 import { Plug } from 'lucide-react';
 import { memo } from 'react';
 import { PluginQueryDisclosure } from '@/components/plugins/PluginQueryDisclosure';
-import { routeCanSend, routeMayWrite, type PluginRouteSnapshot } from '@/lib/pluginNetwork';
-import { serviceLabels, type ServiceOperation } from '@/lib/pluginServices';
+import { routeCanSend, routeMayWrite } from '@/lib/pluginNetwork';
+import { serviceLabels } from '@/lib/pluginServices';
+import { queryLabel } from '@/lib/pluginServiceGrants';
 import {
   isLocalExecutionTool, isPluginApproval, isWorkflowApproval,
   toolLabel, toolSpec, toolTargetHost, workflowApprovalTitles,
@@ -10,22 +11,11 @@ import {
 import type { ToolCallInfo } from '@/lib/types';
 import { ApprovalTarget } from './ApprovalTarget';
 import { PluginRouteApproval } from './PluginRouteApproval';
-import { continuationApproval, HIDDEN_FORMATTING, singleLine } from './pluginApprovalLabels';
-
-type PluginApprovalMetadata = {
-  kind: 'pluginApproval';
-  pluginId: string;
-  pluginName: string;
-  pluginVersion: string;
-  toolId: string;
-  toolName: string;
-  routes: PluginRouteSnapshot[];
-  serviceRequests?: ServiceOperation[];
-  storage: boolean;
-  filesRead: boolean;
-  filesWrite: boolean;
-  handoff?: 'data' | 'files';
-};
+import {
+  continuationApproval, hasSnapshot, HIDDEN_FORMATTING, singleLine,
+  toolChainApproval, toolTransferApproval,
+  type PluginApprovalMetadata,
+} from './pluginApprovalLabels';
 
 function visibleJson(raw: string) {
   // JSON 不自动转义双向排版控制符，原样显示会重排后面的字段和值。
@@ -73,57 +63,10 @@ function delegatedModeNotice(mode: unknown, tools?: string[]) {
   return '以 Agent 模式执行。';
 }
 
-function readableKeys(keys: unknown, kind: 'query' | 'path' | 'header') {
-  if (keys === undefined) return true;
-  if (!Array.isArray(keys)) return false;
-  const seen = new Set<string>();
-  for (const key of keys) {
-    if (!singleLine(key) || /^(?:\s|[\u200c-\u200d]|[\ufe00-\ufe0f])+$/u.test(key)) return false;
-    if (kind === 'header' && !/^[a-zA-Z0-9-]+$/.test(key)) return false;
-    if (kind === 'path' && !/^[a-z](?:[a-z0-9._-]*[a-z0-9])?$/.test(key)) return false;
-    const canonical = kind === 'header' ? key.toLowerCase() : key;
-    if (seen.has(canonical)) return false;
-    seen.add(canonical);
-  }
-  return true;
-}
-
-function readableEndpoint(value: unknown): boolean {
-  if (!singleLine(value)) return false;
-  try {
-    const url = new URL(value);
-    return (url.protocol === 'https:' || url.protocol === 'http:') &&
-      !url.username && !url.password && !url.search && !url.hash;
-  } catch {
-    return false;
-  }
-}
-
-// 只读这次操作的宿主快照。不能从模型参数、截短的注册名、当前已安装的另一版插件补全。
-function hasSnapshot(value?: ToolCallInfo['metadata']): value is PluginApprovalMetadata {
-  return value?.kind === 'pluginApproval' &&
-    [value.pluginId, value.pluginName, value.pluginVersion, value.toolId, value.toolName].every(singleLine) &&
-    typeof value.storage === 'boolean' && typeof value.filesRead === 'boolean' &&
-    (value.handoff === undefined || value.handoff === 'data' ||
-      (value.handoff === 'files' && value.filesRead)) &&
-    (value.serviceRequests === undefined || (Array.isArray(value.serviceRequests) &&
-      value.serviceRequests.every((op) => typeof op === 'string' && Object.prototype.hasOwnProperty.call(serviceLabels, op)) &&
-      new Set(value.serviceRequests).size === value.serviceRequests.length)) &&
-    typeof value.filesWrite === 'boolean' && Array.isArray(value.routes) &&
-    value.routes.every((route) => route && (route.method === 'GET' || route.method === 'POST') &&
-      readableEndpoint(route.endpoint) && typeof route.useAccount === 'boolean' &&
-      readableKeys(route.queryKeys, 'query') && readableKeys(route.pathKeys, 'path') &&
-      readableKeys(route.headerKeys, 'header') &&
-      (route.bodyFormat === undefined || (route.method === 'POST' &&
-        (route.bodyFormat === 'binary' || route.bodyFormat === 'form'))) &&
-      (route.cookies === undefined || typeof route.cookies === 'boolean') &&
-      (route.stream === undefined || (!route.cookies && (route.stream === 'http' ||
-        (route.stream === 'websocket' && route.method === 'GET')))));
-}
-
 /** 两端收起审批后仍有快捷批准按钮，保留插件来源。 */
 export function ApprovalToolName({ name, metadata }: Pick<ToolCallInfo, 'name' | 'metadata'>) {
   if (isWorkflowApproval(name, metadata)) {
+    if (metadata.action === 'toolChain') return <>{workflowApprovalTitles[metadata.action]}</>;
     return <>插件 <bdi>{metadata.pluginId}</bdi> / {workflowApprovalTitles[metadata.action]}</>;
   }
   if (!isPluginApproval(name, metadata)) return <>{name}</>;
@@ -132,7 +75,7 @@ export function ApprovalToolName({ name, metadata }: Pick<ToolCallInfo, 'name' |
 }
 
 function PluginPermissions({ snapshot }: { snapshot: PluginApprovalMetadata }) {
-  const { routes, storage, filesRead, filesWrite, handoff, serviceRequests } = snapshot;
+  const { routes, storage, filesRead, filesWrite, handoff, serviceRequests, toolRequests } = snapshot;
   const canSend = routes.some(routeCanSend);
   const queryOnly = canSend && !routes.some((route) => routeMayWrite(route) ||
     route.headerKeys?.length || route.pathKeys?.length);
@@ -151,7 +94,13 @@ function PluginPermissions({ snapshot }: { snapshot: PluginApprovalMetadata }) {
             ))}
           </ul>
         </>
-      ) : !handoff && !serviceRequests?.length && <p>本次调用未授权联网。</p>}
+      ) : !handoff && !serviceRequests?.length && !toolRequests?.length && <p>本次调用未授权联网。</p>}
+      {!!toolRequests?.length && (
+        <p className="wrap-anywhere">
+          <span className="text-fg">可申请调用{toolRequests.map(queryLabel).join('、')}。</span>
+          每次调用和分享结果都要分别确认。
+        </p>
+      )}
       {!!serviceRequests?.length && (
         <p className="wrap-anywhere">
           <span className="text-fg">插件还可申请{serviceRequests.map((op) => serviceLabels[op]).join('、')}。</span>
@@ -206,6 +155,78 @@ function PluginRecipient({ metadata }: Pick<ToolCallInfo, 'metadata'>) {
   );
 }
 
+function ApprovalData({ title, text }: { title: string; text: string }) {
+  const visible = visibleJson(text);
+  return (
+    <div className="space-y-1">
+      <p className="text-meta text-fg-secondary">
+        {title}{visible !== text && '（隐藏排版字符已转义）'}
+      </p>
+      <pre dir="ltr" tabIndex={0} aria-label={title} className="max-h-60 overflow-auto whitespace-pre-wrap rounded-lg border border-edge bg-surface-sunken p-3 font-mono text-meta leading-relaxed text-fg focus-ring">
+        {visible}
+      </pre>
+    </div>
+  );
+}
+
+function ToolTransfer({ transfer }: { transfer: NonNullable<ReturnType<typeof toolTransferApproval>> }) {
+  const { requester, recipient, name, preview, argumentsJson } = transfer;
+  const sharing = preview !== undefined;
+  const inputNotice = recipient && toolSpec(name)?.pluginInputNotice;
+  return (
+    <>
+      <p className="text-body text-fg">
+        <bdi>{requester.pluginName}</bdi>
+        {sharing ? ' 申请接收「' : ' 申请调用「'}
+        <bdi>{recipient?.toolName ?? queryLabel(name)}</bdi>
+        {sharing ? '」的结果' : '」'}
+      </p>
+      <p className="text-meta leading-relaxed text-amber-300">
+        {sharing ? '工具已执行。拒绝分享会阻止以下文字交给申请方，已发生的操作和费用无法撤回。'
+          : '仅允许本次调用，可能产生费用。工具返回后，即使在自动模式下，分享结果仍需你确认。'}
+      </p>
+      {sharing && <ApprovalData title="将分享的完整文字" text={preview} />}
+      <div className="space-y-2">
+        <p className="text-meta text-fg-secondary">{sharing ? '接收结果的插件' : '申请方'}</p>
+        <PluginRecipient metadata={requester} />
+      </div>
+      <div className="space-y-2">
+        <p className="text-meta text-fg-secondary">
+          {sharing ? '结果来自' : '调用目标'} · {recipient ? '插件' : '内置工具'} <bdi>{name}</bdi>
+        </p>
+        {recipient && <PluginRecipient metadata={recipient} />}
+        {!sharing && inputNotice && <p className="text-meta text-fg">{inputNotice}</p>}
+      </div>
+      <ApprovalData title="本次工具参数" text={argumentsJson} />
+    </>
+  );
+}
+
+function ToolChain({ chain }: { chain: NonNullable<ReturnType<typeof toolChainApproval>> }) {
+  const { before, name, recipients, content } = chain;
+  return (
+    <>
+      <p className="text-body text-fg">
+        {queryLabel(name)} · {before ? '执行前分享参数' : '执行后分享结果'}
+      </p>
+      <p className="text-meta leading-relaxed text-amber-300">
+        {before ? '插件可按以下顺序调整查询参数。拒绝后不会执行本次查询。'
+          : '插件可按以下顺序处理结果。拒绝后保留原结果，跳过插件处理。'}
+        {recipients.length > 1 && '每一步都能看到上一步处理后的内容。'}
+      </p>
+      <ApprovalData title={before ? '将分享的参数' : '将分享的完整文字'} text={content} />
+      <ol className="space-y-3">
+        {recipients.map((snapshot, index) => (
+          <li key={snapshot.pluginId} className="space-y-1">
+            <p className="text-meta text-fg-secondary">第 {index + 1} 步 · 共 {recipients.length} 步</p>
+            <PluginRecipient metadata={snapshot} />
+          </li>
+        ))}
+      </ol>
+    </>
+  );
+}
+
 /** 输入拒绝理由时无需重复处理长参数和路由列表。 */
 export const PluginApproval = memo(function PluginApproval({
   toolCall, localLabel,
@@ -217,6 +238,20 @@ export const PluginApproval = memo(function PluginApproval({
         <ApprovalToolName name={toolCall.name} metadata={metadata} />
       </div>
     );
+    const transfer = toolTransferApproval(toolCall);
+    const chain = toolChainApproval(toolCall);
+    if (transfer !== undefined || chain !== undefined) {
+      return (
+        <div className="min-w-0 space-y-3 [overflow-wrap:anywhere]">
+          {heading}
+          {transfer ? <ToolTransfer transfer={transfer} /> : chain ? <ToolChain chain={chain} /> : (
+            <p role="alert" className="text-meta text-amber-300">
+              无法核实工具、数据或接收方，请拒绝本次申请。
+            </p>
+          )}
+        </div>
+      );
+    }
     if (metadata.action === 'routeModel') {
       return <div className="min-w-0 space-y-2 [overflow-wrap:anywhere]">
         {heading}

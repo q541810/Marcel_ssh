@@ -5,30 +5,39 @@ import type { PluginControls } from '@/components/settings/PluginDialog';
 import { PluginAccessSummary } from '@/components/settings/PluginModelDisclosure';
 import { HookLabel, ProviderDisclosure } from '@/components/settings/PluginPermissions';
 import {
-  builtinProviderLabel, canProvide, engineTextAccess, hasTaskEngine, hookPermission, pluginAccountIssue,
+  builtinProviderLabel, canProvide, engineTextAccess, hasTaskEngine, pluginAccountIssue,
   profileHookLabels, providerLabels, providerPermission, toolPermission, toolProviderLabels,
   type InstalledPlugin,
 } from '@/lib/localPlugins';
 import { modelFullLabel } from '@/lib/llmRegistry';
 import { exchangeAccess } from '@/lib/pluginExchange';
+import { grantedHook, grantedServices, queryLabel } from '@/lib/pluginServiceGrants';
 import {
   canParticipate, profileHandlers, profileIssue, profileKinds, profileModelIssue, saveProfile,
   type ProfileCatalog, type ProfileChange, type ProfileDraft,
 } from '@/lib/pluginProfiles';
 
-function describePlugin({ manifest, grants }: InstalledPlugin) {
+function describePlugin(plugin: InstalledPlugin) {
+  const { manifest, grants } = plugin;
   const spec = manifest.services;
   const tools = spec?.tools?.filter((tool) => grants.includes(toolPermission(tool))).length;
-  const enabled = spec?.hooks?.filter((hook) => grants.includes(hookPermission(hook))) ?? [];
+  const enabled = spec?.hooks?.filter((hook) => grantedHook(plugin, hook)) ?? [];
+  const services = [...grantedServices(plugin).values()];
+  const calls = services.filter(({ kind }) => kind === 'call').length;
   const hooks = enabled.filter(({ event }) => !(event in profileHookLabels)).length;
   const access = exchangeAccess(spec, grants);
   const textLabels = hasTaskEngine(manifest, grants)
     ? [...engineTextAccess].flatMap(([key, [label]]) => grants.includes(key) ? [label] : []) : [];
   return [
     tools && tools + ' 项工具', hooks && hooks + ' 类自动处理',
-    ...enabled.flatMap(({ event }) => event in profileHookLabels
+    ...enabled.flatMap(({ event }) => event === 'toolChain'
+      ? [profileHookLabels.toolChain + '（' + spec?.chainTools?.map(queryLabel).join('、') + '）']
+      : event in profileHookLabels
       ? [profileHookLabels[event as keyof typeof profileHookLabels]] : []),
     ...textLabels,
+    calls && '可申请调用 ' + calls + ' 项工具',
+    services.some(({ kind }) => kind === 'share') && '共享状态',
+    services.some(({ kind }) => kind === 'read') && '读取共享状态',
     access.point && '开放扩展点', access.respond && '响应扩展点',
     access.any && !access.point && !access.respond && '插件协作',
     ...spec?.providers?.filter(({ kind }) => profileKinds.includes(kind) && grants.includes(providerPermission(kind)))
@@ -42,14 +51,14 @@ function PluginDetail({ plugin }: { plugin: InstalledPlugin }) {
     <details className="mb-1 px-2 pb-2 text-meta text-fg-secondary">
       <summary className="focus-ring cursor-pointer py-1">查看版本和访问范围</summary>
       <p><bdi>{plugin.manifest.id}</bdi> · {plugin.manifest.version}</p>
-      <PluginAccessSummary plugin={plugin} />
+      <PluginAccessSummary plugin={plugin} tools />
       {issue && <p className="text-amber-500">{issue}</p>}
     </details>
   );
 }
 
-function ProcessingOrder({ active }: { active: InstalledPlugin[] }) {
-  const { chains, controllers } = profileHandlers(active);
+function ProcessingOrder({ active, providers }: { active: InstalledPlugin[]; providers: ProfileDraft['providers'] }) {
+  const { chains, controllers, toolChains, skippedTools } = profileHandlers(active, providers);
   const showIds = new Set(active.map((p) => p.manifest.name)).size < active.length;
   const names = (plugins: InstalledPlugin[], divider: string) => plugins.map(({ manifest }, index) => (
     <span key={manifest.id}>
@@ -71,6 +80,12 @@ function ProcessingOrder({ active }: { active: InstalledPlugin[] }) {
           {event === 'toolPlan' && '（都收到原始参数。若多个插件同时要求改写，本次调用会停止）'}
         </p>
       ))}
+      {toolChains.map(([tool, chain]) => (
+        <p key={tool}>{queryLabel(tool)} · {names(chain, ' → ')}</p>
+      ))}
+      {!!skippedTools.length && (
+        <p>已选插件接管{skippedTools.map(queryLabel).join('、')}，这些查询会跳过「{profileHookLabels.toolChain}」。</p>
+      )}
       {!!controllers.length && engines.length < 2 && (
         <p className="text-amber-500">{names(controllers, '、')}可通过多个入口决定下一步。同一步若提出多个决定，任务会停止。调整顺序无法解决。</p>
       )}
@@ -272,7 +287,7 @@ export function PluginProfilesEditor({
         {!current.length && <p className="mt-2 rounded-lg bg-fill-soft p-3 text-meta text-fg-secondary">
           暂无可用的 Agent 插件。可到设置里的「本机插件」安装并授权。
         </p>}
-        {!!active.length && <ProcessingOrder active={active} />}
+        {!!active.length && <ProcessingOrder active={active} providers={draft.providers} />}
         {active.length > 1 && <p aria-live="polite" className="sr-only">
           处理顺序 · {active.map((p) => p.manifest.name).join('、')}
         </p>}

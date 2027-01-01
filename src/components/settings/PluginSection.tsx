@@ -14,7 +14,6 @@ import {
   canProvide,
   choosePlugin,
   grantedImporters,
-  hookPermission,
   inspectPlugin,
   isModelPluginEnabled,
   listSettingsPlugins,
@@ -30,6 +29,7 @@ import {
   type InstalledPlugin,
   type ServiceState,
 } from '@/lib/localPlugins';
+import { grantedHook, grantedServices } from '@/lib/pluginServiceGrants';
 import { getSettingsPage } from '@/lib/settingsCatalog';
 import { modelPluginOptions } from '@/lib/useModelPlugins';
 import { MobileSettingRow } from '@/mobile/settings/MobileSettingRow';
@@ -285,8 +285,12 @@ export function PluginSection({ desktop = false, active = true, keepAlive = fals
         const ui = [...pluginUiPermissions(manifest, platform)].filter(([, item]) => item.supported);
         const uiCount = ready ? ui.filter(([id]) => plugin.grants.includes(id)).length : 0;
         const toolCount = authorized ? tools?.filter((item) => plugin.grants.includes(toolPermission(item))).length : 0;
-        const hookCount = authorized ? hooks?.filter((item) => plugin.grants.includes(hookPermission(item))).length : 0;
-        const profileCount = authorized ? profileHooks?.filter((item) => plugin.grants.includes(hookPermission(item))).length : 0;
+        const hookCount = authorized ? hooks?.filter((item) => grantedHook(plugin, item)).length : 0;
+        const profileCount = authorized ? profileHooks?.filter((item) => grantedHook(plugin, item)).length : 0;
+        const services = authorized ? [...grantedServices(plugin).values()] : [];
+        const callCount = services.filter(({ kind }) => kind === 'call').length;
+        const stores = manifest.services?.stores;
+        const imports = manifest.services?.storeImports;
         const requestCount = authorized ? requests?.filter((item) => plugin.grants.includes(servicePermission(item))).length : 0;
         const automationCount = authorized ? automations?.filter((item) => plugin.grants.includes(automationPermission(item))).length : 0;
         return (
@@ -343,6 +347,21 @@ export function PluginSection({ desktop = false, active = true, keepAlive = fals
                 <p className="mt-1 text-meta text-fg-secondary">
                   主动申请 · 已授权 {requestCount}/{requests.length}
                   {!!requestCount && '，每次操作前仍需确认。'}
+                </p>
+              )}
+              {!!manifest.services?.callTools?.length && (
+                <p className="mt-1 text-meta text-fg-secondary">
+                  申请调用工具 · 已授权 {callCount}/{manifest.services.callTools.length}
+                  {!!callCount && '，执行和分享结果分开确认。'}
+                </p>
+              )}
+              {(!!stores?.length || !!imports?.length) && (
+                <p className="mt-1 text-meta text-fg-secondary">
+                  插件状态 · {[
+                    stores?.length && '读写 ' + services.filter(({ kind }) => kind === 'store').length + '/' + stores.length,
+                    stores?.some((s) => s.share) && '共享 ' + services.filter(({ kind }) => kind === 'share').length,
+                    imports?.length && '读取共享 ' + services.filter(({ kind }) => kind === 'read').length + '/' + imports.length,
+                  ].filter(Boolean).join(' · ')}
                 </p>
               )}
               {!!automations?.length && (
@@ -470,6 +489,7 @@ export function PluginSection({ desktop = false, active = true, keepAlive = fals
             keywords={['本机插件', 'WASM', 'WebAssembly', 'plugin', '授权', '回退', '试运行', '模型插件', '模型密钥', '插件设置', '插件账号', '界面扩展', '插件页面', 'OAuth',
               'Agent 工具', '服务提供方', '替换内置工具', '全部恢复默认', '生图', '自动运行', 'Hooks', '插件协作', '插件依赖', '订阅事件', '应用操作',
               '插件组合', ...Object.values(profileHookLabels), '扩展点', '本机自动化', '定时任务', '查询额度',
+              '申请调用工具', '共享状态', '插件状态',
               '长任务', '任务与诊断', '运行诊断', '运行记录', '峰值内存', '本机能力', '热重载', 'JavaScript',
               '动态能力', '刷新能力', '清除动态能力', '兼容导入', '转换插件', ...Object.values(providerLabels)]}
             density="compact"

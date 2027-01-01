@@ -101,7 +101,7 @@ it.each(['桌面', '手机'])('%s续跑前展示原因和额外费用，不用�
   expect(document.body.textContent).toContain('无法核实');
 });
 
-it.each(['routeModel', 'tool', 'subtask', 'resume', 'continueTask'])('收起审批时按能否看到目标决定快捷批准 %s', action => {
+it.each(['routeModel', 'tool', 'subtask', 'resume', 'continueTask', 'toolInvoke', 'toolShare', 'toolChain', 'unknown'])('收起审批时按能否看到目标决定快捷批准 %s', action => {
   act(() => root.render(
     <InteractionFloatingCapsule
       interaction={{

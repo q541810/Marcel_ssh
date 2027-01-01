@@ -4,6 +4,7 @@ import Button from '@/components/ui/Button';
 import { parseAppError } from '@/lib/errors';
 import { hasExchange } from '@/lib/pluginExchange';
 import { canParticipate } from '@/lib/pluginProfiles';
+import { filterServiceGrants, serviceGrants } from '@/lib/pluginServiceGrants';
 import { uiPermission } from '@/lib/pluginUi';
 import {
   activePluginAccount,
@@ -346,10 +347,13 @@ function PluginEditor({
   const missingRequiredUi = manifest.permissions.required.some((key) => !canGrant(key));
   const missingRequiredEngine = manifest.permissions.required.some((id) => engineTextAccess.has(id)) &&
     !hasTaskEngine(manifest, manifest.permissions.required);
-  const missingRequired = missingRequiredUi || missingRequiredEngine;
+  const services = serviceGrants(manifest, editing ? current.dynamicPermissions : undefined);
+  const { required } = manifest.permissions;
+  const missingRequiredServices = filterServiceGrants(services, required).length !== required.length;
+  const missingRequired = missingRequiredUi || missingRequiredEngine || missingRequiredServices;
   const chosen = rollback ? previousDraft : draft;
   const engine = hasTaskEngine(manifest, chosen);
-  const grants = chosen.filter((id) => canGrant(id) && (engine || !engineTextAccess.has(id)));
+  const grants = filterServiceGrants(services, chosen.filter((id) => canGrant(id) && (engine || !engineTextAccess.has(id))));
   // 原包保存权限会保留账号。已有凭据可发送到新的服务时，单独列出新增的接收方。
   const addedRoutes = current && hasAccounts ? grantedRoutes(manifest, grants)
     .filter((route) => route.useAccount && !current.grants.includes(routePermission(route))) : [];
@@ -662,6 +666,7 @@ function PluginEditor({
               {canConfigure && (
                 <PluginPermissions
                   manifest={manifest}
+                  services={services}
                   dynamicPermissions={editing ? current.dynamicPermissions : undefined}
                   grants={grants}
                   platform={platform}
@@ -682,6 +687,11 @@ function PluginEditor({
               {canConfigure && missingRequiredEngine && (
                 <p role="alert" className="text-meta text-red-500">
                   此版本要求任务引擎读取正文，却未将「接管任务流程」列为必需权限。请选择兼容的插件版本。
+                </p>
+              )}
+              {canConfigure && missingRequiredServices && (
+                <p role="alert" className="text-meta text-red-500">
+                  此版本缺少必需的工具或状态声明，或未将依赖项列为必需权限。请选择兼容的插件版本。
                 </p>
               )}
               {managing && keyPlugin && (

@@ -147,6 +147,7 @@ function Surface({ entry, context, parents, host, choiceTarget, node, page, acti
       ) : node && (
         <PluginView cacheKey={cacheKey} node={node} context={context} run={run} output={output} resultVersion={resultVersion} busy={busy}
           choices={choices} choicesStale={choicesRevision !== choices?.revision}
+          storeEntry={active && !conflict ? entry : undefined}
           channels={active && !conflict ? channels : undefined} pluginName={entry.pluginName}
           onReset={() => { controls.clear(); request.clear(); outputResult(''); }}
           resetPrivate={resetPrivate}

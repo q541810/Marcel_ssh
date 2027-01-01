@@ -1,8 +1,10 @@
 import { invoke } from '@tauri-apps/api/core';
 import { open } from '@tauri-apps/plugin-dialog';
 import { parseAppError } from './errors';
+import { subscribeTauriEvent, waitForTauriSubscription } from './tauriEvent';
 import { withForegroundKeepAlive } from './mobileBridge';
 import { isDialogCancelled } from './sftp-helpers';
+import callTools from './pluginCallTools.json';
 import {
   bindingUnavailable, hasExchange, subscribedPermission, type ExchangeBinding, type ExchangeServices,
 } from './pluginExchange';
@@ -66,11 +68,11 @@ export interface PluginTool {
 }
 
 export const toolProviderLabels = {
-  'tool.search_files': '搜索文件',
-  'tool.read_file': '读取文件',
-  'tool.list_directory': '列出目录',
-  'tool.system_info': '系统信息',
-  'tool.connection_info': '连接信息',
+  'tool.search_files': callTools.search_files.label,
+  'tool.read_file': callTools.read_file.label,
+  'tool.list_directory': callTools.list_directory.label,
+  'tool.system_info': callTools.system_info.label,
+  'tool.connection_info': callTools.connection_info.label,
 } as const;
 
 /** 这些服务可由对话组合单独选择。其余服务始终跟随本机设置。 */
@@ -130,6 +132,7 @@ export const profileHookLabels = {
   historyView: '编排历史轮次',
   contextAssembly: '组装模型上下文',
   toolRegistry: '编排可用工具',
+  toolChain: '按顺序处理查询工具',
 } as const;
 export type HookEvent = 'userMessage' | 'beforeModel' | 'beforeTool' | 'afterTool' | 'taskFinished' | 'conversationEnd'
   | keyof typeof profileHookLabels;
@@ -167,6 +170,13 @@ export interface PluginImporter {
   extensions: string[];
   archive: boolean;
   op: number;
+}
+
+export interface PluginStoreSpec {
+  id: string;
+  name: string;
+  persist?: boolean;
+  share?: boolean;
 }
 
 /** 预览和安装使用同一次选择的转换器，不能按名称重新查找。 */
@@ -208,6 +218,10 @@ export interface Services extends ExchangeServices {
   providers?: ServiceProvider[];
   hooks?: HookSpec[];
   hostOperations?: string[];
+  callTools?: string[];
+  chainTools?: string[];
+  stores?: PluginStoreSpec[];
+  storeImports?: string[];
   outputTools?: string[];
   shareOutput?: boolean;
 }
@@ -453,6 +467,20 @@ export const listPlugins = () => invoke<InstalledPlugin[]>('plugin_list');
 
 /** 常驻界面只需要授权后的入口。此处不取完整清单、账号、设置或密钥状态。 */
 export const listPluginUi = () => invoke<UiRegistration[]>('plugin_ui_list');
+
+export function readPluginStore(entry: UiRegistration, key: string) {
+  return invoke<{ key: string; version: string; exists: boolean; value: unknown }>('plugin_ui_store', {
+    id: entry.pluginId, revision: entry.revision, contributionId: entry.contribution.id, key,
+  });
+}
+
+export async function subscribePluginStores(listener: () => void) {
+  const event = 'plugin-stores-changed';
+  const stop = subscribeTauriEvent(event, () => listener());
+  if (await waitForTauriSubscription(event)) return stop;
+  stop();
+  throw new Error('插件状态监听未就绪');
+}
 
 type UiTarget = { id: string; revision: string };
 
