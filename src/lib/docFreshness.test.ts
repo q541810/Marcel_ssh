@@ -25,12 +25,32 @@ const DOCS = import.meta.glob(
 
 const STALE_PHRASES: { pattern: RegExp; current: string }[] = [
   {
+    pattern: /正文投影只在准备请求模型时执行|引擎不读取用户正文/,
+    current: '历史只在准备请求时临时投影。任务引擎可按独立授权读取已接收的输入和最终可见回复。',
+  },
+  {
+    pattern: /插件接口 2\.8\.0\*\*|本文开头列出的 2\.8 新接口|到 `\^2\.7` 范围都包含 2\.8\.0/,
+    current: '接口 2.9 新增本机转换导入、JavaScript 兼容接口、双向扩展点和对话组合控制。兼容范围还要核对实际声明。',
+  },
+  {
+    pattern: /^- 仅支持包内同层的静态导入|多个文件时，把全部 `\.js` 按文件名 ASCII 升序排列/m,
+    current: '启用 js.compat 可以导入包内子目录和 .mjs 模块。多文件摘要按完整的包内路径排序。',
+  },
+  {
+    pattern: /(?:^|。)订阅者的最终结果必须是空对象/m,
+    current: '普通事件的订阅者只返回空对象。双向扩展点需要双方单独授权，可以按声明返回数据。',
+  },
+  {
+    pattern: /调整对话布局时，可在 .*? 中用 `native` 摆放下列宿主控件/,
+    current: '原生控件也可用于消息正文和主工作区，主工作区可用 pane 嵌入面板。',
+  },
+  {
     pattern: /插件接口 2\.7\.0\*\*|本文开头列出的新增能力请填写 `\^2\.7`|路由不可改写地址、方法、请求头|结果只接受普通文本 `text` 和文件句柄列表/,
     current: '接口 2.8 可按声明填写路由参数和元数据头。工具可在授权范围内交付会话卡片或声明共享的公开正文。',
   },
   {
-    pattern: /同一事件按插件 ID 升序处理|按插件 ID 升序检查|按插件标识顺序处理|同一阶段按插件 ID|下文新增的七项控制事件要求|同一步的 `workflow` 和 `agentDriver` 合计也只能有一个非空决定/,
-    current: '插件组合可调整同一事件的处理顺序。workflow、agentDriver 和 agentTeam 不能在同一步提出多个决定。',
+    pattern: /同一事件按插件 ID 升序处理|按插件 ID 升序检查|按插件标识顺序处理|同一阶段按插件 ID|下文新增的七项控制事件要求|同一步的 `workflow` 和 `agentDriver` 合计也只能有一个非空决定|同一步的 `workflow`、`agentDriver` 和 `agentTeam` 合计只允许一个非空决定/,
+    current: '插件组合可调整同一事件的处理顺序。workflow、agentDriver、agentTeam 和 agentEngine 同一步只能有一个决定，选用的 agentEngine 须明确决定。',
   },
   {
     pattern: /只有消息、工具和文件位置支持按|只在 `agent\.message\.body`、`agent\.tool\.body` 的 `inline` 中|成功的 `render_html` 和有宿主附件的插件结果保留在折叠外/,
@@ -66,7 +86,7 @@ const STALE_PHRASES: { pattern: RegExp; current: string }[] = [
   },
   {
     pattern: /根目录只放两个文件|仍需提供合规的 `plugin\.wasm`/,
-    current: '纯界面插件只含 manifest.json，WASM 包另附 plugin.wasm，JavaScript 包另附 plugin.js 和使用的同层模块。',
+    current: '纯界面插件只含 manifest.json，WASM 包另附 plugin.wasm，JavaScript 包另附 plugin.js 和使用的包内模块。',
   },
   {
     pattern: /目前唯一可申请的额外权限|此入口尚未接入真实模型|模型渠道、长期记忆、SSH 工具和生图服务还没有向插件开放|插件接口 2\.[01234]\.0\*\*。应用版本|不能注入 HTML 或执行前端脚本|替换长期记忆、直接操作 SSH 和提供独立生图服务的接口尚未开放|现为 render_html 可视化图表|当前未提供账号登录、长期存储|列模型在本机完成，不验证账号或额度|模型插件只做协议转换/,
@@ -224,6 +244,15 @@ const STALE_PHRASES: { pattern: RegExp; current: string }[] = [
 ];
 
 describe('文档不过时：已知过期措辞不得再出现在描述当前事实的文档里', () => {
+  it('插件文档标出的当前接口与宿主实际版本一致', () => {
+    const sources = import.meta.glob('/src-tauri/src/plugins/package/mod.rs', {
+      query: '?raw', import: 'default', eager: true,
+    }) as Record<string, string>;
+    const api = Object.values(sources)[0]?.match(/pub const API_VERSION: &str = "([^"]+)"/)?.[1];
+    expect(api).toBeDefined();
+    expect(DOCS['/docs/plugin-api.md'].match(/插件接口 (\d+\.\d+\.\d+)/)?.[1]).toBe(api);
+  });
+
   it('至少读到了 docs 与 README（glob 没坏）', () => {
     const tracked = Object.keys(DOCS).filter((f) => f.startsWith('/docs/') || f === '/README.md');
     expect(tracked.length, 'glob 没读到 docs/ 与 README.md').toBeGreaterThan(0);
