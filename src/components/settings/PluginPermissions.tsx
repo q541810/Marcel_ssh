@@ -5,6 +5,7 @@ import {
   type ExchangeDeclaration, type EventDispatch,
 } from '@/lib/pluginExchange';
 import { CATALOG_PUBLISH } from '@/lib/pluginCatalog';
+import { NETWORK_REQUEST } from '@/lib/pluginResources';
 import { routeCanSend, routeMayWrite } from '@/lib/pluginNetwork';
 import { serviceLabels, type ServiceOperation } from '@/lib/pluginServices';
 import { filterServiceGrants, serviceGrants } from '@/lib/pluginServiceGrants';
@@ -17,6 +18,7 @@ import {
   AGENT_ENGINE_PERMISSION,
   automationLabels,
   automationPermission,
+  CODE_EXECUTE,
   engineTextAccess,
   FILES_READ,
   FILES_SHARE,
@@ -27,6 +29,7 @@ import {
   importerPermission,
   jobPermission,
   jobWaitDescription,
+  MODEL_NETWORK_ROUTE,
   MODEL_PROVIDER_PERMISSION,
   OUTPUT_SHARE,
   profileHookLabels,
@@ -36,6 +39,7 @@ import {
   servicePermission,
   STORAGE_LOCAL,
   supportsPluginFiles,
+  supportsPluginResource,
   toolProviderLabels,
   toolPermission,
   type HookEvent,
@@ -166,10 +170,14 @@ function exchangePermission(manifest: PluginManifest, id: string) {
   const required = services.requires?.find((item) => 'require:' + item.id === id);
   if (required) return info(required, '调用能力', '你选择提供方后，本插件可将输入交给对方处理。');
   const sent = services.publishes?.find((item) => publishedPermission(item) === id);
+  if (sent?.dispatch === 'around') return info(sent, '开放扩展点',
+    '本插件可对你已选择的原服务发起环绕调用。处理方须另行授权并选择本插件作为发起方。');
   if (sent) return sent.dispatch
     ? info(sent, '开放扩展点', '本插件可把输入发给已连接的处理方，并收到处理结果。')
     : info(sent, '发布事件', '本插件可自动把事件内容交给你选择的订阅插件。');
   const received = services.subscribes?.find((item) => subscribedPermission(item) === id);
+  if (received?.dispatch === 'around') return info(received, '响应扩展点',
+    '你选择发起方后，本插件可自动参与对方发起的环绕调用。');
   if (received) return received.dispatch
     ? info(received, '响应扩展点', '本插件可自动处理你选定的发起方传来的输入，结果会交回发起方。')
     : info(received, '订阅事件', '你选择事件来源后，本插件可自动收到事件内容并运行。');
@@ -183,6 +191,31 @@ function permissionInfo(manifest: PluginManifest, id: string) {
   }
   const { services } = manifest;
   if (!services) return null;
+  if (id === CODE_EXECUTE && supportsPluginResource(manifest, id)) return {
+    label: '运行外部 JavaScript 代码',
+    detail: (
+      <p className="text-meta text-fg-secondary">
+        插件可在 QuickJS 中运行自行提供的外部代码，并决定向它开放哪些数据和接口。外部代码不会自动继承权限，可用资源不超过本插件获准的范围。
+      </p>
+    ),
+  };
+  if (id === NETWORK_REQUEST && supportsPluginResource(manifest, id)) {
+    const models = services.modelProviders?.filter(({ route }) => route === MODEL_NETWORK_ROUTE);
+    return {
+      label: '申请按需联网',
+      detail: (
+        <div className="space-y-1 text-meta text-fg-secondary">
+          <p>只允许申请，不代表已获准联网。首次访问时按来源（协议、主机和端口）和请求方法询问。可拒绝、仅允许一次或允许到应用进程退出。后者适用于同一来源和方法下的所有路径。</p>
+          <p>获准后可发送输入和设置，也可能更改服务端数据。请求不会自动携带插件账号或渠道密钥。</p>
+          {!!models?.length && (
+            <p>以下模型渠道没有固定地址。插件决定请求目标和方法，获准后可发送对话和工具信息：
+              {models.map((model) => <bdi key={model.id}>「{model.name}（{model.id}）」</bdi>)}
+            </p>
+          )}
+        </div>
+      ),
+    };
+  }
   const engine = engineTextAccess.get(id);
   if (engine) {
     const { required, optional } = manifest.permissions;
@@ -240,7 +273,13 @@ function permissionInfo(manifest: PluginManifest, id: string) {
   if (id === MODEL_PROVIDER_PERMISSION && (services.modelProviders?.length || services.catalog?.models)) {
     return {
       label: '提供模型服务',
-      detail: <p className="text-meta text-fg-secondary">选用后插件可读取和转换模型请求与响应，包括对话内容和工具信息。请逐项确认下方的模型服务地址。</p>,
+      detail: (
+        <p className="text-meta text-fg-secondary">
+          选用后插件可读取和转换模型请求与响应，包括对话内容和工具信息。
+          {(services.catalog?.models || services.modelProviders?.some(({ route }) => route !== MODEL_NETWORK_ROUTE)) &&
+            '请逐项确认下方的模型服务地址。'}
+        </p>
+      ),
     };
   }
   const exchange = exchangePermission(manifest, id);
@@ -468,7 +507,7 @@ export function PluginPermissions({
             'userMessage', 'beforeModel', 'conversationEnd', 'historyText', 'historyView', 'requestTransform', 'replyTransform', 'replyStream',
           ].includes(event)) &&
             '消息正文可能包含你粘贴的敏感信息。'}
-          {!!manifest.services.routes.length && '事件内容可能发送给已授权的服务。'}
+          {(!!manifest.services.routes.length || supportsPluginResource(manifest, NETWORK_REQUEST)) && '事件内容可能发送给已授权的服务。'}
         </p>
       )}
       {!!manifest.services?.tools?.length && (!catalogOnly || optional.some((id) => id.startsWith('tool:'))) && (

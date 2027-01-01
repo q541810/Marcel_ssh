@@ -101,6 +101,20 @@ const animation = {
   page: ['animate-fadeIn motion-reduce:animate-none', 'animate-fadeOut'],
 };
 
+const unavailable = '[hidden],[inert],[aria-hidden="true"]';
+
+function tabStops(panel: HTMLElement) {
+  return [...panel.querySelectorAll<HTMLElement>(
+    'button:enabled,input:enabled,textarea:enabled,iframe,[tabindex="0"]:not([data-focus-end])',
+  )].filter((node) => !node.closest(unavailable));
+}
+
+// 联网申请是宿主的独立入口；不能把后台插件或其他内联控件带进模态循环。
+function resourceEntry() {
+  const entry = document.querySelector<HTMLButtonElement>('button[data-plugin-resource-entry]:enabled');
+  return entry?.closest(unavailable) ? null : entry;
+}
+
 export default function DesktopPluginShell({
   title, pluginName, presentation, front = true, onActivate, onClosing, onClose, children,
 }: PluginShellProps) {
@@ -133,20 +147,32 @@ export default function DesktopPluginShell({
     }
   }, [front, pane]);
 
+  // 入口在面板外，只有前台模态窗口接回它的 Tab，不干预独立请求的浏览顺序。
+  useLayoutEffect(() => {
+    const panel = pane.current;
+    if (!modal || !front || !panel) return;
+    function returnToPanel(event: globalThis.KeyboardEvent) {
+      if (event.key !== 'Tab' || event.defaultPrevented || event.target !== resourceEntry()) return;
+      const nodes = tabStops(panel!);
+      event.preventDefault();
+      (event.shiftKey ? nodes[nodes.length - 1] : nodes[0])?.focus();
+    }
+    document.addEventListener('keydown', returnToPanel);
+    return () => document.removeEventListener('keydown', returnToPanel);
+  }, [front, modal, pane]);
+
   const keyDown = (event: KeyboardEvent<HTMLDivElement>) => {
     // 保留本地输入和下拉框行为，别触发背景审批或设置搜索。Esc 交给共享弹层栈。
     event.stopPropagation();
     if (event.key === 'Escape') handleEscapeLayer(event.nativeEvent);
-    if (!modal || event.key !== 'Tab' || event.defaultPrevented) return;
-    const nodes = [...event.currentTarget.querySelectorAll<HTMLElement>(
-      'button:enabled,input:enabled,textarea:enabled,iframe,[tabindex="0"]:not([data-focus-end])',
-    )].filter((node) => !node.closest('[hidden],[inert],[aria-hidden="true"]'));
+    if (!modal || !front || event.key !== 'Tab' || event.defaultPrevented) return;
+    const nodes = tabStops(event.currentTarget);
     if (event.shiftKey && (event.target === nodes[0] || event.target === event.currentTarget)) {
       event.preventDefault();
-      nodes[nodes.length - 1]?.focus();
+      (resourceEntry() ?? nodes[nodes.length - 1])?.focus();
     } else if (!event.shiftKey && event.target === nodes[nodes.length - 1]) {
       event.preventDefault();
-      nodes[0]?.focus();
+      (resourceEntry() ?? nodes[0])?.focus();
     }
   };
 
@@ -224,7 +250,8 @@ export default function DesktopPluginShell({
           {children}
         </div>
         {/* iframe 内的 Tab 不会冒泡到父文档，跳出文档时在此接回。 */}
-        {modal && <span tabIndex={0} data-focus-end className="sr-only" onFocus={() => close.current?.focus()} />}
+        {modal && <span tabIndex={0} data-focus-end className="sr-only"
+          onFocus={() => ((front && resourceEntry()) || close.current)?.focus()} />}
       </div>
     </div>,
     document.body,

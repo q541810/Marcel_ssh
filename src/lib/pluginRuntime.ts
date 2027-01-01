@@ -21,7 +21,9 @@ export function runtimeLabel(runtime: string) {
 }
 
 export function runtimeFeatureLabel(key: string) {
-  return key === 'js.compat' ? 'JavaScript 兼容接口（js.compat）' : key;
+  if (key === 'js.compat') return 'JavaScript 兼容接口（js.compat）';
+  if (key === 'js.external') return 'JavaScript 外部代码（js.external）';
+  return key;
 }
 
 export interface PluginDiagnostics {
@@ -33,6 +35,19 @@ export interface PluginDiagnostics {
     platform: string;
     runtimes: string[];
     runtimeFeatures?: string[];
+    externalCode?: { entry: string; engine: string; feature: string; requiredPermission: string; inheritsGrants: boolean };
+    modules?: { step: string; scope: string; services: string; events: string };
+    eventDispatch?: string[];
+    around?: {
+      step: string; servicePermission: string; publisherPermission: string; responderPermission: string;
+      before: string; after: string; shortCircuit: boolean;
+    };
+    resources?: {
+      network?: {
+        step: string; permission: string; approvalBy: string[]; duration: string[]; useAccount: boolean;
+        modelRoute: string; modelRequires: string[];
+      };
+    };
     permissions: string[];
     providers: string[];
     hooks: string[];

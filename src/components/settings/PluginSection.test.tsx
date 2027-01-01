@@ -1676,6 +1676,29 @@ describe('本机插件设置', () => {
     expect(keyField()).toBeNull();
   });
 
+  it.each([false, true])('按需模型可选不等于已获准发往任何地址（手机 %s）', async (mobile) => {
+    const multi = multiModelPlugin();
+    multi.manifest.modelProvider = null;
+    multi.manifest.services!.modelProviders![0].route = '$network';
+    multi.manifest.services!.resources = ['network'];
+    multi.manifest.permissions.required.push('network.request');
+    multi.grants.push('network.request');
+    const { mockIPC } = await import('@tauri-apps/api/mocks');
+    vi.stubGlobal('__TAURI_INTERNALS__', {});
+    vi.stubGlobal('__TAURI_EVENT_PLUGIN_INTERNALS__', {});
+    mockIPC(ipc, { shouldMockEvents: true });
+    ipc.mockResolvedValueOnce([multi]).mockResolvedValueOnce([]);
+    await render({ mobile });
+    expect(ipc.mock.calls).toEqual([
+      ['plugin_list'],
+      ['plugin_resource_grants', { id: multi.manifest.id, revision: multi.revision }],
+    ]);
+    expect(host.textContent).toContain('当前没有临时授权');
+    expect(host.textContent).toContain('模型供应商 · 可选 2/3');
+    expect(host.textContent).toContain('目标地址和请求方法须另行确认');
+    expect(host.textContent).not.toContain('模型供应商 · 已授权');
+  });
+
   it.each([false, true])('只有额外供应商时也能查看每个模型地址及授权，管理页指引添加渠道（手机 %s）', async (mobile) => {
     const multi = multiModelPlugin();
     multi.manifest.modelProvider = null;

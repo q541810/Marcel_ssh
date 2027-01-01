@@ -120,6 +120,37 @@ async function click(text: string) {
 }
 
 describe.each([false, true])('本机插件任务与诊断（手机 %s）', (mobile) => {
+  it('2.14 按宿主报告展示协作查询、外部代码和按需联网，旧目录不补造能力', async () => {
+    const older = report.catalog;
+    report.catalog = {
+      ...older, platform: mobile ? 'android' : 'windows', apiVersion: '2.14.0', runtimeFeatures: ['js.compat', 'js.external'],
+      externalCode: { entry: 'host.module', engine: 'QuickJS', feature: 'js.external', requiredPermission: 'code.execute', inheritsGrants: false },
+      modules: { step: 'modules', scope: 'granted', services: 'version', events: 'listeners' },
+      eventDispatch: ['collect', 'first', 'around'],
+      around: {
+        step: 'wrap', servicePermission: 'require:<id>', publisherPermission: 'point:<id>', responderPermission: 'respond:<id>',
+        before: 'ascendingPluginId', after: 'reverse', shortCircuit: true,
+      },
+      resources: { network: {
+        step: 'network', permission: 'network.request', approvalBy: ['origin', 'method'], duration: ['once', 'session'],
+        useAccount: false, modelRoute: '$network', modelRequires: ['model.provider', 'network.request'],
+      } },
+    };
+    await render(mobile);
+    await click('任务与诊断');
+    expect(body()).toContain('JavaScript 外部代码（js.external）');
+    expect(body()).toContain('host.module · QuickJS · 必需权限 code.execute');
+    expect(body()).toContain('仅返回本次获准且可用的服务版本和事件监听数');
+    expect(body()).toContain('collect、first、around');
+    expect(body()).toContain('wrap · 原服务 require:<id> · 发起方 point:<id> · 处理方 respond:<id>');
+    expect(body()).toContain('network.request 只允许申请');
+    expect(body()).toContain('$network · 必需权限 model.provider、network.request');
+    report.catalog = older;
+    await click('刷新诊断');
+    expect(body()).not.toMatch(/js\.external|host\.module|协作查询|环绕调用|按需联网|\$network/);
+    expect(calls('plugin_run')).toEqual([]);
+  });
+
   it('区分托管路由标识与网络权限，旧目录不展示托管能力', async () => {
     report.catalog.jobs.service = {
       start: ['auto', 'onDemand', 'manual'], restore: true, background: true,

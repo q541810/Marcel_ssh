@@ -1,4 +1,5 @@
-import { useCallback, useState, useEffect } from 'react';
+import { useCallback } from 'react';
+import { useInteractionMinimized } from '@/hooks/useInteractionMinimized';
 import { taskOriginSessionId } from '@/lib/taskCenterLabels';
 import { requestOpenAgentPanel } from '@/lib/agentPanelNav';
 import { isLocalSessionId } from '@/lib/toolCatalog';
@@ -29,13 +30,7 @@ export default function GlobalInteractionOverlay() {
 
   const activeConversationId = useConversationStore((s) => s.activeConversationId);
 
-  // 用户是否主动最小化了当前交互
-  const [minimized, setMinimized] = useState(false);
-
-  // 当交互变化（新请求到达）时，默认展开弹窗
-  useEffect(() => {
-    setMinimized(false);
-  }, [current?.interactionId]);
+  const [minimized, setMinimized] = useInteractionMinimized(current?.interactionId);
 
   // 「当前就在这条上下文里」：远端交互比会话 + 对话两项；本机交互没有会话可比
   // （哨兵永远不等于 activeSessionId），只比对话 —— 否则用户明明正看着那条子
@@ -63,7 +58,7 @@ export default function GlobalInteractionOverlay() {
     const origin = e ? { x: e.clientX, y: e.clientY } : undefined;
     flyToInteractionCapsule(origin);
     setMinimized(true);
-  }, [current, activeSessionId, activeConversationId, setActiveSession]);
+  }, [current, activeSessionId, activeConversationId, setActiveSession, setMinimized]);
 
   /**
    * 收起当前交互：飞到右下角浮动药丸，**不作答**。
@@ -76,7 +71,7 @@ export default function GlobalInteractionOverlay() {
     const origin = e ? { x: e.clientX, y: e.clientY } : undefined;
     flyToInteractionCapsule(origin);
     setMinimized(true);
-  }, []);
+  }, [setMinimized]);
 
   if (!current) return null;
 

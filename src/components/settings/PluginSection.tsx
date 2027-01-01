@@ -6,6 +6,7 @@ import { PluginSlot } from '@/components/plugins/PluginSlot';
 import Button from '@/components/ui/Button';
 import { getErrorMessage } from '@/lib/errors';
 import { CATALOG_PUBLISH } from '@/lib/pluginCatalog';
+import { NETWORK_REQUEST } from '@/lib/pluginResources';
 import { pluginPlatform } from '@/lib/pluginUi';
 import {
   activePluginAccount,
@@ -18,6 +19,7 @@ import {
   isModelPluginEnabled,
   listSettingsPlugins,
   MODEL_KEY_UNAVAILABLE,
+  MODEL_NETWORK_ROUTE,
   pluginAccountIssue,
   pluginUiServiceState,
   profileHookLabels,
@@ -38,6 +40,7 @@ import { PluginDialog, type PluginControls, type PluginView } from './PluginDial
 import { PluginExchangePicker } from './PluginExchangePicker';
 import { PluginProviderPicker } from './PluginProviderPicker';
 import { PluginLayoutPreference } from './PluginLayoutPreference';
+import { PluginResourceGrants } from './PluginResourceGrants';
 import { pluginUiPermissions } from './pluginUiPermissions';
 import { usePluginExchange } from './usePluginExchange';
 import { usePluginRequest } from './usePluginRequest';
@@ -277,6 +280,7 @@ export function PluginSection({ desktop = false, active = true, keepAlive = fals
         const providers = manifest.services?.providers;
         const grantedProviders = providers?.filter(({ kind }) => canProvide(plugin, kind)) ?? [];
         const modelCount = (manifest.services?.modelProviders?.length ?? 0) + Number(!!manifest.modelProvider);
+        const onDemand = manifest.services?.modelProviders?.some(({ route }) => route === MODEL_NETWORK_ROUTE);
         const availableModels = modelCount ? modelOptions.filter(({ pluginId }) => pluginId === manifest.id).length : 0;
         const ready = enabled && !problem && !plugin.needsRegrant;
         const formats = grantedImporters(plugin);
@@ -385,8 +389,9 @@ export function PluginSection({ desktop = false, active = true, keepAlive = fals
               ) : null}
               {!!manifest.services?.modelProviders?.length && (
                 <p className="mt-1 text-meta text-fg-secondary">
-                  模型供应商 · 已授权 {availableModels}/{modelCount}
+                  模型供应商 · {onDemand ? '可选' : '已授权'} {availableModels}/{modelCount}
                   {ready && availableModels < modelCount && '，可在「管理」中授权所需的服务。'}
+                  {onDemand && ' 按需渠道的目标地址和请求方法须另行确认。'}
                 </p>
               )}
               {availableModels > 0 && (
@@ -453,6 +458,14 @@ export function PluginSection({ desktop = false, active = true, keepAlive = fals
                 {plugin.needsRegrant ? '重新授权' : !enabled && !problem ? '启用与管理' : '管理'}
               </Button>
             </div>
+            {active && !loading && ready && plugin.grants.includes(NETWORK_REQUEST) && (
+              <PluginResourceGrants
+                key={JSON.stringify([plugin.revision, plugin.services?.activeAccount])}
+                id={manifest.id}
+                revision={plugin.revision}
+                disabled={locked}
+              />
+            )}
             <PluginExchangePicker
               platform={platform}
               plugin={plugin}
@@ -490,7 +503,7 @@ export function PluginSection({ desktop = false, active = true, keepAlive = fals
             keywords={['本机插件', 'WASM', 'WebAssembly', 'plugin', '授权', '回退', '试运行', '模型插件', '模型密钥', '插件设置', '插件账号', '界面扩展', '插件页面', 'OAuth',
               'Agent 工具', '服务提供方', '替换内置工具', '全部恢复默认', '生图', '自动运行', 'Hooks', '插件协作', '插件依赖', '订阅事件', '应用操作',
               '插件组合', ...Object.values(profileHookLabels), '扩展点', '本机自动化', '定时任务', '查询额度',
-              '申请调用工具', '共享状态', '插件状态',
+              '申请调用工具', '共享状态', '插件状态', '申请联网', '联网授权', '撤销联网授权',
               '长任务', '任务与诊断', '运行诊断', '运行记录', '峰值内存', '本机能力', '热重载', 'JavaScript',
               '动态能力', '刷新能力', '清除动态能力', '兼容导入', '转换插件', ...Object.values(providerLabels)]}
             density="compact"

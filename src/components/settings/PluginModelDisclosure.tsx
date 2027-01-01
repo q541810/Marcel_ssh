@@ -1,5 +1,6 @@
 import {
   activePluginAccount,
+  CODE_EXECUTE,
   FILES_READ,
   FILES_SHARE,
   FILES_WRITE,
@@ -11,6 +12,7 @@ import {
 } from '@/lib/localPlugins';
 import { exchangeAccess, hasExchange } from '@/lib/pluginExchange';
 import { grantedServices } from '@/lib/pluginServiceGrants';
+import { NETWORK_REQUEST } from '@/lib/pluginResources';
 import { modelProviderTarget, type ModelTarget } from '@/lib/useModelPlugins';
 import { PluginQueryDisclosure } from '@/components/plugins/PluginQueryDisclosure';
 
@@ -40,13 +42,19 @@ export function PluginModelChanges({ previous, next }: { previous: PluginManifes
   return [undefined, ...ids].map((id) => {
     const before = modelProviderTarget(previous, id);
     const after = modelProviderTarget(next, id);
-    if (!before || (before.endpoint === after?.endpoint && before.auth === after.auth)) return null;
+    if (!before || (after && before.endpoint === after.endpoint && before.auth === after.auth)) return null;
     const name = previous.services?.modelProviders?.find((provider) => provider.id === id)?.name;
     const subject = id ? <>模型供应商「<bdi>{name}</bdi>」<bdi>（{id}）</bdi></>
       : next.services?.modelProviders?.length ? '默认模型服务' : '模型服务';
+    if (before.onDemand) {
+      return <p key={id}>{!after ? <>此版本不再提供{subject}。</> : <>
+        {subject}将从按需联网改为固定地址，请核对下方地址和凭据。
+      </>}</p>;
+    }
     return (
       <p key={id ?? ''}>
         {!after ? <>此版本不再提供{subject}。原地址为</>
+          : after.onDemand ? <>{subject}将改为由插件按需选择请求地址。原地址为</>
           : before.endpoint !== after.endpoint ? <>{subject}的请求地址将更改，原地址为</>
             : <>{subject}的凭据使用方式将更改，请核对下方权限。</>}
         <ModelEndpoint endpoint={before.endpoint} />
@@ -189,6 +197,10 @@ export function PluginAccessSummary({ plugin, model = false, modelRouteId, tools
           {routes.map((route) => <RouteDisclosure key={route.id} route={route} />)}
         </>
       )}
+      {grants.includes(CODE_EXECUTE) && <p>插件可以执行外部代码，并向它提供本插件获准的能力。</p>}
+      {grants.includes(NETWORK_REQUEST) && (
+        <p>插件可申请访问其他网址。获准后，插件可把输入和设置发往该来源下的任意路径。</p>
+      )}
       {grants.includes(STORAGE_LOCAL) && <p>插件可在本机保存和读取数据。</p>}
       {stores.map(([id, item]) => <p key={id}><bdi>{item.label}</bdi>。{item.detail}</p>)}
       {!!calls.length && (
@@ -218,10 +230,14 @@ export function PluginModelDisclosure({ provider, hasModelKey, plugin }: {
       <p>
         插件会处理模型请求和回复，可能包括对话历史、系统提示、工具结果、图片、命令审批和摘要材料。
       </p>
-      <p>
-        Marcel 将转换后的请求发往
-        <ModelEndpoint endpoint={provider.endpoint} />
-      </p>
+      {provider.onDemand ? (
+        <p>插件决定请求地址和鉴权方式。发送前会按来源和请求方法申请联网，已有有效授权时不再询问。</p>
+      ) : (
+        <p>
+          Marcel 将转换后的请求发往
+          <ModelEndpoint endpoint={provider.endpoint} />
+        </p>
+      )}
       {provider.route && <PluginQueryDisclosure route={provider.route} />}
       <p>
         {provider.auth === 'none' ? 'Marcel 不会附加密钥或账号凭据。' : provider.auth === 'account' ? (

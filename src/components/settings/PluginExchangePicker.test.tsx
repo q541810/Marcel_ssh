@@ -161,7 +161,7 @@ function toggle(label: string) {
   return item!;
 }
 
-function pointPair(dispatch: 'first' | 'collect'): ExchangeBinding {
+function pointPair(dispatch: NonNullable<ExchangeBinding['dispatch']>): ExchangeBinding {
   const responder = installed({
     ...base, api: '^2.9',
     services: {
@@ -219,6 +219,74 @@ describe.each([false, true])('本机插件协作（手机 %s）', (mobile) => {
       await click('取消');
       expect(write).toHaveBeenCalledTimes(1);
     }
+  });
+
+  it('2.14 手动选择和依赖确认都披露环绕处理方，普通事件的文件授权不适用于这次调用', async () => {
+    const binding = pointPair('around');
+    const [responder, sender] = plugins;
+    responder.manifest.api = sender.manifest.api = '^2.14';
+    sender.manifest.services!.publishes![0].parameters = { type: 'object' };
+    sender.manifest.services!.requires = [declaration];
+    sender.manifest.permissions.optional.push('require:text.translate');
+    sender.grants.push('require:text.translate');
+    inspect.mockResolvedValueOnce({
+      ...plan, steps: [{ binding, status: 'connect', target: binding.candidates[0], detail: '' }],
+    });
+    await render(mobile);
+    const row = host.querySelector('[role=group][aria-label="便签 · 翻译完成"]')!;
+    const offer = host.querySelector('section[aria-label="词典 · 插件协作"]')!;
+    expect(offer.textContent).toContain('先在本插件选择原服务的提供方');
+    expect(row.textContent).toContain('再在这里选择发起方');
+    const check = (text: string | null) => {
+      expect(text).toContain('发起方 · 词典 · sample.dictionary');
+      expect(text).toContain('处理方 · 便签 · sample.notes');
+      expect(text).toContain('读取和改写输入与结果');
+      expect(text).toContain('跳过后续处理方和原服务');
+      expect(text).toContain('按插件标识升序处理');
+      expect(text).toContain('逆序处理');
+      expect(text).toContain('此调用不传文件');
+      expect(text).not.toContain('收到发起方的输入和转交的文件');
+    };
+    await choose('翻译完成发起方', 'sample.dictionary');
+    check(row.textContent);
+    await click('取消');
+    await click('检查依赖');
+    check(host.querySelector('ol')!.textContent);
+    expect(write).not.toHaveBeenCalled();
+    expect(apply).not.toHaveBeenCalled();
+    apply.mockResolvedValueOnce([bound(binding)]);
+    await click('确认连接 1 项');
+    expect(apply).toHaveBeenCalledOnce();
+    expect(trigger('翻译完成发起方')!.textContent).toBe('词典');
+    expect(offer.textContent).toContain('处理方 · 便签 · sample.notes');
+  });
+
+  it('2.14 同名发布和订阅权限不能代替环绕扩展点两端的授权', async () => {
+    pointPair('around');
+    const manifest: PluginManifest = {
+      ...base, api: '^2.14',
+      services: {
+        settings: [], routes: [], requires: [declaration],
+        publishes: plugins[1].manifest.services!.publishes,
+        subscribes: plugins[0].manifest.services!.subscribes,
+      },
+      permissions: { required: ['require:text.translate'], optional: [
+        'point:text.done', 'respond:text.done', 'publish:text.done', 'subscribe:text.done',
+      ] },
+    };
+    plugins = [{ ...installed(manifest), grants: [], enabled: false }];
+    await render(mobile);
+    await click('启用与管理');
+    const dialog = document.querySelector('[role=dialog]')!;
+    expect(dialog.querySelectorAll('[role=switch]')).toHaveLength(2);
+    const send = toggle('开放扩展点 · 已翻译 · text.done');
+    const answer = toggle('响应扩展点 · 翻译完成 · text.done');
+    await act(async () => answer.click());
+    expect(answer.getAttribute('aria-checked')).toBe('true');
+    expect(send.getAttribute('aria-checked')).toBe('false');
+    expect(dialog.textContent).toContain('处理方须另行授权');
+    expect(dialog.textContent).toContain('本插件可自动参与对方发起的环绕调用');
+    expect(dialog.textContent).toContain('跳过后续处理方和原服务');
   });
 
   it('手动连接扩展点前披露输入、文件和返回结果的去向，确认后展示双方', async () => {

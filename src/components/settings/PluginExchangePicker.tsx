@@ -62,10 +62,18 @@ function ExchangeAccess({ binding, provider, consumer }: {
       {binding.dispatch && <PluginAccessSummary plugin={sender} />}
       {senderIssue && <p className="text-amber-500">{senderIssue}。</p>}
       <p className="text-fg">{event ? roles.consumer : roles.provider} · <Identity plugin={receiver} /></p>
-      <p>{binding.dispatch ? '处理方会自动收到发起方的输入' : event ? '发布时，订阅方会自动收到事件内容' : '调用时，提供方会收到输入'}
-        {files && '和转交的文件'}。{!event && <>结果{returnsFiles && '和返回的文件'}会交给调用方。</>}
-        {binding.dispatch && <>处理结果会交回发起方，不附带文件。{dispatchModes[binding.dispatch].detail}</>}
-        双方分别按自己的授权处理数据。</p>
+      <p>
+        {binding.dispatch === 'around' ? (
+          <>仅在发起方对已绑定的原服务使用环绕调用时生效，普通调用不受影响。{dispatchModes.around.detail}</>
+        ) : (
+          <>
+            {binding.dispatch ? '处理方会自动收到发起方的输入' : event ? '发布时，订阅方会自动收到事件内容' : '调用时，提供方会收到输入'}
+            {files && '和转交的文件'}。{!event && <>结果{returnsFiles && '和返回的文件'}会交给调用方。</>}
+            {binding.dispatch && <>处理结果会交回发起方，不附带文件。{dispatchModes[binding.dispatch].detail}</>}
+          </>
+        )}
+        双方分别按自己的授权处理数据。
+      </p>
       {readsState && (sharedState
         ? <p className="text-fg">连接后，调用方还可读取提供方共享的状态「<bdi>{binding.id}</bdi>」，不能修改。调用方可按授权保存或转发数据。</p>
         : <p className="text-amber-500">提供方未共享状态「<bdi>{binding.id}</bdi>」。可连接并调用服务，但无法读取这项状态。</p>)}
@@ -244,6 +252,9 @@ function ExchangeRow({ binding, plugin, exchange, Picker, disabled, withSummary 
           </div>
         )}
       </div>
+      {binding.dispatch === 'around' && !draft && !current && (
+        <p>双方都需授权。先在发起方选择原服务的提供方，再在这里选择发起方。</p>
+      )}
       {!draft && (!granted ? (
         <p>尚未授权。如需使用，请在此插件的「管理」中开启。</p>
       ) : (
@@ -367,6 +378,9 @@ export function PluginExchangePicker(props: Props) {
           <div key={key}>
             <p>{roles.offer} · <bdi className="text-fg">{item.name}</bdi> · {item.version}</p>
             <p><bdi>{item.id}</bdi>{item.dispatch && <> · {dispatchModes[item.dispatch].label}</>}{!authorized && ' · 未授权'}</p>
+            {item.dispatch === 'around' && (
+              <p>先在本插件选择原服务的提供方，再由各处理方授权并选择本插件作为发起方。{dispatchModes.around.detail}</p>
+            )}
             {authorized && (connected?.length
               ? connected.map((row) => (
                 <p key={row.consumerId}>
@@ -374,7 +388,7 @@ export function PluginExchangePicker(props: Props) {
                   {exchange.incomplete.has(row.consumerId) && ' · 待配置'}
                 </p>
               ))
-              : <p>可在{roles.consumer}的「插件协作」中选择此{roles.provider}。</p>)}
+              : item.dispatch !== 'around' && <p>可在{roles.consumer}的「插件协作」中选择此{roles.provider}。</p>)}
           </div>
         );
       })}

@@ -55,7 +55,10 @@ export function ProviderInstallReview({ manifest, installed, platform }: {
         return (
           <p key={item.kind + ':' + item.id}>
             必需项<bdi>「{item.name} · {item.version}」</bdi>
-            {declared ? '请在「插件协作」中检查版本和授权并连接。' : '缺少提供方，请先安装对应插件，再在「插件协作」中连接。'}
+            {item.kind === 'event' && item.dispatch === 'around'
+              ? declared ? '请在「插件协作」中检查接口版本，核对双方授权并选择发起方。'
+                : '缺少支持环绕调用的发起方，请先安装对应插件，再在「插件协作」中连接。'
+              : declared ? '请在「插件协作」中检查版本和授权并连接。' : '缺少提供方，请先安装对应插件，再在「插件协作」中连接。'}
           </p>
         );
       })}

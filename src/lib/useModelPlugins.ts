@@ -6,16 +6,19 @@ import {
   isModelPluginEnabled,
   listPlugins,
   MODEL_KEY_UNAVAILABLE,
+  MODEL_NETWORK_ROUTE,
   MODEL_PROVIDER_PERMISSION,
   pluginAccountIssue,
   publishPluginList,
   routePermission,
   subscribePluginChanges,
+  supportsPluginResource,
   type InstalledPlugin,
   type PluginManifest,
   type PluginModelProvider,
   type ServiceRoute,
 } from './localPlugins';
+import { NETWORK_REQUEST } from './pluginResources';
 import type { ChannelConfig } from './types';
 
 interface ModelPlugins {
@@ -67,7 +70,9 @@ export function useModelPlugins(active: boolean) {
   return useMemo(() => ({ ...catalog, reload, recheckAccount }), [catalog, reload, recheckAccount]);
 }
 
-export type ModelTarget = Pick<PluginModelProvider, 'endpoint' | 'auth'> & { route?: ServiceRoute };
+export type ModelTarget =
+  | (Pick<PluginModelProvider, 'endpoint' | 'auth'> & { route?: ServiceRoute; onDemand?: false })
+  | { onDemand: true; auth: 'none'; endpoint?: never; route?: never };
 
 interface PluginChannelStatus {
   label: string;
@@ -77,10 +82,14 @@ interface PluginChannelStatus {
   provider?: ModelTarget;
 }
 
-/** 按清单核对固定目标，供换包对比和渠道授权检查共用。不可用时不尝试其他供应商。 */
+/** 只有具名渠道可显式申请按需联网。固定目标失效时不能改为按需或换一个供应商。 */
 export function modelProviderTarget(manifest: PluginManifest, providerId?: string): ModelTarget | null {
   if (providerId === undefined) return manifest.modelProvider ?? null;
   const selected = manifest.services?.modelProviders?.find(({ id }) => id === providerId);
+  if (selected?.route === MODEL_NETWORK_ROUTE) {
+    return supportsPluginResource(manifest, NETWORK_REQUEST) && manifest.permissions.required.includes(NETWORK_REQUEST)
+      ? { onDemand: true, auth: 'none' } : null;
+  }
   const route = selected && manifest.services?.routes.find(({ id }) => id === selected.route);
   if (!route || route.method !== 'POST') return null;
   return { endpoint: route.endpoint, auth: route.useAccount ? 'account' : 'none', route };
@@ -95,16 +104,17 @@ function providerLabel(plugin: InstalledPlugin, providerId?: string) {
   return [name, selected?.name || providerId, duplicate && providerId].filter(Boolean).join(' · ');
 }
 
-function providerGrantIssue(plugin: InstalledPlugin, { route }: ModelTarget) {
-  if (!route) return isModelPluginEnabled(plugin) ? null : '插件需要重新授权';
+function providerGrantIssue(plugin: InstalledPlugin, target: ModelTarget) {
+  if (!target.route && !target.onDemand) return isModelPluginEnabled(plugin) ? null : '插件需要重新授权';
   // 额外供应商逐条按地址授权。不能借用默认模型的地址、密钥或其他路由的授权。
   if (plugin.needsRegrant || !plugin.services ||
       !plugin.manifest.permissions.required.includes(MODEL_PROVIDER_PERMISSION) ||
       !plugin.grants.includes(MODEL_PROVIDER_PERMISSION) ||
-      (route.useAccount && (!plugin.manifest.services?.accounts || !plugin.grants.includes(ACCOUNT_USE)))) {
+      (target.route?.useAccount && (!plugin.manifest.services?.accounts || !plugin.grants.includes(ACCOUNT_USE)))) {
     return '插件需要重新授权';
   }
-  return plugin.grants.includes(routePermission(route)) ? null : '此模型供应商尚未获得联网授权';
+  if (target.route) return plugin.grants.includes(routePermission(target.route)) ? null : '此模型供应商尚未获得联网授权';
+  return plugin.grants.includes(NETWORK_REQUEST) ? null : '此模型供应商缺少申请联网的权限';
 }
 
 /** 原渠道和模型仍保留在设置里。缺少凭据时允许列模型，具体服务是否需要账号由宿主逐次检查。 */

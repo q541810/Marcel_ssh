@@ -1,6 +1,7 @@
 import { useMobileSessions } from './mobileSessions';
 import { requestMobileTab } from '@/lib/mobileTabs';
-import { useCallback, useState, useEffect } from 'react';
+import { useCallback } from 'react';
+import { useInteractionMinimized } from '@/hooks/useInteractionMinimized';
 import { taskOriginSessionId } from '@/lib/taskCenterLabels';
 import { isLocalSessionId } from '@/lib/toolCatalog';
 import { useTaskStore } from '@/stores/taskStore';
@@ -41,13 +42,7 @@ export default function MobileGlobalInteractionOverlay() {
     originTab?.label || (originTab && (multipleTabs || originTab.ordinal > 1) ? `标签 ${originTab.ordinal}` : '');
   const sessionName = tabName ? `${tabName} · ${address}` : address;
 
-  // 用户是否主动最小化了当前交互
-  const [minimized, setMinimized] = useState(false);
-
-  // 当交互变化（新请求到达）时，默认展开弹窗
-  useEffect(() => {
-    setMinimized(false);
-  }, [current?.interactionId]);
+  const [minimized, setMinimized] = useInteractionMinimized(current?.interactionId);
 
   // 「当前就在这条上下文里」：远端交互比会话 + 对话两项；本机交互没有会话可比
   // （哨兵永远不等于 activeSessionId），只比对话 —— 否则用户明明正看着那条子
@@ -75,7 +70,7 @@ export default function MobileGlobalInteractionOverlay() {
     requestMobileTab('agent');
     // 点击跳转后自动最小化弹窗，避免遮挡聊天内容
     setMinimized(true);
-  }, [current, activeSessionId, activeConversationId, setActiveSession, sessions]);
+  }, [current, activeSessionId, activeConversationId, setActiveSession, sessions, setMinimized]);
 
   if (!current) return null;
 

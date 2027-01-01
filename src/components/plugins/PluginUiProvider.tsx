@@ -11,6 +11,7 @@ import { PluginPageContent } from './PluginSlot';
 import { refreshChoices } from './pluginChoices';
 import { usePluginShortcuts } from './usePluginShortcuts';
 import { PluginHostPrompts } from './PluginHostPrompts';
+import { PluginResourceRequests } from './PluginResourceRequests';
 import {
   bottomPanelSlot, emptyTabs, PluginWorkspace, rightPanelSlot, workspaceReducer, workspaceTabSlot,
 } from './pluginWorkspace';
@@ -171,7 +172,11 @@ export function PluginUiProvider({ mobile, children }: { mobile: boolean; childr
   return (
     <PluginHostPrompts mobile={mobile}>
       <PluginUiRuntime.Provider value={context}>
-        {'__TAURI_INTERNALS__' in globalThis && <Suspense fallback={null}><ServiceRequests /></Suspense>}
+        {'__TAURI_INTERNALS__' in globalThis && (
+          <PluginResourceRequests mobile={mobile}>
+            <Suspense fallback={null}><ServiceRequests /></Suspense>
+          </PluginResourceRequests>
+        )}
         <PluginWorkspace.Provider value={workspace}>{children}</PluginWorkspace.Provider>
         {!mobile && DesktopFloat && registry.find('app.floating').length > 0 && (
           <Suspense fallback={null}><DesktopFloat /></Suspense>

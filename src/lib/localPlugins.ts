@@ -1,6 +1,7 @@
 import { invoke } from '@tauri-apps/api/core';
 import { open } from '@tauri-apps/plugin-dialog';
 import { parseAppError } from './errors';
+import { NETWORK_REQUEST } from './pluginResources';
 import { subscribeTauriEvent, waitForTauriSubscription } from './tauriEvent';
 import { withForegroundKeepAlive } from './mobileBridge';
 import { isDialogCancelled } from './sftp-helpers';
@@ -11,6 +12,8 @@ import {
 import type { UiContribution, UiRegistration } from './pluginUi';
 
 export const MODEL_PROVIDER_PERMISSION = 'model.provider';
+export const MODEL_NETWORK_ROUTE = '$network';
+export const CODE_EXECUTE = 'code.execute';
 export const MODEL_KEY_UNAVAILABLE = '暂时无法读取插件密钥';
 export const ACCOUNT_USE = 'account.use';
 export const ACCOUNT_QUOTA = 'account.quota';
@@ -232,6 +235,8 @@ export interface Services extends ExchangeServices {
   quotaOp?: number;
   catalog?: { op: number; models?: boolean } | null;
   modelProviders?: NamedModelProvider[];
+  /** 资源只允许提出申请，不是已授权的服务地址。 */
+  resources?: 'network'[];
   automations?: AutomationSpec[];
   jobs?: JobSpec[];
   routes: ServiceRoute[];
@@ -282,6 +287,7 @@ export interface PluginModelProvider {
 export interface NamedModelProvider extends Omit<PluginModelProvider, 'endpoint' | 'auth'> {
   id: string;
   name: string;
+  /** 固定 POST 路由标识，或按需申请目标地址的 $network。 */
   route: string;
 }
 
@@ -385,6 +391,34 @@ export function grantedImporters(plugin: InstalledPlugin) {
   if (!plugin.enabled || plugin.problem || plugin.needsRegrant || !plugin.services) return [];
   return plugin.manifest.services?.importers?.filter((format) =>
     plugin.grants.includes(importerPermission(format))) ?? [];
+}
+
+/** 旧包预留的同名可选权限不代表已经声明外部代码或按需联网。 */
+export function supportsPluginResource(manifest: PluginManifest, permission: string) {
+  if (permission === CODE_EXECUTE) {
+    return !!manifest.services && manifest.runtime === 'javascript' && !!manifest.runtimeFeatures?.includes('js.external') &&
+      manifest.permissions.required.includes(CODE_EXECUTE);
+  }
+  const resources = manifest.services?.resources;
+  return permission === NETWORK_REQUEST && resources?.length === 1 && resources[0] === 'network';
+}
+
+export function pluginResourceIssue(manifest: PluginManifest) {
+  const { required, optional } = manifest.permissions;
+  if ((manifest.runtimeFeatures?.includes('js.external') || required.includes(CODE_EXECUTE)) &&
+      !supportsPluginResource(manifest, CODE_EXECUTE)) {
+    return '运行外部代码须声明 JavaScript 服务、js.external 和必需权限 code.execute。';
+  }
+  const network = supportsPluginResource(manifest, NETWORK_REQUEST);
+  if (manifest.services?.modelProviders?.some(({ route }) => route === MODEL_NETWORK_ROUTE) &&
+      (!network || !required.includes(NETWORK_REQUEST) || !required.includes(MODEL_PROVIDER_PERMISSION))) {
+    return '按需模型渠道须声明 network 资源和必需权限 model.provider、network.request。';
+  }
+  if ((required.includes(NETWORK_REQUEST) || manifest.services?.resources?.length) &&
+      (!network || !(required.includes(NETWORK_REQUEST) || optional.includes(NETWORK_REQUEST)))) {
+    return '按需联网须同时声明 network 资源和 network.request 权限。';
+  }
+  return null;
 }
 
 /** 旧包可能预留同名可选权限。只有实际声明的扩展才允许授权。 */

@@ -13,7 +13,7 @@ interface ExchangeOutput extends ExchangeDeclaration {
   parameters?: Record<string, unknown>;
 }
 
-export type EventDispatch = 'collect' | 'first';
+export type EventDispatch = 'collect' | 'first' | 'around';
 
 interface EventDeclaration extends ExchangeDeclaration {
   /** 省略时为原有的单向事件，不能读取接收方的结果。 */
@@ -108,7 +108,11 @@ export function canShareFiles(services: ExchangeServices) {
 export const dispatchModes = {
   collect: { label: '收集全部结果', detail: '按处理方的插件标识顺序逐个调用，收集每一份结果。' },
   first: { label: '取首个有效结果', detail: '按处理方的插件标识顺序逐个调用，收到首个非空结果后停止。' },
-} as const;
+  around: {
+    label: '环绕调用',
+    detail: '处理方可读取和改写输入与结果，也可直接返回结果，跳过后续处理方和原服务。调用前按插件标识升序处理，返回时由已放行的处理方逆序处理。此调用不传文件。',
+  },
+} as const satisfies Record<EventDispatch, { label: string; detail: string }>;
 
 /** 发布和响应扩展点会交换结果，不能沿用同名的单向事件权限。 */
 export function publishedPermission(item: EventDeclaration) {

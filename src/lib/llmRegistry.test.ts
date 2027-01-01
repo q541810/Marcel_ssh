@@ -222,6 +222,27 @@ describe('本机模型插件跨端绑定', () => {
     expect(status('public')).toMatchObject({ canList: false, issue: '插件需要重新授权' });
   });
 
+  it('按需模型仅使用明确声明和获准的网络申请权，不继承同包固定地址或账号', () => {
+    const plugin = multiModelPlugin();
+    const { manifest } = plugin;
+    const target = { ...channel, baseUrl: pluginChannelUrl(manifest.id, 'team') };
+    const status = () => pluginChannelStatus(target, { plugins: [plugin], error: null });
+    manifest.services!.modelProviders![0].route = '$network';
+    manifest.modelProvider = null;
+    manifest.permissions.required.push('network.request');
+    expect(status().canList).toBe(false);
+    manifest.services!.resources = ['network'];
+    expect(status().canList).toBe(false);
+    plugin.grants.push('network.request');
+    plugin.services!.accounts[0].needsLogin = true;
+    expect(status()).toMatchObject({ canList: true, issue: null });
+    expect(status().provider).toEqual({ onDemand: true, auth: 'none' });
+    expect(modelPluginOptions([plugin]).map(({ value }) => value)).toContain(pluginChannelId(target.baseUrl));
+    plugin.grants = plugin.grants.filter((grant) => grant !== 'network.request');
+    expect(status().canList).toBe(false);
+    expect(modelPluginOptions([plugin]).map(({ value }) => value)).not.toContain(pluginChannelId(target.baseUrl));
+  });
+
   it('迁移和换包后，原供应商缺失、路由失效或不兼容都不切到已授权的默认模型', () => {
     const plugin = multiModelPlugin();
     const target = { ...channel, baseUrl: pluginChannelUrl(plugin.manifest.id, 'team') };

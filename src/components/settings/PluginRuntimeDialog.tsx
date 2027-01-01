@@ -26,7 +26,8 @@ interface Props extends Pick<PluginControls, 'Sheet'> {
 
 function Capabilities({ report }: { report: PluginDiagnostics }) {
   const { catalog, compatible, issue } = report;
-  const { limits } = catalog;
+  const { limits, externalCode, modules, eventDispatch, around, resources } = catalog;
+  const network = resources?.network;
   return (
     <section aria-label="本机能力" className="space-y-1 text-meta text-fg-secondary">
       <p>
@@ -55,6 +56,18 @@ function Capabilities({ report }: { report: PluginDiagnostics }) {
             {' · '}缓冲区 {formatSize(limits.maxBufferBytes)}
             {' · '}工作文件 {formatSize(limits.maxFileBytes)}
           </p>
+          {externalCode && <p>外部代码 {externalCode.entry} · {externalCode.engine} · 必需权限 {externalCode.requiredPermission}</p>}
+          {modules && <p>协作查询 {modules.step} · 仅返回本次获准且可用的服务版本和事件监听数。</p>}
+          {!!eventDispatch?.length && <p>扩展点处理方式 {eventDispatch.join('、')}</p>}
+          {around && (
+            <p>环绕调用 {around.step} · 原服务 {around.servicePermission} · 发起方 {around.publisherPermission} · 处理方 {around.responderPermission}</p>
+          )}
+          {network && (
+            <>
+              <p>按需联网 {network.step} · {network.permission} 只允许申请，首次访问每个来源和请求方法时另行确认。</p>
+              <p>按需模型渠道 {network.modelRoute} · 必需权限 {network.modelRequires.join('、')}，不使用固定路由。</p>
+            </>
+          )}
           <p>权限类别 {catalog.permissions.join('、')}</p>
           <p>服务 {catalog.providers.join('、')}</p>
           <p>事件 {catalog.hooks.join('、')}</p>
