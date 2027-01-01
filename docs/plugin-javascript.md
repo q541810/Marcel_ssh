@@ -37,7 +37,48 @@ text.js
 
 在 Windows 上打包也要使用正斜杠，计算后不要再转换换行符。导入预览会编译包内全部脚本、检查静态依赖路径，不运行待安装包的顶层代码。确认启用时才核对具名导出、执行初始化并检查 `run`，所以通过预览后仍可能遇到缺少导出或初始化失败。
 
+## 运行插件自己管理的代码
+
+如果只想拆分包内文件，用静态 `import` 即可。想让用户在你的插件里选择、启用或更换处理脚本，从 2.14 起可用 `host.module`。外层仍是普通 JavaScript 插件，清单要有 `services`、`js.external` 和必需权限 `code.execute`。以下片段可合并到现有手动操作的清单中：
+
+```json
+{
+  "api": "^2.14",
+  "runtime": "javascript",
+  "runtimeFeatures": ["js.external"],
+  "permissions": {"required":["code.execute"],"optional":[]},
+  "services": {}
+}
+```
+
+下面把示例源码直接写在 `plugin.js` 中，便于离线试用。输入 `  苹果  `，手动操作返回 `待办：苹果`。
+
+```js
+const source = `
+  export default async function (context, api) {
+    const text = context.text.trim()
+    return await api.label({ text })
+  }
+`
+
+export async function run(op, input, host) {
+  const context = { text: JSON.parse(input).input }
+  const api = {
+    async label({ text }) { return { text: "待办：" + text } }
+  }
+  const output = await host.module(source, context, api)
+  return { result: output.text }
+}
+```
+
+- `source` 是源码字符串，不是路径或网址。用 `export default async function (context, api) { … }` 接收外层传入的 JSON 数据和具名回调。先核对传入的数据，再使用返回值。
+- 模块调用和回调都要逐个 `await`，不能并行发起或留到返回后再执行。参数和返回值必须能编码为 JSON；异步回调只做写入时也要显式 `return null`，否则写入可能已成功，调用方却收到失败。源码、上下文、回调参数和结果分别受 `bufferBytes` 限制。
+- 内层代码默认拿不到外层的 `host` 和授权。需要查数据时，给它一个用途明确的回调，只交付所需字段；不要把整个 `host.step`、登录信息或未核对的请求直接转交。回调由外层执行，仍受外层插件的权限约束。
+- 脚本来自哪里、启用哪个版本、何时更新，都由外层插件决定。Marcel 不会把它另装成一个独立插件，也不会替它安装依赖或自动热重载。要在插件间单独授权和选择实现，请用[插件协作](plugin-composition.md#声明服务和事件)。
+
 ## 通过授权路由请求
+
+地址固定时使用下面的 `fetch`。要自己处理登录或在运行时选择地址，用 [`host.step({ network: … })`](plugin-api.md#按需申请联网) 单独申请；`code.execute` 不包含联网权，`network.request` 也不会把 `fetch` 变成任意网址访问接口。
 
 `fetch` 使用[多步操作](plugin-api.md#多步操作)。以下清单片段为已有的手动操作声明一条固定路由和一个可选的本机缓存。示意地址仅供离线测试，实际服务需提供返回 `{"title":"条目标题"}` 这类 JSON 的接口。
 

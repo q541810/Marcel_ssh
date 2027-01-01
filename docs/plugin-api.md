@@ -1,6 +1,8 @@
 # 本机插件接口 V2
 
-本文约定的是 **插件接口 2.13.0**。2.13 增加[生命周期通知](#本机自动化)、[后台服务与托管连接](#后台服务与托管连接)。2.12 增加[可复用界面组件](plugin-ui.md#可复用界面组件)。2.11 支持[申请调用本轮工具](#申请调用本轮工具)、[按顺序处理工具调用](plugin-composition.md#按顺序处理工具调用)和[结构化状态](#结构化状态)。
+本文约定的是 **插件接口 2.14.0**。2.14 支持[查询已连接的服务和事件](plugin-composition.md#查询已连接的服务和事件)、[在服务调用前后处理数据](plugin-composition.md#在服务调用前后处理数据)、[运行插件自己管理的代码](plugin-javascript.md#运行插件自己管理的代码)、[按需申请联网](#按需申请联网)和[由插件选择模型地址](#由插件选择模型地址)。
+
+2.13 增加[生命周期通知](#本机自动化)、[后台服务与托管连接](#后台服务与托管连接)。2.12 增加[可复用界面组件](plugin-ui.md#可复用界面组件)。2.11 支持[申请调用本轮工具](#申请调用本轮工具)、[按顺序处理工具调用](plugin-composition.md#按顺序处理工具调用)和[结构化状态](#结构化状态)。
 
 2.10 支持[替换内置查询工具](#替换内置查询工具)和[跨入口共享选项](plugin-ui.md#跨入口共享选项)。本机默认和[对话组合](plugin-composition.md#对话组合与控制事件)可分别选择工具提供方。
 
@@ -55,7 +57,7 @@
 | `version` | 完整语义版本，如 `1.2.3` 或 `1.2.3-beta.1`。构建元数据不参与升降级排序 |
 | `api`、`app` | `api` 指定必需的插件接口范围。`app` 可选，额外限定 Marcel 应用版本。语法采用 Rust semver，如 `^2.0`、`>=1.18.0, <2`，精确版本使用 `=1.18.0` |
 | `runtime` | 纯界面填 `ui`。WASM 模块填 `wasm32-wasip1`，JavaScript 模块填 `javascript`。每个包选一种运行环境 |
-| `runtimeFeatures` | 可选。2.9 起 JavaScript 包可声明 `["js.compat"]`。不认识的运行环境扩展会阻止导入，兼容旧设备时请省略整个字段 |
+| `runtimeFeatures` | 可选。JavaScript 包可声明 `js.compat`（2.9）或 `js.external`（2.14），用数组列出。前者提供兼容接口，后者允许执行插件提供的源码。不认识的扩展会阻止导入 |
 | `imported` | 仅由宿主为转换结果生成。普通包和转换器都不能自行填写 |
 | `platforms` | 非空且不重复。只写 `["android"]` 或 `["windows"]` 即可单端发布。清单也能识别 `linux`、`macos`、`ios`，不代表这些平台已有可用客户端 |
 | `permissions` | 必须同时列出 `required` 与 `optional` 两个数组。权限名为无空格的可打印 ASCII，不能重复或在两组同时出现 |
@@ -66,13 +68,15 @@
 | `bufferBytes` | WASM 与 JavaScript 包必填。单次输入与输出的 UTF-8 字节上限，取值 1 至 1,048,576。WASM 须按实际共享缓冲区大小填写 |
 | `moduleSha256` | WASM 与 JavaScript 包必填。单文件对模块原始字节求 SHA-256，64 位小写十六进制。多文件见下文 |
 
-**纯界面包** 可申请入口的 `ui:<id>` 权限，宿主按钮还需对应的 `host:<operation>`，状态节点还需 `state:<signal>`。请省略 `actions`，也可填空数组。不能声明 `modelProvider`、`services`、`bufferBytes` 或 `moduleSha256`。如需手动操作、插件间协作、独立账号、网络路由或本机存储，请用 WASM 包。
+**纯界面包** 可申请入口的 `ui:<id>` 权限，宿主按钮还需对应的 `host:<operation>`，状态节点还需 `state:<signal>`。请省略 `actions`，也可填空数组。不能声明 `modelProvider`、`services`、`bufferBytes` 或 `moduleSha256`。如需手动操作、插件间协作、独立账号、网络路由或本机存储，请用 WASM 或 JavaScript 包。
 
 ### 兼容检查
 
 导入时先校验包和清单，按当前平台、接口、应用版本、运行环境、必需权限判断能否使用。预览不会执行**待安装包**。使用兼容导入时，用户选定的已安装转换器会先在独立实例中离线运行。未知必需权限会阻止安装，带后端模块的包中未知可选权限保留显示且不能授予。WASM 包还要核验模块摘要和实际导入导出。**静态导入的宿主函数必须全部存在**，把权限写成可选并不能解决函数缺失。
 
-旧包的 `^2.0` 到 `^2.12` 范围都包含 2.13.0，精确限定 `=2.6.0` 则不匹配。请按实际用到的最新能力填写 `api`。模型渠道至少需要 2.1，多步服务至少需要 2.2，`services.tools`、`providers` 和 `hooks` 至少需要 2.3，`ui` 至少需要 2.4。使用 `host` 节点、`provides`、`requires`、`publishes`、`subscribes` 或扩展记忆权限时至少需要 2.5。多供应商、额度、自动化、`agentMode`、`agentContext` 和 `workflow` 至少需要 2.6。JavaScript 模块、动态注册、长任务及上一版的组合控制至少需要 2.7。主动宿主操作、扩展路由和会话卡片等 2.8 能力至少需要 2.8。兼容导入、任务引擎和工具编排等需要 2.9。替换内置查询工具、共享输入或显示共享选项需要 `^2.10`。`callTools`、`chainTools`、`toolChain`、`stores`、`storeImports` 和界面读取结构化状态至少需要 2.11。组件定义与引用至少需要 2.12，生命周期事件、相应任务等待条件和 `jobs[].service` 至少需要 2.13。即使填写更宽的范围，宿主也会核对实际能力。兼容旧版时请省略它不认识的字段，包括空数组。旧包预留的可选权限不能代替新声明。
+旧包的 `^2.0` 到 `^2.13` 范围都包含 2.14.0，精确限定 `=2.6.0` 则不匹配。请按实际用到的最新能力填写 `api`。模型渠道至少需要 2.1，多步服务至少需要 2.2，`services.tools`、`providers` 和 `hooks` 至少需要 2.3，`ui` 至少需要 2.4。使用 `host` 节点、`provides`、`requires`、`publishes`、`subscribes` 或扩展记忆权限时至少需要 2.5。多供应商、额度、自动化、`agentMode`、`agentContext` 和 `workflow` 至少需要 2.6。JavaScript 模块、动态注册、长任务及上一版的组合控制至少需要 2.7。主动宿主操作、扩展路由和会话卡片等 2.8 能力至少需要 2.8。兼容导入、任务引擎和工具编排等需要 2.9。替换内置查询工具、共享输入或显示共享选项需要 `^2.10`。`callTools`、`chainTools`、`toolChain`、`stores`、`storeImports` 和界面读取结构化状态至少需要 2.11。组件定义与引用至少需要 2.12，生命周期事件、相应任务等待条件和 `jobs[].service` 至少需要 2.13。
+
+使用 `modules`、`wrap`、`dispatch: "around"`、`js.external`、`services.resources` 或 `$network` 时请填写 `api: "^2.14"`。即使填写更宽的范围，宿主也会核对实际能力。兼容旧版时请省略它不认识的字段，包括空数组。旧包预留的可选权限不能代替新声明。
 
 每项必需的 `host:<operation>` 权限都要在本机支持的入口中找到能执行该操作的按钮。只在其他平台有对应入口，或本机所有按钮都放错位置时，该版本不兼容。可选操作不影响安装，只能在匹配的位置使用。详见[宿主操作按钮](plugin-ui.md#宿主操作按钮)。
 
@@ -165,7 +169,7 @@
 
 ### 宿主函数与权限
 
-`host.info` 允许读取运行环境。导入 `marcel_v1.host_info(ptr: i32, cap: i32) -> i32` 时必须在清单声明该权限。授权后，宿主在目标内存中写入 UTF-8 JSON 并返回字节数，未授权返回 `-1`，空间不足返回 `-2`。无效内存访问会终止本次运行。成功示例为 `{"platform":"android","arch":"aarch64","app":"1.18.0","api":"2.13.0"}`，实际值取自当前宿主。
+`host.info` 允许读取运行环境。导入 `marcel_v1.host_info(ptr: i32, cap: i32) -> i32` 时必须在清单声明该权限。授权后，宿主在目标内存中写入 UTF-8 JSON 并返回字节数，未授权返回 `-1`，空间不足返回 `-2`。无效内存访问会终止本次运行。成功示例为 `{"platform":"android","arch":"aarch64","app":"1.18.0","api":"2.14.0"}`，实际值取自当前宿主。
 
 WASI 模块名为 `wasi_snapshot_preview1`。只提供下列标准签名，每一项导入都会被核对。
 
@@ -184,10 +188,11 @@ WASI 模块名为 `wasi_snapshot_preview1`。只提供下列标准签名，每�
 
 从 2.7 起可直接分发 ES 模块。根文件 `plugin.js` 导出命名函数 `run(op, input, host)`，同步和 `async` 都支持。`op` 是清单中的编号，`input` 是原始字符串。手动操作可直接处理字符串，涉及服务时先用 `JSON.parse(input)` 读取与 WASM 相同的多步输入。返回字符串时按原文交付，返回其他可序列化值时按 JSON 交付。声明并获准 `host.info` 后，`host.info` 为只读环境信息，否则为 `null`。
 
-有 `services` 的调用可以在函数内 `await host.step({http: {route: "list"}})`，解析已批准路由的回包，再返回 `{result: ...}`。每次等待一个步骤。支持的步骤取决于当前入口及授权。调用本轮工具、带 `resume` 的跨插件调用与事件会释放整个实例，请直接返回多步协议对象，下一次调用从宿主交回的状态继续。流式模型仍由宿主按 `eventOp` 分帧调用，请求和事件共用本次实例。事件转换没有 `host.step`。
+有 `services` 的调用可以在函数内 `await host.step({http: {route: "list"}})`，解析已批准路由的回包，再返回 `{result: ...}`。每次等待一个步骤。支持的步骤取决于当前入口及授权。调用本轮工具、带 `resume` 的跨插件调用、事件和按需联网会释放整个实例，请直接返回多步协议对象，下一次调用从宿主交回的状态继续。流式模型仍由宿主按 `eventOp` 分帧调用，请求和事件共用本次实例。事件转换没有 `host.step`。
 
 - 默认支持包内同层的静态导入，如 `import { parse } from "./helper.js"`。文件名以 `.js` 结尾，前面只用 ASCII 字母、数字、点、短横线和下划线，不能以点开头。源码为不含空字节的 UTF-8。静态依赖不能成环，单条导入链最多 64 层（含入口）。
 - 从 2.9 起，在清单顶层加 `"runtimeFeatures":["js.compat"]` 可加载子目录和 `.mjs`，并获得常用编码、网址、压缩和流式接口。`fetch` 仍需走获准的路由，文件操作只访问获准的插件私有存储。不会启动 Node 或 Bun，也不会下载依赖。具体支持范围和限制见[JavaScript 兼容指南](plugin-javascript.md)。
+- 从 2.14 起，声明 `js.external`、`services` 和必需权限 `code.execute` 后，可用 [`host.module`](plugin-javascript.md#运行插件自己管理的代码) 运行自己管理的代码。它不会自动得到外层插件的权限。
 - 只有 `plugin.js` 时，直接对其原始字节求摘要。多文件时，按完整的包内路径将所有 JavaScript 模块按 ASCII 升序排列。每个文件依次拼接文件名字节数、文件名、源码字节数、源码，两个长度均为四字节小端无符号整数。对完整拼接结果求摘要，含长度与文件名合计不超过 16 MiB。
 - 每个实例使用独立堆，堆预算 32 MiB，调用栈预算 512 KiB，初始化 3 秒，每次进入模块执行 2 秒。实际进程占用还包括引擎、源码、网络和宿主数据。界面中 `web.script` 的脚本仍使用[独立的界面环境](plugin-ui.md#自定义-html-页面)。
 
@@ -226,7 +231,7 @@ WASI 模块名为 `wasi_snapshot_preview1`。只提供下列标准签名，每�
 
 ### 多供应商与响应格式
 
-从 2.6 起，可以用 `services.modelProviders` 单独提供多个模型渠道，也可与默认的 `modelProvider` 并用。每项需要 `id`、`name`、`route`、`modelsOp`、`requestOp` 和 `eventOp`。各操作编号在整个包内唯一。`route` 引用本插件声明的 POST 路由，由该路由决定地址及是否使用当前账号。声明 `model.provider` 为必需权限，另为每条路由声明 `network:<id>`。未授权的供应商不可用。所有供应商共用此插件的本机账号选择。
+从 2.6 起，可以用 `services.modelProviders` 单独提供多个模型渠道，也可与默认的 `modelProvider` 并用。每项需要 `id`、`name`、`route`、`modelsOp`、`requestOp` 和 `eventOp`。各操作编号在整个包内唯一。通常 `route` 引用本插件声明的 POST 路由，由该路由决定地址及是否使用当前账号。声明 `model.provider` 为必需权限，另为每条固定路由声明 `network:<id>`。未授权的供应商不可用。使用宿主账号的供应商共用此插件的本机账号选择。若要在运行时决定地址，见[由插件选择模型地址](#由插件选择模型地址)。
 
 模型列表可通过多步操作向已授权的服务查询。用户选择的渠道同时绑定插件和供应商，列模型、转换请求和处理响应都按该绑定分派。供应商缺失时不切换到默认渠道。同步只保留渠道标识和设置，旧设备可保留新渠道，升级并授权后才能使用。
 
@@ -240,9 +245,40 @@ WASI 模块名为 `wasi_snapshot_preview1`。只提供下列标准签名，每�
 
 三种格式共用同一份工具调用与完成检查。单条输入必须是 UTF-8，并能放进插件缓冲区。`eventOp` 直接返回事件对象，不套多步操作的 `result`。
 
+### 由插件选择模型地址
+
+从 2.14 起，清单里的 `services.modelProviders` 可以用 `"route":"$network"`。例如，插件根据用户选择的地区决定把对话发到哪个服务。`model.provider` 和 `network.request` 都必须列为必需权限，还要声明网络资源。以下是清单片段：
+
+```json
+{
+  "api": "^2.14",
+  "permissions": {"required":["model.provider","network.request"],"optional":[]},
+  "services": {
+    "resources": ["network"],
+    "modelProviders": [{
+      "id":"regional","name":"分区模型","route":"$network",
+      "modelsOp":1,"requestOp":2,"eventOp":3,"streamFormat":"sse"
+    }]
+  }
+}
+```
+
+这类渠道的 `requestOp` 要**返回请求描述**，而不是自己发请求。比如在 JavaScript 的 `run` 中处理首次输入：
+
+```js
+if (op === 2) {
+  const { input: body } = JSON.parse(input)
+  return { result: { network: {
+    endpoint: "https://api.example.com/v1/chat/completions", method: "POST", body
+  } } }
+}
+```
+
+宿主按[联网申请](#按需申请联网)核对目标和方法，获准后才发送，再按 `streamFormat` 把响应交给 `eventOp`。不要在这里先用 `host.step` 发送同一请求。审批等待与网络计时分开；模型传输先限制等待响应头的时间，再按数据块的空闲时间判断超时，不会因为持续生成的总时长超过首字时限而中断。原有 `modelProvider` 和固定路由仍按原协议返回请求体或 `useOriginalRequest`；[动态注册](#动态注册与发现)的模型仍要预留固定路由，不能使用 `$network`。
+
 ## 服务、账号与设置
 
-从 2.2 起，手动操作和模型渠道都可以声明 `services`。作者声明账号、设置项和固定的服务操作，宿主用同一个插件包生成桌面和手机的设置页。账号登录和密钥输入始终由宿主管理。自定义页面用独立的 [`ui` 声明](plugin-ui.md)。以下是[账号示例](../examples/plugins/accounts-go/manifest.in.json)的简化片段，示例服务地址仅用于演示结构。
+从 2.2 起，手动操作和模型渠道都可以声明 `services`。作者声明账号、设置项和固定的服务操作，宿主用同一个插件包生成桌面和手机的设置页。`services.accounts` 的登录和密钥输入由宿主管理。需要自行处理登录和路由时，可改用[按需申请联网](#按需申请联网)。自定义页面用独立的 [`ui` 声明](plugin-ui.md)。以下是[账号示例](../examples/plugins/accounts-go/manifest.in.json)的简化片段，示例服务地址仅用于演示结构。
 
 ```json
 {
@@ -288,7 +324,35 @@ WASI 模块名为 `wasi_snapshot_preview1`。只提供下列标准签名，每�
 | `services.settings` | 设置项标识唯一，`default` 必填并且类型正确。`text` 使用字符串，`toggle` 使用布尔值，`select` 使用 `options` 中的一个字符串，选项不能重复。宿主按默认值补齐缺项，拒绝未知字段。普通设置会发给插件，同一包的账号共用，不能存放秘密 |
 | `storage.local` | 可选或必需。允许存取本机普通文本，按插件、包摘要和本机账号分别保存。没有活动账号时使用独立的匿名空间 |
 
-模型插件可以将收到的消息发给**任何已授权的路由**，也可以写入已授权的本机存储，或通过已获准的服务与事件传给其他插件。每个接收方还可以使用它自己的授权。请逐一核对作者、插件间的连接、登录服务和可接收访问令牌或正文的地址。
+模型插件可以将收到的消息发给**任何获准访问的地址**，也可以写入已授权的本机存储，或通过已获准的服务与事件传给其他插件。每个接收方还可以使用它自己的授权。请逐一核对作者、插件间的连接、登录服务和可接收访问令牌或正文的地址。
+
+### 按需申请联网
+
+已知地址和方法、需要 Marcel 代填账号时，用 `services.routes` 和 `http`。如果要自己实现登录、刷新或选择服务地址，从 2.14 起可在 `services.resources` 加入 `"network"`，并声明 `network.request`。这项权限可以是必需或可选，**只允许提出申请**。例如，给现有手动操作加一个可选的在线查询：
+
+```json
+{
+  "api": "^2.14",
+  "permissions": {"required":[],"optional":["network.request"]},
+  "services": {"resources":["network"]}
+}
+```
+
+先检查多步输入的 `grants`。有 `network.request` 时，可在 JavaScript 的 `run` 中发出以下步骤。WASM 直接输出相同的步骤对象。
+
+```js
+const { network } = await host.step({ network: {
+  endpoint: "https://api.example.com/items", method: "GET", query: { lang: "zh" }
+} })
+return { result: `状态 ${network.status}：${network.text}` }
+```
+
+- `endpoint` 和 `method` 必填。使用 HTTPS；仅回环 IP 可用 HTTP，例如 `http://127.0.0.1:8080/items`。地址不含用户信息、查询串或片段；`headers` 和 `query` 的值用字符串。方法为 `GET`、`HEAD`、`POST`、`PUT`、`PATCH`、`DELETE` 或 `OPTIONS`。除 `GET`、`HEAD` 外，可用 `body` 传 JSON 或 `text` 传文本，二选一。不自动重试或跟随重定向。
+- 响应形如 `{"network":{"status":200,"text":"示例","contentType":"text/plain"}}`，`contentType` 可能省略。与 `http` 不同，非 2xx 状态也交给插件，正文按 UTF-8 文本交付。宿主不转交其他响应头，也不会自动保存 Cookie。
+- 在手机上等待审批时可直接 `return {network:{endpoint,method:"GET",resume:{page:1}}}`，**不要用 `await host.step` 等待带 `resume` 的步骤**。宿主释放实例，收到响应后重新加载原修订，把 `resume` 和 `network` 并列传给同一操作。状态须是 JSON 对象且与响应一起放得进缓冲区。不带 `resume` 时，原实例和异步调用保留。模型转换完成后的最终 `$network` 请求没有下一步，不能带 `resume`。
+- 用户按来源（协议、主机和端口）和请求方法决定拒绝、仅允许本次，或允许到当前应用进程退出。后者也覆盖同一来源、同一方法下的其他路径，可在插件管理中撤回。换包、停用、改权或切换账号后，旧许可失效。重新批准不会恢复旧请求，已发送的数据无法收回。
+- A 调用 B 的服务、事件或环绕处理时，如果 B 需要联网，由 **B** 申请并使用自己的许可，不借用 A 的授权。审批期间，原调用及双方协作关系仍须有效。由 B 通过 `host.module` 运行的代码则没有独立身份，只能通过 B 显式提供的回调使用这些能力。
+- 请求不会自动带上 Marcel 管理的账号、渠道密钥或其他宿主凭据。自行登录时，插件负责自己的凭据和会话；普通设置、本机文本存储和日志都不是密钥库。
 
 ### 账号额度与查询参数
 
@@ -303,7 +367,7 @@ WASI 模块名为 `wasi_snapshot_preview1`。只提供下列标准签名，每�
 {"input":"","settings":{"nickname":"","details":true,"region":"east"},"accountId":"0035ff1d-0ac9-4157-a542-7f89cffcdca7","grants":["model.provider","account.use","network:models","network:quota","storage.local"]}
 ```
 
-声明了 `services.requires` 且非空时，首次输入还包含 `available`，列出本次有权调用且已就绪的能力标识。每次只输出一个步骤。通常宿主仍用原实例和同一编号调用 `run`，这次只传右栏的对象。需要跨步骤使用的设置和中间结果由实例自行保存。跨插件步骤可用 [`resume`](plugin-composition.md#手机上的多层调用) 交回实例名额。
+声明了 `services.requires` 且非空时，首次输入还包含 `available`，列出本次有权调用且已就绪的能力标识。要查版本或订阅人数用 [`modules`](plugin-composition.md#查询已连接的服务和事件)，要让其他插件在某次服务调用前后修改数据用 [`wrap`](plugin-composition.md#在服务调用前后处理数据)。每次只输出一个步骤。通常宿主仍用原实例和同一编号调用 `run`，这次只传右栏的对象。需要跨步骤使用的设置和中间结果由实例自行保存。跨插件步骤可用 [`resume`](plugin-composition.md#手机上的多层调用) 交回实例名额。
 
 | 插件输出 | 下一次输入或最终效果 |
 | --- | --- |
@@ -314,10 +378,10 @@ WASI 模块名为 `wasi_snapshot_preview1`。只提供下列标准签名，每�
 | `{"storage":{"op":"delete","key":"quota"}}` | `{"storage":{"key":"quota","value":null}}` |
 | `{"call":{"id":"text.lines","input":{"text":"  备份  "}}}` | 调用本机选定的实现，收到 `{"response":{"id":"text.lines","result":{"text":"备份"}}}`。见[能力调用](plugin-composition.md#调用服务) |
 | `{"emit":{"id":"text.checklist","input":{"count":2}}}` | 发布自定义事件，收到 `{"emitted":{"id":"text.checklist","delivered":1}}`。见[发布与订阅](plugin-composition.md#发布与订阅事件) |
-| `{"useOriginalRequest":true}` | 仅限 `requestOp`。完成准备，沿用 Marcel 最初生成的 Chat Completions 请求。即使经过多步操作，也不会把账号标识、设置、授权列表或上一步回包一并发给模型服务 |
-| `{"result":"剩余额度 42"}` | 完成手动操作，返回纯文本。模型操作的 `result` 必须为模型列表或请求 JSON 对象，例如 `{"result":{"data":[{"id":"demo"}]}}` |
+| `{"useOriginalRequest":true}` | 仅限固定地址的 `requestOp`。完成准备，沿用 Marcel 最初生成的 Chat Completions 请求。即使经过多步操作，也不会把账号标识、设置、授权列表或上一步回包一并发给模型服务 |
+| `{"result":"剩余额度 42"}` | 完成手动操作，返回纯文本。模型操作的 `result` 为模型列表、请求 JSON 对象或 [`$network` 请求描述](#由插件选择模型地址)，例如 `{"result":{"data":[{"id":"demo"}]}}` |
 
-- 如果模型服务可以直接接收 Chat Completions，请优先使用 `useOriginalRequest`，省去插件重复解析和拼接大段对话的开销。Marcel 仍会先把原请求交给插件，检查输入大小、授权和当前账号，再向清单中的模型地址发送请求。需要修改请求体时，把完整的新请求对象放入返回值的 `result` 字段。
+- 如果固定地址的模型服务可以直接接收 Chat Completions，请优先使用 `useOriginalRequest`，省去插件重复解析和拼接大段对话的开销。Marcel 仍会先把原请求交给插件，检查输入大小、授权和当前账号，再向清单中的模型地址发送请求。需要修改请求体时，把完整的新请求对象放入返回值的 `result` 字段。
 - 普通协作调用链共享 32 步宿主操作，包括网络、存储、状态、进度、等待、文件、主动申请、跨插件调用和事件投递，随后仍可返回最终结果。主动申请的 `tool` 占一步，经用户批准后，被调用的工具单独计算步骤，不能再发起 `tool`。流的 `read` 按下文单独记账。各步的完整输入和输出（包括 JSON 外层及转义）都要放得下各自的 `bufferBytes`。模型流的 `eventOp` 始终走原有事件协议，不能发起额外步骤。
 - 每次 `http` 路由请求最长 30 秒。宿主只接收 2xx 的 JSON 响应，空响应体转换为 `null`。只能填写路由预先声明的路径段、查询参数和元数据请求头，登录凭据由宿主附加。宿主不跟随重定向，不把响应头、失败原文或系统错误交给插件。权限不足、格式不符或请求失败即停止。先看 `grants`，在用户拒绝可选权限时提供可用的替代操作。
 - 存储键为非空字符串，值为字符串。每个包的全部账号共用 4 MiB，按键和值的 UTF-8 长度加每条 64 字节记账。单次写入独立提交。取消和失败不能撤回已经完成的写入或发出的请求。模型管理器重试时会从 `requestOp` 起重新执行，请把前置操作设计成可安全重复，避免重复扣费、创建任务或累加计数。
@@ -380,7 +444,7 @@ WASI 模块名为 `wasi_snapshot_preview1`。只提供下列标准签名，每�
 
 ### 扩展路由和流式连接
 
-接口 2.8 可以在 `services.routes` 的单条路由上开放下列字段。每条仍需用户授权 `network:<id>`。最终模型地址及宿主管理的文件传输要使用独立的固定路由。动态注册模型时也须预留固定的 JSON POST 路由。
+接口 2.8 可以在 `services.routes` 的单条路由上开放下列字段。每条仍需用户授权 `network:<id>`。使用 `services.routes` 的模型请求及宿主管理的文件传输要使用独立的固定路由。动态注册模型时也须预留固定的 JSON POST 路由。
 
 | 路由字段 | 用法 |
 | --- | --- |
@@ -403,7 +467,7 @@ WASI 模块名为 `wasi_snapshot_preview1`。只提供下列标准签名，每�
 
 ### 登录与凭据
 
-省略 `accounts.oauth` 时由用户手动填写密钥。鉴权头默认为 `Authorization`，前缀默认为 `"Bearer "`（含末尾空格）。宿主将前缀与当前账号的访问令牌或密钥直接拼接。无前缀要明确填 `""`。可自定义合法鉴权头和可打印 ASCII 前缀。不能覆盖主机、Cookie、来源、请求体、代理、连接、转发等控制头，详见[校验规则](../src-tauri/src/plugins/package/services.rs)。
+以下规则适用于宿主管理的 `services.accounts`。省略 `accounts.oauth` 时由用户手动填写密钥。鉴权头默认为 `Authorization`，前缀默认为 `"Bearer "`（含末尾空格）。宿主将前缀与当前账号的访问令牌或密钥直接拼接。无前缀要明确填 `""`。可自定义合法鉴权头和可打印 ASCII 前缀。不能覆盖主机、Cookie、来源、请求体、代理、连接、转发等控制头，详见[校验规则](../src-tauri/src/plugins/package/services.rs)。
 
 填写 `oauth` 时使用系统默认浏览器和公开客户端授权码流程。按 [RFC 8252 的回环回调](https://www.rfc-editor.org/rfc/rfc8252.html#section-7.3) 注册 `http://127.0.0.1:{动态端口}/oauth/callback`，服务方须允许端口变化。宿主生成独立的 `state` 与 [PKCE S256](https://www.rfc-editor.org/rfc/rfc7636.html#section-4.2) 验证串，等待浏览器回调最多 5 分钟。请勿将客户端密钥写进包。登录信息留在浏览器和宿主，插件只得到账号标识。
 
@@ -502,7 +566,7 @@ WASI 模块名为 `wasi_snapshot_preview1`。只提供下列标准签名，每�
 | `webFetch` | `{"url":"https://example.com/guide"}`。批量请求逐个网址调用 | `{"title":"插件指南","text":"网页正文"}` |
 | `memory` | 包含 `action`、`scopes` 和该操作所需字段 | 基本操作返回 `{"text":"…"}`，`list` 和 `apply` 返回下文的结构化对象，失败可用 `{"error":"未找到该条记忆"}` |
 
-网页工具只向插件传递查询所需字段。相关 URL 应为公开 HTTP(S) 地址，避免私网、嵌入式账号和含令牌的地址。网页地址是待处理的数据，插件没有自由访问它的权限。访问外部搜索或读取服务仍需声明固定路由。内置服务的密钥不会交给插件。
+网页工具只向插件传递查询所需字段。相关 URL 应为公开 HTTP(S) 地址，避免私网、嵌入式账号和含令牌的地址。网页地址是待处理的数据，插件没有自由访问它的权限。访问外部搜索或读取服务需要获准的固定路由，或另行[申请联网](#按需申请联网)。内置服务的密钥不会交给插件。
 
 **长期记忆** 每个操作都带 `scopes` 数组，例如 `[{"scope":"user","key":""},{"scope":"host","key":"…"}]`。Agent 只带用户全局、目标所在分组和目标机器中可用的范围。管理操作可以带多个目标。分组和机器使用对当前插件稳定的不透明键，不传连接名和主机凭据。换分组名会改变分组键。插件需要检查旧记录与移动目标都位于本次可用范围，不能仅凭记录 ID 操作。给模型的结果使用普通文本。
 

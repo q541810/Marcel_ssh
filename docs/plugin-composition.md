@@ -6,7 +6,7 @@
 
 - 插件自己需要查询时，可[调用本轮的其他工具](#调用本轮的其他工具)。要让多个插件依次处理同一次查询，可[按顺序处理工具调用](#按顺序处理工具调用)。
 - 两个插件互相提供能力时，先[声明服务和事件](#声明服务和事件)，再在本机[检查依赖](#检查依赖)。只需查看对方最新保存的值时，可以[共享状态](#在插件之间共享状态)。
-- 需要多个插件分别回答同一个问题时，可以[定义带返回值的扩展点](#定义带返回值的扩展点)。
+- 需要多个插件分别回答同一个问题时，可以[定义带返回值的扩展点](#定义带返回值的扩展点)。要在一次服务调用前后修改数据，用 [`wrap`](#在服务调用前后处理数据)。
 
 ## 离线试用
 
@@ -397,6 +397,21 @@ python examples/plugins/build.py tally-rust --test
 - `parameters` 校验传入的业务参数，`returns` 校验服务或扩展点返回的业务结果，沿用[工具的 JSON Schema 子集](plugin-api.md#声明工具)。省略时仍要收发 JSON 对象，不可传 `null`、顶层数组或重复键。文件单独传递，不在业务结构中放路径或附件字节。
 - `requires` 或 `subscribes` 对应的权限列为必需时，未授权、未完成选择或依赖失效都会阻止这个插件的调用。可选项缺失时，其他能力仍可工作。声明 `requires` 且非空的插件首次收到的[多步输入](plugin-api.md#多步操作)还包含 `available`，例如 `["text.lines"]`。调用可选服务前先检查这个数组，`grants` 只能说明有授权。
 
+### 查询已连接的服务和事件
+
+从 2.14 起，在多步操作中用 `const { modules } = await host.step({ modules: {} })`，或直接返回 `{"modules":{}}`。例如，待办清单已接好分行整理和两个清单事件订阅者时，宿主返回：
+
+```json
+{
+  "modules": {
+    "services": {"text.lines":{"version":"1.0.0"}},
+    "events": {"text.checklist":{"listeners":2}}
+  }
+}
+```
+
+`services` 按 `requires` 中的能力标识列出已就绪的服务及实际版本，未就绪的项不出现。`events` 按 `publishes` 中的标识给出接收方数量。这个查询只反映本次可用的协作关系，不列出所有已安装的插件，也不能替用户选择或授权。若只需知道可选服务能否调用，先看 `available` 即可。
+
 ### 调用服务
 
 手动操作、模型的 `modelsOp` 和 `requestOp`、工具、服务和事件处理都能按授权发出 `call` 或 `emit`。模型流的 `eventOp` 只做事件转换。手动操作和模型入口不能直接发出 `progress` 或 `wait`，它们调用的服务和订阅者可以使用这两步。有进度显示的入口会收到下游进度。
@@ -490,7 +505,7 @@ python examples/plugins/build.py tally-rust --test
 
 例如，一个知识库插件想让其他插件提供检索结果。它可以自己定义查询参数、回答格式和收集方式。用户在本机选择哪些检索插件参与，新增实现无需修改知识库插件。只需固定一家处理时，可以直接用[调用服务](#调用服务)。
 
-双方使用接口 2.9，在同一标识上声明相同的 `dispatch`。**发起方和处理方分别授权。** 原来的单向事件权限不能读取结果，普通事件与扩展点也不能在同一个数组里重名。以下是两个清单中的相关片段。
+`collect` 和 `first` 从接口 2.9 起可用，双方在同一标识上声明相同的 `dispatch`。**发起方和处理方分别授权。** 原来的单向事件权限不能读取结果，普通事件与扩展点也不能在同一个数组里重名。以下是两个清单中的相关片段。
 
 **发起方** 通过已有的手动操作、工具等入口发起查询。这里要求各处理方返回含 `title` 的对象。
 
@@ -539,6 +554,68 @@ python examples/plugins/build.py tally-rust --test
 
 处理失败、返回不合规、执行中撤权或取消都会中止本次调用，不交付部分结果，也不会把失败当作跳过。已完成的写入和外部请求仍然生效。处理方不能在这个回调中主动申请宿主操作。可按下节规则通过 `emit.files` 转交文件，回答只返回业务对象，保留字段 `files` 请省略。发起方的 `bufferBytes` 要装得下所有返回值、外层 JSON 和 [`resume`](#手机上的多层调用)。
 
+### 在服务调用前后处理数据
+
+从 2.14 起，可让其他插件先改服务的参数，再加工返回值。例如待办清单仍调用 `text.lines`，但允许用户接入一个插件，在分行前去掉多余的空白，分行后加上标题。只有主动发出的 `wrap` 才会经过这些处理方，普通 `call` 不变。
+
+**调用方** 同时声明要调用的服务和一个 `dispatch: "around"` 扩展点。两个标识用途不同：`service` 选服务，`id` 选扩展点。
+
+```json
+{
+  "api":"^2.14",
+  "permissions":{"required":["require:text.lines","point:text.format"],"optional":[]},
+  "services":{
+    "requires":[{"id":"text.lines","name":"整理分行","version":"^1"}],
+    "publishes":[{
+      "id":"text.format","name":"加工清单","version":"1.0.0","dispatch":"around",
+      "parameters":{"type":"object","properties":{"text":{"type":"string"}},"required":["text"]},
+      "returns":{"type":"object","properties":{"text":{"type":"string"}},"required":["text"]}
+    }]
+  }
+}
+```
+
+**处理方** 也要写 `around`，并取得响应权限。用户在调用方选择 `text.lines` 的提供方，再分别在各处理方选择扩展点来源。普通的发布和订阅权限不能代替这两端的授权。
+
+```json
+{
+  "api":"^2.14",
+  "permissions":{"required":["respond:text.format"],"optional":[]},
+  "services":{"subscribes":[
+    {"id":"text.format","name":"加工清单","version":"^1","dispatch":"around","op":3}
+  ]}
+}
+```
+
+调用方用 `wrap` 而不是 `emit`。JavaScript 示例：
+
+```js
+const { wrapped } = await host.step({ wrap: {
+  id: "text.format", service: "text.lines", input: { text: "  苹果  " }
+} })
+return { result: wrapped.result.text }
+```
+
+处理方的 `op:3` 在[多步输入](plugin-api.md#多步操作)的 `input` 中收到 `id`、`phase` 和 `arguments`。下面的例子把本次标题放在 `state` 里，返回时再取出：
+
+```js
+export function run(op, input) {
+  const msg = JSON.parse(input).input
+  if (msg.phase === "before") {
+    const text = msg.arguments.text.trim()
+    if (!text) return { result: { result: { text: "清单为空" } } }
+    return { result: { next: { text }, state: { title: "待办" } } }
+  }
+  return { result: { result: { text: `${msg.state.title}：${msg.result.text}` } } }
+}
+```
+
+1. 宿主按订阅插件标识升序调用 `before`。外层 `result` 是多步操作的结束标志；里面的 `next` 对象才是下一家收到的参数。不改参数就原样传给 `next`。也可以改为返回内层 `result`，直接给出结果，跳过后续处理方和原服务。
+2. 没有提前返回时，宿主用最后的参数调用选定的原服务一次。没有处理方也照常调用。
+3. 只有返回过 `next` 的处理方才会按相反顺序收到 `after`。这时除 `id`、`phase`、`arguments` 外，还有当前 `result` 和该处理方自己留下的 `state` 对象（未传时为 `null`）。返回的内层 `result` 交给上一家。比如甲先通过、乙提前返回，就只再调用甲的 `after`。
+
+上例的调用方收到 `{"wrapped":{"id":"text.format","result":{"text":"待办：苹果"}}}`。`wrap` 不传文件。要让出实例，在 `wrap` 内加 [`resume`](#手机上的多层调用)，它会随 `wrapped` 一起交回调用方，与处理方的 `state` 无关。
+
 ### 传递文件
 
 使用[文件操作](plugin-api.md#进度等待和文件)得到的 `id`，在 `call` 或 `emit` 中明确列出本次愿意交给对方的文件。例如 `{"call":{"id":"image.resize","input":{"width":480},"files":["本次图片标识"]}}`。没有文件时可省略 `files`。
@@ -557,12 +634,12 @@ python examples/plugins/build.py tally-rust --test
 
 ### 手机上的多层调用
 
-WASM 和 JavaScript 模块共用运行名额，手机同时最多两个，桌面四个。待办清单调用分行整理，分行整理再调用逐行去重，如果两个上游都保留实例，就需要三个名额。让待办清单或分行整理在 `call` 中加入 `resume` 即可让出一个。`emit` 也支持这样做。
+WASM 和 JavaScript 模块共用运行名额，手机同时最多两个，桌面四个。待办清单调用分行整理，分行整理再调用逐行去重，如果两个上游都保留实例，就需要三个名额。让待办清单或分行整理在 `call` 中加入 `resume` 即可让出一个。`emit` 和 `wrap` 也支持这样做。
 
 自动化会为前台留一个名额。包括下游插件在内，自动化在手机上最多用一个名额，桌面最多用三个。手机上的自动化调用其他插件时，每一层都要用 `resume` 交回名额。
 
-- `call` 和 `emit` 可省略 `resume`。此时宿主保留上游实例，回复送到同一个实例。没有足够名额时，调用会报错。[申请调用其他工具](#调用本轮的其他工具)的 `tool` 步骤必须带 `resume`。
-- `resume` 必须是对象，可以是 `{}`。宿主在执行下游操作前释放发起方实例，返回时重新加载同一修订，用原操作编号调用 `run`。原来的实例内存已经丢失。把继续所需的状态放入 `resume`，它会与 `response`、`emitted` 或 `tool` 一起返回，不会交给下游插件。
+- `call`、`emit` 和 `wrap` 可省略 `resume`。此时宿主保留上游实例，回复送到同一个实例。没有足够名额时，调用会报错。[申请调用其他工具](#调用本轮的其他工具)的 `tool` 步骤必须带 `resume`。
+- `resume` 必须是对象，可以是 `{}`。宿主在执行下游操作前释放发起方实例，返回时重新加载同一修订，用原操作编号调用 `run`。原来的实例内存已经丢失。把继续所需的状态放入 `resume`，它会与 `response`、`emitted`、`wrapped` 或 `tool` 一起返回，不会交给下游插件。
 - `service.capability` 与 `call` 一样可在 `input` 旁写 `resume`。JavaScript 模块需要让出实例时，直接返回整步对象，不能用 `await host.step(...)` 等待恢复。
 - 每个插件都按自己的 `bufferBytes` 收发数据。要为结果、`resume` 和外层 JSON 一起预留空间。`resume` 只管这次调用，不能在应用关闭后恢复。
 
