@@ -127,6 +127,7 @@ extension_keys!(HookEvent {
     HistoryView => "historyView",
     ContextAssembly => "contextAssembly",
     ToolRegistry => "toolRegistry",
+    ToolChain => "toolChain",
 });
 
 impl HookEvent {
@@ -149,7 +150,8 @@ impl HookEvent {
     }
 
     pub(super) fn needs_27(self) -> bool {
-        !self.needs_29()
+        self != Self::ToolChain
+            && !self.needs_29()
             && !self.needs_28()
             && !matches!(
                 self,
@@ -167,7 +169,8 @@ impl HookEvent {
 
     /// 影响模型行为的扩展必须由用户明确选入本轮对话组合。
     pub(crate) fn profile_only(self) -> bool {
-        self.needs_29()
+        self == Self::ToolChain
+            || self.needs_29()
             || self.needs_28()
             || self.needs_27()
             || matches!(self, Self::AgentMode | Self::AgentContext | Self::Workflow)

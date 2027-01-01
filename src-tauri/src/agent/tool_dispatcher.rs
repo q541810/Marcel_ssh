@@ -21,6 +21,9 @@ use crate::llm::provider::{LlmConfig, LlmMessage, ToolCall};
 use crate::llm::registry::NetPolicy;
 use crate::AppState;
 
+#[path = "nested_queries.rs"]
+mod nested_queries;
+
 /// 事件同步序列化，直接借用随后还要交给对话的参数、正文和附件。
 #[derive(Serialize)]
 #[serde(tag = "type", rename = "toolResult", rename_all = "camelCase")]
@@ -487,11 +490,11 @@ impl ToolDispatcher {
         }
         let propose = self
             .hooks
-            .plan_tool(tc, &self.registry, &self.agent_settings);
+            .plan_tool(tc, &self.registry, &self.agent_settings, ctx);
         tokio::select! {
             biased;
             () = crate::agent::tools::task_cancelled(ctx) => Err("任务已取消".into()),
-            result = self.hooks.guard_controls(propose) => result?,
+            result = Box::pin(self.hooks.guard_controls(Box::pin(propose))) => result?,
         }
     }
 
@@ -500,7 +503,7 @@ impl ToolDispatcher {
     /// `prefetch` = 本轮的模型审批预取（见 [`ApprovalPrefetch`]）。给了且里面有
     /// 这个调用的判定，模型审批段直接取它，不再现发一次请求；没有就照旧现判。
     pub(super) async fn dispatch(
-        &self,
+        self: &std::sync::Arc<Self>,
         tc: &ToolCall,
         ctx: &mut ToolContext,
         event_name: &str,
@@ -665,6 +668,7 @@ impl ToolDispatcher {
         ) {
             return DispatchResult::cancelled_before_start(effective_disposition);
         }
+        ctx.invoke_tool = self.nested_invoker(ctx, &tool);
         let out = if self.hooks.manages_query(tool.as_ref()) {
             // 只有明确标记的只读查询进入可中断分支，命令、写入、收费服务无此路径。
             let ctx = &*ctx;
@@ -676,7 +680,7 @@ impl ToolDispatcher {
                 () = crate::agent::tools::task_cancelled(ctx) => {
                     return DispatchResult::cancelled_before_start(effective_disposition);
                 }
-                result = self.hooks.guard_controls(query) => match result.and_then(|value| value) {
+                result = Box::pin(self.hooks.guard_controls(Box::pin(query))) => match result.and_then(|value| value) {
                     Ok(out) => out,
                     Err(reason) => return DispatchResult::blocked("查询策略未通过", reason, Disposition::Deny),
                 }

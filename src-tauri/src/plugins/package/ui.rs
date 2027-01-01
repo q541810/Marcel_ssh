@@ -265,6 +265,15 @@ impl UiContribution {
             .any(|root| ui_nodes::shared_nodes(root).next().is_some())
     }
 
+    pub(in crate::plugins) fn store_keys(&self) -> impl Iterator<Item = &str> {
+        let mut seen = HashSet::new();
+        self.inline
+            .iter()
+            .chain(&self.view)
+            .flat_map(ui_nodes::store_keys)
+            .filter(move |key| seen.insert(*key))
+    }
+
     fn states(&self) -> impl Iterator<Item = &str> {
         self.inline
             .iter()
@@ -545,6 +554,12 @@ fn check_shared_state(entries: &[UiContribution]) -> Result<()> {
 }
 
 impl Manifest {
+    pub(super) fn needs_ui_211(&self) -> bool {
+        self.ui
+            .iter()
+            .any(|entry| entry.store_keys().next().is_some())
+    }
+
     pub(super) fn needs_ui_210(&self) -> bool {
         self.ui.iter().any(UiContribution::uses_shared_state)
     }
@@ -638,11 +653,26 @@ impl Manifest {
             .collect();
         let mut operations = HashSet::new();
         let mut states = HashSet::new();
+        let store_keys: HashSet<_> = self
+            .services
+            .iter()
+            .flat_map(|s| {
+                s.stores
+                    .iter()
+                    .map(|spec| spec.id.as_str())
+                    .chain(s.store_imports.iter().map(String::as_str))
+            })
+            .collect();
         for entry in &self.ui {
             if !declared.remove(entry.id.as_str()) {
                 return Err(invalid("每个界面入口须有唯一标识和对应的 ui:<id> 权限"));
             }
             entry.check(self)?;
+            if entry.store_keys().any(|key| !store_keys.contains(key)) {
+                return Err(invalid(
+                    "请先在 services.stores 或 services.storeImports 中声明界面要显示的状态",
+                ));
+            }
             operations.extend(entry.host_operations());
             states.extend(entry.states());
         }

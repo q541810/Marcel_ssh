@@ -7,14 +7,13 @@ use tauri::State;
 use tokio::sync::broadcast::error::RecvError;
 
 use crate::agent::tools::{
-    deepseek_api,
     plugin::{prepare_images, PendingPublication, PluginAccess},
-    plugin_web::WebRequest,
+    plugin_web::{builtin_choice, WebRequest},
 };
 use crate::config::keychain::WebCredentials;
-use crate::config::settings::{
-    ExperimentalSettings, HttpFetchMode, WebSearchApiProvider, WebSearchEndpoint, WebSearchMode,
-};
+use crate::config::settings::ExperimentalSettings;
+#[cfg(test)]
+use crate::config::settings::{HttpFetchMode, WebSearchApiProvider, WebSearchMode};
 use crate::data::DataSourceId;
 use crate::error::AppError;
 use crate::plugins::{
@@ -84,79 +83,6 @@ fn image_reply(files: Vec<PluginArtifact>) -> ServiceReply {
 
 fn changed() -> PluginError {
     PluginError::Denied("对话或服务已更改，请重新确认本次操作".into())
-}
-
-fn custom_origin(raw: &str) -> Result<String> {
-    // URL 中的路径和参数可能含非公开信息。确认时只展示来源，签名仍绑定完整配置。
-    let checked = deepseek_api::validate_endpoint_url(raw, "plugin")
-        .map_err(|_| PluginError::Denied("请先检查设置中自定义服务的地址".into()))?;
-    Ok(url::Url::parse(&checked)
-        .map_err(|_| changed())?
-        .origin()
-        .ascii_serialization())
-}
-
-/// 只比较相关设置。切换主题不应中断生图，切换搜索 API 后不能使用旧的确认。
-fn builtin_choice(kind: ProviderKind, exp: &ExperimentalSettings) -> Result<(String, Value)> {
-    match kind {
-        ProviderKind::WebSearch => {
-            let mode = exp.web_search_v2.mode;
-            if mode != WebSearchMode::Api {
-                let host = match exp.web_search_endpoint {
-                    WebSearchEndpoint::Cn => "cn.bing.com",
-                    WebSearchEndpoint::Www => "www.bing.com",
-                };
-                return Ok((
-                    format!("内置搜索 · {host}"),
-                    json!([mode, exp.web_search_endpoint]),
-                ));
-            }
-            let provider = exp.web_search_v2.provider;
-            let name = match provider {
-                WebSearchApiProvider::Brave => "Brave",
-                WebSearchApiProvider::Tavily => "Tavily",
-                WebSearchApiProvider::Keenable => "Keenable",
-                WebSearchApiProvider::Deepseek => "DeepSeek",
-                WebSearchApiProvider::Custom => {
-                    return Ok((
-                        format!(
-                            "自定义搜索 · {}",
-                            custom_origin(&exp.web_search_custom.url)?
-                        ),
-                        json!([mode, provider, exp.web_search_custom]),
-                    ))
-                }
-            };
-            Ok((format!("内置搜索 · {name}"), json!([mode, provider])))
-        }
-        ProviderKind::WebFetch => {
-            let mode = exp.http_fetch_mode;
-            Ok(match mode {
-                HttpFetchMode::Browser | HttpFetchMode::Html => (
-                    "本机读取公开网页 · 不带浏览器登录状态，不跟随跳转".into(),
-                    json!(mode),
-                ),
-                HttpFetchMode::Deepseek => ("网页读取 · DeepSeek".into(), json!(mode)),
-                HttpFetchMode::Tavily => (
-                    "网页读取 · Tavily".into(),
-                    json!([
-                        mode,
-                        exp.web_search_v2.provider == WebSearchApiProvider::Tavily
-                    ]),
-                ),
-                HttpFetchMode::Custom => (
-                    format!(
-                        "自定义网页读取 · {}",
-                        custom_origin(&exp.http_fetch_custom.url)?
-                    ),
-                    json!([mode, exp.http_fetch_custom]),
-                ),
-            })
-        }
-        _ => Err(PluginError::Denied(
-            "请先在本机插件或当前对话组合中选择生图服务".into(),
-        )),
-    }
 }
 
 enum Input {

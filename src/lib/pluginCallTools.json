@@ -1,0 +1,10 @@
+{
+  "search_files": {"label":"搜索文件","chain":true},
+  "read_file": {"label":"读取文件","chain":false},
+  "list_directory": {"label":"列出目录","chain":false},
+  "system_info": {"label":"系统信息","chain":false},
+  "connection_info": {"label":"连接信息","chain":false},
+  "web_search": {"label":"联网搜索","chain":true},
+  "http_get": {"label":"网页获取","chain":true},
+  "job_list": {"label":"后台作业列表","chain":true}
+}

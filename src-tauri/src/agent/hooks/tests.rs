@@ -336,6 +336,7 @@ fn observers() -> (PluginHooks, mpsc::Receiver<Notification>, tempfile::TempDir)
     let hooks = Hooks {
         host,
         output_tools: BTreeMap::new(),
+        chain_tools: BTreeMap::new(),
         processed_tools: Mutex::default(),
         active: AtomicBool::new(true),
         targets,

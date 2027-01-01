@@ -139,6 +139,13 @@ impl Contributions {
         if self.ui.iter().any(UiContribution::uses_shared_state) {
             return Err(invalid("共享选项须随安装包提供，不能动态注册"));
         }
+        if self
+            .ui
+            .iter()
+            .any(|entry| entry.store_keys().next().is_some())
+        {
+            return Err(invalid("结构化状态控件须随安装包提供，不能动态注册"));
+        }
         services.tools.extend_from_slice(&self.tools);
         services.provides.extend_from_slice(&self.provides);
         services

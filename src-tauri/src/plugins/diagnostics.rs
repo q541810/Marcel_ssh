@@ -104,6 +104,7 @@ impl From<ExtensionCall<'_>> for Kind {
                 HookEvent::HistoryView => "历史编排",
                 HookEvent::ContextAssembly => "上下文组装",
                 HookEvent::ToolRegistry => "工具编排",
+                HookEvent::ToolChain => "顺序处理工具调用",
             },
         })
     }

@@ -24,6 +24,135 @@ fn read(json: &Value) -> Result<Manifest> {
     Ok(parse(&archive(json.to_string().as_bytes()))?.manifest)
 }
 
+fn store_bundle() -> Value {
+    let mut m = bundle();
+    m["api"] = json!("^2");
+    m["permissions"]["optional"] = json!([
+        "ui:extra",
+        "store:status",
+        "require:metrics",
+        "store.read:metrics",
+        "catalog.publish"
+    ]);
+    m["services"] = json!({
+        "catalog":{"op":2},
+        "stores":[{"id":"status","name":"本机进度"}],
+        "storeImports":["metrics"],
+        "requires":[{"id":"metrics","name":"设备指标","version":"^1"}]
+    });
+    m["ui"][1]["slot"] = json!("app.status");
+    m
+}
+
+#[test]
+fn store_nodes_bind_only_declared_keys_and_never_infer_grants() {
+    let mut package = store_bundle();
+    package["ui"][0]["view"] = json!({"kind":"stack","children":[
+        {"kind":"store","label":"当前任务","key":"status","path":"/stats/~0~1"},
+        {"kind":"row","children":[
+            {"kind":"chart","label":"延时","variant":"line","from":"store","store":"metrics","path":"/history"},
+            {"kind":"table","label":"运行情况","from":"store","store":"status","path":"/jobs","columns":[{"key":"name","label":"名称"}]}
+        ]},
+        {"kind":"list","label":"待办","from":"store","store":"status","path":"/items"},
+        {"kind":"tree","label":"设备","from":"store","store":"metrics","path":""}
+    ]});
+    package["ui"][1]["inline"] = json!({"kind":"store","label":"指标","key":"metrics"});
+    let mut m = read(&package).unwrap();
+    assert_eq!(
+        m.ui[0].store_keys().collect::<Vec<_>>(),
+        ["status", "metrics"]
+    );
+    assert_eq!(m.ui[1].store_keys().collect::<Vec<_>>(), ["metrics"]);
+    m.check_grants(&["ui:panel".into()]).unwrap();
+    m.platforms = vec!["windows".into(), "android".into()];
+    let releases = [Release {
+        manifest: &m,
+        withdrawn: false,
+    }];
+    for platform in ["windows", "android"] {
+        let current = Device {
+            platform,
+            api: "2.11.0",
+            ..Device::CURRENT
+        };
+        let old = Device {
+            api: "2.10.99",
+            ..current
+        };
+        assert_eq!(current.select_compatible(&m.id, &releases, None), Some(0));
+        assert_eq!(old.select_compatible(&m.id, &releases, None), None);
+    }
+    // 固定表格行只是文本数据，不声明任何状态读取。
+    package["ui"][0]["view"] = json!({"kind":"table","label":"静态表格",
+        "columns":[{"key":"label","label":"字段"}],
+        "data":[{"kind":"store","label":"值","key":"status"}]
+    });
+    let m = read(&package).unwrap();
+    assert_eq!(m.ui[0].store_keys().count(), 0);
+}
+
+#[test]
+fn store_nodes_reject_undeclared_keys_mixed_sources_and_form_targets() {
+    let mut package = store_bundle();
+    for invalid in [
+        json!({"kind":"store","label":"未知","key":"unknown"}),
+        json!({"kind":"store","label":"通配","key":"*"}),
+        json!({"kind":"store","key":"status"}),
+        json!({"kind":"store","label":"模板","key":"{{result}}"}),
+        json!({"kind":"store","label":"路径","key":"status","path":"name"}),
+        json!({"kind":"store","label":"转义","key":"status","path":"/~2"}),
+        json!({"kind":"store","label":"回填","key":"status","field":"target"}),
+        json!({"kind":"store","label":"动作","key":"status","action":"echo"}),
+        json!({"kind":"store","label":"脚本","key":"status","script":"render()"}),
+        json!({"kind":"store","label":"来源","key":"status","from":"source"}),
+        json!({"kind":"list","label":"无来源","store":"status"}),
+        json!({"kind":"list","label":"无标识","from":"store"}),
+        json!({"kind":"list","label":"未知","from":"store","store":"unknown"}),
+        json!({"kind":"list","label":"回填","from":"store","store":"status","field":"target"}),
+        json!({"kind":"tree","label":"频道","from":"store","store":"metrics","channel":"devices"}),
+        json!({"kind":"tree","label":"固定","from":"store","store":"metrics","data":[]}),
+        json!({"kind":"chart","label":"路径","from":"store","store":"metrics","path":"bad","variant":"line"}),
+        json!({"kind":"table","label":"回填","from":"store","store":"status","columns":[{"key":"value","label":"值"}],"field":"target","selectKey":"value"}),
+    ] {
+        package["ui"][0]["view"] = json!({"kind":"row","children":[
+            {"kind":"input","id":"target","label":"目标"},invalid
+        ]});
+        assert!(read(&package).is_err(), "{invalid}");
+    }
+    let mut label = store_bundle();
+    label["ui"][1] = json!({"id":"extra","label":"模型","slot":"agent.model.label","mode":"replace",
+        "inline":{"kind":"store","label":"覆盖名称","key":"status"}
+    });
+    assert!(read(&label).is_err());
+    let mut source = store_bundle();
+    source["ui"][1] = json!({"id":"extra","label":"消息","slot":"agent.message.body","mode":"replace",
+        "inline":{"kind":"list","label":"原文","from":"source","store":"status"}
+    });
+    assert!(read(&source).is_err());
+    let mut plain = bundle();
+    plain["api"] = json!("^2.11");
+    plain["ui"][0]["view"] = json!({"kind":"store","key":"status","label":"进度"});
+    assert!(read(&plain).is_err());
+}
+
+#[test]
+fn store_nodes_cannot_be_added_by_catalog_even_for_a_previously_authorized_store() {
+    let base = read(&store_bundle()).unwrap();
+    let append = |child: Value| {
+        Contributions::parse(json!({"ui":[{
+            "id":"live","slot":"app.workspace","label":"扩展",
+            "view":{"kind":"row","children":[child]}
+        }]}))
+        .unwrap()
+        .merge(base.clone())
+    };
+    append(json!({"kind":"list","label":"静态记录","data":["示例"]})).unwrap();
+    assert!(append(json!({"kind":"store","label":"标题","key":"status"})).is_err());
+    assert!(
+        append(json!({"kind":"list","label":"记录","from":"store","store":"metrics"})).is_err()
+    );
+}
+
 #[test]
 fn shared_choices_need_210_even_with_a_broad_version_range() {
     let mut package = bundle();

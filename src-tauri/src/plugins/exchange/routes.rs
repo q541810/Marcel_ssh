@@ -104,6 +104,33 @@ impl ExchangeSnapshot {
         Ok(self.endpoints(id, revision)?.required.clone())
     }
 
+    /// A 依赖 B、B 依赖 C 时，C 被撤销也要使 A 的旧快照失效。
+    /// 执行和界面只读共用这条路径，订阅按依赖方向验证发布者。
+    pub(in crate::plugins) fn visit_required(
+        &self,
+        id: &str,
+        revision: &str,
+        mut visit: impl FnMut(ExchangeRoute) -> Result<()>,
+    ) -> Result<()> {
+        let mut pending = vec![(id.to_owned(), revision.to_owned())];
+        let mut seen = std::collections::HashSet::new();
+        while let Some((id, revision)) = pending.pop() {
+            if !seen.insert(id.clone()) {
+                continue;
+            }
+            for route in self.required_routes(&id, &revision)? {
+                let peer = if route.target.id == id {
+                    &route.source
+                } else {
+                    &route.target
+                };
+                pending.push((peer.id.clone(), peer.revision.clone()));
+                visit(route)?;
+            }
+        }
+        Ok(())
+    }
+
     /// 长任务可能在另一进程恢复，须核对启动时可到达的协作双方和具体选择。
     /// 仅遍历这个入口相关的边；无关插件的切换不会使任务失效。
     pub(in crate::plugins) fn job_routes(

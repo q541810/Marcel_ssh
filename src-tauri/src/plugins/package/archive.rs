@@ -251,6 +251,15 @@ fn read_manifest(bytes: &[u8]) -> Result<Manifest> {
             semver::Version::new(2, 0, 0),
         )?;
         let services = &json["services"];
+        if range.matches(&semver::Version::new(2, 10, u64::MAX))
+            && ["callTools", "chainTools", "stores", "storeImports"]
+                .iter()
+                .any(|&name| services[name].as_array().is_some_and(Vec::is_empty))
+        {
+            return Err(invalid(
+                "兼容 2.10 时请省略空的工具调用、处理链和状态列表，或把 api 下限设为 2.11",
+            ));
+        }
         if range.matches(&semver::Version::new(2, 8, u64::MAX))
             && [&json["runtimeFeatures"], &services["importers"]]
                 .iter()

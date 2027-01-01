@@ -1,6 +1,8 @@
 //! 工具改写只产生候选调用。审批、执行以及结果归属由原调度器负责。
 //! toolResult 只能看到执行状态。另行授权的 toolOutput 只处理指定工具生成的公开投影。
 
+#[path = "tool_chain.rs"]
+pub(super) mod chain;
 #[path = "tool_execution.rs"]
 pub(in crate::agent) mod execution;
 
@@ -13,7 +15,7 @@ use super::{
 };
 use crate::agent::risk::Disposition;
 use crate::agent::task::AgentMode;
-use crate::agent::tools::{AgentTool, ToolRegistry};
+use crate::agent::tools::{AgentTool, ToolContext, ToolRegistry};
 use crate::config::settings::AgentModeSettings;
 use crate::plugins::valid_label;
 use crate::AppState;
@@ -311,8 +313,9 @@ impl Hooks {
 
 impl PluginHooks {
     pub(in crate::agent) fn plans_tools(&self) -> bool {
-        self.active()
-            .is_some_and(|hooks| hooks.targets.contains_key(&HookEvent::ToolPlan))
+        self.active().is_some_and(|hooks| {
+            hooks.targets.contains_key(&HookEvent::ToolPlan) || !hooks.chain_tools.is_empty()
+        })
     }
 
     pub(in crate::agent) fn annotates_tools(&self) -> bool {
@@ -321,6 +324,20 @@ impl PluginHooks {
     }
 
     pub(in crate::agent) async fn plan_tool(
+        &self,
+        original: &ToolCall,
+        registry: &ToolRegistry,
+        settings: &AgentModeSettings,
+        ctx: &ToolContext,
+    ) -> Result<Option<(ToolCall, String)>, String> {
+        // 旧版处理者各自只看模型原提案，保留多改写冲突检查。只有明确声明
+        // toolChain 的处理者才接收前一步的公开参数，并且不能再改工具名。
+        let proposal = self.plan_tool_once(original, registry, settings).await?;
+        self.chain_arguments(original, registry, ctx, proposal)
+            .await
+    }
+
+    async fn plan_tool_once(
         &self,
         original: &ToolCall,
         registry: &ToolRegistry,

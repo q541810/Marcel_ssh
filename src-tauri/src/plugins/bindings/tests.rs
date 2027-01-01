@@ -327,7 +327,7 @@ fn hook_package(required: &[&str]) -> Vec<u8> {
             .collect();
         m["api"] = json!("^2.3");
         m["permissions"] = json!({"required":required,"optional":optional});
-        m["services"] = json!({"hooks":hooks,"outputTools":["job_list"]});
+        m["services"] = json!({"hooks":hooks,"outputTools":["job_list"],"chainTools":["job_list"]});
     })
 }
 

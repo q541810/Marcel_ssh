@@ -74,6 +74,13 @@ pub(super) struct Paused {
     extension: bool,
 }
 
+/// 协作请求在已有的池中借还。主任务里的嵌套工具先彻底归还名额，
+/// 确认、执行和分享结束后再按本轮原依赖的峰值重新申请。
+pub(super) enum ResumeSlots<'a> {
+    Borrow(&'a Pool),
+    Acquire(usize),
+}
+
 /// 旧客户端要求完整路径是单个插件标识，否则连其他设置也无法同步。
 /// 长度以 ASCII 字节计，允许插件与供应商名称都含分隔符，不允许多层编码。
 pub(crate) fn model_channel_parts(id: &str) -> Option<(&str, Option<&str>)> {
@@ -383,7 +390,7 @@ impl GuestSession {
     pub(super) async fn resume(
         &mut self,
         host: &PluginManager,
-        pool: &Pool,
+        slots: ResumeSlots<'_>,
         target: &Target,
         paused: Paused,
     ) -> Result<()> {
@@ -393,9 +400,15 @@ impl GuestSession {
         let current = ticket
             .wait(blocking(move || enabled(&registry, &key)))
             .await?;
-        let slot = host
-            .execution
-            .borrow_slot(pool, extension.then_some(target), extension)?;
+        let key = extension.then_some(target);
+        let slot = match slots {
+            ResumeSlots::Borrow(pool) => host.execution.borrow_slot(pool, key, extension)?,
+            ResumeSlots::Acquire(count) => {
+                ticket
+                    .wait(host.execution.reserve_group(key, extension, count))
+                    .await?
+            }
+        };
         let dispatch = self.workflow.as_ref().and_then(|w| w.dispatch.clone());
         let restored = Self::load(
             host.registry.clone(),

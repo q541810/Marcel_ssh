@@ -574,7 +574,7 @@ pub(super) async fn run_agent_loop(
     };
 
     // Create the dispatcher once and reuse it.
-    let dispatcher = ToolDispatcher::new(
+    let dispatcher = std::sync::Arc::new(ToolDispatcher::new(
         mode.clone(),
         approval_mode,
         agent_settings.clone(),
@@ -586,7 +586,7 @@ pub(super) async fn run_agent_loop(
         approval_cfg,
         jev_cfg,
         hooks.clone(),
-    );
+    ));
 
     // 设置快照的共享句柄：dispatcher 的审批判定用的是上面那份 `agent_settings.clone()`
     // （任务启动时读的一次），工具 ctx 也拿同一份 —— `local_subagent` 要在自己内部

@@ -40,6 +40,8 @@ pub fn capability_catalog() -> Value {
         "providers": ProviderKind::ALL,
         "hooks": HookEvent::ALL,
         "profileOnlyHooks": profile_only,
+        "callTools": super::package::query_tools(false),
+        "chainTools": super::package::query_tools(true),
         "automationEvents": [
             AutomationEvent::Timer, AutomationEvent::Connected,
             AutomationEvent::Disconnected, AutomationEvent::FilesChanged
@@ -80,6 +82,14 @@ mod tests {
         assert_eq!(catalog["jobs"]["requires"], json!([STORAGE_LOCAL]));
         assert_eq!(catalog["providers"], json!(ProviderKind::ALL));
         assert_eq!(catalog["hooks"], json!(HookEvent::ALL));
+        assert!(catalog["callTools"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("read_file")));
+        assert_eq!(
+            catalog["chainTools"],
+            json!(["http_get", "job_list", "search_files", "web_search"])
+        );
         let controls = catalog["profileOnlyHooks"].as_array().unwrap();
         for event in HookEvent::ALL {
             assert_eq!(controls.contains(&json!(event)), event.profile_only());

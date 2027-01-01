@@ -182,6 +182,7 @@ fn no_parallel_or_detached_steps_and_no_unresolvable_wait() {
         "host.step({storage:{op:'get',key:'x'}}); return {result:'ok'}",
         "await Promise.all([host.step({http:{route:'a'}}),host.step({http:{route:'b'}})])",
         "await host.step({call:{id:'a',input:{},resume:null}})",
+        "await host.step({tool:{name:'job_list',arguments:{},resume:{}}})",
         "await host.step({result:'ok'})",
     ] {
         let mut guest = load(

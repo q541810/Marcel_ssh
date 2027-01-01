@@ -56,8 +56,21 @@ pub struct Progress {
     pub percent: Option<u8>,
 }
 
+pub(crate) type ToolInvoker = Arc<
+    dyn for<'a> Fn(
+            String,
+            Value,
+            futures::future::BoxFuture<'a, Result<()>>,
+        ) -> futures::future::BoxFuture<'a, Result<Value>>
+        + Send
+        + Sync,
+>;
+
 #[derive(Default)]
 pub struct ExtensionContext {
+    pub(crate) invoke_tool: Option<ToolInvoker>,
+    /// 由另一项对话工具申请时，目标只能返回主动公开的文字。
+    pub(crate) nested: bool,
     pub progress: Option<Arc<dyn Fn(Progress) + Send + Sync>>,
     pub files: Vec<PluginFile>,
     pub pick: Option<FilePicker>,
@@ -192,6 +205,8 @@ impl Authority {
 }
 
 pub(super) struct ExtensionIo {
+    pub(super) tools: Option<super::workflow::ToolSession>,
+    pub(super) nested_tool: bool,
     pub(super) invocation_conversation: Option<Arc<super::invocation::InvocationContext>>,
     pub(super) authority: Authority,
     pub(super) progress: Option<Arc<dyn Fn(Progress) + Send + Sync>>,
@@ -276,7 +291,14 @@ impl ExtensionIo {
             }
             Vec::new()
         };
-        let receipt = if files.is_empty() {
+        // 公开文字也可能要在结果预览中等待用户批准。把已走过的依赖带到
+        // 最后一次交付检查，不能用旧账号或已撤回的下游结果继续执行。
+        let receipt = if files.is_empty()
+            && !self.nested_tool
+            && !matches!(
+                self.authority.kind,
+                Some(ProviderKind::WebSearch | ProviderKind::WebFetch)
+            ) {
             None
         } else {
             self.authority
@@ -511,6 +533,28 @@ impl PluginManager {
         Ok(value)
     }
 
+    /// 嵌套查询的目标也要覆盖两次审批等待。切换修订后即便旧确认刚到达也丢弃。
+    pub(crate) async fn while_tool<T>(
+        &self,
+        target: &ExtensionTarget,
+        tool: &str,
+        task: impl Future<Output = T>,
+    ) -> Result<T> {
+        let call = ExtensionCall::Tool(tool);
+        let mut ticket = self
+            .execution
+            .start(Uuid::new_v4().to_string(), Some(target.into()))?;
+        ticket
+            .wait(self.verify_extension_target(target, call))
+            .await?;
+        let value = ticket.wait(async move { Ok(task.await) }).await?;
+        ticket
+            .wait(self.verify_extension_target(target, call))
+            .await?;
+        ticket.before_commit()?;
+        Ok(value)
+    }
+
     /// 处理者和原工具各有独立修订。接收方排队、运行和访问服务期间也监听
     /// 发送方撤权；跨进程变更在真正交给插件前、交回结果前各查一次。
     pub(crate) async fn process_shared_output(
@@ -544,13 +588,13 @@ impl PluginManager {
             Ok(())
         };
         let output = ticket
-            .wait(self.invoke_extension_checked(
+            .wait(Box::pin(self.invoke_extension_checked(
                 processor,
                 ExtensionCall::Hook(HookEvent::ToolOutput),
                 serde_json::json!({"event": HookEvent::ToolOutput, "tool": name, "text": text}),
                 ExtensionContext::default(),
                 Some(Box::pin(verify())),
-            ))
+            )))
             .await?;
         ticket.wait(verify()).await?;
         ticket.before_commit()?;
@@ -698,6 +742,15 @@ impl PluginManager {
         let run: futures::future::BoxFuture<'_, Result<ExtensionOutput>> = Box::pin(async {
             let (ticket, item) = self.extension_item(target).await?;
             let op = call.operation(&item, Some(&input))?;
+            if context.nested
+                && (!matches!(call, ExtensionCall::Tool(_))
+                    || !ToolPublications::snapshot(&item).share
+                    || context.invoke_tool.is_some())
+            {
+                return Err(PluginError::Denied(
+                    "被调用工具没有授权共享结果或尝试嵌套调用".into(),
+                ));
+            }
             let plan = super::dispatch::Dispatch::plan(self, &item, &ticket).await?;
             if let (ExtensionCall::Job(..), Some(dispatch)) = (call, &plan.0) {
                 dispatch.watch_job_routes(target)?;
@@ -709,7 +762,7 @@ impl PluginManager {
             } else {
                 None
             };
-            let media = if call.supports_media() {
+            let media = if call.supports_media() && !context.nested {
                 let media = Media::new(self.clone(), &mut context, &item.grants)?;
                 let descriptors = media.inputs();
                 if !descriptors.is_empty() {
@@ -743,7 +796,19 @@ impl PluginManager {
             let publications =
                 matches!(call, ExtensionCall::Tool(_)).then(|| ToolPublications::snapshot(&item));
             let io = ExtensionIo {
-                invocation_conversation: self.invocation_conversation.clone(),
+                nested_tool: context.nested,
+                tools: context
+                    .invoke_tool
+                    .map(|invoke| super::workflow::ToolSession {
+                        host: self.clone(),
+                        slots: plan.1,
+                        invoke,
+                    }),
+                invocation_conversation: if context.nested {
+                    None
+                } else {
+                    self.invocation_conversation.clone()
+                },
                 authority,
                 progress: context.progress,
                 media,
@@ -769,9 +834,18 @@ impl PluginManager {
             if let Some(check) = before_guest {
                 check.await?;
             }
-            let output = guest.extension(op, &encoded, io).await?;
+            let mut output = guest.extension(op, &encoded, io).await?;
             if let Some(publications) = publications {
                 publications.check(&output.result)?;
+            }
+            if context.nested {
+                let text = output
+                    .result
+                    .get_mut("publicText")
+                    .filter(|t| t.as_str().is_some_and(|s| !s.trim().is_empty()))
+                    .ok_or_else(|| PluginError::Denied("被调用工具没有提供公开的结果正文".into()))?
+                    .take();
+                output.result = serde_json::json!({"publicText":text});
             }
             Ok(output)
         });

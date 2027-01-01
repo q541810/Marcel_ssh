@@ -25,6 +25,111 @@ fn read(json: &Value) -> Result<Manifest> {
 }
 
 #[test]
+fn nested_calls_and_chains_require_211_and_are_intersected_with_actual_declarations() {
+    for mut item in [
+        json!({"callTools":["search_files","plugin:example.reviewer:check"]}),
+        json!({"chainTools":["search_files","web_search","http_get","job_list"],"hooks":[{"event":"toolChain","op":12}]}),
+    ] {
+        let calls = item.get("callTools").is_some();
+        let mut input = bundle();
+        input["api"] = json!("^2");
+        input["services"].as_object_mut().unwrap().remove("hooks");
+        input["services"]
+            .as_object_mut()
+            .unwrap()
+            .append(item.as_object_mut().unwrap());
+        input["permissions"]["optional"] = if calls {
+            json!([
+                "invoke:tool.search_files",
+                "invoke:tool.plugin:example.reviewer:check"
+            ])
+        } else {
+            json!(["hook:toolChain"])
+        };
+        input["platforms"] = json!(["windows", "android"]);
+        let mut parsed = read(&input).unwrap();
+        parsed.check_grants(&parsed.permissions.required).unwrap();
+        let mut grants = parsed.permissions.required.clone();
+        grants.extend(parsed.permissions.optional.clone());
+        parsed.check_grants(&grants).unwrap();
+        parsed
+            .permissions
+            .optional
+            .push("invoke:tool.system_info".into());
+        grants.push("invoke:tool.system_info".into());
+        assert!(parsed.check_grants(&grants).is_err());
+        for platform in ["windows", "android"] {
+            let old = Device {
+                api: "2.10.99",
+                platform,
+                ..Device::CURRENT
+            };
+            assert!(matches!(
+                parsed.check_for(old),
+                Err(PluginError::Incompatible(_))
+            ));
+            assert!(parsed
+                .check_for(Device {
+                    platform,
+                    ..Device::CURRENT
+                })
+                .is_ok());
+        }
+    }
+}
+
+#[test]
+fn invocation_and_chain_targets_cannot_silently_expand_access() {
+    let mut input = bundle();
+    input["api"] = json!("^2.11");
+    input["services"].as_object_mut().unwrap().remove("hooks");
+    let itself = format!("plugin:{}:lookup", input["id"].as_str().unwrap());
+    for name in [
+        "*",
+        "bash",
+        "local_bash",
+        "write_file",
+        "plugin:foo",
+        "plugin:foo:*",
+        &itself,
+    ] {
+        input["services"]["callTools"] = json!([name]);
+        input["permissions"]["optional"] = json!([format!("invoke:tool.{name}")]);
+        assert!(read(&input).is_err(), "{name}");
+    }
+    input["services"]["callTools"] = json!(["job_list"]);
+    input["permissions"]["optional"] = json!(["invoke:tool.web_search"]);
+    assert!(read(&input).is_err());
+    input["permissions"]["optional"] = json!(["invoke:tool.job_list"]);
+    input["services"]["callTools"] = json!(["job_list", "job_list"]);
+    assert!(read(&input).is_err());
+    input["services"]
+        .as_object_mut()
+        .unwrap()
+        .remove("callTools");
+    input["permissions"]["optional"] = json!(["hook:toolChain"]);
+    input["services"]["hooks"] = json!([{"event":"toolChain","op":12}]);
+    for names in [
+        json!([]),
+        json!(["*"]),
+        json!(["read_file"]),
+        json!(["job_list", "job_list"]),
+    ] {
+        input["services"]["chainTools"] = names;
+        assert!(read(&input).is_err());
+    }
+    let original = bundle();
+    for field in ["callTools", "chainTools", "stores", "storeImports"] {
+        let mut old = original.clone();
+        old["services"][field] = json!([]);
+        assert!(read(&old).is_err());
+        old["api"] = json!("^2.11");
+        let compact = serde_json::to_value(read(&old).unwrap()).unwrap();
+        assert!(compact["services"].get(field).is_none());
+    }
+}
+
+#[test]
 fn tool_replacements_require_the_exact_permission_and_actual_device_support() {
     assert_eq!(
         ProviderKind::TOOL_REPLACEMENTS,
@@ -314,6 +419,9 @@ fn profile_controls_require_26_even_with_a_broad_version_range() {
         json["services"] = json!({"hooks":[{"event":event,"op":12}]});
         if event == HookEvent::ToolOutput {
             json["services"]["outputTools"] = json!(["web_search"]);
+        }
+        if event == HookEvent::ToolChain {
+            json["services"]["chainTools"] = json!(["web_search"]);
         }
         json["permissions"] = json!({"required":[],"optional":[permission]});
         json["platforms"] = json!(["windows", "android", Device::CURRENT.platform]);

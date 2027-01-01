@@ -48,7 +48,7 @@ use crate::util::{format_truncated, output_cut};
 
 #[path = "plugin_web/fetch.rs"]
 mod plugin_service;
-pub(super) use plugin_service::fetch_once;
+pub(super) use plugin_service::{fetch_once, plugin_query_meta};
 
 const MAX_OUTPUT_BYTES: usize = 24_000;
 const TIMEOUT_SECS: u64 = 20;

@@ -90,11 +90,24 @@ async fn public_page(raw: &str) -> Result<FetchedPage> {
     Ok(page)
 }
 
+pub(in crate::agent::tools) fn plugin_query_meta(
+    page: crate::agent::tools::plugin_web::PluginPage,
+) -> serde_json::Value {
+    let page = super::remote_page(
+        &page.url,
+        Some(page.title),
+        page.text,
+        super::WebBackend::Plugin,
+        "text/plain",
+    );
+    super::page_metadata(&page, &make_chunk(&page.content, 0, MAX_OUTPUT_BYTES))
+}
+
 pub(in crate::agent::tools) async fn fetch_once(
     exp: &ExperimentalSettings,
     raw: &str,
     credentials: &crate::config::keychain::WebCredentials,
-) -> Result<String> {
+) -> Result<(String, serde_json::Value)> {
     let format = OutputFormat::Markdown;
     let page = match exp.http_fetch_mode {
         HttpFetchMode::Browser | HttpFetchMode::Html => {
@@ -122,13 +135,18 @@ pub(in crate::agent::tools) async fn fetch_once(
                 .await
                 .map_err(|_| failed())?;
             let secret = fetcher.api_key.trim();
-            if !secret.is_empty() && page.content.contains(secret) {
+            if !secret.is_empty()
+                && (page.content.contains(secret)
+                    || page.title.as_ref().is_some_and(|s| s.contains(secret)))
+            {
                 return Err(failed());
             }
             page
         }
     };
-    Ok(make_chunk(&page.content, 0, MAX_OUTPUT_BYTES).content)
+    let chunk = make_chunk(&page.content, 0, MAX_OUTPUT_BYTES);
+    let metadata = super::page_metadata(&page, &chunk);
+    Ok((chunk.content, metadata))
 }
 
 #[cfg(test)]

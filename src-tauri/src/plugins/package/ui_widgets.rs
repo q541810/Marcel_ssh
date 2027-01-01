@@ -75,14 +75,33 @@ fn columns(node: &Value) -> bool {
 }
 
 pub(super) fn validate(node: &Value, kind: &str) -> Result<&'static [&'static str]> {
+    if !node
+        .get("path")
+        .is_none_or(|v| v.as_str().is_some_and(valid_pointer))
+    {
+        return Err(invalid("控件的 path 须为 JSON Pointer"));
+    }
+    if kind == "store" {
+        if !node["key"].as_str().is_some_and(identifier) {
+            return Err(invalid("请在 store 节点的 key 中填写结构化状态标识"));
+        }
+        return Ok(&["label", "key", "path"]);
+    }
+    if node["from"] == "store" {
+        if !node["store"].as_str().is_some_and(identifier) {
+            return Err(invalid("从结构化状态读取数据时请用 store 指定状态标识"));
+        }
+    } else if node.get("store").is_some() {
+        return Err(invalid("只有 from 为 store 的数据控件可指定 store"));
+    }
     if let Some(from) = node.get("from") {
-        if from.as_str() != Some("source")
+        if !matches!(from.as_str(), Some("source" | "store"))
             || ["data", "channel", "field", "selectKey"]
                 .iter()
                 .any(|key| node.get(*key).is_some())
         {
             return Err(invalid(
-                "from 只支持 source，原内容限原位展示，不能指定其他来源或填入表单",
+                "from 只支持 source 和 store，限原位展示，不能指定其他来源或填入表单",
             ));
         }
     }
@@ -95,12 +114,6 @@ pub(super) fn validate(node: &Value, kind: &str) -> Result<&'static [&'static st
                 "请检查控件的 data 数组，固定数据不与 path 或 channel 混用",
             ));
         }
-    }
-    if !node
-        .get("path")
-        .is_none_or(|v| v.as_str().is_some_and(valid_pointer))
-    {
-        return Err(invalid("控件的 path 须为 JSON Pointer"));
     }
     if !node
         .get("channel")
@@ -119,7 +132,9 @@ pub(super) fn validate(node: &Value, kind: &str) -> Result<&'static [&'static st
             if !matches!(node["variant"].as_str(), Some("line" | "bar")) {
                 return Err(invalid("图表的 variant 请选择 line 或 bar"));
             }
-            Ok(&["label", "data", "path", "channel", "from", "variant"])
+            Ok(&[
+                "label", "data", "path", "channel", "from", "store", "variant",
+            ])
         }
         "table" => {
             if !columns(node) || node.get("field").is_some() != node.get("selectKey").is_some() {
@@ -133,11 +148,12 @@ pub(super) fn validate(node: &Value, kind: &str) -> Result<&'static [&'static st
                 "path",
                 "channel",
                 "from",
+                "store",
                 "columns",
                 "field",
                 "selectKey",
             ])
         }
-        _ => Ok(&["label", "data", "path", "channel", "from", "field"]),
+        _ => Ok(&["label", "data", "path", "channel", "from", "store", "field"]),
     }
 }

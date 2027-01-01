@@ -1,6 +1,6 @@
 //! 插件只点名一项公共能力或事件。谁能取得这次输入、该运行哪个 op，
 //! 由本机选择、调用开始时的快照和接收方自己的授权共同决定。
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::{
@@ -30,7 +30,7 @@ use super::{
 
 const CALL_TIMEOUT: Duration = Duration::from_secs(300);
 
-/// 顶层工具返回后其 WASM 票据已释放。文件交付仍需核对生成它的所有链路。
+/// 顶层工具返回后其运行票据已释放。交付文件或确认分享文字仍须核对已用链路。
 /// 这里只保留本次已走过的选择，不持有原始请求、工作文件或运行名额。
 #[derive(Clone)]
 pub(crate) struct ExchangeReceipt {
@@ -75,6 +75,17 @@ pub(super) struct Chain {
 }
 
 impl Chain {
+    /// 读取共享状态不执行对方代码，但后续步骤和附件交付仍须复核同一条依赖链。
+    pub(super) fn observe_store(
+        &self,
+        snapshot: &ExchangeSnapshot,
+        route: &ExchangeRoute,
+    ) -> Result<()> {
+        self.require(snapshot, &Target::from(&route.target))?;
+        self.observe(route.clone());
+        Ok(())
+    }
+
     pub(super) fn receipt(&self, mut root: Authority) -> Option<ExchangeReceipt> {
         let routes = self.routes.lock();
         root.chain = None;
@@ -85,26 +96,11 @@ impl Chain {
         })
     }
 
-    /// A 依赖 B、B 依赖 C 时，即使 A 还没走到调用 B 的步骤，C 被撤销也要
-    /// 使 A 的旧快照失效。订阅依赖按发布者方向检查，避免事件形成递归。
     fn require(&self, snapshot: &ExchangeSnapshot, target: &Target) -> Result<()> {
-        let mut pending = vec![target.clone()];
-        let mut seen = HashSet::new();
-        while let Some(item) = pending.pop() {
-            if !seen.insert(item.id.clone()) {
-                continue;
-            }
-            for route in snapshot.required_routes(&item.id, &item.revision)? {
-                let peer = if route.target.id == item.id {
-                    route.source()
-                } else {
-                    route.target.clone()
-                };
-                self.observe(route);
-                pending.push(Target::from(&peer));
-            }
-        }
-        Ok(())
+        snapshot.visit_required(&target.id, &target.revision, |route| {
+            self.observe(route);
+            Ok(())
+        })
     }
 
     fn observe(&self, route: ExchangeRoute) {
@@ -259,6 +255,10 @@ fn peak(
 }
 
 impl Dispatch {
+    pub(super) fn store_snapshot(&self) -> ExchangeSnapshot {
+        self.snapshot.clone()
+    }
+
     pub(super) async fn plan(
         host: &PluginManager,
         item: &Installed,
@@ -349,6 +349,8 @@ impl Dispatch {
             None
         };
         Ok(ExtensionIo {
+            nested_tool: false,
+            tools: None,
             invocation_conversation: self.host.invocation_conversation.clone(),
             authority: Authority {
                 registry: self.host.registry.clone(),
@@ -498,7 +500,14 @@ impl Dispatch {
             }
         };
         if let Some(paused) = paused {
-            guest.resume(&self.host, &pool, who, paused).await?;
+            guest
+                .resume(
+                    &self.host,
+                    super::model::ResumeSlots::Borrow(&pool),
+                    who,
+                    paused,
+                )
+                .await?;
         }
         io.authority.verify().await?;
         serde_json::to_string(&Reply {
@@ -632,6 +641,8 @@ impl Dispatch {
         // 记忆的乐观更新只属于记忆服务自身，不跨包共享键值空间。
         authority.memory = None;
         let io = ExtensionIo {
+            nested_tool: parent.nested_tool,
+            tools: None,
             invocation_conversation: parent.invocation_conversation.clone(),
             authority,
             progress: parent.progress.clone(),

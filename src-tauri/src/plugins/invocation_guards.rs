@@ -118,6 +118,16 @@ impl PluginManager {
             .find(|p| p.request.ticket == ticket && p.active() && p.lease.is_some())
             .map(|p| p.request.plugin_id.clone())
             .ok_or(PluginError::Conflict)?;
+        self.check_tool_path(&caller, target).await
+    }
+
+    /// 目标插件的协作请求是新的运行链。审批前先确认整条可达路径不会绕回
+    /// 等待答复的调用者，实际执行时也必须沿用本轮的协作快照。
+    pub(crate) async fn check_tool_path(
+        &self,
+        caller: &str,
+        target: &ExtensionTarget,
+    ) -> Result<()> {
         if target.id == caller {
             return Err(reentry());
         }

@@ -1007,6 +1007,7 @@ pub fn run() {
             // 插件只服务于本机交互入口。界面启动时按授权核对包和清单，
             // 不初始化 WASM 实例，不向 MCP 暴露管理接口。
             let plugins = plugins::PluginManager::new(&app_state.config_dir);
+            commands::plugins::observe_stores(app.handle().clone(), &plugins);
             let service_events = app.handle().clone();
             plugins.observe_invocations(move || {
                 let _ = service_events.emit_to("main", "plugin-service-changed", ());
@@ -1218,6 +1219,7 @@ pub fn run() {
             commands::plugins::plugin_profiles,
             commands::plugins::plugin_profile_change,
             commands::plugins::plugin_ui_service_state,
+            commands::plugins::plugin_ui_store,
             commands::plugins::plugin_providers,
             commands::plugins::plugin_reset_providers,
             commands::plugins::plugin_select_provider,

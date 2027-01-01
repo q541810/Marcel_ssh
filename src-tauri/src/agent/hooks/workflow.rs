@@ -213,17 +213,29 @@ fn single_decision(previous: Option<&str>, id: &str) -> Result<(), LoopOutcome> 
     Ok(())
 }
 
-impl WorkflowRound<'_> {
-    /// 恢复与插件发起的子任务都是独立的意图确认。即使处于 Auto，也不能让插件
-    /// 未经用户同意直接开出新的付费请求。撤权会丢弃等待中的审批并从队列移除。
-    pub(in crate::agent) async fn confirm(
+/// 撤权或任务取消可能直接丢弃外层工具调用。与交互队列的清理一起恢复状态，
+/// 不能把已停止的任务重新标成执行中。
+struct WaitingApproval<'a>(&'a AppState, &'a str, AgentStatus);
+
+impl Drop for WaitingApproval<'_> {
+    fn drop(&mut self) {
+        if let Some(task) = self.0.agent_tasks.write().get_mut(self.1) {
+            if task.status == AgentStatus::WaitingApproval {
+                task.transition_to(self.2.clone());
+            }
+        }
+    }
+}
+
+impl PluginHooks {
+    /// 流程意图和公开搜索数据都需由主任务逐次确认，Auto 也不能自动同意。
+    pub(super) async fn confirm_workflow(
         &self,
         app: &AppHandle,
         state: &AppState,
         task_id: &str,
-        plugin: &str,
-        action: &str,
         arguments: Value,
+        mut metadata: Value,
     ) -> Result<(), LoopOutcome> {
         let (session, conversation, old_status, auto) = {
             let mut tasks = state.agent_tasks.write();
@@ -242,20 +254,9 @@ impl WorkflowRound<'_> {
                 task.mode == AgentMode::Auto,
             )
         };
-        let mut metadata =
-            json!({"kind":"workflowApproval","pluginId":plugin,"action":action,"auto":auto});
-        // Auto 下这可能是唯一一次确认。收件方只取本轮真正绑定的实现，不信任
-        // 提议工具调用的插件，也不按当前最新安装的同名插件重新解析。
-        if action == "tool" {
-            if let Some(recipient) = arguments["name"]
-                .as_str()
-                .and_then(|name| self.registry.get(name))
-                .filter(|tool| tool.plugin_extension().is_some())
-                .and_then(|tool| tool.approval_metadata())
-            {
-                metadata["recipient"] = recipient;
-            }
-        }
+        let waiting = WaitingApproval(state, task_id, old_status);
+        metadata["kind"] = json!("workflowApproval");
+        metadata["auto"] = json!(auto);
         let ask = state.agent_interaction.request_approval(
             app,
             task_id.to_owned(),
@@ -269,12 +270,13 @@ impl WorkflowRound<'_> {
             Some(metadata),
             vec![],
         );
-        let answer = self.hooks.guard_controls(ask).await;
+        let answer = self.guard_controls(ask).await;
+        drop(waiting);
         if !state
             .agent_tasks
-            .write()
-            .get_mut(task_id)
-            .is_some_and(|task| task.status.is_running() && task.transition_to(old_status))
+            .read()
+            .get(task_id)
+            .is_some_and(|task| task.status.is_running())
         {
             return Err(LoopOutcome::Cancelled);
         }
@@ -284,6 +286,35 @@ impl WorkflowRound<'_> {
             return Err(LoopOutcome::Cancelled);
         }
         Ok(())
+    }
+}
+
+impl WorkflowRound<'_> {
+    pub(in crate::agent) async fn confirm(
+        &self,
+        app: &AppHandle,
+        state: &AppState,
+        task_id: &str,
+        plugin: &str,
+        action: &str,
+        arguments: Value,
+    ) -> Result<(), LoopOutcome> {
+        let mut metadata = json!({"pluginId":plugin,"action":action});
+        // Auto 下这可能是唯一一次确认。收件方只取本轮真正绑定的实现，不信任
+        // 提议工具调用的插件，也不按当前最新安装的同名插件重新解析。
+        if action == "tool" {
+            if let Some(recipient) = arguments["name"]
+                .as_str()
+                .and_then(|name| self.registry.get(name))
+                .filter(|tool| tool.plugin_extension().is_some())
+                .and_then(|tool| tool.approval_metadata())
+            {
+                metadata["recipient"] = recipient;
+            }
+        }
+        self.hooks
+            .confirm_workflow(app, state, task_id, arguments, metadata)
+            .await
     }
 
     fn can_delegate(&self, tools: &[ToolDefinition]) -> bool {

@@ -11,6 +11,26 @@ use super::{identifier, invalid, Device, HookEvent, Manifest, Result, ServiceRou
 pub(super) const INVOKE_PREFIX: &str = "invoke:";
 pub(super) const INVOKE_ALL: &str = "invoke:*";
 pub(in crate::plugins) const OUTPUT_SHARE: &str = "output.share";
+const CALL_PREFIX: &str = "invoke:tool.";
+
+#[derive(Deserialize)]
+struct Query {
+    chain: bool,
+}
+
+// 授权、审批、安装和能力查询共用唯一清单。真正执行时还会按本轮注册表收窄。
+static QUERIES: LazyLock<std::collections::BTreeMap<String, Query>> = LazyLock::new(|| {
+    serde_json::from_str(include_str!("../../../../src/lib/pluginCallTools.json"))
+        .expect("plugin query tools")
+});
+
+pub(in crate::plugins) fn query_tools(chain: bool) -> Vec<&'static str> {
+    QUERIES
+        .iter()
+        .filter(|(_, query)| !chain || query.chain)
+        .map(|(name, _)| name.as_str())
+        .collect()
+}
 
 #[derive(Deserialize)]
 struct Operation {
@@ -31,6 +51,22 @@ pub(in crate::plugins) fn conversation_operation(name: &str) -> bool {
 }
 
 impl Services {
+    pub(super) fn needs_211(&self) -> bool {
+        !self.call_tools.is_empty()
+            || !self.chain_tools.is_empty()
+            || self.hooks.iter().any(|h| h.event == HookEvent::ToolChain)
+            || !self.stores.is_empty()
+            || !self.store_imports.is_empty()
+    }
+
+    pub(in crate::plugins) fn caller(&self, op: u32) -> bool {
+        self.tools.iter().any(|t| t.op == op)
+            || self
+                .providers
+                .iter()
+                .any(|p| p.op == op && p.kind.replaced_tool().is_some())
+    }
+
     pub(super) fn needs_28(&self) -> bool {
         !self.host_operations.is_empty()
             || self
@@ -59,10 +95,63 @@ fn tool_name(name: &str) -> bool {
 }
 
 impl Manifest {
+    fn check_call_tools(&self, services: &Services) -> Result<()> {
+        let mut names = HashSet::new();
+        let has_chain = services
+            .hooks
+            .iter()
+            .any(|h| h.event == HookEvent::ToolChain);
+        if has_chain == services.chain_tools.is_empty()
+            || services.chain_tools.iter().any(|name| {
+                !QUERIES.get(name).is_some_and(|query| query.chain) || !names.insert(name)
+            })
+        {
+            return Err(invalid(
+                "按序处理工具须同时声明 toolChain 和不重复的可处理查询 chainTools",
+            ));
+        }
+        if services.call_tools.is_empty() {
+            return Ok(());
+        }
+        if services.tools.is_empty()
+            && services.catalog.is_none()
+            && !services
+                .providers
+                .iter()
+                .any(|p| p.kind.replaced_tool().is_some())
+        {
+            return Err(invalid("只有对话工具和替换内置查询的提供方能发起工具调用"));
+        }
+        names.clear();
+        let keys = self
+            .permissions
+            .required
+            .iter()
+            .chain(&self.permissions.optional);
+        for name in &services.call_tools {
+            let other_plugin = name
+                .strip_prefix("plugin:")
+                .and_then(|spec| spec.split_once(':'))
+                .is_some_and(|(plugin, tool)| {
+                    plugin != self.id && identifier(plugin) && identifier(tool)
+                });
+            if !(other_plugin || QUERIES.contains_key(name))
+                || !names.insert(name)
+                || !keys
+                    .clone()
+                    .any(|key| key.strip_prefix(CALL_PREFIX) == Some(name.as_str()))
+            {
+                return Err(invalid("请逐项声明 callTools 和对应的 invoke:tool.<名称> 权限，不能调用自身或使用通配符"));
+            }
+        }
+        Ok(())
+    }
+
     pub(super) fn check_invocations(&self) -> Result<()> {
         let Some(services) = &self.services else {
             return Ok(());
         };
+        self.check_call_tools(services)?;
         let permissions = self
             .permissions
             .required
@@ -113,6 +202,11 @@ impl Device<'_> {
         let Some(services) = &manifest.services else {
             return false;
         };
+        if let Some(name) = key.strip_prefix(CALL_PREFIX) {
+            return Version::parse(self.api).is_ok_and(|v| v >= Version::new(2, 11, 0))
+                && (self.permissions.contains(&key) || self.permissions.contains(&INVOKE_ALL))
+                && services.call_tools.iter().any(|item| item == name);
+        }
         if key == OUTPUT_SHARE {
             return self.permissions.contains(&key)
                 && services.share_output

@@ -13,7 +13,9 @@ use super::{
 };
 use crate::agent::risk::Disposition;
 use crate::config::keychain::{SecretSlot, WebCredentials};
-use crate::config::settings::{ExperimentalSettings, HttpFetchMode, WebSearchMode};
+use crate::config::settings::{
+    ExperimentalSettings, HttpFetchMode, WebSearchApiProvider, WebSearchEndpoint, WebSearchMode,
+};
 use crate::error::AppError;
 use crate::plugins::{
     ExtensionCall, ExtensionTarget, Installed, PluginError, PluginManager, ProviderBinding,
@@ -97,6 +99,10 @@ impl AgentTool for PluginWebTool {
             &self.access.as_ref()?.target,
             ExtensionCall::Provider(self.binding.kind),
         ))
+    }
+
+    fn query_binding(&self) -> Option<(&PluginManager, &ProviderBinding)> {
+        Some((&self.host, &self.binding))
     }
 
     fn approval_metadata(&self) -> Option<Value> {
@@ -420,6 +426,82 @@ fn parse_page(url: String, reply: Value) -> Result<PluginPage, AppError> {
     })
 }
 
+fn custom_origin(raw: &str) -> crate::plugins::Result<String> {
+    // URL 中的路径和参数可能含非公开信息。确认时只展示来源，签名仍绑定完整配置。
+    let checked = super::deepseek_api::validate_endpoint_url(raw, "plugin")
+        .map_err(|_| PluginError::Denied("请先检查设置中自定义服务的地址".into()))?;
+    Ok(url::Url::parse(&checked)
+        .map_err(|_| PluginError::Denied("请先检查设置中自定义服务的地址".into()))?
+        .origin()
+        .ascii_serialization())
+}
+
+/// 只比较相关设置。切换主题不应中断生图，切换搜索 API 后不能使用旧的确认。
+pub(crate) fn builtin_choice(
+    kind: ProviderKind,
+    exp: &ExperimentalSettings,
+) -> crate::plugins::Result<(String, Value)> {
+    match kind {
+        ProviderKind::WebSearch => {
+            let mode = exp.web_search_v2.mode;
+            if mode != WebSearchMode::Api {
+                let host = match exp.web_search_endpoint {
+                    WebSearchEndpoint::Cn => "cn.bing.com",
+                    WebSearchEndpoint::Www => "www.bing.com",
+                };
+                return Ok((
+                    format!("内置搜索 · {host}"),
+                    json!([mode, exp.web_search_endpoint]),
+                ));
+            }
+            let provider = exp.web_search_v2.provider;
+            let name = match provider {
+                WebSearchApiProvider::Brave => "Brave",
+                WebSearchApiProvider::Tavily => "Tavily",
+                WebSearchApiProvider::Keenable => "Keenable",
+                WebSearchApiProvider::Deepseek => "DeepSeek",
+                WebSearchApiProvider::Custom => {
+                    return Ok((
+                        format!(
+                            "自定义搜索 · {}",
+                            custom_origin(&exp.web_search_custom.url)?
+                        ),
+                        json!([mode, provider, exp.web_search_custom]),
+                    ))
+                }
+            };
+            Ok((format!("内置搜索 · {name}"), json!([mode, provider])))
+        }
+        ProviderKind::WebFetch => {
+            let mode = exp.http_fetch_mode;
+            Ok(match mode {
+                HttpFetchMode::Browser | HttpFetchMode::Html => (
+                    "本机读取公开网页 · 不带浏览器登录状态，不跟随跳转".into(),
+                    json!(mode),
+                ),
+                HttpFetchMode::Deepseek => ("网页读取 · DeepSeek".into(), json!(mode)),
+                HttpFetchMode::Tavily => (
+                    "网页读取 · Tavily".into(),
+                    json!([
+                        mode,
+                        exp.web_search_v2.provider == WebSearchApiProvider::Tavily
+                    ]),
+                ),
+                HttpFetchMode::Custom => (
+                    format!(
+                        "自定义网页读取 · {}",
+                        custom_origin(&exp.http_fetch_custom.url)?
+                    ),
+                    json!([mode, exp.http_fetch_custom]),
+                ),
+            })
+        }
+        _ => Err(PluginError::Denied(
+            "请先在本机插件或当前对话组合中选择生图服务".into(),
+        )),
+    }
+}
+
 /// 服务调用不允许借 Agent 工具的 JSON 入口附加其它字段。即使选中内置实现，
 /// 也和网页插件一样先检查查询文本、公开网址和敏感参数。
 pub(crate) enum WebRequest {
@@ -477,6 +559,42 @@ impl WebRequest {
         }
     }
 
+    pub(in crate::agent) fn for_tool(
+        kind: ProviderKind,
+        params: &Value,
+    ) -> crate::plugins::Result<Vec<Self>> {
+        let invalid = || PluginError::Denied("网页查询参数无效".into());
+        match kind {
+            ProviderKind::WebSearch => {
+                let (query, count) = search_request(params).map_err(|_| invalid())?;
+                Ok(vec![Self::Search(query, count)])
+            }
+            ProviderKind::WebFetch => {
+                let urls = http_get::request_urls(params).map_err(|_| invalid())?;
+                if params.get("url").is_some() && params.get("urls").is_some()
+                    || params["urls"]
+                        .as_array()
+                        .is_some_and(|a| a.len() != urls.len())
+                    || !urls.iter().all(|url| public_address(url))
+                {
+                    return Err(invalid());
+                }
+                urls.into_iter().map(|s| Self::parse(kind, s)).collect()
+            }
+            _ => Err(invalid()),
+        }
+    }
+
+    pub(in crate::agent) fn plugin_metadata(&self, reply: Value) -> Option<Value> {
+        match self {
+            Self::Search(query, count) => search_output(query, *count, reply).ok()?.metadata,
+            Self::Fetch(url) => {
+                let page = parse_page(url.clone(), reply).ok()?;
+                Some(json!({"pages":[http_get::plugin_query_meta(page)]}))
+            }
+        }
+    }
+
     pub(crate) fn plugin_text(&self, reply: Value) -> crate::plugins::Result<String> {
         let text = match self {
             Self::Search(query, count) => {
@@ -510,9 +628,39 @@ impl WebRequest {
                 }
                 web_search::service_text(query, &results)
             }
-            Self::Fetch(url) => http_get::fetch_once(exp, url, credentials).await?,
+            Self::Fetch(url) => http_get::fetch_once(exp, url, credentials).await?.0,
         };
         Self::public_text(text)
+    }
+
+    /// 嵌套查询使用批准时固定的服务和账号。搜索不借用浏览器会话，
+    /// 网页读取不跟随重定向，只把标题、状态等交给工具结果投影。
+    pub(in crate::agent) async fn confirmed_query(
+        &self,
+        exp: &ExperimentalSettings,
+        config_dir: &std::path::Path,
+        credentials: &WebCredentials,
+    ) -> crate::plugins::Result<Value> {
+        let data = match self {
+            Self::Search(query, count) => {
+                let mut exp = exp.clone();
+                if exp.web_search_v2.mode == WebSearchMode::Browser {
+                    exp.web_search_v2.mode = WebSearchMode::Html;
+                }
+                let results =
+                    web_search::search_once(&exp, config_dir, credentials, query, *count).await?;
+                let rows = results
+                    .into_iter()
+                    .map(|r| json!({"title":r.title,"url":r.url,"snippet":r.snippet}))
+                    .collect::<Vec<_>>();
+                json!({"results":rows})
+            }
+            Self::Fetch(url) => {
+                let (_, meta) = http_get::fetch_once(exp, url, credentials).await?;
+                json!({"pages":[meta]})
+            }
+        };
+        Ok(data)
     }
 
     fn public_text(text: String) -> crate::plugins::Result<String> {

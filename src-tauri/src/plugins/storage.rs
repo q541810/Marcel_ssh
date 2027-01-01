@@ -12,7 +12,7 @@ use super::{accounts, Installed, PluginError, Result, ServiceState};
 #[cfg(test)]
 mod tests;
 
-const QUOTA: usize = 4 * 1024 * 1024;
+pub(super) const QUOTA: usize = 4 * 1024 * 1024;
 // 短键、空值也会消耗空间。按每条记录及实际键值的 UTF-8 字节总数结算。
 pub(super) const ROW_COST: usize = 64;
 
@@ -21,7 +21,7 @@ pub(super) const ROW_COST: usize = 64;
 #[derive(Default)]
 pub(super) struct MemoryRevision(parking_lot::Mutex<Option<i64>>);
 
-fn kv_revision(db: &Connection, item: &Installed) -> Result<i64> {
+pub(super) fn kv_revision(db: &Connection, item: &Installed) -> Result<i64> {
     Ok(db
         .query_row(
             "SELECT kv_revision FROM plugin_state WHERE plugin_id=?1 AND digest=?2",
@@ -30,6 +30,26 @@ fn kv_revision(db: &Connection, item: &Installed) -> Result<i64> {
         )
         .optional()?
         .unwrap_or(0))
+}
+
+/// 前一次读到“尚无数据”也算快照。写步骤在同一 IMMEDIATE 事务里先核对再写；
+/// 不自动重跑插件，以免重放它先前发出的外部请求。文本键和结构化状态共用。
+pub(super) fn memory_guard<'a>(
+    db: &Connection,
+    item: &Installed,
+    authority: Option<&'a super::extensions::Authority>,
+) -> Result<Option<parking_lot::MutexGuard<'a, Option<i64>>>> {
+    let expected = authority
+        .and_then(|a| a.memory.as_deref())
+        .map(|memory| memory.0.lock());
+    if let Some(prior) = expected.as_deref().copied().flatten() {
+        if kv_revision(db, item)? != prior {
+            return Err(PluginError::Runtime(
+                "插件记忆刚被其他操作更新，请重新查询后再试".into(),
+            ));
+        }
+    }
+    Ok(expected)
 }
 
 #[derive(Deserialize)]
@@ -177,7 +197,8 @@ fn state(
     let has_data = db.query_row(
         "SELECT EXISTS(SELECT 1 FROM plugin_kv WHERE namespace IN
          (SELECT namespace FROM plugin_state WHERE plugin_id=?1))
-         OR EXISTS(SELECT 1 FROM plugin_jobs WHERE revision=?2)",
+         OR EXISTS(SELECT 1 FROM plugin_jobs WHERE revision=?2)
+         OR EXISTS(SELECT 1 FROM temp.plugin_live_stores WHERE plugin_id=?1 AND revision=?2)",
         params![id, item.revision],
         |row| row.get(0),
     )?;
@@ -281,18 +302,7 @@ impl Registry {
             if account_id == Some("") || state.active_account.as_deref() != account_id {
                 return Err(PluginError::Conflict);
             }
-            // 前一次读到“尚无数据”也算快照。写步骤在同一 IMMEDIATE 事务里
-            // 先核对再写；不自动重跑插件，以免重放它先前发出的外部请求。
-            let mut expected = authority
-                .and_then(|a| a.memory.as_deref())
-                .map(|memory| memory.0.lock());
-            if let Some(prior) = expected.as_deref().copied().flatten() {
-                if kv_revision(&tx, &item)? != prior {
-                    return Err(PluginError::Runtime(
-                        "插件记忆刚被其他操作更新，请重新查询后再试".into(),
-                    ));
-                }
-            }
+            let mut expected = memory_guard(&tx, &item, authority)?;
             let bucket = account_id.unwrap_or("");
             let result = match &step {
                 Storage::Get { key } => {
@@ -359,7 +369,14 @@ fn reply(item: &Installed, key: &str, value: Option<&str>) -> Result<String> {
     Ok(json)
 }
 
-fn put(db: &Connection, item: &Installed, bucket: &str, key: &str, value: &str) -> Result<()> {
+// 文字键只绑定为 SQLite TEXT，声明式状态使用 BLOB，避免同名 storage 步骤读写状态。
+pub(super) fn put(
+    db: &Connection,
+    item: &Installed,
+    bucket: &str,
+    key: impl rusqlite::ToSql + AsRef<[u8]>,
+    value: &str,
+) -> Result<()> {
     db.execute(
         "INSERT INTO plugin_state(plugin_id, digest) VALUES (?1, ?2)
          ON CONFLICT(plugin_id, digest) DO NOTHING",
@@ -372,7 +389,7 @@ fn put(db: &Connection, item: &Installed, bucket: &str, key: &str, value: &str) 
     )?;
     // 以 UTF-8 字节计费，避免 SQL 文本长度在 NUL 处截断。按同一包的所有
     // 账号合计，覆盖只计新值。超额时外层事务回滚，保留原值和用量。
-    let cost = ROW_COST + key.len() + value.len();
+    let cost = ROW_COST + key.as_ref().len() + value.len();
     db.execute(
         "INSERT INTO plugin_kv(namespace, account_id, name, value, cost) VALUES (?1, ?2, ?3, ?4, ?5)
          ON CONFLICT(namespace, account_id, name) DO UPDATE SET value=excluded.value, cost=excluded.cost",

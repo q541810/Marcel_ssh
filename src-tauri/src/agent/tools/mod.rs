@@ -133,6 +133,8 @@ pub struct ToolContext {
     pub tool_call_id: Option<String>,
     /// 仅宿主可写。本次最终工具及参数已由用户明确批准，补问时不重复确认。
     pub(in crate::agent) dispatch_approved: bool,
+    /// 本轮派发器仅为获准的外层工具设置。子查询不继承，防止回调环路。
+    pub(in crate::agent) invoke_tool: Option<crate::plugins::ToolInvoker>,
     pub event_name: Option<String>,
     /// 当前所属的 agent task id（agent_loop 构造时注入）。
     /// `subagent` 工具用它做子agent嵌套检查与子agent注册。
@@ -304,6 +306,7 @@ impl ToolContext {
             app_handle,
             tool_call_id: None,
             dispatch_approved: false,
+            invoke_tool: None,
             event_name: None,
             task_id: None,
             policy: None,
@@ -325,6 +328,7 @@ impl ToolContext {
     pub fn with_local_side(mut self, local: bool) -> Self {
         self.local_side = local;
         self.dispatch_approved = false;
+        self.invoke_tool = None;
         self
     }
 
@@ -350,6 +354,7 @@ impl ToolContext {
     pub fn with_task_id(mut self, task_id: impl Into<String>) -> Self {
         self.task_id = Some(task_id.into());
         self.dispatch_approved = false;
+        self.invoke_tool = None;
         self
     }
 
@@ -363,6 +368,7 @@ impl ToolContext {
     pub fn with_tool_call_id(mut self, id: impl Into<String>) -> Self {
         self.tool_call_id = Some(id.into());
         self.dispatch_approved = false;
+        self.invoke_tool = None;
         self
     }
 
@@ -388,6 +394,7 @@ impl ToolContext {
         let mut next = self.clone();
         next.session_id = session_id.into();
         next.dispatch_approved = false;
+        next.invoke_tool = None;
         next
     }
 
@@ -799,6 +806,31 @@ pub trait AgentTool: Send + Sync {
 
     /// 实际绑定的扩展。只供宿主复核目标，不从工具名、审批文案或模型参数猜测。
     fn plugin_extension(&self) -> Option<(&ExtensionTarget, ExtensionCall<'_>)> {
+        None
+    }
+
+    /// 仅指本轮注册时已授权的工具请求。宿主真正接单时重新检查声明和权限。
+    fn tool_requests(&self) -> &[String] {
+        &[]
+    }
+
+    /// 只有明确授权共享结果的自定义工具才能接受另一个插件的请求。
+    fn shared_tool_host(&self) -> Option<&crate::plugins::PluginManager> {
+        None
+    }
+
+    /// 注册时已经绑定的本机选择。内置查询也必须在审批期间监视切换。
+    fn query_binding(
+        &self,
+    ) -> Option<(
+        &crate::plugins::PluginManager,
+        &crate::plugins::ProviderBinding,
+    )> {
+        None
+    }
+
+    /// 仅供当前替换实现经确认后申请对应的宿主原查询。
+    fn original_query(&self) -> Option<Arc<dyn AgentTool>> {
         None
     }
 

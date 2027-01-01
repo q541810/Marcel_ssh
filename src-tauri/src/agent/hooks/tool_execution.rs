@@ -14,6 +14,8 @@ use super::{
 use crate::agent::tools::{plugin_web::public_address, ToolOutput};
 use crate::error::AppError;
 
+pub(in crate::agent) use super::chain::search_projection;
+
 #[cfg(test)]
 #[path = "tool_execution_tests.rs"]
 mod tests;
@@ -165,7 +167,7 @@ pub(in crate::agent) fn public_text(text: &str) -> bool {
 
 /// 仅从宿主提供的具名字段提取信息。搜索词、页面正文、完整 URL、命令、路径、
 /// 结果对象、脚本和附件都不参与拼接。未知来源、私网地址和失败结果无投影。
-fn projection(name: &str, data: &Value, custom: bool) -> Option<String> {
+pub(in crate::agent) fn projection(name: &str, data: &Value, custom: bool) -> Option<String> {
     if data.get("files").is_some() || data.get("pluginOutput").is_some() {
         return None;
     }
@@ -191,9 +193,9 @@ fn projection(name: &str, data: &Value, custom: bool) -> Option<String> {
                 .as_array()?;
             let mut lines = vec![];
             for row in rows {
-                if !public_address(row.get("url")?.as_str()?)
+                if !row["url"].as_str().is_some_and(public_address)
                     || (!search
-                        && (!public_address(row.get("final_url")?.as_str()?)
+                        && (!row["final_url"].as_str().is_some_and(public_address)
                             || row["http_error"] != false
                             || !row["challenge"].is_null()
                             || row["blank_content"] == true))
@@ -209,8 +211,13 @@ fn projection(name: &str, data: &Value, custom: bool) -> Option<String> {
                         .filter(|s| public_text(s))
                         .unwrap_or_default()
                         .to_string()
+                } else if row.get("status") == Some(&Value::Null) {
+                    // 远程服务和部分浏览器抓取无法报告页面状态，不替它们臆造成功码。
+                    "未提供 HTTP 状态".to_string()
+                } else if let Some(status) = row["status"].as_u64() {
+                    format!("HTTP {status}")
                 } else {
-                    format!("HTTP {}", row["status"].as_u64()?)
+                    continue;
                 };
                 lines.push(format!("{title}\n{detail}"));
             }
@@ -226,12 +233,34 @@ struct Decision {
     text: Option<String>,
 }
 
+pub(super) fn output_decision(plugin: &str, result: Value) -> Result<Option<String>, String> {
+    let invalid = || format!("插件 {plugin} 的工具输出加工无效");
+    let reply: Decision = parse(result).ok_or_else(invalid)?;
+    if reply.text.as_ref().is_some_and(|text| !public_text(text)) {
+        return Err(invalid());
+    }
+    Ok(reply.text)
+}
+
 pub(in crate::agent) struct Processed {
     plugins: Vec<String>,
     pub(in crate::agent) text: String,
+    // 搜索筛选仅在最终交给本轮模型时还原相关行。插件、审批和加工记录都只看编号。
+    selected: Option<String>,
 }
 
 impl Processed {
+    pub(super) fn new(plugins: Vec<String>, text: String, selected: Option<String>) -> Self {
+        Self {
+            text: format!(
+                "[插件 {} 加工的工具结果，原始记录保留在工具卡中]\n{text}",
+                plugins.join(" → ")
+            ),
+            plugins,
+            selected,
+        }
+    }
+
     /// 工具行的正文与原 metadata 都保留。加工记录不接受外部 metadata 伪造，
     /// 也不会从历史行重新加载成为下一次任务的执行指令。
     pub(in crate::agent) fn record(self, metadata: &mut Option<Value>) -> Option<String> {
@@ -240,7 +269,12 @@ impl Processed {
             "pluginOutput".into(),
             json!({"plugins":self.plugins,"text":self.text}),
         );
-        Some(self.text)
+        let mut text = self.text;
+        if let Some(selected) = self.selected {
+            text.push('\n');
+            text.push_str(&selected);
+        }
+        Some(text)
     }
 }
 
@@ -253,10 +287,11 @@ impl PluginHooks {
 
     pub(in crate::agent) fn processes_tool(&self, name: &str) -> bool {
         self.active().is_some_and(|hooks| {
-            !hooks.output_tools.is_empty()
+            (!hooks.output_tools.is_empty()
                 && (name.starts_with("plugin__")
                     || matches!(name, "job_list" | "web_search" | "http_get")
-                        && hooks.output_tools.values().flatten().any(|key| key == name))
+                        && hooks.output_tools.values().flatten().any(|key| key == name)))
+                || hooks.chain_targets(name).next().is_some()
         })
     }
 
@@ -269,9 +304,6 @@ impl PluginHooks {
         let Some(hooks) = self.active() else {
             return Ok(None);
         };
-        let Some(targets) = hooks.targets.get(&event) else {
-            return Ok(None);
-        };
         let name = tool.name();
         let origin = match tool.plugin_extension() {
             Some((source, ExtensionCall::Tool(id))) => Some((source, id)),
@@ -280,16 +312,28 @@ impl PluginHooks {
             None => None,
         };
         let alias = origin.map(|(source, id)| format!("plugin:{}:{id}", source.id));
-        let active = targets.iter().filter(|target| {
-            hooks.output_tools.get(&target.id).is_some_and(|names| {
-                names
-                    .iter()
-                    .any(|key| key == name || Some(key) == alias.as_ref())
-            })
-        });
+        let active = hooks
+            .targets
+            .get(&event)
+            .into_iter()
+            .flatten()
+            .filter(|target| {
+                hooks.output_tools.get(&target.id).is_some_and(|names| {
+                    names
+                        .iter()
+                        .any(|key| key == name || Some(key) == alias.as_ref())
+                })
+            });
         let mut text = None;
         let mut plugins = vec![];
-        for target in active {
+        // 已有 toolOutput 在前。只有原生公开查询才会继续传给具名的处理链。
+        let chain = hooks
+            .chain_targets(name)
+            .filter(|_| origin.is_none() && tool.command_host().is_none());
+        for (event, target) in active
+            .map(|target| (event, target))
+            .chain(chain.map(|target| (HookEvent::ToolChain, target)))
+        {
             if text.is_none() {
                 text = projection(name, metadata, alias.is_some());
             }
@@ -305,16 +349,14 @@ impl PluginHooks {
                         format!("插件 {} 未完成加工，请检查来源和接收方授权", target.id)
                     })?,
                 None => {
-                    let input = json!({"event":event, "tool":name, "text":current});
+                    let mut input = json!({"event":event, "tool":name, "text":current});
+                    if event == HookEvent::ToolChain {
+                        input["phase"] = json!("after");
+                    }
                     hooks.tool_decision(target, event, input).await?
                 }
             };
-            let invalid = || format!("插件 {} 的工具输出加工无效", target.id);
-            let reply: Decision = parse(result).ok_or_else(invalid)?;
-            if let Some(value) = reply.text {
-                if !public_text(&value) {
-                    return Err(invalid());
-                }
+            if let Some(value) = output_decision(&target.id, result)? {
                 if *current != value {
                     text = Some(value);
                     plugins.push(target.id.clone());
@@ -324,12 +366,6 @@ impl PluginHooks {
         if plugins.is_empty() {
             return Ok(None);
         }
-        Ok(text.map(|text| Processed {
-            text: format!(
-                "[插件 {} 加工的工具结果，原始记录保留在工具卡中]\n{text}",
-                plugins.join(" → ")
-            ),
-            plugins,
-        }))
+        Ok(text.map(|text| Processed::new(plugins, text, None)))
     }
 }

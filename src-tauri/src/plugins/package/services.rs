@@ -19,6 +19,14 @@ pub struct Services {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub host_operations: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub call_tools: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub chain_tools: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub stores: Vec<super::StoreSpec>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub store_imports: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub output_tools: Vec<String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub share_output: bool,
@@ -311,6 +319,10 @@ impl Services {
     /// 原始清单中的嵌套字段也必须有名字，缺省值只能由省略该字段触发。
     pub(super) fn named_fields(json: &Value) -> bool {
         json.is_object()
+            && json.get("stores").is_none_or(|v| {
+                v.as_array()
+                    .is_some_and(|items| items.iter().all(Value::is_object))
+            })
             && json.get("importers").is_none_or(|v| {
                 v.as_array()
                     .is_some_and(|items| items.iter().all(Value::is_object))

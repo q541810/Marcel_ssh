@@ -60,7 +60,7 @@ struct RoundEnv<'a> {
     session_id: &'a str,
     conversation_id: &'a str,
     ssh: &'a SshManager,
-    dispatcher: &'a ToolDispatcher,
+    dispatcher: &'a std::sync::Arc<ToolDispatcher>,
     registry: &'a ToolRegistry,
     local_side: bool,
     agent_settings: &'a std::sync::Arc<AgentModeSettings>,
@@ -149,7 +149,7 @@ pub(super) async fn execute_tool_batches(
     session_id: &str,
     conversation_id: &str,
     ssh: &SshManager,
-    dispatcher: &ToolDispatcher,
+    dispatcher: &std::sync::Arc<ToolDispatcher>,
     registry: &ToolRegistry,
     messages: &mut Vec<LlmMessage>,
     persister: &ConversationPersister,
@@ -562,7 +562,7 @@ async fn execute_single_tool(
     };
 
     let processed = if !is_task_cancelled(state, task_id) {
-        finish_tool_output(env, tc, &tool_ctx, change, &mut exec).await
+        Box::pin(finish_tool_output(env, tc, &tool_ctx, change, &mut exec)).await
     } else {
         None
     };
@@ -688,11 +688,19 @@ async fn finish_tool_output(
         && hooks.processes_tool(&tc.name)
     {
         if let (Some(tool), Some(data)) = (env.registry.get(&tc.name), exec.metadata.as_ref()) {
-            let work = hooks.process_tool(tool.as_ref(), data);
+            // 结果处理可能再次进入插件工作流。只让撤权和取消监听持有指针，
+            // 避免在每层 select 中搬动整条调用链，耗尽工作线程的栈。
+            let work = Box::pin(async {
+                if tc.name == "search_files" {
+                    Box::pin(hooks.process_search(tool.as_ref(), data, &exec.output, ctx)).await
+                } else {
+                    Box::pin(hooks.process_tool(tool.as_ref(), data)).await
+                }
+            });
             let result = tokio::select! {
                 biased;
                 () = crate::agent::tools::task_cancelled(ctx) => return None,
-                result = hooks.guard_controls(work) => result.and_then(|value| value),
+                result = Box::pin(hooks.guard_controls(work)) => result.and_then(|value| value),
             };
             match result {
                 Ok(value) => processed = value,
@@ -723,7 +731,7 @@ async fn finish_tool_output(
     let note = tokio::select! {
         biased;
         () = crate::agent::tools::task_cancelled(ctx) => return None,
-        result = hooks.guard_controls(note) => match result {
+        result = Box::pin(hooks.guard_controls(Box::pin(note))) => match result {
             Ok(value) => value,
             Err(reason) => {
                 // 等补充说明时组合发生变化，不再采用之前的加工结果。

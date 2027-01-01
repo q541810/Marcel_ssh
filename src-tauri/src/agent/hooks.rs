@@ -44,6 +44,7 @@ struct Hooks {
     targets: BTreeMap<HookEvent, Vec<ExtensionTarget>>,
     // 与 targets 同一快照，按插件标识取该修订明确点名的工具；子任务不继承正文。
     output_tools: BTreeMap<String, Vec<String>>,
+    chain_tools: BTreeMap<String, tool::chain::ChainGrant>,
     // 只存本任务已经落库的加工结果，按宿主消息 ID 关联。审批、压缩与子任务不读取。
     processed_tools: Mutex<BTreeMap<String, String>>,
     // 子任务只共享待复核的控制器修订，不分享父任务的事件订阅、原文或通知队列。
@@ -99,6 +100,7 @@ impl PluginHooks {
     fn snapshot(host: &PluginManager, installed: &[Installed], active: bool) -> Self {
         let mut targets = BTreeMap::<_, Vec<_>>::new();
         let mut output_tools = BTreeMap::new();
+        let mut chain_tools = BTreeMap::new();
         let mut engine_text = None;
         for item in installed {
             let Some(services) = &item.manifest.services else {
@@ -121,6 +123,11 @@ impl PluginHooks {
                     if hook.event == HookEvent::ToolOutput {
                         output_tools
                             .insert(item.manifest.id.clone(), services.output_tools.clone());
+                    } else if hook.event == HookEvent::ToolChain {
+                        chain_tools.insert(
+                            item.manifest.id.clone(),
+                            tool::chain::ChainGrant::new(item, &services.chain_tools),
+                        );
                     } else if hook.event == HookEvent::AgentEngine {
                         engine_text = Some(EngineText {
                             target: ExtensionTarget::from(item),
@@ -145,7 +152,15 @@ impl PluginHooks {
             .filter(|(event, _)| event.profile_only())
             .flat_map(|(&event, list)| list.iter().cloned().map(move |target| (event, target)))
             .collect();
-        Self::runtime(host, targets, controls, active, output_tools, engine_text)
+        Self::runtime(
+            host,
+            targets,
+            controls,
+            active,
+            output_tools,
+            chain_tools,
+            engine_text,
+        )
     }
 
     fn runtime(
@@ -154,6 +169,7 @@ impl PluginHooks {
         controls: Arc<[(HookEvent, ExtensionTarget)]>,
         active: bool,
         output_tools: BTreeMap<String, Vec<String>>,
+        chain_tools: BTreeMap<String, tool::chain::ChainGrant>,
         engine_text: Option<EngineText>,
     ) -> Self {
         Self(Some(Arc::new(Hooks {
@@ -161,6 +177,7 @@ impl PluginHooks {
             active: AtomicBool::new(active),
             targets,
             output_tools,
+            chain_tools,
             processed_tools: Mutex::default(),
             controls,
             mode_tools: Mutex::default(),
@@ -185,6 +202,7 @@ impl PluginHooks {
             BTreeMap::new(),
             hooks.controls.clone(),
             true,
+            BTreeMap::new(),
             BTreeMap::new(),
             None,
         )

@@ -371,7 +371,10 @@ impl PluginManager {
                 let items = registry::exchange_items(&tx)?;
                 let rows = bindings(&tx, &items, true)?;
                 let changes = preview(&id, &revision, &items, &rows)?.confirmed(&fingerprint)?;
-                commit_selections(tx, &mut ticket, &items, &rows, &changes, Some(&id))
+                let updated =
+                    commit_selections(tx, &mut ticket, &items, &rows, &changes, Some(&id))?;
+                registry.stores.changed();
+                Ok(updated)
             })
         })
         .await

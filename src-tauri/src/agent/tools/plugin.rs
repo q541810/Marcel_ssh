@@ -90,6 +90,8 @@ pub(crate) struct PluginAccess {
     version: String,
     routes: Vec<GrantedRoute>,
     service_requests: Vec<String>,
+    tool_requests: Vec<String>,
+    shares_output: bool,
     storage: bool,
     files_read: bool,
     files_write: bool,
@@ -130,6 +132,20 @@ impl From<&Installed> for PluginAccess {
                 .filter(|op| granted(&format!("invoke:{op}")))
                 .cloned()
                 .collect(),
+            tool_requests: item
+                .manifest
+                .services
+                .iter()
+                .flat_map(|s| &s.call_tools)
+                .filter(|name| granted(&format!("invoke:tool.{name}")))
+                .cloned()
+                .collect(),
+            shares_output: item
+                .manifest
+                .services
+                .as_ref()
+                .is_some_and(|s| s.share_output)
+                && granted("output.share"),
             storage: granted(STORAGE_LOCAL),
             files_read: granted(FILES_READ),
             files_write: granted(FILES_WRITE),
@@ -159,6 +175,9 @@ impl PluginAccess {
         access.target = target;
         // 同一插件可以兼任工具和提供方。只有前者能从工具步骤主动申请宿主服务。
         access.service_requests.clear();
+        if kind.replaced_tool().is_none() {
+            access.tool_requests.clear();
+        }
         if kind != ProviderKind::ImageGeneration {
             access.files_read = false;
             access.files_write = false;
@@ -171,6 +190,24 @@ impl PluginAccess {
 
     pub(crate) fn can_write_files(&self) -> bool {
         self.files_write
+    }
+
+    /// 订阅者和被其他工具调用的插件没有主动申请能力，也不能读写本次工作文件。
+    pub(crate) fn hook_approval(item: &Installed, event: &str, name: &str) -> Value {
+        Self::restricted_approval(Self::from(item).approval_metadata(event, name))
+    }
+
+    pub(crate) fn restricted_approval(mut metadata: Value) -> Value {
+        if let Some(fields) = metadata.as_object_mut() {
+            fields.remove("toolRequests");
+            fields.remove("serviceRequests");
+            fields.insert("filesRead".into(), json!(false));
+            fields.insert("filesWrite".into(), json!(false));
+            if fields.get("handoff") == Some(&json!(PluginHandoff::Files)) {
+                fields.insert("handoff".into(), json!(PluginHandoff::Data));
+            }
+        }
+        metadata
     }
 
     pub(crate) fn approval_metadata(&self, tool_id: &str, tool_name: &str) -> Value {
@@ -191,6 +228,9 @@ impl PluginAccess {
         }
         if !self.service_requests.is_empty() {
             metadata["serviceRequests"] = json!(self.service_requests);
+        }
+        if !self.tool_requests.is_empty() {
+            metadata["toolRequests"] = json!(self.tool_requests);
         }
         metadata
     }
@@ -285,6 +325,14 @@ impl AgentTool for AgentPluginTool {
         Some((&self.access.target, ExtensionCall::Tool(&self.spec.id)))
     }
 
+    fn tool_requests(&self) -> &[String] {
+        &self.access.tool_requests
+    }
+
+    fn shared_tool_host(&self) -> Option<&PluginManager> {
+        self.access.shares_output.then_some(&self.host)
+    }
+
     fn approval_metadata(&self) -> Option<Value> {
         Some(
             self.access
@@ -365,6 +413,7 @@ async fn run_plugin_tool(
     let summary = access.summary(call, tool_name);
     let run = async {
         let mut context = context_with_title(ctx, Some(&summary));
+        context.invoke_tool = ctx.invoke_tool.clone();
         if let Some(recipient) = access.file_recipient(tool_name) {
             let app = ctx.app_handle.clone();
             let picker_host = host.clone();

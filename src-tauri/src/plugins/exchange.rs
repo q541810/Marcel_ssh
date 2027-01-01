@@ -392,7 +392,9 @@ impl PluginManager {
                 let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
                 let items = registry::exchange_items(&tx)?;
                 let rows = bindings(&tx, &items, true)?;
-                commit_selections(tx, &mut ticket, &items, &rows, &[change], None)
+                let updated = commit_selections(tx, &mut ticket, &items, &rows, &[change], None)?;
+                registry.stores.changed();
+                Ok(updated)
             })
         })
         .await

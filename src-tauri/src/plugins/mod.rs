@@ -33,6 +33,7 @@ mod runtime;
 #[cfg(test)]
 pub(crate) mod simulation;
 mod storage;
+mod stores;
 mod ui;
 mod workflow;
 
@@ -49,6 +50,7 @@ pub(crate) use dispatch::ExchangeReceipt;
 pub use exchange::{
     DependencyPlan, ExchangeBinding, ExchangeCandidate, ExchangeChange, ExchangeKind,
 };
+pub(crate) use extensions::ToolInvoker;
 pub use extensions::{
     ExtensionCall, ExtensionContext, ExtensionOutput, ExtensionTarget, FilePicker, Progress,
 };
@@ -73,6 +75,7 @@ pub use package::{
 };
 pub use profiles::{ProfileChange, ProfileState};
 pub use quota::PluginQuota;
+pub use stores::StoreValue;
 pub use ui::UiRegistration;
 pub(crate) use workflow::plugin_http_client;
 

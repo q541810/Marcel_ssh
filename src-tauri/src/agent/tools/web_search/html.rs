@@ -1,6 +1,6 @@
 //! Bing HTML scrape provider (no browser, no API key).
 
-use reqwest::Client;
+use crate::agent::tools::deepseek_api::RequestPolicy;
 use std::time::Duration;
 
 use crate::agent::tools::browser_cdp::bing_search_url;
@@ -17,8 +17,17 @@ pub async fn search(
     query: &str,
     max_results: usize,
 ) -> Result<SearchOutcome, AppError> {
-    let client = Client::builder()
-        .timeout(Duration::from_secs(TIMEOUT_SECS))
+    search_with(RequestPolicy::Agent, endpoint, query, max_results).await
+}
+
+pub(super) async fn search_with(
+    policy: RequestPolicy,
+    endpoint: WebSearchEndpoint,
+    query: &str,
+    max_results: usize,
+) -> Result<SearchOutcome, AppError> {
+    let client = policy
+        .client(Duration::from_secs(TIMEOUT_SECS))
         .build()
         .map_err(|e| AppError::Agent(format!("failed to create HTTP client: {}", e)))?;
 
@@ -49,10 +58,7 @@ pub async fn search(
         return Err(AppError::Agent(format!("HTTP error: {}", status)));
     }
 
-    let html = resp
-        .text()
-        .await
-        .map_err(|e| AppError::Agent(format!("failed to read response: {}", e)))?;
+    let html = policy.response_text(resp, "Bing").await?;
 
     Ok(outcome_from_html(&html, max_results))
 }

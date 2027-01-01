@@ -34,6 +34,17 @@ pub(super) fn shared_nodes(root: &Value) -> impl Iterator<Item = &Value> {
     nodes(root).filter(|node| node["kind"] == "shared" || node.get("shared").is_some())
 }
 
+/// 只从宿主实际挂载的节点取值，不能通过表格行、正文或子位置声明额外的状态。
+pub(super) fn store_keys(root: &Value) -> impl Iterator<Item = &str> {
+    nodes(root).filter_map(|node| match node["kind"].as_str() {
+        Some("store") => node["key"].as_str(),
+        Some("list" | "table" | "tree" | "chart") if node["from"] == "store" => {
+            node["store"].as_str()
+        }
+        _ => None,
+    })
+}
+
 pub(super) fn needs_29(root: &Value, new_parts: bool) -> bool {
     nodes(root).any(|node| node["kind"] == "pane" || (new_parts && node["kind"] == "native"))
 }
@@ -208,7 +219,7 @@ fn check_tree(
             }
             "reset" => &["label"],
             "shared" => &["key", "label"],
-            "list" | "table" | "tree" | "chart" => {
+            "list" | "table" | "tree" | "chart" | "store" => {
                 let allowed = widgets::validate(node, kind)?;
                 tree.source |= node["from"] == "source";
                 if let Some(field) = node["field"].as_str() {

@@ -507,11 +507,7 @@ pub(super) async fn request_round_reply(
     let forward = forward_stream::Forward {
         app: app.clone(),
         event_name: event_name.to_string(),
-        visible: if hooks.plans_tools() {
-            Default::default()
-        } else {
-            tools.names()
-        },
+        visible: hooks.tool_previews(workflow.registry, tools.names()),
         defer_reply,
         stream,
         cancel: cancel_rx.clone(),

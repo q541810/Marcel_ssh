@@ -373,9 +373,8 @@ impl PluginHooks {
                 layout = Some((hooks, order));
             }
             plan.request_text(hooks, messages, cancel).await?;
-            if !hooks.output_tools.is_empty() {
-                plan.tool_outputs(messages, &mut hooks.processed_tools.lock());
-            }
+            // 是否需要替换只看本轮实际收下的加工结果，不能要求另行授权旧版 toolOutput。
+            plan.tool_outputs(messages, &mut hooks.processed_tools.lock());
         }
         let reference = self.before_model(cancel).await?;
         if let Some((hooks, mut order)) = layout {

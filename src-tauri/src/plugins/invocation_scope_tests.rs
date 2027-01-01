@@ -308,7 +308,21 @@ async fn check_frozen_collaborator(operation: &str) {
     connect(&host, &before).await;
     // 换绑甚至发生在首次调用工具前。工具获准时也不能再次取一份新图。
     let task = host.scoped_extensions(CHAT).await.unwrap().0;
+    let target = ExtensionTarget::from(&web);
+    // 不能从另一工具的调用边进入一次新的协作，再借该协作回到原插件。
+    assert!(task
+        .check_tool_path(&before.manifest.id, &target)
+        .await
+        .is_err());
+    assert!(task
+        .check_tool_path(&after.manifest.id, &target)
+        .await
+        .is_ok());
     connect(&host, &after).await;
+    assert!(task
+        .check_tool_path(&before.manifest.id, &target)
+        .await
+        .is_err());
     let pending = Request::begin(&task, &tool, true).await;
     let pinned = if operation == "model.ask" {
         host.invocation_model(&pending.entry, CHAT).unwrap()

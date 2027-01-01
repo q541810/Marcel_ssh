@@ -315,10 +315,20 @@ pub(super) async fn search_once(
             .await
             .map_err(|_| failed())?;
         SearchAttempt::direct(outcome)
-    } else {
-        run_search(mode, &target, exp.web_search_endpoint, query, count, None)
+    } else if mode == WebSearchMode::Browser {
+        run_browser_search(exp.web_search_endpoint, query, count)
             .await
             .map_err(|_| failed())?
+    } else {
+        let outcome = html::search_with(
+            RequestPolicy::Confirmed,
+            exp.web_search_endpoint,
+            query,
+            count,
+        )
+        .await
+        .map_err(|_| failed())?;
+        SearchAttempt::direct(outcome)
     };
     let key = key.trim();
     let result = attempt.outcome;

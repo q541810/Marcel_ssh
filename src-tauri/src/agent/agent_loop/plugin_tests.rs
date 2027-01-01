@@ -14,6 +14,8 @@ mod image_tests;
 mod memory_tests;
 #[path = "plugin_model_routing_tests.rs"]
 mod model_routing_tests;
+#[path = "plugin_nested_tests.rs"]
+mod nested_tests;
 #[path = "plugin_registry_tests.rs"]
 mod registry_tests;
 #[path = "plugin_replacement_tests.rs"]
@@ -22,6 +24,8 @@ mod replacement_tests;
 mod stream_tests;
 #[path = "plugin_team_tests.rs"]
 mod team_tests;
+#[path = "plugin_tool_chain_tests.rs"]
+mod tool_chain_tests;
 #[path = "plugin_tool_pipeline_tests.rs"]
 mod tool_pipeline_tests;
 #[path = "plugin_tool_tests.rs"]

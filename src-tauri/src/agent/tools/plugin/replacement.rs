@@ -88,6 +88,20 @@ impl AgentTool for Replacement {
         ))
     }
 
+    fn tool_requests(&self) -> &[String] {
+        self.access
+            .as_ref()
+            .map_or(&[], |access| &access.tool_requests)
+    }
+
+    fn query_binding(&self) -> Option<(&PluginManager, &ProviderBinding)> {
+        Some((&self.host, &self.binding))
+    }
+
+    fn original_query(&self) -> Option<Arc<dyn AgentTool>> {
+        Some(self.original.clone())
+    }
+
     fn approval_metadata(&self) -> Option<Value> {
         self.access
             .as_ref()

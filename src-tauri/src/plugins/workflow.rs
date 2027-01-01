@@ -2,6 +2,8 @@
 //! 由用户选择宿主目标；流式读取另按整个会话的时间和字节记账。
 mod http;
 mod stream;
+mod tool;
+pub(super) use tool::ToolSession;
 #[cfg(test)]
 pub(super) mod tests;
 
@@ -86,6 +88,8 @@ pub(super) fn initial_input(
 #[serde(rename_all = "camelCase")]
 enum Step<'a> {
     Host(#[serde(borrow)] &'a RawValue),
+    Tool(#[serde(borrow)] &'a RawValue),
+    Store(#[serde(borrow)] &'a RawValue),
     Service(#[serde(borrow)] &'a RawValue),
     Stream(#[serde(borrow)] &'a RawValue),
     Result(#[serde(borrow)] &'a RawValue),
@@ -396,8 +400,36 @@ impl Workflow {
                     }
                     Step::Result(_) | Step::UseOriginalRequest(_) => return Err(bad_step()),
                     Step::Service(_) => return Err(bad_step()),
+                    Step::Tool(raw) => {
+                        let tools = extension
+                            .as_ref()
+                            .and_then(|io| io.tools.as_ref())
+                            .filter(|_| entry == Entry::Extension && self.services.caller(op))
+                            .ok_or_else(|| {
+                                PluginError::Denied("仅本轮对话的工具可以申请调用其他工具".into())
+                            })?;
+                        Box::pin(tools.call(self, guest, &authority, raw)).await?
+                    }
+                    Step::Store(raw) => {
+                        let reply = Box::pin(super::stores::step(
+                            &authority,
+                            &self.target,
+                            self.dispatch.as_deref(),
+                            self.active_account.as_deref(),
+                            raw,
+                            cancel.clone(),
+                        ))
+                        .await?;
+                        authority.verify().await?;
+                        reply
+                    }
                     Step::Host(raw) => {
                         let intent: super::invocation::Intent = object(raw.get())?;
+                        if extension.as_ref().is_some_and(|io| io.nested_tool)
+                            || !self.services.host_operations.contains(&intent.operation)
+                        {
+                            return Err(PluginError::Denied("本次操作不能申请该宿主服务".into()));
+                        }
                         self.require(&format!("invoke:{}", intent.operation), "主动调用宿主服务")?;
                         // 不能让模型适配器、提供方或跨插件回调再入同一宿主任务。
                         let source = if manual {

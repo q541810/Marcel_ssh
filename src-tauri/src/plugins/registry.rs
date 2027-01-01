@@ -23,6 +23,7 @@ pub(super) struct Registry {
     #[cfg(test)]
     pub(super) simulation: Option<super::simulation::Transport>,
     pub(super) automations: super::automation::Signals,
+    pub(super) stores: super::stores::Signals,
     pub(super) invocations: super::invocation::Requests,
     /// 保存新密钥与清理孤立修订互斥，不占用数据库锁等系统密钥链。
     key_changes: Mutex<()>,
@@ -101,6 +102,7 @@ impl Registry {
             #[cfg(test)]
             simulation: None,
             automations: Default::default(),
+            stores: Default::default(),
             invocations: Default::default(),
             key_changes: Mutex::new(()),
             refreshes: Default::default(),
@@ -183,6 +185,8 @@ impl Registry {
         if guard.is_none() {
             let mut db = self.open()?;
             db.busy_timeout(Duration::from_secs(2))?;
+            // 非持久状态仅在本连接的临时表内，禁止 SQLite 把临时表换出到磁盘。
+            db.pragma_update(None, "temp_store", "MEMORY")?;
             // 空库的 auto_vacuum 必须在事务前设定。开发版和正式版可能同时首读
             // 插件快照，在拿到写锁后重新检查版本，避免重复建表或改写新版库。
             let empty = db.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))? == 0;
@@ -221,6 +225,7 @@ impl Registry {
             )?;
             accounts::init(&tx)?;
             storage::init(&tx)?;
+            super::stores::init(&tx)?;
             bindings::init(&tx)?;
             super::exchange::init(&tx)?;
             super::profiles::init(&tx)?;
@@ -538,6 +543,7 @@ impl Registry {
                 ticket.invalidate(id, rev);
             }
             self.automations.changed();
+            self.stores.changed();
             Ok(installed)
         })?;
         self.retry_key_cleanup();
@@ -607,6 +613,7 @@ impl Registry {
             }
             ticket.invalidate(id, revision);
             self.automations.changed();
+            self.stores.changed();
             Ok(installed)
         })
     }

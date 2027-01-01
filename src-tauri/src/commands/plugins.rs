@@ -168,6 +168,28 @@ pub async fn plugin_ui_service_state(
 }
 
 #[tauri::command]
+pub async fn plugin_ui_store(
+    manager: State<'_, PluginManager>,
+    id: String,
+    revision: String,
+    contribution_id: String,
+    key: String,
+) -> Result<crate::plugins::StoreValue, AppError> {
+    Ok(manager.ui_store(id, revision, contribution_id, key).await?)
+}
+
+/// 广播只表明需要重读，不能让另一个页面借事件获得数据。
+pub(crate) fn observe_stores(app: tauri::AppHandle, plugins: &PluginManager) {
+    use tauri::Emitter;
+    let mut changes = plugins.subscribe_stores();
+    tauri::async_runtime::spawn(async move {
+        while changes.changed().await.is_ok() {
+            let _ = app.emit_to("main", "plugin-stores-changed", ());
+        }
+    });
+}
+
+#[tauri::command]
 pub async fn plugin_providers(
     manager: State<'_, PluginManager>,
 ) -> Result<Vec<ProviderBinding>, AppError> {

@@ -170,12 +170,15 @@ fn public_projection_never_forwards_arbitrary_metadata_or_tool_records() {
     let pages = json!({"pages":[
         {"url":"https://example.com", "final_url":"http://192.168.0.1", "title":"private","status":200, "http_error":false},
         {"url":"https://example.com", "final_url":"https://example.com/1", "title":"公开页面","status":200, "http_error":false, "page":"private"},
+        {"url":"https://example.com", "final_url":"https://example.com/2", "title":"公开标题","status":null,"http_error":false,"status_text":"private"},
+        {"url":"https://example.com", "final_url":"https://example.com/3", "title":"private","status":"bad","http_error":false},
+        {"url":"https://example.com", "title":"private","status":null,"http_error":false},
         {"url":"https://example.com", "final_url":"https://example.com/verify", "title":"private","status":200, "http_error":false,"challenge":"blocked"},
         {"url":"https://example.com", "final_url":"https://example.com/2", "title":"private","status":403, "http_error":true},
     ]});
     assert_eq!(
         projection("http_get", &pages, false).as_deref(),
-        Some("公开页面\nHTTP 200")
+        Some("公开页面\nHTTP 200\n\n公开标题\n未提供 HTTP 状态")
     );
     for name in [
         "bash",
