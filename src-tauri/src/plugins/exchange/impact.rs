@@ -4,7 +4,7 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 
 use rusqlite::Connection;
 
-use super::{bindings, registry, ExchangeBinding, Installed, Result};
+use super::{bindings, registry, ExchangeBinding, ExchangeKind, Installed, Result, Scope};
 
 /// 发送插件、能力或事件、接收插件及其当前账号。没有下游时为空。
 pub(in crate::plugins) type Reach = BTreeSet<(String, String, String, Option<String>)>;
@@ -22,7 +22,7 @@ pub(in crate::plugins) struct Impact(HashMap<String, Node>);
 
 pub(in crate::plugins) fn impact(db: &Connection) -> Result<Impact> {
     let items = registry::exchange_items(db)?;
-    Ok(Impact::new(&items, &bindings(db, &items, false)?))
+    Ok(Impact::new(&items, &bindings(db, &items, Scope::Backend)?))
 }
 
 impl Impact {
@@ -45,10 +45,17 @@ impl Impact {
                 )
             })
             .collect();
-        for row in rows.iter().filter(|r| r.required && r.revision.is_none()) {
+        // 保存协作选择时传入的设置列表还含界面组件，不能视为记忆复盘的数据去向。
+        let backend = rows
+            .iter()
+            .filter(|row| row.kind != ExchangeKind::Component);
+        for row in backend
+            .clone()
+            .filter(|r| r.required && r.revision.is_none())
+        {
             nodes.remove(&row.consumer_id);
         }
-        for row in rows.iter().filter(|r| r.granted && r.revision.is_some()) {
+        for row in backend.filter(|r| r.granted && r.revision.is_some()) {
             let Some(provider) = &row.plugin_id else {
                 continue;
             };

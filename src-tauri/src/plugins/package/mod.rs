@@ -67,7 +67,7 @@ pub use services::{AccountSpec, OAuthSpec, ServiceRoute, Services, SettingField,
 pub use stores::StoreSpec;
 pub use ui::{UiContribution, UiWebPage};
 
-pub const API_VERSION: &str = "2.11.0";
+pub const API_VERSION: &str = "2.13.0";
 pub const HOST_INFO: &str = "host.info";
 pub const MODEL_PROVIDER: &str = "model.provider";
 pub(super) const PROVIDER_CHANNEL_PREFIX: &str = "marcel-model-v26-";
@@ -270,10 +270,12 @@ impl Manifest {
                         !key.starts_with(ui::UI_PREFIX)
                             && !key.starts_with(ui::HOST_PREFIX)
                             && !key.starts_with(ui::STATE_PREFIX)
+                            && !key.starts_with("component.share:")
+                            && !key.starts_with("component.use:")
                     })
             {
                 return Err(invalid(
-                    "纯界面插件须提供界面入口，只能申请对应的界面、状态和宿主操作权限，不能包含后端模块",
+                    "纯界面插件须提供界面入口或组件，只能申请对应的界面、组件、状态和宿主操作权限，不能包含后端模块",
                 ));
             }
             return Ok(());
@@ -363,55 +365,58 @@ impl Manifest {
             Version::parse(&self.version).map_err(|_| invalid("插件版本须使用完整的语义版本号"))?;
         // 索引中的 api 可能宽至 ^2，仍需按实际声明筛掉缺少相应能力的宿主。
         let extensions = self.services.as_ref().filter(|s| s.has_extensions());
-        let minimum =
-            if self.needs_ui_211() || self.services.as_ref().is_some_and(Services::needs_211) {
-                Version::new(2, 11, 0)
-            } else if self.needs_ui_210()
-                || self
-                    .services
-                    .as_ref()
-                    .is_some_and(|s| s.providers.iter().any(|p| p.kind.replaced_tool().is_some()))
-            {
-                Version::new(2, 10, 0)
-            } else if self.needs_29() || self.needs_ui_29() {
-                Version::new(2, 9, 0)
-            } else if self.needs_ui_28() || self.services.as_ref().is_some_and(Services::needs_28) {
-                Version::new(2, 8, 0)
-            } else if self.needs_ui_27()
-                || self.runtime == RUNTIME_JS
-                || self.services.as_ref().is_some_and(|s| {
-                    s.catalog.is_some()
-                        || !s.jobs.is_empty()
-                        || s.hooks.iter().any(|h| h.event.needs_27())
-                        || s.providers.iter().any(|p| p.kind.needs_27())
-                })
-            {
-                Version::new(2, 7, 0)
-            } else if extensions.is_some_and(|s| s.hooks.iter().any(|h| h.event.profile_only()))
-                || self.needs_ui_26()
-                || self.needs_providers_26()
-            {
-                Version::new(2, 6, 0)
-            } else if extensions.is_some_and(Services::has_contracts)
-                || self.has_host_operations()
-                || self
-                    .permissions
-                    .required
-                    .iter()
-                    .any(|key| extensions::memory_permission(key))
-            {
-                Version::new(2, 5, 0)
-            } else if self.is_ui_only() || !self.ui.is_empty() {
-                Version::new(2, 4, 0)
-            } else if extensions.is_some() {
-                Version::new(2, 3, 0)
-            } else if self.services.is_some() {
-                Version::new(2, 2, 0)
-            } else if self.model_provider.is_some() {
-                Version::new(2, 1, 0)
-            } else {
-                Version::new(2, 0, 0)
-            };
+        let minimum = if self.needs_jobs_213() || self.needs_lifecycle_213() {
+            Version::new(2, 13, 0)
+        } else if self.needs_ui_212() {
+            Version::new(2, 12, 0)
+        } else if self.needs_ui_211() || self.services.as_ref().is_some_and(Services::needs_211) {
+            Version::new(2, 11, 0)
+        } else if self.needs_ui_210()
+            || self
+                .services
+                .as_ref()
+                .is_some_and(|s| s.providers.iter().any(|p| p.kind.replaced_tool().is_some()))
+        {
+            Version::new(2, 10, 0)
+        } else if self.needs_29() || self.needs_ui_29() {
+            Version::new(2, 9, 0)
+        } else if self.needs_ui_28() || self.services.as_ref().is_some_and(Services::needs_28) {
+            Version::new(2, 8, 0)
+        } else if self.needs_ui_27()
+            || self.runtime == RUNTIME_JS
+            || self.services.as_ref().is_some_and(|s| {
+                s.catalog.is_some()
+                    || !s.jobs.is_empty()
+                    || s.hooks.iter().any(|h| h.event.needs_27())
+                    || s.providers.iter().any(|p| p.kind.needs_27())
+            })
+        {
+            Version::new(2, 7, 0)
+        } else if extensions.is_some_and(|s| s.hooks.iter().any(|h| h.event.profile_only()))
+            || self.needs_ui_26()
+            || self.needs_providers_26()
+        {
+            Version::new(2, 6, 0)
+        } else if extensions.is_some_and(Services::has_contracts)
+            || self.has_host_operations()
+            || self
+                .permissions
+                .required
+                .iter()
+                .any(|key| extensions::memory_permission(key))
+        {
+            Version::new(2, 5, 0)
+        } else if self.is_ui_only() || !self.ui.is_empty() {
+            Version::new(2, 4, 0)
+        } else if extensions.is_some() {
+            Version::new(2, 3, 0)
+        } else if self.services.is_some() {
+            Version::new(2, 2, 0)
+        } else if self.model_provider.is_some() {
+            Version::new(2, 1, 0)
+        } else {
+            Version::new(2, 0, 0)
+        };
         let api = target.check_versions(&self.api, self.app.as_deref(), minimum)?;
         self.check_runtime()?;
         self.check_format()?;
@@ -581,6 +586,8 @@ impl Device<'static> {
             ui::UI_ALL,
             ui::HOST_ALL,
             ui::STATE_ALL,
+            "component.use:*",
+            "component.share:*",
             contracts::PROVIDE_ALL,
             contracts::REQUIRE_ALL,
             contracts::PUBLISH_ALL,
@@ -604,6 +611,9 @@ impl Device<'_> {
     }
 
     fn supports_permission(self, key: &str, manifest: &Manifest) -> bool {
+        if let Some(supported) = self.supports_component(key, manifest) {
+            return supported;
+        }
         if let Some(supported) = self.supports_store(key, manifest) {
             return supported;
         }

@@ -1020,6 +1020,7 @@ pub fn run() {
                 use ssh::connection::Activity;
                 events.notify_automation(match activity {
                     Activity::Connected => AutomationEvent::Connected,
+                    Activity::Reconnected => AutomationEvent::Reconnected,
                     Activity::Disconnected => AutomationEvent::Disconnected,
                     Activity::FilesChanged => AutomationEvent::FilesChanged,
                 });
@@ -1187,6 +1188,7 @@ pub fn run() {
             commands::mobile_set_app_foreground,
             commands::plugins::plugin_list,
             commands::plugins::plugin_ui_list,
+            commands::plugins::plugin_environment,
             commands::plugins::plugin_ui_check_host,
             commands::plugins::plugin_ui_grant_once,
             commands::plugins::plugin_ui_release,
@@ -1465,6 +1467,7 @@ pub fn run() {
             if let tauri::RunEvent::Exit = event {
                 llm::bind_plugin_host(None);
                 if let Some(manager) = app.try_state::<plugins::PluginManager>() {
+                    manager.finish_automations();
                     manager.shutdown();
                 }
             }
@@ -1486,7 +1489,12 @@ pub fn run() {
             // Resumed 时同步「在前台」给 notification，避免恢复后仍按后台发系统通知。
             if let tauri::RunEvent::Resumed = event {
                 #[cfg(mobile)]
-                crate::notification::set_app_in_foreground(true);
+                {
+                    crate::notification::set_app_in_foreground(true);
+                    if let Some(manager) = app.try_state::<plugins::PluginManager>() {
+                        manager.resume_automations();
+                    }
+                }
                 let _ = app.emit("mobile://lifecycle", "resumed");
             }
         });

@@ -92,7 +92,10 @@ async fn http_reassembles_unicode_keeps_line_endings_and_bounds_the_encoded_pack
     }
     let mut reply = response(vec![vec![0; 3], b"\n".to_vec()]);
     let oversized = http_text(&mut reply, &mut Bytes::new(), &mut Budget::default(), 17).await;
-    assert!(matches!(oversized, Err(PluginError::Limit(_))));
+    assert!(matches!(
+        oversized.map_err(StreamError::short),
+        Err(PluginError::Limit(_))
+    ));
 }
 
 #[tokio::test]
@@ -214,6 +217,7 @@ async fn http_rejects_a_split_or_escaped_credential_before_the_line_reaches_the_
         let err = connection
             .read(&mut Budget::default(), 512)
             .await
+            .map_err(StreamError::short)
             .unwrap_err();
         assert!(matches!(err, PluginError::Denied(_)));
         assert!(!err.to_string().contains("synthetic-key"));
@@ -242,7 +246,10 @@ async fn http_checks_sse_data_across_reads_including_incomplete_unicode_escapes(
         assert_eq!(text.as_str(), expected);
     }
     assert!(matches!(
-        connection.read(&mut budget, 512).await,
+        connection
+            .read(&mut budget, 512)
+            .await
+            .map_err(StreamError::short),
         Err(PluginError::Denied(_))
     ));
 }

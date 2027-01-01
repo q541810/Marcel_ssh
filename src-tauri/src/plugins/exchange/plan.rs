@@ -9,8 +9,9 @@ use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
 use super::{
-    bindings, blocking, commit_selections, registry, ExchangeBinding, ExchangeCandidate,
-    ExchangeChange, ExchangeKind, Installed, OfferIssue, PluginError, PluginManager, Result,
+    bindings, blocking, commit_selections, components, exchange_available, registry,
+    ExchangeBinding, ExchangeCandidate, ExchangeChange, ExchangeKind, Installed, OfferIssue,
+    PluginError, PluginManager, Result, Scope,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -147,9 +148,11 @@ fn postorder<'a>(links: &Links<'a>, roots: impl Iterator<Item = &'a str>) -> Vec
     order
 }
 
-/// 两遍遍历找出同一个强连通分量内的边。只传入必需服务；双向可选服务及
-/// 发布者的订阅回调合法，实际回调重入仍由运行时拒绝。
-fn cycles<'a>(edges: impl Iterator<Item = (&'a str, &'a str)>) -> HashSet<(&'a str, &'a str)> {
+/// 两遍遍历找出同一个强连通分量内的边。服务调用与组件嵌套分别构图。
+/// 双向可选服务及发布者的订阅回调合法，实际回调重入仍由运行时拒绝。
+pub(super) fn cycles<'a>(
+    edges: impl Iterator<Item = (&'a str, &'a str)>,
+) -> HashSet<(&'a str, &'a str)> {
     let mut links = Links::new();
     let mut reverse = Links::new();
     for (consumer, provider) in edges {
@@ -205,9 +208,17 @@ pub(super) fn check_cycles(rows: &[ExchangeBinding], changes: &[ExchangeChange])
     Ok(())
 }
 
-fn resolve(root: &str, rows: &[ExchangeBinding]) -> Vec<DependencyStep> {
+fn resolve(
+    root: &str,
+    rows: &[ExchangeBinding],
+    items: &[Installed],
+    scope: Scope,
+) -> Vec<DependencyStep> {
     let mut imports = HashMap::new();
-    for row in rows {
+    for row in rows
+        .iter()
+        .filter(|row| (row.kind == ExchangeKind::Component) == (scope == Scope::Ui))
+    {
         imports
             .entry(row.consumer_id.as_str())
             .or_insert_with(Vec::new)
@@ -237,6 +248,23 @@ fn resolve(root: &str, rows: &[ExchangeBinding]) -> Vec<DependencyStep> {
         choices.insert(id, steps);
     }
     let cyclic = cycles(services.into_iter());
+    let component_cycles = components::cycles(
+        items,
+        rows.iter()
+            .filter(|row| scope == Scope::Ui && row.kind == ExchangeKind::Component)
+            .filter_map(|row| {
+                let target = if let Some(selected) =
+                    row.plugin_id.as_deref().filter(|_| row.revision.is_some())
+                {
+                    selected
+                } else if choices.contains_key(row.consumer_id.as_str()) {
+                    assess(row).1?.plugin_id.as_str()
+                } else {
+                    return None;
+                };
+                Some((row.consumer_id.as_str(), row.id.as_str(), target))
+            }),
+    );
     let mut required = Vec::new();
     for (&id, steps) in &mut choices {
         for (row, status, target, detail) in steps {
@@ -248,6 +276,9 @@ fn resolve(root: &str, rows: &[ExchangeBinding]) -> Vec<DependencyStep> {
             {
                 *status = Status::Cycle;
                 *detail = "必需服务形成循环，请手动改选其中一个提供方。";
+            } else if component_cycles.contains(&(id, row.id.as_str())) {
+                *status = Status::Cycle;
+                *detail = "组件形成循环引用，请手动改选其中一个提供方。";
             }
             let provider = target
                 .filter(|_| matches!(*status, Status::Ready | Status::Connect))
@@ -286,12 +317,14 @@ fn preview(
     items: &[Installed],
     rows: &[ExchangeBinding],
 ) -> Result<DependencyPlan> {
-    if !items.iter().any(|item| {
-        item.manifest.id == id && item.revision == revision && item.services_available()
-    }) {
+    if !items
+        .iter()
+        .any(|item| item.manifest.id == id && item.revision == revision && exchange_available(item))
+    {
         return Err(PluginError::Conflict);
     }
-    let steps = resolve(id, rows);
+    let mut steps = resolve(id, rows, items, Scope::Backend);
+    steps.extend(resolve(id, rows, items, Scope::Ui));
     let ready = steps.iter().all(|step| {
         !step.binding.required || matches!(step.status, Status::Ready | Status::Connect)
     });
@@ -347,7 +380,7 @@ impl PluginManager {
             registry.with_db(|db| {
                 let tx = db.transaction()?;
                 let items = registry::exchange_items(&tx)?;
-                let rows = bindings(&tx, &items, true)?;
+                let rows = bindings(&tx, &items, Scope::Settings)?;
                 let plan = preview(&id, &revision, &items, &rows)?;
                 tx.commit()?;
                 Ok(plan)
@@ -369,12 +402,17 @@ impl PluginManager {
                 ticket.check()?;
                 let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
                 let items = registry::exchange_items(&tx)?;
-                let rows = bindings(&tx, &items, true)?;
+                let rows = bindings(&tx, &items, Scope::Settings)?;
                 let changes = preview(&id, &revision, &items, &rows)?.confirmed(&fingerprint)?;
-                let updated =
-                    commit_selections(tx, &mut ticket, &items, &rows, &changes, Some(&id))?;
-                registry.stores.changed();
-                Ok(updated)
+                commit_selections(
+                    &registry,
+                    tx,
+                    &mut ticket,
+                    &items,
+                    &rows,
+                    &changes,
+                    Some(&id),
+                )
             })
         })
         .await

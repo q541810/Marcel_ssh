@@ -75,6 +75,17 @@ pub async fn plugin_list(manager: State<'_, PluginManager>) -> Result<Vec<Instal
     Ok(manager.list().await?)
 }
 
+/// WebView 只上报环境变化，不允许指定插件、入口、账号或任意事件名。
+#[tauri::command]
+pub fn plugin_environment(
+    manager: State<'_, PluginManager>,
+    foreground: bool,
+    keep_alive: bool,
+    online: bool,
+) {
+    manager.plugin_environment(foreground, keep_alive, online);
+}
+
 #[tauri::command]
 pub async fn plugin_ui_list(
     manager: State<'_, PluginManager>,

@@ -381,7 +381,10 @@ impl PluginManager {
             .ok_or_else(|| PluginError::Denied("插件未声明这项操作".into()))?
             .op;
         let db = self.registry.clone();
-        let plan = Dispatch::plan(&host, &current, &ticket).await?;
+        let plan = Dispatch::plan(&host, &current, &ticket, true).await?;
+        if current.has_demand_service() {
+            self.demand_services(&key.id, &key.revision).await;
+        }
         let lane = ticket.serialize().await?;
         if current.manifest.services.is_some() {
             // 允许操作间持久化的只有显式授权的存储。跨账号不能复用 WASM 内存。

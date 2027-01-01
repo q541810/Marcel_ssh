@@ -325,7 +325,7 @@ impl Registry {
         }
         self.with_db(|db| {
             let tx = db.transaction()?;
-            let mut entries = Vec::new();
+            let mut verified = Vec::new();
             {
                 let mut stmt = tx.prepare(&format!("{SUMMARY} WHERE enabled=1 ORDER BY id"))?;
                 let mut rows = stmt.query([])?;
@@ -340,10 +340,11 @@ impl Registry {
                     // 服务记录损坏时与管理页一致，停止显示相关入口，等待重新授权。
                     storage::populate(&tx, &mut item, false)?;
                     if item.problem.is_none() && ui_archive_matches(&tx, &item)? {
-                        entries.extend(item.ui_registrations());
+                        verified.push(item);
                     }
                 }
             }
+            let entries = super::ui::registrations(&tx, &verified)?;
             tx.commit()?;
             Ok(entries)
         })
@@ -351,23 +352,43 @@ impl Registry {
 
     /// 只为已授权自动化读声明。没有装过插件的设备不建库，也不触发密钥清理。
     /// 运行时按修订重新查权限、设置、账号和包内容。
-    pub(super) fn automation_snapshot(&self) -> Result<Vec<Installed>> {
+    pub(super) fn automation_snapshot(&self) -> Result<Vec<super::automation::Registration>> {
         if !self.path.try_exists().map_err(|_| PluginError::Storage)? {
             return Ok(Vec::new());
         }
         self.with_db(|db| {
-            let mut stmt = db.prepare(&format!(
-                r#"{SUMMARY} WHERE enabled=1 AND instr(grants, '"automation:')>0 ORDER BY id"#
-            ))?;
-            let mut rows = stmt.query([])?;
+            let tx = db.transaction()?;
             let mut items = Vec::new();
-            while let Some(row) = rows.next()? {
-                if let Ok(item) = summary(row) {
-                    if item.problem.is_none() {
-                        items.push(item);
+            let mut dependencies = None;
+            {
+                let mut stmt = tx.prepare(&format!(
+                    r#"{SUMMARY} WHERE enabled=1 AND instr(grants, '"automation:')>0 ORDER BY id"#
+                ))?;
+                let mut rows = stmt.query([])?;
+                while let Some(row) = rows.next()? {
+                    let Ok(mut item) = summary(row) else {
+                        continue;
+                    };
+                    storage::populate(&tx, &mut item, false)?;
+                    if !item.services_available() {
+                        continue;
                     }
+                    if item
+                        .manifest
+                        .services
+                        .as_ref()
+                        .is_some_and(|s| s.has_contracts())
+                        && dependencies.is_none()
+                    {
+                        dependencies = Some(super::exchange::snapshot(&tx, None)?);
+                    }
+                    items.push(super::automation::Registration::new(
+                        item,
+                        dependencies.as_ref(),
+                    )?);
                 }
             }
+            tx.commit()?;
             Ok(items)
         })
     }
@@ -659,13 +680,18 @@ pub(super) fn current(db: &Connection, id: &str) -> Result<Option<Installed>> {
 pub(super) fn exchange_items(db: &Connection) -> Result<Vec<Installed>> {
     let mut stmt = db.prepare(&format!("{SUMMARY} ORDER BY id"))?;
     let mut items = Vec::new();
-    for row in stmt.query_map([], summary)? {
-        let mut item = row?;
+    let mut rows = stmt.query([])?;
+    while let Some(row) = rows.next()? {
+        // 损坏的单条记录不能作为协作方，但不应阻止其他插件读取有效绑定。
+        let Ok(mut item) = summary(row) else {
+            continue;
+        };
         if item
             .manifest
             .services
             .as_ref()
             .is_some_and(|s| s.has_contracts())
+            || item.manifest.needs_ui_212()
         {
             storage::populate(db, &mut item, false)?;
             items.push(item);

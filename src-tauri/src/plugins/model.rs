@@ -257,7 +257,10 @@ impl PluginManager {
         let (provider, _) = trace.stage(current.selected_model(variant))?;
 
         let revision = current.revision.clone();
-        let plan = trace.stage(Dispatch::plan(self, &current, &ticket).await)?;
+        let plan = trace.stage(Dispatch::plan(self, &current, &ticket, true).await)?;
+        if current.has_demand_service() {
+            self.demand_services(&current.manifest.id, &revision).await;
+        }
         let authority = Authority {
             registry: self.registry.clone(),
             target: (&current).into(),

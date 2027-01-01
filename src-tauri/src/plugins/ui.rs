@@ -1,5 +1,5 @@
 //! UI 入口由宿主按修订授权。界面刷新只取当前声明，点击后再检查一次。
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -12,6 +12,17 @@ use super::manager::blocking;
 use super::package::{Device, UiContribution};
 use super::{registry, Installed, PluginError, PluginManager, Result, ServiceState};
 
+/// 只发送可用的选择；失效时不下发旧提供方，也不向渲染器暴露候选列表。
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UiComponentBinding {
+    pub id: String,
+    pub plugin_id: String,
+    pub revision: String,
+    pub selection: String,
+    pub required: bool,
+}
+
 /// 发给渲染器的最小快照。不要附带服务设置、账号信息、旧版清单或其他入口。
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -20,6 +31,11 @@ pub struct UiRegistration {
     pub plugin_name: String,
     pub revision: String,
     pub contribution: UiContribution,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub components: Vec<UiComponentBinding>,
+    /// 只下发本入口缺失的必需标识，不暴露上一次的选择或其他候选包。
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub missing_components: Vec<String>,
     /// 仅用于匹配本机已授权的历史卡片，清单不能填写此字段。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub card_renderer: Option<String>,
@@ -185,12 +201,39 @@ impl Installed {
         })
     }
 
-    pub(super) fn ui_registrations(&self) -> impl Iterator<Item = UiRegistration> + '_ {
+    fn ui_registrations<'a>(
+        &'a self,
+        components: Option<&'a HashMap<String, UiComponentBinding>>,
+    ) -> impl Iterator<Item = UiRegistration> + 'a {
         self.granted_ui().map(move |entry| UiRegistration {
             plugin_id: self.manifest.id.clone(),
             plugin_name: self.manifest.name.clone(),
             revision: self.revision.clone(),
             contribution: entry.clone(),
+            // 选择按包共享，但仅下发本入口实际引用的绑定，避免条目与依赖相乘。
+            components: components.map_or_else(Vec::new, |links| {
+                let mut seen = HashSet::new();
+                entry
+                    .component_imports()
+                    .filter(|&(id, _)| seen.insert(id))
+                    .filter_map(|(id, _)| links.get(id).cloned())
+                    .collect()
+            }),
+            missing_components: entry
+                .component_imports()
+                .map(|(id, _)| id)
+                .filter(|id| {
+                    !components.is_some_and(|links| links.contains_key(*id))
+                        && self
+                            .manifest
+                            .permissions
+                            .required
+                            .contains(&format!("component.use:{id}"))
+                })
+                .collect::<std::collections::BTreeSet<_>>()
+                .into_iter()
+                .map(str::to_owned)
+                .collect(),
             card_renderer: entry
                 .key
                 .as_deref()
@@ -229,6 +272,38 @@ impl Installed {
             ))
         }
     }
+}
+
+/// 所有项已在同一读事务核对原始包。被跳过的包不能通过协作选择重新出现。
+pub(super) fn registrations(
+    db: &rusqlite::Connection,
+    items: &[Installed],
+) -> Result<Vec<UiRegistration>> {
+    let mut bindings = HashMap::<String, HashMap<String, UiComponentBinding>>::new();
+    if items.iter().any(|item| {
+        item.granted_ui()
+            .any(|entry| entry.component_imports().next().is_some())
+    }) {
+        for row in super::exchange::component_bindings(db, items)? {
+            let (Some(plugin_id), Some(revision)) = (row.plugin_id, row.revision) else {
+                continue;
+            };
+            bindings.entry(row.consumer_id).or_default().insert(
+                row.id.clone(),
+                UiComponentBinding {
+                    id: row.id,
+                    plugin_id,
+                    revision,
+                    selection: row.selection,
+                    required: row.required,
+                },
+            );
+        }
+    }
+    Ok(items
+        .iter()
+        .flat_map(|item| item.ui_registrations(bindings.get(&item.manifest.id)))
+        .collect())
 }
 
 impl PluginManager {
@@ -423,7 +498,7 @@ impl PluginManager {
             db.current(&id)?
                 .filter(|p| {
                     p.revision == revision
-                        && (p.granted_ui().next().is_some()
+                        && (p.granted_ui().any(|entry| !entry.is_component())
                             || p.has_quota_summary()
                             || p.has_job_summary()
                             || p.has_catalog_summary())

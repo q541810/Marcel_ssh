@@ -751,7 +751,12 @@ impl PluginManager {
                     "被调用工具没有授权共享结果或尝试嵌套调用".into(),
                 ));
             }
-            let plan = super::dispatch::Dispatch::plan(self, &item, &ticket).await?;
+            let demand = matches!(call, ExtensionCall::Tool(_) | ExtensionCall::Provider(_));
+            let plan = super::dispatch::Dispatch::plan(self, &item, &ticket, demand).await?;
+            // 只由已核权的入口触发，不让服务分段、自动化或预检递归启动服务。
+            if demand && item.has_demand_service() {
+                self.demand_services(&target.id, &target.revision).await;
+            }
             if let (ExtensionCall::Job(..), Some(dispatch)) = (call, &plan.0) {
                 dispatch.watch_job_routes(target)?;
             }

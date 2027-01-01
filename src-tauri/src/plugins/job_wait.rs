@@ -1,5 +1,5 @@
-//! 等待只是检查点的附加信息，旧版也能把它识别为暂停。只有本次运行主动
-//! 登记的、发生在登记之后的事件可以继续；用户输入不写入等待表。
+//! 等待只保存原因、登记序号和计时间隔。只有登记后的事件可以继续，
+//! 用户输入、待发消息和接收到的内容都不写入等待表。
 use std::collections::VecDeque;
 
 use rusqlite::{params, Connection};
@@ -23,12 +23,40 @@ pub(super) fn init(db: &Connection) -> Result<()> {
          CREATE TRIGGER IF NOT EXISTS plugin_job_waits_remove AFTER DELETE ON plugin_jobs BEGIN
             DELETE FROM plugin_job_waits WHERE revision=OLD.revision AND job_id=OLD.job_id;
          END;
+         CREATE TRIGGER IF NOT EXISTS plugin_job_waits_suspend AFTER UPDATE OF status ON plugin_jobs
+         WHEN NEW.status='paused' AND OLD.status='running' BEGIN
+            UPDATE plugin_job_waits SET sequence=NULL WHERE revision=OLD.revision AND job_id=OLD.job_id;
+         END;
          CREATE TRIGGER IF NOT EXISTS plugin_job_waits_finish AFTER UPDATE OF status ON plugin_jobs
          WHEN NEW.status IN ('completed','cancelled') BEGIN
             DELETE FROM plugin_job_waits WHERE revision=OLD.revision AND job_id=OLD.job_id;
          END;",
     )?;
+    // 旧表没有计时字段。只在首次升级时增加，不改变原任务的等待原因和登记序号。
+    let has_timer = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('plugin_job_waits') WHERE name='delay_seconds')",
+        [],
+        |r| r.get::<_, bool>(0),
+    )?;
+    if !has_timer {
+        db.execute_batch("ALTER TABLE plugin_job_waits ADD COLUMN delay_seconds INTEGER")?;
+    }
     Ok(())
+}
+
+pub(super) fn delay(
+    db: &Connection,
+    revision: &str,
+    job_id: &str,
+    event: JobWait,
+) -> Result<Option<u32>> {
+    if event != JobWait::Timer {
+        return Ok(None);
+    }
+    let seconds: u32 = db.query_row(
+        "SELECT delay_seconds FROM plugin_job_waits WHERE revision=?1 AND job_id=?2 AND delay_seconds>0",
+        params![revision,job_id], |r| r.get(0))?;
+    Ok(Some(seconds))
 }
 
 pub(super) fn decode(reason: String) -> Result<JobWait> {
@@ -42,6 +70,7 @@ pub(super) fn save(
     job_id: &str,
     wait: Option<JobWait>,
     listen: bool,
+    delay: Option<u32>,
 ) -> Result<()> {
     let Some(reason) = wait else {
         db.execute(
@@ -56,14 +85,15 @@ pub(super) fn save(
         None
     };
     db.execute(
-        "INSERT OR REPLACE INTO plugin_job_waits(revision,job_id,reason,owner,sequence)
-         VALUES(?1,?2,?3,?4,?5)",
+        "INSERT OR REPLACE INTO plugin_job_waits(revision,job_id,reason,owner,sequence,delay_seconds)
+         VALUES(?1,?2,?3,?4,?5,?6)",
         params![
             revision,
             job_id,
             serde_json::to_string(&reason).map_err(|_| PluginError::Storage)?,
             stamp.map(|s| s.0),
             stamp.map(|s| s.1),
+            delay,
         ],
     )?;
     Ok(())
@@ -84,10 +114,14 @@ pub(super) fn extra_capacity(job: &JobSpec, wait: Option<JobWait>) -> Result<usi
     let Some(event) = wait else {
         return Ok(0);
     };
-    if !job.wait_for.contains(&event) {
+    if !job.allows_wait(event) {
         return Err(PluginError::Denied("长任务不能等待未声明的事件".into()));
     }
-    let wake = event.wake((event == JobWait::Input).then(|| "x".to_owned()))?;
+    let wake = event.wake(match event {
+        JobWait::Input => Some("x".into()),
+        JobWait::Message => Some(String::new()),
+        _ => None,
+    })?;
     // 追加在已有 JSON 对象末尾，去掉一对花括号再加一个逗号。
     Ok(json!({"wake":wake}).to_string().len() - 1)
 }
@@ -112,7 +146,7 @@ impl Source {
         old: Option<&PluginJob>,
     ) -> Result<Begin> {
         let wait = old.and_then(|r| r.wait_for);
-        if wait.is_some_and(|event| !job.wait_for.contains(&event)) {
+        if wait.is_some_and(|event| !job.allows_wait(event)) {
             return Err(PluginError::Conflict);
         }
         let listening = old.is_some_and(|r| r.listening);
@@ -148,7 +182,7 @@ fn ready(db: &Connection, owner: &str, events: &[(JobWait, i64)]) -> Result<Vec<
         "SELECT p.id, j.revision, j.job_id, j.attempt, w.reason, w.sequence
          FROM plugin_job_waits w JOIN plugin_jobs j USING (revision,job_id)
          JOIN plugins p ON j.revision=p.revision
-         WHERE w.owner=?1 AND j.status='paused'",
+         WHERE w.owner=?1 AND w.sequence IS NOT NULL AND j.status IN ('paused','running')",
     )?;
     let mut rows = query.query([owner])?;
     let mut matches = Vec::new();
@@ -188,6 +222,7 @@ impl PluginManager {
         else {
             return;
         };
+        let mut stopping = Vec::new();
         for item in items {
             let result = self
                 .transition(
@@ -199,7 +234,11 @@ impl PluginManager {
                     Source::Event(item.event),
                 )
                 .await;
-            if result.is_err() {
+            if let Ok((_, started)) = result {
+                if item.event == JobWait::AppStopping {
+                    stopping.extend(started);
+                }
+            } else {
                 // 协作目标变化等错误不能每次连接时都重试。若用户已暂停、取消、
                 // 手动恢复或其他窗口抢先领取，新编号和状态会阻止这里覆盖结果。
                 let db = self.registry.clone();
@@ -207,14 +246,22 @@ impl PluginManager {
                     db.with_db(|db| {
                         db.execute(
                             "UPDATE plugin_jobs SET status='failed',updated_at=?2
-                         WHERE attempt=?1 AND status='paused'",
+                         WHERE attempt=?1 AND status IN ('running','paused') AND EXISTS(
+                           SELECT 1 FROM plugin_job_waits w WHERE w.revision=plugin_jobs.revision
+                           AND w.job_id=plugin_jobs.job_id AND w.owner IS NOT NULL AND w.sequence IS NOT NULL)",
                             params![item.attempt, now()],
                         )?;
+                        super::cancel_attempt(&item.attempt);
                         Ok(())
                     })
                 })
                 .await;
             }
+        }
+        // 共用 finish_automations 的退出宽限。只等本批刚唤醒的任务，超时由
+        // shutdown 取消；普通事件和历史上已经运行的监听均不阻塞事件队列。
+        for task in stopping {
+            let _ = task.await;
         }
     }
 }

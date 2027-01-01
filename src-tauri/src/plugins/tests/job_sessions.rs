@@ -582,5 +582,100 @@ async fn a_checkpoint_can_only_resume_with_the_same_exchange_selection() {
         .unwrap();
 }
 
+#[tokio::test]
+async fn only_gui_invocations_start_the_selected_capability_service_on_demand() {
+    let dir = tempfile::tempdir().unwrap();
+    let host = phone(dir.path());
+    let bytes = javascript_bundle(
+        "example.ondemand",
+        "1.0.0",
+        r#"export function run(op) {
+            if (op === 2) return {result:{v:8}};
+            if (op === 3) return {result:{done:true}};
+            throw Error('wrong op');
+        }"#,
+        |m| {
+            m["api"] = json!("^2.13");
+            m["actions"] = json!([]);
+            m["permissions"] =
+                json!({"required":["provide:echo", STORAGE_LOCAL, JOB],"optional":[]});
+            m["services"] = offers_echo();
+            m["services"]["jobs"] =
+                json!([{"id":"index","name":"索引","op":3,"service":{"start":"onDemand"}}]);
+        },
+    );
+    let provider = install_with_grants(
+        &host,
+        &bytes,
+        vec!["provide:echo".into(), STORAGE_LOCAL.into(), JOB.into()],
+    )
+    .await
+    .unwrap();
+    let code = script(1, &[(None, CALL), (Some(ACK), DONE)]);
+    let user = caller(&host, "example.consumer", &code).await;
+    select(&host, &user, "echo", &provider).await;
+    // 独立无头管理器没有生命周期调度，不能占有界面进程的服务租约。
+    let headless = phone(dir.path());
+    assert_eq!(run(&headless, &user, "").await.unwrap(), "done");
+    assert!(row(&host, &provider).await.is_null());
+    let scheduler = tokio::spawn(host.clone().run_automations());
+    timeout(TIMEOUT, async {
+        while !host.registry.automations.running() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(run(&host, &user, "").await.unwrap(), "done");
+    wait_for(&host, &provider, |r| r["status"] == "completed").await;
+    host.shutdown();
+    scheduler.await.unwrap();
+}
+
+#[tokio::test]
+async fn restored_startup_and_shutdown_waits_get_one_real_delivery() {
+    let dir = tempfile::tempdir().unwrap();
+    let first = phone(dir.path());
+    let bytes = javascript_bundle(
+        "example.lifecycle",
+        "1.0.0",
+        r#"export function run(op, wire) {
+            const {input:{checkpoint, wake}} = JSON.parse(wire);
+            if (!checkpoint) return {result:{checkpoint:{step:1},waitFor:'appStarted'}};
+            if (checkpoint.step === 1 && wake.event === 'appStarted')
+                return {result:{checkpoint:{step:2},waitFor:'appStopping'}};
+            if (checkpoint.step === 2 && wake.event === 'appStopping') return {result:{done:true}};
+            throw Error('wrong event');
+        }"#,
+        |m| {
+            m["api"] = json!("^2.13");
+            m["actions"] = json!([]);
+            m["permissions"] = json!({"required":[STORAGE_LOCAL, JOB],"optional":[]});
+            m["services"] = json!({"jobs":[{"id":"index","name":"索引","op":2,
+                "waitFor":["appStarted","appStopping"],"service":{"start":"manual","restore":true}}]});
+        },
+    );
+    let item = install_with_grants(&first, &bytes, vec![STORAGE_LOCAL.into(), JOB.into()])
+        .await
+        .unwrap();
+    edit(&first, &item, None, JobAction::Start).await.unwrap();
+    wait_for(&first, &item, |r| r["waitFor"] == "appStarted").await;
+    first.shutdown();
+    wait_idle(&first).await;
+    let second = phone(dir.path());
+    let scheduler = tokio::spawn(second.clone().run_automations());
+    wait_for(&second, &item, |r| r["waitFor"] == "appStopping").await;
+    let closing = second.clone();
+    tokio::task::spawn_blocking(move || {
+        closing.finish_automations();
+        closing.shutdown();
+    })
+    .await
+    .unwrap();
+    scheduler.await.unwrap();
+    wait_idle(&second).await;
+    assert_eq!(row(&second, &item).await["status"], "completed");
+}
+
 #[path = "job_wait_sessions.rs"]
 mod waiting;

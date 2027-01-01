@@ -42,11 +42,12 @@ pub fn capability_catalog() -> Value {
         "profileOnlyHooks": profile_only,
         "callTools": super::package::query_tools(false),
         "chainTools": super::package::query_tools(true),
-        "automationEvents": [
-            AutomationEvent::Timer, AutomationEvent::Connected,
-            AutomationEvent::Disconnected, AutomationEvent::FilesChanged
-        ],
-        "jobs": {"permission":"job:<id>", "requires":[STORAGE_LOCAL]},
+        "automationEvents": AutomationEvent::ALL,
+        "jobs": {"permission":"job:<id>", "requires":[STORAGE_LOCAL],
+            "service": {"start":["auto", "onDemand", "manual"], "restore":true,
+                "background":true, "route":"<id>", "routePermission":"network:<id>"}},
+        "uiComponents": {"slot":"ui.component", "import":"component.use:<id>",
+            "export":"component.share:<id>"},
         "modelAuth": [ModelAuth::None, ModelAuth::Bearer, ModelAuth::Account],
         "modelStreamFormats": [
             ModelStreamFormat::Sse, ModelStreamFormat::Ndjson, ModelStreamFormat::Json
@@ -80,6 +81,10 @@ mod tests {
         assert_eq!(catalog["runtimeFeatures"], json!([JS_COMPAT]));
         assert_eq!(catalog["permissions"], json!(Device::CURRENT.permissions));
         assert_eq!(catalog["jobs"]["requires"], json!([STORAGE_LOCAL]));
+        let service = &catalog["jobs"]["service"];
+        assert_eq!(service["route"], "<id>");
+        assert_eq!(service["routePermission"], "network:<id>");
+        assert_eq!(catalog["automationEvents"], json!(AutomationEvent::ALL));
         assert_eq!(catalog["providers"], json!(ProviderKind::ALL));
         assert_eq!(catalog["hooks"], json!(HookEvent::ALL));
         assert!(catalog["callTools"]

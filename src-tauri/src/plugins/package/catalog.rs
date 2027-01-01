@@ -136,6 +136,9 @@ impl Contributions {
         {
             return Err(invalid("界面脚本须随安装包提供，不能动态注册"));
         }
+        if self.ui.iter().any(UiContribution::uses_components) {
+            return Err(invalid("界面组件和引用须随安装包提供，不能动态注册"));
+        }
         if self.ui.iter().any(UiContribution::uses_shared_state) {
             return Err(invalid("共享选项须随安装包提供，不能动态注册"));
         }

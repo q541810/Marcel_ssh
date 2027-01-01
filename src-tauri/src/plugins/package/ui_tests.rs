@@ -3,6 +3,9 @@ use serde_json::{json, Value};
 use super::tests::{archive, manifest};
 use super::*;
 
+#[path = "ui_component_tests.rs"]
+mod component_tests;
+
 fn bundle() -> Value {
     let mut m = serde_json::to_value(manifest()).unwrap();
     m["api"] = json!("^2.4");

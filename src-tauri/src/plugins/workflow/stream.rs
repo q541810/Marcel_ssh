@@ -1,6 +1,6 @@
-//! 一个多步调用同时只能拥有一条流。插件只收发文字，授权目标、凭据和连接一直
-//! 留在宿主。没有跨运行句柄、后台读任务、断线重放或换账号后恢复旧流的入口。
-use std::time::Duration;
+//! 多步调用和后台服务共用握手、鉴权和文本传输。连接始终留在宿主，短流按整次
+//! 调用记账，服务只在任务请求下一条消息时读取，不预读消息队列或重放已发内容。
+use std::{error::Error, io, time::Duration};
 
 use futures::{SinkExt, StreamExt};
 use reqwest::{header::ACCEPT, Response, StatusCode};
@@ -8,10 +8,11 @@ use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
 use tokio::{
     sync::watch,
-    time::{sleep, sleep_until, Instant},
+    time::{sleep, sleep_until, timeout_at, Instant},
 };
 use tokio_tungstenite::{
     tungstenite::{
+        error::ProtocolError,
         handshake::{client::generate_key, derive_accept_key},
         protocol::{frame::coding::CloseCode, Role, WebSocketConfig},
         Bytes, Error as SocketError, Message,
@@ -23,6 +24,10 @@ use zeroize::Zeroizing;
 use super::{active, bad_step, http, object, present, Authority, PluginError, Result, Workflow};
 use crate::plugins::media::EchoGuard;
 use crate::utf8_carry::Utf8Carry;
+
+#[path = "managed.rs"]
+mod managed;
+pub(in crate::plugins) use managed::ManagedStream;
 
 #[cfg(test)]
 #[path = "stream_tests.rs"]
@@ -86,6 +91,8 @@ struct Budget {
     opened: Option<Instant>,
     bytes: usize,
     reads: usize,
+    // 后台服务每次只交付一条消息。普通多步调用仍可合并同一块中的多行。
+    one_line: bool,
 }
 
 impl Budget {
@@ -128,11 +135,85 @@ fn timed_out() -> PluginError {
     PluginError::Runtime("插件流式请求超时，服务可能已经处理，请先核对结果再重试".into())
 }
 
-fn socket_error(error: SocketError) -> PluginError {
-    match error {
-        SocketError::Capacity(_) => too_long(),
-        _ => PluginError::Runtime("插件 WebSocket 意外断开，未自动重连".into()),
+// 短流沿用原有错误；托管流只有明确的传输中断可重连。默认把凭据、配置、
+// 核权等上层错误视为终止，即使它们在其他入口使用 Runtime。
+#[derive(Debug)]
+enum StreamError {
+    Fatal(PluginError),
+    Rejected(StatusCode),
+    Interrupted(PluginError),
+}
+
+type StreamResult<T> = std::result::Result<T, StreamError>;
+
+impl From<PluginError> for StreamError {
+    fn from(error: PluginError) -> Self {
+        Self::Fatal(error)
     }
+}
+
+impl StreamError {
+    fn short(self) -> PluginError {
+        match self {
+            Self::Fatal(error) | Self::Interrupted(error) => error,
+            Self::Rejected(status) => http::status_error(status),
+        }
+    }
+
+    fn transport(error: PluginError, interrupted: bool) -> Self {
+        if interrupted {
+            Self::Interrupted(error)
+        } else {
+            Self::Fatal(error)
+        }
+    }
+}
+
+fn interrupted_io(error: &io::Error) -> bool {
+    matches!(
+        error.kind(),
+        io::ErrorKind::TimedOut
+            | io::ErrorKind::BrokenPipe
+            | io::ErrorKind::UnexpectedEof
+            | io::ErrorKind::ConnectionAborted
+            | io::ErrorKind::ConnectionReset
+            | io::ErrorKind::ConnectionRefused
+            | io::ErrorKind::NotConnected
+            | io::ErrorKind::NetworkDown
+            | io::ErrorKind::NetworkUnreachable
+            | io::ErrorKind::HostUnreachable
+    )
+}
+
+fn network_error(error: reqwest::Error) -> StreamError {
+    // is_connect 也可能是证书错误，is_decode 也可能封装了读取时的断线。
+    let mut source = error.source();
+    let mut interrupted = error.is_timeout();
+    while let Some(cause) = source {
+        if cause
+            .downcast_ref::<io::Error>()
+            .is_some_and(interrupted_io)
+        {
+            interrupted = true;
+            break;
+        }
+        source = cause.source();
+    }
+    StreamError::transport(http::network_error(error), interrupted)
+}
+
+fn socket_error(error: SocketError) -> StreamError {
+    let interrupted = match error {
+        SocketError::Capacity(_) => return too_long().into(),
+        SocketError::ConnectionClosed
+        | SocketError::Protocol(ProtocolError::ResetWithoutClosingHandshake) => true,
+        SocketError::Io(error) => interrupted_io(&error),
+        _ => false,
+    };
+    StreamError::transport(
+        PluginError::Runtime("插件 WebSocket 意外断开，未自动重连".into()),
+        interrupted,
+    )
 }
 
 fn wrong_state() -> PluginError {
@@ -208,7 +289,9 @@ impl Session {
     ) -> Result<(Option<Box<Connection>>, String)> {
         let reply = match op {
             Operation::Open(step) if connection.is_none() => {
-                let (stream, status) = open(workflow, *step, cancel, authority).await?;
+                let (stream, status) = open(workflow, *step, cancel, authority.verify())
+                    .await
+                    .map_err(StreamError::short)?;
                 connection = Some(stream);
                 format!(r#"{{"stream":{{"status":{status},"done":false}}}}"#)
             }
@@ -220,16 +303,16 @@ impl Session {
                     return Err(wrong_state());
                 };
                 self.budget.charge(text.len())?;
-                socket
-                    .send(Message::Text(text.into()))
-                    .await
-                    .map_err(socket_error)?;
+                send_text(socket, text).await.map_err(StreamError::short)?;
                 SENT.into()
             }
             Operation::Close => {
                 let mut current = connection.take().ok_or_else(wrong_state)?;
                 if let Transport::Socket { socket } = &mut current.transport {
-                    socket.close(None).await.map_err(socket_error)?;
+                    socket
+                        .close(None)
+                        .await
+                        .map_err(|e| socket_error(e).short())?;
                 }
                 DONE.into()
             }
@@ -237,7 +320,11 @@ impl Session {
                 let current = connection.as_deref_mut().ok_or_else(wrong_state)?;
                 self.budget.read()?;
                 let limit = workflow.capacity.saturating_sub(data("")?.len());
-                match current.read(&mut self.budget, limit).await? {
+                match current
+                    .read(&mut self.budget, limit)
+                    .await
+                    .map_err(StreamError::short)?
+                {
                     Some(text) => data(&text)?,
                     None => {
                         connection = None;
@@ -288,8 +375,8 @@ async fn open(
     workflow: &Workflow,
     step: http::Http<'_>,
     cancel: &watch::Receiver<bool>,
-    authority: &Authority,
-) -> Result<(Box<Connection>, u16)> {
+    verify: impl std::future::Future<Output = Result<()>>,
+) -> StreamResult<(Box<Connection>, u16)> {
     let protocol = workflow
         .services
         .routes
@@ -299,9 +386,14 @@ async fn open(
     let websocket = match protocol {
         Some("websocket") => true,
         Some("http") => false,
-        _ => return Err(PluginError::Denied("该路由未声明流式请求".into())),
+        _ => return Err(PluginError::Denied("该路由未声明流式请求".into()).into()),
     };
-    let (mut request, credential) = workflow.prepare_stream(step, websocket, cancel).await?;
+    // 共用同一握手期限，但等待凭据、核权或登记账号失效超时不能触发网络重连。
+    let deadline = Instant::now() + IO_TIMEOUT;
+    let (mut request, credential) =
+        timeout_at(deadline, workflow.prepare_stream(step, websocket, cancel))
+            .await
+            .map_err(|_| timed_out())??;
     let nonce = if websocket {
         let nonce = generate_key();
         request = request
@@ -318,27 +410,29 @@ async fn open(
         None
     };
     // 账号刷新可能已经等待很久。即将向网络发送之前再查一次修订与本轮选择。
-    authority.verify().await?;
+    timeout_at(deadline, verify)
+        .await
+        .map_err(|_| timed_out())??;
     active(cancel)?;
-    let response = request.send().await.map_err(http::network_error)?;
+    let response = timeout_at(deadline, request.send())
+        .await
+        .map_err(|_| StreamError::Interrupted(timed_out()))?
+        .map_err(network_error)?;
     active(cancel)?;
     let status = response.status();
     if status == StatusCode::UNAUTHORIZED {
         if let Some(token) = &credential {
-            workflow.rejected(&token.secret).await?;
+            timeout_at(deadline, workflow.rejected(&token.secret))
+                .await
+                .map_err(|_| timed_out())??;
         }
     }
-    let transport = match nonce {
-        Some(nonce) if status == StatusCode::SWITCHING_PROTOCOLS => {
-            let socket = upgrade(response, &nonce, workflow.capacity).await?;
-            Transport::Socket { socket }
-        }
-        None if status.is_success() => Transport::Http {
-            response,
-            pending: Bytes::new(),
-        },
-        _ => return Err(http::status_error(status)),
-    };
+    let transport = timeout_at(
+        deadline,
+        accept_response(response, nonce.as_deref(), workflow.capacity),
+    )
+    .await
+    .map_err(|_| StreamError::Interrupted(timed_out()))??;
     Ok((
         Box::new(Connection {
             transport,
@@ -348,7 +442,26 @@ async fn open(
     ))
 }
 
-async fn upgrade(response: Response, nonce: &str, capacity: usize) -> Result<Socket> {
+async fn accept_response(
+    response: Response,
+    nonce: Option<&str>,
+    capacity: usize,
+) -> StreamResult<Transport> {
+    let status = response.status();
+    match nonce {
+        Some(nonce) if status == StatusCode::SWITCHING_PROTOCOLS => {
+            let socket = upgrade(response, nonce, capacity).await?;
+            Ok(Transport::Socket { socket })
+        }
+        None if status.is_success() => Ok(Transport::Http {
+            response,
+            pending: Bytes::new(),
+        }),
+        _ => Err(StreamError::Rejected(status)),
+    }
+}
+
+async fn upgrade(response: Response, nonce: &str, capacity: usize) -> StreamResult<Socket> {
     let headers = response.headers();
     let single = |name: &str| {
         let mut values = headers.get_all(name).iter();
@@ -364,13 +477,15 @@ async fn upgrade(response: Response, nonce: &str, capacity: usize) -> Result<Soc
         || headers.contains_key("sec-websocket-extensions")
         || headers.contains_key("sec-websocket-protocol")
     {
-        return Err(PluginError::Runtime("插件 WebSocket 握手校验失败".into()));
+        return Err(PluginError::Runtime("插件 WebSocket 握手校验失败".into()).into());
     }
-    let io = response.upgrade().await.map_err(http::network_error)?;
+    let io = response.upgrade().await.map_err(network_error)?;
     // tungstenite 默认每个套接字预分配较大的读写缓冲。手机上只为活跃帧逐步扩容。
     let config = WebSocketConfig::default()
         .read_buffer_size(8 * 1024)
         .write_buffer_size(0)
+        // 只允许积压一次正文写入，另给控制帧和帧头留出空间。
+        .max_write_buffer_size(capacity.max(125) + 256)
         .max_message_size(Some(capacity))
         .max_frame_size(Some(capacity.max(125)));
     Ok(WebSocketStream::from_raw_socket(io, Role::Client, Some(config)).await)
@@ -404,12 +519,22 @@ fn encoded_size(text: &str) -> usize {
         .sum()
 }
 
+async fn send_text<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
+    socket: &mut WebSocketStream<S>,
+    text: String,
+) -> StreamResult<()> {
+    socket
+        .send(Message::Text(text.into()))
+        .await
+        .map_err(socket_error)
+}
+
 impl Connection {
     async fn read(
         &mut self,
         budget: &mut Budget,
         limit: usize,
-    ) -> Result<Option<Zeroizing<String>>> {
+    ) -> StreamResult<Option<Zeroizing<String>>> {
         match &mut self.transport {
             Transport::Http { response, pending } => {
                 let text = http_text(response, pending, budget, limit).await?;
@@ -418,39 +543,55 @@ impl Connection {
                 }
                 Ok(text)
             }
-            Transport::Socket { socket } => loop {
-                match socket.next().await.transpose().map_err(socket_error)? {
-                    Some(Message::Text(body)) => {
-                        budget.charge(body.len())?;
-                        if encoded_size(&body) > limit {
-                            return Err(too_long());
-                        }
-                        self.guard.check_message(&body)?;
-                        return Ok(Some(Zeroizing::new(body.to_string())));
-                    }
-                    Some(Message::Ping(_) | Message::Pong(_)) => {
-                        // 控制帧可能不断到达，给撤销和超时检查留出机会。
-                        tokio::task::yield_now().await;
-                    }
-                    Some(Message::Close(frame)) => {
-                        let _ = socket.flush().await;
-                        if frame.is_some_and(|frame| frame.code != CloseCode::Normal) {
-                            return Err(PluginError::Runtime(
-                                "插件 WebSocket 服务提前结束了会话".into(),
-                            ));
-                        }
-                        return Ok(None);
-                    }
-                    Some(Message::Binary(_)) => {
-                        return Err(PluginError::Runtime("插件 WebSocket 仅接收文本消息".into()))
-                    }
-                    _ => {
-                        return Err(PluginError::Runtime(
-                            "插件 WebSocket 在完整关闭前断开".into(),
-                        ))
-                    }
+            Transport::Socket { socket } => {
+                receive_text(socket, &mut self.guard, budget, limit).await
+            }
+        }
+    }
+}
+
+async fn receive_text<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
+    socket: &mut WebSocketStream<S>,
+    guard: &mut EchoGuard,
+    budget: &mut Budget,
+    limit: usize,
+) -> StreamResult<Option<Zeroizing<String>>> {
+    loop {
+        match socket.next().await.transpose().map_err(socket_error)? {
+            Some(Message::Text(body)) => {
+                budget.charge(body.len())?;
+                if encoded_size(&body) > limit {
+                    return Err(too_long().into());
                 }
-            },
+                guard.check_message(&body)?;
+                return Ok(Some(Zeroizing::new(body.to_string())));
+            }
+            Some(Message::Ping(_) | Message::Pong(_)) => {
+                // 控制帧可能不断到达，给撤销和超时检查留出机会。
+                tokio::task::yield_now().await;
+            }
+            Some(Message::Close(frame)) => {
+                let _ = tokio::time::timeout(IO_TIMEOUT, socket.flush()).await;
+                if let Some(frame) = frame.filter(|frame| frame.code != CloseCode::Normal) {
+                    return Err(StreamError::transport(
+                        PluginError::Runtime("插件 WebSocket 服务提前结束了会话".into()),
+                        matches!(
+                            frame.code,
+                            CloseCode::Away | CloseCode::Restart | CloseCode::Again
+                        ),
+                    ));
+                }
+                return Ok(None);
+            }
+            Some(Message::Binary(_)) => {
+                return Err(PluginError::Runtime("插件 WebSocket 仅接收文本消息".into()).into())
+            }
+            other => {
+                return Err(StreamError::transport(
+                    PluginError::Runtime("插件 WebSocket 在完整关闭前断开".into()),
+                    other.is_none(),
+                ))
+            }
         }
     }
 }
@@ -462,7 +603,7 @@ async fn http_text(
     pending: &mut Bytes,
     budget: &mut Budget,
     limit: usize,
-) -> Result<Option<Zeroizing<String>>> {
+) -> StreamResult<Option<Zeroizing<String>>> {
     let mut output = Zeroizing::new(String::new());
     let mut carry = Utf8Carry::default();
     let mut remaining = limit;
@@ -472,16 +613,18 @@ async fn http_text(
             if at_boundary {
                 break;
             }
-            let Some(chunk) = response.chunk().await.map_err(http::network_error)? else {
+            let Some(chunk) = response.chunk().await.map_err(network_error)? else {
                 let end = carry.flush();
                 if end.len() > remaining {
-                    return Err(too_long());
+                    return Err(too_long().into());
                 }
                 output.push_str(&end);
                 break;
             };
             budget.charge(chunk.len())?;
             *pending = chunk;
+            // 细碎或空数据块不能饿死同一任务内的取消与撤权检查。
+            tokio::task::consume_budget().await;
             continue;
         }
         let newline = pending.iter().position(|b| *b == b'\n');
@@ -493,7 +636,7 @@ async fn http_text(
         // 末尾最长只有 3 字节会留在解码器中。先拒绝明显放不下的块，
         // 避免恶意的无效字节在手机上先被展开为很大的替换字符序列。
         if amount > remaining + 3 {
-            return Err(too_long());
+            return Err(too_long().into());
         }
         let text = carry.decode(&pending[..amount]);
         let size = encoded_size(&text);
@@ -501,12 +644,15 @@ async fn http_text(
             if at_boundary {
                 break;
             }
-            return Err(too_long());
+            return Err(too_long().into());
         }
         output.push_str(&text);
         remaining -= size;
         *pending = pending.slice(amount..);
         at_boundary = newline.is_some();
+        if at_boundary && budget.one_line {
+            break;
+        }
     }
     Ok((!output.is_empty()).then_some(output))
 }

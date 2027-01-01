@@ -80,6 +80,7 @@ struct Established {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Activity {
     Connected,
+    Reconnected,
     Disconnected,
     FilesChanged,
 }
@@ -195,7 +196,11 @@ impl SshManager {
         app: AppHandle,
     ) -> Result<(), AppError> {
         self.connect_inner(session_id, config, Some(app), false)
-            .await
+            .await?;
+        if let Some(observer) = self.activity.get() {
+            observer(Activity::Reconnected);
+        }
+        Ok(())
     }
 
     /// Shared connection logic for both fresh connects and reconnects.

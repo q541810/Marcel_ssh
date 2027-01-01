@@ -162,6 +162,7 @@ async fn pipeline(
         let (consumer, provider) = match row.kind {
             ExchangeKind::Capability => (&sender, &service),
             ExchangeKind::Event => (&subscriber, &sender),
+            ExchangeKind::Component => unreachable!("文件转交示例不声明界面组件"),
         };
         host.select_exchange(ExchangeChange {
             consumer_id: consumer.manifest.id.clone(),

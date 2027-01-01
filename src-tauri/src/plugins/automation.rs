@@ -1,7 +1,7 @@
 //! GUI 进程共用一个调度器。定时器只保存下次唤醒时间，事件只保存种类。
 //! 不注册系统作业，不保留 WASM 实例，不把 SSH 或文件句柄交给插件。
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::sync::OnceLock;
+use std::sync::{mpsc, OnceLock};
 use std::time::Duration;
 
 use futures::{future::BoxFuture, stream::FuturesUnordered, StreamExt};
@@ -22,8 +22,29 @@ impl AutomationEvent {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Environment {
+    foreground: bool,
+    keep_alive: bool,
+    online: bool,
+}
+
+impl Default for Environment {
+    fn default() -> Self {
+        Self {
+            foreground: true,
+            keep_alive: false,
+            online: true,
+        }
+    }
+}
+
 #[derive(Default)]
 struct Pending {
+    environment: Environment,
+    reconcile: bool,
+    stopping: Option<mpsc::SyncSender<()>>,
+    has_shutdown_hooks: bool,
     started: bool,
     closed: bool,
     refresh: bool,
@@ -43,6 +64,8 @@ pub(super) struct Signals {
 
 enum Signal {
     Stop,
+    Stopping(mpsc::SyncSender<()>),
+    Reconcile(Environment),
     Refresh,
     Events(VecDeque<(AutomationEvent, i64)>),
 }
@@ -58,8 +81,49 @@ impl Signals {
         true
     }
 
+    fn environment(&self, foreground: bool, keep_alive: bool, online: bool) {
+        let mut pending = self.pending.lock();
+        let next = Environment {
+            foreground,
+            keep_alive,
+            online,
+        };
+        let old = pending.environment;
+        if pending.closed || old == next {
+            return;
+        }
+        pending.environment = next;
+        pending.reconcile = true;
+        if old.foreground != foreground {
+            Self::queue(
+                &mut pending,
+                if foreground {
+                    AutomationEvent::Foreground
+                } else {
+                    AutomationEvent::Background
+                },
+            );
+        }
+        if old.online != online {
+            Self::queue(
+                &mut pending,
+                if online {
+                    AutomationEvent::NetworkOnline
+                } else {
+                    AutomationEvent::NetworkOffline
+                },
+            );
+        }
+        self.wake.notify_one();
+    }
+
     fn push(&self, event: AutomationEvent) {
         let mut pending = self.pending.lock();
+        Self::queue(&mut pending, event);
+        self.wake.notify_one();
+    }
+
+    fn queue(pending: &mut Pending, event: AutomationEvent) {
         // 定时只由本机时钟触发。同类事件合并，批量上传也不会积攒无限队列。
         if pending.closed || event == AutomationEvent::Timer {
             return;
@@ -69,7 +133,11 @@ impl Signals {
         pending.sequence += 1;
         let seq = pending.sequence;
         pending.events.push_back((event, seq));
-        self.wake.notify_one();
+    }
+
+    pub(super) fn running(&self) -> bool {
+        let pending = self.pending.lock();
+        pending.started && !pending.closed && pending.stopping.is_none()
     }
 
     pub(super) fn job_owner(&self) -> Option<&str> {
@@ -120,8 +188,13 @@ impl Signals {
         let mut pending = self.pending.lock();
         if pending.closed {
             Signal::Stop
+        } else if let Some(done) = &pending.stopping {
+            // 退出回调执行期间仍处于停止中，不再接受按需服务启动。
+            Signal::Stopping(done.clone())
         } else if std::mem::take(&mut pending.refresh) {
             Signal::Refresh
+        } else if std::mem::take(&mut pending.reconcile) {
+            Signal::Reconcile(pending.environment)
         } else {
             Signal::Events(std::mem::take(&mut pending.events))
         }
@@ -203,8 +276,56 @@ impl Request {
     }
 }
 
+// 仅用于对比同一插件的两次声明。私有变化绝不进入公共事件队列或其他插件的等待。
+#[derive(Default, PartialEq, Eq)]
+struct Lifecycle {
+    digest: String,
+    account: Option<String>,
+    dependencies: Option<Vec<String>>,
+}
+
+pub(super) struct Registration {
+    item: Installed,
+    state: Lifecycle,
+}
+
+impl Registration {
+    pub(super) fn new(
+        item: Installed,
+        exchange: Option<&super::exchange::ExchangeSnapshot>,
+    ) -> super::Result<Self> {
+        let id = &item.manifest.id;
+        let revision = &item.revision;
+        let dependencies = if item
+            .manifest
+            .services
+            .as_ref()
+            .is_some_and(|s| s.has_contracts())
+        {
+            let snapshot = exchange.ok_or(PluginError::Conflict)?;
+            if snapshot.check_required(id, revision).is_err() {
+                None
+            } else {
+                Some(snapshot.dependency_selections(id, revision)?)
+            }
+        } else {
+            Some(Vec::new())
+        };
+        let state = Lifecycle {
+            digest: item.digest.clone(),
+            account: item
+                .services
+                .as_ref()
+                .and_then(|s| s.active_account.clone()),
+            dependencies,
+        };
+        Ok(Self { item, state })
+    }
+}
+
 #[derive(Default)]
 struct Schedule {
+    lifecycle: HashMap<String, Lifecycle>,
     subscriptions: HashMap<Key, Subscription>,
     queue: VecDeque<Request>,
     busy: HashSet<Target>,
@@ -212,9 +333,43 @@ struct Schedule {
 }
 
 impl Schedule {
-    fn replace(&mut self, items: Vec<Installed>, now: Instant) {
+    fn replace(&mut self, items: Vec<Registration>, now: Instant) {
         let mut current = HashMap::new();
-        for item in items {
+        let mut states = HashMap::new();
+        for Registration { item, mut state } in items {
+            let id = &item.manifest.id;
+            let ready = state.dependencies.is_some();
+            let previous = self.lifecycle.get(id);
+            let mut notices = Vec::new();
+            if ready {
+                if let Some(old) = previous {
+                    if old.digest != state.digest {
+                        notices.push(AutomationEvent::Updated);
+                    }
+                    if old.account != state.account {
+                        notices.push(AutomationEvent::AccountChanged);
+                    }
+                    if old.dependencies != state.dependencies {
+                        notices.push(AutomationEvent::DependencyChanged);
+                    }
+                }
+                if previous
+                    .is_none_or(|old| old.dependencies.is_none() || old.digest != state.digest)
+                {
+                    notices.push(AutomationEvent::Activated);
+                }
+            }
+            if !ready {
+                // 换包可能同时解除依赖。保留上次可比较的摘要，重新就绪时只通知当前修订。
+                if let Some(old) = previous {
+                    state.digest.clone_from(&old.digest);
+                    state.account.clone_from(&old.account);
+                }
+            }
+            states.insert(id.clone(), state);
+            if !ready {
+                continue;
+            }
             let Some(services) = item.manifest.services else {
                 continue;
             };
@@ -237,12 +392,21 @@ impl Schedule {
                             event: trigger.event,
                             timer: trigger.interval_seconds.map(|secs| Timer::new(secs, now)),
                         });
+                if notices.contains(&trigger.event) {
+                    self.queue.retain(|request| request.key != key);
+                    self.queue.push_back(Request {
+                        key: key.clone(),
+                        event: trigger.event,
+                        expires: None,
+                    });
+                }
                 current.insert(key, subscription);
             }
         }
         self.queue
             .retain(|request| current.contains_key(&request.key));
         self.subscriptions = current;
+        self.lifecycle = states;
     }
 
     fn enqueue(&mut self, events: VecDeque<AutomationEvent>, now: Instant) -> Option<Instant> {
@@ -303,6 +467,44 @@ impl PluginManager {
         self.registry.automations.push(event);
     }
 
+    #[cfg(mobile)]
+    pub(crate) fn resume_automations(&self) {
+        let signals = &self.registry.automations;
+        let mut pending = signals.pending.lock();
+        if !pending.closed && !pending.environment.foreground {
+            pending.environment.foreground = true;
+            pending.environment.keep_alive = false;
+            pending.reconcile = true;
+            Signals::queue(&mut pending, AutomationEvent::Foreground);
+            signals.wake.notify_one();
+        }
+    }
+
+    pub(crate) fn plugin_environment(&self, foreground: bool, keep_alive: bool, online: bool) {
+        self.registry
+            .automations
+            .environment(foreground, keep_alive, online);
+    }
+
+    /// 只在 GUI 正常退出时给仍有权限的插件一次尽力通知。撤权和卸载直接作废，不运行清理脚本。
+    pub(crate) fn finish_automations(&self) {
+        let signals = &self.registry.automations;
+        let (tx, rx) = mpsc::sync_channel(1);
+        {
+            let mut pending = signals.pending.lock();
+            if pending.closed
+                || !pending.started
+                || (!pending.has_shutdown_hooks && signals.job_owner().is_none())
+            {
+                return;
+            }
+            pending.stopping = Some(tx);
+            signals.wake.notify_one();
+        }
+        // 不让退出依赖第三方回调或外部网络；超时后由 shutdown 统一取消。
+        let _ = rx.recv_timeout(Duration::from_millis(250));
+    }
+
     /// 只随 GUI 进程启动一次。没有定时任务时只等通知，空库不轮询。
     pub(crate) async fn run_automations(self) {
         let signals = &self.registry.automations;
@@ -311,14 +513,65 @@ impl PluginManager {
         }
         let mut schedule = Schedule::default();
         let mut retry = None;
+        let mut first = true;
         loop {
             let events = match signals.take() {
                 Signal::Stop => return,
+                Signal::Stopping(done) => {
+                    schedule.queue.clear();
+                    schedule.subscriptions.retain(|_, s| {
+                        matches!(
+                            s.event,
+                            AutomationEvent::AppStopping | AutomationEvent::Deactivated
+                        )
+                    });
+                    let seq = signals.pending.lock().sequence + 1;
+                    let stopping = VecDeque::from([(AutomationEvent::AppStopping, seq)]);
+                    schedule.enqueue(
+                        VecDeque::from([
+                            AutomationEvent::AppStopping,
+                            AutomationEvent::Deactivated,
+                        ]),
+                        Instant::now(),
+                    );
+                    // 两类退出通知共用同一宽限期。某一任务再次进入等待时，不能
+                    // 让仍可立即完成的自动化也失去收尾机会。
+                    let hooks = async {
+                        loop {
+                            schedule.dispatch(&self);
+                            let Some(done) = schedule.jobs.next().await else {
+                                break;
+                            };
+                            schedule.busy.remove(&done);
+                        }
+                    };
+                    tokio::join!(self.wake_jobs(&stopping), hooks);
+                    let _ = done.send(());
+                    return;
+                }
+                Signal::Reconcile(env) => {
+                    self.reconcile_services(env.foreground, env.keep_alive, env.online)
+                        .await;
+                    // 启动恢复的监听先登记，随后才发本次启动事件。恢复失败时不提前消耗通知。
+                    if first && retry.is_none() {
+                        first = false;
+                        signals.push(AutomationEvent::AppStarted);
+                    }
+                    continue;
+                }
                 Signal::Refresh => {
                     let db = self.registry.clone();
                     match blocking(move || db.automation_snapshot()).await {
                         Ok(items) => {
                             schedule.replace(items, Instant::now());
+                            let mut pending = signals.pending.lock();
+                            pending.has_shutdown_hooks = schedule.subscriptions.values().any(|s| {
+                                matches!(
+                                    s.event,
+                                    AutomationEvent::AppStopping | AutomationEvent::Deactivated
+                                )
+                            });
+                            pending.reconcile = true;
                             retry = None;
                         }
                         Err(error) => {

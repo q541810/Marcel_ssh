@@ -7,6 +7,10 @@ use uuid::Uuid;
 
 use super::{ExchangeChange, ExchangeKind, Installed, PluginError, Result};
 
+// 旧库对 kind 有 CHECK 约束，旧客户端遇到未知 kind 也会停止读取所有连接。
+// 合法服务标识不含冒号，保留前缀可共用修订、撤权触发器而不与任何服务重名。
+const COMPONENT_PREFIX: &str = "component:";
+
 pub(in crate::plugins) fn init(db: &Connection) -> Result<()> {
     db.execute_batch(
         "CREATE TABLE IF NOT EXISTS plugin_exchange_bindings(
@@ -99,13 +103,17 @@ pub(super) fn choices(db: &Connection) -> Result<HashMap<(String, ExchangeKind, 
     let mut rows = query.query([])?;
     let mut result = HashMap::new();
     while let Some(row) = rows.next()? {
-        let kind = match row.get_ref(1)?.as_str().map_err(|_| PluginError::Storage)? {
-            "capability" => ExchangeKind::Capability,
-            "event" => ExchangeKind::Event,
+        let id = row.get_ref(2)?.as_str().map_err(|_| PluginError::Storage)?;
+        let (kind, id) = match row.get_ref(1)?.as_str().map_err(|_| PluginError::Storage)? {
+            "capability" => match id.strip_prefix(COMPONENT_PREFIX) {
+                Some(name) => (ExchangeKind::Component, name),
+                None => (ExchangeKind::Capability, id),
+            },
+            "event" => (ExchangeKind::Event, id),
             _ => return Err(PluginError::Storage),
         };
         result.insert(
-            (row.get(0)?, kind, row.get(2)?),
+            (row.get(0)?, kind, id.to_owned()),
             Saved {
                 consumer_revision: row.get(3)?,
                 consumer_digest: row.get(4)?,
@@ -127,6 +135,14 @@ pub(super) fn save(
     consumer: &Installed,
     provider: Option<&Installed>,
 ) -> Result<()> {
+    let (kind, id) = if change.kind == ExchangeKind::Component {
+        (
+            ExchangeKind::Capability,
+            format!("{COMPONENT_PREFIX}{}", change.id),
+        )
+    } else {
+        (change.kind, change.id.clone())
+    };
     db.execute(
         "INSERT INTO plugin_exchange_bindings(
             consumer_id,consumer_revision,consumer_digest,kind,id,selection,
@@ -144,8 +160,8 @@ pub(super) fn save(
             consumer.manifest.id,
             consumer.revision,
             consumer.digest,
-            change.kind.as_str(),
-            change.id,
+            kind.as_str(),
+            id,
             Uuid::new_v4().to_string(),
             provider.map(|p| &p.manifest.id),
             provider.map(|p| &p.revision),

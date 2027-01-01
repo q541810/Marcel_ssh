@@ -45,6 +45,85 @@ fn wrote(host: &PluginManager) -> bool {
 }
 
 #[tokio::test]
+async fn lifecycle_startup_and_environment_only_run_the_granted_entry() {
+    for event in [
+        "appStarted",
+        "activated",
+        "networkOffline",
+        "appStopping",
+        "deactivated",
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let host = PluginManager::new(dir.path());
+        let bytes = bundle_with(ID, "1.0.0", &script(&[WRITE, FINISH]), |m| {
+            m["api"] = json!("^2.13");
+            m["actions"] = json!([]);
+            m["permissions"]["optional"] = json!([CONNECT, STORAGE_LOCAL]);
+            m["services"] = json!({"automations": [
+                {"id":"login","name":"生命周期","event":event,"op":2}
+            ]});
+        });
+        install_with_grants(&host, &bytes, vec![CONNECT.into(), STORAGE_LOCAL.into()])
+            .await
+            .unwrap();
+        let worker = tokio::spawn(host.clone().run_automations());
+        if event == "networkOffline" {
+            assert!(!wrote(&host));
+            host.plugin_environment(true, false, false);
+        }
+        if matches!(event, "appStopping" | "deactivated") {
+            let closing = host.clone();
+            timeout(DEADLINE, async {
+                while !worker.is_finished() {
+                    let closing = closing.clone();
+                    tokio::task::spawn_blocking(move || closing.finish_automations())
+                        .await
+                        .unwrap();
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .unwrap();
+        }
+        until(|| wrote(&host)).await;
+        host.shutdown();
+        worker.await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn a_corrupt_summary_does_not_drop_other_automation_subscriptions() {
+    let dir = tempfile::tempdir().unwrap();
+    let host = PluginManager::new(dir.path());
+    install_trigger(&host, &[WRITE, FINISH], CONNECT).await;
+    let bytes = bundle_with("test.bad", "1.0.0", &script(&[FINISH]), |m| {
+        m["api"] = json!("^2.13");
+        m["actions"] = json!([]);
+        m["permissions"]["optional"] = json!([CONNECT]);
+        m["services"] =
+            json!({"automations":[{"id":"login","name":"连接时","event":"connected","op":2}]});
+    });
+    install_with_grants(&host, &bytes, vec![CONNECT.into()])
+        .await
+        .unwrap();
+    host.registry
+        .with_db(|db| {
+            db.execute(
+                "UPDATE plugins SET digest=CAST(X'ff' AS TEXT) WHERE id='test.bad'",
+                [],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(host.registry.automation_snapshot().unwrap().len(), 1);
+    let worker = tokio::spawn(host.clone().run_automations());
+    host.notify_automation(AutomationEvent::Connected);
+    until(|| wrote(&host)).await;
+    host.shutdown();
+    worker.await.unwrap();
+}
+
+#[tokio::test]
 async fn granting_a_trigger_checks_room_for_its_complete_event_before_execution() {
     let dir = tempfile::tempdir().unwrap();
     let host = PluginManager::new(dir.path());

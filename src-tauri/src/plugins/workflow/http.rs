@@ -201,6 +201,20 @@ pub(super) struct Http<'a> {
     body: Option<&'a RawValue>,
 }
 
+impl Http<'static> {
+    pub(super) fn fixed(route: &str) -> Self {
+        Self {
+            route: route.to_owned(),
+            query: None,
+            path: None,
+            headers: None,
+            form: None,
+            binary: None,
+            body: None,
+        }
+    }
+}
+
 fn read_query<'de, D: serde::Deserializer<'de>>(
     de: D,
 ) -> std::result::Result<Option<serde_json::Map<String, Value>>, D::Error> {
@@ -511,13 +525,17 @@ pub(super) fn network_error(error: reqwest::Error) -> PluginError {
 }
 
 pub(super) fn status_error(status: StatusCode) -> PluginError {
+    PluginError::Runtime(status_message(status))
+}
+
+pub(super) fn status_message(status: StatusCode) -> String {
     let reason = match status.as_u16() {
         300..=399 => "插件不允许重定向，请使用服务的最终地址",
         401 | 403 => "插件服务拒绝访问，请检查账号和授权",
         429 => "插件服务请求过于频繁或额度不足",
         _ => "插件服务未接受本次请求",
     };
-    PluginError::Runtime(format!("{reason}（HTTP {}）", status.as_u16()))
+    format!("{reason}（HTTP {}）", status.as_u16())
 }
 
 fn response_input(

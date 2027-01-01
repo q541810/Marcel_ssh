@@ -9,6 +9,7 @@ pub(super) mod tests;
 
 pub(crate) use http::plugin_http_client;
 pub(super) use http::RequestMode;
+pub(super) use stream::ManagedStream;
 
 use std::sync::Arc;
 

@@ -140,7 +140,10 @@ impl PluginCapabilities {
             Section::Host | Section::Ui => {
                 let ui = matches!(section, Section::Ui);
                 catalog.as_object_mut().unwrap().retain(|key, _| {
-                    matches!(key.as_str(), "uiSlots" | "uiAssets" | "hostOperations") == ui
+                    matches!(
+                        key.as_str(),
+                        "uiSlots" | "uiAssets" | "uiComponents" | "hostOperations"
+                    ) == ui
                 });
             }
             Section::Active | Section::All => {
@@ -176,7 +179,7 @@ impl AgentTool for PluginCapabilities {
             "type":"object",
             "properties":{"section":{
                 "type":"string","enum":["host","ui","active","all"],
-                "description":"host (default): API, platform, runtimes, permissions and limits. ui: slots, states, icons and host operations. active: this task. all: combined."
+                "description":"host (default): API, platform, runtimes, permissions and limits. ui: slots, components, states, icons and host operations. active: this task. all: combined."
             }},
             "additionalProperties":false
         })
@@ -266,6 +269,11 @@ mod tests {
             let answer: Value = serde_json::from_str(&result.output).unwrap();
             assert_eq!(answer.get("apiVersion").is_some(), host);
             assert_eq!(answer.get("uiSlots").is_some(), ui);
+            assert_eq!(answer.get("uiComponents").is_some(), ui);
+            assert_eq!(answer.get("jobs").is_some(), host);
+            if ui {
+                assert_eq!(answer["uiComponents"]["slot"], "ui.component");
+            }
             assert_eq!(answer.get("uiAssets").is_some(), ui);
             assert_eq!(answer.get("hostOperations").is_some(), ui);
             assert_eq!(answer.get("active").is_some(), active);

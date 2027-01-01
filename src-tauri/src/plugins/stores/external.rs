@@ -46,6 +46,7 @@ fn refresh(registry: &Registry, known: Option<i64>) -> Result<i64> {
     registry.with_db(|db| {
         let current = version(db)?;
         if Some(current) != known {
+            registry.automations.changed();
             registry.stores.changed();
         }
         Ok(current)

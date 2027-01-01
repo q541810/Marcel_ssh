@@ -1,5 +1,5 @@
-//! 每个入口最多保留一条记录。一次运行占用独立编号。只有用户主动开始、恢复
-//! 或本次启动后已登记的事件才可继续。重启后不自动重放检查点和事件。
+//! 每个入口只保留一条记录，运行和等待共用独立编号。服务只能自动恢复
+//! 明确登记的等待；一旦开始执行，即使上一检查点还在也不自动重放。
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, LazyLock, Weak};
 use std::time::Duration;
@@ -21,11 +21,17 @@ use super::{
     JobSpec, PluginError, PluginManager, Result, STORAGE_LOCAL,
 };
 
+#[path = "job_driver.rs"]
+mod driver;
+#[path = "job_services.rs"]
+mod services;
 #[cfg(test)]
 #[path = "job_tests.rs"]
 mod tests;
 #[path = "job_wait.rs"]
 mod waiting;
+#[cfg(test)]
+use driver::Step;
 use waiting::{Begin, Source};
 
 #[derive(Debug, Clone, Copy, Deserialize, PartialEq, Eq)]
@@ -55,6 +61,12 @@ pub struct PluginJob {
     // 桌面进程可能并存，也可能已经退出。只说明登记属于别的窗口，不推断它是否存活。
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     other_listener: bool,
+    #[serde(skip)]
+    armed_by: Option<String>,
+    #[serde(skip)]
+    parked: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    suspended: bool,
 }
 
 fn now() -> i64 {
@@ -87,7 +99,8 @@ pub(super) fn init(db: &Connection) -> Result<()> {
             DELETE FROM plugin_jobs WHERE revision=OLD.revision;
          END;",
     )?;
-    waiting::init(db)
+    waiting::init(db)?;
+    services::init(db)
 }
 
 pub(super) struct JobAttempt {
@@ -131,6 +144,10 @@ impl Installed {
     pub(super) fn has_job_summary(&self) -> bool {
         granted(self).next().is_some()
     }
+
+    pub(super) fn has_demand_service(&self) -> bool {
+        granted(self).any(|job| job.starts_on(true))
+    }
 }
 
 // 同一进程内不同管理器也共用取消入口。弱引用不会让退出中的应用或已完成的任务常驻。
@@ -138,6 +155,7 @@ struct Active {
     execution: Weak<Execution>,
     // 仅在上次检查点已提交且尚未向插件交付下一段时允许立即暂停。
     in_slice: bool,
+    cancelled: tokio::sync::watch::Receiver<bool>,
 }
 static ACTIVE: LazyLock<Mutex<HashMap<String, Active>>> = LazyLock::new(Mutex::default);
 const HEARTBEAT: Duration = Duration::from_secs(5);
@@ -156,7 +174,10 @@ fn recover(db: &Connection, revision: &str) -> Result<()> {
         let owner: u32 = row.get(1)?;
         // 桌面开发版和正式版可能共用插件库。短时没有本地票据不能抢走另一个进程的任务。
         let live = if owner == std::process::id() {
-            ACTIVE.lock().contains_key(&attempt)
+            ACTIVE
+                .lock()
+                .get(&attempt)
+                .is_some_and(|a| !*a.cancelled.borrow())
         } else {
             !cfg!(mobile) && time.abs_diff(row.get::<_, i64>(2)?) <= EXPIRES_MS
         };
@@ -166,7 +187,10 @@ fn recover(db: &Connection, revision: &str) -> Result<()> {
     }
     for attempt in abandoned {
         db.execute(
-            "UPDATE plugin_jobs SET status='interrupted',updated_at=?2 WHERE attempt=?1",
+            "UPDATE plugin_jobs SET status=CASE WHEN status='running' AND EXISTS(
+                SELECT 1 FROM plugin_job_waits w WHERE w.revision=plugin_jobs.revision
+                 AND w.job_id=plugin_jobs.job_id AND w.owner IS NOT NULL
+             ) THEN 'paused' ELSE 'interrupted' END,updated_at=?2 WHERE attempt=?1",
             params![attempt, time],
         )?;
     }
@@ -174,35 +198,48 @@ fn recover(db: &Connection, revision: &str) -> Result<()> {
 }
 
 fn list(db: &Connection, item: &Installed, owner: Option<&str>) -> Result<Vec<PluginJob>> {
-    let allowed: HashSet<_> = granted(item).map(|job| job.id.as_str()).collect();
+    let allowed: HashMap<_, _> = granted(item).map(|job| (job.id.as_str(), job)).collect();
     let mut statement = db.prepare(
-        "SELECT j.job_id,j.attempt,j.status,j.progress,j.updated_at,w.reason,
-             COALESCE(w.owner=?2 AND j.status='paused',0),
-             w.owner IS NOT NULL AND w.owner IS NOT ?2 AND j.status='paused'
+        "SELECT j.job_id,j.attempt,j.status,j.progress,j.updated_at,w.reason,w.owner
          FROM plugin_jobs j LEFT JOIN plugin_job_waits w
          ON w.revision=j.revision AND w.job_id=j.job_id
-         AND j.status IN ('paused','failed','interrupted')
+         AND (j.status IN ('paused','failed','interrupted') OR w.owner IS NOT NULL)
          WHERE j.revision=?1 ORDER BY j.job_id",
     )?;
-    let mut rows = statement.query(params![item.revision, owner])?;
+    let mut rows = statement.query([&item.revision])?;
     let mut jobs = Vec::new();
     while let Some(row) = rows.next()? {
         let job_id: String = row.get(0)?;
-        if !allowed.contains(job_id.as_str()) {
+        let Some(job) = allowed.get(job_id.as_str()) else {
             continue;
-        }
+        };
+        let status: String = row.get(2)?;
+        let armed_by: Option<String> = row.get(6)?;
+        // 服务持有可撤销的后台票据和租约，界面仍按普通等待提供暂停和接管操作。
+        let parked = armed_by.is_some() && status == "running";
+        let suspended = armed_by.is_some()
+            && status == "paused"
+            && job
+                .service
+                .as_ref()
+                .is_some_and(|s| s.restore || armed_by.as_deref() == owner);
+        let listening =
+            parked || (status == "paused" && job.service.is_none() && armed_by.is_some());
         jobs.push(PluginJob {
             job_id,
             attempt: row.get(1)?,
-            status: row.get(2)?,
+            status: if parked { "paused".into() } else { status },
             progress: row.get(3)?,
             updated_at: row.get(4)?,
             wait_for: row
                 .get::<_, Option<String>>(5)?
                 .map(waiting::decode)
                 .transpose()?,
-            listening: row.get(6)?,
-            other_listener: !cfg!(mobile) && row.get(7)?,
+            listening: listening && armed_by.as_deref() == owner,
+            other_listener: !cfg!(mobile) && listening && armed_by.as_deref() != owner,
+            suspended,
+            armed_by,
+            parked,
         });
     }
     Ok(jobs)
@@ -240,6 +277,7 @@ impl PluginManager {
         }
         self.transition(id, revision, job_id, attempt, action, Source::User(input))
             .await
+            .map(|(jobs, _)| jobs)
     }
 
     async fn transition(
@@ -250,7 +288,7 @@ impl PluginManager {
         attempt: Option<String>,
         action: JobAction,
         source: Source,
-    ) -> Result<Vec<PluginJob>> {
+    ) -> Result<(Vec<PluginJob>, Option<tokio::task::JoinHandle<()>>)> {
         let host = self.clone();
         let runtime = tokio::runtime::Handle::current();
         blocking(move || host.registry.with_db(|db| {
@@ -266,17 +304,20 @@ impl PluginManager {
             }
             let status = old.map(|row| row.status.as_str());
             let mut start = None;
-            let mut stop = false;
+            let mut stop = old.is_some_and(|r| r.parked);
             match (action, status) {
                 (JobAction::Start, None | Some("completed" | "cancelled"))
                 | (JobAction::Resume, Some("paused" | "interrupted" | "failed")) => {
                     let begin = source.begin(action, job, old)?;
+                    services::permit(&tx, &item, job)?;
                     start = Worker::claim(host.clone(), &tx, &item, job, begin)?;
                 }
-                (JobAction::Pause, Some("paused")) if old.is_some_and(|row| row.listening || row.other_listener) => {
-                    // 轮换编号，已排队的唤醒和上一个窗口的继续请求都应失效。
+                (JobAction::Pause, Some("paused"))
+                    if old.is_some_and(|r| r.listening || r.other_listener || r.suspended) => {
+                    // 即时撤销监听，轮换编号以丢弃在途操作和其他窗口排队中的唤醒。
+                    stop = true;
                     tx.execute(
-                        "UPDATE plugin_jobs SET updated_at=?2,attempt=?3 WHERE attempt=?1",
+                        "UPDATE plugin_jobs SET status='paused',updated_at=?2,attempt=?3 WHERE attempt=?1",
                         params![attempt, now(), Uuid::new_v4().to_string()],
                     )?;
                     waiting::disarm(&tx, &revision, &job_id)?;
@@ -306,21 +347,44 @@ impl PluginManager {
                 }
                 _ => return Err(PluginError::Conflict),
             }
+            if job.service.is_some() {
+                services::remember_action(&tx, &item.manifest.id, job, action)?;
+            }
             let jobs = list(&tx, &item, host.registry.automations.job_owner())?;
             tx.commit()?;
-            if let Some((worker, input)) = start {
-                runtime.spawn(worker.run(input));
-            } else if stop {
-                if let Some(key) = attempt {
-                    let owner = ACTIVE.lock().get(&key).and_then(|state| state.execution.upgrade());
-                    if let Some(owner) = owner {
-                        owner.cancel(&format!("job:{key}"));
-                    }
-                }
+            if stop {
+                if let Some(key) = attempt { cancel_attempt(&key); }
             }
-            Ok(jobs)
+            let started = start.map(|(worker, input)| runtime.spawn(worker.run(input)));
+            Ok((jobs, started))
         })).await
     }
+}
+
+fn cancel_attempt(key: &str) {
+    let owner = ACTIVE
+        .lock()
+        .get(key)
+        .and_then(|state| state.execution.upgrade());
+    if let Some(owner) = owner {
+        owner.cancel(&format!("job:{key}"));
+    }
+}
+
+fn binding_digest(routes: &[ExchangeRoute]) -> Result<String> {
+    let bindings = routes
+        .iter()
+        .map(|route| {
+            (
+                route.selection.as_str(),
+                route.source().revision,
+                &route.target.revision,
+            )
+        })
+        .collect::<Vec<_>>();
+    Ok(package::digest(
+        &serde_json::to_vec(&bindings).map_err(|_| PluginError::Storage)?,
+    ))
 }
 
 struct Worker {
@@ -332,6 +396,8 @@ struct Worker {
     digest: String,
     routes: Vec<ExchangeRoute>,
     capacity: usize,
+    resume_wait: Option<(JobWait, Option<u32>)>,
+    can_send: bool,
 }
 
 impl Drop for Worker {
@@ -367,18 +433,7 @@ impl Worker {
             }
             host.exchange = Some(Arc::new(OnceCell::new_with(Some(snapshot))));
         }
-        let bindings = routes
-            .iter()
-            .map(|route| {
-                (
-                    route.selection.as_str(),
-                    route.source().revision,
-                    &route.target.revision,
-                )
-            })
-            .collect::<Vec<_>>();
-        let bindings =
-            package::digest(&serde_json::to_vec(&bindings).map_err(|_| PluginError::Storage)?);
+        let bindings = binding_digest(&routes)?;
         let envelope = workflow::initial_input(
             &state.settings,
             state.active_account.as_deref(),
@@ -392,6 +447,7 @@ impl Worker {
             + "null".len();
         let attempt = Uuid::new_v4().to_string();
         let owner = std::process::id();
+        let mut resume_wait = None;
         let checkpoint = if !matches!(begin, Begin::Start) {
             let (saved, previous): (Option<String>, String) = db.query_row(
                 "SELECT checkpoint,bindings FROM plugin_jobs WHERE revision=?1 AND job_id=?2",
@@ -412,16 +468,32 @@ impl Worker {
                 Some(_) => return Err(PluginError::Storage),
             };
             if let Begin::Listen(wait) = begin {
-                // 用户只恢复监听，绝不把「恢复」伪造成实际连接或文件事件。
-                db.execute(
-                    "UPDATE plugin_jobs SET attempt=?3,status='paused',owner=?4,updated_at=?5
-                     WHERE revision=?1 AND job_id=?2",
-                    params![target.revision, job.id, attempt, owner, now()],
+                // 只恢复监听，不合成事件、不补发消息或写入。
+                let delay = waiting::delay(db, &target.revision, &job.id, wait)?;
+                waiting::save(
+                    db,
+                    &host,
+                    &target.revision,
+                    &job.id,
+                    Some(wait),
+                    true,
+                    delay,
                 )?;
-                waiting::save(db, &host, &target.revision, &job.id, Some(wait), true)?;
-                return Ok(None);
+                if job.service.is_none() {
+                    db.execute(
+                        "UPDATE plugin_jobs SET attempt=?3,status='paused',owner=?4,updated_at=?5
+                         WHERE revision=?1 AND job_id=?2",
+                        params![target.revision, job.id, attempt, owner, now()],
+                    )?;
+                    return Ok(None);
+                }
+                if !value.is_object() {
+                    return Err(PluginError::Storage);
+                }
+                resume_wait = Some((wait, delay));
+            } else {
+                waiting::disarm(db, &target.revision, &job.id)?;
             }
-            waiting::disarm(db, &target.revision, &job.id)?;
             db.execute(
                 "UPDATE plugin_jobs SET attempt=?3,status='running',owner=?4,updated_at=?5
                  WHERE revision=?1 AND job_id=?2",
@@ -473,6 +545,7 @@ impl Worker {
             Active {
                 execution: Arc::downgrade(&host.execution),
                 in_slice: false,
+                cancelled: ticket.receiver(),
             },
         );
         let worker = Arc::new(Self {
@@ -484,6 +557,12 @@ impl Worker {
             digest: item.digest.clone(),
             routes,
             capacity,
+            resume_wait,
+            can_send: job.route().is_some_and(|id| {
+                spec.routes
+                    .iter()
+                    .any(|r| r.id == id && r.stream.as_deref() == Some("websocket"))
+            }),
         });
         Ok(Some((worker, input)))
     }
@@ -491,7 +570,7 @@ impl Worker {
     /// 排队、执行插件、等待网络、处理跨插件步骤时均可取消。
     /// 关机或取消若恰好遇到阻塞写入，由事务中的运行编号复核决定先后。
     async fn run(self: Arc<Self>, input: Value) {
-        let result = self.ticket.wait(self.drive(input)).await;
+        let result = self.ticket.wait(Box::pin(self.drive(input))).await;
         if result.is_ok() {
             return;
         }
@@ -504,8 +583,11 @@ impl Worker {
                 };
                 // 只保留上一次已提交的检查点。失败原文可能含业务数据，绝不记录。
                 db.execute(
-                    "UPDATE plugin_jobs SET status=?2,updated_at=?3 WHERE attempt=?1
-                 AND status IN ('running','pausing')",
+                    "UPDATE plugin_jobs SET status=CASE WHEN ?2='interrupted' AND EXISTS(
+                        SELECT 1 FROM plugin_job_waits w WHERE w.revision=plugin_jobs.revision
+                         AND w.job_id=plugin_jobs.job_id AND w.owner IS NOT NULL
+                     ) THEN 'paused' ELSE ?2 END,updated_at=?3 WHERE attempt=?1
+                     AND status IN ('running','pausing')",
                     params![self.attempt, status, now()],
                 )?;
                 Ok(())
@@ -559,148 +641,5 @@ impl Worker {
             return Err(PluginError::Cancelled);
         }
         Ok(())
-    }
-
-    async fn drive(self: &Arc<Self>, mut input: Value) -> Result<()> {
-        loop {
-            let task = self.host.invoke_extension_checked(
-                &self.target,
-                ExtensionCall::Job(&self.job.id, &self.attempt),
-                input,
-                ExtensionContext::default(),
-                Some(Box::pin(self.before_guest())),
-            );
-            tokio::pin!(task);
-            let output = loop {
-                tokio::select! {
-                    biased;
-                    output = &mut task => break output?,
-                    // 只有桌面跨进程且单次等待较久时才需额外续期。手机不做定时写盘。
-                    _ = tokio::time::sleep(HEARTBEAT), if !cfg!(mobile) => {
-                        self.commit(|worker, db| {
-                            db.execute("UPDATE plugin_jobs SET updated_at=?2 WHERE attempt=?1",
-                                params![worker.attempt, now()])?;
-                            Ok(())
-                        }).await?;
-                    }
-                }
-            };
-            match Step::parse(output.result)? {
-                Step::Done => {
-                    self.commit(|worker, db| {
-                        db.execute(
-                            "UPDATE plugin_jobs SET status='completed',updated_at=?2,
-                             progress=100,checkpoint=NULL,cost=0 WHERE attempt=?1",
-                            params![worker.attempt, now()],
-                        )?;
-                        Ok(())
-                    })
-                    .await?;
-                    return Ok(());
-                }
-                Step::Continue {
-                    value,
-                    progress,
-                    wait_for,
-                } => {
-                    let raw = serde_json::to_string(&value).map_err(|_| workflow::bad_step())?;
-                    let extra = waiting::extra_capacity(&self.job, wait_for)?;
-                    if raw.len() + extra > self.capacity {
-                        return Err(PluginError::Limit("长任务检查点超过插件输入容量".into()));
-                    }
-                    let pause = self
-                        .commit(move |worker, db| {
-                            let cost = storage::ROW_COST + worker.job.id.len() + raw.len();
-                            let paused_by_user = db.query_row(
-                                "UPDATE plugin_jobs SET updated_at=?2,checkpoint=?3,cost=?4,
-                             progress=COALESCE(?5,progress),
-                             status=CASE status WHEN 'pausing' THEN 'paused' ELSE 'running' END
-                             WHERE attempt=?1 RETURNING status='paused'",
-                                params![worker.attempt, now(), raw, cost, progress],
-                                |row| row.get::<_, bool>(0),
-                            )?;
-                            if wait_for.is_some() && !paused_by_user {
-                                db.execute(
-                                    "UPDATE plugin_jobs SET status='paused' WHERE attempt=?1",
-                                    [&worker.attempt],
-                                )?;
-                            }
-                            waiting::save(
-                                db,
-                                &worker.host,
-                                &worker.target.revision,
-                                &worker.job.id,
-                                wait_for,
-                                !paused_by_user,
-                            )?;
-                            storage::check_quota(
-                                db,
-                                &worker.target.id,
-                                &worker.digest,
-                                &worker.target.revision,
-                            )?;
-                            Ok(paused_by_user || wait_for.is_some())
-                        })
-                        .await?;
-                    if pause {
-                        return Ok(());
-                    }
-                    ACTIVE
-                        .lock()
-                        .get_mut(&self.attempt)
-                        .ok_or(PluginError::Cancelled)?
-                        .in_slice = false;
-                    input = self.job.input(value);
-                    // 每次重新排队前归还全部实例。避免有缺陷的插件空转刷盘。
-                    tokio::time::sleep(Duration::from_millis(if cfg!(mobile) { 250 } else { 100 }))
-                        .await;
-                }
-            }
-        }
-    }
-}
-
-enum Step {
-    Done,
-    Continue {
-        value: Value,
-        progress: Option<u8>,
-        wait_for: Option<JobWait>,
-    },
-}
-
-impl Step {
-    fn parse(result: Value) -> Result<Self> {
-        let Value::Object(mut body) = result else {
-            return Err(workflow::bad_step());
-        };
-        if body.len() == 1 && body.get("done") == Some(&Value::Bool(true)) {
-            return Ok(Self::Done);
-        }
-        let value = body
-            .remove("checkpoint")
-            .filter(Value::is_object)
-            .ok_or_else(workflow::bad_step)?;
-        let progress = body
-            .remove("progress")
-            .map(|v| {
-                v.as_u64()
-                    .filter(|p| *p <= 100)
-                    .map(|p| p as u8)
-                    .ok_or_else(workflow::bad_step)
-            })
-            .transpose()?;
-        let wait_for = body
-            .remove("waitFor")
-            .map(|v| JobWait::parse(v).ok_or_else(workflow::bad_step))
-            .transpose()?;
-        if !body.is_empty() {
-            return Err(workflow::bad_step());
-        }
-        Ok(Self::Continue {
-            value,
-            progress,
-            wait_for,
-        })
     }
 }

@@ -67,6 +67,55 @@ pub enum AutomationEvent {
     Connected,
     Disconnected,
     FilesChanged,
+    AppStarted,
+    AppStopping,
+    Foreground,
+    Background,
+    NetworkOnline,
+    NetworkOffline,
+    Reconnected,
+    Activated,
+    Deactivated,
+    Updated,
+    AccountChanged,
+    DependencyChanged,
+}
+
+impl AutomationEvent {
+    pub(crate) const ALL: [Self; 16] = [
+        Self::Timer,
+        Self::Connected,
+        Self::Disconnected,
+        Self::FilesChanged,
+        Self::AppStarted,
+        Self::AppStopping,
+        Self::Foreground,
+        Self::Background,
+        Self::NetworkOnline,
+        Self::NetworkOffline,
+        Self::Reconnected,
+        Self::Activated,
+        Self::Deactivated,
+        Self::Updated,
+        Self::AccountChanged,
+        Self::DependencyChanged,
+    ];
+}
+
+impl Manifest {
+    pub(super) fn needs_lifecycle_213(&self) -> bool {
+        self.services.as_ref().is_some_and(|s| {
+            s.automations.iter().any(|spec| {
+                !matches!(
+                    spec.event,
+                    AutomationEvent::Timer
+                        | AutomationEvent::Connected
+                        | AutomationEvent::Disconnected
+                        | AutomationEvent::FilesChanged
+                )
+            })
+        })
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

@@ -5,6 +5,8 @@ use crate::plugins::{Change, ServiceChange};
 use serde_json::{json, Value};
 use ExchangeKind::{Capability, Event};
 
+#[path = "component_tests.rs"]
+mod component_tests;
 #[path = "plan_tests.rs"]
 mod plan_tests;
 
@@ -114,6 +116,85 @@ fn verify(manager: &PluginManager, route: &ExchangeRoute) -> Result<()> {
 
 fn graph(manager: &PluginManager) -> Impact {
     manager.registry.with_db(|db| impact(db)).unwrap()
+}
+
+#[tokio::test]
+async fn dependency_selections_track_consumer_choices_and_transitive_required_routes_only() {
+    let dir = tempfile::tempdir().unwrap();
+    let host = PluginManager::new(dir.path());
+    let keys = [
+        "require:demo.transform",
+        "subscribe:demo.transformed",
+        "publish:demo.transformed",
+    ];
+    let relay = install(
+        &host,
+        &declarations(
+            "relay",
+            &keys[..1],
+            &keys[1..],
+            json!({
+                "requires":[{"id":"demo.transform","name":"转换","version":"^1"}],
+                "subscribes":[{"id":"demo.transformed","name":"通知","version":"^1","op":2}],
+                "publishes":[{"id":"demo.transformed","name":"转发","version":"1.0.0"}]
+            }),
+        ),
+        &keys,
+    )
+    .await;
+    let leaf = install(&host, &exporter("leaf", "1.2.0"), EXPORTS).await;
+    let entry = install(&host, &importer("entry", true), IMPORTS).await;
+    let optional = install(&host, &importer("optional", false), IMPORTS).await;
+    let denied = install(&host, &importer("denied", false), &[]).await;
+    let empty = host.exchange_snapshot().await.unwrap();
+    assert!(empty
+        .dependency_selections("entry", &entry.revision)
+        .is_err());
+    assert!(empty
+        .dependency_selections("denied", &denied.revision)
+        .unwrap()
+        .is_empty());
+    let nested = choose(&host, &relay, Capability, &leaf).await;
+    let extra = choose(&host, &relay, Event, &leaf).await;
+    let direct = choose(&host, &entry, Capability, &leaf).await;
+    let subscription = choose(&host, &entry, Event, &relay).await;
+    let call = choose(&host, &optional, Capability, &leaf).await;
+    let event = choose(&host, &optional, Event, &leaf).await;
+    let snapshot = host.exchange_snapshot().await.unwrap();
+    let selected = |item: &Installed| {
+        snapshot
+            .dependency_selections(&item.manifest.id, &item.revision)
+            .unwrap()
+    };
+    let sorted = |mut keys: Vec<String>| {
+        keys.sort_unstable();
+        keys
+    };
+    assert_eq!(
+        selected(&entry),
+        sorted(vec![
+            direct.selection,
+            subscription.selection,
+            nested.selection.clone()
+        ])
+    );
+    assert_eq!(
+        selected(&relay),
+        sorted(vec![nested.selection, extra.selection])
+    );
+    assert_eq!(
+        selected(&optional),
+        sorted(vec![call.selection.clone(), event.selection.clone()])
+    );
+    assert!(selected(&leaf).is_empty());
+    assert!(snapshot.dependency_selections("entry", "old").is_err());
+    host.select_exchange(change(&event, None)).await.unwrap();
+    let next = host.exchange_snapshot().await.unwrap();
+    assert_eq!(
+        next.dependency_selections("optional", &optional.revision)
+            .unwrap(),
+        [call.selection]
+    );
 }
 
 #[tokio::test]

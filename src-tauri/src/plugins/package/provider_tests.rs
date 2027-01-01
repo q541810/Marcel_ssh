@@ -161,6 +161,54 @@ fn quota_and_automation_alone_are_runnable_outside_agent_profiles() {
 }
 
 #[test]
+fn lifecycle_events_require_213_on_both_platforms_without_changing_old_automations() {
+    for event in AutomationEvent::ALL {
+        let mut m = timer();
+        m["api"] = json!("^2");
+        m["platforms"] = json!(["windows", "android"]);
+        let entry = &mut m["services"]["automations"][0];
+        entry["event"] = json!(event);
+        if event != AutomationEvent::Timer {
+            assert!(read(&m).is_err());
+            m["services"]["automations"][0]
+                .as_object_mut()
+                .unwrap()
+                .remove("intervalSeconds");
+        }
+        let manifest = read(&m).unwrap();
+        let legacy = matches!(
+            event,
+            AutomationEvent::Connected
+                | AutomationEvent::Disconnected
+                | AutomationEvent::FilesChanged
+                | AutomationEvent::Timer
+        );
+        for platform in ["android", "windows"] {
+            let device = Device {
+                platform,
+                ..Device::CURRENT
+            };
+            let previous = Device {
+                api: "2.12.0",
+                ..device
+            };
+            let releases = [Release {
+                manifest: &manifest,
+                withdrawn: false,
+            }];
+            assert_eq!(
+                device.select_compatible(&manifest.id, &releases, None),
+                Some(0)
+            );
+            assert_eq!(
+                previous.select_compatible(&manifest.id, &releases, None),
+                legacy.then_some(0)
+            );
+        }
+    }
+}
+
+#[test]
 fn automation_and_quota_are_independent_named_and_strictly_granted() {
     for event in ["connected", "disconnected", "filesChanged"] {
         let mut m = timer();

@@ -72,6 +72,8 @@ pub(super) struct Chain {
     root: tokio::sync::watch::Receiver<bool>,
     routes: Mutex<HashMap<String, ExchangeRoute>>,
     remaining: AtomicUsize,
+    // 由根入口决定；任务、自动化和后台连接不能借嵌套调用递归启动服务。
+    allow_demand: bool,
 }
 
 impl Chain {
@@ -263,6 +265,7 @@ impl Dispatch {
         host: &PluginManager,
         item: &Installed,
         ticket: &Ticket,
+        allow_demand: bool,
     ) -> Result<(Option<Arc<Self>>, usize)> {
         if !item
             .manifest
@@ -278,6 +281,7 @@ impl Dispatch {
             root: ticket.receiver(),
             routes: Mutex::default(),
             remaining: AtomicUsize::new(MAX_OPERATIONS),
+            allow_demand,
         });
         let dispatch = Self::for_item(host.clone(), snapshot, item, chain, Vec::new())?;
         let count = peak(
@@ -652,6 +656,7 @@ impl Dispatch {
             .host
             .execution
             .borrow_slot(pool, Some(&dispatch.current), true)?;
+        let demand = self.chain.allow_demand && event.is_none() && item.has_demand_service();
         let child = GuestSession::load(
             self.host.registry.clone(),
             item,
@@ -661,6 +666,13 @@ impl Dispatch {
             peak,
         )
         .await?;
+        if demand {
+            // 包体及参数已通过验证，加载期间被撤销的调用不能唤起独立服务。
+            io.authority.verify().await?;
+            self.host
+                .demand_services(&route.target.id, &route.target.revision)
+                .await;
+        }
         // resume 能让调用深度超过同时实例数。在释放实例的边界另起受托管的
         // 异步任务，避免深链反复 poll / drop 同一调用栈，撑爆手机线程栈。
         // JoinSet 随父操作释放即中止子任务；交付前还要复查根票据。

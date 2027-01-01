@@ -7,7 +7,7 @@ use rusqlite::{params, Connection};
 
 use super::{
     bindings, blocking, registry, ExchangeBinding, ExchangeKind, Installed, PluginError,
-    PluginManager, Result,
+    PluginManager, Result, Scope,
 };
 use crate::plugins::ExtensionTarget;
 
@@ -72,6 +72,8 @@ struct Endpoints {
     revision: String,
     problem: Option<String>,
     required: Vec<ExchangeRoute>,
+    // events 按发布者登记回调；依赖变化则应按订阅者登记选择，不能反向通知。
+    optional_subscriptions: Vec<String>,
     calls: BTreeMap<String, Option<ExchangeRoute>>,
     events: BTreeMap<String, Vec<ExchangeRoute>>,
 }
@@ -129,6 +131,31 @@ impl ExchangeSnapshot {
             }
         }
         Ok(())
+    }
+
+    /// 生命周期只关心本插件选定的直接依赖和沿必需边传递的选择，不包括
+    /// 订阅本插件的其他插件，也不包括必需提供方自己的可选依赖。
+    pub(in crate::plugins) fn dependency_selections(
+        &self,
+        id: &str,
+        revision: &str,
+    ) -> Result<Vec<String>> {
+        let endpoints = self.endpoints(id, revision)?;
+        let mut selections = endpoints.optional_subscriptions.clone();
+        selections.extend(
+            endpoints
+                .calls
+                .values()
+                .flatten()
+                .map(|route| route.selection.clone()),
+        );
+        self.visit_required(id, revision, |route| {
+            selections.push(route.selection);
+            Ok(())
+        })?;
+        selections.sort_unstable();
+        selections.dedup();
+        Ok(selections)
     }
 
     /// 长任务可能在另一进程恢复，须核对启动时可到达的协作双方和具体选择。
@@ -265,11 +292,14 @@ fn attach(all: &mut BTreeMap<String, Endpoints>, row: ExchangeBinding) -> Result
     };
     if row.required {
         owner.required.push(route.clone());
+    } else if row.kind == ExchangeKind::Event {
+        owner.optional_subscriptions.push(route.selection.clone());
     }
     match route.kind {
         ExchangeKind::Capability => {
             owner.calls.insert(route.id.clone(), Some(route));
         }
+        ExchangeKind::Component => return Err(PluginError::Conflict),
         ExchangeKind::Event => {
             all.get_mut(&route.source.id)
                 .and_then(|p| p.events.get_mut(&route.id))
@@ -313,13 +343,14 @@ pub(in crate::plugins) fn snapshot(
                 revision: item.revision.clone(),
                 problem: None,
                 required: Vec::new(),
+                optional_subscriptions: Vec::new(),
                 calls: BTreeMap::new(),
                 events,
             },
         );
     }
     if !endpoints.is_empty() {
-        let rows = bindings(db, items, false)?;
+        let rows = bindings(db, items, Scope::Backend)?;
         // 先处理必需依赖缺失，再接入已授权的订阅者。保留同一事件内按插件 id
         // 的顺序，即使调用方为同一事务提供的 items 尚未排序。
         let mut subscriptions = Vec::new();

@@ -6,6 +6,9 @@ use crate::plugins::{
 };
 use serde_json::json;
 
+#[path = "job_service_tests.rs"]
+mod services;
+
 #[test]
 fn job_results_are_exclusive_and_progress_is_integer_only() {
     assert!(matches!(Step::parse(json!({"done":true})), Ok(Step::Done)));

@@ -60,6 +60,29 @@ fn refresh_uses_the_same_bounded_queue_without_replaying_old_events_to_a_new_rev
     assert_eq!(signals.current_events(all), VecDeque::from([Disconnected]));
 }
 
+#[test]
+fn environment_transitions_are_deduplicated_and_keepalive_does_not_fake_an_event() {
+    use AutomationEvent::{Background, Foreground, NetworkOffline, NetworkOnline};
+    let signals = Signals::default();
+    signals.start();
+    assert!(matches!(signals.take(), Signal::Refresh));
+    signals.environment(false, false, false);
+    signals.environment(false, true, false);
+    signals.environment(false, true, false);
+    assert!(
+        matches!(signals.take(), Signal::Reconcile(env) if !env.foreground && env.keep_alive && !env.online)
+    );
+    assert!(
+        matches!(signals.take(), Signal::Events(events) if events == VecDeque::from([(Background, 1), (NetworkOffline, 2)]))
+    );
+    signals.environment(true, false, true);
+    signals.environment(true, false, true);
+    assert!(matches!(signals.take(), Signal::Reconcile(_)));
+    assert!(
+        matches!(signals.take(), Signal::Events(events) if events == VecDeque::from([(Foreground, 3), (NetworkOnline, 4)]))
+    );
+}
+
 #[tokio::test]
 async fn a_new_device_needs_no_database_or_keychain_access() {
     let dir = tempfile::tempdir().unwrap();

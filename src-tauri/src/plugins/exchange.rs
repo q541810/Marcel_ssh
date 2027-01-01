@@ -1,5 +1,6 @@
 //! 插件之间的能力调用、事件订阅只在本机显式连接。依赖指向一项有版本的
 //! 能力，安装顺序不参与选择。设置页和运行快照共用同一套匹配与授权检查。
+mod components;
 mod impact;
 mod plan;
 mod routes;
@@ -30,6 +31,7 @@ pub(super) use storage::{advance, init};
 pub enum ExchangeKind {
     Capability,
     Event,
+    Component,
 }
 
 impl ExchangeKind {
@@ -37,6 +39,7 @@ impl ExchangeKind {
         match self {
             Self::Capability => "capability",
             Self::Event => "event",
+            Self::Component => "component",
         }
     }
 
@@ -47,7 +50,7 @@ impl ExchangeKind {
     /// 订阅由接收者配置，真正得到数据的是订阅者。运行与记忆隔离共用这个方向。
     fn direction<T>(self, consumer: T, provider: T) -> (T, T) {
         match self {
-            Self::Capability => (consumer, provider),
+            Self::Capability | Self::Component => (consumer, provider),
             Self::Event => (provider, consumer),
         }
     }
@@ -114,31 +117,50 @@ struct Declaration<'a> {
     permission: String,
 }
 
-fn imports(item: &Installed) -> impl Iterator<Item = Declaration<'_>> {
-    item.manifest.services.iter().flat_map(|s| {
-        s.requires
-            .iter()
-            .map(|d| Declaration {
-                kind: ExchangeKind::Capability,
-                dispatch: None,
-                id: &d.id,
-                name: &d.name,
-                version: &d.version,
-                permission: d.permission(),
-            })
-            .chain(s.subscribes.iter().map(|d| Declaration {
-                kind: ExchangeKind::Event,
-                dispatch: d.dispatch,
-                id: &d.id,
-                name: &d.name,
-                version: &d.version,
-                permission: d.permission(),
-            }))
-    })
+// 管理页可同时查看两类选择。运行时分开匹配，界面缺失不能封锁服务或进入任务快照。
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Scope {
+    Settings,
+    Backend,
+    Ui,
+}
+
+fn exchange_available(item: &Installed) -> bool {
+    item.services_available() || components::available(item)
+}
+
+fn imports(item: &Installed, scope: Scope) -> impl Iterator<Item = Declaration<'_>> {
+    let backend = item
+        .manifest
+        .services
+        .iter()
+        .filter(move |_| scope != Scope::Ui && item.services_available())
+        .flat_map(|s| {
+            s.requires
+                .iter()
+                .map(|d| Declaration {
+                    kind: ExchangeKind::Capability,
+                    dispatch: None,
+                    id: &d.id,
+                    name: &d.name,
+                    version: &d.version,
+                    permission: d.permission(),
+                })
+                .chain(s.subscribes.iter().map(|d| Declaration {
+                    kind: ExchangeKind::Event,
+                    dispatch: d.dispatch,
+                    id: &d.id,
+                    name: &d.name,
+                    version: &d.version,
+                    permission: d.permission(),
+                }))
+        });
+    backend.chain(components::imports(item, scope))
 }
 
 struct Offer<'a> {
     item: &'a Installed,
+    available: bool,
     version: &'a str,
     dispatch: Option<EventDispatch>,
     granted: bool,
@@ -170,7 +192,7 @@ impl Offer<'_> {
     fn issue(&self, required: &VersionReq, dispatch: Option<EventDispatch>) -> Option<OfferIssue> {
         if !self.item.enabled {
             Some(OfferIssue::Disabled)
-        } else if !self.item.services_available() {
+        } else if !self.available {
             Some(OfferIssue::Unavailable)
         } else if self.dispatch != dispatch {
             Some(OfferIssue::Dispatch)
@@ -203,16 +225,24 @@ impl Offer<'_> {
 
 type Offers<'a> = HashMap<(ExchangeKind, &'a str), BTreeMap<&'a str, Offer<'a>>>;
 
-fn offers(items: &[Installed]) -> Offers<'_> {
+fn offers(items: &[Installed], scope: Scope) -> Offers<'_> {
     let mut all = Offers::new();
     for item in items {
-        let Some(services) = &item.manifest.services else {
-            continue;
-        };
         // 无法信任损坏记录中的名称；不可运行的合法候选仍可提示用户处理。
         if !super::valid_label(&item.manifest.name) || !super::valid_plugin_id(&item.manifest.id) {
             continue;
         }
+        if scope != Scope::Backend {
+            components::offers(item, &mut all);
+        }
+        let Some(services) = item
+            .manifest
+            .services
+            .as_ref()
+            .filter(|_| scope != Scope::Ui)
+        else {
+            continue;
+        };
         for (kind, id, version, permission, dispatch) in services
             .provides
             .iter()
@@ -242,6 +272,7 @@ fn offers(items: &[Installed]) -> Offers<'_> {
                 &item.manifest.id,
                 Offer {
                     item,
+                    available: item.services_available(),
                     version,
                     dispatch,
                     granted: item.grants.contains(&permission),
@@ -253,19 +284,17 @@ fn offers(items: &[Installed]) -> Offers<'_> {
 }
 
 /// 运行快照只匹配已选中的实现，不为每个依赖复制所有可选项。
-fn bindings(
-    db: &Connection,
-    items: &[Installed],
-    show_candidates: bool,
-) -> Result<Vec<ExchangeBinding>> {
-    let offers = offers(items);
+fn bindings(db: &Connection, items: &[Installed], scope: Scope) -> Result<Vec<ExchangeBinding>> {
+    let offers = offers(items, scope);
     let mut choices = storage::choices(db)?;
     let mut rows = Vec::new();
-    for item in items.iter().filter(|item| item.services_available()) {
+    for item in items {
         let consumer = &item.manifest.id;
-        for d in imports(item) {
+        let active = components::active_imports(item, scope);
+        for d in imports(item, scope) {
             let required = item.manifest.permissions.required.contains(&d.permission);
-            let granted = item.grants.contains(&d.permission);
+            let granted = item.grants.contains(&d.permission)
+                && (d.kind != ExchangeKind::Component || active.contains(d.id));
             let range = VersionReq::parse(d.version).map_err(|_| PluginError::Conflict)?;
             let choices_key = (consumer.clone(), d.kind, d.id.to_owned());
             let offer = offers.get(&(d.kind, d.id));
@@ -286,7 +315,7 @@ fn bindings(
             } else {
                 Some("所选插件不可用，请检查安装和授权后重新选择".into())
             };
-            let candidates = if show_candidates {
+            let candidates = if scope == Scope::Settings {
                 offer
                     .into_iter()
                     .flat_map(|entries| entries.values())
@@ -319,8 +348,17 @@ fn bindings(
             });
         }
     }
-    propagate_missing(&mut rows);
+    if scope != Scope::Ui {
+        propagate_missing(&mut rows);
+    }
     Ok(rows)
+}
+
+pub(super) fn component_bindings(
+    db: &Connection,
+    items: &[Installed],
+) -> Result<Vec<ExchangeBinding>> {
+    bindings(db, items, Scope::Ui)
 }
 
 /// 预览和运行共用必需依赖的传递规则。A 必需 B、B 必需 C 时，移除 C 后
@@ -347,15 +385,20 @@ fn unavailable<'a>(required: impl Iterator<Item = (&'a str, Option<&'a str>)>) -
 }
 
 fn propagate_missing(rows: &mut [ExchangeBinding]) {
-    let blocked = unavailable(rows.iter().filter(|row| row.required).map(|row| {
-        (
-            row.consumer_id.as_str(),
-            row.plugin_id.as_deref().filter(|_| row.revision.is_some()),
-        )
-    }));
+    let blocked = unavailable(
+        rows.iter()
+            .filter(|row| row.required && row.kind != ExchangeKind::Component)
+            .map(|row| {
+                (
+                    row.consumer_id.as_str(),
+                    row.plugin_id.as_deref().filter(|_| row.revision.is_some()),
+                )
+            }),
+    );
     for row in rows {
         // 可选依赖只让对应入口消失，不阻止使用者的其他操作。
-        if row.revision.is_some()
+        if row.kind != ExchangeKind::Component
+            && row.revision.is_some()
             && row
                 .plugin_id
                 .as_ref()
@@ -375,7 +418,7 @@ impl PluginManager {
             registry.with_db(|db| {
                 let tx = db.transaction()?;
                 let items = registry::exchange_items(&tx)?;
-                let rows = bindings(&tx, &items, true)?;
+                let rows = bindings(&tx, &items, Scope::Settings)?;
                 tx.commit()?;
                 Ok(rows)
             })
@@ -391,10 +434,8 @@ impl PluginManager {
                 ticket.check()?;
                 let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
                 let items = registry::exchange_items(&tx)?;
-                let rows = bindings(&tx, &items, true)?;
-                let updated = commit_selections(tx, &mut ticket, &items, &rows, &[change], None)?;
-                registry.stores.changed();
-                Ok(updated)
+                let rows = bindings(&tx, &items, Scope::Settings)?;
+                commit_selections(&registry, tx, &mut ticket, &items, &rows, &[change], None)
             })
         })
         .await
@@ -411,7 +452,7 @@ fn save_selections(
 ) -> Result<()> {
     let installed: HashMap<_, _> = items
         .iter()
-        .filter(|p| p.services_available())
+        .filter(|p| exchange_available(p))
         .map(|item| (item.manifest.id.as_str(), item))
         .collect();
     let mut by_key: HashMap<_, _> = rows
@@ -451,6 +492,7 @@ fn save_selections(
 }
 
 fn commit_selections(
+    registry: &registry::Registry,
     tx: rusqlite::Transaction<'_>,
     ticket: &mut super::execution::Ticket,
     items: &[Installed],
@@ -460,8 +502,9 @@ fn commit_selections(
 ) -> Result<Vec<ExchangeBinding>> {
     let before = super::profiles::MemoryRoutes::capture(&tx, &Impact::new(items, rows))?;
     save_selections(&tx, items, rows, changes)?;
-    let updated = bindings(&tx, items, true)?;
+    let updated = bindings(&tx, items, Scope::Settings)?;
     plan::check_cycles(&updated, changes)?;
+    components::check_cycles(items, &updated, changes)?;
     if ready_root.is_some_and(|id| {
         updated
             .iter()
@@ -481,5 +524,17 @@ fn commit_selections(
     if !retired.is_empty() {
         ticket.invalidate_matching(|t| retired.get(&t.id) == Some(&t.revision.as_str()));
     }
+    registry.stores.changed();
+    if backend_selections(rows).ne(backend_selections(&updated)) {
+        registry.automations.changed();
+    }
     Ok(updated)
+}
+
+// 同一事务按同一份安装清单的声明顺序生成两次列表。重选会更新令牌；清除本来就
+// 不可用的选择和纯界面改动不应使自动化丢掉已经排队的事件。
+fn backend_selections(rows: &[ExchangeBinding]) -> impl Iterator<Item = &str> {
+    rows.iter()
+        .filter(|row| row.kind != ExchangeKind::Component && row.granted && row.revision.is_some())
+        .map(|row| row.selection.as_str())
 }

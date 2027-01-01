@@ -1,5 +1,10 @@
 //! 单个界面入口、授权与操作的绑定。安装预览、当前设备和版本索引共用检查。
 //! 子位置由另一插件在渲染时发布，安装不依赖对方存在或启用。
+#[path = "components.rs"]
+mod components;
+
+pub(super) use components::ComponentTree;
+
 use std::{
     collections::{HashMap, HashSet},
     sync::LazyLock,
@@ -124,6 +129,26 @@ pub struct UiContribution {
     pub view: Option<Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub web: Option<UiWebPage>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
+    #[serde(
+        default,
+        deserialize_with = "read_node",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub parameters: Option<Value>,
+    #[serde(
+        default,
+        deserialize_with = "read_node",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub events: Option<Value>,
+    #[serde(
+        default,
+        deserialize_with = "read_node",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub narrow: Option<Value>,
 }
 
 /// 只接收四个颜色锚点，统一由宿主推导界面和终端的色阶。
@@ -338,6 +363,18 @@ impl UiContribution {
             {
                 return Err(invalid("界面入口须指定插件已支持的平台，不能重复或留空"));
             }
+        }
+        if self.is_component() {
+            return self.check_component(manifest);
+        }
+        if self.version.is_some()
+            || self.parameters.is_some()
+            || self.events.is_some()
+            || self.narrow.is_some()
+        {
+            return Err(invalid(
+                "只有 ui.component 可声明组件版本、参数、事件和窄屏布局",
+            ));
         }
         let (kind, keyed) = match SLOTS.get(&self.slot) {
             Some(slot) => (slot.kind.as_str(), slot.keyed),
@@ -679,6 +716,7 @@ impl Manifest {
         if !declared.is_empty() {
             return Err(invalid("插件声明的 ui:<id> 权限缺少对应的界面入口"));
         }
+        self.check_components()?;
         check_shared_state(&self.ui)?;
         if self.is_ui_only() || !states.is_empty() {
             let grants: HashSet<_> = permissions

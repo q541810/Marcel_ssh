@@ -13,17 +13,39 @@ use super::{
 };
 
 // 清单解析已限制总字节数和 JSON 嵌套层数。这里用显式栈避免占用手机线程栈。
-fn nodes(root: &Value) -> impl Iterator<Item = &Value> {
-    let mut pending = vec![root];
+fn walk(root: &Value, replacements: bool) -> impl Iterator<Item = (&Value, bool)> {
+    let mut pending = vec![(root, false)];
     std::iter::from_fn(move || {
-        let node = pending.pop()?;
-        if matches!(node["kind"].as_str(), Some("stack" | "row")) {
-            if let Some(children) = node["children"].as_array() {
-                pending.extend(children.iter().rev());
+        let (node, display_only) = pending.pop()?;
+        match node["kind"].as_str() {
+            Some("stack" | "row") => {
+                if let Some(children) = node["children"].as_array() {
+                    pending.extend(children.iter().rev().map(|child| (child, display_only)));
+                }
             }
+            Some("component" | "outlet") if replacements => {
+                if let Some(fallback) = node.get("fallback") {
+                    pending.push((fallback, true));
+                }
+                if let Some(slots) = node["slots"].as_object() {
+                    pending.extend(slots.values().map(|child| (child, true)));
+                }
+            }
+            _ => {}
         }
-        Some(node)
+        Some((node, display_only))
     })
+}
+
+// 即使清单未经校验，局部替换也不能为普通入口登记按钮或宿主操作。
+fn nodes(root: &Value) -> impl Iterator<Item = &Value> {
+    walk(root, false).map(|(node, _)| node)
+}
+
+pub(super) fn component_nodes(root: &Value) -> impl Iterator<Item = &Value> {
+    walk(root, true)
+        .map(|(node, _)| node)
+        .filter(|node| node["kind"] == "component")
 }
 
 pub(super) fn has_action(root: &Value, action: &str) -> bool {
@@ -36,8 +58,9 @@ pub(super) fn shared_nodes(root: &Value) -> impl Iterator<Item = &Value> {
 
 /// 只从宿主实际挂载的节点取值，不能通过表格行、正文或子位置声明额外的状态。
 pub(super) fn store_keys(root: &Value) -> impl Iterator<Item = &str> {
-    nodes(root).filter_map(|node| match node["kind"].as_str() {
+    walk(root, true).filter_map(|(node, _)| match node["kind"].as_str() {
         Some("store") => node["key"].as_str(),
+        Some("component") => node["store"].as_str(),
         Some("list" | "table" | "tree" | "chart") if node["from"] == "store" => {
             node["store"].as_str()
         }
@@ -90,7 +113,7 @@ pub(super) fn check_nodes(c: &UiContribution, kind: &str, manifest: &Manifest) -
 
     if let Some(root) = &c.inline {
         let native_slot = (c.mode.as_deref() == Some("replace")).then_some(c.slot.as_str());
-        let tree = check_tree(root, actions, kind == "label", native_slot)?;
+        let tree = check_tree(root, actions, kind == "label", native_slot, None)?;
         // 面板保持独立的入口和授权，不能把其他页面（含子位置）借到工作区执行。
         // 可选面板允许只适配其中一端，另一端保留主区。
         for id in &tree.panes {
@@ -133,8 +156,8 @@ pub(super) fn check_nodes(c: &UiContribution, kind: &str, manifest: &Manifest) -
             ));
         }
     }
-    if let Some(root) = &c.view {
-        let tree = check_tree(root, actions, false, None)?;
+    for root in c.view.iter().chain(&c.narrow) {
+        let tree = check_tree(root, actions, false, None, c.is_component().then_some(c))?;
         if tree.content != 0 || tree.opens || tree.source || !tree.panes.is_empty() {
             return Err(invalid(
                 "view 页面不能引用宿主原内容、嵌入面板或再次打开自身",
@@ -161,8 +184,10 @@ fn check_tree(
     actions: &[Action],
     label_only: bool,
     native_slot: Option<&str>,
+    definition: Option<&UiContribution>,
 ) -> Result<Tree> {
     let mut tree = Tree::default();
+    let mut components = super::ui::ComponentTree::new(definition);
     let mut fields = HashSet::new();
     let mut local_inputs = HashSet::new();
     let mut targets = HashSet::new();
@@ -170,7 +195,7 @@ fn check_tree(
     let mut parts = HashSet::new();
     let mut publishes = false;
     let mut has_host_target = false;
-    for node in nodes(root) {
+    for (node, display_only) in walk(root, true) {
         let Some(kind) = node["kind"].as_str() else {
             return Err(invalid("界面节点必须是带有 kind 的对象"));
         };
@@ -184,7 +209,13 @@ fn check_tree(
                 "模型名称只能放文字、布局和原内容，不能添加交互控件",
             ));
         }
+        components.check_node(node, kind, display_only)?;
         let allowed: &[&str] = match kind {
+            "component" => &[
+                "id", "version", "props", "on", "slots", "fallback", "store", "path",
+            ],
+            "emit" => &["label", "event", "value"],
+            "outlet" => &["id", "fallback"],
             "stack" | "row" => {
                 if node["children"].as_array().is_none_or(Vec::is_empty) {
                     return Err(invalid("界面布局的 children 须为非空节点数组"));
@@ -340,6 +371,7 @@ fn check_tree(
             return Err(invalid("界面节点包含不支持的字段，请核对 kind 和对应属性"));
         }
     }
+    components.finish()?;
     // 绑定宿主目标的表单可能保留仅准本次使用的原文。通知、菜单和打开页面不接触目标。
     if has_host_target && publishes {
         return Err(invalid(
@@ -370,13 +402,14 @@ fn check_field(node: &Value, kind: &str) -> Result<&'static [&'static str]> {
                 "initial",
                 "multiline",
                 "shared",
+                "emit",
             ])
         }
         "toggle" => {
             if !initial.is_none_or(Value::is_boolean) {
                 return Err(invalid("开关的 initial 须为布尔值"));
             }
-            Ok(&["id", "label", "initial", "shared"])
+            Ok(&["id", "label", "initial", "shared", "emit"])
         }
         _ => {
             let mut options = HashSet::new();
@@ -389,7 +422,7 @@ fn check_field(node: &Value, kind: &str) -> Result<&'static [&'static str]> {
             {
                 return Err(invalid("下拉框选项须为不重复的非空文字，初值须在选项中"));
             }
-            Ok(&["id", "label", "options", "initial", "shared"])
+            Ok(&["id", "label", "options", "initial", "shared", "emit"])
         }
     }
 }
@@ -505,11 +538,11 @@ mod tests {
         }];
         for operation in ["draft.read", "chat.read", "terminal.inspect", "files.list"] {
             view["children"][0]["operation"] = json!(operation);
-            assert!(super::check_tree(&view, &actions, false, None).is_err());
+            assert!(super::check_tree(&view, &actions, false, None, None).is_err());
         }
         for operation in ["ui.notify", "ui.menu", "ui.open"] {
             view["children"][0]["operation"] = json!(operation);
-            assert!(super::check_tree(&view, &actions, false, None).is_ok());
+            assert!(super::check_tree(&view, &actions, false, None, None).is_ok());
         }
     }
 
