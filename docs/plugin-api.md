@@ -1,6 +1,8 @@
 # 本机插件接口 V2
 
-本文约定的是 **插件接口 2.14.0**。2.14 支持[查询已连接的服务和事件](plugin-composition.md#查询已连接的服务和事件)、[在服务调用前后处理数据](plugin-composition.md#在服务调用前后处理数据)、[运行插件自己管理的代码](plugin-javascript.md#运行插件自己管理的代码)、[按需申请联网](#按需申请联网)和[由插件选择模型地址](#由插件选择模型地址)。
+本文约定的是 **插件接口 2.15.0**。2.15 支持用普通协作能力[接管内置服务和调用原实现](#接管内置服务和调用原实现)、在运行中[申请更新动态能力](#动态注册与发现)，以及在用户确认后[换包迁移](#换包迁移)。
+
+2.14 支持[查询已连接的服务和事件](plugin-composition.md#查询已连接的服务和事件)、[在服务调用前后处理数据](plugin-composition.md#在服务调用前后处理数据)、[运行插件自己管理的代码](plugin-javascript.md#运行插件自己管理的代码)、[按需申请联网](#按需申请联网)和[由插件选择模型地址](#由插件选择模型地址)。
 
 2.13 增加[生命周期通知](#本机自动化)、[后台服务与托管连接](#后台服务与托管连接)。2.12 增加[可复用界面组件](plugin-ui.md#可复用界面组件)。2.11 支持[申请调用本轮工具](#申请调用本轮工具)、[按顺序处理工具调用](plugin-composition.md#按顺序处理工具调用)和[结构化状态](#结构化状态)。
 
@@ -61,9 +63,9 @@
 | `imported` | 仅由宿主为转换结果生成。普通包和转换器都不能自行填写 |
 | `platforms` | 非空且不重复。只写 `["android"]` 或 `["windows"]` 即可单端发布。清单也能识别 `linux`、`macos`、`ios`，不代表这些平台已有可用客户端 |
 | `permissions` | 必须同时列出 `required` 与 `optional` 两个数组。权限名为无空格的可打印 ASCII，不能重复或在两组同时出现 |
-| `actions` | 手动操作列表。提供模型或下文任一扩展时可以省略或填空数组。操作标识规则与插件标识相同。`op` 为非零无符号 32 位整数。操作标识与编号均须在插件内唯一 |
+| `actions` | 手动操作列表。已有模型、工具、对外服务、动态目录等可运行入口时可以省略或填空数组。仅声明服务依赖或迁移操作不算入口。操作标识规则与插件标识相同。`op` 为非零无符号 32 位整数。操作标识与编号均须在插件内唯一 |
 | `modelProvider` | 可选。从接口 2.1 起支持。提供模型时必须同时声明必需权限 `model.provider`，详见下文 |
-| `services` | 可选。从接口 2.2 起支持[多步操作、设置和账号](#服务账号与设置)。接口 2.3 新增[工具、服务和事件](#agent-工具服务和事件)，2.5 新增[插件间协作](plugin-composition.md)。存在此字段即采用多步协议 |
+| `services` | 可选。从接口 2.2 起支持[多步操作、设置和账号](#服务账号与设置)。接口 2.3 新增[工具、服务和事件](#agent-工具服务和事件)，2.5 新增[插件间协作](plugin-composition.md)。声明后手动操作等采用多步协议；[换包迁移](#换包迁移)等离线操作单独约定 |
 | `ui` | 从接口 2.4 起支持[界面扩展](#界面扩展)。纯界面包必填且非空，有后端模块的包可选。每项都要有对应的 `ui:<id>` 权限 |
 | `bufferBytes` | WASM 与 JavaScript 包必填。单次输入与输出的 UTF-8 字节上限，取值 1 至 1,048,576。WASM 须按实际共享缓冲区大小填写 |
 | `moduleSha256` | WASM 与 JavaScript 包必填。单文件对模块原始字节求 SHA-256，64 位小写十六进制。多文件见下文 |
@@ -74,9 +76,11 @@
 
 导入时先校验包和清单，按当前平台、接口、应用版本、运行环境、必需权限判断能否使用。预览不会执行**待安装包**。使用兼容导入时，用户选定的已安装转换器会先在独立实例中离线运行。未知必需权限会阻止安装，带后端模块的包中未知可选权限保留显示且不能授予。WASM 包还要核验模块摘要和实际导入导出。**静态导入的宿主函数必须全部存在**，把权限写成可选并不能解决函数缺失。
 
-旧包的 `^2.0` 到 `^2.13` 范围都包含 2.14.0，精确限定 `=2.6.0` 则不匹配。请按实际用到的最新能力填写 `api`。模型渠道至少需要 2.1，多步服务至少需要 2.2，`services.tools`、`providers` 和 `hooks` 至少需要 2.3，`ui` 至少需要 2.4。使用 `host` 节点、`provides`、`requires`、`publishes`、`subscribes` 或扩展记忆权限时至少需要 2.5。多供应商、额度、自动化、`agentMode`、`agentContext` 和 `workflow` 至少需要 2.6。JavaScript 模块、动态注册、长任务及上一版的组合控制至少需要 2.7。主动宿主操作、扩展路由和会话卡片等 2.8 能力至少需要 2.8。兼容导入、任务引擎和工具编排等需要 2.9。替换内置查询工具、共享输入或显示共享选项需要 `^2.10`。`callTools`、`chainTools`、`toolChain`、`stores`、`storeImports` 和界面读取结构化状态至少需要 2.11。组件定义与引用至少需要 2.12，生命周期事件、相应任务等待条件和 `jobs[].service` 至少需要 2.13。
+旧包的 `^2.0` 到 `^2.14` 范围都包含 2.15.0，精确限定 `=2.6.0` 则不匹配。请按实际用到的最新能力填写 `api`。模型渠道至少需要 2.1，多步服务至少需要 2.2，`services.tools`、`providers` 和 `hooks` 至少需要 2.3，`ui` 至少需要 2.4。使用 `host` 节点、`provides`、`requires`、`publishes`、`subscribes` 或扩展记忆权限时至少需要 2.5。多供应商、额度、自动化、`agentMode`、`agentContext` 和 `workflow` 至少需要 2.6。JavaScript 模块、手动刷新动态目录、长任务及对话组合控制至少需要 2.7。主动宿主操作、扩展路由和会话卡片等 2.8 能力至少需要 2.8。兼容导入、任务引擎和工具编排等需要 2.9。替换内置查询工具、共享输入或显示共享选项需要 `^2.10`。`callTools`、`chainTools`、`toolChain`、`stores`、`storeImports` 和界面读取结构化状态至少需要 2.11。组件定义与引用至少需要 2.12，生命周期事件、相应任务等待条件和 `jobs[].service` 至少需要 2.13。
 
-使用 `modules`、`wrap`、`dispatch: "around"`、`js.external`、`services.resources` 或 `$network` 时请填写 `api: "^2.14"`。即使填写更宽的范围，宿主也会核对实际能力。兼容旧版时请省略它不认识的字段，包括空数组。旧包预留的可选权限不能代替新声明。
+使用 `modules`、`wrap`、`dispatch: "around"`、`js.external`、`services.resources` 或静态模型的 `$network` 至少需要 2.14。使用 `services.catalog.live: true` 或 `services.migration` 至少需要 2.15，请填写 `api: "^2.15"`。依赖下文两项 Marcel 内置服务的包也请把下限设为 2.15；旧宿主能识别普通 `provides` 和 `requires` 不代表有这些服务。
+
+即使填写更宽的范围，宿主也会核对实际能力。兼容旧版时请省略它不认识的字段，包括空数组。兼容 2.14 时要省略 `catalog.live`，不要显式写 `false`。旧包预留的可选权限不能代替新声明。
 
 每项必需的 `host:<operation>` 权限都要在本机支持的入口中找到能执行该操作的按钮。只在其他平台有对应入口，或本机所有按钮都放错位置时，该版本不兼容。可选操作不影响安装，只能在匹配的位置使用。详见[宿主操作按钮](plugin-ui.md#宿主操作按钮)。
 
@@ -169,7 +173,7 @@
 
 ### 宿主函数与权限
 
-`host.info` 允许读取运行环境。导入 `marcel_v1.host_info(ptr: i32, cap: i32) -> i32` 时必须在清单声明该权限。授权后，宿主在目标内存中写入 UTF-8 JSON 并返回字节数，未授权返回 `-1`，空间不足返回 `-2`。无效内存访问会终止本次运行。成功示例为 `{"platform":"android","arch":"aarch64","app":"1.18.0","api":"2.14.0"}`，实际值取自当前宿主。
+`host.info` 允许读取运行环境。导入 `marcel_v1.host_info(ptr: i32, cap: i32) -> i32` 时必须在清单声明该权限。授权后，宿主在目标内存中写入 UTF-8 JSON 并返回字节数，未授权返回 `-1`，空间不足返回 `-2`。无效内存访问会终止本次运行。成功示例为 `{"platform":"android","arch":"aarch64","app":"1.18.0","api":"2.15.0"}`，实际值取自当前宿主。
 
 WASI 模块名为 `wasi_snapshot_preview1`。只提供下列标准签名，每一项导入都会被核对。
 
@@ -188,7 +192,7 @@ WASI 模块名为 `wasi_snapshot_preview1`。只提供下列标准签名，每�
 
 从 2.7 起可直接分发 ES 模块。根文件 `plugin.js` 导出命名函数 `run(op, input, host)`，同步和 `async` 都支持。`op` 是清单中的编号，`input` 是原始字符串。手动操作可直接处理字符串，涉及服务时先用 `JSON.parse(input)` 读取与 WASM 相同的多步输入。返回字符串时按原文交付，返回其他可序列化值时按 JSON 交付。声明并获准 `host.info` 后，`host.info` 为只读环境信息，否则为 `null`。
 
-有 `services` 的调用可以在函数内 `await host.step({http: {route: "list"}})`，解析已批准路由的回包，再返回 `{result: ...}`。每次等待一个步骤。支持的步骤取决于当前入口及授权。调用本轮工具、带 `resume` 的跨插件调用、事件和按需联网会释放整个实例，请直接返回多步协议对象，下一次调用从宿主交回的状态继续。流式模型仍由宿主按 `eventOp` 分帧调用，请求和事件共用本次实例。事件转换没有 `host.step`。
+采用[多步协议](#多步操作)时可以在函数内 `await host.step({http: {route: "list"}})`，解析已批准路由的回包，再返回 `{result: ...}`。每次等待一个步骤。支持的步骤取决于当前入口及授权。调用本轮工具、带 `resume` 的跨插件调用、事件和按需联网会释放整个实例，请直接返回多步协议对象，下一次调用从宿主交回的状态继续。流式模型仍由宿主按 `eventOp` 分帧调用，请求和事件共用本次实例。事件转换没有 `host.step`。
 
 - 默认支持包内同层的静态导入，如 `import { parse } from "./helper.js"`。文件名以 `.js` 结尾，前面只用 ASCII 字母、数字、点、短横线和下划线，不能以点开头。源码为不含空字节的 UTF-8。静态依赖不能成环，单条导入链最多 64 层（含入口）。
 - 从 2.9 起，在清单顶层加 `"runtimeFeatures":["js.compat"]` 可加载子目录和 `.mjs`，并获得常用编码、网址、压缩和流式接口。`fetch` 仍需走获准的路由，文件操作只访问获准的插件私有存储。不会启动 Node 或 Bun，也不会下载依赖。具体支持范围和限制见[JavaScript 兼容指南](plugin-javascript.md)。
@@ -222,7 +226,7 @@ WASI 模块名为 `wasi_snapshot_preview1`。只提供下列标准签名，每�
 | 调用 | 传给插件的 UTF-8 文本 | 插件返回 |
 | --- | --- | --- |
 | `modelsOp` | `{}` | 如 `{"data":[{"id":"demo"}]}`。模型 ID 非空、无首尾空白且唯一。未声明 `services` 时列表完全来自本机 |
-| `requestOp` | Chat Completions 格式的请求 JSON，默认流式，含模型、消息及此次可用的工具等 | 发给服务的完整 JSON 对象。宿主不接收额外的地址、方法或请求头参数 |
+| `requestOp` | Chat Completions 格式的请求 JSON，默认流式，含模型、消息及此次可用的工具等 | 固定地址用发给服务的完整 JSON 对象，不另传地址、方法或请求头。按需联网的具名供应商见[由插件选择模型地址](#由插件选择模型地址) |
 | `eventOp` | 默认传每一行 SSE 的 `data:` 内容，移除前缀及其后至多一个空格。包括 `[DONE]`。其他行跳过，多条数据行各调用一次 | JSON 对象，字段为 `chunks`（默认空数组）和 `done`（默认 `false`）。每个块采用 Chat Completions 的增量格式 |
 
 例如第一行正文可返回 `{"chunks":[{"choices":[{"index":0,"delta":{"content":"你好"}}]}]}`，结束时返回 `{"done":true}`。没有内容要追加时可返回 `{}`。只接受一个候选，整个回复使用同一个候选编号。非空 `finish_reason` 后可再发空 `choices` 的用量帧。工具参数可以分片，同一工具的编号、标识和名称要保持一致，拼接后参数必须是 JSON 对象。工具执行仍走 Agent 原有的授权与审批流程。没有明确收到 `done: true` 就断开会报错，未完成的工具调用不会执行。
@@ -274,7 +278,7 @@ if (op === 2) {
 }
 ```
 
-宿主按[联网申请](#按需申请联网)核对目标和方法，获准后才发送，再按 `streamFormat` 把响应交给 `eventOp`。不要在这里先用 `host.step` 发送同一请求。审批等待与网络计时分开；模型传输先限制等待响应头的时间，再按数据块的空闲时间判断超时，不会因为持续生成的总时长超过首字时限而中断。原有 `modelProvider` 和固定路由仍按原协议返回请求体或 `useOriginalRequest`；[动态注册](#动态注册与发现)的模型仍要预留固定路由，不能使用 `$network`。
+宿主按[联网申请](#按需申请联网)核对目标和方法，获准后才发送，再按 `streamFormat` 把响应交给 `eventOp`。不要在这里先用 `host.step` 发送同一请求。审批等待与网络计时分开；模型传输先限制等待响应头的时间，再按数据块的空闲时间判断超时，不会因为持续生成的总时长超过首字时限而中断。原有 `modelProvider` 和固定路由仍按原协议返回请求体或 `useOriginalRequest`。从 2.15 起，[动态注册](#动态注册与发现)的模型也可使用 `$network`，前提是原包开启了 `catalog.live` 和 `catalog.models`，并满足上述资源与权限要求。
 
 ## 服务、账号与设置
 
@@ -361,7 +365,7 @@ return { result: `状态 ${network.status}：${network.text}` }
 
 ### 多步操作
 
-声明了 `services` 才切换到以下协议。第一次调用 `run` 时，宿主将原输入放入 `input`。手动操作用字符串，`modelsOp` 用空对象，`requestOp` 用原请求对象。以手动操作为例，`accountId` 为本机随机标识或 `null`，`grants` 为本设备实际授予的权限。
+以下协议要求声明 `services`，不适用于[兼容导入](#兼容导入)、[换包迁移](#换包迁移)等离线操作。第一次调用 `run` 时，宿主将原输入放入 `input`。手动操作用字符串，`modelsOp` 用空对象，`requestOp` 用原请求对象。以手动操作为例，`accountId` 为本机随机标识或 `null`，`grants` 为本设备实际授予的权限。
 
 ```json
 {"input":"","settings":{"nickname":"","details":true,"region":"east"},"accountId":"0035ff1d-0ac9-4157-a542-7f89cffcdca7","grants":["model.provider","account.use","network:models","network:quota","storage.local"]}
@@ -377,15 +381,59 @@ return { result: `状态 ${network.status}：${network.text}` }
 | `{"storage":{"op":"get","key":"quota"}}` | 同上，键不存在时 `value` 为 `null` |
 | `{"storage":{"op":"delete","key":"quota"}}` | `{"storage":{"key":"quota","value":null}}` |
 | `{"call":{"id":"text.lines","input":{"text":"  备份  "}}}` | 调用本机选定的实现，收到 `{"response":{"id":"text.lines","result":{"text":"备份"}}}`。见[能力调用](plugin-composition.md#调用服务) |
+| `{"catalog":{"tools":[]}}` | 2.15 起，开启 `catalog.live` 并获准后可[提交完整动态目录](#动态注册与发现)。此例申请清空全部动态入口，收到 `{"catalog":{"pending":true}}`，不代表已经应用 |
 | `{"emit":{"id":"text.checklist","input":{"count":2}}}` | 发布自定义事件，收到 `{"emitted":{"id":"text.checklist","delivered":1}}`。见[发布与订阅](plugin-composition.md#发布与订阅事件) |
 | `{"useOriginalRequest":true}` | 仅限固定地址的 `requestOp`。完成准备，沿用 Marcel 最初生成的 Chat Completions 请求。即使经过多步操作，也不会把账号标识、设置、授权列表或上一步回包一并发给模型服务 |
 | `{"result":"剩余额度 42"}` | 完成手动操作，返回纯文本。模型操作的 `result` 为模型列表、请求 JSON 对象或 [`$network` 请求描述](#由插件选择模型地址)，例如 `{"result":{"data":[{"id":"demo"}]}}` |
 
 - 如果固定地址的模型服务可以直接接收 Chat Completions，请优先使用 `useOriginalRequest`，省去插件重复解析和拼接大段对话的开销。Marcel 仍会先把原请求交给插件，检查输入大小、授权和当前账号，再向清单中的模型地址发送请求。需要修改请求体时，把完整的新请求对象放入返回值的 `result` 字段。
-- 普通协作调用链共享 32 步宿主操作，包括网络、存储、状态、进度、等待、文件、主动申请、跨插件调用和事件投递，随后仍可返回最终结果。主动申请的 `tool` 占一步，经用户批准后，被调用的工具单独计算步骤，不能再发起 `tool`。流的 `read` 按下文单独记账。各步的完整输入和输出（包括 JSON 外层及转义）都要放得下各自的 `bufferBytes`。模型流的 `eventOp` 始终走原有事件协议，不能发起额外步骤。
+- 普通协作调用链共享 32 步宿主操作，包括网络、存储、状态、进度、等待、文件、主动申请、动态目录提交、跨插件调用和事件投递，随后仍可返回最终结果。主动申请的 `tool` 占一步，经用户批准后，被调用的工具单独计算步骤，不能再发起 `tool`。流的 `read` 按下文单独记账。各步的完整输入和输出（包括 JSON 外层及转义）都要放得下各自的 `bufferBytes`。模型流的 `eventOp` 始终走原有事件协议，不能发起额外步骤。
 - 每次 `http` 路由请求最长 30 秒。宿主只接收 2xx 的 JSON 响应，空响应体转换为 `null`。只能填写路由预先声明的路径段、查询参数和元数据请求头，登录凭据由宿主附加。宿主不跟随重定向，不把响应头、失败原文或系统错误交给插件。权限不足、格式不符或请求失败即停止。先看 `grants`，在用户拒绝可选权限时提供可用的替代操作。
 - 存储键为非空字符串，值为字符串。每个包的全部账号共用 4 MiB，按键和值的 UTF-8 长度加每条 64 字节记账。单次写入独立提交。取消和失败不能撤回已经完成的写入或发出的请求。模型管理器重试时会从 `requestOp` 起重新执行，请把前置操作设计成可安全重复，避免重复扣费、创建任务或累加计数。
 - 更改设置、清空插件数据或更换账号都会取消旧请求。移除账号会删除相应存储。启用中的同一包保存权限会保留账号、密钥与账号数据，取消旧修订中的请求，并使前次绑定失效。停用、替换、回退或修复无效授权会移除原账号及其数据。普通设置和匿名数据按包摘要保存，保留当前和上一个不同的包。清除数据会删除两版全部键值，保留设置与账号。卸载清除插件在本机的账号、凭据、设置和键值数据。原始安装文件和已交付的对话附件会保留，用户可以在「设备存储 → 本机插件附件」中移除附件。
+
+### 换包迁移
+
+从 2.15 起，**新包**可用 `services.migration` 声明需要读取的旧数据。仅适用于手动替换同 `id`、不同包摘要的原生插件包（含热重载时确认替换的新包），不适用于兼容导入的转换结果。旧包须已启用、状态正常、已获 `storage.local`；新包须把 `storage.local` 列为必需权限并获授权。旧包不必声明迁移。
+
+例如，给已有手动操作的 `2.0.0` 版插件加以下清单片段，从 `1.x` 读取一项全局文本和一项设置。也可查看[带读取操作的完整脚本](plugin-javascript.md#换包时迁移普通数据)。
+
+```json
+{
+  "api": "^2.15",
+  "permissions": {"required":["storage.local"],"optional":[]},
+  "services": {
+    "settings": [{"id":"caption","label":"标题","kind":"text","default":"未命名"}],
+    "migration": {"from":"^1","op":7,"keys":["draft"],"settings":["title"]}
+  }
+}
+```
+
+- `from` 是旧**插件版本**的 Rust semver 范围，不是接口或应用版本。`op` 为包内独立的非零 u32。`keys` 与 `settings` 可各自省略，但合计至少指定一项，按原名逐个列出，每个数组内不能重复。没有通配或枚举操作。
+- `keys` 只读无账号空间中的普通文本。键名须有可见内容，不能含换行、控制符或方向控制符，最长 128 个 UTF-8 字节。`settings` 填旧设置的标识，宿主按旧清单解析设置（包括默认值）。不存在的键或设置会省略，不传 `null`。不会交出账号、凭据、账号内数据、结构化状态、授权或未点名的数据。
+- 预览不会执行迁移。用户须打开「迁移旧版数据」，点「替换并启用」，核对旧版本范围和字段名后再点「确认迁移并替换」。普通换包、重装同一包和回退都不会自动调用它。全局文本和设置也可能含敏感信息；迁移后，新包在日常运行时能按自己的权限使用结果。
+
+宿主用**新包的一次性离线实例**调用 `run`，不复用旧包实例，也不能使用新包平时获得的宿主权限。输入直接是以下 JSON 文本，`from`、`to` 是实际插件版本，不含多步协议的 `input`、`accountId`、`grants` 等外层字段：
+
+```json
+{"from":"1.2.3","to":"2.0.0","values":{"draft":"备忘"},"settings":{"title":"周报"}}
+```
+
+JavaScript 可在 `run(op, raw, host)` 中这样处理。此时 `host.info` 为 `null`，没有 `host.step`，不能联网、直接访问存储或调用其他服务。WASM 在共享缓冲区读写相同的 JSON。
+
+```js
+if (op === 7) {
+  const { values, settings } = JSON.parse(raw)
+  return {
+    values: typeof values.draft === 'string' ? { note: values.draft } : {},
+    settings: typeof settings.title === 'string' ? { caption: settings.title } : {}
+  }
+}
+```
+
+直接返回 `{"values":{"note":"备忘"},"settings":{"caption":"周报"}}`，**不要套 `result`**。只允许 `values` 和 `settings` 两个对象，均可省略，禁止重复字段。`values` 是新包的全局文本，可改名，键名限制同上，值必须是字符串。`settings` 必须符合新清单，缺项采用新默认值。未返回的旧值不会自动复制。
+
+输入、输出和每次 `storage.get` 读取新值的完整回包都要放得进新包的 `bufferBytes`，新设置和存储仍受原有校验及配额限制。目标包摘要已有本机数据时不覆盖，可取消迁移后直接替换。迁移与换包一起提交；版本不匹配、数据在迁移期间改变、输出不合法、执行失败或取消时，不会切换到新包。成功后旧包的普通设置和全局文本仍可随上一版回退，账号和凭据不保留。
 
 ### 申请调用本轮工具
 
@@ -444,7 +492,7 @@ return { result: `状态 ${network.status}：${network.text}` }
 
 ### 扩展路由和流式连接
 
-接口 2.8 可以在 `services.routes` 的单条路由上开放下列字段。每条仍需用户授权 `network:<id>`。使用 `services.routes` 的模型请求及宿主管理的文件传输要使用独立的固定路由。动态注册模型时也须预留固定的 JSON POST 路由。
+接口 2.8 可以在 `services.routes` 的单条路由上开放下列字段。每条仍需用户授权 `network:<id>`。使用 `services.routes` 的模型请求及宿主管理的文件传输要使用独立的固定路由。动态模型若不使用 [`$network`](#动态注册与发现)，也须预留固定的 JSON POST 路由。
 
 | 路由字段 | 用法 |
 | --- | --- |
@@ -511,19 +559,135 @@ return { result: `状态 ${network.status}：${network.text}` }
 
 每一个工具、提供方和事件各有一项对应的权限，大小写必须一致。分别用 `tool:<id>`、`provider:<kind>` 和 `hook:<event>`，按需列入 `required` 或 `optional`。不能用通配符。文件读写另行授权，调用服务、设置和账号仍沿用上面的协议。声明和授权一项服务后，用户还要在本机选择它。
 
-扩展使用上述多步协议，第一次输入是含 `input`、`settings`、`accountId` 和 `grants` 的对象。下文只列出其中的 **input** 和最终的 **result** 内容。完整最终回包必须如 `{"result":{"text":"共 3 个字符"}}`，不能省略外层。不要使用重复的 JSON 键。
+扩展使用上述多步协议，第一次输入是含 `input`、`settings`、`accountId` 和 `grants` 的对象。除非另有说明，下文只列出其中的 **input** 和最终的 **result** 内容。完整最终回包必须如 `{"result":{"text":"共 3 个字符"}}`，不能省略外层。不要使用重复的 JSON 键。
 
 同一个任务使用启动时的工具、事件、服务和插件协作选择。用户可以[按对话选择组合](plugin-development.md#给不同对话选择插件组合)。宿主在执行前检查实际安装的修订、权限和服务选择。停用、卸载、重装或回退不能让新包接手旧请求。同一服务切回原选项也会生成新选择。服务失效时不会自动切回内置。已经完成的外部调用与存储写入不会因取消而回滚。
 
 2.9 起，发布方和订阅方可以共同声明 `dispatch`，通过 `point:<id>` 和 `respond:<id>` 双向授权。可收集多个结果，或按顺序取首个有效结果。详见[定义带返回值的扩展点](plugin-composition.md#定义带返回值的扩展点)。
 
+### 接管内置服务和调用原实现
+
+从 2.15 起，Marcel 在本机通过[普通协作能力](plugin-composition.md#声明服务和事件)调用插件，也可作为提供方。`native:marcel` 是宿主保留的协作身份，不是可安装的插件，也不是要填进 `call.id` 的能力名。这两项服务只在当前设备作决定，不是远程 API，也不是 `services.providers`、工具或事件。
+
+| 能力 `id` | `input.arguments`（也就是反向调用的 `call.input`） | `result` 与原实现 |
+| --- | --- | --- |
+| `marcel.editor.save`（编辑器保存） | `{"loadedMtime":10,"remoteMtime":11}`。`loadedMtime` 为打开文件或上次保存后的基准修改时间，`remoteMtime` 为保存前探测的远程修改时间。两者都是无符号 64 位整数，后者也可为 `null`，两个字段都必填 | `{"action":"conflict"}`。`save` 继续保存，`cancel` 取消并保留编辑内容，`conflict` 要求用户确认覆盖。原实现仅在 `remoteMtime` 非空且与 `loadedMtime` 不同时返回 `conflict`，否则返回 `save` |
+| `marcel.conversation.model`（新对话选模） | `{"candidates":[{"vision":false},{"vision":true}]}`。非空数组，按本次允许的候选顺序排列，每项仅含是否支持图片的布尔值 `vision` | `{"candidate":1}`。只能返回从 0 开始且小于数组长度的整数下标，原实现返回 `{"candidate":0}` |
+
+参数和结果都不能多传字段，即使插件没有声明 `parameters` 或 `returns` 也会校验。只交换这些业务数据，不传文件或共享状态。原实现只处理传入的参数：反向调用不会写文件或创建对话。插件仍可按自己的其他授权保存或转发收到的数据。
+
+- **保存远程文件**时不发送文件名、路径或正文。探测失败时可能收到 `null`；已知文件不存在时直接停止。返回 `save` 也不能跳过已有的覆盖确认，宿主在写入前还会复核远端变化。用户确认覆盖时不再调用本项服务。
+- **新建主对话**时，首选模型占第 0 项，其后是用户允许且当前可用的额外候选；首选不可用时不会把其他模型递补为第 0 项。插件看不到模型名、渠道、密钥和对话内容。选择可能改变此次费用，不改全局偏好。它不同于[模型路由](#可替换的宿主服务)在模型请求时提出的切换建议。
+
+两个方向分别授权、分别选择，只做一个方向就只声明相应一项：
+
+1. **让 Marcel 调用插件**：在 `services.provides` 以表中 `id` 提供服务，填满足 Marcel 要求 `^1` 的完整服务版本，例如 `1.0.0`，声明并获准 `provide:<id>`。用户在「本机插件」的「Marcel · 插件协作」中选择插件并点「确认选择」。仅安装或授权不会接管。
+2. **让插件调用原实现**：在 `services.requires` 声明同名能力，版本范围须包含内置实现 `1.0.0`，声明并获准 `require:<id>`。用户在该插件的「插件协作」中选择「Marcel 内置实现」并确认。按普通 `call` 或 `service.capability` 调用；此选择直达原实现，即使在同名接管操作里也不会绕回插件。若用户选的是另一个插件，则调用那个插件。
+
+例如，先在插件下连接原实现，再让 Marcel 选用该插件接管保存。以下清单片段只申请这两项权限，遇到冲突就取消保存，不需要文件、联网或存储权限：
+
+```json
+{
+  "api": "^2.15",
+  "permissions": {"required":["provide:marcel.editor.save","require:marcel.editor.save"],"optional":[]},
+  "services": {
+    "provides": [{"id":"marcel.editor.save","name":"保存前检查","version":"1.0.0","op":1}],
+    "requires": [{"id":"marcel.editor.save","name":"原保存策略","version":"^1"}]
+  }
+}
+```
+
+此时提供方收到的完整首次输入示例：
+
+```json
+{
+  "input":{"id":"marcel.editor.save","arguments":{"loadedMtime":10,"remoteMtime":11}},
+  "settings":{},"accountId":null,
+  "grants":["provide:marcel.editor.save","require:marcel.editor.save"],
+  "available":["marcel.editor.save"]
+}
+```
+
+```js
+export async function run(op, raw, host) {
+  const { input, available } = JSON.parse(raw)
+  if (op !== 1 || !available.includes(input.id)) throw new Error('请先连接保存策略')
+  const { response } = await host.step({ call: { id: input.id, input: input.arguments } })
+  return { result: { action: response.result.action === 'conflict' ? 'cancel' : response.result.action } }
+}
+```
+
+这里反向调用收到 `{"response":{"id":"marcel.editor.save","result":{"action":"conflict"}}}`，插件最终返回 `{"result":{"action":"cancel"}}`。
+
+只接管选模时，只需提供 `marcel.conversation.model` 并申请 `provide:marcel.conversation.model`。例如，下面的输入只选第一个支持图片的模型；如果都不支持，就用首选：
+
+```json
+{
+  "input":{"id":"marcel.conversation.model","arguments":{"candidates":[{"vision":false},{"vision":true}]}},
+  "settings":{},"accountId":null,"grants":["provide:marcel.conversation.model"]
+}
+```
+
+```js
+const { input } = JSON.parse(raw)
+const index = input.arguments.candidates.findIndex(item => item.vision)
+return { result: { candidate: index < 0 ? 0 : index } }
+```
+
+这个例子返回 `{"result":{"candidate":1}}`。若还要反向调用原实现，另加同名 `requires` 和 `require:marcel.conversation.model`，并选择「Marcel 内置实现」。参见[动态提供两项服务的 JavaScript 示例](plugin-javascript.md#运行时提议更新动态能力)。
+
+未选择插件时 Marcel 用内置实现。已选插件失效、缺必需依赖或返回无效结果时，本次调用失败，不会自动换用其他插件或内置实现。补齐依赖、重新选择或点「恢复内置服务」并「确认恢复内置」后再试。改选会中止使用原连接的请求。
+
 ### 动态注册与发现
 
-从 2.7 起，在 `services` 加 `"catalog":{"op":20}`，同时声明 `catalog.publish`。用户在管理页授权并主动刷新时，宿主以 `input: {}` 调用该操作。按[多步操作](#多步操作)返回 `result`，其中可包含 `tools`、`provides`、`modelProviders`、`ui` 四个数组，格式与静态声明一致。每次返回完整的一组动态入口，省略表示清除该组，空对象表示全部撤销。操作编号与原包统一检查。
+在 `services.catalog` 指定独立的非零操作编号 `op`，并声明、获准 `catalog.publish`（必需或可选）。它允许插件**提交候选目录**，不能自行启用入口。两种提交方式共用同一份目录和确认流程：
 
-- 工具、协作和界面分别生成 `tool:<id>`、`provide:<id>`、`ui:<id>` 可选权限。批准前不会替换正在使用的入口。新增或改过定义的项目需要重新勾选。动态入口可以复用原包支持的宿主操作及状态，不能添加脚本、共享选项或工具替换，也不能启用原包预留的未知权限或新增请求地址。
-- 动态模型需要预先声明 `"catalog":{"op":20,"models":true}`、必需的 `model.provider` 和固定的 POST 路由。只能使用已授权的路由，供应商及其去向在应用前一并核对。
-- 刷新会运行已授权的插件操作。取消预览不会撤回已发生的网络请求或本地写入。手动清除直接使用空目录，不调用插件。应用后会中断旧请求并更新修订，相关服务、协作和组合需重新选择。切换账号、停用、换包和回退会清除动态目录。
+- **手动刷新（2.7 起）**：`"catalog":{"op":20}` 即可。用户在「管理」的「动态能力」中点「刷新能力」，宿主用 `input: {}` 调用 `op: 20`。插件按[多步协议](#多步操作)把完整目录放在 `result` 中，例如返回 `{"result":{}}` 申请清空动态入口。刷新可以使用原有授权；取消预览不会撤回已发出的请求或已完成的写入。
+- **运行中申请（2.15 起）**：原包须显式开启 `services.catalog.live`。插件在自己的多步操作中把完整目录放在 `catalog` 中，例如输出 `{"catalog":{}}` 申请清空动态入口。宿主校验后交回 `{"catalog":{"pending":true}}`，插件继续本次操作。这个回复只表示待确认，不会调用 `catalog.op`，也不改变本次授权。不开 `live` 的旧包仍只能手动刷新。
+
+例如，让一个手动操作提出添加一页说明，管理页刷新也返回相同内容。先在清单中声明：
+
+```json
+{
+  "api": "^2.15",
+  "permissions": {"required":["catalog.publish"],"optional":[]},
+  "actions": [{"id":"suggest","name":"申请添加说明页","op":1}],
+  "services": {"catalog":{"op":20,"live":true}}
+}
+```
+
+```js
+export async function run(op, raw, host) {
+  const snapshot = { ui: [
+    { id: 'tip', slot: 'ui.component', label: '提示', version: '1.0.0',
+      view: { kind: 'text', text: '可在管理页清除动态能力。' } },
+    { id: 'help', slot: 'app.workspace', label: '说明', view: { kind: 'component', id: 'tip' } }
+  ] }
+  if (op === 20) return { result: snapshot }
+  if (op === 1) {
+    const { catalog } = await host.step({ catalog: snapshot })
+    return { result: catalog.pending ? '请在本机插件中查看待确认更新' : '未提交' }
+  }
+}
+```
+
+**每次提交完整快照，不是增量。** 只允许下列四个数组，格式与对应的静态声明相同。省略一组或传空数组都会撤销该组原有的动态入口，`{}` 申请全部清空，不影响包内自带的入口。宿主把快照与原包合并后重新校验，包括标识、操作编号、权限和平台限制。不能改写原包、引入新代码、添加 `routes`、`requires`、工具替换或其他清单字段，也不能激活原包预留的未知权限。工具、协作能力和界面的可选权限由宿主生成，别在原包中再声明同名权限。
+
+| 数组 | 声明与限制 |
+| --- | --- |
+| `tools` | 同 [`services.tools`](#声明工具)，生成可选权限 `tool:<id>` |
+| `provides` | 同 [`services.provides`](plugin-composition.md#声明服务和事件)，生成 `provide:<id>`，使用方仍须选定提供方 |
+| `modelProviders` | 同 [`services.modelProviders`](#多供应商与响应格式)，原包须声明 `catalog.models: true` 和必需权限 `model.provider`。供应商与请求去向一起确认，不生成单项模型权限 |
+| `ui` | 同顶层 [`ui`](plugin-ui.md)，生成 `ui:<id>`。两种目录都不能添加 `web.script`、共享选项或结构化状态控件 |
+
+**动态模型**可以使用原包预先声明、已获 `network:<id>` 授权的固定 JSON POST 路由。未开启 `live` 时只能这样做。开启 `live` 后也可以让 `route` 为 `$network`：在原包写 `"catalog":{"op":20,"live":true,"models":true}`、`"resources":["network"]`，并把 `model.provider` 和 `network.request` 都列为必需权限。此时可以不预留固定路由。例如快照中的一项是 `{"id":"regional","name":"分区模型","route":"$network","modelsOp":21,"requestOp":22,"eventOp":23}`。`requestOp` 返回[请求描述](#由插件选择模型地址)，实际发送前仍按来源和方法核对联网许可，不自动附加账号或渠道密钥。`network.request` 与固定路由授权不能互换，也没有 `network:$network` 权限。
+
+**动态界面**在旧模式下可复用原包支持的宿主操作按钮，不能定义或引用组件。开启 `live` 后，手动刷新和主动申请都能装配[界面组件](plugin-ui.md#可复用界面组件)，但不能动态添加宿主操作按钮。可引用包内或同一快照中的组件，也可复用原包已声明的外部组件引用和版本范围；跨插件使用仍须另行授权并选择提供方。不能借嵌套、窄屏布局或备用内容绕过限制。上例需同时启用 `ui:tip` 和 `ui:help`。
+
+**核对并应用**：运行中提交后不会自动弹窗。用户从插件列表点「查看待确认更新」，无需再运行插件。每个插件只保留最近一次有效候选（含手动预览），在本进程内保留最多 15 分钟。新候选取代旧候选。主动申请被丢弃、过期、插件修订变化或当前账号失效后均不能再应用。
+
+- 预览列出新增、变更和移除项。未改变的动态入口可保留原授权，新增或定义改变的工具、协作能力和界面需重新勾选。核对模型和组件去向，点「确认更新」才生效。这里不能修改原包权限；缺少路由等授权时先回「管理」调整。
+- 「清除动态能力」使用空目录，点「确认清除」后生效，不调用插件。应用变更会更新安装修订、中断旧请求并清除该插件的长任务和进度，相关服务、协作和对话组合需重新选择。撤销 `catalog.publish`、切换账号、停用、换包或回退会清除动态目录。
 - 在 Agent 中调用 `plugin_capabilities` 可用 `section` 选择 `host`（默认，版本、运行环境、权限、限额、自动化和后台服务）、`ui`（位置、组件、操作、图标和状态）、`active`（本轮可用工具、服务和事件）或 `all`。它是按当前任务权限过滤的只读查询，不能读取账号、凭据、插件代码或配置，也不会授予新权限。
 
 ### 声明工具

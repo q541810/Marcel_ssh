@@ -25,6 +25,14 @@ const DOCS = import.meta.glob(
 
 const STALE_PHRASES: { pattern: RegExp; current: string }[] = [
   {
+    pattern: /插件接口 2\.14\.0\*\*|到 `\^2\.13` 范围都包含 2\.14\.0|"app":"1\.18\.0","api":"2\.14\.0"/,
+    current: '接口 2.15 支持接管内置服务和调用原实现、在运行时申请更新动态目录，以及换包时离线迁移。',
+  },
+  {
+    pattern: /的模型仍要预留固定路由，不能使用 `\$network`|动态注册模型时也须预留固定的 JSON POST 路由|动态模型需要预先声明[^。\n]*和固定的 POST 路由/,
+    current: '未开启 live 的动态模型只用固定路由。开启 live 和 models 后，声明 network 资源和必需的 network.request 也可使用 $network。',
+  },
+  {
     pattern: /插件接口 2\.13\.0\*\*|到 `\^2\.12` 范围都包含 2\.13\.0/,
     current: '接口 2.14 支持环绕调用、在受限环境执行外部模块和按需申请网络。',
   },
@@ -263,6 +271,16 @@ describe('文档不过时：已知过期措辞不得再出现在描述当前事�
     const api = Object.values(sources)[0]?.match(/pub const API_VERSION: &str = "([^"]+)"/)?.[1];
     expect(api).toBeDefined();
     expect(DOCS['/docs/plugin-api.md'].match(/插件接口 (\d+\.\d+\.\d+)/)?.[1]).toBe(api);
+  });
+
+  it('插件接口文档列出 Marcel 当前通过普通协作开放的内置服务', () => {
+    const sources = import.meta.glob('/src-tauri/src/plugins/native.rs', {
+      query: '?raw', import: 'default', eager: true,
+    }) as Record<string, string>;
+    const contracts = Object.values(sources)[0]?.matchAll(/\bid:\s*"(marcel\.[^"]+)"/g);
+    const ids = Array.from(contracts ?? [], ([, id]) => id);
+    expect(ids.length).toBeGreaterThan(0);
+    for (const id of ids) expect(DOCS['/docs/plugin-api.md']).toContain(id);
   });
 
   it('至少读到了 docs 与 README（glob 没坏）', () => {

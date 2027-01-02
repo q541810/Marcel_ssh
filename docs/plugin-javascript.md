@@ -76,6 +76,69 @@ export async function run(op, input, host) {
 - 内层代码默认拿不到外层的 `host` 和授权。需要查数据时，给它一个用途明确的回调，只交付所需字段；不要把整个 `host.step`、登录信息或未核对的请求直接转交。回调由外层执行，仍受外层插件的权限约束。
 - 脚本来自哪里、启用哪个版本、何时更新，都由外层插件决定。Marcel 不会把它另装成一个独立插件，也不会替它安装依赖或自动热重载。要在插件间单独授权和选择实现，请用[插件协作](plugin-composition.md#声明服务和事件)。
 
+## 运行时提议更新动态能力
+
+下面的离线示例用一次手动操作提议两项普通[协作服务](plugin-composition.md#调用服务)：新对话优先选支持图片的模型，保存时先问 Marcel 原本会怎么做，遇到冲突则取消本次保存。两项可以分别授权和选用。无需 `js.compat` 或 `js.external`。
+
+把这段并入一个新的 [JavaScript 插件清单](plugin-api.md#清单示例)，补齐标识、名称、版本、平台、`bufferBytes` 和[脚本摘要](#打包与摘要)。`requires` 用来调用原实现；两项 `provides` 由脚本动态提交，不要在清单里再声明同名提供项或预留它们的权限。
+
+```json
+{
+  "api": "^2.15",
+  "runtime": "javascript",
+  "permissions": {
+    "required": ["require:marcel.editor.save"],
+    "optional": ["catalog.publish"]
+  },
+  "actions": [
+    {"id":"offer","name":"提议两项服务","op":1},
+    {"id":"remove","name":"提议移除服务","op":2}
+  ],
+  "services": {
+    "catalog": {"op":3,"live":true},
+    "requires": [{"id":"marcel.editor.save","name":"原始保存规则","version":"^1"}]
+  }
+}
+```
+
+`plugin.js`：
+
+```js
+const offers = {
+  provides: [
+    { id: "marcel.conversation.model", name: "优先图片模型", version: "1.0.0", op: 4 },
+    { id: "marcel.editor.save", name: "冲突时取消保存", version: "1.0.0", op: 5 }
+  ]
+}
+
+export async function run(op, raw, host) {
+  const msg = JSON.parse(raw)
+  if (op === 1 || op === 2) {
+    if (!msg.grants.includes("catalog.publish")) return { result: "请先允许更新动态能力" }
+    const { catalog } = await host.step({ catalog: op === 1 ? offers : {} })
+    if (catalog.pending) return { result: "请到本机插件查看待确认更新" }
+  }
+  if (op === 3) return { result: offers }
+  if (op === 4) {
+    const index = msg.input.arguments.candidates.findIndex(item => item.vision)
+    return { result: { candidate: index < 0 ? 0 : index } }
+  }
+  if (op === 5) {
+    const { id, arguments: input } = msg.input
+    const { response } = await host.step({ call: { id, input } })
+    return { result: response.result.action === "conflict" ? { action: "cancel" } : response.result }
+  }
+  throw new Error("未知操作")
+}
+```
+
+1. 安装时允许「更新动态能力」。在插件自己的「插件协作」中给必需的「原始保存规则」选择「Marcel 内置实现」并确认。这个 `call` 只计算原规则，不会写文件，也不会绕回提供同名服务的插件。
+2. 在「试运行」选「提议两项服务」，点「运行」。`host.step` 返回 `{"catalog":{"pending":true}}` 只表示候选已登记，原操作可以继续。回到卡片点「查看待确认更新」，勾选要提供的服务，点「确认更新」。点「丢弃更新」则仍用旧列表。另一个入口「管理」里的「刷新能力」才会运行 `op: 3`，本例每次手动刷新都返回两项服务。
+3. 更新后重新接好「原始保存规则」，再到「Marcel · 插件协作」分别选择本插件。[在电脑或手机上试用](plugin-development.md#让插件为新对话选模型或检查保存)。候选序号从 0 开始，0 是首选；编辑器收到 `cancel` 时保留草稿。
+4. 再试运行「提议移除服务」。`{ catalog: {} }` 提议清空**整份动态目录**，不是撤回一条待审消息。只有确认更新才会移除。要继续新建对话或保存，请在对应项目恢复内置服务或另选插件。
+
+`catalog.live` 只允许提交本插件自己的[动态入口](plugin-api.md#动态注册与发现)。每次都要列出希望保留的所有动态项；新候选会取代旧候选。若已选账号失效、账号切换、重载或预览过期，请核对账号和授权后重新发起，不要把 `pending` 当成批准通知。
+
 ## 通过授权路由请求
 
 地址固定时使用下面的 `fetch`。要自己处理登录或在运行时选择地址，用 [`host.step({ network: … })`](plugin-api.md#按需申请联网) 单独申请；`code.execute` 不包含联网权，`network.request` 也不会把 `fetch` 变成任意网址访问接口。
@@ -154,6 +217,51 @@ if (host.fs && await host.fs.exists("cache/title.txt")) {
 - 用 `cache/title.txt` 这样的相对路径，路径是存储键，无需创建目录。禁止系统绝对路径、盘符、反斜杠和越出根目录。不能通过这些函数读取手机相册、电脑文件或 SSH 主机。
 - `readFile` 不填编码时返回 `Buffer`。文件不存在时错误码为 `ENOENT`。删除不存在的缓存可用 `await host.fs.rm(name, { force: true })`。
 - 文件由 `js.fs:` 前缀的键和 Base64 编码的值保存。不要在普通存储中占用该前缀。数据会占用插件原有的 4 MiB 共享额度，单步编码后还要放得下 `bufferBytes`。每次读取和写入各占一步，常规删除需要先查再删。普通存储不适合保存密钥。清理与更新规则见[多步操作](plugin-api.md#多步操作)。
+
+## 换包时迁移普通数据
+
+假设 1.x 包用普通 `storage` 在未选账号时保存了 `memo`，并有文本设置 `title`。现在要在同一插件的 2.0.0 包里改成 `note` 和 `caption`。以下是**另一个示例**，把这些字段并入新版清单，保留旧插件标识。`from` 匹配旧插件版本，不是 `api` 版本。新包必须把 `storage.local` 列为必需权限，旧包也须已获准使用它。
+
+```json
+{
+  "version": "2.0.0",
+  "api": "^2.15",
+  "runtime": "javascript",
+  "permissions": {"required":["storage.local"],"optional":[]},
+  "actions": [{"id":"read","name":"查看便签","op":1}],
+  "services": {
+    "migration": {"from":"^1","op":7,"keys":["memo"],"settings":["title"]},
+    "settings": [{"id":"caption","label":"标题","kind":"text","default":"便签"}]
+  }
+}
+```
+
+只有用户[单独确认迁移并替换](plugin-development.md#换包时迁移旧版数据)后，宿主才在新包的一次性离线实例里调用 `run(7, raw, host)`。`raw` 是下面这样的 JSON 字符串，**不包在 `input` 里**。只包含点名且存在的旧全局文本和普通设置，缺项省略。不会收到账号数据、凭据、原授权、结构化状态或长任务进度。
+
+```json
+{"from":"1.2.3","to":"2.0.0","values":{"memo":"周三开会"},"settings":{"title":"工作"}}
+```
+
+```js
+export async function run(op, raw, host) {
+  const msg = JSON.parse(raw)
+  if (op === 7) {
+    const values = {}, settings = {}
+    if (typeof msg.values.memo === "string") values.note = msg.values.memo
+    if (typeof msg.settings.title === "string") settings.caption = msg.settings.title
+    return { values, settings }
+  }
+  if (op === 1) {
+    const { storage } = await host.step({ storage: { op: "get", key: "note" } })
+    return { result: msg.settings.caption + "：" + (storage.value ?? "暂无内容") }
+  }
+  throw new Error("未知操作")
+}
+```
+
+迁移直接返回 `{"values":{"note":"周三开会"},"settings":{"caption":"工作"}}`，**不要套 `result`，也不能调用 `host.step`**。`values` 只能写字符串，`settings` 按新包声明校验，缺项使用新默认值。成功后试运行「查看便签」，应看到「工作：周三开会」。不迁移且新包没有旧数据时则显示「便签：暂无内容」。
+
+迁移抛错、格式不符、超出新包的 `bufferBytes` 或存储额度，都不会替换旧包。请修正脚本、缩小要迁移的范围或调整缓冲区，重新打包后再核对。目标包已有本机数据时不能用迁移覆盖它，可不迁移直接替换。回退使用旧包自己的数据，不反向执行迁移。
 
 ## 兼容接口速查
 
