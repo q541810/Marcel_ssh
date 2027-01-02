@@ -24,6 +24,7 @@
 | [Rust 清单统计](tally-rust/lib.rs) | 工作台、试运行 | 订阅清单事件，只在本机存储次数和项数 |
 | [Rust 换行检查](file-audit-rust/lib.rs) | 试运行、Agent 工具 | 将样本文本或手选文件交给选定的报告服务 |
 | [Go 换行报告服务](line-endings-go/main.go) | 插件协作 | 检查文件开头的换行格式，生成 TXT 报告 |
+| [JavaScript · Magpie 兼容示例](magpie-js/main.js) | 本机插件、模型渠道 | 构建和校验无需联网；向供应商发请求需另行授权，可能计费 |
 
 ## 构建
 
@@ -37,6 +38,18 @@
 python examples/plugins/build.py timestamp-ui --test
 python examples/plugins/build.py quick-note-ui --test
 ```
+
+**JavaScript · Magpie 兼容示例**
+
+```sh
+python examples/plugins/build.py magpie-js --test
+```
+
+只需 Python。把 `scratch/plugins/packages/magpie-js.marcel-plugin` 通过「设置 → 工具与扩展 → 本机插件 → 导入插件」安装到设备。核对[清单](magpie-js/manifest.json)中的标识 `example.magpie` 和权限。所用能力从接口 2.16 起提供，建议用 2.17 或更新的宿主：旧版可能把动态分配的[操作编号](../../docs/plugin-api.md#javascript-模块)传成负数，导致获取模型或对话失败。
+
+接下来按[供应商接入步骤](#用-magpie-风格的供应商脚本接入模型)导入可信的单文件脚本。示例只支持部分钩子，不安装 npm 依赖。设备上不需要另装 Node.js 或 Bun。
+
+脚本把 [main.js](magpie-js/main.js) 原样写成 ZIP 根目录的 `plugin.js`，按其原始字节计算 SHA-256，填入包内的 `manifest.json`，不改动源清单。`--test` 只检查包内文件名和内容，不执行 JavaScript，也不验证供应商能否登录或调用模型。
 
 **Go 1.24 及以上**
 
@@ -69,9 +82,24 @@ python examples/plugins/build.py file-audit-rust --test
 
 `memory-rust`、`transfer-rust`、`mode-rust` 直接用 rustc 编译。其余 Rust 示例都使用 Cargo 和各自的 Cargo.lock 构建，首次构建可能需要下载 `serde_json` 等依赖。运行插件时无需安装 Rust。离线示例无需外部服务。
 
-两个工具链都已安装时，运行 `python examples/plugins/build.py --test` 即可构建全部示例。`--test` 会运行对应的本机单元测试，单文件界面只校验打包结果。若系统使用 `python3` 命令，请相应替换。
+两个工具链都已安装时，运行 `python examples/plugins/build.py --test` 即可构建全部示例。`--test` 会运行 Go 和 Rust 的本机单元测试，纯界面和 JavaScript 示例只校验打包结果。若系统使用 `python3` 命令，请相应替换。
 
 `model-go` 和 `memory-rust` 输出到 `scratch/v2-p1/samples/`，`provider-go` 输出到 `scratch/v2-p2/`，`accounts-go` 和 `notebook-rust` 输出到 `scratch/v2-p3/`。`studio-rust`、`image-service-rust`、`persistent-memory-rust` 和 `automation-go` 输出到 `scratch/v2-p4/`。把需要的 `.marcel-plugin` 文件复制到手机即可。若文件选择器只显示 ZIP，可以将后缀改成 `.zip`，无需解压。
+
+## 用 Magpie 风格的供应商脚本接入模型
+
+[构建并安装](#构建)后，打开「插件工作台 → Magpie 供应商」。这是一个普通 Marcel 插件；每个别名对应一份供应商源码和一个本机账号，手机与电脑分别绑定，不需要电脑中转。
+
+1. 只想看流程时，点「导入 Acme 示例」即可核对虚构地址。它不是可用服务，不要填真实密钥，不要向它发送对话。使用自己的服务时，填写账号别名，粘贴不含密钥的、已审阅的单文件 JavaScript，点「导入并检查」。
+2. 核对供应商和完整 API 基地址后，在这张表单中填写 API Key，点「保存密钥并申请启用」。保存不代表服务已验证密钥。**这是插件表单，不是系统密码框**，外层插件能读到明文并通过 `credentials.local` 保存到本机密钥链。不要在「试运行」、普通设置或源码中填密钥。内层脚本只收到替身值，但能读写模型请求内容，请只用可信源码。
+3. 在「本机插件」选择「查看待确认更新」，核对后点「确认更新」。再到「设置 → 模型」添加「本机插件」渠道，选对应别名，获取模型列表。获取列表、查询用量和发起对话需要网络授权；发起对话会把消息发送到所选服务，可能计费。只导入、没有登录并确认目录时，不会提供新渠道。
+4. 点「管理账号」可重新登录或「停用并移除密钥」。重新导入同名账号会删除原密钥，即使是相同源码也要重新绑定。换源后重新选择新渠道。停用后还要确认目录更新，才能移除设置里列出的旧渠道。丢弃了申请，可在「管理」中用「刷新能力」重新核对；要中止已交给宿主的请求，撤销网络授权或停用外层插件。
+
+**兼容范围**：参考 [Magpie 的 Acme 示例](https://usemagpie.ai/docs/zh/plugins)，支持单一具名工厂、默认工厂或默认 `{server}`，使用 `config`、`auth.provider`、简单的 `api` 登录、`auth.loader` 和可选的 `provider.models`、`auth.usage`。没有动态列表钩子时取配置中的静态模型。可在 `loader` 设基地址、请求头或提供单次转发的 `fetch`；支持同一基地址的 `GET /models`、`GET /usage` 和 `POST /chat/completions`。后者由宿主发送一次，直接解析 OpenAI 兼容的 SSE。不支持 OAuth、依赖安装、额外登录提示、自定义签名、任意路径或改写响应流。内层模块只共享外层已获准的能力，不拥有单独的 Marcel 身份。
+
+不支持逐模型换地址或协议、完整断网回退和账号故障切换。获取列表时会过滤不支持的模型；手动填写模型 ID 时，只能核对脚本的静态声明，不能把动态列表当作访问控制。GET 和 POST 分别审批；同一来源和方法的会话许可可能被多个别名共用。脚本能接触完整对话和授权查询的结果，请核对来源。详见[运行插件自己管理的代码](../../docs/plugin-javascript.md#运行插件自己管理的代码)。
+
+**离线验收**：`node --experimental-vm-modules --test examples/plugins/magpie-js/main.test.mjs` 运行模拟宿主的脚本测试；在 `src-tauri` 下运行 `cargo test --offline --locked --lib -- plugins::tests::magpie_example --test-threads=1`，在支持的平台用实际 QuickJS 宿主和模拟网络、测试密钥链完成安装、目录确认、请求与撤权检查。两者都不需要真实账号。
 
 ## 在消息下随手记
 
@@ -254,8 +282,9 @@ python examples/plugins/build.py image-service-rust --test --endpoint https://ex
 
 ## 修改示例
 
-- 修改 `manifest.in.json` 中的插件标识、版本、操作或平台列表。单文件界面直接修改 `manifest.json`，重新压缩即可。只支持手机时，可将 `platforms` 改为 `["android"]`，并去掉不再适用的入口和权限。分发自己的插件请使用独立的标识。
-- 修改代码时保持操作编号和缓冲区字节数与清单一致。每次运行都从同一缓冲区读取输入、写回结果，返回 UTF-8 字节长度。负数表示调用失败。
+- 在 WASM 示例的 `manifest.in.json` 或纯界面、JavaScript 示例的 `manifest.json` 中修改插件标识、版本、操作或平台列表。只支持手机时，可将 `platforms` 改为 `["android"]`，并去掉不再适用的入口和权限。分发自己的插件请使用独立的标识。
+- 纯界面示例只需重新压缩清单。JavaScript 示例修改后请重新运行构建脚本；它只收录一个 `main.js`，不扫描其他脚本。需要多个 ES 模块时，按[打包与摘要](../../docs/plugin-javascript.md#打包与摘要)组织文件和计算摘要。
+- 修改 WASM 代码时保持操作编号和缓冲区字节数与清单一致。每次运行都从同一缓冲区读取输入、写回结果，返回 UTF-8 字节长度。负数表示调用失败。
 - 对带有 WASM 的示例重新运行脚本。脚本把实际模块的 SHA-256 写入清单，再把 `manifest.json` 和 `plugin.wasm` 放到 ZIP 根目录。摘要用于检查内容是否一致，不证明发布者身份。
 
 详见 [插件接口](../../docs/plugin-api.md) 和 [开发说明](../../docs/plugin-development.md)。

@@ -1,0 +1,41 @@
+{
+  "formatVersion": 1,
+  "id": "example.magpie",
+  "name": "Magpie 供应商",
+  "version": "1.0.0",
+  "description": "导入可信的单文件 Magpie 供应商，以 API Key 连接 OpenAI 兼容的流式对话服务。仅支持部分钩子，不安装 npm 依赖。",
+  "api": "^2.16",
+  "runtime": "javascript",
+  "runtimeFeatures": ["js.compat", "js.external"],
+  "platforms": ["windows", "android"],
+  "permissions": {
+    "required": ["ui:manage", "code.execute", "storage.local", "credentials.local", "network.request", "catalog.publish", "model.provider"],
+    "optional": []
+  },
+  "services": {
+    "resources": ["credentials", "network"],
+    "catalog": { "op": 20, "live": true, "models": true }
+  },
+  "actions": [
+    { "id": "install", "name": "导入或更新单文件模块", "op": 1 },
+    { "id": "demo", "name": "导入虚构的 Acme 示例", "op": 2 },
+    { "id": "inspect", "name": "检查账号和目标地址", "op": 3 },
+    { "id": "login", "name": "绑定 API Key（请从工作台操作）", "op": 4 },
+    { "id": "usage", "name": "查询用量", "op": 5 },
+    { "id": "disable", "name": "停用并移除密钥", "op": 6 },
+    { "id": "list", "name": "列出本机模块", "op": 7 }
+  ],
+  "ui": [{
+    "id": "manage",
+    "label": "Magpie 供应商",
+    "slot": "app.workspace",
+    "presentation": "dialog",
+    "web": {
+      "actions": ["install", "demo", "inspect", "login", "usage", "disable", "list"],
+      "html": "<main><header><h2>本机账号</h2><button data-action='list' data-input=''>查看全部</button></header><label>账号别名<input name='account' value='acme'></label><p>每个别名独立保存一份源码和密钥。输入已有别名可检查目标、登录或停用。</p><nav><button class='primary' data-action='inspect' data-input='{{values.account}}'>管理账号</button><button data-action='usage' data-input='{{values.account}}'>查询用量</button></nav><output></output><section><h2>导入模块</h2><p>只粘贴已核对、不含密钥的单文件 JavaScript。模块会接触完整对话。仅支持 API Key、OpenAI 兼容的流式对话和简单转发。</p><label>模块源码<textarea name='source'></textarea></label><p>导入会替换同名账号的模块并删除旧密钥。Acme 是虚构服务，只用于模拟测试。</p><nav><button class='primary' data-action='install'>导入并检查</button><button data-action='demo' data-input='{{values.account}}'>导入 Acme 示例</button></nav></section></main>",
+      "css": "*{box-sizing:border-box}body{margin:0;color:var(--color-fg);font:var(--text-body,14px)/1.55 var(--font-sans,system-ui)}main{max-width:42rem;margin:auto;padding:12px}header,nav{display:flex;align-items:center;gap:8px;flex-wrap:wrap}header{justify-content:space-between}h2{font-size:1.1rem;margin:0}p{color:var(--color-fg-secondary);margin:10px 0;overflow-wrap:anywhere}label{display:block;font-weight:600;margin:12px 0}input,textarea,button{color:inherit;background:var(--color-field);border:1px solid var(--color-field-edge);border-radius:9px;font:inherit;padding:9px 12px;min-height:44px}input,textarea{width:100%;margin-top:6px;font-weight:400}textarea{min-height:9rem;font-family:monospace;resize:vertical}button{cursor:pointer;font-weight:500;background:var(--color-fill)}button.primary{background:var(--color-indigo-500,#4f46e5);color:white;border-color:transparent}button:active{opacity:.72}button[aria-disabled=true]{opacity:.6;cursor:progress}button:focus-visible,input:focus,textarea:focus{outline:2px solid var(--color-indigo-500,#4f46e5);outline-offset:2px}section{border-top:1px solid var(--color-field-edge);margin-top:18px;padding-top:18px}output:not(:empty){display:block;margin:12px 0;padding:12px;background:var(--color-fill-soft);border-radius:9px;white-space:pre-wrap;overflow-wrap:anywhere}code{overflow-wrap:anywhere}input.key{color:transparent;caret-color:var(--color-fg)}@supports(-webkit-text-security:disc){input.key{color:inherit;-webkit-text-security:disc}}",
+      "script": "function render({html,event,output}){if(event==='cancel')return html.replace('<output></output>',''); if(event!=='result'||!output.startsWith('{'))return html;const r=JSON.parse(output);const esc=s=>String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/\"/g,'&quot;');const a=esc(r.account),v=esc(r.revision);return `<main><h2>${a} · ${esc(r.provider)}</h2><p>${r.enabled?'已绑定，重新登录会替换当前密钥。':'未登录。请先核对将接收密钥和对话的服务地址。'}</p><code>${esc(r.base)}</code><p>密钥经此插件表单提交给本机密钥链，不要填入源码、设置或试运行输入。Acme 只能用虚构值。</p><input hidden name=account value=\"${a}\"><input hidden name=revision value=\"${v}\"><label>API Key<input class=key name=key></label><nav><button class=primary data-action=login>保存密钥并申请启用</button><button data-event=cancel>返回</button></nav>${r.enabled?`<section><button data-action=disable data-input=\"${a}:${v}\">停用并移除密钥</button></section>`:''}</main>`}"
+    }
+  }],
+  "bufferBytes": 1048576
+}

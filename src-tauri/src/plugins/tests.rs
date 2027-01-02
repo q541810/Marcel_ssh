@@ -8,6 +8,8 @@ mod composition_examples;
 mod exchange_sessions;
 mod extension_examples;
 mod extension_sessions;
+#[cfg(any(target_os = "windows", target_os = "android"))]
+mod magpie_example;
 mod model_sessions;
 mod resources216;
 mod service_sessions;

@@ -2,6 +2,7 @@
 
 import argparse
 import hashlib
+from io import BytesIO
 import ipaddress
 import json
 import os
@@ -18,6 +19,8 @@ SCRATCH = ROOT.parents[1] / "scratch"
 OUT = SCRATCH / "v2-p1" / "samples"
 UI_PACKAGES = SCRATCH / "v2-p5" / "packages"
 EXCHANGE_PACKAGES = SCRATCH / "v2-p6" / "packages"
+JS_PACKAGES = SCRATCH / "plugins" / "packages"
+MAX_PACKAGE_BYTES = 16 * 1024 * 1024
 
 
 def build_go(source, target, test, model=None):
@@ -63,21 +66,32 @@ def build_cargo(source, target, test):
     copyfile(artifacts / "wasm32-wasip1" / "release" / (source.name.replace("-", "_") + ".wasm"), target)
 
 
-def write_archive(metadata, output, wasm=None):
-    if len(metadata) > 64 * 1024:
+def write_archive(files, output, test=False):
+    if len(files["manifest.json"]) > 64 * 1024:
         raise ValueError("清单超过 64 KiB，请精简声明或页面资源")
     # 固定 ZIP 时间戳，同一组输入重复打包不会仅因构建时间不同而改变摘要。
-    with ZipFile(output, "w") as archive:
-        archive.writestr(ZipInfo("manifest.json"), metadata, compress_type=ZIP_DEFLATED)
-        if wasm is not None:
-            archive.writestr(ZipInfo("plugin.wasm"), wasm, compress_type=ZIP_DEFLATED)
+    data = BytesIO()
+    with ZipFile(data, "w") as archive:
+        for name, content in files.items():
+            archive.writestr(ZipInfo(name), content, compress_type=ZIP_DEFLATED)
+    if data.tell() > MAX_PACKAGE_BYTES:
+        raise ValueError("插件包超过 16 MiB")
+    output.write_bytes(data.getvalue())
+    if test:
+        with ZipFile(output) as archive:
+            if archive.namelist() != list(files) or any(
+                archive.read(name) != content for name, content in files.items()
+            ):
+                raise ValueError("插件包的文件列表或内容与打包输入不一致")
     print(output)
 
 
-def package(manifest, wasm, output):
-    manifest = dict(manifest, moduleSha256=hashlib.sha256(wasm).hexdigest())
+def package(manifest, module, output, entry="plugin.wasm", test=False):
+    if len(module) > MAX_PACKAGE_BYTES:
+        raise ValueError("插件模块超过 16 MiB")
+    manifest = dict(manifest, moduleSha256=hashlib.sha256(module).hexdigest())
     metadata = json.dumps(manifest, ensure_ascii=False, indent=2).encode("utf-8")
-    write_archive(metadata, output, wasm)
+    write_archive({"manifest.json": metadata, entry: module}, output, test)
 
 
 def package_ui(source, output, test):
@@ -85,11 +99,18 @@ def package_ui(source, output, test):
     metadata = (source / "manifest.json").read_bytes()
     if json.loads(metadata.decode("utf-8")).get("runtime") != "ui":
         raise ValueError("单文件示例需要声明 runtime 为 ui")
-    write_archive(metadata, output)
-    if test:
-        with ZipFile(output) as archive:
-            if archive.namelist() != ["manifest.json"] or archive.read("manifest.json") != metadata:
-                raise ValueError("纯界面包应只包含未改动的 manifest.json")
+    write_archive({"manifest.json": metadata}, output, test)
+
+
+def package_js(source, output, test):
+    manifest = json.loads((source / "manifest.json").read_text(encoding="utf-8"))
+    if manifest.get("runtime") != "javascript":
+        raise ValueError("JavaScript 示例需要声明 runtime 为 javascript")
+    # 只收录入口，不扫描测试或外部脚本。校验编码时保留原始换行和摘要字节。
+    code = (source / "main.js").read_bytes()
+    if not code or "\0" in code.decode("utf-8"):
+        raise ValueError("main.js 须为非空且不含空字节的 UTF-8 源码")
+    package(manifest, code, output, entry="plugin.js", test=test)
 
 
 def endpoint(value):
@@ -122,18 +143,19 @@ if __name__ == "__main__":
         "transfer-rust": (build_rust, UI_PACKAGES),
         "mode-rust": (build_rust, UI_PACKAGES),
         "text-meter-go": (build_go, UI_PACKAGES),
-        "timestamp-ui": (None, UI_PACKAGES),
-        "quick-note-ui": (None, EXCHANGE_PACKAGES),
+        "timestamp-ui": (package_ui, UI_PACKAGES),
+        "quick-note-ui": (package_ui, EXCHANGE_PACKAGES),
         "checklist-rust": (build_cargo, EXCHANGE_PACKAGES),
         "lines-rust": (build_cargo, EXCHANGE_PACKAGES),
         "unique-go": (build_go, EXCHANGE_PACKAGES),
         "tally-rust": (build_cargo, EXCHANGE_PACKAGES),
         "file-audit-rust": (build_cargo, EXCHANGE_PACKAGES),
         "line-endings-go": (build_go, EXCHANGE_PACKAGES),
+        "magpie-js": (package_js, JS_PACKAGES),
     }
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("example", choices=builders, nargs="?")
-    parser.add_argument("--test", action="store_true", help="运行本机单元测试或校验单文件包")
+    parser.add_argument("--test", action="store_true", help="运行 Go/Rust 本机单元测试，或仅校验界面和 JavaScript 包内容")
     parser.add_argument("--endpoint", type=endpoint, help="完整的对话请求地址（provider-go）或图片生成地址（image-service-rust）")
     parser.add_argument("--auth", choices=["bearer", "none"], help="provider-go 的鉴权方式")
     parser.add_argument("--model", help="provider-go 列出的模型或 image-service-rust 的默认图片模型")
@@ -153,8 +175,8 @@ if __name__ == "__main__":
         output.mkdir(parents=True, exist_ok=True)
         stem = name + ("-custom" if custom else "")
         archive = output / f"{stem}.marcel-plugin"
-        if build is None:
-            package_ui(directory, archive, args.test)
+        if build in (package_ui, package_js):
+            build(directory, archive, args.test)
             continue
         # 组合示例可以把整个 packages 目录复制到手机，编译产物单独保存。
         build_dir = output.parent / "build" if output == EXCHANGE_PACKAGES else output
