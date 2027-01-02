@@ -19,7 +19,7 @@ type Drag = {
 const indexOf = (id: MobileTabId) => MOBILE_TABS.findIndex((tab) => tab.id === id);
 
 // 触摸只改变镜片和图标。原来的导航仍负责显示页面、记住滚动位置和处理返回。
-export function useGlassTabs(active: MobileTabId, change: Change) {
+export function useGlassTabs(active: MobileTabId, change: Change, visible: boolean) {
   const ref = useRef<HTMLElement>(null);
   const state = useRef({ active, change });
   const view = useRef<ReturnType<typeof mountGlass>>();
@@ -28,7 +28,8 @@ export function useGlassTabs(active: MobileTabId, change: Change) {
     view.current?.select(indexOf(active));
   }, [active, change]);
   useLayoutEffect(() => {
-    if (!ref.current) return;
+    // 布局省略原生页签时，portal 离开文档但组件仍在，不能保留上一次拖动。
+    if (!visible || !ref.current) return;
     const glass = mountGlass(ref.current, indexOf(state.current.active), (id) =>
       state.current.change(id),
     );
@@ -37,7 +38,7 @@ export function useGlassTabs(active: MobileTabId, change: Change) {
       glass.dispose();
       view.current = undefined;
     };
-  }, []);
+  }, [visible]);
   return ref;
 }
 

@@ -1,0 +1,65 @@
+/* 布局槽沿用原导航的第一组。只有启用了布局，才为恢复按钮和内层滚动分配空间。 */
+html[data-marcel-platform='desktop'] .mono-rail-wrap {
+  & > nav > div[data-plugin-layout='app.navigation'] {
+    max-height: 45vh;
+    overflow: hidden;
+
+    & > [data-plugin-layout-toggle] {
+      height: auto;
+      min-height: 46px;
+      gap: 2px;
+      font-size: 10px;
+      line-height: 1.2;
+
+      & > span {
+        max-width: 100%;
+        overflow-wrap: anywhere;
+      }
+    }
+    & .desktop-navigation-items {
+      display: flex;
+      flex: none;
+      flex-direction: column;
+      gap: 5px;
+    }
+    /* 工作台还可能追加很多侧栏入口，不能让它们把恢复按钮一起卷走。 */
+    & + div {
+      flex-shrink: 1;
+      min-height: 0;
+      overflow-y: auto;
+      overscroll-behavior: contain;
+      scrollbar-width: none;
+    }
+  }
+  &[data-expanded='false'] > nav > [data-plugin-layout='app.navigation'] {
+    & > [data-plugin-layout-toggle] > bdi {
+      display: none;
+    }
+    /* 窄栏只够一个按钮，仅将包含原生导航的横排改为纵排。 */
+    & :has(.desktop-navigation-items) {
+      flex-direction: column;
+    }
+  }
+  &[data-expanded='true'] > nav > div[data-plugin-layout='app.navigation']:first-child {
+    /* 展开时导航本身上限为 45vh，留出工作台、帮助、传输和设置四行。 */
+    max-height: 16vh;
+    flex-direction: column;
+    overflow: hidden;
+
+    & > [data-plugin-layout-toggle] {
+      flex: none;
+      flex-direction: row;
+      width: 100%;
+      min-height: 32px;
+      gap: 5px;
+      font-size: var(--text-caption);
+    }
+    & .desktop-navigation-items {
+      /* 横排只占用同排插件内容以外的剩余宽度。 */
+      flex-grow: 1;
+      flex-direction: row;
+      overflow-x: auto;
+      scrollbar-width: none;
+    }
+  }
+}

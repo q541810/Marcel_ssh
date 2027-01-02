@@ -1,9 +1,15 @@
+import { useContext, useLayoutEffect, useState, type ReactNode } from 'react';
+import { PluginLayoutSlot } from '@/components/plugins/PluginSlot';
+import { usePluginEntries } from '@/components/plugins/pluginUiRuntime';
+import { stopPluginNavigationKey } from '@/components/plugins/usePluginWorkbench';
+import { MobileSurfaceVisible } from './ui/MobileSurfaceVisible';
 import { useGlassTabs } from './useGlassTabs';
+import './MobileNavigation.css';
 import { GlassLens } from './GlassLens';
 import { registerTransferTarget } from '@/stores/transferFlyAnimation';
 import { useTransferStore, selectBadgeCount, selectUnreadErrorCount } from '@/stores/transferStore';
 import { Bot, Folder, Settings, Terminal } from 'lucide-react';
-import { MOBILE_TABS, type MobileTabId } from '@/lib/mobileTabs';
+import { MOBILE_TABS, requestMobileTab, type MobileTabId } from '@/lib/mobileTabs';
 import { useTaskStore } from '@/stores/taskStore';
 import { useSyncStore } from '@/stores/syncStore';
 import { needsAttention } from '@/lib/syncModel';
@@ -23,11 +29,39 @@ interface MobileTabBarProps {
   onTabChange: (tab: MobileTabId) => void;
 }
 
-export default function MobileTabBar({
-  activeTab,
-  onTabChange,
-}: MobileTabBarProps) {
-  const nav = useGlassTabs(activeTab, onTabChange);
+export default function MobileTabBar({ navigationJump, ...props }: MobileTabBarProps & { navigationJump: number }) {
+  const entries = usePluginEntries('app.navigation');
+  const tabs = <NativeTabs {...props} />;
+  if (!entries.length) return tabs;
+  return (
+    <NavigationLayout jump={navigationJump} settings={props.activeTab === 'settings'}>
+      {tabs}
+    </NavigationLayout>
+  );
+}
+
+function NavigationLayout({ jump, settings, children }: { jump: number; settings: boolean; children: ReactNode }) {
+  // 跳转只发给当时的布局；保留了原生页签的插件不应把这次恢复请求留给下个修订。
+  const [consumedJump, setConsumedJump] = useState(jump);
+  useLayoutEffect(() => setConsumedJump(jump), [jump]);
+  return (
+    <PluginLayoutSlot name="app.navigation" disabled={settings} revealOriginal={jump !== consumedJump} revealPart="content"
+      className="mobile-navigation-layout" bodyClassName="mobile-navigation-body overflow-auto overscroll-contain"
+      afterCustom={() => (
+        <button type="button" aria-label="打开设置" title="设置" data-plugin-ui-inline
+          onKeyDown={stopPluginNavigationKey} onClick={() => requestMobileTab('settings')}
+          className="hit-area pressable focus-ring col-start-2 row-start-1 flex h-8 w-8 items-center justify-center rounded-lg bg-surface text-fg-secondary active:bg-fill">
+          <Settings aria-hidden size={18} />
+        </button>
+      )}>
+      {children}
+    </PluginLayoutSlot>
+  );
+}
+
+function NativeTabs({ activeTab, onTabChange }: MobileTabBarProps) {
+  const visible = useContext(MobileSurfaceVisible);
+  const nav = useGlassTabs(activeTab, onTabChange, visible);
   const pending = useTransferStore(selectBadgeCount);
   const errors = useTransferStore(selectUnreadErrorCount);
   const tasks = useTaskStore((s) => s.tasks);
@@ -74,7 +108,7 @@ export default function MobileTabBar({
             }`}
             aria-current={active ? 'page' : undefined}
           >
-            <div className="relative" ref={tab.id === 'files' ? registerTransferTarget : undefined}>
+            <div className="relative" ref={tab.id === 'files' && visible ? registerTransferTarget : undefined}>
               {tab.id === 'files' && (pending > 0 || errors > 0) && (
                 <span
                   className={`absolute -right-3 -top-1.5 min-w-3.5 rounded-full px-1 text-center text-caption font-semibold tabular-nums text-white ${errors ? 'bg-red-500' : 'bg-indigo-500'}`}

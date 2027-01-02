@@ -63,6 +63,13 @@ export default function MobileApp() {
   useEffect(watchLinux, []);
   const [activeTab, setActiveTab] = useState<MobileTabId>(DEFAULT_MOBILE_TAB);
   const { reveal, showHost } = useHostWorkspace();
+  // 主区和导航可以被不同插件独立替换。同页再次跳转也要能找回被省略的页签。
+  const [navigationJump, setNavigationJump] = useState(0);
+  const openHostTab = useCallback((tab: MobileTabId) => {
+    showHost(tab !== 'settings');
+    setActiveTab(tab);
+    if (tab !== 'settings') setNavigationJump((sequence) => sequence + 1);
+  }, [showHost]);
   // Dismissed-this-session guard so finishing onboarding hides it immediately
   // even before the settings write lands.
   const [onboardingDone, setOnboardingDone] = useState(false);
@@ -90,6 +97,11 @@ export default function MobileApp() {
       // 取整会让内容区与低栏上沿差零点几像素。
       const h = Math.round(el.getBoundingClientRect().height * 100) / 100;
       if (h > 0) setTabBarHeight((prev) => (prev === `${h}px` ? prev : `${h}px`));
+      // 导航表单聚焦后会收窄到键盘上方，不能把正在输入的那一行裁掉。
+      const field = document.activeElement;
+      if (field instanceof HTMLElement && el.contains(field) && field.closest('.mobile-navigation-body')) {
+        field.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+      }
     });
     ro.observe(el);
     return () => ro.disconnect();
@@ -217,14 +229,11 @@ export default function MobileApp() {
   useEffect(() => {
     const handler = (e: Event) => {
       const tab = (e as CustomEvent<{ tab?: string }>).detail?.tab;
-      if (tab && isMobileTab(tab)) {
-        showHost(tab !== 'settings');
-        setActiveTab(tab);
-      }
+      if (tab && isMobileTab(tab)) openHostTab(tab);
     };
     window.addEventListener(MOBILE_SWITCH_TAB_EVENT, handler as EventListener);
     return () => window.removeEventListener(MOBILE_SWITCH_TAB_EVENT, handler as EventListener);
-  }, [showHost]);
+  }, [openHostTab]);
 
   // 连接列表的后台保活卡片 → 跳转到设置/通知与后台
   useEffect(() => {
@@ -232,15 +241,14 @@ export default function MobileApp() {
       const detail = (e as CustomEvent<{ category?: string }>).detail;
       const cat = detail?.category;
       if (cat && isMobileSettingsCategoryId(cat)) {
-        showHost(false);
         setPendingSettingsCategory(cat);
-        setActiveTab('settings');
+        openHostTab('settings');
       }
     };
     window.addEventListener('mobile:open-settings', handler as EventListener);
     return () =>
       window.removeEventListener('mobile:open-settings', handler as EventListener);
-  }, [showHost]);
+  }, [openHostTab]);
 
   // 切前台时触发刷新信号。Rust 侧 RunEvent::Resumed 也会 emit mobile://lifecycle，
   // 但 visibilitychange 更贴近 WebView 实际恢复时机（JS 引擎解冻）。
@@ -309,8 +317,7 @@ export default function MobileApp() {
             initialCategory={pendingSettingsCategory}
             onCategoryConsumed={() => setPendingSettingsCategory(null)}
             onShowServers={() => {
-              showHost();
-              setActiveTab('terminal');
+              openHostTab('terminal');
               window.dispatchEvent(new Event('mobile:show-connections'));
             }}
           />
@@ -319,7 +326,7 @@ export default function MobileApp() {
       </main>
       <div ref={tabBarRef} className="mono-nav-base absolute inset-x-0 bottom-0">
         <MobilePluginBar />
-        <MobileTabBar activeTab={activeTab} onTabChange={setActiveTab} />
+        <MobileTabBar activeTab={activeTab} onTabChange={setActiveTab} navigationJump={navigationJump} />
       </div>
       {!showOnboarding && <MobilePluginFloat />}
 

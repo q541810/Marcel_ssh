@@ -12,7 +12,7 @@ export function PluginLayoutPreference({ desktop }: { desktop: boolean }) {
     return null;
   }
   const label = '本次使用内置布局';
-  const description = '暂时恢复标题栏、侧边栏、主工作区和对话布局。关闭此开关或重启应用后恢复插件布局。';
+  const description = '暂时恢复标题栏、主导航、侧边栏、主工作区和对话布局。关闭此开关或重启应用后恢复插件布局。';
   const toggle = <Toggle checked={!!builtinLayout} onChange={setBuiltinLayout} ariaLabel={label} />;
   return desktop ? (
     <SettingItem id="plugin-builtin-layout" sectionId="settings-plugins" density="compact"

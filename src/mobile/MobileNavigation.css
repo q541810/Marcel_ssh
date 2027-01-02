@@ -1,0 +1,41 @@
+/* 玻璃底栏外壳允许点穿，只有接管导航的这一区域需要重新接收点击。 */
+.mobile-navigation-layout[data-plugin-layout] {
+  --nav-safe-bottom: max(env(safe-area-inset-bottom, 0px), var(--nav-bar-bottom, 0px));
+  position: relative;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 0.375rem 0.75rem;
+  padding: 0.375rem max(0.75rem, env(safe-area-inset-right, 0px)) var(--nav-safe-bottom)
+    max(0.75rem, env(safe-area-inset-left, 0px));
+  pointer-events: auto;
+
+  & > [data-plugin-layout-toggle] {
+    align-self: center;
+  }
+
+  /* 恢复入口与设置在第一行。插件再高也只滚动第二行。 */
+  & > .mobile-navigation-body {
+    grid-column: 1 / -1;
+    grid-row: 2;
+    max-height: min(12rem, 28dvh);
+    background: var(--color-surface);
+  }
+}
+
+/* 安全区留在整个导航下方，避免替换省略页签或在其下加控件时被系统手势条遮挡。 */
+html[data-marcel-platform='mobile'] .mobile-navigation-layout[data-plugin-layout] .mono-mobile-tabs {
+  grid-column: 1 / -1;
+  min-width: min(100%, 12rem);
+  margin-bottom: 0.5rem;
+}
+
+/* 与顶部插件栏共用内容区的键盘让位量。只抬起聚焦的表单，终端或对话输入不移动底栏。 */
+html[data-marcel-platform='mobile'] [data-mobile-shell]:has(.mobile-navigation-body :is(input, textarea):focus) {
+  --plugin-ime-space: clamp(2.75rem, (100dvh - var(--ime-bottom, 0px)) / 4, 4rem);
+
+  & .mobile-navigation-body {
+    max-height: var(--plugin-ime-space);
+    translate: 0 min(0px, calc(var(--nav-safe-bottom) - var(--ime-bottom, 0px)));
+  }
+}

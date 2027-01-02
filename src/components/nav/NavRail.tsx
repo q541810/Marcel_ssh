@@ -1,6 +1,7 @@
 import { useState, useMemo, useRef, useEffect, type ReactNode } from 'react';
 import { HelpCircle, ArrowUpDown, Blocks } from 'lucide-react';
 import { PluginEntryIcon } from '@/components/plugins/PluginEntryIcon';
+import { PluginLayoutSlot } from '@/components/plugins/PluginSlot';
 import { PluginWorkbench } from '@/components/plugins/PluginWorkbench';
 import { usePluginWorkspace } from '@/components/plugins/pluginWorkspace';
 import { stopPluginNavigationKey, usePluginWorkbench } from '@/components/plugins/usePluginWorkbench';
@@ -15,6 +16,7 @@ import {
 } from '@/stores/transferStore';
 import { registerTransferTarget } from '@/stores/transferFlyAnimation';
 import { WORKSPACE_LAYOUT_LIMITS } from '@/lib/workspaceLayout';
+import './DesktopNavigation.css';
 
 interface Props {
   activeId: string;
@@ -103,17 +105,21 @@ export default function NavRail({ activeId, onChange }: Props) {
 
   return (
     <nav aria-label="主导航" style={{ minWidth: WORKSPACE_LAYOUT_LIMITS.navWidth }}>
-      <div>
-        {topItems.map((p) => (
-          <NavButton
-            key={p.id}
-            title={p.title}
-            icon={p.icon}
-            active={activeId === p.id}
-            onClick={() => navigate(p.id)}
-          />
-        ))}
-      </div>
+      {/* 设置等独占页必须能直接返回会话；下方的设置和工具入口始终归宿主。 */}
+      <PluginLayoutSlot name="app.navigation" disabled={providers.find((p) => p.id === activeId)?.exclusive}
+        bodyClassName="overflow-auto overscroll-contain [contain:layout_paint]">
+        <div className="desktop-navigation-items contents">
+          {topItems.map((p) => (
+            <NavButton
+              key={p.id}
+              title={p.title}
+              icon={p.icon}
+              active={activeId === p.id}
+              onClick={() => navigate(p.id)}
+            />
+          ))}
+        </div>
+      </PluginLayoutSlot>
       <div>
         {workbench.available && (
           <NavButton
