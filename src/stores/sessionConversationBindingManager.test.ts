@@ -1,4 +1,4 @@
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 const { cleanupTaskListenersMock } = vi.hoisted(() => ({
   cleanupTaskListenersMock: vi.fn(),
@@ -36,11 +36,14 @@ vi.mock('@/lib/tauri', () => ({
   agentForkConversation: vi.fn(),
 }));
 
+import * as pluginModules from '@/lib/pluginModules';
+import { useFileNavStore } from '@/stores/fileNavStore';
+import { useSettingsStore } from '@/stores/settingsStore';
 import { useSessionStore } from '@/stores/sessionStore';
 import { useConversationStore } from '@/stores/conversationStore';
 import { useTaskStore } from '@/stores/taskStore';
 import { resetAgentDrafts, useAgentDraftStore } from '@/stores/agentDraftStore';
-import { sessionConversationBindingManager } from '@/stores/sessionConversationBindingManager';
+import { onInitialConversationFailure, sessionConversationBindingManager } from '@/stores/sessionConversationBindingManager';
 import type { Session, AgentConversation, AgentMessage, AgentTask } from '@/lib/types';
 import * as tauri from '@/lib/tauri';
 
@@ -350,6 +353,59 @@ describe('SessionConversationBindingManager', () => {
     expect(useConversationStore.getState().conversations[allocatedId]).toBeDefined();
     expect(useConversationStore.getState().activeConversationBySession['sess-b']).toBe('conv-b-fresh');
     expect(useConversationStore.getState().activeConversationBySession['sess-a']).toBe('conv-n');
+  });
+
+  describe('首次连接后自动建对话', () => {
+    beforeEach(() => {
+      useFileNavStore.getState().clearNotice();
+      useSessionStore.setState({
+        sessions: { a: { ...makeSession('a'), connectionEpoch: 1 }, b: makeSession('b') },
+        activeSessionId: 'a',
+      });
+      useSettingsStore.setState(({ settings }) => ({
+        settings: { ...settings, llmRegistry: {
+          ...settings.llmRegistry,
+          channels: [{ id: 'ch', name: 'Channel', baseUrl: '', enabled: true }],
+          models: [{ id: 'm', modelName: 'm', channelId: 'ch', displayName: '', vision: false,
+            contextWindow: 0, extraBody: null, reasoningEfforts: [] }],
+          lastUsedModelId: 'm',
+        } },
+      }));
+      vi.spyOn(pluginModules, 'hasModuleHost').mockReturnValue(true);
+    });
+
+    afterEach(() => {
+      vi.restoreAllMocks();
+      useSettingsStore.setState({ settings: useSettingsStore.getInitialState().settings });
+      useFileNavStore.getState().clearNotice();
+    });
+
+    it.each([false, true])('选模失败不建库、不影响原连接和其他标签（历史被占用：%s）', async (occupied) => {
+      const history = { id: 'old', connectionId: 'conn-1', title: '旧对话', createdAt: '', updatedAt: '' };
+      const bindings: Record<string, string> = occupied ? { b: history.id } : {};
+      useConversationStore.setState({ activeConversationBySession: bindings });
+      vi.mocked(tauri.agentListConversationsByConnection).mockResolvedValueOnce(occupied ? [history] : []);
+      vi.mocked(tauri.agentLoadPlansByConversation).mockResolvedValue([]);
+      const select = vi.spyOn(pluginModules, 'requestModelCandidate').mockRejectedValueOnce(new Error('选模服务不可用'));
+      await sessionConversationBindingManager.onSessionConnected('conn-1', 'a').catch(onInitialConversationFailure('a'));
+
+      expect(select).toHaveBeenCalledOnce();
+      expect(tauri.agentCreateConversation).not.toHaveBeenCalled();
+      expect(useSessionStore.getState().getActiveSession()?.status).toBe('connected');
+      expect(useConversationStore.getState().activeConversationBySession).toEqual(bindings);
+      expect(useFileNavStore.getState().notice?.text).toMatch(/已连接.*打开对话失败.*新建对话选模失败.*选模服务不可用.*重试/);
+    });
+
+    it.each(['切走', '重连', '另选对话'])('%s后不把迟到的失败提示盖到新目标', (change) => {
+      const fail = onInitialConversationFailure('a');
+      if (change === '切走') useSessionStore.setState({ activeSessionId: 'b' });
+      if (change === '重连') useSessionStore.setState({ sessions: { a: { ...makeSession('a'), connectionEpoch: 2 } } });
+      if (change === '另选对话') useConversationStore.getState().bindConversationToSession('a', 'other', 'conn-1');
+      useFileNavStore.getState().notify('当前标签的提示', 'info');
+      fail(new Error('选模服务不可用'));
+      expect(useFileNavStore.getState().notice?.text).toBe('当前标签的提示');
+      expect(useSessionStore.getState().activeSessionId).toBe(change === '切走' ? 'b' : 'a');
+    });
   });
 
   it('cleans up session binding upon disconnect', () => {

@@ -1,5 +1,7 @@
 import { useSessionStore } from './sessionStore';
 import { useConversationStore } from './conversationStore';
+import { useFileNavStore } from './fileNavStore';
+import { getErrorMessage } from '@/lib/errors';
 import { useTaskStore, finalizeTaskLocally } from './taskStore';
 import { isTaskBusy } from '@/lib/agentStatus';
 import { isDebugConnection, isDebugSession } from '@/lib/debugServer';
@@ -7,6 +9,20 @@ import { isLocalSessionId } from '@/lib/toolCatalog';
 import type { AgentConversation, Session } from '@/lib/types';
 import { createMainConversation } from './conversationModels';
 import type { ForkAnchorRef } from '@/lib/forkConversation';
+
+/** 首次连接已成功，打开对话的失败不进入认证流程。手机此时可能已离开连接列表。 */
+export function onInitialConversationFailure(sessionId: string) {
+  const epoch = useSessionStore.getState().sessions[sessionId]?.connectionEpoch;
+  return (error: unknown) => {
+    const active = useSessionStore.getState().getActiveSession();
+    // 全局提示只能给原标签、原连接，用户已另选对话时也不再打扰。
+    if (active?.id !== sessionId || active.status !== 'connected' || active.connectionEpoch !== epoch
+      || useConversationStore.getState().activeConversationBySession[sessionId]) return;
+    useFileNavStore.getState().notify(
+      `已连接，但打开对话失败：${getErrorMessage(error)}。请在助手中新建对话重试，或打开历史对话。`,
+    );
+  };
+}
 
 /**
  * SessionConversationBindingManager

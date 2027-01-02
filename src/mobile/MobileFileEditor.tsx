@@ -26,7 +26,7 @@ function MobileEditor(props: SftpFileEditorProps) {
   const {
     containerRef: editorContainerRef, viewRef, loading, saving, dirty, error, setError, savedIndicator,
     closing, onAnimationEnd: onExitAnimationEnd, handleClose, closeConfirmOpen, setCloseConfirmOpen,
-    handleSave, saveAndClose, discardAndClose, overwriteConfirmOpen, cancelOverwrite, confirmOverwrite,
+    handleSave, saveAndClose, discardAndClose, overwriteConfirmOpen, overwritePrompt, cancelOverwrite, confirmOverwrite,
   } = useSftpFileEditor(props, 'mobile', updateHistory);
 
   useEffect(() => {
@@ -170,16 +170,14 @@ function MobileEditor(props: SftpFileEditorProps) {
         </div>
       </MobileSheet>
 
-      {/* External change conflict sheet */}
+      {/* Overwrite confirmation sheet */}
       <MobileSheet
         open={overwriteConfirmOpen}
         onClose={cancelOverwrite}
-        title="文件已被外部修改"
+        title={overwritePrompt.title}
       >
         <div className="flex flex-col gap-2 px-4 pb-4">
-          <p className="pb-1 text-body text-fg-secondary">
-            此文件在编辑期间被其他程序修改过。覆盖将丢失外部修改。
-          </p>
+          <p className="pb-1 text-body text-fg-secondary">{overwritePrompt.message}</p>
           <button
             type="button"
             onClick={confirmOverwrite}

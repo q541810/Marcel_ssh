@@ -3,6 +3,7 @@ import { describe, expect, it, vi, beforeEach, afterEach } from 'vitest';
 import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import type { SavedConnection } from '@/lib/types';
+import { useFileNavStore } from '@/stores/fileNavStore';
 
 (globalThis as Record<string, unknown>).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -22,6 +23,7 @@ const mocks = vi.hoisted(() => ({
   connect: vi.fn(),
   connectWithSavedPassword: vi.fn(),
   connectWithSavedPassphrase: vi.fn(),
+  onConnected: vi.fn().mockResolvedValue(undefined),
   prompt: vi.fn(),
   privacy: false,
   connections: [] as SavedConnection[],
@@ -52,17 +54,22 @@ vi.mock('@/stores/connectionStore', () => ({
     }),
 }));
 
-vi.mock('@/stores/sessionStore', () => ({
-  useSessionStore: (selector: (s: Record<string, unknown>) => unknown) =>
-    selector({
-      connect: mocks.connect,
-      connectWithSavedPassword: mocks.connectWithSavedPassword,
-      connectWithSavedPassphrase: mocks.connectWithSavedPassphrase,
-    }),
-}));
+vi.mock('@/stores/sessionStore', () => {
+  const session = { id: 'session-1', configId: 'c1', status: 'connected' };
+  return {
+    useSessionStore: Object.assign(
+      (selector: (s: Record<string, unknown>) => unknown) => selector({
+        connect: mocks.connect,
+        connectWithSavedPassword: mocks.connectWithSavedPassword,
+        connectWithSavedPassphrase: mocks.connectWithSavedPassphrase,
+      }),
+      { getState: () => ({ sessions: { [session.id]: session }, getActiveSession: () => session }) },
+    ),
+  };
+});
 
 vi.mock('@/hooks/useSessionLifecycle', () => ({
-  useSessionLifecycle: () => ({ onConnected: vi.fn(), onDisconnected: vi.fn() }),
+  useSessionLifecycle: () => ({ onConnected: mocks.onConnected, onDisconnected: vi.fn() }),
 }));
 
 vi.mock('@/components/connection/useConnectWithPassword', () => ({
@@ -131,6 +138,7 @@ function keyAuthError(code: string, message = '认证失败：用户名或密码
 
 beforeEach(() => {
   vi.clearAllMocks();
+  useFileNavStore.getState().clearNotice();
   mocks.privacy = false;
   mocks.connections = [PW_CONN];
   mocks.loaded = true;
@@ -307,6 +315,19 @@ describe('密码框文案走隐私模式口径', () => {
     const asked = mocks.prompt.mock.calls[0][0] as { description: string };
     expect(asked.description).toContain('deploy@10.0.0.2:2222');
   });
+});
+
+it('SSH 成功后选模被拒，提示在助手重试，不重新认证', async () => {
+  mocks.connectWithSavedPassword.mockResolvedValueOnce('session-1');
+  mocks.onConnected.mockRejectedValueOnce(new Error('新建对话选模失败：服务已停用'));
+  render();
+  await clickRow('生产机');
+
+  expect(mocks.connectWithSavedPassword).toHaveBeenCalledOnce();
+  expect(mocks.onConnected).toHaveBeenCalledWith('c1', 'session-1');
+  expect(mocks.prompt).not.toHaveBeenCalled();
+  expect(document.querySelector('[role="alert"]')).toBeNull();
+  expect(useFileNavStore.getState().notice?.text).toMatch(/已连接.*打开对话失败.*服务已停用.*重试/);
 });
 
 /**

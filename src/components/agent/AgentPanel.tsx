@@ -371,7 +371,7 @@ export default function AgentPanel() {
       await newConversation(activeSessionId!, activeConfigId);
       setShowHistoryModal(false);
     } catch (err) {
-      console.error("Failed to create conversation:", err);
+      showNotice(`新建对话失败：${getErrorMessage(err)}`, true);
     }
   };
 

@@ -2,6 +2,7 @@ import { useCallback, useLayoutEffect, useRef, useState } from 'react';
 import type { EditorState, Text } from '@codemirror/state';
 import { readDocText, type EditorVariant } from '@/lib/codeEditor';
 import { decideSaveAction, isFileMissingMessage } from '@/lib/editorModel';
+import { hasModuleHost, requestSaveAction } from '@/lib/pluginModules';
 import { getErrorMessage } from '@/lib/sftp-helpers';
 import { sftpGetMtime, sftpReadFile, sftpWriteFile } from '@/lib/tauri';
 import { useAnimatedClose } from './useAnimatedPresence';
@@ -29,17 +30,30 @@ interface Baseline {
 }
 type SaveIntent = 'stay' | 'close';
 
+const overwritePrompts = {
+  external: {
+    title: '文件已被外部修改',
+    message: '此文件在编辑期间被其他程序修改过。覆盖将丢失外部修改。',
+  },
+  plugin: {
+    title: '插件要求确认保存',
+    message: '要用当前草稿覆盖远程文件吗？取消后可继续编辑。',
+  },
+};
+type OverwriteReason = keyof typeof overwritePrompts;
+
 /**
  * 每次打开文件独有的读写状态。组件按会话和文件重新挂载，回执还要认准具体的
  * EditorView：即使关掉又重开同一路径，旧写入也不能更新新基线或关掉新编辑器。
  */
 export function useSftpFileEditor(
-  { sessionId, filePath, fileName, onClose, onCloseStart, onSaved }: SftpFileEditorProps,
+  { sessionId, filePath, fileName, visible = true, onClose, onCloseStart, onSaved }: SftpFileEditorProps,
   variant: EditorVariant,
   onState: (state: EditorState) => void,
 ) {
   const baseline = useRef<Baseline | null>(null);
   const busy = useRef(false);
+  const pendingDecision = useRef<AbortController | null>(null);
   const discard = useRef(false);
   const savedTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const [loading, setLoading] = useState(true);
@@ -49,6 +63,8 @@ export function useSftpFileEditor(
   const [savedIndicator, setSavedIndicator] = useState(false);
   const [closeConfirmOpen, setCloseConfirmOpen] = useState(false);
   const [overwriteIntent, setOverwriteIntent] = useState<SaveIntent | null>(null);
+  // 手机抽屉收起时仍会显示内容，保留最后一次确认的文案。
+  const [overwriteReason, setOverwriteReason] = useState<OverwriteReason>('external');
   const defaultIntent: SaveIntent = 'stay';
 
   const { containerRef, viewRef, create, destroy } = useCodeEditorView({
@@ -84,10 +100,20 @@ export function useSftpFileEditor(
 
     return () => {
       cancelled = true;
+      pendingDecision.current?.abort();
       destroy();
       if (savedTimer.current !== null) clearTimeout(savedTimer.current);
     };
   }, [sessionId, filePath, create, destroy, onState]);
+
+  // 隐藏时保留草稿。只撤销尚未提交的保存，已发出的写入仍需更新本文件的基线。
+  useLayoutEffect(() => {
+    if (visible || !pendingDecision.current) return;
+    pendingDecision.current.abort();
+    pendingDecision.current = null;
+    busy.current = false;
+    setSaving(false);
+  }, [visible]);
 
   const isDirty = useCallback(() => {
     const view = viewRef.current;
@@ -105,41 +131,64 @@ export function useSftpFileEditor(
     else requestClose();
   }, [closing, isDirty, requestClose]);
 
-  async function save(intent: SaveIntent, overwrite = false) {
+  async function probeMtime() {
+    try {
+      return await sftpGetMtime(sessionId, filePath);
+    } catch (err) {
+      if (isFileMissingMessage(getErrorMessage(err))) throw new Error('文件已不存在，无法保存');
+      // 其他探测错误仍尝试保存，沿用原策略。
+      return null;
+    }
+  }
+
+  async function save(intent: SaveIntent, confirmed?: OverwriteReason) {
     const view = viewRef.current;
     const base = baseline.current;
-    if (!view || !base || busy.current || closing) return;
+    if (!visible || !view || !base || busy.current || closing || (!confirmed && overwriteIntent)) return;
 
     // 快捷键不受按钮 disabled 约束，从首次 mtime 探测起就只允许一次保存。
     // EditorState 不可变；探测期间的输入也不能混进用户点击时提交的快照。
     busy.current = true;
     const snapshot = view.state;
-    const current = () => viewRef.current === view;
+    const decision = new AbortController();
+    pendingDecision.current = decision;
+    const current = () => viewRef.current === view && !decision.signal.aborted;
     setCloseConfirmOpen(false);
     setOverwriteIntent(null);
     setSaving(true);
     setSavedIndicator(false);
     setError(null);
     try {
-      if (!overwrite) {
-        let mtime: number | null = null;
-        try {
-          mtime = await sftpGetMtime(sessionId, filePath);
-        } catch (err) {
-          if (!current()) return;
-          if (isFileMissingMessage(getErrorMessage(err))) {
-            setError('文件已不存在，无法保存');
-            return;
-          }
-          // 其他探测错误仍尝试保存，沿用原策略。
-        }
+      // 确认覆盖只跳过模块，不允许重建等待期间已被删除的文件。
+      let mtime = await probeMtime();
+      if (!current()) return;
+      let reason: OverwriteReason | undefined;
+      if (!confirmed) {
+        const action = await requestSaveAction(mtime, base.mtime, decision.signal);
         if (!current()) return;
-        if (decideSaveAction(mtime, base.mtime) === 'conflict') {
-          setOverwriteIntent(intent);
+        if (action === 'cancel') {
+          setError('保存模块已取消保存，修改仍保留在编辑器中');
           return;
         }
+        if (action === 'conflict') {
+          reason = 'plugin';
+        } else if (hasModuleHost()) {
+          // 模块可以等待用户交互；直接保存前也要复核远端。
+          mtime = await probeMtime();
+          if (!current()) return;
+        }
+      }
+      // 已确认插件请求不等于知情同意丢弃外部修改。
+      if (confirmed !== 'external' && decideSaveAction(mtime, base.mtime) === 'conflict') {
+        reason = 'external';
+      }
+      if (reason) {
+        setOverwriteReason(reason);
+        setOverwriteIntent(intent);
+        return;
       }
 
+      pendingDecision.current = null;
       await sftpWriteFile(sessionId, filePath, readDocText(snapshot), base.hasBom);
       if (!current()) return;
       base.doc = snapshot.doc;
@@ -173,6 +222,7 @@ export function useSftpFileEditor(
       if (current()) setError(`保存失败：${getErrorMessage(err)}`);
     } finally {
       if (current()) {
+        pendingDecision.current = null;
         busy.current = false;
         setSaving(false);
       }
@@ -193,9 +243,10 @@ export function useSftpFileEditor(
       requestClose();
     },
     overwriteConfirmOpen: overwriteIntent !== null,
+    overwritePrompt: overwritePrompts[overwriteReason],
     cancelOverwrite: () => setOverwriteIntent(null),
     confirmOverwrite: () => {
-      if (overwriteIntent) void save(overwriteIntent, true);
+      if (overwriteIntent) void save(overwriteIntent, overwriteReason);
     },
   };
 }

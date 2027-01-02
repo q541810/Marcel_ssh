@@ -2,6 +2,7 @@ import { useState, useEffect, useCallback, useMemo, useRef, Fragment } from 'rea
 import { useConnectionStore } from '@/stores/connectionStore';
 import { useSessionStore } from '@/stores/sessionStore';
 import { useSessionLifecycle } from '@/hooks/useSessionLifecycle';
+import { onInitialConversationFailure } from '@/stores/sessionConversationBindingManager';
 import { useConnectWithPassword } from '@/components/connection/useConnectWithPassword';
 import { useHostKeyMismatch } from '@/components/connection/useHostKeyMismatch';
 import { usePrivacyMode } from '@/hooks/usePrivacyMode';
@@ -711,7 +712,7 @@ export default function ConnectionList() {
     promptMismatch: mismatch.prompt,
     onSessionEstablished: (connId, sessionId) => {
       if (connId) {
-        onConnected(connId, sessionId);
+        void onConnected(connId, sessionId).catch(onInitialConversationFailure(sessionId));
       }
     },
     setLocalError,

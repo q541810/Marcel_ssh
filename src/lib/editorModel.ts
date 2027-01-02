@@ -1,14 +1,16 @@
-export type SaveAction = 'save' | 'conflict';
+export type SaveAction = 'save' | 'conflict' | 'cancel';
 
 /**
- * Decide whether to save straight away or ask the user about an external change.
+ * A module may cancel or require confirmation, but cannot override an actual conflict.
  * `remoteMtime` is null when the mtime probe failed for a non-fatal reason —
  * we proceed with the save attempt (same policy as the desktop editor).
  */
 export function decideSaveAction(
   remoteMtime: number | null,
   loadedMtime: number,
+  requested: SaveAction = 'save',
 ): SaveAction {
+  if (requested !== 'save') return requested;
   if (remoteMtime == null) return 'save';
   return remoteMtime === loadedMtime ? 'save' : 'conflict';
 }

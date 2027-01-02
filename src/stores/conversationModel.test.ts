@@ -1,10 +1,17 @@
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { createMainConversation } from './conversationModels';
+import type { LlmRegistry } from '@/lib/types';
 import { useConversationStore } from './conversationStore';
 import { useSettingsStore } from './settingsStore';
 import { useTaskStore } from './taskStore';
 import { useSessionStore } from './sessionStore';
 import { sessionConversationBindingManager as bindings } from './sessionConversationBindingManager';
-import { effectiveModelId } from '@/lib/llmRegistry';
+import { effectiveModelId, pluginChannelUrl } from '@/lib/llmRegistry';
+
+const { invoke } = vi.hoisted(() => ({ invoke: vi.fn() }));
+vi.mock('@tauri-apps/api/core', async (original) => ({
+  ...await original<typeof import('@tauri-apps/api/core')>(), invoke,
+}));
 
 const {
   agentListConversationsByConnection,
@@ -32,6 +39,7 @@ vi.mock('@/lib/tauri', () => ({
   agentSetSessionModel,
   agentStartTask,
   agentCreateConversation,
+  agentDeleteConversation: vi.fn(async () => {}),
 }));
 
 vi.mock('./agentStreamManager', () => ({
@@ -77,6 +85,7 @@ function setupTwoModels() {
   });
   useSettingsStore.setState({
     loaded: true,
+    channelCredentialVersions: { 'ch-1': 1 },
     update,
     settings: {
       ...useSettingsStore.getInitialState().settings,
@@ -107,6 +116,293 @@ describe('conversation model isolation', () => {
       activeConversationId: 'a',
       activeConversationByConnection: { 'conn-1': 'a' },
       activeConversationBySession: {},
+    });
+  });
+
+  describe('新建对话模块', () => {
+    function patchRegistry(patch: Partial<LlmRegistry>) {
+      useSettingsStore.setState(({ settings }) => ({
+        settings: { ...settings, llmRegistry: { ...settings.llmRegistry, ...patch } },
+      }));
+    }
+
+    beforeEach(() => {
+      vi.stubGlobal('window', { __TAURI_INTERNALS__: {} });
+      invoke.mockReset().mockResolvedValue({ candidate: 1 });
+      agentCreateConversation.mockResolvedValue('new');
+      const { models, channels } = useSettingsStore.getState().settings.llmRegistry;
+      patchRegistry({
+        channels: [{ ...channels[0], baseUrl: 'https://private.invalid' }, { ...channels[0], id: 'off', enabled: false }],
+        models: [models[0], { ...models[1], vision: true }, { ...models[0], id: 'unapproved' },
+          { ...models[0], id: 'disabled', channelId: 'off' }, { ...models[0], id: 'model-3' }],
+        routingModelIds: ['deleted', 'model-1', 'disabled', 'model-2', 'model-2', 'model-3'],
+      });
+    });
+    afterEach(() => { vi.unstubAllGlobals(); });
+
+    it.each(['manual', 'send', 'replace'])('入口 %s 只传已授权且可用的视觉标记，结果只写新对话', async (entry) => {
+      const store = useConversationStore.getState();
+      const previous = useSettingsStore.getState().settings.llmRegistry;
+      if (entry === 'manual') {
+        agentListConversationsByConnection.mockImplementationOnce(async () =>
+          Object.values(useConversationStore.getState().conversations));
+        await store.newConversation('tab', 'private');
+      } else if (entry === 'send') await store.ensureConversation('tab', 'private', '私密标题');
+      else {
+        const result = await bindings.prepareReplacementAfterRemoval('tab', 'private', () => true);
+        expect(result?.conversation.modelId).toBe('model-2');
+      }
+      expect(invoke).toHaveBeenCalledOnce();
+      expect(invoke).toHaveBeenCalledWith('plugin_module_call', {
+        id: 'marcel.conversation.model', requestId: expect.any(String),
+        arguments: { candidates: [{ vision: false }, { vision: true }, { vision: false }] },
+      });
+      expect(agentCreateConversation).toHaveBeenCalledWith('tab', entry === 'send' ? '私密标题' : undefined, 'model-2');
+      if (entry !== 'replace') expect(useConversationStore.getState().conversations.new.modelId).toBe('model-2');
+      expect(useConversationStore.getState().conversations.a.modelId).toBeNull();
+      expect(useSettingsStore.getState().settings.llmRegistry).toBe(previous);
+      expect(useSettingsStore.getState().update).not.toHaveBeenCalled();
+    });
+
+    it('只有默认模型也走模块；没有模型时不请求，保留原始空模型语义', async () => {
+      patchRegistry({ routingModelIds: [] });
+      invoke.mockResolvedValueOnce({ candidate: 0 });
+      await expect(createMainConversation('tab', 'conn')).resolves.toMatchObject({ modelId: 'model-1' });
+      expect(invoke.mock.calls[0][1].arguments).toEqual({ candidates: [{ vision: false }] });
+      patchRegistry({ models: [] });
+      await expect(createMainConversation('tab', 'conn')).resolves.toMatchObject({ modelId: null });
+      expect(invoke).toHaveBeenCalledOnce();
+    });
+
+    it('最近选择尚未落盘或落盘失败时仍是 0 号，不重复列入额外候选', async () => {
+      const store = useConversationStore.getState();
+      let fail!: (err: unknown) => void;
+      vi.mocked(useSettingsStore.getState().update).mockReturnValueOnce(new Promise((_, reject) => { fail = reject; }));
+      invoke.mockResolvedValue({ candidate: 0 });
+      const change = store.setConversationModel('b', 'model-2');
+      await vi.waitFor(() => expect(useSettingsStore.getState().update).toHaveBeenCalledOnce());
+      try {
+        await expect(createMainConversation('tab', 'conn')).resolves.toMatchObject({ modelId: 'model-2' });
+        expect(invoke.mock.calls[0][1].arguments).toEqual({ candidates: [{ vision: true }, { vision: false }, { vision: false }] });
+      } finally {
+        fail(new Error('只读'));
+        await change;
+      }
+      try {
+        await expect(createMainConversation('tab', 'conn')).resolves.toMatchObject({ modelId: 'model-2' });
+      } finally {
+        await store.setConversationModel('b', 'model-1');
+      }
+    });
+
+    it.each([null, -1, 1.5, 3, '1'])('非法序号 %s 不能触发创建，也不回退到默认模型', async (candidate) => {
+      invoke.mockResolvedValueOnce({ candidate });
+      await expect(createMainConversation('tab', 'conn')).rejects.toThrow('候选序号无效');
+      expect(agentCreateConversation).not.toHaveBeenCalled();
+    });
+
+    it('插件渠道缺授权时排除；选中后供应商换版也不能按旧序号创建', async () => {
+      const { models, channels } = useSettingsStore.getState().settings.llmRegistry;
+      patchRegistry({
+        channels: [...channels, { id: 'provider', name: '插件', apiProtocol: 'plugin',
+          baseUrl: pluginChannelUrl('example.provider'), enabled: true }],
+        models: models.map((m) => m.id === 'model-2' ? { ...m, channelId: 'provider' } : m),
+      });
+      const plugin = {
+        manifest: { id: 'example.provider', name: '插件', modelProvider: { auth: 'none' },
+          permissions: { required: ['model.provider'] } },
+        enabled: true, grants: ['model.provider'], revision: 'v1',
+      };
+      invoke.mockResolvedValueOnce([{ ...plugin, grants: [] }]).mockResolvedValueOnce({ candidate: 1 });
+      await expect(createMainConversation('tab', 'conn')).resolves.toMatchObject({ modelId: 'model-3' });
+      expect(invoke.mock.calls[1][1].arguments).toEqual({ candidates: [{ vision: false }, { vision: false }] });
+      invoke.mockResolvedValueOnce([plugin]).mockResolvedValueOnce({ candidate: 1 })
+        .mockResolvedValueOnce([{ ...plugin, revision: 'v2' }]);
+      await expect(createMainConversation('tab', 'conn')).rejects.toThrow('模型供应商已变化');
+      expect(agentCreateConversation).toHaveBeenCalledOnce();
+    });
+
+    it('IPC 失败向调用方保留宿主提示，不创建、不改当前绑定且允许重试', async () => {
+      invoke.mockRejectedValueOnce({ kind: 'PluginConflict', message: '授权已变化' });
+      await expect(useConversationStore.getState().newConversation('tab', 'conn')).rejects.toThrow('授权已变化');
+      expect(useConversationStore.getState().activeConversationId).toBe('a');
+      expect(agentCreateConversation).not.toHaveBeenCalled();
+      await expect(createMainConversation('tab', 'conn')).resolves.toMatchObject({ modelId: 'model-2' });
+    });
+
+    it.each(['remove', 'revoke', 'target', 'url', 'protocol', 'override', 'default', 'disable', 'credentials'])('选模期间 %s，撤销本次请求并拒绝迟到结果', async (change) => {
+      let finish!: (value: unknown) => void;
+      invoke.mockReturnValueOnce(new Promise((resolve) => { finish = resolve; }));
+      const pending = createMainConversation('tab', 'conn');
+      const { requestId } = invoke.mock.calls[0][1];
+      const { models, channels } = useSettingsStore.getState().settings.llmRegistry;
+      if (change === 'remove') patchRegistry({ models: models.filter((m) => m.id !== 'model-2') });
+      if (change === 'revoke') patchRegistry({ routingModelIds: ['model-3'] });
+      if (change === 'target') patchRegistry({ models: models.map((m) => ({ ...m, modelName: 'replaced' })) });
+      if (change === 'override') patchRegistry({ models: models.map((m) => ({ ...m, extraBody: { model: 'x' } })) });
+      if (change === 'url') patchRegistry({ channels: channels.map((c) => ({ ...c, baseUrl: 'https://other.invalid' })) });
+      if (change === 'protocol') patchRegistry({ channels: channels.map((c) => ({ ...c, apiProtocol: 'responses' })) });
+      if (change === 'disable') patchRegistry({ channels: channels.map((c) => ({ ...c, enabled: false })) });
+      if (change === 'default') patchRegistry({ lastUsedModelId: 'model-2' });
+      if (change === 'credentials') useSettingsStore.setState({ channelCredentialVersions: { 'ch-1': 2 } });
+      finish({ candidate: 1 });
+      await expect(pending).rejects.toThrow('可选模型已变化');
+      expect(invoke).toHaveBeenCalledWith('plugin_cancel', { requestId });
+      expect(agentCreateConversation).not.toHaveBeenCalled();
+    });
+
+    function twoTabs() {
+      const session = { configId: 'conn-1', connectionId: 'host', status: 'connected' as const, createdAt: '' };
+      useSessionStore.setState({
+        activeSessionId: 'first',
+        sessions: { first: { ...session, id: 'first' }, second: { ...session, id: 'second' } },
+      });
+      useConversationStore.setState({ activeConversationBySession: { first: 'a', second: 'b' } });
+      agentListConversationsByConnection.mockImplementation(async () =>
+        Object.values(useConversationStore.getState().conversations));
+      return useConversationStore.getState();
+    }
+
+    it.each(['手动新建', '首次发送', '首次连接'])('%s选模期间切换标签，原标签仍绑定自己的新对话，当前标签不受影响', async (entry) => {
+      const store = twoTabs();
+      if (entry !== '手动新建') {
+        useConversationStore.setState({
+          activeConversationId: null, activeConversationBySession: { second: 'b' },
+          conversations: { b: conversation('b') },
+        });
+      }
+      let finish!: (value: unknown) => void;
+      invoke.mockReturnValueOnce(new Promise((resolve) => { finish = resolve; }));
+      const pending = entry === '手动新建' ? store.newConversation('first', 'conn-1')
+        : entry === '首次发送' ? useTaskStore.getState().startTask('first', '原始输入', 'conn-1')
+          : bindings.onSessionConnected('conn-1', 'first');
+      await vi.waitFor(() => expect(invoke).toHaveBeenCalledOnce());
+      useSessionStore.setState({ activeSessionId: 'second' });
+      await store.syncActiveToConnection('conn-1', 'second');
+      useSettingsStore.setState({ channelCredentialVersions: { 'ch-1': 1, off: 2 } });
+      finish({ candidate: 1 });
+      const id = await pending;
+      if (entry === '首次发送') {
+        expect(useTaskStore.getState().tasks[id].conversationId).toBe('new');
+        expect(useTaskStore.getState().activeTaskId).toBeNull();
+        expect(agentStartTask.mock.calls[0][3]).toBe('new');
+        expect(agentStartTask.mock.calls[0][6]).toBe('model-2');
+      } else expect(id).toBe('new');
+      expect(useConversationStore.getState()).toMatchObject({
+        activeConversationId: 'b', activeConversationBySession: { first: 'new', second: 'b' },
+        activeConversationByConnection: { 'conn-1': 'b' }, conversations: { new: { modelId: 'model-2' } },
+      });
+    });
+
+    it.each(['选模', '建库'])('%s期间选择另一条历史，旧结果不抢当前绑定和焦点', async (stage) => {
+      const store = twoTabs();
+      useConversationStore.setState({ activeConversationBySession: { first: 'a' } });
+      let finish!: (value: unknown) => void;
+      const gate = new Promise((resolve) => { finish = resolve; });
+      const delayed = stage === '选模' ? invoke : agentCreateConversation;
+      delayed.mockReturnValueOnce(gate);
+      const pending = store.newConversation('first', 'conn-1');
+      await vi.waitFor(() => expect(delayed).toHaveBeenCalledOnce());
+      await bindings.selectOrJumpToConversation('b', 'first');
+      finish(stage === '选模' ? { candidate: 1 } : 'new');
+      await pending;
+      expect(agentCreateConversation).toHaveBeenCalledTimes(stage === '选模' ? 0 : 1);
+      expect(useConversationStore.getState()).toMatchObject({
+        activeConversationId: 'b', activeConversationBySession: { first: 'b' },
+        activeConversationByConnection: { 'conn-1': 'b' },
+      });
+    });
+
+    it('首次发送在选模期间改选历史，不建库、不把消息发送到后来选择的对话', async () => {
+      const store = twoTabs();
+      useConversationStore.setState({
+        conversations: { b: conversation('b') }, activeConversationId: null,
+        activeConversationBySession: { second: 'b' },
+      });
+      let finish!: (value: unknown) => void;
+      invoke.mockReturnValueOnce(new Promise((resolve) => { finish = resolve; }));
+      const pending = useTaskStore.getState().startTask('first', '原始输入', 'conn-1');
+      await vi.waitFor(() => expect(invoke).toHaveBeenCalledOnce());
+      useConversationStore.setState(({ conversations }) => ({ conversations: { ...conversations, a: conversation('a') } }));
+      await store.switchConversation('a', 'first');
+      finish({ candidate: 0 });
+      await expect(pending).rejects.toThrow('对话已切换');
+      expect(invoke).toHaveBeenCalledWith('plugin_cancel', { requestId: invoke.mock.calls[0][1].requestId });
+      expect(agentCreateConversation).not.toHaveBeenCalled();
+      expect(agentStartTask).not.toHaveBeenCalled();
+      expect(useConversationStore.getState().activeConversationBySession.first).toBe('a');
+    });
+
+    it('已发出建库后原标签关闭，旧回执不能恢复绑定或抢焦点', async () => {
+      const store = twoTabs();
+      let finish!: (id: string) => void;
+      agentCreateConversation.mockReturnValueOnce(new Promise<string>((resolve) => { finish = resolve; }));
+      const pending = store.newConversation('first', 'conn-1');
+      await vi.waitFor(() => expect(agentCreateConversation).toHaveBeenCalledOnce());
+      useSessionStore.setState(({ sessions }) => ({ sessions: { second: sessions.second }, activeSessionId: 'second' }));
+      store.unbindSessionConversation('first');
+      await store.syncActiveToConnection('conn-1', 'second');
+      finish('new');
+      await pending;
+      expect(useConversationStore.getState().activeConversationId).toBe('b');
+      expect(useConversationStore.getState().activeConversationBySession).toEqual({ second: 'b' });
+      expect(agentListConversationsByConnection).not.toHaveBeenCalled();
+    });
+
+    it('手动新建胜过先前尚在加载的历史，重复点击不作废首次新建', async () => {
+      const store = twoTabs();
+      useConversationStore.setState({ activeConversationBySession: { first: 'a' } });
+      let loaded!: (value: unknown) => void;
+      agentLoadActiveMessages.mockReturnValueOnce(new Promise((resolve) => { loaded = resolve; }));
+      const history = store.switchConversation('b', 'first');
+      const pending = store.newConversation('first', 'conn-1');
+      await expect(store.newConversation('first', 'conn-1')).rejects.toThrow('正在新建对话');
+      await pending;
+      loaded({ messages: [] });
+      await history;
+      expect(agentCreateConversation).toHaveBeenCalledOnce();
+      expect(useConversationStore.getState()).toMatchObject({
+        activeConversationId: 'new', activeConversationBySession: { first: 'new' },
+      });
+    });
+
+    it.each(['删除补位', '首次连接'])('%s正在选模时仍可手动新建，迟到的分配不建库', async (entry) => {
+      const store = twoTabs();
+      if (entry === '首次连接') {
+        useConversationStore.setState({
+          conversations: { b: conversation('b') }, activeConversationId: null,
+          activeConversationBySession: { second: 'b' },
+        });
+      }
+      let finish!: (value: unknown) => void;
+      invoke.mockReturnValueOnce(new Promise((resolve) => { finish = resolve; }));
+      const allocating = entry === '删除补位' ? store.deleteConversation('a') : bindings.onSessionConnected('conn-1', 'first');
+      await vi.waitFor(() => expect(invoke).toHaveBeenCalledOnce());
+      try {
+        await store.newConversation('first', 'conn-1');
+      } finally {
+        finish({ candidate: 0 });
+        await allocating;
+      }
+      expect(invoke).toHaveBeenCalledWith('plugin_cancel', { requestId: invoke.mock.calls[0][1].requestId });
+      expect(agentCreateConversation.mock.calls).toEqual([['first', undefined, 'model-2']]);
+      expect(useConversationStore.getState()).toMatchObject({
+        activeConversationId: 'new', activeConversationBySession: { first: 'new', second: 'b' },
+      });
+    });
+
+    it('同一标签不重复提交，不同标签独立；原连接重连后不能消费旧结果', async () => {
+      const session = { id: 'one', configId: 'conn', connectionId: 'local', status: 'connected' as const, createdAt: '' };
+      useSessionStore.setState({ sessions: { one: session } });
+      let finish!: (value: unknown) => void;
+      invoke.mockReturnValueOnce(new Promise((resolve) => { finish = resolve; }));
+      const first = createMainConversation('one', 'conn');
+      await expect(createMainConversation('one', 'conn')).rejects.toThrow('正在新建对话');
+      await createMainConversation('two', 'conn');
+      useSessionStore.setState({ sessions: { one: { ...session, connectionEpoch: 2 } } });
+      finish({ candidate: 1 });
+      await expect(first).rejects.toThrow('连接已变化');
+      expect(agentCreateConversation.mock.calls).toEqual([['two', undefined, 'model-2']]);
     });
   });
 

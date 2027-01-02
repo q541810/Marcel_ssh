@@ -285,6 +285,53 @@ describe('主动服务的宿主目标', () => {
     expect(targets[0].host.signal?.aborted).toBe(false);
   });
 
+  it.each(['停止等待', '撤销授权', '切换对话', '复核时取消', '更新凭据', '授权有效'])('插件新建：选模后仅在原操作仍有效时建库（%s）', async (change) => {
+    vi.stubGlobal('__TAURI_INTERNALS__', {});
+    const channel = createChannel('测试渠道', 'https://first.invalid');
+    const { settings } = useSettingsStore.getState();
+    const llmRegistry = { ...settings.llmRegistry, models: [createModel(channel.id, '甲')], channels: [channel] };
+    useSettingsStore.setState({ settings: { ...settings, llmRegistry } });
+    show('chat.create', 'A');
+    let finish!: (value: unknown) => void;
+    const decision = new Promise((resolve) => { finish = resolve; });
+    ipc.mockImplementation(async (cmd) => {
+      if (cmd === 'plugin_module_call') return decision;
+      if (cmd === 'plugin_cancel') return true;
+      if (cmd === 'agent_create_conversation') return 'new';
+      if (cmd === 'agent_list_conversations_by_connection') return [chat, other, { ...chat, id: 'new' }];
+      throw new Error('未预期的调用 ' + cmd);
+    });
+    const controller = new AbortController();
+    const verify = vi.fn(async () => {});
+    const pending = targets[0].host.actions['chat.create']!({ ...request(), signal: controller.signal, verify });
+    await vi.waitFor(() => expect(ipc).toHaveBeenCalledWith('plugin_module_call', expect.anything()));
+    if (change === '停止等待') controller.abort();
+    if (change === '撤销授权') verify.mockRejectedValueOnce(new Error('授权已失效'));
+    if (change === '切换对话') act(() => useConversationStore.setState({ activeConversationBySession: { one: 'B' } }));
+    if (change === '复核时取消') verify.mockImplementationOnce(async () => controller.abort());
+    if (change === '更新凭据') verify.mockImplementationOnce(async () => {
+      useSettingsStore.setState({ channelCredentialVersions: { [channel.id]: 1 } });
+    });
+    finish({ candidate: 0 });
+    if (change === '授权有效') {
+      await act(async () => { await expect(pending).resolves.toBe('已创建空白对话'); });
+      expect(verify).toHaveBeenCalledTimes(2);
+      expect(ipc.mock.calls.map(([cmd]) => cmd)).toEqual([
+        'plugin_module_call', 'agent_create_conversation', 'agent_list_conversations_by_connection',
+      ]);
+      expect(useConversationStore.getState().activeConversationBySession.one).toBe('A');
+      return;
+    }
+    if (change === '停止等待' || change === '复核时取消') {
+      await expect(pending).rejects.toMatchObject({ name: 'AbortError' });
+      if (change === '停止等待') expect(ipc).toHaveBeenCalledWith('plugin_cancel', { requestId: ipc.mock.calls[0][1].requestId });
+    } else {
+      const reason = change === '撤销授权' ? '授权已失效' : change === '切换对话' ? '操作目标已更改' : '可选模型已变化';
+      await expect(pending).rejects.toThrow(reason);
+    }
+    expect(ipc.mock.calls.map(([cmd]) => cmd)).not.toContain('agent_create_conversation');
+  });
+
   it('创建返回前重连也不覆盖新绑定，旧请求不再加载列表', async () => {
     show('chat.create');
     const target = targets[1].host;

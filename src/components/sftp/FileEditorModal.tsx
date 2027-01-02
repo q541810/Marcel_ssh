@@ -18,10 +18,10 @@ function DesktopEditor(props: SftpFileEditorProps) {
   const {
     containerRef: editorContainerRef, viewRef, loading, saving, dirty, error, setError,
     closing, onAnimationEnd: onExitAnimationEnd, handleClose, closeConfirmOpen, setCloseConfirmOpen,
-    handleSave, saveAndClose, discardAndClose, overwriteConfirmOpen, cancelOverwrite, confirmOverwrite,
+    handleSave, saveAndClose, discardAndClose, overwriteConfirmOpen, overwritePrompt, cancelOverwrite, confirmOverwrite,
   } = useSftpFileEditor(props, 'desktop', updateLineCount);
 
-  useEscapeLayer(!closing, handleClose);
+  useEscapeLayer(!closing, overwriteConfirmOpen ? cancelOverwrite : handleClose);
 
   return createPortal(
     <div className="fixed inset-0 z-50 flex items-center justify-center">
@@ -172,10 +172,8 @@ function DesktopEditor(props: SftpFileEditorProps) {
         {overwriteConfirmOpen && (
           <div className="modal-backdrop-enter absolute inset-0 z-20 flex items-center justify-center bg-black/60 backdrop-blur-sm">
             <div className="modal-panel-enter w-80 rounded-xl bg-surface-raised border border-edge shadow-2xl p-4">
-              <h3 className="text-read font-semibold text-amber-300 mb-2">文件已被外部修改</h3>
-              <p className="text-meta text-fg-secondary mb-4">
-                此文件在编辑期间被其他程序修改过。覆盖将丢失外部修改。
-              </p>
+              <h3 className="text-read font-semibold text-amber-300 mb-2">{overwritePrompt.title}</h3>
+              <p className="text-meta text-fg-secondary mb-4">{overwritePrompt.message}</p>
               <div className="flex justify-end gap-2">
                 <button
                   type="button"

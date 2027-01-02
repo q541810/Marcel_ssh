@@ -8,6 +8,7 @@ import { useSettingsStore } from '@/stores/settingsStore';
 import * as memoryApi from '@/lib/memoryApi';
 import { setForcedPlatform } from '@/platform';
 import { useMemoryStore } from '@/stores/memoryStore';
+import { useFileNavStore } from '@/stores/fileNavStore';
 
 (globalThis as Record<string, unknown>).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -151,6 +152,7 @@ function keyAuthError(code: string, message = '认证失败：用户名或密码
 
 beforeEach(() => {
   vi.clearAllMocks();
+  useFileNavStore.getState().clearNotice();
   useSettingsStore.setState({ settings: useSettingsStore.getInitialState().settings, loaded: true });
   mocks.privacy = false;
   mocks.connections = [PW_CONN];
@@ -219,6 +221,23 @@ describe('SSH 连接后打开的页面', () => {
     await click('生产机');
     expect(mocks.onConnected).toHaveBeenCalledWith('c1', session.id);
     expect(switchTab).not.toHaveBeenCalled();
+    expect(useFileNavStore.getState().notice).toBeNull();
+  });
+
+  it('SSH 成功后先落到助手，选模失败只提示重试，不再跳页或断开', async () => {
+    preferAgent();
+    let fail!: (error: Error) => void;
+    mocks.onConnected.mockReturnValueOnce(new Promise((_, reject) => { fail = reject; }));
+    render();
+    await click('生产机');
+    expect(switchTab).toHaveBeenCalledTimes(1);
+    expect(switchTab.mock.calls[0][0].detail.tab).toBe('agent');
+    await act(async () => fail(new Error('新建对话选模失败：服务已停用')));
+
+    expect(useFileNavStore.getState().notice?.text).toMatch(/已连接.*打开对话失败.*服务已停用.*重试/);
+    expect(mocks.connectWithSavedPassword).toHaveBeenCalledOnce();
+    expect(mocks.disconnect).not.toHaveBeenCalled();
+    expect(switchTab).toHaveBeenCalledTimes(1);
   });
 
   it('选择 Agent 后，等待密码输入，连上才切换一次', async () => {

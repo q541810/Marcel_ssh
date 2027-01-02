@@ -22,7 +22,8 @@ import { useTurnFoldStore } from './turnFoldStore';
 import { draftConversationIdFor, draftKeyFor, useAgentDraftStore } from './agentDraftStore';
 import { useSettingsStore } from './settingsStore';
 import { effectiveModelId } from '@/lib/llmRegistry';
-import { createMainConversation, keepExistingModels, selectConversationModel } from './conversationModels';
+import { createMainConversation, keepExistingModels, selectConversationModel, supersedePendingBinding } from './conversationModels';
+import { useSessionStore } from './sessionStore';
 import { interruptNoticeKind, type InterruptNoticeKind } from '@/lib/toolCatalog';
 import { isTaskBusy } from '@/lib/agentStatus';
 import { withTailTurnState } from '@/lib/agentTurnFold';
@@ -265,9 +266,60 @@ export function conversationHistoryInFlight(id: string): boolean {
 let activeSelectionGeneration = 0;
 let previewGeneration = 0;
 
-function confirmSelection() {
+function confirmSelection(sessionId?: string) {
   activeSelectionGeneration++;
   syncActiveGeneration++;
+  supersedePendingBinding(sessionId ?? useSessionStore.getState().activeSessionId);
+}
+
+/** 切标签只改变显示归属；同标签另选对话才使尚未落地的绑定作废。 */
+async function createAndBindConversation(
+  sessionId: string, connectionId: string, title?: string, focused?: () => boolean,
+): Promise<string> {
+  const get = useConversationStore.getState;
+  const previous = get().activeConversationBySession[sessionId];
+  const selection = new AbortController();
+  const supersede = () => selection.abort(new Error('对话已切换，请确认后重新发送'));
+  const current = () => {
+    if (get().activeConversationBySession[sessionId] !== previous) supersede();
+    if (selection.signal.aborted) throw selection.signal.reason;
+  };
+  const tracked = !!useSessionStore.getState().sessions[sessionId];
+  const inFocus = focused ?? (() => !tracked || useSessionStore.getState().activeSessionId === sessionId);
+  // 手动新建也是一次显式选择，不能让先前发起的历史加载在它之后抢回来。
+  if (!focused && title === undefined) {
+    activeSelectionGeneration++;
+    syncActiveGeneration++;
+  }
+  let conversation: AgentConversation;
+  try {
+    conversation = await createMainConversation(sessionId, connectionId, title, {
+      signal: selection.signal, current, supersede, automatic: !!focused,
+    });
+    current();
+  } catch (err) {
+    if (!selection.signal.aborted) throw err;
+    // 首发不能改投刚选中的另一条历史，由发送入口恢复草稿。
+    if (title !== undefined) throw selection.signal.reason;
+    return get().activeConversationBySession[sessionId] ?? '';
+  }
+  const { id } = conversation;
+  const active = inFocus();
+  useConversationStore.setState((state) => ({
+    conversations: reorderByUpdatedAt({ ...state.conversations, [id]: conversation }),
+    messages: { ...state.messages, [id]: [] },
+    historyCoverage: { ...state.historyCoverage, [id]: 'complete' },
+    activeConversationId: active ? id : state.activeConversationId,
+    activeConversationBySession: { ...state.activeConversationBySession, [sessionId]: id },
+    activeConversationByConnection: active && connectionId
+      ? rememberActiveForConnection(state.activeConversationByConnection, connectionId, id)
+      : state.activeConversationByConnection,
+  }));
+  if (title === undefined) {
+    await get().loadConnectionConversations(connectionId, () => inFocus() && get().activeConversationBySession[sessionId] === id);
+    useTaskStore.getState().clearConversationUnreadCompleted(id);
+  }
+  return id;
 }
 
 const conversationModelVersions = new Map<string, number>();
@@ -400,9 +452,7 @@ function detachRemovedBindings(state: ConversationState, ids: ReadonlySet<string
 
 /** 只恢复真正失去绑定的当前在线标签。后台标签切回时再补位。 */
 async function currentSessionForRecovery() {
-  const [{ useSessionStore }, { sessionConversationBindingManager: manager }] = await Promise.all([
-    import('./sessionStore'), import('./sessionConversationBindingManager'),
-  ]);
+  const { sessionConversationBindingManager: manager } = await import('./sessionConversationBindingManager');
   const { activeSessionId: sessionId, sessions } = useSessionStore.getState();
   const session = sessionId ? sessions[sessionId] : undefined;
   return sessionId && session?.status === 'connected' && session.configId
@@ -618,7 +668,7 @@ async function loadAndSelectConversation(
 ): Promise<{ targetSessionId: string | null } | void> {
   const get = useConversationStore.getState;
   const preview = stillCurrent ? ++previewGeneration : undefined;
-  if (intent === 'switch' && !stillCurrent) confirmSelection();
+  if (intent === 'switch' && !stillCurrent) confirmSelection(sessionId);
   const generation = activeSelectionGeneration;
   const superseded = () => activeSelectionGeneration !== generation
     || (preview !== undefined && preview !== previewGeneration);
@@ -643,7 +693,7 @@ async function loadAndSelectConversation(
     && current.activeConversationId !== conversationId) return;
   if (stillCurrent) {
     if (!stillCurrent()) return;
-    confirmSelection();
+    confirmSelection(sessionId);
   }
 
   const redirected = bindings?.sessionConversationBindingManager.focusOccupyingSession(
@@ -742,28 +792,8 @@ export const useConversationStore = create<ConversationState>((set, get) => ({
     }));
   },
 
-  newConversation: async (sessionId: string, connectionId: string, focused = () => true) => {
-    const conversation = await createMainConversation(sessionId, connectionId);
-    const { id } = conversation;
-    set((state) => ({
-      conversations: { ...state.conversations, [id]: conversation },
-      messages: { ...state.messages, [id]: [] },
-      historyCoverage: { ...state.historyCoverage, [id]: 'complete' },
-      activeConversationId: focused() ? id : state.activeConversationId,
-      activeConversationBySession: {
-        ...state.activeConversationBySession,
-        [sessionId]: id,
-      },
-      activeConversationByConnection: rememberActiveForConnection(
-        state.activeConversationByConnection,
-        connectionId,
-        id,
-      ),
-    }));
-    await get().loadConnectionConversations(connectionId, focused);
-    useTaskStore.getState().clearConversationUnreadCompleted(id);
-    return id;
-  },
+  newConversation: (sessionId, connectionId, focused) =>
+    createAndBindConversation(sessionId, connectionId, undefined, focused),
 
   switchConversation: (conversationId, sessionId, stillCurrent) =>
     loadAndSelectConversation(conversationId, sessionId, 'switch', stillCurrent),
@@ -1476,26 +1506,7 @@ export const useConversationStore = create<ConversationState>((set, get) => ({
           }
         }
       } else {
-        const newTitle = fallbackTitle.slice(0, 30);
-        const conversation = await createMainConversation(sessionId, connectionId, newTitle);
-        const newId = conversation.id;
-        conversationId = newId;
-        set((state) => ({
-          conversations: reorderByUpdatedAt({
-            ...state.conversations,
-            [newId]: conversation,
-          }),
-          messages: { ...state.messages, [newId]: [] },
-          historyCoverage: { ...state.historyCoverage, [newId]: 'complete' },
-          activeConversationId: newId,
-          activeConversationBySession: {
-            ...state.activeConversationBySession,
-            [sessionId]: newId,
-          },
-          activeConversationByConnection: connectionId
-            ? rememberActiveForConnection(state.activeConversationByConnection, connectionId, newId)
-            : state.activeConversationByConnection,
-        }));
+        return createAndBindConversation(sessionId, connectionId, fallbackTitle.slice(0, 30));
       }
     } else {
       conversationId = activeConversationId!;

@@ -12,6 +12,8 @@ import FileEditorModal from './FileEditorModal';
 const mocks = vi.hoisted(() => ({
   invoke: vi.fn(),
   write: vi.fn(async () => {}),
+  mtime: vi.fn(),
+  module: vi.fn(),
   check: vi.fn(),
   run: vi.fn(),
   closed: vi.fn(),
@@ -21,7 +23,7 @@ vi.mock('@tauri-apps/api/core', async (original) => ({
 }));
 vi.mock('@/lib/tauri', () => ({
   sftpReadFile: async () => ({ content: 'original\r\nline', mtime: 7, hasBom: true }),
-  sftpGetMtime: async () => 7,
+  sftpGetMtime: mocks.mtime,
   sftpWriteFile: mocks.write,
 }));
 
@@ -44,6 +46,8 @@ beforeEach(() => {
   Range.prototype.getClientRects = () => ({ length: 0, item: () => null }) as unknown as DOMRectList;
   Range.prototype.getBoundingClientRect = () => new DOMRect(0, 0, 0, 0);
   mocks.write.mockClear();
+  mocks.mtime.mockReset().mockResolvedValue(7);
+  mocks.module.mockReset().mockResolvedValue({ action: 'save' });
   mocks.closed.mockClear();
   mocks.check.mockReset().mockImplementation(async ({ kind }) => binding(kind));
   mocks.run.mockReset().mockResolvedValue({ text: 'changed\nline' });
@@ -51,6 +55,7 @@ beforeEach(() => {
     if (command === 'plugin_providers') return [binding('filePreview'), binding('fileEdit')];
     if (command === 'plugin_check_file_service') return mocks.check(args);
     if (command === 'plugin_file_service') return mocks.run(args);
+    if (command === 'plugin_module_call') return mocks.module(args);
     if (command === 'plugin_cancel') return true;
     throw new Error('unexpected command');
   });
@@ -87,6 +92,202 @@ describe.each(['desktop', 'mobile'])('%s 文本文件服务', (mode) => {
     ));
   }
 
+  const save = () => click(mobile ? '保存' : '保存 (Ctrl+S)');
+  const pressSave = () => act(async () => {
+    editor().contentDOM.dispatchEvent(new KeyboardEvent('keydown', {
+      key: 's', code: 'KeyS', ctrlKey: true, bubbles: true, cancelable: true,
+    }));
+  });
+  async function edit() {
+    await render();
+    await act(async () => {
+      editor().dispatch({ changes: { from: 0, insert: 'private ' } });
+    });
+  }
+
+  it('只交付时间戳，模块要求直接保存也不能跳过外部修改确认，明确覆盖不重复调用', async () => {
+    mocks.mtime.mockResolvedValueOnce(8);
+    await edit();
+    await save();
+    expect(mocks.module).toHaveBeenCalledWith({
+      id: 'marcel.editor.save', arguments: { remoteMtime: 8, loadedMtime: 7 }, requestId: expect.any(String),
+    });
+    expect(document.body.textContent).toContain('文件已被外部修改');
+    expect(document.body.textContent).not.toContain('插件要求确认保存');
+    expect(mocks.write).not.toHaveBeenCalled();
+    await click('覆盖保存');
+    expect(mocks.module).toHaveBeenCalledOnce();
+    expect(mocks.write).toHaveBeenCalledOnce();
+    expect(mocks.write).toHaveBeenCalledWith('s1', '/private/doc.txt', 'private original\r\nline', true);
+  });
+
+  it('文件已删除不调用模块，普通探测失败传 null，模块仍可要求确认', async () => {
+    mocks.mtime.mockRejectedValueOnce(new Error('No such file')).mockRejectedValueOnce(new Error('denied'));
+    mocks.module.mockResolvedValueOnce({ action: 'conflict' });
+    await edit();
+    await save();
+    expect(document.body.textContent).toContain('文件已不存在');
+    expect(mocks.module).not.toHaveBeenCalled();
+    await save();
+    expect(mocks.module.mock.calls[0][0].arguments).toEqual({ remoteMtime: null, loadedMtime: 7 });
+    expect(document.body.textContent).toContain('插件要求确认保存');
+    expect(document.body.textContent).not.toContain('外部修改');
+    expect(mocks.write).not.toHaveBeenCalled();
+    mocks.mtime.mockRejectedValueOnce(new Error('denied'));
+    await click('覆盖保存');
+    expect(mocks.write).toHaveBeenCalledOnce();
+    expect(mocks.module).toHaveBeenCalledOnce();
+  });
+
+  it.each([true, false])('等待模块时文件是否被删除：%s，确认覆盖前复核且不再调用模块', async (deleted) => {
+    let finish!: (value: unknown) => void;
+    mocks.module.mockReturnValueOnce(new Promise((resolve) => { finish = resolve; }));
+    await edit();
+    await save();
+    if (deleted) mocks.mtime.mockRejectedValueOnce({ kind: 'Ssh', message: 'No such file' });
+    await act(async () => finish({ action: 'conflict' }));
+    expect(mocks.write).not.toHaveBeenCalled();
+    await click('覆盖保存');
+    expect(mocks.module).toHaveBeenCalledOnce();
+    if (deleted) {
+      expect(mocks.write).not.toHaveBeenCalled();
+      expect(document.body.textContent).toContain('文件已不存在');
+      expect(editor().state.sliceDoc()).toBe('private original\r\nline');
+      expect(mocks.closed).not.toHaveBeenCalled();
+    } else {
+      expect(mocks.write).toHaveBeenCalledOnce();
+      expect(mocks.write).toHaveBeenCalledWith('s1', '/private/doc.txt', 'private original\r\nline', true);
+    }
+  });
+
+  it('插件确认不代替新出现的外部冲突确认，取消后保留草稿并允许重新保存', async () => {
+    mocks.module.mockResolvedValueOnce({ action: 'conflict' });
+    await edit();
+    await save();
+    expect(document.body.textContent).toContain('插件要求确认保存');
+    expect(document.body.textContent).not.toContain('外部修改');
+    await pressSave();
+    mocks.mtime.mockResolvedValue(8);
+    await click('覆盖保存');
+    expect(document.body.textContent).toContain('文件已被外部修改');
+    expect(document.body.textContent).toContain('覆盖将丢失外部修改');
+    expect(mocks.module).toHaveBeenCalledOnce();
+    expect(mocks.write).not.toHaveBeenCalled();
+    const cancel = [...document.querySelectorAll('button')].filter((b) => b.textContent === '取消').pop()!;
+    await act(async () => cancel.click());
+    expect(editor().state.sliceDoc()).toBe('private original\r\nline');
+    expect(mocks.write).not.toHaveBeenCalled();
+    await save();
+    await click('覆盖保存');
+    expect(mocks.module).toHaveBeenCalledTimes(2);
+    expect(mocks.write).toHaveBeenCalledOnce();
+  });
+
+  it('返回只取消插件确认，重新保存时仍检查外部修改和确认期间发生的删除', async () => {
+    mocks.module.mockResolvedValueOnce({ action: 'conflict' });
+    await edit();
+    await save();
+    await act(async () => {
+      if (mobile) window.__marcelHandleBack?.();
+      else document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+    });
+    expect(document.body.textContent).not.toContain('未保存的修改');
+    expect(mocks.closed).not.toHaveBeenCalled();
+    expect(mocks.write).not.toHaveBeenCalled();
+    mocks.mtime.mockResolvedValueOnce(8);
+    await pressSave();
+    expect(mocks.module).toHaveBeenCalledTimes(2);
+    expect(document.body.textContent).toContain('文件已被外部修改');
+    mocks.mtime.mockRejectedValueOnce(new Error('No such file'));
+    await click('覆盖保存');
+    expect(document.body.textContent).toContain('文件已不存在');
+    expect(mocks.module).toHaveBeenCalledTimes(2);
+    expect(mocks.write).not.toHaveBeenCalled();
+    expect(editor().state.sliceDoc()).toBe('private original\r\nline');
+  });
+
+  it('确认后等待远端复核时快捷键不重入，隐藏后旧探测结果不能触发写入', async () => {
+    mocks.module.mockResolvedValueOnce({ action: 'conflict' });
+    await edit();
+    await save();
+    let finish!: (mtime: number) => void;
+    mocks.mtime.mockReturnValueOnce(new Promise<number>((resolve) => { finish = resolve; }));
+    await click('覆盖保存');
+    await pressSave();
+    expect(mocks.module).toHaveBeenCalledOnce();
+    expect(mocks.write).not.toHaveBeenCalled();
+    await render(false);
+    await render();
+    await act(async () => finish(7));
+    expect(mocks.write).not.toHaveBeenCalled();
+    await save();
+    expect(mocks.module).toHaveBeenCalledTimes(2);
+    expect(mocks.write).toHaveBeenCalledOnce();
+  });
+
+  it('模块响应前远端才删除或修改，提交前仍会阻止写入', async () => {
+    mocks.mtime.mockResolvedValueOnce(7).mockRejectedValueOnce(new Error('No such file'))
+      .mockResolvedValueOnce(7).mockResolvedValueOnce(9);
+    await edit();
+    await save();
+    expect(document.body.textContent).toContain('文件已不存在');
+    await save();
+    expect(document.body.textContent).toContain('覆盖保存');
+    expect(mocks.module).toHaveBeenCalledTimes(2);
+    expect(mocks.write).not.toHaveBeenCalled();
+  });
+
+  it('取消、非法结果和调用失败均提示且保留草稿，允许重试', async () => {
+    mocks.module.mockResolvedValueOnce({ action: 'cancel' })
+      .mockResolvedValueOnce({ action: 'save', extra: true })
+      .mockRejectedValueOnce({ kind: 'PluginConflict', message: '授权已变化' });
+    await edit();
+    for (const message of ['已取消保存', '操作无效', '授权已变化']) {
+      await save();
+      expect(document.body.textContent).toContain(message);
+      expect(mocks.write).not.toHaveBeenCalled();
+      expect(editor().state.sliceDoc()).toBe('private original\r\nline');
+    }
+    await save();
+    expect(mocks.write).toHaveBeenCalledOnce();
+  });
+
+  it('快捷键与按钮共用一次在途保存，等待模块期间的新输入不混入提交', async () => {
+    let resolve!: (value: unknown) => void;
+    mocks.module.mockReturnValueOnce(new Promise((done) => { resolve = done; }));
+    await edit();
+    await pressSave();
+    await act(async () => { editor().dispatch({ changes: { from: 0, insert: 'more ' } }); });
+    await pressSave();
+    expect(mocks.module).toHaveBeenCalledOnce();
+    await act(async () => resolve({ action: 'save' }));
+    expect(mocks.write).toHaveBeenCalledWith('s1', '/private/doc.txt', 'private original\r\nline', true);
+    expect(editor().state.sliceDoc()).toBe('more private original\r\nline');
+    await save();
+    expect(mocks.write).toHaveBeenLastCalledWith('s1', '/private/doc.txt', 'more private original\r\nline', true);
+  });
+
+  it.each(['hide', 'close'])('等待保存时 %s，取消请求且旧结果不能写入或解除新请求的忙碌状态', async (change) => {
+    let first!: (value: unknown) => void;
+    let second!: (value: unknown) => void;
+    mocks.module.mockReturnValueOnce(new Promise((resolve) => { first = resolve; }))
+      .mockReturnValueOnce(new Promise((resolve) => { second = resolve; }));
+    await edit();
+    await save();
+    const { requestId } = mocks.module.mock.calls[0][0];
+    if (change === 'hide') await render(false);
+    else await act(async () => root.render(null));
+    expect(mocks.invoke).toHaveBeenCalledWith('plugin_cancel', { requestId });
+    if (change === 'hide') await render();
+    else await edit();
+    await save();
+    await act(async () => first({ action: 'save' }));
+    expect(mocks.write).not.toHaveBeenCalled();
+    expect(document.body.textContent).toContain('保存中');
+    await act(async () => second({ action: 'save' }));
+    expect(mocks.write).toHaveBeenCalledOnce();
+  });
+
   it('仅手动确认后传递当前文件名与全文，替换可单独撤销并沿用原始 BOM 和换行', async () => {
     await render();
     await act(async () => {
@@ -119,7 +320,7 @@ describe.each(['desktop', 'mobile'])('%s 文本文件服务', (mode) => {
     await click('插件编辑');
     await click('分享全文');
     await click('替换草稿');
-    await click(mobile ? '保存' : '保存 (Ctrl+S)');
+    await save();
     expect(mocks.write).toHaveBeenCalledOnce();
     expect(mocks.write).toHaveBeenCalledWith('s1', '/private/doc.txt', 'changed\r\nline', true);
   });

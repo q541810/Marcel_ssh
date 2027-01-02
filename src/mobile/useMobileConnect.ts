@@ -7,6 +7,7 @@ import { useConnectionStore } from '@/stores/connectionStore';
 import { useSessionStore } from '@/stores/sessionStore';
 import { useSettingsStore } from '@/stores/settingsStore';
 import { useSessionLifecycle } from '@/hooks/useSessionLifecycle';
+import { onInitialConversationFailure } from '@/stores/sessionConversationBindingManager';
 import { useConnectWithPassword } from '@/components/connection/useConnectWithPassword';
 import { useHostKeyMismatch } from '@/components/connection/useHostKeyMismatch';
 import { usePrivacyMode } from '@/hooks/usePrivacyMode';
@@ -35,7 +36,7 @@ export function useMobileConnect(onOpened?: () => void) {
       window.dispatchEvent(new Event('mobile:leave-connections'));
       onOpened?.();
     }
-    void onConnected(connId, sessionId).catch(() => {});
+    void onConnected(connId, sessionId).catch(onInitialConversationFailure(sessionId));
     const current = currentMobileTab();
     if (!openedFromSheet && current !== 'terminal') return;
     const active = useSessionStore.getState().getActiveSession();

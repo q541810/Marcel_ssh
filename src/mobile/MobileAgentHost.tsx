@@ -248,16 +248,6 @@ export default function MobileAgentHost({
     }
   }, [parentConversationId]);
 
-  const handleNewConversation = useCallback(async () => {
-    if (!canInteract || !ids) return;
-    try {
-      await newConversation(ids.sessionId, ids.configId);
-      setHistoryOpen(false);
-    } catch (err) {
-      console.error("Failed to create conversation:", err);
-    }
-  }, [canInteract, ids, newConversation]);
-
   const handleSelectConversation = useCallback(
     async (conversationId: string) => {
       try {
@@ -286,6 +276,16 @@ export default function MobileAgentHost({
   useEffect(() => () => {
     if (rollbackHintTimerRef.current) clearTimeout(rollbackHintTimerRef.current);
   }, []);
+
+  const handleNewConversation = useCallback(async () => {
+    if (!canInteract || !ids) return;
+    try {
+      await newConversation(ids.sessionId, ids.configId);
+      setHistoryOpen(false);
+    } catch (err) {
+      showRollbackHint(`新建对话失败：${getErrorMessage(err)}`);
+    }
+  }, [canInteract, ids, newConversation, showRollbackHint]);
 
   const onRollbackRestored = useCallback((removedCount: number) => {
     showRollbackHint(`已撤回 ${removedCount} 条消息，文字与附件已恢复到草稿`);

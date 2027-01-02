@@ -38,10 +38,8 @@ function createChat(sessionId: string, connectionId: string, current: () => void
     async 'chat.create'({ input, signal, verify }) {
       if (input) throw new Error('创建空白对话不接受额外参数。');
       await verify();
-      if (signal.aborted) throw new DOMException('已取消', 'AbortError');
-      current();
-      // 只把新对话放入列表。既不抢当前绑定，也不与首次连接时的标签分配争用。
-      await createMainConversation(sessionId, connectionId);
+      // 只把新对话放入列表。选模和建库均沿用本次请求的取消信号、授权与目标。
+      await createMainConversation(sessionId, connectionId, undefined, { signal, current, verify });
       if (signal.aborted) throw new DOMException('已取消', 'AbortError');
       current();
       try {
