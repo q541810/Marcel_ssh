@@ -7,6 +7,7 @@ use tokio::time::timeout;
 const NATIVE: &str = "native:marcel";
 const SAVE: &str = "marcel.editor.save";
 const MODEL: &str = "marcel.conversation.model";
+const ORDER: &str = "marcel.files.order";
 const HEADING: &str = "notebook.heading";
 const DEADLINE: Duration = Duration::from_secs(10);
 
@@ -280,6 +281,127 @@ async fn model_wrapper_can_choose_a_vision_candidate_but_not_one_past_the_end() 
             call(&host, MODEL, options).await.unwrap(),
             json!({"candidate":0})
         );
+    }
+}
+
+#[tokio::test]
+async fn file_order_wrapper_gets_only_display_metadata_and_can_extend_the_original() {
+    let source = r#"
+        export async function run(op, raw, host) {
+            const {input, available} = JSON.parse(raw);
+            if (op !== 1 || input.id !== 'marcel.files.order' || !available.includes(input.id)) throw Error();
+            if (Object.keys(input).sort().join() !== 'arguments,id' ||
+                Object.keys(input.arguments).sort().join() !== 'count,showHidden') throw Error();
+            const {showHidden, count} = input.arguments;
+            const {response} = await host.step({call:{id:input.id, input:input.arguments}});
+            if (response.id !== input.id) throw Error();
+            return {result:{keys:[{field:'modified',descending:showHidden},
+                ...response.result.keys, {field:count === 0 ? 'name' : 'size',descending:false}]}};
+        }
+    "#;
+    for slots in devices() {
+        let dir = tempfile::tempdir().unwrap();
+        let host = offline(&dir, slots);
+        let input = json!({"showHidden":true,"count":7});
+        let original = json!({"keys":[
+            {"field":"directory","descending":true},
+            {"field":"name","descending":false}
+        ]});
+        assert_eq!(call(&host, ORDER, input.clone()).await.unwrap(), original);
+        // 普通协作早已允许自定义 ID；旧接口范围的包也须经双向授权和选择。
+        wrap(&host, "files.wrapper", ORDER, source).await;
+        assert_eq!(
+            call(&host, ORDER, input.clone()).await.unwrap(),
+            json!({"keys":[
+                {"field":"modified","descending":true},
+                {"field":"directory","descending":true},
+                {"field":"name","descending":false},
+                {"field":"size","descending":false}
+            ]})
+        );
+        let empty = json!({"showHidden":false,"count":0});
+        assert!(matches!(
+            call(&host, ORDER, empty).await,
+            Err(PluginError::Invalid(_))
+        ));
+        choose(&host, "files.wrapper", ORDER, None).await;
+        assert!(binding(&host, NATIVE, ORDER).await.waiting_for_dependencies);
+        assert!(call(&host, ORDER, input.clone()).await.is_err());
+        choose(&host, NATIVE, ORDER, None).await;
+        assert_eq!(call(&host, ORDER, input).await.unwrap(), original);
+    }
+}
+
+#[tokio::test]
+async fn file_order_replacement_needs_authorization_and_revocation_is_not_a_reset() {
+    let source = r#"
+        export function run(op, raw) {
+            const {showHidden} = JSON.parse(raw).input.arguments;
+            return {result:{keys:[{field:showHidden ? 'path' : 'size',descending:true}]}};
+        }
+    "#;
+    for slots in devices() {
+        let dir = tempfile::tempdir().unwrap();
+        let host = offline(&dir, slots);
+        let item = plugin(&host, "files.replace", source, &[], |m| {
+            m["api"] = json!("^2.17");
+            m["permissions"]["optional"] = json!(["provide:marcel.files.order"]);
+            m["services"] = json!({"provides":[
+                {"id":ORDER,"name":"按大小排序","version":"1.0.0","op":1}
+            ]});
+        })
+        .await
+        .unwrap();
+        let row = binding(&host, NATIVE, ORDER).await;
+        assert!(matches!(
+            host.select_exchange(ExchangeChange {
+                consumer_id: row.consumer_id,
+                consumer_revision: row.consumer_revision,
+                kind: row.kind,
+                id: row.id,
+                selection: row.selection,
+                plugin_id: Some(item.manifest.id.clone()),
+                revision: Some(item.revision.clone()),
+            })
+            .await,
+            Err(PluginError::Denied(_))
+        ));
+        let authorized = host
+            .change(
+                item.manifest.id,
+                item.revision,
+                Change::Permissions,
+                vec!["provide:marcel.files.order".into()],
+                request(),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        let input = json!({"showHidden":false,"count":3});
+        let original = call(&host, ORDER, input.clone()).await.unwrap();
+        choose(&host, NATIVE, ORDER, Some("files.replace")).await;
+        assert_eq!(
+            call(&host, ORDER, input.clone()).await.unwrap(),
+            json!({"keys":[{"field":"size","descending":true}]})
+        );
+        for invalid in [
+            json!({"showHidden":false,"count":3,"path":"private"}),
+            json!({"showHidden":true,"count":3}),
+        ] {
+            assert!(matches!(
+                call(&host, ORDER, invalid).await,
+                Err(PluginError::Invalid(_))
+            ));
+        }
+        change(&host, &authorized, Change::Permissions)
+            .await
+            .unwrap();
+        let stale = binding(&host, NATIVE, ORDER).await;
+        assert_eq!(stale.plugin_id.as_deref(), Some("files.replace"));
+        assert!(stale.problem.is_some() && stale.revision.is_none());
+        assert!(call(&host, ORDER, input.clone()).await.is_err());
+        choose(&host, NATIVE, ORDER, None).await;
+        assert_eq!(call(&host, ORDER, input).await.unwrap(), original);
     }
 }
 

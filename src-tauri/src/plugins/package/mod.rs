@@ -73,7 +73,7 @@ pub(super) use services::{ResourceUsage, RESOURCES};
 pub use stores::StoreSpec;
 pub use ui::{UiContribution, UiWebPage};
 
-pub const API_VERSION: &str = "2.16.0";
+pub const API_VERSION: &str = "2.17.0";
 pub const HOST_INFO: &str = "host.info";
 pub const MODEL_PROVIDER: &str = "model.provider";
 pub(super) const PROVIDER_CHANNEL_PREFIX: &str = "marcel-model-v26-";
@@ -395,7 +395,10 @@ impl Manifest {
             Version::parse(&self.version).map_err(|_| invalid("插件版本须使用完整的语义版本号"))?;
         // 索引中的 api 可能宽至 ^2，仍需按实际声明筛掉缺少相应能力的宿主。
         let extensions = self.services.as_ref().filter(|s| s.has_extensions());
-        let minimum = if self.services.as_ref().is_some_and(Services::needs_216) {
+        let needs_ui_217 = self.needs_ui_since("2.17");
+        let minimum = if needs_ui_217 {
+            Version::new(2, 17, 0)
+        } else if self.services.as_ref().is_some_and(Services::needs_216) {
             Version::new(2, 16, 0)
         } else if self.services.as_ref().is_some_and(|s| {
             s.migration.is_some() || s.catalog.as_ref().is_some_and(|catalog| catalog.live)
@@ -456,6 +459,10 @@ impl Manifest {
             Version::new(2, 0, 0)
         };
         let api = target.check_versions(&self.api, self.app.as_deref(), minimum)?;
+        // 动态目录沿用原包的 api，不能只检查当前宿主是否认识新位置。
+        if needs_ui_217 && api.matches(&Version::new(2, 16, u64::MAX)) {
+            return Err(invalid("使用主导航布局时，api 下限须为 2.17 或更高"));
+        }
         self.check_runtime()?;
         self.check_format()?;
         let mut platforms = HashSet::new();

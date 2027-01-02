@@ -1,4 +1,5 @@
 import { describe, it, expect } from 'vitest';
+import uiSlots from './pluginUiSlots.json';
 
 /**
  * 过期措辞表：这些说法曾经是对的，后来代码改了、话没改，留着会把人（和 agent）往沟里带。
@@ -24,6 +25,18 @@ const DOCS = import.meta.glob(
 ) as Record<string, string>;
 
 const STALE_PHRASES: { pattern: RegExp; current: string }[] = [
+  {
+    pattern: /插件接口 2\.16\.0\*\*|到 `\^2\.15` 范围都包含 2\.16\.0|"app":"1\.18\.0","api":"2\.16\.0"/,
+    current: '接口 2.17 支持主导航布局和文件列表排序服务。',
+  },
+  {
+    pattern: /依赖下文两项 Marcel 内置服务|这两项服务只在当前设备作决定|调用和提供下列两项\[普通服务\]|依赖内置服务时建议写 `"api":"\^2\.15"`/,
+    current: '编辑器保存和新对话选模从接口 2.15 起可用，文件列表排序从 2.17 起可用。',
+  },
+  {
+    pattern: /从 2\.7 起，以下五个位置都能用 `wrap`|可暂时恢复这五个区域/,
+    current: '接口 2.17 新增主导航布局，和原有布局一样保留内置恢复入口。',
+  },
   {
     pattern: /插件接口 2\.15\.0\*\*|到 `\^2\.14` 范围都包含 2\.15\.0|"app":"1\.18\.0","api":"2\.15\.0"/,
     current: '接口 2.16 支持对话与任务引用、任务上下文、独立引擎、工具结果分享、本机凭据和按需响应头。',
@@ -277,14 +290,21 @@ describe('文档不过时：已知过期措辞不得再出现在描述当前事�
     expect(DOCS['/docs/plugin-api.md'].match(/插件接口 (\d+\.\d+\.\d+)/)?.[1]).toBe(api);
   });
 
-  it('插件接口文档列出 Marcel 当前通过普通协作开放的内置服务', () => {
+  it('插件界面指南列出每个公开位置', () => {
+    const guide = DOCS['/docs/plugin-ui.md'];
+    for (const id of Object.keys(uiSlots)) expect(guide).toContain(`\`${id}\``);
+  });
+
+  it('插件手册列出 Marcel 当前通过普通协作开放的内置服务', () => {
     const sources = import.meta.glob('/src-tauri/src/plugins/native.rs', {
       query: '?raw', import: 'default', eager: true,
     }) as Record<string, string>;
     const contracts = Object.values(sources)[0]?.matchAll(/\bid:\s*"(marcel\.[^"]+)"/g);
     const ids = Array.from(contracts ?? [], ([, id]) => id);
     expect(ids.length).toBeGreaterThan(0);
-    for (const id of ids) expect(DOCS['/docs/plugin-api.md']).toContain(id);
+    for (const file of ['/docs/plugin-api.md', '/docs/plugin-composition.md', '/docs/plugin-development.md']) {
+      for (const id of ids) expect(DOCS[file], file).toContain(id);
+    }
   });
 
   it('至少读到了 docs 与 README（glob 没坏）', () => {

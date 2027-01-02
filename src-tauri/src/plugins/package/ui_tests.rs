@@ -5,6 +5,8 @@ use super::*;
 
 #[path = "ui_component_tests.rs"]
 mod component_tests;
+#[path = "ui_navigation_tests.rs"]
+mod navigation_tests;
 
 fn bundle() -> Value {
     let mut m = serde_json::to_value(manifest()).unwrap();

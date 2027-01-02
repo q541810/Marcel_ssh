@@ -1,6 +1,8 @@
 # 本机插件接口 V2
 
-本文约定的是 **插件接口 2.16.0**。2.16 支持[引用连接、对话和任务，设置任务上下文](#对象引用与任务上下文)、[保存自管凭据和选取响应头](#自管凭据与响应头)，也允许[任务引擎独立运行和接收指定工具的公开结果](plugin-composition.md#使用任务引擎)。
+本文约定的是 **插件接口 2.17.0**。2.17 支持[调整主导航布局](plugin-ui.md#调整主导航布局)，也可通过普通协作服务[指定文件列表的排序规则](#接管内置服务和调用原实现)。
+
+2.16 支持[引用连接、对话和任务，设置任务上下文](#对象引用与任务上下文)、[保存自管凭据和选取响应头](#自管凭据与响应头)，也允许[任务引擎独立运行和接收指定工具的公开结果](plugin-composition.md#使用任务引擎)。
 
 2.15 支持用普通协作能力[接管内置服务和调用原实现](#接管内置服务和调用原实现)、在运行中[申请更新动态能力](#动态注册与发现)，以及在用户确认后[换包迁移](#换包迁移)。
 
@@ -78,11 +80,13 @@
 
 导入时先校验包和清单，按当前平台、接口、应用版本、运行环境、必需权限判断能否使用。预览不会执行**待安装包**。使用兼容导入时，用户选定的已安装转换器会先在独立实例中离线运行。未知必需权限会阻止安装，带后端模块的包中未知可选权限保留显示且不能授予。WASM 包还要核验模块摘要和实际导入导出。**静态导入的宿主函数必须全部存在**，把权限写成可选并不能解决函数缺失。
 
-旧包的 `^2.0` 到 `^2.15` 范围都包含 2.16.0，精确限定 `=2.6.0` 则不匹配。请按实际用到的最新能力填写 `api`。模型渠道至少需要 2.1，多步服务至少需要 2.2，`services.tools`、`providers` 和 `hooks` 至少需要 2.3，`ui` 至少需要 2.4。使用 `host` 节点、`provides`、`requires`、`publishes`、`subscribes` 或扩展记忆权限时至少需要 2.5。多供应商、额度、自动化、`agentMode`、`agentContext` 和 `workflow` 至少需要 2.6。JavaScript 模块、手动刷新动态目录、长任务及对话组合控制至少需要 2.7。主动宿主操作、扩展路由和会话卡片等 2.8 能力至少需要 2.8。兼容导入、任务引擎和工具编排等需要 2.9。替换内置查询工具、共享输入或显示共享选项需要 `^2.10`。`callTools`、`chainTools`、`toolChain`、`stores`、`storeImports` 和界面读取结构化状态至少需要 2.11。组件定义与引用至少需要 2.12，生命周期事件、相应任务等待条件和 `jobs[].service` 至少需要 2.13。
+旧包的 `^2.0` 到 `^2.16` 范围都包含 2.17.0，精确限定 `=2.6.0` 则不匹配。请按实际用到的最新能力填写 `api`。模型渠道至少需要 2.1，多步服务至少需要 2.2，`services.tools`、`providers` 和 `hooks` 至少需要 2.3，`ui` 至少需要 2.4。使用 `host` 节点、`provides`、`requires`、`publishes`、`subscribes` 或扩展记忆权限时至少需要 2.5。多供应商、额度、自动化、`agentMode`、`agentContext` 和 `workflow` 至少需要 2.6。JavaScript 模块、手动刷新动态目录、长任务及对话组合控制至少需要 2.7。主动宿主操作、扩展路由和会话卡片等 2.8 能力至少需要 2.8。兼容导入、任务引擎和工具编排等需要 2.9。替换内置查询工具、共享输入或显示共享选项需要 `^2.10`。`callTools`、`chainTools`、`toolChain`、`stores`、`storeImports` 和界面读取结构化状态至少需要 2.11。组件定义与引用至少需要 2.12，生命周期事件、相应任务等待条件和 `jobs[].service` 至少需要 2.13。
 
-使用 `modules`、`wrap`、`dispatch: "around"`、`js.external`、`services.resources` 或静态模型的 `$network` 至少需要 2.14。使用 `services.catalog.live: true` 或 `services.migration` 至少需要 2.15，请填写 `api: "^2.15"`。依赖下文两项 Marcel 内置服务的包也请把下限设为 2.15；旧宿主能识别普通 `provides` 和 `requires` 不代表有这些服务。
+使用 `modules`、`wrap`、`dispatch: "around"`、`js.external`、`services.resources` 或静态模型的 `$network` 至少需要 2.14。使用 `services.catalog.live: true` 或 `services.migration` 至少需要 2.15，请填写 `api: "^2.15"`。依赖内置服务 `marcel.editor.save` 或 `marcel.conversation.model` 的包也请把下限设为 2.15。
 
 在 `services.hostOperations` 中使用 `objects.current`、`objects.list`、`objects.open`、`objects.create` 或 `task.context`，在 `services.resources` 中使用 `credentials` 或 `responseHeaders`，或使用 `services.independentEngine`、`services.engineTools`，请填写 `api: "^2.16"`。这些能力须在原包声明，不能通过动态目录添加。旧包预留的可选权限不会自动启用新能力。
+
+使用主导航位置 `app.navigation` 或依赖内置服务 `marcel.files.order` 时，请填写 `api: "^2.17"`。旧宿主能识别普通 `provides` 和 `requires`，不代表它已经提供或会调用这项服务。
 
 即使填写更宽的范围，宿主也会核对实际能力。兼容旧版时请省略它不认识的字段，包括空数组。兼容 2.15 时请省略 `independentEngine` 和 `engineTools`，不要显式写 `false` 或 `[]`；兼容 2.14 时还要省略 `catalog.live`。
 
@@ -177,7 +181,7 @@
 
 ### 宿主函数与权限
 
-`host.info` 允许读取运行环境。导入 `marcel_v1.host_info(ptr: i32, cap: i32) -> i32` 时必须在清单声明该权限。授权后，宿主在目标内存中写入 UTF-8 JSON 并返回字节数，未授权返回 `-1`，空间不足返回 `-2`。无效内存访问会终止本次运行。成功示例为 `{"platform":"android","arch":"aarch64","app":"1.18.0","api":"2.16.0"}`，实际值取自当前宿主。
+`host.info` 允许读取运行环境。导入 `marcel_v1.host_info(ptr: i32, cap: i32) -> i32` 时必须在清单声明该权限。授权后，宿主在目标内存中写入 UTF-8 JSON 并返回字节数，未授权返回 `-1`，空间不足返回 `-2`。无效内存访问会终止本次运行。成功示例为 `{"platform":"android","arch":"aarch64","app":"1.18.0","api":"2.17.0"}`，实际值取自当前宿主。
 
 WASI 模块名为 `wasi_snapshot_preview1`。只提供下列标准签名，每一项导入都会被核对。
 
@@ -194,7 +198,7 @@ WASI 模块名为 `wasi_snapshot_preview1`。只提供下列标准签名，每�
 
 ## JavaScript 模块
 
-从 2.7 起可直接分发 ES 模块。根文件 `plugin.js` 导出命名函数 `run(op, input, host)`，同步和 `async` 都支持。`op` 是清单中的编号，`input` 是原始字符串。手动操作可直接处理字符串，涉及服务时先用 `JSON.parse(input)` 读取与 WASM 相同的多步输入。返回字符串时按原文交付，返回其他可序列化值时按 JSON 交付。声明并获准 `host.info` 后，`host.info` 为只读环境信息，否则为 `null`。
+从 2.7 起可直接分发 ES 模块。根文件 `plugin.js` 导出命名函数 `run(op, input, host)`，同步和 `async` 都支持。`op` 是清单中的非零无符号 32 位编号，以 JavaScript `Number` 传入。接口 2.17 修正了旧宿主把大于 `2147483647` 的编号传成负数的问题，工作流恢复和流式事件也按原编号调用。`input` 是原始字符串。手动操作可直接处理字符串，涉及服务时先用 `JSON.parse(input)` 读取与 WASM 相同的多步输入。返回字符串时按原文交付，返回其他可序列化值时按 JSON 交付。声明并获准 `host.info` 后，`host.info` 为只读环境信息，否则为 `null`。
 
 采用[多步协议](#多步操作)时可以在函数内 `await host.step({http: {route: "list"}})`，解析已批准路由的回包，再返回 `{result: ...}`。每次等待一个步骤。支持的步骤取决于当前入口及授权。申请调用本轮工具时，或在跨插件调用、事件、按需联网步骤中带 `resume` 时，宿主会释放整个实例。此时请直接返回多步协议对象，下一次调用从宿主交回的状态继续。流式模型仍由宿主按 `eventOp` 分帧调用，请求和事件共用本次实例。事件转换没有 `host.step`。
 
@@ -672,17 +676,19 @@ const { items, nextOffset } = JSON.parse(reply.result);
 
 ### 接管内置服务和调用原实现
 
-从 2.15 起，Marcel 在本机通过[普通协作能力](plugin-composition.md#声明服务和事件)调用插件，也可作为提供方。`native:marcel` 是宿主保留的协作身份，不是可安装的插件，也不是要填进 `call.id` 的能力名。这两项服务只在当前设备作决定，不是远程 API，也不是 `services.providers`、工具或事件。
+从 2.15 起，Marcel 在本机通过[普通协作能力](plugin-composition.md#声明服务和事件)调用插件，也可作为提供方。`native:marcel` 是宿主保留的协作身份，不是可安装的插件，也不是要填进 `call.id` 的能力名。下表中的服务只在当前设备作决定，不是远程 API，也不是 `services.providers`、工具或事件。编辑器保存与新对话选模从 2.15 起可用，文件列表排序从 2.17 起可用。
 
 | 能力 `id` | `input.arguments`（也就是反向调用的 `call.input`） | `result` 与原实现 |
 | --- | --- | --- |
 | `marcel.editor.save`（编辑器保存） | `{"loadedMtime":10,"remoteMtime":11}`。`loadedMtime` 为打开文件或上次保存后的基准修改时间，`remoteMtime` 为保存前探测的远程修改时间。两者都是无符号 64 位整数，后者也可为 `null`，两个字段都必填 | `{"action":"conflict"}`。`save` 继续保存，`cancel` 取消并保留编辑内容，`conflict` 要求用户确认覆盖。原实现仅在 `remoteMtime` 非空且与 `loadedMtime` 不同时返回 `conflict`，否则返回 `save` |
 | `marcel.conversation.model`（新对话选模） | `{"candidates":[{"vision":false},{"vision":true}]}`。非空数组，按本次允许的候选顺序排列，每项仅含是否支持图片的布尔值 `vision` | `{"candidate":1}`。只能返回从 0 开始且小于数组长度的整数下标，原实现返回 `{"candidate":0}` |
+| `marcel.files.order`（文件列表排序） | `{"showHidden":false,"count":12}`。`showHidden` 是是否显示隐藏项的布尔值，`count` 是过滤后的条目数（非负整数），两个字段都必填 | `{"keys":[{"field":"directory","descending":true},{"field":"name","descending":false}]}`。这是内置实现 `1.0.0` 的返回值：先按是否为目录降序（目录在前），再按名称升序 |
 
 参数和结果都不能多传字段，即使插件没有声明 `parameters` 或 `returns` 也会校验。只交换这些业务数据，不传文件或共享状态。原实现只处理传入的参数：反向调用不会写文件或创建对话。插件仍可按自己的其他授权保存或转发收到的数据。
 
 - **保存远程文件**时不发送文件名、路径或正文。探测失败时可能收到 `null`；已知文件不存在时直接停止。返回 `save` 也不能跳过已有的覆盖确认，宿主在写入前还会复核远端变化。用户确认覆盖时不再调用本项服务。
 - **新建主对话**时，首选模型占第 0 项，其后是用户允许且当前可用的额外候选；首选不可用时不会把其他模型递补为第 0 项。插件看不到模型名、渠道、密钥和对话内容。选择可能改变此次费用，不改全局偏好。它不同于[模型路由](#可替换的宿主服务)在模型请求时提出的切换建议。
+- **文件列表排序**只向插件询问规则，不传文件名、路径或逐项数据。`keys` 按排序优先级列出 1 至 4 项，每项只含 `field` 和布尔值 `descending`（`true` 降序，`false` 升序）。`field` 只能是 `directory`（是否为目录）、`name`（名称）、`size`（大小）或 `modified`（修改时间），同一字段不能重复。宿主在本地稳定排序，插件不能通过返回值增删条目。大小或修改时间未知时，不论升降序都排在已知值之后；同为未知时继续比较下一个键。修改时间来自目录查询（SFTP 为秒，Android 文档提供方为毫秒），不会逐项额外请求。桌面和手机的文件列表、手机应用内的 Linux、对端及授权目录选择器使用这条规则；不改变目录树或系统选择器。已选服务出错时，列表会显示错误，可点「重试」。
 
 两个方向分别授权、分别选择，只做一个方向就只声明相应一项：
 
@@ -740,6 +746,14 @@ return { result: { candidate: index < 0 ? 0 : index } }
 ```
 
 这个例子返回 `{"result":{"candidate":1}}`。若还要反向调用原实现，另加同名 `requires` 和 `require:marcel.conversation.model`，并选择「Marcel 内置实现」。参见[动态提供两项服务的 JavaScript 示例](plugin-javascript.md#运行时提议更新动态能力)。
+
+只接管文件列表排序时，提供 `marcel.files.order` 并申请 `provide:marcel.files.order`。例如，下面的完整回包保留目录优先，同类条目按修改时间从新到旧排列：
+
+```json
+{"result":{"keys":[{"field":"directory","descending":true},{"field":"modified","descending":true}]}}
+```
+
+若要先取得内置排序规则，再按需调整，另行声明同名 `requires`、获准 `require:marcel.files.order` 并连接「Marcel 内置实现」。[反向调用](plugin-composition.md#与内置服务协作)只返回规则，不会读取目录。
 
 未选择插件时 Marcel 用内置实现。已选插件失效、缺必需依赖或返回无效结果时，本次调用失败，不会自动换用其他插件或内置实现。补齐依赖、重新选择或点「恢复内置服务」并「确认恢复内置」后再试。改选会中止使用原连接的请求。
 

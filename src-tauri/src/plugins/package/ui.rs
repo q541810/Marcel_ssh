@@ -669,7 +669,7 @@ impl Manifest {
         self.needs_ui_since("2.6")
     }
 
-    fn needs_ui_since(&self, since: &str) -> bool {
+    pub(super) fn needs_ui_since(&self, since: &str) -> bool {
         self.ui.iter().any(|entry| {
             SLOTS
                 .get(&entry.slot)

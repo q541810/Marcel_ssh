@@ -86,7 +86,47 @@ pub(super) const CONTRACTS: &[Contract] = &[
             }
         },
     },
+    Contract {
+        id: "marcel.files.order",
+        name: "文件列表排序",
+        description: "显示远程文件列表或在应用内浏览手机授权目录、本机 Linux 文件时自动调用。仅发送是否显示隐藏文件和筛选后的条目数，不发送路径、文件名、逐项属性或内容。插件可指定按目录、名称、大小或修改时间排序，不能增删条目。",
+        check_input: |v| {
+            if fields(v, 2)
+                && v["showHidden"].is_boolean()
+                && v["count"].as_u64().is_some_and(|n| n <= 9_007_199_254_740_991)
+            {
+                Ok(())
+            } else {
+                Err(invalid_input())
+            }
+        },
+        check_result: check_file_order,
+        original: |_| json!({"keys":[
+            {"field":"directory","descending":true},
+            {"field":"name","descending":false}
+        ]}),
+        accept: |_, result| Ok(result),
+    },
 ];
+
+fn check_file_order(v: &Value) -> Result<()> {
+    const ALLOWED: &[&str] = &["directory", "name", "size", "modified"];
+    let keys = v["keys"].as_array().ok_or_else(invalid_result)?;
+    if !fields(v, 1) || keys.is_empty() || keys.len() > ALLOWED.len() {
+        return Err(invalid_result());
+    }
+    for (i, key) in keys.iter().enumerate() {
+        let field = key["field"].as_str().ok_or_else(invalid_result)?;
+        if !fields(key, 2)
+            || !key["descending"].is_boolean()
+            || !ALLOWED.contains(&field)
+            || keys[..i].iter().any(|k| k["field"] == field)
+        {
+            return Err(invalid_result());
+        }
+    }
+    Ok(())
+}
 
 fn fields(v: &Value, count: usize) -> bool {
     v.as_object().is_some_and(|o| o.len() == count)
@@ -164,6 +204,43 @@ impl PluginManager {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn file_order_accepts_only_display_metadata_and_distinct_sort_keys() {
+        let id = "marcel.files.order";
+        assert!(provides(id, "=1.0.0"));
+        for count in [0, 9_007_199_254_740_991_u64] {
+            assert!(invoke(id, &json!({"showHidden":true,"count":count})).is_ok());
+        }
+        for input in [
+            json!({"showHidden":false}),
+            json!({"count":1}),
+            json!({"showHidden":0,"count":1}),
+            json!({"showHidden":true,"count":-1}),
+            json!({"showHidden":true,"count":0.5}),
+            json!({"showHidden":true,"count":9_007_199_254_740_992_u64}),
+            json!({"showHidden":true,"count":1,"path":"private"}),
+            json!({"showHidden":true,"entries":[{"name":"private"}]}),
+        ] {
+            assert!(invoke(id, &input).is_err(), "{input}");
+        }
+        let check = contract(id).unwrap().check_result;
+        let key = json!({"field":"name","descending":true});
+        assert!(check(&json!({"keys":[key]})).is_ok());
+        for result in [
+            json!({"keys":key}),
+            json!({"keys":[]}),
+            json!({"keys":[key],"other":false}),
+            json!({"keys":[{"field":"name"}]}),
+            json!({"keys":[{"field":"name","descending":1}]}),
+            json!({"keys":[{"field":"name","descending":true,"other":0}]}),
+            json!({"keys":[{"field":"path","descending":true}]}),
+            json!({"keys":[key,{"field":"name","descending":false}]}),
+            json!({"keys":[key,key,key,key,key]}),
+        ] {
+            assert!(check(&result).is_err(), "{result}");
+        }
+    }
 
     #[test]
     fn only_contract_fields_cross_the_boundary_even_without_a_provider_schema() {
