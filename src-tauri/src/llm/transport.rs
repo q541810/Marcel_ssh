@@ -10,27 +10,46 @@ use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
 use crate::llm::error::{format_reqwest_error, is_context_overflow_error, LlmError};
-use crate::llm::provider::LlmConfig;
+use crate::llm::manager::RetryPolicy;
+use crate::llm::provider::{check_send, LlmConfig};
 use crate::plugins::{plugin_http_client, AccountCredential};
+
+tokio::task_local! { pub(super) static GUARDED_REQUEST: (); }
 
 /// 一个模型可用的服务接入点：持有配置与连接池。两种协议各建一个，互不共享状态。
 pub(crate) struct LlmHttp {
     config: LlmConfig,
     client: reqwest::Client,
+    guarded_client: tokio::sync::OnceCell<reqwest::Client>,
 }
 
 impl LlmHttp {
     pub(crate) fn new(config: LlmConfig) -> Result<Self, LlmError> {
-        let client = reqwest::Client::builder()
+        Ok(Self {
+            config,
+            client: Self::build_client(false)?,
+            guarded_client: tokio::sync::OnceCell::new(),
+        })
+    }
+
+    fn build_client(guarded: bool) -> Result<reqwest::Client, LlmError> {
+        let builder = reqwest::Client::builder()
             // 客户端与请求上都不设 reqwest 总超时——它从建连覆盖到 body 读完，
             // 会把超过时限的流式生成中途掐死（表现为「读取流式响应失败: …
             // operation timed out」）。等待响应头由 post_for_stream 用首字超时兜底，
             // 流式数据由各协议适配器的逐块看门狗兜底。
-            .pool_idle_timeout(Duration::from_secs(60))
+            .pool_idle_timeout(Duration::from_secs(60));
+        // reqwest 的重试和 307/308 重定向都会在宿主无法再次复核时重发正文。
+        let builder = if guarded {
+            builder
+                .redirect(reqwest::redirect::Policy::none())
+                .retry(reqwest::retry::never())
+        } else {
+            builder
+        };
+        builder
             .build()
-            .map_err(|e| LlmError::Config(format!("HTTP 客户端初始化失败: {}", e)))?;
-
-        Ok(Self { config, client })
+            .map_err(|e| LlmError::Config(format!("HTTP 客户端初始化失败: {}", e)))
     }
 
     pub(crate) fn config(&self) -> &LlmConfig {
@@ -124,6 +143,25 @@ impl LlmHttp {
         body_bytes: Vec<u8>,
         messages_len: usize,
     ) -> Result<reqwest::Response, LlmError> {
+        self.post_for_stream_with_guard(url, body_bytes, messages_len, None)
+            .await
+    }
+
+    pub(super) async fn post_for_stream_with_guard(
+        &self,
+        url: &str,
+        body_bytes: Vec<u8>,
+        messages_len: usize,
+        send_guard: Option<&dyn RetryPolicy>,
+    ) -> Result<reqwest::Response, LlmError> {
+        let client = if send_guard.is_some() || GUARDED_REQUEST.try_with(|_| ()).is_ok() {
+            self.guarded_client
+                .get_or_try_init(|| async { Self::build_client(true) })
+                .await?
+        } else {
+            &self.client
+        };
+        check_send(send_guard).await?;
         // Content-Type 只由 build_headers() 放一次。**不要**在这里再 .header() 一次：
         // reqwest 的 .header() 是 append 语义，叠加后会真的发出两条
         // `content-type: application/json`。宽松的服务端（OpenAI 官方）忍了，
@@ -137,7 +175,7 @@ impl LlmHttp {
         );
 
         let sent = post_until_headers(
-            &self.client,
+            client,
             url,
             self.build_headers()?,
             body_bytes,

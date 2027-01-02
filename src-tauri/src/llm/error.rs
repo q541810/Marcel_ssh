@@ -60,6 +60,10 @@ pub enum LlmError {
         transient: bool,
     },
 
+    /// 发送前复核失败不是模型故障，不重试并原样交还宿主。
+    #[error("{0}")]
+    SendDenied(Box<AppError>),
+
     /// 用户取消
     #[error("LLM 请求已取消")]
     Cancelled,
@@ -108,7 +112,7 @@ impl LlmError {
             LlmError::Network(_) => true,
             LlmError::ParseError(_) => false,
             LlmError::StreamFailed { transient, .. } => *transient,
-            LlmError::Cancelled => false,
+            LlmError::Cancelled | LlmError::SendDenied(_) => false,
             LlmError::Config(_) => false,
         }
     }
@@ -122,6 +126,7 @@ fn optional_code(code: &Option<String>) -> String {
 impl From<LlmError> for AppError {
     fn from(err: LlmError) -> Self {
         match err {
+            LlmError::SendDenied(error) => *error,
             LlmError::Cancelled => AppError::Cancelled("LLM 请求已取消".into()),
             LlmError::Config(msg) => AppError::Config(msg),
             // 等管理器用完重试机会后才归类，不把中途一次超时算到后续成功的请求。

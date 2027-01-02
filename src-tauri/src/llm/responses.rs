@@ -32,7 +32,7 @@ use tokio::sync::mpsc;
 
 use crate::llm::error::{format_reqwest_error, LlmError, RequestPhase};
 use crate::llm::provider::{
-    AgentStream, LlmConfig, LlmMessage, LlmProvider, LlmRole, StreamOptions, ToolDefinition,
+    LlmConfig, LlmMessage, LlmProvider, LlmRole, StreamOptions, ToolDefinition,
 };
 use crate::llm::responses_replay::{
     assistant_replay, is_encrypted_rejection, is_reasoning_request, normalize_base_url,
@@ -107,15 +107,11 @@ impl OpenAiResponsesProvider {
         options: StreamOptions<'_>,
         invalidated_provider_outputs: &mut Vec<String>,
     ) -> (Result<LlmMessage, LlmError>, RequestPhase) {
-        let StreamOptions {
-            sink,
-            max_tokens,
-            agent,
-        } = options;
+        let max_tokens = options.max_tokens;
         let config = self.config();
         let (body, tickets) = request_plan(config, messages, tools, max_tokens, false);
         let (result, phase) = self
-            .dispatch(body, agent, event_tx, sink, messages.len(), false)
+            .dispatch(body, options, event_tx, messages.len(), false)
             .await;
 
         // 规则 4：带着回程票被拒，丢票重发一次。
@@ -133,7 +129,7 @@ impl OpenAiResponsesProvider {
                     }
                     let (body, _) = request_plan(config, messages, tools, max_tokens, true);
                     let (repaired, phase) = self
-                        .dispatch(body, agent, event_tx, sink, messages.len(), true)
+                        .dispatch(body, options, event_tx, messages.len(), true)
                         .await;
                     return (repaired, phase);
                 }
@@ -146,12 +142,17 @@ impl OpenAiResponsesProvider {
     async fn dispatch(
         &self,
         mut body: Value,
-        agent: Option<&AgentStream>,
+        options: StreamOptions<'_>,
         event_tx: &mpsc::UnboundedSender<StreamEvent>,
-        sink: Option<TextSink<'_>>,
         messages_len: usize,
         repair: bool,
     ) -> (Result<LlmMessage, LlmError>, RequestPhase) {
+        let StreamOptions {
+            agent,
+            sink,
+            send_guard,
+            ..
+        } = options;
         let mut fallback = HttpFallback::Standard;
         if let Some(agent) = agent.filter(|a| !repair && !a.conversation_id.is_empty()) {
             // 严格的 HTTP 网关可能拒收新增字段。回退时只撤销 Marcel 临时注入的缓存键。
@@ -159,8 +160,10 @@ impl OpenAiResponsesProvider {
             if injected {
                 body["prompt_cache_key"] = Value::String(responses_ws::cache_key(agent));
             }
-            fallback = match responses_ws::try_stream(&self.http, agent, &mut body, event_tx, sink)
-                .await
+            fallback = match responses_ws::try_stream(
+                &self.http, agent, &mut body, event_tx, sink, send_guard,
+            )
+            .await
             {
                 Ok(result) => return result,
                 Err(reason) => reason,
@@ -181,7 +184,12 @@ impl OpenAiResponsesProvider {
         drop(body);
         let response = match self
             .http
-            .post_for_stream(&self.http.url("/responses"), bytes, messages_len)
+            .post_for_stream_with_guard(
+                &self.http.url("/responses"),
+                bytes,
+                messages_len,
+                send_guard,
+            )
             .await
         {
             Ok(resp) => resp,

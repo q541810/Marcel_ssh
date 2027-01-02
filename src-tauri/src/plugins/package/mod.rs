@@ -17,6 +17,8 @@ mod ui_nodes;
 #[cfg(test)]
 mod compatibility214_tests;
 #[cfg(test)]
+mod compatibility216_tests;
+#[cfg(test)]
 mod compatibility29_tests;
 #[cfg(test)]
 mod contract_tests;
@@ -67,10 +69,11 @@ pub(crate) use services::valid_account_header;
 pub use services::{
     AccountSpec, MigrationSpec, OAuthSpec, ServiceRoute, Services, SettingField, SettingKind,
 };
+pub(super) use services::{ResourceUsage, RESOURCES};
 pub use stores::StoreSpec;
 pub use ui::{UiContribution, UiWebPage};
 
-pub const API_VERSION: &str = "2.15.0";
+pub const API_VERSION: &str = "2.16.0";
 pub const HOST_INFO: &str = "host.info";
 pub const MODEL_PROVIDER: &str = "model.provider";
 pub(super) const PROVIDER_CHANNEL_PREFIX: &str = "marcel-model-v26-";
@@ -78,6 +81,9 @@ pub const ACCOUNT_USE: &str = "account.use";
 pub const STORAGE_LOCAL: &str = "storage.local";
 pub(super) const CODE_EXECUTE: &str = "code.execute";
 pub(super) const NETWORK_REQUEST: &str = "network.request";
+pub(super) const CREDENTIALS_LOCAL: &str = "credentials.local";
+pub(super) const NETWORK_RESPONSE_HEADERS: &str = "network.responseHeaders";
+pub(super) const ENGINE_TOOL_RESULTS: &str = "engine.toolResults";
 const NETWORK_PREFIX: &str = "network:";
 // 只描述宿主支持按路由授权。插件必须逐条声明，不能申请通配符。
 const NETWORK_ALL: &str = "network:*";
@@ -333,7 +339,7 @@ impl Manifest {
     pub fn check_grants(&self, grants: &[String]) -> Result<()> {
         self.check()?;
         self.check_job_grants(grants)?;
-        self.check_engine_text_grants(grants)?;
+        self.check_engine_read_grants(grants)?;
         self.check_store_grants(grants)?;
         let mut granted = HashSet::new();
         for key in grants {
@@ -389,7 +395,9 @@ impl Manifest {
             Version::parse(&self.version).map_err(|_| invalid("插件版本须使用完整的语义版本号"))?;
         // 索引中的 api 可能宽至 ^2，仍需按实际声明筛掉缺少相应能力的宿主。
         let extensions = self.services.as_ref().filter(|s| s.has_extensions());
-        let minimum = if self.services.as_ref().is_some_and(|s| {
+        let minimum = if self.services.as_ref().is_some_and(Services::needs_216) {
+            Version::new(2, 16, 0)
+        } else if self.services.as_ref().is_some_and(|s| {
             s.migration.is_some() || s.catalog.as_ref().is_some_and(|catalog| catalog.live)
         }) {
             Version::new(2, 15, 0)
@@ -530,7 +538,7 @@ impl Manifest {
             services.check_extensions(&self.permissions, &mut ops)?;
         }
         self.check_memory_permissions(&api, target)?;
-        self.check_engine_text_grants(&self.permissions.required)?;
+        self.check_engine_read_grants(&self.permissions.required)?;
         self.check_ui()?;
 
         if !platforms.contains(target.platform) {
@@ -604,6 +612,8 @@ impl Device<'static> {
             stores::STORE_READ_ALL,
             NETWORK_ALL,
             NETWORK_REQUEST,
+            NETWORK_RESPONSE_HEADERS,
+            CREDENTIALS_LOCAL,
             CODE_EXECUTE,
             extensions::TOOL_ALL,
             extensions::PROVIDER_ALL,
@@ -616,6 +626,7 @@ impl Device<'static> {
             MEMORY_EXTERNAL,
             ENGINE_USER_TEXT,
             ENGINE_REPLY_TEXT,
+            ENGINE_TOOL_RESULTS,
             ui::UI_ALL,
             ui::HOST_ALL,
             ui::STATE_ALL,
@@ -644,13 +655,14 @@ impl Device<'_> {
     }
 
     fn supports_permission(self, key: &str, manifest: &Manifest) -> bool {
-        if matches!(key, CODE_EXECUTE | NETWORK_REQUEST) {
+        if key == CODE_EXECUTE {
             return self.permissions.contains(&key)
                 && Version::parse(self.api).is_ok_and(|v| v >= Version::new(2, 14, 0))
-                && manifest.services.as_ref().is_some_and(|s| match key {
-                    CODE_EXECUTE => manifest.js_external(),
-                    _ => s.requests_network(),
-                });
+                && manifest.services.is_some()
+                && manifest.js_external();
+        }
+        if let Some(supported) = self.supports_resource(key, manifest) {
+            return supported;
         }
         if let Some(supported) = self.supports_component(key, manifest) {
             return supported;
@@ -658,8 +670,8 @@ impl Device<'_> {
         if let Some(supported) = self.supports_store(key, manifest) {
             return supported;
         }
-        if extensions::engine_text(key) {
-            return self.supports_engine_text(key, manifest);
+        if extensions::engine_read_permission(key) {
+            return self.supports_engine_read(key, manifest);
         }
         if let Some(supported) = self.supports_point(key, manifest) {
             return supported;

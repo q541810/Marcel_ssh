@@ -7,7 +7,7 @@ use serde_json::Value;
 
 use super::{
     has_visible_text, identifier, invalid, label, parameters, safe_text, Device, Manifest,
-    Permissions, Result, Services,
+    Permissions, Result, Services, ENGINE_TOOL_RESULTS,
 };
 
 pub const FILES_READ: &str = "files.read";
@@ -25,8 +25,11 @@ pub(super) fn memory_permission(key: &str) -> bool {
     matches!(key, MEMORY_MANAGE | MEMORY_REFLECT | MEMORY_EXTERNAL)
 }
 
-pub(super) fn engine_text(key: &str) -> bool {
-    matches!(key, ENGINE_USER_TEXT | ENGINE_REPLY_TEXT)
+pub(super) fn engine_read_permission(key: &str) -> bool {
+    matches!(
+        key,
+        ENGINE_USER_TEXT | ENGINE_REPLY_TEXT | ENGINE_TOOL_RESULTS
+    )
 }
 
 /// 通配符仅用于描述宿主能力。清单和实际授权都必须点名具体入口。
@@ -208,7 +211,7 @@ impl ServiceProvider {
 }
 
 impl Manifest {
-    fn engine_hook(&self) -> Option<&HookSpec> {
+    pub(super) fn engine_hook(&self) -> Option<&HookSpec> {
         self.services
             .as_ref()?
             .hooks
@@ -216,14 +219,14 @@ impl Manifest {
             .find(|hook| hook.event == HookEvent::AgentEngine)
     }
 
-    pub(super) fn check_engine_text_grants(&self, keys: &[String]) -> Result<()> {
-        if keys.iter().any(|key| engine_text(key))
+    pub(super) fn check_engine_read_grants(&self, keys: &[String]) -> Result<()> {
+        if keys.iter().any(|key| engine_read_permission(key))
             && !self
                 .engine_hook()
                 .is_some_and(|hook| keys.contains(&hook.permission()))
         {
             return Err(super::PluginError::Denied(
-                "允许任务引擎读取正文时，还须授权该插件接管任务流程".into(),
+                "允许任务引擎读取正文或工具结果时，还须授权该插件接管任务流程".into(),
             ));
         }
         Ok(())
@@ -269,9 +272,21 @@ impl Manifest {
 }
 
 impl Device<'_> {
-    pub(super) fn supports_engine_text(self, key: &str, manifest: &Manifest) -> bool {
+    pub(super) fn supports_engine_read(self, key: &str, manifest: &Manifest) -> bool {
+        let minor = if key == ENGINE_TOOL_RESULTS {
+            if manifest
+                .services
+                .as_ref()
+                .is_none_or(|s| s.engine_tools.is_empty())
+            {
+                return false;
+            }
+            16
+        } else {
+            9
+        };
         self.permissions.contains(&key)
-            && Version::parse(self.api).is_ok_and(|version| version >= Version::new(2, 9, 0))
+            && Version::parse(self.api).is_ok_and(|version| version >= Version::new(2, minor, 0))
             && manifest.engine_hook().is_some_and(|hook| {
                 self.permissions.contains(&HOOK_ALL)
                     || self.permissions.contains(&hook.permission().as_str())

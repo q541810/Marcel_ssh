@@ -2,7 +2,8 @@
 use super::tests::*;
 use super::*;
 use crate::llm::{
-    manager::LlmManager,
+    manager::{LlmManager, RetryPolicy},
+    provider::AgentStream,
     registry::ResponsesWsOptions,
     responses_ws_frame::{eligible, Frame},
     responses_ws_pool::MAX_CONNECTIONS,
@@ -15,6 +16,9 @@ use tokio::{
     time::{timeout, Duration},
 };
 use tokio_tungstenite::{accept_async, tungstenite::Message, WebSocketStream};
+
+#[path = "responses_send_guard_tests.rs"]
+mod send_guard_tests;
 
 type Socket = WebSocketStream<TcpStream>;
 
@@ -556,8 +560,10 @@ async fn expired_previous_restores_full_input_without_ws_options() {
 
 #[tokio::test]
 async fn streaming_keeps_full_request_only_for_prewarm() {
-    for prewarm in [false, true] {
+    for (prewarm, guarded) in [(false, false), (true, false), (true, true)] {
         let (_permit, listener, cfg, mut agent) = setup().await;
+        let guard = send_guard_tests::Guard::default();
+        let send_guard = guarded.then_some(&guard as &dyn RetryPolicy);
         agent.options.prewarm = prewarm;
         let http = LlmHttp::new(cfg).unwrap();
         let mut body = json!({
@@ -573,7 +579,7 @@ async fn streaming_keeps_full_request_only_for_prewarm() {
         // 读到首段就取消，检查流尚未结束时保留的请求，不能靠收尾时释放通过测试。
         timeout(Duration::from_secs(5), async {
             tokio::select! {
-                _ = crate::llm::responses_ws::try_stream(&http, &agent, &mut body, &tx, None) => {
+                _ = crate::llm::responses_ws::try_stream(&http, &agent, &mut body, &tx, None, send_guard) => {
                     panic!("未收到终态事件就结束了请求");
                 }
                 _ = async {
@@ -584,7 +590,7 @@ async fn streaming_keeps_full_request_only_for_prewarm() {
                 } => {}
             }
         }).await.unwrap();
-        if prewarm {
+        if prewarm && !guarded {
             assert_eq!(body, original);
         } else {
             assert!(body.is_null());

@@ -1,11 +1,12 @@
 //! 给插件开发者看的宿主目录。不读取插件库、账号、设置、文件或当前对话。
-use serde_json::{json, Value};
+use serde_json::{json, Map, Value};
 
 use super::{
     execution::SLOTS,
     package::{
-        EventDispatch, CODE_EXECUTE, FORMAT_VERSION, JS_COMPAT, JS_EXTERNAL, MAX_MANIFEST_BYTES,
-        MODEL_PROVIDER, NETWORK_REQUEST, PLATFORMS, RUNTIME_JS, RUNTIME_UI, RUNTIME_WASM,
+        EventDispatch, ResourceUsage, ACCOUNT_USE, CODE_EXECUTE, FORMAT_VERSION, JS_COMPAT,
+        JS_EXTERNAL, MAX_MANIFEST_BYTES, MODEL_PROVIDER, PLATFORMS, RESOURCES, RUNTIME_JS,
+        RUNTIME_UI, RUNTIME_WASM,
     },
     runtime::{
         JS_MAX_HEAP_BYTES, JS_MAX_IMPORT_DEPTH, JS_MAX_STACK_BYTES, WASM_LINEAR_MEMORY_BYTES,
@@ -13,6 +14,32 @@ use super::{
     AutomationEvent, Device, HookEvent, ModelAuth, ModelStreamFormat, ProviderKind,
     MAX_BUFFER_BYTES, MAX_PACKAGE_BYTES, MAX_PLUGIN_FILE_BYTES, STORAGE_LOCAL,
 };
+
+fn resource_catalog() -> Map<String, Value> {
+    RESOURCES
+        .into_iter()
+        .map(|spec| {
+            let mut entry = match spec.usage {
+                ResourceUsage::Network => json!({
+                    "step": spec.name, "approvalBy": ["origin", "method"],
+                    "duration": ["once", "session"], "useAccount": false,
+                    "modelRoute": "$network", "modelRequires": [MODEL_PROVIDER, spec.permission],
+                }),
+                ResourceUsage::Credential => json!({
+                    "step": "credential", "defaultScope": "plugin",
+                    "accountScope": "account", "accountRequires": [ACCOUNT_USE],
+                }),
+                ResourceUsage::ResponseHeaders(network) => json!({
+                    "step": network.name, "field": spec.name, "explicitNames": true,
+                    "requiresResource": network.name, "requires": [network.permission],
+                    "modelRequest": false,
+                }),
+            };
+            entry["permission"] = spec.permission.into();
+            (spec.name.to_owned(), entry)
+        })
+        .collect()
+}
 
 /// 这里只回答宿主支持什么。权限名中的通配符是宿主能力类别，不能当作已授权项。
 pub fn capability_catalog() -> Value {
@@ -43,9 +70,7 @@ pub fn capability_catalog() -> Value {
         "around": {"step":"wrap", "servicePermission":"require:<id>",
             "publisherPermission":"point:<id>", "responderPermission":"respond:<id>",
             "before":"ascendingPluginId", "after":"reverse", "shortCircuit":true},
-        "resources": {"network": {"step":"network", "permission":NETWORK_REQUEST,
-            "approvalBy":["origin", "method"], "duration":["once", "session"], "useAccount":false,
-            "modelRoute":"$network", "modelRequires":[MODEL_PROVIDER, NETWORK_REQUEST]}},
+        "resources": resource_catalog(),
         "permissions": device.permissions,
         "providers": ProviderKind::ALL,
         "hooks": HookEvent::ALL,
@@ -82,6 +107,34 @@ pub fn capability_catalog() -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::plugins::package::NETWORK_REQUEST;
+
+    #[test]
+    fn resource_catalog_matches_manifest_permissions_and_step_requirements() {
+        let catalog = capability_catalog();
+        let resources = catalog["resources"].as_object().unwrap();
+        assert_eq!(resources.len(), RESOURCES.len());
+        for spec in RESOURCES {
+            let entry = &resources[spec.name];
+            assert_eq!(entry["permission"], spec.permission);
+            assert!(Device::CURRENT.permissions.contains(&spec.permission));
+        }
+        let credentials = &resources["credentials"];
+        assert_eq!(credentials["step"], "credential");
+        assert_eq!(credentials["permission"], "credentials.local");
+        assert!(credentials.get("requiresResource").is_none());
+        assert_eq!(credentials["defaultScope"], "plugin");
+        assert_eq!(credentials["accountScope"], "account");
+        assert_eq!(credentials["accountRequires"], json!(["account.use"]));
+        let headers = &resources["responseHeaders"];
+        assert_eq!(headers["permission"], "network.responseHeaders");
+        assert_eq!(headers["requiresResource"], "network");
+        assert_eq!(headers["requires"], json!(["network.request"]));
+        assert_eq!(headers["step"], "network");
+        assert_eq!(headers["field"], "responseHeaders");
+        assert_eq!(headers["explicitNames"], true);
+        assert_eq!(headers["modelRequest"], false);
+    }
 
     #[test]
     fn capability_catalog_uses_host_declarations_without_installation_state() {

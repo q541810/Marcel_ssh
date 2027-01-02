@@ -27,6 +27,7 @@ pub(super) struct Registry {
     pub(super) catalog_previews: super::catalog::Previews,
     pub(super) invocations: super::invocation::Requests,
     pub(super) resources: super::resources::Resources,
+    pub(super) task_contexts: super::task_context::Contexts,
     /// 保存新密钥与清理孤立修订互斥，不占用数据库锁等系统密钥链。
     key_changes: Mutex<()>,
     pub(super) refreshes: accounts::Refreshes,
@@ -109,6 +110,7 @@ impl Registry {
             catalog_previews: Default::default(),
             invocations: Default::default(),
             resources: Default::default(),
+            task_contexts: Default::default(),
             key_changes: Mutex::new(()),
             refreshes: Default::default(),
         }
@@ -157,8 +159,11 @@ impl Registry {
         };
         let registered = self.with_db(|db| {
             Ok(db.query_row(
-                "SELECT EXISTS(SELECT 1 FROM model_key_slots) OR EXISTS(SELECT 1 FROM plugin_account_slots)",
-                [], |row| row.get::<_, bool>(0),
+                "SELECT EXISTS(SELECT 1 FROM model_key_slots)
+                     OR EXISTS(SELECT 1 FROM plugin_account_slots)
+                     OR EXISTS(SELECT 1 FROM plugin_local_credential_slots WHERE live=0)",
+                [],
+                |row| row.get::<_, bool>(0),
             )?)
         });
         if !matches!(registered, Ok(true)) {
@@ -174,6 +179,7 @@ impl Registry {
     fn cleanup_credentials_locked(&self) {
         self.cleanup_model_keys_locked();
         self.cleanup_accounts_locked();
+        self.cleanup_local_credentials_locked();
     }
 
     fn open(&self) -> rusqlite::Result<Connection> {
@@ -238,6 +244,7 @@ impl Registry {
                 "CREATE TABLE IF NOT EXISTS model_key_slots(revision TEXT PRIMARY KEY NOT NULL);",
             )?;
             accounts::init(&tx)?;
+            super::credentials_local::init(&tx)?;
             storage::init(&tx)?;
             super::stores::init(&tx)?;
             bindings::init(&tx)?;

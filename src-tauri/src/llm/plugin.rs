@@ -11,8 +11,11 @@ use tokio::sync::{mpsc, watch};
 use zeroize::Zeroizing;
 
 use super::error::{LlmError, RequestPhase};
+use super::manager::RetryPolicy;
 use super::openai::{build_request_body_bytes_with_max_tokens, ChatChunk, ChatOutput};
-use super::provider::{LlmConfig, LlmMessage, LlmProvider, ToolDefinition};
+use super::provider::{
+    check_send, LlmConfig, LlmMessage, LlmProvider, StreamOptions, ToolDefinition,
+};
 use super::registry::plugin_channel_id;
 use super::stream_common::TextSink;
 use super::streaming::StreamEvent;
@@ -114,7 +117,7 @@ fn model_outcome<T>(result: &Result<T, LlmError>) -> PluginRunOutcome {
             PluginRunOutcome::Service
         }
         Err(LlmError::ParseError(_)) => PluginRunOutcome::Invalid,
-        Err(LlmError::Config(_)) => PluginRunOutcome::Runtime,
+        Err(LlmError::Config(_) | LlmError::SendDenied(_)) => PluginRunOutcome::Runtime,
     }
 }
 
@@ -180,6 +183,34 @@ impl LlmProvider for PluginProvider {
         sink: Option<TextSink<'_>>,
         max_tokens: Option<u32>,
     ) -> (Result<LlmMessage, LlmError>, RequestPhase) {
+        self.execute_stream_tracked(
+            messages,
+            tools,
+            event_tx,
+            StreamOptions {
+                sink,
+                max_tokens,
+                ..Default::default()
+            },
+            &mut Vec::new(),
+        )
+        .await
+    }
+
+    async fn execute_stream_tracked(
+        &self,
+        messages: &[LlmMessage],
+        tools: &[ToolDefinition],
+        event_tx: &mpsc::UnboundedSender<StreamEvent>,
+        options: StreamOptions<'_>,
+        _invalidated_provider_outputs: &mut Vec<String>,
+    ) -> (Result<LlmMessage, LlmError>, RequestPhase) {
+        let StreamOptions {
+            sink,
+            max_tokens,
+            send_guard,
+            ..
+        } = options;
         let mut phase = RequestPhase::Probing;
         let mut session = match self.session(None).await {
             Ok(session) => session,
@@ -222,19 +253,24 @@ impl LlmProvider for PluginProvider {
                 );
                 let text = std::str::from_utf8(&input)
                     .map_err(|_| LlmError::Config("模型请求编码无效".into()))?;
+                // 排队获取实例和读取本机密钥期间，任务资料可能已被撤销。
+                check_send(send_guard).await?;
                 session.request(text).await.map_err(plugin_error)?
             };
             let timeout = self.config.first_byte_timeout();
             let response = if network {
                 // 此分支只使用插件本次给出的网络请求。拒绝、撤权、格式错误都不能
                 // 落到固定 POST，也不读取或刷新当前账号。
-                let response = session
-                    .send_network(request, timeout)
+                let send = session
+                    .prepare_network(request, timeout)
                     .await
                     .map_err(plugin_error)?;
+                // 同意某个网络目的地不表示任务资料仍获准发送。
+                check_send(send_guard).await?;
+                let response = send.await.map_err(plugin_error)?;
                 LlmHttp::check_plugin_response(response, timeout).await?
             } else {
-                post_fixed(&mut session, &mut credential, request, timeout).await?
+                post_fixed(&mut session, &mut credential, request, timeout, send_guard).await?
             };
             let mut guard = StreamGuard::new(credential);
             let mut output = ChatOutput::default();
@@ -301,6 +337,7 @@ async fn post_fixed(
     credential: &mut Option<AccountCredential>,
     request: String,
     timeout: Duration,
+    send_guard: Option<&dyn RetryPolicy>,
 ) -> Result<reqwest::Response, LlmError> {
     // 旧协议始终把整个对象当作正文，不识别 network 等业务字段。
     let body = validate_body(request)?;
@@ -312,6 +349,7 @@ async fn post_fixed(
         *credential = Some(session.credential().await.map_err(plugin_error)?);
     }
     session.verify_revision().await.map_err(plugin_error)?;
+    check_send(send_guard).await?;
     check_active(&cancel)?;
     let response = LlmHttp::post_plugin_stream(
         &session.provider().endpoint,

@@ -1,6 +1,11 @@
 //! 按需网络只承载插件自己的请求。审批绑定规范源和方法，不从固定路由、
 //! 账号或宿主浏览器取得凭据，也不让远端决定下一次访问的目标。
-use std::{future::Future, sync::Arc, time::Duration};
+use std::{
+    collections::{BTreeMap, HashSet},
+    future::Future,
+    sync::Arc,
+    time::Duration,
+};
 
 use reqwest::{
     header::{HeaderMap, HeaderName, HeaderValue, CONTENT_TYPE},
@@ -14,7 +19,7 @@ use zeroize::Zeroizing;
 use super::{active, bad_step, http, object, present, Authority, PluginError, Result, Workflow};
 use crate::plugins::{
     json_size,
-    package::{valid_account_header, NETWORK_REQUEST},
+    package::{valid_account_header, NETWORK_REQUEST, NETWORK_RESPONSE_HEADERS},
     resources::{self, Permit},
     MAX_BUFFER_BYTES,
 };
@@ -34,12 +39,14 @@ pub(in crate::plugins) struct Network {
 }
 
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct Request {
     endpoint: String,
     method: String,
     #[serde(default, deserialize_with = "http::read_query")]
     headers: Option<Map<String, Value>>,
+    #[serde(default, deserialize_with = "read_response_headers")]
+    response_headers: Option<HashSet<HeaderName>>,
     #[serde(default, deserialize_with = "http::read_query")]
     query: Option<Map<String, Value>>,
     #[serde(default, deserialize_with = "present")]
@@ -67,6 +74,24 @@ impl TryFrom<Box<RawValue>> for Network {
 
 fn too_large() -> PluginError {
     PluginError::Limit("网络请求或响应超过插件声明的缓冲区容量".into())
+}
+
+fn read_response_headers<'de, D: serde::Deserializer<'de>>(
+    de: D,
+) -> std::result::Result<Option<HashSet<HeaderName>>, D::Error> {
+    let invalid = || serde::de::Error::custom("请逐项指定有效且不重复的响应头名称");
+    let mut names = HashSet::new();
+    for raw in Vec::<String>::deserialize(de)? {
+        let name = HeaderName::from_bytes(raw.as_bytes()).map_err(|_| invalid())?;
+        // HTTP 字段名本身允许星号，但这里不接受通配选择。HeaderName 按小写去重。
+        if raw.contains('*') || !names.insert(name) {
+            return Err(invalid());
+        }
+    }
+    if names.is_empty() {
+        return Err(invalid());
+    }
+    Ok(Some(names))
 }
 
 fn invalid_headers() -> PluginError {
@@ -146,8 +171,8 @@ fn model_error(error: reqwest::Error) -> PluginError {
 
 impl Request {
     fn prepare(self, total: Option<Duration>) -> Result<(String, Method, RequestBuilder)> {
-        // 只有多步调用能交回实例。最终模型请求没有下一步可恢复。
-        if self.resume.is_some() {
+        // 普通步骤核权后会取走这两项。最终模型请求没有下一步可以交付它们。
+        if self.resume.is_some() || self.response_headers.is_some() {
             return Err(bad_step());
         }
         let method = match self.method.as_str() {
@@ -221,14 +246,13 @@ async fn guarded<T>(
     Ok(result)
 }
 
-/// 普通步骤与显式选择按需网络的模型渠道共用发送出口。拿到响应头后，
-/// 消费者须在读取和交付期间继续核验同一份许可，不能重新申请来恢复旧流。
-pub(in crate::plugins) async fn send(
+/// 审批和传输分开，让调用方在用户决定后复核资料来源。请求与许可只能成对消费。
+pub(in crate::plugins) async fn prepare<'a>(
     step: Network,
-    authority: &Authority,
-    cancel: &watch::Receiver<bool>,
-    transfer: Transfer<'_>,
-) -> Result<(Response, Permit)> {
+    authority: &'a Authority,
+    cancel: &'a watch::Receiver<bool>,
+    transfer: Transfer<'a>,
+) -> Result<impl Future<Output = Result<(Response, Permit)>> + 'a> {
     active(cancel)?;
     let total = matches!(transfer, Transfer::Step(_)).then_some(http::REQUEST_TIMEOUT);
     let (origin, method, request) = step.request.prepare(total)?;
@@ -239,23 +263,26 @@ pub(in crate::plugins) async fn send(
         }
         Transfer::Model(_) => resources::authorize(authority, &origin, method, cancel).await?,
     };
-    active(cancel)?;
-    // 审批与撤权复核不消耗发包预算，且不能把失效当作可重试的连接失败。
-    let (timeout, classify): (_, fn(reqwest::Error) -> PluginError) = match transfer {
-        Transfer::Step(_) => (http::REQUEST_TIMEOUT, http::network_error),
-        Transfer::Model(timeout) => (timeout, model_error),
-    };
-    let send = http::send_request(&authority.registry, ROUTE, request, cancel, classify);
-    let response = guarded(&permit, cancel, async {
-        tokio::time::timeout(timeout, send)
-            .await
-            .map_err(|_| match transfer {
-                Transfer::Step(_) => http::timeout_error(),
-                Transfer::Model(_) => PluginError::ModelTimeout,
-            })?
+    Ok(async move {
+        active(cancel)?;
+        permit.check_local()?;
+        // 审批与撤权复核不消耗发包预算，且不能把失效当作可重试的连接失败。
+        let (timeout, classify): (_, fn(reqwest::Error) -> PluginError) = match transfer {
+            Transfer::Step(_) => (http::REQUEST_TIMEOUT, http::network_error),
+            Transfer::Model(timeout) => (timeout, model_error),
+        };
+        let send = http::send_request(&authority.registry, ROUTE, request, cancel, classify);
+        let response = guarded(&permit, cancel, async {
+            tokio::time::timeout(timeout, send)
+                .await
+                .map_err(|_| match transfer {
+                    Transfer::Step(_) => http::timeout_error(),
+                    Transfer::Model(_) => PluginError::ModelTimeout,
+                })?
+        })
+        .await?;
+        Ok((response, permit))
     })
-    .await?;
-    Ok((response, permit))
 }
 
 impl Workflow {
@@ -277,6 +304,19 @@ impl Workflow {
         if step.size > self.capacity {
             return Err(too_large());
         }
+        let requested = step.request.response_headers.take();
+        if requested.is_some() {
+            // 跨插件时 self 是实际接收方，不能借用根调用者的资源或授权。
+            if !self
+                .services
+                .resources
+                .iter()
+                .any(|r| r == "responseHeaders")
+            {
+                return Err(PluginError::Denied("插件未声明读取网络响应头资源".into()));
+            }
+            self.require(NETWORK_RESPONSE_HEADERS, "读取网络响应头")?;
+        }
         let resume = step.request.resume.take();
         let paused = if let Some(raw) = &resume {
             let mut de = serde_json::Deserializer::from_str(raw.get());
@@ -290,12 +330,19 @@ impl Workflow {
         } else {
             None
         };
-        let (response, permit) =
-            send(step, authority, cancel, Transfer::Step(&self.target)).await?;
-        let reply = guarded(
+        let send = prepare(step, authority, cancel, Transfer::Step(&self.target)).await?;
+        let (response, permit) = send.await?;
+        // 回包可能含插件自己的会话凭据。复核授权和恢复实例期间失败也要清空它。
+        let mut reply = guarded(
             &permit,
             cancel,
-            read_response(response, self.capacity, cancel, resume.as_deref()),
+            read_response(
+                response,
+                self.capacity,
+                cancel,
+                resume.as_deref(),
+                requested.as_ref(),
+            ),
         )
         .await?;
         if let Some((paused, reservation)) = paused {
@@ -307,8 +354,28 @@ impl Workflow {
             )
             .await?;
         }
-        Ok(reply)
+        Ok(std::mem::take(&mut *reply))
     }
+}
+
+fn selected_headers<'a>(
+    headers: &'a HeaderMap,
+    requested: &'a HashSet<HeaderName>,
+) -> Result<BTreeMap<&'a str, Vec<&'a str>>> {
+    let mut selected = BTreeMap::new();
+    for name in requested {
+        // Set-Cookie 等字段的值自身可以包含逗号，不拼接、不拆分、不写入 Cookie 仓库。
+        for value in headers.get_all(name).iter() {
+            let text = std::str::from_utf8(value.as_bytes()).map_err(|_| {
+                PluginError::Runtime("插件网络服务返回了无效的 UTF-8 响应头".into())
+            })?;
+            selected
+                .entry(name.as_str())
+                .or_insert_with(Vec::new)
+                .push(text);
+        }
+    }
+    Ok(selected)
 }
 
 async fn read_response(
@@ -316,7 +383,8 @@ async fn read_response(
     capacity: usize,
     cancel: &watch::Receiver<bool>,
     resume: Option<&RawValue>,
-) -> Result<String> {
+    requested: Option<&HashSet<HeaderName>>,
+) -> Result<Zeroizing<String>> {
     #[derive(Serialize)]
     struct Envelope<'a> {
         network: Reply<'a>,
@@ -330,6 +398,8 @@ async fn read_response(
         text: &'a str,
         #[serde(skip_serializing_if = "Option::is_none")]
         content_type: Option<&'a str>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        headers: Option<BTreeMap<&'a str, Vec<&'a str>>>,
     }
 
     // 非 2xx 也是插件协议的一部分；不据此刷新宿主账号，也不交付其余响应头。
@@ -345,11 +415,16 @@ async fn read_response(
                 .headers()
                 .get(CONTENT_TYPE)
                 .and_then(|v| v.to_str().ok()),
+            headers: requested
+                .map(|names| selected_headers(response.headers(), names))
+                .transpose()?,
         },
     };
     // 控制字符经过 JSON 转义可膨胀六倍，按实际编码算完再分配交付字符串。
     if json_size(&envelope).map_err(|_| bad_step())? > capacity {
         return Err(too_large());
     }
-    serde_json::to_string(&envelope).map_err(|_| bad_step())
+    serde_json::to_string(&envelope)
+        .map(Zeroizing::new)
+        .map_err(|_| bad_step())
 }

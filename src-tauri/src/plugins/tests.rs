@@ -9,6 +9,7 @@ mod exchange_sessions;
 mod extension_examples;
 mod extension_sessions;
 mod model_sessions;
+mod resources216;
 mod service_sessions;
 mod tool_sessions;
 mod ui_only;

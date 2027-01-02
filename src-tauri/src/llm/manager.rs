@@ -73,6 +73,14 @@ pub(crate) trait RetryPolicy: Sync {
     }
     async fn delay(&self, retry: PendingRetry) -> Result<Duration, AppError>;
     async fn recheck(&self) -> Result<(), AppError>;
+    /// 正文含限时授权的资料时，适配器内每次发包也要复核，不能交给后台预热。
+    fn guards_body(&self) -> bool {
+        false
+    }
+    /// 路由可能等候人审，带限时授权的请求须在选定目标后、每次实际发包前复核。
+    async fn before_send(&self) -> Result<(), AppError> {
+        Ok(())
+    }
 }
 
 /// 只在主对话显式启用。初次请求或仍在重试预算内的明确拒绝才允许提议换模型。
@@ -98,6 +106,34 @@ async fn cancellable<T>(
     }
 }
 
+/// 审批器会剥掉 extra_body 并从配置重建 manager。禁用状态必须随配置保留，
+/// 不能靠注入一个占位客户端，否则重建时会启用真实的网络适配器。
+struct DisabledProvider;
+
+impl DisabledProvider {
+    fn error() -> super::error::LlmError {
+        super::error::LlmError::Config("独立任务引擎未启用宿主模型，无法执行需要模型的操作".into())
+    }
+}
+
+#[async_trait::async_trait]
+impl LlmProvider for DisabledProvider {
+    async fn execute_stream(
+        &self,
+        _: &[LlmMessage],
+        _: &[ToolDefinition],
+        _: &mpsc::UnboundedSender<StreamEvent>,
+        _: Option<TextSink<'_>>,
+        _: Option<u32>,
+    ) -> (Result<LlmMessage, super::error::LlmError>, RequestPhase) {
+        (Err(Self::error()), RequestPhase::Probing)
+    }
+
+    async fn list_models(&self) -> Result<Vec<ModelInfo>, super::error::LlmError> {
+        Err(Self::error())
+    }
+}
+
 /// 按配置里的协议选适配器——**协议差异唯一的分叉点**，加新协议在这里接一行。
 fn build_provider(
     config: &LlmConfig,
@@ -109,6 +145,7 @@ fn build_provider(
         config.provider_type == ProviderType::Plugin,
     )?;
     match config.provider_type {
+        ProviderType::Disabled => Ok(Box::new(DisabledProvider)),
         ProviderType::OpenAI => Ok(Box::new(OpenAiProvider::new(config.clone())?)),
         ProviderType::OpenAiResponses => {
             Ok(Box::new(OpenAiResponsesProvider::new(config.clone())?))
@@ -130,6 +167,29 @@ fn build_provider(
 }
 
 impl LlmManager {
+    /// 不读环境、渠道或凭据。复用审批与工具调度接口，但任何模型操作均明确失败。
+    pub(crate) fn disabled() -> Result<Self, AppError> {
+        Self::new(LlmConfig {
+            provider_type: ProviderType::Disabled,
+            api_key: String::new(),
+            model: String::new(),
+            base_url: None,
+            max_retries: 0,
+            retry_delay_secs: 0.0,
+            retry_http_statuses: String::new(),
+            first_byte_timeout_secs: 0,
+            retry_on_timeout: false,
+            vision: false,
+            extra_body: None,
+            demote_non_leading_system: false,
+            extra_headers: Default::default(),
+        })
+    }
+
+    pub(crate) fn is_disabled(&self) -> bool {
+        self.config.provider_type == ProviderType::Disabled
+    }
+
     /// 基于给定的 `LlmConfig` 构造 Manager 实例
     pub fn new(config: LlmConfig) -> Result<Self, AppError> {
         Self::new_with_plugin(config, None)
@@ -317,6 +377,10 @@ impl LlmManager {
         retry_policy: Option<&dyn RetryPolicy>,
         mut route: Option<&mut dyn ModelRoute>,
     ) -> Result<LlmMessage, AppError> {
+        // 路由可在首个请求前换成另一个 manager，必须在选择候选前拒绝。
+        if self.is_disabled() {
+            return Err(DisabledProvider::error().into());
+        }
         let sink = options.sink;
         let (limit, allow_timeout) = retry_policy
             .and_then(RetryPolicy::limits)
@@ -368,8 +432,12 @@ impl LlmManager {
                 Some(router) => cancellable(&mut cancel_rx, router.select(rejected)).await?,
                 None => None,
             };
+            if let Some(policy) = retry_policy {
+                cancellable(&mut cancel_rx, policy.before_send()).await?;
+            }
             let active = selected.as_deref().unwrap_or(self);
             let request_options = StreamOptions {
+                send_guard: retry_policy.filter(|policy| policy.guards_body()),
                 agent: if selected.is_some() {
                     active.agent.as_ref()
                 } else {

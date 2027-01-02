@@ -175,6 +175,102 @@ const NETWORK_SCRIPT: &str = r#"
 "#;
 
 #[tokio::test]
+async fn plugin_model_rechecks_task_authority_after_network_approval() {
+    use crate::error::AppError;
+    use crate::llm::{
+        manager::{LlmManager, PendingRetry, RetryPolicy},
+        provider::{LlmConfig, LlmMessage, ProviderType},
+    };
+    use std::sync::{
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+        Arc,
+    };
+
+    struct Guard(AtomicBool);
+
+    #[async_trait::async_trait]
+    impl RetryPolicy for Guard {
+        fn guards_body(&self) -> bool {
+            true
+        }
+
+        async fn before_send(&self) -> std::result::Result<(), AppError> {
+            if self.0.load(Ordering::SeqCst) {
+                return Err(AppError::Agent("任务资料已撤销".into()));
+            }
+            Ok(())
+        }
+
+        async fn delay(&self, _: PendingRetry) -> std::result::Result<Duration, AppError> {
+            panic!("授权失效不应重试")
+        }
+
+        async fn recheck(&self) -> std::result::Result<(), AppError> {
+            unreachable!()
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut host = PluginManager::new(dir.path());
+    let sent = Arc::new(AtomicUsize::new(0));
+    let calls = sent.clone();
+    Arc::get_mut(&mut host.registry).unwrap().simulation = Some(Arc::new(move |_| {
+        calls.fetch_add(1, Ordering::SeqCst);
+        Ok(simulation::Reply::Json(
+            200,
+            serde_json::json!({"answer":"ok"}),
+        ))
+    }));
+    host.observe_resources(|| {});
+    let item = network_adapter(&host, "json", NETWORK_SCRIPT).await;
+    let manager = LlmManager::new_with_plugin(
+        LlmConfig {
+            provider_type: ProviderType::Plugin,
+            base_url: Some(format!("https://marcel-plugin.invalid/{NETWORK_MODEL}")),
+            ..LlmConfig::default()
+        },
+        Some((host.clone(), item.revision)),
+    )
+    .unwrap();
+    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+    for revoke in [true, false] {
+        let guard = Guard(AtomicBool::default());
+        let messages = [LlmMessage::user("test-ref")];
+        let mut invalidated = vec![];
+        let (result, ()) = timeout(Duration::from_secs(5), async {
+            tokio::join!(
+                manager.stream_chat_with_policy(
+                    &messages,
+                    &[],
+                    &tx,
+                    None,
+                    &mut invalidated,
+                    Some(&guard),
+                ),
+                async {
+                    while host.resource_requests().is_empty() {
+                        tokio::task::yield_now().await;
+                    }
+                    guard.0.store(revoke, Ordering::SeqCst);
+                    respond_to_network(&host, "once").await;
+                }
+            )
+        })
+        .await
+        .unwrap();
+        if revoke {
+            assert_eq!(sent.load(Ordering::SeqCst), 0);
+            assert!(matches!(result, Err(AppError::Agent(reason)) if reason == "任务资料已撤销"));
+        } else {
+            assert_eq!(result.unwrap().content, "ok");
+            assert_eq!(sent.load(Ordering::SeqCst), 1);
+        }
+        assert!(host.resource_requests().is_empty());
+        assert_eq!(host.counts(), (0, 0));
+    }
+}
+
+#[tokio::test]
 async fn provider_approves_only_the_declared_network_request_and_streams_the_same_guest() {
     use crate::llm::{
         error::{LlmError, RequestPhase},

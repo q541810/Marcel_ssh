@@ -8,8 +8,46 @@ use serde_json::{Map, Value};
 use super::{
     identifier, invalid, label, valid_model_endpoint, CapabilityExport, CapabilityImport,
     EventExport, EventImport, HookSpec, Manifest, ModelAuth, PluginError, PluginTool, Result,
-    ServiceProvider, ACCOUNT_USE, NETWORK_PREFIX, NETWORK_REQUEST,
+    ServiceProvider, ACCOUNT_USE, CREDENTIALS_LOCAL, NETWORK_PREFIX, NETWORK_REQUEST,
+    NETWORK_RESPONSE_HEADERS,
 };
+
+// 清单校验与宿主发现共用资源和依赖。可选权限本身不构成资源声明。
+pub(in crate::plugins) struct ResourceSpec {
+    pub name: &'static str,
+    pub permission: &'static str,
+    pub usage: ResourceUsage,
+    minor: u64,
+}
+
+pub(in crate::plugins) enum ResourceUsage {
+    Network,
+    Credential,
+    ResponseHeaders(&'static ResourceSpec),
+}
+
+const NETWORK: ResourceSpec = ResourceSpec {
+    name: "network",
+    permission: NETWORK_REQUEST,
+    usage: ResourceUsage::Network,
+    minor: 14,
+};
+
+pub(in crate::plugins) const RESOURCES: [ResourceSpec; 3] = [
+    NETWORK,
+    ResourceSpec {
+        name: "credentials",
+        permission: CREDENTIALS_LOCAL,
+        usage: ResourceUsage::Credential,
+        minor: 16,
+    },
+    ResourceSpec {
+        name: "responseHeaders",
+        permission: NETWORK_RESPONSE_HEADERS,
+        usage: ResourceUsage::ResponseHeaders(&NETWORK),
+        minor: 16,
+    },
+];
 
 /// 换包时仅把列出的旧全局文本和设置交给新包，不能用通配符选择整个命名空间。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -49,6 +87,11 @@ pub struct Services {
     pub output_tools: Vec<String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub share_output: bool,
+    /// 只在本轮组合实际启用该任务引擎时，才允许不依赖宿主模型启动。
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub independent_engine: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub engine_tools: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub catalog: Option<super::CatalogSpec>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -338,9 +381,51 @@ impl SettingField {
 }
 
 impl Services {
-    /// 只允许申请网络资源，不能据此直接使用任何目标。
+    /// 声明网络资源只允许申请目标，不能据此直接访问目标或读取响应头。
     pub(in crate::plugins) fn requests_network(&self) -> bool {
-        matches!(self.resources.as_slice(), [name] if name == "network")
+        self.resources.iter().any(|name| name == NETWORK.name)
+    }
+
+    pub(super) fn needs_216(&self) -> bool {
+        self.independent_engine
+            || !self.engine_tools.is_empty()
+            || self
+                .host_operations
+                .iter()
+                .any(|op| super::invocation::operation_needs_216(op))
+            || RESOURCES
+                .into_iter()
+                .any(|spec| spec.minor == 16 && self.resources.iter().any(|r| r == spec.name))
+    }
+
+    fn check_resources(&self, permissions: &super::Permissions) -> Result<()> {
+        let mut seen = HashSet::new();
+        for resource in &self.resources {
+            let Some(spec) = RESOURCES.into_iter().find(|spec| resource == spec.name) else {
+                return Err(invalid("services.resources 含有不支持的资源"));
+            };
+            let key = spec.permission;
+            if !seen.insert(key)
+                || !permissions
+                    .required
+                    .iter()
+                    .chain(&permissions.optional)
+                    .any(|p| p == key)
+            {
+                return Err(invalid(&format!(
+                    "资源 {resource} 不能重复，并须同时声明 {key} 权限"
+                )));
+            }
+            if let ResourceUsage::ResponseHeaders(required) = spec.usage {
+                if !self.resources.iter().any(|name| name == required.name) {
+                    return Err(invalid(&format!(
+                        "申请 {resource} 须同时声明 {} 资源",
+                        required.name
+                    )));
+                }
+            }
+        }
+        Ok(())
     }
 
     /// serde 也接受按声明顺序排列的数组和用对象表示的枚举。与顶层相同，
@@ -399,6 +484,21 @@ impl Services {
     }
 }
 
+impl super::Device<'_> {
+    pub(super) fn supports_resource(self, key: &str, manifest: &Manifest) -> Option<bool> {
+        let spec = RESOURCES.into_iter().find(|spec| spec.permission == key)?;
+        Some(
+            self.permissions.contains(&key)
+                && semver::Version::parse(self.api)
+                    .is_ok_and(|v| v >= semver::Version::new(2, spec.minor, 0))
+                && manifest
+                    .services
+                    .as_ref()
+                    .is_some_and(|s| s.resources.iter().any(|r| r == spec.name)),
+        )
+    }
+}
+
 impl Manifest {
     pub(super) fn check_migration(&self, ops: &mut HashSet<u32>) -> Result<()> {
         let Some(spec) = self.services.as_ref().and_then(|s| s.migration.as_ref()) else {
@@ -446,19 +546,7 @@ impl Manifest {
             }
             return Ok(());
         };
-        if !services.resources.is_empty()
-            && (!services.requests_network()
-                || !self
-                    .permissions
-                    .required
-                    .iter()
-                    .chain(&self.permissions.optional)
-                    .any(|key| key == NETWORK_REQUEST))
-        {
-            return Err(invalid(
-                "services.resources 仅支持不重复的 network，须同时声明 network.request 权限",
-            ));
-        }
+        services.check_resources(&self.permissions)?;
         let accounts = services.accounts.as_ref();
         if !self
             .permissions

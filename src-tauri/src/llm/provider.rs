@@ -440,6 +440,9 @@ pub enum ProviderType {
     OpenAiResponses,
     /// 本机已授权的模型插件，目标地址与凭据由宿主按安装修订读取。
     Plugin,
+    /// 仅供不使用模型的宿主任务。不得作为用户渠道保存或从外部配置装载。
+    #[serde(skip)]
+    Disabled,
 }
 
 /// Tool definition passed to the LLM for function calling.
@@ -494,6 +497,21 @@ pub struct StreamOptions<'a> {
     pub sink: Option<crate::llm::stream_common::TextSink<'a>>,
     pub max_tokens: Option<u32>,
     pub agent: Option<&'a AgentStream>,
+    /// 仅借用到本次尝试结束，不能随连接或请求体进入后台。
+    pub(crate) send_guard: Option<&'a dyn crate::llm::manager::RetryPolicy>,
+}
+
+// 选路后的检查不覆盖排队、握手和首事件等待。拒绝后不能改走另一种传输。
+pub(super) async fn check_send(
+    guard: Option<&dyn crate::llm::manager::RetryPolicy>,
+) -> Result<(), crate::llm::error::LlmError> {
+    if let Some(guard) = guard {
+        guard
+            .before_send()
+            .await
+            .map_err(|error| crate::llm::error::LlmError::SendDenied(Box::new(error)))?;
+    }
+    Ok(())
 }
 
 /// Trait for LLM provider implementations.
@@ -534,8 +552,15 @@ pub trait LlmProvider: Send + Sync {
         Result<LlmMessage, crate::llm::error::LlmError>,
         crate::llm::error::RequestPhase,
     ) {
-        self.execute_stream(messages, tools, event_tx, options.sink, options.max_tokens)
-            .await
+        let request =
+            self.execute_stream(messages, tools, event_tx, options.sink, options.max_tokens);
+        if options.send_guard.is_some() {
+            // 旧适配器没有传递 StreamOptions 的入口。仅在本次调用的轮询范围内禁止
+            // 传输层自行重发，不把授权、任务内容或状态留在复用的客户端上。
+            super::transport::GUARDED_REQUEST.scope((), request).await
+        } else {
+            request.await
+        }
     }
 
     /// 拉取渠道的模型列表（`/models`，与协议无关，实现在 `llm::transport`）。

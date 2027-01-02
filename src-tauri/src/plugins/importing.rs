@@ -107,11 +107,10 @@ fn remap_self(manifest: &mut Value, source: &str, id: &str) {
             }
         }
     }
-    if let Some(tools) = manifest
-        .pointer_mut("/services/outputTools")
-        .and_then(Value::as_array_mut)
-    {
-        tools.iter_mut().for_each(remap);
+    for path in ["/services/outputTools", "/services/engineTools"] {
+        if let Some(tools) = manifest.pointer_mut(path).and_then(Value::as_array_mut) {
+            tools.iter_mut().for_each(remap);
+        }
     }
 }
 

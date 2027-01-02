@@ -43,6 +43,8 @@ fn manager(budget: u32, attempts: Vec<Attempt>) -> LlmManager {
 struct Policy {
     pending: Mutex<Vec<PendingRetry>>,
     checks: Mutex<usize>,
+    sends: Mutex<usize>,
+    stop_before: Option<usize>,
     limits: Option<(u32, bool)>,
     cancel: Option<watch::Sender<bool>>,
     allow: bool,
@@ -69,6 +71,15 @@ impl RetryPolicy for Policy {
         } else {
             Duration::ZERO
         })
+    }
+
+    async fn before_send(&self) -> Result<(), AppError> {
+        let mut sends = self.sends.lock();
+        *sends += 1;
+        if self.stop_before == Some(*sends) {
+            return Err(AppError::Agent("任务资料已撤销".into()));
+        }
+        Ok(())
     }
 
     async fn recheck(&self) -> Result<(), AppError> {
@@ -289,6 +300,62 @@ impl ModelRoute for Route {
             return Err(AppError::Agent("路由已失效".into()));
         }
         Ok(self.alternate.clone())
+    }
+}
+
+#[tokio::test]
+async fn disabled_manager_cannot_route_retry_or_reconnect_when_rebuilt_for_approval() {
+    let disabled = LlmManager::disabled().unwrap();
+    let mut config = disabled.config().clone();
+    assert!(config.model.is_empty() && config.api_key.is_empty() && config.base_url.is_none());
+    assert!(serde_json::from_str::<ProviderType>(r#""disabled""#).is_err());
+    config.extra_body = None;
+    let rebuilt = LlmManager::new(config).unwrap();
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let mut route = Route::default();
+    for model in [&disabled, &rebuilt] {
+        assert!(model.is_disabled());
+        assert!(model.list_models().await.is_err());
+        assert!(model.send_message(&[], &[], None).await.is_err());
+        let result = model
+            .stream_chat_with_route(&[], &[], &tx, None, &mut vec![], None, Some(&mut route))
+            .await;
+        assert!(matches!(result, Err(AppError::Config(reason)) if reason.contains("独立任务引擎")));
+    }
+    assert!(route.calls.is_empty());
+    assert!(rx.try_recv().is_err());
+}
+
+#[tokio::test]
+async fn permission_is_checked_after_routing_on_first_attempt_and_retry() {
+    for stop_before in [1, 2] {
+        let attempts = (1..stop_before).map(|_| http(503)).collect();
+        let main = manager(1, attempts);
+        let policy = Policy {
+            allow: true,
+            stop_before: Some(stop_before),
+            ..Default::default()
+        };
+        let mut route = Route {
+            alternate: Some(Arc::new(manager(0, vec![]))),
+            ..Default::default()
+        };
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let result = main
+            .stream_chat_with_route(
+                &[],
+                &[],
+                &tx,
+                None,
+                &mut vec![],
+                Some(&policy),
+                Some(&mut route),
+            )
+            .await;
+        assert!(matches!(result, Err(AppError::Agent(reason)) if reason == "任务资料已撤销"));
+        assert_eq!(route.calls.len(), stop_before);
+        assert_eq!(*policy.sends.lock(), stop_before);
+        assert_eq!(*policy.checks.lock(), stop_before - 1);
     }
 }
 

@@ -27,7 +27,8 @@ use tokio_tungstenite::{
 
 use super::{
     error::{is_context_overflow_error, LlmError, RequestPhase},
-    provider::{AgentStream, LlmMessage},
+    manager::RetryPolicy,
+    provider::{check_send, AgentStream, LlmMessage},
     responses::assistant_items,
     responses_replay::{assistant_replay, is_encrypted_rejection},
     responses_stream::ResponsesStream,
@@ -416,6 +417,7 @@ pub(super) async fn try_stream(
     body: &mut Value,
     tx: &mpsc::UnboundedSender<StreamEvent>,
     sink: Option<TextSink<'_>>,
+    send_guard: Option<&dyn RetryPolicy>,
 ) -> Result<Outcome, HttpFallback> {
     if !eligible(body) {
         return Err(HttpFallback::Standard);
@@ -425,6 +427,8 @@ pub(super) async fn try_stream(
         .await
         .ok_or(HttpFallback::Standard)?;
     let lite = agent.options.lite_tools && !cooling(Feature::Lite, route.channel);
+    // 后台预热会另发一次完整正文，其执行期可能超过本次任务的授权。
+    let prewarm = agent.options.prewarm && send_guard.is_none();
     let mut renewed = false;
     'connect: loop {
         let mut conn = match available.take() {
@@ -441,6 +445,10 @@ pub(super) async fn try_stream(
         let mut frame = Frame::prepare(body, conn.previous.take().as_ref(), lite, false);
         if too_large(&conn, &frame) {
             return Err(HttpFallback::Standard);
+        }
+        // 换连接也会回到这里。授权失效不是握手失败，不能触发 HTTP 回退或渠道冷却。
+        if let Err(error) = check_send(send_guard).await {
+            return Ok((Err(error), RequestPhase::Probing));
         }
         let mut phase = RequestPhase::Probing;
         let mut state = ResponsesStream::new();
@@ -522,7 +530,7 @@ pub(super) async fn try_stream(
                     None => (),
                 }
                 // 可回退 HTTP、换连接的分支都已退出。续传只用帧摘要，只有预热还需完整历史。
-                if !agent.options.prewarm {
+                if !prewarm {
                     drop(body.take());
                 }
             }
@@ -545,14 +553,15 @@ pub(super) async fn try_stream(
             if let (Some(id), Ok(msg)) = (id.filter(|_| can_resume), &result) {
                 let replay = assistant_items(msg, assistant_replay(msg, model, base));
                 if output_len == replay.len() {
-                    if agent.options.prewarm
+                    if prewarm
                         && conn.started.elapsed() >= ROTATE_AFTER
                         && !cooling(Feature::Prewarm, route.channel)
                     {
                         drop(conn);
                         retire(lease, route, body.take(), lite);
                     } else {
-                        conn.previous = Some(frame.complete(id, &replay));
+                        // 连接可以复用，但不能把受保护的正文变成后续请求的续传基线。
+                        conn.previous = send_guard.is_none().then(|| frame.complete(id, &replay));
                         lease.park(std::future::ready(Some(conn)));
                     }
                 }

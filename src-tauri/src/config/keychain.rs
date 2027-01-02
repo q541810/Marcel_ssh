@@ -169,6 +169,8 @@ pub enum SecretSlot {
     PluginModelKey(uuid::Uuid),
     /// 插件本机账号的一份凭据。访问令牌和刷新令牌各用独立的随机槽，长令牌分片保存。
     PluginAccountKey(uuid::Uuid, usize),
+    /// 只供授权插件自行读写的凭据，不能与宿主管理的账号或模型密钥混用。
+    PluginLocalCredential(uuid::Uuid, usize),
     /// Brave 网页搜索的 Key（账号 `web_search_api_key`，历史账号名不变）。
     ///
     /// 独立槽位，不借给 Tavily / Keenable / DeepSeek / 自定义地址。
@@ -249,12 +251,12 @@ impl SecretSlot {
     /// SSH 密码的历史账号名直接使用连接 id。分开服务名，即使导入同名连接，
     /// 也无法借用或覆盖插件的凭据，更不能让它经由连接的机密流离开本机。
     fn service(&self) -> &'static str {
-        if matches!(self, Self::PluginModelKey(_)) {
-            concat!(env!("MARCEL_KEYCHAIN_SERVICE"), ".plugin-model")
-        } else if matches!(self, Self::PluginAccountKey(..)) {
-            concat!(env!("MARCEL_KEYCHAIN_SERVICE"), ".plugin-account")
-        } else {
-            SERVICE
+        use SecretSlot::{PluginAccountKey, PluginLocalCredential, PluginModelKey};
+        match self {
+            PluginModelKey(_) => concat!(env!("MARCEL_KEYCHAIN_SERVICE"), ".plugin-model"),
+            PluginAccountKey(..) => concat!(env!("MARCEL_KEYCHAIN_SERVICE"), ".plugin-account"),
+            PluginLocalCredential(..) => concat!(env!("MARCEL_KEYCHAIN_SERVICE"), ".plugin-local"),
+            _ => SERVICE,
         }
     }
 
@@ -267,6 +269,9 @@ impl SecretSlot {
             SecretSlot::PluginModelKey(revision) => Cow::Owned(format!("model:{revision}")),
             SecretSlot::PluginAccountKey(slot, part) => {
                 Cow::Owned(format!("account:{slot}:{part}"))
+            }
+            SecretSlot::PluginLocalCredential(slot, part) => {
+                Cow::Owned(format!("credential:{slot}:{part}"))
             }
             SecretSlot::WebSearchApiKey => Cow::Borrowed("web_search_api_key"),
             SecretSlot::TavilySearchApiKey => Cow::Borrowed("tavily_search_api_key"),
@@ -317,6 +322,7 @@ impl SecretSlot {
             SecretSlot::LegacyLlmApiKey
             | SecretSlot::PluginModelKey(_)
             | SecretSlot::PluginAccountKey(..)
+            | SecretSlot::PluginLocalCredential(..)
             | SecretSlot::KeyStoreMaster
             | SecretSlot::SyncDataKey
             | SecretSlot::SyncRecoveryKey
@@ -337,6 +343,7 @@ impl SecretSlot {
             SecretSlot::LlmChannelHeaders(_) => "渠道自定义请求头",
             SecretSlot::PluginModelKey(_) => "本机模型插件密钥",
             SecretSlot::PluginAccountKey(..) => "本机插件账号凭据",
+            SecretSlot::PluginLocalCredential(..) => "插件自管凭据",
             SecretSlot::WebSearchApiKey => "Brave 搜索 API Key",
             SecretSlot::TavilySearchApiKey => "Tavily 搜索 API Key",
             SecretSlot::KeenableSearchApiKey => "Keenable 搜索 API Key",
@@ -1359,6 +1366,7 @@ mod tests {
         v.push(SecretSlot::LlmChannelHeaders("c1".into()));
         v.push(SecretSlot::PluginModelKey(uuid::Uuid::nil()));
         v.push(SecretSlot::PluginAccountKey(uuid::Uuid::nil(), 0));
+        v.push(SecretSlot::PluginLocalCredential(uuid::Uuid::nil(), 0));
         v.push(SecretSlot::SshPassword("c1".into()));
         v.push(SecretSlot::SshKeyPassphrase("c1".into()));
         v.push(SecretSlot::JumpPassword("c1".into()));
@@ -1382,6 +1390,10 @@ mod tests {
             (
                 SecretSlot::PluginAccountKey(uuid::Uuid::nil(), 0),
                 "account:00000000-0000-0000-0000-000000000000:0",
+            ),
+            (
+                SecretSlot::PluginLocalCredential(uuid::Uuid::nil(), 0),
+                "credential:00000000-0000-0000-0000-000000000000:0",
             ),
             (SecretSlot::LlmChannel("c1".into()), "llm_channel_c1"),
             (
@@ -1493,6 +1505,7 @@ mod tests {
         for (plugin, suffix) in [
             (SecretSlot::PluginModelKey(id), ".plugin-model"),
             (SecretSlot::PluginAccountKey(id, 0), ".plugin-account"),
+            (SecretSlot::PluginLocalCredential(id, 0), ".plugin-local"),
         ] {
             assert_eq!(plugin.service(), format!("{SERVICE}{suffix}"));
             assert_eq!(plugin.tier(), SyncTier::Local);
@@ -1512,6 +1525,10 @@ mod tests {
         assert_ne!(
             SecretSlot::PluginAccountKey(id, 0).account(),
             SecretSlot::PluginAccountKey(id, 1).account()
+        );
+        assert_ne!(
+            SecretSlot::PluginLocalCredential(id, 0).account(),
+            SecretSlot::PluginLocalCredential(id, 1).account()
         );
     }
 
@@ -1540,6 +1557,7 @@ mod tests {
                 SecretSlot::LegacyLlmApiKey
                     | SecretSlot::PluginModelKey(_)
                     | SecretSlot::PluginAccountKey(..)
+                    | SecretSlot::PluginLocalCredential(..)
                     | SecretSlot::KeyStoreMaster
                     | SecretSlot::SyncDataKey
                     | SecretSlot::SyncRecoveryKey
@@ -1619,6 +1637,7 @@ mod tests {
                 SecretSlot::LlmChannel(_)
                 | SecretSlot::PluginModelKey(_)
                 | SecretSlot::PluginAccountKey(..)
+                | SecretSlot::PluginLocalCredential(..)
                 | SecretSlot::LlmChannelHeaders(_)
                 | SecretSlot::McpHeaders(_)
                 | SecretSlot::SshPassword(_)
@@ -1648,7 +1667,9 @@ mod tests {
             let account = slot.account().into_owned();
             if matches!(
                 slot,
-                SecretSlot::PluginModelKey(_) | SecretSlot::PluginAccountKey(..)
+                SecretSlot::PluginModelKey(_)
+                    | SecretSlot::PluginAccountKey(..)
+                    | SecretSlot::PluginLocalCredential(..)
             ) {
                 assert_eq!(SecretSlot::from_account(&account, &catalog), None);
                 continue;

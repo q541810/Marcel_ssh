@@ -9,6 +9,7 @@ mod catalog;
 mod configure;
 mod conversion;
 mod credentials;
+mod credentials_local;
 mod diagnostics;
 mod discovery;
 mod dispatch;
@@ -37,7 +38,10 @@ mod runtime;
 pub(crate) mod simulation;
 mod storage;
 mod stores;
+mod task_context;
 mod ui;
+
+pub(crate) use task_context::TaskContextSnapshot;
 mod workflow;
 
 pub(crate) use activity::{CompletionNotice, TaskOrder, TaskView};

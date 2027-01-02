@@ -251,6 +251,16 @@ fn read_manifest(bytes: &[u8]) -> Result<Manifest> {
             semver::Version::new(2, 0, 0),
         )?;
         let services = &json["services"];
+        if range.matches(&semver::Version::new(2, 15, u64::MAX))
+            && (services["independentEngine"].as_bool() == Some(false)
+                || services["engineTools"]
+                    .as_array()
+                    .is_some_and(Vec::is_empty))
+        {
+            return Err(invalid(
+                "兼容 2.15 时请省略 independentEngine: false 和空的 engineTools，或把 api 下限设为 2.16",
+            ));
+        }
         if range.matches(&semver::Version::new(2, 14, u64::MAX))
             && services["catalog"]["live"].as_bool() == Some(false)
         {

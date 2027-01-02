@@ -99,6 +99,7 @@ enum Step<'a> {
     UseOriginalRequest(bool),
     Http(#[serde(borrow)] &'a RawValue),
     Network(#[serde(borrow)] &'a RawValue),
+    Credential(#[serde(borrow)] &'a RawValue),
     Modules(#[serde(borrow)] &'a RawValue),
     Wrap(#[serde(borrow)] &'a RawValue),
     Storage(#[serde(borrow)] &'a RawValue),
@@ -498,6 +499,23 @@ impl Workflow {
                             r#"{"modules":{"services":{},"events":{}}}"#.to_owned()
                         };
                         authority.verify().await?;
+                        reply
+                    }
+                    Step::Credential(raw) => {
+                        if !self.services.resources.iter().any(|r| r == "credentials") {
+                            return Err(PluginError::Denied("插件未声明本机凭据资源".into()));
+                        }
+                        self.require(super::package::CREDENTIALS_LOCAL, "使用本机凭据")?;
+                        let (reply, delivery) = Box::pin(super::credentials_local::execute(
+                            self.registry.clone(),
+                            self.target.clone(),
+                            authority.clone(),
+                            raw.get(),
+                            self.capacity,
+                            cancel.clone(),
+                        ))
+                        .await?;
+                        next_call = GuestCall::Credential(delivery);
                         reply
                     }
                     Step::Network(raw) => {

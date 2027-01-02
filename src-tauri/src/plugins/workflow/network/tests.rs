@@ -7,6 +7,9 @@ use crate::plugins::{
 };
 use serde_json::json;
 
+#[path = "response_headers_tests.rs"]
+mod response_headers;
+
 fn prepare(value: Value) -> Result<(String, Method, RequestBuilder)> {
     object::<Network>(&value.to_string())?
         .request
@@ -200,7 +203,9 @@ async fn offline_transport_is_used_once_even_for_non_success_status_and_errors()
     let response = http::send_request(&registry, ROUTE, request(), &cancel, http::network_error)
         .await
         .unwrap();
-    let delivered = read_response(response, 4096, &cancel, None).await.unwrap();
+    let delivered = read_response(response, 4096, &cancel, None, None)
+        .await
+        .unwrap();
     assert_eq!(
         serde_json::from_str::<Value>(&delivered).unwrap(),
         json!({
@@ -219,6 +224,7 @@ async fn offline_transport_is_used_once_even_for_non_success_status_and_errors()
             axum::http::Response::new("ok".to_owned()).into(),
             4096,
             &cancel,
+            None,
             None
         )
         .await,
@@ -242,17 +248,17 @@ async fn only_utf8_and_content_type_fit_for_the_guest_are_delivered() {
     let text = "中文\u{0001}";
     let expected = json!({"network":{"status":302,"text":text,"contentType":"text/plain"}});
     let size = expected.to_string().len();
-    let reply = read_response(make(text.as_bytes().to_vec()), size, &cancel, None)
+    let reply = read_response(make(text.as_bytes().to_vec()), size, &cancel, None, None)
         .await
         .unwrap();
     assert_eq!(serde_json::from_str::<Value>(&reply).unwrap(), expected);
     for bytes in [text.as_bytes().to_vec(), vec![b'x'; size + 1]] {
         assert!(matches!(
-            read_response(make(bytes), size - 1, &cancel, None).await,
+            read_response(make(bytes), size - 1, &cancel, None, None).await,
             Err(PluginError::Limit(_))
         ));
     }
-    let error = read_response(make(b"hidden\xff".to_vec()), 4096, &cancel, None)
+    let error = read_response(make(b"hidden\xff".to_vec()), 4096, &cancel, None, None)
         .await
         .unwrap_err();
     assert!(!error.to_string().contains("hidden"));

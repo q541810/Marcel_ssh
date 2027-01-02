@@ -6,7 +6,10 @@ use std::sync::LazyLock;
 use semver::Version;
 use serde::Deserialize;
 
-use super::{identifier, invalid, Device, HookEvent, Manifest, Result, ServiceRoute, Services};
+use super::{
+    identifier, invalid, Device, HookEvent, Manifest, Result, ServiceRoute, Services,
+    ENGINE_TOOL_RESULTS,
+};
 
 pub(super) const INVOKE_PREFIX: &str = "invoke:";
 pub(super) const INVOKE_ALL: &str = "invoke:*";
@@ -43,6 +46,13 @@ static OPERATIONS: LazyLock<HashMap<String, Operation>> = LazyLock::new(|| {
     ))
     .expect("plugin service operations")
 });
+
+pub(super) fn operation_needs_216(name: &str) -> bool {
+    matches!(
+        name,
+        "objects.current" | "objects.list" | "objects.open" | "objects.create" | "task.context"
+    )
+}
 
 pub(in crate::plugins) fn conversation_operation(name: &str) -> bool {
     OPERATIONS
@@ -92,6 +102,13 @@ fn tool_name(name: &str) -> bool {
         && name
             .bytes()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-' | b'.'))
+}
+
+fn distinct_tool_names(tools: &[String]) -> bool {
+    let mut names = HashSet::new();
+    tools
+        .iter()
+        .all(|name| tool_name(name) && names.insert(name))
 }
 
 impl Manifest {
@@ -175,16 +192,27 @@ impl Manifest {
         {
             return Err(invalid("分享工具结果须声明工具和 output.share 权限"));
         }
-        let mut names = HashSet::new();
+        if (services.independent_engine || !services.engine_tools.is_empty())
+            && self.engine_hook().is_none()
+        {
+            return Err(invalid(
+                "independentEngine 和 engineTools 仅可由声明了 agentEngine 的插件使用",
+            ));
+        }
+        if !services.engine_tools.is_empty()
+            && (!permissions.clone().any(|key| key == ENGINE_TOOL_RESULTS)
+                || !distinct_tool_names(&services.engine_tools))
+        {
+            return Err(invalid(
+                "engineTools 须逐项指定不同的工具并声明 engine.toolResults 权限，不能使用通配符",
+            ));
+        }
         if services
             .hooks
             .iter()
             .any(|hook| hook.event == HookEvent::ToolOutput)
             == services.output_tools.is_empty()
-            || services
-                .output_tools
-                .iter()
-                .any(|t| !tool_name(t) || !names.insert(t))
+            || !distinct_tool_names(&services.output_tools)
         {
             return Err(invalid(
                 "仅处理工具结果时须用 outputTools 逐个指定不同的工具，不能使用通配符",
@@ -196,14 +224,17 @@ impl Manifest {
 
 impl Device<'_> {
     pub(super) fn supports_invocation(self, key: &str, manifest: &Manifest) -> bool {
-        if !Version::parse(self.api).is_ok_and(|v| v >= Version::new(2, 8, 0)) {
+        let Ok(version) = Version::parse(self.api) else {
+            return false;
+        };
+        if version < Version::new(2, 8, 0) {
             return false;
         }
         let Some(services) = &manifest.services else {
             return false;
         };
         if let Some(name) = key.strip_prefix(CALL_PREFIX) {
-            return Version::parse(self.api).is_ok_and(|v| v >= Version::new(2, 11, 0))
+            return version >= Version::new(2, 11, 0)
                 && (self.permissions.contains(&key) || self.permissions.contains(&INVOKE_ALL))
                 && services.call_tools.iter().any(|item| item == name);
         }
@@ -215,6 +246,7 @@ impl Device<'_> {
         (self.permissions.contains(&key) || self.permissions.contains(&INVOKE_ALL))
             && key.strip_prefix(INVOKE_PREFIX).is_some_and(|name| {
                 OPERATIONS.contains_key(name)
+                    && (!operation_needs_216(name) || version >= Version::new(2, 16, 0))
                     && services.host_operations.iter().any(|op| op == name)
             })
     }

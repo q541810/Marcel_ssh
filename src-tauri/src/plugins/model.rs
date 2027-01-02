@@ -30,16 +30,16 @@ struct Instance {
     next_js_sample: Option<Instant>,
 }
 
-#[derive(Clone, Copy)]
 pub(super) enum GuestCall {
     Workflow,
+    Credential(Box<super::credentials_local::Delivery>),
     StreamRead,
     Direct,
     ModelEvent,
 }
 
 impl Instance {
-    fn sample_due(&mut self, entry: GuestCall) -> bool {
+    fn sample_due(&mut self, entry: &GuestCall) -> bool {
         // QuickJS 计算内存时遍历堆对象。流式模型只在首帧和之后每秒采样，
         // 避免手机逐个 token 扫描整个堆。WASM 的线性内存大小可以直接读取。
         if let (GuestCall::ModelEvent | GuestCall::StreamRead, Some(due)) =
@@ -577,11 +577,11 @@ impl ModelSession {
 
     /// 审批前 requestOp 已归还协作名额。只保留本次实例和票据供后续 eventOp 使用，
     /// 不持有数据库锁，也不再申请实例；取消时连同审批等待或响应一起丢弃。
-    pub(crate) async fn send_network(
+    pub(crate) async fn prepare_network(
         &mut self,
         output: String,
         timeout: Duration,
-    ) -> Result<reqwest::Response> {
+    ) -> Result<impl std::future::Future<Output = Result<reqwest::Response>> + '_> {
         let ModelRoute::Network(slot) = &self.route else {
             return Err(PluginError::Conflict);
         };
@@ -589,17 +589,34 @@ impl ModelSession {
             return Err(PluginError::Conflict);
         }
         let request = self.trace.stage(network_request(&Zeroizing::new(output)))?;
-        let sent = network::send(
+        let prepared = network::prepare(
             request,
             &self.authority,
             &self.guest.cancel,
             network::Transfer::Model(timeout),
         )
         .await;
-        let (response, permit) = self.trace.stage(sent)?;
-        slot.set(permit).map_err(|_| PluginError::Conflict)?;
-        self.verify_revision().await?;
-        Ok(response)
+        let send = self.trace.stage(prepared)?;
+        let trace = &mut self.trace;
+        let route = &self.route;
+        let authority = &self.authority;
+        let cancel = &self.guest.cancel;
+        Ok(async move {
+            let (response, permit) = trace.stage(send.await)?;
+            slot.set(permit).map_err(|_| PluginError::Conflict)?;
+            route.verify(authority).await?;
+            super::workflow::active(cancel)?;
+            Ok(response)
+        })
+    }
+
+    #[cfg(test)]
+    pub(super) async fn send_network(
+        &mut self,
+        output: String,
+        timeout: Duration,
+    ) -> Result<reqwest::Response> {
+        self.prepare_network(output, timeout).await?.await
     }
 
     pub(crate) async fn credential(&mut self) -> Result<AccountCredential> {
@@ -662,14 +679,21 @@ impl GuestSession {
         let peak = self.peak.clone();
         let (instance, output) = ticket
             .wait(blocking(move || {
+                // 另一进程撤权不会触发本地票据。只在凭据交付前复核，执行客体时不持锁。
+                if let GuestCall::Credential(delivery) = &entry {
+                    delivery.verify()?;
+                }
                 let output = instance.guest.invoke(
                     op,
                     &input,
-                    matches!(entry, GuestCall::Workflow | GuestCall::StreamRead),
+                    matches!(
+                        entry,
+                        GuestCall::Workflow | GuestCall::StreamRead | GuestCall::Credential(_)
+                    ),
                     cancelled,
                 );
                 if output.is_err()
-                    || instance.sample_due(entry)
+                    || instance.sample_due(&entry)
                     || (matches!(entry, GuestCall::StreamRead)
                         && output
                             .as_deref()

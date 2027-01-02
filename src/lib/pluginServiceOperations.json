@@ -1,4 +1,9 @@
 {
+  "objects.current": {"label":"读取当前对话、连接和任务的稳定引用","target":"conversation"},
+  "objects.list": {"label":"列出所选连接的主对话及引用","target":"conversation"},
+  "objects.open": {"label":"在所选连接切换到指定对话","target":"conversation"},
+  "objects.create": {"label":"在所选连接创建主对话并返回引用","target":"conversation"},
+  "task.context": {"label":"设置或清除后续任务的工作目录和上下文","target":"conversation"},
   "chat.create": {"label":"在所选主机创建新对话","target":"conversation"},
   "chat.send": {"label":"向所选对话提交消息","target":"conversation"},
   "model.list": {"label":"查询对话可用的模型","target":"conversation"},

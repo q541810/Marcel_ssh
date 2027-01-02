@@ -28,6 +28,7 @@ pub(crate) struct Request<'a> {
 pub(crate) enum Reply {
     Json(u16, Value),
     Text(u16, String),
+    WithHeaders(axum::http::Response<String>),
     WaitForCancellation,
 }
 
@@ -126,6 +127,7 @@ pub(super) async fn respond(
     let (status, text) = match reply {
         Reply::Json(status, body) => (status, body.to_string()),
         Reply::Text(status, body) => (status, body),
+        Reply::WithHeaders(response) => return Ok(response.into()),
         Reply::WaitForCancellation => {
             let mut stop = cancel.clone();
             let _ = stop.wait_for(|value| *value).await;
