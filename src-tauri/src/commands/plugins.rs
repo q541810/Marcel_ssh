@@ -155,6 +155,18 @@ pub async fn plugin_profile_change(
 }
 
 #[tauri::command]
+pub async fn plugin_module_call(
+    manager: State<'_, PluginManager>,
+    id: String,
+    arguments: serde_json::Value,
+    request_id: String,
+) -> Result<serde_json::Value, AppError> {
+    Ok(manager
+        .call_native_module(id, arguments, request_id)
+        .await?)
+}
+
+#[tauri::command]
 pub async fn plugin_exchange_list(
     manager: State<'_, PluginManager>,
 ) -> Result<Vec<ExchangeBinding>, AppError> {
@@ -272,15 +284,17 @@ pub async fn plugin_install<R: tauri::Runtime>(
     grants: Vec<String>,
     request_id: String,
     importer: Option<ImportTarget>,
+    migrate: Option<bool>,
 ) -> Result<Installed, AppError> {
     Ok(manager
-        .install_with(
+        .install_selected(
             read_package(&app, &path),
             digest,
             expected_revision,
             grants,
             request_id,
             importer,
+            migrate.unwrap_or(false),
         )
         .await?)
 }
@@ -500,6 +514,50 @@ mod ipc_tests {
                 },
             )
             .map(|b| b.deserialize::<Value>().unwrap())
+        }
+    }
+
+    #[test]
+    fn install_migration_requires_an_explicit_tauri_flag_and_matching_revision() {
+        let dir = tempfile::tempdir().unwrap();
+        let call = ipc(dir.path());
+        let path = dir.path().join("migration.zip");
+        let mut revision = Value::Null;
+        for (version, migrate, expected) in [
+            ("1.0.0", None, "原始"),
+            ("1.1.0", Some(false), "原始"),
+            ("1.2.0", Some(true), "原始!"),
+            ("1.3.0", None, "原始"),
+        ] {
+            let bytes = crate::plugins::test_javascript_bundle(
+                "test.migrate", version,
+                "export function run(op,raw){return {settings:{title:JSON.parse(raw).settings.title+'!'}}}",
+                |m| {
+                    m["api"] = json!("^2.15");
+                    m["actions"] = json!([{"id":"show","name":"显示","op":1}]);
+                    m["permissions"]["required"] = json!(["storage.local"]);
+                    m["services"] = json!({
+                        "settings":[{"id":"title","label":"名称","kind":"text","default":"原始"}],
+                        "migration":{"from":"^1.0","op":7,"keys":["name"],"settings":["title"]}
+                    });
+                },
+            );
+            std::fs::write(&path, bytes).unwrap();
+            let preview =
+                call("plugin_inspect", json!({"path":path,"requestId":"preview"})).unwrap();
+            let mut request = json!({"path":path,"requestId":"install","digest":preview["digest"],
+                "expectedRevision":revision,"grants":["storage.local"]});
+            if let Some(flag) = migrate {
+                request["migrate"] = json!(flag);
+            }
+            if migrate == Some(true) {
+                let mut stale = request.clone();
+                stale["expectedRevision"] = json!("stale");
+                assert!(call("plugin_install", stale).is_err());
+            }
+            let installed = call("plugin_install", request).unwrap();
+            assert_eq!(installed["services"]["settings"]["title"], expected);
+            revision = installed["revision"].clone();
         }
     }
 

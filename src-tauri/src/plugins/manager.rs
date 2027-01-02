@@ -30,7 +30,6 @@ pub struct PluginManager {
     pub(super) invocation_conversation: Option<Arc<super::invocation::InvocationContext>>,
     pub(super) ui_permits: Arc<super::ui::Permits>,
     pub(super) ui_permit: Option<Arc<super::ui::Permit>>,
-    pub(super) catalog_previews: Arc<super::catalog::Previews>,
     reader: Arc<Semaphore>,
 }
 
@@ -46,7 +45,6 @@ impl PluginManager {
             invocation_conversation: None,
             ui_permits: Arc::default(),
             ui_permit: None,
-            catalog_previews: Arc::default(),
             artifacts_dir: Arc::new(crate::data::DataSourceId::PluginArtifacts.path(config_dir)),
             reader: Arc::new(Semaphore::new(1)),
         }
@@ -62,7 +60,7 @@ impl PluginManager {
         self.registry.automations.stop();
         self.execution.close();
         self.ui_permits.clear();
-        self.catalog_previews.clear();
+        self.registry.catalog_previews.clear();
         self.reader.close();
     }
 
@@ -137,8 +135,21 @@ impl PluginManager {
                     _ => false,
                 }
             });
+            let services = pkg.manifest.services.as_ref();
+            let migration_compatible = services
+                .and_then(|s| s.migration.as_ref())
+                .zip(current.as_ref())
+                .is_some_and(|(spec, old)| spec.accepts(&old.manifest.version));
+            let native_provides = services
+                .into_iter()
+                .flat_map(|s| &s.requires)
+                .filter(|d| super::native::provides(&d.id, &d.version))
+                .map(|d| d.id.clone())
+                .collect();
             ticket.before_commit()?;
             Ok(Preview {
+                migration_compatible,
+                native_provides,
                 manifest: pkg.manifest,
                 digest: pkg.digest,
                 current,
@@ -169,6 +180,35 @@ impl PluginManager {
         request_id: String,
         importer: Option<ImportTarget>,
     ) -> Result<Installed> {
+        self.install_selected(
+            read,
+            digest,
+            expected_revision,
+            grants,
+            request_id,
+            importer,
+            false,
+        )
+        .await
+    }
+
+    /// 迁移仅来自本次手动换包的单独确认，不能从既有授权或转换器推断。
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn install_selected(
+        &self,
+        read: impl Future<Output = Result<Vec<u8>>>,
+        digest: String,
+        expected_revision: Option<String>,
+        grants: Vec<String>,
+        request_id: String,
+        importer: Option<ImportTarget>,
+        migrate: bool,
+    ) -> Result<Installed> {
+        if migrate && (importer.is_some() || expected_revision.is_none()) {
+            return Err(PluginError::Denied(
+                "只能在手动替换原生插件包时迁移数据".into(),
+            ));
+        }
         let ticket = self
             .execution
             .start(request_id, importer.as_ref().map(ImportTarget::target))?;
@@ -184,10 +224,18 @@ impl PluginManager {
             let id = &pkg.manifest.id;
             let current = db.current(id)?;
             importing::check_replacement(&pkg, current.as_ref())?;
-            if current.map(|p| p.revision) != expected_revision {
+            if current.as_ref().map(|p| &p.revision) != expected_revision.as_ref() {
                 return Err(PluginError::Conflict);
             }
             check_activation(&pkg, &grants, &ticket)?;
+            let migration = if migrate {
+                let previous = current.as_ref().ok_or(PluginError::Conflict)?;
+                Some(super::migration::prepare(
+                    &db, previous, &pkg, &grants, &ticket,
+                )?)
+            } else {
+                None
+            };
             db.publish(
                 id,
                 expected_revision.as_deref(),
@@ -195,6 +243,7 @@ impl PluginManager {
                     package: &pkg,
                     archive: &bytes,
                     importer: importer.as_ref(),
+                    migration: migration.as_ref(),
                 },
                 &grants,
                 ticket,

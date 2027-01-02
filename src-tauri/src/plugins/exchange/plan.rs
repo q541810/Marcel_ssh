@@ -9,7 +9,7 @@ use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
 use super::{
-    bindings, blocking, commit_selections, components, exchange_available, registry,
+    bindings, blocking, commit_selections, components, exchange_available, native, registry,
     ExchangeBinding, ExchangeCandidate, ExchangeChange, ExchangeKind, Installed, OfferIssue,
     PluginError, PluginManager, Result, Scope,
 };
@@ -215,8 +215,10 @@ fn resolve(
     scope: Scope,
 ) -> Vec<DependencyStep> {
     let mut imports = HashMap::new();
+    // 插件选用的是内置实现，不是宿主的替代选择。计划不能沿这条边替宿主装配。
     for row in rows
         .iter()
+        .filter(|row| row.consumer_id != native::ID)
         .filter(|row| (row.kind == ExchangeKind::Component) == (scope == Scope::Ui))
     {
         imports

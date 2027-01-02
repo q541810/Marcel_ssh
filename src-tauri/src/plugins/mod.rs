@@ -23,7 +23,9 @@ mod invocation;
 mod jobs;
 mod manager;
 mod media;
+mod migration;
 mod model;
+mod native;
 mod oauth;
 mod package;
 mod profiles;
@@ -184,6 +186,8 @@ pub struct Preview {
     pub digest: String,
     pub current: Option<Installed>,
     pub downgrade: bool,
+    pub migration_compatible: bool,
+    pub native_provides: Vec<String>,
 }
 
 #[derive(Debug, Clone, Copy, Deserialize, PartialEq, Eq)]

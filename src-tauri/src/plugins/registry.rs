@@ -24,6 +24,7 @@ pub(super) struct Registry {
     pub(super) simulation: Option<super::simulation::Transport>,
     pub(super) automations: super::automation::Signals,
     pub(super) stores: super::stores::Signals,
+    pub(super) catalog_previews: super::catalog::Previews,
     pub(super) invocations: super::invocation::Requests,
     pub(super) resources: super::resources::Resources,
     /// 保存新密钥与清理孤立修订互斥，不占用数据库锁等系统密钥链。
@@ -36,6 +37,7 @@ pub(super) enum Update<'a> {
         package: &'a Package,
         archive: &'a [u8],
         importer: Option<&'a super::ImportTarget>,
+        migration: Option<&'a super::migration::Prepared<'a>>,
     },
     Enable {
         repair: bool,
@@ -104,6 +106,7 @@ impl Registry {
             simulation: None,
             automations: Default::default(),
             stores: Default::default(),
+            catalog_previews: Default::default(),
             invocations: Default::default(),
             resources: Default::default(),
             key_changes: Mutex::new(()),
@@ -179,6 +182,15 @@ impl Registry {
             return Connection::open_in_memory();
         }
         Connection::open(&self.path)
+    }
+
+    // 快照只读已存在的库。离线宿主的 open 使用内存连接，永远没有磁盘文件。
+    fn has_database(&self) -> Result<bool> {
+        #[cfg(test)]
+        if self.simulation.is_some() {
+            return Ok(self.db.lock().is_some());
+        }
+        self.path.try_exists().map_err(|_| PluginError::Storage)
     }
 
     // 调用方已在阻塞线程。仅使用 SSH 或未启用记忆的无头 MCP 时无需打开插件库。
@@ -322,7 +334,7 @@ impl Registry {
     /// 主界面启动与插件授权变化时读取。未装过插件的设备不建库，不为界面
     /// 触发凭据探测或清理，也不解压或初始化任何 WASM 模块。
     pub(super) fn ui_snapshot(&self) -> Result<Vec<super::UiRegistration>> {
-        if !self.path.try_exists().map_err(|_| PluginError::Storage)? {
+        if !self.has_database()? {
             return Ok(Vec::new());
         }
         self.with_db(|db| {
@@ -355,7 +367,7 @@ impl Registry {
     /// 只为已授权自动化读声明。没有装过插件的设备不建库，也不触发密钥清理。
     /// 运行时按修订重新查权限、设置、账号和包内容。
     pub(super) fn automation_snapshot(&self) -> Result<Vec<super::automation::Registration>> {
-        if !self.path.try_exists().map_err(|_| PluginError::Storage)? {
+        if !self.has_database()? {
             return Ok(Vec::new());
         }
         self.with_db(|db| {
@@ -470,9 +482,12 @@ impl Registry {
                         params![id, revision],
                     )?
                 }
-                Update::Install { package, archive, importer } => {
+                Update::Install { package, archive, importer, migration } => {
                     if let Some(target) = importer {
                         target.check_current(&tx)?;
+                    }
+                    if let Some(migration) = migration {
+                        migration.apply(&tx, package, &revision, &ticket)?;
                     }
                     // 原样重装时保留上一个不同版本。授权永远来自本次确认。
                     tx.execute(

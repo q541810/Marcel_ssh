@@ -350,6 +350,27 @@ impl UiContribution {
         })
     }
 
+    /// 旧目录可复用包内宿主按钮。实时目录可装配组件，但不能引入宿主按钮或代码。
+    /// 组件自身、narrow 和局部替换的隔离继续由 ComponentTree 统一校验。
+    pub(super) fn check_catalog_ui(&self, live: bool) -> Result<()> {
+        if self.web.as_ref().is_some_and(|web| web.script.is_some()) {
+            return Err(invalid("界面脚本须随安装包提供，不能动态注册"));
+        }
+        if !live && self.uses_components() {
+            return Err(invalid("界面组件和引用须随安装包提供，不能动态注册"));
+        }
+        if live && self.host_operations().next().is_some() {
+            return Err(invalid("实时目录不能动态注册宿主操作按钮"));
+        }
+        if self.uses_shared_state() {
+            return Err(invalid("共享选项须随安装包提供，不能动态注册"));
+        }
+        if self.store_keys().next().is_some() {
+            return Err(invalid("结构化状态控件须随安装包提供，不能动态注册"));
+        }
+        Ok(())
+    }
+
     fn check(&self, manifest: &Manifest) -> Result<()> {
         if !identifier(&self.id) || !label(&self.label) {
             return Err(invalid("请检查界面入口的标识和名称"));

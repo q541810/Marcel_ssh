@@ -6,10 +6,10 @@ use std::sync::Arc;
 use rusqlite::{params, Connection};
 
 use super::{
-    bindings, blocking, registry, ExchangeBinding, ExchangeKind, Installed, PluginError,
-    PluginManager, Result, Scope,
+    bindings, blocking, collect_bindings, native, registry, storage, ExchangeBinding, ExchangeKind,
+    Installed, Peer, PluginError, PluginManager, Result, Scope,
 };
-use crate::plugins::ExtensionTarget;
+use crate::plugins::{valid_plugin_id, ExtensionTarget};
 
 #[derive(Clone, Debug)]
 pub(in crate::plugins) struct ExchangeRoute {
@@ -22,6 +22,32 @@ pub(in crate::plugins) struct ExchangeRoute {
 }
 
 impl ExchangeRoute {
+    fn from_binding(row: ExchangeBinding) -> Result<Self> {
+        let consumer = ExtensionTarget {
+            id: row.consumer_id,
+            revision: row.consumer_revision,
+            selection: None,
+        };
+        let provider = ExtensionTarget {
+            id: row.plugin_id.ok_or(PluginError::Conflict)?,
+            revision: row.revision.ok_or(PluginError::Conflict)?,
+            selection: None,
+        };
+        let (source, target) = row.kind.direction(consumer, provider);
+        Ok(Self {
+            source,
+            target,
+            selection: row.selection,
+            kind: row.kind,
+            id: row.id,
+            version: row.selected_version.ok_or(PluginError::Conflict)?,
+        })
+    }
+
+    pub(in crate::plugins) fn module_id(&self) -> &str {
+        &self.id
+    }
+
     pub fn source(&self) -> ExtensionTarget {
         self.source.clone()
     }
@@ -38,15 +64,29 @@ impl ExchangeRoute {
     /// 可在写入本机存储的同一事务中复核，避免先检查、再被另一进程换包。
     pub fn check(&self, db: &Connection) -> Result<()> {
         let (consumer, provider) = self.endpoints();
-        // 每步都要验证完整依赖链。只复用预编译语句，结果始终取自本次事务。
+        let host = Peer::native();
+        if consumer.id == provider.id
+            || [consumer, provider]
+                .iter()
+                .any(|p| p.id != host.id && !valid_plugin_id(&p.id))
+            || ((consumer.id == host.id || provider.id == host.id)
+                && (self.kind != ExchangeKind::Capability
+                    || native::contract(&self.id).is_none()
+                    || (provider.id == host.id && self.version != native::VERSION)))
+        {
+            return Err(PluginError::Conflict);
+        }
+        // 内置端只认当前宿主的固定身份，另一端必须仍是原安装包。即使出现同名的
+        // 损坏安装记录，也不能用它替代内置端的修订和摘要。
         let mut check = db.prepare_cached(
             "SELECT EXISTS(
                SELECT 1 FROM plugin_exchange_bindings b
-               JOIN plugins c ON c.id=b.consumer_id AND c.revision=b.consumer_revision AND c.digest=b.consumer_digest
-               JOIN plugins p ON p.id=b.plugin_id AND p.revision=b.revision AND p.digest=b.digest
+               LEFT JOIN plugins c ON c.id=b.consumer_id AND c.revision=b.consumer_revision AND c.digest=b.consumer_digest
+               LEFT JOIN plugins p ON p.id=b.plugin_id AND p.revision=b.revision AND p.digest=b.digest
                WHERE b.consumer_id=?1 AND b.kind=?2 AND b.id=?3 AND b.selection=?4
                  AND b.consumer_revision=?5 AND b.plugin_id=?6 AND b.revision=?7
-                 AND c.enabled=1 AND p.enabled=1)",
+                 AND CASE WHEN b.consumer_id=?8 THEN b.consumer_revision=?9 AND b.consumer_digest=?10 ELSE c.enabled=1 END
+                 AND CASE WHEN b.plugin_id=?8 THEN b.revision=?9 AND b.digest=?10 ELSE p.enabled=1 END)",
         )?;
         let valid: bool = check.query_row(
             params![
@@ -56,7 +96,10 @@ impl ExchangeRoute {
                 self.selection,
                 consumer.revision,
                 provider.id,
-                provider.revision
+                provider.revision,
+                host.id,
+                host.revision,
+                host.digest
             ],
             |row| row.get(0),
         )?;
@@ -67,7 +110,37 @@ impl ExchangeRoute {
     }
 }
 
-#[derive(Debug)]
+/// 调用方在同一读事务内固定宿主入口和下游选择，不能在调度前重新装配依赖。
+/// 未选择插件才使用内置实现，失效或缺少传递依赖时报错。
+pub(in crate::plugins) fn module_plan(
+    db: &Connection,
+    id: &str,
+) -> Result<Option<(ExchangeRoute, ExchangeSnapshot)>> {
+    let contract = native::contract(id).ok_or(PluginError::Conflict)?;
+    if !storage::module_selected(db, id)? {
+        return Ok(None);
+    }
+    let items = registry::exchange_items(db)?;
+    let mut rows = collect_bindings(db, &items, Scope::Backend, std::slice::from_ref(contract))?;
+    // 宿主入边只归本次调用，不能进入插件快照，否则同名反向调用会回到覆盖插件。
+    let row = rows
+        .pop()
+        .filter(|row| row.consumer_id == native::ID && row.id == id)
+        .ok_or(PluginError::Conflict)?;
+    if let Some(problem) = &row.problem {
+        return Err(PluginError::Denied(format!("「{}」：{problem}", row.name)));
+    }
+    let route = ExchangeRoute::from_binding(row)?;
+    let snapshot = assemble_snapshot(&items, || Ok(rows))?;
+    Ok(Some((route, snapshot)))
+}
+
+#[cfg(test)]
+pub(in crate::plugins) fn module_route(db: &Connection, id: &str) -> Result<Option<ExchangeRoute>> {
+    Ok(module_plan(db, id)?.map(|(route, _)| route))
+}
+
+#[derive(Debug, Default)]
 struct Endpoints {
     revision: String,
     problem: Option<String>,
@@ -275,7 +348,10 @@ impl ExchangeSnapshot {
             .flatten()
             .chain(endpoints.events.values().flatten())
         {
-            targets.insert(&route.target.id, &route.target);
+            // 纯函数没有插件实例，只参与授权和取消，不计入调度的峰值名额。
+            if route.target.id != native::ID {
+                targets.insert(&route.target.id, &route.target);
+            }
         }
         Ok(targets.into_values().cloned().collect())
     }
@@ -297,28 +373,11 @@ fn attach(all: &mut BTreeMap<String, Endpoints>, row: ExchangeBinding) -> Result
         }
         return Ok(());
     }
-    let consumer = ExtensionTarget {
-        id: row.consumer_id,
-        revision: row.consumer_revision,
-        selection: None,
-    };
-    let provider = ExtensionTarget {
-        id: row.plugin_id.ok_or(PluginError::Conflict)?,
-        revision: row.revision.ok_or(PluginError::Conflict)?,
-        selection: None,
-    };
-    let (source, target) = row.kind.direction(consumer, provider);
-    let route = ExchangeRoute {
-        source,
-        target,
-        selection: row.selection,
-        kind: row.kind,
-        id: row.id,
-        version: row.selected_version.ok_or(PluginError::Conflict)?,
-    };
-    if row.required {
+    let required = row.required;
+    let route = ExchangeRoute::from_binding(row)?;
+    if required {
         owner.required.push(route.clone());
-    } else if row.kind == ExchangeKind::Event {
+    } else if route.kind == ExchangeKind::Event {
         owner.optional_subscriptions.push(route.selection.clone());
     }
     match route.kind {
@@ -347,8 +406,19 @@ pub(in crate::plugins) fn snapshot(
         loaded = registry::exchange_items(db)?;
         &loaded
     };
+    assemble_snapshot(items, || bindings(db, items, Scope::Backend))
+}
+
+/// 普通快照在没有协作端点时不查选择表；宿主调用则复用已核验的同一批连接。
+fn assemble_snapshot(
+    items: &[Installed],
+    load_rows: impl FnOnce() -> Result<Vec<ExchangeBinding>>,
+) -> Result<ExchangeSnapshot> {
     let mut endpoints = BTreeMap::new();
-    for item in items.iter().filter(|item| item.services_available()) {
+    for item in items
+        .iter()
+        .filter(|item| item.services_available() && valid_plugin_id(&item.manifest.id))
+    {
         let Some(s) = item
             .manifest
             .services
@@ -367,16 +437,26 @@ pub(in crate::plugins) fn snapshot(
             item.manifest.id.clone(),
             Endpoints {
                 revision: item.revision.clone(),
-                problem: None,
-                required: Vec::new(),
-                optional_subscriptions: Vec::new(),
-                calls: BTreeMap::new(),
                 events,
+                ..Endpoints::default()
             },
         );
     }
     if !endpoints.is_empty() {
-        let rows = bindings(db, items, Scope::Backend)?;
+        let rows = load_rows()?;
+        if rows
+            .iter()
+            .any(|row| row.plugin_id.as_deref() == Some(native::ID) && row.revision.is_some())
+        {
+            // 必需依赖、长任务及 modules 查询都能遍历到此叶子，但没有宿主的出边。
+            endpoints.insert(
+                native::ID.into(),
+                Endpoints {
+                    revision: native::REVISION.into(),
+                    ..Endpoints::default()
+                },
+            );
+        }
         // 先处理必需依赖缺失，再接入已授权的订阅者。保留同一事件内按插件 id
         // 的顺序，即使调用方为同一事务提供的 items 尚未排序。
         let mut subscriptions = Vec::new();

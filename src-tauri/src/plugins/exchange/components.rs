@@ -12,7 +12,7 @@ pub(super) fn available(item: &Installed) -> bool {
     item.enabled && !item.needs_regrant && item.problem.is_none() && item.manifest.needs_ui_212()
 }
 
-pub(super) fn active_imports(item: &Installed, scope: Scope) -> HashSet<&str> {
+fn active_imports(item: &Installed, scope: Scope) -> HashSet<&str> {
     if scope == Scope::Backend {
         return HashSet::new();
     }
@@ -23,6 +23,7 @@ pub(super) fn active_imports(item: &Installed, scope: Scope) -> HashSet<&str> {
 
 pub(super) fn imports(item: &Installed, scope: Scope) -> impl Iterator<Item = Declaration<'_>> {
     let enabled = scope != Scope::Backend && available(item);
+    let active = active_imports(item, scope);
     let mut seen = HashSet::new();
     item.manifest
         .ui
@@ -30,13 +31,17 @@ pub(super) fn imports(item: &Installed, scope: Scope) -> impl Iterator<Item = De
         .filter(move |entry| enabled && entry.supports(Device::CURRENT.platform))
         .flat_map(|entry| entry.component_imports())
         .filter(move |&(id, _)| seen.insert(id))
-        .map(|(id, version)| Declaration {
-            kind: ExchangeKind::Component,
-            dispatch: None,
-            id,
-            name: id,
-            version,
-            permission: format!("component.use:{id}"),
+        .map(move |(id, version)| {
+            let permission = format!("component.use:{id}");
+            Declaration {
+                kind: ExchangeKind::Component,
+                dispatch: None,
+                id,
+                name: id,
+                version,
+                required: item.manifest.permissions.required.contains(&permission),
+                granted: item.grants.contains(&permission) && active.contains(id),
+            }
         })
 }
 
@@ -64,7 +69,7 @@ pub(super) fn offers<'a>(item: &'a Installed, all: &mut Offers<'a>) {
             .insert(
                 &item.manifest.id,
                 Offer {
-                    item,
+                    peer: item.into(),
                     version,
                     available: available(item),
                     dispatch: None,

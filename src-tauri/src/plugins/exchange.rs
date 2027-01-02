@@ -16,14 +16,16 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use super::{
-    manager::blocking, package::EventDispatch, registry, Installed, PluginError, PluginManager,
-    Result,
+    manager::blocking, native, package::EventDispatch, registry, Installed, PluginError,
+    PluginManager, Result,
 };
 
 pub(super) use impact::{impact, Impact, Reach};
 pub use plan::DependencyPlan;
+#[cfg(test)]
+pub(super) use routes::module_route;
 pub(crate) use routes::ExchangeSnapshot;
-pub(super) use routes::{snapshot, ExchangeRoute};
+pub(super) use routes::{module_plan, snapshot, ExchangeRoute};
 pub(super) use storage::{advance, init};
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize)]
@@ -86,6 +88,8 @@ pub struct ExchangeCandidate {
 pub struct ExchangeBinding {
     pub consumer_id: String,
     pub consumer_name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub description: Option<&'static str>,
     pub consumer_revision: String,
     pub kind: ExchangeKind,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -114,7 +118,8 @@ struct Declaration<'a> {
     id: &'a str,
     name: &'a str,
     version: &'a str,
-    permission: String,
+    required: bool,
+    granted: bool,
 }
 
 // 管理页可同时查看两类选择。运行时分开匹配，界面缺失不能封锁服务或进入任务快照。
@@ -138,28 +143,90 @@ fn imports(item: &Installed, scope: Scope) -> impl Iterator<Item = Declaration<'
         .flat_map(|s| {
             s.requires
                 .iter()
-                .map(|d| Declaration {
-                    kind: ExchangeKind::Capability,
-                    dispatch: None,
-                    id: &d.id,
-                    name: &d.name,
-                    version: &d.version,
-                    permission: d.permission(),
+                .map(|d| {
+                    (
+                        ExchangeKind::Capability,
+                        None,
+                        &d.id,
+                        &d.name,
+                        &d.version,
+                        d.permission(),
+                    )
                 })
-                .chain(s.subscribes.iter().map(|d| Declaration {
-                    kind: ExchangeKind::Event,
-                    dispatch: d.dispatch,
-                    id: &d.id,
-                    name: &d.name,
-                    version: &d.version,
-                    permission: d.permission(),
+                .chain(s.subscribes.iter().map(|d| {
+                    (
+                        ExchangeKind::Event,
+                        d.dispatch,
+                        &d.id,
+                        &d.name,
+                        &d.version,
+                        d.permission(),
+                    )
                 }))
-        });
+        })
+        .map(
+            move |(kind, dispatch, id, name, version, permission)| Declaration {
+                kind,
+                dispatch,
+                id,
+                name,
+                version,
+                required: item.manifest.permissions.required.contains(&permission),
+                granted: item.grants.contains(&permission),
+            },
+        );
     backend.chain(components::imports(item, scope))
 }
 
+/// 连接只需要双方的身份，不把宿主伪装成装有包体、账号或权限清单的插件。
+#[derive(Clone, Copy)]
+struct Peer<'a> {
+    id: &'a str,
+    name: &'a str,
+    revision: &'a str,
+    digest: &'a str,
+    enabled: bool,
+}
+
+impl<'a> From<&'a Installed> for Peer<'a> {
+    fn from(item: &'a Installed) -> Self {
+        Self {
+            id: &item.manifest.id,
+            name: &item.manifest.name,
+            revision: &item.revision,
+            digest: &item.digest,
+            enabled: item.enabled,
+        }
+    }
+}
+
+impl<'a> Peer<'a> {
+    fn native() -> Self {
+        // 内置实现没有安装包。只按接口身份和版本固定摘要，增删其他模块不撤销本项。
+        static DIGEST: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+            super::package::digest(
+                format!(
+                    "{}:{}:{}:{}",
+                    native::ID,
+                    native::REVISION,
+                    native::VERSION,
+                    native::RANGE
+                )
+                .as_bytes(),
+            )
+        });
+        Self {
+            id: native::ID,
+            name: native::NAME,
+            revision: native::REVISION,
+            digest: &DIGEST,
+            enabled: true,
+        }
+    }
+}
+
 struct Offer<'a> {
-    item: &'a Installed,
+    peer: Peer<'a>,
     available: bool,
     version: &'a str,
     dispatch: Option<EventDispatch>,
@@ -190,7 +257,7 @@ impl OfferIssue {
 
 impl Offer<'_> {
     fn issue(&self, required: &VersionReq, dispatch: Option<EventDispatch>) -> Option<OfferIssue> {
-        if !self.item.enabled {
+        if !self.peer.enabled {
             Some(OfferIssue::Disabled)
         } else if !self.available {
             Some(OfferIssue::Unavailable)
@@ -213,9 +280,9 @@ impl Offer<'_> {
     ) -> ExchangeCandidate {
         let issue = self.issue(required, dispatch);
         ExchangeCandidate {
-            plugin_id: self.item.manifest.id.clone(),
-            name: self.item.manifest.name.clone(),
-            revision: self.item.revision.clone(),
+            plugin_id: self.peer.id.to_owned(),
+            name: self.peer.name.to_owned(),
+            revision: self.peer.revision.to_owned(),
             version: self.version.to_owned(),
             issue,
             problem: issue.map(OfferIssue::message),
@@ -271,7 +338,7 @@ fn offers(items: &[Installed], scope: Scope) -> Offers<'_> {
             all.entry((kind, id)).or_default().insert(
                 &item.manifest.id,
                 Offer {
-                    item,
+                    peer: item.into(),
                     available: item.services_available(),
                     version,
                     dispatch,
@@ -280,73 +347,128 @@ fn offers(items: &[Installed], scope: Scope) -> Offers<'_> {
             );
         }
     }
+    if scope != Scope::Ui {
+        for contract in native::CONTRACTS {
+            all.entry((ExchangeKind::Capability, contract.id))
+                .or_default()
+                .insert(
+                    native::ID,
+                    Offer {
+                        peer: Peer::native(),
+                        available: true,
+                        version: native::VERSION,
+                        dispatch: None,
+                        granted: true,
+                    },
+                );
+        }
+    }
     all
 }
 
-/// 运行快照只匹配已选中的实现，不为每个依赖复制所有可选项。
+/// 只有管理页和宿主实际发起的调用可以查看宿主的选择。普通快照里的内置实现
+/// 始终是叶子，不能借它进入组合之外的提供方，也不能转回调用方自己。
 fn bindings(db: &Connection, items: &[Installed], scope: Scope) -> Result<Vec<ExchangeBinding>> {
+    let modules = if scope == Scope::Settings {
+        native::CONTRACTS
+    } else {
+        &[]
+    };
+    collect_bindings(db, items, scope, modules)
+}
+
+/// 运行快照只匹配已选中的实现，不为每个依赖复制所有可选项。
+fn collect_bindings(
+    db: &Connection,
+    items: &[Installed],
+    scope: Scope,
+    modules: &[native::Contract],
+) -> Result<Vec<ExchangeBinding>> {
     let offers = offers(items, scope);
     let mut choices = storage::choices(db)?;
     let mut rows = Vec::new();
-    for item in items {
-        let consumer = &item.manifest.id;
-        let active = components::active_imports(item, scope);
-        for d in imports(item, scope) {
-            let required = item.manifest.permissions.required.contains(&d.permission);
-            let granted = item.grants.contains(&d.permission)
-                && (d.kind != ExchangeKind::Component || active.contains(d.id));
-            let range = VersionReq::parse(d.version).map_err(|_| PluginError::Conflict)?;
-            let choices_key = (consumer.clone(), d.kind, d.id.to_owned());
-            let offer = offers.get(&(d.kind, d.id));
-            let saved = choices.remove(&choices_key).unwrap_or_default();
-            let selected = saved.plugin_id.as_deref().and_then(|id| offer?.get(id));
-            let problem = if !granted {
-                Some("尚未授权这项依赖".into())
-            } else if saved.plugin_id.is_none() {
-                required.then(|| "请先选择兼容的插件".into())
-            } else if let Some(selected) = selected {
-                selected
-                    .issue(&range, d.dispatch)
-                    .map(OfferIssue::message)
-                    .or_else(|| {
-                        (!saved.matches(item, selected.item))
-                            .then(|| "原选择已失效，请重新选择".into())
-                    })
-            } else {
-                Some("所选插件不可用，请检查安装和授权后重新选择".into())
-            };
-            let candidates = if scope == Scope::Settings {
-                offer
-                    .into_iter()
-                    .flat_map(|entries| entries.values())
-                    .filter(|p| p.item.manifest.id != *consumer)
-                    .map(|p| p.candidate(&range, d.dispatch))
-                    .collect()
-            } else {
-                Vec::new()
-            };
-            let valid = selected.filter(|_| problem.is_none());
-            rows.push(ExchangeBinding {
-                consumer_id: consumer.clone(),
-                consumer_name: item.manifest.name.clone(),
-                consumer_revision: item.revision.clone(),
-                kind: d.kind,
-                dispatch: d.dispatch,
-                id: d.id.to_owned(),
-                name: d.name.to_owned(),
-                version: d.version.to_owned(),
-                required,
-                granted,
-                selection: saved.selection,
-                plugin_id: saved.plugin_id,
-                provider_name: saved.provider_name,
-                revision: valid.map(|p| p.item.revision.clone()),
-                waiting_for_dependencies: false,
-                selected_version: valid.map(|p| p.version.to_owned()),
-                problem,
-                candidates,
-            });
+    let plugins = items
+        .iter()
+        .filter(|item| super::valid_plugin_id(&item.manifest.id))
+        .flat_map(|item| imports(item, scope).map(move |d| (Peer::from(item), d)));
+    let host = modules.iter().map(|contract| {
+        (
+            Peer::native(),
+            Declaration {
+                kind: ExchangeKind::Capability,
+                dispatch: None,
+                id: contract.id,
+                name: contract.name,
+                version: native::RANGE,
+                required: false,
+                granted: true,
+            },
+        )
+    });
+    for (consumer, d) in plugins.chain(host) {
+        let choices_key = (consumer.id.to_owned(), d.kind, d.id.to_owned());
+        let offer = offers.get(&(d.kind, d.id));
+        let saved = choices.remove(&choices_key).unwrap_or_default();
+        // 内置实现不能选自己；没有插件参与时不为每份契约新增一行空设置。
+        if consumer.id == native::ID
+            && saved.plugin_id.is_none()
+            && !offer.is_some_and(|entries| entries.keys().any(|&id| id != native::ID))
+        {
+            continue;
         }
+        let range = VersionReq::parse(d.version).map_err(|_| PluginError::Conflict)?;
+        let selected = saved.plugin_id.as_deref().and_then(|id| offer?.get(id));
+        let problem = if !d.granted {
+            Some("尚未授权这项依赖".into())
+        } else if saved.plugin_id.is_none() {
+            d.required.then(|| "请先选择兼容的插件".into())
+        } else if let Some(selected) = selected {
+            selected
+                .issue(&range, d.dispatch)
+                .map(OfferIssue::message)
+                .or_else(|| {
+                    (!saved.matches(consumer, selected.peer))
+                        .then(|| "原选择已失效，请重新选择".into())
+                })
+        } else {
+            Some("所选插件不可用，请检查安装和授权后重新选择".into())
+        };
+        let candidates = if scope == Scope::Settings {
+            offer
+                .into_iter()
+                .flat_map(|entries| entries.values())
+                .filter(|p| p.peer.id != consumer.id)
+                .map(|p| p.candidate(&range, d.dispatch))
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let valid = selected.filter(|_| problem.is_none());
+        rows.push(ExchangeBinding {
+            consumer_id: consumer.id.to_owned(),
+            consumer_name: consumer.name.to_owned(),
+            description: if consumer.id == native::ID {
+                native::contract(d.id).map(|c| c.description)
+            } else {
+                None
+            },
+            consumer_revision: consumer.revision.to_owned(),
+            kind: d.kind,
+            dispatch: d.dispatch,
+            id: d.id.to_owned(),
+            name: d.name.to_owned(),
+            version: d.version.to_owned(),
+            required: d.required,
+            granted: d.granted,
+            selection: saved.selection,
+            plugin_id: saved.plugin_id,
+            provider_name: saved.provider_name,
+            revision: valid.map(|p| p.peer.revision.to_owned()),
+            waiting_for_dependencies: false,
+            selected_version: valid.map(|p| p.version.to_owned()),
+            problem,
+            candidates,
+        });
     }
     if scope != Scope::Ui {
         propagate_missing(&mut rows);
@@ -450,16 +572,22 @@ fn save_selections(
     rows: &[ExchangeBinding],
     changes: &[ExchangeChange],
 ) -> Result<()> {
-    let installed: HashMap<_, _> = items
+    let mut installed: HashMap<_, _> = items
         .iter()
-        .filter(|p| exchange_available(p))
-        .map(|item| (item.manifest.id.as_str(), item))
+        .filter(|p| exchange_available(p) && super::valid_plugin_id(&p.manifest.id))
+        .map(|item| (item.manifest.id.as_str(), Peer::from(item)))
         .collect();
+    installed.insert(native::ID, Peer::native());
     let mut by_key: HashMap<_, _> = rows
         .iter()
         .map(|row| ((row.consumer_id.as_str(), row.kind, row.id.as_str()), row))
         .collect();
     for change in changes {
+        if (change.consumer_id == native::ID || change.plugin_id.as_deref() == Some(native::ID))
+            && (change.kind != ExchangeKind::Capability || native::contract(&change.id).is_none())
+        {
+            return Err(PluginError::Conflict);
+        }
         let consumer = installed
             .get(change.consumer_id.as_str())
             .filter(|p| p.revision == change.consumer_revision)
@@ -486,7 +614,7 @@ fn save_selections(
             (None, None) => None,
             _ => return Err(PluginError::Conflict),
         };
-        storage::save(db, change, consumer, provider)?;
+        storage::save(db, change, *consumer, provider)?;
     }
     Ok(())
 }
@@ -535,6 +663,11 @@ fn commit_selections(
 // 不可用的选择和纯界面改动不应使自动化丢掉已经排队的事件。
 fn backend_selections(rows: &[ExchangeBinding]) -> impl Iterator<Item = &str> {
     rows.iter()
-        .filter(|row| row.kind != ExchangeKind::Component && row.granted && row.revision.is_some())
+        .filter(|row| {
+            row.consumer_id != native::ID
+                && row.kind != ExchangeKind::Component
+                && row.granted
+                && row.revision.is_some()
+        })
         .map(|row| row.selection.as_str())
 }

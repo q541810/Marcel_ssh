@@ -1,6 +1,9 @@
 //! 插件只点名一项公共能力或事件。谁能取得这次输入、该运行哪个 op，
 //! 由本机选择、调用开始时的快照和接收方自己的授权共同决定。
 mod around;
+#[cfg(test)]
+mod module_tests;
+mod modules;
 
 use std::collections::HashMap;
 use std::future::Future;
@@ -23,6 +26,7 @@ use super::extensions::{Authority, ExtensionIo};
 use super::manager::blocking;
 use super::media::Media;
 use super::model::{GuestSession, Paused};
+use super::native;
 use super::package::{CapabilityExport, EventDispatch, EventExport};
 use super::workflow::{bad_step, object, present, MAX_OPERATIONS};
 use super::{
@@ -33,9 +37,9 @@ use super::{
 const CALL_TIMEOUT: Duration = Duration::from_secs(300);
 
 // 在跨包处断开递归 Future；环绕链的所有阶段共享一次超时。
-fn timed<'a>(
-    call: impl Future<Output = Result<String>> + Send + 'a,
-) -> BoxFuture<'a, Result<String>> {
+fn timed<'a, T: Send + 'a>(
+    call: impl Future<Output = Result<T>> + Send + 'a,
+) -> BoxFuture<'a, Result<T>> {
     Box::pin(async move {
         tokio::time::timeout(CALL_TIMEOUT, call)
             .await
@@ -216,11 +220,11 @@ impl<'a> Channel<'a> {
 }
 
 #[derive(Serialize)]
-struct Inbound<'a> {
+struct Inbound<'a, A> {
     id: &'a str,
     #[serde(flatten)]
     phase: Option<around::Phase<'a>>,
-    arguments: &'a RawValue,
+    arguments: A,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     files: Vec<Value>,
 }
@@ -500,6 +504,9 @@ impl Dispatch {
             }
         }
         if !request.files.is_empty() {
+            if routes.iter().any(|route| route.target.id == native::ID) {
+                return Err(PluginError::Denied("内置服务不能接收文件".into()));
+            }
             io.media()?.validate_share(&request.files)?;
             if !first {
                 self.preflight_readers(&routes).await?;
@@ -672,6 +679,9 @@ impl Dispatch {
     ) -> Result<ExtensionOutput> {
         use super::diagnostics::{Kind, Outcome};
 
+        if route.target.id == native::ID {
+            return Self::invoke_native(request, route, channel);
+        }
         let kind = match channel.event() {
             Some(p) if p.dispatch.is_some() => Kind::POINT,
             Some(_) => Kind::EVENT,

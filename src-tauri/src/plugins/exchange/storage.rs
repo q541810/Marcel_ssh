@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use rusqlite::{params, Connection};
 use uuid::Uuid;
 
-use super::{ExchangeChange, ExchangeKind, Installed, PluginError, Result};
+use super::{native, ExchangeChange, ExchangeKind, Installed, Peer, PluginError, Result};
 
 // 旧库对 kind 有 CHECK 约束，旧客户端遇到未知 kind 也会停止读取所有连接。
 // 合法服务标识不含冒号，保留前缀可共用修订、撤权触发器而不与任何服务重名。
@@ -86,13 +86,23 @@ pub(super) struct Saved {
 }
 
 impl Saved {
-    pub fn matches(&self, consumer: &Installed, provider: &Installed) -> bool {
+    pub fn matches(&self, consumer: Peer<'_>, provider: Peer<'_>) -> bool {
         self.consumer_revision == consumer.revision
             && self.consumer_digest == consumer.digest
-            && self.revision.as_ref() == Some(&provider.revision)
-            && self.digest.as_ref() == Some(&provider.digest)
-            && consumer.manifest.id != provider.manifest.id
+            && self.revision.as_deref() == Some(provider.revision)
+            && self.digest.as_deref() == Some(provider.digest)
+            && consumer.id != provider.id
     }
+}
+
+/// 未覆盖或已明确恢复内置时只查主键。失效的提供方仍有 plugin_id，必须继续复核。
+pub(super) fn module_selected(db: &Connection, id: &str) -> Result<bool> {
+    Ok(db
+        .prepare_cached(
+            "SELECT EXISTS(SELECT 1 FROM plugin_exchange_bindings
+         WHERE consumer_id=?1 AND kind='capability' AND id=?2 AND plugin_id IS NOT NULL)",
+        )?
+        .query_row(params![native::ID, id], |row| row.get(0))?)
 }
 
 pub(super) fn choices(db: &Connection) -> Result<HashMap<(String, ExchangeKind, String), Saved>> {
@@ -132,8 +142,8 @@ pub(super) fn choices(db: &Connection) -> Result<HashMap<(String, ExchangeKind, 
 pub(super) fn save(
     db: &Connection,
     change: &ExchangeChange,
-    consumer: &Installed,
-    provider: Option<&Installed>,
+    consumer: Peer<'_>,
+    provider: Option<Peer<'_>>,
 ) -> Result<()> {
     let (kind, id) = if change.kind == ExchangeKind::Component {
         (
@@ -157,16 +167,16 @@ pub(super) fn save(
             digest=excluded.digest,
             provider_name=excluded.provider_name",
         params![
-            consumer.manifest.id,
+            consumer.id,
             consumer.revision,
             consumer.digest,
             kind.as_str(),
             id,
             Uuid::new_v4().to_string(),
-            provider.map(|p| &p.manifest.id),
-            provider.map(|p| &p.revision),
-            provider.map(|p| &p.digest),
-            provider.map(|p| &p.manifest.name),
+            provider.map(|p| p.id),
+            provider.map(|p| p.revision),
+            provider.map(|p| p.digest),
+            provider.map(|p| p.name),
         ],
     )?;
     Ok(())

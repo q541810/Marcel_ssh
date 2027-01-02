@@ -64,11 +64,13 @@ pub use providers::{
     AutomationEvent, AutomationSpec, ModelStreamFormat, NamedModelProvider, ACCOUNT_QUOTA,
 };
 pub(crate) use services::valid_account_header;
-pub use services::{AccountSpec, OAuthSpec, ServiceRoute, Services, SettingField, SettingKind};
+pub use services::{
+    AccountSpec, MigrationSpec, OAuthSpec, ServiceRoute, Services, SettingField, SettingKind,
+};
 pub use stores::StoreSpec;
 pub use ui::{UiContribution, UiWebPage};
 
-pub const API_VERSION: &str = "2.14.0";
+pub const API_VERSION: &str = "2.15.0";
 pub const HOST_INFO: &str = "host.info";
 pub const MODEL_PROVIDER: &str = "model.provider";
 pub(super) const PROVIDER_CHANNEL_PREFIX: &str = "marcel-model-v26-";
@@ -387,7 +389,11 @@ impl Manifest {
             Version::parse(&self.version).map_err(|_| invalid("插件版本须使用完整的语义版本号"))?;
         // 索引中的 api 可能宽至 ^2，仍需按实际声明筛掉缺少相应能力的宿主。
         let extensions = self.services.as_ref().filter(|s| s.has_extensions());
-        let minimum = if self.needs_modules_214() {
+        let minimum = if self.services.as_ref().is_some_and(|s| {
+            s.migration.is_some() || s.catalog.as_ref().is_some_and(|catalog| catalog.live)
+        }) {
+            Version::new(2, 15, 0)
+        } else if self.needs_modules_214() {
             Version::new(2, 14, 0)
         } else if self.needs_jobs_213() || self.needs_lifecycle_213() {
             Version::new(2, 13, 0)
@@ -518,6 +524,7 @@ impl Manifest {
         self.check_provider_services(&mut ops)?;
         self.check_jobs(&mut ops)?;
         self.check_catalog(&mut ops)?;
+        self.check_migration(&mut ops)?;
         self.check_importers(&mut ops)?;
         if let Some(services) = extensions {
             services.check_extensions(&self.permissions, &mut ops)?;

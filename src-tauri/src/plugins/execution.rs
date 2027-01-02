@@ -57,6 +57,16 @@ struct State {
     program_hits: usize,
 }
 
+impl State {
+    fn lane_for(&self, key: &Target) -> Arc<AsyncMutex<()>> {
+        self.requests
+            .values()
+            .find(|task| task.target.as_ref() == Some(key))
+            .and_then(|job| job.lane.clone())
+            .unwrap_or_default()
+    }
+}
+
 struct Pending {
     _registration: Registration,
     target: Option<Target>,
@@ -249,14 +259,7 @@ impl Execution {
         }
         let registration = self.signals.register(&id);
         let rx = registration.receiver();
-        let lane = target.as_ref().map(|key| {
-            state
-                .requests
-                .values()
-                .find(|task| task.target.as_ref() == Some(key))
-                .and_then(|job| job.lane.clone())
-                .unwrap_or_default()
-        });
+        let lane = target.as_ref().map(|key| state.lane_for(key));
         state.requests.insert(
             id.clone(),
             Pending {
@@ -459,6 +462,24 @@ impl Execution {
 }
 
 impl Ticket {
+    /// 宿主在读完本次装配快照后才知道目标。沿用请求原来的取消信号，只能绑定一次。
+    pub(super) fn bind(&mut self, target: Target) -> Result<()> {
+        let mut state = self.owner.state.lock();
+        self.check()?;
+        let lane = state.lane_for(&target);
+        let pending = state
+            .requests
+            .get_mut(&self.id)
+            .ok_or(PluginError::Cancelled)?;
+        if pending.target.is_some() {
+            return Err(PluginError::Conflict);
+        }
+        pending.target = Some(target);
+        pending.lane = Some(lane.clone());
+        self.lane = Some(lane);
+        Ok(())
+    }
+
     /// 一旦将数据交给某条链路，该选择或任一端的撤销都要终止整次请求。
     /// 登记后还会用持久状态核验，补上绑定快照至登记完成之间的变化。
     pub(super) fn watch_list(&self) -> Result<WatchList> {

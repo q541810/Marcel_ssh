@@ -11,6 +11,25 @@ use super::{
     ServiceProvider, ACCOUNT_USE, NETWORK_PREFIX, NETWORK_REQUEST,
 };
 
+/// 换包时仅把列出的旧全局文本和设置交给新包，不能用通配符选择整个命名空间。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MigrationSpec {
+    pub from: String,
+    pub op: u32,
+    #[serde(default)]
+    pub keys: Vec<String>,
+    #[serde(default)]
+    pub settings: Vec<String>,
+}
+
+impl MigrationSpec {
+    pub(crate) fn accepts(&self, from: &str) -> bool {
+        semver::VersionReq::parse(&self.from)
+            .is_ok_and(|range| semver::Version::parse(from).is_ok_and(|v| range.matches(&v)))
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Services {
@@ -32,6 +51,8 @@ pub struct Services {
     pub share_output: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub catalog: Option<super::CatalogSpec>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub migration: Option<MigrationSpec>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub accounts: Option<AccountSpec>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -335,6 +356,7 @@ impl Services {
                     .is_some_and(|items| items.iter().all(Value::is_object))
             })
             && json.get("catalog").is_none_or(Value::is_object)
+            && json.get("migration").is_none_or(Value::is_object)
             && json.get("jobs").is_none_or(|v| {
                 v.as_array()
                     .is_some_and(|jobs| jobs.iter().all(Value::is_object))
@@ -378,6 +400,44 @@ impl Services {
 }
 
 impl Manifest {
+    pub(super) fn check_migration(&self, ops: &mut HashSet<u32>) -> Result<()> {
+        let Some(spec) = self.services.as_ref().and_then(|s| s.migration.as_ref()) else {
+            return Ok(());
+        };
+        if self.imported.is_some()
+            || !self
+                .permissions
+                .required
+                .iter()
+                .any(|p| p == super::STORAGE_LOCAL)
+            || semver::VersionReq::parse(&spec.from).is_err()
+            || !label(&spec.from)
+            || spec.op == 0
+            || !ops.insert(spec.op)
+        {
+            return Err(invalid(
+                "换包迁移须由原生包声明旧版本范围、必需的 storage.local 和独立操作编号",
+            ));
+        }
+        let mut keys = HashSet::new();
+        let mut fields = HashSet::new();
+        if (spec.keys.is_empty() && spec.settings.is_empty())
+            || spec
+                .keys
+                .iter()
+                .any(|key| !crate::plugins::migration::valid_key(key) || !keys.insert(key))
+            || spec
+                .settings
+                .iter()
+                .any(|key| !identifier(key) || !fields.insert(key))
+        {
+            return Err(invalid(
+                "请逐项列出要迁移的全局文本键或设置名，不可为空、重复或包含无效名称",
+            ));
+        }
+        Ok(())
+    }
+
     pub(super) fn check_services(&self) -> Result<()> {
         let auth = self.model_provider.as_ref().map(|m| m.auth);
         let Some(services) = &self.services else {

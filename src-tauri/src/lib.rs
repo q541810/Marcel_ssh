@@ -1012,6 +1012,7 @@ pub fn run() {
             plugins.observe_invocations(move || {
                 let _ = service_events.emit_to("main", "plugin-service-changed", ());
             });
+            commands::plugin_catalog::observe_catalog(app.handle().clone(), &plugins);
             let resource_events = app.handle().clone();
             plugins.observe_resources(move || {
                 let _ = resource_events.emit_to("main", "plugin-resource-changed", ());
@@ -1203,6 +1204,7 @@ pub fn run() {
             commands::plugin_remote::plugin_files_prepare,
             commands::plugin_remote::plugin_files_operation,
             commands::plugin_quota::plugin_query_quota,
+            commands::plugin_catalog::plugin_catalog_requests,
             commands::plugin_catalog::plugin_catalog_preview,
             commands::plugin_catalog::plugin_catalog_apply,
             commands::plugin_catalog::plugin_catalog_discard,
@@ -1224,6 +1226,7 @@ pub fn run() {
             commands::plugin_jobs::plugin_jobs,
             commands::plugin_jobs::plugin_job_change,
             commands::plugin_diagnostics::plugin_diagnostics,
+            commands::plugins::plugin_module_call,
             commands::plugins::plugin_exchange_list,
             commands::plugins::plugin_exchange_select,
             commands::plugins::plugin_profiles,

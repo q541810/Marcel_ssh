@@ -251,6 +251,13 @@ fn read_manifest(bytes: &[u8]) -> Result<Manifest> {
             semver::Version::new(2, 0, 0),
         )?;
         let services = &json["services"];
+        if range.matches(&semver::Version::new(2, 14, u64::MAX))
+            && services["catalog"]["live"].as_bool() == Some(false)
+        {
+            return Err(invalid(
+                "兼容 2.14 时请省略 catalog.live: false，或把 api 下限设为 2.15",
+            ));
+        }
         if range.matches(&semver::Version::new(2, 13, u64::MAX))
             && services["resources"].as_array().is_some_and(Vec::is_empty)
         {

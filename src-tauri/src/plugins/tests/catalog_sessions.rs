@@ -2,6 +2,9 @@
 use super::*;
 use zeroize::Zeroizing;
 
+#[path = "catalog_live.rs"]
+mod live;
+
 const ID: &str = "catalog.local";
 const UI: &str = "ui:info";
 const PROVIDE: &str = "provide:lookup";

@@ -22,14 +22,19 @@ struct Frame<'a> {
 #[derive(Clone, Copy)]
 struct Contracts<'a> {
     point: &'a EventExport,
-    service: &'a CapabilityExport,
+    service: Option<&'a CapabilityExport>,
+    // 即使处理方短路而不调用原服务，也必须遵守原生端声明的输入和返回类型。
+    native: Option<&'static native::Contract>,
 }
 
 impl Contracts<'_> {
     fn arguments(self, value: &Value) -> Result<()> {
+        if let Some(contract) = self.native {
+            (contract.check_input)(value)?;
+        }
         self.point
             .validate_arguments(value)
-            .and_then(|()| self.service.validate_arguments(value))
+            .and_then(|()| self.service.map_or(Ok(()), |s| s.validate_arguments(value)))
             .map_err(PluginError::Invalid)
     }
 
@@ -37,9 +42,12 @@ impl Contracts<'_> {
         if value.get("files").is_some() {
             return Err(bad_step());
         }
+        if let Some(contract) = self.native {
+            (contract.check_result)(value)?;
+        }
         self.point
             .validate_result(value)
-            .and_then(|()| self.service.validate_result(value))
+            .and_then(|()| self.service.map_or(Ok(()), |s| s.validate_result(value)))
             .map_err(PluginError::Invalid)
     }
 }
@@ -126,9 +134,8 @@ impl Session<'_> {
             entered,
             phase,
         };
-        let id = leg.event().map_or(&self.contracts.service.id, |p| &p.id);
         let request = Outbound {
-            id: id.clone(),
+            id: route.module_id().to_owned(),
             input,
             files: Vec::new(),
             resume: self.resume,
@@ -194,11 +201,15 @@ impl Session<'_> {
 impl Dispatch {
     // 短路也不能代替选择、授权或契约检查。预检只读取本机清单，不加载原服务、
     // 不启动按需任务；真正执行时仍由 run_receiver 核对同一修订与包体。
-    async fn original(&self, route: &ExchangeRoute, id: &str) -> Result<CapabilityExport> {
+    async fn original(&self, route: &ExchangeRoute, id: &str) -> Result<Option<CapabilityExport>> {
+        if route.target.id == native::ID {
+            // 选择及内置版本已由 authority 复核。短路前不能为预检执行原服务。
+            return Ok(None);
+        }
         let (mut ticket, item) = self.host.extension_item(&route.target).await?;
         let export = Self::provider(&item, route, id)?.clone();
         ticket.before_commit()?;
-        Ok(export)
+        Ok(Some(export))
     }
 
     pub(super) async fn around(
@@ -236,7 +247,12 @@ impl Dispatch {
         let export = self.original(&original, &service).await?;
         let contracts = Contracts {
             point,
-            service: &export,
+            service: export.as_ref(),
+            native: if export.is_none() {
+                native::contract(&service)
+            } else {
+                None
+            },
         };
         contracts.arguments(&checked_object(input)?)?;
         let mut reply = Reply {

@@ -391,6 +391,7 @@ fn catalog_cannot_turn_reserved_permissions_into_implicit_grants() {
         catalog: Some(CatalogSpec {
             op: 2,
             models: false,
+            live: false,
         }),
         ..Default::default()
     });

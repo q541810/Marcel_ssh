@@ -192,6 +192,17 @@ impl Manifest {
             })
     }
 
+    pub(super) fn allows_network_models(&self) -> bool {
+        self.services
+            .as_ref()
+            .is_some_and(Services::requests_network)
+            && self
+                .permissions
+                .required
+                .iter()
+                .any(|p| p == NETWORK_REQUEST)
+    }
+
     pub(super) fn check_provider_services(&self, ops: &mut HashSet<u32>) -> Result<()> {
         let Some(s) = self.services.as_ref() else {
             return Ok(());
@@ -208,14 +219,7 @@ impl Manifest {
                     "模型供应商须有唯一标识、名称和已声明的 POST 路由或 $network",
                 ));
             }
-            if provider.uses_network()
-                && (!s.requests_network()
-                    || !self
-                        .permissions
-                        .required
-                        .iter()
-                        .any(|p| p == NETWORK_REQUEST))
-            {
+            if provider.uses_network() && !self.allows_network_models() {
                 return Err(invalid(
                     "模型使用 $network 须声明 network 资源和必需权限 network.request",
                 ));

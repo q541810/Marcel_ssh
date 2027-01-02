@@ -7,6 +7,8 @@ use ExchangeKind::{Capability, Event};
 
 #[path = "component_tests.rs"]
 mod component_tests;
+#[path = "module_tests.rs"]
+mod module_tests;
 #[path = "plan_tests.rs"]
 mod plan_tests;
 

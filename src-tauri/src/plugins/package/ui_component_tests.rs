@@ -218,7 +218,7 @@ fn local_component_chains_include_fallbacks_and_do_not_allow_cycles() {
 }
 
 #[test]
-fn state_is_read_under_the_calling_entry_and_components_are_static_only() {
+fn state_is_read_under_the_calling_entry_and_legacy_catalogs_cannot_add_components() {
     let mut m = store_bundle();
     m["permissions"]["optional"]
         .as_array_mut()

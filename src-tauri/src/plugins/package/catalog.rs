@@ -1,4 +1,8 @@
-//! 账号能力只补充入口。代码、网络目标、鉴权、宿主操作和后台触发均由原包限定。
+//! 每次在原包上重建整组动态入口。代码、联网方式、鉴权和后台触发仍由原包限定。
+#[cfg(test)]
+#[path = "catalog_tests.rs"]
+mod tests;
+
 use std::collections::{BTreeMap, HashSet};
 
 use serde::{Deserialize, Serialize};
@@ -17,6 +21,8 @@ pub struct CatalogSpec {
     pub op: u32,
     #[serde(default)]
     pub models: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub live: bool,
 }
 
 impl Manifest {
@@ -48,7 +54,14 @@ impl Manifest {
             ));
         }
         if spec.models && !services.routes.iter().any(|r| r.model_route()) {
-            return Err(invalid("动态模型供应商须预先声明固定的 JSON POST 路由"));
+            if !spec.live {
+                return Err(invalid("动态模型供应商须预先声明固定的 JSON POST 路由"));
+            }
+            if !self.allows_network_models() {
+                return Err(invalid(
+                    "动态模型须有固定的 JSON POST 路由，或声明 network 资源和必需权限 network.request",
+                ));
+            }
         }
         Ok(())
     }
@@ -94,27 +107,23 @@ impl Contributions {
             .collect()
     }
 
-    fn check_fixed_routes(&self) -> Result<()> {
-        if self
-            .model_providers
-            .iter()
-            .any(NamedModelProvider::uses_network)
-        {
-            return Err(invalid("动态模型供应商只能使用原包声明的固定 POST 路由"));
-        }
-        Ok(())
-    }
-
+    /// 原包能否声明模型由 merge 校验；这里仅核对本次审批时实际持有的授权。
     pub fn check_routes(&self, grants: &[String]) -> Result<()> {
-        self.check_fixed_routes()?;
-        if self
-            .model_providers
-            .iter()
-            .any(|m| !grants.contains(&format!("network:{}", m.route)))
-        {
-            return Err(super::PluginError::Denied(
-                "请先授权动态模型使用的网络路由，再刷新动态能力".into(),
-            ));
+        for model in &self.model_providers {
+            if model.uses_network() {
+                if grants.iter().any(|key| key == "network:$network") {
+                    return Err(invalid("$network 不是固定路由，不能授予 network:$network"));
+                }
+                if !grants.iter().any(|key| key == super::NETWORK_REQUEST) {
+                    return Err(super::PluginError::Denied(
+                        "请先授权 network.request，再刷新动态模型".into(),
+                    ));
+                }
+            } else if !grants.contains(&format!("network:{}", model.route)) {
+                return Err(super::PluginError::Denied(
+                    "请先授权动态模型使用的网络路由，再刷新动态能力".into(),
+                ));
+            }
         }
         Ok(())
     }
@@ -141,26 +150,16 @@ impl Contributions {
         if !spec.models && !self.model_providers.is_empty() {
             return Err(invalid("原插件未声明动态模型服务"));
         }
-        self.check_fixed_routes()?;
-        if self
-            .ui
-            .iter()
-            .any(|entry| entry.web.as_ref().is_some_and(|web| web.script.is_some()))
+        if !spec.live
+            && self
+                .model_providers
+                .iter()
+                .any(NamedModelProvider::uses_network)
         {
-            return Err(invalid("界面脚本须随安装包提供，不能动态注册"));
+            return Err(invalid("动态模型供应商只能使用原包声明的固定 POST 路由"));
         }
-        if self.ui.iter().any(UiContribution::uses_components) {
-            return Err(invalid("界面组件和引用须随安装包提供，不能动态注册"));
-        }
-        if self.ui.iter().any(UiContribution::uses_shared_state) {
-            return Err(invalid("共享选项须随安装包提供，不能动态注册"));
-        }
-        if self
-            .ui
-            .iter()
-            .any(|entry| entry.store_keys().next().is_some())
-        {
-            return Err(invalid("结构化状态控件须随安装包提供，不能动态注册"));
+        for entry in &self.ui {
+            entry.check_catalog_ui(spec.live)?;
         }
         services.tools.extend_from_slice(&self.tools);
         services.provides.extend_from_slice(&self.provides);

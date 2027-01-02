@@ -28,7 +28,7 @@ use super::registry::Registry;
 use super::storage::Storage;
 use super::{
     AccountCredential, Installed, ModelAuth, PluginError, Result, Services, ACCOUNT_USE,
-    STORAGE_LOCAL,
+    CATALOG_PUBLISH, STORAGE_LOCAL,
 };
 
 // 限制一次调用能触发的外部操作次数。第 32 次回调后仍允许交回最终结果。
@@ -92,6 +92,7 @@ enum Step<'a> {
     Host(#[serde(borrow)] &'a RawValue),
     Tool(#[serde(borrow)] &'a RawValue),
     Store(#[serde(borrow)] &'a RawValue),
+    Catalog(#[serde(borrow)] &'a RawValue),
     Service(#[serde(borrow)] &'a RawValue),
     Stream(#[serde(borrow)] &'a RawValue),
     Result(#[serde(borrow)] &'a RawValue),
@@ -384,8 +385,8 @@ impl Workflow {
                         dispatch.chain.charge(1)?;
                     }
                 }
-                // 存储在写事务内检查，HTTP 在网络请求发出前再验证。
-                if !matches!(step, Step::Storage(_)) {
+                // 存储和目录申请在同一事务内核验调用链与实际插件，HTTP 在发出前再验证。
+                if !matches!(step, Step::Storage(_) | Step::Catalog(_)) {
                     authority.verify().await?;
                     active(&cancel)?;
                 }
@@ -414,6 +415,18 @@ impl Workflow {
                                 PluginError::Denied("仅本轮对话的工具可以申请调用其他工具".into())
                             })?;
                         Box::pin(tools.call(self, guest, &authority, raw)).await?
+                    }
+                    Step::Catalog(raw) => {
+                        self.require(CATALOG_PUBLISH, "动态注册能力")?;
+                        Box::pin(super::catalog::propose(
+                            &authority,
+                            &self.target,
+                            self.active_account.as_deref(),
+                            raw,
+                            cancel.clone(),
+                        ))
+                        .await?;
+                        r#"{"catalog":{"pending":true}}"#.to_owned()
                     }
                     Step::Store(raw) => {
                         let reply = Box::pin(super::stores::step(

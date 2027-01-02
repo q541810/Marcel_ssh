@@ -253,7 +253,7 @@ fn reserved_optional_permissions_never_turn_into_grants_on_upgrade() {
 }
 
 #[test]
-fn network_model_is_explicit_anonymous_and_never_a_catalog_target() {
+fn network_model_is_explicit_anonymous_and_never_a_legacy_catalog_target() {
     let mut value = base();
     value["permissions"]["required"] = json!([MODEL_PROVIDER, NETWORK_REQUEST]);
     value["services"]["modelProviders"] = json!([{
