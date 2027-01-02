@@ -139,6 +139,33 @@ fn javascript_has_no_native_apis_and_info_requires_a_current_grant() {
 }
 
 #[test]
+fn javascript_receives_unsigned_operation_numbers_for_workflows_and_events() {
+    let mut guest = load(
+        r#"export async function run(op, input, host) {
+            if (!host.step) return op;
+            await host.step({storage:{op:'get', key:String(op)}});
+            return {result:op};
+        }"#,
+        true,
+    );
+    for op in [1, i32::MAX as u32, 1 << 31, 2_854_348_845, u32::MAX] {
+        let step = guest.invoke(op, "{}", true, || false).unwrap();
+        assert_eq!(
+            serde_json::from_str::<Value>(&step).unwrap()["storage"]["key"],
+            op.to_string()
+        );
+        let result = guest
+            .invoke(op, r#"{"storage":{"value":null}}"#, true, || false)
+            .unwrap();
+        assert_eq!(
+            serde_json::from_str::<Value>(&result).unwrap()["result"],
+            op
+        );
+        assert_eq!(guest.call(op, "", || false).unwrap(), op.to_string());
+    }
+}
+
+#[test]
 fn async_steps_resume_in_order_and_event_calls_are_direct() {
     let mut guest = load(
         r#"

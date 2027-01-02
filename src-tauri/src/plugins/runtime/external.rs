@@ -50,7 +50,8 @@ pub(super) fn parent(
 ) -> Result<Message> {
     let driver = ctx.userdata::<Function>().ok_or_else(failed)?;
     match response {
-        None => driver.call::<_, ()>((op, input, workflow)),
+        // rquickjs 直接传 u32 会把高位为 1 的操作编号转为负数。JS Number 能精确表示整个 u32。
+        None => driver.call::<_, ()>((f64::from(op), input, workflow)),
         Some(reply) => driver.call::<_, ()>((reply.index, reply.json)),
     }
     .map_err(|_| failed())?;
