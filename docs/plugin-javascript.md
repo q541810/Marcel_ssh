@@ -1,6 +1,6 @@
 # JavaScript 兼容指南
 
-如果已有代码使用目录、`Buffer`、`fetch` 或异步文件接口，可以从插件接口 2.9 起在 [JavaScript 后端模块](plugin-api.md#javascript-模块)中开启 `js.compat`。Windows 和 Android 使用相同的内嵌运行环境。手机可以独立运行，设备上无需安装 Node.js、Bun 或额外 APK。联网功能仍需连接获准的服务。
+如果已有代码使用目录、`Buffer`、`fetch` 或异步文件接口，可以从插件接口 2.9 起在 [JavaScript 后端模块](plugin-api.md#javascript-模块)中开启 `js.compat`。Windows 和 Android 使用相同的内嵌运行环境。手机可以独立运行，设备上无需安装 Node.js、Bun 或额外 APK。联网可用获准的固定路由，也可[按需申请联网](plugin-api.md#按需申请联网)。
 
 在[清单](plugin-api.md#清单示例)中设置以下字段。只适配手机时，`platforms` 可以只填 `["android"]`。仅需原有同目录 `.js` 模块时，可以省略 `runtimeFeatures`，并按实际用到的能力保留较早的 `api` 范围。
 
@@ -179,8 +179,8 @@ export async function run(op, input, host) {
 
 - 推荐用 `route:<id>`。也可传入与清单地址匹配的完整网址，同一请求方法只能匹配一条路由。路径段按 `pathKeys` 顺序提供，查询键需在 `queryKeys` 内，不能重复。地址不能含片段。每次请求都由宿主检查授权。
 - 默认使用 GET，不带请求体。POST 需显式写 `method: "POST"`，根据路由用 `JSON.stringify(data)`、`new URLSearchParams(fields)` 或 `Uint8Array` 作为 `body`，分别对应默认 JSON、`bodyFormat: "form"`、`bodyFormat: "binary"`。不支持流式上传。
-- 额外元数据请求头须在 `headerKeys` 中声明。建议让宿主选择内容类型。账号鉴权和 Cookie 交给宿主，勿在脚本里拼接凭据。详见[路由规则](plugin-api.md#扩展路由和流式连接)。
-- 普通路由只交付成功的 JSON 响应。可读取 `status` 和 `ok`，用 `json()`、`text()`、`bytes()` 或 `arrayBuffer()` 读取一次正文。正文由宿主校验后的 JSON 重新生成，原始排版和服务端响应头不保留。204、205 无正文。宿主拒绝授权或收到非 2xx 状态时会中止调用，不能依赖 `response.status` 处理 401。
+- 额外元数据请求头须在 `headerKeys` 中声明。建议让宿主选择内容类型。固定路由的账号鉴权和 Cookie 交给宿主，勿在脚本里拼接凭据。详见[路由规则](plugin-api.md#扩展路由和流式连接)。
+- 普通路由只交付成功的 JSON 响应。可读取 `status` 和 `ok`，用 `json()`、`text()`、`bytes()` 或 `arrayBuffer()` 读取一次正文。正文由宿主校验后的 JSON 重新生成，不保留原始排版。这里的 `fetch` 不提供服务端响应头；需要读取指定响应头时改用[普通 `network` 步骤](#保存自有凭据和选取响应头)。204、205 无正文。宿主拒绝授权或收到非 2xx 状态时会中止调用，不能依赖 `response.status` 处理 401。
 - 只有当前入口能用 `host.step` 时才能发请求或读写缓存。离线转换和模型的 `eventOp` 没有这些能力。按顺序 `await` 每次操作，同一实例不能用 `Promise.all` 同时发起多次宿主请求。
 - 接口 2.11 可用 `await host.step({store:{op:"get",key:"stats"}})` 读取[已授权的结构化状态](plugin-api.md#结构化状态)。[申请调用本轮工具](plugin-api.md#申请调用本轮工具)时，直接从 `run` 返回 `{tool:{name:"job_list",arguments:{},resume:{}}}`。这一步会释放整个实例，不能交给 `host.step`。再次进入 `run` 时先执行 `const msg = JSON.parse(input)`，从 `msg.tool` 和 `msg.resume` 继续。
 
@@ -203,6 +203,66 @@ firstLine = (firstLine + decoder.decode()).split("\n", 1)[0].trimEnd()
 
 `fetch(url, { signal: controller.signal })` 支持 `AbortController`。插件调用 `controller.abort()` 后，在宿主步骤前后及下一次读取时检查取消状态。用户在 Marcel 点停止可中断正在等待的请求。已经发出的请求和已完成的写入无法撤回。每次多步操作同时只能打开一条流。WebSocket 继续使用[原生流式步骤](plugin-api.md#扩展路由和流式连接)。
 
+## 保存自有凭据和选取响应头
+
+从接口 2.16 起，插件自己登录服务时，可以只读取需要的响应头，把会话值保存在本机密钥链。以下两节使用后端模块的 `host.step`，不要求 `js.compat`。把下面的片段并入已有手动操作的清单，三项资源分别授权。只存凭据时，仅保留 `credentials` 和 `credentials.local`；选取响应头必须同时声明并获准联网，实际请求仍需[按需联网许可](plugin-api.md#按需申请联网)。
+
+```json
+{
+  "api": "^2.16",
+  "services": {"resources": ["network", "responseHeaders", "credentials"]},
+  "permissions": {
+    "required": ["network.request", "network.responseHeaders", "credentials.local"],
+    "optional": []
+  }
+}
+```
+
+假设测试服务在登录成功时返回 `X-Session`。下面使用示意地址，只报告保存状态，不把会话值写进日志、普通缓存或操作结果。
+
+```js
+export async function run(op, raw, host) {
+  const { network } = await host.step({ network: {
+    method: "POST", endpoint: "https://example.invalid/login",
+    responseHeaders: ["X-Session"]
+  } })
+  const value = network.headers["x-session"]?.[0]
+  if (network.status !== 200 || !value) return { result: "未取得会话" }
+  await host.step({ credential: { op: "set", key: "session", value } })
+  return { result: "会话已保存" }
+}
+```
+
+- `responseHeaders` 只用于普通 `network` 步骤，不用于最终模型请求。名称不能重复（不区分大小写）或使用通配符。`network.headers` 的键为小写，值为字符串数组；多条 `Set-Cookie` 分开返回，没收到的键省略。不选取时省略整个 `headers`。
+- 下次运行用 `const { credential } = await host.step({ credential: { op: "get", key: "session" } })`，仅在 `credential.found` 为真时读取 `credential.value`。退出登录时用 `op: "remove"`，不传 `value`。凭据按本机、插件和包摘要隔离，同包重载可复用，换包不继承；撤权后不能再读写。
+- 默认 `scope: "plugin"`。需区分账号时，读写和删除都传 `scope: "account"`，另需 `account.use` 和已选的插件账号。此接口只能读取插件自己保存的值，不能获取 Marcel 的模型密钥、托管登录凭据或其他插件的秘密。
+
+## 操作主对话和后续任务
+
+使用 `"api": "^2.16"`。在 `services.hostOperations` 逐项列出下表中要用的操作，并分别声明、取得 `invoke:<操作名>` 权限，例如 `"hostOperations": ["objects.list"]` 配 `"invoke:objects.list"`。每次调用仍须用户选择目标并确认。手动操作可这样列出一页主对话：
+
+```js
+export async function run(op, raw, host) {
+  async function ask(operation, data) {
+    const input = data === undefined ? "" : JSON.stringify(data)
+    const reply = await host.step({ service: { host: { operation, input } } })
+    return JSON.parse(reply.host.result)
+  }
+  const page = await ask("objects.list", { limit: 10 })
+  return { result: `本页有 ${page.items.length} 个主对话` }
+}
+```
+
+| 在 `run` 中调用 | 获准后的结果 |
+| --- | --- |
+| `ask("objects.current")` | `connection`、`conversation` 和进行中的主任务 `task` 引用；无任务时 `task` 为 `null`。引用形如 `{"kind":"conversation","id":"…"}`，不含正文，也不是授权 |
+| `ask("objects.list", { offset: 0, limit: 20 })` | 所选连接下可用主对话的 `items`，每项有 `title` 和 `conversation`。按 `nextOffset` 翻页，末页为 `null`，每页最多 100 项 |
+| `ask("objects.open", { conversation: item.conversation })` | 传入列表项的完整引用，切换并返回连接和对话引用。不能跨连接、打开已归档或被其他标签占用的对话，也不能打开子对话 |
+| `ask("objects.create")` | 新建空白主对话，返回连接和对话引用，不切换、不发送消息 |
+| `ask("task.context", { directory: "/srv/app", context: "只核对部署目录" })` | 两项至少一项，整体替换；单独传 `{ clear: true }` 清除。设置和清除都返回 `{"ack":true}` |
+
+`task.context` 只在本次应用运行期间影响同一终端会话、连接和主对话的后续任务。远程绝对路径是支持该能力的工具的工作起点，不是访问边界；附加文字作为参考资料发给模型，不授予操作权限。替换、清除、重连或撤权后，已启动的任务不会改用新值，旧设置复核失败时会停止相关请求或操作。申请入口限制见[主动申请宿主操作](plugin-api.md#主动申请宿主操作)。要让插件自己决定每一步，见[使用任务引擎](plugin-composition.md#使用任务引擎)。
+
 ## 保存本机数据
 
 要使用 `host.fs`，请声明 `services`（仅需缓存可填 `{}`）和 `storage.local`。未授权或入口不支持宿主步骤时，`host.fs` 为 `null`。用 `node:fs/promises` 导入的异步函数受相同限制。虚拟文件只在当前设备、插件包和账号的存储中可见。切换账号后会使用另一份数据。
@@ -216,7 +276,7 @@ if (host.fs && await host.fs.exists("cache/title.txt")) {
 
 - 用 `cache/title.txt` 这样的相对路径，路径是存储键，无需创建目录。禁止系统绝对路径、盘符、反斜杠和越出根目录。不能通过这些函数读取手机相册、电脑文件或 SSH 主机。
 - `readFile` 不填编码时返回 `Buffer`。文件不存在时错误码为 `ENOENT`。删除不存在的缓存可用 `await host.fs.rm(name, { force: true })`。
-- 文件由 `js.fs:` 前缀的键和 Base64 编码的值保存。不要在普通存储中占用该前缀。数据会占用插件原有的 4 MiB 共享额度，单步编码后还要放得下 `bufferBytes`。每次读取和写入各占一步，常规删除需要先查再删。普通存储不适合保存密钥。清理与更新规则见[多步操作](plugin-api.md#多步操作)。
+- 文件由 `js.fs:` 前缀的键和 Base64 编码的值保存。不要在普通存储中占用该前缀。数据会占用插件原有的 4 MiB 共享额度，单步编码后还要放得下 `bufferBytes`。每次读取和写入各占一步，常规删除需要先查再删。普通存储不适合保存密钥，请用[本机凭据](#保存自有凭据和选取响应头)。清理与更新规则见[多步操作](plugin-api.md#多步操作)。
 
 ## 换包时迁移普通数据
 

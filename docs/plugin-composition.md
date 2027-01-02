@@ -201,13 +201,15 @@ python examples/plugins/build.py tally-rust --test
 
 一次只能选一个动作。**同一步的 `workflow`、`agentDriver`、`agentTeam` 和 `agentEngine` 合计最多有一个非空决定。** 待执行的团队任务也算一个决定。即使出自同一个插件，冲突也会停止，两个动作都不执行。前面三项可用 `{}` 表示不作决定，任务引擎必须明确选择。模型重试仍由 [`workflow` 的重试事件](plugin-api.md#对话控制)处理。
 
-首轮和完整工具轮之后可以提出决定。模型答复后，只有[任务引擎](#使用任务引擎)能申请继续。遇到用户插话、截断恢复或宿主要求继续收尾时，先交给模型。最后一轮或上批有工具被拦截时，不开放新的工具和委派申请。**暂停后恢复、调用工具、派发子任务都需逐次确认，Auto 也一样。** 拒绝这次流程申请会停止本轮。批准后照常检查工具、命令风险和审批规则，仍可能被拒绝或需要再次确认。子任务会使用模型，已进行的历史压缩也可能产生费用。
+首轮和完整工具轮之后可以提出决定。模型答复后，只有[任务引擎](#使用任务引擎)能申请继续。遇到用户插话、截断恢复或宿主要求继续收尾时，通常先交给模型；[独立任务引擎](#使用任务引擎)不转交模型。最后一轮或上批有工具被拦截时，不开放新的工具和委派申请。**暂停后恢复、调用工具、派发子任务都需逐次确认，Auto 也一样。** 拒绝这次流程申请会停止本轮。批准后照常检查工具、命令风险和审批规则，仍可能被拒绝或需要再次确认。子任务会使用模型，已进行的历史压缩也可能产生费用。
 
 子任务默认 `mode: "plan"`，也可用 `"agent"`。Plan 父任务只能派发 Plan 子任务。若保留了命令工具，Plan 子任务仍可按设置运行命令。临时角色必须写明 `name`、`instructions` 和不重复的 `tools`。工具只能选自收到的名称，实际可用范围还受父任务、本机和子任务模式限制。空数组仅保留交回结果的能力。角色说明随子任务指令发送，续派时保留角色及工具上限。旧版客户端不认识这种受限角色，无法续派。子任务不会再次触发流程插件。
 
 ### 使用任务引擎
 
-例如，先让模型核算总价，答复后再询问用户是否需要复核。用 `agentEngine`（接管任务流程）能在同一任务内记录进度，并在模型答复后申请继续。**一个组合只能启用一个任务引擎。** 给插件授权后，还需把它加入当前对话选用的组合。
+`agentEngine`（接管任务流程）能在同一任务内记录进度。常规引擎可以先让模型核算总价，答复后再询问用户是否复核。从接口 2.16 起，也能用独立引擎直接查询作业并给出结论，无需配置 Marcel 的模型。
+
+**一个组合只能启用一个任务引擎。** 在 `services.hooks` 声明 `agentEngine`，取得 `hook:agentEngine` 授权，再把插件加入当前对话明确选用的组合。仅安装、授权或「跟随全局」不生效。引擎只接管交互主任务，不接管子任务或后台唤醒。
 
 **选择下一步。** `phase: "round"` 沿用 [`agentDriver` 的输入](#决定下一步)。`previousTools` 每项多一个 `handedBack`，表示子任务是否交回。另有 `from` 和 `state`。`from` 初始为 `"start"`，收到工具状态后为 `"tools"`，答复后获准继续则为 `"reply"`。
 
@@ -215,10 +217,10 @@ python examples/plugins/build.py tally-rust --test
 {"result":{"next":{"model":true},"state":{"step":"estimate"},"context":"请先核算各项费用的合计。"}}
 ```
 
-- `next` 必填。从上表的 `model`、`tool`、`subtask`、`pause`、`finish` 中选择一个动作，沿用对应条件和审批。只有 `next` 为 `{"model":true}` 时可在同级添加非空 `context`，作为本次请求带插件署名的参考资料。
+- `next` 必填。常规引擎从上表的 `model`、`tool`、`subtask`、`pause`、`finish` 中选择一个动作，独立引擎只能选 `tool` 或 `finish`，都沿用对应条件和审批。只有 `next` 为 `{"model":true}` 时可在同级添加非空 `context`，作为本次请求带插件署名的参考资料。
 - `state` 初始为 `{}`。省略时沿用原值，传入新对象会整体替换。它只在本次任务的引擎回调之间传递，不随请求发给模型，也不会在重开对话后恢复。
 
-**模型答复后。** 引擎选择请求模型或暂停获准后，模型给出完整文字答复并通过宿主收尾检查，才会回调 `phase: "reply"`。输入包含 `mode`、`round`、`maxRounds`、`state`、可见答复字数 `characters` 和是否还有轮数 `canContinue`。
+**模型答复后。** 常规引擎选择请求模型或暂停获准后，模型给出完整文字答复并通过宿主收尾检查，才会回调 `phase: "reply"`。输入包含 `mode`、`round`、`maxRounds`、`state`、可见答复字数 `characters` 和是否还有轮数 `canContinue`。
 
 **根据正文判断。** 只授予 `hook:agentEngine` 时不传正文。例如，只需在用户要求复核时启动的流程可以单独申请 `engine.userText`。要根据答复中的“还需确认”决定是否询问用户继续，可单独申请 `engine.replyText`。两项权限分别声明、授权，均要求同一插件修订已获 `hook:agentEngine`。
 
@@ -239,7 +241,37 @@ python examples/plugins/build.py tally-rust --test
 
 每次继续都要用户确认，即使处于 Auto 模式。继续会占用下一轮，也可能再次计费。该轮仅任务引擎能提出流程动作，若要调用工具或派发子任务，仍须另行确认。获准后的新答复单独显示。模型仍在生成时撤销引擎的正文权限，宿主会停止当前请求，旧引擎不会收到最终回复。若答复已保存，拒绝继续、取消或撤权都会保留它。
 
-用户插话优先，清空引擎状态，先交给模型处理。请求超长时，宿主压缩历史后重试同一步，仍带上本步的 `context`，不会把它写入摘要。压缩重试、截断恢复、补问和宿主要求的收尾不会重复触发 `round`。流程插件直接 `finish`、以建议卡片收尾、子任务和后台唤醒都不触发 `reply`。
+常规引擎遇到用户插话时清空状态，先交给模型处理。请求超长时，宿主压缩历史后重试同一步，仍带上本步的 `context`，不会把它写入摘要。压缩重试、截断恢复、补问和宿主要求的收尾不会重复触发 `round`。流程插件直接 `finish`、以建议卡片收尾、子任务和后台唤醒都不触发 `reply`。
+
+#### 独立运行和读取工具结果
+
+下面的清单片段同时开启两项 **2.16** 能力。只想独立运行时，去掉 `engineTools` 和 `engine.toolResults`；常规引擎只想读取公开结果时，省略 `independentEngine`。
+
+```json
+{
+  "api": "^2.16",
+  "permissions": {"required": ["hook:agentEngine", "engine.toolResults"], "optional": []},
+  "services": {
+    "hooks": [{"event": "agentEngine", "op": 1}],
+    "independentEngine": true,
+    "engineTools": ["job_list"]
+  }
+}
+```
+
+**独立运行。** `round` 输入带 `independent: true`、`canDelegate: false`。有工具可用时，先检查 `canCallTool` 和 `tools`，例如返回 `{"result":{"next":{"tool":{"name":"job_list","arguments":{}}}}}`。即使在 Auto 下也要用户逐次确认，宿主仍检查工具权限和风险。若命令必须通过模型审批，独立任务会拦截它，不会绕过审批。不能再调用工具时只能 `finish`，例如 `{"result":{"next":{"finish":"没有正在运行的作业"}}}`。
+
+用户插话会清空状态和上次工具结果，由独立引擎根据新输入重新决定；要看正文仍须 `engine.userText`。没有 `reply` 阶段。漏填动作、要求 `model`、`pause` 或 `subtask`，或流程无法继续时，任务停止，不回退到模型。独立引擎给出结论后，不会因未完成的计划或作业结算再要求模型补答。后台作业通知保留，不自动唤醒宿主模型。**本次主流程不用宿主模型，不等于关闭全局记忆等后台功能。** 插件仍可按自己的授权联网，所用服务也可能收费。
+
+**只读自己申请的公开结果。** 在 `services.engineTools` 逐个列出不重复的名称，不用通配符；同一修订须另获 `engine.toolResults`。这不增加 `tools`，也不授予读取任意工具原文的权限。只有引擎自己申请、用户确认并成功执行的那一次调用，才可能在紧接着的 `round` 收到一项 `input.toolResults`，例如：
+
+```json
+{"from":"tools","toolResults":[{"tool":"job_list","text":"{\"count\":2,\"statuses\":{\"running\":2}}","truncated":false}]}
+```
+
+- 范围与[加工指定工具的输出](#加工指定工具的输出)中的公开字段相同：内置 `job_list` 的计数、内置 `web_search` 的标题和摘要、内置 `http_get` 的标题和状态，或同组合自定义工具主动提供的 `publicText`。自定义工具可填注册名或 `plugin:demo.stats:count`，提供方须声明 `services.shareOutput: true` 并获 `output.share`。实际调用和返回的 `tool` 使用注册名。
+- 未授权、没点名、被拦截、超时、失败或没有可分享内容时，省略 `toolResults`，仍可按 `previousTools` 判断状态。结果不重放，不含命令输出、文件正文或其他插件的批注。每项的 `truncated` 与用户正文的截断标记独立，截断后不要把 `text` 当完整 JSON 解析。
+- 拒绝流程申请会停止任务。等待确认时撤销引擎授权，或回传时引擎、来源工具的修订或分享授权失效，宿主会停止任务，不把结果交给旧引擎。已执行的操作不会撤销。
 
 ### 按优先级安排多个子任务
 
@@ -469,7 +501,7 @@ python examples/plugins/build.py tally-rust --test
 | 本机选定的服务提供方 | `{"service":{"capability":{"id":"text.lines","input":{"text":"  苹果  "}}}}` | 与 `call` 相同，读取 `response.result`。仍需授权和匹配的协作选择。2.15 起也可调用已连接的[内置服务](#与内置服务协作) |
 | 宿主提供的操作 | `{"service":{"host":{"operation":"model.list"}}}` | 与 `host` 相同，读取 `host.operation` 和 `host.result`。这里返回用户所选对话的可用模型列表 |
 
-只有手动操作、对话工具、本机自动化和插件长任务可以主动申请宿主操作。要查询模型列表，在 `services.hostOperations` 中列出 `"model.list"`，声明并获得 `invoke:model.list` 权限，使用时还需用户确认。接收协作调用的回调不能代发宿主申请。其他操作及输入见[多步操作](plugin-api.md#多步操作)。
+只有手动操作、对话工具、本机自动化和插件长任务可以主动申请宿主操作。要查询模型列表，在 `services.hostOperations` 中列出 `"model.list"`，声明并获得 `invoke:model.list` 权限，使用时还需用户确认。接收协作调用的回调不能代发宿主申请。接口 2.16 还可[读取对话引用、切换或新建主对话、设置后续任务目录](plugin-javascript.md#操作主对话和后续任务)。其他操作及输入见[主动申请宿主操作](plugin-api.md#主动申请宿主操作)。
 
 ### 在插件之间共享状态
 

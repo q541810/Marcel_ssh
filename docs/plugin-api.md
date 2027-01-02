@@ -1,6 +1,8 @@
 # 本机插件接口 V2
 
-本文约定的是 **插件接口 2.15.0**。2.15 支持用普通协作能力[接管内置服务和调用原实现](#接管内置服务和调用原实现)、在运行中[申请更新动态能力](#动态注册与发现)，以及在用户确认后[换包迁移](#换包迁移)。
+本文约定的是 **插件接口 2.16.0**。2.16 支持[引用连接、对话和任务，设置任务上下文](#对象引用与任务上下文)、[保存自管凭据和选取响应头](#自管凭据与响应头)，也允许[任务引擎独立运行和接收指定工具的公开结果](plugin-composition.md#使用任务引擎)。
+
+2.15 支持用普通协作能力[接管内置服务和调用原实现](#接管内置服务和调用原实现)、在运行中[申请更新动态能力](#动态注册与发现)，以及在用户确认后[换包迁移](#换包迁移)。
 
 2.14 支持[查询已连接的服务和事件](plugin-composition.md#查询已连接的服务和事件)、[在服务调用前后处理数据](plugin-composition.md#在服务调用前后处理数据)、[运行插件自己管理的代码](plugin-javascript.md#运行插件自己管理的代码)、[按需申请联网](#按需申请联网)和[由插件选择模型地址](#由插件选择模型地址)。
 
@@ -76,11 +78,13 @@
 
 导入时先校验包和清单，按当前平台、接口、应用版本、运行环境、必需权限判断能否使用。预览不会执行**待安装包**。使用兼容导入时，用户选定的已安装转换器会先在独立实例中离线运行。未知必需权限会阻止安装，带后端模块的包中未知可选权限保留显示且不能授予。WASM 包还要核验模块摘要和实际导入导出。**静态导入的宿主函数必须全部存在**，把权限写成可选并不能解决函数缺失。
 
-旧包的 `^2.0` 到 `^2.14` 范围都包含 2.15.0，精确限定 `=2.6.0` 则不匹配。请按实际用到的最新能力填写 `api`。模型渠道至少需要 2.1，多步服务至少需要 2.2，`services.tools`、`providers` 和 `hooks` 至少需要 2.3，`ui` 至少需要 2.4。使用 `host` 节点、`provides`、`requires`、`publishes`、`subscribes` 或扩展记忆权限时至少需要 2.5。多供应商、额度、自动化、`agentMode`、`agentContext` 和 `workflow` 至少需要 2.6。JavaScript 模块、手动刷新动态目录、长任务及对话组合控制至少需要 2.7。主动宿主操作、扩展路由和会话卡片等 2.8 能力至少需要 2.8。兼容导入、任务引擎和工具编排等需要 2.9。替换内置查询工具、共享输入或显示共享选项需要 `^2.10`。`callTools`、`chainTools`、`toolChain`、`stores`、`storeImports` 和界面读取结构化状态至少需要 2.11。组件定义与引用至少需要 2.12，生命周期事件、相应任务等待条件和 `jobs[].service` 至少需要 2.13。
+旧包的 `^2.0` 到 `^2.15` 范围都包含 2.16.0，精确限定 `=2.6.0` 则不匹配。请按实际用到的最新能力填写 `api`。模型渠道至少需要 2.1，多步服务至少需要 2.2，`services.tools`、`providers` 和 `hooks` 至少需要 2.3，`ui` 至少需要 2.4。使用 `host` 节点、`provides`、`requires`、`publishes`、`subscribes` 或扩展记忆权限时至少需要 2.5。多供应商、额度、自动化、`agentMode`、`agentContext` 和 `workflow` 至少需要 2.6。JavaScript 模块、手动刷新动态目录、长任务及对话组合控制至少需要 2.7。主动宿主操作、扩展路由和会话卡片等 2.8 能力至少需要 2.8。兼容导入、任务引擎和工具编排等需要 2.9。替换内置查询工具、共享输入或显示共享选项需要 `^2.10`。`callTools`、`chainTools`、`toolChain`、`stores`、`storeImports` 和界面读取结构化状态至少需要 2.11。组件定义与引用至少需要 2.12，生命周期事件、相应任务等待条件和 `jobs[].service` 至少需要 2.13。
 
 使用 `modules`、`wrap`、`dispatch: "around"`、`js.external`、`services.resources` 或静态模型的 `$network` 至少需要 2.14。使用 `services.catalog.live: true` 或 `services.migration` 至少需要 2.15，请填写 `api: "^2.15"`。依赖下文两项 Marcel 内置服务的包也请把下限设为 2.15；旧宿主能识别普通 `provides` 和 `requires` 不代表有这些服务。
 
-即使填写更宽的范围，宿主也会核对实际能力。兼容旧版时请省略它不认识的字段，包括空数组。兼容 2.14 时要省略 `catalog.live`，不要显式写 `false`。旧包预留的可选权限不能代替新声明。
+在 `services.hostOperations` 中使用 `objects.current`、`objects.list`、`objects.open`、`objects.create` 或 `task.context`，在 `services.resources` 中使用 `credentials` 或 `responseHeaders`，或使用 `services.independentEngine`、`services.engineTools`，请填写 `api: "^2.16"`。这些能力须在原包声明，不能通过动态目录添加。旧包预留的可选权限不会自动启用新能力。
+
+即使填写更宽的范围，宿主也会核对实际能力。兼容旧版时请省略它不认识的字段，包括空数组。兼容 2.15 时请省略 `independentEngine` 和 `engineTools`，不要显式写 `false` 或 `[]`；兼容 2.14 时还要省略 `catalog.live`。
 
 每项必需的 `host:<operation>` 权限都要在本机支持的入口中找到能执行该操作的按钮。只在其他平台有对应入口，或本机所有按钮都放错位置时，该版本不兼容。可选操作不影响安装，只能在匹配的位置使用。详见[宿主操作按钮](plugin-ui.md#宿主操作按钮)。
 
@@ -143,7 +147,7 @@
 
 宿主按转换器标识、格式标识和结果清单的原始 `id` 生成独立标识。请用稳定的原始标识，版本号单独填写。转换器升级后可以继续更新同一插件。不同转换器、不同格式和原生包不会因为源标识相同而相互替换。
 
-在结果清单的 `ui[].slot`、`ui[].key` 和 `services.outputTools[]` 中，使用 `plugin:$self:局部标识` 引用自己的工具或子位置。以原始插件标识为所有者的同类引用也会重定位。其他插件标识、示例文本和脚本保持原样。
+在结果清单的 `ui[].slot`、`ui[].key`、`services.outputTools[]` 和 `services.engineTools[]` 中，使用 `plugin:$self:局部标识` 引用自己的工具或子位置。以原始插件标识为所有者的同类引用也会重定位。其他插件标识、示例文本和脚本保持原样。
 
 `imported` 记录转换器标识、名称、版本、格式、原始标识和源文件 SHA-256。安装确认时重新读取原文件并用同一修订重新转换，源文件和生成包的摘要都要相符。请保持输出确定，避免随机标识和当前时间。原包改变、授权变化、试启动失败或取消时不会替换已安装版本。
 
@@ -173,7 +177,7 @@
 
 ### 宿主函数与权限
 
-`host.info` 允许读取运行环境。导入 `marcel_v1.host_info(ptr: i32, cap: i32) -> i32` 时必须在清单声明该权限。授权后，宿主在目标内存中写入 UTF-8 JSON 并返回字节数，未授权返回 `-1`，空间不足返回 `-2`。无效内存访问会终止本次运行。成功示例为 `{"platform":"android","arch":"aarch64","app":"1.18.0","api":"2.15.0"}`，实际值取自当前宿主。
+`host.info` 允许读取运行环境。导入 `marcel_v1.host_info(ptr: i32, cap: i32) -> i32` 时必须在清单声明该权限。授权后，宿主在目标内存中写入 UTF-8 JSON 并返回字节数，未授权返回 `-1`，空间不足返回 `-2`。无效内存访问会终止本次运行。成功示例为 `{"platform":"android","arch":"aarch64","app":"1.18.0","api":"2.16.0"}`，实际值取自当前宿主。
 
 WASI 模块名为 `wasi_snapshot_preview1`。只提供下列标准签名，每一项导入都会被核对。
 
@@ -186,13 +190,13 @@ WASI 模块名为 `wasi_snapshot_preview1`。只提供下列标准签名，每�
 | `poll_oneoff` | 返回 ENOSYS，不提供阻塞等待 |
 | `fd_close`、`fd_fdstat_get`、`fd_fdstat_set_flags`、`fd_prestat_get`、`fd_prestat_dir_name` | 返回 EBADF，没有预先打开的目录 |
 
-插件不能直接访问网络、设备文件、命令行、SSH 连接、密钥链或 Tauri 命令。账号、网络、本机存储和用户手选的文件可通过下文的服务协议请求宿主代办。需要长期等待时使用[后台服务与托管连接](#后台服务与托管连接)，脚本和 WASM 实例不会常驻。
+插件不能直接访问网络、设备文件、命令行、SSH 连接、密钥链或 Tauri 命令。账号、网络、[自管凭据](#自管凭据)、本机存储和用户手选的文件可通过下文的服务协议请求宿主代办。需要长期等待时使用[后台服务与托管连接](#后台服务与托管连接)，脚本和 WASM 实例不会常驻。
 
 ## JavaScript 模块
 
 从 2.7 起可直接分发 ES 模块。根文件 `plugin.js` 导出命名函数 `run(op, input, host)`，同步和 `async` 都支持。`op` 是清单中的编号，`input` 是原始字符串。手动操作可直接处理字符串，涉及服务时先用 `JSON.parse(input)` 读取与 WASM 相同的多步输入。返回字符串时按原文交付，返回其他可序列化值时按 JSON 交付。声明并获准 `host.info` 后，`host.info` 为只读环境信息，否则为 `null`。
 
-采用[多步协议](#多步操作)时可以在函数内 `await host.step({http: {route: "list"}})`，解析已批准路由的回包，再返回 `{result: ...}`。每次等待一个步骤。支持的步骤取决于当前入口及授权。调用本轮工具、带 `resume` 的跨插件调用、事件和按需联网会释放整个实例，请直接返回多步协议对象，下一次调用从宿主交回的状态继续。流式模型仍由宿主按 `eventOp` 分帧调用，请求和事件共用本次实例。事件转换没有 `host.step`。
+采用[多步协议](#多步操作)时可以在函数内 `await host.step({http: {route: "list"}})`，解析已批准路由的回包，再返回 `{result: ...}`。每次等待一个步骤。支持的步骤取决于当前入口及授权。申请调用本轮工具时，或在跨插件调用、事件、按需联网步骤中带 `resume` 时，宿主会释放整个实例。此时请直接返回多步协议对象，下一次调用从宿主交回的状态继续。流式模型仍由宿主按 `eventOp` 分帧调用，请求和事件共用本次实例。事件转换没有 `host.step`。
 
 - 默认支持包内同层的静态导入，如 `import { parse } from "./helper.js"`。文件名以 `.js` 结尾，前面只用 ASCII 字母、数字、点、短横线和下划线，不能以点开头。源码为不含空字节的 UTF-8。静态依赖不能成环，单条导入链最多 64 层（含入口）。
 - 从 2.9 起，在清单顶层加 `"runtimeFeatures":["js.compat"]` 可加载子目录和 `.mjs`，并获得常用编码、网址、压缩和流式接口。`fetch` 仍需走获准的路由，文件操作只访问获准的插件私有存储。不会启动 Node 或 Bun，也不会下载依赖。具体支持范围和限制见[JavaScript 兼容指南](plugin-javascript.md)。
@@ -221,7 +225,7 @@ WASI 模块名为 `wasi_snapshot_preview1`。只提供下列标准签名，每�
 
 - 三个编号都是非零无符号 32 位整数，与手动操作共用编号空间，不得重复。它们由宿主通过同一个 `run` 入口调用，不出现在试运行菜单。只有声明模型服务的包才能申请该权限，且不能列为可选。
 - `endpoint` 是完整的 HTTPS 地址。仅设备本机的回环 IP 可用 HTTP，例如 `http://127.0.0.1:18189/v1/chat/completions`。不接受用户名、密码、查询串、片段及需改写路径的地址。宿主固定向授权地址 POST JSON，不跟随跳转。
-- 未声明 `services` 时，`auth` 为 `none` 或 `bearer`。后者由宿主在发送前填入本机专属密钥，用户填写时无需加 `Bearer `。声明 `services` 后改用 `none` 或 `account`。插件不会收到渠道密钥或请求头。请勿把鉴权信息写进插件、地址、输入或输出。
+- 未声明 `services` 时，`auth` 为 `none` 或 `bearer`。后者由宿主在发送前填入本机专属密钥，用户填写时无需加 `Bearer `。声明 `services` 后改用 `none` 或 `account`。宿主不会把代填的渠道密钥或鉴权请求头交给插件。请勿把鉴权信息写进插件、地址、输入或输出。
 
 | 调用 | 传给插件的 UTF-8 文本 | 插件返回 |
 | --- | --- | --- |
@@ -282,7 +286,7 @@ if (op === 2) {
 
 ## 服务、账号与设置
 
-从 2.2 起，手动操作和模型渠道都可以声明 `services`。作者声明账号、设置项和固定的服务操作，宿主用同一个插件包生成桌面和手机的设置页。`services.accounts` 的登录和密钥输入由宿主管理。需要自行处理登录和路由时，可改用[按需申请联网](#按需申请联网)。自定义页面用独立的 [`ui` 声明](plugin-ui.md)。以下是[账号示例](../examples/plugins/accounts-go/manifest.in.json)的简化片段，示例服务地址仅用于演示结构。
+从 2.2 起，手动操作和模型渠道都可以声明 `services`。作者声明账号、设置项和固定的服务操作，宿主用同一个插件包生成桌面和手机的设置页。`services.accounts` 的登录和密钥输入由宿主管理。需要自行处理登录和路由时，可改用[按需申请联网](#按需申请联网)，另行申请[自管凭据与响应头](#自管凭据与响应头)。自定义页面用独立的 [`ui` 声明](plugin-ui.md)。以下是[账号示例](../examples/plugins/accounts-go/manifest.in.json)的简化片段，示例服务地址仅用于演示结构。
 
 ```json
 {
@@ -352,11 +356,58 @@ return { result: `状态 ${network.status}：${network.text}` }
 ```
 
 - `endpoint` 和 `method` 必填。使用 HTTPS；仅回环 IP 可用 HTTP，例如 `http://127.0.0.1:8080/items`。地址不含用户信息、查询串或片段；`headers` 和 `query` 的值用字符串。方法为 `GET`、`HEAD`、`POST`、`PUT`、`PATCH`、`DELETE` 或 `OPTIONS`。除 `GET`、`HEAD` 外，可用 `body` 传 JSON 或 `text` 传文本，二选一。不自动重试或跟随重定向。
-- 响应形如 `{"network":{"status":200,"text":"示例","contentType":"text/plain"}}`，`contentType` 可能省略。与 `http` 不同，非 2xx 状态也交给插件，正文按 UTF-8 文本交付。宿主不转交其他响应头，也不会自动保存 Cookie。
-- 在手机上等待审批时可直接 `return {network:{endpoint,method:"GET",resume:{page:1}}}`，**不要用 `await host.step` 等待带 `resume` 的步骤**。宿主释放实例，收到响应后重新加载原修订，把 `resume` 和 `network` 并列传给同一操作。状态须是 JSON 对象且与响应一起放得进缓冲区。不带 `resume` 时，原实例和异步调用保留。模型转换完成后的最终 `$network` 请求没有下一步，不能带 `resume`。
+- 响应形如 `{"network":{"status":200,"text":"示例","contentType":"text/plain"}}`，`contentType` 可能省略。与 `http` 不同，非 2xx 状态也交给插件，正文按 UTF-8 文本交付。默认不转交其他响应头。从 2.16 起可另行申请[选择响应头](#选择响应头)。宿主不会自动保存 Cookie。
+- 在手机上等待审批时可直接 `return {network:{endpoint,method:"GET",resume:{page:1}}}`，**不要用 `await host.step` 等待带 `resume` 的步骤**。宿主释放实例，收到响应后重新加载原修订，把 `resume` 和 `network` 并列传给同一操作。状态须是 JSON 对象且与响应一起放得进缓冲区。不带 `resume` 时，原实例和异步调用保留。模型转换完成后的最终 `$network` 请求没有下一步，不能带 `resume` 或 `responseHeaders`。
 - 用户按来源（协议、主机和端口）和请求方法决定拒绝、仅允许本次，或允许到当前应用进程退出。后者也覆盖同一来源、同一方法下的其他路径，可在插件管理中撤回。换包、停用、改权或切换账号后，旧许可失效。重新批准不会恢复旧请求，已发送的数据无法收回。
 - A 调用 B 的服务、事件或环绕处理时，如果 B 需要联网，由 **B** 申请并使用自己的许可，不借用 A 的授权。审批期间，原调用及双方协作关系仍须有效。由 B 通过 `host.module` 运行的代码则没有独立身份，只能通过 B 显式提供的回调使用这些能力。
 - 请求不会自动带上 Marcel 管理的账号、渠道密钥或其他宿主凭据。自行登录时，插件负责自己的凭据和会话；普通设置、本机文本存储和日志都不是密钥库。
+
+### 自管凭据与响应头
+
+从 2.16 起，插件自行登录时可以用 `credential` 保存会话，也可以在普通 `network` 步骤中点名读取响应头。以下清单片段同时申请两项能力，实际只列用到的资源和权限：
+
+```json
+{
+  "api": "^2.16",
+  "permissions": {
+    "required": [],
+    "optional": ["credentials.local", "network.request", "network.responseHeaders"]
+  },
+  "services": {"resources": ["credentials", "network", "responseHeaders"]}
+}
+```
+
+`services.resources` 顺序不限，不能重复。`credentials` 对应 `credentials.local`，可以单独使用；`responseHeaders` 对应 `network.responseHeaders`，必须同时声明 `network` 和 `network.request`。各项权限可列为必需或可选。先检查本次 `grants`，跨插件调用按实际执行步骤的插件核对，不借用调用方的授权。以下均为[多步操作](#多步操作)中的对象，JavaScript 可直接交给 `await host.step(…)`，WASM 输出相同的 JSON。
+
+#### 自管凭据
+
+`credential` 只读写此插件自行保存的字符串，不能枚举键或读取 Marcel 管理的登录令牌、渠道密钥、SSH 凭据。`key` 为非空字符串。仅 `set` 必须带字符串 `value`，其他操作须省略，不能传 `null`。
+
+| 步骤 | 回执 |
+| --- | --- |
+| `{"credential":{"op":"set","key":"session","value":"示例值"}}` | 写入或覆盖成功返回 `{"credential":{"found":true}}`，不回显值 |
+| `{"credential":{"op":"get","key":"session"}}` | 有值返回 `{"credential":{"found":true,"value":"示例值"}}`，无值返回 `{"credential":{"found":false}}` |
+| `{"credential":{"op":"remove","key":"session"}}` | 删除已有项返回 `{"credential":{"found":true}}`，原本不存在则为 `{"credential":{"found":false}}` |
+
+- `scope` 放在 `credential` 内。默认 `"plugin"`，按插件标识和包摘要保存，同包不同账号共用。`"account"` 另按当前选中的本机插件账号区分，要求已获 `account.use`。不能自填账号标识，没有选中账号时拒绝，不回退到插件范围。两种范围的同名键互不覆盖。
+- 宿主通过本机密钥链保存。`set` 时还会检查将来 `get` 的完整回包能否放进 `bufferBytes`。密钥链读取失败或权限不足会中止步骤，不等于 `found:false`。**获准的插件可以读到明文**，也可能通过其他已授权的服务转交；不要把凭据放进日志、普通存储、检查点或返回给用户的正文。
+- 同包热重载保留凭据。撤权会阻止后续访问，不等同于 `remove`。移除账号使该账号范围内的凭据失效；换成不同摘要的包或卸载会使旧包的自管凭据失效，迁移与回退都不会恢复。删除本机凭据不等于在服务方退出登录。
+
+#### 选择响应头
+
+仅对普通 `network` 步骤，在请求中加入非空的 `responseHeaders` 数组，逐项填写合法 HTTP 头名。名称不能含 `*`，也不能重复（不区分大小写）。除联网权限和[按来源、方法的批准](#按需申请联网)外，还须获准 `network.responseHeaders`；缺少权限时不会先发请求再丢弃响应头。
+
+```json
+{"network":{"endpoint":"https://example.com/session","method":"GET","responseHeaders":["X-Session","Set-Cookie","X-Missing"]}}
+```
+
+可能收到：
+
+```json
+{"network":{"status":200,"text":"ok","headers":{"x-session":["示例值"],"set-cookie":["a=1; Secure","b=2; Secure"]}}}
+```
+
+`network.headers` 只含点名且存在的头，键名小写，单值也是数组，同名多值不合并。全部未命中时为 `{}`；没请求时省略 `headers`。选中的值必须是 UTF-8 文本。可与 `resume` 同用，整个回包连同转义都要放得进 `bufferBytes`。响应头可能包含登录凭据，插件须自行管理会话。固定路由的 `http` 和模型最终的 `$network` 请求不支持此字段。
 
 ### 账号额度与查询参数
 
@@ -380,6 +431,7 @@ return { result: `状态 ${network.status}：${network.text}` }
 | `{"storage":{"op":"set","key":"quota","value":"42"}}` | `{"storage":{"key":"quota","value":"42"}}` |
 | `{"storage":{"op":"get","key":"quota"}}` | 同上，键不存在时 `value` 为 `null` |
 | `{"storage":{"op":"delete","key":"quota"}}` | `{"storage":{"key":"quota","value":null}}` |
+| `{"credential":{"op":"get","key":"session"}}` | 2.16 起可读取[自管凭据](#自管凭据)，未写入时为 `{"credential":{"found":false}}` |
 | `{"call":{"id":"text.lines","input":{"text":"  备份  "}}}` | 调用本机选定的实现，收到 `{"response":{"id":"text.lines","result":{"text":"备份"}}}`。见[能力调用](plugin-composition.md#调用服务) |
 | `{"catalog":{"tools":[]}}` | 2.15 起，开启 `catalog.live` 并获准后可[提交完整动态目录](#动态注册与发现)。此例申请清空全部动态入口，收到 `{"catalog":{"pending":true}}`，不代表已经应用 |
 | `{"emit":{"id":"text.checklist","input":{"count":2}}}` | 发布自定义事件，收到 `{"emitted":{"id":"text.checklist","delivered":1}}`。见[发布与订阅](plugin-composition.md#发布与订阅事件) |
@@ -387,10 +439,10 @@ return { result: `状态 ${network.status}：${network.text}` }
 | `{"result":"剩余额度 42"}` | 完成手动操作，返回纯文本。模型操作的 `result` 为模型列表、请求 JSON 对象或 [`$network` 请求描述](#由插件选择模型地址)，例如 `{"result":{"data":[{"id":"demo"}]}}` |
 
 - 如果固定地址的模型服务可以直接接收 Chat Completions，请优先使用 `useOriginalRequest`，省去插件重复解析和拼接大段对话的开销。Marcel 仍会先把原请求交给插件，检查输入大小、授权和当前账号，再向清单中的模型地址发送请求。需要修改请求体时，把完整的新请求对象放入返回值的 `result` 字段。
-- 普通协作调用链共享 32 步宿主操作，包括网络、存储、状态、进度、等待、文件、主动申请、动态目录提交、跨插件调用和事件投递，随后仍可返回最终结果。主动申请的 `tool` 占一步，经用户批准后，被调用的工具单独计算步骤，不能再发起 `tool`。流的 `read` 按下文单独记账。各步的完整输入和输出（包括 JSON 外层及转义）都要放得下各自的 `bufferBytes`。模型流的 `eventOp` 始终走原有事件协议，不能发起额外步骤。
+- 普通协作调用链共享 32 步宿主操作，包括网络、自管凭据、存储、状态、进度、等待、文件、主动申请、动态目录提交、跨插件调用和事件投递，随后仍可返回最终结果。主动申请的 `tool` 占一步，经用户批准后，被调用的工具单独计算步骤，不能再发起 `tool`。流的 `read` 按下文单独记账。各步的完整输入和输出（包括 JSON 外层及转义）都要放得下各自的 `bufferBytes`。模型流的 `eventOp` 始终走原有事件协议，不能发起额外步骤。
 - 每次 `http` 路由请求最长 30 秒。宿主只接收 2xx 的 JSON 响应，空响应体转换为 `null`。只能填写路由预先声明的路径段、查询参数和元数据请求头，登录凭据由宿主附加。宿主不跟随重定向，不把响应头、失败原文或系统错误交给插件。权限不足、格式不符或请求失败即停止。先看 `grants`，在用户拒绝可选权限时提供可用的替代操作。
-- 存储键为非空字符串，值为字符串。每个包的全部账号共用 4 MiB，按键和值的 UTF-8 长度加每条 64 字节记账。单次写入独立提交。取消和失败不能撤回已经完成的写入或发出的请求。模型管理器重试时会从 `requestOp` 起重新执行，请把前置操作设计成可安全重复，避免重复扣费、创建任务或累加计数。
-- 更改设置、清空插件数据或更换账号都会取消旧请求。移除账号会删除相应存储。启用中的同一包保存权限会保留账号、密钥与账号数据，取消旧修订中的请求，并使前次绑定失效。停用、替换、回退或修复无效授权会移除原账号及其数据。普通设置和匿名数据按包摘要保存，保留当前和上一个不同的包。清除数据会删除两版全部键值，保留设置与账号。卸载清除插件在本机的账号、凭据、设置和键值数据。原始安装文件和已交付的对话附件会保留，用户可以在「设备存储 → 本机插件附件」中移除附件。
+- 普通 `storage` 的键为非空字符串，值为字符串。每个包的全部账号共用 4 MiB，按键和值的 UTF-8 长度加每条 64 字节记账。单次写入独立提交。取消和失败不能撤回已经完成的写入或发出的请求。模型管理器重试时会从 `requestOp` 起重新执行，请把前置操作设计成可安全重复，避免重复扣费、创建任务或累加计数。
+- 更改设置、清空插件数据或更换账号都会取消旧请求。移除账号会删除相应存储。启用中的同一包保存权限会保留账号、密钥与账号数据，取消旧修订中的请求，并使前次绑定失效。停用、替换、回退或修复无效授权会移除原账号及其数据。普通设置和匿名数据按包摘要保存，保留当前和上一个不同的包。清除数据会删除两版的普通存储数据，保留设置与账号，不代替 `credential` 的 `remove`。卸载清除插件在本机的账号、凭据、设置和键值数据。原始安装文件和已交付的对话附件会保留，用户可以在「设备存储 → 本机插件附件」中移除附件。
 
 ### 换包迁移
 
@@ -489,6 +541,59 @@ if (op === 7) {
 - 对话工具只能向本轮对话申请对话操作，原组合的服务选择和协作关系仍有效。提供方或账号失效时停止，不能改投另一家。手动操作、长任务和自动化可由用户当次选择目标。插件没有后台代点权限，拒绝、取消或来源失效会中断本次调用。
 - `model.ask` 默认只批一次。用户可为同一次运行、同一对话和模型明确批准最多 32 次。每发起一次扣一次，失败也会占用次数，宿主不会为本次请求自动重试。换对话、模型或凭据后不能沿用原确认，长任务进入下一段也须重新批准。次数不代表金额，收费、取消后的结算按所选服务执行。已提交的外部操作无法保证撤回。
 - 模型适配器、服务提供方、事件钩子和嵌套协作者不能发起此类申请。服务不得直接或经协作关系重新进入申请它的插件。宿主优先复用本次调用尚未使用的协作名额。名额不足时提示忙碌，可结束其他操作后再试。
+
+#### 对象引用与任务上下文
+
+从 2.16 起，以下五项操作都走主动申请。按需在原包声明操作及同名的 `invoke:` 权限。不能用界面按钮的 `host:` 权限、通配符或旧的 `invoke:chat.create` 代替。
+
+```json
+{
+  "api": "^2.16",
+  "permissions": {
+    "required": [],
+    "optional": ["invoke:objects.current", "invoke:objects.list", "invoke:objects.open", "invoke:objects.create", "invoke:task.context"]
+  },
+  "services": {"hostOperations": ["objects.current", "objects.list", "objects.open", "objects.create", "task.context"]}
+}
+```
+
+**先由用户核对目标和操作，每次只批准一次**。手动操作、长任务和自动化从可用的已连接会话中选择；对话工具发起时，来源必须仍绑定本轮主对话，不能换到同一主机的另一标签。`objects.current` 和 `task.context` 要求已绑定可用主对话；其余三项从对话工具以外发起时，可以先选尚未绑定主对话的会话。
+
+对象引用只有 `kind` 和非空白的 `id`，例如 `{"kind":"connection","id":"c1"}`。`connection` 指连接配置，`conversation` 指主对话，`task` 指主任务。引用用于识别对象，不是 SSH 会话句柄，也不授予读取正文、切换连接或执行命令的权限。
+
+下表列的是**解码后的内容**。无参数时省略 `host.input` 或填空字符串 `""`，不要用 `"{}"` 代替空字符串。有参数时把表中的对象编码成 JSON **字符串**放入 `host.input`；成功后将 `host.result` 字符串解析一次。不接受表外的输入字段。
+
+| `operation` | 输入内容 | 成功回执内容示例 |
+| --- | --- | --- |
+| `objects.current` | 无参数 | `{"connection":{"kind":"connection","id":"c1"},"conversation":{"kind":"conversation","id":"d1"},"task":{"kind":"task","id":"t1"}}`。所选会话的当前主对话没有在忙的主任务时，`task` 为 `null` |
+| `objects.list` | 无参数或 `{"offset":0,"limit":20}`。字段可分别省略；`offset` 默认 0，为非负安全整数，`limit` 默认 20，为 1 至 100 的整数 | `{"connection":{"kind":"connection","id":"c1"},"items":[{"conversation":{"kind":"conversation","id":"d1"},"title":"巡检"}],"nextOffset":null}`。下一页用返回的 `nextOffset`，末页为 `null` |
+| `objects.open` | `{"conversation":{"kind":"conversation","id":"d1"}}` | `{"connection":{"kind":"connection","id":"c1"},"conversation":{"kind":"conversation","id":"d1"}}`。切换所选会话绑定的主对话并打开对话面板 |
+| `objects.create` | 无参数 | `{"connection":{"kind":"connection","id":"c1"},"conversation":{"kind":"conversation","id":"d2"}}`。新建空白主对话，不切换当前对话；与 `chat.create` 不同，返回新对话引用 |
+| `task.context` | `{"directory":"/srv/project","context":"本次只核对配置"}`，两项至少填一项。清除时只填 `{"clear":true}` | `{"ack":true}`。只确认已设置或清除，不回显资料 |
+
+例如 JavaScript 申请列出一页主对话，`host.step` 已处理外层对象：
+
+```js
+const { host: reply } = await host.step({
+  host: { operation: "objects.list", input: JSON.stringify({ limit: 10 }) }
+});
+const { items, nextOffset } = JSON.parse(reply.result);
+```
+
+再申请打开其中一项时，只传 `items[i].conversation` 作为 `conversation` 的值，不要传整条列表项。下面是完整的步骤和下一次输入，外层的引号转义不可省略：
+
+```json
+{"host":{"operation":"objects.open","input":"{\"conversation\":{\"kind\":\"conversation\",\"id\":\"d1\"}}"}}
+```
+
+```json
+{"host":{"operation":"objects.open","result":"{\"connection\":{\"kind\":\"connection\",\"id\":\"c1\"},\"conversation\":{\"kind\":\"conversation\",\"id\":\"d1\"}}"}}
+```
+
+- `objects.list` 和 `objects.open` 只面向所选连接下未归档、未被其他标签占用的主对话，不含子对话。列表只分享标题和引用，不交付消息。每次都要重新核对，旧列表不保证仍能打开。目标失效会中止申请或阻止回执交付；已完成的切换或创建不一定撤回，重试前先核对。
+- `task.context` 的 `directory` 须是以 `/` 开头、不含控制字符的远程 POSIX 绝对路径。设置时不探测目录是否存在，也不折叠 `..`。`context` 须为非空白字符串，不含 NUL。确认时核对完整内容，提交须匹配原申请。清除也要单独批准，不能和其他字段混用。
+- 每个终端会话和主对话的组合只在本进程保留最后一次获准的整份设置，不合并旧字段。新的远程交互任务启动时取得快照；同一会话的远程子任务可继承父快照，本机侧和后台唤醒不会另取。重新设置、清除、重连、换包、切换账号或撤权后，旧快照不能继续使用；运行中的任务不会自动改用新值。启动主任务时发现原绑定已失效，本次启动会被拒绝，同时丢弃这份旧绑定。用户可以重新设置，或在没有绑定的情况下重新发起任务；临时读取错误不会清除设置。
+- `directory` 是同一远程会话上内置 `bash` 的起始目录，也是内置文件读写、编辑、看图、列目录和搜索工具解析相对路径的基准。它不改终端目录，不限制绝对路径，不是沙箱，也不会跳过工具审批。目录和资料会随实际模型请求副本作为低信任的配对工具结果发送，不是系统指令、用户消息或操作授权，不作为对话消息写入历史。不要放入秘密。
 
 ### 扩展路由和流式连接
 
@@ -877,7 +982,14 @@ export async function run(op, raw, host) {
 
 2.9 可以交给[配置的任务引擎](plugin-composition.md#使用任务引擎)决定每一步、保存本次任务状态，并在模型回复后申请继续。`historyView` 可读取经过核验的旧轮正文并组织选用的内容，`contextAssembly` 只看结构和估算大小，可组合本次请求中的片段。`toolRegistry` 能缩小并调整发给模型的工具清单、安排多个工具的执行批次。[历史和上下文](plugin-composition.md#编排历史和上下文)与[工具编排](plugin-composition.md#选择工具和安排执行顺序)均独立授权。
 
-`hook:agentEngine` 默认仅提供流程信息。需要按内容做决定时，可分别申请 `engine.userText`（本轮已接收的用户正文）和 `engine.replyText`（最终可见回复）。两项都依赖同一插件的引擎授权。正文权限为必需时，`hook:agentEngine` 也必须列为必需。不会交付推理、附件或原始工具结果。字段、隐藏和截断规则见[使用任务引擎](plugin-composition.md#使用任务引擎)。
+`hook:agentEngine` 默认仅提供流程信息。需要按内容做决定时，可分别申请 `engine.userText`（本轮已接收的用户正文）和 `engine.replyText`（最终可见回复）。这两项和下方的 `engine.toolResults` 都依赖同一插件的引擎授权；任一列为必需时，`hook:agentEngine` 也必须列为必需。不会交付推理、附件或原始工具结果。
+
+从 2.16 起，在 `services.hooks` 声明 `agentEngine` 后，可分别选用以下两项：
+
+- `services.independentEngine: true`：获准且在当前组合中作为唯一生效的引擎时，主任务可以不配置宿主模型。宿主在决策输入中给出 `input.independent: true`，每步只能申请一个工具或结束。原有工具范围和审批仍然生效，失败不自动改用宿主模型。
+- `services.engineTools`：用数组逐项列出工具名或稳定别名，例如 `["job_list","plugin:demo.other:find"]`，不允许重复或使用通配符。另获 `engine.toolResults` 授权后，引擎可在下一步的 `input.toolResults` 中收到一次公开结果，如 `[{"tool":"job_list","text":"…","truncated":false}]`。只回传该引擎上一步申请、获准且成功执行的指定工具的结果。没有可交付内容时省略该字段。仅支持未被接管的内置 `job_list`、`web_search`、`http_get` 的公开摘要，以及组合中声明 `services.shareOutput: true`、获准 `output.share` 的插件工具提供的合规 `publicText`。列名不会授予调用权或开放历史结果。
+
+具体决策、结果回传与截断规则见[使用任务引擎](plugin-composition.md#使用任务引擎)。
 
 ### 本机自动化
 
