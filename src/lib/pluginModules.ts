@@ -3,6 +3,7 @@ import { decideSaveAction, type SaveAction } from './editorModel';
 import { getErrorMessage } from './errors';
 import { newId } from './llmRegistry';
 import { cancelPendingPluginRequest } from './localPlugins';
+import { DEFAULT_FILE_ORDER, FILE_ORDER_FIELDS, type FileOrderKey } from './sftpFileOpen';
 
 /** 只有纯浏览器和无窗口的单测没有模块宿主。宿主报错不能改走本地实现。 */
 export function hasModuleHost() {
@@ -31,6 +32,28 @@ function singleField(result: unknown, key: string): unknown {
   if (!result || typeof result !== 'object' || Array.isArray(result)) return;
   const fields = Object.keys(result);
   if (fields.length === 1 && fields[0] === key) return (result as Record<string, unknown>)[key];
+}
+
+function isFileOrderKey(key: unknown): key is FileOrderKey {
+  if (!key || typeof key !== 'object' || Array.isArray(key)) return false;
+  const fields = Object.keys(key);
+  const { field, descending } = key as Record<string, unknown>;
+  return fields.length === 2 && fields.includes('field') && fields.includes('descending') &&
+    FILE_ORDER_FIELDS.some((allowed) => field === allowed) && typeof descending === 'boolean';
+}
+
+/** 只询问排序规则，连条目对象、目录身份都不交给插件。 */
+export async function requestFileOrder(
+  showHidden: boolean, count: number, signal: AbortSignal,
+): Promise<readonly FileOrderKey[]> {
+  if (!hasModuleHost()) return DEFAULT_FILE_ORDER;
+  const result = await callModule('marcel.files.order', { showHidden, count }, signal);
+  const keys = singleField(result, 'keys');
+  if (!Array.isArray(keys) || !keys.length || keys.length > FILE_ORDER_FIELDS.length ||
+      !keys.every(isFileOrderKey) || new Set(keys.map((key) => key.field)).size !== keys.length) {
+    throw new Error('文件排序模块返回的规则无效');
+  }
+  return keys;
 }
 
 export async function requestSaveAction(

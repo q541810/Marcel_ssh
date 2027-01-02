@@ -138,6 +138,7 @@ vi.mock('@/stores/sftpTransferManager', () => ({
 
 import MobileApp from './App';
 import * as filesUi from './filesUi';
+import { DEFAULT_FILE_ORDER } from '@/lib/sftpFileOpen';
 import { activateMobileSession, useMobileSessions } from './mobileSessions';
 import { useSessionStore } from '@/stores/sessionStore';
 import { useLinuxStore } from '@/stores/linuxStore';
@@ -186,6 +187,7 @@ function setRememberedPath(path: string | undefined) {
       hasCompletedOnboarding: true,
       fileManagerPath: '/',
       fileManagerPaths: path ? { 'cfg-1': path } : {},
+      fileManagerShowHidden: false,
       mobileBackgroundSettings: {
         ...settings.mobileBackgroundSettings,
         keepAliveEnabled: false,
@@ -445,6 +447,38 @@ describe('起始目录读不了时改去家目录', () => {
     expect(stored.byConnection['cfg-1']).toBe('/usr/home/u');
   });
 
+  it.each([
+    ['删除', FILE], ['重命名', FILE], ['压缩', DIR], ['解压', { ...FILE, name: 'a.zip' }],
+  ] as const)('传输刷新失败回退家目录，不能将已打开的「%s」确认套到同名条目', async (label, entry) => {
+    mocks.sftpListDir.mockResolvedValue([entry]);
+    await mountFilesTab();
+    await click(findByLabel(`${entry.name} 的更多操作`));
+    await click(findBodyButton(label));
+    const panel = () => document.querySelector('[role="dialog"]:not(.mobile-sheet-exit), [data-compress-dir]');
+    expect(panel()).not.toBeNull();
+    mocks.sftpListDir.mockRejectedValueOnce(denied);
+    await putTransfer('refresh', {
+      kind: 'upload', remotePath: '/home/user/b.txt', status: 'done', finishedAt: Date.now(),
+    });
+    expect(mocks.sftpListDir).toHaveBeenLastCalledWith('s1', '/usr/home/u');
+    expect(container.querySelector(`[data-file-name="${entry.name}"]`)).not.toBeNull();
+    // 压缩面板也负责取消运行中的任务，不能强制卸载或将源目录改成家目录下的同名项。
+    if (label === '压缩') expect(panel()?.getAttribute('data-compress-dir')).toBe('/home/user/docs');
+    else expect(panel()).toBeNull();
+  });
+
+  it('会话断开后重新进入同一目录，不再展示断开前的删除确认', async () => {
+    await mountFilesTab();
+    await click(findByLabel(`${FILE.name} 的更多操作`));
+    await click(findBodyButton('删除'));
+    const dialog = () => document.querySelector('[role="dialog"]:not(.mobile-sheet-exit)');
+    expect(dialog()?.textContent).toContain('确认删除');
+    await act(async () => { useSessionStore.setState({ sessions: { s1: { ...SESSION, status: 'disconnected' } } }); });
+    await act(async () => { useSessionStore.setState({ sessions: { s1: SESSION } }); });
+    expect(container.querySelector('[data-file-name="a.txt"]')).not.toBeNull();
+    expect(dialog()).toBeNull();
+  });
+
   it('家目录也读不了：显示原始错误，不循环重试', async () => {
     mocks.sftpListDir.mockRejectedValue(denied);
     await mountFilesTab();
@@ -453,6 +487,10 @@ describe('起始目录读不了时改去家目录', () => {
     expect(container.textContent).toContain('加载失败');
     // 起始目录一次 + 家目录一次，之后不再反复尝试。
     expect(mocks.sftpListDir).toHaveBeenCalledTimes(2);
+    expect(container.textContent).not.toContain('空目录');
+    mocks.sftpListDir.mockResolvedValueOnce([]);
+    await click(findByLabel('刷新'));
+    expect(container.textContent).toContain('空目录');
   });
 
   it('取不到家目录（返回的就是失败的目录）：显示原始错误', async () => {
@@ -1133,6 +1171,95 @@ describe('浏览其他会话的文件', () => {
   });
 });
 
+describe('手机文件列表排序插件', () => {
+  afterEach(() => { vi.unstubAllGlobals(); });
+
+  it('定位点文件时撤下旧焦点，显示点文件后只高亮实际目标', async () => {
+    mocks.sftpListDir.mockResolvedValue([FILE, { ...FILE, name: '.private' }]);
+    await mountFilesTab();
+    const reveal = (name: string) => act(async () => {
+      useFileNavStore.getState().push({ sessionId: 's1', path: `/home/user/${name}`, isDir: false, size: 12, intent: 'reveal' });
+    });
+    const focused = () => container.querySelector<HTMLElement>('[data-file-name][aria-current="true"]');
+    await reveal(FILE.name);
+    expect(focused()?.dataset.fileName).toBe(FILE.name);
+    await reveal('.private');
+    expect(container.querySelector('[data-file-name=".private"]')).toBeNull();
+    expect(focused()).toBeNull();
+    await click(findByLabel('显示点文件'));
+    expect(focused()?.dataset.fileName).toBe('.private');
+    expect(focused()?.classList.contains('jump-flash')).toBe(false);
+  });
+
+  it('同一位置重排期间撤下旧行，排好后恢复原滚动位置，切目录不继承', async () => {
+    vi.stubGlobal('__TAURI_INTERNALS__', {});
+    let finish!: () => void;
+    const order = vi.fn().mockResolvedValue({ keys: DEFAULT_FILE_ORDER });
+    mocks.invoke.mockImplementation(async (command, args) => {
+      if (command === 'plugin_module_call' && args.id === 'marcel.files.order') return order();
+    });
+    mocks.sftpListDir.mockResolvedValue([DIR, ...Array.from({ length: 200 }, (_, i) => ({ ...FILE, name: `file-${i}` }))]);
+    await mountFilesTab();
+    const scroller = container.querySelector('.mono-file-list')!.parentElement!;
+    const scroll = (top: number) => act(() => {
+      scroller.scrollTop = top;
+      scroller.dispatchEvent(new Event('scroll'));
+    });
+    scroll(6600);
+    expect(scroller.querySelector('[data-file-name="file-99"]')).not.toBeNull();
+    order.mockImplementationOnce(() => new Promise((resolve) => {
+      finish = () => resolve({ keys: [{ field: 'name', descending: true }] });
+    }));
+    await click(findByLabel('刷新'));
+    expect(scroller.querySelector('[data-file-name]')).toBeNull();
+    // 模拟真实布局在列表折叠时回到顶部的滚动事件。
+    scroll(0);
+    await act(async () => finish());
+    expect(scroller.scrollTop).toBe(6600);
+    expect(scroller.querySelector('[data-file-name="file-99"]')?.getAttribute('aria-posinset')).toBe('101');
+    scroll(200 * 66);
+    await click(findButton(DIR.name));
+    expect(scroller.scrollTop).toBe(0);
+  });
+
+  it('撤权时不保留旧行或操作面板，重试后使用当前选择，切目录等新列表而不拼旧名称', async () => {
+    vi.stubGlobal('__TAURI_INTERNALS__', {});
+    const order = vi.fn().mockResolvedValueOnce({ keys: [{ field: 'modified', descending: true }] })
+      .mockRejectedValueOnce({ kind: 'PluginConflict', message: '已撤销文件排序授权' })
+      .mockResolvedValue({ keys: DEFAULT_FILE_ORDER });
+    mocks.invoke.mockImplementation(async (command, args) => {
+      if (command === 'plugin_module_call' && args.id === 'marcel.files.order') return order(args);
+    });
+    mocks.sftpListDir.mockResolvedValueOnce([
+      { ...DIR, mtime: 20 }, { ...FILE, mtime: 50 }, { ...FILE, name: '.hidden', mtime: 100 },
+    ]);
+    const names = () => [...container.querySelectorAll<HTMLElement>('[data-file-name]')].map((e) => e.dataset.fileName);
+    await mountFilesTab();
+    expect(names()).toEqual([FILE.name, DIR.name]);
+    expect(order).toHaveBeenCalledWith({
+      id: 'marcel.files.order', requestId: expect.any(String), arguments: { showHidden: false, count: 2 },
+    });
+    await click(findByLabel('a.txt 的更多操作'));
+    expect(order).toHaveBeenCalledTimes(1);
+    await act(async () => localPlugins.publishPluginList());
+    expect(container.textContent).toContain('已撤销文件排序授权');
+    expect(names()).toEqual([]);
+    await click(findButton('重试'));
+    expect(names()).toEqual([DIR.name, FILE.name]);
+    expect(mocks.sftpListDir).toHaveBeenCalledTimes(1);
+    let finish!: () => void;
+    mocks.sftpListDir.mockImplementationOnce(() => new Promise((resolve) => {
+      finish = () => resolve([{ ...FILE, name: 'inner' }]);
+    }));
+    await click(findButton(DIR.name));
+    expect(names()).toEqual([]);
+    expect(container.querySelector('[aria-label="a.txt 的更多操作"]')).toBeNull();
+    await act(async () => finish());
+    expect(names()).toEqual(['inner']);
+    expect(order).toHaveBeenCalledTimes(4);
+  });
+});
+
 describe('手机文件传输插件', () => {
   const expected = {
     kind: 'fileTransfer', name: '传输助手', pluginId: 'transfer.local', selection: 'selected-1',
@@ -1145,6 +1272,7 @@ describe('手机文件传输插件', () => {
     run.mockReset().mockResolvedValue({ name: '确认后的名称.txt' });
     check.mockReset().mockResolvedValue(expected);
     mocks.invoke.mockImplementation(async (command, args) => {
+      if (command === 'plugin_module_call' && args.id === 'marcel.files.order') return { keys: DEFAULT_FILE_ORDER };
       if (command === 'plugin_check_file_service') return check(args);
       if (command === 'plugin_file_service') return run(args);
     });

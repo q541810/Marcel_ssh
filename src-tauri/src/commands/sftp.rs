@@ -60,7 +60,12 @@ pub struct FileEntry {
     pub is_file: bool,
     pub is_symlink: bool,
     pub size: u64,
+    // 旧调用仍使用数值大小；排序要能区分服务端省略属性与真正的空文件。
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub size_unknown: bool,
     pub mode: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mtime: Option<u32>,
 }
 
 // 列目录、建目录、删除单个文件、重命名、取 mtime 等短操作走共享的 SFTP 会话
@@ -137,7 +142,9 @@ pub async fn sftp_list_dir(
                         is_file: metadata.is_regular(),
                         is_symlink: metadata.is_symlink(),
                         size: metadata.len(),
+                        size_unknown: metadata.size.is_none(),
                         mode: metadata.permissions.unwrap_or(0),
+                        mtime: metadata.mtime,
                     });
                 }
                 Ok(entries)

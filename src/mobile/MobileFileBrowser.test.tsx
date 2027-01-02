@@ -204,6 +204,76 @@ describe('大目录选择器', () => {
   });
 });
 
+describe('手机自绘文件浏览器排序', () => {
+  it('手机授权目录保留毫秒精度，未知时间排最后，修改时间不交给插件', async () => {
+    const invoke = vi.fn().mockResolvedValue({ keys: [{ field: 'modified', descending: true }] });
+    vi.stubGlobal('__TAURI_INTERNALS__', { invoke });
+    mocks.phoneFolders.mockResolvedValueOnce({
+      entries: [
+        { ...file, id: 'missing', name: 'a.txt' },
+        { ...file, id: 'older', name: 'b.txt', mtime: 1700000000001 },
+        { ...file, id: 'newer', name: 'c.txt', mtime: 1700000000002 },
+      ],
+      writable: true,
+    });
+    await render(<MobileFileBrowser {...base} location={phone} mode="open" />);
+    expect(target.textContent).toMatch(/c\.txt[\s\S]*b\.txt[\s\S]*a\.txt/);
+    expect(invoke).toHaveBeenCalledWith('plugin_module_call', {
+      id: 'marcel.files.order', requestId: expect.any(String), arguments: { count: 3, showHidden: false },
+    }, undefined);
+    expect(mocks.phoneFolders).toHaveBeenCalledTimes(1);
+  });
+
+  it('仅分享可见条目数，排序或切换点文件时不重读目录且仍按原始文档 ID 选择', async () => {
+    const invoke = vi.fn().mockResolvedValue({ keys: [{ field: 'name', descending: true }] });
+    vi.stubGlobal('__TAURI_INTERNALS__', { invoke });
+    const first = { ...file, name: 'file10' };
+    const second = { ...dir, name: 'file2' };
+    mocks.phoneFolders.mockResolvedValueOnce({
+      entries: [second, first, { ...file, name: '.private', id: 'hidden' }], writable: true,
+    }).mockResolvedValueOnce({ uri: 'content://chosen', name: first.name });
+    await render(<MobileFileBrowser {...base} location={phone} mode="open" />);
+    expect(target.textContent!.indexOf('file10')).toBeLessThan(target.textContent!.indexOf('file2'));
+    expect(invoke).toHaveBeenCalledWith('plugin_module_call', {
+      id: 'marcel.files.order', requestId: expect.any(String), arguments: { count: 2, showHidden: false },
+    }, undefined);
+    await click('显示点文件');
+    expect(invoke).toHaveBeenLastCalledWith('plugin_module_call', {
+      id: 'marcel.files.order', requestId: expect.any(String), arguments: { count: 3, showHidden: true },
+    }, undefined);
+    expect(mocks.phoneFolders).toHaveBeenCalledTimes(1);
+    await click('file10');
+    expect(mocks.phoneFolders).toHaveBeenLastCalledWith({ op: 'select', id: folder.id, entry: first.id });
+    expect(invoke).toHaveBeenCalledTimes(2);
+  });
+
+  it('目录模式在排除链接、挂载点和文件后才计数，失败不能确认，重试不重复列出文件', async () => {
+    const invoke = vi.fn().mockResolvedValueOnce({ keys: [{ field: 'invalid', descending: false }] })
+      .mockResolvedValue({ keys: [{ field: 'name', descending: false }] });
+    vi.stubGlobal('__TAURI_INTERNALS__', { invoke });
+    const env = { ...guest, mountPaths: ['/root/mount'] };
+    const baseDir = { is_dir: true, is_file: false, is_symlink: false, size: 0, mode: 0o755 };
+    mocks.sftpListDir.mockResolvedValue([
+      { ...baseDir, name: 'yes' }, { ...baseDir, name: '.' }, { ...baseDir, name: '..' },
+      { ...baseDir, name: 'mount' }, { ...baseDir, name: 'link', is_symlink: true },
+      { ...baseDir, name: 'file', is_dir: false, is_file: true },
+    ]);
+    const directory = <MobileFileBrowser {...base} location={{ kind: 'linux', env }} mode="directory" onDirectory={pick} />;
+    await render(directory);
+    expect(invoke).toHaveBeenCalledWith('plugin_module_call', {
+      id: 'marcel.files.order', requestId: expect.any(String), arguments: { count: 1, showHidden: false },
+    }, undefined);
+    expect(button('选择这个文件夹').disabled).toBe(true);
+    expect(target.textContent).not.toContain('yes');
+    await click('重试');
+    await render(<MobileFileBrowser {...base} location={{ kind: 'linux', env: { ...env } }} mode="directory" onDirectory={pick} />);
+    expect(button('选择这个文件夹').disabled).toBe(false);
+    expect(button('yes')).toBeTruthy();
+    expect(invoke).toHaveBeenCalledTimes(2);
+    expect(mocks.sftpListDir).toHaveBeenCalledTimes(1);
+  });
+});
+
 describe('位置选择和读写边界', () => {
   it('浏览 Debian 时点外部打开只查看选定文件，不会复制到当前服务器', async () => {
     mocks.sftpListDir.mockResolvedValue([

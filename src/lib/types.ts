@@ -1658,6 +1658,10 @@ export interface SftpFileEntry {
   is_symlink: boolean;
   size: number;
   mode: number;
+  /** 服务端没有返回大小时，size 为兼容旧接口保留的占位数值。 */
+  size_unknown?: boolean;
+  /** SFTP 修改时间，单位为秒；服务端未提供时省略。 */
+  mtime?: number;
 }
 
 // Skill types

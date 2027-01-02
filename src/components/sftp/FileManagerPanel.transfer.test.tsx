@@ -6,6 +6,7 @@ import { useTransferStore } from '@/stores/transferStore';
 import { useSessionStore } from '@/stores/sessionStore';
 import { _resetForTests, cancelTransfer, initTransferScheduler } from '@/stores/transferScheduler';
 import type { SftpFileEntry } from '@/lib/types';
+import { DEFAULT_FILE_ORDER } from '@/lib/sftpFileOpen';
 import { FILE_MANAGER_PATH_MEMORY_STORAGE_KEY } from '@/lib/fileManagerPathMemory';
 
 type DropHandler = (paths: string[], position?: { x: number; y: number }) => void;
@@ -383,7 +384,10 @@ function reviewTransfers(result: object) {
     if (command === 'plugin_file_service') return result;
     throw new Error('unexpected command');
   });
-  vi.stubGlobal('__TAURI_INTERNALS__', { invoke: (command: string, args: unknown) => invoke(command, args) });
+  vi.stubGlobal('__TAURI_INTERNALS__', {
+    invoke: (command: string, args: { id?: string }) => command === 'plugin_module_call' && args.id === 'marcel.files.order'
+      ? Promise.resolve({ keys: DEFAULT_FILE_ORDER }) : invoke(command, args),
+  });
   return invoke;
 }
 
@@ -391,7 +395,10 @@ describe('FileManagerPanel 文件服务', () => {
   it('本机没有选择文件服务时，上传和下载同时查询也各自入队', async () => {
     const waiting: Array<() => void> = [];
     const invoke = vi.fn(() => new Promise<null>((resolve) => waiting.push(() => resolve(null))));
-    vi.stubGlobal('__TAURI_INTERNALS__', { invoke });
+    vi.stubGlobal('__TAURI_INTERNALS__', {
+      invoke: (command: string, args: { id?: string }) => command === 'plugin_module_call' && args.id === 'marcel.files.order'
+        ? Promise.resolve({ keys: DEFAULT_FILE_ORDER }) : invoke(),
+    });
     await mountPanel();
     await act(async () => host.querySelector<HTMLButtonElement>('button[title="上传文件"]')!.click());
     await act(async () => {

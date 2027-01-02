@@ -3,8 +3,9 @@ import { useMobileFileTransfer } from './useMobileFileTransfer';
 import MobileLinuxSharing from './MobileLinuxSharing';
 import { TransferCenterButton } from './MobileTransferCenter';
 import { useFileRefresh } from './useFileRefresh';
+import { useFileOrder } from '@/hooks/useFileOrder';
 import { useLinuxStore, availableLinux, linuxReconnectIssue } from '@/stores/linuxStore';
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { writeText } from '@tauri-apps/plugin-clipboard-manager';
 import { copyText } from '@/lib/copyText';
 import { ArrowLeft, Loader2, MoreVertical, Eye, EyeOff, RefreshCw, Plus as AddFileIcon, Upload as UploadIcon, ListChecks } from 'lucide-react';
@@ -69,7 +70,6 @@ import {
   resolveFilesSessionIds,
   shouldPersistFileManagerPath,
   soleSelectedEntry,
-  sortFileEntries,
   toggleSelectionName,
   transferCompletionNotice,
   transferProgressPercent,
@@ -131,6 +131,7 @@ export default function MobileFilesHost({
   const connections = useConnectionStore((s) => s.connections);
   const privacyMode = usePrivacyMode();
   const rowsRef = useRef<FileEntryRowsHandle>(null);
+  const listScrollTop = useRef(0);
   const tab = useMobileSessions((s) => (activeSession ? s.deck.tabs[activeSession.id] : undefined));
   const ids = resolveFilesSessionIds(activeSession);
   const emptyReason = filesEmptyStateReason(activeSession);
@@ -150,8 +151,7 @@ export default function MobileFilesHost({
   const initialPathRef = useRef<string | null>(null);
   const homeTriedRef = useRef(false);
   const [pathReady, setPathReady] = useState(false);
-  const [entries, setEntries] = useState<SftpFileEntry[]>([]);
-  const [loadedPath, setLoadedPath] = useState<string | null>(null);
+  const [directory, setDirectory] = useState<{ binding: string; path: string; entries: SftpFileEntry[] }>();
   const [revealTarget, setRevealTarget] = useState<{ dir: string; name: string } | null>(null);
   /**
    * 当前焦点条目（agent 链接「在文件管理中显示」定位到的那一行，持久单选高亮）。与选择模式的勾选
@@ -201,9 +201,8 @@ export default function MobileFilesHost({
   const [pasteNotice, setPasteNotice] = useState<string | null>(null);
   const pasteBlocked = pasteBlockedReason(clipboard, sessionId);
   const [extractEntry, setExtractEntry] = useState<SftpFileEntry | null>(null);
-  const [compressEntry, setCompressEntry] = useState<SftpFileEntry | null>(
-    null,
-  );
+  // 压缩中必须保留进度和取消入口，固定打开时的完整源路径，不随目录回退改写。
+  const [compressDir, setCompressDir] = useState<string | null>(null);
   const [renameEntry, setRenameEntry] = useState<SftpFileEntry | null>(null);
   const [renameValue, setRenameValue] = useState('');
   const [previewFile, setPreviewFile] = useState<OpenTarget | null>(null);
@@ -243,9 +242,6 @@ export default function MobileFilesHost({
     initialPathRef.current = remembered;
     homeTriedRef.current = false;
     setPathReady(true);
-    setActionOpen(false);
-    setSelectMode(false);
-    setMultiSelected(new Set());
     setError(null);
   }, [bindingKey, sessionId, connectionKey, settingsLoaded, visible, sessionKey, activeSession]);
 
@@ -272,66 +268,85 @@ export default function MobileFilesHost({
   // 发起前、await 之后、finally —— 目录已经不是它，结果一律作废。
   const currentPathRef = useRef(currentPath);
   currentPathRef.current = currentPath;
+  const currentBindingRef = useRef(bindingKey);
+  currentBindingRef.current = bindingKey;
 
   const loadDirectory = useCallback(
     async (path: string) => {
-      if (!sessionId) return;
-      if (path !== currentPathRef.current) return;
+      if (!sessionId || !bindingKey || bindingKey !== currentBindingRef.current || path !== currentPathRef.current) return;
       const seq = ++loadSeqRef.current;
+      const current = () => seq === loadSeqRef.current && bindingKey === currentBindingRef.current && path === currentPathRef.current;
       setLoading(true);
       setError(null);
       try {
         const items = await sftpListDir(sessionId, path);
-        if (seq !== loadSeqRef.current || path !== currentPathRef.current) return;
-        setEntries(items);
-        setLoadedPath(path);
+        if (!current()) return;
+        setDirectory({ binding: bindingKey, path, entries: items });
       } catch (err) {
-        if (seq !== loadSeqRef.current || path !== currentPathRef.current) return;
+        if (!current()) return;
         if (path === initialPathRef.current && !homeTriedRef.current) {
           homeTriedRef.current = true;
           const home = await resolveHomeFallback(sessionId, path);
-          if (seq !== loadSeqRef.current || path !== currentPathRef.current) return;
+          if (!current()) return;
           if (home) {
             initialPathRef.current = home;
             setCurrentPath(home);
             return;
           }
         }
-        setEntries([]);
+        setDirectory(undefined);
         setError(`加载失败：${getErrorMessage(err)}`);
       } finally {
-        if (seq === loadSeqRef.current && path === currentPathRef.current) setLoading(false);
+        if (current()) setLoading(false);
       }
     },
-    [sessionId],
+    [sessionId, bindingKey],
   );
 
-  useEffect(() => {
-    if (!sessionId || !pathReady) {
-      if (!sessionId) {
-        setEntries([]);
-        // 这里**不**清 error：掉线瞬间产生的失败提示（如「会话已断开，任务已
-        // 跳过」）正要靠它显示；切到另一个会话时由下面的路径恢复分支清空。
-        setActionOpen(false);
-        setSelectMode(false);
-        setMultiSelected(new Set());
-      }
-      return;
-    }
-    void loadDirectory(currentPath);
+  useLayoutEffect(() => {
+    setCompressDir(null);
+  }, [bindingKey]);
+
+  // 包括传输刷新失败后自动回家目录。按当前路径拼接的操作不能带进新位置，
+  // 即使新目录里存在同名项，也要等用户重新选择。
+  useLayoutEffect(() => {
+    listScrollTop.current = 0;
     setActionOpen(false);
-    // 切换目录时退出选择模式（对齐桌面：路径变化清空 selected）
+    setActionEntry(null);
+    setDeleteConfirm([]);
+    setRenameEntry(null);
+    setExtractEntry(null);
     setSelectMode(false);
     setMultiSelected(new Set());
     setFocusedName(null);
+  }, [bindingKey, currentPath]);
+
+  useEffect(() => {
+    // 断开时保留失败提示；重新绑定会话时由路径恢复分支清空。
+    if (!sessionId) setDirectory(undefined);
+    else if (pathReady) void loadDirectory(currentPath);
   }, [sessionId, pathReady, currentPath, loadDirectory]);
 
   useFileRefresh(pathReady ? sessionId : '', activeSession?.linuxId, currentPath, visible, loadDirectory);
 
-  const filteredEntries = useMemo(
-    () => sortFileEntries(entries, showHidden),
-    [entries, showHidden],
-  );
+  // 仅同一位置的刷新可保留旧行，切换路径或会话后不能再把旧名称拼到新路径。
+  const listing = pathReady && directory?.binding === bindingKey && directory.path === currentPath ? directory : undefined;
+  const order = useFileOrder(listing?.entries, showHidden, { active: visible, source: listing });
+  const filteredEntries = order.entries;
+  // 重排时卸载旧行，加载占位导致的滚动回顶不能覆盖最后一次有效位置。
+  const restoreListScroll = useCallback((node: HTMLDivElement | null) => {
+    if (!node || !order.ready || node.scrollTop === listScrollTop.current) return;
+    node.scrollTop = listScrollTop.current;
+    // 子列表在外层 ref 挂载前已按顶部测量了第一屏，绘制前同步它的虚拟窗口。
+    node.dispatchEvent(new Event('scroll'));
+  }, [order.ready]);
+  const loadedPath = order.ready ? currentPath : null;
+  useEffect(() => {
+    if (actionEntry && !filteredEntries.includes(actionEntry)) {
+      setActionOpen(false);
+      setActionEntry(null);
+    }
+  }, [actionEntry, filteredEntries]);
 
   // 选择模式里恰好选中一个条目时，把它当作单项操作目标（见 soleSelectedEntry 注释）
   const soleSelected = useMemo(
@@ -507,6 +522,7 @@ export default function MobileFilesHost({
     const parent = parentPath(req.path);
     // 不是用户自己换目录，直接设路径（navigateTo 会把刚设好的返回条清掉）
     if (req.path !== '/') {
+      setFocusedName(null);
       setRevealTarget({ dir: parent, name });
       if (currentPathRef.current !== parent) setCurrentPath(parent || '/');
     }
@@ -521,12 +537,12 @@ export default function MobileFilesHost({
   useEffect(() => {
     if (!visible || !revealTarget || loading || loadedPath === null) return;
     if (loadedPath !== revealTarget.dir || currentPath !== revealTarget.dir) return;
-    const hit = entries.some((e) => e.name === revealTarget.name);
+    const hit = listing?.entries.find((e) => e.name === revealTarget.name);
     setRevealTarget(null);
     if (!hit) return;
-    setFocusedName(revealTarget.name);
-    rowsRef.current?.reveal(revealTarget.name);
-  }, [visible, revealTarget, loading, loadedPath, entries, currentPath]);
+    setFocusedName(hit.name);
+    if (filteredEntries.includes(hit)) rowsRef.current?.reveal(hit.name);
+  }, [visible, revealTarget, loading, loadedPath, listing, filteredEntries, currentPath]);
 
   const handleEntryTap = useCallback(
     (entry: SftpFileEntry) => {
@@ -914,7 +930,7 @@ export default function MobileFilesHost({
   }
 
   const hostLabel = activeSession ? sessionTitle(activeSession, connections, tab, privacyMode) : '文件';
-  const listLoadingMode = filesListLoadingMode(loading, entries.length);
+  const listLoadingMode = filesListLoadingMode(loading || order.pending, filteredEntries.length);
 
   return (<>
     {editor}
@@ -1014,6 +1030,8 @@ export default function MobileFilesHost({
       </header>
 
       <div
+        ref={restoreListScroll}
+        onScroll={order.ready && visible ? (e) => { listScrollTop.current = e.currentTarget.scrollTop; } : undefined}
         className="relative min-h-0 flex-1 overflow-y-auto overscroll-contain"
         // 点列表里行以外的地方 = 取消定位用的焦点高亮
         onClick={(e) => {
@@ -1030,7 +1048,12 @@ export default function MobileFilesHost({
             <Loader2 className="h-6 w-6 animate-spin text-indigo-400" />
             <span>加载中…</span>
           </div>
-        ) : filteredEntries.length === 0 ? (
+        ) : order.error ? (
+          <div role="alert" className="flex items-center justify-center gap-3 px-4 py-8 text-meta text-red-300">
+            <span className="min-w-0 break-words">{order.error}</span>
+            <button type="button" onClick={order.retry} className="hit-area shrink-0 text-indigo-400">重试</button>
+          </div>
+        ) : !order.ready ? null : filteredEntries.length === 0 ? (
           <div className="flex h-32 items-center justify-center text-body text-fg-tertiary">
             空目录
           </div>
@@ -1252,7 +1275,7 @@ export default function MobileFilesHost({
         <MobileLinuxSharing id={activeSession.linuxId} initialPath={sharePath} onClose={() => setSharePath(undefined)} />
       )}
 
-      {selectMode && (
+      {order.ready && selectMode && (
         <div className="flex flex-shrink-0 flex-wrap items-center gap-2 border-t border-edge-subtle bg-surface/80 px-3 py-2">
           <span className="flex-shrink-0 whitespace-nowrap text-meta text-fg-secondary">
             已选 {multiSelected.size} 个
@@ -1311,7 +1334,7 @@ export default function MobileFilesHost({
                 <button
                   type="button"
                   onClick={() => {
-                    setCompressEntry(soleSelected);
+                    setCompressDir(joinRemotePath(currentPath, soleSelected.name));
                     exitSelectMode();
                   }}
                   className="rounded-lg bg-zinc-700 px-2.5 py-1.5 text-caption text-fg active:bg-state-strong hit-area"
@@ -1382,14 +1405,14 @@ export default function MobileFilesHost({
       )}
 
       <MobileSheet
-        open={actionOpen}
+        open={order.ready && actionOpen}
         onClose={() => setActionOpen(false)}
         title={actionEntry ? actionEntry.name : ''}
       >
-        {actionEntry && (
+        {order.ready && actionEntry && (
           <div className="flex flex-col gap-2 px-4 pb-4">
             <SftpPluginMenu key={actionEntry.name} entry={actionEntry} variant="sheet"
-              host={actionOpen ? filePlugins.forEntry(actionEntry) : undefined} onClose={() => setActionOpen(false)} />
+              host={order.ready && actionOpen ? filePlugins.forEntry(actionEntry) : undefined} onClose={() => setActionOpen(false)} />
             {actionDecision?.kind === 'refuse' ? (
               <p className="px-1 text-meta text-fg-secondary">{actionDecision.message}</p>
             ) : (
@@ -1432,7 +1455,7 @@ export default function MobileFilesHost({
               <SheetAction
                 onClick={() => {
                   setActionOpen(false);
-                  setCompressEntry(actionEntry);
+                  setCompressDir(joinRemotePath(currentPath, actionEntry.name));
                 }}
               >
                 压缩
@@ -1761,14 +1784,14 @@ export default function MobileFilesHost({
         </div>
       </MobileSheet>
 
-      {compressEntry && (
+      {compressDir && (
         <MobileCompressSheet
-          open={!!compressEntry}
+          open
           sessionId={sessionId}
-          remoteDir={joinRemotePath(currentPath, compressEntry.name)}
-          onClose={() => setCompressEntry(null)}
+          remoteDir={compressDir}
+          onClose={() => setCompressDir(null)}
           onCompressed={() => {
-            void loadDirectory(currentPath);
+            if (parentPath(compressDir) === currentPath) void loadDirectory(currentPath);
           }}
         />
       )}

@@ -71,6 +71,8 @@ vi.mock('@/stores/settingsStore', () => {
 const FileManagerPanel = (await import('@/components/sftp/FileManagerPanel')).default;
 
 import { useFileNavStore } from '@/stores/fileNavStore';
+import { publishPluginList } from '@/lib/localPlugins';
+import { DEFAULT_FILE_ORDER } from '@/lib/sftpFileOpen';
 
 const entries = [
   { name: 'docs', is_dir: true, is_file: false, is_symlink: false, size: 0, mode: 0o755 },
@@ -105,7 +107,90 @@ beforeEach(() => {
 
 afterEach(() => {
   act(() => root.unmount());
+  vi.unstubAllGlobals();
   container.remove();
+});
+
+describe('桌面文件排序模块', () => {
+  it('隐藏过滤后仅发数量，改选和切换过滤均取消旧请求，排序完成后才能定位或操作', async () => {
+    const pending: Array<(value: object) => void> = [];
+    const invoke = vi.fn(async (command: string, args: { requestId: string }) => {
+      if (command === 'plugin_cancel') return true;
+      if (command === 'plugin_module_call') return new Promise<object>((resolve) => pending.push(resolve));
+      throw new Error(`unexpected command: ${command} ${args.requestId}`);
+    });
+    vi.stubGlobal('__TAURI_INTERNALS__', { invoke });
+    mocks.sftpListDir.mockResolvedValue([...entries, { ...entries[1], name: '.private' }]);
+    await mount();
+    expect(invoke).toHaveBeenCalledTimes(1);
+    expect(invoke).toHaveBeenCalledWith('plugin_module_call', {
+      id: 'marcel.files.order', requestId: expect.any(String), arguments: { showHidden: false, count: 3 },
+    }, undefined);
+    await act(async () => {
+      useFileNavStore.getState().push({ sessionId: 'sess-1', path: '/b.txt', isDir: false, size: 7, intent: 'reveal' });
+    });
+    expect(row('b.txt')).toBeNull();
+    expect(invoke).toHaveBeenCalledTimes(1);
+    await act(async () => container.querySelector<HTMLButtonElement>('[title="显示隐藏文件"]')!.click());
+    expect(invoke).toHaveBeenCalledWith('plugin_cancel', { requestId: invoke.mock.calls[0][1].requestId }, undefined);
+    expect(invoke).toHaveBeenLastCalledWith('plugin_module_call', {
+      id: 'marcel.files.order', requestId: expect.any(String), arguments: { showHidden: true, count: 4 },
+    }, undefined);
+    await act(async () => publishPluginList());
+    expect(pending).toHaveLength(3);
+    await act(async () => pending[2]({ keys: [{ field: 'size', descending: true }] }));
+    expect(row('b.txt').getAttribute('aria-rowindex')).toBe('4');
+    expect(row('b.txt').getAttribute('aria-selected')).toBe('true');
+    expect(row('docs').getAttribute('aria-rowindex')).toBe('5');
+    await act(async () => { pending[1]({ keys: DEFAULT_FILE_ORDER }); pending[0]({ keys: [] }); });
+    expect(row('docs').getAttribute('aria-rowindex')).toBe('5');
+    expect(container.textContent).not.toContain('文件排序失败');
+    expect(pending).toHaveLength(3);
+    await act(async () => publishPluginList());
+    expect(row('docs')).toBeNull();
+    const last = invoke.mock.calls[invoke.mock.calls.length - 1][1];
+    await act(async () => root.render(null));
+    expect(invoke).toHaveBeenLastCalledWith('plugin_cancel', { requestId: last.requestId }, undefined);
+    await act(async () => pending[3]({ keys: DEFAULT_FILE_ORDER }));
+  });
+
+  it('同目录重排时撤下旧行，结果到达后恢复滚动位置', async () => {
+    let finish!: () => void;
+    const invoke = vi.fn().mockResolvedValueOnce({ keys: DEFAULT_FILE_ORDER })
+      .mockImplementationOnce(() => new Promise((resolve) => {
+        finish = () => resolve({ keys: [{ field: 'name', descending: true }] });
+      }));
+    vi.stubGlobal('__TAURI_INTERNALS__', { invoke });
+    mocks.sftpListDir.mockResolvedValue(Array.from({ length: 200 }, (_, i) => ({ ...entries[1], name: `file-${i}` })));
+    await mount();
+    const scroller = container.querySelector('table')!.parentElement!;
+    const scroll = (top: number) => act(() => {
+      scroller.scrollTop = top;
+      scroller.dispatchEvent(new Event('scroll'));
+    });
+    scroll(2800);
+    expect(row('file-100').getAttribute('aria-rowindex')).toBe('102');
+    await act(async () => publishPluginList());
+    expect(scroller.querySelector('[data-file-name]')).toBeNull();
+    // jsdom 不做布局，模拟浏览器在表格缩成加载提示后把滚动位置夹到顶部。
+    scroll(0);
+    await act(async () => finish());
+    expect(scroller.scrollTop).toBe(2800);
+    expect(row('file-99').getAttribute('aria-rowindex')).toBe('102');
+  });
+
+  it('模块结果不合规时停止展示，不伪装为空目录；重试只请求规则', async () => {
+    const invoke = vi.fn().mockResolvedValueOnce({ keys: [] }).mockResolvedValue({ keys: DEFAULT_FILE_ORDER });
+    vi.stubGlobal('__TAURI_INTERNALS__', { invoke });
+    await mount();
+    expect(container.querySelector('[role="alert"]')?.textContent).toContain('文件排序模块返回的规则无效');
+    expect(container.textContent).not.toContain('空目录');
+    expect(row('docs')).toBeNull();
+    const reads = mocks.sftpListDir.mock.calls.length;
+    await act(async () => container.querySelector<HTMLButtonElement>('[role="alert"] button')!.click());
+    expect(row('docs').getAttribute('aria-rowindex')).toBe('2');
+    expect(mocks.sftpListDir).toHaveBeenCalledTimes(reads);
+  });
 });
 
 /**
@@ -203,6 +288,21 @@ describe('桌面文件管理器：定位文件只设焦点，不进入批量选�
     expect(row('a.txt').getAttribute('aria-selected')).toBe('true');
     expect(container.textContent).not.toContain('已选');
     expect(container.querySelector<HTMLInputElement>('[data-file-name="a.txt"] input[type="checkbox"]')?.checked).toBe(false);
+  });
+
+  it('定位被过滤的点文件时撤销旧焦点，显示隐藏文件后高亮实际目标', async () => {
+    mocks.sftpListDir.mockResolvedValue([...entries, { ...entries[1], name: '.private' }]);
+    await mount();
+    await reveal();
+    expect(row('a.txt').getAttribute('aria-selected')).toBe('true');
+    await act(async () => {
+      useFileNavStore.getState().push({ sessionId: 'sess-1', path: '/.private', isDir: false, size: 12, intent: 'reveal' });
+    });
+    expect(row('.private')).toBeNull();
+    expect(container.querySelector('[data-file-name][aria-selected="true"]')).toBeNull();
+    await act(async () => container.querySelector<HTMLButtonElement>('[title="显示隐藏文件"]')!.click());
+    expect(row('.private').getAttribute('aria-selected')).toBe('true');
+    expect(row('.private').classList.contains('jump-flash')).toBe(false);
   });
 
   it('点别的行：高亮跟着走；点空白处：取消；都不会产生勾选', async () => {

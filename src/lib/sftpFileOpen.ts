@@ -2,7 +2,7 @@
  * sftpFileOpen — SFTP 文件管理器桌面 / 移动共用的纯逻辑。
  *
  * 职责：
- *  - 列表排序（sortFileEntries：隐藏过滤 + 目录优先 + 名称比较；名称比较的
+ *  - 列表排序（sortFileEntries：隐藏过滤 + 依次比较排序键；名称比较的
  *    唯一来源是 compareFileNames，目录树 fileTreeModel 也用它）
  *  - 远端路径拼接（joinRemotePath）
  *  - 主操作（点按 / 双击 / 单击已选项）打开方式的判定（openFileKind）与
@@ -32,27 +32,52 @@ const fileNameCollator = new Intl.Collator(undefined, {
   numeric: true,
 });
 
-/** 文件名比较：大小写不敏感、数字按数值。列表与目录树共用，保证两处顺序一致。 */
+/** 文件名比较：大小写不敏感、数字按数值。列表与目录树共用。 */
 export function compareFileNames(a: string, b: string): number {
   return fileNameCollator.compare(a, b);
 }
 
-/**
- * 目录优先、名称排序（大小写不敏感、数字按数值），可选过滤点开头的隐藏条目。
- * 不改动入参数组。
- */
-export function sortFileEntries(
-  entries: SftpFileEntry[],
+export const FILE_ORDER_FIELDS = ['directory', 'name', 'size', 'modified'] as const;
+export type FileOrderKey = { field: typeof FILE_ORDER_FIELDS[number]; descending: boolean };
+export const DEFAULT_FILE_ORDER: readonly FileOrderKey[] = [
+  { field: 'directory', descending: true },
+  { field: 'name', descending: false },
+];
+
+/** SFTP 与手机文档提供方的共同字段；缺失的元数据不能拿 0 冒充。 */
+export type FileOrderEntry = Pick<SftpFileEntry, 'name' | 'is_dir' | 'size_unknown'> & {
+  size?: number;
+  mtime?: number | null;
+};
+
+export function visibleFileEntries<T extends FileOrderEntry>(entries: readonly T[], showHidden: boolean) {
+  return showHidden ? entries : entries.filter((entry) => !entry.name.startsWith('.'));
+}
+
+/** 仅用指定键比较。缺失值排在已知值之后，所有键相同时保留来源顺序，不改动原列表。 */
+export function sortFileEntries<T extends FileOrderEntry>(
+  entries: readonly T[],
   showHidden = true,
-): SftpFileEntry[] {
-  const result = showHidden
-    ? [...entries]
-    : entries.filter((e) => !e.name.startsWith('.'));
-  result.sort((a, b) => {
-    if (a.is_dir !== b.is_dir) return a.is_dir ? -1 : 1;
-    return compareFileNames(a.name, b.name);
+  keys: readonly FileOrderKey[] = DEFAULT_FILE_ORDER,
+): T[] {
+  return [...visibleFileEntries(entries, showHidden)].sort((a, b) => {
+    for (const { field, descending } of keys) {
+      let comparison: number;
+      if (field === 'name') comparison = compareFileNames(a.name, b.name);
+      else if (field === 'directory') comparison = Number(a.is_dir) - Number(b.is_dir);
+      else {
+        const left = field === 'modified' ? a.mtime : a.size_unknown ? undefined : a.size;
+        const right = field === 'modified' ? b.mtime : b.size_unknown ? undefined : b.size;
+        if (left == null || right == null) {
+          if (left == null && right == null) continue;
+          return left == null ? 1 : -1;
+        }
+        comparison = left - right;
+      }
+      if (comparison) return descending ? -comparison : comparison;
+    }
+    return 0;
   });
-  return result;
 }
 
 // ──────────── 路径拼接 ────────────

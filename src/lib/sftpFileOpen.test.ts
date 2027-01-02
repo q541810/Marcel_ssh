@@ -71,6 +71,36 @@ describe('sortFileEntries', () => {
     ]);
   });
 
+  it('按自定义优先级比较大小、修改时间和自然名称，未指定的键不干预同值项', () => {
+    const input = [
+      { ...entry({ name: 'log10', size: 4 }), mtime: 50 },
+      { ...entry({ name: 'log2', size: 4 }), mtime: 50 },
+      { ...entry({ name: 'older', size: 4 }), mtime: 0 },
+      { ...entry({ name: '.hidden', size: 9 }), mtime: 80 },
+      entry({ name: 'unknown', size: 4 }),
+      { ...entry({ name: 'docs', size: 3, is_dir: true }), mtime: 100 },
+    ];
+    expect(sortFileEntries(input, false, [
+      { field: 'size', descending: true },
+      { field: 'modified', descending: true },
+      { field: 'name', descending: false },
+    ]).map((e) => e.name)).toEqual(['log2', 'log10', 'older', 'unknown', 'docs']);
+    expect(sortFileEntries(input, false, [{ field: 'directory', descending: false }]))
+      .toEqual([input[0], input[1], input[2], input[4], input[5]]);
+    expect(sortFileEntries(input, true, [{ field: 'modified', descending: false }]).map((e) => e.name))
+      .toEqual(['older', 'log10', 'log2', '.hidden', 'docs', 'unknown']);
+    expect(input[0].name).toBe('log10');
+  });
+
+  it('将缺少大小属性的 SFTP 文件排在真实零字节文件之后', () => {
+    const unknown = { ...entry({ name: 'unknown', size: 0 }), size_unknown: true };
+    const empty = entry({ name: 'empty', size: 0 });
+    const full = entry({ name: 'full', size: 42 });
+    const files = [unknown, empty, full];
+    expect(sortFileEntries(files, true, [{ field: 'size', descending: false }])).toEqual([empty, full, unknown]);
+    expect(sortFileEntries(files, true, [{ field: 'size', descending: true }])).toEqual([full, empty, unknown]);
+  });
+
   it('does not mutate the original array', () => {
     const input = [entry({ name: 'b' }), entry({ name: 'a' })];
     const copy = [...input];

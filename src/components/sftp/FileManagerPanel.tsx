@@ -1,4 +1,4 @@
-import { useEffect, useState, useRef, useCallback, useMemo } from 'react';
+import { useEffect, useState, useRef, useCallback } from 'react';
 import { createPortal } from 'react-dom';
 import { ChevronLeft, ChevronRight, FolderPlus, FilePlus, Upload, FolderUp, Eye, EyeOff, RefreshCw, PanelLeft, Folder, Link2, File as FileIcon, FolderOpen } from 'lucide-react';
 import { stat } from '@tauri-apps/plugin-fs';
@@ -7,7 +7,8 @@ import { sftpOpenWithSystem, sftpHomeDir } from '@/lib/tauri';
 import type { SftpFileEntry } from '@/lib/types';
 import { resolveHomeFallback } from '@/lib/sftpHomeFallback';
 import { formatSize, modeToString, getErrorMessage, isDialogCancelled, isPreviewableImage } from '@/lib/sftp-helpers';
-import { decideOpen, joinRemotePath, sortFileEntries, type OpenIntent } from '@/lib/sftpFileOpen';
+import { decideOpen, joinRemotePath, type OpenIntent } from '@/lib/sftpFileOpen';
+import { useFileOrder } from '@/hooks/useFileOrder';
 import FileEntryRows, { type FileEntryRowsHandle } from './FileEntryRows';
 import { MENU_EDGE_GAP, useMenuViewportFit } from '@/hooks/useMenuViewportFit';
 import { useEscapeLayer } from '@/hooks/useEscapeLayer';
@@ -76,9 +77,9 @@ export default function FileManagerPanel({ sessionId, connectionKey, visible }: 
   );
   const [history, setHistory] = useState<string[]>(['/']);
   const [historyIndex, setHistoryIndex] = useState(0);
-  const [entries, setEntries] = useState<SftpFileEntry[]>([]);
-  /** entries 对应的目录（列目录成功时与 entries 同批更新）：定位文件要等「这个目录的列表」到了才行。 */
-  const [loadedPath, setLoadedPath] = useState<string | null>(null);
+  const [directory, setDirectory] = useState<{ sessionId: string; path: string; entries: SftpFileEntry[] }>();
+  const currentSessionRef = useRef(sessionId);
+  currentSessionRef.current = sessionId;
   /** agent 链接请求定位的条目，列表到位后设为焦点（持久高亮）并闪一下。 */
   const [revealTarget, setRevealTarget] = useState<{ dir: string; name: string } | null>(null);
   const [loading, setLoading] = useState(false);
@@ -136,6 +137,7 @@ export default function FileManagerPanel({ sessionId, connectionKey, visible }: 
   const toolbarRef = useRef<HTMLDivElement>(null);
   const panelRef = useRef<HTMLDivElement>(null);
   const rowsRef = useRef<FileEntryRowsHandle>(null);
+  const listScrollTop = useRef(0);
   const treeRegionRef = useRef<HTMLDivElement>(null);
   const loadSeqRef = useRef(0);
   /** 当前目录的最新值：传输完成等**迟到回调**要据此判断自己捕获的路径是否还有效。 */
@@ -216,23 +218,23 @@ export default function FileManagerPanel({ sessionId, connectionKey, visible }: 
     // 传大文件夹期间用户可能已经切走。此前只有 loadSeqRef 防乱序，旧路径的刷新是最
     // 后一次请求，于是「路径栏显示新目录、列表却是旧目录内容」——之后按
     // `currentPath + name` 拼路径的删除/重命名会作用到错误的同名条目上（删错文件）。
-    if (currentPathRef.current !== path) return;
+    if (currentSessionRef.current !== sessionId || currentPathRef.current !== path) return;
     const seq = ++loadSeqRef.current;
+    const current = () => seq === loadSeqRef.current && currentSessionRef.current === sessionId && currentPathRef.current === path;
     setLoading(true);
-    setEntries([]);
+    setDirectory(undefined);
     setError(null);
     try {
       const items = await listDirectory(path, force);
-      if (seq !== loadSeqRef.current || currentPathRef.current !== path) return;
-      setEntries(items);
-      setLoadedPath(path);
+      if (!current()) return;
+      setDirectory({ sessionId, path, entries: items });
       ensureHomePath();
     } catch (err) {
-      if (seq !== loadSeqRef.current || currentPathRef.current !== path) return;
+      if (!current()) return;
       if (path === initialPathRef.current && homeTriedRef.current !== sessionId) {
         homeTriedRef.current = sessionId;
         const home = await resolveHomeFallback(sessionId, path);
-        if (seq !== loadSeqRef.current || currentPathRef.current !== path) return;
+        if (!current()) return;
         if (home) {
           // 替换而不是新增历史：「后退」不该退回那个读不了的起点。
           initialPathRef.current = home;
@@ -246,13 +248,14 @@ export default function FileManagerPanel({ sessionId, connectionKey, visible }: 
       }
       setError(`加载失败：${getErrorMessage(err)}`);
     } finally {
-      if (seq === loadSeqRef.current && currentPathRef.current === path) {
+      if (current()) {
         setLoading(false);
       }
     }
   }, [sessionId, listDirectory, ensureHomePath]);
 
   useEffect(() => {
+    listScrollTop.current = 0;
     loadDirectory(currentPath, false);
     setMenuEntry(null);
     setMenuTargets([]);
@@ -283,6 +286,25 @@ export default function FileManagerPanel({ sessionId, connectionKey, visible }: 
     return () => document.removeEventListener('mousedown', handleClickOutside);
   }, []);
 
+  const listing = directory?.sessionId === sessionId && directory.path === currentPath ? directory : undefined;
+  const order = useFileOrder(listing?.entries, showHidden, { active: visible !== false, source: listing });
+  const filteredEntries = order.entries;
+  // 等待规则时撤下旧行；只记录正常列表的滚动，忽略表格收缩触发的回顶事件。
+  const restoreListScroll = useCallback((node: HTMLDivElement | null) => {
+    if (!node || !order.ready || node.scrollTop === listScrollTop.current) return;
+    node.scrollTop = listScrollTop.current;
+    // 子表在外层 ref 挂载前已按顶部测量了第一屏，绘制前同步它的虚拟窗口。
+    node.dispatchEvent(new Event('scroll'));
+  }, [order.ready]);
+  // 定位、菜单和文件服务都必须等当前会话的列表真正排好，不能借用上个目录的同名文件。
+  const loadedPath = order.ready ? currentPath : null;
+  useEffect(() => {
+    if (menuEntry && !filteredEntries.includes(menuEntry)) {
+      setMenuEntry(null);
+      setMenuTargets([]);
+    }
+  }, [filteredEntries, menuEntry]);
+
   // 行内右键菜单：整张收进窗口（旧写法在入场动画缩小的尺寸上量，末项「删除」会被切掉）
   useMenuViewportFit(menuRef, menuPos.x, menuPos.y, {
     enabled: menuEntry !== null && menuTargets.length > 0,
@@ -292,11 +314,6 @@ export default function FileManagerPanel({ sessionId, connectionKey, visible }: 
   useEffect(() => {
     useFileNavStore.getState().setViewingDir(sessionId, currentPath);
   }, [sessionId, currentPath]);
-
-  const filteredEntries = useMemo(
-    () => sortFileEntries(entries, showHidden),
-    [entries, showHidden],
-  );
 
   const navigateTo = useCallback((path: string) => {
     setHistory((prev) => {
@@ -350,6 +367,7 @@ export default function FileManagerPanel({ sessionId, connectionKey, visible }: 
     const name = req.path.slice(req.path.lastIndexOf('/') + 1) || '/';
     const parent = parentDir(req.path);
     if (req.path !== '/') {
+      setFocusedName(null);
       setRevealTarget({ dir: parent, name });
       if (normalizeRemotePath(currentPathRef.current) !== normalizeRemotePath(parent)) navigateTo(parent);
     }
@@ -360,15 +378,16 @@ export default function FileManagerPanel({ sessionId, connectionKey, visible }: 
   }, [pendingNav, sessionId]);
 
   useEffect(() => {
-    if (!revealTarget || loading || loadedPath === null) return;
+    if (visible === false || !revealTarget || loading || loadedPath === null) return;
     if (normalizeRemotePath(loadedPath) !== normalizeRemotePath(revealTarget.dir)) return;
     if (normalizeRemotePath(currentPath) !== normalizeRemotePath(revealTarget.dir)) return;
-    const hit = entries.some((e) => e.name === revealTarget.name);
+    // 点文件仍是本次定位目标，但只有过滤后可见的行才能滚动和闪烁。
+    const hit = listing?.entries.find((e) => e.name === revealTarget.name);
     setRevealTarget(null);
     if (!hit) return;
-    setFocusedName(revealTarget.name);
-    rowsRef.current?.reveal(revealTarget.name);
-  }, [revealTarget, loading, loadedPath, entries, currentPath]);
+    setFocusedName(hit.name);
+    if (filteredEntries.includes(hit)) rowsRef.current?.reveal(hit.name);
+  }, [visible, revealTarget, loading, loadedPath, listing, filteredEntries, currentPath]);
 
   const handleContextMenu = (e: React.MouseEvent, entry: SftpFileEntry) => {
     e.preventDefault();
@@ -976,6 +995,13 @@ export default function FileManagerPanel({ sessionId, connectionKey, visible }: 
         </div>
       )}
 
+      {order.error && (
+        <div role="alert" className="flex items-center justify-between gap-2 px-3 py-2 bg-red-500/10 border-b border-red-500/20 text-meta text-red-300">
+          <span className="min-w-0 break-words">{order.error}</span>
+          <button type="button" onClick={order.retry} className="shrink-0 text-indigo-400 hover:underline">重试</button>
+        </div>
+      )}
+
       {dropWarning && (
         <div className="flex items-center justify-between px-3 py-2 bg-amber-500/10 border-b border-amber-500/20 text-meta text-amber-300 flex-shrink-0">
           <span>{dropWarning}</span>
@@ -1035,6 +1061,8 @@ export default function FileManagerPanel({ sessionId, connectionKey, visible }: 
         </div>
 
         <div
+          ref={restoreListScroll}
+          onScroll={order.ready && visible !== false ? (e) => { listScrollTop.current = e.currentTarget.scrollTop; } : undefined}
           className="flex-1 min-w-0 overflow-auto relative"
           // 点列表里行以外的地方（空白、表头）= 取消焦点高亮；点行由行自己处理
           onClick={(e) => {
@@ -1059,6 +1087,7 @@ export default function FileManagerPanel({ sessionId, connectionKey, visible }: 
                 <label className="relative inline-flex items-center justify-center cursor-pointer">
                   <input
                     type="checkbox"
+                    disabled={!order.ready}
                     checked={selected.size > 0 && selected.size === filteredEntries.length}
                     onChange={() => {
                       setFocusedName(null);
@@ -1082,7 +1111,7 @@ export default function FileManagerPanel({ sessionId, connectionKey, visible }: 
               <th className="h-7 px-3 text-left font-normal w-28">权限</th>
             </tr>
           </thead>
-          {loading ? (
+          {loading || order.pending ? (
             <tbody>
               <tr>
                 <td colSpan={4} className="py-3 text-center">
@@ -1175,7 +1204,7 @@ export default function FileManagerPanel({ sessionId, connectionKey, visible }: 
           )}
         </table>
 
-        {filteredEntries.length === 0 && !loading && !error && (
+        {order.ready && filteredEntries.length === 0 && !loading && !error && (
           <div className="flex flex-col items-center gap-3 py-8 text-center text-body text-fg-secondary">
             <FolderOpen size={20} strokeWidth={1.5} className="text-fg-tertiary" />
             <span>{showHidden ? '空目录' : '空目录（可能包含隐藏文件）'}</span>
@@ -1189,7 +1218,7 @@ export default function FileManagerPanel({ sessionId, connectionKey, visible }: 
           </div>
         )}
 
-        {selected.size > 0 && (
+        {order.ready && selected.size > 0 && (
           <div className="sticky bottom-0 flex items-center justify-between gap-3 px-3 py-2 bg-surface-raised/95 border-t border-edge backdrop-blur-sm">
             <span className="text-meta text-fg-secondary">已选 {selected.size} 个</span>
             <div className="flex items-center gap-2">
@@ -1240,7 +1269,7 @@ export default function FileManagerPanel({ sessionId, connectionKey, visible }: 
         </div>
       </div>
 
-      {menuEntry && menuTargets.length > 0 && createPortal(
+      {order.ready && menuEntry && menuTargets.length > 0 && createPortal(
         <div
           ref={menuRef}
           role="menu"

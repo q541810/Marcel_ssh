@@ -27,7 +27,7 @@ internal class PhoneFolders(private val activity: MainActivity) {
     private val read = Intent.FLAG_GRANT_READ_URI_PERMISSION
     private val write = Intent.FLAG_GRANT_WRITE_URI_PERMISSION
     private val columns = arrayOf(Document.COLUMN_DOCUMENT_ID, Document.COLUMN_DISPLAY_NAME,
-        Document.COLUMN_MIME_TYPE, Document.COLUMN_FLAGS, Document.COLUMN_SIZE)
+        Document.COLUMN_MIME_TYPE, Document.COLUMN_FLAGS, Document.COLUMN_SIZE, Document.COLUMN_LAST_MODIFIED)
 
     private class Pending {
         val done = CountDownLatch(1)
@@ -89,23 +89,25 @@ internal class PhoneFolders(private val activity: MainActivity) {
         DocumentsContract.buildDocumentUriUsingTree(grant.uri, id)
 
     private data class Entry(
-        val id: String, val name: String, val type: String, val flags: Int, val size: Long?,
+        val id: String, val name: String, val type: String, val flags: Int, val size: Long?, val mtime: Long?,
     ) {
         val directory get() = type == Document.MIME_TYPE_DIR
         val canCreate get() = directory && flags and Document.FLAG_DIR_SUPPORTS_CREATE != 0
         fun json() = JSONObject().put("id", id).put("name", name).put("directory", directory)
-            .put("canCreate", canCreate).put("size", size)
+            .put("canCreate", canCreate).put("size", size).put("mtime", mtime)
     }
 
     private fun entries(uri: Uri): List<Entry> {
         val results = mutableListOf<Entry>()
         val cursor = resolver.query(uri, columns, null, null, null) ?: error("无法读取手机文件夹")
         cursor.use {
+            val modified = it.getColumnIndex(Document.COLUMN_LAST_MODIFIED)
             while (it.moveToNext()) {
                 val id = it.getString(0) ?: continue
                 val name = it.getString(1) ?: continue
                 val type = it.getString(2) ?: "application/octet-stream"
-                results.add(Entry(id, name, type, it.getInt(3), if (it.isNull(4)) null else it.getLong(4)))
+                val mtime = if (modified < 0 || it.isNull(modified)) null else it.getLong(modified)
+                results.add(Entry(id, name, type, it.getInt(3), if (it.isNull(4)) null else it.getLong(4), mtime))
             }
         }
         return results

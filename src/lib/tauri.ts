@@ -132,7 +132,14 @@ export function linuxControl(request: LinuxControl) {
 }
 
 export type PhoneFolder = { id: string; name: string; available: boolean; writable: boolean };
-export type PhoneEntry = { id: string; name: string; directory: boolean; size?: number };
+export type PhoneEntry = {
+  id: string;
+  name: string;
+  directory: boolean;
+  size?: number;
+  /** Android 文档提供方返回的 Unix 毫秒数，未知时省略。 */
+  mtime?: number;
+};
 export type PhoneFile = { name: string; uri: string };
 type PhoneLocation = { id: string; entry?: string };
 type PhoneRequests = {

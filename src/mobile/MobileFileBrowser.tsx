@@ -12,7 +12,8 @@ import {
 } from 'lucide-react';
 import { getErrorMessage } from '@/lib/errors';
 import { formatSize } from '@/lib/sftp-helpers';
-import { compareFileNames, sortFileEntries } from '@/lib/sftpFileOpen';
+import { useFileOrder } from '@/hooks/useFileOrder';
+import type { FileOrderEntry } from '@/lib/sftpFileOpen';
 import { resolveHomeFallback } from '@/lib/sftpHomeFallback';
 import { openLinuxFile } from './openLinuxFile';
 import { phoneFolders, sftpListDir, type LinuxEnvironment, type PhoneFolder } from '@/lib/tauri';
@@ -47,11 +48,8 @@ type Props = {
     }
 );
 
-type Item = {
+type Item = FileOrderEntry & {
   id: string;
-  name: string;
-  directory: boolean;
-  size?: number;
   sftp?: SftpFileEntry;
 };
 type Listing = { entries: Item[]; writable: boolean };
@@ -73,24 +71,16 @@ async function list(
     });
     return {
       ...result,
-      entries: result.entries.sort(
-        (a, b) => Number(b.directory) - Number(a.directory) || compareFileNames(a.name, b.name),
-      ),
+      entries: result.entries.map((item) => ({ ...item, is_dir: item.directory })),
     };
   }
   const files =
     kind === 'peer' ? await sftpListDir(id, path) : await sftpListDir(sessionId, path, id);
   return {
     writable: true,
-    entries: sortFileEntries(
-      files.filter((e) => e.name !== '.' && e.name !== '..' && (e.is_dir || e.is_file)),
-    ).map((e) => ({
-      id: e.name,
-      name: e.name,
-      directory: e.is_dir,
-      size: e.size,
-      sftp: e,
-    })),
+    entries: files
+      .filter((e) => e.name !== '.' && e.name !== '..' && (e.is_dir || e.is_file))
+      .map((e) => ({ ...e, id: e.name, sftp: e })),
   };
 }
 
@@ -107,7 +97,7 @@ export default function MobileFileBrowser(props: Props) {
     props.initialPath ?? (location.kind === 'linux' ? '/root' : '/'),
   );
   const [stack, setStack] = useState<Item[]>([]);
-  const [listing, setListing] = useState<Listing>();
+  const [loaded, setListing] = useState<Listing & { key: string }>();
   const [error, setError] = useState('');
   const [hidden, setHidden] = useState(false);
   const [name, setName] = useState(props.mode === 'save' ? props.defaultName : '');
@@ -123,6 +113,8 @@ export default function MobileFileBrowser(props: Props) {
       : location.env.id;
   const guest = mode === 'directory' && location.kind === 'linux' ? location.env : undefined;
   const outsideGuest = !!guest && isLinuxMount(guest, path);
+  const key = JSON.stringify([location.kind, id, sessionId, path, entry, reload]);
+  const listing = !outsideGuest && loaded?.key === key ? loaded : undefined;
 
   useEffect(() => {
     let stale = false;
@@ -136,7 +128,7 @@ export default function MobileFileBrowser(props: Props) {
       .then((items) => {
         if (stale) return;
         first.current = false;
-        setListing(items);
+        setListing({ ...items, key });
       })
       .catch(async (err) => {
         if (stale) return;
@@ -154,7 +146,7 @@ export default function MobileFileBrowser(props: Props) {
     return () => {
       stale = true;
     };
-  }, [location.kind, id, path, entry, sessionId, reload, outsideGuest]);
+  }, [location.kind, id, path, entry, sessionId, key, outsideGuest]);
 
   const navigate = (next: string) => {
     if (next !== path) {
@@ -167,7 +159,7 @@ export default function MobileFileBrowser(props: Props) {
     setStack(next);
   };
   async function choose(item?: Item, view = false) {
-    if (submitted.current || props.mode === 'directory' || !listing) return;
+    if (submitted.current || props.mode === 'directory' || !listing || !order.ready) return;
     const fileName = item?.name ?? name;
     if (location.kind !== 'phone' && !view) {
       const endpoint =
@@ -200,15 +192,13 @@ export default function MobileFileBrowser(props: Props) {
       setBusy(false);
     }
   }
-  const visible = useMemo(() => {
-    if (!listing || (hidden && mode !== 'directory')) return listing?.entries;
-    return listing.entries.filter((e) => {
-      if (!hidden && e.name.startsWith('.')) return false;
-      if (mode !== 'directory') return true;
-      if (!e.directory || e.sftp?.is_symlink) return false;
-      return !guest || !isLinuxMount(guest, joinRemotePath(path, e.name));
-    });
-  }, [guest, hidden, listing, mode, path]);
+  const candidates = useMemo(() => {
+    if (!listing || mode !== 'directory') return listing?.entries;
+    return listing.entries.filter((e) => e.is_dir && !e.sftp?.is_symlink &&
+      (!guest || !isLinuxMount(guest, joinRemotePath(path, e.name))));
+  }, [guest, listing, mode, path]);
+  const order = useFileOrder(candidates, hidden, { source: listing });
+  const visible = order.ready ? order.entries : undefined;
 
   // 文件名可以换行。让 virtua 逐行测量，直接使用 MobileSheet 的滚动区，
   // 路径栏、提示和重试按钮随内容滚动，字号或提示高度改变也计入起点。
@@ -226,16 +216,19 @@ export default function MobileFileBrowser(props: Props) {
   }, [virtual]);
 
   // 滚走的焦点不能丢，Tab 和反向 Tab 仍从真实首尾进入，并能走到相邻文件。
-  // 保存模式下只有排在前面的目录能获焦；同名检查仍查完整列表，包含隐藏文件。
+  // 保存时只有目录能获焦，插件排序后目录可能并不相邻。同名检查仍查包含隐藏项的原始列表。
   // blur 在相邻按钮 focus 之前触发，不能在这两者之间把下一行卸载。
   const [focused, setFocused] = useState<number | null>(null);
-  const lastEnabled = useMemo(() => {
-    if (!virtual) return -1;
-    const firstFile = mode === 'save' ? visible.findIndex((item) => !item.directory) : -1;
-    return (firstFile < 0 ? visible.length : firstFile) - 1;
+  const enabled = useMemo(() => {
+    if (!virtual || mode !== 'save') return;
+    return visible.flatMap((item, index) => item.is_dir ? [index] : []);
   }, [mode, virtual, visible]);
-  const keepMounted = [0, lastEnabled];
-  if (focused !== null) keepMounted.push(focused - 1, focused, focused + 1);
+  const last = (enabled?.length ?? visible?.length ?? 0) - 1;
+  const keepMounted = [0, last];
+  if (focused !== null) {
+    const index = enabled ? enabled.indexOf(focused) : focused;
+    keepMounted.push(index - 1, index, index + 1);
+  }
 
   const renderItem = (e: Item, index: number) => (
     <div
@@ -247,16 +240,16 @@ export default function MobileFileBrowser(props: Props) {
       <button
         type="button"
         className={`${row} min-w-0 flex-1`}
-        disabled={busy || (mode === 'save' && !e.directory)}
+        disabled={busy || (mode === 'save' && !e.is_dir)}
         onClick={() =>
-          e.directory
+          e.is_dir
             ? phone
               ? phoneNavigate([...stack, e])
               : navigate(joinRemotePath(path, e.name))
             : void choose(e)
         }
       >
-        {e.directory ? (
+        {e.is_dir ? (
           <Folder size={18} className="shrink-0 text-indigo-400" />
         ) : (
           <FileEntryIcon
@@ -273,7 +266,7 @@ export default function MobileFileBrowser(props: Props) {
           />
         )}
         <span className="min-w-0 flex-1 break-all">{e.name}</span>
-        {e.directory ? (
+        {e.is_dir ? (
           <ChevronRight size={15} className="shrink-0 text-fg-tertiary" />
         ) : (
           e.size != null && (
@@ -281,7 +274,7 @@ export default function MobileFileBrowser(props: Props) {
           )
         )}
       </button>
-      {(phone || (location.kind === 'linux' && !e.sftp?.is_symlink)) && mode === 'open' && !e.directory && (
+      {(phone || (location.kind === 'linux' && !e.sftp?.is_symlink)) && mode === 'open' && !e.is_dir && (
         <button
           type="button"
           disabled={busy}
@@ -331,7 +324,7 @@ export default function MobileFileBrowser(props: Props) {
               disabled={
                 busy ||
                 outsideGuest ||
-                !listing ||
+                !order.ready ||
                 (mode === 'save' && (invalid || conflict || readOnly))
               }
               onClick={() => (props.mode === 'directory' ? props.onDirectory(path) : void choose())}
@@ -385,19 +378,19 @@ export default function MobileFileBrowser(props: Props) {
             点文件复制到 {props.copyTo}
           </p>
         )}
-        {error && (
+        {(order.error || error) && (
           <div role="alert" className="p-4 text-meta text-red-400">
-            {error}
+            {order.error || error}
             <button
               type="button"
               className="ml-2 text-indigo-400"
-              onClick={() => setReload((v) => v + 1)}
+              onClick={order.error ? order.retry : () => setReload((v) => v + 1)}
             >
               重试
             </button>
           </div>
         )}
-        {!listing && !error && (
+        {(!listing || order.pending) && !error && (
           <Loader2 className="mx-auto my-8 animate-spin text-indigo-400" aria-label="读取中" />
         )}
         {visible?.length === 0 && (
@@ -413,7 +406,7 @@ export default function MobileFileBrowser(props: Props) {
             data={visible}
             startMargin={margin}
             bufferSize={600}
-            keepMounted={keepMounted.filter((index) => index >= 0 && index <= lastEnabled)}
+            keepMounted={keepMounted.filter((index) => index >= 0 && index <= last).map((index) => enabled?.[index] ?? index)}
           >
             {renderItem}
           </Virtualizer>
