@@ -233,7 +233,8 @@ export interface Services extends ExchangeServices {
   importers?: PluginImporter[];
   accounts?: AccountSpec | null;
   quotaOp?: number;
-  catalog?: { op: number; models?: boolean } | null;
+  catalog?: { op: number; models?: boolean; live?: boolean } | null;
+  migration?: { from: string; op: number; keys: string[]; settings: string[] } | null;
   modelProviders?: NamedModelProvider[];
   /** 资源只允许提出申请，不是已授权的服务地址。 */
   resources?: 'network'[];
@@ -509,6 +510,8 @@ export interface PluginPreview {
   digest: string;
   current: InstalledPlugin | null;
   downgrade: boolean;
+  migrationCompatible?: boolean;
+  nativeProvides?: string[];
 }
 
 export type PluginChange = 'disable' | 'enable' | 'permissions' | 'rollback' | 'remove';
@@ -663,9 +666,11 @@ export const installPlugin = (
   grants: string[],
   requestId: string,
   importer?: PluginImportTarget,
+  migrate = false,
 ) =>
   invoke<InstalledPlugin>('plugin_install', {
     path,
+    ...(migrate && { migrate }),
     digest: preview.digest,
     expectedRevision: preview.current?.revision ?? null,
     grants,

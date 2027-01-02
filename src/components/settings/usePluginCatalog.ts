@@ -1,12 +1,36 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import type { InstalledPlugin } from '@/lib/localPlugins';
 import {
-  applyPluginCatalog, discardPluginCatalog, previewPluginCatalog, type CatalogPreview,
+  applyPluginCatalog, CATALOG_PUBLISH, discardPluginCatalog, previewPluginCatalog, watchCatalogRequests,
+  type CatalogPreview, type CatalogRequest,
 } from '@/lib/pluginCatalog';
 import type { usePluginRequest } from './usePluginRequest';
 
-/** 预览令牌只属于当前管理弹层。切换页面时，连尚未交给 React 的迟到结果也要释放。 */
-export function usePluginCatalog(open: boolean, request: ReturnType<typeof usePluginRequest>) {
+function canPropose(plugin: InstalledPlugin) {
+  const catalog = plugin.manifest.services?.catalog;
+  return plugin.enabled && !plugin.problem && !plugin.needsRegrant && !!catalog &&
+    'live' in catalog && catalog.live === true && plugin.grants.includes(CATALOG_PUBLISH);
+}
+
+/** 搜索索引和没有可发布插件的设备不订阅。读取失败不能锁住插件管理。 */
+export function usePluginCatalogRequests(plugins: InstalledPlugin[], active: boolean) {
+  const [requests, setRequests] = useState<CatalogRequest[] | null>([]);
+  useEffect(() => {
+    setRequests([]);
+    if (active && plugins.some(canPropose)) return watchCatalogRequests(setRequests);
+  }, [active, plugins]);
+  const revisions = new Map(requests?.map(({ id, revision }) => [id, revision]));
+  return {
+    failed: requests === null,
+    stale: plugins.some((item) => revisions.has(item.manifest.id) && revisions.get(item.manifest.id) !== item.revision),
+    has: (item: InstalledPlugin) => canPropose(item) && revisions.get(item.manifest.id) === item.revision,
+  };
+}
+
+/** 预览令牌只属于当前弹层。切换页面时，连尚未交给 React 的迟到结果也要释放。 */
+export function usePluginCatalog(
+  open: boolean, request: ReturnType<typeof usePluginRequest>, source: 'manual' | 'pending' = 'manual',
+) {
   const [reset, setReset] = useState(false);
   const [preview, setPreview] = useState<CatalogPreview | null>(null);
   const token = useRef<string | null>(null);
@@ -24,13 +48,14 @@ export function usePluginCatalog(open: boolean, request: ReturnType<typeof usePl
     setPreview(null);
   }
 
-  async function load(plugin: InstalledPlugin, clear: boolean) {
+  async function load(plugin: InstalledPlugin, clear = false) {
+    const action = source === 'pending' ? 'pending' : clear ? 'clear' : 'refresh';
     discard();
-    setReset(clear);
+    setReset(action === 'clear');
     let pending: string | undefined;
     await request.run(
       async (id) => {
-        const result = await previewPluginCatalog(plugin, clear, id);
+        const result = await previewPluginCatalog(plugin, action, id);
         pending = result.token;
         return result;
       },
@@ -60,5 +85,5 @@ export function usePluginCatalog(open: boolean, request: ReturnType<typeof usePl
     if (started && !committed && token.current === preview.token) discard();
   }
 
-  return { reset, preview, load, apply, discard, busy: request.busy };
+  return { source, reset, preview, load, apply, discard, request, busy: request.busy };
 }

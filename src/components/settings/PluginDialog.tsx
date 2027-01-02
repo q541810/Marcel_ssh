@@ -16,7 +16,6 @@ import {
   engineTextAccess,
   grantedRoutes,
   hasTaskEngine,
-  installPlugin,
   isModelPluginEnabled,
   listPlugins,
   loginPlugin,
@@ -42,6 +41,7 @@ import { usePluginCatalog } from './usePluginCatalog';
 import { PluginPermissions } from './PluginPermissions';
 import { ProviderInstallReview } from './PluginProviderReview';
 import { PluginImportDialog } from './PluginImportDialog';
+import { PluginInstallActions } from './PluginInstallActions';
 import { PluginIdentity } from './PluginIdentity';
 import { pluginHostPermissions, pluginUiPermissions, uiPosition } from './pluginUiPermissions';
 import { PluginRunForm } from './PluginRunForm';
@@ -89,7 +89,6 @@ interface DialogProps extends PluginControls {
 }
 
 const actionLabels = {
-  install: '安装并启用',
   enable: '启用插件',
   disable: '停用插件',
   remove: '确认卸载',
@@ -97,7 +96,6 @@ const actionLabels = {
 };
 
 const successLabels = {
-  install: '已安装并启用',
   enable: '已启用',
   permissions: '已更新权限',
   disable: '已停用并撤销权限',
@@ -368,7 +366,7 @@ function PluginEditor({
   const account = current && activePluginAccount(current);
   const oldUi = current?.manifest.ui?.filter(({ id }) => current.grants.includes(uiPermission(id)));
   const downgrade = view.kind === 'install' && view.preview.downgrade;
-  const submit = (change: PluginChange | 'install') => {
+  const submit = (change: PluginChange) => {
     if (missingRequired && change !== 'disable' && change !== 'remove') return;
     const selected = change === 'disable' || change === 'remove' ? [] : grants;
     if (change === 'permissions' && managing && addedRoutes.length) {
@@ -384,13 +382,7 @@ function PluginEditor({
     const label = change === 'enable' && current?.needsRegrant ? '已重新授权并启用' : successLabels[change];
     const done = (next: InstalledPlugin | null) =>
       onChanged(manifest.id, next, `${manifest.name} ${manifest.version} ${label}`);
-    if (change === 'install') {
-      if (view.kind === 'install') {
-        void request.run((id) => installPlugin(view.path, view.preview, selected, id, view.importer), done);
-      }
-    } else if (current) {
-      void request.run((id) => changePlugin(current, change, selected, id), done);
-    }
+    if (current) void request.run((id) => changePlugin(current, change, selected, id), done);
   };
   const title = {
     install: current ? '确认替换插件' : '确认安装插件',
@@ -405,9 +397,7 @@ function PluginEditor({
     setKey: keyAction,
     clearKey: '清除密钥',
   }[mode];
-  const primary = mode === 'install'
-    ? current ? '替换并启用' : actionLabels.install
-    : rollback ? actionLabels.rollback
+  const primary = rollback ? actionLabels.rollback
     : editing ? '保存权限' : current?.needsRegrant ? '授权并启用' : actionLabels.enable;
   const canConfigure = mode !== 'manage' || !current?.problem || current.needsRegrant;
   const changed = editing && (
@@ -622,7 +612,8 @@ function PluginEditor({
                       </p>
                     )}
                     {current && <PluginModelChanges previous={current.manifest} next={manifest} />}
-                    <ProviderInstallReview manifest={manifest} installed={installed} platform={platform} />
+                    <ProviderInstallReview manifest={manifest} installed={installed} platform={platform}
+                      nativeProvides={view.kind === 'install' ? view.preview.nativeProvides : undefined} />
                     {current?.manifest.imported && manifest.imported &&
                       current.manifest.imported.adapterVersion !== manifest.imported.adapterVersion && (
                         <p>转换插件版本 {current.manifest.imported.adapterVersion} → {manifest.imported.adapterVersion}</p>
@@ -787,19 +778,25 @@ function PluginEditor({
                     )}
                   </>
                 )}
-                {mode !== 'manage' && (
-                  <Button variant="secondary" className="hit-area" onClick={rollback ? goBack : onClose}>
-                    取消
-                  </Button>
-                )}
-                {canConfigure && (!editing || changed) && (
-                  <Button
-                    className="hit-area"
-                    disabled={missingRequired}
-                    onClick={() => submit(rollback ? 'rollback' : mode === 'install' ? 'install' : editing ? 'permissions' : 'enable')}
-                  >
-                    {primary}
-                  </Button>
+                {mode === 'install' && view.kind === 'install' ? (
+                  <PluginInstallActions
+                    view={view} open={open} grants={grants} disabled={missingRequired}
+                    request={request} onCancel={onClose} onChanged={onChanged}
+                  />
+                ) : (
+                  <>
+                    {mode !== 'manage' && (
+                      <Button variant="secondary" className="hit-area" onClick={rollback ? goBack : onClose}>
+                        取消
+                      </Button>
+                    )}
+                    {canConfigure && (!editing || changed) && (
+                      <Button className="hit-area" disabled={missingRequired}
+                        onClick={() => submit(rollback ? 'rollback' : editing ? 'permissions' : 'enable')}>
+                        {primary}
+                      </Button>
+                    )}
+                  </>
                 )}
               </div>
             </>

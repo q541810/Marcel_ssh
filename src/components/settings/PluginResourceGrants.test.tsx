@@ -70,7 +70,8 @@ beforeEach(() => {
   invoke.mockReset().mockImplementation(async (cmd, args) => {
     switch (cmd) {
       case 'plugin_list': return plugins;
-      case 'plugin_providers': return [];
+      case 'plugin_providers':
+      case 'plugin_exchange_list': return [];
       case 'plugin_resource_grants': return [...grants];
       case 'plugin_resource_revoke': grants = grants.filter(({ token }) => token !== args.token); return;
       default: throw new Error('不应调用 ' + cmd);

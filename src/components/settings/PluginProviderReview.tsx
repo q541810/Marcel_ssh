@@ -6,10 +6,11 @@ import {
 } from '@/lib/localPlugins';
 
 /** 安装前不得运行待安装包。沿用列表里本机已有的声明和授权，不猜测安装后的选择。 */
-export function ProviderInstallReview({ manifest, installed, platform }: {
+export function ProviderInstallReview({ manifest, installed, platform, nativeProvides }: {
   platform: string;
   manifest: PluginManifest;
   installed: InstalledPlugin[];
+  nativeProvides?: string[];
 }) {
   const existing = installed.filter((item) => item.manifest.id !== manifest.id);
   const overlaps = manifest.services?.providers?.flatMap(({ kind }) => {
@@ -55,7 +56,9 @@ export function ProviderInstallReview({ manifest, installed, platform }: {
         return (
           <p key={item.kind + ':' + item.id}>
             必需项<bdi>「{item.name} · {item.version}」</bdi>
-            {item.kind === 'event' && item.dispatch === 'around'
+            {item.kind === 'capability' && nativeProvides?.includes(item.id)
+              ? '安装后可在「插件协作」中选择「Marcel 内置实现」并确认。'
+              : item.kind === 'event' && item.dispatch === 'around'
               ? declared ? '请在「插件协作」中检查接口版本，核对双方授权并选择发起方。'
                 : '缺少支持环绕调用的发起方，请先安装对应插件，再在「插件协作」中连接。'
               : declared ? '请在「插件协作」中检查版本和授权并连接。' : '缺少提供方，请先安装对应插件，再在「插件协作」中连接。'}

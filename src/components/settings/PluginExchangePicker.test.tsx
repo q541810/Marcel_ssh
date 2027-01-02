@@ -14,6 +14,8 @@ import MobileSelect from '@/mobile/ui/MobileSelect';
 import MobileSheet from '@/mobile/ui/MobileSheet';
 import { SearchRegistryProvider } from './helpers';
 import { PluginSection } from './PluginSection';
+import { NativeExchangePicker, PluginExchangePicker } from './PluginExchangePicker';
+import { usePluginExchange } from './usePluginExchange';
 
 vi.mock('@tauri-apps/api/core', () => ({ invoke: vi.fn() }));
 vi.mock('@tauri-apps/plugin-dialog', () => ({ open: vi.fn() }));
@@ -128,6 +130,23 @@ async function render(mobile: boolean, active = true) {
   ));
 }
 
+// 用实际桌面下拉和手机抽屉验证共享协作逻辑，不依赖设置页的其他管理请求。
+function ExchangeHarness({ mobile, items }: { mobile: boolean; items: InstalledPlugin[] }) {
+  const withSummary = (item: InstalledPlugin) => item;
+  const exchange = usePluginExchange(items, true, vi.fn(), withSummary);
+  const props = { exchange, Picker: mobile ? MobileSelect : Select, disabled: exchange.busy, withSummary, onRefresh: vi.fn() };
+  return <>
+    {items.map((plugin) => <PluginExchangePicker key={plugin.manifest.id} plugin={plugin}
+      platform={mobile ? 'android' : 'windows'} {...props} />)}
+    <NativeExchangePicker {...props} />
+  </>;
+}
+
+async function renderExchange(mobile: boolean, items: InstalledPlugin[]) {
+  vi.stubEnv('TAURI_ENV_PLATFORM', mobile ? 'android' : 'windows');
+  await act(async () => root.render(<ExchangeHarness mobile={mobile} items={items} />));
+}
+
 function button(text: string) {
   const el = Array.from(document.querySelectorAll('button')).find((node) => node.textContent === text);
   expect(el, text).toBeDefined();
@@ -182,6 +201,141 @@ function pointPair(dispatch: NonNullable<ExchangeBinding['dispatch']>): Exchange
   load.mockResolvedValue([binding]);
   return binding;
 }
+
+const editor = {
+  id: 'marcel.editor.save', name: '编辑器保存',
+  description: '只发送本次和基线修改时间，不发送路径或文件内容。真实冲突仍需你确认。',
+};
+const model = {
+  id: 'marcel.conversation.model', name: '新建对话模型',
+  description: '只发送默认模型与已选路由备选模型的顺序和视觉能力，不发送名称或正文。插件能改变新建对话的默认模型。',
+};
+function nativeRow(contract = editor): ExchangeBinding {
+  return {
+    ...required, ...contract, consumerId: 'native:marcel', consumerName: 'Marcel', consumerRevision: '1.0.0',
+    version: '^1', required: false, problem: null, candidates: [available],
+  };
+}
+function onlyProvider(contract = editor) {
+  return installed({
+    ...provider.manifest,
+    services: { settings: [], routes: provider.manifest.services!.routes,
+      provides: [{ id: contract.id, name: '插件自称不接收任何数据', version: available.version, op: 1 }] },
+    permissions: { required: ['provide:' + contract.id], optional: ['network:convert'] },
+  });
+}
+
+// 两端通过同一套绑定和修订令牌工作；原生身份不是可安装、可授权的插件包。
+describe.each([false, true])('Marcel 双向服务（手机 %s）', (mobile) => {
+  it.each([editor, model])('只有提供方也能按宿主说明授权 $id，选择前不自动连接', async (contract) => {
+    const row = nativeRow(contract);
+    const items = [onlyProvider(contract)];
+    load.mockResolvedValueOnce([row]);
+    await renderExchange(mobile, items);
+    expect(load).toHaveBeenCalledOnce();
+    const prefix = contract.name + '提供方';
+    expect(trigger(prefix)?.textContent).toBe('Marcel 内置服务');
+    await click('前往 Marcel 的「' + contract.name + '」设置');
+    expect(document.activeElement?.getAttribute('aria-label')).toBe('Marcel · ' + contract.name);
+    await choose(prefix, available.pluginId);
+    const preview = host.querySelector('section[aria-label="Marcel · 插件协作"]')!;
+    expect(preview.textContent).toContain(contract.description);
+    expect(preview.textContent).not.toContain('插件自称');
+    expect(preview.textContent).toContain('Marcel 会自动调用此插件');
+    expect(preview.textContent).toContain('提供方 · 词典 · sample.dictionary · 2.4.1');
+    expect(preview.textContent).toContain(endpoint);
+    expect(preview.textContent).not.toContain('private.example.org');
+    await click('取消');
+    expect(write).not.toHaveBeenCalled();
+    expect(trigger(prefix)?.textContent).toBe('Marcel 内置服务');
+    await choose(prefix, available.pluginId);
+    write.mockResolvedValueOnce([bound(row)]);
+    await click('确认选择');
+    expect(write).toHaveBeenCalledOnce();
+    expect(write).toHaveBeenCalledWith({ change: {
+      consumerId: 'native:marcel', consumerRevision: '1.0.0', kind: 'capability', id: contract.id,
+      selection: '', pluginId: available.pluginId, revision: available.revision,
+    } });
+    expect(trigger(prefix)?.textContent).toBe('插件 · 词典');
+    expect(host.querySelector('section[aria-label="词典 · 插件协作"]')?.textContent).toContain('调用方 · Marcel · native:marcel');
+  });
+
+  it('卸载最后一个插件后保留失效项，用户确认恢复内置后才移除', async () => {
+    const saved = bound(nativeRow());
+    load.mockResolvedValueOnce([saved]).mockResolvedValueOnce([{
+      ...saved, candidates: [], problem: '所选插件不可用', revision: null,
+    }]);
+    await renderExchange(mobile, [onlyProvider()]);
+    await renderExchange(mobile, []);
+    expect(load).toHaveBeenCalledTimes(2);
+    expect(trigger('编辑器保存提供方')?.textContent).toBe('原选择已失效');
+    expect(host.textContent).toContain('词典 · sample.dictionary');
+    expect(host.textContent).toContain('不会自动切换');
+    await choose('编辑器保存提供方', '恢复内置服务');
+    await click('取消');
+    expect(write).not.toHaveBeenCalled();
+    await choose('编辑器保存提供方', '恢复内置服务');
+    write.mockResolvedValueOnce([]);
+    await click('确认恢复内置');
+    expect(write).toHaveBeenCalledOnce();
+    expect(write).toHaveBeenCalledWith({ change: {
+      consumerId: 'native:marcel', consumerRevision: '1.0.0', kind: 'capability', id: editor.id,
+      selection: 'current', pluginId: null, revision: null,
+    } });
+    expect(trigger('编辑器保存提供方')).toBeNull();
+    expect(host.textContent).toContain('已恢复 Marcel 内置服务');
+  });
+
+  it('缺少原生调用说明时不能新授权，仍可清除历史选择', async () => {
+    const row = { ...bound(nativeRow()), revision: null, description: undefined, problem: '原选择已失效' };
+    load.mockResolvedValueOnce([row]);
+    await renderExchange(mobile, [onlyProvider()]);
+    expect(host.textContent).toContain('缺少 Marcel 的调用说明');
+    const options = await choose('编辑器保存提供方', '恢复内置服务');
+    expect(options.find((o) => o.textContent?.includes(available.pluginId))?.matches(':disabled,[aria-disabled=true]')).toBe(true);
+    expect(button('确认恢复内置').disabled).toBe(false);
+    expect(write).not.toHaveBeenCalled();
+  });
+
+  it('没有提供方和旧选择时不显示宿主消费行', async () => {
+    load.mockResolvedValueOnce([]);
+    await renderExchange(mobile, []);
+    expect(load).toHaveBeenCalledOnce();
+    expect(host.querySelector('section')).toBeNull();
+  });
+
+  it('插件手选和检查依赖都能核对原生提供方，无需安装且不会绕回覆盖服务', async () => {
+    const target = { pluginId: 'native:marcel', name: 'Marcel', revision: '1.0.0', version: '1.0.0', problem: null };
+    const row = { ...required, id: editor.id, name: editor.name, version: '^1', candidates: [target] };
+    const reader = installed({
+      ...base, permissions: { required: ['require:' + editor.id], optional: ['network:notify'] },
+      services: { settings: [], routes: base.services!.routes, requires: [{ id: editor.id, name: editor.name, version: '^1' }] },
+    });
+    load.mockResolvedValueOnce([row]);
+    inspect.mockResolvedValueOnce({ ...plan, steps: [{ ...proposal, target, binding: row }] });
+    await renderExchange(mobile, [reader]);
+    await click('检查依赖');
+    const details = host.querySelector('ol')!;
+    expect(details.textContent).toContain('提供方 · Marcel 内置实现 · native:marcel');
+    expect(details.textContent).toContain('不经过为 Marcel 选定的插件');
+    expect(details.textContent).toContain(notify);
+    expect(button('确认连接 1 项').disabled).toBe(false);
+    await click('取消');
+    await choose('编辑器保存提供方', 'native:marcel');
+    expect(host.textContent).toContain('只在本机调用 Marcel 的原始实现');
+    expect(host.textContent).not.toContain('断开与');
+    expect(apply).not.toHaveBeenCalled();
+    expect(write).not.toHaveBeenCalled();
+    write.mockResolvedValueOnce([{ ...row, selection: 'local', providerName: target.name,
+      pluginId: target.pluginId, revision: target.revision, problem: null }]);
+    await click('确认选择');
+    expect(write).toHaveBeenCalledWith({ change: {
+      consumerId: base.id, consumerRevision: reader.revision, kind: 'capability', id: editor.id,
+      selection: '', pluginId: 'native:marcel', revision: '1.0.0',
+    } });
+    expect(trigger('编辑器保存提供方')?.textContent).toBe('Marcel 内置实现');
+  });
+});
 
 describe.each([false, true])('本机插件协作（手机 %s）', (mobile) => {
   it.each([true, false])('连接和检查依赖都区分普通服务与状态的双向授权，共享=%s', async (share) => {
@@ -621,6 +775,7 @@ describe.each([false, true])('本机插件协作（手机 %s）', (mobile) => {
       ],
     };
     plugins = [{ ...installed(manifest), grants: [], enabled: false }];
+    load.mockResolvedValueOnce([]);
     await render(mobile);
     await click('启用与管理');
     const dialog = document.querySelector('[role=dialog]')!;
@@ -630,7 +785,8 @@ describe.each([false, true])('本机插件协作（手机 %s）', (mobile) => {
     expect(dialog.textContent).toContain('由你点击');
     expect(dialog.textContent).toContain('本机不支持');
     expect(dialog.textContent).toContain('当前版本不支持');
-    expect(load).not.toHaveBeenCalled();
+    expect(load).toHaveBeenCalledOnce();
+    expect(write).not.toHaveBeenCalled();
   });
 });
 
@@ -647,6 +803,7 @@ it('读取和共享文件、记忆与管理权限独立授权，取消前置权�
     ] },
   };
   plugins = [];
+  load.mockResolvedValueOnce([]);
   await render(false);
   vi.mocked(open).mockResolvedValueOnce('plugin.zip');
   ipc.mockResolvedValueOnce({ manifest, digest: 'digest', current: null, downgrade: false });
@@ -669,7 +826,8 @@ it('读取和共享文件、记忆与管理权限独立授权，取消前置权�
   for (const label of ['提供能力', '调用能力', '发布事件', '订阅事件', '接口版本 ^1.2']) {
     expect(dialog.textContent).toContain(label);
   }
-  expect(load).not.toHaveBeenCalled();
+  expect(load).toHaveBeenCalledOnce();
+  expect(write).not.toHaveBeenCalled();
 });
 
 it('绑定读取失败后可以重新读取，修订不一致时不展示旧授权或允许提交', async () => {

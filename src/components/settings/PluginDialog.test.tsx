@@ -10,7 +10,7 @@ import MobileSelect from '@/mobile/ui/MobileSelect';
 import { resetBackHandlers } from '@/lib/backHandler';
 import type { InstalledPlugin, PluginManifest } from '@/lib/localPlugins';
 import { modelPlugin, multiModelPlugin } from '@/lib/modelPlugin.test-fixture';
-import { PluginDialog } from './PluginDialog';
+import { PluginDialog, type PluginView } from './PluginDialog';
 
 vi.mock('@tauri-apps/api/core', () => ({ invoke: vi.fn() }));
 (globalThis as Record<string, unknown>).IS_REACT_ACT_ENVIRONMENT = true;
@@ -47,11 +47,11 @@ afterEach(() => {
   vi.resetAllMocks();
 });
 
-async function render(mobile: boolean, installed: InstalledPlugin[] = []) {
+async function render(mobile: boolean, installed: InstalledPlugin[] = [], view?: PluginView, open = true) {
   const preview = { current: null, digest: plugin.digest, downgrade: false, manifest };
   await act(async () => root.render(
     <PluginDialog
-      open view={{ kind: 'install', path: 'example.zip', preview }} installed={installed}
+      open={open} view={view ?? { kind: 'install', path: 'example.zip', preview }} installed={installed}
       Sheet={mobile ? MobileSheet : Modal} Picker={mobile ? MobileSelect : Select} keepAlive={mobile}
       platform={mobile ? 'android' : 'windows'} onClose={vi.fn()} onReplace={vi.fn()}
       onServiceChange={vi.fn()} onChanged={vi.fn()} onConflict={vi.fn()}
@@ -62,6 +62,128 @@ async function render(mobile: boolean, installed: InstalledPlugin[] = []) {
 const text = () => document.body.textContent;
 const install = () => [...document.querySelectorAll('button')].find((button) => button.textContent === '安装并启用')!;
 const grant = (label: string) => document.querySelector<HTMLButtonElement>(`[role=switch][aria-label="${label}"]`);
+
+describe.each([false, true])('换包前复核（手机 %s）', (mobile) => {
+  function replacement(): Extract<PluginView, { kind: 'install' }> {
+    plugin.grants = ['storage.local'];
+    manifest.permissions.required = ['storage.local'];
+    manifest.actions = [{ id: 'show', name: '查看', op: 1 }];
+    const next = structuredClone(manifest);
+    next.api = '^2.15';
+    next.version = '2.0.0';
+    next.services!.migration = { from: '^1.0', op: 2, keys: ['theme'], settings: ['view'] };
+    return {
+      kind: 'install', path: 'fixture.zip',
+      preview: { current: plugin, digest: 'a'.repeat(64), downgrade: false, manifest: next, migrationCompatible: true },
+    };
+  }
+
+  it('首次安装、原包、转换包、不同标识、旧版不可用或无授权时不提供迁移', async () => {
+    const { preview, ...view } = replacement();
+    const imported = {
+      adapterId: 'demo.adapter', adapterName: '转换器', adapterVersion: '1.0.0',
+      format: 'source', sourceId: 'demo.source', sourceDigest: 'c'.repeat(64),
+    };
+    for (const variant of [
+      { ...preview, current: null },
+      { ...preview, digest: plugin.digest },
+      { ...preview, manifest: { ...preview.manifest, imported } },
+      { ...preview, current: { ...plugin, manifest: { ...manifest, imported } } },
+      { ...preview, current: { ...plugin, manifest: { ...manifest, id: 'different.id' } } },
+      { ...preview, current: { ...plugin, enabled: false } },
+      { ...preview, current: { ...plugin, problem: '无法加载' } },
+      { ...preview, current: { ...plugin, needsRegrant: true } },
+      { ...preview, current: { ...plugin, grants: [] } },
+    ]) {
+      await render(mobile, [plugin], { ...view, preview: variant });
+      expect(grant('迁移旧版数据')).toBeNull();
+    }
+    await render(mobile, [plugin], { ...view, preview, importer: { id: imported.adapterId, revision: 'a', format: imported.format } });
+    expect(grant('迁移旧版数据')).toBeNull();
+    await render(mobile, [plugin], { ...view, preview });
+    expect(grant('迁移旧版数据')?.getAttribute('aria-checked')).toBe('false');
+    expect(ipc).not.toHaveBeenCalled();
+  });
+
+  it.each([false, undefined])('旧版本不兼容或未确认兼容（%s）时只能普通替换', async (migrationCompatible) => {
+    const view = replacement();
+    if (migrationCompatible === false) manifest.version = '0.9.0';
+    await render(mobile, [plugin], { ...view, preview: { ...view.preview, migrationCompatible } });
+    expect(grant('迁移旧版数据')).toBeNull();
+    const replace = [...document.querySelectorAll('button')].find((item) => item.textContent === '替换并启用')!;
+    await act(async () => replace.click());
+    expect(ipc).toHaveBeenCalledWith('plugin_install', {
+      path: view.path, digest: view.preview.digest, expectedRevision: plugin.revision,
+      grants: ['storage.local'], requestId: expect.any(String),
+    });
+  });
+
+  it('只把预览中匹配的内置能力列为可选提供方，不替用户连接或匹配同名事件', async () => {
+    const id = 'marcel.editor.save';
+    manifest.api = '^2.15';
+    manifest.actions = [{ id: 'show', name: '查看', op: 1 }];
+    manifest.permissions.required = ['require:' + id];
+    manifest.services!.requires = [{ id, name: '编辑器保存', version: '^1' }];
+    const preview = { current: null, digest: plugin.digest, downgrade: false, manifest, nativeProvides: [id] };
+    const view = { kind: 'install' as const, path: 'fixture.zip', preview };
+    await render(mobile, [], view);
+    expect(text()).toContain('在「插件协作」中选择「Marcel 内置实现」并确认');
+    expect(text()).not.toContain('缺少提供方');
+    manifest.permissions.required.push('subscribe:' + id);
+    manifest.services!.subscribes = [{ id, name: '同名事件', version: '^1', op: 2 }];
+    await render(mobile, [], view);
+    expect(text()).toContain('必需项「同名事件 · ^1」缺少提供方');
+    manifest.services!.requires[0].version = '^2';
+    await render(mobile, [], { ...view, preview: { ...preview, nativeProvides: [] } });
+    expect(text()).toContain('必需项「编辑器保存 · ^2」缺少提供方');
+    expect(text()).not.toContain('Marcel 内置实现');
+    expect(ipc).not.toHaveBeenCalled();
+  });
+
+  it('重开、切换新包和旧包修订均丢弃上次待确认的迁移', async () => {
+    const view = replacement();
+    const select = async () => {
+      const toggle = grant('迁移旧版数据')!;
+      expect(toggle.getAttribute('aria-checked')).toBe('false');
+      await act(async () => toggle.click());
+      const replace = [...document.querySelectorAll('button')].find((item) => item.textContent === '替换并启用')!;
+      await act(async () => replace.click());
+      expect(text()).toContain('确认迁移并替换');
+    };
+    await render(mobile, [plugin], view);
+    await select();
+    await render(mobile, [plugin], view, false);
+    await render(mobile, [plugin], view);
+    await select();
+    const next = { ...view, preview: { ...view.preview, digest: 'd'.repeat(64) } };
+    await render(mobile, [plugin], next);
+    await select();
+    const changed = { ...plugin, revision: 'two' };
+    await render(mobile, [changed], { ...next, preview: { ...next.preview, current: changed } });
+    expect(grant('迁移旧版数据')?.getAttribute('aria-checked')).toBe('false');
+    expect(text()).not.toContain('确认迁移并替换');
+    expect(ipc).not.toHaveBeenCalled();
+  });
+
+  it('只向主动更新目录的插件披露额外范围，仍需用户审核并另行授权联网', async () => {
+    manifest.permissions.required = ['model.provider', 'network.request'];
+    manifest.permissions.optional = ['catalog.publish'];
+    manifest.services!.resources = ['network'];
+    manifest.services!.catalog = { op: 1 };
+    await render(mobile);
+    expect(text()).toContain('手动刷新');
+    expect(text()).not.toMatch(/主动请求更新目录|动态组件|\$network/);
+    manifest.services!.catalog = { op: 1, live: true, models: true };
+    await render(mobile);
+    expect(text()).toContain('主动请求更新目录');
+    expect(text()).toContain('动态组件');
+    expect(text()).toContain('$network');
+    expect(text()).toContain('审核通过后才生效');
+    expect(text()).toContain('联网需另行授权');
+    expect(text()).not.toContain('请逐项确认下方的模型服务地址');
+    expect(ipc).not.toHaveBeenCalled();
+  });
+});
 
 describe.each([false, true])('2.14 安装前检查（手机 %s）', (mobile) => {
   it('执行外部代码是必需权限，联网要另行勾选，提交时不带任何目标授权', async () => {

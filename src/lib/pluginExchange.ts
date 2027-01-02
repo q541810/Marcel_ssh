@@ -29,6 +29,9 @@ export interface ExchangeServices {
 
 export type ExchangeKind = 'capability' | 'event' | 'component';
 
+/** 宿主保留的协作身份，不是本机安装包。只能作为能力的调用方或提供方。 */
+export const NATIVE_EXCHANGE_ID = 'native:marcel';
+
 export interface ExchangeCandidate {
   pluginId: string;
   revision: string;
@@ -51,6 +54,8 @@ interface ExchangeChange {
 export interface ExchangeBinding extends ExchangeChange {
   dispatch?: EventDispatch;
   consumerName: string;
+  /** 仅由宿主契约说明本机自动调用的数据范围和授权影响，不能取自候选插件。 */
+  description?: string;
   name: string;
   version: string;
   required: boolean;
@@ -60,6 +65,10 @@ export interface ExchangeBinding extends ExchangeChange {
   /** 原选择有效，但依赖的插件尚未完成它自己的选择。无需重新绑定。 */
   waitingForDependencies: boolean;
   candidates: ExchangeCandidate[];
+}
+
+export function isNativeConsumer(row: ExchangeBinding) {
+  return row.kind === 'capability' && row.consumerId === NATIVE_EXCHANGE_ID;
 }
 
 /** 设置和对话组合都只认当前修订已经连接、授权且依赖齐备的服务。 */

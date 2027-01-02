@@ -213,7 +213,7 @@ describe('服务提供方', () => {
     expect(reset).toHaveBeenCalledOnce();
     expect(reset).toHaveBeenCalledWith({ expected: bindings.map(({ kind, selection }) => ({ kind, selection })) });
     expect(write).not.toHaveBeenCalled();
-    expect(ipc.mock.calls.map(([cmd]) => cmd)).toEqual(['plugin_list', 'plugin_providers', 'plugin_reset_providers']);
+    expect(ipc.mock.calls.map(([cmd]) => cmd)).toEqual(['plugin_list', 'plugin_providers', 'plugin_exchange_list', 'plugin_reset_providers']);
     expect(host.textContent).not.toContain('已失效');
     expect(host.textContent).toContain('本机服务已全部恢复默认');
   });
@@ -258,7 +258,7 @@ describe('服务提供方', () => {
     });
     expect(host.textContent).toContain('确认切换');
     expect(ipc.mock.calls.map(([cmd]) => cmd)).toEqual([
-      'plugin_list', 'plugin_providers', 'plugin_ui_run', 'plugin_ui_service_state',
+      'plugin_list', 'plugin_providers', 'plugin_exchange_list', 'plugin_ui_run', 'plugin_ui_service_state',
     ]);
     expect(write).not.toHaveBeenCalled();
   });
@@ -328,7 +328,7 @@ describe('服务提供方', () => {
         ...plugin, manifest: { ...plugin.manifest, id: 'disabled.' + i }, ...overrides,
       })));
       await render(mobile);
-      expect(ipc.mock.calls.map(([cmd]) => cmd)).toEqual(['plugin_list', 'plugin_providers']);
+      expect(ipc.mock.calls.map(([cmd]) => cmd)).toEqual(['plugin_list', 'plugin_providers', 'plugin_exchange_list']);
       expect(host.textContent).toContain('仅在此设备生效');
       expect(host.textContent).toContain('不使用');
       for (const label of Object.values(providerLabels)) expect(host.textContent).toContain(label);
@@ -354,7 +354,7 @@ describe('服务提供方', () => {
       expect(write).toHaveBeenLastCalledWith({ kind: 'webSearch', selection: '', target: { id: 'demo.services', revision: 'r1' } });
       expect(changed).toHaveBeenCalledOnce();
       expect(host.textContent).toContain('联网搜索已切换为「本机服务」');
-      expect(ipc.mock.calls.map(([cmd]) => cmd)).toEqual(['plugin_list', 'plugin_providers', 'plugin_select_provider']);
+      expect(ipc.mock.calls.map(([cmd]) => cmd)).toEqual(['plugin_list', 'plugin_providers', 'plugin_exchange_list', 'plugin_select_provider']);
     } finally {
       stop();
     }

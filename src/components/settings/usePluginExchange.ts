@@ -5,7 +5,7 @@ import {
   applyPluginDependencies, inspectPluginDependencies, type DependencyPlan,
 } from '@/lib/pluginDependencies';
 import {
-  listPluginExchange, needsExchange, selectPluginExchange,
+  isNativeConsumer, listPluginExchange, NATIVE_EXCHANGE_ID, selectPluginExchange,
   type ExchangeBinding, type ExchangeCandidate,
 } from '@/lib/pluginExchange';
 import { usePluginRequest } from './usePluginRequest';
@@ -25,6 +25,13 @@ interface Draft {
   target: ExchangeCandidate | null;
 }
 
+/** 内置实现是能力依赖的终点，修订以宿主给出的候选快照为准，不需要安装记录。 */
+function matchesProvider(row: ExchangeBinding, target: ExchangeCandidate, installed: Map<string, InstalledPlugin>) {
+  return target.pluginId === NATIVE_EXCHANGE_ID
+    ? row.kind === 'capability' && !isNativeConsumer(row)
+    : installed.get(target.pluginId)?.revision === target.revision;
+}
+
 /** 预览和列表分两次读取。若期间换了插件或绑定，不可拿旧授权说明介绍新接收方。 */
 function matchesList(
   plan: DependencyPlan, rows: ExchangeBinding[], installed: Map<string, InstalledPlugin>,
@@ -41,7 +48,7 @@ function matchesList(
     if (status === 'connect' && (!row.required || row.selection || row.pluginId)) return false;
     if (status === 'ready' && row.pluginId !== target?.pluginId) return false;
     return !!target && !target.problem && row.granted &&
-      installed.get(target.pluginId)?.revision === target.revision &&
+      matchesProvider(row, target, installed) &&
       row.candidates.some((candidate) => !candidate.problem && candidate.pluginId === target.pluginId &&
         candidate.revision === target.revision && candidate.version === target.version);
   });
@@ -54,8 +61,6 @@ export function usePluginExchange(
   onConflict: (message: string) => void,
   withSummary: (item: InstalledPlugin) => InstalledPlugin,
 ) {
-  const enabled = active && plugins.some((item) => item.enabled && !item.problem &&
-    !item.needsRegrant && (!item.manifest.services || item.services) && needsExchange(item.manifest.services, item.manifest.ui));
   const installed = useMemo(() => new Map(plugins.map((item) => [item.manifest.id, item])), [plugins]);
   const [snapshot, setSnapshot] = useState<Snapshot | null>(null);
   const [draft, setDraft] = useState<Draft | null>(null);
@@ -63,7 +68,7 @@ export function usePluginExchange(
   const inputs = useRef(new Map<string, HTMLDivElement>());
   const [last, setLast] = useState('');
   const [error, setError] = useState('');
-  const save = usePluginRequest(onConflict, enabled);
+  const save = usePluginRequest(onConflict, active);
 
   useEffect(() => {
     setSnapshot(null);
@@ -71,7 +76,8 @@ export function usePluginExchange(
     setDraft(null);
     setPlan(null);
     setError('');
-    if (!enabled) return;
+    // 最后一个提供方被卸载后，宿主仍可能保留需要用户清除的选择。
+    if (!active) return;
     const token = new AbortController();
     void listPluginExchange().then((rows) => {
       if (!token.signal.aborted) setSnapshot({ plugins, rows, signal: token.signal });
@@ -79,19 +85,20 @@ export function usePluginExchange(
       if (!token.signal.aborted) setError(getErrorMessage(err));
     });
     return () => token.abort();
-  }, [enabled, plugins]);
+  }, [active, plugins]);
 
   // 两个窗口可以共用同一份库。列表和绑定来自不同读事务，授权说明只能显示对应修订。
-  const rows = enabled && snapshot?.plugins === plugins ? snapshot.rows : null;
+  const rows = active && snapshot?.plugins === plugins ? snapshot.rows : null;
   const stale = useMemo(() => rows?.some((row) =>
-    installed.get(row.consumerId)?.revision !== row.consumerRevision ||
-      row.candidates.some((item) => !item.problem && installed.get(item.pluginId)?.revision !== item.revision)),
+    (!isNativeConsumer(row) && installed.get(row.consumerId)?.revision !== row.consumerRevision) ||
+      row.candidates.some((item) => !item.problem && !matchesProvider(row, item, installed))),
   [installed, rows]);
   const incomplete = useMemo(() => new Set(rows?.filter((row) => row.kind !== 'component' && row.required && !row.revision)
     .map((row) => row.consumerId)), [rows]);
 
   function edit(row: ExchangeBinding, target?: ExchangeCandidate | null) {
     if (save.busy || stale || !row.granted || !rows?.includes(row) || target?.problem) return;
+    if (target && (!row.candidates.includes(target) || (isNativeConsumer(row) && !row.description?.trim()))) return;
     setLast('');
     setPlan(null);
     setDraft(target === undefined ? null : { row, target });
@@ -151,7 +158,7 @@ export function usePluginExchange(
     if (!draft || !rows?.includes(draft.row)) return;
     const { row, target } = draft;
     submit(exchangeKey(row), () => selectPluginExchange(row, target),
-      target ? '已保存本机选择。' : '已断开连接。');
+      target ? '已保存本机选择。' : isNativeConsumer(row) ? '已恢复 Marcel 内置服务。' : '已断开连接。');
   }
 
   const additions = plan?.steps.filter((step) => step.status === 'connect').length ?? 0;

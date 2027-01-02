@@ -10,6 +10,7 @@ import MobileSheet from '@/mobile/ui/MobileSheet';
 import MobileSelect from '@/mobile/ui/MobileSelect';
 import { resetBackHandlers } from '@/lib/backHandler';
 import type { InstalledPlugin, PluginPreview } from '@/lib/localPlugins';
+import * as localPlugins from '@/lib/localPlugins';
 import { accountPlugin } from '@/lib/modelPlugin.test-fixture';
 import type { PluginDiagnostics, PluginJob } from '@/lib/pluginRuntime';
 import { SearchRegistryProvider } from './helpers';
@@ -70,7 +71,7 @@ beforeEach(() => {
   read.mockResolvedValue([]);
   ipc.mockImplementation(async (name, args) => {
     if (name === 'plugin_list') return [plugin];
-    if (name === 'plugin_providers') return [];
+    if (name === 'plugin_providers' || name === 'plugin_exchange_list') return [];
     if (name === 'plugin_jobs') return read();
     if (name === 'plugin_job_change') return change();
     if (name === 'plugin_ui_service_state') return plugin.services;
@@ -480,6 +481,61 @@ describe.each([false, true])('本机插件任务与诊断（手机 %s）', (mobi
     }]);
     expect(calls('plugin_install')).toHaveLength(0);
     expect(body()).toContain('已热重载');
+  });
+
+  it.each(['导入插件', '从文件热重载'])('%s：换包后单独确认才传递数据，可撤销、失败后可不迁移', async (entry) => {
+    const path = mobile ? 'content://test/migrate.zip' : 'migrate.zip';
+    pick.mockResolvedValue(path);
+    plugin.services!.settings.nickname = '不应展示的原始设置值';
+    const next = structuredClone(plugin.manifest);
+    next.api = '^2.15';
+    next.version = '1.1.0';
+    next.permissions.required.push('storage.local');
+    next.permissions.optional = next.permissions.optional.filter((id) => id !== 'storage.local');
+    next.services!.migration = { from: '^1.0', op: 6, keys: ['last.index', 'cache'], settings: ['nickname'] };
+    preview = { ...preview, digest: 'd'.repeat(64), manifest: next, migrationCompatible: true };
+    const install = vi.spyOn(localPlugins, 'installPlugin')
+      .mockRejectedValueOnce({ kind: 'Other', message: '插件离线迁移失败，原有数据未更改' })
+      .mockResolvedValue({ ...plugin, manifest: next, revision: 'two', digest: preview.digest });
+    await render(mobile);
+    if (entry === '从文件热重载') await click('任务与诊断');
+    await click(entry);
+    const toggle = (name: string) => document.querySelector<HTMLButtonElement>(`[role=switch][aria-label="${name}"]`);
+    const migrate = () => toggle('迁移旧版数据');
+    const job = () => toggle('长任务 · 生成索引 · index')!;
+    expect(toggle('在本机保存和读取数据')).toBeNull();
+    expect(migrate()?.getAttribute('aria-checked')).toBe('false');
+    for (const label of ['^1.0', '新代码', '敏感信息', '全局键名', 'last.index', 'cache', '设置名', 'nickname', '不迁移账号、凭据和授权', '失败会保留旧版本']) {
+      expect(body()).toContain(label);
+    }
+    expect(body()).not.toContain('不应展示的原始设置值');
+    await act(async () => migrate()!.click());
+    await click('替换并启用');
+    expect(install).not.toHaveBeenCalled();
+    expect(body()).toContain('允许新代码读取这些旧版数据吗');
+    expect(document.activeElement).toBe(button('返回'));
+    await click('返回');
+    expect(migrate()?.getAttribute('aria-checked')).toBe('false');
+    await act(async () => migrate()!.click());
+    await click('替换并启用');
+    await act(async () => job().click());
+    expect(button('确认迁移并替换')).toBeUndefined();
+    expect(migrate()?.getAttribute('aria-checked')).toBe('false');
+    await act(async () => job().click());
+    expect(migrate()?.getAttribute('aria-checked')).toBe('false');
+    await act(async () => migrate()!.click());
+    await click('替换并启用');
+    expect(install).not.toHaveBeenCalled();
+    await click('确认迁移并替换');
+    const grants = next.permissions.required;
+    expect(install).toHaveBeenCalledTimes(1);
+    expect(install).toHaveBeenCalledWith(path, preview, grants, expect.any(String), undefined, true);
+    expect(body()).toContain('插件离线迁移失败，原有数据未更改');
+    expect(migrate()?.getAttribute('aria-checked')).toBe('false');
+    await click('替换并启用');
+    expect(install).toHaveBeenCalledTimes(2);
+    expect(install).toHaveBeenLastCalledWith(path, preview, grants, expect.any(String), undefined);
+    expect(calls('plugin_reload')).toEqual([]);
   });
 
   it('插件包变更后进入替换预览，只提交重新核准的权限', async () => {

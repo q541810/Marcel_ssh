@@ -5,7 +5,7 @@ import {
   type HookEvent, type InstalledPlugin, type ProviderKind,
 } from './localPlugins';
 import { grantedHook } from './pluginServiceGrants';
-import { bindingUnavailable, exchangeAccess, type ExchangeBinding } from './pluginExchange';
+import { bindingUnavailable, exchangeAccess, NATIVE_EXCHANGE_ID, type ExchangeBinding } from './pluginExchange';
 import { pluginChannelStatus } from './useModelPlugins';
 import type { LlmRegistry } from './types';
 
@@ -179,6 +179,8 @@ export function profileIssue(draft: ProfileDraft, catalog: ProfileCatalog): Prof
     if (!dep.pluginId || bindingUnavailable(dep, members.get(dep.consumerId)?.revision)) {
       return { message: need + '，请先到本机插件检查协作设置' };
     }
+    // 内置原实现只作为能力依赖的终点，不是需要加入组合的安装包。
+    if (dep.kind === 'capability' && dep.pluginId === NATIVE_EXCHANGE_ID) continue;
     if (dep.revision !== members.get(dep.pluginId)?.revision) {
       const missing = catalog.plugins.find((plugin) => plugin.manifest.id === dep.pluginId &&
         plugin.revision === dep.revision && canParticipate(plugin));

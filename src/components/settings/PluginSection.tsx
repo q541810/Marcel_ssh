@@ -37,13 +37,17 @@ import { modelPluginOptions } from '@/lib/useModelPlugins';
 import { MobileSettingRow } from '@/mobile/settings/MobileSettingRow';
 import { Card, SettingItem } from './helpers';
 import { PluginDialog, type PluginControls, type PluginView } from './PluginDialog';
-import { PluginExchangePicker } from './PluginExchangePicker';
+import { PluginCatalogRequestDialog } from './PluginCatalog';
+import { NativeExchangePicker, PluginExchangePicker } from './PluginExchangePicker';
 import { PluginProviderPicker } from './PluginProviderPicker';
 import { PluginLayoutPreference } from './PluginLayoutPreference';
 import { PluginResourceGrants } from './PluginResourceGrants';
 import { pluginUiPermissions } from './pluginUiPermissions';
+import { usePluginCatalog, usePluginCatalogRequests } from './usePluginCatalog';
 import { usePluginExchange } from './usePluginExchange';
 import { usePluginRequest } from './usePluginRequest';
+
+type SectionView = PluginView | { kind: 'pending'; plugin: InstalledPlugin };
 
 type Props = PluginControls & {
   desktop?: boolean;
@@ -62,7 +66,7 @@ export function PluginSection({ desktop = false, active = true, keepAlive = fals
   const [error, setError] = useState('');
   const inspect = usePluginRequest(setError, active);
   const [notice, setNotice] = useState('');
-  const [session, setSession] = useState<{ id: number; view: PluginView } | null>(null);
+  const [session, setSession] = useState<{ id: number; view: SectionView } | null>(null);
   const [open, setOpen] = useState(false);
   const activeRequest = useRef<AbortController | null>(null);
   const pendingSummaries = useRef(new Map<InstalledPlugin, symbol>());
@@ -126,7 +130,7 @@ export function PluginSection({ desktop = false, active = true, keepAlive = fals
     return services ? { ...item, services } : item;
   };
 
-  const show = (next: PluginView) => {
+  const show = (next: SectionView) => {
     inspect.clear();
     setNotice('');
     setError('');
@@ -166,7 +170,19 @@ export function PluginSection({ desktop = false, active = true, keepAlive = fals
     setError(message);
     setRefresh((n) => n + 1);
   }, []);
+  const onChanged = (id: string, next: InstalledPlugin | null, message: string) => {
+    setPlugins((prev) => {
+      if (!next) return prev.filter((p) => p.manifest.id !== id);
+      if (!prev.some((p) => p.manifest.id === id)) return [next, ...prev];
+      return prev.map((p) => p.manifest.id === id ? next : p);
+    });
+    setNotice(message);
+    setOpen(false);
+  };
   const exchange = usePluginExchange(plugins, active && !loading, onConflict, withSummary);
+  const proposals = usePluginCatalogRequests(plugins, active && !loading);
+  const request = usePluginRequest(onConflict, active && !loading);
+  const review = usePluginCatalog(active && open && session?.view.kind === 'pending', request, 'pending');
   const modelOptions = useMemo(() => modelPluginOptions(plugins), [plugins]);
   const locked = loading || picking || open || inspect.busy || exchange.busy;
   const hasUnreadableKey = plugins.some((plugin) => plugin.modelKeyUnavailable);
@@ -229,6 +245,14 @@ export function PluginSection({ desktop = false, active = true, keepAlive = fals
             : <p role="status" className="text-fg-secondary">
                 {inspect.feedback?.message ?? '正在检查插件包…'}
               </p>}
+        </div>
+      )}
+      {(proposals.failed || proposals.stale) && (
+        <div className="flex flex-wrap items-center justify-between gap-2 py-3 text-meta">
+          <p role="status" className="text-fg-secondary">
+            {proposals.failed ? '暂时无法读取待确认的动态能力更新。' : '插件已更改，请刷新列表后核对动态能力更新。'}
+          </p>
+          <Button size="sm" variant="secondary" className="hit-area" disabled={locked} onClick={refreshList}>刷新列表</Button>
         </div>
       )}
       {pages.map((page) => {
@@ -404,6 +428,20 @@ export function PluginSection({ desktop = false, active = true, keepAlive = fals
               )}
             </div>
             <div className="ml-auto flex flex-wrap justify-end gap-2">
+              {proposals.has(plugin) && (
+                <Button
+                  className="hit-area"
+                  size={size}
+                  aria-label={`查看待确认更新 · ${manifest.name} · ${manifest.id}`}
+                  disabled={locked}
+                  onClick={() => {
+                    show({ kind: 'pending', plugin: original });
+                    void review.load(plugin);
+                  }}
+                >
+                  查看待确认更新
+                </Button>
+              )}
               {formats.length > 0 && (
                 <Button
                   variant="secondary"
@@ -478,6 +516,10 @@ export function PluginSection({ desktop = false, active = true, keepAlive = fals
           </div>
         );
       })}
+      {active && !loading && (
+        <NativeExchangePicker Picker={Picker} exchange={exchange} disabled={locked}
+          withSummary={withSummary} onRefresh={refreshList} />
+      )}
       <PluginProviderPicker
         Picker={Picker}
         plugins={plugins}
@@ -505,7 +547,7 @@ export function PluginSection({ desktop = false, active = true, keepAlive = fals
               '插件组合', ...Object.values(profileHookLabels), '扩展点', '本机自动化', '定时任务', '查询额度',
               '申请调用工具', '共享状态', '插件状态', '申请联网', '联网授权', '撤销联网授权',
               '长任务', '任务与诊断', '运行诊断', '运行记录', '峰值内存', '本机能力', '热重载', 'JavaScript',
-              '动态能力', '刷新能力', '清除动态能力', '兼容导入', '转换插件', ...Object.values(providerLabels)]}
+              '动态能力', '刷新能力', '清除动态能力', '查看待确认更新', '兼容导入', '转换插件', ...Object.values(providerLabels)]}
             density="compact"
           >
             {importButton}
@@ -521,7 +563,18 @@ export function PluginSection({ desktop = false, active = true, keepAlive = fals
           </div>
         </section>
       )}
-      {active && session && (
+      {active && session && (session.view.kind === 'pending' ? (
+        <PluginCatalogRequestDialog
+          key={session.id}
+          Sheet={Sheet}
+          open={open}
+          catalog={review}
+          plugin={withSummary(session.view.plugin)}
+          platform={platform}
+          onBack={() => setOpen(false)}
+          onChanged={onChanged}
+        />
+      ) : (
         <PluginDialog
           key={session.id}
           installed={plugins}
@@ -548,18 +601,10 @@ export function PluginSection({ desktop = false, active = true, keepAlive = fals
               ? { ...prev, view: { ...prev.view, plugin: next } }
               : prev);
           }}
-          onChanged={(id, next, message) => {
-            setPlugins((prev) => {
-              if (!next) return prev.filter((p) => p.manifest.id !== id);
-              if (!prev.some((p) => p.manifest.id === id)) return [next, ...prev];
-              return prev.map((p) => p.manifest.id === id ? next : p);
-            });
-            setNotice(message);
-            setOpen(false);
-          }}
+          onChanged={onChanged}
           onConflict={onConflict}
         />
-      )}
+      ))}
     </>
   );
 }

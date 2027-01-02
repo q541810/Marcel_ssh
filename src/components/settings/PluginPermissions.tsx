@@ -265,6 +265,12 @@ function permissionInfo(manifest: PluginManifest, id: string) {
       detail: (
         <p className="text-meta text-fg-secondary">
           手动刷新时，插件可使用已授权的服务，提交工具、协作服务、界面入口{services.catalog.models && '和模型供应商'}供你确认。
+          {services.catalog.live && (
+            <>
+              插件还可主动请求更新目录，包括动态组件在内的变更仍需你审核通过后才生效。
+              若已声明动态模型和按需联网，模型可使用 {MODEL_NETWORK_ROUTE}，联网需另行授权。
+            </>
+          )}
           撤销此授权、停用、切换账号或换包会清除本机的动态能力。
         </p>
       ),
@@ -276,7 +282,8 @@ function permissionInfo(manifest: PluginManifest, id: string) {
       detail: (
         <p className="text-meta text-fg-secondary">
           选用后插件可读取和转换模型请求与响应，包括对话内容和工具信息。
-          {(services.catalog?.models || services.modelProviders?.some(({ route }) => route !== MODEL_NETWORK_ROUTE)) &&
+          {((services.catalog?.models && services.routes.some(({ method }) => method === 'POST')) ||
+            services.modelProviders?.some(({ route }) => route !== MODEL_NETWORK_ROUTE)) &&
             '请逐项确认下方的模型服务地址。'}
         </p>
       ),

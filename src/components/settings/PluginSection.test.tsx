@@ -12,6 +12,7 @@ import { resetBackHandlers } from '@/lib/backHandler';
 import { pluginChannelUrl } from '@/lib/llmRegistry';
 import { accountPlugin, multiModelPlugin } from '@/lib/modelPlugin.test-fixture';
 import type { CatalogPreview } from '@/lib/pluginCatalog';
+import type { ExchangeBinding } from '@/lib/pluginExchange';
 import serviceOperations from '@/lib/pluginServiceOperations.json';
 import callTools from '@/lib/pluginCallTools.json';
 import { pluginChannelStatus, useModelPlugins } from '@/lib/useModelPlugins';
@@ -30,12 +31,14 @@ import { PluginSection } from './PluginSection';
 import { ProviderInstallReview } from './PluginProviderReview';
 import { SearchRegistryProvider, useSearchRegistry } from './helpers';
 
-const { ipc, providers } = vi.hoisted(() => ({
+const { ipc, providers, exchange } = vi.hoisted(() => ({
   ipc: vi.fn<typeof invoke>(),
   providers: vi.fn<() => Promise<ProviderBinding[]>>(),
+  exchange: vi.fn<() => Promise<ExchangeBinding[]>>(),
 }));
 vi.mock('@tauri-apps/api/core', () => ({
-  invoke: (...args: Parameters<typeof invoke>) => args[0] === 'plugin_providers' ? providers() : ipc(...args),
+  invoke: (...args: Parameters<typeof invoke>) => args[0] === 'plugin_providers' ? providers()
+    : args[0] === 'plugin_exchange_list' ? exchange() : ipc(...args),
 }));
 vi.mock('@tauri-apps/plugin-dialog', () => ({ open: vi.fn() }));
 (globalThis as Record<string, unknown>).IS_REACT_ACT_ENVIRONMENT = true;
@@ -95,6 +98,7 @@ let root: Root;
 
 beforeEach(() => {
   providers.mockResolvedValue([]);
+  exchange.mockResolvedValue([]);
   host = document.createElement('div');
   document.body.append(host);
   root = createRoot(host);
@@ -1455,6 +1459,39 @@ describe('本机插件设置', () => {
     expect(await preview(true, platform === 'windows' ? 'android' : 'windows')).toContain('缺少提供方');
   });
 
+  it.each([false, true])('只有提供方、卸载最后一个插件后都保留 Marcel 协作设置（手机 %s）', async (mobile) => {
+    const offer = { id: 'marcel.editor.save', name: '编辑器保存', version: '1.0.0', op: 3 };
+    const permission = 'provide:' + offer.id;
+    const installed = {
+      ...plugin, grants: [permission], services: { settings: {}, accounts: [], activeAccount: null, hasData: false },
+      manifest: {
+        ...manifest, permissions: { required: [permission], optional: [] },
+        services: { routes: [], settings: [], provides: [offer] },
+      },
+    };
+    const row: ExchangeBinding = {
+      consumerId: 'native:marcel', consumerName: 'Marcel', consumerRevision: '1.0.0',
+      kind: 'capability', id: offer.id, name: offer.name, version: '^1', description: '只接收修改时间。',
+      granted: true, required: false, selection: '', pluginId: null, revision: null, providerName: null,
+      problem: null, waitingForDependencies: false,
+      candidates: [{ pluginId: manifest.id, name: manifest.name, revision: installed.revision, version: offer.version, problem: null }],
+    };
+    ipc.mockResolvedValueOnce([installed]).mockResolvedValueOnce([]);
+    exchange.mockResolvedValueOnce([row]).mockResolvedValueOnce([{
+      ...row, pluginId: manifest.id, providerName: manifest.name, candidates: [], selection: 'old', problem: '插件已卸载',
+    }]);
+    await render({ mobile });
+    const picker = () => host.querySelector<HTMLButtonElement>('button[aria-label^="编辑器保存提供方 · Marcel"]');
+    expect(picker()?.disabled).toBe(false);
+    await render({ mobile, active: false });
+    expect(picker()).toBeNull();
+    await render({ mobile });
+    expect(button('管理')).toBeUndefined();
+    expect(picker()?.textContent).toContain('原选择已失效');
+    expect(picker()?.disabled).toBe(false);
+    expect(host.textContent).toContain('恢复内置服务');
+  });
+
   it.each([false, true])('纯界面组件可以在本机选择提供方，不要求后端服务（手机 %s）', async (mobile) => {
     const required = ['ui:panel', 'component.use:chart'];
     const current: InstalledPlugin = {
@@ -1464,13 +1501,15 @@ describe('本机插件设置', () => {
         ui: [{ id: 'panel', label: '概览', slot: 'app.status', view: { kind: 'component', id: 'chart', version: '^1' } }],
       },
     };
-    ipc.mockResolvedValueOnce([current]).mockResolvedValueOnce([{
+    ipc.mockResolvedValueOnce([current]);
+    exchange.mockResolvedValueOnce([{
       consumerId: manifest.id, consumerRevision: current.revision, consumerName: manifest.name,
       id: 'chart', name: 'chart', kind: 'component', version: '^1', required: true, granted: true,
       pluginId: null, revision: null, candidates: [], selection: '', waitingForDependencies: false,
+      providerName: null, problem: null,
     }]);
     await render({ mobile });
-    expect(ipc).toHaveBeenCalledWith('plugin_exchange_list');
+    expect(exchange).toHaveBeenCalledOnce();
     expect(host.textContent).toContain('使用组件');
     expect(host.textContent).toContain('本机没有可用的组件提供方');
     await click('管理');

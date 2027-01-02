@@ -251,7 +251,7 @@ export function PluginRuntimeDialog({
               ) : enabled && (
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <p className="min-w-0 flex-1 basis-36 text-meta text-fg-secondary">
-                    手选本机插件包，核对后生效，无需重启。文件有变化时需要重新确认权限。
+                    手选本机插件包，核对后生效，无需重启。文件有变化时需要重新确认权限。若新包支持迁移，可单独选择是否迁移旧版数据。
                   </p>
                   <Button size="sm" variant="secondary" className="hit-area" loading={picking} onClick={pick}>
                     从文件热重载

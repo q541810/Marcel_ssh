@@ -3,20 +3,28 @@ import { FILES_READ, FILES_SHARE, FILES_WRITE, pluginAccountIssue, type Installe
 import type { DependencyStep } from '@/lib/pluginDependencies';
 import { grantedServices } from '@/lib/pluginServiceGrants';
 import {
-  componentExchange, dispatchModes, hasExchange, needsExchange, publishedPermission, type ExchangeBinding,
+  componentExchange, dispatchModes, hasExchange, isNativeConsumer, NATIVE_EXCHANGE_ID, needsExchange,
+  publishedPermission, type ExchangeBinding, type ExchangeCandidate,
 } from '@/lib/pluginExchange';
 import type { PluginControls } from './PluginDialog';
 import { PluginAccessSummary } from './PluginModelDisclosure';
 import { exchangeKey, type usePluginExchange } from './usePluginExchange';
 
-interface Props {
-  platform: string;
-  plugin: InstalledPlugin;
+interface PickerProps {
   exchange: ReturnType<typeof usePluginExchange>;
   Picker: PluginControls['Picker'];
   disabled: boolean;
   withSummary: (plugin: InstalledPlugin) => InstalledPlugin;
   onRefresh: () => void;
+}
+
+interface Props extends PickerProps {
+  platform: string;
+  plugin: InstalledPlugin;
+}
+
+function candidateName(target: ExchangeCandidate) {
+  return target.pluginId === NATIVE_EXCHANGE_ID ? 'Marcel 内置实现' : target.name;
 }
 
 function Identity({ plugin }: { plugin: InstalledPlugin }) {
@@ -89,6 +97,41 @@ function ExchangeAccess({ binding, provider, consumer }: {
   );
 }
 
+/** 手选和依赖预览共用同一份披露。宿主没有可安装的清单或插件授权。 */
+function ConnectionAccess({ binding, target, exchange, withSummary }: Pick<PickerProps, 'exchange' | 'withSummary'> & {
+  binding: ExchangeBinding;
+  target: ExchangeCandidate;
+}) {
+  const source = exchange.installed.get(binding.consumerId);
+  const destination = exchange.installed.get(target.pluginId);
+  const consumer = source && withSummary(source);
+  const provider = destination && withSummary(destination);
+  if (isNativeConsumer(binding) && provider) {
+    const issue = pluginAccountIssue(provider);
+    return (
+      <div className="space-y-1">
+        <p>调用方 · Marcel · {NATIVE_EXCHANGE_ID}</p>
+        <p className="text-fg">提供方 · <Identity plugin={provider} /></p>
+        <p>授权后，Marcel 会自动调用此插件。{binding.description}</p>
+        <p>此调用不传文件。插件可以按以下已有授权处理收到的数据。</p>
+        <PluginAccessSummary plugin={provider} />
+        {issue && <p className="text-amber-500">{issue}。</p>}
+      </div>
+    );
+  }
+  if (target.pluginId === NATIVE_EXCHANGE_ID && consumer) {
+    return (
+      <div className="space-y-1">
+        <p>调用方 · <Identity plugin={consumer} /></p>
+        <p className="text-fg">提供方 · {candidateName(target)} · {NATIVE_EXCHANGE_ID}</p>
+        <p>只在本机调用 Marcel 的原始实现，不经过为 Marcel 选定的插件，不传文件或共享状态。结果交给调用方，调用方可按自己的权限保存或转发。</p>
+        <PluginAccessSummary plugin={consumer} />
+      </div>
+    );
+  }
+  return consumer && provider && <ExchangeAccess binding={binding} consumer={consumer} provider={provider} />;
+}
+
 const dependencyStatus: Record<DependencyStep['status'], string> = {
   ready: '已选择', connect: '待连接', optional: '按需选择', unauthorized: '未授权',
   ambiguous: '需手动选择', missing: '缺少插件', incompatible: '版本不匹配',
@@ -100,12 +143,10 @@ function DependencyRow({ step, exchange, withSummary, disabled }: {
 } & Pick<Props, 'exchange' | 'withSummary' | 'disabled'>) {
   const { binding, status, target, detail } = step;
   const { consumerName, consumerId, name, version, id, kind, required, candidates } = binding;
-  const consumer = exchange.installed.get(consumerId);
-  const provider = target && exchange.installed.get(target.pluginId);
   const proposed = status === 'connect';
   const linked = status === 'ready';
-  const access = consumer && provider && (linked || proposed) && (
-    <ExchangeAccess binding={binding} provider={withSummary(provider)} consumer={withSummary(consumer)} />
+  const access = target && (linked || proposed) && (
+    <ConnectionAccess binding={binding} target={target} exchange={exchange} withSummary={withSummary} />
   );
   const statusText = status === 'stale' && !binding.pluginId ? '已断开'
     : status === 'incompatible' && kind === 'event' ? '版本或处理方式不匹配' : dependencyStatus[status];
@@ -121,7 +162,7 @@ function DependencyRow({ step, exchange, withSummary, disabled }: {
       </div>
       <p><bdi>{id}</bdi> · 要求 <bdi>{version}</bdi>
         {binding.dispatch && <> · {dispatchModes[binding.dispatch].label}</>}
-        {target && <> · <bdi>{target.name}</bdi> · 接口 <bdi>{target.version}</bdi></>}
+        {target && <> · <bdi>{candidateName(target)}</bdi> · 接口 <bdi>{target.version}</bdi></>}
       </p>
       {detail && <p>{detail}</p>}
       {proposed ? access : linked ? (
@@ -135,7 +176,7 @@ function DependencyRow({ step, exchange, withSummary, disabled }: {
             <ul>
               {candidates.map((item) => (
                 <li key={item.pluginId}>
-                  <bdi>{item.name}</bdi> · <bdi>{item.pluginId}</bdi> · {item.version}
+                  <bdi>{candidateName(item)}</bdi> · <bdi>{item.pluginId}</bdi> · {item.version}
                   {item.problem && <> · {item.problem}</>}
                 </li>
               ))}
@@ -193,11 +234,15 @@ function DependencyReview(props: Props) {
   );
 }
 
-function ExchangeRow({ binding, plugin, exchange, Picker, disabled, withSummary }: Props & {
+function ExchangeRow({ binding, exchange, Picker, disabled, withSummary, onRefresh }: PickerProps & {
   binding: ExchangeBinding;
 }) {
   const { id, name, pluginId, revision, candidates, required, problem, granted } = binding;
-  const readsState = granted && binding.kind === 'capability' && grantedServices(plugin).has('store.read:' + id);
+  const native = isNativeConsumer(binding);
+  const missingDisclosure = native && !binding.description?.trim();
+  const distinguishPlugins = native || candidates.some((item) => item.pluginId === NATIVE_EXCHANGE_ID);
+  const plugin = exchange.installed.get(binding.consumerId);
+  const readsState = granted && binding.kind === 'capability' && plugin && grantedServices(plugin).has('store.read:' + id);
   const { action, provider: role } = labels(binding);
   const current = candidates.find((c) => c.pluginId === pluginId && !c.problem &&
     (c.revision === revision || binding.waitingForDependencies));
@@ -205,12 +250,13 @@ function ExchangeRow({ binding, plugin, exchange, Picker, disabled, withSummary 
   const selected = invalid ? 'invalid' : current ? 'plugin:' + pluginId : 'empty';
   const options = [
     ...(invalid ? [{ label: '原选择已失效', value: 'invalid', disabled: true }] : []),
-    { value: 'empty', label: pluginId ? '断开连接' : required ? '请选择' + role : '不使用' },
+    { value: 'empty', label: native ? (pluginId ? '恢复内置服务' : 'Marcel 内置服务')
+      : pluginId ? '断开连接' : required ? '请选择' + role : '不使用' },
     ...candidates.map((item) => ({
       value: 'plugin:' + item.pluginId,
-      label: item.name,
+      label: distinguishPlugins && item.pluginId !== NATIVE_EXCHANGE_ID ? '插件 · ' + item.name : candidateName(item),
       hint: [item.problem, item.version, item.pluginId].filter(Boolean).join(' · '),
-      disabled: !!item.problem,
+      disabled: !!item.problem || missingDisclosure,
     })),
   ];
   const draft = exchange.draft?.row === binding ? exchange.draft : null;
@@ -221,9 +267,8 @@ function ExchangeRow({ binding, plugin, exchange, Picker, disabled, withSummary 
     else exchange.edit(binding, candidates.find((c) => 'plugin:' + c.pluginId === value));
   };
   const target = draft ? draft.target : current;
-  const provider = target && exchange.installed.get(target.pluginId);
-  const details = provider && (
-    <ExchangeAccess binding={binding} provider={withSummary(provider)} consumer={plugin} />
+  const details = target && (
+    <ConnectionAccess binding={binding} target={target} exchange={exchange} withSummary={withSummary} />
   );
   const last = exchange.last === exchangeKey(binding);
   const feedback = last && exchange.feedback;
@@ -252,6 +297,13 @@ function ExchangeRow({ binding, plugin, exchange, Picker, disabled, withSummary 
           </div>
         )}
       </div>
+      {missingDisclosure ? (
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <p role="alert" className="text-amber-500">缺少 Marcel 的调用说明，暂时不能授权插件。</p>
+          <Button size="sm" variant="secondary" className="hit-area" disabled={disabled}
+            onClick={onRefresh}>刷新列表</Button>
+        </div>
+      ) : native && !draft && <p>{binding.description}</p>}
       {binding.dispatch === 'around' && !draft && !current && (
         <p>双方都需授权。先在发起方选择原服务的提供方，再在这里选择发起方。</p>
       )}
@@ -262,6 +314,7 @@ function ExchangeRow({ binding, plugin, exchange, Picker, disabled, withSummary 
           {invalid && (
             <p role="alert" className="text-amber-500">
               <bdi>{binding.providerName ?? pluginId}</bdi> · <bdi>{pluginId}</bdi>。{problem || '原选择已失效，请重新选择'}。
+              {native && '不会自动切换。请重新选择插件或恢复内置服务。'}
             </p>
           )}
           {binding.waitingForDependencies && (
@@ -275,12 +328,12 @@ function ExchangeRow({ binding, plugin, exchange, Picker, disabled, withSummary 
           {!pluginId && readsState && (
             <p>已允许读取共享状态。选择允许共享这项状态的提供方后才可读取。</p>
           )}
-          {!available && (
+          {!available && (!native || !!candidates.length) && (
             <div className="space-y-0.5">
               <p>本机没有可用的{role}，请安装或启用支持此接口版本{binding.kind === 'event' && '和处理方式'}的插件并授权。</p>
               {candidates.map((candidate) => (
                 <p key={candidate.pluginId}>
-                  <bdi>{candidate.name}</bdi> · <bdi>{candidate.pluginId}</bdi> · {candidate.version} · {candidate.problem}
+                  <bdi>{candidateName(candidate)}</bdi> · <bdi>{candidate.pluginId}</bdi> · {candidate.version} · {candidate.problem}
                 </p>
               ))}
             </div>
@@ -299,7 +352,9 @@ function ExchangeRow({ binding, plugin, exchange, Picker, disabled, withSummary 
           )}
           {details || (
             <p className="text-fg">
-              断开与「<bdi>{binding.providerName || pluginId}</bdi>」的连接？
+              {native ? (
+                <>清除对「<bdi>{binding.providerName || pluginId}</bdi>」的选择，恢复 Marcel 内置服务？此后这项服务不再向该插件发送数据。</>
+              ) : <>断开与「<bdi>{binding.providerName || pluginId}</bdi>」的连接？</>}
               {required && '此项为必需，重选前插件将无法运行。'}
               {readsState && '断开后无法继续读取该插件的共享状态，已分享的数据无法收回。'}
             </p>
@@ -309,7 +364,7 @@ function ExchangeRow({ binding, plugin, exchange, Picker, disabled, withSummary 
             <Button variant="secondary" size="sm" className="hit-area" disabled={disabled}
               onClick={() => exchange.edit(binding)}>取消</Button>
             <Button size="sm" className="hit-area" disabled={disabled} onClick={exchange.confirm}>
-              {draft.target ? '确认选择' : '确认断开'}
+              {draft.target ? '确认选择' : native ? '确认恢复内置' : '确认断开'}
             </Button>
           </div>
         </div>
@@ -327,6 +382,38 @@ function ExchangeRow({ binding, plugin, exchange, Picker, disabled, withSummary 
         </p>
       )}
     </div>
+  );
+}
+
+/** 宿主不在安装列表中。即使最后一个插件被卸载，也要能清除它留下的失效选择。 */
+export function NativeExchangePicker(props: PickerProps) {
+  const { exchange, disabled, onRefresh } = props;
+  const rows = exchange.rows?.filter((row) => isNativeConsumer(row) && (row.pluginId || row.candidates.length));
+  const removed = exchange.last.startsWith(NATIVE_EXCHANGE_ID + ':') &&
+    !rows?.some((row) => exchangeKey(row) === exchange.last) && exchange.feedback;
+  if (exchange.error) {
+    return (
+      <div className="flex flex-wrap items-center justify-between gap-2 py-3 text-meta wrap-anywhere">
+        <p role="alert" className="text-red-500">无法核对 Marcel 的插件协作设置。{exchange.error}</p>
+        <Button size="sm" variant="secondary" className="hit-area" disabled={disabled}
+          onClick={onRefresh}>刷新列表</Button>
+      </div>
+    );
+  }
+  if (!rows?.length && !removed) return null;
+  return (
+    <section aria-label="Marcel · 插件协作" className="min-w-0 space-y-3 py-3 text-meta text-fg-secondary wrap-anywhere">
+      {!!rows?.length && (
+        <div className="space-y-0.5">
+          <h3 className="text-body font-medium text-fg">Marcel · 插件协作</h3>
+          <p>默认使用内置服务。只有你确认后，Marcel 才会在本机改用所选插件。</p>
+        </div>
+      )}
+      {rows?.map((binding) => (
+        <ExchangeRow key={exchangeKey(binding) + ':' + binding.selection} {...props} binding={binding} />
+      ))}
+      {removed && <p role="status">{removed.message}</p>}
+    </section>
   );
 }
 
@@ -374,6 +461,8 @@ export function PluginExchangePicker(props: Props) {
         const authorized = active && grants.includes(key) && (item.kind !== 'component' || grants.includes('ui:' + item.id));
         const connected = exchange.rows?.filter((row) => row.pluginId === manifest.id &&
           row.revision === plugin.revision && row.id === item.id && row.kind === item.kind && row.dispatch === item.dispatch);
+        const native = item.kind === 'capability' && !exchange.error && exchange.rows?.find((row) =>
+          isNativeConsumer(row) && row.id === item.id && row.candidates.some((c) => c.pluginId === manifest.id));
         return (
           <div key={key}>
             <p>{roles.offer} · <bdi className="text-fg">{item.name}</bdi> · {item.version}</p>
@@ -388,7 +477,11 @@ export function PluginExchangePicker(props: Props) {
                   {exchange.incomplete.has(row.consumerId) && ' · 待配置'}
                 </p>
               ))
-              : item.dispatch !== 'around' && <p>可在{roles.consumer}的「插件协作」中选择此{roles.provider}。</p>)}
+              : !native && item.dispatch !== 'around' && <p>可在{roles.consumer}的「插件协作」中选择此{roles.provider}。</p>)}
+            {authorized && native && (
+              <Button size="sm" variant="ghost" className="hit-area mt-1" disabled={disabled}
+                onClick={() => exchange.focusChoice(native)}>前往 Marcel 的「<bdi>{native.name}</bdi>」设置</Button>
+            )}
           </div>
         );
       })}
